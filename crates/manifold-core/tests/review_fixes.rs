@@ -228,3 +228,38 @@ fn clear_line_with_huge_or_infinite_length_does_not_panic() {
         assert!(r.is_ok(), "clear_line panicked for {to:?}");
     }
 }
+
+fn corridor_with_prop(prop: &str) -> World {
+    compile(&format!(
+        r#"
+name = "prop corridor"
+spawn = {{ room = "c", x = 0.5, y = 0.5 }}
+[[rooms]]
+id = "c"
+width = 3
+depth = 1
+props = [{{ x = 1, y = 0, kind = "{prop}" }}]
+[[exits]]
+room = "c"
+side = "east"
+"#
+    ))
+}
+
+#[test]
+fn low_prop_does_not_make_a_corridor_unwalkable() {
+    let world = corridor_with_prop("teleport_dais");
+    let rep = validate(&world);
+    assert!(rep.ok(), "a 0.14-high dais must not block the corridor: {:?}", rep.errors);
+    assert_eq!(rep.stats.reachable, 3);
+    // try_move agrees: the player can walk over the dais to the far cell.
+    let (cell, _) = walk(&world, world.meta.spawn.cell, [0.5, 0.5], [1.0, 0.0], 2.0);
+    assert_eq!(cell, world.meta.spawn.cell + 2);
+}
+
+#[test]
+fn blocking_prop_still_blocks_a_corridor() {
+    let world = corridor_with_prop("server_rack");
+    let rep = validate(&world);
+    assert!(!rep.ok(), "a full-height rack filling the corridor must block the exit");
+}

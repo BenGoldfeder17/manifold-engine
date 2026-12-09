@@ -1,6 +1,6 @@
 //! Topological, geometric, walkability, and Euclidean-embedding validator for LLM-authored worlds.
 
-use crate::consts::{BODY_H, BODY_H_CROUCH, BODY_R, DROP_MAX, STEP_MAX, mat};
+use crate::consts::{BODY_H, BODY_H_CROUCH, BODY_R, DROP_MAX, STEP_MAX, WALL_T, mat};
 use crate::motion::{Body, can_stand};
 use crate::solid::prop_blocks;
 use crate::topo::{EuclideanEmbedding, distances, edge_point, pass_crawl, pass_link, vertex_ring};
@@ -45,8 +45,24 @@ pub fn can_walk(world: &World, cell: CellId, e: u8) -> bool {
     }
     let n = world.cell(edge.to);
     let far = &n.edges[edge.to_edge as usize];
-    if !far.kind.crawlable() || prop_blocks(n.prop) {
+    if !far.kind.crawlable() {
         return false;
+    }
+    if prop_blocks(n.prop) {
+        // A prop only blocks the cell if a body cannot stand just inside the entry edge
+        // (low props such as a dais can be stepped onto; a desk in a corridor cannot).
+        let body = Body {
+            radius: BODY_R,
+            height: if edge.kind == EdgeKind::Vent {
+                BODY_H_CROUCH
+            } else {
+                BODY_H
+            },
+        };
+        let entry = edge_point(edge.to_edge, WALL_T + BODY_R + 0.02, 0.5);
+        if !can_stand(world, edge.to, entry, body) {
+            return false;
+        }
     }
     let a = edge_point(e, 0.0, 0.5);
     let b = edge_point(edge.to_edge, 0.0, 0.5);
