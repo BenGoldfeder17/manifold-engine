@@ -375,83 +375,76 @@ pub fn distances(world: &World, root: CellId, pass: impl Fn(&Edge) -> bool) -> V
 /// In flat Euclidean space a closed interior corner always has `ring.len() == 4`.
 /// In a cone singularity or hyperbolic tiling, `ring.len()` can be 3, 5, 6, 7, etc.!
 pub fn vertex_ring(world: &World, start_cell: CellId, start_corner: u8) -> (Vec<(CellId, u8)>, bool) {
-    // Corner `i` is the start of edge `i` and the end of edge `(i + 3) % 4`.
+    let start = (start_cell, start_corner & 3);
+    if (start_cell as usize) >= world.len() {
+        return (Vec::new(), false);
+    }
     let mut ring = Vec::new();
-    let (mut cell, mut corner) = (start_cell, start_corner & 3);
+    let (mut cell, mut corner, mut rev) = (start.0, start.1, false);
     for _ in 0..64 {
         ring.push((cell, corner));
-        // Step counter-clockwise around the vertex by crossing edge `e = corner` (where `f = 0`).
-        let e = corner;
-        let edge = &world.cell(cell).edges[e as usize];
-        if !edge.linked() {
-            // Walk back clockwise from start if open on the CCW side so we collect the full fan.
-            return collect_open_fan(world, start_cell, start_corner & 3);
-        }
-        let next_cell = edge.to;
-        // At `f = 0` on `e`, ordinary gluing (`!flip`) lands at `f = 1` on `to_edge` (which is corner `(to_edge + 1) & 3`).
-        // Mirror gluing (`flip`) lands at `f = 0` on `to_edge` (corner `to_edge`).
-        let next_corner = if edge.flip {
-            edge.to_edge & 3
-        } else {
-            (edge.to_edge + 1) & 3
+        let Some((nc, nk, nrev)) = ring_step(world, cell, corner, rev) else {
+            // Open on this side: rewind the other way so the full fan is collected.
+            return (collect_open_fan(world, start.0, start.1), false);
         };
-        if next_cell == start_cell && next_corner == (start_corner & 3) {
+        if (nc, nk) == start {
             return (ring, true);
         }
-        if ring.contains(&(next_cell, next_corner)) {
+        if ring.contains(&(nc, nk)) {
             return (ring, false);
         }
-        cell = next_cell;
-        corner = next_corner;
+        (cell, corner, rev) = (nc, nk, nrev);
     }
     (ring, false)
 }
 
-fn collect_open_fan(world: &World, start_cell: CellId, start_corner: u8) -> (Vec<(CellId, u8)>, bool) {
-    // Rewind clockwise as far as possible, then walk counter-clockwise.
-    let (mut c0, mut k0) = (start_cell, start_corner);
+/// One step around a vertex from `(cell, corner)`.
+///
+/// Corner `k` is the start (`f = 0`) of edge `k` and the end (`f = 1`) of edge `(k + 3) & 3`.
+/// With `rev == false` the walk crosses edge `k`, otherwise edge `(k + 3) & 3`. Crossing a
+/// `flip` gluing reverses the chart orientation, so the walk direction (`rev`) toggles to keep
+/// turning the same way around the vertex.
+fn ring_step(world: &World, cell: CellId, corner: u8, rev: bool) -> Option<(CellId, u8, bool)> {
+    let e = if rev { (corner + 3) & 3 } else { corner };
+    let edge = &world.cell(cell).edges[e as usize];
+    if !edge.linked() || (edge.to as usize) >= world.len() {
+        return None;
+    }
+    let f_src_is_end = rev;
+    // Ordinary gluing maps `f -> 1 - f`; mirror gluing maps `f -> f`.
+    let f_dst_is_end = if edge.flip { f_src_is_end } else { !f_src_is_end };
+    let to_edge = edge.to_edge & 3;
+    let next_corner = if f_dst_is_end { (to_edge + 1) & 3 } else { to_edge };
+    Some((edge.to, next_corner, rev ^ edge.flip))
+}
+
+fn collect_open_fan(world: &World, start_cell: CellId, start_corner: u8) -> Vec<(CellId, u8)> {
+    // Rewind in the reverse direction as far as possible, then walk forward from that end.
+    let (mut c0, mut k0, mut r0) = (start_cell, start_corner, true);
     let mut visited = HashSet::new();
     visited.insert((c0, k0));
     for _ in 0..64 {
-        // Clockwise crosses edge `e_cw = (k0 + 3) & 3` (at `f = 1`).
-        let e_cw = (k0 + 3) & 3;
-        let edge = &world.cell(c0).edges[e_cw as usize];
-        if !edge.linked() {
+        let Some((nc, nk, nr)) = ring_step(world, c0, k0, r0) else {
             break;
-        }
-        let nc = edge.to;
-        let nk = if edge.flip {
-            (edge.to_edge + 1) & 3
-        } else {
-            edge.to_edge & 3
         };
         if !visited.insert((nc, nk)) {
             break;
         }
-        c0 = nc;
-        k0 = nk;
+        (c0, k0, r0) = (nc, nk, nr);
     }
     let mut fan = Vec::new();
-    let (mut c, mut k) = (c0, k0);
+    let (mut c, mut k, mut r) = (c0, k0, !r0);
     for _ in 0..64 {
         fan.push((c, k));
-        let edge = &world.cell(c).edges[k as usize];
-        if !edge.linked() {
+        let Some((nc, nk, nr)) = ring_step(world, c, k, r) else {
             break;
-        }
-        let nc = edge.to;
-        let nk = if edge.flip {
-            edge.to_edge & 3
-        } else {
-            (edge.to_edge + 1) & 3
         };
         if fan.contains(&(nc, nk)) {
             break;
         }
-        c = nc;
-        k = nk;
+        (c, k, r) = (nc, nk, nr);
     }
-    (fan, false)
+    fan
 }
 
 /// Bijective global `(X, Y, Z)` Euclidean embedding for Euclidean worlds (or Euclidean sub-regions).

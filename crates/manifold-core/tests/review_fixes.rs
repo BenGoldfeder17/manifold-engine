@@ -76,6 +76,71 @@ fn one_way_connection_validates_walks_forward_and_blocks_return() {
     assert_eq!(h.cell, a, "ray from b must reach room a's far wall, got {h:?}");
 }
 
+const MIRROR_SEAM_LEVEL: &str = r#"
+name = "mirror seam"
+spawn = { room = "a", x = 0.5, y = 0.5 }
+
+[[rooms]]
+id = "a"
+width = 1
+depth = 2
+pillars = [[1, 1]]
+
+[[rooms]]
+id = "b"
+width = 1
+depth = 2
+
+[[connections]]
+from_room = "a"
+from_side = "east"
+to_room = "b"
+to_side = "west"
+length = 2
+kind = "open"
+flip = true
+"#;
+
+#[test]
+fn vertex_ring_walks_through_mirror_gluings() {
+    let world = compile(MIRROR_SEAM_LEVEL);
+    // The interior seam vertex touches all four cells; the pillar must be placed in all of them.
+    let with_pillar = world.cells.iter().filter(|c| c.pillars != 0).count();
+    assert_eq!(with_pillar, 4, "pillar must propagate across the mirror seam");
+    let a0 = world.meta.spawn.cell;
+    let (ring, closed) = manifold_core::vertex_ring(&world, a0, 1);
+    assert!(closed, "interior seam vertex is a closed ring: {ring:?}");
+    assert_eq!(ring.len(), 4);
+    let rep = validate(&world);
+    assert!(rep.ok(), "errors: {:?}", rep.errors);
+    assert_eq!(rep.stats.odd_corners, [0, 0, 0], "a mirror seam is flat: {rep:?}");
+    assert!(rep.warnings.is_empty(), "warnings: {:?}", rep.warnings);
+}
+
+#[test]
+fn mirror_corridor_end_corners_are_not_counted_as_cone_points() {
+    let world = compile(
+        r#"
+name = "mobius"
+spawn = { room = "hall", x = 1.5, y = 0.5 }
+[[rooms]]
+id = "hall"
+width = 3
+depth = 1
+[[connections]]
+from_room = "hall"
+from_side = "east"
+to_room = "hall"
+to_side = "west"
+kind = "open"
+flip = true
+"#,
+    );
+    let rep = validate(&world);
+    assert!(rep.ok(), "errors: {:?}", rep.errors);
+    assert_eq!(rep.stats.odd_corners, [0, 0, 0]);
+}
+
 #[test]
 fn one_way_into_an_edge_that_leads_elsewhere_keeps_that_link() {
     let src = format!(
