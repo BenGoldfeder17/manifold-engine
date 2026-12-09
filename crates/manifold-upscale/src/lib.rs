@@ -10,6 +10,10 @@
 //!   preset & scale negotiation on M1/M2/M3/M4+ Apple GPUs.
 //! - **Intel (`0x8086`) & Qualcomm (`0x5143`)**: Cross-vendor TSR+RCAS & Bilinear fallback.
 
+#![deny(unsafe_code)]
+
+// The only unsafe code in the engine: D3D12 + NVIDIA NGX FFI, compiled only with the DLSS SDK.
+#[allow(unsafe_code)]
 pub mod dlss;
 
 use bytemuck::{Pod, Zeroable};

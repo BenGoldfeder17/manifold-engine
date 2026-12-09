@@ -11,6 +11,8 @@
 //! - **Headless & Verification Ready**: Offscreen PNG rendering, 10 diagnostic G-buffer/lighting debug
 //!   views, CPU unfolded map rendering, and pixel-by-pixel CPU-vs-GPU ray-tracer parity verification.
 
+#![forbid(unsafe_code)]
+
 pub mod debug_cpu;
 pub mod device;
 
