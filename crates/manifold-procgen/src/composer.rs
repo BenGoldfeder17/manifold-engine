@@ -169,7 +169,17 @@ fn try_compose(cfg: &ComposeConfig, seed: u64) -> World {
         .collect();
 
     for i in 1..pieces.len() {
-        let prev = rng.below(i);
+        let mut prev = rng.below(i);
+        if first_free_port(&used_ports[prev]).is_none() {
+            // The chosen parent is out of ports: pick among earlier pieces that still have one
+            // (at least one always does, since every piece exposes two or more ports).
+            let open: Vec<usize> = (0..i)
+                .filter(|&p| first_free_port(&used_ports[p]).is_some())
+                .collect();
+            if !open.is_empty() {
+                prev = open[rng.below(open.len())];
+            }
+        }
         if let (Some(pa_idx), Some(pb_idx)) = (
             first_free_port(&used_ports[prev]),
             first_free_port(&used_ports[i]),
