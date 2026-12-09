@@ -1,0 +1,25 @@
+id = 101
+slug = "titanium_hex"
+category = "metals"
+display_name = "Aerospace Machined Titanium Hex"
+base_color = [
+    0.42,
+    0.46,
+    0.52,
+]
+secondary_color = [
+    0.2,
+    0.24,
+    0.29,
+]
+roughness = 0.24
+metallic = 0.9
+normal_strength = 2.1
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/titanium_hex_albedo.png"
+normal_map = "textures/titanium_hex_normal.png"
+orm_map = "textures/titanium_hex_orm.png"

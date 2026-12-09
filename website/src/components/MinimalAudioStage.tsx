@@ -9,12 +9,13 @@ interface Props {
 }
 
 const FEATURED_SFX = [
+  { id: 'jump_pad_boing', label: 'Jump Pad' },
+  { id: 'water_splash_big', label: 'Water Plunge' },
+  { id: 'rope_snap_twang', label: 'Rope Snap' },
+  { id: 'crate_wood_smash', label: 'Crate Smash' },
+  { id: 'wall_jump_kick', label: 'Wall Kick' },
+  { id: 'grapple_fire_zip', label: 'Grapple Zip' },
   { id: 'npc_greet_chime', label: 'NPC Greet' },
-  { id: 'npc_quest_accepted', label: 'Quest Start' },
-  { id: 'npc_quest_complete', label: 'Quest Done' },
-  { id: 'ui_click_confirm', label: 'UI Glass' },
-  { id: 'laser_turret_pulse', label: 'Plasma Bolt' },
-  { id: 'explosion_thud', label: 'Shockwave' },
   { id: 'mirror_chirality_flip', label: 'Möbius Flip' },
 ];
 
@@ -162,7 +163,7 @@ export const MinimalAudioStage: React.FC<Props> = ({
     return () => cancelAnimationFrame(raf);
   }, [activeMusic]);
 
-  const tracks = AUDIO_CATALOG.filter((a) => a.bus === 'Music').slice(0, 8);
+  const tracks = AUDIO_CATALOG.filter((a) => a.bus === 'Music').slice(0, 12);
 
   return (
     <div className="surface-card rounded-3xl overflow-hidden">
@@ -172,7 +173,7 @@ export const MinimalAudioStage: React.FC<Props> = ({
             {activeMusic ? (
               <span className="text-sky-300">PLAYING · {activeMusic}.wav</span>
             ) : (
-              '5-BUS WEB AUDIO MIXER · 48 ENGINE .WAV CLIPS'
+              '5-BUS WEB AUDIO MIXER · 64 ENGINE .WAV CLIPS'
             )}
           </div>
           <div className="flex items-center gap-3">

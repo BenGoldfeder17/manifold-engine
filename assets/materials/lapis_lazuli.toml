@@ -1,0 +1,25 @@
+id = 78
+slug = "lapis_lazuli"
+category = "luxury_stone"
+display_name = "Royal Lapis Lazuli with Pyrite Gold"
+base_color = [
+    0.1,
+    0.22,
+    0.62,
+]
+secondary_color = [
+    0.86,
+    0.72,
+    0.28,
+]
+roughness = 0.16
+metallic = 0.18
+normal_strength = 1.0
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/lapis_lazuli_albedo.png"
+normal_map = "textures/lapis_lazuli_normal.png"
+orm_map = "textures/lapis_lazuli_orm.png"

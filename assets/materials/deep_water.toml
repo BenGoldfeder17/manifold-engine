@@ -1,0 +1,25 @@
+id = 120
+slug = "deep_water"
+category = "nature"
+display_name = "Deep Abyssal Ocean Caustic Water"
+base_color = [
+    0.04,
+    0.22,
+    0.4,
+]
+secondary_color = [
+    0.18,
+    0.56,
+    0.74,
+]
+roughness = 0.03
+metallic = 0.14
+normal_strength = 1.4
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/deep_water_albedo.png"
+normal_map = "textures/deep_water_normal.png"
+orm_map = "textures/deep_water_orm.png"

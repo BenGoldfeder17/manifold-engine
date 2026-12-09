@@ -1,0 +1,25 @@
+id = 102
+slug = "carbon_kevlar"
+category = "scifi"
+display_name = "Ballistic Yellow-Black Carbon Kevlar"
+base_color = [
+    0.14,
+    0.14,
+    0.16,
+]
+secondary_color = [
+    0.78,
+    0.62,
+    0.16,
+]
+roughness = 0.28
+metallic = 0.3
+normal_strength = 1.8
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/carbon_kevlar_albedo.png"
+normal_map = "textures/carbon_kevlar_normal.png"
+orm_map = "textures/carbon_kevlar_orm.png"

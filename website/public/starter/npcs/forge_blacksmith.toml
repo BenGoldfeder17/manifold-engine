@@ -1,0 +1,36 @@
+id = "forge_blacksmith"
+display_name = "Master Torin Ironhand"
+title = "Runic Armorer & Forgemaster"
+faction = "Hearthforge Guild"
+role = "merchant"
+disposition = "friendly"
+default_behavior = "idle"
+mesh_asset = "npc_blacksmith"
+health = 160.0
+move_speed = 1.0
+voice_sfx = "npc_voice_synth_merchant"
+portrait_color = [
+    232,
+    112,
+    46,
+]
+greeting = "Steel remembers the hammer. Need armor or a forged blade?"
+
+[[sample_dialogue]]
+id = "root"
+text = "I temper shields, battle axes, and kinetic grapples right on that anvil."
+
+[[sample_dialogue.choices]]
+label = "Reinforce my gear (+25 Health)."
+
+[[sample_dialogue.choices.actions]]
+type = "heal_player"
+amount = 25.0
+
+[[sample_dialogue.choices.actions]]
+type = "play_sfx"
+slug = "heal_chime"
+
+[[sample_dialogue.choices]]
+label = "Thank you, Master Torin."
+actions = []

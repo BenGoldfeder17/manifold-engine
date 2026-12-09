@@ -38,7 +38,7 @@ struct GpuDynamicLight {
 }
 
 struct CustomPbrSlots {
-  slots: array<vec4<u32>, 16>,
+  slots: array<vec4<u32>, 32>,
 }
 
 @group(0) @binding(0) var<uniform> u: RenderUniforms;
@@ -281,7 +281,7 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
 
     var bump_ts = s.bump;
     // Optional custom image-based PBR texture override (`assets/textures/custom/<slug>_{albedo,normal,orm}.png`)
-    if (min_in.mat < 64u && m_surf != 6u) {
+    if (min_in.mat < 128u && m_surf != 6u) {
       let slot_v = custom_pbr_slots.slots[min_in.mat >> 2u];
       let base_layer = slot_v[min_in.mat & 3u];
       if (base_layer != NO_MESH_TEX) {
@@ -303,10 +303,10 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
     let bitang = cross(geom_n, tang);
     shade_n = normalize(tang * bump_ts.x * 0.42 + bitang * bump_ts.y * 0.42 + geom_n * bump_ts.z);
 
-    // Wall signage / decor overlay (24 built-in decors)
+    // Wall signage / decor overlay (32 built-in decors)
     if (hit_surf == SURF_WALL && hit_index < 4u) {
       let dec_id = edge_decor(c.e_info[hit_index]);
-      if (dec_id > 0u && dec_id < 24u) {
+      if (dec_id > 0u && dec_id < 32u) {
         let dr = decor_rects[dec_id];
         let pl = dr.placement;
         if (uvm.x >= pl.x && uvm.x <= pl.y && uvm.y >= pl.z && uvm.y <= pl.w) {
@@ -317,17 +317,17 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
           let dp = clamp(vec2<i32>(auv * vec2<f32>(ddim)), vec2<i32>(0), ddim - vec2<i32>(1));
           let dtex = textureLoad(t_decor_atlas, dp, 0);
           albedo = mix(albedo, dtex.rgb, dtex.a);
-          if (dec_id == DECOR_EXIT_SIGN || dec_id == DECOR_FIRE_ALARM || dec_id == DECOR_NEON_SIGN || dec_id == DECOR_MEDBAY_CROSS) {
+          if (dec_id == DECOR_EXIT_SIGN || dec_id == DECOR_FIRE_ALARM || dec_id == DECOR_NEON_SIGN || dec_id == DECOR_MEDBAY_CROSS || dec_id == DECOR_STAINED_ROSE || dec_id == DECOR_AIRLOCK_STATUS) {
             emissive = emissive + dtex.rgb * dtex.a * 2.2;
           }
         }
       }
     }
 
-    // Floor decal, reflective puddle, oil slick & glowing rune overlay (20 built-in decals)
+    // Floor decal, reflective puddle, ice patch, oil slick, jump chevron & glowing rune overlay (28 built-in decals)
     if (hit_surf == SURF_FLOOR) {
       let dcl = cell_decal(c);
-      if (dcl > 0u && dcl < 20u) {
+      if (dcl > 0u && dcl < 28u) {
         let dr = decal_rects[dcl];
         let pl = dr.placement;
         if (uvm.x >= pl.x && uvm.x <= pl.y && uvm.y >= pl.z && uvm.y <= pl.w) {
@@ -337,15 +337,15 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
           let ddim = vec2<i32>(textureDimensions(t_decal_atlas));
           let dp = clamp(vec2<i32>(auv * vec2<f32>(ddim)), vec2<i32>(0), ddim - vec2<i32>(1));
           let dtex = textureLoad(t_decal_atlas, dp, 0);
-          if ((dcl == DECAL_PUDDLE || dcl == DECAL_OIL_SLICK) && dtex.a > 0.1) {
+          if ((dcl == DECAL_PUDDLE || dcl == DECAL_OIL_SLICK || dcl == DECAL_ICE_PATCH) && dtex.a > 0.1) {
             let wet = dtex.a;
-            albedo = mix(albedo * 0.72, dtex.rgb * 0.5, select(0.0, 0.55, dcl == DECAL_OIL_SLICK) * wet);
+            albedo = mix(albedo * 0.72, dtex.rgb * 0.65, select(0.0, 0.55, dcl != DECAL_PUDDLE) * wet);
             rough = mix(rough, 0.03, wet);
-            gloss = mix(gloss, 0.82, wet);
+            gloss = mix(gloss, 0.85, wet);
             shade_n = normalize(mix(shade_n, vec3<f32>(0.0, 0.0, 1.0), wet * 0.92));
           } else {
             albedo = mix(albedo, dtex.rgb, dtex.a * 0.88);
-            if (dcl == DECAL_RUNE_CIRCLE || dcl == DECAL_SUMMON_SIGIL || dcl == DECAL_ENERGY_SCORCH) {
+            if (dcl == DECAL_RUNE_CIRCLE || dcl == DECAL_SUMMON_SIGIL || dcl == DECAL_ENERGY_SCORCH || dcl == DECAL_ACID_POOL || dcl == DECAL_JUMP_CHEVRON || dcl == DECAL_MAGIC_ARRAY) {
               emissive = emissive + dtex.rgb * dtex.a * 2.0;
             }
           }

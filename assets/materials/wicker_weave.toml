@@ -1,0 +1,25 @@
+id = 90
+slug = "wicker_weave"
+category = "interior"
+display_name = "Handwoven Rattan Wicker Lattice"
+base_color = [
+    0.68,
+    0.5,
+    0.28,
+]
+secondary_color = [
+    0.4,
+    0.26,
+    0.13,
+]
+roughness = 0.76
+metallic = 0.0
+normal_strength = 2.2
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/wicker_weave_albedo.png"
+normal_map = "textures/wicker_weave_normal.png"
+orm_map = "textures/wicker_weave_orm.png"

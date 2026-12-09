@@ -1,0 +1,25 @@
+id = 104
+slug = "hazard_bio_green"
+category = "industrial"
+display_name = "Containment Bio-Green Hazard Chevron"
+base_color = [
+    0.24,
+    0.86,
+    0.26,
+]
+secondary_color = [
+    0.1,
+    0.12,
+    0.11,
+]
+roughness = 0.44
+metallic = 0.16
+normal_strength = 1.2
+emissive = [
+    0.12,
+    0.65,
+    0.14,
+]
+albedo_map = "textures/hazard_bio_green_albedo.png"
+normal_map = "textures/hazard_bio_green_normal.png"
+orm_map = "textures/hazard_bio_green_orm.png"

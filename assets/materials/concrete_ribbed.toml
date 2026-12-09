@@ -1,0 +1,25 @@
+id = 68
+slug = "concrete_ribbed"
+category = "architectural"
+display_name = "Brutalist Fluted Ribbed Concrete"
+base_color = [
+    0.5,
+    0.52,
+    0.54,
+]
+secondary_color = [
+    0.3,
+    0.32,
+    0.35,
+]
+roughness = 0.8
+metallic = 0.0
+normal_strength = 2.4
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/concrete_ribbed_albedo.png"
+normal_map = "textures/concrete_ribbed_normal.png"
+orm_map = "textures/concrete_ribbed_orm.png"

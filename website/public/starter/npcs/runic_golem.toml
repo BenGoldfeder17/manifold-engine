@@ -1,0 +1,25 @@
+id = "runic_golem"
+display_name = "Aegis Runic Sentinel"
+title = "Ancient Stone Automaton"
+faction = "Sanctum Wardens"
+role = "guard"
+disposition = "neutral"
+default_behavior = "guard_post"
+mesh_asset = "creature_golem"
+health = 320.0
+move_speed = 0.85
+voice_sfx = "npc_voice_synth_scholar"
+portrait_color = [
+    72,
+    224,
+    252,
+]
+greeting = "THE BOUNDARY HOLDS. PASS IN PEACE, TRAVELER."
+
+[[sample_dialogue]]
+id = "root"
+text = "RUNIC GEOMETRY STABLE. MANIFOLD CURVATURE WITHIN TOLERANCE."
+
+[[sample_dialogue.choices]]
+label = "Stand down, sentinel."
+actions = []

@@ -874,5 +874,6 @@ pub fn builtin_mesh_catalog() -> Vec<MeshAsset> {
         builtin_mannequin_pawn(),
     ];
     list.extend(crate::mesh_catalog_ext::extended_mesh_catalog());
+    list.extend(crate::mesh_catalog_mega::mega_mesh_catalog());
     list
 }

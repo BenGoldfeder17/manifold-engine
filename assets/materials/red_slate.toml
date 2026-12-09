@@ -1,0 +1,25 @@
+id = 65
+slug = "red_slate"
+category = "architectural"
+display_name = "Burgundy Cleft Red Slate"
+base_color = [
+    0.46,
+    0.22,
+    0.2,
+]
+secondary_color = [
+    0.28,
+    0.14,
+    0.13,
+]
+roughness = 0.66
+metallic = 0.04
+normal_strength = 2.0
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/red_slate_albedo.png"
+normal_map = "textures/red_slate_normal.png"
+orm_map = "textures/red_slate_orm.png"

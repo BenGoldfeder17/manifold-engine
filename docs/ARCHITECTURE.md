@@ -13,18 +13,18 @@ Manifold Engine adapts the modular, deterministic, agent-friendly architecture p
           /            |              \
 manifold-procgen  manifold-light  manifold-assets
  (Euclidean &     (Area + Sky     (glTF/GLB, SAH BVH,
-  Non-Euclidean)   Light Bake)     64 PBR Mats, 100 GLBs)
+  Non-Euclidean)   Light Bake)     128 PBR Mats, 200 GLBs)
           \            |              /
            \           |             /    manifold-upscale
             \          |            /   (DLSS NGX, FSR/TSR+RCAS,
              v         v           v         Apple Metal TSR)
                   manifold-render <---------------/
           (Multi-Vendor GPU Ray Tracer,
-          Spatial Denoiser & Post Stack)
+          128-Slot PBR, Denoiser & Post)
                        |
                manifold-gameplay          manifold-audio
           (NPCs, Quests, Dialogue,       (AudioCenter 5-Bus +
-           Actors, Physics, Rules)        48 Clips + Spatial DSP)
+           Advanced Physics, Rules)       64 Clips + Spatial DSP)
                        \                  /
                         v                v
                      manifold-app & manifold-cli
@@ -40,7 +40,7 @@ All render targets stay within `wgpu::Limits::default()` (`max_color_attachment_
    - Sub-pixel Halton(2,3) jittered primary rays through Euclidean/Non-Euclidean cell portals and stackless skip-pointer 3D `.glb` mesh BVHs (`SURF_MESH = 11u`, `SURF_SKY = 12u`).
    - Outputs `g_pos_t` (`Rgba32Float`, 16B), `g_ids` (`Rg32Uint`, 8B, including exact 3-bit dihedral $D_4$ portal frame orientation), and `g_norm_mot` (`Rgba16Float`, 8B, octahedral normal + portal-unfolded reprojection motion vectors `prev_uv - cur_uv`).
 2. **Pass 2 — Secondary Ray-Traced Lighting (`light.wgsl`)**:
-   - Evaluates the 64-material procedural PBR library (with 64-slot custom image texture override support), 24 wall decors, 20 floor decals (including mirror-wet puddles & emissive arcane sigils), 3D mesh textures/roughness/emissive, and atmospheric sky dome.
+   - Evaluates the **128-material** procedural PBR library (with compact parameterized band-limited WGSL helpers keeping Ultra Vulkan compile times around **23–27 ms** and **128-slot** custom image texture override support), 32 wall decors, 28 floor decals (including mirror-wet puddles, jump chevrons, sakura petals & emissive arcane sigils), 3D mesh textures/roughness/emissive, and atmospheric sky dome.
    - Single state-machine loop traces soft area-light shadows, outdoor sun shadows, multi-bounce mirror/glossy reflections across portals, and 1-bounce cosine-weighted diffuse GI.
 3. **Pass 3 — Edge-Aware Spatial Denoiser (`resolve.wgsl`)**:
    - Normal- and depth-guided 5x5 À-Trous bilateral filter producing linear HDR `Rgba16Float`, hyperbolic `[0..1]` depth (`R32Float`), and dilated motion vectors (`Rg16Float`).

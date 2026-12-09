@@ -4,7 +4,7 @@ Manifold Engine is built specifically for autonomous LLM agents and multi-agent 
 
 ## 1. Core Mental Model
 
-Manifold replaces a GUI scene editor with **deterministic Rust builders**, **declarative TOML/RON blueprints** (rooms, portals, `[[npcs]]`, branching dialogue trees, quests, `[[lights]]`, `[[triggers]]`, `[[doors]]`, `[[rules]]`, & actor physics), **standard `.glb` / `.wav` / `.png` assets** (447 bundled Starter Content files), and **headless GPU visual, topological & playtest verification**.
+Manifold replaces a GUI scene editor with **deterministic Rust builders**, **declarative TOML/RON blueprints** (rooms, portals, `[[force_fields]]`, `[[constraints]]`, `[[npcs]]`, branching dialogue trees, quests, `[[lights]]`, `[[triggers]]`, `[[doors]]`, `[[rules]]`, & actor physics), **standard `.glb` / `.wav` / `.png` assets** (836 bundled Starter Content files), and **headless GPU visual, topological & playtest verification**.
 
 ### Coordinate & Scale Conventions
 - **Right-handed Z-up** inside every cell chart: `+x` East (`0..1`), `+y` North (`0..1`), `+z` Up.
@@ -29,16 +29,16 @@ Manifold replaces a GUI scene editor with **deterministic Rust builders**, **dec
      - **Endless Ramps**: Combine sloped `Plane::sloped(...)` floors with portal elevation offset `dz` (`endless_ramp`).
      - **Hyperbolic Halls**: Use `{4, 5}` square tilings (`hyperbolic_hall`) for exponential room growth.
 
-## 3. Starter Content Catalog (`assets/` — 447 Files)
+## 3. Starter Content Catalog (`assets/` — 836 Files)
 
 Run `cargo run -p manifold-cli -- bake-assets` if `assets/` has not been materialized yet, or inspect `assets/assets.toml` for the complete machine-readable manifest:
 
-- **Drop-In Custom PBR Textures (`assets/textures/custom/`)**: Override any built-in material ID (`0..63`) on the GPU by placing `<material_slug>_albedo.png` (and optional `_normal.png` / `_orm.png`) in `assets/textures/custom/`. `AssetRegistry::load_from_dir` automatically loads them into the GPU `256x256` PBR texture array!
-- **Declarative Blueprints, NPCs, Quests & Event Rules (`assets/levels/*.toml`, `assets/npcs/*.toml`)**: Blueprints support `[[npcs]]` (with `role`, `disposition`, `behavior`, `waypoints`, `mesh_asset`, `voice_sfx`, `portrait_color`, `quest_id`, and branching `[[npcs.dialogue]]` + `[[npcs.dialogue.choices]]`), `[[lights]]`, `[[triggers]]`, `[[doors]]`, `[actors.physics]`, and `[[rules]]` (`OnNpcTalked`, `OnDialogueChoice`, `OnQuestCompleted`, `OnNpcDefeated`, `OnTriggerEntered`, `OnActorInteracted`, `OnActorDestroyed` -> `StartQuest`, `CompleteQuest`, `SetNpcBehavior`, `SetNpcDisposition`, `OpenNpcDialogue`, `UnlockDoor`, `OpenDoor`, `GiveItem`, `HealPlayer`, `DamagePlayer`, `ShowMessage`, `ShowDialogue`, `SetObjective`, `PlaySfx`, `PlayMusic`, `SetAmbience`, `LoadLevel`, `SaveCheckpoint`).
-- **100 Built-In Starter `.glb` Meshes** (including 12 articulated animated NPC rigs `npc_scientist`..`npc_companion_drone`, plus 88 Sci-Fi, Architectural, Industrial, Office/Liminal, Fantasy, and Nature models — inspect `assets/assets.toml` for the full list).
-- **64 Built-In PBR Materials (with 192 `256x256` `_albedo.png`, `_normal.png`, `_orm.png` maps)**, **24 Inline Cell Props**, **24 Wall Signs & Decors**, **20 Floor Decals**, and **14 Billboard Sprite Kinds** (including `NPC_QUEST_STAR`, `NPC_FRIENDLY_BADGE`, `VFX_HEAL_RING`, `VFX_ELECTRIC_ARC`).
-- **36 Spatial `.wav` Audio & NPC Voice Clips (`assets/audio/*.wav`)**, **12 Stereo `.wav` Music Tracks (`assets/music/*.wav`)**, **14 Environment Presets (`assets/environments/*.toml`)**, **12 Reusable NPC Templates (`assets/npcs/*.toml`)**, and **8 Playable Blueprints (`assets/levels/*.toml`, including `nexus_citadel_hub.toml` & `arctic_anomaly_observatory.toml`)**.
-- **Glassmorphic GUI, Codex & Controls (`manifold-ui`, `manifold-input`)**: Alpha-blended rounded glass HUD with compass strip, portal-aware radar minimap, branching NPC dialogue with procedural portraits & `[1..4]`/mouse choices, Quest Journal & NPC Codex (`Tab`), 8-world Level Manager, draggable Audio Center & RT Settings sliders, Controls & Asset Inspector, remappable `assets/config/controls.toml`, and `gilrs` gamepad polling. Inspect headlessly via `manifold shot --ui-screen <hud|dialogue|pause|codex|codex-npcs|levels|settings|controls> --talk-npc <id>`.
+- **Drop-In Custom PBR Textures (`assets/textures/custom/`)**: Override any built-in material ID (`0..127`) on the GPU by placing `<material_slug>_albedo.png` (and optional `_normal.png` / `_orm.png`) in `assets/textures/custom/`. `AssetRegistry::load_from_dir` automatically loads them into the GPU `256x256` PBR texture array!
+- **Declarative Blueprints, Advanced Physics, NPCs, Quests & Event Rules (`assets/levels/*.toml`, `assets/npcs/*.toml`)**: Blueprints support `[[force_fields]]` (`gravity_zone`, `water_buoyancy`, `wind_tunnel`, `vortex_attractor`, `jump_pad`), `[[constraints]]` (`distance_rope`, `spring_damper`, `slider_rail`, `motor_spinner`), `[[npcs]]` (with `role`, `disposition`, `behavior`, `waypoints`, `mesh_asset`, `voice_sfx`, `portrait_color`, `quest_id`, and branching `[[npcs.dialogue]]` + `[[npcs.dialogue.choices]]`), `[[lights]]`, `[[triggers]]`, `[[doors]]`, `[actors.physics]`, and `[[rules]]`.
+- **200 Built-In Starter `.glb` Meshes** (including 24 articulated animated NPCs & creatures, 16 vehicles & mechs, 16 weapons & gear, plus 144 Sci-Fi, Architectural/Urban, Industrial/Energy, Office/Tavern/Lab/Medical, Fantasy, and Nature/Biome models — inspect `assets/assets.toml` for the full list).
+- **128 Built-In PBR Materials (with 384 `256x256` `_albedo.png`, `_normal.png`, `_orm.png` maps & per-material physics friction/restitution/drag)**, **32 Inline Cell Props**, **32 Wall Signs & Decors**, **28 Floor Decals**, and **18 Billboard Sprite Kinds**.
+- **48 Spatial `.wav` Audio, Physics Foley & NPC Voice Clips (`assets/audio/*.wav`)**, **16 Stereo `.wav` Music Tracks (`assets/music/*.wav`)**, **20 Environment Presets (`assets/environments/*.toml`)**, **20 Reusable NPC Templates (`assets/npcs/*.toml`)**, and **10 Playable Blueprints (`assets/levels/*.toml`, including `physics_proving_grounds.toml`, `zen_garden_sanctuary.toml`, `nexus_citadel_hub.toml` & `arctic_anomaly_observatory.toml`)**.
+- **Glassmorphic GUI, Codex & Controls (`manifold-ui`, `manifold-input`)**: Alpha-blended rounded glass HUD with compass strip, portal-aware radar minimap, branching NPC dialogue with procedural portraits & `[1..4]`/mouse choices, Quest Journal & NPC Codex (`Tab`), 10-world Level Manager, draggable Audio Center & RT Settings sliders, Controls & Asset Inspector, remappable `assets/config/controls.toml`, and `gilrs` gamepad polling. Inspect headlessly via `manifold shot --ui-screen <hud|dialogue|pause|codex|codex-npcs|levels|settings|controls> --talk-npc <id>`.
 - **Camera Look Profiles (`PostProfile`)**: `CleanModern` (default FPS/3D), `CinematicFilmic`, `RetroCamcorder` (found-footage VHS), `HighContrastSciFi`.
 
 ## 4. Mandatory LLM Verification Loop (Run Before Finishing Any Task!)
@@ -62,8 +62,9 @@ Never guess whether your level, custom `.glb` placement, lighting, or shader cha
    ```bash
    cargo run -p manifold-cli -- playtest --script assets/playtests/smoke_test.toml
    cargo run -p manifold-cli -- playtest --script assets/playtests/npc_quest_playtest.toml
+   cargo run -p manifold-cli -- playtest --script assets/playtests/physics_proving_playtest.toml
    ```
-   Write custom `.toml` playtests to prove jumping, keycard pickups, locked-door rules, explosive barrels, and AI encounters work deterministically (add `capture_shot = "step.png"` to capture mid-playtest GPU frames).
+   Write custom `.toml` playtests to prove jumping, jump pads, buoyancy pools, constraints, keycard pickups, locked-door rules, explosive barrels, and AI encounters work deterministically (add `capture_shot = "step.png"` to capture mid-playtest GPU frames).
 5. **Visual Inspection (2D Map + Ray-Traced Screenshot)**:
    ```bash
    cargo run -p manifold-cli -- map --blueprint <your_level.toml> --out out/verify_map.png

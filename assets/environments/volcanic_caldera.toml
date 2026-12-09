@@ -1,0 +1,39 @@
+id = "volcanic_caldera"
+display_name = "Volcanic Caldera Ash"
+description = "Smoldering charcoal ash twilight lit by fiery subterranean magma glare"
+post_profile = "cinematic_filmic"
+fog_color = [
+    0.14,
+    0.06,
+    0.04,
+]
+fog_density = 0.048
+light_color = [
+    1.0,
+    0.82,
+    0.64,
+]
+
+[sky]
+enabled = true
+zenith_color = [
+    0.12,
+    0.08,
+    0.08,
+]
+horizon_color = [
+    0.74,
+    0.26,
+    0.1,
+]
+sun_dir = [
+    0.68,
+    -0.32,
+    0.6597,
+]
+sun_color = [
+    1.0,
+    0.62,
+    0.32,
+]
+sun_intensity = 2.4

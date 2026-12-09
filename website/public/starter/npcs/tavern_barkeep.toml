@@ -1,0 +1,25 @@
+id = "tavern_barkeep"
+display_name = "Silas Thorne"
+title = "Copper Lantern Innkeeper"
+faction = "Free Traders"
+role = "merchant"
+disposition = "friendly"
+default_behavior = "idle"
+mesh_asset = "npc_bartender"
+health = 110.0
+move_speed = 1.0
+voice_sfx = "npc_voice_synth_merchant"
+portrait_color = [
+    212,
+    82,
+    88,
+]
+greeting = "Pull up a stool! Travelers from every manifold pass through my hearth."
+
+[[sample_dialogue]]
+id = "root"
+text = "Heard rumors of a Möbius mirror loop in the proving grounds that flips your left and right!"
+
+[[sample_dialogue.choices]]
+label = "Thanks for the tip, Silas."
+actions = []

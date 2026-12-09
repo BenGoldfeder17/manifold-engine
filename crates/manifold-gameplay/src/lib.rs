@@ -40,7 +40,7 @@ use manifold_core::world::{
 use manifold_light::{BakeConfig, bake, rebake_around};
 use manifold_physics::{
     BodyId, CharacterMoveCmd, CharacterPhysics, ColliderShape, PhysicsEvent, PhysicsWorld,
-    Projectile, RigidBody, TriggerVolume, step_character_physics,
+    Projectile, RigidBody, TriggerVolume, step_character_physics_ex,
 };
 use manifold_render::{DynamicLightInput, FlashlightState};
 use manifold_ui::{
@@ -90,6 +90,9 @@ pub enum GameEvent {
     QuestStarted { quest_id: String },
     QuestCompleted { quest_id: String },
     NpcDefeated { npc_id: String },
+    JumpPadLaunched { field_id: String },
+    PlayerWaterEntered,
+    ConstraintBroken { name: String },
 }
 
 /// Portal-aware 3D First-Person Character Controller (Unreal `ACharacter` equivalent).
@@ -382,6 +385,9 @@ impl GameSession {
                 event_tag: tr.event_tag.clone(),
             });
         }
+        for ff in &world.meta.force_fields {
+            physics.add_field_def(ff);
+        }
 
         let mut actors = Vec::with_capacity(world.meta.actors.len());
         for def in &world.meta.actors {
@@ -441,6 +447,11 @@ impl GameSession {
             };
             actor.body_id = Some(physics.add_body(body));
             actors.push(actor);
+        }
+
+        // Bind declarative physics constraints (`DistanceRope`, `SpringDamper`, `SliderRail`, `MotorSpinner`)
+        for con in &world.meta.constraints {
+            physics.add_constraint_from_def(con);
         }
 
         let mut npcs = Vec::with_capacity(world.meta.npcs.len());
@@ -709,6 +720,8 @@ impl GameSession {
         self.spawn_particle_burst(cell, pos, sprite_kind::VFX_FIREBALL, 6, 1.5, 0.55, -0.15, 0.24, 1.8);
         self.spawn_particle_burst(cell, pos, sprite_kind::VFX_SMOKE, 5, 0.9, 1.15, -0.25, 0.26, 0.0);
         self.spawn_particle_burst(cell, pos, sprite_kind::VFX_SPARK, 8, 3.2, 0.60, 0.8, 0.09, 2.0);
+        let shard_seed = self.rng.next_u32() as u64;
+        self.physics.spawn_shatter_debris(cell, pos, 6, 3.6, shard_seed);
 
         let hits = self.physics.apply_radial_impulse(
             &self.world,
@@ -1058,7 +1071,17 @@ impl GameSession {
             wish[1] /= wish_len;
         }
 
-        let move_res = step_character_physics(
+        let player_h_pre = if self.player.crouched { BODY_H_CROUCH } else { BODY_H };
+        let was_in_water = self.player.phys.in_water;
+        let (char_env, fired_pad_id) = self.physics.sample_player_environment(
+            &self.world,
+            self.player.pose,
+            self.player.phys.z,
+            BODY_R,
+            player_h_pre,
+            dt,
+        );
+        let move_res = step_character_physics_ex(
             &self.world,
             self.player.pose,
             &mut self.player.phys,
@@ -1068,18 +1091,76 @@ impl GameSession {
                 crouched: self.player.crouched,
                 radius: BODY_R,
             },
+            &char_env,
             dt,
         );
         self.player.pose = move_res.pose;
 
-        if move_res.jumped {
+        if move_res.jumped || move_res.wall_jumped || move_res.double_jumped {
             events.push(GameEvent::PlayerJumped);
-            raw_sounds.push(SoundAt {
-                kind: SoundKind::Footstep(self.world.cell(self.player.pose.cell).floor_mat),
-                cell: self.player.pose.cell,
-                pos: [self.player.pose.x, self.player.pose.y],
-                gain: 0.65,
+            if move_res.wall_jumped || move_res.double_jumped {
+                self.queued_sfx.push("wall_jump_kick".into());
+                self.spawn_particle_burst(
+                    self.player.pose.cell,
+                    [self.player.pose.x, self.player.pose.y, self.player.phys.z + 0.15],
+                    sprite_kind::VFX_DUST_PUFF,
+                    3,
+                    1.1,
+                    0.35,
+                    0.15,
+                    0.12,
+                    0.4,
+                );
+            } else {
+                raw_sounds.push(SoundAt {
+                    kind: SoundKind::Footstep(self.world.cell(self.player.pose.cell).floor_mat),
+                    cell: self.player.pose.cell,
+                    pos: [self.player.pose.x, self.player.pose.y],
+                    gain: 0.65,
+                });
+            }
+        }
+        if move_res.jump_pad_boosted {
+            events.push(GameEvent::JumpPadLaunched {
+                field_id: fired_pad_id.unwrap_or_else(|| "trampoline_pad".into()),
             });
+            self.queued_sfx.push("jump_pad_boing".into());
+            self.spawn_particle_burst(
+                self.player.pose.cell,
+                [self.player.pose.x, self.player.pose.y, self.player.phys.z + 0.10],
+                sprite_kind::VFX_SPARK,
+                6,
+                2.2,
+                0.45,
+                0.35,
+                0.10,
+                1.8,
+            );
+        }
+        if !was_in_water && move_res.in_water {
+            events.push(GameEvent::PlayerWaterEntered);
+            self.queued_sfx.push("water_splash_big".into());
+            self.spawn_particle_burst(
+                self.player.pose.cell,
+                [self.player.pose.x, self.player.pose.y, self.player.phys.z + 0.30],
+                sprite_kind::VFX_WATER_SPLASH,
+                5,
+                1.4,
+                0.50,
+                0.65,
+                0.14,
+                0.8,
+            );
+        }
+        if self.physics.carried_body.is_some() {
+            self.physics.step_carry_grab(
+                &self.world,
+                self.player.pose,
+                self.player.phys.z,
+                self.player.pitch,
+                0.95,
+                dt,
+            );
         }
         if move_res.landed_impact_speed > 0.8 {
             raw_sounds.push(SoundAt {
@@ -1419,6 +1500,29 @@ impl GameSession {
                 PhysicsEvent::BodyPortalMirrored { .. } => {
                     self.queued_sfx.push("mirror_chirality_flip".into());
                 }
+                PhysicsEvent::BodyEnteredWater { cell, pos, .. } => {
+                    self.queued_sfx.push("water_splash_big".into());
+                    self.spawn_particle_burst(
+                        cell,
+                        pos,
+                        sprite_kind::VFX_WATER_SPLASH,
+                        4,
+                        1.3,
+                        0.45,
+                        0.6,
+                        0.12,
+                        0.7,
+                    );
+                }
+                PhysicsEvent::BodyWoke { .. } => {}
+                PhysicsEvent::JumpPadLaunched { field_id, .. } => {
+                    self.queued_sfx.push("jump_pad_boing".into());
+                    events.push(GameEvent::JumpPadLaunched { field_id });
+                }
+                PhysicsEvent::ConstraintBroken { name, .. } => {
+                    self.queued_sfx.push("rope_snap_twang".into());
+                    events.push(GameEvent::ConstraintBroken { name });
+                }
                 PhysicsEvent::ProjectileBounced { cell, pos, .. } => {
                     self.spawn_particle_burst(cell, pos, sprite_kind::VFX_SPARK, 3, 1.8, 0.30, 0.5, 0.08, 1.8);
                 }
@@ -1484,6 +1588,10 @@ impl GameSession {
                                     events.push(GameEvent::ActorDestroyed { actor_id: dead_id });
                                     if er > 0.0 {
                                         pending_explosions.push((ap.cell, [ap.x, ap.y, az], er, ef));
+                                    } else {
+                                        self.queued_sfx.push("crate_wood_smash".into());
+                                        let seed = self.rng.next_u32() as u64;
+                                        self.physics.spawn_shatter_debris(ap.cell, [ap.x, ap.y, az], 5, 2.8, seed);
                                     }
                                 }
                             }
@@ -2054,7 +2162,7 @@ impl GameSession {
             }
         }
 
-        // Render free-standing thrown physics orbs (non-actor rigid bodies)
+        // Render free-standing thrown physics orbs & bouncing shatter debris shards (non-actor rigid bodies)
         for b in &self.physics.bodies {
             if b.actor_id.is_none() && b.tag == "bouncy_orb" {
                 let r = b.shape.radius_xy();
@@ -2068,6 +2176,39 @@ impl GameSession {
                     owner: NO_OWNER,
                     yaw: b.pose.yaw,
                     glow: 1.4,
+                    alpha: 0.95,
+                    near_skip: 0.05,
+                });
+            } else if b.is_debris {
+                let r = b.shape.radius_xy().max(0.04);
+                sprites.push(SpriteInst {
+                    cell: b.pose.cell,
+                    pos: [b.pose.x, b.pose.y, b.z],
+                    half_width: r * 1.4,
+                    height: r * 2.4,
+                    kind: sprite_kind::VFX_DUST_PUFF,
+                    frame: 0,
+                    owner: NO_OWNER,
+                    yaw: b.pose.yaw,
+                    glow: 0.25,
+                    alpha: 0.90,
+                    near_skip: 0.05,
+                });
+            }
+        }
+        // Render glowing anchor nodes for active rope & spring physics constraints!
+        for con in &self.physics.constraints {
+            if !con.broken && matches!(con.kind, manifold_core::world::ConstraintKind::DistanceRope | manifold_core::world::ConstraintKind::SpringDamper) {
+                sprites.push(SpriteInst {
+                    cell: con.anchor_cell,
+                    pos: [con.anchor_pos[0], con.anchor_pos[1], (con.anchor_pos[2] - 0.12).max(0.02)],
+                    half_width: 0.11,
+                    height: 0.22,
+                    kind: sprite_kind::VFX_GRAPPLE_NODE,
+                    frame: ((self.elapsed_secs * 6.0) as u8) & 3,
+                    owner: NO_OWNER,
+                    yaw: 0.0,
+                    glow: 1.5,
                     alpha: 0.95,
                     near_skip: 0.05,
                 });
@@ -2300,7 +2441,7 @@ impl GameSession {
             asset_stats: UiAssetStats {
                 meshes: self.assets.meshes().len(),
                 materials: self.assets.materials.len(),
-                audio_clips: 48,
+                audio_clips: 64,
                 npcs_in_level: self.npcs.iter().filter(|n| n.alive).count(),
                 active_actors: self.actors.iter().filter(|a| a.alive).count(),
                 cells: self.world.len(),
@@ -2451,7 +2592,7 @@ mod tests {
         let mut mgr = LevelManager::builtin_starter();
         let mut ac = manifold_audio::AudioCenter::builtin_starter(22_050);
 
-        assert_eq!(mgr.levels().len(), 8);
+        assert_eq!(mgr.levels().len(), 10);
         assert_eq!(mgr.current_level().id, "euclidean_facility");
         let gen0 = mgr.world_generation();
 

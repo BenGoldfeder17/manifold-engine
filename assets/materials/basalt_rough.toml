@@ -1,0 +1,25 @@
+id = 82
+slug = "basalt_rough"
+category = "masonry"
+display_name = "Fractured Volcanic Black Basalt"
+base_color = [
+    0.17,
+    0.18,
+    0.2,
+]
+secondary_color = [
+    0.09,
+    0.1,
+    0.12,
+]
+roughness = 0.86
+metallic = 0.04
+normal_strength = 2.5
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/basalt_rough_albedo.png"
+normal_map = "textures/basalt_rough_normal.png"
+orm_map = "textures/basalt_rough_orm.png"

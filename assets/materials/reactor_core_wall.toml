@@ -1,0 +1,25 @@
+id = 118
+slug = "reactor_core_wall"
+category = "scifi"
+display_name = "Fusion Containment Reactor Core Wall"
+base_color = [
+    0.18,
+    0.2,
+    0.24,
+]
+secondary_color = [
+    1.0,
+    0.46,
+    0.1,
+]
+roughness = 0.28
+metallic = 0.7
+normal_strength = 2.2
+emissive = [
+    2.3,
+    0.95,
+    0.16,
+]
+albedo_map = "textures/reactor_core_wall_albedo.png"
+normal_map = "textures/reactor_core_wall_normal.png"
+orm_map = "textures/reactor_core_wall_orm.png"

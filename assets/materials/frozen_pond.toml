@@ -1,0 +1,25 @@
+id = 121
+slug = "frozen_pond"
+category = "nature"
+display_name = "Skating-Rink Clear Frozen Pond Ice"
+base_color = [
+    0.68,
+    0.88,
+    0.98,
+]
+secondary_color = [
+    0.9,
+    0.97,
+    1.0,
+]
+roughness = 0.05
+metallic = 0.1
+normal_strength = 1.0
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/frozen_pond_albedo.png"
+normal_map = "textures/frozen_pond_normal.png"
+orm_map = "textures/frozen_pond_orm.png"

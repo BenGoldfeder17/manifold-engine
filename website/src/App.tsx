@@ -18,6 +18,14 @@ const CLONE_CMD = 'git clone https://github.com/BenGoldfeder17/manifold-engine.g
 
 const CLI_SNIPPETS = [
   {
+    id: 'physics-playtest',
+    label: 'physics playtest',
+    cmd: 'cargo run -p manifold-cli -- playtest --script assets/playtests/physics_proving_playtest.toml',
+    out: `{ "passed": true, "total_frames": 57, "peak_jump_z": 1.407, "npcs_count": 3,
+  "constraints_count": 3, "jump_pad_triggered": true, "water_entered": true,
+  "talked_npcs": ["npc_cmdr_sato"], "collected_items": ["grapple_pickup"], "failures": [] }`,
+  },
+  {
     id: 'npc-playtest',
     label: 'npc playtest',
     cmd: 'cargo run -p manifold-cli -- playtest --script assets/playtests/npc_quest_playtest.toml',
@@ -29,23 +37,23 @@ const CLI_SNIPPETS = [
     id: 'validate',
     label: 'levels validate',
     cmd: 'cargo run -p manifold-cli -- levels validate',
-    out: `[OK] nexus_citadel_hub (70 cells · 6 NPCs · Hybrid) · [OK] arctic_anomaly_observatory (50 cells)
-[OK] scifi_reactor_station (55 cells) · [OK] medieval_arcane_sanctum (Hybrid) · [OK] non_euclidean_backrooms (Möbius)
-All 8 registered levels in LevelManager passed validation.`,
+    out: `[OK] physics_proving_grounds (97 cells · Force Fields & Joints) · [OK] zen_garden_sanctuary (87 cells)
+[OK] nexus_citadel_hub (70 cells · 6 NPCs) · [OK] arctic_anomaly_observatory (50 cells) · [OK] scifi_reactor_station
+All 10 registered levels in LevelManager passed validation.`,
   },
   {
     id: 'agree',
     label: 'agree',
-    cmd: 'cargo run -p manifold-cli -- agree --archetype backrooms',
+    cmd: 'cargo run -p manifold-cli -- agree --blueprint assets/levels/physics_proving_grounds.toml',
     out: `CPU/GPU Primary Ray Parity [Vulkan]: 57600/57600 pixels matched (100.00%)
-Max matched distance delta = 0.00001 cells`,
+Max matched distance delta = 0.00003 cells`,
   },
   {
     id: 'bench',
     label: 'bench',
     cmd: 'cargo run -p manifold-cli -- bench --size 1920x1080 --frames 30',
     out: `1920x1080 High RT + FSR/TSR + RCAS (NVIDIA RTX Spark N1X · Vulkan)
-Shader compile: 22.1 ms  ·  Avg frame: 12.37 ms (80.9 FPS)`,
+Ultra shader compile: 24.9 ms  ·  Avg frame: 9.04 ms (110.6 FPS)`,
   },
 ];
 
@@ -158,8 +166,8 @@ export function App() {
 
           <p className="text-base sm:text-xl text-slate-300 max-w-2xl mx-auto font-normal leading-relaxed">
             An Unreal-inspired Rust 3D game engine uniting Euclidean &amp; Non-Euclidean geometry,
-            portal-aware NPCs &amp; branching quests, a pure-Rust glassmorphic GUI, multi-vendor ray tracing,
-            and 447 starter assets — zero GUI editor required.
+            advanced portal-aware 3D physics (force fields, buoyancy, joints &amp; stacking),
+            live NPCs &amp; branching quests, multi-vendor ray tracing, and 836 starter assets — zero GUI editor required.
           </p>
 
           <div className="flex flex-wrap items-center justify-center gap-3.5 pt-2">
@@ -205,8 +213,8 @@ export function App() {
             </h2>
             <p className="text-base text-slate-400 leading-relaxed">
               Every frame below was captured natively by Manifold&apos;s WGSL ray tracer and pure-Rust
-              glassmorphic UI compositor. Switch between all 8 worlds, inspect branching NPC dialogue,
-              the Quest &amp; NPC Codex, draggable Audio Center sliders, or compare live G-buffers.
+              glassmorphic UI compositor. Switch between all 10 worlds — including the new Kinetic Physics
+              Proving Grounds and Sakura Zen Sanctuary — inspect NPC dialogue, or compare live G-buffers.
             </p>
           </Reveal>
 
@@ -226,8 +234,8 @@ export function App() {
           <div className="max-w-6xl mx-auto px-6 py-20 grid grid-cols-2 lg:grid-cols-4 gap-10">
             {[
               ['100.00%', 'CPU / GPU Primary Ray Parity'],
-              ['80.9 FPS', '1080p High RT · 22 ms Compile'],
-              ['447 Files', '100 GLB · 64 PBR · 48 WAV · 12 NPCs'],
+              ['110.6 FPS', '1080p High RT · 25 ms Ultra Compile'],
+              ['836 Files', '200 GLB · 128 PBR · 64 WAV · 20 NPCs'],
               ['15 Crates', 'Pure Rust · #![forbid(unsafe_code)]'],
             ].map(([num, label], i) => (
               <Reveal key={label} delayMs={i * 80} className="space-y-1.5">
@@ -245,28 +253,28 @@ export function App() {
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-12 lg:gap-16 items-center">
             <Reveal className="lg:col-span-5 space-y-6">
               <div className="text-xs font-mono text-sky-400 uppercase tracking-[0.2em]">
-                02 · Portal-Aware 3D Physics
+                02 · Advanced Portal-Aware 3D Physics
               </div>
               <h2 className="text-3xl sm:text-5xl font-display font-bold text-white leading-[1.06]">
-                Euclidean precision. Impossible geometry.
+                Force fields, buoyancy &amp; impossible geometry.
               </h2>
               <p className="text-base text-slate-400 leading-relaxed">
-                Build sunlit R³ facilities or bend space into 5-fold cone singularities, Möbius
-                mirror loops, and TARDIS pocket rooms. Characters jump with coyote time, rigid bodies
-                bounce across portals, and swept projectiles invert chirality automatically.
+                Every material drives real physical friction, bounce, and drag — from glacier ice
+                slides and trampoline launch pads to Archimedes water buoyancy, 0.25G gravity zones,
+                portal-crossing ropes &amp; springs, 3D rigid-body crate stacking, and fracture debris.
               </p>
               <ul className="space-y-2.5 pt-2 text-sm text-slate-300">
                 <li className="flex items-center gap-3">
                   <span className="w-1.5 h-1.5 rounded-full bg-sky-400" />
-                  Character gravity, jump buffering &amp; ledge stepping
+                  128-material surface physics, wall-jump, double-jump &amp; power-slide
                 </li>
                 <li className="flex items-center gap-3">
                   <span className="w-1.5 h-1.5 rounded-full bg-sky-400" />
-                  Swept portal-crossing projectiles &amp; radial shockwaves
+                  Portal-aware Force Fields (0G, Buoyancy, Wind, Vortex, Jump Pads)
                 </li>
                 <li className="flex items-center gap-3">
                   <span className="w-1.5 h-1.5 rounded-full bg-sky-400" />
-                  Portal-aware NPCs, companions &amp; branching dialogue quests
+                  3D crate stacking, sleeping, CCD, ropes/springs &amp; shatter debris
                 </li>
               </ul>
             </Reveal>
@@ -297,8 +305,8 @@ export function App() {
               </h2>
               <p className="text-base text-slate-400 leading-relaxed">
                 Five submix buses, dual-deck equal-power soundtrack crossfading, automatic sidechain
-                ducking, and adaptive AI pursuit tracks — pre-loaded with 48 `.wav` soundtracks,
-                NPC voice synths, quest fanfares, and spatial effects you can audition right here.
+                ducking, and adaptive AI pursuit tracks — pre-loaded with 64 `.wav` soundtracks,
+                kinetic physics foley, NPC voice synths, and spatial effects you can audition right here.
               </p>
               <div className="pt-2 flex flex-wrap gap-2 text-xs font-mono text-slate-400">
                 {['Master', 'Music', 'Ambience', 'Spatial SFX', 'UI'].map((b) => (
@@ -311,20 +319,20 @@ export function App() {
           </div>
         </section>
 
-        {/* ACT IV: 447 STARTER ASSETS MARQUEE */}
+        {/* ACT IV: 836 STARTER ASSETS MARQUEE */}
         <section id="assets" className="py-28 sm:py-36 scroll-mt-12 border-t border-white/[0.06] space-y-12">
           <div className="max-w-6xl mx-auto px-6">
             <Reveal className="max-w-2xl space-y-4">
               <div className="text-xs font-mono text-sky-400 uppercase tracking-[0.2em]">
-                04 · 447-File Starter Content Pack
+                04 · 836-File Starter Content Pack
               </div>
               <h2 className="text-3xl sm:text-5xl font-display font-bold text-white leading-[1.06]">
-                100 models, 64 PBR materials &amp; 12 NPCs ready out of the box.
+                200 models, 128 PBR materials &amp; 20 NPCs ready out of the box.
               </h2>
               <p className="text-base text-slate-400 leading-relaxed">
-                Click any of the 64 baked PBR materials below to inspect its Albedo, Normal, and ORM
-                maps, browse all 100 `.glb` meshes &amp; 12 reusable NPC templates, or drop custom
-                assets into `assets/` with zero wiring.
+                Click any of the 128 baked PBR materials below to inspect its Albedo, Normal, and ORM
+                maps, browse all 200 `.glb` meshes (including 24 animated NPCs/creatures, 16 vehicles
+                &amp; mechs, 16 weapons/gear) &amp; 20 reusable NPC templates, or inspect live physics TOML.
               </p>
             </Reveal>
           </div>

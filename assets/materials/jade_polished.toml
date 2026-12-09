@@ -1,0 +1,25 @@
+id = 76
+slug = "jade_polished"
+category = "luxury_stone"
+display_name = "Imperial Polished Nephrite Jade"
+base_color = [
+    0.16,
+    0.58,
+    0.42,
+]
+secondary_color = [
+    0.46,
+    0.8,
+    0.64,
+]
+roughness = 0.1
+metallic = 0.08
+normal_strength = 0.8
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/jade_polished_albedo.png"
+normal_map = "textures/jade_polished_normal.png"
+orm_map = "textures/jade_polished_orm.png"

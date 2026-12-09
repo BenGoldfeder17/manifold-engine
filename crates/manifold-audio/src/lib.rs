@@ -1068,7 +1068,7 @@ mod tests {
     #[test]
     fn audio_center_plays_music_crossfades_and_mixes_buses() {
         let mut ac = AudioCenter::builtin_starter(22_050);
-        assert_eq!(ac.entries().len(), 48);
+        assert_eq!(ac.entries().len(), 64);
         assert!(ac.play_music("track_helios_cyber_pulse", 0.0));
         assert!(ac.set_ambience("ambient_reactor_drone", 0.0));
         ac.trigger(SoundCue {

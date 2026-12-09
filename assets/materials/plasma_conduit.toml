@@ -1,0 +1,25 @@
+id = 113
+slug = "plasma_conduit"
+category = "scifi"
+display_name = "High-Energy Pulsing Plasma Conduit"
+base_color = [
+    0.14,
+    0.2,
+    0.28,
+]
+secondary_color = [
+    0.22,
+    0.9,
+    1.0,
+]
+roughness = 0.18
+metallic = 0.55
+normal_strength = 1.8
+emissive = [
+    0.35,
+    1.85,
+    2.6,
+]
+albedo_map = "textures/plasma_conduit_albedo.png"
+normal_map = "textures/plasma_conduit_normal.png"
+orm_map = "textures/plasma_conduit_orm.png"

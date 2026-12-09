@@ -1,0 +1,25 @@
+id = 83
+slug = "limestone_carved"
+category = "masonry"
+display_name = "Carved Temple Relief Limestone"
+base_color = [
+    0.78,
+    0.72,
+    0.6,
+]
+secondary_color = [
+    0.5,
+    0.44,
+    0.34,
+]
+roughness = 0.74
+metallic = 0.0
+normal_strength = 2.3
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/limestone_carved_albedo.png"
+normal_map = "textures/limestone_carved_normal.png"
+orm_map = "textures/limestone_carved_orm.png"

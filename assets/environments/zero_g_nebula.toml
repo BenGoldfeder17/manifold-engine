@@ -1,0 +1,39 @@
+id = "zero_g_nebula"
+display_name = "Zero-G Deep Nebula"
+description = "High-altitude orbital laboratory starfield with violet-cyan nebular twilight"
+post_profile = "high_contrast_sci_fi"
+fog_color = [
+    0.03,
+    0.04,
+    0.09,
+]
+fog_density = 0.024
+light_color = [
+    0.88,
+    0.96,
+    1.0,
+]
+
+[sky]
+enabled = true
+zenith_color = [
+    0.02,
+    0.02,
+    0.09,
+]
+horizon_color = [
+    0.16,
+    0.12,
+    0.38,
+]
+sun_dir = [
+    0.35,
+    0.45,
+    0.8216,
+]
+sun_color = [
+    0.76,
+    0.9,
+    1.0,
+]
+sun_intensity = 2.25

@@ -1,0 +1,34 @@
+id = "eva_commander"
+display_name = "Commander Kenji Sato"
+title = "Kinetic Physics Chief"
+faction = "Kinetic Division"
+role = "quest_giver"
+disposition = "friendly"
+default_behavior = "idle"
+mesh_asset = "npc_astronaut"
+health = 140.0
+move_speed = 1.2
+voice_sfx = "npc_voice_synth_friendly"
+portrait_color = [
+    248,
+    194,
+    52,
+]
+greeting = "Welcome to the Proving Grounds! Test the jump pad, low-G dome, and buoyancy pool."
+
+[[sample_dialogue]]
+id = "root"
+text = "Every room here tests a live physics subsystem: kinetic trampolines, 0.25G gravity zones, Archimedes buoyancy, ice friction, and portal-aware ropes."
+
+[[sample_dialogue.choices]]
+label = "Begin the Kinetic Proving Trial."
+
+[[sample_dialogue.choices.actions]]
+type = "start_quest"
+quest_id = "kinetic_proving_trial"
+title = "Kinetic Physics Proving Trial"
+objective = "Test the Jump Pad, Low-G Dome, and recover the Grapple Hook"
+
+[[sample_dialogue.choices]]
+label = "Just exploring the lab."
+actions = []

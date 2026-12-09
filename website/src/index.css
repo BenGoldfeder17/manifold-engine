@@ -75,11 +75,11 @@
 }
 
 .animate-marquee-left {
-  animation: marquee-left 48s linear infinite;
+  animation: marquee-left 96s linear infinite;
 }
 
 .animate-marquee-right {
-  animation: marquee-right 54s linear infinite;
+  animation: marquee-right 108s linear infinite;
 }
 
 .marquee-wrap:hover .animate-marquee-left,

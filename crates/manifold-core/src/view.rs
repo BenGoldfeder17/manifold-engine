@@ -90,7 +90,11 @@ pub mod sprite_kind {
     pub const NPC_QUEST_STAR: u8 = 11;
     pub const VFX_HEAL_RING: u8 = 12;
     pub const VFX_ELECTRIC_ARC: u8 = 13;
-    pub const COUNT: u8 = 14;
+    pub const VFX_WATER_SPLASH: u8 = 14;
+    pub const VFX_DUST_PUFF: u8 = 15;
+    pub const VFX_GRAPPLE_NODE: u8 = 16;
+    pub const VFX_FROST_SHARD: u8 = 17;
+    pub const COUNT: u8 = 18;
 }
 
 pub const MAX_SPRITES: usize = 96;

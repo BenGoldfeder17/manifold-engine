@@ -65,7 +65,7 @@ USAGE:
 
 SUBCOMMANDS:
   info        Enumerate GPUs (NVIDIA, AMD, Apple Silicon, Intel), backends (DX12/Vulkan/Metal) & upscalers
-  bake-assets Materialize 440+ file Starter Content pack (100 .glb models, 64 PBR .toml/.png, 48 .wav SFX & music, 14 skies, 12 NPC templates, 8 levels)
+  bake-assets Materialize 850+ file Starter Content pack (200 .glb models, 128 PBR .toml/.png, 64 .wav SFX & music, 20 skies, 20 NPC templates, 10 levels)
   audio       Inspect the Audio Center catalog (`audio list`) or render a WAV preview (`audio preview <slug>`)
   levels      Inspect the Level Manager playlist (`levels list`) or validate all campaign levels (`levels validate`)
   validate    Compile & lint topological, Euclidean-embedding, collision, and reachability invariants
@@ -1104,6 +1104,8 @@ struct PlaytestStep {
     #[serde(default)]
     teleport_to_npc: Option<String>,
     #[serde(default)]
+    teleport_to_field: Option<String>,
+    #[serde(default)]
     select_dialogue_choice: Option<usize>,
     #[serde(default)]
     capture_shot: Option<String>,
@@ -1128,6 +1130,12 @@ struct PlaytestExpectations {
     #[serde(default)]
     events: Vec<String>,
     #[serde(default)]
+    jump_pad_triggered: Option<bool>,
+    #[serde(default)]
+    water_entered: Option<bool>,
+    #[serde(default)]
+    min_constraints: Option<usize>,
+    #[serde(default)]
     player_alive: Option<bool>,
 }
 
@@ -1140,6 +1148,9 @@ struct PlaytestReport {
     final_cell: u32,
     final_health: f32,
     npcs_count: usize,
+    constraints_count: usize,
+    jump_pad_triggered: bool,
+    water_entered: bool,
     talked_npcs: Vec<String>,
     completed_quests: Vec<String>,
     collected_items: Vec<String>,
@@ -1170,6 +1181,9 @@ fn format_game_event_tag(ev: &GameEvent) -> String {
         GameEvent::QuestStarted { quest_id } => format!("QuestStarted:{quest_id}"),
         GameEvent::QuestCompleted { quest_id } => format!("QuestCompleted:{quest_id}"),
         GameEvent::NpcDefeated { npc_id } => format!("NpcDefeated:{npc_id}"),
+        GameEvent::JumpPadLaunched { field_id } => format!("JumpPadLaunched:{field_id}"),
+        GameEvent::PlayerWaterEntered => "PlayerWaterEntered".into(),
+        GameEvent::ConstraintBroken { name } => format!("ConstraintBroken:{name}"),
     }
 }
 
@@ -1286,6 +1300,8 @@ fn cmd_playtest(args: &[String]) -> Result<(), String> {
     let ui = UiController::new();
     let mut total_frames = 0u32;
     let mut peak_jump_z = session.player.phys.z;
+    let mut jump_pad_triggered = false;
+    let mut water_entered = false;
     let mut recorded_events = Vec::new();
     let mut captured_shots = Vec::new();
     let mut failures = Vec::new();
@@ -1326,6 +1342,26 @@ fn cmd_playtest(args: &[String]) -> Result<(), String> {
                 ));
             }
         }
+        if let Some(field_id) = &step.teleport_to_field {
+            if let Some(ff) = session.physics.fields.iter().find(|f| &f.id == field_id) {
+                let cell = ff.cell;
+                let pos = ff.pos;
+                session.player.pose = manifold_core::world::Pose::new(
+                    cell,
+                    pos[0].clamp(0.08, 0.92),
+                    pos[1].clamp(0.08, 0.92),
+                    session.player.pose.yaw,
+                );
+                session.player.phys.z = session.world.cell(cell).floor.at(pos[0], pos[1]) + 0.02;
+                session.player.phys.vel = [0.0; 3];
+                session.player.phys.grounded = true;
+            } else {
+                failures.push(format!(
+                    "step {step_idx} ('{}'): teleport_to_field '{field_id}' not found",
+                    step.label
+                ));
+            }
+        }
         if let Some(choice_idx) = step.select_dialogue_choice {
             let evs = session.select_dialogue_choice(choice_idx);
             for ev in &evs {
@@ -1356,7 +1392,16 @@ fn cmd_playtest(args: &[String]) -> Result<(), String> {
             let out = session.step(&input, dt);
             total_frames += 1;
             peak_jump_z = peak_jump_z.max(session.player.phys.z);
+            if session.player.phys.in_water {
+                water_entered = true;
+            }
             for ev in &out.events {
+                if matches!(ev, GameEvent::JumpPadLaunched { .. }) {
+                    jump_pad_triggered = true;
+                }
+                if matches!(ev, GameEvent::PlayerWaterEntered) {
+                    water_entered = true;
+                }
                 recorded_events.push(format_game_event_tag(ev));
             }
             if let Some((ctx, renderer)) = &mut gpu_ctx_renderer {
@@ -1520,6 +1565,28 @@ fn cmd_playtest(args: &[String]) -> Result<(), String> {
             failures.push(format!("expected event '{req_ev}' was never emitted"));
         }
     }
+    if let Some(want_pad) = script.expect.jump_pad_triggered
+        && jump_pad_triggered != want_pad
+    {
+        failures.push(format!(
+            "expected jump_pad_triggered={want_pad}, got {jump_pad_triggered}"
+        ));
+    }
+    if let Some(want_water) = script.expect.water_entered
+        && water_entered != want_water
+    {
+        failures.push(format!(
+            "expected water_entered={want_water}, got {water_entered}"
+        ));
+    }
+    if let Some(min_con) = script.expect.min_constraints
+        && session.physics.constraints.len() < min_con
+    {
+        failures.push(format!(
+            "expected at least {min_con} physics constraints, found {}",
+            session.physics.constraints.len()
+        ));
+    }
     if let Some(want_alive) = script.expect.player_alive {
         let is_alive = session.player.health > 0.0
             && session.status != manifold_core::view::GameStatus::GameOver;
@@ -1539,6 +1606,9 @@ fn cmd_playtest(args: &[String]) -> Result<(), String> {
         final_cell: session.player.pose.cell,
         final_health: session.player.health,
         npcs_count: session.npcs.len(),
+        constraints_count: session.physics.constraints.len(),
+        jump_pad_triggered,
+        water_entered,
         talked_npcs,
         completed_quests,
         collected_items: session.collected_items.iter().cloned().collect(),

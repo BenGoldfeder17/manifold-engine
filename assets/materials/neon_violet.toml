@@ -1,0 +1,25 @@
+id = 112
+slug = "neon_violet"
+category = "scifi"
+display_name = "Emissive Ultraviolet Portal Trim"
+base_color = [
+    0.64,
+    0.24,
+    1.0,
+]
+secondary_color = [
+    0.14,
+    0.12,
+    0.2,
+]
+roughness = 0.22
+metallic = 0.35
+normal_strength = 1.0
+emissive = [
+    1.45,
+    0.42,
+    2.5,
+]
+albedo_map = "textures/neon_violet_albedo.png"
+normal_map = "textures/neon_violet_normal.png"
+orm_map = "textures/neon_violet_orm.png"

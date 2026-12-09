@@ -1,0 +1,25 @@
+id = 87
+slug = "birch_plywood"
+category = "wood"
+display_name = "Scandinavian Blonde Birch Plywood"
+base_color = [
+    0.8,
+    0.69,
+    0.52,
+]
+secondary_color = [
+    0.64,
+    0.52,
+    0.36,
+]
+roughness = 0.48
+metallic = 0.0
+normal_strength = 1.2
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/birch_plywood_albedo.png"
+normal_map = "textures/birch_plywood_normal.png"
+orm_map = "textures/birch_plywood_orm.png"

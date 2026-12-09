@@ -1,15 +1,25 @@
-//! Portal-aware 3D dynamic rigid bodies, swept projectiles, raycast hitboxes, radial explosions, and trigger volumes.
+//! Portal-aware 3D dynamic rigid bodies, 4-iteration 3D stacking & cross-portal collisions,
+//! force fields (buoyancy, low-G, wind, vortex, jump pads), constraints (ropes, springs, rails, motors),
+//! gravity-gun object carrying, shatter debris, swept projectiles, raycast hitboxes, radial explosions, and triggers.
 
-use crate::character::DEFAULT_GRAVITY;
+use crate::character::{CharacterEnv, DEFAULT_GRAVITY};
+use crate::constraints::{ConstraintId, PhysicsConstraint, solve_constraints};
+use crate::fields::{FieldSample, ForceField, sample_fields_at};
+use crate::materials::surface_physics;
 use manifold_core::consts::mat;
 use manifold_core::march::{Surf, march, snap_to_edge};
+use manifold_core::rng::Rng;
 use manifold_core::solid::{cell_boxes, edge_blocks};
-use manifold_core::topo::{V2, edge_coords, exit_edge, pass_sight, unfold, xf_of};
-use manifold_core::world::{CellId, Pose, World};
+use manifold_core::topo::{V2, Xf, edge_coords, exit_edge, pass_sight, unfold, xf_of};
+use manifold_core::world::{CellId, ConstraintDef, ForceFieldDef, Pose, World};
 use serde::{Deserialize, Serialize};
 
 pub type BodyId = u32;
 pub type ProjectileId = u32;
+
+fn default_buoyancy() -> f32 {
+    1.35
+}
 
 /// Analytic 3D collision volume for a dynamic or static rigid body.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -38,7 +48,7 @@ impl ColliderShape {
     }
 }
 
-/// Portal-aware 3D rigid body (crates, barrels, bouncing orbs, actor hitboxes, pushable props).
+/// Portal-aware 3D rigid body (stackable crates, buoyant barrels, bouncing orbs, shatter debris, actor hitboxes).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RigidBody {
     pub id: BodyId,
@@ -59,6 +69,25 @@ pub struct RigidBody {
     pub gravity_scale: f32,
     pub grounded: bool,
     pub can_be_pushed: bool,
+    /// True when the body has settled at rest and is skipped until disturbed.
+    #[serde(default)]
+    pub sleeping: bool,
+    #[serde(default)]
+    pub sleep_timer: f32,
+    /// Visual impact wobble angles (radians) damped back to 0 over time.
+    #[serde(default)]
+    pub tilt_pitch: f32,
+    #[serde(default)]
+    pub tilt_roll: f32,
+    /// Archimedes buoyancy ratio (`> 1.0` floats in water, `< 1.0` sinks slowly).
+    #[serde(default = "default_buoyancy")]
+    pub buoyancy: f32,
+    #[serde(default)]
+    pub is_debris: bool,
+    #[serde(default)]
+    pub lifetime: Option<f32>,
+    #[serde(default)]
+    pub in_water: bool,
 }
 
 impl RigidBody {
@@ -87,6 +116,14 @@ impl RigidBody {
             gravity_scale: 1.0,
             grounded: false,
             can_be_pushed: true,
+            sleeping: false,
+            sleep_timer: 0.0,
+            tilt_pitch: 0.0,
+            tilt_roll: 0.0,
+            buoyancy: default_buoyancy(),
+            is_debris: false,
+            lifetime: None,
+            in_water: false,
         }
     }
 
@@ -113,6 +150,52 @@ impl RigidBody {
             gravity_scale: 0.0,
             grounded: true,
             can_be_pushed: false,
+            sleeping: true,
+            sleep_timer: 0.0,
+            tilt_pitch: 0.0,
+            tilt_roll: 0.0,
+            buoyancy: 0.0,
+            is_debris: false,
+            lifetime: None,
+            in_water: false,
+        }
+    }
+
+    /// Construct a lightweight bouncing fracture/shatter debris shard with automatic lifetime expiry.
+    pub fn debris_shard(
+        id: BodyId,
+        pose: Pose,
+        z: f32,
+        vel: [f32; 3],
+        radius: f32,
+        lifetime: f32,
+    ) -> Self {
+        Self {
+            id,
+            tag: "debris".into(),
+            actor_id: None,
+            pose,
+            z,
+            vel,
+            ang_vel_yaw: (vel[0] - vel[1]) * 3.5,
+            shape: ColliderShape::Box {
+                half_extents: [radius, radius, radius * 0.65],
+            },
+            mass: 0.45,
+            restitution: 0.42,
+            friction: 0.72,
+            linear_damping: 0.18,
+            gravity_scale: 1.0,
+            grounded: false,
+            can_be_pushed: false,
+            sleeping: false,
+            sleep_timer: 0.0,
+            tilt_pitch: 0.25,
+            tilt_roll: -0.20,
+            buoyancy: 1.1,
+            is_debris: true,
+            lifetime: Some(lifetime.max(0.5)),
+            in_water: false,
         }
     }
 
@@ -126,6 +209,13 @@ impl RigidBody {
 
     pub fn center_xyz(&self) -> [f32; 3] {
         [self.pose.x, self.pose.y, self.z + self.shape.height() * 0.5]
+    }
+
+    pub fn wake(&mut self) {
+        if self.inv_mass() > 0.0 {
+            self.sleeping = false;
+            self.sleep_timer = 0.0;
+        }
     }
 }
 
@@ -175,6 +265,22 @@ pub enum PhysicsEvent {
     BodyPortalMirrored {
         body_id: BodyId,
         mirrored: bool,
+    },
+    BodyEnteredWater {
+        body_id: BodyId,
+        cell: CellId,
+        pos: [f32; 3],
+    },
+    BodyWoke {
+        body_id: BodyId,
+    },
+    JumpPadLaunched {
+        field_id: String,
+        body_id: Option<BodyId>,
+    },
+    ConstraintBroken {
+        constraint_id: ConstraintId,
+        name: String,
     },
     ProjectileBounced {
         projectile_id: ProjectileId,
@@ -247,15 +353,19 @@ pub struct ExplosionHit {
     pub impulse: [f32; 3],
 }
 
-/// Unified portal-aware 3D physics world owning dynamic rigid bodies, projectiles, and trigger volumes.
+/// Unified portal-aware 3D physics world owning dynamic rigid bodies, force fields, constraints, projectiles, and triggers.
 #[derive(Clone, Debug, Default)]
 pub struct PhysicsWorld {
     pub gravity: f32,
     pub bodies: Vec<RigidBody>,
+    pub fields: Vec<ForceField>,
+    pub constraints: Vec<PhysicsConstraint>,
     pub projectiles: Vec<Projectile>,
     pub triggers: Vec<TriggerVolume>,
+    pub carried_body: Option<BodyId>,
     next_body_id: BodyId,
     next_proj_id: ProjectileId,
+    next_constraint_id: ConstraintId,
 }
 
 impl PhysicsWorld {
@@ -263,10 +373,14 @@ impl PhysicsWorld {
         Self {
             gravity: DEFAULT_GRAVITY,
             bodies: Vec::new(),
+            fields: Vec::new(),
+            constraints: Vec::new(),
             projectiles: Vec::new(),
             triggers: Vec::new(),
+            carried_body: None,
             next_body_id: 1,
             next_proj_id: 1,
+            next_constraint_id: 1,
         }
     }
 
@@ -279,12 +393,24 @@ impl PhysicsWorld {
     }
 
     pub fn remove_body(&mut self, id: BodyId) {
+        if self.carried_body == Some(id) {
+            self.carried_body = None;
+        }
         self.bodies.retain(|b| b.id != id);
+        self.constraints
+            .retain(|c| c.body_a != id && c.body_b != Some(id));
     }
 
     pub fn remove_body_by_actor(&mut self, actor_id: &str) {
-        self.bodies
-            .retain(|b| b.actor_id.as_deref() != Some(actor_id));
+        let removed_ids: Vec<BodyId> = self
+            .bodies
+            .iter()
+            .filter(|b| b.actor_id.as_deref() == Some(actor_id))
+            .map(|b| b.id)
+            .collect();
+        for id in removed_ids {
+            self.remove_body(id);
+        }
     }
 
     pub fn body(&self, id: BodyId) -> Option<&RigidBody> {
@@ -307,6 +433,49 @@ impl PhysicsWorld {
             .find(|b| b.actor_id.as_deref() == Some(actor_id))
     }
 
+    pub fn add_field(&mut self, field: ForceField) {
+        self.fields.push(field);
+    }
+
+    pub fn add_field_def(&mut self, def: &ForceFieldDef) {
+        self.fields.push(ForceField::from_def(def));
+    }
+
+    pub fn add_constraint(&mut self, mut c: PhysicsConstraint) -> ConstraintId {
+        let id = self.next_constraint_id;
+        self.next_constraint_id += 1;
+        c.id = id;
+        self.constraints.push(c);
+        id
+    }
+
+    /// Resolve actor IDs from a declarative [`ConstraintDef`] and register a live physics constraint.
+    pub fn add_constraint_from_def(&mut self, def: &ConstraintDef) -> Option<ConstraintId> {
+        let body_a = self.body_by_actor(&def.actor_a)?.id;
+        let body_b = def
+            .actor_b
+            .as_deref()
+            .and_then(|aid| self.body_by_actor(aid))
+            .map(|b| b.id);
+        let c = PhysicsConstraint {
+            id: 0,
+            name: def.id.clone(),
+            kind: def.kind,
+            body_a,
+            body_b,
+            anchor_cell: def.anchor_cell,
+            anchor_pos: def.anchor_pos,
+            rest_length: def.rest_length,
+            stiffness: def.stiffness,
+            damping: def.damping,
+            break_force: def.break_force,
+            axis: def.axis,
+            broken: false,
+            last_tension: 0.0,
+        };
+        Some(self.add_constraint(c))
+    }
+
     pub fn spawn_projectile(&mut self, mut proj: Projectile) -> ProjectileId {
         let id = self.next_proj_id;
         self.next_proj_id += 1;
@@ -319,14 +488,222 @@ impl PhysicsWorld {
         self.triggers.push(trigger);
     }
 
-    /// Apply an instantaneous impulse to a rigid body (if dynamic).
+    /// Spawn a deterministic radial burst of bouncing fracture/shatter debris shards!
+    pub fn spawn_shatter_debris(
+        &mut self,
+        cell: CellId,
+        pos: [f32; 3],
+        count: usize,
+        spread_speed: f32,
+        seed: u64,
+    ) -> Vec<BodyId> {
+        let mut rng = Rng::new(seed ^ 0x51A7_7E2D);
+        let mut ids = Vec::with_capacity(count);
+        for _ in 0..count.min(24) {
+            let ang = rng.range_f32(0.0, std::f32::consts::TAU);
+            let spd = rng.range_f32(0.35, 1.0) * spread_speed.max(0.5);
+            let vz = rng.range_f32(0.8, 2.2) * (spread_speed * 0.45).max(0.6);
+            let ox = rng.range_f32(-0.08, 0.08);
+            let oy = rng.range_f32(-0.08, 0.08);
+            let r = rng.range_f32(0.03, 0.065);
+            let life = rng.range_f32(2.6, 5.2);
+            let shard = RigidBody::debris_shard(
+                0,
+                Pose::new(
+                    cell,
+                    (pos[0] + ox).clamp(0.05, 0.95),
+                    (pos[1] + oy).clamp(0.05, 0.95),
+                    ang,
+                ),
+                (pos[2] + rng.range_f32(0.02, 0.16)).max(0.02),
+                [ang.cos() * spd, ang.sin() * spd, vz],
+                r,
+                life,
+            );
+            ids.push(self.add_body(shard));
+        }
+        ids
+    }
+
+    /// Pick up a dynamic rigid body with the portal-aware gravity-grabber.
+    pub fn grab_body(&mut self, body_id: BodyId) -> bool {
+        if let Some(b) = self.body_mut(body_id)
+            && b.inv_mass() > 0.0
+            && b.can_be_pushed
+        {
+            b.wake();
+            b.grounded = false;
+            self.carried_body = Some(body_id);
+            return true;
+        }
+        false
+    }
+
+    /// Drop or throw the currently carried rigid body.
+    pub fn release_carried_body(&mut self, throw_vel: Option<[f32; 3]>) -> Option<BodyId> {
+        let bid = self.carried_body.take()?;
+        if let Some(b) = self.body_mut(bid) {
+            b.wake();
+            if let Some(tv) = throw_vel {
+                b.vel = tv;
+            }
+        }
+        Some(bid)
+    }
+
+    /// PD spring-damper controller floating the carried object in front of the player across portals!
+    pub fn step_carry_grab(
+        &mut self,
+        world: &World,
+        player_pose: Pose,
+        player_z: f32,
+        look_pitch: f32,
+        hold_dist: f32,
+        dt: f32,
+    ) {
+        let Some(bid) = self.carried_body else {
+            return;
+        };
+        if (player_pose.cell as usize) >= world.len() || dt <= 1e-6 {
+            return;
+        }
+        let Some(idx) = self.bodies.iter().position(|b| b.id == bid) else {
+            self.carried_body = None;
+            return;
+        };
+        // Compute target hold point in player's root chart
+        let fwd_xy = [
+            player_pose.yaw.cos() * look_pitch.cos(),
+            player_pose.yaw.sin() * look_pitch.cos(),
+        ];
+        let target_root = [
+            player_pose.x + fwd_xy[0] * hold_dist,
+            player_pose.y + fwd_xy[1] * hold_dist,
+            player_z + 0.55 + look_pitch.sin() * hold_dist * 0.75,
+        ];
+
+        let unfolded = unfold(world, player_pose.cell, 2, 24, pass_sight);
+        let body_cell = self.bodies[idx].pose.cell;
+        let Some(u) = unfolded.iter().find(|u| u.cell == body_cell) else {
+            // Lost portal sightline: gently release
+            self.carried_body = None;
+            return;
+        };
+        let from_root = u.to_root.inverse();
+        let target_local_xy = from_root.point([target_root[0], target_root[1]]);
+        let target_local_z = target_root[2] - u.to_root.dz;
+
+        let b = &mut self.bodies[idx];
+        let bc = b.center_xyz();
+        let err = [
+            target_local_xy[0] - bc[0],
+            target_local_xy[1] - bc[1],
+            target_local_z - bc[2],
+        ];
+        // Critically damped PD spring pulling the body smoothly to the hold point
+        let kp = 22.0;
+        let kd = 7.5;
+        b.vel[0] += (err[0] * kp - b.vel[0] * kd) * dt;
+        b.vel[1] += (err[1] * kp - b.vel[1] * kd) * dt;
+        b.vel[2] += (err[2] * kp - b.vel[2] * kd + self.gravity * b.gravity_scale) * dt;
+        b.grounded = false;
+        b.wake();
+    }
+
+    /// Compute highest walkable top surface `z` from dynamic rigid bodies beneath the player (for standing on crates!).
+    pub fn player_support_z(
+        &self,
+        world: &World,
+        player_pose: Pose,
+        player_z: f32,
+        player_radius: f32,
+        step_up: f32,
+    ) -> Option<f32> {
+        if (player_pose.cell as usize) >= world.len() || self.bodies.is_empty() {
+            return None;
+        }
+        let unfolded = unfold(world, player_pose.cell, 1, 12, pass_sight);
+        let mut best: Option<f32> = None;
+        for b in &self.bodies {
+            if b.is_debris || Some(b.id) == self.carried_body {
+                continue;
+            }
+            let Some(u) = unfolded.iter().find(|u| u.cell == b.pose.cell) else {
+                continue;
+            };
+            let b_xy = u.to_root.point([b.pose.x, b.pose.y]);
+            let b_top = b.z + b.shape.height() + u.to_root.dz;
+            let dx = player_pose.x - b_xy[0];
+            let dy = player_pose.y - b_xy[1];
+            let reach = b.shape.radius_xy() + player_radius * 0.65;
+            if dx * dx + dy * dy <= reach * reach
+                && b_top <= player_z + step_up
+                && b_top >= player_z - 0.18
+            {
+                best = Some(best.map_or(b_top, |v| v.max(b_top)));
+            }
+        }
+        best
+    }
+
+    /// Sample all active force fields and dynamic crate floors for the player controller.
+    pub fn sample_player_environment(
+        &mut self,
+        world: &World,
+        player_pose: Pose,
+        player_z: f32,
+        player_radius: f32,
+        player_height: f32,
+        dt: f32,
+    ) -> (CharacterEnv, Option<String>) {
+        for f in &mut self.fields {
+            if f.player_cooldown > 0.0 {
+                f.player_cooldown = (f.player_cooldown - dt).max(0.0);
+            }
+        }
+        let sample = sample_fields_at(
+            world,
+            &self.fields,
+            player_pose.cell,
+            [player_pose.x, player_pose.y, player_z],
+            player_height,
+            true,
+        );
+        let mut fired_pad_id = None;
+        let jump_pad_launch = if let Some((fid, launch)) = sample.jump_pad_launch {
+            if let Some(f) = self.fields.iter_mut().find(|f| f.id == fid) {
+                f.player_cooldown = 0.28;
+            }
+            fired_pad_id = Some(fid);
+            Some(launch)
+        } else {
+            None
+        };
+        let dynamic_floor_z =
+            self.player_support_z(world, player_pose, player_z, player_radius, 0.24);
+        (
+            CharacterEnv {
+                gravity_scale: sample.gravity_scale,
+                field_accel: sample.accel,
+                water_submersion: sample.water_submersion,
+                jump_pad_launch,
+                dynamic_floor_z,
+            },
+            fired_pad_id,
+        )
+    }
+
+    /// Apply an instantaneous impulse to a rigid body (if dynamic), waking it immediately.
     pub fn apply_impulse(&mut self, id: BodyId, impulse: [f32; 3]) {
         if let Some(b) = self.body_mut(id) {
             let im = b.inv_mass();
             if im > 0.0 {
+                b.wake();
                 b.vel[0] += impulse[0] * im;
                 b.vel[1] += impulse[1] * im;
                 b.vel[2] += impulse[2] * im;
+                b.tilt_pitch = (b.tilt_pitch + impulse[0] * im * 0.08).clamp(-0.35, 0.35);
+                b.tilt_roll = (b.tilt_roll + impulse[1] * im * 0.08).clamp(-0.35, 0.35);
                 if impulse[2] > 0.05 {
                     b.grounded = false;
                 }
@@ -373,7 +750,6 @@ impl PhysicsWorld {
             } else {
                 [0.0, 0.0, 1.0]
             };
-            // Map blast direction from `center_cell` root chart back into `body.pose.cell`'s local chart!
             let from_root = u.to_root.inverse();
             let local_xy = from_root.dir([dir_root[0], dir_root[1]]);
             let imp = [
@@ -383,9 +759,13 @@ impl PhysicsWorld {
             ];
             let im = body.inv_mass();
             if im > 0.0 {
+                body.wake();
                 body.vel[0] += imp[0] * im;
                 body.vel[1] += imp[1] * im;
                 body.vel[2] += imp[2] * im;
+                body.ang_vel_yaw += (local_xy[0] - local_xy[1]) * falloff * 3.2;
+                body.tilt_pitch = (local_xy[0] * 0.25 * falloff).clamp(-0.35, 0.35);
+                body.tilt_roll = (local_xy[1] * 0.25 * falloff).clamp(-0.35, 0.35);
                 body.grounded = false;
             }
             hits.push(ExplosionHit {
@@ -463,7 +843,6 @@ impl PhysicsWorld {
         };
         let mut best_t = best.as_ref().map(|h| h.dist).unwrap_or(max_dist);
 
-        // Walk ray cell-by-cell through portals and test every RigidBody inside each visited cell!
         let mut cell = start_cell;
         let mut o = origin;
         let mut rd = d;
@@ -496,7 +875,7 @@ impl PhysicsWorld {
             let seg_limit = t_exit.min(best_t - t_total);
 
             for b in &self.bodies {
-                if b.pose.cell != cell {
+                if b.pose.cell != cell || b.is_debris {
                     continue;
                 }
                 if let Some(ign) = ignore_actor
@@ -543,7 +922,8 @@ impl PhysicsWorld {
         best
     }
 
-    /// Advance all dynamic rigid bodies, body-vs-body + player-vs-body pushing, projectiles, and triggers by `dt`.
+    /// Advance all dynamic rigid bodies, force fields, 3D stacking & cross-portal collisions,
+    /// constraints, swept projectiles, debris expiry, and trigger volumes by `dt`.
     pub fn step(
         &mut self,
         world: &World,
@@ -560,20 +940,53 @@ impl PhysicsWorld {
             return events;
         }
 
-        // 1. Step every dynamic rigid body against walls, floors, ceilings, props, and portals
+        // 0. Expire timed shatter debris shards
+        self.bodies.retain_mut(|b| {
+            if let Some(ref mut life) = b.lifetime {
+                *life -= dt;
+                *life > 0.0
+            } else {
+                true
+            }
+        });
+
+        // 1. Integrate every dynamic rigid body with force fields, buoyancy, surface physics & CCD sub-stepping
         let gravity = self.gravity;
+        let fields_snapshot = &self.fields;
         for body in &mut self.bodies {
             if body.inv_mass() == 0.0 || (body.pose.cell as usize) >= world.len() {
                 continue;
             }
-            step_rigid_body(world, body, gravity, dt, &mut events);
+            let sample = sample_fields_at(
+                world,
+                fields_snapshot,
+                body.pose.cell,
+                [body.pose.x, body.pose.y, body.z],
+                body.shape.height(),
+                false,
+            );
+            let field_active = sample.water_submersion > 0.05
+                || sample.jump_pad_launch.is_some()
+                || sample.in_gravity_zone
+                || (sample.accel[0].abs() + sample.accel[1].abs() + sample.accel[2].abs()) > 0.05;
+            if body.sleeping && !field_active {
+                // Keep visual wobble smoothly decaying while sleeping
+                body.tilt_pitch *= (1.0 - 8.0 * dt).clamp(0.0, 1.0);
+                body.tilt_roll *= (1.0 - 8.0 * dt).clamp(0.0, 1.0);
+                continue;
+            }
+            if body.sleeping && field_active {
+                body.wake();
+                events.push(PhysicsEvent::BodyWoke { body_id: body.id });
+            }
+            step_rigid_body(world, body, gravity, &sample, dt, &mut events);
         }
 
         // 2. Player pushing dynamic rigid bodies (portal-unfolded around player!)
         if (player_pose.cell as usize) < world.len() {
             let unfolded = unfold(world, player_pose.cell, 2, 16, pass_sight);
             for body in &mut self.bodies {
-                if !body.can_be_pushed || body.inv_mass() == 0.0 {
+                if !body.can_be_pushed || body.inv_mass() == 0.0 || Some(body.id) == self.carried_body {
                     continue;
                 }
                 let Some(u) = unfolded.iter().find(|u| u.cell == body.pose.cell) else {
@@ -582,7 +995,8 @@ impl PhysicsWorld {
                 let b_root_xy = u.to_root.point([body.pose.x, body.pose.y]);
                 let b_root_z = body.z + u.to_root.dz;
                 let bh = body.shape.height();
-                if player_z + player_height < b_root_z || b_root_z + bh < player_z {
+                // Don't horizontally push a crate the player is cleanly standing on top of!
+                if player_z >= b_root_z + bh - 0.14 || player_z + player_height < b_root_z {
                     continue;
                 }
                 let dx = b_root_xy[0] - player_pose.x;
@@ -596,76 +1010,262 @@ impl PhysicsWorld {
                     let pen = min_d - dist;
                     let from_root = u.to_root.inverse();
                     let ldir = from_root.dir([nx, ny]);
-                    // Push body smoothly out of overlap + impart player momentum
+                    if body.sleeping {
+                        body.wake();
+                        events.push(PhysicsEvent::BodyWoke { body_id: body.id });
+                    }
                     body.pose.x += ldir[0] * pen * 0.75;
                     body.pose.y += ldir[1] * pen * 0.75;
                     let p_speed = (player_vel[0] * nx + player_vel[1] * ny).max(0.8);
                     body.vel[0] += ldir[0] * p_speed * 0.65;
                     body.vel[1] += ldir[1] * p_speed * 0.65;
+                    body.tilt_pitch = (ldir[0] * 0.14).clamp(-0.3, 0.3);
+                    body.tilt_roll = (ldir[1] * 0.14).clamp(-0.3, 0.3);
                     resolve_body_portal_crossings(world, body, &mut events);
                 }
             }
         }
 
-        // 3. Body-vs-Body elastic impulse collisions (same cell or across adjacent open portals)
+        // 3. 4-iteration 3D Stacking & Cross-Portal Body-vs-Body Solver
         let n = self.bodies.len();
-        for i in 0..n {
-            for j in (i + 1)..n {
-                let (left, right) = self.bodies.split_at_mut(j);
-                let a = &mut left[i];
-                let b = &mut right[0];
-                let inv_sum = a.inv_mass() + b.inv_mass();
-                if inv_sum <= 0.0 || a.pose.cell != b.pose.cell {
-                    continue;
-                }
-                let ha = a.shape.height();
-                let hb = b.shape.height();
-                if a.z + ha < b.z || b.z + hb < a.z {
-                    continue;
-                }
-                let dx = b.pose.x - a.pose.x;
-                let dy = b.pose.y - a.pose.y;
-                let min_d = a.shape.radius_xy() + b.shape.radius_xy();
-                let d2 = dx * dx + dy * dy;
-                if d2 < min_d * min_d {
+        for iter in 0..4 {
+            for i in 0..n {
+                for j in (i + 1)..n {
+                    let (left, right) = self.bodies.split_at_mut(j);
+                    let a = &mut left[i];
+                    let b = &mut right[0];
+                    if a.is_debris && b.is_debris {
+                        continue;
+                    }
+                    let inv_sum = a.inv_mass() + b.inv_mass();
+                    if inv_sum <= 0.0 || (a.sleeping && b.sleeping) {
+                        continue;
+                    }
+                    if (a.pose.cell as usize) >= world.len() || (b.pose.cell as usize) >= world.len() {
+                        continue;
+                    }
+
+                    // Determine transform `b_to_a` (Identity if same cell, or 1-hop open portal transform!)
+                    let b_to_a: Xf = if a.pose.cell == b.pose.cell {
+                        Xf::IDENTITY
+                    } else if let Some(xf) = direct_portal_xf(world, b.pose.cell, a.pose.cell) {
+                        xf
+                    } else {
+                        continue;
+                    };
+
+                    let b_in_a_xy = b_to_a.point([b.pose.x, b.pose.y]);
+                    let b_in_a_z = b.z + b_to_a.dz;
+                    let ha = a.shape.height();
+                    let hb = b.shape.height();
+
+                    // Vertical overlap test
+                    let z_overlap = (a.z + ha).min(b_in_a_z + hb) - a.z.max(b_in_a_z);
+                    if z_overlap <= 0.0 {
+                        continue;
+                    }
+
+                    // Horizontal circle/box overlap test
+                    let dx = b_in_a_xy[0] - a.pose.x;
+                    let dy = b_in_a_xy[1] - a.pose.y;
+                    let min_d = a.shape.radius_xy() + b.shape.radius_xy();
+                    let d2 = dx * dx + dy * dy;
+                    if d2 >= min_d * min_d {
+                        continue;
+                    }
+
                     let dist = d2.sqrt().max(1e-4);
-                    let nx = dx / dist;
-                    let ny = dy / dist;
-                    let pen = min_d - dist;
+                    let xy_pen = min_d - dist;
                     let ima = a.inv_mass();
                     let imb = b.inv_mass();
                     let share_a = ima / inv_sum;
                     let share_b = imb / inv_sum;
-                    a.pose.x -= nx * pen * share_a;
-                    a.pose.y -= ny * pen * share_a;
-                    b.pose.x += nx * pen * share_b;
-                    b.pose.y += ny * pen * share_b;
 
-                    let rvx = b.vel[0] - a.vel[0];
-                    let rvy = b.vel[1] - a.vel[1];
-                    let vn = rvx * nx + rvy * ny;
-                    if vn < 0.0 {
-                        let e = a.restitution.max(b.restitution);
-                        let j_imp = -(1.0 + e) * vn / inv_sum;
-                        a.vel[0] -= nx * j_imp * ima;
-                        a.vel[1] -= ny * j_imp * ima;
-                        b.vel[0] += nx * j_imp * imb;
-                        b.vel[1] += ny * j_imp * imb;
-                        if -vn > 0.65 {
-                            events.push(PhysicsEvent::BodyImpact {
-                                body_a: a.id,
-                                body_b: Some(b.id),
-                                impact_speed: -vn,
-                                cell: a.pose.cell,
-                                pos: [0.5 * (a.pose.x + b.pose.x), 0.5 * (a.pose.y + b.pose.y), a.z],
-                            });
+                    // Decide whether this is a vertical stacking contact or a side collision!
+                    if z_overlap < xy_pen * 0.85 + 0.06 {
+                        // Vertical 3D Stacking Contact (B rests on A, or A rests on B!)
+                        let b_above = (b_in_a_z + hb * 0.5) >= (a.z + ha * 0.5);
+                        let nz = if b_above { 1.0 } else { -1.0 };
+                        // When the lower body is grounded on the floor/stack, the floor provides infinite upward support!
+                        let eff_ima = if b_above && a.grounded && a.vel[2] <= 0.02 {
+                            0.0
+                        } else {
+                            ima
+                        };
+                        let eff_imb = if !b_above && b.grounded && b.vel[2] <= 0.02 {
+                            0.0
+                        } else {
+                            imb
+                        };
+                        let eff_inv_sum = eff_ima + eff_imb;
+                        let (z_share_a, z_share_b, z_inv_sum) = if eff_inv_sum > 1e-6 {
+                            (eff_ima / eff_inv_sum, eff_imb / eff_inv_sum, eff_inv_sum)
+                        } else {
+                            (share_a, share_b, inv_sum)
+                        };
+                        let bias = z_overlap;
+                        a.z -= nz * bias * z_share_a;
+                        b.z += nz * bias * z_share_b;
+
+                        let rvz = b.vel[2] - a.vel[2];
+                        let vn = rvz * nz;
+                        if vn < 0.0 {
+                            // Low restitution for stable stacking when impact speed is modest
+                            let e = if -vn < 0.65 {
+                                0.0
+                            } else {
+                                a.restitution.min(b.restitution) * 0.55
+                            };
+                            let j_imp = -(1.0 + e) * vn / z_inv_sum;
+                            a.vel[2] -= nz * j_imp * eff_ima;
+                            b.vel[2] += nz * j_imp * eff_imb;
+
+                            if iter == 0 && -vn > 0.75 {
+                                if a.sleeping {
+                                    a.wake();
+                                    events.push(PhysicsEvent::BodyWoke { body_id: a.id });
+                                }
+                                if b.sleeping {
+                                    b.wake();
+                                    events.push(PhysicsEvent::BodyWoke { body_id: b.id });
+                                }
+                                events.push(PhysicsEvent::BodyImpact {
+                                    body_a: a.id,
+                                    body_b: Some(b.id),
+                                    impact_speed: -vn,
+                                    cell: a.pose.cell,
+                                    pos: [a.pose.x, a.pose.y, if b_above { a.z + ha } else { a.z }],
+                                });
+                            }
                         }
+
+                        // Transfer tangential resting friction & mark upper body grounded!
+                        if b_above && b.vel[2].abs() < 0.25 {
+                            b.grounded = true;
+                            let b_vel_a = b_to_a.dir([b.vel[0], b.vel[1]]);
+                            let rel_vx = b_vel_a[0] - a.vel[0];
+                            let rel_vy = b_vel_a[1] - a.vel[1];
+                            let fric = 0.28 * a.friction.min(b.friction);
+                            let a_to_b = b_to_a.inverse();
+                            let d_b = a_to_b.dir([rel_vx * fric, rel_vy * fric]);
+                            b.vel[0] -= d_b[0];
+                            b.vel[1] -= d_b[1];
+                        } else if !b_above && a.vel[2].abs() < 0.25 {
+                            a.grounded = true;
+                            let b_vel_a = b_to_a.dir([b.vel[0], b.vel[1]]);
+                            let rel_vx = a.vel[0] - b_vel_a[0];
+                            let rel_vy = a.vel[1] - b_vel_a[1];
+                            let fric = 0.28 * a.friction.min(b.friction);
+                            a.vel[0] -= rel_vx * fric;
+                            a.vel[1] -= rel_vy * fric;
+                        }
+                    } else {
+                        // Horizontal elastic impulse + tangential friction + yaw torque (cross-portal aware!)
+                        let nx = dx / dist;
+                        let ny = dy / dist;
+                        let a_to_b = b_to_a.inverse();
+                        let nb = a_to_b.dir([nx, ny]);
+
+                        a.pose.x -= nx * xy_pen * share_a;
+                        a.pose.y -= ny * xy_pen * share_a;
+                        b.pose.x += nb[0] * xy_pen * share_b;
+                        b.pose.y += nb[1] * xy_pen * share_b;
+
+                        let b_vel_a = b_to_a.dir([b.vel[0], b.vel[1]]);
+                        let rvx = b_vel_a[0] - a.vel[0];
+                        let rvy = b_vel_a[1] - a.vel[1];
+                        let vn = rvx * nx + rvy * ny;
+                        if vn < 0.0 {
+                            if -vn > 0.25 {
+                                if a.sleeping {
+                                    a.wake();
+                                    events.push(PhysicsEvent::BodyWoke { body_id: a.id });
+                                }
+                                if b.sleeping {
+                                    b.wake();
+                                    events.push(PhysicsEvent::BodyWoke { body_id: b.id });
+                                }
+                            }
+                            let e = a.restitution.max(b.restitution);
+                            let j_imp = -(1.0 + e) * vn / inv_sum;
+                            a.vel[0] -= nx * j_imp * ima;
+                            a.vel[1] -= ny * j_imp * ima;
+                            b.vel[0] += nb[0] * j_imp * imb;
+                            b.vel[1] += nb[1] * j_imp * imb;
+
+                            // Tangential friction & spin torque
+                            let tx = -ny;
+                            let ty = nx;
+                            let vt = rvx * tx + rvy * ty;
+                            let mu = (a.friction * b.friction).sqrt().clamp(0.05, 0.85);
+                            let jt = (-vt * mu / inv_sum).clamp(-j_imp.abs() * mu, j_imp.abs() * mu);
+                            let tb = a_to_b.dir([tx, ty]);
+                            a.vel[0] -= tx * jt * ima;
+                            a.vel[1] -= ty * jt * ima;
+                            b.vel[0] += tb[0] * jt * imb;
+                            b.vel[1] += tb[1] * jt * imb;
+                            a.ang_vel_yaw += vt * 0.45 * ima.min(1.0);
+                            b.ang_vel_yaw -= vt * 0.45 * imb.min(1.0);
+
+                            if iter == 0 && -vn > 0.65 {
+                                events.push(PhysicsEvent::BodyImpact {
+                                    body_a: a.id,
+                                    body_b: Some(b.id),
+                                    impact_speed: -vn,
+                                    cell: a.pose.cell,
+                                    pos: [
+                                        0.5 * (a.pose.x + b_in_a_xy[0]),
+                                        0.5 * (a.pose.y + b_in_a_xy[1]),
+                                        a.z + ha * 0.5,
+                                    ],
+                                });
+                            }
+                        }
+                        resolve_body_portal_crossings(world, a, &mut events);
+                        resolve_body_portal_crossings(world, b, &mut events);
                     }
                 }
             }
         }
 
-        // 4. Step swept portal-crossing projectiles
+        // 4. Solve portal-aware physics constraints (2 iterations for stiff ropes/springs/rails/motors)
+        if !self.constraints.is_empty() {
+            for _ in 0..2 {
+                let broken = solve_constraints(world, &mut self.bodies, &mut self.constraints, dt * 0.5);
+                for (cid, name) in broken {
+                    events.push(PhysicsEvent::ConstraintBroken {
+                        constraint_id: cid,
+                        name,
+                    });
+                }
+            }
+            for body in &mut self.bodies {
+                if body.inv_mass() > 0.0 && !body.sleeping && (body.pose.cell as usize) < world.len() {
+                    resolve_body_portal_crossings(world, body, &mut events);
+                }
+            }
+        }
+
+        // 5. Put settled grounded bodies to sleep (saving CPU and preventing micro-jitter in stacks)
+        for body in &mut self.bodies {
+            if body.inv_mass() == 0.0 || Some(body.id) == self.carried_body || body.in_water {
+                continue;
+            }
+            let spd2 = body.vel[0] * body.vel[0] + body.vel[1] * body.vel[1] + body.vel[2] * body.vel[2];
+            if body.grounded && spd2 < 0.0025 && body.ang_vel_yaw.abs() < 0.05 {
+                body.sleep_timer += dt;
+                if body.sleep_timer > 0.65 {
+                    body.vel = [0.0; 3];
+                    body.ang_vel_yaw = 0.0;
+                    body.sleeping = true;
+                }
+            } else {
+                body.sleep_timer = 0.0;
+                body.sleeping = false;
+            }
+        }
+
+        // 6. Step swept portal-crossing projectiles
         let mut keep = Vec::with_capacity(self.projectiles.len());
         let projectiles = std::mem::take(&mut self.projectiles);
         for mut proj in projectiles {
@@ -723,9 +1323,11 @@ impl PhysicsWorld {
                 ignore,
             ) {
                 if let Some(bid) = hit.body_id {
-                    // Impart ballistic knockback to struck rigid body!
                     let im_scale = 0.45 * (proj.damage / 25.0).clamp(0.4, 3.0);
-                    self.apply_impulse(bid, [dir[0] * im_scale, dir[1] * im_scale, dir[2] * im_scale + 0.15]);
+                    self.apply_impulse(
+                        bid,
+                        [dir[0] * im_scale, dir[1] * im_scale, dir[2] * im_scale + 0.15],
+                    );
                     events.push(PhysicsEvent::ProjectileHitBody {
                         projectile_id: proj.id,
                         owner_id: proj.owner_id.clone(),
@@ -775,7 +1377,6 @@ impl PhysicsWorld {
                 }
             }
 
-            // Unobstructed advance with portal crossings
             proj.pose.x += step_vec[0];
             proj.pose.y += step_vec[1];
             proj.z += step_vec[2];
@@ -803,7 +1404,7 @@ impl PhysicsWorld {
         }
         self.projectiles = keep;
 
-        // 5. Evaluate portal-aware spatial TriggerVolumes against player
+        // 7. Evaluate portal-aware spatial TriggerVolumes against player
         if (player_pose.cell as usize) < world.len() && !self.triggers.is_empty() {
             let unfolded = unfold(world, player_pose.cell, 2, 16, pass_sight);
             for trig in &mut self.triggers {
@@ -838,26 +1439,84 @@ impl PhysicsWorld {
     }
 }
 
+/// Look up direct 1-hop open portal transform from `from_cell` to `to_cell` (for cross-portal collisions!).
+fn direct_portal_xf(world: &World, from_cell: CellId, to_cell: CellId) -> Option<Xf> {
+    let c = world.cell(from_cell);
+    for e in 0..4u8 {
+        let edge = &c.edges[e as usize];
+        if edge.linked() && edge.kind.see_through() && edge.to == to_cell {
+            return Some(xf_of(e, edge));
+        }
+    }
+    None
+}
+
 fn step_rigid_body(
     world: &World,
     body: &mut RigidBody,
     gravity: f32,
+    field: &FieldSample,
     dt: f32,
     events: &mut Vec<PhysicsEvent>,
 ) {
     let rad = body.shape.radius_xy().max(0.04);
     let height = body.shape.height().max(0.08);
 
-    // Apply gravity & air damping
-    body.vel[2] -= gravity * body.gravity_scale * dt;
+    // Jump Pad instantaneous boost
+    if let Some((ref fid, launch)) = field.jump_pad_launch
+        && body.vel[2] < launch[2] * 0.75
+    {
+        body.vel = launch;
+        body.grounded = false;
+        body.wake();
+        events.push(PhysicsEvent::JumpPadLaunched {
+            field_id: fid.clone(),
+            body_id: Some(body.id),
+        });
+    }
+
+    // Force-field continuous acceleration (wind, vortex) + local gravity scale
+    let eff_grav = gravity * body.gravity_scale * field.gravity_scale;
+    body.vel[0] += field.accel[0] * dt;
+    body.vel[1] += field.accel[1] * dt;
+    body.vel[2] += (field.accel[2] - eff_grav) * dt;
+
+    // Water buoyancy (Archimedes upthrust + hydrodynamic drag + splash event)
+    let was_in_water = body.in_water;
+    body.in_water = field.water_submersion > 0.12;
+    if body.in_water {
+        if !was_in_water {
+            events.push(PhysicsEvent::BodyEnteredWater {
+                body_id: body.id,
+                cell: body.pose.cell,
+                pos: [body.pose.x, body.pose.y, body.z],
+            });
+        }
+        let upthrust = gravity * body.buoyancy * field.water_submersion;
+        body.vel[2] += upthrust * dt;
+        // Hydrodynamic drag damps velocity smoothly in water
+        let w_damp = (1.0 - 3.8 * field.water_submersion * dt).clamp(0.45, 1.0);
+        body.vel[0] *= w_damp;
+        body.vel[1] *= w_damp;
+        body.vel[2] *= w_damp;
+        body.ang_vel_yaw *= w_damp;
+        body.grounded = false;
+    }
+
+    // Air damping & tilt wobble spring decay
     let damp = (1.0 - body.linear_damping * dt).clamp(0.5, 1.0);
     body.vel[0] *= damp;
     body.vel[1] *= damp;
     body.pose.yaw += body.ang_vel_yaw * dt;
     body.ang_vel_yaw *= (1.0 - 2.5 * dt).clamp(0.0, 1.0);
+    let wobble_decay = (1.0 - 7.5 * dt).clamp(0.0, 1.0);
+    body.tilt_pitch *= wobble_decay;
+    body.tilt_roll *= wobble_decay;
 
-    let speed_xy = (body.vel[0] * body.vel[0] + body.vel[1] * body.vel[1]).sqrt();
-    let steps = ((speed_xy * dt / (rad * 0.45)).ceil() as usize).clamp(1, 12);
+    // Continuous Collision Detection (CCD) sub-stepping scaled by full 3D speed
+    let speed_3d =
+        (body.vel[0] * body.vel[0] + body.vel[1] * body.vel[1] + body.vel[2] * body.vel[2]).sqrt();
+    let steps = ((speed_3d * dt / (rad * 0.40)).ceil() as usize).clamp(1, 16);
     let sub_dt = dt / steps as f32;
 
     for _ in 0..steps {
@@ -865,20 +1524,34 @@ fn step_rigid_body(
         body.pose.y += body.vel[1] * sub_dt;
         body.z += body.vel[2] * sub_dt;
 
-        // Cross portals before checking wall slabs in the destination cell
         resolve_body_portal_crossings(world, body, events);
 
         let c = world.cell(body.pose.cell);
+        let floor_mat_phys = surface_physics(c.floor_mat);
 
-        // Floor & Ceiling planes
+        // Floor & Ceiling planes with material-driven friction, restitution & trampoline boost!
         let floor_z = c.floor.at(body.pose.x, body.pose.y);
         if body.z < floor_z {
             let impact = -body.vel[2];
             body.z = floor_z;
-            if impact > 0.35 && body.restitution > 0.15 {
-                body.vel[2] = impact * body.restitution;
+            let eff_rest = body.restitution.max(floor_mat_phys.restitution);
+            if floor_mat_phys.is_bouncy {
+                body.vel[2] = (impact * eff_rest).max(floor_mat_phys.bounce_boost * 0.85);
+                body.grounded = false;
+                body.tilt_pitch = (body.vel[0] * 0.08).clamp(-0.3, 0.3);
+                events.push(PhysicsEvent::BodyImpact {
+                    body_a: body.id,
+                    body_b: None,
+                    impact_speed: impact.max(2.0),
+                    cell: body.pose.cell,
+                    pos: [body.pose.x, body.pose.y, body.z],
+                });
+            } else if impact > 0.35 && eff_rest > 0.18 {
+                body.vel[2] = impact * eff_rest;
                 body.grounded = false;
                 if impact > 0.85 {
+                    body.tilt_pitch = (body.vel[0] * 0.06).clamp(-0.28, 0.28);
+                    body.tilt_roll = (body.vel[1] * 0.06).clamp(-0.28, 0.28);
                     events.push(PhysicsEvent::BodyImpact {
                         body_a: body.id,
                         body_b: None,
@@ -891,8 +1564,9 @@ fn step_rigid_body(
                 body.vel[2] = 0.0;
                 body.grounded = true;
             }
-            // Coulomb ground friction
-            let fric = (1.0 - body.friction * 7.5 * sub_dt).clamp(0.0, 1.0);
+            // Material-driven Coulomb ground friction (ice slides cleanly; rubber/mud grips tightly!)
+            let mu = (body.friction * floor_mat_phys.friction).clamp(0.04, 1.5);
+            let fric = (1.0 - mu * 8.5 * sub_dt).clamp(0.0, 1.0);
             body.vel[0] *= fric;
             body.vel[1] *= fric;
         } else if body.z > floor_z + 0.015 {
@@ -909,7 +1583,7 @@ fn step_rigid_body(
             }
         }
 
-        // Resolve circle/cylinder against all solid AABBs in the cell (walls, pillars, props)
+        // Resolve cylinder/box against all solid AABBs in the cell (walls, pillars, props)
         let boxes = cell_boxes(c);
         for b in boxes.as_slice() {
             if body.z + height <= b.lo[2] || body.z >= b.hi[2] {
@@ -921,11 +1595,18 @@ fn step_rigid_body(
             let dy = body.pose.y - cy;
             let d2 = dx * dx + dy * dy;
             if d2 < rad * rad {
+                // Allow rigid bodies to rest cleanly on top of static props/slabs!
+                let top_pen = b.hi[2] - body.z;
+                if top_pen > 0.0 && top_pen < 0.14 && body.vel[2] <= 0.1 {
+                    body.z = b.hi[2];
+                    body.vel[2] = 0.0;
+                    body.grounded = true;
+                    continue;
+                }
                 let (nx, ny, pen) = if d2 > 1e-8 {
                     let d = d2.sqrt();
                     (dx / d, dy / d, rad - d)
                 } else {
-                    // Center inside AABB: push along shallowest axis
                     let dl = (body.pose.x - b.lo[0]).abs();
                     let dr = (b.hi[0] - body.pose.x).abs();
                     let db = (body.pose.y - b.lo[1]).abs();
@@ -948,7 +1629,11 @@ fn step_rigid_body(
                     let e = body.restitution;
                     body.vel[0] -= (1.0 + e) * vn * nx;
                     body.vel[1] -= (1.0 + e) * vn * ny;
+                    let vt = body.vel[0] * (-ny) + body.vel[1] * nx;
+                    body.ang_vel_yaw += vt * 0.35;
                     if -vn > 0.75 {
+                        body.tilt_pitch = (nx * 0.2).clamp(-0.3, 0.3);
+                        body.tilt_roll = (ny * 0.2).clamp(-0.3, 0.3);
                         events.push(PhysicsEvent::BodyImpact {
                             body_a: body.id,
                             body_b: None,

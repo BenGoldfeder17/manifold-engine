@@ -1,0 +1,25 @@
+id = 72
+slug = "ceramic_emerald"
+category = "luxury_stone"
+display_name = "Glazed Emerald Architectural Ceramic"
+base_color = [
+    0.1,
+    0.48,
+    0.36,
+]
+secondary_color = [
+    0.06,
+    0.26,
+    0.2,
+]
+roughness = 0.14
+metallic = 0.08
+normal_strength = 1.4
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/ceramic_emerald_albedo.png"
+normal_map = "textures/ceramic_emerald_normal.png"
+orm_map = "textures/ceramic_emerald_orm.png"

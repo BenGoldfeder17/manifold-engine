@@ -1,0 +1,25 @@
+id = 89
+slug = "cork_panel"
+category = "interior"
+display_name = "Acoustic Natural Cork Wallboard"
+base_color = [
+    0.66,
+    0.48,
+    0.3,
+]
+secondary_color = [
+    0.46,
+    0.32,
+    0.18,
+]
+roughness = 0.9
+metallic = 0.0
+normal_strength = 2.1
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/cork_panel_albedo.png"
+normal_map = "textures/cork_panel_normal.png"
+orm_map = "textures/cork_panel_orm.png"

@@ -1,0 +1,25 @@
+id = 108
+slug = "gold_filigree"
+category = "metals"
+display_name = "Ornate Baroque Relief Gold Filigree"
+base_color = [
+    0.94,
+    0.76,
+    0.26,
+]
+secondary_color = [
+    0.48,
+    0.34,
+    0.1,
+]
+roughness = 0.18
+metallic = 0.96
+normal_strength = 2.2
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/gold_filigree_albedo.png"
+normal_map = "textures/gold_filigree_normal.png"
+orm_map = "textures/gold_filigree_orm.png"

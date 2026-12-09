@@ -14,6 +14,8 @@ type MeshCategory = 'All' | MeshAssetInfo['category'];
 const MESH_CATEGORIES: MeshCategory[] = [
   'All',
   'Articulated NPCs',
+  'Vehicles & Mechs',
+  'Weapons & Gear',
   'Sci-Fi',
   'Architectural',
   'Industrial',
@@ -29,12 +31,12 @@ export const PbrMarqueeExplorer: React.FC = () => {
   const [tomlText, setTomlText] = useState('');
   const [copied, setCopied] = useState(false);
 
-  const rowA = MATERIAL_CATALOG.slice(0, 32);
-  const rowB = MATERIAL_CATALOG.slice(32, 64);
+  const rowA = MATERIAL_CATALOG.slice(0, 64);
+  const rowB = MATERIAL_CATALOG.slice(64, 128);
 
   useEffect(() => {
     if (drawer !== 'blueprint' || tomlText) return;
-    fetch('/starter/levels/nexus_citadel_hub.toml')
+    fetch('/starter/levels/physics_proving_grounds.toml')
       .then((r) => (r.ok ? r.text() : ''))
       .then(setTomlText)
       .catch(() => {});
@@ -143,14 +145,14 @@ export const PbrMarqueeExplorer: React.FC = () => {
         </div>
       )}
 
-      {/* Quiet Stat Strip + Interactive Drawers (100 .glb / 12 NPCs / Blueprint TOML) */}
+      {/* Quiet Stat Strip + Interactive Drawers (200 .glb / 20 NPCs / Physics Blueprint TOML) */}
       <div className="max-w-6xl mx-auto flex flex-wrap items-center justify-between gap-5 pt-2 px-6">
         <div className="flex flex-wrap items-center gap-x-7 gap-y-2 text-sm text-slate-300">
-          <span><b className="text-white font-display">100</b> .glb 3D Models</span>
-          <span><b className="text-white font-display">64</b> PBR Materials</span>
-          <span><b className="text-white font-display">48</b> .wav Audio Clips</span>
-          <span><b className="text-white font-display">12</b> NPC Templates</span>
-          <span><b className="text-white font-display">8</b> Playable Worlds</span>
+          <span><b className="text-white font-display">200</b> .glb 3D Models</span>
+          <span><b className="text-white font-display">128</b> PBR Materials</span>
+          <span><b className="text-white font-display">64</b> .wav Audio Clips</span>
+          <span><b className="text-white font-display">20</b> NPC Templates</span>
+          <span><b className="text-white font-display">10</b> Playable Worlds</span>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -163,7 +165,7 @@ export const PbrMarqueeExplorer: React.FC = () => {
             }`}
           >
             <Box className="w-3.5 h-3.5" />
-            100 .glb Models
+            200 .glb Models
           </button>
           <button
             onClick={() => toggleDrawer('npcs')}
@@ -174,7 +176,7 @@ export const PbrMarqueeExplorer: React.FC = () => {
             }`}
           >
             <Users className="w-3.5 h-3.5" />
-            12 NPC Archetypes
+            20 NPC Archetypes
           </button>
           <button
             onClick={() => toggleDrawer('blueprint')}
@@ -185,7 +187,7 @@ export const PbrMarqueeExplorer: React.FC = () => {
             }`}
           >
             <Code2 className="w-3.5 h-3.5" />
-            NPC Blueprint TOML
+            Physics Blueprint TOML
           </button>
         </div>
       </div>
@@ -281,7 +283,7 @@ export const PbrMarqueeExplorer: React.FC = () => {
         <div className="max-w-5xl mx-auto px-6">
           <div className="surface-card rounded-3xl overflow-hidden">
             <div className="px-5 py-3 border-b border-white/[0.06] flex items-center justify-between text-xs font-mono">
-              <span className="text-slate-300">assets/levels/nexus_citadel_hub.toml (with [[npcs]] &amp; branching dialogue)</span>
+              <span className="text-slate-300">assets/levels/physics_proving_grounds.toml ([[force_fields]], [[constraints]] &amp; [[npcs]])</span>
               <button
                 onClick={() => {
                   void navigator.clipboard?.writeText(tomlText);

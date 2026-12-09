@@ -1,0 +1,25 @@
+id = 99
+slug = "copper_brushed"
+category = "metals"
+display_name = "Anisotropic Brushed Rose Copper"
+base_color = [
+    0.84,
+    0.5,
+    0.34,
+]
+secondary_color = [
+    0.58,
+    0.32,
+    0.2,
+]
+roughness = 0.22
+metallic = 0.95
+normal_strength = 1.2
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/copper_brushed_albedo.png"
+normal_map = "textures/copper_brushed_normal.png"
+orm_map = "textures/copper_brushed_orm.png"

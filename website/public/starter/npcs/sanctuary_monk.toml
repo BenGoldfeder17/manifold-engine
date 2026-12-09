@@ -1,0 +1,34 @@
+id = "sanctuary_monk"
+display_name = "Master Kenji Takahashi"
+title = "Keeper of the Jade Lotus"
+faction = "Jade Lotus Order"
+role = "quest_giver"
+disposition = "friendly"
+default_behavior = "idle"
+mesh_asset = "npc_monk"
+health = 120.0
+move_speed = 1.05
+voice_sfx = "npc_voice_synth_scholar"
+portrait_color = [
+    242,
+    168,
+    62,
+]
+greeting = "Still water reflects the sky without distortion. Welcome to the sanctuary."
+
+[[sample_dialogue]]
+id = "root"
+text = "Walk the bamboo paths, cross our folded garden arch, and seek the Golden Chalice in the Tea Pavilion."
+
+[[sample_dialogue.choices]]
+label = "I will meditate at the Koi Cloister."
+
+[[sample_dialogue.choices.actions]]
+type = "start_quest"
+quest_id = "lotus_harmony"
+title = "Harmony of the Folded Garden"
+objective = "Visit the Jade Tea Pavilion and Koi Cloister"
+
+[[sample_dialogue.choices]]
+label = "Peace be with you."
+actions = []

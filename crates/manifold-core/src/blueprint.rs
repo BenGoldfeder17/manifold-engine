@@ -8,9 +8,10 @@ use crate::builder::{Patch, WorldBuilder};
 use crate::consts::{CEIL, CELL_METERS, decal, decor, mat, prop};
 use crate::view::PostProfile;
 use crate::world::{
-    ActorPhysicsDef, ActorSpawnDef, DialogueNodeDef, DoorSpawnDef, DynamicLightDef, EdgeKind,
-    EventRuleDef, GeometryMode, LevelMeta, Light, NpcBehavior, NpcDisposition, NpcRole,
-    NpcSpawnDef, Pose, SkySettings, TriggerSpawnDef, World,
+    ActorPhysicsDef, ActorSpawnDef, ConstraintDef, ConstraintKind, DialogueNodeDef, DoorSpawnDef,
+    DynamicLightDef, EdgeKind, EventRuleDef, ForceFieldDef, ForceFieldKind, GeometryMode,
+    LevelMeta, Light, NpcBehavior, NpcDisposition, NpcRole, NpcSpawnDef, Pose, SkySettings,
+    TriggerSpawnDef, World,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -339,6 +340,66 @@ pub struct WallSignBlueprint {
     pub seed: u8,
 }
 
+fn default_field_radius() -> f32 {
+    1.5
+}
+fn default_field_height() -> f32 {
+    2.0
+}
+fn default_field_dir() -> [f32; 3] {
+    [0.0, 0.0, 1.0]
+}
+fn default_constraint_stiffness() -> f32 {
+    28.0
+}
+fn default_constraint_damping() -> f32 {
+    3.5
+}
+
+/// Declarative 3D physics force field authored inside `[[force_fields]]`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BlueprintForceFieldDef {
+    pub id: String,
+    pub kind: ForceFieldKind,
+    pub room: String,
+    pub x: f32,
+    pub y: f32,
+    #[serde(default)]
+    pub z: f32,
+    #[serde(default = "default_field_radius")]
+    pub radius: f32,
+    #[serde(default = "default_field_height")]
+    pub height: f32,
+    pub strength: f32,
+    #[serde(default = "default_field_dir")]
+    pub direction: [f32; 3],
+}
+
+/// Declarative 3D physics joint/constraint authored inside `[[constraints]]`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BlueprintConstraintDef {
+    pub id: String,
+    pub kind: ConstraintKind,
+    pub actor_a: String,
+    #[serde(default)]
+    pub actor_b: Option<String>,
+    pub anchor_room: String,
+    pub anchor_x: f32,
+    pub anchor_y: f32,
+    #[serde(default)]
+    pub anchor_z: f32,
+    #[serde(default = "default_scale_one")]
+    pub rest_length: f32,
+    #[serde(default = "default_constraint_stiffness")]
+    pub stiffness: f32,
+    #[serde(default = "default_constraint_damping")]
+    pub damping: f32,
+    #[serde(default)]
+    pub break_force: f32,
+    #[serde(default = "default_field_dir")]
+    pub axis: [f32; 3],
+}
+
 /// Top-level declarative blueprint loadable from `.toml`, `.ron`, or `.json`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LevelBlueprint {
@@ -379,6 +440,10 @@ pub struct LevelBlueprint {
     pub triggers: Vec<BlueprintTriggerDef>,
     #[serde(default)]
     pub doors: Vec<BlueprintDoorDef>,
+    #[serde(default)]
+    pub force_fields: Vec<BlueprintForceFieldDef>,
+    #[serde(default)]
+    pub constraints: Vec<BlueprintConstraintDef>,
     #[serde(default)]
     pub rules: Vec<EventRuleDef>,
 }
@@ -732,6 +797,49 @@ impl LevelBlueprint {
             });
         }
 
+        let mut force_fields = Vec::new();
+        for ff in &self.force_fields {
+            let pose = resolve_pose(&RoomPoseBlueprint {
+                room: ff.room.clone(),
+                x: ff.x,
+                y: ff.y,
+                yaw_deg: 0.0,
+            })?;
+            force_fields.push(ForceFieldDef {
+                id: ff.id.clone(),
+                kind: ff.kind,
+                cell: pose.cell,
+                pos: [pose.x, pose.y, ff.z],
+                radius: ff.radius,
+                height: ff.height,
+                strength: ff.strength,
+                direction: ff.direction,
+            });
+        }
+
+        let mut constraints = Vec::new();
+        for c in &self.constraints {
+            let pose = resolve_pose(&RoomPoseBlueprint {
+                room: c.anchor_room.clone(),
+                x: c.anchor_x,
+                y: c.anchor_y,
+                yaw_deg: 0.0,
+            })?;
+            constraints.push(ConstraintDef {
+                id: c.id.clone(),
+                kind: c.kind,
+                actor_a: c.actor_a.clone(),
+                actor_b: c.actor_b.clone(),
+                anchor_cell: pose.cell,
+                anchor_pos: [pose.x, pose.y, c.anchor_z],
+                rest_length: c.rest_length,
+                stiffness: c.stiffness,
+                damping: c.damping,
+                break_force: c.break_force,
+                axis: c.axis,
+            });
+        }
+
         let mut sky = self.sky;
         if self.rooms.iter().any(|r| r.open_sky || r.ceil_mat == "sky") {
             sky.enabled = true;
@@ -755,6 +863,8 @@ impl LevelBlueprint {
             lights,
             triggers,
             doors,
+            force_fields,
+            constraints,
             rules: self.rules.clone(),
         };
         Ok(builder.finish(meta))

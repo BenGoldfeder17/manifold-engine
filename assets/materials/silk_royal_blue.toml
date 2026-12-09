@@ -1,0 +1,25 @@
+id = 92
+slug = "silk_royal_blue"
+category = "interior"
+display_name = "Lustrous Royal Blue Damask Silk"
+base_color = [
+    0.12,
+    0.24,
+    0.58,
+]
+secondary_color = [
+    0.28,
+    0.44,
+    0.78,
+]
+roughness = 0.34
+metallic = 0.14
+normal_strength = 1.1
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/silk_royal_blue_albedo.png"
+normal_map = "textures/silk_royal_blue_normal.png"
+orm_map = "textures/silk_royal_blue_orm.png"

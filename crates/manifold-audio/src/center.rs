@@ -87,8 +87,8 @@ pub struct MusicTrackSpec {
     pub sample_fn: fn(f32, f32) -> [f32; 2],
 }
 
-/// All 12 built-in seamless looping multi-bar music tracks (`clip_id` 100..111).
-pub fn builtin_music_track_specs() -> [MusicTrackSpec; 12] {
+/// All 16 built-in seamless looping multi-bar music tracks (`clip_id` 100..115).
+pub fn builtin_music_track_specs() -> [MusicTrackSpec; 16] {
     [
         MusicTrackSpec {
             clip_id: 100,
@@ -174,10 +174,38 @@ pub fn builtin_music_track_specs() -> [MusicTrackSpec; 12] {
             description: "High-energy polyrhythmic non-Euclidean anomaly climax brass & sub pulse",
             sample_fn: synth_track_boss_anomaly,
         },
+        MusicTrackSpec {
+            clip_id: 112,
+            slug: "track_proving_grounds_pulse",
+            duration_secs: 6.0,
+            description: "Upbeat kinetic physics laboratory synth pulse & resonant glass arpeggio",
+            sample_fn: synth_track_proving_grounds,
+        },
+        MusicTrackSpec {
+            clip_id: 113,
+            slug: "track_zen_bamboo_flute",
+            duration_secs: 6.0,
+            description: "Tranquil pentatonic shakuhachi bamboo flute, koto plucks & sanctuary pad",
+            sample_fn: synth_track_zen_bamboo,
+        },
+        MusicTrackSpec {
+            clip_id: 114,
+            slug: "track_deep_ocean_abyss",
+            duration_secs: 6.0,
+            description: "Submerged abyssal hydro-sonar drone & lush aquatic deep-fifth harmonics",
+            sample_fn: synth_track_deep_ocean,
+        },
+        MusicTrackSpec {
+            clip_id: 115,
+            slug: "track_desert_oasis_oud",
+            duration_secs: 6.0,
+            description: "Sunlit Hijaz-mode desert sanctuary oud pluck & warm hand-drum groove",
+            sample_fn: synth_track_desert_oasis,
+        },
     ]
 }
 
-/// Complete default catalog covering all 36 SFX/ambience clips (`0..35`) and 12 music tracks (`100..111`).
+/// Complete default catalog covering all 48 SFX/ambience clips (`0..47`) and 16 music tracks (`100..115`).
 pub fn builtin_audio_catalog_entries() -> Vec<AudioAssetEntry> {
     let mk_sfx = |clip_id: u16,
                   id: &str,
@@ -247,6 +275,19 @@ pub fn builtin_audio_catalog_entries() -> Vec<AudioAssetEntry> {
         // Healing & Energy FX (34..35)
         mk_sfx(34, "heal_chime", AudioBus::Ui, "interaction", 0.84, false, 0.0, 0.62, "Restorative harmonic medical regeneration shimmer"),
         mk_sfx(35, "shield_recharge", AudioBus::Sfx, "combat", 0.80, false, 0.02, 0.75, "Rising electromagnetic plasma capacitor recharge whine"),
+        // Advanced Physics Foley & Biome Ambience (36..47)
+        mk_sfx(36, "jump_pad_boing", AudioBus::Sfx, "physics", 0.88, false, 0.04, 0.45, "Elastic pneumatic jump-pad & trampoline kinetic launch boost"),
+        mk_sfx(37, "water_splash_big", AudioBus::Sfx, "physics", 0.86, false, 0.06, 0.62, "Full-body buoyant water plunge & hydrodynamic bubble cascade"),
+        mk_sfx(38, "water_swim_stroke", AudioBus::Sfx, "physics", 0.68, false, 0.08, 0.36, "Submerged swimming stroke & water displacement swish"),
+        mk_sfx(39, "ice_slide_scrape", AudioBus::Sfx, "physics", 0.72, false, 0.05, 0.42, "Crystalline skate-glide friction scrape across frozen glacier ice"),
+        mk_sfx(40, "rope_snap_twang", AudioBus::Sfx, "physics", 0.85, false, 0.04, 0.38, "High-tension tether rope or spring constraint snap twang"),
+        mk_sfx(41, "crate_wood_smash", AudioBus::Sfx, "physics", 0.88, false, 0.06, 0.52, "Splintering wooden cargo crate fracture & tumbling debris burst"),
+        mk_sfx(42, "glass_shatter_burst", AudioBus::Sfx, "physics", 0.84, false, 0.06, 0.55, "High-frequency crystalline glass pane & vial shatter cascade"),
+        mk_sfx(43, "gravity_field_hum", AudioBus::Ambience, "physics", 0.58, true, 0.0, 1.80, "Harmonic low-G & zero-G quantum gravity chamber resonance loop"),
+        mk_sfx(44, "wall_jump_kick", AudioBus::Sfx, "physics", 0.80, false, 0.05, 0.24, "Crisp parkour boot kick-off wall-jump & air-boost burst"),
+        mk_sfx(45, "grapple_fire_zip", AudioBus::Sfx, "physics", 0.82, false, 0.04, 0.34, "Magnetic gravity-grabber tether lock-on & pneumatic reel zip"),
+        mk_sfx(46, "wind_tunnel_rush", AudioBus::Ambience, "physics", 0.64, true, 0.0, 1.80, "Pressurized aerodynamic wind tunnel & vertical updraft airflow loop"),
+        mk_sfx(47, "ambient_zen_waterfall", AudioBus::Ambience, "ambience", 0.62, true, 0.0, 2.00, "Tranquil sanctuary koi waterfall cascade & distant bamboo wind chime"),
     ];
 
     for tr in builtin_music_track_specs() {
@@ -538,4 +579,59 @@ fn synth_track_boss_anomaly(t: f32, dur: f32) -> [f32; 2] {
         * 0.36;
     let e = loop_edge_env(t, dur);
     [(kick + lead * 0.95) * e, (kick + lead * 1.05) * e]
+}
+
+fn synth_track_proving_grounds(t: f32, dur: f32) -> [f32; 2] {
+    // 128 BPM bright scientific synth pulse in E minor / Cmaj9
+    let step = ((t / 0.125) as usize) % 8;
+    let st = t % 0.125;
+    let notes = [329.63, 392.00, 493.88, 659.25, 587.33, 493.88, 392.00, 440.00];
+    let f = notes[step];
+    let arp = ((t * f * TAU).sin() * 0.7 + (t * f * 2.0 * TAU).sin() * 0.3) * (-st * 14.0).exp() * 0.28;
+    let bt = t % 0.5;
+    let kick = ((56.0 * bt + 10.0 * (-bt * 24.0).exp()) * TAU).sin() * (-bt * 12.0).exp() * 0.36;
+    let pad = soft_pad(t, &[164.81, 246.94, 329.63, 392.00], 0.28);
+    let pan = if step % 2 == 0 { -0.22 } else { 0.22 };
+    let e = loop_edge_env(t, dur);
+    [(pad[0] + kick + arp * (0.85 - pan)) * e, (pad[1] + kick + arp * (0.85 + pan)) * e]
+}
+
+fn synth_track_zen_bamboo(t: f32, dur: f32) -> [f32; 2] {
+    // Serene D Hirajoshi / pentatonic bamboo flute & plucked koto over warm fifth drone
+    let drone = soft_pad(t, &[146.83, 220.00, 293.66], 0.34);
+    let koto_notes = [293.66, 329.63, 440.00, 493.88, 587.33, 440.00, 329.63, 293.66];
+    let kstep = ((t / 0.75) as usize) % koto_notes.len();
+    let kt = t % 0.75;
+    let kf = koto_notes[kstep];
+    let koto = ((t * kf * TAU).sin() * 0.75 + (t * kf * 2.0 * TAU).sin() * 0.25) * (-kt * 4.5).exp() * 0.28;
+    // Soft breathy shakuhachi flute swell
+    let f_freq = if t < dur * 0.5 { 587.33 } else { 659.25 };
+    let vib = 1.0 + 0.006 * (t * 4.5 * TAU).sin();
+    let flute_env = (t * (TAU / 3.0)).sin().max(0.0);
+    let flute = (t * f_freq * vib * TAU).sin() * flute_env * 0.16;
+    let e = loop_edge_env(t, dur);
+    [(drone[0] + koto * 0.85 + flute * 1.05) * e, (drone[1] + koto * 1.05 + flute * 0.85) * e]
+}
+
+fn synth_track_deep_ocean(t: f32, dur: f32) -> [f32; 2] {
+    let swell = 0.70 + 0.30 * (t * (TAU / 6.0)).sin();
+    let sub = soft_pad(t, &[65.41, 98.00, 146.83, 196.00], 0.44 * swell);
+    let pt = t % 2.0;
+    let sonar = (t * 1046.5 * TAU).sin() * (-pt * 3.8).exp() * 0.14;
+    let e = loop_edge_env(t, dur);
+    [(sub[0] + sonar * 0.75) * e, (sub[1] + sonar * 1.15) * e]
+}
+
+fn synth_track_desert_oasis(t: f32, dur: f32) -> [f32; 2] {
+    // D Hijaz scale: D, Eb, F#, G, A, Bb, C, D
+    let scale = [293.66, 311.13, 369.99, 392.00, 440.00, 392.00, 369.99, 311.13];
+    let step = ((t / 0.375) as usize) % scale.len();
+    let st = t % 0.375;
+    let f = scale[step];
+    let oud = ((t * f * TAU).sin() * 0.65 + (t * f * 2.0 * TAU).sin() * 0.35) * (-st * 7.0).exp() * 0.32;
+    let dt = t % 0.75;
+    let dum = ((92.0 * dt + 6.0 * (-dt * 18.0).exp()) * TAU).sin() * (-dt * 10.0).exp() * 0.30;
+    let drone = soft_pad(t, &[146.83, 220.00], 0.24);
+    let e = loop_edge_env(t, dur);
+    [(drone[0] + dum + oud * 0.9) * e, (drone[1] + dum + oud * 1.1) * e]
 }

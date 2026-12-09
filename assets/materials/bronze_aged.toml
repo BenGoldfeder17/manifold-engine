@@ -1,0 +1,25 @@
+id = 100
+slug = "bronze_aged"
+category = "metals"
+display_name = "Burnished Antique Cast Bronze"
+base_color = [
+    0.54,
+    0.4,
+    0.22,
+]
+secondary_color = [
+    0.28,
+    0.22,
+    0.14,
+]
+roughness = 0.36
+metallic = 0.86
+normal_strength = 1.5
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/bronze_aged_albedo.png"
+normal_map = "textures/bronze_aged_normal.png"
+orm_map = "textures/bronze_aged_orm.png"

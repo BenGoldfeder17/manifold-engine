@@ -1,0 +1,25 @@
+id = 103
+slug = "steel_riveted"
+category = "industrial"
+display_name = "Heavy Riveted Naval Bulkhead Steel"
+base_color = [
+    0.4,
+    0.44,
+    0.49,
+]
+secondary_color = [
+    0.22,
+    0.25,
+    0.29,
+]
+roughness = 0.44
+metallic = 0.86
+normal_strength = 2.3
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/steel_riveted_albedo.png"
+normal_map = "textures/steel_riveted_normal.png"
+orm_map = "textures/steel_riveted_orm.png"

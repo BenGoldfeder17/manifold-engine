@@ -64,9 +64,9 @@ pub struct AtlasRect {
 
 pub const DECOR_TILE: u32 = 128;
 pub const DECOR_COLS: u32 = 4;
-pub const DECOR_ROWS: u32 = 6;
+pub const DECOR_ROWS: u32 = 8;
 
-/// Build the `512 x 768` RGBA8 wall signage & architectural decoration atlas (all 24 `decor::*` IDs).
+/// Build the `512 x 1024` RGBA8 wall signage & architectural decoration atlas (all 32 `decor::*` IDs).
 pub fn decor_atlas() -> (AtlasImage, Vec<AtlasRect>) {
     let w = DECOR_COLS * DECOR_TILE;
     let h = DECOR_ROWS * DECOR_TILE;
@@ -233,12 +233,67 @@ pub fn decor_atlas() -> (AtlasImage, Vec<AtlasRect>) {
                 img.fill_rect(ox + 61, oy + 32, 6, 48, [240, 196, 68, 255]);
                 [0.34, 0.66, 0.44, 1.18]
             }
-            _ => {
-                // CAMERA_MOUNT
+            decor::CAMERA_MOUNT => {
                 img.fill_rect(ox + 44, oy + 44, 40, 22, [42, 46, 54, 255]);
                 img.fill_rect(ox + 78, oy + 48, 14, 14, [22, 24, 30, 255]);
                 draw_disc(&mut img, ox + 85, oy + 55, 4, [235, 40, 35, 255]);
                 [0.40, 0.60, 1.06, 1.24]
+            }
+            decor::RADIATION_SIGN => {
+                img.fill_rect(ox + 16, oy + 16, 96, 96, [242, 198, 22, 255]);
+                draw_ring(&mut img, ox + 64, oy + 54, 14, 26, [20, 20, 24, 255]);
+                draw_disc(&mut img, ox + 64, oy + 54, 8, [242, 198, 22, 255]);
+                draw_text(&mut img, ox + 36, oy + 90, "RAD", 2, [20, 20, 24, 255]);
+                [0.36, 0.64, 0.66, 0.98]
+            }
+            decor::LAB_CHART => {
+                img.fill_rect(ox + 12, oy + 18, 104, 92, [236, 242, 248, 255]);
+                img.fill_rect(ox + 18, oy + 24, 92, 18, [24, 68, 118, 255]);
+                img.fill_rect(ox + 26, oy + 76, 14, 22, [40, 168, 232, 255]);
+                img.fill_rect(ox + 48, oy + 56, 14, 42, [60, 205, 138, 255]);
+                img.fill_rect(ox + 70, oy + 48, 14, 50, [242, 174, 38, 255]);
+                img.fill_rect(ox + 92, oy + 64, 14, 34, [224, 72, 86, 255]);
+                [0.26, 0.74, 0.60, 1.04]
+            }
+            decor::GRAFFITI_TAG => {
+                draw_text(&mut img, ox + 14, oy + 42, "ZERO", 2, [50, 225, 255, 225]);
+                draw_text(&mut img, ox + 22, oy + 68, "GRAV", 2, [248, 72, 196, 225]);
+                [0.24, 0.76, 0.56, 0.98]
+            }
+            decor::ELEVATOR_SIGN => {
+                img.fill_rect(ox + 22, oy + 24, 84, 80, [34, 40, 48, 255]);
+                draw_text(&mut img, ox + 36, oy + 38, "LIFT", 2, [238, 242, 248, 255]);
+                draw_disc(&mut img, ox + 48, oy + 78, 9, [48, 226, 128, 255]);
+                draw_disc(&mut img, ox + 80, oy + 78, 9, [242, 182, 42, 255]);
+                [0.36, 0.64, 0.72, 1.00]
+            }
+            decor::TAPESTRY_RED => {
+                img.fill_rect(ox + 18, oy + 8, 92, 112, [138, 22, 32, 255]);
+                img.fill_rect(ox + 24, oy + 14, 80, 100, [168, 28, 38, 255]);
+                draw_ring(&mut img, ox + 64, oy + 58, 18, 24, [242, 198, 74, 255]);
+                [0.26, 0.74, 0.36, 1.22]
+            }
+            decor::STAINED_ROSE => {
+                draw_disc(&mut img, ox + 64, oy + 64, 52, [30, 32, 40, 255]);
+                draw_disc(&mut img, ox + 64, oy + 64, 46, [44, 102, 225, 245]);
+                draw_ring(&mut img, ox + 64, oy + 64, 22, 34, [242, 74, 126, 245]);
+                draw_disc(&mut img, ox + 64, oy + 64, 16, [252, 212, 86, 255]);
+                [0.24, 0.76, 0.56, 1.22]
+            }
+            decor::CIRCUIT_PANEL => {
+                img.fill_rect(ox + 16, oy + 16, 96, 96, [26, 54, 42, 255]);
+                for k in (28..100).step_by(14) {
+                    img.fill_rect(ox + 24, oy + k, 80, 4, [224, 186, 62, 255]);
+                    img.fill_rect(ox + k, oy + 24, 4, 80, [48, 220, 178, 255]);
+                }
+                [0.32, 0.68, 0.56, 0.98]
+            }
+            _ => {
+                // AIRLOCK_STATUS
+                img.fill_rect(ox + 12, oy + 32, 104, 64, [22, 28, 36, 255]);
+                img.fill_rect(ox + 18, oy + 38, 92, 52, [18, 86, 122, 255]);
+                draw_text(&mut img, ox + 24, oy + 56, "SEAL", 2, [120, 242, 255, 255]);
+                [0.30, 0.70, 0.88, 1.16]
             }
         };
         rects.push(AtlasRect { uv, placement });
@@ -248,9 +303,9 @@ pub fn decor_atlas() -> (AtlasImage, Vec<AtlasRect>) {
 
 pub const DECAL_TILE: u32 = 128;
 pub const DECAL_COLS: u32 = 4;
-pub const DECAL_ROWS: u32 = 5;
+pub const DECAL_ROWS: u32 = 7;
 
-/// Build the `512 x 640` RGBA8 floor decal atlas (all 20 `decal::*` IDs).
+/// Build the `512 x 896` RGBA8 floor decal atlas (all 28 `decal::*` IDs).
 pub fn decal_atlas() -> (AtlasImage, Vec<AtlasRect>) {
     let w = DECAL_COLS * DECAL_TILE;
     let h = DECAL_ROWS * DECAL_TILE;
@@ -363,11 +418,48 @@ pub fn decal_atlas() -> (AtlasImage, Vec<AtlasRect>) {
                     draw_disc(&mut img, ox + px, oy + py, 9, c);
                 }
             }
-            _ => {
-                // ENERGY_SCORCH
+            decal::ENERGY_SCORCH => {
                 draw_disc(&mut img, ox + 64, oy + 64, 42, [22, 54, 78, 215]);
                 draw_ring(&mut img, ox + 64, oy + 64, 22, 30, [56, 218, 255, 240]);
                 draw_disc(&mut img, ox + 64, oy + 64, 12, [190, 248, 255, 250]);
+            }
+            decal::ICE_PATCH => {
+                draw_disc(&mut img, ox + 64, oy + 64, 48, [178, 232, 252, 220]);
+                draw_disc(&mut img, ox + 52, oy + 56, 30, [220, 246, 255, 235]);
+            }
+            decal::ACID_POOL => {
+                draw_disc(&mut img, ox + 64, oy + 64, 46, [68, 212, 42, 225]);
+                draw_disc(&mut img, ox + 58, oy + 60, 26, [172, 255, 68, 240]);
+            }
+            decal::WATER_DRAIN => {
+                draw_disc(&mut img, ox + 64, oy + 64, 42, [64, 70, 78, 255]);
+                for sy in (34..94).step_by(12) {
+                    img.fill_rect(ox + 32, oy + sy, 64, 6, [18, 22, 28, 255]);
+                }
+            }
+            decal::TIRE_TRACKS => {
+                for sy in (14..114).step_by(14) {
+                    img.fill_rect(ox + 26, oy + sy, 22, 8, [26, 26, 28, 195]);
+                    img.fill_rect(ox + 80, oy + sy, 22, 8, [26, 26, 28, 195]);
+                }
+            }
+            decal::SNOW_DRIFT => {
+                draw_disc(&mut img, ox + 60, oy + 64, 46, [235, 244, 252, 210]);
+                draw_disc(&mut img, ox + 78, oy + 56, 30, [246, 250, 255, 225]);
+            }
+            decal::ASH_SCATTER => {
+                draw_disc(&mut img, ox + 64, oy + 64, 44, [64, 62, 66, 185]);
+                draw_disc(&mut img, ox + 52, oy + 72, 26, [44, 42, 46, 200]);
+            }
+            decal::JUMP_CHEVRON => {
+                draw_ring(&mut img, ox + 64, oy + 64, 44, 52, [36, 238, 182, 245]);
+                draw_text(&mut img, ox + 28, oy + 52, "^^^", 2, [120, 255, 222, 255]);
+            }
+            _ => {
+                // MAGIC_ARRAY
+                draw_ring(&mut img, ox + 64, oy + 64, 46, 52, [188, 118, 255, 245]);
+                draw_ring(&mut img, ox + 64, oy + 64, 26, 31, [74, 232, 255, 240]);
+                draw_disc(&mut img, ox + 64, oy + 64, 12, [252, 228, 128, 250]);
             }
         }
 
@@ -481,10 +573,31 @@ pub fn sprite_atlas() -> AtlasImage {
                         img.fill_rect(ox + 29, oy + 38, 6, 20, [215, 255, 230, 245]);
                         img.fill_rect(ox + 22, oy + 45, 20, 6, [215, 255, 230, 245]);
                     }
-                    _ => {
-                        // VFX_ELECTRIC_ARC
+                    sprite_kind::VFX_ELECTRIC_ARC => {
                         draw_disc(&mut img, ox + 32, oy + 48, 16, [75, 165, 255, 200]);
                         img.fill_rect(ox + 28 + bob, oy + 26, 6, 44, [225, 245, 255, 250]);
+                    }
+                    sprite_kind::VFX_WATER_SPLASH => {
+                        let r = 14 + (frame as i32) * 3;
+                        draw_ring(&mut img, ox + 32, oy + 50, r - 6, r, [95, 205, 248, 220]);
+                        draw_disc(&mut img, ox + 32, oy + 46 - bob, 10, [210, 244, 255, 230]);
+                    }
+                    sprite_kind::VFX_DUST_PUFF => {
+                        let r = 15 + (frame as i32) * 3;
+                        let a = 185u8.saturating_sub((frame as u8) * 30);
+                        draw_disc(&mut img, ox + 32, oy + 52, r, [196, 182, 158, a]);
+                        draw_disc(&mut img, ox + 26 + bob, oy + 46, r / 2, [222, 210, 188, a]);
+                    }
+                    sprite_kind::VFX_GRAPPLE_NODE => {
+                        draw_ring(&mut img, ox + 32, oy + 48, 10, 17, [56, 238, 198, 235]);
+                        draw_disc(&mut img, ox + 32, oy + 48, 7, [235, 255, 248, 255]);
+                    }
+                    _ => {
+                        // VFX_FROST_SHARD
+                        let r = 14 + (frame as i32) * 2;
+                        draw_disc(&mut img, ox + 32, oy + 48, r, [132, 222, 255, 215]);
+                        img.fill_rect(ox + 30, oy + 26, 4, 44, [238, 252, 255, 250]);
+                        img.fill_rect(ox + 16, oy + 46, 32, 4, [238, 252, 255, 250]);
                     }
                 }
             }

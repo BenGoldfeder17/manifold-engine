@@ -18,11 +18,14 @@ pub mod atlas;
 pub mod bvh;
 pub mod gltf_mesh;
 pub mod materials;
+pub mod materials_ext;
 pub mod math;
 pub mod mesh_catalog;
 pub mod mesh_catalog_ext;
+pub mod mesh_catalog_mega;
 pub mod starter;
 pub mod starter_ext;
+pub mod starter_mega;
 
 pub use atlas::{
     AtlasImage, AtlasRect, SPRITE_COLS, SPRITE_ROWS, SPRITE_TILE_H, SPRITE_TILE_W, decal_atlas,
@@ -53,6 +56,10 @@ pub use starter_ext::{
     NpcTemplateAsset, NpcTemplateManifestEntry, builtin_npc_templates,
     starter_arctic_observatory_blueprint, starter_nexus_citadel_blueprint,
 };
+pub use starter_mega::{
+    mega_environment_presets, mega_npc_templates, starter_physics_proving_grounds_blueprint,
+    starter_zen_garden_blueprint,
+};
 
 #[cfg(test)]
 mod tests {
@@ -60,9 +67,9 @@ mod tests {
     use manifold_core::validate::validate;
 
     #[test]
-    fn pbr_64_materials_wgsl_validates_in_naga() {
+    fn pbr_128_materials_wgsl_validates_in_naga() {
         let defs = builtin_material_defs();
-        assert_eq!(defs.len(), 64);
+        assert_eq!(defs.len(), 128);
 
         let mut src = manifold_core::wgsl::prelude();
         src.push_str(materials_wgsl());
@@ -70,7 +77,7 @@ mod tests {
             r#"
 @compute @workgroup_size(1)
 fn main() {
-    for (var id: u32 = 0u; id < 64u; id = id + 1u) {
+    for (var id: u32 = 0u; id < 128u; id = id + 1u) {
         var m: MatIn;
         m.mat = id;
         m.surf = 0u;
@@ -87,7 +94,7 @@ fn main() {
 }
 "#,
         );
-        naga::front::wgsl::parse_str(&src).expect("64-material PBR WGSL library must parse cleanly");
+        naga::front::wgsl::parse_str(&src).expect("128-material PBR WGSL library must parse cleanly");
     }
 
     #[test]
@@ -100,10 +107,16 @@ fn main() {
     }
 
     #[test]
-    fn all_100_starter_glb_models_build_bvh_and_roundtrip_gltf() {
+    fn all_200_starter_glb_models_build_bvh_and_roundtrip_gltf() {
         let catalog = builtin_mesh_catalog();
-        assert_eq!(catalog.len(), 100);
+        assert_eq!(catalog.len(), 200);
+        let mut seen = std::collections::HashSet::new();
         for mesh in &catalog {
+            assert!(
+                seen.insert(mesh.id.clone()),
+                "duplicate mesh id '{}'",
+                mesh.id
+            );
             assert!(
                 !mesh.rest_bvh.tris.is_empty(),
                 "mesh '{}' must have non-empty BVH triangles",
@@ -120,9 +133,11 @@ fn main() {
     }
 
     #[test]
-    fn all_8_starter_level_blueprints_compile_and_validate() {
+    fn all_10_starter_level_blueprints_compile_and_validate() {
         let levels = starter_level_catalog();
-        assert_eq!(levels.len(), 8);
+        assert_eq!(levels.len(), 10);
+        assert_eq!(builtin_environment_presets().len(), 20);
+        assert_eq!(builtin_npc_templates().len() + mega_npc_templates().len(), 20);
         let reg = AssetRegistry::builtin_starter();
         for (slug, _, bp) in levels {
             let world = bp

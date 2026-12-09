@@ -1,0 +1,25 @@
+id = 66
+slug = "herringbone_brick"
+category = "masonry"
+display_name = "Herringbone Promenade Paver Brick"
+base_color = [
+    0.6,
+    0.3,
+    0.22,
+]
+secondary_color = [
+    0.44,
+    0.41,
+    0.37,
+]
+roughness = 0.84
+metallic = 0.0
+normal_strength = 2.2
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/herringbone_brick_albedo.png"
+normal_map = "textures/herringbone_brick_normal.png"
+orm_map = "textures/herringbone_brick_orm.png"

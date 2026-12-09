@@ -1,0 +1,961 @@
+name = "Kinetic Physics Proving Grounds"
+geometry_mode = "hybrid"
+seed = 901
+unit_meters = 2.0
+post_profile = "high_contrast_sci_fi"
+fog_color = [
+    0.04,
+    0.06,
+    0.1,
+]
+fog_density = 0.018
+light_color = [
+    0.92,
+    0.97,
+    1.0,
+]
+doors = []
+
+[sky]
+enabled = true
+zenith_color = [
+    0.05,
+    0.12,
+    0.34,
+]
+horizon_color = [
+    0.36,
+    0.62,
+    0.86,
+]
+sun_dir = [
+    0.46,
+    0.38,
+    0.8025,
+]
+sun_color = [
+    1.0,
+    0.97,
+    0.9,
+]
+sun_intensity = 1.95
+
+[spawn]
+room = "kinetic_atrium"
+x = 1.5
+y = 1.5
+yaw_deg = 42.0
+
+[[rooms]]
+id = "kinetic_atrium"
+width = 6
+depth = 6
+floor_z = 0.0
+ceil_z = 2.8
+floor_mat = "titanium_hex"
+wall_mat = "scifi_hull"
+ceil_mat = "sky"
+open_sky = true
+light_every = 2
+zone = 0
+pillars = [
+    [
+    1,
+    1,
+],
+    [
+    4,
+    1,
+],
+    [
+    1,
+    4,
+],
+    [
+    4,
+    4,
+],
+]
+
+[[rooms.props]]
+x = 0
+y = 5
+kind = "control_desk"
+rotation_quarter_turns = 0
+
+[[rooms.props]]
+x = 5
+y = 0
+kind = "teleport_dais"
+rotation_quarter_turns = 0
+
+[[rooms.decals]]
+x = 4
+y = 4
+kind = "jump_chevron"
+seed = 0
+
+[[rooms.decals]]
+x = 2
+y = 2
+kind = "helipad_h"
+seed = 0
+
+[[rooms.decals]]
+x = 3
+y = 4
+kind = "hazard_box"
+seed = 0
+
+[[rooms]]
+id = "low_g_dome"
+width = 5
+depth = 5
+floor_z = 0.0
+ceil_z = 3.0
+floor_mat = "quantum_lattice"
+wall_mat = "neon_violet"
+ceil_mat = "void_starfield"
+open_sky = false
+light_every = 2
+zone = 1
+pillars = [
+    [
+    1,
+    1,
+],
+    [
+    3,
+    3,
+],
+]
+
+[[rooms.props]]
+x = 4
+y = 4
+kind = "server_rack"
+rotation_quarter_turns = 1
+
+[[rooms.decals]]
+x = 2
+y = 2
+kind = "magic_array"
+seed = 0
+
+[[rooms.decals]]
+x = 3
+y = 2
+kind = "energy_scorch"
+seed = 0
+
+[[rooms]]
+id = "buoyancy_pool"
+width = 5
+depth = 4
+floor_z = 0.0
+ceil_z = 2.6
+floor_mat = "deep_water"
+wall_mat = "ceramic_cobalt"
+ceil_mat = "sky"
+open_sky = true
+light_every = 0
+zone = 2
+pillars = []
+props = []
+
+[[rooms.decals]]
+x = 2
+y = 2
+kind = "water_drain"
+seed = 0
+
+[[rooms.decals]]
+x = 3
+y = 1
+kind = "puddle"
+seed = 0
+
+[[rooms]]
+id = "ice_glide_lane"
+width = 4
+depth = 4
+floor_z = 0.0
+ceil_z = 2.2
+floor_mat = "frozen_pond"
+wall_mat = "chrome_mirror_hex"
+ceil_mat = "neon_trim"
+open_sky = false
+light_every = 2
+zone = 3
+pillars = []
+props = []
+
+[[rooms.decals]]
+x = 1
+y = 2
+kind = "ice_patch"
+seed = 0
+
+[[rooms.decals]]
+x = 2
+y = 2
+kind = "floor_arrow"
+seed = 0
+
+[[connections]]
+from_room = "kinetic_atrium"
+from_side = "east"
+from_offset = 2
+to_room = "low_g_dome"
+to_side = "west"
+to_offset = 2
+length = 2
+kind = "wide"
+flip = false
+dz = 0.0
+one_way = false
+
+[[connections]]
+from_room = "kinetic_atrium"
+from_side = "north"
+from_offset = 2
+to_room = "buoyancy_pool"
+to_side = "south"
+to_offset = 2
+length = 2
+kind = "wide"
+flip = false
+dz = 0.0
+one_way = false
+
+[[connections]]
+from_room = "kinetic_atrium"
+from_side = "west"
+from_offset = 2
+to_room = "ice_glide_lane"
+to_side = "east"
+to_offset = 1
+length = 2
+kind = "wide"
+flip = false
+dz = 0.0
+one_way = false
+
+[[connections]]
+from_room = "ice_glide_lane"
+from_side = "west"
+from_offset = 1
+to_room = "low_g_dome"
+to_side = "east"
+to_offset = 2
+length = 1
+kind = "open"
+flip = true
+dz = 0.0
+one_way = false
+
+[[exits]]
+room = "low_g_dome"
+side = "north"
+offset = 2
+exit_sign = true
+
+[[signs]]
+room = "kinetic_atrium"
+side = "north"
+offset = 0
+decor = "lab_chart"
+seed = 0
+
+[[signs]]
+room = "kinetic_atrium"
+side = "south"
+offset = 3
+decor = "airlock_status"
+seed = 0
+
+[[signs]]
+room = "low_g_dome"
+side = "south"
+offset = 2
+decor = "graffiti_tag"
+seed = 0
+
+[[signs]]
+room = "ice_glide_lane"
+side = "north"
+offset = 1
+decor = "radiation_sign"
+seed = 0
+
+[[showcases]]
+name = "hero_kinetic_atrium"
+
+[showcases.pose]
+room = "kinetic_atrium"
+x = 1.2
+y = 1.2
+yaw_deg = 42.0
+
+[[showcases]]
+name = "low_g_dome_view"
+
+[showcases.pose]
+room = "low_g_dome"
+x = 1.0
+y = 2.5
+yaw_deg = 0.0
+
+[[showcases]]
+name = "buoyancy_pool_view"
+
+[showcases.pose]
+room = "buoyancy_pool"
+x = 2.5
+y = 0.8
+yaw_deg = 90.0
+
+[[actors]]
+id = "stack_crate_1"
+archetype = "prop"
+room = "kinetic_atrium"
+x = 2.5
+y = 4.5
+z_offset = 0.0
+yaw_deg = 12.0
+scale = 0.95
+mesh_asset = "cargo_crate"
+tag = "stackable"
+
+[actors.physics]
+mass = 10.0
+restitution = 0.12
+health = 60.0
+destructible = true
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "stack_crate_2"
+archetype = "prop"
+room = "kinetic_atrium"
+x = 2.5
+y = 4.5
+z_offset = 0.46
+yaw_deg = 18.0
+scale = 0.85
+mesh_asset = "cargo_crate"
+tag = "stackable"
+
+[actors.physics]
+mass = 8.0
+restitution = 0.15
+health = 50.0
+destructible = true
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "tethered_orb"
+archetype = "prop"
+room = "kinetic_atrium"
+x = 3.5
+y = 2.5
+z_offset = 1.1
+yaw_deg = 0.0
+scale = 1.0
+mesh_asset = "emp_grenade"
+tag = "pendulum"
+
+[actors.physics]
+mass = 3.5
+restitution = 0.65
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "test_barrel"
+archetype = "prop"
+room = "kinetic_atrium"
+x = 4.5
+y = 2.5
+z_offset = 0.0
+yaw_deg = 0.0
+scale = 1.0
+mesh_asset = "explosive_barrel"
+tag = "explosive"
+
+[actors.physics]
+mass = 12.0
+restitution = 0.25
+health = 40.0
+destructible = true
+explosive_radius = 3.2
+explosive_force = 22.0
+
+[[actors]]
+id = "mech_showcase"
+archetype = "prop"
+room = "kinetic_atrium"
+x = 5.0
+y = 5.0
+z_offset = 0.0
+yaw_deg = 225.0
+scale = 1.05
+mesh_asset = "mech_walker"
+tag = "mech"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "shuttle_dock"
+archetype = "prop"
+room = "kinetic_atrium"
+x = 4.8
+y = 1.4
+z_offset = 0.0
+yaw_deg = 150.0
+scale = 0.85
+mesh_asset = "shuttle_craft"
+tag = "vehicle"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "grapple_pickup"
+archetype = "pickup"
+room = "kinetic_atrium"
+x = 3.5
+y = 4.5
+z_offset = 0.0
+yaw_deg = 0.0
+scale = 1.0
+mesh_asset = "grapple_hook"
+audio_asset = "grapple_fire_zip"
+tag = "pickup"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "spring_crate"
+archetype = "prop"
+room = "low_g_dome"
+x = 2.5
+y = 2.5
+z_offset = 0.85
+yaw_deg = 0.0
+scale = 0.9
+mesh_asset = "ammo_crate"
+tag = "spring_target"
+
+[actors.physics]
+mass = 4.0
+restitution = 0.55
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "dome_rover"
+archetype = "prop"
+room = "low_g_dome"
+x = 3.5
+y = 1.5
+z_offset = 0.0
+yaw_deg = 150.0
+scale = 1.0
+mesh_asset = "rover_buggy"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "dome_tesla"
+archetype = "prop"
+room = "low_g_dome"
+x = 1.5
+y = 3.8
+z_offset = 0.0
+yaw_deg = 0.0
+scale = 1.0
+mesh_asset = "transformer_coil"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "buoyant_barrel_1"
+archetype = "prop"
+room = "buoyancy_pool"
+x = 2.0
+y = 2.2
+z_offset = 0.25
+yaw_deg = 0.0
+scale = 0.95
+mesh_asset = "oil_drum"
+tag = "buoyant"
+
+[actors.physics]
+mass = 6.0
+restitution = 0.25
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "pool_sub"
+archetype = "prop"
+room = "buoyancy_pool"
+x = 3.6
+y = 2.6
+z_offset = 0.15
+yaw_deg = 210.0
+scale = 1.1
+mesh_asset = "submersible"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "ice_crate"
+archetype = "prop"
+room = "ice_glide_lane"
+x = 2.5
+y = 2.0
+z_offset = 0.0
+yaw_deg = 0.0
+scale = 0.9
+mesh_asset = "cargo_crate"
+tag = "ice_slider"
+
+[actors.physics]
+mass = 5.0
+restitution = 0.25
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "ice_spire_prop"
+archetype = "prop"
+room = "ice_glide_lane"
+x = 1.2
+y = 3.2
+z_offset = 0.0
+yaw_deg = 25.0
+scale = 1.0
+mesh_asset = "ice_spire"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[npcs]]
+id = "npc_cmdr_sato"
+name = "Commander Kenji Sato"
+title = "Kinetic Physics Lead"
+faction = "Kinetic Division"
+role = "quest_giver"
+disposition = "friendly"
+behavior = "idle"
+room = "kinetic_atrium"
+x = 1.6
+y = 3.6
+yaw_deg = -45.0
+scale = 1.0
+mesh_asset = "npc_astronaut"
+health = 140.0
+move_speed = 1.2
+interact_radius = 2.0
+sight_range = 7.0
+waypoints = []
+greeting = "Welcome to the Proving Grounds! Step on the Jump Pad or test the Low-G Dome east."
+quest_id = "kinetic_proving_trial"
+quest_title = "Kinetic Physics Proving Trial"
+quest_objective = "Test the Jump Pad, Buoyancy Pool & recover the Grapple Hook"
+voice_sfx = "npc_voice_synth_friendly"
+portrait_color = [
+    248,
+    194,
+    52,
+]
+
+[[npcs.dialogue]]
+id = "root"
+text = "Try every live physics zone: Jump Pad at (4.5, 4.5), 0.25G Dome to the East, Buoyancy Pool to the North, and the Ice Möbius Lane to the West!"
+
+[[npcs.dialogue.choices]]
+label = "Start the Kinetic Proving Trial!"
+
+[[npcs.dialogue.choices.actions]]
+type = "start_quest"
+quest_id = "kinetic_proving_trial"
+title = "Kinetic Physics Proving Trial"
+objective = "Test the Jump Pad, Buoyancy Pool & recover the Grapple Hook"
+
+[[npcs.dialogue.choices.actions]]
+type = "play_sfx"
+slug = "npc_quest_accepted"
+
+[[npcs.dialogue.choices]]
+label = "Thanks, Commander."
+actions = []
+
+[[npcs]]
+id = "npc_cyber_hound"
+name = "K-9 Vector"
+title = "Autonomous Physics Telemetry Hound"
+faction = "Kinetic Division"
+role = "companion"
+disposition = "friendly"
+behavior = "follow_player"
+room = "kinetic_atrium"
+x = 2.7
+y = 2.4
+yaw_deg = 220.0
+scale = 1.0
+mesh_asset = "creature_hound"
+health = 120.0
+move_speed = 1.55
+interact_radius = 1.8
+sight_range = 8.0
+waypoints = []
+greeting = "*Happy electronic bark! Ready to follow across portals.*"
+voice_sfx = "npc_greet_chime"
+portrait_color = [
+    54,
+    232,
+    255,
+]
+
+[[npcs.dialogue]]
+id = "root"
+text = "K-9 Vector wags its glowing amber tail and locks onto your portal trail."
+
+[[npcs.dialogue.choices]]
+label = "Good bot! Follow me."
+
+[[npcs.dialogue.choices.actions]]
+type = "play_sfx"
+slug = "npc_greet_chime"
+
+[[npcs]]
+id = "npc_diver_maris"
+name = "Dr. Elena Maris"
+title = "Hydrodynamics Specialist"
+faction = "Kinetic Division"
+role = "scholar"
+disposition = "friendly"
+behavior = "wander"
+room = "buoyancy_pool"
+x = 1.3
+y = 2.8
+yaw_deg = -30.0
+scale = 1.0
+mesh_asset = "npc_diver"
+health = 130.0
+move_speed = 1.1
+interact_radius = 2.0
+sight_range = 6.0
+waypoints = []
+greeting = "Jump right into the basin — Archimedes buoyancy keeps barrels afloat and lets you swim!"
+voice_sfx = "npc_voice_synth_scholar"
+portrait_color = [
+    44,
+    198,
+    242,
+]
+
+[[npcs.dialogue]]
+id = "root"
+text = "Press Space while submerged to swim upward. Watch how dynamic barrels bob across the water surface!"
+
+[[npcs.dialogue.choices]]
+label = "Impressive hydrodynamics!"
+actions = []
+
+[[lights]]
+id = "launchpad_glow"
+room = "kinetic_atrium"
+x = 4.5
+y = 4.5
+z = 0.45
+color = [
+    0.18,
+    0.98,
+    0.72,
+]
+intensity = 3.4
+radius = 4.0
+flicker = 0.0
+spot_dir = [
+    0.0,
+    0.0,
+    0.0,
+]
+spot_cos = 0.0
+
+[[lights]]
+id = "low_g_core"
+room = "low_g_dome"
+x = 2.5
+y = 2.5
+z = 1.65
+color = [
+    0.68,
+    0.34,
+    1.0,
+]
+intensity = 3.8
+radius = 5.5
+flicker = 0.0
+spot_dir = [
+    0.0,
+    0.0,
+    0.0,
+]
+spot_cos = 0.0
+
+[[lights]]
+id = "pool_caustic"
+room = "buoyancy_pool"
+x = 2.5
+y = 2.0
+z = 0.9
+color = [
+    0.22,
+    0.84,
+    1.0,
+]
+intensity = 2.8
+radius = 5.0
+flicker = 0.0
+spot_dir = [
+    0.0,
+    0.0,
+    0.0,
+]
+spot_cos = 0.0
+
+[[lights]]
+id = "ice_portal_glow"
+room = "ice_glide_lane"
+x = 0.6
+y = 1.5
+z = 1.1
+color = [
+    0.42,
+    0.92,
+    1.0,
+]
+intensity = 3.0
+radius = 4.0
+flicker = 0.0
+spot_dir = [
+    0.0,
+    0.0,
+    0.0,
+]
+spot_cos = 0.0
+
+[[triggers]]
+id = "enter_low_g_trigger"
+room = "low_g_dome"
+x = 2.5
+y = 2.5
+radius = 1.6
+once = true
+event_tag = "low_g_entered"
+
+[[force_fields]]
+id = "kinetic_jump_pad"
+kind = "jump_pad"
+room = "kinetic_atrium"
+x = 4.5
+y = 4.5
+z = 0.0
+radius = 0.65
+height = 0.4
+strength = 5.4
+direction = [
+    0.0,
+    0.0,
+    1.0,
+]
+
+[[force_fields]]
+id = "lunar_gravity_zone"
+kind = "gravity_zone"
+room = "low_g_dome"
+x = 2.5
+y = 2.5
+z = 0.0
+radius = 2.6
+height = 2.8
+strength = 0.25
+direction = [
+    0.0,
+    0.0,
+    -1.0,
+]
+
+[[force_fields]]
+id = "updraft_vent"
+kind = "wind_tunnel"
+room = "low_g_dome"
+x = 3.5
+y = 3.5
+z = 0.0
+radius = 0.9
+height = 2.6
+strength = 4.2
+direction = [
+    0.0,
+    0.0,
+    1.0,
+]
+
+[[force_fields]]
+id = "hydro_buoyancy_pool"
+kind = "water_buoyancy"
+room = "buoyancy_pool"
+x = 2.5
+y = 2.0
+z = 0.0
+radius = 2.5
+height = 0.95
+strength = 1.0
+direction = [
+    0.15,
+    0.0,
+    0.0,
+]
+
+[[constraints]]
+id = "pendulum_tether"
+kind = "distance_rope"
+actor_a = "tethered_orb"
+anchor_room = "kinetic_atrium"
+anchor_x = 3.5
+anchor_y = 2.5
+anchor_z = 2.2
+rest_length = 0.95
+stiffness = 0.94
+damping = 0.25
+break_force = 45.0
+axis = [
+    0.0,
+    0.0,
+    1.0,
+]
+
+[[constraints]]
+id = "low_g_spring_suspend"
+kind = "spring_damper"
+actor_a = "spring_crate"
+anchor_room = "low_g_dome"
+anchor_x = 2.5
+anchor_y = 2.5
+anchor_z = 2.4
+rest_length = 1.2
+stiffness = 18.0
+damping = 2.5
+break_force = 0.0
+axis = [
+    0.0,
+    0.0,
+    1.0,
+]
+
+[[constraints]]
+id = "mech_turntable_motor"
+kind = "motor_spinner"
+actor_a = "ice_crate"
+anchor_room = "ice_glide_lane"
+anchor_x = 2.5
+anchor_y = 2.0
+anchor_z = 0.2
+rest_length = 0.0
+stiffness = 1.4
+damping = 4.0
+break_force = 0.0
+axis = [
+    0.0,
+    0.0,
+    1.0,
+]
+
+[[rules]]
+id = "proving_welcome"
+once = true
+
+[rules.when]
+type = "on_level_start"
+
+[[rules.actions]]
+type = "set_objective"
+text = "Explore Jump Pad, Low-G Dome, Buoyancy Pool & Ice Möbius Loop"
+
+[[rules.actions]]
+type = "show_message"
+text = "Kinetic Physics Proving Grounds — Live Force Fields, Constraints & 3D Stacking"
+duration = 4.5
+
+[[rules]]
+id = "low_g_alert"
+once = true
+
+[rules.when]
+type = "on_trigger_entered"
+trigger_id = "enter_low_g_trigger"
+
+[[rules.actions]]
+type = "show_message"
+text = "Entering 0.25G Lunar Gravity Dome — Try Jumping & Wall-Jumping!"
+duration = 3.5
+
+[[rules.actions]]
+type = "play_sfx"
+slug = "gravity_field_hum"

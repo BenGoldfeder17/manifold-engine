@@ -1,0 +1,36 @@
+id = "emerald_alchemist"
+display_name = "Lyra Mire"
+title = "Botanical Alchemist"
+faction = "Emerald Apothecary"
+role = "merchant"
+disposition = "friendly"
+default_behavior = "wander"
+mesh_asset = "npc_alchemist"
+health = 100.0
+move_speed = 1.15
+voice_sfx = "npc_voice_synth_scholar"
+portrait_color = [
+    52,
+    224,
+    148,
+]
+greeting = "Lotus dew, crushed malachite, and spring water — step carefully!"
+
+[[sample_dialogue]]
+id = "root"
+text = "Care for a restorative botanical elixir distilled from the sanctuary blooms?"
+
+[[sample_dialogue.choices]]
+label = "Drink the emerald elixir (+30 Health)."
+
+[[sample_dialogue.choices.actions]]
+type = "heal_player"
+amount = 30.0
+
+[[sample_dialogue.choices.actions]]
+type = "play_sfx"
+slug = "heal_chime"
+
+[[sample_dialogue.choices]]
+label = "Maybe later."
+actions = []

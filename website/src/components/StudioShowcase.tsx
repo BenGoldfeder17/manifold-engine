@@ -39,7 +39,7 @@ export const StudioShowcase: React.FC<Props> = ({
   onSelectLevel,
   onTriggerSfx,
 }) => {
-  const [mode, setMode] = useState<ViewportMode>('native-dialogue');
+  const [mode, setMode] = useState<ViewportMode>('native-hud');
   const [bufferMode, setBufferMode] = useState<BufferMode>('lit');
   const [splitPct, setSplitPct] = useState(64);
 
@@ -84,7 +84,8 @@ export const StudioShowcase: React.FC<Props> = ({
 
   const doJump = () => {
     if (jumpZ > 0.01) return;
-    onTriggerSfx('footstep_metal');
+    const isPhysicsLab = activeLevel.id === 'physics_proving_grounds';
+    onTriggerSfx(isPhysicsLab ? 'jump_pad_boing' : 'wall_jump_kick');
     let f = 0;
     const iv = setInterval(() => {
       f += 1;
@@ -93,21 +94,26 @@ export const StudioShowcase: React.FC<Props> = ({
         setJumpZ(0);
         clearInterval(iv);
       } else {
-        setJumpZ(4 * 0.591 * t * (1 - t));
+        setJumpZ(4 * (isPhysicsLab ? 1.15 : 0.65) * t * (1 - t));
       }
     }, 20);
-    setStatusLine('3D Physics Jump · Peak Apex 0.59 cells (1.18m) · Coyote Time');
+    setStatusLine(
+      isPhysicsLab
+        ? 'Kinetic Jump Pad Launch · Peak Apex 1.41 cells (2.81m) · Low-G Ready'
+        : '3D Parkour Jump · Double-Jump & Wall-Jump Ready · Coyote Time'
+    );
   };
 
   const doFire = () => {
     setFlash(true);
     setTimeout(() => setFlash(false), 120);
     onTriggerSfx('laser_turret_pulse');
-    setStatusLine('Swept Portal Projectile Fired · Hitmarker & Dynamic Point Light');
+    setStatusLine('Swept Portal Projectile Fired · Hitmarker & Shatter Impulse');
   };
 
   const doNpcGreet = () => {
-    onSelectLevel(LEVELS[0]);
+    const citadel = LEVELS.find((l) => l.id === 'nexus_citadel_hub') ?? LEVELS[0];
+    onSelectLevel(citadel);
     setMode('native-dialogue');
     onTriggerSfx('npc_greet_chime');
     setStatusLine('Opened Branching Dialogue: Dr. Elena Vance (Quest: citadel_data_core)');
@@ -115,14 +121,16 @@ export const StudioShowcase: React.FC<Props> = ({
 
   const doNpcPlaytest = () => {
     if (runningPlaytest) return;
-    onSelectLevel(LEVELS[0]);
-    setMode('native-dialogue');
+    const proving = LEVELS.find((l) => l.id === 'physics_proving_grounds') ?? LEVELS[0];
+    onSelectLevel(proving);
+    setMode('native-hud');
     setRunningPlaytest(true);
     const script: Array<[number, () => void]> = [
-      [0, () => { onTriggerSfx('npc_greet_chime'); setStatusLine('[F02/39] NpcTalked:npc_dr_vance -> Branching Dialogue Opened'); }],
-      [750, () => { onTriggerSfx('npc_quest_accepted'); setMode('native-codex'); setStatusLine('[F04/39] Choice [1] -> QuestStarted:citadel_data_core'); }],
-      [1550, () => { onTriggerSfx('powerup_collect'); setMode('native-hud'); setStatusLine('[F15/39] Folded Archive Chirality Flip -> Collected archive_data_core'); }],
-      [2350, () => { onTriggerSfx('npc_quest_complete'); setMode('native-codex-npcs'); setStatusLine('NPC Quest Playtest Passed · 39/39 Frames · bazaar_gate Unlocked · 0 Failures'); setRunningPlaytest(false); }],
+      [0, () => { onTriggerSfx('npc_greet_chime'); setStatusLine('[F04/57] NpcTalked:npc_cmdr_sato -> QuestStarted:kinetic_proving_trial'); }],
+      [750, () => { onTriggerSfx('grapple_fire_zip'); setStatusLine('[F06/57] Collected grapple_pickup · 3 Portal Constraints Active'); }],
+      [1500, () => { onTriggerSfx('jump_pad_boing'); setStatusLine('[F24/57] JumpPadLaunched:kinetic_jump_pad -> Peak Apex 1.41 cells'); }],
+      [2250, () => { onTriggerSfx('water_splash_big'); setStatusLine('[F42/57] PlayerWaterEntered -> Archimedes Buoyancy Pool Active'); }],
+      [3000, () => { onTriggerSfx('npc_quest_complete'); setStatusLine('Physics Proving Playtest Passed · 57/57 Frames · 0 Failures'); setRunningPlaytest(false); }],
     ];
     script.forEach(([ms, fn]) => setTimeout(fn, ms));
   };
@@ -167,7 +175,7 @@ export const StudioShowcase: React.FC<Props> = ({
               ['native-codex', 'Quests'],
               ['native-settings', 'Settings'],
               ['native-pause', 'Pause'],
-              ['native-levels', '8 Worlds'],
+              ['native-levels', '10 Worlds'],
               ['native-controls', 'Inspector'],
               ['raw-rt', 'Raw RT / G-Buffer'],
             ] as [ViewportMode, string][]
@@ -290,7 +298,7 @@ export const StudioShowcase: React.FC<Props> = ({
               className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-sky-400 hover:bg-sky-300 disabled:opacity-50 text-slate-950 text-xs font-semibold transition cursor-pointer"
             >
               <Play className="w-3 h-3 fill-current" />
-              {runningPlaytest ? 'Running NPC Quest...' : 'Run NPC Quest Playtest'}
+              {runningPlaytest ? 'Running Physics Playtest...' : 'Run Physics Playtest'}
             </button>
 
             {mode === 'raw-rt' && hasBuffers && (

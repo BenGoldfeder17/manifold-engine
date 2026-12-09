@@ -16,6 +16,8 @@ light_color = [
 ]
 triggers = []
 doors = []
+force_fields = []
+constraints = []
 rules = []
 
 [sky]

@@ -1,4 +1,4 @@
-//! Engine-wide geometric constants, 64 built-in PBR material IDs, 24 prop shapes, 24 wall decors, and 20 decals.
+//! Engine-wide geometric constants, 128 built-in PBR material IDs, 32 prop shapes, 32 wall decors, and 28 decals.
 
 /// Physical scale of one unit cell in meters (1.0 cell = 2.0 meters by default).
 pub const CELL_METERS: f32 = 2.0;
@@ -39,7 +39,7 @@ pub const DROP_MAX: f32 = 0.55;
 /// Geometric epsilon for boundary snapping and surface offset rays.
 pub const EPS: f32 = 1.0e-4;
 
-/// 64 Built-in PBR Procedural & Starter Content Material IDs (`0..64`, plus `SKY = 255`).
+/// 128 Built-in PBR Procedural & Starter Content Material IDs (`0..128`, plus `SKY = 255`).
 pub mod mat {
     pub const CONCRETE: u8 = 0;
     pub const CARPET: u8 = 1;
@@ -110,12 +110,82 @@ pub mod mat {
     pub const MOSSY_STONE: u8 = 61;
     pub const WATER_RIPPLE: u8 = 62;
     pub const OBSIDIAN_GLASS: u8 = 63;
+    // 64..75: Architectural & Urban Surfaces (12)
+    pub const LIMESTONE_ASHLAR: u8 = 64;
+    pub const RED_SLATE: u8 = 65;
+    pub const HERRINGBONE_BRICK: u8 = 66;
+    pub const STUCCO_TERRACOTTA: u8 = 67;
+    pub const CONCRETE_RIBBED: u8 = 68;
+    pub const CONCRETE_WET: u8 = 69;
+    pub const ASPHALT_CRACKED: u8 = 70;
+    pub const SIDEWALK_PAVER: u8 = 71;
+    pub const CERAMIC_EMERALD: u8 = 72;
+    pub const CERAMIC_COBALT: u8 = 73;
+    pub const PORCELAIN_IVORY: u8 = 74;
+    pub const PLASTER_VENETIAN: u8 = 75;
+    // 76..85: Gemstones, Minerals & Ancient Masonry (10)
+    pub const JADE_POLISHED: u8 = 76;
+    pub const MALACHITE_VEIN: u8 = 77;
+    pub const LAPIS_LAZULI: u8 = 78;
+    pub const AMETHYST_GEODE: u8 = 79;
+    pub const ONYX_BANDED: u8 = 80;
+    pub const ALABASTER_GLOW: u8 = 81;
+    pub const BASALT_ROUGH: u8 = 82;
+    pub const LIMESTONE_CARVED: u8 = 83;
+    pub const EGYPTIAN_SANDSTONE: u8 = 84;
+    pub const TEMPLE_MOSAIC: u8 = 85;
+    // 86..97: Woods, Fabrics, Carpets & Interiors (12)
+    pub const CHERRY_WOOD: u8 = 86;
+    pub const BIRCH_PLYWOOD: u8 = 87;
+    pub const EBONY_LACQUER: u8 = 88;
+    pub const CORK_PANEL: u8 = 89;
+    pub const WICKER_WEAVE: u8 = 90;
+    pub const LINEN_CREAM: u8 = 91;
+    pub const SILK_ROYAL_BLUE: u8 = 92;
+    pub const DENIM_INDIGO: u8 = 93;
+    pub const TARTAN_PLAID: u8 = 94;
+    pub const CARPET_PLUSH_RED: u8 = 95;
+    pub const CARPET_CYBER_GRID: u8 = 96;
+    pub const RUBBER_MAT: u8 = 97;
+    // 98..109: Metals, Tech & Heavy Industrial (12)
+    pub const GALVANIZED_STEEL: u8 = 98;
+    pub const COPPER_BRUSHED: u8 = 99;
+    pub const BRONZE_AGED: u8 = 100;
+    pub const TITANIUM_HEX: u8 = 101;
+    pub const CARBON_KEVLAR: u8 = 102;
+    pub const STEEL_RIVETED: u8 = 103;
+    pub const HAZARD_BIO_GREEN: u8 = 104;
+    pub const SOLAR_CELL_BLUE: u8 = 105;
+    pub const VENT_LOUVER: u8 = 106;
+    pub const PIPE_INSULATED: u8 = 107;
+    pub const GOLD_FILIGREE: u8 = 108;
+    pub const CHROME_MIRROR_HEX: u8 = 109;
+    // 110..119: Sci-Fi, Holographic, Neon & Physics Pads (10)
+    pub const NEON_EMERALD: u8 = 110;
+    pub const NEON_AMBER: u8 = 111;
+    pub const NEON_VIOLET: u8 = 112;
+    pub const PLASMA_CONDUIT: u8 = 113;
+    pub const QUANTUM_LATTICE: u8 = 114;
+    pub const VOID_STARFIELD: u8 = 115;
+    pub const FORCEFIELD_AMBER: u8 = 116;
+    pub const HOLO_SCANLINE: u8 = 117;
+    pub const REACTOR_CORE_WALL: u8 = 118;
+    pub const TRAMPOLINE_PAD: u8 = 119;
+    // 120..127: Biomes, Liquids, Ice & Organic Terrain (8)
+    pub const DEEP_WATER: u8 = 120;
+    pub const FROZEN_POND: u8 = 121;
+    pub const MUD_WET: u8 = 122;
+    pub const AUTUMN_LEAVES: u8 = 123;
+    pub const PINE_NEEDLES: u8 = 124;
+    pub const CORAL_PINK: u8 = 125;
+    pub const VOLCANIC_ASH: u8 = 126;
+    pub const MOSS_VELVET: u8 = 127;
     /// Special ceiling material indicating open outdoor sky (rays enter atmospheric sky + sun).
     pub const SKY: u8 = 255;
 
-    pub const COUNT: u8 = 64;
+    pub const COUNT: u8 = 128;
 
-    pub const ALL_NAMES: [(&str, u8); 64] = [
+    pub const ALL_NAMES: [(&str, u8); 128] = [
         ("concrete", CONCRETE),
         ("carpet", CARPET),
         ("wallpaper", WALLPAPER),
@@ -180,6 +250,70 @@ pub mod mat {
         ("mossy_stone", MOSSY_STONE),
         ("water_ripple", WATER_RIPPLE),
         ("obsidian_glass", OBSIDIAN_GLASS),
+        ("limestone_ashlar", LIMESTONE_ASHLAR),
+        ("red_slate", RED_SLATE),
+        ("herringbone_brick", HERRINGBONE_BRICK),
+        ("stucco_terracotta", STUCCO_TERRACOTTA),
+        ("concrete_ribbed", CONCRETE_RIBBED),
+        ("concrete_wet", CONCRETE_WET),
+        ("asphalt_cracked", ASPHALT_CRACKED),
+        ("sidewalk_paver", SIDEWALK_PAVER),
+        ("ceramic_emerald", CERAMIC_EMERALD),
+        ("ceramic_cobalt", CERAMIC_COBALT),
+        ("porcelain_ivory", PORCELAIN_IVORY),
+        ("plaster_venetian", PLASTER_VENETIAN),
+        ("jade_polished", JADE_POLISHED),
+        ("malachite_vein", MALACHITE_VEIN),
+        ("lapis_lazuli", LAPIS_LAZULI),
+        ("amethyst_geode", AMETHYST_GEODE),
+        ("onyx_banded", ONYX_BANDED),
+        ("alabaster_glow", ALABASTER_GLOW),
+        ("basalt_rough", BASALT_ROUGH),
+        ("limestone_carved", LIMESTONE_CARVED),
+        ("egyptian_sandstone", EGYPTIAN_SANDSTONE),
+        ("temple_mosaic", TEMPLE_MOSAIC),
+        ("cherry_wood", CHERRY_WOOD),
+        ("birch_plywood", BIRCH_PLYWOOD),
+        ("ebony_lacquer", EBONY_LACQUER),
+        ("cork_panel", CORK_PANEL),
+        ("wicker_weave", WICKER_WEAVE),
+        ("linen_cream", LINEN_CREAM),
+        ("silk_royal_blue", SILK_ROYAL_BLUE),
+        ("denim_indigo", DENIM_INDIGO),
+        ("tartan_plaid", TARTAN_PLAID),
+        ("carpet_plush_red", CARPET_PLUSH_RED),
+        ("carpet_cyber_grid", CARPET_CYBER_GRID),
+        ("rubber_mat", RUBBER_MAT),
+        ("galvanized_steel", GALVANIZED_STEEL),
+        ("copper_brushed", COPPER_BRUSHED),
+        ("bronze_aged", BRONZE_AGED),
+        ("titanium_hex", TITANIUM_HEX),
+        ("carbon_kevlar", CARBON_KEVLAR),
+        ("steel_riveted", STEEL_RIVETED),
+        ("hazard_bio_green", HAZARD_BIO_GREEN),
+        ("solar_cell_blue", SOLAR_CELL_BLUE),
+        ("vent_louver", VENT_LOUVER),
+        ("pipe_insulated", PIPE_INSULATED),
+        ("gold_filigree", GOLD_FILIGREE),
+        ("chrome_mirror_hex", CHROME_MIRROR_HEX),
+        ("neon_emerald", NEON_EMERALD),
+        ("neon_amber", NEON_AMBER),
+        ("neon_violet", NEON_VIOLET),
+        ("plasma_conduit", PLASMA_CONDUIT),
+        ("quantum_lattice", QUANTUM_LATTICE),
+        ("void_starfield", VOID_STARFIELD),
+        ("forcefield_amber", FORCEFIELD_AMBER),
+        ("holo_scanline", HOLO_SCANLINE),
+        ("reactor_core_wall", REACTOR_CORE_WALL),
+        ("trampoline_pad", TRAMPOLINE_PAD),
+        ("deep_water", DEEP_WATER),
+        ("frozen_pond", FROZEN_POND),
+        ("mud_wet", MUD_WET),
+        ("autumn_leaves", AUTUMN_LEAVES),
+        ("pine_needles", PINE_NEEDLES),
+        ("coral_pink", CORAL_PINK),
+        ("volcanic_ash", VOLCANIC_ASH),
+        ("moss_velvet", MOSS_VELVET),
     ];
 
     pub fn from_name(name: &str) -> Option<u8> {
@@ -237,6 +371,30 @@ pub mod mat {
             "sand" => Some(DESERT_SAND),
             "water" => Some(WATER_RIPPLE),
             "obsidian" => Some(OBSIDIAN_GLASS),
+            "limestone" => Some(LIMESTONE_ASHLAR),
+            "jade" => Some(JADE_POLISHED),
+            "malachite" => Some(MALACHITE_VEIN),
+            "lapis" => Some(LAPIS_LAZULI),
+            "amethyst" => Some(AMETHYST_GEODE),
+            "onyx" => Some(ONYX_BANDED),
+            "alabaster" => Some(ALABASTER_GLOW),
+            "cherry" => Some(CHERRY_WOOD),
+            "birch" => Some(BIRCH_PLYWOOD),
+            "ebony" => Some(EBONY_LACQUER),
+            "cork" => Some(CORK_PANEL),
+            "wicker" => Some(WICKER_WEAVE),
+            "linen" => Some(LINEN_CREAM),
+            "silk" => Some(SILK_ROYAL_BLUE),
+            "denim" => Some(DENIM_INDIGO),
+            "tartan" => Some(TARTAN_PLAID),
+            "rubber" => Some(RUBBER_MAT),
+            "bronze" => Some(BRONZE_AGED),
+            "kevlar" => Some(CARBON_KEVLAR),
+            "solar" => Some(SOLAR_CELL_BLUE),
+            "trampoline" | "bounce_pad" => Some(TRAMPOLINE_PAD),
+            "mud" => Some(MUD_WET),
+            "coral" => Some(CORAL_PINK),
+            "ash" => Some(VOLCANIC_ASH),
             "sky" | "open_sky" => Some(SKY),
             _ => None,
         }
@@ -253,7 +411,7 @@ pub mod mat {
     }
 }
 
-/// 24 Built-in solid AABB architectural prop presets stored inline per cell.
+/// 32 Built-in solid AABB architectural prop presets stored inline per cell.
 pub mod prop {
     pub const NONE: u8 = 0;
     pub const CABINET: u8 = 1;
@@ -279,7 +437,15 @@ pub mod prop {
     pub const PILLAR_BASE: u8 = 21;
     pub const STAIR_STEP: u8 = 22;
     pub const KIOSK_BOOTH: u8 = 23;
-    pub const COUNT: u8 = 24;
+    pub const FOUNTAIN_BLOCK: u8 = 24;
+    pub const WELL_HEAD: u8 = 25;
+    pub const BRIDGE_ARCH: u8 = 26;
+    pub const CONTROL_DESK: u8 = 27;
+    pub const BOILER_UNIT: u8 = 28;
+    pub const CAULDRON_STAND: u8 = 29;
+    pub const ANVIL_BLOCK: u8 = 30;
+    pub const TELEPORT_DAIS: u8 = 31;
+    pub const COUNT: u8 = 32;
 
     pub fn from_name(name: &str) -> Option<u8> {
         match name.trim().to_ascii_lowercase().as_str() {
@@ -307,12 +473,20 @@ pub mod prop {
             "pillar_base" | "plinth" => Some(PILLAR_BASE),
             "stair_step" | "steps" => Some(STAIR_STEP),
             "kiosk_booth" | "kiosk" => Some(KIOSK_BOOTH),
+            "fountain_block" | "fountain" => Some(FOUNTAIN_BLOCK),
+            "well_head" | "well" => Some(WELL_HEAD),
+            "bridge_arch" | "bridge" => Some(BRIDGE_ARCH),
+            "control_desk" => Some(CONTROL_DESK),
+            "boiler_unit" | "boiler" => Some(BOILER_UNIT),
+            "cauldron_stand" | "cauldron" => Some(CAULDRON_STAND),
+            "anvil_block" | "anvil" => Some(ANVIL_BLOCK),
+            "teleport_dais" | "dais" => Some(TELEPORT_DAIS),
             _ => None,
         }
     }
 }
 
-/// 24 Built-in wall signage and surface decoration atlas IDs (`4x6` atlas).
+/// 32 Built-in wall signage and surface decoration atlas IDs (`4x8` atlas).
 pub mod decor {
     pub const NONE: u8 = 0;
     pub const ARROW_LEFT: u8 = 1;
@@ -338,7 +512,15 @@ pub mod decor {
     pub const CLOCK_FACE: u8 = 21;
     pub const ARCANE_BANNER: u8 = 22;
     pub const CAMERA_MOUNT: u8 = 23;
-    pub const COUNT: u8 = 24;
+    pub const RADIATION_SIGN: u8 = 24;
+    pub const LAB_CHART: u8 = 25;
+    pub const GRAFFITI_TAG: u8 = 26;
+    pub const ELEVATOR_SIGN: u8 = 27;
+    pub const TAPESTRY_RED: u8 = 28;
+    pub const STAINED_ROSE: u8 = 29;
+    pub const CIRCUIT_PANEL: u8 = 30;
+    pub const AIRLOCK_STATUS: u8 = 31;
+    pub const COUNT: u8 = 32;
 
     pub fn from_name(name: &str) -> Option<u8> {
         match name.trim().to_ascii_lowercase().as_str() {
@@ -366,12 +548,20 @@ pub mod decor {
             "clock_face" | "clock" => Some(CLOCK_FACE),
             "arcane_banner" | "banner" => Some(ARCANE_BANNER),
             "camera_mount" | "cctv" => Some(CAMERA_MOUNT),
+            "radiation_sign" | "radiation" => Some(RADIATION_SIGN),
+            "lab_chart" | "chart" => Some(LAB_CHART),
+            "graffiti_tag" | "graffiti" => Some(GRAFFITI_TAG),
+            "elevator_sign" | "elevator" => Some(ELEVATOR_SIGN),
+            "tapestry_red" | "tapestry" => Some(TAPESTRY_RED),
+            "stained_rose" | "rose_window" => Some(STAINED_ROSE),
+            "circuit_panel" => Some(CIRCUIT_PANEL),
+            "airlock_status" | "airlock" => Some(AIRLOCK_STATUS),
             _ => None,
         }
     }
 }
 
-/// 20 Built-in floor decal IDs (`4x5` atlas: markers, stains, puddles, oil slicks, runes, footprints, grates, sigils).
+/// 28 Built-in floor decal IDs (`4x7` atlas: markers, puddles, runes, ice, acid, jump pads, magic arrays).
 pub mod decal {
     pub const NONE: u8 = 0;
     pub const MARKER: u8 = 1;
@@ -393,7 +583,15 @@ pub mod decal {
     pub const CRACKED_TILE: u8 = 17;
     pub const PETAL_SCATTER: u8 = 18;
     pub const ENERGY_SCORCH: u8 = 19;
-    pub const COUNT: u8 = 20;
+    pub const ICE_PATCH: u8 = 20;
+    pub const ACID_POOL: u8 = 21;
+    pub const WATER_DRAIN: u8 = 22;
+    pub const TIRE_TRACKS: u8 = 23;
+    pub const SNOW_DRIFT: u8 = 24;
+    pub const ASH_SCATTER: u8 = 25;
+    pub const JUMP_CHEVRON: u8 = 26;
+    pub const MAGIC_ARRAY: u8 = 27;
+    pub const COUNT: u8 = 28;
 
     pub fn from_name(name: &str) -> Option<u8> {
         match name.trim().to_ascii_lowercase().as_str() {
@@ -417,6 +615,14 @@ pub mod decal {
             "cracked_tile" | "crack" => Some(CRACKED_TILE),
             "petal_scatter" | "petals" => Some(PETAL_SCATTER),
             "energy_scorch" | "plasma_mark" => Some(ENERGY_SCORCH),
+            "ice_patch" => Some(ICE_PATCH),
+            "acid_pool" | "acid" => Some(ACID_POOL),
+            "water_drain" | "drain" => Some(WATER_DRAIN),
+            "tire_tracks" | "tracks_tire" => Some(TIRE_TRACKS),
+            "snow_drift" => Some(SNOW_DRIFT),
+            "ash_scatter" => Some(ASH_SCATTER),
+            "jump_chevron" | "boost_pad" => Some(JUMP_CHEVRON),
+            "magic_array" => Some(MAGIC_ARRAY),
             _ => None,
         }
     }

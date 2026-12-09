@@ -18,6 +18,10 @@ use crate::starter_ext::{
     extended_environment_presets, starter_arctic_observatory_blueprint,
     starter_nexus_citadel_blueprint,
 };
+use crate::starter_mega::{
+    default_physics_proving_playtest_toml, mega_audio_specs, mega_environment_presets,
+    mega_npc_templates, starter_physics_proving_grounds_blueprint, starter_zen_garden_blueprint,
+};
 use manifold_core::blueprint::{
     BlueprintActorDef, BlueprintDoorDef, BlueprintLightDef, BlueprintNpcDef, BlueprintTriggerDef,
     CardinalSide, ConnectionBlueprint, ExitBlueprint, LevelBlueprint, RoomBlueprint, RoomDecalDef,
@@ -121,8 +125,8 @@ pub struct AssetRegistry {
     pub materials: Vec<MaterialAssetDef>,
     /// Packed `256x256` RGBA8 layers (`3` layers per custom material: albedo, normal, ORM).
     pub custom_pbr_layers: Vec<Vec<u8>>,
-    /// Per-material slot (`0..64`): `0xFFFF_FFFF` = procedural WGSL material, else base layer index in `custom_pbr_layers`.
-    pub custom_pbr_slots: [u32; 64],
+    /// Per-material slot (`0..128`): `0xFFFF_FFFF` = procedural WGSL material, else base layer index in `custom_pbr_layers`.
+    pub custom_pbr_slots: [u32; 128],
 }
 
 #[derive(Clone, Debug)]
@@ -150,7 +154,7 @@ impl AssetRegistry {
             mesh_textures: Vec::new(),
             materials: builtin_material_defs(),
             custom_pbr_layers: Vec::new(),
-            custom_pbr_slots: [u32::MAX; 64],
+            custom_pbr_slots: [u32::MAX; 128],
         }
     }
 
@@ -228,7 +232,7 @@ impl AssetRegistry {
                     reg.custom_pbr_layers.push(albedo_256);
                     reg.custom_pbr_layers.push(normal_256);
                     reg.custom_pbr_layers.push(orm_256);
-                    if (def.id as usize) < 64 {
+                    if (def.id as usize) < 128 {
                         reg.custom_pbr_slots[def.id as usize] = base_layer;
                     }
                 }
@@ -400,10 +404,11 @@ pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, Stri
         atlas_paths.push(name.to_string());
     }
 
-    // 4. Synthesize all 36 Starter Content 16-bit PCM `.wav` spatial audio & ambience clips
+    // 4. Synthesize all 48 Starter Content 16-bit PCM `.wav` spatial audio, physics foley & ambience clips
     let audio_specs = builtin_audio_specs();
     let ext_audio_specs = extended_audio_specs();
-    let total_audio_wavs = audio_specs.len() + ext_audio_specs.len();
+    let mega_audio = mega_audio_specs();
+    let total_audio_wavs = audio_specs.len() + ext_audio_specs.len() + mega_audio.len();
     let mut audio_entries = Vec::with_capacity(total_audio_wavs);
     for spec in &audio_specs {
         let rel = format!("audio/{}.wav", spec.slug);
@@ -419,7 +424,7 @@ pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, Stri
             description: spec.description.into(),
         });
     }
-    for spec in &ext_audio_specs {
+    for spec in ext_audio_specs.iter().chain(mega_audio.iter()) {
         let rel = format!("audio/{}.wav", spec.slug);
         let wav = encode_mono_wav_22khz(spec.duration_secs, spec.sample_fn);
         fs::write(assets_dir.join(&rel), wav)
@@ -476,8 +481,9 @@ pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, Stri
         });
     }
 
-    // 5b. Export all 12 reusable declarative NPC Blueprint Templates (`assets/npcs/*.toml`)
-    let npc_templates = builtin_npc_templates();
+    // 5b. Export all 20 reusable declarative NPC Blueprint Templates (`assets/npcs/*.toml`)
+    let mut npc_templates = builtin_npc_templates();
+    npc_templates.extend(mega_npc_templates());
     let mut npc_entries = Vec::with_capacity(npc_templates.len());
     for npc in &npc_templates {
         let rel = format!("npcs/{}.toml", npc.id);
@@ -535,6 +541,13 @@ pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, Stri
         default_npc_quest_playtest_toml(),
     )
     .map_err(|e| format!("failed writing playtests/npc_quest_playtest.toml: {e}"))?;
+    files_written += 1;
+
+    fs::write(
+        assets_dir.join("playtests/physics_proving_playtest.toml"),
+        default_physics_proving_playtest_toml(),
+    )
+    .map_err(|e| format!("failed writing playtests/physics_proving_playtest.toml: {e}"))?;
     files_written += 1;
 
     // 7. Write master `assets/assets.toml` manifest (indexing all Starter Content files)
@@ -772,8 +785,28 @@ path = "levels/arctic_anomaly_observatory.toml"
 geometry_mode = "hybrid"
 music_track = "track_frozen_observatory"
 ambience_track = "ambient_arctic_wind"
-next_level = "euclidean_facility"
+next_level = "physics_proving_grounds"
 description = "Polar open-sky glacier camp and crystalline aurora research dome with thermal anomaly quests"
+
+[[levels]]
+id = "physics_proving_grounds"
+title = "Kinetic Physics Proving Grounds"
+path = "levels/physics_proving_grounds.toml"
+geometry_mode = "hybrid"
+music_track = "track_proving_grounds_pulse"
+ambience_track = "gravity_field_hum"
+next_level = "zen_garden_sanctuary"
+description = "Interactive 3D physics laboratory featuring Jump Pads, 0.25G Lunar Dome, Archimedes Buoyancy Pool, Ice Möbius Lane, ropes, springs, and 3D stacked crates"
+
+[[levels]]
+id = "zen_garden_sanctuary"
+title = "Sakura Zen Garden Sanctuary"
+path = "levels/zen_garden_sanctuary.toml"
+geometry_mode = "hybrid"
+music_track = "track_zen_bamboo_flute"
+ambience_track = "ambient_zen_waterfall"
+next_level = "euclidean_facility"
+description = "Tranquil dawn cherry-blossom courtyard, Jade Tea Pavilion, and folded Non-Euclidean Koi Pond Cloister"
 "#
 }
 
@@ -910,10 +943,11 @@ pub fn builtin_environment_presets() -> Vec<EnvironmentPreset> {
         },
     ];
     presets.extend(extended_environment_presets());
+    presets.extend(mega_environment_presets());
     presets
 }
 
-/// Complete catalog of all 8 built-in Starter Content multi-genre playable level blueprints.
+/// Complete catalog of all 10 built-in Starter Content multi-genre playable level blueprints.
 pub fn starter_level_catalog() -> Vec<(&'static str, &'static str, LevelBlueprint)> {
     vec![
         (
@@ -955,6 +989,16 @@ pub fn starter_level_catalog() -> Vec<(&'static str, &'static str, LevelBlueprin
             "arctic_anomaly_observatory",
             "Polar glacier camp & crystalline Borealis Dome with arctic field scientists and thermal anomaly quests",
             starter_arctic_observatory_blueprint(),
+        ),
+        (
+            "physics_proving_grounds",
+            "Interactive 3D physics lab: Jump Pads, 0.25G Lunar Dome, Archimedes Buoyancy Pool, Ice Möbius Lane, breakable ropes, springs & stacked crates",
+            starter_physics_proving_grounds_blueprint(),
+        ),
+        (
+            "zen_garden_sanctuary",
+            "Dawn sakura courtyard, Jade Tea Pavilion & folded Non-Euclidean Koi Pond Cloister showcasing botanical & gemstone PBR materials",
+            starter_zen_garden_blueprint(),
         ),
     ]
 }
@@ -1340,6 +1384,8 @@ pub fn starter_euclidean_blueprint() -> LevelBlueprint {
             event_tag: "courtyard_entered".into(),
         }],
         doors: vec![],
+        force_fields: vec![],
+        constraints: vec![],
         rules: vec![
             EventRuleDef {
                 id: "welcome_courtyard".into(),
@@ -1670,6 +1716,8 @@ pub fn starter_non_euclidean_blueprint() -> LevelBlueprint {
             event_tag: "mobius_warning".into(),
         }],
         doors: vec![],
+        force_fields: vec![],
+        constraints: vec![],
         rules: vec![EventRuleDef {
             id: "mobius_notice".into(),
             once: true,
@@ -2104,6 +2152,8 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
             open_kind: EdgeKind::Door,
             closed_kind: EdgeKind::Wall,
         }],
+        force_fields: vec![],
+        constraints: vec![],
         rules: vec![
             EventRuleDef {
                 id: "pickup_keycard_unlocks_medbay".into(),
@@ -2512,6 +2562,8 @@ pub fn starter_medieval_sanctum_blueprint() -> LevelBlueprint {
         ],
         triggers: vec![],
         doors: vec![],
+        force_fields: vec![],
+        constraints: vec![],
         rules: vec![EventRuleDef {
             id: "claim_excalibur".into(),
             once: true,
@@ -2859,6 +2911,8 @@ pub fn starter_marble_museum_blueprint() -> LevelBlueprint {
         }],
         triggers: vec![],
         doors: vec![],
+        force_fields: vec![],
+        constraints: vec![],
         rules: vec![],
     }
 }
@@ -3246,6 +3300,8 @@ pub fn starter_industrial_warehouse_blueprint() -> LevelBlueprint {
         ],
         triggers: vec![],
         doors: vec![],
+        force_fields: vec![],
+        constraints: vec![],
         rules: vec![EventRuleDef {
             id: "barrel_detonated_rule".into(),
             once: true,

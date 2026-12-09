@@ -1,0 +1,25 @@
+id = "fleet_officer"
+display_name = "Captain Evelyn Blake"
+title = "Sector Command Officer"
+faction = "Nexus Fleet Command"
+role = "guard"
+disposition = "friendly"
+default_behavior = "patrol"
+mesh_asset = "npc_officer"
+health = 150.0
+move_speed = 1.3
+voice_sfx = "npc_voice_synth_friendly"
+portrait_color = [
+    68,
+    134,
+    242,
+]
+greeting = "All bulkheads green. Report any spatial anomalies immediately."
+
+[[sample_dialogue]]
+id = "root"
+text = "Our fleet sensors monitor every Euclidean and Möbius transit corridor in the sector."
+
+[[sample_dialogue.choices]]
+label = "Copy that, Captain."
+actions = []

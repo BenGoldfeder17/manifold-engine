@@ -1,0 +1,25 @@
+id = 79
+slug = "amethyst_geode"
+category = "luxury_stone"
+display_name = "Crystalline Violet Amethyst Geode"
+base_color = [
+    0.44,
+    0.18,
+    0.66,
+]
+secondary_color = [
+    0.78,
+    0.52,
+    0.96,
+]
+roughness = 0.12
+metallic = 0.15
+normal_strength = 1.8
+emissive = [
+    0.18,
+    0.05,
+    0.3,
+]
+albedo_map = "textures/amethyst_geode_albedo.png"
+normal_map = "textures/amethyst_geode_normal.png"
+orm_map = "textures/amethyst_geode_orm.png"

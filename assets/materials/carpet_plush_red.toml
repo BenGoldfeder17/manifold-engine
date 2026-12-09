@@ -1,0 +1,25 @@
+id = 95
+slug = "carpet_plush_red"
+category = "interior"
+display_name = "Grand Theater Plush Crimson Carpet"
+base_color = [
+    0.54,
+    0.09,
+    0.12,
+]
+secondary_color = [
+    0.34,
+    0.05,
+    0.07,
+]
+roughness = 0.96
+metallic = 0.0
+normal_strength = 2.0
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/carpet_plush_red_albedo.png"
+normal_map = "textures/carpet_plush_red_normal.png"
+orm_map = "textures/carpet_plush_red_orm.png"

@@ -1,0 +1,46 @@
+name = "Kinetic Physics Proving Grounds — Force Fields, Buoyancy, Constraints & Stacking Playtest"
+blueprint = "assets/levels/physics_proving_grounds.toml"
+dt = 0.01666667
+
+[[steps]]
+label = "talk_to_commander_sato"
+frames = 2
+teleport_to_npc = "npc_cmdr_sato"
+interact = true
+
+[[steps]]
+label = "accept_physics_trial"
+frames = 2
+select_dialogue_choice = 0
+
+[[steps]]
+label = "collect_grapple_hook"
+frames = 2
+teleport_to_actor = "grapple_pickup"
+interact = true
+
+[[steps]]
+label = "launch_off_kinetic_jump_pad"
+frames = 18
+teleport_to_field = "kinetic_jump_pad"
+
+[[steps]]
+label = "plunge_into_buoyancy_pool"
+frames = 18
+teleport_to_field = "hydro_buoyancy_pool"
+
+[[steps]]
+label = "simulate_low_g_and_constraints"
+frames = 15
+teleport_to_field = "lunar_gravity_zone"
+jump = true
+
+[expect]
+min_peak_jump_z = 0.75
+min_npcs = 3
+talked_npcs = ["npc_cmdr_sato"]
+items = ["grapple_pickup"]
+jump_pad_triggered = true
+water_entered = true
+min_constraints = 3
+player_alive = true

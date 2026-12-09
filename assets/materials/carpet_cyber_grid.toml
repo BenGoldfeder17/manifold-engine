@@ -1,0 +1,25 @@
+id = 96
+slug = "carpet_cyber_grid"
+category = "interior"
+display_name = "Arcade Neon-Grid Geometric Carpet"
+base_color = [
+    0.1,
+    0.12,
+    0.22,
+]
+secondary_color = [
+    0.16,
+    0.82,
+    0.94,
+]
+roughness = 0.84
+metallic = 0.05
+normal_strength = 1.6
+emissive = [
+    0.08,
+    0.45,
+    0.65,
+]
+albedo_map = "textures/carpet_cyber_grid_albedo.png"
+normal_map = "textures/carpet_cyber_grid_normal.png"
+orm_map = "textures/carpet_cyber_grid_orm.png"

@@ -1,0 +1,25 @@
+id = 126
+slug = "volcanic_ash"
+category = "nature"
+display_name = "Charcoal Caldera Volcanic Ash Drift"
+base_color = [
+    0.18,
+    0.18,
+    0.2,
+]
+secondary_color = [
+    0.3,
+    0.29,
+    0.31,
+]
+roughness = 0.94
+metallic = 0.0
+normal_strength = 2.0
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/volcanic_ash_albedo.png"
+normal_map = "textures/volcanic_ash_normal.png"
+orm_map = "textures/volcanic_ash_orm.png"

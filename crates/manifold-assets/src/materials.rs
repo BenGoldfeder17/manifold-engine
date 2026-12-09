@@ -1,8 +1,10 @@
-//! 64-Material Band-Limited Procedural PBR WGSL Library + Multi-Channel PBR Texture Baker
+//! 128-Material Band-Limited Procedural PBR WGSL Library + Multi-Channel PBR Texture Baker
 //! (`_albedo.png`, tangent-space `_normal.png`, and `_orm.png` [Ambient Occlusion / Roughness / Metallic]).
 
+use crate::materials_ext::{extended_64_material_defs, materials_wgsl_ext, sample_pbr_point_ext};
 use manifold_core::consts::mat;
 use serde::{Deserialize, Serialize};
+use std::sync::OnceLock;
 
 /// Declarative PBR material asset stored in `assets/materials/<slug>.toml`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -58,7 +60,7 @@ pub fn builtin_material_defs() -> Vec<MaterialAssetDef> {
         orm_map: format!("textures/{slug}_orm.png"),
     };
 
-    vec![
+    let base = vec![
         mk(mat::CONCRETE, "concrete", "architectural", "Architectural Cast Concrete", [0.46, 0.47, 0.48], [0.34, 0.35, 0.37], 0.82, 0.0, 1.4, [0.0; 3]),
         mk(mat::CARPET, "carpet", "interior", "Commercial Loop-Pile Carpet", [0.50, 0.44, 0.25], [0.38, 0.33, 0.18], 0.95, 0.0, 1.8, [0.0; 3]),
         mk(mat::WALLPAPER, "wallpaper", "liminal", "Mono-Yellow Damask Wallpaper", [0.68, 0.61, 0.34], [0.56, 0.49, 0.25], 0.78, 0.0, 1.1, [0.0; 3]),
@@ -128,7 +130,10 @@ pub fn builtin_material_defs() -> Vec<MaterialAssetDef> {
         mk(mat::MOSSY_STONE, "mossy_stone", "nature", "Overgrown Mossy Ancient Dungeon Flagstone", [0.38, 0.40, 0.40], [0.20, 0.46, 0.18], 0.84, 0.0, 2.3, [0.0; 3]),
         mk(mat::WATER_RIPPLE, "water_ripple", "nature", "Reflective Courtyard Caustic Water Surface", [0.14, 0.44, 0.58], [0.46, 0.80, 0.92], 0.04, 0.12, 1.3, [0.0; 3]),
         mk(mat::OBSIDIAN_GLASS, "obsidian_glass", "nature", "Razor-Glossy Volcanic Black Obsidian", [0.07, 0.07, 0.10], [0.24, 0.18, 0.32], 0.08, 0.25, 1.2, [0.0; 3]),
-    ]
+    ];
+    let mut all = base;
+    all.extend(extended_64_material_defs());
+    all
 }
 
 fn tile_noise(u: f32, v: f32, period: u32, seed: u32) -> f32 {
@@ -158,6 +163,9 @@ fn sample_pbr_point(def: &MaterialAssetDef, u: f32, v: f32) -> ([f32; 3], f32, f
     // Returns (albedo, height [0..1], ao [0..1], roughness [0..1], metallic [0..1])
     let n8 = tile_noise(u, v, 8, def.id as u32 * 37 + 11);
     let n24 = tile_noise(u, v, 24, def.id as u32 * 53 + 29);
+    if def.id >= 64 {
+        return sample_pbr_point_ext(def, u, v, n8, n24);
+    }
     let mut col;
     let mut height = 0.5 + (n8 - 0.5) * 0.25 + (n24 - 0.5) * 0.15;
     let mut ao = 0.92 + (n8 - 0.5) * 0.12;
@@ -565,8 +573,19 @@ pub fn bake_material_swatch_rgba(def: &MaterialAssetDef, size: u32) -> Vec<u8> {
     bake_pbr_texture_maps(def, size).albedo_rgba
 }
 
-/// WGSL procedural PBR surface library (`fn evaluate_material(m: MatIn) -> Surface`) covering all 64 materials!
+/// WGSL procedural PBR surface library (`fn evaluate_material(m: MatIn) -> Surface`) covering all 128 materials!
 pub fn materials_wgsl() -> &'static str {
+    static COMBINED: OnceLock<String> = OnceLock::new();
+    COMBINED
+        .get_or_init(|| format!("{}{}", materials_wgsl_base_header(), materials_wgsl_ext_and_eval()))
+        .as_str()
+}
+
+fn materials_wgsl_ext_and_eval() -> String {
+    format!("{}{}", materials_wgsl_ext(), materials_wgsl_base_eval())
+}
+
+fn materials_wgsl_base_header() -> &'static str {
     r#"
 struct MatIn {
   mat: u32,
@@ -615,7 +634,11 @@ fn mat_grid_line(uv: vec2<f32>, count: vec2<f32>, half_w: f32, footprint: f32) -
   let aa = max(footprint * max(count.x, count.y), 0.004);
   return 1.0 - smoothstep(half_w - aa, half_w + aa, d);
 }
+"#
+}
 
+fn materials_wgsl_base_eval() -> &'static str {
+    r#"
 fn evaluate_material(m: MatIn) -> Surface {
   var s: Surface;
   s.albedo = vec3<f32>(0.5, 0.5, 0.5);
@@ -646,6 +669,10 @@ fn evaluate_material(m: MatIn) -> Surface {
     s.rough = 0.45;
     s.gloss = 0.22;
     return s;
+  }
+
+  if (m.mat >= 64u) {
+    return eval_material_ext(m, fp, cell_var);
   }
 
   switch m.mat {

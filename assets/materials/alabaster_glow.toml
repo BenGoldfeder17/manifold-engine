@@ -1,0 +1,25 @@
+id = 81
+slug = "alabaster_glow"
+category = "luxury_stone"
+display_name = "Translucent Warm Honey Alabaster"
+base_color = [
+    0.94,
+    0.86,
+    0.7,
+]
+secondary_color = [
+    0.78,
+    0.64,
+    0.44,
+]
+roughness = 0.22
+metallic = 0.02
+normal_strength = 0.7
+emissive = [
+    0.32,
+    0.24,
+    0.12,
+]
+albedo_map = "textures/alabaster_glow_albedo.png"
+normal_map = "textures/alabaster_glow_normal.png"
+orm_map = "textures/alabaster_glow_orm.png"

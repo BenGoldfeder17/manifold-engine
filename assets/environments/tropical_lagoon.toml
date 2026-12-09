@@ -1,0 +1,39 @@
+id = "tropical_lagoon"
+display_name = "Tropical Azure Lagoon"
+description = "Radiant turquoise coastal sky and high-noon tropical sunlight"
+post_profile = "clean_modern"
+fog_color = [
+    0.06,
+    0.11,
+    0.13,
+]
+fog_density = 0.014
+light_color = [
+    1.0,
+    0.99,
+    0.94,
+]
+
+[sky]
+enabled = true
+zenith_color = [
+    0.06,
+    0.36,
+    0.72,
+]
+horizon_color = [
+    0.54,
+    0.88,
+    0.94,
+]
+sun_dir = [
+    0.3,
+    0.25,
+    0.9206,
+]
+sun_color = [
+    1.0,
+    0.98,
+    0.9,
+]
+sun_intensity = 2.95

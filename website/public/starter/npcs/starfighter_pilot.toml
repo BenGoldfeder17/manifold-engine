@@ -1,0 +1,37 @@
+id = "starfighter_pilot"
+display_name = "Captain Aria Voss"
+title = "Orbital Shuttle Pilot"
+faction = "Aether Flight Corps"
+role = "companion"
+disposition = "friendly"
+default_behavior = "follow_player"
+mesh_asset = "npc_pilot"
+health = 125.0
+move_speed = 1.5
+voice_sfx = "npc_voice_synth_friendly"
+portrait_color = [
+    245,
+    118,
+    42,
+]
+greeting = "Thrusters hot and vectors clear! Lead the way."
+
+[[sample_dialogue]]
+id = "root"
+text = "My orbital shuttle is prepped for low-G flight trials. Want me on your wing?"
+
+[[sample_dialogue.choices]]
+label = "Form up on me."
+
+[[sample_dialogue.choices.actions]]
+type = "set_npc_behavior"
+npc_id = "starfighter_pilot"
+behavior = "follow_player"
+
+[[sample_dialogue.choices]]
+label = "Hold position here."
+
+[[sample_dialogue.choices.actions]]
+type = "set_npc_behavior"
+npc_id = "starfighter_pilot"
+behavior = "idle"

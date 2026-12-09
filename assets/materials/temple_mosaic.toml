@@ -1,0 +1,25 @@
+id = 85
+slug = "temple_mosaic"
+category = "luxury_stone"
+display_name = "Sanctuary Gold & Crimson Mosaic"
+base_color = [
+    0.72,
+    0.2,
+    0.2,
+]
+secondary_color = [
+    0.92,
+    0.76,
+    0.28,
+]
+roughness = 0.24
+metallic = 0.28
+normal_strength = 1.8
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/temple_mosaic_albedo.png"
+normal_map = "textures/temple_mosaic_normal.png"
+orm_map = "textures/temple_mosaic_orm.png"

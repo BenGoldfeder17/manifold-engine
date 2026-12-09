@@ -1,0 +1,25 @@
+id = 64
+slug = "limestone_ashlar"
+category = "masonry"
+display_name = "Cut Limestone Ashlar Blocks"
+base_color = [
+    0.8,
+    0.76,
+    0.67,
+]
+secondary_color = [
+    0.58,
+    0.54,
+    0.46,
+]
+roughness = 0.78
+metallic = 0.0
+normal_strength = 1.9
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/limestone_ashlar_albedo.png"
+normal_map = "textures/limestone_ashlar_normal.png"
+orm_map = "textures/limestone_ashlar_orm.png"

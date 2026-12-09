@@ -1,0 +1,25 @@
+id = 98
+slug = "galvanized_steel"
+category = "metals"
+display_name = "Spangled Zinc Galvanized Steel Sheet"
+base_color = [
+    0.64,
+    0.67,
+    0.71,
+]
+secondary_color = [
+    0.46,
+    0.49,
+    0.54,
+]
+roughness = 0.34
+metallic = 0.88
+normal_strength = 1.3
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/galvanized_steel_albedo.png"
+normal_map = "textures/galvanized_steel_normal.png"
+orm_map = "textures/galvanized_steel_orm.png"

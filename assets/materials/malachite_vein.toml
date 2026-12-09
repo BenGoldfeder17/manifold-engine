@@ -1,0 +1,25 @@
+id = 77
+slug = "malachite_vein"
+category = "luxury_stone"
+display_name = "Banded Emerald Malachite Mineral"
+base_color = [
+    0.07,
+    0.44,
+    0.26,
+]
+secondary_color = [
+    0.24,
+    0.74,
+    0.46,
+]
+roughness = 0.14
+metallic = 0.1
+normal_strength = 1.1
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/malachite_vein_albedo.png"
+normal_map = "textures/malachite_vein_normal.png"
+orm_map = "textures/malachite_vein_orm.png"

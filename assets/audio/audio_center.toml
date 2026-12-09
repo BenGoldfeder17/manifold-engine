@@ -473,6 +473,162 @@ duration_secs = 0.75
 description = "Rising electromagnetic plasma capacitor recharge whine"
 
 [[entries]]
+clip_id = 36
+id = "jump_pad_boing"
+bus = "sfx"
+category = "physics"
+path = "audio/jump_pad_boing.wav"
+default_gain = 0.88
+looping = false
+pitch_variance = 0.04
+ref_distance = 2.5
+duration_secs = 0.45
+description = "Elastic pneumatic jump-pad & trampoline kinetic launch boost"
+
+[[entries]]
+clip_id = 37
+id = "water_splash_big"
+bus = "sfx"
+category = "physics"
+path = "audio/water_splash_big.wav"
+default_gain = 0.86
+looping = false
+pitch_variance = 0.06
+ref_distance = 2.5
+duration_secs = 0.62
+description = "Full-body buoyant water plunge & hydrodynamic bubble cascade"
+
+[[entries]]
+clip_id = 38
+id = "water_swim_stroke"
+bus = "sfx"
+category = "physics"
+path = "audio/water_swim_stroke.wav"
+default_gain = 0.68
+looping = false
+pitch_variance = 0.08
+ref_distance = 2.5
+duration_secs = 0.36
+description = "Submerged swimming stroke & water displacement swish"
+
+[[entries]]
+clip_id = 39
+id = "ice_slide_scrape"
+bus = "sfx"
+category = "physics"
+path = "audio/ice_slide_scrape.wav"
+default_gain = 0.72
+looping = false
+pitch_variance = 0.05
+ref_distance = 2.5
+duration_secs = 0.42
+description = "Crystalline skate-glide friction scrape across frozen glacier ice"
+
+[[entries]]
+clip_id = 40
+id = "rope_snap_twang"
+bus = "sfx"
+category = "physics"
+path = "audio/rope_snap_twang.wav"
+default_gain = 0.85
+looping = false
+pitch_variance = 0.04
+ref_distance = 2.5
+duration_secs = 0.38
+description = "High-tension tether rope or spring constraint snap twang"
+
+[[entries]]
+clip_id = 41
+id = "crate_wood_smash"
+bus = "sfx"
+category = "physics"
+path = "audio/crate_wood_smash.wav"
+default_gain = 0.88
+looping = false
+pitch_variance = 0.06
+ref_distance = 2.5
+duration_secs = 0.52
+description = "Splintering wooden cargo crate fracture & tumbling debris burst"
+
+[[entries]]
+clip_id = 42
+id = "glass_shatter_burst"
+bus = "sfx"
+category = "physics"
+path = "audio/glass_shatter_burst.wav"
+default_gain = 0.84
+looping = false
+pitch_variance = 0.06
+ref_distance = 2.5
+duration_secs = 0.55
+description = "High-frequency crystalline glass pane & vial shatter cascade"
+
+[[entries]]
+clip_id = 43
+id = "gravity_field_hum"
+bus = "ambience"
+category = "physics"
+path = "audio/gravity_field_hum.wav"
+default_gain = 0.58
+looping = true
+pitch_variance = 0.0
+ref_distance = 2.5
+duration_secs = 1.8
+description = "Harmonic low-G & zero-G quantum gravity chamber resonance loop"
+
+[[entries]]
+clip_id = 44
+id = "wall_jump_kick"
+bus = "sfx"
+category = "physics"
+path = "audio/wall_jump_kick.wav"
+default_gain = 0.8
+looping = false
+pitch_variance = 0.05
+ref_distance = 2.5
+duration_secs = 0.24
+description = "Crisp parkour boot kick-off wall-jump & air-boost burst"
+
+[[entries]]
+clip_id = 45
+id = "grapple_fire_zip"
+bus = "sfx"
+category = "physics"
+path = "audio/grapple_fire_zip.wav"
+default_gain = 0.82
+looping = false
+pitch_variance = 0.04
+ref_distance = 2.5
+duration_secs = 0.34
+description = "Magnetic gravity-grabber tether lock-on & pneumatic reel zip"
+
+[[entries]]
+clip_id = 46
+id = "wind_tunnel_rush"
+bus = "ambience"
+category = "physics"
+path = "audio/wind_tunnel_rush.wav"
+default_gain = 0.64
+looping = true
+pitch_variance = 0.0
+ref_distance = 2.5
+duration_secs = 1.8
+description = "Pressurized aerodynamic wind tunnel & vertical updraft airflow loop"
+
+[[entries]]
+clip_id = 47
+id = "ambient_zen_waterfall"
+bus = "ambience"
+category = "ambience"
+path = "audio/ambient_zen_waterfall.wav"
+default_gain = 0.62
+looping = true
+pitch_variance = 0.0
+ref_distance = 2.5
+duration_secs = 2.0
+description = "Tranquil sanctuary koi waterfall cascade & distant bamboo wind chime"
+
+[[entries]]
 clip_id = 100
 id = "track_aether_ambient_synth"
 bus = "music"
@@ -627,3 +783,55 @@ pitch_variance = 0.0
 ref_distance = 0.0
 duration_secs = 4.8
 description = "High-energy polyrhythmic non-Euclidean anomaly climax brass & sub pulse"
+
+[[entries]]
+clip_id = 112
+id = "track_proving_grounds_pulse"
+bus = "music"
+category = "music"
+path = "music/track_proving_grounds_pulse.wav"
+default_gain = 0.75
+looping = true
+pitch_variance = 0.0
+ref_distance = 0.0
+duration_secs = 6.0
+description = "Upbeat kinetic physics laboratory synth pulse & resonant glass arpeggio"
+
+[[entries]]
+clip_id = 113
+id = "track_zen_bamboo_flute"
+bus = "music"
+category = "music"
+path = "music/track_zen_bamboo_flute.wav"
+default_gain = 0.75
+looping = true
+pitch_variance = 0.0
+ref_distance = 0.0
+duration_secs = 6.0
+description = "Tranquil pentatonic shakuhachi bamboo flute, koto plucks & sanctuary pad"
+
+[[entries]]
+clip_id = 114
+id = "track_deep_ocean_abyss"
+bus = "music"
+category = "music"
+path = "music/track_deep_ocean_abyss.wav"
+default_gain = 0.75
+looping = true
+pitch_variance = 0.0
+ref_distance = 0.0
+duration_secs = 6.0
+description = "Submerged abyssal hydro-sonar drone & lush aquatic deep-fifth harmonics"
+
+[[entries]]
+clip_id = 115
+id = "track_desert_oasis_oud"
+bus = "music"
+category = "music"
+path = "music/track_desert_oasis_oud.wav"
+default_gain = 0.75
+looping = true
+pitch_variance = 0.0
+ref_distance = 0.0
+duration_secs = 6.0
+description = "Sunlit Hijaz-mode desert sanctuary oud pluck & warm hand-drum groove"

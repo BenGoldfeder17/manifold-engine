@@ -1640,10 +1640,11 @@ fn draw_pause_menu(c: &mut UiCanvas, ctx: &UiRenderContext, selected: usize, s: 
         [182, 240, 255, 250],
     );
 
-    let items = [
+    let world_label = format!("Level Manager ({} Worlds)", ctx.levels.len().max(10));
+    let items: [(&str, &str); 8] = [
         ("Resume World", "ESC"),
         ("Quest & NPC Codex", "TAB"),
-        ("Level Manager (8 Worlds)", "F6"),
+        (world_label.as_str(), "F6"),
         ("Audio & Ray-Tracing Settings", ""),
         ("Controls & Engine Inspector", ""),
         ("Save Checkpoint", "F5"),

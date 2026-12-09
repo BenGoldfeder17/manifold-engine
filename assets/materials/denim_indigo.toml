@@ -1,0 +1,25 @@
+id = 93
+slug = "denim_indigo"
+category = "interior"
+display_name = "Heavy Twill Indigo Selvedge Denim"
+base_color = [
+    0.18,
+    0.28,
+    0.46,
+]
+secondary_color = [
+    0.3,
+    0.4,
+    0.56,
+]
+roughness = 0.88
+metallic = 0.0
+normal_strength = 1.8
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/denim_indigo_albedo.png"
+normal_map = "textures/denim_indigo_normal.png"
+orm_map = "textures/denim_indigo_orm.png"

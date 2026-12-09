@@ -1,0 +1,697 @@
+name = "Sakura Zen Garden Sanctuary"
+geometry_mode = "hybrid"
+seed = 1001
+unit_meters = 2.0
+post_profile = "clean_modern"
+fog_color = [
+    0.11,
+    0.08,
+    0.09,
+]
+fog_density = 0.02
+light_color = [
+    1.0,
+    0.94,
+    0.88,
+]
+triggers = []
+doors = []
+constraints = []
+
+[sky]
+enabled = true
+zenith_color = [
+    0.22,
+    0.36,
+    0.64,
+]
+horizon_color = [
+    0.96,
+    0.78,
+    0.8,
+]
+sun_dir = [
+    0.62,
+    0.44,
+    0.6495,
+]
+sun_color = [
+    1.0,
+    0.92,
+    0.86,
+]
+sun_intensity = 1.8
+
+[spawn]
+room = "lotus_courtyard"
+x = 1.5
+y = 1.5
+yaw_deg = 38.0
+
+[[rooms]]
+id = "lotus_courtyard"
+width = 7
+depth = 6
+floor_z = 0.0
+ceil_z = 2.8
+floor_mat = "moss_velvet"
+wall_mat = "limestone_ashlar"
+ceil_mat = "sky"
+open_sky = true
+light_every = 0
+zone = 0
+pillars = [
+    [
+    1,
+    1,
+],
+    [
+    5,
+    1,
+],
+    [
+    1,
+    4,
+],
+    [
+    5,
+    4,
+],
+]
+
+[[rooms.props]]
+x = 3
+y = 5
+kind = "fountain_block"
+rotation_quarter_turns = 0
+
+[[rooms.decals]]
+x = 2
+y = 2
+kind = "petal_scatter"
+seed = 0
+
+[[rooms.decals]]
+x = 4
+y = 3
+kind = "petal_scatter"
+seed = 1
+
+[[rooms.decals]]
+x = 3
+y = 2
+kind = "moss_patch"
+seed = 0
+
+[[rooms]]
+id = "jade_tea_pavilion"
+width = 5
+depth = 4
+floor_z = 0.0
+ceil_z = 2.1
+floor_mat = "tatami_mat"
+wall_mat = "cherry_wood"
+ceil_mat = "bamboo_slats"
+open_sky = false
+light_every = 2
+zone = 1
+pillars = [
+    [
+    1,
+    1,
+],
+    [
+    3,
+    2,
+],
+]
+props = []
+
+[[rooms.decals]]
+x = 2
+y = 2
+kind = "petal_scatter"
+seed = 0
+
+[[rooms]]
+id = "koi_pond_cloister"
+width = 5
+depth = 5
+floor_z = 0.0
+ceil_z = 2.8
+floor_mat = "water_ripple"
+wall_mat = "jade_polished"
+ceil_mat = "sky"
+open_sky = true
+light_every = 0
+zone = 2
+pillars = [[
+    2,
+    2,
+]]
+props = []
+
+[[rooms.decals]]
+x = 1
+y = 2
+kind = "puddle"
+seed = 0
+
+[[rooms.decals]]
+x = 3
+y = 3
+kind = "petal_scatter"
+seed = 2
+
+[[connections]]
+from_room = "lotus_courtyard"
+from_side = "east"
+from_offset = 2
+to_room = "jade_tea_pavilion"
+to_side = "west"
+to_offset = 1
+length = 2
+kind = "wide"
+flip = false
+dz = 0.0
+one_way = false
+
+[[connections]]
+from_room = "lotus_courtyard"
+from_side = "north"
+from_offset = 2
+to_room = "koi_pond_cloister"
+to_side = "south"
+to_offset = 2
+length = 2
+kind = "wide"
+flip = false
+dz = 0.0
+one_way = false
+
+[[connections]]
+from_room = "koi_pond_cloister"
+from_side = "east"
+from_offset = 2
+to_room = "jade_tea_pavilion"
+to_side = "north"
+to_offset = 2
+length = 1
+kind = "open"
+flip = false
+dz = 0.0
+one_way = false
+
+[[exits]]
+room = "jade_tea_pavilion"
+side = "east"
+offset = 2
+exit_sign = true
+
+[[signs]]
+room = "jade_tea_pavilion"
+side = "south"
+offset = 2
+decor = "tapestry_red"
+seed = 0
+
+[[signs]]
+room = "lotus_courtyard"
+side = "south"
+offset = 3
+decor = "stained_rose"
+seed = 0
+
+[[showcases]]
+name = "hero_zen_courtyard"
+
+[showcases.pose]
+room = "lotus_courtyard"
+x = 1.2
+y = 1.2
+yaw_deg = 38.0
+
+[[showcases]]
+name = "jade_pavilion_view"
+
+[showcases.pose]
+room = "jade_tea_pavilion"
+x = 1.0
+y = 2.0
+yaw_deg = 10.0
+
+[[actors]]
+id = "zen_fountain"
+archetype = "prop"
+room = "lotus_courtyard"
+x = 3.5
+y = 3.0
+z_offset = 0.0
+yaw_deg = 0.0
+scale = 1.15
+mesh_asset = "marble_fountain_grand"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "lantern_sw"
+archetype = "prop"
+room = "lotus_courtyard"
+x = 1.8
+y = 3.4
+z_offset = 0.0
+yaw_deg = 0.0
+scale = 1.0
+mesh_asset = "pagoda_lantern"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "lantern_ne"
+archetype = "prop"
+room = "lotus_courtyard"
+x = 4.8
+y = 4.2
+z_offset = 0.0
+yaw_deg = 45.0
+scale = 1.0
+mesh_asset = "pagoda_lantern"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "bamboo_nw"
+archetype = "prop"
+room = "lotus_courtyard"
+x = 1.2
+y = 4.8
+z_offset = 0.0
+yaw_deg = 15.0
+scale = 1.15
+mesh_asset = "bamboo_grove"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "willow_se"
+archetype = "prop"
+room = "lotus_courtyard"
+x = 5.8
+y = 1.3
+z_offset = 0.0
+yaw_deg = 0.0
+scale = 1.15
+mesh_asset = "willow_tree"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "sanctuary_bell"
+archetype = "prop"
+room = "lotus_courtyard"
+x = 5.5
+y = 4.8
+z_offset = 0.0
+yaw_deg = 215.0
+scale = 1.1
+mesh_asset = "bell_tower"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "flower_plot"
+archetype = "prop"
+room = "lotus_courtyard"
+x = 2.8
+y = 1.2
+z_offset = 0.0
+yaw_deg = 0.0
+scale = 1.0
+mesh_asset = "flower_bed"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "tea_table"
+archetype = "prop"
+room = "jade_tea_pavilion"
+x = 2.5
+y = 2.0
+z_offset = 0.0
+yaw_deg = 0.0
+scale = 1.0
+mesh_asset = "dining_table"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "sakura_bonsai"
+archetype = "prop"
+room = "jade_tea_pavilion"
+x = 3.8
+y = 1.2
+z_offset = 0.0
+yaw_deg = 0.0
+scale = 1.0
+mesh_asset = "bonsai_tree"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "pavilion_hearth"
+archetype = "prop"
+room = "jade_tea_pavilion"
+x = 2.5
+y = 0.6
+z_offset = 0.0
+yaw_deg = 90.0
+scale = 1.0
+mesh_asset = "fireplace_hearth"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "golden_chalice"
+archetype = "pickup"
+room = "jade_tea_pavilion"
+x = 3.5
+y = 2.8
+z_offset = 0.0
+yaw_deg = 0.0
+scale = 1.0
+mesh_asset = "relic_chalice"
+audio_asset = "powerup_collect"
+tag = "pickup"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "koi_lotus_1"
+archetype = "prop"
+room = "koi_pond_cloister"
+x = 1.5
+y = 3.2
+z_offset = 0.0
+yaw_deg = 0.0
+scale = 1.1
+mesh_asset = "lily_pad_rock"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "koi_bamboo"
+archetype = "prop"
+room = "koi_pond_cloister"
+x = 3.8
+y = 3.8
+z_offset = 0.0
+yaw_deg = 30.0
+scale = 1.15
+mesh_asset = "bamboo_grove"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "koi_boat"
+archetype = "prop"
+room = "koi_pond_cloister"
+x = 3.4
+y = 1.8
+z_offset = 0.15
+yaw_deg = 140.0
+scale = 0.85
+mesh_asset = "sail_boat"
+
+[actors.physics]
+mass = 8.0
+restitution = 0.2
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[npcs]]
+id = "npc_master_kenji"
+name = "Master Kenji Takahashi"
+title = "Keeper of the Jade Lotus"
+faction = "Jade Lotus Order"
+role = "quest_giver"
+disposition = "friendly"
+behavior = "idle"
+room = "lotus_courtyard"
+x = 2.4
+y = 3.8
+yaw_deg = -55.0
+scale = 1.0
+mesh_asset = "npc_monk"
+health = 120.0
+move_speed = 1.05
+interact_radius = 2.0
+sight_range = 6.0
+waypoints = []
+greeting = "Welcome to the Sakura Zen Sanctuary. Let the water and petals quiet your thoughts."
+quest_id = "lotus_harmony"
+quest_title = "Harmony of the Folded Garden"
+quest_objective = "Retrieve the Golden Lotus Chalice in the Jade Tea Pavilion"
+voice_sfx = "npc_voice_synth_scholar"
+portrait_color = [
+    242,
+    168,
+    62,
+]
+
+[[npcs.dialogue]]
+id = "root"
+text = "Beyond the eastern arch lies our Jade Tea Pavilion, and northward flows the buoyant Koi Cloister."
+
+[[npcs.dialogue.choices]]
+label = "I seek the Golden Lotus Chalice."
+
+[[npcs.dialogue.choices.actions]]
+type = "start_quest"
+quest_id = "lotus_harmony"
+title = "Harmony of the Folded Garden"
+objective = "Retrieve the Golden Lotus Chalice in the Jade Tea Pavilion"
+
+[[npcs.dialogue.choices]]
+label = "Thank you, Master Kenji."
+actions = []
+
+[[npcs]]
+id = "npc_lyra_apothecary"
+name = "Lyra Mire"
+title = "Botanical Alchemist"
+faction = "Emerald Apothecary"
+role = "merchant"
+disposition = "friendly"
+behavior = "wander"
+room = "jade_tea_pavilion"
+x = 1.6
+y = 2.8
+yaw_deg = -35.0
+scale = 1.0
+mesh_asset = "npc_alchemist"
+health = 100.0
+move_speed = 1.15
+interact_radius = 2.0
+sight_range = 6.0
+waypoints = []
+greeting = "Freshly brewed lotus tea and emerald elixirs, right by the hearth!"
+voice_sfx = "npc_voice_synth_scholar"
+portrait_color = [
+    52,
+    224,
+    148,
+]
+
+[[npcs.dialogue]]
+id = "root"
+text = "Would you like a soothing restorative elixir before exploring the Koi Cloister?"
+
+[[npcs.dialogue.choices]]
+label = "Yes please (+30 Health)."
+
+[[npcs.dialogue.choices.actions]]
+type = "heal_player"
+amount = 30.0
+
+[[npcs.dialogue.choices.actions]]
+type = "play_sfx"
+slug = "heal_chime"
+
+[[npcs.dialogue.choices]]
+label = "Just admiring the bonsai."
+actions = []
+
+[[lights]]
+id = "lantern_light_1"
+room = "lotus_courtyard"
+x = 1.8
+y = 3.4
+z = 0.9
+color = [
+    1.0,
+    0.78,
+    0.42,
+]
+intensity = 2.8
+radius = 4.5
+flicker = 0.0
+spot_dir = [
+    0.0,
+    0.0,
+    0.0,
+]
+spot_cos = 0.0
+
+[[lights]]
+id = "lantern_light_2"
+room = "lotus_courtyard"
+x = 4.8
+y = 4.2
+z = 0.9
+color = [
+    1.0,
+    0.78,
+    0.42,
+]
+intensity = 2.8
+radius = 4.5
+flicker = 0.0
+spot_dir = [
+    0.0,
+    0.0,
+    0.0,
+]
+spot_cos = 0.0
+
+[[lights]]
+id = "tea_hearth_glow"
+room = "jade_tea_pavilion"
+x = 2.5
+y = 1.0
+z = 0.65
+color = [
+    1.0,
+    0.56,
+    0.24,
+]
+intensity = 3.2
+radius = 4.8
+flicker = 0.15
+spot_dir = [
+    0.0,
+    0.0,
+    0.0,
+]
+spot_cos = 0.0
+
+[[force_fields]]
+id = "koi_pond_buoyancy"
+kind = "water_buoyancy"
+room = "koi_pond_cloister"
+x = 2.5
+y = 2.5
+z = 0.0
+radius = 2.4
+height = 0.75
+strength = 1.0
+direction = [
+    0.0,
+    0.0,
+    0.0,
+]
+
+[[rules]]
+id = "zen_intro"
+once = true
+
+[rules.when]
+type = "on_level_start"
+
+[[rules.actions]]
+type = "set_objective"
+text = "Explore Sakura Courtyard, Jade Tea Pavilion & Koi Pond Cloister"
+
+[[rules.actions]]
+type = "show_message"
+text = "Sakura Zen Garden Sanctuary — Speak with Master Kenji"
+duration = 4.0

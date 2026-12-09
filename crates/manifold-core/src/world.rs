@@ -609,7 +609,71 @@ pub struct EventRuleDef {
     pub actions: Vec<RuleAction>,
 }
 
-/// Level-wide metadata, environment lighting, spawn point, objectives, NPCs, rules, triggers, doors, and camera showcases.
+/// Declarative 3D physics force field archetype compiled into [`LevelMeta::force_fields`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForceFieldKind {
+    /// Scales local gravity (e.g. `0.0` = zero-G, `0.25` = lunar low-G, `-0.5` = inverted gravity).
+    #[default]
+    GravityZone,
+    /// Archimedes liquid buoyancy + hydrodynamic drag + player swimming.
+    WaterBuoyancy,
+    /// Directional aerodynamic push/updraft (wind tunnels, air vents, elevators).
+    WindTunnel,
+    /// Radial vortex / gravity well pulling (positive strength) or repelling (negative strength).
+    VortexAttractor,
+    /// Instantaneous launch booster / spring trampoline pad launching bodies & player along `direction`.
+    JumpPad,
+}
+
+/// Compiled spatial physics force field stored inside [`LevelMeta::force_fields`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ForceFieldDef {
+    pub id: String,
+    pub kind: ForceFieldKind,
+    pub cell: CellId,
+    pub pos: [f32; 3],
+    pub radius: f32,
+    pub height: f32,
+    pub strength: f32,
+    pub direction: [f32; 3],
+}
+
+/// Declarative physics joint/constraint archetype compiled into [`LevelMeta::constraints`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConstraintKind {
+    /// Portal-aware distance rope/tether between an actor and a world anchor (or second actor).
+    #[default]
+    DistanceRope,
+    /// Hooke's-law 3D spring-damper suspending or linking rigid bodies.
+    SpringDamper,
+    /// 1D sliding rail constraining a rigid body along a linear axis.
+    SliderRail,
+    /// Continuous angular motor torque spinning a rigid body around +Z.
+    MotorSpinner,
+}
+
+/// Compiled physics joint/constraint stored inside [`LevelMeta::constraints`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ConstraintDef {
+    pub id: String,
+    pub kind: ConstraintKind,
+    pub actor_a: String,
+    #[serde(default)]
+    pub actor_b: Option<String>,
+    pub anchor_cell: CellId,
+    pub anchor_pos: [f32; 3],
+    pub rest_length: f32,
+    pub stiffness: f32,
+    pub damping: f32,
+    #[serde(default)]
+    pub break_force: f32,
+    #[serde(default)]
+    pub axis: [f32; 3],
+}
+
+/// Level-wide metadata, environment lighting, spawn point, objectives, NPCs, physics fields/constraints, rules, triggers, doors, and camera showcases.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LevelMeta {
     pub name: String,
@@ -635,6 +699,10 @@ pub struct LevelMeta {
     #[serde(default)]
     pub doors: Vec<DoorSpawnDef>,
     #[serde(default)]
+    pub force_fields: Vec<ForceFieldDef>,
+    #[serde(default)]
+    pub constraints: Vec<ConstraintDef>,
+    #[serde(default)]
     pub rules: Vec<EventRuleDef>,
 }
 
@@ -658,6 +726,8 @@ impl Default for LevelMeta {
             lights: Vec::new(),
             triggers: Vec::new(),
             doors: Vec::new(),
+            force_fields: Vec::new(),
+            constraints: Vec::new(),
             rules: Vec::new(),
         }
     }

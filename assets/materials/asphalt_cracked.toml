@@ -1,0 +1,25 @@
+id = 70
+slug = "asphalt_cracked"
+category = "exterior"
+display_name = "Weathered Cracked Street Asphalt"
+base_color = [
+    0.18,
+    0.19,
+    0.21,
+]
+secondary_color = [
+    0.08,
+    0.09,
+    0.1,
+]
+roughness = 0.88
+metallic = 0.0
+normal_strength = 2.3
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/asphalt_cracked_albedo.png"
+normal_map = "textures/asphalt_cracked_normal.png"
+orm_map = "textures/asphalt_cracked_orm.png"

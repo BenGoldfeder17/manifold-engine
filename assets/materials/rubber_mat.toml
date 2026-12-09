@@ -1,0 +1,25 @@
+id = 97
+slug = "rubber_mat"
+category = "industrial"
+display_name = "High-Grip Studded Gym Rubber Mat"
+base_color = [
+    0.15,
+    0.16,
+    0.18,
+]
+secondary_color = [
+    0.25,
+    0.26,
+    0.29,
+]
+roughness = 0.68
+metallic = 0.02
+normal_strength = 2.0
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/rubber_mat_albedo.png"
+normal_map = "textures/rubber_mat_normal.png"
+orm_map = "textures/rubber_mat_orm.png"

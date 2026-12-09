@@ -1,0 +1,39 @@
+id = "neon_tokyo_midnight"
+display_name = "Neon Metropolis Midnight"
+description = "Rain-soaked cybernetic midnight sky glowing with emerald and magenta light pollution"
+post_profile = "high_contrast_sci_fi"
+fog_color = [
+    0.02,
+    0.05,
+    0.09,
+]
+fog_density = 0.044
+light_color = [
+    0.8,
+    0.96,
+    1.0,
+]
+
+[sky]
+enabled = true
+zenith_color = [
+    0.02,
+    0.04,
+    0.1,
+]
+horizon_color = [
+    0.1,
+    0.24,
+    0.32,
+]
+sun_dir = [
+    -0.35,
+    0.55,
+    0.7583,
+]
+sun_color = [
+    0.5,
+    0.92,
+    1.0,
+]
+sun_intensity = 1.25

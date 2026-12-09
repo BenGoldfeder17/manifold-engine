@@ -1,0 +1,25 @@
+id = 88
+slug = "ebony_lacquer"
+category = "wood"
+display_name = "Mirror-Gloss Black Ebony Lacquer"
+base_color = [
+    0.09,
+    0.08,
+    0.09,
+]
+secondary_color = [
+    0.22,
+    0.16,
+    0.14,
+]
+roughness = 0.1
+metallic = 0.08
+normal_strength = 0.7
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/ebony_lacquer_albedo.png"
+normal_map = "textures/ebony_lacquer_normal.png"
+orm_map = "textures/ebony_lacquer_orm.png"

@@ -1,0 +1,25 @@
+id = 119
+slug = "trampoline_pad"
+category = "scifi"
+display_name = "Kinetic Elastic Trampoline Launch Pad"
+base_color = [
+    0.12,
+    0.88,
+    0.66,
+]
+secondary_color = [
+    0.14,
+    0.18,
+    0.24,
+]
+roughness = 0.36
+metallic = 0.2
+normal_strength = 1.9
+emissive = [
+    0.16,
+    1.65,
+    1.1,
+]
+albedo_map = "textures/trampoline_pad_albedo.png"
+normal_map = "textures/trampoline_pad_normal.png"
+orm_map = "textures/trampoline_pad_orm.png"

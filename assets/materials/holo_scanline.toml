@@ -1,0 +1,25 @@
+id = 117
+slug = "holo_scanline"
+category = "scifi"
+display_name = "Animated Cyan Holographic Scanline"
+base_color = [
+    0.1,
+    0.72,
+    0.92,
+]
+secondary_color = [
+    0.04,
+    0.22,
+    0.32,
+]
+roughness = 0.12
+metallic = 0.2
+normal_strength = 1.0
+emissive = [
+    0.22,
+    1.4,
+    1.95,
+]
+albedo_map = "textures/holo_scanline_albedo.png"
+normal_map = "textures/holo_scanline_normal.png"
+orm_map = "textures/holo_scanline_orm.png"

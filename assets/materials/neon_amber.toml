@@ -1,0 +1,25 @@
+id = 111
+slug = "neon_amber"
+category = "scifi"
+display_name = "Emissive Solar Amber Corridor Strip"
+base_color = [
+    1.0,
+    0.66,
+    0.12,
+]
+secondary_color = [
+    0.16,
+    0.14,
+    0.12,
+]
+roughness = 0.22
+metallic = 0.35
+normal_strength = 1.0
+emissive = [
+    2.4,
+    1.35,
+    0.18,
+]
+albedo_map = "textures/neon_amber_albedo.png"
+normal_map = "textures/neon_amber_normal.png"
+orm_map = "textures/neon_amber_orm.png"

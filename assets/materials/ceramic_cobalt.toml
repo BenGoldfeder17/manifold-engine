@@ -1,0 +1,25 @@
+id = 73
+slug = "ceramic_cobalt"
+category = "luxury_stone"
+display_name = "Royal Cobalt Glazed Pool Tile"
+base_color = [
+    0.1,
+    0.26,
+    0.64,
+]
+secondary_color = [
+    0.68,
+    0.74,
+    0.82,
+]
+roughness = 0.13
+metallic = 0.08
+normal_strength = 1.4
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/ceramic_cobalt_albedo.png"
+normal_map = "textures/ceramic_cobalt_normal.png"
+orm_map = "textures/ceramic_cobalt_orm.png"

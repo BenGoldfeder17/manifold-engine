@@ -1,0 +1,25 @@
+id = 110
+slug = "neon_emerald"
+category = "scifi"
+display_name = "Emissive Emerald Reactor Trim"
+base_color = [
+    0.14,
+    0.94,
+    0.54,
+]
+secondary_color = [
+    0.12,
+    0.15,
+    0.16,
+]
+roughness = 0.22
+metallic = 0.35
+normal_strength = 1.0
+emissive = [
+    0.18,
+    2.2,
+    1.15,
+]
+albedo_map = "textures/neon_emerald_albedo.png"
+normal_map = "textures/neon_emerald_normal.png"
+orm_map = "textures/neon_emerald_orm.png"

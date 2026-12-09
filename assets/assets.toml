@@ -1,5 +1,5 @@
 engine_version = "0.1.0"
-total_files = 447
+total_files = 836
 audio_center_manifest = "audio/audio_center.toml"
 level_playlist_manifest = "levels/level_playlist.toml"
 atlases = [
@@ -808,6 +808,806 @@ target_height = 0.36
 animated = false
 description = "Mossy zen garden stone surrounded by floating lotus pads"
 
+[[meshes]]
+id = "npc_pilot"
+category = "npcs"
+path = "meshes/npc_pilot.glb"
+target_height = 0.9
+animated = true
+description = "Articulated starfighter pilot NPC in orange flight suit & gold helmet visor"
+
+[[meshes]]
+id = "npc_blacksmith"
+category = "npcs"
+path = "meshes/npc_blacksmith.glb"
+target_height = 0.92
+animated = true
+description = "Articulated master blacksmith NPC with heavy leather apron & forged hammer"
+
+[[meshes]]
+id = "npc_alchemist"
+category = "npcs"
+path = "meshes/npc_alchemist.glb"
+target_height = 0.89
+animated = true
+description = "Articulated arcane alchemist NPC with emerald cloak & glowing potion vials"
+
+[[meshes]]
+id = "npc_chef"
+category = "npcs"
+path = "meshes/npc_chef.glb"
+target_height = 0.88
+animated = true
+description = "Articulated culinary chef NPC in crisp white coat, red neckerchief & toque hat"
+
+[[meshes]]
+id = "npc_officer"
+category = "npcs"
+path = "meshes/npc_officer.glb"
+target_height = 0.91
+animated = true
+description = "Articulated fleet command officer NPC in navy dress uniform & peaked cap"
+
+[[meshes]]
+id = "npc_monk"
+category = "npcs"
+path = "meshes/npc_monk.glb"
+target_height = 0.89
+animated = true
+description = "Articulated Zen sanctuary monk NPC in saffron-amber robe & wooden prayer beads"
+
+[[meshes]]
+id = "npc_diver"
+category = "npcs"
+path = "meshes/npc_diver.glb"
+target_height = 0.92
+animated = true
+description = "Articulated deep-sea atmospheric diver NPC with brass dome helmet & oxygen tanks"
+
+[[meshes]]
+id = "npc_astronaut"
+category = "npcs"
+path = "meshes/npc_astronaut.glb"
+target_height = 0.93
+animated = true
+description = "Articulated orbital EVA astronaut NPC in white pressurized suit & gold reflective visor"
+
+[[meshes]]
+id = "npc_rogue"
+category = "npcs"
+path = "meshes/npc_rogue.glb"
+target_height = 0.88
+animated = true
+description = "Articulated hooded stealth rogue NPC in obsidian cloak with twin cyan daggers"
+
+[[meshes]]
+id = "npc_bartender"
+category = "npcs"
+path = "meshes/npc_bartender.glb"
+target_height = 0.9
+animated = true
+description = "Articulated tavern barkeep NPC in burgundy waistcoat, crisp shirt & brass apron clasp"
+
+[[meshes]]
+id = "creature_golem"
+category = "npcs"
+path = "meshes/creature_golem.glb"
+target_height = 1.18
+animated = true
+description = "Animated runic stone guardian golem with rotating arcane core crystal"
+
+[[meshes]]
+id = "creature_hound"
+category = "npcs"
+path = "meshes/creature_hound.glb"
+target_height = 0.56
+animated = true
+description = "Articulated robotic cyber-hound patrol companion with cyan optical visor"
+
+[[meshes]]
+id = "mech_walker"
+category = "vehicles"
+path = "meshes/mech_walker.glb"
+target_height = 1.42
+animated = true
+description = "Bipedal heavy armored mech walker with swiveling twin-cannon turret cockpit"
+
+[[meshes]]
+id = "cargo_truck"
+category = "vehicles"
+path = "meshes/cargo_truck.glb"
+target_height = 1.08
+animated = false
+description = "Heavy 6-wheel utility cargo transport truck with cab & container bed"
+
+[[meshes]]
+id = "cyber_car"
+category = "vehicles"
+path = "meshes/cyber_car.glb"
+target_height = 0.66
+animated = false
+description = "Sleek low-slung cyberpunk sports coupe with neon taillight strip"
+
+[[meshes]]
+id = "shuttle_craft"
+category = "vehicles"
+path = "meshes/shuttle_craft.glb"
+target_height = 0.88
+animated = true
+description = "Hovering orbital personnel shuttle craft with twin cyan ion thrusters"
+
+[[meshes]]
+id = "mine_cart"
+category = "vehicles"
+path = "meshes/mine_cart.glb"
+target_height = 0.58
+animated = false
+description = "Riveted iron ore mine cart filled with glowing amber mineral chunks"
+
+[[meshes]]
+id = "sail_boat"
+category = "vehicles"
+path = "meshes/sail_boat.glb"
+target_height = 1.18
+animated = false
+description = "Classic varnished wooden hull sailboat with billowing cream canvas mast"
+
+[[meshes]]
+id = "forklift_heavy"
+category = "vehicles"
+path = "meshes/forklift_heavy.glb"
+target_height = 0.96
+animated = false
+description = "Industrial yellow warehouse forklift with hydraulic mast & steel forks"
+
+[[meshes]]
+id = "tram_car"
+category = "vehicles"
+path = "meshes/tram_car.glb"
+target_height = 1.12
+animated = false
+description = "Retro-modern urban electric streetcar tram with illuminated cabin windows"
+
+[[meshes]]
+id = "rover_buggy"
+category = "vehicles"
+path = "meshes/rover_buggy.glb"
+target_height = 0.84
+animated = false
+description = "6-wheel planetary exploration rover with solar mast & stereo camera mast"
+
+[[meshes]]
+id = "jet_ski"
+category = "vehicles"
+path = "meshes/jet_ski.glb"
+target_height = 0.56
+animated = false
+description = "Sporty teal-and-white watercraft jet ski personal hydro-craft"
+
+[[meshes]]
+id = "speeder_pod"
+category = "vehicles"
+path = "meshes/speeder_pod.glb"
+target_height = 0.68
+animated = true
+description = "Animated repulsor-lift crimson desert speeder pod"
+
+[[meshes]]
+id = "submersible"
+category = "vehicles"
+path = "meshes/submersible.glb"
+target_height = 0.84
+animated = false
+description = "Yellow deep-ocean exploration submersible with domed viewport & rear propeller"
+
+[[meshes]]
+id = "helicopter_rotor"
+category = "vehicles"
+path = "meshes/helicopter_rotor.glb"
+target_height = 1.16
+animated = true
+description = "Rescue helicopter airframe with continuously spinning 4-blade main rotor"
+
+[[meshes]]
+id = "train_locomotive"
+category = "vehicles"
+path = "meshes/train_locomotive.glb"
+target_height = 1.14
+animated = false
+description = "Vintage brass-trimmed iron steam train locomotive engine"
+
+[[meshes]]
+id = "cargo_drone_xl"
+category = "vehicles"
+path = "meshes/cargo_drone_xl.glb"
+target_height = 0.92
+animated = true
+description = "Heavy quad-rotor industrial logistics cargo drone carrying supply container"
+
+[[meshes]]
+id = "monorail_pod"
+category = "vehicles"
+path = "meshes/monorail_pod.glb"
+target_height = 0.96
+animated = false
+description = "Aerodynamic white-and-cyan futuristic maglev monorail passenger pod"
+
+[[meshes]]
+id = "plasma_rifle"
+category = "weapons"
+path = "meshes/plasma_rifle.glb"
+target_height = 0.48
+animated = false
+description = "Sci-fi pulse plasma rifle mounted on angled armory display stand"
+
+[[meshes]]
+id = "energy_sword"
+category = "weapons"
+path = "meshes/energy_sword.glb"
+target_height = 0.78
+animated = true
+description = "Hovering twin-edged photonic energy blade spinning above dark plinth"
+
+[[meshes]]
+id = "medieval_shield"
+category = "weapons"
+path = "meshes/medieval_shield.glb"
+target_height = 0.72
+animated = false
+description = "Heraldic steel heater shield with crimson & gold embossed lion crest"
+
+[[meshes]]
+id = "battle_axe"
+category = "weapons"
+path = "meshes/battle_axe.glb"
+target_height = 0.82
+animated = false
+description = "Double-bitted forged iron dwarven battle axe on oak stand"
+
+[[meshes]]
+id = "longbow_stand"
+category = "weapons"
+path = "meshes/longbow_stand.glb"
+target_height = 0.92
+animated = false
+description = "Carved yew wood archer longbow & feathered quiver on wooden rack"
+
+[[meshes]]
+id = "rocket_launcher"
+category = "weapons"
+path = "meshes/rocket_launcher.glb"
+target_height = 0.52
+animated = false
+description = "Heavy olive-drab shoulder-mounted tactical ordnance launcher"
+
+[[meshes]]
+id = "grapple_hook"
+category = "weapons"
+path = "meshes/grapple_hook.glb"
+target_height = 0.46
+animated = false
+description = "Kinetic magnetic grapple launcher & coiled steel tether reel"
+
+[[meshes]]
+id = "ammo_crate"
+category = "weapons"
+path = "meshes/ammo_crate.glb"
+target_height = 0.38
+animated = false
+description = "Military olive-drab steel ammunition case with yellow stencil stripes"
+
+[[meshes]]
+id = "armor_vest"
+category = "weapons"
+path = "meshes/armor_vest.glb"
+target_height = 0.68
+animated = false
+description = "Tactical ceramic-plate ballistic armor vest on display torso mount"
+
+[[meshes]]
+id = "shield_cell"
+category = "weapons"
+path = "meshes/shield_cell.glb"
+target_height = 0.44
+animated = true
+description = "Glowing cyan hexagonal plasma shield recharge pickup cell"
+
+[[meshes]]
+id = "relic_chalice"
+category = "weapons"
+path = "meshes/relic_chalice.glb"
+target_height = 0.42
+animated = false
+description = "Jeweled ceremonial golden goblet chalice with ruby cabochon inlay"
+
+[[meshes]]
+id = "golden_crown"
+category = "weapons"
+path = "meshes/golden_crown.glb"
+target_height = 0.38
+animated = true
+description = "Rotating royal gold sovereign crown studded with sapphire & emerald gems"
+
+[[meshes]]
+id = "compass_artifact"
+category = "weapons"
+path = "meshes/compass_artifact.glb"
+target_height = 0.46
+animated = true
+description = "Brass Non-Euclidean astrolabe manifold compass with spinning cyan needle"
+
+[[meshes]]
+id = "health_vial"
+category = "weapons"
+path = "meshes/health_vial.glb"
+target_height = 0.38
+animated = false
+description = "Luminous emerald restorative nanite health vial pickup"
+
+[[meshes]]
+id = "key_skeleton"
+category = "weapons"
+path = "meshes/key_skeleton.glb"
+target_height = 0.4
+animated = true
+description = "Ornate floating antique brass skeleton vault key pickup"
+
+[[meshes]]
+id = "emp_grenade"
+category = "weapons"
+path = "meshes/emp_grenade.glb"
+target_height = 0.3
+animated = false
+description = "Ribbed blue-glowing electromagnetic pulse sphere charge"
+
+[[meshes]]
+id = "roman_aqueduct_arch"
+category = "architectural"
+path = "meshes/roman_aqueduct_arch.glb"
+target_height = 1.35
+animated = false
+description = "Classical travertine stone Roman aqueduct arch bay with keystone"
+
+[[meshes]]
+id = "pagoda_lantern"
+category = "architectural"
+path = "meshes/pagoda_lantern.glb"
+target_height = 1.06
+animated = false
+description = "Carved granite Japanese Toro zen garden stone lantern with warm glow"
+
+[[meshes]]
+id = "victorian_lamp"
+category = "architectural"
+path = "meshes/victorian_lamp.glb"
+target_height = 1.32
+animated = false
+description = "Fluted cast-iron Victorian gas street lamp with warm amber glass globe"
+
+[[meshes]]
+id = "fire_hydrant"
+category = "architectural"
+path = "meshes/fire_hydrant.glb"
+target_height = 0.56
+animated = false
+description = "Classic crimson cast-iron city street fire hydrant with brass caps"
+
+[[meshes]]
+id = "mailbox_post"
+category = "architectural"
+path = "meshes/mailbox_post.glb"
+target_height = 0.76
+animated = false
+description = "Cobalt blue urban steel postal drop mailbox with curved hood"
+
+[[meshes]]
+id = "bus_shelter"
+category = "architectural"
+path = "meshes/bus_shelter.glb"
+target_height = 1.24
+animated = false
+description = "Modern glass-and-steel transit bus shelter with bench & illuminated map"
+
+[[meshes]]
+id = "traffic_light"
+category = "architectural"
+path = "meshes/traffic_light.glb"
+target_height = 1.36
+animated = false
+description = "Urban 3-aspect traffic signal pole with red, amber & glowing green lenses"
+
+[[meshes]]
+id = "phone_booth"
+category = "architectural"
+path = "meshes/phone_booth.glb"
+target_height = 1.26
+animated = false
+description = "Iconic crimson London telephone kiosk box with multi-pane glass panels"
+
+[[meshes]]
+id = "subway_turnstile"
+category = "architectural"
+path = "meshes/subway_turnstile.glb"
+target_height = 0.72
+animated = false
+description = "Brushed stainless steel metro transit turnstile with green LED indicator"
+
+[[meshes]]
+id = "ticket_kiosk"
+category = "architectural"
+path = "meshes/ticket_kiosk.glb"
+target_height = 1.04
+animated = false
+description = "Self-service touchscreen transit & museum ticket kiosk terminal"
+
+[[meshes]]
+id = "marble_fountain_grand"
+category = "architectural"
+path = "meshes/marble_fountain_grand.glb"
+target_height = 1.24
+animated = false
+description = "Two-tier classical Carrara marble plaza fountain with shimmering turquoise water"
+
+[[meshes]]
+id = "bell_tower"
+category = "architectural"
+path = "meshes/bell_tower.glb"
+target_height = 1.38
+animated = false
+description = "Timber-and-stone sanctuary belfry frame housing a cast bronze temple bell"
+
+[[meshes]]
+id = "windmill_blade"
+category = "architectural"
+path = "meshes/windmill_blade.glb"
+target_height = 1.4
+animated = true
+description = "Animated timber stone mill tower with rotating 4-sail canvas wind vanes"
+
+[[meshes]]
+id = "drawbridge_gate"
+category = "architectural"
+path = "meshes/drawbridge_gate.glb"
+target_height = 1.3
+animated = false
+description = "Heavy iron-bound oak fortress portcullis & gate frame"
+
+[[meshes]]
+id = "obelisk_tall"
+category = "architectural"
+path = "meshes/obelisk_tall.glb"
+target_height = 1.44
+animated = false
+description = "Tall carved Egyptian sandstone obelisk crowned with gilded pyramidion"
+
+[[meshes]]
+id = "triumphal_arch"
+category = "architectural"
+path = "meshes/triumphal_arch.glb"
+target_height = 1.42
+animated = false
+description = "Grand ceremonial limestone monument arch with carved frieze cornice"
+
+[[meshes]]
+id = "bar_counter"
+category = "office"
+path = "meshes/bar_counter.glb"
+target_height = 0.72
+animated = false
+description = "Mahogany tavern & lounge bar counter with brass footrail & glasses"
+
+[[meshes]]
+id = "bar_stool"
+category = "office"
+path = "meshes/bar_stool.glb"
+target_height = 0.62
+animated = false
+description = "Chrome-stem swivel bar stool with crimson tufted leather cushion"
+
+[[meshes]]
+id = "dining_table"
+category = "office"
+path = "meshes/dining_table.glb"
+target_height = 0.64
+animated = false
+description = "Polished oak banquet dining table with centerpiece candle"
+
+[[meshes]]
+id = "chandelier_crystal"
+category = "office"
+path = "meshes/chandelier_crystal.glb"
+target_height = 0.86
+animated = true
+description = "Ornate tiered crystal & gold grand ballroom chandelier"
+
+[[meshes]]
+id = "fireplace_hearth"
+category = "office"
+path = "meshes/fireplace_hearth.glb"
+target_height = 1.12
+animated = false
+description = "Carved limestone hearth fireplace with glowing ember logs & chimney mantel"
+
+[[meshes]]
+id = "jukebox_retro"
+category = "office"
+path = "meshes/jukebox_retro.glb"
+target_height = 1.04
+animated = false
+description = "Classic 1950s neon-arched Wurlitzer retro music jukebox"
+
+[[meshes]]
+id = "pool_table"
+category = "office"
+path = "meshes/pool_table.glb"
+target_height = 0.64
+animated = false
+description = "Emerald felt billiard pool table framed in walnut with racked balls"
+
+[[meshes]]
+id = "lab_centrifuge"
+category = "office"
+path = "meshes/lab_centrifuge.glb"
+target_height = 0.54
+animated = true
+description = "High-speed clinical research laboratory rotor centrifuge with glowing vials"
+
+[[meshes]]
+id = "microscope_bench"
+category = "office"
+path = "meshes/microscope_bench.glb"
+target_height = 0.72
+animated = false
+description = "Optical twin-eyepiece laboratory microscope on cleanroom bench"
+
+[[meshes]]
+id = "surgical_lamp"
+category = "office"
+path = "meshes/surgical_lamp.glb"
+target_height = 1.24
+animated = false
+description = "Articulated operating theater LED surgical light head on rolling stand"
+
+[[meshes]]
+id = "mri_scanner"
+category = "office"
+path = "meshes/mri_scanner.glb"
+target_height = 1.18
+animated = false
+description = "High-tech hospital diagnostic MRI toroidal ring gantry & patient bed"
+
+[[meshes]]
+id = "kitchen_stove"
+category = "office"
+path = "meshes/kitchen_stove.glb"
+target_height = 0.76
+animated = false
+description = "Stainless steel commercial 4-burner chef range stove & oven door"
+
+[[meshes]]
+id = "fridge_unit"
+category = "office"
+path = "meshes/fridge_unit.glb"
+target_height = 1.18
+animated = false
+description = "Brushed stainless double-door commercial refrigeration unit"
+
+[[meshes]]
+id = "wardrobe_closet"
+category = "office"
+path = "meshes/wardrobe_closet.glb"
+target_height = 1.16
+animated = false
+description = "Carved dark walnut double-door armoire wardrobe closet"
+
+[[meshes]]
+id = "grandfather_clock"
+category = "office"
+path = "meshes/grandfather_clock.glb"
+target_height = 1.28
+animated = true
+description = "Antique cherry-wood tallcase grandfather clock with rotating brass pendulum"
+
+[[meshes]]
+id = "globe_stand"
+category = "office"
+path = "meshes/globe_stand.glb"
+target_height = 0.78
+animated = true
+description = "Antique mahogany library stand with spinning blue terrestrial world globe"
+
+[[meshes]]
+id = "wind_turbine"
+category = "industrial"
+path = "meshes/wind_turbine.glb"
+target_height = 1.48
+animated = true
+description = "Clean white aerodynamic wind power turbine tower with rotating 3-blade hub"
+
+[[meshes]]
+id = "solar_array"
+category = "industrial"
+path = "meshes/solar_array.glb"
+target_height = 0.96
+animated = false
+description = "Dual-axis monocrystalline blue photovoltaic solar tracker panel array"
+
+[[meshes]]
+id = "oil_pumpjack"
+category = "industrial"
+path = "meshes/oil_pumpjack.glb"
+target_height = 1.18
+animated = false
+description = "Steel industrial nodding-donkey oil field pumpjack beam frame"
+
+[[meshes]]
+id = "mining_drill"
+category = "industrial"
+path = "meshes/mining_drill.glb"
+target_height = 1.14
+animated = true
+description = "Heavy automated rotary subterranean bore mining drill rig"
+
+[[meshes]]
+id = "furnace_smelter"
+category = "industrial"
+path = "meshes/furnace_smelter.glb"
+target_height = 1.18
+animated = false
+description = "Cast-iron foundry ore blast smelter with glowing molten iron crucible"
+
+[[meshes]]
+id = "transformer_coil"
+category = "industrial"
+path = "meshes/transformer_coil.glb"
+target_height = 1.26
+animated = true
+description = "High-voltage Tesla plasma transformer tower with glowing arc toroid"
+
+[[meshes]]
+id = "cooling_tower"
+category = "industrial"
+path = "meshes/cooling_tower.glb"
+target_height = 1.36
+animated = false
+description = "Hyperboloid reinforced concrete industrial thermal cooling tower model"
+
+[[meshes]]
+id = "cable_spool"
+category = "industrial"
+path = "meshes/cable_spool.glb"
+target_height = 0.74
+animated = false
+description = "Oversized wooden industrial spool wound with bright copper power cable"
+
+[[meshes]]
+id = "scaffolding_frame"
+category = "industrial"
+path = "meshes/scaffolding_frame.glb"
+target_height = 1.24
+animated = false
+description = "Modular steel construction scaffolding bay with timber plank deck"
+
+[[meshes]]
+id = "pallet_stack"
+category = "industrial"
+path = "meshes/pallet_stack.glb"
+target_height = 0.82
+animated = false
+description = "Shrink-wrapped triple stack of logistics supply boxes on timber pallet"
+
+[[meshes]]
+id = "pressure_boiler"
+category = "industrial"
+path = "meshes/pressure_boiler.glb"
+target_height = 1.12
+animated = false
+description = "Riveted brass-and-iron high-pressure steam boiler tank with dial gauge"
+
+[[meshes]]
+id = "steam_turbine"
+category = "industrial"
+path = "meshes/steam_turbine.glb"
+target_height = 0.94
+animated = true
+description = "Heavy power-plant generator housing with spinning brass flywheel rotor"
+
+[[meshes]]
+id = "redwood_tree"
+category = "nature"
+path = "meshes/redwood_tree.glb"
+target_height = 1.56
+animated = false
+description = "Towering California giant redwood conifer with rich cinnamon bark"
+
+[[meshes]]
+id = "birch_tree"
+category = "nature"
+path = "meshes/birch_tree.glb"
+target_height = 1.38
+animated = false
+description = "Slender silver-white paper birch tree with golden-lime summer canopy"
+
+[[meshes]]
+id = "willow_tree"
+category = "nature"
+path = "meshes/willow_tree.glb"
+target_height = 1.4
+animated = false
+description = "Graceful weeping willow tree with cascading emerald frond canopy"
+
+[[meshes]]
+id = "cactus_saguaro"
+category = "nature"
+path = "meshes/cactus_saguaro.glb"
+target_height = 1.18
+animated = false
+description = "Ribbed Sonora desert giant saguaro cactus with twin upward arms"
+
+[[meshes]]
+id = "coral_reef"
+category = "nature"
+path = "meshes/coral_reef.glb"
+target_height = 0.62
+animated = false
+description = "Vibrant branching tropical marine coral reef cluster in pink & turquoise"
+
+[[meshes]]
+id = "giant_fern"
+category = "nature"
+path = "meshes/giant_fern.glb"
+target_height = 0.56
+animated = false
+description = "Lush prehistoric woodland giant fern rosette with arching emerald fronds"
+
+[[meshes]]
+id = "bamboo_grove"
+category = "nature"
+path = "meshes/bamboo_grove.glb"
+target_height = 1.44
+animated = false
+description = "Cluster of tall segmented Zen sanctuary jade bamboo stalks with leaf tufts"
+
+[[meshes]]
+id = "ice_spire"
+category = "nature"
+path = "meshes/ice_spire.glb"
+target_height = 1.22
+animated = false
+description = "Jagged translucent cerulean arctic glacial ice crystal spire formation"
+
+[[meshes]]
+id = "lava_vent"
+category = "nature"
+path = "meshes/lava_vent.glb"
+target_height = 0.78
+animated = false
+description = "Volcanic basalt fissure chimney radiating molten orange magma glow"
+
+[[meshes]]
+id = "stalagmite_cluster"
+category = "nature"
+path = "meshes/stalagmite_cluster.glb"
+target_height = 0.96
+animated = false
+description = "Limestone cavern dripstone stalagmite cluster with damp mineral sheen"
+
+[[meshes]]
+id = "flower_bed"
+category = "nature"
+path = "meshes/flower_bed.glb"
+target_height = 0.44
+animated = false
+description = "Trimmed stone planter border bursting with magenta, gold & violet blooms"
+
+[[meshes]]
+id = "bonsai_tree"
+category = "nature"
+path = "meshes/bonsai_tree.glb"
+target_height = 0.64
+animated = false
+description = "Sculpted Japanese sakura bonsai miniature tree in glazed ceramic pot"
+
 [[materials]]
 id = 0
 slug = "concrete"
@@ -1384,6 +2184,582 @@ albedo_map = "textures/obsidian_glass_albedo.png"
 normal_map = "textures/obsidian_glass_normal.png"
 orm_map = "textures/obsidian_glass_orm.png"
 
+[[materials]]
+id = 64
+slug = "limestone_ashlar"
+category = "masonry"
+path = "materials/limestone_ashlar.toml"
+albedo_map = "textures/limestone_ashlar_albedo.png"
+normal_map = "textures/limestone_ashlar_normal.png"
+orm_map = "textures/limestone_ashlar_orm.png"
+
+[[materials]]
+id = 65
+slug = "red_slate"
+category = "architectural"
+path = "materials/red_slate.toml"
+albedo_map = "textures/red_slate_albedo.png"
+normal_map = "textures/red_slate_normal.png"
+orm_map = "textures/red_slate_orm.png"
+
+[[materials]]
+id = 66
+slug = "herringbone_brick"
+category = "masonry"
+path = "materials/herringbone_brick.toml"
+albedo_map = "textures/herringbone_brick_albedo.png"
+normal_map = "textures/herringbone_brick_normal.png"
+orm_map = "textures/herringbone_brick_orm.png"
+
+[[materials]]
+id = 67
+slug = "stucco_terracotta"
+category = "architectural"
+path = "materials/stucco_terracotta.toml"
+albedo_map = "textures/stucco_terracotta_albedo.png"
+normal_map = "textures/stucco_terracotta_normal.png"
+orm_map = "textures/stucco_terracotta_orm.png"
+
+[[materials]]
+id = 68
+slug = "concrete_ribbed"
+category = "architectural"
+path = "materials/concrete_ribbed.toml"
+albedo_map = "textures/concrete_ribbed_albedo.png"
+normal_map = "textures/concrete_ribbed_normal.png"
+orm_map = "textures/concrete_ribbed_orm.png"
+
+[[materials]]
+id = 69
+slug = "concrete_wet"
+category = "exterior"
+path = "materials/concrete_wet.toml"
+albedo_map = "textures/concrete_wet_albedo.png"
+normal_map = "textures/concrete_wet_normal.png"
+orm_map = "textures/concrete_wet_orm.png"
+
+[[materials]]
+id = 70
+slug = "asphalt_cracked"
+category = "exterior"
+path = "materials/asphalt_cracked.toml"
+albedo_map = "textures/asphalt_cracked_albedo.png"
+normal_map = "textures/asphalt_cracked_normal.png"
+orm_map = "textures/asphalt_cracked_orm.png"
+
+[[materials]]
+id = 71
+slug = "sidewalk_paver"
+category = "exterior"
+path = "materials/sidewalk_paver.toml"
+albedo_map = "textures/sidewalk_paver_albedo.png"
+normal_map = "textures/sidewalk_paver_normal.png"
+orm_map = "textures/sidewalk_paver_orm.png"
+
+[[materials]]
+id = 72
+slug = "ceramic_emerald"
+category = "luxury_stone"
+path = "materials/ceramic_emerald.toml"
+albedo_map = "textures/ceramic_emerald_albedo.png"
+normal_map = "textures/ceramic_emerald_normal.png"
+orm_map = "textures/ceramic_emerald_orm.png"
+
+[[materials]]
+id = 73
+slug = "ceramic_cobalt"
+category = "luxury_stone"
+path = "materials/ceramic_cobalt.toml"
+albedo_map = "textures/ceramic_cobalt_albedo.png"
+normal_map = "textures/ceramic_cobalt_normal.png"
+orm_map = "textures/ceramic_cobalt_orm.png"
+
+[[materials]]
+id = 74
+slug = "porcelain_ivory"
+category = "luxury_stone"
+path = "materials/porcelain_ivory.toml"
+albedo_map = "textures/porcelain_ivory_albedo.png"
+normal_map = "textures/porcelain_ivory_normal.png"
+orm_map = "textures/porcelain_ivory_orm.png"
+
+[[materials]]
+id = 75
+slug = "plaster_venetian"
+category = "architectural"
+path = "materials/plaster_venetian.toml"
+albedo_map = "textures/plaster_venetian_albedo.png"
+normal_map = "textures/plaster_venetian_normal.png"
+orm_map = "textures/plaster_venetian_orm.png"
+
+[[materials]]
+id = 76
+slug = "jade_polished"
+category = "luxury_stone"
+path = "materials/jade_polished.toml"
+albedo_map = "textures/jade_polished_albedo.png"
+normal_map = "textures/jade_polished_normal.png"
+orm_map = "textures/jade_polished_orm.png"
+
+[[materials]]
+id = 77
+slug = "malachite_vein"
+category = "luxury_stone"
+path = "materials/malachite_vein.toml"
+albedo_map = "textures/malachite_vein_albedo.png"
+normal_map = "textures/malachite_vein_normal.png"
+orm_map = "textures/malachite_vein_orm.png"
+
+[[materials]]
+id = 78
+slug = "lapis_lazuli"
+category = "luxury_stone"
+path = "materials/lapis_lazuli.toml"
+albedo_map = "textures/lapis_lazuli_albedo.png"
+normal_map = "textures/lapis_lazuli_normal.png"
+orm_map = "textures/lapis_lazuli_orm.png"
+
+[[materials]]
+id = 79
+slug = "amethyst_geode"
+category = "luxury_stone"
+path = "materials/amethyst_geode.toml"
+albedo_map = "textures/amethyst_geode_albedo.png"
+normal_map = "textures/amethyst_geode_normal.png"
+orm_map = "textures/amethyst_geode_orm.png"
+
+[[materials]]
+id = 80
+slug = "onyx_banded"
+category = "luxury_stone"
+path = "materials/onyx_banded.toml"
+albedo_map = "textures/onyx_banded_albedo.png"
+normal_map = "textures/onyx_banded_normal.png"
+orm_map = "textures/onyx_banded_orm.png"
+
+[[materials]]
+id = 81
+slug = "alabaster_glow"
+category = "luxury_stone"
+path = "materials/alabaster_glow.toml"
+albedo_map = "textures/alabaster_glow_albedo.png"
+normal_map = "textures/alabaster_glow_normal.png"
+orm_map = "textures/alabaster_glow_orm.png"
+
+[[materials]]
+id = 82
+slug = "basalt_rough"
+category = "masonry"
+path = "materials/basalt_rough.toml"
+albedo_map = "textures/basalt_rough_albedo.png"
+normal_map = "textures/basalt_rough_normal.png"
+orm_map = "textures/basalt_rough_orm.png"
+
+[[materials]]
+id = 83
+slug = "limestone_carved"
+category = "masonry"
+path = "materials/limestone_carved.toml"
+albedo_map = "textures/limestone_carved_albedo.png"
+normal_map = "textures/limestone_carved_normal.png"
+orm_map = "textures/limestone_carved_orm.png"
+
+[[materials]]
+id = 84
+slug = "egyptian_sandstone"
+category = "masonry"
+path = "materials/egyptian_sandstone.toml"
+albedo_map = "textures/egyptian_sandstone_albedo.png"
+normal_map = "textures/egyptian_sandstone_normal.png"
+orm_map = "textures/egyptian_sandstone_orm.png"
+
+[[materials]]
+id = 85
+slug = "temple_mosaic"
+category = "luxury_stone"
+path = "materials/temple_mosaic.toml"
+albedo_map = "textures/temple_mosaic_albedo.png"
+normal_map = "textures/temple_mosaic_normal.png"
+orm_map = "textures/temple_mosaic_orm.png"
+
+[[materials]]
+id = 86
+slug = "cherry_wood"
+category = "wood"
+path = "materials/cherry_wood.toml"
+albedo_map = "textures/cherry_wood_albedo.png"
+normal_map = "textures/cherry_wood_normal.png"
+orm_map = "textures/cherry_wood_orm.png"
+
+[[materials]]
+id = 87
+slug = "birch_plywood"
+category = "wood"
+path = "materials/birch_plywood.toml"
+albedo_map = "textures/birch_plywood_albedo.png"
+normal_map = "textures/birch_plywood_normal.png"
+orm_map = "textures/birch_plywood_orm.png"
+
+[[materials]]
+id = 88
+slug = "ebony_lacquer"
+category = "wood"
+path = "materials/ebony_lacquer.toml"
+albedo_map = "textures/ebony_lacquer_albedo.png"
+normal_map = "textures/ebony_lacquer_normal.png"
+orm_map = "textures/ebony_lacquer_orm.png"
+
+[[materials]]
+id = 89
+slug = "cork_panel"
+category = "interior"
+path = "materials/cork_panel.toml"
+albedo_map = "textures/cork_panel_albedo.png"
+normal_map = "textures/cork_panel_normal.png"
+orm_map = "textures/cork_panel_orm.png"
+
+[[materials]]
+id = 90
+slug = "wicker_weave"
+category = "interior"
+path = "materials/wicker_weave.toml"
+albedo_map = "textures/wicker_weave_albedo.png"
+normal_map = "textures/wicker_weave_normal.png"
+orm_map = "textures/wicker_weave_orm.png"
+
+[[materials]]
+id = 91
+slug = "linen_cream"
+category = "interior"
+path = "materials/linen_cream.toml"
+albedo_map = "textures/linen_cream_albedo.png"
+normal_map = "textures/linen_cream_normal.png"
+orm_map = "textures/linen_cream_orm.png"
+
+[[materials]]
+id = 92
+slug = "silk_royal_blue"
+category = "interior"
+path = "materials/silk_royal_blue.toml"
+albedo_map = "textures/silk_royal_blue_albedo.png"
+normal_map = "textures/silk_royal_blue_normal.png"
+orm_map = "textures/silk_royal_blue_orm.png"
+
+[[materials]]
+id = 93
+slug = "denim_indigo"
+category = "interior"
+path = "materials/denim_indigo.toml"
+albedo_map = "textures/denim_indigo_albedo.png"
+normal_map = "textures/denim_indigo_normal.png"
+orm_map = "textures/denim_indigo_orm.png"
+
+[[materials]]
+id = 94
+slug = "tartan_plaid"
+category = "interior"
+path = "materials/tartan_plaid.toml"
+albedo_map = "textures/tartan_plaid_albedo.png"
+normal_map = "textures/tartan_plaid_normal.png"
+orm_map = "textures/tartan_plaid_orm.png"
+
+[[materials]]
+id = 95
+slug = "carpet_plush_red"
+category = "interior"
+path = "materials/carpet_plush_red.toml"
+albedo_map = "textures/carpet_plush_red_albedo.png"
+normal_map = "textures/carpet_plush_red_normal.png"
+orm_map = "textures/carpet_plush_red_orm.png"
+
+[[materials]]
+id = 96
+slug = "carpet_cyber_grid"
+category = "interior"
+path = "materials/carpet_cyber_grid.toml"
+albedo_map = "textures/carpet_cyber_grid_albedo.png"
+normal_map = "textures/carpet_cyber_grid_normal.png"
+orm_map = "textures/carpet_cyber_grid_orm.png"
+
+[[materials]]
+id = 97
+slug = "rubber_mat"
+category = "industrial"
+path = "materials/rubber_mat.toml"
+albedo_map = "textures/rubber_mat_albedo.png"
+normal_map = "textures/rubber_mat_normal.png"
+orm_map = "textures/rubber_mat_orm.png"
+
+[[materials]]
+id = 98
+slug = "galvanized_steel"
+category = "metals"
+path = "materials/galvanized_steel.toml"
+albedo_map = "textures/galvanized_steel_albedo.png"
+normal_map = "textures/galvanized_steel_normal.png"
+orm_map = "textures/galvanized_steel_orm.png"
+
+[[materials]]
+id = 99
+slug = "copper_brushed"
+category = "metals"
+path = "materials/copper_brushed.toml"
+albedo_map = "textures/copper_brushed_albedo.png"
+normal_map = "textures/copper_brushed_normal.png"
+orm_map = "textures/copper_brushed_orm.png"
+
+[[materials]]
+id = 100
+slug = "bronze_aged"
+category = "metals"
+path = "materials/bronze_aged.toml"
+albedo_map = "textures/bronze_aged_albedo.png"
+normal_map = "textures/bronze_aged_normal.png"
+orm_map = "textures/bronze_aged_orm.png"
+
+[[materials]]
+id = 101
+slug = "titanium_hex"
+category = "metals"
+path = "materials/titanium_hex.toml"
+albedo_map = "textures/titanium_hex_albedo.png"
+normal_map = "textures/titanium_hex_normal.png"
+orm_map = "textures/titanium_hex_orm.png"
+
+[[materials]]
+id = 102
+slug = "carbon_kevlar"
+category = "scifi"
+path = "materials/carbon_kevlar.toml"
+albedo_map = "textures/carbon_kevlar_albedo.png"
+normal_map = "textures/carbon_kevlar_normal.png"
+orm_map = "textures/carbon_kevlar_orm.png"
+
+[[materials]]
+id = 103
+slug = "steel_riveted"
+category = "industrial"
+path = "materials/steel_riveted.toml"
+albedo_map = "textures/steel_riveted_albedo.png"
+normal_map = "textures/steel_riveted_normal.png"
+orm_map = "textures/steel_riveted_orm.png"
+
+[[materials]]
+id = 104
+slug = "hazard_bio_green"
+category = "industrial"
+path = "materials/hazard_bio_green.toml"
+albedo_map = "textures/hazard_bio_green_albedo.png"
+normal_map = "textures/hazard_bio_green_normal.png"
+orm_map = "textures/hazard_bio_green_orm.png"
+
+[[materials]]
+id = 105
+slug = "solar_cell_blue"
+category = "scifi"
+path = "materials/solar_cell_blue.toml"
+albedo_map = "textures/solar_cell_blue_albedo.png"
+normal_map = "textures/solar_cell_blue_normal.png"
+orm_map = "textures/solar_cell_blue_orm.png"
+
+[[materials]]
+id = 106
+slug = "vent_louver"
+category = "industrial"
+path = "materials/vent_louver.toml"
+albedo_map = "textures/vent_louver_albedo.png"
+normal_map = "textures/vent_louver_normal.png"
+orm_map = "textures/vent_louver_orm.png"
+
+[[materials]]
+id = 107
+slug = "pipe_insulated"
+category = "industrial"
+path = "materials/pipe_insulated.toml"
+albedo_map = "textures/pipe_insulated_albedo.png"
+normal_map = "textures/pipe_insulated_normal.png"
+orm_map = "textures/pipe_insulated_orm.png"
+
+[[materials]]
+id = 108
+slug = "gold_filigree"
+category = "metals"
+path = "materials/gold_filigree.toml"
+albedo_map = "textures/gold_filigree_albedo.png"
+normal_map = "textures/gold_filigree_normal.png"
+orm_map = "textures/gold_filigree_orm.png"
+
+[[materials]]
+id = 109
+slug = "chrome_mirror_hex"
+category = "metals"
+path = "materials/chrome_mirror_hex.toml"
+albedo_map = "textures/chrome_mirror_hex_albedo.png"
+normal_map = "textures/chrome_mirror_hex_normal.png"
+orm_map = "textures/chrome_mirror_hex_orm.png"
+
+[[materials]]
+id = 110
+slug = "neon_emerald"
+category = "scifi"
+path = "materials/neon_emerald.toml"
+albedo_map = "textures/neon_emerald_albedo.png"
+normal_map = "textures/neon_emerald_normal.png"
+orm_map = "textures/neon_emerald_orm.png"
+
+[[materials]]
+id = 111
+slug = "neon_amber"
+category = "scifi"
+path = "materials/neon_amber.toml"
+albedo_map = "textures/neon_amber_albedo.png"
+normal_map = "textures/neon_amber_normal.png"
+orm_map = "textures/neon_amber_orm.png"
+
+[[materials]]
+id = 112
+slug = "neon_violet"
+category = "scifi"
+path = "materials/neon_violet.toml"
+albedo_map = "textures/neon_violet_albedo.png"
+normal_map = "textures/neon_violet_normal.png"
+orm_map = "textures/neon_violet_orm.png"
+
+[[materials]]
+id = 113
+slug = "plasma_conduit"
+category = "scifi"
+path = "materials/plasma_conduit.toml"
+albedo_map = "textures/plasma_conduit_albedo.png"
+normal_map = "textures/plasma_conduit_normal.png"
+orm_map = "textures/plasma_conduit_orm.png"
+
+[[materials]]
+id = 114
+slug = "quantum_lattice"
+category = "scifi"
+path = "materials/quantum_lattice.toml"
+albedo_map = "textures/quantum_lattice_albedo.png"
+normal_map = "textures/quantum_lattice_normal.png"
+orm_map = "textures/quantum_lattice_orm.png"
+
+[[materials]]
+id = 115
+slug = "void_starfield"
+category = "scifi"
+path = "materials/void_starfield.toml"
+albedo_map = "textures/void_starfield_albedo.png"
+normal_map = "textures/void_starfield_normal.png"
+orm_map = "textures/void_starfield_orm.png"
+
+[[materials]]
+id = 116
+slug = "forcefield_amber"
+category = "scifi"
+path = "materials/forcefield_amber.toml"
+albedo_map = "textures/forcefield_amber_albedo.png"
+normal_map = "textures/forcefield_amber_normal.png"
+orm_map = "textures/forcefield_amber_orm.png"
+
+[[materials]]
+id = 117
+slug = "holo_scanline"
+category = "scifi"
+path = "materials/holo_scanline.toml"
+albedo_map = "textures/holo_scanline_albedo.png"
+normal_map = "textures/holo_scanline_normal.png"
+orm_map = "textures/holo_scanline_orm.png"
+
+[[materials]]
+id = 118
+slug = "reactor_core_wall"
+category = "scifi"
+path = "materials/reactor_core_wall.toml"
+albedo_map = "textures/reactor_core_wall_albedo.png"
+normal_map = "textures/reactor_core_wall_normal.png"
+orm_map = "textures/reactor_core_wall_orm.png"
+
+[[materials]]
+id = 119
+slug = "trampoline_pad"
+category = "scifi"
+path = "materials/trampoline_pad.toml"
+albedo_map = "textures/trampoline_pad_albedo.png"
+normal_map = "textures/trampoline_pad_normal.png"
+orm_map = "textures/trampoline_pad_orm.png"
+
+[[materials]]
+id = 120
+slug = "deep_water"
+category = "nature"
+path = "materials/deep_water.toml"
+albedo_map = "textures/deep_water_albedo.png"
+normal_map = "textures/deep_water_normal.png"
+orm_map = "textures/deep_water_orm.png"
+
+[[materials]]
+id = 121
+slug = "frozen_pond"
+category = "nature"
+path = "materials/frozen_pond.toml"
+albedo_map = "textures/frozen_pond_albedo.png"
+normal_map = "textures/frozen_pond_normal.png"
+orm_map = "textures/frozen_pond_orm.png"
+
+[[materials]]
+id = 122
+slug = "mud_wet"
+category = "nature"
+path = "materials/mud_wet.toml"
+albedo_map = "textures/mud_wet_albedo.png"
+normal_map = "textures/mud_wet_normal.png"
+orm_map = "textures/mud_wet_orm.png"
+
+[[materials]]
+id = 123
+slug = "autumn_leaves"
+category = "nature"
+path = "materials/autumn_leaves.toml"
+albedo_map = "textures/autumn_leaves_albedo.png"
+normal_map = "textures/autumn_leaves_normal.png"
+orm_map = "textures/autumn_leaves_orm.png"
+
+[[materials]]
+id = 124
+slug = "pine_needles"
+category = "nature"
+path = "materials/pine_needles.toml"
+albedo_map = "textures/pine_needles_albedo.png"
+normal_map = "textures/pine_needles_normal.png"
+orm_map = "textures/pine_needles_orm.png"
+
+[[materials]]
+id = 125
+slug = "coral_pink"
+category = "nature"
+path = "materials/coral_pink.toml"
+albedo_map = "textures/coral_pink_albedo.png"
+normal_map = "textures/coral_pink_normal.png"
+orm_map = "textures/coral_pink_orm.png"
+
+[[materials]]
+id = 126
+slug = "volcanic_ash"
+category = "nature"
+path = "materials/volcanic_ash.toml"
+albedo_map = "textures/volcanic_ash_albedo.png"
+normal_map = "textures/volcanic_ash_normal.png"
+orm_map = "textures/volcanic_ash_orm.png"
+
+[[materials]]
+id = 127
+slug = "moss_velvet"
+category = "nature"
+path = "materials/moss_velvet.toml"
+albedo_map = "textures/moss_velvet_albedo.png"
+normal_map = "textures/moss_velvet_normal.png"
+orm_map = "textures/moss_velvet_orm.png"
+
 [[audio]]
 id = "ambient_fluorescent_hum"
 category = "ambience"
@@ -1636,6 +3012,90 @@ path = "audio/shield_recharge.wav"
 duration_secs = 0.75
 description = "Rising electromagnetic plasma capacitor recharge whine"
 
+[[audio]]
+id = "jump_pad_boing"
+category = "physics"
+path = "audio/jump_pad_boing.wav"
+duration_secs = 0.45
+description = "Elastic pneumatic jump-pad & trampoline kinetic launch boost"
+
+[[audio]]
+id = "water_splash_big"
+category = "physics"
+path = "audio/water_splash_big.wav"
+duration_secs = 0.62
+description = "Full-body buoyant water plunge & hydrodynamic bubble cascade"
+
+[[audio]]
+id = "water_swim_stroke"
+category = "physics"
+path = "audio/water_swim_stroke.wav"
+duration_secs = 0.36
+description = "Submerged swimming stroke & water displacement swish"
+
+[[audio]]
+id = "ice_slide_scrape"
+category = "physics"
+path = "audio/ice_slide_scrape.wav"
+duration_secs = 0.42
+description = "Crystalline skate-glide friction scrape across frozen glacier ice"
+
+[[audio]]
+id = "rope_snap_twang"
+category = "physics"
+path = "audio/rope_snap_twang.wav"
+duration_secs = 0.38
+description = "High-tension tether rope or spring constraint snap twang"
+
+[[audio]]
+id = "crate_wood_smash"
+category = "physics"
+path = "audio/crate_wood_smash.wav"
+duration_secs = 0.52
+description = "Splintering wooden cargo crate fracture & tumbling debris burst"
+
+[[audio]]
+id = "glass_shatter_burst"
+category = "physics"
+path = "audio/glass_shatter_burst.wav"
+duration_secs = 0.55
+description = "High-frequency crystalline glass pane & vial shatter cascade"
+
+[[audio]]
+id = "gravity_field_hum"
+category = "physics"
+path = "audio/gravity_field_hum.wav"
+duration_secs = 1.8
+description = "Harmonic low-G & zero-G quantum gravity chamber resonance loop"
+
+[[audio]]
+id = "wall_jump_kick"
+category = "physics"
+path = "audio/wall_jump_kick.wav"
+duration_secs = 0.24
+description = "Crisp parkour boot kick-off wall-jump & air-boost burst"
+
+[[audio]]
+id = "grapple_fire_zip"
+category = "physics"
+path = "audio/grapple_fire_zip.wav"
+duration_secs = 0.34
+description = "Magnetic gravity-grabber tether lock-on & pneumatic reel zip"
+
+[[audio]]
+id = "wind_tunnel_rush"
+category = "physics"
+path = "audio/wind_tunnel_rush.wav"
+duration_secs = 1.8
+description = "Pressurized aerodynamic wind tunnel & vertical updraft airflow loop"
+
+[[audio]]
+id = "ambient_zen_waterfall"
+category = "ambience"
+path = "audio/ambient_zen_waterfall.wav"
+duration_secs = 2.0
+description = "Tranquil sanctuary koi waterfall cascade & distant bamboo wind chime"
+
 [[music]]
 id = "track_aether_ambient_synth"
 category = "music"
@@ -1720,6 +3180,34 @@ path = "music/track_boss_anomaly_overdrive.wav"
 duration_secs = 4.8
 description = "High-energy polyrhythmic non-Euclidean anomaly climax brass & sub pulse"
 
+[[music]]
+id = "track_proving_grounds_pulse"
+category = "music"
+path = "music/track_proving_grounds_pulse.wav"
+duration_secs = 6.0
+description = "Upbeat kinetic physics laboratory synth pulse & resonant glass arpeggio"
+
+[[music]]
+id = "track_zen_bamboo_flute"
+category = "music"
+path = "music/track_zen_bamboo_flute.wav"
+duration_secs = 6.0
+description = "Tranquil pentatonic shakuhachi bamboo flute, koto plucks & sanctuary pad"
+
+[[music]]
+id = "track_deep_ocean_abyss"
+category = "music"
+path = "music/track_deep_ocean_abyss.wav"
+duration_secs = 6.0
+description = "Submerged abyssal hydro-sonar drone & lush aquatic deep-fifth harmonics"
+
+[[music]]
+id = "track_desert_oasis_oud"
+category = "music"
+path = "music/track_desert_oasis_oud.wav"
+duration_secs = 6.0
+description = "Sunlit Hijaz-mode desert sanctuary oud pluck & warm hand-drum groove"
+
 [[environments]]
 id = "clear_daylight"
 path = "environments/clear_daylight.toml"
@@ -1789,6 +3277,36 @@ description = "Surreal deep-space violet twilight for impossible TARDIS arenas"
 id = "warm_tavern_hearth"
 path = "environments/warm_tavern_hearth.toml"
 description = "Cozy candlelit mahogany and stone hall atmosphere"
+
+[[environments]]
+id = "zen_sakura_mist"
+path = "environments/zen_sakura_mist.toml"
+description = "Soft pastel cherry-blossom spring dawn sky with golden-pink horizon light"
+
+[[environments]]
+id = "zero_g_nebula"
+path = "environments/zero_g_nebula.toml"
+description = "High-altitude orbital laboratory starfield with violet-cyan nebular twilight"
+
+[[environments]]
+id = "tropical_lagoon"
+path = "environments/tropical_lagoon.toml"
+description = "Radiant turquoise coastal sky and high-noon tropical sunlight"
+
+[[environments]]
+id = "volcanic_caldera"
+path = "environments/volcanic_caldera.toml"
+description = "Smoldering charcoal ash twilight lit by fiery subterranean magma glare"
+
+[[environments]]
+id = "neon_tokyo_midnight"
+path = "environments/neon_tokyo_midnight.toml"
+description = "Rain-soaked cybernetic midnight sky glowing with emerald and magenta light pollution"
+
+[[environments]]
+id = "emerald_rainforest"
+path = "environments/emerald_rainforest.toml"
+description = "Humid dappled golden-green forest light filtering through towering woodland mist"
 
 [[npcs]]
 id = "scientist_researcher"
@@ -1874,6 +3392,62 @@ mesh_asset = "npc_companion_drone"
 path = "npcs/companion_drone.toml"
 description = "ECHO-9 — Autonomous Portal Companion (Player Ally)"
 
+[[npcs]]
+id = "eva_commander"
+role = "quest_giver"
+mesh_asset = "npc_astronaut"
+path = "npcs/eva_commander.toml"
+description = "Commander Kenji Sato — Kinetic Physics Chief (Kinetic Division)"
+
+[[npcs]]
+id = "sanctuary_monk"
+role = "quest_giver"
+mesh_asset = "npc_monk"
+path = "npcs/sanctuary_monk.toml"
+description = "Master Kenji Takahashi — Keeper of the Jade Lotus (Jade Lotus Order)"
+
+[[npcs]]
+id = "starfighter_pilot"
+role = "companion"
+mesh_asset = "npc_pilot"
+path = "npcs/starfighter_pilot.toml"
+description = "Captain Aria Voss — Orbital Shuttle Pilot (Aether Flight Corps)"
+
+[[npcs]]
+id = "forge_blacksmith"
+role = "merchant"
+mesh_asset = "npc_blacksmith"
+path = "npcs/forge_blacksmith.toml"
+description = "Master Torin Ironhand — Runic Armorer & Forgemaster (Hearthforge Guild)"
+
+[[npcs]]
+id = "emerald_alchemist"
+role = "merchant"
+mesh_asset = "npc_alchemist"
+path = "npcs/emerald_alchemist.toml"
+description = "Lyra Mire — Botanical Alchemist (Emerald Apothecary)"
+
+[[npcs]]
+id = "fleet_officer"
+role = "guard"
+mesh_asset = "npc_officer"
+path = "npcs/fleet_officer.toml"
+description = "Captain Evelyn Blake — Sector Command Officer (Nexus Fleet Command)"
+
+[[npcs]]
+id = "tavern_barkeep"
+role = "merchant"
+mesh_asset = "npc_bartender"
+path = "npcs/tavern_barkeep.toml"
+description = "Silas Thorne — Copper Lantern Innkeeper (Free Traders)"
+
+[[npcs]]
+id = "runic_golem"
+role = "guard"
+mesh_asset = "creature_golem"
+path = "npcs/runic_golem.toml"
+description = "Aegis Runic Sentinel — Ancient Stone Automaton (Sanctum Wardens)"
+
 [[levels]]
 id = "euclidean_facility"
 path = "levels/euclidean_facility.toml"
@@ -1921,3 +3495,15 @@ id = "arctic_anomaly_observatory"
 path = "levels/arctic_anomaly_observatory.toml"
 geometry_mode = "hybrid"
 description = "Polar glacier camp & crystalline Borealis Dome with arctic field scientists and thermal anomaly quests"
+
+[[levels]]
+id = "physics_proving_grounds"
+path = "levels/physics_proving_grounds.toml"
+geometry_mode = "hybrid"
+description = "Interactive 3D physics lab: Jump Pads, 0.25G Lunar Dome, Archimedes Buoyancy Pool, Ice Möbius Lane, breakable ropes, springs & stacked crates"
+
+[[levels]]
+id = "zen_garden_sanctuary"
+path = "levels/zen_garden_sanctuary.toml"
+geometry_mode = "hybrid"
+description = "Dawn sakura courtyard, Jade Tea Pavilion & folded Non-Euclidean Koi Pond Cloister showcasing botanical & gemstone PBR materials"

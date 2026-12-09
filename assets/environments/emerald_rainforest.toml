@@ -1,0 +1,39 @@
+id = "emerald_rainforest"
+display_name = "Emerald Canopy Rainforest"
+description = "Humid dappled golden-green forest light filtering through towering woodland mist"
+post_profile = "cinematic_filmic"
+fog_color = [
+    0.05,
+    0.1,
+    0.07,
+]
+fog_density = 0.036
+light_color = [
+    0.94,
+    1.0,
+    0.88,
+]
+
+[sky]
+enabled = true
+zenith_color = [
+    0.12,
+    0.32,
+    0.26,
+]
+horizon_color = [
+    0.52,
+    0.74,
+    0.58,
+]
+sun_dir = [
+    0.45,
+    0.45,
+    0.7714,
+]
+sun_color = [
+    0.98,
+    0.96,
+    0.82,
+]
+sun_intensity = 2.35

@@ -17,6 +17,8 @@ light_color = [
 signs = []
 triggers = []
 doors = []
+force_fields = []
+constraints = []
 
 [sky]
 enabled = false

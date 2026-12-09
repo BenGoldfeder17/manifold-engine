@@ -1,0 +1,25 @@
+id = 116
+slug = "forcefield_amber"
+category = "scifi"
+display_name = "Kinetic Amber Repulsor Forcefield"
+base_color = [
+    0.96,
+    0.64,
+    0.14,
+]
+secondary_color = [
+    0.3,
+    0.18,
+    0.04,
+]
+roughness = 0.1
+metallic = 0.25
+normal_strength = 1.4
+emissive = [
+    2.1,
+    1.18,
+    0.2,
+]
+albedo_map = "textures/forcefield_amber_albedo.png"
+normal_map = "textures/forcefield_amber_normal.png"
+orm_map = "textures/forcefield_amber_orm.png"

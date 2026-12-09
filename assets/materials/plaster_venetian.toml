@@ -1,0 +1,25 @@
+id = 75
+slug = "plaster_venetian"
+category = "architectural"
+display_name = "Burnished Venetian Lime Plaster"
+base_color = [
+    0.85,
+    0.81,
+    0.74,
+]
+secondary_color = [
+    0.72,
+    0.67,
+    0.59,
+]
+roughness = 0.38
+metallic = 0.02
+normal_strength = 0.8
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/plaster_venetian_albedo.png"
+normal_map = "textures/plaster_venetian_normal.png"
+orm_map = "textures/plaster_venetian_orm.png"

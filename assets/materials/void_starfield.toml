@@ -1,0 +1,25 @@
+id = 115
+slug = "void_starfield"
+category = "scifi"
+display_name = "Deep Cosmic Void & Starfield Panel"
+base_color = [
+    0.03,
+    0.04,
+    0.08,
+]
+secondary_color = [
+    0.86,
+    0.92,
+    1.0,
+]
+roughness = 0.12
+metallic = 0.15
+normal_strength = 0.6
+emissive = [
+    0.4,
+    0.55,
+    0.95,
+]
+albedo_map = "textures/void_starfield_albedo.png"
+normal_map = "textures/void_starfield_normal.png"
+orm_map = "textures/void_starfield_orm.png"

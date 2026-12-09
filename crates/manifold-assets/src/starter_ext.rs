@@ -1105,6 +1105,8 @@ pub fn starter_nexus_citadel_blueprint() -> LevelBlueprint {
             open_kind: EdgeKind::Wide,
             closed_kind: EdgeKind::Wall,
         }],
+        force_fields: vec![],
+        constraints: vec![],
         rules: vec![
             EventRuleDef {
                 id: "citadel_intro_rule".into(),
@@ -1439,6 +1441,8 @@ pub fn starter_arctic_observatory_blueprint() -> LevelBlueprint {
         ],
         triggers: vec![],
         doors: vec![],
+        force_fields: vec![],
+        constraints: vec![],
         rules: vec![],
     }
 }

@@ -11,54 +11,56 @@ Every pixel is GPU ray-traced across a unified chart-and-portal world model supp
 | Subsystem | What Ships Out of the Box |
 |---|---|
 | **Geometry** | Unified **Euclidean** (`GeometryMode::Euclidean` + `EuclideanEmbedding`), **Non-Euclidean** (`GeometryMode::NonEuclidean`), and **Hybrid** spaces. |
-| **3D Physics (`manifold-physics`)** | Portal-aware 3D character physics (gravity, jumping, coyote time, jump buffering, prop stepping), dynamic rigid bodies with wall/floor/pillar/prop collisions, player/body pushing, Möbius chirality flips, swept portal-crossing projectiles, raycast hitboxes, radial shockwave explosions & trigger volumes. |
-| **Ray Tracing & Dynamic Lighting** | Cross-vendor single-state-machine WGSL GPU ray tracer: primary rays, soft area-light shadows, directional sun shadows & procedural sky dome, **portal-unfolded colored dynamic point/spot lights**, **4 portal-aware VFX particle archetypes** (`spark`, `fireball`, `smoke`, `portal_ring`), multi-bounce PBR reflections, 1-bounce diffuse GI, custom image PBR texture overrides (`assets/textures/custom/`), and spatial À-Trous denoising. |
+| **3D Physics (`manifold-physics`)** | Advanced portal-aware 3D physics: **128-material surface friction/bounciness/drag** (glacier ice sliding, elastic trampoline pads, water drag, mud/sand damping), **portal-aware 3D Force Fields** (`GravityZone` 0G/low-G, `WaterBuoyancy` Archimedes floating & swimming, `WindTunnel`, `VortexAttractor`, `JumpPad`), **portal-aware 3D Constraints & Joints** (`DistanceRope` with tension breaking, `SpringDamper`, `SliderRail`, `MotorSpinner`), **3D rigid-body crate stacking with sleeping/waking**, CCD high-speed sub-stepping (`1..16`), angular tilt wobble, **gravity-grabber carry PD controller**, deterministic **fracture/shatter debris spawning**, parkour character movement (wall-jumping, mid-air double-jump, crouch power-sliding, coyote time, standing on stacked crates), Möbius chirality flips, swept portal-crossing projectiles, raycast hitboxes, radial shockwave explosions & trigger volumes. |
+| **Ray Tracing & Dynamic Lighting** | Cross-vendor single-state-machine WGSL GPU ray tracer: primary rays, soft area-light shadows, directional sun shadows & procedural sky dome, **portal-unfolded colored dynamic point/spot lights**, **4 portal-aware VFX particle archetypes** (`spark`, `fireball`, `smoke`, `portal_ring`), multi-bounce PBR reflections, 1-bounce diffuse GI, **128-slot custom image PBR texture overrides** (`assets/textures/custom/`), and spatial À-Trous denoising (**110.6 FPS @ 1080p High RT**, **23–27 ms Ultra shader compile**). |
 | **3D Meshes & Animations** | Standard **glTF 2.0 / `.glb`** importer & binary exporter, TRS node animations, `256x256` RGBA8 texture array layers, automatic portal-boundary duplication, and stackless SAH BVH (`GpuBvhNode` 32B, `GpuMeshTri` 64B, `GpuMeshInst` 96B). |
 | **Multi-Vendor RHI** | Pure crates.io `wgpu` + `winit` supporting **NVIDIA** (DX12 / Vulkan), **AMD** (Vulkan / DX12), **Apple Silicon M1/M2/M3/M4+** (Metal), and **Intel / Qualcomm** within standard `32B/sample` MRT limits. |
 | **Upscaling** | **NVIDIA DLSS** Super Resolution & DLAA (native NGX D3D12 `x86_64` & `aarch64` via optional `--features dlss` + `DLSS_SDK`), **Cross-Vendor FSR/TSR** (5-tap Catmull-Rom + YCoCg variance clipping + closest-depth velocity dilation) + **AMD FidelityFX RCAS** sharpening, and **Apple Metal TSR+RCAS**. |
-| **447-File Starter Content Pack** | `assets/` pack materialized via `manifold bake-assets`: **100 `.glb` 3D models** across 7 categories (including **12 articulated animated NPC rigs**), **64 PBR `.toml` materials** with **192 seamless `256x256` Albedo/Normal/ORM `.png` texture maps**, **3 hi-res `.png` atlases** (24 wall decors, 20 floor decals, 14 billboard sprite kinds), **36 `.wav` spatial SFX/ambience/NPC voice clips**, **12 multi-bar stereo `.wav` music tracks** (`assets/music/`), **`audio_center.toml`**, **14 `.toml` sky & atmosphere presets**, **12 reusable declarative NPC templates** (`assets/npcs/*.toml`), **8 playable `.toml` multi-genre level blueprints** (with `[[npcs]]`, branching dialogue trees, quests, `[[lights]]`, `[[triggers]]`, `[[doors]]`, `[[rules]]`, & actor physics), **`level_playlist.toml`**, **`config/controls.toml`**, **`playtests/smoke_test.toml` & `npc_quest_playtest.toml`**, and master `assets.toml` manifest. |
+| **836-File Starter Content Pack** | `assets/` pack materialized via `manifold bake-assets`: **200 `.glb` 3D models** across 9 categories (including **24 articulated animated NPCs & creatures**, **16 vehicles & mechs**, **16 weapons & pickups**), **128 PBR `.toml` materials** with **384 seamless `256x256` Albedo/Normal/ORM `.png` texture maps**, **3 hi-res `.png` atlases** (32 wall decors, 28 floor decals, 18 billboard sprite kinds), **48 `.wav` spatial SFX/ambience/physics foley/NPC voice clips**, **16 multi-bar stereo `.wav` music tracks** (`assets/music/`), **`audio_center.toml`**, **20 `.toml` sky & atmosphere presets**, **20 reusable declarative NPC templates** (`assets/npcs/*.toml`), **10 playable `.toml` multi-genre level blueprints** (with `[[force_fields]]`, `[[constraints]]`, `[[npcs]]`, branching dialogue trees, quests, `[[lights]]`, `[[triggers]]`, `[[doors]]`, `[[rules]]`, & actor physics), **`level_playlist.toml`**, **`config/controls.toml`**, **`playtests/smoke_test.toml`, `npc_quest_playtest.toml` & `physics_proving_playtest.toml`**, and master `assets.toml` manifest. |
 | **Portal-Aware NPCs & Quests (`manifold-gameplay::npc`)** | Declarative `[[npcs]]` with roles (`QuestGiver`, `Merchant`, `Guard`, `Companion`, `Scholar`, `Villager`, `Patrol`, `Hostile`), dispositions (`Friendly`, `Neutral`, `Cautious`, `Hostile`), autonomous portal-aware locomotion (`FollowPlayer` across Möbius flips, `Patrol`, `Wander`, `GuardPost`, `Flee`, `ChaseHostile`), branching `[1..4]` dialogue trees with item-gated choices, live Quest Journal, and floating world-space quest/talk overhead indicators. |
-| **Audio Center (`manifold-audio`)** | Centralized 5-bus submix (`Master`, `Music`, `Ambience`, `Sfx`, `Ui`), dual-deck equal-power soundtrack & ambience crossfading, automatic sidechain music ducking, adaptive AI-chase tension music, and 3D portal-spatialized `.wav`/`.ogg` playback across 48 built-in clips. |
-| **Level Manager (`manifold-gameplay`)** | Centralized `LevelManager` & `ManagedGame` handling 8-world `level_playlist.toml` campaigns, cross-level `PersistentProgress` (including talked NPCs & completed quests), instant `F5`/`F9` checkpoints, `F6`/`F7` level switching, `F8` live `.toml` blueprint hot-reloading, and automatic Audio Center soundtrack transitions. |
-| **Glassmorphic GUI, HUD & Input (`manifold-ui`, `manifold-input`)** | Pure-Rust alpha-composited glassmorphic GUI with mixed-case typography, drop shadows, mouse hover/click & draggable Audio Center sliders, top cardinal compass strip, live portal-aware radar minimap, dynamic reticle + hitmarker, contextual `[E]` interaction pills, procedural NPC avatar portraits in branching dialogue modals, **Quest Journal & NPC Codex (`Tab`)**, 8-world Level Manager browser, Controls & Asset Inspector, remappable `controls.toml`, and `gilrs` gamepad support. |
+| **Audio Center (`manifold-audio`)** | Centralized 5-bus submix (`Master`, `Music`, `Ambience`, `Sfx`, `Ui`), dual-deck equal-power soundtrack & ambience crossfading, automatic sidechain music ducking, adaptive AI-chase tension music, and 3D portal-spatialized `.wav`/`.ogg` playback across **64 built-in clips** (48 SFX/foley + 16 music tracks). |
+| **Level Manager (`manifold-gameplay`)** | Centralized `LevelManager` & `ManagedGame` handling **10-world** `level_playlist.toml` campaigns, cross-level `PersistentProgress` (including talked NPCs & completed quests), instant `F5`/`F9` checkpoints, `F6`/`F7` level switching, `F8` live `.toml` blueprint hot-reloading, and automatic Audio Center soundtrack transitions. |
+| **Glassmorphic GUI, HUD & Input (`manifold-ui`, `manifold-input`)** | Pure-Rust alpha-composited glassmorphic GUI with mixed-case typography, drop shadows, mouse hover/click & draggable Audio Center sliders, top cardinal compass strip, live portal-aware radar minimap, dynamic reticle + hitmarker, contextual `[E]` interaction pills, procedural NPC avatar portraits in branching dialogue modals, **Quest Journal & NPC Codex (`Tab`)**, **10-world Level Manager** browser, Controls & Asset Inspector, remappable `controls.toml`, and `gilrs` gamepad support. |
 | **Gameplay & Rules Engine** | Unreal-inspired `GameSession`, 3D `CharacterController`, `Actor` (`StaticProp`, `AnimatedProp`, `StalkerAi`, automated `DefenseTurret`), lockable doors with incremental light rebaking, explosive chain reactions, declarative `[[rules]]` event graphs, and `PostProfile` (`CleanModern`, `CinematicFilmic`, `RetroCamcorder`, `HighContrastSciFi`). |
 | **Headless LLM Tooling** | `manifold` CLI (`info`, `bake-assets`, `audio`, `levels`, `validate`, `shot`, `playtest`, `map`, `agree`, `bench`, `new`) giving LLMs deterministic eyes, scripted playtest verification, audio/level inspectors, topological linters, G-buffer debug views, and CPU-vs-GPU pixel parity checks without opening a window. |
 
 ---
 
-## Bundled Starter Content Catalog (`assets/` — 447 Files)
+## Bundled Starter Content Catalog (`assets/` — 836 Files)
 
-- **100 3D `.glb` Models (`assets/meshes/*.glb`)**:
-  - *Articulated Animated NPCs (12)*: `npc_scientist`, `npc_guard`, `npc_merchant`, `npc_engineer`, `npc_medic`, `npc_archivist`, `npc_knight`, `npc_android_guide`, `npc_hazmat_scout`, `npc_wanderer`, `npc_cyber_hacker`, `npc_companion_drone`
+- **200 3D `.glb` Models (`assets/meshes/*.glb`)**:
+  - *Articulated Animated NPCs & Creatures (24)*: `npc_scientist`, `npc_guard`, `npc_merchant`, `npc_engineer`, `npc_medic`, `npc_archivist`, `npc_knight`, `npc_android_guide`, `npc_hazmat_scout`, `npc_wanderer`, `npc_cyber_hacker`, `npc_companion_drone`, `npc_pilot`, `npc_blacksmith`, `npc_alchemist`, `npc_chef`, `npc_officer`, `npc_monk`, `npc_diver`, `npc_astronaut`, `npc_rogue`, `npc_bartender`, `creature_golem`, `creature_hound`
+  - *Vehicles, Craft & Mechs (16)*: `mech_walker`, `cargo_truck`, `cyber_car`, `shuttle_craft`, `mine_cart`, `sail_boat`, `forklift_heavy`, `tram_car`, `rover_buggy`, `jet_ski`, `speeder_pod`, `submersible`, `helicopter_rotor`, `train_locomotive`, `cargo_drone_xl`, `monorail_pod`
+  - *Weapons, Gear & Pickups (16)*: `plasma_rifle`, `energy_sword`, `medieval_shield`, `battle_axe`, `longbow_stand`, `rocket_launcher`, `grapple_hook`, `ammo_crate`, `armor_vest`, `shield_cell`, `relic_chalice`, `golden_crown`, `compass_artifact`, `health_vial`, `key_skeleton`, `emp_grenade`
   - *Sci-Fi & Robotics (18)*: `survey_drone`, `defense_turret`, `energy_reactor`, `cryo_pod`, `holo_terminal`, `power_battery`, `medkit_case`, `keycard_badge`, `plasma_conduit`, `teleporter_pad`, `server_tower`, `radar_dish`, `airlock_console`, `vending_machine`, `neon_billboard`, `hover_bike`, `data_core`, `stasis_tube`
-  - *Architectural & Structural (15)*: `column_pillar`, `stone_archway`, `spiral_pedestal`, `security_door`, `wall_sconce`, `street_lamp`, `fountain_basin`, `gothic_pillar`, `iron_railing`, `stone_stair_block`, `park_bench`, `clock_tower_dial`, `gazebo_pavilion`, `stone_statue`, `bridge_span`
-  - *Industrial & Warehouse (15)*: `cargo_crate`, `wooden_pallet`, `oil_drum`, `explosive_barrel`, `traffic_cone`, `forklift_cart`, `pipe_valve_assembly`, `shipping_container`, `generator_unit`, `conveyor_roller`, `welding_tank`, `toolbox_chest`, `warning_beacon`, `crane_hoist`, `fuel_silo`
-  - *Office & Liminal / Interior (14)*: `office_chair`, `wood_desk`, `filing_cabinet`, `vhs_camcorder`, `crt_television`, `wet_floor_sign`, `sofa_couch`, `bookshelf_tall`, `conference_table`, `water_cooler`, `elevator_panel`, `arcade_cabinet`, `grand_piano`, `bed_frame`
+  - *Architectural & Urban (31)*: 15 core classical/civic props + 16 expanded urban & monumental models (`roman_aqueduct_arch`, `pagoda_lantern`, `victorian_lamp`, `fire_hydrant`, `mailbox_post`, `bus_shelter`, `traffic_light`, `phone_booth`, `subway_turnstile`, `ticket_kiosk`, `marble_fountain_grand`, `bell_tower`, `windmill_blade`, `drawbridge_gate`, `obelisk_tall`, `triumphal_arch`)
+  - *Industrial, Mining & Energy (27)*: 15 warehouse/cargo props + 12 heavy energy & machinery rigs (`wind_turbine`, `solar_array`, `oil_pumpjack`, `mining_drill`, `furnace_smelter`, `transformer_coil`, `cooling_tower`, `cable_spool`, `scaffolding_frame`, `pallet_stack`, `pressure_boiler`, `steam_turbine`)
+  - *Office, Tavern, Lab & Medical Interiors (30)*: 14 office/liminal props + 16 tavern, medical & kitchen fixtures (`bar_counter`, `bar_stool`, `dining_table`, `chandelier_crystal`, `fireplace_hearth`, `jukebox_retro`, `pool_table`, `lab_centrifuge`, `microscope_bench`, `surgical_lamp`, `mri_scanner`, `kitchen_stove`, `fridge_unit`, `wardrobe_closet`, `grandfather_clock`, `globe_stand`)
   - *Fantasy, Dungeon & Adventure (14)*: `obelisk_core`, `treasure_chest`, `wall_torch`, `crystal_cluster`, `ancient_altar`, `sword_in_stone`, `iron_chandelier`, `cauldron_brew`, `bookshelf_arcane`, `weapon_rack`, `throne_chair`, `gargoyle_perch`, `portal_mirror`, `anvil_forge`
-  - *Nature & Characters / Pawns (12)*: `pine_tree`, `potted_plant`, `boulder_rock`, `sentinel_construct`, `security_bot`, `mannequin_pawn`, `oak_tree`, `palm_tree`, `crystal_tree`, `mushroom_cluster`, `campfire_pit`, `lily_pad_rock`
-- **64 PBR Materials (`assets/materials/*.toml`) & 192 Seamless `256x256` PBR Maps (`_albedo.png`, `_normal.png`, `_orm.png`)**:
-  - Includes all 32 core materials (`concrete`..`lava_ember`) plus 32 expanded surfaces (`slate_roof`, `travertine`, `basalt_hex`, `mosaic_tile`, `stucco_cream`, `acoustic_foam`, `subway_tile`, `terrazzo`, `bamboo_slats`, `mahogany`, `weathered_timber`, `velvet_crimson`, `tatami_mat`, `leather_tufted`, `corrugated_metal`, `brass_trim`, `chrome_ribbed`, `anodized_titanium`, `cast_iron`, `chainlink_grate`, `hex_energy_grid`, `circuit_board`, `holo_glass`, `neon_magenta`, `rune_stone`, `bio_chitin`, `snow_pack`, `glacier_ice`, `desert_sand`, `mossy_stone`, `water_ripple`, `obsidian_glass`, plus `"sky"`).
-- **3 Engine Atlases (`assets/textures/*.png`)**:
-  - `decor_atlas.png` (`512x768`, 24 wall signs/fixtures), `decal_atlas.png` (`512x640`, 20 floor decals including glowing summon sigils & puddles), `sprite_atlas.png` (14 sprite archetypes including NPC quest stars, talk badges, heal rings & electric arcs).
-- **36 Spatial `.wav` SFX, Ambience & NPC Voice Clips (`assets/audio/*.wav`) + 12 Stereo `.wav` Music Tracks (`assets/music/*.wav`) + `audio_center.toml`**:
-  - *Music Tracks (12)*: includes `track_citadel_hub_plaza`, `track_neon_cyber_market`, `track_frozen_observatory`, and `track_boss_anomaly_overdrive` alongside the original 8 tracks.
-  - *SFX & Ambience (36)*: 8 ambient loops, 6 surface footsteps, NPC voice synths & greetings, quest fanfares, UI glass hover/click/back ticks, hitmarker ping, portal warps, heal/shield & combat FX.
-- **14 Sky & Atmosphere Environment Presets (`assets/environments/*.toml`)** & **12 Reusable NPC Templates (`assets/npcs/*.toml`)**.
-- **8 Multi-Genre Playable Level Blueprints (`assets/levels/*.toml`) + `level_playlist.toml`**:
-  - `euclidean_facility.toml`, `scifi_reactor_station.toml`, `medieval_arcane_sanctum.toml`, `classical_marble_museum.toml`, `industrial_warehouse_yard.toml`, `non_euclidean_backrooms.toml`, **`nexus_citadel_hub.toml`** (6 interactive NPCs, Cyber Bazaar, chirality-reversing Folded Archive & branching quests), and **`arctic_anomaly_observatory.toml`** (glacier landing camp & Borealis dome).
+  - *Nature, Biomes & Pawns (24)*: 12 core trees/pawns + 12 biome & marine flora (`redwood_tree`, `birch_tree`, `willow_tree`, `cactus_saguaro`, `coral_reef`, `giant_fern`, `bamboo_grove`, `ice_spire`, `lava_vent`, `stalagmite_cluster`, `flower_bed`, `bonsai_tree`)
+- **128 PBR Materials (`assets/materials/*.toml`) & 384 Seamless `256x256` PBR Maps (`_albedo.png`, `_normal.png`, `_orm.png`)**:
+  - Includes all 64 core + expanded surfaces (`concrete`..`obsidian_glass`) plus **64 Mega-Pack PBR materials (`64..127`)**: architectural & urban (`limestone_ashlar`, `red_slate`, `herringbone_brick`, `stucco_terracotta`, `concrete_ribbed`, `concrete_wet`, `asphalt_cracked`, `sidewalk_paver`, `ceramic_emerald`, `ceramic_cobalt`, `porcelain_ivory`, `plaster_venetian`), gemstones & carved masonry (`jade_polished`, `malachite_vein`, `lapis_lazuli`, `amethyst_geode`, `onyx_banded`, `alabaster_glow`, `basalt_rough`, `limestone_carved`, `egyptian_sandstone`, `temple_mosaic`), woods & interiors (`cherry_wood`, `birch_plywood`, `ebony_lacquer`, `cork_panel`, `wicker_weave`, `linen_cream`, `silk_royal_blue`, `denim_indigo`, `tartan_plaid`, `carpet_plush_red`, `carpet_cyber_grid`, `rubber_mat`), metals & tech (`galvanized_steel`, `copper_brushed`, `bronze_aged`, `titanium_hex`, `carbon_kevlar`, `steel_riveted`, `hazard_bio_green`, `solar_cell_blue`, `vent_louver`, `pipe_insulated`, `gold_filigree`, `chrome_mirror_hex`), sci-fi & physics pads (`neon_emerald`, `neon_amber`, `neon_violet`, `plasma_conduit`, `quantum_lattice`, `void_starfield`, `forcefield_amber`, `holo_scanline`, `reactor_core_wall`, `trampoline_pad`), and biomes/liquids (`deep_water`, `frozen_pond`, `mud_wet`, `autumn_leaves`, `pine_needles`, `coral_pink`, `volcanic_ash`, `moss_velvet`, plus `"sky"`).
+- **3 Engine Atlases (`assets/textures/*.png`) & 32 Inline Cell Props**:
+  - `decor_atlas.png` (`512x1024`, **32 wall signs/fixtures**), `decal_atlas.png` (`512x896`, **28 floor decals** including jump chevrons, helipads, petal scatter, ice patches & water drains), `sprite_atlas.png` (**18 sprite archetypes** including NPC quest stars, talk badges, gravity rings, water splashes, grapple hooks & debris bursts).
+- **48 Spatial `.wav` SFX, Ambience, Physics Foley & NPC Voice Clips (`assets/audio/*.wav`) + 16 Stereo `.wav` Music Tracks (`assets/music/*.wav`) + `audio_center.toml`**:
+  - *Music Tracks (16)*: includes `track_proving_grounds_pulse`, `track_zen_bamboo_flute`, `track_deep_ocean_abyss`, and `track_desert_oasis_oud` alongside the 12 existing multi-genre tracks.
+  - *SFX & Physics Foley (48)*: 12 new kinetic physics foley clips (`jump_pad_boing`, `water_splash_big`, `water_swim_stroke`, `ice_slide_scrape`, `rope_snap_twang`, `crate_wood_smash`, `glass_shatter_burst`, `gravity_field_hum`, `wall_jump_kick`, `grapple_fire_zip`, `wind_tunnel_rush`, `ambient_zen_waterfall`) + 36 existing SFX, ambience, NPC voices & UI ticks.
+- **20 Sky & Atmosphere Environment Presets (`assets/environments/*.toml`)** & **20 Reusable NPC Templates (`assets/npcs/*.toml`)**.
+- **10 Multi-Genre Playable Level Blueprints (`assets/levels/*.toml`) + `level_playlist.toml`**:
+  - `euclidean_facility.toml`, `scifi_reactor_station.toml`, `medieval_arcane_sanctum.toml`, `classical_marble_museum.toml`, `industrial_warehouse_yard.toml`, `non_euclidean_backrooms.toml`, `nexus_citadel_hub.toml`, `arctic_anomaly_observatory.toml`, **`physics_proving_grounds.toml`** (live Jump Pad, 0.25G Low-G Dome + Wind Updraft, Archimedes Buoyancy Pool, Frozen Pond Ice Möbius Loop, 3D stackable crates, tethered pendulum orb, spring-suspended crate, motor spinner, Mech Walker, Shuttle Craft & 3 NPCs), and **`zen_garden_sanctuary.toml`** (Sakura Zen Courtyard with grand Carrara marble fountain, Jade Tea Pavilion, buoyant Koi Pond Cloister & folded garden arch).
 
 ---
 
 ## Quick Start (Clone & Build)
 
 ```bash
-# 1. Materialize the 447-file Unreal-style Starter Content Pack into ./assets
+# 1. Materialize the 836-file Unreal-style Starter Content Pack into ./assets
 cargo run -p manifold-cli -- bake-assets
 
 # 2. Discover GPUs, backends (DX12 / Vulkan / Metal), and upscaler capabilities
 cargo run -p manifold-cli -- info
 
-# 3. Play Starter Template 1: 8-World Multi-Genre Campaign (with NPCs, Quests & Enhanced GUI)
+# 3. Play Starter Template 1: 10-World Multi-Genre Campaign (Advanced Physics, NPCs, Quests & Enhanced GUI)
 cargo run -p euclidean-starter
 
 # 4. Play Starter Template 2: Non-Euclidean Liminal Backrooms
@@ -71,10 +73,10 @@ cargo run -p manifold-cli -- new my-dream-game --mode euclidean
 ### Controls (In-Window — Remappable via `assets/config/controls.toml` + Full Mouse UI & Gamepad Support)
 - **Move / Strafe**: `W A S D` / Arrow Keys / Left Analog Stick
 - **Look**: Raw Mouse (click window to capture cursor) / Right Analog Stick
-- **Jump / Sprint / Crouch**: `Space` (`A`) / `Shift` (`L3`) / `Ctrl` or `C` (`B`)
-- **Combat & Physics**: Left Click (`RT`) Fire Plasma Bolt | Right Click or `G` (`LT`) Throw Physics Orb / Push Props
+- **Jump / Sprint / Crouch**: `Space` (`A`) Jump / Double-Jump / Wall-Jump / Swim Up | `Shift` (`L3`) Sprint | `Ctrl` or `C` (`B`) Crouch / Power-Slide
+- **Combat & Physics**: Left Click (`RT`) Fire Plasma Bolt | Right Click or `G` (`LT`) Throw Physics Orb / Push & Shatter Props
 - **NPC Dialogue & Interaction**: `E` (`X`) Talk to NPC / Interact / Pickup | `1`–`4` or Mouse Click to pick Dialogue Choices | `F` Flashlight | `Q` Drop Marker | `M` Mute Music
-- **Glassmorphic Menus & Codex**: `Tab` Quest Journal & NPC Codex | `Esc` (`Start`) Pause Menu, 8-World Level Manager, Draggable Audio Center & RT Settings Sliders, Controls & Engine Asset Inspector (full mouse hover/click/drag + keyboard/gamepad navigation)
+- **Glassmorphic Menus & Codex**: `Tab` Quest Journal & NPC Codex | `Esc` (`Start`) Pause Menu, 10-World Level Manager, Draggable Audio Center & RT Settings Sliders, Controls & Engine Asset Inspector (full mouse hover/click/drag + keyboard/gamepad navigation)
 - **Level Manager Hotkeys**: `F5` Save Checkpoint | `F9` Restore Checkpoint | `F6` / `PageDown` Next Level | `F7` / `PageUp` Previous Level | `F8` Hot-Reload Current `.toml` Blueprint
 - **Live Render Toggles**: `F1` Cycle G-Buffer/GI Debug Views | `F2` Cycle Ray-Tracing Quality (`Off`/`Low`/`High`/`Ultra`) | `F3` Cycle Upscaler (`Auto`/`TSR+RCAS`/`Bilinear`) | `F4` Cycle Quality Preset | `F11` Fullscreen
 
@@ -85,28 +87,29 @@ cargo run -p manifold-cli -- new my-dream-game --mode euclidean
 LLMs building on Manifold Engine never need a GUI editor: every level, shader, material, and 3D `.glb` actor can be validated and inspected headlessly:
 
 ```bash
-# Inspect the Audio Center (28 SFX, ambience beds & music tracks) or render an offline stereo WAV preview
+# Inspect the Audio Center (64 clips: 48 SFX/foley/ambience + 16 music tracks) or render an offline stereo WAV preview
 cargo run -p manifold-cli -- audio list
-cargo run -p manifold-cli -- audio preview track_helios_cyber_pulse --secs 3.0 --out out/helios_music.wav
+cargo run -p manifold-cli -- audio preview track_proving_grounds_pulse --secs 3.0 --out out/proving_music.wav
 
-# Inspect the Level Manager campaign playlist and validate every registered level in one sweep
+# Inspect the Level Manager campaign playlist and validate all 10 registered levels in one sweep
 cargo run -p manifold-cli -- levels list
 cargo run -p manifold-cli -- levels validate
 
 # Validate a single level blueprint (JSON report)
-cargo run -p manifold-cli -- validate --blueprint assets/levels/scifi_reactor_station.toml
+cargo run -p manifold-cli -- validate --blueprint assets/levels/physics_proving_grounds.toml
 
 # Render headless GPU ray-traced screenshots including live glassmorphic GUI & NPC dialogue overlays
+cargo run -p manifold-cli -- shot --blueprint assets/levels/physics_proving_grounds.toml --quality ultra --no-hud --out out/proving_grounds.png
+cargo run -p manifold-cli -- shot --blueprint assets/levels/zen_garden_sanctuary.toml --quality ultra --no-hud --out out/zen_garden.png
 cargo run -p manifold-cli -- shot --blueprint assets/levels/nexus_citadel_hub.toml --talk-npc npc_dr_vance --ui-screen dialogue --quality ultra --out out/citadel_dialogue.png
-cargo run -p manifold-cli -- shot --blueprint assets/levels/nexus_citadel_hub.toml --ui-screen codex-npcs --quality ultra --out out/citadel_codex.png
-cargo run -p manifold-cli -- shot --blueprint assets/levels/arctic_anomaly_observatory.toml --quality ultra --no-hud --out out/arctic.png
 
-# Run deterministic scripted playtests (physics, keycards, NPC branching dialogue, quests & portal companions)
+# Run deterministic scripted playtests (advanced physics force fields/constraints, keycards, NPC quests & portal companions)
 cargo run -p manifold-cli -- playtest --script assets/playtests/smoke_test.toml
 cargo run -p manifold-cli -- playtest --script assets/playtests/npc_quest_playtest.toml
+cargo run -p manifold-cli -- playtest --script assets/playtests/physics_proving_playtest.toml
 
 # Run pixel-by-pixel CPU vs GPU ray-tracer agreement test & 1080p performance benchmark
-cargo run -p manifold-cli -- agree --archetype euclidean
+cargo run -p manifold-cli -- agree --blueprint assets/levels/physics_proving_grounds.toml
 cargo run -p manifold-cli -- bench --size 1920x1080 --frames 30
 ```
 
@@ -119,26 +122,26 @@ manifold-engine/
 ├── AGENTS.md                         # Instructions & verification playbook for LLM coding agents
 ├── CLAUDE.md                         # Entry pointer to AGENTS.md
 ├── docs/ARCHITECTURE.md              # Deep technical contracts, math, shaders & DLSS/Metal/FSR notes
-├── assets/                           # 447-file Starter Content Pack (.glb, .toml, .png, .wav)
-│   ├── meshes/                       # 100 multi-genre 3D glTF 2.0 .glb models (12 articulated NPC rigs)
-│   ├── materials/                    # 64 PBR material .toml definitions
-│   ├── textures/                     # 192 PBR maps (_albedo, _normal, _orm) + 3 engine atlases + custom/ overrides
-│   ├── audio/                        # 36 spatial 16-bit PCM .wav SFX, ambience & NPC voices + audio_center.toml
-│   ├── music/                        # 12 multi-bar stereo .wav music tracks
-│   ├── environments/                 # 14 sky, sun, fog & post-process .toml presets
-│   ├── npcs/                         # 12 reusable declarative NPC blueprint templates
-│   ├── levels/                       # 8 multi-genre playable .toml level blueprints + level_playlist.toml
+├── assets/                           # 836-file Starter Content Pack (.glb, .toml, .png, .wav)
+│   ├── meshes/                       # 200 multi-genre 3D glTF 2.0 .glb models (24 articulated NPCs/creatures)
+│   ├── materials/                    # 128 PBR material .toml definitions
+│   ├── textures/                     # 384 PBR maps (_albedo, _normal, _orm) + 3 engine atlases + custom/ overrides
+│   ├── audio/                        # 48 spatial 16-bit PCM .wav SFX, physics foley, ambience & NPC voices + audio_center.toml
+│   ├── music/                        # 16 multi-bar stereo .wav music tracks
+│   ├── environments/                 # 20 sky, sun, fog & post-process .toml presets
+│   ├── npcs/                         # 20 reusable declarative NPC blueprint templates
+│   ├── levels/                       # 10 multi-genre playable .toml level blueprints + level_playlist.toml
 │   ├── config/                       # Remappable keyboard/mouse/gamepad controls.toml
-│   └── playtests/                    # Deterministic scripted LLM smoke & NPC/quest playtests
+│   └── playtests/                    # Deterministic scripted LLM smoke, NPC quest & advanced physics playtests
 ├── crates/
-│   ├── manifold-core/                # Euclidean & Non-Euclidean World, Portals, CPU Tracer, Blueprints & Rules
-│   ├── manifold-physics/             # Portal-aware 3D character physics, rigid bodies, projectiles & triggers
+│   ├── manifold-core/                # Euclidean & Non-Euclidean World, Portals, Force Fields, Constraints, CPU Tracer & Rules
+│   ├── manifold-physics/             # Portal-aware 3D physics: 128-mat surfaces, force fields, constraints, stacking, wall-jump & shatter
 │   ├── manifold-procgen/             # Modular Euclidean & Non-Euclidean procedural set pieces
 │   ├── manifold-light/               # Portal-aware area light & skylight baker + incremental rebake
-│   ├── manifold-assets/              # glTF/GLB loader & exporter, SAH BVH, 32 PBR materials, 40 meshes
+│   ├── manifold-assets/              # glTF/GLB loader & exporter, SAH BVH, 128 PBR materials, 200 meshes & 836-file baker
 │   ├── manifold-upscale/             # NVIDIA DLSS (NGX), Cross-Vendor FSR/TSR + RCAS, Apple Metal TSR
-│   ├── manifold-render/              # Multi-vendor GPU ray tracer, dynamic lights, VFX, denoiser & post
-│   ├── manifold-audio/               # Audio Center 5-bus submix, music decks & 3D portal-spatialized SFX
+│   ├── manifold-render/              # Multi-vendor GPU ray tracer, 128-slot PBR, dynamic lights, VFX, denoiser & post
+│   ├── manifold-audio/               # Audio Center 5-bus submix, 64 clips, music decks & 3D portal-spatialized SFX
 │   ├── manifold-ui/                  # Pure-Rust RGBA8 HUD, Pause Menu, Level Select, Settings & Dialogue UI
 │   ├── manifold-input/               # Remappable semantic InputMap (controls.toml) & live gilrs gamepad poller
 │   ├── manifold-gameplay/            # Physics-wired GameSession, LevelManager, Rules, AI, Doors & VFX

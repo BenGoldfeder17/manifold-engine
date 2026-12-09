@@ -1,0 +1,25 @@
+id = 74
+slug = "porcelain_ivory"
+category = "luxury_stone"
+display_name = "Satin Ivory Museum Porcelain"
+base_color = [
+    0.92,
+    0.9,
+    0.84,
+]
+secondary_color = [
+    0.76,
+    0.73,
+    0.68,
+]
+roughness = 0.15
+metallic = 0.04
+normal_strength = 0.9
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/porcelain_ivory_albedo.png"
+normal_map = "textures/porcelain_ivory_normal.png"
+orm_map = "textures/porcelain_ivory_orm.png"

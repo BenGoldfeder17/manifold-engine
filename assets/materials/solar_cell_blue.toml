@@ -1,0 +1,25 @@
+id = 105
+slug = "solar_cell_blue"
+category = "scifi"
+display_name = "Photovoltaic Monocrystalline Solar Array"
+base_color = [
+    0.08,
+    0.18,
+    0.44,
+]
+secondary_color = [
+    0.72,
+    0.8,
+    0.9,
+]
+roughness = 0.12
+metallic = 0.45
+normal_strength = 1.5
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/solar_cell_blue_albedo.png"
+normal_map = "textures/solar_cell_blue_normal.png"
+orm_map = "textures/solar_cell_blue_orm.png"

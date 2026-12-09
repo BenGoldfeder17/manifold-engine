@@ -1,0 +1,39 @@
+id = "zen_sakura_mist"
+display_name = "Zen Sakura Morning Mist"
+description = "Soft pastel cherry-blossom spring dawn sky with golden-pink horizon light"
+post_profile = "clean_modern"
+fog_color = [
+    0.12,
+    0.09,
+    0.1,
+]
+fog_density = 0.022
+light_color = [
+    1.0,
+    0.95,
+    0.92,
+]
+
+[sky]
+enabled = true
+zenith_color = [
+    0.22,
+    0.36,
+    0.64,
+]
+horizon_color = [
+    0.96,
+    0.78,
+    0.8,
+]
+sun_dir = [
+    0.62,
+    0.44,
+    0.6495,
+]
+sun_color = [
+    1.0,
+    0.92,
+    0.86,
+]
+sun_intensity = 2.65
