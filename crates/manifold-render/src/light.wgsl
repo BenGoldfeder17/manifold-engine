@@ -248,7 +248,7 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
 
   var out: LightOut;
   if (hit_surf == SURF_MISS || hit_surf == SURF_VOID || hit_cell >= u.counts.y) {
-    let bg = select(vec3<f32>(0.0), u.fog_info.rgb, hit_surf == SURF_MISS);
+    let bg = select(vec3<f32>(0.0), srgb_to_lin(u.fog_info.rgb), hit_surf == SURF_MISS);
     out.diff_irrad = vec4<f32>(0.0, 0.0, 0.0, hit_t);
     out.spec_emissive = vec4<f32>(bg, 1.0);
     out.albedo_rough = vec4<f32>(0.0, 0.0, 0.0, 1.0);
@@ -884,7 +884,7 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
       }
       if ((r_t + cur_step.t_exit) > r_tmax || r_steps >= 24u) {
         if (active_job == 5u) {
-          spec_accum = spec_accum + u.fog_info.rgb * refl_throughput;
+          spec_accum = spec_accum + srgb_to_lin(u.fog_info.rgb) * refl_throughput;
         }
         ray_active = false;
         continue;
