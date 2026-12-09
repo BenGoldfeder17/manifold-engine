@@ -315,11 +315,15 @@ fn cell_sample_points(world: &World, c: CellId) -> Vec<[f32; 3]> {
     out
 }
 
+/// Per-cell ambient fill: the maximum over every source (lit or open-sky cell) of its ambient
+/// level faded by graph distance, within `ambient_range` steps along reverse sight edges.
 fn compute_cell_ambients(world: &World, cfg: &BakeConfig) -> Vec<f32> {
     let n = world.len();
     let rev = reverse_sight_graph(world);
-    let mut dist = vec![u32::MAX; n];
     let mut peak = vec![cfg.ambient_base; n];
+    // Per-source BFS scratch: `stamp[c] == src + 1` marks `c` as visited for source `src`.
+    let mut stamp = vec![0u32; n];
+    let mut dist = vec![0u32; n];
     let mut q = VecDeque::new();
 
     for cid in 0..n as CellId {
@@ -336,25 +340,35 @@ fn compute_cell_ambients(world: &World, cfg: &BakeConfig) -> Vec<f32> {
         } else {
             None
         };
-        if let Some(a) = src_amb {
-            dist[cid as usize] = 0;
-            peak[cid as usize] = a;
-            q.push_back(cid);
+        let Some(a) = src_amb else { continue };
+        let mark = cid + 1;
+        stamp[cid as usize] = mark;
+        dist[cid as usize] = 0;
+        peak[cid as usize] = peak[cid as usize].max(a);
+        q.clear();
+        q.push_back(cid);
+        // Fade compounds per step: v(d+1) = base + (v(d) - base) * t(d+1)^2, v(0) = a.
+        let mut level = vec![a];
+        for d in 0..cfg.ambient_range {
+            let t = 1.0 - ((d + 1) as f32 / (cfg.ambient_range + 1) as f32);
+            let prev_v = level[d as usize];
+            level.push(cfg.ambient_base + (prev_v - cfg.ambient_base) * t * t);
         }
-    }
-
-    while let Some(cur) = q.pop_front() {
-        let d = dist[cur as usize];
-        if d >= cfg.ambient_range {
-            continue;
-        }
-        let parent_peak = peak[cur as usize];
-        for &prev in &rev[cur as usize] {
-            if dist[prev as usize] == u32::MAX {
-                dist[prev as usize] = d + 1;
-                let t = 1.0 - ((d + 1) as f32 / (cfg.ambient_range + 1) as f32);
-                peak[prev as usize] = cfg.ambient_base + (parent_peak - cfg.ambient_base) * t * t;
-                q.push_back(prev);
+        while let Some(cur) = q.pop_front() {
+            let d = dist[cur as usize];
+            if d >= cfg.ambient_range {
+                continue;
+            }
+            for &prev in &rev[cur as usize] {
+                if stamp[prev as usize] != mark {
+                    stamp[prev as usize] = mark;
+                    dist[prev as usize] = d + 1;
+                    let v = level[(d + 1) as usize];
+                    if v > peak[prev as usize] {
+                        peak[prev as usize] = v;
+                    }
+                    q.push_back(prev);
+                }
             }
         }
     }
