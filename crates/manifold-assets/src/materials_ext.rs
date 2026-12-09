@@ -229,11 +229,11 @@ pub fn sample_pbr_point_ext(
         | mat::ALABASTER_GLOW => {
             let turb = n8 * 2.8 + n24 * 0.8;
             let freq = if def.id == mat::MALACHITE_VEIN || def.id == mat::ONYX_BANDED {
-                10.0
+                2.0 * std::f32::consts::TAU
             } else {
-                5.0
+                std::f32::consts::TAU
             };
-            let vein = ((u * freq + v * 3.0 + turb).sin() * 0.5 + 0.5).powf(0.65);
+            let vein = ((u * freq + v * std::f32::consts::TAU + turb).sin() * 0.5 + 0.5).powf(0.65);
             col = mix3(def.base_color, def.secondary_color, vein * 0.82);
             rough = (def.roughness + (1.0 - vein) * 0.08).clamp(0.04, 0.95);
             if def.id == mat::LAPIS_LAZULI && n24 > 0.84 {
@@ -263,7 +263,7 @@ pub fn sample_pbr_point_ext(
         // Woods, bamboo, wicker, fabrics, plaid, rubber
         mat::CHERRY_WOOD | mat::BIRCH_PLYWOOD | mat::EBONY_LACQUER => {
             let px = (u * 6.0).fract();
-            let grain = ((v * 24.0 + n8 * 4.5).sin() * 0.5 + 0.5) * 0.30;
+            let grain = ((v * 4.0 * std::f32::consts::TAU + n8 * 4.5).sin() * 0.5 + 0.5) * 0.30;
             col = mix3(def.base_color, def.secondary_color, grain);
             if px < 0.035 {
                 col = def.secondary_color;
@@ -387,6 +387,7 @@ pub fn sample_pbr_point_ext(
             height = 0.50 + star * 0.35;
         }
         mat::TRAMPOLINE_PAD => {
+            let (u, v) = (u.rem_euclid(1.0), v.rem_euclid(1.0));
             let d = (u - 0.5).hypot(v - 0.5);
             let ring = (d > 0.22 && d < 0.30) || (d > 0.38 && d < 0.44);
             let chev = ((u - 0.5).abs() + (v - 0.5).abs()) < 0.18;
