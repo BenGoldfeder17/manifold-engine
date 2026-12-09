@@ -26,6 +26,11 @@ impl UiCanvas {
             return;
         }
         let idx = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
+        // Fast paths: an opaque source or an empty destination is a plain copy.
+        if col[3] == 255 || self.rgba[idx + 3] == 0 {
+            self.rgba[idx..idx + 4].copy_from_slice(&col);
+            return;
+        }
         let sa = col[3] as f32 / 255.0;
         let da = self.rgba[idx + 3] as f32 / 255.0;
         let out_a = sa + da * (1.0 - sa);
@@ -167,6 +172,11 @@ impl UiCanvas {
             let dy = ((py as f32 + 0.5) - cy).abs() - hy;
             for px in x0..x1 {
                 let dx = ((px as f32 + 0.5) - cx).abs() - hx;
+                if dx <= 0.0 && dy <= 0.0 && dx.max(dy) - r <= -0.5 {
+                    // Fully inside: no edge coverage to compute.
+                    self.blend_px(px, py, col);
+                    continue;
+                }
                 let dist = (dx.max(0.0).hypot(dy.max(0.0))) + dx.max(dy).min(0.0) - r;
                 let cov = (0.5 - dist).clamp(0.0, 1.0);
                 if cov > 0.002 {
@@ -200,12 +210,22 @@ impl UiCanvas {
         let x1 = (x + w + pad).min(self.width as i32);
         let y1 = (y + h + pad).min(self.height as i32);
 
+        // Pixels deeper inside than this (in both axes) are never touched by the stroke.
+        let skip = r + thickness + 1.0;
         for py in y0..y1 {
             let dy = ((py as f32 + 0.5) - cy).abs() - hy;
-            for px in x0..x1 {
+            let mut px = x0;
+            while px < x1 {
                 let dx = ((px as f32 + 0.5) - cx).abs() - hx;
+                if dy < -skip && dx < -skip {
+                    // Jump across the untouched interior of this row to the right-hand band.
+                    let right_band = (cx + hx - skip - 0.5).floor() as i32;
+                    px = (right_band).max(px + 1);
+                    continue;
+                }
                 let dist = (dx.max(0.0).hypot(dy.max(0.0))) + dx.max(dy).min(0.0) - r;
                 if dist > 1.0 || dist < -(thickness + 1.0) {
+                    px += 1;
                     continue;
                 }
                 let outer = (0.5 - dist).clamp(0.0, 1.0);
@@ -214,6 +234,7 @@ impl UiCanvas {
                 if cov > 0.002 {
                     self.blend_px_cov(px, py, col, cov);
                 }
+                px += 1;
             }
         }
     }
