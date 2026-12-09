@@ -333,3 +333,28 @@ fn meters_to_pose_uses_z_to_pick_the_storey() {
     let back = emb.pose_to_meters(&high, 0.2).unwrap();
     assert!((back[2] - 1.8 * m).abs() < 1e-3, "{back:?}");
 }
+
+#[test]
+fn euclidean_check_detects_overlapping_storeys() {
+    let clear = spiral_level(1.6);
+    let emb = manifold_core::EuclideanEmbedding::from_world(&clear, clear.meta.spawn.cell);
+    assert!(emb.is_strictly_euclidean, "rooms 1.6 apart stack without overlap");
+    // Upper room floor only 0.6 above the lower one (lower ceiling 1.4): they overlap.
+    let overlapping = spiral_level(0.6);
+    let emb = manifold_core::EuclideanEmbedding::from_world(&overlapping, overlapping.meta.spawn.cell);
+    assert!(!emb.is_strictly_euclidean, "overlapping storeys must not count as Euclidean");
+    assert!(!validate(&overlapping).stats.is_strictly_euclidean);
+}
+
+#[test]
+fn euclidean_check_detects_rotation_mismatch() {
+    use manifold_core::{EdgeKind, WorldBuilder};
+    let mut b = WorldBuilder::new();
+    let a = b.add_cell();
+    let c = b.add_cell();
+    b.link(a, 0, c, 2, EdgeKind::Open);
+    b.link(a, 3, c, 3, EdgeKind::Open);
+    let world = b.finish(Default::default());
+    let emb = manifold_core::EuclideanEmbedding::from_world(&world, a);
+    assert!(!emb.is_strictly_euclidean, "a 180-degree turn about a shared corner is not Euclidean");
+}

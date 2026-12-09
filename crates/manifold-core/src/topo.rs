@@ -470,16 +470,26 @@ impl EuclideanEmbedding {
 
         if (root as usize) < world.len() {
             let unfolded = unfold(world, root, 4096, world.len().max(1), pass_link);
-            let mut grid_lookup = HashSet::new();
             for u in &unfolded {
                 cell_to_root[u.cell as usize] = Some(u.to_root);
                 let center = u.to_root.point([0.5, 0.5]);
                 let gx = center[0].floor() as i32;
                 let gy = center[1].floor() as i32;
                 columns.entry((gx, gy)).or_default().push(u.cell);
-                let gz = (u.to_root.dz + world.cell(u.cell).floor.z).round() as i32;
-                if !grid_lookup.insert((gx, gy, gz)) {
-                    is_strictly_euclidean = false;
+            }
+            // Two cells overlap if they share a column and their floor..ceiling spans intersect.
+            for col in columns.values() {
+                let spans: Vec<(f32, f32)> = col
+                    .iter()
+                    .map(|&c| vertical_span(world, c, cell_to_root[c as usize].unwrap_or(Xf::IDENTITY)))
+                    .collect();
+                for i in 0..spans.len() {
+                    for j in (i + 1)..spans.len() {
+                        let (a, b) = (spans[i], spans[j]);
+                        if a.0 < b.1 - 1.0e-3 && b.0 < a.1 - 1.0e-3 {
+                            is_strictly_euclidean = false;
+                        }
+                    }
                 }
             }
             // Verify every linked edge respects the global Euclidean embedding.
@@ -497,7 +507,11 @@ impl EuclideanEmbedding {
                     let diff_t = (expected.t[0] - xf_b.t[0]).abs()
                         + (expected.t[1] - xf_b.t[1]).abs()
                         + (expected.dz - xf_b.dz).abs();
-                    if diff_t > 1.0e-3 || expected.mirror != xf_b.mirror {
+                    let diff_m = (0..2)
+                        .flat_map(|r| (0..2).map(move |c| (r, c)))
+                        .map(|(r, c)| (expected.m[r][c] - xf_b.m[r][c]).abs())
+                        .sum::<f32>();
+                    if diff_t > 1.0e-3 || diff_m > 1.0e-3 || expected.mirror != xf_b.mirror {
                         is_strictly_euclidean = false;
                     }
                 }
@@ -577,6 +591,18 @@ impl EuclideanEmbedding {
     pub fn cell_transform_to_root(&self, cell: CellId) -> Option<Xf> {
         self.cell_to_root.get(cell as usize).copied().flatten()
     }
+}
+
+/// Global `[lowest floor, highest ceiling]` of a cell embedded with `to_root` (corner samples).
+fn vertical_span(world: &World, cell: CellId, to_root: Xf) -> (f32, f32) {
+    let c = world.cell(cell);
+    let mut lo = f32::INFINITY;
+    let mut hi = f32::NEG_INFINITY;
+    for (x, y) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+        lo = lo.min(c.floor.at(x, y));
+        hi = hi.max(c.ceil.at(x, y));
+    }
+    (lo + to_root.dz, hi.max(lo) + to_root.dz)
 }
 
 /// Find a relative transform mapping coordinates in `from_cell` into `to_cell` within `max_depth`.
