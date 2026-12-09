@@ -8,7 +8,7 @@
 //! - **Unified Euclidean & Non-Euclidean Ray Tracing**: Traces primary rays, soft area-light shadows,
 //!   outdoor directional sun shadows, multi-bounce mirror/glossy reflections, and 1-bounce diffuse GI
 //!   across cell portals AND stackless skip-pointer 3D `.glb` mesh BVHs.
-//! - **Headless & Verification Ready**: Offscreen PNG rendering, 10 diagnostic G-buffer/lighting debug
+//! - **Headless & Verification Ready**: Offscreen PNG rendering, 9 diagnostic G-buffer/lighting debug
 //!   views, CPU unfolded map rendering, and pixel-by-pixel CPU-vs-GPU ray-tracer parity verification.
 
 #![forbid(unsafe_code)]
