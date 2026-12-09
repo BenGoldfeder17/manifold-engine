@@ -43,6 +43,7 @@ use manifold_physics::{
     Projectile, RigidBody, TriggerVolume, step_character_physics_ex,
 };
 use manifold_render::{DynamicLightInput, FlashlightState};
+pub use manifold_ui::{UiAnchor, UiCustomElement};
 use manifold_ui::{
     UiAssetStats, UiInteractPrompt, UiLevelItem, UiMinimapCell, UiMinimapDot, UiMinimapSnapshot,
     UiNpcSummary, UiQuestSummary, UiRenderContext, UiSettingsSnapshot,
@@ -69,6 +70,16 @@ pub struct PlayerInput {
     pub interact: bool,
     pub drop_marker: bool,
     pub zoom_delta: f32,
+    /// True on every frame the fire button or key is down (`fire` is only the press edge).
+    /// The session itself fires on `fire`; a game can do hold-to-fire by setting `fire` from
+    /// this in [`ManifoldGame::before_step`].
+    #[serde(default)]
+    pub fire_held: bool,
+    /// Press edges of the four game-defined ability buttons (`ability_1`..`ability_4` in
+    /// `controls.toml`, unbound by default). The session ignores them; they exist for games to
+    /// read in [`ManifoldGame::before_step`].
+    #[serde(default)]
+    pub abilities: [bool; 4],
 }
 
 /// High-level gameplay events emitted during [`GameSession::step`].
@@ -351,6 +362,12 @@ pub struct GameSession {
     pub status: GameStatus,
     pub post: PostEffectsState,
     pub hud: HudState,
+    /// Game-defined HUD elements (boss bars, score and wave counters, banners) drawn over the
+    /// built-in HUD. The session never changes this list; the game owns it.
+    pub hud_custom: Vec<UiCustomElement>,
+    /// When set, replaces the built-in `CELL .. HP .. AMMO ..` status line, which
+    /// [`GameSession::step`] otherwise rewrites every frame.
+    pub status_line_override: Option<String>,
     pub rng: Rng,
     pub elapsed_secs: f32,
     pub director_flicker_enabled: bool,
@@ -541,6 +558,8 @@ impl GameSession {
             status: GameStatus::Playing,
             post,
             hud,
+            hud_custom: Vec::new(),
+            status_line_override: None,
             rng: Rng::new(seed ^ 0xA5A5_5A5A),
             elapsed_secs: 0.0,
             director_flicker_enabled: post_profile == PostProfile::RetroCamcorder,
@@ -2032,14 +2051,17 @@ impl GameSession {
         self.hud.crouched = self.player.crouched;
         self.hud.mirrored = self.player.pose.mirror;
         self.hud.zoom = self.player.zoom;
-        self.hud.status_line = format!(
-            "CELL {:03}  HP {:3.0}  AMMO {:02}  LIGHT {}{}",
-            self.player.pose.cell,
-            self.player.health,
-            self.player.ammo,
-            if self.player.flashlight_on { "ON" } else { "OFF" },
-            if self.player.pose.mirror { "  [MIRRORED]" } else { "" }
-        );
+        self.hud.status_line = match &self.status_line_override {
+            Some(line) => line.clone(),
+            None => format!(
+                "CELL {:03}  HP {:3.0}  AMMO {:02}  LIGHT {}{}",
+                self.player.pose.cell,
+                self.player.health,
+                self.player.ammo,
+                if self.player.flashlight_on { "ON" } else { "OFF" },
+                if self.player.pose.mirror { "  [MIRRORED]" } else { "" }
+            ),
+        };
 
         let sound_cues: Vec<SoundCue> = raw_sounds
             .iter()
@@ -2446,6 +2468,7 @@ impl GameSession {
                 active_actors: self.actors.iter().filter(|a| a.alive).count(),
                 cells: self.world.len(),
             },
+            custom: self.hud_custom.clone(),
         }
     }
 
@@ -2462,7 +2485,15 @@ pub trait ManifoldGame {
     fn title(&self) -> &str;
     fn session(&self) -> &GameSession;
     fn session_mut(&mut self) -> &mut GameSession;
+    /// Called once per frame before [`GameSession::step`], with the input the app built for this
+    /// frame. A game can read its own buttons here ([`PlayerInput::abilities`],
+    /// [`PlayerInput::fire_held`]), change or cancel what the session will see, and edit the
+    /// session (spawn NPCs, change cells) before it is simulated.
+    fn before_step(&mut self, _input: &mut PlayerInput, _dt: f32) {}
     fn on_tick(&mut self, _events: &[GameEvent], _dt: f32) {}
+    /// Called after [`ManifoldGame::world_generation`] changes: a level was loaded, restored
+    /// from a checkpoint or hot-reloaded, and [`ManifoldGame::session`] is now a new session.
+    fn on_level_loaded(&mut self) {}
     /// Monotonically increasing counter incremented whenever the underlying `World` is replaced or hot-reloaded.
     fn world_generation(&self) -> u64 {
         1

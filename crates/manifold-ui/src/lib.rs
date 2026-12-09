@@ -208,6 +208,66 @@ impl Default for UiSettingsSnapshot {
     }
 }
 
+/// Screen corner, edge or centre that a game-defined HUD element is placed against.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiAnchor {
+    TopLeft,
+    #[default]
+    TopCenter,
+    TopRight,
+    CenterLeft,
+    Center,
+    CenterRight,
+    BottomLeft,
+    BottomCenter,
+    BottomRight,
+}
+
+/// A HUD element that a game adds on top of the built-in HUD.
+///
+/// Games push these into `GameSession::hud_custom` (usually from `ManifoldGame::on_tick`); the
+/// list is drawn every frame until the game changes it. `offset` and `width` are in the UI's
+/// layout units (pixels at a 720-pixel-high window, scaled with the window): `offset` moves the
+/// element from its anchor, `+x` right and `+y` down. Elements are drawn in list order, under
+/// menus and dialogue.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum UiCustomElement {
+    /// One line of text.
+    Label {
+        anchor: UiAnchor,
+        offset: [f32; 2],
+        text: String,
+        color: [u8; 3],
+        /// Text size multiplier (`1.0` = normal HUD text).
+        scale: f32,
+    },
+    /// A labelled progress bar, such as a boss health bar. `fraction` is clamped to `0..=1`.
+    Bar {
+        anchor: UiAnchor,
+        offset: [f32; 2],
+        width: f32,
+        label: String,
+        fraction: f32,
+        color: [u8; 3],
+    },
+    /// A caption with a value beside it, such as a score or a wave number.
+    Counter {
+        anchor: UiAnchor,
+        offset: [f32; 2],
+        label: String,
+        value: String,
+        color: [u8; 3],
+    },
+    /// A large banner across the upper middle of the screen, with an optional second line.
+    Banner {
+        text: String,
+        subtitle: String,
+        color: [u8; 3],
+    },
+}
+
 /// Complete gameplay telemetry rendered by [`UiController::render_rgba`].
 #[derive(Clone, Debug)]
 pub struct UiRenderContext {
@@ -243,6 +303,8 @@ pub struct UiRenderContext {
     pub levels: Vec<UiLevelItem>,
     pub settings: UiSettingsSnapshot,
     pub asset_stats: UiAssetStats,
+    /// Game-defined HUD elements (`GameSession::hud_custom`), drawn over the built-in HUD.
+    pub custom: Vec<UiCustomElement>,
 }
 
 impl Default for UiRenderContext {
@@ -280,6 +342,7 @@ impl Default for UiRenderContext {
             levels: Vec::new(),
             settings: UiSettingsSnapshot::default(),
             asset_stats: UiAssetStats::default(),
+            custom: Vec::new(),
         }
     }
 }

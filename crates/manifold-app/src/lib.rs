@@ -584,6 +584,7 @@ impl<G: ManifoldGame> WindowRunner<G> {
             interact,
             drop_marker,
             zoom_delta: zoom_d * 0.15,
+            ..PlayerInput::default()
         }
     }
 }

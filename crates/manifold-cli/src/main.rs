@@ -1392,6 +1392,7 @@ fn cmd_playtest(args: &[String]) -> Result<(), String> {
                 interact: f == 0 && step.interact,
                 drop_marker: f == 0 && step.drop_marker,
                 zoom_delta: 0.0,
+                ..PlayerInput::default()
             };
             let out = session.step(&input, dt);
             total_frames += 1;
