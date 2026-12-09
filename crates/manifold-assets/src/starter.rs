@@ -1,16 +1,17 @@
-//! Asset Registry & Unreal-Style 200+ File Starter Content Pack Baker.
+//! Asset Registry & Unreal-Style 836-File Starter Content Pack Baker.
 //!
-//! Manages 3D `.glb` meshes (40 built-in models across 6 genres), PBR `.toml` materials (32),
-//! tileable `256x256` `_albedo.png` / `_normal.png` / `_orm.png` texture maps + atlases (99 `.png`s),
-//! 16-bit PCM `.wav`/`.ogg` spatial audio clips (20), sky & atmosphere `.toml` presets (8),
-//! and playable `.toml`/`.ron` level blueprints (6).
+//! Manages 3D `.glb` meshes (200 built-in models across 9 categories), PBR `.toml` materials
+//! (128), tileable `256x256` `_albedo.png` / `_normal.png` / `_orm.png` texture maps (384) plus 3
+//! atlases, 16-bit PCM `.wav` audio (48 SFX + 16 music tracks), sky & atmosphere `.toml` presets
+//! (20), NPC templates (20) and playable `.toml` level blueprints (10).
 //!
-//! Calling [`bake_starter_content`] materializes a complete, self-contained 206-file `assets/`
-//! directory on disk ready for LLMs or human developers to inspect, remix, and extend.
+//! Calling [`bake_starter_content`] materializes the complete, self-contained 836-file `assets/`
+//! directory on disk ready for LLMs or human developers to inspect, remix, and extend; assets
+//! registered by the Asset Forge in an existing directory are kept.
 
 use crate::atlas::{AtlasImage, decal_atlas, decor_atlas, sprite_atlas};
 use crate::bvh::{MeshGpuFrame, append_bvh_to_frame, place_bvh_instance_in_world};
-use crate::gltf_mesh::{MeshAsset, load_gltf_from_path};
+use crate::gltf_mesh::{MeshAsset, load_gltf_path};
 use crate::materials::{MaterialAssetDef, bake_pbr_texture_maps, builtin_material_defs};
 use crate::mesh_catalog::builtin_mesh_catalog;
 use crate::starter_ext::{
@@ -114,6 +115,32 @@ pub struct AssetManifest {
     pub levels: Vec<LevelManifestEntry>,
 }
 
+/// Maximum mesh texture layers the registry hands to the GPU texture array (the default wgpu
+/// device limit `max_texture_array_layers` is 256).
+pub const MAX_MESH_TEXTURE_LAYERS: usize = 256;
+/// Maximum custom PBR override layers (3 per overridden material slot, so at most 85 slots) that
+/// fit the same 256-layer limit.
+pub const MAX_CUSTOM_PBR_LAYERS: usize = 255;
+
+/// Side-car metadata of a custom PBR slot override, stored next to its maps as
+/// `assets/textures/custom/<slot>.toml`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CustomSlotMeta {
+    /// Forge material or imported image the maps came from.
+    #[serde(default)]
+    pub source: String,
+    /// Linear emissive colour of the override, multiplied per texel by the ORM map's alpha.
+    #[serde(default)]
+    pub emissive: [f32; 3],
+    /// Scalar applied to `emissive`.
+    #[serde(default = "default_emissive_strength")]
+    pub emissive_strength: f32,
+}
+
+fn default_emissive_strength() -> f32 {
+    1.0
+}
+
 /// Runtime asset registry holding loaded 3D meshes, `256x256` RGBA8 mesh texture layers,
 /// optional custom image-based PBR wall/floor/ceiling texture overrides, and material metadata.
 #[derive(Clone, Debug)]
@@ -121,12 +148,21 @@ pub struct AssetRegistry {
     pub root_dir: Option<PathBuf>,
     meshes: Vec<MeshAsset>,
     mesh_lookup: HashMap<String, usize>,
+    /// GPU mesh texture array layers (each mesh's own layers start at its `tex_base`).
     pub mesh_textures: Vec<Vec<u8>>,
     pub materials: Vec<MaterialAssetDef>,
     /// Packed `256x256` RGBA8 layers (`3` layers per custom material: albedo, normal, ORM).
     pub custom_pbr_layers: Vec<Vec<u8>>,
     /// Per-material slot (`0..128`): `0xFFFF_FFFF` = procedural WGSL material, else base layer index in `custom_pbr_layers`.
     pub custom_pbr_slots: [u32; 128],
+    /// Per-material slot (`0..128`): `rgb` = linear emissive colour of the custom override
+    /// (already multiplied by its strength; the shader multiplies it by the ORM map's alpha), `a` =
+    /// `1.0` when the slot is overridden (the procedural emission of the slot must then be dropped),
+    /// `0.0` otherwise.
+    pub custom_pbr_emissive: [[f32; 4]; 128],
+    /// Problems found while loading (files skipped, limits reached); each is also printed once.
+    pub warnings: Vec<String>,
+    mesh_textures_revision: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -140,7 +176,7 @@ pub struct MeshPlacement<'a> {
 }
 
 impl AssetRegistry {
-    /// Zero-IO in-memory registry loaded with all 40 built-in Starter Content 3D models & 32 PBR materials.
+    /// Zero-IO in-memory registry loaded with all 200 built-in Starter Content 3D models & 128 PBR materials.
     pub fn builtin_starter() -> Self {
         let builtins = builtin_mesh_catalog();
         let mut mesh_lookup = HashMap::with_capacity(builtins.len());
@@ -155,25 +191,42 @@ impl AssetRegistry {
             materials: builtin_material_defs(),
             custom_pbr_layers: Vec::new(),
             custom_pbr_slots: [u32::MAX; 128],
+            custom_pbr_emissive: [[0.0; 4]; 128],
+            warnings: Vec::new(),
+            mesh_textures_revision: 0,
         }
     }
 
-    /// Load from `assets_dir`, overriding or extending built-in Starter Content with any `.glb` files in `assets/meshes/`.
+    fn warn(&mut self, msg: String) {
+        eprintln!("manifold-assets: warning: {msg}");
+        self.warnings.push(msg);
+    }
+
+    /// Load from `assets_dir`: every `.glb`/`.gltf` in `assets/meshes/` (replacing a built-in
+    /// mesh of the same id), every mesh recipe in `assets/recipes/meshes/` (a recipe may replace a
+    /// built-in mesh only when it says `replace_builtin = true`), and every custom PBR override in
+    /// `assets/textures/custom/`. Files that fail to load, and anything beyond the texture-layer
+    /// limits, are skipped with a warning in [`AssetRegistry::warnings`].
     pub fn load_from_dir(assets_dir: &Path) -> Self {
         let mut reg = Self::builtin_starter();
         reg.root_dir = Some(assets_dir.to_path_buf());
 
-        // Read optional `assets/assets.toml` metadata so custom `.glb` models preserve exact target_height/category/description.
-        let manifest_mesh_meta: HashMap<String, (f32, String, String)> = fs::read_to_string(assets_dir.join("assets.toml"))
-            .ok()
-            .and_then(|raw| toml::from_str::<AssetManifest>(&raw).ok())
-            .map(|m| {
-                m.meshes
-                    .into_iter()
-                    .map(|e| (e.id, (e.target_height, e.category, e.description)))
-                    .collect()
-            })
-            .unwrap_or_default();
+        // Optional `assets/assets.toml` metadata so custom `.glb` models keep their exact target_height/category/description.
+        let manifest_mesh_meta: HashMap<String, (f32, String, String)> =
+            match crate::catalog_io::read_manifest(assets_dir) {
+                Ok(m) => m
+                    .map(|m| {
+                        m.meshes
+                            .into_iter()
+                            .map(|e| (e.id, (e.target_height, e.category, e.description)))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                Err(e) => {
+                    reg.warn(e);
+                    HashMap::new()
+                }
+            };
 
         let meshes_dir = assets_dir.join("meshes");
         if let Ok(entries) = fs::read_dir(&meshes_dir) {
@@ -191,37 +244,27 @@ impl AssetRegistry {
             paths.sort();
 
             for path in paths {
-                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()).map(str::to_string)
+                else {
                     continue;
                 };
-                // Keep procedural animations on animated built-in rigs unless replaced by a custom slug!
-                if let Some(&existing_idx) = reg.mesh_lookup.get(stem)
-                    && reg.meshes[existing_idx].is_animated()
-                {
-                    continue;
-                }
                 let (target_h, cat, desc) = manifest_mesh_meta
-                    .get(stem)
+                    .get(&stem)
                     .cloned()
                     .or_else(|| {
-                        reg.mesh_lookup.get(stem).map(|&i| {
-                            let m = &reg.meshes[i];
-                            (m.target_height, m.category.clone(), m.description.clone())
-                        })
+                        reg.mesh(&stem)
+                            .map(|m| (m.target_height, m.category.clone(), m.description.clone()))
                     })
                     .unwrap_or_else(|| (0.85, "custom".into(), format!("Custom glTF mesh '{stem}'")));
-                if let Ok(mut loaded) =
-                    load_gltf_from_path(stem, &path, target_h, &mut reg.mesh_textures)
-                {
-                    loaded.category = cat;
-                    loaded.description = desc;
-                    if let Some(&idx) = reg.mesh_lookup.get(stem) {
-                        reg.meshes[idx] = loaded;
-                    } else {
-                        let idx = reg.meshes.len();
-                        reg.mesh_lookup.insert(stem.to_string(), idx);
-                        reg.meshes.push(loaded);
+                match load_gltf_path(&stem, &path, target_h) {
+                    Ok(mut loaded) => {
+                        loaded.category = cat;
+                        loaded.description = desc;
+                        if let Err(e) = reg.add_mesh(loaded, true) {
+                            reg.warn(format!("mesh '{}': {e}", path.display()));
+                        }
                     }
+                    Err(e) => reg.warn(format!("skipped mesh '{}': {e}", path.display())),
                 }
             }
         }
@@ -237,18 +280,32 @@ impl AssetRegistry {
                 .collect();
             rpaths.sort();
             for rpath in rpaths {
-                if let Ok(raw) = fs::read_to_string(&rpath)
-                    && let Ok(recipe) = toml::from_str::<crate::forge::MeshRecipe>(&raw)
-                    && let Ok(compiled) = recipe.compile()
-                {
-                    let id = compiled.id.clone();
-                    if let Some(&idx) = reg.mesh_lookup.get(&id) {
-                        reg.meshes[idx] = compiled;
-                    } else {
-                        let idx = reg.meshes.len();
-                        reg.mesh_lookup.insert(id, idx);
-                        reg.meshes.push(compiled);
+                let compiled = fs::read_to_string(&rpath)
+                    .map_err(|e| e.to_string())
+                    .and_then(|raw| {
+                        toml::from_str::<crate::forge::MeshRecipe>(&raw).map_err(|e| e.to_string())
+                    })
+                    .and_then(|recipe| {
+                        let replace = recipe.replace_builtin;
+                        recipe.compile_in(assets_dir).map(|m| (m, replace))
+                    });
+                match compiled {
+                    Ok((mesh, replace_builtin)) => {
+                        if !replace_builtin
+                            && crate::forge::is_builtin_id(crate::forge::BuiltinKind::Mesh, &mesh.id)
+                        {
+                            reg.warn(format!(
+                                "skipped recipe '{}': '{}' is a built-in mesh (set replace_builtin = true to replace it)",
+                                rpath.display(),
+                                mesh.id
+                            ));
+                            continue;
+                        }
+                        if let Err(e) = reg.add_mesh(mesh, true) {
+                            reg.warn(format!("recipe '{}': {e}", rpath.display()));
+                        }
                     }
+                    Err(e) => reg.warn(format!("skipped recipe '{}': {e}", rpath.display())),
                 }
             }
         }
@@ -262,20 +319,59 @@ impl AssetRegistry {
                 if !alb_path.is_file() {
                     continue;
                 }
-                if let Some(albedo_256) = load_png_rgba_256(&alb_path) {
-                    let norm_path = custom_dir.join(format!("{}_normal.png", def.slug));
-                    let orm_path = custom_dir.join(format!("{}_orm.png", def.slug));
-                    let normal_256 = load_png_rgba_256(&norm_path)
-                        .unwrap_or_else(|| flat_normal_256());
-                    let orm_256 = load_png_rgba_256(&orm_path)
-                        .unwrap_or_else(|| default_orm_256(def.roughness, def.metallic));
-                    let base_layer = reg.custom_pbr_layers.len() as u32;
-                    reg.custom_pbr_layers.push(albedo_256);
-                    reg.custom_pbr_layers.push(normal_256);
-                    reg.custom_pbr_layers.push(orm_256);
-                    if (def.id as usize) < 128 {
-                        reg.custom_pbr_slots[def.id as usize] = base_layer;
-                    }
+                if (def.id as usize) >= 128 {
+                    continue;
+                }
+                if reg.custom_pbr_layers.len() + 3 > MAX_CUSTOM_PBR_LAYERS {
+                    reg.warn(format!(
+                        "skipped custom PBR override '{}': at most {} overridden material slots fit the GPU texture array",
+                        def.slug,
+                        MAX_CUSTOM_PBR_LAYERS / 3
+                    ));
+                    continue;
+                }
+                let Some(albedo_256) = load_png_rgba_256(&alb_path) else {
+                    reg.warn(format!("skipped unreadable '{}'", alb_path.display()));
+                    continue;
+                };
+                let norm_path = custom_dir.join(format!("{}_normal.png", def.slug));
+                let orm_path = custom_dir.join(format!("{}_orm.png", def.slug));
+                let normal_256 =
+                    load_png_rgba_256(&norm_path).unwrap_or_else(flat_normal_256);
+                let orm_256 = load_png_rgba_256(&orm_path)
+                    .unwrap_or_else(|| default_orm_256(def.roughness, def.metallic));
+                let meta_path = custom_dir.join(format!("{}.toml", def.slug));
+                let meta = match fs::read_to_string(&meta_path) {
+                    Ok(raw) => match toml::from_str::<CustomSlotMeta>(&raw) {
+                        Ok(m) => Some(m),
+                        Err(e) => {
+                            reg.warn(format!("ignored '{}': {e}", meta_path.display()));
+                            None
+                        }
+                    },
+                    Err(_) => None,
+                };
+                let base_layer = reg.custom_pbr_layers.len() as u32;
+                reg.custom_pbr_layers.push(albedo_256);
+                reg.custom_pbr_layers.push(normal_256);
+                reg.custom_pbr_layers.push(orm_256);
+                reg.custom_pbr_slots[def.id as usize] = base_layer;
+                let (e, s) = meta.map(|m| (m.emissive, m.emissive_strength)).unwrap_or(([0.0; 3], 1.0));
+                reg.custom_pbr_emissive[def.id as usize] = [e[0] * s, e[1] * s, e[2] * s, 1.0];
+            }
+            // Maps whose name matches no material slot are never used: say so.
+            if let Ok(rd) = fs::read_dir(&custom_dir) {
+                let mut names: Vec<String> = rd
+                    .flatten()
+                    .filter_map(|e| e.file_name().to_str().map(str::to_string))
+                    .filter_map(|n| n.strip_suffix("_albedo.png").map(str::to_string))
+                    .filter(|slug| !mat_defs.iter().any(|d| &d.slug == slug))
+                    .collect();
+                names.sort();
+                for slug in names {
+                    reg.warn(format!(
+                        "'textures/custom/{slug}_albedo.png' matches no built-in material slot and is not used"
+                    ));
                 }
             }
         }
@@ -295,15 +391,118 @@ impl AssetRegistry {
         &self.meshes
     }
 
-    /// Build a per-frame [`MeshGpuFrame`] for GPU & CPU ray tracing from active world placements.
+    /// Counter bumped whenever [`AssetRegistry::mesh_textures`] changes, so a renderer can tell
+    /// when to upload the texture array again after a runtime [`AssetRegistry::add_mesh`] or
+    /// [`AssetRegistry::add_texture_layer`].
+    pub fn mesh_textures_revision(&self) -> u64 {
+        self.mesh_textures_revision
+    }
+
+    /// Add (or, with `replace`, replace) a mesh at runtime without going through files. The mesh's
+    /// own [`MeshAsset::textures`] are appended to [`AssetRegistry::mesh_textures`] and its
+    /// `tex_base` set to where they start; a mesh with no textures of its own keeps its `tex_base`
+    /// and its triangle layers must then name existing GPU layers (e.g. from
+    /// [`AssetRegistry::add_texture_layer`]). Returns the mesh index.
+    ///
+    /// Errors: the id exists and `replace` is false; the texture layers would exceed
+    /// [`MAX_MESH_TEXTURE_LAYERS`]; a triangle names a layer that does not exist; more than 65 535
+    /// meshes. Layers of a replaced mesh stay in the array (unused).
+    pub fn add_mesh(&mut self, mut mesh: MeshAsset, replace: bool) -> Result<u16, String> {
+        let existing = self.mesh_lookup.get(&mesh.id).copied();
+        if existing.is_some() && !replace {
+            return Err(format!("a mesh called '{}' already exists", mesh.id));
+        }
+        if existing.is_none() && self.meshes.len() >= u16::MAX as usize {
+            return Err("the registry holds the maximum of 65535 meshes".into());
+        }
+        if mesh.textures.is_empty() {
+            let max_layer = mesh
+                .parts
+                .iter()
+                .flat_map(|p| p.tris.iter())
+                .filter(|t| t.tex_layer != crate::bvh::NO_MESH_TEX)
+                .map(|t| t.tex_layer as u64 + mesh.tex_base as u64)
+                .max();
+            if let Some(l) = max_layer
+                && l >= self.mesh_textures.len() as u64
+            {
+                return Err(format!(
+                    "mesh '{}' uses texture layer {l} but only {} layers exist",
+                    mesh.id,
+                    self.mesh_textures.len()
+                ));
+            }
+        } else {
+            if self.mesh_textures.len() + mesh.textures.len() > MAX_MESH_TEXTURE_LAYERS {
+                return Err(format!(
+                    "mesh '{}' needs {} texture layers but only {} of {MAX_MESH_TEXTURE_LAYERS} are free",
+                    mesh.id,
+                    mesh.textures.len(),
+                    MAX_MESH_TEXTURE_LAYERS - self.mesh_textures.len()
+                ));
+            }
+            if let Some(bad) = mesh.textures.iter().find(|t| t.len() != crate::gltf_mesh::MESH_TEX_BYTES) {
+                return Err(format!("mesh '{}' has a texture layer of {} bytes (expected 256x256 RGBA8)", mesh.id, bad.len()));
+            }
+            mesh.tex_base = self.mesh_textures.len() as u32;
+            self.mesh_textures.extend(mesh.textures.iter().cloned());
+            self.mesh_textures_revision += 1;
+        }
+        let idx = match existing {
+            Some(i) => {
+                self.meshes[i] = mesh;
+                i
+            }
+            None => {
+                let i = self.meshes.len();
+                self.mesh_lookup.insert(mesh.id.clone(), i);
+                self.meshes.push(mesh);
+                i
+            }
+        };
+        Ok(idx as u16)
+    }
+
+    /// Append one `256x256` RGBA8 layer to the GPU mesh texture array and return its layer index.
+    pub fn add_texture_layer(&mut self, rgba: Vec<u8>) -> Result<u32, String> {
+        if rgba.len() != crate::gltf_mesh::MESH_TEX_BYTES {
+            return Err(format!(
+                "texture layers must be 256x256 RGBA8 ({} bytes), got {} bytes",
+                crate::gltf_mesh::MESH_TEX_BYTES,
+                rgba.len()
+            ));
+        }
+        if self.mesh_textures.len() >= MAX_MESH_TEXTURE_LAYERS {
+            return Err(format!("all {MAX_MESH_TEXTURE_LAYERS} mesh texture layers are in use"));
+        }
+        self.mesh_textures.push(rgba);
+        self.mesh_textures_revision += 1;
+        Ok((self.mesh_textures.len() - 1) as u32)
+    }
+
+    /// Build a per-frame [`MeshGpuFrame`] for GPU & CPU ray tracing from active world placements
+    /// (every placement plays animation clip 0).
     pub fn build_gpu_frame(&self, world: &World, placements: &[MeshPlacement<'_>]) -> MeshGpuFrame {
+        self.build_gpu_frame_with_clips(world, placements, &[])
+    }
+
+    /// Like [`AssetRegistry::build_gpu_frame`], with placement `i` playing animation clip
+    /// `clips[i]` (clip 0 when `clips` is shorter; an index the mesh does not have gives its rest
+    /// pose). See [`MeshAsset::clip_index`] to look clips up by name.
+    pub fn build_gpu_frame_with_clips(
+        &self,
+        world: &World,
+        placements: &[MeshPlacement<'_>],
+        clips: &[usize],
+    ) -> MeshGpuFrame {
         let mut frame = MeshGpuFrame::new();
-        for p in placements {
+        for (i, p) in placements.iter().enumerate() {
             let Some(&idx) = self.mesh_lookup.get(p.mesh_id) else {
                 continue;
             };
             let asset = &self.meshes[idx];
-            let bvh = asset.pose_bvh(p.anim_time);
+            let clip = clips.get(i).copied().unwrap_or(0);
+            let bvh = asset.pose_bvh_clip(clip, p.anim_time);
             let (root, count) = append_bvh_to_frame(&mut frame, &bvh);
             place_bvh_instance_in_world(
                 &mut frame,

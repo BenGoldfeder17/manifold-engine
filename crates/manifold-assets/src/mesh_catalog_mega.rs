@@ -10,15 +10,18 @@
 //! - 12 Nature, Biome & Marine Flora (`nature`)
 
 use crate::gltf_mesh::{
-    AnimChannel, AnimationClip, ChannelValues, CoordSpace, MeshAsset, MeshNode, PartBuilder,
+    AnimChannel, AnimationClip, ChannelValues, CoordSpace, Interpolation, MeshAsset, MeshNode,
+    PartBuilder,
 };
 use crate::math::{QUAT_IDENTITY, quat_from_axis_angle};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 fn spin_z_anim(node_idx: usize, duration: f32) -> AnimationClip {
     AnimationClip {
+        name: String::new(),
         duration,
         channels: vec![AnimChannel {
+        interpolation: Interpolation::Linear,
             node_idx,
             times: vec![0.0, duration * 0.25, duration * 0.5, duration * 0.75, duration],
             values: ChannelValues::Rotation(vec![
@@ -34,8 +37,10 @@ fn spin_z_anim(node_idx: usize, duration: f32) -> AnimationClip {
 
 fn head_look_anim(node_idx: usize, duration: f32, angle: f32) -> AnimationClip {
     AnimationClip {
+        name: String::new(),
         duration,
         channels: vec![AnimChannel {
+        interpolation: Interpolation::Linear,
             node_idx,
             times: vec![0.0, duration * 0.3, duration * 0.65, duration],
             values: ChannelValues::Rotation(vec![
@@ -50,8 +55,10 @@ fn head_look_anim(node_idx: usize, duration: f32, angle: f32) -> AnimationClip {
 
 fn bob_z_anim(node_idx: usize, base_z: f32, amp: f32, duration: f32) -> AnimationClip {
     AnimationClip {
+        name: String::new(),
         duration,
         channels: vec![AnimChannel {
+        interpolation: Interpolation::Linear,
             node_idx,
             times: vec![0.0, duration * 0.5, duration],
             values: ChannelValues::Translation(vec![

@@ -1,23 +1,30 @@
 //! # Manifold Assets (`manifold-assets`)
 //!
-//! Unreal-style code-and-data asset pipeline and 440+ file Starter Content Pack for **Manifold Engine**:
-//! - glTF 2.0 / `.glb` 3D mesh & animation importer and binary `.glb` exporter (`gltf_mesh`).
-//! - 100 built-in multi-genre 3D `.glb` models across Sci-Fi, Architectural, Industrial, Office/Liminal,
-//!   Fantasy/Dungeon, Nature, and 12 Articulated Animated NPC Rigs (`mesh_catalog` + `mesh_catalog_ext`).
-//! - Stackless skip-pointer SAH BVH builder, portal-boundary duplicator, and CPU ray-BVH twin (`bvh`).
-//! - 64-Material band-limited procedural PBR WGSL shader library & seamless `256x256` Albedo / Normal / ORM
-//!   multi-channel `.png` texture baker (`materials`).
-//! - Procedural RGBA8 wall decor (`4x6` / 24 tiles), floor decal (`4x5` / 20 tiles), billboard sprite
-//!   (14 kinds) atlases, bitmap font, and HUD renderer (`atlas`).
-//! - `AssetRegistry`, 12 reusable NPC templates, 14 sky presets, 8 multi-genre playable levels, and
-//!   `bake_starter_content` Starter Content Pack generator (`starter` + `starter_ext`).
+//! Unreal-style code-and-data asset pipeline and 836-file Starter Content Pack for **Manifold Engine**:
+//! - glTF 2.0 / `.glb` 3D mesh & animation importer (`gltf_import`: every clip, LINEAR / STEP /
+//!   CUBICSPLINE, hardened against malformed files) and a binary `.glb` exporter that round-trips
+//!   nodes, materials, textures and animation (`gltf_export`), around the mesh model in `gltf_mesh`.
+//! - 200 built-in multi-genre 3D `.glb` models across 9 categories, including 24 articulated
+//!   animated NPCs & creatures (`mesh_catalog` + `mesh_catalog_ext` + `mesh_catalog_mega`).
+//! - Stackless skip-pointer binned-SAH BVH builder, portal-boundary duplicator, and CPU ray-BVH twin (`bvh`).
+//! - 128-material band-limited procedural PBR WGSL shader library & seamless `256x256` Albedo /
+//!   Normal / ORM multi-channel `.png` texture baker (`materials` + `materials_ext`).
+//! - Procedural RGBA8 wall decor (`4x8` / 32 tiles), floor decal (`4x7` / 28 tiles) and billboard
+//!   sprite (18 kinds) atlases, bitmap font, and HUD renderer (`atlas`); each tile count includes
+//!   the empty `NONE` id 0.
+//! - `AssetRegistry` (with runtime `add_mesh` / `add_texture_layer`), 20 reusable NPC templates,
+//!   20 sky presets, 10 multi-genre playable levels, and the `bake_starter_content` Starter Content
+//!   Pack generator (`starter` + `starter_ext` + `starter_mega`).
+//! - The Universal Asset Forge (`forge`) and the shared catalog readers/writers (`catalog_io`).
 
 #![forbid(unsafe_code)]
 
 pub mod atlas;
-pub mod catalog_io;
 pub mod bvh;
+pub mod catalog_io;
 pub mod forge;
+pub mod gltf_export;
+pub mod gltf_import;
 pub mod gltf_mesh;
 pub mod materials;
 pub mod materials_ext;
@@ -39,26 +46,31 @@ pub use bvh::{
     NO_MESH_TEX, append_bvh_to_frame, build_bvh, cpu_ray_mesh_in_cell, place_bvh_instance_in_world,
 };
 pub use forge::{
-    ForgeBuildSummary, ForgedPbrOutput, MaterialRecipe, MeshNodeRecipe, MeshPartRecipe,
-    MeshRecipe, MusicRecipe, NpcCreateParams, SfxRecipe, asset_schema_example,
-    build_material_recipe, build_mesh_recipe, build_music_recipe, build_recipes, build_sfx_recipe,
+    BuiltinKind, ForgeBuildSummary, ForgedPbrOutput, MaterialRecipe, MeshNodeRecipe,
+    MeshPartRecipe, MeshRecipe, MusicRecipe, NpcCreateParams, SfxRecipe, UNBOUND_MATERIAL_ID,
+    asset_schema_example, build_material_recipe, build_mesh_recipe, build_music_recipe,
+    build_recipes, build_sfx_recipe, builtin_ids, check_builtin_collision, choose,
     create_level_asset, create_npc_asset, create_sky_asset, encode_music_recipe_wav,
     encode_sfx_recipe_wav, import_audio_file, import_image_as_pbr, import_mesh_file,
-    load_rgba_256, mesh_recipe_from_template, music_recipe_from_mood, parse_color, sanitize_slug,
+    is_builtin_id, is_windows_reserved_name, load_rgba_256, mesh_recipe_from_template,
+    music_recipe_from_mood, parse_color, resolve_override_slot, sanitize_slug,
     sfx_recipe_from_preset, sobel_normal_from_heights, studio_preview_blueprint,
 };
 pub use gltf_mesh::{
-    CoordSpace, MeshAsset, builtin_cargo_crate, builtin_column_pillar, builtin_mesh_catalog,
-    builtin_obelisk_core, builtin_sentinel_construct, builtin_survey_drone, load_gltf_from_bytes,
-    load_gltf_from_path,
+    AnimChannel, AnimationClip, ChannelValues, CoordSpace, ImportLimits, Interpolation,
+    MESH_TEX_BYTES, MeshAsset, MeshNode, MeshPart, PartBuilder, builtin_cargo_crate,
+    builtin_column_pillar, builtin_mesh_catalog, builtin_obelisk_core, builtin_sentinel_construct,
+    builtin_survey_drone, export_glb, load_gltf_bytes, load_gltf_bytes_with_limits,
+    load_gltf_from_bytes, load_gltf_from_path, load_gltf_path,
 };
 pub use materials::{
     MaterialAssetDef, PbrTextureMaps, bake_material_swatch_rgba, bake_pbr_texture_maps,
     builtin_material_defs, materials_wgsl,
 };
 pub use starter::{
-    AssetManifest, AssetRegistry, BakedAssetSummary, EnvironmentPreset, MeshPlacement,
-    bake_starter_content, builtin_environment_presets, starter_euclidean_blueprint,
+    AssetManifest, AssetRegistry, BakedAssetSummary, CustomSlotMeta, EnvironmentPreset,
+    MAX_CUSTOM_PBR_LAYERS, MAX_MESH_TEXTURE_LAYERS, MeshPlacement, bake_starter_content,
+    builtin_environment_presets, starter_euclidean_blueprint,
     starter_industrial_warehouse_blueprint, starter_level_catalog, starter_marble_museum_blueprint,
     starter_medieval_sanctum_blueprint, starter_non_euclidean_blueprint,
     starter_scifi_reactor_blueprint,
@@ -181,7 +193,7 @@ fn main() {
 
     #[test]
     fn rebake_keeps_forged_registrations() {
-        let tmp = std::env::temp_dir().join("manifold_rebake_merge_test");
+        let tmp = std::env::temp_dir().join(format!("manifold_rebake_merge_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         bake_starter_content(&tmp).expect("first bake");
         let sfx = sfx_recipe_from_preset("rebake_ping", "laser", None, None).unwrap();
@@ -203,7 +215,7 @@ fn main() {
 
     #[test]
     fn asset_forge_creates_builds_and_imports_every_asset_kind() {
-        let tmp = std::env::temp_dir().join("manifold_forge_unit_test");
+        let tmp = std::env::temp_dir().join(format!("manifold_forge_unit_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
 
@@ -236,6 +248,7 @@ fn main() {
             tile_scale: 6.0,
             seed: 42,
             override_slot: Some("concrete".into()),
+            replace_builtin: false,
         };
         let pbr = build_material_recipe(&tmp, &mat_recipe).expect("build material");
         assert!(pbr.albedo_path.is_file() && pbr.normal_path.is_file() && pbr.orm_path.is_file());
@@ -250,6 +263,7 @@ fn main() {
             0.65,
             0.05,
             2.0,
+            false,
         )
         .expect("import image as pbr");
         assert!(imp.normal_path.is_file() && imp.orm_path.is_file());
@@ -278,12 +292,13 @@ fn main() {
                 primary_color: "#1b3a66".into(),
                 accent_color: "cyan".into(),
                 greeting: None,
+                force: false,
             },
         )
         .expect("create npc");
         assert!(npc_path.is_file() && npc_glb.expect("auto glb").is_file());
 
-        let sky_path = create_sky_asset(&tmp, "aurora_dusk", "sunset", None, None, Some(2.1))
+        let sky_path = create_sky_asset(&tmp, "aurora_dusk", "sunset", None, None, Some(2.1), false)
             .expect("create sky");
         assert!(sky_path.is_file());
 

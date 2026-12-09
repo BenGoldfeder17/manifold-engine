@@ -5,7 +5,8 @@ use manifold_assets::{
     build_material_recipe, build_mesh_recipe, build_music_recipe, build_recipes, build_sfx_recipe,
     create_level_asset, create_npc_asset, create_sky_asset, import_audio_file, import_image_as_pbr,
     import_mesh_file, load_rgba_256, mesh_recipe_from_template, music_recipe_from_mood,
-    sanitize_slug, sfx_recipe_from_preset, studio_preview_blueprint,
+    sanitize_slug, sfx_recipe_from_preset, studio_preview_blueprint, BuiltinKind, is_builtin_id,
+    choose,
 };
 use manifold_audio::AudioCenter;
 use manifold_core::view::PostProfile;
@@ -50,34 +51,116 @@ fn print_asset_help() {
         "\
 MANIFOLD ASSET FORGE (`manifold asset` / `manifold make`)
 Make ANY kind of new engine asset in 1 command or via editable TOML recipes!
+Unknown names (template, pattern, preset, mood, theme, mode, role, behavior, --override slot)
+are errors that list the valid names. Names of built-in Starter Content are refused unless
+--force is given (the new asset then replaces the built-in one).
 
 COMMANDS:
   asset new mesh <slug>      [--template prop|npc|vehicle|weapon|tree|crystal|pillar|creature]
-                             [--color #hex|name] [--accent #hex|name] [--height 0.9] [--anim spin_z|bob_z|head_look|none]
+                             [--color #hex|name] [--accent #hex|name] [--height 0.9]
+                             [--anim none|spin_z|spin_x|spin_y|bob_z|head_look|sway_x] [--force]
   asset new material <slug>  [--pattern hex|brick|marble|wood|metal|neon|organic|checker|weave|stone|circuit|water|tiles]
                              [--color #hex|name] [--color2 #hex|name] [--roughness 0.25] [--metallic 0.6]
-                             [--emissive #hex] [--scale 6] [--override <builtin_mat_slug>]
-  asset new sfx <slug>       [--preset laser|explosion|jump|chime|footstep|portal|impact|whoosh|voice|ambient]
-                             [--freq 440] [--duration 0.45]
+                             [--normal-strength 1.8] [--emissive #hex] [--scale 6 (even)] [--seed 42]
+                             [--name \"Display Name\"] [--category custom] [--override <builtin_mat_slug>] [--force]
+  asset new sfx <slug>       [--preset laser|explosion|jump|chime|footstep|portal|impact|whoosh|voice|ambient|custom]
+                             [--freq 440] [--duration 0.45] [--force]
   asset new music <slug>     [--mood synthwave|ambient|zen|dungeon|boss|classical|cyber|ocean]
-                             [--bpm 118] [--duration 6.0]
-  asset new npc <slug>       [--name \"Dr. Nova\"] [--role quest_giver|merchant|guard|companion|scholar|hostile]
-                             [--behavior idle|follow|patrol|wander] [--mesh <slug|auto>] [--color #hex] [--accent #hex]
+                             [--bpm 118] [--duration 6.0] [--force]
+  asset new npc <slug>       [--name \"Dr. Nova\"] [--title ..] [--faction ..] [--greeting ..]
+                             [--role quest_giver|merchant|guard|companion|scholar|villager|patrol|hostile]
+                             [--behavior idle|follow|patrol|wander|guard|flee|chase] [--mesh <slug|auto>]
+                             [--color #hex] [--accent #hex] [--force]
   asset new sky <slug>       [--mood sunset|cyberpunk|arctic|zen|volcanic|space|noir|tropical]
-                             [--zenith #hex] [--horizon #hex] [--sun-intensity 2.0]
+                             [--zenith #hex] [--horizon #hex] [--sun-intensity 2.0] [--force]
   asset new level <slug>     [--mode euclidean|non_euclidean|hybrid]
-                             [--theme scifi|zen|dungeon|physics|marble|arctic|backrooms]
+                             [--theme scifi|zen|dungeon|physics|marble|arctic|backrooms] [--force]
 
   asset import <file>        Import ANY .glb/.gltf, .png/.jpg/.webp (auto-generates Normal + ORM!), or .wav/.ogg
                              [--as <slug>] [--override <mat_slot>] [--height 1.0] [--music]
+                             [--roughness 0.45] [--metallic 0.0] [--normal-strength 2.0] [--force]
   asset build [recipe.toml]  Compile custom .toml recipes in assets/recipes/ into .glb, .png, or .wav binaries
   asset preview <slug>       Render an instant headless Ultra RT studio preview PNG of any mesh or PBR material
                              [--kind auto|mesh|material] [--out out/preview.png] [--size 960x540]
+                             [--quality off|low|high|ultra]
   asset list [kind]          Browse all built-in + custom meshes, materials, audio, NPCs, skies & levels
   asset schema [kind]        Print copy-pasteable TOML recipe syntax (mesh|material|sfx|music|npc|sky|level)
 
+Every command also takes [--dir <assets_dir>] (default: assets).
 TIP: Shorthand `manifold make <kind> <slug> ...` skips `new`!"
     );
+}
+
+/// Options that take a value, and flags that do not, accepted by one command.
+struct Opts<'a> {
+    args: &'a [String],
+}
+
+impl<'a> Opts<'a> {
+    /// Check that every `--option` in `args` is one of `valued` (followed by a value) or `flags`.
+    fn parse(args: &'a [String], valued: &[&str], flags: &[&str]) -> Result<Self, String> {
+        let mut i = 0;
+        while i < args.len() {
+            let a = args[i].as_str();
+            if valued.contains(&a) || a == "--dir" {
+                if i + 1 >= args.len() {
+                    return Err(format!("option {a} needs a value"));
+                }
+                i += 2;
+            } else if flags.contains(&a) {
+                i += 1;
+            } else if a.starts_with("--") {
+                let mut all: Vec<&str> = valued.to_vec();
+                all.push("--dir");
+                all.extend_from_slice(flags);
+                return Err(format!("unknown option '{a}' (valid: {})", all.join(", ")));
+            } else {
+                return Err(format!("unexpected argument '{a}'"));
+            }
+        }
+        Ok(Self { args })
+    }
+
+    fn str(&self, name: &str) -> Option<&'a str> {
+        let mut i = 0;
+        while i + 1 < self.args.len() {
+            if self.args[i] == name {
+                return Some(self.args[i + 1].as_str());
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn f32(&self, name: &str) -> Result<Option<f32>, String> {
+        match self.str(name) {
+            None => Ok(None),
+            Some(s) => s
+                .parse::<f32>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .map(Some)
+                .ok_or_else(|| format!("option {name} expects a number, got '{s}'")),
+        }
+    }
+
+    fn u32(&self, name: &str) -> Result<Option<u32>, String> {
+        match self.str(name) {
+            None => Ok(None),
+            Some(s) => s
+                .parse::<u32>()
+                .map(Some)
+                .map_err(|_| format!("option {name} expects a whole number, got '{s}'")),
+        }
+    }
+
+    fn flag(&self, name: &str) -> bool {
+        self.args.iter().any(|a| a == name)
+    }
+
+    fn dir(&self) -> PathBuf {
+        self.str("--dir").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("assets"))
+    }
 }
 
 fn flag_str<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
@@ -89,14 +172,6 @@ fn flag_str<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
         i += 1;
     }
     None
-}
-
-fn flag_f32(args: &[String], name: &str) -> Option<f32> {
-    flag_str(args, name).and_then(|s| s.parse::<f32>().ok())
-}
-
-fn has_flag(args: &[String], name: &str) -> bool {
-    args.iter().any(|a| a == name)
 }
 
 fn assets_dir_from(args: &[String]) -> PathBuf {
@@ -115,17 +190,19 @@ fn cmd_asset_new(args: &[String]) -> Result<(), String> {
         .filter(|s| !s.starts_with("--"))
         .ok_or_else(|| format!("missing <slug>. usage: manifold asset new {kind} <slug> [options]"))?;
     let rest = &args[2..];
-    let dir = assets_dir_from(rest);
     let slug = sanitize_slug(raw_slug)?;
 
     match kind.to_ascii_lowercase().as_str() {
         "mesh" | "model" | "glb" => {
-            let template = flag_str(rest, "--template").unwrap_or("prop");
-            let color = flag_str(rest, "--color").unwrap_or("#38ccf8");
-            let accent = flag_str(rest, "--accent").unwrap_or("#f59e0b");
-            let height = flag_f32(rest, "--height");
-            let anim = flag_str(rest, "--anim");
-            let recipe = mesh_recipe_from_template(&slug, template, color, accent, height, anim)?;
+            let o = Opts::parse(rest, &["--template", "--color", "--accent", "--height", "--anim"], &["--force"])?;
+            let dir = o.dir();
+            let template = o.str("--template").unwrap_or("prop");
+            let color = o.str("--color").unwrap_or("#38ccf8");
+            let accent = o.str("--accent").unwrap_or("#f59e0b");
+            let height = o.f32("--height")?;
+            let anim = o.str("--anim");
+            let mut recipe = mesh_recipe_from_template(&slug, template, color, accent, height, anim)?;
+            recipe.replace_builtin = o.flag("--force") && is_builtin_id(BuiltinKind::Mesh, &recipe.id);
             let (recipe_path, glb_path, asset) = build_mesh_recipe(&dir, &recipe)?;
             println!(
                 "Created 3D mesh '{}' (template={}, {} tris, animated={}, height={:.2} cells)",
@@ -145,19 +222,28 @@ fn cmd_asset_new(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "material" | "texture" | "pbr" => {
-            let pattern = flag_str(rest, "--pattern").unwrap_or("hex");
-            let base_color = flag_str(rest, "--color").unwrap_or("#142238");
-            let secondary_color = flag_str(rest, "--color2").unwrap_or("#38ccf8");
-            let roughness = flag_f32(rest, "--roughness").unwrap_or(0.28);
-            let metallic = flag_f32(rest, "--metallic").unwrap_or(0.55);
-            let normal_strength = flag_f32(rest, "--normal-strength").unwrap_or(1.8);
-            let tile_scale = flag_f32(rest, "--scale").unwrap_or(6.0);
-            let emissive = flag_str(rest, "--emissive").map(String::from);
-            let override_slot = flag_str(rest, "--override").map(String::from);
-            let category = flag_str(rest, "--category").unwrap_or("custom");
+            let o = Opts::parse(
+                rest,
+                &[
+                    "--pattern", "--color", "--color2", "--roughness", "--metallic", "--normal-strength",
+                    "--scale", "--emissive", "--override", "--category", "--name", "--seed",
+                ],
+                &["--force"],
+            )?;
+            let dir = o.dir();
+            let pattern = o.str("--pattern").unwrap_or("hex");
+            let base_color = o.str("--color").unwrap_or("#142238");
+            let secondary_color = o.str("--color2").unwrap_or("#38ccf8");
+            let roughness = o.f32("--roughness")?.unwrap_or(0.28);
+            let metallic = o.f32("--metallic")?.unwrap_or(0.55);
+            let normal_strength = o.f32("--normal-strength")?.unwrap_or(1.8);
+            let tile_scale = o.f32("--scale")?.unwrap_or(6.0);
+            let emissive = o.str("--emissive").map(String::from);
+            let override_slot = o.str("--override").map(String::from);
+            let category = o.str("--category").unwrap_or("custom");
             let recipe = MaterialRecipe {
                 slug: slug.clone(),
-                display_name: flag_str(rest, "--name").unwrap_or("").into(),
+                display_name: o.str("--name").unwrap_or("").into(),
                 category: category.into(),
                 pattern: pattern.into(),
                 base_color: base_color.into(),
@@ -167,8 +253,9 @@ fn cmd_asset_new(args: &[String]) -> Result<(), String> {
                 normal_strength,
                 emissive,
                 tile_scale,
-                seed: flag_f32(rest, "--seed").map(|v| v as u32).unwrap_or(42),
+                seed: o.u32("--seed")?.unwrap_or(42),
                 override_slot,
+                replace_builtin: o.flag("--force"),
             };
             let out = build_material_recipe(&dir, &recipe)?;
             println!(
@@ -177,8 +264,11 @@ fn cmd_asset_new(args: &[String]) -> Result<(), String> {
             );
             println!("  Recipe   : {}", out.recipe_path.display());
             println!("  Maps     : {}, {}, {}", out.albedo_path.display(), out.normal_path.display(), out.orm_path.display());
-            if let Some(slot) = &out.custom_override_slot {
-                println!("  GPU Slot : installed live override into assets/textures/custom/{slot}_*.png");
+            match &out.custom_override_slot {
+                Some(slot) => println!("  GPU Slot : installed live override into assets/textures/custom/{slot}_*.png"),
+                None => println!(
+                    "  GPU Slot : none (pass --override <builtin_mat_slug> to render it on the GPU in place of a built-in material)"
+                ),
             }
             println!(
                 "  Next     : preview on GPU with `manifold asset preview {} --kind material`",
@@ -187,10 +277,11 @@ fn cmd_asset_new(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "sfx" | "audio" | "sound" => {
-            let preset = flag_str(rest, "--preset").unwrap_or("chime");
-            let freq = flag_f32(rest, "--freq");
-            let dur = flag_f32(rest, "--duration");
-            let recipe = sfx_recipe_from_preset(&slug, preset, freq, dur)?;
+            let o = Opts::parse(rest, &["--preset", "--freq", "--duration"], &["--force"])?;
+            let dir = o.dir();
+            let preset = o.str("--preset").unwrap_or("chime");
+            let mut recipe = sfx_recipe_from_preset(&slug, preset, o.f32("--freq")?, o.f32("--duration")?)?;
+            recipe.replace_builtin = o.flag("--force");
             let (recipe_path, wav_path) = build_sfx_recipe(&dir, &recipe)?;
             println!(
                 "Created audio SFX '{}' (preset={}, {:.2}s, bus={})",
@@ -201,10 +292,11 @@ fn cmd_asset_new(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "music" | "track" | "bgm" => {
-            let mood = flag_str(rest, "--mood").unwrap_or("synthwave");
-            let bpm = flag_f32(rest, "--bpm");
-            let dur = flag_f32(rest, "--duration");
-            let recipe = music_recipe_from_mood(&slug, mood, bpm, dur)?;
+            let o = Opts::parse(rest, &["--mood", "--bpm", "--duration"], &["--force"])?;
+            let dir = o.dir();
+            let mood = o.str("--mood").unwrap_or("synthwave");
+            let mut recipe = music_recipe_from_mood(&slug, mood, o.f32("--bpm")?, o.f32("--duration")?)?;
+            recipe.replace_builtin = o.flag("--force");
             let (recipe_path, wav_path) = build_music_recipe(&dir, &recipe)?;
             println!(
                 "Created stereo music track '{}' (mood={}, {:.0} BPM, {:.1}s, scale={})",
@@ -215,17 +307,24 @@ fn cmd_asset_new(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "npc" | "character" => {
+            let o = Opts::parse(
+                rest,
+                &["--name", "--title", "--faction", "--role", "--behavior", "--mesh", "--color", "--accent", "--greeting"],
+                &["--force"],
+            )?;
+            let dir = o.dir();
             let params = NpcCreateParams {
                 slug: slug.clone(),
-                display_name: flag_str(rest, "--name").map(String::from),
-                title: flag_str(rest, "--title").map(String::from),
-                faction: flag_str(rest, "--faction").map(String::from),
-                role: flag_str(rest, "--role").unwrap_or("quest_giver").into(),
-                behavior: flag_str(rest, "--behavior").unwrap_or("idle").into(),
-                mesh_asset: flag_str(rest, "--mesh").map(String::from),
-                primary_color: flag_str(rest, "--color").unwrap_or("#1e3a5f").into(),
-                accent_color: flag_str(rest, "--accent").unwrap_or("#38ccf8").into(),
-                greeting: flag_str(rest, "--greeting").map(String::from),
+                display_name: o.str("--name").map(String::from),
+                title: o.str("--title").map(String::from),
+                faction: o.str("--faction").map(String::from),
+                role: o.str("--role").unwrap_or("quest_giver").into(),
+                behavior: o.str("--behavior").unwrap_or("idle").into(),
+                mesh_asset: o.str("--mesh").map(String::from),
+                primary_color: o.str("--color").unwrap_or("#1e3a5f").into(),
+                accent_color: o.str("--accent").unwrap_or("#38ccf8").into(),
+                greeting: o.str("--greeting").map(String::from),
+                force: o.flag("--force"),
             };
             let (npc_path, glb) = create_npc_asset(&dir, &params)?;
             println!("Created declarative NPC template '{}' -> {}", slug, npc_path.display());
@@ -239,19 +338,27 @@ fn cmd_asset_new(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "sky" | "environment" | "env" => {
-            let mood = flag_str(rest, "--mood").unwrap_or("sunset");
-            let zenith = flag_str(rest, "--zenith");
-            let horizon = flag_str(rest, "--horizon");
-            let sun_int = flag_f32(rest, "--sun-intensity");
-            let path = create_sky_asset(&dir, &slug, mood, zenith, horizon, sun_int)?;
+            let o = Opts::parse(rest, &["--mood", "--zenith", "--horizon", "--sun-intensity"], &["--force"])?;
+            let dir = o.dir();
+            let mood = o.str("--mood").unwrap_or("sunset");
+            let path = create_sky_asset(
+                &dir,
+                &slug,
+                mood,
+                o.str("--zenith"),
+                o.str("--horizon"),
+                o.f32("--sun-intensity")?,
+                o.flag("--force"),
+            )?;
             println!("Created sky/environment preset '{}' (mood={}) -> {}", slug, mood, path.display());
             Ok(())
         }
         "level" | "world" => {
-            let mode = flag_str(rest, "--mode").unwrap_or("hybrid");
-            let theme = flag_str(rest, "--theme").unwrap_or("scifi");
-            let (path, cells, reachable) =
-                create_level_asset(&dir, &slug, mode, theme, has_flag(rest, "--force"))?;
+            let o = Opts::parse(rest, &["--mode", "--theme"], &["--force"])?;
+            let dir = o.dir();
+            let mode = o.str("--mode").unwrap_or("hybrid");
+            let theme = o.str("--theme").unwrap_or("scifi");
+            let (path, cells, reachable) = create_level_asset(&dir, &slug, mode, theme, o.flag("--force"))?;
             println!(
                 "Created & validated playable level '{}' (mode={}, theme={}, cells={}, reachable={})",
                 slug, mode, theme, cells, reachable
@@ -267,11 +374,13 @@ fn cmd_asset_new(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_asset_build(args: &[String]) -> Result<(), String> {
-    let dir = assets_dir_from(args);
     let single = args
         .first()
         .filter(|s| !s.starts_with("--"))
         .map(PathBuf::from);
+    let rest = if single.is_some() { &args[1..] } else { args };
+    let o = Opts::parse(rest, &[], &[])?;
+    let dir = o.dir();
     let sum = build_recipes(&dir, single.as_deref())?;
     let total = sum.meshes_built.len()
         + sum.materials_built.len()
@@ -308,27 +417,34 @@ fn cmd_asset_import(args: &[String]) -> Result<(), String> {
     if !src.is_file() {
         return Err(format!("file not found: '{}'", src.display()));
     }
-    let rest = &args[1..];
-    let dir = assets_dir_from(rest);
+    let o = Opts::parse(
+        &args[1..],
+        &["--as", "--override", "--height", "--roughness", "--metallic", "--normal-strength"],
+        &["--music", "--force"],
+    )?;
+    let dir = o.dir();
     let default_stem = src
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("custom_asset");
-    let slug = sanitize_slug(flag_str(rest, "--as").unwrap_or(default_stem))?;
+    let slug = sanitize_slug(o.str("--as").unwrap_or(default_stem))?;
     let ext = src
         .extension()
         .and_then(|s| s.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
+    let force = o.flag("--force");
 
     match ext.as_str() {
         "glb" | "gltf" => {
-            let h = flag_f32(rest, "--height").unwrap_or(1.0);
-            let (dest, asset) = import_mesh_file(&src, &dir, &slug, h)?;
+            let h = o.f32("--height")?.unwrap_or(1.0);
+            let (dest, asset) = import_mesh_file(&src, &dir, &slug, h, force)?;
             println!(
-                "Imported 3D model '{}' ({} tris, height={:.2} cells) -> {}",
+                "Imported 3D model '{}' ({} tris, {} clips, {} textures, height={:.2} cells) -> {}",
                 asset.id,
                 asset.rest_bvh.tris.len(),
+                asset.clip_count(),
+                asset.textures.len(),
                 asset.target_height,
                 dest.display()
             );
@@ -336,11 +452,11 @@ fn cmd_asset_import(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tga" => {
-            let override_slot = flag_str(rest, "--override");
-            let rough = flag_f32(rest, "--roughness").unwrap_or(0.45);
-            let metal = flag_f32(rest, "--metallic").unwrap_or(0.0);
-            let nstr = flag_f32(rest, "--normal-strength").unwrap_or(2.0);
-            let out = import_image_as_pbr(&src, &dir, &slug, override_slot, rough, metal, nstr)?;
+            let override_slot = o.str("--override");
+            let rough = o.f32("--roughness")?.unwrap_or(0.45);
+            let metal = o.f32("--metallic")?.unwrap_or(0.0);
+            let nstr = o.f32("--normal-strength")?.unwrap_or(2.0);
+            let out = import_image_as_pbr(&src, &dir, &slug, override_slot, rough, metal, nstr, force)?;
             println!(
                 "Imported image -> seamless 256x256 PBR maps for '{}' (auto-generated Sobel Normal + ORM!)",
                 out.slug
@@ -348,15 +464,16 @@ fn cmd_asset_import(args: &[String]) -> Result<(), String> {
             println!("  Albedo : {}", out.albedo_path.display());
             println!("  Normal : {}", out.normal_path.display());
             println!("  ORM    : {}", out.orm_path.display());
-            if let Some(slot) = &out.custom_override_slot {
-                println!("  GPU Override : assets/textures/custom/{slot}_*.png");
+            match &out.custom_override_slot {
+                Some(slot) => println!("  GPU Override : assets/textures/custom/{slot}_*.png"),
+                None => println!("  GPU Override : none (pass --override <builtin_mat_slug> to use it on the GPU)"),
             }
             println!("  Preview : `manifold asset preview {} --kind material`", out.slug);
             Ok(())
         }
         "wav" | "ogg" => {
-            let is_music = has_flag(rest, "--music") || slug.starts_with("track_");
-            let dest = import_audio_file(&src, &dir, &slug, is_music)?;
+            let is_music = o.flag("--music") || slug.starts_with("track_");
+            let dest = import_audio_file(&src, &dir, &slug, is_music, force)?;
             println!(
                 "Imported {} '{}' -> {} (registered in audio_center.toml)",
                 if is_music { "music track" } else { "audio clip" },
@@ -379,7 +496,8 @@ fn cmd_asset_preview(args: &[String]) -> Result<(), String> {
     let slug = sanitize_slug(raw_slug)?;
     let rest = &args[1..];
     let dir = assets_dir_from(rest);
-    let kind = flag_str(rest, "--kind").unwrap_or("auto");
+    Opts::parse(rest, &["--kind", "--out", "--size", "--quality"], &[])?;
+    let kind = choose("preview kind", flag_str(rest, "--kind").unwrap_or("auto"), &["auto", "mesh", "model", "glb", "material", "pbr", "texture"])?;
     let out_path = flag_str(rest, "--out")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(format!("out/preview_{slug}.png")));
@@ -392,7 +510,7 @@ fn cmd_asset_preview(args: &[String]) -> Result<(), String> {
     } else {
         (960u32, 540u32)
     };
-    let quality = match flag_str(rest, "--quality").unwrap_or("ultra").to_ascii_lowercase().as_str() {
+    let quality = match choose("quality", flag_str(rest, "--quality").unwrap_or("ultra"), &["off", "low", "high", "ultra"])?.as_str() {
         "off" => RayQuality::Off,
         "low" => RayQuality::Low,
         "high" => RayQuality::High,
@@ -432,6 +550,13 @@ fn cmd_asset_preview(args: &[String]) -> Result<(), String> {
             assets.custom_pbr_layers.push(load_rgba_256(&norm_p)?);
             assets.custom_pbr_layers.push(load_rgba_256(&orm_p)?);
             assets.custom_pbr_slots[0] = base_layer;
+            // Show the material's own emission (stored in its .toml; the ORM alpha is the mask).
+            let emissive = fs::read_to_string(dir.join(format!("materials/{slug}.toml")))
+                .ok()
+                .and_then(|raw| toml::from_str::<manifold_assets::MaterialAssetDef>(&raw).ok())
+                .map(|d| d.emissive)
+                .unwrap_or([0.0; 3]);
+            assets.custom_pbr_emissive[0] = [emissive[0], emissive[1], emissive[2], 1.0];
             "concrete".into()
         };
         studio_preview_blueprint(None, Some(&mat_slot))

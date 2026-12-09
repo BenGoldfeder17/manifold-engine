@@ -5,15 +5,18 @@
 //! 1.80m articulated scale-reference `mannequin_pawn`).
 
 use crate::gltf_mesh::{
-    AnimChannel, AnimationClip, ChannelValues, CoordSpace, MeshAsset, MeshNode, PartBuilder,
+    AnimChannel, AnimationClip, ChannelValues, CoordSpace, Interpolation, MeshAsset, MeshNode,
+    PartBuilder,
 };
 use crate::math::{QUAT_IDENTITY, quat_from_axis_angle};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 fn spin_z_anim(node_idx: usize, duration: f32) -> AnimationClip {
     AnimationClip {
+        name: String::new(),
         duration,
         channels: vec![AnimChannel {
+        interpolation: Interpolation::Linear,
             node_idx,
             times: vec![
                 0.0,
@@ -73,9 +76,11 @@ pub fn builtin_survey_drone() -> MeshAsset {
     rotor.add_box([-0.02, -0.24, -0.01], [0.02, 0.24, 0.01], [0.95, 0.58, 0.12, 1.0], 0.35, 0.2);
 
     let anim = AnimationClip {
+        name: String::new(),
         duration: 2.0,
         channels: vec![
             AnimChannel {
+        interpolation: Interpolation::Linear,
                 node_idx: 0,
                 times: vec![0.0, 1.0, 2.0],
                 values: ChannelValues::Translation(vec![
@@ -115,8 +120,10 @@ pub fn builtin_defense_turret() -> MeshAsset {
     head.add_uv_sphere([0.16, 0.0, 0.07], 0.035, 6, 8, [1.0, 0.22, 0.12, 1.0], 0.1, 2.5);
 
     let anim = AnimationClip {
+        name: String::new(),
         duration: 3.6,
         channels: vec![AnimChannel {
+        interpolation: Interpolation::Linear,
             node_idx: 1,
             times: vec![0.0, 0.9, 1.8, 2.7, 3.6],
             values: ChannelValues::Rotation(vec![
@@ -622,8 +629,10 @@ pub fn builtin_wall_torch() -> MeshAsset {
     fl.add_frustum_z([0.0, 0.0], 0.0, 0.16, 0.055, 0.005, 8, [1.0, 0.55, 0.08, 1.0], 0.1, 3.4);
 
     let anim = AnimationClip {
+        name: String::new(),
         duration: 0.8,
         channels: vec![AnimChannel {
+        interpolation: Interpolation::Linear,
             node_idx: 1,
             times: vec![0.0, 0.25, 0.55, 0.8],
             values: ChannelValues::Scale(vec![
@@ -751,8 +760,10 @@ pub fn builtin_sentinel_construct() -> MeshAsset {
     head.add_box([0.07, -0.07, 0.06], [0.12, 0.07, 0.11], [1.0, 0.18, 0.08, 1.0], 0.10, 2.9);
 
     let anim = AnimationClip {
+        name: String::new(),
         duration: 2.4,
         channels: vec![AnimChannel {
+        interpolation: Interpolation::Linear,
             node_idx: 1,
             times: vec![0.0, 0.8, 1.6, 2.4],
             values: ChannelValues::Rotation(vec![

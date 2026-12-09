@@ -201,7 +201,7 @@ mod tests {
 
     #[test]
     fn forge_level_playlist_entries_parse_as_gameplay_manifest() {
-        let tmp = std::env::temp_dir().join("manifold_playlist_forge_test");
+        let tmp = std::env::temp_dir().join(format!("manifold_playlist_forge_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
 
@@ -226,7 +226,7 @@ mod tests {
 
     #[test]
     fn invalid_catalogs_are_errors_not_silent_rewrites() {
-        let tmp = std::env::temp_dir().join("manifold_catalog_invalid_test");
+        let tmp = std::env::temp_dir().join(format!("manifold_catalog_invalid_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(tmp.join("audio")).unwrap();
         fs::create_dir_all(tmp.join("levels")).unwrap();

@@ -25,11 +25,11 @@
 //! 7. **Playable Level Blueprints (`assets/levels/<slug>.toml`)**: Validated Euclidean, Hybrid,
 //!    or Non-Euclidean starter worlds automatically registered in `level_playlist.toml`.
 
+use crate::catalog_io;
 use crate::gltf_mesh::{
     AnimChannel, AnimationClip, ChannelValues, CoordSpace, MeshAsset, MeshNode, PartBuilder,
-    load_gltf_from_path,
+    load_gltf_path,
 };
-use crate::catalog_io;
 use crate::materials::{MaterialAssetDef, builtin_material_defs};
 use crate::math::{QUAT_IDENTITY, normalize3, quat_from_axis_angle};
 use crate::starter::{
@@ -356,9 +356,21 @@ fn title_case(slug: &str) -> String {
 // 1. DECLARATIVE 3D MESH RECIPE (`.toml` -> `.glb`)
 // ============================================================================
 
+/// Accepted node `anim` names in mesh recipes (aliases included).
+pub const MESH_ANIMS: &[&str] = &[
+    "none", "spin", "spin_z", "spin_x", "spin_y", "bob", "bob_z", "look", "head_look", "sway",
+    "sway_x",
+];
+/// Accepted part `shape` names in mesh recipes (aliases included).
+pub const MESH_SHAPES: &[&str] = &[
+    "box", "cube", "cylinder", "cyl", "cone", "frustum", "taper", "sphere", "orb", "torus", "ring",
+    "crystal", "diamond", "octahedron", "pyramid", "capsule", "beam", "pipe",
+];
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MeshNodeRecipe {
     pub name: String,
+    /// Parent node name (`"root"` when omitted). It must be `root` or a node declared earlier.
     #[serde(default)]
     pub parent: Option<String>,
     #[serde(default)]
@@ -366,6 +378,9 @@ pub struct MeshNodeRecipe {
     /// Animation mode: `"none"`, `"spin_z"`, `"spin_x"`, `"spin_y"`, `"bob_z"`, `"head_look"`, `"sway_x"`.
     #[serde(default = "default_anim_none")]
     pub anim: String,
+    /// Seconds per cycle. All animated nodes of a recipe share one clip as long as the longest
+    /// cycle; a shorter cycle is repeated a whole number of times within it (its period becomes
+    /// `longest / round(longest / anim_duration)`), so no node ever stops.
     #[serde(default = "default_anim_duration")]
     pub anim_duration: f32,
     #[serde(default = "default_anim_amp")]
@@ -393,9 +408,6 @@ fn default_part_color() -> String {
 fn default_roughness() -> f32 {
     0.45
 }
-fn default_sides() -> usize {
-    12
-}
 fn default_axis_z() -> String {
     "z".into()
 }
@@ -414,10 +426,11 @@ pub struct MeshPartRecipe {
     #[serde(default = "default_root_node")]
     pub node: String,
     /// Anchor position: bottom-center `[cx, cy, z0]` for box/cylinder/cone/frustum/crystal/pyramid,
-    /// center `[cx, cy, cz]` for sphere/torus, start point for capsule.
+    /// center `[cx, cy, cz]` for sphere/torus, start point for capsule, one corner for a box given
+    /// by `pos` + `pos2`.
     #[serde(default)]
     pub pos: [f32; 3],
-    /// End point for `"capsule"` (or optional alternative to `size` for boxes when paired with `min`/`max`).
+    /// End point for `"capsule"`; for `"box"`, the corner opposite `pos` (the box spans `pos..pos2`).
     #[serde(default)]
     pub pos2: Option<[f32; 3]>,
     /// Explicit AABB minimum for `"box"`.
@@ -436,8 +449,13 @@ pub struct MeshPartRecipe {
     pub radius_top: Option<f32>,
     #[serde(default)]
     pub height: Option<f32>,
-    #[serde(default = "default_sides")]
-    pub sides: usize,
+    /// Segments around the shape (cylinder/cone/frustum/sphere/torus ring 12, crystal 6, capsule 12;
+    /// a pyramid with 4 sides, the default, is rectangular `size[0] x size[1]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sides: Option<usize>,
+    /// Segments around a torus tube (default 8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minor_sides: Option<usize>,
     #[serde(default = "default_axis_z")]
     pub axis: String,
     #[serde(default = "default_part_color")]
@@ -445,7 +463,14 @@ pub struct MeshPartRecipe {
     #[serde(default = "default_roughness")]
     pub roughness: f32,
     #[serde(default)]
+    pub metallic: f32,
+    #[serde(default)]
     pub emissive: f32,
+    /// Optional image (`.png`/`.jpg`) mapped onto this part with the shape's own UVs (see
+    /// [`PartBuilder`]); a relative path is resolved against the assets directory. The image is
+    /// resampled to `256x256` and multiplied by `color`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub texture: Option<String>,
 }
 
 /// Complete declarative 3D model blueprint stored in `assets/recipes/meshes/<slug>.toml`
@@ -459,15 +484,62 @@ pub struct MeshRecipe {
     pub description: String,
     #[serde(default = "default_target_height")]
     pub target_height: f32,
+    /// Must be `true` for a recipe whose id is a built-in mesh (it then replaces that mesh).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replace_builtin: bool,
     #[serde(default)]
     pub nodes: Vec<MeshNodeRecipe>,
     #[serde(default)]
     pub parts: Vec<MeshPartRecipe>,
 }
 
+/// One animation cycle as fractions of the cycle (`0..=1`) and values.
+enum CycleValues {
+    Rotation(Vec<crate::math::Quat>),
+    Translation(Vec<[f32; 3]>),
+}
+
+/// Repeat one cycle `cycles` times over `period * cycles` seconds as a linear channel.
+fn repeat_cycle(node_idx: usize, fracs: &[f32], values: CycleValues, period: f32, cycles: usize) -> AnimChannel {
+    let mut times = Vec::with_capacity(fracs.len() * cycles);
+    let mut idxs = Vec::with_capacity(fracs.len() * cycles);
+    for c in 0..cycles {
+        for (k, f) in fracs.iter().enumerate() {
+            if c > 0 && k == 0 {
+                continue; // the previous cycle's last key is this cycle's first
+            }
+            times.push((c as f32 + f) * period);
+            idxs.push(k);
+        }
+    }
+    let values = match values {
+        CycleValues::Rotation(v) => ChannelValues::Rotation(idxs.iter().map(|&k| v[k]).collect()),
+        CycleValues::Translation(v) => ChannelValues::Translation(idxs.iter().map(|&k| v[k]).collect()),
+    };
+    AnimChannel::linear(node_idx, times, values)
+}
+
+fn resolve_asset_path(base: Option<&Path>, p: &str) -> PathBuf {
+    let path = Path::new(p);
+    match base {
+        Some(b) if path.is_relative() => b.join(path),
+        _ => path.to_path_buf(),
+    }
+}
+
 impl MeshRecipe {
-    /// Compile this declarative TOML recipe into a normalized, SAH-BVH-ready [`MeshAsset`].
+    /// Compile this recipe, resolving relative `texture` paths against the current directory.
     pub fn compile(&self) -> Result<MeshAsset, String> {
+        self.compile_with_base(None)
+    }
+
+    /// Compile this recipe, resolving relative `texture` paths against `assets_dir`.
+    pub fn compile_in(&self, assets_dir: &Path) -> Result<MeshAsset, String> {
+        self.compile_with_base(Some(assets_dir))
+    }
+
+    /// Compile this declarative TOML recipe into a normalized, SAH-BVH-ready [`MeshAsset`].
+    pub fn compile_with_base(&self, base: Option<&Path>) -> Result<MeshAsset, String> {
         let slug = sanitize_slug(&self.id)?;
         if self.parts.is_empty() {
             return Err(format!("mesh recipe '{slug}' must define at least one [[parts]] entry"));
@@ -484,114 +556,108 @@ impl MeshRecipe {
         let mut name_to_idx: HashMap<String, usize> = HashMap::new();
         name_to_idx.insert("root".into(), 0);
 
-        let mut anim_channels: Vec<AnimChannel> = Vec::new();
-        let mut max_dur = 0.0f32;
+        // (node index, fractions, values, requested duration)
+        let mut cycles: Vec<(usize, Vec<f32>, CycleValues, f32)> = Vec::new();
 
         for n in &self.nodes {
             if n.name == "root" {
-                continue;
+                return Err(format!(
+                    "mesh recipe '{slug}': a node may not be called 'root' (the implicit root node); rename it"
+                ));
             }
-            let parent_idx = n
-                .parent
-                .as_deref()
-                .and_then(|p| name_to_idx.get(p).copied())
-                .or(Some(0));
+            if name_to_idx.contains_key(&n.name) {
+                return Err(format!("mesh recipe '{slug}': node '{}' is declared twice", n.name));
+            }
+            let parent_idx = match n.parent.as_deref() {
+                None => 0,
+                Some(p) => *name_to_idx.get(p).ok_or_else(|| {
+                    format!(
+                        "mesh recipe '{slug}': node '{}' has parent '{p}', which is not 'root' or a node declared above it",
+                        n.name
+                    )
+                })?,
+            };
             let idx = nodes.len();
             nodes.push(MeshNode::from_trs(
                 &n.name,
-                parent_idx,
+                Some(parent_idx),
                 n.position,
                 QUAT_IDENTITY,
                 [1.0; 3],
             ));
             name_to_idx.insert(n.name.clone(), idx);
 
+            let anim = choose(&format!("animation on node '{}'", n.name), &n.anim, MESH_ANIMS)?;
             let dur = n.anim_duration.max(0.25);
             let amp = n.anim_amplitude;
-            let ch = match n.anim.to_ascii_lowercase().as_str() {
-                "" | "none" => None,
-                "spin" | "spin_z" => Some(AnimChannel {
-                    node_idx: idx,
-                    times: vec![0.0, dur * 0.25, dur * 0.5, dur * 0.75, dur],
-                    values: ChannelValues::Rotation(vec![
-                        quat_from_axis_angle([0.0, 0.0, 1.0], 0.0),
-                        quat_from_axis_angle([0.0, 0.0, 1.0], FRAC_PI_2),
-                        quat_from_axis_angle([0.0, 0.0, 1.0], PI),
-                        quat_from_axis_angle([0.0, 0.0, 1.0], 3.0 * FRAC_PI_2),
-                        quat_from_axis_angle([0.0, 0.0, 1.0], TAU),
+            let spin = |axis: [f32; 3]| {
+                (
+                    vec![0.0, 0.25, 0.5, 0.75, 1.0],
+                    CycleValues::Rotation(vec![
+                        quat_from_axis_angle(axis, 0.0),
+                        quat_from_axis_angle(axis, FRAC_PI_2),
+                        quat_from_axis_angle(axis, PI),
+                        quat_from_axis_angle(axis, 3.0 * FRAC_PI_2),
+                        quat_from_axis_angle(axis, TAU),
                     ]),
-                }),
-                "spin_x" => Some(AnimChannel {
-                    node_idx: idx,
-                    times: vec![0.0, dur * 0.25, dur * 0.5, dur * 0.75, dur],
-                    values: ChannelValues::Rotation(vec![
-                        quat_from_axis_angle([1.0, 0.0, 0.0], 0.0),
-                        quat_from_axis_angle([1.0, 0.0, 0.0], FRAC_PI_2),
-                        quat_from_axis_angle([1.0, 0.0, 0.0], PI),
-                        quat_from_axis_angle([1.0, 0.0, 0.0], 3.0 * FRAC_PI_2),
-                        quat_from_axis_angle([1.0, 0.0, 0.0], TAU),
-                    ]),
-                }),
-                "spin_y" => Some(AnimChannel {
-                    node_idx: idx,
-                    times: vec![0.0, dur * 0.25, dur * 0.5, dur * 0.75, dur],
-                    values: ChannelValues::Rotation(vec![
-                        quat_from_axis_angle([0.0, 1.0, 0.0], 0.0),
-                        quat_from_axis_angle([0.0, 1.0, 0.0], FRAC_PI_2),
-                        quat_from_axis_angle([0.0, 1.0, 0.0], PI),
-                        quat_from_axis_angle([0.0, 1.0, 0.0], 3.0 * FRAC_PI_2),
-                        quat_from_axis_angle([0.0, 1.0, 0.0], TAU),
-                    ]),
-                }),
-                "bob" | "bob_z" => Some(AnimChannel {
-                    node_idx: idx,
-                    times: vec![0.0, dur * 0.5, dur],
-                    values: ChannelValues::Translation(vec![
+                )
+            };
+            let cyc = match anim.as_str() {
+                "none" => None,
+                "spin" | "spin_z" => Some(spin([0.0, 0.0, 1.0])),
+                "spin_x" => Some(spin([1.0, 0.0, 0.0])),
+                "spin_y" => Some(spin([0.0, 1.0, 0.0])),
+                "bob" | "bob_z" => Some((
+                    vec![0.0, 0.5, 1.0],
+                    CycleValues::Translation(vec![
                         n.position,
                         [n.position[0], n.position[1], n.position[2] + amp],
                         n.position,
                     ]),
-                }),
+                )),
                 "look" | "head_look" => {
                     let ang = if amp > 0.01 { amp } else { 0.34 };
-                    Some(AnimChannel {
-                        node_idx: idx,
-                        times: vec![0.0, dur * 0.3, dur * 0.65, dur],
-                        values: ChannelValues::Rotation(vec![
+                    Some((
+                        vec![0.0, 0.3, 0.65, 1.0],
+                        CycleValues::Rotation(vec![
                             quat_from_axis_angle([0.0, 0.0, 1.0], 0.0),
                             quat_from_axis_angle([0.0, 0.0, 1.0], ang),
                             quat_from_axis_angle([0.0, 0.0, 1.0], -ang),
                             quat_from_axis_angle([0.0, 0.0, 1.0], 0.0),
                         ]),
-                    })
+                    ))
                 }
-                "sway" | "sway_x" => {
+                _ => {
+                    // "sway" | "sway_x"
                     let ang = if amp > 0.01 { amp } else { 0.22 };
-                    Some(AnimChannel {
-                        node_idx: idx,
-                        times: vec![0.0, dur * 0.25, dur * 0.75, dur],
-                        values: ChannelValues::Rotation(vec![
+                    Some((
+                        vec![0.0, 0.25, 0.75, 1.0],
+                        CycleValues::Rotation(vec![
                             quat_from_axis_angle([1.0, 0.0, 0.0], 0.0),
                             quat_from_axis_angle([1.0, 0.0, 0.0], ang),
                             quat_from_axis_angle([1.0, 0.0, 0.0], -ang),
                             quat_from_axis_angle([1.0, 0.0, 0.0], 0.0),
                         ]),
-                    })
-                }
-                other => {
-                    return Err(format!(
-                        "unknown animation '{other}' on node '{}' (use none, spin_z, spin_x, spin_y, bob_z, head_look, sway_x)",
-                        n.name
-                    ));
+                    ))
                 }
             };
-            if let Some(channel) = ch {
-                max_dur = max_dur.max(dur);
-                anim_channels.push(channel);
+            if let Some((fracs, vals)) = cyc {
+                cycles.push((idx, fracs, vals, dur));
             }
         }
 
+        let clip_len = cycles.iter().map(|c| c.3).fold(0.0f32, f32::max);
+        let anim_channels: Vec<AnimChannel> = cycles
+            .into_iter()
+            .map(|(idx, fracs, vals, dur)| {
+                let n = ((clip_len / dur).round() as usize).max(1);
+                repeat_cycle(idx, &fracs, vals, clip_len / n as f32, n)
+            })
+            .collect();
+
         let mut builders: Vec<PartBuilder> = (0..nodes.len()).map(PartBuilder::new).collect();
+        let mut textures: Vec<Vec<u8>> = Vec::new();
+        let mut texture_paths: Vec<PathBuf> = Vec::new();
 
         for (pi, part) in self.parts.iter().enumerate() {
             let node_idx = *name_to_idx.get(&part.node).ok_or_else(|| {
@@ -608,12 +674,42 @@ impl MeshRecipe {
             let color = parse_color(&part.color)?;
             let rough = part.roughness.clamp(0.02, 1.0);
             let emit = part.emissive.max(0.0);
+            let layer = match part.texture.as_deref().filter(|t| !t.trim().is_empty()) {
+                None => crate::bvh::NO_MESH_TEX,
+                Some(t) => {
+                    let path = resolve_asset_path(base, t);
+                    match texture_paths.iter().position(|p| *p == path) {
+                        Some(i) => i as u32,
+                        None => {
+                            if textures.len() >= crate::starter::MAX_MESH_TEXTURE_LAYERS {
+                                return Err(format!("mesh recipe '{slug}' uses too many textures"));
+                            }
+                            textures.push(load_rgba_256(&path).map_err(|e| {
+                                format!("part #{pi} texture '{t}': {e}")
+                            })?);
+                            texture_paths.push(path);
+                            (textures.len() - 1) as u32
+                        }
+                    }
+                }
+            };
             let pb = &mut builders[node_idx];
+            pb.set_texture(layer);
+            pb.set_metallic(part.metallic);
+            let sides = |default: usize| part.sides.unwrap_or(default).clamp(3, 256);
 
-            match part.shape.to_ascii_lowercase().as_str() {
+            let shape = choose(&format!("part shape on part #{pi}"), &part.shape, MESH_SHAPES)?;
+            let axis = choose(&format!("axis on part #{pi}"), &part.axis, &["x", "y", "z"])?;
+            match shape.as_str() {
                 "box" | "cube" => {
                     let (lo, hi) = if let (Some(mn), Some(mx)) = (part.min, part.max) {
                         (mn, mx)
+                    } else if let Some(p2) = part.pos2 {
+                        let p = part.pos;
+                        (
+                            [p[0].min(p2[0]), p[1].min(p2[1]), p[2].min(p2[2])],
+                            [p[0].max(p2[0]), p[1].max(p2[1]), p[2].max(p2[2])],
+                        )
                     } else {
                         let wx = if part.size[0] > 0.0 { part.size[0] } else { 0.3 };
                         let wy = if part.size[1] > 0.0 { part.size[1] } else { wx };
@@ -638,19 +734,19 @@ impl MeshRecipe {
                     let h = part
                         .height
                         .unwrap_or_else(|| if part.size[2] > 0.0 { part.size[2] } else { 0.5 });
-                    if part.axis.eq_ignore_ascii_case("x") {
+                    if axis == "x" {
                         pb.add_cylinder_x(
                             part.pos[0] - h * 0.5,
                             part.pos[0] + h * 0.5,
                             part.pos[1],
                             part.pos[2],
                             r,
-                            part.sides,
+                            sides(12),
                             color,
                             rough,
                             emit,
                         );
-                    } else if part.axis.eq_ignore_ascii_case("y") {
+                    } else if axis == "y" {
                         add_cylinder_y(
                             pb,
                             part.pos[0],
@@ -658,7 +754,7 @@ impl MeshRecipe {
                             part.pos[1] + h * 0.5,
                             part.pos[2],
                             r,
-                            part.sides,
+                            sides(12),
                             color,
                             rough,
                             emit,
@@ -670,7 +766,7 @@ impl MeshRecipe {
                             part.pos[2] + h,
                             r,
                             r,
-                            part.sides,
+                            sides(12),
                             color,
                             rough,
                             emit,
@@ -690,7 +786,7 @@ impl MeshRecipe {
                         part.pos[2] + h,
                         r0,
                         0.0,
-                        part.sides,
+                        sides(12),
                         color,
                         rough,
                         emit,
@@ -712,7 +808,7 @@ impl MeshRecipe {
                         part.pos[2] + h,
                         r0,
                         r1,
-                        part.sides,
+                        sides(12),
                         color,
                         rough,
                         emit,
@@ -722,7 +818,7 @@ impl MeshRecipe {
                     let r = part
                         .radius
                         .unwrap_or_else(|| if part.size[0] > 0.0 { part.size[0] } else { 0.20 });
-                    let segs = part.sides.max(8);
+                    let segs = sides(12).max(8);
                     pb.add_uv_sphere(part.pos, r, (segs / 2).max(6), segs, color, rough, emit);
                 }
                 "torus" | "ring" => {
@@ -736,8 +832,8 @@ impl MeshRecipe {
                         part.pos,
                         major,
                         minor,
-                        part.sides.max(12),
-                        8,
+                        sides(12).max(6),
+                        part.minor_sides.unwrap_or(8).clamp(3, 256),
                         color,
                         rough,
                         emit,
@@ -751,7 +847,7 @@ impl MeshRecipe {
                         .height
                         .unwrap_or_else(|| if part.size[2] > 0.0 { part.size[2] } else { 0.42 });
                     let mid = part.pos[2] + h * 0.5;
-                    let facets = part.sides.clamp(4, 10);
+                    let facets = sides(6).clamp(3, 64);
                     pb.add_frustum_z(
                         [part.pos[0], part.pos[1]],
                         part.pos[2],
@@ -776,25 +872,28 @@ impl MeshRecipe {
                     );
                 }
                 "pyramid" => {
-                    let r = part
-                        .radius
-                        .unwrap_or_else(|| if part.size[0] > 0.0 { part.size[0] * 0.707 } else { 0.28 });
                     let h = part
                         .height
                         .unwrap_or_else(|| if part.size[2] > 0.0 { part.size[2] } else { 0.45 });
-                    pb.add_frustum_z(
-                        [part.pos[0], part.pos[1]],
-                        part.pos[2],
-                        part.pos[2] + h,
-                        r,
-                        0.0,
-                        4,
-                        color,
-                        rough,
-                        emit,
-                    );
+                    let n = sides(4);
+                    if n == 4 {
+                        // Rectangular base `size[0] x size[1]` (or a square of diagonal 2 * radius).
+                        let wx = if part.size[0] > 0.0 {
+                            part.size[0]
+                        } else {
+                            part.radius.map(|r| r * std::f32::consts::SQRT_2).unwrap_or(0.40)
+                        };
+                        let wy = if part.size[1] > 0.0 { part.size[1] } else { wx };
+                        add_rect_pyramid(pb, part.pos, wx, wy, h, color, rough, emit);
+                    } else {
+                        let r = part
+                            .radius
+                            .unwrap_or_else(|| if part.size[0] > 0.0 { part.size[0] * 0.5 } else { 0.28 });
+                        pb.add_frustum_z([part.pos[0], part.pos[1]], part.pos[2], part.pos[2] + h, r, 0.0, n, color, rough, emit);
+                    }
                 }
-                "capsule" | "beam" | "pipe" => {
+                _ => {
+                    // "capsule" | "beam" | "pipe"
                     let r = part
                         .radius
                         .unwrap_or_else(|| if part.size[0] > 0.0 { part.size[0] } else { 0.05 });
@@ -804,14 +903,10 @@ impl MeshRecipe {
                         p0[1],
                         p0[2] + part.height.unwrap_or_else(|| if part.size[2] > 0.0 { part.size[2] } else { 0.45 }),
                     ]);
-                    add_capsule_segment(pb, p0, p1, r, part.sides.clamp(6, 16), color, rough, emit);
-                }
-                other => {
-                    return Err(format!(
-                        "unknown part shape '{other}' on part #{pi} (use box, cylinder, cone, frustum, sphere, torus, crystal, pyramid, capsule)"
-                    ));
+                    add_capsule_segment(pb, p0, p1, r, sides(12).clamp(6, 64), color, rough, emit);
                 }
             }
+            pb.set_texture(crate::bvh::NO_MESH_TEX);
         }
 
         let parts = builders
@@ -823,13 +918,10 @@ impl MeshRecipe {
             return Err(format!("mesh recipe '{slug}' produced zero triangles"));
         }
 
-        let animation = if anim_channels.is_empty() {
-            None
+        let animations = if anim_channels.is_empty() {
+            Vec::new()
         } else {
-            Some(AnimationClip {
-                duration: max_dur.max(1.0),
-                channels: anim_channels,
-            })
+            vec![AnimationClip::named("default", clip_len, anim_channels)]
         };
 
         let desc = if self.description.trim().is_empty() {
@@ -838,17 +930,51 @@ impl MeshRecipe {
             self.description.clone()
         };
 
-        Ok(MeshAsset::finish_with_meta(
+        Ok(MeshAsset::finish_full(
             slug,
             &self.category,
             desc,
             CoordSpace::ManifoldZUp,
             nodes,
             parts,
-            animation,
+            animations,
+            textures,
             self.target_height.clamp(0.10, 4.0),
         ))
     }
+}
+
+/// Pyramid with a `wx x wy` rectangular base centred at `(pos.x, pos.y)` on `z = pos.z`.
+#[allow(clippy::too_many_arguments)]
+fn add_rect_pyramid(
+    pb: &mut PartBuilder,
+    pos: [f32; 3],
+    wx: f32,
+    wy: f32,
+    h: f32,
+    color: [f32; 4],
+    rough: f32,
+    emit: f32,
+) {
+    let (x0, x1) = (pos[0] - wx * 0.5, pos[0] + wx * 0.5);
+    let (y0, y1) = (pos[1] - wy * 0.5, pos[1] + wy * 0.5);
+    let z0 = pos[2];
+    let apex = [pos[0], pos[1], pos[2] + h];
+    let base = [[x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0]];
+    for i in 0..4 {
+        let a = base[i];
+        let b = base[(i + 1) % 4];
+        let n = normalize3(crate::math::cross3(crate::math::sub3(b, a), crate::math::sub3(apex, a)));
+        pb.add_tri_uv([a, b, apex], [[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]], n, color, rough, emit);
+    }
+    pb.add_quad_uv(
+        [base[0], base[3], base[2], base[1]],
+        [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]],
+        [0.0, 0.0, -1.0],
+        color,
+        rough,
+        emit,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -868,6 +994,7 @@ fn add_cylinder_y(
     for i in 0..n_sides {
         let a0 = (i as f32 / n_sides as f32) * TAU;
         let a1 = ((i + 1) as f32 / n_sides as f32) * TAU;
+        let (u0, u1) = (i as f32 / n_sides as f32, (i + 1) as f32 / n_sides as f32);
         let (s0, c0) = a0.sin_cos();
         let (s1, c1) = a1.sin_cos();
         let (sm, cm) = (0.5 * (a0 + a1)).sin_cos();
@@ -875,9 +1002,17 @@ fn add_cylinder_y(
         let p10 = [cx + c1 * radius, y0, cz + s1 * radius];
         let p11 = [cx + c1 * radius, y1, cz + s1 * radius];
         let p01 = [cx + c0 * radius, y1, cz + s0 * radius];
-        pb.add_quad([p00, p10, p11, p01], [cm, 0.0, sm], color, rough, emit);
-        pb.add_tri([[cx, y1, cz], p11, p01], [0.0, 1.0, 0.0], color, rough, emit);
-        pb.add_tri([[cx, y0, cz], p00, p10], [0.0, -1.0, 0.0], color, rough, emit);
+        let cap = |c: f32, s: f32| [0.5 + 0.5 * c, 0.5 + 0.5 * s];
+        pb.add_quad_uv(
+            [p00, p10, p11, p01],
+            [[u0, 0.0], [u1, 0.0], [u1, 1.0], [u0, 1.0]],
+            [cm, 0.0, sm],
+            color,
+            rough,
+            emit,
+        );
+        pb.add_tri_uv([[cx, y1, cz], p11, p01], [[0.5, 0.5], cap(c1, s1), cap(c0, s0)], [0.0, 1.0, 0.0], color, rough, emit);
+        pb.add_tri_uv([[cx, y0, cz], p00, p10], [[0.5, 0.5], cap(c0, s0), cap(c1, s1)], [0.0, -1.0, 0.0], color, rough, emit);
     }
 }
 
@@ -914,6 +1049,7 @@ fn add_capsule_segment(
     for i in 0..n_sides {
         let a0 = (i as f32 / n_sides as f32) * TAU;
         let a1 = ((i + 1) as f32 / n_sides as f32) * TAU;
+        let (t0, t1) = (i as f32 / n_sides as f32, (i + 1) as f32 / n_sides as f32);
         let (s0, c0) = a0.sin_cos();
         let (s1, c1) = a1.sin_cos();
         let dir0 = [u[0] * c0 + v[0] * s0, u[1] * c0 + v[1] * s0, u[2] * c0 + v[2] * s0];
@@ -923,7 +1059,14 @@ fn add_capsule_segment(
         let q10 = [p0[0] + dir1[0] * radius, p0[1] + dir1[1] * radius, p0[2] + dir1[2] * radius];
         let q11 = [p1[0] + dir1[0] * radius, p1[1] + dir1[1] * radius, p1[2] + dir1[2] * radius];
         let q01 = [p1[0] + dir0[0] * radius, p1[1] + dir0[1] * radius, p1[2] + dir0[2] * radius];
-        pb.add_quad([q00, q10, q11, q01], n, color, rough, emit);
+        pb.add_quad_uv(
+            [q00, q10, q11, q01],
+            [[t0, 0.0], [t1, 0.0], [t1, 1.0], [t0, 1.0]],
+            n,
+            color,
+            rough,
+            emit,
+        );
     }
     pb.add_uv_sphere(p0, radius, 5, n_sides, color, rough, emit);
     pb.add_uv_sphere(p1, radius, 5, n_sides, color, rough, emit);
@@ -941,11 +1084,14 @@ fn part_base(shape: &str, node: &str, color: &str, rough: f32, emit: f32) -> Mes
         radius: None,
         radius_top: None,
         height: None,
-        sides: 12,
+        sides: None,
+        minor_sides: None,
         axis: "z".into(),
         color: color.into(),
         roughness: rough,
+        metallic: 0.0,
         emissive: emit,
+        texture: None,
     }
 }
 
@@ -963,8 +1109,12 @@ pub fn mesh_recipe_from_template(
     let _ = parse_color(primary_color)?;
     let _ = parse_color(accent_color)?;
     let title = title_case(&id);
+    let template = choose("mesh template", template, MESH_TEMPLATES)?;
+    if let Some(a) = anim_override {
+        choose("animation", a, MESH_ANIMS)?;
+    }
 
-    let (cat, default_h, desc, mut nodes, parts) = match template.to_ascii_lowercase().as_str() {
+    let (cat, default_h, desc, mut nodes, parts) = match template.as_str() {
         "npc" | "character" | "humanoid" => {
             let nodes = vec![MeshNodeRecipe {
                 name: "head".into(),
@@ -987,7 +1137,7 @@ pub fn mesh_recipe_from_template(
                 leg.radius = Some(0.046);
                 leg.radius_top = Some(0.056);
                 leg.height = Some(0.36);
-                leg.sides = 8;
+                leg.sides = Some(8);
                 p.push(leg);
             }
             // Torso & glowing chest badge
@@ -1013,7 +1163,7 @@ pub fn mesh_recipe_from_template(
                 arm.radius = Some(0.036);
                 arm.radius_top = Some(0.044);
                 arm.height = Some(0.30);
-                arm.sides = 8;
+                arm.sides = Some(8);
                 p.push(arm);
             }
             // Articulated head + visor
@@ -1055,7 +1205,7 @@ pub fn mesh_recipe_from_template(
             nose.radius = Some(0.20);
             nose.radius_top = Some(0.11);
             nose.height = Some(0.18);
-            nose.sides = 6;
+            nose.sides = Some(6);
             p.push(nose);
 
             let mut canopy = part_base("sphere", "hull", "#142030", 0.08, 0.18);
@@ -1104,7 +1254,7 @@ pub fn mesh_recipe_from_template(
             plinth.radius = Some(0.22);
             plinth.radius_top = Some(0.16);
             plinth.height = Some(0.12);
-            plinth.sides = 8;
+            plinth.sides = Some(8);
             p.push(plinth);
 
             let mut grip = part_base("cylinder", "weapon_spin", "#2b303a", 0.45, 0.0);
@@ -1122,7 +1272,7 @@ pub fn mesh_recipe_from_template(
             blade.pos = [0.0, 0.0, 0.23];
             blade.radius = Some(0.055);
             blade.height = Some(0.56);
-            blade.sides = 4;
+            blade.sides = Some(4);
             p.push(blade);
 
             (
@@ -1140,7 +1290,7 @@ pub fn mesh_recipe_from_template(
             trunk.radius = Some(0.12);
             trunk.radius_top = Some(0.065);
             trunk.height = Some(0.70);
-            trunk.sides = 8;
+            trunk.sides = Some(8);
             p.push(trunk);
 
             for (z, r, h, c) in [
@@ -1152,7 +1302,7 @@ pub fn mesh_recipe_from_template(
                 tier.pos = [0.0, 0.0, z];
                 tier.radius = Some(r);
                 tier.height = Some(h);
-                tier.sides = 9;
+                tier.sides = Some(9);
                 p.push(tier);
             }
             (
@@ -1178,14 +1328,14 @@ pub fn mesh_recipe_from_template(
             base.radius = Some(0.28);
             base.radius_top = Some(0.22);
             base.height = Some(0.14);
-            base.sides = 6;
+            base.sides = Some(6);
             p.push(base);
 
             let mut main_c = part_base("crystal", "root", primary_color, 0.12, 1.35);
             main_c.pos = [0.0, 0.0, 0.12];
             main_c.radius = Some(0.16);
             main_c.height = Some(0.68);
-            main_c.sides = 6;
+            main_c.sides = Some(6);
             p.push(main_c);
 
             for (ox, oy, h) in [(-0.14, 0.08, 0.36), (0.14, -0.07, 0.32)] {
@@ -1193,7 +1343,7 @@ pub fn mesh_recipe_from_template(
                 sub.pos = [ox, oy, 0.12];
                 sub.radius = Some(0.085);
                 sub.height = Some(h);
-                sub.sides = 5;
+                sub.sides = Some(5);
                 p.push(sub);
             }
 
@@ -1229,7 +1379,7 @@ pub fn mesh_recipe_from_template(
             shaft.radius = Some(0.18);
             shaft.radius_top = Some(0.16);
             shaft.height = Some(1.02);
-            shaft.sides = 14;
+            shaft.sides = Some(14);
             p.push(shaft);
 
             let mut molding_t = part_base("torus", "root", accent_color, 0.32, 0.0);
@@ -1267,7 +1417,7 @@ pub fn mesh_recipe_from_template(
                 leg.radius = Some(0.038);
                 leg.radius_top = Some(0.048);
                 leg.height = Some(0.24);
-                leg.sides = 8;
+                leg.sides = Some(8);
                 p.push(leg);
             }
             let mut body = part_base("box", "root", primary_color, 0.36, 0.0);
@@ -1315,7 +1465,7 @@ pub fn mesh_recipe_from_template(
             base.radius = Some(0.28);
             base.radius_top = Some(0.22);
             base.height = Some(0.18);
-            base.sides = 8;
+            base.sides = Some(8);
             p.push(base);
 
             let mut mid = part_base("box", "root", primary_color, 0.34, 0.0);
@@ -1327,7 +1477,7 @@ pub fn mesh_recipe_from_template(
             orb.pos = [0.0, 0.0, -0.02];
             orb.radius = Some(0.14);
             orb.height = Some(0.32);
-            orb.sides = 6;
+            orb.sides = Some(6);
             p.push(orb);
 
             let mut ring = part_base("torus", "rotor", primary_color, 0.22, 0.35);
@@ -1346,11 +1496,15 @@ pub fn mesh_recipe_from_template(
         }
     };
 
-    if let Some(a) = anim_override
-        && a.eq_ignore_ascii_case("none")
-    {
-        for n in &mut nodes {
-            n.anim = "none".into();
+    if let Some(a) = anim_override {
+        if a.eq_ignore_ascii_case("none") {
+            for n in &mut nodes {
+                n.anim = "none".into();
+            }
+        } else if nodes.is_empty() {
+            return Err(format!(
+                "mesh template '{template}' has no animated node, so --anim '{a}' cannot be applied (templates with one: prop, npc, vehicle, weapon, crystal, creature)"
+            ));
         }
     }
 
@@ -1359,6 +1513,7 @@ pub fn mesh_recipe_from_template(
         category: cat.into(),
         description: desc,
         target_height: target_height.unwrap_or(default_h),
+        replace_builtin: false,
         nodes,
         parts,
     })
@@ -1397,9 +1552,50 @@ pub struct MaterialRecipe {
     #[serde(default = "default_seed")]
     pub seed: u32,
     /// Optional built-in material slug (e.g. `"concrete"`, `"brick"`, `"scifi_hull"`) to override
-    /// directly in `assets/textures/custom/` so the GPU ray tracer renders it immediately!
+    /// directly in `assets/textures/custom/` so the GPU ray tracer renders it immediately. It must
+    /// name one of the 128 built-in materials. Without it the maps are written but no GPU material
+    /// slot uses them (the material can still be previewed and assigned to a slot later).
     #[serde(default)]
     pub override_slot: Option<String>,
+    /// Must be `true` when `slug` itself is a built-in material (it then overrides that slot).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replace_builtin: bool,
+}
+
+/// Material id written for a Forge material that is not bound to any GPU slot (ids `0..127` are
+/// the built-in slots and `255` is the sky).
+pub const UNBOUND_MATERIAL_ID: u8 = 254;
+
+/// Resolve an `--override` slot name: it must be one of the built-in material slugs.
+pub fn resolve_override_slot(slot: &str) -> Result<(String, u8), String> {
+    let s = sanitize_slug(slot)?;
+    builtin_material_defs()
+        .into_iter()
+        .find(|m| m.slug == s)
+        .map(|m| (m.slug, m.id))
+        .ok_or_else(|| {
+            format!(
+                "unknown material slot '{slot}' for --override (valid: {})",
+                builtin_ids(BuiltinKind::Material).join(", ")
+            )
+        })
+}
+
+/// Write `textures/custom/<slot>.toml` (source and emissive of a GPU slot override).
+fn write_custom_slot_meta(
+    custom_dir: &Path,
+    slot: &str,
+    source: &str,
+    emissive: [f32; 3],
+) -> Result<(), String> {
+    let meta = crate::starter::CustomSlotMeta {
+        source: source.into(),
+        emissive,
+        emissive_strength: 1.0,
+    };
+    let path = custom_dir.join(format!("{slot}.toml"));
+    fs::write(&path, toml::to_string_pretty(&meta).map_err(|e| e.to_string())?)
+        .map_err(|e| format!("write '{}': {e}", path.display()))
 }
 
 fn default_mat_pattern() -> String {
@@ -1418,6 +1614,7 @@ fn default_seed() -> u32 {
     42
 }
 
+#[derive(Clone, Debug)]
 pub struct ForgedPbrOutput {
     pub slug: String,
     pub recipe_path: PathBuf,
@@ -1439,21 +1636,128 @@ fn tile_hash(ix: i32, iy: i32, period: i32, seed: u32) -> f32 {
 }
 
 fn tile_noise(u: f32, v: f32, period: i32, seed: u32) -> f32 {
-    let x = u * period as f32;
-    let y = v * period as f32;
+    tile_noise_xy(u, v, period, period, seed)
+}
+
+/// Value noise that tiles over `u, v in [0, 1)` with `px` cells across and `py` cells down.
+fn tile_noise_xy(u: f32, v: f32, px: i32, py: i32, seed: u32) -> f32 {
+    let x = u * px as f32;
+    let y = v * py as f32;
     let ix = x.floor() as i32;
     let iy = y.floor() as i32;
     let fx = x - ix as f32;
     let fy = y - iy as f32;
     let sx = fx * fx * (3.0 - 2.0 * fx);
     let sy = fy * fy * (3.0 - 2.0 * fy);
-    let a = tile_hash(ix, iy, period, seed);
-    let b = tile_hash(ix + 1, iy, period, seed);
-    let c = tile_hash(ix, iy + 1, period, seed);
-    let d = tile_hash(ix + 1, iy + 1, period, seed);
+    let h = |a: i32, b: i32| tile_hash(a.rem_euclid(px), b.rem_euclid(py), i32::MAX, seed);
+    let a = h(ix, iy);
+    let b = h(ix + 1, iy);
+    let c = h(ix, iy + 1);
+    let d = h(ix + 1, iy + 1);
     let top = a + (b - a) * sx;
     let bot = c + (d - c) * sx;
     top + (bot - top) * sy
+}
+
+/// One texel of a recipe pattern at `(u, v)` (periodic with period 1 in both): `(blend, height,
+/// ao, roughness offset, metallic offset, emission mask)`.
+fn recipe_texel(pat: &str, scale: f32, period: i32, seed: u32, u: f32, v: f32) -> (f32, f32, f32, f32, f32, f32) {
+    let n_lo = tile_noise(u, v, period, seed);
+    let n_hi = tile_noise(u, v, period * 3, seed.wrapping_add(17));
+    let fbm = n_lo * 0.65 + n_hi * 0.35;
+
+    match pat {
+        "brick" => {
+            let row = (v * scale).floor();
+            let shift = if (row as i32) % 2 == 0 { 0.0 } else { 0.5 };
+            let fx = (u * scale * 0.5 + shift).fract();
+            let fy = (v * scale).fract();
+            let mortar = fx < 0.06 || fx > 0.94 || fy < 0.10 || fy > 0.90;
+            if mortar {
+                (1.0, 0.20 + n_hi * 0.1, 0.62, 0.14, -0.5, 0.0)
+            } else {
+                (fbm * 0.25, 0.72 + fbm * 0.24, 0.96, (fbm - 0.5) * 0.12, 0.0, 0.0)
+            }
+        }
+        "hex" => {
+            let sx = u * scale;
+            let sy = v * scale;
+            let gx = sx.fract() - 0.5;
+            let gy = sy.fract() - 0.5;
+            let edge = (gx.abs().max(gx.abs() * 0.5 + gy.abs() * 0.866) * 2.0).clamp(0.0, 1.0);
+            let seam = edge > 0.82;
+            if seam {
+                (1.0, 0.22, 0.55, 0.12, -0.2, 0.9)
+            } else {
+                (fbm * 0.22, 0.78 + n_hi * 0.12, 0.96, (n_hi - 0.5) * 0.10, 0.0, 0.05)
+            }
+        }
+        "marble" => {
+            let wave = ((u * scale * 0.5 + v * scale * 0.5 + fbm * 2.8) * TAU).sin().abs();
+            let vein = (1.0 - wave).powf(5.0);
+            (vein, 0.55 + (1.0 - vein) * 0.28 + n_hi * 0.08, 0.92 + (1.0 - vein) * 0.08, vein * 0.14, 0.0, vein * 0.5)
+        }
+        "wood" | "planks" => {
+            let plank = (v * scale).fract();
+            let seam = plank < 0.05 || plank > 0.95;
+            let grain = ((u * 2.0 + fbm * 1.4) * TAU * 3.0).sin() * 0.5 + 0.5;
+            if seam {
+                (1.0, 0.18, 0.52, 0.20, 0.0, 0.0)
+            } else {
+                (grain * 0.45, 0.64 + grain * 0.22, 0.94, (grain - 0.5) * 0.14, 0.0, 0.0)
+            }
+        }
+        "metal" => {
+            let brush = tile_noise_xy(u, v, period * 4, period, seed);
+            let panel_x = (u * scale * 0.5).fract();
+            let panel_y = (v * scale * 0.5).fract();
+            let seam = panel_x < 0.03 || panel_y < 0.03;
+            if seam {
+                (1.0, 0.24, 0.56, 0.18, -0.15, 0.0)
+            } else {
+                (brush * 0.35, 0.74 + brush * 0.16, 0.97, (brush - 0.5) * 0.10, 0.05, 0.0)
+            }
+        }
+        "neon" | "circuit" => {
+            let gx = (u * scale).fract();
+            let gy = (v * scale).fract();
+            let trace = gx < 0.09 || gy < 0.09 || ((gx - 0.5).abs() < 0.05 && gy > 0.3);
+            if trace {
+                (1.0, 0.88, 1.0, -0.18, 0.15, 1.0)
+            } else {
+                (fbm * 0.2, 0.36 + n_hi * 0.14, 0.82, 0.08, 0.0, 0.0)
+            }
+        }
+        "checker" | "tiles" => {
+            let ix = (u * scale).floor() as i32;
+            let iy = (v * scale).floor() as i32;
+            let gx = (u * scale).fract();
+            let gy = (v * scale).fract();
+            let grout = gx < 0.05 || gy < 0.05;
+            let alt = ((ix + iy) & 1) == 0;
+            if grout {
+                (0.65, 0.22, 0.60, 0.22, -0.4, 0.0)
+            } else {
+                (if alt { 0.08 } else { 0.92 }, 0.78 + n_hi * 0.08, 0.96, 0.0, 0.0, 0.0)
+            }
+        }
+        "weave" => {
+            let sx = (u * scale * TAU).sin();
+            let sy = (v * scale * TAU).sin();
+            let w = (sx * sy * 0.5 + 0.5).clamp(0.0, 1.0);
+            (w, 0.35 + w * 0.55, 0.72 + w * 0.28, (1.0 - w) * 0.14, 0.0, 0.0)
+        }
+        "water" => {
+            let r1 = ((u * scale * TAU) + fbm * 4.0).sin();
+            let r2 = ((v * scale * TAU) - fbm * 3.5).cos();
+            let w = ((r1 + r2) * 0.25 + 0.5).clamp(0.0, 1.0);
+            (w, 0.45 + w * 0.35, 0.96, -0.05, 0.0, w * 0.15)
+        }
+        "organic" | "stone" => {
+            (fbm, 0.30 + fbm * 0.62, 0.72 + fbm * 0.28, (fbm - 0.5) * 0.18, 0.0, 0.0)
+        }
+        _ => (fbm, 0.40 + fbm * 0.45, 0.85 + fbm * 0.15, 0.0, 0.0, 0.0),
+    }
 }
 
 fn bake_recipe_pbr_maps(recipe: &MaterialRecipe, size: usize) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), String> {
@@ -1465,9 +1769,10 @@ fn bake_recipe_pbr_maps(recipe: &MaterialRecipe, size: usize) -> Result<(Vec<u8>
     };
     let rough_base = recipe.roughness.clamp(0.03, 0.99);
     let metal_base = recipe.metallic.clamp(0.0, 1.0);
-    let scale = recipe.tile_scale.clamp(2.0, 24.0).round();
+    // Even tile counts only: staggered bricks, half-scale panels and checkers wrap seamlessly.
+    let scale = (recipe.tile_scale.clamp(2.0, 24.0) * 0.5).round() * 2.0;
     let period = (scale as i32).max(2);
-    let pat = recipe.pattern.to_ascii_lowercase();
+    let pat = choose("material pattern", &recipe.pattern, MATERIAL_PATTERNS)?;
 
     let mut heights = vec![0.5f32; size * size];
     let mut albedo = vec![255u8; size * size * 4];
@@ -1477,102 +1782,7 @@ fn bake_recipe_pbr_maps(recipe: &MaterialRecipe, size: usize) -> Result<(Vec<u8>
         let v = y as f32 / size as f32;
         for x in 0..size {
             let u = x as f32 / size as f32;
-            let n_lo = tile_noise(u, v, period, recipe.seed);
-            let n_hi = tile_noise(u, v, period * 3, recipe.seed.wrapping_add(17));
-            let fbm = n_lo * 0.65 + n_hi * 0.35;
-
-            let (blend, h, ao, r_mod, m_mod, e_mask) = match pat.as_str() {
-                "brick" => {
-                    let row = (v * scale).floor();
-                    let shift = if (row as i32) % 2 == 0 { 0.0 } else { 0.5 };
-                    let fx = (u * scale * 0.5 + shift).fract();
-                    let fy = (v * scale).fract();
-                    let mortar = fx < 0.06 || fx > 0.94 || fy < 0.10 || fy > 0.90;
-                    if mortar {
-                        (1.0, 0.20 + n_hi * 0.1, 0.62, 0.14, -0.5, 0.0)
-                    } else {
-                        (fbm * 0.25, 0.72 + fbm * 0.24, 0.96, (fbm - 0.5) * 0.12, 0.0, 0.0)
-                    }
-                }
-                "hex" => {
-                    let sx = u * scale;
-                    let sy = v * scale;
-                    let gx = sx.fract() - 0.5;
-                    let gy = sy.fract() - 0.5;
-                    let edge = (gx.abs().max(gx.abs() * 0.5 + gy.abs() * 0.866) * 2.0).clamp(0.0, 1.0);
-                    let seam = edge > 0.82;
-                    if seam {
-                        (1.0, 0.22, 0.55, 0.12, -0.2, 0.9)
-                    } else {
-                        (fbm * 0.22, 0.78 + n_hi * 0.12, 0.96, (n_hi - 0.5) * 0.10, 0.0, 0.05)
-                    }
-                }
-                "marble" => {
-                    let wave = ((u * scale * 0.5 + v * scale * 0.5 + fbm * 2.8) * TAU).sin().abs();
-                    let vein = (1.0 - wave).powf(5.0);
-                    (vein, 0.55 + (1.0 - vein) * 0.28 + n_hi * 0.08, 0.92 + (1.0 - vein) * 0.08, vein * 0.14, 0.0, vein * 0.5)
-                }
-                "wood" | "planks" => {
-                    let plank = (v * scale).fract();
-                    let seam = plank < 0.05 || plank > 0.95;
-                    let grain = ((u * 2.0 + fbm * 1.4) * TAU * 3.0).sin() * 0.5 + 0.5;
-                    if seam {
-                        (1.0, 0.18, 0.52, 0.20, 0.0, 0.0)
-                    } else {
-                        (grain * 0.45, 0.64 + grain * 0.22, 0.94, (grain - 0.5) * 0.14, 0.0, 0.0)
-                    }
-                }
-                "metal" => {
-                    let brush = tile_noise(u, v * 0.25, period * 4, recipe.seed);
-                    let panel_x = (u * scale * 0.5).fract();
-                    let panel_y = (v * scale * 0.5).fract();
-                    let seam = panel_x < 0.03 || panel_y < 0.03;
-                    if seam {
-                        (1.0, 0.24, 0.56, 0.18, -0.15, 0.0)
-                    } else {
-                        (brush * 0.35, 0.74 + brush * 0.16, 0.97, (brush - 0.5) * 0.10, 0.05, 0.0)
-                    }
-                }
-                "neon" | "circuit" => {
-                    let gx = (u * scale).fract();
-                    let gy = (v * scale).fract();
-                    let trace = gx < 0.09 || gy < 0.09 || ((gx - 0.5).abs() < 0.05 && gy > 0.3);
-                    if trace {
-                        (1.0, 0.88, 1.0, -0.18, 0.15, 1.0)
-                    } else {
-                        (fbm * 0.2, 0.36 + n_hi * 0.14, 0.82, 0.08, 0.0, 0.0)
-                    }
-                }
-                "checker" | "tiles" => {
-                    let ix = (u * scale).floor() as i32;
-                    let iy = (v * scale).floor() as i32;
-                    let gx = (u * scale).fract();
-                    let gy = (v * scale).fract();
-                    let grout = gx < 0.05 || gy < 0.05;
-                    let alt = ((ix + iy) & 1) == 0;
-                    if grout {
-                        (0.65, 0.22, 0.60, 0.22, -0.4, 0.0)
-                    } else {
-                        (if alt { 0.08 } else { 0.92 }, 0.78 + n_hi * 0.08, 0.96, 0.0, 0.0, 0.0)
-                    }
-                }
-                "weave" => {
-                    let sx = (u * scale * 2.0).sin();
-                    let sy = (v * scale * 2.0).sin();
-                    let w = (sx * sy * 0.5 + 0.5).clamp(0.0, 1.0);
-                    (w, 0.35 + w * 0.55, 0.72 + w * 0.28, (1.0 - w) * 0.14, 0.0, 0.0)
-                }
-                "water" => {
-                    let r1 = ((u * scale * TAU) + fbm * 4.0).sin();
-                    let r2 = ((v * scale * TAU) - fbm * 3.5).cos();
-                    let w = ((r1 + r2) * 0.25 + 0.5).clamp(0.0, 1.0);
-                    (w, 0.45 + w * 0.35, 0.96, -0.05, 0.0, w * 0.15)
-                }
-                "organic" | "stone" => {
-                    (fbm, 0.30 + fbm * 0.62, 0.72 + fbm * 0.28, (fbm - 0.5) * 0.18, 0.0, 0.0)
-                }
-                _ => (fbm, 0.40 + fbm * 0.45, 0.85 + fbm * 0.15, 0.0, 0.0, 0.0),
-            };
+            let (blend, h, ao, r_mod, m_mod, e_mask) = recipe_texel(&pat, scale, period, recipe.seed, u, v);
 
             let b = blend.clamp(0.0, 1.0);
             let col = [
@@ -1594,7 +1804,8 @@ fn bake_recipe_pbr_maps(recipe: &MaterialRecipe, size: usize) -> Result<(Vec<u8>
             orm[p] = (ao_v * 255.0).round() as u8;
             orm[p + 1] = (r_v * 255.0).round() as u8;
             orm[p + 2] = (m_v * 255.0).round() as u8;
-            orm[p + 3] = 255;
+            // Alpha = emission mask (where the recipe's `emissive` colour glows on the GPU).
+            orm[p + 3] = (e_mask.clamp(0.0, 1.0) * 255.0).round() as u8;
         }
     }
 
@@ -1660,14 +1871,45 @@ fn write_png_rgba(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(
         .map_err(|e| format!("png data '{}': {e}", path.display()))
 }
 
+/// Which GPU slot a forged material overrides: the explicit `override_slot`, or its own slug when
+/// that is a built-in material (allowed only with `replace_builtin`).
+fn material_override_target(
+    slug: &str,
+    override_slot: Option<&str>,
+    replace_builtin: bool,
+) -> Result<Option<(String, u8)>, String> {
+    let own = is_builtin_id(BuiltinKind::Material, slug);
+    if own && !replace_builtin {
+        check_builtin_collision(BuiltinKind::Material, slug, false)?;
+    }
+    match override_slot.filter(|s| !s.trim().is_empty()) {
+        Some(s) => resolve_override_slot(s).map(Some),
+        None if own => resolve_override_slot(slug).map(Some),
+        None => Ok(None),
+    }
+}
+
 /// Compile a [`MaterialRecipe`] into `assets/recipes/materials/<slug>.toml`, `assets/materials/<slug>.toml`,
 /// seamless `256x256` Albedo/Normal/ORM `.png`s, and optional GPU custom override slot.
+///
+/// Errors: unknown `pattern`, unparseable colours, an `override_slot` that is not a built-in
+/// material, a slug that is a built-in material without `replace_builtin`, or an unreadable
+/// catalog. When overriding, the maps and `textures/custom/<slot>.toml` (with the recipe's
+/// emissive colour; the ORM alpha holds the emission mask) are written for the GPU.
 pub fn build_material_recipe(
     assets_dir: &Path,
     recipe: &MaterialRecipe,
 ) -> Result<ForgedPbrOutput, String> {
     let slug = sanitize_slug(&recipe.slug)?;
+    let target = material_override_target(&slug, recipe.override_slot.as_deref(), recipe.replace_builtin)?;
+    ensure_catalogs_readable(assets_dir)?;
     let (albedo, normal, orm) = bake_recipe_pbr_maps(recipe, 256)?;
+    let c0 = parse_color(&recipe.base_color)?;
+    let c1 = parse_color(&recipe.secondary_color)?;
+    let emit = match recipe.emissive.as_deref() {
+        Some(s) if !s.trim().is_empty() && !s.eq_ignore_ascii_case("none") => parse_color(s)?,
+        _ => [0.0; 4],
+    };
 
     let recipes_dir = assets_dir.join("recipes/materials");
     let mats_dir = assets_dir.join("materials");
@@ -1687,33 +1929,8 @@ pub fn build_material_recipe(
     write_png_rgba(&normal_path, 256, 256, &normal)?;
     write_png_rgba(&orm_path, 256, 256, &orm)?;
 
-    let c0 = parse_color(&recipe.base_color)?;
-    let c1 = parse_color(&recipe.secondary_color)?;
-    let emit = recipe
-        .emissive
-        .as_deref()
-        .and_then(|s| parse_color(s).ok())
-        .unwrap_or([0.0; 4]);
-
-    let builtins = builtin_material_defs();
-    let matched_override = recipe
-        .override_slot
-        .as_deref()
-        .and_then(|s| sanitize_slug(s).ok())
-        .or_else(|| {
-            builtins
-                .iter()
-                .find(|m| m.slug == slug)
-                .map(|m| m.slug.clone())
-        });
-
-    let mat_id = matched_override
-        .as_deref()
-        .and_then(|ov| builtins.iter().find(|m| m.slug == ov).map(|m| m.id))
-        .unwrap_or(127);
-
     let def = MaterialAssetDef {
-        id: mat_id,
+        id: target.as_ref().map(|t| t.1).unwrap_or(UNBOUND_MATERIAL_ID),
         slug: slug.clone(),
         category: recipe.category.clone(),
         display_name: if recipe.display_name.trim().is_empty() {
@@ -1739,12 +1956,13 @@ pub fn build_material_recipe(
     .map_err(|e| e.to_string())?;
 
     // If overriding a GPU material slot (0..127), write into `assets/textures/custom/<slot>_*.png`!
-    if let Some(slot) = &matched_override {
+    if let Some((slot, _)) = &target {
         let custom_dir = assets_dir.join("textures/custom");
         fs::create_dir_all(&custom_dir).map_err(|e| e.to_string())?;
         write_png_rgba(&custom_dir.join(format!("{slot}_albedo.png")), 256, 256, &albedo)?;
         write_png_rgba(&custom_dir.join(format!("{slot}_normal.png")), 256, 256, &normal)?;
         write_png_rgba(&custom_dir.join(format!("{slot}_orm.png")), 256, 256, &orm)?;
+        write_custom_slot_meta(&custom_dir, slot, &slug, [emit[0], emit[1], emit[2]])?;
     }
 
     upsert_material_in_manifest(assets_dir, &def)?;
@@ -1756,12 +1974,23 @@ pub fn build_material_recipe(
         albedo_path,
         normal_path,
         orm_path,
-        custom_override_slot: matched_override,
+        custom_override_slot: target.map(|t| t.0),
     })
+}
+
+/// sRGB-encoded 8-bit value to linear 8-bit (the custom PBR layers are sampled as linear data).
+fn srgb8_to_linear8(c: u8) -> u8 {
+    let s = c as f32 / 255.0;
+    let l = if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) };
+    (l * 255.0).round().clamp(0.0, 255.0) as u8
 }
 
 /// Import ANY single image file (`.png`, `.jpg`, `.jpeg`, `.webp`, `.bmp`, `.tga`), resample to
 /// `256x256` RGBA8, and automatically synthesize tangent-space `_normal.png` + `_orm.png`!
+///
+/// The photo is taken as sRGB and stored linear (the convention of every map in `textures/`, which
+/// the GPU samples without conversion). `override_slot` must be a built-in material; a slug that
+/// is itself a built-in material is refused unless `force`.
 #[allow(clippy::too_many_arguments)]
 pub fn import_image_as_pbr(
     image_path: &Path,
@@ -1771,14 +2000,22 @@ pub fn import_image_as_pbr(
     roughness: f32,
     metallic: f32,
     normal_strength: f32,
+    force: bool,
 ) -> Result<ForgedPbrOutput, String> {
     let clean_slug = sanitize_slug(slug)?;
+    let target = material_override_target(&clean_slug, override_slot, force)?;
+    ensure_catalogs_readable(assets_dir)?;
     let img = image::open(image_path)
         .map_err(|e| format!("failed to open image '{}': {e}", image_path.display()))?;
     let resized = img
         .resize_exact(256, 256, image::imageops::FilterType::Triangle)
         .to_rgba8();
-    let albedo = resized.into_raw();
+    let mut albedo = resized.into_raw();
+    for px in albedo.chunks_exact_mut(4) {
+        px[0] = srgb8_to_linear8(px[0]);
+        px[1] = srgb8_to_linear8(px[1]);
+        px[2] = srgb8_to_linear8(px[2]);
+    }
 
     // Compute luminance heightfield & crevice AO + micro-roughness variation.
     let mut heights = vec![0.5f32; 256 * 256];
@@ -1787,7 +2024,7 @@ pub fn import_image_as_pbr(
         let r = albedo[i * 4] as f32 / 255.0;
         let g = albedo[i * 4 + 1] as f32 / 255.0;
         let b = albedo[i * 4 + 2] as f32 / 255.0;
-        let lum = (0.299 * r + 0.587 * g + 0.114 * b).clamp(0.0, 1.0);
+        let lum = (0.2126 * r + 0.7152 * g + 0.0722 * b).clamp(0.0, 1.0).sqrt();
         heights[i] = lum;
         let ao = (0.68 + lum * 0.32).clamp(0.0, 1.0);
         let rough = (roughness + (0.5 - lum) * 0.18).clamp(0.04, 0.98);
@@ -1795,7 +2032,7 @@ pub fn import_image_as_pbr(
         orm[i * 4] = (ao * 255.0).round() as u8;
         orm[i * 4 + 1] = (rough * 255.0).round() as u8;
         orm[i * 4 + 2] = (metal * 255.0).round() as u8;
-        orm[i * 4 + 3] = 255;
+        orm[i * 4 + 3] = 0; // no emission
     }
     let normal = sobel_normal_from_heights(&heights, 256, normal_strength.clamp(0.3, 6.0));
 
@@ -1811,29 +2048,17 @@ pub fn import_image_as_pbr(
     write_png_rgba(&normal_path, 256, 256, &normal)?;
     write_png_rgba(&orm_path, 256, 256, &orm)?;
 
-    let builtins = builtin_material_defs();
-    let slot = override_slot
-        .and_then(|s| sanitize_slug(s).ok())
-        .or_else(|| {
-            builtins
-                .iter()
-                .find(|m| m.slug == clean_slug)
-                .map(|m| m.slug.clone())
-        });
-
-    if let Some(ov) = &slot {
+    if let Some((ov, _)) = &target {
         let custom_dir = assets_dir.join("textures/custom");
         fs::create_dir_all(&custom_dir).map_err(|e| e.to_string())?;
         write_png_rgba(&custom_dir.join(format!("{ov}_albedo.png")), 256, 256, &albedo)?;
         write_png_rgba(&custom_dir.join(format!("{ov}_normal.png")), 256, 256, &normal)?;
         write_png_rgba(&custom_dir.join(format!("{ov}_orm.png")), 256, 256, &orm)?;
+        write_custom_slot_meta(&custom_dir, ov, &clean_slug, [0.0; 3])?;
     }
 
     let def = MaterialAssetDef {
-        id: slot
-            .as_deref()
-            .and_then(|ov| builtins.iter().find(|m| m.slug == ov).map(|m| m.id))
-            .unwrap_or(127),
+        id: target.as_ref().map(|t| t.1).unwrap_or(UNBOUND_MATERIAL_ID),
         slug: clean_slug.clone(),
         category: "imported".into(),
         display_name: title_case(&clean_slug),
@@ -1862,7 +2087,7 @@ pub fn import_image_as_pbr(
         albedo_path,
         normal_path,
         orm_path,
-        custom_override_slot: slot,
+        custom_override_slot: target.map(|t| t.0),
     })
 }
 
@@ -1908,6 +2133,9 @@ pub struct SfxRecipe {
     pub gain: f32,
     #[serde(default = "default_seed")]
     pub seed: u32,
+    /// Must be `true` when `id` is a built-in audio clip (the recipe then replaces it).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replace_builtin: bool,
 }
 
 fn default_bus_sfx() -> String { "sfx".into() }
@@ -1931,14 +2159,15 @@ pub fn sfx_recipe_from_preset(
 ) -> Result<SfxRecipe, String> {
     let id = sanitize_slug(slug)?;
     let title = title_case(&id);
-    let mut r = match preset.to_ascii_lowercase().as_str() {
+    let preset = choose("SFX preset", preset, SFX_PRESETS)?;
+    let mut r = match preset.as_str() {
         "laser" | "plasma" | "zap" => SfxRecipe {
             id: id.clone(), bus: "sfx".into(), category: "combat".into(),
             description: format!("High-energy laser bolt '{title}'"),
             duration_secs: 0.34, looping: false, waveform: "saw".into(),
             freq_start: 1180.0, freq_end: 170.0, harmonic2: 0.35, harmonic3: 0.18,
             noise_mix: 0.12, attack_secs: 0.005, decay_rate: 8.5, vibrato_hz: 24.0,
-            vibrato_depth: 0.04, gain: 0.75, seed: 101,
+            vibrato_depth: 0.04, gain: 0.75, seed: 101, replace_builtin: false,
         },
         "explosion" | "boom" | "blast" => SfxRecipe {
             id: id.clone(), bus: "sfx".into(), category: "combat".into(),
@@ -1946,7 +2175,7 @@ pub fn sfx_recipe_from_preset(
             duration_secs: 0.95, looping: false, waveform: "noise".into(),
             freq_start: 120.0, freq_end: 34.0, harmonic2: 0.45, harmonic3: 0.20,
             noise_mix: 0.78, attack_secs: 0.008, decay_rate: 3.4, vibrato_hz: 8.0,
-            vibrato_depth: 0.08, gain: 0.85, seed: 202,
+            vibrato_depth: 0.08, gain: 0.85, seed: 202, replace_builtin: false,
         },
         "jump" | "boing" | "bounce" => SfxRecipe {
             id: id.clone(), bus: "sfx".into(), category: "physics".into(),
@@ -1954,7 +2183,7 @@ pub fn sfx_recipe_from_preset(
             duration_secs: 0.38, looping: false, waveform: "triangle".into(),
             freq_start: 180.0, freq_end: 660.0, harmonic2: 0.30, harmonic3: 0.12,
             noise_mix: 0.06, attack_secs: 0.01, decay_rate: 5.5, vibrato_hz: 16.0,
-            vibrato_depth: 0.05, gain: 0.72, seed: 303,
+            vibrato_depth: 0.05, gain: 0.72, seed: 303, replace_builtin: false,
         },
         "chime" | "ui" | "pickup" => SfxRecipe {
             id: id.clone(), bus: "ui".into(), category: "ui".into(),
@@ -1962,7 +2191,7 @@ pub fn sfx_recipe_from_preset(
             duration_secs: 0.58, looping: false, waveform: "bell".into(),
             freq_start: 660.0, freq_end: 990.0, harmonic2: 0.42, harmonic3: 0.26,
             noise_mix: 0.0, attack_secs: 0.008, decay_rate: 4.8, vibrato_hz: 5.5,
-            vibrato_depth: 0.015, gain: 0.68, seed: 404,
+            vibrato_depth: 0.015, gain: 0.68, seed: 404, replace_builtin: false,
         },
         "footstep" | "step" => SfxRecipe {
             id: id.clone(), bus: "sfx".into(), category: "footstep".into(),
@@ -1970,7 +2199,7 @@ pub fn sfx_recipe_from_preset(
             duration_secs: 0.20, looping: false, waveform: "noise".into(),
             freq_start: 185.0, freq_end: 72.0, harmonic2: 0.20, harmonic3: 0.08,
             noise_mix: 0.62, attack_secs: 0.004, decay_rate: 16.0, vibrato_hz: 0.0,
-            vibrato_depth: 0.0, gain: 0.65, seed: 505,
+            vibrato_depth: 0.0, gain: 0.65, seed: 505, replace_builtin: false,
         },
         "portal" | "warp" | "magic" => SfxRecipe {
             id: id.clone(), bus: "sfx".into(), category: "portal".into(),
@@ -1978,7 +2207,7 @@ pub fn sfx_recipe_from_preset(
             duration_secs: 0.85, looping: false, waveform: "bell".into(),
             freq_start: 260.0, freq_end: 780.0, harmonic2: 0.52, harmonic3: 0.34,
             noise_mix: 0.14, attack_secs: 0.05, decay_rate: 2.6, vibrato_hz: 9.0,
-            vibrato_depth: 0.09, gain: 0.72, seed: 606,
+            vibrato_depth: 0.09, gain: 0.72, seed: 606, replace_builtin: false,
         },
         "impact" | "hit" | "smash" => SfxRecipe {
             id: id.clone(), bus: "sfx".into(), category: "physics".into(),
@@ -1986,7 +2215,7 @@ pub fn sfx_recipe_from_preset(
             duration_secs: 0.32, looping: false, waveform: "triangle".into(),
             freq_start: 210.0, freq_end: 65.0, harmonic2: 0.32, harmonic3: 0.15,
             noise_mix: 0.48, attack_secs: 0.004, decay_rate: 10.5, vibrato_hz: 0.0,
-            vibrato_depth: 0.0, gain: 0.78, seed: 707,
+            vibrato_depth: 0.0, gain: 0.78, seed: 707, replace_builtin: false,
         },
         "whoosh" | "wind" | "swipe" => SfxRecipe {
             id: id.clone(), bus: "sfx".into(), category: "physics".into(),
@@ -1994,7 +2223,7 @@ pub fn sfx_recipe_from_preset(
             duration_secs: 0.48, looping: false, waveform: "noise".into(),
             freq_start: 280.0, freq_end: 540.0, harmonic2: 0.15, harmonic3: 0.05,
             noise_mix: 0.82, attack_secs: 0.12, decay_rate: 4.5, vibrato_hz: 4.0,
-            vibrato_depth: 0.10, gain: 0.68, seed: 808,
+            vibrato_depth: 0.10, gain: 0.68, seed: 808, replace_builtin: false,
         },
         "voice" | "npc" | "talk" => SfxRecipe {
             id: id.clone(), bus: "sfx".into(), category: "npc".into(),
@@ -2002,7 +2231,7 @@ pub fn sfx_recipe_from_preset(
             duration_secs: 0.36, looping: false, waveform: "triangle".into(),
             freq_start: 310.0, freq_end: 390.0, harmonic2: 0.48, harmonic3: 0.25,
             noise_mix: 0.05, attack_secs: 0.02, decay_rate: 4.2, vibrato_hz: 11.0,
-            vibrato_depth: 0.07, gain: 0.66, seed: 909,
+            vibrato_depth: 0.07, gain: 0.66, seed: 909, replace_builtin: false,
         },
         "ambient" | "drone" | "loop" => SfxRecipe {
             id: id.clone(), bus: "ambience".into(), category: "environment".into(),
@@ -2010,7 +2239,7 @@ pub fn sfx_recipe_from_preset(
             duration_secs: 2.0, looping: true, waveform: "sine".into(),
             freq_start: 110.0, freq_end: 110.0, harmonic2: 0.35, harmonic3: 0.22,
             noise_mix: 0.22, attack_secs: 0.05, decay_rate: 0.0, vibrato_hz: 0.5,
-            vibrato_depth: 0.04, gain: 0.48, seed: 1010,
+            vibrato_depth: 0.04, gain: 0.48, seed: 1010, replace_builtin: false,
         },
         _ => SfxRecipe {
             id: id.clone(), bus: "sfx".into(), category: "custom".into(),
@@ -2018,7 +2247,7 @@ pub fn sfx_recipe_from_preset(
             duration_secs: 0.45, looping: false, waveform: "sine".into(),
             freq_start: 520.0, freq_end: 260.0, harmonic2: 0.28, harmonic3: 0.12,
             noise_mix: 0.10, attack_secs: 0.01, decay_rate: 6.0, vibrato_hz: 6.0,
-            vibrato_depth: 0.02, gain: 0.72, seed: 42,
+            vibrato_depth: 0.02, gain: 0.72, seed: 42, replace_builtin: false,
         },
     };
     if let Some(f) = freq_override {
@@ -2120,8 +2349,15 @@ fn encode_mono_wav_16bit(sample_rate: u32, pcm: &[i16]) -> Vec<u8> {
     out
 }
 
+/// Write `assets/recipes/audio/<id>.toml` and `assets/audio/<id>.wav` and register the clip.
+/// Errors: unknown `waveform` or `bus`, an id that is a built-in clip without `replace_builtin`,
+/// or an unreadable catalog.
 pub fn build_sfx_recipe(assets_dir: &Path, recipe: &SfxRecipe) -> Result<(PathBuf, PathBuf), String> {
     let id = sanitize_slug(&recipe.id)?;
+    check_builtin_collision(BuiltinKind::Audio, &id, recipe.replace_builtin)?;
+    choose("SFX waveform", &recipe.waveform, SFX_WAVEFORMS)?;
+    choose("audio bus", &recipe.bus, SFX_BUSES)?;
+    ensure_catalogs_readable(assets_dir)?;
     let recipe_dir = assets_dir.join("recipes/audio");
     let audio_dir = assets_dir.join("audio");
     fs::create_dir_all(&recipe_dir).map_err(|e| e.to_string())?;
@@ -2201,6 +2437,9 @@ pub struct MusicRecipe {
     pub drums_level: f32,
     #[serde(default = "default_seed")]
     pub seed: u32,
+    /// Must be `true` when `id` is a built-in music track (the recipe then replaces it).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replace_builtin: bool,
 }
 
 fn default_bpm() -> f32 { 116.0 }
@@ -2225,62 +2464,63 @@ pub fn music_recipe_from_mood(
     let raw = sanitize_slug(slug)?;
     let id = if raw.starts_with("track_") { raw } else { format!("track_{raw}") };
     let title = title_case(&id);
-    let mut r = match mood.to_ascii_lowercase().as_str() {
+    let mood = choose("music mood", mood, MUSIC_MOODS)?;
+    let mut r = match mood.as_str() {
         "ambient" | "space" => MusicRecipe {
             id: id.clone(), category: "ambient".into(),
             description: format!("Atmospheric cosmic pad track '{title}'"),
             bpm: 84.0, duration_secs: 6.0, root_midi: 48, scale: "dorian".into(),
             progression: vec![0, 3, 4, 0], arp_pattern: vec![0, 4, 7, 9],
-            pad_level: 0.40, bass_level: 0.20, lead_level: 0.16, drums_level: 0.0, seed: 11,
+            pad_level: 0.40, bass_level: 0.20, lead_level: 0.16, drums_level: 0.0, seed: 11, replace_builtin: false,
         },
         "zen" | "sakura" | "garden" => MusicRecipe {
             id: id.clone(), category: "zen".into(),
             description: format!("Tranquil pentatonic flute & koto track '{title}'"),
             bpm: 80.0, duration_secs: 6.0, root_midi: 57, scale: "pentatonic".into(),
             progression: vec![0, 2, 3, 1], arp_pattern: vec![0, 2, 4, 5, 7, 4, 2, 0],
-            pad_level: 0.32, bass_level: 0.14, lead_level: 0.30, drums_level: 0.04, seed: 22,
+            pad_level: 0.32, bass_level: 0.14, lead_level: 0.30, drums_level: 0.04, seed: 22, replace_builtin: false,
         },
         "dungeon" | "dark" | "fantasy" => MusicRecipe {
             id: id.clone(), category: "fantasy".into(),
             description: format!("Modal cathedral & dungeon score '{title}'"),
             bpm: 92.0, duration_secs: 6.0, root_midi: 45, scale: "phrygian".into(),
             progression: vec![0, 1, 4, 0], arp_pattern: vec![0, 1, 4, 7, 4, 1],
-            pad_level: 0.38, bass_level: 0.28, lead_level: 0.22, drums_level: 0.16, seed: 33,
+            pad_level: 0.38, bass_level: 0.28, lead_level: 0.22, drums_level: 0.16, seed: 33, replace_builtin: false,
         },
         "boss" | "action" | "combat" => MusicRecipe {
             id: id.clone(), category: "combat".into(),
             description: format!("High-tempo boss combat overdrive '{title}'"),
             bpm: 144.0, duration_secs: 4.8, root_midi: 46, scale: "phrygian".into(),
             progression: vec![0, 1, 3, 4], arp_pattern: vec![0, 4, 1, 7, 0, 5, 4, 1],
-            pad_level: 0.20, bass_level: 0.38, lead_level: 0.30, drums_level: 0.42, seed: 44,
+            pad_level: 0.20, bass_level: 0.38, lead_level: 0.30, drums_level: 0.42, seed: 44, replace_builtin: false,
         },
         "classical" | "museum" => MusicRecipe {
             id: id.clone(), category: "classical".into(),
             description: format!("Baroque harpsichord arpeggio suite '{title}'"),
             bpm: 108.0, duration_secs: 6.0, root_midi: 53, scale: "major".into(),
             progression: vec![0, 3, 4, 0], arp_pattern: vec![0, 2, 4, 7, 9, 7, 4, 2],
-            pad_level: 0.22, bass_level: 0.22, lead_level: 0.36, drums_level: 0.0, seed: 55,
+            pad_level: 0.22, bass_level: 0.22, lead_level: 0.36, drums_level: 0.0, seed: 55, replace_builtin: false,
         },
         "cyber" | "neon" => MusicRecipe {
             id: id.clone(), category: "cyberpunk".into(),
             description: format!("Neon-drenched cyberpunk bass groove '{title}'"),
             bpm: 124.0, duration_secs: 6.0, root_midi: 48, scale: "minor".into(),
             progression: vec![0, 5, 2, 6], arp_pattern: vec![0, 0, 4, 7, 2, 4, 5, 7],
-            pad_level: 0.24, bass_level: 0.36, lead_level: 0.28, drums_level: 0.34, seed: 66,
+            pad_level: 0.24, bass_level: 0.36, lead_level: 0.28, drums_level: 0.34, seed: 66, replace_builtin: false,
         },
         "ocean" | "desert" => MusicRecipe {
             id: id.clone(), category: "biome".into(),
             description: format!("Exotic modal world exploration theme '{title}'"),
             bpm: 96.0, duration_secs: 6.0, root_midi: 50, scale: "hijaz".into(),
             progression: vec![0, 1, 3, 0], arp_pattern: vec![0, 1, 3, 4, 7, 4, 3, 1],
-            pad_level: 0.34, bass_level: 0.22, lead_level: 0.28, drums_level: 0.14, seed: 77,
+            pad_level: 0.34, bass_level: 0.22, lead_level: 0.28, drums_level: 0.14, seed: 77, replace_builtin: false,
         },
         _ => MusicRecipe {
             id: id.clone(), category: "synthwave".into(),
             description: format!("Driving kinetic synthwave soundtrack '{title}'"),
             bpm: 118.0, duration_secs: 6.0, root_midi: 50, scale: "minor".into(),
             progression: vec![0, 5, 3, 4], arp_pattern: vec![0, 2, 4, 7, 4, 2, 5, 4],
-            pad_level: 0.28, bass_level: 0.32, lead_level: 0.26, drums_level: 0.28, seed: 88,
+            pad_level: 0.28, bass_level: 0.32, lead_level: 0.26, drums_level: 0.28, seed: 88, replace_builtin: false,
         },
     };
     if let Some(bpm) = bpm_override {
@@ -2395,8 +2635,14 @@ pub fn encode_music_recipe_wav(recipe: &MusicRecipe) -> Vec<u8> {
     out
 }
 
+/// Write `assets/recipes/music/<id>.toml` and `assets/music/<id>.wav` and register the track.
+/// Errors: unknown `scale`, an id that is a built-in track without `replace_builtin`, or an
+/// unreadable catalog.
 pub fn build_music_recipe(assets_dir: &Path, recipe: &MusicRecipe) -> Result<(PathBuf, PathBuf), String> {
     let id = sanitize_slug(&recipe.id)?;
+    check_builtin_collision(BuiltinKind::Audio, &id, recipe.replace_builtin)?;
+    choose("music scale", &recipe.scale, MUSIC_SCALES)?;
+    ensure_catalogs_readable(assets_dir)?;
     let recipe_dir = assets_dir.join("recipes/music");
     let music_dir = assets_dir.join("music");
     fs::create_dir_all(&recipe_dir).map_err(|e| e.to_string())?;
@@ -2439,9 +2685,14 @@ pub fn build_music_recipe(assets_dir: &Path, recipe: &MusicRecipe) -> Result<(Pa
 
 /// Save a [`MeshRecipe`] to `assets/recipes/meshes/<id>.toml`, compile it to `assets/meshes/<id>.glb`,
 /// verify glTF roundtrip + BVH, and update `assets/assets.toml`!
+///
+/// Relative part `texture` paths resolve against `assets_dir`. An id that is a built-in mesh is
+/// refused unless the recipe sets `replace_builtin`.
 pub fn build_mesh_recipe(assets_dir: &Path, recipe: &MeshRecipe) -> Result<(PathBuf, PathBuf, MeshAsset), String> {
     let id = sanitize_slug(&recipe.id)?;
-    let asset = recipe.compile()?;
+    check_builtin_collision(BuiltinKind::Mesh, &id, recipe.replace_builtin)?;
+    ensure_catalogs_readable(assets_dir)?;
+    let asset = recipe.compile_in(assets_dir)?;
     let glb_bytes = asset.export_glb_bytes();
 
     let recipe_dir = assets_dir.join("recipes/meshes");
@@ -2465,30 +2716,28 @@ pub fn build_mesh_recipe(assets_dir: &Path, recipe: &MeshRecipe) -> Result<(Path
 
 /// Import an external `.glb` / `.gltf` 3D model, validate it, normalize it in `assets/meshes/<slug>.glb`,
 /// and register it in `assets/assets.toml`.
+///
+/// The file written is the engine's own export of the imported model (embedded textures, no
+/// external references, every animation clip). A slug that is a built-in mesh is refused unless
+/// `force`.
 pub fn import_mesh_file(
     mesh_path: &Path,
     assets_dir: &Path,
     slug: &str,
     target_height: f32,
+    force: bool,
 ) -> Result<(PathBuf, MeshAsset), String> {
     let id = sanitize_slug(slug)?;
-    let mut dummy_tex = Vec::new();
-    let mut loaded = load_gltf_from_path(&id, mesh_path, target_height, &mut dummy_tex)?;
+    check_builtin_collision(BuiltinKind::Mesh, &id, force)?;
+    ensure_catalogs_readable(assets_dir)?;
+    let mut loaded = load_gltf_path(&id, mesh_path, target_height)?;
     loaded.category = "imported".into();
     loaded.description = format!("Imported glTF 2.0 3D model '{}'", title_case(&id));
 
     let meshes_dir = assets_dir.join("meshes");
     fs::create_dir_all(&meshes_dir).map_err(|e| e.to_string())?;
     let dest = meshes_dir.join(format!("{id}.glb"));
-    if mesh_path
-        .extension()
-        .and_then(|s| s.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("glb"))
-    {
-        fs::copy(mesh_path, &dest).map_err(|e| format!("copy '{}': {e}", dest.display()))?;
-    } else {
-        fs::write(&dest, loaded.export_glb_bytes()).map_err(|e| e.to_string())?;
-    }
+    fs::write(&dest, loaded.export_glb_bytes()).map_err(|e| e.to_string())?;
     upsert_mesh_in_manifest(assets_dir, &loaded)?;
     Ok((dest, loaded))
 }
@@ -2500,8 +2749,10 @@ pub fn import_audio_file(
     assets_dir: &Path,
     slug: &str,
     is_music: bool,
+    force: bool,
 ) -> Result<PathBuf, String> {
     let id = sanitize_slug(slug)?;
+    check_builtin_collision(BuiltinKind::Audio, &id, force)?;
     let ext = audio_path
         .extension()
         .and_then(|s| s.to_str())
@@ -2510,6 +2761,16 @@ pub fn import_audio_file(
     if ext != "wav" && ext != "ogg" {
         return Err(format!("unsupported audio extension '.{ext}' (expected .wav or .ogg)"));
     }
+    ensure_catalogs_readable(assets_dir)?;
+    // Decode once: rejects files that are not playable and gives the real duration.
+    let bytes = fs::read(audio_path).map_err(|e| format!("read '{}': {e}", audio_path.display()))?;
+    let clip = if ext == "wav" {
+        manifold_audio::decode_wav(&bytes)
+    } else {
+        manifold_audio::decode_ogg(&bytes)
+    }
+    .map_err(|e| format!("'{}' is not a playable .{ext} file: {e}", audio_path.display()))?;
+    let duration_secs = clip.duration_secs();
     let subdir = if is_music { "music" } else { "audio" };
     let target_dir = assets_dir.join(subdir);
     fs::create_dir_all(&target_dir).map_err(|e| e.to_string())?;
@@ -2524,7 +2785,7 @@ pub fn import_audio_file(
         &format!("{subdir}/{id}.{ext}"),
         0.80,
         is_music,
-        1.5,
+        duration_secs,
         &format!("Imported {subdir} asset '{}'", title_case(&id)),
     )?;
     Ok(dest)
@@ -2542,15 +2803,44 @@ pub struct NpcCreateParams {
     pub primary_color: String,
     pub accent_color: String,
     pub greeting: Option<String>,
+    /// Allow replacing a built-in NPC template, or (for the auto-built rig `npc_<slug>`) a
+    /// built-in mesh.
+    pub force: bool,
 }
 
 /// Create a reusable declarative NPC template (`assets/npcs/<slug>.toml`) — and if no existing
 /// `mesh_asset` is provided, automatically builds a custom articulated animated `.glb` rig for it!
+///
+/// Errors: unknown `role` ([`NPC_ROLES`]) or `behavior` ([`NPC_BEHAVIORS`]); a `mesh_asset` that
+/// is neither a built-in mesh nor a `.glb`/recipe in `assets_dir`; a slug that is a built-in NPC
+/// template, or an auto rig id `npc_<slug>` that is a built-in mesh, without `force`.
 pub fn create_npc_asset(
     assets_dir: &Path,
     params: &NpcCreateParams,
 ) -> Result<(PathBuf, Option<PathBuf>), String> {
     let id = sanitize_slug(&params.slug)?;
+    check_builtin_collision(BuiltinKind::NpcTemplate, &id, params.force)?;
+    choose("NPC role", &params.role, NPC_ROLES)?;
+    choose("NPC behavior", &params.behavior, NPC_BEHAVIORS)?;
+    if let Some(m) = params.mesh_asset.as_deref()
+        && !m.is_empty()
+        && !m.eq_ignore_ascii_case("auto")
+    {
+        let mid = sanitize_slug(m)?;
+        let exists = is_builtin_id(BuiltinKind::Mesh, &mid)
+            || assets_dir.join(format!("meshes/{mid}.glb")).is_file()
+            || assets_dir.join(format!("meshes/{mid}.gltf")).is_file()
+            || assets_dir.join(format!("recipes/meshes/{mid}.toml")).is_file();
+        if !exists {
+            return Err(format!(
+                "--mesh '{m}' is not a built-in mesh and has no file in {}/meshes or recipes/meshes (use --mesh auto to build a rig)",
+                assets_dir.display()
+            ));
+        }
+    } else {
+        check_builtin_collision(BuiltinKind::Mesh, &format!("npc_{id}"), params.force)?;
+    }
+    ensure_catalogs_readable(assets_dir)?;
     let primary = parse_color(&params.primary_color)?;
     let accent = parse_color(&params.accent_color)?;
     let name = params
@@ -2598,7 +2888,7 @@ pub fn create_npc_asset(
         (sanitize_slug(m)?, None)
     } else {
         let auto_mesh = format!("npc_{id}");
-        let recipe = mesh_recipe_from_template(
+        let mut recipe = mesh_recipe_from_template(
             &auto_mesh,
             "npc",
             &params.primary_color,
@@ -2606,6 +2896,7 @@ pub fn create_npc_asset(
             Some(0.92),
             Some("head_look"),
         )?;
+        recipe.replace_builtin = params.force && is_builtin_id(BuiltinKind::Mesh, &auto_mesh);
         let (_, glb_path, _) = build_mesh_recipe(assets_dir, &recipe)?;
         (auto_mesh, Some(glb_path))
     };
@@ -2691,12 +2982,17 @@ pub fn create_sky_asset(
     zenith_override: Option<&str>,
     horizon_override: Option<&str>,
     sun_intensity_override: Option<f32>,
+    force: bool,
 ) -> Result<PathBuf, String> {
     let id = sanitize_slug(slug)?;
+    check_builtin_collision(BuiltinKind::Environment, &id, force)?;
+    let mood = choose("sky mood", mood, SKY_MOODS)?;
+    let mood = mood.as_str();
+    ensure_catalogs_readable(assets_dir)?;
     let name = title_case(&id);
 
     let (post, mut zc, mut hc, sdir, scol, mut sint, fog_c, fog_d, lc) =
-        match mood.to_ascii_lowercase().as_str() {
+        match mood {
             "cyberpunk" | "neon" => (
                 PostProfile::HighContrastSciFi,
                 [0.03, 0.03, 0.12],
@@ -3672,4 +3968,191 @@ fn upsert_level_in_playlist(
         catalog_io::read_playlist(assets_dir)?.unwrap_or_else(catalog_io::PlaylistFile::builtin);
     playlist.upsert(entry);
     catalog_io::write_playlist(assets_dir, &playlist)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn unknown_names_are_errors_listing_the_valid_ones() {
+        let d = tmp("manifold_forge_names_test");
+        let e = mesh_recipe_from_template("x", "nonsense", "#fff", "#000", None, None).unwrap_err();
+        assert!(e.contains("valid:") && e.contains("creature"), "{e}");
+        assert!(sfx_recipe_from_preset("x", "nope", None, None).unwrap_err().contains("laser"));
+        assert!(music_recipe_from_mood("x", "nope", None, None).unwrap_err().contains("synthwave"));
+        assert!(create_sky_asset(&d, "x", "nope", None, None, None, false).unwrap_err().contains("sunset"));
+        assert!(create_level_asset(&d, "x", "nonsense", "scifi", false).unwrap_err().contains("hybrid"));
+        assert!(create_level_asset(&d, "x", "hybrid", "nonsense", false).unwrap_err().contains("backrooms"));
+        let npc = |role: &str, behavior: &str| NpcCreateParams {
+            slug: "someone".into(),
+            display_name: None,
+            title: None,
+            faction: None,
+            role: role.into(),
+            behavior: behavior.into(),
+            mesh_asset: Some("cargo_crate".into()),
+            primary_color: "#fff".into(),
+            accent_color: "#000".into(),
+            greeting: None,
+            force: false,
+        };
+        assert!(create_npc_asset(&d, &npc("nope", "idle")).unwrap_err().contains("quest_giver"));
+        assert!(create_npc_asset(&d, &npc("guard", "nope")).unwrap_err().contains("wander"));
+        let mut mesh_missing = npc("guard", "idle");
+        mesh_missing.mesh_asset = Some("no_such_mesh".into());
+        assert!(create_npc_asset(&d, &mesh_missing).is_err());
+        let mut mat = MaterialRecipe {
+            slug: "my_mat".into(),
+            display_name: String::new(),
+            category: "custom".into(),
+            pattern: "nope".into(),
+            base_color: "#808080".into(),
+            secondary_color: "#202020".into(),
+            roughness: 0.5,
+            metallic: 0.0,
+            normal_strength: 1.0,
+            emissive: None,
+            tile_scale: 6.0,
+            seed: 1,
+            override_slot: None,
+            replace_builtin: false,
+        };
+        assert!(build_material_recipe(&d, &mat).unwrap_err().contains("weave"));
+        mat.pattern = "hex".into();
+        mat.override_slot = Some("bogus".into());
+        assert!(build_material_recipe(&d, &mat).unwrap_err().contains("concrete"));
+        assert!(!d.join("textures/custom/bogus_albedo.png").exists());
+        // Nothing was written by the failed calls.
+        assert!(!d.join("assets.toml").exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn builtin_names_need_force_and_reserved_names_are_refused() {
+        let d = tmp("manifold_forge_collision_test");
+        let r = mesh_recipe_from_template("npc_guard", "npc", "#fff", "#000", None, None).unwrap();
+        assert!(build_mesh_recipe(&d, &r).unwrap_err().contains("--force"));
+        let mut forced = r.clone();
+        forced.replace_builtin = true;
+        build_mesh_recipe(&d, &forced).expect("forced replacement");
+        let npc = NpcCreateParams {
+            slug: "scientist".into(),
+            display_name: None,
+            title: None,
+            faction: None,
+            role: "scholar".into(),
+            behavior: "idle".into(),
+            mesh_asset: None,
+            primary_color: "#fff".into(),
+            accent_color: "#000".into(),
+            greeting: None,
+            force: false,
+        };
+        assert!(create_npc_asset(&d, &npc).unwrap_err().contains("npc_scientist"));
+        let sfx = sfx_recipe_from_preset("portal_transition", "portal", None, None).unwrap();
+        assert!(build_sfx_recipe(&d, &sfx).is_err());
+        assert!(create_level_asset(&d, "zen_garden_sanctuary", "hybrid", "zen", false).is_err());
+        assert!(create_sky_asset(&d, "clear_daylight", "sunset", None, None, None, false).is_err());
+        for bad in ["con", "NUL", "com1", "Lpt9", "aux"] {
+            assert!(sanitize_slug(bad).is_err(), "{bad}");
+        }
+        assert!(sanitize_slug("console").is_ok() && sanitize_slug("com10").is_ok());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn nodes_with_different_cycle_lengths_never_freeze() {
+        let mut r = mesh_recipe_from_template("two_spinners", "prop", "#fff", "#000", None, None).unwrap();
+        r.nodes[0].anim_duration = 3.0;
+        r.nodes.push(MeshNodeRecipe {
+            name: "fast".into(),
+            parent: None,
+            position: [0.3, 0.0, 0.3],
+            anim: "spin_z".into(),
+            anim_duration: 0.5,
+            anim_amplitude: 0.0,
+        });
+        let mut p = part_base("box", "fast", "#fff", 0.5, 0.0);
+        p.size = [0.05, 0.3, 0.05];
+        r.parts.push(p);
+        let m = r.compile().unwrap();
+        assert_eq!(m.clip_count(), 1);
+        assert!((m.clip_duration(0) - 3.0).abs() < 1e-6);
+        let fast = &m.animations[0].channels[1];
+        // 6 cycles of 0.5 s across the 3 s clip: keys right up to the end.
+        assert!((fast.times.last().unwrap() - 3.0).abs() < 1e-5);
+        assert_eq!(fast.times.len(), 6 * 4 + 1);
+        // The fast spinner still moves in the second half of the clip.
+        let a = m.posed_triangles(0, 2.6);
+        let b = m.posed_triangles(0, 2.7);
+        assert_ne!(a.last().unwrap().v0, b.last().unwrap().v0);
+    }
+
+    #[test]
+    fn recipe_parent_must_exist_and_root_is_reserved() {
+        let mut r = mesh_recipe_from_template("parent_test", "prop", "#fff", "#000", None, None).unwrap();
+        r.nodes[0].parent = Some("rotr".into());
+        assert!(r.compile().unwrap_err().contains("rotr"));
+        r.nodes[0].parent = Some("root".into());
+        r.nodes[0].name = "root".into();
+        assert!(r.compile().is_err());
+    }
+
+    #[test]
+    fn forge_material_patterns_are_periodic_for_every_scale() {
+        // Seamless means texel(u, v) == texel(u + 1, v) == texel(u, v + 1).
+        for pattern in MATERIAL_PATTERNS {
+            for tile_scale in [2.0f32, 5.0, 6.0, 7.0, 13.0] {
+                let scale = (tile_scale.clamp(2.0, 24.0) * 0.5).round() * 2.0;
+                let period = (scale as i32).max(2);
+                let mut bad = 0;
+                for i in 0..400u32 {
+                    let u = ((i * 7919) % 997) as f32 / 997.0;
+                    let v = ((i * 104_729) % 991) as f32 / 991.0;
+                    let a = recipe_texel(pattern, scale, period, 9, u, v);
+                    for b in [recipe_texel(pattern, scale, period, 9, u + 1.0, v), recipe_texel(pattern, scale, period, 9, u, v + 1.0)] {
+                        let d = [(a.0 - b.0), (a.1 - b.1), (a.2 - b.2), (a.3 - b.3), (a.4 - b.4), (a.5 - b.5)]
+                            .iter()
+                            .fold(0.0f32, |m, x| m.max(x.abs()));
+                        if d > 1e-2 {
+                            bad += 1;
+                        }
+                    }
+                }
+                // A couple of samples may sit exactly on a hard edge and flip by rounding.
+                assert!(bad <= 4, "pattern '{pattern}' at scale {tile_scale} is not periodic ({bad}/800 samples differ)");
+            }
+        }
+    }
+
+    #[test]
+    fn forge_orm_alpha_is_the_emission_mask() {
+        let rec = MaterialRecipe {
+            slug: "glow".into(),
+            display_name: String::new(),
+            category: "custom".into(),
+            pattern: "neon".into(),
+            base_color: "#101010".into(),
+            secondary_color: "#00ffff".into(),
+            roughness: 0.5,
+            metallic: 0.2,
+            normal_strength: 1.5,
+            emissive: Some("cyan".into()),
+            tile_scale: 6.0,
+            seed: 9,
+            override_slot: None,
+            replace_builtin: false,
+        };
+        let (_, _, orm) = bake_recipe_pbr_maps(&rec, 64).unwrap();
+        let alphas: Vec<u8> = orm.chunks_exact(4).map(|p| p[3]).collect();
+        assert!(alphas.contains(&255) && alphas.contains(&0));
+    }
 }
