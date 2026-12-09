@@ -172,3 +172,59 @@ depth = 1
     assert_ne!(back, a, "the door behind leads elsewhere, not back to a");
     assert_ne!(back, cell);
 }
+
+const SELF_GLUE_LEVEL: &str = r#"
+name = "self glue"
+spawn = { room = "a", x = 0.5, y = 0.5 }
+[[rooms]]
+id = "a"
+width = 1
+depth = 1
+[[connections]]
+from_room = "a"
+from_side = "east"
+to_room = "a"
+to_side = "east"
+kind = "open"
+dz = 0.5
+"#;
+
+#[test]
+fn blueprint_self_glue_with_lift_is_an_error_not_a_panic() {
+    let bp = LevelBlueprint::from_toml_str(SELF_GLUE_LEVEL).unwrap();
+    let res = std::panic::catch_unwind(|| bp.compile());
+    let res = res.expect("compile must not panic");
+    assert!(res.is_err(), "self glue with dz must be rejected");
+}
+
+#[test]
+fn blueprint_offset_overflow_is_an_error_not_a_panic() {
+    let mut bp = LevelBlueprint::from_toml_str(ONE_WAY_LEVEL).unwrap();
+    bp.connections[0].from_offset = u32::MAX;
+    let res = std::panic::catch_unwind(|| bp.compile()).expect("compile must not panic");
+    assert!(res.is_err());
+    let mut bp = LevelBlueprint::from_toml_str(ONE_WAY_LEVEL).unwrap();
+    bp.connections[0].to_offset = u32::MAX - 1;
+    bp.connections[0].length = 4;
+    let res = std::panic::catch_unwind(|| bp.compile()).expect("compile must not panic");
+    assert!(res.is_err());
+}
+
+#[test]
+fn blueprint_huge_room_is_an_error() {
+    let mut bp = LevelBlueprint::from_toml_str(ONE_WAY_LEVEL).unwrap();
+    bp.rooms[0].width = u32::MAX;
+    bp.rooms[0].depth = u32::MAX;
+    let res = std::panic::catch_unwind(|| bp.compile()).expect("compile must not panic");
+    assert!(res.is_err());
+}
+
+#[test]
+fn clear_line_with_huge_or_infinite_length_does_not_panic() {
+    let world = compile(ONE_WAY_LEVEL);
+    let c = world.meta.spawn.cell;
+    for to in [[5.0e9, 0.5, 0.5], [f32::INFINITY, 0.5, 0.5], [f32::NAN, 0.5, 0.5]] {
+        let r = std::panic::catch_unwind(|| manifold_core::march::clear_line(&world, c, [0.5, 0.5, 0.5], to));
+        assert!(r.is_ok(), "clear_line panicked for {to:?}");
+    }
+}

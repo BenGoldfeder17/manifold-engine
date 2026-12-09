@@ -448,6 +448,9 @@ pub struct LevelBlueprint {
     pub rules: Vec<EventRuleDef>,
 }
 
+/// Upper bound on the total cell count of a compiled blueprint (guards against runaway sizes).
+pub const MAX_BLUEPRINT_CELLS: u64 = 1 << 22;
+
 fn default_fog_color() -> [f32; 3] {
     [0.04, 0.045, 0.055]
 }
@@ -487,10 +490,18 @@ impl LevelBlueprint {
         }
         let mut builder = WorldBuilder::new();
         let mut patches: HashMap<&str, Patch> = HashMap::new();
+        let mut total_cells: u64 = 0;
 
         for room in &self.rooms {
             if room.width == 0 || room.depth == 0 {
                 return Err(format!("room '{}' has zero width or depth", room.id));
+            }
+            total_cells += room.width as u64 * room.depth as u64;
+            if total_cells > MAX_BLUEPRINT_CELLS {
+                return Err(format!(
+                    "room '{}' brings the level to {total_cells} cells (limit {MAX_BLUEPRINT_CELLS})",
+                    room.id
+                ));
             }
             if patches.contains_key(room.id.as_str()) {
                 return Err(format!("duplicate room id '{}'", room.id));
@@ -558,7 +569,11 @@ impl LevelBlueprint {
                 .ok_or_else(|| format!("connection unknown to_room '{}'", conn.to_room))?;
             let sa = conn.from_side.index();
             let sb = conn.to_side.index();
-            if conn.from_offset + conn.length > pa.side_len(sa) {
+            let fits = |off: u32, side_len: u32| {
+                off.checked_add(conn.length)
+                    .is_some_and(|end| end <= side_len)
+            };
+            if !fits(conn.from_offset, pa.side_len(sa)) {
                 return Err(format!(
                     "connection on '{}' {:?} exceeds side length {}",
                     conn.from_room,
@@ -566,7 +581,7 @@ impl LevelBlueprint {
                     pa.side_len(sa)
                 ));
             }
-            if conn.to_offset + conn.length > pb.side_len(sb) {
+            if !fits(conn.to_offset, pb.side_len(sb)) {
                 return Err(format!(
                     "connection on '{}' {:?} exceeds side length {}",
                     conn.to_room,
@@ -574,30 +589,31 @@ impl LevelBlueprint {
                     pb.side_len(sb)
                 ));
             }
-            if conn.one_way {
-                for i in 0..conn.length {
-                    let a = pa.side_cell(sa, conn.from_offset + i);
-                    let j = if conn.flip {
-                        conn.to_offset + i
-                    } else {
-                        conn.to_offset + conn.length - 1 - i
-                    };
-                    let b = pb.side_cell(sb, j);
-                    builder.link_one_way(a, sa, b, sb, conn.kind, conn.flip, conn.dz);
+            if !conn.dz.is_finite() {
+                return Err(format!(
+                    "connection '{}' -> '{}' has a non-finite dz",
+                    conn.from_room, conn.to_room
+                ));
+            }
+            for i in 0..conn.length {
+                let a = pa.side_cell(sa, conn.from_offset + i);
+                let j = if conn.flip {
+                    conn.to_offset + i
+                } else {
+                    conn.to_offset + conn.length - 1 - i
+                };
+                let b = pb.side_cell(sb, j);
+                if a == b && sa == sb && conn.dz != 0.0 {
+                    return Err(format!(
+                        "connection '{}' {:?} glues an edge of cell {a} to itself with nonzero dz={}",
+                        conn.from_room, conn.from_side, conn.dz
+                    ));
                 }
-            } else {
-                builder.seam(
-                    pa,
-                    sa,
-                    conn.from_offset,
-                    pb,
-                    sb,
-                    conn.to_offset,
-                    conn.length,
-                    conn.kind,
-                    conn.flip,
-                    conn.dz,
-                );
+                if conn.one_way {
+                    builder.link_one_way(a, sa, b, sb, conn.kind, conn.flip, conn.dz);
+                } else {
+                    builder.link_ex(a, sa, b, sb, conn.kind, conn.flip, conn.dz);
+                }
             }
         }
 
