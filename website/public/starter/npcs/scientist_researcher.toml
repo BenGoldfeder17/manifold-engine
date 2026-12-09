@@ -1,0 +1,34 @@
+id = "scientist_researcher"
+display_name = "Dr. Elena Vance"
+title = "Lead Manifold Physicist"
+faction = "Aether Science"
+role = "quest_giver"
+disposition = "friendly"
+default_behavior = "idle"
+mesh_asset = "npc_scientist"
+health = 100.0
+move_speed = 1.15
+voice_sfx = "npc_voice_synth_friendly"
+portrait_color = [
+    56,
+    204,
+    248,
+]
+greeting = "Welcome to Aether. Our portal telemetry needs field calibration."
+
+[[sample_dialogue]]
+id = "root"
+text = "Our manifold sensors detected metric distortion in the eastern wing. Can you inspect the Obelisk Core?"
+
+[[sample_dialogue.choices]]
+label = "I will calibrate the Obelisk Core."
+
+[[sample_dialogue.choices.actions]]
+type = "start_quest"
+quest_id = "calibrate_manifold"
+title = "Calibrate the Manifold Core"
+objective = "Interact with the Obelisk Core in the east chamber"
+
+[[sample_dialogue.choices]]
+label = "Just passing through."
+actions = []

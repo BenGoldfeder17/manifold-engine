@@ -1,0 +1,25 @@
+id = 55
+slug = "neon_magenta"
+category = "scifi"
+display_name = "Emissive Cyberpunk Magenta Neon Trim"
+base_color = [
+    0.96,
+    0.18,
+    0.68,
+]
+secondary_color = [
+    0.14,
+    0.14,
+    0.18,
+]
+roughness = 0.22
+metallic = 0.35
+normal_strength = 1.0
+emissive = [
+    2.4,
+    0.28,
+    1.45,
+]
+albedo_map = "textures/neon_magenta_albedo.png"
+normal_map = "textures/neon_magenta_normal.png"
+orm_map = "textures/neon_magenta_orm.png"

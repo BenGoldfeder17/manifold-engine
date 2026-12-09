@@ -1,0 +1,22 @@
+id = "companion_drone"
+display_name = "ECHO-9"
+title = "Autonomous Portal Companion"
+faction = "Player Ally"
+role = "companion"
+disposition = "friendly"
+default_behavior = "follow_player"
+mesh_asset = "npc_companion_drone"
+health = 140.0
+move_speed = 1.95
+voice_sfx = "npc_greet_chime"
+portrait_color = [
+    56,
+    245,
+    192,
+]
+greeting = "ECHO-9 online! Following your lead through Euclidean and Non-Euclidean space."
+
+[[sample_dialogue]]
+id = "root"
+text = "Telemetry synced! I can stay close on patrol or hold position while you scout ahead."
+choices = []

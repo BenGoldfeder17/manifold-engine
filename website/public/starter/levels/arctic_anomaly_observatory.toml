@@ -1,0 +1,402 @@
+name = "Borealis Arctic Anomaly Observatory"
+geometry_mode = "hybrid"
+seed = 4096
+unit_meters = 2.0
+post_profile = "cinematic_filmic"
+fog_color = [
+    0.05,
+    0.1,
+    0.14,
+]
+fog_density = 0.024
+light_color = [
+    0.88,
+    0.97,
+    1.0,
+]
+triggers = []
+doors = []
+rules = []
+
+[sky]
+enabled = true
+zenith_color = [
+    0.02,
+    0.08,
+    0.18,
+]
+horizon_color = [
+    0.12,
+    0.42,
+    0.5,
+]
+sun_dir = [
+    -0.42,
+    0.56,
+    0.7138627,
+]
+sun_color = [
+    0.68,
+    0.9,
+    1.0,
+]
+sun_intensity = 1.15
+
+[spawn]
+room = "glacier_landing"
+x = 0.8
+y = 2.5
+yaw_deg = 0.0
+
+[[rooms]]
+id = "glacier_landing"
+width = 5
+depth = 5
+floor_z = 0.0
+ceil_z = 2.2
+floor_mat = "snow_pack"
+wall_mat = "glacier_ice"
+ceil_mat = "sky"
+open_sky = true
+light_every = 0
+zone = 0
+pillars = [
+    [
+    1,
+    1,
+],
+    [
+    4,
+    4,
+],
+]
+props = []
+
+[[rooms.decals]]
+x = 2
+y = 2
+kind = "footprints"
+seed = 0
+
+[[rooms.decals]]
+x = 3
+y = 2
+kind = "footprints"
+seed = 1
+
+[[rooms]]
+id = "borealis_dome"
+width = 5
+depth = 5
+floor_z = 0.0
+ceil_z = 1.85
+floor_mat = "anodized_titanium"
+wall_mat = "rune_stone"
+ceil_mat = "holo_glass"
+open_sky = false
+light_every = 2
+zone = 1
+pillars = [
+    [
+    2,
+    1,
+],
+    [
+    3,
+    4,
+],
+]
+
+[[rooms.props]]
+x = 1
+y = 0
+kind = "server_rack"
+rotation_quarter_turns = 0
+
+[[rooms.decals]]
+x = 2
+y = 2
+kind = "rune_circle"
+seed = 2
+
+[[connections]]
+from_room = "glacier_landing"
+from_side = "east"
+from_offset = 2
+to_room = "borealis_dome"
+to_side = "west"
+to_offset = 2
+length = 1
+kind = "arch"
+flip = false
+dz = 0.0
+one_way = false
+
+[[exits]]
+room = "borealis_dome"
+side = "east"
+offset = 2
+exit_sign = true
+
+[[signs]]
+room = "borealis_dome"
+side = "north"
+offset = 2
+decor = "sector_map"
+seed = 0
+
+[[signs]]
+room = "borealis_dome"
+side = "south"
+offset = 2
+decor = "medbay_cross"
+seed = 1
+
+[[showcases]]
+name = "arctic_camp"
+
+[showcases.pose]
+room = "glacier_landing"
+x = 0.8
+y = 2.5
+yaw_deg = 0.0
+
+[[actors]]
+id = "camp_fire"
+archetype = "animated_prop"
+room = "glacier_landing"
+x = 2.5
+y = 2.1
+z_offset = 0.0
+yaw_deg = 0.0
+scale = 1.0
+mesh_asset = "campfire_pit"
+audio_asset = "ambient_tavern_hearth"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "glacier_radar"
+archetype = "animated_prop"
+room = "glacier_landing"
+x = 3.9
+y = 3.9
+z_offset = 0.0
+yaw_deg = -120.0
+scale = 1.0
+mesh_asset = "radar_dish"
+tag = "interactable"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "arctic_pine"
+archetype = "static_prop"
+room = "glacier_landing"
+x = 1.0
+y = 4.0
+z_offset = 0.0
+yaw_deg = 0.0
+scale = 1.0
+mesh_asset = "pine_tree"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "dome_crystal_tree"
+archetype = "animated_prop"
+room = "borealis_dome"
+x = 2.5
+y = 2.5
+z_offset = 0.0
+yaw_deg = 0.0
+scale = 1.0
+mesh_asset = "crystal_tree"
+tag = "objective_beacon"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "dome_teleporter"
+archetype = "animated_prop"
+room = "borealis_dome"
+x = 3.9
+y = 1.2
+z_offset = 0.0
+yaw_deg = 0.0
+scale = 1.0
+mesh_asset = "teleporter_pad"
+audio_asset = "portal_transition"
+tag = "interactable"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[npcs]]
+id = "npc_polar_scout"
+name = "Scout T. Mercer"
+title = "Polar Anomaly Recon"
+faction = "Threshold Survey"
+role = "quest_giver"
+disposition = "friendly"
+behavior = "idle"
+room = "glacier_landing"
+x = 2.2
+y = 3.0
+yaw_deg = -135.0
+scale = 1.0
+mesh_asset = "npc_hazmat_scout"
+health = 120.0
+move_speed = 1.25
+interact_radius = 2.1
+sight_range = 7.0
+waypoints = []
+greeting = "Warm up by the campfire—the aurora interference inside the Borealis Dome is off the charts!"
+quest_id = "borealis_scan"
+quest_title = "Scan the Borealis Crystal Anomaly"
+quest_objective = "Speak with Dr. Maya Lin inside the Borealis Dome"
+voice_sfx = "npc_voice_synth_friendly"
+portrait_color = [
+    248,
+    212,
+    54,
+]
+
+[[npcs.dialogue]]
+id = "root"
+text = "The crystalline tree inside the Borealis Dome is resonating with polar magnetic lines. Can you scan it and check Dr. Lin's telemetry?"
+
+[[npcs.dialogue.choices]]
+label = "I'll inspect the Borealis Dome."
+
+[[npcs.dialogue.choices.actions]]
+type = "start_quest"
+quest_id = "borealis_scan"
+title = "Scan the Borealis Crystal Anomaly"
+objective = "Speak with Dr. Maya Lin inside the Borealis Dome"
+
+[[npcs.dialogue.choices.actions]]
+type = "play_sfx"
+slug = "npc_quest_accepted"
+
+[[npcs.dialogue.choices]]
+label = "Stay warm out here."
+actions = []
+
+[[npcs]]
+id = "npc_dr_maya"
+name = "Dr. Maya Lin"
+title = "Cryo-Biomedical Specialist"
+faction = "Medical Division"
+role = "merchant"
+disposition = "friendly"
+behavior = "idle"
+room = "borealis_dome"
+x = 1.4
+y = 3.4
+yaw_deg = -45.0
+scale = 1.0
+mesh_asset = "npc_medic"
+health = 100.0
+move_speed = 1.15
+interact_radius = 2.1
+sight_range = 6.0
+waypoints = []
+greeting = "Step out of the arctic chill—let me check your vitals."
+voice_sfx = "npc_voice_synth_friendly"
+portrait_color = [
+    62,
+    224,
+    152,
+]
+
+[[npcs.dialogue]]
+id = "root"
+text = "The crystal tree's harmonics actually stabilize thermal drop. Need a bio-stim before you head east?"
+
+[[npcs.dialogue.choices]]
+label = "Restore Health & Complete Borealis Scan"
+
+[[npcs.dialogue.choices.actions]]
+type = "heal_player"
+amount = 100.0
+
+[[npcs.dialogue.choices.actions]]
+type = "complete_quest"
+quest_id = "borealis_scan"
+reward_item = "aurora_prism"
+
+[[npcs.dialogue.choices.actions]]
+type = "play_sfx"
+slug = "npc_quest_complete"
+
+[[lights]]
+id = "campfire_warm_glow"
+room = "glacier_landing"
+x = 2.5
+y = 2.1
+z = 0.45
+color = [
+    1.0,
+    0.56,
+    0.16,
+]
+intensity = 3.8
+radius = 5.0
+flicker = 0.28
+spot_dir = [
+    0.0,
+    0.0,
+    0.0,
+]
+spot_cos = 0.0
+
+[[lights]]
+id = "borealis_crystal_cyan"
+room = "borealis_dome"
+x = 2.5
+y = 2.5
+z = 1.1
+color = [
+    0.24,
+    0.9,
+    1.0,
+]
+intensity = 3.6
+radius = 5.5
+flicker = 0.05
+spot_dir = [
+    0.0,
+    0.0,
+    0.0,
+]
+spot_cos = 0.0

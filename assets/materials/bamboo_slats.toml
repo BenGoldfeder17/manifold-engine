@@ -1,0 +1,25 @@
+id = 40
+slug = "bamboo_slats"
+category = "wood"
+display_name = "Vertical Zen Spa Bamboo Slats"
+base_color = [
+    0.74,
+    0.6,
+    0.34,
+]
+secondary_color = [
+    0.48,
+    0.36,
+    0.18,
+]
+roughness = 0.42
+metallic = 0.0
+normal_strength = 1.9
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/bamboo_slats_albedo.png"
+normal_map = "textures/bamboo_slats_normal.png"
+orm_map = "textures/bamboo_slats_orm.png"

@@ -1,0 +1,22 @@
+id = "hazmat_scout"
+display_name = "Scout T. Mercer"
+title = "Async Liminal Recon"
+faction = "Threshold Survey"
+role = "quest_giver"
+disposition = "cautious"
+default_behavior = "wander"
+mesh_asset = "npc_hazmat_scout"
+health = 110.0
+move_speed = 1.3
+voice_sfx = "npc_voice_synth_friendly"
+portrait_color = [
+    248,
+    212,
+    54,
+]
+greeting = "Don't trust the east corridor—it mirrored my compass twice!"
+
+[[sample_dialogue]]
+id = "root"
+text = "Listen closely: if the fluorescent hum pitches down, a Sentinel is patrolling the pocket chamber."
+choices = []

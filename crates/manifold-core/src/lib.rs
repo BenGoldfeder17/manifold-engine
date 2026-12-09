@@ -30,7 +30,9 @@ pub mod view;
 pub mod wgsl;
 pub mod world;
 
-pub use blueprint::{CardinalSide, ConnectionBlueprint, LevelBlueprint, RoomBlueprint};
+pub use blueprint::{
+    BlueprintNpcDef, CardinalSide, ConnectionBlueprint, LevelBlueprint, RoomBlueprint,
+};
 pub use builder::{Anchor, AnchorKind, Patch, Piece, PieceFn, PieceParams, Port, WorldBuilder};
 pub use gpu::{GpuCell, LIGHTS_PER_CELL, LightBake, LightRef, pack_cell, pack_cells};
 pub use march::{Hit, Surf, clear_line, march};
@@ -46,6 +48,7 @@ pub use view::{
     PostProfile, SoundAt, SoundCue, SoundKind, SpriteInst, hear,
 };
 pub use world::{
-    ActorSpawnDef, Cell, CellId, Edge, EdgeKind, GeometryMode, LevelMeta, Light, NO_CELL, Plane,
-    Pose, SkySettings, World,
+    ActorSpawnDef, Cell, CellId, DialogueChoiceDef, DialogueNodeDef, Edge, EdgeKind, GeometryMode,
+    LevelMeta, Light, NO_CELL, NpcBehavior, NpcDisposition, NpcRole, NpcSpawnDef, Plane, Pose,
+    SkySettings, World,
 };

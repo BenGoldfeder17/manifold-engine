@@ -1,0 +1,22 @@
+id = "sanctum_archivist"
+display_name = "Archivist Orin"
+title = "Keeper of Impossible Halls"
+faction = "Arcane Order"
+role = "scholar"
+disposition = "friendly"
+default_behavior = "idle"
+mesh_asset = "npc_archivist"
+health = 100.0
+move_speed = 1.0
+voice_sfx = "npc_voice_synth_scholar"
+portrait_color = [
+    180,
+    110,
+    255,
+]
+greeting = "The north archway folds five rooms into one. Step lightly."
+
+[[sample_dialogue]]
+id = "root"
+text = "Ordinary compasses spin inside the TARDIS Reliquary. Claim the ancient blade to harmonize the threshold."
+choices = []

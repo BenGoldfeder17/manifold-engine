@@ -1,0 +1,25 @@
+id = 39
+slug = "terrazzo"
+category = "luxury_stone"
+display_name = "Polished Venetian Speckled Terrazzo"
+base_color = [
+    0.84,
+    0.82,
+    0.78,
+]
+secondary_color = [
+    0.36,
+    0.48,
+    0.56,
+]
+roughness = 0.19
+metallic = 0.04
+normal_strength = 0.8
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/terrazzo_albedo.png"
+normal_map = "textures/terrazzo_normal.png"
+orm_map = "textures/terrazzo_orm.png"

@@ -1,0 +1,39 @@
+id = "golden_desert_noon"
+display_name = "Golden Desert Oasis Noon"
+description = "Blazing high-contrast azure zenith over sun-bleached sandstone dunes"
+post_profile = "clean_modern"
+fog_color = [
+    0.14,
+    0.11,
+    0.07,
+]
+fog_density = 0.016
+light_color = [
+    1.0,
+    0.95,
+    0.84,
+]
+
+[sky]
+enabled = true
+zenith_color = [
+    0.08,
+    0.3,
+    0.74,
+]
+horizon_color = [
+    0.92,
+    0.8,
+    0.58,
+]
+sun_dir = [
+    0.3,
+    0.24,
+    0.9232551,
+]
+sun_color = [
+    1.0,
+    0.95,
+    0.82,
+]
+sun_intensity = 3.25

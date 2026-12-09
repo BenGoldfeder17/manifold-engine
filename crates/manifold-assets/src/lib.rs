@@ -1,15 +1,16 @@
 //! # Manifold Assets (`manifold-assets`)
 //!
-//! Unreal-style code-and-data asset pipeline and 206-file Starter Content Pack for **Manifold Engine**:
+//! Unreal-style code-and-data asset pipeline and 440+ file Starter Content Pack for **Manifold Engine**:
 //! - glTF 2.0 / `.glb` 3D mesh & animation importer and binary `.glb` exporter (`gltf_mesh`).
-//! - 40 built-in multi-genre 3D `.glb` models across Sci-Fi, Architectural, Industrial, Office/Liminal,
-//!   Fantasy/Dungeon, and Nature/Characters (`mesh_catalog`).
+//! - 100 built-in multi-genre 3D `.glb` models across Sci-Fi, Architectural, Industrial, Office/Liminal,
+//!   Fantasy/Dungeon, Nature, and 12 Articulated Animated NPC Rigs (`mesh_catalog` + `mesh_catalog_ext`).
 //! - Stackless skip-pointer SAH BVH builder, portal-boundary duplicator, and CPU ray-BVH twin (`bvh`).
-//! - 32-Material band-limited procedural PBR WGSL shader library & seamless `256x256` Albedo / Normal / ORM
+//! - 64-Material band-limited procedural PBR WGSL shader library & seamless `256x256` Albedo / Normal / ORM
 //!   multi-channel `.png` texture baker (`materials`).
-//! - Procedural RGBA8 wall decor (`4x4`), floor decal (`4x3`), billboard sprite (`6x3x4`) atlases,
-//!   bitmap font, and HUD renderer (`atlas`).
-//! - `AssetRegistry` & `bake_starter_content` 206-file Starter Content Pack generator (`starter`).
+//! - Procedural RGBA8 wall decor (`4x6` / 24 tiles), floor decal (`4x5` / 20 tiles), billboard sprite
+//!   (14 kinds) atlases, bitmap font, and HUD renderer (`atlas`).
+//! - `AssetRegistry`, 12 reusable NPC templates, 14 sky presets, 8 multi-genre playable levels, and
+//!   `bake_starter_content` Starter Content Pack generator (`starter` + `starter_ext`).
 
 #![forbid(unsafe_code)]
 
@@ -19,7 +20,9 @@ pub mod gltf_mesh;
 pub mod materials;
 pub mod math;
 pub mod mesh_catalog;
+pub mod mesh_catalog_ext;
 pub mod starter;
+pub mod starter_ext;
 
 pub use atlas::{
     AtlasImage, AtlasRect, SPRITE_COLS, SPRITE_ROWS, SPRITE_TILE_H, SPRITE_TILE_W, decal_atlas,
@@ -46,6 +49,10 @@ pub use starter::{
     starter_medieval_sanctum_blueprint, starter_non_euclidean_blueprint,
     starter_scifi_reactor_blueprint,
 };
+pub use starter_ext::{
+    NpcTemplateAsset, NpcTemplateManifestEntry, builtin_npc_templates,
+    starter_arctic_observatory_blueprint, starter_nexus_citadel_blueprint,
+};
 
 #[cfg(test)]
 mod tests {
@@ -53,9 +60,9 @@ mod tests {
     use manifold_core::validate::validate;
 
     #[test]
-    fn pbr_32_materials_wgsl_validates_in_naga() {
+    fn pbr_64_materials_wgsl_validates_in_naga() {
         let defs = builtin_material_defs();
-        assert_eq!(defs.len(), 32);
+        assert_eq!(defs.len(), 64);
 
         let mut src = manifold_core::wgsl::prelude();
         src.push_str(materials_wgsl());
@@ -63,7 +70,7 @@ mod tests {
             r#"
 @compute @workgroup_size(1)
 fn main() {
-    for (var id: u32 = 0u; id < 32u; id = id + 1u) {
+    for (var id: u32 = 0u; id < 64u; id = id + 1u) {
         var m: MatIn;
         m.mat = id;
         m.surf = 0u;
@@ -80,7 +87,7 @@ fn main() {
 }
 "#,
         );
-        naga::front::wgsl::parse_str(&src).expect("32-material PBR WGSL library must parse cleanly");
+        naga::front::wgsl::parse_str(&src).expect("64-material PBR WGSL library must parse cleanly");
     }
 
     #[test]
@@ -93,9 +100,9 @@ fn main() {
     }
 
     #[test]
-    fn all_40_starter_glb_models_build_bvh_and_roundtrip_gltf() {
+    fn all_100_starter_glb_models_build_bvh_and_roundtrip_gltf() {
         let catalog = builtin_mesh_catalog();
-        assert_eq!(catalog.len(), 40);
+        assert_eq!(catalog.len(), 100);
         for mesh in &catalog {
             assert!(
                 !mesh.rest_bvh.tris.is_empty(),
@@ -113,9 +120,9 @@ fn main() {
     }
 
     #[test]
-    fn all_6_starter_level_blueprints_compile_and_validate() {
+    fn all_8_starter_level_blueprints_compile_and_validate() {
         let levels = starter_level_catalog();
-        assert_eq!(levels.len(), 6);
+        assert_eq!(levels.len(), 8);
         let reg = AssetRegistry::builtin_starter();
         for (slug, _, bp) in levels {
             let world = bp
@@ -134,6 +141,14 @@ fn main() {
                         "blueprint '{slug}' references unknown mesh '{mesh_id}'"
                     );
                 }
+            }
+            for npc in &world.meta.npcs {
+                assert!(
+                    reg.mesh(&npc.mesh_asset).is_some(),
+                    "blueprint '{slug}' NPC '{}' references unknown mesh '{}'",
+                    npc.id,
+                    npc.mesh_asset
+                );
             }
         }
     }

@@ -1,0 +1,25 @@
+id = 45
+slug = "leather_tufted"
+category = "interior"
+display_name = "Quilted Espresso Chesterfield Leather"
+base_color = [
+    0.28,
+    0.16,
+    0.1,
+]
+secondary_color = [
+    0.14,
+    0.07,
+    0.04,
+]
+roughness = 0.44
+metallic = 0.02
+normal_strength = 2.3
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/leather_tufted_albedo.png"
+normal_map = "textures/leather_tufted_normal.png"
+orm_map = "textures/leather_tufted_orm.png"

@@ -335,6 +335,52 @@ destructible = false
 explosive_radius = 0.0
 explosive_force = 0.0
 
+[[npcs]]
+id = "npc_museum_curator"
+name = "AURA-7"
+title = "Pantheon Museum Docent"
+faction = "Pantheon Trust"
+role = "villager"
+disposition = "friendly"
+behavior = "idle"
+room = "grand_rotunda"
+x = 2.2
+y = 1.6
+yaw_deg = 145.0
+scale = 1.0
+mesh_asset = "npc_android_guide"
+health = 120.0
+move_speed = 1.25
+interact_radius = 2.1
+sight_range = 6.5
+waypoints = []
+greeting = "Welcome to the Pantheon Marble Museum. Enjoy the golden-hour Sculpture Garden to the east!"
+voice_sfx = "npc_voice_synth_friendly"
+portrait_color = [
+    108,
+    228,
+    255,
+]
+
+[[npcs.dialogue]]
+id = "root"
+text = "This rotunda pairs Carrara marble with ray-traced golden-hour sunlight spilling from the Sculpture Garden. Continue east to the Noir Gallery to complete the tour."
+
+[[npcs.dialogue.choices]]
+label = "Log Curated Gallery Tour"
+
+[[npcs.dialogue.choices.actions]]
+type = "set_objective"
+text = "TOUR THE SCULPTURE GARDEN & NOIR GALLERY EXIT"
+
+[[npcs.dialogue.choices.actions]]
+type = "play_sfx"
+slug = "npc_greet_chime"
+
+[[npcs.dialogue.choices]]
+label = "Thank you, AURA-7."
+actions = []
+
 [[lights]]
 id = "noir_gallery_accent"
 room = "noir_gallery"

@@ -1,0 +1,876 @@
+name = "Nexus Citadel — Living NPC Hub & Archive"
+geometry_mode = "hybrid"
+seed = 3001
+unit_meters = 2.0
+post_profile = "cinematic_filmic"
+fog_color = [
+    0.05,
+    0.08,
+    0.12,
+]
+fog_density = 0.016
+light_color = [
+    1.0,
+    0.97,
+    0.92,
+]
+
+[sky]
+enabled = true
+zenith_color = [
+    0.06,
+    0.16,
+    0.42,
+]
+horizon_color = [
+    0.46,
+    0.62,
+    0.82,
+]
+sun_dir = [
+    0.46,
+    0.38,
+    0.8024961,
+]
+sun_color = [
+    1.0,
+    0.92,
+    0.78,
+]
+sun_intensity = 1.55
+
+[spawn]
+room = "citadel_concourse"
+x = 0.7
+y = 2.5
+yaw_deg = 0.0
+
+[[rooms]]
+id = "citadel_concourse"
+width = 6
+depth = 5
+floor_z = 0.0
+ceil_z = 2.1
+floor_mat = "terrazzo"
+wall_mat = "travertine"
+ceil_mat = "sky"
+open_sky = true
+light_every = 0
+zone = 0
+pillars = [
+    [
+    2,
+    1,
+],
+    [
+    4,
+    1,
+],
+    [
+    2,
+    4,
+],
+    [
+    4,
+    4,
+],
+]
+
+[[rooms.props]]
+x = 1
+y = 0
+kind = "kiosk_booth"
+rotation_quarter_turns = 0
+
+[[rooms.props]]
+x = 4
+y = 0
+kind = "counter"
+rotation_quarter_turns = 0
+
+[[rooms.decals]]
+x = 3
+y = 2
+kind = "helipad_h"
+seed = 0
+
+[[rooms.decals]]
+x = 2
+y = 3
+kind = "petal_scatter"
+seed = 1
+
+[[rooms]]
+id = "cyber_bazaar"
+width = 5
+depth = 5
+floor_z = 0.0
+ceil_z = 1.75
+floor_mat = "basalt_hex"
+wall_mat = "anodized_titanium"
+ceil_mat = "hex_energy_grid"
+open_sky = false
+light_every = 2
+zone = 1
+pillars = [
+    [
+    2,
+    2,
+],
+    [
+    3,
+    3,
+],
+]
+
+[[rooms.props]]
+x = 1
+y = 4
+kind = "display_case"
+rotation_quarter_turns = 0
+
+[[rooms.props]]
+x = 3
+y = 0
+kind = "counter"
+rotation_quarter_turns = 2
+
+[[rooms.decals]]
+x = 2
+y = 1
+kind = "cable_bundle"
+seed = 0
+
+[[rooms.decals]]
+x = 1
+y = 2
+kind = "energy_scorch"
+seed = 2
+
+[[rooms]]
+id = "folded_archive"
+width = 5
+depth = 3
+floor_z = 0.0
+ceil_z = 1.8
+floor_mat = "mosaic_tile"
+wall_mat = "mahogany"
+ceil_mat = "brass_trim"
+open_sky = false
+light_every = 2
+zone = 2
+pillars = [[
+    2,
+    1,
+]]
+
+[[rooms.props]]
+x = 0
+y = 2
+kind = "bookcase"
+rotation_quarter_turns = 0
+
+[[rooms.props]]
+x = 4
+y = 2
+kind = "bookcase"
+rotation_quarter_turns = 0
+
+[[rooms.decals]]
+x = 2
+y = 1
+kind = "summon_sigil"
+seed = 3
+
+[[connections]]
+from_room = "citadel_concourse"
+from_side = "east"
+from_offset = 2
+to_room = "cyber_bazaar"
+to_side = "west"
+to_offset = 2
+length = 1
+kind = "wide"
+flip = false
+dz = 0.0
+one_way = false
+
+[[connections]]
+from_room = "citadel_concourse"
+from_side = "north"
+from_offset = 3
+to_room = "folded_archive"
+to_side = "south"
+to_offset = 2
+length = 1
+kind = "arch"
+flip = true
+dz = 0.0
+one_way = false
+
+[[exits]]
+room = "cyber_bazaar"
+side = "east"
+offset = 2
+exit_sign = true
+
+[[signs]]
+room = "citadel_concourse"
+side = "south"
+offset = 2
+decor = "npc_bulletin"
+seed = 0
+
+[[signs]]
+room = "citadel_concourse"
+side = "west"
+offset = 3
+decor = "sector_map"
+seed = 1
+
+[[signs]]
+room = "cyber_bazaar"
+side = "north"
+offset = 2
+decor = "neon_sign"
+seed = 2
+
+[[signs]]
+room = "folded_archive"
+side = "north"
+offset = 2
+decor = "arcane_banner"
+seed = 0
+
+[[showcases]]
+name = "citadel_plaza"
+
+[showcases.pose]
+room = "citadel_concourse"
+x = 0.9
+y = 2.5
+yaw_deg = 0.0
+
+[[showcases]]
+name = "cyber_bazaar_view"
+
+[showcases.pose]
+room = "cyber_bazaar"
+x = 0.8
+y = 2.5
+yaw_deg = 0.0
+
+[[actors]]
+id = "plaza_gazebo"
+archetype = "static_prop"
+room = "citadel_concourse"
+x = 3.1
+y = 2.5
+z_offset = 0.0
+yaw_deg = 0.0
+scale = 1.0
+mesh_asset = "fountain_basin"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "plaza_oak"
+archetype = "static_prop"
+room = "citadel_concourse"
+x = 1.0
+y = 4.1
+z_offset = 0.0
+yaw_deg = 20.0
+scale = 1.0
+mesh_asset = "oak_tree"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "plaza_bench"
+archetype = "static_prop"
+room = "citadel_concourse"
+x = 2.2
+y = 3.9
+z_offset = 0.0
+yaw_deg = -90.0
+scale = 1.0
+mesh_asset = "park_bench"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "plaza_hoverbike"
+archetype = "static_prop"
+room = "citadel_concourse"
+x = 4.8
+y = 4.0
+z_offset = 0.0
+yaw_deg = -140.0
+scale = 1.0
+mesh_asset = "hover_bike"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "bazaar_vending"
+archetype = "static_prop"
+room = "cyber_bazaar"
+x = 0.7
+y = 0.7
+z_offset = 0.0
+yaw_deg = 45.0
+scale = 1.0
+mesh_asset = "vending_machine"
+tag = "interactable"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "bazaar_arcade"
+archetype = "animated_prop"
+room = "cyber_bazaar"
+x = 4.2
+y = 0.8
+z_offset = 0.0
+yaw_deg = 135.0
+scale = 1.0
+mesh_asset = "arcade_cabinet"
+tag = "interactable"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "bazaar_billboard"
+archetype = "animated_prop"
+room = "cyber_bazaar"
+x = 4.2
+y = 4.1
+z_offset = 0.0
+yaw_deg = -135.0
+scale = 1.0
+mesh_asset = "neon_billboard"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "archive_data_core"
+archetype = "animated_prop"
+room = "folded_archive"
+x = 3.6
+y = 1.5
+z_offset = 0.0
+yaw_deg = 0.0
+scale = 1.0
+mesh_asset = "data_core"
+audio_asset = "powerup_collect"
+tag = "pickup"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[npcs]]
+id = "npc_dr_vance"
+name = "Dr. Elena Vance"
+title = "Lead Manifold Physicist"
+faction = "Aether Science"
+role = "quest_giver"
+disposition = "friendly"
+behavior = "idle"
+room = "citadel_concourse"
+x = 2.0
+y = 2.2
+yaw_deg = 165.0
+scale = 1.0
+mesh_asset = "npc_scientist"
+health = 120.0
+move_speed = 1.2
+interact_radius = 2.1
+sight_range = 6.5
+waypoints = []
+greeting = "Welcome to Nexus Citadel! Could you retrieve the Quantum Data Core from the Folded Archive?"
+quest_id = "citadel_data_core"
+quest_title = "Recover the Folded Archive Core"
+quest_objective = "Enter the North Folded Archive and collect archive_data_core"
+voice_sfx = "npc_voice_synth_friendly"
+portrait_color = [
+    56,
+    204,
+    248,
+]
+
+[[npcs.dialogue]]
+id = "root"
+text = "Welcome to Nexus Citadel! Our Folded Archive to the north reverses portal chirality, and our Quantum Data Core is stranded inside. Can you retrieve it?"
+
+[[npcs.dialogue.choices]]
+label = "Accept Quest: Retrieve the Quantum Data Core"
+next_node = "accepted"
+
+[[npcs.dialogue.choices.actions]]
+type = "start_quest"
+quest_id = "citadel_data_core"
+title = "Recover the Folded Archive Core"
+objective = "Enter the North Folded Archive and collect archive_data_core"
+
+[[npcs.dialogue.choices.actions]]
+type = "play_sfx"
+slug = "npc_quest_accepted"
+
+[[npcs.dialogue.choices]]
+label = "Deliver Quantum Data Core (Complete Quest)"
+next_node = "completed"
+require_item = "archive_data_core"
+
+[[npcs.dialogue.choices.actions]]
+type = "complete_quest"
+quest_id = "citadel_data_core"
+reward_item = "citadel_passkey"
+
+[[npcs.dialogue.choices.actions]]
+type = "unlock_door"
+door_id = "bazaar_gate"
+
+[[npcs.dialogue.choices.actions]]
+type = "open_door"
+door_id = "bazaar_gate"
+
+[[npcs.dialogue.choices.actions]]
+type = "play_sfx"
+slug = "npc_quest_complete"
+
+[[npcs.dialogue.choices]]
+label = "Tell me about the Cyber Bazaar."
+next_node = "bazaar_info"
+actions = []
+
+[[npcs.dialogue.choices]]
+label = "Goodbye for now."
+actions = []
+
+[[npcs.dialogue]]
+id = "accepted"
+text = "Excellent! Step through the north archway—ECHO-9 can escort you if you ask it to follow."
+choices = []
+
+[[npcs.dialogue]]
+id = "completed"
+text = "Outstanding work! I've issued your Citadel Passkey and opened the East Cyber Bazaar gate."
+choices = []
+
+[[npcs.dialogue]]
+id = "bazaar_info"
+text = "Vex Solari trades trauma kits and energy cells there, and Zero-Bit monitors the station's holographic grid."
+
+[[npcs.dialogue.choices]]
+label = "Back to main topics"
+next_node = "root"
+actions = []
+
+[[npcs]]
+id = "npc_echo_companion"
+name = "ECHO-9"
+title = "Portal Companion Drone"
+faction = "Player Ally"
+role = "companion"
+disposition = "friendly"
+behavior = "follow_player"
+room = "citadel_concourse"
+x = 2.4
+y = 3.5
+yaw_deg = -65.0
+scale = 1.0
+mesh_asset = "npc_companion_drone"
+health = 150.0
+move_speed = 2.0
+interact_radius = 2.0
+sight_range = 8.0
+waypoints = []
+greeting = "ECHO-9 synced! Ready to follow you across any portal seam."
+voice_sfx = "npc_greet_chime"
+portrait_color = [
+    56,
+    245,
+    192,
+]
+
+[[npcs.dialogue]]
+id = "root"
+text = "Navigation arrays online! Would you like me to follow closely or hold position here in the Concourse?"
+
+[[npcs.dialogue.choices]]
+label = "Follow me through the Citadel"
+
+[[npcs.dialogue.choices.actions]]
+type = "set_npc_behavior"
+npc_id = "npc_echo_companion"
+behavior = "follow_player"
+
+[[npcs.dialogue.choices.actions]]
+type = "show_message"
+text = "ECHO-9 IS NOW FOLLOWING YOU"
+duration = 2.5
+
+[[npcs.dialogue.choices]]
+label = "Hold position here"
+
+[[npcs.dialogue.choices.actions]]
+type = "set_npc_behavior"
+npc_id = "npc_echo_companion"
+behavior = "idle"
+
+[[npcs.dialogue.choices.actions]]
+type = "show_message"
+text = "ECHO-9 HOLDING POSITION"
+duration = 2.5
+
+[[npcs]]
+id = "npc_merchant_vex"
+name = "Vex Solari"
+title = "Quartermaster & Supplies"
+faction = "Free Traders"
+role = "merchant"
+disposition = "friendly"
+behavior = "idle"
+room = "citadel_concourse"
+x = 4.4
+y = 1.2
+yaw_deg = 135.0
+scale = 1.0
+mesh_asset = "npc_merchant"
+health = 120.0
+move_speed = 1.1
+interact_radius = 2.1
+sight_range = 6.0
+waypoints = []
+greeting = "Stocking up before the Bazaar? Best med-gel in the sector!"
+voice_sfx = "npc_voice_synth_merchant"
+portrait_color = [
+    248,
+    198,
+    66,
+]
+
+[[npcs.dialogue]]
+id = "root"
+text = "Welcome traveler! I carry restorative field stimulants and calibrated portal beacons."
+
+[[npcs.dialogue.choices]]
+label = "Apply Field Med-Gel (+50 HP)"
+
+[[npcs.dialogue.choices.actions]]
+type = "heal_player"
+amount = 50.0
+
+[[npcs.dialogue.choices.actions]]
+type = "play_sfx"
+slug = "heal_chime"
+
+[[npcs.dialogue.choices.actions]]
+type = "show_message"
+text = "VEX APPLIED MED-GEL (+50 HP)"
+duration = 2.4
+
+[[npcs.dialogue.choices]]
+label = "Take Complimentary Survey Beacon"
+
+[[npcs.dialogue.choices.actions]]
+type = "give_item"
+item = "survey_beacon"
+
+[[npcs.dialogue.choices.actions]]
+type = "play_sfx"
+slug = "powerup_collect"
+
+[[npcs.dialogue.choices]]
+label = "Thanks, I'm all set."
+actions = []
+
+[[npcs]]
+id = "npc_guard_dax"
+name = "Officer Dax Sterling"
+title = "Citadel Patrol"
+faction = "Citadel Guard"
+role = "guard"
+disposition = "friendly"
+behavior = "patrol"
+room = "citadel_concourse"
+x = 5.0
+y = 2.8
+yaw_deg = 180.0
+scale = 1.0
+mesh_asset = "npc_guard"
+health = 160.0
+move_speed = 1.3
+interact_radius = 2.0
+sight_range = 7.0
+greeting = "Citadel Concourse secure. Stay sharp near the Folded Archive."
+voice_sfx = "npc_voice_synth_friendly"
+portrait_color = [
+    86,
+    168,
+    250,
+]
+
+[[npcs.waypoints]]
+room = "citadel_concourse"
+x = 5.0
+y = 1.5
+yaw_deg = 90.0
+
+[[npcs.waypoints]]
+room = "citadel_concourse"
+x = 5.0
+y = 3.6
+yaw_deg = -90.0
+
+[[npcs.dialogue]]
+id = "root"
+text = "Patrol loop active. If any rogue constructs breach from the Bazaar, I'll intercept them."
+choices = []
+
+[[npcs]]
+id = "npc_hacker_zero"
+name = "Zero-Bit"
+title = "Cyber-Grid Netrunner"
+faction = "Neon Syndicate"
+role = "scholar"
+disposition = "neutral"
+behavior = "idle"
+room = "cyber_bazaar"
+x = 2.4
+y = 3.4
+yaw_deg = -90.0
+scale = 1.0
+mesh_asset = "npc_cyber_hacker"
+health = 100.0
+move_speed = 1.25
+interact_radius = 2.1
+sight_range = 6.0
+waypoints = []
+greeting = "Careful—this bazaar runs pure ray-traced neon reflections."
+voice_sfx = "npc_voice_synth_merchant"
+portrait_color = [
+    248,
+    74,
+    192,
+]
+
+[[npcs.dialogue]]
+id = "root"
+text = "Every hex tile overhead is live WGSL emissive geometry. Need me to ping the east exit?"
+
+[[npcs.dialogue.choices]]
+label = "Highlight the East Exit"
+
+[[npcs.dialogue.choices.actions]]
+type = "set_objective"
+text = "EXIT VIA EAST CYBER BAZAAR PORTAL"
+
+[[npcs.dialogue.choices.actions]]
+type = "play_sfx"
+slug = "terminal_chime"
+
+[[npcs]]
+id = "npc_archive_orin"
+name = "Archivist Orin"
+title = "Folded Vault Keeper"
+faction = "Arcane Order"
+role = "scholar"
+disposition = "friendly"
+behavior = "idle"
+room = "folded_archive"
+x = 1.3
+y = 1.5
+yaw_deg = 0.0
+scale = 1.0
+mesh_asset = "npc_archivist"
+health = 110.0
+move_speed = 1.0
+interact_radius = 2.1
+sight_range = 6.0
+waypoints = []
+greeting = "Notice how your left and right flipped upon entering this vault?"
+voice_sfx = "npc_voice_synth_scholar"
+portrait_color = [
+    184,
+    118,
+    255,
+]
+
+[[npcs.dialogue]]
+id = "root"
+text = "The Quantum Data Core floats just east of here. Return it to Dr. Vance to unlock the Cyber Bazaar."
+choices = []
+
+[[lights]]
+id = "bazaar_magenta_neon"
+room = "cyber_bazaar"
+x = 4.0
+y = 4.0
+z = 1.1
+color = [
+    1.0,
+    0.24,
+    0.74,
+]
+intensity = 3.4
+radius = 5.5
+flicker = 0.06
+spot_dir = [
+    0.0,
+    0.0,
+    0.0,
+]
+spot_cos = 0.0
+
+[[lights]]
+id = "bazaar_cyan_neon"
+room = "cyber_bazaar"
+x = 1.2
+y = 1.2
+z = 1.05
+color = [
+    0.16,
+    0.9,
+    1.0,
+]
+intensity = 3.2
+radius = 5.2
+flicker = 0.03
+spot_dir = [
+    0.0,
+    0.0,
+    0.0,
+]
+spot_cos = 0.0
+
+[[lights]]
+id = "archive_gold_glow"
+room = "folded_archive"
+x = 3.5
+y = 1.5
+z = 0.85
+color = [
+    1.0,
+    0.8,
+    0.3,
+]
+intensity = 3.0
+radius = 4.8
+flicker = 0.05
+spot_dir = [
+    0.0,
+    0.0,
+    0.0,
+]
+spot_cos = 0.0
+
+[[triggers]]
+id = "citadel_welcome_trigger"
+room = "citadel_concourse"
+x = 1.5
+y = 2.5
+radius = 1.1
+once = true
+event_tag = "citadel_welcome"
+
+[[doors]]
+id = "bazaar_gate"
+room = "citadel_concourse"
+side = "east"
+offset = 2
+locked = true
+open = false
+required_item = "citadel_passkey"
+open_kind = "wide"
+closed_kind = "wall"
+
+[[rules]]
+id = "citadel_intro_rule"
+once = true
+
+[rules.when]
+type = "on_trigger_entered"
+trigger_id = "citadel_welcome_trigger"
+
+[[rules.actions]]
+type = "show_message"
+text = "NEXUS CITADEL — PRESS [E] NEAR NPCS TO TALK · [TAB] OPEN CODEX"
+duration = 4.0
+
+[[rules.actions]]
+type = "set_objective"
+text = "SPEAK WITH DR. ELENA VANCE [E] IN CITADEL CONCOURSE"
+
+[[rules]]
+id = "pickup_archive_data_core"
+once = true
+
+[rules.when]
+type = "on_actor_interacted"
+actor_id = "archive_data_core"
+
+[[rules.actions]]
+type = "give_item"
+item = "archive_data_core"
+
+[[rules.actions]]
+type = "play_sfx"
+slug = "powerup_collect"
+
+[[rules.actions]]
+type = "show_message"
+text = "QUANTUM DATA CORE RECOVERED — RETURN TO DR. ELENA VANCE"
+duration = 4.0
+
+[[rules.actions]]
+type = "set_objective"
+text = "RETURN QUANTUM DATA CORE TO DR. ELENA VANCE IN CONCOURSE"

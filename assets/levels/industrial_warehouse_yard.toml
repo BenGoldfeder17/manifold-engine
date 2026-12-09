@@ -357,6 +357,57 @@ destructible = false
 explosive_radius = 0.0
 explosive_force = 0.0
 
+[[npcs]]
+id = "npc_yard_foreman"
+name = "Foreman Vance"
+title = "Foundry Logistics Lead"
+faction = "Foundry Works"
+role = "quest_giver"
+disposition = "friendly"
+behavior = "idle"
+room = "loading_bay"
+x = 1.5
+y = 1.6
+yaw_deg = 135.0
+scale = 1.0
+mesh_asset = "npc_engineer"
+health = 130.0
+move_speed = 1.2
+interact_radius = 2.1
+sight_range = 6.5
+waypoints = []
+greeting = "Watch your aim around the volatile red barrels—try firing plasma [LMB] or tossing crates [RMB]!"
+quest_id = "foundry_blast_test"
+quest_title = "Foundry Physics Blast Test"
+quest_objective = "Detonate the volatile barrel with plasma [LMB] and exit east"
+voice_sfx = "npc_voice_synth_merchant"
+portrait_color = [
+    248,
+    162,
+    58,
+]
+
+[[npcs.dialogue]]
+id = "root"
+text = "We're testing rigid-body debris shockwaves in the loading bay. Detonate the volatile red barrel safely, then exit east through the Asphalt Freight Yard."
+
+[[npcs.dialogue.choices]]
+label = "Accept Safety Test: Detonate Volatile Barrel"
+
+[[npcs.dialogue.choices.actions]]
+type = "start_quest"
+quest_id = "foundry_blast_test"
+title = "Foundry Physics Blast Test"
+objective = "Detonate the volatile barrel with plasma [LMB] and exit east"
+
+[[npcs.dialogue.choices.actions]]
+type = "play_sfx"
+slug = "npc_quest_accepted"
+
+[[npcs.dialogue.choices]]
+label = "Got it, thanks."
+actions = []
+
 [[lights]]
 id = "warehouse_sodium_glow"
 room = "loading_bay"

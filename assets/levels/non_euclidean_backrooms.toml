@@ -265,6 +265,52 @@ destructible = true
 explosive_radius = 0.0
 explosive_force = 0.0
 
+[[npcs]]
+id = "npc_backrooms_scout"
+name = "Scout R. Mercer"
+title = "Hazmat Anomaly Mapper"
+faction = "Async Research"
+role = "scholar"
+disposition = "friendly"
+behavior = "idle"
+room = "yellow_foyer"
+x = 0.7
+y = 2.3
+yaw_deg = -45.0
+scale = 1.0
+mesh_asset = "npc_hazmat_scout"
+health = 110.0
+move_speed = 1.25
+interact_radius = 2.0
+sight_range = 6.0
+waypoints = []
+greeting = "Watch your compass—the East corridor loops back mirrored through the North wall!"
+voice_sfx = "npc_voice_synth_scholar"
+portrait_color = [
+    236,
+    206,
+    62,
+]
+
+[[npcs.dialogue]]
+id = "root"
+text = "You're inside a Möbius portal fold. Walk East to flip your chirality, or head South into the Pocket Sanctum to reach the exit."
+
+[[npcs.dialogue.choices]]
+label = "Mark Pocket Sanctum Exit on HUD"
+
+[[npcs.dialogue.choices.actions]]
+type = "set_objective"
+text = "EXPLORE MÖBIUS LOOP OR EXIT VIA SOUTH POCKET SANCTUM"
+
+[[npcs.dialogue.choices.actions]]
+type = "play_sfx"
+slug = "npc_greet_chime"
+
+[[npcs.dialogue.choices]]
+label = "Thanks, stay safe."
+actions = []
+
 [[lights]]
 id = "crt_phosphor_glow"
 room = "pocket_sanctum"

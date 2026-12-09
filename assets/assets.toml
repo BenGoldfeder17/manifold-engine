@@ -1,5 +1,5 @@
 engine_version = "0.1.0"
-total_files = 218
+total_files = 447
 audio_center_manifest = "audio/audio_center.toml"
 level_playlist_manifest = "levels/level_playlist.toml"
 atlases = [
@@ -328,6 +328,486 @@ target_height = 0.9
 animated = false
 description = "Unreal-style 1.80m (0.90 cell) articulated scale-reference humanoid mannequin"
 
+[[meshes]]
+id = "npc_scientist"
+category = "npcs"
+path = "meshes/npc_scientist.glb"
+target_height = 0.92
+animated = true
+description = "Animated research scientist NPC in white lab coat holding glowing cyan data tablet"
+
+[[meshes]]
+id = "npc_guard"
+category = "npcs"
+path = "meshes/npc_guard.glb"
+target_height = 0.96
+animated = true
+description = "Animated tactical facility security guard NPC with armor pauldrons & amber visor"
+
+[[meshes]]
+id = "npc_merchant"
+category = "npcs"
+path = "meshes/npc_merchant.glb"
+target_height = 0.92
+animated = true
+description = "Animated cloaked trade merchant NPC with supply pack & glowing amber lantern"
+
+[[meshes]]
+id = "npc_engineer"
+category = "npcs"
+path = "meshes/npc_engineer.glb"
+target_height = 0.93
+animated = true
+description = "Animated high-visibility industrial technician NPC with hard hat & hydraulic wrench"
+
+[[meshes]]
+id = "npc_medic"
+category = "npcs"
+path = "meshes/npc_medic.glb"
+target_height = 0.92
+animated = true
+description = "Animated field trauma medic NPC with crimson emblem armor & glowing bio-heal pack"
+
+[[meshes]]
+id = "npc_archivist"
+category = "npcs"
+path = "meshes/npc_archivist.glb"
+target_height = 0.96
+animated = true
+description = "Animated arcane sanctum archivist NPC with orbiting glowing runic grimoire"
+
+[[meshes]]
+id = "npc_knight"
+category = "npcs"
+path = "meshes/npc_knight.glb"
+target_height = 0.98
+animated = true
+description = "Animated armored paladin knight NPC with steel kite shield & crimson helm plume"
+
+[[meshes]]
+id = "npc_android_guide"
+category = "npcs"
+path = "meshes/npc_android_guide.glb"
+target_height = 0.92
+animated = true
+description = "Animated porcelain-and-cyan holographic concierge android NPC"
+
+[[meshes]]
+id = "npc_hazmat_scout"
+category = "npcs"
+path = "meshes/npc_hazmat_scout.glb"
+target_height = 0.94
+animated = true
+description = "Animated yellow Backrooms hazmat explorer NPC with twin oxygen tanks & headlamp"
+
+[[meshes]]
+id = "npc_wanderer"
+category = "npcs"
+path = "meshes/npc_wanderer.glb"
+target_height = 0.94
+animated = true
+description = "Animated hooded non-Euclidean nomad NPC carrying a glowing compass staff"
+
+[[meshes]]
+id = "npc_cyber_hacker"
+category = "npcs"
+path = "meshes/npc_cyber_hacker.glb"
+target_height = 0.91
+animated = true
+description = "Animated cyberpunk netrunner NPC with neon magenta AR visor & glowing wrist deck"
+
+[[meshes]]
+id = "npc_companion_drone"
+category = "npcs"
+path = "meshes/npc_companion_drone.glb"
+target_height = 0.74
+animated = true
+description = "Animated friendly AI companion sphere with orbiting emerald-cyan halo ring"
+
+[[meshes]]
+id = "plasma_conduit"
+category = "scifi"
+path = "meshes/plasma_conduit.glb"
+target_height = 1.24
+animated = true
+description = "Animated vertical plasma energy conduit tower"
+
+[[meshes]]
+id = "teleporter_pad"
+category = "scifi"
+path = "meshes/teleporter_pad.glb"
+target_height = 0.48
+animated = true
+description = "Animated quantum teleportation disc pad"
+
+[[meshes]]
+id = "server_tower"
+category = "scifi"
+path = "meshes/server_tower.glb"
+target_height = 1.12
+animated = false
+description = "Tall mainframe server blade cabinet with cyan status LEDs"
+
+[[meshes]]
+id = "radar_dish"
+category = "scifi"
+path = "meshes/radar_dish.glb"
+target_height = 1.18
+animated = true
+description = "Rotating parabolic deep-space telemetry radar dish"
+
+[[meshes]]
+id = "airlock_console"
+category = "scifi"
+path = "meshes/airlock_console.glb"
+target_height = 0.72
+animated = false
+description = "Angled bulkhead airlock override terminal with dual screens"
+
+[[meshes]]
+id = "vending_machine"
+category = "scifi"
+path = "meshes/vending_machine.glb"
+target_height = 1.04
+animated = false
+description = "Illuminated cyber-plaza beverage & synth-snack vending kiosk"
+
+[[meshes]]
+id = "neon_billboard"
+category = "scifi"
+path = "meshes/neon_billboard.glb"
+target_height = 1.1
+animated = true
+description = "Animated cyberpunk freestanding neon holo-billboard"
+
+[[meshes]]
+id = "hover_bike"
+category = "scifi"
+path = "meshes/hover_bike.glb"
+target_height = 0.58
+animated = false
+description = "Sleek parked anti-grav courier hoverbike with cyan thrusters"
+
+[[meshes]]
+id = "data_core"
+category = "scifi"
+path = "meshes/data_core.glb"
+target_height = 0.68
+animated = true
+description = "Levitating rotating quantum data cube on plinth"
+
+[[meshes]]
+id = "stasis_tube"
+category = "scifi"
+path = "meshes/stasis_tube.glb"
+target_height = 1.15
+animated = false
+description = "Vertical glass specimen stasis cylinder with glowing bioluminescent core"
+
+[[meshes]]
+id = "gothic_pillar"
+category = "architectural"
+path = "meshes/gothic_pillar.glb"
+target_height = 1.4
+animated = false
+description = "Clustered gothic cathedral stone pier with carved capital"
+
+[[meshes]]
+id = "iron_railing"
+category = "architectural"
+path = "meshes/iron_railing.glb"
+target_height = 0.56
+animated = false
+description = "Wrought-iron architectural balustrade railing section"
+
+[[meshes]]
+id = "stone_stair_block"
+category = "architectural"
+path = "meshes/stone_stair_block.glb"
+target_height = 0.48
+animated = false
+description = "Three-tier carved limestone architectural stair block"
+
+[[meshes]]
+id = "park_bench"
+category = "architectural"
+path = "meshes/park_bench.glb"
+target_height = 0.48
+animated = false
+description = "Slatted oak & cast-iron courtyard plaza bench"
+
+[[meshes]]
+id = "clock_tower_dial"
+category = "architectural"
+path = "meshes/clock_tower_dial.glb"
+target_height = 0.64
+animated = true
+description = "Animated brass courtyard clock dial with rotating hand"
+
+[[meshes]]
+id = "gazebo_pavilion"
+category = "architectural"
+path = "meshes/gazebo_pavilion.glb"
+target_height = 1.48
+animated = false
+description = "Octagonal classical stone courtyard gazebo canopy"
+
+[[meshes]]
+id = "stone_statue"
+category = "architectural"
+path = "meshes/stone_statue.glb"
+target_height = 1.16
+animated = false
+description = "Classical white marble museum sculpture bust on tiered plinth"
+
+[[meshes]]
+id = "bridge_span"
+category = "architectural"
+path = "meshes/bridge_span.glb"
+target_height = 0.42
+animated = false
+description = "Arched timber and iron decorative courtyard footbridge"
+
+[[meshes]]
+id = "shipping_container"
+category = "industrial"
+path = "meshes/shipping_container.glb"
+target_height = 0.98
+animated = false
+description = "Corrugated teal steel intermodal freight container"
+
+[[meshes]]
+id = "generator_unit"
+category = "industrial"
+path = "meshes/generator_unit.glb"
+target_height = 0.78
+animated = true
+description = "Animated yellow diesel power generator with exhaust stack"
+
+[[meshes]]
+id = "conveyor_roller"
+category = "industrial"
+path = "meshes/conveyor_roller.glb"
+target_height = 0.38
+animated = true
+description = "Factory roller conveyor belt section"
+
+[[meshes]]
+id = "welding_tank"
+category = "industrial"
+path = "meshes/welding_tank.glb"
+target_height = 0.78
+animated = false
+description = "Pressurized twin oxygen-acetylene welding gas cylinder cart"
+
+[[meshes]]
+id = "toolbox_chest"
+category = "industrial"
+path = "meshes/toolbox_chest.glb"
+target_height = 0.66
+animated = false
+description = "Crimson rolling mechanics multi-drawer tool chest"
+
+[[meshes]]
+id = "warning_beacon"
+category = "industrial"
+path = "meshes/warning_beacon.glb"
+target_height = 0.76
+animated = true
+description = "Rotating amber industrial hazard strobe beacon"
+
+[[meshes]]
+id = "crane_hoist"
+category = "industrial"
+path = "meshes/crane_hoist.glb"
+target_height = 1.24
+animated = false
+description = "Overhead yellow gantry crane beam and steel hook"
+
+[[meshes]]
+id = "fuel_silo"
+category = "industrial"
+path = "meshes/fuel_silo.glb"
+target_height = 1.28
+animated = false
+description = "Cylindrical pressurized chemical storage silo with support struts"
+
+[[meshes]]
+id = "sofa_couch"
+category = "office"
+path = "meshes/sofa_couch.glb"
+target_height = 0.52
+animated = false
+description = "Plush modern lounge three-seat sofa with walnut feet"
+
+[[meshes]]
+id = "bookshelf_tall"
+category = "office"
+path = "meshes/bookshelf_tall.glb"
+target_height = 1.18
+animated = false
+description = "Tall mahogany library bookcase stocked with colorful volumes"
+
+[[meshes]]
+id = "conference_table"
+category = "office"
+path = "meshes/conference_table.glb"
+target_height = 0.46
+animated = false
+description = "Glass-and-walnut executive briefing conference table"
+
+[[meshes]]
+id = "water_cooler"
+category = "office"
+path = "meshes/water_cooler.glb"
+target_height = 0.78
+animated = false
+description = "Office breakroom water dispenser with translucent blue jug"
+
+[[meshes]]
+id = "elevator_panel"
+category = "office"
+path = "meshes/elevator_panel.glb"
+target_height = 0.82
+animated = false
+description = "Brushed steel elevator call column with illuminated floor display"
+
+[[meshes]]
+id = "arcade_cabinet"
+category = "office"
+path = "meshes/arcade_cabinet.glb"
+target_height = 1.04
+animated = true
+description = "Retro synthwave arcade cabinet with glowing marquee"
+
+[[meshes]]
+id = "grand_piano"
+category = "office"
+path = "meshes/grand_piano.glb"
+target_height = 0.68
+animated = false
+description = "Glossy ebony concert grand piano with ivory keyboard"
+
+[[meshes]]
+id = "bed_frame"
+category = "office"
+path = "meshes/bed_frame.glb"
+target_height = 0.46
+animated = false
+description = "Quarters timber bed frame with folded linens and pillow"
+
+[[meshes]]
+id = "iron_chandelier"
+category = "fantasy"
+path = "meshes/iron_chandelier.glb"
+target_height = 0.44
+animated = true
+description = "Rotating wrought-iron cathedral candle chandelier"
+
+[[meshes]]
+id = "cauldron_brew"
+category = "fantasy"
+path = "meshes/cauldron_brew.glb"
+target_height = 0.54
+animated = true
+description = "Bubbling emerald alchemist iron cauldron"
+
+[[meshes]]
+id = "bookshelf_arcane"
+category = "fantasy"
+path = "meshes/bookshelf_arcane.glb"
+target_height = 1.2
+animated = false
+description = "Carved dark oak arcane library shelves with glowing runes"
+
+[[meshes]]
+id = "weapon_rack"
+category = "fantasy"
+path = "meshes/weapon_rack.glb"
+target_height = 0.88
+animated = false
+description = "Timber armory rack holding three forged steel broadswords"
+
+[[meshes]]
+id = "throne_chair"
+category = "fantasy"
+path = "meshes/throne_chair.glb"
+target_height = 1.12
+animated = false
+description = "High-backed gilded obsidian & crimson velvet royal throne"
+
+[[meshes]]
+id = "gargoyle_perch"
+category = "fantasy"
+path = "meshes/gargoyle_perch.glb"
+target_height = 0.96
+animated = false
+description = "Winged dark granite sentinel gargoyle on carved plinth"
+
+[[meshes]]
+id = "portal_mirror"
+category = "fantasy"
+path = "meshes/portal_mirror.glb"
+target_height = 1.24
+animated = true
+description = "Gilded full-length non-Euclidean portal mirror frame"
+
+[[meshes]]
+id = "anvil_forge"
+category = "fantasy"
+path = "meshes/anvil_forge.glb"
+target_height = 0.56
+animated = false
+description = "Heavy forged iron blacksmith anvil on oak stump"
+
+[[meshes]]
+id = "oak_tree"
+category = "nature"
+path = "meshes/oak_tree.glb"
+target_height = 1.56
+animated = false
+description = "Broad-canopy deciduous courtyard oak tree"
+
+[[meshes]]
+id = "palm_tree"
+category = "nature"
+path = "meshes/palm_tree.glb"
+target_height = 1.54
+animated = false
+description = "Slender tropical oasis courtyard palm tree with frond crown"
+
+[[meshes]]
+id = "crystal_tree"
+category = "nature"
+path = "meshes/crystal_tree.glb"
+target_height = 1.36
+animated = true
+description = "Animated glowing bioluminescent crystalline sanctuary tree"
+
+[[meshes]]
+id = "mushroom_cluster"
+category = "nature"
+path = "meshes/mushroom_cluster.glb"
+target_height = 0.46
+animated = false
+description = "Glowing cavern bioluminescent azure mushroom cluster"
+
+[[meshes]]
+id = "campfire_pit"
+category = "nature"
+path = "meshes/campfire_pit.glb"
+target_height = 0.44
+animated = true
+description = "Animated stone-ringed outdoor campfire with flickering embers"
+
+[[meshes]]
+id = "lily_pad_rock"
+category = "nature"
+path = "meshes/lily_pad_rock.glb"
+target_height = 0.36
+animated = false
+description = "Mossy zen garden stone surrounded by floating lotus pads"
+
 [[materials]]
 id = 0
 slug = "concrete"
@@ -616,6 +1096,294 @@ albedo_map = "textures/lava_ember_albedo.png"
 normal_map = "textures/lava_ember_normal.png"
 orm_map = "textures/lava_ember_orm.png"
 
+[[materials]]
+id = 32
+slug = "slate_roof"
+category = "architectural"
+path = "materials/slate_roof.toml"
+albedo_map = "textures/slate_roof_albedo.png"
+normal_map = "textures/slate_roof_normal.png"
+orm_map = "textures/slate_roof_orm.png"
+
+[[materials]]
+id = 33
+slug = "travertine"
+category = "luxury_stone"
+path = "materials/travertine.toml"
+albedo_map = "textures/travertine_albedo.png"
+normal_map = "textures/travertine_normal.png"
+orm_map = "textures/travertine_orm.png"
+
+[[materials]]
+id = 34
+slug = "basalt_hex"
+category = "masonry"
+path = "materials/basalt_hex.toml"
+albedo_map = "textures/basalt_hex_albedo.png"
+normal_map = "textures/basalt_hex_normal.png"
+orm_map = "textures/basalt_hex_orm.png"
+
+[[materials]]
+id = 35
+slug = "mosaic_tile"
+category = "luxury_stone"
+path = "materials/mosaic_tile.toml"
+albedo_map = "textures/mosaic_tile_albedo.png"
+normal_map = "textures/mosaic_tile_normal.png"
+orm_map = "textures/mosaic_tile_orm.png"
+
+[[materials]]
+id = 36
+slug = "stucco_cream"
+category = "architectural"
+path = "materials/stucco_cream.toml"
+albedo_map = "textures/stucco_cream_albedo.png"
+normal_map = "textures/stucco_cream_normal.png"
+orm_map = "textures/stucco_cream_orm.png"
+
+[[materials]]
+id = 37
+slug = "acoustic_foam"
+category = "interior"
+path = "materials/acoustic_foam.toml"
+albedo_map = "textures/acoustic_foam_albedo.png"
+normal_map = "textures/acoustic_foam_normal.png"
+orm_map = "textures/acoustic_foam_orm.png"
+
+[[materials]]
+id = 38
+slug = "subway_tile"
+category = "architectural"
+path = "materials/subway_tile.toml"
+albedo_map = "textures/subway_tile_albedo.png"
+normal_map = "textures/subway_tile_normal.png"
+orm_map = "textures/subway_tile_orm.png"
+
+[[materials]]
+id = 39
+slug = "terrazzo"
+category = "luxury_stone"
+path = "materials/terrazzo.toml"
+albedo_map = "textures/terrazzo_albedo.png"
+normal_map = "textures/terrazzo_normal.png"
+orm_map = "textures/terrazzo_orm.png"
+
+[[materials]]
+id = 40
+slug = "bamboo_slats"
+category = "wood"
+path = "materials/bamboo_slats.toml"
+albedo_map = "textures/bamboo_slats_albedo.png"
+normal_map = "textures/bamboo_slats_normal.png"
+orm_map = "textures/bamboo_slats_orm.png"
+
+[[materials]]
+id = 41
+slug = "mahogany"
+category = "wood"
+path = "materials/mahogany.toml"
+albedo_map = "textures/mahogany_albedo.png"
+normal_map = "textures/mahogany_normal.png"
+orm_map = "textures/mahogany_orm.png"
+
+[[materials]]
+id = 42
+slug = "weathered_timber"
+category = "wood"
+path = "materials/weathered_timber.toml"
+albedo_map = "textures/weathered_timber_albedo.png"
+normal_map = "textures/weathered_timber_normal.png"
+orm_map = "textures/weathered_timber_orm.png"
+
+[[materials]]
+id = 43
+slug = "velvet_crimson"
+category = "interior"
+path = "materials/velvet_crimson.toml"
+albedo_map = "textures/velvet_crimson_albedo.png"
+normal_map = "textures/velvet_crimson_normal.png"
+orm_map = "textures/velvet_crimson_orm.png"
+
+[[materials]]
+id = 44
+slug = "tatami_mat"
+category = "interior"
+path = "materials/tatami_mat.toml"
+albedo_map = "textures/tatami_mat_albedo.png"
+normal_map = "textures/tatami_mat_normal.png"
+orm_map = "textures/tatami_mat_orm.png"
+
+[[materials]]
+id = 45
+slug = "leather_tufted"
+category = "interior"
+path = "materials/leather_tufted.toml"
+albedo_map = "textures/leather_tufted_albedo.png"
+normal_map = "textures/leather_tufted_normal.png"
+orm_map = "textures/leather_tufted_orm.png"
+
+[[materials]]
+id = 46
+slug = "corrugated_metal"
+category = "metals"
+path = "materials/corrugated_metal.toml"
+albedo_map = "textures/corrugated_metal_albedo.png"
+normal_map = "textures/corrugated_metal_normal.png"
+orm_map = "textures/corrugated_metal_orm.png"
+
+[[materials]]
+id = 47
+slug = "brass_trim"
+category = "metals"
+path = "materials/brass_trim.toml"
+albedo_map = "textures/brass_trim_albedo.png"
+normal_map = "textures/brass_trim_normal.png"
+orm_map = "textures/brass_trim_orm.png"
+
+[[materials]]
+id = 48
+slug = "chrome_ribbed"
+category = "metals"
+path = "materials/chrome_ribbed.toml"
+albedo_map = "textures/chrome_ribbed_albedo.png"
+normal_map = "textures/chrome_ribbed_normal.png"
+orm_map = "textures/chrome_ribbed_orm.png"
+
+[[materials]]
+id = 49
+slug = "anodized_titanium"
+category = "metals"
+path = "materials/anodized_titanium.toml"
+albedo_map = "textures/anodized_titanium_albedo.png"
+normal_map = "textures/anodized_titanium_normal.png"
+orm_map = "textures/anodized_titanium_orm.png"
+
+[[materials]]
+id = 50
+slug = "cast_iron"
+category = "metals"
+path = "materials/cast_iron.toml"
+albedo_map = "textures/cast_iron_albedo.png"
+normal_map = "textures/cast_iron_normal.png"
+orm_map = "textures/cast_iron_orm.png"
+
+[[materials]]
+id = 51
+slug = "chainlink_grate"
+category = "industrial"
+path = "materials/chainlink_grate.toml"
+albedo_map = "textures/chainlink_grate_albedo.png"
+normal_map = "textures/chainlink_grate_normal.png"
+orm_map = "textures/chainlink_grate_orm.png"
+
+[[materials]]
+id = 52
+slug = "hex_energy_grid"
+category = "scifi"
+path = "materials/hex_energy_grid.toml"
+albedo_map = "textures/hex_energy_grid_albedo.png"
+normal_map = "textures/hex_energy_grid_normal.png"
+orm_map = "textures/hex_energy_grid_orm.png"
+
+[[materials]]
+id = 53
+slug = "circuit_board"
+category = "scifi"
+path = "materials/circuit_board.toml"
+albedo_map = "textures/circuit_board_albedo.png"
+normal_map = "textures/circuit_board_normal.png"
+orm_map = "textures/circuit_board_orm.png"
+
+[[materials]]
+id = 54
+slug = "holo_glass"
+category = "scifi"
+path = "materials/holo_glass.toml"
+albedo_map = "textures/holo_glass_albedo.png"
+normal_map = "textures/holo_glass_normal.png"
+orm_map = "textures/holo_glass_orm.png"
+
+[[materials]]
+id = 55
+slug = "neon_magenta"
+category = "scifi"
+path = "materials/neon_magenta.toml"
+albedo_map = "textures/neon_magenta_albedo.png"
+normal_map = "textures/neon_magenta_normal.png"
+orm_map = "textures/neon_magenta_orm.png"
+
+[[materials]]
+id = 56
+slug = "rune_stone"
+category = "fantasy"
+path = "materials/rune_stone.toml"
+albedo_map = "textures/rune_stone_albedo.png"
+normal_map = "textures/rune_stone_normal.png"
+orm_map = "textures/rune_stone_orm.png"
+
+[[materials]]
+id = 57
+slug = "bio_chitin"
+category = "scifi"
+path = "materials/bio_chitin.toml"
+albedo_map = "textures/bio_chitin_albedo.png"
+normal_map = "textures/bio_chitin_normal.png"
+orm_map = "textures/bio_chitin_orm.png"
+
+[[materials]]
+id = 58
+slug = "snow_pack"
+category = "nature"
+path = "materials/snow_pack.toml"
+albedo_map = "textures/snow_pack_albedo.png"
+normal_map = "textures/snow_pack_normal.png"
+orm_map = "textures/snow_pack_orm.png"
+
+[[materials]]
+id = 59
+slug = "glacier_ice"
+category = "nature"
+path = "materials/glacier_ice.toml"
+albedo_map = "textures/glacier_ice_albedo.png"
+normal_map = "textures/glacier_ice_normal.png"
+orm_map = "textures/glacier_ice_orm.png"
+
+[[materials]]
+id = 60
+slug = "desert_sand"
+category = "nature"
+path = "materials/desert_sand.toml"
+albedo_map = "textures/desert_sand_albedo.png"
+normal_map = "textures/desert_sand_normal.png"
+orm_map = "textures/desert_sand_orm.png"
+
+[[materials]]
+id = 61
+slug = "mossy_stone"
+category = "nature"
+path = "materials/mossy_stone.toml"
+albedo_map = "textures/mossy_stone_albedo.png"
+normal_map = "textures/mossy_stone_normal.png"
+orm_map = "textures/mossy_stone_orm.png"
+
+[[materials]]
+id = 62
+slug = "water_ripple"
+category = "nature"
+path = "materials/water_ripple.toml"
+albedo_map = "textures/water_ripple_albedo.png"
+normal_map = "textures/water_ripple_normal.png"
+orm_map = "textures/water_ripple_orm.png"
+
+[[materials]]
+id = 63
+slug = "obsidian_glass"
+category = "nature"
+path = "materials/obsidian_glass.toml"
+albedo_map = "textures/obsidian_glass_albedo.png"
+normal_map = "textures/obsidian_glass_normal.png"
+orm_map = "textures/obsidian_glass_orm.png"
+
 [[audio]]
 id = "ambient_fluorescent_hum"
 category = "ambience"
@@ -756,6 +1524,118 @@ path = "audio/vhs_tape_glitch.wav"
 duration_secs = 0.5
 description = "Analog camcorder tracking tear & CRT static burst"
 
+[[audio]]
+id = "npc_greet_chime"
+category = "npc"
+path = "audio/npc_greet_chime.wav"
+duration_secs = 0.42
+description = "Warm friendly two-note NPC conversation greeting chime"
+
+[[audio]]
+id = "npc_voice_synth_friendly"
+category = "npc"
+path = "audio/npc_voice_synth_friendly.wav"
+duration_secs = 0.35
+description = "Melodic synthesized speech cadence for friendly NPCs"
+
+[[audio]]
+id = "npc_voice_synth_merchant"
+category = "npc"
+path = "audio/npc_voice_synth_merchant.wav"
+duration_secs = 0.4
+description = "Upbeat trade-booth merchant vocal synth greeting"
+
+[[audio]]
+id = "npc_voice_synth_scholar"
+category = "npc"
+path = "audio/npc_voice_synth_scholar.wav"
+duration_secs = 0.46
+description = "Resonant crystalline archivist vocal tone"
+
+[[audio]]
+id = "npc_quest_accepted"
+category = "quest"
+path = "audio/npc_quest_accepted.wav"
+duration_secs = 0.78
+description = "Heroic rising fifth quest-accepted journal fanfare"
+
+[[audio]]
+id = "npc_quest_complete"
+category = "quest"
+path = "audio/npc_quest_complete.wav"
+duration_secs = 1.05
+description = "Triumphant four-note harmonic quest completion chord"
+
+[[audio]]
+id = "ui_hover_tick"
+category = "ui"
+path = "audio/ui_hover_tick.wav"
+duration_secs = 0.09
+description = "Crisp glassmorphic UI menu hover micro-tick"
+
+[[audio]]
+id = "ui_click_confirm"
+category = "ui"
+path = "audio/ui_click_confirm.wav"
+duration_secs = 0.16
+description = "Tactile UI button confirm glass click"
+
+[[audio]]
+id = "ui_back_whoosh"
+category = "ui"
+path = "audio/ui_back_whoosh.wav"
+duration_secs = 0.22
+description = "Soft downward menu dismiss sweep"
+
+[[audio]]
+id = "hitmarker_ping"
+category = "combat"
+path = "audio/hitmarker_ping.wav"
+duration_secs = 0.14
+description = "Clean high-precision projectile hitmarker confirmation tick"
+
+[[audio]]
+id = "ambient_cyber_city_rain"
+category = "ambience"
+path = "audio/ambient_cyber_city_rain.wav"
+duration_secs = 2.0
+description = "Atmospheric cyber-plaza rainfall and distant neon city hum"
+
+[[audio]]
+id = "ambient_tavern_hearth"
+category = "ambience"
+path = "audio/ambient_tavern_hearth.wav"
+duration_secs = 1.8
+description = "Warm crackling stone hearth embers and quiet hall resonance"
+
+[[audio]]
+id = "ambient_arctic_wind"
+category = "ambience"
+path = "audio/ambient_arctic_wind.wav"
+duration_secs = 2.0
+description = "High-altitude polar howling gale across frozen glacial ridges"
+
+[[audio]]
+id = "ambient_spaceship_bridge"
+category = "ambience"
+path = "audio/ambient_spaceship_bridge.wav"
+duration_secs = 1.8
+description = "Subtle starship command bridge ventilation & telemetry hum"
+
+[[audio]]
+id = "heal_chime"
+category = "interaction"
+path = "audio/heal_chime.wav"
+duration_secs = 0.62
+description = "Restorative harmonic medical regeneration shimmer"
+
+[[audio]]
+id = "shield_recharge"
+category = "combat"
+path = "audio/shield_recharge.wav"
+duration_secs = 0.75
+description = "Rising electromagnetic plasma capacitor recharge whine"
+
 [[music]]
 id = "track_aether_ambient_synth"
 category = "music"
@@ -812,6 +1692,34 @@ path = "music/track_victory_horizon_theme.wav"
 duration_secs = 6.0
 description = "Uplifting major-key horizon fanfare & shimmering completion pad"
 
+[[music]]
+id = "track_citadel_hub_plaza"
+category = "music"
+path = "music/track_citadel_hub_plaza.wav"
+duration_secs = 6.0
+description = "Warm bustling futuristic NPC plaza acoustic-synth motif & glass marimba"
+
+[[music]]
+id = "track_neon_cyber_market"
+category = "music"
+path = "music/track_neon_cyber_market.wav"
+duration_secs = 6.0
+description = "Midnight synthwave cyber-bazaar bass groove & electric Rhodes chords"
+
+[[music]]
+id = "track_frozen_observatory"
+category = "music"
+path = "music/track_frozen_observatory.wav"
+duration_secs = 6.0
+description = "Ethereal crystalline alpine aurora pad & slow glacial bell harmonics"
+
+[[music]]
+id = "track_boss_anomaly_overdrive"
+category = "music"
+path = "music/track_boss_anomaly_overdrive.wav"
+duration_secs = 4.8
+description = "High-energy polyrhythmic non-Euclidean anomaly climax brass & sub pulse"
+
 [[environments]]
 id = "clear_daylight"
 path = "environments/clear_daylight.toml"
@@ -852,6 +1760,120 @@ id = "abyssal_dungeon"
 path = "environments/abyssal_dungeon.toml"
 description = "Subterranean amber torch & ember atmosphere with heavy distance falloff"
 
+[[environments]]
+id = "arctic_aurora"
+path = "environments/arctic_aurora.toml"
+description = "Crisp polar twilight sky washed in emerald-cyan northern aurora glow"
+
+[[environments]]
+id = "emerald_forest_mist"
+path = "environments/emerald_forest_mist.toml"
+description = "Soft morning shafts through humid botanical sanctuary haze"
+
+[[environments]]
+id = "neon_rain_midnight"
+path = "environments/neon_rain_midnight.toml"
+description = "Electric indigo rainstorm reflecting magenta and cyan skyline neon"
+
+[[environments]]
+id = "golden_desert_noon"
+path = "environments/golden_desert_noon.toml"
+description = "Blazing high-contrast azure zenith over sun-bleached sandstone dunes"
+
+[[environments]]
+id = "violet_void_nebula"
+path = "environments/violet_void_nebula.toml"
+description = "Surreal deep-space violet twilight for impossible TARDIS arenas"
+
+[[environments]]
+id = "warm_tavern_hearth"
+path = "environments/warm_tavern_hearth.toml"
+description = "Cozy candlelit mahogany and stone hall atmosphere"
+
+[[npcs]]
+id = "scientist_researcher"
+role = "quest_giver"
+mesh_asset = "npc_scientist"
+path = "npcs/scientist_researcher.toml"
+description = "Dr. Elena Vance — Lead Manifold Physicist (Aether Science)"
+
+[[npcs]]
+id = "station_engineer"
+role = "quest_giver"
+mesh_asset = "npc_engineer"
+path = "npcs/station_engineer.toml"
+description = "Chief Kael Mercer — Fusion Reactor Engineer (Helios Operations)"
+
+[[npcs]]
+id = "cyber_merchant"
+role = "merchant"
+mesh_asset = "npc_merchant"
+path = "npcs/cyber_merchant.toml"
+description = "Vex Solari — Quartermaster & Relics Trader (Free Traders)"
+
+[[npcs]]
+id = "sanctum_archivist"
+role = "scholar"
+mesh_asset = "npc_archivist"
+path = "npcs/sanctum_archivist.toml"
+description = "Archivist Orin — Keeper of Impossible Halls (Arcane Order)"
+
+[[npcs]]
+id = "security_guard"
+role = "guard"
+mesh_asset = "npc_guard"
+path = "npcs/security_guard.toml"
+description = "Officer Dax Sterling — Citadel Perimeter Security (Citadel Guard)"
+
+[[npcs]]
+id = "field_medic"
+role = "merchant"
+mesh_asset = "npc_medic"
+path = "npcs/field_medic.toml"
+description = "Dr. Maya Lin — Trauma Corps Specialist (Medical Division)"
+
+[[npcs]]
+id = "paladin_knight"
+role = "guard"
+mesh_asset = "npc_knight"
+path = "npcs/paladin_knight.toml"
+description = "Sir Rowan Vale — Oathbound Sanctum Sentinel (Order of the Vault)"
+
+[[npcs]]
+id = "concierge_android"
+role = "villager"
+mesh_asset = "npc_android_guide"
+path = "npcs/concierge_android.toml"
+description = "AURA-7 — Holographic Plaza Concierge (Nexus Citadel)"
+
+[[npcs]]
+id = "hazmat_scout"
+role = "quest_giver"
+mesh_asset = "npc_hazmat_scout"
+path = "npcs/hazmat_scout.toml"
+description = "Scout T. Mercer — Async Liminal Recon (Threshold Survey)"
+
+[[npcs]]
+id = "portal_wanderer"
+role = "companion"
+mesh_asset = "npc_wanderer"
+path = "npcs/portal_wanderer.toml"
+description = "Kira the Cartographer — Non-Euclidean Wayfinder (Wayfinders)"
+
+[[npcs]]
+id = "netrunner_hacker"
+role = "scholar"
+mesh_asset = "npc_cyber_hacker"
+path = "npcs/netrunner_hacker.toml"
+description = "Zero-Bit — Cyber-Deck Signal Analyst (Neon Syndicate)"
+
+[[npcs]]
+id = "companion_drone"
+role = "companion"
+mesh_asset = "npc_companion_drone"
+path = "npcs/companion_drone.toml"
+description = "ECHO-9 — Autonomous Portal Companion (Player Ally)"
+
 [[levels]]
 id = "euclidean_facility"
 path = "levels/euclidean_facility.toml"
@@ -887,3 +1909,15 @@ id = "industrial_warehouse_yard"
 path = "levels/industrial_warehouse_yard.toml"
 geometry_mode = "euclidean"
 description = "Euclidean brick warehouse loading bay and open-sky asphalt freight yard"
+
+[[levels]]
+id = "nexus_citadel_hub"
+path = "levels/nexus_citadel_hub.toml"
+geometry_mode = "hybrid"
+description = "Hybrid open-sky civic hub with 6 interactive NPCs, branching quests, Cyber Bazaar, and chirality-reversing Folded Archive"
+
+[[levels]]
+id = "arctic_anomaly_observatory"
+path = "levels/arctic_anomaly_observatory.toml"
+geometry_mode = "hybrid"
+description = "Polar glacier camp & crystalline Borealis Dome with arctic field scientists and thermal anomaly quests"

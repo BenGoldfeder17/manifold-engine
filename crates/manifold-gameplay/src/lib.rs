@@ -13,11 +13,13 @@
 #![forbid(unsafe_code)]
 
 pub mod level_manager;
+pub mod npc;
 
 pub use level_manager::{
     CheckpointSnapshot, LevelDescriptor, LevelManager, LevelPlaylistEntry, LevelPlaylistManifest,
     LevelSource, ManagedGame, PersistentProgress, builtin_level_playlist_entries,
 };
+pub use npc::{ActiveNpcDialogue, NpcEntity, QuestEntry, QuestStatus};
 
 use manifold_assets::{AssetRegistry, MeshGpuFrame, MeshPlacement};
 use manifold_core::consts::{BODY_H, BODY_H_CROUCH, BODY_R, EYE, EYE_CROUCH, decal};
@@ -32,8 +34,8 @@ use manifold_core::view::{
     SoundKind, SpriteInst, hear, sprite_kind,
 };
 use manifold_core::world::{
-    ActorSpawnDef, CellId, DoorSpawnDef, DynamicLightDef, EventRuleDef, Light, Pose, RuleAction,
-    RuleCondition, World,
+    ActorSpawnDef, CellId, DoorSpawnDef, DynamicLightDef, EdgeKind, EventRuleDef, Light,
+    NpcDisposition, NpcRole, Pose, RuleAction, RuleCondition, World,
 };
 use manifold_light::{BakeConfig, bake, rebake_around};
 use manifold_physics::{
@@ -41,7 +43,10 @@ use manifold_physics::{
     Projectile, RigidBody, TriggerVolume, step_character_physics,
 };
 use manifold_render::{DynamicLightInput, FlashlightState};
-use manifold_ui::{UiLevelItem, UiRenderContext, UiSettingsSnapshot};
+use manifold_ui::{
+    UiAssetStats, UiInteractPrompt, UiLevelItem, UiMinimapCell, UiMinimapDot, UiMinimapSnapshot,
+    UiNpcSummary, UiQuestSummary, UiRenderContext, UiSettingsSnapshot,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -80,6 +85,11 @@ pub enum GameEvent {
     PlayerCaught { by_actor_id: String },
     LightsChanged { count: usize },
     PortalMirrored { mirrored: bool },
+    NpcTalked { npc_id: String },
+    NpcDialogueChoice { npc_id: String, choice_label: String },
+    QuestStarted { quest_id: String },
+    QuestCompleted { quest_id: String },
+    NpcDefeated { npc_id: String },
 }
 
 /// Portal-aware 3D First-Person Character Controller (Unreal `ACharacter` equivalent).
@@ -316,6 +326,8 @@ pub struct GameSession {
     pub player: CharacterController,
     pub physics: PhysicsWorld,
     pub actors: Vec<Actor>,
+    pub npcs: Vec<NpcEntity>,
+    pub quests: Vec<QuestEntry>,
     pub doors: Vec<DoorState>,
     pub particles: Vec<Particle>,
     pub dynamic_lights: Vec<DynamicLightDef>,
@@ -324,6 +336,10 @@ pub struct GameSession {
     rules_started: bool,
     pub collected_items: BTreeSet<String>,
     pub active_dialogue: Option<(String, String)>,
+    pub active_npc_dialogue: Option<ActiveNpcDialogue>,
+    pub nearby_prompt: Option<UiInteractPrompt>,
+    pub hitmarker_timer: f32,
+    pending_dirty_cells: Vec<CellId>,
     pub queued_sfx: Vec<String>,
     pub queued_music: Option<String>,
     pub queued_ambience: Option<String>,
@@ -427,6 +443,29 @@ impl GameSession {
             actors.push(actor);
         }
 
+        let mut npcs = Vec::with_capacity(world.meta.npcs.len());
+        for def in &world.meta.npcs {
+            let mut npc = NpcEntity::from_spawn_def(def);
+            let floor_z = if (def.pose.cell as usize) < world.len() {
+                world.cell(def.pose.cell).floor.at(def.pose.x, def.pose.y)
+            } else {
+                0.0
+            };
+            let shape = ColliderShape::Cylinder {
+                radius: (0.20 * def.scale).clamp(0.14, 0.30),
+                height: (0.95 * def.scale).clamp(0.55, 1.30),
+            };
+            let body = RigidBody::static_hitbox(
+                0,
+                Some(format!("npc:{}", npc.id)),
+                def.pose,
+                floor_z,
+                shape,
+            );
+            npc.body_id = Some(physics.add_body(body));
+            npcs.push(npc);
+        }
+
         let doors: Vec<DoorState> = world
             .meta
             .doors
@@ -469,6 +508,8 @@ impl GameSession {
             player,
             physics,
             actors,
+            npcs,
+            quests: Vec::new(),
             doors,
             particles: Vec::new(),
             dynamic_lights,
@@ -477,6 +518,10 @@ impl GameSession {
             rules_started: false,
             collected_items: BTreeSet::new(),
             active_dialogue: None,
+            active_npc_dialogue: None,
+            nearby_prompt: None,
+            hitmarker_timer: 0.0,
+            pending_dirty_cells: Vec::new(),
             queued_sfx: Vec::new(),
             queued_music: None,
             queued_ambience: None,
@@ -504,6 +549,90 @@ impl GameSession {
 
     pub fn dismiss_dialogue(&mut self) {
         self.active_dialogue = None;
+        self.active_npc_dialogue = None;
+    }
+
+    pub fn has_open_dialogue(&self) -> bool {
+        self.active_npc_dialogue.is_some() || self.active_dialogue.is_some()
+    }
+
+    /// Open an interactive branching dialogue overlay with NPC `npc_id` at `node_id` (defaults to `"root"`).
+    pub fn open_npc_dialogue(&mut self, npc_id: &str, node_id: Option<&str>) -> bool {
+        let Some(npc) = self.npcs.iter_mut().find(|n| n.id == npc_id && n.alive) else {
+            return false;
+        };
+        npc.talked_count = npc.talked_count.saturating_add(1);
+        npc.highlight_timer = 1.6;
+        let start_node = node_id
+            .map(str::to_string)
+            .or_else(|| npc.dialogue.first().map(|n| n.id.clone()))
+            .unwrap_or_else(|| "root".into());
+        let voice = npc
+            .voice_sfx
+            .clone()
+            .unwrap_or_else(|| "npc_greet_chime".into());
+        self.active_dialogue = None;
+        self.active_npc_dialogue = Some(ActiveNpcDialogue {
+            npc_id: npc.id.clone(),
+            node_id: start_node,
+            selected_choice: 0,
+        });
+        self.queued_sfx.push(voice);
+        true
+    }
+
+    /// Select choice index `choice_idx` in the active branching NPC dialogue, executing its actions & rules.
+    pub fn select_dialogue_choice(&mut self, choice_idx: usize) -> Vec<GameEvent> {
+        let mut events = Vec::new();
+        let Some(active) = self.active_npc_dialogue.clone() else {
+            return events;
+        };
+        let Some(npc) = self.npcs.iter().find(|n| n.id == active.npc_id && n.alive) else {
+            self.active_npc_dialogue = None;
+            return events;
+        };
+        let Some(node) = npc.dialogue_node(&active.node_id) else {
+            self.active_npc_dialogue = None;
+            return events;
+        };
+        if node.choices.is_empty() {
+            self.active_npc_dialogue = None;
+            return events;
+        }
+        let Some(choice) = node.choices.get(choice_idx).cloned() else {
+            return events;
+        };
+        if let Some(req) = &choice.require_item
+            && !self.collected_items.contains(req)
+        {
+            self.show_message(format!("REQUIRES ITEM: {}", req.to_ascii_uppercase()), 2.4);
+            self.queued_sfx.push("ui_back_whoosh".into());
+            return events;
+        }
+
+        self.queued_sfx.push("ui_click_confirm".into());
+        events.push(GameEvent::NpcDialogueChoice {
+            npc_id: active.npc_id.clone(),
+            choice_label: choice.label.clone(),
+        });
+
+        let mut dirty = Vec::new();
+        self.execute_rule_actions(choice.actions, &mut events, &mut dirty);
+
+        if let Some(next_id) = choice.next_node {
+            self.active_npc_dialogue = Some(ActiveNpcDialogue {
+                npc_id: active.npc_id,
+                node_id: next_id,
+                selected_choice: 0,
+            });
+        } else {
+            self.active_npc_dialogue = None;
+        }
+
+        let snap = events.clone();
+        self.evaluate_rules(&snap, &mut events, &mut dirty);
+        self.pending_dirty_cells.extend(dirty);
+        events
     }
 
     /// Spawn a burst of portal-aware VFX particles (`VFX_SPARK`, `VFX_FIREBALL`, `VFX_SMOKE`, `VFX_PORTAL_RING`).
@@ -708,6 +837,27 @@ impl GameSession {
                     matches!(ev, GameEvent::TriggerEntered { trigger_id: t, .. } if t == trigger_id)
                 }),
                 RuleCondition::OnItemCollected { item } => self.collected_items.contains(item),
+                RuleCondition::OnNpcTalked { npc_id } => new_events.iter().any(|ev| {
+                    matches!(ev, GameEvent::NpcTalked { npc_id: n } if n == npc_id)
+                }),
+                RuleCondition::OnDialogueChoice { npc_id, choice_label } => new_events.iter().any(|ev| {
+                    matches!(
+                        ev,
+                        GameEvent::NpcDialogueChoice { npc_id: n, choice_label: l }
+                        if n == npc_id && l == choice_label
+                    )
+                }),
+                RuleCondition::OnQuestCompleted { quest_id } => {
+                    self.quests
+                        .iter()
+                        .any(|q| q.id == *quest_id && q.status == QuestStatus::Completed)
+                        || new_events.iter().any(|ev| {
+                            matches!(ev, GameEvent::QuestCompleted { quest_id: q } if q == quest_id)
+                        })
+                }
+                RuleCondition::OnNpcDefeated { npc_id } => new_events.iter().any(|ev| {
+                    matches!(ev, GameEvent::NpcDefeated { npc_id: n } if n == npc_id)
+                }),
             };
             if matched {
                 r.fired = true;
@@ -715,12 +865,21 @@ impl GameSession {
             }
         }
         self.rules_started = true;
+        self.execute_rule_actions(actions_to_run, events_out, dirty_cells);
+    }
 
-        for act in actions_to_run {
+    fn execute_rule_actions(
+        &mut self,
+        actions: Vec<RuleAction>,
+        events_out: &mut Vec<GameEvent>,
+        dirty_cells: &mut Vec<CellId>,
+    ) {
+        for act in actions {
             match act {
                 RuleAction::ShowMessage { text, duration } => self.show_message(text, duration),
                 RuleAction::SetObjective { text } => self.hud.objective_text = text,
                 RuleAction::ShowDialogue { speaker, text } => {
+                    self.active_npc_dialogue = None;
                     self.active_dialogue = Some((speaker, text));
                 }
                 RuleAction::GiveItem { item } => {
@@ -728,6 +887,23 @@ impl GameSession {
                 }
                 RuleAction::HealPlayer { amount } => {
                     self.player.health = (self.player.health + amount).min(self.player.max_health);
+                    self.spawn_particle_burst(
+                        self.player.pose.cell,
+                        [self.player.pose.x, self.player.pose.y, self.player.phys.z + 0.45],
+                        sprite_kind::VFX_HEAL_RING,
+                        4,
+                        0.6,
+                        0.6,
+                        -0.1,
+                        0.18,
+                        1.4,
+                    );
+                }
+                RuleAction::DamagePlayer { amount } => {
+                    self.player.health = (self.player.health - amount).max(0.0);
+                    if self.player.health <= 0.0 {
+                        self.status = GameStatus::GameOver;
+                    }
                 }
                 RuleAction::UnlockDoor { door_id } => {
                     if let Some(d) = self.doors.iter_mut().find(|d| d.def.id == door_id) {
@@ -742,6 +918,65 @@ impl GameSession {
                 RuleAction::SetAmbience { track } => self.queued_ambience = Some(track),
                 RuleAction::LoadLevel { level_id } => self.queued_load_level = Some(level_id),
                 RuleAction::SaveCheckpoint => self.queued_checkpoint = true,
+                RuleAction::StartQuest {
+                    quest_id,
+                    title,
+                    objective,
+                } => {
+                    if let Some(q) = self.quests.iter_mut().find(|q| q.id == quest_id) {
+                        q.title = title.clone();
+                        q.objective = objective.clone();
+                    } else {
+                        self.quests.push(QuestEntry {
+                            id: quest_id.clone(),
+                            title: title.clone(),
+                            objective: objective.clone(),
+                            status: QuestStatus::Active,
+                            reward_item: None,
+                        });
+                    }
+                    self.hud.objective_text = objective;
+                    self.show_message(format!("QUEST STARTED: {}", title.to_ascii_uppercase()), 3.4);
+                    events_out.push(GameEvent::QuestStarted { quest_id });
+                }
+                RuleAction::CompleteQuest {
+                    quest_id,
+                    reward_item,
+                } => {
+                    if let Some(q) = self.quests.iter_mut().find(|q| q.id == quest_id) {
+                        q.status = QuestStatus::Completed;
+                        q.reward_item = reward_item.clone();
+                    } else {
+                        self.quests.push(QuestEntry {
+                            id: quest_id.clone(),
+                            title: quest_id.replace('_', " "),
+                            objective: "Completed".into(),
+                            status: QuestStatus::Completed,
+                            reward_item: reward_item.clone(),
+                        });
+                    }
+                    if let Some(item) = reward_item {
+                        self.collected_items.insert(item);
+                    }
+                    self.show_message(format!("QUEST COMPLETED: {}", quest_id.to_ascii_uppercase()), 3.6);
+                    events_out.push(GameEvent::QuestCompleted { quest_id });
+                }
+                RuleAction::SetNpcBehavior { npc_id, behavior } => {
+                    if let Some(npc) = self.npcs.iter_mut().find(|n| n.id == npc_id) {
+                        npc.behavior = behavior;
+                    }
+                }
+                RuleAction::SetNpcDisposition {
+                    npc_id,
+                    disposition,
+                } => {
+                    if let Some(npc) = self.npcs.iter_mut().find(|n| n.id == npc_id) {
+                        npc.disposition = disposition;
+                    }
+                }
+                RuleAction::OpenNpcDialogue { npc_id, node_id } => {
+                    self.open_npc_dialogue(&npc_id, node_id.as_deref());
+                }
             }
         }
     }
@@ -751,7 +986,7 @@ impl GameSession {
         let dt = dt.clamp(0.0, 0.1);
         let mut events = Vec::new();
         let mut raw_sounds: Vec<SoundAt> = Vec::new();
-        let mut dirty_cells = Vec::new();
+        let mut dirty_cells = std::mem::take(&mut self.pending_dirty_cells);
 
         if self.status != GameStatus::Playing {
             return SessionStepOut {
@@ -763,6 +998,7 @@ impl GameSession {
         }
 
         self.elapsed_secs += dt;
+        self.hitmarker_timer = (self.hitmarker_timer - dt).max(0.0);
         self.player.fire_cooldown = (self.player.fire_cooldown - dt).max(0.0);
         if self.player.ammo < self.player.max_ammo {
             self.player.ammo_regen_accum += dt;
@@ -1017,51 +1253,97 @@ impl GameSession {
             });
         }
 
-        // 5. Interact (`E`) with dialogue, nearby 3D Actors, locked/unlocked doors, or Exit panels
+        // 5. Interact (`E`) with dialogue, nearby NPCs, 3D Actors, locked/unlocked doors, or Exit panels
         if input.interact {
-            if self.active_dialogue.is_some() {
+            if let Some(active) = self.active_npc_dialogue.clone() {
+                let has_choices = self
+                    .npcs
+                    .iter()
+                    .find(|n| n.id == active.npc_id)
+                    .and_then(|n| n.dialogue_node(&active.node_id))
+                    .is_some_and(|node| !node.choices.is_empty());
+                if has_choices {
+                    let choice_evs = self.select_dialogue_choice(active.selected_choice);
+                    events.extend(choice_evs);
+                } else {
+                    self.active_npc_dialogue = None;
+                }
+            } else if self.active_dialogue.is_some() {
                 self.active_dialogue = None;
             } else {
                 let unfolded = unfold(&self.world, self.player.pose.cell, 2, 16, pass_sight);
-                let mut interacted_msg: Option<String> = None;
-                for actor in &mut self.actors {
+
+                // Pick the closest valid interactable between nearby friendly/neutral NPCs and 3D Actors!
+                let mut closest_npc: Option<(String, f32)> = None;
+                for npc in &self.npcs {
+                    if !npc.alive || npc.disposition == NpcDisposition::Hostile {
+                        continue;
+                    }
+                    if let Some(u) = unfolded.iter().find(|u| u.cell == npc.pose.cell) {
+                        let np = u.to_root.point([npc.pose.x, npc.pose.y]);
+                        let d2 = (np[0] - self.player.pose.x).powi(2)
+                            + (np[1] - self.player.pose.y).powi(2);
+                        if d2 <= npc.interact_radius * npc.interact_radius
+                            && closest_npc.as_ref().is_none_or(|(_, best)| d2 < *best)
+                        {
+                            closest_npc = Some((npc.id.clone(), d2));
+                        }
+                    }
+                }
+
+                let mut closest_actor: Option<(usize, f32)> = None;
+                for (ai, actor) in self.actors.iter().enumerate() {
                     if !actor.alive {
                         continue;
                     }
                     if let Some(u) = unfolded.iter().find(|u| u.cell == actor.pose.cell) {
                         let ap = u.to_root.point([actor.pose.x, actor.pose.y]);
-                        let dx = ap[0] - self.player.pose.x;
-                        let dy = ap[1] - self.player.pose.y;
-                        if dx * dx + dy * dy <= 1.65 * 1.65 {
-                            actor.highlight_timer = 2.0;
-                            let is_pickup = actor.tag.as_deref() == Some("pickup");
-                            if is_pickup {
-                                self.collected_items.insert(actor.id.clone());
-                                actor.alive = false;
-                                if let Some(bid) = actor.body_id.take() {
-                                    self.physics.remove_body(bid);
-                                }
-                            }
-                            events.push(GameEvent::ActorInteracted {
-                                actor_id: actor.id.clone(),
-                                tag: actor.tag.clone(),
-                            });
-                            raw_sounds.push(SoundAt {
-                                kind: SoundKind::InteractChime,
-                                cell: actor.pose.cell,
-                                pos: [actor.pose.x, actor.pose.y],
-                                gain: 0.9,
-                            });
-                            interacted_msg = Some(if is_pickup {
-                                format!("COLLECTED {}", actor.id)
-                            } else {
-                                format!("ACTIVATED {}", actor.id)
-                            });
-                            break;
+                        let d2 = (ap[0] - self.player.pose.x).powi(2)
+                            + (ap[1] - self.player.pose.y).powi(2);
+                        if d2 <= 1.65 * 1.65
+                            && closest_actor.as_ref().is_none_or(|(_, best)| d2 < *best)
+                        {
+                            closest_actor = Some((ai, d2));
                         }
                     }
                 }
-                if let Some(msg) = interacted_msg {
+
+                let pick_npc = match (&closest_npc, &closest_actor) {
+                    (Some((_, nd2)), Some((_, ad2))) => *nd2 <= *ad2,
+                    (Some(_), None) => true,
+                    _ => false,
+                };
+
+                if pick_npc && let Some((npc_id, _)) = closest_npc {
+                    if self.open_npc_dialogue(&npc_id, None) {
+                        events.push(GameEvent::NpcTalked { npc_id });
+                    }
+                } else if let Some((ai, _)) = closest_actor {
+                    let actor = &mut self.actors[ai];
+                    actor.highlight_timer = 2.0;
+                    let is_pickup = actor.tag.as_deref() == Some("pickup");
+                    if is_pickup {
+                        self.collected_items.insert(actor.id.clone());
+                        actor.alive = false;
+                        if let Some(bid) = actor.body_id.take() {
+                            self.physics.remove_body(bid);
+                        }
+                    }
+                    events.push(GameEvent::ActorInteracted {
+                        actor_id: actor.id.clone(),
+                        tag: actor.tag.clone(),
+                    });
+                    raw_sounds.push(SoundAt {
+                        kind: SoundKind::InteractChime,
+                        cell: actor.pose.cell,
+                        pos: [actor.pose.x, actor.pose.y],
+                        gain: 0.9,
+                    });
+                    let msg = if is_pickup {
+                        format!("COLLECTED {}", actor.id)
+                    } else {
+                        format!("ACTIVATED {}", actor.id)
+                    };
                     self.show_message(msg, 2.5);
                 } else {
                     // Check nearby interactive DoorState or Exit panel via raycast
@@ -1078,8 +1360,12 @@ impl GameSession {
                         let door_match = self
                             .doors
                             .iter()
-                            .find(|d| d.def.cell == hit.cell && d.def.edge == hit.index && !d.def.open)
-                            .map(|d| (d.def.id.clone(), d.def.locked, d.def.required_item.clone()));
+                            .find(|d| {
+                                d.def.cell == hit.cell && d.def.edge == hit.index && !d.def.open
+                            })
+                            .map(|d| {
+                                (d.def.id.clone(), d.def.locked, d.def.required_item.clone())
+                            });
                         if let Some((did, locked, req)) = door_match {
                             let has_key = req
                                 .as_ref()
@@ -1089,7 +1375,10 @@ impl GameSession {
                                 self.show_message(format!("OPENED DOOR '{did}'"), 2.5);
                             } else {
                                 self.show_message(
-                                    format!("LOCKED — REQUIRES '{}'", req.unwrap_or_default()),
+                                    format!(
+                                        "LOCKED — REQUIRES '{}'",
+                                        req.unwrap_or_default()
+                                    ),
                                     2.8,
                                 );
                             }
@@ -1155,25 +1444,47 @@ impl GameSession {
                     ..
                 } => {
                     self.spawn_particle_burst(cell, pos, sprite_kind::VFX_SPARK, 5, 2.4, 0.40, 0.6, 0.09, 2.0);
-                    if let Some(aid) = actor_id
-                        && let Some(actor) = self.actors.iter_mut().find(|a| a.id == aid && a.alive)
-                    {
-                        actor.highlight_timer = 0.5;
-                        if actor.destructible {
-                            actor.health -= damage;
-                            if actor.health <= 0.0 {
-                                actor.alive = false;
-                                let dead_id = actor.id.clone();
-                                let er = actor.explosive_radius;
-                                let ef = actor.explosive_force;
-                                let ap = actor.pose;
-                                let az = actor.z_offset + 0.30;
-                                if let Some(bid) = actor.body_id.take() {
-                                    self.physics.remove_body(bid);
+                    if let Some(aid) = actor_id {
+                        if let Some(npc_id) = aid.strip_prefix("npc:") {
+                            if let Some(npc) = self.npcs.iter_mut().find(|n| n.id == npc_id && n.alive) {
+                                npc.highlight_timer = 0.45;
+                                self.hitmarker_timer = 0.22;
+                                self.queued_sfx.push("hitmarker_ping".into());
+                                if npc.disposition == NpcDisposition::Hostile {
+                                    npc.health -= damage;
+                                    if npc.health <= 0.0 {
+                                        npc.alive = false;
+                                        let defeated_id = npc.id.clone();
+                                        if let Some(bid) = npc.body_id.take() {
+                                            self.physics.remove_body(bid);
+                                        }
+                                        events.push(GameEvent::NpcDefeated { npc_id: defeated_id });
+                                    }
+                                } else {
+                                    let warn = format!("HOLD FIRE — {} IS {}", npc.name.to_ascii_uppercase(), npc.disposition.as_str().to_ascii_uppercase());
+                                    self.show_message(warn, 2.0);
                                 }
-                                events.push(GameEvent::ActorDestroyed { actor_id: dead_id });
-                                if er > 0.0 {
-                                    pending_explosions.push((ap.cell, [ap.x, ap.y, az], er, ef));
+                            }
+                        } else if let Some(actor) = self.actors.iter_mut().find(|a| a.id == aid && a.alive) {
+                            actor.highlight_timer = 0.5;
+                            self.hitmarker_timer = 0.22;
+                            self.queued_sfx.push("hitmarker_ping".into());
+                            if actor.destructible {
+                                actor.health -= damage;
+                                if actor.health <= 0.0 {
+                                    actor.alive = false;
+                                    let dead_id = actor.id.clone();
+                                    let er = actor.explosive_radius;
+                                    let ef = actor.explosive_force;
+                                    let ap = actor.pose;
+                                    let az = actor.z_offset + 0.30;
+                                    if let Some(bid) = actor.body_id.take() {
+                                        self.physics.remove_body(bid);
+                                    }
+                                    events.push(GameEvent::ActorDestroyed { actor_id: dead_id });
+                                    if er > 0.0 {
+                                        pending_explosions.push((ap.cell, [ap.x, ap.y, az], er, ef));
+                                    }
                                 }
                             }
                         }
@@ -1426,6 +1737,101 @@ impl GameSession {
             });
         }
 
+        // 7b. Step Portal-Aware NPCs (Patrol, Companion Follow, Guard, Wander, Hostile) & compute Nearby Prompt
+        let talking_id = self
+            .active_npc_dialogue
+            .as_ref()
+            .map(|d| d.npc_id.clone());
+        let mut best_prompt: Option<(f32, UiInteractPrompt)> = None;
+        for npc in &mut self.npcs {
+            if !npc.alive {
+                continue;
+            }
+            let is_talking = talking_id.as_deref() == Some(npc.id.as_str());
+            let out = npc::step_npc_locomotion(
+                npc,
+                &self.world,
+                player_pose,
+                &dist_to_player,
+                &sight_from_player,
+                is_talking,
+                dt,
+                &mut self.rng,
+            );
+            if out.damaged_player > 0.0 {
+                self.player.health = (self.player.health - out.damaged_player).max(0.0);
+                if self.player.health <= 0.0 {
+                    self.status = GameStatus::GameOver;
+                    events.push(GameEvent::PlayerCaught {
+                        by_actor_id: npc.id.clone(),
+                    });
+                }
+            }
+            if let Some(bid) = npc.body_id
+                && let Some(b) = self.physics.body_mut(bid)
+            {
+                b.pose = npc.pose;
+                b.z = self.world.cell(npc.pose.cell).floor.at(npc.pose.x, npc.pose.y);
+            }
+
+            if npc.disposition != NpcDisposition::Hostile
+                && let Some(u) = sight_from_player.iter().find(|u| u.cell == npc.pose.cell)
+            {
+                let np = u.to_root.point([npc.pose.x, npc.pose.y]);
+                let d = (np[0] - player_pose.x).hypot(np[1] - player_pose.y);
+                if d <= npc.interact_radius + 0.35
+                    && best_prompt.as_ref().is_none_or(|(bd, _)| d < *bd)
+                {
+                    best_prompt = Some((
+                        d,
+                        UiInteractPrompt {
+                            key_hint: "E".into(),
+                            label: format!("Talk to {}", npc.name),
+                            subtitle: if npc.title.is_empty() {
+                                npc.role_display().into()
+                            } else {
+                                format!("{} · {}", npc.title, npc.faction)
+                            },
+                            accent: npc.portrait_color,
+                        },
+                    ));
+                }
+            }
+        }
+        for actor in &self.actors {
+            if !actor.alive {
+                continue;
+            }
+            let is_int = matches!(
+                actor.tag.as_deref(),
+                Some("pickup" | "interactable" | "relic" | "loot" | "objective_beacon")
+            );
+            if !is_int {
+                continue;
+            }
+            if let Some(u) = sight_from_player.iter().find(|u| u.cell == actor.pose.cell) {
+                let ap = u.to_root.point([actor.pose.x, actor.pose.y]);
+                let d = (ap[0] - player_pose.x).hypot(ap[1] - player_pose.y);
+                if d <= 1.65 && best_prompt.as_ref().is_none_or(|(bd, _)| d < *bd) {
+                    let verb = if actor.tag.as_deref() == Some("pickup") {
+                        "Collect"
+                    } else {
+                        "Interact with"
+                    };
+                    best_prompt = Some((
+                        d,
+                        UiInteractPrompt {
+                            key_hint: "E".into(),
+                            label: format!("{verb} {}", actor.id.replace('_', " ")),
+                            subtitle: actor.tag.clone().unwrap_or_default().to_ascii_uppercase(),
+                            accent: [252, 212, 92],
+                        },
+                    ));
+                }
+            }
+        }
+        self.nearby_prompt = best_prompt.map(|(_, p)| p);
+
         // 8. Step Portal-Aware VFX Particles & Transient Explosion/Muzzle Lights
         for p in &mut self.particles {
             p.age += dt;
@@ -1540,10 +1946,66 @@ impl GameSession {
         }
     }
 
-    /// Build the dynamic 3D mesh BVH frame and billboard sprites (actors, projectiles, physics orbs, and VFX particles).
+    /// Build the dynamic 3D mesh BVH frame and billboard sprites (NPCs, actors, projectiles, physics orbs, and VFX particles).
     pub fn build_visual_entities(&self) -> (MeshGpuFrame, Vec<SpriteInst>) {
-        let mut placements = Vec::with_capacity(self.actors.len());
+        let mut placements = Vec::with_capacity(self.actors.len() + self.npcs.len());
         let mut sprites = Vec::new();
+
+        // Render all alive articulated 3D NPCs + floating world-space quest/talk badges
+        for npc in &self.npcs {
+            if !npc.alive {
+                continue;
+            }
+            if self.assets.mesh(&npc.mesh_asset).is_some() {
+                placements.push(MeshPlacement {
+                    mesh_id: &npc.mesh_asset,
+                    pose: npc.pose,
+                    z_offset: npc.z_offset,
+                    scale: npc.scale,
+                    anim_time: npc.anim_time,
+                    highlighted: npc.highlight_timer > 0.0,
+                });
+            }
+            if (npc.pose.cell as usize) < self.world.len() {
+                let nf = self.world.cell(npc.pose.cell).floor.at(npc.pose.x, npc.pose.y);
+                let bob = (self.elapsed_secs * 3.0).sin() * 0.03;
+                let has_open_quest = npc.quest_id.as_ref().is_some_and(|qid| {
+                    !self
+                        .quests
+                        .iter()
+                        .any(|q| q.id == *qid && q.status == QuestStatus::Completed)
+                });
+                if has_open_quest || npc.role == NpcRole::QuestGiver {
+                    sprites.push(SpriteInst {
+                        cell: npc.pose.cell,
+                        pos: [npc.pose.x, npc.pose.y, nf + 1.05 * npc.scale + bob],
+                        half_width: 0.13,
+                        height: 0.26,
+                        kind: sprite_kind::NPC_QUEST_STAR,
+                        frame: ((self.elapsed_secs * 6.0) as u8) & 3,
+                        owner: NO_OWNER,
+                        yaw: npc.pose.yaw,
+                        glow: 1.65,
+                        alpha: 0.96,
+                        near_skip: 0.05,
+                    });
+                } else if npc.disposition == NpcDisposition::Friendly {
+                    sprites.push(SpriteInst {
+                        cell: npc.pose.cell,
+                        pos: [npc.pose.x, npc.pose.y, nf + 1.02 * npc.scale + bob],
+                        half_width: 0.11,
+                        height: 0.22,
+                        kind: sprite_kind::NPC_FRIENDLY_BADGE,
+                        frame: ((self.elapsed_secs * 4.0) as u8) & 3,
+                        owner: NO_OWNER,
+                        yaw: npc.pose.yaw,
+                        glow: 1.1,
+                        alpha: 0.88,
+                        near_skip: 0.05,
+                    });
+                }
+            }
+        }
 
         sprites.push(SpriteInst {
             cell: self.player.pose.cell,
@@ -1706,20 +2168,116 @@ impl GameSession {
         out
     }
 
-    /// Build a complete [`UiRenderContext`] snapshot for `manifold-ui`.
+    /// Build a complete [`UiRenderContext`] snapshot for `manifold-ui` (including branching dialogue,
+    /// live NPC directory, quest journal, portal-unfolded radar minimap, and engine asset stats).
     pub fn build_ui_context(
         &self,
         levels: Vec<UiLevelItem>,
         settings: UiSettingsSnapshot,
         active_music: Option<String>,
     ) -> UiRenderContext {
+        let dialogue_tree = self.active_npc_dialogue.as_ref().and_then(|active| {
+            self.npcs
+                .iter()
+                .find(|n| n.id == active.npc_id && n.alive)
+                .map(|npc| {
+                    npc.build_dialogue_view(
+                        &active.node_id,
+                        active.selected_choice,
+                        &self.collected_items,
+                    )
+                })
+        });
+
+        let unfolded_mm = unfold(&self.world, self.player.pose.cell, 4, 48, pass_sight);
+        let px = self.player.pose.x;
+        let py = self.player.pose.y;
+
+        let mut mm_cells = Vec::with_capacity(unfolded_mm.len());
+        for u in &unfolded_mm {
+            let center = u.to_root.point([0.5, 0.5]);
+            let cell = self.world.cell(u.cell);
+            let is_exit = cell.edges.iter().any(|e| e.kind == EdgeKind::Exit);
+            mm_cells.push(UiMinimapCell {
+                dx: center[0] - px,
+                dy: center[1] - py,
+                is_exit,
+                is_open_sky: cell.ceil_mat == manifold_core::consts::mat::SKY,
+            });
+        }
+
+        let mut mm_dots = Vec::new();
+        let mut npc_summaries = Vec::with_capacity(self.npcs.len());
+        for npc in &self.npcs {
+            if !npc.alive {
+                continue;
+            }
+            let dist = unfolded_mm
+                .iter()
+                .find(|u| u.cell == npc.pose.cell)
+                .map(|u| {
+                    let np = u.to_root.point([npc.pose.x, npc.pose.y]);
+                    let dx = np[0] - px;
+                    let dy = np[1] - py;
+                    let has_q = npc.quest_id.is_some();
+                    mm_dots.push(UiMinimapDot {
+                        dx,
+                        dy,
+                        color: if has_q {
+                            [255, 212, 74]
+                        } else {
+                            npc.disposition_color()
+                        },
+                        is_quest: has_q,
+                    });
+                    dx.hypot(dy)
+                });
+            npc_summaries.push(UiNpcSummary {
+                id: npc.id.clone(),
+                name: npc.name.clone(),
+                title: npc.title.clone(),
+                faction: npc.faction.clone(),
+                role_label: npc.role_display().into(),
+                disposition_label: npc.disposition.as_str().into(),
+                disposition_color: npc.disposition_color(),
+                portrait_color: npc.portrait_color,
+                behavior_label: npc.behavior_display().into(),
+                distance_cells: dist,
+                talked: npc.talked_count > 0,
+                has_quest: npc.quest_id.is_some(),
+            });
+        }
+
+        let quest_summaries = self
+            .quests
+            .iter()
+            .map(|q| UiQuestSummary {
+                id: q.id.clone(),
+                title: q.title.clone(),
+                objective: q.objective.clone(),
+                completed: q.status == QuestStatus::Completed,
+                reward_item: q.reward_item.clone(),
+            })
+            .collect();
+
         UiRenderContext {
             profile: self.post.profile,
+            game_status: self.status,
             title: self.hud.title.clone(),
             objective: self.hud.objective_text.clone(),
             status_line: self.hud.status_line.clone(),
             message: self.hud.message.clone(),
             dialogue: self.active_dialogue.clone(),
+            dialogue_tree,
+            nearby_prompt: self.nearby_prompt.clone(),
+            npcs: npc_summaries,
+            quests: quest_summaries,
+            minimap: Some(UiMinimapSnapshot {
+                cells: mm_cells,
+                dots: mm_dots,
+                player_yaw: self.player.pose.yaw,
+                mirrored: self.player.pose.mirror,
+            }),
             health: self.player.health,
             max_health: self.player.max_health,
             stamina: self.player.stamina,
@@ -1727,12 +2285,26 @@ impl GameSession {
             ammo: self.player.ammo,
             max_ammo: self.player.max_ammo,
             grounded: self.player.phys.grounded,
+            crouched: self.player.crouched,
+            mirrored: self.player.pose.mirror,
+            flashlight_on: self.player.flashlight_on,
+            player_yaw: self.player.pose.yaw,
+            hitmarker_alpha: (self.hitmarker_timer / 0.22).clamp(0.0, 1.0),
+            fps: 60.0,
             items: self.collected_items.iter().cloned().collect(),
             active_music,
             elapsed_secs: self.elapsed_secs,
             crosshair: self.hud.crosshair,
             levels,
             settings,
+            asset_stats: UiAssetStats {
+                meshes: self.assets.meshes().len(),
+                materials: self.assets.materials.len(),
+                audio_clips: 48,
+                npcs_in_level: self.npcs.iter().filter(|n| n.alive).count(),
+                active_actors: self.actors.iter().filter(|a| a.alive).count(),
+                cells: self.world.len(),
+            },
         }
     }
 
@@ -1879,7 +2451,7 @@ mod tests {
         let mut mgr = LevelManager::builtin_starter();
         let mut ac = manifold_audio::AudioCenter::builtin_starter(22_050);
 
-        assert_eq!(mgr.levels().len(), 6);
+        assert_eq!(mgr.levels().len(), 8);
         assert_eq!(mgr.current_level().id, "euclidean_facility");
         let gen0 = mgr.world_generation();
 
@@ -1909,5 +2481,76 @@ mod tests {
         assert!(mgr.restore_checkpoint().expect("restore checkpoint"));
         assert_eq!(mgr.current_level().id, "euclidean_facility");
         assert!((mgr.session().player.pose.x - 0.82).abs() < 1e-4);
+    }
+
+    #[test]
+    fn npc_branching_dialogue_quest_and_portal_companion_follow_work_end_to_end() {
+        let bp = manifold_assets::starter_nexus_citadel_blueprint();
+        let world = bp.compile().unwrap();
+        let assets = AssetRegistry::builtin_starter();
+        let mut session = GameSession::new(world, assets, PostProfile::HighContrastSciFi);
+
+        assert_eq!(session.npcs.len(), 6);
+
+        // Talk to Dr. Elena Vance and accept the Folded Archive quest
+        let vance_pose = session
+            .npcs
+            .iter()
+            .find(|n| n.id == "npc_dr_vance")
+            .unwrap()
+            .pose;
+        session.player.pose = vance_pose;
+        let out = session.step(
+            &PlayerInput {
+                interact: true,
+                ..PlayerInput::default()
+            },
+            0.02,
+        );
+        assert!(out.events.iter().any(|e| matches!(e, GameEvent::NpcTalked { npc_id } if npc_id == "npc_dr_vance")));
+        assert!(session.active_npc_dialogue.is_some());
+
+        // Select choice 0 ("Accept Quest: Retrieve the Quantum Data Core")
+        let choice_evs = session.select_dialogue_choice(0);
+        assert!(choice_evs.iter().any(|e| matches!(e, GameEvent::QuestStarted { quest_id } if quest_id == "citadel_data_core")));
+        assert!(session.quests.iter().any(|q| q.id == "citadel_data_core" && q.status == QuestStatus::Active));
+
+        // Collect archive_data_core inside the chirality-reversing Folded Archive
+        let core_pose = session
+            .actors
+            .iter()
+            .find(|a| a.id == "archive_data_core")
+            .unwrap()
+            .pose;
+        session.active_npc_dialogue = None;
+        session.player.pose = core_pose;
+        let _ = session.step(
+            &PlayerInput {
+                interact: true,
+                ..PlayerInput::default()
+            },
+            0.02,
+        );
+        assert!(session.collected_items.contains("archive_data_core"));
+
+        // Return to Dr. Vance and select choice 1 ("Deliver Quantum Data Core") -> completes quest + opens bazaar_gate!
+        session.player.pose = vance_pose;
+        let _ = session.step(
+            &PlayerInput {
+                interact: true,
+                ..PlayerInput::default()
+            },
+            0.02,
+        );
+        let comp_evs = session.select_dialogue_choice(1);
+        assert!(comp_evs.iter().any(|e| matches!(e, GameEvent::QuestCompleted { quest_id } if quest_id == "citadel_data_core")));
+        assert!(session.collected_items.contains("citadel_passkey"));
+        assert!(session.doors.iter().any(|d| d.def.id == "bazaar_gate" && d.def.open));
+
+        // Verify UI context builds cleanly with NPCs, Quests, Minimap, and Dialogue!
+        let ui_ctx = session.build_ui_context(Vec::new(), UiSettingsSnapshot::default(), None);
+        assert_eq!(ui_ctx.npcs.len(), 6);
+        assert_eq!(ui_ctx.quests.len(), 1);
+        assert!(ui_ctx.minimap.is_some());
     }
 }

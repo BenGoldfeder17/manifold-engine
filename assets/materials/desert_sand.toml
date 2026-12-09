@@ -1,0 +1,25 @@
+id = 60
+slug = "desert_sand"
+category = "nature"
+display_name = "Wind-Rippled Golden Sahara Dune Sand"
+base_color = [
+    0.84,
+    0.69,
+    0.44,
+]
+secondary_color = [
+    0.72,
+    0.55,
+    0.32,
+]
+roughness = 0.88
+metallic = 0.0
+normal_strength = 1.7
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/desert_sand_albedo.png"
+normal_map = "textures/desert_sand_normal.png"
+orm_map = "textures/desert_sand_orm.png"

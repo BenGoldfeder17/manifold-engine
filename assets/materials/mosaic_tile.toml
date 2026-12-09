@@ -1,0 +1,25 @@
+id = 35
+slug = "mosaic_tile"
+category = "luxury_stone"
+display_name = "Byzantine Azure & Gold Mosaic Tilework"
+base_color = [
+    0.14,
+    0.46,
+    0.74,
+]
+secondary_color = [
+    0.9,
+    0.74,
+    0.26,
+]
+roughness = 0.22
+metallic = 0.25
+normal_strength = 1.8
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/mosaic_tile_albedo.png"
+normal_map = "textures/mosaic_tile_normal.png"
+orm_map = "textures/mosaic_tile_orm.png"

@@ -1,0 +1,25 @@
+id = 61
+slug = "mossy_stone"
+category = "nature"
+display_name = "Overgrown Mossy Ancient Dungeon Flagstone"
+base_color = [
+    0.38,
+    0.4,
+    0.4,
+]
+secondary_color = [
+    0.2,
+    0.46,
+    0.18,
+]
+roughness = 0.84
+metallic = 0.0
+normal_strength = 2.3
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/mossy_stone_albedo.png"
+normal_map = "textures/mossy_stone_normal.png"
+orm_map = "textures/mossy_stone_orm.png"

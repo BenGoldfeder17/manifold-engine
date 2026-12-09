@@ -1,0 +1,25 @@
+id = 59
+slug = "glacier_ice"
+category = "nature"
+display_name = "Fractured Translucent Cerulean Glacier Ice"
+base_color = [
+    0.54,
+    0.82,
+    0.96,
+]
+secondary_color = [
+    0.86,
+    0.96,
+    1.0,
+]
+roughness = 0.1
+metallic = 0.08
+normal_strength = 1.4
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/glacier_ice_albedo.png"
+normal_map = "textures/glacier_ice_normal.png"
+orm_map = "textures/glacier_ice_orm.png"

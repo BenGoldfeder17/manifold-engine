@@ -9,12 +9,13 @@ interface Props {
 }
 
 const FEATURED_SFX = [
+  { id: 'npc_greet_chime', label: 'NPC Greet' },
+  { id: 'npc_quest_accepted', label: 'Quest Start' },
+  { id: 'npc_quest_complete', label: 'Quest Done' },
+  { id: 'ui_click_confirm', label: 'UI Glass' },
   { id: 'laser_turret_pulse', label: 'Plasma Bolt' },
   { id: 'explosion_thud', label: 'Shockwave' },
-  { id: 'portal_transition', label: 'Portal Warp' },
   { id: 'mirror_chirality_flip', label: 'Möbius Flip' },
-  { id: 'door_hydraulic_open', label: 'Bulkhead' },
-  { id: 'sentinel_alert_horn', label: 'Alert Horn' },
 ];
 
 export const MinimalAudioStage: React.FC<Props> = ({
@@ -123,7 +124,6 @@ export const MinimalAudioStage: React.FC<Props> = ({
     void playSfx(externalSfxTrigger.slug);
   }, [externalSfxTrigger]);
 
-  // Smooth glowing frequency bar visualization
   useEffect(() => {
     let raf = 0;
     const bins = new Uint8Array(64);
@@ -162,18 +162,17 @@ export const MinimalAudioStage: React.FC<Props> = ({
     return () => cancelAnimationFrame(raf);
   }, [activeMusic]);
 
-  const tracks = AUDIO_CATALOG.filter((a) => a.bus === 'Music').slice(0, 6);
+  const tracks = AUDIO_CATALOG.filter((a) => a.bus === 'Music').slice(0, 8);
 
   return (
     <div className="surface-card rounded-3xl overflow-hidden">
-      {/* Live Visualizer Header */}
       <div className="p-6 pb-5 border-b border-white/[0.06] space-y-4">
         <div className="flex items-center justify-between gap-4">
           <div className="text-xs font-mono text-slate-400">
             {activeMusic ? (
               <span className="text-sky-300">PLAYING · {activeMusic}.wav</span>
             ) : (
-              '5-BUS WEB AUDIO MIXER · REAL ENGINE .WAV'
+              '5-BUS WEB AUDIO MIXER · 48 ENGINE .WAV CLIPS'
             )}
           </div>
           <div className="flex items-center gap-3">
@@ -198,8 +197,7 @@ export const MinimalAudioStage: React.FC<Props> = ({
         <canvas ref={canvasRef} width={520} height={64} className="w-full h-16 block" />
       </div>
 
-      {/* Clean Minimal Soundtrack List */}
-      <div className="divide-y divide-white/[0.05]">
+      <div className="divide-y divide-white/[0.05] max-h-80 overflow-y-auto">
         {tracks.map((tr) => {
           const playing = activeMusic === tr.id;
           const cleanName = tr.id
@@ -211,7 +209,7 @@ export const MinimalAudioStage: React.FC<Props> = ({
             <button
               key={tr.id}
               onClick={() => void toggleTrack(tr)}
-              className={`w-full px-6 py-3.5 flex items-center justify-between gap-4 text-left transition cursor-pointer ${
+              className={`w-full px-6 py-3 flex items-center justify-between gap-4 text-left transition cursor-pointer ${
                 playing ? 'bg-sky-400/[0.08]' : 'hover:bg-white/[0.03]'
               }`}
             >
@@ -236,7 +234,6 @@ export const MinimalAudioStage: React.FC<Props> = ({
         })}
       </div>
 
-      {/* Minimal SFX Trigger Row */}
       <div className="px-6 py-4 bg-[#05080f] border-t border-white/[0.06] flex flex-wrap items-center gap-2">
         <span className="text-[11px] font-mono text-slate-500 mr-1">SFX</span>
         {FEATURED_SFX.map((s) => (

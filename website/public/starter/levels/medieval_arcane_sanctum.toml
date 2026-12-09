@@ -331,6 +331,57 @@ destructible = false
 explosive_radius = 0.0
 explosive_force = 0.0
 
+[[npcs]]
+id = "npc_sanctum_knight"
+name = "Sir Rowan Vale"
+title = "Sanctum Guardian Knight"
+faction = "Dawn Order"
+role = "guard"
+disposition = "friendly"
+behavior = "guard_post"
+room = "sandstone_nave"
+x = 1.8
+y = 3.4
+yaw_deg = -135.0
+scale = 1.0
+mesh_asset = "npc_knight"
+health = 180.0
+move_speed = 1.15
+interact_radius = 2.1
+sight_range = 7.0
+waypoints = []
+greeting = "Halt, traveler! Seek the blade in the Ember Vault before entering the impossible North Archway."
+quest_id = "sanctum_blade"
+quest_title = "Claim the Arcane Blade"
+quest_objective = "Retrieve the Sword in the Stone inside the Ember Vault"
+voice_sfx = "npc_voice_synth_scholar"
+portrait_color = [
+    232,
+    186,
+    84,
+]
+
+[[npcs.dialogue]]
+id = "root"
+text = "Beyond the North Archway lies the TARDIS Reliquary—larger inside than its stone doorway permits. Claim the Arcane Blade in the Ember Vault to the east first."
+
+[[npcs.dialogue.choices]]
+label = "Accept Quest: Claim the Arcane Blade"
+
+[[npcs.dialogue.choices.actions]]
+type = "start_quest"
+quest_id = "sanctum_blade"
+title = "Claim the Arcane Blade"
+objective = "Retrieve the Sword in the Stone inside the Ember Vault"
+
+[[npcs.dialogue.choices.actions]]
+type = "play_sfx"
+slug = "npc_quest_accepted"
+
+[[npcs.dialogue.choices]]
+label = "Farewell, Sir Rowan."
+actions = []
+
 [[lights]]
 id = "nave_torch_fire"
 room = "sandstone_nave"

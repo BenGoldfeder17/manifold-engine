@@ -1,0 +1,25 @@
+id = 43
+slug = "velvet_crimson"
+category = "interior"
+display_name = "Plush Royal Crimson Theater Velvet"
+base_color = [
+    0.54,
+    0.08,
+    0.14,
+]
+secondary_color = [
+    0.3,
+    0.04,
+    0.08,
+]
+roughness = 0.9
+metallic = 0.0
+normal_strength = 1.4
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/velvet_crimson_albedo.png"
+normal_map = "textures/velvet_crimson_normal.png"
+orm_map = "textures/velvet_crimson_orm.png"

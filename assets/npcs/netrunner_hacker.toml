@@ -1,0 +1,22 @@
+id = "netrunner_hacker"
+display_name = "Zero-Bit"
+title = "Cyber-Deck Signal Analyst"
+faction = "Neon Syndicate"
+role = "scholar"
+disposition = "neutral"
+default_behavior = "idle"
+mesh_asset = "npc_cyber_hacker"
+health = 95.0
+move_speed = 1.35
+voice_sfx = "npc_voice_synth_merchant"
+portrait_color = [
+    248,
+    74,
+    192,
+]
+greeting = "I'm decrypting the station's bulkheads. Give me a second."
+
+[[sample_dialogue]]
+id = "root"
+text = "The security grid runs pure declarative rules—flip one trigger and every light rebakes in real time."
+choices = []

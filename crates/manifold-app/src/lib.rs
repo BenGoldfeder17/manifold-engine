@@ -11,7 +11,7 @@
 
 use manifold_assets::AtlasImage;
 use manifold_audio::{AudioBus, AudioEngine};
-use manifold_core::view::GameStatus;
+use manifold_core::view::{GameStatus, PostProfile};
 use manifold_gameplay::{ManifoldGame, PlayerInput};
 use manifold_input::{GamepadFrame, GamepadPoller, InputAction, InputMap};
 use manifold_render::{
@@ -241,8 +241,12 @@ struct WindowRunner<G: ManifoldGame> {
     mouse_left_pressed: bool,
     mouse_right_pressed: bool,
     mouse_delta: (f32, f32),
+    cursor_pos: (f32, f32),
     scroll_delta: f32,
     cursor_captured: bool,
+    show_minimap: bool,
+    show_telemetry: bool,
+    fps_smoothed: f32,
     last_tick: Instant,
 }
 
@@ -266,8 +270,12 @@ impl<G: ManifoldGame> WindowRunner<G> {
             mouse_left_pressed: false,
             mouse_right_pressed: false,
             mouse_delta: (0.0, 0.0),
+            cursor_pos: (0.0, 0.0),
             scroll_delta: 0.0,
             cursor_captured: false,
+            show_minimap: true,
+            show_telemetry: true,
+            fps_smoothed: 60.0,
             last_tick: Instant::now(),
         }
     }
@@ -347,6 +355,7 @@ impl<G: ManifoldGame> WindowRunner<G> {
             })
             .unwrap_or(([0.82, 0.62, 0.55, 0.88, 0.85], None));
 
+        let post_label = format!("{:?}", self.game.session().post.profile);
         let settings = if let Some(gpu) = &self.gpu {
             UiSettingsSnapshot {
                 bus_volumes,
@@ -358,17 +367,26 @@ impl<G: ManifoldGame> WindowRunner<G> {
                 ),
                 preset_label: format!("{:?}", gpu.renderer.config.quality_preset),
                 debug_view_label: format!("{:?}", gpu.renderer.config.debug_view),
+                post_profile_label: post_label,
+                show_minimap: self.show_minimap,
+                show_telemetry: self.show_telemetry,
             }
         } else {
             UiSettingsSnapshot {
                 bus_volumes,
+                post_profile_label: post_label,
+                show_minimap: self.show_minimap,
+                show_telemetry: self.show_telemetry,
                 ..UiSettingsSnapshot::default()
             }
         };
 
-        self.game
+        let mut ctx = self
+            .game
             .session()
-            .build_ui_context(levels, settings, active_music)
+            .build_ui_context(levels, settings, active_music);
+        ctx.fps = self.fps_smoothed;
+        ctx
     }
 
     fn execute_ui_command(&mut self, cmd: UiCommand, event_loop: &ActiveEventLoop) {
@@ -400,9 +418,15 @@ impl<G: ManifoldGame> WindowRunner<G> {
                 self.game.session_mut().status = GameStatus::Playing;
                 self.set_cursor_capture(true);
             }
+            UiCommand::NextLevel => {
+                if let Some(mgr) = self.game.level_manager_mut() {
+                    let _ = mgr.load_next_level();
+                }
+                self.game.session_mut().status = GameStatus::Playing;
+                self.set_cursor_capture(true);
+            }
             UiCommand::SetBusVolume { bus, volume } => {
                 self.audio.set_bus_volume(bus, volume);
-                self.audio.play_ui("switch_toggle", 0.65);
             }
             UiCommand::CycleRayQuality => {
                 if let Some(gpu) = &mut self.gpu {
@@ -413,7 +437,7 @@ impl<G: ManifoldGame> WindowRunner<G> {
                         RayQuality::Ultra => RayQuality::Off,
                     };
                 }
-                self.audio.play_ui("switch_toggle", 0.7);
+                self.audio.play_ui("ui_click_confirm", 0.7);
             }
             UiCommand::CycleUpscaler => {
                 if let Some(gpu) = &mut self.gpu {
@@ -423,7 +447,7 @@ impl<G: ManifoldGame> WindowRunner<G> {
                         _ => UpscaleMode::Auto,
                     };
                 }
-                self.audio.play_ui("switch_toggle", 0.7);
+                self.audio.play_ui("ui_click_confirm", 0.7);
             }
             UiCommand::CyclePreset => {
                 if let Some(gpu) = &mut self.gpu {
@@ -434,7 +458,7 @@ impl<G: ManifoldGame> WindowRunner<G> {
                         _ => QualityPreset::NativeAA,
                     };
                 }
-                self.audio.play_ui("switch_toggle", 0.7);
+                self.audio.play_ui("ui_click_confirm", 0.7);
             }
             UiCommand::CycleDebugView => {
                 if let Some(gpu) = &mut self.gpu {
@@ -446,11 +470,39 @@ impl<G: ManifoldGame> WindowRunner<G> {
                         _ => DebugView::None,
                     };
                 }
-                self.audio.play_ui("switch_toggle", 0.7);
+                self.audio.play_ui("ui_click_confirm", 0.7);
+            }
+            UiCommand::CyclePostProfile => {
+                let next = match self.game.session().post.profile {
+                    PostProfile::CleanModern => PostProfile::CinematicFilmic,
+                    PostProfile::CinematicFilmic => PostProfile::HighContrastSciFi,
+                    PostProfile::HighContrastSciFi => PostProfile::RetroCamcorder,
+                    PostProfile::RetroCamcorder => PostProfile::CleanModern,
+                };
+                self.game.session_mut().post.profile = next;
+                self.audio.play_ui("ui_click_confirm", 0.7);
+            }
+            UiCommand::ToggleMinimap => {
+                self.show_minimap = !self.show_minimap;
+                self.audio.play_ui("ui_click_confirm", 0.65);
+            }
+            UiCommand::ToggleTelemetry => {
+                self.show_telemetry = !self.show_telemetry;
+                self.audio.play_ui("ui_click_confirm", 0.65);
+            }
+            UiCommand::SelectDialogueChoice(idx) => {
+                let evs = self.game.session_mut().select_dialogue_choice(idx);
+                self.game.on_tick(&evs, 0.0);
+                self.ui.dialogue_selected = 0;
+                if !self.game.session().has_open_dialogue() {
+                    self.set_cursor_capture(true);
+                }
             }
             UiCommand::DismissDialogue => {
-                self.game.session_mut().active_dialogue = None;
-                self.audio.play_ui("switch_toggle", 0.55);
+                self.game.session_mut().dismiss_dialogue();
+                self.ui.dialogue_selected = 0;
+                self.audio.play_ui("ui_back_whoosh", 0.6);
+                self.set_cursor_capture(true);
             }
             UiCommand::Quit => {
                 event_loop.exit();
@@ -470,7 +522,7 @@ impl<G: ManifoldGame> WindowRunner<G> {
     }
 
     fn build_input(&mut self, gp: GamepadFrame, dt: f32) -> PlayerInput {
-        if self.ui.is_menu_open() {
+        if self.ui.is_menu_open() || self.game.session().has_open_dialogue() {
             self.mouse_delta = (0.0, 0.0);
             self.scroll_delta = 0.0;
             self.mouse_left_pressed = false;
@@ -631,14 +683,59 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
                 self.held_keys.clear();
                 self.set_cursor_capture(false);
             }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor_pos = (position.x as f32, position.y as f32);
+                if self.ui.is_menu_open() || self.game.session().has_open_dialogue() {
+                    let (w, h) = self
+                        .gpu
+                        .as_ref()
+                        .map(|g| g.renderer.config.output_size)
+                        .unwrap_or(self.opts.initial_size);
+                    let ctx = self.build_ui_context();
+                    if let Some(cmd) = self.ui.handle_pointer_move(
+                        self.cursor_pos.0,
+                        self.cursor_pos.1,
+                        w,
+                        h,
+                        &ctx,
+                    ) {
+                        self.execute_ui_command(cmd, event_loop);
+                    }
+                }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            } => {
+                self.ui.handle_pointer_up();
+            }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 button,
                 ..
             } => {
-                if self.ui.is_menu_open() {
+                if self.ui.is_menu_open() || self.game.session().has_open_dialogue() {
                     if button == MouseButton::Left {
-                        self.dispatch_ui_nav(UiNav::Confirm, event_loop);
+                        let (w, h) = self
+                            .gpu
+                            .as_ref()
+                            .map(|g| g.renderer.config.output_size)
+                            .unwrap_or(self.opts.initial_size);
+                        let ctx = self.build_ui_context();
+                        if let Some(cmd) = self.ui.handle_pointer_down(
+                            self.cursor_pos.0,
+                            self.cursor_pos.1,
+                            w,
+                            h,
+                            &ctx,
+                        ) {
+                            self.execute_ui_command(cmd, event_loop);
+                        }
+                        if self.ui.is_menu_open() {
+                            self.game.session_mut().status = GameStatus::Paused;
+                            self.set_cursor_capture(false);
+                        }
                     }
                 } else if !self.cursor_captured {
                     self.set_cursor_capture(true);
@@ -670,6 +767,8 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
                                 } else {
                                     self.dispatch_ui_nav(UiNav::TogglePause, event_loop);
                                 }
+                            } else if code == KeyCode::Tab {
+                                self.dispatch_ui_nav(UiNav::ToggleCodex, event_loop);
                             } else if self.ui.is_menu_open() {
                                 match code {
                                     KeyCode::ArrowUp | KeyCode::KeyW => {
@@ -692,10 +791,43 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
                                     }
                                     _ => {}
                                 }
-                            } else if self.game.session().active_dialogue.is_some()
-                                && matches!(code, KeyCode::Enter | KeyCode::KeyE)
-                            {
-                                self.dispatch_ui_nav(UiNav::Confirm, event_loop);
+                            } else if self.game.session().has_open_dialogue() {
+                                match code {
+                                    KeyCode::Digit1 => {
+                                        let ctx = self.build_ui_context();
+                                        if let Some(cmd) = self.ui.handle_dialogue_key(0, &ctx) {
+                                            self.execute_ui_command(cmd, event_loop);
+                                        }
+                                    }
+                                    KeyCode::Digit2 => {
+                                        let ctx = self.build_ui_context();
+                                        if let Some(cmd) = self.ui.handle_dialogue_key(1, &ctx) {
+                                            self.execute_ui_command(cmd, event_loop);
+                                        }
+                                    }
+                                    KeyCode::Digit3 => {
+                                        let ctx = self.build_ui_context();
+                                        if let Some(cmd) = self.ui.handle_dialogue_key(2, &ctx) {
+                                            self.execute_ui_command(cmd, event_loop);
+                                        }
+                                    }
+                                    KeyCode::Digit4 => {
+                                        let ctx = self.build_ui_context();
+                                        if let Some(cmd) = self.ui.handle_dialogue_key(3, &ctx) {
+                                            self.execute_ui_command(cmd, event_loop);
+                                        }
+                                    }
+                                    KeyCode::ArrowUp | KeyCode::KeyW => {
+                                        self.dispatch_ui_nav(UiNav::Up, event_loop);
+                                    }
+                                    KeyCode::ArrowDown | KeyCode::KeyS => {
+                                        self.dispatch_ui_nav(UiNav::Down, event_loop);
+                                    }
+                                    KeyCode::Enter | KeyCode::KeyE | KeyCode::Space => {
+                                        self.dispatch_ui_nav(UiNav::Confirm, event_loop);
+                                    }
+                                    _ => {}
+                                }
                             } else if code == KeyCode::F11 {
                                 if let Some(gpu) = &self.gpu {
                                     let next = if gpu.window.fullscreen().is_some() {
@@ -771,6 +903,12 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
                 let now = Instant::now();
                 let dt = (now - self.last_tick).as_secs_f32().min(0.1);
                 self.last_tick = now;
+                if dt > 1.0e-4 {
+                    self.fps_smoothed = self.fps_smoothed * 0.90 + (1.0 / dt) * 0.10;
+                }
+                if self.game.session().has_open_dialogue() && self.cursor_captured {
+                    self.set_cursor_capture(false);
+                }
 
                 let gp = self.gamepad.poll(self.input_map.gamepad_deadzone);
                 if gp.pause_pressed {

@@ -8,8 +8,9 @@ use crate::builder::{Patch, WorldBuilder};
 use crate::consts::{CEIL, CELL_METERS, decal, decor, mat, prop};
 use crate::view::PostProfile;
 use crate::world::{
-    ActorPhysicsDef, ActorSpawnDef, DoorSpawnDef, DynamicLightDef, EdgeKind, EventRuleDef,
-    GeometryMode, LevelMeta, Light, Pose, SkySettings, TriggerSpawnDef, World,
+    ActorPhysicsDef, ActorSpawnDef, DialogueNodeDef, DoorSpawnDef, DynamicLightDef, EdgeKind,
+    EventRuleDef, GeometryMode, LevelMeta, Light, NpcBehavior, NpcDisposition, NpcRole,
+    NpcSpawnDef, Pose, SkySettings, TriggerSpawnDef, World,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -263,6 +264,70 @@ fn default_door_closed_kind() -> EdgeKind {
 fn default_scale_one() -> f32 {
     1.0
 }
+fn default_bp_npc_health() -> f32 {
+    100.0
+}
+fn default_bp_npc_speed() -> f32 {
+    1.25
+}
+fn default_bp_npc_interact() -> f32 {
+    1.85
+}
+fn default_bp_npc_sight() -> f32 {
+    6.0
+}
+fn default_bp_portrait_color() -> [u8; 3] {
+    [72, 188, 245]
+}
+
+/// Declarative NPC definition authored inside `[[npcs]]` in `.toml`/`.ron`/`.json` blueprints.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BlueprintNpcDef {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub faction: String,
+    #[serde(default)]
+    pub role: NpcRole,
+    #[serde(default)]
+    pub disposition: NpcDisposition,
+    #[serde(default)]
+    pub behavior: NpcBehavior,
+    pub room: String,
+    pub x: f32,
+    pub y: f32,
+    #[serde(default)]
+    pub yaw_deg: f32,
+    #[serde(default = "default_scale_one")]
+    pub scale: f32,
+    pub mesh_asset: String,
+    #[serde(default = "default_bp_npc_health")]
+    pub health: f32,
+    #[serde(default = "default_bp_npc_speed")]
+    pub move_speed: f32,
+    #[serde(default = "default_bp_npc_interact")]
+    pub interact_radius: f32,
+    #[serde(default = "default_bp_npc_sight")]
+    pub sight_range: f32,
+    #[serde(default)]
+    pub waypoints: Vec<RoomPoseBlueprint>,
+    #[serde(default)]
+    pub greeting: String,
+    #[serde(default)]
+    pub dialogue: Vec<DialogueNodeDef>,
+    #[serde(default)]
+    pub quest_id: Option<String>,
+    #[serde(default)]
+    pub quest_title: Option<String>,
+    #[serde(default)]
+    pub quest_objective: Option<String>,
+    #[serde(default)]
+    pub voice_sfx: Option<String>,
+    #[serde(default = "default_bp_portrait_color")]
+    pub portrait_color: [u8; 3],
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WallSignBlueprint {
@@ -306,6 +371,8 @@ pub struct LevelBlueprint {
     pub showcases: Vec<ShowcaseBlueprint>,
     #[serde(default)]
     pub actors: Vec<BlueprintActorDef>,
+    #[serde(default)]
+    pub npcs: Vec<BlueprintNpcDef>,
     #[serde(default)]
     pub lights: Vec<BlueprintLightDef>,
     #[serde(default)]
@@ -562,6 +629,44 @@ impl LevelBlueprint {
             });
         }
 
+        let mut npcs = Vec::new();
+        for n in &self.npcs {
+            let pose = resolve_pose(&RoomPoseBlueprint {
+                room: n.room.clone(),
+                x: n.x,
+                y: n.y,
+                yaw_deg: n.yaw_deg,
+            })?;
+            let mut waypoints = Vec::with_capacity(n.waypoints.len());
+            for wp in &n.waypoints {
+                waypoints.push(resolve_pose(wp)?);
+            }
+            npcs.push(NpcSpawnDef {
+                id: n.id.clone(),
+                name: n.name.clone(),
+                title: n.title.clone(),
+                faction: n.faction.clone(),
+                role: n.role,
+                disposition: n.disposition,
+                behavior: n.behavior,
+                pose,
+                scale: n.scale,
+                mesh_asset: n.mesh_asset.clone(),
+                health: n.health,
+                move_speed: n.move_speed,
+                interact_radius: n.interact_radius,
+                sight_range: n.sight_range,
+                waypoints,
+                greeting: n.greeting.clone(),
+                dialogue: n.dialogue.clone(),
+                quest_id: n.quest_id.clone(),
+                quest_title: n.quest_title.clone(),
+                quest_objective: n.quest_objective.clone(),
+                voice_sfx: n.voice_sfx.clone(),
+                portrait_color: n.portrait_color,
+            });
+        }
+
         let mut lights = Vec::new();
         for l in &self.lights {
             let pose = resolve_pose(&RoomPoseBlueprint {
@@ -646,6 +751,7 @@ impl LevelBlueprint {
             fog_density: self.fog_density,
             light_color: self.light_color,
             actors,
+            npcs,
             lights,
             triggers,
             doors,

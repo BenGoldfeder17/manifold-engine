@@ -1,0 +1,22 @@
+id = "paladin_knight"
+display_name = "Sir Rowan Vale"
+title = "Oathbound Sanctum Sentinel"
+faction = "Order of the Vault"
+role = "guard"
+disposition = "neutral"
+default_behavior = "guard_post"
+mesh_asset = "npc_knight"
+health = 180.0
+move_speed = 1.25
+voice_sfx = "npc_voice_synth_scholar"
+portrait_color = [
+    218,
+    196,
+    120,
+]
+greeting = "Stand fast, traveler. Only the worthy enter the inner vault."
+
+[[sample_dialogue]]
+id = "root"
+text = "I guard the sandstone nave against shadow constructs emerging from folded corridors."
+choices = []

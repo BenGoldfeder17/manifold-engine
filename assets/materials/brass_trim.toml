@@ -1,0 +1,25 @@
+id = 47
+slug = "brass_trim"
+category = "metals"
+display_name = "Art-Deco Machined Satin Brass Paneling"
+base_color = [
+    0.82,
+    0.66,
+    0.3,
+]
+secondary_color = [
+    0.54,
+    0.4,
+    0.16,
+]
+roughness = 0.22
+metallic = 0.92
+normal_strength = 1.3
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/brass_trim_albedo.png"
+normal_map = "textures/brass_trim_normal.png"
+orm_map = "textures/brass_trim_orm.png"

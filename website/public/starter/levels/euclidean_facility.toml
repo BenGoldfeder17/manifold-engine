@@ -356,6 +356,57 @@ destructible = false
 explosive_radius = 0.0
 explosive_force = 0.0
 
+[[npcs]]
+id = "npc_aether_scientist"
+name = "Dr. Elena Vance"
+title = "Aether Research Director"
+faction = "Aether Science"
+role = "quest_giver"
+disposition = "friendly"
+behavior = "idle"
+room = "west_lobby"
+x = 1.8
+y = 1.5
+yaw_deg = 135.0
+scale = 1.0
+mesh_asset = "npc_scientist"
+health = 120.0
+move_speed = 1.15
+interact_radius = 2.1
+sight_range = 6.5
+waypoints = []
+greeting = "Welcome to Aether Facility! Check the courtyard survey drone on your way to the East Lab."
+quest_id = "aether_optics_check"
+quest_title = "Aether Optics Calibration"
+quest_objective = "Interact with the Survey Drone in Sky Courtyard and reach East Lab"
+voice_sfx = "npc_voice_synth_friendly"
+portrait_color = [
+    56,
+    204,
+    248,
+]
+
+[[npcs.dialogue]]
+id = "root"
+text = "Our open-sky Euclidean courtyard validates sun shadows and GI before entering the East Lab. Want me to log the calibration briefing?"
+
+[[npcs.dialogue.choices]]
+label = "Accept Briefing: Calibrate Courtyard Optics"
+
+[[npcs.dialogue.choices.actions]]
+type = "start_quest"
+quest_id = "aether_optics_check"
+title = "Aether Optics Calibration"
+objective = "Interact with the Survey Drone in Sky Courtyard and reach East Lab"
+
+[[npcs.dialogue.choices.actions]]
+type = "play_sfx"
+slug = "npc_quest_accepted"
+
+[[npcs.dialogue.choices]]
+label = "I'm ready to explore."
+actions = []
+
 [[lights]]
 id = "courtyard_lamp_glow"
 room = "sky_courtyard"

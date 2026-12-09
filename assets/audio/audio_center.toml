@@ -265,6 +265,214 @@ duration_secs = 0.5
 description = "Analog camcorder tracking tear & CRT static burst"
 
 [[entries]]
+clip_id = 20
+id = "npc_greet_chime"
+bus = "ui"
+category = "npc"
+path = "audio/npc_greet_chime.wav"
+default_gain = 0.8
+looping = false
+pitch_variance = 0.02
+ref_distance = 2.5
+duration_secs = 0.42
+description = "Warm friendly two-note NPC conversation greeting chime"
+
+[[entries]]
+clip_id = 21
+id = "npc_voice_synth_friendly"
+bus = "sfx"
+category = "npc"
+path = "audio/npc_voice_synth_friendly.wav"
+default_gain = 0.75
+looping = false
+pitch_variance = 0.05
+ref_distance = 2.5
+duration_secs = 0.35
+description = "Melodic synthesized speech cadence for friendly NPCs"
+
+[[entries]]
+clip_id = 22
+id = "npc_voice_synth_merchant"
+bus = "sfx"
+category = "npc"
+path = "audio/npc_voice_synth_merchant.wav"
+default_gain = 0.78
+looping = false
+pitch_variance = 0.04
+ref_distance = 2.5
+duration_secs = 0.4
+description = "Upbeat trade-booth merchant vocal synth greeting"
+
+[[entries]]
+clip_id = 23
+id = "npc_voice_synth_scholar"
+bus = "sfx"
+category = "npc"
+path = "audio/npc_voice_synth_scholar.wav"
+default_gain = 0.76
+looping = false
+pitch_variance = 0.03
+ref_distance = 2.5
+duration_secs = 0.46
+description = "Resonant crystalline archivist vocal tone"
+
+[[entries]]
+clip_id = 24
+id = "npc_quest_accepted"
+bus = "ui"
+category = "quest"
+path = "audio/npc_quest_accepted.wav"
+default_gain = 0.88
+looping = false
+pitch_variance = 0.0
+ref_distance = 2.5
+duration_secs = 0.78
+description = "Heroic rising fifth quest-accepted journal fanfare"
+
+[[entries]]
+clip_id = 25
+id = "npc_quest_complete"
+bus = "ui"
+category = "quest"
+path = "audio/npc_quest_complete.wav"
+default_gain = 0.92
+looping = false
+pitch_variance = 0.0
+ref_distance = 2.5
+duration_secs = 1.05
+description = "Triumphant four-note harmonic quest completion chord"
+
+[[entries]]
+clip_id = 26
+id = "ui_hover_tick"
+bus = "ui"
+category = "ui"
+path = "audio/ui_hover_tick.wav"
+default_gain = 0.55
+looping = false
+pitch_variance = 0.02
+ref_distance = 2.5
+duration_secs = 0.09
+description = "Crisp glassmorphic UI menu hover micro-tick"
+
+[[entries]]
+clip_id = 27
+id = "ui_click_confirm"
+bus = "ui"
+category = "ui"
+path = "audio/ui_click_confirm.wav"
+default_gain = 0.72
+looping = false
+pitch_variance = 0.0
+ref_distance = 2.5
+duration_secs = 0.16
+description = "Tactile UI button confirm glass click"
+
+[[entries]]
+clip_id = 28
+id = "ui_back_whoosh"
+bus = "ui"
+category = "ui"
+path = "audio/ui_back_whoosh.wav"
+default_gain = 0.65
+looping = false
+pitch_variance = 0.0
+ref_distance = 2.5
+duration_secs = 0.22
+description = "Soft downward menu dismiss sweep"
+
+[[entries]]
+clip_id = 29
+id = "hitmarker_ping"
+bus = "ui"
+category = "combat"
+path = "audio/hitmarker_ping.wav"
+default_gain = 0.76
+looping = false
+pitch_variance = 0.04
+ref_distance = 2.5
+duration_secs = 0.14
+description = "Clean high-precision projectile hitmarker confirmation tick"
+
+[[entries]]
+clip_id = 30
+id = "ambient_cyber_city_rain"
+bus = "ambience"
+category = "ambience"
+path = "audio/ambient_cyber_city_rain.wav"
+default_gain = 0.62
+looping = true
+pitch_variance = 0.0
+ref_distance = 2.5
+duration_secs = 2.0
+description = "Atmospheric cyber-plaza rainfall and distant neon city hum"
+
+[[entries]]
+clip_id = 31
+id = "ambient_tavern_hearth"
+bus = "ambience"
+category = "ambience"
+path = "audio/ambient_tavern_hearth.wav"
+default_gain = 0.6
+looping = true
+pitch_variance = 0.0
+ref_distance = 2.5
+duration_secs = 1.8
+description = "Warm crackling stone hearth embers and quiet hall resonance"
+
+[[entries]]
+clip_id = 32
+id = "ambient_arctic_wind"
+bus = "ambience"
+category = "ambience"
+path = "audio/ambient_arctic_wind.wav"
+default_gain = 0.66
+looping = true
+pitch_variance = 0.0
+ref_distance = 2.5
+duration_secs = 2.0
+description = "High-altitude polar howling gale across frozen glacial ridges"
+
+[[entries]]
+clip_id = 33
+id = "ambient_spaceship_bridge"
+bus = "ambience"
+category = "ambience"
+path = "audio/ambient_spaceship_bridge.wav"
+default_gain = 0.58
+looping = true
+pitch_variance = 0.0
+ref_distance = 2.5
+duration_secs = 1.8
+description = "Subtle starship command bridge ventilation & telemetry hum"
+
+[[entries]]
+clip_id = 34
+id = "heal_chime"
+bus = "ui"
+category = "interaction"
+path = "audio/heal_chime.wav"
+default_gain = 0.84
+looping = false
+pitch_variance = 0.0
+ref_distance = 2.5
+duration_secs = 0.62
+description = "Restorative harmonic medical regeneration shimmer"
+
+[[entries]]
+clip_id = 35
+id = "shield_recharge"
+bus = "sfx"
+category = "combat"
+path = "audio/shield_recharge.wav"
+default_gain = 0.8
+looping = false
+pitch_variance = 0.02
+ref_distance = 2.5
+duration_secs = 0.75
+description = "Rising electromagnetic plasma capacitor recharge whine"
+
+[[entries]]
 clip_id = 100
 id = "track_aether_ambient_synth"
 bus = "music"
@@ -367,3 +575,55 @@ pitch_variance = 0.0
 ref_distance = 0.0
 duration_secs = 6.0
 description = "Uplifting major-key horizon fanfare & shimmering completion pad"
+
+[[entries]]
+clip_id = 108
+id = "track_citadel_hub_plaza"
+bus = "music"
+category = "music"
+path = "music/track_citadel_hub_plaza.wav"
+default_gain = 0.75
+looping = true
+pitch_variance = 0.0
+ref_distance = 0.0
+duration_secs = 6.0
+description = "Warm bustling futuristic NPC plaza acoustic-synth motif & glass marimba"
+
+[[entries]]
+clip_id = 109
+id = "track_neon_cyber_market"
+bus = "music"
+category = "music"
+path = "music/track_neon_cyber_market.wav"
+default_gain = 0.75
+looping = true
+pitch_variance = 0.0
+ref_distance = 0.0
+duration_secs = 6.0
+description = "Midnight synthwave cyber-bazaar bass groove & electric Rhodes chords"
+
+[[entries]]
+clip_id = 110
+id = "track_frozen_observatory"
+bus = "music"
+category = "music"
+path = "music/track_frozen_observatory.wav"
+default_gain = 0.75
+looping = true
+pitch_variance = 0.0
+ref_distance = 0.0
+duration_secs = 6.0
+description = "Ethereal crystalline alpine aurora pad & slow glacial bell harmonics"
+
+[[entries]]
+clip_id = 111
+id = "track_boss_anomaly_overdrive"
+bus = "music"
+category = "music"
+path = "music/track_boss_anomaly_overdrive.wav"
+default_gain = 0.75
+looping = true
+pitch_variance = 0.0
+ref_distance = 0.0
+duration_secs = 4.8
+description = "High-energy polyrhythmic non-Euclidean anomaly climax brass & sub pulse"

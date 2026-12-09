@@ -1,0 +1,25 @@
+id = 33
+slug = "travertine"
+category = "luxury_stone"
+display_name = "Warm Roman Porous Travertine Limestone"
+base_color = [
+    0.83,
+    0.77,
+    0.65,
+]
+secondary_color = [
+    0.68,
+    0.6,
+    0.48,
+]
+roughness = 0.56
+metallic = 0.0
+normal_strength = 1.5
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/travertine_albedo.png"
+normal_map = "textures/travertine_normal.png"
+orm_map = "textures/travertine_orm.png"

@@ -1,4 +1,4 @@
-//! Engine-wide geometric constants, 32 built-in PBR material IDs, 16 prop shapes, 16 wall decors, and 12 decals.
+//! Engine-wide geometric constants, 64 built-in PBR material IDs, 24 prop shapes, 24 wall decors, and 20 decals.
 
 /// Physical scale of one unit cell in meters (1.0 cell = 2.0 meters by default).
 pub const CELL_METERS: f32 = 2.0;
@@ -39,7 +39,7 @@ pub const DROP_MAX: f32 = 0.55;
 /// Geometric epsilon for boundary snapping and surface offset rays.
 pub const EPS: f32 = 1.0e-4;
 
-/// 32 Built-in PBR Procedural & Starter Content Material IDs (`0..32`, plus `SKY = 255`).
+/// 64 Built-in PBR Procedural & Starter Content Material IDs (`0..64`, plus `SKY = 255`).
 pub mod mat {
     pub const CONCRETE: u8 = 0;
     pub const CARPET: u8 = 1;
@@ -73,12 +73,49 @@ pub mod mat {
     pub const GRASS_TURF: u8 = 29;
     pub const DIRT_GRAVEL: u8 = 30;
     pub const LAVA_EMBER: u8 = 31;
+    // Expanded Architectural & Luxury (32..39)
+    pub const SLATE_ROOF: u8 = 32;
+    pub const TRAVERTINE: u8 = 33;
+    pub const BASALT_HEX: u8 = 34;
+    pub const MOSAIC_TILE: u8 = 35;
+    pub const STUCCO_CREAM: u8 = 36;
+    pub const ACOUSTIC_FOAM: u8 = 37;
+    pub const SUBWAY_TILE: u8 = 38;
+    pub const TERRAZZO: u8 = 39;
+    // Expanded Wood & Interior Textiles (40..45)
+    pub const BAMBOO_SLATS: u8 = 40;
+    pub const MAHOGANY: u8 = 41;
+    pub const WEATHERED_TIMBER: u8 = 42;
+    pub const VELVET_CRIMSON: u8 = 43;
+    pub const TATAMI_MAT: u8 = 44;
+    pub const LEATHER_TUFTED: u8 = 45;
+    // Expanded Metals & Industrial (46..51)
+    pub const CORRUGATED_METAL: u8 = 46;
+    pub const BRASS_TRIM: u8 = 47;
+    pub const CHROME_RIBBED: u8 = 48;
+    pub const ANODIZED_TITANIUM: u8 = 49;
+    pub const CAST_IRON: u8 = 50;
+    pub const CHAINLINK_GRATE: u8 = 51;
+    // Expanded Sci-Fi, Cyberpunk & Arcane FX (52..57)
+    pub const HEX_ENERGY_GRID: u8 = 52;
+    pub const CIRCUIT_BOARD: u8 = 53;
+    pub const HOLO_GLASS: u8 = 54;
+    pub const NEON_MAGENTA: u8 = 55;
+    pub const RUNE_STONE: u8 = 56;
+    pub const BIO_CHITIN: u8 = 57;
+    // Expanded Nature, Biomes & Terrain (58..63)
+    pub const SNOW_PACK: u8 = 58;
+    pub const GLACIER_ICE: u8 = 59;
+    pub const DESERT_SAND: u8 = 60;
+    pub const MOSSY_STONE: u8 = 61;
+    pub const WATER_RIPPLE: u8 = 62;
+    pub const OBSIDIAN_GLASS: u8 = 63;
     /// Special ceiling material indicating open outdoor sky (rays enter atmospheric sky + sun).
     pub const SKY: u8 = 255;
 
-    pub const COUNT: u8 = 32;
+    pub const COUNT: u8 = 64;
 
-    pub const ALL_NAMES: [(&str, u8); 32] = [
+    pub const ALL_NAMES: [(&str, u8); 64] = [
         ("concrete", CONCRETE),
         ("carpet", CARPET),
         ("wallpaper", WALLPAPER),
@@ -111,6 +148,38 @@ pub mod mat {
         ("grass_turf", GRASS_TURF),
         ("dirt_gravel", DIRT_GRAVEL),
         ("lava_ember", LAVA_EMBER),
+        ("slate_roof", SLATE_ROOF),
+        ("travertine", TRAVERTINE),
+        ("basalt_hex", BASALT_HEX),
+        ("mosaic_tile", MOSAIC_TILE),
+        ("stucco_cream", STUCCO_CREAM),
+        ("acoustic_foam", ACOUSTIC_FOAM),
+        ("subway_tile", SUBWAY_TILE),
+        ("terrazzo", TERRAZZO),
+        ("bamboo_slats", BAMBOO_SLATS),
+        ("mahogany", MAHOGANY),
+        ("weathered_timber", WEATHERED_TIMBER),
+        ("velvet_crimson", VELVET_CRIMSON),
+        ("tatami_mat", TATAMI_MAT),
+        ("leather_tufted", LEATHER_TUFTED),
+        ("corrugated_metal", CORRUGATED_METAL),
+        ("brass_trim", BRASS_TRIM),
+        ("chrome_ribbed", CHROME_RIBBED),
+        ("anodized_titanium", ANODIZED_TITANIUM),
+        ("cast_iron", CAST_IRON),
+        ("chainlink_grate", CHAINLINK_GRATE),
+        ("hex_energy_grid", HEX_ENERGY_GRID),
+        ("circuit_board", CIRCUIT_BOARD),
+        ("holo_glass", HOLO_GLASS),
+        ("neon_magenta", NEON_MAGENTA),
+        ("rune_stone", RUNE_STONE),
+        ("bio_chitin", BIO_CHITIN),
+        ("snow_pack", SNOW_PACK),
+        ("glacier_ice", GLACIER_ICE),
+        ("desert_sand", DESERT_SAND),
+        ("mossy_stone", MOSSY_STONE),
+        ("water_ripple", WATER_RIPPLE),
+        ("obsidian_glass", OBSIDIAN_GLASS),
     ];
 
     pub fn from_name(name: &str) -> Option<u8> {
@@ -143,6 +212,31 @@ pub mod mat {
             "grass" | "lawn" | "moss" => Some(GRASS_TURF),
             "dirt" | "gravel" | "earth" => Some(DIRT_GRAVEL),
             "lava" | "magma" => Some(LAVA_EMBER),
+            "slate" => Some(SLATE_ROOF),
+            "basalt" => Some(BASALT_HEX),
+            "mosaic" => Some(MOSAIC_TILE),
+            "stucco" => Some(STUCCO_CREAM),
+            "foam" => Some(ACOUSTIC_FOAM),
+            "subway" => Some(SUBWAY_TILE),
+            "bamboo" => Some(BAMBOO_SLATS),
+            "velvet" => Some(VELVET_CRIMSON),
+            "tatami" => Some(TATAMI_MAT),
+            "leather" => Some(LEATHER_TUFTED),
+            "corrugated" => Some(CORRUGATED_METAL),
+            "titanium" => Some(ANODIZED_TITANIUM),
+            "iron" => Some(CAST_IRON),
+            "grate" => Some(CHAINLINK_GRATE),
+            "hex_grid" | "energy_grid" => Some(HEX_ENERGY_GRID),
+            "pcb" | "circuit" => Some(CIRCUIT_BOARD),
+            "holo" => Some(HOLO_GLASS),
+            "magenta_neon" => Some(NEON_MAGENTA),
+            "runes" => Some(RUNE_STONE),
+            "chitin" => Some(BIO_CHITIN),
+            "snow" => Some(SNOW_PACK),
+            "ice" => Some(GLACIER_ICE),
+            "sand" => Some(DESERT_SAND),
+            "water" => Some(WATER_RIPPLE),
+            "obsidian" => Some(OBSIDIAN_GLASS),
             "sky" | "open_sky" => Some(SKY),
             _ => None,
         }
@@ -159,7 +253,7 @@ pub mod mat {
     }
 }
 
-/// 16 Built-in solid AABB architectural prop presets stored inline per cell.
+/// 24 Built-in solid AABB architectural prop presets stored inline per cell.
 pub mod prop {
     pub const NONE: u8 = 0;
     pub const CABINET: u8 = 1;
@@ -177,7 +271,15 @@ pub mod prop {
     pub const PLANTER_BOX: u8 = 13;
     pub const BARRICADE: u8 = 14;
     pub const LOCKER_BANK: u8 = 15;
-    pub const COUNT: u8 = 16;
+    pub const COUNTER: u8 = 16;
+    pub const DISPLAY_CASE: u8 = 17;
+    pub const CONVEYOR: u8 = 18;
+    pub const STORAGE_TANK: u8 = 19;
+    pub const BOOKCASE: u8 = 20;
+    pub const PILLAR_BASE: u8 = 21;
+    pub const STAIR_STEP: u8 = 22;
+    pub const KIOSK_BOOTH: u8 = 23;
+    pub const COUNT: u8 = 24;
 
     pub fn from_name(name: &str) -> Option<u8> {
         match name.trim().to_ascii_lowercase().as_str() {
@@ -197,12 +299,20 @@ pub mod prop {
             "planter_box" | "planter" => Some(PLANTER_BOX),
             "barricade" | "barrier" => Some(BARRICADE),
             "locker_bank" | "lockers" => Some(LOCKER_BANK),
+            "counter" | "reception" => Some(COUNTER),
+            "display_case" | "vitrine" => Some(DISPLAY_CASE),
+            "conveyor" => Some(CONVEYOR),
+            "storage_tank" | "tank" => Some(STORAGE_TANK),
+            "bookcase" | "bookshelf" => Some(BOOKCASE),
+            "pillar_base" | "plinth" => Some(PILLAR_BASE),
+            "stair_step" | "steps" => Some(STAIR_STEP),
+            "kiosk_booth" | "kiosk" => Some(KIOSK_BOOTH),
             _ => None,
         }
     }
 }
 
-/// 16 Built-in wall signage and surface decoration atlas IDs (`4x4` atlas).
+/// 24 Built-in wall signage and surface decoration atlas IDs (`4x6` atlas).
 pub mod decor {
     pub const NONE: u8 = 0;
     pub const ARROW_LEFT: u8 = 1;
@@ -220,7 +330,15 @@ pub mod decor {
     pub const BIOHAZARD_SIGN: u8 = 13;
     pub const CONTROL_PANEL: u8 = 14;
     pub const PIPE_CONDUIT: u8 = 15;
-    pub const COUNT: u8 = 16;
+    pub const NPC_BULLETIN: u8 = 16;
+    pub const SECTOR_MAP: u8 = 17;
+    pub const NEON_SIGN: u8 = 18;
+    pub const WANTED_POSTER: u8 = 19;
+    pub const MEDBAY_CROSS: u8 = 20;
+    pub const CLOCK_FACE: u8 = 21;
+    pub const ARCANE_BANNER: u8 = 22;
+    pub const CAMERA_MOUNT: u8 = 23;
+    pub const COUNT: u8 = 24;
 
     pub fn from_name(name: &str) -> Option<u8> {
         match name.trim().to_ascii_lowercase().as_str() {
@@ -240,12 +358,20 @@ pub mod decor {
             "biohazard_sign" | "biohazard" => Some(BIOHAZARD_SIGN),
             "control_panel" | "breaker" => Some(CONTROL_PANEL),
             "pipe_conduit" | "pipes" => Some(PIPE_CONDUIT),
+            "npc_bulletin" | "bulletin" => Some(NPC_BULLETIN),
+            "sector_map" | "map" => Some(SECTOR_MAP),
+            "neon_sign" | "neon" => Some(NEON_SIGN),
+            "wanted_poster" | "bounty" => Some(WANTED_POSTER),
+            "medbay_cross" | "medical" => Some(MEDBAY_CROSS),
+            "clock_face" | "clock" => Some(CLOCK_FACE),
+            "arcane_banner" | "banner" => Some(ARCANE_BANNER),
+            "camera_mount" | "cctv" => Some(CAMERA_MOUNT),
             _ => None,
         }
     }
 }
 
-/// 12 Built-in floor decal IDs (`4x3` atlas: markers, stains, puddles, oil slicks, arcane runes, crosswalks).
+/// 20 Built-in floor decal IDs (`4x5` atlas: markers, stains, puddles, oil slicks, runes, footprints, grates, sigils).
 pub mod decal {
     pub const NONE: u8 = 0;
     pub const MARKER: u8 = 1;
@@ -259,7 +385,15 @@ pub mod decal {
     pub const CROSSWALK_STRIPE: u8 = 9;
     pub const SCORCH_MARK: u8 = 10;
     pub const MOSS_PATCH: u8 = 11;
-    pub const COUNT: u8 = 12;
+    pub const FOOTPRINTS: u8 = 12;
+    pub const GRATE_COVER: u8 = 13;
+    pub const CABLE_BUNDLE: u8 = 14;
+    pub const SUMMON_SIGIL: u8 = 15;
+    pub const HELIPAD_H: u8 = 16;
+    pub const CRACKED_TILE: u8 = 17;
+    pub const PETAL_SCATTER: u8 = 18;
+    pub const ENERGY_SCORCH: u8 = 19;
+    pub const COUNT: u8 = 20;
 
     pub fn from_name(name: &str) -> Option<u8> {
         match name.trim().to_ascii_lowercase().as_str() {
@@ -275,6 +409,14 @@ pub mod decal {
             "crosswalk_stripe" | "crosswalk" => Some(CROSSWALK_STRIPE),
             "scorch_mark" | "scorch" => Some(SCORCH_MARK),
             "moss_patch" | "moss" => Some(MOSS_PATCH),
+            "footprints" | "tracks" => Some(FOOTPRINTS),
+            "grate_cover" | "grate" => Some(GRATE_COVER),
+            "cable_bundle" | "cables" => Some(CABLE_BUNDLE),
+            "summon_sigil" | "summon" => Some(SUMMON_SIGIL),
+            "helipad_h" | "helipad" => Some(HELIPAD_H),
+            "cracked_tile" | "crack" => Some(CRACKED_TILE),
+            "petal_scatter" | "petals" => Some(PETAL_SCATTER),
+            "energy_scorch" | "plasma_mark" => Some(ENERGY_SCORCH),
             _ => None,
         }
     }

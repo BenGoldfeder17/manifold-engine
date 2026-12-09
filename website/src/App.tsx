@@ -18,19 +18,20 @@ const CLONE_CMD = 'git clone https://github.com/BenGoldfeder17/manifold-engine.g
 
 const CLI_SNIPPETS = [
   {
-    id: 'playtest',
-    label: 'playtest',
-    cmd: 'cargo run -p manifold-cli -- playtest --script assets/playtests/smoke_test.toml',
-    out: `{ "passed": true, "total_frames": 48, "peak_jump_z": 0.591,
-  "collected_items": ["clearance_card"], "open_doors": ["medbay_bulkhead"], "failures": [] }`,
+    id: 'npc-playtest',
+    label: 'npc playtest',
+    cmd: 'cargo run -p manifold-cli -- playtest --script assets/playtests/npc_quest_playtest.toml',
+    out: `{ "passed": true, "total_frames": 39, "npcs_count": 6,
+  "talked_npcs": ["npc_dr_vance"], "completed_quests": ["citadel_data_core"],
+  "collected_items": ["archive_data_core", "citadel_passkey"], "open_doors": ["bazaar_gate"], "failures": [] }`,
   },
   {
     id: 'validate',
     label: 'levels validate',
     cmd: 'cargo run -p manifold-cli -- levels validate',
-    out: `[OK] euclidean_facility (65 cells) · [OK] scifi_reactor_station (55 cells)
-[OK] medieval_arcane_sanctum (Hybrid) · [OK] non_euclidean_backrooms (Möbius)
-All 6 registered levels in LevelManager passed validation.`,
+    out: `[OK] nexus_citadel_hub (70 cells · 6 NPCs · Hybrid) · [OK] arctic_anomaly_observatory (50 cells)
+[OK] scifi_reactor_station (55 cells) · [OK] medieval_arcane_sanctum (Hybrid) · [OK] non_euclidean_backrooms (Möbius)
+All 8 registered levels in LevelManager passed validation.`,
   },
   {
     id: 'agree',
@@ -44,7 +45,7 @@ Max matched distance delta = 0.00001 cells`,
     label: 'bench',
     cmd: 'cargo run -p manifold-cli -- bench --size 1920x1080 --frames 30',
     out: `1920x1080 High RT + FSR/TSR + RCAS (NVIDIA RTX Spark N1X · Vulkan)
-Shader compile: 51.2 ms  ·  Avg frame: 13.44 ms (74.4 FPS)`,
+Shader compile: 22.1 ms  ·  Avg frame: 12.37 ms (80.9 FPS)`,
   },
 ];
 
@@ -157,7 +158,8 @@ export function App() {
 
           <p className="text-base sm:text-xl text-slate-300 max-w-2xl mx-auto font-normal leading-relaxed">
             An Unreal-inspired Rust 3D game engine uniting Euclidean &amp; Non-Euclidean geometry,
-            portal-aware 3D physics, multi-vendor ray tracing, and 218 starter assets — zero GUI editor required.
+            portal-aware NPCs &amp; branching quests, a pure-Rust glassmorphic GUI, multi-vendor ray tracing,
+            and 447 starter assets — zero GUI editor required.
           </p>
 
           <div className="flex flex-wrap items-center justify-center gap-3.5 pt-2">
@@ -196,15 +198,15 @@ export function App() {
         <section id="studio" className="max-w-6xl mx-auto px-6 py-28 sm:py-36 scroll-mt-12 space-y-12">
           <Reveal className="max-w-2xl space-y-4">
             <div className="text-xs font-mono text-sky-400 uppercase tracking-[0.2em]">
-              01 · Live Engine Viewport &amp; UI
+              01 · Live Engine Viewport, NPCs &amp; Glassmorphic GUI
             </div>
             <h2 className="text-3xl sm:text-5xl font-display font-bold text-white leading-[1.06]">
-              Real GPU ray tracing. Live native HUD &amp; menus.
+              Real GPU ray tracing. Portal-aware NPCs &amp; native Rust UI.
             </h2>
             <p className="text-base text-slate-400 leading-relaxed">
-              Every frame below was traced natively by Manifold&apos;s WGSL pipeline. Drag across the
-              viewport to compare final lighting against World Normals and Diffuse GI, switch all 6
-              levels, or test the interactive Rust UI and 48-frame playtest runner.
+              Every frame below was captured natively by Manifold&apos;s WGSL ray tracer and pure-Rust
+              glassmorphic UI compositor. Switch between all 8 worlds, inspect branching NPC dialogue,
+              the Quest &amp; NPC Codex, draggable Audio Center sliders, or compare live G-buffers.
             </p>
           </Reveal>
 
@@ -224,8 +226,8 @@ export function App() {
           <div className="max-w-6xl mx-auto px-6 py-20 grid grid-cols-2 lg:grid-cols-4 gap-10">
             {[
               ['100.00%', 'CPU / GPU Primary Ray Parity'],
-              ['74.4 FPS', '1080p High RT · 51 ms Compile'],
-              ['218 Files', 'GLB · PBR Maps · WAV · Blueprints'],
+              ['80.9 FPS', '1080p High RT · 22 ms Compile'],
+              ['447 Files', '100 GLB · 64 PBR · 48 WAV · 12 NPCs'],
               ['15 Crates', 'Pure Rust · #![forbid(unsafe_code)]'],
             ].map(([num, label], i) => (
               <Reveal key={label} delayMs={i * 80} className="space-y-1.5">
@@ -264,7 +266,7 @@ export function App() {
                 </li>
                 <li className="flex items-center gap-3">
                   <span className="w-1.5 h-1.5 rounded-full bg-sky-400" />
-                  Declarative triggers, lockable doors &amp; blueprint rules
+                  Portal-aware NPCs, companions &amp; branching dialogue quests
                 </li>
               </ul>
             </Reveal>
@@ -295,8 +297,8 @@ export function App() {
               </h2>
               <p className="text-base text-slate-400 leading-relaxed">
                 Five submix buses, dual-deck equal-power soundtrack crossfading, automatic sidechain
-                ducking, and adaptive AI pursuit tracks — pre-loaded with 28 `.wav` soundtracks and
-                spatial effects you can audition right here.
+                ducking, and adaptive AI pursuit tracks — pre-loaded with 48 `.wav` soundtracks,
+                NPC voice synths, quest fanfares, and spatial effects you can audition right here.
               </p>
               <div className="pt-2 flex flex-wrap gap-2 text-xs font-mono text-slate-400">
                 {['Master', 'Music', 'Ambience', 'Spatial SFX', 'UI'].map((b) => (
@@ -309,19 +311,20 @@ export function App() {
           </div>
         </section>
 
-        {/* ACT IV: 218 STARTER ASSETS MARQUEE */}
+        {/* ACT IV: 447 STARTER ASSETS MARQUEE */}
         <section id="assets" className="py-28 sm:py-36 scroll-mt-12 border-t border-white/[0.06] space-y-12">
           <div className="max-w-6xl mx-auto px-6">
             <Reveal className="max-w-2xl space-y-4">
               <div className="text-xs font-mono text-sky-400 uppercase tracking-[0.2em]">
-                04 · 218-File Starter Content Pack
+                04 · 447-File Starter Content Pack
               </div>
               <h2 className="text-3xl sm:text-5xl font-display font-bold text-white leading-[1.06]">
-                Materials, models &amp; blueprints ready out of the box.
+                100 models, 64 PBR materials &amp; 12 NPCs ready out of the box.
               </h2>
               <p className="text-base text-slate-400 leading-relaxed">
-                Click any baked PBR material below to inspect its Albedo, Normal, and ORM maps — or
-                drop your own `.glb` meshes and `_albedo.png` overrides into `assets/` with zero wiring.
+                Click any of the 64 baked PBR materials below to inspect its Albedo, Normal, and ORM
+                maps, browse all 100 `.glb` meshes &amp; 12 reusable NPC templates, or drop custom
+                assets into `assets/` with zero wiring.
               </p>
             </Reveal>
           </div>

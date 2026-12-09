@@ -1,0 +1,25 @@
+id = 53
+slug = "circuit_board"
+category = "scifi"
+display_name = "Gold-Trace Emerald Cybernetic PCB"
+base_color = [
+    0.06,
+    0.28,
+    0.18,
+]
+secondary_color = [
+    0.88,
+    0.72,
+    0.24,
+]
+roughness = 0.28
+metallic = 0.65
+normal_strength = 1.6
+emissive = [
+    0.08,
+    0.55,
+    0.35,
+]
+albedo_map = "textures/circuit_board_albedo.png"
+normal_map = "textures/circuit_board_normal.png"
+orm_map = "textures/circuit_board_orm.png"

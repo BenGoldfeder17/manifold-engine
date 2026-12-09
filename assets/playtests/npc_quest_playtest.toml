@@ -1,0 +1,49 @@
+name = "Nexus Citadel NPC Dialogue, Quest & Portal Companion Playtest"
+blueprint = "assets/levels/nexus_citadel_hub.toml"
+dt = 0.01666667
+
+[[steps]]
+label = "talk_to_dr_vance"
+frames = 2
+teleport_to_npc = "npc_dr_vance"
+interact = true
+
+[[steps]]
+label = "accept_citadel_quest"
+frames = 2
+select_dialogue_choice = 0
+
+[[steps]]
+label = "dismiss_dialogue_and_step_companion"
+frames = 8
+interact = true
+
+[[steps]]
+label = "retrieve_archive_data_core"
+frames = 3
+teleport_to_actor = "archive_data_core"
+interact = true
+
+[[steps]]
+label = "return_to_dr_vance"
+frames = 2
+teleport_to_npc = "npc_dr_vance"
+interact = true
+
+[[steps]]
+label = "complete_quest_and_open_bazaar"
+frames = 2
+select_dialogue_choice = 1
+
+[[steps]]
+label = "let_companion_and_guard_simulate"
+frames = 20
+move_forward = 0.25
+
+[expect]
+min_npcs = 6
+talked_npcs = ["npc_dr_vance"]
+completed_quests = ["citadel_data_core"]
+items = ["archive_data_core", "citadel_passkey"]
+doors_open = ["bazaar_gate"]
+player_alive = true

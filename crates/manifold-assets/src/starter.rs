@@ -13,16 +13,21 @@ use crate::bvh::{MeshGpuFrame, append_bvh_to_frame, place_bvh_instance_in_world}
 use crate::gltf_mesh::{MeshAsset, load_gltf_from_path};
 use crate::materials::{MaterialAssetDef, bake_pbr_texture_maps, builtin_material_defs};
 use crate::mesh_catalog::builtin_mesh_catalog;
+use crate::starter_ext::{
+    NpcTemplateManifestEntry, builtin_npc_templates, extended_audio_specs,
+    extended_environment_presets, starter_arctic_observatory_blueprint,
+    starter_nexus_citadel_blueprint,
+};
 use manifold_core::blueprint::{
-    BlueprintActorDef, BlueprintDoorDef, BlueprintLightDef, BlueprintTriggerDef, CardinalSide,
-    ConnectionBlueprint, ExitBlueprint, LevelBlueprint, RoomBlueprint, RoomDecalDef,
+    BlueprintActorDef, BlueprintDoorDef, BlueprintLightDef, BlueprintNpcDef, BlueprintTriggerDef,
+    CardinalSide, ConnectionBlueprint, ExitBlueprint, LevelBlueprint, RoomBlueprint, RoomDecalDef,
     RoomPoseBlueprint, RoomPropDef, ShowcaseBlueprint, WallSignBlueprint,
 };
 use manifold_core::consts::CEIL;
 use manifold_core::view::PostProfile;
 use manifold_core::world::{
-    ActorPhysicsDef, EdgeKind, EventRuleDef, GeometryMode, Pose, RuleAction, RuleCondition,
-    SkySettings, World,
+    ActorPhysicsDef, DialogueChoiceDef, DialogueNodeDef, EdgeKind, EventRuleDef, GeometryMode,
+    NpcBehavior, NpcDisposition, NpcRole, Pose, RuleAction, RuleCondition, SkySettings, World,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -101,6 +106,7 @@ pub struct AssetManifest {
     pub audio: Vec<AudioManifestEntry>,
     pub music: Vec<AudioManifestEntry>,
     pub environments: Vec<EnvironmentManifestEntry>,
+    pub npcs: Vec<NpcTemplateManifestEntry>,
     pub levels: Vec<LevelManifestEntry>,
 }
 
@@ -115,8 +121,8 @@ pub struct AssetRegistry {
     pub materials: Vec<MaterialAssetDef>,
     /// Packed `256x256` RGBA8 layers (`3` layers per custom material: albedo, normal, ORM).
     pub custom_pbr_layers: Vec<Vec<u8>>,
-    /// Per-material slot (`0..32`): `0xFFFF_FFFF` = procedural WGSL material, else base layer index in `custom_pbr_layers`.
-    pub custom_pbr_slots: [u32; 32],
+    /// Per-material slot (`0..64`): `0xFFFF_FFFF` = procedural WGSL material, else base layer index in `custom_pbr_layers`.
+    pub custom_pbr_slots: [u32; 64],
 }
 
 #[derive(Clone, Debug)]
@@ -144,7 +150,7 @@ impl AssetRegistry {
             mesh_textures: Vec::new(),
             materials: builtin_material_defs(),
             custom_pbr_layers: Vec::new(),
-            custom_pbr_slots: [u32::MAX; 32],
+            custom_pbr_slots: [u32::MAX; 64],
         }
     }
 
@@ -222,7 +228,7 @@ impl AssetRegistry {
                     reg.custom_pbr_layers.push(albedo_256);
                     reg.custom_pbr_layers.push(normal_256);
                     reg.custom_pbr_layers.push(orm_256);
-                    if (def.id as usize) < 32 {
+                    if (def.id as usize) < 64 {
                         reg.custom_pbr_slots[def.id as usize] = base_layer;
                     }
                 }
@@ -281,10 +287,11 @@ pub struct BakedAssetSummary {
     pub audio_wavs: usize,
     pub music_tracks: usize,
     pub environments: usize,
+    pub npc_templates: usize,
     pub blueprints: usize,
 }
 
-/// Materialize the complete 216-file Unreal-style Starter Content directory onto disk under `assets_dir`.
+/// Materialize the complete 440+ file Unreal-style Starter Content directory onto disk under `assets_dir`.
 pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, String> {
     let meshes_dir = assets_dir.join("meshes");
     let materials_dir = assets_dir.join("materials");
@@ -292,6 +299,7 @@ pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, Stri
     let audio_dir = assets_dir.join("audio");
     let music_dir = assets_dir.join("music");
     let environments_dir = assets_dir.join("environments");
+    let npcs_dir = assets_dir.join("npcs");
     let levels_dir = assets_dir.join("levels");
     let config_dir = assets_dir.join("config");
     let playtests_dir = assets_dir.join("playtests");
@@ -306,6 +314,7 @@ pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, Stri
         &audio_dir,
         &music_dir,
         &environments_dir,
+        &npcs_dir,
         &levels_dir,
         &config_dir,
         &playtests_dir,
@@ -391,10 +400,26 @@ pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, Stri
         atlas_paths.push(name.to_string());
     }
 
-    // 4. Synthesize all 20 Starter Content 16-bit PCM `.wav` spatial audio & ambience clips
+    // 4. Synthesize all 36 Starter Content 16-bit PCM `.wav` spatial audio & ambience clips
     let audio_specs = builtin_audio_specs();
-    let mut audio_entries = Vec::with_capacity(audio_specs.len());
+    let ext_audio_specs = extended_audio_specs();
+    let total_audio_wavs = audio_specs.len() + ext_audio_specs.len();
+    let mut audio_entries = Vec::with_capacity(total_audio_wavs);
     for spec in &audio_specs {
+        let rel = format!("audio/{}.wav", spec.slug);
+        let wav = encode_mono_wav_22khz(spec.duration_secs, spec.sample_fn);
+        fs::write(assets_dir.join(&rel), wav)
+            .map_err(|e| format!("failed writing '{rel}': {e}"))?;
+        files_written += 1;
+        audio_entries.push(AudioManifestEntry {
+            id: spec.slug.into(),
+            category: spec.category.into(),
+            path: rel,
+            duration_secs: spec.duration_secs,
+            description: spec.description.into(),
+        });
+    }
+    for spec in &ext_audio_specs {
         let rel = format!("audio/{}.wav", spec.slug);
         let wav = encode_mono_wav_22khz(spec.duration_secs, spec.sample_fn);
         fs::write(assets_dir.join(&rel), wav)
@@ -451,7 +476,26 @@ pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, Stri
         });
     }
 
-    // 6. Export all 6 multi-genre playable `.toml` Level Blueprints (`assets/levels/*.toml`)
+    // 5b. Export all 12 reusable declarative NPC Blueprint Templates (`assets/npcs/*.toml`)
+    let npc_templates = builtin_npc_templates();
+    let mut npc_entries = Vec::with_capacity(npc_templates.len());
+    for npc in &npc_templates {
+        let rel = format!("npcs/{}.toml", npc.id);
+        let toml_s = toml::to_string_pretty(npc)
+            .map_err(|e| format!("NPC template TOML serialize error: {e}"))?;
+        fs::write(assets_dir.join(&rel), toml_s)
+            .map_err(|e| format!("failed writing '{rel}': {e}"))?;
+        files_written += 1;
+        npc_entries.push(NpcTemplateManifestEntry {
+            id: npc.id.clone(),
+            role: npc.role,
+            mesh_asset: npc.mesh_asset.clone(),
+            path: rel,
+            description: format!("{} — {} ({})", npc.display_name, npc.title, npc.faction),
+        });
+    }
+
+    // 6. Export all 8 multi-genre playable `.toml` Level Blueprints (`assets/levels/*.toml`)
     let blueprints = starter_level_catalog();
     let mut level_entries = Vec::with_capacity(blueprints.len());
     for (id, desc, bp) in &blueprints {
@@ -486,6 +530,13 @@ pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, Stri
     .map_err(|e| format!("failed writing playtests/smoke_test.toml: {e}"))?;
     files_written += 1;
 
+    fs::write(
+        assets_dir.join("playtests/npc_quest_playtest.toml"),
+        default_npc_quest_playtest_toml(),
+    )
+    .map_err(|e| format!("failed writing playtests/npc_quest_playtest.toml: {e}"))?;
+    files_written += 1;
+
     // 7. Write master `assets/assets.toml` manifest (indexing all Starter Content files)
     files_written += 1;
     let manifest = AssetManifest {
@@ -499,6 +550,7 @@ pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, Stri
         audio: audio_entries,
         music: music_entries,
         environments: env_entries,
+        npcs: npc_entries,
         levels: level_entries,
     };
     let manifest_toml = toml::to_string_pretty(&manifest)
@@ -511,9 +563,10 @@ pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, Stri
         meshes: reg.meshes().len(),
         materials: reg.materials.len(),
         textures: textures_count,
-        audio_wavs: audio_specs.len(),
+        audio_wavs: total_audio_wavs,
         music_tracks: music_specs.len(),
         environments: env_presets.len(),
+        npc_templates: npc_templates.len(),
         blueprints: blueprints.len(),
     })
 }
@@ -584,6 +637,59 @@ player_alive = true
 "#
 }
 
+fn default_npc_quest_playtest_toml() -> &'static str {
+    r#"name = "Nexus Citadel NPC Dialogue, Quest & Portal Companion Playtest"
+blueprint = "assets/levels/nexus_citadel_hub.toml"
+dt = 0.01666667
+
+[[steps]]
+label = "talk_to_dr_vance"
+frames = 2
+teleport_to_npc = "npc_dr_vance"
+interact = true
+
+[[steps]]
+label = "accept_citadel_quest"
+frames = 2
+select_dialogue_choice = 0
+
+[[steps]]
+label = "dismiss_dialogue_and_step_companion"
+frames = 8
+interact = true
+
+[[steps]]
+label = "retrieve_archive_data_core"
+frames = 3
+teleport_to_actor = "archive_data_core"
+interact = true
+
+[[steps]]
+label = "return_to_dr_vance"
+frames = 2
+teleport_to_npc = "npc_dr_vance"
+interact = true
+
+[[steps]]
+label = "complete_quest_and_open_bazaar"
+frames = 2
+select_dialogue_choice = 1
+
+[[steps]]
+label = "let_companion_and_guard_simulate"
+frames = 20
+move_forward = 0.25
+
+[expect]
+min_npcs = 6
+talked_npcs = ["npc_dr_vance"]
+completed_quests = ["citadel_data_core"]
+items = ["archive_data_core", "citadel_passkey"]
+doors_open = ["bazaar_gate"]
+player_alive = true
+"#
+}
+
 fn default_level_playlist_toml() -> &'static str {
     r#"campaign_title = "Manifold Multi-Genre Showcase Campaign"
 start_level = "euclidean_facility"
@@ -646,14 +752,34 @@ path = "levels/non_euclidean_backrooms.toml"
 geometry_mode = "non_euclidean"
 music_track = "track_liminal_tape_drone"
 ambience_track = "ambient_fluorescent_hum"
-next_level = "euclidean_facility"
+next_level = "nexus_citadel_hub"
 description = "Non-Euclidean liminal Backrooms with Möbius mirror loop & TARDIS pocket chamber"
+
+[[levels]]
+id = "nexus_citadel_hub"
+title = "Nexus Citadel — Non-Euclidean Civic Hub & Cyber Bazaar"
+path = "levels/nexus_citadel_hub.toml"
+geometry_mode = "hybrid"
+music_track = "track_citadel_hub_plaza"
+ambience_track = "ambient_cyber_city_rain"
+next_level = "arctic_anomaly_observatory"
+description = "Hybrid open-sky civic concourse, 6 interactive NPCs with branching quests, Cyber Bazaar, and chirality-reversing Folded Archive"
+
+[[levels]]
+id = "arctic_anomaly_observatory"
+title = "Borealis Arctic Anomaly Observatory"
+path = "levels/arctic_anomaly_observatory.toml"
+geometry_mode = "hybrid"
+music_track = "track_frozen_observatory"
+ambience_track = "ambient_arctic_wind"
+next_level = "euclidean_facility"
+description = "Polar open-sky glacier camp and crystalline aurora research dome with thermal anomaly quests"
 "#
 }
 
-/// All 8 built-in sky, sun, fog, and post-processing lighting presets.
+/// All 14 built-in sky, sun, fog, and post-processing lighting presets.
 pub fn builtin_environment_presets() -> Vec<EnvironmentPreset> {
-    vec![
+    let mut presets = vec![
         EnvironmentPreset {
             id: "clear_daylight".into(),
             display_name: "Clear Noon Daylight".into(),
@@ -782,10 +908,12 @@ pub fn builtin_environment_presets() -> Vec<EnvironmentPreset> {
             fog_density: 0.060,
             light_color: [1.0, 0.82, 0.58],
         },
-    ]
+    ];
+    presets.extend(extended_environment_presets());
+    presets
 }
 
-/// Complete catalog of all 6 built-in Starter Content multi-genre playable level blueprints.
+/// Complete catalog of all 8 built-in Starter Content multi-genre playable level blueprints.
 pub fn starter_level_catalog() -> Vec<(&'static str, &'static str, LevelBlueprint)> {
     vec![
         (
@@ -817,6 +945,16 @@ pub fn starter_level_catalog() -> Vec<(&'static str, &'static str, LevelBlueprin
             "industrial_warehouse_yard",
             "Euclidean brick warehouse loading bay and open-sky asphalt freight yard",
             starter_industrial_warehouse_blueprint(),
+        ),
+        (
+            "nexus_citadel_hub",
+            "Hybrid open-sky civic hub with 6 interactive NPCs, branching quests, Cyber Bazaar, and chirality-reversing Folded Archive",
+            starter_nexus_citadel_blueprint(),
+        ),
+        (
+            "arctic_anomaly_observatory",
+            "Polar glacier camp & crystalline Borealis Dome with arctic field scientists and thermal anomaly quests",
+            starter_arctic_observatory_blueprint(),
         ),
     ]
 }
@@ -1096,6 +1234,59 @@ pub fn starter_euclidean_blueprint() -> LevelBlueprint {
                 audio_asset: Some("terminal_chime".into()),
                 tag: Some("interactable".into()),
                 physics: ActorPhysicsDef::default(),
+            },
+        ],
+        npcs: vec![
+            BlueprintNpcDef {
+                id: "npc_aether_scientist".into(),
+                name: "Dr. Elena Vance".into(),
+                title: "Aether Research Director".into(),
+                faction: "Aether Science".into(),
+                role: NpcRole::QuestGiver,
+                disposition: NpcDisposition::Friendly,
+                behavior: NpcBehavior::Idle,
+                room: "west_lobby".into(),
+                x: 1.8,
+                y: 1.5,
+                yaw_deg: 135.0,
+                scale: 1.0,
+                mesh_asset: "npc_scientist".into(),
+                health: 120.0,
+                move_speed: 1.15,
+                interact_radius: 2.1,
+                sight_range: 6.5,
+                waypoints: vec![],
+                greeting: "Welcome to Aether Facility! Check the courtyard survey drone on your way to the East Lab.".into(),
+                dialogue: vec![DialogueNodeDef {
+                    id: "root".into(),
+                    text: "Our open-sky Euclidean courtyard validates sun shadows and GI before entering the East Lab. Want me to log the calibration briefing?".into(),
+                    choices: vec![
+                        DialogueChoiceDef {
+                            label: "Accept Briefing: Calibrate Courtyard Optics".into(),
+                            next_node: None,
+                            require_item: None,
+                            actions: vec![
+                                RuleAction::StartQuest {
+                                    quest_id: "aether_optics_check".into(),
+                                    title: "Aether Optics Calibration".into(),
+                                    objective: "Interact with the Survey Drone in Sky Courtyard and reach East Lab".into(),
+                                },
+                                RuleAction::PlaySfx { slug: "npc_quest_accepted".into() },
+                            ],
+                        },
+                        DialogueChoiceDef {
+                            label: "I'm ready to explore.".into(),
+                            next_node: None,
+                            require_item: None,
+                            actions: vec![],
+                        },
+                    ],
+                }],
+                quest_id: Some("aether_optics_check".into()),
+                quest_title: Some("Aether Optics Calibration".into()),
+                quest_objective: Some("Interact with the Survey Drone in Sky Courtyard and reach East Lab".into()),
+                voice_sfx: Some("npc_voice_synth_friendly".into()),
+                portrait_color: [56, 204, 248],
             },
         ],
         lights: vec![
@@ -1405,6 +1596,55 @@ pub fn starter_non_euclidean_blueprint() -> LevelBlueprint {
                     explosive_radius: 0.0,
                     explosive_force: 0.0,
                 },
+            },
+        ],
+        npcs: vec![
+            BlueprintNpcDef {
+                id: "npc_backrooms_scout".into(),
+                name: "Scout R. Mercer".into(),
+                title: "Hazmat Anomaly Mapper".into(),
+                faction: "Async Research".into(),
+                role: NpcRole::Scholar,
+                disposition: NpcDisposition::Friendly,
+                behavior: NpcBehavior::Idle,
+                room: "yellow_foyer".into(),
+                x: 0.7,
+                y: 2.3,
+                yaw_deg: -45.0,
+                scale: 1.0,
+                mesh_asset: "npc_hazmat_scout".into(),
+                health: 110.0,
+                move_speed: 1.25,
+                interact_radius: 2.0,
+                sight_range: 6.0,
+                waypoints: vec![],
+                greeting: "Watch your compass—the East corridor loops back mirrored through the North wall!".into(),
+                dialogue: vec![DialogueNodeDef {
+                    id: "root".into(),
+                    text: "You're inside a Möbius portal fold. Walk East to flip your chirality, or head South into the Pocket Sanctum to reach the exit.".into(),
+                    choices: vec![
+                        DialogueChoiceDef {
+                            label: "Mark Pocket Sanctum Exit on HUD".into(),
+                            next_node: None,
+                            require_item: None,
+                            actions: vec![
+                                RuleAction::SetObjective { text: "EXPLORE MÖBIUS LOOP OR EXIT VIA SOUTH POCKET SANCTUM".into() },
+                                RuleAction::PlaySfx { slug: "npc_greet_chime".into() },
+                            ],
+                        },
+                        DialogueChoiceDef {
+                            label: "Thanks, stay safe.".into(),
+                            next_node: None,
+                            require_item: None,
+                            actions: vec![],
+                        },
+                    ],
+                }],
+                quest_id: None,
+                quest_title: None,
+                quest_objective: None,
+                voice_sfx: Some("npc_voice_synth_scholar".into()),
+                portrait_color: [236, 206, 62],
             },
         ],
         lights: vec![BlueprintLightDef {
@@ -1751,6 +1991,56 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                 audio_asset: Some("powerup_collect".into()),
                 tag: Some("pickup".into()),
                 physics: ActorPhysicsDef::default(),
+            },
+        ],
+        npcs: vec![
+            BlueprintNpcDef {
+                id: "npc_reactor_chief".into(),
+                name: "Chief Kael Mercer".into(),
+                title: "Fusion Reactor Engineer".into(),
+                faction: "Helios Operations".into(),
+                role: NpcRole::Scholar,
+                disposition: NpcDisposition::Friendly,
+                behavior: NpcBehavior::Idle,
+                room: "docking_airlock".into(),
+                x: 1.8,
+                y: 1.4,
+                yaw_deg: 120.0,
+                scale: 1.0,
+                mesh_asset: "npc_engineer".into(),
+                health: 130.0,
+                move_speed: 1.2,
+                interact_radius: 2.1,
+                sight_range: 6.5,
+                waypoints: vec![],
+                greeting: "Grab the Clearance Keycard by the north airlock locker to open the Cryo-Medbay bulkhead!".into(),
+                dialogue: vec![DialogueNodeDef {
+                    id: "root".into(),
+                    text: "The fusion core's running hot and the Cryo-Medbay bulkhead is locked down. Grab the Clearance Card nearby, or want me to top off your suit battery?".into(),
+                    choices: vec![
+                        DialogueChoiceDef {
+                            label: "Recharge Suit Health (+35 HP)".into(),
+                            next_node: None,
+                            require_item: None,
+                            actions: vec![
+                                RuleAction::HealPlayer { amount: 35.0 },
+                                RuleAction::PlaySfx { slug: "shield_recharge".into() },
+                                RuleAction::ShowMessage { text: "CHIEF MERCER RECHARGED SUIT (+35 HP)".into(), duration: 2.6 },
+                            ],
+                        },
+                        DialogueChoiceDef {
+                            label: "Understood, moving to Reactor Chamber.".into(),
+                            next_node: None,
+                            require_item: None,
+                            actions: vec![],
+                        },
+                    ],
+                }],
+                quest_id: None,
+                quest_title: None,
+                quest_objective: None,
+                voice_sfx: Some("npc_voice_synth_friendly".into()),
+                portrait_color: [248, 152, 48],
             },
         ],
         lights: vec![
@@ -2113,6 +2403,59 @@ pub fn starter_medieval_sanctum_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
             },
         ],
+        npcs: vec![
+            BlueprintNpcDef {
+                id: "npc_sanctum_knight".into(),
+                name: "Sir Rowan Vale".into(),
+                title: "Sanctum Guardian Knight".into(),
+                faction: "Dawn Order".into(),
+                role: NpcRole::Guard,
+                disposition: NpcDisposition::Friendly,
+                behavior: NpcBehavior::GuardPost,
+                room: "sandstone_nave".into(),
+                x: 1.8,
+                y: 3.4,
+                yaw_deg: -135.0,
+                scale: 1.0,
+                mesh_asset: "npc_knight".into(),
+                health: 180.0,
+                move_speed: 1.15,
+                interact_radius: 2.1,
+                sight_range: 7.0,
+                waypoints: vec![],
+                greeting: "Halt, traveler! Seek the blade in the Ember Vault before entering the impossible North Archway.".into(),
+                dialogue: vec![DialogueNodeDef {
+                    id: "root".into(),
+                    text: "Beyond the North Archway lies the TARDIS Reliquary—larger inside than its stone doorway permits. Claim the Arcane Blade in the Ember Vault to the east first.".into(),
+                    choices: vec![
+                        DialogueChoiceDef {
+                            label: "Accept Quest: Claim the Arcane Blade".into(),
+                            next_node: None,
+                            require_item: None,
+                            actions: vec![
+                                RuleAction::StartQuest {
+                                    quest_id: "sanctum_blade".into(),
+                                    title: "Claim the Arcane Blade".into(),
+                                    objective: "Retrieve the Sword in the Stone inside the Ember Vault".into(),
+                                },
+                                RuleAction::PlaySfx { slug: "npc_quest_accepted".into() },
+                            ],
+                        },
+                        DialogueChoiceDef {
+                            label: "Farewell, Sir Rowan.".into(),
+                            next_node: None,
+                            require_item: None,
+                            actions: vec![],
+                        },
+                    ],
+                }],
+                quest_id: Some("sanctum_blade".into()),
+                quest_title: Some("Claim the Arcane Blade".into()),
+                quest_objective: Some("Retrieve the Sword in the Stone inside the Ember Vault".into()),
+                voice_sfx: Some("npc_voice_synth_scholar".into()),
+                portrait_color: [232, 186, 84],
+            },
+        ],
         lights: vec![
             BlueprintLightDef {
                 id: "nave_torch_fire".into(),
@@ -2452,6 +2795,55 @@ pub fn starter_marble_museum_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
             },
         ],
+        npcs: vec![
+            BlueprintNpcDef {
+                id: "npc_museum_curator".into(),
+                name: "AURA-7".into(),
+                title: "Pantheon Museum Docent".into(),
+                faction: "Pantheon Trust".into(),
+                role: NpcRole::Villager,
+                disposition: NpcDisposition::Friendly,
+                behavior: NpcBehavior::Idle,
+                room: "grand_rotunda".into(),
+                x: 2.2,
+                y: 1.6,
+                yaw_deg: 145.0,
+                scale: 1.0,
+                mesh_asset: "npc_android_guide".into(),
+                health: 120.0,
+                move_speed: 1.25,
+                interact_radius: 2.1,
+                sight_range: 6.5,
+                waypoints: vec![],
+                greeting: "Welcome to the Pantheon Marble Museum. Enjoy the golden-hour Sculpture Garden to the east!".into(),
+                dialogue: vec![DialogueNodeDef {
+                    id: "root".into(),
+                    text: "This rotunda pairs Carrara marble with ray-traced golden-hour sunlight spilling from the Sculpture Garden. Continue east to the Noir Gallery to complete the tour.".into(),
+                    choices: vec![
+                        DialogueChoiceDef {
+                            label: "Log Curated Gallery Tour".into(),
+                            next_node: None,
+                            require_item: None,
+                            actions: vec![
+                                RuleAction::SetObjective { text: "TOUR THE SCULPTURE GARDEN & NOIR GALLERY EXIT".into() },
+                                RuleAction::PlaySfx { slug: "npc_greet_chime".into() },
+                            ],
+                        },
+                        DialogueChoiceDef {
+                            label: "Thank you, AURA-7.".into(),
+                            next_node: None,
+                            require_item: None,
+                            actions: vec![],
+                        },
+                    ],
+                }],
+                quest_id: None,
+                quest_title: None,
+                quest_objective: None,
+                voice_sfx: Some("npc_voice_synth_friendly".into()),
+                portrait_color: [108, 228, 255],
+            },
+        ],
         lights: vec![BlueprintLightDef {
             id: "noir_gallery_accent".into(),
             room: "noir_gallery".into(),
@@ -2769,6 +3161,59 @@ pub fn starter_industrial_warehouse_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+            },
+        ],
+        npcs: vec![
+            BlueprintNpcDef {
+                id: "npc_yard_foreman".into(),
+                name: "Foreman Vance".into(),
+                title: "Foundry Logistics Lead".into(),
+                faction: "Foundry Works".into(),
+                role: NpcRole::QuestGiver,
+                disposition: NpcDisposition::Friendly,
+                behavior: NpcBehavior::Idle,
+                room: "loading_bay".into(),
+                x: 1.5,
+                y: 1.6,
+                yaw_deg: 135.0,
+                scale: 1.0,
+                mesh_asset: "npc_engineer".into(),
+                health: 130.0,
+                move_speed: 1.2,
+                interact_radius: 2.1,
+                sight_range: 6.5,
+                waypoints: vec![],
+                greeting: "Watch your aim around the volatile red barrels—try firing plasma [LMB] or tossing crates [RMB]!".into(),
+                dialogue: vec![DialogueNodeDef {
+                    id: "root".into(),
+                    text: "We're testing rigid-body debris shockwaves in the loading bay. Detonate the volatile red barrel safely, then exit east through the Asphalt Freight Yard.".into(),
+                    choices: vec![
+                        DialogueChoiceDef {
+                            label: "Accept Safety Test: Detonate Volatile Barrel".into(),
+                            next_node: None,
+                            require_item: None,
+                            actions: vec![
+                                RuleAction::StartQuest {
+                                    quest_id: "foundry_blast_test".into(),
+                                    title: "Foundry Physics Blast Test".into(),
+                                    objective: "Detonate the volatile barrel with plasma [LMB] and exit east".into(),
+                                },
+                                RuleAction::PlaySfx { slug: "npc_quest_accepted".into() },
+                            ],
+                        },
+                        DialogueChoiceDef {
+                            label: "Got it, thanks.".into(),
+                            next_node: None,
+                            require_item: None,
+                            actions: vec![],
+                        },
+                    ],
+                }],
+                quest_id: Some("foundry_blast_test".into()),
+                quest_title: Some("Foundry Physics Blast Test".into()),
+                quest_objective: Some("Detonate the volatile barrel with plasma [LMB] and exit east".into()),
+                voice_sfx: Some("npc_voice_synth_merchant".into()),
+                portrait_color: [248, 162, 58],
             },
         ],
         lights: vec![

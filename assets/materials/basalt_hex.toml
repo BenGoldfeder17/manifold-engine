@@ -1,0 +1,25 @@
+id = 34
+slug = "basalt_hex"
+category = "masonry"
+display_name = "Volcanic Hexagonal Columnar Basalt"
+base_color = [
+    0.2,
+    0.21,
+    0.24,
+]
+secondary_color = [
+    0.1,
+    0.11,
+    0.13,
+]
+roughness = 0.68
+metallic = 0.06
+normal_strength = 2.3
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/basalt_hex_albedo.png"
+normal_map = "textures/basalt_hex_normal.png"
+orm_map = "textures/basalt_hex_orm.png"

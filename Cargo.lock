@@ -1177,7 +1177,6 @@ dependencies = [
 name = "manifold-ui"
 version = "0.1.0"
 dependencies = [
- "manifold-assets",
  "manifold-audio",
  "manifold-core",
  "serde",

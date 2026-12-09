@@ -1,0 +1,39 @@
+id = "neon_rain_midnight"
+display_name = "Neon Rain Cyberpunk Midnight"
+description = "Electric indigo rainstorm reflecting magenta and cyan skyline neon"
+post_profile = "high_contrast_sci_fi"
+fog_color = [
+    0.03,
+    0.04,
+    0.09,
+]
+fog_density = 0.048
+light_color = [
+    0.82,
+    0.92,
+    1.0,
+]
+
+[sky]
+enabled = true
+zenith_color = [
+    0.02,
+    0.03,
+    0.09,
+]
+horizon_color = [
+    0.18,
+    0.08,
+    0.26,
+]
+sun_dir = [
+    -0.3,
+    0.52,
+    0.7997499,
+]
+sun_color = [
+    0.58,
+    0.82,
+    1.0,
+]
+sun_intensity = 1.05

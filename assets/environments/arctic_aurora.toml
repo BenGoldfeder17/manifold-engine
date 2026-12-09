@@ -1,0 +1,39 @@
+id = "arctic_aurora"
+display_name = "Arctic Borealis Aurora"
+description = "Crisp polar twilight sky washed in emerald-cyan northern aurora glow"
+post_profile = "cinematic_filmic"
+fog_color = [
+    0.06,
+    0.11,
+    0.14,
+]
+fog_density = 0.026
+light_color = [
+    0.86,
+    0.97,
+    1.0,
+]
+
+[sky]
+enabled = true
+zenith_color = [
+    0.03,
+    0.14,
+    0.24,
+]
+horizon_color = [
+    0.22,
+    0.62,
+    0.66,
+]
+sun_dir = [
+    -0.42,
+    0.56,
+    0.7138627,
+]
+sun_color = [
+    0.76,
+    0.96,
+    1.0,
+]
+sun_intensity = 1.95

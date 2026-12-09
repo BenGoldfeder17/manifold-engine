@@ -21,7 +21,7 @@ use manifold_render::{
     UpscaleMode, create_headless_context, enumerate_adapters, render_cpu_preview_png,
     render_unfolded_map_png,
 };
-use manifold_ui::{UiController, UiSettingsSnapshot};
+use manifold_ui::{UiController, UiLevelItem, UiScreen, UiSettingsSnapshot};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -65,11 +65,11 @@ USAGE:
 
 SUBCOMMANDS:
   info        Enumerate GPUs (NVIDIA, AMD, Apple Silicon, Intel), backends (DX12/Vulkan/Metal) & upscalers
-  bake-assets Materialize 218-file Starter Content pack (.glb models, PBR .toml/.png, .wav SFX & music, blueprints, controls, playtests)
+  bake-assets Materialize 440+ file Starter Content pack (100 .glb models, 64 PBR .toml/.png, 48 .wav SFX & music, 14 skies, 12 NPC templates, 8 levels)
   audio       Inspect the Audio Center catalog (`audio list`) or render a WAV preview (`audio preview <slug>`)
   levels      Inspect the Level Manager playlist (`levels list`) or validate all campaign levels (`levels validate`)
   validate    Compile & lint topological, Euclidean-embedding, collision, and reachability invariants
-  shot        Render a headless GPU ray-traced PNG screenshot (supports debug buffers, upscalers & profiles)
+  shot        Render a headless GPU ray-traced PNG screenshot (supports --ui-screen, --talk-npc, debug buffers, upscalers & profiles)
   playtest    Execute a deterministic scripted headless LLM playtest (`playtest --script <path.toml>`) with JSON assertions & optional GPU shots
   map         Render a 2D unfolded architectural / overlapping non-Euclidean topology map PNG
   agree       Verify pixel-by-pixel CPU vs GPU primary ray-tracer parity
@@ -136,7 +136,7 @@ fn cmd_bake_assets(args: &[String]) -> Result<(), String> {
     }
     let summary = bake_starter_content(&dir)?;
     println!(
-        "Baked Starter Content into '{}' ({} files: {} .glb meshes, {} PBR materials, {} .png PBR maps & atlases, {} .wav SFX/ambience clips, {} .wav music tracks + audio_center.toml, {} .toml sky environments, {} .toml level blueprints + level_playlist.toml)",
+        "Baked Starter Content into '{}' ({} files: {} .glb meshes, {} PBR materials, {} .png PBR maps & atlases, {} .wav SFX/ambience clips, {} .wav music tracks + audio_center.toml, {} .toml sky environments, {} .toml NPC templates, {} .toml level blueprints + level_playlist.toml)",
         dir.display(),
         summary.files_written,
         summary.meshes,
@@ -145,6 +145,7 @@ fn cmd_bake_assets(args: &[String]) -> Result<(), String> {
         summary.audio_wavs,
         summary.music_tracks,
         summary.environments,
+        summary.npc_templates,
         summary.blueprints
     );
     Ok(())
@@ -437,6 +438,8 @@ fn cmd_shot(args: &[String]) -> Result<(), String> {
     let mut warmup_frames = 4u32;
     let mut cpu_only = false;
     let mut show_hud = true;
+    let mut ui_screen_arg: Option<String> = None;
+    let mut talk_npc_arg: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -515,6 +518,16 @@ fn cmd_shot(args: &[String]) -> Result<(), String> {
             "--no-hud" => {
                 show_hud = false;
             }
+            "--ui-screen" if i + 1 < args.len() => {
+                ui_screen_arg = Some(args[i + 1].clone());
+                show_hud = true;
+                i += 1;
+            }
+            "--talk-npc" if i + 1 < args.len() => {
+                talk_npc_arg = Some(args[i + 1].clone());
+                show_hud = true;
+                i += 1;
+            }
             "--cpu" => {
                 cpu_only = true;
             }
@@ -589,7 +602,87 @@ fn cmd_shot(args: &[String]) -> Result<(), String> {
         );
     }
 
-    let ui = UiController::new();
+    let mut ui = UiController::new();
+    if let Some(npc_id) = &talk_npc_arg {
+        let _ = session.open_npc_dialogue(npc_id, None);
+    }
+    if let Some(scr) = &ui_screen_arg {
+        match scr.to_ascii_lowercase().as_str() {
+            "hud" | "ingame" => {
+                ui.screen = UiScreen::InGame;
+            }
+            "dialogue" => {
+                ui.screen = UiScreen::InGame;
+                if session.active_npc_dialogue.is_none()
+                    && let Some(first_id) = session.npcs.first().map(|n| n.id.clone())
+                {
+                    let _ = session.open_npc_dialogue(&first_id, None);
+                }
+            }
+            "pause" => {
+                ui.screen = UiScreen::PauseMenu;
+            }
+            "codex" | "quests" => {
+                ui.screen = UiScreen::Codex;
+                ui.codex_tab = 0;
+                if session.quests.is_empty()
+                    && let Some(npc) = session.npcs.iter().find(|n| n.quest_id.is_some())
+                {
+                    session.quests.push(manifold_gameplay::QuestEntry {
+                        id: npc.quest_id.clone().unwrap_or_default(),
+                        title: npc.quest_title.clone().unwrap_or_else(|| "Active Contract".into()),
+                        objective: npc
+                            .quest_objective
+                            .clone()
+                            .unwrap_or_else(|| "Complete field mission".into()),
+                        status: manifold_gameplay::QuestStatus::Active,
+                        reward_item: Some("citadel_passkey".into()),
+                    });
+                }
+            }
+            "codex-npcs" | "npcs" => {
+                ui.screen = UiScreen::Codex;
+                ui.codex_tab = 1;
+            }
+            "levels" => {
+                ui.screen = UiScreen::LevelSelect;
+            }
+            "settings" => {
+                ui.screen = UiScreen::Settings;
+            }
+            "controls" | "inspector" => {
+                ui.screen = UiScreen::Controls;
+            }
+            other => {
+                return Err(format!(
+                    "unknown --ui-screen '{other}' (expected hud|dialogue|pause|codex|codex-npcs|levels|settings|controls)"
+                ));
+            }
+        }
+    }
+
+    let level_items: Vec<UiLevelItem> = manifold_gameplay::builtin_level_playlist_entries()
+        .into_iter()
+        .map(|l| UiLevelItem {
+            is_current: l.title == session.world.meta.name,
+            id: l.id,
+            title: l.title,
+            mode_label: format!("{:?}", l.geometry_mode),
+        })
+        .collect();
+    let settings_snap = UiSettingsSnapshot {
+        ray_quality_label: format!("{quality:?}"),
+        upscaler_label: format!("{upscale:?} ({})", renderer.active_upscaler().as_str()),
+        preset_label: format!("{preset:?}"),
+        debug_view_label: format!("{debug_view:?}"),
+        post_profile_label: format!("{post_profile:?}"),
+        ..UiSettingsSnapshot::default()
+    };
+    let active_bgm = manifold_gameplay::builtin_level_playlist_entries()
+        .into_iter()
+        .find(|l| l.title == session.world.meta.name)
+        .and_then(|l| l.music_track);
+
     let mut rgba = Vec::new();
     let mut w = size.0;
     let mut h = size.1;
@@ -597,7 +690,9 @@ fn cmd_shot(args: &[String]) -> Result<(), String> {
         let _ = session.step(&PlayerInput::default(), 1.0 / 60.0);
         let (meshes, sprites) = session.build_visual_entities();
         let dyn_lights = session.build_dynamic_lights();
-        let ui_ctx = session.build_ui_context(Vec::new(), UiSettingsSnapshot::default(), None);
+        let mut ui_ctx =
+            session.build_ui_context(level_items.clone(), settings_snap.clone(), active_bgm.clone());
+        ui_ctx.fps = 120.0;
         let ui_rgba = ui.render_rgba(&ui_ctx, size.0, size.1);
         let scene = FrameScene {
             world: Some(&session.world),
@@ -1007,6 +1102,10 @@ struct PlaytestStep {
     #[serde(default)]
     teleport_to_actor: Option<String>,
     #[serde(default)]
+    teleport_to_npc: Option<String>,
+    #[serde(default)]
+    select_dialogue_choice: Option<usize>,
+    #[serde(default)]
     capture_shot: Option<String>,
 }
 
@@ -1014,6 +1113,12 @@ struct PlaytestStep {
 struct PlaytestExpectations {
     #[serde(default)]
     min_peak_jump_z: Option<f32>,
+    #[serde(default)]
+    min_npcs: Option<usize>,
+    #[serde(default)]
+    talked_npcs: Vec<String>,
+    #[serde(default)]
+    completed_quests: Vec<String>,
     #[serde(default)]
     items: Vec<String>,
     #[serde(default)]
@@ -1034,6 +1139,9 @@ struct PlaytestReport {
     peak_jump_z: f32,
     final_cell: u32,
     final_health: f32,
+    npcs_count: usize,
+    talked_npcs: Vec<String>,
+    completed_quests: Vec<String>,
     collected_items: Vec<String>,
     open_doors: Vec<String>,
     destroyed_actors: Vec<String>,
@@ -1055,6 +1163,13 @@ fn format_game_event_tag(ev: &GameEvent) -> String {
         GameEvent::PlayerCaught { by_actor_id } => format!("PlayerCaught:{by_actor_id}"),
         GameEvent::LightsChanged { .. } => "LightsChanged".into(),
         GameEvent::PortalMirrored { mirrored } => format!("PortalMirrored:{mirrored}"),
+        GameEvent::NpcTalked { npc_id } => format!("NpcTalked:{npc_id}"),
+        GameEvent::NpcDialogueChoice { npc_id, choice_label } => {
+            format!("NpcDialogueChoice:{npc_id}:{choice_label}")
+        }
+        GameEvent::QuestStarted { quest_id } => format!("QuestStarted:{quest_id}"),
+        GameEvent::QuestCompleted { quest_id } => format!("QuestCompleted:{quest_id}"),
+        GameEvent::NpcDefeated { npc_id } => format!("NpcDefeated:{npc_id}"),
     }
 }
 
@@ -1194,6 +1309,30 @@ fn cmd_playtest(args: &[String]) -> Result<(), String> {
             }
         }
 
+        if let Some(npc_id) = &step.teleport_to_npc {
+            if let Some(n) = session.npcs.iter().find(|n| &n.id == npc_id && n.alive) {
+                session.player.pose = n.pose;
+                session.player.phys.z = session
+                    .world
+                    .cell(n.pose.cell)
+                    .floor
+                    .at(n.pose.x, n.pose.y);
+                session.player.phys.vel = [0.0; 3];
+                session.player.phys.grounded = true;
+            } else {
+                failures.push(format!(
+                    "step {step_idx} ('{}'): teleport_to_npc '{npc_id}' not found",
+                    step.label
+                ));
+            }
+        }
+        if let Some(choice_idx) = step.select_dialogue_choice {
+            let evs = session.select_dialogue_choice(choice_idx);
+            for ev in &evs {
+                recorded_events.push(format_game_event_tag(ev));
+            }
+        }
+
         let frames = step.frames.max(1);
         let yaw_per_frame = step.look_yaw_deg.to_radians() / frames as f32;
         let pitch_per_frame = step.look_pitch_deg.to_radians() / frames as f32;
@@ -1316,6 +1455,36 @@ fn cmd_playtest(args: &[String]) -> Result<(), String> {
             "expected peak jump z >= {min_z:.3}, got {peak_jump_z:.3}"
         ));
     }
+    if let Some(min_npcs) = script.expect.min_npcs
+        && session.npcs.len() < min_npcs
+    {
+        failures.push(format!(
+            "expected at least {min_npcs} NPCs, found {}",
+            session.npcs.len()
+        ));
+    }
+    let talked_npcs: Vec<String> = session
+        .npcs
+        .iter()
+        .filter(|n| n.talked_count > 0)
+        .map(|n| n.id.clone())
+        .collect();
+    for req_npc in &script.expect.talked_npcs {
+        if !talked_npcs.contains(req_npc) {
+            failures.push(format!("expected player to talk to NPC '{req_npc}'"));
+        }
+    }
+    let completed_quests: Vec<String> = session
+        .quests
+        .iter()
+        .filter(|q| q.status == manifold_gameplay::QuestStatus::Completed)
+        .map(|q| q.id.clone())
+        .collect();
+    for req_q in &script.expect.completed_quests {
+        if !completed_quests.contains(req_q) {
+            failures.push(format!("expected quest '{req_q}' to be completed"));
+        }
+    }
     for req_item in &script.expect.items {
         if !session.collected_items.contains(req_item) {
             failures.push(format!("expected collected item '{req_item}'"));
@@ -1369,6 +1538,9 @@ fn cmd_playtest(args: &[String]) -> Result<(), String> {
         peak_jump_z,
         final_cell: session.player.pose.cell,
         final_health: session.player.health,
+        npcs_count: session.npcs.len(),
+        talked_npcs,
+        completed_quests,
         collected_items: session.collected_items.iter().cloned().collect(),
         open_doors,
         destroyed_actors,

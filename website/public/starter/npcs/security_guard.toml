@@ -1,0 +1,22 @@
+id = "security_guard"
+display_name = "Officer Dax Sterling"
+title = "Citadel Perimeter Security"
+faction = "Citadel Guard"
+role = "guard"
+disposition = "friendly"
+default_behavior = "patrol"
+mesh_asset = "npc_guard"
+health = 160.0
+move_speed = 1.4
+voice_sfx = "npc_voice_synth_friendly"
+portrait_color = [
+    82,
+    162,
+    245,
+]
+greeting = "All sectors green. Report any rogue sentinels immediately."
+
+[[sample_dialogue]]
+id = "root"
+text = "Perimeter sensors are locked to friendly IDs. Need an escort through the station?"
+choices = []

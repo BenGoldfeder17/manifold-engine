@@ -38,7 +38,7 @@ struct GpuDynamicLight {
 }
 
 struct CustomPbrSlots {
-  slots: array<vec4<u32>, 8>,
+  slots: array<vec4<u32>, 16>,
 }
 
 @group(0) @binding(0) var<uniform> u: RenderUniforms;
@@ -281,7 +281,7 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
 
     var bump_ts = s.bump;
     // Optional custom image-based PBR texture override (`assets/textures/custom/<slug>_{albedo,normal,orm}.png`)
-    if (min_in.mat < 32u && m_surf != 6u) {
+    if (min_in.mat < 64u && m_surf != 6u) {
       let slot_v = custom_pbr_slots.slots[min_in.mat >> 2u];
       let base_layer = slot_v[min_in.mat & 3u];
       if (base_layer != NO_MESH_TEX) {
@@ -303,10 +303,10 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
     let bitang = cross(geom_n, tang);
     shade_n = normalize(tang * bump_ts.x * 0.42 + bitang * bump_ts.y * 0.42 + geom_n * bump_ts.z);
 
-    // Wall signage / decor overlay (16 built-in decors)
+    // Wall signage / decor overlay (24 built-in decors)
     if (hit_surf == SURF_WALL && hit_index < 4u) {
       let dec_id = edge_decor(c.e_info[hit_index]);
-      if (dec_id > 0u && dec_id < 16u) {
+      if (dec_id > 0u && dec_id < 24u) {
         let dr = decor_rects[dec_id];
         let pl = dr.placement;
         if (uvm.x >= pl.x && uvm.x <= pl.y && uvm.y >= pl.z && uvm.y <= pl.w) {
@@ -317,17 +317,17 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
           let dp = clamp(vec2<i32>(auv * vec2<f32>(ddim)), vec2<i32>(0), ddim - vec2<i32>(1));
           let dtex = textureLoad(t_decor_atlas, dp, 0);
           albedo = mix(albedo, dtex.rgb, dtex.a);
-          if (dec_id == DECOR_EXIT_SIGN || dec_id == DECOR_FIRE_ALARM) {
+          if (dec_id == DECOR_EXIT_SIGN || dec_id == DECOR_FIRE_ALARM || dec_id == DECOR_NEON_SIGN || dec_id == DECOR_MEDBAY_CROSS) {
             emissive = emissive + dtex.rgb * dtex.a * 2.2;
           }
         }
       }
     }
 
-    // Floor decal, reflective puddle, oil slick & glowing rune overlay (12 built-in decals)
+    // Floor decal, reflective puddle, oil slick & glowing rune overlay (20 built-in decals)
     if (hit_surf == SURF_FLOOR) {
       let dcl = cell_decal(c);
-      if (dcl > 0u && dcl < 12u) {
+      if (dcl > 0u && dcl < 20u) {
         let dr = decal_rects[dcl];
         let pl = dr.placement;
         if (uvm.x >= pl.x && uvm.x <= pl.y && uvm.y >= pl.z && uvm.y <= pl.w) {
@@ -345,7 +345,7 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
             shade_n = normalize(mix(shade_n, vec3<f32>(0.0, 0.0, 1.0), wet * 0.92));
           } else {
             albedo = mix(albedo, dtex.rgb, dtex.a * 0.88);
-            if (dcl == DECAL_RUNE_CIRCLE) {
+            if (dcl == DECAL_RUNE_CIRCLE || dcl == DECAL_SUMMON_SIGIL || dcl == DECAL_ENERGY_SCORCH) {
               emissive = emissive + dtex.rgb * dtex.a * 2.0;
             }
           }

@@ -1,0 +1,25 @@
+id = 57
+slug = "bio_chitin"
+category = "scifi"
+display_name = "Biomechanical Iridescent Ribbed Carapace"
+base_color = [
+    0.22,
+    0.3,
+    0.28,
+]
+secondary_color = [
+    0.42,
+    0.24,
+    0.48,
+]
+roughness = 0.3
+metallic = 0.28
+normal_strength = 2.2
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/bio_chitin_albedo.png"
+normal_map = "textures/bio_chitin_normal.png"
+orm_map = "textures/bio_chitin_orm.png"

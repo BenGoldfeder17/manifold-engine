@@ -1,0 +1,25 @@
+id = 54
+slug = "holo_glass"
+category = "scifi"
+display_name = "Iridescent Holographic Forcefield Glass"
+base_color = [
+    0.24,
+    0.8,
+    0.96,
+]
+secondary_color = [
+    0.76,
+    0.32,
+    0.94,
+]
+roughness = 0.08
+metallic = 0.2
+normal_strength = 0.9
+emissive = [
+    0.35,
+    1.15,
+    1.65,
+]
+albedo_map = "textures/holo_glass_albedo.png"
+normal_map = "textures/holo_glass_normal.png"
+orm_map = "textures/holo_glass_orm.png"

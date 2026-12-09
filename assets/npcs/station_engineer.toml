@@ -1,0 +1,28 @@
+id = "station_engineer"
+display_name = "Chief Kael Mercer"
+title = "Fusion Reactor Engineer"
+faction = "Helios Operations"
+role = "quest_giver"
+disposition = "friendly"
+default_behavior = "wander"
+mesh_asset = "npc_engineer"
+health = 120.0
+move_speed = 1.2
+voice_sfx = "npc_voice_synth_friendly"
+portrait_color = [
+    248,
+    162,
+    42,
+]
+greeting = "Keep your visor sealed near the plasma conduits."
+
+[[sample_dialogue]]
+id = "root"
+text = "Cryo-Medbay bulkhead is locked down. Grab the clearance card in Airlock Bay and I will vent the seal."
+
+[[sample_dialogue.choices]]
+label = "Understood. I'll recover the keycard."
+
+[[sample_dialogue.choices.actions]]
+type = "play_sfx"
+slug = "npc_quest_accepted"

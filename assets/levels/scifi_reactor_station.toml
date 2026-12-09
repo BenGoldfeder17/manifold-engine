@@ -386,6 +386,57 @@ destructible = false
 explosive_radius = 0.0
 explosive_force = 0.0
 
+[[npcs]]
+id = "npc_reactor_chief"
+name = "Chief Kael Mercer"
+title = "Fusion Reactor Engineer"
+faction = "Helios Operations"
+role = "scholar"
+disposition = "friendly"
+behavior = "idle"
+room = "docking_airlock"
+x = 1.8
+y = 1.4
+yaw_deg = 120.0
+scale = 1.0
+mesh_asset = "npc_engineer"
+health = 130.0
+move_speed = 1.2
+interact_radius = 2.1
+sight_range = 6.5
+waypoints = []
+greeting = "Grab the Clearance Keycard by the north airlock locker to open the Cryo-Medbay bulkhead!"
+voice_sfx = "npc_voice_synth_friendly"
+portrait_color = [
+    248,
+    152,
+    48,
+]
+
+[[npcs.dialogue]]
+id = "root"
+text = "The fusion core's running hot and the Cryo-Medbay bulkhead is locked down. Grab the Clearance Card nearby, or want me to top off your suit battery?"
+
+[[npcs.dialogue.choices]]
+label = "Recharge Suit Health (+35 HP)"
+
+[[npcs.dialogue.choices.actions]]
+type = "heal_player"
+amount = 35.0
+
+[[npcs.dialogue.choices.actions]]
+type = "play_sfx"
+slug = "shield_recharge"
+
+[[npcs.dialogue.choices.actions]]
+type = "show_message"
+text = "CHIEF MERCER RECHARGED SUIT (+35 HP)"
+duration = 2.6
+
+[[npcs.dialogue.choices]]
+label = "Understood, moving to Reactor Chamber."
+actions = []
+
 [[lights]]
 id = "fusion_core_cyan"
 room = "reactor_chamber"

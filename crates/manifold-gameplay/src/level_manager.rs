@@ -113,8 +113,28 @@ pub fn builtin_level_playlist_entries() -> Vec<LevelPlaylistEntry> {
             geometry_mode: GeometryMode::NonEuclidean,
             music_track: Some("track_liminal_tape_drone".into()),
             ambience_track: Some("ambient_fluorescent_hum".into()),
-            next_level: Some("euclidean_facility".into()),
+            next_level: Some("nexus_citadel_hub".into()),
             description: "Non-Euclidean liminal Backrooms with Möbius mirror loop & TARDIS pocket chamber".into(),
+        },
+        LevelPlaylistEntry {
+            id: "nexus_citadel_hub".into(),
+            title: "Nexus Citadel — Non-Euclidean Civic Hub & Cyber Bazaar".into(),
+            path: "levels/nexus_citadel_hub.toml".into(),
+            geometry_mode: GeometryMode::Hybrid,
+            music_track: Some("track_citadel_hub_plaza".into()),
+            ambience_track: Some("ambient_cyber_city_rain".into()),
+            next_level: Some("arctic_anomaly_observatory".into()),
+            description: "Hybrid open-sky civic concourse, 6 interactive NPCs with branching quests, Cyber Bazaar, and chirality-reversing Folded Archive".into(),
+        },
+        LevelPlaylistEntry {
+            id: "arctic_anomaly_observatory".into(),
+            title: "Borealis Arctic Anomaly Observatory".into(),
+            path: "levels/arctic_anomaly_observatory.toml".into(),
+            geometry_mode: GeometryMode::Hybrid,
+            music_track: Some("track_frozen_observatory".into()),
+            ambience_track: Some("ambient_arctic_wind".into()),
+            next_level: Some("euclidean_facility".into()),
+            description: "Polar open-sky glacier camp and crystalline aurora research dome with thermal anomaly quests".into(),
         },
     ]
 }
@@ -196,6 +216,10 @@ pub struct PersistentProgress {
     pub completed_levels: Vec<String>,
     pub collected_items: BTreeSet<String>,
     pub interacted_actors: BTreeSet<String>,
+    #[serde(default)]
+    pub talked_npcs: BTreeSet<String>,
+    #[serde(default)]
+    pub completed_quests: BTreeSet<String>,
     pub levels_cleared: u32,
     pub respawns: u32,
     pub campaign_elapsed_secs: f32,
@@ -675,6 +699,12 @@ impl LevelManager {
                         self.progress.collected_items.insert(actor_id.clone());
                         self.pending_audio.ui_sfx.push("powerup_collect".into());
                     }
+                }
+                GameEvent::NpcTalked { npc_id } => {
+                    self.progress.talked_npcs.insert(npc_id.clone());
+                }
+                GameEvent::QuestCompleted { quest_id } => {
+                    self.progress.completed_quests.insert(quest_id.clone());
                 }
                 GameEvent::PortalMirrored { .. } => {
                     self.pending_audio.ui_sfx.push("mirror_chirality_flip".into());

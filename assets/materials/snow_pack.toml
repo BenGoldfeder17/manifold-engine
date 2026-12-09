@@ -1,0 +1,25 @@
+id = 58
+slug = "snow_pack"
+category = "nature"
+display_name = "Wind-Sculpted Alpine Powder Snowpack"
+base_color = [
+    0.91,
+    0.95,
+    0.99,
+]
+secondary_color = [
+    0.76,
+    0.85,
+    0.96,
+]
+roughness = 0.78
+metallic = 0.0
+normal_strength = 1.2
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/snow_pack_albedo.png"
+normal_map = "textures/snow_pack_normal.png"
+orm_map = "textures/snow_pack_orm.png"

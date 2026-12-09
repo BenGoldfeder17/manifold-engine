@@ -823,10 +823,10 @@ impl Renderer {
             bytemuck::cast_slice(&dummy_dyn_lights),
         );
         let custom_pbr_tex_view = create_mesh_tex_array(device, queue, &[]);
-        let default_slots = [u32::MAX; 32];
+        let default_slots = [u32::MAX; 64];
         let custom_pbr_slots_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("manifold-custom-pbr-slots"),
-            size: std::mem::size_of::<[u32; 32]>() as u64,
+            size: std::mem::size_of::<[u32; 64]>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -929,7 +929,7 @@ impl Renderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         layers: &[Vec<u8>],
-        slots: &[u32; 32],
+        slots: &[u32; 64],
     ) {
         self.custom_pbr_tex_view = create_mesh_tex_array(device, queue, layers);
         queue.write_buffer(&self.custom_pbr_slots_buf, 0, bytemuck::cast_slice(slots));

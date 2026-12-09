@@ -396,6 +396,168 @@ fn default_closed_kind() -> EdgeKind {
     EdgeKind::Wall
 }
 
+/// Semantic role of a declarative NPC spawned into a Manifold world.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NpcRole {
+    #[default]
+    Villager,
+    QuestGiver,
+    Merchant,
+    Guard,
+    Companion,
+    Scholar,
+    Hostile,
+    Patrol,
+}
+
+impl NpcRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Villager => "villager",
+            Self::QuestGiver => "quest_giver",
+            Self::Merchant => "merchant",
+            Self::Guard => "guard",
+            Self::Companion => "companion",
+            Self::Scholar => "scholar",
+            Self::Hostile => "hostile",
+            Self::Patrol => "patrol",
+        }
+    }
+}
+
+/// Attitude / faction disposition of an NPC toward the player.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NpcDisposition {
+    #[default]
+    Friendly,
+    Neutral,
+    Cautious,
+    Hostile,
+}
+
+impl NpcDisposition {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Friendly => "friendly",
+            Self::Neutral => "neutral",
+            Self::Cautious => "cautious",
+            Self::Hostile => "hostile",
+        }
+    }
+}
+
+/// Autonomous portal-aware locomotion & AI state of an NPC.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NpcBehavior {
+    #[default]
+    Idle,
+    Wander,
+    Patrol,
+    FollowPlayer,
+    GuardPost,
+    Flee,
+    ChaseHostile,
+}
+
+impl NpcBehavior {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Wander => "wander",
+            Self::Patrol => "patrol",
+            Self::FollowPlayer => "follow_player",
+            Self::GuardPost => "guard_post",
+            Self::Flee => "flee",
+            Self::ChaseHostile => "chase_hostile",
+        }
+    }
+}
+
+/// Single interactive player response option inside an NPC's branching dialogue tree.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DialogueChoiceDef {
+    pub label: String,
+    #[serde(default)]
+    pub next_node: Option<String>,
+    #[serde(default)]
+    pub require_item: Option<String>,
+    #[serde(default)]
+    pub actions: Vec<RuleAction>,
+}
+
+/// One conversational node inside an NPC's declarative dialogue tree.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DialogueNodeDef {
+    pub id: String,
+    pub text: String,
+    #[serde(default)]
+    pub choices: Vec<DialogueChoiceDef>,
+}
+
+fn default_npc_health() -> f32 {
+    100.0
+}
+fn default_npc_speed() -> f32 {
+    1.25
+}
+fn default_npc_interact_r() -> f32 {
+    1.85
+}
+fn default_npc_sight_r() -> f32 {
+    6.0
+}
+fn default_portrait_color() -> [u8; 3] {
+    [72, 188, 245]
+}
+
+/// Compiled declarative NPC record stored inside [`LevelMeta::npcs`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NpcSpawnDef {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub faction: String,
+    #[serde(default)]
+    pub role: NpcRole,
+    #[serde(default)]
+    pub disposition: NpcDisposition,
+    #[serde(default)]
+    pub behavior: NpcBehavior,
+    pub pose: Pose,
+    #[serde(default = "default_scale")]
+    pub scale: f32,
+    pub mesh_asset: String,
+    #[serde(default = "default_npc_health")]
+    pub health: f32,
+    #[serde(default = "default_npc_speed")]
+    pub move_speed: f32,
+    #[serde(default = "default_npc_interact_r")]
+    pub interact_radius: f32,
+    #[serde(default = "default_npc_sight_r")]
+    pub sight_range: f32,
+    #[serde(default)]
+    pub waypoints: Vec<Pose>,
+    #[serde(default)]
+    pub greeting: String,
+    #[serde(default)]
+    pub dialogue: Vec<DialogueNodeDef>,
+    #[serde(default)]
+    pub quest_id: Option<String>,
+    #[serde(default)]
+    pub quest_title: Option<String>,
+    #[serde(default)]
+    pub quest_objective: Option<String>,
+    #[serde(default)]
+    pub voice_sfx: Option<String>,
+    #[serde(default = "default_portrait_color")]
+    pub portrait_color: [u8; 3],
+}
+
 /// Declarative event trigger condition for Blueprint Rules (Unreal Blueprint Graph equivalent).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -405,9 +567,13 @@ pub enum RuleCondition {
     OnActorDestroyed { actor_id: String },
     OnTriggerEntered { trigger_id: String },
     OnItemCollected { item: String },
+    OnNpcTalked { npc_id: String },
+    OnDialogueChoice { npc_id: String, choice_label: String },
+    OnQuestCompleted { quest_id: String },
+    OnNpcDefeated { npc_id: String },
 }
 
-/// Declarative action executed when a [`RuleCondition`] fires.
+/// Declarative action executed when a [`RuleCondition`] fires or an NPC dialogue choice is selected.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RuleAction {
@@ -416,6 +582,7 @@ pub enum RuleAction {
     ShowDialogue { speaker: String, text: String },
     GiveItem { item: String },
     HealPlayer { amount: f32 },
+    DamagePlayer { amount: f32 },
     UnlockDoor { door_id: String },
     OpenDoor { door_id: String },
     PlaySfx { slug: String },
@@ -423,6 +590,11 @@ pub enum RuleAction {
     SetAmbience { track: String },
     LoadLevel { level_id: String },
     SaveCheckpoint,
+    StartQuest { quest_id: String, title: String, objective: String },
+    CompleteQuest { quest_id: String, reward_item: Option<String> },
+    SetNpcBehavior { npc_id: String, behavior: NpcBehavior },
+    SetNpcDisposition { npc_id: String, disposition: NpcDisposition },
+    OpenNpcDialogue { npc_id: String, node_id: Option<String> },
 }
 
 /// Data-driven gameplay rule stored directly in `.toml`/`.ron` level blueprints!
@@ -437,7 +609,7 @@ pub struct EventRuleDef {
     pub actions: Vec<RuleAction>,
 }
 
-/// Level-wide metadata, environment lighting, spawn point, objectives, rules, triggers, doors, and camera showcases.
+/// Level-wide metadata, environment lighting, spawn point, objectives, NPCs, rules, triggers, doors, and camera showcases.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LevelMeta {
     pub name: String,
@@ -454,6 +626,8 @@ pub struct LevelMeta {
     pub light_color: [f32; 3],
     #[serde(default)]
     pub actors: Vec<ActorSpawnDef>,
+    #[serde(default)]
+    pub npcs: Vec<NpcSpawnDef>,
     #[serde(default)]
     pub lights: Vec<DynamicLightDef>,
     #[serde(default)]
@@ -480,6 +654,7 @@ impl Default for LevelMeta {
             fog_density: 0.045,
             light_color: [1.0, 0.96, 0.88],
             actors: Vec::new(),
+            npcs: Vec::new(),
             lights: Vec::new(),
             triggers: Vec::new(),
             doors: Vec::new(),

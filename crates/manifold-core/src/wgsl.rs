@@ -68,6 +68,14 @@ pub fn prelude() -> String {
         ("BIOHAZARD_SIGN", decor::BIOHAZARD_SIGN),
         ("CONTROL_PANEL", decor::CONTROL_PANEL),
         ("PIPE_CONDUIT", decor::PIPE_CONDUIT),
+        ("NPC_BULLETIN", decor::NPC_BULLETIN),
+        ("SECTOR_MAP", decor::SECTOR_MAP),
+        ("NEON_SIGN", decor::NEON_SIGN),
+        ("WANTED_POSTER", decor::WANTED_POSTER),
+        ("MEDBAY_CROSS", decor::MEDBAY_CROSS),
+        ("CLOCK_FACE", decor::CLOCK_FACE),
+        ("ARCANE_BANNER", decor::ARCANE_BANNER),
+        ("CAMERA_MOUNT", decor::CAMERA_MOUNT),
     ] {
         s.push_str(&format!("const DECOR_{name}: u32 = {v}u;\n"));
     }
@@ -85,6 +93,14 @@ pub fn prelude() -> String {
         ("CROSSWALK_STRIPE", decal::CROSSWALK_STRIPE),
         ("SCORCH_MARK", decal::SCORCH_MARK),
         ("MOSS_PATCH", decal::MOSS_PATCH),
+        ("FOOTPRINTS", decal::FOOTPRINTS),
+        ("GRATE_COVER", decal::GRATE_COVER),
+        ("CABLE_BUNDLE", decal::CABLE_BUNDLE),
+        ("SUMMON_SIGIL", decal::SUMMON_SIGIL),
+        ("HELIPAD_H", decal::HELIPAD_H),
+        ("CRACKED_TILE", decal::CRACKED_TILE),
+        ("PETAL_SCATTER", decal::PETAL_SCATTER),
+        ("ENERGY_SCORCH", decal::ENERGY_SCORCH),
     ] {
         s.push_str(&format!("const DECAL_{name}: u32 = {v}u;\n"));
     }
@@ -106,6 +122,14 @@ pub fn prelude() -> String {
         ("PLANTER_BOX", prop::PLANTER_BOX),
         ("BARRICADE", prop::BARRICADE),
         ("LOCKER_BANK", prop::LOCKER_BANK),
+        ("COUNTER", prop::COUNTER),
+        ("DISPLAY_CASE", prop::DISPLAY_CASE),
+        ("CONVEYOR", prop::CONVEYOR),
+        ("STORAGE_TANK", prop::STORAGE_TANK),
+        ("BOOKCASE", prop::BOOKCASE),
+        ("PILLAR_BASE", prop::PILLAR_BASE),
+        ("STAIR_STEP", prop::STAIR_STEP),
+        ("KIOSK_BOOTH", prop::KIOSK_BOOTH),
     ] {
         s.push_str(&format!("const PROP_{name}: u32 = {v}u;\n"));
     }
@@ -147,6 +171,10 @@ pub fn prelude() -> String {
         ("VFX_FIREBALL", crate::view::sprite_kind::VFX_FIREBALL),
         ("VFX_SMOKE", crate::view::sprite_kind::VFX_SMOKE),
         ("VFX_PORTAL_RING", crate::view::sprite_kind::VFX_PORTAL_RING),
+        ("NPC_FRIENDLY_BADGE", crate::view::sprite_kind::NPC_FRIENDLY_BADGE),
+        ("NPC_QUEST_STAR", crate::view::sprite_kind::NPC_QUEST_STAR),
+        ("VFX_HEAL_RING", crate::view::sprite_kind::VFX_HEAL_RING),
+        ("VFX_ELECTRIC_ARC", crate::view::sprite_kind::VFX_ELECTRIC_ARC),
     ] {
         s.push_str(&format!("const SPRITE_{name}: u32 = {v}u;\n"));
     }

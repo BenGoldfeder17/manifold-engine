@@ -1,0 +1,25 @@
+id = 42
+slug = "weathered_timber"
+category = "wood"
+display_name = "Salt-Bleached Tavern Weathered Timber"
+base_color = [
+    0.44,
+    0.39,
+    0.33,
+]
+secondary_color = [
+    0.24,
+    0.21,
+    0.18,
+]
+roughness = 0.82
+metallic = 0.0
+normal_strength = 2.2
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/weathered_timber_albedo.png"
+normal_map = "textures/weathered_timber_normal.png"
+orm_map = "textures/weathered_timber_orm.png"

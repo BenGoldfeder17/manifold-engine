@@ -87,8 +87,8 @@ pub struct MusicTrackSpec {
     pub sample_fn: fn(f32, f32) -> [f32; 2],
 }
 
-/// All 8 built-in seamless looping multi-bar music tracks (`clip_id` 100..107).
-pub fn builtin_music_track_specs() -> [MusicTrackSpec; 8] {
+/// All 12 built-in seamless looping multi-bar music tracks (`clip_id` 100..111).
+pub fn builtin_music_track_specs() -> [MusicTrackSpec; 12] {
     [
         MusicTrackSpec {
             clip_id: 100,
@@ -146,10 +146,38 @@ pub fn builtin_music_track_specs() -> [MusicTrackSpec; 8] {
             description: "Uplifting major-key horizon fanfare & shimmering completion pad",
             sample_fn: synth_track_victory,
         },
+        MusicTrackSpec {
+            clip_id: 108,
+            slug: "track_citadel_hub_plaza",
+            duration_secs: 6.0,
+            description: "Warm bustling futuristic NPC plaza acoustic-synth motif & glass marimba",
+            sample_fn: synth_track_citadel_hub,
+        },
+        MusicTrackSpec {
+            clip_id: 109,
+            slug: "track_neon_cyber_market",
+            duration_secs: 6.0,
+            description: "Midnight synthwave cyber-bazaar bass groove & electric Rhodes chords",
+            sample_fn: synth_track_cyber_market,
+        },
+        MusicTrackSpec {
+            clip_id: 110,
+            slug: "track_frozen_observatory",
+            duration_secs: 6.0,
+            description: "Ethereal crystalline alpine aurora pad & slow glacial bell harmonics",
+            sample_fn: synth_track_frozen_observatory,
+        },
+        MusicTrackSpec {
+            clip_id: 111,
+            slug: "track_boss_anomaly_overdrive",
+            duration_secs: 4.8,
+            description: "High-energy polyrhythmic non-Euclidean anomaly climax brass & sub pulse",
+            sample_fn: synth_track_boss_anomaly,
+        },
     ]
 }
 
-/// Complete default catalog covering all 20 SFX/ambience clips (`0..19`) and 8 music tracks (`100..107`).
+/// Complete default catalog covering all 36 SFX/ambience clips (`0..35`) and 12 music tracks (`100..111`).
 pub fn builtin_audio_catalog_entries() -> Vec<AudioAssetEntry> {
     let mk_sfx = |clip_id: u16,
                   id: &str,
@@ -199,6 +227,26 @@ pub fn builtin_audio_catalog_entries() -> Vec<AudioAssetEntry> {
         mk_sfx(17, "explosion_thud", AudioBus::Sfx, "combat", 0.95, false, 0.04, 1.10, "Punchy sub-bass barrel detonation & debris tail"),
         mk_sfx(18, "sentinel_alert_horn", AudioBus::Sfx, "ai", 0.92, false, 0.02, 0.95, "Dissonant metallic stalker sentinel detection horn"),
         mk_sfx(19, "vhs_tape_glitch", AudioBus::Sfx, "horror", 0.72, false, 0.06, 0.50, "Analog camcorder tracking tear & CRT static burst"),
+        // NPC, Dialogue & Quest Audio (20..25)
+        mk_sfx(20, "npc_greet_chime", AudioBus::Ui, "npc", 0.80, false, 0.02, 0.42, "Warm friendly two-note NPC conversation greeting chime"),
+        mk_sfx(21, "npc_voice_synth_friendly", AudioBus::Sfx, "npc", 0.75, false, 0.05, 0.35, "Melodic synthesized speech cadence for friendly NPCs"),
+        mk_sfx(22, "npc_voice_synth_merchant", AudioBus::Sfx, "npc", 0.78, false, 0.04, 0.40, "Upbeat trade-booth merchant vocal synth greeting"),
+        mk_sfx(23, "npc_voice_synth_scholar", AudioBus::Sfx, "npc", 0.76, false, 0.03, 0.46, "Resonant crystalline archivist vocal tone"),
+        mk_sfx(24, "npc_quest_accepted", AudioBus::Ui, "quest", 0.88, false, 0.0, 0.78, "Heroic rising fifth quest-accepted journal fanfare"),
+        mk_sfx(25, "npc_quest_complete", AudioBus::Ui, "quest", 0.92, false, 0.0, 1.05, "Triumphant four-note harmonic quest completion chord"),
+        // UI Micro-Interactions & Combat Feedback (26..29)
+        mk_sfx(26, "ui_hover_tick", AudioBus::Ui, "ui", 0.55, false, 0.02, 0.09, "Crisp glassmorphic UI menu hover micro-tick"),
+        mk_sfx(27, "ui_click_confirm", AudioBus::Ui, "ui", 0.72, false, 0.0, 0.16, "Tactile UI button confirm glass click"),
+        mk_sfx(28, "ui_back_whoosh", AudioBus::Ui, "ui", 0.65, false, 0.0, 0.22, "Soft downward menu dismiss sweep"),
+        mk_sfx(29, "hitmarker_ping", AudioBus::Ui, "combat", 0.76, false, 0.04, 0.14, "Clean high-precision projectile hitmarker confirmation tick"),
+        // Expanded Environmental Ambience Beds (30..33)
+        mk_sfx(30, "ambient_cyber_city_rain", AudioBus::Ambience, "ambience", 0.62, true, 0.0, 2.00, "Atmospheric cyber-plaza rainfall and distant neon city hum"),
+        mk_sfx(31, "ambient_tavern_hearth", AudioBus::Ambience, "ambience", 0.60, true, 0.0, 1.80, "Warm crackling stone hearth embers and quiet hall resonance"),
+        mk_sfx(32, "ambient_arctic_wind", AudioBus::Ambience, "ambience", 0.66, true, 0.0, 2.00, "High-altitude polar howling gale across frozen glacial ridges"),
+        mk_sfx(33, "ambient_spaceship_bridge", AudioBus::Ambience, "ambience", 0.58, true, 0.0, 1.80, "Subtle starship command bridge ventilation & telemetry hum"),
+        // Healing & Energy FX (34..35)
+        mk_sfx(34, "heal_chime", AudioBus::Ui, "interaction", 0.84, false, 0.0, 0.62, "Restorative harmonic medical regeneration shimmer"),
+        mk_sfx(35, "shield_recharge", AudioBus::Sfx, "combat", 0.80, false, 0.02, 0.75, "Rising electromagnetic plasma capacitor recharge whine"),
     ];
 
     for tr in builtin_music_track_specs() {
@@ -426,4 +474,68 @@ fn synth_track_victory(t: f32, dur: f32) -> [f32; 2] {
     let lead = (t * lead_notes[bar] * TAU).sin() * lead_env * 0.22;
     let e = loop_edge_env(t, dur);
     [(pad[0] + lead) * e, (pad[1] + lead) * e]
+}
+
+fn synth_track_citadel_hub(t: f32, dur: f32) -> [f32; 2] {
+    // Warm Dmaj9 -> Bm7 -> Gmaj7 -> A6 futuristic hub plaza
+    let chords: [[f32; 4]; 4] = [
+        [146.83, 220.00, 277.18, 329.63],
+        [123.47, 185.00, 220.00, 293.66],
+        [196.00, 246.94, 293.66, 369.99],
+        [220.00, 277.18, 329.63, 369.99],
+    ];
+    let bar = ((t / 1.5) as usize).min(3);
+    let pad = soft_pad(t, &chords[bar], 0.36);
+    let step = ((t % 1.5) / 0.1875) as usize;
+    let note = chords[bar][step % 4] * 2.0;
+    let nt = t % 0.1875;
+    let env = (nt / 0.006).min(1.0) * (-nt * 9.0).exp();
+    let marimba = (t * note * TAU).sin() * env * 0.24;
+    let pan = if step % 2 == 0 { -0.25 } else { 0.25 };
+    let e = loop_edge_env(t, dur);
+    [(pad[0] + marimba * (0.8 - pan)) * e, (pad[1] + marimba * (0.8 + pan)) * e]
+}
+
+fn synth_track_cyber_market(t: f32, dur: f32) -> [f32; 2] {
+    // 110 BPM synthwave cyber bazaar in C minor
+    let bass = [65.41, 65.41, 77.78, 98.00, 87.31, 87.31, 77.78, 73.42];
+    let step = ((t / 0.1875) as usize) % bass.len();
+    let st = t % 0.1875;
+    let f = bass[step];
+    let b = ((t * f * TAU).sin() * 0.65 + (t * f * 2.0 * TAU).sin() * 0.35).tanh() * (-st * 11.0).exp() * 0.38;
+    let pad = soft_pad(t, &[261.63, 311.13, 392.00, 466.16], 0.24);
+    let bell_t = t % 0.75;
+    let bell = (t * 783.99 * TAU).sin() * (-bell_t * 6.0).exp() * 0.16;
+    let e = loop_edge_env(t, dur);
+    [(b + pad[0] + bell * 0.8) * e, (b + pad[1] + bell * 1.1) * e]
+}
+
+fn synth_track_frozen_observatory(t: f32, dur: f32) -> [f32; 2] {
+    // Ethereal F# minor / A major aurora pad + glacial crystal bells
+    let chord = if t < dur * 0.5 {
+        [185.00, 220.00, 277.18, 369.99]
+    } else {
+        [164.81, 246.94, 329.63, 415.30]
+    };
+    let shimmer = 0.75 + 0.25 * (t * 0.8 * TAU).sin();
+    let pad = soft_pad(t, &chord, 0.38 * shimmer);
+    let gt = t % 1.0;
+    let gf = chord[(t as usize) % 4] * 3.0;
+    let chime = ((t * gf * TAU).sin() * 0.7 + (t * gf * 2.004 * TAU).sin() * 0.3) * (-gt * 3.2).exp() * 0.18;
+    let e = loop_edge_env(t, dur);
+    [(pad[0] + chime * 1.05) * e, (pad[1] + chime * 0.85) * e]
+}
+
+fn synth_track_boss_anomaly(t: f32, dur: f32) -> [f32; 2] {
+    let bt = t % 0.3;
+    let kick = ((64.0 * bt + 14.0 * (-bt * 28.0).exp()) * TAU).sin() * (-bt * 16.0).exp() * 0.48;
+    let riff = [92.50, 98.00, 138.59, 92.50, 146.83, 138.59, 110.00, 98.00];
+    let step = ((t / 0.10) as usize) % riff.len();
+    let st = t % 0.10;
+    let f = riff[step];
+    let lead = ((t * f * TAU).sin() + (t * f * 2.0 * TAU).sin() * 0.6 + (t * f * 3.0 * TAU).sin() * 0.3).tanh()
+        * (-st * 18.0).exp()
+        * 0.36;
+    let e = loop_edge_env(t, dur);
+    [(kick + lead * 0.95) * e, (kick + lead * 1.05) * e]
 }

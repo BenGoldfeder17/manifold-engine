@@ -1,0 +1,25 @@
+id = 32
+slug = "slate_roof"
+category = "architectural"
+display_name = "Layered Blue-Grey Architectural Slate"
+base_color = [
+    0.24,
+    0.27,
+    0.32,
+]
+secondary_color = [
+    0.15,
+    0.17,
+    0.21,
+]
+roughness = 0.72
+metallic = 0.04
+normal_strength = 2.1
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/slate_roof_albedo.png"
+normal_map = "textures/slate_roof_normal.png"
+orm_map = "textures/slate_roof_orm.png"

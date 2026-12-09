@@ -1,0 +1,705 @@
+//! High-craft pure-Rust alpha-blended 2D vector & typography canvas for Manifold UI.
+//!
+//! Provides SDF anti-aliased rounded rectangles, vertical glassmorphic gradients, drop shadows,
+//! anti-aliased circles/rings/lines, a crisp mixed-case 5x8 bitmap font with drop shadow,
+//! and stylized procedural NPC avatar portrait rendering — zero external GUI dependencies.
+
+/// Alpha-composited RGBA8 overlay canvas (`width * height * 4` bytes).
+pub struct UiCanvas {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl UiCanvas {
+    pub fn new(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            rgba: vec![0u8; (width as usize) * (height as usize) * 4],
+        }
+    }
+
+    #[inline]
+    pub fn blend_px(&mut self, x: i32, y: i32, col: [u8; 4]) {
+        if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 || col[3] == 0 {
+            return;
+        }
+        let idx = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
+        let sa = col[3] as f32 / 255.0;
+        let da = self.rgba[idx + 3] as f32 / 255.0;
+        let out_a = sa + da * (1.0 - sa);
+        if out_a <= 1e-5 {
+            return;
+        }
+        let inv_out = 1.0 / out_a;
+        let da_rem = da * (1.0 - sa);
+        for c in 0..3 {
+            let sr = col[c] as f32;
+            let dr = self.rgba[idx + c] as f32;
+            let v = (sr * sa + dr * da_rem) * inv_out;
+            self.rgba[idx + c] = v.clamp(0.0, 255.0) as u8;
+        }
+        self.rgba[idx + 3] = (out_a * 255.0).clamp(0.0, 255.0) as u8;
+    }
+
+    #[inline]
+    pub fn blend_px_cov(&mut self, x: i32, y: i32, col: [u8; 4], cov: f32) {
+        if cov <= 0.002 {
+            return;
+        }
+        let a = ((col[3] as f32) * cov.clamp(0.0, 1.0)).round() as u8;
+        if a > 0 {
+            self.blend_px(x, y, [col[0], col[1], col[2], a]);
+        }
+    }
+
+    pub fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, col: [u8; 4]) {
+        if w <= 0 || h <= 0 || col[3] == 0 {
+            return;
+        }
+        let x0 = x.max(0);
+        let y0 = y.max(0);
+        let x1 = (x + w).min(self.width as i32);
+        let y1 = (y + h).min(self.height as i32);
+        for py in y0..y1 {
+            for px in x0..x1 {
+                self.blend_px(px, py, col);
+            }
+        }
+    }
+
+    pub fn fill_vgrad_rect(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        top: [u8; 4],
+        bot: [u8; 4],
+    ) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let x0 = x.max(0);
+        let y0 = y.max(0);
+        let x1 = (x + w).min(self.width as i32);
+        let y1 = (y + h).min(self.height as i32);
+        let denom = (h - 1).max(1) as f32;
+        for py in y0..y1 {
+            let t = ((py - y) as f32 / denom).clamp(0.0, 1.0);
+            let col = lerp_rgba(top, bot, t);
+            for px in x0..x1 {
+                self.blend_px(px, py, col);
+            }
+        }
+    }
+
+    pub fn fill_hgrad_rounded_rect(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        radius: f32,
+        left: [u8; 4],
+        right: [u8; 4],
+    ) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let r = radius.min(w as f32 * 0.5).min(h as f32 * 0.5).max(0.0);
+        let cx = x as f32 + w as f32 * 0.5;
+        let cy = y as f32 + h as f32 * 0.5;
+        let hx = w as f32 * 0.5 - r;
+        let hy = h as f32 * 0.5 - r;
+        let x0 = (x - 1).max(0);
+        let y0 = (y - 1).max(0);
+        let x1 = (x + w + 1).min(self.width as i32);
+        let y1 = (y + h + 1).min(self.height as i32);
+        let w_denom = (w - 1).max(1) as f32;
+
+        for py in y0..y1 {
+            let dy = ((py as f32 + 0.5) - cy).abs() - hy;
+            for px in x0..x1 {
+                let dx = ((px as f32 + 0.5) - cx).abs() - hx;
+                let dist = (dx.max(0.0).hypot(dy.max(0.0))) + dx.max(dy).min(0.0) - r;
+                let cov = (0.5 - dist).clamp(0.0, 1.0);
+                if cov > 0.002 {
+                    let t = ((px - x) as f32 / w_denom).clamp(0.0, 1.0);
+                    self.blend_px_cov(px, py, lerp_rgba(left, right, t), cov);
+                }
+            }
+        }
+    }
+
+    pub fn fill_rounded_rect(&mut self, x: i32, y: i32, w: i32, h: i32, radius: f32, col: [u8; 4]) {
+        self.fill_vgrad_rounded_rect(x, y, w, h, radius, col, col);
+    }
+
+    pub fn fill_vgrad_rounded_rect(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        radius: f32,
+        top: [u8; 4],
+        bot: [u8; 4],
+    ) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let r = radius.min(w as f32 * 0.5).min(h as f32 * 0.5).max(0.0);
+        let cx = x as f32 + w as f32 * 0.5;
+        let cy = y as f32 + h as f32 * 0.5;
+        let hx = w as f32 * 0.5 - r;
+        let hy = h as f32 * 0.5 - r;
+        let x0 = (x - 1).max(0);
+        let y0 = (y - 1).max(0);
+        let x1 = (x + w + 1).min(self.width as i32);
+        let y1 = (y + h + 1).min(self.height as i32);
+        let h_denom = (h - 1).max(1) as f32;
+
+        for py in y0..y1 {
+            let t = ((py - y) as f32 / h_denom).clamp(0.0, 1.0);
+            let col = lerp_rgba(top, bot, t);
+            let dy = ((py as f32 + 0.5) - cy).abs() - hy;
+            for px in x0..x1 {
+                let dx = ((px as f32 + 0.5) - cx).abs() - hx;
+                let dist = (dx.max(0.0).hypot(dy.max(0.0))) + dx.max(dy).min(0.0) - r;
+                let cov = (0.5 - dist).clamp(0.0, 1.0);
+                if cov > 0.002 {
+                    self.blend_px_cov(px, py, col, cov);
+                }
+            }
+        }
+    }
+
+    pub fn stroke_rounded_rect(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        radius: f32,
+        thickness: f32,
+        col: [u8; 4],
+    ) {
+        if w <= 0 || h <= 0 || col[3] == 0 {
+            return;
+        }
+        let r = radius.min(w as f32 * 0.5).min(h as f32 * 0.5).max(0.0);
+        let cx = x as f32 + w as f32 * 0.5;
+        let cy = y as f32 + h as f32 * 0.5;
+        let hx = w as f32 * 0.5 - r;
+        let hy = h as f32 * 0.5 - r;
+        let pad = thickness.ceil() as i32 + 1;
+        let x0 = (x - pad).max(0);
+        let y0 = (y - pad).max(0);
+        let x1 = (x + w + pad).min(self.width as i32);
+        let y1 = (y + h + pad).min(self.height as i32);
+
+        for py in y0..y1 {
+            let dy = ((py as f32 + 0.5) - cy).abs() - hy;
+            for px in x0..x1 {
+                let dx = ((px as f32 + 0.5) - cx).abs() - hx;
+                let dist = (dx.max(0.0).hypot(dy.max(0.0))) + dx.max(dy).min(0.0) - r;
+                if dist > 1.0 || dist < -(thickness + 1.0) {
+                    continue;
+                }
+                let outer = (0.5 - dist).clamp(0.0, 1.0);
+                let inner = (0.5 + dist + thickness).clamp(0.0, 1.0);
+                let cov = outer.min(inner);
+                if cov > 0.002 {
+                    self.blend_px_cov(px, py, col, cov);
+                }
+            }
+        }
+    }
+
+    /// Signature Manifold glassmorphic card: soft drop shadow, vertical dark slate gradient,
+    /// top specular glass sheen, accent border, and subtle top highlight strip.
+    pub fn draw_glass_panel(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        radius: f32,
+        accent: [u8; 3],
+        bg_alpha: u8,
+    ) {
+        if w <= 4 || h <= 4 {
+            return;
+        }
+        // Soft layered shadow
+        self.fill_rounded_rect(x - 2, y + 4, w + 4, h + 3, radius + 2.0, [2, 4, 8, 52]);
+        self.fill_rounded_rect(x, y + 2, w, h + 1, radius + 1.0, [3, 6, 12, 74]);
+
+        // Translucent dark obsidian-slate gradient body
+        let top = [
+            ((14u16 * 5 + accent[0] as u16) / 6) as u8,
+            ((20u16 * 5 + accent[1] as u16) / 6) as u8,
+            ((30u16 * 5 + accent[2] as u16) / 6) as u8,
+            bg_alpha,
+        ];
+        let bot = [8, 12, 20, bg_alpha.saturating_add(14)];
+        self.fill_vgrad_rounded_rect(x, y, w, h, radius, top, bot);
+
+        // Subtle glass sheen across upper quarter
+        let sheen_h = (h / 4).clamp(6, 36);
+        self.fill_vgrad_rounded_rect(
+            x + 1,
+            y + 1,
+            w - 2,
+            sheen_h,
+            (radius - 1.0).max(0.0),
+            [255, 255, 255, 22],
+            [255, 255, 255, 0],
+        );
+
+        // Crisp accent-tinted glass border
+        self.stroke_rounded_rect(
+            x,
+            y,
+            w,
+            h,
+            radius,
+            1.25,
+            [
+                ((accent[0] as u16 * 2 + 120) / 3) as u8,
+                ((accent[1] as u16 * 2 + 135) / 3) as u8,
+                ((accent[2] as u16 * 2 + 155) / 3) as u8,
+                165,
+            ],
+        );
+
+        // Top specular rim accent line
+        let inset = (radius.ceil() as i32).max(2);
+        if w > inset * 2 + 4 {
+            self.fill_rect(
+                x + inset,
+                y + 1,
+                w - inset * 2,
+                1,
+                [accent[0], accent[1], accent[2], 145],
+            );
+        }
+    }
+
+    pub fn fill_circle_aa(&mut self, cx: f32, cy: f32, r: f32, col: [u8; 4]) {
+        if r <= 0.1 || col[3] == 0 {
+            return;
+        }
+        let x0 = ((cx - r - 1.5).floor() as i32).max(0);
+        let y0 = ((cy - r - 1.5).floor() as i32).max(0);
+        let x1 = ((cx + r + 1.5).ceil() as i32).min(self.width as i32);
+        let y1 = ((cy + r + 1.5).ceil() as i32).min(self.height as i32);
+        for py in y0..y1 {
+            let dy = py as f32 + 0.5 - cy;
+            for px in x0..x1 {
+                let dx = px as f32 + 0.5 - cx;
+                let dist = dx.hypot(dy) - r;
+                let cov = (0.5 - dist).clamp(0.0, 1.0);
+                if cov > 0.002 {
+                    self.blend_px_cov(px, py, col, cov);
+                }
+            }
+        }
+    }
+
+    pub fn stroke_circle_aa(&mut self, cx: f32, cy: f32, r: f32, thickness: f32, col: [u8; 4]) {
+        if r <= 0.1 || col[3] == 0 {
+            return;
+        }
+        let half_t = (thickness * 0.5).max(0.5);
+        let x0 = ((cx - r - half_t - 1.5).floor() as i32).max(0);
+        let y0 = ((cy - r - half_t - 1.5).floor() as i32).max(0);
+        let x1 = ((cx + r + half_t + 1.5).ceil() as i32).min(self.width as i32);
+        let y1 = ((cy + r + half_t + 1.5).ceil() as i32).min(self.height as i32);
+        for py in y0..y1 {
+            let dy = py as f32 + 0.5 - cy;
+            for px in x0..x1 {
+                let dx = px as f32 + 0.5 - cx;
+                let dist = (dx.hypot(dy) - r).abs() - half_t;
+                let cov = (0.5 - dist).clamp(0.0, 1.0);
+                if cov > 0.002 {
+                    self.blend_px_cov(px, py, col, cov);
+                }
+            }
+        }
+    }
+
+    pub fn draw_line_aa(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, col: [u8; 4]) {
+        if col[3] == 0 {
+            return;
+        }
+        let half_t = (thickness * 0.5).max(0.5);
+        let min_x = (x0.min(x1) - half_t - 1.5).floor().max(0.0) as i32;
+        let min_y = (y0.min(y1) - half_t - 1.5).floor().max(0.0) as i32;
+        let max_x = ((x0.max(x1) + half_t + 1.5).ceil() as i32).min(self.width as i32);
+        let max_y = ((y0.max(y1) + half_t + 1.5).ceil() as i32).min(self.height as i32);
+        let vx = x1 - x0;
+        let vy = y1 - y0;
+        let len2 = (vx * vx + vy * vy).max(1e-6);
+
+        for py in min_y..max_y {
+            let px_y = py as f32 + 0.5 - y0;
+            for px in min_x..max_x {
+                let px_x = px as f32 + 0.5 - x0;
+                let t = ((px_x * vx + px_y * vy) / len2).clamp(0.0, 1.0);
+                let dx = px_x - vx * t;
+                let dy = px_y - vy * t;
+                let dist = dx.hypot(dy) - half_t;
+                let cov = (0.5 - dist).clamp(0.0, 1.0);
+                if cov > 0.002 {
+                    self.blend_px_cov(px, py, col, cov);
+                }
+            }
+        }
+    }
+
+    /// Measure pixel width of a string rendered with [`draw_text_crisp`] at integer `scale`.
+    pub fn measure_text(text: &str, scale: i32) -> i32 {
+        let s = scale.max(1);
+        let chars = text.chars().count() as i32;
+        if chars == 0 {
+            0
+        } else {
+            chars * 6 * s - s
+        }
+    }
+
+    /// Line height in pixels for [`draw_text_crisp`] at integer `scale`.
+    pub fn line_height(scale: i32) -> i32 {
+        8 * scale.max(1)
+    }
+
+    /// Draw crisp mixed-case 5x8 bitmap typography with an optional soft drop shadow.
+    pub fn draw_text_crisp(
+        &mut self,
+        x: i32,
+        y: i32,
+        text: &str,
+        scale: i32,
+        col: [u8; 4],
+        shadow: bool,
+    ) {
+        let s = scale.max(1);
+        let shadow_col = [2, 4, 8, ((col[3] as u16 * 190) / 255) as u8];
+        let mut cx = x;
+        for ch in text.chars() {
+            let glyph = glyph_5x8(ch);
+            for (row, &bits) in glyph.iter().enumerate() {
+                if bits == 0 {
+                    continue;
+                }
+                for c in 0..5 {
+                    if (bits & (1 << (4 - c))) != 0 {
+                        let gx = cx + c * s;
+                        let gy = y + (row as i32) * s;
+                        if shadow {
+                            self.fill_rect(gx + (s / 2).max(1), gy + s.min(2), s, s, shadow_col);
+                        }
+                        self.fill_rect(gx, gy, s, s, col);
+                    }
+                }
+            }
+            cx += 6 * s;
+        }
+    }
+
+    /// Draw a centered text string around `cx`.
+    pub fn draw_text_centered(
+        &mut self,
+        cx: i32,
+        y: i32,
+        text: &str,
+        scale: i32,
+        col: [u8; 4],
+        shadow: bool,
+    ) {
+        let tw = Self::measure_text(text, scale);
+        self.draw_text_crisp(cx - tw / 2, y, text, scale, col, shadow);
+    }
+
+    /// Draw a rounded pill badge with text inside and return its total width in pixels.
+    pub fn draw_pill(
+        &mut self,
+        x: i32,
+        y: i32,
+        text: &str,
+        scale: i32,
+        bg: [u8; 4],
+        border: [u8; 4],
+        fg: [u8; 4],
+    ) -> i32 {
+        let s = scale.max(1);
+        let pad_x = 6 * s;
+        let pad_y = 3 * s;
+        let tw = Self::measure_text(text, s);
+        let pw = tw + pad_x * 2;
+        let ph = Self::line_height(s) + pad_y * 2;
+        let r = (ph as f32) * 0.48;
+        self.fill_rounded_rect(x, y, pw, ph, r, bg);
+        self.stroke_rounded_rect(x, y, pw, ph, r, 1.0, border);
+        self.draw_text_crisp(x + pad_x, y + pad_y, text, s, fg, true);
+        pw
+    }
+
+    /// Stylized procedural NPC portrait avatar badge (frame + glow + role silhouette + disposition ring).
+    pub fn draw_npc_portrait(
+        &mut self,
+        x: i32,
+        y: i32,
+        size: i32,
+        accent: [u8; 3],
+        disposition: [u8; 3],
+        role_label: &str,
+    ) {
+        let r = (size as f32) * 0.16;
+        // Portrait frame backdrop
+        self.fill_vgrad_rounded_rect(
+            x,
+            y,
+            size,
+            size,
+            r,
+            [
+                (accent[0] as u16 / 4 + 10) as u8,
+                (accent[1] as u16 / 4 + 14) as u8,
+                (accent[2] as u16 / 4 + 22) as u8,
+                240,
+            ],
+            [8, 12, 20, 248],
+        );
+
+        // Soft radial accent halo behind figure
+        let cx = x as f32 + size as f32 * 0.5;
+        let cy = y as f32 + size as f32 * 0.44;
+        self.fill_circle_aa(cx, cy, size as f32 * 0.36, [accent[0], accent[1], accent[2], 55]);
+        self.fill_circle_aa(cx, cy, size as f32 * 0.24, [accent[0], accent[1], accent[2], 78]);
+
+        let role_low = role_label.to_ascii_lowercase();
+        let body_dark = [22, 30, 44, 245];
+        let body_trim = [
+            ((accent[0] as u16 * 3 + 255) / 4) as u8,
+            ((accent[1] as u16 * 3 + 255) / 4) as u8,
+            ((accent[2] as u16 * 3 + 255) / 4) as u8,
+            235,
+        ];
+
+        if role_low.contains("companion") || role_low.contains("drone") {
+            // Articulated spherical companion drone silhouette + glowing optical eye
+            self.fill_circle_aa(cx, cy, size as f32 * 0.25, [34, 44, 62, 250]);
+            self.stroke_circle_aa(cx, cy, size as f32 * 0.25, 2.0, body_trim);
+            self.fill_circle_aa(cx, cy, size as f32 * 0.11, [accent[0], accent[1], accent[2], 250]);
+            self.fill_circle_aa(cx - size as f32 * 0.03, cy - size as f32 * 0.03, size as f32 * 0.04, [255, 255, 255, 230]);
+            // Side fins
+            let fw = (size as f32 * 0.09) as i32;
+            let fh = (size as f32 * 0.28) as i32;
+            self.fill_rounded_rect((cx - size as f32 * 0.36) as i32, (cy - fh as f32 * 0.5) as i32, fw, fh, 3.0, body_trim);
+            self.fill_rounded_rect((cx + size as f32 * 0.27) as i32, (cy - fh as f32 * 0.5) as i32, fw, fh, 3.0, body_trim);
+        } else {
+            // Humanoid torso/shoulders
+            let sh_w = (size as f32 * 0.68) as i32;
+            let sh_h = (size as f32 * 0.36) as i32;
+            let sh_x = x + (size - sh_w) / 2;
+            let sh_y = y + size - sh_h - 3;
+            self.fill_rounded_rect(sh_x, sh_y, sh_w, sh_h, (sh_h as f32) * 0.45, body_dark);
+            self.stroke_rounded_rect(sh_x, sh_y, sh_w, sh_h, (sh_h as f32) * 0.45, 1.5, [accent[0], accent[1], accent[2], 180]);
+
+            // Neck & collar trim
+            let col_w = (size as f32 * 0.26) as i32;
+            self.fill_rounded_rect(
+                x + (size - col_w) / 2,
+                sh_y + 2,
+                col_w,
+                (size as f32 * 0.14) as i32,
+                3.0,
+                body_trim,
+            );
+
+            // Head / helmet
+            let head_r = size as f32 * 0.19;
+            let head_y = y as f32 + size as f32 * 0.36;
+            if role_low.contains("scholar") || role_low.contains("merchant") {
+                // Hood halo behind head
+                self.fill_circle_aa(cx, head_y, head_r * 1.24, [28, 36, 52, 245]);
+                self.stroke_circle_aa(cx, head_y, head_r * 1.24, 1.5, body_trim);
+            }
+            self.fill_circle_aa(cx, head_y, head_r, [38, 48, 66, 252]);
+            self.stroke_circle_aa(cx, head_y, head_r, 1.5, [accent[0], accent[1], accent[2], 200]);
+
+            // Glowing visor / eyes bar
+            let vw = (head_r * 1.35) as i32;
+            let vh = (head_r * 0.36).max(3.0) as i32;
+            self.fill_rounded_rect(
+                (cx - vw as f32 * 0.5) as i32,
+                (head_y - vh as f32 * 0.4) as i32,
+                vw,
+                vh,
+                2.0,
+                body_trim,
+            );
+        }
+
+        // Outer crisp frame & live disposition indicator dot
+        self.stroke_rounded_rect(x, y, size, size, r, 1.6, [accent[0], accent[1], accent[2], 220]);
+        let dot_r = (size as f32 * 0.085).max(4.0);
+        let dx = x as f32 + size as f32 - dot_r - 4.0;
+        let dy = y as f32 + dot_r + 4.0;
+        self.fill_circle_aa(dx, dy, dot_r + 1.5, [8, 12, 18, 240]);
+        self.fill_circle_aa(dx, dy, dot_r, [disposition[0], disposition[1], disposition[2], 255]);
+    }
+}
+
+#[inline]
+pub fn lerp_rgba(a: [u8; 4], b: [u8; 4], t: f32) -> [u8; 4] {
+    let t = t.clamp(0.0, 1.0);
+    [
+        (a[0] as f32 + (b[0] as f32 - a[0] as f32) * t).round() as u8,
+        (a[1] as f32 + (b[1] as f32 - a[1] as f32) * t).round() as u8,
+        (a[2] as f32 + (b[2] as f32 - a[2] as f32) * t).round() as u8,
+        (a[3] as f32 + (b[3] as f32 - a[3] as f32) * t).round() as u8,
+    ]
+}
+
+/// Word-wrap `text` to fit within `max_px` at integer `scale`.
+pub fn wrap_text_px(text: &str, max_px: i32, scale: i32) -> Vec<String> {
+    let s = scale.max(1);
+    let max_chars = ((max_px + s) / (6 * s)).max(12) as usize;
+    let mut lines = Vec::new();
+    for raw_line in text.split('\n') {
+        let mut cur = String::new();
+        for word in raw_line.split_whitespace() {
+            if !cur.is_empty() && cur.chars().count() + 1 + word.chars().count() > max_chars {
+                lines.push(std::mem::take(&mut cur));
+            }
+            if !cur.is_empty() {
+                cur.push(' ');
+            }
+            cur.push_str(word);
+        }
+        if !cur.is_empty() || raw_line.is_empty() {
+            lines.push(cur);
+        }
+    }
+    lines
+}
+
+/// Truncate `text` with `...` if it exceeds `max_px` at integer `scale`.
+pub fn truncate_text_px(text: &str, max_px: i32, scale: i32) -> String {
+    let s = scale.max(1);
+    let max_chars = ((max_px + s) / (6 * s)).max(4) as usize;
+    let count = text.chars().count();
+    if count <= max_chars {
+        text.to_string()
+    } else {
+        let mut out: String = text.chars().take(max_chars.saturating_sub(3)).collect();
+        out.push_str("...");
+        out
+    }
+}
+
+/// Crisp 5x8 mixed-case ASCII bitmap font (each byte stores 5 pixels in bits 4..0).
+fn glyph_5x8(ch: char) -> [u8; 8] {
+    match ch {
+        // Digits
+        '0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110, 0],
+        '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110, 0],
+        '2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111, 0],
+        '3' => [0b01110, 0b10001, 0b00001, 0b00110, 0b00001, 0b10001, 0b01110, 0],
+        '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010, 0],
+        '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110, 0],
+        '6' => [0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110, 0],
+        '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0],
+        '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110, 0],
+        '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100, 0],
+        // Uppercase A-Z
+        'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001, 0],
+        'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110, 0],
+        'C' => [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110, 0],
+        'D' => [0b11100, 0b10010, 0b10001, 0b10001, 0b10001, 0b10010, 0b11100, 0],
+        'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111, 0],
+        'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000, 0],
+        'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110, 0],
+        'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001, 0],
+        'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110, 0],
+        'J' => [0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100, 0],
+        'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001, 0],
+        'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111, 0],
+        'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001, 0],
+        'N' => [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001, 0],
+        'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110, 0],
+        'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000, 0],
+        'Q' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101, 0],
+        'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001, 0],
+        'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110, 0],
+        'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0],
+        'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110, 0],
+        'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100, 0],
+        'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001, 0],
+        'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001, 0],
+        'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100, 0],
+        'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111, 0],
+        // Lowercase a-z (crisp x-height with true descenders in row 7!)
+        'a' => [0, 0, 0b01110, 0b00001, 0b01111, 0b10001, 0b01111, 0],
+        'b' => [0b10000, 0b10000, 0b11110, 0b10001, 0b10001, 0b10001, 0b11110, 0],
+        'c' => [0, 0, 0b01110, 0b10001, 0b10000, 0b10001, 0b01110, 0],
+        'd' => [0b00001, 0b00001, 0b01111, 0b10001, 0b10001, 0b10001, 0b01111, 0],
+        'e' => [0, 0, 0b01110, 0b10001, 0b11111, 0b10000, 0b01110, 0],
+        'f' => [0b00110, 0b01001, 0b01000, 0b11100, 0b01000, 0b01000, 0b01000, 0],
+        'g' => [0, 0, 0b01111, 0b10001, 0b10001, 0b01111, 0b00001, 0b01110],
+        'h' => [0b10000, 0b10000, 0b10110, 0b11001, 0b10001, 0b10001, 0b10001, 0],
+        'i' => [0b00100, 0, 0b01100, 0b00100, 0b00100, 0b00100, 0b01110, 0],
+        'j' => [0b00010, 0, 0b00110, 0b00010, 0b00010, 0b10010, 0b01100, 0],
+        'k' => [0b10000, 0b10000, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0],
+        'l' => [0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110, 0],
+        'm' => [0, 0, 0b11010, 0b10101, 0b10101, 0b10001, 0b10001, 0],
+        'n' => [0, 0, 0b10110, 0b11001, 0b10001, 0b10001, 0b10001, 0],
+        'o' => [0, 0, 0b01110, 0b10001, 0b10001, 0b10001, 0b01110, 0],
+        'p' => [0, 0, 0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000],
+        'q' => [0, 0, 0b01111, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001],
+        'r' => [0, 0, 0b10110, 0b11001, 0b10000, 0b10000, 0b10000, 0],
+        's' => [0, 0, 0b01111, 0b10000, 0b01110, 0b00001, 0b11110, 0],
+        't' => [0b01000, 0b01000, 0b11110, 0b01000, 0b01000, 0b01001, 0b00110, 0],
+        'u' => [0, 0, 0b10001, 0b10001, 0b10001, 0b10011, 0b01101, 0],
+        'v' => [0, 0, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100, 0],
+        'w' => [0, 0, 0b10001, 0b10001, 0b10101, 0b10101, 0b01010, 0],
+        'x' => [0, 0, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0],
+        'y' => [0, 0, 0b10001, 0b10001, 0b10001, 0b01111, 0b00001, 0b01110],
+        'z' => [0, 0, 0b11111, 0b00010, 0b00100, 0b01000, 0b11111, 0],
+        // Punctuation & symbols
+        '.' => [0, 0, 0, 0, 0, 0b01100, 0b01100, 0],
+        ',' => [0, 0, 0, 0, 0, 0b00100, 0b00100, 0b01000],
+        ':' => [0, 0, 0b00100, 0, 0, 0b00100, 0, 0],
+        ';' => [0, 0, 0b00100, 0, 0, 0b00100, 0b00100, 0b01000],
+        '!' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0, 0b00100, 0],
+        '?' => [0b01110, 0b10001, 0b00010, 0b00100, 0b00100, 0, 0b00100, 0],
+        '-' | '—' | '–' => [0, 0, 0, 0b11111, 0, 0, 0, 0],
+        '+' => [0, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0, 0],
+        '=' => [0, 0, 0b11111, 0, 0b11111, 0, 0, 0],
+        '/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000, 0],
+        '\\' => [0b10000, 0b01000, 0b01000, 0b00100, 0b00010, 0b00010, 0b00001, 0],
+        '*' => [0, 0b00100, 0b10101, 0b01110, 0b10101, 0b00100, 0, 0],
+        '%' => [0b11001, 0b11010, 0b00010, 0b00100, 0b01000, 0b01011, 0b10011, 0],
+        '(' => [0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010, 0],
+        ')' => [0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000, 0],
+        '[' => [0b01110, 0b01000, 0b01000, 0b01000, 0b01000, 0b01000, 0b01110, 0],
+        ']' => [0b01110, 0b00010, 0b00010, 0b00010, 0b00010, 0b00010, 0b01110, 0],
+        '<' => [0b00010, 0b00100, 0b01000, 0b10000, 0b01000, 0b00100, 0b00010, 0],
+        '>' => [0b01000, 0b00100, 0b00010, 0b00001, 0b00010, 0b00100, 0b01000, 0],
+        '_' => [0, 0, 0, 0, 0, 0, 0b11111, 0],
+        '|' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0],
+        '#' => [0b01010, 0b11111, 0b01010, 0b01010, 0b11111, 0b01010, 0, 0],
+        '@' => [0b01110, 0b10001, 0b10111, 0b10101, 0b10111, 0b10000, 0b01110, 0],
+        '&' => [0b01100, 0b10010, 0b10100, 0b01000, 0b10101, 0b10010, 0b01101, 0],
+        '\'' | '’' => [0b00100, 0b00100, 0b01000, 0, 0, 0, 0, 0],
+        '"' | '“' | '”' => [0b01010, 0b01010, 0, 0, 0, 0, 0, 0],
+        '·' | '•' => [0, 0, 0, 0b00100, 0b00100, 0, 0, 0],
+        'Ö' | 'ö' => [0b01010, 0, 0b01110, 0b10001, 0b10001, 0b10001, 0b01110, 0],
+        _ => [0; 8],
+    }
+}

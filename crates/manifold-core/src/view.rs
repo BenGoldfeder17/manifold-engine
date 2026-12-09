@@ -86,7 +86,11 @@ pub mod sprite_kind {
     pub const VFX_FIREBALL: u8 = 7;
     pub const VFX_SMOKE: u8 = 8;
     pub const VFX_PORTAL_RING: u8 = 9;
-    pub const COUNT: u8 = 10;
+    pub const NPC_FRIENDLY_BADGE: u8 = 10;
+    pub const NPC_QUEST_STAR: u8 = 11;
+    pub const VFX_HEAL_RING: u8 = 12;
+    pub const VFX_ELECTRIC_ARC: u8 = 13;
+    pub const COUNT: u8 = 14;
 }
 
 pub const MAX_SPRITES: usize = 96;

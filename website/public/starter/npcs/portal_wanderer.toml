@@ -1,0 +1,22 @@
+id = "portal_wanderer"
+display_name = "Kira the Cartographer"
+title = "Non-Euclidean Wayfinder"
+faction = "Wayfinders"
+role = "companion"
+disposition = "friendly"
+default_behavior = "wander"
+mesh_asset = "npc_wanderer"
+health = 125.0
+move_speed = 1.55
+voice_sfx = "npc_voice_synth_scholar"
+portrait_color = [
+    74,
+    236,
+    198,
+]
+greeting = "Five right turns bring you home if you know which pillar to circle."
+
+[[sample_dialogue]]
+id = "root"
+text = "Want me to follow along and map the portal seams with you?"
+choices = []

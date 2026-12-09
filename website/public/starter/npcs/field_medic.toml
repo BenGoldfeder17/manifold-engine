@@ -1,0 +1,32 @@
+id = "field_medic"
+display_name = "Dr. Maya Lin"
+title = "Trauma Corps Specialist"
+faction = "Medical Division"
+role = "merchant"
+disposition = "friendly"
+default_behavior = "idle"
+mesh_asset = "npc_medic"
+health = 100.0
+move_speed = 1.15
+voice_sfx = "npc_voice_synth_friendly"
+portrait_color = [
+    62,
+    224,
+    152,
+]
+greeting = "Vitals check? Step closer for a bio-scan."
+
+[[sample_dialogue]]
+id = "root"
+text = "Portal chirality flips can disorient inner-ear balance. Let me top off your vitals."
+
+[[sample_dialogue.choices]]
+label = "Restore full health"
+
+[[sample_dialogue.choices.actions]]
+type = "heal_player"
+amount = 100.0
+
+[[sample_dialogue.choices.actions]]
+type = "play_sfx"
+slug = "heal_chime"

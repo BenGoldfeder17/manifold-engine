@@ -1,0 +1,25 @@
+id = 36
+slug = "stucco_cream"
+category = "architectural"
+display_name = "Mediterranean Sun-Baked Cream Stucco"
+base_color = [
+    0.88,
+    0.82,
+    0.72,
+]
+secondary_color = [
+    0.76,
+    0.69,
+    0.58,
+]
+roughness = 0.86
+metallic = 0.0
+normal_strength = 1.3
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/stucco_cream_albedo.png"
+normal_map = "textures/stucco_cream_normal.png"
+orm_map = "textures/stucco_cream_orm.png"

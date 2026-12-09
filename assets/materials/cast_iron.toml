@@ -1,0 +1,25 @@
+id = 50
+slug = "cast_iron"
+category = "metals"
+display_name = "Pitted Forged Victorian Cast Iron"
+base_color = [
+    0.19,
+    0.2,
+    0.22,
+]
+secondary_color = [
+    0.11,
+    0.12,
+    0.14,
+]
+roughness = 0.64
+metallic = 0.82
+normal_strength = 2.1
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/cast_iron_albedo.png"
+normal_map = "textures/cast_iron_normal.png"
+orm_map = "textures/cast_iron_orm.png"

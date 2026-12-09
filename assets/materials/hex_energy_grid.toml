@@ -1,0 +1,25 @@
+id = 52
+slug = "hex_energy_grid"
+category = "scifi"
+display_name = "Emissive Hexagonal Energy Shield Grid"
+base_color = [
+    0.1,
+    0.18,
+    0.28,
+]
+secondary_color = [
+    0.16,
+    0.86,
+    1.0,
+]
+roughness = 0.2
+metallic = 0.45
+normal_strength = 1.5
+emissive = [
+    0.22,
+    1.6,
+    2.2,
+]
+albedo_map = "textures/hex_energy_grid_albedo.png"
+normal_map = "textures/hex_energy_grid_normal.png"
+orm_map = "textures/hex_energy_grid_orm.png"

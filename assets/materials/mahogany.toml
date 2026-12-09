@@ -1,0 +1,25 @@
+id = 41
+slug = "mahogany"
+category = "wood"
+display_name = "Polished Deep-Burgundy Victorian Mahogany"
+base_color = [
+    0.34,
+    0.11,
+    0.09,
+]
+secondary_color = [
+    0.18,
+    0.05,
+    0.04,
+]
+roughness = 0.24
+metallic = 0.02
+normal_strength = 1.2
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/mahogany_albedo.png"
+normal_map = "textures/mahogany_normal.png"
+orm_map = "textures/mahogany_orm.png"

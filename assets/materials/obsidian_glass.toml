@@ -1,0 +1,25 @@
+id = 63
+slug = "obsidian_glass"
+category = "nature"
+display_name = "Razor-Glossy Volcanic Black Obsidian"
+base_color = [
+    0.07,
+    0.07,
+    0.1,
+]
+secondary_color = [
+    0.24,
+    0.18,
+    0.32,
+]
+roughness = 0.08
+metallic = 0.25
+normal_strength = 1.2
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/obsidian_glass_albedo.png"
+normal_map = "textures/obsidian_glass_normal.png"
+orm_map = "textures/obsidian_glass_orm.png"

@@ -7,6 +7,5 @@ license.workspace = true
 
 [dependencies]
 manifold-core = { workspace = true }
-manifold-assets = { workspace = true }
 manifold-audio = { workspace = true }
 serde = { workspace = true }

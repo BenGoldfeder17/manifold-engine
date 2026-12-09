@@ -823,9 +823,9 @@ pub fn builtin_mannequin_pawn() -> MeshAsset {
     )
 }
 
-/// Complete catalog of all 40 built-in Starter Content 3D `.glb` models.
+/// Complete catalog of all 100 built-in Starter Content 3D `.glb` models (40 base + 60 extended including 12 NPCs).
 pub fn builtin_mesh_catalog() -> Vec<MeshAsset> {
-    vec![
+    let mut list = vec![
         // Sci-Fi & Robotics (8)
         builtin_survey_drone(),
         builtin_defense_turret(),
@@ -872,5 +872,7 @@ pub fn builtin_mesh_catalog() -> Vec<MeshAsset> {
         builtin_sentinel_construct(),
         builtin_security_bot(),
         builtin_mannequin_pawn(),
-    ]
+    ];
+    list.extend(crate::mesh_catalog_ext::extended_mesh_catalog());
+    list
 }

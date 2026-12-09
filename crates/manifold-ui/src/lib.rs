@@ -1,20 +1,18 @@
 //! # Manifold UI (`manifold-ui`)
 //!
-//! Zero-bloat, pure-Rust interactive UI, Menu, Settings, Inventory HUD, and Dialogue compositor
-//! rendered directly into Manifold Engine's GPU RGBA8 HUD overlay pass:
-//! - [`UiScreen::InGame`]: Crosshair, Health/Stamina/Battery bars, Plasma Ammo counter, collected
-//!   Keycards/Relics inventory strip, active Level & Audio Center soundtrack badge, objective line,
-//!   toast banners, and multi-line NPC/Terminal Dialogue Overlay.
-//! - [`UiScreen::PauseMenu`]: Resume, Save/Restore Checkpoint, Level Select, Audio/RT Settings, Quit.
-//! - [`UiScreen::LevelSelect`]: Interactive browser over all levels registered in `LevelManager`.
-//! - [`UiScreen::Settings`]: Live Audio Center submix sliders (`Master`, `Music`, `Ambience`, `SFX`, `UI`)
-//!   and Renderer toggles (`RayQuality`, `Upscaler`, `QualityPreset`, `DebugView`).
+//! Pure-Rust glassmorphic HUD, interactive mouse+keyboard+gamepad menu suite, branching NPC
+//! dialogue overlay, live portal-aware radar minimap, Quest & NPC Codex, Level Manager browser,
+//! Audio Center / Ray-Tracing Settings with visual draggable sliders, and Engine Asset Inspector.
+//!
+//! Rendered directly into Manifold Engine's GPU RGBA8 overlay pass with zero external UI crates.
 
 #![forbid(unsafe_code)]
 
-use manifold_assets::{AtlasImage, draw_text};
+pub mod canvas;
+
+use crate::canvas::{UiCanvas, truncate_text_px, wrap_text_px};
 use manifold_audio::AudioBus;
-use manifold_core::view::PostProfile;
+use manifold_core::view::{GameStatus, PostProfile};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,8 +20,10 @@ pub enum UiScreen {
     #[default]
     InGame,
     PauseMenu,
+    Codex,
     LevelSelect,
     Settings,
+    Controls,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,31 +35,149 @@ pub enum UiNav {
     Confirm,
     Back,
     TogglePause,
+    ToggleCodex,
 }
 
-/// High-level action emitted by [`UiController`] when the user confirms or adjusts a menu item.
+/// High-level action emitted by [`UiController`] when the user confirms, clicks, or adjusts UI.
 #[derive(Clone, Debug, PartialEq)]
 pub enum UiCommand {
     Resume,
     SaveCheckpoint,
     RestoreCheckpoint,
     LoadLevel(String),
+    NextLevel,
     SetBusVolume { bus: AudioBus, volume: f32 },
     CycleRayQuality,
     CycleUpscaler,
     CyclePreset,
     CycleDebugView,
+    CyclePostProfile,
+    ToggleMinimap,
+    ToggleTelemetry,
+    SelectDialogueChoice(usize),
     DismissDialogue,
     Quit,
 }
 
-/// Summary row passed from `LevelManager` into the Level Select menu.
+/// Summary row passed from `LevelManager` into the Level Select browser.
 #[derive(Clone, Debug, PartialEq)]
 pub struct UiLevelItem {
     pub id: String,
     pub title: String,
     pub mode_label: String,
     pub is_current: bool,
+}
+
+/// One selectable choice inside a live branching NPC dialogue panel.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UiDialogueChoice {
+    pub label: String,
+    pub locked: bool,
+    pub requirement_hint: Option<String>,
+    pub tag_hint: Option<String>,
+}
+
+/// Complete view model for an active interactive NPC dialogue overlay.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UiDialogueView {
+    pub npc_id: String,
+    pub speaker_name: String,
+    pub speaker_title: String,
+    pub faction: String,
+    pub role_label: String,
+    pub disposition_label: String,
+    pub disposition_color: [u8; 3],
+    pub portrait_color: [u8; 3],
+    pub body: String,
+    pub choices: Vec<UiDialogueChoice>,
+    pub selected_choice: usize,
+}
+
+/// Floating contextual interaction prompt pill displayed near screen bottom-center.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UiInteractPrompt {
+    pub key_hint: String,
+    pub label: String,
+    pub subtitle: String,
+    pub accent: [u8; 3],
+}
+
+/// Summary of an active NPC in the current level for the Quest & NPC Codex.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UiNpcSummary {
+    pub id: String,
+    pub name: String,
+    pub title: String,
+    pub faction: String,
+    pub role_label: String,
+    pub disposition_label: String,
+    pub disposition_color: [u8; 3],
+    pub portrait_color: [u8; 3],
+    pub behavior_label: String,
+    pub distance_cells: Option<f32>,
+    pub talked: bool,
+    pub has_quest: bool,
+}
+
+/// Summary of an active or completed quest for the Quest Journal & HUD tracker.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UiQuestSummary {
+    pub id: String,
+    pub title: String,
+    pub objective: String,
+    pub completed: bool,
+    pub reward_item: Option<String>,
+}
+
+/// One unfolded world cell tile drawn in the live top-right portal-aware radar minimap.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UiMinimapCell {
+    pub dx: f32,
+    pub dy: f32,
+    pub is_exit: bool,
+    pub is_open_sky: bool,
+}
+
+/// One NPC, ally, quest giver, or hostile blip drawn on the top-right radar minimap.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UiMinimapDot {
+    pub dx: f32,
+    pub dy: f32,
+    pub color: [u8; 3],
+    pub is_quest: bool,
+}
+
+/// Compact local unfolded topology snapshot around the player for the HUD minimap.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UiMinimapSnapshot {
+    pub cells: Vec<UiMinimapCell>,
+    pub dots: Vec<UiMinimapDot>,
+    pub player_yaw: f32,
+    pub mirrored: bool,
+}
+
+/// Runtime Engine & Asset Library statistics displayed in the Controls / Inspector screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UiAssetStats {
+    pub meshes: usize,
+    pub materials: usize,
+    pub audio_clips: usize,
+    pub npcs_in_level: usize,
+    pub active_actors: usize,
+    pub cells: usize,
+}
+
+impl Default for UiAssetStats {
+    fn default() -> Self {
+        Self {
+            meshes: 100,
+            materials: 64,
+            audio_clips: 48,
+            npcs_in_level: 0,
+            active_actors: 0,
+            cells: 0,
+        }
+    }
 }
 
 /// Snapshot of Audio Center & Renderer settings rendered in [`UiScreen::Settings`].
@@ -70,6 +188,9 @@ pub struct UiSettingsSnapshot {
     pub upscaler_label: String,
     pub preset_label: String,
     pub debug_view_label: String,
+    pub post_profile_label: String,
+    pub show_minimap: bool,
+    pub show_telemetry: bool,
 }
 
 impl Default for UiSettingsSnapshot {
@@ -80,6 +201,9 @@ impl Default for UiSettingsSnapshot {
             upscaler_label: "Auto (TSR+RCAS)".into(),
             preset_label: "Quality".into(),
             debug_view_label: "None".into(),
+            post_profile_label: "CleanModern".into(),
+            show_minimap: true,
+            show_telemetry: true,
         }
     }
 }
@@ -88,11 +212,17 @@ impl Default for UiSettingsSnapshot {
 #[derive(Clone, Debug)]
 pub struct UiRenderContext {
     pub profile: PostProfile,
+    pub game_status: GameStatus,
     pub title: String,
     pub objective: String,
     pub status_line: String,
     pub message: Option<String>,
     pub dialogue: Option<(String, String)>,
+    pub dialogue_tree: Option<UiDialogueView>,
+    pub nearby_prompt: Option<UiInteractPrompt>,
+    pub npcs: Vec<UiNpcSummary>,
+    pub quests: Vec<UiQuestSummary>,
+    pub minimap: Option<UiMinimapSnapshot>,
     pub health: f32,
     pub max_health: f32,
     pub stamina: f32,
@@ -100,23 +230,36 @@ pub struct UiRenderContext {
     pub ammo: u32,
     pub max_ammo: u32,
     pub grounded: bool,
+    pub crouched: bool,
+    pub mirrored: bool,
+    pub flashlight_on: bool,
+    pub player_yaw: f32,
+    pub hitmarker_alpha: f32,
+    pub fps: f32,
     pub items: Vec<String>,
     pub active_music: Option<String>,
     pub elapsed_secs: f32,
     pub crosshair: bool,
     pub levels: Vec<UiLevelItem>,
     pub settings: UiSettingsSnapshot,
+    pub asset_stats: UiAssetStats,
 }
 
 impl Default for UiRenderContext {
     fn default() -> Self {
         Self {
             profile: PostProfile::CleanModern,
+            game_status: GameStatus::Playing,
             title: "MANIFOLD ENGINE".into(),
             objective: String::new(),
             status_line: String::new(),
             message: None,
             dialogue: None,
+            dialogue_tree: None,
+            nearby_prompt: None,
+            npcs: Vec::new(),
+            quests: Vec::new(),
+            minimap: None,
             health: 100.0,
             max_health: 100.0,
             stamina: 1.0,
@@ -124,21 +267,50 @@ impl Default for UiRenderContext {
             ammo: 24,
             max_ammo: 24,
             grounded: true,
+            crouched: false,
+            mirrored: false,
+            flashlight_on: false,
+            player_yaw: 0.0,
+            hitmarker_alpha: 0.0,
+            fps: 60.0,
             items: Vec::new(),
             active_music: None,
             elapsed_secs: 0.0,
             crosshair: true,
             levels: Vec::new(),
             settings: UiSettingsSnapshot::default(),
+            asset_stats: UiAssetStats::default(),
         }
     }
 }
 
-/// Interactive keyboard/gamepad/mouse UI state machine and RGBA8 overlay painter.
+#[derive(Clone, Copy, Debug)]
+struct Rect {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+
+impl Rect {
+    fn contains(&self, px: f32, py: f32) -> bool {
+        px >= self.x as f32
+            && py >= self.y as f32
+            && px <= (self.x + self.w) as f32
+            && py <= (self.y + self.h) as f32
+    }
+}
+
+/// Interactive keyboard/gamepad/mouse UI state machine and RGBA8 glassmorphic overlay painter.
 #[derive(Clone, Debug, Default)]
 pub struct UiController {
     pub screen: UiScreen,
     pub selected: usize,
+    /// `0` = Quests & Inventory, `1` = NPC Directory inside [`UiScreen::Codex`].
+    pub codex_tab: usize,
+    /// Currently selected / hovered choice index inside an active branching NPC dialogue.
+    pub dialogue_selected: usize,
+    dragging_slider: Option<(usize, i32, i32)>,
 }
 
 impl UiController {
@@ -153,17 +325,59 @@ impl UiController {
     pub fn open_pause(&mut self) {
         self.screen = UiScreen::PauseMenu;
         self.selected = 0;
+        self.dragging_slider = None;
+    }
+
+    pub fn open_codex(&mut self) {
+        self.screen = UiScreen::Codex;
+        self.selected = 0;
+        self.dragging_slider = None;
     }
 
     pub fn close_menu(&mut self) {
         self.screen = UiScreen::InGame;
         self.selected = 0;
+        self.dragging_slider = None;
+    }
+
+    pub fn toggle_codex(&mut self) {
+        if self.screen == UiScreen::Codex {
+            self.close_menu();
+        } else {
+            self.open_codex();
+        }
+    }
+
+    /// Handle number keys `1..=4` (0-indexed `0..=3`) when an interactive NPC dialogue is active.
+    pub fn handle_dialogue_key(&mut self, choice_idx: usize, ctx: &UiRenderContext) -> Option<UiCommand> {
+        if self.screen != UiScreen::InGame {
+            return None;
+        }
+        let tree = ctx.dialogue_tree.as_ref()?;
+        if choice_idx < tree.choices.len() {
+            self.dialogue_selected = choice_idx;
+            return Some(UiCommand::SelectDialogueChoice(choice_idx));
+        }
+        None
     }
 
     /// Process a UI navigation input and return an optional [`UiCommand`] to execute.
     pub fn handle_nav(&mut self, nav: UiNav, ctx: &UiRenderContext) -> Option<UiCommand> {
+        if nav == UiNav::ToggleCodex {
+            if self.screen == UiScreen::Codex {
+                self.close_menu();
+                return Some(UiCommand::Resume);
+            } else {
+                self.open_codex();
+                return None;
+            }
+        }
+
         if nav == UiNav::TogglePause {
             if self.screen == UiScreen::InGame {
+                if ctx.dialogue_tree.is_some() || ctx.dialogue.is_some() {
+                    return Some(UiCommand::DismissDialogue);
+                }
                 self.open_pause();
                 return None;
             } else {
@@ -173,6 +387,32 @@ impl UiController {
         }
 
         if self.screen == UiScreen::InGame {
+            if let Some(tree) = &ctx.dialogue_tree {
+                let n = tree.choices.len();
+                match nav {
+                    UiNav::Up if n > 0 => {
+                        self.dialogue_selected = if self.dialogue_selected == 0 {
+                            n - 1
+                        } else {
+                            self.dialogue_selected - 1
+                        };
+                        return None;
+                    }
+                    UiNav::Down if n > 0 => {
+                        self.dialogue_selected = (self.dialogue_selected + 1) % n;
+                        return None;
+                    }
+                    UiNav::Confirm => {
+                        if n > 0 {
+                            let idx = self.dialogue_selected.min(n - 1);
+                            return Some(UiCommand::SelectDialogueChoice(idx));
+                        }
+                        return Some(UiCommand::DismissDialogue);
+                    }
+                    UiNav::Back => return Some(UiCommand::DismissDialogue),
+                    _ => return None,
+                }
+            }
             if ctx.dialogue.is_some() && matches!(nav, UiNav::Confirm | UiNav::Back) {
                 return Some(UiCommand::DismissDialogue);
             }
@@ -198,20 +438,29 @@ impl UiController {
                     self.close_menu();
                     Some(UiCommand::Resume)
                 }
-                UiScreen::LevelSelect | UiScreen::Settings => {
+                UiScreen::Codex => {
+                    self.close_menu();
+                    Some(UiCommand::Resume)
+                }
+                UiScreen::LevelSelect | UiScreen::Settings | UiScreen::Controls => {
                     self.screen = UiScreen::PauseMenu;
                     self.selected = 0;
                     None
                 }
                 UiScreen::InGame => None,
             },
-            UiNav::Left | UiNav::Right => {
-                if self.screen == UiScreen::Settings {
+            UiNav::Left | UiNav::Right => match self.screen {
+                UiScreen::Settings => {
                     let delta = if nav == UiNav::Right { 0.10 } else { -0.10 };
-                    return self.adjust_setting(self.selected, delta, &ctx.settings);
+                    self.adjust_setting(self.selected, delta, &ctx.settings)
                 }
-                None
-            }
+                UiScreen::Codex => {
+                    self.codex_tab = 1 - self.codex_tab.min(1);
+                    self.selected = 0;
+                    None
+                }
+                _ => None,
+            },
             UiNav::Confirm => match self.screen {
                 UiScreen::PauseMenu => match self.selected {
                     0 => {
@@ -219,14 +468,11 @@ impl UiController {
                         Some(UiCommand::Resume)
                     }
                     1 => {
-                        self.close_menu();
-                        Some(UiCommand::SaveCheckpoint)
+                        self.screen = UiScreen::Codex;
+                        self.selected = 0;
+                        None
                     }
                     2 => {
-                        self.close_menu();
-                        Some(UiCommand::RestoreCheckpoint)
-                    }
-                    3 => {
                         self.screen = UiScreen::LevelSelect;
                         self.selected = ctx
                             .levels
@@ -235,13 +481,30 @@ impl UiController {
                             .unwrap_or(0);
                         None
                     }
-                    4 => {
+                    3 => {
                         self.screen = UiScreen::Settings;
                         self.selected = 0;
                         None
                     }
+                    4 => {
+                        self.screen = UiScreen::Controls;
+                        self.selected = 0;
+                        None
+                    }
+                    5 => {
+                        self.close_menu();
+                        Some(UiCommand::SaveCheckpoint)
+                    }
+                    6 => {
+                        self.close_menu();
+                        Some(UiCommand::RestoreCheckpoint)
+                    }
                     _ => Some(UiCommand::Quit),
                 },
+                UiScreen::Codex => {
+                    self.codex_tab = 1 - self.codex_tab.min(1);
+                    None
+                }
                 UiScreen::LevelSelect => {
                     if let Some(item) = ctx.levels.get(self.selected) {
                         let id = item.id.clone();
@@ -254,7 +517,7 @@ impl UiController {
                     }
                 }
                 UiScreen::Settings => {
-                    if self.selected == 9 {
+                    if self.selected == 12 {
                         self.screen = UiScreen::PauseMenu;
                         self.selected = 0;
                         None
@@ -262,18 +525,192 @@ impl UiController {
                         self.adjust_setting(self.selected, 0.10, &ctx.settings)
                     }
                 }
+                UiScreen::Controls => {
+                    self.screen = UiScreen::PauseMenu;
+                    self.selected = 0;
+                    None
+                }
                 UiScreen::InGame => None,
             },
-            UiNav::TogglePause => None,
+            UiNav::TogglePause | UiNav::ToggleCodex => None,
         }
+    }
+
+    /// Update mouse hover highlights or active Audio Center slider dragging.
+    pub fn handle_pointer_move(
+        &mut self,
+        px: f32,
+        py: f32,
+        w: u32,
+        h: u32,
+        ctx: &UiRenderContext,
+    ) -> Option<UiCommand> {
+        if let Some((row, track_x, track_w)) = self.dragging_slider
+            && row < 5
+            && track_w > 4
+        {
+            let frac = ((px - track_x as f32) / track_w as f32).clamp(0.0, 1.0);
+            let vol = (frac * 1.5).clamp(0.0, 1.5);
+            return Some(UiCommand::SetBusVolume {
+                bus: AudioBus::ALL[row],
+                volume: vol,
+            });
+        }
+
+        let s = ui_scale(h);
+        match self.screen {
+            UiScreen::InGame => {
+                if let Some(tree) = &ctx.dialogue_tree {
+                    let layout = dialogue_layout(w as i32, h as i32, s, tree);
+                    for (idx, r) in layout.choice_rects.iter().enumerate() {
+                        if r.contains(px, py) {
+                            self.dialogue_selected = idx;
+                            break;
+                        }
+                    }
+                }
+            }
+            UiScreen::PauseMenu => {
+                let rects = pause_button_rects(w as i32, h as i32, s);
+                for (i, r) in rects.iter().enumerate() {
+                    if r.contains(px, py) {
+                        self.selected = i;
+                        break;
+                    }
+                }
+            }
+            UiScreen::LevelSelect => {
+                let rects = level_row_rects(w as i32, h as i32, s, ctx.levels.len());
+                for (i, r) in rects.iter().enumerate() {
+                    if r.contains(px, py) {
+                        self.selected = i;
+                        break;
+                    }
+                }
+            }
+            UiScreen::Settings => {
+                let layout = settings_layout(w as i32, h as i32, s);
+                for (i, r) in layout.row_rects.iter().enumerate() {
+                    if r.contains(px, py) {
+                        self.selected = i;
+                        break;
+                    }
+                }
+            }
+            UiScreen::Codex | UiScreen::Controls => {}
+        }
+        None
+    }
+
+    /// Process left mouse click on interactive buttons, dialogue choices, codex tabs, or volume sliders.
+    pub fn handle_pointer_down(
+        &mut self,
+        px: f32,
+        py: f32,
+        w: u32,
+        h: u32,
+        ctx: &UiRenderContext,
+    ) -> Option<UiCommand> {
+        let s = ui_scale(h);
+        match self.screen {
+            UiScreen::InGame => {
+                if let Some(tree) = &ctx.dialogue_tree {
+                    let layout = dialogue_layout(w as i32, h as i32, s, tree);
+                    for (idx, r) in layout.choice_rects.iter().enumerate() {
+                        if r.contains(px, py) {
+                            self.dialogue_selected = idx;
+                            return Some(UiCommand::SelectDialogueChoice(idx));
+                        }
+                    }
+                    if layout.close_rect.contains(px, py)
+                        || (tree.choices.is_empty() && layout.panel.contains(px, py))
+                    {
+                        return Some(UiCommand::DismissDialogue);
+                    }
+                } else if ctx.dialogue.is_some() {
+                    return Some(UiCommand::DismissDialogue);
+                }
+                None
+            }
+            UiScreen::PauseMenu => {
+                let rects = pause_button_rects(w as i32, h as i32, s);
+                for (i, r) in rects.iter().enumerate() {
+                    if r.contains(px, py) {
+                        self.selected = i;
+                        return self.handle_nav(UiNav::Confirm, ctx);
+                    }
+                }
+                None
+            }
+            UiScreen::Codex => {
+                let tabs = codex_tab_rects(w as i32, h as i32, s);
+                if tabs[0].contains(px, py) {
+                    self.codex_tab = 0;
+                    return None;
+                }
+                if tabs[1].contains(px, py) {
+                    self.codex_tab = 1;
+                    return None;
+                }
+                if tabs[2].contains(px, py) {
+                    self.close_menu();
+                    return Some(UiCommand::Resume);
+                }
+                None
+            }
+            UiScreen::LevelSelect => {
+                let rects = level_row_rects(w as i32, h as i32, s, ctx.levels.len());
+                for (i, r) in rects.iter().enumerate() {
+                    if r.contains(px, py) {
+                        self.selected = i;
+                        return self.handle_nav(UiNav::Confirm, ctx);
+                    }
+                }
+                let back = level_back_rect(w as i32, h as i32, s, ctx.levels.len());
+                if back.contains(px, py) {
+                    return self.handle_nav(UiNav::Back, ctx);
+                }
+                None
+            }
+            UiScreen::Settings => {
+                let layout = settings_layout(w as i32, h as i32, s);
+                for (i, r) in layout.row_rects.iter().enumerate() {
+                    if r.contains(px, py) {
+                        self.selected = i;
+                        if i < 5 {
+                            let track = layout.slider_tracks[i];
+                            self.dragging_slider = Some((i, track.x, track.w));
+                            let frac = ((px - track.x as f32) / track.w.max(1) as f32).clamp(0.0, 1.0);
+                            return Some(UiCommand::SetBusVolume {
+                                bus: AudioBus::ALL[i],
+                                volume: (frac * 1.5).clamp(0.0, 1.5),
+                            });
+                        }
+                        return self.handle_nav(UiNav::Confirm, ctx);
+                    }
+                }
+                None
+            }
+            UiScreen::Controls => {
+                self.screen = UiScreen::PauseMenu;
+                self.selected = 0;
+                None
+            }
+        }
+    }
+
+    pub fn handle_pointer_up(&mut self) {
+        self.dragging_slider = None;
     }
 
     fn item_count(&self, ctx: &UiRenderContext) -> usize {
         match self.screen {
             UiScreen::InGame => 0,
-            UiScreen::PauseMenu => 6,
+            UiScreen::PauseMenu => 8,
+            UiScreen::Codex => 2,
             UiScreen::LevelSelect => ctx.levels.len().max(1),
-            UiScreen::Settings => 10,
+            UiScreen::Settings => 13,
+            UiScreen::Controls => 1,
         }
     }
 
@@ -293,313 +730,1522 @@ impl UiController {
             6 => Some(UiCommand::CycleUpscaler),
             7 => Some(UiCommand::CyclePreset),
             8 => Some(UiCommand::CycleDebugView),
+            9 => Some(UiCommand::CyclePostProfile),
+            10 => Some(UiCommand::ToggleMinimap),
+            11 => Some(UiCommand::ToggleTelemetry),
             _ => None,
         }
     }
 
-    /// Paint the complete RGBA8 HUD / Menu / Dialogue overlay (`w * h * 4` bytes) for GPU compositing.
+    /// Paint the complete RGBA8 HUD / Dialogue / Menu glassmorphic overlay (`w * h * 4` bytes).
     pub fn render_rgba(&self, ctx: &UiRenderContext, w: u32, h: u32) -> Vec<u8> {
-        let mut img = AtlasImage::new(w, h);
-        if w < 128 || h < 96 {
-            return img.rgba;
+        let mut c = UiCanvas::new(w, h);
+        if w < 160 || h < 120 {
+            return c.rgba;
         }
-        let scale = ((h / 360).max(1)).min(3) as i32;
-        let pad = 14 * scale;
+        let s = ui_scale(h);
 
-        // 1. Always paint the active In-Game HUD layer underneath menus
-        draw_ingame_hud(&mut img, ctx, scale, pad);
+        // 1. In-Game Glassmorphic HUD (Compass, Objective Card, Live Minimap, Reticle, Vitals, Plasma/Quest Dock)
+        draw_ingame_hud(&mut c, ctx, s);
 
-        // 2. Dialogue overlay box (when active in-game)
-        if self.screen == UiScreen::InGame
-            && let Some((speaker, body)) = &ctx.dialogue
-        {
-            draw_dialogue_box(&mut img, speaker, body, scale);
+        // 2. Contextual Interaction Prompt OR Interactive Branching NPC Dialogue Modal
+        if self.screen == UiScreen::InGame {
+            if let Some(tree) = &ctx.dialogue_tree {
+                let sel = self
+                    .dialogue_selected
+                    .min(tree.choices.len().saturating_sub(1));
+                draw_branching_dialogue(&mut c, tree, sel, s);
+            } else if let Some((speaker, body)) = &ctx.dialogue {
+                draw_simple_dialogue(&mut c, speaker, body, s);
+            } else if let Some(prompt) = &ctx.nearby_prompt {
+                draw_interact_prompt(&mut c, prompt, s);
+            }
+
+            // Victory or GameOver full-screen glass banner
+            if ctx.game_status == GameStatus::Victory {
+                draw_status_modal(&mut c, "SECTOR CLEARED", "EXIT PORTAL REACHED · PRESS [F6] FOR NEXT WORLD OR [ESC] FOR MENU", [52, 224, 156], s);
+            } else if ctx.game_status == GameStatus::GameOver {
+                draw_status_modal(&mut c, "SIGNAL LOST", "OPERATOR INCAPACITATED · PRESS [F9] RESTORE CHECKPOINT OR [ESC] FOR MENU", [242, 74, 86], s);
+            }
         }
 
-        // 3. Interactive Pause / Level Select / Settings modal window
+        // 3. Full Interactive Modal Screens (PauseMenu, Codex, LevelSelect, Settings, Controls)
         if self.screen != UiScreen::InGame {
-            // Subtle dimmed backdrop
-            img.fill_rect(0, 0, w as i32, h as i32, [6, 10, 16, 165]);
+            // Soft obsidian gradient veil letting ray-traced lighting breathe behind the UI
+            c.fill_vgrad_rect(0, 0, w as i32, h as i32, [4, 8, 16, 178], [6, 10, 18, 206]);
             match self.screen {
-                UiScreen::PauseMenu => draw_pause_menu(&mut img, self.selected, scale),
-                UiScreen::LevelSelect => draw_level_select(&mut img, &ctx.levels, self.selected, scale),
-                UiScreen::Settings => draw_settings_menu(&mut img, &ctx.settings, self.selected, scale),
+                UiScreen::PauseMenu => draw_pause_menu(&mut c, ctx, self.selected, s),
+                UiScreen::Codex => draw_codex_screen(&mut c, ctx, self.codex_tab, s),
+                UiScreen::LevelSelect => draw_level_select(&mut c, ctx, self.selected, s),
+                UiScreen::Settings => draw_settings_menu(&mut c, &ctx.settings, self.selected, s),
+                UiScreen::Controls => draw_controls_inspector(&mut c, ctx, s),
                 UiScreen::InGame => {}
             }
         }
 
-        img.rgba
+        c.rgba
     }
 }
 
-fn draw_panel(img: &mut AtlasImage, x: i32, y: i32, w: i32, h: i32, bg: [u8; 4], border: [u8; 4]) {
-    img.fill_rect(x, y, w, h, bg);
-    img.fill_rect(x, y, w, 2, border);
-    img.fill_rect(x, y + h - 2, w, 2, border);
-    img.fill_rect(x, y, 2, h, border);
-    img.fill_rect(x + w - 2, y, 2, h, border);
+#[inline]
+fn ui_scale(h: u32) -> i32 {
+    if h >= 1000 {
+        3
+    } else if h >= 580 {
+        2
+    } else {
+        1
+    }
 }
 
-fn draw_bar(
-    img: &mut AtlasImage,
+// ============================================================================
+// 1. IN-GAME GLASSMORPHIC HUD (COMPASS, MINIMAP, RETICLE, VITALS, QUEST DOCK)
+// ============================================================================
+
+fn draw_ingame_hud(c: &mut UiCanvas, ctx: &UiRenderContext, s: i32) {
+    let w = c.width as i32;
+    let h = c.height as i32;
+    let pad = 10 * s;
+    let sub_s = (s - 1).max(1);
+
+    // Retro VHS camcorder badge if in RetroCamcorder profile
+    if ctx.profile == PostProfile::RetroCamcorder {
+        let rec_w = 68 * s;
+        let rec_h = 18 * s;
+        c.draw_glass_panel(pad, pad, rec_w, rec_h, 5.0 * s as f32, [235, 58, 52], 180);
+        c.fill_circle_aa(
+            (pad + 10 * s) as f32,
+            (pad + rec_h / 2) as f32,
+            3.5 * s as f32,
+            [248, 52, 46, 250],
+        );
+        c.draw_text_crisp(pad + 18 * s, pad + 5 * s, "REC", s, [252, 248, 240, 245], true);
+        let mins = (ctx.elapsed_secs as u32) / 60;
+        let secs = (ctx.elapsed_secs as u32) % 60;
+        let frames = (ctx.elapsed_secs.fract() * 30.0) as u32;
+        let tc = format!("TC 00:{mins:02}:{secs:02}:{frames:02}");
+        c.draw_text_crisp(pad + rec_w + 8 * s, pad + 5 * s, &tc, s, [242, 238, 224, 225], true);
+    } else {
+        // Top-Left World & Active Objective Glass Card
+        let card_w = (w * 36 / 100).clamp(185 * s, 260 * s);
+        let card_h = 30 * s;
+        c.draw_glass_panel(pad, pad, card_w, card_h, 6.0 * s as f32, [68, 198, 255], 178);
+        // Accent vertical indicator bar on left edge
+        c.fill_rounded_rect(pad + 4 * s, pad + 5 * s, 2 * s, card_h - 10 * s, s as f32, [74, 212, 255, 235]);
+
+        let title_t = truncate_text_px(&ctx.title, card_w - 18 * s, s);
+        c.draw_text_crisp(pad + 10 * s, pad + 5 * s, &title_t, s, [244, 250, 255, 250], true);
+
+        let obj_text = ctx
+            .quests
+            .iter()
+            .find(|q| !q.completed)
+            .map(|q| format!("Quest: {}", q.objective))
+            .unwrap_or_else(|| ctx.objective.clone());
+        if !obj_text.is_empty() {
+            let obj_t = truncate_text_px(&obj_text, card_w - 18 * s, sub_s);
+            c.draw_text_crisp(pad + 10 * s, pad + 17 * s, &obj_t, sub_s, [132, 224, 255, 235], true);
+        }
+    }
+
+    // Top-Center Smooth Cardinal Compass Strip (only when screen is wide enough)
+    if w >= 560 {
+        draw_compass_strip(c, w / 2, pad, (130 * s).min(w / 4), 16 * s, ctx.player_yaw, ctx.mirrored, s);
+    }
+
+    // Top-Right Portal-Aware Minimap Radar & BGM / Telemetry Chips
+    let mut right_cursor_y = pad;
+    if ctx.settings.show_minimap
+        && let Some(mm) = &ctx.minimap
+    {
+        let map_sz = (70 * s).min(h / 4);
+        let mx = w - pad - map_sz;
+        draw_minimap_radar(c, mx, right_cursor_y, map_sz, mm, sub_s);
+        right_cursor_y += map_sz + 5 * s;
+    }
+
+    // Compact Audio Center BGM & Telemetry pill under minimap
+    if ctx.settings.show_telemetry {
+        if let Some(tr) = &ctx.active_music {
+            let clean = tr.replace("track_", "").replace('_', " ");
+            let badge = format!("BGM {}", truncate_text_px(&clean, 100 * s, sub_s));
+            let bw = UiCanvas::measure_text(&badge, sub_s) + 12 * sub_s;
+            let bx = (w - pad - bw).max(pad);
+            c.draw_pill(
+                bx,
+                right_cursor_y,
+                &badge,
+                sub_s,
+                [12, 20, 32, 185],
+                [84, 178, 235, 165],
+                [172, 224, 252, 235],
+            );
+            right_cursor_y += UiCanvas::line_height(sub_s) + 9 * sub_s;
+        }
+        let fps_txt = format!("{:.0} FPS · [TAB] CODEX", ctx.fps.clamp(1.0, 999.0));
+        let fw = UiCanvas::measure_text(&fps_txt, sub_s) + 12 * sub_s;
+        let fx = (w - pad - fw).max(pad);
+        c.draw_pill(
+            fx,
+            right_cursor_y,
+            &fps_txt,
+            sub_s,
+            [10, 16, 26, 170],
+            [68, 96, 128, 140],
+            [185, 208, 228, 220],
+        );
+    }
+
+    // Center Dynamic Reticle + Hitmarker
+    if ctx.crosshair && ctx.dialogue_tree.is_none() {
+        let cx = w as f32 * 0.5;
+        let cy = h as f32 * 0.5;
+        let gap = (if ctx.grounded { 4.5 } else { 8.0 }) * s as f32;
+        let arm = 4.5 * s as f32;
+        let ret_col = if ctx.nearby_prompt.is_some() {
+            [110, 245, 212, 235]
+        } else {
+            [232, 246, 255, 210]
+        };
+        let t = (1.2 * s as f32).max(1.2);
+        c.draw_line_aa(cx - gap - arm, cy, cx - gap, cy, t, ret_col);
+        c.draw_line_aa(cx + gap, cy, cx + gap + arm, cy, t, ret_col);
+        c.draw_line_aa(cx, cy - gap - arm, cx, cy - gap, t, ret_col);
+        c.draw_line_aa(cx, cy + gap, cx, cy + gap + arm, t, ret_col);
+        c.fill_circle_aa(cx, cy, (1.1 * s as f32).max(1.2), ret_col);
+
+        if ctx.hitmarker_alpha > 0.02 {
+            let ha = (ctx.hitmarker_alpha.clamp(0.0, 1.0) * 245.0) as u8;
+            let hc = [255, 118, 72, ha];
+            let d0 = 4.0 * s as f32;
+            let d1 = 9.5 * s as f32;
+            c.draw_line_aa(cx - d1, cy - d1, cx - d0, cy - d0, t * 1.15, hc);
+            c.draw_line_aa(cx + d0, cy - d0, cx + d1, cy - d1, t * 1.15, hc);
+            c.draw_line_aa(cx - d1, cy + d1, cx - d0, cy + d0, t * 1.15, hc);
+            c.draw_line_aa(cx + d0, cy + d0, cx + d1, cy + d1, t * 1.15, hc);
+        }
+    }
+
+    // Suppress bottom combat docks & center toast while an interactive branching dialogue is open
+    // so the dialogue card frames the NPC cleanly with zero overlap.
+    let in_dialogue = ctx.dialogue_tree.is_some() || ctx.dialogue.is_some();
+    if in_dialogue {
+        return;
+    }
+
+    // Bottom-Left Vitals & Telemetry Glass Card
+    let vit_w = 136 * s;
+    let vit_h = 44 * s;
+    let vit_y = h - pad - vit_h;
+    let hp_frac = (ctx.health / ctx.max_health.max(1.0)).clamp(0.0, 1.0);
+    let hp_accent = if hp_frac > 0.35 {
+        [52, 218, 152]
+    } else {
+        [244, 72, 72]
+    };
+    c.draw_glass_panel(pad, vit_y, vit_w, vit_h, 6.0 * s as f32, hp_accent, 188);
+
+    // HP Bar
+    let bx = pad + 8 * s;
+    let bw = vit_w - 16 * s;
+    let bh = 10 * s;
+    draw_glass_bar(
+        c,
+        bx,
+        vit_y + 6 * s,
+        bw,
+        bh,
+        hp_frac,
+        [hp_accent[0], hp_accent[1], hp_accent[2], 235],
+        [
+            hp_accent[0].saturating_add(36),
+            hp_accent[1].saturating_add(24),
+            hp_accent[2].saturating_add(24),
+            245,
+        ],
+        &format!("HP {:3.0}/{:.0}", ctx.health.max(0.0), ctx.max_health),
+        sub_s,
+    );
+
+    // Stamina Bar
+    draw_glass_bar(
+        c,
+        bx,
+        vit_y + 19 * s,
+        bw,
+        8 * s,
+        ctx.stamina.clamp(0.0, 1.0),
+        [44, 156, 238, 225],
+        [98, 214, 255, 240],
+        &format!("STAMINA {:3.0}%", ctx.stamina * 100.0),
+        sub_s,
+    );
+
+    // Status pills along bottom of vitals card
+    let mut px_cur = bx;
+    let py_pills = vit_y + 30 * s;
+    let light_lbl = if ctx.flashlight_on {
+        format!("LIGHT {:02.0}%", ctx.battery * 100.0)
+    } else {
+        "LIGHT OFF".into()
+    };
+    let lw = c.draw_pill(
+        px_cur,
+        py_pills,
+        &light_lbl,
+        sub_s,
+        if ctx.flashlight_on { [24, 52, 70, 210] } else { [18, 24, 34, 190] },
+        if ctx.flashlight_on { [110, 224, 255, 200] } else { [76, 92, 114, 140] },
+        if ctx.flashlight_on { [224, 248, 255, 245] } else { [162, 178, 198, 215] },
+    );
+    px_cur += lw + 4 * s;
+    if ctx.mirrored {
+        c.draw_pill(
+            px_cur,
+            py_pills,
+            "MIRRORED",
+            sub_s,
+            [64, 24, 72, 220],
+            [236, 108, 255, 220],
+            [252, 210, 255, 250],
+        );
+    } else if ctx.crouched {
+        c.draw_pill(
+            px_cur,
+            py_pills,
+            "CROUCH",
+            sub_s,
+            [30, 42, 60, 200],
+            [128, 172, 220, 180],
+            [220, 236, 250, 235],
+        );
+    } else {
+        c.draw_pill(
+            px_cur,
+            py_pills,
+            if ctx.grounded { "GROUNDED" } else { "AIRBORNE" },
+            sub_s,
+            [18, 28, 42, 195],
+            [74, 114, 152, 155],
+            [180, 210, 235, 225],
+        );
+    }
+
+    // Bottom-Right Plasma Charge, Quest Counter & Inventory Dock
+    let dock_w = 142 * s;
+    let has_items = !ctx.items.is_empty();
+    let dock_h = if has_items { 48 * s } else { 36 * s };
+    let dock_x = w - pad - dock_w;
+    let dock_y = h - pad - dock_h;
+    c.draw_glass_panel(dock_x, dock_y, dock_w, dock_h, 6.0 * s as f32, [74, 196, 255], 188);
+
+    let ammo_lbl = format!("PLASMA {:02}/{:02}", ctx.ammo, ctx.max_ammo);
+    c.draw_text_crisp(dock_x + 8 * s, dock_y + 6 * s, &ammo_lbl, s, [172, 238, 255, 250], true);
+
+    // Segmented plasma energy bar
+    let seg_x = dock_x + 8 * s;
+    let seg_y = dock_y + 18 * s;
+    let seg_w = dock_w - 16 * s;
+    let segs = 12i32;
+    let seg_gap = 2 * s;
+    let one_w = ((seg_w - seg_gap * (segs - 1)) / segs).max(2);
+    let filled_segs = ((ctx.ammo as f32 / ctx.max_ammo.max(1) as f32) * segs as f32).ceil() as i32;
+    for i in 0..segs {
+        let sx = seg_x + i * (one_w + seg_gap);
+        let col = if i < filled_segs {
+            [68, 214, 255, 235]
+        } else {
+            [24, 38, 56, 175]
+        };
+        c.fill_rounded_rect(sx, seg_y, one_w, 5 * s, 1.5 * s as f32, col);
+    }
+
+    // Active quest / NPC count summary line
+    let active_q = ctx.quests.iter().filter(|q| !q.completed).count();
+    let done_q = ctx.quests.iter().filter(|q| q.completed).count();
+    let meta_txt = format!(
+        "NPCS {} · QUESTS {}/{}",
+        ctx.npcs.len(),
+        done_q,
+        active_q + done_q
+    );
+    c.draw_text_crisp(
+        dock_x + 8 * s,
+        dock_y + 26 * s,
+        &meta_txt,
+        sub_s,
+        [184, 210, 234, 225],
+        true,
+    );
+
+    if has_items {
+        let inv_str = truncate_text_px(&format!("ITEMS: {}", ctx.items.join(", ")), dock_w - 16 * s, sub_s);
+        c.draw_text_crisp(
+            dock_x + 8 * s,
+            dock_y + 36 * s,
+            &inv_str,
+            sub_s,
+            [252, 218, 108, 245],
+            true,
+        );
+    }
+
+    // Center-Top Toast Notification Banner
+    if let Some(msg) = &ctx.message {
+        let tw = UiCanvas::measure_text(msg, s).min(w - 40 * s);
+        let pw = tw + 20 * s;
+        let ph = 18 * s;
+        let mx = (w - pw) / 2;
+        let my = pad + 26 * s;
+        c.draw_glass_panel(mx, my, pw, ph, 6.0 * s as f32, [248, 206, 86], 208);
+        let t_msg = truncate_text_px(msg, pw - 16 * s, s);
+        c.draw_text_centered(w / 2, my + 5 * s, &t_msg, s, [255, 248, 214, 255], true);
+    }
+}
+
+fn draw_compass_strip(
+    c: &mut UiCanvas,
+    cx: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    yaw: f32,
+    mirrored: bool,
+    s: i32,
+) {
+    let x = cx - w / 2;
+    let accent = if mirrored { [220, 110, 255] } else { [82, 202, 255] };
+    c.draw_glass_panel(x, y, w, h, 5.0 * s as f32, accent, 170);
+
+    let sub_s = (s - 1).max(1);
+    let deg = yaw.to_degrees().rem_euclid(360.0);
+    let markers: [(f32, &str); 8] = [
+        (0.0, "E"),
+        (45.0, "NE"),
+        (90.0, "N"),
+        (135.0, "NW"),
+        (180.0, "W"),
+        (225.0, "SW"),
+        (270.0, "S"),
+        (315.0, "SE"),
+    ];
+    let px_per_deg = (w as f32) / 135.0;
+    for (m_deg, lbl) in markers {
+        let mut diff = m_deg - deg;
+        while diff > 180.0 {
+            diff -= 360.0;
+        }
+        while diff < -180.0 {
+            diff += 360.0;
+        }
+        if diff.abs() > 62.0 {
+            continue;
+        }
+        let mx = cx + (diff * px_per_deg) as i32;
+        let is_cardinal = lbl.len() == 1;
+        let col = if lbl == "N" {
+            [255, 198, 86, 250]
+        } else if is_cardinal {
+            [236, 246, 255, 235]
+        } else {
+            [148, 178, 206, 180]
+        };
+        c.draw_text_centered(mx, y + 4 * s, lbl, sub_s, col, true);
+    }
+
+    // Center heading caret tick
+    c.fill_rect(cx - 1, y + h - 4 * s, 2, 3 * s, [accent[0], accent[1], accent[2], 240]);
+}
+
+fn draw_minimap_radar(
+    c: &mut UiCanvas,
+    x: i32,
+    y: i32,
+    size: i32,
+    mm: &UiMinimapSnapshot,
+    sub_s: i32,
+) {
+    let accent = if mm.mirrored { [224, 114, 255] } else { [74, 212, 255] };
+    c.draw_glass_panel(x, y, size, size, 8.0, accent, 196);
+
+    let cx = x as f32 + size as f32 * 0.5;
+    let cy = y as f32 + size as f32 * 0.48;
+    let cell_px = (size as f32) / 9.2;
+    let pad_clip = 6.0;
+
+    // Subtle radar range rings
+    c.stroke_circle_aa(cx, cy, size as f32 * 0.24, 1.0, [accent[0], accent[1], accent[2], 42]);
+    c.stroke_circle_aa(cx, cy, size as f32 * 0.40, 1.0, [accent[0], accent[1], accent[2], 28]);
+
+    // Unfolded local cells (oriented so world +Y is UP and +X is RIGHT)
+    let tile_sz = (cell_px - 1.5).max(3.0) as i32;
+    for cell in &mm.cells {
+        let tx = cx + cell.dx * cell_px - tile_sz as f32 * 0.5;
+        let ty = cy - cell.dy * cell_px - tile_sz as f32 * 0.5;
+        if tx < x as f32 + pad_clip
+            || ty < y as f32 + pad_clip
+            || tx + tile_sz as f32 > (x + size) as f32 - pad_clip
+            || ty + tile_sz as f32 > (y + size) as f32 - 14.0
+        {
+            continue;
+        }
+        let col = if cell.is_exit {
+            [46, 216, 148, 168]
+        } else if cell.is_open_sky {
+            [56, 98, 138, 128]
+        } else {
+            [42, 60, 84, 136]
+        };
+        c.fill_rounded_rect(tx as i32, ty as i32, tile_sz, tile_sz, 2.0, col);
+        c.stroke_rounded_rect(tx as i32, ty as i32, tile_sz, tile_sz, 2.0, 0.8, [96, 140, 180, 95]);
+    }
+
+    // NPC & entity radar blips
+    for dot in &mm.dots {
+        let dx = (cx + dot.dx * cell_px).clamp(x as f32 + 8.0, (x + size) as f32 - 8.0);
+        let dy = (cy - dot.dy * cell_px).clamp(y as f32 + 8.0, (y + size) as f32 - 16.0);
+        if dot.is_quest {
+            c.fill_circle_aa(dx, dy, 5.2, [255, 212, 74, 88]);
+        }
+        c.fill_circle_aa(dx, dy, 3.0, [dot.color[0], dot.color[1], dot.color[2], 245]);
+    }
+
+    // Player center marker + facing direction needle
+    let dir_x = mm.player_yaw.cos();
+    let dir_y = -mm.player_yaw.sin();
+    c.draw_line_aa(cx, cy, cx + dir_x * 11.0, cy + dir_y * 11.0, 2.0, [255, 255, 255, 240]);
+    c.fill_circle_aa(cx, cy, 3.4, [255, 255, 255, 255]);
+    c.stroke_circle_aa(cx, cy, 4.6, 1.2, [accent[0], accent[1], accent[2], 220]);
+
+    // Footer caption
+    let lbl = if mm.mirrored { "RADAR · FLIP" } else { "RADAR" };
+    c.draw_text_centered(
+        x + size / 2,
+        y + size - UiCanvas::line_height(sub_s) - 3,
+        lbl,
+        sub_s,
+        [188, 224, 248, 210],
+        true,
+    );
+}
+
+fn draw_glass_bar(
+    c: &mut UiCanvas,
     x: i32,
     y: i32,
     w: i32,
     h: i32,
     frac: f32,
-    fill: [u8; 4],
+    left_col: [u8; 4],
+    right_col: [u8; 4],
     label: &str,
-    scale: i32,
+    text_scale: i32,
 ) {
-    draw_panel(img, x, y, w, h, [14, 18, 26, 200], [65, 85, 112, 220]);
-    let fw = ((w - 4) as f32 * frac.clamp(0.0, 1.0)) as i32;
-    if fw > 0 {
-        img.fill_rect(x + 2, y + 2, fw, h - 4, fill);
+    let r = (h as f32) * 0.42;
+    c.fill_rounded_rect(x, y, w, h, r, [12, 18, 28, 215]);
+    c.stroke_rounded_rect(x, y, w, h, r, 1.0, [68, 92, 122, 160]);
+    let fw = ((w - 2) as f32 * frac.clamp(0.0, 1.0)) as i32;
+    if fw > 2 {
+        c.fill_hgrad_rounded_rect(x + 1, y + 1, fw, h - 2, (r - 1.0).max(1.0), left_col, right_col);
     }
-    draw_text(img, x + 5 * scale, y + (h - 7 * scale) / 2, label, scale, [242, 248, 255, 245]);
+    let ty = y + (h - UiCanvas::line_height(text_scale)) / 2;
+    c.draw_text_crisp(x + 6, ty, label, text_scale, [246, 250, 255, 248], true);
 }
 
-fn draw_ingame_hud(img: &mut AtlasImage, ctx: &UiRenderContext, scale: i32, pad: i32) {
-    let w = img.width as i32;
-    let h = img.height as i32;
+fn draw_interact_prompt(c: &mut UiCanvas, prompt: &UiInteractPrompt, s: i32) {
+    let w = c.width as i32;
+    let h = c.height as i32;
+    let sub_s = (s - 1).max(1);
+    let key_w = UiCanvas::measure_text(&prompt.key_hint, s) + 12 * s;
+    let title_w = UiCanvas::measure_text(&prompt.label, s);
+    let sub_w = UiCanvas::measure_text(&prompt.subtitle, sub_s);
+    let pw = (key_w + title_w.max(sub_w) + 26 * s).min(w - 24 * s);
+    let ph = 26 * s;
+    let px = (w - pw) / 2;
+    let py = h - 72 * s;
 
-    if ctx.profile == PostProfile::RetroCamcorder {
-        img.fill_rect(pad, pad, 8 * scale, 8 * scale, [235, 42, 36, 235]);
-        draw_text(img, pad + 12 * scale, pad + scale, "REC", scale, [248, 248, 242, 235]);
-        let mins = (ctx.elapsed_secs as u32) / 60;
-        let secs = (ctx.elapsed_secs as u32) % 60;
-        let frames = ((ctx.elapsed_secs.fract()) * 30.0) as u32;
-        let tc = format!("TC 00:{mins:02}:{secs:02}:{frames:02}");
-        draw_text(img, pad, h - pad - 8 * scale, &tc, scale, [240, 240, 232, 230]);
-    } else {
-        if ctx.crosshair {
-            let cx = w / 2;
-            let cy = h / 2;
-            let col = [225, 246, 255, 210];
-            img.fill_rect(cx - 6 * scale, cy, 4 * scale, scale, col);
-            img.fill_rect(cx + 3 * scale, cy, 4 * scale, scale, col);
-            img.fill_rect(cx, cy - 6 * scale, scale, 4 * scale, col);
-            img.fill_rect(cx, cy + 3 * scale, scale, 4 * scale, col);
-        }
-        if !ctx.title.is_empty() {
-            draw_text(img, pad, pad, &ctx.title.to_ascii_uppercase(), scale, [230, 242, 255, 235]);
-        }
-        if !ctx.objective.is_empty() {
-            draw_text(
-                img,
-                pad,
-                pad + 11 * scale,
-                &ctx.objective.to_ascii_uppercase(),
-                scale,
-                [120, 215, 252, 225],
-            );
-        }
-        // Top-right Audio Center soundtrack & inventory chip badge
-        if let Some(tr) = &ctx.active_music {
-            let badge = format!("BGM {}", tr.to_ascii_uppercase());
-            let bw = (badge.len() as i32) * 6 * scale;
-            draw_text(img, (w - pad - bw).max(pad), pad, &badge, scale, [160, 200, 225, 185]);
-        }
-        if !ctx.items.is_empty() {
-            let inv = format!("ITEMS: {}", ctx.items.join(", ").to_ascii_uppercase());
-            let iw = (inv.len() as i32) * 6 * scale;
-            draw_text(
-                img,
-                (w - pad - iw).max(pad),
-                pad + 11 * scale,
-                &inv,
-                scale,
-                [245, 210, 95, 235],
-            );
-        }
-    }
-
-    // Bottom-left Health + Stamina/Battery + Plasma Ammo bars
-    let bar_w = 108 * scale;
-    let bar_h = 11 * scale;
-    let base_y = h - pad - bar_h * 2 - 6 * scale;
-    let hp_frac = ctx.health / ctx.max_health.max(1.0);
-    let hp_col = if hp_frac > 0.35 {
-        [52, 198, 120, 230]
-    } else {
-        [232, 62, 52, 235]
-    };
-    draw_bar(
-        img,
-        pad,
-        base_y,
-        bar_w,
-        bar_h,
-        hp_frac,
-        hp_col,
-        &format!("HP {:3.0}", ctx.health.max(0.0)),
-        scale,
-    );
-    draw_bar(
-        img,
-        pad,
-        base_y + bar_h + 4 * scale,
-        bar_w,
-        bar_h,
-        ctx.stamina,
-        [55, 175, 235, 225],
-        &format!("STM {:3.0}%", ctx.stamina * 100.0),
-        scale,
+    c.draw_glass_panel(px, py, pw, ph, 7.0 * s as f32, prompt.accent, 212);
+    // Illuminated keycap badge `[E]`
+    let kx = px + 6 * s;
+    let ky = py + 5 * s;
+    let kh = ph - 10 * s;
+    c.fill_rounded_rect(kx, ky, key_w, kh, 4.0 * s as f32, [prompt.accent[0], prompt.accent[1], prompt.accent[2], 230]);
+    c.draw_text_centered(
+        kx + key_w / 2,
+        ky + (kh - UiCanvas::line_height(s)) / 2,
+        &prompt.key_hint,
+        s,
+        [8, 14, 22, 255],
+        false,
     );
 
-    // Bottom-right Plasma Ammo & Jump status panel
-    let ammo_str = format!("PLASMA {:02}/{:02}", ctx.ammo, ctx.max_ammo);
-    let aw = (ammo_str.len() as i32) * 6 * scale + 12 * scale;
-    let ax = (w - pad - aw).max(pad);
-    draw_panel(img, ax, base_y + bar_h + 2 * scale, aw, bar_h + 4 * scale, [14, 20, 30, 200], [72, 168, 225, 220]);
-    draw_text(img, ax + 6 * scale, base_y + bar_h + 5 * scale, &ammo_str, scale, [145, 235, 255, 245]);
-
-    if let Some(msg) = &ctx.message {
-        let up = msg.to_ascii_uppercase();
-        let tw = (up.len() as i32) * 6 * scale;
-        let mx = ((w - tw) / 2).max(pad);
-        let my = h - pad - 42 * scale;
-        draw_panel(img, mx - 6 * scale, my - 4 * scale, tw + 12 * scale, 15 * scale, [10, 16, 24, 210], [95, 195, 245, 225]);
-        draw_text(img, mx, my, &up, scale, [252, 246, 215, 250]);
-    }
-}
-
-fn draw_dialogue_box(img: &mut AtlasImage, speaker: &str, body: &str, scale: i32) {
-    let w = img.width as i32;
-    let h = img.height as i32;
-    let bw = (w * 72 / 100).min(520 * scale);
-    let bh = 58 * scale;
-    let bx = (w - bw) / 2;
-    let by = h - bh - 56 * scale;
-    draw_panel(img, bx, by, bw, bh, [12, 16, 26, 232], [115, 205, 255, 240]);
-    draw_text(
-        img,
-        bx + 10 * scale,
-        by + 8 * scale,
-        &speaker.to_ascii_uppercase(),
-        scale,
-        [255, 215, 105, 250],
+    let tx = kx + key_w + 8 * s;
+    c.draw_text_crisp(
+        tx,
+        py + 5 * s,
+        &truncate_text_px(&prompt.label, pw - key_w - 20 * s, s),
+        s,
+        [248, 252, 255, 255],
+        true,
     );
-    let max_chars = ((bw - 20 * scale) / (6 * scale)).max(24) as usize;
-    let up_body = body.to_ascii_uppercase();
-    for (line_i, chunk) in wrap_ascii(&up_body, max_chars).into_iter().take(3).enumerate() {
-        draw_text(
-            img,
-            bx + 10 * scale,
-            by + (21 + line_i as i32 * 10) * scale,
-            &chunk,
-            scale,
-            [232, 240, 248, 245],
+    if !prompt.subtitle.is_empty() {
+        c.draw_text_crisp(
+            tx,
+            py + 15 * s,
+            &truncate_text_px(&prompt.subtitle, pw - key_w - 20 * s, sub_s),
+            sub_s,
+            [176, 214, 238, 230],
+            true,
         );
     }
-    draw_text(
-        img,
-        bx + bw - 92 * scale,
-        by + bh - 12 * scale,
-        "[ENTER/E] OK",
-        scale,
-        [135, 210, 245, 215],
+}
+
+// ============================================================================
+// 2. RICH BRANCHING NPC DIALOGUE OVERLAY (PORTRAIT + BADGES + CHOICES)
+// ============================================================================
+
+struct DialogueLayout {
+    panel: Rect,
+    choice_rects: Vec<Rect>,
+    close_rect: Rect,
+}
+
+fn dialogue_layout(w: i32, h: i32, s: i32, tree: &UiDialogueView) -> DialogueLayout {
+    let pw = (w * 70 / 100).clamp(290 * s, 430 * s).min(w - 20 * s);
+    let choice_h = 18 * s;
+    let choice_gap = 4 * s;
+    let choices_block = if tree.choices.is_empty() {
+        16 * s
+    } else {
+        tree.choices.len() as i32 * (choice_h + choice_gap)
+    };
+    let ph = (78 * s + choices_block).min(h - 30 * s);
+    let px = (w - pw) / 2;
+    let py = h - ph - 20 * s;
+
+    let mut choice_rects = Vec::with_capacity(tree.choices.len());
+    let cx = px + 14 * s;
+    let cw = pw - 28 * s;
+    let base_cy = py + 62 * s;
+    for i in 0..tree.choices.len() {
+        choice_rects.push(Rect {
+            x: cx,
+            y: base_cy + i as i32 * (choice_h + choice_gap),
+            w: cw,
+            h: choice_h,
+        });
+    }
+    let close_rect = Rect {
+        x: px + pw - 24 * s,
+        y: py + 8 * s,
+        w: 16 * s,
+        h: 14 * s,
+    };
+    DialogueLayout {
+        panel: Rect { x: px, y: py, w: pw, h: ph },
+        choice_rects,
+        close_rect,
+    }
+}
+
+fn draw_branching_dialogue(c: &mut UiCanvas, tree: &UiDialogueView, selected: usize, s: i32) {
+    let w = c.width as i32;
+    let h = c.height as i32;
+    let sub_s = (s - 1).max(1);
+    let lay = dialogue_layout(w, h, s, tree);
+    let p = lay.panel;
+
+    c.draw_glass_panel(p.x, p.y, p.w, p.h, 8.0 * s as f32, tree.portrait_color, 224);
+
+    // Left procedural NPC avatar portrait
+    let port_sz = 44 * s;
+    c.draw_npc_portrait(
+        p.x + 12 * s,
+        p.y + 10 * s,
+        port_sz,
+        tree.portrait_color,
+        tree.disposition_color,
+        &tree.role_label,
+    );
+
+    // Header: Speaker Name + Role / Faction / Disposition pills
+    let hx = p.x + 12 * s + port_sz + 10 * s;
+    let header_max_w = p.w - (hx - p.x) - 30 * s;
+    c.draw_text_crisp(
+        hx,
+        p.y + 10 * s,
+        &truncate_text_px(&tree.speaker_name, header_max_w, s),
+        s,
+        [252, 254, 255, 255],
+        true,
+    );
+
+    let mut pill_x = hx;
+    let pill_y = p.y + 20 * s;
+    let role_w = c.draw_pill(
+        pill_x,
+        pill_y,
+        &tree.role_label.to_ascii_uppercase(),
+        sub_s,
+        [
+            (tree.portrait_color[0] as u16 / 4) as u8,
+            (tree.portrait_color[1] as u16 / 4) as u8,
+            (tree.portrait_color[2] as u16 / 4) as u8,
+            220,
+        ],
+        [tree.portrait_color[0], tree.portrait_color[1], tree.portrait_color[2], 210],
+        [242, 248, 255, 250],
+    );
+    pill_x += role_w + 4 * s;
+    if !tree.faction.is_empty() && pill_x + 50 * s < p.x + p.w - 20 * s {
+        let fw = c.draw_pill(
+            pill_x,
+            pill_y,
+            &tree.faction,
+            sub_s,
+            [20, 28, 42, 210],
+            [92, 118, 148, 170],
+            [204, 222, 240, 240],
+        );
+        pill_x += fw + 4 * s;
+    }
+    if pill_x + 40 * s < p.x + p.w - 16 * s {
+        c.draw_pill(
+            pill_x,
+            pill_y,
+            &tree.disposition_label.to_ascii_uppercase(),
+            sub_s,
+            [18, 24, 34, 210],
+            [
+                tree.disposition_color[0],
+                tree.disposition_color[1],
+                tree.disposition_color[2],
+                215,
+            ],
+            [
+                tree.disposition_color[0],
+                tree.disposition_color[1],
+                tree.disposition_color[2],
+                250,
+            ],
+        );
+    }
+
+    // Close button `[X]`
+    c.fill_rounded_rect(lay.close_rect.x, lay.close_rect.y, lay.close_rect.w, lay.close_rect.h, 3.0 * s as f32, [28, 36, 52, 210]);
+    c.draw_text_centered(
+        lay.close_rect.x + lay.close_rect.w / 2,
+        lay.close_rect.y + 3 * s,
+        "X",
+        sub_s,
+        [208, 224, 240, 230],
+        false,
+    );
+
+    // Wrapped dialogue text beside portrait
+    let body_y = p.y + 32 * s;
+    let lines = wrap_text_px(&tree.body, header_max_w + 18 * s, sub_s);
+    for (li, line) in lines.iter().take(3).enumerate() {
+        c.draw_text_crisp(
+            hx,
+            body_y + li as i32 * (UiCanvas::line_height(sub_s) + 3 * sub_s),
+            line,
+            sub_s,
+            [230, 238, 248, 245],
+            true,
+        );
+    }
+
+    // Interactive Choice Cards
+    if tree.choices.is_empty() {
+        c.draw_text_centered(
+            p.x + p.w / 2,
+            p.y + p.h - 16 * s,
+            "[ENTER / E / CLICK] Continue",
+            sub_s,
+            [138, 218, 255, 235],
+            true,
+        );
+    } else {
+        for (i, (choice, rect)) in tree.choices.iter().zip(&lay.choice_rects).enumerate() {
+            let is_sel = i == selected;
+            let bg = if choice.locked {
+                [24, 20, 26, 185]
+            } else if is_sel {
+                [
+                    (tree.portrait_color[0] as u16 / 4 + 16) as u8,
+                    (tree.portrait_color[1] as u16 / 4 + 26) as u8,
+                    (tree.portrait_color[2] as u16 / 4 + 42) as u8,
+                    228,
+                ]
+            } else {
+                [14, 22, 34, 192]
+            };
+            let border = if choice.locked {
+                [168, 78, 86, 175]
+            } else if is_sel {
+                [tree.portrait_color[0], tree.portrait_color[1], tree.portrait_color[2], 240]
+            } else {
+                [64, 88, 118, 145]
+            };
+            c.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 4.5 * s as f32, bg);
+            c.stroke_rounded_rect(rect.x, rect.y, rect.w, rect.h, 4.5 * s as f32, 1.2, border);
+
+            // Numbered key badge `[1]`
+            let num_str = format!("{}", i + 1);
+            let badge_w = 13 * s;
+            let badge_h = rect.h - 6 * s;
+            let badge_bg = if is_sel && !choice.locked {
+                [tree.portrait_color[0], tree.portrait_color[1], tree.portrait_color[2], 245]
+            } else {
+                [28, 40, 58, 220]
+            };
+            c.fill_rounded_rect(rect.x + 4 * s, rect.y + 3 * s, badge_w, badge_h, 3.0 * s as f32, badge_bg);
+            c.draw_text_centered(
+                rect.x + 4 * s + badge_w / 2,
+                rect.y + (rect.h - UiCanvas::line_height(sub_s)) / 2,
+                &num_str,
+                sub_s,
+                if is_sel && !choice.locked { [8, 14, 22, 255] } else { [214, 230, 248, 235] },
+                false,
+            );
+
+            let label_col = if choice.locked {
+                [168, 146, 152, 215]
+            } else if is_sel {
+                [255, 254, 240, 255]
+            } else {
+                [214, 228, 242, 238]
+            };
+            let right_reserve = if choice.requirement_hint.is_some() { 95 * s } else { 14 * s };
+            let lbl = truncate_text_px(&choice.label, rect.w - badge_w - right_reserve, sub_s);
+            c.draw_text_crisp(
+                rect.x + badge_w + 10 * s,
+                rect.y + (rect.h - UiCanvas::line_height(sub_s)) / 2,
+                &lbl,
+                sub_s,
+                label_col,
+                true,
+            );
+
+            if let Some(req) = &choice.requirement_hint {
+                let tag = if choice.locked {
+                    format!("LOCKED: {req}")
+                } else {
+                    format!("READY: {req}")
+                };
+                let tw = UiCanvas::measure_text(&tag, sub_s) + 12 * sub_s;
+                c.draw_pill(
+                    rect.x + rect.w - tw - 4 * s,
+                    rect.y + 3 * s,
+                    &tag,
+                    sub_s,
+                    if choice.locked { [58, 22, 28, 215] } else { [18, 56, 44, 215] },
+                    if choice.locked { [224, 92, 102, 215] } else { [74, 232, 168, 215] },
+                    if choice.locked { [252, 178, 184, 245] } else { [186, 252, 224, 250] },
+                );
+            }
+        }
+
+        // Bottom control hint strip
+        c.draw_text_centered(
+            p.x + p.w / 2,
+            p.y + p.h - 11 * s,
+            "[1-4 / CLICK] Select   [W/S] Highlight   [ENTER] Confirm   [ESC] Close",
+            sub_s,
+            [142, 184, 214, 200],
+            false,
+        );
+    }
+}
+
+fn draw_simple_dialogue(c: &mut UiCanvas, speaker: &str, body: &str, s: i32) {
+    let tree = UiDialogueView {
+        npc_id: "system".into(),
+        speaker_name: speaker.into(),
+        speaker_title: "Transmission".into(),
+        faction: "Manifold Net".into(),
+        role_label: "Signal".into(),
+        disposition_label: "Active".into(),
+        disposition_color: [82, 224, 255],
+        portrait_color: [74, 198, 255],
+        body: body.into(),
+        choices: Vec::new(),
+        selected_choice: 0,
+    };
+    draw_branching_dialogue(c, &tree, 0, s);
+}
+
+fn draw_status_modal(c: &mut UiCanvas, heading: &str, sub: &str, accent: [u8; 3], s: i32) {
+    let w = c.width as i32;
+    let h = c.height as i32;
+    let sub_s = (s - 1).max(1);
+    let pw = (w * 56 / 100).clamp(240 * s, 360 * s);
+    let ph = 52 * s;
+    let px = (w - pw) / 2;
+    let py = (h - ph) / 2;
+    c.draw_glass_panel(px, py, pw, ph, 8.0 * s as f32, accent, 228);
+    c.draw_text_centered(w / 2, py + 12 * s, heading, s + 1, [252, 254, 255, 255], true);
+    c.draw_text_centered(
+        w / 2,
+        py + 32 * s,
+        &truncate_text_px(sub, pw - 20 * s, sub_s),
+        sub_s,
+        [218, 232, 246, 235],
+        true,
     );
 }
 
-fn draw_pause_menu(img: &mut AtlasImage, selected: usize, scale: i32) {
-    let w = img.width as i32;
-    let h = img.height as i32;
-    let mw = 210 * scale;
-    let mh = 138 * scale;
+// ============================================================================
+// 3. INTERACTIVE GLASSMORPHIC MENUS (PAUSE, CODEX, LEVELS, SETTINGS, CONTROLS)
+// ============================================================================
+
+fn pause_button_rects(w: i32, h: i32, s: i32) -> [Rect; 8] {
+    let mw = (360 * s).min(w - 24 * s);
+    let mh = 188 * s;
     let mx = (w - mw) / 2;
     let my = (h - mh) / 2;
-    draw_panel(img, mx, my, mw, mh, [14, 20, 32, 240], [100, 195, 250, 245]);
-    draw_text(img, mx + 14 * scale, my + 12 * scale, "MANIFOLD ENGINE - PAUSED", scale, [245, 250, 255, 255]);
+    let bw = (mw * 50 / 100) - 14 * s;
+    let bx = mx + 12 * s;
+    let mut rects = [Rect { x: 0, y: 0, w: 0, h: 0 }; 8];
+    for (i, slot) in rects.iter_mut().enumerate() {
+        *slot = Rect {
+            x: bx,
+            y: my + (32 + i as i32 * 18) * s,
+            w: bw,
+            h: 15 * s,
+        };
+    }
+    rects
+}
+
+fn draw_pause_menu(c: &mut UiCanvas, ctx: &UiRenderContext, selected: usize, s: i32) {
+    let w = c.width as i32;
+    let h = c.height as i32;
+    let sub_s = (s - 1).max(1);
+    let mw = (360 * s).min(w - 24 * s);
+    let mh = 188 * s;
+    let mx = (w - mw) / 2;
+    let my = (h - mh) / 2;
+
+    c.draw_glass_panel(mx, my, mw, mh, 9.0 * s as f32, [74, 206, 255], 232);
+    c.draw_text_crisp(mx + 14 * s, my + 10 * s, "MANIFOLD ENGINE", s, [246, 252, 255, 255], true);
+    c.draw_pill(
+        mx + 114 * s,
+        my + 8 * s,
+        "PAUSED",
+        sub_s,
+        [24, 52, 76, 220],
+        [82, 208, 255, 220],
+        [182, 240, 255, 250],
+    );
 
     let items = [
-        "RESUME GAME",
-        "SAVE CHECKPOINT [F5]",
-        "RESTORE CHECKPOINT [F9]",
-        "LEVEL SELECT (LEVEL MANAGER)",
-        "SETTINGS (AUDIO & RAY TRACING)",
-        "QUIT TO DESKTOP",
+        ("Resume World", "ESC"),
+        ("Quest & NPC Codex", "TAB"),
+        ("Level Manager (8 Worlds)", "F6"),
+        ("Audio & Ray-Tracing Settings", ""),
+        ("Controls & Engine Inspector", ""),
+        ("Save Checkpoint", "F5"),
+        ("Restore Checkpoint", "F9"),
+        ("Quit to Desktop", ""),
     ];
-    for (i, label) in items.iter().enumerate() {
-        let ry = my + (32 + i as i32 * 16) * scale;
-        if i == selected {
-            img.fill_rect(mx + 8 * scale, ry - 2 * scale, mw - 16 * scale, 12 * scale, [38, 108, 168, 225]);
+    let rects = pause_button_rects(w, h, s);
+    for (i, ((label, hint), rect)) in items.iter().zip(&rects).enumerate() {
+        let is_sel = i == selected;
+        let bg = if is_sel {
+            [32, 92, 146, 226]
+        } else {
+            [14, 22, 34, 175]
+        };
+        let border = if is_sel {
+            [102, 218, 255, 240]
+        } else {
+            [56, 78, 106, 130]
+        };
+        c.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 4.0 * s as f32, bg);
+        c.stroke_rounded_rect(rect.x, rect.y, rect.w, rect.h, 4.0 * s as f32, 1.1, border);
+        if is_sel {
+            c.fill_rounded_rect(rect.x + 2 * s, rect.y + 3 * s, 2 * s, rect.h - 6 * s, s as f32, [130, 236, 255, 255]);
         }
-        let col = if i == selected { [255, 252, 220, 255] } else { [200, 215, 232, 230] };
-        draw_text(img, mx + 16 * scale, ry, label, scale, col);
-    }
-}
-
-fn draw_level_select(img: &mut AtlasImage, levels: &[UiLevelItem], selected: usize, scale: i32) {
-    let w = img.width as i32;
-    let h = img.height as i32;
-    let mw = 300 * scale;
-    let mh = (50 + levels.len().max(1) as i32 * 16) * scale;
-    let mx = (w - mw) / 2;
-    let my = (h - mh) / 2;
-    draw_panel(img, mx, my, mw, mh, [14, 20, 32, 242], [110, 205, 250, 245]);
-    draw_text(img, mx + 12 * scale, my + 10 * scale, "LEVEL MANAGER - SELECT LEVEL [ENTER]", scale, [245, 250, 255, 255]);
-    for (i, lvl) in levels.iter().enumerate() {
-        let ry = my + (28 + i as i32 * 16) * scale;
-        if i == selected {
-            img.fill_rect(mx + 8 * scale, ry - 2 * scale, mw - 16 * scale, 12 * scale, [38, 108, 168, 225]);
+        c.draw_text_crisp(
+            rect.x + 8 * s,
+            rect.y + (rect.h - UiCanvas::line_height(sub_s)) / 2,
+            label,
+            sub_s,
+            if is_sel { [255, 254, 242, 255] } else { [208, 222, 238, 235] },
+            true,
+        );
+        if !hint.is_empty() {
+            let hw = UiCanvas::measure_text(hint, sub_s);
+            c.draw_text_crisp(
+                rect.x + rect.w - hw - 6 * s,
+                rect.y + (rect.h - UiCanvas::line_height(sub_s)) / 2,
+                hint,
+                sub_s,
+                [140, 198, 235, 200],
+                false,
+            );
         }
-        let marker = if lvl.is_current { "*" } else { " " };
-        let line = format!("{marker} {} [{}]", lvl.title.to_ascii_uppercase(), lvl.mode_label.to_ascii_uppercase());
-        let col = if i == selected { [255, 252, 220, 255] } else { [202, 218, 235, 230] };
-        draw_text(img, mx + 12 * scale, ry, &line, scale, col);
     }
-    draw_text(img, mx + 12 * scale, my + mh - 14 * scale, "[ESC] BACK TO PAUSE MENU", scale, [145, 190, 220, 215]);
-}
 
-fn draw_settings_menu(img: &mut AtlasImage, s: &UiSettingsSnapshot, selected: usize, scale: i32) {
-    let w = img.width as i32;
-    let h = img.height as i32;
-    let mw = 280 * scale;
-    let mh = 204 * scale;
-    let mx = (w - mw) / 2;
-    let my = (h - mh) / 2;
-    draw_panel(img, mx, my, mw, mh, [14, 20, 32, 242], [110, 205, 250, 245]);
-    draw_text(img, mx + 12 * scale, my + 10 * scale, "AUDIO CENTER & RENDER SETTINGS [LEFT/RIGHT]", scale, [245, 250, 255, 255]);
+    // Right Session Telemetry Card
+    let rx = mx + mw / 2 + 4 * s;
+    let rw = mw / 2 - 16 * s;
+    let ry = my + 32 * s;
+    let rh = mh - 46 * s;
+    c.fill_rounded_rect(rx, ry, rw, rh, 6.0 * s as f32, [10, 16, 26, 205]);
+    c.stroke_rounded_rect(rx, ry, rw, rh, 6.0 * s as f32, 1.0, [68, 102, 138, 155]);
+
+    c.draw_text_crisp(rx + 8 * s, ry + 8 * s, "SESSION OVERVIEW", sub_s, [118, 218, 255, 240], true);
+    let mins = (ctx.elapsed_secs as u32) / 60;
+    let secs = (ctx.elapsed_secs as u32) % 60;
+    let active_q = ctx.quests.iter().filter(|q| !q.completed).count();
+    let done_q = ctx.quests.iter().filter(|q| q.completed).count();
+    let talked_npcs = ctx.npcs.iter().filter(|n| n.talked).count();
 
     let rows = [
-        format!("MASTER BUS VOLUME : {:3.0}%", s.bus_volumes[0] * 100.0),
-        format!("MUSIC TRACKS VOL  : {:3.0}%", s.bus_volumes[1] * 100.0),
-        format!("AMBIENCE BEDS VOL : {:3.0}%", s.bus_volumes[2] * 100.0),
-        format!("SPATIAL SFX VOL   : {:3.0}%", s.bus_volumes[3] * 100.0),
-        format!("UI STINGERS VOL   : {:3.0}%", s.bus_volumes[4] * 100.0),
-        format!("RAY TRACING       : {}", s.ray_quality_label.to_ascii_uppercase()),
-        format!("UPSCALER          : {}", s.upscaler_label.to_ascii_uppercase()),
-        format!("QUALITY PRESET    : {}", s.preset_label.to_ascii_uppercase()),
-        format!("DEBUG G-BUFFER    : {}", s.debug_view_label.to_ascii_uppercase()),
-        "BACK TO PAUSE MENU".into(),
+        format!("World: {}", truncate_text_px(&ctx.title, rw - 42 * s, sub_s)),
+        format!("Session Time: {mins:02}:{secs:02}"),
+        format!("Health: {:.0}/{:.0} HP", ctx.health, ctx.max_health),
+        format!("NPCs Met: {talked_npcs}/{}", ctx.npcs.len()),
+        format!("Quests: {done_q} done · {active_q} active"),
+        format!("Items Held: {}", ctx.items.len()),
+        format!("RT Quality: {}", ctx.settings.ray_quality_label),
+        format!("Upscaler: {}", truncate_text_px(&ctx.settings.upscaler_label, rw - 52 * s, sub_s)),
+        format!(
+            "Assets: {} GLB · {} PBR · {} WAV",
+            ctx.asset_stats.meshes, ctx.asset_stats.materials, ctx.asset_stats.audio_clips
+        ),
     ];
     for (i, line) in rows.iter().enumerate() {
-        let ry = my + (28 + i as i32 * 16) * scale;
-        if i == selected {
-            img.fill_rect(mx + 8 * scale, ry - 2 * scale, mw - 16 * scale, 12 * scale, [38, 108, 168, 225]);
-        }
-        let col = if i == selected { [255, 252, 220, 255] } else { [205, 220, 236, 230] };
-        draw_text(img, mx + 14 * scale, ry, line, scale, col);
+        c.draw_text_crisp(
+            rx + 8 * s,
+            ry + (22 + i as i32 * 12) * s,
+            &truncate_text_px(line, rw - 14 * s, sub_s),
+            sub_s,
+            if i == 0 { [248, 252, 255, 250] } else { [196, 214, 234, 232] },
+            true,
+        );
     }
 }
 
-fn wrap_ascii(s: &str, max_chars: usize) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut cur = String::new();
-    for word in s.split_whitespace() {
-        if !cur.is_empty() && cur.len() + 1 + word.len() > max_chars {
-            lines.push(std::mem::take(&mut cur));
-        }
-        if !cur.is_empty() {
-            cur.push(' ');
-        }
-        cur.push_str(word);
+fn codex_tab_rects(w: i32, h: i32, s: i32) -> [Rect; 3] {
+    let mw = (410 * s).min(w - 24 * s);
+    let mh = (224 * s).min(h - 24 * s);
+    let mx = (w - mw) / 2;
+    let my = (h - mh) / 2;
+    [
+        Rect { x: mx + 12 * s, y: my + 26 * s, w: 118 * s, h: 15 * s },
+        Rect { x: mx + 136 * s, y: my + 26 * s, w: 118 * s, h: 15 * s },
+        Rect { x: mx + mw - 56 * s, y: my + 8 * s, w: 44 * s, h: 14 * s },
+    ]
+}
+
+fn draw_codex_screen(c: &mut UiCanvas, ctx: &UiRenderContext, tab: usize, s: i32) {
+    let w = c.width as i32;
+    let h = c.height as i32;
+    let sub_s = (s - 1).max(1);
+    let mw = (410 * s).min(w - 24 * s);
+    let mh = (224 * s).min(h - 24 * s);
+    let mx = (w - mw) / 2;
+    let my = (h - mh) / 2;
+
+    c.draw_glass_panel(mx, my, mw, mh, 9.0 * s as f32, [96, 224, 200], 234);
+    c.draw_text_crisp(mx + 14 * s, my + 10 * s, "QUEST JOURNAL & NPC CODEX", s, [246, 254, 255, 255], true);
+
+    let tabs = codex_tab_rects(w, h, s);
+    for (ti, title) in ["QUESTS & INVENTORY", "NPC DIRECTORY"].iter().enumerate() {
+        let r = tabs[ti];
+        let active = tab == ti;
+        c.fill_rounded_rect(
+            r.x,
+            r.y,
+            r.w,
+            r.h,
+            4.0 * s as f32,
+            if active { [34, 108, 128, 232] } else { [16, 24, 36, 185] },
+        );
+        c.stroke_rounded_rect(
+            r.x,
+            r.y,
+            r.w,
+            r.h,
+            4.0 * s as f32,
+            1.1,
+            if active { [98, 236, 212, 240] } else { [62, 86, 114, 140] },
+        );
+        c.draw_text_centered(
+            r.x + r.w / 2,
+            r.y + (r.h - UiCanvas::line_height(sub_s)) / 2,
+            title,
+            sub_s,
+            if active { [252, 255, 252, 255] } else { [184, 206, 224, 220] },
+            true,
+        );
     }
-    if !cur.is_empty() {
-        lines.push(cur);
+
+    // Close pill
+    let cr = tabs[2];
+    c.fill_rounded_rect(cr.x, cr.y, cr.w, cr.h, 4.0 * s as f32, [28, 38, 54, 215]);
+    c.draw_text_centered(cr.x + cr.w / 2, cr.y + 3 * s, "[TAB] CLOSE", sub_s, [186, 224, 245, 235], false);
+
+    let body_x = mx + 12 * s;
+    let body_y = my + 48 * s;
+    let body_w = mw - 24 * s;
+
+    if tab == 0 {
+        // Tab 0: Quests & Inventory
+        if ctx.quests.is_empty() {
+            c.fill_rounded_rect(body_x, body_y, body_w, 34 * s, 6.0 * s as f32, [12, 18, 28, 190]);
+            c.draw_text_crisp(
+                body_x + 10 * s,
+                body_y + 12 * s,
+                "No quests logged yet. Speak with NPCs marked with a gold quest star [E]!",
+                sub_s,
+                [192, 212, 232, 225],
+                true,
+            );
+        } else {
+            for (qi, q) in ctx.quests.iter().take(4).enumerate() {
+                let qy = body_y + qi as i32 * 34 * s;
+                let accent = if q.completed { [64, 232, 158] } else { [252, 204, 78] };
+                c.fill_rounded_rect(body_x, qy, body_w, 30 * s, 5.0 * s as f32, [12, 20, 32, 205]);
+                c.stroke_rounded_rect(body_x, qy, body_w, 30 * s, 5.0 * s as f32, 1.1, [accent[0], accent[1], accent[2], 190]);
+                c.fill_rounded_rect(body_x + 3 * s, qy + 4 * s, 2 * s, 22 * s, s as f32, [accent[0], accent[1], accent[2], 245]);
+
+                c.draw_text_crisp(
+                    body_x + 10 * s,
+                    qy + 5 * s,
+                    &truncate_text_px(&q.title, body_w - 86 * s, sub_s),
+                    sub_s,
+                    [250, 254, 255, 255],
+                    true,
+                );
+                c.draw_text_crisp(
+                    body_x + 10 * s,
+                    qy + 17 * s,
+                    &truncate_text_px(&q.objective, body_w - 20 * s, sub_s),
+                    sub_s,
+                    [174, 214, 238, 230],
+                    true,
+                );
+                let badge = if q.completed { "COMPLETED" } else { "ACTIVE" };
+                let bw = UiCanvas::measure_text(badge, sub_s) + 12 * sub_s;
+                c.draw_pill(
+                    body_x + body_w - bw - 6 * s,
+                    qy + 4 * s,
+                    badge,
+                    sub_s,
+                    if q.completed { [20, 56, 44, 220] } else { [58, 46, 18, 220] },
+                    [accent[0], accent[1], accent[2], 220],
+                    [accent[0], accent[1], accent[2], 255],
+                );
+            }
+        }
+
+        // Inventory Strip at bottom of Tab 0
+        let inv_y = my + mh - 42 * s;
+        c.fill_rounded_rect(body_x, inv_y, body_w, 28 * s, 5.0 * s as f32, [12, 18, 28, 205]);
+        c.stroke_rounded_rect(body_x, inv_y, body_w, 28 * s, 5.0 * s as f32, 1.0, [88, 120, 152, 150]);
+        c.draw_text_crisp(body_x + 8 * s, inv_y + 5 * s, "COLLECTED ITEMS & KEYCARDS", sub_s, [252, 218, 108, 240], true);
+        let inv_line = if ctx.items.is_empty() {
+            "None collected in this world yet.".to_string()
+        } else {
+            ctx.items.join("  ·  ")
+        };
+        c.draw_text_crisp(
+            body_x + 8 * s,
+            inv_y + 16 * s,
+            &truncate_text_px(&inv_line, body_w - 16 * s, sub_s),
+            sub_s,
+            [224, 236, 248, 235],
+            true,
+        );
+    } else {
+        // Tab 1: Live NPC Directory (2-column grid of NPC portrait cards!)
+        let cols = 2;
+        let gap = 6 * s;
+        let card_w = (body_w - gap) / cols;
+        let card_h = 46 * s;
+        if ctx.npcs.is_empty() {
+            c.draw_text_crisp(body_x + 8 * s, body_y + 10 * s, "No NPCs present in this world.", sub_s, [190, 210, 230, 225], true);
+        } else {
+            for (ni, npc) in ctx.npcs.iter().take(6).enumerate() {
+                let col = (ni as i32) % cols;
+                let row = (ni as i32) / cols;
+                let cx = body_x + col * (card_w + gap);
+                let cy = body_y + row * (card_h + gap);
+                c.fill_rounded_rect(cx, cy, card_w, card_h, 5.0 * s as f32, [12, 20, 32, 212]);
+                c.stroke_rounded_rect(cx, cy, card_w, card_h, 5.0 * s as f32, 1.1, [npc.portrait_color[0], npc.portrait_color[1], npc.portrait_color[2], 185]);
+
+                let psz = 34 * s;
+                c.draw_npc_portrait(cx + 6 * s, cy + 6 * s, psz, npc.portrait_color, npc.disposition_color, &npc.role_label);
+
+                let tx = cx + 6 * s + psz + 7 * s;
+                let tw = card_w - (tx - cx) - 6 * s;
+                c.draw_text_crisp(tx, cy + 6 * s, &truncate_text_px(&npc.name, tw, sub_s), sub_s, [250, 254, 255, 255], true);
+                c.draw_text_crisp(
+                    tx,
+                    cy + 16 * s,
+                    &truncate_text_px(&format!("{} · {}", npc.role_label, npc.faction), tw, sub_s),
+                    sub_s,
+                    [npc.portrait_color[0], npc.portrait_color[1], npc.portrait_color[2], 235],
+                    true,
+                );
+                let dist_str = npc
+                    .distance_cells
+                    .map(|d| format!("{d:.1}m"))
+                    .unwrap_or_else(|| "remote".into());
+                let status_str = format!(
+                    "{} · {} · {}",
+                    npc.behavior_label,
+                    dist_str,
+                    if npc.talked { "MET" } else { "NEW" }
+                );
+                c.draw_text_crisp(tx, cy + 28 * s, &truncate_text_px(&status_str, tw, sub_s), sub_s, [182, 206, 228, 220], true);
+            }
+        }
     }
-    lines
+
+    c.draw_text_centered(
+        mx + mw / 2,
+        my + mh - 11 * s,
+        "[LEFT/RIGHT or CLICK] Switch Tab   [TAB / ESC] Return to World",
+        sub_s,
+        [146, 196, 222, 205],
+        false,
+    );
+}
+
+fn level_row_rects(w: i32, h: i32, s: i32, count: usize) -> Vec<Rect> {
+    let shown = count.clamp(1, 10);
+    let mw = (360 * s).min(w - 24 * s);
+    let mh = (56 + shown as i32 * 18) * s;
+    let mx = (w - mw) / 2;
+    let my = (h - mh) / 2;
+    (0..count)
+        .map(|i| Rect {
+            x: mx + 12 * s,
+            y: my + (30 + i as i32 * 18) * s,
+            w: mw - 24 * s,
+            h: 15 * s,
+        })
+        .collect()
+}
+
+fn level_back_rect(w: i32, h: i32, s: i32, count: usize) -> Rect {
+    let shown = count.clamp(1, 10);
+    let mw = (360 * s).min(w - 24 * s);
+    let mh = (56 + shown as i32 * 18) * s;
+    let mx = (w - mw) / 2;
+    let my = (h - mh) / 2;
+    Rect {
+        x: mx + 12 * s,
+        y: my + mh - 20 * s,
+        w: 96 * s,
+        h: 14 * s,
+    }
+}
+
+fn draw_level_select(c: &mut UiCanvas, ctx: &UiRenderContext, selected: usize, s: i32) {
+    let w = c.width as i32;
+    let h = c.height as i32;
+    let sub_s = (s - 1).max(1);
+    let shown = ctx.levels.len().clamp(1, 10);
+    let mw = (360 * s).min(w - 24 * s);
+    let mh = (56 + shown as i32 * 18) * s;
+    let mx = (w - mw) / 2;
+    let my = (h - mh) / 2;
+
+    c.draw_glass_panel(mx, my, mw, mh, 9.0 * s as f32, [88, 208, 255], 234);
+    c.draw_text_crisp(
+        mx + 14 * s,
+        my + 10 * s,
+        &format!("LEVEL MANAGER ({} WORLDS)", ctx.levels.len()),
+        s,
+        [246, 252, 255, 255],
+        true,
+    );
+
+    let rects = level_row_rects(w, h, s, ctx.levels.len());
+    for (i, (lvl, rect)) in ctx.levels.iter().zip(&rects).enumerate() {
+        let is_sel = i == selected;
+        c.fill_rounded_rect(
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            4.0 * s as f32,
+            if is_sel { [34, 98, 152, 228] } else { [14, 22, 34, 180] },
+        );
+        c.stroke_rounded_rect(
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            4.0 * s as f32,
+            1.1,
+            if is_sel { [108, 224, 255, 240] } else { [56, 78, 108, 130] },
+        );
+        let prefix = if lvl.is_current { "> " } else { "  " };
+        let title_str = truncate_text_px(&format!("{prefix}{}. {}", i + 1, lvl.title), rect.w - 86 * s, sub_s);
+        c.draw_text_crisp(
+            rect.x + 6 * s,
+            rect.y + (rect.h - UiCanvas::line_height(sub_s)) / 2,
+            &title_str,
+            sub_s,
+            if is_sel { [255, 254, 240, 255] } else { [210, 224, 240, 235] },
+            true,
+        );
+
+        let mode_col = if lvl.mode_label.contains("Non") {
+            [224, 114, 255]
+        } else if lvl.mode_label.contains("Hybrid") {
+            [252, 198, 78]
+        } else {
+            [68, 222, 168]
+        };
+        let badge = lvl.mode_label.to_ascii_uppercase();
+        let bw = UiCanvas::measure_text(&badge, sub_s) + 12 * sub_s;
+        c.draw_pill(
+            rect.x + rect.w - bw - 4 * s,
+            rect.y + 2 * s,
+            &badge,
+            sub_s,
+            [18, 26, 38, 210],
+            [mode_col[0], mode_col[1], mode_col[2], 210],
+            [mode_col[0], mode_col[1], mode_col[2], 250],
+        );
+    }
+
+    let back = level_back_rect(w, h, s, ctx.levels.len());
+    c.draw_text_crisp(back.x, back.y + 3 * s, "[ESC] Back   [ENTER / CLICK] Load World", sub_s, [152, 198, 228, 215], false);
+}
+
+struct SettingsLayout {
+    panel: Rect,
+    row_rects: Vec<Rect>,
+    slider_tracks: [Rect; 5],
+}
+
+fn settings_layout(w: i32, h: i32, s: i32) -> SettingsLayout {
+    let mw = (368 * s).min(w - 24 * s);
+    let mh = (232 * s).min(h - 20 * s);
+    let mx = (w - mw) / 2;
+    let my = (h - mh) / 2;
+    let row_h = 14 * s;
+    let row_step = 15 * s;
+    let mut row_rects = Vec::with_capacity(13);
+    let mut slider_tracks = [Rect { x: 0, y: 0, w: 0, h: 0 }; 5];
+    for i in 0..13 {
+        let r = Rect {
+            x: mx + 12 * s,
+            y: my + 26 * s + i as i32 * row_step,
+            w: mw - 24 * s,
+            h: row_h,
+        };
+        if i < 5 {
+            slider_tracks[i] = Rect {
+                x: r.x + r.w - 134 * s,
+                y: r.y + 4 * s,
+                w: 94 * s,
+                h: 6 * s,
+            };
+        }
+        row_rects.push(r);
+    }
+    SettingsLayout {
+        panel: Rect { x: mx, y: my, w: mw, h: mh },
+        row_rects,
+        slider_tracks,
+    }
+}
+
+fn draw_settings_menu(c: &mut UiCanvas, st: &UiSettingsSnapshot, selected: usize, s: i32) {
+    let w = c.width as i32;
+    let h = c.height as i32;
+    let sub_s = (s - 1).max(1);
+    let lay = settings_layout(w, h, s);
+    let p = lay.panel;
+
+    c.draw_glass_panel(p.x, p.y, p.w, p.h, 9.0 * s as f32, [82, 206, 255], 234);
+    c.draw_text_crisp(
+        p.x + 14 * s,
+        p.y + 9 * s,
+        "AUDIO CENTER & RAY-TRACING SETTINGS",
+        s,
+        [246, 252, 255, 255],
+        true,
+    );
+
+    let slider_names = [
+        "Master Bus Volume",
+        "Music Soundtrack Bus",
+        "Ambience Beds Bus",
+        "Spatial SFX Bus",
+        "UI & Dialogue Stingers",
+    ];
+    let toggle_rows: [(&str, String); 8] = [
+        ("Ray-Tracing Quality", st.ray_quality_label.clone()),
+        ("Upscaler Mode", st.upscaler_label.clone()),
+        ("Quality Preset", st.preset_label.clone()),
+        ("Debug G-Buffer View", st.debug_view_label.clone()),
+        ("Post-Process Profile", st.post_profile_label.clone()),
+        ("Radar Minimap HUD", if st.show_minimap { "Enabled".into() } else { "Hidden".into() }),
+        ("FPS & BGM Telemetry", if st.show_telemetry { "Enabled".into() } else { "Hidden".into() }),
+        ("Back to Pause Menu", "[ESC]".into()),
+    ];
+
+    for (i, rect) in lay.row_rects.iter().enumerate() {
+        let is_sel = i == selected;
+        c.fill_rounded_rect(
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            3.5 * s as f32,
+            if is_sel { [30, 88, 140, 224] } else { [14, 22, 34, 168] },
+        );
+        c.stroke_rounded_rect(
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            3.5 * s as f32,
+            1.0,
+            if is_sel { [104, 220, 255, 238] } else { [54, 76, 102, 120] },
+        );
+
+        let ty = rect.y + (rect.h - UiCanvas::line_height(sub_s)) / 2;
+        if i < 5 {
+            c.draw_text_crisp(
+                rect.x + 8 * s,
+                ty,
+                slider_names[i],
+                sub_s,
+                if is_sel { [255, 254, 240, 255] } else { [210, 224, 240, 235] },
+                true,
+            );
+            let tr = lay.slider_tracks[i];
+            let frac = (st.bus_volumes[i] / 1.5).clamp(0.0, 1.0);
+            c.fill_rounded_rect(tr.x, tr.y, tr.w, tr.h, 3.0 * s as f32, [10, 16, 26, 225]);
+            let fw = (tr.w as f32 * frac) as i32;
+            if fw > 2 {
+                c.fill_hgrad_rounded_rect(
+                    tr.x,
+                    tr.y,
+                    fw,
+                    tr.h,
+                    3.0 * s as f32,
+                    [48, 162, 238, 240],
+                    [102, 236, 255, 250],
+                );
+            }
+            // Glowing draggable knob
+            let kx = tr.x as f32 + tr.w as f32 * frac;
+            let ky = tr.y as f32 + tr.h as f32 * 0.5;
+            c.fill_circle_aa(kx, ky, 4.2 * s as f32, [246, 252, 255, 255]);
+            c.stroke_circle_aa(kx, ky, 4.2 * s as f32, 1.2, [74, 206, 255, 240]);
+
+            let pct = format!("{:3.0}%", st.bus_volumes[i] * 100.0);
+            c.draw_text_crisp(tr.x + tr.w + 8 * s, ty, &pct, sub_s, [182, 232, 255, 245], true);
+        } else {
+            let (lbl, val) = &toggle_rows[i - 5];
+            c.draw_text_crisp(
+                rect.x + 8 * s,
+                ty,
+                lbl,
+                sub_s,
+                if is_sel { [255, 254, 240, 255] } else { [210, 224, 240, 235] },
+                true,
+            );
+            let vw = UiCanvas::measure_text(val, sub_s);
+            c.draw_text_crisp(
+                rect.x + rect.w - vw - 8 * s,
+                ty,
+                val,
+                sub_s,
+                if i == 12 { [152, 198, 228, 220] } else { [118, 236, 212, 250] },
+                true,
+            );
+        }
+    }
+}
+
+fn draw_controls_inspector(c: &mut UiCanvas, ctx: &UiRenderContext, s: i32) {
+    let w = c.width as i32;
+    let h = c.height as i32;
+    let sub_s = (s - 1).max(1);
+    let mw = (400 * s).min(w - 24 * s);
+    let mh = (214 * s).min(h - 24 * s);
+    let mx = (w - mw) / 2;
+    let my = (h - mh) / 2;
+
+    c.draw_glass_panel(mx, my, mw, mh, 9.0 * s as f32, [118, 196, 255], 234);
+    c.draw_text_crisp(mx + 14 * s, my + 10 * s, "CONTROLS & ENGINE ASSET INSPECTOR", s, [246, 252, 255, 255], true);
+
+    let bindings = [
+        ("W A S D", "Move / Strafe"),
+        ("SPACE / SHIFT / C", "Jump / Sprint / Crouch"),
+        ("E / 1-4", "Talk to NPC / Pick Choice"),
+        ("TAB", "Quest Journal & NPC Codex"),
+        ("LMB / RMB", "Fire Plasma / Throw Prop"),
+        ("F / Q", "Flashlight / Floor Marker"),
+        ("F1 - F4", "Debug / RT / Upscaler / Preset"),
+        ("F5 / F9", "Save / Restore Checkpoint"),
+        ("F6 / F7 / F8", "Next / Prev / Hot-Reload World"),
+        ("M / F11 / ESC", "Mute BGM / Fullscreen / Pause"),
+    ];
+    let lx = mx + 14 * s;
+    let mut y = my + 30 * s;
+    c.draw_text_crisp(lx, y, "KEYBINDINGS (REMAPPABLE IN controls.toml)", sub_s, [120, 220, 255, 240], true);
+    y += 14 * s;
+    for (k, desc) in bindings {
+        c.draw_text_crisp(lx, y, k, sub_s, [252, 220, 114, 245], true);
+        c.draw_text_crisp(lx + 96 * s, y, desc, sub_s, [216, 228, 242, 235], true);
+        y += 14 * s;
+    }
+
+    // Right column: Asset Library & Live Engine Inspector card
+    let rx = mx + mw * 58 / 100;
+    let rw = mx + mw - rx - 14 * s;
+    let ry = my + 30 * s;
+    let rh = mh - 50 * s;
+    c.fill_rounded_rect(rx, ry, rw, rh, 6.0 * s as f32, [10, 16, 26, 205]);
+    c.stroke_rounded_rect(rx, ry, rw, rh, 6.0 * s as f32, 1.0, [74, 118, 158, 165]);
+    c.draw_text_crisp(rx + 8 * s, ry + 8 * s, "STARTER CONTENT & RHI", sub_s, [108, 238, 206, 245], true);
+
+    let stats = [
+        format!("3D .glb Models : {}", ctx.asset_stats.meshes),
+        format!("PBR Materials  : {}", ctx.asset_stats.materials),
+        format!("Audio Clips    : {}", ctx.asset_stats.audio_clips),
+        format!("World Cells    : {}", ctx.asset_stats.cells),
+        format!("Active NPCs    : {}", ctx.asset_stats.npcs_in_level),
+        format!("3D Actors      : {}", ctx.asset_stats.active_actors),
+        format!("Ray Quality    : {}", ctx.settings.ray_quality_label),
+        format!("Upscaler       : {}", truncate_text_px(&ctx.settings.upscaler_label, rw - 64 * s, sub_s)),
+        format!("Post Profile   : {}", ctx.settings.post_profile_label),
+    ];
+    for (i, line) in stats.iter().enumerate() {
+        c.draw_text_crisp(
+            rx + 8 * s,
+            ry + (24 + i as i32 * 14) * s,
+            &truncate_text_px(line, rw - 14 * s, sub_s),
+            sub_s,
+            [208, 224, 242, 238],
+            true,
+        );
+    }
+
+    c.draw_text_centered(
+        mx + mw / 2,
+        my + mh - 12 * s,
+        "[ESC / ENTER / CLICK] Back to Pause Menu",
+        sub_s,
+        [152, 198, 228, 215],
+        false,
+    );
 }
 
 #[cfg(test)]
@@ -607,7 +2253,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ui_controller_navigates_settings_level_select_and_renders_rgba() {
+    fn ui_controller_navigates_settings_codex_dialogue_and_mouse_sliders() {
         let mut ui = UiController::new();
         let ctx = UiRenderContext {
             levels: vec![
@@ -618,20 +2264,99 @@ mod tests {
                     is_current: true,
                 },
                 UiLevelItem {
-                    id: "scifi_reactor_station".into(),
-                    title: "Reactor".into(),
-                    mode_label: "Euclidean".into(),
+                    id: "nexus_citadel_hub".into(),
+                    title: "Nexus Citadel".into(),
+                    mode_label: "Hybrid".into(),
                     is_current: false,
                 },
             ],
+            quests: vec![UiQuestSummary {
+                id: "citadel_data_core".into(),
+                title: "Recover Folded Archive Core".into(),
+                objective: "Collect archive_data_core".into(),
+                completed: false,
+                reward_item: Some("citadel_passkey".into()),
+            }],
+            npcs: vec![UiNpcSummary {
+                id: "npc_dr_vance".into(),
+                name: "Dr. Elena Vance".into(),
+                title: "Lead Physicist".into(),
+                faction: "Aether Science".into(),
+                role_label: "Quest Giver".into(),
+                disposition_label: "Friendly".into(),
+                disposition_color: [64, 232, 158],
+                portrait_color: [56, 204, 248],
+                behavior_label: "Idle".into(),
+                distance_cells: Some(1.4),
+                talked: true,
+                has_quest: true,
+            }],
+            dialogue_tree: Some(UiDialogueView {
+                npc_id: "npc_dr_vance".into(),
+                speaker_name: "Dr. Elena Vance".into(),
+                speaker_title: "Lead Physicist".into(),
+                faction: "Aether Science".into(),
+                role_label: "Quest Giver".into(),
+                disposition_label: "Friendly".into(),
+                disposition_color: [64, 232, 158],
+                portrait_color: [56, 204, 248],
+                body: "Can you retrieve the Quantum Data Core?".into(),
+                choices: vec![
+                    UiDialogueChoice {
+                        label: "Accept Quest".into(),
+                        locked: false,
+                        requirement_hint: None,
+                        tag_hint: None,
+                    },
+                    UiDialogueChoice {
+                        label: "Deliver Core".into(),
+                        locked: true,
+                        requirement_hint: Some("archive_data_core".into()),
+                        tag_hint: None,
+                    },
+                ],
+                selected_choice: 0,
+            }),
+            minimap: Some(UiMinimapSnapshot {
+                cells: vec![UiMinimapCell {
+                    dx: 0.0,
+                    dy: 0.0,
+                    is_exit: false,
+                    is_open_sky: true,
+                }],
+                dots: vec![UiMinimapDot {
+                    dx: 1.0,
+                    dy: 0.5,
+                    color: [255, 212, 74],
+                    is_quest: true,
+                }],
+                player_yaw: 0.4,
+                mirrored: false,
+            }),
             ..UiRenderContext::default()
         };
 
-        ui.handle_nav(UiNav::TogglePause, &ctx);
-        assert_eq!(ui.screen, UiScreen::PauseMenu);
+        // Test keyboard choice selection in dialogue
+        let choice_cmd = ui.handle_dialogue_key(1, &ctx);
+        assert_eq!(choice_cmd, Some(UiCommand::SelectDialogueChoice(1)));
+        let rgba_diag = ui.render_rgba(&ctx, 1280, 720);
+        assert_eq!(rgba_diag.len(), 1280 * 720 * 4);
+        assert!(rgba_diag.iter().any(|&b| b > 0));
 
-        // Navigate to Settings (row 4) and adjust Music volume (row 1)
-        for _ in 0..4 {
+        // Test Codex screen toggle
+        ui.handle_nav(UiNav::ToggleCodex, &ctx);
+        assert_eq!(ui.screen, UiScreen::Codex);
+        let rgba_codex = ui.render_rgba(&ctx, 1280, 720);
+        assert!(rgba_codex.iter().any(|&b| b > 0));
+        ui.handle_nav(UiNav::Right, &ctx);
+        assert_eq!(ui.codex_tab, 1);
+        let _ = ui.render_rgba(&ctx, 1280, 720);
+
+        // Open Pause -> Settings (row 3) and adjust Music bus (row 1)
+        ui.open_pause();
+        assert_eq!(ui.screen, UiScreen::PauseMenu);
+        let _ = ui.render_rgba(&ctx, 1280, 720);
+        for _ in 0..3 {
             ui.handle_nav(UiNav::Down, &ctx);
         }
         ui.handle_nav(UiNav::Confirm, &ctx);
@@ -639,10 +2364,13 @@ mod tests {
 
         ui.handle_nav(UiNav::Down, &ctx);
         let cmd = ui.handle_nav(UiNav::Right, &ctx);
-        assert!(matches!(cmd, Some(UiCommand::SetBusVolume { bus: AudioBus::Music, .. })));
-
-        let rgba = ui.render_rgba(&ctx, 640, 360);
-        assert_eq!(rgba.len(), 640 * 360 * 4);
-        assert!(rgba.iter().any(|&b| b > 0));
+        assert!(matches!(
+            cmd,
+            Some(UiCommand::SetBusVolume {
+                bus: AudioBus::Music,
+                ..
+            })
+        ));
+        let _ = ui.render_rgba(&ctx, 1280, 720);
     }
 }

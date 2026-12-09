@@ -1,0 +1,39 @@
+id = "warm_tavern_hearth"
+display_name = "Warm Sanctuary Hearth"
+description = "Cozy candlelit mahogany and stone hall atmosphere"
+post_profile = "cinematic_filmic"
+fog_color = [
+    0.06,
+    0.04,
+    0.025,
+]
+fog_density = 0.045
+light_color = [
+    1.0,
+    0.86,
+    0.64,
+]
+
+[sky]
+enabled = false
+zenith_color = [
+    0.1,
+    0.24,
+    0.58,
+]
+horizon_color = [
+    0.55,
+    0.7,
+    0.88,
+]
+sun_dir = [
+    0.4472136,
+    0.35777086,
+    0.8198916,
+]
+sun_color = [
+    1.0,
+    0.96,
+    0.88,
+]
+sun_intensity = 2.6

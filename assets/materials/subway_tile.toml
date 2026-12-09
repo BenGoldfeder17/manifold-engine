@@ -1,0 +1,25 @@
+id = 38
+slug = "subway_tile"
+category = "architectural"
+display_name = "Glossy Beveled Ceramic Subway Tile"
+base_color = [
+    0.91,
+    0.92,
+    0.93,
+]
+secondary_color = [
+    0.46,
+    0.48,
+    0.52,
+]
+roughness = 0.16
+metallic = 0.02
+normal_strength = 1.7
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/subway_tile_albedo.png"
+normal_map = "textures/subway_tile_normal.png"
+orm_map = "textures/subway_tile_orm.png"

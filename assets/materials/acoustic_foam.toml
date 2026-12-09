@@ -1,0 +1,25 @@
+id = 37
+slug = "acoustic_foam"
+category = "interior"
+display_name = "Studio Charcoal Pyramid Acoustic Foam"
+base_color = [
+    0.14,
+    0.15,
+    0.17,
+]
+secondary_color = [
+    0.07,
+    0.08,
+    0.09,
+]
+roughness = 0.96
+metallic = 0.0
+normal_strength = 2.7
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/acoustic_foam_albedo.png"
+normal_map = "textures/acoustic_foam_normal.png"
+orm_map = "textures/acoustic_foam_orm.png"

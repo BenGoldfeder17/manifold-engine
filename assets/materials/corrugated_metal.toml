@@ -1,0 +1,25 @@
+id = 46
+slug = "corrugated_metal"
+category = "metals"
+display_name = "Ribbed Galvanized Corrugated Warehouse Sheet"
+base_color = [
+    0.56,
+    0.6,
+    0.64,
+]
+secondary_color = [
+    0.34,
+    0.38,
+    0.42,
+]
+roughness = 0.36
+metallic = 0.86
+normal_strength = 2.5
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/corrugated_metal_albedo.png"
+normal_map = "textures/corrugated_metal_normal.png"
+orm_map = "textures/corrugated_metal_orm.png"
