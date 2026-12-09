@@ -1,0 +1,357 @@
+name = "Pantheon Classical Marble Museum"
+geometry_mode = "euclidean"
+seed = 512
+unit_meters = 2.0
+post_profile = "clean_modern"
+fog_color = [
+    0.09,
+    0.07,
+    0.06,
+]
+fog_density = 0.018
+light_color = [
+    1.0,
+    0.95,
+    0.86,
+]
+triggers = []
+doors = []
+rules = []
+
+[sky]
+enabled = true
+zenith_color = [
+    0.16,
+    0.26,
+    0.54,
+]
+horizon_color = [
+    0.94,
+    0.6,
+    0.36,
+]
+sun_dir = [
+    0.74,
+    0.44,
+    0.508,
+]
+sun_color = [
+    1.0,
+    0.8,
+    0.56,
+]
+sun_intensity = 2.9
+
+[spawn]
+room = "grand_rotunda"
+x = 0.7
+y = 2.5
+yaw_deg = 0.0
+
+[[rooms]]
+id = "grand_rotunda"
+width = 5
+depth = 5
+floor_z = 0.0
+ceil_z = 1.85
+floor_mat = "checker_tile"
+wall_mat = "marble_white"
+ceil_mat = "dark_walnut"
+open_sky = false
+light_every = 2
+zone = 0
+pillars = [
+    [
+    1,
+    1,
+],
+    [
+    4,
+    1,
+],
+    [
+    1,
+    4,
+],
+    [
+    4,
+    4,
+],
+]
+props = []
+decals = []
+
+[[rooms]]
+id = "sculpture_garden"
+width = 5
+depth = 5
+floor_z = 0.0
+ceil_z = 2.1
+floor_mat = "grass_turf"
+wall_mat = "terracotta"
+ceil_mat = "sky"
+open_sky = true
+light_every = 0
+zone = 1
+pillars = []
+props = []
+
+[[rooms.decals]]
+x = 2
+y = 1
+kind = "puddle"
+seed = 4
+
+[[rooms]]
+id = "noir_gallery"
+width = 3
+depth = 5
+floor_z = 0.0
+ceil_z = 1.65
+floor_mat = "parquet_wood"
+wall_mat = "marble_black"
+ceil_mat = "ceil_tile"
+open_sky = false
+light_every = 2
+zone = 2
+pillars = []
+decals = []
+
+[[rooms.props]]
+x = 1
+y = 4
+kind = "bench"
+rotation_quarter_turns = 0
+
+[[connections]]
+from_room = "grand_rotunda"
+from_side = "east"
+from_offset = 2
+to_room = "sculpture_garden"
+to_side = "west"
+to_offset = 2
+length = 1
+kind = "arch"
+flip = false
+dz = 0.0
+one_way = false
+
+[[connections]]
+from_room = "sculpture_garden"
+from_side = "east"
+from_offset = 2
+to_room = "noir_gallery"
+to_side = "west"
+to_offset = 2
+length = 1
+kind = "wide"
+flip = false
+dz = 0.0
+one_way = false
+
+[[exits]]
+room = "noir_gallery"
+side = "east"
+offset = 2
+exit_sign = true
+
+[[signs]]
+room = "grand_rotunda"
+side = "north"
+offset = 2
+decor = "room_plaque"
+seed = 2
+
+[[showcases]]
+name = "rotunda_hall"
+
+[showcases.pose]
+room = "grand_rotunda"
+x = 0.7
+y = 2.5
+yaw_deg = 0.0
+
+[[showcases]]
+name = "garden_fountain_view"
+
+[showcases.pose]
+room = "sculpture_garden"
+x = 0.7
+y = 2.5
+yaw_deg = 0.0
+
+[[actors]]
+id = "rotunda_pedestal_south"
+archetype = "static_prop"
+room = "grand_rotunda"
+x = 2.5
+y = 1.4
+z_offset = 0.0
+yaw_deg = 0.0
+scale = 1.0
+mesh_asset = "spiral_pedestal"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "rotunda_pedestal_north"
+archetype = "static_prop"
+room = "grand_rotunda"
+x = 2.5
+y = 3.6
+z_offset = 0.0
+yaw_deg = 0.0
+scale = 1.0
+mesh_asset = "spiral_pedestal"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "rotunda_statue"
+archetype = "static_prop"
+room = "grand_rotunda"
+x = 3.6
+y = 2.5
+z_offset = 0.0
+yaw_deg = 180.0
+scale = 1.05
+mesh_asset = "mannequin_pawn"
+tag = "sculpture"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "garden_fountain"
+archetype = "static_prop"
+room = "sculpture_garden"
+x = 2.5
+y = 2.5
+z_offset = 0.0
+yaw_deg = 0.0
+scale = 1.0
+mesh_asset = "fountain_basin"
+audio_asset = "footstep_water_splash"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "garden_pine_sw"
+archetype = "static_prop"
+room = "sculpture_garden"
+x = 0.9
+y = 0.9
+z_offset = 0.0
+yaw_deg = 15.0
+scale = 1.0
+mesh_asset = "pine_tree"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "garden_pine_ne"
+archetype = "static_prop"
+room = "sculpture_garden"
+x = 4.1
+y = 4.1
+z_offset = 0.0
+yaw_deg = -35.0
+scale = 1.0
+mesh_asset = "pine_tree"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "garden_boulder"
+archetype = "static_prop"
+room = "sculpture_garden"
+x = 4.0
+y = 1.0
+z_offset = 0.0
+yaw_deg = 50.0
+scale = 1.0
+mesh_asset = "boulder_rock"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "noir_obelisk"
+archetype = "animated_prop"
+room = "noir_gallery"
+x = 1.5
+y = 1.2
+z_offset = 0.0
+yaw_deg = 0.0
+scale = 1.0
+mesh_asset = "obelisk_core"
+tag = "exhibit"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[lights]]
+id = "noir_gallery_accent"
+room = "noir_gallery"
+x = 1.5
+y = 1.2
+z = 0.85
+color = [
+    1.0,
+    0.82,
+    0.34,
+]
+intensity = 3.0
+radius = 4.5
+flicker = 0.04
+spot_dir = [
+    0.0,
+    0.0,
+    0.0,
+]
+spot_cos = 0.0

@@ -1,0 +1,25 @@
+mouse_sensitivity = 0.0024
+gamepad_look_speed = 2.35
+gamepad_deadzone = 0.16
+invert_y = false
+
+[bindings]
+move_forward = ["KeyW", "ArrowUp"]
+move_backward = ["KeyS", "ArrowDown"]
+move_left = ["KeyA", "ArrowLeft"]
+move_right = ["KeyD", "ArrowRight"]
+jump = ["Space", "GamepadSouth"]
+sprint = ["ShiftLeft", "ShiftRight", "GamepadLeftThumb"]
+crouch = ["ControlLeft", "KeyC", "GamepadEast"]
+primary_fire = ["MouseLeft", "GamepadRightTrigger"]
+secondary_throw = ["MouseRight", "KeyG", "GamepadLeftTrigger"]
+interact = ["KeyE", "GamepadWest"]
+flashlight = ["KeyF", "GamepadNorth"]
+drop_marker = ["KeyQ", "GamepadDPadDown"]
+pause = ["Escape", "GamepadStart"]
+quick_save = ["F5"]
+quick_load = ["F9"]
+next_level = ["F6", "PageDown"]
+prev_level = ["F7", "PageUp"]
+hot_reload = ["F8"]
+mute_music = ["KeyM"]

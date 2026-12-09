@@ -1,0 +1,63 @@
+campaign_title = "Manifold Multi-Genre Showcase Campaign"
+start_level = "euclidean_facility"
+auto_advance_on_exit = true
+
+[[levels]]
+id = "euclidean_facility"
+title = "Aether Euclidean Research Facility"
+path = "levels/euclidean_facility.toml"
+geometry_mode = "euclidean"
+music_track = "track_aether_ambient_synth"
+ambience_track = "ambient_wind_courtyard"
+next_level = "scifi_reactor_station"
+description = "Strict 3D Euclidean open-sky research courtyard & laboratory hall"
+
+[[levels]]
+id = "scifi_reactor_station"
+title = "Helios Sci-Fi Orbital Reactor Station"
+path = "levels/scifi_reactor_station.toml"
+geometry_mode = "euclidean"
+music_track = "track_helios_cyber_pulse"
+ambience_track = "ambient_reactor_drone"
+next_level = "medieval_arcane_sanctum"
+description = "Euclidean sci-fi orbital fusion reactor chamber, sentry turrets, and stasis cryo-medbay"
+
+[[levels]]
+id = "medieval_arcane_sanctum"
+title = "Eldritch Non-Euclidean Arcane Sanctum"
+path = "levels/medieval_arcane_sanctum.toml"
+geometry_mode = "hybrid"
+music_track = "track_arcane_cathedral_choir"
+ambience_track = "ambient_dungeon_rumble"
+next_level = "classical_marble_museum"
+description = "Hybrid non-Euclidean sandstone temple, glowing rune vault, and impossible TARDIS reliquary"
+
+[[levels]]
+id = "classical_marble_museum"
+title = "Pantheon Classical Marble Museum"
+path = "levels/classical_marble_museum.toml"
+geometry_mode = "euclidean"
+music_track = "track_marble_classical_arp"
+ambience_track = "ambient_wind_courtyard"
+next_level = "industrial_warehouse_yard"
+description = "Euclidean Carrara & Nero Marquina marble rotunda with golden-hour open-sky sculpture garden"
+
+[[levels]]
+id = "industrial_warehouse_yard"
+title = "Foundry Industrial Warehouse & Freight Yard"
+path = "levels/industrial_warehouse_yard.toml"
+geometry_mode = "euclidean"
+music_track = "track_industrial_foundry_beat"
+ambience_track = "ambient_wind_courtyard"
+next_level = "non_euclidean_backrooms"
+description = "Euclidean brick warehouse loading bay and open-sky asphalt freight yard"
+
+[[levels]]
+id = "non_euclidean_backrooms"
+title = "Liminal Non-Euclidean Threshold"
+path = "levels/non_euclidean_backrooms.toml"
+geometry_mode = "non_euclidean"
+music_track = "track_liminal_tape_drone"
+ambience_track = "ambient_fluorescent_hum"
+next_level = "euclidean_facility"
+description = "Non-Euclidean liminal Backrooms with Möbius mirror loop & TARDIS pocket chamber"

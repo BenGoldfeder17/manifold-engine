@@ -1,0 +1,524 @@
+name = "Helios Sci-Fi Orbital Reactor Station"
+geometry_mode = "euclidean"
+seed = 2084
+unit_meters = 2.0
+post_profile = "high_contrast_sci_fi"
+fog_color = [
+    0.02,
+    0.05,
+    0.09,
+]
+fog_density = 0.032
+light_color = [
+    0.84,
+    0.96,
+    1.0,
+]
+
+[sky]
+enabled = false
+zenith_color = [
+    0.1,
+    0.24,
+    0.58,
+]
+horizon_color = [
+    0.55,
+    0.7,
+    0.88,
+]
+sun_dir = [
+    0.4472136,
+    0.35777086,
+    0.8198916,
+]
+sun_color = [
+    1.0,
+    0.96,
+    0.88,
+]
+sun_intensity = 2.6
+
+[spawn]
+room = "docking_airlock"
+x = 0.6
+y = 2.5
+yaw_deg = 0.0
+
+[[rooms]]
+id = "docking_airlock"
+width = 3
+depth = 5
+floor_z = 0.0
+ceil_z = 1.55
+floor_mat = "diamond_plate"
+wall_mat = "scifi_hull"
+ceil_mat = "ceil_tile"
+open_sky = false
+light_every = 2
+zone = 0
+pillars = []
+
+[[rooms.props]]
+x = 1
+y = 0
+kind = "locker_bank"
+rotation_quarter_turns = 0
+
+[[rooms.decals]]
+x = 2
+y = 2
+kind = "hazard_box"
+seed = 0
+
+[[rooms]]
+id = "reactor_chamber"
+width = 5
+depth = 5
+floor_z = 0.0
+ceil_z = 1.9
+floor_mat = "carbon_fiber"
+wall_mat = "scifi_hull"
+ceil_mat = "ceil_tile"
+open_sky = false
+light_every = 2
+zone = 1
+pillars = [
+    [
+    1,
+    1,
+],
+    [
+    4,
+    1,
+],
+    [
+    1,
+    4,
+],
+    [
+    4,
+    4,
+],
+]
+props = []
+
+[[rooms.decals]]
+x = 2
+y = 2
+kind = "hazard_box"
+seed = 2
+
+[[rooms]]
+id = "cryo_medbay"
+width = 5
+depth = 3
+floor_z = 0.0
+ceil_z = 1.55
+floor_mat = "white_tile"
+wall_mat = "glass_panel"
+ceil_mat = "ceil_tile"
+open_sky = false
+light_every = 2
+zone = 2
+pillars = []
+props = []
+decals = []
+
+[[connections]]
+from_room = "docking_airlock"
+from_side = "east"
+from_offset = 2
+to_room = "reactor_chamber"
+to_side = "west"
+to_offset = 2
+length = 1
+kind = "wide"
+flip = false
+dz = 0.0
+one_way = false
+
+[[connections]]
+from_room = "reactor_chamber"
+from_side = "east"
+from_offset = 2
+to_room = "cryo_medbay"
+to_side = "west"
+to_offset = 1
+length = 1
+kind = "door"
+flip = false
+dz = 0.0
+one_way = false
+
+[[exits]]
+room = "cryo_medbay"
+side = "east"
+offset = 1
+exit_sign = true
+
+[[signs]]
+room = "docking_airlock"
+side = "north"
+offset = 1
+decor = "control_panel"
+seed = 0
+
+[[signs]]
+room = "reactor_chamber"
+side = "north"
+offset = 2
+decor = "biohazard_sign"
+seed = 1
+
+[[showcases]]
+name = "reactor_core_view"
+
+[showcases.pose]
+room = "reactor_chamber"
+x = 0.6
+y = 2.5
+yaw_deg = 0.0
+
+[[actors]]
+id = "airlock_bot"
+archetype = "animated_prop"
+room = "docking_airlock"
+x = 1.6
+y = 3.8
+z_offset = 0.0
+yaw_deg = -90.0
+scale = 1.0
+mesh_asset = "security_bot"
+audio_asset = "terminal_chime"
+tag = "patrol"
+
+[actors.physics]
+mass = 45.0
+restitution = 0.25
+health = 80.0
+destructible = true
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "clearance_card"
+archetype = "animated_prop"
+room = "docking_airlock"
+x = 2.2
+y = 1.2
+z_offset = 0.0
+yaw_deg = 0.0
+scale = 1.0
+mesh_asset = "keycard_badge"
+audio_asset = "keycard_pickup"
+tag = "pickup"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "fusion_reactor"
+archetype = "animated_prop"
+room = "reactor_chamber"
+x = 2.5
+y = 2.5
+z_offset = 0.0
+yaw_deg = 0.0
+scale = 1.0
+mesh_asset = "energy_reactor"
+audio_asset = "ambient_reactor_drone"
+tag = "reactor_core"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "sentry_south"
+archetype = "animated_prop"
+room = "reactor_chamber"
+x = 2.4
+y = 0.8
+z_offset = 0.0
+yaw_deg = 135.0
+scale = 1.0
+mesh_asset = "defense_turret"
+audio_asset = "laser_turret_pulse"
+tag = "turret"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.1
+health = 60.0
+destructible = true
+explosive_radius = 2.0
+explosive_force = 10.0
+
+[[actors]]
+id = "sentry_north"
+archetype = "animated_prop"
+room = "reactor_chamber"
+x = 2.4
+y = 4.2
+z_offset = 0.0
+yaw_deg = -135.0
+scale = 1.0
+mesh_asset = "defense_turret"
+audio_asset = "laser_turret_pulse"
+tag = "turret"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.1
+health = 60.0
+destructible = true
+explosive_radius = 2.0
+explosive_force = 10.0
+
+[[actors]]
+id = "spare_battery"
+archetype = "static_prop"
+room = "reactor_chamber"
+x = 4.1
+y = 1.2
+z_offset = 0.0
+yaw_deg = 0.0
+scale = 1.0
+mesh_asset = "power_battery"
+audio_asset = "powerup_collect"
+tag = "pickup"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "cryo_alpha"
+archetype = "static_prop"
+room = "cryo_medbay"
+x = 1.6
+y = 0.6
+z_offset = 0.0
+yaw_deg = 0.0
+scale = 1.0
+mesh_asset = "cryo_pod"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "cryo_beta"
+archetype = "static_prop"
+room = "cryo_medbay"
+x = 3.4
+y = 0.6
+z_offset = 0.0
+yaw_deg = 0.0
+scale = 1.0
+mesh_asset = "cryo_pod"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "medbay_holo"
+archetype = "animated_prop"
+room = "cryo_medbay"
+x = 2.5
+y = 2.4
+z_offset = 0.0
+yaw_deg = -90.0
+scale = 1.0
+mesh_asset = "holo_terminal"
+audio_asset = "terminal_chime"
+tag = "interactable"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "medbay_kit"
+archetype = "static_prop"
+room = "cryo_medbay"
+x = 0.8
+y = 2.3
+z_offset = 0.0
+yaw_deg = 20.0
+scale = 1.0
+mesh_asset = "medkit_case"
+audio_asset = "powerup_collect"
+tag = "pickup"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[lights]]
+id = "fusion_core_cyan"
+room = "reactor_chamber"
+x = 2.5
+y = 2.5
+z = 0.72
+color = [
+    0.14,
+    0.88,
+    1.0,
+]
+intensity = 4.0
+radius = 6.0
+flicker = 0.06
+spot_dir = [
+    0.0,
+    0.0,
+    0.0,
+]
+spot_cos = 0.0
+
+[[lights]]
+id = "sentry_south_red"
+room = "reactor_chamber"
+x = 2.4
+y = 0.8
+z = 0.58
+color = [
+    1.0,
+    0.22,
+    0.12,
+]
+intensity = 1.8
+radius = 3.0
+flicker = 0.12
+spot_dir = [
+    0.0,
+    0.0,
+    0.0,
+]
+spot_cos = 0.0
+
+[[lights]]
+id = "cryo_medbay_teal"
+room = "cryo_medbay"
+x = 2.5
+y = 1.5
+z = 0.85
+color = [
+    0.22,
+    0.9,
+    0.82,
+]
+intensity = 2.4
+radius = 4.5
+flicker = 0.02
+spot_dir = [
+    0.0,
+    0.0,
+    0.0,
+]
+spot_cos = 0.0
+
+[[triggers]]
+id = "reactor_entry"
+room = "reactor_chamber"
+x = 1.0
+y = 2.5
+radius = 0.95
+once = true
+event_tag = "entered_reactor"
+
+[[doors]]
+id = "medbay_bulkhead"
+room = "reactor_chamber"
+side = "east"
+offset = 2
+locked = true
+open = false
+required_item = "clearance_card"
+open_kind = "door"
+closed_kind = "wall"
+
+[[rules]]
+id = "pickup_keycard_unlocks_medbay"
+once = true
+
+[rules.when]
+type = "on_actor_interacted"
+actor_id = "clearance_card"
+
+[[rules.actions]]
+type = "give_item"
+item = "clearance_card"
+
+[[rules.actions]]
+type = "unlock_door"
+door_id = "medbay_bulkhead"
+
+[[rules.actions]]
+type = "open_door"
+door_id = "medbay_bulkhead"
+
+[[rules.actions]]
+type = "play_sfx"
+slug = "door_hydraulic_open"
+
+[[rules.actions]]
+type = "show_message"
+text = "CLEARANCE CARD ACQUIRED — CRYO-MEDBAY BULKHEAD OPENED"
+duration = 4.0
+
+[[rules.actions]]
+type = "set_objective"
+text = "PASS THROUGH REACTOR CHAMBER TO CRYO-MEDBAY EXIT"
+
+[[rules]]
+id = "medkit_heal"
+once = true
+
+[rules.when]
+type = "on_actor_interacted"
+actor_id = "medbay_kit"
+
+[[rules.actions]]
+type = "heal_player"
+amount = 50.0
+
+[[rules.actions]]
+type = "play_sfx"
+slug = "powerup_collect"
+
+[[rules.actions]]
+type = "show_message"
+text = "MEDKIT APPLIED (+50 HEALTH)"
+duration = 2.8

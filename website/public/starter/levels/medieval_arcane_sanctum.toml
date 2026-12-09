@@ -1,0 +1,437 @@
+name = "Eldritch Non-Euclidean Arcane Sanctum"
+geometry_mode = "hybrid"
+seed = 777
+unit_meters = 2.0
+post_profile = "cinematic_filmic"
+fog_color = [
+    0.06,
+    0.032,
+    0.02,
+]
+fog_density = 0.048
+light_color = [
+    1.0,
+    0.84,
+    0.6,
+]
+signs = []
+triggers = []
+doors = []
+
+[sky]
+enabled = false
+zenith_color = [
+    0.1,
+    0.24,
+    0.58,
+]
+horizon_color = [
+    0.55,
+    0.7,
+    0.88,
+]
+sun_dir = [
+    0.4472136,
+    0.35777086,
+    0.8198916,
+]
+sun_color = [
+    1.0,
+    0.96,
+    0.88,
+]
+sun_intensity = 2.6
+
+[spawn]
+room = "sandstone_nave"
+x = 0.6
+y = 2.5
+yaw_deg = 0.0
+
+[[rooms]]
+id = "sandstone_nave"
+width = 3
+depth = 5
+floor_z = 0.0
+ceil_z = 1.7
+floor_mat = "cobblestone"
+wall_mat = "sandstone"
+ceil_mat = "wood_planks"
+open_sky = false
+light_every = 2
+zone = 0
+pillars = []
+props = []
+
+[[rooms.decals]]
+x = 1
+y = 2
+kind = "rune_circle"
+seed = 0
+
+[[rooms.decals]]
+x = 2
+y = 1
+kind = "moss_patch"
+seed = 1
+
+[[rooms]]
+id = "ember_vault"
+width = 5
+depth = 5
+floor_z = 0.0
+ceil_z = 1.85
+floor_mat = "granite"
+wall_mat = "brick"
+ceil_mat = "dark_walnut"
+open_sky = false
+light_every = 2
+zone = 1
+pillars = [
+    [
+    1,
+    1,
+],
+    [
+    4,
+    1,
+],
+    [
+    1,
+    4,
+],
+    [
+    4,
+    4,
+],
+]
+props = []
+
+[[rooms.decals]]
+x = 2
+y = 2
+kind = "rune_circle"
+seed = 3
+
+[[rooms.decals]]
+x = 3
+y = 2
+kind = "scorch_mark"
+seed = 1
+
+[[rooms]]
+id = "tardis_reliquary"
+width = 5
+depth = 3
+floor_z = 0.0
+ceil_z = 1.75
+floor_mat = "checker_tile"
+wall_mat = "marble_black"
+ceil_mat = "gold_leaf"
+open_sky = false
+light_every = 2
+zone = 2
+pillars = [
+    [
+    2,
+    1,
+],
+    [
+    3,
+    2,
+],
+]
+props = []
+
+[[rooms.decals]]
+x = 2
+y = 1
+kind = "rune_circle"
+seed = 5
+
+[[connections]]
+from_room = "sandstone_nave"
+from_side = "east"
+from_offset = 2
+to_room = "ember_vault"
+to_side = "west"
+to_offset = 2
+length = 1
+kind = "arch"
+flip = false
+dz = 0.0
+one_way = false
+
+[[connections]]
+from_room = "sandstone_nave"
+from_side = "north"
+from_offset = 1
+to_room = "tardis_reliquary"
+to_side = "south"
+to_offset = 2
+length = 1
+kind = "arch"
+flip = true
+dz = 0.0
+one_way = false
+
+[[exits]]
+room = "tardis_reliquary"
+side = "north"
+offset = 2
+exit_sign = false
+
+[[showcases]]
+name = "arcane_altar_view"
+
+[showcases.pose]
+room = "ember_vault"
+x = 0.6
+y = 2.5
+yaw_deg = 0.0
+
+[[actors]]
+id = "nave_crystals"
+archetype = "static_prop"
+room = "sandstone_nave"
+x = 2.3
+y = 0.7
+z_offset = 0.0
+yaw_deg = 40.0
+scale = 1.0
+mesh_asset = "crystal_cluster"
+audio_asset = "ambient_dungeon_rumble"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "nave_torch"
+archetype = "animated_prop"
+room = "sandstone_nave"
+x = 0.35
+y = 3.9
+z_offset = 0.75
+yaw_deg = 0.0
+scale = 1.0
+mesh_asset = "wall_torch"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "vault_altar"
+archetype = "static_prop"
+room = "ember_vault"
+x = 2.5
+y = 2.5
+z_offset = 0.0
+yaw_deg = 0.0
+scale = 1.0
+mesh_asset = "ancient_altar"
+tag = "altar"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "excalibur_stone"
+archetype = "static_prop"
+room = "ember_vault"
+x = 3.9
+y = 2.5
+z_offset = 0.0
+yaw_deg = 180.0
+scale = 1.0
+mesh_asset = "sword_in_stone"
+audio_asset = "powerup_collect"
+tag = "relic"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "chest_south"
+archetype = "static_prop"
+room = "ember_vault"
+x = 2.5
+y = 0.65
+z_offset = 0.0
+yaw_deg = 90.0
+scale = 1.0
+mesh_asset = "treasure_chest"
+tag = "loot"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "chest_north"
+archetype = "static_prop"
+room = "ember_vault"
+x = 2.5
+y = 4.35
+z_offset = 0.0
+yaw_deg = -90.0
+scale = 1.0
+mesh_asset = "treasure_chest"
+tag = "loot"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "reliquary_obelisk"
+archetype = "animated_prop"
+room = "tardis_reliquary"
+x = 2.5
+y = 1.5
+z_offset = 0.0
+yaw_deg = 0.0
+scale = 1.0
+mesh_asset = "obelisk_core"
+audio_asset = "mirror_chirality_flip"
+tag = "objective_beacon"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[lights]]
+id = "nave_torch_fire"
+room = "sandstone_nave"
+x = 0.45
+y = 3.9
+z = 1.05
+color = [
+    1.0,
+    0.5,
+    0.14,
+]
+intensity = 3.4
+radius = 5.0
+flicker = 0.3
+spot_dir = [
+    0.0,
+    0.0,
+    0.0,
+]
+spot_cos = 0.0
+
+[[lights]]
+id = "nave_crystal_violet"
+room = "sandstone_nave"
+x = 2.3
+y = 0.7
+z = 0.48
+color = [
+    0.68,
+    0.26,
+    1.0,
+]
+intensity = 2.8
+radius = 4.2
+flicker = 0.08
+spot_dir = [
+    0.0,
+    0.0,
+    0.0,
+]
+spot_cos = 0.0
+
+[[lights]]
+id = "altar_amber_glow"
+room = "ember_vault"
+x = 2.5
+y = 2.5
+z = 0.9
+color = [
+    1.0,
+    0.68,
+    0.22,
+]
+intensity = 3.6
+radius = 5.5
+flicker = 0.16
+spot_dir = [
+    0.0,
+    0.0,
+    0.0,
+]
+spot_cos = 0.0
+
+[[lights]]
+id = "reliquary_gold_pulse"
+room = "tardis_reliquary"
+x = 2.5
+y = 1.5
+z = 0.78
+color = [
+    1.0,
+    0.8,
+    0.25,
+]
+intensity = 3.2
+radius = 5.0
+flicker = 0.1
+spot_dir = [
+    0.0,
+    0.0,
+    0.0,
+]
+spot_cos = 0.0
+
+[[rules]]
+id = "claim_excalibur"
+once = true
+
+[rules.when]
+type = "on_actor_interacted"
+actor_id = "excalibur_stone"
+
+[[rules.actions]]
+type = "give_item"
+item = "arcane_blade"
+
+[[rules.actions]]
+type = "show_dialogue"
+speaker = "ANCIENT SANCTUM"
+text = "The blade resonates with the impossible North Archway. Enter the TARDIS Reliquary."
+
+[[rules.actions]]
+type = "play_sfx"
+slug = "powerup_collect"
