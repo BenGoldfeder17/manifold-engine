@@ -329,7 +329,7 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
     albedo = texel.rgb;
     rough = 0.75;
     gloss = 0.05;
-    emissive = texel.rgb * sp.shape.z * 1.6;
+    emissive = srgb_to_lin(texel.rgb) * sp.shape.z * 1.6;
   } else {
     let uvm = surface_uv_and_mat(c, hit_surf, hit_pos, geom_n, hit_index);
     let lk = cell_light(c);
@@ -400,7 +400,7 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
           let dtex = textureLoad(t_decor_atlas, dp, 0);
           albedo = mix(albedo, dtex.rgb, dtex.a);
           if (dec_id == DECOR_EXIT_SIGN || dec_id == DECOR_FIRE_ALARM || dec_id == DECOR_NEON_SIGN || dec_id == DECOR_MEDBAY_CROSS || dec_id == DECOR_STAINED_ROSE || dec_id == DECOR_AIRLOCK_STATUS) {
-            emissive = emissive + dtex.rgb * dtex.a * 2.2;
+            emissive = emissive + srgb_to_lin(dtex.rgb) * dtex.a * 2.2;
           }
         }
       }
@@ -428,7 +428,7 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
           } else {
             albedo = mix(albedo, dtex.rgb, dtex.a * 0.88);
             if (dcl == DECAL_RUNE_CIRCLE || dcl == DECAL_SUMMON_SIGIL || dcl == DECAL_ENERGY_SCORCH || dcl == DECAL_ACID_POOL || dcl == DECAL_JUMP_CHEVRON || dcl == DECAL_MAGIC_ARRAY) {
-              emissive = emissive + dtex.rgb * dtex.a * 2.0;
+              emissive = emissive + srgb_to_lin(dtex.rgb) * dtex.a * 2.0;
             }
           }
         }
