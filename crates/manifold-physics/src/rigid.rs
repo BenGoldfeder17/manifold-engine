@@ -2,12 +2,13 @@
 //! force fields (buoyancy, low-G, wind, vortex, jump pads), constraints (ropes, springs, rails, motors),
 //! gravity-gun object carrying, shatter debris, swept projectiles, raycast hitboxes, radial explosions, and triggers.
 
-use crate::character::{CharacterEnv, DEFAULT_GRAVITY};
+use crate::character::{CharacterEnv, CharacterPhysics, DEFAULT_GRAVITY};
 use crate::constraints::{ConstraintId, PhysicsConstraint, solve_constraints};
 use crate::fields::{FieldSample, ForceField, sample_fields_at};
 use crate::materials::surface_physics;
-use manifold_core::consts::mat;
+use manifold_core::consts::{STEP_MAX, mat};
 use manifold_core::march::{Surf, march, snap_to_edge};
+use manifold_core::motion::{Body as MotionBody, try_move};
 use manifold_core::rng::Rng;
 use manifold_core::solid::{cell_boxes, edge_blocks};
 use manifold_core::topo::{V2, Xf, edge_coords, exit_edge, pass_sight, unfold, xf_of};
@@ -88,6 +89,14 @@ pub struct RigidBody {
     pub lifetime: Option<f32>,
     #[serde(default)]
     pub in_water: bool,
+    /// When `true` (the default) the player cannot walk through this body
+    /// (see [`PhysicsWorld::separate_player_from_bodies`]). Pickups clear it.
+    #[serde(default = "default_true")]
+    pub blocks_player: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl RigidBody {
@@ -124,6 +133,7 @@ impl RigidBody {
             is_debris: false,
             lifetime: None,
             in_water: false,
+            blocks_player: true,
         }
     }
 
@@ -158,6 +168,7 @@ impl RigidBody {
             is_debris: false,
             lifetime: None,
             in_water: false,
+            blocks_player: true,
         }
     }
 
@@ -196,6 +207,7 @@ impl RigidBody {
             is_debris: true,
             lifetime: Some(lifetime.max(0.5)),
             in_water: false,
+            blocks_player: true,
         }
     }
 
@@ -646,6 +658,91 @@ impl PhysicsWorld {
         best
     }
 
+    /// Push the player's cylinder out of every rigid body it still overlaps (static hitboxes such as
+    /// NPCs and turrets, and crates that could not be pushed any further), sliding along walls and
+    /// through portals with [`try_move`]. The player's velocity into each body is removed.
+    ///
+    /// Bodies the player stands on or can step onto (top within `STEP_MAX`), debris, the carried
+    /// body and bodies with `blocks_player == false` are ignored. Returns the corrected pose; when
+    /// the push crosses a portal, `phys` (velocity, `z`, wall normal) is carried into the new chart.
+    pub fn separate_player_from_bodies(
+        &self,
+        world: &World,
+        pose: Pose,
+        phys: &mut CharacterPhysics,
+        radius: f32,
+        height: f32,
+    ) -> Pose {
+        if (pose.cell as usize) >= world.len() || self.bodies.is_empty() {
+            return pose;
+        }
+        let unfolded = unfold(world, pose.cell, 1, 12, pass_sight);
+        let mut push = [0.0f32; 2];
+        for b in &self.bodies {
+            if b.is_debris || !b.blocks_player || Some(b.id) == self.carried_body {
+                continue;
+            }
+            let Some(u) = unfolded.iter().find(|u| u.cell == b.pose.cell) else {
+                continue;
+            };
+            let bh = b.shape.height();
+            let b_xy = u.to_root.point([b.pose.x, b.pose.y]);
+            let b_z = b.z + u.to_root.dz;
+            let top = b_z + bh;
+            // Standing on it, landing on it, stepping over it, or passing underneath it.
+            if bh <= STEP_MAX || phys.z >= top - 0.14 || phys.z + height <= b_z {
+                continue;
+            }
+            let dx = pose.x - b_xy[0];
+            let dy = pose.y - b_xy[1];
+            let min_d = radius + b.shape.radius_xy();
+            let d2 = dx * dx + dy * dy;
+            if d2 >= min_d * min_d {
+                continue;
+            }
+            let dist = d2.sqrt();
+            let n = if dist > 1e-4 {
+                [dx / dist, dy / dist]
+            } else {
+                [-pose.yaw.cos(), -pose.yaw.sin()]
+            };
+            let pen = min_d - dist;
+            push[0] += n[0] * pen;
+            push[1] += n[1] * pen;
+            let vn = phys.vel[0] * n[0] + phys.vel[1] * n[1];
+            if vn < 0.0 {
+                phys.vel[0] -= n[0] * vn;
+                phys.vel[1] -= n[1] * vn;
+            }
+        }
+        if push[0].abs() < 1e-6 && push[1].abs() < 1e-6 {
+            return pose;
+        }
+        let mv = try_move(
+            world,
+            pose.cell,
+            [pose.x, pose.y],
+            push,
+            MotionBody { radius, height },
+        );
+        let mut out = pose;
+        out.cell = mv.cell;
+        out.x = mv.p[0];
+        out.y = mv.p[1];
+        if mv.cell != pose.cell || mv.xf != Xf::IDENTITY {
+            out.yaw = mv.xf.yaw(pose.yaw);
+            out.mirror ^= mv.xf.mirror;
+            let v = mv.xf.dir([phys.vel[0], phys.vel[1]]);
+            phys.vel[0] = v[0];
+            phys.vel[1] = v[1];
+            phys.z += mv.xf.dz;
+            if let Some(wn) = phys.wall_normal {
+                phys.wall_normal = Some(mv.xf.dir(wn));
+            }
+        }
+        out
+    }
+
     /// Sample all active force fields and dynamic crate floors for the player controller.
     pub fn sample_player_environment(
         &mut self,
@@ -1038,7 +1135,13 @@ impl PhysicsWorld {
                         continue;
                     }
                     let inv_sum = a.inv_mass() + b.inv_mass();
-                    if inv_sum <= 0.0 || (a.sleeping && b.sleeping) {
+                    // Static hitboxes are always flagged asleep but can be moved by gameplay
+                    // (NPCs, stalkers), so a pair with one of them is never skipped as "both asleep".
+                    let a_kinematic = a.inv_mass() == 0.0;
+                    let b_kinematic = b.inv_mass() == 0.0;
+                    if inv_sum <= 0.0
+                        || (a.sleeping && b.sleeping && !a_kinematic && !b_kinematic)
+                    {
                         continue;
                     }
                     if (a.pose.cell as usize) >= world.len() || (b.pose.cell as usize) >= world.len() {
@@ -1078,6 +1181,16 @@ impl PhysicsWorld {
                     let xy_pen = min_d - dist;
                     let ima = a.inv_mass();
                     let imb = b.inv_mass();
+                    // A kinematic hitbox pushing sideways into a sleeping body wakes it.
+                    let side_contact = z_overlap >= xy_pen * 0.85 + 0.06;
+                    if (a_kinematic || b_kinematic) && side_contact && xy_pen > 0.005 {
+                        for body in [&mut *a, &mut *b] {
+                            if body.sleeping && body.inv_mass() > 0.0 {
+                                body.wake();
+                                events.push(PhysicsEvent::BodyWoke { body_id: body.id });
+                            }
+                        }
+                    }
                     let share_a = ima / inv_sum;
                     let share_b = imb / inv_sum;
 

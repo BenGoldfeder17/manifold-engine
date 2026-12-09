@@ -412,6 +412,76 @@ mod tests {
     }
 
     #[test]
+    fn the_player_is_pushed_out_of_a_static_hitbox_instead_of_walking_through_it() {
+        let world = make_mobius_portal_corridor();
+        let cell = world.meta.spawn.cell;
+        let mut pw = PhysicsWorld::new();
+        pw.add_body(RigidBody::static_hitbox(
+            0,
+            Some("npc:guard".into()),
+            Pose::new(cell, 0.5, 0.5, 0.0),
+            0.0,
+            ColliderShape::Cylinder {
+                radius: 0.20,
+                height: 0.95,
+            },
+        ));
+        let mut phys = CharacterPhysics::default();
+        phys.vel = [1.5, 0.0, 0.0];
+        let pose = Pose::new(cell, 0.40, 0.5, 0.0);
+        let out = pw.separate_player_from_bodies(&world, pose, &mut phys, 0.18, 0.92);
+        let d = ((out.x - 0.5).powi(2) + (out.y - 0.5).powi(2)).sqrt();
+        assert!(d >= 0.379, "player must end outside the hitbox, distance {d}");
+        assert!(phys.vel[0] <= 1e-4, "velocity into the hitbox must be removed, got {:?}", phys.vel);
+
+        // A body the player stands on top of does not push them sideways.
+        let mut on_top = CharacterPhysics {
+            z: 0.95,
+            ..CharacterPhysics::default()
+        };
+        let kept = pw.separate_player_from_bodies(&world, pose, &mut on_top, 0.18, 0.92);
+        assert_eq!(kept, pose);
+    }
+
+    #[test]
+    fn a_moving_static_hitbox_wakes_and_pushes_a_sleeping_crate() {
+        let world = make_mobius_portal_corridor();
+        let cell = world.meta.spawn.cell;
+        let mut pw = PhysicsWorld::new();
+        let crate_id = pw.add_body(RigidBody::dynamic_prop(
+            0,
+            None,
+            Pose::new(cell, 0.5, 0.5, 0.0),
+            0.0,
+            ColliderShape::Box {
+                half_extents: [0.15, 0.15, 0.15],
+            },
+            10.0,
+            0.1,
+        ));
+        let away = Pose::new(13, 0.5, 0.5, 0.0);
+        for _ in 0..90 {
+            pw.step(&world, away, 0.0, [0.0; 3], 0.18, 0.92, 1.0 / 60.0);
+        }
+        assert!(pw.body(crate_id).unwrap().sleeping);
+        // An NPC hitbox walks into the sleeping crate.
+        pw.add_body(RigidBody::static_hitbox(
+            0,
+            Some("npc:walker".into()),
+            Pose::new(cell, 0.25, 0.5, 0.0),
+            0.0,
+            ColliderShape::Cylinder {
+                radius: 0.20,
+                height: 0.95,
+            },
+        ));
+        pw.step(&world, away, 0.0, [0.0; 3], 0.18, 0.92, 1.0 / 60.0);
+        let c = pw.body(crate_id).unwrap();
+        assert!(c.pose.x > 0.55, "the crate must be pushed out of the NPC, x = {}", c.pose.x);
+        assert!(!c.sleeping, "the pushed crate must wake");
+    }
+
+    #[test]
     fn wall_jump_double_jump_and_low_g_gravity_zone() {
         let world = make_mobius_portal_corridor();
         let mut pose = Pose::new(0, 0.24, 0.5, 0.0); // close to West wall of cell 0
