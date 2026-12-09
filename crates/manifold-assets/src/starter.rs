@@ -163,6 +163,18 @@ impl AssetRegistry {
         let mut reg = Self::builtin_starter();
         reg.root_dir = Some(assets_dir.to_path_buf());
 
+        // Read optional `assets/assets.toml` metadata so custom `.glb` models preserve exact target_height/category/description.
+        let manifest_mesh_meta: HashMap<String, (f32, String, String)> = fs::read_to_string(assets_dir.join("assets.toml"))
+            .ok()
+            .and_then(|raw| toml::from_str::<AssetManifest>(&raw).ok())
+            .map(|m| {
+                m.meshes
+                    .into_iter()
+                    .map(|e| (e.id, (e.target_height, e.category, e.description)))
+                    .collect()
+            })
+            .unwrap_or_default();
+
         let meshes_dir = assets_dir.join("meshes");
         if let Ok(entries) = fs::read_dir(&meshes_dir) {
             let mut paths: Vec<PathBuf> = entries
@@ -188,12 +200,14 @@ impl AssetRegistry {
                 {
                     continue;
                 }
-                let (target_h, cat, desc) = reg
-                    .mesh_lookup
+                let (target_h, cat, desc) = manifest_mesh_meta
                     .get(stem)
-                    .map(|&i| {
-                        let m = &reg.meshes[i];
-                        (m.target_height, m.category.clone(), m.description.clone())
+                    .cloned()
+                    .or_else(|| {
+                        reg.mesh_lookup.get(stem).map(|&i| {
+                            let m = &reg.meshes[i];
+                            (m.target_height, m.category.clone(), m.description.clone())
+                        })
                     })
                     .unwrap_or_else(|| (0.85, "custom".into(), format!("Custom glTF mesh '{stem}'")));
                 if let Ok(mut loaded) =
@@ -207,6 +221,33 @@ impl AssetRegistry {
                         let idx = reg.meshes.len();
                         reg.mesh_lookup.insert(stem.to_string(), idx);
                         reg.meshes.push(loaded);
+                    }
+                }
+            }
+        }
+
+        // Auto-compile any declarative mesh recipes in `assets/recipes/meshes/*.toml` so editing a
+        // recipe TOML updates live animated geometry immediately with zero manual build step!
+        let recipe_meshes_dir = assets_dir.join("recipes/meshes");
+        if let Ok(entries) = fs::read_dir(&recipe_meshes_dir) {
+            let mut rpaths: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("toml"))
+                .collect();
+            rpaths.sort();
+            for rpath in rpaths {
+                if let Ok(raw) = fs::read_to_string(&rpath)
+                    && let Ok(recipe) = toml::from_str::<crate::forge::MeshRecipe>(&raw)
+                    && let Ok(compiled) = recipe.compile()
+                {
+                    let id = compiled.id.clone();
+                    if let Some(&idx) = reg.mesh_lookup.get(&id) {
+                        reg.meshes[idx] = compiled;
+                    } else {
+                        let idx = reg.meshes.len();
+                        reg.mesh_lookup.insert(id, idx);
+                        reg.meshes.push(compiled);
                     }
                 }
             }

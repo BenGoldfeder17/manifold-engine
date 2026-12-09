@@ -16,6 +16,7 @@
 
 pub mod atlas;
 pub mod bvh;
+pub mod forge;
 pub mod gltf_mesh;
 pub mod materials;
 pub mod materials_ext;
@@ -35,6 +36,15 @@ pub use bvh::{
     BVH_SENTINEL, BuiltBvh, CpuMeshHit, GpuBvhNode, GpuMeshInst, GpuMeshTri,
     INST_FLAG_HIGHLIGHTED, INST_FLAG_MIRRORED, INST_FLAG_PORTAL_DUP, MESH_TEX_SIZE, MeshGpuFrame,
     NO_MESH_TEX, append_bvh_to_frame, build_bvh, cpu_ray_mesh_in_cell, place_bvh_instance_in_world,
+};
+pub use forge::{
+    ForgeBuildSummary, ForgedPbrOutput, MaterialRecipe, MeshNodeRecipe, MeshPartRecipe,
+    MeshRecipe, MusicRecipe, NpcCreateParams, SfxRecipe, asset_schema_example,
+    build_material_recipe, build_mesh_recipe, build_music_recipe, build_recipes, build_sfx_recipe,
+    create_level_asset, create_npc_asset, create_sky_asset, encode_music_recipe_wav,
+    encode_sfx_recipe_wav, import_audio_file, import_image_as_pbr, import_mesh_file,
+    load_rgba_256, mesh_recipe_from_template, music_recipe_from_mood, parse_color, sanitize_slug,
+    sfx_recipe_from_preset, sobel_normal_from_heights, studio_preview_blueprint,
 };
 pub use gltf_mesh::{
     CoordSpace, MeshAsset, builtin_cargo_crate, builtin_column_pillar, builtin_mesh_catalog,
@@ -166,5 +176,112 @@ fn main() {
                 );
             }
         }
+    }
+
+    #[test]
+    fn asset_forge_creates_builds_and_imports_every_asset_kind() {
+        let tmp = std::env::temp_dir().join("manifold_forge_unit_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // 1. All 8 mesh templates compile, serialize TOML, export GLB, and roundtrip glTF!
+        for tpl in ["prop", "npc", "vehicle", "weapon", "tree", "crystal", "pillar", "creature"] {
+            let slug = format!("forged_{tpl}");
+            let recipe = mesh_recipe_from_template(&slug, tpl, "#38ccf8", "gold", None, None)
+                .expect("template recipe");
+            let (_, glb_path, asset) = build_mesh_recipe(&tmp, &recipe).expect("build mesh");
+            assert!(glb_path.is_file());
+            assert!(!asset.rest_bvh.tris.is_empty());
+            let mut tex = Vec::new();
+            let loaded = load_gltf_from_path(&slug, &glb_path, asset.target_height, &mut tex)
+                .expect("roundtrip glb");
+            assert_eq!(loaded.rest_bvh.tris.len(), asset.rest_bvh.tris.len());
+        }
+
+        // 2. PBR material recipe bakes Albedo/Normal/ORM + GPU custom slot override!
+        let mat_recipe = MaterialRecipe {
+            slug: "aether_gold_hex".into(),
+            display_name: "Aether Gold Hex".into(),
+            category: "scifi".into(),
+            pattern: "hex".into(),
+            base_color: "#122038".into(),
+            secondary_color: "gold".into(),
+            roughness: 0.22,
+            metallic: 0.80,
+            normal_strength: 1.8,
+            emissive: Some("cyan".into()),
+            tile_scale: 6.0,
+            seed: 42,
+            override_slot: Some("concrete".into()),
+        };
+        let pbr = build_material_recipe(&tmp, &mat_recipe).expect("build material");
+        assert!(pbr.albedo_path.is_file() && pbr.normal_path.is_file() && pbr.orm_path.is_file());
+        assert!(tmp.join("textures/custom/concrete_albedo.png").is_file());
+
+        // 3. Single-image auto-PBR importer derives Sobel normal + ORM from any PNG!
+        let imp = import_image_as_pbr(
+            &pbr.albedo_path,
+            &tmp,
+            "photo_stone",
+            Some("brick"),
+            0.65,
+            0.05,
+            2.0,
+        )
+        .expect("import image as pbr");
+        assert!(imp.normal_path.is_file() && imp.orm_path.is_file());
+        assert!(tmp.join("textures/custom/brick_normal.png").is_file());
+
+        // 4. SFX & Music recipes encode valid RIFF/WAVE files & register in audio_center.toml!
+        let sfx = sfx_recipe_from_preset("plasma_ping", "laser", Some(900.0), Some(0.35)).unwrap();
+        let (_, sfx_wav) = build_sfx_recipe(&tmp, &sfx).expect("build sfx");
+        assert_eq!(&std::fs::read(&sfx_wav).unwrap()[0..4], b"RIFF");
+
+        let music = music_recipe_from_mood("starlight_suite", "synthwave", Some(122.0), Some(4.0)).unwrap();
+        let (_, music_wav) = build_music_recipe(&tmp, &music).expect("build music");
+        assert_eq!(&std::fs::read(&music_wav).unwrap()[0..4], b"RIFF");
+
+        // 5. NPC (with auto-generated animated rig!), Sky preset & Validated Playable Level!
+        let (npc_path, npc_glb) = create_npc_asset(
+            &tmp,
+            &NpcCreateParams {
+                slug: "dr_nova".into(),
+                display_name: Some("Dr. Nova".into()),
+                title: None,
+                faction: None,
+                role: "quest_giver".into(),
+                behavior: "idle".into(),
+                mesh_asset: None,
+                primary_color: "#1b3a66".into(),
+                accent_color: "cyan".into(),
+                greeting: None,
+            },
+        )
+        .expect("create npc");
+        assert!(npc_path.is_file() && npc_glb.expect("auto glb").is_file());
+
+        let sky_path = create_sky_asset(&tmp, "aurora_dusk", "sunset", None, None, Some(2.1))
+            .expect("create sky");
+        assert!(sky_path.is_file());
+
+        let (lvl_path, cells, reachable) =
+            create_level_asset(&tmp, "forge_test_arena", "hybrid", "physics")
+                .expect("create level");
+        assert!(lvl_path.is_file() && cells >= 50 && reachable >= 50);
+
+        // 6. Batch recipe rebuild + live AssetRegistry auto-discovery of custom meshes & PBR overrides!
+        let built = build_recipes(&tmp, None).expect("batch rebuild");
+        assert!(built.meshes_built.len() >= 9); // 8 templates + auto npc_dr_nova
+        assert_eq!(built.materials_built.len(), 1);
+        assert_eq!(built.sfx_built.len(), 1);
+        assert_eq!(built.music_built.len(), 1);
+
+        let reg = AssetRegistry::load_from_dir(&tmp);
+        assert!(reg.mesh("forged_vehicle").is_some());
+        assert!(reg.mesh("npc_dr_nova").is_some());
+        assert_ne!(reg.custom_pbr_slots[0], u32::MAX); // concrete overridden!
+        assert_ne!(reg.custom_pbr_slots[7], u32::MAX); // brick overridden!
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

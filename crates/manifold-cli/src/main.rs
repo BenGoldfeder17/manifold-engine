@@ -5,6 +5,8 @@
 
 #![forbid(unsafe_code)]
 
+mod asset_cmd;
+
 use manifold_assets::{
     AssetRegistry, AtlasImage, bake_starter_content, starter_euclidean_blueprint,
     starter_non_euclidean_blueprint,
@@ -36,6 +38,7 @@ fn main() {
 
     let result = match args[0].as_str() {
         "info" => cmd_info(),
+        "asset" | "make" => asset_cmd::cmd_asset(&args[1..]),
         "bake-assets" => cmd_bake_assets(&args[1..]),
         "audio" => cmd_audio(&args[1..]),
         "levels" => cmd_levels(&args[1..]),
@@ -65,7 +68,8 @@ USAGE:
 
 SUBCOMMANDS:
   info        Enumerate GPUs (NVIDIA, AMD, Apple Silicon, Intel), backends (DX12/Vulkan/Metal) & upscalers
-  bake-assets Materialize 850+ file Starter Content pack (200 .glb models, 128 PBR .toml/.png, 64 .wav SFX & music, 20 skies, 20 NPC templates, 10 levels)
+  asset|make  Universal Asset Forge: create ANY new 3D mesh, PBR material, SFX, music, NPC, sky, or level in 1 command, import files, compile TOML recipes, or GPU-preview (`asset --help`)
+  bake-assets Materialize 836+ file Starter Content pack (200 .glb models, 128 PBR .toml/.png, 64 .wav SFX & music, 20 skies, 20 NPC templates, 10 levels)
   audio       Inspect the Audio Center catalog (`audio list`) or render a WAV preview (`audio preview <slug>`)
   levels      Inspect the Level Manager playlist (`levels list`) or validate all campaign levels (`levels validate`)
   validate    Compile & lint topological, Euclidean-embedding, collision, and reachability invariants

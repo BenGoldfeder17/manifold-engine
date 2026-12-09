@@ -22,7 +22,8 @@ Every pixel is GPU ray-traced across a unified chart-and-portal world model supp
 | **Level Manager (`manifold-gameplay`)** | Centralized `LevelManager` & `ManagedGame` handling **10-world** `level_playlist.toml` campaigns, cross-level `PersistentProgress` (including talked NPCs & completed quests), instant `F5`/`F9` checkpoints, `F6`/`F7` level switching, `F8` live `.toml` blueprint hot-reloading, and automatic Audio Center soundtrack transitions. |
 | **Glassmorphic GUI, HUD & Input (`manifold-ui`, `manifold-input`)** | Pure-Rust alpha-composited glassmorphic GUI with mixed-case typography, drop shadows, mouse hover/click & draggable Audio Center sliders, top cardinal compass strip, live portal-aware radar minimap, dynamic reticle + hitmarker, contextual `[E]` interaction pills, procedural NPC avatar portraits in branching dialogue modals, **Quest Journal & NPC Codex (`Tab`)**, **10-world Level Manager** browser, Controls & Asset Inspector, remappable `controls.toml`, and `gilrs` gamepad support. |
 | **Gameplay & Rules Engine** | Unreal-inspired `GameSession`, 3D `CharacterController`, `Actor` (`StaticProp`, `AnimatedProp`, `StalkerAi`, automated `DefenseTurret`), lockable doors with incremental light rebaking, explosive chain reactions, declarative `[[rules]]` event graphs, and `PostProfile` (`CleanModern`, `CinematicFilmic`, `RetroCamcorder`, `HighContrastSciFi`). |
-| **Headless LLM Tooling** | `manifold` CLI (`info`, `bake-assets`, `audio`, `levels`, `validate`, `shot`, `playtest`, `map`, `agree`, `bench`, `new`) giving LLMs deterministic eyes, scripted playtest verification, audio/level inspectors, topological linters, G-buffer debug views, and CPU-vs-GPU pixel parity checks without opening a window. |
+| **Universal Asset Forge (`manifold asset` / `manifold make`)** | Create **any** new asset in **1 command** or via editable `.toml` recipes in `assets/recipes/`: declarative **3D `.glb` models** (`box`/`cylinder`/`cone`/`frustum`/`sphere`/`torus`/`crystal`/`pyramid`/`capsule` + animated nodes + 8 starter templates), **PBR materials** (12 seamless tileable patterns or **1-command single-image PNG/JPG -> Albedo + Sobel Normal + ORM** auto-converter), **procedural `.wav` SFX & stereo music tracks**, **auto-rigged NPCs**, **sky presets**, **pre-validated playable levels**, and **instant headless Ultra RT studio preview renders** (`manifold asset preview`). |
+| **Headless LLM Tooling** | `manifold` CLI (`info`, `asset`/`make`, `bake-assets`, `audio`, `levels`, `validate`, `shot`, `playtest`, `map`, `agree`, `bench`, `new`) giving LLMs deterministic eyes, 1-command asset authoring, scripted playtest verification, audio/level inspectors, topological linters, G-buffer debug views, and CPU-vs-GPU pixel parity checks without opening a window. |
 
 ---
 
@@ -66,7 +67,17 @@ cargo run -p euclidean-starter
 # 4. Play Starter Template 2: Non-Euclidean Liminal Backrooms
 cargo run -p non-euclidean-backrooms
 
-# 5. Scaffold a brand-new standalone game crate
+# 5. Create ANY brand-new asset in 1 command (3D mesh, PBR material, SFX, music, NPC, sky, level) or import external files
+cargo run -p manifold-cli -- make mesh plasma_lantern --template crystal --color "#38ccf8" --accent gold
+cargo run -p manifold-cli -- make material aether_hex --pattern hex --color "#101b2e" --color2 gold --emissive cyan --override concrete
+cargo run -p manifold-cli -- make npc dr_nova --role quest_giver --color "#1e3a5f" --accent cyan
+cargo run -p manifold-cli -- make sfx gravity_ping --preset portal
+cargo run -p manifold-cli -- make music neon_lab --mood synthwave --bpm 122
+cargo run -p manifold-cli -- make level neon_arena --mode hybrid --theme physics
+cargo run -p manifold-cli -- asset import my_texture.jpg --as rust_wall --override brick   # auto-generates Sobel Normal + ORM!
+cargo run -p manifold-cli -- asset preview plasma_lantern --out out/preview_lantern.png  # instant GPU ray-traced studio photo!
+
+# 6. Scaffold a brand-new standalone game crate
 cargo run -p manifold-cli -- new my-dream-game --mode euclidean
 ```
 

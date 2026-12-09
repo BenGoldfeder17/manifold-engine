@@ -12,11 +12,21 @@ import { StudioShowcase } from './components/StudioShowcase';
 import { MinimalPortalLab } from './components/MinimalPortalLab';
 import { MinimalAudioStage } from './components/MinimalAudioStage';
 import { PbrMarqueeExplorer } from './components/PbrMarqueeExplorer';
+import { AssetForge } from './components/AssetForge';
 
 const GITHUB_URL = 'https://github.com/BenGoldfeder17/manifold-engine';
 const CLONE_CMD = 'git clone https://github.com/BenGoldfeder17/manifold-engine.git && cd manifold-engine && cargo run -p euclidean-starter';
 
 const CLI_SNIPPETS = [
+  {
+    id: 'asset-forge',
+    label: 'make asset',
+    cmd: 'cargo run -p manifold-cli -- make mesh aether_crystal --template crystal --color "#38ccf8" --accent gold',
+    out: `Created 3D mesh 'aether_crystal' (template=crystal, 344 tris, animated=true, height=0.92 cells)
+  Recipe : assets/recipes/meshes/aether_crystal.toml
+  Binary : assets/meshes/aether_crystal.glb
+  Next   : edit recipe TOML & run \`manifold asset build\`, or \`manifold asset preview aether_crystal\``,
+  },
   {
     id: 'physics-playtest',
     label: 'physics playtest',
@@ -108,6 +118,7 @@ export function App() {
             <a href="#physics" className="hover:text-white transition">Physics</a>
             <a href="#audio" className="hover:text-white transition">Audio</a>
             <a href="#assets" className="hover:text-white transition">Assets</a>
+            <a href="#forge" className="hover:text-white transition">Asset Forge</a>
             <a href="#hardware" className="hover:text-white transition">RHI & CLI</a>
           </nav>
 
@@ -340,6 +351,27 @@ export function App() {
           <Reveal delayMs={100}>
             <PbrMarqueeExplorer />
           </Reveal>
+
+          {/* UNIVERSAL 1-COMMAND ASSET FORGE */}
+          <div id="forge" className="max-w-6xl mx-auto px-6 pt-14 scroll-mt-20 space-y-8">
+            <Reveal className="max-w-2xl space-y-3">
+              <div className="text-xs font-mono text-sky-400 uppercase tracking-[0.2em]">
+                04B · Universal Asset Forge
+              </div>
+              <h3 className="text-2xl sm:text-4xl font-display font-bold text-white leading-[1.08]">
+                Make any new asset in one command — or one TOML file.
+              </h3>
+              <p className="text-sm sm:text-base text-slate-400 leading-relaxed">
+                Compose animated 3D `.glb` models, bake seamless PBR textures from patterns or any
+                single photo, synthesize `.wav` SFX &amp; music, auto-rig NPCs, or scaffold validated
+                worlds — then inspect them with an instant GPU ray-traced studio preview.
+              </p>
+            </Reveal>
+
+            <Reveal delayMs={120}>
+              <AssetForge />
+            </Reveal>
+          </div>
         </section>
 
         {/* ACT V: MULTI-VENDOR HARDWARE & HEADLESS LLM CLI */}

@@ -1,0 +1,614 @@
+//! `manifold asset` / `manifold make` — Universal 1-Command Asset Studio & TOML Recipe Compiler.
+
+use manifold_assets::{
+    AssetRegistry, AtlasImage, MaterialRecipe, NpcCreateParams, asset_schema_example,
+    build_material_recipe, build_mesh_recipe, build_music_recipe, build_recipes, build_sfx_recipe,
+    create_level_asset, create_npc_asset, create_sky_asset, import_audio_file, import_image_as_pbr,
+    import_mesh_file, load_rgba_256, mesh_recipe_from_template, music_recipe_from_mood,
+    sanitize_slug, sfx_recipe_from_preset, studio_preview_blueprint,
+};
+use manifold_audio::AudioCenter;
+use manifold_core::view::PostProfile;
+use manifold_gameplay::{GameSession, PlayerInput};
+use manifold_render::{
+    BackendPreference, DebugView, FrameScene, QualityPreset, RayQuality, RenderConfig, Renderer,
+    UpscaleMode, create_headless_context,
+};
+use std::fs;
+use std::path::PathBuf;
+
+pub fn cmd_asset(args: &[String]) -> Result<(), String> {
+    if args.is_empty()
+        || matches!(args[0].as_str(), "--help" | "-h" | "help")
+    {
+        print_asset_help();
+        return Ok(());
+    }
+
+    match args[0].as_str() {
+        "new" | "create" | "make" => cmd_asset_new(&args[1..]),
+        "build" | "compile" => cmd_asset_build(&args[1..]),
+        "import" | "add" => cmd_asset_import(&args[1..]),
+        "preview" | "render" => cmd_asset_preview(&args[1..]),
+        "list" | "ls" => cmd_asset_list(&args[1..]),
+        "schema" | "example" => {
+            let kind = args.get(1).map(String::as_str).unwrap_or("all");
+            println!("{}", asset_schema_example(kind));
+            Ok(())
+        }
+        // Shorthand: `manifold make mesh plasma_orb ...` works directly without typing `new`!
+        "mesh" | "model" | "material" | "texture" | "pbr" | "sfx" | "audio" | "sound" | "music"
+        | "track" | "npc" | "sky" | "environment" | "level" | "world" => cmd_asset_new(args),
+        other => Err(format!(
+            "unknown `asset` subcommand '{other}'. Run `manifold asset --help`."
+        )),
+    }
+}
+
+fn print_asset_help() {
+    println!(
+        "\
+MANIFOLD ASSET FORGE (`manifold asset` / `manifold make`)
+Make ANY kind of new engine asset in 1 command or via editable TOML recipes!
+
+COMMANDS:
+  asset new mesh <slug>      [--template prop|npc|vehicle|weapon|tree|crystal|pillar|creature]
+                             [--color #hex|name] [--accent #hex|name] [--height 0.9] [--anim spin_z|bob_z|head_look|none]
+  asset new material <slug>  [--pattern hex|brick|marble|wood|metal|neon|organic|checker|weave|stone|circuit|water|tiles]
+                             [--color #hex|name] [--color2 #hex|name] [--roughness 0.25] [--metallic 0.6]
+                             [--emissive #hex] [--scale 6] [--override <builtin_mat_slug>]
+  asset new sfx <slug>       [--preset laser|explosion|jump|chime|footstep|portal|impact|whoosh|voice|ambient]
+                             [--freq 440] [--duration 0.45]
+  asset new music <slug>     [--mood synthwave|ambient|zen|dungeon|boss|classical|cyber|ocean]
+                             [--bpm 118] [--duration 6.0]
+  asset new npc <slug>       [--name \"Dr. Nova\"] [--role quest_giver|merchant|guard|companion|scholar|hostile]
+                             [--behavior idle|follow|patrol|wander] [--mesh <slug|auto>] [--color #hex] [--accent #hex]
+  asset new sky <slug>       [--mood sunset|cyberpunk|arctic|zen|volcanic|space|noir|tropical]
+                             [--zenith #hex] [--horizon #hex] [--sun-intensity 2.0]
+  asset new level <slug>     [--mode euclidean|non_euclidean|hybrid]
+                             [--theme scifi|zen|dungeon|physics|marble|arctic|backrooms]
+
+  asset import <file>        Import ANY .glb/.gltf, .png/.jpg/.webp (auto-generates Normal + ORM!), or .wav/.ogg
+                             [--as <slug>] [--override <mat_slot>] [--height 1.0] [--music]
+  asset build [recipe.toml]  Compile custom .toml recipes in assets/recipes/ into .glb, .png, or .wav binaries
+  asset preview <slug>       Render an instant headless Ultra RT studio preview PNG of any mesh or PBR material
+                             [--kind auto|mesh|material] [--out out/preview.png] [--size 960x540]
+  asset list [kind]          Browse all built-in + custom meshes, materials, audio, NPCs, skies & levels
+  asset schema [kind]        Print copy-pasteable TOML recipe syntax (mesh|material|sfx|music|npc|sky|level)
+
+TIP: Shorthand `manifold make <kind> <slug> ...` skips `new`!"
+    );
+}
+
+fn flag_str<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    let mut i = 0;
+    while i + 1 < args.len() {
+        if args[i] == name {
+            return Some(args[i + 1].as_str());
+        }
+        i += 1;
+    }
+    None
+}
+
+fn flag_f32(args: &[String], name: &str) -> Option<f32> {
+    flag_str(args, name).and_then(|s| s.parse::<f32>().ok())
+}
+
+fn has_flag(args: &[String], name: &str) -> bool {
+    args.iter().any(|a| a == name)
+}
+
+fn assets_dir_from(args: &[String]) -> PathBuf {
+    flag_str(args, "--dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("assets"))
+}
+
+fn cmd_asset_new(args: &[String]) -> Result<(), String> {
+    let kind = args
+        .first()
+        .map(String::as_str)
+        .ok_or("usage: manifold asset new <mesh|material|sfx|music|npc|sky|level> <slug> [options]")?;
+    let raw_slug = args
+        .get(1)
+        .filter(|s| !s.starts_with("--"))
+        .ok_or_else(|| format!("missing <slug>. usage: manifold asset new {kind} <slug> [options]"))?;
+    let rest = &args[2..];
+    let dir = assets_dir_from(rest);
+    let slug = sanitize_slug(raw_slug)?;
+
+    match kind.to_ascii_lowercase().as_str() {
+        "mesh" | "model" | "glb" => {
+            let template = flag_str(rest, "--template").unwrap_or("prop");
+            let color = flag_str(rest, "--color").unwrap_or("#38ccf8");
+            let accent = flag_str(rest, "--accent").unwrap_or("#f59e0b");
+            let height = flag_f32(rest, "--height");
+            let anim = flag_str(rest, "--anim");
+            let recipe = mesh_recipe_from_template(&slug, template, color, accent, height, anim)?;
+            let (recipe_path, glb_path, asset) = build_mesh_recipe(&dir, &recipe)?;
+            println!(
+                "Created 3D mesh '{}' (template={}, {} tris, animated={}, height={:.2} cells)",
+                asset.id,
+                template,
+                asset.rest_bvh.tris.len(),
+                asset.is_animated(),
+                asset.target_height
+            );
+            println!("  Recipe : {}", recipe_path.display());
+            println!("  Binary : {}", glb_path.display());
+            println!(
+                "  Next   : edit {} and run `manifold asset build`, or preview with `manifold asset preview {}`",
+                recipe_path.display(),
+                asset.id
+            );
+            Ok(())
+        }
+        "material" | "texture" | "pbr" => {
+            let pattern = flag_str(rest, "--pattern").unwrap_or("hex");
+            let base_color = flag_str(rest, "--color").unwrap_or("#142238");
+            let secondary_color = flag_str(rest, "--color2").unwrap_or("#38ccf8");
+            let roughness = flag_f32(rest, "--roughness").unwrap_or(0.28);
+            let metallic = flag_f32(rest, "--metallic").unwrap_or(0.55);
+            let normal_strength = flag_f32(rest, "--normal-strength").unwrap_or(1.8);
+            let tile_scale = flag_f32(rest, "--scale").unwrap_or(6.0);
+            let emissive = flag_str(rest, "--emissive").map(String::from);
+            let override_slot = flag_str(rest, "--override").map(String::from);
+            let category = flag_str(rest, "--category").unwrap_or("custom");
+            let recipe = MaterialRecipe {
+                slug: slug.clone(),
+                display_name: flag_str(rest, "--name").unwrap_or("").into(),
+                category: category.into(),
+                pattern: pattern.into(),
+                base_color: base_color.into(),
+                secondary_color: secondary_color.into(),
+                roughness,
+                metallic,
+                normal_strength,
+                emissive,
+                tile_scale,
+                seed: flag_f32(rest, "--seed").map(|v| v as u32).unwrap_or(42),
+                override_slot,
+            };
+            let out = build_material_recipe(&dir, &recipe)?;
+            println!(
+                "Created PBR material '{}' (pattern={}, rough={:.2}, metal={:.2})",
+                out.slug, pattern, roughness, metallic
+            );
+            println!("  Recipe   : {}", out.recipe_path.display());
+            println!("  Maps     : {}, {}, {}", out.albedo_path.display(), out.normal_path.display(), out.orm_path.display());
+            if let Some(slot) = &out.custom_override_slot {
+                println!("  GPU Slot : installed live override into assets/textures/custom/{slot}_*.png");
+            }
+            println!(
+                "  Next     : preview on GPU with `manifold asset preview {} --kind material`",
+                out.slug
+            );
+            Ok(())
+        }
+        "sfx" | "audio" | "sound" => {
+            let preset = flag_str(rest, "--preset").unwrap_or("chime");
+            let freq = flag_f32(rest, "--freq");
+            let dur = flag_f32(rest, "--duration");
+            let recipe = sfx_recipe_from_preset(&slug, preset, freq, dur)?;
+            let (recipe_path, wav_path) = build_sfx_recipe(&dir, &recipe)?;
+            println!(
+                "Created audio SFX '{}' (preset={}, {:.2}s, bus={})",
+                recipe.id, preset, recipe.duration_secs, recipe.bus
+            );
+            println!("  Recipe : {}", recipe_path.display());
+            println!("  Audio  : {} (registered in audio_center.toml)", wav_path.display());
+            Ok(())
+        }
+        "music" | "track" | "bgm" => {
+            let mood = flag_str(rest, "--mood").unwrap_or("synthwave");
+            let bpm = flag_f32(rest, "--bpm");
+            let dur = flag_f32(rest, "--duration");
+            let recipe = music_recipe_from_mood(&slug, mood, bpm, dur)?;
+            let (recipe_path, wav_path) = build_music_recipe(&dir, &recipe)?;
+            println!(
+                "Created stereo music track '{}' (mood={}, {:.0} BPM, {:.1}s, scale={})",
+                recipe.id, mood, recipe.bpm, recipe.duration_secs, recipe.scale
+            );
+            println!("  Recipe : {}", recipe_path.display());
+            println!("  Audio  : {} (registered in audio_center.toml)", wav_path.display());
+            Ok(())
+        }
+        "npc" | "character" => {
+            let params = NpcCreateParams {
+                slug: slug.clone(),
+                display_name: flag_str(rest, "--name").map(String::from),
+                title: flag_str(rest, "--title").map(String::from),
+                faction: flag_str(rest, "--faction").map(String::from),
+                role: flag_str(rest, "--role").unwrap_or("quest_giver").into(),
+                behavior: flag_str(rest, "--behavior").unwrap_or("idle").into(),
+                mesh_asset: flag_str(rest, "--mesh").map(String::from),
+                primary_color: flag_str(rest, "--color").unwrap_or("#1e3a5f").into(),
+                accent_color: flag_str(rest, "--accent").unwrap_or("#38ccf8").into(),
+                greeting: flag_str(rest, "--greeting").map(String::from),
+            };
+            let (npc_path, glb) = create_npc_asset(&dir, &params)?;
+            println!("Created declarative NPC template '{}' -> {}", slug, npc_path.display());
+            if let Some(glb_path) = glb {
+                println!(
+                    "  Auto-Mesh : {} (preview with `manifold asset preview npc_{}`)",
+                    glb_path.display(),
+                    slug
+                );
+            }
+            Ok(())
+        }
+        "sky" | "environment" | "env" => {
+            let mood = flag_str(rest, "--mood").unwrap_or("sunset");
+            let zenith = flag_str(rest, "--zenith");
+            let horizon = flag_str(rest, "--horizon");
+            let sun_int = flag_f32(rest, "--sun-intensity");
+            let path = create_sky_asset(&dir, &slug, mood, zenith, horizon, sun_int)?;
+            println!("Created sky/environment preset '{}' (mood={}) -> {}", slug, mood, path.display());
+            Ok(())
+        }
+        "level" | "world" => {
+            let mode = flag_str(rest, "--mode").unwrap_or("hybrid");
+            let theme = flag_str(rest, "--theme").unwrap_or("scifi");
+            let (path, cells, reachable) = create_level_asset(&dir, &slug, mode, theme)?;
+            println!(
+                "Created & validated playable level '{}' (mode={}, theme={}, cells={}, reachable={})",
+                slug, mode, theme, cells, reachable
+            );
+            println!("  Blueprint : {} (added to level_playlist.toml)", path.display());
+            println!("  Next      : `manifold shot --blueprint {} --out out/{}.png`", path.display(), slug);
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown asset kind '{other}' (expected mesh, material, sfx, music, npc, sky, or level)"
+        )),
+    }
+}
+
+fn cmd_asset_build(args: &[String]) -> Result<(), String> {
+    let dir = assets_dir_from(args);
+    let single = args
+        .first()
+        .filter(|s| !s.starts_with("--"))
+        .map(PathBuf::from);
+    let sum = build_recipes(&dir, single.as_deref())?;
+    let total = sum.meshes_built.len()
+        + sum.materials_built.len()
+        + sum.sfx_built.len()
+        + sum.music_built.len();
+    println!(
+        "Asset Forge built {total} recipe(s): {} meshes, {} materials, {} SFX, {} music tracks",
+        sum.meshes_built.len(),
+        sum.materials_built.len(),
+        sum.sfx_built.len(),
+        sum.music_built.len()
+    );
+    for id in &sum.meshes_built {
+        println!("  [mesh]     assets/meshes/{id}.glb");
+    }
+    for id in &sum.materials_built {
+        println!("  [material] assets/textures/{id}_{{albedo,normal,orm}}.png");
+    }
+    for id in &sum.sfx_built {
+        println!("  [sfx]      assets/audio/{id}.wav");
+    }
+    for id in &sum.music_built {
+        println!("  [music]    assets/music/{id}.wav");
+    }
+    Ok(())
+}
+
+fn cmd_asset_import(args: &[String]) -> Result<(), String> {
+    let file_arg = args
+        .first()
+        .filter(|s| !s.starts_with("--"))
+        .ok_or("usage: manifold asset import <file.glb|file.png|file.jpg|file.wav|file.ogg> [--as <slug>] [--override <mat_slot>]")?;
+    let src = PathBuf::from(file_arg);
+    if !src.is_file() {
+        return Err(format!("file not found: '{}'", src.display()));
+    }
+    let rest = &args[1..];
+    let dir = assets_dir_from(rest);
+    let default_stem = src
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("custom_asset");
+    let slug = sanitize_slug(flag_str(rest, "--as").unwrap_or(default_stem))?;
+    let ext = src
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    match ext.as_str() {
+        "glb" | "gltf" => {
+            let h = flag_f32(rest, "--height").unwrap_or(1.0);
+            let (dest, asset) = import_mesh_file(&src, &dir, &slug, h)?;
+            println!(
+                "Imported 3D model '{}' ({} tris, height={:.2} cells) -> {}",
+                asset.id,
+                asset.rest_bvh.tris.len(),
+                asset.target_height,
+                dest.display()
+            );
+            println!("  Preview : `manifold asset preview {}`", asset.id);
+            Ok(())
+        }
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tga" => {
+            let override_slot = flag_str(rest, "--override");
+            let rough = flag_f32(rest, "--roughness").unwrap_or(0.45);
+            let metal = flag_f32(rest, "--metallic").unwrap_or(0.0);
+            let nstr = flag_f32(rest, "--normal-strength").unwrap_or(2.0);
+            let out = import_image_as_pbr(&src, &dir, &slug, override_slot, rough, metal, nstr)?;
+            println!(
+                "Imported image -> seamless 256x256 PBR maps for '{}' (auto-generated Sobel Normal + ORM!)",
+                out.slug
+            );
+            println!("  Albedo : {}", out.albedo_path.display());
+            println!("  Normal : {}", out.normal_path.display());
+            println!("  ORM    : {}", out.orm_path.display());
+            if let Some(slot) = &out.custom_override_slot {
+                println!("  GPU Override : assets/textures/custom/{slot}_*.png");
+            }
+            println!("  Preview : `manifold asset preview {} --kind material`", out.slug);
+            Ok(())
+        }
+        "wav" | "ogg" => {
+            let is_music = has_flag(rest, "--music") || slug.starts_with("track_");
+            let dest = import_audio_file(&src, &dir, &slug, is_music)?;
+            println!(
+                "Imported {} '{}' -> {} (registered in audio_center.toml)",
+                if is_music { "music track" } else { "audio clip" },
+                slug,
+                dest.display()
+            );
+            Ok(())
+        }
+        _ => Err(format!(
+            "unsupported file extension '.{ext}' (supported: .glb, .gltf, .png, .jpg, .webp, .bmp, .tga, .wav, .ogg)"
+        )),
+    }
+}
+
+fn cmd_asset_preview(args: &[String]) -> Result<(), String> {
+    let raw_slug = args
+        .first()
+        .filter(|s| !s.starts_with("--"))
+        .ok_or("usage: manifold asset preview <slug> [--kind auto|mesh|material] [--out out/preview.png]")?;
+    let slug = sanitize_slug(raw_slug)?;
+    let rest = &args[1..];
+    let dir = assets_dir_from(rest);
+    let kind = flag_str(rest, "--kind").unwrap_or("auto");
+    let out_path = flag_str(rest, "--out")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(format!("out/preview_{slug}.png")));
+    let size = if let Some(sz) = flag_str(rest, "--size") {
+        let (a, b) = sz.split_once('x').ok_or("expected --size WIDTHxHEIGHT")?;
+        (
+            a.parse::<u32>().map_err(|_| "bad width")?,
+            b.parse::<u32>().map_err(|_| "bad height")?,
+        )
+    } else {
+        (960u32, 540u32)
+    };
+    let quality = match flag_str(rest, "--quality").unwrap_or("ultra").to_ascii_lowercase().as_str() {
+        "off" => RayQuality::Off,
+        "low" => RayQuality::Low,
+        "high" => RayQuality::High,
+        _ => RayQuality::Ultra,
+    };
+
+    let mut assets = if dir.is_dir() {
+        AssetRegistry::load_from_dir(&dir)
+    } else {
+        AssetRegistry::builtin_starter()
+    };
+
+    let is_material = match kind.to_ascii_lowercase().as_str() {
+        "material" | "pbr" | "texture" => true,
+        "mesh" | "model" | "glb" => false,
+        _ => assets.mesh(&slug).is_none(),
+    };
+
+    let bp = if is_material {
+        // Check if built-in material slot or standalone custom material maps in `assets/textures/<slug>_*.png`
+        let builtin_match = assets.materials.iter().find(|m| m.slug == slug).map(|m| m.slug.clone());
+        let mat_slot = if let Some(b) = builtin_match {
+            b
+        } else {
+            // Dynamically mount the standalone custom PBR maps onto slot 0 (`concrete`) for the studio render!
+            let alb_p = dir.join(format!("textures/{slug}_albedo.png"));
+            if !alb_p.is_file() {
+                return Err(format!(
+                    "could not find mesh '{slug}' or material textures '{}'",
+                    alb_p.display()
+                ));
+            }
+            let norm_p = dir.join(format!("textures/{slug}_normal.png"));
+            let orm_p = dir.join(format!("textures/{slug}_orm.png"));
+            let base_layer = assets.custom_pbr_layers.len() as u32;
+            assets.custom_pbr_layers.push(load_rgba_256(&alb_p)?);
+            assets.custom_pbr_layers.push(load_rgba_256(&norm_p)?);
+            assets.custom_pbr_layers.push(load_rgba_256(&orm_p)?);
+            assets.custom_pbr_slots[0] = base_layer;
+            "concrete".into()
+        };
+        studio_preview_blueprint(None, Some(&mat_slot))
+    } else {
+        if assets.mesh(&slug).is_none() {
+            return Err(format!(
+                "unknown 3D mesh '{slug}'. Create it with `manifold asset new mesh {slug}` or run `manifold asset list mesh`."
+            ));
+        }
+        studio_preview_blueprint(Some(&slug), None)
+    };
+
+    let world = bp.compile()?;
+    let mut session = GameSession::new(world, assets, PostProfile::CleanModern);
+
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+
+    let ctx = create_headless_context(BackendPreference::Auto)?;
+    let cfg = RenderConfig {
+        quality,
+        upscale_mode: UpscaleMode::Auto,
+        quality_preset: QualityPreset::Quality,
+        rcas_sharpness: 0.45,
+        output_size: size,
+        debug_view: DebugView::None,
+    };
+    let mut renderer = Renderer::new(
+        &ctx.device,
+        &ctx.queue,
+        &ctx.info,
+        wgpu::TextureFormat::Rgba8Unorm,
+        cfg,
+    );
+    renderer.upload_cells(&ctx.device, &ctx.queue, &session.gpu_cells);
+    if !session.assets.mesh_textures.is_empty() {
+        renderer.upload_mesh_textures(&ctx.device, &ctx.queue, &session.assets.mesh_textures);
+    }
+    if !session.assets.custom_pbr_layers.is_empty() {
+        renderer.upload_custom_pbr_materials(
+            &ctx.device,
+            &ctx.queue,
+            &session.assets.custom_pbr_layers,
+            &session.assets.custom_pbr_slots,
+        );
+    }
+
+    let mut rgba = Vec::new();
+    let mut w = size.0;
+    let mut h = size.1;
+    for frame in 0..4u32 {
+        let _ = session.step(&PlayerInput::default(), 1.0 / 60.0);
+        let (meshes, sprites) = session.build_visual_entities();
+        let dyn_lights = session.build_dynamic_lights();
+        let scene = FrameScene {
+            world: Some(&session.world),
+            camera: session.player.camera(&session.world),
+            flashlight: session.flashlight_state(),
+            sprites: &sprites,
+            meshes: Some(&meshes),
+            dynamic_lights: &dyn_lights,
+            sky: session.world.meta.sky,
+            fog_color: session.world.meta.fog_color,
+            fog_density: session.world.meta.fog_density,
+            light_color: session.world.meta.light_color,
+            time_secs: session.elapsed_secs,
+            post: session.post,
+            hud: None,
+            hud_overlay_rgba: None,
+            reset_history: frame == 0,
+        };
+        let res = renderer.render_to_rgba8(&ctx.device, &ctx.queue, &scene);
+        rgba = res.0;
+        w = res.1;
+        h = res.2;
+    }
+    let img = AtlasImage {
+        width: w,
+        height: h,
+        rgba,
+    };
+    fs::write(&out_path, img.encode_png()?).map_err(|e| e.to_string())?;
+    println!(
+        "Rendered Asset Studio Preview [{}] '{}' ({w}x{h}, Ultra RT, shader_compile={:.1}ms) -> {}",
+        if is_material { "material" } else { "mesh" },
+        slug,
+        renderer.shader_compile_ms,
+        out_path.display()
+    );
+    Ok(())
+}
+
+fn cmd_asset_list(args: &[String]) -> Result<(), String> {
+    let dir = assets_dir_from(args);
+    let filter = args
+        .first()
+        .filter(|s| !s.starts_with("--"))
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "summary".into());
+
+    let reg = if dir.is_dir() {
+        AssetRegistry::load_from_dir(&dir)
+    } else {
+        AssetRegistry::builtin_starter()
+    };
+    let audio = if dir.is_dir() {
+        AudioCenter::load_from_dir(&dir, 22_050)
+    } else {
+        AudioCenter::builtin_starter(22_050)
+    };
+
+    match filter.as_str() {
+        "mesh" | "meshes" | "model" | "models" => {
+            println!("=== 3D Meshes ({} total) ===", reg.meshes().len());
+            for m in reg.meshes() {
+                println!(
+                    "  {:<26} | {:<14} | anim={:<5} | h={:.2} | {}",
+                    m.id,
+                    m.category,
+                    m.is_animated(),
+                    m.target_height,
+                    m.description
+                );
+            }
+        }
+        "material" | "materials" | "pbr" => {
+            println!("=== PBR Materials ({} built-in slots) ===", reg.materials.len());
+            for m in &reg.materials {
+                let ov = if (m.id as usize) < 128 && reg.custom_pbr_slots[m.id as usize] != u32::MAX {
+                    " [CUSTOM OVERRIDE]"
+                } else {
+                    ""
+                };
+                println!(
+                    "  [{:3}] {:<24} | {:<13} | r={:.2} m={:.2}{}",
+                    m.id, m.slug, m.category, m.roughness, m.metallic, ov
+                );
+            }
+        }
+        "audio" | "sfx" | "music" => {
+            println!("=== Audio Center ({} clips) ===", audio.entries().len());
+            for e in audio.entries() {
+                if filter == "music" && !matches!(e.bus, manifold_audio::AudioBus::Music) {
+                    continue;
+                }
+                println!(
+                    "  [{:3}] {:<30} | bus={:<8} | {:4.2}s | {}",
+                    e.clip_id,
+                    e.id,
+                    e.bus.as_str(),
+                    e.duration_secs,
+                    e.path
+                );
+            }
+        }
+        _ => {
+            let count_toml = |sub: &str| -> usize {
+                fs::read_dir(dir.join(sub))
+                    .map(|rd| {
+                        rd.flatten()
+                            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("toml"))
+                            .count()
+                    })
+                    .unwrap_or(0)
+            };
+            println!("=== Manifold Engine Asset Library (`{}`) ===", dir.display());
+            println!("  3D Meshes (.glb)    : {}", reg.meshes().len());
+            println!("  PBR Materials       : {} built-in slots (+ {} custom recipes)", reg.materials.len(), count_toml("recipes/materials"));
+            println!("  Audio Clips (.wav)  : {}", audio.entries().len());
+            println!("  NPC Templates       : {}", count_toml("npcs"));
+            println!("  Sky Presets         : {}", count_toml("environments"));
+            println!("  Level Blueprints    : {}", count_toml("levels").saturating_sub(1));
+            println!("  Custom Mesh Recipes : {}", count_toml("recipes/meshes"));
+            println!("\nRun `manifold asset list <mesh|material|audio|music>` or `manifold asset new --help`.");
+        }
+    }
+    Ok(())
+}
