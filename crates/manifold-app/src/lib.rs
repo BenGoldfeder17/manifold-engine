@@ -6,20 +6,24 @@
 //! - Interactive Pause Menu, Level Select, Audio Center & Ray-Tracing Settings, Health/Ammo/Inventory
 //!   HUD, and Dialogue overlay (`manifold-ui`).
 //! - Dynamic colored portal-unfolded lighting, custom image PBR texture arrays, and `--headless-shot`.
+//!
+//! Every frame, in the window and headless alike, a game is advanced with [`tick_game`]:
+//! `before_step` -> `GameSession::step` -> `on_tick` -> `on_level_loaded` (when the level
+//! changed). [`run_scripted_shot`] drives a game headlessly for a number of frames with
+//! scripted input and saves the last frame as a PNG.
 
 #![forbid(unsafe_code)]
 
 use manifold_assets::AtlasImage;
 use manifold_audio::{AudioBus, AudioEngine};
 use manifold_core::view::{GameStatus, PostProfile};
-use manifold_gameplay::{ManifoldGame, PlayerInput};
-use manifold_input::{GamepadFrame, GamepadPoller, InputAction, InputMap};
+use manifold_gameplay::{ManifoldGame, PlayerInput, SessionStepOut};
+use manifold_input::{GamepadFrame, GamepadPoller, InputAction, InputMap, InputState};
 use manifold_render::{
     BackendPreference, DebugView, FrameScene, QualityPreset, RayQuality, RenderConfig, Renderer,
     UpscaleMode, create_headless_context,
 };
 use manifold_ui::{UiCommand, UiController, UiLevelItem, UiNav, UiRenderContext, UiSettingsSnapshot};
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -32,6 +36,12 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
+/// Environment variable naming the assets folder (checked after [`AppOptions::assets_dir`]).
+pub const ASSETS_DIR_ENV: &str = "MANIFOLD_ASSETS_DIR";
+
+/// Fixed simulation step used by the headless runners.
+pub const HEADLESS_DT: f32 = 1.0 / 60.0;
+
 #[derive(Clone, Debug)]
 pub struct AppOptions {
     pub initial_size: (u32, u32),
@@ -39,6 +49,9 @@ pub struct AppOptions {
     pub render_config: RenderConfig,
     /// Optional headless screenshot path (`--headless-shot <file.png>`).
     pub headless_shot: Option<PathBuf>,
+    /// Folder holding the game's assets (`config/controls.toml`, `audio/`, `music/`, ...).
+    /// `None` means search for it; see [`find_assets_dir`].
+    pub assets_dir: Option<PathBuf>,
 }
 
 impl Default for AppOptions {
@@ -48,44 +61,68 @@ impl Default for AppOptions {
             backend: BackendPreference::Auto,
             render_config: RenderConfig::default(),
             headless_shot: None,
+            assets_dir: None,
         }
     }
 }
 
 impl AppOptions {
-    /// Parse `--headless-shot <path>`, `--size WxH`, `--backend vulkan|dx12|metal`, and `--quality` from `std::env::args()`.
+    /// Parse `--headless-shot <path>`, `--size WxH`, `--backend vulkan|dx12|metal`, `--quality`
+    /// and `--assets <dir>` from `std::env::args()`. Values that cannot be parsed are reported
+    /// on stderr and the default is kept.
     pub fn from_env_args() -> Self {
-        let mut opts = Self::default();
         let args: Vec<String> = std::env::args().skip(1).collect();
+        Self::from_args(&args)
+    }
+
+    /// Same as [`AppOptions::from_env_args`] for an explicit argument list.
+    pub fn from_args(args: &[String]) -> Self {
+        let mut opts = Self::default();
         let mut i = 0;
         while i < args.len() {
-            match args[i].as_str() {
-                "--headless-shot" if i + 1 < args.len() => {
-                    opts.headless_shot = Some(PathBuf::from(&args[i + 1]));
+            let value = args.get(i + 1);
+            match (args[i].as_str(), value) {
+                ("--headless-shot", Some(v)) => {
+                    opts.headless_shot = Some(PathBuf::from(v));
                     i += 1;
                 }
-                "--size" if i + 1 < args.len() => {
-                    if let Some((w, h)) = parse_wh(&args[i + 1]) {
-                        opts.initial_size = (w, h);
-                        opts.render_config.output_size = (w, h);
+                ("--assets", Some(v)) => {
+                    opts.assets_dir = Some(PathBuf::from(v));
+                    i += 1;
+                }
+                ("--size", Some(v)) => {
+                    match parse_wh(v) {
+                        Some((w, h)) => {
+                            opts.initial_size = (w, h);
+                            opts.render_config.output_size = (w, h);
+                        }
+                        None => eprintln!("manifold-app: ignoring --size '{v}' (expected WIDTHxHEIGHT)"),
                     }
                     i += 1;
                 }
-                "--backend" if i + 1 < args.len() => {
-                    opts.backend = match args[i + 1].to_ascii_lowercase().as_str() {
+                ("--backend", Some(v)) => {
+                    opts.backend = match v.to_ascii_lowercase().as_str() {
                         "vulkan" | "vk" => BackendPreference::Vulkan,
                         "dx12" | "d3d12" => BackendPreference::Dx12,
                         "metal" | "mtl" => BackendPreference::Metal,
-                        _ => BackendPreference::Auto,
+                        "auto" => BackendPreference::Auto,
+                        other => {
+                            eprintln!("manifold-app: unknown --backend '{other}', using auto");
+                            BackendPreference::Auto
+                        }
                     };
                     i += 1;
                 }
-                "--quality" if i + 1 < args.len() => {
-                    opts.render_config.quality = match args[i + 1].to_ascii_lowercase().as_str() {
+                ("--quality", Some(v)) => {
+                    opts.render_config.quality = match v.to_ascii_lowercase().as_str() {
                         "off" => RayQuality::Off,
                         "low" => RayQuality::Low,
+                        "high" => RayQuality::High,
                         "ultra" => RayQuality::Ultra,
-                        _ => RayQuality::High,
+                        other => {
+                            eprintln!("manifold-app: unknown --quality '{other}', using high");
+                            RayQuality::High
+                        }
                     };
                     i += 1;
                 }
@@ -95,17 +132,150 @@ impl AppOptions {
         }
         opts
     }
+
+    /// The assets folder to use: [`AppOptions::assets_dir`], then `$MANIFOLD_ASSETS_DIR`, then
+    /// `./assets`, then an `assets` folder beside the executable or in one of its parent
+    /// folders. Says on stderr which one was picked when it came from the environment variable
+    /// or the executable's location, and when none was found (the game then runs on built-in
+    /// content). A game that loads its own content should resolve once and store the result in
+    /// [`AppOptions::assets_dir`] so the app uses the same folder.
+    pub fn resolved_assets_dir(&self) -> Option<PathBuf> {
+        let env = std::env::var_os(ASSETS_DIR_ENV).map(PathBuf::from);
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let exe = std::env::current_exe().ok();
+        match find_assets_dir(self.assets_dir.as_deref(), env.as_deref(), &cwd, exe.as_deref()) {
+            Some((dir, AssetsDirSource::WorkingDir | AssetsDirSource::Explicit)) => Some(dir),
+            Some((dir, source)) => {
+                eprintln!("manifold-app: using assets from {} ({})", dir.display(), source.describe());
+                Some(dir)
+            }
+            None => {
+                if let Some(explicit) = &self.assets_dir {
+                    eprintln!(
+                        "manifold-app: --assets folder '{}' does not exist",
+                        explicit.display()
+                    );
+                }
+                eprintln!(
+                    "manifold-app: no assets folder found (set {ASSETS_DIR_ENV} or pass --assets <dir>); using built-in content"
+                );
+                None
+            }
+        }
+    }
+}
+
+/// Where [`find_assets_dir`] found the assets folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AssetsDirSource {
+    /// [`AppOptions::assets_dir`] / `--assets`.
+    Explicit,
+    /// The `MANIFOLD_ASSETS_DIR` environment variable.
+    Env,
+    /// `assets` in the working directory (the default).
+    WorkingDir,
+    /// `assets` beside the executable or in one of its parent folders.
+    NearExecutable,
+}
+
+impl AssetsDirSource {
+    fn describe(self) -> &'static str {
+        match self {
+            Self::Explicit => "--assets",
+            Self::Env => ASSETS_DIR_ENV,
+            Self::WorkingDir => "working directory",
+            Self::NearExecutable => "found next to the executable",
+        }
+    }
+}
+
+/// Pure search behind [`AppOptions::resolved_assets_dir`]: the explicit folder, then `env`,
+/// then `cwd/assets`, then `assets` in the executable's folder and up to six parents.
+pub fn find_assets_dir(
+    explicit: Option<&Path>,
+    env: Option<&Path>,
+    cwd: &Path,
+    exe: Option<&Path>,
+) -> Option<(PathBuf, AssetsDirSource)> {
+    if let Some(p) = explicit {
+        return p.is_dir().then(|| (p.to_path_buf(), AssetsDirSource::Explicit));
+    }
+    if let Some(p) = env
+        && p.is_dir()
+    {
+        return Some((p.to_path_buf(), AssetsDirSource::Env));
+    }
+    let local = cwd.join("assets");
+    if local.is_dir() {
+        return Some((local, AssetsDirSource::WorkingDir));
+    }
+    let mut dir = exe.and_then(Path::parent);
+    for _ in 0..7 {
+        let Some(d) = dir else { break };
+        let cand = d.join("assets");
+        if cand.is_dir() {
+            return Some((cand, AssetsDirSource::NearExecutable));
+        }
+        dir = d.parent();
+    }
+    None
 }
 
 fn parse_wh(s: &str) -> Option<(u32, u32)> {
     let (a, b) = s.split_once('x').or_else(|| s.split_once('X'))?;
-    Some((a.parse().ok()?, b.parse().ok()?))
+    let (w, h) = (a.parse().ok()?, b.parse().ok()?);
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+/// Advance `game` by one frame: [`ManifoldGame::before_step`] (which may rewrite `input`),
+/// [`manifold_gameplay::GameSession::step`], [`ManifoldGame::on_tick`], and
+/// [`ManifoldGame::on_level_loaded`] if [`ManifoldGame::world_generation`] changed during the
+/// frame. Returns the session's step output.
+pub fn tick_game<G: ManifoldGame + ?Sized>(game: &mut G, mut input: PlayerInput, dt: f32) -> SessionStepOut {
+    let gen_before = game.world_generation();
+    game.before_step(&mut input, dt);
+    let out = game.session_mut().step(&input, dt);
+    game.on_tick(&out.events, dt);
+    if game.world_generation() != gen_before {
+        game.on_level_loaded();
+    }
+    out
+}
+
+/// Run `game` for `frames` frames at [`HEADLESS_DT`] without a GPU: each frame `script` gets
+/// the game and the frame index (to stage the scene) and returns that frame's input, the game
+/// is advanced with [`tick_game`], and `each_frame` is called with the game, the frame index,
+/// the step output and whether the level was replaced since the previous frame.
+pub fn drive_scripted_frames<G, S, F>(game: &mut G, frames: u32, mut script: S, mut each_frame: F)
+where
+    G: ManifoldGame,
+    S: FnMut(&mut G, u32) -> PlayerInput,
+    F: FnMut(&mut G, u32, &SessionStepOut, bool),
+{
+    let mut generation = game.world_generation();
+    for frame in 0..frames {
+        let input = script(game, frame);
+        let out = tick_game(game, input, HEADLESS_DT);
+        let now = game.world_generation();
+        let level_changed = now != generation;
+        generation = now;
+        each_frame(game, frame, &out, level_changed);
+    }
 }
 
 /// Run a [`ManifoldGame`] either in a live interactive window or headlessly if `--headless-shot` was passed.
+///
+/// Returns `Err` with a readable message when the window, surface, GPU adapter or device
+/// cannot be created.
 pub fn run_game<G: ManifoldGame + 'static>(mut game: G, opts: AppOptions) -> Result<(), String> {
-    if let Some(shot_path) = &opts.headless_shot {
-        return run_headless_shot(&mut game, &opts, shot_path);
+    if let Some(shot_path) = opts.headless_shot.clone() {
+        return run_scripted_shot(
+            &mut game,
+            &opts,
+            4,
+            |_, _| PlayerInput::default(),
+            &shot_path,
+        );
     }
 
     let event_loop = EventLoop::new().map_err(|e| format!("failed creating event loop: {e}"))?;
@@ -113,7 +283,11 @@ pub fn run_game<G: ManifoldGame + 'static>(mut game: G, opts: AppOptions) -> Res
     let mut runner = WindowRunner::new(game, opts);
     event_loop
         .run_app(&mut runner)
-        .map_err(|e| format!("event loop error: {e}"))
+        .map_err(|e| format!("event loop error: {e}"))?;
+    match runner.startup_error.take() {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 fn upload_session_assets(
@@ -136,11 +310,67 @@ fn upload_session_assets(
     }
 }
 
-fn run_headless_shot<G: ManifoldGame>(
+fn upload_dirty_cells(
+    renderer: &mut Renderer,
+    queue: &wgpu::Queue,
+    sess: &manifold_gameplay::GameSession,
+    dirty: &[manifold_core::world::CellId],
+) {
+    for &cid in dirty {
+        let idx = cid as usize;
+        if idx < sess.gpu_cells.len() {
+            renderer.update_cells_subrange(queue, idx, &sess.gpu_cells[idx..idx + 1]);
+        }
+    }
+}
+
+fn frame_scene<'a>(
+    sess: &'a manifold_gameplay::GameSession,
+    meshes: &'a manifold_assets::MeshGpuFrame,
+    sprites: &'a [manifold_core::view::SpriteInst],
+    dyn_lights: &'a [manifold_render::DynamicLightInput],
+    overlay: Option<&'a [u8]>,
+    reset_history: bool,
+) -> FrameScene<'a> {
+    FrameScene {
+        world: Some(&sess.world),
+        camera: sess.player.camera(&sess.world),
+        flashlight: sess.flashlight_state(),
+        sprites,
+        meshes: Some(meshes),
+        dynamic_lights: dyn_lights,
+        sky: sess.world.meta.sky,
+        fog_color: sess.world.meta.fog_color,
+        fog_density: sess.world.meta.fog_density,
+        light_color: sess.world.meta.light_color,
+        time_secs: sess.elapsed_secs,
+        post: sess.post,
+        hud: Some(&sess.hud),
+        hud_overlay_rgba: overlay,
+        reset_history,
+    }
+}
+
+/// Drive `game` headlessly for `frames` frames with scripted input and save the last frame to
+/// `path` as a PNG.
+///
+/// Each frame, `script` gets the game and the frame index and returns that frame's
+/// [`PlayerInput`]; it can also stage the scene (move the player, open a dialogue, change
+/// cells). The game is advanced with [`tick_game`] at [`HEADLESS_DT`], queued audio is drained
+/// into a silent [`AudioEngine`], changed cells are re-uploaded, a level switch re-uploads the
+/// whole session, and every frame is rendered (so temporal effects settle) with the HUD
+/// overlay. `--headless-shot` calls this with 4 frames of empty input.
+pub fn run_scripted_shot<G, S>(
     game: &mut G,
     opts: &AppOptions,
-    shot_path: &PathBuf,
-) -> Result<(), String> {
+    frames: u32,
+    script: S,
+    path: &Path,
+) -> Result<(), String>
+where
+    G: ManifoldGame,
+    S: FnMut(&mut G, u32) -> PlayerInput,
+{
     let ctx = create_headless_context(opts.backend)?;
     let mut cfg = opts.render_config;
     cfg.output_size = opts.initial_size;
@@ -153,47 +383,47 @@ fn run_headless_shot<G: ManifoldGame>(
         cfg,
     );
     upload_session_assets(&mut renderer, &ctx.device, &ctx.queue, game.session());
+    let audio = AudioEngine::silent();
 
     let ui = UiController::new();
     let mut rgba = Vec::new();
     let mut out_w = 0;
     let mut out_h = 0;
-    for frame_i in 0..4 {
-        let out = game.session_mut().step(&PlayerInput::default(), 1.0 / 60.0);
-        game.on_tick(&out.events, 1.0 / 60.0);
+    let mut render_error: Option<String> = None;
+    drive_scripted_frames(game, frames.max(1), script, |game, frame_i, out, level_changed| {
+        game.sync_audio(&audio);
         let sess = game.session();
+        if level_changed {
+            upload_session_assets(&mut renderer, &ctx.device, &ctx.queue, sess);
+        } else {
+            upload_dirty_cells(&mut renderer, &ctx.queue, sess, &out.dirty_cells);
+        }
         let (meshes, sprites) = sess.build_visual_entities();
         let dyn_lights = sess.build_dynamic_lights();
         let ui_ctx = sess.build_ui_context(Vec::new(), UiSettingsSnapshot::default(), None);
         let ui_rgba = ui.render_rgba(&ui_ctx, cfg.output_size.0, cfg.output_size.1);
-        let scene = FrameScene {
-            world: Some(&sess.world),
-            camera: sess.player.camera(&sess.world),
-            flashlight: sess.flashlight_state(),
-            sprites: &sprites,
-            meshes: Some(&meshes),
-            dynamic_lights: &dyn_lights,
-            sky: sess.world.meta.sky,
-            fog_color: sess.world.meta.fog_color,
-            fog_density: sess.world.meta.fog_density,
-            light_color: sess.world.meta.light_color,
-            time_secs: sess.elapsed_secs,
-            post: sess.post,
-            hud: Some(&sess.hud),
-            hud_overlay_rgba: if cfg.debug_view == DebugView::None {
-                Some(&ui_rgba)
-            } else {
-                None
-            },
-            reset_history: frame_i == 0,
-        };
+        let overlay = (cfg.debug_view == DebugView::None).then_some(ui_rgba.as_slice());
+        let scene = frame_scene(
+            sess,
+            &meshes,
+            &sprites,
+            &dyn_lights,
+            overlay,
+            frame_i == 0 || level_changed,
+        );
         let res = renderer.render_to_rgba8(&ctx.device, &ctx.queue, &scene);
+        if res.0.is_empty() && render_error.is_none() {
+            render_error = Some("renderer returned an empty frame".into());
+        }
         rgba = res.0;
         out_w = res.1;
         out_h = res.2;
+    });
+    if let Some(e) = render_error {
+        return Err(e);
     }
 
-    if let Some(parent) = shot_path.parent()
+    if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)
@@ -204,18 +434,58 @@ fn run_headless_shot<G: ManifoldGame>(
         height: out_h,
         rgba,
     };
-    std::fs::write(shot_path, img.encode_png()?)
-        .map_err(|e| format!("failed writing '{}': {e}", shot_path.display()))?;
+    std::fs::write(path, img.encode_png()?)
+        .map_err(|e| format!("failed writing '{}': {e}", path.display()))?;
     println!(
-        "Saved headless screenshot ({}x{}) on {} [{}] using {} -> {}",
+        "Saved headless screenshot ({}x{}, {} frames) on {} [{}] using {} -> {}",
         out_w,
         out_h,
+        frames.max(1),
         ctx.report.name,
         ctx.report.backend,
         renderer.active_upscaler().as_str(),
-        shot_path.display()
+        path.display()
     );
     Ok(())
+}
+
+/// Remembers the game status from before a menu paused the game, so closing the menu restores
+/// it instead of forcing `Playing` (a Game Over or Victory screen stays what it was).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MenuPause {
+    saved: Option<GameStatus>,
+}
+
+impl MenuPause {
+    /// A menu opened: remember `status` and pause the simulation if it was running.
+    /// Opening a second menu on top of the first keeps the original status.
+    pub fn enter(&mut self, status: &mut GameStatus) {
+        if self.saved.is_none() {
+            self.saved = Some(*status);
+        }
+        if *status == GameStatus::Playing {
+            *status = GameStatus::Paused;
+        }
+    }
+
+    /// All menus closed: put back the status from before the menu, unless the session changed
+    /// it meanwhile (a level load or checkpoint restore made a new session).
+    pub fn leave(&mut self, status: &mut GameStatus) {
+        if let Some(prev) = self.saved.take()
+            && *status == GameStatus::Paused
+        {
+            *status = prev;
+        }
+    }
+
+    /// The session was replaced while a menu was open; its status is already right.
+    pub fn forget(&mut self) {
+        self.saved = None;
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.saved.is_some()
+    }
 }
 
 struct GpuWindowState {
@@ -231,15 +501,14 @@ struct WindowRunner<G: ManifoldGame> {
     game: G,
     opts: AppOptions,
     gpu: Option<GpuWindowState>,
+    startup_error: Option<String>,
     audio: AudioEngine,
     input_map: InputMap,
+    input: InputState,
     gamepad: GamepadPoller,
     ui: UiController,
+    menu_pause: MenuPause,
     uploaded_generation: u64,
-    held_keys: HashSet<KeyCode>,
-    one_shot_keys: HashSet<KeyCode>,
-    mouse_left_pressed: bool,
-    mouse_right_pressed: bool,
     mouse_delta: (f32, f32),
     cursor_pos: (f32, f32),
     scroll_delta: f32,
@@ -247,28 +516,69 @@ struct WindowRunner<G: ManifoldGame> {
     show_minimap: bool,
     show_telemetry: bool,
     fps_smoothed: f32,
+    /// FPS figure shown on the HUD, refreshed a few times a second so an idle HUD can be
+    /// served from the overlay cache.
+    fps_display: f32,
+    fps_display_age: f32,
     last_tick: Instant,
+}
+
+fn mouse_button_name(button: MouseButton) -> Option<&'static str> {
+    match button {
+        MouseButton::Left => Some("MouseLeft"),
+        MouseButton::Right => Some("MouseRight"),
+        MouseButton::Middle => Some("MouseMiddle"),
+        MouseButton::Back => Some("MouseBack"),
+        MouseButton::Forward => Some("MouseForward"),
+        MouseButton::Other(_) => None,
+    }
+}
+
+/// Where this frame's gamepad buttons go: menu navigation, dialogue navigation, or gameplay.
+/// Buttons used by a menu or dialogue never also reach gameplay in the same frame (pressing A
+/// on "Resume" must not also jump).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GamepadRoute {
+    Menu,
+    Dialogue,
+    Gameplay,
+}
+
+/// Decide [`GamepadRoute`] from the UI state at the moment the pad was polled.
+pub fn gamepad_route(menu_open: bool, dialogue_open: bool) -> GamepadRoute {
+    if menu_open {
+        GamepadRoute::Menu
+    } else if dialogue_open {
+        GamepadRoute::Dialogue
+    } else {
+        GamepadRoute::Gameplay
+    }
 }
 
 impl<G: ManifoldGame> WindowRunner<G> {
     fn new(mut game: G, opts: AppOptions) -> Self {
-        let audio = AudioEngine::start_or_silent();
+        let assets_dir = opts.resolved_assets_dir();
+        let audio = AudioEngine::start_with_assets(assets_dir.as_deref());
         game.sync_audio(&audio);
         let uploaded_generation = game.world_generation();
-        let input_map = InputMap::load_or_default(Path::new("assets/config/controls.toml"));
+        let input_map = match &assets_dir {
+            Some(dir) => InputMap::load_or_default(&dir.join("config/controls.toml")),
+            None => InputMap::default(),
+        };
+        let mut ui = UiController::new();
+        ui.control_rows = input_map.control_rows();
         Self {
             game,
             opts,
             gpu: None,
+            startup_error: None,
             audio,
             input_map,
+            input: InputState::new(),
             gamepad: GamepadPoller::new(),
-            ui: UiController::new(),
+            ui,
+            menu_pause: MenuPause::default(),
             uploaded_generation,
-            held_keys: HashSet::new(),
-            one_shot_keys: HashSet::new(),
-            mouse_left_pressed: false,
-            mouse_right_pressed: false,
             mouse_delta: (0.0, 0.0),
             cursor_pos: (0.0, 0.0),
             scroll_delta: 0.0,
@@ -276,8 +586,15 @@ impl<G: ManifoldGame> WindowRunner<G> {
             show_minimap: true,
             show_telemetry: true,
             fps_smoothed: 60.0,
+            fps_display: 60.0,
+            fps_display_age: 0.0,
             last_tick: Instant::now(),
         }
+    }
+
+    fn fail_startup(&mut self, event_loop: &ActiveEventLoop, msg: String) {
+        self.startup_error = Some(msg);
+        event_loop.exit();
     }
 
     fn set_cursor_capture(&mut self, capture: bool) {
@@ -296,31 +613,17 @@ impl<G: ManifoldGame> WindowRunner<G> {
         }
     }
 
-    fn is_action_held(&self, action: InputAction) -> bool {
-        self.input_map.matches(action, |name| {
-            self.held_keys.iter().any(|k| format!("{k:?}") == name)
-        })
-    }
-
-    fn take_action_pressed(&mut self, action: InputAction) -> bool {
-        let mut matched_key = None;
-        for &k in &self.one_shot_keys {
-            let kn = format!("{k:?}");
-            if self.input_map.matches(action, |name| name == kn) {
-                matched_key = Some(k);
-                break;
-            }
-        }
-        if let Some(k) = matched_key {
-            self.one_shot_keys.remove(&k);
-            return true;
-        }
-        false
-    }
-
     fn key_matches_action(&self, code: KeyCode, action: InputAction) -> bool {
         let kn = format!("{code:?}");
         self.input_map.matches(action, |name| name == kn)
+    }
+
+    /// Call after anything outside [`tick_game`] that may have replaced the level.
+    fn after_level_action(&mut self, gen_before: u64) {
+        if self.game.world_generation() != gen_before {
+            self.menu_pause.forget();
+            self.game.on_level_loaded();
+        }
     }
 
     fn build_ui_context(&self) -> UiRenderContext {
@@ -385,45 +688,61 @@ impl<G: ManifoldGame> WindowRunner<G> {
             .game
             .session()
             .build_ui_context(levels, settings, active_music);
-        ctx.fps = self.fps_smoothed;
+        ctx.fps = self.fps_display;
         ctx
     }
 
+    /// Close every menu and put the game back the way it was before the menu opened.
+    fn resume_from_menu(&mut self) {
+        let status = &mut self.game.session_mut().status;
+        self.menu_pause.leave(status);
+        if !self.game.session().has_open_dialogue() {
+            self.set_cursor_capture(true);
+        }
+    }
+
     fn execute_ui_command(&mut self, cmd: UiCommand, event_loop: &ActiveEventLoop) {
+        let gen_before = self.game.world_generation();
         match cmd {
             UiCommand::Resume => {
-                self.game.session_mut().status = GameStatus::Playing;
-                self.set_cursor_capture(true);
+                self.resume_from_menu();
             }
             UiCommand::SaveCheckpoint => {
                 if let Some(mgr) = self.game.level_manager_mut() {
                     mgr.save_checkpoint();
                     mgr.session_mut().show_message("CHECKPOINT SAVED [F5]", 2.2);
                     self.audio.play_ui("terminal_chime", 0.9);
+                } else {
+                    self.game
+                        .session_mut()
+                        .show_message("CHECKPOINTS NEED A LEVEL MANAGER", 2.2);
                 }
-                self.game.session_mut().status = GameStatus::Playing;
-                self.set_cursor_capture(true);
+                if !self.ui.is_menu_open() {
+                    self.resume_from_menu();
+                }
             }
             UiCommand::RestoreCheckpoint => {
                 if let Some(mgr) = self.game.level_manager_mut() {
                     let _ = mgr.restore_checkpoint();
                 }
-                self.game.session_mut().status = GameStatus::Playing;
-                self.set_cursor_capture(true);
+                self.after_level_action(gen_before);
+                if !self.ui.is_menu_open() {
+                    self.resume_from_menu();
+                }
             }
             UiCommand::LoadLevel(id) => {
                 if let Some(mgr) = self.game.level_manager_mut() {
                     let _ = mgr.load_level(&id);
                 }
-                self.game.session_mut().status = GameStatus::Playing;
-                self.set_cursor_capture(true);
+                self.after_level_action(gen_before);
+                self.resume_from_menu();
             }
             UiCommand::NextLevel => {
                 if let Some(mgr) = self.game.level_manager_mut() {
                     let _ = mgr.load_next_level();
                 }
-                self.game.session_mut().status = GameStatus::Playing;
-                self.set_cursor_capture(true);
+                self.after_level_action(gen_before);
+                self.resume_from_menu();
             }
             UiCommand::SetBusVolume { bus, volume } => {
                 self.audio.set_bus_volume(bus, volume);
@@ -493,8 +812,9 @@ impl<G: ManifoldGame> WindowRunner<G> {
             UiCommand::SelectDialogueChoice(idx) => {
                 let evs = self.game.session_mut().select_dialogue_choice(idx);
                 self.game.on_tick(&evs, 0.0);
+                self.after_level_action(gen_before);
                 self.ui.dialogue_selected = 0;
-                if !self.game.session().has_open_dialogue() {
+                if !self.game.session().has_open_dialogue() && !self.ui.is_menu_open() {
                     self.set_cursor_capture(true);
                 }
             }
@@ -502,7 +822,9 @@ impl<G: ManifoldGame> WindowRunner<G> {
                 self.game.session_mut().dismiss_dialogue();
                 self.ui.dialogue_selected = 0;
                 self.audio.play_ui("ui_back_whoosh", 0.6);
-                self.set_cursor_capture(true);
+                if !self.ui.is_menu_open() {
+                    self.set_cursor_capture(true);
+                }
             }
             UiCommand::Quit => {
                 event_loop.exit();
@@ -512,79 +834,260 @@ impl<G: ManifoldGame> WindowRunner<G> {
 
     fn dispatch_ui_nav(&mut self, nav: UiNav, event_loop: &ActiveEventLoop) {
         let ctx = self.build_ui_context();
-        if let Some(cmd) = self.ui.handle_nav(nav, &ctx) {
+        let cmd = self.ui.handle_nav(nav, &ctx);
+        if self.ui.is_menu_open() {
+            self.enter_menu();
+        }
+        if let Some(cmd) = cmd {
             self.execute_ui_command(cmd, event_loop);
         }
-        if self.ui.is_menu_open() {
-            self.game.session_mut().status = GameStatus::Paused;
-            self.set_cursor_capture(false);
-        }
     }
+
+    fn enter_menu(&mut self) {
+        let status = &mut self.game.session_mut().status;
+        self.menu_pause.enter(status);
+        self.set_cursor_capture(false);
+    }
+
+    /// Run a hotkey action (checkpoints, level switching, hot reload, mute). Returns true if
+    /// `action` is one of those.
+    fn run_hotkey(&mut self, action: InputAction, event_loop: &ActiveEventLoop) -> bool {
+        let gen_before = self.game.world_generation();
+        match action {
+            InputAction::QuickSave => self.execute_ui_command(UiCommand::SaveCheckpoint, event_loop),
+            InputAction::QuickLoad => {
+                self.execute_ui_command(UiCommand::RestoreCheckpoint, event_loop)
+            }
+            InputAction::NextLevel => {
+                if let Some(mgr) = self.game.level_manager_mut() {
+                    let _ = mgr.load_next_level();
+                }
+                self.after_level_action(gen_before);
+            }
+            InputAction::PrevLevel => {
+                if let Some(mgr) = self.game.level_manager_mut() {
+                    let _ = mgr.load_prev_level();
+                }
+                self.after_level_action(gen_before);
+            }
+            InputAction::HotReload => {
+                if let Some(mgr) = self.game.level_manager_mut() {
+                    let _ = mgr.reload_current_level();
+                }
+                self.after_level_action(gen_before);
+            }
+            InputAction::MuteMusic => {
+                let muted = self
+                    .audio
+                    .with_center(|ac| {
+                        let next = !ac.is_bus_muted(AudioBus::Music);
+                        ac.set_bus_muted(AudioBus::Music, next);
+                        next
+                    })
+                    .unwrap_or(false);
+                self.game.session_mut().show_message(
+                    if muted {
+                        "AUDIO CENTER: MUSIC MUTED [M]"
+                    } else {
+                        "AUDIO CENTER: MUSIC ACTIVE [M]"
+                    },
+                    2.0,
+                );
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    const HOTKEYS: [InputAction; 6] = [
+        InputAction::QuickSave,
+        InputAction::QuickLoad,
+        InputAction::NextLevel,
+        InputAction::PrevLevel,
+        InputAction::HotReload,
+        InputAction::MuteMusic,
+    ];
 
     fn build_input(&mut self, gp: GamepadFrame, dt: f32) -> PlayerInput {
         if self.ui.is_menu_open() || self.game.session().has_open_dialogue() {
             self.mouse_delta = (0.0, 0.0);
             self.scroll_delta = 0.0;
-            self.mouse_left_pressed = false;
-            self.mouse_right_pressed = false;
-            self.one_shot_keys.clear();
+            self.input.end_frame();
             return PlayerInput::default();
         }
+        let map = &self.input_map;
+        let st = &self.input;
+        let held = |a| st.action_held(map, a);
+        let pressed = |a| st.action_pressed(map, a);
 
-        let kb_fwd = (self.is_action_held(InputAction::MoveForward) as i32
-            - self.is_action_held(InputAction::MoveBackward) as i32) as f32;
-        let kb_right = (self.is_action_held(InputAction::MoveRight) as i32
-            - self.is_action_held(InputAction::MoveLeft) as i32) as f32;
+        let kb_fwd = (held(InputAction::MoveForward) as i32 - held(InputAction::MoveBackward) as i32) as f32;
+        let kb_right = (held(InputAction::MoveRight) as i32 - held(InputAction::MoveLeft) as i32) as f32;
 
-        let sens = self.input_map.mouse_sensitivity;
-        let invert = if self.input_map.invert_y { -1.0 } else { 1.0 };
+        let sens = map.mouse_sensitivity;
+        let invert = if map.invert_y { -1.0 } else { 1.0 };
         let (mdx, mdy) = self.mouse_delta;
-        self.mouse_delta = (0.0, 0.0);
         let zoom_d = self.scroll_delta;
-        self.scroll_delta = 0.0;
-
-        let mouse_fire = std::mem::take(&mut self.mouse_left_pressed);
-        let mouse_throw = std::mem::take(&mut self.mouse_right_pressed);
-
-        let jump = self.take_action_pressed(InputAction::Jump) || gp.jump_pressed;
-        let fire = (mouse_fire
-            && self
-                .input_map
-                .matches(InputAction::PrimaryFire, |k| k == "MouseLeft"))
-            || self.take_action_pressed(InputAction::PrimaryFire)
-            || gp.fire_pressed;
-        let throw_prop = (mouse_throw
-            && self
-                .input_map
-                .matches(InputAction::SecondaryThrow, |k| k == "MouseRight"))
-            || self.take_action_pressed(InputAction::SecondaryThrow)
-            || gp.throw_pressed;
-        let toggle_flashlight =
-            self.take_action_pressed(InputAction::Flashlight) || gp.flashlight_pressed;
-        let interact = self.take_action_pressed(InputAction::Interact) || gp.interact_pressed;
-        let drop_marker = self.take_action_pressed(InputAction::DropMarker);
 
         let yaw_delta = (if self.cursor_captured { mdx * sens } else { 0.0 })
-            + gp.look_yaw_rate * self.input_map.gamepad_look_speed * dt;
+            + gp.look_yaw_rate * map.gamepad_look_speed * dt;
         let pitch_delta = ((if self.cursor_captured { mdy * sens } else { 0.0 })
-            + gp.look_pitch_rate * self.input_map.gamepad_look_speed * dt)
+            + gp.look_pitch_rate * map.gamepad_look_speed * dt)
             * invert;
 
-        PlayerInput {
+        let input = PlayerInput {
             move_forward: (kb_fwd + gp.move_forward).clamp(-1.0, 1.0),
             move_right: (kb_right + gp.move_right).clamp(-1.0, 1.0),
             look_yaw_delta: yaw_delta,
             look_pitch_delta: pitch_delta,
-            sprint: self.is_action_held(InputAction::Sprint) || gp.sprint,
-            crouch: self.is_action_held(InputAction::Crouch) || gp.crouch,
-            jump,
-            fire,
-            throw_prop,
-            toggle_flashlight,
-            interact,
-            drop_marker,
+            sprint: held(InputAction::Sprint),
+            crouch: held(InputAction::Crouch),
+            jump: pressed(InputAction::Jump),
+            fire: pressed(InputAction::PrimaryFire),
+            fire_held: held(InputAction::PrimaryFire),
+            throw_prop: pressed(InputAction::SecondaryThrow),
+            toggle_flashlight: pressed(InputAction::Flashlight),
+            interact: pressed(InputAction::Interact),
+            drop_marker: pressed(InputAction::DropMarker),
             zoom_delta: zoom_d * 0.15,
-            ..PlayerInput::default()
+            abilities: InputAction::ABILITIES.map(pressed),
+        };
+        self.mouse_delta = (0.0, 0.0);
+        self.scroll_delta = 0.0;
+        self.input.end_frame();
+        input
+    }
+
+    fn handle_key_press(&mut self, code: KeyCode, event_loop: &ActiveEventLoop) {
+        let name = format!("{code:?}");
+        let consumed = if self.key_matches_action(code, InputAction::Pause) {
+            if self.ui.is_menu_open() {
+                self.dispatch_ui_nav(UiNav::Back, event_loop);
+            } else {
+                self.dispatch_ui_nav(UiNav::TogglePause, event_loop);
+            }
+            true
+        } else if code == KeyCode::Tab {
+            self.dispatch_ui_nav(UiNav::ToggleCodex, event_loop);
+            true
+        } else if self.ui.is_menu_open() {
+            let nav = match code {
+                KeyCode::ArrowUp | KeyCode::KeyW => Some(UiNav::Up),
+                KeyCode::ArrowDown | KeyCode::KeyS => Some(UiNav::Down),
+                KeyCode::ArrowLeft | KeyCode::KeyA => Some(UiNav::Left),
+                KeyCode::ArrowRight | KeyCode::KeyD => Some(UiNav::Right),
+                KeyCode::Enter | KeyCode::Space => Some(UiNav::Confirm),
+                KeyCode::Backspace => Some(UiNav::Back),
+                _ => None,
+            };
+            if let Some(nav) = nav {
+                self.dispatch_ui_nav(nav, event_loop);
+            }
+            true
+        } else if self.game.session().has_open_dialogue() {
+            let digit = match code {
+                KeyCode::Digit1 => Some(0),
+                KeyCode::Digit2 => Some(1),
+                KeyCode::Digit3 => Some(2),
+                KeyCode::Digit4 => Some(3),
+                _ => None,
+            };
+            if let Some(idx) = digit {
+                let ctx = self.build_ui_context();
+                if let Some(cmd) = self.ui.handle_dialogue_key(idx, &ctx) {
+                    self.execute_ui_command(cmd, event_loop);
+                }
+            } else {
+                match code {
+                    KeyCode::ArrowUp | KeyCode::KeyW => self.dispatch_ui_nav(UiNav::Up, event_loop),
+                    KeyCode::ArrowDown | KeyCode::KeyS => {
+                        self.dispatch_ui_nav(UiNav::Down, event_loop)
+                    }
+                    KeyCode::Enter | KeyCode::KeyE | KeyCode::Space => {
+                        self.dispatch_ui_nav(UiNav::Confirm, event_loop)
+                    }
+                    _ => {}
+                }
+            }
+            true
+        } else if code == KeyCode::F11 {
+            if let Some(gpu) = &self.gpu {
+                let next = if gpu.window.fullscreen().is_some() {
+                    None
+                } else {
+                    Some(Fullscreen::Borderless(None))
+                };
+                gpu.window.set_fullscreen(next);
+            }
+            true
+        } else if code == KeyCode::F1 {
+            self.execute_ui_command(UiCommand::CycleDebugView, event_loop);
+            true
+        } else if code == KeyCode::F2 {
+            self.execute_ui_command(UiCommand::CycleRayQuality, event_loop);
+            true
+        } else if code == KeyCode::F3 {
+            self.execute_ui_command(UiCommand::CycleUpscaler, event_loop);
+            true
+        } else if code == KeyCode::F4 {
+            self.execute_ui_command(UiCommand::CyclePreset, event_loop);
+            true
+        } else if let Some(action) = Self::HOTKEYS
+            .into_iter()
+            .find(|&a| self.key_matches_action(code, a))
+        {
+            self.run_hotkey(action, event_loop)
+        } else {
+            false
+        };
+        self.input.press(&name, !consumed);
+    }
+
+    fn handle_gamepad(&mut self, gp: &GamepadFrame, event_loop: &ActiveEventLoop) {
+        let route = gamepad_route(
+            self.ui.is_menu_open(),
+            self.game.session().has_open_dialogue(),
+        );
+        let pause = self.input_map.matches(InputAction::Pause, |n| gp.pressed(n));
+        // Pad presses used by a menu or dialogue never reach gameplay this frame.
+        self.input.set_gamepad(gp, route == GamepadRoute::Gameplay && !pause);
+        if pause {
+            self.dispatch_ui_nav(UiNav::TogglePause, event_loop);
+            return;
+        }
+        match route {
+            GamepadRoute::Menu => {
+                for (on, nav) in [
+                    (gp.menu_up, UiNav::Up),
+                    (gp.menu_down, UiNav::Down),
+                    (gp.menu_left, UiNav::Left),
+                    (gp.menu_right, UiNav::Right),
+                    (gp.menu_confirm, UiNav::Confirm),
+                    (gp.menu_back, UiNav::Back),
+                ] {
+                    if on && self.ui.is_menu_open() {
+                        self.dispatch_ui_nav(nav, event_loop);
+                    }
+                }
+            }
+            GamepadRoute::Dialogue => {
+                for (on, nav) in [
+                    (gp.menu_up, UiNav::Up),
+                    (gp.menu_down, UiNav::Down),
+                    (gp.menu_confirm, UiNav::Confirm),
+                    (gp.menu_back, UiNav::Back),
+                ] {
+                    if on && self.game.session().has_open_dialogue() {
+                        self.dispatch_ui_nav(nav, event_loop);
+                    }
+                }
+            }
+            GamepadRoute::Gameplay => {
+                for action in Self::HOTKEYS {
+                    if self.input_map.matches(action, |n| gp.pressed(n)) {
+                        self.run_hotkey(action, event_loop);
+                    }
+                }
+            }
         }
     }
 }
@@ -600,11 +1103,10 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
                 self.opts.initial_size.0,
                 self.opts.initial_size.1,
             ));
-        let Ok(window) = event_loop.create_window(attrs) else {
-            event_loop.exit();
-            return;
+        let window = match event_loop.create_window(attrs) {
+            Ok(w) => Arc::new(w),
+            Err(e) => return self.fail_startup(event_loop, format!("could not create a window: {e}")),
         };
-        let window = Arc::new(window);
 
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: self.opts.backend.to_wgpu_backends(),
@@ -613,24 +1115,34 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
             backend_options: wgpu::BackendOptions::default(),
             display: None,
         });
-        let Ok(surface) = instance.create_surface(Arc::clone(&window)) else {
-            event_loop.exit();
-            return;
+        let surface = match instance.create_surface(Arc::clone(&window)) {
+            Ok(s) => s,
+            Err(e) => {
+                return self.fail_startup(event_loop, format!("could not create a drawing surface for the window: {e}"));
+            }
         };
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(
+        let adapter = match pollster::block_on(instance.request_adapter(
             &wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 compatible_surface: Some(&surface),
                 force_fallback_adapter: false,
                 apply_limit_buckets: false,
             },
-        )) else {
-            event_loop.exit();
-            return;
+        )) {
+            Ok(a) => a,
+            Err(e) => {
+                return self.fail_startup(
+                    event_loop,
+                    format!(
+                        "no GPU adapter can draw to this window with backend {:?} ({e}); check the graphics driver or try --backend vulkan|dx12|metal",
+                        self.opts.backend
+                    ),
+                );
+            }
         };
         let info = adapter.get_info();
         let limits = wgpu::Limits::default().using_resolution(adapter.limits());
-        let Ok((device, queue)) = pollster::block_on(adapter.request_device(
+        let (device, queue) = match pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
                 label: Some("manifold-window-device"),
                 required_features: wgpu::Features::empty(),
@@ -639,17 +1151,24 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
                 memory_hints: wgpu::MemoryHints::Performance,
                 trace: wgpu::Trace::Off,
             },
-        )) else {
-            event_loop.exit();
-            return;
+        )) {
+            Ok(dq) => dq,
+            Err(e) => {
+                return self.fail_startup(
+                    event_loop,
+                    format!("could not open GPU device '{}' ({:?}): {e}", info.name, info.backend),
+                );
+            }
         };
 
         let phys = window.inner_size();
         let w = phys.width.max(1);
         let h = phys.height.max(1);
         let Some(mut surface_config) = surface.get_default_config(&adapter, w, h) else {
-            event_loop.exit();
-            return;
+            return self.fail_startup(
+                event_loop,
+                format!("GPU '{}' cannot present to this window (no supported surface format)", info.name),
+            );
         };
         surface_config.present_mode = wgpu::PresentMode::AutoVsync;
         surface.configure(&device, &surface_config);
@@ -681,7 +1200,19 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Focused(false) => {
-                self.held_keys.clear();
+                // Forget held keys and pending presses, and pause a running game so nothing
+                // happens to the player while the window is in the background.
+                self.input.clear();
+                self.mouse_delta = (0.0, 0.0);
+                self.scroll_delta = 0.0;
+                self.ui.handle_pointer_up();
+                if !self.ui.is_menu_open()
+                    && !self.game.session().has_open_dialogue()
+                    && self.game.session().status == GameStatus::Playing
+                {
+                    self.ui.open_pause();
+                    self.enter_menu();
+                }
                 self.set_cursor_capture(false);
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -706,10 +1237,15 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
             }
             WindowEvent::MouseInput {
                 state: ElementState::Released,
-                button: MouseButton::Left,
+                button,
                 ..
             } => {
-                self.ui.handle_pointer_up();
+                if button == MouseButton::Left {
+                    self.ui.handle_pointer_up();
+                }
+                if let Some(name) = mouse_button_name(button) {
+                    self.input.release(name);
+                }
             }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
@@ -724,31 +1260,25 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
                             .map(|g| g.renderer.config.output_size)
                             .unwrap_or(self.opts.initial_size);
                         let ctx = self.build_ui_context();
-                        if let Some(cmd) = self.ui.handle_pointer_down(
+                        let cmd = self.ui.handle_pointer_down(
                             self.cursor_pos.0,
                             self.cursor_pos.1,
                             w,
                             h,
                             &ctx,
-                        ) {
-                            self.execute_ui_command(cmd, event_loop);
-                        }
+                        );
                         if self.ui.is_menu_open() {
-                            self.game.session_mut().status = GameStatus::Paused;
-                            self.set_cursor_capture(false);
+                            self.enter_menu();
+                        }
+                        if let Some(cmd) = cmd {
+                            self.execute_ui_command(cmd, event_loop);
                         }
                     }
                 } else if !self.cursor_captured {
+                    // This click only grabs the mouse; it is not a game press.
                     self.set_cursor_capture(true);
-                    if self.game.session().status == GameStatus::Paused {
-                        self.game.session_mut().status = GameStatus::Playing;
-                    }
-                } else {
-                    match button {
-                        MouseButton::Left => self.mouse_left_pressed = true,
-                        MouseButton::Right => self.mouse_right_pressed = true,
-                        _ => {}
-                    }
+                } else if let Some(name) = mouse_button_name(button) {
+                    self.input.press(name, true);
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -762,130 +1292,10 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
                 if let PhysicalKey::Code(code) = event.physical_key {
                     if event.state == ElementState::Pressed {
                         if !event.repeat {
-                            if self.key_matches_action(code, InputAction::Pause) {
-                                if self.ui.is_menu_open() {
-                                    self.dispatch_ui_nav(UiNav::Back, event_loop);
-                                } else {
-                                    self.dispatch_ui_nav(UiNav::TogglePause, event_loop);
-                                }
-                            } else if code == KeyCode::Tab {
-                                self.dispatch_ui_nav(UiNav::ToggleCodex, event_loop);
-                            } else if self.ui.is_menu_open() {
-                                match code {
-                                    KeyCode::ArrowUp | KeyCode::KeyW => {
-                                        self.dispatch_ui_nav(UiNav::Up, event_loop);
-                                    }
-                                    KeyCode::ArrowDown | KeyCode::KeyS => {
-                                        self.dispatch_ui_nav(UiNav::Down, event_loop);
-                                    }
-                                    KeyCode::ArrowLeft | KeyCode::KeyA => {
-                                        self.dispatch_ui_nav(UiNav::Left, event_loop);
-                                    }
-                                    KeyCode::ArrowRight | KeyCode::KeyD => {
-                                        self.dispatch_ui_nav(UiNav::Right, event_loop);
-                                    }
-                                    KeyCode::Enter | KeyCode::Space => {
-                                        self.dispatch_ui_nav(UiNav::Confirm, event_loop);
-                                    }
-                                    KeyCode::Backspace => {
-                                        self.dispatch_ui_nav(UiNav::Back, event_loop);
-                                    }
-                                    _ => {}
-                                }
-                            } else if self.game.session().has_open_dialogue() {
-                                match code {
-                                    KeyCode::Digit1 => {
-                                        let ctx = self.build_ui_context();
-                                        if let Some(cmd) = self.ui.handle_dialogue_key(0, &ctx) {
-                                            self.execute_ui_command(cmd, event_loop);
-                                        }
-                                    }
-                                    KeyCode::Digit2 => {
-                                        let ctx = self.build_ui_context();
-                                        if let Some(cmd) = self.ui.handle_dialogue_key(1, &ctx) {
-                                            self.execute_ui_command(cmd, event_loop);
-                                        }
-                                    }
-                                    KeyCode::Digit3 => {
-                                        let ctx = self.build_ui_context();
-                                        if let Some(cmd) = self.ui.handle_dialogue_key(2, &ctx) {
-                                            self.execute_ui_command(cmd, event_loop);
-                                        }
-                                    }
-                                    KeyCode::Digit4 => {
-                                        let ctx = self.build_ui_context();
-                                        if let Some(cmd) = self.ui.handle_dialogue_key(3, &ctx) {
-                                            self.execute_ui_command(cmd, event_loop);
-                                        }
-                                    }
-                                    KeyCode::ArrowUp | KeyCode::KeyW => {
-                                        self.dispatch_ui_nav(UiNav::Up, event_loop);
-                                    }
-                                    KeyCode::ArrowDown | KeyCode::KeyS => {
-                                        self.dispatch_ui_nav(UiNav::Down, event_loop);
-                                    }
-                                    KeyCode::Enter | KeyCode::KeyE | KeyCode::Space => {
-                                        self.dispatch_ui_nav(UiNav::Confirm, event_loop);
-                                    }
-                                    _ => {}
-                                }
-                            } else if code == KeyCode::F11 {
-                                if let Some(gpu) = &self.gpu {
-                                    let next = if gpu.window.fullscreen().is_some() {
-                                        None
-                                    } else {
-                                        Some(Fullscreen::Borderless(None))
-                                    };
-                                    gpu.window.set_fullscreen(next);
-                                }
-                            } else if code == KeyCode::F1 {
-                                self.execute_ui_command(UiCommand::CycleDebugView, event_loop);
-                            } else if code == KeyCode::F2 {
-                                self.execute_ui_command(UiCommand::CycleRayQuality, event_loop);
-                            } else if code == KeyCode::F3 {
-                                self.execute_ui_command(UiCommand::CycleUpscaler, event_loop);
-                            } else if code == KeyCode::F4 {
-                                self.execute_ui_command(UiCommand::CyclePreset, event_loop);
-                            } else if self.key_matches_action(code, InputAction::QuickSave) {
-                                self.execute_ui_command(UiCommand::SaveCheckpoint, event_loop);
-                            } else if self.key_matches_action(code, InputAction::NextLevel) {
-                                if let Some(mgr) = self.game.level_manager_mut() {
-                                    let _ = mgr.load_next_level();
-                                }
-                            } else if self.key_matches_action(code, InputAction::PrevLevel) {
-                                if let Some(mgr) = self.game.level_manager_mut() {
-                                    let _ = mgr.load_prev_level();
-                                }
-                            } else if self.key_matches_action(code, InputAction::HotReload) {
-                                if let Some(mgr) = self.game.level_manager_mut() {
-                                    let _ = mgr.reload_current_level();
-                                }
-                            } else if self.key_matches_action(code, InputAction::QuickLoad) {
-                                self.execute_ui_command(UiCommand::RestoreCheckpoint, event_loop);
-                            } else if self.key_matches_action(code, InputAction::MuteMusic) {
-                                let muted = self
-                                    .audio
-                                    .with_center(|ac| {
-                                        let next = !ac.is_bus_muted(AudioBus::Music);
-                                        ac.set_bus_muted(AudioBus::Music, next);
-                                        next
-                                    })
-                                    .unwrap_or(false);
-                                self.game.session_mut().show_message(
-                                    if muted {
-                                        "AUDIO CENTER: MUSIC MUTED [M]"
-                                    } else {
-                                        "AUDIO CENTER: MUSIC ACTIVE [M]"
-                                    },
-                                    2.0,
-                                );
-                            } else {
-                                self.one_shot_keys.insert(code);
-                            }
+                            self.handle_key_press(code, event_loop);
                         }
-                        self.held_keys.insert(code);
                     } else {
-                        self.held_keys.remove(&code);
+                        self.input.release(&format!("{code:?}"));
                     }
                 }
             }
@@ -907,37 +1317,20 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
                 if dt > 1.0e-4 {
                     self.fps_smoothed = self.fps_smoothed * 0.90 + (1.0 / dt) * 0.10;
                 }
+                self.fps_display_age += dt;
+                if self.fps_display_age >= 0.25 {
+                    self.fps_display_age = 0.0;
+                    self.fps_display = self.fps_smoothed.round();
+                }
                 if self.game.session().has_open_dialogue() && self.cursor_captured {
                     self.set_cursor_capture(false);
                 }
 
                 let gp = self.gamepad.poll(self.input_map.gamepad_deadzone);
-                if gp.pause_pressed {
-                    self.dispatch_ui_nav(UiNav::TogglePause, event_loop);
-                } else if self.ui.is_menu_open() {
-                    if gp.menu_up {
-                        self.dispatch_ui_nav(UiNav::Up, event_loop);
-                    }
-                    if gp.menu_down {
-                        self.dispatch_ui_nav(UiNav::Down, event_loop);
-                    }
-                    if gp.menu_left {
-                        self.dispatch_ui_nav(UiNav::Left, event_loop);
-                    }
-                    if gp.menu_right {
-                        self.dispatch_ui_nav(UiNav::Right, event_loop);
-                    }
-                    if gp.menu_confirm {
-                        self.dispatch_ui_nav(UiNav::Confirm, event_loop);
-                    }
-                    if gp.menu_back {
-                        self.dispatch_ui_nav(UiNav::Back, event_loop);
-                    }
-                }
+                self.handle_gamepad(&gp, event_loop);
 
                 let input = self.build_input(gp, dt);
-                let step_out = self.game.session_mut().step(&input, dt);
-                self.game.on_tick(&step_out.events, dt);
+                let step_out = tick_game(&mut self.game, input, dt);
                 self.game.sync_audio(&self.audio);
 
                 let hum = if self.game.session().world.meta.sky.enabled {
@@ -964,14 +1357,12 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
                         self.game.session(),
                     );
                 } else {
-                    for &cid in &step_out.dirty_cells {
-                        let idx = cid as usize;
-                        if idx < self.game.session().gpu_cells.len() {
-                            let cell_slice = &self.game.session().gpu_cells[idx..idx + 1];
-                            gpu.renderer
-                                .update_cells_subrange(&gpu.queue, idx, cell_slice);
-                        }
-                    }
+                    upload_dirty_cells(
+                        &mut gpu.renderer,
+                        &gpu.queue,
+                        self.game.session(),
+                        &step_out.dirty_cells,
+                    );
                 }
 
                 let frame = match gpu.surface.get_current_texture() {
@@ -998,26 +1389,17 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
                     let (meshes, sprites) = sess.build_visual_entities();
                     let dyn_lights = sess.build_dynamic_lights();
                     let out_sz = gpu.renderer.config.output_size;
-                    let ui_rgba = self.ui.render_rgba(&ui_ctx, out_sz.0, out_sz.1);
                     let show_ui = gpu.renderer.config.debug_view == DebugView::None
                         || self.ui.is_menu_open();
-                    let scene = FrameScene {
-                        world: Some(&sess.world),
-                        camera: sess.player.camera(&sess.world),
-                        flashlight: sess.flashlight_state(),
-                        sprites: &sprites,
-                        meshes: Some(&meshes),
-                        dynamic_lights: &dyn_lights,
-                        sky: sess.world.meta.sky,
-                        fog_color: sess.world.meta.fog_color,
-                        fog_density: sess.world.meta.fog_density,
-                        light_color: sess.world.meta.light_color,
-                        time_secs: sess.elapsed_secs,
-                        post: sess.post,
-                        hud: Some(&sess.hud),
-                        hud_overlay_rgba: if show_ui { Some(&ui_rgba) } else { None },
-                        reset_history: level_switched,
-                    };
+                    let ui_rgba = self.ui.render_rgba_cached(&ui_ctx, out_sz.0, out_sz.1);
+                    let scene = frame_scene(
+                        sess,
+                        &meshes,
+                        &sprites,
+                        &dyn_lights,
+                        if show_ui { Some(ui_rgba) } else { None },
+                        level_switched,
+                    );
                     gpu.renderer
                         .render_frame(&gpu.device, &gpu.queue, &mut enc, &view, &scene);
                 }
@@ -1048,5 +1430,85 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
         if let Some(gpu) = &self.gpu {
             gpu.window.request_redraw();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menus_do_not_overwrite_game_over_or_victory() {
+        for start in [GameStatus::GameOver, GameStatus::Victory] {
+            let mut status = start;
+            let mut pause = MenuPause::default();
+            pause.enter(&mut status); // Esc opens the pause menu
+            assert_eq!(status, start, "opening a menu keeps {start:?}");
+            pause.enter(&mut status); // a submenu
+            pause.leave(&mut status); // Esc closes it
+            assert_eq!(status, start, "closing the menu keeps {start:?}");
+        }
+        let mut status = GameStatus::Playing;
+        let mut pause = MenuPause::default();
+        pause.enter(&mut status);
+        assert_eq!(status, GameStatus::Paused);
+        pause.leave(&mut status);
+        assert_eq!(status, GameStatus::Playing);
+        // A new session (level load) while paused keeps its own status.
+        pause.enter(&mut status);
+        let mut new_session_status = GameStatus::Playing;
+        pause.forget();
+        pause.leave(&mut new_session_status);
+        assert_eq!(new_session_status, GameStatus::Playing);
+    }
+
+    #[test]
+    fn gamepad_presses_used_by_menus_and_dialogue_do_not_reach_gameplay() {
+        assert_eq!(gamepad_route(true, false), GamepadRoute::Menu);
+        assert_eq!(gamepad_route(true, true), GamepadRoute::Menu);
+        assert_eq!(gamepad_route(false, true), GamepadRoute::Dialogue);
+        assert_eq!(gamepad_route(false, false), GamepadRoute::Gameplay);
+    }
+
+    #[test]
+    fn app_options_parse_assets_and_reject_bad_values() {
+        let args: Vec<String> = ["--assets", "x/assets", "--size", "0x0", "--quality", "ultra"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let o = AppOptions::from_args(&args);
+        assert_eq!(o.assets_dir.as_deref(), Some(Path::new("x/assets")));
+        assert_eq!(o.initial_size, (1280, 720), "0x0 is rejected");
+        assert_eq!(o.render_config.quality, RayQuality::Ultra);
+    }
+
+    #[test]
+    fn assets_dir_search_order() {
+        let root = std::env::temp_dir().join(format!("manifold_app_assets_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let exe_dir = root.join("game/target/release");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        std::fs::create_dir_all(root.join("game/assets")).unwrap();
+        let cwd = root.join("elsewhere");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let exe = exe_dir.join("game.exe");
+
+        // Not in the working directory: found by walking up from the executable.
+        let (dir, src) = find_assets_dir(None, None, &cwd, Some(&exe)).unwrap();
+        assert_eq!((dir, src), (root.join("game/assets"), AssetsDirSource::NearExecutable));
+        // The working directory wins over the executable.
+        std::fs::create_dir_all(cwd.join("assets")).unwrap();
+        let (_, src) = find_assets_dir(None, None, &cwd, Some(&exe)).unwrap();
+        assert_eq!(src, AssetsDirSource::WorkingDir);
+        // The environment variable wins over the working directory.
+        let env_dir = root.join("env_assets");
+        std::fs::create_dir_all(&env_dir).unwrap();
+        let (_, src) = find_assets_dir(None, Some(&env_dir), &cwd, Some(&exe)).unwrap();
+        assert_eq!(src, AssetsDirSource::Env);
+        // An explicit folder wins over everything; a missing one finds nothing.
+        let (_, src) = find_assets_dir(Some(&env_dir), None, &cwd, Some(&exe)).unwrap();
+        assert_eq!(src, AssetsDirSource::Explicit);
+        assert!(find_assets_dir(Some(&root.join("nope")), None, &cwd, Some(&exe)).is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

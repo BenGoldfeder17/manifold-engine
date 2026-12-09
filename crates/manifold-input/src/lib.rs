@@ -236,6 +236,56 @@ pub fn is_known_binding_name(name: &str) -> bool {
     false
 }
 
+/// Short on-screen name for a binding (`KeyW` -> `W`, `MouseLeft` -> `LMB`,
+/// `GamepadSouth` -> `Pad A`).
+pub fn display_name(name: &str) -> String {
+    let fixed = match name {
+        "MouseLeft" => "LMB",
+        "MouseRight" => "RMB",
+        "MouseMiddle" => "MMB",
+        "MouseBack" => "Mouse4",
+        "MouseForward" => "Mouse5",
+        "GamepadSouth" => "Pad A",
+        "GamepadEast" => "Pad B",
+        "GamepadWest" => "Pad X",
+        "GamepadNorth" => "Pad Y",
+        "GamepadLeftBumper" => "Pad LB",
+        "GamepadRightBumper" => "Pad RB",
+        "GamepadLeftTrigger" => "Pad LT",
+        "GamepadRightTrigger" => "Pad RT",
+        "GamepadLeftThumb" => "Pad L3",
+        "GamepadRightThumb" => "Pad R3",
+        "GamepadStart" => "Pad Start",
+        "GamepadSelect" => "Pad Select",
+        "GamepadMode" => "Pad Home",
+        "ShiftLeft" => "LShift",
+        "ShiftRight" => "RShift",
+        "ControlLeft" => "LCtrl",
+        "ControlRight" => "RCtrl",
+        "AltLeft" => "LAlt",
+        "AltRight" => "RAlt",
+        "Escape" => "Esc",
+        "PageUp" => "PgUp",
+        "PageDown" => "PgDn",
+        _ => "",
+    };
+    if !fixed.is_empty() {
+        return fixed.to_string();
+    }
+    for prefix in ["Key", "Digit", "Arrow", "GamepadDPad"] {
+        if let Some(rest) = name.strip_prefix(prefix)
+            && !rest.is_empty()
+        {
+            return if prefix == "GamepadDPad" {
+                format!("Pad {rest}")
+            } else {
+                rest.to_string()
+            };
+        }
+    }
+    name.to_string()
+}
+
 /// Declarative remappable control configuration stored in `assets/config/controls.toml`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -380,6 +430,31 @@ impl InputMap {
     /// The names bound to `action` (empty if unbound).
     pub fn bound_names(&self, action: InputAction) -> &[String] {
         self.bindings.get(&action).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// `(keys, action)` rows for a controls screen: every bound action with its bindings'
+    /// display names, then the fixed keys. Unbound actions are left out.
+    pub fn control_rows(&self) -> Vec<(String, String)> {
+        let mut rows: Vec<(String, String)> = InputAction::ALL
+            .iter()
+            .filter_map(|&a| {
+                let names = self.bound_names(a);
+                (!names.is_empty()).then(|| {
+                    let keys: Vec<String> = names.iter().map(|n| display_name(n)).collect();
+                    (keys.join(" / "), a.label().to_string())
+                })
+            })
+            .collect();
+        for (k, d) in [
+            ("Tab", "Quest journal & codex"),
+            ("1-4", "Dialogue choice"),
+            ("F1 / F2", "Debug view / RT quality"),
+            ("F3 / F4", "Upscaler / quality preset"),
+            ("F11", "Fullscreen"),
+        ] {
+            rows.push((k.to_string(), d.to_string()));
+        }
+        rows
     }
 }
 
@@ -704,6 +779,18 @@ mod tests {
         let (map, warnings) = InputMap::parse_toml(&raw).expect("shipped controls.toml parses");
         assert!(warnings.is_empty(), "{warnings:?}");
         assert!(map.matches(InputAction::Pause, |k| k == "Escape"));
+    }
+
+    #[test]
+    fn control_rows_follow_the_loaded_map() {
+        let (map, _) = InputMap::parse_toml("[bindings]\njump = [\"KeyJ\", \"GamepadSouth\"]\nability_2 = [\"MouseMiddle\"]\n").unwrap();
+        let rows = map.control_rows();
+        assert!(rows.contains(&("J / Pad A".to_string(), "Jump".to_string())), "{rows:?}");
+        assert!(rows.contains(&("MMB".to_string(), "Ability 2".to_string())));
+        assert!(!rows.iter().any(|(_, a)| a == "Ability 1"), "unbound actions are left out");
+        assert_eq!(display_name("ArrowUp"), "Up");
+        assert_eq!(display_name("GamepadDPadDown"), "Pad Down");
+        assert_eq!(display_name("F5"), "F5");
     }
 
     #[test]
