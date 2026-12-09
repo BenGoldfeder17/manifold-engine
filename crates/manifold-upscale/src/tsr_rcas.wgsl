@@ -6,6 +6,8 @@ struct UpscaleUniforms {
   sizes: vec4<f32>,
   // x = history_valid (0 or 1), y = sharpness (0..1), z = blend_base (0.85..0.94), w = reset (0 or 1)
   params: vec4<f32>,
+  // xy = this frame's sub-pixel jitter in render pixels (sample = pixel centre + jitter, y down), zw = unused
+  jitter: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> u: UpscaleUniforms;
@@ -93,26 +95,38 @@ fn fs_bilinear(in: VsOut) -> @location(0) vec4<f32> {
   return vec4<f32>(max(col, vec3<f32>(0.0)), 1.0);
 }
 
+// Weight of a jittered render sample at `d_out` output pixels from the output pixel centre.
+const TSR_KERNEL_SIGMA: f32 = 0.47;
+
+// History stores the colour in rgb and the accumulated sample weight in alpha.
 @fragment
 fn fs_tsr_accumulate(in: VsOut) -> @location(0) vec4<f32> {
   let rsize = max(u.sizes.zw, vec2<f32>(1.0));
   let osize = max(u.sizes.xy, vec2<f32>(1.0));
-  let cur = max(textureSampleLevel(t_color, s_linear, in.uv, 0.0).rgb, vec3<f32>(0.0));
+  let jitter = u.jitter.xy;
+  // Render texel `c` holds the scene at `c + 0.5 + jitter`; undo the jitter before any lookup.
+  let p_render = in.uv * rsize;
+  let unjittered_uv = (p_render - jitter) / rsize;
+  let cur_bilinear = max(textureSampleLevel(t_color, s_linear, unjittered_uv, 0.0).rgb, vec3<f32>(0.0));
 
   if (u.params.x < 0.5 || u.params.w > 0.5) {
-    return vec4<f32>(cur, 1.0);
+    return vec4<f32>(cur_bilinear, 1.0);
   }
 
   let rdim = vec2<i32>(i32(rsize.x), i32(rsize.y));
-  let center_i = clamp(vec2<i32>(in.uv * rsize), vec2<i32>(0), rdim - vec2<i32>(1));
+  let center_i = clamp(vec2<i32>(floor(p_render - jitter)), vec2<i32>(0), rdim - vec2<i32>(1));
+  let out_per_render = osize / rsize;
 
-  // 3x3 closest-depth velocity dilation + YCoCg 1st/2nd moment neighborhood statistics
+  // 3x3: jitter-aware reconstruction kernel, closest-depth velocity dilation,
+  // and YCoCg 1st/2nd moment neighbourhood statistics.
   var best_depth = 2.0;
   var best_ip = center_i;
   var m1 = vec3<f32>(0.0);
   var m2 = vec3<f32>(0.0);
   var c_min = vec3<f32>(1.0e9);
   var c_max = vec3<f32>(-1.0e9);
+  var k_sum = vec3<f32>(0.0);
+  var k_w = 0.0;
 
   for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
     for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
@@ -128,13 +142,19 @@ fn fs_tsr_accumulate(in: VsOut) -> @location(0) vec4<f32> {
       m2 = m2 + s_ycg * s_ycg;
       c_min = min(c_min, s_ycg);
       c_max = max(c_max, s_ycg);
+
+      let d_out = (vec2<f32>(ip) + vec2<f32>(0.5) + jitter - p_render) * out_per_render;
+      let kw = exp(-dot(d_out, d_out) / (2.0 * TSR_KERNEL_SIGMA * TSR_KERNEL_SIGMA));
+      k_sum = k_sum + s_rgb * kw;
+      k_w = k_w + kw;
     }
   }
 
+  // Motion vectors are jitter-free (`prev_uv - cur_uv` of the sampled surface point).
   let mv = textureLoad(t_motion, best_ip, 0).rg;
   let prev_uv = in.uv + mv;
   if (prev_uv.x < 0.0 || prev_uv.x > 1.0 || prev_uv.y < 0.0 || prev_uv.y > 1.0 || abs(mv.x) > 1.0 || abs(mv.y) > 1.0) {
-    return vec4<f32>(cur, 1.0);
+    return vec4<f32>(cur_bilinear, 1.0);
   }
 
   let mean = m1 * (1.0 / 9.0);
@@ -145,18 +165,26 @@ fn fs_tsr_accumulate(in: VsOut) -> @location(0) vec4<f32> {
   let box_max = min(mean + gamma * sigma, c_max);
 
   let hist_rgb = sample_history_catmull_rom(prev_uv, osize);
+  let hist_weight_in = textureSampleLevel(t_history, s_linear, prev_uv, 0.0).a;
   let hist_clamped_ycg = clamp(rgb_to_ycocg(hist_rgb), box_min, box_max);
   let hist_clamped = ycocg_to_rgb(hist_clamped_ycg);
 
-  // Velocity-responsive confidence + Karis HDR anti-flicker weighting
+  // Velocity-responsive history cap: a blend of `b` keeps at most `b / (1 - b)` samples of history.
   let mv_px = length(mv * osize);
   let motion_drop = clamp(mv_px / 48.0, 0.0, 0.30);
   let history_blend = clamp(u.params.z - motion_drop, 0.65, 0.94);
+  let hist_cap = history_blend / (1.0 - history_blend);
+  let hist_w = clamp(hist_weight_in, 0.0, hist_cap);
 
-  let wc = karis_weight(cur) * (1.0 - history_blend);
-  let wh = karis_weight(hist_clamped) * history_blend;
-  let resolved = (cur * wc + hist_clamped * wh) / max(wc + wh, 1.0e-5);
-  return vec4<f32>(max(resolved, vec3<f32>(0.0)), 1.0);
+  // Current frame: kernel-weighted samples (a sample far from this output pixel counts for little).
+  let cur_w = min(k_w, 1.0);
+  let cur = k_sum / max(k_w, 1.0e-6);
+
+  // Karis HDR anti-flicker weighting on both terms.
+  let wc = karis_weight(cur) * cur_w;
+  let wh = karis_weight(hist_clamped) * hist_w;
+  let resolved = (cur * wc + hist_clamped * wh) / max(wc + wh, 1.0e-6);
+  return vec4<f32>(max(resolved, vec3<f32>(0.0)), hist_w + cur_w);
 }
 
 // AMD FidelityFX RCAS (Robust Contrast-Adaptive Sharpening) pass on `t_history` -> HDR output.
@@ -188,6 +216,10 @@ fn fs_rcas_sharpen(in: VsOut) -> @location(0) vec4<f32> {
 
   // Negative lobe weight attenuated at high contrast edges to prevent ringing halos.
   let lobe = -0.18 * sharp * (1.0 - clamp(contrast, 0.0, 0.85));
-  let out_c = clamp((e + lobe * (n + s + w + ea)) / (1.0 + 4.0 * lobe), mn * vec3<f32>(0.9), mx * vec3<f32>(1.1) + vec3<f32>(0.02));
+  let sharpened = (e + lobe * (n + s + w + ea)) / (1.0 + 4.0 * lobe);
+  // Clamp per channel to the 5-tap neighbourhood (a luma-only clamp would desaturate colour).
+  let cmin = min(e, min(min(n, s), min(w, ea)));
+  let cmax = max(e, max(max(n, s), max(w, ea)));
+  let out_c = clamp(sharpened, cmin * 0.9, cmax * 1.1 + vec3<f32>(0.02));
   return vec4<f32>(max(out_c, vec3<f32>(0.0)), 1.0);
 }

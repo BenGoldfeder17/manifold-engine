@@ -19,7 +19,8 @@ struct RenderUniforms {
   res_info: vec4<f32>,
   // x = start_cell, y = cell_count, z = sprite_count, w = mesh_inst_count
   counts: vec4<u32>,
-  // x = quality (0..3), y = debug_view (0..10), z = frame_index, w = view_flags (bit0=mirror, bit1=sky_enabled, bit2=flashlight_on)
+  // x = quality (0..3), y = debug_view (0..9, 0 = lit), z = frame_index,
+  // w = view_flags (bit0 = mirror, bit1 = sky_enabled, bit2 = flashlight_on, bits 8..23 = dynamic light count)
   mode_flags: vec4<u32>,
   // rgb = fog_color, w = fog_density
   fog_info: vec4<f32>,
@@ -58,8 +59,16 @@ fn vs_gbuffer(@builtin(vertex_index) vi: u32) -> VsOut {
 
 struct GbufferOut {
   @location(0) pos_t: vec4<f32>,      // Rgba32Float (16B): hit pos in hit cell's chart + unfolded ray t
-  @location(1) ids: vec2<u32>,        // Rg32Uint    ( 8B): x = cell_id (or tri_idx<<8 | cell), y = surf | (index<<4) | (part<<12) | (mirrored<<15) | (extra<<16)
-  @location(2) norm_mot: vec4<f32>,   // Rgba16Float ( 8B): xy = oct/clamped normal.xy (z sign in ids bit14), zw = motion vector (prev_uv - cur_uv)
+  // Rg32Uint (8B):
+  //   x = cell id (bits 0..15) | portal steps (16..21) | D4 frame rotation (22..23) | part (24..31)
+  //   y = surface (0..3) | index (4..11) | mirrored (12) | extra (13..31)
+  //   For SURF_MESH: index = instance & 0xFF, part = barycentric u * 255,
+  //   extra = barycentric v * 63 (6 bits) | triangle index (13 bits) << 6.
+  //   For SURF_SPRITE: index = sprite, part = u * 255, extra = v * 255 | facing << 8.
+  @location(1) ids: vec2<u32>,
+  // Rgba16Float (8B): xy = octahedral normal (full sphere, no extra sign bit),
+  //   zw = jitter-free motion vector (prev_uv - cur_uv of the sampled point; 0 without history, 16 when behind the previous camera).
+  @location(2) norm_mot: vec4<f32>,
 }
 
 fn encode_oct_normal(n: vec3<f32>) -> vec2<f32> {
@@ -145,18 +154,20 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
         break;
       }
       if (inst_count > 0u) {
-        inst_cursor = 0u;
+        inst_cursor = mesh_inst_lower_bound(cell, inst_count);
         state = WALK_SCAN_INST;
         continue;
       }
     } else if (state == WALK_SCAN_INST) {
+      // Test this cell's contiguous run of instances, at most 16 per outer iteration.
       var found_inst = false;
+      var scan_done = false;
       for (var scan: u32 = 0u; scan < 16u; scan = scan + 1u) {
-        if (inst_cursor >= inst_count) { break; }
+        if (inst_cursor >= inst_count) { scan_done = true; break; }
         let idx = inst_cursor;
-        inst_cursor = inst_cursor + 1u;
         let inst = mesh_insts[idx];
-        if (inst.cell != cell) { continue; }
+        if (inst.cell != cell) { scan_done = true; break; }
+        inst_cursor = inst_cursor + 1u;
         if (ray_aabb_overlap(o, d, inst.cell_aabb_min, inst.cell_aabb_max, cur_step.best_t)) {
           active_inst = idx;
           bvh_node = inst.bvh_root;
@@ -175,7 +186,7 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
           break;
         }
       }
-      if (found_inst) {
+      if (found_inst || !scan_done) {
         continue;
       }
       // Finished testing all 3D mesh instances in `cell`: resolve cell hit or cross portal!
@@ -290,7 +301,9 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
       let p_ndc_x = dot(rel, u.prev_right.xyz) / (pz * ptan * pasp);
       let p_ndc_y = dot(rel, u.prev_up_valid.xyz) / (pz * ptan);
       let prev_uv = vec2<f32>(0.5 * (p_ndc_x + 1.0), 0.5 * (1.0 - p_ndc_y));
-      let cur_uv = frag.xy / vec2<f32>(rw, rh);
+      // Measure from the jittered sample position so the vector carries no jitter
+      // (a static camera gives exactly zero motion).
+      let cur_uv = sample_px / vec2<f32>(rw, rh);
       mv = prev_uv - cur_uv;
     } else {
       mv = vec2<f32>(16.0, 16.0);

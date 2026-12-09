@@ -61,6 +61,13 @@ fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
   return select(lo, hi, c > vec3<f32>(0.0031308));
 }
 
+// Exact inverse of `linear_to_srgb` (IEC 61966-2-1), so a hardware sRGB surface re-encodes to the same value.
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+  let lo = c / 12.92;
+  let hi = pow((max(c, vec3<f32>(0.0)) + 0.055) / 1.055, vec3<f32>(2.4));
+  return select(lo, hi, c > vec3<f32>(0.04045));
+}
+
 fn post_hash(p: vec2<f32>, t: f32) -> f32 {
   return fract(sin(dot(p, vec2<f32>(12.9898, 78.233)) + t * 43.17) * 43758.5453);
 }
@@ -141,11 +148,12 @@ fn fs_post_present(in: VsOut) -> @location(0) vec4<f32> {
     mapped = mix(mapped, hud.rgb, hud.a);
   }
 
-  // Note: `mapped` after ACES + HUD blend is in perceptual display space [0..1];
-  // if presenting into a hardware `Bgra8UnormSrgb`/`Rgba8UnormSrgb` surface, linearize back so hardware encodes once!
+  // `mapped` after ACES + HUD blend is sRGB-encoded display space [0..1]. A hardware
+  // `Bgra8UnormSrgb`/`Rgba8UnormSrgb` surface encodes on store, so hand it the exact linear
+  // value (a `pow 2.2` approximation here crushed dark tones on sRGB swapchains).
   var final_rgb = mapped;
   if (u.flags.y > 0.5) {
-    final_rgb = pow(max(mapped, vec3<f32>(0.0)), vec3<f32>(2.2));
+    final_rgb = srgb_to_linear(clamp(mapped, vec3<f32>(0.0), vec3<f32>(1.0)));
   }
   return vec4<f32>(final_rgb, 1.0);
 }

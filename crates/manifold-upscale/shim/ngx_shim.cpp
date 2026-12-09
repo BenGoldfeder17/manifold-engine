@@ -55,7 +55,13 @@ unsigned int manifold_ngx_init(
         return (unsigned int)r;
     }
     g_caps = nullptr;
-    return (unsigned int)NVSDK_NGX_D3D12_GetCapabilityParameters(&g_caps);
+    NVSDK_NGX_Result caps = NVSDK_NGX_D3D12_GetCapabilityParameters(&g_caps);
+    if (NVSDK_NGX_FAILED(caps)) {
+        // Init succeeded but the caller will treat this as failure and never shut down: do it here.
+        g_caps = nullptr;
+        NVSDK_NGX_D3D12_Shutdown1(dev);
+    }
+    return (unsigned int)caps;
 }
 
 int manifold_ngx_caps(ManifoldNgxCaps* out) {

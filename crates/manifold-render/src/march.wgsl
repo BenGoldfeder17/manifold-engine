@@ -67,6 +67,23 @@ struct CellStepOut {
   n: vec3<f32>,
 }
 
+// First index in `mesh_insts[0..count]` whose cell is >= `cell`. The renderer uploads instances
+// sorted by cell, so a cell's instances are the contiguous run starting here.
+fn mesh_inst_lower_bound(cell: u32, count: u32) -> u32 {
+  var lo = 0u;
+  var hi = count;
+  for (var it: u32 = 0u; it < 32u; it = it + 1u) {
+    if (lo >= hi) { break; }
+    let mid = lo + (hi - lo) / 2u;
+    if (mesh_insts[mid].cell < cell) {
+      lo = mid + 1u;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
 fn snap_to_edge(p: vec2<f32>, e: u32) -> vec2<f32> {
   switch e {
     case 0u { return vec2<f32>(1.0, clamp(p.y, 0.0, 1.0)); }

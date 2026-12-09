@@ -248,7 +248,7 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
 
   var out: LightOut;
   if (hit_surf == SURF_MISS || hit_surf == SURF_VOID || hit_cell >= u.counts.y) {
-    let bg = select(vec3<f32>(0.0), u.fog_info.rgb, hit_surf == SURF_MISS);
+    let bg = select(vec3<f32>(0.0), srgb_to_lin(u.fog_info.rgb), hit_surf == SURF_MISS);
     out.diff_irrad = vec4<f32>(0.0, 0.0, 0.0, hit_t);
     out.spec_emissive = vec4<f32>(bg, 1.0);
     out.albedo_rough = vec4<f32>(0.0, 0.0, 0.0, 1.0);
@@ -282,7 +282,7 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
     let bw = max(1.0 - bu - bv, 0.0);
     let tri = mesh_tris[tri_idx];
     var col = unpack_rgba8_wgsl(tri.rgba).rgb;
-    if (tri.tex_layer != NO_MESH_TEX) {
+    if (tri.tex_layer != NO_MESH_TEX && tri.tex_layer < textureNumLayers(t_mesh_tex)) {
       let uv = unpack_uv16(tri.uvs.x) * bw + unpack_uv16(tri.uvs.y) * bu + unpack_uv16(tri.uvs.z) * bv;
       let tdim = vec2<i32>(textureDimensions(t_mesh_tex));
       let tp = clamp(vec2<i32>(fract(uv) * vec2<f32>(tdim)), vec2<i32>(0), tdim - vec2<i32>(1));
@@ -329,7 +329,7 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
     albedo = texel.rgb;
     rough = 0.75;
     gloss = 0.05;
-    emissive = texel.rgb * sp.shape.z * 1.6;
+    emissive = srgb_to_lin(texel.rgb) * sp.shape.z * 1.6;
   } else {
     let uvm = surface_uv_and_mat(c, hit_surf, hit_pos, geom_n, hit_index);
     let lk = cell_light(c);
@@ -400,7 +400,7 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
           let dtex = textureLoad(t_decor_atlas, dp, 0);
           albedo = mix(albedo, dtex.rgb, dtex.a);
           if (dec_id == DECOR_EXIT_SIGN || dec_id == DECOR_FIRE_ALARM || dec_id == DECOR_NEON_SIGN || dec_id == DECOR_MEDBAY_CROSS || dec_id == DECOR_STAINED_ROSE || dec_id == DECOR_AIRLOCK_STATUS) {
-            emissive = emissive + dtex.rgb * dtex.a * 2.2;
+            emissive = emissive + srgb_to_lin(dtex.rgb) * dtex.a * 2.2;
           }
         }
       }
@@ -428,7 +428,7 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
           } else {
             albedo = mix(albedo, dtex.rgb, dtex.a * 0.88);
             if (dcl == DECAL_RUNE_CIRCLE || dcl == DECAL_SUMMON_SIGIL || dcl == DECAL_ENERGY_SCORCH || dcl == DECAL_ACID_POOL || dcl == DECAL_JUMP_CHEVRON || dcl == DECAL_MAGIC_ARRAY) {
-              emissive = emissive + dtex.rgb * dtex.a * 2.0;
+              emissive = emissive + srgb_to_lin(dtex.rgb) * dtex.a * 2.0;
             }
           }
         }
@@ -512,7 +512,8 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
       let ndl = max(dot(shade_n, ldir), 0.0);
       if (ndl <= 0.0) { continue; }
       var spot = 1.0;
-      if (dl.spot_dir_cos.w > 0.01) {
+      // A spot cone needs a direction; a zero direction means an omnidirectional point light.
+      if (dl.spot_dir_cos.w > 0.01 && dot(dl.spot_dir_cos.xyz, dl.spot_dir_cos.xyz) > 1.0e-12) {
         let sc = dot(-ldir, normalize(dl.spot_dir_cos.xyz));
         spot = smoothstep(dl.spot_dir_cos.w, min(dl.spot_dir_cos.w + 0.12, 0.999), sc);
         if (spot <= 0.001) { continue; }
@@ -707,18 +708,20 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
         cur_step.best_t = 0.0;
         cur_step.hit_inside = true;
       } else if (inst_count > 0u) {
-        inst_cursor = 0u;
+        inst_cursor = mesh_inst_lower_bound(r_cell, inst_count);
         w_state = WALK_SCAN_INST;
         continue;
       }
     } else if (w_state == WALK_SCAN_INST) {
+      // Test this cell's contiguous run of instances, at most 16 per outer iteration.
       var found_inst = false;
+      var scan_done = false;
       for (var sc: u32 = 0u; sc < 16u; sc = sc + 1u) {
-        if (inst_cursor >= inst_count) { break; }
+        if (inst_cursor >= inst_count) { scan_done = true; break; }
         let idx = inst_cursor;
-        inst_cursor = inst_cursor + 1u;
         let inst = mesh_insts[idx];
-        if (inst.cell != r_cell) { continue; }
+        if (inst.cell != r_cell) { scan_done = true; break; }
+        inst_cursor = inst_cursor + 1u;
         let limit_t = min(cur_step.best_t, max(r_tmax - r_t, 0.0));
         if (ray_aabb_overlap(r_o, r_d, inst.cell_aabb_min, inst.cell_aabb_max, limit_t)) {
           active_inst = idx;
@@ -738,7 +741,7 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
           break;
         }
       }
-      if (found_inst) { continue; }
+      if (found_inst || !scan_done) { continue; }
     } else {
       let inst = mesh_insts[active_inst];
       let limit_t = min(cur_step.best_t, max(r_tmax - r_t, 0.0));
@@ -882,7 +885,7 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
       }
       if ((r_t + cur_step.t_exit) > r_tmax || r_steps >= 24u) {
         if (active_job == 5u) {
-          spec_accum = spec_accum + u.fog_info.rgb * refl_throughput;
+          spec_accum = spec_accum + srgb_to_lin(u.fog_info.rgb) * refl_throughput;
         }
         ray_active = false;
         continue;

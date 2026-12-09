@@ -119,6 +119,8 @@ mod imp {
         handle: *mut c_void,
         params: *mut c_void,
         cur_sizes: ((u32, u32), (u32, u32), QualityPreset),
+        /// Sizes/preset whose feature creation or evaluation failed: not retried until they change.
+        failed_key: Option<((u32, u32), (u32, u32), QualityPreset)>,
         raw_out: Option<ID3D12Resource>,
         pub wrapped_out: Option<wgpu::Texture>,
     }
@@ -135,6 +137,19 @@ mod imp {
             let rawq: ID3D12CommandQueue = unsafe { queue.as_hal::<Dx12>()?.as_raw().clone() };
 
             unsafe {
+                // Create every D3D12 object before NGX so no failure path below leaves NGX initialised.
+                let a0: ID3D12CommandAllocator =
+                    d3d.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
+                let a1: ID3D12CommandAllocator =
+                    d3d.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
+                let a2: ID3D12CommandAllocator =
+                    d3d.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
+                let list: ID3D12GraphicsCommandList = d3d
+                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a0, None)
+                    .ok()?;
+                list.Close().ok()?;
+                let fence: ID3D12Fence = d3d.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+
                 let _ = std::env::var_os("__NGX_DISABLE_UPDATER");
                 let log_dir = std::env::temp_dir().join("manifold-ngx");
                 let _ = std::fs::create_dir_all(&log_dir);
@@ -164,18 +179,6 @@ mod imp {
                     return None;
                 }
 
-                let a0: ID3D12CommandAllocator =
-                    d3d.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
-                let a1: ID3D12CommandAllocator =
-                    d3d.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
-                let a2: ID3D12CommandAllocator =
-                    d3d.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
-                let list: ID3D12GraphicsCommandList = d3d
-                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a0, None)
-                    .ok()?;
-                list.Close().ok()?;
-                let fence: ID3D12Fence = d3d.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
-
                 Some(Self {
                     d3d,
                     rawq,
@@ -188,6 +191,7 @@ mod imp {
                     handle: std::ptr::null_mut(),
                     params: std::ptr::null_mut(),
                     cur_sizes: ((0, 0), (0, 0), QualityPreset::Quality),
+                    failed_key: None,
                     raw_out: None,
                     wrapped_out: None,
                 })
@@ -226,9 +230,33 @@ mod imp {
             preset: QualityPreset,
         ) -> bool {
             let key = (render_size, output_size, preset);
+            if self.failed_key == Some(key) {
+                // Failed before for exactly this configuration: do not stall the GPU retrying every frame.
+                return false;
+            }
             if !self.handle.is_null() && self.cur_sizes == key && self.wrapped_out.is_some() {
                 return true;
             }
+            let ok = self.create_feature(device, key);
+            if !ok {
+                self.failed_key = Some(key);
+                self.raw_out = None;
+                self.wrapped_out = None;
+                if !self.handle.is_null() || !self.params.is_null() {
+                    let _ = unsafe { manifold_ngx_release(self.handle, self.params) };
+                    self.handle = std::ptr::null_mut();
+                    self.params = std::ptr::null_mut();
+                }
+            }
+            ok
+        }
+
+        fn create_feature(
+            &mut self,
+            device: &wgpu::Device,
+            key: ((u32, u32), (u32, u32), QualityPreset),
+        ) -> bool {
+            let (render_size, output_size, preset) = key;
             unsafe {
                 self.fence_val += 1;
                 let _ = self.rawq.Signal(&self.fence, self.fence_val);
@@ -376,6 +404,8 @@ mod imp {
                 }
 
                 // Evaluated with proven sign (-jitter_x, -jitter_y) and MV scale (render_w, render_h).
+                // Motion vectors are jitter-free (measured from the jittered sample position in
+                // gbuffer.wgsl), so the MVJittered creation flag is deliberately not set.
                 let r = manifold_ngx_eval(
                     self.list.as_raw(),
                     self.handle,
@@ -399,6 +429,10 @@ mod imp {
                     let _ = self.rawq.Signal(&self.fence, self.fence_val);
                     self.slot_fence[slot] = self.fence_val;
                     self.frame_no += 1;
+                }
+                if r != NGX_SUCCESS {
+                    // Latch: fall back to TSR until the sizes or preset change.
+                    self.failed_key = Some(self.cur_sizes);
                 }
                 r == NGX_SUCCESS
             }

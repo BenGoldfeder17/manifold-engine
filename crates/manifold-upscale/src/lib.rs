@@ -10,6 +10,10 @@
 //!   preset & scale negotiation on M1/M2/M3/M4+ Apple GPUs.
 //! - **Intel (`0x8086`) & Qualcomm (`0x5143`)**: Cross-vendor TSR+RCAS & Bilinear fallback.
 
+#![deny(unsafe_code)]
+
+// The only unsafe code in the engine: D3D12 + NVIDIA NGX FFI, compiled only with the DLSS SDK.
+#[allow(unsafe_code)]
 pub mod dlss;
 
 use bytemuck::{Pod, Zeroable};
@@ -154,6 +158,7 @@ fn radical_inverse(mut n: u32, base: u32) -> f32 {
 struct UpscaleUniforms {
     sizes: [f32; 4],
     params: [f32; 4],
+    jitter: [f32; 4],
 }
 
 struct ViewHistory {
@@ -418,6 +423,8 @@ impl Upscaler {
         {
             self.last_active = ActiveUpscaler::NvidiaDlss;
             let vh = self.views[view_slot].as_mut().unwrap();
+            // TSR history is not updated while DLSS runs; never blend it in after a switch back.
+            vh.has_valid_history = false;
             let dlss_view = wrapped.create_view(&wgpu::TextureViewDescriptor::default());
             // Copy/sharpen DLSS output into `vh.out_hdr_view` so downstream post-process reads a uniform view.
             let u = UpscaleUniforms {
@@ -428,6 +435,7 @@ impl Upscaler {
                     render_size.1 as f32,
                 ],
                 params: [1.0, 0.0, 0.90, 0.0],
+                jitter: [0.0; 4],
             };
             queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&u));
             let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -495,6 +503,7 @@ impl Upscaler {
                     render_size.1 as f32,
                 ],
                 params: [0.0, 0.0, 0.0, 1.0],
+                jitter: [0.0; 4],
             };
             queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&u));
             let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -575,6 +584,7 @@ impl Upscaler {
                 0.90,
                 if reset_history { 1.0 } else { 0.0 },
             ],
+            jitter: [jitter[0], jitter[1], 0.0, 0.0],
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&u));
 
@@ -733,6 +743,34 @@ mod tests {
                 assert!(j[1] >= -0.5 && j[1] <= 0.5);
             }
         }
+    }
+
+    #[test]
+    fn tsr_rcas_shader_validates_with_naga() {
+        let module = naga::front::wgsl::parse_str(include_str!("tsr_rcas.wgsl"))
+            .unwrap_or_else(|e| panic!("WGSL parse error in tsr_rcas:\n{e}"));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("Naga validation error in tsr_rcas:\n{e:?}"));
+    }
+
+    #[test]
+    fn upscale_uniforms_match_wgsl_struct_size() {
+        let module = naga::front::wgsl::parse_str(include_str!("tsr_rcas.wgsl")).unwrap();
+        let mut layouter = naga::proc::Layouter::default();
+        layouter.update(module.to_ctx()).unwrap();
+        let (handle, _) = module
+            .types
+            .iter()
+            .find(|(_, t)| t.name.as_deref() == Some("UpscaleUniforms"))
+            .expect("UpscaleUniforms in WGSL");
+        assert_eq!(
+            layouter[handle].size as usize,
+            std::mem::size_of::<UpscaleUniforms>()
+        );
     }
 
     #[test]

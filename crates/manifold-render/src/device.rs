@@ -97,6 +97,18 @@ pub fn enumerate_adapters() -> Vec<GpuAdapterReport> {
     adapters.iter().map(build_adapter_report).collect()
 }
 
+/// Device limits the renderer should request: `wgpu::Limits::default()` raised to the adapter's
+/// texture resolution and texture-array layer count (custom PBR overrides use 3 layers per material,
+/// so the default of 256 layers holds only 85 overrides).
+pub fn required_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
+    let supported = adapter.limits();
+    let mut limits = wgpu::Limits::default().using_resolution(supported.clone());
+    limits.max_texture_array_layers = limits
+        .max_texture_array_layers
+        .max(supported.max_texture_array_layers);
+    limits
+}
+
 /// Create a headless high-performance GPU device across NVIDIA, AMD, Apple Silicon, or Intel.
 pub fn create_headless_context(pref: BackendPreference) -> Result<GpuContext, String> {
     let backends = pref.to_wgpu_backends();
@@ -126,7 +138,7 @@ pub fn create_headless_context(pref: BackendPreference) -> Result<GpuContext, St
 
     let info = adapter.get_info();
     let report = build_adapter_report(&adapter);
-    let limits = wgpu::Limits::default().using_resolution(adapter.limits());
+    let limits = required_limits(&adapter);
 
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("manifold-gpu-device"),

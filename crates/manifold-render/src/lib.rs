@@ -8,8 +8,10 @@
 //! - **Unified Euclidean & Non-Euclidean Ray Tracing**: Traces primary rays, soft area-light shadows,
 //!   outdoor directional sun shadows, multi-bounce mirror/glossy reflections, and 1-bounce diffuse GI
 //!   across cell portals AND stackless skip-pointer 3D `.glb` mesh BVHs.
-//! - **Headless & Verification Ready**: Offscreen PNG rendering, 10 diagnostic G-buffer/lighting debug
+//! - **Headless & Verification Ready**: Offscreen PNG rendering, 9 diagnostic G-buffer/lighting debug
 //!   views, CPU unfolded map rendering, and pixel-by-pixel CPU-vs-GPU ray-tracer parity verification.
+
+#![forbid(unsafe_code)]
 
 pub mod debug_cpu;
 pub mod device;
@@ -17,7 +19,7 @@ pub mod device;
 pub use debug_cpu::{render_cpu_preview_png, render_unfolded_map_png};
 pub use device::{
     BackendPreference, GpuAdapterReport, GpuContext, build_adapter_report,
-    create_headless_context, enumerate_adapters,
+    create_headless_context, enumerate_adapters, required_limits,
 };
 pub use manifold_upscale::{ActiveUpscaler, GpuVendor, QualityPreset, UpscaleMode};
 
@@ -36,6 +38,19 @@ use manifold_core::world::{SkySettings, World};
 use manifold_upscale::{Upscaler, halton_jitter};
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
+
+/// Largest level (in cells) the G-buffer can shade correctly: `g_ids.x` keeps 16 bits of the cell id.
+pub const MAX_SHADED_CELLS: usize = 1 << 16;
+
+/// Warning text for a level that exceeds [`MAX_SHADED_CELLS`], or `None` when it fits.
+pub fn cell_count_warning(cells: usize) -> Option<String> {
+    (cells > MAX_SHADED_CELLS).then(|| {
+        format!(
+            "level has {cells} cells but the G-buffer stores 16-bit cell ids; cells {MAX_SHADED_CELLS}.. \
+             will shade with the materials and lights of cell (id % {MAX_SHADED_CELLS})"
+        )
+    })
+}
 
 /// Total G-buffer MRT bytes/sample (`Rgba32Float` 16B + `Rg32Uint` 8B + `Rgba16Float` 8B = 32B).
 pub const GBUFFER_BYTES_PER_SAMPLE: u32 = 32;
@@ -481,8 +496,13 @@ pub struct Renderer {
     mesh_tris_cap: usize,
     mesh_insts_buf: wgpu::Buffer,
     mesh_insts_cap: usize,
+    /// Scratch copy of the frame's instances, sorted by cell before upload.
+    mesh_insts_sorted: Vec<GpuMeshInst>,
     mesh_tex_view: wgpu::TextureView,
     dyn_lights_buf: wgpu::Buffer,
+    dyn_lights_scratch: Vec<GpuDynamicLight>,
+    dropped_dyn_lights: usize,
+    warned_dyn_light_cap: bool,
     custom_pbr_tex_view: wgpu::TextureView,
     custom_pbr_slots_buf: wgpu::Buffer,
     sprite_atlas_view: wgpu::TextureView,
@@ -864,8 +884,12 @@ impl Renderer {
             mesh_tris_cap: 1,
             mesh_insts_buf,
             mesh_insts_cap: 1,
+            mesh_insts_sorted: Vec::new(),
             mesh_tex_view,
             dyn_lights_buf,
+            dyn_lights_scratch: Vec::new(),
+            dropped_dyn_lights: 0,
+            warned_dyn_light_cap: false,
             custom_pbr_tex_view,
             custom_pbr_slots_buf,
             sprite_atlas_view,
@@ -890,9 +914,17 @@ impl Renderer {
         }
     }
 
+    /// Upload a level's packed cells. An empty slice clears the level (every ray then misses);
+    /// a level above [`MAX_SHADED_CELLS`] is uploaded but triggers a warning, since the G-buffer
+    /// stores 16-bit cell ids and higher cells would shade with another cell's data.
     pub fn upload_cells(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, cells: &[GpuCell]) {
+        self.prev_camera = None;
         if cells.is_empty() {
+            self.cell_count = 0;
             return;
+        }
+        if let Some(msg) = cell_count_warning(cells.len()) {
+            eprintln!("manifold-render: warning: {msg}");
         }
         self.cell_count = cells.len() as u32;
         upload_dynamic_storage(
@@ -903,7 +935,6 @@ impl Renderer {
             &mut self.cells_cap,
             cells,
         );
-        self.prev_camera = None;
     }
 
     pub fn update_cells_subrange(&self, queue: &wgpu::Queue, first: usize, cells: &[GpuCell]) {
@@ -920,7 +951,16 @@ impl Renderer {
         queue: &wgpu::Queue,
         layers: &[Vec<u8>],
     ) {
-        self.mesh_tex_view = create_mesh_tex_array(device, queue, layers);
+        let max_layers = device.limits().max_texture_array_layers;
+        let keep = clamp_layer_count(layers.len(), max_layers);
+        if keep < layers.len() {
+            eprintln!(
+                "manifold-render: warning: {} mesh texture layers exceed the device limit of {max_layers}; \
+                 layers {keep}.. are dropped and those triangles render untextured",
+                layers.len()
+            );
+        }
+        self.mesh_tex_view = create_mesh_tex_array(device, queue, &layers[..keep]);
     }
 
     /// Upload custom image-based PBR surface textures (`256x256` RGBA8 albedo/normal/ORM layers) & 128-slot map.
@@ -931,8 +971,24 @@ impl Renderer {
         layers: &[Vec<u8>],
         slots: &[u32; 128],
     ) {
-        self.custom_pbr_tex_view = create_mesh_tex_array(device, queue, layers);
-        queue.write_buffer(&self.custom_pbr_slots_buf, 0, bytemuck::cast_slice(slots));
+        let max_layers = device.limits().max_texture_array_layers;
+        let keep = clamp_custom_pbr_layer_count(layers.len(), max_layers);
+        let slots = custom_pbr_slots_within(slots, keep);
+        if keep < layers.len() {
+            eprintln!(
+                "manifold-render: warning: {} custom PBR layers ({} materials) exceed the device limit of \
+                 {max_layers} texture-array layers; materials whose maps do not fit use their procedural look",
+                layers.len(),
+                layers.len() / 3
+            );
+        }
+        self.custom_pbr_tex_view = create_mesh_tex_array(device, queue, &layers[..keep]);
+        queue.write_buffer(&self.custom_pbr_slots_buf, 0, bytemuck::cast_slice(&slots));
+    }
+
+    /// Dynamic lights left out of the last frame because the GPU light table was full.
+    pub fn dropped_dynamic_lights(&self) -> usize {
+        self.dropped_dyn_lights
     }
 
     pub fn active_upscaler(&self) -> ActiveUpscaler {
@@ -1002,13 +1058,16 @@ impl Renderer {
                 &mut self.mesh_tris_cap,
                 &mf.tris,
             );
+            // The shaders find a cell's instances with a binary search, so upload them sorted by cell.
+            // Instance indices in the G-buffer refer to this sorted buffer.
+            sort_instances_by_cell(&mf.instances, &mut self.mesh_insts_sorted);
             upload_dynamic_storage(
                 device,
                 queue,
                 "manifold-mesh-insts",
                 &mut self.mesh_insts_buf,
                 &mut self.mesh_insts_cap,
-                &mf.instances,
+                &self.mesh_insts_sorted,
             );
             mf.instances.len() as u32
         } else {
@@ -1061,55 +1120,24 @@ impl Renderer {
             }
         }
 
-        // Unfold dynamic colored point/spot lights across Euclidean doorways & Non-Euclidean portals into target cells!
-        let mut gpu_dyn_lights = Vec::new();
-        if !scene.dynamic_lights.is_empty() {
-            for dl in scene.dynamic_lights {
-                if gpu_dyn_lights.len() >= MAX_GPU_DYN_LIGHTS || dl.intensity <= 1e-4 || dl.radius <= 0.05 {
-                    continue;
-                }
-                if let Some(w) = scene.world
-                    && (dl.cell as usize) < w.len()
-                {
-                    let depth = (dl.radius.ceil() as u32).clamp(1, 3);
-                    let unfolded = manifold_core::topo::unfold(
-                        w,
-                        dl.cell,
-                        depth,
-                        24,
-                        manifold_core::topo::pass_sight,
-                    );
-                    for u in unfolded {
-                        if gpu_dyn_lights.len() >= MAX_GPU_DYN_LIGHTS {
-                            break;
-                        }
-                        let inv = u.to_root.inverse();
-                        let lp = inv.point([dl.pos[0], dl.pos[1]]);
-                        let lz = dl.pos[2] - u.to_root.dz;
-                        let ld_xy = inv.dir([dl.spot_dir[0], dl.spot_dir[1]]);
-                        gpu_dyn_lights.push(GpuDynamicLight {
-                            pos_radius: [lp[0], lp[1], lz, dl.radius],
-                            color_intensity: [dl.color[0], dl.color[1], dl.color[2], dl.intensity],
-                            spot_dir_cos: [ld_xy[0], ld_xy[1], dl.spot_dir[2], dl.spot_cos],
-                            cell_flags: [u.cell, 0, 0, 0],
-                        });
-                    }
-                } else {
-                    gpu_dyn_lights.push(GpuDynamicLight {
-                        pos_radius: [dl.pos[0], dl.pos[1], dl.pos[2], dl.radius],
-                        color_intensity: [dl.color[0], dl.color[1], dl.color[2], dl.intensity],
-                        spot_dir_cos: [dl.spot_dir[0], dl.spot_dir[1], dl.spot_dir[2], dl.spot_cos],
-                        cell_flags: [dl.cell, 0, 0, 0],
-                    });
-                }
-            }
-            if !gpu_dyn_lights.is_empty() {
-                queue.write_buffer(
-                    &self.dyn_lights_buf,
-                    0,
-                    bytemuck::cast_slice(&gpu_dyn_lights),
-                );
-            }
+        // Unfold dynamic colored point/spot lights across Euclidean doorways & Non-Euclidean portals into target cells.
+        let dropped = pack_dynamic_lights(
+            scene.world,
+            Some(scene.camera.cell),
+            scene.dynamic_lights,
+            &mut self.dyn_lights_scratch,
+        );
+        if dropped > 0 && !self.warned_dyn_light_cap {
+            self.warned_dyn_light_cap = true;
+            eprintln!(
+                "manifold-render: warning: {dropped} dynamic light(s) dropped this frame: their cell images \
+                 do not fit the {MAX_GPU_DYN_LIGHTS}-entry GPU light table (warned once)"
+            );
+        }
+        self.dropped_dyn_lights = dropped;
+        let gpu_dyn_lights = &self.dyn_lights_scratch;
+        if !gpu_dyn_lights.is_empty() {
+            queue.write_buffer(&self.dyn_lights_buf, 0, bytemuck::cast_slice(gpu_dyn_lights));
         }
         let dyn_light_count = gpu_dyn_lights.len().min(MAX_GPU_DYN_LIGHTS) as u32;
 
@@ -1939,6 +1967,126 @@ fn create_storage_buf(device: &wgpu::Device, label: &str, bytes: &[u8]) -> wgpu:
     buf
 }
 
+/// Unfold `lights` into per-cell GPU entries (at most [`MAX_GPU_DYN_LIGHTS`]) written to `out`.
+/// Each light is unfolded through sight-passable portals into the cells its radius reaches and is
+/// added with all of those cell images or not at all, so a light is never cut off at a cell edge.
+/// When the table cannot hold every light, lights whose cell is fewer portal hops from `view_cell`
+/// go first (ties keep the caller's order). Returns the number of lights dropped.
+fn pack_dynamic_lights(
+    world: Option<&World>,
+    view_cell: Option<u32>,
+    lights: &[DynamicLightInput],
+    out: &mut Vec<GpuDynamicLight>,
+) -> usize {
+    let mut order: Vec<usize> = (0..lights.len()).collect();
+    let dropped = pack_dynamic_lights_in_order(world, lights, &order, out);
+    let (Some(w), Some(vc)) = (world, view_cell) else {
+        return dropped;
+    };
+    if dropped == 0 {
+        return 0;
+    }
+    // Overflow: rank lights by portal hops from the viewer and pack again.
+    let hops: std::collections::HashMap<u32, u32> =
+        manifold_core::topo::unfold(w, vc, 64, 4096, manifold_core::topo::pass_sight)
+            .into_iter()
+            .map(|u| (u.cell, u.depth))
+            .collect();
+    order.sort_by_key(|&i| hops.get(&lights[i].cell).copied().unwrap_or(u32::MAX));
+    pack_dynamic_lights_in_order(world, lights, &order, out)
+}
+
+/// Normalised spot direction and cone cosine; a (near-)zero direction makes it a point light
+/// (`spot_cos = 0`) instead of normalising a zero vector into NaN on the GPU.
+fn spot_cone(dir: [f32; 3], cos: f32) -> ([f32; 3], f32) {
+    let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+    if !len.is_finite() || len <= 1.0e-6 {
+        return ([0.0; 3], 0.0);
+    }
+    ([dir[0] / len, dir[1] / len, dir[2] / len], cos)
+}
+
+fn pack_dynamic_lights_in_order(
+    world: Option<&World>,
+    lights: &[DynamicLightInput],
+    order: &[usize],
+    out: &mut Vec<GpuDynamicLight>,
+) -> usize {
+    out.clear();
+    let mut dropped = 0;
+    let mut images: Vec<GpuDynamicLight> = Vec::with_capacity(24);
+    for dl in order.iter().map(|&i| &lights[i]) {
+        if dl.intensity <= 1e-4 || dl.radius <= 0.05 {
+            continue;
+        }
+        let (spot_dir, spot_cos) = spot_cone(dl.spot_dir, dl.spot_cos);
+        images.clear();
+        if let Some(w) = world
+            && (dl.cell as usize) < w.len()
+        {
+            let depth = (dl.radius.ceil() as u32).clamp(1, 3);
+            let unfolded =
+                manifold_core::topo::unfold(w, dl.cell, depth, 24, manifold_core::topo::pass_sight);
+            for u in unfolded {
+                let inv = u.to_root.inverse();
+                let lp = inv.point([dl.pos[0], dl.pos[1]]);
+                // Skip cells the light cannot reach: the shader ignores points past the radius.
+                let nearest = [lp[0].clamp(0.0, 1.0), lp[1].clamp(0.0, 1.0)];
+                let gap = ((lp[0] - nearest[0]).powi(2) + (lp[1] - nearest[1]).powi(2)).sqrt();
+                if gap >= dl.radius {
+                    continue;
+                }
+                let lz = dl.pos[2] - u.to_root.dz;
+                let ld_xy = inv.dir([spot_dir[0], spot_dir[1]]);
+                images.push(GpuDynamicLight {
+                    pos_radius: [lp[0], lp[1], lz, dl.radius],
+                    color_intensity: [dl.color[0], dl.color[1], dl.color[2], dl.intensity],
+                    spot_dir_cos: [ld_xy[0], ld_xy[1], spot_dir[2], spot_cos],
+                    cell_flags: [u.cell, 0, 0, 0],
+                });
+            }
+        } else {
+            images.push(GpuDynamicLight {
+                pos_radius: [dl.pos[0], dl.pos[1], dl.pos[2], dl.radius],
+                color_intensity: [dl.color[0], dl.color[1], dl.color[2], dl.intensity],
+                spot_dir_cos: [spot_dir[0], spot_dir[1], spot_dir[2], spot_cos],
+                cell_flags: [dl.cell, 0, 0, 0],
+            });
+        }
+        if out.len() + images.len() > MAX_GPU_DYN_LIGHTS {
+            dropped += 1;
+            continue;
+        }
+        out.extend_from_slice(&images);
+    }
+    dropped
+}
+
+/// Copy `instances` into `out` in ascending cell order (stable, so same-cell order is kept).
+fn sort_instances_by_cell(instances: &[GpuMeshInst], out: &mut Vec<GpuMeshInst>) {
+    out.clear();
+    out.extend_from_slice(instances);
+    out.sort_by_key(|i| i.cell);
+}
+
+/// CPU twin of `mesh_inst_lower_bound` in `march.wgsl` (used by tests).
+#[cfg(test)]
+fn mesh_inst_lower_bound(insts: &[GpuMeshInst], cell: u32) -> usize {
+    let (mut lo, mut hi) = (0usize, insts.len());
+    for _ in 0..32 {
+        if lo >= hi {
+            break;
+        }
+        let mid = lo + (hi - lo) / 2;
+        if insts[mid].cell < cell {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
 fn upload_dynamic_storage<T: Pod>(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -2010,6 +2158,34 @@ fn upload_rgba_tex(
     tex.create_view(&wgpu::TextureViewDescriptor::default())
 }
 
+/// Number of texture-array layers (of `requested`) that fit the device's `max_layers` limit.
+fn clamp_layer_count(requested: usize, max_layers: u32) -> usize {
+    requested.min(max_layers.max(1) as usize)
+}
+
+/// Like [`clamp_layer_count`] but keeps whole albedo/normal/ORM triples.
+fn clamp_custom_pbr_layer_count(requested: usize, max_layers: u32) -> usize {
+    if requested <= max_layers as usize {
+        requested
+    } else {
+        (max_layers as usize / 3) * 3
+    }
+}
+
+/// Disable (`u32::MAX`) every custom PBR slot whose three layers are not all below `kept_layers`.
+fn custom_pbr_slots_within(slots: &[u32; 128], kept_layers: usize) -> [u32; 128] {
+    let mut out = *slots;
+    for s in out.iter_mut() {
+        if *s != u32::MAX && (*s as usize).saturating_add(3) > kept_layers {
+            *s = u32::MAX;
+        }
+    }
+    out
+}
+
+/// Build a `MESH_TEX_SIZE`² RGBA8 texture array from `layers` (one white layer when empty).
+/// The caller must already have clamped `layers` to the device's array-layer limit. A layer with
+/// the wrong byte size is left white instead of failing validation.
 fn create_mesh_tex_array(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -2052,7 +2228,18 @@ fn create_mesh_tex_array(
             },
         );
     } else {
+        let layer_bytes = (MESH_TEX_SIZE * MESH_TEX_SIZE * 4) as usize;
+        let white = vec![255u8; layer_bytes];
         for (i, layer) in layers.iter().enumerate() {
+            let layer: &[u8] = if layer.len() == layer_bytes {
+                layer
+            } else {
+                eprintln!(
+                    "manifold-render: warning: texture layer {i} has {} bytes, expected {layer_bytes}; using white",
+                    layer.len()
+                );
+                &white
+            };
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &tex,
@@ -2087,6 +2274,162 @@ fn create_mesh_tex_array(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn inst(cell: u32, tag: u32) -> GpuMeshInst {
+        let mut i = GpuMeshInst::zeroed();
+        i.cell = cell;
+        i.meta[3] = tag;
+        i
+    }
+
+    fn grid_world(w: u32, h: u32) -> (World, manifold_core::Patch) {
+        use manifold_core::consts::{CEIL, mat};
+        let mut b = manifold_core::WorldBuilder::new();
+        let room = b.euclidean_room(w, h, 0.0, CEIL, mat::WHITE_TILE, mat::BRICK, mat::CEIL_TILE, false, 0);
+        (b.finish(manifold_core::world::LevelMeta::default()), room)
+    }
+
+    fn light_at(cell: u32, radius: f32) -> DynamicLightInput {
+        DynamicLightInput {
+            cell,
+            pos: [0.5, 0.5, 0.8],
+            color: [1.0, 0.8, 0.6],
+            intensity: 2.0,
+            radius,
+            spot_dir: [0.0; 3],
+            spot_cos: 0.0,
+        }
+    }
+
+    #[test]
+    fn dynamic_lights_are_packed_whole_or_not_at_all() {
+        let (world, room) = grid_world(8, 8);
+        let lights: Vec<DynamicLightInput> = (0..40)
+            .map(|k| light_at(room.at(k % 8, (k / 8) % 8), 2.5))
+            .collect();
+        let mut out = Vec::new();
+        let dropped = pack_dynamic_lights(Some(&world), None, &lights, &mut out);
+        assert!(out.len() <= MAX_GPU_DYN_LIGHTS);
+        assert!(dropped > 0, "40 large lights should overflow the table");
+
+        // Replay first-fit with each light's own image count: the packed table must be exactly
+        // the concatenation of the lights that fit.
+        let mut expect = Vec::new();
+        let mut expect_dropped = 0;
+        let mut single = Vec::new();
+        for l in &lights {
+            pack_dynamic_lights(Some(&world), None, std::slice::from_ref(l), &mut single);
+            assert!(!single.is_empty());
+            // Every image's cell is reachable within the radius (the centre cell is always included).
+            assert!(single.iter().any(|g| g.cell_flags[0] == l.cell));
+            if expect.len() + single.len() > MAX_GPU_DYN_LIGHTS {
+                expect_dropped += 1;
+            } else {
+                expect.extend_from_slice(&single);
+            }
+        }
+        assert_eq!(dropped, expect_dropped);
+        assert_eq!(bytemuck::cast_slice::<_, u8>(&out), bytemuck::cast_slice::<_, u8>(&expect));
+    }
+
+    #[test]
+    fn dynamic_lights_nearest_the_view_are_kept_first() {
+        let (world, room) = grid_world(40, 1);
+        // Two lights per cell, listed far-to-near; ~5 cell images each, so about half fit.
+        // `intensity` tags each light with its cell's x so the kept set can be read back.
+        let lights: Vec<DynamicLightInput> = (0..80u32)
+            .rev()
+            .map(|k| DynamicLightInput {
+                intensity: 1.0 + (k / 2) as f32,
+                ..light_at(room.at(k / 2, 0), 2.4)
+            })
+            .collect();
+        let mut out = Vec::new();
+        let dropped = pack_dynamic_lights(Some(&world), Some(room.at(0, 0)), &lights, &mut out);
+        assert!(dropped > 0);
+        let kept_x: std::collections::BTreeSet<u32> =
+            out.iter().map(|g| (g.color_intensity[3] - 1.0) as u32).collect();
+        let max_kept = *kept_x.last().unwrap();
+        // Kept lights are exactly the nearest ones: x = 0..=max_kept with no gaps, far ones dropped.
+        assert_eq!(kept_x, (0..=max_kept).collect());
+        assert!(max_kept < 39);
+    }
+
+    #[test]
+    fn spot_light_without_direction_becomes_point_light() {
+        assert_eq!(spot_cone([0.0; 3], 0.8), ([0.0; 3], 0.0));
+        assert_eq!(spot_cone([f32::NAN, 0.0, 0.0], 0.8), ([0.0; 3], 0.0));
+        let (d, c) = spot_cone([0.0, 0.0, -2.0], 0.8);
+        assert_eq!((d, c), ([0.0, 0.0, -1.0], 0.8));
+        let (world, room) = grid_world(2, 1);
+        let mut out = Vec::new();
+        let l = DynamicLightInput { spot_cos: 0.8, ..light_at(room.at(0, 0), 1.0) };
+        pack_dynamic_lights(Some(&world), None, &[l], &mut out);
+        assert!(out.iter().all(|g| g.spot_dir_cos == [0.0; 4]));
+    }
+
+    #[test]
+    fn dynamic_light_skips_cells_beyond_its_radius() {
+        let (world, room) = grid_world(8, 1);
+        let mut out = Vec::new();
+        pack_dynamic_lights(Some(&world), None, &[light_at(room.at(0, 0), 1.2)], &mut out);
+        // From the middle of cell 0 a radius of 1.2 reaches cells 0 and 1 only (cell 2 starts 1.5 away).
+        let cells: Vec<u32> = out.iter().map(|g| g.cell_flags[0]).collect();
+        assert_eq!(cells, vec![room.at(0, 0), room.at(1, 0)]);
+    }
+
+    #[test]
+    fn cell_count_warning_only_above_16_bit_ids() {
+        assert!(cell_count_warning(0).is_none());
+        assert!(cell_count_warning(MAX_SHADED_CELLS).is_none());
+        assert!(cell_count_warning(MAX_SHADED_CELLS + 1).is_some());
+    }
+
+    #[test]
+    fn texture_layers_are_clamped_to_the_device_limit() {
+        assert_eq!(clamp_layer_count(10, 256), 10);
+        assert_eq!(clamp_layer_count(300, 256), 256);
+        assert_eq!(clamp_layer_count(0, 256), 0);
+        // Custom PBR keeps whole albedo/normal/ORM triples.
+        assert_eq!(clamp_custom_pbr_layer_count(255, 256), 255);
+        assert_eq!(clamp_custom_pbr_layer_count(384, 256), 255);
+        assert_eq!(clamp_custom_pbr_layer_count(384, 2048), 384);
+
+        let mut slots = [u32::MAX; 128];
+        slots[0] = 0;
+        slots[5] = 252;
+        slots[9] = 255;
+        slots[127] = 381;
+        let kept = custom_pbr_slots_within(&slots, 255);
+        assert_eq!(kept[0], 0);
+        assert_eq!(kept[5], 252);
+        assert_eq!(kept[9], u32::MAX);
+        assert_eq!(kept[127], u32::MAX);
+        assert_eq!(kept[1], u32::MAX);
+        assert_eq!(custom_pbr_slots_within(&slots, 384), slots);
+    }
+
+    #[test]
+    fn instances_sorted_by_cell_form_contiguous_runs_found_by_lower_bound() {
+        let cells = [7u32, 2, 7, 0, 9, 2, 2, 7, 5, 0, 9, 9, 1];
+        let src: Vec<GpuMeshInst> = cells.iter().enumerate().map(|(k, &c)| inst(c, k as u32)).collect();
+        let mut sorted = Vec::new();
+        sort_instances_by_cell(&src, &mut sorted);
+        assert_eq!(sorted.len(), src.len());
+        assert!(sorted.windows(2).all(|w| w[0].cell <= w[1].cell));
+        for cell in 0..11u32 {
+            let lo = mesh_inst_lower_bound(&sorted, cell);
+            let run: Vec<u32> = sorted[lo..]
+                .iter()
+                .take_while(|i| i.cell == cell)
+                .map(|i| i.meta[3])
+                .collect();
+            let expect: Vec<u32> = src.iter().filter(|i| i.cell == cell).map(|i| i.meta[3]).collect();
+            // Every instance of the cell is found, in original (stable) order.
+            assert_eq!(run, expect, "cell {cell}");
+        }
+        assert_eq!(mesh_inst_lower_bound(&[], 3), 0);
+    }
 
     #[test]
     fn all_render_shaders_validate_with_naga() {

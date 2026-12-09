@@ -183,8 +183,19 @@ fn fs_resolve(@builtin(position) frag: vec4<f32>) -> ResolveOut {
     return out;
   }
 
+  // Fog colour (sRGB in the uniforms) decoded to linear, shared by misses and fogged surfaces.
+  var fog_col = pow(max(u.fog_info.rgb, vec3<f32>(0.0)), vec3<f32>(2.2));
+  if ((u.mode_flags.w & 2u) != 0u) {
+    // Subtle sun-scattered aerial perspective in outdoor spaces
+    let sun_mu = max(dot(ray_dir, normalize(u.sun_dir.xyz)), 0.0);
+    let scatter = pow(sun_mu, 6.0) * 0.25 * u.sky_zenith.w;
+    fog_col = mix(fog_col, pow(max(u.sky_horizon.rgb, vec3<f32>(0.0)), vec3<f32>(2.2)) * 0.45, 0.45)
+      + pow(max(u.sun_color.rgb, vec3<f32>(0.0)), vec3<f32>(2.2)) * scatter * 0.22;
+  }
+
   if (hit_surf == 0u) {
-    out.hdr_color = vec4<f32>(u.fog_info.rgb, 1.0);
+    // A ray that hit nothing within range is fully fogged.
+    out.hdr_color = vec4<f32>(max(fog_col, vec3<f32>(0.0)), 1.0);
     return out;
   }
   if (hit_surf == 1u) {
@@ -201,14 +212,6 @@ fn fs_resolve(@builtin(position) frag: vec4<f32>) -> ResolveOut {
   let lin_albedo = pow(max(alb_r0.rgb, vec3<f32>(0.0)), vec3<f32>(2.2));
   let lit = lin_albedo * (denoised_diff * ss_ao) + denoised_spec * mix(0.65, 1.0, ss_ao);
   let fog_f = clamp(1.0 - exp(-hit_t * u.fog_info.w), 0.0, 1.0);
-  var fog_col = pow(max(u.fog_info.rgb, vec3<f32>(0.0)), vec3<f32>(2.2));
-  if ((u.mode_flags.w & 2u) != 0u) {
-    // Subtle sun-scattered aerial perspective in outdoor spaces
-    let sun_mu = max(dot(ray_dir, normalize(u.sun_dir.xyz)), 0.0);
-    let scatter = pow(sun_mu, 6.0) * 0.25 * u.sky_zenith.w;
-    fog_col = mix(fog_col, pow(max(u.sky_horizon.rgb, vec3<f32>(0.0)), vec3<f32>(2.2)) * 0.45, 0.45)
-      + pow(max(u.sun_color.rgb, vec3<f32>(0.0)), vec3<f32>(2.2)) * scatter * 0.22;
-  }
   let hdr = mix(lit, fog_col, fog_f);
   out.hdr_color = vec4<f32>(max(hdr, vec3<f32>(0.0)), 1.0);
   return out;
