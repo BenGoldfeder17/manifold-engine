@@ -346,7 +346,6 @@ pub struct Port {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AnchorKind {
     Spawn,
-    Exit,
     Showcase,
     Lair,
 }
@@ -373,7 +372,6 @@ pub struct Piece {
 pub struct PieceParams {
     pub size: u32,
     pub twist: f32,
-    pub min_ports: u32,
     pub zone: u8,
     pub floor_mat: u8,
     pub wall_mat: u8,
@@ -386,7 +384,6 @@ impl Default for PieceParams {
         Self {
             size: 3,
             twist: 0.5,
-            min_ports: 2,
             zone: 0,
             floor_mat: mat::CARPET,
             wall_mat: mat::WALLPAPER,

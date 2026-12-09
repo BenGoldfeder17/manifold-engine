@@ -188,7 +188,6 @@ fn try_compose(cfg: &ComposeConfig, seed: u64) -> World {
         let params = PieceParams {
             size: (tier + 1).clamp(2, 4),
             twist: (0.35 + 0.15 * tier as f32).clamp(0.0, 1.0),
-            min_ports: 2,
             zone: zone_idx as u8,
             floor_mat,
             wall_mat,

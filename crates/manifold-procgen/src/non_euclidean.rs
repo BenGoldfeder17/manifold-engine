@@ -21,14 +21,23 @@ pub fn pieces() -> Vec<(&'static str, PieceFn)> {
     ]
 }
 
-/// Five (or 3/6) quadrants meeting around a single central structural pillar ("Five Right Turns").
+/// Five (or, at high `twist`, six) quadrants meeting around a single central structural pillar
+/// ("Five Right Turns"). Use [`cone_room_sheets`] to choose any count from 3 to 8.
 pub fn cone_room(b: &mut WorldBuilder, rng: &mut Rng, params: &PieceParams) -> Piece {
-    params.apply(b);
     let sheets: usize = if params.twist > 0.75 && rng.chance(0.4) {
         6
     } else {
         5
     };
+    cone_room_sheets(b, params, sheets)
+}
+
+/// `sheets` quadrants (clamped to `3..=8`) glued cyclically around one central pillar: 3 gives a
+/// 270-degree cone (three right turns bring you back), 4 is ordinary flat space, 5 and more
+/// give an excess angle.
+pub fn cone_room_sheets(b: &mut WorldBuilder, params: &PieceParams, sheets: usize) -> Piece {
+    params.apply(b);
+    let sheets = sheets.clamp(3, 8);
     let arm = params.size.clamp(1, 3) + 1; // 2..=4 cells per quadrant side
     let first = b.len();
 

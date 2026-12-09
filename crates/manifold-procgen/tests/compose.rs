@@ -42,3 +42,32 @@ fn try_compose_level_reports_success_with_a_valid_world() {
         }
     }
 }
+
+#[test]
+fn cone_room_supports_three_to_seven_sheets() {
+    use manifold_core::builder::{AnchorKind, PieceParams, WorldBuilder};
+    use manifold_core::world::{LevelMeta, Pose};
+    use manifold_procgen::non_euclidean::cone_room_sheets;
+    for sheets in [3usize, 5, 6, 7] {
+        let mut b = WorldBuilder::new();
+        let piece = cone_room_sheets(&mut b, &PieceParams::default(), sheets);
+        let spawn = piece
+            .anchors
+            .iter()
+            .find(|a| a.kind == AnchorKind::Spawn)
+            .map(|a| a.pose)
+            .unwrap_or(Pose::new(0, 0.5, 0.5, 0.0));
+        let world = b.finish(LevelMeta {
+            spawn,
+            ..LevelMeta::default()
+        });
+        let (ring, closed) = manifold_core::vertex_ring(&world, piece.first, 3);
+        assert!(closed);
+        assert_eq!(ring.len(), sheets, "{sheets} sheets meet at the apex");
+        let rep = manifold_core::validate(&world);
+        assert!(rep.ok(), "{sheets} sheets: {:?}", rep.errors);
+        let bucket = if sheets < 4 { 0 } else if sheets == 5 { 1 } else { 2 };
+        assert_eq!(rep.stats.odd_corners[bucket], 1, "{sheets} sheets: {:?}", rep.stats);
+        assert!(world.cells.iter().filter(|c| c.pillars != 0).count() == sheets);
+    }
+}
