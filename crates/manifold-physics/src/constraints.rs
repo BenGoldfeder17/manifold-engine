@@ -166,12 +166,19 @@ pub fn solve_constraints(
         let inv_m_a = bodies[idx_a].inv_mass();
 
         // Determine target B (either a second rigid body or a fixed world anchor), unfolded into cell_a's chart!
-        let idx_b = c.body_b.and_then(|bid| bodies.iter().position(|b| b.id == bid));
+        let idx_b = c
+            .body_b
+            .and_then(|bid| bodies.iter().position(|b| b.id == bid));
         if idx_b == Some(idx_a) {
             continue;
         }
         let (target_cell, target_pos_local_to_b, vel_b_raw, inv_m_b) = if let Some(ib) = idx_b {
-            (bodies[ib].pose.cell, bodies[ib].center_xyz(), bodies[ib].vel, bodies[ib].inv_mass())
+            (
+                bodies[ib].pose.cell,
+                bodies[ib].center_xyz(),
+                bodies[ib].vel,
+                bodies[ib].inv_mass(),
+            )
         } else {
             (c.anchor_cell, c.anchor_pos, [0.0; 3], 0.0)
         };
@@ -201,7 +208,9 @@ pub fn solve_constraints(
             }
         };
 
-        let tb_xy = u.to_root.point([target_pos_local_to_b[0], target_pos_local_to_b[1]]);
+        let tb_xy = u
+            .to_root
+            .point([target_pos_local_to_b[0], target_pos_local_to_b[1]]);
         let pos_b = [tb_xy[0], tb_xy[1], target_pos_local_to_b[2] + u.to_root.dz];
         let vb_xy = u.to_root.dir([vel_b_raw[0], vel_b_raw[1]]);
         let vel_b = [vb_xy[0], vb_xy[1], vel_b_raw[2]];
@@ -337,7 +346,11 @@ pub fn solve_constraints(
                 } else {
                     [1.0, 0.0, 0.0]
                 };
-                let rel = [pos_a[0] - pos_b[0], pos_a[1] - pos_b[1], pos_a[2] - pos_b[2]];
+                let rel = [
+                    pos_a[0] - pos_b[0],
+                    pos_a[1] - pos_b[1],
+                    pos_a[2] - pos_b[2],
+                ];
                 let mut proj = rel[0] * axis[0] + rel[1] * axis[1] + rel[2] * axis[2];
                 let limit = c.rest_length.max(0.05);
                 let hit_stop = proj.abs() > limit;
@@ -358,7 +371,11 @@ pub fn solve_constraints(
                 // Project velocity onto rail axis
                 let v_along = a.vel[0] * axis[0] + a.vel[1] * axis[1] + a.vel[2] * axis[2];
                 let damp = (1.0 - c.damping * dt).clamp(0.5, 1.0);
-                let final_v = if hit_stop { -v_along * 0.25 } else { v_along * damp };
+                let final_v = if hit_stop {
+                    -v_along * 0.25
+                } else {
+                    v_along * damp
+                };
                 a.vel = [axis[0] * final_v, axis[1] * final_v, axis[2] * final_v];
             }
             ConstraintKind::MotorSpinner => {}

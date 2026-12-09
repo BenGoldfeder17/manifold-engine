@@ -224,7 +224,11 @@ impl NpcEntity {
         if (self.pose.cell as usize) >= world.len() {
             return self.z_offset;
         }
-        world.cell(self.pose.cell).floor.at(self.pose.x, self.pose.y) + self.z_offset
+        world
+            .cell(self.pose.cell)
+            .floor
+            .at(self.pose.x, self.pose.y)
+            + self.z_offset
     }
 
     pub fn build_dialogue_view(
@@ -360,7 +364,11 @@ pub fn aim_projectile_at_player(
         owner_id: spec.owner_id.clone(),
         pose,
         z: muzzle_z + dir[2] * off,
-        vel: [dir[0] * spec.speed, dir[1] * spec.speed, dir[2] * spec.speed],
+        vel: [
+            dir[0] * spec.speed,
+            dir[1] * spec.speed,
+            dir[2] * spec.speed,
+        ],
         radius: spec.radius,
         gravity_scale: spec.gravity_scale,
         damage: spec.damage,
@@ -408,7 +416,10 @@ struct PlayerView {
 }
 
 fn player_view(npc: &NpcEntity, ctx: &NpcStepContext) -> Option<PlayerView> {
-    let u = ctx.sight_from_player.iter().find(|u| u.cell == npc.pose.cell)?;
+    let u = ctx
+        .sight_from_player
+        .iter()
+        .find(|u| u.cell == npc.pose.cell)?;
     let np = u.to_root.point([npc.pose.x, npc.pose.y]);
     let dx = ctx.player_pose.x - np[0];
     let dy = ctx.player_pose.y - np[1];
@@ -498,8 +509,7 @@ pub fn step_npc_locomotion(
                     move_npc_step(npc, world, [v[0] / len, v[1] / len], step, dt, body);
                 } else {
                     let dist_home = walk_distances_to(world, &[home.cell]);
-                    if let Some(target_xy) = next_portal_step_xy(world, npc.pose.cell, &dist_home)
-                    {
+                    if let Some(target_xy) = next_portal_step_xy(world, npc.pose.cell, &dist_home) {
                         let v = [target_xy[0] - npc.pose.x, target_xy[1] - npc.pose.y];
                         let len = v[0].hypot(v[1]).max(1e-4);
                         move_npc_step(npc, world, [v[0] / len, v[1] / len], spd, dt, body);
@@ -588,7 +598,14 @@ pub fn step_npc_locomotion(
             {
                 let len = v.dir[0].hypot(v.dir[1]).max(1e-4);
                 let spd = npc.move_speed * 1.15;
-                move_npc_step(npc, world, [-v.dir[0] / len, -v.dir[1] / len], spd, dt, body);
+                move_npc_step(
+                    npc,
+                    world,
+                    [-v.dir[0] / len, -v.dir[1] / len],
+                    spd,
+                    dt,
+                    body,
+                );
                 moved_speed = spd;
             }
         }
@@ -626,7 +643,14 @@ pub fn step_npc_locomotion(
                     moved_speed = spd;
                 } else if v.dist < (npc.ranged_range - 0.75).max(0.4) {
                     let yaw = npc.pose.yaw;
-                    move_npc_step(npc, world, [-v.dir[0] / len, -v.dir[1] / len], spd * 0.8, dt, body);
+                    move_npc_step(
+                        npc,
+                        world,
+                        [-v.dir[0] / len, -v.dir[1] / len],
+                        spd * 0.8,
+                        dt,
+                        body,
+                    );
                     npc.pose.yaw = yaw;
                     moved_speed = spd * 0.8;
                 }
@@ -671,7 +695,11 @@ fn npc_shot(npc: &NpcEntity, ctx: &NpcStepContext) -> Option<Projectile> {
         damage: npc.projectile_damage,
         radius: npc.projectile_radius,
         explosion_radius: npc.projectile_explosion_radius,
-        explosion_force: if npc.projectile_explosion_radius > 0.0 { 10.0 } else { 0.0 },
+        explosion_force: if npc.projectile_explosion_radius > 0.0 {
+            10.0
+        } else {
+            0.0
+        },
         lifetime: (npc.sight_range * 1.5 / npc.projectile_speed).clamp(1.0, 6.0),
         muzzle_offset: npc.hitbox_radius + npc.projectile_radius + 0.03,
         ..ShotSpec::default()
@@ -702,10 +730,23 @@ fn face(npc: &mut NpcEntity, dir: [f32; 2], rate: f32) {
 
 /// Step straight at the player; if the step is blocked (a door jamb, a pillar) and the player is
 /// in another cell, take this frame's step towards the middle of the next doorway instead.
-fn beeline_or_doorway(npc: &mut NpcEntity, ctx: &NpcStepContext, dir: [f32; 2], speed: f32, body: Body) {
+fn beeline_or_doorway(
+    npc: &mut NpcEntity,
+    ctx: &NpcStepContext,
+    dir: [f32; 2],
+    speed: f32,
+    body: Body,
+) {
     let len = dir[0].hypot(dir[1]).max(1e-4);
     let before = npc.pose;
-    let blocked = move_npc_step(npc, ctx.world, [dir[0] / len, dir[1] / len], speed, ctx.dt, body);
+    let blocked = move_npc_step(
+        npc,
+        ctx.world,
+        [dir[0] / len, dir[1] / len],
+        speed,
+        ctx.dt,
+        body,
+    );
     if blocked
         && npc.pose.cell != ctx.player_pose.cell
         && let Some(target) = next_portal_step_xy(ctx.world, before.cell, ctx.dist_to_player)
@@ -730,7 +771,10 @@ fn hunt_along_path(npc: &mut NpcEntity, ctx: &NpcStepContext, speed: f32, body: 
     }
     if d_cells == 0 {
         // Same cell but no line of sight (a prop in the way): walk at the player and slide.
-        let v = [ctx.player_pose.x - npc.pose.x, ctx.player_pose.y - npc.pose.y];
+        let v = [
+            ctx.player_pose.x - npc.pose.x,
+            ctx.player_pose.y - npc.pose.y,
+        ];
         let l = v[0].hypot(v[1]);
         if l < 1e-3 {
             return false;
@@ -773,7 +817,14 @@ fn next_portal_step_xy(world: &World, cell: u32, dist_map: &[u32]) -> Option<[f3
 }
 
 /// Move one frame along `dir`; returns `true` when the move was blocked (slid or stopped).
-fn move_npc_step(npc: &mut NpcEntity, world: &World, dir: [f32; 2], speed: f32, dt: f32, body: Body) -> bool {
+fn move_npc_step(
+    npc: &mut NpcEntity,
+    world: &World,
+    dir: [f32; 2],
+    speed: f32,
+    dt: f32,
+    body: Body,
+) -> bool {
     let want_yaw = dir[1].atan2(dir[0]);
     npc.pose.yaw = lerp_angle(npc.pose.yaw, want_yaw, (10.0 * dt).min(1.0));
     let mv = try_move(

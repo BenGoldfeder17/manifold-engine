@@ -532,7 +532,10 @@ impl LevelManager {
         self.sync_progress_from_session();
         let mut session = GameSession::new(world, self.assets.clone(), profile);
         session.hud.level = (idx + 1) as u32;
-        session.seed_progress(&self.progress.collected_items, &self.progress.completed_quests);
+        session.seed_progress(
+            &self.progress.collected_items,
+            &self.progress.completed_quests,
+        );
         session.show_message(
             format!("LOADED [{}/{}] {}", idx + 1, self.levels.len(), desc.title),
             3.2,
@@ -600,7 +603,10 @@ impl LevelManager {
         let (world, profile) = desc.source.compile()?;
         let mut session = GameSession::new(world, self.assets.clone(), profile);
         session.hud.level = (self.current_index + 1) as u32;
-        session.seed_progress(&self.progress.collected_items, &self.progress.completed_quests);
+        session.seed_progress(
+            &self.progress.collected_items,
+            &self.progress.completed_quests,
+        );
         session.collected_items.extend(saved_items);
         for q in saved_quests {
             if !session.quests.iter().any(|e| e.id == q.id) {
@@ -799,7 +805,10 @@ impl LevelManager {
                     self.progress.interacted_actors.insert(actor_id.clone());
                     if self.session.collected_items.contains(actor_id)
                         || tag.as_deref().is_some_and(|t| {
-                            matches!(t, "pickup" | "loot" | "relic" | "keycard" | "objective_beacon")
+                            matches!(
+                                t,
+                                "pickup" | "loot" | "relic" | "keycard" | "objective_beacon"
+                            )
                         })
                     {
                         self.pending_audio.ui_sfx.push("powerup_collect".into());
@@ -812,7 +821,9 @@ impl LevelManager {
                     self.progress.completed_quests.insert(quest_id.clone());
                 }
                 GameEvent::PortalMirrored { .. } => {
-                    self.pending_audio.ui_sfx.push("mirror_chirality_flip".into());
+                    self.pending_audio
+                        .ui_sfx
+                        .push("mirror_chirality_flip".into());
                 }
                 GameEvent::ExitReached { .. } => reached_exit = true,
                 GameEvent::PlayerCaught { .. } => player_caught = true,
@@ -872,7 +883,8 @@ impl ManagedGame {
 
     pub fn from_assets_or_builtin(assets_dir: &Path) -> Self {
         let manager = if assets_dir.is_dir() {
-            LevelManager::load_from_dir(assets_dir).unwrap_or_else(|_| LevelManager::builtin_starter())
+            LevelManager::load_from_dir(assets_dir)
+                .unwrap_or_else(|_| LevelManager::builtin_starter())
         } else {
             LevelManager::builtin_starter()
         };

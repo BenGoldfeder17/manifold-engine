@@ -18,7 +18,11 @@ use manifold_physics::{DEFAULT_EXPLOSION_DAMAGE, Projectile};
 const DT: f32 = 1.0 / 60.0;
 
 fn session(world: World) -> GameSession {
-    GameSession::new(world, AssetRegistry::builtin_starter(), PostProfile::CleanModern)
+    GameSession::new(
+        world,
+        AssetRegistry::builtin_starter(),
+        PostProfile::CleanModern,
+    )
 }
 
 fn idle() -> PlayerInput {
@@ -34,10 +38,25 @@ fn interact() -> PlayerInput {
 
 /// Open-sky rectangular room; returns the builder and the patch.
 fn room(b: &mut WorldBuilder, w: u32, h: u32, floor_z: f32) -> manifold_core::builder::Patch {
-    b.euclidean_room(w, h, floor_z, floor_z + 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0)
+    b.euclidean_room(
+        w,
+        h,
+        floor_z,
+        floor_z + 2.5,
+        mat::CONCRETE,
+        mat::BRICK,
+        mat::SKY,
+        true,
+        0,
+    )
 }
 
-fn npc_def(id: &str, pose: Pose, behavior: NpcBehavior, disposition: NpcDisposition) -> NpcSpawnDef {
+fn npc_def(
+    id: &str,
+    pose: Pose,
+    behavior: NpcBehavior,
+    disposition: NpcDisposition,
+) -> NpcSpawnDef {
     NpcSpawnDef {
         id: id.into(),
         name: format!("Npc {id}"),
@@ -79,7 +98,15 @@ fn actor_def(id: &str, pose: Pose, mesh: Option<&str>, tag: Option<&str>) -> Act
     }
 }
 
-fn bolt(owner: &str, cell: CellId, x: f32, y: f32, z: f32, vel: [f32; 3], damage: f32) -> Projectile {
+fn bolt(
+    owner: &str,
+    cell: CellId,
+    x: f32,
+    y: f32,
+    z: f32,
+    vel: [f32; 3],
+    damage: f32,
+) -> Projectile {
     Projectile {
         id: 0,
         owner_id: owner.into(),
@@ -139,7 +166,16 @@ fn an_explosion_that_takes_the_players_last_hp_ends_the_game() {
     s.player.health = 10.0;
     let (mut ev, mut dirty, mut snd) = (Vec::new(), Vec::new(), Vec::<SoundAt>::new());
     let p = s.player.pose;
-    s.trigger_explosion(p.cell, [p.x, p.y, 0.45], 2.5, 4.0, 35.0, &mut ev, &mut dirty, &mut snd);
+    s.trigger_explosion(
+        p.cell,
+        [p.x, p.y, 0.45],
+        2.5,
+        4.0,
+        35.0,
+        &mut ev,
+        &mut dirty,
+        &mut snd,
+    );
     assert!(s.player.health <= 0.0);
     let out = s.step(&idle(), DT);
     assert_eq!(s.status, GameStatus::GameOver);
@@ -248,7 +284,10 @@ fn an_out_of_sight_hostile_npc_hunts_only_when_its_chase_range_covers_the_path()
     run(&mut short, &idle(), 1.0);
     let n = &short.npcs[0];
     assert_eq!(n.pose.cell, r.at(0, 0));
-    assert!((n.pose.x - 0.5).abs() < 1e-4 && (n.pose.y - 0.5).abs() < 1e-4, "out of range: stays put");
+    assert!(
+        (n.pose.x - 0.5).abs() < 1e-4 && (n.pose.y - 0.5).abs() < 1e-4,
+        "out of range: stays put"
+    );
 
     let (mut long, r) = build(4);
     run(&mut long, &idle(), 1.0);
@@ -284,14 +323,24 @@ fn a_ranged_hit_names_the_npc_that_fired_it() {
     });
     let mut s = session(world);
     s.player.health = 5.0;
-    s.physics
-        .spawn_projectile(bolt("npc:sniper", r.at(0, 0), 0.9, 0.5, 0.5, [-6.0, 0.0, 0.0], 20.0));
+    s.physics.spawn_projectile(bolt(
+        "npc:sniper",
+        r.at(0, 0),
+        0.9,
+        0.5,
+        0.5,
+        [-6.0, 0.0, 0.0],
+        20.0,
+    ));
     let ev = run(&mut s, &idle(), 0.3);
     assert!(ev.contains(&GameEvent::PlayerCaught {
         by_actor_id: "npc:sniper".into()
     }));
     let msg = s.hud.message.clone().unwrap_or_default();
-    assert!(msg.contains("SNIPER VOSS"), "HUD message must name the shooter, got {msg:?}");
+    assert!(
+        msg.contains("SNIPER VOSS"),
+        "HUD message must name the shooter, got {msg:?}"
+    );
 }
 
 #[test]
@@ -313,15 +362,35 @@ fn a_hovering_npc_is_hit_where_it_is_drawn_not_on_the_floor_below() {
     let mut s = session(world);
     s.step(&idle(), DT);
     // A bolt at knee height passes under the hovering drone...
-    s.physics
-        .spawn_projectile(bolt("player", r.at(1, 0), 0.05, 0.5, 0.3, [6.0, 0.0, 0.0], 25.0));
+    s.physics.spawn_projectile(bolt(
+        "player",
+        r.at(1, 0),
+        0.05,
+        0.5,
+        0.3,
+        [6.0, 0.0, 0.0],
+        25.0,
+    ));
     run(&mut s, &idle(), 0.5);
-    assert_eq!(s.npcs[0].health, 100.0, "a bolt under the drone must miss it");
+    assert_eq!(
+        s.npcs[0].health, 100.0,
+        "a bolt under the drone must miss it"
+    );
     // ...and one at its drawn height hits it.
-    s.physics
-        .spawn_projectile(bolt("player", r.at(1, 0), 0.05, 0.5, 1.45, [6.0, 0.0, 0.0], 25.0));
+    s.physics.spawn_projectile(bolt(
+        "player",
+        r.at(1, 0),
+        0.05,
+        0.5,
+        1.45,
+        [6.0, 0.0, 0.0],
+        25.0,
+    ));
     run(&mut s, &idle(), 0.5);
-    assert_eq!(s.npcs[0].health, 75.0, "a bolt at the drone's height must hit it");
+    assert_eq!(
+        s.npcs[0].health, 75.0,
+        "a bolt at the drone's height must hit it"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -412,8 +481,14 @@ fn a_checkpoint_restores_the_level_state_not_just_the_player_pose() {
 
     assert!(mgr.restore_checkpoint().unwrap());
     let s = mgr.session();
-    assert!(door_open(s, "medbay_bulkhead"), "the opened door must stay open");
-    assert!(s.collected_items.contains("clearance_card"), "the keycard must still be held");
+    assert!(
+        door_open(s, "medbay_bulkhead"),
+        "the opened door must stay open"
+    );
+    assert!(
+        s.collected_items.contains("clearance_card"),
+        "the keycard must still be held"
+    );
     assert!(
         !s.actors.iter().any(|a| a.id == "clearance_card" && a.alive),
         "the collected card must not respawn"
@@ -437,10 +512,11 @@ fn items_and_completed_quests_carry_into_the_next_level() {
     assert_eq!(mgr.current_level().id, "b");
     let s = mgr.session();
     assert!(s.collected_items.contains("clearance_card"));
-    assert!(s
-        .quests
-        .iter()
-        .any(|q| q.id == "first_steps" && q.status == QuestStatus::Completed));
+    assert!(
+        s.quests
+            .iter()
+            .any(|q| q.id == "first_steps" && q.status == QuestStatus::Completed)
+    );
     assert!(mgr.progress.collected_items.contains("clearance_card"));
 }
 
@@ -464,13 +540,25 @@ fn auto_respawn_shows_game_over_first_and_stays_in_the_current_level() {
         let out = mgr.session_mut().step(&idle(), 0.1);
         mgr.process_events(&out.events, 0.1);
     }
-    assert_eq!(mgr.session().status, GameStatus::GameOver, "still Game Over after 2.0 s");
+    assert_eq!(
+        mgr.session().status,
+        GameStatus::GameOver,
+        "still Game Over after 2.0 s"
+    );
     for _ in 0..6 {
         let out = mgr.session_mut().step(&idle(), 0.1);
         mgr.process_events(&out.events, 0.1);
     }
-    assert_eq!(mgr.session().status, GameStatus::Playing, "respawned after the delay");
-    assert_eq!(mgr.current_level().id, "b", "respawn must not go back to level a");
+    assert_eq!(
+        mgr.session().status,
+        GameStatus::Playing,
+        "respawned after the delay"
+    );
+    assert_eq!(
+        mgr.current_level().id,
+        "b",
+        "respawn must not go back to level a"
+    );
     assert_eq!(mgr.progress.respawns, respawns_before + 1);
 
     die(&mut mgr);
@@ -478,15 +566,31 @@ fn auto_respawn_shows_game_over_first_and_stays_in_the_current_level() {
         let out = mgr.session_mut().step(&idle(), 0.1);
         mgr.process_events(&out.events, 0.1);
     }
-    assert_eq!(mgr.progress.respawns, respawns_before + 2, "the respawn count keeps counting");
+    assert_eq!(
+        mgr.progress.respawns,
+        respawns_before + 2,
+        "the respawn count keeps counting"
+    );
 }
 
 /// Two cells joined by a closed door on the east edge of the west cell.
-fn door_world(door: DoorSpawnDef, extra_actors: Vec<ActorSpawnDef>, spawn: Pose) -> (World, CellId, CellId) {
+fn door_world(
+    door: DoorSpawnDef,
+    extra_actors: Vec<ActorSpawnDef>,
+    spawn: Pose,
+) -> (World, CellId, CellId) {
     let mut b = WorldBuilder::new();
     let r = room(&mut b, 2, 1, 0.0);
     let (west, east) = (r.at(0, 0), r.at(1, 0));
-    b.set_kind(west, 0, if door.open { door.open_kind } else { door.closed_kind });
+    b.set_kind(
+        west,
+        0,
+        if door.open {
+            door.open_kind
+        } else {
+            door.closed_kind
+        },
+    );
     let world = b.finish(LevelMeta {
         spawn,
         doors: vec![door],
@@ -512,12 +616,23 @@ fn door(cell: CellId, locked: bool, key: Option<&str>) -> DoorSpawnDef {
 #[test]
 fn a_nearby_crate_does_not_steal_the_interact_key_from_a_door() {
     // Cell 0 is the west cell of the first patch.
-    let crate_def = actor_def("crate_1", Pose::new(0, 0.2, 0.5, 0.0), Some("cargo_crate"), None);
-    let (world, _, _) = door_world(door(0, false, None), vec![crate_def], Pose::new(0, 0.6, 0.5, 0.0));
+    let crate_def = actor_def(
+        "crate_1",
+        Pose::new(0, 0.2, 0.5, 0.0),
+        Some("cargo_crate"),
+        None,
+    );
+    let (world, _, _) = door_world(
+        door(0, false, None),
+        vec![crate_def],
+        Pose::new(0, 0.6, 0.5, 0.0),
+    );
     let mut s = session(world);
     let out = s.step(&interact(), DT);
     assert!(
-        out.events.contains(&GameEvent::DoorOpened { door_id: "gate".into() }),
+        out.events.contains(&GameEvent::DoorOpened {
+            door_id: "gate".into()
+        }),
         "looking at the door, E must open it, got {:?}",
         out.events
     );
@@ -525,11 +640,17 @@ fn a_nearby_crate_does_not_steal_the_interact_key_from_a_door() {
 
 #[test]
 fn a_door_opens_from_either_side() {
-    let (world, _, east) = door_world(door(0, false, None), Vec::new(), Pose::new(1, 0.4, 0.5, std::f32::consts::PI));
+    let (world, _, east) = door_world(
+        door(0, false, None),
+        Vec::new(),
+        Pose::new(1, 0.4, 0.5, std::f32::consts::PI),
+    );
     let mut s = session(world);
     assert_eq!(s.player.pose.cell, east);
     let out = s.step(&interact(), DT);
-    assert!(out.events.contains(&GameEvent::DoorOpened { door_id: "gate".into() }));
+    assert!(out.events.contains(&GameEvent::DoorOpened {
+        door_id: "gate".into()
+    }));
     assert!(door_open(&s, "gate"));
 }
 
@@ -538,7 +659,10 @@ fn a_locked_door_without_a_key_item_stays_locked_until_a_rule_unlocks_it() {
     let (world, _, _) = door_world(door(0, true, None), Vec::new(), Pose::new(0, 0.6, 0.5, 0.0));
     let mut s = session(world);
     s.step(&interact(), DT);
-    assert!(!door_open(&s, "gate"), "a locked door with no key item must not open on E");
+    assert!(
+        !door_open(&s, "gate"),
+        "a locked door with no key item must not open on E"
+    );
     s.doors[0].def.locked = false; // what an UnlockDoor rule does
     s.step(&idle(), DT);
     s.step(&interact(), DT);
@@ -561,8 +685,15 @@ fn a_destroyed_barrel_on_a_raised_floor_explodes_at_its_own_height() {
         ..LevelMeta::default()
     });
     let mut s = session(world);
-    s.physics
-        .spawn_projectile(bolt("player", r.at(0, 0), 0.05, 0.5, 1.3, [6.0, 0.0, 0.0], 100.0));
+    s.physics.spawn_projectile(bolt(
+        "player",
+        r.at(0, 0),
+        0.05,
+        0.5,
+        1.3,
+        [6.0, 0.0, 0.0],
+        100.0,
+    ));
     let ev = run(&mut s, &idle(), 0.5);
     let blast_z = ev
         .iter()
@@ -571,7 +702,10 @@ fn a_destroyed_barrel_on_a_raised_floor_explodes_at_its_own_height() {
             _ => None,
         })
         .expect("the barrel must explode");
-    assert!(blast_z > 1.2, "blast centre must be above the raised floor (1.0), got {blast_z}");
+    assert!(
+        blast_z > 1.2,
+        "blast centre must be above the raised floor (1.0), got {blast_z}"
+    );
 }
 
 #[test]
@@ -612,8 +746,22 @@ fn an_explosion_defeats_a_hostile_npc_in_range() {
     });
     let mut s = session(world);
     let (mut ev, mut dirty, mut snd) = (Vec::new(), Vec::new(), Vec::<SoundAt>::new());
-    s.trigger_explosion(r.at(0, 0), [0.7, 0.5, 0.4], 2.0, 5.0, 35.0, &mut ev, &mut dirty, &mut snd);
-    assert!(ev.contains(&GameEvent::NpcDefeated { npc_id: "raider".into() }), "{ev:?}");
+    s.trigger_explosion(
+        r.at(0, 0),
+        [0.7, 0.5, 0.4],
+        2.0,
+        5.0,
+        35.0,
+        &mut ev,
+        &mut dirty,
+        &mut snd,
+    );
+    assert!(
+        ev.contains(&GameEvent::NpcDefeated {
+            npc_id: "raider".into()
+        }),
+        "{ev:?}"
+    );
     assert!(!s.npcs[0].alive);
 }
 
@@ -630,7 +778,13 @@ fn thrown_orbs_are_capped_and_expire() {
         throw_prop: true,
         ..PlayerInput::default()
     };
-    let orbs = |s: &GameSession| s.physics.bodies.iter().filter(|b| b.tag == "bouncy_orb").count();
+    let orbs = |s: &GameSession| {
+        s.physics
+            .bodies
+            .iter()
+            .filter(|b| b.tag == "bouncy_orb")
+            .count()
+    };
     for _ in 0..30 {
         s.step(&throw, 0.1);
         s.step(&idle(), 0.1);
@@ -655,7 +809,9 @@ fn a_repeatable_item_rule_fires_once_per_pickup_not_every_frame() {
             "ding_on_key",
             false,
             RuleCondition::OnItemCollected { item: "key".into() },
-            vec![RuleAction::PlaySfx { slug: "ding".into() }],
+            vec![RuleAction::PlaySfx {
+                slug: "ding".into(),
+            }],
         )],
         ..LevelMeta::default()
     });
@@ -663,16 +819,29 @@ fn a_repeatable_item_rule_fires_once_per_pickup_not_every_frame() {
     run(&mut s, &idle(), 0.1);
     s.collected_items.insert("key".into());
     run(&mut s, &idle(), 0.5);
-    assert_eq!(count_sfx(&s, "ding"), 1, "the rule fires when the key arrives, not every frame");
+    assert_eq!(
+        count_sfx(&s, "ding"),
+        1,
+        "the rule fires when the key arrives, not every frame"
+    );
     s.collected_items.remove("key");
     run(&mut s, &idle(), 0.1);
     s.collected_items.insert("key".into());
     run(&mut s, &idle(), 0.1);
-    assert_eq!(count_sfx(&s, "ding"), 2, "a repeatable rule fires again on the next pickup");
+    assert_eq!(
+        count_sfx(&s, "ding"),
+        2,
+        "a repeatable rule fires again on the next pickup"
+    );
 }
 
 fn talker(choices: Vec<DialogueChoiceDef>) -> NpcSpawnDef {
-    let mut n = npc_def("sage", Pose::new(0, 0.5, 0.5, 0.0), NpcBehavior::Idle, NpcDisposition::Friendly);
+    let mut n = npc_def(
+        "sage",
+        Pose::new(0, 0.5, 0.5, 0.0),
+        NpcBehavior::Idle,
+        NpcDisposition::Friendly,
+    );
     n.dialogue = vec![
         DialogueNodeDef {
             id: "root".into(),
@@ -688,7 +857,12 @@ fn talker(choices: Vec<DialogueChoiceDef>) -> NpcSpawnDef {
     n
 }
 
-fn choice(label: &str, need: Option<&str>, next: Option<&str>, actions: Vec<RuleAction>) -> DialogueChoiceDef {
+fn choice(
+    label: &str,
+    need: Option<&str>,
+    next: Option<&str>,
+    actions: Vec<RuleAction>,
+) -> DialogueChoiceDef {
     DialogueChoiceDef {
         label: label.into(),
         next_node: next.map(str::to_string),
@@ -720,7 +894,9 @@ fn a_dialogue_choice_made_with_the_interact_key_fires_its_rule_once() {
                 npc_id: "sage".into(),
                 choice_label: "Yes".into(),
             },
-            vec![RuleAction::PlaySfx { slug: "ding".into() }],
+            vec![RuleAction::PlaySfx {
+                slug: "ding".into(),
+            }],
         )],
     );
     let mut s = session(world);
@@ -733,12 +909,22 @@ fn a_dialogue_choice_made_with_the_interact_key_fires_its_rule_once() {
 fn interact_skips_a_locked_first_choice() {
     let npc = talker(vec![
         choice("Pay", Some("gold"), None, Vec::new()),
-        choice("Ask", None, None, vec![RuleAction::GiveItem { item: "asked".into() }]),
+        choice(
+            "Ask",
+            None,
+            None,
+            vec![RuleAction::GiveItem {
+                item: "asked".into(),
+            }],
+        ),
     ]);
     let mut s = session(talk_world(npc, Vec::new()));
     s.open_npc_dialogue("sage", None);
     s.step(&interact(), DT);
-    assert!(s.collected_items.contains("asked"), "E must take the first available choice");
+    assert!(
+        s.collected_items.contains("asked"),
+        "E must take the first available choice"
+    );
     assert!(s.active_npc_dialogue.is_none());
 }
 
@@ -748,7 +934,10 @@ fn an_unknown_next_node_ends_the_conversation() {
     let mut s = session(talk_world(npc, Vec::new()));
     s.open_npc_dialogue("sage", None);
     s.select_dialogue_choice(0);
-    assert!(s.active_npc_dialogue.is_none(), "a missing next node must end the dialogue");
+    assert!(
+        s.active_npc_dialogue.is_none(),
+        "a missing next node must end the dialogue"
+    );
     assert!(s.setup_warnings.iter().any(|w| w.contains("typo_node")));
 }
 
@@ -770,14 +959,20 @@ fn an_open_npc_dialogue_rule_emits_npc_talked() {
             rule(
                 "met",
                 true,
-                RuleCondition::OnNpcTalked { npc_id: "sage".into() },
-                vec![RuleAction::GiveItem { item: "met_sage".into() }],
+                RuleCondition::OnNpcTalked {
+                    npc_id: "sage".into(),
+                },
+                vec![RuleAction::GiveItem {
+                    item: "met_sage".into(),
+                }],
             ),
         ],
     );
     let mut s = session(world);
     let out = s.step(&idle(), DT);
-    assert!(out.events.contains(&GameEvent::NpcTalked { npc_id: "sage".into() }));
+    assert!(out.events.contains(&GameEvent::NpcTalked {
+        npc_id: "sage".into()
+    }));
     assert!(s.collected_items.contains("met_sage"));
 }
 
@@ -789,8 +984,12 @@ fn a_close_door_rule_closes_an_open_door_on_both_sides() {
     world.meta.rules = vec![rule(
         "shut",
         true,
-        RuleCondition::OnItemCollected { item: "lever".into() },
-        vec![RuleAction::CloseDoor { door_id: "gate".into() }],
+        RuleCondition::OnItemCollected {
+            item: "lever".into(),
+        },
+        vec![RuleAction::CloseDoor {
+            door_id: "gate".into(),
+        }],
     )];
     let mut s = session(world);
     assert!(door_open(&s, "gate"));
@@ -826,7 +1025,11 @@ fn opening_a_door_on_a_one_way_portal_leaves_the_far_cell_alone() {
     let (mut ev, mut dirty) = (Vec::new(), Vec::new());
     assert!(s.open_door("gate", &mut ev, &mut dirty));
     assert_eq!(s.world.cell(a).edges[0].kind, EdgeKind::Wide);
-    assert_eq!(s.world.cell(bb).edges[2].kind, EdgeKind::Wall, "B's edge belongs to another gluing");
+    assert_eq!(
+        s.world.cell(bb).edges[2].kind,
+        EdgeKind::Wall,
+        "B's edge belongs to another gluing"
+    );
 }
 
 #[test]
@@ -849,9 +1052,13 @@ fn a_guard_walks_back_to_its_post() {
     run(&mut s, &idle(), 4.0);
     let g = &s.npcs[0];
     assert_eq!(g.pose.cell, r.at(7, 0));
-    assert!((g.pose.x - 0.5).hypot(g.pose.y - 0.5) < 0.15, "guard back home at ({:.2},{:.2})", g.pose.x, g.pose.y);
+    assert!(
+        (g.pose.x - 0.5).hypot(g.pose.y - 0.5) < 0.15,
+        "guard back home at ({:.2},{:.2})",
+        g.pose.x,
+        g.pose.y
+    );
 }
-
 
 #[test]
 fn a_wandering_npc_covers_similar_ground_at_30_and_60_fps() {
@@ -872,7 +1079,10 @@ fn a_wandering_npc_covers_similar_ground_at_30_and_60_fps() {
         let mut s = session(world);
         let pos = |s: &GameSession| {
             let c = s.npcs[0].pose.cell - r.base;
-            ((c % 15) as f32 + s.npcs[0].pose.x, (c / 15) as f32 + s.npcs[0].pose.y)
+            (
+                (c % 15) as f32 + s.npcs[0].pose.x,
+                (c / 15) as f32 + s.npcs[0].pose.y,
+            )
         };
         let mut last = pos(&s);
         let mut total = 0.0;
@@ -887,14 +1097,22 @@ fn a_wandering_npc_covers_similar_ground_at_30_and_60_fps() {
     let d60 = travelled(1.0 / 60.0);
     let d30 = travelled(1.0 / 30.0);
     let ratio = d60 / d30;
-    assert!((0.8..1.25).contains(&ratio), "60 fps walked {d60:.2}, 30 fps walked {d30:.2}");
+    assert!(
+        (0.8..1.25).contains(&ratio),
+        "60 fps walked {d60:.2}, 30 fps walked {d30:.2}"
+    );
 }
 
 #[test]
 fn an_npc_placed_outside_the_world_is_disabled_with_a_warning_instead_of_panicking() {
     let mut b = WorldBuilder::new();
     let r = room(&mut b, 2, 1, 0.0);
-    let lost = npc_def("lost", Pose::new(999, 0.5, 0.5, 0.0), NpcBehavior::Wander, NpcDisposition::Neutral);
+    let lost = npc_def(
+        "lost",
+        Pose::new(999, 0.5, 0.5, 0.0),
+        NpcBehavior::Wander,
+        NpcDisposition::Neutral,
+    );
     let world = b.finish(LevelMeta {
         spawn: Pose::new(r.at(0, 0), 0.5, 0.5, 0.0),
         npcs: vec![lost],
@@ -933,10 +1151,17 @@ fn a_constraint_on_a_static_prop_gives_it_a_dynamic_body() {
     let mut s = session(world);
     assert!(s.setup_warnings.is_empty(), "{:?}", s.setup_warnings);
     let body = s.physics.body_by_actor("lamp").unwrap();
-    assert!(body.inv_mass() > 0.0, "a constrained prop must be able to move");
+    assert!(
+        body.inv_mass() > 0.0,
+        "a constrained prop must be able to move"
+    );
     run(&mut s, &idle(), 1.0);
     let lamp_body = s.physics.body_by_actor("lamp").unwrap();
-    assert!(lamp_body.z > 0.5, "the rope must hold the lamp up, z = {}", lamp_body.z);
+    assert!(
+        lamp_body.z > 0.5,
+        "the rope must hold the lamp up, z = {}",
+        lamp_body.z
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -966,14 +1191,23 @@ fn npc_melee_damage_and_attack_interval_come_from_its_tuning() {
     for _ in 0..24 {
         s.step(&idle(), 0.05);
     }
-    assert_eq!(1000.0 - s.player.health, 90.0, "three 30-point hits in 1.2 s");
+    assert_eq!(
+        1000.0 - s.player.health,
+        90.0,
+        "three 30-point hits in 1.2 s"
+    );
 }
 
 #[test]
 fn the_particle_budget_and_npc_hitbox_size_are_configurable() {
     let mut b = WorldBuilder::new();
     let r = room(&mut b, 2, 1, 0.0);
-    let mut boss = npc_def("boss", Pose::new(r.at(1, 0), 0.5, 0.5, 0.0), NpcBehavior::Idle, NpcDisposition::Hostile);
+    let mut boss = npc_def(
+        "boss",
+        Pose::new(r.at(1, 0), 0.5, 0.5, 0.0),
+        NpcBehavior::Idle,
+        NpcDisposition::Hostile,
+    );
     boss.scale = 3.0;
     boss.tuning.hitbox_radius = Some(0.6);
     boss.tuning.hitbox_height = Some(2.4);
@@ -990,9 +1224,21 @@ fn the_particle_budget_and_npc_hitbox_size_are_configurable() {
     s.particle_budget = 200;
     let (mut ev, mut dirty, mut snd) = (Vec::new(), Vec::new(), Vec::<SoundAt>::new());
     for _ in 0..4 {
-        s.trigger_explosion(r.at(0, 0), [0.5, 0.5, 0.3], 0.5, 1.0, 0.0, &mut ev, &mut dirty, &mut snd);
+        s.trigger_explosion(
+            r.at(0, 0),
+            [0.5, 0.5, 0.3],
+            0.5,
+            1.0,
+            0.0,
+            &mut ev,
+            &mut dirty,
+            &mut snd,
+        );
     }
-    assert!(s.particles.len() > 48, "budget 200 must allow more than 48 particles");
+    assert!(
+        s.particles.len() > 48,
+        "budget 200 must allow more than 48 particles"
+    );
     assert_eq!(s.player.health, 100.0, "explosion_damage 0 must not hurt");
 }
 
@@ -1021,7 +1267,10 @@ fn refresh_cells_repacks_and_reports_cells_on_the_next_step() {
     );
     let out = s.step(&idle(), DT);
     assert!(out.dirty_cells.contains(&c));
-    assert!(!s.step(&idle(), DT).dirty_cells.contains(&c), "reported once");
+    assert!(
+        !s.step(&idle(), DT).dirty_cells.contains(&c),
+        "reported once"
+    );
 }
 
 #[test]
@@ -1045,7 +1294,10 @@ fn spawn_npc_adds_a_live_npc_with_a_hitbox_mid_game() {
     let n = s.npcs.iter().find(|n| n.id == "reinforcement").unwrap();
     assert!(n.alive && n.health == 42.0);
     assert!(s.physics.body_by_actor("npc:reinforcement").is_some());
-    assert!(n.pose.cell != r.at(2, 0) || n.pose.x < 0.5, "the follower must move towards the player");
+    assert!(
+        n.pose.cell != r.at(2, 0) || n.pose.x < 0.5,
+        "the follower must move towards the player"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1083,8 +1335,17 @@ fn a_ranged_npc_with_line_of_sight_fires_and_its_bolt_reaches_the_player_through
         }
     }
     assert!(fired, "the ranged NPC must fire");
-    assert_eq!(s.player.health, 90.0, "one 10-point bolt must reach the player through the portal");
-    assert!(s.hud.message.clone().unwrap_or_default().contains("NPC SNIPER"));
+    assert_eq!(
+        s.player.health, 90.0,
+        "one 10-point bolt must reach the player through the portal"
+    );
+    assert!(
+        s.hud
+            .message
+            .clone()
+            .unwrap_or_default()
+            .contains("NPC SNIPER")
+    );
 }
 
 #[test]
@@ -1103,7 +1364,10 @@ fn a_ranged_npc_without_line_of_sight_does_not_fire() {
     let mut s = session(world);
     for _ in 0..(3.0 / DT) as usize {
         s.step(&idle(), DT);
-        assert!(s.physics.projectiles.is_empty(), "no shot without a line of sight");
+        assert!(
+            s.physics.projectiles.is_empty(),
+            "no shot without a line of sight"
+        );
     }
     assert_eq!(s.player.health, 100.0);
 }
@@ -1122,10 +1386,18 @@ fn a_hovering_ranged_npc_fires_from_its_drawn_height() {
     });
     let mut s = session(world);
     s.step(&idle(), DT);
-    let p = s.physics.projectiles.first().expect("the drone fires at once");
+    let p = s
+        .physics
+        .projectiles
+        .first()
+        .expect("the drone fires at once");
     let feet = s.npcs[0].z_offset;
     assert!(feet > 1.1, "hovering at {feet}");
-    assert!(p.z > 1.2 + 0.3, "the bolt starts at the drone's height, z = {}", p.z);
+    assert!(
+        p.z > 1.2 + 0.3,
+        "the bolt starts at the drone's height, z = {}",
+        p.z
+    );
     assert!(p.vel[2] < 0.0, "and aims down at the player");
 }
 
@@ -1150,8 +1422,16 @@ fn play_sfx_at_pans_left_and_right_and_is_silent_behind_a_sealed_wall() {
     let q = &s.queued_positional_sfx;
     assert_eq!(q.len(), 2);
     assert_eq!(q[0].slug, "chime_left");
-    assert!(q[0].pan < -0.9 && (q[0].distance - 1.0).abs() < 1e-3, "{:?}", q[0]);
+    assert!(
+        q[0].pan < -0.9 && (q[0].distance - 1.0).abs() < 1e-3,
+        "{:?}",
+        q[0]
+    );
     assert_eq!(q[0].gain, 0.8);
     assert_eq!(q[1].slug, "chime_right");
-    assert!(q[1].pan > 0.9 && (q[1].distance - 1.0).abs() < 1e-3, "{:?}", q[1]);
+    assert!(
+        q[1].pan > 0.9 && (q[1].distance - 1.0).abs() < 1e-3,
+        "{:?}",
+        q[1]
+    );
 }

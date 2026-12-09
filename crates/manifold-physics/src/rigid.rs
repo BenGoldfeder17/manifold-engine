@@ -500,9 +500,12 @@ impl PhysicsWorld {
     /// body the constraint would move is dynamic (`mass > 0`). Negative stiffness, damping and
     /// rest length are clamped to zero.
     pub fn add_constraint_from_def(&mut self, def: &ConstraintDef) -> Result<ConstraintId, String> {
-        let a = self
-            .body_by_actor(&def.actor_a)
-            .ok_or_else(|| format!("constraint '{}': actor_a '{}' has no body", def.id, def.actor_a))?;
+        let a = self.body_by_actor(&def.actor_a).ok_or_else(|| {
+            format!(
+                "constraint '{}': actor_a '{}' has no body",
+                def.id, def.actor_a
+            )
+        })?;
         let (body_a, a_dynamic) = (a.id, a.inv_mass() > 0.0);
         let (body_b, b_dynamic) = match def.actor_b.as_deref() {
             Some(aid) => {
@@ -513,7 +516,10 @@ impl PhysicsWorld {
             }
             None => (None, false),
         };
-        let moves_only_a = matches!(def.kind, ConstraintKind::SliderRail | ConstraintKind::MotorSpinner);
+        let moves_only_a = matches!(
+            def.kind,
+            ConstraintKind::SliderRail | ConstraintKind::MotorSpinner
+        );
         if !a_dynamic && (moves_only_a || !b_dynamic) {
             return Err(format!(
                 "constraint '{}': actor '{}' is static (mass 0), so the {:?} would never move it",
@@ -1141,7 +1147,10 @@ impl PhysicsWorld {
         if (player_pose.cell as usize) < world.len() {
             let unfolded = unfold(world, player_pose.cell, 2, 16, pass_sight);
             for body in &mut self.bodies {
-                if !body.can_be_pushed || body.inv_mass() == 0.0 || Some(body.id) == self.carried_body {
+                if !body.can_be_pushed
+                    || body.inv_mass() == 0.0
+                    || Some(body.id) == self.carried_body
+                {
                     continue;
                 }
                 let Some(u) = unfolded.iter().find(|u| u.cell == body.pose.cell) else {
@@ -1197,12 +1206,13 @@ impl PhysicsWorld {
                     // (NPCs, stalkers), so a pair with one of them is never skipped as "both asleep".
                     let a_kinematic = a.inv_mass() == 0.0;
                     let b_kinematic = b.inv_mass() == 0.0;
-                    if inv_sum <= 0.0
-                        || (a.sleeping && b.sleeping && !a_kinematic && !b_kinematic)
+                    if inv_sum <= 0.0 || (a.sleeping && b.sleeping && !a_kinematic && !b_kinematic)
                     {
                         continue;
                     }
-                    if (a.pose.cell as usize) >= world.len() || (b.pose.cell as usize) >= world.len() {
+                    if (a.pose.cell as usize) >= world.len()
+                        || (b.pose.cell as usize) >= world.len()
+                    {
                         continue;
                     }
 
@@ -1369,7 +1379,8 @@ impl PhysicsWorld {
                             let ty = nx;
                             let vt = rvx * tx + rvy * ty;
                             let mu = (a.friction * b.friction).sqrt().clamp(0.05, 0.85);
-                            let jt = (-vt * mu / inv_sum).clamp(-j_imp.abs() * mu, j_imp.abs() * mu);
+                            let jt =
+                                (-vt * mu / inv_sum).clamp(-j_imp.abs() * mu, j_imp.abs() * mu);
                             let tb = a_to_b.dir([tx, ty]);
                             a.vel[0] -= tx * jt * ima;
                             a.vel[1] -= ty * jt * ima;
@@ -1402,7 +1413,8 @@ impl PhysicsWorld {
         // 4. Solve portal-aware physics constraints (2 iterations for stiff ropes/springs/rails/motors)
         if !self.constraints.is_empty() {
             for _ in 0..2 {
-                let broken = solve_constraints(world, &mut self.bodies, &mut self.constraints, dt * 0.5);
+                let broken =
+                    solve_constraints(world, &mut self.bodies, &mut self.constraints, dt * 0.5);
                 for (cid, name) in broken {
                     events.push(PhysicsEvent::ConstraintBroken {
                         constraint_id: cid,
@@ -1411,7 +1423,10 @@ impl PhysicsWorld {
                 }
             }
             for body in &mut self.bodies {
-                if body.inv_mass() > 0.0 && !body.sleeping && (body.pose.cell as usize) < world.len() {
+                if body.inv_mass() > 0.0
+                    && !body.sleeping
+                    && (body.pose.cell as usize) < world.len()
+                {
                     resolve_body_portal_crossings(world, body, &mut events);
                 }
             }
@@ -1422,7 +1437,8 @@ impl PhysicsWorld {
             if body.inv_mass() == 0.0 || Some(body.id) == self.carried_body || body.in_water {
                 continue;
             }
-            let spd2 = body.vel[0] * body.vel[0] + body.vel[1] * body.vel[1] + body.vel[2] * body.vel[2];
+            let spd2 =
+                body.vel[0] * body.vel[0] + body.vel[1] * body.vel[1] + body.vel[2] * body.vel[2];
             if body.grounded && spd2 < 0.0025 && body.ang_vel_yaw.abs() < 0.05 {
                 body.sleep_timer += dt;
                 if body.sleep_timer > 0.65 {
@@ -1604,12 +1620,15 @@ impl PhysicsWorld {
         if (player_pose.cell as usize) < world.len() && !self.triggers.is_empty() {
             let unfolded = unfold(world, player_pose.cell, 2, 16, pass_sight);
             for trig in &mut self.triggers {
-                let inside = unfolded.iter().find(|u| u.cell == trig.cell).is_some_and(|u| {
-                    let tp = u.to_root.point(trig.pos);
-                    let dx = tp[0] - player_pose.x;
-                    let dy = tp[1] - player_pose.y;
-                    dx * dx + dy * dy <= trig.radius * trig.radius
-                });
+                let inside = unfolded
+                    .iter()
+                    .find(|u| u.cell == trig.cell)
+                    .is_some_and(|u| {
+                        let tp = u.to_root.point(trig.pos);
+                        let dx = tp[0] - player_pose.x;
+                        let dy = tp[1] - player_pose.y;
+                        dx * dx + dy * dy <= trig.radius * trig.radius
+                    });
                 if inside && !trig.player_inside {
                     trig.player_inside = true;
                     if !trig.once || trig.fired_count == 0 {

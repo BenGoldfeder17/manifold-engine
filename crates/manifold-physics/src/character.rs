@@ -330,7 +330,11 @@ pub fn step_character_physics_ex(
     dt: f32,
 ) -> CharacterStepResult {
     let dt = dt.clamp(0.0, 0.1);
-    let radius = if cmd.radius > 0.01 { cmd.radius } else { BODY_R };
+    let radius = if cmd.radius > 0.01 {
+        cmd.radius
+    } else {
+        BODY_R
+    };
     let height = if cmd.crouched { BODY_H_CROUCH } else { BODY_H };
 
     if (pose.cell as usize) >= world.len() {
@@ -353,7 +357,8 @@ pub fn step_character_physics_ex(
 
     let surface_mat = world.cell(pose.cell).floor_mat;
     let mat_phys = surface_physics(surface_mat);
-    let in_water = env.water_submersion > 0.15 || (mat_phys.is_liquid && phys.z <= world.cell(pose.cell).floor.at(pose.x, pose.y) + 0.35);
+    let in_water = env.water_submersion > 0.15
+        || (mat_phys.is_liquid && phys.z <= world.cell(pose.cell).floor.at(pose.x, pose.y) + 0.35);
     phys.in_water = in_water;
     phys.gravity_scale = env.gravity_scale;
     phys.surface_friction = mat_phys.friction;
@@ -371,7 +376,9 @@ pub fn step_character_physics_ex(
             phys.wall_normal = None;
         }
         // Refresh wall contact while airborne next to a solid wall
-        if let Some(wn) = detect_nearby_wall_normal(world, pose.cell, [pose.x, pose.y], phys.z, radius, height) {
+        if let Some(wn) =
+            detect_nearby_wall_normal(world, pose.cell, [pose.x, pose.y], phys.z, radius, height)
+        {
             phys.wall_normal = Some(wn);
             phys.wall_contact_timer = 0.16;
         }
@@ -422,7 +429,9 @@ pub fn step_character_physics_ex(
         phys.grounded = false;
         phys.jump_buffer_timer = 0.0;
         jumped = true;
-    } else if cmd.jump_pressed && !phys.grounded && phys.wall_contact_timer > 0.0
+    } else if cmd.jump_pressed
+        && !phys.grounded
+        && phys.wall_contact_timer > 0.0
         && let Some(wn) = phys.wall_normal
     {
         // Parkour wall-jump kick-off!
@@ -601,7 +610,8 @@ pub fn step_character_physics_ex(
             }
             phys.z = floor_z;
             if post_mat.is_bouncy && !cmd.crouched {
-                let bounce_v = (landed_impact_speed * post_mat.restitution).max(post_mat.bounce_boost);
+                let bounce_v =
+                    (landed_impact_speed * post_mat.restitution).max(post_mat.bounce_boost);
                 phys.vel[2] = bounce_v;
                 phys.grounded = false;
                 phys.double_jump_available = true;
