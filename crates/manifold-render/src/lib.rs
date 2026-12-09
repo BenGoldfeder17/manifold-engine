@@ -37,6 +37,19 @@ use manifold_upscale::{Upscaler, halton_jitter};
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
 
+/// Largest level (in cells) the G-buffer can shade correctly: `g_ids.x` keeps 16 bits of the cell id.
+pub const MAX_SHADED_CELLS: usize = 1 << 16;
+
+/// Warning text for a level that exceeds [`MAX_SHADED_CELLS`], or `None` when it fits.
+pub fn cell_count_warning(cells: usize) -> Option<String> {
+    (cells > MAX_SHADED_CELLS).then(|| {
+        format!(
+            "level has {cells} cells but the G-buffer stores 16-bit cell ids; cells {MAX_SHADED_CELLS}.. \
+             will shade with the materials and lights of cell (id % {MAX_SHADED_CELLS})"
+        )
+    })
+}
+
 /// Total G-buffer MRT bytes/sample (`Rgba32Float` 16B + `Rg32Uint` 8B + `Rgba16Float` 8B = 32B).
 pub const GBUFFER_BYTES_PER_SAMPLE: u32 = 32;
 
@@ -893,9 +906,17 @@ impl Renderer {
         }
     }
 
+    /// Upload a level's packed cells. An empty slice clears the level (every ray then misses);
+    /// a level above [`MAX_SHADED_CELLS`] is uploaded but triggers a warning, since the G-buffer
+    /// stores 16-bit cell ids and higher cells would shade with another cell's data.
     pub fn upload_cells(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, cells: &[GpuCell]) {
+        self.prev_camera = None;
         if cells.is_empty() {
+            self.cell_count = 0;
             return;
+        }
+        if let Some(msg) = cell_count_warning(cells.len()) {
+            eprintln!("manifold-render: warning: {msg}");
         }
         self.cell_count = cells.len() as u32;
         upload_dynamic_storage(
@@ -906,7 +927,6 @@ impl Renderer {
             &mut self.cells_cap,
             cells,
         );
-        self.prev_camera = None;
     }
 
     pub fn update_cells_subrange(&self, queue: &wgpu::Queue, first: usize, cells: &[GpuCell]) {
@@ -2183,6 +2203,13 @@ mod tests {
         i.cell = cell;
         i.meta[3] = tag;
         i
+    }
+
+    #[test]
+    fn cell_count_warning_only_above_16_bit_ids() {
+        assert!(cell_count_warning(0).is_none());
+        assert!(cell_count_warning(MAX_SHADED_CELLS).is_none());
+        assert!(cell_count_warning(MAX_SHADED_CELLS + 1).is_some());
     }
 
     #[test]
