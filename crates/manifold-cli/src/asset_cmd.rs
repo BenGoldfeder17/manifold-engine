@@ -250,7 +250,8 @@ fn cmd_asset_new(args: &[String]) -> Result<(), String> {
         "level" | "world" => {
             let mode = flag_str(rest, "--mode").unwrap_or("hybrid");
             let theme = flag_str(rest, "--theme").unwrap_or("scifi");
-            let (path, cells, reachable) = create_level_asset(&dir, &slug, mode, theme)?;
+            let (path, cells, reachable) =
+                create_level_asset(&dir, &slug, mode, theme, has_flag(rest, "--force"))?;
             println!(
                 "Created & validated playable level '{}' (mode={}, theme={}, cells={}, reachable={})",
                 slug, mode, theme, cells, reachable

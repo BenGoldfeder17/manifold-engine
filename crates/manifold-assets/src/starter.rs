@@ -368,10 +368,16 @@ pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, Stri
             .map_err(|e| format!("failed to create '{}': {e}", dir.display()))?;
     }
 
+    // Existing catalogs may hold assets registered by the Asset Forge: read them first (a catalog
+    // that does not parse is an error, before anything is written) so they can be merged back.
+    let prev_manifest = crate::catalog_io::read_manifest(assets_dir)?;
+    let prev_audio = crate::catalog_io::read_audio_center(assets_dir)?;
+    let prev_playlist = crate::catalog_io::read_playlist(assets_dir)?;
+
     let mut files_written = 0usize;
     let reg = AssetRegistry::builtin_starter();
 
-    // 1. Export all 40 standard binary glTF 2.0 `.glb` 3D models
+    // 1. Export all 200 standard binary glTF 2.0 `.glb` 3D models
     let mut mesh_entries = Vec::with_capacity(reg.meshes().len());
     for m in reg.meshes() {
         let rel = format!("meshes/{}.glb", m.id);
@@ -498,11 +504,8 @@ pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, Stri
         });
     }
 
-    let audio_catalog = manifold_audio::AudioCenterCatalog::default();
-    let audio_catalog_toml = toml::to_string_pretty(&audio_catalog)
-        .map_err(|e| format!("audio_center.toml serialize error: {e}"))?;
-    fs::write(assets_dir.join("audio/audio_center.toml"), audio_catalog_toml)
-        .map_err(|e| format!("failed writing audio/audio_center.toml: {e}"))?;
+    let audio_catalog = merge_audio_center(prev_audio);
+    crate::catalog_io::write_audio_center(assets_dir, &audio_catalog)?;
     files_written += 1;
 
     // 5. Export all 8 declarative Sky & Atmosphere Environment Presets (`assets/environments/*.toml`)
@@ -560,9 +563,7 @@ pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, Stri
     }
 
     // 6b. Write `levels/level_playlist.toml` for `LevelManager` campaign & Audio Center soundtrack pairing
-    let playlist_toml = default_level_playlist_toml();
-    fs::write(assets_dir.join("levels/level_playlist.toml"), playlist_toml)
-        .map_err(|e| format!("failed writing levels/level_playlist.toml: {e}"))?;
+    crate::catalog_io::write_playlist(assets_dir, &merge_playlist(prev_playlist))?;
     files_written += 1;
 
     // 6c. Write `config/controls.toml` (remappable keyboard/mouse/gamepad bindings) & `playtests/smoke_test.toml`
@@ -593,11 +594,11 @@ pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, Stri
 
     // 7. Write master `assets/assets.toml` manifest (indexing all Starter Content files)
     files_written += 1;
-    let manifest = AssetManifest {
+    let mut manifest = AssetManifest {
         engine_version: env!("CARGO_PKG_VERSION").into(),
         total_files: files_written,
-        audio_center_manifest: "audio/audio_center.toml".into(),
-        level_playlist_manifest: "levels/level_playlist.toml".into(),
+        audio_center_manifest: crate::catalog_io::AUDIO_CENTER_REL.into(),
+        level_playlist_manifest: crate::catalog_io::PLAYLIST_REL.into(),
         meshes: mesh_entries,
         materials: mat_entries,
         atlases: atlas_paths,
@@ -607,10 +608,10 @@ pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, Stri
         npcs: npc_entries,
         levels: level_entries,
     };
-    let manifest_toml = toml::to_string_pretty(&manifest)
-        .map_err(|e| format!("manifest TOML serialize error: {e}"))?;
-    fs::write(assets_dir.join("assets.toml"), manifest_toml)
-        .map_err(|e| format!("failed writing assets.toml: {e}"))?;
+    if let Some(prev) = prev_manifest {
+        merge_forged_manifest_entries(&mut manifest, prev);
+    }
+    crate::catalog_io::write_manifest(assets_dir, manifest)?;
 
     Ok(BakedAssetSummary {
         files_written,
@@ -623,6 +624,60 @@ pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, Stri
         npc_templates: npc_templates.len(),
         blueprints: blueprints.len(),
     })
+}
+
+/// Append to `out` the entries of `prev` whose key is not already present (Forge-made assets).
+fn keep_extra<T: Clone, K: PartialEq>(out: &mut Vec<T>, prev: Vec<T>, key: impl Fn(&T) -> K) {
+    for e in prev {
+        if !out.iter().any(|o| key(o) == key(&e)) {
+            out.push(e);
+        }
+    }
+}
+
+/// Keep every entry of a previous `assets.toml` that the bake does not itself write
+/// (meshes, materials, audio, music, skies, NPCs and levels made with the Asset Forge).
+fn merge_forged_manifest_entries(m: &mut AssetManifest, prev: AssetManifest) {
+    keep_extra(&mut m.meshes, prev.meshes, |e| e.id.clone());
+    keep_extra(&mut m.materials, prev.materials, |e| e.slug.clone());
+    keep_extra(&mut m.atlases, prev.atlases, |e| e.clone());
+    keep_extra(&mut m.audio, prev.audio, |e| e.id.clone());
+    keep_extra(&mut m.music, prev.music, |e| e.id.clone());
+    keep_extra(&mut m.environments, prev.environments, |e| e.id.clone());
+    keep_extra(&mut m.npcs, prev.npcs, |e| e.id.clone());
+    keep_extra(&mut m.levels, prev.levels, |e| e.id.clone());
+}
+
+/// Built-in Audio Center catalog plus every clip a previous catalog registered beyond it; the
+/// previous bus volumes are kept.
+fn merge_audio_center(
+    prev: Option<manifold_audio::AudioCenterCatalog>,
+) -> manifold_audio::AudioCenterCatalog {
+    let mut cat = manifold_audio::AudioCenterCatalog::default();
+    if let Some(p) = prev {
+        cat.master_volume = p.master_volume;
+        cat.music_volume = p.music_volume;
+        cat.ambience_volume = p.ambience_volume;
+        cat.sfx_volume = p.sfx_volume;
+        cat.ui_volume = p.ui_volume;
+        keep_extra(&mut cat.entries, p.entries, |e| e.id.clone());
+    }
+    cat
+}
+
+/// Built-in campaign plus every level a previous playlist added; the previous campaign title,
+/// start level (when it still exists) and auto-advance setting are kept.
+fn merge_playlist(prev: Option<crate::catalog_io::PlaylistFile>) -> crate::catalog_io::PlaylistFile {
+    let mut p = crate::catalog_io::PlaylistFile::builtin();
+    if let Some(old) = prev {
+        p.campaign_title = old.campaign_title;
+        p.auto_advance_on_exit = old.auto_advance_on_exit;
+        keep_extra(&mut p.levels, old.levels, |e| e.id.clone());
+        if p.levels.iter().any(|l| l.id == old.start_level) {
+            p.start_level = old.start_level;
+        }
+    }
+    p
 }
 
 fn default_controls_toml() -> &'static str {
@@ -744,7 +799,7 @@ player_alive = true
 "#
 }
 
-fn default_level_playlist_toml() -> &'static str {
+pub(crate) fn default_level_playlist_toml() -> &'static str {
     r#"campaign_title = "Manifold Multi-Genre Showcase Campaign"
 start_level = "euclidean_facility"
 auto_advance_on_exit = true

@@ -29,6 +29,7 @@ use crate::gltf_mesh::{
     AnimChannel, AnimationClip, ChannelValues, CoordSpace, MeshAsset, MeshNode, PartBuilder,
     load_gltf_from_path,
 };
+use crate::catalog_io;
 use crate::materials::{MaterialAssetDef, builtin_material_defs};
 use crate::math::{QUAT_IDENTITY, normalize3, quat_from_axis_angle};
 use crate::starter::{
@@ -78,7 +79,168 @@ pub fn sanitize_slug(raw: &str) -> Result<String, String> {
     if out.is_empty() {
         return Err(format!("invalid asset slug '{raw}': must contain letters or digits"));
     }
+    if is_windows_reserved_name(&out) {
+        return Err(format!(
+            "invalid asset slug '{raw}': '{out}' is a reserved device name on Windows (CON, PRN, AUX, NUL, COM0-9, LPT0-9) and cannot be used as a file name"
+        ));
+    }
     Ok(out)
+}
+
+/// `true` for the Windows device names that cannot be used as a file stem (`con.glb` opens the console).
+pub fn is_windows_reserved_name(stem: &str) -> bool {
+    let s = stem.to_ascii_lowercase();
+    if matches!(s.as_str(), "con" | "prn" | "aux" | "nul") {
+        return true;
+    }
+    (s.len() == 4)
+        && (s.starts_with("com") || s.starts_with("lpt"))
+        && s.as_bytes()[3].is_ascii_digit()
+}
+
+// ============================================================================
+// NAME VALIDATION (templates, patterns, presets, moods, ...) & BUILT-IN COLLISIONS
+// ============================================================================
+
+/// Accepted `--template` names for [`mesh_recipe_from_template`] (aliases included).
+pub const MESH_TEMPLATES: &[&str] = &[
+    "prop", "device", "npc", "character", "humanoid", "vehicle", "craft", "ship", "weapon",
+    "blade", "gear", "tree", "plant", "flora", "crystal", "gem", "artifact", "pillar", "column",
+    "arch", "creature", "pet", "beast",
+];
+/// Accepted material `pattern` names (aliases included).
+pub const MATERIAL_PATTERNS: &[&str] = &[
+    "hex", "brick", "marble", "wood", "planks", "metal", "neon", "circuit", "checker", "tiles",
+    "weave", "water", "organic", "stone",
+];
+/// Accepted SFX `--preset` names (aliases included).
+pub const SFX_PRESETS: &[&str] = &[
+    "laser", "plasma", "zap", "explosion", "boom", "blast", "jump", "boing", "bounce", "chime",
+    "ui", "pickup", "footstep", "step", "portal", "warp", "magic", "impact", "hit", "smash",
+    "whoosh", "wind", "swipe", "voice", "npc", "talk", "ambient", "drone", "loop", "custom",
+];
+/// Accepted SFX recipe `waveform` names.
+pub const SFX_WAVEFORMS: &[&str] = &["sine", "square", "saw", "triangle", "noise", "bell"];
+/// Accepted SFX recipe `bus` names.
+pub const SFX_BUSES: &[&str] = &["sfx", "ui", "ambience", "music"];
+/// Accepted music `--mood` names (aliases included).
+pub const MUSIC_MOODS: &[&str] = &[
+    "synthwave", "retrowave", "ambient", "space", "zen", "sakura", "garden", "dungeon", "dark",
+    "fantasy", "boss", "action", "combat", "classical", "museum", "cyber", "neon", "ocean",
+    "desert",
+];
+/// Accepted music recipe `scale` names.
+pub const MUSIC_SCALES: &[&str] = &["minor", "major", "pentatonic", "phrygian", "dorian", "hijaz"];
+/// Accepted sky `--mood` names (aliases included).
+pub const SKY_MOODS: &[&str] = &[
+    "sunset", "golden", "cyberpunk", "neon", "arctic", "polar", "zen", "sakura", "volcanic",
+    "lava", "space", "nebula", "noir", "retro", "tropical", "noon",
+];
+/// Accepted level `--mode` names (aliases included).
+pub const LEVEL_MODES: &[&str] = &["euclidean", "hybrid", "non_euclidean", "noneuclidean", "mobius"];
+/// Accepted level `--theme` names (aliases included).
+pub const LEVEL_THEMES: &[&str] = &[
+    "scifi", "reactor", "zen", "garden", "dungeon", "fantasy", "physics", "lab", "marble",
+    "museum", "arctic", "ice", "backrooms", "liminal",
+];
+/// Accepted NPC `--role` names (aliases included).
+pub const NPC_ROLES: &[&str] = &[
+    "quest_giver", "questgiver", "merchant", "vendor", "guard", "knight", "companion", "ally",
+    "scholar", "scientist", "villager", "patrol", "hostile", "enemy",
+];
+/// Accepted NPC `--behavior` names (aliases included).
+pub const NPC_BEHAVIORS: &[&str] = &[
+    "idle", "follow", "follow_player", "patrol", "wander", "guard", "guard_post", "flee", "chase",
+    "chase_hostile",
+];
+
+/// Normalise `value` (trimmed, lowercase) and require it to be one of `valid`; the error lists
+/// every accepted name.
+pub fn choose(kind: &str, value: &str, valid: &[&str]) -> Result<String, String> {
+    let v = value.trim().to_ascii_lowercase();
+    if valid.contains(&v.as_str()) {
+        Ok(v)
+    } else {
+        Err(format!("unknown {kind} '{value}' (valid: {})", valid.join(", ")))
+    }
+}
+
+/// Kinds of built-in Starter Content that a forged asset can collide with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuiltinKind {
+    Mesh,
+    Material,
+    Audio,
+    Environment,
+    NpcTemplate,
+    Level,
+}
+
+impl BuiltinKind {
+    fn label(self) -> &'static str {
+        match self {
+            BuiltinKind::Mesh => "3D mesh",
+            BuiltinKind::Material => "PBR material",
+            BuiltinKind::Audio => "audio clip",
+            BuiltinKind::Environment => "sky/environment preset",
+            BuiltinKind::NpcTemplate => "NPC template",
+            BuiltinKind::Level => "level",
+        }
+    }
+}
+
+/// Ids of the built-in Starter Content of `kind` (sorted, computed once).
+pub fn builtin_ids(kind: BuiltinKind) -> &'static [String] {
+    use std::sync::OnceLock;
+    static MESH: OnceLock<Vec<String>> = OnceLock::new();
+    static MAT: OnceLock<Vec<String>> = OnceLock::new();
+    static AUDIO: OnceLock<Vec<String>> = OnceLock::new();
+    static ENV: OnceLock<Vec<String>> = OnceLock::new();
+    static NPC: OnceLock<Vec<String>> = OnceLock::new();
+    static LEVEL: OnceLock<Vec<String>> = OnceLock::new();
+    let sorted = |mut v: Vec<String>| {
+        v.sort();
+        v
+    };
+    match kind {
+        BuiltinKind::Mesh => MESH.get_or_init(|| {
+            sorted(crate::mesh_catalog::builtin_mesh_catalog().into_iter().map(|m| m.id).collect())
+        }),
+        BuiltinKind::Material => MAT.get_or_init(|| {
+            sorted(manifold_core::consts::mat::ALL_NAMES.iter().map(|(s, _)| s.to_string()).collect())
+        }),
+        BuiltinKind::Audio => AUDIO.get_or_init(|| {
+            sorted(AudioCenterCatalog::default().entries.into_iter().map(|e| e.id).collect())
+        }),
+        BuiltinKind::Environment => ENV.get_or_init(|| {
+            sorted(crate::starter::builtin_environment_presets().into_iter().map(|e| e.id).collect())
+        }),
+        BuiltinKind::NpcTemplate => NPC.get_or_init(|| {
+            let mut v: Vec<String> =
+                crate::starter_ext::builtin_npc_templates().into_iter().map(|n| n.id).collect();
+            v.extend(crate::starter_mega::mega_npc_templates().into_iter().map(|n| n.id));
+            sorted(v)
+        }),
+        BuiltinKind::Level => LEVEL.get_or_init(|| {
+            sorted(catalog_io::PlaylistFile::builtin().levels.into_iter().map(|l| l.id).collect())
+        }),
+    }
+}
+
+/// `true` when `id` names a built-in asset of `kind`.
+pub fn is_builtin_id(kind: BuiltinKind, id: &str) -> bool {
+    builtin_ids(kind).binary_search_by(|s| s.as_str().cmp(id)).is_ok()
+}
+
+/// Refuse to create an asset whose id replaces a built-in one, unless `force` is set.
+pub fn check_builtin_collision(kind: BuiltinKind, id: &str, force: bool) -> Result<(), String> {
+    if !force && is_builtin_id(kind, id) {
+        return Err(format!(
+            "'{id}' is a built-in {}; creating it would replace the Starter Content asset. Pick another name, or pass --force to replace it on purpose",
+            kind.label()
+        ));
+    }
+    Ok(())
 }
 
 /// Parse a flexible color string (`"#RRGGBB"`, `"#RRGGBBAA"`, `"r,g,b"`, or friendly CSS/material
@@ -2676,22 +2838,31 @@ pub fn create_sky_asset(
 
 /// Create a complete, validated playable level blueprint (`assets/levels/<slug>.toml`) and
 /// register it in both `assets/levels/level_playlist.toml` and `assets/assets.toml`!
+///
+/// `mode` must be one of [`LEVEL_MODES`] and `theme` one of [`LEVEL_THEMES`]; anything else is an
+/// error. A slug that names a built-in level is refused unless `force` is set.
 pub fn create_level_asset(
     assets_dir: &Path,
     slug: &str,
     mode_str: &str,
     theme: &str,
+    force: bool,
 ) -> Result<(PathBuf, usize, usize), String> {
     let id = sanitize_slug(slug)?;
+    check_builtin_collision(BuiltinKind::Level, &id, force)?;
+    let mode_name = choose("level mode", mode_str, LEVEL_MODES)?;
+    let theme = choose("level theme", theme, LEVEL_THEMES)?;
+    let theme = theme.as_str();
+    ensure_catalogs_readable(assets_dir)?;
     let title = title_case(&id);
-    let mode = match mode_str.to_ascii_lowercase().as_str() {
+    let mode = match mode_name.as_str() {
         "non_euclidean" | "noneuclidean" | "mobius" => GeometryMode::NonEuclidean,
         "hybrid" => GeometryMode::Hybrid,
         _ => GeometryMode::Euclidean,
     };
 
     let (floor_a, wall_a, floor_b, wall_b, prop_a, prop_b, post, music_track, amb_track) =
-        match theme.to_ascii_lowercase().as_str() {
+        match theme {
             "zen" | "garden" => (
                 "moss_velvet", "limestone_ashlar", "tatami_mat", "cherry_wood",
                 "marble_fountain_grand", "pagoda_lantern", PostProfile::CleanModern,
@@ -2723,13 +2894,15 @@ pub fn create_level_asset(
                 "track_liminal_tape_drone", "ambient_fluorescent_hum",
             ),
             _ => (
+                // "scifi" | "reactor"
                 "concrete", "scifi_hull", "diamond_plate", "neon_trim",
                 "holo_terminal", "survey_drone", PostProfile::HighContrastSciFi,
                 "track_helios_cyber_pulse", "ambient_reactor_drone",
             ),
         };
+    let physics_theme = matches!(theme, "physics" | "lab");
 
-    let open_sky = !matches!(theme.to_ascii_lowercase().as_str(), "backrooms" | "liminal");
+    let open_sky = !matches!(theme, "backrooms" | "liminal");
     let mut connections = vec![ConnectionBlueprint {
         from_room: "main_hall".into(),
         from_side: CardinalSide::East,
@@ -2915,7 +3088,7 @@ pub fn create_level_asset(
         }],
         triggers: vec![],
         doors: vec![],
-        force_fields: if theme.eq_ignore_ascii_case("physics") {
+        force_fields: if physics_theme {
             vec![BlueprintForceFieldDef {
                 id: "starter_jump_pad".into(),
                 kind: ForceFieldKind::JumpPad,
@@ -2957,16 +3130,29 @@ pub fn create_level_asset(
     let path = levels_dir.join(format!("{id}.toml"));
     fs::write(&path, bp.to_toml_string()?).map_err(|e| e.to_string())?;
 
+    let description = format!("Custom {theme} world '{title}'");
     upsert_level_in_manifest(
         assets_dir,
         LevelManifestEntry {
             id: id.clone(),
             path: format!("levels/{id}.toml"),
             geometry_mode: mode,
-            description: format!("Custom {theme} world '{title}'"),
+            description: description.clone(),
         },
     )?;
-    append_level_to_playlist(assets_dir, &id, &title, music_track, amb_track)?;
+    upsert_level_in_playlist(
+        assets_dir,
+        catalog_io::PlaylistLevelEntry {
+            id: id.clone(),
+            title: title.clone(),
+            path: format!("levels/{id}.toml"),
+            geometry_mode: mode,
+            music_track: Some(music_track.into()),
+            ambience_track: Some(amb_track.into()),
+            next_level: None,
+            description,
+        },
+    )?;
 
     Ok((path, rep.stats.cells, rep.stats.reachable))
 }
@@ -3317,38 +3503,29 @@ Plus 1-command external file import:
 // MANIFEST / AUDIO CENTER / PLAYLIST AUTO-SYNC HELPERS
 // ============================================================================
 
-fn load_or_default_manifest(assets_dir: &Path) -> AssetManifest {
-    let p = assets_dir.join("assets.toml");
-    if let Ok(raw) = fs::read_to_string(&p)
-        && let Ok(m) = toml::from_str::<AssetManifest>(&raw)
-    {
-        return m;
-    }
-    AssetManifest {
+fn load_or_default_manifest(assets_dir: &Path) -> Result<AssetManifest, String> {
+    Ok(catalog_io::read_manifest(assets_dir)?.unwrap_or_else(|| AssetManifest {
         engine_version: env!("CARGO_PKG_VERSION").into(),
-        audio_center_manifest: "audio/audio_center.toml".into(),
-        level_playlist_manifest: "levels/level_playlist.toml".into(),
+        audio_center_manifest: catalog_io::AUDIO_CENTER_REL.into(),
+        level_playlist_manifest: catalog_io::PLAYLIST_REL.into(),
         ..Default::default()
-    }
+    }))
 }
 
-fn save_manifest(assets_dir: &Path, mut m: AssetManifest) -> Result<(), String> {
-    m.total_files = m.meshes.len()
-        + m.materials.len() * 4
-        + m.atlases.len()
-        + m.audio.len()
-        + m.music.len()
-        + m.environments.len()
-        + m.npcs.len()
-        + m.levels.len()
-        + 6;
-    let p = assets_dir.join("assets.toml");
-    fs::write(&p, toml::to_string_pretty(&m).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())
+fn save_manifest(assets_dir: &Path, m: AssetManifest) -> Result<(), String> {
+    catalog_io::write_manifest(assets_dir, m)
+}
+
+/// Fail before writing anything when one of the shared catalogs exists but does not parse.
+fn ensure_catalogs_readable(assets_dir: &Path) -> Result<(), String> {
+    catalog_io::read_manifest(assets_dir)?;
+    catalog_io::read_audio_center(assets_dir)?;
+    catalog_io::read_playlist(assets_dir)?;
+    Ok(())
 }
 
 fn upsert_mesh_in_manifest(assets_dir: &Path, asset: &MeshAsset) -> Result<(), String> {
-    let mut m = load_or_default_manifest(assets_dir);
+    let mut m = load_or_default_manifest(assets_dir)?;
     let entry = MeshManifestEntry {
         id: asset.id.clone(),
         category: asset.category.clone(),
@@ -3366,7 +3543,7 @@ fn upsert_mesh_in_manifest(assets_dir: &Path, asset: &MeshAsset) -> Result<(), S
 }
 
 fn upsert_material_in_manifest(assets_dir: &Path, def: &MaterialAssetDef) -> Result<(), String> {
-    let mut m = load_or_default_manifest(assets_dir);
+    let mut m = load_or_default_manifest(assets_dir)?;
     let entry = MaterialManifestEntry {
         id: def.id,
         slug: def.slug.clone(),
@@ -3385,7 +3562,7 @@ fn upsert_material_in_manifest(assets_dir: &Path, def: &MaterialAssetDef) -> Res
 }
 
 fn upsert_npc_in_manifest(assets_dir: &Path, entry: NpcTemplateManifestEntry) -> Result<(), String> {
-    let mut m = load_or_default_manifest(assets_dir);
+    let mut m = load_or_default_manifest(assets_dir)?;
     if let Some(slot) = m.npcs.iter_mut().find(|e| e.id == entry.id) {
         *slot = entry;
     } else {
@@ -3395,7 +3572,7 @@ fn upsert_npc_in_manifest(assets_dir: &Path, entry: NpcTemplateManifestEntry) ->
 }
 
 fn upsert_env_in_manifest(assets_dir: &Path, entry: EnvironmentManifestEntry) -> Result<(), String> {
-    let mut m = load_or_default_manifest(assets_dir);
+    let mut m = load_or_default_manifest(assets_dir)?;
     if let Some(slot) = m.environments.iter_mut().find(|e| e.id == entry.id) {
         *slot = entry;
     } else {
@@ -3405,7 +3582,7 @@ fn upsert_env_in_manifest(assets_dir: &Path, entry: EnvironmentManifestEntry) ->
 }
 
 fn upsert_level_in_manifest(assets_dir: &Path, entry: LevelManifestEntry) -> Result<(), String> {
-    let mut m = load_or_default_manifest(assets_dir);
+    let mut m = load_or_default_manifest(assets_dir)?;
     if let Some(slot) = m.levels.iter_mut().find(|e| e.id == entry.id) {
         *slot = entry;
     } else {
@@ -3426,16 +3603,8 @@ fn upsert_audio_entry(
     duration_secs: f32,
     description: &str,
 ) -> Result<(), String> {
-    let audio_dir = assets_dir.join("audio");
-    fs::create_dir_all(&audio_dir).map_err(|e| e.to_string())?;
-    let cat_path = audio_dir.join("audio_center.toml");
-    let mut catalog = if let Ok(raw) = fs::read_to_string(&cat_path)
-        && let Ok(c) = toml::from_str::<AudioCenterCatalog>(&raw)
-    {
-        c
-    } else {
-        AudioCenterCatalog::default()
-    };
+    let mut catalog = catalog_io::read_audio_center(assets_dir)?.unwrap_or_default();
+    let mut m = load_or_default_manifest(assets_dir)?;
 
     let next_id = catalog
         .entries
@@ -3470,13 +3639,8 @@ fn upsert_audio_entry(
     } else {
         catalog.entries.push(entry);
     }
-    fs::write(
-        &cat_path,
-        toml::to_string_pretty(&catalog).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
+    catalog_io::write_audio_center(assets_dir, &catalog)?;
 
-    let mut m = load_or_default_manifest(assets_dir);
     let me = AudioManifestEntry {
         id: id.into(),
         category: category.into(),
@@ -3497,24 +3661,15 @@ fn upsert_audio_entry(
     save_manifest(assets_dir, m)
 }
 
-fn append_level_to_playlist(
+/// Insert or replace (by id) a level in `levels/level_playlist.toml`. A missing playlist is
+/// seeded with the built-in campaign (what the Level Manager uses when the file is absent); an
+/// existing playlist that does not parse is an error and is left untouched.
+fn upsert_level_in_playlist(
     assets_dir: &Path,
-    id: &str,
-    title: &str,
-    music_track: &str,
-    ambience_track: &str,
+    entry: catalog_io::PlaylistLevelEntry,
 ) -> Result<(), String> {
-    let playlist_path = assets_dir.join("levels/level_playlist.toml");
-    let mut existing = fs::read_to_string(&playlist_path).unwrap_or_default();
-    let needle = format!("id = \"{id}\"");
-    if existing.contains(&needle) {
-        return Ok(());
-    }
-    if existing.trim().is_empty() {
-        existing.push_str(&format!("campaign_name = \"Manifold Engine Custom Campaign\"\nstart_level = \"{id}\"\n"));
-    }
-    existing.push_str(&format!(
-        "\n[[levels]]\nid = \"{id}\"\ntitle = \"{title}\"\nblueprint_path = \"assets/levels/{id}.toml\"\nmusic_track = \"{music_track}\"\nambience_track = \"{ambience_track}\"\n"
-    ));
-    fs::write(&playlist_path, existing).map_err(|e| e.to_string())
+    let mut playlist =
+        catalog_io::read_playlist(assets_dir)?.unwrap_or_else(catalog_io::PlaylistFile::builtin);
+    playlist.upsert(entry);
+    catalog_io::write_playlist(assets_dir, &playlist)
 }

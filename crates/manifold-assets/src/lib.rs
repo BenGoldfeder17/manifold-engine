@@ -15,6 +15,7 @@
 #![forbid(unsafe_code)]
 
 pub mod atlas;
+pub mod catalog_io;
 pub mod bvh;
 pub mod forge;
 pub mod gltf_mesh;
@@ -179,6 +180,28 @@ fn main() {
     }
 
     #[test]
+    fn rebake_keeps_forged_registrations() {
+        let tmp = std::env::temp_dir().join("manifold_rebake_merge_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        bake_starter_content(&tmp).expect("first bake");
+        let sfx = sfx_recipe_from_preset("rebake_ping", "laser", None, None).unwrap();
+        build_sfx_recipe(&tmp, &sfx).unwrap();
+        create_level_asset(&tmp, "rebake_arena", "hybrid", "physics", false).unwrap();
+
+        bake_starter_content(&tmp).expect("second bake");
+        let audio = catalog_io::read_audio_center(&tmp).unwrap().unwrap();
+        assert!(audio.entries.iter().any(|e| e.id == "rebake_ping"));
+        let playlist = catalog_io::read_playlist(&tmp).unwrap().unwrap();
+        assert!(playlist.levels.iter().any(|l| l.id == "rebake_arena"));
+        assert_eq!(playlist.levels.len(), 11);
+        let manifest = catalog_io::read_manifest(&tmp).unwrap().unwrap();
+        assert!(manifest.audio.iter().any(|e| e.id == "rebake_ping"));
+        assert!(manifest.levels.iter().any(|e| e.id == "rebake_arena"));
+        assert_eq!(manifest.total_files, catalog_io::manifest_total_files(&manifest));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn asset_forge_creates_builds_and_imports_every_asset_kind() {
         let tmp = std::env::temp_dir().join("manifold_forge_unit_test");
         let _ = std::fs::remove_dir_all(&tmp);
@@ -265,7 +288,7 @@ fn main() {
         assert!(sky_path.is_file());
 
         let (lvl_path, cells, reachable) =
-            create_level_asset(&tmp, "forge_test_arena", "hybrid", "physics")
+            create_level_asset(&tmp, "forge_test_arena", "hybrid", "physics", false)
                 .expect("create level");
         assert!(lvl_path.is_file() && cells >= 50 && reachable >= 50);
 
