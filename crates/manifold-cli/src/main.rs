@@ -15,7 +15,7 @@ use manifold_audio::AudioCenter;
 use manifold_core::blueprint::LevelBlueprint;
 use manifold_core::validate::validate;
 use manifold_core::view::PostProfile;
-use manifold_core::world::{Pose, World};
+use manifold_core::world::World;
 use manifold_gameplay::{GameEvent, GameSession, LevelManager, PlayerInput};
 use manifold_procgen::{ComposeConfig, LevelArchetype, compose_level};
 use manifold_render::{
@@ -34,6 +34,24 @@ fn main() {
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
         print_usage();
         return;
+    }
+
+    // `manifold <subcommand> --help` prints that subcommand's usage instead of running it.
+    if args[1..].iter().any(|a| a == "--help" || a == "-h") {
+        if matches!(args[0].as_str(), "asset" | "make") {
+            let _ = asset_cmd::cmd_asset(&["--help".to_string()]);
+            return;
+        }
+        match subcommand_usage(&args[0]) {
+            Some(text) => {
+                println!("{text}");
+                return;
+            }
+            None => {
+                eprintln!("ERROR: unknown subcommand '{}'. Run `manifold --help`.", args[0]);
+                std::process::exit(1);
+            }
+        }
     }
 
     let result = match args[0].as_str() {
@@ -79,9 +97,53 @@ SUBCOMMANDS:
   agree       Verify pixel-by-pixel CPU vs GPU primary ray-tracer parity
   bench       Benchmark shader compilation and GPU ray-tracing + upscaling throughput
   new         Scaffold a new standalone game project wired to LevelManager, AudioCenter & Manifold Engine
+
+Run `manifold <SUBCOMMAND> --help` for a subcommand's options.
 ",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+const WORLD_FLAGS: &str = "\
+WORLD SOURCE (default: a procedural Euclidean facility):
+  --blueprint <file.toml|.ron|.json>   Level blueprint to load
+  --archetype <euclidean|backrooms|hybrid>  Procedural archetype (alias --template)
+  --seed <u64>  --tier <u32>           Procedural seed and depth tier
+  --post <clean|cinematic|camcorder|scifi>  Override the post-process profile";
+
+/// Usage text for `manifold <subcommand> --help`.
+fn subcommand_usage(cmd: &str) -> Option<String> {
+    let text = match cmd {
+        "info" => "manifold info\n  List GPU adapters, backends and upscaler support.".to_string(),
+        "bake-assets" => "manifold bake-assets [--dir assets]\n  Write the Starter Content pack into --dir (default ./assets).".to_string(),
+        "audio" => "manifold audio list [--dir assets]\n  List the Audio Center catalog and report clips that failed to load.\nmanifold audio preview <slug> [--out out/audio_preview.wav] [--secs 2.5] [--dir assets]\n  Render one asset alone (no ambience hum) to a 16-bit stereo WAV (0.1-30 s).".to_string(),
+        "levels" => "manifold levels list [--dir assets]\nmanifold levels validate [--dir assets]\n  List or validate every level in level_playlist.toml (exit 1 if any fails).".to_string(),
+        "validate" => format!("manifold validate [WORLD SOURCE]\n  Print the validation report as JSON; exit 1 if the world has errors.\n{WORLD_FLAGS}"),
+        "shot" => format!("manifold shot [WORLD SOURCE] [OPTIONS]\n  Render a screenshot PNG.\nOPTIONS:\n  --out <file.png>  (default out/shot.png)   --size WxH (default 1280x720)\n  --quality off|low|high|ultra   --upscale auto|dlss|tsr|metalfx|bilinear\n  --preset native|quality|balanced|performance|ultra   --debug <view>\n  --backend auto|vulkan|dx12|metal   --frames <1-64> (default 4)\n  --showcase <index|name>   --no-hud   --cpu (CPU ray-cast preview, no GPU)\n  --ui-screen hud|dialogue|pause|codex|codex-npcs|levels|settings|controls\n  --talk-npc <npc_id>   (error if the NPC does not exist)\n{WORLD_FLAGS}"),
+        "playtest" => "manifold playtest --script <file.toml> [--out-dir out/playtest] [--size WxH] [--backend ...]\n  Run a scripted playtest; prints a JSON report and exits 1 if an assertion fails.\n  Unknown keys in the script are errors. See the schema in `manifold playtest --schema`.".to_string(),
+        "map" => format!("manifold map [WORLD SOURCE] [--out out/map.png] [--size <px>] [--depth <n>]\n  Render the unfolded topology map.\n{WORLD_FLAGS}"),
+        "agree" => format!("manifold agree [WORLD SOURCE] [--backend auto|vulkan|dx12|metal]\n  CPU vs GPU primary-ray parity; exit 1 below 99.5%.\n{WORLD_FLAGS}"),
+        "bench" => format!("manifold bench [WORLD SOURCE] [--size WxH] [--frames N] [--backend auto|vulkan|dx12|metal]\n  Time shader compilation and frames.\n{WORLD_FLAGS}"),
+        "new" => "manifold new <slug> [--mode euclidean|non_euclidean] [--dir <folder>] [--force]\n  Scaffold a game crate. Default folder: games/<slug> inside this workspace (a workspace\n  member, run with `cargo run -p <slug>`). With --dir outside games/, the crate gets its own\n  [workspace] and depends on this engine by absolute path. Refuses a non-empty folder\n  unless --force.".to_string(),
+        _ => return None,
+    };
+    Some(text)
+}
+
+/// Parse a `--backend` value; unknown values are an error rather than a silent fallback.
+fn parse_backend(v: &str) -> Result<BackendPreference, String> {
+    match v.to_ascii_lowercase().as_str() {
+        "auto" => Ok(BackendPreference::Auto),
+        "vulkan" | "vk" => Ok(BackendPreference::Vulkan),
+        "dx12" | "d3d12" => Ok(BackendPreference::Dx12),
+        "metal" | "mtl" => Ok(BackendPreference::Metal),
+        other => Err(format!("unknown --backend '{other}' (expected auto|vulkan|dx12|metal)")),
+    }
+}
+
+/// Value of `--name <value>` in `args`, if present.
+fn flag_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    args.windows(2).find(|w| w[0] == name).map(|w| w[1].as_str())
 }
 
 fn cmd_info() -> Result<(), String> {
@@ -193,6 +255,9 @@ fn cmd_audio(args: &[String]) -> Result<(), String> {
                 "=== Manifold Audio Center ({} registered assets, {} loaded PCM clips) ===",
                 status.registered_assets, status.loaded_pcm_clips
             );
+            for err in center.load_errors() {
+                println!("  [LOAD ERROR] {err}");
+            }
             for e in center.entries() {
                 println!(
                     "  [{:3}] {:<32} | bus={:<8} | cat={:<11} | {:4.2}s | loop={:<5} | {}",
@@ -216,26 +281,12 @@ fn cmd_audio(args: &[String]) -> Result<(), String> {
                 .entry(slug)
                 .cloned()
                 .ok_or_else(|| format!("unknown audio asset '{slug}' in Audio Center"))?;
-            match entry.bus {
-                manifold_audio::AudioBus::Music => {
-                    center.play_music(slug, 0.0);
-                }
-                manifold_audio::AudioBus::Ambience => {
-                    center.set_ambience(slug, 0.0);
-                }
-                manifold_audio::AudioBus::Ui => {
-                    center.play_ui(slug, 1.0);
-                }
-                _ => {
-                    center.play_sfx(slug, 0.0, 0.5, 1.0);
-                }
-            }
+            let wav = center.render_preview_wav(slug, secs)?;
             if let Some(parent) = out_path.parent()
                 && !parent.as_os_str().is_empty()
             {
                 fs::create_dir_all(parent).map_err(|e| format!("create dir error: {e}"))?;
             }
-            let wav = center.render_offline_wav(secs);
             fs::write(&out_path, wav).map_err(|e| format!("write error: {e}"))?;
             println!(
                 "Rendered Audio Center stereo preview for '{}' ({:.2}s, bus={}) -> {}",
@@ -500,12 +551,7 @@ fn cmd_shot(args: &[String]) -> Result<(), String> {
                 i += 1;
             }
             "--backend" if i + 1 < args.len() => {
-                backend = match args[i + 1].to_ascii_lowercase().as_str() {
-                    "vulkan" | "vk" => BackendPreference::Vulkan,
-                    "dx12" | "d3d12" => BackendPreference::Dx12,
-                    "metal" | "mtl" => BackendPreference::Metal,
-                    _ => BackendPreference::Auto,
-                };
+                backend = parse_backend(&args[i + 1])?;
                 i += 1;
             }
             "--showcase" if i + 1 < args.len() => {
@@ -608,7 +654,7 @@ fn cmd_shot(args: &[String]) -> Result<(), String> {
 
     let mut ui = UiController::new();
     if let Some(npc_id) = &talk_npc_arg {
-        let _ = session.open_npc_dialogue(npc_id, None);
+        open_shot_dialogue(&mut session, npc_id)?;
     }
     if let Some(scr) = &ui_screen_arg {
         match scr.to_ascii_lowercase().as_str() {
@@ -617,10 +663,14 @@ fn cmd_shot(args: &[String]) -> Result<(), String> {
             }
             "dialogue" => {
                 ui.screen = UiScreen::InGame;
-                if session.active_npc_dialogue.is_none()
-                    && let Some(first_id) = session.npcs.first().map(|n| n.id.clone())
-                {
-                    let _ = session.open_npc_dialogue(&first_id, None);
+                if session.active_npc_dialogue.is_none() {
+                    let first_id = session.npcs.iter().find(|n| n.alive).map(|n| n.id.clone()).ok_or_else(|| {
+                        format!(
+                            "--ui-screen dialogue: level '{}' has no NPC to talk to",
+                            session.world.meta.name
+                        )
+                    })?;
+                    open_shot_dialogue(&mut session, &first_id)?;
                 }
             }
             "pause" => {
@@ -747,6 +797,24 @@ fn cmd_shot(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Open the dialogue with `npc_id` for a screenshot, or fail with the NPCs that do exist.
+fn open_shot_dialogue(session: &mut GameSession, npc_id: &str) -> Result<(), String> {
+    if session.open_npc_dialogue(npc_id, None) {
+        return Ok(());
+    }
+    let known: Vec<&str> = session
+        .npcs
+        .iter()
+        .filter(|n| n.alive)
+        .map(|n| n.id.as_str())
+        .collect();
+    Err(format!(
+        "--talk-npc: no NPC '{npc_id}' in level '{}' (NPCs: {})",
+        session.world.meta.name,
+        if known.is_empty() { "none".to_string() } else { known.join(", ") }
+    ))
+}
+
 fn cmd_map(args: &[String]) -> Result<(), String> {
     let (world, _) = load_world_from_flags(args)?;
     let mut out_path = PathBuf::from("out/map.png");
@@ -789,7 +857,11 @@ fn cmd_map(args: &[String]) -> Result<(), String> {
 
 fn cmd_agree(args: &[String]) -> Result<(), String> {
     let (world, post_profile) = load_world_from_flags(args)?;
-    let ctx = create_headless_context(BackendPreference::Auto)?;
+    let backend = flag_value(args, "--backend")
+        .map(parse_backend)
+        .transpose()?
+        .unwrap_or(BackendPreference::Auto);
+    let ctx = create_headless_context(backend)?;
     let assets = AssetRegistry::builtin_starter();
     let session = GameSession::new(world, assets, post_profile);
 
@@ -849,7 +921,11 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    let ctx = create_headless_context(BackendPreference::Auto)?;
+    let backend = flag_value(args, "--backend")
+        .map(parse_backend)
+        .transpose()?
+        .unwrap_or(BackendPreference::Auto);
+    let ctx = create_headless_context(backend)?;
     let assets = AssetRegistry::builtin_starter();
     let mut session = GameSession::new(world, assets, post_profile);
 
@@ -924,7 +1000,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     }
     ctx.device
         .poll(wgpu::PollType::wait_indefinitely())
-        .expect("bench poll");
+        .map_err(|e| format!("GPU did not finish the benchmark frames: {e}"))?;
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let avg_ms = elapsed_ms / frames as f64;
     println!(
@@ -941,85 +1017,169 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_new(args: &[String]) -> Result<(), String> {
-    if args.is_empty() {
-        return Err("usage: manifold new <game-slug> [--mode euclidean|non_euclidean] [--dir <target_dir>]".into());
+/// Engine crates a scaffolded game depends on.
+const SCAFFOLD_DEPS: [&str; 5] = [
+    "manifold-core",
+    "manifold-assets",
+    "manifold-audio",
+    "manifold-gameplay",
+    "manifold-app",
+];
+
+/// Check `slug` is usable as a Cargo package name for a new game.
+fn validate_package_name(slug: &str) -> Result<(), String> {
+    const RESERVED: &[&str] = &[
+        // Rust keywords
+        "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum",
+        "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move",
+        "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super", "trait",
+        "true", "type", "unsafe", "use", "where", "while", "abstract", "become", "box", "do",
+        "final", "macro", "override", "priv", "typeof", "unsized", "virtual", "yield", "try",
+        "gen",
+        // Names Cargo or the standard library reserve
+        "test", "build", "deps", "examples", "incremental", "std", "core", "alloc", "proc_macro",
+        "proc-macro",
+        // Windows device names
+        "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "lpt1", "lpt2", "lpt3",
+    ];
+    if slug.is_empty() || slug.len() > 64 {
+        return Err(format!("game name '{slug}' must be 1-64 characters"));
     }
-    let slug = &args[0];
-    let mut mode = "euclidean";
-    let mut target_dir = PathBuf::from("games").join(slug);
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--mode" if i + 1 < args.len() => {
-                mode = &args[i + 1];
-                i += 1;
+    if !slug.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
+        return Err(format!("game name '{slug}' must start with a letter"));
+    }
+    if let Some(bad) = slug.chars().find(|c| !(c.is_ascii_alphanumeric() || *c == '-' || *c == '_')) {
+        return Err(format!(
+            "game name '{slug}' contains '{bad}'; use letters, digits, '-' and '_' only"
+        ));
+    }
+    if RESERVED.contains(&slug.to_ascii_lowercase().as_str()) {
+        return Err(format!("'{slug}' is a reserved name and cannot be a package name"));
+    }
+    let lower = slug.to_ascii_lowercase().replace('_', "-");
+    if lower.starts_with("manifold-")
+        || lower == "euclidean-starter"
+        || lower == "non-euclidean-backrooms"
+    {
+        return Err(format!("'{slug}' would clash with an engine or template crate name"));
+    }
+    Ok(())
+}
+
+/// Root of this engine checkout (the workspace that holds `crates/` and `games/`).
+fn engine_root() -> PathBuf {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    fs::canonicalize(&root).map(strip_verbatim).unwrap_or(root)
+}
+
+/// Remove the Windows `\\?\` prefix that `canonicalize` adds, so paths stay readable and
+/// usable in a Cargo manifest.
+fn strip_verbatim(p: PathBuf) -> PathBuf {
+    let s = p.to_string_lossy();
+    match s.strip_prefix(r"\\?\") {
+        Some(rest) if !rest.starts_with("UNC") => PathBuf::from(rest),
+        _ => p,
+    }
+}
+
+/// Absolute form of `p` (relative to the working directory) without touching the filesystem
+/// beyond resolving what already exists.
+fn absolute(p: &Path) -> PathBuf {
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(p)
+    };
+    // Canonicalize the deepest existing ancestor and re-append the rest.
+    let mut existing = abs.clone();
+    let mut rest = Vec::new();
+    while !existing.exists() {
+        match (existing.file_name().map(|n| n.to_os_string()), existing.parent()) {
+            (Some(name), Some(parent)) => {
+                rest.push(name);
+                existing = parent.to_path_buf();
             }
-            "--dir" if i + 1 < args.len() => {
-                target_dir = PathBuf::from(&args[i + 1]);
-                i += 1;
-            }
-            _ => {}
+            _ => return abs,
         }
-        i += 1;
     }
+    let mut out = fs::canonicalize(&existing).map(strip_verbatim).unwrap_or(existing);
+    for name in rest.into_iter().rev() {
+        out.push(name);
+    }
+    out
+}
 
-    fs::create_dir_all(target_dir.join("src"))
-        .map_err(|e| format!("failed creating '{}': {e}", target_dir.display()))?;
-    fs::create_dir_all(target_dir.join("levels"))
-        .map_err(|e| format!("failed creating levels dir: {e}"))?;
+fn toml_path(p: &Path) -> String {
+    p.to_string_lossy().replace('\\', "/")
+}
 
-    let bp = if mode.contains("non") || mode.contains("backrooms") {
-        starter_non_euclidean_blueprint()
+/// `Cargo.toml` for a scaffolded game. `engine` is `None` for a member of this workspace
+/// (`games/<slug>`), or the engine root for a standalone crate with its own `[workspace]`.
+fn scaffold_manifest(slug: &str, engine: Option<&Path>) -> String {
+    let mut s = format!("[package]\nname = \"{slug}\"\nversion = \"0.1.0\"\n");
+    match engine {
+        None => s.push_str("edition.workspace = true\npublish = false\n"),
+        Some(_) => s.push_str(
+            "edition = \"2024\"\npublish = false\n\n# A workspace of its own, so this crate builds wherever it lives.\n[workspace]\n",
+        ),
+    }
+    s.push_str("\n[features]\ndefault = []\n# NVIDIA DLSS (needs the DLSS SDK, see the engine README)\ndlss = [\"manifold-app/dlss\"]\n\n[dependencies]\n");
+    for dep in SCAFFOLD_DEPS {
+        match engine {
+            None => s.push_str(&format!("{dep} = {{ workspace = true }}\n")),
+            Some(root) => s.push_str(&format!(
+                "{dep} = {{ path = \"{}\" }}\n",
+                toml_path(&root.join("crates").join(dep))
+            )),
+        }
+    }
+    if engine.is_some() {
+        s.push_str(
+            "\n# Same optimisation levels as the engine workspace, so the game runs at full speed in dev builds.\n[profile.dev]\nopt-level = 1\n\n[profile.dev.package.\"*\"]\nopt-level = 2\n",
+        );
+    }
+    s
+}
+
+/// `src/main.rs` for a scaffolded game. `engine_assets` is a fallback assets folder baked in
+/// for standalone crates (the engine's own `assets/`).
+fn scaffold_main_rs(slug: &str, non_euclidean: bool, engine_assets: Option<&Path>) -> String {
+    let (music, amb) = if non_euclidean {
+        ("track_liminal_tape_drone", "ambient_fluorescent_hum")
     } else {
-        starter_euclidean_blueprint()
+        ("track_aether_ambient_synth", "ambient_wind_courtyard")
     };
-    let bp_path = target_dir.join("levels/main_level.toml");
-    fs::write(&bp_path, bp.to_toml_string()?)
-        .map_err(|e| format!("failed writing blueprint: {e}"))?;
-
-    let cargo_toml = format!(
-        r#"[package]
-name = "{slug}"
-version = "0.1.0"
-edition = "2024"
-
-[dependencies]
-manifold-core = {{ path = "../../crates/manifold-core" }}
-manifold-assets = {{ path = "../../crates/manifold-assets" }}
-manifold-audio = {{ path = "../../crates/manifold-audio" }}
-manifold-gameplay = {{ path = "../../crates/manifold-gameplay" }}
-manifold-app = {{ path = "../../crates/manifold-app" }}
-"#
-    );
-    fs::write(target_dir.join("Cargo.toml"), cargo_toml)
-        .map_err(|e| format!("failed writing Cargo.toml: {e}"))?;
-
-    let default_music = if mode.contains("non") || mode.contains("backrooms") {
-        "track_liminal_tape_drone"
-    } else {
-        "track_aether_ambient_synth"
+    let (fallback_const, fallback) = match engine_assets {
+        Some(p) => (
+            format!(
+                "\n/// The engine's assets folder, used when no other assets folder is found.\nconst ENGINE_ASSETS: &str = \"{}\";\n",
+                toml_path(p)
+            ),
+            "\n    // Built outside the engine workspace: fall back to the engine's assets folder.\n    if opts.assets_dir.is_none() && std::path::Path::new(ENGINE_ASSETS).is_dir() {\n        opts.assets_dir = Some(ENGINE_ASSETS.into());\n    }\n".to_string(),
+        ),
+        None => (String::new(), "\n".to_string()),
     };
-    let default_amb = if mode.contains("non") || mode.contains("backrooms") {
-        "ambient_fluorescent_hum"
-    } else {
-        "ambient_wind_courtyard"
-    };
+    format!(
+        r#"//! {slug}: a Manifold Engine game.
+//!
+//! Run it:            cargo run -p {slug}            (or `cargo run` inside this folder)
+//! Headless check:    cargo run -p {slug} -- --headless-shot out/{slug}.png
 
-    let main_rs = format!(
-        r#"use manifold_app::{{AppOptions, run_game}};
+#![forbid(unsafe_code)]
+
+use manifold_app::{{AppOptions, run_game}};
 use manifold_assets::AssetRegistry;
 use manifold_core::blueprint::LevelBlueprint;
 use manifold_gameplay::{{LevelDescriptor, LevelManager, LevelSource, ManagedGame}};
-use std::path::Path;
-
+{fallback_const}
 fn main() {{
+    let mut opts = AppOptions::from_env_args();
+    opts.assets_dir = opts.resolved_assets_dir();{fallback}
     let bp_src = include_str!("../levels/main_level.toml");
     let bp = LevelBlueprint::from_toml_str(bp_src).expect("valid level blueprint");
-    let assets = if Path::new("assets").is_dir() {{
-        AssetRegistry::load_from_dir(Path::new("assets"))
-    }} else {{
-        AssetRegistry::builtin_starter()
+    let assets = match &opts.assets_dir {{
+        Some(dir) => AssetRegistry::load_from_dir(dir),
+        None => AssetRegistry::builtin_starter(),
     }};
 
     let desc = LevelDescriptor {{
@@ -1027,33 +1187,185 @@ fn main() {{
         title: bp.name.clone(),
         description: "Primary scaffolded level".into(),
         geometry_mode: bp.geometry_mode,
-        music_track: Some("{default_music}".into()),
-        ambience_track: Some("{default_amb}".into()),
+        music_track: Some("{music}".into()),
+        ambience_track: Some("{amb}".into()),
         next_level: None,
         source: LevelSource::InlineBlueprint(Box::new(bp)),
     }};
     let manager = LevelManager::from_descriptors("{slug}", assets, vec![desc], Some("main_level"), true)
         .expect("initialize LevelManager");
-    if let Err(e) = run_game(ManagedGame::new(manager), AppOptions::from_env_args()) {{
+    if let Err(e) = run_game(ManagedGame::new(manager), opts) {{
         eprintln!("Error: {{e}}");
         std::process::exit(1);
     }}
 }}
 "#
-    );
-    fs::write(target_dir.join("src/main.rs"), main_rs)
-        .map_err(|e| format!("failed writing src/main.rs: {e}"))?;
+    )
+}
 
-    let _ = Pose::new(0, 0.5, 0.5, 0.0);
+fn cmd_new(args: &[String]) -> Result<(), String> {
+    let usage = "usage: manifold new <game-slug> [--mode euclidean|non_euclidean] [--dir <folder>] [--force]";
+    let slug = args
+        .first()
+        .filter(|s| !s.starts_with("--"))
+        .ok_or(usage)?
+        .clone();
+    validate_package_name(&slug)?;
+    let mut mode = "euclidean".to_string();
+    let mut dir_arg: Option<PathBuf> = None;
+    let mut force = false;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--mode" if i + 1 < args.len() => {
+                mode = args[i + 1].to_ascii_lowercase();
+                i += 1;
+            }
+            "--dir" if i + 1 < args.len() => {
+                dir_arg = Some(PathBuf::from(&args[i + 1]));
+                i += 1;
+            }
+            "--force" => force = true,
+            other => return Err(format!("unexpected argument '{other}'. {usage}")),
+        }
+        i += 1;
+    }
+    let non_euclidean = match mode.as_str() {
+        "euclidean" => false,
+        "non_euclidean" | "non-euclidean" | "noneuclidean" | "backrooms" => true,
+        other => {
+            return Err(format!(
+                "unknown --mode '{other}' (expected euclidean or non_euclidean)"
+            ));
+        }
+    };
+
+    let root = engine_root();
+    let games_dir = root.join("games");
+    let target_dir = match &dir_arg {
+        Some(d) => absolute(d),
+        None => games_dir.join(&slug),
+    };
+    if root.starts_with(&target_dir) {
+        return Err(format!(
+            "refusing to scaffold into '{}': it contains the engine itself",
+            target_dir.display()
+        ));
+    }
+    let is_member = target_dir.parent() == Some(games_dir.as_path());
+    if let Ok(mut entries) = fs::read_dir(&target_dir)
+        && entries.next().is_some()
+        && !force
+    {
+        return Err(format!(
+            "'{}' already exists and is not empty; pick another --dir or pass --force to overwrite the scaffold files",
+            target_dir.display()
+        ));
+    }
+
+    fs::create_dir_all(target_dir.join("src"))
+        .map_err(|e| format!("failed creating '{}': {e}", target_dir.display()))?;
+    fs::create_dir_all(target_dir.join("levels"))
+        .map_err(|e| format!("failed creating levels dir: {e}"))?;
+
+    let bp = if non_euclidean {
+        starter_non_euclidean_blueprint()
+    } else {
+        starter_euclidean_blueprint()
+    };
+    fs::write(target_dir.join("levels/main_level.toml"), bp.to_toml_string()?)
+        .map_err(|e| format!("failed writing blueprint: {e}"))?;
+
+    let engine = (!is_member).then_some(root.as_path());
+    fs::write(target_dir.join("Cargo.toml"), scaffold_manifest(&slug, engine))
+        .map_err(|e| format!("failed writing Cargo.toml: {e}"))?;
+    let engine_assets = (!is_member).then(|| root.join("assets"));
+    fs::write(
+        target_dir.join("src/main.rs"),
+        scaffold_main_rs(&slug, non_euclidean, engine_assets.as_deref()),
+    )
+    .map_err(|e| format!("failed writing src/main.rs: {e}"))?;
+    if !is_member {
+        fs::write(target_dir.join(".gitignore"), "/target\n")
+            .map_err(|e| format!("failed writing .gitignore: {e}"))?;
+    }
+
     println!(
-        "Scaffolded new Manifold game '{}' ({mode}) at '{}'",
-        slug,
+        "Scaffolded new Manifold game '{slug}' ({}) at '{}'",
+        if non_euclidean { "non_euclidean" } else { "euclidean" },
         target_dir.display()
     );
+    if is_member {
+        println!("Next (from '{}'):", root.display());
+        println!("  cargo run -p {slug} -- --headless-shot out/{slug}.png   # check it renders");
+        println!("  cargo run -p {slug}                                     # play it");
+    } else {
+        println!("Standalone crate (own [workspace], engine at '{}'). Next:", root.display());
+        println!("  cd \"{}\"", target_dir.display());
+        println!("  cargo run -- --headless-shot out/{slug}.png   # check it renders");
+        println!("  cargo run                                     # play it");
+    }
     Ok(())
 }
 
+/// Playtest script schema, printed by `manifold playtest --schema`.
+///
+/// Unknown keys anywhere in a script are an error, so a misspelled step or assertion fails
+/// loudly instead of being skipped.
+const PLAYTEST_SCHEMA: &str = r#"PLAYTEST SCRIPT SCHEMA (`manifold playtest --script <file.toml>`)
+
+A playtest loads one level blueprint into a GameSession (the engine's built-in gameplay; a
+game crate's own Rust logic is not run), plays the steps in order, then checks the [expect]
+assertions. It prints a JSON report on stdout and exits 1 if any assertion fails. Unknown keys
+are errors.
+
+Top level:
+  name      = "..."            required, report title
+  blueprint = "path.toml"      required; .toml/.ron/.json, found relative to the working
+                               directory, the script's folder, or up to 3 folders above it
+  dt        = 0.0166667        optional seconds per frame (default 1/60, clamped 1/240..0.05)
+
+[[steps]]                      zero or more, run in order; every key optional
+  label        = "..."         name used in failure messages
+  frames       = 1             frames to simulate for this step (minimum 1)
+  move_forward = 0.0           -1..1 held for every frame of the step
+  move_right   = 0.0           -1..1 held for every frame
+  look_yaw_deg = 0.0           total turn over the step, spread evenly across its frames
+  look_pitch_deg = 0.0         total pitch change over the step
+  sprint = false               held for every frame
+  crouch = false               held for every frame
+  jump = false                 pressed on the first frame of the step only
+  fire = false                 pressed on the first frame only
+  throw_prop = false           pressed on the first frame only
+  interact = false             pressed on the first frame only
+  toggle_flashlight = false    pressed on the first frame only
+  drop_marker = false          pressed on the first frame only
+  teleport_to_actor = "id"     before the step: stand on this actor (failure if missing)
+  teleport_to_npc = "id"       before the step: stand on this living NPC (failure if missing)
+  teleport_to_field = "id"     before the step: stand in this force field (failure if missing)
+  select_dialogue_choice = 0   before the step: pick choice N of the open dialogue
+  capture_shot = "name.png"    after the step: render a GPU screenshot into --out-dir
+                               (needs a GPU; default --out-dir out/playtest)
+
+[expect]                       optional; every key optional
+  min_peak_jump_z = 0.25       highest player z reached is at least this (cells)
+  min_npcs = 1                 at least this many NPCs in the level
+  talked_npcs = ["id"]         each NPC was talked to
+  completed_quests = ["id"]    each quest is completed
+  items = ["id"]               each item is in the inventory
+  doors_open = ["id"]          each door is open at the end
+  destroyed_actors = ["id"]    each actor is destroyed at the end
+  events = ["Tag"]             each event was emitted; "Tag" matches "Tag" or "Tag:<detail>",
+                               e.g. "PlayerJumped", "DoorOpened:medbay_bulkhead",
+                               "NpcTalked:npc_dr_vance", "QuestCompleted:<id>"
+  jump_pad_triggered = true    a jump pad launched (or did not, if false)
+  water_entered = true         the player entered water (or did not, if false)
+  min_constraints = 1          at least this many physics constraints exist
+  player_alive = true          health > 0 and not Game Over (or the opposite, if false)
+"#;
+
 #[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PlaytestScript {
     name: String,
     blueprint: String,
@@ -1074,6 +1386,7 @@ fn default_step_frames() -> u32 {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PlaytestStep {
     #[serde(default)]
     label: String,
@@ -1116,6 +1429,7 @@ struct PlaytestStep {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PlaytestExpectations {
     #[serde(default)]
     min_peak_jump_z: Option<f32>,
@@ -1220,6 +1534,10 @@ fn resolve_playtest_blueprint(script_path: &Path, bp_ref: &str) -> Result<PathBu
     ))
 }
 
+fn parse_playtest_script(raw: &str) -> Result<PlaytestScript, String> {
+    toml::from_str(raw).map_err(|e| e.to_string())
+}
+
 fn cmd_playtest(args: &[String]) -> Result<(), String> {
     let mut script_path: Option<PathBuf> = None;
     let mut out_dir = PathBuf::from("out/playtest");
@@ -1238,34 +1556,35 @@ fn cmd_playtest(args: &[String]) -> Result<(), String> {
                 i += 1;
             }
             "--backend" if i + 1 < args.len() => {
-                backend = match args[i + 1].to_ascii_lowercase().as_str() {
-                    "vulkan" | "vk" => BackendPreference::Vulkan,
-                    "dx12" | "d3d12" => BackendPreference::Dx12,
-                    "metal" | "mtl" => BackendPreference::Metal,
-                    _ => BackendPreference::Auto,
-                };
+                backend = parse_backend(&args[i + 1])?;
                 i += 1;
             }
             "--size" if i + 1 < args.len() => {
-                if let Some((a, b)) = args[i + 1].split_once('x') {
-                    size = (a.parse().unwrap_or(960), b.parse().unwrap_or(540));
-                }
+                size = args[i + 1]
+                    .split_once('x')
+                    .and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))
+                    .filter(|&(w, h): &(u32, u32)| w > 0 && h > 0)
+                    .ok_or_else(|| format!("bad --size '{}' (expected WIDTHxHEIGHT)", args[i + 1]))?;
                 i += 1;
+            }
+            "--schema" => {
+                print!("{PLAYTEST_SCHEMA}");
+                return Ok(());
             }
             other if !other.starts_with("--") && script_path.is_none() => {
                 script_path = Some(PathBuf::from(other));
             }
-            _ => {}
+            other => return Err(format!("unexpected playtest argument '{other}'")),
         }
         i += 1;
     }
 
     let script_path = script_path
-        .ok_or("usage: manifold playtest --script <path.toml> [--out-dir out/playtest]")?;
+        .ok_or("usage: manifold playtest --script <path.toml> [--out-dir out/playtest] (schema: manifold playtest --schema)")?;
     let raw_script = fs::read_to_string(&script_path)
         .map_err(|e| format!("cannot read playtest script '{}': {e}", script_path.display()))?;
-    let script: PlaytestScript = toml::from_str(&raw_script)
-        .map_err(|e| format!("invalid playtest TOML '{}': {e}", script_path.display()))?;
+    let script = parse_playtest_script(&raw_script)
+        .map_err(|e| format!("invalid playtest script '{}': {e}", script_path.display()))?;
 
     let bp_path = resolve_playtest_blueprint(&script_path, &script.blueprint)?;
     let bp_raw = fs::read_to_string(&bp_path)
@@ -1635,4 +1954,89 @@ fn cmd_playtest(args: &[String]) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shipped_playtests_parse_and_misspelled_keys_are_rejected() {
+        let dir = engine_root().join("assets/playtests");
+        let mut parsed = 0;
+        if let Ok(rd) = fs::read_dir(&dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("toml") {
+                    let raw = fs::read_to_string(&p).unwrap();
+                    parse_playtest_script(&raw)
+                        .unwrap_or_else(|e| panic!("{} does not parse: {e}", p.display()));
+                    parsed += 1;
+                }
+            }
+        }
+        assert!(parsed >= 3 || !dir.is_dir(), "found {parsed} playtests in {}", dir.display());
+
+        let base = "name = \"t\"\nblueprint = \"x.toml\"\n";
+        assert!(parse_playtest_script(base).is_ok());
+        for bad in [
+            format!("{base}[expectations]\nitems = [\"a\"]\n"),
+            format!("{base}[expect]\ntalked_npc = [\"a\"]\n"),
+            format!("{base}[[steps]]\nselect_choice = 1\n"),
+            format!("{base}[[steps]]\ncapture_screenshot = \"a.png\"\n"),
+            format!("{base}fps = 30\n"),
+        ] {
+            let err = parse_playtest_script(&bad).expect_err(&bad);
+            assert!(err.contains("unknown field"), "{err}");
+        }
+    }
+
+    #[test]
+    fn package_names_are_validated() {
+        for ok in ["my-game", "my_game2", "Backrooms"] {
+            validate_package_name(ok).unwrap();
+        }
+        for bad in [
+            "", "2fast", "my game", "../escape", "my.game", "fn", "test", "con", "manifold-core",
+            "euclidean_starter",
+        ] {
+            assert!(validate_package_name(bad).is_err(), "{bad} should be rejected");
+        }
+    }
+
+    #[test]
+    fn scaffold_manifests_match_where_the_game_lives() {
+        let member = scaffold_manifest("my-game", None);
+        assert!(member.contains("edition.workspace = true"));
+        assert!(member.contains("manifold-app = { workspace = true }"));
+        assert!(!member.contains("[workspace]"));
+        assert!(!member.contains("path ="));
+
+        let root = Path::new("C:/engine");
+        let standalone = scaffold_manifest("my-game", Some(root));
+        assert!(standalone.contains("\n[workspace]\n"));
+        assert!(standalone.contains("manifold-app = { path = \"C:/engine/crates/manifold-app\" }"));
+        assert!(!standalone.contains('\\'), "paths use forward slashes");
+        assert!(standalone.contains("dlss = [\"manifold-app/dlss\"]"));
+
+        let main_member = scaffold_main_rs("my-game", false, None);
+        assert!(!main_member.contains("ENGINE_ASSETS"));
+        assert!(main_member.contains("resolved_assets_dir"));
+        let main_alone = scaffold_main_rs("my-game", true, Some(Path::new("C:/engine/assets")));
+        assert!(main_alone.contains("const ENGINE_ASSETS: &str = \"C:/engine/assets\";"));
+        assert!(main_alone.contains("track_liminal_tape_drone"));
+    }
+
+    #[test]
+    fn every_subcommand_has_usage() {
+        for cmd in [
+            "info", "bake-assets", "audio", "levels", "validate", "shot", "playtest", "map", "agree",
+            "bench", "new",
+        ] {
+            assert!(subcommand_usage(cmd).is_some(), "{cmd}");
+        }
+        assert!(subcommand_usage("nope").is_none());
+        assert!(parse_backend("vk").is_ok());
+        assert!(parse_backend("opengl").is_err());
+    }
 }

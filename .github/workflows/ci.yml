@@ -38,14 +38,41 @@ jobs:
       - name: Bake Starter Content Pack
         run: cargo run -p manifold-cli -- bake-assets
 
+      # Every step below exits non-zero on failure; none of them needs a GPU.
       - name: Validate all Level Manager blueprints
         run: cargo run -p manifold-cli -- levels validate
 
-      - name: Inspect Audio Center catalog
-        run: cargo run -p manifold-cli -- audio list
+      - name: Validate one blueprint (JSON report, exit 1 on errors)
+        run: cargo run -p manifold-cli -- validate --blueprint assets/levels/physics_proving_grounds.toml
 
-      - name: Run deterministic headless LLM smoke playtest
-        run: cargo run -p manifold-cli -- playtest --script assets/playtests/smoke_test.toml
+      - name: Run the three scripted playtests
+        run: |
+          cargo run -p manifold-cli -- playtest --script assets/playtests/smoke_test.toml
+          cargo run -p manifold-cli -- playtest --script assets/playtests/npc_quest_playtest.toml
+          cargo run -p manifold-cli -- playtest --script assets/playtests/physics_proving_playtest.toml
+
+      - name: Render an audio preview and a CPU ray-cast preview
+        shell: bash
+        run: |
+          cargo run -p manifold-cli -- audio preview track_proving_grounds_pulse --secs 1.0 --out out/ci/preview.wav
+          test -s out/ci/preview.wav
+          cargo run -p manifold-cli -- shot --cpu --blueprint assets/levels/euclidean_facility.toml --size 320x180 --out out/ci/cpu_shot.png
+          test -s out/ci/cpu_shot.png
+
+      - name: Create a level in a scratch copy of the assets and validate the playlist
+        shell: bash
+        run: |
+          rm -rf out/ci/assets
+          mkdir -p out/ci
+          cp -R assets out/ci/assets
+          cargo run -p manifold-cli -- make level ci_level --mode hybrid --theme physics --dir out/ci/assets
+          cargo run -p manifold-cli -- levels validate --dir out/ci/assets
+
+      - name: Scaffold a game crate and check that it compiles
+        shell: bash
+        run: |
+          cargo run -p manifold-cli -- new ci-game --mode non_euclidean
+          cargo check -p ci-game
 
   website-build:
     name: Build manifoldengine.dev Website

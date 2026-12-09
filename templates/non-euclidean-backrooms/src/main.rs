@@ -29,11 +29,10 @@ struct LiminalBackroomsGame {
 }
 
 impl LiminalBackroomsGame {
-    fn new(base_seed: u64) -> Self {
-        let assets = if Path::new("assets").is_dir() {
-            AssetRegistry::load_from_dir(Path::new("assets"))
-        } else {
-            AssetRegistry::builtin_starter()
+    fn new(base_seed: u64, assets_dir: Option<&Path>) -> Self {
+        let assets = match assets_dir {
+            Some(dir) => AssetRegistry::load_from_dir(dir),
+            None => AssetRegistry::builtin_starter(),
         };
 
         let mut levels = Vec::with_capacity(9);
@@ -103,11 +102,12 @@ impl ManifoldGame for LiminalBackroomsGame {
     }
 
     fn on_tick(&mut self, events: &[GameEvent], dt: f32) {
-        let gen_before = self.manager.world_generation();
         self.manager.process_events(events, dt);
-        if self.manager.world_generation() != gen_before {
-            self.manager.session_mut().player.flashlight_on = true;
-        }
+    }
+
+    fn on_level_loaded(&mut self) {
+        // Every tape (and every checkpoint restore) starts with the flashlight on.
+        self.manager.session_mut().player.flashlight_on = true;
     }
 
     fn world_generation(&self) -> u64 {
@@ -128,8 +128,9 @@ impl ManifoldGame for LiminalBackroomsGame {
 }
 
 fn main() {
-    let opts = AppOptions::from_env_args();
-    let game = LiminalBackroomsGame::new(2026);
+    let mut opts = AppOptions::from_env_args();
+    opts.assets_dir = opts.resolved_assets_dir();
+    let game = LiminalBackroomsGame::new(2026, opts.assets_dir.as_deref());
     if let Err(e) = run_game(game, opts) {
         eprintln!("Error: {e}");
         std::process::exit(1);

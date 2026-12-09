@@ -373,8 +373,27 @@ pub struct UiController {
     pub codex_tab: usize,
     /// Currently selected / hovered choice index inside an active branching NPC dialogue.
     pub dialogue_selected: usize,
+    /// Rows shown on the Controls screen: `(binding names, action)`, filled by the app from the
+    /// loaded `controls.toml`. When empty, the default key list is shown.
+    pub control_rows: Vec<(String, String)>,
+    /// First visible row of the Level Manager list.
+    level_scroll: usize,
     dragging_slider: Option<(usize, i32, i32)>,
+    overlay_cache: Option<OverlayCache>,
+    overlay_redraws: u64,
 }
+
+/// Last overlay drawn by [`UiController::render_rgba_cached`] and what it was drawn from.
+#[derive(Clone, Debug)]
+struct OverlayCache {
+    key: u64,
+    w: u32,
+    h: u32,
+    rgba: Vec<u8>,
+}
+
+/// Rows of the Level Manager list visible at once; longer playlists scroll.
+const LEVEL_ROWS_VISIBLE: usize = 10;
 
 impl UiController {
     pub fn new() -> Self {
@@ -426,6 +445,14 @@ impl UiController {
 
     /// Process a UI navigation input and return an optional [`UiCommand`] to execute.
     pub fn handle_nav(&mut self, nav: UiNav, ctx: &UiRenderContext) -> Option<UiCommand> {
+        let cmd = self.handle_nav_inner(nav, ctx);
+        if self.screen == UiScreen::LevelSelect {
+            self.keep_level_visible(ctx.levels.len());
+        }
+        cmd
+    }
+
+    fn handle_nav_inner(&mut self, nav: UiNav, ctx: &UiRenderContext) -> Option<UiCommand> {
         if nav == UiNav::ToggleCodex {
             if self.screen == UiScreen::Codex {
                 self.close_menu();
@@ -643,8 +670,8 @@ impl UiController {
                 }
             }
             UiScreen::LevelSelect => {
-                let rects = level_row_rects(w as i32, h as i32, s, ctx.levels.len());
-                for (i, r) in rects.iter().enumerate() {
+                let rects = level_row_rects(w as i32, h as i32, s, ctx.levels.len(), self.level_scroll);
+                for (i, r) in rects {
                     if r.contains(px, py) {
                         self.selected = i;
                         break;
@@ -663,6 +690,20 @@ impl UiController {
             UiScreen::Codex | UiScreen::Controls => {}
         }
         None
+    }
+
+    /// Scroll the Level Manager list so the selected row is visible.
+    fn keep_level_visible(&mut self, count: usize) {
+        if count <= LEVEL_ROWS_VISIBLE {
+            self.level_scroll = 0;
+            return;
+        }
+        if self.selected < self.level_scroll {
+            self.level_scroll = self.selected;
+        } else if self.selected >= self.level_scroll + LEVEL_ROWS_VISIBLE {
+            self.level_scroll = self.selected + 1 - LEVEL_ROWS_VISIBLE;
+        }
+        self.level_scroll = self.level_scroll.min(count - LEVEL_ROWS_VISIBLE);
     }
 
     /// Process left mouse click on interactive buttons, dialogue choices, codex tabs, or volume sliders.
@@ -722,8 +763,8 @@ impl UiController {
                 None
             }
             UiScreen::LevelSelect => {
-                let rects = level_row_rects(w as i32, h as i32, s, ctx.levels.len());
-                for (i, r) in rects.iter().enumerate() {
+                let rects = level_row_rects(w as i32, h as i32, s, ctx.levels.len(), self.level_scroll);
+                for (i, r) in rects {
                     if r.contains(px, py) {
                         self.selected = i;
                         return self.handle_nav(UiNav::Confirm, ctx);
@@ -741,7 +782,15 @@ impl UiController {
                     if r.contains(px, py) {
                         self.selected = i;
                         if i < 5 {
+                            // Only a press on the slider track (or its knob just past either end)
+                            // sets the volume; a click on the row's label or value just selects it.
                             let track = layout.slider_tracks[i];
+                            let grab = 6 * s;
+                            let on_track = px >= (track.x - grab) as f32
+                                && px <= (track.x + track.w + grab) as f32;
+                            if !on_track {
+                                return None;
+                            }
                             self.dragging_slider = Some((i, track.x, track.w));
                             let frac = ((px - track.x as f32) / track.w.max(1) as f32).clamp(0.0, 1.0);
                             return Some(UiCommand::SetBusVolume {
@@ -811,6 +860,11 @@ impl UiController {
         // 1. In-Game Glassmorphic HUD (Compass, Objective Card, Live Minimap, Reticle, Vitals, Plasma/Quest Dock)
         draw_ingame_hud(&mut c, ctx, s);
 
+        // 1b. Game-defined HUD elements, over the built-in HUD and under dialogue and menus.
+        for el in &ctx.custom {
+            draw_custom_element(&mut c, el, s);
+        }
+
         // 2. Contextual Interaction Prompt OR Interactive Branching NPC Dialogue Modal
         if self.screen == UiScreen::InGame {
             if let Some(tree) = &ctx.dialogue_tree {
@@ -839,14 +893,50 @@ impl UiController {
             match self.screen {
                 UiScreen::PauseMenu => draw_pause_menu(&mut c, ctx, self.selected, s),
                 UiScreen::Codex => draw_codex_screen(&mut c, ctx, self.codex_tab, s),
-                UiScreen::LevelSelect => draw_level_select(&mut c, ctx, self.selected, s),
+                UiScreen::LevelSelect => {
+                    draw_level_select(&mut c, ctx, self.selected, self.level_scroll, s)
+                }
                 UiScreen::Settings => draw_settings_menu(&mut c, &ctx.settings, self.selected, s),
-                UiScreen::Controls => draw_controls_inspector(&mut c, ctx, s),
+                UiScreen::Controls => draw_controls_inspector(&mut c, ctx, &self.control_rows, s),
                 UiScreen::InGame => {}
             }
         }
 
         c.rgba
+    }
+
+    /// Like [`UiController::render_rgba`], but returns the previous overlay when nothing that
+    /// affects it (the context, the screen, the selection, the size) has changed since the
+    /// last call. A paused menu or an idle HUD then costs a hash instead of a redraw.
+    pub fn render_rgba_cached(&mut self, ctx: &UiRenderContext, w: u32, h: u32) -> &[u8] {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        format!("{ctx:?}").hash(&mut hasher);
+        (
+            self.screen as u8,
+            self.selected,
+            self.codex_tab,
+            self.dialogue_selected,
+            self.level_scroll,
+            &self.control_rows,
+        )
+            .hash(&mut hasher);
+        let key = hasher.finish();
+        let hit = self
+            .overlay_cache
+            .as_ref()
+            .is_some_and(|c| c.key == key && c.w == w && c.h == h);
+        if !hit {
+            let rgba = self.render_rgba(ctx, w, h);
+            self.overlay_redraws += 1;
+            self.overlay_cache = Some(OverlayCache { key, w, h, rgba });
+        }
+        &self.overlay_cache.as_ref().expect("overlay cache was just filled").rgba
+    }
+
+    /// How many times [`UiController::render_rgba_cached`] actually redrew the overlay.
+    pub fn overlay_redraw_count(&self) -> u64 {
+        self.overlay_redraws
     }
 }
 
@@ -1682,6 +1772,15 @@ fn pause_button_rects(w: i32, h: i32, s: i32) -> [Rect; 8] {
     rects
 }
 
+/// Pause-menu label for the Level Manager entry, with the real number of levels.
+fn level_manager_label(levels: usize) -> String {
+    match levels {
+        0 => "Level Manager".to_string(),
+        1 => "Level Manager (1 World)".to_string(),
+        n => format!("Level Manager ({n} Worlds)"),
+    }
+}
+
 fn draw_pause_menu(c: &mut UiCanvas, ctx: &UiRenderContext, selected: usize, s: i32) {
     let w = c.width as i32;
     let h = c.height as i32;
@@ -1703,11 +1802,11 @@ fn draw_pause_menu(c: &mut UiCanvas, ctx: &UiRenderContext, selected: usize, s: 
         [182, 240, 255, 250],
     );
 
-    let world_label = format!("Level Manager ({} Worlds)", ctx.levels.len().max(10));
+    let world_label = level_manager_label(ctx.levels.len());
     let items: [(&str, &str); 8] = [
         ("Resume World", "ESC"),
         ("Quest & NPC Codex", "TAB"),
-        (world_label.as_str(), "F6"),
+        (world_label.as_str(), ""),
         ("Audio & Ray-Tracing Settings", ""),
         ("Controls & Engine Inspector", ""),
         ("Save Checkpoint", "F5"),
@@ -1982,24 +2081,32 @@ fn draw_codex_screen(c: &mut UiCanvas, ctx: &UiRenderContext, tab: usize, s: i32
     );
 }
 
-fn level_row_rects(w: i32, h: i32, s: i32, count: usize) -> Vec<Rect> {
-    let shown = count.clamp(1, 10);
+/// Rectangles of the visible Level Manager rows as `(level index, rect)`, starting at `scroll`.
+fn level_row_rects(w: i32, h: i32, s: i32, count: usize, scroll: usize) -> Vec<(usize, Rect)> {
+    let shown = count.clamp(1, LEVEL_ROWS_VISIBLE);
     let mw = (360 * s).min(w - 24 * s);
     let mh = (56 + shown as i32 * 18) * s;
     let mx = (w - mw) / 2;
     let my = (h - mh) / 2;
-    (0..count)
-        .map(|i| Rect {
-            x: mx + 12 * s,
-            y: my + (30 + i as i32 * 18) * s,
-            w: mw - 24 * s,
-            h: 15 * s,
+    let first = scroll.min(count.saturating_sub(LEVEL_ROWS_VISIBLE));
+    (first..count.min(first + LEVEL_ROWS_VISIBLE))
+        .enumerate()
+        .map(|(row, i)| {
+            (
+                i,
+                Rect {
+                    x: mx + 12 * s,
+                    y: my + (30 + row as i32 * 18) * s,
+                    w: mw - 24 * s,
+                    h: 15 * s,
+                },
+            )
         })
         .collect()
 }
 
 fn level_back_rect(w: i32, h: i32, s: i32, count: usize) -> Rect {
-    let shown = count.clamp(1, 10);
+    let shown = count.clamp(1, LEVEL_ROWS_VISIBLE);
     let mw = (360 * s).min(w - 24 * s);
     let mh = (56 + shown as i32 * 18) * s;
     let mx = (w - mw) / 2;
@@ -2012,11 +2119,17 @@ fn level_back_rect(w: i32, h: i32, s: i32, count: usize) -> Rect {
     }
 }
 
-fn draw_level_select(c: &mut UiCanvas, ctx: &UiRenderContext, selected: usize, s: i32) {
+fn draw_level_select(
+    c: &mut UiCanvas,
+    ctx: &UiRenderContext,
+    selected: usize,
+    scroll: usize,
+    s: i32,
+) {
     let w = c.width as i32;
     let h = c.height as i32;
     let sub_s = (s - 1).max(1);
-    let shown = ctx.levels.len().clamp(1, 10);
+    let shown = ctx.levels.len().clamp(1, LEVEL_ROWS_VISIBLE);
     let mw = (360 * s).min(w - 24 * s);
     let mh = (56 + shown as i32 * 18) * s;
     let mx = (w - mw) / 2;
@@ -2032,8 +2145,24 @@ fn draw_level_select(c: &mut UiCanvas, ctx: &UiRenderContext, selected: usize, s
         true,
     );
 
-    let rects = level_row_rects(w, h, s, ctx.levels.len());
-    for (i, (lvl, rect)) in ctx.levels.iter().zip(&rects).enumerate() {
+    let rects = level_row_rects(w, h, s, ctx.levels.len(), scroll);
+    if let (Some((first, _)), Some((last, _))) = (rects.first(), rects.last()) {
+        // Scroll hints when the playlist is longer than the visible list.
+        let more = match (*first > 0, *last + 1 < ctx.levels.len()) {
+            (true, true) => Some(format!("{}-{} of {} [UP/DOWN]", first + 1, last + 1, ctx.levels.len())),
+            (true, false) | (false, true) => {
+                Some(format!("{}-{} of {}", first + 1, last + 1, ctx.levels.len()))
+            }
+            (false, false) => None,
+        };
+        if let Some(more) = more {
+            let tw = UiCanvas::measure_text(&more, sub_s);
+            c.draw_text_crisp(mx + mw - tw - 14 * s, my + 12 * s, &more, sub_s, [152, 198, 228, 215], false);
+        }
+    }
+    for (i, rect) in rects {
+        let lvl = &ctx.levels[i];
+        let rect = &rect;
         let is_sel = i == selected;
         c.fill_rounded_rect(
             rect.x,
@@ -2237,7 +2366,12 @@ fn draw_settings_menu(c: &mut UiCanvas, st: &UiSettingsSnapshot, selected: usize
     }
 }
 
-fn draw_controls_inspector(c: &mut UiCanvas, ctx: &UiRenderContext, s: i32) {
+fn draw_controls_inspector(
+    c: &mut UiCanvas,
+    ctx: &UiRenderContext,
+    rows: &[(String, String)],
+    s: i32,
+) {
     let w = c.width as i32;
     let h = c.height as i32;
     let sub_s = (s - 1).max(1);
@@ -2263,16 +2397,33 @@ fn draw_controls_inspector(c: &mut UiCanvas, ctx: &UiRenderContext, s: i32) {
     ];
     let lx = mx + 14 * s;
     let mut y = my + 30 * s;
+    let rx = mx + mw * 58 / 100;
     c.draw_text_crisp(lx, y, "KEYBINDINGS (REMAPPABLE IN controls.toml)", sub_s, [120, 220, 255, 240], true);
     y += 14 * s;
-    for (k, desc) in bindings {
-        c.draw_text_crisp(lx, y, k, sub_s, [252, 220, 114, 245], true);
-        c.draw_text_crisp(lx + 96 * s, y, desc, sub_s, [216, 228, 242, 235], true);
-        y += 14 * s;
+    if rows.is_empty() {
+        for (k, desc) in bindings {
+            c.draw_text_crisp(lx, y, k, sub_s, [252, 220, 114, 245], true);
+            c.draw_text_crisp(lx + 96 * s, y, desc, sub_s, [216, 228, 242, 235], true);
+            y += 14 * s;
+        }
+    } else {
+        // The loaded controls map, in two columns.
+        let step = 9 * s;
+        let bottom = my + mh - 20 * s;
+        let per_col = ((bottom - y) / step).max(1) as usize;
+        let col_w = (rx - lx - 8 * s) / 2;
+        let key_w = col_w * 46 / 100;
+        for (i, (keys, action)) in rows.iter().enumerate().take(per_col * 2) {
+            let cx = lx + (i / per_col) as i32 * (col_w + 4 * s);
+            let cy = y + (i % per_col) as i32 * step;
+            let k = truncate_text_px(keys, key_w - 4 * s, sub_s);
+            c.draw_text_crisp(cx, cy, &k, sub_s, [252, 220, 114, 245], true);
+            let d = truncate_text_px(action, col_w - key_w - 4 * s, sub_s);
+            c.draw_text_crisp(cx + key_w, cy, &d, sub_s, [216, 228, 242, 235], true);
+        }
     }
 
     // Right column: Asset Library & Live Engine Inspector card
-    let rx = mx + mw * 58 / 100;
     let rw = mx + mw - rx - 14 * s;
     let ry = my + 30 * s;
     let rh = mh - 50 * s;
@@ -2312,9 +2463,202 @@ fn draw_controls_inspector(c: &mut UiCanvas, ctx: &UiRenderContext, s: i32) {
     );
 }
 
+// ============================================================================
+// 4. GAME-DEFINED HUD ELEMENTS (`UiRenderContext::custom`)
+// ============================================================================
+
+/// Layout units to pixels: a value that is not finite becomes 0, and huge values saturate.
+fn layout_px(v: f32, unit: f32) -> i32 {
+    let p = v * unit;
+    if p.is_finite() { p as i32 } else { 0 }
+}
+
+/// Top-left corner of a `bw` x `bh` box placed against `anchor`, moved by `offset` (layout
+/// units: pixels at a 720-pixel-high canvas).
+fn anchored_box(anchor: UiAnchor, offset: [f32; 2], bw: i32, bh: i32, w: i32, h: i32, s: i32) -> (i32, i32) {
+    let unit = h as f32 / 720.0;
+    let pad = 10 * s;
+    let x = match anchor {
+        UiAnchor::TopLeft | UiAnchor::CenterLeft | UiAnchor::BottomLeft => pad,
+        UiAnchor::TopCenter | UiAnchor::Center | UiAnchor::BottomCenter => (w - bw) / 2,
+        UiAnchor::TopRight | UiAnchor::CenterRight | UiAnchor::BottomRight => w - pad - bw,
+    };
+    let y = match anchor {
+        UiAnchor::TopLeft | UiAnchor::TopCenter | UiAnchor::TopRight => pad,
+        UiAnchor::CenterLeft | UiAnchor::Center | UiAnchor::CenterRight => (h - bh) / 2,
+        UiAnchor::BottomLeft | UiAnchor::BottomCenter | UiAnchor::BottomRight => h - pad - bh,
+    };
+    // Keep far-off-screen positions in a range where later `x + width` sums cannot overflow;
+    // pixels outside the canvas are clipped when drawn.
+    const LIMIT: i32 = 1 << 24;
+    (
+        x.saturating_add(layout_px(offset[0], unit)).clamp(-LIMIT, LIMIT),
+        y.saturating_add(layout_px(offset[1], unit)).clamp(-LIMIT, LIMIT),
+    )
+}
+
+fn lighten(c: [u8; 3], amount: u8) -> [u8; 3] {
+    [
+        c[0].saturating_add(amount),
+        c[1].saturating_add(amount),
+        c[2].saturating_add(amount),
+    ]
+}
+
+fn draw_custom_element(c: &mut UiCanvas, el: &UiCustomElement, s: i32) {
+    let w = c.width as i32;
+    let h = c.height as i32;
+    let sub_s = (s - 1).max(1);
+    let unit = h as f32 / 720.0;
+    match el {
+        UiCustomElement::Label {
+            anchor,
+            offset,
+            text,
+            color,
+            scale,
+        } => {
+            let ts = if scale.is_finite() {
+                (scale * s as f32).round().clamp(1.0, 16.0) as i32
+            } else {
+                s
+            };
+            let tw = UiCanvas::measure_text(text, ts);
+            let th = UiCanvas::line_height(ts);
+            let (x, y) = anchored_box(*anchor, *offset, tw, th, w, h, s);
+            c.draw_text_crisp(x, y, text, ts, [color[0], color[1], color[2], 250], true);
+        }
+        UiCustomElement::Bar {
+            anchor,
+            offset,
+            width,
+            label,
+            fraction,
+            color,
+        } => {
+            let bw = layout_px(*width, unit).clamp(16 * s, w.max(16 * s));
+            let bh = 12 * s;
+            let (x, y) = anchored_box(*anchor, *offset, bw, bh, w, h, s);
+            let frac = if fraction.is_finite() { fraction.clamp(0.0, 1.0) } else { 0.0 };
+            let hi = lighten(*color, 48);
+            draw_glass_bar(
+                c,
+                x,
+                y,
+                bw,
+                bh,
+                frac,
+                [color[0], color[1], color[2], 235],
+                [hi[0], hi[1], hi[2], 245],
+                &truncate_text_px(label, bw - 12, sub_s),
+                sub_s,
+            );
+        }
+        UiCustomElement::Counter {
+            anchor,
+            offset,
+            label,
+            value,
+            color,
+        } => {
+            let inner = UiCanvas::measure_text(label, sub_s).max(UiCanvas::measure_text(value, s));
+            let bw = (inner + 16 * s).min(w);
+            let bh = UiCanvas::line_height(sub_s) + UiCanvas::line_height(s) + 14 * s;
+            let (x, y) = anchored_box(*anchor, *offset, bw, bh, w, h, s);
+            c.draw_glass_panel(x, y, bw, bh, 6.0 * s as f32, *color, 196);
+            let lab = truncate_text_px(label, bw - 16 * s, sub_s);
+            c.draw_text_crisp(x + 8 * s, y + 5 * s, &lab, sub_s, [196, 214, 234, 235], true);
+            let hi = lighten(*color, 70);
+            let val = truncate_text_px(value, bw - 16 * s, s);
+            c.draw_text_crisp(
+                x + 8 * s,
+                y + 9 * s + UiCanvas::line_height(sub_s),
+                &val,
+                s,
+                [hi[0], hi[1], hi[2], 255],
+                true,
+            );
+        }
+        UiCustomElement::Banner {
+            text,
+            subtitle,
+            color,
+        } => {
+            let big = s + 1;
+            let inner = UiCanvas::measure_text(text, big).max(UiCanvas::measure_text(subtitle, sub_s));
+            let bw = (inner + 40 * s).min(w - 20 * s).max(40 * s);
+            let mut bh = UiCanvas::line_height(big) + 20 * s;
+            if !subtitle.is_empty() {
+                bh += UiCanvas::line_height(sub_s) + 6 * s;
+            }
+            let x = (w - bw) / 2;
+            let y = h * 22 / 100 - bh / 2;
+            c.draw_glass_panel(x, y, bw, bh, 8.0 * s as f32, *color, 220);
+            let t = truncate_text_px(text, bw - 20 * s, big);
+            c.draw_text_centered(w / 2, y + 10 * s, &t, big, [252, 254, 255, 255], true);
+            if !subtitle.is_empty() {
+                let st = truncate_text_px(subtitle, bw - 20 * s, sub_s);
+                let hi = lighten(*color, 60);
+                c.draw_text_centered(
+                    w / 2,
+                    y + 16 * s + UiCanvas::line_height(big),
+                    &st,
+                    sub_s,
+                    [hi[0], hi[1], hi[2], 240],
+                    true,
+                );
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Timing probe for the CPU overlay (run with `--ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn render_rgba_timing() {
+        let hud = UiRenderContext {
+            minimap: Some(UiMinimapSnapshot {
+                cells: (0..25)
+                    .map(|i| UiMinimapCell {
+                        dx: (i % 5) as f32 - 2.0,
+                        dy: (i / 5) as f32 - 2.0,
+                        is_exit: false,
+                        is_open_sky: false,
+                    })
+                    .collect(),
+                ..UiMinimapSnapshot::default()
+            }),
+            message: Some("CHECKPOINT SAVED".into()),
+            active_music: Some("track_aether_ambient_synth".into()),
+            ..UiRenderContext::default()
+        };
+        for (w, h) in [(1280u32, 720u32), (1920, 1080), (3840, 2160)] {
+            for menu in [false, true] {
+                let mut ui = UiController::new();
+                if menu {
+                    ui.open_pause();
+                }
+                let _ = ui.render_rgba(&hud, w, h);
+                let n = 20;
+                let t0 = std::time::Instant::now();
+                for _ in 0..n {
+                    std::hint::black_box(ui.render_rgba(&hud, w, h));
+                }
+                let ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
+                let _ = ui.render_rgba_cached(&hud, w, h);
+                let t1 = std::time::Instant::now();
+                for _ in 0..n {
+                    std::hint::black_box(ui.render_rgba_cached(&hud, w, h));
+                }
+                let hit = t1.elapsed().as_secs_f64() * 1000.0 / n as f64;
+                println!("render_rgba {w}x{h} menu={menu}: {ms:.2} ms (cache hit {hit:.3} ms)");
+            }
+        }
+    }
 
     #[test]
     fn ui_controller_navigates_settings_codex_dialogue_and_mouse_sliders() {
@@ -2436,5 +2780,269 @@ mod tests {
             })
         ));
         let _ = ui.render_rgba(&ctx, 1280, 720);
+    }
+
+    #[test]
+    fn clicking_a_volume_row_label_selects_it_without_changing_the_volume() {
+        let (w, h) = (1280u32, 720u32);
+        let s = ui_scale(h);
+        let ctx = UiRenderContext::default();
+        let mut ui = UiController::new();
+        ui.screen = UiScreen::Settings;
+        let lay = settings_layout(w as i32, h as i32, s);
+        let row = lay.row_rects[1];
+        let ty = (row.y + row.h / 2) as f32;
+
+        // On the label text, left of the track: select only.
+        let cmd = ui.handle_pointer_down((row.x + 10) as f32, ty, w, h, &ctx);
+        assert_eq!(cmd, None);
+        assert_eq!(ui.selected, 1);
+        assert_eq!(ui.handle_pointer_move((row.x + 400) as f32, ty, w, h, &ctx), None, "no drag started");
+        ui.handle_pointer_up();
+
+        // On the percentage text right of the track: select only.
+        let track = lay.slider_tracks[1];
+        let right = (track.x + track.w + 40) as f32;
+        assert_eq!(ui.handle_pointer_down(right, ty, w, h, &ctx), None);
+
+        // On the middle of the track: sets the volume and starts a drag.
+        let mid = (track.x + track.w / 2) as f32;
+        match ui.handle_pointer_down(mid, ty, w, h, &ctx) {
+            Some(UiCommand::SetBusVolume { bus: AudioBus::Music, volume }) => {
+                assert!((volume - 0.75).abs() < 0.03, "{volume}")
+            }
+            other => panic!("expected a Music volume change, got {other:?}"),
+        }
+        assert!(ui.handle_pointer_move(mid + 10.0, ty, w, h, &ctx).is_some(), "drag continues");
+    }
+
+    fn levels(n: usize) -> Vec<UiLevelItem> {
+        (0..n)
+            .map(|i| UiLevelItem {
+                id: format!("level_{i}"),
+                title: format!("Level {i}"),
+                mode_label: "Euclidean".into(),
+                is_current: i == 0,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn long_level_lists_scroll_inside_the_panel() {
+        let (w, h) = (1280i32, 720i32);
+        let s = ui_scale(h as u32);
+        let ctx = UiRenderContext {
+            levels: levels(15),
+            ..UiRenderContext::default()
+        };
+        let mut ui = UiController::new();
+        ui.open_pause();
+        ui.selected = 2;
+        ui.handle_nav(UiNav::Confirm, &ctx);
+        assert_eq!(ui.screen, UiScreen::LevelSelect);
+        let back = level_back_rect(w, h, s, 15);
+        for _ in 0..14 {
+            ui.handle_nav(UiNav::Down, &ctx);
+        }
+        assert_eq!(ui.selected, 14);
+        let rects = level_row_rects(w, h, s, 15, ui.level_scroll);
+        assert_eq!(rects.len(), LEVEL_ROWS_VISIBLE);
+        assert_eq!(rects.last().unwrap().0, 14, "the selected last level is visible");
+        for (_, r) in &rects {
+            assert!(r.y + r.h <= back.y, "row {r:?} overlaps the footer at {}", back.y);
+            assert!(r.y >= 0 && r.y + r.h <= h);
+        }
+        // Clicking the first visible row picks the level it shows, not level 0.
+        let (first_idx, first) = rects[0];
+        assert_eq!(first_idx, 5);
+        let cmd = ui.handle_pointer_down((first.x + 20) as f32, (first.y + 4) as f32, w as u32, h as u32, &ctx);
+        assert_eq!(cmd, Some(UiCommand::LoadLevel("level_5".into())));
+        // Wrapping back up to the top scrolls back.
+        let mut ui = UiController::new();
+        ui.screen = UiScreen::LevelSelect;
+        ui.selected = 14;
+        ui.handle_nav(UiNav::Down, &ctx);
+        assert_eq!((ui.selected, ui.level_scroll), (0, 0));
+    }
+
+    #[test]
+    fn pause_menu_shows_the_real_level_count() {
+        assert_eq!(level_manager_label(0), "Level Manager");
+        assert_eq!(level_manager_label(1), "Level Manager (1 World)");
+        assert_eq!(level_manager_label(3), "Level Manager (3 Worlds)");
+    }
+
+    /// Count of pixels that differ between two overlays inside `(x0, y0)..(x1, y1)`.
+    fn changed(a: &[u8], b: &[u8], w: u32, x0: i32, y0: i32, x1: i32, y1: i32) -> usize {
+        let mut n = 0;
+        for y in y0.max(0)..y1 {
+            for x in x0.max(0)..x1 {
+                let i = ((y as u32 * w + x as u32) * 4) as usize;
+                if i + 4 <= a.len() && a[i..i + 4] != b[i..i + 4] {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    #[test]
+    fn custom_hud_elements_draw_at_their_anchors() {
+        let (w, h) = (1280u32, 720u32);
+        let s = ui_scale(h);
+        let ui = UiController::new();
+        let base_ctx = UiRenderContext {
+            crosshair: false,
+            ..UiRenderContext::default()
+        };
+        let base = ui.render_rgba(&base_ctx, w, h);
+        let anchors = [
+            UiAnchor::TopLeft,
+            UiAnchor::TopCenter,
+            UiAnchor::TopRight,
+            UiAnchor::CenterLeft,
+            UiAnchor::Center,
+            UiAnchor::CenterRight,
+            UiAnchor::BottomLeft,
+            UiAnchor::BottomCenter,
+            UiAnchor::BottomRight,
+        ];
+        for anchor in anchors {
+            // Offset away from the built-in HUD so only the element can change these pixels.
+            let offset = match anchor {
+                UiAnchor::TopLeft | UiAnchor::TopCenter | UiAnchor::TopRight => [0.0, 120.0],
+                UiAnchor::BottomLeft | UiAnchor::BottomCenter | UiAnchor::BottomRight => [0.0, -140.0],
+                _ => [0.0, 40.0],
+            };
+            let el = UiCustomElement::Label {
+                anchor,
+                offset,
+                text: "WAVE 3".into(),
+                color: [255, 90, 40],
+                scale: 1.0,
+            };
+            let ctx = UiRenderContext {
+                custom: vec![el],
+                ..base_ctx.clone()
+            };
+            let img = ui.render_rgba(&ctx, w, h);
+            let tw = UiCanvas::measure_text("WAVE 3", s);
+            let th = UiCanvas::line_height(s);
+            let (x, y) = anchored_box(anchor, offset, tw, th, w as i32, h as i32, s);
+            let inside = changed(&base, &img, w, x, y, x + tw, y + th);
+            assert!(inside > 20, "{anchor:?}: only {inside} pixels changed at ({x}, {y})");
+            let total = changed(&base, &img, w, 0, 0, w as i32, h as i32);
+            let near = changed(&base, &img, w, x - 4, y - 4, x + tw + 4, y + th + 4);
+            assert_eq!(total, near, "{anchor:?}: pixels changed outside the label");
+        }
+
+        // A bar, a counter and a banner each change pixels where they are placed.
+        let bar = UiCustomElement::Bar {
+            anchor: UiAnchor::TopCenter,
+            offset: [0.0, 80.0],
+            width: 300.0,
+            label: "BOSS".into(),
+            fraction: 0.6,
+            color: [220, 40, 60],
+        };
+        let counter = UiCustomElement::Counter {
+            anchor: UiAnchor::CenterLeft,
+            offset: [0.0, 0.0],
+            label: "SCORE".into(),
+            value: "12500".into(),
+            color: [60, 200, 255],
+        };
+        let banner = UiCustomElement::Banner {
+            text: "WAVE CLEARED".into(),
+            subtitle: "Next wave in 5".into(),
+            color: [80, 230, 150],
+        };
+        for (el, (cx, cy)) in [
+            (bar, (w as i32 / 2, 10 * s + 80 * h as i32 / 720 + 6 * s)),
+            (counter, (10 * s + 6 * s, h as i32 / 2)),
+            (banner, (w as i32 / 2, h as i32 * 22 / 100)),
+        ] {
+            let ctx = UiRenderContext {
+                custom: vec![el.clone()],
+                ..base_ctx.clone()
+            };
+            let img = ui.render_rgba(&ctx, w, h);
+            let n = changed(&base, &img, w, cx - 8, cy - 4, cx + 8, cy + 4);
+            assert!(n > 10, "{el:?}: {n} pixels changed near ({cx}, {cy})");
+        }
+    }
+
+    #[test]
+    fn custom_hud_elements_are_clipped_and_drawn_under_menus() {
+        let ui_hud = UiController::new();
+        let wild = vec![
+            UiCustomElement::Bar {
+                anchor: UiAnchor::BottomRight,
+                offset: [f32::MAX, f32::NAN],
+                width: 1.0e12,
+                label: "X".repeat(5000),
+                fraction: f32::NAN,
+                color: [1, 2, 3],
+            },
+            UiCustomElement::Label {
+                anchor: UiAnchor::TopLeft,
+                offset: [-5000.0, -5000.0],
+                text: "off screen".into(),
+                color: [255, 255, 255],
+                scale: 1.0e9,
+            },
+            UiCustomElement::Counter {
+                anchor: UiAnchor::Center,
+                offset: [900.0, 0.0],
+                label: "half off the right edge".into(),
+                value: "999999999".into(),
+                color: [255, 255, 0],
+            },
+        ];
+        let ctx = UiRenderContext {
+            custom: wild,
+            ..UiRenderContext::default()
+        };
+        for (w, h) in [(160u32, 120u32), (1280, 720), (333, 1999)] {
+            let img = ui_hud.render_rgba(&ctx, w, h);
+            assert_eq!(img.len(), (w * h * 4) as usize);
+        }
+
+        // Under the pause menu the banner is still drawn, darkened by the menu veil.
+        let banner = UiRenderContext {
+            custom: vec![UiCustomElement::Banner {
+                text: "BOSS INCOMING".into(),
+                subtitle: String::new(),
+                color: [255, 60, 60],
+            }],
+            ..UiRenderContext::default()
+        };
+        let mut paused = UiController::new();
+        paused.open_pause();
+        let with = paused.render_rgba(&banner, 1280, 720);
+        let without = paused.render_rgba(&UiRenderContext::default(), 1280, 720);
+        let y = 720 * 22 / 100;
+        assert!(changed(&with, &without, 1280, 0, y - 2, 1280, y + 2) > 0);
+    }
+
+    #[test]
+    fn cached_overlay_redraws_only_when_something_changes() {
+        let mut ui = UiController::new();
+        let ctx = UiRenderContext::default();
+        let fresh = ui.render_rgba(&ctx, 640, 360);
+        assert_eq!(ui.render_rgba_cached(&ctx, 640, 360), fresh.as_slice());
+        assert_eq!(ui.render_rgba_cached(&ctx, 640, 360), fresh.as_slice());
+        assert_eq!(ui.overlay_redraw_count(), 1);
+        let ctx2 = UiRenderContext {
+            health: 40.0,
+            ..UiRenderContext::default()
+        };
+        let fresh2 = ui.render_rgba(&ctx2, 640, 360);
+        assert_eq!(ui.render_rgba_cached(&ctx2, 640, 360), fresh2.as_slice());
+        assert_eq!(ui.overlay_redraw_count(), 2);
+        ui.open_pause();
+        let _ = ui.render_rgba_cached(&ctx2, 640, 360);
+        let _ = ui.render_rgba_cached(&ctx2, 800, 450);
+        assert_eq!(ui.overlay_redraw_count(), 4);
     }
 }
