@@ -290,7 +290,9 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
       let p_ndc_x = dot(rel, u.prev_right.xyz) / (pz * ptan * pasp);
       let p_ndc_y = dot(rel, u.prev_up_valid.xyz) / (pz * ptan);
       let prev_uv = vec2<f32>(0.5 * (p_ndc_x + 1.0), 0.5 * (1.0 - p_ndc_y));
-      let cur_uv = frag.xy / vec2<f32>(rw, rh);
+      // Measure from the jittered sample position so the vector carries no jitter
+      // (a static camera gives exactly zero motion).
+      let cur_uv = sample_px / vec2<f32>(rw, rh);
       mv = prev_uv - cur_uv;
     } else {
       mv = vec2<f32>(16.0, 16.0);

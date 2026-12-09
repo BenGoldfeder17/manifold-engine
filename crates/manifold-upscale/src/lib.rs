@@ -154,6 +154,7 @@ fn radical_inverse(mut n: u32, base: u32) -> f32 {
 struct UpscaleUniforms {
     sizes: [f32; 4],
     params: [f32; 4],
+    jitter: [f32; 4],
 }
 
 struct ViewHistory {
@@ -428,6 +429,7 @@ impl Upscaler {
                     render_size.1 as f32,
                 ],
                 params: [1.0, 0.0, 0.90, 0.0],
+                jitter: [0.0; 4],
             };
             queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&u));
             let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -495,6 +497,7 @@ impl Upscaler {
                     render_size.1 as f32,
                 ],
                 params: [0.0, 0.0, 0.0, 1.0],
+                jitter: [0.0; 4],
             };
             queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&u));
             let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -575,6 +578,7 @@ impl Upscaler {
                 0.90,
                 if reset_history { 1.0 } else { 0.0 },
             ],
+            jitter: [jitter[0], jitter[1], 0.0, 0.0],
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&u));
 
@@ -745,6 +749,22 @@ mod tests {
         )
         .validate(&module)
         .unwrap_or_else(|e| panic!("Naga validation error in tsr_rcas:\n{e:?}"));
+    }
+
+    #[test]
+    fn upscale_uniforms_match_wgsl_struct_size() {
+        let module = naga::front::wgsl::parse_str(include_str!("tsr_rcas.wgsl")).unwrap();
+        let mut layouter = naga::proc::Layouter::default();
+        layouter.update(module.to_ctx()).unwrap();
+        let (handle, _) = module
+            .types
+            .iter()
+            .find(|(_, t)| t.name.as_deref() == Some("UpscaleUniforms"))
+            .expect("UpscaleUniforms in WGSL");
+        assert_eq!(
+            layouter[handle].size as usize,
+            std::mem::size_of::<UpscaleUniforms>()
+        );
     }
 
     #[test]
