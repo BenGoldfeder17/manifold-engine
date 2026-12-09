@@ -40,7 +40,7 @@ impl Report {
 pub fn can_walk(world: &World, cell: CellId, e: u8) -> bool {
     let c = world.cell(cell);
     let edge = &c.edges[e as usize];
-    if !pass_crawl(edge) {
+    if !pass_crawl(edge) || edge.no_return {
         return false;
     }
     let n = world.cell(edge.to);
@@ -198,7 +198,7 @@ pub fn validate(world: &World) -> Report {
             }
             let back =
                 far.to as usize == ci && far.to_edge as usize == e && far.flip == edge.flip;
-            if !back {
+            if !back || edge.no_return {
                 r.stats.one_way += 1;
             } else if (far.dz + edge.dz).abs() > 1.0e-4 {
                 push_err(

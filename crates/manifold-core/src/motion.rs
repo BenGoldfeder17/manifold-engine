@@ -106,6 +106,27 @@ fn body_stop(world: &World, cell: CellId, p: V2, body: Body) -> Stop {
     worst
 }
 
+/// True if moving the body centre to `q` (in `cell`'s chart) would cross an edge whose
+/// [`crate::world::Edge::no_return`] is set (the arrival side of a one-way portal).
+fn centre_crosses_no_return(world: &World, cell: CellId, q: V2) -> bool {
+    let (mut cell, mut q) = (cell, q);
+    for _ in 0..4 {
+        let Some(e) = exit_edge(q) else {
+            return false;
+        };
+        let edge = &world.cell(cell).edges[e as usize];
+        if !edge.linked() {
+            return false;
+        }
+        if edge.no_return {
+            return true;
+        }
+        q = xf_of(e, edge).point(q);
+        cell = edge.to;
+    }
+    false
+}
+
 pub fn can_stand(world: &World, cell: CellId, p: V2, body: Body) -> bool {
     (cell as usize) < world.len() && exit_edge(p).is_none() && body_stop(world, cell, p, body) == Stop::Clear
 }
@@ -133,6 +154,10 @@ pub fn try_move(world: &World, cell: CellId, p: V2, delta: V2, body: Body) -> Mo
                 continue;
             }
             let q = [out.p[0] + t[0], out.p[1] + t[1]];
+            if centre_crosses_no_return(world, out.cell, q) {
+                out.blocked = true;
+                continue;
+            }
             match body_stop(world, out.cell, q, body) {
                 Stop::Clear => {
                     out.p = q;
