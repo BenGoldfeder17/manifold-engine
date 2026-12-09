@@ -512,7 +512,8 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
       let ndl = max(dot(shade_n, ldir), 0.0);
       if (ndl <= 0.0) { continue; }
       var spot = 1.0;
-      if (dl.spot_dir_cos.w > 0.01) {
+      // A spot cone needs a direction; a zero direction means an omnidirectional point light.
+      if (dl.spot_dir_cos.w > 0.01 && dot(dl.spot_dir_cos.xyz, dl.spot_dir_cos.xyz) > 1.0e-12) {
         let sc = dot(-ldir, normalize(dl.spot_dir_cos.xyz));
         spot = smoothstep(dl.spot_dir_cos.w, min(dl.spot_dir_cos.w + 0.12, 0.999), sc);
         if (spot <= 0.001) { continue; }

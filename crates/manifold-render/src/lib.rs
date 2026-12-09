@@ -1994,6 +1994,16 @@ fn pack_dynamic_lights(
     pack_dynamic_lights_in_order(world, lights, &order, out)
 }
 
+/// Normalised spot direction and cone cosine; a (near-)zero direction makes it a point light
+/// (`spot_cos = 0`) instead of normalising a zero vector into NaN on the GPU.
+fn spot_cone(dir: [f32; 3], cos: f32) -> ([f32; 3], f32) {
+    let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+    if !len.is_finite() || len <= 1.0e-6 {
+        return ([0.0; 3], 0.0);
+    }
+    ([dir[0] / len, dir[1] / len, dir[2] / len], cos)
+}
+
 fn pack_dynamic_lights_in_order(
     world: Option<&World>,
     lights: &[DynamicLightInput],
@@ -2007,6 +2017,7 @@ fn pack_dynamic_lights_in_order(
         if dl.intensity <= 1e-4 || dl.radius <= 0.05 {
             continue;
         }
+        let (spot_dir, spot_cos) = spot_cone(dl.spot_dir, dl.spot_cos);
         images.clear();
         if let Some(w) = world
             && (dl.cell as usize) < w.len()
@@ -2024,11 +2035,11 @@ fn pack_dynamic_lights_in_order(
                     continue;
                 }
                 let lz = dl.pos[2] - u.to_root.dz;
-                let ld_xy = inv.dir([dl.spot_dir[0], dl.spot_dir[1]]);
+                let ld_xy = inv.dir([spot_dir[0], spot_dir[1]]);
                 images.push(GpuDynamicLight {
                     pos_radius: [lp[0], lp[1], lz, dl.radius],
                     color_intensity: [dl.color[0], dl.color[1], dl.color[2], dl.intensity],
-                    spot_dir_cos: [ld_xy[0], ld_xy[1], dl.spot_dir[2], dl.spot_cos],
+                    spot_dir_cos: [ld_xy[0], ld_xy[1], spot_dir[2], spot_cos],
                     cell_flags: [u.cell, 0, 0, 0],
                 });
             }
@@ -2036,7 +2047,7 @@ fn pack_dynamic_lights_in_order(
             images.push(GpuDynamicLight {
                 pos_radius: [dl.pos[0], dl.pos[1], dl.pos[2], dl.radius],
                 color_intensity: [dl.color[0], dl.color[1], dl.color[2], dl.intensity],
-                spot_dir_cos: [dl.spot_dir[0], dl.spot_dir[1], dl.spot_dir[2], dl.spot_cos],
+                spot_dir_cos: [spot_dir[0], spot_dir[1], spot_dir[2], spot_cos],
                 cell_flags: [dl.cell, 0, 0, 0],
             });
         }
@@ -2340,6 +2351,19 @@ mod tests {
         // Kept lights are exactly the nearest ones: x = 0..=max_kept with no gaps, far ones dropped.
         assert_eq!(kept_x, (0..=max_kept).collect());
         assert!(max_kept < 39);
+    }
+
+    #[test]
+    fn spot_light_without_direction_becomes_point_light() {
+        assert_eq!(spot_cone([0.0; 3], 0.8), ([0.0; 3], 0.0));
+        assert_eq!(spot_cone([f32::NAN, 0.0, 0.0], 0.8), ([0.0; 3], 0.0));
+        let (d, c) = spot_cone([0.0, 0.0, -2.0], 0.8);
+        assert_eq!((d, c), ([0.0, 0.0, -1.0], 0.8));
+        let (world, room) = grid_world(2, 1);
+        let mut out = Vec::new();
+        let l = DynamicLightInput { spot_cos: 0.8, ..light_at(room.at(0, 0), 1.0) };
+        pack_dynamic_lights(Some(&world), None, &[l], &mut out);
+        assert!(out.iter().all(|g| g.spot_dir_cos == [0.0; 4]));
     }
 
     #[test]
