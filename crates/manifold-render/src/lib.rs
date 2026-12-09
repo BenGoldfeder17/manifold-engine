@@ -498,6 +498,9 @@ pub struct Renderer {
     mesh_insts_sorted: Vec<GpuMeshInst>,
     mesh_tex_view: wgpu::TextureView,
     dyn_lights_buf: wgpu::Buffer,
+    dyn_lights_scratch: Vec<GpuDynamicLight>,
+    dropped_dyn_lights: usize,
+    warned_dyn_light_cap: bool,
     custom_pbr_tex_view: wgpu::TextureView,
     custom_pbr_slots_buf: wgpu::Buffer,
     sprite_atlas_view: wgpu::TextureView,
@@ -882,6 +885,9 @@ impl Renderer {
             mesh_insts_sorted: Vec::new(),
             mesh_tex_view,
             dyn_lights_buf,
+            dyn_lights_scratch: Vec::new(),
+            dropped_dyn_lights: 0,
+            warned_dyn_light_cap: false,
             custom_pbr_tex_view,
             custom_pbr_slots_buf,
             sprite_atlas_view,
@@ -976,6 +982,11 @@ impl Renderer {
         }
         self.custom_pbr_tex_view = create_mesh_tex_array(device, queue, &layers[..keep]);
         queue.write_buffer(&self.custom_pbr_slots_buf, 0, bytemuck::cast_slice(&slots));
+    }
+
+    /// Dynamic lights left out of the last frame because the GPU light table was full.
+    pub fn dropped_dynamic_lights(&self) -> usize {
+        self.dropped_dyn_lights
     }
 
     pub fn active_upscaler(&self) -> ActiveUpscaler {
@@ -1107,55 +1118,24 @@ impl Renderer {
             }
         }
 
-        // Unfold dynamic colored point/spot lights across Euclidean doorways & Non-Euclidean portals into target cells!
-        let mut gpu_dyn_lights = Vec::new();
-        if !scene.dynamic_lights.is_empty() {
-            for dl in scene.dynamic_lights {
-                if gpu_dyn_lights.len() >= MAX_GPU_DYN_LIGHTS || dl.intensity <= 1e-4 || dl.radius <= 0.05 {
-                    continue;
-                }
-                if let Some(w) = scene.world
-                    && (dl.cell as usize) < w.len()
-                {
-                    let depth = (dl.radius.ceil() as u32).clamp(1, 3);
-                    let unfolded = manifold_core::topo::unfold(
-                        w,
-                        dl.cell,
-                        depth,
-                        24,
-                        manifold_core::topo::pass_sight,
-                    );
-                    for u in unfolded {
-                        if gpu_dyn_lights.len() >= MAX_GPU_DYN_LIGHTS {
-                            break;
-                        }
-                        let inv = u.to_root.inverse();
-                        let lp = inv.point([dl.pos[0], dl.pos[1]]);
-                        let lz = dl.pos[2] - u.to_root.dz;
-                        let ld_xy = inv.dir([dl.spot_dir[0], dl.spot_dir[1]]);
-                        gpu_dyn_lights.push(GpuDynamicLight {
-                            pos_radius: [lp[0], lp[1], lz, dl.radius],
-                            color_intensity: [dl.color[0], dl.color[1], dl.color[2], dl.intensity],
-                            spot_dir_cos: [ld_xy[0], ld_xy[1], dl.spot_dir[2], dl.spot_cos],
-                            cell_flags: [u.cell, 0, 0, 0],
-                        });
-                    }
-                } else {
-                    gpu_dyn_lights.push(GpuDynamicLight {
-                        pos_radius: [dl.pos[0], dl.pos[1], dl.pos[2], dl.radius],
-                        color_intensity: [dl.color[0], dl.color[1], dl.color[2], dl.intensity],
-                        spot_dir_cos: [dl.spot_dir[0], dl.spot_dir[1], dl.spot_dir[2], dl.spot_cos],
-                        cell_flags: [dl.cell, 0, 0, 0],
-                    });
-                }
-            }
-            if !gpu_dyn_lights.is_empty() {
-                queue.write_buffer(
-                    &self.dyn_lights_buf,
-                    0,
-                    bytemuck::cast_slice(&gpu_dyn_lights),
-                );
-            }
+        // Unfold dynamic colored point/spot lights across Euclidean doorways & Non-Euclidean portals into target cells.
+        let dropped = pack_dynamic_lights(
+            scene.world,
+            Some(scene.camera.cell),
+            scene.dynamic_lights,
+            &mut self.dyn_lights_scratch,
+        );
+        if dropped > 0 && !self.warned_dyn_light_cap {
+            self.warned_dyn_light_cap = true;
+            eprintln!(
+                "manifold-render: warning: {dropped} dynamic light(s) dropped this frame: their cell images \
+                 do not fit the {MAX_GPU_DYN_LIGHTS}-entry GPU light table (warned once)"
+            );
+        }
+        self.dropped_dyn_lights = dropped;
+        let gpu_dyn_lights = &self.dyn_lights_scratch;
+        if !gpu_dyn_lights.is_empty() {
+            queue.write_buffer(&self.dyn_lights_buf, 0, bytemuck::cast_slice(gpu_dyn_lights));
         }
         let dyn_light_count = gpu_dyn_lights.len().min(MAX_GPU_DYN_LIGHTS) as u32;
 
@@ -1985,6 +1965,90 @@ fn create_storage_buf(device: &wgpu::Device, label: &str, bytes: &[u8]) -> wgpu:
     buf
 }
 
+/// Unfold `lights` into per-cell GPU entries (at most [`MAX_GPU_DYN_LIGHTS`]) written to `out`.
+/// Each light is unfolded through sight-passable portals into the cells its radius reaches and is
+/// added with all of those cell images or not at all, so a light is never cut off at a cell edge.
+/// When the table cannot hold every light, lights whose cell is fewer portal hops from `view_cell`
+/// go first (ties keep the caller's order). Returns the number of lights dropped.
+fn pack_dynamic_lights(
+    world: Option<&World>,
+    view_cell: Option<u32>,
+    lights: &[DynamicLightInput],
+    out: &mut Vec<GpuDynamicLight>,
+) -> usize {
+    let mut order: Vec<usize> = (0..lights.len()).collect();
+    let dropped = pack_dynamic_lights_in_order(world, lights, &order, out);
+    let (Some(w), Some(vc)) = (world, view_cell) else {
+        return dropped;
+    };
+    if dropped == 0 {
+        return 0;
+    }
+    // Overflow: rank lights by portal hops from the viewer and pack again.
+    let hops: std::collections::HashMap<u32, u32> =
+        manifold_core::topo::unfold(w, vc, 64, 4096, manifold_core::topo::pass_sight)
+            .into_iter()
+            .map(|u| (u.cell, u.depth))
+            .collect();
+    order.sort_by_key(|&i| hops.get(&lights[i].cell).copied().unwrap_or(u32::MAX));
+    pack_dynamic_lights_in_order(world, lights, &order, out)
+}
+
+fn pack_dynamic_lights_in_order(
+    world: Option<&World>,
+    lights: &[DynamicLightInput],
+    order: &[usize],
+    out: &mut Vec<GpuDynamicLight>,
+) -> usize {
+    out.clear();
+    let mut dropped = 0;
+    let mut images: Vec<GpuDynamicLight> = Vec::with_capacity(24);
+    for dl in order.iter().map(|&i| &lights[i]) {
+        if dl.intensity <= 1e-4 || dl.radius <= 0.05 {
+            continue;
+        }
+        images.clear();
+        if let Some(w) = world
+            && (dl.cell as usize) < w.len()
+        {
+            let depth = (dl.radius.ceil() as u32).clamp(1, 3);
+            let unfolded =
+                manifold_core::topo::unfold(w, dl.cell, depth, 24, manifold_core::topo::pass_sight);
+            for u in unfolded {
+                let inv = u.to_root.inverse();
+                let lp = inv.point([dl.pos[0], dl.pos[1]]);
+                // Skip cells the light cannot reach: the shader ignores points past the radius.
+                let nearest = [lp[0].clamp(0.0, 1.0), lp[1].clamp(0.0, 1.0)];
+                let gap = ((lp[0] - nearest[0]).powi(2) + (lp[1] - nearest[1]).powi(2)).sqrt();
+                if gap >= dl.radius {
+                    continue;
+                }
+                let lz = dl.pos[2] - u.to_root.dz;
+                let ld_xy = inv.dir([dl.spot_dir[0], dl.spot_dir[1]]);
+                images.push(GpuDynamicLight {
+                    pos_radius: [lp[0], lp[1], lz, dl.radius],
+                    color_intensity: [dl.color[0], dl.color[1], dl.color[2], dl.intensity],
+                    spot_dir_cos: [ld_xy[0], ld_xy[1], dl.spot_dir[2], dl.spot_cos],
+                    cell_flags: [u.cell, 0, 0, 0],
+                });
+            }
+        } else {
+            images.push(GpuDynamicLight {
+                pos_radius: [dl.pos[0], dl.pos[1], dl.pos[2], dl.radius],
+                color_intensity: [dl.color[0], dl.color[1], dl.color[2], dl.intensity],
+                spot_dir_cos: [dl.spot_dir[0], dl.spot_dir[1], dl.spot_dir[2], dl.spot_cos],
+                cell_flags: [dl.cell, 0, 0, 0],
+            });
+        }
+        if out.len() + images.len() > MAX_GPU_DYN_LIGHTS {
+            dropped += 1;
+            continue;
+        }
+        out.extend_from_slice(&images);
+    }
+    dropped
+}
+
 /// Copy `instances` into `out` in ascending cell order (stable, so same-cell order is kept).
 fn sort_instances_by_cell(instances: &[GpuMeshInst], out: &mut Vec<GpuMeshInst>) {
     out.clear();
@@ -2203,6 +2267,89 @@ mod tests {
         i.cell = cell;
         i.meta[3] = tag;
         i
+    }
+
+    fn grid_world(w: u32, h: u32) -> (World, manifold_core::Patch) {
+        use manifold_core::consts::{CEIL, mat};
+        let mut b = manifold_core::WorldBuilder::new();
+        let room = b.euclidean_room(w, h, 0.0, CEIL, mat::WHITE_TILE, mat::BRICK, mat::CEIL_TILE, false, 0);
+        (b.finish(manifold_core::world::LevelMeta::default()), room)
+    }
+
+    fn light_at(cell: u32, radius: f32) -> DynamicLightInput {
+        DynamicLightInput {
+            cell,
+            pos: [0.5, 0.5, 0.8],
+            color: [1.0, 0.8, 0.6],
+            intensity: 2.0,
+            radius,
+            spot_dir: [0.0; 3],
+            spot_cos: 0.0,
+        }
+    }
+
+    #[test]
+    fn dynamic_lights_are_packed_whole_or_not_at_all() {
+        let (world, room) = grid_world(8, 8);
+        let lights: Vec<DynamicLightInput> = (0..40)
+            .map(|k| light_at(room.at(k % 8, (k / 8) % 8), 2.5))
+            .collect();
+        let mut out = Vec::new();
+        let dropped = pack_dynamic_lights(Some(&world), None, &lights, &mut out);
+        assert!(out.len() <= MAX_GPU_DYN_LIGHTS);
+        assert!(dropped > 0, "40 large lights should overflow the table");
+
+        // Replay first-fit with each light's own image count: the packed table must be exactly
+        // the concatenation of the lights that fit.
+        let mut expect = Vec::new();
+        let mut expect_dropped = 0;
+        let mut single = Vec::new();
+        for l in &lights {
+            pack_dynamic_lights(Some(&world), None, std::slice::from_ref(l), &mut single);
+            assert!(!single.is_empty());
+            // Every image's cell is reachable within the radius (the centre cell is always included).
+            assert!(single.iter().any(|g| g.cell_flags[0] == l.cell));
+            if expect.len() + single.len() > MAX_GPU_DYN_LIGHTS {
+                expect_dropped += 1;
+            } else {
+                expect.extend_from_slice(&single);
+            }
+        }
+        assert_eq!(dropped, expect_dropped);
+        assert_eq!(bytemuck::cast_slice::<_, u8>(&out), bytemuck::cast_slice::<_, u8>(&expect));
+    }
+
+    #[test]
+    fn dynamic_lights_nearest_the_view_are_kept_first() {
+        let (world, room) = grid_world(40, 1);
+        // Two lights per cell, listed far-to-near; ~5 cell images each, so about half fit.
+        // `intensity` tags each light with its cell's x so the kept set can be read back.
+        let lights: Vec<DynamicLightInput> = (0..80u32)
+            .rev()
+            .map(|k| DynamicLightInput {
+                intensity: 1.0 + (k / 2) as f32,
+                ..light_at(room.at(k / 2, 0), 2.4)
+            })
+            .collect();
+        let mut out = Vec::new();
+        let dropped = pack_dynamic_lights(Some(&world), Some(room.at(0, 0)), &lights, &mut out);
+        assert!(dropped > 0);
+        let kept_x: std::collections::BTreeSet<u32> =
+            out.iter().map(|g| (g.color_intensity[3] - 1.0) as u32).collect();
+        let max_kept = *kept_x.last().unwrap();
+        // Kept lights are exactly the nearest ones: x = 0..=max_kept with no gaps, far ones dropped.
+        assert_eq!(kept_x, (0..=max_kept).collect());
+        assert!(max_kept < 39);
+    }
+
+    #[test]
+    fn dynamic_light_skips_cells_beyond_its_radius() {
+        let (world, room) = grid_world(8, 1);
+        let mut out = Vec::new();
+        pack_dynamic_lights(Some(&world), None, &[light_at(room.at(0, 0), 1.2)], &mut out);
+        // From the middle of cell 0 a radius of 1.2 reaches cells 0 and 1 only (cell 2 starts 1.5 away).
+        let cells: Vec<u32> = out.iter().map(|g| g.cell_flags[0]).collect();
+        assert_eq!(cells, vec![room.at(0, 0), room.at(1, 0)]);
     }
 
     #[test]
