@@ -877,7 +877,7 @@ impl LevelBlueprint {
         }
 
         let mut sky = self.sky;
-        if self.rooms.iter().any(|r| r.open_sky || r.ceil_mat == "sky") {
+        if builder.cells.iter().any(|c| c.ceil_mat == mat::SKY) {
             sky.enabled = true;
         }
 

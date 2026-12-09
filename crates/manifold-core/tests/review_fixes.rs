@@ -455,3 +455,11 @@ fn misspelled_blueprint_field_is_an_error() {
     let e = compile_err(&REF_BASE.replace("depth = 1", "depth = 1\nceiling_mat = \"sky\""));
     assert!(e.contains("ceiling_mat"), "{e}");
 }
+
+#[test]
+fn sky_is_enabled_for_any_spelling_of_the_sky_material() {
+    for spelling in ["sky", "Sky", " open_sky ", "SKY"] {
+        let world = compile(&REF_BASE.replace("depth = 1", &format!("depth = 1\nceil_mat = \"{spelling}\"")));
+        assert!(world.meta.sky.enabled, "ceil_mat = {spelling:?} must enable the sun and sky");
+    }
+}
