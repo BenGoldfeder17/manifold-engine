@@ -188,6 +188,10 @@ fn fs_rcas_sharpen(in: VsOut) -> @location(0) vec4<f32> {
 
   // Negative lobe weight attenuated at high contrast edges to prevent ringing halos.
   let lobe = -0.18 * sharp * (1.0 - clamp(contrast, 0.0, 0.85));
-  let out_c = clamp((e + lobe * (n + s + w + ea)) / (1.0 + 4.0 * lobe), mn * vec3<f32>(0.9), mx * vec3<f32>(1.1) + vec3<f32>(0.02));
+  let sharpened = (e + lobe * (n + s + w + ea)) / (1.0 + 4.0 * lobe);
+  // Clamp per channel to the 5-tap neighbourhood (a luma-only clamp would desaturate colour).
+  let cmin = min(e, min(min(n, s), min(w, ea)));
+  let cmax = max(e, max(max(n, s), max(w, ea)));
+  let out_c = clamp(sharpened, cmin * 0.9, cmax * 1.1 + vec3<f32>(0.02));
   return vec4<f32>(max(out_c, vec3<f32>(0.0)), 1.0);
 }

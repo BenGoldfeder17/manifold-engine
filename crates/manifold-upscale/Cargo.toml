@@ -21,5 +21,8 @@ wgpu = { workspace = true }
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true }
 
+[dev-dependencies]
+naga = { workspace = true }
+
 [build-dependencies]
 cc = { workspace = true }

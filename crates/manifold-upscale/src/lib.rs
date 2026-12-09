@@ -736,6 +736,18 @@ mod tests {
     }
 
     #[test]
+    fn tsr_rcas_shader_validates_with_naga() {
+        let module = naga::front::wgsl::parse_str(include_str!("tsr_rcas.wgsl"))
+            .unwrap_or_else(|e| panic!("WGSL parse error in tsr_rcas:\n{e}"));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("Naga validation error in tsr_rcas:\n{e:?}"));
+    }
+
+    #[test]
     fn vendor_detection_identifies_nvidia_amd_apple_intel() {
         assert_eq!(GpuVendor::from_id(0x10DE, wgpu::Backend::Dx12), GpuVendor::Nvidia);
         assert_eq!(GpuVendor::from_id(0x1002, wgpu::Backend::Vulkan), GpuVendor::Amd);
