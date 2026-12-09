@@ -358,3 +358,100 @@ fn euclidean_check_detects_rotation_mismatch() {
     let emb = manifold_core::EuclideanEmbedding::from_world(&world, a);
     assert!(!emb.is_strictly_euclidean, "a 180-degree turn about a shared corner is not Euclidean");
 }
+
+fn compile_err(src: &str) -> String {
+    match LevelBlueprint::from_toml_str(src) {
+        Err(e) => e,
+        Ok(bp) => bp.compile().err().unwrap_or_else(|| panic!("expected an error for:\n{src}")),
+    }
+}
+
+const REF_BASE: &str = r#"
+name = "refs"
+spawn = { room = "a", x = 0.5, y = 0.5 }
+[[rooms]]
+id = "a"
+width = 2
+depth = 1
+"#;
+
+#[test]
+fn door_on_an_unconnected_wall_is_an_error() {
+    let e = compile_err(&format!(
+        "{REF_BASE}\n[[doors]]\nid = \"d1\"\nroom = \"a\"\nside = \"east\"\n"
+    ));
+    assert!(e.contains("d1"), "{e}");
+}
+
+#[test]
+fn rule_referencing_unknown_ids_is_an_error() {
+    let e = compile_err(&format!(
+        r#"{REF_BASE}
+[[rules]]
+id = "r1"
+when = {{ type = "on_trigger_entered", trigger_id = "nope_trigger" }}
+actions = [{{ type = "open_door", door_id = "nope_door" }}, {{ type = "set_npc_behavior", npc_id = "nope_npc", behavior = "idle" }}]
+"#
+    ));
+    for needle in ["nope_trigger", "nope_door", "nope_npc"] {
+        assert!(e.contains(needle), "missing {needle} in: {e}");
+    }
+}
+
+#[test]
+fn constraint_and_dialogue_references_are_checked() {
+    let e = compile_err(&format!(
+        r#"{REF_BASE}
+[[constraints]]
+id = "c1"
+kind = "distance_rope"
+actor_a = "ghost_actor"
+anchor_room = "a"
+anchor_x = 0.5
+anchor_y = 0.5
+
+[[npcs]]
+id = "n1"
+name = "N"
+room = "a"
+x = 0.5
+y = 0.5
+mesh_asset = "npc_guard"
+[[npcs.dialogue]]
+id = "root"
+text = "hi"
+[[npcs.dialogue.choices]]
+label = "go"
+next_node = "missing_node"
+"#
+    ));
+    assert!(e.contains("ghost_actor"), "{e}");
+    assert!(e.contains("missing_node"), "{e}");
+}
+
+#[test]
+fn duplicate_ids_are_an_error() {
+    let e = compile_err(&format!(
+        r#"{REF_BASE}
+[[actors]]
+id = "x"
+archetype = "static_prop"
+room = "a"
+x = 0.5
+y = 0.5
+[[actors]]
+id = "x"
+archetype = "static_prop"
+room = "a"
+x = 1.5
+y = 0.5
+"#
+    ));
+    assert!(e.contains("duplicate actor id 'x'"), "{e}");
+}
+
+#[test]
+fn misspelled_blueprint_field_is_an_error() {
+    let e = compile_err(&REF_BASE.replace("depth = 1", "depth = 1\nceiling_mat = \"sky\""));
+    assert!(e.contains("ceiling_mat"), "{e}");
+}
