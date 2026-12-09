@@ -202,6 +202,7 @@ pub struct BlueprintLightDef {
     pub room: String,
     pub x: f32,
     pub y: f32,
+    /// Height above the room floor at `(x, y)` (cell units).
     #[serde(default = "default_light_z")]
     pub z: f32,
     pub color: [f32; 3],
@@ -377,6 +378,7 @@ pub struct BlueprintForceFieldDef {
     pub room: String,
     pub x: f32,
     pub y: f32,
+    /// Height of the field's base above the room floor at `(x, y)` (cell units).
     #[serde(default)]
     pub z: f32,
     #[serde(default = "default_field_radius")]
@@ -400,6 +402,7 @@ pub struct BlueprintConstraintDef {
     pub anchor_room: String,
     pub anchor_x: f32,
     pub anchor_y: f32,
+    /// Anchor height above the room floor at `(anchor_x, anchor_y)` (cell units).
     #[serde(default)]
     pub anchor_z: f32,
     #[serde(default = "default_scale_one")]
@@ -701,6 +704,8 @@ impl LevelBlueprint {
         };
 
         let spawn = resolve_pose(&self.spawn)?;
+        // Heights of lights, force fields and constraint anchors are authored relative to the
+        // room floor; the compiled world stores chart heights.
 
         let mut exits = Vec::new();
         for ex in &self.exits {
@@ -800,7 +805,7 @@ impl LevelBlueprint {
             lights.push(DynamicLightDef {
                 id: l.id.clone(),
                 cell: pose.cell,
-                pos: [pose.x, pose.y, l.z],
+                pos: [pose.x, pose.y, builder.cell(pose.cell).floor.at(pose.x, pose.y) + l.z],
                 color: l.color,
                 intensity: l.intensity,
                 radius: l.radius,
@@ -870,7 +875,7 @@ impl LevelBlueprint {
                 id: ff.id.clone(),
                 kind: ff.kind,
                 cell: pose.cell,
-                pos: [pose.x, pose.y, ff.z],
+                pos: [pose.x, pose.y, builder.cell(pose.cell).floor.at(pose.x, pose.y) + ff.z],
                 radius: ff.radius,
                 height: ff.height,
                 strength: ff.strength,
@@ -892,7 +897,7 @@ impl LevelBlueprint {
                 actor_a: c.actor_a.clone(),
                 actor_b: c.actor_b.clone(),
                 anchor_cell: pose.cell,
-                anchor_pos: [pose.x, pose.y, c.anchor_z],
+                anchor_pos: [pose.x, pose.y, builder.cell(pose.cell).floor.at(pose.x, pose.y) + c.anchor_z],
                 rest_length: c.rest_length,
                 stiffness: c.stiffness,
                 damping: c.damping,

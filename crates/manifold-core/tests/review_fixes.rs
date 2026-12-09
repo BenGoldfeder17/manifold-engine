@@ -499,3 +499,50 @@ fn exit_on_a_connected_wall_is_an_error() {
     let e = compile_err(&format!("{TWO_ROOMS}\n[[exits]]\nroom = \"a\"\nside = \"east\"\n"));
     assert!(e.contains("already has a connection"), "{e}");
 }
+
+#[test]
+fn light_field_and_anchor_heights_are_relative_to_the_room_floor() {
+    let world = compile(
+        r#"
+name = "raised"
+spawn = { room = "a", x = 0.5, y = 0.5 }
+[[rooms]]
+id = "a"
+width = 1
+depth = 1
+floor_z = 2.0
+ceil_z = 3.4
+[[actors]]
+id = "orb"
+archetype = "static_prop"
+room = "a"
+x = 0.5
+y = 0.5
+[[lights]]
+id = "l"
+room = "a"
+x = 0.5
+y = 0.5
+color = [1.0, 1.0, 1.0]
+[[force_fields]]
+id = "f"
+kind = "jump_pad"
+room = "a"
+x = 0.5
+y = 0.5
+z = 0.1
+strength = 3.0
+[[constraints]]
+id = "c"
+kind = "distance_rope"
+actor_a = "orb"
+anchor_room = "a"
+anchor_x = 0.5
+anchor_y = 0.5
+anchor_z = 1.0
+"#,
+    );
+    assert!((world.meta.lights[0].pos[2] - 2.85).abs() < 1e-5, "{:?}", world.meta.lights[0].pos);
+    assert!((world.meta.force_fields[0].pos[2] - 2.1).abs() < 1e-5);
+    assert!((world.meta.constraints[0].anchor_pos[2] - 3.0).abs() < 1e-5);
+}
