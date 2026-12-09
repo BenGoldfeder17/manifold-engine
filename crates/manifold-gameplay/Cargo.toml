@@ -1,0 +1,18 @@
+[package]
+name = "manifold-gameplay"
+description = "Unreal-inspired gameplay framework for LLMs: LevelManager, Portal 3D Physics, Rules/Triggers/Doors, VFX Particles, Actors, CharacterController, Portal AI, and GameSession."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+manifold-core = { workspace = true }
+manifold-light = { workspace = true }
+manifold-procgen = { workspace = true }
+manifold-assets = { workspace = true }
+manifold-audio = { workspace = true }
+manifold-physics = { workspace = true }
+manifold-ui = { workspace = true }
+manifold-render = { workspace = true }
+serde = { workspace = true }
+toml = { workspace = true }

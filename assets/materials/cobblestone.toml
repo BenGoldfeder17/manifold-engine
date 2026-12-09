@@ -1,0 +1,25 @@
+id = 10
+slug = "cobblestone"
+category = "masonry"
+display_name = "Courtyard Cut-Stone Pavers"
+base_color = [
+    0.43,
+    0.44,
+    0.46,
+]
+secondary_color = [
+    0.21,
+    0.22,
+    0.24,
+]
+roughness = 0.75
+metallic = 0.0
+normal_strength = 2.5
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/cobblestone_albedo.png"
+normal_map = "textures/cobblestone_normal.png"
+orm_map = "textures/cobblestone_orm.png"

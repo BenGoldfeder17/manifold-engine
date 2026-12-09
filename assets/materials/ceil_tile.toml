@@ -1,0 +1,25 @@
+id = 3
+slug = "ceil_tile"
+category = "interior"
+display_name = "Acoustic Drop-Ceiling & Luminaire"
+base_color = [
+    0.74,
+    0.73,
+    0.7,
+]
+secondary_color = [
+    0.52,
+    0.53,
+    0.55,
+]
+roughness = 0.88
+metallic = 0.0
+normal_strength = 1.2
+emissive = [
+    1.0,
+    0.96,
+    0.86,
+]
+albedo_map = "textures/ceil_tile_albedo.png"
+normal_map = "textures/ceil_tile_normal.png"
+orm_map = "textures/ceil_tile_orm.png"

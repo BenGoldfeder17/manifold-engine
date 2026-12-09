@@ -1,0 +1,13 @@
+[package]
+name = "manifold-audio"
+description = "Centralized Audio Center for Manifold Engine: Music/Ambience/SFX/UI mix buses, crossfading soundtrack & ambient decks, 3D portal-spatialized WAV/OGG playback, and procedural DSP."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+manifold-core = { workspace = true }
+cpal = { workspace = true }
+lewton = { workspace = true }
+serde = { workspace = true }
+toml = { workspace = true }

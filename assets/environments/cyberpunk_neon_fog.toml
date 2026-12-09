@@ -1,0 +1,39 @@
+id = "cyberpunk_neon_fog"
+display_name = "Cyberpunk Neon Smog"
+description = "High-contrast magenta-cyan twilight haze for sci-fi facilities"
+post_profile = "high_contrast_sci_fi"
+fog_color = [
+    0.03,
+    0.06,
+    0.11,
+]
+fog_density = 0.055
+light_color = [
+    0.78,
+    0.95,
+    1.0,
+]
+
+[sky]
+enabled = true
+zenith_color = [
+    0.04,
+    0.03,
+    0.12,
+]
+horizon_color = [
+    0.24,
+    0.08,
+    0.28,
+]
+sun_dir = [
+    0.25,
+    0.65,
+    0.7167635,
+]
+sun_color = [
+    0.45,
+    0.85,
+    1.0,
+]
+sun_intensity = 1.15

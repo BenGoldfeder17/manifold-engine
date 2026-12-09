@@ -1,0 +1,323 @@
+// Pass 1: Primary Ray Tracer & G-Buffer Generator (`32 bytes/sample` MRT).
+// Precede with `manifold_core::wgsl::prelude()` and `march.wgsl`.
+
+struct RenderUniforms {
+  // xyz = camera eye in start cell, w = tan(fov_y * 0.5)
+  cam_pos_tan: vec4<f32>,
+  // xyz = camera forward, w = aspect
+  cam_fwd_aspect: vec4<f32>,
+  // xyz = camera right (mirror-adjusted), w = jitter_x (render px)
+  cam_right_jx: vec4<f32>,
+  // xyz = camera up, w = jitter_y (render px)
+  cam_up_jy: vec4<f32>,
+  // xyz = prev camera eye in current start cell chart, w = prev tan(fov_y * 0.5)
+  prev_pos_tan: vec4<f32>,
+  prev_fwd_aspect: vec4<f32>,
+  prev_right: vec4<f32>,
+  prev_up_valid: vec4<f32>,
+  // xy = render_w, render_h; zw = output_w, output_h
+  res_info: vec4<f32>,
+  // x = start_cell, y = cell_count, z = sprite_count, w = mesh_inst_count
+  counts: vec4<u32>,
+  // x = quality (0..3), y = debug_view (0..10), z = frame_index, w = view_flags (bit0=mirror, bit1=sky_enabled, bit2=flashlight_on)
+  mode_flags: vec4<u32>,
+  // rgb = fog_color, w = fog_density
+  fog_info: vec4<f32>,
+  // rgb = area_light_color, w = time_secs
+  light_time: vec4<f32>,
+  // rgb = sky_zenith, w = sun_intensity
+  sky_zenith: vec4<f32>,
+  // rgb = sky_horizon, w = flashlight_range
+  sky_horizon: vec4<f32>,
+  // xyz = sun_dir (unit), w = flashlight_spot_cos
+  sun_dir: vec4<f32>,
+  // rgb = sun_color, w = flashlight_intensity
+  sun_color: vec4<f32>,
+}
+
+@group(0) @binding(0) var<uniform> u: RenderUniforms;
+@group(0) @binding(1) var<storage, read> cells: array<Cell>;
+@group(0) @binding(2) var<storage, read> sprites: array<Sprite>;
+@group(0) @binding(3) var t_sprite_atlas: texture_2d<f32>;
+@group(0) @binding(4) var<storage, read> mesh_nodes: array<GpuBvhNode>;
+@group(0) @binding(5) var<storage, read> mesh_tris: array<GpuMeshTri>;
+@group(0) @binding(6) var<storage, read> mesh_insts: array<GpuMeshInst>;
+
+struct VsOut {
+  @builtin(position) pos: vec4<f32>,
+}
+
+@vertex
+fn vs_gbuffer(@builtin(vertex_index) vi: u32) -> VsOut {
+  let x = f32(i32(vi & 1u) * 4 - 1);
+  let y = f32(i32(vi >> 1u) * 4 - 1);
+  var o: VsOut;
+  o.pos = vec4<f32>(x, y, 0.0, 1.0);
+  return o;
+}
+
+struct GbufferOut {
+  @location(0) pos_t: vec4<f32>,      // Rgba32Float (16B): hit pos in hit cell's chart + unfolded ray t
+  @location(1) ids: vec2<u32>,        // Rg32Uint    ( 8B): x = cell_id (or tri_idx<<8 | cell), y = surf | (index<<4) | (part<<12) | (mirrored<<15) | (extra<<16)
+  @location(2) norm_mot: vec4<f32>,   // Rgba16Float ( 8B): xy = oct/clamped normal.xy (z sign in ids bit14), zw = motion vector (prev_uv - cur_uv)
+}
+
+fn encode_oct_normal(n: vec3<f32>) -> vec2<f32> {
+  let inv = 1.0 / max(abs(n.x) + abs(n.y) + abs(n.z), 1.0e-6);
+  var p = n.xy * inv;
+  if (n.z < 0.0) {
+    p = (1.0 - abs(p.yx)) * vec2<f32>(select(-1.0, 1.0, p.x >= 0.0), select(-1.0, 1.0, p.y >= 0.0));
+  }
+  return p;
+}
+
+@fragment
+fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
+  let rw = max(u.res_info.x, 1.0);
+  let rh = max(u.res_info.y, 1.0);
+  let jx = u.cam_right_jx.w;
+  let jy = u.cam_up_jy.w;
+
+  let sample_px = frag.xy + vec2<f32>(jx, jy);
+  let ndc_x = (sample_px.x / rw) * 2.0 - 1.0;
+  let ndc_y = 1.0 - (sample_px.y / rh) * 2.0;
+
+  let tan_half = u.cam_pos_tan.w;
+  let aspect = u.cam_fwd_aspect.w;
+  let primary_dir = normalize(
+    u.cam_fwd_aspect.xyz
+    + (u.cam_right_jx.xyz * (ndc_x * aspect) + u.cam_up_jy.xyz * ndc_y) * tan_half
+  );
+
+  var cell = u.counts.x;
+  var o = u.cam_pos_tan.xyz;
+  var d = primary_dir;
+  var t_total = 0.0;
+  let start_mirrored = (u.mode_flags.w & 1u) != 0u;
+  var mirrored = start_mirrored;
+  var basis_e1 = vec2<f32>(1.0, 0.0);
+  var just_crossed = false;
+  var entry_edge = 0u;
+  var back_n = vec3<f32>(0.0);
+  var portal_steps = 0u;
+
+  var hit_surf = SURF_MISS;
+  var hit_cell = cell;
+  var hit_pos = o;
+  var hit_n = vec3<f32>(0.0, 0.0, 1.0);
+  var hit_index = 255u;
+  var hit_part = 0u;
+  var hit_extra = 0u;
+  var hit_t = 60.0;
+
+  // Single state-machine loop driving BOTH portal cell marching and stackless 3D mesh BVH traversal!
+  var state = WALK_CELL;
+  var cur_step: CellStepOut;
+  var inst_cursor = 0u;
+  var active_inst = 0u;
+  var bvh_node = BVH_SENTINEL;
+  var local_o = vec3<f32>(0.0);
+  var local_d = vec3<f32>(0.0, 0.0, 1.0);
+
+  let inst_count = u.counts.w;
+  let cell_count = u.counts.y;
+  let t_max = 60.0;
+
+  for (var iter: i32 = 0; iter < 384; iter = iter + 1) {
+    if (cell >= cell_count) {
+      break;
+    }
+
+    if (state == WALK_CELL) {
+      cur_step = march_cell_step(
+        cell, o, d, just_crossed, entry_edge, back_n,
+        true, 0u, u.counts.z, t_total, mirrored
+      );
+      if (cur_step.hit_entry) {
+        hit_surf = cur_step.surf;
+        hit_cell = cell;
+        hit_pos = o;
+        hit_n = cur_step.n;
+        hit_index = cur_step.index;
+        hit_part = cur_step.part;
+        hit_extra = portal_steps & 0xFFu;
+        hit_t = t_total;
+        break;
+      }
+      if (inst_count > 0u) {
+        inst_cursor = 0u;
+        state = WALK_SCAN_INST;
+        continue;
+      }
+    } else if (state == WALK_SCAN_INST) {
+      var found_inst = false;
+      for (var scan: u32 = 0u; scan < 16u; scan = scan + 1u) {
+        if (inst_cursor >= inst_count) { break; }
+        let idx = inst_cursor;
+        inst_cursor = inst_cursor + 1u;
+        let inst = mesh_insts[idx];
+        if (inst.cell != cell) { continue; }
+        if (ray_aabb_overlap(o, d, inst.cell_aabb_min, inst.cell_aabb_max, cur_step.best_t)) {
+          active_inst = idx;
+          bvh_node = inst.bvh_root;
+          local_o = vec3<f32>(
+            dot(inst.c2l_row0.xyz, o) + inst.c2l_row0.w,
+            dot(inst.c2l_row1.xyz, o) + inst.c2l_row1.w,
+            dot(inst.c2l_row2.xyz, o) + inst.c2l_row2.w,
+          );
+          local_d = vec3<f32>(
+            dot(inst.c2l_row0.xyz, d),
+            dot(inst.c2l_row1.xyz, d),
+            dot(inst.c2l_row2.xyz, d),
+          );
+          state = WALK_MESH_BVH;
+          found_inst = true;
+          break;
+        }
+      }
+      if (found_inst) {
+        continue;
+      }
+      // Finished testing all 3D mesh instances in `cell`: resolve cell hit or cross portal!
+    } else {
+      // WALK_MESH_BVH: traverse up to 8 BVH nodes per outer iteration
+      let inst = mesh_insts[active_inst];
+      for (var bi: u32 = 0u; bi < 8u; bi = bi + 1u) {
+        if (bvh_node == BVH_SENTINEL) {
+          state = WALK_SCAN_INST;
+          break;
+        }
+        let node = mesh_nodes[bvh_node];
+        if (!ray_aabb_overlap(local_o, local_d, node.aabb_min, node.aabb_max, cur_step.best_t)) {
+          bvh_node = node.miss_skip;
+          continue;
+        }
+        let tri_cnt = node.leaf_info >> 24u;
+        if (tri_cnt == 0u) {
+          bvh_node = bvh_node + 1u;
+          continue;
+        }
+        let first_tri = node.leaf_info & 0x00FFFFFFu;
+        for (var ti: u32 = 0u; ti < 2u; ti = ti + 1u) {
+          if (ti >= tri_cnt) { break; }
+          let tri_idx = first_tri + ti;
+          let tri = mesh_tris[tri_idx];
+          let th = ray_tri_hit(local_o, local_d, tri.v0, tri.e1, tri.e2, cur_step.best_t);
+          if (th.x > 0.0) {
+            cur_step.best_t = th.x;
+            cur_step.hit_inside = true;
+            cur_step.surf = SURF_MESH;
+            cur_step.index = active_inst & 0xFFu;
+            cur_step.part = u32(clamp(th.y * 255.0, 0.0, 255.0));
+            cur_step.extra = u32(clamp(th.z * 63.0, 0.0, 63.0)) | ((tri_idx & 0x1FFFu) << 6u);
+            let ln = oct_decode_snorm16(tri.uvs.w);
+            var wn = normalize(vec3<f32>(
+              inst.c2l_row0.x * ln.x + inst.c2l_row1.x * ln.y + inst.c2l_row2.x * ln.z,
+              inst.c2l_row0.y * ln.x + inst.c2l_row1.y * ln.y + inst.c2l_row2.y * ln.z,
+              inst.c2l_row0.z * ln.x + inst.c2l_row1.z * ln.y + inst.c2l_row2.z * ln.z,
+            ));
+            if (dot(wn, d) > 0.0) { wn = -wn; }
+            cur_step.n = wn;
+          }
+        }
+        bvh_node = node.miss_skip;
+      }
+      continue;
+    }
+
+    // Commit interior hit or step across the portal boundary
+    if (cur_step.hit_inside) {
+      if (t_total + cur_step.best_t <= t_max) {
+        hit_surf = cur_step.surf;
+        hit_cell = cell;
+        hit_pos = o + d * cur_step.best_t;
+        hit_n = cur_step.n;
+        hit_index = cur_step.index;
+        hit_part = cur_step.part;
+        hit_extra = cur_step.extra;
+        hit_t = t_total + cur_step.best_t;
+      }
+      break;
+    }
+
+    if (cur_step.t_exit >= BIG_T * 0.5 || t_total + cur_step.t_exit > t_max || portal_steps >= u32(MAX_RAY_STEPS)) {
+      break;
+    }
+
+    t_total = t_total + cur_step.t_exit;
+    o = o + d * cur_step.t_exit;
+    let e = cur_step.exit_edge;
+    let c = cells[cell];
+    let to_cell = c.e_to[e];
+    if (to_cell == NO_CELL) {
+      hit_surf = SURF_VOID;
+      hit_cell = cell;
+      hit_pos = o;
+      let en = edge_n(e);
+      hit_n = vec3<f32>(-en.x, -en.y, 0.0);
+      hit_index = e;
+      hit_t = t_total;
+      break;
+    }
+    let einfo = c.e_info[e];
+    let e2 = edge_to_edge(einfo);
+    let flip = edge_flip(einfo);
+    let new_xy = snap_to_edge(cross_point(e, e2, flip, o.xy), e2);
+    let new_dxy = cross_dir(e, e2, flip, d.xy);
+    basis_e1 = cross_dir(e, e2, flip, basis_e1);
+    o = vec3<f32>(new_xy.x, new_xy.y, o.z + c.e_dz[e]);
+    d = vec3<f32>(new_dxy.x, new_dxy.y, d.z);
+    mirrored = mirrored != flip;
+    cell = to_cell;
+    portal_steps = portal_steps + 1u;
+    just_crossed = true;
+    entry_edge = e2;
+    let bn = edge_n(e2);
+    back_n = vec3<f32>(bn.x, bn.y, 0.0);
+    state = WALK_CELL;
+  }
+
+  // Portal-unfolded reprojection motion vector (`prev_uv - cur_uv` in UV [0..1] units):
+  // In unfolded start-cell Euclidean chart, the hit lies directly at `cam_pos + primary_dir * hit_t`!
+  var mv = vec2<f32>(0.0, 0.0);
+  if (u.prev_up_valid.w > 0.5) {
+    let unfolded_hit = u.cam_pos_tan.xyz + primary_dir * hit_t;
+    let rel = unfolded_hit - u.prev_pos_tan.xyz;
+    let pz = dot(rel, u.prev_fwd_aspect.xyz);
+    if (pz > 1.0e-3) {
+      let ptan = max(u.prev_pos_tan.w, 1.0e-4);
+      let pasp = max(u.prev_fwd_aspect.w, 1.0e-4);
+      let p_ndc_x = dot(rel, u.prev_right.xyz) / (pz * ptan * pasp);
+      let p_ndc_y = dot(rel, u.prev_up_valid.xyz) / (pz * ptan);
+      let prev_uv = vec2<f32>(0.5 * (p_ndc_x + 1.0), 0.5 * (1.0 - p_ndc_y));
+      let cur_uv = frag.xy / vec2<f32>(rw, rh);
+      mv = prev_uv - cur_uv;
+    } else {
+      mv = vec2<f32>(16.0, 16.0);
+    }
+  }
+
+  let rot_vec = select(basis_e1, -basis_e1, mirrored != start_mirrored);
+  var rot_code: u32 = 0u;
+  if (rot_vec.y > 0.5) { rot_code = 1u; }
+  else if (rot_vec.x < -0.5) { rot_code = 2u; }
+  else if (rot_vec.y < -0.5) { rot_code = 3u; }
+
+  let packed_x = (hit_cell & 0xFFFFu)
+    | ((portal_steps & 0x3Fu) << 16u)
+    | ((rot_code & 3u) << 22u)
+    | ((hit_part & 0xFFu) << 24u);
+
+  let packed_y = (hit_surf & 0xFu)
+    | ((hit_index & 0xFFu) << 4u)
+    | (select(0u, 1u, mirrored) << 12u)
+    | ((hit_extra & 0x7FFFFu) << 13u);
+
+  let oct_n = encode_oct_normal(hit_n);
+
+  var out: GbufferOut;
+  out.pos_t = vec4<f32>(hit_pos, hit_t);
+  out.ids = vec2<u32>(packed_x, packed_y);
+  out.norm_mot = vec4<f32>(oct_n.x, oct_n.y, mv.x, mv.y);
+  return out;
+}

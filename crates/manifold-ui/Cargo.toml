@@ -1,0 +1,12 @@
+[package]
+name = "manifold-ui"
+description = "Interactive pure-Rust RGBA8 UI & HUD system for Manifold Engine: Pause Menu, Level Select, Audio Center & Ray-Tracing Settings, Health/Ammo/Inventory HUD, and Dialogue Boxes."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+manifold-core = { workspace = true }
+manifold-assets = { workspace = true }
+manifold-audio = { workspace = true }
+serde = { workspace = true }

@@ -1,0 +1,193 @@
+// Cross-Vendor Temporal Super Resolution (FSR/TSR-class) + AMD FidelityFX RCAS Sharpening.
+// Runs natively on AMD (Vulkan/DX12), NVIDIA (Vulkan/DX12), Apple Silicon (Metal), and Intel.
+
+struct UpscaleUniforms {
+  // xy = output size, zw = render size
+  sizes: vec4<f32>,
+  // x = history_valid (0 or 1), y = sharpness (0..1), z = blend_base (0.85..0.94), w = reset (0 or 1)
+  params: vec4<f32>,
+}
+
+@group(0) @binding(0) var<uniform> u: UpscaleUniforms;
+@group(0) @binding(1) var t_color: texture_2d<f32>;
+@group(0) @binding(2) var t_depth: texture_2d<f32>;
+@group(0) @binding(3) var t_motion: texture_2d<f32>;
+@group(0) @binding(4) var t_history: texture_2d<f32>;
+@group(0) @binding(5) var s_linear: sampler;
+
+struct VsOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) uv: vec2<f32>,
+}
+
+@vertex
+fn vs_fullscreen(@builtin(vertex_index) vi: u32) -> VsOut {
+  let x = f32(i32(vi & 1u) * 4 - 1);
+  let y = f32(i32(vi >> 1u) * 4 - 1);
+  var o: VsOut;
+  o.pos = vec4<f32>(x, y, 0.0, 1.0);
+  o.uv = vec2<f32>(0.5 * (x + 1.0), 0.5 * (1.0 - y));
+  return o;
+}
+
+fn rgb_to_ycocg(c: vec3<f32>) -> vec3<f32> {
+  let y = 0.25 * c.r + 0.5 * c.g + 0.25 * c.b;
+  let co = 0.5 * c.r - 0.5 * c.b;
+  let cg = -0.25 * c.r + 0.5 * c.g - 0.25 * c.b;
+  return vec3<f32>(y, co, cg);
+}
+
+fn ycocg_to_rgb(c: vec3<f32>) -> vec3<f32> {
+  let tmp = c.x - c.z;
+  return max(vec3<f32>(tmp + c.y, c.x + c.z, tmp - c.y), vec3<f32>(0.0));
+}
+
+fn karis_weight(c: vec3<f32>) -> f32 {
+  let luma = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+  return 1.0 / (1.0 + max(luma, 0.0));
+}
+
+// 5-tap Catmull-Rom bicubic history fetch for crisp temporal reconstruction.
+fn sample_history_catmull_rom(uv: vec2<f32>, tex_size: vec2<f32>) -> vec3<f32> {
+  let sample_pos = uv * tex_size;
+  let tc1 = floor(sample_pos - 0.5) + 0.5;
+  let f = sample_pos - tc1;
+  let f2 = f * f;
+  let f3 = f2 * f;
+
+  let w0 = f2 - 0.5 * (f3 + f);
+  let w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+  let w3 = 0.5 * (f3 - f2);
+  let w2 = 1.0 - w0 - w1 - w3;
+
+  let w12 = w1 + w2;
+  let offset12 = w2 / max(w12, vec2<f32>(1.0e-5));
+
+  let tc0 = (tc1 - 1.0) / tex_size;
+  let tc3 = (tc1 + 2.0) / tex_size;
+  let tc12 = (tc1 + offset12) / tex_size;
+
+  var sum = vec3<f32>(0.0);
+  var wsum = 0.0;
+
+  let s0 = textureSampleLevel(t_history, s_linear, vec2<f32>(tc12.x, tc0.y), 0.0).rgb;
+  let s1 = textureSampleLevel(t_history, s_linear, vec2<f32>(tc0.x, tc12.y), 0.0).rgb;
+  let s2 = textureSampleLevel(t_history, s_linear, vec2<f32>(tc12.x, tc12.y), 0.0).rgb;
+  let s3 = textureSampleLevel(t_history, s_linear, vec2<f32>(tc3.x, tc12.y), 0.0).rgb;
+  let s4 = textureSampleLevel(t_history, s_linear, vec2<f32>(tc12.x, tc3.y), 0.0).rgb;
+
+  let cw0 = w12.x * w0.y;
+  let cw1 = w0.x * w12.y;
+  let cw2 = w12.x * w12.y;
+  let cw3 = w3.x * w12.y;
+  let cw4 = w12.x * w3.y;
+
+  sum = s0 * cw0 + s1 * cw1 + s2 * cw2 + s3 * cw3 + s4 * cw4;
+  wsum = cw0 + cw1 + cw2 + cw3 + cw4;
+  return max(sum / max(wsum, 1.0e-5), vec3<f32>(0.0));
+}
+
+@fragment
+fn fs_bilinear(in: VsOut) -> @location(0) vec4<f32> {
+  let col = textureSampleLevel(t_color, s_linear, in.uv, 0.0).rgb;
+  return vec4<f32>(max(col, vec3<f32>(0.0)), 1.0);
+}
+
+@fragment
+fn fs_tsr_accumulate(in: VsOut) -> @location(0) vec4<f32> {
+  let rsize = max(u.sizes.zw, vec2<f32>(1.0));
+  let osize = max(u.sizes.xy, vec2<f32>(1.0));
+  let cur = max(textureSampleLevel(t_color, s_linear, in.uv, 0.0).rgb, vec3<f32>(0.0));
+
+  if (u.params.x < 0.5 || u.params.w > 0.5) {
+    return vec4<f32>(cur, 1.0);
+  }
+
+  let rdim = vec2<i32>(i32(rsize.x), i32(rsize.y));
+  let center_i = clamp(vec2<i32>(in.uv * rsize), vec2<i32>(0), rdim - vec2<i32>(1));
+
+  // 3x3 closest-depth velocity dilation + YCoCg 1st/2nd moment neighborhood statistics
+  var best_depth = 2.0;
+  var best_ip = center_i;
+  var m1 = vec3<f32>(0.0);
+  var m2 = vec3<f32>(0.0);
+  var c_min = vec3<f32>(1.0e9);
+  var c_max = vec3<f32>(-1.0e9);
+
+  for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
+    for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
+      let ip = clamp(center_i + vec2<i32>(dx, dy), vec2<i32>(0), rdim - vec2<i32>(1));
+      let d = textureLoad(t_depth, ip, 0).r;
+      if (d < best_depth) {
+        best_depth = d;
+        best_ip = ip;
+      }
+      let s_rgb = max(textureLoad(t_color, ip, 0).rgb, vec3<f32>(0.0));
+      let s_ycg = rgb_to_ycocg(s_rgb);
+      m1 = m1 + s_ycg;
+      m2 = m2 + s_ycg * s_ycg;
+      c_min = min(c_min, s_ycg);
+      c_max = max(c_max, s_ycg);
+    }
+  }
+
+  let mv = textureLoad(t_motion, best_ip, 0).rg;
+  let prev_uv = in.uv + mv;
+  if (prev_uv.x < 0.0 || prev_uv.x > 1.0 || prev_uv.y < 0.0 || prev_uv.y > 1.0 || abs(mv.x) > 1.0 || abs(mv.y) > 1.0) {
+    return vec4<f32>(cur, 1.0);
+  }
+
+  let mean = m1 * (1.0 / 9.0);
+  let variance = max(m2 * (1.0 / 9.0) - mean * mean, vec3<f32>(0.0));
+  let sigma = sqrt(variance);
+  let gamma = 1.25;
+  let box_min = max(mean - gamma * sigma, c_min);
+  let box_max = min(mean + gamma * sigma, c_max);
+
+  let hist_rgb = sample_history_catmull_rom(prev_uv, osize);
+  let hist_clamped_ycg = clamp(rgb_to_ycocg(hist_rgb), box_min, box_max);
+  let hist_clamped = ycocg_to_rgb(hist_clamped_ycg);
+
+  // Velocity-responsive confidence + Karis HDR anti-flicker weighting
+  let mv_px = length(mv * osize);
+  let motion_drop = clamp(mv_px / 48.0, 0.0, 0.30);
+  let history_blend = clamp(u.params.z - motion_drop, 0.65, 0.94);
+
+  let wc = karis_weight(cur) * (1.0 - history_blend);
+  let wh = karis_weight(hist_clamped) * history_blend;
+  let resolved = (cur * wc + hist_clamped * wh) / max(wc + wh, 1.0e-5);
+  return vec4<f32>(max(resolved, vec3<f32>(0.0)), 1.0);
+}
+
+// AMD FidelityFX RCAS (Robust Contrast-Adaptive Sharpening) pass on `t_history` -> HDR output.
+@fragment
+fn fs_rcas_sharpen(in: VsOut) -> @location(0) vec4<f32> {
+  let dim = vec2<i32>(textureDimensions(t_history));
+  let ip = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), dim - vec2<i32>(1));
+  let e = max(textureLoad(t_history, ip, 0).rgb, vec3<f32>(0.0));
+  let sharp = clamp(u.params.y, 0.0, 1.0);
+  if (sharp <= 0.001) {
+    return vec4<f32>(e, 1.0);
+  }
+
+  let n = max(textureLoad(t_history, clamp(ip + vec2<i32>(0, -1), vec2<i32>(0), dim - vec2<i32>(1)), 0).rgb, vec3<f32>(0.0));
+  let s = max(textureLoad(t_history, clamp(ip + vec2<i32>(0, 1), vec2<i32>(0), dim - vec2<i32>(1)), 0).rgb, vec3<f32>(0.0));
+  let w = max(textureLoad(t_history, clamp(ip + vec2<i32>(-1, 0), vec2<i32>(0), dim - vec2<i32>(1)), 0).rgb, vec3<f32>(0.0));
+  let ea = max(textureLoad(t_history, clamp(ip + vec2<i32>(1, 0), vec2<i32>(0), dim - vec2<i32>(1)), 0).rgb, vec3<f32>(0.0));
+
+  let luma_w = vec3<f32>(0.2126, 0.7152, 0.0722);
+  let le = dot(e, luma_w);
+  let ln = dot(n, luma_w);
+  let ls = dot(s, luma_w);
+  let lw = dot(w, luma_w);
+  let lea = dot(ea, luma_w);
+
+  let mn = min(le, min(min(ln, ls), min(lw, lea)));
+  let mx = max(le, max(max(ln, ls), max(lw, lea)));
+  let contrast = (mx - mn) / max(mx, 1.0e-4);
+
+  // Negative lobe weight attenuated at high contrast edges to prevent ringing halos.
+  let lobe = -0.18 * sharp * (1.0 - clamp(contrast, 0.0, 0.85));
+  let out_c = clamp((e + lobe * (n + s + w + ea)) / (1.0 + 4.0 * lobe), mn * vec3<f32>(0.9), mx * vec3<f32>(1.1) + vec3<f32>(0.02));
+  return vec4<f32>(max(out_c, vec3<f32>(0.0)), 1.0);
+}

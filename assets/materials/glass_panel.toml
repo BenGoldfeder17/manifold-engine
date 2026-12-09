@@ -1,0 +1,25 @@
+id = 12
+slug = "glass_panel"
+category = "architectural"
+display_name = "Frosted Dielectric Architectural Glass"
+base_color = [
+    0.55,
+    0.73,
+    0.8,
+]
+secondary_color = [
+    0.22,
+    0.25,
+    0.28,
+]
+roughness = 0.07
+metallic = 0.1
+normal_strength = 0.8
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/glass_panel_albedo.png"
+normal_map = "textures/glass_panel_normal.png"
+orm_map = "textures/glass_panel_orm.png"

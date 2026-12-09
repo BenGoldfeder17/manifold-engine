@@ -1,0 +1,48 @@
+name: Manifold Engine CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  check-and-test:
+    name: Build, Test & Playtest (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux audio & gamepad libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev pkg-config
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run full workspace unit & integration tests
+        run: cargo test --workspace
+
+      - name: Bake Starter Content Pack
+        run: cargo run -p manifold-cli -- bake-assets
+
+      - name: Validate all Level Manager blueprints
+        run: cargo run -p manifold-cli -- levels validate
+
+      - name: Inspect Audio Center catalog
+        run: cargo run -p manifold-cli -- audio list
+
+      - name: Run deterministic headless LLM smoke playtest
+        run: cargo run -p manifold-cli -- playtest --script assets/playtests/smoke_test.toml

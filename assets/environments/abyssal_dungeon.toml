@@ -1,0 +1,39 @@
+id = "abyssal_dungeon"
+display_name = "Abyssal Torchlit Sanctum"
+description = "Subterranean amber torch & ember atmosphere with heavy distance falloff"
+post_profile = "cinematic_filmic"
+fog_color = [
+    0.06,
+    0.032,
+    0.02,
+]
+fog_density = 0.06
+light_color = [
+    1.0,
+    0.82,
+    0.58,
+]
+
+[sky]
+enabled = false
+zenith_color = [
+    0.1,
+    0.24,
+    0.58,
+]
+horizon_color = [
+    0.55,
+    0.7,
+    0.88,
+]
+sun_dir = [
+    0.4472136,
+    0.35777086,
+    0.8198916,
+]
+sun_color = [
+    1.0,
+    0.96,
+    0.88,
+]
+sun_intensity = 2.6

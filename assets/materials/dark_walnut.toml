@@ -1,0 +1,25 @@
+id = 23
+slug = "dark_walnut"
+category = "wood"
+display_name = "Executive Dark Walnut Paneling"
+base_color = [
+    0.24,
+    0.14,
+    0.09,
+]
+secondary_color = [
+    0.13,
+    0.07,
+    0.04,
+]
+roughness = 0.32
+metallic = 0.0
+normal_strength = 1.2
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/dark_walnut_albedo.png"
+normal_map = "textures/dark_walnut_normal.png"
+orm_map = "textures/dark_walnut_orm.png"

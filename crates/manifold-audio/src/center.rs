@@ -1,0 +1,429 @@
+//! Built-in procedural multi-bar soundtrack synthesizer & Audio Center catalog definitions.
+//!
+//! Provides 8 seamless looping music tracks across genres (Euclidean Sci-Fi, Liminal Backrooms,
+//! Cyberpunk Reactor, Arcane Cathedral, Classical Marble Gallery, Industrial Foundry, AI Chase
+//! Tension, and Victory Fanfare) plus declarative metadata for all 20 Starter SFX & ambience clips.
+
+use serde::{Deserialize, Serialize};
+use std::f32::consts::TAU;
+
+/// Mix bus / submix routing target inside [`crate::AudioCenter`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioBus {
+    Master,
+    Music,
+    Ambience,
+    #[default]
+    Sfx,
+    Ui,
+}
+
+impl AudioBus {
+    pub const ALL: [Self; 5] = [
+        Self::Master,
+        Self::Music,
+        Self::Ambience,
+        Self::Sfx,
+        Self::Ui,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Master => "master",
+            Self::Music => "music",
+            Self::Ambience => "ambience",
+            Self::Sfx => "sfx",
+            Self::Ui => "ui",
+        }
+    }
+}
+
+/// Declarative catalog entry for a sound effect, ambient loop, or music track in `assets/audio/audio_center.toml`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AudioAssetEntry {
+    pub clip_id: u16,
+    pub id: String,
+    pub bus: AudioBus,
+    pub category: String,
+    pub path: String,
+    pub default_gain: f32,
+    pub looping: bool,
+    pub pitch_variance: f32,
+    pub ref_distance: f32,
+    pub duration_secs: f32,
+    pub description: String,
+}
+
+/// Top-level `assets/audio/audio_center.toml` manifest configuring mix buses and all registered audio assets.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AudioCenterCatalog {
+    pub master_volume: f32,
+    pub music_volume: f32,
+    pub ambience_volume: f32,
+    pub sfx_volume: f32,
+    pub ui_volume: f32,
+    pub entries: Vec<AudioAssetEntry>,
+}
+
+impl Default for AudioCenterCatalog {
+    fn default() -> Self {
+        Self {
+            master_volume: 0.82,
+            music_volume: 0.62,
+            ambience_volume: 0.55,
+            sfx_volume: 0.88,
+            ui_volume: 0.85,
+            entries: builtin_audio_catalog_entries(),
+        }
+    }
+}
+
+pub struct MusicTrackSpec {
+    pub clip_id: u16,
+    pub slug: &'static str,
+    pub duration_secs: f32,
+    pub description: &'static str,
+    pub sample_fn: fn(f32, f32) -> [f32; 2],
+}
+
+/// All 8 built-in seamless looping multi-bar music tracks (`clip_id` 100..107).
+pub fn builtin_music_track_specs() -> [MusicTrackSpec; 8] {
+    [
+        MusicTrackSpec {
+            clip_id: 100,
+            slug: "track_aether_ambient_synth",
+            duration_secs: 6.0,
+            description: "Warm Euclidean research facility Cadd9/Fmaj7 synth pad & crystalline arpeggio",
+            sample_fn: synth_track_aether,
+        },
+        MusicTrackSpec {
+            clip_id: 101,
+            slug: "track_liminal_tape_drone",
+            duration_secs: 6.0,
+            description: "Warbling VHS tape detuned fifths & eerie Backrooms sub-harmonic drone",
+            sample_fn: synth_track_liminal,
+        },
+        MusicTrackSpec {
+            clip_id: 102,
+            slug: "track_helios_cyber_pulse",
+            duration_secs: 6.0,
+            description: "Driving 120 BPM D-minor sci-fi reactor bass pulse & gated synth sequence",
+            sample_fn: synth_track_helios,
+        },
+        MusicTrackSpec {
+            clip_id: 103,
+            slug: "track_arcane_cathedral_choir",
+            duration_secs: 6.0,
+            description: "Modal Phrygian sanctuary pipe-organ choir & resonant bell overtones",
+            sample_fn: synth_track_arcane,
+        },
+        MusicTrackSpec {
+            clip_id: 104,
+            slug: "track_marble_classical_arp",
+            duration_secs: 6.0,
+            description: "Serene classical G-major gallery harp & soft chamber harmonic progression",
+            sample_fn: synth_track_marble,
+        },
+        MusicTrackSpec {
+            clip_id: 105,
+            slug: "track_industrial_foundry_beat",
+            duration_secs: 6.0,
+            description: "Heavy metallic foundry anvil rhythm & low industrial bass ostinato",
+            sample_fn: synth_track_industrial,
+        },
+        MusicTrackSpec {
+            clip_id: 106,
+            slug: "track_chase_tension_percussion",
+            duration_secs: 4.8,
+            description: "Adaptive 150 BPM AI pursuit heartbeat percussion & dissonant tension ostinato",
+            sample_fn: synth_track_chase,
+        },
+        MusicTrackSpec {
+            clip_id: 107,
+            slug: "track_victory_horizon_theme",
+            duration_secs: 6.0,
+            description: "Uplifting major-key horizon fanfare & shimmering completion pad",
+            sample_fn: synth_track_victory,
+        },
+    ]
+}
+
+/// Complete default catalog covering all 20 SFX/ambience clips (`0..19`) and 8 music tracks (`100..107`).
+pub fn builtin_audio_catalog_entries() -> Vec<AudioAssetEntry> {
+    let mk_sfx = |clip_id: u16,
+                  id: &str,
+                  bus: AudioBus,
+                  cat: &str,
+                  gain: f32,
+                  looping: bool,
+                  pitch_var: f32,
+                  dur: f32,
+                  desc: &str| AudioAssetEntry {
+        clip_id,
+        id: id.into(),
+        bus,
+        category: cat.into(),
+        path: format!("audio/{id}.wav"),
+        default_gain: gain,
+        looping,
+        pitch_variance: pitch_var,
+        ref_distance: 2.5,
+        duration_secs: dur,
+        description: desc.into(),
+    };
+
+    let mut list = vec![
+        // Ambience beds (0..3)
+        mk_sfx(0, "ambient_fluorescent_hum", AudioBus::Ambience, "ambience", 0.55, true, 0.0, 1.50, "60Hz/120Hz/240Hz spatial office luminaire ballast hum loop"),
+        mk_sfx(1, "ambient_wind_courtyard", AudioBus::Ambience, "ambience", 0.65, true, 0.0, 1.80, "Open-sky breezy courtyard wind swell loop"),
+        mk_sfx(2, "ambient_reactor_drone", AudioBus::Ambience, "ambience", 0.65, true, 0.0, 1.60, "Deep sci-fi magnetic containment fusion core harmonic drone"),
+        mk_sfx(3, "ambient_dungeon_rumble", AudioBus::Ambience, "ambience", 0.60, true, 0.0, 1.80, "Subterranean stone cavern low-frequency resonance loop"),
+        // Surface footsteps (4..9)
+        mk_sfx(4, "footstep_concrete", AudioBus::Sfx, "footsteps", 0.70, false, 0.06, 0.24, "Crisp architectural concrete & ceramic tile footstep"),
+        mk_sfx(5, "footstep_carpet", AudioBus::Sfx, "footsteps", 0.58, false, 0.05, 0.22, "Damped soft loop-pile Backrooms carpet footstep"),
+        mk_sfx(6, "footstep_metal", AudioBus::Sfx, "footsteps", 0.75, false, 0.06, 0.28, "Resonant industrial diamond-plate & catwalk metallic boot clank"),
+        mk_sfx(7, "footstep_wood", AudioBus::Sfx, "footsteps", 0.68, false, 0.05, 0.25, "Hollow hardwood parquet & oak plank footstep"),
+        mk_sfx(8, "footstep_gravel", AudioBus::Sfx, "footsteps", 0.72, false, 0.07, 0.26, "Crunchy exterior gravel & dirt courtyard step"),
+        mk_sfx(9, "footstep_water_splash", AudioBus::Sfx, "footsteps", 0.76, false, 0.08, 0.34, "Shallow puddle & courtyard fountain water splash"),
+        // Interactions & UI (10..13)
+        mk_sfx(10, "terminal_chime", AudioBus::Ui, "interaction", 0.78, false, 0.0, 0.65, "Dual-tone sci-fi holographic console confirmation chime"),
+        mk_sfx(11, "door_hydraulic_open", AudioBus::Sfx, "interaction", 0.85, false, 0.03, 0.80, "Pneumatic bulkhead security door unlatch & hiss"),
+        mk_sfx(12, "keycard_pickup", AudioBus::Ui, "interaction", 0.80, false, 0.0, 0.38, "Crisp electronic clearance badge chirp"),
+        mk_sfx(13, "powerup_collect", AudioBus::Ui, "interaction", 0.85, false, 0.0, 0.72, "Ascending arpeggiated harmonic relic & battery pickup chime"),
+        // Non-Euclidean portals (14..15)
+        mk_sfx(14, "portal_transition", AudioBus::Sfx, "portal", 0.75, false, 0.04, 0.85, "Subtle Riemannian chart crossing spatial warp shimmer"),
+        mk_sfx(15, "mirror_chirality_flip", AudioBus::Sfx, "portal", 0.82, false, 0.0, 0.95, "Phase-inverted Möbius mirror portal chirality reversal sweep"),
+        // Combat, AI & Horror (16..19)
+        mk_sfx(16, "laser_turret_pulse", AudioBus::Sfx, "combat", 0.82, false, 0.05, 0.36, "High-energy sentry turret plasma bolt discharge"),
+        mk_sfx(17, "explosion_thud", AudioBus::Sfx, "combat", 0.95, false, 0.04, 1.10, "Punchy sub-bass barrel detonation & debris tail"),
+        mk_sfx(18, "sentinel_alert_horn", AudioBus::Sfx, "ai", 0.92, false, 0.02, 0.95, "Dissonant metallic stalker sentinel detection horn"),
+        mk_sfx(19, "vhs_tape_glitch", AudioBus::Sfx, "horror", 0.72, false, 0.06, 0.50, "Analog camcorder tracking tear & CRT static burst"),
+    ];
+
+    for tr in builtin_music_track_specs() {
+        list.push(AudioAssetEntry {
+            clip_id: tr.clip_id,
+            id: tr.slug.into(),
+            bus: AudioBus::Music,
+            category: "music".into(),
+            path: format!("music/{}.wav", tr.slug),
+            default_gain: 0.75,
+            looping: true,
+            pitch_variance: 0.0,
+            ref_distance: 0.0,
+            duration_secs: tr.duration_secs,
+            description: tr.description.into(),
+        });
+    }
+    list
+}
+
+/// Encode a stereo 22,050 Hz 16-bit PCM `.wav` file with seamless loop boundary cross-smoothing.
+pub fn encode_stereo_music_wav_22khz(
+    duration_secs: f32,
+    sample_fn: fn(f32, f32) -> [f32; 2],
+) -> Vec<u8> {
+    let sample_rate = 22_050u32;
+    let frames = ((duration_secs * sample_rate as f32) as usize).max(1);
+    let data_bytes = (frames * 4) as u32;
+    let mut out = Vec::with_capacity(44 + data_bytes as usize);
+
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&2u16.to_le_bytes()); // Stereo
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&(sample_rate * 4).to_le_bytes());
+    out.extend_from_slice(&4u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+
+    for i in 0..frames {
+        let t = i as f32 / sample_rate as f32;
+        let lr = sample_fn(t, duration_secs);
+        let l = (lr[0].clamp(-1.0, 1.0) * 32767.0) as i16;
+        let r = (lr[1].clamp(-1.0, 1.0) * 32767.0) as i16;
+        out.extend_from_slice(&l.to_le_bytes());
+        out.extend_from_slice(&r.to_le_bytes());
+    }
+    out
+}
+
+fn loop_edge_env(t: f32, dur: f32) -> f32 {
+    // Micro-fade 15ms at start/end only if non-periodic; periodic harmonics below already align to integer cycles,
+    // and a gentle 12ms cosine micro-taper guarantees zero click across arbitrary chord changes.
+    let fade = 0.012f32;
+    let a = (t / fade).clamp(0.0, 1.0);
+    let b = ((dur - t) / fade).clamp(0.0, 1.0);
+    a.min(b)
+}
+
+fn soft_pad(t: f32, freqs: &[f32], amp: f32) -> [f32; 2] {
+    let mut l = 0.0f32;
+    let mut r = 0.0f32;
+    for (i, &f) in freqs.iter().enumerate() {
+        let detune = 1.0 + (i as f32 - 1.5) * 0.0018;
+        let s1 = (t * f * TAU).sin();
+        let s2 = (t * f * detune * TAU).sin();
+        if i % 2 == 0 {
+            l += s1 * 0.65 + s2 * 0.35;
+            r += s2 * 0.65 + s1 * 0.35;
+        } else {
+            l += s2 * 0.65 + s1 * 0.35;
+            r += s1 * 0.65 + s2 * 0.35;
+        }
+    }
+    let scale = amp / (freqs.len().max(1) as f32);
+    [l * scale, r * scale]
+}
+
+fn synth_track_aether(t: f32, dur: f32) -> [f32; 2] {
+    let chord = if t < dur * 0.5 {
+        [130.81, 196.00, 246.94, 293.66] // Cmaj9
+    } else {
+        [174.61, 220.00, 261.63, 329.63] // Fmaj7
+    };
+    let swell = 0.72 + 0.28 * (t * (TAU / 3.0)).sin();
+    let mut pad = soft_pad(t, &chord, 0.42 * swell);
+
+    // 16-step crystalline arpeggio (0.375s per note over 6.0s)
+    let notes = [523.25, 659.25, 783.99, 987.77, 783.99, 659.25, 587.33, 783.99];
+    let step = ((t / 0.375) as usize) % notes.len();
+    let nt = t % 0.375;
+    let arp_env = (nt / 0.015).min(1.0) * (-nt * 7.5).exp();
+    let arp = (t * notes[step] * TAU).sin() * arp_env * 0.20;
+    let pan = ((step as f32) * 1.3).sin() * 0.4;
+    pad[0] += arp * (0.7 - pan * 0.3);
+    pad[1] += arp * (0.7 + pan * 0.3);
+
+    let e = loop_edge_env(t, dur);
+    [pad[0] * e, pad[1] * e]
+}
+
+fn synth_track_liminal(t: f32, dur: f32) -> [f32; 2] {
+    // Tape wow & flutter LFO
+    let wow = 0.0035 * (t * TAU * 0.5).sin() + 0.0012 * (t * TAU * 2.0).sin();
+    let f_root = 110.0 * (1.0 + wow);
+    let f_fifth = 164.81 * (1.0 - wow * 0.8);
+    let f_tritone = 155.56 * (1.0 + wow * 0.5);
+    let hum = (t * 60.0 * TAU).sin() * 0.10 + (t * 120.0 * TAU).sin() * 0.16;
+    let l = ((t * f_root * TAU).sin() * 0.32 + (t * f_fifth * TAU).sin() * 0.22 + hum) * 0.75;
+    let r = ((t * f_root * TAU).sin() * 0.30 + (t * f_tritone * TAU).sin() * 0.18 + hum) * 0.75;
+    let e = loop_edge_env(t, dur);
+    [l * e, r * e]
+}
+
+fn synth_track_helios(t: f32, dur: f32) -> [f32; 2] {
+    // 120 BPM -> 0.5s beat, 0.125s 16th-note bass pulse in D minor
+    let bass_notes = [73.42, 73.42, 87.31, 73.42, 65.41, 65.41, 82.41, 73.42];
+    let step16 = ((t / 0.125) as usize) % bass_notes.len();
+    let st = t % 0.125;
+    let b_env = (st / 0.008).min(1.0) * (-st * 15.0).exp();
+    let f = bass_notes[step16];
+    let saw_approx = (t * f * TAU).sin() * 0.6 + (t * f * 2.0 * TAU).sin() * 0.3 + (t * f * 3.0 * TAU).sin() * 0.15;
+    let bass = (saw_approx * 1.4).tanh() * b_env * 0.38;
+
+    // Kick on every 0.5s beat
+    let bt = t % 0.5;
+    let kick = ((52.0 * bt + 9.0 * (-bt * 22.0).exp()) * TAU).sin() * (-bt * 11.0).exp() * 0.40;
+
+    // High cyan synth pad
+    let pad = soft_pad(t, &[293.66, 349.23, 440.00, 523.25], 0.22);
+    let e = loop_edge_env(t, dur);
+    [(bass + kick + pad[0]) * e, (bass + kick + pad[1]) * e]
+}
+
+fn synth_track_arcane(t: f32, dur: f32) -> [f32; 2] {
+    // E Phrygian cathedral organ/choir (E2, B2, F3, G3, B3) -> (F2, C3, A3, C4)
+    let chord = if t < dur * 0.5 {
+        [82.41, 123.47, 164.81, 246.94]
+    } else {
+        [87.31, 130.81, 174.61, 261.63]
+    };
+    let mut organ = soft_pad(t, &chord, 0.44);
+    // Cathedral bell strike at t = 0.0 and t = 3.0
+    let bell_t = t % 3.0;
+    let bell_env = (bell_t / 0.01).min(1.0) * (-bell_t * 1.9).exp();
+    let bell = ((t * 659.25 * TAU).sin() * 0.6 + (t * 1318.5 * 1.003 * TAU).sin() * 0.4) * bell_env * 0.22;
+    organ[0] += bell * 0.85;
+    organ[1] += bell * 1.05;
+    let e = loop_edge_env(t, dur);
+    [organ[0] * e, organ[1] * e]
+}
+
+fn synth_track_marble(t: f32, dur: f32) -> [f32; 2] {
+    // Classical broken harp chords: G maj -> E min -> C maj -> D7 over 6.0s (1.5s each)
+    let arp_sets: [[f32; 4]; 4] = [
+        [196.00, 246.94, 293.66, 392.00],
+        [164.81, 246.94, 329.63, 493.88],
+        [261.63, 329.63, 392.00, 523.25],
+        [293.66, 369.99, 440.00, 587.33],
+    ];
+    let bar = ((t / 1.5) as usize).min(3);
+    let sub = ((t % 1.5) / 0.25) as usize;
+    let note = arp_sets[bar][sub % 4];
+    let nt = t % 0.25;
+    let pluck_env = (nt / 0.008).min(1.0) * (-nt * 6.5).exp();
+    let pluck = ((t * note * TAU).sin() * 0.75 + (t * note * 2.0 * TAU).sin() * 0.25) * pluck_env * 0.34;
+    let warm = soft_pad(t, &arp_sets[bar], 0.22);
+    let e = loop_edge_env(t, dur);
+    [(warm[0] + pluck * 0.9) * e, (warm[1] + pluck * 1.1) * e]
+}
+
+fn synth_track_industrial(t: f32, dur: f32) -> [f32; 2] {
+    // 100 BPM (0.6s beat) low foundry groove + metallic clang on beat 2 & 4
+    let bt = t % 0.6;
+    let sub_kick = ((46.0 * bt + 8.0 * (-bt * 18.0).exp()) * TAU).sin() * (-bt * 9.0).exp() * 0.44;
+    let bar_t = t % 1.2;
+    let anvil = if bar_t >= 0.6 {
+        let at = bar_t - 0.6;
+        ((at * 412.0 * TAU).sin() * 0.5 + (at * 987.0 * TAU).sin() * 0.35 + (at * 1630.0 * TAU).sin() * 0.25)
+            * (-at * 14.0).exp()
+            * 0.30
+    } else {
+        0.0
+    };
+    let drone = ((t * 55.0 * TAU).sin() * 0.6 + (t * 110.0 * TAU).sin() * 0.4).tanh() * 0.24;
+    let e = loop_edge_env(t, dur);
+    [(sub_kick + drone + anvil * 0.85) * e, (sub_kick + drone + anvil * 1.1) * e]
+}
+
+fn synth_track_chase(t: f32, dur: f32) -> [f32; 2] {
+    // 150 BPM -> 0.4s beat, urgent 0.1s 16th-note dissonant ostinato (A2, Bb2, E3, F3)
+    let bt = t % 0.4;
+    let pulse_kick = ((58.0 * bt + 12.0 * (-bt * 26.0).exp()) * TAU).sin() * (-bt * 14.0).exp() * 0.48;
+    let ost = [110.0, 116.54, 164.81, 174.61, 110.0, 155.56, 116.54, 185.0];
+    let step = ((t / 0.10) as usize) % ost.len();
+    let st = t % 0.10;
+    let env = (st / 0.005).min(1.0) * (-st * 22.0).exp();
+    let f = ost[step];
+    let stacc = ((t * f * TAU).sin() + (t * f * 2.01 * TAU).sin() * 0.5).tanh() * env * 0.34;
+    let pan = if step % 2 == 0 { -0.25 } else { 0.25 };
+    let e = loop_edge_env(t, dur);
+    [
+        (pulse_kick + stacc * (0.8 - pan)) * e,
+        (pulse_kick + stacc * (0.8 + pan)) * e,
+    ]
+}
+
+fn synth_track_victory(t: f32, dur: f32) -> [f32; 2] {
+    // Bright uplifting C -> G -> Am -> Fmaj9 progression with triumphant brass/synth lead
+    let chords: [[f32; 4]; 4] = [
+        [130.81, 261.63, 329.63, 392.00],
+        [196.00, 293.66, 392.00, 493.88],
+        [220.00, 261.63, 329.63, 523.25],
+        [174.61, 261.63, 329.63, 587.33],
+    ];
+    let bar = ((t / 1.5) as usize).min(3);
+    let pad = soft_pad(t, &chords[bar], 0.40);
+    let lead_notes = [523.25, 659.25, 783.99, 1046.50];
+    let lt = t % 1.5;
+    let lead_env = (lt / 0.04).min(1.0) * (-lt * 1.4).exp();
+    let lead = (t * lead_notes[bar] * TAU).sin() * lead_env * 0.22;
+    let e = loop_edge_env(t, dur);
+    [(pad[0] + lead) * e, (pad[1] + lead) * e]
+}

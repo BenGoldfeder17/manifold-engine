@@ -1,0 +1,33 @@
+name = "Helios Reactor Physics & Keycard Rule Smoke Playtest"
+blueprint = "assets/levels/scifi_reactor_station.toml"
+dt = 0.01666667
+
+[[steps]]
+label = "jump_and_fire_plasma"
+frames = 1
+jump = true
+fire = true
+toggle_flashlight = true
+
+[[steps]]
+label = "airborne_arc_and_land"
+frames = 35
+move_forward = 0.35
+
+[[steps]]
+label = "approach_and_collect_keycard"
+frames = 2
+teleport_to_actor = "clearance_card"
+interact = true
+
+[[steps]]
+label = "verify_reactor_and_medbay_state"
+frames = 10
+throw_prop = true
+
+[expect]
+min_peak_jump_z = 0.25
+items = ["clearance_card"]
+doors_open = ["medbay_bulkhead"]
+events = ["PlayerJumped", "PlayerFired", "DoorOpened:medbay_bulkhead"]
+player_alive = true

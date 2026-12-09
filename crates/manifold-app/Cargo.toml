@@ -1,0 +1,22 @@
+[package]
+name = "manifold-app"
+description = "Cross-platform native window & headless game runner (winit + wgpu DX12/Vulkan/Apple Metal) for Manifold Engine."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+dlss = ["manifold-render/dlss"]
+
+[dependencies]
+manifold-core = { workspace = true }
+manifold-assets = { workspace = true }
+manifold-render = { workspace = true }
+manifold-audio = { workspace = true }
+manifold-ui = { workspace = true }
+manifold-input = { workspace = true }
+manifold-gameplay = { workspace = true }
+pollster = { workspace = true }
+wgpu = { workspace = true }
+winit = { workspace = true }

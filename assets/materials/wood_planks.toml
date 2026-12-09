@@ -1,0 +1,25 @@
+id = 6
+slug = "wood_planks"
+category = "wood"
+display_name = "Varnished Oak Plank Flooring"
+base_color = [
+    0.47,
+    0.31,
+    0.17,
+]
+secondary_color = [
+    0.24,
+    0.15,
+    0.08,
+]
+roughness = 0.38
+metallic = 0.0
+normal_strength = 1.4
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/wood_planks_albedo.png"
+normal_map = "textures/wood_planks_normal.png"
+orm_map = "textures/wood_planks_orm.png"

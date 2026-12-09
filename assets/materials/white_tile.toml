@@ -1,0 +1,25 @@
+id = 4
+slug = "white_tile"
+category = "architectural"
+display_name = "Polished Laboratory Ceramic Tile"
+base_color = [
+    0.81,
+    0.84,
+    0.87,
+]
+secondary_color = [
+    0.44,
+    0.46,
+    0.49,
+]
+roughness = 0.2
+metallic = 0.05
+normal_strength = 1.5
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/white_tile_albedo.png"
+normal_map = "textures/white_tile_normal.png"
+orm_map = "textures/white_tile_orm.png"

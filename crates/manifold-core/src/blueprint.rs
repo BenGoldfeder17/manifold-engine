@@ -1,0 +1,656 @@
+//! Declarative TOML / RON / JSON level blueprint compiler for LLM-first authoring.
+//!
+//! Allows an LLM (or designer) to author Euclidean, Non-Euclidean, or Hybrid levels purely in
+//! data files (`assets/levels/*.toml` or `*.ron`) with human-readable room names, cardinal sides,
+//! material names, portal flips/lifts, props, decals, lighting, sky settings, and 3D actors.
+
+use crate::builder::{Patch, WorldBuilder};
+use crate::consts::{CEIL, CELL_METERS, decal, decor, mat, prop};
+use crate::view::PostProfile;
+use crate::world::{
+    ActorPhysicsDef, ActorSpawnDef, DoorSpawnDef, DynamicLightDef, EdgeKind, EventRuleDef,
+    GeometryMode, LevelMeta, Light, Pose, SkySettings, TriggerSpawnDef, World,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CardinalSide {
+    East,
+    North,
+    West,
+    South,
+}
+
+impl CardinalSide {
+    pub fn index(self) -> u8 {
+        match self {
+            Self::East => 0,
+            Self::North => 1,
+            Self::West => 2,
+            Self::South => 3,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RoomBlueprint {
+    pub id: String,
+    pub width: u32,
+    pub depth: u32,
+    #[serde(default)]
+    pub floor_z: f32,
+    #[serde(default = "default_ceil")]
+    pub ceil_z: f32,
+    #[serde(default = "default_floor_mat")]
+    pub floor_mat: String,
+    #[serde(default = "default_wall_mat")]
+    pub wall_mat: String,
+    #[serde(default = "default_ceil_mat")]
+    pub ceil_mat: String,
+    #[serde(default)]
+    pub open_sky: bool,
+    #[serde(default = "default_light_every")]
+    pub light_every: u32,
+    #[serde(default)]
+    pub zone: u8,
+    /// Interior corner pillars `[x, y]` in `0..=width` x `0..=depth`.
+    #[serde(default)]
+    pub pillars: Vec<[u32; 2]>,
+    #[serde(default)]
+    pub props: Vec<RoomPropDef>,
+    #[serde(default)]
+    pub decals: Vec<RoomDecalDef>,
+}
+
+fn default_ceil() -> f32 {
+    CEIL
+}
+fn default_floor_mat() -> String {
+    String::from("concrete")
+}
+fn default_wall_mat() -> String {
+    String::from("plaster")
+}
+fn default_ceil_mat() -> String {
+    String::from("ceil_tile")
+}
+fn default_light_every() -> u32 {
+    2
+}
+fn default_len_one() -> u32 {
+    1
+}
+fn default_unit_meters() -> f32 {
+    CELL_METERS
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RoomPropDef {
+    pub x: u32,
+    pub y: u32,
+    pub kind: String,
+    #[serde(default)]
+    pub rotation_quarter_turns: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RoomDecalDef {
+    pub x: u32,
+    pub y: u32,
+    pub kind: String,
+    #[serde(default)]
+    pub seed: u8,
+}
+
+/// Portal or Euclidean doorway joining a wall segment of `from_room` to `to_room`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ConnectionBlueprint {
+    pub from_room: String,
+    pub from_side: CardinalSide,
+    #[serde(default)]
+    pub from_offset: u32,
+    pub to_room: String,
+    pub to_side: CardinalSide,
+    #[serde(default)]
+    pub to_offset: u32,
+    #[serde(default = "default_len_one")]
+    pub length: u32,
+    #[serde(default = "default_door_kind")]
+    pub kind: EdgeKind,
+    /// Mirror-reverse orientation across this seam (Non-Euclidean Möbius/mirror portal!).
+    #[serde(default)]
+    pub flip: bool,
+    /// Elevation change added on crossing `from -> to`.
+    #[serde(default)]
+    pub dz: f32,
+    #[serde(default)]
+    pub one_way: bool,
+}
+
+fn default_door_kind() -> EdgeKind {
+    EdgeKind::Door
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RoomPoseBlueprint {
+    pub room: String,
+    pub x: f32,
+    pub y: f32,
+    #[serde(default)]
+    pub yaw_deg: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ExitBlueprint {
+    pub room: String,
+    pub side: CardinalSide,
+    #[serde(default)]
+    pub offset: u32,
+    #[serde(default = "default_true")]
+    pub exit_sign: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ShowcaseBlueprint {
+    pub name: String,
+    pub pose: RoomPoseBlueprint,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BlueprintActorDef {
+    pub id: String,
+    pub archetype: String,
+    pub room: String,
+    pub x: f32,
+    pub y: f32,
+    #[serde(default)]
+    pub z_offset: f32,
+    #[serde(default)]
+    pub yaw_deg: f32,
+    #[serde(default = "default_scale_one")]
+    pub scale: f32,
+    #[serde(default)]
+    pub mesh_asset: Option<String>,
+    #[serde(default)]
+    pub audio_asset: Option<String>,
+    #[serde(default)]
+    pub tag: Option<String>,
+    #[serde(default)]
+    pub physics: ActorPhysicsDef,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BlueprintLightDef {
+    pub id: String,
+    pub room: String,
+    pub x: f32,
+    pub y: f32,
+    #[serde(default = "default_light_z")]
+    pub z: f32,
+    pub color: [f32; 3],
+    #[serde(default = "default_light_intensity")]
+    pub intensity: f32,
+    #[serde(default = "default_light_radius")]
+    pub radius: f32,
+    #[serde(default)]
+    pub flicker: f32,
+    #[serde(default)]
+    pub spot_dir: [f32; 3],
+    #[serde(default)]
+    pub spot_cos: f32,
+}
+
+fn default_light_z() -> f32 {
+    0.85
+}
+fn default_light_intensity() -> f32 {
+    2.2
+}
+fn default_light_radius() -> f32 {
+    4.5
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BlueprintTriggerDef {
+    pub id: String,
+    pub room: String,
+    pub x: f32,
+    pub y: f32,
+    #[serde(default = "default_trigger_radius")]
+    pub radius: f32,
+    #[serde(default = "default_true")]
+    pub once: bool,
+    #[serde(default)]
+    pub event_tag: String,
+}
+
+fn default_trigger_radius() -> f32 {
+    0.85
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BlueprintDoorDef {
+    pub id: String,
+    pub room: String,
+    pub side: CardinalSide,
+    #[serde(default)]
+    pub offset: u32,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default)]
+    pub open: bool,
+    #[serde(default)]
+    pub required_item: Option<String>,
+    #[serde(default = "default_door_open_kind")]
+    pub open_kind: EdgeKind,
+    #[serde(default = "default_door_closed_kind")]
+    pub closed_kind: EdgeKind,
+}
+
+fn default_door_open_kind() -> EdgeKind {
+    EdgeKind::Wide
+}
+fn default_door_closed_kind() -> EdgeKind {
+    EdgeKind::Wall
+}
+
+fn default_scale_one() -> f32 {
+    1.0
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WallSignBlueprint {
+    pub room: String,
+    pub side: CardinalSide,
+    pub offset: u32,
+    pub decor: String,
+    #[serde(default)]
+    pub seed: u8,
+}
+
+/// Top-level declarative blueprint loadable from `.toml`, `.ron`, or `.json`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LevelBlueprint {
+    pub name: String,
+    #[serde(default)]
+    pub geometry_mode: GeometryMode,
+    #[serde(default)]
+    pub seed: u64,
+    #[serde(default = "default_unit_meters")]
+    pub unit_meters: f32,
+    #[serde(default)]
+    pub post_profile: PostProfile,
+    #[serde(default)]
+    pub sky: SkySettings,
+    #[serde(default = "default_fog_color")]
+    pub fog_color: [f32; 3],
+    #[serde(default = "default_fog_density")]
+    pub fog_density: f32,
+    #[serde(default = "default_light_color")]
+    pub light_color: [f32; 3],
+    pub spawn: RoomPoseBlueprint,
+    pub rooms: Vec<RoomBlueprint>,
+    #[serde(default)]
+    pub connections: Vec<ConnectionBlueprint>,
+    #[serde(default)]
+    pub exits: Vec<ExitBlueprint>,
+    #[serde(default)]
+    pub signs: Vec<WallSignBlueprint>,
+    #[serde(default)]
+    pub showcases: Vec<ShowcaseBlueprint>,
+    #[serde(default)]
+    pub actors: Vec<BlueprintActorDef>,
+    #[serde(default)]
+    pub lights: Vec<BlueprintLightDef>,
+    #[serde(default)]
+    pub triggers: Vec<BlueprintTriggerDef>,
+    #[serde(default)]
+    pub doors: Vec<BlueprintDoorDef>,
+    #[serde(default)]
+    pub rules: Vec<EventRuleDef>,
+}
+
+fn default_fog_color() -> [f32; 3] {
+    [0.04, 0.045, 0.055]
+}
+fn default_fog_density() -> f32 {
+    0.035
+}
+fn default_light_color() -> [f32; 3] {
+    [1.0, 0.96, 0.90]
+}
+
+impl LevelBlueprint {
+    pub fn from_toml_str(src: &str) -> Result<Self, String> {
+        toml::from_str(src).map_err(|e| format!("TOML blueprint parse error: {e}"))
+    }
+
+    pub fn to_toml_string(&self) -> Result<String, String> {
+        toml::to_string_pretty(self).map_err(|e| format!("TOML blueprint serialize error: {e}"))
+    }
+
+    pub fn from_ron_str(src: &str) -> Result<Self, String> {
+        ron::from_str(src).map_err(|e| format!("RON blueprint parse error: {e}"))
+    }
+
+    pub fn to_ron_string(&self) -> Result<String, String> {
+        ron::ser::to_string_pretty(self, ron::ser::PrettyConfig::default())
+            .map_err(|e| format!("RON blueprint serialize error: {e}"))
+    }
+
+    pub fn from_json_str(src: &str) -> Result<Self, String> {
+        serde_json::from_str(src).map_err(|e| format!("JSON blueprint parse error: {e}"))
+    }
+
+    /// Compile this declarative blueprint into an executable [`World`].
+    pub fn compile(&self) -> Result<World, String> {
+        if self.rooms.is_empty() {
+            return Err("blueprint must define at least one room".into());
+        }
+        let mut builder = WorldBuilder::new();
+        let mut patches: HashMap<&str, Patch> = HashMap::new();
+
+        for room in &self.rooms {
+            if room.width == 0 || room.depth == 0 {
+                return Err(format!("room '{}' has zero width or depth", room.id));
+            }
+            if patches.contains_key(room.id.as_str()) {
+                return Err(format!("duplicate room id '{}'", room.id));
+            }
+            let floor_mat = mat::from_name(&room.floor_mat)
+                .ok_or_else(|| format!("unknown floor_mat '{}' in room '{}'", room.floor_mat, room.id))?;
+            let wall_mat = mat::from_name(&room.wall_mat)
+                .ok_or_else(|| format!("unknown wall_mat '{}' in room '{}'", room.wall_mat, room.id))?;
+            let ceil_mat = mat::from_name(&room.ceil_mat)
+                .ok_or_else(|| format!("unknown ceil_mat '{}' in room '{}'", room.ceil_mat, room.id))?;
+
+            builder.template.zone = room.zone;
+            let patch = builder.euclidean_room(
+                room.width,
+                room.depth,
+                room.floor_z,
+                room.ceil_z,
+                floor_mat,
+                wall_mat,
+                ceil_mat,
+                room.open_sky || ceil_mat == mat::SKY,
+                room.light_every,
+            );
+            for cid in patch.cells() {
+                builder.cell_mut(cid).zone = room.zone;
+            }
+            for p in &room. props {
+                if p.x >= room.width || p.y >= room.depth {
+                    return Err(format!(
+                        "prop at ({}, {}) out of bounds for room '{}'",
+                        p.x, p.y, room.id
+                    ));
+                }
+                let pk = prop::from_name(&p.kind)
+                    .ok_or_else(|| format!("unknown prop '{}' in room '{}'", p.kind, room.id))?;
+                let c = builder.cell_mut(patch.at(p.x, p.y));
+                c.prop = pk;
+                c.prop_seed = p.rotation_quarter_turns & 3;
+                if c.light == Light::None && !room.open_sky && p.x % 2 == 1 {
+                    // Leave ambient natural unless room specified lights.
+                }
+            }
+            for d in &room.decals {
+                if d.x >= room.width || d.y >= room.depth {
+                    return Err(format!(
+                        "decal at ({}, {}) out of bounds for room '{}'",
+                        d.x, d.y, room.id
+                    ));
+                }
+                let dk = decal::from_name(&d.kind)
+                    .ok_or_else(|| format!("unknown decal '{}' in room '{}'", d.kind, room.id))?;
+                let c = builder.cell_mut(patch.at(d.x, d.y));
+                c.decal = dk;
+                c.decal_seed = d.seed;
+            }
+            patches.insert(room.id.as_str(), patch);
+        }
+
+        for conn in &self.connections {
+            let pa = patches
+                .get(conn.from_room.as_str())
+                .ok_or_else(|| format!("connection unknown from_room '{}'", conn.from_room))?;
+            let pb = patches
+                .get(conn.to_room.as_str())
+                .ok_or_else(|| format!("connection unknown to_room '{}'", conn.to_room))?;
+            let sa = conn.from_side.index();
+            let sb = conn.to_side.index();
+            if conn.from_offset + conn.length > pa.side_len(sa) {
+                return Err(format!(
+                    "connection on '{}' {:?} exceeds side length {}",
+                    conn.from_room,
+                    conn.from_side,
+                    pa.side_len(sa)
+                ));
+            }
+            if conn.to_offset + conn.length > pb.side_len(sb) {
+                return Err(format!(
+                    "connection on '{}' {:?} exceeds side length {}",
+                    conn.to_room,
+                    conn.to_side,
+                    pb.side_len(sb)
+                ));
+            }
+            if conn.one_way {
+                for i in 0..conn.length {
+                    let a = pa.side_cell(sa, conn.from_offset + i);
+                    let j = if conn.flip {
+                        conn.to_offset + i
+                    } else {
+                        conn.to_offset + conn.length - 1 - i
+                    };
+                    let b = pb.side_cell(sb, j);
+                    builder.link_one_way(a, sa, b, sb, conn.kind, conn.flip, conn.dz);
+                }
+            } else {
+                builder.seam(
+                    pa,
+                    sa,
+                    conn.from_offset,
+                    pb,
+                    sb,
+                    conn.to_offset,
+                    conn.length,
+                    conn.kind,
+                    conn.flip,
+                    conn.dz,
+                );
+            }
+        }
+
+        // Apply room corner pillars AFTER connections so pillars propagate across stitched vertex rings.
+        for room in &self.rooms {
+            let patch = patches[room.id.as_str()];
+            for &[gx, gy] in &room.pillars {
+                if gx > room.width || gy > room.depth {
+                    return Err(format!(
+                        "pillar vertex ({gx}, {gy}) out of bounds for room '{}'",
+                        room.id
+                    ));
+                }
+                let cx = gx.min(room.width - 1);
+                let cy = gy.min(room.depth - 1);
+                let east = gx == cx + 1;
+                let north = gy == cy + 1;
+                let corner = match (east, north) {
+                    (true, false) => 0,  // SE
+                    (true, true) => 1,   // NE
+                    (false, true) => 2,  // NW
+                    (false, false) => 3, // SW
+                };
+                builder.pillar(patch.at(cx, cy), corner);
+            }
+        }
+
+        for sign in &self.signs {
+            let p = patches
+                .get(sign.room.as_str())
+                .ok_or_else(|| format!("sign unknown room '{}'", sign.room))?;
+            let s = sign.side.index();
+            if sign.offset >= p.side_len(s) {
+                return Err(format!("sign offset {} out of range in '{}'", sign.offset, sign.room));
+            }
+            let dk = decor::from_name(&sign.decor)
+                .ok_or_else(|| format!("unknown decor '{}' in sign", sign.decor))?;
+            builder.set_decor(p.side_cell(s, sign.offset), s, dk, sign.seed);
+        }
+
+        let resolve_pose = |rp: &RoomPoseBlueprint| -> Result<Pose, String> {
+            let p = patches
+                .get(rp.room.as_str())
+                .ok_or_else(|| format!("pose references unknown room '{}'", rp.room))?;
+            let gx = (rp.x.floor() as i32).clamp(0, p.w as i32 - 1) as u32;
+            let gy = (rp.y.floor() as i32).clamp(0, p.h as i32 - 1) as u32;
+            let lx = (rp.x - gx as f32).clamp(0.05, 0.95);
+            let ly = (rp.y - gy as f32).clamp(0.05, 0.95);
+            Ok(Pose::new(p.at(gx, gy), lx, ly, rp.yaw_deg.to_radians()))
+        };
+
+        let spawn = resolve_pose(&self.spawn)?;
+
+        let mut exits = Vec::new();
+        for ex in &self.exits {
+            let p = patches
+                .get(ex.room.as_str())
+                .ok_or_else(|| format!("exit references unknown room '{}'", ex.room))?;
+            let s = ex.side.index();
+            if ex.offset >= p.side_len(s) {
+                return Err(format!("exit offset {} out of range in '{}'", ex.offset, ex.room));
+            }
+            let cid = p.side_cell(s, ex.offset);
+            builder.set_kind(cid, s, EdgeKind::Exit);
+            if ex.exit_sign {
+                builder.set_decor(cid, s, decor::EXIT_SIGN, 0);
+            }
+            exits.push((cid, s));
+        }
+
+        let mut showcases = Vec::new();
+        for sc in &self.showcases {
+            showcases.push((sc.name.clone(), resolve_pose(&sc.pose)?));
+        }
+
+        let mut actors = Vec::new();
+        for a in &self.actors {
+            let pose = resolve_pose(&RoomPoseBlueprint {
+                room: a.room.clone(),
+                x: a.x,
+                y: a.y,
+                yaw_deg: a.yaw_deg,
+            })?;
+            actors.push(ActorSpawnDef {
+                id: a.id.clone(),
+                archetype: a.archetype.clone(),
+                pose,
+                z_offset: a.z_offset,
+                scale: a.scale,
+                mesh_asset: a.mesh_asset.clone(),
+                audio_asset: a.audio_asset.clone(),
+                tag: a.tag.clone(),
+                physics: a.physics,
+            });
+        }
+
+        let mut lights = Vec::new();
+        for l in &self.lights {
+            let pose = resolve_pose(&RoomPoseBlueprint {
+                room: l.room.clone(),
+                x: l.x,
+                y: l.y,
+                yaw_deg: 0.0,
+            })?;
+            lights.push(DynamicLightDef {
+                id: l.id.clone(),
+                cell: pose.cell,
+                pos: [pose.x, pose.y, l.z],
+                color: l.color,
+                intensity: l.intensity,
+                radius: l.radius,
+                flicker: l.flicker,
+                spot_dir: l.spot_dir,
+                spot_cos: l.spot_cos,
+            });
+        }
+
+        let mut triggers = Vec::new();
+        for tr in &self.triggers {
+            let pose = resolve_pose(&RoomPoseBlueprint {
+                room: tr.room.clone(),
+                x: tr.x,
+                y: tr.y,
+                yaw_deg: 0.0,
+            })?;
+            triggers.push(TriggerSpawnDef {
+                id: tr.id.clone(),
+                cell: pose.cell,
+                pos: [pose.x, pose.y],
+                radius: tr.radius,
+                once: tr.once,
+                event_tag: tr.event_tag.clone(),
+            });
+        }
+
+        let mut doors = Vec::new();
+        for d in &self.doors {
+            let p = patches
+                .get(d.room.as_str())
+                .ok_or_else(|| format!("door '{}' references unknown room '{}'", d.id, d.room))?;
+            let s = d.side.index();
+            if d.offset >= p.side_len(s) {
+                return Err(format!("door '{}' offset {} out of range in '{}'", d.id, d.offset, d.room));
+            }
+            let cid = p.side_cell(s, d.offset);
+            let target_kind = if d.open { d.open_kind } else { d.closed_kind };
+            if builder.edge(cid, s).linked() {
+                builder.set_kind(cid, s, target_kind);
+            }
+            doors.push(DoorSpawnDef {
+                id: d.id.clone(),
+                cell: cid,
+                edge: s,
+                locked: d.locked,
+                open: d.open,
+                required_item: d.required_item.clone(),
+                open_kind: d.open_kind,
+                closed_kind: d.closed_kind,
+            });
+        }
+
+        let mut sky = self.sky;
+        if self.rooms.iter().any(|r| r.open_sky || r.ceil_mat == "sky") {
+            sky.enabled = true;
+        }
+
+        let meta = LevelMeta {
+            name: self.name.clone(),
+            seed: self.seed,
+            geometry_mode: self.geometry_mode,
+            unit_meters: self.unit_meters,
+            theme: 0,
+            spawn,
+            exits,
+            showcases,
+            sky,
+            fog_color: self.fog_color,
+            fog_density: self.fog_density,
+            light_color: self.light_color,
+            actors,
+            lights,
+            triggers,
+            doors,
+            rules: self.rules.clone(),
+        };
+        Ok(builder.finish(meta))
+    }
+}

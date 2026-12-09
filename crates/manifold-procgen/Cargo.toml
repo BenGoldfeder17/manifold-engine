@@ -1,0 +1,10 @@
+[package]
+name = "manifold-procgen"
+description = "Procedural Euclidean and Non-Euclidean spatial set-piece generators and level composer for Manifold Engine."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+manifold-core = { workspace = true }
+serde = { workspace = true }

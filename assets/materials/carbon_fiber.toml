@@ -1,0 +1,25 @@
+id = 27
+slug = "carbon_fiber"
+category = "scifi"
+display_name = "Aerospace Twill-Weave Carbon Fiber"
+base_color = [
+    0.14,
+    0.15,
+    0.17,
+]
+secondary_color = [
+    0.26,
+    0.28,
+    0.32,
+]
+roughness = 0.24
+metallic = 0.35
+normal_strength = 1.7
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/carbon_fiber_albedo.png"
+normal_map = "textures/carbon_fiber_normal.png"
+orm_map = "textures/carbon_fiber_orm.png"

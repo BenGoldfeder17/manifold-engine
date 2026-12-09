@@ -1,0 +1,25 @@
+id = 2
+slug = "wallpaper"
+category = "liminal"
+display_name = "Mono-Yellow Damask Wallpaper"
+base_color = [
+    0.68,
+    0.61,
+    0.34,
+]
+secondary_color = [
+    0.56,
+    0.49,
+    0.25,
+]
+roughness = 0.78
+metallic = 0.0
+normal_strength = 1.1
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/wallpaper_albedo.png"
+normal_map = "textures/wallpaper_normal.png"
+orm_map = "textures/wallpaper_orm.png"

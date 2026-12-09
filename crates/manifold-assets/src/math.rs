@@ -1,0 +1,226 @@
+//! Pure-Rust 3D vector, matrix, quaternion, and compact GPU attribute packing helpers.
+
+pub type Mat4 = [[f32; 4]; 4];
+pub type Quat = [f32; 4]; // [x, y, z, w]
+
+pub const MAT4_IDENTITY: Mat4 = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+];
+
+pub const QUAT_IDENTITY: Quat = [0.0, 0.0, 0.0, 1.0];
+
+#[inline]
+pub fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+#[inline]
+pub fn add3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+#[inline]
+pub fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+pub fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
+pub fn normalize3(v: [f32; 3]) -> [f32; 3] {
+    let l = dot3(v, v).sqrt();
+    if l > 1.0e-12 {
+        [v[0] / l, v[1] / l, v[2] / l]
+    } else {
+        [0.0, 0.0, 1.0]
+    }
+}
+
+#[inline]
+pub fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
+}
+
+pub fn quat_normalize(q: Quat) -> Quat {
+    let l = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+    if l > 1.0e-12 {
+        [q[0] / l, q[1] / l, q[2] / l, q[3] / l]
+    } else {
+        QUAT_IDENTITY
+    }
+}
+
+pub fn quat_from_axis_angle(axis: [f32; 3], angle_rad: f32) -> Quat {
+    let a = normalize3(axis);
+    let (s, c) = (angle_rad * 0.5).sin_cos();
+    quat_normalize([a[0] * s, a[1] * s, a[2] * s, c])
+}
+
+pub fn quat_slerp(a: Quat, mut b: Quat, t: f32) -> Quat {
+    let mut cos_om = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+    if cos_om < 0.0 {
+        cos_om = -cos_om;
+        b = [-b[0], -b[1], -b[2], -b[3]];
+    }
+    let (sa, sb) = if cos_om > 0.9995 {
+        (1.0 - t, t)
+    } else {
+        let om = cos_om.clamp(-1.0, 1.0).acos();
+        let sin_om = om.sin();
+        (((1.0 - t) * om).sin() / sin_om, (t * om).sin() / sin_om)
+    };
+    quat_normalize([
+        sa * a[0] + sb * b[0],
+        sa * a[1] + sb * b[1],
+        sa * a[2] + sb * b[2],
+        sa * a[3] + sb * b[3],
+    ])
+}
+
+/// Column-major 4x4 matrix from Translation, Rotation quaternion, and Scale.
+pub fn mat4_from_trs(t: [f32; 3], q: Quat, s: [f32; 3]) -> Mat4 {
+    let [x, y, z, w] = quat_normalize(q);
+    let (x2, y2, z2) = (x + x, y + y, z + z);
+    let (xx, xy, xz) = (x * x2, x * y2, x * z2);
+    let (yy, yz, zz) = (y * y2, y * z2, z * z2);
+    let (wx, wy, wz) = (w * x2, w * y2, w * z2);
+
+    [
+        [
+            (1.0 - (yy + zz)) * s[0],
+            (xy + wz) * s[0],
+            (xz - wy) * s[0],
+            0.0,
+        ],
+        [
+            (xy - wz) * s[1],
+            (1.0 - (xx + zz)) * s[1],
+            (yz + wx) * s[1],
+            0.0,
+        ],
+        [
+            (xz + wy) * s[2],
+            (yz - wx) * s[2],
+            (1.0 - (xx + yy)) * s[2],
+            0.0,
+        ],
+        [t[0], t[1], t[2], 1.0],
+    ]
+}
+
+/// Column-major `a * b`.
+pub fn mat4_mul(a: &Mat4, b: &Mat4) -> Mat4 {
+    let mut out = [[0.0f32; 4]; 4];
+    for col in 0..4 {
+        for row in 0..4 {
+            out[col][row] = a[0][row] * b[col][0]
+                + a[1][row] * b[col][1]
+                + a[2][row] * b[col][2]
+                + a[3][row] * b[col][3];
+        }
+    }
+    out
+}
+
+pub fn mat4_transform_point(m: &Mat4, p: [f32; 3]) -> [f32; 3] {
+    [
+        m[0][0] * p[0] + m[1][0] * p[1] + m[2][0] * p[2] + m[3][0],
+        m[0][1] * p[0] + m[1][1] * p[1] + m[2][1] * p[2] + m[3][1],
+        m[0][2] * p[0] + m[1][2] * p[1] + m[2][2] * p[2] + m[3][2],
+    ]
+}
+
+pub fn mat4_transform_dir(m: &Mat4, d: [f32; 3]) -> [f32; 3] {
+    [
+        m[0][0] * d[0] + m[1][0] * d[1] + m[2][0] * d[2],
+        m[0][1] * d[0] + m[1][1] * d[1] + m[2][1] * d[2],
+        m[0][2] * d[0] + m[1][2] * d[1] + m[2][2] * d[2],
+    ]
+}
+
+pub fn pack_rgba8(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16) | ((a as u32) << 24)
+}
+
+pub fn pack_rgba_f32(c: [f32; 4]) -> u32 {
+    let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    pack_rgba8(to_u8(c[0]), to_u8(c[1]), to_u8(c[2]), to_u8(c[3]))
+}
+
+pub fn unpack_rgba8(p: u32) -> [f32; 4] {
+    [
+        (p & 0xFF) as f32 / 255.0,
+        ((p >> 8) & 0xFF) as f32 / 255.0,
+        ((p >> 16) & 0xFF) as f32 / 255.0,
+        ((p >> 24) & 0xFF) as f32 / 255.0,
+    ]
+}
+
+pub fn pack_rough_emit(rough: f32, emit: f32) -> u32 {
+    let r = (rough.clamp(0.0, 1.0) * 65535.0).round() as u32;
+    let e = ((emit.clamp(0.0, 4.0) / 4.0) * 65535.0).round() as u32;
+    (r & 0xFFFF) | ((e & 0xFFFF) << 16)
+}
+
+pub fn unpack_rough_emit(p: u32) -> (f32, f32) {
+    let r = (p & 0xFFFF) as f32 / 65535.0;
+    let e = ((p >> 16) & 0xFFFF) as f32 / 65535.0 * 4.0;
+    (r, e)
+}
+
+pub fn pack_uv_u16x2(uv: [f32; 2]) -> u32 {
+    let u = (uv[0].rem_euclid(1.0) * 65535.0).round() as u32;
+    let v = (uv[1].rem_euclid(1.0) * 65535.0).round() as u32;
+    (u & 0xFFFF) | ((v & 0xFFFF) << 16)
+}
+
+pub fn unpack_uv_u16x2(p: u32) -> [f32; 2] {
+    [
+        (p & 0xFFFF) as f32 / 65535.0,
+        ((p >> 16) & 0xFFFF) as f32 / 65535.0,
+    ]
+}
+
+pub fn oct_encode_snorm16(n: [f32; 3]) -> u32 {
+    let n = normalize3(n);
+    let inv_l1 = 1.0 / (n[0].abs() + n[1].abs() + n[2].abs()).max(1.0e-8);
+    let (mut ox, mut oy) = (n[0] * inv_l1, n[1] * inv_l1);
+    if n[2] < 0.0 {
+        let nx = (1.0 - oy.abs()) * if ox >= 0.0 { 1.0 } else { -1.0 };
+        let ny = (1.0 - ox.abs()) * if oy >= 0.0 { 1.0 } else { -1.0 };
+        ox = nx;
+        oy = ny;
+    }
+    let sx = (ox.clamp(-1.0, 1.0) * 32767.0).round() as i16 as u16 as u32;
+    let sy = (oy.clamp(-1.0, 1.0) * 32767.0).round() as i16 as u16 as u32;
+    sx | (sy << 16)
+}
+
+pub fn oct_decode_snorm16(p: u32) -> [f32; 3] {
+    let sx = (p & 0xFFFF) as u16 as i16 as f32 / 32767.0;
+    let sy = ((p >> 16) & 0xFFFF) as u16 as i16 as f32 / 32767.0;
+    let sz = 1.0 - sx.abs() - sy.abs();
+    let (ox, oy) = if sz < 0.0 {
+        (
+            (1.0 - sy.abs()) * if sx >= 0.0 { 1.0 } else { -1.0 },
+            (1.0 - sx.abs()) * if sy >= 0.0 { 1.0 } else { -1.0 },
+        )
+    } else {
+        (sx, sy)
+    };
+    normalize3([ox, oy, sz])
+}

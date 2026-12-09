@@ -1,0 +1,25 @@
+id = 1
+slug = "carpet"
+category = "interior"
+display_name = "Commercial Loop-Pile Carpet"
+base_color = [
+    0.5,
+    0.44,
+    0.25,
+]
+secondary_color = [
+    0.38,
+    0.33,
+    0.18,
+]
+roughness = 0.95
+metallic = 0.0
+normal_strength = 1.8
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/carpet_albedo.png"
+normal_map = "textures/carpet_normal.png"
+orm_map = "textures/carpet_orm.png"

@@ -1,0 +1,25 @@
+id = 11
+slug = "rusted_iron"
+category = "metals"
+display_name = "Weathered Oxidized Iron Plate"
+base_color = [
+    0.44,
+    0.23,
+    0.13,
+]
+secondary_color = [
+    0.3,
+    0.31,
+    0.33,
+]
+roughness = 0.78
+metallic = 0.55
+normal_strength = 1.9
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/rusted_iron_albedo.png"
+normal_map = "textures/rusted_iron_normal.png"
+orm_map = "textures/rusted_iron_orm.png"

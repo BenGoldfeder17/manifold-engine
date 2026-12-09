@@ -1,0 +1,25 @@
+id = 0
+slug = "concrete"
+category = "architectural"
+display_name = "Architectural Cast Concrete"
+base_color = [
+    0.46,
+    0.47,
+    0.48,
+]
+secondary_color = [
+    0.34,
+    0.35,
+    0.37,
+]
+roughness = 0.82
+metallic = 0.0
+normal_strength = 1.4
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/concrete_albedo.png"
+normal_map = "textures/concrete_normal.png"
+orm_map = "textures/concrete_orm.png"

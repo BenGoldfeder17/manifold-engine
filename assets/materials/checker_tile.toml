@@ -1,0 +1,25 @@
+id = 21
+slug = "checker_tile"
+category = "luxury_stone"
+display_name = "Grand Foyer Black & White Checkerboard"
+base_color = [
+    0.88,
+    0.89,
+    0.9,
+]
+secondary_color = [
+    0.1,
+    0.11,
+    0.13,
+]
+roughness = 0.16
+metallic = 0.05
+normal_strength = 1.1
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/checker_tile_albedo.png"
+normal_map = "textures/checker_tile_normal.png"
+orm_map = "textures/checker_tile_orm.png"

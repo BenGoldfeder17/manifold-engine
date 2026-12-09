@@ -1,0 +1,711 @@
+//! 32-Material Band-Limited Procedural PBR WGSL Library + Multi-Channel PBR Texture Baker
+//! (`_albedo.png`, tangent-space `_normal.png`, and `_orm.png` [Ambient Occlusion / Roughness / Metallic]).
+
+use manifold_core::consts::mat;
+use serde::{Deserialize, Serialize};
+
+/// Declarative PBR material asset stored in `assets/materials/<slug>.toml`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MaterialAssetDef {
+    pub id: u8,
+    pub slug: String,
+    pub category: String,
+    pub display_name: String,
+    pub base_color: [f32; 3],
+    pub secondary_color: [f32; 3],
+    pub roughness: f32,
+    pub metallic: f32,
+    pub normal_strength: f32,
+    pub emissive: [f32; 3],
+    pub albedo_map: String,
+    pub normal_map: String,
+    pub orm_map: String,
+}
+
+/// Complete tileable RGBA8 PBR texture set for a single material.
+#[derive(Clone, Debug)]
+pub struct PbrTextureMaps {
+    pub size: u32,
+    pub albedo_rgba: Vec<u8>,
+    pub normal_rgba: Vec<u8>,
+    /// Packed `R = Ambient Occlusion`, `G = Roughness`, `B = Metallic`, `A = 255`.
+    pub orm_rgba: Vec<u8>,
+}
+
+pub fn builtin_material_defs() -> Vec<MaterialAssetDef> {
+    let mk = |id: u8,
+              slug: &str,
+              cat: &str,
+              name: &str,
+              c0: [f32; 3],
+              c1: [f32; 3],
+              rough: f32,
+              metal: f32,
+              n_str: f32,
+              emit: [f32; 3]| MaterialAssetDef {
+        id,
+        slug: slug.into(),
+        category: cat.into(),
+        display_name: name.into(),
+        base_color: c0,
+        secondary_color: c1,
+        roughness: rough,
+        metallic: metal,
+        normal_strength: n_str,
+        emissive: emit,
+        albedo_map: format!("textures/{slug}_albedo.png"),
+        normal_map: format!("textures/{slug}_normal.png"),
+        orm_map: format!("textures/{slug}_orm.png"),
+    };
+
+    vec![
+        mk(mat::CONCRETE, "concrete", "architectural", "Architectural Cast Concrete", [0.46, 0.47, 0.48], [0.34, 0.35, 0.37], 0.82, 0.0, 1.4, [0.0; 3]),
+        mk(mat::CARPET, "carpet", "interior", "Commercial Loop-Pile Carpet", [0.50, 0.44, 0.25], [0.38, 0.33, 0.18], 0.95, 0.0, 1.8, [0.0; 3]),
+        mk(mat::WALLPAPER, "wallpaper", "liminal", "Mono-Yellow Damask Wallpaper", [0.68, 0.61, 0.34], [0.56, 0.49, 0.25], 0.78, 0.0, 1.1, [0.0; 3]),
+        mk(mat::CEIL_TILE, "ceil_tile", "interior", "Acoustic Drop-Ceiling & Luminaire", [0.74, 0.73, 0.70], [0.52, 0.53, 0.55], 0.88, 0.0, 1.2, [1.0, 0.96, 0.86]),
+        mk(mat::WHITE_TILE, "white_tile", "architectural", "Polished Laboratory Ceramic Tile", [0.81, 0.84, 0.87], [0.44, 0.46, 0.49], 0.20, 0.05, 1.5, [0.0; 3]),
+        mk(mat::BRUSHED_STEEL, "brushed_steel", "metals", "Anisotropic Brushed Stainless Steel", [0.62, 0.65, 0.70], [0.28, 0.30, 0.34], 0.25, 0.92, 1.3, [0.0; 3]),
+        mk(mat::WOOD_PLANKS, "wood_planks", "wood", "Varnished Oak Plank Flooring", [0.47, 0.31, 0.17], [0.24, 0.15, 0.08], 0.38, 0.0, 1.4, [0.0; 3]),
+        mk(mat::BRICK, "brick", "masonry", "Running-Bond Red Clay Brick", [0.54, 0.24, 0.18], [0.58, 0.56, 0.53], 0.86, 0.0, 2.2, [0.0; 3]),
+        mk(mat::PLASTER, "plaster", "architectural", "Smooth Architectural Gypsum Plaster", [0.78, 0.79, 0.81], [0.66, 0.68, 0.70], 0.70, 0.0, 0.7, [0.0; 3]),
+        mk(mat::ASPHALT, "asphalt", "exterior", "Aggregate Exterior Roadway Asphalt", [0.16, 0.17, 0.19], [0.25, 0.26, 0.28], 0.90, 0.0, 2.0, [0.0; 3]),
+        mk(mat::COBBLESTONE, "cobblestone", "masonry", "Courtyard Cut-Stone Pavers", [0.43, 0.44, 0.46], [0.21, 0.22, 0.24], 0.75, 0.0, 2.5, [0.0; 3]),
+        mk(mat::RUSTED_IRON, "rusted_iron", "metals", "Weathered Oxidized Iron Plate", [0.44, 0.23, 0.13], [0.30, 0.31, 0.33], 0.78, 0.55, 1.9, [0.0; 3]),
+        mk(mat::GLASS_PANEL, "glass_panel", "architectural", "Frosted Dielectric Architectural Glass", [0.55, 0.73, 0.80], [0.22, 0.25, 0.28], 0.07, 0.10, 0.8, [0.0; 3]),
+        mk(mat::MIRROR, "mirror", "architectural", "First-Surface Silvered Mirror", [0.94, 0.96, 0.98], [0.25, 0.26, 0.29], 0.01, 1.0, 0.3, [0.0; 3]),
+        mk(mat::NEON_TRIM, "neon_trim", "scifi", "Emissive Cyan Sci-Fi Light Strip", [0.16, 0.88, 1.0], [0.16, 0.18, 0.22], 0.22, 0.40, 1.0, [0.25, 1.80, 2.40]),
+        mk(mat::HAZARD_STRIPE, "hazard_stripe", "industrial", "Industrial Safety Chevron Trim", [0.92, 0.68, 0.10], [0.12, 0.12, 0.14], 0.46, 0.15, 1.2, [0.0; 3]),
+        mk(mat::MARBLE_WHITE, "marble_white", "luxury_stone", "Polished Carrara White Veined Marble", [0.88, 0.89, 0.91], [0.52, 0.55, 0.60], 0.12, 0.05, 0.6, [0.0; 3]),
+        mk(mat::MARBLE_BLACK, "marble_black", "luxury_stone", "Nero Marquina Black & Gold Marble", [0.09, 0.10, 0.12], [0.78, 0.64, 0.28], 0.11, 0.12, 0.6, [0.0; 3]),
+        mk(mat::GRANITE, "granite", "luxury_stone", "Polished Rose-Grey Speckled Granite", [0.48, 0.44, 0.45], [0.22, 0.20, 0.22], 0.24, 0.04, 1.0, [0.0; 3]),
+        mk(mat::SANDSTONE, "sandstone", "masonry", "Layered Desert Temple Sandstone", [0.76, 0.63, 0.42], [0.58, 0.45, 0.28], 0.84, 0.0, 1.9, [0.0; 3]),
+        mk(mat::TERRACOTTA, "terracotta", "masonry", "Mediterranean Baked Terracotta Tile", [0.68, 0.34, 0.20], [0.42, 0.24, 0.16], 0.58, 0.0, 1.7, [0.0; 3]),
+        mk(mat::CHECKER_TILE, "checker_tile", "luxury_stone", "Grand Foyer Black & White Checkerboard", [0.88, 0.89, 0.90], [0.10, 0.11, 0.13], 0.16, 0.05, 1.1, [0.0; 3]),
+        mk(mat::PARQUET_WOOD, "parquet_wood", "wood", "Herringbone Gallery Parquet Hardwood", [0.55, 0.37, 0.20], [0.36, 0.22, 0.11], 0.30, 0.0, 1.3, [0.0; 3]),
+        mk(mat::DARK_WALNUT, "dark_walnut", "wood", "Executive Dark Walnut Paneling", [0.24, 0.14, 0.09], [0.13, 0.07, 0.04], 0.32, 0.0, 1.2, [0.0; 3]),
+        mk(mat::DIAMOND_PLATE, "diamond_plate", "metals", "Raised Industrial Tread Diamond Plate", [0.56, 0.59, 0.63], [0.32, 0.35, 0.38], 0.32, 0.90, 2.4, [0.0; 3]),
+        mk(mat::COPPER_PATINA, "copper_patina", "metals", "Hammered Copper with Verdigris Patina", [0.72, 0.42, 0.26], [0.26, 0.58, 0.50], 0.44, 0.78, 1.6, [0.0; 3]),
+        mk(mat::GOLD_LEAF, "gold_leaf", "metals", "Burnished Gilded Brass & Gold Leaf", [0.92, 0.74, 0.24], [0.62, 0.45, 0.12], 0.18, 0.96, 1.1, [0.0; 3]),
+        mk(mat::CARBON_FIBER, "carbon_fiber", "scifi", "Aerospace Twill-Weave Carbon Fiber", [0.14, 0.15, 0.17], [0.26, 0.28, 0.32], 0.24, 0.35, 1.7, [0.0; 3]),
+        mk(mat::SCIFI_HULL, "scifi_hull", "scifi", "Starship Modular Bulkhead Hull Plating", [0.70, 0.73, 0.78], [0.24, 0.27, 0.32], 0.30, 0.65, 1.8, [0.10, 0.60, 0.95]),
+        mk(mat::GRASS_TURF, "grass_turf", "nature", "Lush Courtyard Botanical Lawn Turf", [0.20, 0.46, 0.16], [0.12, 0.30, 0.10], 0.92, 0.0, 2.1, [0.0; 3]),
+        mk(mat::DIRT_GRAVEL, "dirt_gravel", "nature", "Compacted Earth & Pebbled Gravel", [0.36, 0.28, 0.20], [0.48, 0.44, 0.39], 0.93, 0.0, 2.3, [0.0; 3]),
+        mk(mat::LAVA_EMBER, "lava_ember", "nature", "Cracked Basalt Crust & Molten Magma", [0.12, 0.11, 0.13], [1.0, 0.36, 0.04], 0.85, 0.0, 2.6, [2.8, 0.85, 0.10]),
+    ]
+}
+
+fn tile_noise(u: f32, v: f32, period: u32, seed: u32) -> f32 {
+    let su = u.rem_euclid(1.0) * period as f32;
+    let sv = v.rem_euclid(1.0) * period as f32;
+    let x0 = (su.floor() as i32).rem_euclid(period as i32) as u32;
+    let y0 = (sv.floor() as i32).rem_euclid(period as i32) as u32;
+    let x1 = (x0 + 1) % period;
+    let y1 = (y0 + 1) % period;
+    let fu = su.fract();
+    let fv = sv.fract();
+    let uu = fu * fu * (3.0 - 2.0 * fu);
+    let vv = fv * fv * (3.0 - 2.0 * fv);
+    let h = |x: u32, y: u32| -> f32 {
+        (manifold_core::rng::hash3(x, y, seed) >> 8) as f32 / 16_777_216.0
+    };
+    let a = h(x0, y0);
+    let b = h(x1, y0);
+    let c = h(x0, y1);
+    let d = h(x1, y1);
+    let ab = a + (b - a) * uu;
+    let cd = c + (d - c) * uu;
+    ab + (cd - ab) * vv
+}
+
+fn sample_pbr_point(def: &MaterialAssetDef, u: f32, v: f32) -> ([f32; 3], f32, f32, f32, f32) {
+    // Returns (albedo, height [0..1], ao [0..1], roughness [0..1], metallic [0..1])
+    let n8 = tile_noise(u, v, 8, def.id as u32 * 37 + 11);
+    let n24 = tile_noise(u, v, 24, def.id as u32 * 53 + 29);
+    let mut col;
+    let mut height = 0.5 + (n8 - 0.5) * 0.25 + (n24 - 0.5) * 0.15;
+    let mut ao = 0.92 + (n8 - 0.5) * 0.12;
+    let mut rough = def.roughness;
+    let mut metal = def.metallic;
+
+    let mix3 = |a: [f32; 3], b: [f32; 3], t: f32| -> [f32; 3] {
+        let t = t.clamp(0.0, 1.0);
+        [
+            a[0] + (b[0] - a[0]) * t,
+            a[1] + (b[1] - a[1]) * t,
+            a[2] + (b[2] - a[2]) * t,
+        ]
+    };
+
+    match def.id {
+        mat::WHITE_TILE | mat::COBBLESTONE | mat::TERRACOTTA => {
+            let freq = if def.id == mat::COBBLESTONE { 5.0 } else { 4.0 };
+            let fu = (u * freq).fract();
+            let fv = (v * freq).fract();
+            let gw = if def.id == mat::COBBLESTONE { 0.07 } else { 0.045 };
+            let grout = fu < gw || fu > 1.0 - gw || fv < gw || fv > 1.0 - gw;
+            if grout {
+                col = def.secondary_color;
+                height = 0.15;
+                ao = 0.52;
+                rough = 0.90;
+                metal = 0.0;
+            } else {
+                col = mix3(def.base_color, def.secondary_color, (n8 - 0.5) * 0.18);
+                height = 0.78 + (n24 - 0.5) * 0.10;
+            }
+        }
+        mat::BRICK | mat::SANDSTONE => {
+            let rows = if def.id == mat::BRICK { 8.0 } else { 5.0 };
+            let cols = if def.id == mat::BRICK { 4.0 } else { 2.5 };
+            let row = (v * rows).floor();
+            let bu = (u * cols + 0.5 * (row % 2.0)).fract();
+            let bv = (v * rows).fract();
+            if bu < 0.06 || bv < 0.10 {
+                col = def.secondary_color;
+                height = 0.18;
+                ao = 0.55;
+                rough = 0.92;
+            } else {
+                col = mix3(def.base_color, def.secondary_color, (n24 - 0.5) * 0.22);
+                height = 0.80 + (n24 - 0.5) * 0.18;
+            }
+        }
+        mat::CHECKER_TILE => {
+            let cx = (u * 4.0).floor() as i32;
+            let cy = (v * 4.0).floor() as i32;
+            let dark = (cx + cy).rem_euclid(2) == 1;
+            let fu = (u * 4.0).fract();
+            let fv = (v * 4.0).fract();
+            let vein = ((u * 12.0 + n8 * 3.0).sin() * 0.5 + 0.5).powf(4.0) * 0.18;
+            col = if dark {
+                mix3(def.secondary_color, def.base_color, vein)
+            } else {
+                mix3(def.base_color, def.secondary_color, vein * 0.5)
+            };
+            if fu < 0.03 || fv < 0.03 {
+                height = 0.30;
+                ao = 0.65;
+            } else {
+                height = 0.85;
+            }
+        }
+        mat::MARBLE_WHITE | mat::MARBLE_BLACK => {
+            let turb = n8 * 2.2 + n24 * 0.7;
+            let vein = ((u * 6.0 + v * 4.0 + turb).sin().abs()).powf(0.35);
+            let vein_mask = (1.0 - vein).clamp(0.0, 1.0);
+            col = mix3(def.base_color, def.secondary_color, vein_mask * 0.85);
+            height = 0.82 - vein_mask * 0.08;
+            rough = (def.roughness + vein_mask * 0.12).clamp(0.04, 1.0);
+        }
+        mat::PARQUET_WOOD | mat::WOOD_PLANKS | mat::DARK_WALNUT => {
+            let planks = if def.id == mat::PARQUET_WOOD { 8.0 } else { 6.0 };
+            let px = (u * planks).fract();
+            let grain = ((v * 28.0 + n8 * 4.0).sin() * 0.5 + 0.5) * 0.25;
+            col = mix3(def.base_color, def.secondary_color, grain);
+            if px < 0.04 || px > 0.96 {
+                col = def.secondary_color;
+                height = 0.25;
+                ao = 0.58;
+                rough = 0.80;
+            } else {
+                height = 0.76 + grain * 0.12;
+            }
+        }
+        mat::DIAMOND_PLATE => {
+            let gu = (u * 10.0).fract() - 0.5;
+            let gv = (v * 10.0).fract() - 0.5;
+            let lug1 = (1.0 - ((gu.abs() * 3.2) + (gv.abs() * 7.5))).clamp(0.0, 1.0);
+            let gu2 = ((u * 10.0 + 0.5).fract()) - 0.5;
+            let gv2 = ((v * 10.0 + 0.5).fract()) - 0.5;
+            let lug2 = (1.0 - ((gu2.abs() * 7.5) + (gv2.abs() * 3.2))).clamp(0.0, 1.0);
+            let lug = lug1.max(lug2);
+            col = mix3(def.secondary_color, def.base_color, 0.5 + 0.5 * lug);
+            height = 0.45 + lug * 0.50;
+            rough = (def.roughness - lug * 0.12).clamp(0.08, 1.0);
+        }
+        mat::COPPER_PATINA => {
+            let patina = ((n8 * 0.7 + n24 * 0.3 - 0.46) * 4.5).clamp(0.0, 1.0);
+            col = mix3(def.base_color, def.secondary_color, patina);
+            metal = (def.metallic * (1.0 - patina * 0.75)).clamp(0.05, 1.0);
+            rough = (0.28 + patina * 0.55).clamp(0.1, 1.0);
+            height = 0.65 + patina * 0.20;
+        }
+        mat::CARBON_FIBER => {
+            let ix = (u * 32.0).floor() as i32;
+            let iy = (v * 32.0).floor() as i32;
+            let twill = ((ix + iy).rem_euclid(4) < 2) as i32 as f32;
+            col = mix3(def.base_color, def.secondary_color, twill * 0.75);
+            height = 0.60 + twill * 0.25;
+            rough = 0.18 + (1.0 - twill) * 0.14;
+        }
+        mat::SCIFI_HULL => {
+            let fu = (u * 2.0).fract();
+            let fv = (v * 2.0).fract();
+            let panel_seam = fu < 0.035 || fu > 0.965 || fv < 0.035 || fv > 0.965;
+            if panel_seam {
+                col = def.secondary_color;
+                height = 0.18;
+                ao = 0.45;
+                rough = 0.68;
+            } else {
+                col = mix3(def.base_color, def.secondary_color, (n8 - 0.5) * 0.12);
+                height = 0.82;
+            }
+        }
+        mat::HAZARD_STRIPE => {
+            let stripe = ((u + v) * 6.0).fract() >= 0.5;
+            col = if stripe { def.base_color } else { def.secondary_color };
+            height = if stripe { 0.72 } else { 0.66 };
+        }
+        mat::LAVA_EMBER => {
+            let crack = (1.0 - ((n8 - 0.5).abs() * 7.5)).clamp(0.0, 1.0);
+            col = mix3(def.base_color, def.secondary_color, crack);
+            height = 0.85 - crack * 0.65;
+            ao = 0.55 + crack * 0.45;
+            rough = 0.88 - crack * 0.50;
+        }
+        mat::WALLPAPER => {
+            let stripe = ((u * 12.0 * std::f32::consts::TAU).sin() * 0.5 + 0.5) * 0.35;
+            col = mix3(def.base_color, def.secondary_color, stripe);
+            height = 0.60 + stripe * 0.18;
+        }
+        _ => {
+            col = mix3(def.base_color, def.secondary_color, (n8 * 0.6 + n24 * 0.4) * 0.45);
+        }
+    }
+    (
+        [
+            col[0].clamp(0.01, 0.99),
+            col[1].clamp(0.01, 0.99),
+            col[2].clamp(0.01, 0.99),
+        ],
+        height.clamp(0.0, 1.0),
+        ao.clamp(0.0, 1.0),
+        rough.clamp(0.01, 1.0),
+        metal.clamp(0.0, 1.0),
+    )
+}
+
+/// Synthesize seamless tileable `size x size` Albedo, Tangent-Space Normal, and ORM (`R=AO, G=Roughness, B=Metallic`) maps!
+pub fn bake_pbr_texture_maps(def: &MaterialAssetDef, size: u32) -> PbrTextureMaps {
+    let n = (size * size) as usize;
+    let mut albedo_rgba = vec![255u8; n * 4];
+    let mut normal_rgba = vec![255u8; n * 4];
+    let mut orm_rgba = vec![255u8; n * 4];
+    let mut heights = vec![0.5f32; n];
+
+    for y in 0..size {
+        let v = y as f32 / size as f32;
+        for x in 0..size {
+            let u = x as f32 / size as f32;
+            let (col, h, ao, rough, metal) = sample_pbr_point(def, u, v);
+            let idx = (y * size + x) as usize;
+            heights[idx] = h;
+            let k = idx * 4;
+            albedo_rgba[k] = (col[0] * 255.0).round() as u8;
+            albedo_rgba[k + 1] = (col[1] * 255.0).round() as u8;
+            albedo_rgba[k + 2] = (col[2] * 255.0).round() as u8;
+            albedo_rgba[k + 3] = 255;
+
+            orm_rgba[k] = (ao * 255.0).round() as u8;
+            orm_rgba[k + 1] = (rough * 255.0).round() as u8;
+            orm_rgba[k + 2] = (metal * 255.0).round() as u8;
+            orm_rgba[k + 3] = 255;
+        }
+    }
+
+    // Compute wrap-around central-difference tangent-space normal map from `heights`
+    let strength = def.normal_strength * 3.0;
+    for y in 0..size {
+        let ym = (y + size - 1) % size;
+        let yp = (y + 1) % size;
+        for x in 0..size {
+            let xm = (x + size - 1) % size;
+            let xp = (x + 1) % size;
+            let hl = heights[(y * size + xm) as usize];
+            let hr = heights[(y * size + xp) as usize];
+            let hd = heights[(ym * size + x) as usize];
+            let hu = heights[(yp * size + x) as usize];
+            let dx = (hl - hr) * strength;
+            let dy = (hd - hu) * strength;
+            let dz = 1.0f32;
+            let len = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-6);
+            let nx = (dx / len) * 0.5 + 0.5;
+            let ny = (dy / len) * 0.5 + 0.5;
+            let nz = (dz / len) * 0.5 + 0.5;
+            let k = ((y * size + x) * 4) as usize;
+            normal_rgba[k] = (nx.clamp(0.0, 1.0) * 255.0).round() as u8;
+            normal_rgba[k + 1] = (ny.clamp(0.0, 1.0) * 255.0).round() as u8;
+            normal_rgba[k + 2] = (nz.clamp(0.0, 1.0) * 255.0).round() as u8;
+            normal_rgba[k + 3] = 255;
+        }
+    }
+
+    PbrTextureMaps {
+        size,
+        albedo_rgba,
+        normal_rgba,
+        orm_rgba,
+    }
+}
+
+pub fn bake_material_swatch_rgba(def: &MaterialAssetDef, size: u32) -> Vec<u8> {
+    bake_pbr_texture_maps(def, size).albedo_rgba
+}
+
+/// WGSL procedural PBR surface library (`fn evaluate_material(m: MatIn) -> Surface`) covering all 32 materials!
+pub fn materials_wgsl() -> &'static str {
+    r#"
+struct MatIn {
+  mat: u32,
+  surf: u32,
+  uv: vec2<f32>,
+  cell_hash: u32,
+  zone: u32,
+  footprint: f32,
+  light_level: f32,
+  light_kind: u32,
+  time: f32,
+}
+
+struct Surface {
+  albedo: vec3<f32>,
+  rough: f32,
+  gloss: f32,
+  emissive: vec3<f32>,
+  bump: vec3<f32>,
+}
+
+fn mat_band(freq: f32, footprint: f32) -> f32 {
+  return clamp(1.0 - footprint * freq * 1.6, 0.0, 1.0);
+}
+
+fn mat_periodic_noise(p: vec2<f32>, period: u32, seed: u32) -> f32 {
+  let sp = p * f32(period);
+  let i0 = vec2<i32>(floor(sp));
+  let f = fract(sp);
+  let u = f * f * (3.0 - 2.0 * f);
+  let per = i32(period);
+  let x0 = u32(((i0.x % per) + per) % per);
+  let y0 = u32(((i0.y % per) + per) % per);
+  let x1 = (x0 + 1u) % period;
+  let y1 = (y0 + 1u) % period;
+  let a = hash_f32(x0 + y0 * 131u, seed);
+  let b = hash_f32(x1 + y0 * 131u, seed);
+  let c = hash_f32(x0 + y1 * 131u, seed);
+  let d = hash_f32(x1 + y1 * 131u, seed);
+  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+fn mat_grid_line(uv: vec2<f32>, count: vec2<f32>, half_w: f32, footprint: f32) -> f32 {
+  let f = fract(uv * count);
+  let d = min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y));
+  let aa = max(footprint * max(count.x, count.y), 0.004);
+  return 1.0 - smoothstep(half_w - aa, half_w + aa, d);
+}
+
+fn evaluate_material(m: MatIn) -> Surface {
+  var s: Surface;
+  s.albedo = vec3<f32>(0.5, 0.5, 0.5);
+  s.rough = 0.8;
+  s.gloss = 0.05;
+  s.emissive = vec3<f32>(0.0);
+  s.bump = vec3<f32>(0.0, 0.0, 1.0);
+
+  let fp = max(m.footprint, 0.001);
+  let border = sin(clamp(m.uv.x, 0.0, 1.0) * PI) * sin(clamp(fract(m.uv.y), 0.0, 1.0) * PI);
+  let cell_var = (hash_f32(m.cell_hash, 17u) - 0.5) * 0.08 * border;
+
+  if (m.surf == 6u) {
+    s.albedo = vec3<f32>(0.16, 0.34, 0.24);
+    s.rough = 0.42;
+    s.gloss = 0.22;
+    if (m.uv.x > 0.68 && m.uv.x < 0.76 && m.uv.y > 0.44 && m.uv.y < 0.54) {
+      s.albedo = vec3<f32>(0.85, 0.78, 0.52);
+      s.rough = 0.2;
+      s.gloss = 0.65;
+    }
+    return s;
+  }
+
+  if (m.surf == 5u) {
+    let g = mat_periodic_noise(m.uv, 8u, 91u) * mat_band(8.0, fp);
+    s.albedo = vec3<f32>(0.34, 0.36, 0.40) + vec3<f32>(g * 0.06);
+    s.rough = 0.45;
+    s.gloss = 0.22;
+    return s;
+  }
+
+  switch m.mat {
+    case 0u { // CONCRETE
+      let n1 = (mat_periodic_noise(m.uv, 8u, 11u) - 0.5) * 0.10 * mat_band(8.0, fp);
+      let n2 = (mat_periodic_noise(m.uv, 24u, 23u) - 0.5) * 0.06 * mat_band(24.0, fp);
+      let seam = mat_grid_line(m.uv, vec2<f32>(2.0, 2.0), 0.014, fp) * mat_band(2.0, fp);
+      s.albedo = vec3<f32>(0.45, 0.46, 0.48) + vec3<f32>(n1 + n2 + cell_var) - vec3<f32>(seam * 0.12);
+      s.rough = clamp(0.82 - seam * 0.08, 0.1, 1.0);
+      s.gloss = 0.06;
+      s.bump = normalize(vec3<f32>(n2 * 1.4, n1 * 1.4, 1.0));
+    }
+    case 1u { // CARPET
+      let tuft = (mat_periodic_noise(m.uv, 32u, 37u) - 0.5) * 0.10 * mat_band(32.0, fp);
+      let damp = (mat_periodic_noise(m.uv, 4u, 53u) - 0.5) * 0.12 * mat_band(4.0, fp);
+      s.albedo = vec3<f32>(0.48, 0.42, 0.24) + vec3<f32>(tuft + damp * 0.6 + cell_var);
+      s.rough = 0.95;
+      s.gloss = 0.0;
+      s.bump = normalize(vec3<f32>(tuft * 2.2, -tuft * 2.0, 1.0));
+    }
+    case 2u { // WALLPAPER
+      let stripe_b = mat_band(12.0, fp);
+      let stripe = sin(m.uv.x * 12.0 * TAU) * 0.045 * stripe_b;
+      let damask = sin(m.uv.y * 10.0 * TAU) * cos(m.uv.x * 12.0 * TAU) * 0.03 * stripe_b;
+      s.albedo = vec3<f32>(0.68, 0.61, 0.34) + vec3<f32>(stripe + damask + cell_var);
+      s.rough = 0.78;
+      s.gloss = 0.04;
+      if (m.surf == 2u && m.uv.y < 0.09) {
+        s.albedo = vec3<f32>(0.30, 0.24, 0.15);
+        s.rough = 0.48;
+        s.gloss = 0.16;
+      }
+      s.bump = normalize(vec3<f32>(stripe * 1.8, damask * 1.8, 1.0));
+    }
+    case 3u { // CEIL_TILE
+      let grid = mat_grid_line(m.uv, vec2<f32>(2.0, 2.0), 0.025, fp);
+      let speck = (mat_periodic_noise(m.uv, 24u, 71u) - 0.5) * 0.07 * mat_band(24.0, fp);
+      s.albedo = mix(vec3<f32>(0.73, 0.72, 0.69) + vec3<f32>(speck), vec3<f32>(0.52, 0.53, 0.55), grid);
+      s.rough = mix(0.90, 0.45, grid);
+      s.gloss = mix(0.02, 0.22, grid);
+      if (m.surf == 1u && m.light_kind > 0u) {
+        let in_panel = m.uv.x > 0.24 && m.uv.x < 0.76 && m.uv.y > 0.34 && m.uv.y < 0.66;
+        let in_bezel = m.uv.x > 0.21 && m.uv.x < 0.79 && m.uv.y > 0.31 && m.uv.y < 0.69;
+        if (in_panel) {
+          s.albedo = vec3<f32>(0.88, 0.90, 0.92);
+          s.rough = 0.25;
+          s.gloss = 0.18;
+          s.emissive = vec3<f32>(1.0, 0.96, 0.86) * (m.light_level * 3.8);
+        } else if (in_bezel) {
+          s.albedo = vec3<f32>(0.40, 0.42, 0.45);
+          s.rough = 0.35;
+          s.gloss = 0.35;
+        }
+      }
+    }
+    case 4u { // WHITE_TILE
+      let grout = mat_grid_line(m.uv, vec2<f32>(4.0, 4.0), 0.028, fp);
+      let n = (mat_periodic_noise(m.uv, 8u, 101u) - 0.5) * 0.03 * mat_band(8.0, fp);
+      s.albedo = mix(vec3<f32>(0.81, 0.84, 0.87) + vec3<f32>(n + cell_var * 0.5), vec3<f32>(0.44, 0.46, 0.49), grout);
+      s.rough = mix(0.18, 0.85, grout);
+      s.gloss = mix(0.46, 0.02, grout);
+    }
+    case 5u { // BRUSHED_STEEL
+      let brush = sin(m.uv.x * 48.0 * TAU) * 0.025 * mat_band(48.0, fp);
+      let seam = mat_grid_line(m.uv, vec2<f32>(2.0, 1.0), 0.018, fp);
+      s.albedo = mix(vec3<f32>(0.60, 0.63, 0.68) + vec3<f32>(brush), vec3<f32>(0.24, 0.26, 0.29), seam);
+      s.rough = mix(0.24, 0.65, seam);
+      s.gloss = mix(0.70, 0.15, seam);
+      s.bump = normalize(vec3<f32>(0.0, brush * 2.5, 1.0));
+    }
+    case 6u { // WOOD_PLANKS
+      let plank_x = fract(m.uv.x * 6.0);
+      let plank_id = floor(m.uv.x * 6.0);
+      let seam_x = select(0.0, 1.0, plank_x < 0.04 || plank_x > 0.96) * mat_band(6.0, fp);
+      let grain = sin((m.uv.y * 14.0 + plank_id * 1.7) * TAU) * 0.045 * mat_band(14.0, fp);
+      s.albedo = mix(vec3<f32>(0.46, 0.30, 0.17) + vec3<f32>(grain, grain * 0.6, grain * 0.3), vec3<f32>(0.18, 0.11, 0.06), seam_x);
+      s.rough = mix(0.36, 0.85, seam_x);
+      s.gloss = mix(0.26, 0.02, seam_x);
+    }
+    case 7u { // BRICK
+      let row = floor(m.uv.y * 8.0);
+      let bx = fract(m.uv.x * 4.0 + 0.5 * (row % 2.0));
+      let by = fract(m.uv.y * 8.0);
+      let mortar = select(0.0, 1.0, bx < 0.055 || by < 0.09) * mat_band(8.0, fp);
+      let bvar = (hash_f32(u32(abs(row)) + u32(floor(m.uv.x * 4.0)) * 17u, 61u) - 0.5) * 0.09;
+      s.albedo = mix(vec3<f32>(0.53 + bvar, 0.23 + bvar * 0.4, 0.17 + bvar * 0.3), vec3<f32>(0.58, 0.56, 0.53), mortar);
+      s.rough = 0.87;
+      s.gloss = 0.02;
+    }
+    case 8u { // PLASTER
+      let st = (mat_periodic_noise(m.uv, 16u, 113u) - 0.5) * 0.035 * mat_band(16.0, fp);
+      s.albedo = vec3<f32>(0.77, 0.79, 0.81) + vec3<f32>(st + cell_var * 0.4);
+      s.rough = 0.68;
+      s.gloss = 0.08;
+      if (m.surf == 2u && m.uv.y < 0.08) {
+        s.albedo = vec3<f32>(0.36, 0.39, 0.43);
+        s.rough = 0.35;
+        s.gloss = 0.30;
+      }
+    }
+    case 9u { // ASPHALT
+      let sp = (mat_periodic_noise(m.uv, 32u, 131u) - 0.5) * 0.08 * mat_band(32.0, fp);
+      s.albedo = vec3<f32>(0.16, 0.17, 0.19) + vec3<f32>(sp);
+      s.rough = 0.90;
+      s.gloss = 0.05;
+    }
+    case 10u { // COBBLESTONE
+      let grout = mat_grid_line(m.uv, vec2<f32>(5.0, 5.0), 0.045, fp);
+      let n = (mat_periodic_noise(m.uv, 10u, 149u) - 0.5) * 0.09 * mat_band(10.0, fp);
+      s.albedo = mix(vec3<f32>(0.44, 0.45, 0.47) + vec3<f32>(n + cell_var), vec3<f32>(0.22, 0.23, 0.24), grout);
+      s.rough = mix(0.72, 0.94, grout);
+      s.gloss = mix(0.10, 0.01, grout);
+      s.bump = normalize(vec3<f32>(n * 2.0, -n * 2.0, 1.0));
+    }
+    case 11u { // RUSTED_IRON
+      let rust = mat_periodic_noise(m.uv, 8u, 167u) * mat_band(8.0, fp);
+      s.albedo = mix(vec3<f32>(0.32, 0.33, 0.35), vec3<f32>(0.46, 0.22, 0.12), rust);
+      s.rough = mix(0.42, 0.88, rust);
+      s.gloss = mix(0.45, 0.05, rust);
+    }
+    case 12u { // GLASS_PANEL
+      let mullion = mat_grid_line(m.uv, vec2<f32>(2.0, 1.0), 0.03, fp);
+      s.albedo = mix(vec3<f32>(0.52, 0.70, 0.78), vec3<f32>(0.22, 0.24, 0.27), mullion);
+      s.rough = mix(0.06, 0.40, mullion);
+      s.gloss = mix(0.82, 0.25, mullion);
+    }
+    case 13u { // MIRROR
+      let frame = select(0.0, 1.0, m.uv.x < 0.03 || m.uv.x > 0.97 || (m.surf == 2u && (m.uv.y < 0.05 || m.uv.y > 1.32)));
+      s.albedo = mix(vec3<f32>(0.94, 0.96, 0.98), vec3<f32>(0.24, 0.25, 0.28), frame);
+      s.rough = mix(0.01, 0.45, frame);
+      s.gloss = mix(0.97, 0.25, frame);
+    }
+    case 14u { // NEON_TRIM
+      let band = select(0.0, 1.0, fract(m.uv.y * 2.0) > 0.40 && fract(m.uv.y * 2.0) < 0.60);
+      s.albedo = mix(vec3<f32>(0.18, 0.20, 0.24), vec3<f32>(0.20, 0.90, 1.0), band);
+      s.rough = 0.25;
+      s.gloss = 0.30;
+      s.emissive = vec3<f32>(0.20, 1.65, 2.30) * band;
+    }
+    case 15u { // HAZARD_STRIPE
+      let stripe = fract((m.uv.x + m.uv.y) * 5.0);
+      let yellow = select(0.0, 1.0, stripe >= 0.5);
+      s.albedo = mix(vec3<f32>(0.12, 0.12, 0.13), vec3<f32>(0.92, 0.68, 0.10), yellow);
+      s.rough = 0.45;
+      s.gloss = 0.18;
+    }
+    case 16u { // MARBLE_WHITE
+      let turb = mat_periodic_noise(m.uv, 6u, 211u) * 2.2;
+      let vein = clamp(1.0 - pow(abs(sin((m.uv.x * 3.0 + m.uv.y * 2.0) * PI + turb)), 0.35), 0.0, 1.0) * mat_band(6.0, fp);
+      s.albedo = mix(vec3<f32>(0.88, 0.89, 0.91), vec3<f32>(0.50, 0.53, 0.58), vein * 0.8);
+      s.rough = mix(0.11, 0.25, vein);
+      s.gloss = mix(0.68, 0.40, vein);
+    }
+    case 17u { // MARBLE_BLACK
+      let turb = mat_periodic_noise(m.uv, 6u, 223u) * 2.4;
+      let vein = clamp(1.0 - pow(abs(sin((m.uv.x * 3.0 - m.uv.y * 2.0) * PI + turb)), 0.28), 0.0, 1.0) * mat_band(6.0, fp);
+      s.albedo = mix(vec3<f32>(0.08, 0.09, 0.11), vec3<f32>(0.82, 0.66, 0.26), vein * 0.85);
+      s.rough = mix(0.10, 0.22, vein);
+      s.gloss = 0.72;
+    }
+    case 18u { // GRANITE
+      let sp1 = (mat_periodic_noise(m.uv, 24u, 239u) - 0.5) * 0.22 * mat_band(24.0, fp);
+      let grout = mat_grid_line(m.uv, vec2<f32>(2.0, 2.0), 0.015, fp);
+      s.albedo = mix(vec3<f32>(0.48, 0.44, 0.45) + vec3<f32>(sp1), vec3<f32>(0.22, 0.20, 0.22), grout);
+      s.rough = 0.24;
+      s.gloss = 0.48;
+    }
+    case 19u { // SANDSTONE
+      let strata = sin(m.uv.y * 9.0 * TAU + mat_periodic_noise(m.uv, 6u, 251u) * 2.0) * 0.07 * mat_band(9.0, fp);
+      let block = mat_grid_line(m.uv, vec2<f32>(2.0, 4.0), 0.025, fp);
+      s.albedo = mix(vec3<f32>(0.76, 0.63, 0.42) + vec3<f32>(strata + cell_var), vec3<f32>(0.52, 0.40, 0.24), block);
+      s.rough = 0.85;
+      s.gloss = 0.03;
+    }
+    case 20u { // TERRACOTTA
+      let grout = mat_grid_line(m.uv, vec2<f32>(4.0, 4.0), 0.035, fp);
+      let n = (mat_periodic_noise(m.uv, 8u, 263u) - 0.5) * 0.08 * mat_band(8.0, fp);
+      s.albedo = mix(vec3<f32>(0.68, 0.34, 0.20) + vec3<f32>(n), vec3<f32>(0.40, 0.24, 0.16), grout);
+      s.rough = mix(0.54, 0.90, grout);
+      s.gloss = mix(0.16, 0.02, grout);
+    }
+    case 21u { // CHECKER_TILE
+      let cx = i32(floor(fract(m.uv.x) * 4.0));
+      let cy = i32(floor(fract(m.uv.y) * 4.0));
+      let dark = select(0.0, 1.0, ((cx + cy) & 1) == 1);
+      let grout = mat_grid_line(m.uv, vec2<f32>(4.0, 4.0), 0.02, fp);
+      let tile_c = mix(vec3<f32>(0.88, 0.89, 0.90), vec3<f32>(0.10, 0.11, 0.13), dark * mat_band(4.0, fp));
+      s.albedo = mix(tile_c, vec3<f32>(0.35, 0.36, 0.38), grout);
+      s.rough = mix(0.15, 0.75, grout);
+      s.gloss = mix(0.58, 0.05, grout);
+    }
+    case 22u { // PARQUET_WOOD
+      let cell_p = floor(m.uv * 4.0);
+      let flip_dir = ((i32(cell_p.x) + i32(cell_p.y)) & 1) == 1;
+      let sub_uv = select(fract(m.uv * 4.0), fract(m.uv.yx * 4.0), flip_dir);
+      let seam = select(0.0, 1.0, fract(sub_uv.x * 3.0) < 0.06) * mat_band(12.0, fp);
+      let grain = sin(sub_uv.y * 12.0 * TAU) * 0.04 * mat_band(12.0, fp);
+      s.albedo = mix(vec3<f32>(0.55, 0.37, 0.20) + vec3<f32>(grain), vec3<f32>(0.26, 0.16, 0.08), seam);
+      s.rough = 0.28;
+      s.gloss = 0.34;
+    }
+    case 23u { // DARK_WALNUT
+      let grain = sin((m.uv.y * 16.0 + mat_periodic_noise(m.uv, 6u, 277u)) * TAU) * 0.03 * mat_band(16.0, fp);
+      let panel = mat_grid_line(m.uv, vec2<f32>(2.0, 1.0), 0.025, fp);
+      s.albedo = mix(vec3<f32>(0.24, 0.14, 0.09) + vec3<f32>(grain), vec3<f32>(0.12, 0.07, 0.04), panel);
+      s.rough = 0.30;
+      s.gloss = 0.32;
+    }
+    case 24u { // DIAMOND_PLATE
+      let gu = fract(m.uv.x * 10.0) - 0.5;
+      let gv = fract(m.uv.y * 10.0) - 0.5;
+      let lug = clamp(1.0 - (abs(gu) * 3.5 + abs(gv) * 7.5), 0.0, 1.0) * mat_band(10.0, fp);
+      s.albedo = mix(vec3<f32>(0.42, 0.45, 0.49), vec3<f32>(0.68, 0.71, 0.76), lug);
+      s.rough = mix(0.38, 0.20, lug);
+      s.gloss = mix(0.52, 0.74, lug);
+      s.bump = normalize(vec3<f32>(gu * lug * 2.5, gv * lug * 2.5, 1.0));
+    }
+    case 25u { // COPPER_PATINA
+      let pat = clamp((mat_periodic_noise(m.uv, 8u, 293u) - 0.44) * 3.5, 0.0, 1.0) * mat_band(8.0, fp);
+      s.albedo = mix(vec3<f32>(0.74, 0.43, 0.26), vec3<f32>(0.26, 0.58, 0.50), pat);
+      s.rough = mix(0.24, 0.78, pat);
+      s.gloss = mix(0.68, 0.08, pat);
+    }
+    case 26u { // GOLD_LEAF
+      let brush = sin(m.uv.x * 32.0 * TAU) * 0.02 * mat_band(32.0, fp);
+      s.albedo = vec3<f32>(0.92, 0.74, 0.24) + vec3<f32>(brush);
+      s.rough = 0.16;
+      s.gloss = 0.84;
+    }
+    case 27u { // CARBON_FIBER
+      let ix = i32(floor(fract(m.uv.x) * 24.0));
+      let iy = i32(floor(fract(m.uv.y) * 24.0));
+      let tw = select(0.0, 1.0, ((ix + iy) & 3) < 2) * mat_band(24.0, fp);
+      s.albedo = mix(vec3<f32>(0.12, 0.13, 0.15), vec3<f32>(0.24, 0.26, 0.30), tw);
+      s.rough = 0.24;
+      s.gloss = 0.46;
+    }
+    case 28u { // SCIFI_HULL
+      let seam = mat_grid_line(m.uv, vec2<f32>(2.0, 2.0), 0.022, fp);
+      let led = select(0.0, 1.0, abs(fract(m.uv.x * 2.0) - 0.5) < 0.06 && abs(fract(m.uv.y * 2.0) - 0.12) < 0.02);
+      s.albedo = mix(vec3<f32>(0.68, 0.71, 0.76), vec3<f32>(0.22, 0.25, 0.30), seam);
+      s.rough = mix(0.28, 0.65, seam);
+      s.gloss = mix(0.54, 0.12, seam);
+      s.emissive = vec3<f32>(0.15, 0.85, 1.2) * led;
+    }
+    case 29u { // GRASS_TURF
+      let blade = (mat_periodic_noise(m.uv, 28u, 307u) - 0.5) * 0.14 * mat_band(28.0, fp);
+      let turf_var = (mat_periodic_noise(m.uv, 6u, 311u) - 0.5) * 0.10 * mat_band(6.0, fp);
+      s.albedo = vec3<f32>(0.20, 0.45, 0.16) + vec3<f32>(turf_var * 0.5, blade + turf_var, blade * 0.3);
+      s.rough = 0.92;
+      s.gloss = 0.02;
+      s.bump = normalize(vec3<f32>(blade * 2.5, -blade * 2.5, 1.0));
+    }
+    case 30u { // DIRT_GRAVEL
+      let peb = (mat_periodic_noise(m.uv, 24u, 317u) - 0.5) * 0.16 * mat_band(24.0, fp);
+      s.albedo = vec3<f32>(0.37, 0.29, 0.21) + vec3<f32>(peb);
+      s.rough = 0.94;
+      s.gloss = 0.01;
+      s.bump = normalize(vec3<f32>(peb * 2.6, peb * 2.2, 1.0));
+    }
+    default { // LAVA_EMBER (31u)
+      let n = mat_periodic_noise(m.uv, 8u, 331u);
+      let crack = clamp(1.0 - abs(n - 0.5) * 8.0, 0.0, 1.0) * mat_band(8.0, fp);
+      let pulse = 0.85 + 0.15 * sin(m.time * 2.5 + m.uv.x * TAU);
+      s.albedo = mix(vec3<f32>(0.11, 0.10, 0.12), vec3<f32>(1.0, 0.35, 0.05), crack);
+      s.rough = mix(0.88, 0.35, crack);
+      s.gloss = 0.06;
+      s.emissive = vec3<f32>(3.2, 0.95, 0.12) * (crack * pulse);
+    }
+  }
+  s.albedo = clamp(s.albedo, vec3<f32>(0.01), vec3<f32>(0.98));
+  return s;
+}
+"#
+}

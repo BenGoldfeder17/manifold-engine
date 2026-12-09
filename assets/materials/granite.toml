@@ -1,0 +1,25 @@
+id = 18
+slug = "granite"
+category = "luxury_stone"
+display_name = "Polished Rose-Grey Speckled Granite"
+base_color = [
+    0.48,
+    0.44,
+    0.45,
+]
+secondary_color = [
+    0.22,
+    0.2,
+    0.22,
+]
+roughness = 0.24
+metallic = 0.04
+normal_strength = 1.0
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/granite_albedo.png"
+normal_map = "textures/granite_normal.png"
+orm_map = "textures/granite_orm.png"

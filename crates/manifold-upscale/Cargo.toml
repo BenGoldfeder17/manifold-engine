@@ -1,0 +1,25 @@
+[package]
+name = "manifold-upscale"
+description = "Cross-vendor upscaling RHI for Manifold Engine: NVIDIA DLSS (NGX D3D12 x64/ARM64), AMD FSR-class WGSL Temporal Super Resolution + RCAS, and Apple Silicon MetalFX hooks."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[features]
+default = []
+# Optional native NVIDIA NGX DLSS Super Resolution / DLAA integration on Windows D3D12.
+# Automatically compiles C++ NGX shim when `DLSS_SDK` or `third_party/dlss-sdk` is present;
+# gracefully degrades to cross-vendor TSR+RCAS when building without the proprietary SDK.
+dlss = []
+
+[dependencies]
+bytemuck = { workspace = true }
+serde = { workspace = true }
+wgpu = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true }
+
+[build-dependencies]
+cc = { workspace = true }

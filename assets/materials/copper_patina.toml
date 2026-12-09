@@ -1,0 +1,25 @@
+id = 25
+slug = "copper_patina"
+category = "metals"
+display_name = "Hammered Copper with Verdigris Patina"
+base_color = [
+    0.72,
+    0.42,
+    0.26,
+]
+secondary_color = [
+    0.26,
+    0.58,
+    0.5,
+]
+roughness = 0.44
+metallic = 0.78
+normal_strength = 1.6
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/copper_patina_albedo.png"
+normal_map = "textures/copper_patina_normal.png"
+orm_map = "textures/copper_patina_orm.png"

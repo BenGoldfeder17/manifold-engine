@@ -1,0 +1,25 @@
+id = 19
+slug = "sandstone"
+category = "masonry"
+display_name = "Layered Desert Temple Sandstone"
+base_color = [
+    0.76,
+    0.63,
+    0.42,
+]
+secondary_color = [
+    0.58,
+    0.45,
+    0.28,
+]
+roughness = 0.84
+metallic = 0.0
+normal_strength = 1.9
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/sandstone_albedo.png"
+normal_map = "textures/sandstone_normal.png"
+orm_map = "textures/sandstone_orm.png"

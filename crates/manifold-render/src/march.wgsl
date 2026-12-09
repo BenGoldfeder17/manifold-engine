@@ -1,0 +1,495 @@
+// Shared ray-intersection primitives for Manifold Engine (`manifold-render`).
+// Contains NO unbounded or multi-site cell-walking loops: each pass drives a single state-machine loop
+// so HLSL (DXC/FXC), Vulkan SPIR-V, and Apple Metal MSL compile in milliseconds.
+
+const SURF_MISS: u32 = 0u;
+const SURF_VOID: u32 = 1u;
+const SURF_FLOOR: u32 = 2u;
+const SURF_CEIL: u32 = 3u;
+const SURF_WALL: u32 = 4u;
+const SURF_PILLAR: u32 = 5u;
+const SURF_RISER: u32 = 6u;
+const SURF_SOFFIT: u32 = 7u;
+const SURF_EXIT_PANEL: u32 = 8u;
+const SURF_PROP: u32 = 9u;
+const SURF_SPRITE: u32 = 10u;
+const SURF_MESH: u32 = 11u;
+const SURF_SKY: u32 = 12u;
+
+const BVH_SENTINEL: u32 = 0xFFFFFFFFu;
+const NO_MESH_TEX: u32 = 0xFFFFFFFFu;
+
+const WALK_CELL: u32 = 0u;
+const WALK_SCAN_INST: u32 = 1u;
+const WALK_MESH_BVH: u32 = 2u;
+
+const MAX_RAY_STEPS: i32 = 192;
+const BIG_T: f32 = 1.0e30;
+
+struct GpuBvhNode {
+  aabb_min: vec3<f32>,
+  leaf_info: u32,
+  aabb_max: vec3<f32>,
+  miss_skip: u32,
+}
+
+struct GpuMeshTri {
+  v0: vec3<f32>,
+  tex_layer: u32,
+  e1: vec3<f32>,
+  rgba: u32,
+  e2: vec3<f32>,
+  rough_emit: u32,
+  uvs: vec4<u32>,
+}
+
+struct GpuMeshInst {
+  cell_aabb_min: vec3<f32>,
+  cell: u32,
+  cell_aabb_max: vec3<f32>,
+  bvh_root: u32,
+  c2l_row0: vec4<f32>,
+  c2l_row1: vec4<f32>,
+  c2l_row2: vec4<f32>,
+  inst_info: vec4<u32>,
+}
+
+struct CellStepOut {
+  hit_inside: bool,
+  hit_entry: bool,
+  best_t: f32,
+  t_exit: f32,
+  exit_edge: u32,
+  surf: u32,
+  index: u32,
+  part: u32,
+  extra: u32,
+  n: vec3<f32>,
+}
+
+fn snap_to_edge(p: vec2<f32>, e: u32) -> vec2<f32> {
+  switch e {
+    case 0u { return vec2<f32>(1.0, clamp(p.y, 0.0, 1.0)); }
+    case 1u { return vec2<f32>(clamp(p.x, 0.0, 1.0), 1.0); }
+    case 2u { return vec2<f32>(0.0, clamp(p.y, 0.0, 1.0)); }
+    default { return vec2<f32>(clamp(p.x, 0.0, 1.0), 0.0); }
+  }
+}
+
+fn plane_normal_wgsl(gx: f32, gy: f32, up: f32) -> vec3<f32> {
+  return normalize(vec3<f32>(-gx * up, -gy * up, up));
+}
+
+fn point_in_box(p: vec2<f32>, z: f32, lo: vec3<f32>, hi: vec3<f32>) -> bool {
+  return p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y && z >= lo.z && z <= hi.z;
+}
+
+fn ray_box_hit(o: vec3<f32>, d: vec3<f32>, lo: vec3<f32>, hi: vec3<f32>) -> vec4<f32> {
+  var t_near: f32 = -BIG_T;
+  var t_far: f32 = BIG_T;
+  var axis: u32 = 0u;
+
+  if (abs(d.x) < 1.0e-9) {
+    if (o.x < lo.x || o.x > hi.x) { return vec4<f32>(-1.0, 0.0, 0.0, 0.0); }
+  } else {
+    let inv = 1.0 / d.x;
+    var t1 = (lo.x - o.x) * inv;
+    var t2 = (hi.x - o.x) * inv;
+    if (t1 > t2) { let tmp = t1; t1 = t2; t2 = tmp; }
+    if (t1 > t_near) { t_near = t1; axis = 0u; }
+    t_far = min(t_far, t2);
+  }
+
+  if (abs(d.y) < 1.0e-9) {
+    if (o.y < lo.y || o.y > hi.y) { return vec4<f32>(-1.0, 0.0, 0.0, 0.0); }
+  } else {
+    let inv = 1.0 / d.y;
+    var t1 = (lo.y - o.y) * inv;
+    var t2 = (hi.y - o.y) * inv;
+    if (t1 > t2) { let tmp = t1; t1 = t2; t2 = tmp; }
+    if (t1 > t_near) { t_near = t1; axis = 1u; }
+    t_far = min(t_far, t2);
+  }
+
+  if (abs(d.z) < 1.0e-9) {
+    if (o.z < lo.z || o.z > hi.z) { return vec4<f32>(-1.0, 0.0, 0.0, 0.0); }
+  } else {
+    let inv = 1.0 / d.z;
+    var t1 = (lo.z - o.z) * inv;
+    var t2 = (hi.z - o.z) * inv;
+    if (t1 > t2) { let tmp = t1; t1 = t2; t2 = tmp; }
+    if (t1 > t_near) { t_near = t1; axis = 2u; }
+    t_far = min(t_far, t2);
+  }
+
+  if (t_near > t_far || t_near < 0.0) {
+    return vec4<f32>(-1.0, 0.0, 0.0, 0.0);
+  }
+
+  var n = vec3<f32>(0.0);
+  if (axis == 0u) {
+    n.x = select(1.0, -1.0, d.x > 0.0);
+  } else if (axis == 1u) {
+    n.y = select(1.0, -1.0, d.y > 0.0);
+  } else {
+    n.z = select(1.0, -1.0, d.z > 0.0);
+  }
+  return vec4<f32>(t_near, n.x, n.y, n.z);
+}
+
+fn ray_aabb_overlap(o: vec3<f32>, d: vec3<f32>, lo: vec3<f32>, hi: vec3<f32>, t_max: f32) -> bool {
+  var t0: f32 = 1.0e-5;
+  var t1: f32 = t_max;
+  if (abs(d.x) < 1.0e-9) {
+    if (o.x < lo.x || o.x > hi.x) { return false; }
+  } else {
+    let inv = 1.0 / d.x;
+    let a = (lo.x - o.x) * inv;
+    let b = (hi.x - o.x) * inv;
+    t0 = max(t0, min(a, b));
+    t1 = min(t1, max(a, b));
+  }
+  if (abs(d.y) < 1.0e-9) {
+    if (o.y < lo.y || o.y > hi.y) { return false; }
+  } else {
+    let inv = 1.0 / d.y;
+    let a = (lo.y - o.y) * inv;
+    let b = (hi.y - o.y) * inv;
+    t0 = max(t0, min(a, b));
+    t1 = min(t1, max(a, b));
+  }
+  if (abs(d.z) < 1.0e-9) {
+    if (o.z < lo.z || o.z > hi.z) { return false; }
+  } else {
+    let inv = 1.0 / d.z;
+    let a = (lo.z - o.z) * inv;
+    let b = (hi.z - o.z) * inv;
+    t0 = max(t0, min(a, b));
+    t1 = min(t1, max(a, b));
+  }
+  return t0 <= t1;
+}
+
+// Returns vec3(t, u, v); t < 0 means miss.
+fn ray_tri_hit(o: vec3<f32>, d: vec3<f32>, v0: vec3<f32>, e1: vec3<f32>, e2: vec3<f32>, t_max: f32) -> vec3<f32> {
+  let pvec = cross(d, e2);
+  let det = dot(e1, pvec);
+  if (abs(det) < 1.0e-9) { return vec3<f32>(-1.0); }
+  let inv_det = 1.0 / det;
+  let tvec = o - v0;
+  let bu = dot(tvec, pvec) * inv_det;
+  if (bu < 0.0 || bu > 1.0) { return vec3<f32>(-1.0); }
+  let qvec = cross(tvec, e1);
+  let bv = dot(d, qvec) * inv_det;
+  if (bv < 0.0 || bu + bv > 1.0) { return vec3<f32>(-1.0); }
+  let t = dot(e2, qvec) * inv_det;
+  if (t < 1.0e-5 || t >= t_max) { return vec3<f32>(-1.0); }
+  return vec3<f32>(t, bu, bv);
+}
+
+fn oct_decode_snorm16(p: u32) -> vec3<f32> {
+  let raw_x = i32(p << 16u) >> 16;
+  let raw_y = i32(p) >> 16;
+  let sx = clamp(f32(raw_x) / 32767.0, -1.0, 1.0);
+  let sy = clamp(f32(raw_y) / 32767.0, -1.0, 1.0);
+  let sz = 1.0 - abs(sx) - abs(sy);
+  var ox = sx;
+  var oy = sy;
+  if (sz < 0.0) {
+    ox = (1.0 - abs(sy)) * select(-1.0, 1.0, sx >= 0.0);
+    oy = (1.0 - abs(sx)) * select(-1.0, 1.0, sy >= 0.0);
+  }
+  return normalize(vec3<f32>(ox, oy, sz));
+}
+
+fn unpack_uv16(p: u32) -> vec2<f32> {
+  return vec2<f32>(f32(p & 0xFFFFu) / 65535.0, f32((p >> 16u) & 0xFFFFu) / 65535.0);
+}
+
+fn unpack_rgba8_wgsl(p: u32) -> vec4<f32> {
+  return vec4<f32>(
+    f32(p & 0xFFu) / 255.0,
+    f32((p >> 8u) & 0xFFu) / 255.0,
+    f32((p >> 16u) & 0xFFu) / 255.0,
+    f32((p >> 24u) & 0xFFu) / 255.0,
+  );
+}
+
+fn edge_box_lo(e: u32, d0: f32, d1: f32, f0: f32, f1: f32, z0: f32) -> vec3<f32> {
+  let p = edge_point(e, d0, f0);
+  let q = edge_point(e, d1, f1);
+  return vec3<f32>(min(p.x, q.x), min(p.y, q.y), z0);
+}
+
+fn edge_box_hi(e: u32, d0: f32, d1: f32, f0: f32, f1: f32, z1: f32) -> vec3<f32> {
+  let p = edge_point(e, d0, f0);
+  let q = edge_point(e, d1, f1);
+  return vec3<f32>(max(p.x, q.x), max(p.y, q.y), z1);
+}
+
+fn test_solid_box(
+  o: vec3<f32>,
+  d: vec3<f32>,
+  just_crossed: bool,
+  inside_xy: vec2<f32>,
+  back_n: vec3<f32>,
+  lo: vec3<f32>,
+  hi: vec3<f32>,
+  b_surf: u32,
+  b_index: u32,
+  b_part: u32,
+  res: ptr<function, CellStepOut>,
+) {
+  if ((*res).hit_entry) {
+    return;
+  }
+  if (just_crossed && point_in_box(inside_xy, o.z, lo, hi)) {
+    (*res).hit_entry = true;
+    (*res).surf = b_surf;
+    (*res).index = b_index;
+    (*res).part = b_part;
+    (*res).n = back_n;
+    return;
+  }
+  let rb = ray_box_hit(o, d, lo, hi);
+  if (rb.x >= 0.0 && rb.x < (*res).best_t) {
+    (*res).best_t = rb.x;
+    (*res).hit_inside = true;
+    (*res).surf = b_surf;
+    (*res).index = b_index;
+    (*res).part = b_part;
+    (*res).n = rb.yzw;
+  }
+}
+
+fn march_cell_step(
+  cell_idx: u32,
+  o: vec3<f32>,
+  d: vec3<f32>,
+  just_crossed: bool,
+  entry_edge: u32,
+  back_n: vec3<f32>,
+  check_sprites: bool,
+  view_player: u32,
+  sprite_count: u32,
+  t_total: f32,
+  mirrored: bool,
+) -> CellStepOut {
+  var res: CellStepOut;
+  res.hit_inside = false;
+  res.hit_entry = false;
+  res.surf = SURF_MISS;
+  res.index = 255u;
+  res.part = 0u;
+  res.extra = 0u;
+  res.n = vec3<f32>(0.0);
+
+  let c = cells[cell_idx];
+  let fl = c.floor;
+  let cl = c.ceil;
+  let is_sky = cell_ceil_mat(c) == MAT_SKY;
+
+  if (just_crossed) {
+    let fz_at = plane_at(fl, o.xy);
+    if (o.z < fz_at - GEO_EPS) {
+      res.hit_entry = true;
+      res.surf = SURF_RISER;
+      res.index = entry_edge;
+      res.n = back_n;
+      return res;
+    }
+    if (!is_sky) {
+      let cz_at = plane_at(cl, o.xy);
+      if (o.z > cz_at + GEO_EPS) {
+        res.hit_entry = true;
+        res.surf = SURF_SOFFIT;
+        res.index = entry_edge;
+        res.n = back_n;
+        return res;
+      }
+    }
+  }
+
+  var tx: f32 = BIG_T;
+  if (d.x > 0.0) {
+    tx = (1.0 - o.x) / d.x;
+  } else if (d.x < 0.0) {
+    tx = -o.x / d.x;
+  }
+  var ty: f32 = BIG_T;
+  if (d.y > 0.0) {
+    ty = (1.0 - o.y) / d.y;
+  } else if (d.y < 0.0) {
+    ty = -o.y / d.y;
+  }
+  if (tx < ty) {
+    res.t_exit = max(tx, 0.0);
+    res.exit_edge = select(2u, 0u, d.x > 0.0);
+  } else {
+    res.t_exit = max(ty, 0.0);
+    res.exit_edge = select(3u, 1u, d.y > 0.0);
+  }
+  res.best_t = res.t_exit;
+
+  let f_den = d.z - fl.y * d.x - fl.z * d.y;
+  if (f_den < 0.0) {
+    let tf = max((plane_at(fl, o.xy) - o.z) / f_den, 0.0);
+    if (tf < res.best_t) {
+      res.best_t = tf;
+      res.hit_inside = true;
+      res.surf = SURF_FLOOR;
+      res.index = 255u;
+      res.part = 0u;
+      res.n = plane_normal_wgsl(fl.y, fl.z, 1.0);
+    }
+  }
+
+  let c_den = d.z - cl.y * d.x - cl.z * d.y;
+  if (c_den > 0.0) {
+    let tc = max((plane_at(cl, o.xy) - o.z) / c_den, 0.0);
+    if (tc < res.best_t) {
+      res.best_t = tc;
+      res.hit_inside = true;
+      res.surf = select(SURF_CEIL, SURF_SKY, is_sky);
+      res.index = 255u;
+      res.part = 0u;
+      res.n = plane_normal_wgsl(cl.y, cl.z, -1.0);
+    }
+  }
+
+  let inside_xy = o.xy - back_n.xy * GEO_EPS;
+
+  // 4 cardinal wall slabs / openings
+  for (var e: u32 = 0u; e < 4u; e = e + 1u) {
+    let info = c.e_info[e];
+    let kind = edge_kind(info);
+    if (kind == KIND_OPEN) {
+      continue;
+    }
+    let efz = edge_floor_z(c, e);
+    let op = kind_opening(kind);
+    if (op.x > op.y) {
+      test_solid_box(o, d, just_crossed, inside_xy, back_n,
+        edge_box_lo(e, 0.0, WALL_T, 0.0, 1.0, -Z_FAR),
+        edge_box_hi(e, 0.0, WALL_T, 0.0, 1.0, Z_FAR),
+        SURF_WALL, e, 0u, &res);
+    } else {
+      test_solid_box(o, d, just_crossed, inside_xy, back_n,
+        edge_box_lo(e, 0.0, WALL_T, 0.0, op.x, -Z_FAR),
+        edge_box_hi(e, 0.0, WALL_T, 0.0, op.x, Z_FAR),
+        SURF_WALL, e, 1u, &res);
+      test_solid_box(o, d, just_crossed, inside_xy, back_n,
+        edge_box_lo(e, 0.0, WALL_T, op.y, 1.0, -Z_FAR),
+        edge_box_hi(e, 0.0, WALL_T, op.y, 1.0, Z_FAR),
+        SURF_WALL, e, 2u, &res);
+      if (op.z > 0.0) {
+        test_solid_box(o, d, just_crossed, inside_xy, back_n,
+          edge_box_lo(e, 0.0, WALL_T, op.x, op.y, -Z_FAR),
+          edge_box_hi(e, 0.0, WALL_T, op.x, op.y, efz + op.z),
+          SURF_WALL, e, 3u, &res);
+      }
+      test_solid_box(o, d, just_crossed, inside_xy, back_n,
+        edge_box_lo(e, 0.0, WALL_T, op.x, op.y, efz + op.w),
+        edge_box_hi(e, 0.0, WALL_T, op.x, op.y, Z_FAR),
+        SURF_WALL, e, 4u, &res);
+      if (kind == KIND_EXIT) {
+        test_solid_box(o, d, just_crossed, inside_xy, back_n,
+          edge_box_lo(e, 0.0, EXIT_PANEL_T, op.x, op.y, -Z_FAR),
+          edge_box_hi(e, 0.0, EXIT_PANEL_T, op.x, op.y, efz + op.w),
+          SURF_EXIT_PANEL, e, 0u, &res);
+      }
+    }
+  }
+
+  // 4 corner pillars
+  let pbits = cell_pillars(c);
+  if (pbits != 0u) {
+    for (var corner: u32 = 0u; corner < 4u; corner = corner + 1u) {
+      if ((pbits & (1u << corner)) != 0u) {
+        let a = edge_a(corner);
+        let lo = vec3<f32>(max(a.x - PILLAR_R, 0.0), max(a.y - PILLAR_R, 0.0), -Z_FAR);
+        let hi = vec3<f32>(min(a.x + PILLAR_R, 1.0), min(a.y + PILLAR_R, 1.0), Z_FAR);
+        test_solid_box(o, d, just_crossed, inside_xy, back_n, lo, hi, SURF_PILLAR, corner, 0u, &res);
+      }
+    }
+  }
+
+  // Inline architectural furniture/prop boxes
+  let pk = cell_prop(c);
+  if (pk != 0u) {
+    let pcount = prop_part_count(pk);
+    let turns = cell_prop_seed(c) & 3u;
+    let fz = fl.x;
+    for (var pi: i32 = 0; pi < PROP_MAX_PARTS; pi = pi + 1) {
+      if (pi >= pcount) { break; }
+      let sz = prop_part_size(pk, pi);
+      let p_off = prop_part_offset(pk, pi);
+      var hw = sz.x;
+      var hd = sz.y;
+      var ox = p_off.x;
+      var oy = p_off.y;
+      if (turns == 1u) {
+        hw = sz.y; hd = sz.x; ox = -p_off.y; oy = p_off.x;
+      } else if (turns == 2u) {
+        ox = -p_off.x; oy = -p_off.y;
+      } else if (turns == 3u) {
+        hw = sz.y; hd = sz.x; ox = p_off.y; oy = -p_off.x;
+      }
+      let lo = vec3<f32>(0.5 + ox - hw, 0.5 + oy - hd, fz + sz.z);
+      let hi = vec3<f32>(0.5 + ox + hw, 0.5 + oy + hd, fz + sz.w);
+      test_solid_box(o, d, just_crossed, inside_xy, back_n, lo, hi, SURF_PROP, u32(pi), 0u, &res);
+    }
+  }
+
+  // Optional alpha-tested upright billboard sprites
+  if (check_sprites && !res.hit_entry && sprite_count > 0u) {
+    let sc = min(i32(sprite_count), MAX_SPRITES);
+    let dir_xy_len2 = dot(d.xy, d.xy);
+    if (dir_xy_len2 > 1.0e-8) {
+      let fwd_xy = normalize(d.xy);
+      let right_xy = vec2<f32>(fwd_xy.y, -fwd_xy.x) * select(1.0, -1.0, mirrored);
+      let sp_dim = vec2<i32>(textureDimensions(t_sprite_atlas));
+      for (var si: i32 = 0; si < MAX_SPRITES; si = si + 1) {
+        if (si >= sc) { break; }
+        let sp = sprites[si];
+        if (sp.ids.x != cell_idx) { continue; }
+        let near_skip = bitcast<f32>(sp.ids.w);
+        let denom = dot(d.xy, fwd_xy);
+        let ts = dot(sp.pos.xy - o.xy, fwd_xy) / denom;
+        if (ts <= 0.0 || ts >= res.best_t || (t_total + ts) < near_skip) { continue; }
+        if (sprite_owner(sp) == view_player && (t_total + ts) < 0.6) { continue; }
+        let hp = o + d * ts;
+        let dz = hp.z - sp.pos.z;
+        if (dz < 0.0 || dz > sp.pos.w) { continue; }
+        let lat = dot(hp.xy - sp.pos.xy, right_xy);
+        let hw = max(sp.shape.x, 1.0e-4);
+        if (abs(lat) > hw) { continue; }
+
+        let u_sp = clamp(0.5 + 0.5 * (lat / hw), 0.0, 0.999);
+        let v_sp = clamp(1.0 - dz / max(sp.pos.w, 1.0e-4), 0.0, 0.999);
+        let sp_fwd = vec2<f32>(cos(sp.shape.y), sin(sp.shape.y));
+        let face_dot = dot(sp_fwd, -fwd_xy);
+        let facing: u32 = select(select(1u, 2u, face_dot < -0.5), 0u, face_dot > 0.5);
+        let row = sprite_kind(sp) * 3u + facing;
+        let col = sprite_frame(sp) & 3u;
+
+        let tile_w = sp_dim.x / 4;
+        let tile_h = sp_dim.y / SPRITE_ATLAS_ROWS;
+        let px = clamp(i32(col) * tile_w + i32(u_sp * f32(tile_w)), 0, sp_dim.x - 1);
+        let py = clamp(i32(row) * tile_h + i32(v_sp * f32(tile_h)), 0, sp_dim.y - 1);
+        let texel = textureLoad(t_sprite_atlas, vec2<i32>(px, py), 0);
+        if (texel.a * sp.shape.w > 0.5) {
+          res.best_t = ts;
+          res.hit_inside = true;
+          res.surf = SURF_SPRITE;
+          res.index = u32(si);
+          res.part = u32(clamp(u_sp * 255.0, 0.0, 255.0));
+          res.extra = u32(clamp(v_sp * 255.0, 0.0, 255.0)) | (facing << 8u);
+          res.n = vec3<f32>(-fwd_xy.x, -fwd_xy.y, 0.0);
+        }
+      }
+    }
+  }
+
+  return res;
+}

@@ -1,0 +1,25 @@
+id = 17
+slug = "marble_black"
+category = "luxury_stone"
+display_name = "Nero Marquina Black & Gold Marble"
+base_color = [
+    0.09,
+    0.1,
+    0.12,
+]
+secondary_color = [
+    0.78,
+    0.64,
+    0.28,
+]
+roughness = 0.11
+metallic = 0.12
+normal_strength = 0.6
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/marble_black_albedo.png"
+normal_map = "textures/marble_black_normal.png"
+orm_map = "textures/marble_black_orm.png"

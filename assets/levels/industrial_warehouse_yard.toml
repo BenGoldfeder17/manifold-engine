@@ -1,0 +1,413 @@
+name = "Foundry Industrial Warehouse & Freight Yard"
+geometry_mode = "euclidean"
+seed = 909
+unit_meters = 2.0
+post_profile = "cinematic_filmic"
+fog_color = [
+    0.07,
+    0.08,
+    0.09,
+]
+fog_density = 0.03
+light_color = [
+    1.0,
+    0.95,
+    0.86,
+]
+triggers = []
+doors = []
+
+[sky]
+enabled = true
+zenith_color = [
+    0.28,
+    0.34,
+    0.42,
+]
+horizon_color = [
+    0.6,
+    0.64,
+    0.68,
+]
+sun_dir = [
+    0.35,
+    0.45,
+    0.8215838,
+]
+sun_color = [
+    0.95,
+    0.94,
+    0.9,
+]
+sun_intensity = 2.0
+
+[spawn]
+room = "loading_bay"
+x = 0.6
+y = 2.5
+yaw_deg = 0.0
+
+[[rooms]]
+id = "loading_bay"
+width = 5
+depth = 5
+floor_z = 0.0
+ceil_z = 1.75
+floor_mat = "concrete"
+wall_mat = "brick"
+ceil_mat = "rusted_iron"
+open_sky = false
+light_every = 2
+zone = 0
+pillars = [
+    [
+    2,
+    1,
+],
+    [
+    2,
+    4,
+],
+]
+
+[[rooms.props]]
+x = 1
+y = 0
+kind = "workbench"
+rotation_quarter_turns = 0
+
+[[rooms.props]]
+x = 3
+y = 0
+kind = "shelf"
+rotation_quarter_turns = 0
+
+[[rooms.decals]]
+x = 2
+y = 2
+kind = "oil_slick"
+seed = 1
+
+[[rooms.decals]]
+x = 3
+y = 2
+kind = "hazard_box"
+seed = 2
+
+[[rooms]]
+id = "asphalt_freight_yard"
+width = 5
+depth = 5
+floor_z = 0.0
+ceil_z = 2.05
+floor_mat = "asphalt"
+wall_mat = "concrete"
+ceil_mat = "sky"
+open_sky = true
+light_every = 0
+zone = 1
+pillars = []
+props = []
+
+[[rooms.decals]]
+x = 1
+y = 2
+kind = "crosswalk_stripe"
+seed = 0
+
+[[rooms.decals]]
+x = 2
+y = 2
+kind = "crosswalk_stripe"
+seed = 0
+
+[[rooms.decals]]
+x = 3
+y = 3
+kind = "manhole_cover"
+seed = 1
+
+[[rooms.decals]]
+x = 2
+y = 1
+kind = "puddle"
+seed = 3
+
+[[connections]]
+from_room = "loading_bay"
+from_side = "east"
+from_offset = 2
+to_room = "asphalt_freight_yard"
+to_side = "west"
+to_offset = 2
+length = 1
+kind = "wide"
+flip = false
+dz = 0.0
+one_way = false
+
+[[exits]]
+room = "asphalt_freight_yard"
+side = "east"
+offset = 2
+exit_sign = true
+
+[[signs]]
+room = "loading_bay"
+side = "north"
+offset = 1
+decor = "hazard_placard"
+seed = 0
+
+[[signs]]
+room = "loading_bay"
+side = "west"
+offset = 2
+decor = "pipe_conduit"
+seed = 1
+
+[[showcases]]
+name = "warehouse_floor"
+
+[showcases.pose]
+room = "loading_bay"
+x = 0.7
+y = 2.5
+yaw_deg = 0.0
+
+[[showcases]]
+name = "freight_yard"
+
+[showcases.pose]
+room = "asphalt_freight_yard"
+x = 0.6
+y = 2.5
+yaw_deg = 0.0
+
+[[actors]]
+id = "bay_forklift"
+archetype = "static_prop"
+room = "loading_bay"
+x = 2.6
+y = 3.7
+z_offset = 0.0
+yaw_deg = -25.0
+scale = 1.0
+mesh_asset = "forklift_cart"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "bay_crate"
+archetype = "static_prop"
+room = "loading_bay"
+x = 3.9
+y = 1.3
+z_offset = 0.0
+yaw_deg = 10.0
+scale = 1.0
+mesh_asset = "cargo_crate"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "bay_red_barrel"
+archetype = "static_prop"
+room = "loading_bay"
+x = 1.4
+y = 3.9
+z_offset = 0.0
+yaw_deg = 0.0
+scale = 1.0
+mesh_asset = "explosive_barrel"
+audio_asset = "explosion_thud"
+tag = "hazard"
+
+[actors.physics]
+mass = 14.0
+restitution = 0.28
+health = 25.0
+destructible = true
+explosive_radius = 3.2
+explosive_force = 18.0
+
+[[actors]]
+id = "bay_standpipe"
+archetype = "static_prop"
+room = "loading_bay"
+x = 4.3
+y = 4.3
+z_offset = 0.0
+yaw_deg = 180.0
+scale = 1.0
+mesh_asset = "pipe_valve_assembly"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "yard_pallet"
+archetype = "static_prop"
+room = "asphalt_freight_yard"
+x = 1.6
+y = 1.0
+z_offset = 0.0
+yaw_deg = 0.0
+scale = 1.0
+mesh_asset = "wooden_pallet"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "yard_drum"
+archetype = "static_prop"
+room = "asphalt_freight_yard"
+x = 3.6
+y = 1.1
+z_offset = 0.0
+yaw_deg = 0.0
+scale = 1.0
+mesh_asset = "oil_drum"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "yard_cone_a"
+archetype = "static_prop"
+room = "asphalt_freight_yard"
+x = 1.4
+y = 3.3
+z_offset = 0.0
+yaw_deg = 0.0
+scale = 1.0
+mesh_asset = "traffic_cone"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "yard_cone_b"
+archetype = "static_prop"
+room = "asphalt_freight_yard"
+x = 2.8
+y = 3.3
+z_offset = 0.0
+yaw_deg = 0.0
+scale = 1.0
+mesh_asset = "traffic_cone"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[actors]]
+id = "yard_lamp"
+archetype = "static_prop"
+room = "asphalt_freight_yard"
+x = 4.2
+y = 4.1
+z_offset = 0.0
+yaw_deg = -135.0
+scale = 1.0
+mesh_asset = "street_lamp"
+
+[actors.physics]
+mass = 0.0
+restitution = 0.0
+health = 0.0
+destructible = false
+explosive_radius = 0.0
+explosive_force = 0.0
+
+[[lights]]
+id = "warehouse_sodium_glow"
+room = "loading_bay"
+x = 2.5
+y = 2.5
+z = 1.45
+color = [
+    1.0,
+    0.72,
+    0.32,
+]
+intensity = 2.8
+radius = 5.5
+flicker = 0.05
+spot_dir = [
+    0.0,
+    0.0,
+    0.0,
+]
+spot_cos = 0.0
+
+[[lights]]
+id = "hazard_beacon_red"
+room = "loading_bay"
+x = 1.4
+y = 3.9
+z = 0.9
+color = [
+    1.0,
+    0.2,
+    0.1,
+]
+intensity = 2.4
+radius = 3.6
+flicker = 0.35
+spot_dir = [
+    0.0,
+    0.0,
+    0.0,
+]
+spot_cos = 0.0
+
+[[rules]]
+id = "barrel_detonated_rule"
+once = true
+
+[rules.when]
+type = "on_actor_destroyed"
+actor_id = "bay_red_barrel"
+
+[[rules.actions]]
+type = "show_message"
+text = "VOLATILE BARREL DETONATED — SHOCKWAVE PROPAGATED!"
+duration = 3.5

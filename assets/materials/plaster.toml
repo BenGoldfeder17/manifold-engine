@@ -1,0 +1,25 @@
+id = 8
+slug = "plaster"
+category = "architectural"
+display_name = "Smooth Architectural Gypsum Plaster"
+base_color = [
+    0.78,
+    0.79,
+    0.81,
+]
+secondary_color = [
+    0.66,
+    0.68,
+    0.7,
+]
+roughness = 0.7
+metallic = 0.0
+normal_strength = 0.7
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/plaster_albedo.png"
+normal_map = "textures/plaster_normal.png"
+orm_map = "textures/plaster_orm.png"

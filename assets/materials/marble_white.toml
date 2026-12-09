@@ -1,0 +1,25 @@
+id = 16
+slug = "marble_white"
+category = "luxury_stone"
+display_name = "Polished Carrara White Veined Marble"
+base_color = [
+    0.88,
+    0.89,
+    0.91,
+]
+secondary_color = [
+    0.52,
+    0.55,
+    0.6,
+]
+roughness = 0.12
+metallic = 0.05
+normal_strength = 0.6
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/marble_white_albedo.png"
+normal_map = "textures/marble_white_normal.png"
+orm_map = "textures/marble_white_orm.png"

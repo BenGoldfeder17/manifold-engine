@@ -1,0 +1,369 @@
+master_volume = 0.82
+music_volume = 0.62
+ambience_volume = 0.55
+sfx_volume = 0.88
+ui_volume = 0.85
+
+[[entries]]
+clip_id = 0
+id = "ambient_fluorescent_hum"
+bus = "ambience"
+category = "ambience"
+path = "audio/ambient_fluorescent_hum.wav"
+default_gain = 0.55
+looping = true
+pitch_variance = 0.0
+ref_distance = 2.5
+duration_secs = 1.5
+description = "60Hz/120Hz/240Hz spatial office luminaire ballast hum loop"
+
+[[entries]]
+clip_id = 1
+id = "ambient_wind_courtyard"
+bus = "ambience"
+category = "ambience"
+path = "audio/ambient_wind_courtyard.wav"
+default_gain = 0.65
+looping = true
+pitch_variance = 0.0
+ref_distance = 2.5
+duration_secs = 1.8
+description = "Open-sky breezy courtyard wind swell loop"
+
+[[entries]]
+clip_id = 2
+id = "ambient_reactor_drone"
+bus = "ambience"
+category = "ambience"
+path = "audio/ambient_reactor_drone.wav"
+default_gain = 0.65
+looping = true
+pitch_variance = 0.0
+ref_distance = 2.5
+duration_secs = 1.6
+description = "Deep sci-fi magnetic containment fusion core harmonic drone"
+
+[[entries]]
+clip_id = 3
+id = "ambient_dungeon_rumble"
+bus = "ambience"
+category = "ambience"
+path = "audio/ambient_dungeon_rumble.wav"
+default_gain = 0.6
+looping = true
+pitch_variance = 0.0
+ref_distance = 2.5
+duration_secs = 1.8
+description = "Subterranean stone cavern low-frequency resonance loop"
+
+[[entries]]
+clip_id = 4
+id = "footstep_concrete"
+bus = "sfx"
+category = "footsteps"
+path = "audio/footstep_concrete.wav"
+default_gain = 0.7
+looping = false
+pitch_variance = 0.06
+ref_distance = 2.5
+duration_secs = 0.24
+description = "Crisp architectural concrete & ceramic tile footstep"
+
+[[entries]]
+clip_id = 5
+id = "footstep_carpet"
+bus = "sfx"
+category = "footsteps"
+path = "audio/footstep_carpet.wav"
+default_gain = 0.58
+looping = false
+pitch_variance = 0.05
+ref_distance = 2.5
+duration_secs = 0.22
+description = "Damped soft loop-pile Backrooms carpet footstep"
+
+[[entries]]
+clip_id = 6
+id = "footstep_metal"
+bus = "sfx"
+category = "footsteps"
+path = "audio/footstep_metal.wav"
+default_gain = 0.75
+looping = false
+pitch_variance = 0.06
+ref_distance = 2.5
+duration_secs = 0.28
+description = "Resonant industrial diamond-plate & catwalk metallic boot clank"
+
+[[entries]]
+clip_id = 7
+id = "footstep_wood"
+bus = "sfx"
+category = "footsteps"
+path = "audio/footstep_wood.wav"
+default_gain = 0.68
+looping = false
+pitch_variance = 0.05
+ref_distance = 2.5
+duration_secs = 0.25
+description = "Hollow hardwood parquet & oak plank footstep"
+
+[[entries]]
+clip_id = 8
+id = "footstep_gravel"
+bus = "sfx"
+category = "footsteps"
+path = "audio/footstep_gravel.wav"
+default_gain = 0.72
+looping = false
+pitch_variance = 0.07
+ref_distance = 2.5
+duration_secs = 0.26
+description = "Crunchy exterior gravel & dirt courtyard step"
+
+[[entries]]
+clip_id = 9
+id = "footstep_water_splash"
+bus = "sfx"
+category = "footsteps"
+path = "audio/footstep_water_splash.wav"
+default_gain = 0.76
+looping = false
+pitch_variance = 0.08
+ref_distance = 2.5
+duration_secs = 0.34
+description = "Shallow puddle & courtyard fountain water splash"
+
+[[entries]]
+clip_id = 10
+id = "terminal_chime"
+bus = "ui"
+category = "interaction"
+path = "audio/terminal_chime.wav"
+default_gain = 0.78
+looping = false
+pitch_variance = 0.0
+ref_distance = 2.5
+duration_secs = 0.65
+description = "Dual-tone sci-fi holographic console confirmation chime"
+
+[[entries]]
+clip_id = 11
+id = "door_hydraulic_open"
+bus = "sfx"
+category = "interaction"
+path = "audio/door_hydraulic_open.wav"
+default_gain = 0.85
+looping = false
+pitch_variance = 0.03
+ref_distance = 2.5
+duration_secs = 0.8
+description = "Pneumatic bulkhead security door unlatch & hiss"
+
+[[entries]]
+clip_id = 12
+id = "keycard_pickup"
+bus = "ui"
+category = "interaction"
+path = "audio/keycard_pickup.wav"
+default_gain = 0.8
+looping = false
+pitch_variance = 0.0
+ref_distance = 2.5
+duration_secs = 0.38
+description = "Crisp electronic clearance badge chirp"
+
+[[entries]]
+clip_id = 13
+id = "powerup_collect"
+bus = "ui"
+category = "interaction"
+path = "audio/powerup_collect.wav"
+default_gain = 0.85
+looping = false
+pitch_variance = 0.0
+ref_distance = 2.5
+duration_secs = 0.72
+description = "Ascending arpeggiated harmonic relic & battery pickup chime"
+
+[[entries]]
+clip_id = 14
+id = "portal_transition"
+bus = "sfx"
+category = "portal"
+path = "audio/portal_transition.wav"
+default_gain = 0.75
+looping = false
+pitch_variance = 0.04
+ref_distance = 2.5
+duration_secs = 0.85
+description = "Subtle Riemannian chart crossing spatial warp shimmer"
+
+[[entries]]
+clip_id = 15
+id = "mirror_chirality_flip"
+bus = "sfx"
+category = "portal"
+path = "audio/mirror_chirality_flip.wav"
+default_gain = 0.82
+looping = false
+pitch_variance = 0.0
+ref_distance = 2.5
+duration_secs = 0.95
+description = "Phase-inverted Möbius mirror portal chirality reversal sweep"
+
+[[entries]]
+clip_id = 16
+id = "laser_turret_pulse"
+bus = "sfx"
+category = "combat"
+path = "audio/laser_turret_pulse.wav"
+default_gain = 0.82
+looping = false
+pitch_variance = 0.05
+ref_distance = 2.5
+duration_secs = 0.36
+description = "High-energy sentry turret plasma bolt discharge"
+
+[[entries]]
+clip_id = 17
+id = "explosion_thud"
+bus = "sfx"
+category = "combat"
+path = "audio/explosion_thud.wav"
+default_gain = 0.95
+looping = false
+pitch_variance = 0.04
+ref_distance = 2.5
+duration_secs = 1.1
+description = "Punchy sub-bass barrel detonation & debris tail"
+
+[[entries]]
+clip_id = 18
+id = "sentinel_alert_horn"
+bus = "sfx"
+category = "ai"
+path = "audio/sentinel_alert_horn.wav"
+default_gain = 0.92
+looping = false
+pitch_variance = 0.02
+ref_distance = 2.5
+duration_secs = 0.95
+description = "Dissonant metallic stalker sentinel detection horn"
+
+[[entries]]
+clip_id = 19
+id = "vhs_tape_glitch"
+bus = "sfx"
+category = "horror"
+path = "audio/vhs_tape_glitch.wav"
+default_gain = 0.72
+looping = false
+pitch_variance = 0.06
+ref_distance = 2.5
+duration_secs = 0.5
+description = "Analog camcorder tracking tear & CRT static burst"
+
+[[entries]]
+clip_id = 100
+id = "track_aether_ambient_synth"
+bus = "music"
+category = "music"
+path = "music/track_aether_ambient_synth.wav"
+default_gain = 0.75
+looping = true
+pitch_variance = 0.0
+ref_distance = 0.0
+duration_secs = 6.0
+description = "Warm Euclidean research facility Cadd9/Fmaj7 synth pad & crystalline arpeggio"
+
+[[entries]]
+clip_id = 101
+id = "track_liminal_tape_drone"
+bus = "music"
+category = "music"
+path = "music/track_liminal_tape_drone.wav"
+default_gain = 0.75
+looping = true
+pitch_variance = 0.0
+ref_distance = 0.0
+duration_secs = 6.0
+description = "Warbling VHS tape detuned fifths & eerie Backrooms sub-harmonic drone"
+
+[[entries]]
+clip_id = 102
+id = "track_helios_cyber_pulse"
+bus = "music"
+category = "music"
+path = "music/track_helios_cyber_pulse.wav"
+default_gain = 0.75
+looping = true
+pitch_variance = 0.0
+ref_distance = 0.0
+duration_secs = 6.0
+description = "Driving 120 BPM D-minor sci-fi reactor bass pulse & gated synth sequence"
+
+[[entries]]
+clip_id = 103
+id = "track_arcane_cathedral_choir"
+bus = "music"
+category = "music"
+path = "music/track_arcane_cathedral_choir.wav"
+default_gain = 0.75
+looping = true
+pitch_variance = 0.0
+ref_distance = 0.0
+duration_secs = 6.0
+description = "Modal Phrygian sanctuary pipe-organ choir & resonant bell overtones"
+
+[[entries]]
+clip_id = 104
+id = "track_marble_classical_arp"
+bus = "music"
+category = "music"
+path = "music/track_marble_classical_arp.wav"
+default_gain = 0.75
+looping = true
+pitch_variance = 0.0
+ref_distance = 0.0
+duration_secs = 6.0
+description = "Serene classical G-major gallery harp & soft chamber harmonic progression"
+
+[[entries]]
+clip_id = 105
+id = "track_industrial_foundry_beat"
+bus = "music"
+category = "music"
+path = "music/track_industrial_foundry_beat.wav"
+default_gain = 0.75
+looping = true
+pitch_variance = 0.0
+ref_distance = 0.0
+duration_secs = 6.0
+description = "Heavy metallic foundry anvil rhythm & low industrial bass ostinato"
+
+[[entries]]
+clip_id = 106
+id = "track_chase_tension_percussion"
+bus = "music"
+category = "music"
+path = "music/track_chase_tension_percussion.wav"
+default_gain = 0.75
+looping = true
+pitch_variance = 0.0
+ref_distance = 0.0
+duration_secs = 4.8
+description = "Adaptive 150 BPM AI pursuit heartbeat percussion & dissonant tension ostinato"
+
+[[entries]]
+clip_id = 107
+id = "track_victory_horizon_theme"
+bus = "music"
+category = "music"
+path = "music/track_victory_horizon_theme.wav"
+default_gain = 0.75
+looping = true
+pitch_variance = 0.0
+ref_distance = 0.0
+duration_secs = 6.0
+description = "Uplifting major-key horizon fanfare & shimmering completion pad"

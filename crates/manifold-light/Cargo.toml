@@ -1,0 +1,9 @@
+[package]
+name = "manifold-light"
+description = "Portal-aware area light and skylight baker with incremental dynamic rebaking for Manifold Engine."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+manifold-core = { workspace = true }

@@ -1,0 +1,25 @@
+id = 15
+slug = "hazard_stripe"
+category = "industrial"
+display_name = "Industrial Safety Chevron Trim"
+base_color = [
+    0.92,
+    0.68,
+    0.1,
+]
+secondary_color = [
+    0.12,
+    0.12,
+    0.14,
+]
+roughness = 0.46
+metallic = 0.15
+normal_strength = 1.2
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/hazard_stripe_albedo.png"
+normal_map = "textures/hazard_stripe_normal.png"
+orm_map = "textures/hazard_stripe_orm.png"

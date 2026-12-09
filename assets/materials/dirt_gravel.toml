@@ -1,0 +1,25 @@
+id = 30
+slug = "dirt_gravel"
+category = "nature"
+display_name = "Compacted Earth & Pebbled Gravel"
+base_color = [
+    0.36,
+    0.28,
+    0.2,
+]
+secondary_color = [
+    0.48,
+    0.44,
+    0.39,
+]
+roughness = 0.93
+metallic = 0.0
+normal_strength = 2.3
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/dirt_gravel_albedo.png"
+normal_map = "textures/dirt_gravel_normal.png"
+orm_map = "textures/dirt_gravel_orm.png"

@@ -1,0 +1,18 @@
+[package]
+name = "euclidean-starter"
+description = "Starter 3D Euclidean game template on Manifold Engine: open-sky research courtyard, laboratory wings, ray-traced reflections, and interactive 3D GLB objectives."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+dlss = ["manifold-app/dlss"]
+
+[dependencies]
+manifold-core = { workspace = true }
+manifold-procgen = { workspace = true }
+manifold-assets = { workspace = true }
+manifold-audio = { workspace = true }
+manifold-gameplay = { workspace = true }
+manifold-app = { workspace = true }

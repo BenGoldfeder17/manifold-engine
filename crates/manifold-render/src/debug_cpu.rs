@@ -1,0 +1,176 @@
+//! Pure-CPU Architectural / Non-Euclidean Overlapping Map & Ray-Cast Preview Renderers.
+//!
+//! Enables LLMs to inspect world topology, impossible overlaps, portals, lights, spawn, and exits
+//! even on zero-GPU headless CI machines!
+
+use manifold_assets::AtlasImage;
+use manifold_core::march::{Surf, march};
+use manifold_core::topo::{EDGE_A, EDGE_T, pass_link, unfold_all};
+use manifold_core::view::Camera;
+use manifold_core::world::{CellId, EdgeKind, World};
+
+/// Render a top-down unfolded architectural map PNG centered on `root`.
+/// Non-Euclidean overlapping sheets render translucently so impossible loops and cone rooms are clearly visible!
+pub fn render_unfolded_map_png(
+    world: &World,
+    root: CellId,
+    max_depth: u32,
+    px_size: u32,
+) -> Result<Vec<u8>, String> {
+    let size = px_size.max(256);
+    let mut img = AtlasImage::new(size, size);
+    img.fill_rect(0, 0, size as i32, size as i32, [16, 20, 26, 255]);
+
+    if world.is_empty() || (root as usize) >= world.len() {
+        return img.encode_png();
+    }
+
+    let unfolded = unfold_all(world, root, max_depth, 1024, pass_link);
+    let span = (max_depth.clamp(4, 16) as f32) * 1.4;
+    let scale = (size as f32 * 0.45) / span;
+    let cx = size as f32 * 0.5;
+    let cy = size as f32 * 0.5;
+
+    let to_px = |p: [f32; 2]| -> (i32, i32) {
+        (
+            (cx + (p[0] - 0.5) * scale).round() as i32,
+            (cy - (p[1] - 0.5) * scale).round() as i32,
+        )
+    };
+
+    for u in &unfolded {
+        let c = world.cell(u.cell);
+        let p00 = u.to_root.point([0.0, 0.0]);
+        let p11 = u.to_root.point([1.0, 1.0]);
+        let (x0, y0) = to_px(p00);
+        let (x1, y1) = to_px(p11);
+        let lx = x0.min(x1);
+        let rx = x0.max(x1);
+        let ty = y0.min(y1);
+        let by = y0.max(y1);
+
+        let base_col = if c.ceil_mat == manifold_core::consts::mat::SKY {
+            [55u8, 110, 165]
+        } else if c.light.lit() {
+            [185, 175, 130]
+        } else {
+            [72, 78, 90]
+        };
+
+        // Alpha-blend floor fill so overlapping non-Euclidean sheets visibly layer!
+        for py in ty.max(0)..=by.min(size as i32 - 1) {
+            for px in lx.max(0)..=rx.min(size as i32 - 1) {
+                let idx = ((py as u32 * size + px as u32) * 4) as usize;
+                img.rgba[idx] = ((img.rgba[idx] as u16 * 3 + base_col[0] as u16 * 2) / 5) as u8;
+                img.rgba[idx + 1] =
+                    ((img.rgba[idx + 1] as u16 * 3 + base_col[1] as u16 * 2) / 5) as u8;
+                img.rgba[idx + 2] =
+                    ((img.rgba[idx + 2] as u16 * 3 + base_col[2] as u16 * 2) / 5) as u8;
+            }
+        }
+
+        // Draw walls & portals along all 4 edges
+        for e in 0..4u8 {
+            let edge = &c.edges[e as usize];
+            if edge.kind == EdgeKind::Open && !edge.flip && edge.dz == 0.0 {
+                continue;
+            }
+            let a = EDGE_A[e as usize];
+            let t = EDGE_T[e as usize];
+            let b = [a[0] + t[0], a[1] + t[1]];
+            let pa = to_px(u.to_root.point(a));
+            let pb = to_px(u.to_root.point(b));
+            let line_col = if edge.kind == EdgeKind::Exit {
+                [40, 235, 110, 255]
+            } else if edge.flip {
+                [235, 75, 220, 255] // Magenta highlights orientation-reversing mirror portals!
+            } else if edge.kind == EdgeKind::Wall {
+                [230, 235, 245, 255]
+            } else {
+                [85, 200, 250, 255]
+            };
+            draw_line(&mut img, pa.0, pa.1, pb.0, pb.1, line_col);
+        }
+
+        if u.cell == world.meta.spawn.cell && u.depth == 0 {
+            let sp = to_px([world.meta.spawn.x, world.meta.spawn.y]);
+            img.fill_rect(sp.0 - 3, sp.1 - 3, 7, 7, [255, 90, 60, 255]);
+        }
+    }
+
+    img.encode_png()
+}
+
+/// Pure-CPU first-person ray-cast preview PNG using `manifold_core::march` (zero GPU required).
+pub fn render_cpu_preview_png(
+    world: &World,
+    camera: &Camera,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, String> {
+    let w = width.max(32);
+    let h = height.max(32);
+    let mut img = AtlasImage::new(w, h);
+    let aspect = w as f32 / h as f32;
+
+    for py in 0..h {
+        let ny = 1.0 - ((py as f32 + 0.5) / h as f32) * 2.0;
+        for px in 0..w {
+            let nx = ((px as f32 + 0.5) / w as f32) * 2.0 - 1.0;
+            let dir = camera.ray(nx, ny, aspect);
+            let hit = march(world, camera.cell, camera.pos, dir, 48.0, 96);
+            let shade = (1.0 / (1.0 + 0.14 * hit.t)).clamp(0.1, 1.0);
+            let base = match hit.surf {
+                Surf::Sky => [110.0, 165.0, 230.0],
+                Surf::Floor => [125.0, 120.0, 100.0],
+                Surf::Ceil => [185.0, 182.0, 172.0],
+                Surf::Wall => [170.0, 158.0, 118.0],
+                Surf::Pillar => [135.0, 140.0, 150.0],
+                Surf::ExitPanel => [50.0, 195.0, 105.0],
+                Surf::Prop => [95.0, 110.0, 130.0],
+                Surf::Riser | Surf::Soffit => [115.0, 115.0, 125.0],
+                Surf::Miss | Surf::Void => [18.0, 20.0, 26.0],
+            };
+            let n_bias = 0.75 + 0.25 * hit.n[2].abs();
+            let s = if hit.surf == Surf::Sky {
+                1.0
+            } else {
+                shade * n_bias
+            };
+            img.set_px(
+                px as i32,
+                py as i32,
+                [
+                    (base[0] * s).clamp(0.0, 255.0) as u8,
+                    (base[1] * s).clamp(0.0, 255.0) as u8,
+                    (base[2] * s).clamp(0.0, 255.0) as u8,
+                    255,
+                ],
+            );
+        }
+    }
+    img.encode_png()
+}
+
+fn draw_line(img: &mut AtlasImage, mut x0: i32, mut y0: i32, x1: i32, y1: i32, col: [u8; 4]) {
+    let dx = (x1 - x0).abs();
+    let sx = if x0 < x1 { 1 } else { -1 };
+    let dy = -(y1 - y0).abs();
+    let sy = if y0 < y1 { 1 } else { -1 };
+    let mut err = dx + dy;
+    loop {
+        img.set_px(x0, y0, col);
+        if x0 == x1 && y0 == y1 {
+            break;
+        }
+        let e2 = 2 * err;
+        if e2 >= dy {
+            err += dy;
+            x0 += sx;
+        }
+        if e2 <= dx {
+            err += dx;
+            y0 += sy;
+        }
+    }
+}

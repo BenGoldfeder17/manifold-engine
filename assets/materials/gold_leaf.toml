@@ -1,0 +1,25 @@
+id = 26
+slug = "gold_leaf"
+category = "metals"
+display_name = "Burnished Gilded Brass & Gold Leaf"
+base_color = [
+    0.92,
+    0.74,
+    0.24,
+]
+secondary_color = [
+    0.62,
+    0.45,
+    0.12,
+]
+roughness = 0.18
+metallic = 0.96
+normal_strength = 1.1
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/gold_leaf_albedo.png"
+normal_map = "textures/gold_leaf_normal.png"
+orm_map = "textures/gold_leaf_orm.png"

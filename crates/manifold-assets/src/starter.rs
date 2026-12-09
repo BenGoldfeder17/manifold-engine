@@ -1,0 +1,3198 @@
+//! Asset Registry & Unreal-Style 200+ File Starter Content Pack Baker.
+//!
+//! Manages 3D `.glb` meshes (40 built-in models across 6 genres), PBR `.toml` materials (32),
+//! tileable `256x256` `_albedo.png` / `_normal.png` / `_orm.png` texture maps + atlases (99 `.png`s),
+//! 16-bit PCM `.wav`/`.ogg` spatial audio clips (20), sky & atmosphere `.toml` presets (8),
+//! and playable `.toml`/`.ron` level blueprints (6).
+//!
+//! Calling [`bake_starter_content`] materializes a complete, self-contained 206-file `assets/`
+//! directory on disk ready for LLMs or human developers to inspect, remix, and extend.
+
+use crate::atlas::{AtlasImage, decal_atlas, decor_atlas, sprite_atlas};
+use crate::bvh::{MeshGpuFrame, append_bvh_to_frame, place_bvh_instance_in_world};
+use crate::gltf_mesh::{MeshAsset, load_gltf_from_path};
+use crate::materials::{MaterialAssetDef, bake_pbr_texture_maps, builtin_material_defs};
+use crate::mesh_catalog::builtin_mesh_catalog;
+use manifold_core::blueprint::{
+    BlueprintActorDef, BlueprintDoorDef, BlueprintLightDef, BlueprintTriggerDef, CardinalSide,
+    ConnectionBlueprint, ExitBlueprint, LevelBlueprint, RoomBlueprint, RoomDecalDef,
+    RoomPoseBlueprint, RoomPropDef, ShowcaseBlueprint, WallSignBlueprint,
+};
+use manifold_core::consts::CEIL;
+use manifold_core::view::PostProfile;
+use manifold_core::world::{
+    ActorPhysicsDef, EdgeKind, EventRuleDef, GeometryMode, Pose, RuleAction, RuleCondition,
+    SkySettings, World,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::f32::consts::TAU;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MeshManifestEntry {
+    pub id: String,
+    pub category: String,
+    pub path: String,
+    pub target_height: f32,
+    pub animated: bool,
+    pub description: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MaterialManifestEntry {
+    pub id: u8,
+    pub slug: String,
+    pub category: String,
+    pub path: String,
+    pub albedo_map: String,
+    pub normal_map: String,
+    pub orm_map: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AudioManifestEntry {
+    pub id: String,
+    pub category: String,
+    pub path: String,
+    pub duration_secs: f32,
+    pub description: String,
+}
+
+/// Declarative sky, sun, fog, and post-processing lighting preset stored in `assets/environments/*.toml`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EnvironmentPreset {
+    pub id: String,
+    pub display_name: String,
+    pub description: String,
+    pub post_profile: PostProfile,
+    pub sky: SkySettings,
+    pub fog_color: [f32; 3],
+    pub fog_density: f32,
+    pub light_color: [f32; 3],
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EnvironmentManifestEntry {
+    pub id: String,
+    pub path: String,
+    pub description: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LevelManifestEntry {
+    pub id: String,
+    pub path: String,
+    pub geometry_mode: GeometryMode,
+    pub description: String,
+}
+
+/// Top-level `assets/assets.toml` manifest indexing all Starter & Custom Content in a project.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct AssetManifest {
+    pub engine_version: String,
+    pub total_files: usize,
+    pub audio_center_manifest: String,
+    pub level_playlist_manifest: String,
+    pub meshes: Vec<MeshManifestEntry>,
+    pub materials: Vec<MaterialManifestEntry>,
+    pub atlases: Vec<String>,
+    pub audio: Vec<AudioManifestEntry>,
+    pub music: Vec<AudioManifestEntry>,
+    pub environments: Vec<EnvironmentManifestEntry>,
+    pub levels: Vec<LevelManifestEntry>,
+}
+
+/// Runtime asset registry holding loaded 3D meshes, `256x256` RGBA8 mesh texture layers,
+/// optional custom image-based PBR wall/floor/ceiling texture overrides, and material metadata.
+#[derive(Clone, Debug)]
+pub struct AssetRegistry {
+    pub root_dir: Option<PathBuf>,
+    meshes: Vec<MeshAsset>,
+    mesh_lookup: HashMap<String, usize>,
+    pub mesh_textures: Vec<Vec<u8>>,
+    pub materials: Vec<MaterialAssetDef>,
+    /// Packed `256x256` RGBA8 layers (`3` layers per custom material: albedo, normal, ORM).
+    pub custom_pbr_layers: Vec<Vec<u8>>,
+    /// Per-material slot (`0..32`): `0xFFFF_FFFF` = procedural WGSL material, else base layer index in `custom_pbr_layers`.
+    pub custom_pbr_slots: [u32; 32],
+}
+
+#[derive(Clone, Debug)]
+pub struct MeshPlacement<'a> {
+    pub mesh_id: &'a str,
+    pub pose: Pose,
+    pub z_offset: f32,
+    pub scale: f32,
+    pub anim_time: f32,
+    pub highlighted: bool,
+}
+
+impl AssetRegistry {
+    /// Zero-IO in-memory registry loaded with all 40 built-in Starter Content 3D models & 32 PBR materials.
+    pub fn builtin_starter() -> Self {
+        let builtins = builtin_mesh_catalog();
+        let mut mesh_lookup = HashMap::with_capacity(builtins.len());
+        for (i, m) in builtins.iter().enumerate() {
+            mesh_lookup.insert(m.id.clone(), i);
+        }
+        Self {
+            root_dir: None,
+            meshes: builtins,
+            mesh_lookup,
+            mesh_textures: Vec::new(),
+            materials: builtin_material_defs(),
+            custom_pbr_layers: Vec::new(),
+            custom_pbr_slots: [u32::MAX; 32],
+        }
+    }
+
+    /// Load from `assets_dir`, overriding or extending built-in Starter Content with any `.glb` files in `assets/meshes/`.
+    pub fn load_from_dir(assets_dir: &Path) -> Self {
+        let mut reg = Self::builtin_starter();
+        reg.root_dir = Some(assets_dir.to_path_buf());
+
+        let meshes_dir = assets_dir.join("meshes");
+        if let Ok(entries) = fs::read_dir(&meshes_dir) {
+            let mut paths: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.extension()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|ext| {
+                            ext.eq_ignore_ascii_case("glb") || ext.eq_ignore_ascii_case("gltf")
+                        })
+                })
+                .collect();
+            paths.sort();
+
+            for path in paths {
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                // Keep procedural animations on animated built-in rigs unless replaced by a custom slug!
+                if let Some(&existing_idx) = reg.mesh_lookup.get(stem)
+                    && reg.meshes[existing_idx].is_animated()
+                {
+                    continue;
+                }
+                let (target_h, cat, desc) = reg
+                    .mesh_lookup
+                    .get(stem)
+                    .map(|&i| {
+                        let m = &reg.meshes[i];
+                        (m.target_height, m.category.clone(), m.description.clone())
+                    })
+                    .unwrap_or_else(|| (0.85, "custom".into(), format!("Custom glTF mesh '{stem}'")));
+                if let Ok(mut loaded) =
+                    load_gltf_from_path(stem, &path, target_h, &mut reg.mesh_textures)
+                {
+                    loaded.category = cat;
+                    loaded.description = desc;
+                    if let Some(&idx) = reg.mesh_lookup.get(stem) {
+                        reg.meshes[idx] = loaded;
+                    } else {
+                        let idx = reg.meshes.len();
+                        reg.mesh_lookup.insert(stem.to_string(), idx);
+                        reg.meshes.push(loaded);
+                    }
+                }
+            }
+        }
+
+        // Auto-discover custom image-based PBR surface overrides in `assets/textures/custom/<slug>_albedo.png`!
+        let custom_dir = assets_dir.join("textures/custom");
+        if custom_dir.is_dir() {
+            let mat_defs = reg.materials.clone();
+            for def in &mat_defs {
+                let alb_path = custom_dir.join(format!("{}_albedo.png", def.slug));
+                if !alb_path.is_file() {
+                    continue;
+                }
+                if let Some(albedo_256) = load_png_rgba_256(&alb_path) {
+                    let norm_path = custom_dir.join(format!("{}_normal.png", def.slug));
+                    let orm_path = custom_dir.join(format!("{}_orm.png", def.slug));
+                    let normal_256 = load_png_rgba_256(&norm_path)
+                        .unwrap_or_else(|| flat_normal_256());
+                    let orm_256 = load_png_rgba_256(&orm_path)
+                        .unwrap_or_else(|| default_orm_256(def.roughness, def.metallic));
+                    let base_layer = reg.custom_pbr_layers.len() as u32;
+                    reg.custom_pbr_layers.push(albedo_256);
+                    reg.custom_pbr_layers.push(normal_256);
+                    reg.custom_pbr_layers.push(orm_256);
+                    if (def.id as usize) < 32 {
+                        reg.custom_pbr_slots[def.id as usize] = base_layer;
+                    }
+                }
+            }
+        }
+        reg
+    }
+
+    pub fn mesh(&self, id: &str) -> Option<&MeshAsset> {
+        let &idx = self.mesh_lookup.get(id)?;
+        self.meshes.get(idx)
+    }
+
+    pub fn mesh_index(&self, id: &str) -> Option<u16> {
+        self.mesh_lookup.get(id).map(|&i| i as u16)
+    }
+
+    pub fn meshes(&self) -> &[MeshAsset] {
+        &self.meshes
+    }
+
+    /// Build a per-frame [`MeshGpuFrame`] for GPU & CPU ray tracing from active world placements.
+    pub fn build_gpu_frame(&self, world: &World, placements: &[MeshPlacement<'_>]) -> MeshGpuFrame {
+        let mut frame = MeshGpuFrame::new();
+        for p in placements {
+            let Some(&idx) = self.mesh_lookup.get(p.mesh_id) else {
+                continue;
+            };
+            let asset = &self.meshes[idx];
+            let bvh = asset.pose_bvh(p.anim_time);
+            let (root, count) = append_bvh_to_frame(&mut frame, &bvh);
+            place_bvh_instance_in_world(
+                &mut frame,
+                world,
+                root,
+                count,
+                bvh.aabb_min,
+                bvh.aabb_max,
+                idx as u16,
+                p.pose,
+                p.z_offset,
+                p.scale,
+                p.highlighted,
+            );
+        }
+        frame
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct BakedAssetSummary {
+    pub files_written: usize,
+    pub meshes: usize,
+    pub materials: usize,
+    pub textures: usize,
+    pub audio_wavs: usize,
+    pub music_tracks: usize,
+    pub environments: usize,
+    pub blueprints: usize,
+}
+
+/// Materialize the complete 216-file Unreal-style Starter Content directory onto disk under `assets_dir`.
+pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, String> {
+    let meshes_dir = assets_dir.join("meshes");
+    let materials_dir = assets_dir.join("materials");
+    let textures_dir = assets_dir.join("textures");
+    let audio_dir = assets_dir.join("audio");
+    let music_dir = assets_dir.join("music");
+    let environments_dir = assets_dir.join("environments");
+    let levels_dir = assets_dir.join("levels");
+    let config_dir = assets_dir.join("config");
+    let playtests_dir = assets_dir.join("playtests");
+    let custom_tex_dir = textures_dir.join("custom");
+
+    for dir in [
+        assets_dir,
+        &meshes_dir,
+        &materials_dir,
+        &textures_dir,
+        &custom_tex_dir,
+        &audio_dir,
+        &music_dir,
+        &environments_dir,
+        &levels_dir,
+        &config_dir,
+        &playtests_dir,
+    ] {
+        fs::create_dir_all(dir)
+            .map_err(|e| format!("failed to create '{}': {e}", dir.display()))?;
+    }
+
+    let mut files_written = 0usize;
+    let reg = AssetRegistry::builtin_starter();
+
+    // 1. Export all 40 standard binary glTF 2.0 `.glb` 3D models
+    let mut mesh_entries = Vec::with_capacity(reg.meshes().len());
+    for m in reg.meshes() {
+        let rel = format!("meshes/{}.glb", m.id);
+        let glb = m.export_glb_bytes();
+        fs::write(assets_dir.join(&rel), glb)
+            .map_err(|e| format!("failed writing '{rel}': {e}"))?;
+        files_written += 1;
+        mesh_entries.push(MeshManifestEntry {
+            id: m.id.clone(),
+            category: m.category.clone(),
+            path: rel,
+            target_height: m.target_height,
+            animated: m.is_animated(),
+            description: m.description.clone(),
+        });
+    }
+
+    // 2. Export all 32 `.toml` PBR material definitions + 96 `256x256` PBR `.png` maps (Albedo, Normal, ORM)
+    let mut mat_entries = Vec::with_capacity(reg.materials.len());
+    let mut textures_count = 0usize;
+    for def in &reg.materials {
+        let rel = format!("materials/{}.toml", def.slug);
+        let toml_s = toml::to_string_pretty(def)
+            .map_err(|e| format!("material TOML serialize error: {e}"))?;
+        fs::write(assets_dir.join(&rel), toml_s)
+            .map_err(|e| format!("failed writing '{rel}': {e}"))?;
+        files_written += 1;
+
+        let maps = bake_pbr_texture_maps(def, 256);
+        for (map_rel, rgba) in [
+            (&def.albedo_map, maps.albedo_rgba),
+            (&def.normal_map, maps.normal_rgba),
+            (&def.orm_map, maps.orm_rgba),
+        ] {
+            let img = AtlasImage {
+                width: maps.size,
+                height: maps.size,
+                rgba,
+            };
+            fs::write(assets_dir.join(map_rel), img.encode_png()?)
+                .map_err(|e| format!("failed writing '{map_rel}': {e}"))?;
+            files_written += 1;
+            textures_count += 1;
+        }
+
+        mat_entries.push(MaterialManifestEntry {
+            id: def.id,
+            slug: def.slug.clone(),
+            category: def.category.clone(),
+            path: rel,
+            albedo_map: def.albedo_map.clone(),
+            normal_map: def.normal_map.clone(),
+            orm_map: def.orm_map.clone(),
+        });
+    }
+
+    // 3. Export engine atlases (`decor_atlas.png`, `decal_atlas.png`, `sprite_atlas.png`)
+    let (decor_img, _) = decor_atlas();
+    let (decal_img, _) = decal_atlas();
+    let sprite_img = sprite_atlas();
+    let mut atlas_paths = Vec::with_capacity(3);
+    for (name, img) in [
+        ("textures/decor_atlas.png", decor_img),
+        ("textures/decal_atlas.png", decal_img),
+        ("textures/sprite_atlas.png", sprite_img),
+    ] {
+        fs::write(assets_dir.join(name), img.encode_png()?)
+            .map_err(|e| format!("failed writing '{name}': {e}"))?;
+        files_written += 1;
+        textures_count += 1;
+        atlas_paths.push(name.to_string());
+    }
+
+    // 4. Synthesize all 20 Starter Content 16-bit PCM `.wav` spatial audio & ambience clips
+    let audio_specs = builtin_audio_specs();
+    let mut audio_entries = Vec::with_capacity(audio_specs.len());
+    for spec in &audio_specs {
+        let rel = format!("audio/{}.wav", spec.slug);
+        let wav = encode_mono_wav_22khz(spec.duration_secs, spec.sample_fn);
+        fs::write(assets_dir.join(&rel), wav)
+            .map_err(|e| format!("failed writing '{rel}': {e}"))?;
+        files_written += 1;
+        audio_entries.push(AudioManifestEntry {
+            id: spec.slug.into(),
+            category: spec.category.into(),
+            path: rel,
+            duration_secs: spec.duration_secs,
+            description: spec.description.into(),
+        });
+    }
+
+    // 4b. Synthesize all 8 multi-bar stereo `.wav` soundtrack music tracks + `audio/audio_center.toml`
+    let music_specs = manifold_audio::builtin_music_track_specs();
+    let mut music_entries = Vec::with_capacity(music_specs.len());
+    for spec in &music_specs {
+        let rel = format!("music/{}.wav", spec.slug);
+        let wav = manifold_audio::encode_stereo_music_wav_22khz(spec.duration_secs, spec.sample_fn);
+        fs::write(assets_dir.join(&rel), wav)
+            .map_err(|e| format!("failed writing '{rel}': {e}"))?;
+        files_written += 1;
+        music_entries.push(AudioManifestEntry {
+            id: spec.slug.into(),
+            category: "music".into(),
+            path: rel,
+            duration_secs: spec.duration_secs,
+            description: spec.description.into(),
+        });
+    }
+
+    let audio_catalog = manifold_audio::AudioCenterCatalog::default();
+    let audio_catalog_toml = toml::to_string_pretty(&audio_catalog)
+        .map_err(|e| format!("audio_center.toml serialize error: {e}"))?;
+    fs::write(assets_dir.join("audio/audio_center.toml"), audio_catalog_toml)
+        .map_err(|e| format!("failed writing audio/audio_center.toml: {e}"))?;
+    files_written += 1;
+
+    // 5. Export all 8 declarative Sky & Atmosphere Environment Presets (`assets/environments/*.toml`)
+    let env_presets = builtin_environment_presets();
+    let mut env_entries = Vec::with_capacity(env_presets.len());
+    for env in &env_presets {
+        let rel = format!("environments/{}.toml", env.id);
+        let toml_s = toml::to_string_pretty(env)
+            .map_err(|e| format!("environment TOML serialize error: {e}"))?;
+        fs::write(assets_dir.join(&rel), toml_s)
+            .map_err(|e| format!("failed writing '{rel}': {e}"))?;
+        files_written += 1;
+        env_entries.push(EnvironmentManifestEntry {
+            id: env.id.clone(),
+            path: rel,
+            description: env.description.clone(),
+        });
+    }
+
+    // 6. Export all 6 multi-genre playable `.toml` Level Blueprints (`assets/levels/*.toml`)
+    let blueprints = starter_level_catalog();
+    let mut level_entries = Vec::with_capacity(blueprints.len());
+    for (id, desc, bp) in &blueprints {
+        let rel = format!("levels/{id}.toml");
+        let toml_s = bp.to_toml_string()?;
+        fs::write(assets_dir.join(&rel), toml_s)
+            .map_err(|e| format!("failed writing '{rel}': {e}"))?;
+        files_written += 1;
+        level_entries.push(LevelManifestEntry {
+            id: (*id).into(),
+            path: rel,
+            geometry_mode: bp.geometry_mode,
+            description: (*desc).into(),
+        });
+    }
+
+    // 6b. Write `levels/level_playlist.toml` for `LevelManager` campaign & Audio Center soundtrack pairing
+    let playlist_toml = default_level_playlist_toml();
+    fs::write(assets_dir.join("levels/level_playlist.toml"), playlist_toml)
+        .map_err(|e| format!("failed writing levels/level_playlist.toml: {e}"))?;
+    files_written += 1;
+
+    // 6c. Write `config/controls.toml` (remappable keyboard/mouse/gamepad bindings) & `playtests/smoke_test.toml`
+    fs::write(assets_dir.join("config/controls.toml"), default_controls_toml())
+        .map_err(|e| format!("failed writing config/controls.toml: {e}"))?;
+    files_written += 1;
+
+    fs::write(
+        assets_dir.join("playtests/smoke_test.toml"),
+        default_smoke_playtest_toml(),
+    )
+    .map_err(|e| format!("failed writing playtests/smoke_test.toml: {e}"))?;
+    files_written += 1;
+
+    // 7. Write master `assets/assets.toml` manifest (indexing all Starter Content files)
+    files_written += 1;
+    let manifest = AssetManifest {
+        engine_version: env!("CARGO_PKG_VERSION").into(),
+        total_files: files_written,
+        audio_center_manifest: "audio/audio_center.toml".into(),
+        level_playlist_manifest: "levels/level_playlist.toml".into(),
+        meshes: mesh_entries,
+        materials: mat_entries,
+        atlases: atlas_paths,
+        audio: audio_entries,
+        music: music_entries,
+        environments: env_entries,
+        levels: level_entries,
+    };
+    let manifest_toml = toml::to_string_pretty(&manifest)
+        .map_err(|e| format!("manifest TOML serialize error: {e}"))?;
+    fs::write(assets_dir.join("assets.toml"), manifest_toml)
+        .map_err(|e| format!("failed writing assets.toml: {e}"))?;
+
+    Ok(BakedAssetSummary {
+        files_written,
+        meshes: reg.meshes().len(),
+        materials: reg.materials.len(),
+        textures: textures_count,
+        audio_wavs: audio_specs.len(),
+        music_tracks: music_specs.len(),
+        environments: env_presets.len(),
+        blueprints: blueprints.len(),
+    })
+}
+
+fn default_controls_toml() -> &'static str {
+    r#"mouse_sensitivity = 0.0024
+gamepad_look_speed = 2.35
+gamepad_deadzone = 0.16
+invert_y = false
+
+[bindings]
+move_forward = ["KeyW", "ArrowUp"]
+move_backward = ["KeyS", "ArrowDown"]
+move_left = ["KeyA", "ArrowLeft"]
+move_right = ["KeyD", "ArrowRight"]
+jump = ["Space", "GamepadSouth"]
+sprint = ["ShiftLeft", "ShiftRight", "GamepadLeftThumb"]
+crouch = ["ControlLeft", "KeyC", "GamepadEast"]
+primary_fire = ["MouseLeft", "GamepadRightTrigger"]
+secondary_throw = ["MouseRight", "KeyG", "GamepadLeftTrigger"]
+interact = ["KeyE", "GamepadWest"]
+flashlight = ["KeyF", "GamepadNorth"]
+drop_marker = ["KeyQ", "GamepadDPadDown"]
+pause = ["Escape", "GamepadStart"]
+quick_save = ["F5"]
+quick_load = ["F9"]
+next_level = ["F6", "PageDown"]
+prev_level = ["F7", "PageUp"]
+hot_reload = ["F8"]
+mute_music = ["KeyM"]
+"#
+}
+
+fn default_smoke_playtest_toml() -> &'static str {
+    r#"name = "Helios Reactor Physics & Keycard Rule Smoke Playtest"
+blueprint = "assets/levels/scifi_reactor_station.toml"
+dt = 0.01666667
+
+[[steps]]
+label = "jump_and_fire_plasma"
+frames = 1
+jump = true
+fire = true
+toggle_flashlight = true
+
+[[steps]]
+label = "airborne_arc_and_land"
+frames = 35
+move_forward = 0.35
+
+[[steps]]
+label = "approach_and_collect_keycard"
+frames = 2
+teleport_to_actor = "clearance_card"
+interact = true
+
+[[steps]]
+label = "verify_reactor_and_medbay_state"
+frames = 10
+throw_prop = true
+
+[expect]
+min_peak_jump_z = 0.25
+items = ["clearance_card"]
+doors_open = ["medbay_bulkhead"]
+events = ["PlayerJumped", "PlayerFired", "DoorOpened:medbay_bulkhead"]
+player_alive = true
+"#
+}
+
+fn default_level_playlist_toml() -> &'static str {
+    r#"campaign_title = "Manifold Multi-Genre Showcase Campaign"
+start_level = "euclidean_facility"
+auto_advance_on_exit = true
+
+[[levels]]
+id = "euclidean_facility"
+title = "Aether Euclidean Research Facility"
+path = "levels/euclidean_facility.toml"
+geometry_mode = "euclidean"
+music_track = "track_aether_ambient_synth"
+ambience_track = "ambient_wind_courtyard"
+next_level = "scifi_reactor_station"
+description = "Strict 3D Euclidean open-sky research courtyard & laboratory hall"
+
+[[levels]]
+id = "scifi_reactor_station"
+title = "Helios Sci-Fi Orbital Reactor Station"
+path = "levels/scifi_reactor_station.toml"
+geometry_mode = "euclidean"
+music_track = "track_helios_cyber_pulse"
+ambience_track = "ambient_reactor_drone"
+next_level = "medieval_arcane_sanctum"
+description = "Euclidean sci-fi orbital fusion reactor chamber, sentry turrets, and stasis cryo-medbay"
+
+[[levels]]
+id = "medieval_arcane_sanctum"
+title = "Eldritch Non-Euclidean Arcane Sanctum"
+path = "levels/medieval_arcane_sanctum.toml"
+geometry_mode = "hybrid"
+music_track = "track_arcane_cathedral_choir"
+ambience_track = "ambient_dungeon_rumble"
+next_level = "classical_marble_museum"
+description = "Hybrid non-Euclidean sandstone temple, glowing rune vault, and impossible TARDIS reliquary"
+
+[[levels]]
+id = "classical_marble_museum"
+title = "Pantheon Classical Marble Museum"
+path = "levels/classical_marble_museum.toml"
+geometry_mode = "euclidean"
+music_track = "track_marble_classical_arp"
+ambience_track = "ambient_wind_courtyard"
+next_level = "industrial_warehouse_yard"
+description = "Euclidean Carrara & Nero Marquina marble rotunda with golden-hour open-sky sculpture garden"
+
+[[levels]]
+id = "industrial_warehouse_yard"
+title = "Foundry Industrial Warehouse & Freight Yard"
+path = "levels/industrial_warehouse_yard.toml"
+geometry_mode = "euclidean"
+music_track = "track_industrial_foundry_beat"
+ambience_track = "ambient_wind_courtyard"
+next_level = "non_euclidean_backrooms"
+description = "Euclidean brick warehouse loading bay and open-sky asphalt freight yard"
+
+[[levels]]
+id = "non_euclidean_backrooms"
+title = "Liminal Non-Euclidean Threshold"
+path = "levels/non_euclidean_backrooms.toml"
+geometry_mode = "non_euclidean"
+music_track = "track_liminal_tape_drone"
+ambience_track = "ambient_fluorescent_hum"
+next_level = "euclidean_facility"
+description = "Non-Euclidean liminal Backrooms with Möbius mirror loop & TARDIS pocket chamber"
+"#
+}
+
+/// All 8 built-in sky, sun, fog, and post-processing lighting presets.
+pub fn builtin_environment_presets() -> Vec<EnvironmentPreset> {
+    vec![
+        EnvironmentPreset {
+            id: "clear_daylight".into(),
+            display_name: "Clear Noon Daylight".into(),
+            description: "Crisp high-altitude blue sky with bright warm noon directional sun".into(),
+            post_profile: PostProfile::CleanModern,
+            sky: SkySettings {
+                enabled: true,
+                zenith_color: [0.10, 0.26, 0.62],
+                horizon_color: [0.58, 0.74, 0.92],
+                sun_dir: [0.4472136, 0.35777086, 0.8198916],
+                sun_color: [1.0, 0.97, 0.90],
+                sun_intensity: 2.7,
+            },
+            fog_color: [0.06, 0.08, 0.11],
+            fog_density: 0.018,
+            light_color: [1.0, 0.98, 0.94],
+        },
+        EnvironmentPreset {
+            id: "golden_hour_sunset".into(),
+            display_name: "Golden Hour Sunset".into(),
+            description: "Low-angle warm amber sun casting long ray-traced architectural shadows".into(),
+            post_profile: PostProfile::CinematicFilmic,
+            sky: SkySettings {
+                enabled: true,
+                zenith_color: [0.16, 0.24, 0.52],
+                horizon_color: [0.95, 0.58, 0.34],
+                sun_dir: [0.7808688, 0.4685213, 0.4128947],
+                sun_color: [1.0, 0.78, 0.52],
+                sun_intensity: 3.1,
+            },
+            fog_color: [0.11, 0.07, 0.05],
+            fog_density: 0.025,
+            light_color: [1.0, 0.92, 0.80],
+        },
+        EnvironmentPreset {
+            id: "overcast_courtyard".into(),
+            display_name: "Overcast Industrial Daylight".into(),
+            description: "Soft diffused cool slate sky ideal for industrial yards and rainy streets".into(),
+            post_profile: PostProfile::CinematicFilmic,
+            sky: SkySettings {
+                enabled: true,
+                zenith_color: [0.30, 0.35, 0.42],
+                horizon_color: [0.60, 0.64, 0.68],
+                sun_dir: [0.3162278, 0.4743416, 0.8215838],
+                sun_color: [0.92, 0.94, 0.96],
+                sun_intensity: 1.75,
+            },
+            fog_color: [0.08, 0.09, 0.10],
+            fog_density: 0.038,
+            light_color: [0.94, 0.96, 1.0],
+        },
+        EnvironmentPreset {
+            id: "moonlit_night".into(),
+            display_name: "Moonlit Midnight Courtyard".into(),
+            description: "Deep indigo night sky with cool silver lunar directional light".into(),
+            post_profile: PostProfile::CinematicFilmic,
+            sky: SkySettings {
+                enabled: true,
+                zenith_color: [0.015, 0.025, 0.065],
+                horizon_color: [0.05, 0.09, 0.17],
+                sun_dir: [-0.4850712, 0.3638034, 0.7950455],
+                sun_color: [0.62, 0.76, 1.0],
+                sun_intensity: 0.85,
+            },
+            fog_color: [0.02, 0.03, 0.06],
+            fog_density: 0.045,
+            light_color: [0.88, 0.92, 1.0],
+        },
+        EnvironmentPreset {
+            id: "mars_red_dusk".into(),
+            display_name: "Exoplanet Red Dust Atmosphere".into(),
+            description: "Butterscotch-rust alien atmosphere with bright low solar disk".into(),
+            post_profile: PostProfile::HighContrastSciFi,
+            sky: SkySettings {
+                enabled: true,
+                zenith_color: [0.36, 0.16, 0.10],
+                horizon_color: [0.82, 0.46, 0.26],
+                sun_dir: [0.6401844, -0.3841106, 0.6652580],
+                sun_color: [1.0, 0.86, 0.72],
+                sun_intensity: 2.35,
+            },
+            fog_color: [0.14, 0.07, 0.04],
+            fog_density: 0.052,
+            light_color: [0.90, 0.96, 1.0],
+        },
+        EnvironmentPreset {
+            id: "cyberpunk_neon_fog".into(),
+            display_name: "Cyberpunk Neon Smog".into(),
+            description: "High-contrast magenta-cyan twilight haze for sci-fi facilities".into(),
+            post_profile: PostProfile::HighContrastSciFi,
+            sky: SkySettings {
+                enabled: true,
+                zenith_color: [0.04, 0.03, 0.12],
+                horizon_color: [0.24, 0.08, 0.28],
+                sun_dir: [0.25, 0.65, 0.7167635],
+                sun_color: [0.45, 0.85, 1.0],
+                sun_intensity: 1.15,
+            },
+            fog_color: [0.03, 0.06, 0.11],
+            fog_density: 0.055,
+            light_color: [0.78, 0.95, 1.0],
+        },
+        EnvironmentPreset {
+            id: "liminal_fluorescent".into(),
+            display_name: "Liminal Mono-Yellow Fluorescent".into(),
+            description: "Enclosed windowless Backrooms hum with VHS camcorder color grading".into(),
+            post_profile: PostProfile::RetroCamcorder,
+            sky: SkySettings {
+                enabled: false,
+                ..SkySettings::default()
+            },
+            fog_color: [0.05, 0.045, 0.028],
+            fog_density: 0.065,
+            light_color: [1.0, 0.94, 0.78],
+        },
+        EnvironmentPreset {
+            id: "abyssal_dungeon".into(),
+            display_name: "Abyssal Torchlit Sanctum".into(),
+            description: "Subterranean amber torch & ember atmosphere with heavy distance falloff".into(),
+            post_profile: PostProfile::CinematicFilmic,
+            sky: SkySettings {
+                enabled: false,
+                ..SkySettings::default()
+            },
+            fog_color: [0.06, 0.032, 0.020],
+            fog_density: 0.060,
+            light_color: [1.0, 0.82, 0.58],
+        },
+    ]
+}
+
+/// Complete catalog of all 6 built-in Starter Content multi-genre playable level blueprints.
+pub fn starter_level_catalog() -> Vec<(&'static str, &'static str, LevelBlueprint)> {
+    vec![
+        (
+            "euclidean_facility",
+            "Strict 3D Euclidean open-sky research courtyard & laboratory hall",
+            starter_euclidean_blueprint(),
+        ),
+        (
+            "non_euclidean_backrooms",
+            "Non-Euclidean liminal Backrooms with Möbius mirror loop & TARDIS pocket chamber",
+            starter_non_euclidean_blueprint(),
+        ),
+        (
+            "scifi_reactor_station",
+            "Euclidean sci-fi orbital fusion reactor chamber, sentry turrets, and stasis cryo-medbay",
+            starter_scifi_reactor_blueprint(),
+        ),
+        (
+            "medieval_arcane_sanctum",
+            "Hybrid non-Euclidean sandstone temple, glowing rune vault, and impossible TARDIS reliquary",
+            starter_medieval_sanctum_blueprint(),
+        ),
+        (
+            "classical_marble_museum",
+            "Euclidean Carrara & Nero Marquina marble rotunda with golden-hour open-sky sculpture garden",
+            starter_marble_museum_blueprint(),
+        ),
+        (
+            "industrial_warehouse_yard",
+            "Euclidean brick warehouse loading bay and open-sky asphalt freight yard",
+            starter_industrial_warehouse_blueprint(),
+        ),
+    ]
+}
+
+/// 1. Built-in declarative Euclidean starter blueprint (`GeometryMode::Euclidean`).
+pub fn starter_euclidean_blueprint() -> LevelBlueprint {
+    LevelBlueprint {
+        name: "Aether Euclidean Research Facility".into(),
+        geometry_mode: GeometryMode::Euclidean,
+        seed: 101,
+        unit_meters: 2.0,
+        post_profile: PostProfile::CleanModern,
+        sky: SkySettings {
+            enabled: true,
+            ..SkySettings::default()
+        },
+        fog_color: [0.06, 0.08, 0.11],
+        fog_density: 0.02,
+        light_color: [1.0, 0.98, 0.94],
+        spawn: RoomPoseBlueprint {
+            room: "west_lobby".into(),
+            x: 0.5,
+            y: 2.5,
+            yaw_deg: 0.0,
+        },
+        rooms: vec![
+            RoomBlueprint {
+                id: "west_lobby".into(),
+                width: 3,
+                depth: 5,
+                floor_z: 0.0,
+                ceil_z: CEIL,
+                floor_mat: "white_tile".into(),
+                wall_mat: "plaster".into(),
+                ceil_mat: "ceil_tile".into(),
+                open_sky: false,
+                light_every: 2,
+                zone: 0,
+                pillars: vec![],
+                props: vec![RoomPropDef {
+                    x: 1,
+                    y: 0,
+                    kind: "desk".into(),
+                    rotation_quarter_turns: 0,
+                }],
+                decals: vec![],
+            },
+            RoomBlueprint {
+                id: "sky_courtyard".into(),
+                width: 5,
+                depth: 5,
+                floor_z: 0.0,
+                ceil_z: 2.0,
+                floor_mat: "cobblestone".into(),
+                wall_mat: "concrete".into(),
+                ceil_mat: "sky".into(),
+                open_sky: true,
+                light_every: 0,
+                zone: 1,
+                pillars: vec![[1, 1], [4, 1], [1, 4], [4, 4]],
+                props: vec![],
+                decals: vec![
+                    RoomDecalDef {
+                        x: 2,
+                        y: 2,
+                        kind: "puddle".into(),
+                        seed: 1,
+                    },
+                    RoomDecalDef {
+                        x: 1,
+                        y: 3,
+                        kind: "moss_patch".into(),
+                        seed: 2,
+                    },
+                ],
+            },
+            RoomBlueprint {
+                id: "east_lab".into(),
+                width: 5,
+                depth: 5,
+                floor_z: 0.0,
+                ceil_z: 1.65,
+                floor_mat: "white_tile".into(),
+                wall_mat: "brushed_steel".into(),
+                ceil_mat: "ceil_tile".into(),
+                open_sky: false,
+                light_every: 2,
+                zone: 2,
+                pillars: vec![[2, 2], [3, 3]],
+                props: vec![
+                    RoomPropDef {
+                        x: 2,
+                        y: 0,
+                        kind: "terminal".into(),
+                        rotation_quarter_turns: 1,
+                    },
+                    RoomPropDef {
+                        x: 4,
+                        y: 4,
+                        kind: "server_rack".into(),
+                        rotation_quarter_turns: 2,
+                    },
+                ],
+                decals: vec![RoomDecalDef {
+                    x: 1,
+                    y: 2,
+                    kind: "hazard_box".into(),
+                    seed: 0,
+                }],
+            },
+        ],
+        connections: vec![
+            ConnectionBlueprint {
+                from_room: "west_lobby".into(),
+                from_side: CardinalSide::East,
+                from_offset: 2,
+                to_room: "sky_courtyard".into(),
+                to_side: CardinalSide::West,
+                to_offset: 2,
+                length: 1,
+                kind: EdgeKind::Arch,
+                flip: false,
+                dz: 0.0,
+                one_way: false,
+            },
+            ConnectionBlueprint {
+                from_room: "sky_courtyard".into(),
+                from_side: CardinalSide::East,
+                from_offset: 2,
+                to_room: "east_lab".into(),
+                to_side: CardinalSide::West,
+                to_offset: 2,
+                length: 1,
+                kind: EdgeKind::Wide,
+                flip: false,
+                dz: 0.0,
+                one_way: false,
+            },
+        ],
+        exits: vec![ExitBlueprint {
+            room: "east_lab".into(),
+            side: CardinalSide::East,
+            offset: 2,
+            exit_sign: true,
+        }],
+        signs: vec![
+            WallSignBlueprint {
+                room: "west_lobby".into(),
+                side: CardinalSide::North,
+                offset: 1,
+                decor: "room_plaque".into(),
+                seed: 0,
+            },
+            WallSignBlueprint {
+                room: "east_lab".into(),
+                side: CardinalSide::South,
+                offset: 1,
+                decor: "security_poster".into(),
+                seed: 1,
+            },
+        ],
+        showcases: vec![
+            ShowcaseBlueprint {
+                name: "courtyard_arch".into(),
+                pose: RoomPoseBlueprint {
+                    room: "west_lobby".into(),
+                    x: 2.2,
+                    y: 2.5,
+                    yaw_deg: 0.0,
+                },
+            },
+            ShowcaseBlueprint {
+                name: "east_lab_artifact".into(),
+                pose: RoomPoseBlueprint {
+                    room: "east_lab".into(),
+                    x: 0.6,
+                    y: 2.5,
+                    yaw_deg: 0.0,
+                },
+            },
+        ],
+        actors: vec![
+            BlueprintActorDef {
+                id: "lobby_mannequin".into(),
+                archetype: "static_prop".into(),
+                room: "west_lobby".into(),
+                x: 1.5,
+                y: 3.8,
+                z_offset: 0.0,
+                yaw_deg: -90.0,
+                scale: 1.0,
+                mesh_asset: Some("mannequin_pawn".into()),
+                audio_asset: None,
+                tag: Some("scale_reference".into()),
+                physics: ActorPhysicsDef::default(),
+            },
+            BlueprintActorDef {
+                id: "lobby_plant".into(),
+                archetype: "static_prop".into(),
+                room: "west_lobby".into(),
+                x: 2.4,
+                y: 0.7,
+                z_offset: 0.0,
+                yaw_deg: 0.0,
+                scale: 1.0,
+                mesh_asset: Some("potted_plant".into()),
+                audio_asset: None,
+                tag: None,
+                physics: ActorPhysicsDef::default(),
+            },
+            BlueprintActorDef {
+                id: "courtyard_drone".into(),
+                archetype: "animated_prop".into(),
+                room: "sky_courtyard".into(),
+                x: 2.5,
+                y: 2.5,
+                z_offset: 0.0,
+                yaw_deg: 180.0,
+                scale: 1.0,
+                mesh_asset: Some("survey_drone".into()),
+                audio_asset: Some("terminal_chime".into()),
+                tag: Some("interactable".into()),
+                physics: ActorPhysicsDef::default(),
+            },
+            BlueprintActorDef {
+                id: "courtyard_pine".into(),
+                archetype: "static_prop".into(),
+                room: "sky_courtyard".into(),
+                x: 0.8,
+                y: 4.1,
+                z_offset: 0.0,
+                yaw_deg: 25.0,
+                scale: 1.0,
+                mesh_asset: Some("pine_tree".into()),
+                audio_asset: Some("ambient_wind_courtyard".into()),
+                tag: None,
+                physics: ActorPhysicsDef::default(),
+            },
+            BlueprintActorDef {
+                id: "courtyard_lamp".into(),
+                archetype: "static_prop".into(),
+                room: "sky_courtyard".into(),
+                x: 4.1,
+                y: 0.9,
+                z_offset: 0.0,
+                yaw_deg: 0.0,
+                scale: 1.0,
+                mesh_asset: Some("street_lamp".into()),
+                audio_asset: None,
+                tag: None,
+                physics: ActorPhysicsDef::default(),
+            },
+            BlueprintActorDef {
+                id: "lab_obelisk".into(),
+                archetype: "animated_prop".into(),
+                room: "east_lab".into(),
+                x: 3.5,
+                y: 2.5,
+                z_offset: 0.0,
+                yaw_deg: 0.0,
+                scale: 1.0,
+                mesh_asset: Some("obelisk_core".into()),
+                audio_asset: None,
+                tag: Some("objective_beacon".into()),
+                physics: ActorPhysicsDef::default(),
+            },
+            BlueprintActorDef {
+                id: "lab_holo".into(),
+                archetype: "animated_prop".into(),
+                room: "east_lab".into(),
+                x: 2.2,
+                y: 3.9,
+                z_offset: 0.0,
+                yaw_deg: -90.0,
+                scale: 1.0,
+                mesh_asset: Some("holo_terminal".into()),
+                audio_asset: Some("terminal_chime".into()),
+                tag: Some("interactable".into()),
+                physics: ActorPhysicsDef::default(),
+            },
+        ],
+        lights: vec![
+            BlueprintLightDef {
+                id: "courtyard_lamp_glow".into(),
+                room: "sky_courtyard".into(),
+                x: 4.1,
+                y: 0.9,
+                z: 1.15,
+                color: [1.0, 0.85, 0.55],
+                intensity: 2.4,
+                radius: 4.5,
+                flicker: 0.04,
+                spot_dir: [0.0; 3],
+                spot_cos: 0.0,
+            },
+            BlueprintLightDef {
+                id: "obelisk_gold_light".into(),
+                room: "east_lab".into(),
+                x: 3.5,
+                y: 2.5,
+                z: 0.72,
+                color: [1.0, 0.78, 0.25],
+                intensity: 3.2,
+                radius: 5.0,
+                flicker: 0.08,
+                spot_dir: [0.0; 3],
+                spot_cos: 0.0,
+            },
+            BlueprintLightDef {
+                id: "holo_cyan_light".into(),
+                room: "east_lab".into(),
+                x: 2.2,
+                y: 3.9,
+                z: 0.78,
+                color: [0.16, 0.85, 1.0],
+                intensity: 2.2,
+                radius: 3.8,
+                flicker: 0.02,
+                spot_dir: [0.0; 3],
+                spot_cos: 0.0,
+            },
+        ],
+        triggers: vec![BlueprintTriggerDef {
+            id: "courtyard_entry".into(),
+            room: "sky_courtyard".into(),
+            x: 1.2,
+            y: 2.5,
+            radius: 1.1,
+            once: true,
+            event_tag: "courtyard_entered".into(),
+        }],
+        doors: vec![],
+        rules: vec![
+            EventRuleDef {
+                id: "welcome_courtyard".into(),
+                once: true,
+                when: RuleCondition::OnTriggerEntered {
+                    trigger_id: "courtyard_entry".into(),
+                },
+                require_item: None,
+                actions: vec![
+                    RuleAction::ShowMessage {
+                        text: "OPEN-SKY COURTYARD — SPACE TO JUMP, LMB TO FIRE PLASMA".into(),
+                        duration: 3.8,
+                    },
+                    RuleAction::SetObjective {
+                        text: "CALIBRATE SURVEY DRONE [E] AND REACH EAST LAB EXIT".into(),
+                    },
+                ],
+            },
+            EventRuleDef {
+                id: "drone_briefing".into(),
+                once: true,
+                when: RuleCondition::OnActorInteracted {
+                    actor_id: "courtyard_drone".into(),
+                },
+                require_item: None,
+                actions: vec![
+                    RuleAction::ShowDialogue {
+                        speaker: "SURVEY DRONE 01".into(),
+                        text: "Optics calibrated. Proceed east to the Obelisk Core and exit bulkhead.".into(),
+                    },
+                    RuleAction::PlaySfx {
+                        slug: "terminal_chime".into(),
+                    },
+                ],
+            },
+        ],
+    }
+}
+
+/// 2. Built-in declarative Non-Euclidean Backrooms starter blueprint (`GeometryMode::NonEuclidean`).
+pub fn starter_non_euclidean_blueprint() -> LevelBlueprint {
+    LevelBlueprint {
+        name: "Liminal Non-Euclidean Threshold".into(),
+        geometry_mode: GeometryMode::NonEuclidean,
+        seed: 404,
+        unit_meters: 2.0,
+        post_profile: PostProfile::RetroCamcorder,
+        sky: SkySettings {
+            enabled: false,
+            ..SkySettings::default()
+        },
+        fog_color: [0.05, 0.045, 0.028],
+        fog_density: 0.065,
+        light_color: [1.0, 0.94, 0.78],
+        spawn: RoomPoseBlueprint {
+            room: "yellow_foyer".into(),
+            x: 1.5,
+            y: 1.5,
+            yaw_deg: 0.0,
+        },
+        rooms: vec![
+            RoomBlueprint {
+                id: "yellow_foyer".into(),
+                width: 3,
+                depth: 3,
+                floor_z: 0.0,
+                ceil_z: CEIL,
+                floor_mat: "carpet".into(),
+                wall_mat: "wallpaper".into(),
+                ceil_mat: "ceil_tile".into(),
+                open_sky: false,
+                light_every: 2,
+                zone: 0,
+                pillars: vec![[1, 1]],
+                props: vec![],
+                decals: vec![RoomDecalDef {
+                    x: 2,
+                    y: 1,
+                    kind: "floor_arrow".into(),
+                    seed: 0,
+                }],
+            },
+            RoomBlueprint {
+                id: "mobius_hall".into(),
+                width: 5,
+                depth: 1,
+                floor_z: 0.0,
+                ceil_z: CEIL,
+                floor_mat: "carpet".into(),
+                wall_mat: "wallpaper".into(),
+                ceil_mat: "ceil_tile".into(),
+                open_sky: false,
+                light_every: 2,
+                zone: 1,
+                pillars: vec![],
+                props: vec![],
+                decals: vec![],
+            },
+            RoomBlueprint {
+                id: "pocket_sanctum".into(),
+                width: 5,
+                depth: 3,
+                floor_z: 0.0,
+                ceil_z: 1.65,
+                floor_mat: "wood_planks".into(),
+                wall_mat: "brick".into(),
+                ceil_mat: "ceil_tile".into(),
+                open_sky: false,
+                light_every: 2,
+                zone: 2,
+                pillars: vec![[2, 1], [3, 2]],
+                props: vec![],
+                decals: vec![RoomDecalDef {
+                    x: 2,
+                    y: 1,
+                    kind: "puddle".into(),
+                    seed: 2,
+                }],
+            },
+        ],
+        connections: vec![
+            ConnectionBlueprint {
+                from_room: "yellow_foyer".into(),
+                from_side: CardinalSide::East,
+                from_offset: 1,
+                to_room: "mobius_hall".into(),
+                to_side: CardinalSide::West,
+                to_offset: 0,
+                length: 1,
+                kind: EdgeKind::Open,
+                flip: false,
+                dz: 0.0,
+                one_way: false,
+            },
+            // Möbius Hall East wraps back into Foyer North WITH `flip = true` (mirror reversal!)
+            ConnectionBlueprint {
+                from_room: "mobius_hall".into(),
+                from_side: CardinalSide::East,
+                from_offset: 0,
+                to_room: "yellow_foyer".into(),
+                to_side: CardinalSide::North,
+                to_offset: 1,
+                length: 1,
+                kind: EdgeKind::Open,
+                flip: true,
+                dz: 0.0,
+                one_way: false,
+            },
+            ConnectionBlueprint {
+                from_room: "yellow_foyer".into(),
+                from_side: CardinalSide::South,
+                from_offset: 1,
+                to_room: "pocket_sanctum".into(),
+                to_side: CardinalSide::North,
+                to_offset: 2,
+                length: 1,
+                kind: EdgeKind::Door,
+                flip: false,
+                dz: 0.0,
+                one_way: false,
+            },
+        ],
+        exits: vec![ExitBlueprint {
+            room: "pocket_sanctum".into(),
+            side: CardinalSide::South,
+            offset: 2,
+            exit_sign: true,
+        }],
+        signs: vec![
+            WallSignBlueprint {
+                room: "yellow_foyer".into(),
+                side: CardinalSide::West,
+                offset: 1,
+                decor: "arrow_right".into(),
+                seed: 0,
+            },
+            WallSignBlueprint {
+                room: "pocket_sanctum".into(),
+                side: CardinalSide::West,
+                offset: 1,
+                decor: "fire_alarm".into(),
+                seed: 1,
+            },
+        ],
+        showcases: vec![ShowcaseBlueprint {
+            name: "mobius_portal".into(),
+            pose: RoomPoseBlueprint {
+                room: "yellow_foyer".into(),
+                x: 1.5,
+                y: 1.5,
+                yaw_deg: 0.0,
+            },
+        }],
+        actors: vec![
+            BlueprintActorDef {
+                id: "foyer_caution_sign".into(),
+                archetype: "static_prop".into(),
+                room: "yellow_foyer".into(),
+                x: 2.3,
+                y: 2.3,
+                z_offset: 0.0,
+                yaw_deg: -135.0,
+                scale: 1.0,
+                mesh_asset: Some("wet_floor_sign".into()),
+                audio_asset: None,
+                tag: None,
+                physics: ActorPhysicsDef::default(),
+            },
+            BlueprintActorDef {
+                id: "dropped_camcorder".into(),
+                archetype: "static_prop".into(),
+                room: "yellow_foyer".into(),
+                x: 0.6,
+                y: 0.6,
+                z_offset: 0.0,
+                yaw_deg: 35.0,
+                scale: 1.0,
+                mesh_asset: Some("vhs_camcorder".into()),
+                audio_asset: Some("vhs_tape_glitch".into()),
+                tag: Some("interactable".into()),
+                physics: ActorPhysicsDef::default(),
+            },
+            BlueprintActorDef {
+                id: "sanctum_crt".into(),
+                archetype: "static_prop".into(),
+                room: "pocket_sanctum".into(),
+                x: 0.8,
+                y: 2.3,
+                z_offset: 0.0,
+                yaw_deg: -45.0,
+                scale: 1.0,
+                mesh_asset: Some("crt_television".into()),
+                audio_asset: Some("vhs_tape_glitch".into()),
+                tag: None,
+                physics: ActorPhysicsDef::default(),
+            },
+            BlueprintActorDef {
+                id: "sanctum_sentinel".into(),
+                archetype: "stalker_ai".into(),
+                room: "pocket_sanctum".into(),
+                x: 4.2,
+                y: 1.5,
+                z_offset: 0.0,
+                yaw_deg: 180.0,
+                scale: 1.0,
+                mesh_asset: Some("sentinel_construct".into()),
+                audio_asset: Some("sentinel_alert_horn".into()),
+                tag: Some("hostile".into()),
+                physics: ActorPhysicsDef {
+                    mass: 75.0,
+                    restitution: 0.15,
+                    health: 120.0,
+                    destructible: true,
+                    explosive_radius: 0.0,
+                    explosive_force: 0.0,
+                },
+            },
+        ],
+        lights: vec![BlueprintLightDef {
+            id: "crt_phosphor_glow".into(),
+            room: "pocket_sanctum".into(),
+            x: 0.9,
+            y: 2.3,
+            z: 0.35,
+            color: [0.42, 0.72, 0.95],
+            intensity: 2.0,
+            radius: 3.5,
+            flicker: 0.25,
+            spot_dir: [0.0; 3],
+            spot_cos: 0.0,
+        }],
+        triggers: vec![BlueprintTriggerDef {
+            id: "mobius_entry".into(),
+            room: "mobius_hall".into(),
+            x: 2.5,
+            y: 0.5,
+            radius: 0.85,
+            once: true,
+            event_tag: "mobius_warning".into(),
+        }],
+        doors: vec![],
+        rules: vec![EventRuleDef {
+            id: "mobius_notice".into(),
+            once: true,
+            when: RuleCondition::OnTriggerEntered {
+                trigger_id: "mobius_entry".into(),
+            },
+            require_item: None,
+            actions: vec![RuleAction::ShowMessage {
+                text: "ANOMALY DETECTED: NON-EUCLIDEAN MIRROR LOOP AHEAD".into(),
+                duration: 3.2,
+            }],
+        }],
+    }
+}
+
+/// 3. Sci-Fi Orbital Fusion Reactor Station (`GeometryMode::Euclidean`).
+pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
+    LevelBlueprint {
+        name: "Helios Sci-Fi Orbital Reactor Station".into(),
+        geometry_mode: GeometryMode::Euclidean,
+        seed: 2084,
+        unit_meters: 2.0,
+        post_profile: PostProfile::HighContrastSciFi,
+        sky: SkySettings {
+            enabled: false,
+            ..SkySettings::default()
+        },
+        fog_color: [0.02, 0.05, 0.09],
+        fog_density: 0.032,
+        light_color: [0.84, 0.96, 1.0],
+        spawn: RoomPoseBlueprint {
+            room: "docking_airlock".into(),
+            x: 0.6,
+            y: 2.5,
+            yaw_deg: 0.0,
+        },
+        rooms: vec![
+            RoomBlueprint {
+                id: "docking_airlock".into(),
+                width: 3,
+                depth: 5,
+                floor_z: 0.0,
+                ceil_z: 1.55,
+                floor_mat: "diamond_plate".into(),
+                wall_mat: "scifi_hull".into(),
+                ceil_mat: "ceil_tile".into(),
+                open_sky: false,
+                light_every: 2,
+                zone: 0,
+                pillars: vec![],
+                props: vec![RoomPropDef {
+                    x: 1,
+                    y: 0,
+                    kind: "locker_bank".into(),
+                    rotation_quarter_turns: 0,
+                }],
+                decals: vec![RoomDecalDef {
+                    x: 2,
+                    y: 2,
+                    kind: "hazard_box".into(),
+                    seed: 0,
+                }],
+            },
+            RoomBlueprint {
+                id: "reactor_chamber".into(),
+                width: 5,
+                depth: 5,
+                floor_z: 0.0,
+                ceil_z: 1.90,
+                floor_mat: "carbon_fiber".into(),
+                wall_mat: "scifi_hull".into(),
+                ceil_mat: "ceil_tile".into(),
+                open_sky: false,
+                light_every: 2,
+                zone: 1,
+                pillars: vec![[1, 1], [4, 1], [1, 4], [4, 4]],
+                props: vec![],
+                decals: vec![RoomDecalDef {
+                    x: 2,
+                    y: 2,
+                    kind: "hazard_box".into(),
+                    seed: 2,
+                }],
+            },
+            RoomBlueprint {
+                id: "cryo_medbay".into(),
+                width: 5,
+                depth: 3,
+                floor_z: 0.0,
+                ceil_z: 1.55,
+                floor_mat: "white_tile".into(),
+                wall_mat: "glass_panel".into(),
+                ceil_mat: "ceil_tile".into(),
+                open_sky: false,
+                light_every: 2,
+                zone: 2,
+                pillars: vec![],
+                props: vec![],
+                decals: vec![],
+            },
+        ],
+        connections: vec![
+            ConnectionBlueprint {
+                from_room: "docking_airlock".into(),
+                from_side: CardinalSide::East,
+                from_offset: 2,
+                to_room: "reactor_chamber".into(),
+                to_side: CardinalSide::West,
+                to_offset: 2,
+                length: 1,
+                kind: EdgeKind::Wide,
+                flip: false,
+                dz: 0.0,
+                one_way: false,
+            },
+            ConnectionBlueprint {
+                from_room: "reactor_chamber".into(),
+                from_side: CardinalSide::East,
+                from_offset: 2,
+                to_room: "cryo_medbay".into(),
+                to_side: CardinalSide::West,
+                to_offset: 1,
+                length: 1,
+                kind: EdgeKind::Door,
+                flip: false,
+                dz: 0.0,
+                one_way: false,
+            },
+        ],
+        exits: vec![ExitBlueprint {
+            room: "cryo_medbay".into(),
+            side: CardinalSide::East,
+            offset: 1,
+            exit_sign: true,
+        }],
+        signs: vec![
+            WallSignBlueprint {
+                room: "docking_airlock".into(),
+                side: CardinalSide::North,
+                offset: 1,
+                decor: "control_panel".into(),
+                seed: 0,
+            },
+            WallSignBlueprint {
+                room: "reactor_chamber".into(),
+                side: CardinalSide::North,
+                offset: 2,
+                decor: "biohazard_sign".into(),
+                seed: 1,
+            },
+        ],
+        showcases: vec![ShowcaseBlueprint {
+            name: "reactor_core_view".into(),
+            pose: RoomPoseBlueprint {
+                room: "reactor_chamber".into(),
+                x: 0.6,
+                y: 2.5,
+                yaw_deg: 0.0,
+            },
+        }],
+        actors: vec![
+            BlueprintActorDef {
+                id: "airlock_bot".into(),
+                archetype: "animated_prop".into(),
+                room: "docking_airlock".into(),
+                x: 1.6,
+                y: 3.8,
+                z_offset: 0.0,
+                yaw_deg: -90.0,
+                scale: 1.0,
+                mesh_asset: Some("security_bot".into()),
+                audio_asset: Some("terminal_chime".into()),
+                tag: Some("patrol".into()),
+                physics: ActorPhysicsDef {
+                    mass: 45.0,
+                    restitution: 0.25,
+                    health: 80.0,
+                    destructible: true,
+                    explosive_radius: 0.0,
+                    explosive_force: 0.0,
+                },
+            },
+            BlueprintActorDef {
+                id: "clearance_card".into(),
+                archetype: "animated_prop".into(),
+                room: "docking_airlock".into(),
+                x: 2.2,
+                y: 1.2,
+                z_offset: 0.0,
+                yaw_deg: 0.0,
+                scale: 1.0,
+                mesh_asset: Some("keycard_badge".into()),
+                audio_asset: Some("keycard_pickup".into()),
+                tag: Some("pickup".into()),
+                physics: ActorPhysicsDef::default(),
+            },
+            BlueprintActorDef {
+                id: "fusion_reactor".into(),
+                archetype: "animated_prop".into(),
+                room: "reactor_chamber".into(),
+                x: 2.5,
+                y: 2.5,
+                z_offset: 0.0,
+                yaw_deg: 0.0,
+                scale: 1.0,
+                mesh_asset: Some("energy_reactor".into()),
+                audio_asset: Some("ambient_reactor_drone".into()),
+                tag: Some("reactor_core".into()),
+                physics: ActorPhysicsDef::default(),
+            },
+            BlueprintActorDef {
+                id: "sentry_south".into(),
+                archetype: "animated_prop".into(),
+                room: "reactor_chamber".into(),
+                x: 2.4,
+                y: 0.8,
+                z_offset: 0.0,
+                yaw_deg: 135.0,
+                scale: 1.0,
+                mesh_asset: Some("defense_turret".into()),
+                audio_asset: Some("laser_turret_pulse".into()),
+                tag: Some("turret".into()),
+                physics: ActorPhysicsDef {
+                    mass: 0.0,
+                    restitution: 0.1,
+                    health: 60.0,
+                    destructible: true,
+                    explosive_radius: 2.0,
+                    explosive_force: 10.0,
+                },
+            },
+            BlueprintActorDef {
+                id: "sentry_north".into(),
+                archetype: "animated_prop".into(),
+                room: "reactor_chamber".into(),
+                x: 2.4,
+                y: 4.2,
+                z_offset: 0.0,
+                yaw_deg: -135.0,
+                scale: 1.0,
+                mesh_asset: Some("defense_turret".into()),
+                audio_asset: Some("laser_turret_pulse".into()),
+                tag: Some("turret".into()),
+                physics: ActorPhysicsDef {
+                    mass: 0.0,
+                    restitution: 0.1,
+                    health: 60.0,
+                    destructible: true,
+                    explosive_radius: 2.0,
+                    explosive_force: 10.0,
+                },
+            },
+            BlueprintActorDef {
+                id: "spare_battery".into(),
+                archetype: "static_prop".into(),
+                room: "reactor_chamber".into(),
+                x: 4.1,
+                y: 1.2,
+                z_offset: 0.0,
+                yaw_deg: 0.0,
+                scale: 1.0,
+                mesh_asset: Some("power_battery".into()),
+                audio_asset: Some("powerup_collect".into()),
+                tag: Some("pickup".into()),
+                physics: ActorPhysicsDef::default(),
+            },
+            BlueprintActorDef {
+                id: "cryo_alpha".into(),
+                archetype: "static_prop".into(),
+                room: "cryo_medbay".into(),
+                x: 1.6,
+                y: 0.6,
+                z_offset: 0.0,
+                yaw_deg: 0.0,
+                scale: 1.0,
+                mesh_asset: Some("cryo_pod".into()),
+                audio_asset: None,
+                tag: None,
+                physics: ActorPhysicsDef::default(),
+            },
+            BlueprintActorDef {
+                id: "cryo_beta".into(),
+                archetype: "static_prop".into(),
+                room: "cryo_medbay".into(),
+                x: 3.4,
+                y: 0.6,
+                z_offset: 0.0,
+                yaw_deg: 0.0,
+                scale: 1.0,
+                mesh_asset: Some("cryo_pod".into()),
+                audio_asset: None,
+                tag: None,
+                physics: ActorPhysicsDef::default(),
+            },
+            BlueprintActorDef {
+                id: "medbay_holo".into(),
+                archetype: "animated_prop".into(),
+                room: "cryo_medbay".into(),
+                x: 2.5,
+                y: 2.4,
+                z_offset: 0.0,
+                yaw_deg: -90.0,
+                scale: 1.0,
+                mesh_asset: Some("holo_terminal".into()),
+                audio_asset: Some("terminal_chime".into()),
+                tag: Some("interactable".into()),
+                physics: ActorPhysicsDef::default(),
+            },
+            BlueprintActorDef {
+                id: "medbay_kit".into(),
+                archetype: "static_prop".into(),
+                room: "cryo_medbay".into(),
+                x: 0.8,
+                y: 2.3,
+                z_offset: 0.0,
+                yaw_deg: 20.0,
+                scale: 1.0,
+                mesh_asset: Some("medkit_case".into()),
+                audio_asset: Some("powerup_collect".into()),
+                tag: Some("pickup".into()),
+                physics: ActorPhysicsDef::default(),
+            },
+        ],
+        lights: vec![
+            BlueprintLightDef {
+                id: "fusion_core_cyan".into(),
+                room: "reactor_chamber".into(),
+                x: 2.5,
+                y: 2.5,
+                z: 0.72,
+                color: [0.14, 0.88, 1.0],
+                intensity: 4.0,
+                radius: 6.0,
+                flicker: 0.06,
+                spot_dir: [0.0; 3],
+                spot_cos: 0.0,
+            },
+            BlueprintLightDef {
+                id: "sentry_south_red".into(),
+                room: "reactor_chamber".into(),
+                x: 2.4,
+                y: 0.8,
+                z: 0.58,
+                color: [1.0, 0.22, 0.12],
+                intensity: 1.8,
+                radius: 3.0,
+                flicker: 0.12,
+                spot_dir: [0.0; 3],
+                spot_cos: 0.0,
+            },
+            BlueprintLightDef {
+                id: "cryo_medbay_teal".into(),
+                room: "cryo_medbay".into(),
+                x: 2.5,
+                y: 1.5,
+                z: 0.85,
+                color: [0.22, 0.90, 0.82],
+                intensity: 2.4,
+                radius: 4.5,
+                flicker: 0.02,
+                spot_dir: [0.0; 3],
+                spot_cos: 0.0,
+            },
+        ],
+        triggers: vec![BlueprintTriggerDef {
+            id: "reactor_entry".into(),
+            room: "reactor_chamber".into(),
+            x: 1.0,
+            y: 2.5,
+            radius: 0.95,
+            once: true,
+            event_tag: "entered_reactor".into(),
+        }],
+        doors: vec![BlueprintDoorDef {
+            id: "medbay_bulkhead".into(),
+            room: "reactor_chamber".into(),
+            side: CardinalSide::East,
+            offset: 2,
+            locked: true,
+            open: false,
+            required_item: Some("clearance_card".into()),
+            open_kind: EdgeKind::Door,
+            closed_kind: EdgeKind::Wall,
+        }],
+        rules: vec![
+            EventRuleDef {
+                id: "pickup_keycard_unlocks_medbay".into(),
+                once: true,
+                when: RuleCondition::OnActorInteracted {
+                    actor_id: "clearance_card".into(),
+                },
+                require_item: None,
+                actions: vec![
+                    RuleAction::GiveItem {
+                        item: "clearance_card".into(),
+                    },
+                    RuleAction::UnlockDoor {
+                        door_id: "medbay_bulkhead".into(),
+                    },
+                    RuleAction::OpenDoor {
+                        door_id: "medbay_bulkhead".into(),
+                    },
+                    RuleAction::PlaySfx {
+                        slug: "door_hydraulic_open".into(),
+                    },
+                    RuleAction::ShowMessage {
+                        text: "CLEARANCE CARD ACQUIRED — CRYO-MEDBAY BULKHEAD OPENED".into(),
+                        duration: 4.0,
+                    },
+                    RuleAction::SetObjective {
+                        text: "PASS THROUGH REACTOR CHAMBER TO CRYO-MEDBAY EXIT".into(),
+                    },
+                ],
+            },
+            EventRuleDef {
+                id: "medkit_heal".into(),
+                once: true,
+                when: RuleCondition::OnActorInteracted {
+                    actor_id: "medbay_kit".into(),
+                },
+                require_item: None,
+                actions: vec![
+                    RuleAction::HealPlayer { amount: 50.0 },
+                    RuleAction::PlaySfx {
+                        slug: "powerup_collect".into(),
+                    },
+                    RuleAction::ShowMessage {
+                        text: "MEDKIT APPLIED (+50 HEALTH)".into(),
+                        duration: 2.8,
+                    },
+                ],
+            },
+        ],
+    }
+}
+
+/// 4. Medieval & Fantasy Non-Euclidean Arcane Sanctum (`GeometryMode::Hybrid`).
+pub fn starter_medieval_sanctum_blueprint() -> LevelBlueprint {
+    LevelBlueprint {
+        name: "Eldritch Non-Euclidean Arcane Sanctum".into(),
+        geometry_mode: GeometryMode::Hybrid,
+        seed: 777,
+        unit_meters: 2.0,
+        post_profile: PostProfile::CinematicFilmic,
+        sky: SkySettings {
+            enabled: false,
+            ..SkySettings::default()
+        },
+        fog_color: [0.06, 0.032, 0.020],
+        fog_density: 0.048,
+        light_color: [1.0, 0.84, 0.60],
+        spawn: RoomPoseBlueprint {
+            room: "sandstone_nave".into(),
+            x: 0.6,
+            y: 2.5,
+            yaw_deg: 0.0,
+        },
+        rooms: vec![
+            RoomBlueprint {
+                id: "sandstone_nave".into(),
+                width: 3,
+                depth: 5,
+                floor_z: 0.0,
+                ceil_z: 1.70,
+                floor_mat: "cobblestone".into(),
+                wall_mat: "sandstone".into(),
+                ceil_mat: "wood_planks".into(),
+                open_sky: false,
+                light_every: 2,
+                zone: 0,
+                pillars: vec![],
+                props: vec![],
+                decals: vec![
+                    RoomDecalDef {
+                        x: 1,
+                        y: 2,
+                        kind: "rune_circle".into(),
+                        seed: 0,
+                    },
+                    RoomDecalDef {
+                        x: 2,
+                        y: 1,
+                        kind: "moss_patch".into(),
+                        seed: 1,
+                    },
+                ],
+            },
+            RoomBlueprint {
+                id: "ember_vault".into(),
+                width: 5,
+                depth: 5,
+                floor_z: 0.0,
+                ceil_z: 1.85,
+                floor_mat: "granite".into(),
+                wall_mat: "brick".into(),
+                ceil_mat: "dark_walnut".into(),
+                open_sky: false,
+                light_every: 2,
+                zone: 1,
+                pillars: vec![[1, 1], [4, 1], [1, 4], [4, 4]],
+                props: vec![],
+                decals: vec![
+                    RoomDecalDef {
+                        x: 2,
+                        y: 2,
+                        kind: "rune_circle".into(),
+                        seed: 3,
+                    },
+                    RoomDecalDef {
+                        x: 3,
+                        y: 2,
+                        kind: "scorch_mark".into(),
+                        seed: 1,
+                    },
+                ],
+            },
+            RoomBlueprint {
+                id: "tardis_reliquary".into(),
+                width: 5,
+                depth: 3,
+                floor_z: 0.0,
+                ceil_z: 1.75,
+                floor_mat: "checker_tile".into(),
+                wall_mat: "marble_black".into(),
+                ceil_mat: "gold_leaf".into(),
+                open_sky: false,
+                light_every: 2,
+                zone: 2,
+                pillars: vec![[2, 1], [3, 2]],
+                props: vec![],
+                decals: vec![RoomDecalDef {
+                    x: 2,
+                    y: 1,
+                    kind: "rune_circle".into(),
+                    seed: 5,
+                }],
+            },
+        ],
+        connections: vec![
+            ConnectionBlueprint {
+                from_room: "sandstone_nave".into(),
+                from_side: CardinalSide::East,
+                from_offset: 2,
+                to_room: "ember_vault".into(),
+                to_side: CardinalSide::West,
+                to_offset: 2,
+                length: 1,
+                kind: EdgeKind::Arch,
+                flip: false,
+                dz: 0.0,
+                one_way: false,
+            },
+            // Impossible orientation-reversing TARDIS pocket vault doorway on North wall!
+            ConnectionBlueprint {
+                from_room: "sandstone_nave".into(),
+                from_side: CardinalSide::North,
+                from_offset: 1,
+                to_room: "tardis_reliquary".into(),
+                to_side: CardinalSide::South,
+                to_offset: 2,
+                length: 1,
+                kind: EdgeKind::Arch,
+                flip: true,
+                dz: 0.0,
+                one_way: false,
+            },
+        ],
+        exits: vec![ExitBlueprint {
+            room: "tardis_reliquary".into(),
+            side: CardinalSide::North,
+            offset: 2,
+            exit_sign: false,
+        }],
+        signs: vec![],
+        showcases: vec![ShowcaseBlueprint {
+            name: "arcane_altar_view".into(),
+            pose: RoomPoseBlueprint {
+                room: "ember_vault".into(),
+                x: 0.6,
+                y: 2.5,
+                yaw_deg: 0.0,
+            },
+        }],
+        actors: vec![
+            BlueprintActorDef {
+                id: "nave_crystals".into(),
+                archetype: "static_prop".into(),
+                room: "sandstone_nave".into(),
+                x: 2.3,
+                y: 0.7,
+                z_offset: 0.0,
+                yaw_deg: 40.0,
+                scale: 1.0,
+                mesh_asset: Some("crystal_cluster".into()),
+                audio_asset: Some("ambient_dungeon_rumble".into()),
+                tag: None,
+                physics: ActorPhysicsDef::default(),
+            },
+            BlueprintActorDef {
+                id: "nave_torch".into(),
+                archetype: "animated_prop".into(),
+                room: "sandstone_nave".into(),
+                x: 0.35,
+                y: 3.9,
+                z_offset: 0.75,
+                yaw_deg: 0.0,
+                scale: 1.0,
+                mesh_asset: Some("wall_torch".into()),
+                audio_asset: None,
+                tag: None,
+                physics: ActorPhysicsDef::default(),
+            },
+            BlueprintActorDef {
+                id: "vault_altar".into(),
+                archetype: "static_prop".into(),
+                room: "ember_vault".into(),
+                x: 2.5,
+                y: 2.5,
+                z_offset: 0.0,
+                yaw_deg: 0.0,
+                scale: 1.0,
+                mesh_asset: Some("ancient_altar".into()),
+                audio_asset: None,
+                tag: Some("altar".into()),
+                physics: ActorPhysicsDef::default(),
+            },
+            BlueprintActorDef {
+                id: "excalibur_stone".into(),
+                archetype: "static_prop".into(),
+                room: "ember_vault".into(),
+                x: 3.9,
+                y: 2.5,
+                z_offset: 0.0,
+                yaw_deg: 180.0,
+                scale: 1.0,
+                mesh_asset: Some("sword_in_stone".into()),
+                audio_asset: Some("powerup_collect".into()),
+                tag: Some("relic".into()),
+                physics: ActorPhysicsDef::default(),
+            },
+            BlueprintActorDef {
+                id: "chest_south".into(),
+                archetype: "static_prop".into(),
+                room: "ember_vault".into(),
+                x: 2.5,
+                y: 0.65,
+                z_offset: 0.0,
+                yaw_deg: 90.0,
+                scale: 1.0,
+                mesh_asset: Some("treasure_chest".into()),
+                audio_asset: None,
+                tag: Some("loot".into()),
+                physics: ActorPhysicsDef::default(),
+            },
+            BlueprintActorDef {
+                id: "chest_north".into(),
+                archetype: "static_prop".into(),
+                room: "ember_vault".into(),
+                x: 2.5,
+                y: 4.35,
+                z_offset: 0.0,
+                yaw_deg: -90.0,
+                scale: 1.0,
+                mesh_asset: Some("treasure_chest".into()),
+                audio_asset: None,
+                tag: Some("loot".into()),
+                physics: ActorPhysicsDef::default(),
+            },
+            BlueprintActorDef {
+                id: "reliquary_obelisk".into(),
+                archetype: "animated_prop".into(),
+                room: "tardis_reliquary".into(),
+                x: 2.5,
+                y: 1.5,
+                z_offset: 0.0,
+                yaw_deg: 0.0,
+                scale: 1.0,
+                mesh_asset: Some("obelisk_core".into()),
+                audio_asset: Some("mirror_chirality_flip".into()),
+                tag: Some("objective_beacon".into()),
+                physics: ActorPhysicsDef::default(),
+            },
+        ],
+        lights: vec![
+            BlueprintLightDef {
+                id: "nave_torch_fire".into(),
+                room: "sandstone_nave".into(),
+                x: 0.45,
+                y: 3.9,
+                z: 1.05,
+                color: [1.0, 0.50, 0.14],
+                intensity: 3.4,
+                radius: 5.0,
+                flicker: 0.30,
+                spot_dir: [0.0; 3],
+                spot_cos: 0.0,
+            },
+            BlueprintLightDef {
+                id: "nave_crystal_violet".into(),
+                room: "sandstone_nave".into(),
+                x: 2.3,
+                y: 0.7,
+                z: 0.48,
+                color: [0.68, 0.26, 1.0],
+                intensity: 2.8,
+                radius: 4.2,
+                flicker: 0.08,
+                spot_dir: [0.0; 3],
+                spot_cos: 0.0,
+            },
+            BlueprintLightDef {
+                id: "altar_amber_glow".into(),
+                room: "ember_vault".into(),
+                x: 2.5,
+                y: 2.5,
+                z: 0.90,
+                color: [1.0, 0.68, 0.22],
+                intensity: 3.6,
+                radius: 5.5,
+                flicker: 0.16,
+                spot_dir: [0.0; 3],
+                spot_cos: 0.0,
+            },
+            BlueprintLightDef {
+                id: "reliquary_gold_pulse".into(),
+                room: "tardis_reliquary".into(),
+                x: 2.5,
+                y: 1.5,
+                z: 0.78,
+                color: [1.0, 0.80, 0.25],
+                intensity: 3.2,
+                radius: 5.0,
+                flicker: 0.10,
+                spot_dir: [0.0; 3],
+                spot_cos: 0.0,
+            },
+        ],
+        triggers: vec![],
+        doors: vec![],
+        rules: vec![EventRuleDef {
+            id: "claim_excalibur".into(),
+            once: true,
+            when: RuleCondition::OnActorInteracted {
+                actor_id: "excalibur_stone".into(),
+            },
+            require_item: None,
+            actions: vec![
+                RuleAction::GiveItem {
+                    item: "arcane_blade".into(),
+                },
+                RuleAction::ShowDialogue {
+                    speaker: "ANCIENT SANCTUM".into(),
+                    text: "The blade resonates with the impossible North Archway. Enter the TARDIS Reliquary.".into(),
+                },
+                RuleAction::PlaySfx {
+                    slug: "powerup_collect".into(),
+                },
+            ],
+        }],
+    }
+}
+
+/// 5. Classical Marble Museum & Golden-Hour Sculpture Garden (`GeometryMode::Euclidean`).
+pub fn starter_marble_museum_blueprint() -> LevelBlueprint {
+    LevelBlueprint {
+        name: "Pantheon Classical Marble Museum".into(),
+        geometry_mode: GeometryMode::Euclidean,
+        seed: 512,
+        unit_meters: 2.0,
+        post_profile: PostProfile::CleanModern,
+        sky: SkySettings {
+            enabled: true,
+            zenith_color: [0.16, 0.26, 0.54],
+            horizon_color: [0.94, 0.60, 0.36],
+            sun_dir: [0.74, 0.44, 0.508],
+            sun_color: [1.0, 0.80, 0.56],
+            sun_intensity: 2.9,
+        },
+        fog_color: [0.09, 0.07, 0.06],
+        fog_density: 0.018,
+        light_color: [1.0, 0.95, 0.86],
+        spawn: RoomPoseBlueprint {
+            room: "grand_rotunda".into(),
+            x: 0.7,
+            y: 2.5,
+            yaw_deg: 0.0,
+        },
+        rooms: vec![
+            RoomBlueprint {
+                id: "grand_rotunda".into(),
+                width: 5,
+                depth: 5,
+                floor_z: 0.0,
+                ceil_z: 1.85,
+                floor_mat: "checker_tile".into(),
+                wall_mat: "marble_white".into(),
+                ceil_mat: "dark_walnut".into(),
+                open_sky: false,
+                light_every: 2,
+                zone: 0,
+                pillars: vec![[1, 1], [4, 1], [1, 4], [4, 4]],
+                props: vec![],
+                decals: vec![],
+            },
+            RoomBlueprint {
+                id: "sculpture_garden".into(),
+                width: 5,
+                depth: 5,
+                floor_z: 0.0,
+                ceil_z: 2.10,
+                floor_mat: "grass_turf".into(),
+                wall_mat: "terracotta".into(),
+                ceil_mat: "sky".into(),
+                open_sky: true,
+                light_every: 0,
+                zone: 1,
+                pillars: vec![],
+                props: vec![],
+                decals: vec![RoomDecalDef {
+                    x: 2,
+                    y: 1,
+                    kind: "puddle".into(),
+                    seed: 4,
+                }],
+            },
+            RoomBlueprint {
+                id: "noir_gallery".into(),
+                width: 3,
+                depth: 5,
+                floor_z: 0.0,
+                ceil_z: 1.65,
+                floor_mat: "parquet_wood".into(),
+                wall_mat: "marble_black".into(),
+                ceil_mat: "ceil_tile".into(),
+                open_sky: false,
+                light_every: 2,
+                zone: 2,
+                pillars: vec![],
+                props: vec![RoomPropDef {
+                    x: 1,
+                    y: 4,
+                    kind: "bench".into(),
+                    rotation_quarter_turns: 0,
+                }],
+                decals: vec![],
+            },
+        ],
+        connections: vec![
+            ConnectionBlueprint {
+                from_room: "grand_rotunda".into(),
+                from_side: CardinalSide::East,
+                from_offset: 2,
+                to_room: "sculpture_garden".into(),
+                to_side: CardinalSide::West,
+                to_offset: 2,
+                length: 1,
+                kind: EdgeKind::Arch,
+                flip: false,
+                dz: 0.0,
+                one_way: false,
+            },
+            ConnectionBlueprint {
+                from_room: "sculpture_garden".into(),
+                from_side: CardinalSide::East,
+                from_offset: 2,
+                to_room: "noir_gallery".into(),
+                to_side: CardinalSide::West,
+                to_offset: 2,
+                length: 1,
+                kind: EdgeKind::Wide,
+                flip: false,
+                dz: 0.0,
+                one_way: false,
+            },
+        ],
+        exits: vec![ExitBlueprint {
+            room: "noir_gallery".into(),
+            side: CardinalSide::East,
+            offset: 2,
+            exit_sign: true,
+        }],
+        signs: vec![WallSignBlueprint {
+            room: "grand_rotunda".into(),
+            side: CardinalSide::North,
+            offset: 2,
+            decor: "room_plaque".into(),
+            seed: 2,
+        }],
+        showcases: vec![
+            ShowcaseBlueprint {
+                name: "rotunda_hall".into(),
+                pose: RoomPoseBlueprint {
+                    room: "grand_rotunda".into(),
+                    x: 0.7,
+                    y: 2.5,
+                    yaw_deg: 0.0,
+                },
+            },
+            ShowcaseBlueprint {
+                name: "garden_fountain_view".into(),
+                pose: RoomPoseBlueprint {
+                    room: "sculpture_garden".into(),
+                    x: 0.7,
+                    y: 2.5,
+                    yaw_deg: 0.0,
+                },
+            },
+        ],
+        actors: vec![
+            BlueprintActorDef {
+                id: "rotunda_pedestal_south".into(),
+                archetype: "static_prop".into(),
+                room: "grand_rotunda".into(),
+                x: 2.5,
+                y: 1.4,
+                z_offset: 0.0,
+                yaw_deg: 0.0,
+                scale: 1.0,
+                mesh_asset: Some("spiral_pedestal".into()),
+                audio_asset: None,
+                tag: None,
+                physics: ActorPhysicsDef::default(),
+            },
+            BlueprintActorDef {
+                id: "rotunda_pedestal_north".into(),
+                archetype: "static_prop".into(),
+                room: "grand_rotunda".into(),
+                x: 2.5,
+                y: 3.6,
+                z_offset: 0.0,
+                yaw_deg: 0.0,
+                scale: 1.0,
+                mesh_asset: Some("spiral_pedestal".into()),
+                audio_asset: None,
+                tag: None,
+                physics: ActorPhysicsDef::default(),
+            },
+            BlueprintActorDef {
+                id: "rotunda_statue".into(),
+                archetype: "static_prop".into(),
+                room: "grand_rotunda".into(),
+                x: 3.6,
+                y: 2.5,
+                z_offset: 0.0,
+                yaw_deg: 180.0,
+                scale: 1.05,
+                mesh_asset: Some("mannequin_pawn".into()),
+                audio_asset: None,
+                tag: Some("sculpture".into()),
+                physics: ActorPhysicsDef::default(),
+            },
+            BlueprintActorDef {
+                id: "garden_fountain".into(),
+                archetype: "static_prop".into(),
+                room: "sculpture_garden".into(),
+                x: 2.5,
+                y: 2.5,
+                z_offset: 0.0,
+                yaw_deg: 0.0,
+                scale: 1.0,
+                mesh_asset: Some("fountain_basin".into()),
+                audio_asset: Some("footstep_water_splash".into()),
+                tag: None,
+                physics: ActorPhysicsDef::default(),
+            },
+            BlueprintActorDef {
+                id: "garden_pine_sw".into(),
+                archetype: "static_prop".into(),
+                room: "sculpture_garden".into(),
+                x: 0.9,
+                y: 0.9,
+                z_offset: 0.0,
+                yaw_deg: 15.0,
+                scale: 1.0,
+                mesh_asset: Some("pine_tree".into()),
+                audio_asset: None,
+                tag: None,
+                physics: ActorPhysicsDef::default(),
+            },
+            BlueprintActorDef {
+                id: "garden_pine_ne".into(),
+                archetype: "static_prop".into(),
+                room: "sculpture_garden".into(),
+                x: 4.1,
+                y: 4.1,
+                z_offset: 0.0,
+                yaw_deg: -35.0,
+                scale: 1.0,
+                mesh_asset: Some("pine_tree".into()),
+                audio_asset: None,
+                tag: None,
+                physics: ActorPhysicsDef::default(),
+            },
+            BlueprintActorDef {
+                id: "garden_boulder".into(),
+                archetype: "static_prop".into(),
+                room: "sculpture_garden".into(),
+                x: 4.0,
+                y: 1.0,
+                z_offset: 0.0,
+                yaw_deg: 50.0,
+                scale: 1.0,
+                mesh_asset: Some("boulder_rock".into()),
+                audio_asset: None,
+                tag: None,
+                physics: ActorPhysicsDef::default(),
+            },
+            BlueprintActorDef {
+                id: "noir_obelisk".into(),
+                archetype: "animated_prop".into(),
+                room: "noir_gallery".into(),
+                x: 1.5,
+                y: 1.2,
+                z_offset: 0.0,
+                yaw_deg: 0.0,
+                scale: 1.0,
+                mesh_asset: Some("obelisk_core".into()),
+                audio_asset: None,
+                tag: Some("exhibit".into()),
+                physics: ActorPhysicsDef::default(),
+            },
+        ],
+        lights: vec![BlueprintLightDef {
+            id: "noir_gallery_accent".into(),
+            room: "noir_gallery".into(),
+            x: 1.5,
+            y: 1.2,
+            z: 0.85,
+            color: [1.0, 0.82, 0.34],
+            intensity: 3.0,
+            radius: 4.5,
+            flicker: 0.04,
+            spot_dir: [0.0; 3],
+            spot_cos: 0.0,
+        }],
+        triggers: vec![],
+        doors: vec![],
+        rules: vec![],
+    }
+}
+
+/// 6. Industrial Brick Warehouse & Asphalt Freight Yard (`GeometryMode::Euclidean`).
+pub fn starter_industrial_warehouse_blueprint() -> LevelBlueprint {
+    LevelBlueprint {
+        name: "Foundry Industrial Warehouse & Freight Yard".into(),
+        geometry_mode: GeometryMode::Euclidean,
+        seed: 909,
+        unit_meters: 2.0,
+        post_profile: PostProfile::CinematicFilmic,
+        sky: SkySettings {
+            enabled: true,
+            zenith_color: [0.28, 0.34, 0.42],
+            horizon_color: [0.60, 0.64, 0.68],
+            sun_dir: [0.35, 0.45, 0.8215838],
+            sun_color: [0.95, 0.94, 0.90],
+            sun_intensity: 2.0,
+        },
+        fog_color: [0.07, 0.08, 0.09],
+        fog_density: 0.030,
+        light_color: [1.0, 0.95, 0.86],
+        spawn: RoomPoseBlueprint {
+            room: "loading_bay".into(),
+            x: 0.6,
+            y: 2.5,
+            yaw_deg: 0.0,
+        },
+        rooms: vec![
+            RoomBlueprint {
+                id: "loading_bay".into(),
+                width: 5,
+                depth: 5,
+                floor_z: 0.0,
+                ceil_z: 1.75,
+                floor_mat: "concrete".into(),
+                wall_mat: "brick".into(),
+                ceil_mat: "rusted_iron".into(),
+                open_sky: false,
+                light_every: 2,
+                zone: 0,
+                pillars: vec![[2, 1], [2, 4]],
+                props: vec![
+                    RoomPropDef {
+                        x: 1,
+                        y: 0,
+                        kind: "workbench".into(),
+                        rotation_quarter_turns: 0,
+                    },
+                    RoomPropDef {
+                        x: 3,
+                        y: 0,
+                        kind: "shelf".into(),
+                        rotation_quarter_turns: 0,
+                    },
+                ],
+                decals: vec![
+                    RoomDecalDef {
+                        x: 2,
+                        y: 2,
+                        kind: "oil_slick".into(),
+                        seed: 1,
+                    },
+                    RoomDecalDef {
+                        x: 3,
+                        y: 2,
+                        kind: "hazard_box".into(),
+                        seed: 2,
+                    },
+                ],
+            },
+            RoomBlueprint {
+                id: "asphalt_freight_yard".into(),
+                width: 5,
+                depth: 5,
+                floor_z: 0.0,
+                ceil_z: 2.05,
+                floor_mat: "asphalt".into(),
+                wall_mat: "concrete".into(),
+                ceil_mat: "sky".into(),
+                open_sky: true,
+                light_every: 0,
+                zone: 1,
+                pillars: vec![],
+                props: vec![],
+                decals: vec![
+                    RoomDecalDef {
+                        x: 1,
+                        y: 2,
+                        kind: "crosswalk_stripe".into(),
+                        seed: 0,
+                    },
+                    RoomDecalDef {
+                        x: 2,
+                        y: 2,
+                        kind: "crosswalk_stripe".into(),
+                        seed: 0,
+                    },
+                    RoomDecalDef {
+                        x: 3,
+                        y: 3,
+                        kind: "manhole_cover".into(),
+                        seed: 1,
+                    },
+                    RoomDecalDef {
+                        x: 2,
+                        y: 1,
+                        kind: "puddle".into(),
+                        seed: 3,
+                    },
+                ],
+            },
+        ],
+        connections: vec![ConnectionBlueprint {
+            from_room: "loading_bay".into(),
+            from_side: CardinalSide::East,
+            from_offset: 2,
+            to_room: "asphalt_freight_yard".into(),
+            to_side: CardinalSide::West,
+            to_offset: 2,
+            length: 1,
+            kind: EdgeKind::Wide,
+            flip: false,
+            dz: 0.0,
+            one_way: false,
+        }],
+        exits: vec![ExitBlueprint {
+            room: "asphalt_freight_yard".into(),
+            side: CardinalSide::East,
+            offset: 2,
+            exit_sign: true,
+        }],
+        signs: vec![
+            WallSignBlueprint {
+                room: "loading_bay".into(),
+                side: CardinalSide::North,
+                offset: 1,
+                decor: "hazard_placard".into(),
+                seed: 0,
+            },
+            WallSignBlueprint {
+                room: "loading_bay".into(),
+                side: CardinalSide::West,
+                offset: 2,
+                decor: "pipe_conduit".into(),
+                seed: 1,
+            },
+        ],
+        showcases: vec![
+            ShowcaseBlueprint {
+                name: "warehouse_floor".into(),
+                pose: RoomPoseBlueprint {
+                    room: "loading_bay".into(),
+                    x: 0.7,
+                    y: 2.5,
+                    yaw_deg: 0.0,
+                },
+            },
+            ShowcaseBlueprint {
+                name: "freight_yard".into(),
+                pose: RoomPoseBlueprint {
+                    room: "asphalt_freight_yard".into(),
+                    x: 0.6,
+                    y: 2.5,
+                    yaw_deg: 0.0,
+                },
+            },
+        ],
+        actors: vec![
+            BlueprintActorDef {
+                id: "bay_forklift".into(),
+                archetype: "static_prop".into(),
+                room: "loading_bay".into(),
+                x: 2.6,
+                y: 3.7,
+                z_offset: 0.0,
+                yaw_deg: -25.0,
+                scale: 1.0,
+                mesh_asset: Some("forklift_cart".into()),
+                audio_asset: None,
+                tag: None,
+                physics: ActorPhysicsDef::default(),
+            },
+            BlueprintActorDef {
+                id: "bay_crate".into(),
+                archetype: "static_prop".into(),
+                room: "loading_bay".into(),
+                x: 3.9,
+                y: 1.3,
+                z_offset: 0.0,
+                yaw_deg: 10.0,
+                scale: 1.0,
+                mesh_asset: Some("cargo_crate".into()),
+                audio_asset: None,
+                tag: None,
+                physics: ActorPhysicsDef::default(),
+            },
+            BlueprintActorDef {
+                id: "bay_red_barrel".into(),
+                archetype: "static_prop".into(),
+                room: "loading_bay".into(),
+                x: 1.4,
+                y: 3.9,
+                z_offset: 0.0,
+                yaw_deg: 0.0,
+                scale: 1.0,
+                mesh_asset: Some("explosive_barrel".into()),
+                audio_asset: Some("explosion_thud".into()),
+                tag: Some("hazard".into()),
+                physics: ActorPhysicsDef {
+                    mass: 14.0,
+                    restitution: 0.28,
+                    health: 25.0,
+                    destructible: true,
+                    explosive_radius: 3.2,
+                    explosive_force: 18.0,
+                },
+            },
+            BlueprintActorDef {
+                id: "bay_standpipe".into(),
+                archetype: "static_prop".into(),
+                room: "loading_bay".into(),
+                x: 4.3,
+                y: 4.3,
+                z_offset: 0.0,
+                yaw_deg: 180.0,
+                scale: 1.0,
+                mesh_asset: Some("pipe_valve_assembly".into()),
+                audio_asset: None,
+                tag: None,
+                physics: ActorPhysicsDef::default(),
+            },
+            BlueprintActorDef {
+                id: "yard_pallet".into(),
+                archetype: "static_prop".into(),
+                room: "asphalt_freight_yard".into(),
+                x: 1.6,
+                y: 1.0,
+                z_offset: 0.0,
+                yaw_deg: 0.0,
+                scale: 1.0,
+                mesh_asset: Some("wooden_pallet".into()),
+                audio_asset: None,
+                tag: None,
+                physics: ActorPhysicsDef::default(),
+            },
+            BlueprintActorDef {
+                id: "yard_drum".into(),
+                archetype: "static_prop".into(),
+                room: "asphalt_freight_yard".into(),
+                x: 3.6,
+                y: 1.1,
+                z_offset: 0.0,
+                yaw_deg: 0.0,
+                scale: 1.0,
+                mesh_asset: Some("oil_drum".into()),
+                audio_asset: None,
+                tag: None,
+                physics: ActorPhysicsDef::default(),
+            },
+            BlueprintActorDef {
+                id: "yard_cone_a".into(),
+                archetype: "static_prop".into(),
+                room: "asphalt_freight_yard".into(),
+                x: 1.4,
+                y: 3.3,
+                z_offset: 0.0,
+                yaw_deg: 0.0,
+                scale: 1.0,
+                mesh_asset: Some("traffic_cone".into()),
+                audio_asset: None,
+                tag: None,
+                physics: ActorPhysicsDef::default(),
+            },
+            BlueprintActorDef {
+                id: "yard_cone_b".into(),
+                archetype: "static_prop".into(),
+                room: "asphalt_freight_yard".into(),
+                x: 2.8,
+                y: 3.3,
+                z_offset: 0.0,
+                yaw_deg: 0.0,
+                scale: 1.0,
+                mesh_asset: Some("traffic_cone".into()),
+                audio_asset: None,
+                tag: None,
+                physics: ActorPhysicsDef::default(),
+            },
+            BlueprintActorDef {
+                id: "yard_lamp".into(),
+                archetype: "static_prop".into(),
+                room: "asphalt_freight_yard".into(),
+                x: 4.2,
+                y: 4.1,
+                z_offset: 0.0,
+                yaw_deg: -135.0,
+                scale: 1.0,
+                mesh_asset: Some("street_lamp".into()),
+                audio_asset: None,
+                tag: None,
+                physics: ActorPhysicsDef::default(),
+            },
+        ],
+        lights: vec![
+            BlueprintLightDef {
+                id: "warehouse_sodium_glow".into(),
+                room: "loading_bay".into(),
+                x: 2.5,
+                y: 2.5,
+                z: 1.45,
+                color: [1.0, 0.72, 0.32],
+                intensity: 2.8,
+                radius: 5.5,
+                flicker: 0.05,
+                spot_dir: [0.0; 3],
+                spot_cos: 0.0,
+            },
+            BlueprintLightDef {
+                id: "hazard_beacon_red".into(),
+                room: "loading_bay".into(),
+                x: 1.4,
+                y: 3.9,
+                z: 0.90,
+                color: [1.0, 0.20, 0.10],
+                intensity: 2.4,
+                radius: 3.6,
+                flicker: 0.35,
+                spot_dir: [0.0; 3],
+                spot_cos: 0.0,
+            },
+        ],
+        triggers: vec![],
+        doors: vec![],
+        rules: vec![EventRuleDef {
+            id: "barrel_detonated_rule".into(),
+            once: true,
+            when: RuleCondition::OnActorDestroyed {
+                actor_id: "bay_red_barrel".into(),
+            },
+            require_item: None,
+            actions: vec![RuleAction::ShowMessage {
+                text: "VOLATILE BARREL DETONATED — SHOCKWAVE PROPAGATED!".into(),
+                duration: 3.5,
+            }],
+        }],
+    }
+}
+
+// ============================================================================
+// 20 Procedural DSP 16-bit PCM `.wav` Spatial Audio & Ambience Synthesizers
+// ============================================================================
+
+struct AudioClipSpec {
+    slug: &'static str,
+    category: &'static str,
+    description: &'static str,
+    duration_secs: f32,
+    sample_fn: fn(f32) -> f32,
+}
+
+fn builtin_audio_specs() -> [AudioClipSpec; 20] {
+    [
+        // Ambience (4)
+        AudioClipSpec {
+            slug: "ambient_fluorescent_hum",
+            category: "ambience",
+            description: "60Hz/120Hz/240Hz spatial office luminaire ballast hum loop",
+            duration_secs: 1.50,
+            sample_fn: synth_hum_sample,
+        },
+        AudioClipSpec {
+            slug: "ambient_wind_courtyard",
+            category: "ambience",
+            description: "Open-sky breezy courtyard wind swell loop",
+            duration_secs: 1.80,
+            sample_fn: synth_wind_sample,
+        },
+        AudioClipSpec {
+            slug: "ambient_reactor_drone",
+            category: "ambience",
+            description: "Deep sci-fi magnetic containment fusion core harmonic drone",
+            duration_secs: 1.60,
+            sample_fn: synth_reactor_drone_sample,
+        },
+        AudioClipSpec {
+            slug: "ambient_dungeon_rumble",
+            category: "ambience",
+            description: "Subterranean stone cavern low-frequency resonance loop",
+            duration_secs: 1.80,
+            sample_fn: synth_dungeon_rumble_sample,
+        },
+        // Footsteps (6)
+        AudioClipSpec {
+            slug: "footstep_concrete",
+            category: "footsteps",
+            description: "Crisp architectural concrete & ceramic tile footstep",
+            duration_secs: 0.24,
+            sample_fn: synth_step_concrete,
+        },
+        AudioClipSpec {
+            slug: "footstep_carpet",
+            category: "footsteps",
+            description: "Damped soft loop-pile Backrooms carpet footstep",
+            duration_secs: 0.22,
+            sample_fn: synth_step_carpet,
+        },
+        AudioClipSpec {
+            slug: "footstep_metal",
+            category: "footsteps",
+            description: "Resonant industrial diamond-plate & catwalk metallic boot clank",
+            duration_secs: 0.28,
+            sample_fn: synth_step_metal,
+        },
+        AudioClipSpec {
+            slug: "footstep_wood",
+            category: "footsteps",
+            description: "Hollow hardwood parquet & oak plank footstep",
+            duration_secs: 0.25,
+            sample_fn: synth_step_wood,
+        },
+        AudioClipSpec {
+            slug: "footstep_gravel",
+            category: "footsteps",
+            description: "Crunchy exterior gravel & dirt courtyard step",
+            duration_secs: 0.26,
+            sample_fn: synth_step_gravel,
+        },
+        AudioClipSpec {
+            slug: "footstep_water_splash",
+            category: "footsteps",
+            description: "Shallow puddle & courtyard fountain water splash",
+            duration_secs: 0.34,
+            sample_fn: synth_step_water,
+        },
+        // Interactions & Pickups (4)
+        AudioClipSpec {
+            slug: "terminal_chime",
+            category: "interaction",
+            description: "Dual-tone sci-fi holographic console confirmation chime",
+            duration_secs: 0.65,
+            sample_fn: synth_chime_sample,
+        },
+        AudioClipSpec {
+            slug: "door_hydraulic_open",
+            category: "interaction",
+            description: "Pneumatic bulkhead security door unlatch & hiss",
+            duration_secs: 0.80,
+            sample_fn: synth_door_hydraulic,
+        },
+        AudioClipSpec {
+            slug: "keycard_pickup",
+            category: "interaction",
+            description: "Crisp electronic clearance badge chirp",
+            duration_secs: 0.38,
+            sample_fn: synth_keycard_pickup,
+        },
+        AudioClipSpec {
+            slug: "powerup_collect",
+            category: "interaction",
+            description: "Ascending arpeggiated harmonic relic & battery pickup chime",
+            duration_secs: 0.72,
+            sample_fn: synth_powerup_collect,
+        },
+        // Non-Euclidean Portals (2)
+        AudioClipSpec {
+            slug: "portal_transition",
+            category: "portal",
+            description: "Subtle Riemannian chart crossing spatial warp shimmer",
+            duration_secs: 0.85,
+            sample_fn: synth_portal_sample,
+        },
+        AudioClipSpec {
+            slug: "mirror_chirality_flip",
+            category: "portal",
+            description: "Phase-inverted Möbius mirror portal chirality reversal sweep",
+            duration_secs: 0.95,
+            sample_fn: synth_mirror_flip,
+        },
+        // Combat, AI & Horror FX (4)
+        AudioClipSpec {
+            slug: "laser_turret_pulse",
+            category: "combat",
+            description: "High-energy sentry turret plasma bolt discharge",
+            duration_secs: 0.36,
+            sample_fn: synth_laser_pulse,
+        },
+        AudioClipSpec {
+            slug: "explosion_thud",
+            category: "combat",
+            description: "Punchy sub-bass barrel detonation & debris tail",
+            duration_secs: 1.10,
+            sample_fn: synth_explosion_thud,
+        },
+        AudioClipSpec {
+            slug: "sentinel_alert_horn",
+            category: "ai",
+            description: "Dissonant metallic stalker sentinel detection horn",
+            duration_secs: 0.95,
+            sample_fn: synth_sentinel_horn,
+        },
+        AudioClipSpec {
+            slug: "vhs_tape_glitch",
+            category: "horror",
+            description: "Analog camcorder tracking tear & CRT static burst",
+            duration_secs: 0.50,
+            sample_fn: synth_vhs_glitch,
+        },
+    ]
+}
+
+fn hash_noise(t: f32, seed: u32) -> f32 {
+    let idx = (t * 22_050.0) as u32;
+    let mut x = idx.wrapping_mul(0x9E37_79B9) ^ seed.wrapping_mul(0x85EB_CA6B);
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7FEB_352D);
+    x ^= x >> 15;
+    ((x & 0xFFFF) as f32 / 32767.5) - 1.0
+}
+
+fn synth_hum_sample(t: f32) -> f32 {
+    let f60 = (t * 60.0 * TAU).sin() * 0.25;
+    let f120 = (t * 120.0 * TAU).sin() * 0.45;
+    let f240 = (t * 240.0 * TAU).sin() * 0.15;
+    (f60 + f120 + f240) * 0.42
+}
+
+fn synth_wind_sample(t: f32) -> f32 {
+    let swell = 0.55 + 0.45 * (t * 1.1 * TAU).sin();
+    let n0 = hash_noise(t * 0.18, 11);
+    let n1 = hash_noise(t * 0.09, 29);
+    let whistle = (t * (310.0 + 35.0 * (t * 1.7).sin()) * TAU).sin() * 0.08;
+    ((n0 * 0.45 + n1 * 0.55) * 0.28 + whistle) * swell
+}
+
+fn synth_reactor_drone_sample(t: f32) -> f32 {
+    let pulse = 0.72 + 0.28 * (t * 2.5 * TAU).sin();
+    let sub = (t * 48.0 * TAU).sin() * 0.50;
+    let fifth = (t * 72.0 * TAU).sin() * 0.30;
+    let shimmer = (t * 192.0 * TAU + (t * 5.0).sin() * 1.5).sin() * 0.16;
+    (sub + fifth + shimmer) * pulse * 0.48
+}
+
+fn synth_dungeon_rumble_sample(t: f32) -> f32 {
+    let sub = (t * 36.0 * TAU).sin() * 0.45 + (t * 54.0 * TAU).sin() * 0.25;
+    let grit = hash_noise(t * 0.06, 77) * 0.22;
+    (sub + grit) * (0.65 + 0.35 * (t * 0.8 * TAU).cos()) * 0.45
+}
+
+fn synth_step_concrete(t: f32) -> f32 {
+    let env = (-t * 28.0).exp();
+    let thud = (t * 145.0 * TAU).sin();
+    let click = hash_noise(t, 101) * (-t * 65.0).exp();
+    (thud * 0.62 + click * 0.38) * env * 0.65
+}
+
+fn synth_step_carpet(t: f32) -> f32 {
+    let env = (-t * 24.0).exp();
+    let thud = (t * 88.0 * TAU).sin() * 0.78;
+    let brush = hash_noise(t * 0.35, 103) * (-t * 35.0).exp() * 0.22;
+    (thud + brush) * env * 0.52
+}
+
+fn synth_step_metal(t: f32) -> f32 {
+    let env = (-t * 19.0).exp();
+    let ring1 = (t * 240.0 * TAU).sin() * 0.45;
+    let ring2 = (t * 615.0 * TAU).sin() * 0.30;
+    let ring3 = (t * 1180.0 * TAU).sin() * (-t * 38.0).exp() * 0.25;
+    (ring1 + ring2 + ring3) * env * 0.65
+}
+
+fn synth_step_wood(t: f32) -> f32 {
+    let env = (-t * 25.0).exp();
+    let knock = (t * 128.0 * TAU).sin() * 0.65 + (t * 275.0 * TAU).sin() * 0.35;
+    knock * env * 0.62
+}
+
+fn synth_step_gravel(t: f32) -> f32 {
+    let env = (t / 0.03).min(1.0) * (-t * 16.0).exp();
+    let gate = ((t * 190.0).sin() * (t * 430.0).cos()).abs();
+    hash_noise(t * 0.75, 131) * gate * env * 0.75
+}
+
+fn synth_step_water(t: f32) -> f32 {
+    let env = (t / 0.02).min(1.0) * (-t * 11.0).exp();
+    let drop = (t * (420.0 + 260.0 * (t * 28.0).sin()) * TAU).sin() * 0.35;
+    let splash = hash_noise(t * 0.6, 151) * 0.65;
+    (drop + splash) * env * 0.60
+}
+
+fn synth_chime_sample(t: f32) -> f32 {
+    let env = (-t * 5.5).exp();
+    let a = (t * 880.0 * TAU).sin();
+    let b = ((t - 0.08).max(0.0) * 1318.5 * TAU).sin();
+    (a * 0.5 + b * 0.5) * env * 0.52
+}
+
+fn synth_door_hydraulic(t: f32) -> f32 {
+    let clunk = (t * 95.0 * TAU).sin() * (-t * 24.0).exp() * 0.6;
+    let hiss_env = ((t - 0.06).max(0.0) / 0.08).min(1.0) * (-(t - 0.06).max(0.0) * 4.2).exp();
+    let hiss = hash_noise(t * 0.8, 181) * hiss_env * 0.42;
+    (clunk + hiss) * 0.70
+}
+
+fn synth_keycard_pickup(t: f32) -> f32 {
+    let freq = if t < 0.11 { 1046.5 } else { 1568.0 };
+    let env = (-t * 6.5).exp();
+    (t * freq * TAU).sin() * env * 0.48
+}
+
+fn synth_powerup_collect(t: f32) -> f32 {
+    let freq = if t < 0.12 {
+        523.25
+    } else if t < 0.24 {
+        659.25
+    } else if t < 0.36 {
+        783.99
+    } else {
+        1046.50
+    };
+    let env = (-t * 3.4).exp();
+    ((t * freq * TAU).sin() * 0.7 + (t * freq * 2.0 * TAU).sin() * 0.3) * env * 0.48
+}
+
+fn synth_portal_sample(t: f32) -> f32 {
+    let env = (t / 0.15).min(1.0) * (-t * 2.8).exp();
+    let freq = 220.0 + 180.0 * (t * 7.0).sin();
+    (t * freq * TAU).sin() * env * 0.45
+}
+
+fn synth_mirror_flip(t: f32) -> f32 {
+    let env = (t / 0.12).min(1.0) * (-t * 2.4).exp();
+    let up = (t * (180.0 + 420.0 * t) * TAU).sin();
+    let down = (t * (680.0 - 420.0 * t) * TAU).cos();
+    (up * 0.5 + down * 0.5) * env * 0.46
+}
+
+fn synth_laser_pulse(t: f32) -> f32 {
+    let env = (-t * 11.5).exp();
+    let sweep_phase = (980.0 * t - 1150.0 * t * t).max(40.0);
+    let core = (sweep_phase * TAU).sin();
+    let grit = hash_noise(t, 211) * (-t * 30.0).exp() * 0.25;
+    (core * 0.75 + grit) * env * 0.65
+}
+
+fn synth_explosion_thud(t: f32) -> f32 {
+    let boom = ((42.0 * t + 12.0 * (-t * 8.0).exp()) * TAU).sin() * (-t * 4.2).exp() * 0.70;
+    let crack = hash_noise(t * 0.55, 241) * (-t * 3.4).exp() * 0.45;
+    (boom + crack).clamp(-1.0, 1.0) * 0.80
+}
+
+fn synth_sentinel_horn(t: f32) -> f32 {
+    let env = (t / 0.09).min(1.0) * (-t * 2.1).exp();
+    let f1 = (t * (138.0 - 22.0 * t) * TAU).sin();
+    let f2 = (t * (146.5 - 24.0 * t) * TAU).sin();
+    let brass = (t * 276.0 * TAU).sin() * 0.3;
+    ((f1 + f2) * 0.45 + brass) * env * 0.60
+}
+
+fn synth_vhs_glitch(t: f32) -> f32 {
+    let tear = if (t * 19.0).sin() > 0.15 { 1.0 } else { 0.25 };
+    let buzz = (t * 60.0 * TAU).sin() * 0.35;
+    let stat = hash_noise(t, 307) * 0.65;
+    (buzz + stat) * tear * (-t * 3.2).exp() * 0.58
+}
+
+fn encode_mono_wav_22khz(duration_secs: f32, sample_fn: fn(f32) -> f32) -> Vec<u8> {
+    let sample_rate = 22_050u32;
+    let num_samples = ((duration_secs * sample_rate as f32) as usize).max(1);
+    let data_bytes = (num_samples * 2) as u32;
+    let mut out = Vec::with_capacity(44 + data_bytes as usize);
+
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&1u16.to_le_bytes()); // Mono
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+
+    for i in 0..num_samples {
+        let t = i as f32 / sample_rate as f32;
+        let v = (sample_fn(t).clamp(-1.0, 1.0) * 32767.0) as i16;
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+fn load_png_rgba_256(path: &Path) -> Option<Vec<u8>> {
+    if !path.is_file() {
+        return None;
+    }
+    let img = image::open(path).ok()?.to_rgba8();
+    let resized = if img.width() == 256 && img.height() == 256 {
+        img
+    } else {
+        image::imageops::resize(&img, 256, 256, image::imageops::FilterType::Triangle)
+    };
+    Some(resized.into_raw())
+}
+
+fn flat_normal_256() -> Vec<u8> {
+    let mut out = vec![0u8; 256 * 256 * 4];
+    for px in out.chunks_exact_mut(4) {
+        px[0] = 128;
+        px[1] = 128;
+        px[2] = 255;
+        px[3] = 255;
+    }
+    out
+}
+
+fn default_orm_256(roughness: f32, metallic: f32) -> Vec<u8> {
+    let r = (roughness.clamp(0.02, 1.0) * 255.0).round() as u8;
+    let m = (metallic.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let mut out = vec![0u8; 256 * 256 * 4];
+    for px in out.chunks_exact_mut(4) {
+        px[0] = 255;
+        px[1] = r;
+        px[2] = m;
+        px[3] = 255;
+    }
+    out
+}

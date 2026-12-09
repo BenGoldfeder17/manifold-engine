@@ -1,0 +1,39 @@
+id = "clear_daylight"
+display_name = "Clear Noon Daylight"
+description = "Crisp high-altitude blue sky with bright warm noon directional sun"
+post_profile = "clean_modern"
+fog_color = [
+    0.06,
+    0.08,
+    0.11,
+]
+fog_density = 0.018
+light_color = [
+    1.0,
+    0.98,
+    0.94,
+]
+
+[sky]
+enabled = true
+zenith_color = [
+    0.1,
+    0.26,
+    0.62,
+]
+horizon_color = [
+    0.58,
+    0.74,
+    0.92,
+]
+sun_dir = [
+    0.4472136,
+    0.35777086,
+    0.8198916,
+]
+sun_color = [
+    1.0,
+    0.97,
+    0.9,
+]
+sun_intensity = 2.7

@@ -1,0 +1,25 @@
+id = 13
+slug = "mirror"
+category = "architectural"
+display_name = "First-Surface Silvered Mirror"
+base_color = [
+    0.94,
+    0.96,
+    0.98,
+]
+secondary_color = [
+    0.25,
+    0.26,
+    0.29,
+]
+roughness = 0.01
+metallic = 1.0
+normal_strength = 0.3
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/mirror_albedo.png"
+normal_map = "textures/mirror_normal.png"
+orm_map = "textures/mirror_orm.png"

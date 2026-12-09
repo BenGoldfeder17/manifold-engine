@@ -1,0 +1,39 @@
+id = "liminal_fluorescent"
+display_name = "Liminal Mono-Yellow Fluorescent"
+description = "Enclosed windowless Backrooms hum with VHS camcorder color grading"
+post_profile = "retro_camcorder"
+fog_color = [
+    0.05,
+    0.045,
+    0.028,
+]
+fog_density = 0.065
+light_color = [
+    1.0,
+    0.94,
+    0.78,
+]
+
+[sky]
+enabled = false
+zenith_color = [
+    0.1,
+    0.24,
+    0.58,
+]
+horizon_color = [
+    0.55,
+    0.7,
+    0.88,
+]
+sun_dir = [
+    0.4472136,
+    0.35777086,
+    0.8198916,
+]
+sun_color = [
+    1.0,
+    0.96,
+    0.88,
+]
+sun_intensity = 2.6

@@ -1,0 +1,10 @@
+[package]
+name = "manifold-physics"
+description = "Portal-aware 3D physics engine for Manifold Engine: vertical character jump/gravity dynamics, dynamic rigid bodies, swept portal-crossing projectiles, raycast hitboxes, radial explosions, and trigger volumes."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+manifold-core = { workspace = true }
+serde = { workspace = true }

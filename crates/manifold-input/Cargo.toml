@@ -1,0 +1,11 @@
+[package]
+name = "manifold-input"
+description = "Remappable keyboard, mouse, and cross-platform gamepad (Xbox/DualSense/Steam Deck via gilrs) action input system for Manifold Engine."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gilrs = { workspace = true }
+serde = { workspace = true }
+toml = { workspace = true }

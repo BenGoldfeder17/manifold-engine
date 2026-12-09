@@ -1,0 +1,97 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/manifold-core",
+    "crates/manifold-procgen",
+    "crates/manifold-light",
+    "crates/manifold-assets",
+    "crates/manifold-physics",
+    "crates/manifold-ui",
+    "crates/manifold-input",
+    "crates/manifold-upscale",
+    "crates/manifold-render",
+    "crates/manifold-audio",
+    "crates/manifold-gameplay",
+    "crates/manifold-app",
+    "crates/manifold-cli",
+    "templates/euclidean-starter",
+    "templates/non-euclidean-backrooms",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+# Internal engine crates
+manifold-core = { path = "crates/manifold-core" }
+manifold-procgen = { path = "crates/manifold-procgen" }
+manifold-light = { path = "crates/manifold-light" }
+manifold-assets = { path = "crates/manifold-assets" }
+manifold-physics = { path = "crates/manifold-physics" }
+manifold-ui = { path = "crates/manifold-ui" }
+manifold-input = { path = "crates/manifold-input" }
+manifold-upscale = { path = "crates/manifold-upscale" }
+manifold-render = { path = "crates/manifold-render" }
+manifold-audio = { path = "crates/manifold-audio" }
+manifold-gameplay = { path = "crates/manifold-gameplay" }
+manifold-app = { path = "crates/manifold-app" }
+
+# Multi-vendor GPU RHI: DX12 + Vulkan (Windows/Linux) + Metal (Apple Silicon macOS) + GLES fallback
+wgpu = { version = "30.0.2", default-features = false, features = [
+    "std",
+    "parking_lot",
+    "wgsl",
+    "dx12",
+    "vulkan",
+    "metal",
+    "gles",
+] }
+naga = { version = "30.0.2", features = ["wgsl-in"] }
+winit = "0.30"
+pollster = "0.4"
+bytemuck = { version = "1.25", features = ["derive"] }
+
+# Serialization & declarative blueprints (TOML / RON / JSON)
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "1.2"
+ron = "0.8"
+
+# Asset pipeline: glTF 2.0 / GLB, PNG/JPEG textures, Vorbis OGG & WAV audio
+gltf = { version = "1.4", default-features = false, features = [
+    "import",
+    "names",
+    "utils",
+    "KHR_materials_unlit",
+] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+png = "0.17"
+lewton = "0.10"
+cpal = { version = "0.18.2", default-features = false }
+gilrs = "0.11"
+
+# Optional native SDK build & OS interop (DLSS NGX on Windows D3D12)
+cc = "1.13"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+] }
+
+# Keep simulation, BVH construction, and procedural generation fast in dev builds too.
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.release]
+codegen-units = 16
+incremental = true

@@ -1,0 +1,25 @@
+[package]
+name = "manifold-render"
+description = "Multi-vendor GPU ray tracer (Euclidean & Non-Euclidean portals + stackless 3D glTF BVH), spatial denoiser, post-processing stack, and CPU map/parity tools."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+dlss = ["manifold-upscale/dlss"]
+
+[dependencies]
+manifold-core = { workspace = true }
+manifold-assets = { workspace = true }
+manifold-upscale = { workspace = true }
+bytemuck = { workspace = true }
+png = { workspace = true }
+pollster = { workspace = true }
+serde = { workspace = true }
+wgpu = { workspace = true }
+
+[dev-dependencies]
+naga = { workspace = true }
+manifold-light = { workspace = true }
+manifold-procgen = { workspace = true }

@@ -1,0 +1,18 @@
+[package]
+name = "non-euclidean-backrooms"
+description = "Starter Non-Euclidean Backrooms game template on Manifold Engine: 5-fold cone pillars, Mobius mirror loops, pocket chambers, hyperbolic halls, and portal-aware Stalker AI."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+dlss = ["manifold-app/dlss"]
+
+[dependencies]
+manifold-core = { workspace = true }
+manifold-procgen = { workspace = true }
+manifold-assets = { workspace = true }
+manifold-audio = { workspace = true }
+manifold-gameplay = { workspace = true }
+manifold-app = { workspace = true }

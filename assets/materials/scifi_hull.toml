@@ -1,0 +1,25 @@
+id = 28
+slug = "scifi_hull"
+category = "scifi"
+display_name = "Starship Modular Bulkhead Hull Plating"
+base_color = [
+    0.7,
+    0.73,
+    0.78,
+]
+secondary_color = [
+    0.24,
+    0.27,
+    0.32,
+]
+roughness = 0.3
+metallic = 0.65
+normal_strength = 1.8
+emissive = [
+    0.1,
+    0.6,
+    0.95,
+]
+albedo_map = "textures/scifi_hull_albedo.png"
+normal_map = "textures/scifi_hull_normal.png"
+orm_map = "textures/scifi_hull_orm.png"

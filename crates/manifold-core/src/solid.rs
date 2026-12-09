@@ -1,0 +1,315 @@
+//! Axis-aligned solid collision and ray-intersection primitives inside a cell chart.
+
+use crate::consts::{EXIT_PANEL_T, PILLAR_R, WALL_T, prop};
+use crate::topo::{EDGE_A, V2, edge_point};
+use crate::world::{Cell, EdgeKind};
+
+pub const Z_FAR: f32 = 1.0e3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tag {
+    Slab { edge: u8, part: SlabPart },
+    Pillar { corner: u8 },
+    ExitPanel { edge: u8 },
+    Prop { part: u8 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SlabPart {
+    Whole = 0,
+    JambA = 1,
+    JambB = 2,
+    Sill = 3,
+    Lintel = 4,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SolidBox {
+    pub lo: [f32; 3],
+    pub hi: [f32; 3],
+    pub tag: Tag,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Boxes {
+    pub n: usize,
+    pub b: [SolidBox; Boxes::CAP],
+}
+
+impl Boxes {
+    pub const CAP: usize = 28;
+
+    pub fn as_slice(&self) -> &[SolidBox] {
+        &self.b[..self.n]
+    }
+
+    fn push(&mut self, b: SolidBox) {
+        if self.n < Self::CAP {
+            self.b[self.n] = b;
+            self.n += 1;
+        }
+    }
+}
+
+fn edge_box(e: u8, d0: f32, d1: f32, f0: f32, f1: f32, z0: f32, z1: f32, tag: Tag) -> SolidBox {
+    let p = edge_point(e, d0, f0);
+    let q = edge_point(e, d1, f1);
+    SolidBox {
+        lo: [p[0].min(q[0]), p[1].min(q[1]), z0],
+        hi: [p[0].max(q[0]), p[1].max(q[1]), z1],
+        tag,
+    }
+}
+
+/// Built-in architectural prop box decomposition: `(half_w, half_d, z0, z1, ox, oy)` before rotation.
+pub fn prop_shape(kind: u8) -> &'static [[f32; 6]] {
+    match kind {
+        prop::CABINET => &[[0.14, 0.11, 0.0, 0.68, 0.0, 0.0]],
+        prop::CRATES => &[
+            [0.19, 0.19, 0.0, 0.36, 0.0, 0.0],
+            [0.13, 0.13, 0.36, 0.60, 0.03, -0.02],
+        ],
+        prop::DESK => &[
+            [0.36, 0.18, 0.35, 0.39, 0.0, 0.0],
+            [0.02, 0.17, 0.0, 0.35, -0.33, 0.0],
+            [0.02, 0.17, 0.0, 0.35, 0.33, 0.0],
+        ],
+        prop::COLUMN => &[[0.12, 0.12, 0.0, Z_FAR, 0.0, 0.0]],
+        prop::SHELF => &[[0.34, 0.10, 0.0, 0.95, 0.0, 0.0]],
+        prop::TERMINAL => &[
+            [0.16, 0.14, 0.0, 0.48, 0.0, 0.0],
+            [0.14, 0.06, 0.48, 0.72, 0.0, -0.04],
+        ],
+        prop::PEDESTAL => &[
+            [0.18, 0.18, 0.0, 0.10, 0.0, 0.0],
+            [0.12, 0.12, 0.10, 0.46, 0.0, 0.0],
+        ],
+        prop::BARREL_CLUSTER => &[
+            [0.11, 0.11, 0.0, 0.44, -0.10, -0.06],
+            [0.11, 0.11, 0.0, 0.44, 0.12, -0.04],
+            [0.11, 0.11, 0.0, 0.44, 0.01, 0.13],
+        ],
+        prop::BENCH => &[
+            [0.34, 0.11, 0.20, 0.24, 0.0, 0.0],
+            [0.03, 0.10, 0.0, 0.20, -0.28, 0.0],
+            [0.03, 0.10, 0.0, 0.20, 0.28, 0.0],
+        ],
+        prop::WORKBENCH => &[
+            [0.38, 0.18, 0.38, 0.43, 0.0, 0.0],
+            [0.35, 0.15, 0.0, 0.38, 0.0, 0.0],
+        ],
+        prop::SERVER_RACK => &[[0.18, 0.22, 0.0, 1.05, 0.0, 0.0]],
+        prop::ALTAR_BLOCK => &[
+            [0.30, 0.18, 0.0, 0.12, 0.0, 0.0],
+            [0.24, 0.14, 0.12, 0.48, 0.0, 0.0],
+        ],
+        prop::PLANTER_BOX => &[
+            [0.24, 0.24, 0.0, 0.26, 0.0, 0.0],
+            [0.16, 0.16, 0.26, 0.56, 0.0, 0.0],
+        ],
+        prop::BARRICADE => &[[0.40, 0.08, 0.0, 0.46, 0.0, 0.0]],
+        prop::LOCKER_BANK => &[[0.36, 0.13, 0.0, 0.98, 0.0, 0.0]],
+        _ => &[],
+    }
+}
+
+pub fn prop_blocks(kind: u8) -> bool {
+    kind != prop::NONE
+}
+
+fn edge_floor_z(cell: &Cell, e: u8) -> f32 {
+    let m = edge_point(e, 0.0, 0.5);
+    cell.floor.at(m[0], m[1])
+}
+
+/// Enumerate all solid AABBs inside `cell` (wall slabs, jambs, sills, lintels, exit doors, pillars, props).
+pub fn cell_boxes(cell: &Cell) -> Boxes {
+    let dummy = SolidBox {
+        lo: [0.0; 3],
+        hi: [0.0; 3],
+        tag: Tag::Prop { part: 0 },
+    };
+    let mut out = Boxes {
+        n: 0,
+        b: [dummy; Boxes::CAP],
+    };
+    let fz = cell.floor.z;
+    for e in 0..4u8 {
+        let kind = cell.edges[e as usize].kind;
+        if !kind.has_slab() {
+            continue;
+        }
+        let efz = edge_floor_z(cell, e);
+        match kind.opening() {
+            None => out.push(edge_box(
+                e,
+                0.0,
+                WALL_T,
+                0.0,
+                1.0,
+                -Z_FAR,
+                Z_FAR,
+                Tag::Slab {
+                    edge: e,
+                    part: SlabPart::Whole,
+                },
+            )),
+            Some(o) => {
+                out.push(edge_box(
+                    e,
+                    0.0,
+                    WALL_T,
+                    0.0,
+                    o.f0,
+                    -Z_FAR,
+                    Z_FAR,
+                    Tag::Slab {
+                        edge: e,
+                        part: SlabPart::JambA,
+                    },
+                ));
+                out.push(edge_box(
+                    e,
+                    0.0,
+                    WALL_T,
+                    o.f1,
+                    1.0,
+                    -Z_FAR,
+                    Z_FAR,
+                    Tag::Slab {
+                        edge: e,
+                        part: SlabPart::JambB,
+                    },
+                ));
+                if o.z0 > 0.0 {
+                    out.push(edge_box(
+                        e,
+                        0.0,
+                        WALL_T,
+                        o.f0,
+                        o.f1,
+                        -Z_FAR,
+                        efz + o.z0,
+                        Tag::Slab {
+                            edge: e,
+                            part: SlabPart::Sill,
+                        },
+                    ));
+                }
+                out.push(edge_box(
+                    e,
+                    0.0,
+                    WALL_T,
+                    o.f0,
+                    o.f1,
+                    efz + o.z1,
+                    Z_FAR,
+                    Tag::Slab {
+                        edge: e,
+                        part: SlabPart::Lintel,
+                    },
+                ));
+                if kind == EdgeKind::Exit {
+                    out.push(edge_box(
+                        e,
+                        0.0,
+                        EXIT_PANEL_T,
+                        o.f0,
+                        o.f1,
+                        -Z_FAR,
+                        efz + o.z1,
+                        Tag::ExitPanel { edge: e },
+                    ));
+                }
+            }
+        }
+    }
+    for corner in 0..4u8 {
+        if cell.pillars & (1 << corner) != 0 {
+            let a = EDGE_A[corner as usize];
+            out.push(SolidBox {
+                lo: [(a[0] - PILLAR_R).max(0.0), (a[1] - PILLAR_R).max(0.0), -Z_FAR],
+                hi: [(a[0] + PILLAR_R).min(1.0), (a[1] + PILLAR_R).min(1.0), Z_FAR],
+                tag: Tag::Pillar { corner },
+            });
+        }
+    }
+    let turns = cell.prop_seed & 3;
+    for (i, s) in prop_shape(cell.prop).iter().enumerate() {
+        let (hw, hd, ox, oy) = match turns {
+            0 => (s[0], s[1], s[4], s[5]),
+            1 => (s[1], s[0], -s[5], s[4]),
+            2 => (s[0], s[1], -s[4], -s[5]),
+            _ => (s[1], s[0], s[5], -s[4]),
+        };
+        out.push(SolidBox {
+            lo: [0.5 + ox - hw, 0.5 + oy - hd, fz + s[2]],
+            hi: [0.5 + ox + hw, 0.5 + oy + hd, fz + s[3]],
+            tag: Tag::Prop { part: i as u8 },
+        });
+    }
+    out
+}
+
+pub fn solid_at(cell: &Cell, p: V2, zlo: f32, zhi: f32) -> Option<Tag> {
+    let boxes = cell_boxes(cell);
+    for b in boxes.as_slice() {
+        if p[0] >= b.lo[0]
+            && p[0] <= b.hi[0]
+            && p[1] >= b.lo[1]
+            && p[1] <= b.hi[1]
+            && zlo <= b.hi[2]
+            && zhi >= b.lo[2]
+        {
+            return Some(b.tag);
+        }
+    }
+    None
+}
+
+pub fn edge_blocks(cell: &Cell, e: u8, f: f32, zlo: f32, zhi: f32) -> bool {
+    let kind = cell.edges[e as usize].kind;
+    if !kind.has_slab() {
+        return false;
+    }
+    if kind == EdgeKind::Exit {
+        return true;
+    }
+    let efz = edge_floor_z(cell, e);
+    match kind.opening() {
+        None => true,
+        Some(o) => !(f > o.f0 && f < o.f1 && zlo >= efz + o.z0 && zhi <= efz + o.z1),
+    }
+}
+
+/// Slab intersection returning `(t_near, outward_normal)` when `t_near >= 0`.
+pub fn ray_box(o: [f32; 3], d: [f32; 3], b: &SolidBox) -> Option<(f32, [f32; 3])> {
+    let mut t_near = f32::NEG_INFINITY;
+    let mut t_far = f32::INFINITY;
+    let mut axis = 0usize;
+    for i in 0..3 {
+        if d[i].abs() < 1.0e-9 {
+            if o[i] < b.lo[i] || o[i] > b.hi[i] {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / d[i];
+            let (mut t1, mut t2) = ((b.lo[i] - o[i]) * inv, (b.hi[i] - o[i]) * inv);
+            if t1 > t2 {
+                std::mem::swap(&mut t1, &mut t2);
+            }
+            if t1 > t_near {
+                t_near = t1;
+                axis = i;
+            }
+            t_far = t_far.min(t2);
+        }
+    }
+    if t_near > t_far || t_near < 0.0 {
+        return None;
+    }
+    let mut n = [0.0; 3];
+    n[axis] = if d[axis] > 0.0 { -1.0 } else { 1.0 };
+    Some((t_near, n))
+}

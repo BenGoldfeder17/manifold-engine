@@ -1,0 +1,889 @@
+engine_version = "0.1.0"
+total_files = 218
+audio_center_manifest = "audio/audio_center.toml"
+level_playlist_manifest = "levels/level_playlist.toml"
+atlases = [
+    "textures/decor_atlas.png",
+    "textures/decal_atlas.png",
+    "textures/sprite_atlas.png",
+]
+
+[[meshes]]
+id = "survey_drone"
+category = "scifi"
+path = "meshes/survey_drone.glb"
+target_height = 0.78
+animated = true
+description = "Animated hovering quad-ring survey drone with cyan optical sensor"
+
+[[meshes]]
+id = "defense_turret"
+category = "scifi"
+path = "meshes/defense_turret.glb"
+target_height = 0.72
+animated = true
+description = "Animated dual-barrel automated sentry turret"
+
+[[meshes]]
+id = "energy_reactor"
+category = "scifi"
+path = "meshes/energy_reactor.glb"
+target_height = 1.24
+animated = true
+description = "Spinning plasma fusion core reactor column"
+
+[[meshes]]
+id = "cryo_pod"
+category = "scifi"
+path = "meshes/cryo_pod.glb"
+target_height = 1.18
+animated = false
+description = "Cylindrical medical stasis cryo-chamber with glowing bio-glass"
+
+[[meshes]]
+id = "holo_terminal"
+category = "scifi"
+path = "meshes/holo_terminal.glb"
+target_height = 0.92
+animated = true
+description = "Command console projecting a rotating holographic planet"
+
+[[meshes]]
+id = "power_battery"
+category = "scifi"
+path = "meshes/power_battery.glb"
+target_height = 0.38
+animated = false
+description = "Hexagonal fusion battery cell pickup with glowing charge bars"
+
+[[meshes]]
+id = "medkit_case"
+category = "scifi"
+path = "meshes/medkit_case.glb"
+target_height = 0.26
+animated = false
+description = "Emergency first-aid medical supply case with red cross emblem"
+
+[[meshes]]
+id = "keycard_badge"
+category = "scifi"
+path = "meshes/keycard_badge.glb"
+target_height = 0.34
+animated = true
+description = "Spinning security clearance keycard pickup"
+
+[[meshes]]
+id = "column_pillar"
+category = "architectural"
+path = "meshes/column_pillar.glb"
+target_height = 1.38
+animated = false
+description = "Fluted classical cylindrical Doric column with plinth and capital"
+
+[[meshes]]
+id = "stone_archway"
+category = "architectural"
+path = "meshes/stone_archway.glb"
+target_height = 1.28
+animated = false
+description = "Masonry portal archway frame with keystone lintel"
+
+[[meshes]]
+id = "spiral_pedestal"
+category = "architectural"
+path = "meshes/spiral_pedestal.glb"
+target_height = 0.58
+animated = false
+description = "Stepped octagonal marble display pedestal"
+
+[[meshes]]
+id = "security_door"
+category = "architectural"
+path = "meshes/security_door.glb"
+target_height = 1.12
+animated = false
+description = "Armored steel bulkhead blast door with view window"
+
+[[meshes]]
+id = "wall_sconce"
+category = "architectural"
+path = "meshes/wall_sconce.glb"
+target_height = 0.34
+animated = false
+description = "Architectural brass & frosted-glass wall light fixture"
+
+[[meshes]]
+id = "street_lamp"
+category = "architectural"
+path = "meshes/street_lamp.glb"
+target_height = 1.32
+animated = false
+description = "Cast-iron courtyard lamp post with warm glowing lantern"
+
+[[meshes]]
+id = "fountain_basin"
+category = "architectural"
+path = "meshes/fountain_basin.glb"
+target_height = 0.84
+animated = false
+description = "Octagonal stone courtyard water fountain with tiered basin"
+
+[[meshes]]
+id = "cargo_crate"
+category = "industrial"
+path = "meshes/cargo_crate.glb"
+target_height = 0.5
+animated = false
+description = "Industrial reinforced cargo crate with hazard trim"
+
+[[meshes]]
+id = "wooden_pallet"
+category = "industrial"
+path = "meshes/wooden_pallet.glb"
+target_height = 0.1
+animated = false
+description = "Standard slatted warehouse timber shipping pallet"
+
+[[meshes]]
+id = "oil_drum"
+category = "industrial"
+path = "meshes/oil_drum.glb"
+target_height = 0.52
+animated = false
+description = "Ribbed 55-gallon blue steel industrial drum"
+
+[[meshes]]
+id = "explosive_barrel"
+category = "industrial"
+path = "meshes/explosive_barrel.glb"
+target_height = 0.52
+animated = false
+description = "Red volatile fuel drum with yellow hazard stripe"
+
+[[meshes]]
+id = "traffic_cone"
+category = "industrial"
+path = "meshes/traffic_cone.glb"
+target_height = 0.38
+animated = false
+description = "High-visibility orange safety traffic cone with reflective collar"
+
+[[meshes]]
+id = "forklift_cart"
+category = "industrial"
+path = "meshes/forklift_cart.glb"
+target_height = 0.74
+animated = false
+description = "Wheeled yellow warehouse pallet jack & utility forklift cart"
+
+[[meshes]]
+id = "pipe_valve_assembly"
+category = "industrial"
+path = "meshes/pipe_valve_assembly.glb"
+target_height = 0.82
+animated = false
+description = "Flanged pressure pipe standpipe with red wheel valve"
+
+[[meshes]]
+id = "office_chair"
+category = "office"
+path = "meshes/office_chair.glb"
+target_height = 0.56
+animated = false
+description = "Ergonomic swivel office task chair on 5-caster star base"
+
+[[meshes]]
+id = "wood_desk"
+category = "office"
+path = "meshes/wood_desk.glb"
+target_height = 0.64
+animated = false
+description = "Executive walnut desk with side drawers and widescreen monitor"
+
+[[meshes]]
+id = "filing_cabinet"
+category = "office"
+path = "meshes/filing_cabinet.glb"
+target_height = 0.82
+animated = false
+description = "Four-drawer beige steel office filing cabinet"
+
+[[meshes]]
+id = "vhs_camcorder"
+category = "liminal"
+path = "meshes/vhs_camcorder.glb"
+target_height = 0.24
+animated = false
+description = "Found-footage VHS tape camcorder with glass telephoto lens and red REC LED"
+
+[[meshes]]
+id = "crt_television"
+category = "liminal"
+path = "meshes/crt_television.glb"
+target_height = 0.44
+animated = false
+description = "Vintage 4:3 CRT television emitting eerie static phosphor glow"
+
+[[meshes]]
+id = "wet_floor_sign"
+category = "liminal"
+path = "meshes/wet_floor_sign.glb"
+target_height = 0.42
+animated = false
+description = "Yellow folding A-frame janitor caution sign"
+
+[[meshes]]
+id = "obelisk_core"
+category = "fantasy"
+path = "meshes/obelisk_core.glb"
+target_height = 0.98
+animated = true
+description = "Rotating floating golden energy crystal obelisk"
+
+[[meshes]]
+id = "treasure_chest"
+category = "fantasy"
+path = "meshes/treasure_chest.glb"
+target_height = 0.44
+animated = false
+description = "Iron-banded oak treasure chest with gilded clasp"
+
+[[meshes]]
+id = "wall_torch"
+category = "fantasy"
+path = "meshes/wall_torch.glb"
+target_height = 0.5
+animated = true
+description = "Flickering medieval iron torch sconce"
+
+[[meshes]]
+id = "crystal_cluster"
+category = "fantasy"
+path = "meshes/crystal_cluster.glb"
+target_height = 0.66
+animated = false
+description = "Luminescent amethyst & cyan cavern crystal spires"
+
+[[meshes]]
+id = "ancient_altar"
+category = "fantasy"
+path = "meshes/ancient_altar.glb"
+target_height = 0.64
+animated = false
+description = "Carved sandstone sanctuary altar with golden chalice"
+
+[[meshes]]
+id = "sword_in_stone"
+category = "fantasy"
+path = "meshes/sword_in_stone.glb"
+target_height = 0.86
+animated = false
+description = "Gilded broadsword embedded in an ancient mossy boulder"
+
+[[meshes]]
+id = "pine_tree"
+category = "nature"
+path = "meshes/pine_tree.glb"
+target_height = 1.45
+animated = false
+description = "Layered evergreen courtyard pine tree"
+
+[[meshes]]
+id = "potted_plant"
+category = "nature"
+path = "meshes/potted_plant.glb"
+target_height = 0.62
+animated = false
+description = "Terracotta planter pot with lush botanical shrub"
+
+[[meshes]]
+id = "boulder_rock"
+category = "nature"
+path = "meshes/boulder_rock.glb"
+target_height = 0.48
+animated = false
+description = "Faceted granite courtyard boulder"
+
+[[meshes]]
+id = "sentinel_construct"
+category = "characters"
+path = "meshes/sentinel_construct.glb"
+target_height = 1.05
+animated = true
+description = "Animated stalking sentinel entity with crimson optic visor"
+
+[[meshes]]
+id = "security_bot"
+category = "characters"
+path = "meshes/security_bot.glb"
+target_height = 0.66
+animated = true
+description = "Animated patrolling astromech-style spherical security robot"
+
+[[meshes]]
+id = "mannequin_pawn"
+category = "characters"
+path = "meshes/mannequin_pawn.glb"
+target_height = 0.9
+animated = false
+description = "Unreal-style 1.80m (0.90 cell) articulated scale-reference humanoid mannequin"
+
+[[materials]]
+id = 0
+slug = "concrete"
+category = "architectural"
+path = "materials/concrete.toml"
+albedo_map = "textures/concrete_albedo.png"
+normal_map = "textures/concrete_normal.png"
+orm_map = "textures/concrete_orm.png"
+
+[[materials]]
+id = 1
+slug = "carpet"
+category = "interior"
+path = "materials/carpet.toml"
+albedo_map = "textures/carpet_albedo.png"
+normal_map = "textures/carpet_normal.png"
+orm_map = "textures/carpet_orm.png"
+
+[[materials]]
+id = 2
+slug = "wallpaper"
+category = "liminal"
+path = "materials/wallpaper.toml"
+albedo_map = "textures/wallpaper_albedo.png"
+normal_map = "textures/wallpaper_normal.png"
+orm_map = "textures/wallpaper_orm.png"
+
+[[materials]]
+id = 3
+slug = "ceil_tile"
+category = "interior"
+path = "materials/ceil_tile.toml"
+albedo_map = "textures/ceil_tile_albedo.png"
+normal_map = "textures/ceil_tile_normal.png"
+orm_map = "textures/ceil_tile_orm.png"
+
+[[materials]]
+id = 4
+slug = "white_tile"
+category = "architectural"
+path = "materials/white_tile.toml"
+albedo_map = "textures/white_tile_albedo.png"
+normal_map = "textures/white_tile_normal.png"
+orm_map = "textures/white_tile_orm.png"
+
+[[materials]]
+id = 5
+slug = "brushed_steel"
+category = "metals"
+path = "materials/brushed_steel.toml"
+albedo_map = "textures/brushed_steel_albedo.png"
+normal_map = "textures/brushed_steel_normal.png"
+orm_map = "textures/brushed_steel_orm.png"
+
+[[materials]]
+id = 6
+slug = "wood_planks"
+category = "wood"
+path = "materials/wood_planks.toml"
+albedo_map = "textures/wood_planks_albedo.png"
+normal_map = "textures/wood_planks_normal.png"
+orm_map = "textures/wood_planks_orm.png"
+
+[[materials]]
+id = 7
+slug = "brick"
+category = "masonry"
+path = "materials/brick.toml"
+albedo_map = "textures/brick_albedo.png"
+normal_map = "textures/brick_normal.png"
+orm_map = "textures/brick_orm.png"
+
+[[materials]]
+id = 8
+slug = "plaster"
+category = "architectural"
+path = "materials/plaster.toml"
+albedo_map = "textures/plaster_albedo.png"
+normal_map = "textures/plaster_normal.png"
+orm_map = "textures/plaster_orm.png"
+
+[[materials]]
+id = 9
+slug = "asphalt"
+category = "exterior"
+path = "materials/asphalt.toml"
+albedo_map = "textures/asphalt_albedo.png"
+normal_map = "textures/asphalt_normal.png"
+orm_map = "textures/asphalt_orm.png"
+
+[[materials]]
+id = 10
+slug = "cobblestone"
+category = "masonry"
+path = "materials/cobblestone.toml"
+albedo_map = "textures/cobblestone_albedo.png"
+normal_map = "textures/cobblestone_normal.png"
+orm_map = "textures/cobblestone_orm.png"
+
+[[materials]]
+id = 11
+slug = "rusted_iron"
+category = "metals"
+path = "materials/rusted_iron.toml"
+albedo_map = "textures/rusted_iron_albedo.png"
+normal_map = "textures/rusted_iron_normal.png"
+orm_map = "textures/rusted_iron_orm.png"
+
+[[materials]]
+id = 12
+slug = "glass_panel"
+category = "architectural"
+path = "materials/glass_panel.toml"
+albedo_map = "textures/glass_panel_albedo.png"
+normal_map = "textures/glass_panel_normal.png"
+orm_map = "textures/glass_panel_orm.png"
+
+[[materials]]
+id = 13
+slug = "mirror"
+category = "architectural"
+path = "materials/mirror.toml"
+albedo_map = "textures/mirror_albedo.png"
+normal_map = "textures/mirror_normal.png"
+orm_map = "textures/mirror_orm.png"
+
+[[materials]]
+id = 14
+slug = "neon_trim"
+category = "scifi"
+path = "materials/neon_trim.toml"
+albedo_map = "textures/neon_trim_albedo.png"
+normal_map = "textures/neon_trim_normal.png"
+orm_map = "textures/neon_trim_orm.png"
+
+[[materials]]
+id = 15
+slug = "hazard_stripe"
+category = "industrial"
+path = "materials/hazard_stripe.toml"
+albedo_map = "textures/hazard_stripe_albedo.png"
+normal_map = "textures/hazard_stripe_normal.png"
+orm_map = "textures/hazard_stripe_orm.png"
+
+[[materials]]
+id = 16
+slug = "marble_white"
+category = "luxury_stone"
+path = "materials/marble_white.toml"
+albedo_map = "textures/marble_white_albedo.png"
+normal_map = "textures/marble_white_normal.png"
+orm_map = "textures/marble_white_orm.png"
+
+[[materials]]
+id = 17
+slug = "marble_black"
+category = "luxury_stone"
+path = "materials/marble_black.toml"
+albedo_map = "textures/marble_black_albedo.png"
+normal_map = "textures/marble_black_normal.png"
+orm_map = "textures/marble_black_orm.png"
+
+[[materials]]
+id = 18
+slug = "granite"
+category = "luxury_stone"
+path = "materials/granite.toml"
+albedo_map = "textures/granite_albedo.png"
+normal_map = "textures/granite_normal.png"
+orm_map = "textures/granite_orm.png"
+
+[[materials]]
+id = 19
+slug = "sandstone"
+category = "masonry"
+path = "materials/sandstone.toml"
+albedo_map = "textures/sandstone_albedo.png"
+normal_map = "textures/sandstone_normal.png"
+orm_map = "textures/sandstone_orm.png"
+
+[[materials]]
+id = 20
+slug = "terracotta"
+category = "masonry"
+path = "materials/terracotta.toml"
+albedo_map = "textures/terracotta_albedo.png"
+normal_map = "textures/terracotta_normal.png"
+orm_map = "textures/terracotta_orm.png"
+
+[[materials]]
+id = 21
+slug = "checker_tile"
+category = "luxury_stone"
+path = "materials/checker_tile.toml"
+albedo_map = "textures/checker_tile_albedo.png"
+normal_map = "textures/checker_tile_normal.png"
+orm_map = "textures/checker_tile_orm.png"
+
+[[materials]]
+id = 22
+slug = "parquet_wood"
+category = "wood"
+path = "materials/parquet_wood.toml"
+albedo_map = "textures/parquet_wood_albedo.png"
+normal_map = "textures/parquet_wood_normal.png"
+orm_map = "textures/parquet_wood_orm.png"
+
+[[materials]]
+id = 23
+slug = "dark_walnut"
+category = "wood"
+path = "materials/dark_walnut.toml"
+albedo_map = "textures/dark_walnut_albedo.png"
+normal_map = "textures/dark_walnut_normal.png"
+orm_map = "textures/dark_walnut_orm.png"
+
+[[materials]]
+id = 24
+slug = "diamond_plate"
+category = "metals"
+path = "materials/diamond_plate.toml"
+albedo_map = "textures/diamond_plate_albedo.png"
+normal_map = "textures/diamond_plate_normal.png"
+orm_map = "textures/diamond_plate_orm.png"
+
+[[materials]]
+id = 25
+slug = "copper_patina"
+category = "metals"
+path = "materials/copper_patina.toml"
+albedo_map = "textures/copper_patina_albedo.png"
+normal_map = "textures/copper_patina_normal.png"
+orm_map = "textures/copper_patina_orm.png"
+
+[[materials]]
+id = 26
+slug = "gold_leaf"
+category = "metals"
+path = "materials/gold_leaf.toml"
+albedo_map = "textures/gold_leaf_albedo.png"
+normal_map = "textures/gold_leaf_normal.png"
+orm_map = "textures/gold_leaf_orm.png"
+
+[[materials]]
+id = 27
+slug = "carbon_fiber"
+category = "scifi"
+path = "materials/carbon_fiber.toml"
+albedo_map = "textures/carbon_fiber_albedo.png"
+normal_map = "textures/carbon_fiber_normal.png"
+orm_map = "textures/carbon_fiber_orm.png"
+
+[[materials]]
+id = 28
+slug = "scifi_hull"
+category = "scifi"
+path = "materials/scifi_hull.toml"
+albedo_map = "textures/scifi_hull_albedo.png"
+normal_map = "textures/scifi_hull_normal.png"
+orm_map = "textures/scifi_hull_orm.png"
+
+[[materials]]
+id = 29
+slug = "grass_turf"
+category = "nature"
+path = "materials/grass_turf.toml"
+albedo_map = "textures/grass_turf_albedo.png"
+normal_map = "textures/grass_turf_normal.png"
+orm_map = "textures/grass_turf_orm.png"
+
+[[materials]]
+id = 30
+slug = "dirt_gravel"
+category = "nature"
+path = "materials/dirt_gravel.toml"
+albedo_map = "textures/dirt_gravel_albedo.png"
+normal_map = "textures/dirt_gravel_normal.png"
+orm_map = "textures/dirt_gravel_orm.png"
+
+[[materials]]
+id = 31
+slug = "lava_ember"
+category = "nature"
+path = "materials/lava_ember.toml"
+albedo_map = "textures/lava_ember_albedo.png"
+normal_map = "textures/lava_ember_normal.png"
+orm_map = "textures/lava_ember_orm.png"
+
+[[audio]]
+id = "ambient_fluorescent_hum"
+category = "ambience"
+path = "audio/ambient_fluorescent_hum.wav"
+duration_secs = 1.5
+description = "60Hz/120Hz/240Hz spatial office luminaire ballast hum loop"
+
+[[audio]]
+id = "ambient_wind_courtyard"
+category = "ambience"
+path = "audio/ambient_wind_courtyard.wav"
+duration_secs = 1.8
+description = "Open-sky breezy courtyard wind swell loop"
+
+[[audio]]
+id = "ambient_reactor_drone"
+category = "ambience"
+path = "audio/ambient_reactor_drone.wav"
+duration_secs = 1.6
+description = "Deep sci-fi magnetic containment fusion core harmonic drone"
+
+[[audio]]
+id = "ambient_dungeon_rumble"
+category = "ambience"
+path = "audio/ambient_dungeon_rumble.wav"
+duration_secs = 1.8
+description = "Subterranean stone cavern low-frequency resonance loop"
+
+[[audio]]
+id = "footstep_concrete"
+category = "footsteps"
+path = "audio/footstep_concrete.wav"
+duration_secs = 0.24
+description = "Crisp architectural concrete & ceramic tile footstep"
+
+[[audio]]
+id = "footstep_carpet"
+category = "footsteps"
+path = "audio/footstep_carpet.wav"
+duration_secs = 0.22
+description = "Damped soft loop-pile Backrooms carpet footstep"
+
+[[audio]]
+id = "footstep_metal"
+category = "footsteps"
+path = "audio/footstep_metal.wav"
+duration_secs = 0.28
+description = "Resonant industrial diamond-plate & catwalk metallic boot clank"
+
+[[audio]]
+id = "footstep_wood"
+category = "footsteps"
+path = "audio/footstep_wood.wav"
+duration_secs = 0.25
+description = "Hollow hardwood parquet & oak plank footstep"
+
+[[audio]]
+id = "footstep_gravel"
+category = "footsteps"
+path = "audio/footstep_gravel.wav"
+duration_secs = 0.26
+description = "Crunchy exterior gravel & dirt courtyard step"
+
+[[audio]]
+id = "footstep_water_splash"
+category = "footsteps"
+path = "audio/footstep_water_splash.wav"
+duration_secs = 0.34
+description = "Shallow puddle & courtyard fountain water splash"
+
+[[audio]]
+id = "terminal_chime"
+category = "interaction"
+path = "audio/terminal_chime.wav"
+duration_secs = 0.65
+description = "Dual-tone sci-fi holographic console confirmation chime"
+
+[[audio]]
+id = "door_hydraulic_open"
+category = "interaction"
+path = "audio/door_hydraulic_open.wav"
+duration_secs = 0.8
+description = "Pneumatic bulkhead security door unlatch & hiss"
+
+[[audio]]
+id = "keycard_pickup"
+category = "interaction"
+path = "audio/keycard_pickup.wav"
+duration_secs = 0.38
+description = "Crisp electronic clearance badge chirp"
+
+[[audio]]
+id = "powerup_collect"
+category = "interaction"
+path = "audio/powerup_collect.wav"
+duration_secs = 0.72
+description = "Ascending arpeggiated harmonic relic & battery pickup chime"
+
+[[audio]]
+id = "portal_transition"
+category = "portal"
+path = "audio/portal_transition.wav"
+duration_secs = 0.85
+description = "Subtle Riemannian chart crossing spatial warp shimmer"
+
+[[audio]]
+id = "mirror_chirality_flip"
+category = "portal"
+path = "audio/mirror_chirality_flip.wav"
+duration_secs = 0.95
+description = "Phase-inverted Möbius mirror portal chirality reversal sweep"
+
+[[audio]]
+id = "laser_turret_pulse"
+category = "combat"
+path = "audio/laser_turret_pulse.wav"
+duration_secs = 0.36
+description = "High-energy sentry turret plasma bolt discharge"
+
+[[audio]]
+id = "explosion_thud"
+category = "combat"
+path = "audio/explosion_thud.wav"
+duration_secs = 1.1
+description = "Punchy sub-bass barrel detonation & debris tail"
+
+[[audio]]
+id = "sentinel_alert_horn"
+category = "ai"
+path = "audio/sentinel_alert_horn.wav"
+duration_secs = 0.95
+description = "Dissonant metallic stalker sentinel detection horn"
+
+[[audio]]
+id = "vhs_tape_glitch"
+category = "horror"
+path = "audio/vhs_tape_glitch.wav"
+duration_secs = 0.5
+description = "Analog camcorder tracking tear & CRT static burst"
+
+[[music]]
+id = "track_aether_ambient_synth"
+category = "music"
+path = "music/track_aether_ambient_synth.wav"
+duration_secs = 6.0
+description = "Warm Euclidean research facility Cadd9/Fmaj7 synth pad & crystalline arpeggio"
+
+[[music]]
+id = "track_liminal_tape_drone"
+category = "music"
+path = "music/track_liminal_tape_drone.wav"
+duration_secs = 6.0
+description = "Warbling VHS tape detuned fifths & eerie Backrooms sub-harmonic drone"
+
+[[music]]
+id = "track_helios_cyber_pulse"
+category = "music"
+path = "music/track_helios_cyber_pulse.wav"
+duration_secs = 6.0
+description = "Driving 120 BPM D-minor sci-fi reactor bass pulse & gated synth sequence"
+
+[[music]]
+id = "track_arcane_cathedral_choir"
+category = "music"
+path = "music/track_arcane_cathedral_choir.wav"
+duration_secs = 6.0
+description = "Modal Phrygian sanctuary pipe-organ choir & resonant bell overtones"
+
+[[music]]
+id = "track_marble_classical_arp"
+category = "music"
+path = "music/track_marble_classical_arp.wav"
+duration_secs = 6.0
+description = "Serene classical G-major gallery harp & soft chamber harmonic progression"
+
+[[music]]
+id = "track_industrial_foundry_beat"
+category = "music"
+path = "music/track_industrial_foundry_beat.wav"
+duration_secs = 6.0
+description = "Heavy metallic foundry anvil rhythm & low industrial bass ostinato"
+
+[[music]]
+id = "track_chase_tension_percussion"
+category = "music"
+path = "music/track_chase_tension_percussion.wav"
+duration_secs = 4.8
+description = "Adaptive 150 BPM AI pursuit heartbeat percussion & dissonant tension ostinato"
+
+[[music]]
+id = "track_victory_horizon_theme"
+category = "music"
+path = "music/track_victory_horizon_theme.wav"
+duration_secs = 6.0
+description = "Uplifting major-key horizon fanfare & shimmering completion pad"
+
+[[environments]]
+id = "clear_daylight"
+path = "environments/clear_daylight.toml"
+description = "Crisp high-altitude blue sky with bright warm noon directional sun"
+
+[[environments]]
+id = "golden_hour_sunset"
+path = "environments/golden_hour_sunset.toml"
+description = "Low-angle warm amber sun casting long ray-traced architectural shadows"
+
+[[environments]]
+id = "overcast_courtyard"
+path = "environments/overcast_courtyard.toml"
+description = "Soft diffused cool slate sky ideal for industrial yards and rainy streets"
+
+[[environments]]
+id = "moonlit_night"
+path = "environments/moonlit_night.toml"
+description = "Deep indigo night sky with cool silver lunar directional light"
+
+[[environments]]
+id = "mars_red_dusk"
+path = "environments/mars_red_dusk.toml"
+description = "Butterscotch-rust alien atmosphere with bright low solar disk"
+
+[[environments]]
+id = "cyberpunk_neon_fog"
+path = "environments/cyberpunk_neon_fog.toml"
+description = "High-contrast magenta-cyan twilight haze for sci-fi facilities"
+
+[[environments]]
+id = "liminal_fluorescent"
+path = "environments/liminal_fluorescent.toml"
+description = "Enclosed windowless Backrooms hum with VHS camcorder color grading"
+
+[[environments]]
+id = "abyssal_dungeon"
+path = "environments/abyssal_dungeon.toml"
+description = "Subterranean amber torch & ember atmosphere with heavy distance falloff"
+
+[[levels]]
+id = "euclidean_facility"
+path = "levels/euclidean_facility.toml"
+geometry_mode = "euclidean"
+description = "Strict 3D Euclidean open-sky research courtyard & laboratory hall"
+
+[[levels]]
+id = "non_euclidean_backrooms"
+path = "levels/non_euclidean_backrooms.toml"
+geometry_mode = "non_euclidean"
+description = "Non-Euclidean liminal Backrooms with Möbius mirror loop & TARDIS pocket chamber"
+
+[[levels]]
+id = "scifi_reactor_station"
+path = "levels/scifi_reactor_station.toml"
+geometry_mode = "euclidean"
+description = "Euclidean sci-fi orbital fusion reactor chamber, sentry turrets, and stasis cryo-medbay"
+
+[[levels]]
+id = "medieval_arcane_sanctum"
+path = "levels/medieval_arcane_sanctum.toml"
+geometry_mode = "hybrid"
+description = "Hybrid non-Euclidean sandstone temple, glowing rune vault, and impossible TARDIS reliquary"
+
+[[levels]]
+id = "classical_marble_museum"
+path = "levels/classical_marble_museum.toml"
+geometry_mode = "euclidean"
+description = "Euclidean Carrara & Nero Marquina marble rotunda with golden-hour open-sky sculpture garden"
+
+[[levels]]
+id = "industrial_warehouse_yard"
+path = "levels/industrial_warehouse_yard.toml"
+geometry_mode = "euclidean"
+description = "Euclidean brick warehouse loading bay and open-sky asphalt freight yard"

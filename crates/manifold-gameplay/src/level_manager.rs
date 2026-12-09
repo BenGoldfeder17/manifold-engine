@@ -1,0 +1,770 @@
+//! Centralized Level Manager, Campaign Playlist, Checkpoints & Live Hot-Reloader (`LevelManager`).
+//!
+//! Provides an Unreal `UWorld` / `UGameplayStatics::OpenLevel`-style manager for multi-level games:
+//! - Registers declarative `.toml` / `.ron` / `.json` blueprint files, zero-IO built-in blueprints,
+//!   and infinite procedural [`LevelArchetype`] tiers in a single catalog & ordered playlist.
+//! - Automatically coordinates soundtrack & ambient bed crossfades with [`manifold_audio::AudioCenter`].
+//! - Tracks cross-level [`PersistentProgress`] (inventory tags, completed levels, elapsed time, respawns),
+//!   instant [`CheckpointSnapshot`] save/restore, save-file serialization, and live blueprint hot-reload.
+
+use crate::{GameEvent, GameSession, ManifoldGame};
+use manifold_assets::{AssetRegistry, starter_level_catalog};
+use manifold_audio::{AudioCenter, AudioEngine};
+use manifold_core::blueprint::LevelBlueprint;
+use manifold_core::validate::{Report, validate};
+use manifold_core::view::PostProfile;
+use manifold_core::world::{GeometryMode, Pose, World};
+use manifold_procgen::{ComposeConfig, LevelArchetype, compose_level};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Declarative entry inside `assets/levels/level_playlist.toml`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LevelPlaylistEntry {
+    pub id: String,
+    pub title: String,
+    pub path: String,
+    pub geometry_mode: GeometryMode,
+    pub music_track: Option<String>,
+    pub ambience_track: Option<String>,
+    pub next_level: Option<String>,
+    pub description: String,
+}
+
+/// Top-level `assets/levels/level_playlist.toml` manifest configuring a multi-level campaign or showcase.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LevelPlaylistManifest {
+    pub campaign_title: String,
+    pub start_level: String,
+    pub auto_advance_on_exit: bool,
+    pub levels: Vec<LevelPlaylistEntry>,
+}
+
+impl Default for LevelPlaylistManifest {
+    fn default() -> Self {
+        Self {
+            campaign_title: "Manifold Multi-Genre Showcase Campaign".into(),
+            start_level: "euclidean_facility".into(),
+            auto_advance_on_exit: true,
+            levels: builtin_level_playlist_entries(),
+        }
+    }
+}
+
+/// Default 6-level multi-genre playlist pairing each starter level with its Audio Center soundtrack & ambience!
+pub fn builtin_level_playlist_entries() -> Vec<LevelPlaylistEntry> {
+    vec![
+        LevelPlaylistEntry {
+            id: "euclidean_facility".into(),
+            title: "Aether Euclidean Research Facility".into(),
+            path: "levels/euclidean_facility.toml".into(),
+            geometry_mode: GeometryMode::Euclidean,
+            music_track: Some("track_aether_ambient_synth".into()),
+            ambience_track: Some("ambient_wind_courtyard".into()),
+            next_level: Some("scifi_reactor_station".into()),
+            description: "Strict 3D Euclidean open-sky research courtyard & laboratory hall".into(),
+        },
+        LevelPlaylistEntry {
+            id: "scifi_reactor_station".into(),
+            title: "Helios Sci-Fi Orbital Reactor Station".into(),
+            path: "levels/scifi_reactor_station.toml".into(),
+            geometry_mode: GeometryMode::Euclidean,
+            music_track: Some("track_helios_cyber_pulse".into()),
+            ambience_track: Some("ambient_reactor_drone".into()),
+            next_level: Some("medieval_arcane_sanctum".into()),
+            description: "Euclidean sci-fi orbital fusion reactor chamber, sentry turrets, and stasis cryo-medbay".into(),
+        },
+        LevelPlaylistEntry {
+            id: "medieval_arcane_sanctum".into(),
+            title: "Eldritch Non-Euclidean Arcane Sanctum".into(),
+            path: "levels/medieval_arcane_sanctum.toml".into(),
+            geometry_mode: GeometryMode::Hybrid,
+            music_track: Some("track_arcane_cathedral_choir".into()),
+            ambience_track: Some("ambient_dungeon_rumble".into()),
+            next_level: Some("classical_marble_museum".into()),
+            description: "Hybrid non-Euclidean sandstone temple, glowing rune vault, and impossible TARDIS reliquary".into(),
+        },
+        LevelPlaylistEntry {
+            id: "classical_marble_museum".into(),
+            title: "Pantheon Classical Marble Museum".into(),
+            path: "levels/classical_marble_museum.toml".into(),
+            geometry_mode: GeometryMode::Euclidean,
+            music_track: Some("track_marble_classical_arp".into()),
+            ambience_track: Some("ambient_wind_courtyard".into()),
+            next_level: Some("industrial_warehouse_yard".into()),
+            description: "Euclidean Carrara & Nero Marquina marble rotunda with golden-hour open-sky sculpture garden".into(),
+        },
+        LevelPlaylistEntry {
+            id: "industrial_warehouse_yard".into(),
+            title: "Foundry Industrial Warehouse & Freight Yard".into(),
+            path: "levels/industrial_warehouse_yard.toml".into(),
+            geometry_mode: GeometryMode::Euclidean,
+            music_track: Some("track_industrial_foundry_beat".into()),
+            ambience_track: Some("ambient_wind_courtyard".into()),
+            next_level: Some("non_euclidean_backrooms".into()),
+            description: "Euclidean brick warehouse loading bay and open-sky asphalt freight yard".into(),
+        },
+        LevelPlaylistEntry {
+            id: "non_euclidean_backrooms".into(),
+            title: "Liminal Non-Euclidean Threshold".into(),
+            path: "levels/non_euclidean_backrooms.toml".into(),
+            geometry_mode: GeometryMode::NonEuclidean,
+            music_track: Some("track_liminal_tape_drone".into()),
+            ambience_track: Some("ambient_fluorescent_hum".into()),
+            next_level: Some("euclidean_facility".into()),
+            description: "Non-Euclidean liminal Backrooms with Möbius mirror loop & TARDIS pocket chamber".into(),
+        },
+    ]
+}
+
+/// Backing source used by [`LevelManager`] to compile or hot-reload a level.
+#[derive(Clone, Debug)]
+pub enum LevelSource {
+    BlueprintFile(PathBuf),
+    InlineBlueprint(Box<LevelBlueprint>),
+    Procedural {
+        archetype: LevelArchetype,
+        depth_tier: u32,
+        seed: u64,
+        post_profile: PostProfile,
+    },
+}
+
+impl LevelSource {
+    pub fn compile(&self) -> Result<(World, PostProfile), String> {
+        match self {
+            Self::BlueprintFile(path) => {
+                let raw = fs::read_to_string(path)
+                    .map_err(|e| format!("failed reading level '{}': {e}", path.display()))?;
+                let ext = path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let bp = if ext == "ron" {
+                    LevelBlueprint::from_ron_str(&raw)?
+                } else if ext == "json" {
+                    LevelBlueprint::from_json_str(&raw)?
+                } else {
+                    LevelBlueprint::from_toml_str(&raw)?
+                };
+                let profile = bp.post_profile;
+                let world = bp.compile()?;
+                Ok((world, profile))
+            }
+            Self::InlineBlueprint(bp) => {
+                let profile = bp.post_profile;
+                let world = bp.compile()?;
+                Ok((world, profile))
+            }
+            Self::Procedural {
+                archetype,
+                depth_tier,
+                seed,
+                post_profile,
+            } => {
+                let world = compose_level(&ComposeConfig {
+                    archetype: *archetype,
+                    depth_tier: *depth_tier,
+                    seed: *seed,
+                });
+                Ok((world, *post_profile))
+            }
+        }
+    }
+}
+
+/// Complete registration record for a playable level inside [`LevelManager`].
+#[derive(Clone, Debug)]
+pub struct LevelDescriptor {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    pub geometry_mode: GeometryMode,
+    pub music_track: Option<String>,
+    pub ambience_track: Option<String>,
+    pub next_level: Option<String>,
+    pub source: LevelSource,
+}
+
+/// Persistent cross-level player progress, inventory tags, and campaign stats (TOML-serializable).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PersistentProgress {
+    pub current_level_id: String,
+    pub completed_levels: Vec<String>,
+    pub collected_items: BTreeSet<String>,
+    pub interacted_actors: BTreeSet<String>,
+    pub levels_cleared: u32,
+    pub respawns: u32,
+    pub campaign_elapsed_secs: f32,
+}
+
+/// Instant mid-level or level-entry checkpoint snapshot managed by [`LevelManager`].
+#[derive(Clone, Debug)]
+pub struct CheckpointSnapshot {
+    pub level_id: String,
+    pub pose: Pose,
+    pub pitch: f32,
+    pub crouched: bool,
+    pub stamina: f32,
+    pub battery: f32,
+    pub flashlight_on: bool,
+    pub progress: PersistentProgress,
+}
+
+#[derive(Clone, Debug, Default)]
+struct PendingAudioDirectives {
+    music: Option<(String, f32)>,
+    ambience: Option<(String, f32)>,
+    ui_sfx: Vec<String>,
+}
+
+/// Centralized Level Manager coordinating level loading, playlists, checkpoints, hot-reloading, and audio transitions.
+pub struct LevelManager {
+    pub campaign_title: String,
+    pub auto_advance_on_exit: bool,
+    pub auto_respawn_on_caught: bool,
+    assets: AssetRegistry,
+    levels: Vec<LevelDescriptor>,
+    id_to_index: HashMap<String, usize>,
+    current_index: usize,
+    session: GameSession,
+    pub progress: PersistentProgress,
+    entry_checkpoint: Option<CheckpointSnapshot>,
+    manual_checkpoint: Option<CheckpointSnapshot>,
+    world_generation: u64,
+    pending_audio: PendingAudioDirectives,
+}
+
+impl LevelManager {
+    /// Zero-IO Level Manager pre-loaded with all 6 multi-genre Starter Content levels.
+    pub fn builtin_starter() -> Self {
+        let assets = AssetRegistry::builtin_starter();
+        let playlist = LevelPlaylistManifest::default();
+        let mut blueprint_map: HashMap<String, LevelBlueprint> = starter_level_catalog()
+            .into_iter()
+            .map(|(id, _, bp)| (id.to_string(), bp))
+            .collect();
+
+        let mut descriptors = Vec::with_capacity(playlist.levels.len());
+        for entry in &playlist.levels {
+            if let Some(bp) = blueprint_map.remove(&entry.id) {
+                descriptors.push(LevelDescriptor {
+                    id: entry.id.clone(),
+                    title: entry.title.clone(),
+                    description: entry.description.clone(),
+                    geometry_mode: entry.geometry_mode,
+                    music_track: entry.music_track.clone(),
+                    ambience_track: entry.ambience_track.clone(),
+                    next_level: entry.next_level.clone(),
+                    source: LevelSource::InlineBlueprint(Box::new(bp)),
+                });
+            }
+        }
+
+        Self::from_descriptors(
+            playlist.campaign_title,
+            assets,
+            descriptors,
+            Some(&playlist.start_level),
+            playlist.auto_advance_on_exit,
+        )
+        .expect("built-in starter levels must always compile cleanly")
+    }
+
+    /// Load Level Manager from `assets_dir` (`assets/levels/level_playlist.toml` + auto-discovered `assets/levels/*.toml`).
+    pub fn load_from_dir(assets_dir: &Path) -> Result<Self, String> {
+        let assets = AssetRegistry::load_from_dir(assets_dir);
+        let playlist_path = assets_dir.join("levels/level_playlist.toml");
+        let playlist = if let Ok(raw) = fs::read_to_string(&playlist_path) {
+            toml::from_str::<LevelPlaylistManifest>(&raw)
+                .map_err(|e| format!("invalid '{}': {e}", playlist_path.display()))?
+        } else {
+            LevelPlaylistManifest::default()
+        };
+
+        let builtins: HashMap<String, LevelBlueprint> = starter_level_catalog()
+            .into_iter()
+            .map(|(id, _, bp)| (id.to_string(), bp))
+            .collect();
+
+        let mut descriptors = Vec::new();
+        let mut seen_ids = BTreeSet::new();
+
+        for entry in &playlist.levels {
+            let full = assets_dir.join(&entry.path);
+            let source = if full.is_file() {
+                LevelSource::BlueprintFile(full)
+            } else if let Some(bp) = builtins.get(&entry.id) {
+                LevelSource::InlineBlueprint(Box::new(bp.clone()))
+            } else {
+                continue;
+            };
+            seen_ids.insert(entry.id.clone());
+            descriptors.push(LevelDescriptor {
+                id: entry.id.clone(),
+                title: entry.title.clone(),
+                description: entry.description.clone(),
+                geometry_mode: entry.geometry_mode,
+                music_track: entry.music_track.clone(),
+                ambience_track: entry.ambience_track.clone(),
+                next_level: entry.next_level.clone(),
+                source,
+            });
+        }
+
+        // Auto-discover any extra `.toml` or `.ron` blueprints dropped into `assets/levels/`!
+        let levels_dir = assets_dir.join("levels");
+        if let Ok(rd) = fs::read_dir(&levels_dir) {
+            let mut paths: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+            paths.sort();
+            for path in paths {
+                let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if !ext.eq_ignore_ascii_case("toml") && !ext.eq_ignore_ascii_case("ron") {
+                    continue;
+                }
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if stem == "level_playlist" || seen_ids.contains(stem) {
+                    continue;
+                }
+                let src_test = LevelSource::BlueprintFile(path.clone());
+                if let Ok((world, _)) = src_test.compile() {
+                    seen_ids.insert(stem.to_string());
+                    descriptors.push(LevelDescriptor {
+                        id: stem.to_string(),
+                        title: world.meta.name.clone(),
+                        description: format!("Discovered custom level blueprint '{stem}'"),
+                        geometry_mode: world.meta.geometry_mode,
+                        music_track: Some("track_aether_ambient_synth".into()),
+                        ambience_track: Some(if world.meta.sky.enabled {
+                            "ambient_wind_courtyard".into()
+                        } else {
+                            "ambient_fluorescent_hum".into()
+                        }),
+                        next_level: None,
+                        source: src_test,
+                    });
+                }
+            }
+        }
+
+        if descriptors.is_empty() {
+            return Ok(Self::builtin_starter());
+        }
+
+        Self::from_descriptors(
+            playlist.campaign_title,
+            assets,
+            descriptors,
+            Some(&playlist.start_level),
+            playlist.auto_advance_on_exit,
+        )
+    }
+
+    pub fn from_descriptors(
+        campaign_title: impl Into<String>,
+        assets: AssetRegistry,
+        levels: Vec<LevelDescriptor>,
+        start_id: Option<&str>,
+        auto_advance_on_exit: bool,
+    ) -> Result<Self, String> {
+        if levels.is_empty() {
+            return Err("LevelManager requires at least one LevelDescriptor".into());
+        }
+        let mut id_to_index = HashMap::with_capacity(levels.len());
+        for (i, d) in levels.iter().enumerate() {
+            id_to_index.insert(d.id.clone(), i);
+        }
+        let start_idx = start_id
+            .and_then(|id| id_to_index.get(id).copied())
+            .unwrap_or(0);
+
+        let (world, profile) = levels[start_idx].source.compile()?;
+        let mut session = GameSession::new(world, assets.clone(), profile);
+        session.hud.level = (start_idx + 1) as u32;
+
+        let start_level_id = levels[start_idx].id.clone();
+        let mut pending_audio = PendingAudioDirectives::default();
+        if let Some(m) = &levels[start_idx].music_track {
+            pending_audio.music = Some((m.clone(), 0.8));
+        }
+        if let Some(a) = &levels[start_idx].ambience_track {
+            pending_audio.ambience = Some((a.clone(), 0.8));
+        }
+
+        let progress = PersistentProgress {
+            current_level_id: start_level_id,
+            ..PersistentProgress::default()
+        };
+
+        let mut mgr = Self {
+            campaign_title: campaign_title.into(),
+            auto_advance_on_exit,
+            auto_respawn_on_caught: true,
+            assets,
+            levels,
+            id_to_index,
+            current_index: start_idx,
+            session,
+            progress,
+            entry_checkpoint: None,
+            manual_checkpoint: None,
+            world_generation: 1,
+            pending_audio,
+        };
+        mgr.entry_checkpoint = Some(mgr.capture_snapshot());
+        Ok(mgr)
+    }
+
+    /// Register an additional level (blueprint file, inline blueprint, or procedural generator) at runtime.
+    pub fn register_level(&mut self, desc: LevelDescriptor) {
+        if let Some(&idx) = self.id_to_index.get(&desc.id) {
+            self.levels[idx] = desc;
+        } else {
+            let idx = self.levels.len();
+            self.id_to_index.insert(desc.id.clone(), idx);
+            self.levels.push(desc);
+        }
+    }
+
+    pub fn levels(&self) -> &[LevelDescriptor] {
+        &self.levels
+    }
+
+    pub fn current_index(&self) -> usize {
+        self.current_index
+    }
+
+    pub fn current_level(&self) -> &LevelDescriptor {
+        &self.levels[self.current_index]
+    }
+
+    pub fn session(&self) -> &GameSession {
+        &self.session
+    }
+
+    pub fn session_mut(&mut self) -> &mut GameSession {
+        &mut self.session
+    }
+
+    pub fn world_generation(&self) -> u64 {
+        self.world_generation
+    }
+
+    /// Load a registered level by its slug ID, updating GPU generation, checkpoint, and soundtrack directives.
+    pub fn load_level(&mut self, id: &str) -> Result<(), String> {
+        let &idx = self
+            .id_to_index
+            .get(id)
+            .ok_or_else(|| format!("unknown level id '{id}' in LevelManager"))?;
+        self.load_index(idx)
+    }
+
+    /// Load a registered level by its playlist index (`0..levels.len()`).
+    pub fn load_index(&mut self, idx: usize) -> Result<(), String> {
+        let desc = self
+            .levels
+            .get(idx)
+            .ok_or_else(|| format!("level index {idx} out of bounds"))?
+            .clone();
+        let (world, profile) = desc.source.compile()?;
+        let mut session = GameSession::new(world, self.assets.clone(), profile);
+        session.hud.level = (idx + 1) as u32;
+        session.show_message(
+            format!("LOADED [{}/{}] {}", idx + 1, self.levels.len(), desc.title),
+            3.2,
+        );
+
+        self.current_index = idx;
+        self.session = session;
+        self.progress.current_level_id = desc.id.clone();
+        self.world_generation = self.world_generation.wrapping_add(1);
+
+        if let Some(m) = &desc.music_track {
+            self.pending_audio.music = Some((m.clone(), 1.25));
+        }
+        if let Some(a) = &desc.ambience_track {
+            self.pending_audio.ambience = Some((a.clone(), 1.0));
+        }
+        self.pending_audio.ui_sfx.push("portal_transition".into());
+        self.entry_checkpoint = Some(self.capture_snapshot());
+        Ok(())
+    }
+
+    /// Advance to the current level's `next_level` (or next index in the playlist).
+    pub fn load_next_level(&mut self) -> Result<bool, String> {
+        let cur_id = self.current_level().id.clone();
+        if !self.progress.completed_levels.contains(&cur_id) {
+            self.progress.completed_levels.push(cur_id);
+        }
+        self.progress.levels_cleared += 1;
+
+        if let Some(next_id) = self.current_level().next_level.clone()
+            && self.id_to_index.contains_key(&next_id)
+        {
+            self.load_level(&next_id)?;
+            return Ok(true);
+        }
+        if self.current_index + 1 < self.levels.len() {
+            self.load_index(self.current_index + 1)?;
+            return Ok(true);
+        }
+        self.pending_audio.music = Some(("track_victory_horizon_theme".into(), 1.0));
+        Ok(false)
+    }
+
+    /// Load the previous level in the playlist (wrapping around).
+    pub fn load_prev_level(&mut self) -> Result<(), String> {
+        let prev = if self.current_index == 0 {
+            self.levels.len() - 1
+        } else {
+            self.current_index - 1
+        };
+        self.load_index(prev)
+    }
+
+    /// Hot-reload the current level directly from its `.toml`/`.ron` source while preserving player pose if valid!
+    pub fn reload_current_level(&mut self) -> Result<(), String> {
+        let saved_pose = self.session.player.pose;
+        let saved_pitch = self.session.player.pitch;
+        let saved_flash = self.session.player.flashlight_on;
+
+        let desc = self.current_level().clone();
+        let (world, profile) = desc.source.compile()?;
+        let mut session = GameSession::new(world, self.assets.clone(), profile);
+        session.hud.level = (self.current_index + 1) as u32;
+        if (saved_pose.cell as usize) < session.world.len() {
+            session.player.pose = saved_pose;
+            session.player.pitch = saved_pitch;
+            session.player.flashlight_on = saved_flash;
+        }
+        session.show_message(format!("HOT-RELOADED '{}'", desc.id), 2.5);
+        self.session = session;
+        self.world_generation = self.world_generation.wrapping_add(1);
+        self.pending_audio.ui_sfx.push("terminal_chime".into());
+        Ok(())
+    }
+
+    fn capture_snapshot(&self) -> CheckpointSnapshot {
+        CheckpointSnapshot {
+            level_id: self.current_level().id.clone(),
+            pose: self.session.player.pose,
+            pitch: self.session.player.pitch,
+            crouched: self.session.player.crouched,
+            stamina: self.session.player.stamina,
+            battery: self.session.player.battery,
+            flashlight_on: self.session.player.flashlight_on,
+            progress: self.progress.clone(),
+        }
+    }
+
+    /// Save an explicit user/script checkpoint (`F5`) preserved across level transitions.
+    pub fn save_checkpoint(&mut self) {
+        self.manual_checkpoint = Some(self.capture_snapshot());
+    }
+
+    /// Restore the most recent user checkpoint (`F9`), or the current level's entry checkpoint on respawn.
+    pub fn restore_checkpoint(&mut self) -> Result<bool, String> {
+        let Some(cp) = self
+            .manual_checkpoint
+            .clone()
+            .or_else(|| self.entry_checkpoint.clone())
+        else {
+            return Ok(false);
+        };
+        if cp.level_id != self.current_level().id {
+            self.load_level(&cp.level_id)?;
+        } else {
+            let desc = self.current_level().clone();
+            let (world, profile) = desc.source.compile()?;
+            let mut session = GameSession::new(world, self.assets.clone(), profile);
+            session.hud.level = (self.current_index + 1) as u32;
+            self.session = session;
+            self.world_generation = self.world_generation.wrapping_add(1);
+        }
+        if (cp.pose.cell as usize) < self.session.world.len() {
+            self.session.player.pose = cp.pose;
+        }
+        self.session.player.pitch = cp.pitch;
+        self.session.player.crouched = cp.crouched;
+        self.session.player.stamina = cp.stamina;
+        self.session.player.battery = cp.battery;
+        self.session.player.flashlight_on = cp.flashlight_on;
+        self.progress = cp.progress;
+        self.progress.respawns += 1;
+        self.session.show_message("CHECKPOINT RESTORED", 2.5);
+        self.pending_audio.ui_sfx.push("portal_transition".into());
+        Ok(true)
+    }
+
+    /// Persist campaign progress & inventory to a `.toml` save file.
+    pub fn save_progress_to_file(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|e| format!("failed creating save dir: {e}"))?;
+        }
+        let s = toml::to_string_pretty(&self.progress)
+            .map_err(|e| format!("progress serialize error: {e}"))?;
+        fs::write(path, s).map_err(|e| format!("failed writing '{}': {e}", path.display()))
+    }
+
+    /// Load campaign progress & jump directly to the saved `current_level_id`.
+    pub fn load_progress_from_file(&mut self, path: &Path) -> Result<(), String> {
+        let raw = fs::read_to_string(path)
+            .map_err(|e| format!("failed reading '{}': {e}", path.display()))?;
+        let loaded: PersistentProgress =
+            toml::from_str(&raw).map_err(|e| format!("progress parse error: {e}"))?;
+        let target = loaded.current_level_id.clone();
+        self.progress = loaded;
+        if self.id_to_index.contains_key(&target) {
+            self.load_level(&target)?;
+        }
+        Ok(())
+    }
+
+    /// Validate every registered level in this `LevelManager` and return `(level_id, Report)` pairs.
+    pub fn validate_all_levels(&self) -> Vec<(String, Result<Report, String>)> {
+        self.levels
+            .iter()
+            .map(|d| {
+                let res = d.source.compile().map(|(w, _)| validate(&w));
+                (d.id.clone(), res)
+            })
+            .collect()
+    }
+
+    /// Process gameplay events emitted by `session.step` (inventory collection, rules audio/level requests, exit progression, respawn).
+    pub fn process_events(&mut self, events: &[GameEvent], dt: f32) {
+        self.progress.campaign_elapsed_secs += dt.max(0.0);
+        let mut reached_exit = false;
+        let mut player_caught = false;
+
+        // Drain audio & level requests emitted by declarative rules or explosions in `GameSession`
+        if let Some(track) = self.session.queued_music.take() {
+            self.pending_audio.music = Some((track, 1.0));
+        }
+        if let Some(amb) = self.session.queued_ambience.take() {
+            self.pending_audio.ambience = Some((amb, 1.0));
+        }
+        for sfx in self.session.queued_sfx.drain(..) {
+            self.pending_audio.ui_sfx.push(sfx);
+        }
+        if self.session.queued_checkpoint {
+            self.session.queued_checkpoint = false;
+            self.save_checkpoint();
+        }
+        let queued_jump = self.session.queued_load_level.take();
+
+        for ev in events {
+            match ev {
+                GameEvent::ActorInteracted { actor_id, tag } => {
+                    self.progress.interacted_actors.insert(actor_id.clone());
+                    if let Some(t) = tag
+                        && matches!(
+                            t.as_str(),
+                            "pickup" | "loot" | "relic" | "keycard" | "objective_beacon"
+                        )
+                    {
+                        self.progress.collected_items.insert(actor_id.clone());
+                        self.pending_audio.ui_sfx.push("powerup_collect".into());
+                    }
+                }
+                GameEvent::PortalMirrored { .. } => {
+                    self.pending_audio.ui_sfx.push("mirror_chirality_flip".into());
+                }
+                GameEvent::ExitReached { .. } => reached_exit = true,
+                GameEvent::PlayerCaught { .. } => player_caught = true,
+                _ => {}
+            }
+        }
+
+        if let Some(target_id) = queued_jump {
+            let _ = self.load_level(&target_id);
+        } else if reached_exit && self.auto_advance_on_exit {
+            let _ = self.load_next_level();
+        } else if player_caught && self.auto_respawn_on_caught {
+            let _ = self.restore_checkpoint();
+        }
+    }
+
+    /// Flush any queued soundtrack crossfades, ambient beds, or UI stingers into an [`AudioCenter`].
+    pub fn flush_audio_center(&mut self, audio_center: &mut AudioCenter) {
+        if let Some((track, fade)) = self.pending_audio.music.take() {
+            audio_center.play_music(&track, fade);
+        }
+        if let Some((amb, fade)) = self.pending_audio.ambience.take() {
+            audio_center.set_ambience(&amb, fade);
+        }
+        for sfx in self.pending_audio.ui_sfx.drain(..) {
+            audio_center.play_ui(&sfx, 1.0);
+        }
+    }
+
+    /// Flush queued audio directives directly into a live [`AudioEngine`].
+    pub fn flush_audio_engine(&mut self, engine: &AudioEngine) {
+        engine.with_center(|ac| {
+            self.flush_audio_center(ac);
+        });
+    }
+}
+
+/// Complete multi-level game driven by [`LevelManager`] + [`AudioCenter`] out of the box!
+pub struct ManagedGame {
+    pub manager: LevelManager,
+}
+
+impl ManagedGame {
+    pub fn new(manager: LevelManager) -> Self {
+        Self { manager }
+    }
+
+    pub fn from_assets_or_builtin(assets_dir: &Path) -> Self {
+        let manager = if assets_dir.is_dir() {
+            LevelManager::load_from_dir(assets_dir).unwrap_or_else(|_| LevelManager::builtin_starter())
+        } else {
+            LevelManager::builtin_starter()
+        };
+        Self { manager }
+    }
+}
+
+impl ManifoldGame for ManagedGame {
+    fn title(&self) -> &str {
+        &self.manager.current_level().title
+    }
+
+    fn session(&self) -> &GameSession {
+        self.manager.session()
+    }
+
+    fn session_mut(&mut self) -> &mut GameSession {
+        self.manager.session_mut()
+    }
+
+    fn on_tick(&mut self, events: &[GameEvent], dt: f32) {
+        self.manager.process_events(events, dt);
+    }
+
+    fn world_generation(&self) -> u64 {
+        self.manager.world_generation()
+    }
+
+    fn sync_audio(&mut self, audio: &AudioEngine) {
+        self.manager.flush_audio_engine(audio);
+    }
+
+    fn level_manager(&self) -> Option<&LevelManager> {
+        Some(&self.manager)
+    }
+
+    fn level_manager_mut(&mut self) -> Option<&mut LevelManager> {
+        Some(&mut self.manager)
+    }
+}

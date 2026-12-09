@@ -1,0 +1,303 @@
+//! Camera optics, billboard sprites, spatialized portal audio cues, HUD state, and post-processing profiles.
+
+use crate::topo::{pass_sight, unfold_all};
+use crate::world::{CellId, Pose, World};
+use bytemuck::{Pod, Zeroable};
+use serde::{Deserialize, Serialize};
+
+/// Camera state inside a specific manifold cell chart.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Camera {
+    pub cell: CellId,
+    pub pos: [f32; 3],
+    pub yaw: f32,
+    pub pitch: f32,
+    pub roll: f32,
+    pub mirror: bool,
+    pub fov_y: f32,
+}
+
+impl Default for Camera {
+    fn default() -> Self {
+        Self {
+            cell: 0,
+            pos: [0.5, 0.5, crate::consts::EYE],
+            yaw: 0.0,
+            pitch: 0.0,
+            roll: 0.0,
+            mirror: false,
+            fov_y: 62.0_f32.to_radians(),
+        }
+    }
+}
+
+impl Camera {
+    pub fn basis(&self) -> ([f32; 3], [f32; 3], [f32; 3]) {
+        let (sy, cy) = self.yaw.sin_cos();
+        let (sp, cp) = self.pitch.sin_cos();
+        let fwd = [cy * cp, sy * cp, sp];
+        let r0 = [sy, -cy, 0.0];
+        let u0 = cross(r0, fwd);
+        let side = if self.mirror { -1.0 } else { 1.0 };
+        let r0 = [r0[0] * side, r0[1] * side, 0.0];
+        let (sr, cr) = self.roll.sin_cos();
+        let right = [
+            r0[0] * cr + u0[0] * sr,
+            r0[1] * cr + u0[1] * sr,
+            r0[2] * cr + u0[2] * sr,
+        ];
+        let up = [
+            u0[0] * cr - r0[0] * sr,
+            u0[1] * cr - r0[1] * sr,
+            u0[2] * cr - r0[2] * sr,
+        ];
+        (fwd, right, up)
+    }
+
+    pub fn ray(&self, x: f32, y: f32, aspect: f32) -> [f32; 3] {
+        let (f, r, u) = self.basis();
+        let t = (self.fov_y * 0.5).tan();
+        let d = [
+            f[0] + (r[0] * x * aspect + u[0] * y) * t,
+            f[1] + (r[1] * x * aspect + u[1] * y) * t,
+            f[2] + (r[2] * x * aspect + u[2] * y) * t,
+        ];
+        let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        [d[0] / l, d[1] / l, d[2] / l]
+    }
+}
+
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+pub mod sprite_kind {
+    pub const PLAYER_BODY: u8 = 0;
+    pub const STALKER_ENTITY: u8 = 1;
+    pub const HOLOGRAM_BEACON: u8 = 2;
+    pub const SECURITY_GUARD: u8 = 3;
+    pub const FLOATING_WISP: u8 = 4;
+    pub const TORCH_FLAME: u8 = 5;
+    pub const VFX_SPARK: u8 = 6;
+    pub const VFX_FIREBALL: u8 = 7;
+    pub const VFX_SMOKE: u8 = 8;
+    pub const VFX_PORTAL_RING: u8 = 9;
+    pub const COUNT: u8 = 10;
+}
+
+pub const MAX_SPRITES: usize = 96;
+pub const MAX_PLAYERS: usize = 4;
+pub const NO_OWNER: u8 = 255;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpriteInst {
+    pub cell: CellId,
+    pub pos: [f32; 3],
+    pub half_width: f32,
+    pub height: f32,
+    pub kind: u8,
+    pub frame: u8,
+    pub owner: u8,
+    pub yaw: f32,
+    pub glow: f32,
+    pub alpha: f32,
+    pub near_skip: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct GpuSprite {
+    pub pos: [f32; 4],
+    pub shape: [f32; 4],
+    pub ids: [u32; 4],
+}
+
+impl From<&SpriteInst> for GpuSprite {
+    fn from(s: &SpriteInst) -> Self {
+        Self {
+            pos: [s.pos[0], s.pos[1], s.pos[2], s.height],
+            shape: [s.half_width, s.yaw, s.glow, s.alpha],
+            ids: [
+                s.cell,
+                (s.kind as u32) | ((s.owner as u32) << 8),
+                s.frame as u32,
+                s.near_skip.to_bits(),
+            ],
+        }
+    }
+}
+
+/// Built-in & asset-driven sound cue categories.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SoundKind {
+    Footstep(u8),
+    LightClick,
+    LightBuzz,
+    ImpactKnock,
+    AgentStep,
+    AgentAlert,
+    Breath,
+    GlitchPulse,
+    StaticBurst,
+    MarkerDrop,
+    ObjectiveComplete,
+    AmbientWhisper,
+    SwitchToggle,
+    InteractChime,
+    AssetClip(u16),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SoundAt {
+    pub kind: SoundKind,
+    pub cell: CellId,
+    pub pos: [f32; 2],
+    pub gain: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SoundCue {
+    pub kind: SoundKind,
+    pub pan: f32,
+    pub distance: f32,
+    pub gain: f32,
+}
+
+/// Resolve a world-space sound emission across Euclidean or Non-Euclidean portals into stereo listener space.
+pub fn hear(world: &World, listener: &Pose, at: &SoundAt, max_steps: u32) -> Option<SoundCue> {
+    if at.cell == listener.cell {
+        return Some(cue_from(listener, at.pos, at));
+    }
+    let mut best: Option<SoundCue> = None;
+    let fwd = unfold_all(world, listener.cell, max_steps, 4096, pass_sight);
+    for u in fwd.iter().filter(|u| u.cell == at.cell) {
+        let cue = cue_from(listener, u.to_root.point(at.pos), at);
+        if best.is_none_or(|b| cue.distance < b.distance) {
+            best = Some(cue);
+        }
+    }
+    let rev = unfold_all(world, at.cell, max_steps, 4096, pass_sight);
+    for u in rev.iter().filter(|u| u.cell == listener.cell) {
+        let cue = cue_from(listener, u.to_root.inverse().point(at.pos), at);
+        if best.is_none_or(|b| cue.distance < b.distance) {
+            best = Some(cue);
+        }
+    }
+    best
+}
+
+fn cue_from(listener: &Pose, p: [f32; 2], at: &SoundAt) -> SoundCue {
+    let v = [p[0] - listener.x, p[1] - listener.y];
+    let distance = (v[0] * v[0] + v[1] * v[1]).sqrt();
+    let (s, c) = listener.yaw.sin_cos();
+    let side = if listener.mirror { -1.0 } else { 1.0 };
+    let right = [s * side, -c * side];
+    let pan = if distance < 1.0e-4 {
+        0.0
+    } else {
+        ((v[0] * right[0] + v[1] * right[1]) / distance).clamp(-1.0, 1.0)
+    };
+    SoundCue {
+        kind: at.kind,
+        pan,
+        distance,
+        gain: at.gain,
+    }
+}
+
+/// Selectable post-processing camera look profile.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PostProfile {
+    /// Crisp ACES filmic HDR + subtle bloom (default for modern Euclidean 3D games).
+    #[default]
+    CleanModern,
+    /// Warm cinema grade, soft halation bloom, subtle film grain & vignette.
+    CinematicFilmic,
+    /// Found-footage VHS camcorder look (chroma bleed, tracking jitter, OSD under tape).
+    RetroCamcorder,
+    /// Punchy high-contrast sci-fi grade with cool highlights and subtle chromatic fringe.
+    HighContrastSciFi,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GameStatus {
+    Title,
+    #[default]
+    Playing,
+    Paused,
+    GameOver,
+    Victory,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PostEffectsState {
+    pub profile: PostProfile,
+    pub time: f32,
+    pub exposure: f32,
+    pub bloom_intensity: f32,
+    pub glitch: f32,
+    pub threat: f32,
+    pub snow: f32,
+    pub vignette: f32,
+}
+
+impl Default for PostEffectsState {
+    fn default() -> Self {
+        Self {
+            profile: PostProfile::CleanModern,
+            time: 0.0,
+            exposure: 1.0,
+            bloom_intensity: 0.18,
+            glitch: 0.0,
+            threat: 0.0,
+            snow: 0.0,
+            vignette: 0.22,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HudState {
+    pub title: String,
+    pub status: GameStatus,
+    pub level: u32,
+    pub elapsed_secs: f32,
+    pub health: f32,
+    pub stamina: f32,
+    pub battery: f32,
+    pub zoom: f32,
+    pub flashlight_on: bool,
+    pub crouched: bool,
+    pub mirrored: bool,
+    pub crosshair: bool,
+    pub objective_text: String,
+    pub status_line: String,
+    pub message: Option<String>,
+}
+
+impl Default for HudState {
+    fn default() -> Self {
+        Self {
+            title: String::from("MANIFOLD ENGINE"),
+            status: GameStatus::Playing,
+            level: 1,
+            elapsed_secs: 0.0,
+            health: 1.0,
+            stamina: 1.0,
+            battery: 1.0,
+            zoom: 1.0,
+            flashlight_on: false,
+            crouched: false,
+            mirrored: false,
+            crosshair: true,
+            objective_text: String::new(),
+            status_line: String::new(),
+            message: None,
+        }
+    }
+}

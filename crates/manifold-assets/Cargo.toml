@@ -1,0 +1,21 @@
+[package]
+name = "manifold-assets"
+description = "Unreal-style asset registry, glTF 2.0 / GLB mesh & animation loader, stackless SAH BVH, PBR material library, atlases, and Starter Content baker."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+manifold-core = { workspace = true }
+manifold-audio = { workspace = true }
+bytemuck = { workspace = true }
+gltf = { workspace = true }
+image = { workspace = true }
+png = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+ron = { workspace = true }
+
+[dev-dependencies]
+naga = { workspace = true }

@@ -1,0 +1,39 @@
+id = "overcast_courtyard"
+display_name = "Overcast Industrial Daylight"
+description = "Soft diffused cool slate sky ideal for industrial yards and rainy streets"
+post_profile = "cinematic_filmic"
+fog_color = [
+    0.08,
+    0.09,
+    0.1,
+]
+fog_density = 0.038
+light_color = [
+    0.94,
+    0.96,
+    1.0,
+]
+
+[sky]
+enabled = true
+zenith_color = [
+    0.3,
+    0.35,
+    0.42,
+]
+horizon_color = [
+    0.6,
+    0.64,
+    0.68,
+]
+sun_dir = [
+    0.3162278,
+    0.4743416,
+    0.8215838,
+]
+sun_color = [
+    0.92,
+    0.94,
+    0.96,
+]
+sun_intensity = 1.75

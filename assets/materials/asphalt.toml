@@ -1,0 +1,25 @@
+id = 9
+slug = "asphalt"
+category = "exterior"
+display_name = "Aggregate Exterior Roadway Asphalt"
+base_color = [
+    0.16,
+    0.17,
+    0.19,
+]
+secondary_color = [
+    0.25,
+    0.26,
+    0.28,
+]
+roughness = 0.9
+metallic = 0.0
+normal_strength = 2.0
+emissive = [
+    0.0,
+    0.0,
+    0.0,
+]
+albedo_map = "textures/asphalt_albedo.png"
+normal_map = "textures/asphalt_normal.png"
+orm_map = "textures/asphalt_orm.png"

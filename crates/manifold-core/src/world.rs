@@ -1,0 +1,514 @@
+//! Core spatial data model for both Euclidean and Non-Euclidean worlds.
+//!
+//! A [`World`] is a manifold composed of unit-square local charts ([`Cell`]s, where `1.0` =
+//! [`crate::consts::CELL_METERS`] meters) stitched along their four cardinal edges ([`Edge`]s).
+//!
+//! - In **Euclidean** worlds ([`GeometryMode::Euclidean`]), cells glue with standard planar
+//!   adjacency so global `(X, Y, Z)` coordinates map 1-to-1 onto `(CellId, local_xyz)`.
+//! - In **Non-Euclidean** or **Hybrid** worlds ([`GeometryMode::NonEuclidean`], [`GeometryMode::Hybrid`]),
+//!   edges can glue to arbitrary target cells, rotate frames, reverse orientation (`flip: true`),
+//!   or shift elevation (`dz`), enabling impossible architecture, cone singularities, Möbius loops,
+//!   TARDIS pocket interiors, and hyperbolic lattices with zero special-case rendering hacks.
+
+use crate::consts::{CEIL, CELL_METERS, mat};
+use serde::{Deserialize, Serialize};
+
+/// Index of a cell in [`World::cells`].
+pub type CellId = u32;
+
+/// Sentinel indicating an unlinked edge (solid boundary or terminal exit).
+pub const NO_CELL: CellId = u32::MAX;
+
+/// Declares whether a world must obey global Euclidean embedding or permits non-Euclidean portals.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GeometryMode {
+    /// Strict 3D Euclidean space: closed loops have zero curvature, zero `dz` drift, and no mirror flips.
+    Euclidean,
+    /// Arbitrary Riemannian chart-and-portal gluing permitted everywhere.
+    NonEuclidean,
+    /// Mostly Euclidean architecture connected by localized non-Euclidean portals.
+    #[default]
+    Hybrid,
+}
+
+/// Architectural opening or barrier standing on a cell edge.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum EdgeKind {
+    /// Seamless open space between two adjacent cells.
+    Open = 0,
+    /// Solid floor-to-ceiling wall slab.
+    #[default]
+    Wall = 1,
+    /// Standard 1-meter-wide doorway opening.
+    Door = 2,
+    /// Wide double-door / corridor archway opening.
+    Wide = 3,
+    /// Waist-to-head-height window opening (blocks walking, passes sight/light/rays).
+    Window = 4,
+    /// Interactive level exit / objective doorway with door leaf.
+    Exit = 5,
+    /// Tall grand archway opening.
+    Arch = 6,
+    /// Narrow vertical observation slit.
+    Slit = 7,
+    /// Low crawlspace / ventilation opening (passable only when crouched).
+    Vent = 8,
+}
+
+/// Rectangular opening `[f0..f1]` horizontally along an edge (`0..1`) and `[z0..z1]` above the floor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Opening {
+    pub f0: f32,
+    pub f1: f32,
+    pub z0: f32,
+    pub z1: f32,
+}
+
+impl EdgeKind {
+    pub const COUNT: u8 = 9;
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Open,
+            2 => Self::Door,
+            3 => Self::Wide,
+            4 => Self::Window,
+            5 => Self::Exit,
+            6 => Self::Arch,
+            7 => Self::Slit,
+            8 => Self::Vent,
+            _ => Self::Wall,
+        }
+    }
+
+    pub fn has_slab(self) -> bool {
+        self != Self::Open
+    }
+
+    /// Centered opening geometry (`f0 + f1 == 1.0` so symmetric or mirrored gluings always align).
+    pub fn opening(self) -> Option<Opening> {
+        let o = |f0, f1, z0, z1| Some(Opening { f0, f1, z0, z1 });
+        match self {
+            Self::Open | Self::Wall => None,
+            Self::Door | Self::Exit => o(0.26, 0.74, 0.0, 1.05),
+            Self::Wide => o(0.10, 0.90, 0.0, 1.10),
+            Self::Window => o(0.20, 0.80, 0.45, 0.95),
+            Self::Arch => o(0.14, 0.86, 0.0, 1.20),
+            Self::Slit => o(0.46, 0.54, 0.0, 1.15),
+            Self::Vent => o(0.30, 0.70, 0.0, 0.48),
+        }
+    }
+
+    pub fn see_through(self) -> bool {
+        !matches!(self, Self::Wall | Self::Exit)
+    }
+
+    pub fn walkable(self) -> bool {
+        matches!(self, Self::Open | Self::Door | Self::Wide | Self::Arch)
+    }
+
+    pub fn crawlable(self) -> bool {
+        self.walkable() || self == Self::Vent
+    }
+}
+
+/// Directed portal/boundary record on one cardinal edge (`0=East, 1=North, 2=West, 3=South`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Edge {
+    pub to: CellId,
+    pub to_edge: u8,
+    pub flip: bool,
+    pub kind: EdgeKind,
+    pub dz: f32,
+    pub decor: u8,
+    pub decor_seed: u8,
+}
+
+impl Edge {
+    pub const WALL: Edge = Edge {
+        to: NO_CELL,
+        to_edge: 0,
+        flip: false,
+        kind: EdgeKind::Wall,
+        dz: 0.0,
+        decor: 0,
+        decor_seed: 0,
+    };
+
+    pub fn linked(&self) -> bool {
+        self.to != NO_CELL
+    }
+}
+
+impl Default for Edge {
+    fn default() -> Self {
+        Self::WALL
+    }
+}
+
+/// Planar floor or ceiling surface `z(x, y) = z + gx * (x - 0.5) + gy * (y - 0.5)`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Plane {
+    pub z: f32,
+    #[serde(default)]
+    pub gx: f32,
+    #[serde(default)]
+    pub gy: f32,
+}
+
+impl Plane {
+    pub const fn flat(z: f32) -> Self {
+        Self { z, gx: 0.0, gy: 0.0 }
+    }
+
+    pub const fn sloped(z: f32, gx: f32, gy: f32) -> Self {
+        Self { z, gx, gy }
+    }
+
+    pub fn at(&self, x: f32, y: f32) -> f32 {
+        self.z + self.gx * (x - 0.5) + self.gy * (y - 0.5)
+    }
+}
+
+/// Emissive ceiling area-light state of a cell.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum Light {
+    #[default]
+    None = 0,
+    On = 1,
+    Flicker = 2,
+    Dead = 3,
+}
+
+impl Light {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::On,
+            2 => Self::Flicker,
+            3 => Self::Dead,
+            _ => Self::None,
+        }
+    }
+
+    pub fn lit(self) -> bool {
+        matches!(self, Self::On | Self::Flicker)
+    }
+}
+
+/// One unit-square spatial chart (`x` East `0..1`, `y` North `0..1`, `z` Up).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Cell {
+    pub edges: [Edge; 4],
+    pub floor: Plane,
+    pub ceil: Plane,
+    pub floor_mat: u8,
+    pub ceil_mat: u8,
+    pub wall_mat: u8,
+    /// Bitmask for corners `0=SE, 1=NE, 2=NW, 3=SW`.
+    pub pillars: u8,
+    pub light: Light,
+    pub zone: u8,
+    pub prop: u8,
+    pub prop_seed: u8,
+    pub decal: u8,
+    pub decal_seed: u8,
+    pub flags: u16,
+}
+
+impl Default for Cell {
+    fn default() -> Self {
+        Self {
+            edges: [Edge::WALL; 4],
+            floor: Plane::flat(0.0),
+            ceil: Plane::flat(CEIL),
+            floor_mat: mat::CONCRETE,
+            ceil_mat: mat::CEIL_TILE,
+            wall_mat: mat::PLASTER,
+            pillars: 0,
+            light: Light::None,
+            zone: 0,
+            prop: 0,
+            prop_seed: 0,
+            decal: 0,
+            decal_seed: 0,
+            flags: 0,
+        }
+    }
+}
+
+/// Position and orientation inside a specific cell's coordinate chart.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Pose {
+    pub cell: CellId,
+    pub x: f32,
+    pub y: f32,
+    /// Heading in radians (`0` = East `+x`, `FRAC_PI_2` = North `+y`).
+    pub yaw: f32,
+    /// True if an odd number of orientation-reversing (`flip: true`) portals were crossed.
+    #[serde(default)]
+    pub mirror: bool,
+}
+
+impl Pose {
+    pub const fn new(cell: CellId, x: f32, y: f32, yaw: f32) -> Self {
+        Self {
+            cell,
+            x,
+            y,
+            yaw,
+            mirror: false,
+        }
+    }
+}
+
+/// Outdoor directional sun and sky dome lighting configuration (active when any cell uses `mat::SKY`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SkySettings {
+    pub enabled: bool,
+    pub zenith_color: [f32; 3],
+    pub horizon_color: [f32; 3],
+    /// Normalized direction *towards* the sun in root frame.
+    pub sun_dir: [f32; 3],
+    pub sun_color: [f32; 3],
+    pub sun_intensity: f32,
+}
+
+impl Default for SkySettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            zenith_color: [0.10, 0.24, 0.58],
+            horizon_color: [0.55, 0.70, 0.88],
+            sun_dir: [0.4472136, 0.35777086, 0.8198916],
+            sun_color: [1.0, 0.96, 0.88],
+            sun_intensity: 2.6,
+        }
+    }
+}
+
+/// Optional declarative physics & combat parameters attached to an actor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ActorPhysicsDef {
+    /// Dynamic rigid-body mass in kg (`0.0` = static / kinematic collider or auto-inferred by mesh).
+    #[serde(default)]
+    pub mass: f32,
+    /// Bounce restitution (`0.0..0.95`).
+    #[serde(default)]
+    pub restitution: f32,
+    /// Maximum hit points (`0.0` = indestructible unless auto-inferred by archetype/mesh).
+    #[serde(default)]
+    pub health: f32,
+    #[serde(default)]
+    pub destructible: bool,
+    /// Blast radius in cell units when destroyed (`0.0` = non-explosive).
+    #[serde(default)]
+    pub explosive_radius: f32,
+    #[serde(default)]
+    pub explosive_force: f32,
+}
+
+/// Declarative actor placement stored in level metadata / blueprints for gameplay instantiation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ActorSpawnDef {
+    pub id: String,
+    pub archetype: String,
+    pub pose: Pose,
+    #[serde(default)]
+    pub z_offset: f32,
+    #[serde(default = "default_scale")]
+    pub scale: f32,
+    #[serde(default)]
+    pub mesh_asset: Option<String>,
+    #[serde(default)]
+    pub audio_asset: Option<String>,
+    #[serde(default)]
+    pub tag: Option<String>,
+    #[serde(default)]
+    pub physics: ActorPhysicsDef,
+}
+
+fn default_scale() -> f32 {
+    1.0
+}
+
+/// Dynamic colored point or spotlight placed in a cell chart.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DynamicLightDef {
+    pub id: String,
+    pub cell: CellId,
+    pub pos: [f32; 3],
+    pub color: [f32; 3],
+    pub intensity: f32,
+    pub radius: f32,
+    #[serde(default)]
+    pub flicker: f32,
+    /// Optional spotlight direction (`[0, 0, 0]` = omnidirectional point light).
+    #[serde(default)]
+    pub spot_dir: [f32; 3],
+    #[serde(default)]
+    pub spot_cos: f32,
+}
+
+/// Spatial trigger volume compiled into cell coordinates.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TriggerSpawnDef {
+    pub id: String,
+    pub cell: CellId,
+    pub pos: [f32; 2],
+    pub radius: f32,
+    #[serde(default = "default_true_w")]
+    pub once: bool,
+    #[serde(default)]
+    pub event_tag: String,
+}
+
+fn default_true_w() -> bool {
+    true
+}
+
+/// Interactive lockable / toggleable door bound to a cell edge.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DoorSpawnDef {
+    pub id: String,
+    pub cell: CellId,
+    pub edge: u8,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default)]
+    pub open: bool,
+    #[serde(default)]
+    pub required_item: Option<String>,
+    #[serde(default = "default_open_kind")]
+    pub open_kind: EdgeKind,
+    #[serde(default = "default_closed_kind")]
+    pub closed_kind: EdgeKind,
+}
+
+fn default_open_kind() -> EdgeKind {
+    EdgeKind::Wide
+}
+fn default_closed_kind() -> EdgeKind {
+    EdgeKind::Wall
+}
+
+/// Declarative event trigger condition for Blueprint Rules (Unreal Blueprint Graph equivalent).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RuleCondition {
+    OnLevelStart,
+    OnActorInteracted { actor_id: String },
+    OnActorDestroyed { actor_id: String },
+    OnTriggerEntered { trigger_id: String },
+    OnItemCollected { item: String },
+}
+
+/// Declarative action executed when a [`RuleCondition`] fires.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RuleAction {
+    ShowMessage { text: String, duration: f32 },
+    SetObjective { text: String },
+    ShowDialogue { speaker: String, text: String },
+    GiveItem { item: String },
+    HealPlayer { amount: f32 },
+    UnlockDoor { door_id: String },
+    OpenDoor { door_id: String },
+    PlaySfx { slug: String },
+    PlayMusic { track: String },
+    SetAmbience { track: String },
+    LoadLevel { level_id: String },
+    SaveCheckpoint,
+}
+
+/// Data-driven gameplay rule stored directly in `.toml`/`.ron` level blueprints!
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EventRuleDef {
+    pub id: String,
+    #[serde(default = "default_true_w")]
+    pub once: bool,
+    pub when: RuleCondition,
+    #[serde(default)]
+    pub require_item: Option<String>,
+    pub actions: Vec<RuleAction>,
+}
+
+/// Level-wide metadata, environment lighting, spawn point, objectives, rules, triggers, doors, and camera showcases.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LevelMeta {
+    pub name: String,
+    pub seed: u64,
+    pub geometry_mode: GeometryMode,
+    pub unit_meters: f32,
+    pub theme: u8,
+    pub spawn: Pose,
+    pub exits: Vec<(CellId, u8)>,
+    pub showcases: Vec<(String, Pose)>,
+    pub sky: SkySettings,
+    pub fog_color: [f32; 3],
+    pub fog_density: f32,
+    pub light_color: [f32; 3],
+    #[serde(default)]
+    pub actors: Vec<ActorSpawnDef>,
+    #[serde(default)]
+    pub lights: Vec<DynamicLightDef>,
+    #[serde(default)]
+    pub triggers: Vec<TriggerSpawnDef>,
+    #[serde(default)]
+    pub doors: Vec<DoorSpawnDef>,
+    #[serde(default)]
+    pub rules: Vec<EventRuleDef>,
+}
+
+impl Default for LevelMeta {
+    fn default() -> Self {
+        Self {
+            name: String::from("Untitled Level"),
+            seed: 1,
+            geometry_mode: GeometryMode::Hybrid,
+            unit_meters: CELL_METERS,
+            theme: 0,
+            spawn: Pose::new(0, 0.5, 0.5, 0.0),
+            exits: Vec::new(),
+            showcases: Vec::new(),
+            sky: SkySettings::default(),
+            fog_color: [0.04, 0.045, 0.055],
+            fog_density: 0.045,
+            light_color: [1.0, 0.96, 0.88],
+            actors: Vec::new(),
+            lights: Vec::new(),
+            triggers: Vec::new(),
+            doors: Vec::new(),
+            rules: Vec::new(),
+        }
+    }
+}
+
+/// Complete manifold world ready for simulation, CPU ray tracing, light baking, and GPU upload.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct World {
+    pub cells: Vec<Cell>,
+    pub meta: LevelMeta,
+}
+
+impl World {
+    pub fn len(&self) -> usize {
+        self.cells.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.cells.is_empty()
+    }
+
+    pub fn cell(&self, id: CellId) -> &Cell {
+        &self.cells[id as usize]
+    }
+
+    pub fn cell_mut(&mut self, id: CellId) -> &mut Cell {
+        &mut self.cells[id as usize]
+    }
+}

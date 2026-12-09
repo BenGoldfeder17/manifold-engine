@@ -1,0 +1,39 @@
+id = "mars_red_dusk"
+display_name = "Exoplanet Red Dust Atmosphere"
+description = "Butterscotch-rust alien atmosphere with bright low solar disk"
+post_profile = "high_contrast_sci_fi"
+fog_color = [
+    0.14,
+    0.07,
+    0.04,
+]
+fog_density = 0.052
+light_color = [
+    0.9,
+    0.96,
+    1.0,
+]
+
+[sky]
+enabled = true
+zenith_color = [
+    0.36,
+    0.16,
+    0.1,
+]
+horizon_color = [
+    0.82,
+    0.46,
+    0.26,
+]
+sun_dir = [
+    0.6401844,
+    -0.3841106,
+    0.665258,
+]
+sun_color = [
+    1.0,
+    0.86,
+    0.72,
+]
+sun_intensity = 2.35
