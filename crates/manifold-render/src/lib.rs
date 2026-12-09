@@ -481,6 +481,8 @@ pub struct Renderer {
     mesh_tris_cap: usize,
     mesh_insts_buf: wgpu::Buffer,
     mesh_insts_cap: usize,
+    /// Scratch copy of the frame's instances, sorted by cell before upload.
+    mesh_insts_sorted: Vec<GpuMeshInst>,
     mesh_tex_view: wgpu::TextureView,
     dyn_lights_buf: wgpu::Buffer,
     custom_pbr_tex_view: wgpu::TextureView,
@@ -864,6 +866,7 @@ impl Renderer {
             mesh_tris_cap: 1,
             mesh_insts_buf,
             mesh_insts_cap: 1,
+            mesh_insts_sorted: Vec::new(),
             mesh_tex_view,
             dyn_lights_buf,
             custom_pbr_tex_view,
@@ -1002,13 +1005,16 @@ impl Renderer {
                 &mut self.mesh_tris_cap,
                 &mf.tris,
             );
+            // The shaders find a cell's instances with a binary search, so upload them sorted by cell.
+            // Instance indices in the G-buffer refer to this sorted buffer.
+            sort_instances_by_cell(&mf.instances, &mut self.mesh_insts_sorted);
             upload_dynamic_storage(
                 device,
                 queue,
                 "manifold-mesh-insts",
                 &mut self.mesh_insts_buf,
                 &mut self.mesh_insts_cap,
-                &mf.instances,
+                &self.mesh_insts_sorted,
             );
             mf.instances.len() as u32
         } else {
@@ -1939,6 +1945,31 @@ fn create_storage_buf(device: &wgpu::Device, label: &str, bytes: &[u8]) -> wgpu:
     buf
 }
 
+/// Copy `instances` into `out` in ascending cell order (stable, so same-cell order is kept).
+fn sort_instances_by_cell(instances: &[GpuMeshInst], out: &mut Vec<GpuMeshInst>) {
+    out.clear();
+    out.extend_from_slice(instances);
+    out.sort_by_key(|i| i.cell);
+}
+
+/// CPU twin of `mesh_inst_lower_bound` in `march.wgsl` (used by tests).
+#[cfg(test)]
+fn mesh_inst_lower_bound(insts: &[GpuMeshInst], cell: u32) -> usize {
+    let (mut lo, mut hi) = (0usize, insts.len());
+    for _ in 0..32 {
+        if lo >= hi {
+            break;
+        }
+        let mid = lo + (hi - lo) / 2;
+        if insts[mid].cell < cell {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
 fn upload_dynamic_storage<T: Pod>(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -2087,6 +2118,35 @@ fn create_mesh_tex_array(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn inst(cell: u32, tag: u32) -> GpuMeshInst {
+        let mut i = GpuMeshInst::zeroed();
+        i.cell = cell;
+        i.meta[3] = tag;
+        i
+    }
+
+    #[test]
+    fn instances_sorted_by_cell_form_contiguous_runs_found_by_lower_bound() {
+        let cells = [7u32, 2, 7, 0, 9, 2, 2, 7, 5, 0, 9, 9, 1];
+        let src: Vec<GpuMeshInst> = cells.iter().enumerate().map(|(k, &c)| inst(c, k as u32)).collect();
+        let mut sorted = Vec::new();
+        sort_instances_by_cell(&src, &mut sorted);
+        assert_eq!(sorted.len(), src.len());
+        assert!(sorted.windows(2).all(|w| w[0].cell <= w[1].cell));
+        for cell in 0..11u32 {
+            let lo = mesh_inst_lower_bound(&sorted, cell);
+            let run: Vec<u32> = sorted[lo..]
+                .iter()
+                .take_while(|i| i.cell == cell)
+                .map(|i| i.meta[3])
+                .collect();
+            let expect: Vec<u32> = src.iter().filter(|i| i.cell == cell).map(|i| i.meta[3]).collect();
+            // Every instance of the cell is found, in original (stable) order.
+            assert_eq!(run, expect, "cell {cell}");
+        }
+        assert_eq!(mesh_inst_lower_bound(&[], 3), 0);
+    }
 
     #[test]
     fn all_render_shaders_validate_with_naga() {

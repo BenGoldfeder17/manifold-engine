@@ -145,18 +145,20 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
         break;
       }
       if (inst_count > 0u) {
-        inst_cursor = 0u;
+        inst_cursor = mesh_inst_lower_bound(cell, inst_count);
         state = WALK_SCAN_INST;
         continue;
       }
     } else if (state == WALK_SCAN_INST) {
+      // Test this cell's contiguous run of instances, at most 16 per outer iteration.
       var found_inst = false;
+      var scan_done = false;
       for (var scan: u32 = 0u; scan < 16u; scan = scan + 1u) {
-        if (inst_cursor >= inst_count) { break; }
+        if (inst_cursor >= inst_count) { scan_done = true; break; }
         let idx = inst_cursor;
-        inst_cursor = inst_cursor + 1u;
         let inst = mesh_insts[idx];
-        if (inst.cell != cell) { continue; }
+        if (inst.cell != cell) { scan_done = true; break; }
+        inst_cursor = inst_cursor + 1u;
         if (ray_aabb_overlap(o, d, inst.cell_aabb_min, inst.cell_aabb_max, cur_step.best_t)) {
           active_inst = idx;
           bvh_node = inst.bvh_root;
@@ -175,7 +177,7 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
           break;
         }
       }
-      if (found_inst) {
+      if (found_inst || !scan_done) {
         continue;
       }
       // Finished testing all 3D mesh instances in `cell`: resolve cell hit or cross portal!

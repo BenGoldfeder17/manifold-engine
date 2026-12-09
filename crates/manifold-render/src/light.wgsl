@@ -707,18 +707,20 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
         cur_step.best_t = 0.0;
         cur_step.hit_inside = true;
       } else if (inst_count > 0u) {
-        inst_cursor = 0u;
+        inst_cursor = mesh_inst_lower_bound(r_cell, inst_count);
         w_state = WALK_SCAN_INST;
         continue;
       }
     } else if (w_state == WALK_SCAN_INST) {
+      // Test this cell's contiguous run of instances, at most 16 per outer iteration.
       var found_inst = false;
+      var scan_done = false;
       for (var sc: u32 = 0u; sc < 16u; sc = sc + 1u) {
-        if (inst_cursor >= inst_count) { break; }
+        if (inst_cursor >= inst_count) { scan_done = true; break; }
         let idx = inst_cursor;
-        inst_cursor = inst_cursor + 1u;
         let inst = mesh_insts[idx];
-        if (inst.cell != r_cell) { continue; }
+        if (inst.cell != r_cell) { scan_done = true; break; }
+        inst_cursor = inst_cursor + 1u;
         let limit_t = min(cur_step.best_t, max(r_tmax - r_t, 0.0));
         if (ray_aabb_overlap(r_o, r_d, inst.cell_aabb_min, inst.cell_aabb_max, limit_t)) {
           active_inst = idx;
@@ -738,7 +740,7 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
           break;
         }
       }
-      if (found_inst) { continue; }
+      if (found_inst || !scan_done) { continue; }
     } else {
       let inst = mesh_insts[active_inst];
       let limit_t = min(cur_step.best_t, max(r_tmax - r_t, 0.0));
