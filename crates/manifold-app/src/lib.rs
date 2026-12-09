@@ -689,6 +689,13 @@ impl<G: ManifoldGame> WindowRunner<G> {
             .session()
             .build_ui_context(levels, settings, active_music);
         ctx.fps = self.fps_display;
+        // The HUD only shows whole seconds (or camcorder frames), so a finer clock would make
+        // every frame look different to the overlay cache.
+        ctx.elapsed_secs = if ctx.profile == PostProfile::RetroCamcorder {
+            (ctx.elapsed_secs * 30.0).floor() / 30.0
+        } else {
+            ctx.elapsed_secs.floor()
+        };
         ctx
     }
 

@@ -2649,7 +2649,13 @@ mod tests {
                     std::hint::black_box(ui.render_rgba(&hud, w, h));
                 }
                 let ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
-                println!("render_rgba {w}x{h} menu={menu}: {ms:.2} ms");
+                let _ = ui.render_rgba_cached(&hud, w, h);
+                let t1 = std::time::Instant::now();
+                for _ in 0..n {
+                    std::hint::black_box(ui.render_rgba_cached(&hud, w, h));
+                }
+                let hit = t1.elapsed().as_secs_f64() * 1000.0 / n as f64;
+                println!("render_rgba {w}x{h} menu={menu}: {ms:.2} ms (cache hit {hit:.3} ms)");
             }
         }
     }
