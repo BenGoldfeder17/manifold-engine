@@ -309,11 +309,16 @@ pub fn snap_to_edge(p: [f32; 2], e: u8) -> [f32; 2] {
 pub fn clear_line(world: &World, cell: CellId, from: [f32; 3], to: [f32; 3]) -> bool {
     let v = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
     let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if !len.is_finite() {
+        return false;
+    }
     if len < 1.0e-6 {
         return true;
     }
     let d = [v[0] / len, v[1] / len, v[2] / len];
-    let h = march(world, cell, from, d, len, 4 * (len.ceil() as u32 + 2));
+    // `len` is finite here; cap the portal budget so the integer maths cannot overflow.
+    let max_steps = (len.ceil().min(1.0e6) as u32 + 2) * 4;
+    let h = march(world, cell, from, d, len, max_steps);
     h.surf == Surf::Miss
 }
 

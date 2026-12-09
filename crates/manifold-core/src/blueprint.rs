@@ -37,6 +37,7 @@ impl CardinalSide {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RoomBlueprint {
     pub id: String,
     pub width: u32,
@@ -89,6 +90,7 @@ fn default_unit_meters() -> f32 {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RoomPropDef {
     pub x: u32,
     pub y: u32,
@@ -98,6 +100,7 @@ pub struct RoomPropDef {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RoomDecalDef {
     pub x: u32,
     pub y: u32,
@@ -108,6 +111,7 @@ pub struct RoomDecalDef {
 
 /// Portal or Euclidean doorway joining a wall segment of `from_room` to `to_room`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConnectionBlueprint {
     pub from_room: String,
     pub from_side: CardinalSide,
@@ -136,6 +140,7 @@ fn default_door_kind() -> EdgeKind {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RoomPoseBlueprint {
     pub room: String,
     pub x: f32,
@@ -145,6 +150,7 @@ pub struct RoomPoseBlueprint {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExitBlueprint {
     pub room: String,
     pub side: CardinalSide,
@@ -159,12 +165,14 @@ fn default_true() -> bool {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ShowcaseBlueprint {
     pub name: String,
     pub pose: RoomPoseBlueprint,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BlueprintActorDef {
     pub id: String,
     pub archetype: String,
@@ -188,11 +196,13 @@ pub struct BlueprintActorDef {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BlueprintLightDef {
     pub id: String,
     pub room: String,
     pub x: f32,
     pub y: f32,
+    /// Height above the room floor at `(x, y)` (cell units).
     #[serde(default = "default_light_z")]
     pub z: f32,
     pub color: [f32; 3],
@@ -219,6 +229,7 @@ fn default_light_radius() -> f32 {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BlueprintTriggerDef {
     pub id: String,
     pub room: String,
@@ -237,6 +248,7 @@ fn default_trigger_radius() -> f32 {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BlueprintDoorDef {
     pub id: String,
     pub room: String,
@@ -331,6 +343,7 @@ pub struct BlueprintNpcDef {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WallSignBlueprint {
     pub room: String,
     pub side: CardinalSide,
@@ -358,12 +371,14 @@ fn default_constraint_damping() -> f32 {
 
 /// Declarative 3D physics force field authored inside `[[force_fields]]`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BlueprintForceFieldDef {
     pub id: String,
     pub kind: ForceFieldKind,
     pub room: String,
     pub x: f32,
     pub y: f32,
+    /// Height of the field's base above the room floor at `(x, y)` (cell units).
     #[serde(default)]
     pub z: f32,
     #[serde(default = "default_field_radius")]
@@ -377,6 +392,7 @@ pub struct BlueprintForceFieldDef {
 
 /// Declarative 3D physics joint/constraint authored inside `[[constraints]]`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BlueprintConstraintDef {
     pub id: String,
     pub kind: ConstraintKind,
@@ -386,6 +402,7 @@ pub struct BlueprintConstraintDef {
     pub anchor_room: String,
     pub anchor_x: f32,
     pub anchor_y: f32,
+    /// Anchor height above the room floor at `(anchor_x, anchor_y)` (cell units).
     #[serde(default)]
     pub anchor_z: f32,
     #[serde(default = "default_scale_one")]
@@ -402,6 +419,7 @@ pub struct BlueprintConstraintDef {
 
 /// Top-level declarative blueprint loadable from `.toml`, `.ron`, or `.json`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LevelBlueprint {
     pub name: String,
     #[serde(default)]
@@ -448,6 +466,9 @@ pub struct LevelBlueprint {
     pub rules: Vec<EventRuleDef>,
 }
 
+/// Upper bound on the total cell count of a compiled blueprint (guards against runaway sizes).
+pub const MAX_BLUEPRINT_CELLS: u64 = 1 << 22;
+
 fn default_fog_color() -> [f32; 3] {
     [0.04, 0.045, 0.055]
 }
@@ -485,12 +506,21 @@ impl LevelBlueprint {
         if self.rooms.is_empty() {
             return Err("blueprint must define at least one room".into());
         }
+        self.check_references()?;
         let mut builder = WorldBuilder::new();
         let mut patches: HashMap<&str, Patch> = HashMap::new();
+        let mut total_cells: u64 = 0;
 
         for room in &self.rooms {
             if room.width == 0 || room.depth == 0 {
                 return Err(format!("room '{}' has zero width or depth", room.id));
+            }
+            total_cells += room.width as u64 * room.depth as u64;
+            if total_cells > MAX_BLUEPRINT_CELLS {
+                return Err(format!(
+                    "room '{}' brings the level to {total_cells} cells (limit {MAX_BLUEPRINT_CELLS})",
+                    room.id
+                ));
             }
             if patches.contains_key(room.id.as_str()) {
                 return Err(format!("duplicate room id '{}'", room.id));
@@ -558,7 +588,11 @@ impl LevelBlueprint {
                 .ok_or_else(|| format!("connection unknown to_room '{}'", conn.to_room))?;
             let sa = conn.from_side.index();
             let sb = conn.to_side.index();
-            if conn.from_offset + conn.length > pa.side_len(sa) {
+            let fits = |off: u32, side_len: u32| {
+                off.checked_add(conn.length)
+                    .is_some_and(|end| end <= side_len)
+            };
+            if !fits(conn.from_offset, pa.side_len(sa)) {
                 return Err(format!(
                     "connection on '{}' {:?} exceeds side length {}",
                     conn.from_room,
@@ -566,7 +600,7 @@ impl LevelBlueprint {
                     pa.side_len(sa)
                 ));
             }
-            if conn.to_offset + conn.length > pb.side_len(sb) {
+            if !fits(conn.to_offset, pb.side_len(sb)) {
                 return Err(format!(
                     "connection on '{}' {:?} exceeds side length {}",
                     conn.to_room,
@@ -574,30 +608,50 @@ impl LevelBlueprint {
                     pb.side_len(sb)
                 ));
             }
-            if conn.one_way {
-                for i in 0..conn.length {
-                    let a = pa.side_cell(sa, conn.from_offset + i);
-                    let j = if conn.flip {
-                        conn.to_offset + i
-                    } else {
-                        conn.to_offset + conn.length - 1 - i
-                    };
-                    let b = pb.side_cell(sb, j);
-                    builder.link_one_way(a, sa, b, sb, conn.kind, conn.flip, conn.dz);
+            if !conn.dz.is_finite() {
+                return Err(format!(
+                    "connection '{}' -> '{}' has a non-finite dz",
+                    conn.from_room, conn.to_room
+                ));
+            }
+            for i in 0..conn.length {
+                let a = pa.side_cell(sa, conn.from_offset + i);
+                let j = if conn.flip {
+                    conn.to_offset + i
+                } else {
+                    conn.to_offset + conn.length - 1 - i
+                };
+                let b = pb.side_cell(sb, j);
+                if a == b && sa == sb && conn.dz != 0.0 {
+                    return Err(format!(
+                        "connection '{}' {:?} glues an edge of cell {a} to itself with nonzero dz={}",
+                        conn.from_room, conn.from_side, conn.dz
+                    ));
                 }
-            } else {
-                builder.seam(
-                    pa,
-                    sa,
-                    conn.from_offset,
-                    pb,
-                    sb,
-                    conn.to_offset,
-                    conn.length,
-                    conn.kind,
-                    conn.flip,
-                    conn.dz,
-                );
+                let near = *builder.edge(a, sa);
+                if near.linked() && near.to == b && near.to_edge == sb && near.flip == conn.flip {
+                    // Same gluing already made by an earlier pair of this connection
+                    // (a room side glued to itself); keep the first direction.
+                    continue;
+                }
+                let used = |c: u32, e: u8| {
+                    format!(
+                        "connection '{}' {:?} -> '{}' {:?}: the wall of cell {c} side {e} is already connected by an earlier connection",
+                        conn.from_room, conn.from_side, conn.to_room, conn.to_side
+                    )
+                };
+                if near.linked() {
+                    return Err(used(a, sa));
+                }
+                // A one-way connection may arrive on a wall that already leads elsewhere.
+                if !conn.one_way && builder.edge(b, sb).linked() {
+                    return Err(used(b, sb));
+                }
+                if conn.one_way {
+                    builder.link_one_way(a, sa, b, sb, conn.kind, conn.flip, conn.dz);
+                } else {
+                    builder.link_ex(a, sa, b, sb, conn.kind, conn.flip, conn.dz);
+                }
             }
         }
 
@@ -650,6 +704,8 @@ impl LevelBlueprint {
         };
 
         let spawn = resolve_pose(&self.spawn)?;
+        // Heights of lights, force fields and constraint anchors are authored relative to the
+        // room floor; the compiled world stores chart heights.
 
         let mut exits = Vec::new();
         for ex in &self.exits {
@@ -661,6 +717,12 @@ impl LevelBlueprint {
                 return Err(format!("exit offset {} out of range in '{}'", ex.offset, ex.room));
             }
             let cid = p.side_cell(s, ex.offset);
+            if builder.edge(cid, s).linked() {
+                return Err(format!(
+                    "exit on room '{}' {:?} offset {} is on a wall that already has a connection",
+                    ex.room, ex.side, ex.offset
+                ));
+            }
             builder.set_kind(cid, s, EdgeKind::Exit);
             if ex.exit_sign {
                 builder.set_decor(cid, s, decor::EXIT_SIGN, 0);
@@ -743,7 +805,7 @@ impl LevelBlueprint {
             lights.push(DynamicLightDef {
                 id: l.id.clone(),
                 cell: pose.cell,
-                pos: [pose.x, pose.y, l.z],
+                pos: [pose.x, pose.y, builder.cell(pose.cell).floor.at(pose.x, pose.y) + l.z],
                 color: l.color,
                 intensity: l.intensity,
                 radius: l.radius,
@@ -782,9 +844,13 @@ impl LevelBlueprint {
             }
             let cid = p.side_cell(s, d.offset);
             let target_kind = if d.open { d.open_kind } else { d.closed_kind };
-            if builder.edge(cid, s).linked() {
-                builder.set_kind(cid, s, target_kind);
+            if !builder.edge(cid, s).linked() {
+                return Err(format!(
+                    "door '{}' is on room '{}' {:?} offset {}, which has no connection (add a [[connections]] entry for that wall)",
+                    d.id, d.room, d.side, d.offset
+                ));
             }
+            builder.set_kind(cid, s, target_kind);
             doors.push(DoorSpawnDef {
                 id: d.id.clone(),
                 cell: cid,
@@ -809,7 +875,7 @@ impl LevelBlueprint {
                 id: ff.id.clone(),
                 kind: ff.kind,
                 cell: pose.cell,
-                pos: [pose.x, pose.y, ff.z],
+                pos: [pose.x, pose.y, builder.cell(pose.cell).floor.at(pose.x, pose.y) + ff.z],
                 radius: ff.radius,
                 height: ff.height,
                 strength: ff.strength,
@@ -831,7 +897,7 @@ impl LevelBlueprint {
                 actor_a: c.actor_a.clone(),
                 actor_b: c.actor_b.clone(),
                 anchor_cell: pose.cell,
-                anchor_pos: [pose.x, pose.y, c.anchor_z],
+                anchor_pos: [pose.x, pose.y, builder.cell(pose.cell).floor.at(pose.x, pose.y) + c.anchor_z],
                 rest_length: c.rest_length,
                 stiffness: c.stiffness,
                 damping: c.damping,
@@ -841,7 +907,7 @@ impl LevelBlueprint {
         }
 
         let mut sky = self.sky;
-        if self.rooms.iter().any(|r| r.open_sky || r.ceil_mat == "sky") {
+        if builder.cells.iter().any(|c| c.ceil_mat == mat::SKY) {
             sky.enabled = true;
         }
 
@@ -868,5 +934,154 @@ impl LevelBlueprint {
             rules: self.rules.clone(),
         };
         Ok(builder.finish(meta))
+    }
+}
+
+impl LevelBlueprint {
+    /// Cross-reference pass: duplicate ids and references from rules, dialogue choices and
+    /// constraints to doors, NPCs, actors, triggers, quests and dialogue nodes that do not exist.
+    /// All problems are reported together, separated by `"; "`.
+    pub fn check_references(&self) -> Result<(), String> {
+        use crate::world::{RuleAction, RuleCondition};
+        use std::collections::HashSet;
+
+        let mut errs: Vec<String> = Vec::new();
+        let ids = |what: &str, list: Vec<&str>, errs: &mut Vec<String>| -> HashSet<String> {
+            let mut set = HashSet::new();
+            for id in list {
+                if !set.insert(id.to_string()) {
+                    errs.push(format!("duplicate {what} id '{id}'"));
+                }
+            }
+            set
+        };
+        let actors = ids("actor", self.actors.iter().map(|a| a.id.as_str()).collect(), &mut errs);
+        let npcs = ids("npc", self.npcs.iter().map(|n| n.id.as_str()).collect(), &mut errs);
+        let doors = ids("door", self.doors.iter().map(|d| d.id.as_str()).collect(), &mut errs);
+        let triggers = ids("trigger", self.triggers.iter().map(|t| t.id.as_str()).collect(), &mut errs);
+        ids("light", self.lights.iter().map(|l| l.id.as_str()).collect(), &mut errs);
+        ids("force field", self.force_fields.iter().map(|f| f.id.as_str()).collect(), &mut errs);
+        ids("constraint", self.constraints.iter().map(|c| c.id.as_str()).collect(), &mut errs);
+        ids("rule", self.rules.iter().map(|r| r.id.as_str()).collect(), &mut errs);
+
+        let mut nodes: HashMap<&str, HashSet<&str>> = HashMap::new();
+        for n in &self.npcs {
+            let mut set = HashSet::new();
+            for node in &n.dialogue {
+                if !set.insert(node.id.as_str()) {
+                    errs.push(format!("npc '{}': duplicate dialogue node id '{}'", n.id, node.id));
+                }
+            }
+            nodes.insert(n.id.as_str(), set);
+        }
+
+        // Quests are declared by an NPC's quest_id or by a StartQuest action anywhere.
+        let mut quests: HashSet<&str> = self.npcs.iter().filter_map(|n| n.quest_id.as_deref()).collect();
+        let all_actions = self
+            .rules
+            .iter()
+            .flat_map(|r| r.actions.iter())
+            .chain(
+                self.npcs
+                    .iter()
+                    .flat_map(|n| n.dialogue.iter())
+                    .flat_map(|d| d.choices.iter())
+                    .flat_map(|c| c.actions.iter()),
+            );
+        for a in all_actions.clone() {
+            if let RuleAction::StartQuest { quest_id, .. } = a {
+                quests.insert(quest_id.as_str());
+            }
+        }
+
+        let check_npc = |ctx: &str, npc: &str, errs: &mut Vec<String>| {
+            if !npcs.contains(npc) {
+                errs.push(format!("{ctx}: unknown npc '{npc}'"));
+            }
+        };
+        let check_action = |ctx: &str, a: &RuleAction, errs: &mut Vec<String>| match a {
+            RuleAction::UnlockDoor { door_id } | RuleAction::OpenDoor { door_id } => {
+                if !doors.contains(door_id) {
+                    errs.push(format!("{ctx}: unknown door '{door_id}'"));
+                }
+            }
+            RuleAction::CompleteQuest { quest_id, .. } => {
+                if !quests.contains(quest_id.as_str()) {
+                    errs.push(format!("{ctx}: unknown quest '{quest_id}'"));
+                }
+            }
+            RuleAction::SetNpcBehavior { npc_id, .. } | RuleAction::SetNpcDisposition { npc_id, .. } => {
+                check_npc(ctx, npc_id, errs);
+            }
+            RuleAction::OpenNpcDialogue { npc_id, node_id } => {
+                check_npc(ctx, npc_id, errs);
+                if let (Some(node), Some(set)) = (node_id, nodes.get(npc_id.as_str()))
+                    && !set.contains(node.as_str())
+                {
+                    errs.push(format!("{ctx}: npc '{npc_id}' has no dialogue node '{node}'"));
+                }
+            }
+            _ => {}
+        };
+
+        for r in &self.rules {
+            let ctx = format!("rule '{}'", r.id);
+            match &r.when {
+                RuleCondition::OnActorInteracted { actor_id }
+                | RuleCondition::OnActorDestroyed { actor_id } => {
+                    if !actors.contains(actor_id) {
+                        errs.push(format!("{ctx}: unknown actor '{actor_id}'"));
+                    }
+                }
+                RuleCondition::OnTriggerEntered { trigger_id } => {
+                    if !triggers.contains(trigger_id) {
+                        errs.push(format!("{ctx}: unknown trigger '{trigger_id}'"));
+                    }
+                }
+                RuleCondition::OnNpcTalked { npc_id }
+                | RuleCondition::OnDialogueChoice { npc_id, .. }
+                | RuleCondition::OnNpcDefeated { npc_id } => check_npc(&ctx, npc_id, &mut errs),
+                RuleCondition::OnQuestCompleted { quest_id } => {
+                    if !quests.contains(quest_id.as_str()) {
+                        errs.push(format!("{ctx}: unknown quest '{quest_id}'"));
+                    }
+                }
+                RuleCondition::OnLevelStart | RuleCondition::OnItemCollected { .. } => {}
+            }
+            for a in &r.actions {
+                check_action(&ctx, a, &mut errs);
+            }
+        }
+
+        for n in &self.npcs {
+            let set = &nodes[n.id.as_str()];
+            for node in &n.dialogue {
+                for c in &node.choices {
+                    let ctx = format!("npc '{}' dialogue node '{}' choice '{}'", n.id, node.id, c.label);
+                    if let Some(next) = &c.next_node
+                        && !set.contains(next.as_str())
+                    {
+                        errs.push(format!("{ctx}: unknown next_node '{next}'"));
+                    }
+                    for a in &c.actions {
+                        check_action(&ctx, a, &mut errs);
+                    }
+                }
+            }
+        }
+
+        for c in &self.constraints {
+            for actor in std::iter::once(&c.actor_a).chain(c.actor_b.iter()) {
+                if !actors.contains(actor) {
+                    errs.push(format!("constraint '{}': unknown actor '{actor}'", c.id));
+                }
+            }
+        }
+
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(errs.join("; "))
+        }
     }
 }

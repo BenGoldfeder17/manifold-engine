@@ -4,7 +4,7 @@ use crate::{euclidean, non_euclidean};
 use manifold_core::builder::{AnchorKind, Piece, PieceFn, PieceParams, WorldBuilder};
 use manifold_core::consts::{CEIL, decal, decor, flag, mat};
 use manifold_core::rng::Rng;
-use manifold_core::validate::{validate, walk_distances};
+use manifold_core::validate::{Report, validate, walk_distances};
 use manifold_core::world::{
     ActorSpawnDef, EdgeKind, GeometryMode, LevelMeta, Light, Pose, SkySettings, World,
 };
@@ -39,16 +39,53 @@ impl Default for ComposeConfig {
     }
 }
 
-/// Generate and validate a complete procedural [`World`] from `cfg`.
-pub fn compose_level(cfg: &ComposeConfig) -> World {
-    for attempt in 0..8u64 {
+/// A composed level that failed validation on every attempt.
+#[derive(Clone, Debug)]
+pub struct ComposeError {
+    /// The world generated from `cfg.seed` (the first attempt).
+    pub world: World,
+    /// Validation report of that world.
+    pub report: Report,
+}
+
+impl std::fmt::Display for ComposeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "procedural level failed validation after {COMPOSE_ATTEMPTS} attempts: {:?}",
+            self.report.errors
+        )
+    }
+}
+
+impl std::error::Error for ComposeError {}
+
+const COMPOSE_ATTEMPTS: u64 = 8;
+
+/// Generate a complete procedural [`World`] from `cfg`, retrying with derived seeds until it
+/// passes [`validate`]. Returns `Err` (with the first attempt and its report) if none does.
+pub fn try_compose_level(cfg: &ComposeConfig) -> Result<World, ComposeError> {
+    let mut first = None;
+    for attempt in 0..COMPOSE_ATTEMPTS {
         let world = try_compose(cfg, cfg.seed.wrapping_add(attempt.wrapping_mul(7919)));
         let rep = validate(&world);
         if rep.ok() {
-            return world;
+            return Ok(world);
+        }
+        if first.is_none() {
+            first = Some((world, rep));
         }
     }
-    try_compose(cfg, cfg.seed)
+    let (world, report) = first.expect("at least one attempt");
+    Err(ComposeError { world, report })
+}
+
+/// Generate a complete procedural [`World`] from `cfg`.
+///
+/// Best effort: if no attempt validates, the first (invalid) attempt is returned. Use
+/// [`try_compose_level`] to detect that case.
+pub fn compose_level(cfg: &ComposeConfig) -> World {
+    try_compose_level(cfg).unwrap_or_else(|e| e.world)
 }
 
 fn try_compose(cfg: &ComposeConfig, seed: u64) -> World {
@@ -151,7 +188,6 @@ fn try_compose(cfg: &ComposeConfig, seed: u64) -> World {
         let params = PieceParams {
             size: (tier + 1).clamp(2, 4),
             twist: (0.35 + 0.15 * tier as f32).clamp(0.0, 1.0),
-            min_ports: 2,
             zone: zone_idx as u8,
             floor_mat,
             wall_mat,
@@ -169,7 +205,17 @@ fn try_compose(cfg: &ComposeConfig, seed: u64) -> World {
         .collect();
 
     for i in 1..pieces.len() {
-        let prev = rng.below(i);
+        let mut prev = rng.below(i);
+        if first_free_port(&used_ports[prev]).is_none() {
+            // The chosen parent is out of ports: pick among earlier pieces that still have one
+            // (at least one always does, since every piece exposes two or more ports).
+            let open: Vec<usize> = (0..i)
+                .filter(|&p| first_free_port(&used_ports[p]).is_some())
+                .collect();
+            if !open.is_empty() {
+                prev = open[rng.below(open.len())];
+            }
+        }
         if let (Some(pa_idx), Some(pb_idx)) = (
             first_free_port(&used_ports[prev]),
             first_free_port(&used_ports[i]),

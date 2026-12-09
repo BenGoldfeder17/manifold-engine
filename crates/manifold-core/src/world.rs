@@ -125,6 +125,10 @@ pub struct Edge {
     pub dz: f32,
     pub decor: u8,
     pub decor_seed: u8,
+    /// Arrival side of a one-way portal: rays, light and sound cross this edge, but a walking
+    /// body's centre may not (see [`crate::builder::WorldBuilder::link_one_way`]).
+    #[serde(default)]
+    pub no_return: bool,
 }
 
 impl Edge {
@@ -136,10 +140,16 @@ impl Edge {
         dz: 0.0,
         decor: 0,
         decor_seed: 0,
+        no_return: false,
     };
 
     pub fn linked(&self) -> bool {
         self.to != NO_CELL
+    }
+
+    /// True if a walking body may cross this edge (linked and not the arrival side of a one-way portal).
+    pub fn walk_through(&self) -> bool {
+        self.linked() && !self.no_return
     }
 }
 
@@ -738,6 +748,9 @@ impl Default for LevelMeta {
 pub struct World {
     pub cells: Vec<Cell>,
     pub meta: LevelMeta,
+    /// Portals opened at runtime with [`World::glue_runtime`], with the edges they replaced.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runtime_portals: Vec<crate::portal::RuntimePortal>,
 }
 
 impl World {

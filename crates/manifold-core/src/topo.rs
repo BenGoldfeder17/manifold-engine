@@ -375,83 +375,76 @@ pub fn distances(world: &World, root: CellId, pass: impl Fn(&Edge) -> bool) -> V
 /// In flat Euclidean space a closed interior corner always has `ring.len() == 4`.
 /// In a cone singularity or hyperbolic tiling, `ring.len()` can be 3, 5, 6, 7, etc.!
 pub fn vertex_ring(world: &World, start_cell: CellId, start_corner: u8) -> (Vec<(CellId, u8)>, bool) {
-    // Corner `i` is the start of edge `i` and the end of edge `(i + 3) % 4`.
+    let start = (start_cell, start_corner & 3);
+    if (start_cell as usize) >= world.len() {
+        return (Vec::new(), false);
+    }
     let mut ring = Vec::new();
-    let (mut cell, mut corner) = (start_cell, start_corner & 3);
+    let (mut cell, mut corner, mut rev) = (start.0, start.1, false);
     for _ in 0..64 {
         ring.push((cell, corner));
-        // Step counter-clockwise around the vertex by crossing edge `e = corner` (where `f = 0`).
-        let e = corner;
-        let edge = &world.cell(cell).edges[e as usize];
-        if !edge.linked() {
-            // Walk back clockwise from start if open on the CCW side so we collect the full fan.
-            return collect_open_fan(world, start_cell, start_corner & 3);
-        }
-        let next_cell = edge.to;
-        // At `f = 0` on `e`, ordinary gluing (`!flip`) lands at `f = 1` on `to_edge` (which is corner `(to_edge + 1) & 3`).
-        // Mirror gluing (`flip`) lands at `f = 0` on `to_edge` (corner `to_edge`).
-        let next_corner = if edge.flip {
-            edge.to_edge & 3
-        } else {
-            (edge.to_edge + 1) & 3
+        let Some((nc, nk, nrev)) = ring_step(world, cell, corner, rev) else {
+            // Open on this side: rewind the other way so the full fan is collected.
+            return (collect_open_fan(world, start.0, start.1), false);
         };
-        if next_cell == start_cell && next_corner == (start_corner & 3) {
+        if (nc, nk) == start {
             return (ring, true);
         }
-        if ring.contains(&(next_cell, next_corner)) {
+        if ring.contains(&(nc, nk)) {
             return (ring, false);
         }
-        cell = next_cell;
-        corner = next_corner;
+        (cell, corner, rev) = (nc, nk, nrev);
     }
     (ring, false)
 }
 
-fn collect_open_fan(world: &World, start_cell: CellId, start_corner: u8) -> (Vec<(CellId, u8)>, bool) {
-    // Rewind clockwise as far as possible, then walk counter-clockwise.
-    let (mut c0, mut k0) = (start_cell, start_corner);
+/// One step around a vertex from `(cell, corner)`.
+///
+/// Corner `k` is the start (`f = 0`) of edge `k` and the end (`f = 1`) of edge `(k + 3) & 3`.
+/// With `rev == false` the walk crosses edge `k`, otherwise edge `(k + 3) & 3`. Crossing a
+/// `flip` gluing reverses the chart orientation, so the walk direction (`rev`) toggles to keep
+/// turning the same way around the vertex.
+fn ring_step(world: &World, cell: CellId, corner: u8, rev: bool) -> Option<(CellId, u8, bool)> {
+    let e = if rev { (corner + 3) & 3 } else { corner };
+    let edge = &world.cell(cell).edges[e as usize];
+    if !edge.linked() || (edge.to as usize) >= world.len() {
+        return None;
+    }
+    let f_src_is_end = rev;
+    // Ordinary gluing maps `f -> 1 - f`; mirror gluing maps `f -> f`.
+    let f_dst_is_end = if edge.flip { f_src_is_end } else { !f_src_is_end };
+    let to_edge = edge.to_edge & 3;
+    let next_corner = if f_dst_is_end { (to_edge + 1) & 3 } else { to_edge };
+    Some((edge.to, next_corner, rev ^ edge.flip))
+}
+
+fn collect_open_fan(world: &World, start_cell: CellId, start_corner: u8) -> Vec<(CellId, u8)> {
+    // Rewind in the reverse direction as far as possible, then walk forward from that end.
+    let (mut c0, mut k0, mut r0) = (start_cell, start_corner, true);
     let mut visited = HashSet::new();
     visited.insert((c0, k0));
     for _ in 0..64 {
-        // Clockwise crosses edge `e_cw = (k0 + 3) & 3` (at `f = 1`).
-        let e_cw = (k0 + 3) & 3;
-        let edge = &world.cell(c0).edges[e_cw as usize];
-        if !edge.linked() {
+        let Some((nc, nk, nr)) = ring_step(world, c0, k0, r0) else {
             break;
-        }
-        let nc = edge.to;
-        let nk = if edge.flip {
-            (edge.to_edge + 1) & 3
-        } else {
-            edge.to_edge & 3
         };
         if !visited.insert((nc, nk)) {
             break;
         }
-        c0 = nc;
-        k0 = nk;
+        (c0, k0, r0) = (nc, nk, nr);
     }
     let mut fan = Vec::new();
-    let (mut c, mut k) = (c0, k0);
+    let (mut c, mut k, mut r) = (c0, k0, !r0);
     for _ in 0..64 {
         fan.push((c, k));
-        let edge = &world.cell(c).edges[k as usize];
-        if !edge.linked() {
+        let Some((nc, nk, nr)) = ring_step(world, c, k, r) else {
             break;
-        }
-        let nc = edge.to;
-        let nk = if edge.flip {
-            edge.to_edge & 3
-        } else {
-            (edge.to_edge + 1) & 3
         };
         if fan.contains(&(nc, nk)) {
             break;
         }
-        c = nc;
-        k = nk;
+        (c, k, r) = (nc, nk, nr);
     }
-    (fan, false)
+    fan
 }
 
 /// Bijective global `(X, Y, Z)` Euclidean embedding for Euclidean worlds (or Euclidean sub-regions).
@@ -463,7 +456,8 @@ pub struct EuclideanEmbedding {
     pub root: CellId,
     pub unit_meters: f32,
     cell_to_root: Vec<Option<Xf>>,
-    grid_lookup: HashMap<(i32, i32, i32), CellId>,
+    /// Embedded cells per global unit-square column `(floor(X), floor(Y))`, in BFS order.
+    columns: HashMap<(i32, i32), Vec<CellId>>,
     pub is_strictly_euclidean: bool,
 }
 
@@ -471,7 +465,7 @@ impl EuclideanEmbedding {
     /// Embed all connected cells reachable from `root` into `root`'s global Euclidean frame.
     pub fn from_world(world: &World, root: CellId) -> Self {
         let mut cell_to_root = vec![None; world.len()];
-        let mut grid_lookup = HashMap::new();
+        let mut columns: HashMap<(i32, i32), Vec<CellId>> = HashMap::new();
         let mut is_strictly_euclidean = true;
 
         if (root as usize) < world.len() {
@@ -481,9 +475,21 @@ impl EuclideanEmbedding {
                 let center = u.to_root.point([0.5, 0.5]);
                 let gx = center[0].floor() as i32;
                 let gy = center[1].floor() as i32;
-                let gz = (u.to_root.dz + world.cell(u.cell).floor.z).round() as i32;
-                if grid_lookup.insert((gx, gy, gz), u.cell).is_some() {
-                    is_strictly_euclidean = false;
+                columns.entry((gx, gy)).or_default().push(u.cell);
+            }
+            // Two cells overlap if they share a column and their floor..ceiling spans intersect.
+            for col in columns.values() {
+                let spans: Vec<(f32, f32)> = col
+                    .iter()
+                    .map(|&c| vertical_span(world, c, cell_to_root[c as usize].unwrap_or(Xf::IDENTITY)))
+                    .collect();
+                for i in 0..spans.len() {
+                    for j in (i + 1)..spans.len() {
+                        let (a, b) = (spans[i], spans[j]);
+                        if a.0 < b.1 - 1.0e-3 && b.0 < a.1 - 1.0e-3 {
+                            is_strictly_euclidean = false;
+                        }
+                    }
                 }
             }
             // Verify every linked edge respects the global Euclidean embedding.
@@ -501,7 +507,11 @@ impl EuclideanEmbedding {
                     let diff_t = (expected.t[0] - xf_b.t[0]).abs()
                         + (expected.t[1] - xf_b.t[1]).abs()
                         + (expected.dz - xf_b.dz).abs();
-                    if diff_t > 1.0e-3 || expected.mirror != xf_b.mirror {
+                    let diff_m = (0..2)
+                        .flat_map(|r| (0..2).map(move |c| (r, c)))
+                        .map(|(r, c)| (expected.m[r][c] - xf_b.m[r][c]).abs())
+                        .sum::<f32>();
+                    if diff_t > 1.0e-3 || diff_m > 1.0e-3 || expected.mirror != xf_b.mirror {
                         is_strictly_euclidean = false;
                     }
                 }
@@ -512,7 +522,7 @@ impl EuclideanEmbedding {
             root,
             unit_meters: world.meta.unit_meters.max(0.01),
             cell_to_root,
-            grid_lookup,
+            columns,
             is_strictly_euclidean,
         }
     }
@@ -529,37 +539,70 @@ impl EuclideanEmbedding {
     }
 
     /// Convert global Euclidean meters `[X, Y, Z]` + heading `yaw` into a Manifold [`Pose`].
+    ///
+    /// `Z` selects the storey: among the embedded cells covering `(X, Y)`, the one with the
+    /// highest floor at or below `Z` (plus a small tolerance) is chosen; if `Z` is below every
+    /// floor, the lowest cell is used. Points outside every embedded cell fall back to walking
+    /// the portals from the root along the `(X, Y)` line.
     pub fn meters_to_pose(&self, world: &World, xyz_meters: [f32; 3], yaw: f32) -> Option<Pose> {
         let cx = xyz_meters[0] / self.unit_meters;
         let cy = xyz_meters[1] / self.unit_meters;
-        if let Some(loc) = locate(world, self.root, [cx, cy]) {
+        let cz = xyz_meters[2] / self.unit_meters;
+        if !cx.is_finite() || !cy.is_finite() {
+            return None;
+        }
+        let column = self.columns.get(&(cx.floor() as i32, cy.floor() as i32));
+        let mut best: Option<(CellId, Xf, f32)> = None;
+        let mut lowest: Option<(CellId, Xf, f32)> = None;
+        for &cell in column.into_iter().flatten() {
+            let Some(to_root) = self.cell_transform_to_root(cell) else {
+                continue;
+            };
+            let to_cell = to_root.inverse();
+            let local = to_cell.point([cx, cy]);
+            let floor = world.cell(cell).floor.at(local[0], local[1]) + to_root.dz;
+            if floor <= cz + 0.05 && best.is_none_or(|b| floor > b.2) {
+                best = Some((cell, to_cell, floor));
+            }
+            if lowest.is_none_or(|b| floor < b.2) {
+                lowest = Some((cell, to_cell, floor));
+            }
+        }
+        if let Some((cell, to_cell, _)) = best.or(lowest) {
+            let local = to_cell.point([cx, cy]);
             return Some(Pose {
-                cell: loc.cell,
-                x: loc.p[0],
-                y: loc.p[1],
-                yaw: loc.xf.yaw(yaw),
-                mirror: loc.xf.mirror,
+                cell,
+                x: local[0].clamp(0.001, 0.999),
+                y: local[1].clamp(0.001, 0.999),
+                yaw: to_cell.yaw(yaw),
+                mirror: to_cell.mirror,
             });
         }
-        let gx = cx.floor() as i32;
-        let gy = cy.floor() as i32;
-        let gz = (xyz_meters[2] / self.unit_meters).round() as i32;
-        let &cell = self.grid_lookup.get(&(gx, gy, gz))?;
-        let to_root = (*self.cell_to_root.get(cell as usize)?)?;
-        let to_cell = to_root.inverse();
-        let local = to_cell.point([cx, cy]);
+        let loc = locate(world, self.root, [cx, cy])?;
         Some(Pose {
-            cell,
-            x: local[0].clamp(0.001, 0.999),
-            y: local[1].clamp(0.001, 0.999),
-            yaw: to_cell.yaw(yaw),
-            mirror: to_cell.mirror,
+            cell: loc.cell,
+            x: loc.p[0],
+            y: loc.p[1],
+            yaw: loc.xf.yaw(yaw),
+            mirror: loc.xf.mirror,
         })
     }
 
     pub fn cell_transform_to_root(&self, cell: CellId) -> Option<Xf> {
         self.cell_to_root.get(cell as usize).copied().flatten()
     }
+}
+
+/// Global `[lowest floor, highest ceiling]` of a cell embedded with `to_root` (corner samples).
+fn vertical_span(world: &World, cell: CellId, to_root: Xf) -> (f32, f32) {
+    let c = world.cell(cell);
+    let mut lo = f32::INFINITY;
+    let mut hi = f32::NEG_INFINITY;
+    for (x, y) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+        lo = lo.min(c.floor.at(x, y));
+        hi = hi.max(c.ceil.at(x, y));
+    }
+    (lo + to_root.dz, hi.max(lo) + to_root.dz)
 }
 
 /// Find a relative transform mapping coordinates in `from_cell` into `to_cell` within `max_depth`.

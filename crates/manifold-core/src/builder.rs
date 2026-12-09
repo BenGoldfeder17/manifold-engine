@@ -76,6 +76,7 @@ impl WorldBuilder {
             dz,
             decor: da,
             decor_seed: sa,
+            no_return: false,
         };
         self.cells[b as usize].edges[eb as usize] = Edge {
             to: a,
@@ -85,10 +86,18 @@ impl WorldBuilder {
             dz: -dz,
             decor: db,
             decor_seed: sb,
+            no_return: false,
         };
     }
 
-    /// Directed one-way portal gluing (`a`'s edge `ea` enters `b`'s edge `eb`; `b`'s edge unchanged).
+    /// Directed one-way portal: a body may walk from `a`'s edge `ea` into `b`'s edge `eb`, but not back.
+    ///
+    /// - If `b`'s edge is unlinked, it is linked back to `a` with [`Edge::no_return`] set, so rays,
+    ///   light and sound still see through the doorway and the arrival is seamless, but walking
+    ///   back is refused.
+    /// - If `b`'s edge already leads somewhere else, it is left unchanged ("the door behind you
+    ///   leads elsewhere"). Its kind must then match `kind`, or `validate` reports a mismatch.
+    #[allow(clippy::too_many_arguments)]
     pub fn link_one_way(
         &mut self,
         a: CellId,
@@ -99,6 +108,15 @@ impl WorldBuilder {
         flip: bool,
         dz: f32,
     ) {
+        if !self.edge(b, eb).linked() && !(a == b && ea == eb) {
+            self.link_ex(a, ea, b, eb, kind, flip, dz);
+            self.cells[b as usize].edges[eb as usize].no_return = true;
+            return;
+        }
+        let near = *self.edge(a, ea);
+        if near.linked() && !(near.to == b && near.to_edge == eb) {
+            self.unlink(a, ea);
+        }
         let (da, sa) = (self.edge(a, ea).decor, self.edge(a, ea).decor_seed);
         self.cells[a as usize].edges[ea as usize] = Edge {
             to: b,
@@ -108,6 +126,7 @@ impl WorldBuilder {
             dz,
             decor: da,
             decor_seed: sa,
+            no_return: false,
         };
     }
 
@@ -129,6 +148,7 @@ impl WorldBuilder {
             far.kind = EdgeKind::Wall;
             far.flip = false;
             far.dz = 0.0;
+            far.no_return = false;
         }
         let near = &mut self.cells[a as usize].edges[ea as usize];
         near.to = NO_CELL;
@@ -136,6 +156,7 @@ impl WorldBuilder {
         near.kind = EdgeKind::Wall;
         near.flip = false;
         near.dz = 0.0;
+        near.no_return = false;
     }
 
     pub fn set_kind(&mut self, a: CellId, ea: u8, kind: EdgeKind) {
@@ -212,6 +233,7 @@ impl WorldBuilder {
             let w = World {
                 cells: std::mem::take(&mut self.cells),
                 meta: LevelMeta::default(),
+                runtime_portals: Vec::new(),
             };
             let r = vertex_ring(&w, cell, corner);
             self.cells = w.cells;
@@ -253,6 +275,7 @@ impl WorldBuilder {
         World {
             cells: self.cells,
             meta,
+            runtime_portals: Vec::new(),
         }
     }
 
@@ -260,6 +283,7 @@ impl WorldBuilder {
         World {
             cells: self.cells.clone(),
             meta: LevelMeta::default(),
+            runtime_portals: Vec::new(),
         }
     }
 }
@@ -325,7 +349,6 @@ pub struct Port {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AnchorKind {
     Spawn,
-    Exit,
     Showcase,
     Lair,
 }
@@ -352,7 +375,6 @@ pub struct Piece {
 pub struct PieceParams {
     pub size: u32,
     pub twist: f32,
-    pub min_ports: u32,
     pub zone: u8,
     pub floor_mat: u8,
     pub wall_mat: u8,
@@ -365,7 +387,6 @@ impl Default for PieceParams {
         Self {
             size: 3,
             twist: 0.5,
-            min_ports: 2,
             zone: 0,
             floor_mat: mat::CARPET,
             wall_mat: mat::WALLPAPER,
