@@ -1,322 +1,452 @@
 import { useState } from 'react';
 import {
+  ArrowDown,
   ArrowUpRight,
-  Box,
   Check,
   Copy,
-  Cpu,
-  ExternalLink,
-  GitBranch,
-  Layers,
-  Play,
-  Sparkles,
   Terminal,
-  Zap,
 } from 'lucide-react';
 import { LEVELS, type LevelInfo } from './data/catalog';
-import { ManifoldStudioGui } from './components/ManifoldStudioGui';
-import { PortalPhysicsSandbox } from './components/PortalPhysicsSandbox';
-import { AudioCenterMixer } from './components/AudioCenterMixer';
-import { AssetBlueprintExplorer } from './components/AssetBlueprintExplorer';
-import { CliArchitectureBench } from './components/CliArchitectureBench';
+import { Reveal, useScrollMetrics } from './components/Reveal';
+import { StudioShowcase } from './components/StudioShowcase';
+import { MinimalPortalLab } from './components/MinimalPortalLab';
+import { MinimalAudioStage } from './components/MinimalAudioStage';
+import { PbrMarqueeExplorer } from './components/PbrMarqueeExplorer';
 
 const GITHUB_URL = 'https://github.com/BenGoldfeder17/manifold-engine';
 const CLONE_CMD = 'git clone https://github.com/BenGoldfeder17/manifold-engine.git && cd manifold-engine && cargo run -p euclidean-starter';
 
+const CLI_SNIPPETS = [
+  {
+    id: 'playtest',
+    label: 'playtest',
+    cmd: 'cargo run -p manifold-cli -- playtest --script assets/playtests/smoke_test.toml',
+    out: `{ "passed": true, "total_frames": 48, "peak_jump_z": 0.591,
+  "collected_items": ["clearance_card"], "open_doors": ["medbay_bulkhead"], "failures": [] }`,
+  },
+  {
+    id: 'validate',
+    label: 'levels validate',
+    cmd: 'cargo run -p manifold-cli -- levels validate',
+    out: `[OK] euclidean_facility (65 cells) · [OK] scifi_reactor_station (55 cells)
+[OK] medieval_arcane_sanctum (Hybrid) · [OK] non_euclidean_backrooms (Möbius)
+All 6 registered levels in LevelManager passed validation.`,
+  },
+  {
+    id: 'agree',
+    label: 'agree',
+    cmd: 'cargo run -p manifold-cli -- agree --archetype backrooms',
+    out: `CPU/GPU Primary Ray Parity [Vulkan]: 57600/57600 pixels matched (100.00%)
+Max matched distance delta = 0.00001 cells`,
+  },
+  {
+    id: 'bench',
+    label: 'bench',
+    cmd: 'cargo run -p manifold-cli -- bench --size 1920x1080 --frames 30',
+    out: `1920x1080 High RT + FSR/TSR + RCAS (NVIDIA RTX Spark N1X · Vulkan)
+Shader compile: 51.2 ms  ·  Avg frame: 13.44 ms (74.4 FPS)`,
+  },
+];
+
 export function App() {
+  const { scrollY, progress } = useScrollMetrics();
   const [activeLevel, setActiveLevel] = useState<LevelInfo>(LEVELS[0]);
-  const [busVolumes, setBusVolumes] = useState<[number, number, number, number, number]>([
-    0.85, 0.65, 0.55, 0.90, 0.85,
-  ]);
+  const [masterVolume, setMasterVolume] = useState(0.8);
   const [sfxTrigger, setSfxTrigger] = useState<{ slug: string; seq: number } | null>(null);
-  const [copiedClone, setCopiedClone] = useState(false);
+  const [activeCli, setActiveCli] = useState(0);
+  const [copied, setCopied] = useState(false);
 
-  const handleSetBusVolume = (index: number, vol: number) => {
-    setBusVolumes((prev) => {
-      const next = [...prev] as typeof prev;
-      next[index] = vol;
-      return next;
-    });
-  };
-
-  const handleTriggerSfx = (slug: string) => {
+  const triggerSfx = (slug: string) => {
     setSfxTrigger((prev) => ({ slug, seq: (prev?.seq ?? 0) + 1 }));
   };
 
-  return (
-    <div className="min-h-screen bg-[#05080f] text-slate-100 relative overflow-x-hidden">
-      {/* Subtle Ambient Volumetric Backdrops */}
-      <div className="fixed inset-0 pointer-events-none bg-grid-pattern opacity-45" />
-      <div className="fixed -top-48 left-1/2 -translate-x-1/2 w-[920px] h-[420px] rounded-full bg-cyan-500/12 blur-[140px] pointer-events-none" />
-      <div className="fixed top-[42%] -right-40 w-[560px] h-[560px] rounded-full bg-purple-600/10 blur-[150px] pointer-events-none" />
+  // Smooth scroll-linked hero parallax transforms
+  const heroScale = 1 + Math.min(scrollY * 0.00022, 0.16);
+  const heroShiftY = Math.min(scrollY * 0.22, 160);
+  const heroContentOpacity = Math.max(0, 1 - scrollY / 520);
+  const navSolid = scrollY > 40;
 
-      {/* Sticky Top Navbar */}
-      <header className="sticky top-0 z-50 backdrop-blur-xl bg-[#05080f]/82 border-b border-slate-800/80">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
-          <a href="#" className="flex items-center gap-2.5 group">
-            <img src="/favicon.svg" alt="Manifold Engine" className="w-8 h-8" />
-            <div className="leading-tight">
-              <div className="font-display font-bold text-white text-sm sm:text-base tracking-tight flex items-center gap-1.5">
-                MANIFOLD ENGINE
-                <span className="hidden sm:inline text-[10px] font-mono px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-400/30">
-                  v0.1.0
-                </span>
-              </div>
-              <div className="text-[10px] font-mono text-slate-400">manifoldengine.dev</div>
-            </div>
+  const cli = CLI_SNIPPETS[activeCli];
+
+  return (
+    <div className="min-h-screen bg-[#030509] text-slate-100 selection:bg-sky-400/30 selection:text-white">
+      {/* Ultra-Thin Reading Progress Bar */}
+      <div className="fixed top-0 inset-x-0 h-[2px] z-[60] pointer-events-none bg-white/[0.04]">
+        <div
+          className="h-full bg-gradient-to-r from-sky-400 via-cyan-300 to-white origin-left"
+          style={{ transform: `scaleX(${progress})` }}
+        />
+      </div>
+
+      {/* Whisper-Clean Floating Header */}
+      <header
+        className={`fixed top-0 inset-x-0 z-50 transition-all duration-500 ${
+          navSolid
+            ? 'bg-[#030509]/80 backdrop-blur-xl border-b border-white/[0.07]'
+            : 'bg-transparent border-b border-transparent'
+        }`}
+      >
+        <div className="max-w-6xl mx-auto px-6 h-16 flex items-center justify-between">
+          <a href="#" className="flex items-center gap-2.5">
+            <img src="/favicon.svg" alt="" className="w-7 h-7" />
+            <span className="font-display font-bold text-sm tracking-tight text-white">
+              MANIFOLD
+            </span>
           </a>
 
-          <nav className="hidden md:flex items-center gap-6 text-xs font-mono text-slate-300">
-            <a href="#studio" className="hover:text-cyan-300 transition">Studio GUI</a>
-            <a href="#physics" className="hover:text-purple-300 transition">Non-Euclidean Lab</a>
-            <a href="#audio" className="hover:text-emerald-300 transition">Audio Center</a>
-            <a href="#assets" className="hover:text-sky-300 transition">218 Assets</a>
-            <a href="#architecture" className="hover:text-amber-300 transition">CLI & RHI</a>
+          <nav className="hidden md:flex items-center gap-8 text-xs text-slate-400">
+            <a href="#studio" className="hover:text-white transition">Studio</a>
+            <a href="#physics" className="hover:text-white transition">Physics</a>
+            <a href="#audio" className="hover:text-white transition">Audio</a>
+            <a href="#assets" className="hover:text-white transition">Assets</a>
+            <a href="#hardware" className="hover:text-white transition">RHI & CLI</a>
           </nav>
 
-          <div className="flex items-center gap-2">
+          <a
+            href={GITHUB_URL}
+            target="_blank"
+            rel="noreferrer"
+            className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full bg-white text-slate-950 hover:bg-slate-200 text-xs font-semibold transition"
+          >
+            GitHub
+            <ArrowUpRight className="w-3.5 h-3.5" />
+          </a>
+        </div>
+      </header>
+
+      {/* FULL-BLEED CINEMATIC PARALLAX HERO */}
+      <section className="relative min-h-[96vh] flex items-center justify-center overflow-hidden">
+        {/* Parallax Ray-Traced Backdrop */}
+        <div
+          className="absolute inset-0 will-change-transform"
+          style={{
+            transform: `translate3d(0, ${heroShiftY}px, 0) scale(${heroScale})`,
+          }}
+        >
+          <img
+            src="/renders/scifi_reactor_station.png"
+            alt="Manifold Engine real-time ray-traced scene"
+            className="w-full h-full object-cover opacity-50"
+          />
+        </div>
+
+        {/* Studio Vignette Gradient */}
+        <div className="absolute inset-0 bg-gradient-to-b from-[#030509]/70 via-[#030509]/50 to-[#030509]" />
+        <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_center,rgba(56,189,248,0.12)_0%,rgba(3,5,9,0.75)_72%)]" />
+
+        {/* Centered Monumental Typography */}
+        <div
+          className="relative z-10 max-w-4xl mx-auto px-6 text-center space-y-7 pt-16 will-change-transform"
+          style={{
+            opacity: heroContentOpacity,
+            transform: `translate3d(0, ${scrollY * 0.12}px, 0)`,
+          }}
+        >
+          <div className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-white/[0.06] backdrop-blur-md border border-white/10 text-[11px] font-mono text-slate-200">
+            <span className="w-1.5 h-1.5 rounded-full bg-sky-400" />
+            MANIFOLD ENGINE v0.1 · PURE RUST
+          </div>
+
+          <h1 className="text-5xl sm:text-7xl lg:text-[5.25rem] font-display font-bold text-white leading-[0.98] tracking-[-0.04em]">
+            Ray-Traced Worlds.
+            <br />
+            <span className="bg-gradient-to-b from-white via-slate-200 to-slate-500 bg-clip-text text-transparent">
+              Built for LLMs.
+            </span>
+          </h1>
+
+          <p className="text-base sm:text-xl text-slate-300 max-w-2xl mx-auto font-normal leading-relaxed">
+            An Unreal-inspired Rust 3D game engine uniting Euclidean &amp; Non-Euclidean geometry,
+            portal-aware 3D physics, multi-vendor ray tracing, and 218 starter assets — zero GUI editor required.
+          </p>
+
+          <div className="flex flex-wrap items-center justify-center gap-3.5 pt-2">
             <a
               href={GITHUB_URL}
               target="_blank"
               rel="noreferrer"
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs font-mono text-slate-200 transition"
+              className="inline-flex items-center gap-2 px-7 py-3.5 rounded-full bg-white hover:bg-slate-200 text-slate-950 text-sm font-semibold transition shadow-[0_0_40px_rgba(255,255,255,0.2)]"
             >
-              <GitBranch className="w-3.5 h-3.5 text-cyan-400" />
-              <span>GitHub</span>
-              <ExternalLink className="w-3 h-3 text-slate-400" />
+              Clone on GitHub
+              <ArrowUpRight className="w-4 h-4" />
             </a>
             <a
               href="#studio"
-              className="hidden sm:flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-cyan-400 hover:bg-cyan-300 text-slate-950 text-xs font-mono font-bold transition"
+              className="inline-flex items-center gap-2 px-7 py-3.5 rounded-full bg-white/[0.07] hover:bg-white/[0.14] backdrop-blur-md border border-white/15 text-white text-sm font-medium transition"
             >
-              <Play className="w-3.5 h-3.5 fill-current" />
-              Try Studio GUI
+              Interactive Studio
             </a>
           </div>
         </div>
-      </header>
 
-      {/* Main Content */}
-      <main className="relative z-10 max-w-7xl mx-auto px-4 sm:px-6 pt-12 pb-24 space-y-20">
-        {/* HERO SECTION */}
-        <section className="text-center max-w-4xl mx-auto space-y-6 pt-4">
-          <div className="inline-flex flex-wrap items-center justify-center gap-2 px-3.5 py-1.5 rounded-full bg-cyan-950/50 border border-cyan-400/30 text-xs font-mono text-cyan-200">
-            <Sparkles className="w-3.5 h-3.5 text-cyan-300" />
-            <span>PURE RUST 2024</span>
-            <span className="text-slate-600">·</span>
-            <span>EUCLIDEAN & NON-EUCLIDEAN RAY TRACING</span>
-            <span className="text-slate-600">·</span>
-            <span>DLSS · FSR+RCAS · APPLE METAL</span>
-          </div>
+        {/* Gentle Scroll Cue */}
+        <a
+          href="#studio"
+          style={{ opacity: Math.max(0, 1 - scrollY / 220) }}
+          className="absolute bottom-8 left-1/2 -translate-x-1/2 flex flex-col items-center gap-2 text-[11px] font-mono text-slate-400 hover:text-white transition"
+        >
+          <span>SCROLL</span>
+          <ArrowDown className="w-4 h-4 animate-bounce" />
+        </a>
+      </section>
 
-          <h1 className="text-4xl sm:text-6xl font-display font-bold tracking-tight text-white leading-[1.06]">
-            The Unreal-Class Rust 3D Engine{' '}
-            <span className="bg-gradient-to-r from-cyan-300 via-sky-300 to-purple-400 bg-clip-text text-transparent">
-              Built for LLMs to Build On
-            </span>
-          </h1>
-
-          <p className="text-base sm:text-lg text-slate-300 max-w-3xl mx-auto leading-relaxed">
-            Clone the repo and ship real ray-traced 3D games in minutes — no bloated GUI editor required.
-            Powered by unified Euclidean & Non-Euclidean portal geometry, a 3D portal physics engine,
-            dynamic colored lighting, 5-bus Audio Center, Level Manager, deterministic playtest CLI, and a
-            218-file Starter Content Pack.
-          </p>
-
-          {/* Clone Command Bar */}
-          <div className="max-w-3xl mx-auto pt-2">
-            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 p-2 rounded-xl bg-[#070d18] border border-slate-700/80 shadow-2xl">
-              <div className="flex-1 flex items-center gap-2.5 px-3 py-2 text-left font-mono text-xs text-cyan-200 overflow-x-auto whitespace-nowrap">
-                <Terminal className="w-4 h-4 text-emerald-400 shrink-0" />
-                <span>{CLONE_CMD}</span>
-              </div>
-              <button
-                onClick={() => {
-                  void navigator.clipboard?.writeText(CLONE_CMD);
-                  setCopiedClone(true);
-                  setTimeout(() => setCopiedClone(false), 1800);
-                }}
-                className="shrink-0 flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-cyan-400 hover:bg-cyan-300 text-slate-950 font-mono text-xs font-bold transition cursor-pointer"
-              >
-                {copiedClone ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                {copiedClone ? 'Copied!' : 'Copy Quick-Start'}
-              </button>
+      {/* MAIN EDITORIAL FLOW */}
+      <main className="relative z-10">
+        {/* ACT I: MUSEUM-GRADE INTERACTIVE ENGINE GUI */}
+        <section id="studio" className="max-w-6xl mx-auto px-6 py-28 sm:py-36 scroll-mt-12 space-y-12">
+          <Reveal className="max-w-2xl space-y-4">
+            <div className="text-xs font-mono text-sky-400 uppercase tracking-[0.2em]">
+              01 · Live Engine Viewport &amp; UI
             </div>
-          </div>
+            <h2 className="text-3xl sm:text-5xl font-display font-bold text-white leading-[1.06]">
+              Real GPU ray tracing. Live native HUD &amp; menus.
+            </h2>
+            <p className="text-base text-slate-400 leading-relaxed">
+              Every frame below was traced natively by Manifold&apos;s WGSL pipeline. Drag across the
+              viewport to compare final lighting against World Normals and Diffuse GI, switch all 6
+              levels, or test the interactive Rust UI and 48-frame playtest runner.
+            </p>
+          </Reveal>
 
-          {/* 4 Verified Telemetry Pillars */}
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 pt-4 text-left">
+          <Reveal delayMs={120}>
+            <StudioShowcase
+              activeLevel={activeLevel}
+              onSelectLevel={setActiveLevel}
+              masterVolume={masterVolume}
+              onMasterVolumeChange={setMasterVolume}
+              onTriggerSfx={triggerSfx}
+            />
+          </Reveal>
+        </section>
+
+        {/* OPEN MONUMENT METRICS STRIP (NO HEAVY CARDS) */}
+        <section className="border-y border-white/[0.06] bg-white/[0.012]">
+          <div className="max-w-6xl mx-auto px-6 py-20 grid grid-cols-2 lg:grid-cols-4 gap-10">
             {[
-              { icon: Box, value: '218 Files', label: 'Starter Content Pack', sub: '40 .glb · 32 PBR · 28 WAV · 6 Levels', color: 'text-cyan-300' },
-              { icon: Zap, value: '100.00%', label: 'CPU / GPU Ray Parity', sub: '57,600/57,600 px (<0.00001 delta)', color: 'text-emerald-300' },
-              { icon: Cpu, value: '74.4 FPS', label: '1080p High RT + FSR', sub: '51.2 ms shader compile (Blackwell)', color: 'text-purple-300' },
-              { icon: Layers, value: '15 Crates', label: 'Zero-Warning Workspace', sub: '#![forbid(unsafe_code)] · 24/24 Tests', color: 'text-amber-300' },
-            ].map((s) => (
-              <div
-                key={s.label}
-                className="p-4 rounded-xl bg-slate-950/75 border border-slate-800/90 hover:border-slate-700 transition"
-              >
-                <div className="flex items-center justify-between mb-1.5">
-                  <span className={`text-xl font-display font-bold ${s.color}`}>{s.value}</span>
-                  <s.icon className="w-4 h-4 text-slate-500" />
+              ['100.00%', 'CPU / GPU Primary Ray Parity'],
+              ['74.4 FPS', '1080p High RT · 51 ms Compile'],
+              ['218 Files', 'GLB · PBR Maps · WAV · Blueprints'],
+              ['15 Crates', 'Pure Rust · #![forbid(unsafe_code)]'],
+            ].map(([num, label], i) => (
+              <Reveal key={label} delayMs={i * 80} className="space-y-1.5">
+                <div className="text-3xl sm:text-4xl font-display font-bold text-white tracking-tight">
+                  {num}
                 </div>
-                <div className="text-xs font-semibold text-white">{s.label}</div>
-                <div className="text-[11px] font-mono text-slate-400 mt-0.5">{s.sub}</div>
-              </div>
+                <div className="text-xs text-slate-400">{label}</div>
+              </Reveal>
             ))}
           </div>
         </section>
 
-        {/* SECTION 1: INTERACTIVE MANIFOLD STUDIO WEB GUI */}
-        <section id="studio" className="scroll-mt-24 space-y-4">
-          <div className="flex flex-wrap items-end justify-between gap-4">
-            <div>
-              <span className="text-xs font-mono text-cyan-300 uppercase tracking-widest">
-                01 · Interactive Engine GUI & Live Ray-Traced Renders
-              </span>
-              <h2 className="text-2xl sm:text-3xl font-display font-bold text-white mt-1">
-                Operate Manifold Engine&apos;s Live HUD, Menus, G-Buffer & Playtester
+        {/* ACT II: GEOMETRY & 3D PORTAL PHYSICS */}
+        <section id="physics" className="max-w-6xl mx-auto px-6 py-28 sm:py-36 scroll-mt-12">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-12 lg:gap-16 items-center">
+            <Reveal className="lg:col-span-5 space-y-6">
+              <div className="text-xs font-mono text-sky-400 uppercase tracking-[0.2em]">
+                02 · Portal-Aware 3D Physics
+              </div>
+              <h2 className="text-3xl sm:text-5xl font-display font-bold text-white leading-[1.06]">
+                Euclidean precision. Impossible geometry.
               </h2>
-            </div>
-            <p className="text-xs sm:text-sm text-slate-400 max-w-lg">
-              Every render below was ray-traced natively by Manifold Engine&apos;s WGSL pipeline. Drag the
-              split-screen divider to inspect World Normals & Diffuse GI, open Pause/Settings menus, or run
-              the 48-frame deterministic playtest live.
-            </p>
+              <p className="text-base text-slate-400 leading-relaxed">
+                Build sunlit R³ facilities or bend space into 5-fold cone singularities, Möbius
+                mirror loops, and TARDIS pocket rooms. Characters jump with coyote time, rigid bodies
+                bounce across portals, and swept projectiles invert chirality automatically.
+              </p>
+              <ul className="space-y-2.5 pt-2 text-sm text-slate-300">
+                <li className="flex items-center gap-3">
+                  <span className="w-1.5 h-1.5 rounded-full bg-sky-400" />
+                  Character gravity, jump buffering &amp; ledge stepping
+                </li>
+                <li className="flex items-center gap-3">
+                  <span className="w-1.5 h-1.5 rounded-full bg-sky-400" />
+                  Swept portal-crossing projectiles &amp; radial shockwaves
+                </li>
+                <li className="flex items-center gap-3">
+                  <span className="w-1.5 h-1.5 rounded-full bg-sky-400" />
+                  Declarative triggers, lockable doors &amp; blueprint rules
+                </li>
+              </ul>
+            </Reveal>
+
+            <Reveal delayMs={140} className="lg:col-span-7">
+              <MinimalPortalLab onTriggerSfx={triggerSfx} />
+            </Reveal>
           </div>
-          <ManifoldStudioGui
-            activeLevel={activeLevel}
-            onSelectLevel={setActiveLevel}
-            busVolumes={busVolumes}
-            onSetBusVolume={handleSetBusVolume}
-            onTriggerSfx={handleTriggerSfx}
-          />
         </section>
 
-        {/* SECTION 2: NON-EUCLIDEAN GEOMETRY & 3D PORTAL PHYSICS LAB */}
-        <section id="physics" className="scroll-mt-24 space-y-4">
-          <div className="flex flex-wrap items-end justify-between gap-4">
-            <div>
-              <span className="text-xs font-mono text-purple-300 uppercase tracking-widest">
-                02 · Portal-Aware 3D Physics & Non-Euclidean Topology
-              </span>
-              <h2 className="text-2xl sm:text-3xl font-display font-bold text-white mt-1">
-                Unified Euclidean R³ & Impossible Spaces — One Physics & Ray Pipeline
+        {/* ACT III: LIVE AUDIO CENTER */}
+        <section id="audio" className="max-w-6xl mx-auto px-6 py-28 sm:py-36 scroll-mt-12 border-t border-white/[0.06]">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-12 lg:gap-16 items-center">
+            <Reveal delayMs={120} className="lg:col-span-7 order-2 lg:order-1">
+              <MinimalAudioStage
+                masterVolume={masterVolume}
+                onMasterVolumeChange={setMasterVolume}
+                externalSfxTrigger={sfxTrigger}
+              />
+            </Reveal>
+
+            <Reveal className="lg:col-span-5 order-1 lg:order-2 space-y-6">
+              <div className="text-xs font-mono text-sky-400 uppercase tracking-[0.2em]">
+                03 · Audio Center
+              </div>
+              <h2 className="text-3xl sm:text-5xl font-display font-bold text-white leading-[1.06]">
+                Sound that travels through portals.
               </h2>
-            </div>
-            <p className="text-xs sm:text-sm text-slate-400 max-w-lg">
-              Characters jump with coyote time, crates collide & bounce across Möbius seams, swept
-              projectiles invert chirality through mirror portals, and radial explosions launch debris.
-            </p>
+              <p className="text-base text-slate-400 leading-relaxed">
+                Five submix buses, dual-deck equal-power soundtrack crossfading, automatic sidechain
+                ducking, and adaptive AI pursuit tracks — pre-loaded with 28 `.wav` soundtracks and
+                spatial effects you can audition right here.
+              </p>
+              <div className="pt-2 flex flex-wrap gap-2 text-xs font-mono text-slate-400">
+                {['Master', 'Music', 'Ambience', 'Spatial SFX', 'UI'].map((b) => (
+                  <span key={b} className="px-3 py-1 rounded-full border border-white/[0.08] bg-white/[0.02]">
+                    {b}
+                  </span>
+                ))}
+              </div>
+            </Reveal>
           </div>
-          <PortalPhysicsSandbox onTriggerSfx={handleTriggerSfx} />
         </section>
 
-        {/* SECTION 3: LIVE AUDIO CENTER 5-BUS MIXER */}
-        <section id="audio" className="scroll-mt-24 space-y-4">
-          <div className="flex flex-wrap items-end justify-between gap-4">
-            <div>
-              <span className="text-xs font-mono text-emerald-300 uppercase tracking-widest">
-                03 · Centralized Audio Center (`manifold-audio`)
-              </span>
-              <h2 className="text-2xl sm:text-3xl font-display font-bold text-white mt-1">
-                5-Bus Submix, Dual-Deck Crossfades & Real Synthesized .WAV Soundtracks
+        {/* ACT IV: 218 STARTER ASSETS MARQUEE */}
+        <section id="assets" className="py-28 sm:py-36 scroll-mt-12 border-t border-white/[0.06] space-y-12">
+          <div className="max-w-6xl mx-auto px-6">
+            <Reveal className="max-w-2xl space-y-4">
+              <div className="text-xs font-mono text-sky-400 uppercase tracking-[0.2em]">
+                04 · 218-File Starter Content Pack
+              </div>
+              <h2 className="text-3xl sm:text-5xl font-display font-bold text-white leading-[1.06]">
+                Materials, models &amp; blueprints ready out of the box.
               </h2>
-            </div>
-            <p className="text-xs sm:text-sm text-slate-400 max-w-lg">
-              Wired directly to Manifold Engine&apos;s actual baked `.wav` music tracks and SFX via the
-              browser Web Audio API — including sidechain ducking and adaptive AI pursuit music.
-            </p>
+              <p className="text-base text-slate-400 leading-relaxed">
+                Click any baked PBR material below to inspect its Albedo, Normal, and ORM maps — or
+                drop your own `.glb` meshes and `_albedo.png` overrides into `assets/` with zero wiring.
+              </p>
+            </Reveal>
           </div>
-          <AudioCenterMixer
-            busVolumes={busVolumes}
-            onSetBusVolume={handleSetBusVolume}
-            externalSfxTrigger={sfxTrigger}
-          />
+
+          <Reveal delayMs={100}>
+            <PbrMarqueeExplorer />
+          </Reveal>
         </section>
 
-        {/* SECTION 4: 218-FILE STARTER CONTENT & BLUEPRINT INSPECTOR */}
-        <section id="assets" className="scroll-mt-24 space-y-4">
-          <div className="flex flex-wrap items-end justify-between gap-4">
-            <div>
-              <span className="text-xs font-mono text-sky-300 uppercase tracking-widest">
-                04 · Unreal-Style Starter Content & Declarative Blueprints
-              </span>
-              <h2 className="text-2xl sm:text-3xl font-display font-bold text-white mt-1">
-                Inspect All 32 PBR Materials, 40 `.glb` Models & TOML Level Rules
-              </h2>
+        {/* ACT V: MULTI-VENDOR HARDWARE & HEADLESS LLM CLI */}
+        <section id="hardware" className="max-w-6xl mx-auto px-6 py-28 sm:py-36 scroll-mt-12 border-t border-white/[0.06] space-y-14">
+          <Reveal className="max-w-2xl space-y-4">
+            <div className="text-xs font-mono text-sky-400 uppercase tracking-[0.2em]">
+              05 · Multi-Vendor RHI &amp; Headless CLI
             </div>
-            <p className="text-xs sm:text-sm text-slate-400 max-w-lg">
-              Drop any `.glb` into `assets/meshes/` or custom `_albedo/_normal/_orm.png` into
-              `assets/textures/custom/` — Manifold loads, builds SAH BVHs, and ray-traces them automatically.
-            </p>
-          </div>
-          <AssetBlueprintExplorer />
-        </section>
-
-        {/* SECTION 5: HEADLESS CLI, MULTI-VENDOR GPU & 15-CRATE ARCHITECTURE */}
-        <section id="architecture" className="scroll-mt-24 space-y-4">
-          <div className="flex flex-wrap items-end justify-between gap-4">
-            <div>
-              <span className="text-xs font-mono text-amber-300 uppercase tracking-widest">
-                05 · Headless LLM Tooling & Multi-Vendor RHI
-              </span>
-              <h2 className="text-2xl sm:text-3xl font-display font-bold text-white mt-1">
-                Clone-and-Build Architecture Across Windows, Linux & Apple Silicon
-              </h2>
-            </div>
-          </div>
-          <CliArchitectureBench />
-        </section>
-
-        {/* FINAL CTA BANNER */}
-        <section className="glass-panel rounded-2xl p-8 sm:p-10 text-center border border-cyan-500/25 relative overflow-hidden">
-          <div className="absolute inset-0 bg-gradient-to-r from-cyan-500/8 via-transparent to-purple-500/10 pointer-events-none" />
-          <div className="relative z-10 max-w-2xl mx-auto space-y-4">
-            <h2 className="text-2xl sm:text-4xl font-display font-bold text-white">
-              Ready to Build Your Next 3D World?
+            <h2 className="text-3xl sm:text-5xl font-display font-bold text-white leading-[1.06]">
+              Every GPU. Zero editor overhead.
             </h2>
-            <p className="text-sm sm:text-base text-slate-300">
-              Clone Manifold Engine from GitHub, point your favorite LLM coding agent at{' '}
-              <code className="text-cyan-300">AGENTS.md</code>, and start building ray-traced Euclidean or
-              Non-Euclidean games immediately.
+            <p className="text-base text-slate-400 leading-relaxed">
+              Native DX12, Vulkan, and Apple Metal built cleanly on `wgpu`. LLMs validate topology,
+              run scripted physics playtests, and capture G-buffer renders directly from the terminal.
             </p>
-            <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
-              <a
-                href={GITHUB_URL}
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-cyan-400 hover:bg-cyan-300 text-slate-950 font-mono text-xs sm:text-sm font-bold transition"
-              >
-                Clone on GitHub
-                <ArrowUpRight className="w-4 h-4" />
-              </a>
-              <a
-                href="#studio"
-                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 font-mono text-xs sm:text-sm transition"
-              >
-                Back to Studio GUI
-              </a>
-            </div>
+          </Reveal>
+
+          {/* Clean Minimal 4-Tile Hardware Grid */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            {[
+              { name: 'NVIDIA RTX', api: 'DX12 · Vulkan', detail: 'Native DLSS Super Resolution & DLAA (NGX) + WGSL TSR fallback.' },
+              { name: 'AMD Radeon', api: 'Vulkan · DX12', detail: 'Cross-vendor WGSL FSR/TSR temporal upscaler + FidelityFX RCAS.' },
+              { name: 'Apple Silicon', api: 'Metal Native', detail: 'M1–M4+ Metal TSR within strict 32B/sample tile memory limits.' },
+              { name: 'Intel Arc / Xe', api: 'Vulkan · DX12', detail: '100% compliant with universal wgpu::Limits::default() (8 storage buffers).' },
+            ].map((hw, i) => (
+              <Reveal key={hw.name} delayMs={i * 70}>
+                <div className="h-full surface-card rounded-2xl p-6 space-y-3">
+                  <div className="text-xs font-mono text-sky-400">{hw.api}</div>
+                  <div className="text-lg font-display font-bold text-white">{hw.name}</div>
+                  <p className="text-xs text-slate-400 leading-relaxed">{hw.detail}</p>
+                </div>
+              </Reveal>
+            ))}
           </div>
+
+          {/* Single Ultra-Clean CLI Preview Card */}
+          <Reveal delayMs={120}>
+            <div className="surface-card rounded-3xl overflow-hidden">
+              <div className="px-6 py-4 border-b border-white/[0.06] flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2 text-xs font-mono text-slate-400">
+                  <Terminal className="w-4 h-4 text-sky-400" />
+                  <span>manifold-cli</span>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {CLI_SNIPPETS.map((s, i) => (
+                    <button
+                      key={s.id}
+                      onClick={() => setActiveCli(i)}
+                      className={`px-3 py-1 rounded-full text-xs font-mono transition cursor-pointer ${
+                        activeCli === i
+                          ? 'bg-white text-slate-950 font-semibold'
+                          : 'text-slate-400 hover:text-white bg-white/[0.03]'
+                      }`}
+                    >
+                      {s.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="p-6 font-mono text-xs space-y-3 bg-[#04070e]">
+                <div className="text-sky-300">
+                  <span className="text-slate-500 mr-2">$</span>
+                  {cli.cmd}
+                </div>
+                <pre className="text-slate-300 leading-relaxed overflow-x-auto">{cli.out}</pre>
+              </div>
+            </div>
+          </Reveal>
+        </section>
+
+        {/* FINALE CTA */}
+        <section className="max-w-4xl mx-auto px-6 py-32 text-center space-y-8 border-t border-white/[0.06]">
+          <Reveal className="space-y-5">
+            <h2 className="text-4xl sm:text-6xl font-display font-bold text-white tracking-tight">
+              Clone. Prompt. Ship.
+            </h2>
+            <p className="text-base text-slate-400 max-w-xl mx-auto">
+              Point your LLM coding agent at <code className="text-slate-200">AGENTS.md</code> and
+              start building ray-traced 3D games in pure Rust today.
+            </p>
+          </Reveal>
+
+          <Reveal delayMs={100}>
+            <div className="max-w-2xl mx-auto flex flex-col sm:flex-row items-center gap-2 p-2 rounded-2xl surface-card">
+              <div className="flex-1 px-4 py-2 text-left font-mono text-xs text-slate-300 overflow-x-auto whitespace-nowrap w-full">
+                {CLONE_CMD}
+              </div>
+              <button
+                onClick={() => {
+                  void navigator.clipboard?.writeText(CLONE_CMD);
+                  setCopied(true);
+                  setTimeout(() => setCopied(false), 1600);
+                }}
+                className="shrink-0 w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-white hover:bg-slate-200 text-slate-950 text-xs font-semibold transition cursor-pointer"
+              >
+                {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                {copied ? 'Copied' : 'Copy Command'}
+              </button>
+            </div>
+          </Reveal>
         </section>
       </main>
 
-      {/* Footer */}
-      <footer className="border-t border-slate-800/80 bg-[#04070d]">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 py-8 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs font-mono text-slate-400">
+      {/* Whisper-Quiet Footer */}
+      <footer className="border-t border-white/[0.06]">
+        <div className="max-w-6xl mx-auto px-6 py-10 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-slate-500">
           <div className="flex items-center gap-2.5">
-            <img src="/favicon.svg" alt="" className="w-5 h-5" />
-            <span>
-              <b className="text-slate-200">manifoldengine.dev</b> · Manifold Engine v0.1.0 (MIT / Apache-2.0)
-            </span>
+            <img src="/favicon.svg" alt="" className="w-5 h-5 opacity-80" />
+            <span>manifoldengine.dev · MIT / Apache-2.0</span>
           </div>
-          <div className="flex items-center gap-5">
-            <span>Hosted on Cloudflare Pages</span>
-            <a href={GITHUB_URL} target="_blank" rel="noreferrer" className="text-cyan-300 hover:text-cyan-200">
-              github.com/BenGoldfeder17/manifold-engine
-            </a>
-          </div>
+          <a
+            href={GITHUB_URL}
+            target="_blank"
+            rel="noreferrer"
+            className="hover:text-white transition font-mono"
+          >
+            github.com/BenGoldfeder17/manifold-engine
+          </a>
         </div>
       </footer>
     </div>
