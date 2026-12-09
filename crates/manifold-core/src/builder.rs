@@ -233,6 +233,7 @@ impl WorldBuilder {
             let w = World {
                 cells: std::mem::take(&mut self.cells),
                 meta: LevelMeta::default(),
+                runtime_portals: Vec::new(),
             };
             let r = vertex_ring(&w, cell, corner);
             self.cells = w.cells;
@@ -274,6 +275,7 @@ impl WorldBuilder {
         World {
             cells: self.cells,
             meta,
+            runtime_portals: Vec::new(),
         }
     }
 
@@ -281,6 +283,7 @@ impl WorldBuilder {
         World {
             cells: self.cells.clone(),
             meta: LevelMeta::default(),
+            runtime_portals: Vec::new(),
         }
     }
 }

@@ -748,6 +748,9 @@ impl Default for LevelMeta {
 pub struct World {
     pub cells: Vec<Cell>,
     pub meta: LevelMeta,
+    /// Portals opened at runtime with [`World::glue_runtime`], with the edges they replaced.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runtime_portals: Vec<crate::portal::RuntimePortal>,
 }
 
 impl World {

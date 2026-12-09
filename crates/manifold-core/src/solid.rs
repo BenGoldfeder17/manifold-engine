@@ -183,7 +183,8 @@ pub fn prop_blocks(kind: u8) -> bool {
     kind != prop::NONE
 }
 
-fn edge_floor_z(cell: &Cell, e: u8) -> f32 {
+/// Floor height at the midpoint of edge `e`.
+pub fn edge_floor_z(cell: &Cell, e: u8) -> f32 {
     let m = edge_point(e, 0.0, 0.5);
     cell.floor.at(m[0], m[1])
 }

@@ -22,6 +22,7 @@ pub mod consts;
 pub mod gpu;
 pub mod march;
 pub mod motion;
+pub mod portal;
 pub mod rng;
 pub mod solid;
 pub mod topo;
@@ -38,6 +39,7 @@ pub use builder::{Anchor, AnchorKind, Patch, Piece, PieceFn, PieceParams, Port, 
 pub use gpu::{GpuCell, LIGHTS_PER_CELL, LightBake, LightRef, pack_cell, pack_cells};
 pub use march::{Hit, Surf, clear_line, march};
 pub use motion::{Body, Moved, can_stand, try_move};
+pub use portal::{GlueHandle, RuntimePortal};
 pub use rng::Rng;
 pub use topo::{
     EDGE_A, EDGE_N, EDGE_T, EuclideanEmbedding, Unfolded, V2, Xf, edge_xf, find_relative_xf,
