@@ -5,14 +5,15 @@
 //! `walk_distances_to` portal locomotion primitives as the player.
 
 use manifold_core::consts::{BODY_H, BODY_R};
+use manifold_core::march::clear_line;
 use manifold_core::motion::{Body, try_move};
 use manifold_core::rng::Rng;
 use manifold_core::topo::{Unfolded, pass_walk};
 use manifold_core::validate::walk_distances_to;
 use manifold_core::world::{
-    DialogueNodeDef, NpcBehavior, NpcDisposition, NpcRole, NpcSpawnDef, Pose, World,
+    DialogueNodeDef, NpcBehavior, NpcDisposition, NpcRole, NpcSpawnDef, NpcTuning, Pose, World,
 };
-use manifold_physics::BodyId;
+use manifold_physics::{BodyId, DEFAULT_EXPLOSION_DAMAGE, Projectile};
 use manifold_ui::{UiDialogueChoice, UiDialogueView};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -54,7 +55,9 @@ pub struct NpcEntity {
     pub disposition: NpcDisposition,
     pub behavior: NpcBehavior,
     pub pose: Pose,
+    /// Spawn pose; `GuardPost` NPCs walk back here when the player is not near.
     pub home_pose: Pose,
+    /// Height of the NPC's feet above the floor (hover height plus bob for flying NPCs).
     pub z_offset: f32,
     pub scale: f32,
     pub mesh_asset: String,
@@ -77,12 +80,39 @@ pub struct NpcEntity {
     pub anim_time: f32,
     pub highlight_timer: f32,
     pub talked_count: u32,
+    /// Seconds until the next melee hit or ranged shot.
     pub attack_cooldown: f32,
     pub body_id: Option<BodyId>,
+    /// Walkable-path distance (cells) within which an out-of-sight hostile hunts the player.
+    pub chase_cells: u32,
+    /// Melee damage per hit.
+    pub melee_damage: f32,
+    /// Seconds between melee hits.
+    pub attack_interval: f32,
+    /// Distance (cells) a `Ranged` NPC tries to keep from the player.
+    pub ranged_range: f32,
+    /// Seconds between `Ranged` shots.
+    pub ranged_cooldown: f32,
+    pub projectile_speed: f32,
+    pub projectile_damage: f32,
+    pub projectile_radius: f32,
+    pub projectile_explosion_radius: f32,
+    /// Hover height above the floor (`0.0` = walking NPC).
+    pub hover: f32,
+    /// Hitbox cylinder radius in cells.
+    pub hitbox_radius: f32,
+    /// Hitbox cylinder height in cells.
+    pub hitbox_height: f32,
+    /// Seconds until a wandering NPC picks a new heading.
+    pub wander_timer: f32,
+    /// Current wander heading (radians, in the NPC's chart).
+    pub wander_heading: f32,
 }
 
 impl NpcEntity {
     pub fn from_spawn_def(def: &NpcSpawnDef) -> Self {
+        let t: &NpcTuning = &def.tuning;
+        let hover = t.hover.max(0.0);
         Self {
             id: def.id.clone(),
             name: def.name.clone(),
@@ -93,7 +123,7 @@ impl NpcEntity {
             behavior: def.behavior,
             pose: def.pose,
             home_pose: def.pose,
-            z_offset: 0.0,
+            z_offset: hover,
             scale: def.scale,
             mesh_asset: def.mesh_asset.clone(),
             health: def.health.max(1.0),
@@ -117,6 +147,26 @@ impl NpcEntity {
             talked_count: 0,
             attack_cooldown: 0.0,
             body_id: None,
+            chase_cells: t.chase_cells,
+            melee_damage: t.melee_damage.max(0.0),
+            attack_interval: t.attack_interval.max(0.05),
+            ranged_range: t.ranged_range.max(0.5),
+            ranged_cooldown: t.ranged_cooldown.max(0.05),
+            projectile_speed: t.projectile_speed.max(0.5),
+            projectile_damage: t.projectile_damage.max(0.0),
+            projectile_radius: t.projectile_radius.clamp(0.01, 0.5),
+            projectile_explosion_radius: t.projectile_explosion_radius.max(0.0),
+            hover,
+            hitbox_radius: t
+                .hitbox_radius
+                .unwrap_or_else(|| (0.20 * def.scale).clamp(0.14, 0.30))
+                .max(0.05),
+            hitbox_height: t
+                .hitbox_height
+                .unwrap_or_else(|| (0.95 * def.scale).clamp(0.55, 1.30))
+                .max(0.1),
+            wander_timer: 0.0,
+            wander_heading: def.pose.yaw,
         }
     }
 
@@ -151,14 +201,30 @@ impl NpcEntity {
             NpcBehavior::GuardPost => "On Guard",
             NpcBehavior::Flee => "Fleeing",
             NpcBehavior::ChaseHostile => "Pursuing",
+            NpcBehavior::Ranged => "Sniping",
         }
     }
 
+    /// The dialogue node with exactly this id (no fallback; see [`NpcEntity::start_node_id`]).
     pub fn dialogue_node(&self, node_id: &str) -> Option<&DialogueNodeDef> {
-        self.dialogue
-            .iter()
-            .find(|n| n.id == node_id)
-            .or_else(|| self.dialogue.first())
+        self.dialogue.iter().find(|n| n.id == node_id)
+    }
+
+    /// The node a conversation opens on: `requested` if this NPC has it, else the first node.
+    pub fn start_node_id(&self, requested: Option<&str>) -> String {
+        requested
+            .filter(|id| self.dialogue_node(id).is_some())
+            .map(str::to_string)
+            .or_else(|| self.dialogue.first().map(|n| n.id.clone()))
+            .unwrap_or_else(|| "root".into())
+    }
+
+    /// Absolute feet height in the NPC's own cell chart (floor plus `z_offset`).
+    pub fn feet_z(&self, world: &World) -> f32 {
+        if (self.pose.cell as usize) >= world.len() {
+            return self.z_offset;
+        }
+        world.cell(self.pose.cell).floor.at(self.pose.x, self.pose.y) + self.z_offset
     }
 
     pub fn build_dialogue_view(
@@ -210,25 +276,170 @@ impl NpcEntity {
     }
 }
 
-/// Optional gameplay side-effect produced when stepping an NPC for one frame.
-pub struct NpcStepOutcome {
-    pub damaged_player: f32,
+/// Parameters of a projectile built by [`aim_projectile_at_player`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShotSpec {
+    /// Owner written into [`Projectile::owner_id`]; the projectile ignores bodies with this actor id
+    /// and the session names this shooter when the player is hit (`"npc:<id>"` for NPCs).
+    pub owner_id: String,
+    pub speed: f32,
+    pub damage: f32,
+    pub radius: f32,
+    pub gravity_scale: f32,
+    pub explosion_radius: f32,
+    pub explosion_force: f32,
+    pub explosion_damage: f32,
+    pub lifetime: f32,
+    pub color: [f32; 3],
+    pub tag: String,
+    /// How far in front of the shooter (cells) the projectile spawns.
+    pub muzzle_offset: f32,
 }
 
-/// Advance one portal-aware NPC's animation, facing, and locomotion for `dt` seconds.
+impl Default for ShotSpec {
+    fn default() -> Self {
+        Self {
+            owner_id: String::new(),
+            speed: 6.5,
+            damage: 12.0,
+            radius: 0.05,
+            gravity_scale: 0.0,
+            explosion_radius: 0.0,
+            explosion_force: 0.0,
+            explosion_damage: DEFAULT_EXPLOSION_DAMAGE,
+            lifetime: 2.5,
+            color: [1.0, 0.18, 0.10],
+            tag: "npc_bolt".into(),
+            muzzle_offset: 0.25,
+        }
+    }
+}
+
+/// Build a projectile fired from `shooter` (muzzle at absolute height `muzzle_z` in the shooter's
+/// chart) at the player (aim point at absolute height `target_z` in the player's chart).
+///
+/// `sight_from_player` is the player's unfolded neighbourhood
+/// (`unfold(world, player.cell, depth, max_cells, pass_sight)`): the shooter's cell is located in
+/// it, the shot is refused (`None`) unless [`clear_line`] reports an unobstructed line, and the
+/// aim direction is converted back into the shooter's chart, so shots through rotated, mirrored
+/// or height-offset portals fly straight at the player.
+pub fn aim_projectile_at_player(
+    world: &World,
+    sight_from_player: &[Unfolded],
+    shooter: Pose,
+    muzzle_z: f32,
+    player_pose: Pose,
+    target_z: f32,
+    spec: &ShotSpec,
+) -> Option<Projectile> {
+    if (shooter.cell as usize) >= world.len() || (player_pose.cell as usize) >= world.len() {
+        return None;
+    }
+    let u = sight_from_player.iter().find(|u| u.cell == shooter.cell)?;
+    let sp = u.to_root.point([shooter.x, shooter.y]);
+    let sz = muzzle_z + u.to_root.dz;
+    let target = [player_pose.x, player_pose.y, target_z];
+    let d = [target[0] - sp[0], target[1] - sp[1], target[2] - sz];
+    let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    if len < 1e-4 || !clear_line(world, player_pose.cell, target, [sp[0], sp[1], sz]) {
+        return None;
+    }
+    let local_xy = u.to_root.inverse().dir([d[0], d[1]]);
+    let dir = [local_xy[0] / len, local_xy[1] / len, d[2] / len];
+    let off = spec.muzzle_offset.max(0.0);
+    let yaw = dir[1].atan2(dir[0]);
+    let mut pose = Pose::new(
+        shooter.cell,
+        (shooter.x + dir[0] * off).clamp(0.02, 0.98),
+        (shooter.y + dir[1] * off).clamp(0.02, 0.98),
+        yaw,
+    );
+    pose.mirror = shooter.mirror;
+    Some(Projectile {
+        id: 0,
+        owner_id: spec.owner_id.clone(),
+        pose,
+        z: muzzle_z + dir[2] * off,
+        vel: [dir[0] * spec.speed, dir[1] * spec.speed, dir[2] * spec.speed],
+        radius: spec.radius,
+        gravity_scale: spec.gravity_scale,
+        damage: spec.damage,
+        bounces_left: 0,
+        restitution: 0.2,
+        explosion_radius: spec.explosion_radius,
+        explosion_force: spec.explosion_force,
+        explosion_damage: spec.explosion_damage,
+        lifetime: spec.lifetime,
+        color: spec.color,
+        tag: spec.tag.clone(),
+    })
+}
+
+/// Optional gameplay side-effect produced when stepping an NPC for one frame.
+#[derive(Clone, Debug, Default)]
+pub struct NpcStepOutcome {
+    pub damaged_player: f32,
+    /// Projectile fired this frame by a `Ranged` NPC (the session spawns it).
+    pub fired: Option<Projectile>,
+}
+
+/// Everything an NPC needs to know about the player and the world for one step.
+#[derive(Clone, Copy, Debug)]
+pub struct NpcStepContext<'a> {
+    pub world: &'a World,
+    pub player_pose: Pose,
+    /// Player feet height in the player's chart.
+    pub player_z: f32,
+    /// Walkable cell distance from every cell to the player's cell (`walk_distances_to`).
+    pub dist_to_player: &'a [u32],
+    /// The player's unfolded sight neighbourhood.
+    pub sight_from_player: &'a [Unfolded],
+    pub dt: f32,
+}
+
+/// Where the player is relative to an NPC, measured in the player's unfolded view.
+#[derive(Clone, Copy, Debug)]
+struct PlayerView {
+    dist: f32,
+    /// Direction to the player in the NPC's chart (unnormalised).
+    dir: [f32; 2],
+    /// Unobstructed line from the NPC's eyes to the player's (or the same cell).
+    los: bool,
+}
+
+fn player_view(npc: &NpcEntity, ctx: &NpcStepContext) -> Option<PlayerView> {
+    let u = ctx.sight_from_player.iter().find(|u| u.cell == npc.pose.cell)?;
+    let np = u.to_root.point([npc.pose.x, npc.pose.y]);
+    let dx = ctx.player_pose.x - np[0];
+    let dy = ctx.player_pose.y - np[1];
+    let los = if npc.pose.cell == ctx.player_pose.cell {
+        true
+    } else {
+        let eye = npc.feet_z(ctx.world) + u.to_root.dz + 0.7 * npc.scale.clamp(0.5, 2.0);
+        clear_line(
+            ctx.world,
+            ctx.player_pose.cell,
+            [ctx.player_pose.x, ctx.player_pose.y, ctx.player_z + 0.7],
+            [np[0], np[1], eye],
+        )
+    };
+    Some(PlayerView {
+        dist: dx.hypot(dy),
+        dir: u.to_root.inverse().dir([dx, dy]),
+        los,
+    })
+}
+
+/// Advance one portal-aware NPC's animation, facing, locomotion and attacks for `ctx.dt` seconds.
 pub fn step_npc_locomotion(
     npc: &mut NpcEntity,
-    world: &World,
-    player_pose: Pose,
-    dist_to_player: &[u32],
-    sight_from_player: &[Unfolded],
+    ctx: &NpcStepContext,
     is_talking: bool,
-    dt: f32,
     rng: &mut Rng,
 ) -> NpcStepOutcome {
-    let mut outcome = NpcStepOutcome {
-        damaged_player: 0.0,
-    };
+    let mut outcome = NpcStepOutcome::default();
+    let world = ctx.world;
+    let dt = ctx.dt;
     if !npc.alive || (npc.pose.cell as usize) >= world.len() {
         return outcome;
     }
@@ -237,26 +448,15 @@ pub fn step_npc_locomotion(
     npc.attack_cooldown = (npc.attack_cooldown - dt).max(0.0);
     npc.dwell_timer = (npc.dwell_timer - dt).max(0.0);
 
-    // Measure player direction & distance in unfolded space if visible/nearby
-    let unfolded_rel = sight_from_player
-        .iter()
-        .find(|u| u.cell == npc.pose.cell)
-        .map(|u| {
-            let np = u.to_root.point([npc.pose.x, npc.pose.y]);
-            let dx = player_pose.x - np[0];
-            let dy = player_pose.y - np[1];
-            let inv = u.to_root.inverse();
-            let local_to_player = inv.dir([dx, dy]);
-            (dx.hypot(dy), local_to_player)
-        });
+    let view = player_view(npc, ctx);
 
     // If currently in conversation with the player, pause locomotion and face them smoothly!
     if is_talking {
         npc.anim_time += dt * 1.15;
-        if let Some((_, dir_xy)) = unfolded_rel {
-            let want_yaw = dir_xy[1].atan2(dir_xy[0]);
-            npc.pose.yaw = lerp_angle(npc.pose.yaw, want_yaw, (8.0 * dt).min(1.0));
+        if let Some(v) = view {
+            face(npc, v.dir, 8.0 * dt);
         }
+        update_hover(npc);
         return outcome;
     }
 
@@ -265,34 +465,68 @@ pub fn step_npc_locomotion(
         radius: BODY_R * 0.85,
         height: BODY_H,
     };
+    let hostile = npc.disposition == NpcDisposition::Hostile;
+    let behavior = match npc.behavior {
+        // A pacified chaser or marksman stops attacking and just watches the player.
+        NpcBehavior::ChaseHostile | NpcBehavior::Ranged if !hostile => NpcBehavior::Idle,
+        b => b,
+    };
 
-    match npc.behavior {
-        NpcBehavior::Idle | NpcBehavior::GuardPost => {
-            if let Some((dist, dir_xy)) = unfolded_rel
-                && dist < npc.interact_radius + 1.2
+    match behavior {
+        NpcBehavior::Idle => {
+            if let Some(v) = view
+                && v.dist < npc.interact_radius + 1.2
             {
-                let want_yaw = dir_xy[1].atan2(dir_xy[0]);
-                npc.pose.yaw = lerp_angle(npc.pose.yaw, want_yaw, (5.5 * dt).min(1.0));
+                face(npc, v.dir, 5.5 * dt);
+            }
+        }
+        NpcBehavior::GuardPost => {
+            let player_near = view.is_some_and(|v| v.dist < npc.interact_radius + 1.2);
+            let home = npc.home_pose;
+            let at_home = npc.pose.cell == home.cell
+                && (npc.pose.x - home.x).hypot(npc.pose.y - home.y) < 0.12;
+            if player_near {
+                if let Some(v) = view {
+                    face(npc, v.dir, 5.5 * dt);
+                }
+            } else if !at_home {
+                let spd = npc.move_speed * 0.85;
+                if npc.pose.cell == home.cell {
+                    let v = [home.x - npc.pose.x, home.y - npc.pose.y];
+                    let len = v[0].hypot(v[1]).max(1e-4);
+                    let step = spd.min(len / dt.max(1e-4));
+                    move_npc_step(npc, world, [v[0] / len, v[1] / len], step, dt, body);
+                } else {
+                    let dist_home = walk_distances_to(world, &[home.cell]);
+                    if let Some(target_xy) = next_portal_step_xy(world, npc.pose.cell, &dist_home)
+                    {
+                        let v = [target_xy[0] - npc.pose.x, target_xy[1] - npc.pose.y];
+                        let len = v[0].hypot(v[1]).max(1e-4);
+                        move_npc_step(npc, world, [v[0] / len, v[1] / len], spd, dt, body);
+                    }
+                }
+                moved_speed = spd;
+            } else {
+                npc.pose.yaw = lerp_angle(npc.pose.yaw, home.yaw, (3.0 * dt).min(1.0));
             }
         }
         NpcBehavior::FollowPlayer => {
             let mut move_vec: Option<[f32; 2]> = None;
-            if let Some((dist, dir_xy)) = unfolded_rel {
-                if dist > 1.15 {
-                    let len = dir_xy[0].hypot(dir_xy[1]).max(1e-4);
-                    move_vec = Some([dir_xy[0] / len, dir_xy[1] / len]);
+            if let Some(v) = view {
+                if v.dist > 1.15 {
+                    let len = v.dir[0].hypot(v.dir[1]).max(1e-4);
+                    move_vec = Some([v.dir[0] / len, v.dir[1] / len]);
                 } else {
-                    let want_yaw = dir_xy[1].atan2(dir_xy[0]);
-                    npc.pose.yaw = lerp_angle(npc.pose.yaw, want_yaw, (5.0 * dt).min(1.0));
+                    face(npc, v.dir, 5.0 * dt);
                 }
-            } else {
+            } else if let Some(target_xy) =
+                next_portal_step_xy(world, npc.pose.cell, ctx.dist_to_player)
+            {
                 // Follow player across portal boundaries using shortest cell distance map!
-                if let Some(target_xy) = next_portal_step_xy(world, npc.pose.cell, dist_to_player) {
-                    let vx = target_xy[0] - npc.pose.x;
-                    let vy = target_xy[1] - npc.pose.y;
-                    let len = vx.hypot(vy).max(1e-4);
-                    move_vec = Some([vx / len, vy / len]);
-                }
+                let vx = target_xy[0] - npc.pose.x;
+                let vy = target_xy[1] - npc.pose.y;
+                let len = vx.hypot(vy).max(1e-4);
+                move_vec = Some([vx / len, vy / len]);
             }
             if let Some(dir) = move_vec {
                 let spd = npc.move_speed;
@@ -301,85 +535,115 @@ pub fn step_npc_locomotion(
             }
         }
         NpcBehavior::Patrol => {
-            if !npc.waypoints.is_empty() {
-                if npc.dwell_timer <= 0.0 {
-                    let wp = npc.waypoints[npc.waypoint_idx % npc.waypoints.len()];
-                    if npc.pose.cell == wp.cell {
-                        let vx = wp.x - npc.pose.x;
-                        let vy = wp.y - npc.pose.y;
-                        let d = vx.hypot(vy);
-                        if d < 0.20 {
-                            npc.waypoint_idx = (npc.waypoint_idx + 1) % npc.waypoints.len();
-                            npc.dwell_timer = 1.6;
-                        } else {
-                            let spd = npc.move_speed * 0.85;
-                            move_npc_step(npc, world, [vx / d, vy / d], spd, dt, body);
-                            moved_speed = spd;
-                        }
+            if !npc.waypoints.is_empty() && npc.dwell_timer <= 0.0 {
+                let wp = npc.waypoints[npc.waypoint_idx % npc.waypoints.len()];
+                if npc.pose.cell == wp.cell {
+                    let vx = wp.x - npc.pose.x;
+                    let vy = wp.y - npc.pose.y;
+                    let d = vx.hypot(vy);
+                    if d < 0.20 {
+                        npc.waypoint_idx = (npc.waypoint_idx + 1) % npc.waypoints.len();
+                        npc.dwell_timer = 1.6;
                     } else {
-                        let dist_wp = walk_distances_to(world, &[wp.cell]);
-                        if let Some(target_xy) = next_portal_step_xy(world, npc.pose.cell, &dist_wp) {
-                            let vx = target_xy[0] - npc.pose.x;
-                            let vy = target_xy[1] - npc.pose.y;
-                            let len = vx.hypot(vy).max(1e-4);
-                            let spd = npc.move_speed * 0.85;
-                            move_npc_step(npc, world, [vx / len, vy / len], spd, dt, body);
-                            moved_speed = spd;
-                        }
+                        let spd = npc.move_speed * 0.85;
+                        move_npc_step(npc, world, [vx / d, vy / d], spd, dt, body);
+                        moved_speed = spd;
+                    }
+                } else if (wp.cell as usize) < world.len() {
+                    let dist_wp = walk_distances_to(world, &[wp.cell]);
+                    if let Some(target_xy) = next_portal_step_xy(world, npc.pose.cell, &dist_wp) {
+                        let vx = target_xy[0] - npc.pose.x;
+                        let vy = target_xy[1] - npc.pose.y;
+                        let len = vx.hypot(vy).max(1e-4);
+                        let spd = npc.move_speed * 0.85;
+                        move_npc_step(npc, world, [vx / len, vy / len], spd, dt, body);
+                        moved_speed = spd;
                     }
                 }
             }
         }
         NpcBehavior::Wander => {
-            if npc.dwell_timer <= 0.0 {
-                let ang = npc.pose.yaw + rng.range_f32(-0.65, 0.65);
-                let spd = npc.move_speed * 0.55;
-                move_npc_step(npc, world, [ang.cos(), ang.sin()], spd, dt, body);
-                moved_speed = spd;
-                if rng.range_f32(0.0, 1.0) < 0.03 {
+            // Heading and pauses are re-rolled on a timer, so the walk does not depend on frame rate.
+            npc.wander_timer -= dt;
+            if npc.wander_timer <= 0.0 {
+                npc.wander_timer = rng.range_f32(0.6, 1.4);
+                npc.wander_heading = npc.pose.yaw + rng.range_f32(-1.1, 1.1);
+                if rng.range_f32(0.0, 1.0) < 0.22 {
                     npc.dwell_timer = rng.range_f32(1.2, 2.8);
                 }
             }
+            if npc.dwell_timer <= 0.0 {
+                let ang = npc.wander_heading;
+                let spd = npc.move_speed * 0.55;
+                if move_npc_step(npc, world, [ang.cos(), ang.sin()], spd, dt, body) {
+                    // Bumped into something: turn around on the next re-roll.
+                    npc.wander_heading = npc.pose.yaw + PI;
+                }
+                moved_speed = spd;
+            }
         }
         NpcBehavior::Flee => {
-            if let Some((dist, dir_xy)) = unfolded_rel
-                && dist < npc.sight_range
+            if let Some(v) = view
+                && v.dist < npc.sight_range
             {
-                let len = dir_xy[0].hypot(dir_xy[1]).max(1e-4);
+                let len = v.dir[0].hypot(v.dir[1]).max(1e-4);
                 let spd = npc.move_speed * 1.15;
-                move_npc_step(npc, world, [-dir_xy[0] / len, -dir_xy[1] / len], spd, dt, body);
+                move_npc_step(npc, world, [-v.dir[0] / len, -v.dir[1] / len], spd, dt, body);
                 moved_speed = spd;
             }
         }
         NpcBehavior::ChaseHostile => {
-            if let Some((dist, dir_xy)) = unfolded_rel {
-                if dist < 0.55 {
-                    if npc.attack_cooldown <= 0.0 {
-                        npc.attack_cooldown = 1.25;
-                        outcome.damaged_player = 14.0;
+            let melee_reach = npc.hitbox_radius + BODY_R + 0.17;
+            match view {
+                Some(v) if v.los && v.dist < npc.sight_range => {
+                    if v.dist < melee_reach {
+                        face(npc, v.dir, 10.0 * dt);
+                        if npc.attack_cooldown <= 0.0 {
+                            npc.attack_cooldown = npc.attack_interval;
+                            outcome.damaged_player = npc.melee_damage;
+                        }
+                    } else {
+                        let spd = npc.move_speed * 1.25;
+                        beeline_or_doorway(npc, ctx, v.dir, spd, body);
+                        moved_speed = spd;
                     }
-                } else if dist < npc.sight_range {
-                    let len = dir_xy[0].hypot(dir_xy[1]).max(1e-4);
-                    let spd = npc.move_speed * 1.25;
-                    move_npc_step(npc, world, [dir_xy[0] / len, dir_xy[1] / len], spd, dt, body);
-                    moved_speed = spd;
                 }
-            } else if let Some(target_xy) = next_portal_step_xy(world, npc.pose.cell, dist_to_player)
-            {
-                let d_cells = dist_to_player
-                    .get(npc.pose.cell as usize)
-                    .copied()
-                    .unwrap_or(u32::MAX);
-                if d_cells <= 8 {
-                    let vx = target_xy[0] - npc.pose.x;
-                    let vy = target_xy[1] - npc.pose.y;
-                    let len = vx.hypot(vy).max(1e-4);
+                _ => {
                     let spd = npc.move_speed * 1.15;
-                    move_npc_step(npc, world, [vx / len, vy / len], spd, dt, body);
-                    moved_speed = spd;
+                    if hunt_along_path(npc, ctx, spd, body) {
+                        moved_speed = spd;
+                    }
                 }
             }
         }
+        NpcBehavior::Ranged => match view {
+            Some(v) if v.los && v.dist < npc.sight_range => {
+                face(npc, v.dir, 10.0 * dt);
+                let len = v.dir[0].hypot(v.dir[1]).max(1e-4);
+                let spd = npc.move_speed;
+                if v.dist > npc.ranged_range + 0.5 {
+                    beeline_or_doorway(npc, ctx, v.dir, spd, body);
+                    moved_speed = spd;
+                } else if v.dist < (npc.ranged_range - 0.75).max(0.4) {
+                    let yaw = npc.pose.yaw;
+                    move_npc_step(npc, world, [-v.dir[0] / len, -v.dir[1] / len], spd * 0.8, dt, body);
+                    npc.pose.yaw = yaw;
+                    moved_speed = spd * 0.8;
+                }
+                if npc.attack_cooldown <= 0.0
+                    && let Some(p) = npc_shot(npc, ctx)
+                {
+                    npc.attack_cooldown = npc.ranged_cooldown;
+                    outcome.fired = Some(p);
+                }
+            }
+            _ => {
+                let spd = npc.move_speed;
+                if hunt_along_path(npc, ctx, spd, body) {
+                    moved_speed = spd;
+                }
+            }
+        },
     }
 
     let anim_mult = if moved_speed > 0.1 {
@@ -390,10 +654,104 @@ pub fn step_npc_locomotion(
         0.75
     };
     npc.anim_time += dt * anim_mult;
+    update_hover(npc);
     outcome
 }
 
+/// Height of a ranged NPC's muzzle above its feet.
+fn muzzle_height(npc: &NpcEntity) -> f32 {
+    npc.hitbox_height * 0.6
+}
+
+/// The projectile a `Ranged` NPC fires at the player this frame, if it has a clear shot.
+fn npc_shot(npc: &NpcEntity, ctx: &NpcStepContext) -> Option<Projectile> {
+    let spec = ShotSpec {
+        owner_id: format!("npc:{}", npc.id),
+        speed: npc.projectile_speed,
+        damage: npc.projectile_damage,
+        radius: npc.projectile_radius,
+        explosion_radius: npc.projectile_explosion_radius,
+        explosion_force: if npc.projectile_explosion_radius > 0.0 { 10.0 } else { 0.0 },
+        lifetime: (npc.sight_range * 1.5 / npc.projectile_speed).clamp(1.0, 6.0),
+        muzzle_offset: npc.hitbox_radius + npc.projectile_radius + 0.03,
+        ..ShotSpec::default()
+    };
+    aim_projectile_at_player(
+        ctx.world,
+        ctx.sight_from_player,
+        npc.pose,
+        npc.feet_z(ctx.world) + muzzle_height(npc),
+        ctx.player_pose,
+        ctx.player_z + 0.65,
+        &spec,
+    )
+}
+
+fn update_hover(npc: &mut NpcEntity) {
+    npc.z_offset = if npc.hover > 0.0 {
+        npc.hover + (npc.anim_time * 2.2).sin() * 0.04
+    } else {
+        0.0
+    };
+}
+
+fn face(npc: &mut NpcEntity, dir: [f32; 2], rate: f32) {
+    let want_yaw = dir[1].atan2(dir[0]);
+    npc.pose.yaw = lerp_angle(npc.pose.yaw, want_yaw, rate.min(1.0));
+}
+
+/// Step straight at the player; if the step is blocked (a door jamb, a pillar) and the player is
+/// in another cell, take this frame's step towards the middle of the next doorway instead.
+fn beeline_or_doorway(npc: &mut NpcEntity, ctx: &NpcStepContext, dir: [f32; 2], speed: f32, body: Body) {
+    let len = dir[0].hypot(dir[1]).max(1e-4);
+    let before = npc.pose;
+    let blocked = move_npc_step(npc, ctx.world, [dir[0] / len, dir[1] / len], speed, ctx.dt, body);
+    if blocked
+        && npc.pose.cell != ctx.player_pose.cell
+        && let Some(target) = next_portal_step_xy(ctx.world, before.cell, ctx.dist_to_player)
+    {
+        npc.pose = before;
+        let v = [target[0] - before.x, target[1] - before.y];
+        let l = v[0].hypot(v[1]).max(1e-4);
+        move_npc_step(npc, ctx.world, [v[0] / l, v[1] / l], speed, ctx.dt, body);
+    }
+}
+
+/// Follow the walkable path to the player if it is at most `chase_cells` long. Returns whether
+/// the NPC moved.
+fn hunt_along_path(npc: &mut NpcEntity, ctx: &NpcStepContext, speed: f32, body: Body) -> bool {
+    let d_cells = ctx
+        .dist_to_player
+        .get(npc.pose.cell as usize)
+        .copied()
+        .unwrap_or(u32::MAX);
+    if d_cells > npc.chase_cells {
+        return false;
+    }
+    if d_cells == 0 {
+        // Same cell but no line of sight (a prop in the way): walk at the player and slide.
+        let v = [ctx.player_pose.x - npc.pose.x, ctx.player_pose.y - npc.pose.y];
+        let l = v[0].hypot(v[1]);
+        if l < 1e-3 {
+            return false;
+        }
+        move_npc_step(npc, ctx.world, [v[0] / l, v[1] / l], speed, ctx.dt, body);
+        return true;
+    }
+    let Some(target) = next_portal_step_xy(ctx.world, npc.pose.cell, ctx.dist_to_player) else {
+        return false;
+    };
+    let v = [target[0] - npc.pose.x, target[1] - npc.pose.y];
+    let l = v[0].hypot(v[1]).max(1e-4);
+    move_npc_step(npc, ctx.world, [v[0] / l, v[1] / l], speed, ctx.dt, body);
+    true
+}
+
+/// Middle of the doorway (just past the edge) on the shortest walkable path down `dist_map`.
 fn next_portal_step_xy(world: &World, cell: u32, dist_map: &[u32]) -> Option<[f32; 2]> {
+    if (cell as usize) >= world.len() {
+        return None;
+    }
     let mut best_edge = None;
     let mut best_d = u32::MAX;
     for e in 0..4u8 {
@@ -414,7 +772,8 @@ fn next_portal_step_xy(world: &World, cell: u32, dist_map: &[u32]) -> Option<[f3
     })
 }
 
-fn move_npc_step(npc: &mut NpcEntity, world: &World, dir: [f32; 2], speed: f32, dt: f32, body: Body) {
+/// Move one frame along `dir`; returns `true` when the move was blocked (slid or stopped).
+fn move_npc_step(npc: &mut NpcEntity, world: &World, dir: [f32; 2], speed: f32, dt: f32, body: Body) -> bool {
     let want_yaw = dir[1].atan2(dir[0]);
     npc.pose.yaw = lerp_angle(npc.pose.yaw, want_yaw, (10.0 * dt).min(1.0));
     let mv = try_move(
@@ -429,6 +788,9 @@ fn move_npc_step(npc: &mut NpcEntity, world: &World, dir: [f32; 2], speed: f32, 
     npc.pose.y = mv.p[1];
     npc.pose.yaw = mv.xf.yaw(npc.pose.yaw);
     npc.pose.mirror ^= mv.xf.mirror;
+    // Keep the wander heading in the current chart after a portal crossing.
+    npc.wander_heading = mv.xf.yaw(npc.wander_heading);
+    mv.blocked
 }
 
 fn lerp_angle(a: f32, b: f32, t: f32) -> f32 {
