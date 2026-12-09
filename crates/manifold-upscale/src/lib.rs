@@ -419,6 +419,8 @@ impl Upscaler {
         {
             self.last_active = ActiveUpscaler::NvidiaDlss;
             let vh = self.views[view_slot].as_mut().unwrap();
+            // TSR history is not updated while DLSS runs; never blend it in after a switch back.
+            vh.has_valid_history = false;
             let dlss_view = wrapped.create_view(&wgpu::TextureViewDescriptor::default());
             // Copy/sharpen DLSS output into `vh.out_hdr_view` so downstream post-process reads a uniform view.
             let u = UpscaleUniforms {
