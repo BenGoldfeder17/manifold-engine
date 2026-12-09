@@ -456,7 +456,8 @@ pub struct EuclideanEmbedding {
     pub root: CellId,
     pub unit_meters: f32,
     cell_to_root: Vec<Option<Xf>>,
-    grid_lookup: HashMap<(i32, i32, i32), CellId>,
+    /// Embedded cells per global unit-square column `(floor(X), floor(Y))`, in BFS order.
+    columns: HashMap<(i32, i32), Vec<CellId>>,
     pub is_strictly_euclidean: bool,
 }
 
@@ -464,18 +465,20 @@ impl EuclideanEmbedding {
     /// Embed all connected cells reachable from `root` into `root`'s global Euclidean frame.
     pub fn from_world(world: &World, root: CellId) -> Self {
         let mut cell_to_root = vec![None; world.len()];
-        let mut grid_lookup = HashMap::new();
+        let mut columns: HashMap<(i32, i32), Vec<CellId>> = HashMap::new();
         let mut is_strictly_euclidean = true;
 
         if (root as usize) < world.len() {
             let unfolded = unfold(world, root, 4096, world.len().max(1), pass_link);
+            let mut grid_lookup = HashSet::new();
             for u in &unfolded {
                 cell_to_root[u.cell as usize] = Some(u.to_root);
                 let center = u.to_root.point([0.5, 0.5]);
                 let gx = center[0].floor() as i32;
                 let gy = center[1].floor() as i32;
+                columns.entry((gx, gy)).or_default().push(u.cell);
                 let gz = (u.to_root.dz + world.cell(u.cell).floor.z).round() as i32;
-                if grid_lookup.insert((gx, gy, gz), u.cell).is_some() {
+                if !grid_lookup.insert((gx, gy, gz)) {
                     is_strictly_euclidean = false;
                 }
             }
@@ -505,7 +508,7 @@ impl EuclideanEmbedding {
             root,
             unit_meters: world.meta.unit_meters.max(0.01),
             cell_to_root,
-            grid_lookup,
+            columns,
             is_strictly_euclidean,
         }
     }
@@ -522,31 +525,52 @@ impl EuclideanEmbedding {
     }
 
     /// Convert global Euclidean meters `[X, Y, Z]` + heading `yaw` into a Manifold [`Pose`].
+    ///
+    /// `Z` selects the storey: among the embedded cells covering `(X, Y)`, the one with the
+    /// highest floor at or below `Z` (plus a small tolerance) is chosen; if `Z` is below every
+    /// floor, the lowest cell is used. Points outside every embedded cell fall back to walking
+    /// the portals from the root along the `(X, Y)` line.
     pub fn meters_to_pose(&self, world: &World, xyz_meters: [f32; 3], yaw: f32) -> Option<Pose> {
         let cx = xyz_meters[0] / self.unit_meters;
         let cy = xyz_meters[1] / self.unit_meters;
-        if let Some(loc) = locate(world, self.root, [cx, cy]) {
+        let cz = xyz_meters[2] / self.unit_meters;
+        if !cx.is_finite() || !cy.is_finite() {
+            return None;
+        }
+        let column = self.columns.get(&(cx.floor() as i32, cy.floor() as i32));
+        let mut best: Option<(CellId, Xf, f32)> = None;
+        let mut lowest: Option<(CellId, Xf, f32)> = None;
+        for &cell in column.into_iter().flatten() {
+            let Some(to_root) = self.cell_transform_to_root(cell) else {
+                continue;
+            };
+            let to_cell = to_root.inverse();
+            let local = to_cell.point([cx, cy]);
+            let floor = world.cell(cell).floor.at(local[0], local[1]) + to_root.dz;
+            if floor <= cz + 0.05 && best.is_none_or(|b| floor > b.2) {
+                best = Some((cell, to_cell, floor));
+            }
+            if lowest.is_none_or(|b| floor < b.2) {
+                lowest = Some((cell, to_cell, floor));
+            }
+        }
+        if let Some((cell, to_cell, _)) = best.or(lowest) {
+            let local = to_cell.point([cx, cy]);
             return Some(Pose {
-                cell: loc.cell,
-                x: loc.p[0],
-                y: loc.p[1],
-                yaw: loc.xf.yaw(yaw),
-                mirror: loc.xf.mirror,
+                cell,
+                x: local[0].clamp(0.001, 0.999),
+                y: local[1].clamp(0.001, 0.999),
+                yaw: to_cell.yaw(yaw),
+                mirror: to_cell.mirror,
             });
         }
-        let gx = cx.floor() as i32;
-        let gy = cy.floor() as i32;
-        let gz = (xyz_meters[2] / self.unit_meters).round() as i32;
-        let &cell = self.grid_lookup.get(&(gx, gy, gz))?;
-        let to_root = (*self.cell_to_root.get(cell as usize)?)?;
-        let to_cell = to_root.inverse();
-        let local = to_cell.point([cx, cy]);
+        let loc = locate(world, self.root, [cx, cy])?;
         Some(Pose {
-            cell,
-            x: local[0].clamp(0.001, 0.999),
-            y: local[1].clamp(0.001, 0.999),
-            yaw: to_cell.yaw(yaw),
-            mirror: to_cell.mirror,
+            cell: loc.cell,
+            x: loc.p[0],
+            y: loc.p[1],
+            yaw: loc.xf.yaw(yaw),
+            mirror: loc.xf.mirror,
         })
     }
 

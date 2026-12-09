@@ -263,3 +263,73 @@ fn blocking_prop_still_blocks_a_corridor() {
     let rep = validate(&world);
     assert!(!rep.ok(), "a full-height rack filling the corridor must block the exit");
 }
+
+/// Five 1x1 rooms spiralling once around: l (0,0) -> a (1,0) -> b (1,1) -> c (0,1) -> u (0,0),
+/// where the last hop lifts by `lift` so room `u` sits directly above room `l`.
+fn spiral_level(lift: f32) -> World {
+    compile(&format!(
+        r#"
+name = "spiral"
+geometry_mode = "hybrid"
+spawn = {{ room = "l", x = 0.5, y = 0.5 }}
+[[rooms]]
+id = "l"
+width = 1
+depth = 1
+[[rooms]]
+id = "a"
+width = 1
+depth = 1
+[[rooms]]
+id = "b"
+width = 1
+depth = 1
+[[rooms]]
+id = "c"
+width = 1
+depth = 1
+[[rooms]]
+id = "u"
+width = 1
+depth = 1
+[[connections]]
+from_room = "l"
+from_side = "east"
+to_room = "a"
+to_side = "west"
+[[connections]]
+from_room = "a"
+from_side = "north"
+to_room = "b"
+to_side = "south"
+[[connections]]
+from_room = "b"
+from_side = "west"
+to_room = "c"
+to_side = "east"
+[[connections]]
+from_room = "c"
+from_side = "south"
+to_room = "u"
+to_side = "north"
+dz = {dz}
+"#,
+        dz = -lift
+    ))
+}
+
+#[test]
+fn meters_to_pose_uses_z_to_pick_the_storey() {
+    let world = spiral_level(1.6);
+    let l = world.meta.spawn.cell;
+    let u = l + 4;
+    let emb = manifold_core::EuclideanEmbedding::from_world(&world, l);
+    let m = world.meta.unit_meters;
+    let low = emb.meters_to_pose(&world, [0.5 * m, 0.5 * m, 0.2 * m], 0.0).unwrap();
+    assert_eq!(low.cell, l);
+    let high = emb.meters_to_pose(&world, [0.5 * m, 0.5 * m, 1.8 * m], 0.0).unwrap();
+    assert_eq!(high.cell, u, "a point 1.8 cells up must land in the upper room");
+    // Round trip keeps Z.
+    let back = emb.pose_to_meters(&high, 0.2).unwrap();
+    assert!((back[2] - 1.8 * m).abs() < 1e-3, "{back:?}");
+}
