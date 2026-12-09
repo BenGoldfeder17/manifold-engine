@@ -9,7 +9,7 @@ pub mod composer;
 pub mod euclidean;
 pub mod non_euclidean;
 
-pub use composer::{ComposeConfig, LevelArchetype, compose_level};
+pub use composer::{ComposeConfig, ComposeError, LevelArchetype, compose_level, try_compose_level};
 
 #[cfg(test)]
 mod tests {

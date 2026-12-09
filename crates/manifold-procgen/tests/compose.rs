@@ -23,3 +23,22 @@ fn every_composed_piece_is_connected_to_spawn() {
         }
     }
 }
+
+#[test]
+fn try_compose_level_reports_success_with_a_valid_world() {
+    for archetype in [
+        LevelArchetype::EuclideanFacility,
+        LevelArchetype::LiminalBackrooms,
+        LevelArchetype::HybridShowcase,
+    ] {
+        for seed in [1u64, 2026, 99] {
+            let world = manifold_procgen::try_compose_level(&ComposeConfig {
+                archetype,
+                depth_tier: 3,
+                seed,
+            })
+            .unwrap_or_else(|e| panic!("{archetype:?} seed {seed}: {e}"));
+            assert!(manifold_core::validate(&world).ok());
+        }
+    }
+}
