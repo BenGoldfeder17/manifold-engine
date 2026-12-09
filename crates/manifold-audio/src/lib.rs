@@ -64,24 +64,31 @@ impl AudioClip {
     }
 
     pub fn duration_secs(&self) -> f32 {
-        self.len_frames() as f32 / self.sample_rate.max(1) as f32
+        self.duration_secs_f64() as f32
     }
 
+    /// Clip length in seconds at full precision (used to wrap looping play positions).
+    pub fn duration_secs_f64(&self) -> f64 {
+        self.len_frames() as f64 / self.sample_rate.max(1) as f64
+    }
+
+    /// Linearly interpolated stereo sample at `time_secs`. Time is `f64` so that positions far
+    /// into a long clip still resolve to the right sample.
     #[inline]
-    fn sample_stereo_at(&self, time_secs: f32, looping: bool) -> [f32; 2] {
+    fn sample_stereo_at(&self, time_secs: f64, looping: bool) -> [f32; 2] {
         let n = self.len_frames();
         if n == 0 {
             return [0.0, 0.0];
         }
-        let pos = time_secs.max(0.0) * self.sample_rate as f32;
+        let pos = time_secs.max(0.0) * self.sample_rate as f64;
         let idx_f = if looping {
-            pos.rem_euclid(n as f32)
+            pos.rem_euclid(n as f64)
         } else {
-            pos.min((n - 1) as f32)
+            pos.min((n - 1) as f64)
         };
         let i0 = (idx_f as usize).min(n - 1);
         let i1 = if looping { (i0 + 1) % n } else { (i0 + 1).min(n - 1) };
-        let frac = idx_f.fract();
+        let frac = idx_f.fract() as f32;
         let l = self.samples_left[i0] + (self.samples_left[i1] - self.samples_left[i0]) * frac;
         let r = self.samples_right[i0] + (self.samples_right[i1] - self.samples_right[i0]) * frac;
         [l, r]
@@ -95,100 +102,136 @@ struct ActiveVoice {
     pan: f32,
     gain: f32,
     pitch: f32,
-    age: f32,
-    duration: f32,
+    /// Seconds since the voice started (`f64` so long clips stay sample-accurate).
+    age: f64,
+    duration: f64,
 }
 
+/// One looping track on a [`CrossfadeDeck`].
+///
+/// `fade` is the crossfade parameter in `0..=1`; the track's gain is `sin(fade * PI/2)`, so a
+/// track fading in from 0 and one fading out from 1 at the same rate sum to constant power.
+/// `fade_rate` is in units per second: positive while fading in, negative while fading out,
+/// zero when steady.
 #[derive(Clone, Debug)]
 struct LoopingDeckTrack {
     slug: String,
     clip_id: u16,
-    cursor_secs: f32,
+    /// Play position in seconds, kept in `0..clip_duration` (wrapped every sample).
+    cursor_secs: f64,
     base_gain: f32,
+    fade: f32,
+    fade_rate: f32,
 }
+
+/// Most tracks a deck mixes at once; a fourth crossfade started inside three overlapping
+/// crossfades drops the quietest outgoing track.
+const MAX_DECK_TRACKS: usize = 3;
 
 #[derive(Clone, Debug, Default)]
 struct CrossfadeDeck {
-    current: Option<LoopingDeckTrack>,
-    previous: Option<LoopingDeckTrack>,
-    fade_elapsed: f32,
-    fade_duration: f32,
+    tracks: Vec<LoopingDeckTrack>,
+    /// Slug of the track that is playing or fading in (the one that will remain).
+    current: Option<String>,
 }
 
 impl CrossfadeDeck {
+    fn current_slug(&self) -> Option<&str> {
+        self.current.as_deref()
+    }
+
     fn play(&mut self, slug: String, clip_id: u16, base_gain: f32, crossfade_secs: f32) {
-        if let Some(cur) = &self.current
-            && cur.slug == slug
-        {
+        if self.current.as_deref() == Some(slug.as_str()) {
             return;
         }
-        if crossfade_secs <= 0.01 || self.current.is_none() {
-            self.previous = None;
-            self.current = Some(LoopingDeckTrack {
-                slug,
+        if crossfade_secs <= 0.01 || self.tracks.is_empty() {
+            self.tracks.clear();
+            self.tracks.push(LoopingDeckTrack {
+                slug: slug.clone(),
                 clip_id,
                 cursor_secs: 0.0,
                 base_gain,
+                fade: 1.0,
+                fade_rate: 0.0,
             });
-            self.fade_elapsed = 1.0;
-            self.fade_duration = 0.0;
-        } else {
-            self.previous = self.current.take();
-            self.current = Some(LoopingDeckTrack {
-                slug,
-                clip_id,
-                cursor_secs: 0.0,
-                base_gain,
-            });
-            self.fade_elapsed = 0.0;
-            self.fade_duration = crossfade_secs;
+            self.current = Some(slug);
+            return;
         }
+        let rate = 1.0 / crossfade_secs;
+        // Everything audible fades out from where it is now, so nothing is cut off mid-fade.
+        for t in &mut self.tracks {
+            t.fade_rate = -rate;
+        }
+        if let Some(t) = self.tracks.iter_mut().find(|t| t.slug == slug) {
+            // Coming back to a track that is still fading out: turn it around in place.
+            t.fade_rate = rate;
+            t.base_gain = base_gain;
+        } else {
+            self.tracks.push(LoopingDeckTrack {
+                slug: slug.clone(),
+                clip_id,
+                cursor_secs: 0.0,
+                base_gain,
+                fade: 0.0,
+                fade_rate: rate,
+            });
+        }
+        while self.tracks.len() > MAX_DECK_TRACKS {
+            let quietest = self
+                .tracks
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| t.slug != slug)
+                .min_by(|a, b| a.1.fade.total_cmp(&b.1.fade))
+                .map(|(i, _)| i);
+            match quietest {
+                Some(i) => {
+                    self.tracks.remove(i);
+                }
+                None => break,
+            }
+        }
+        self.current = Some(slug);
     }
 
     fn stop(&mut self, fade_out_secs: f32) {
+        self.current = None;
         if fade_out_secs <= 0.01 {
-            self.current = None;
-            self.previous = None;
-            self.fade_duration = 0.0;
-        } else if self.current.is_some() {
-            self.previous = self.current.take();
-            self.fade_elapsed = 0.0;
-            self.fade_duration = fade_out_secs;
+            self.tracks.clear();
+        } else {
+            let rate = 1.0 / fade_out_secs;
+            for t in &mut self.tracks {
+                t.fade_rate = -rate;
+            }
         }
     }
 
-    fn sample(&mut self, dt: f32, clips: &HashMap<u16, Arc<AudioClip>>) -> [f32; 2] {
+    fn sample(&mut self, dt: f64, clips: &HashMap<u16, Arc<AudioClip>>) -> [f32; 2] {
         let mut out = [0.0f32; 2];
-        let t = if self.fade_duration > 0.0 {
-            self.fade_elapsed = (self.fade_elapsed + dt).min(self.fade_duration);
-            (self.fade_elapsed / self.fade_duration).clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
-        if t >= 1.0 {
-            self.previous = None;
-        }
-        // Equal-power crossfade curve
-        let gain_in = (t * FRAC_PI_2).sin();
-        let gain_out = ((1.0 - t) * FRAC_PI_2).sin();
-
-        if let Some(prev) = &mut self.previous {
-            if let Some(clip) = clips.get(&prev.clip_id) {
-                let s = clip.sample_stereo_at(prev.cursor_secs, true);
-                out[0] += s[0] * prev.base_gain * gain_out;
-                out[1] += s[1] * prev.base_gain * gain_out;
+        let dt32 = dt as f32;
+        for t in &mut self.tracks {
+            if t.fade_rate != 0.0 {
+                t.fade = (t.fade + t.fade_rate * dt32).clamp(0.0, 1.0);
+                if t.fade >= 1.0 && t.fade_rate > 0.0 {
+                    t.fade_rate = 0.0;
+                }
             }
-            prev.cursor_secs += dt;
-        }
-        if let Some(cur) = &mut self.current {
-            if let Some(clip) = clips.get(&cur.clip_id) {
-                let g = if self.fade_duration > 0.0 { gain_in } else { 1.0 };
-                let s = clip.sample_stereo_at(cur.cursor_secs, true);
-                out[0] += s[0] * cur.base_gain * g;
-                out[1] += s[1] * cur.base_gain * g;
+            // Equal-power crossfade curve
+            let g = (t.fade * FRAC_PI_2).sin();
+            if let Some(clip) = clips.get(&t.clip_id) {
+                let s = clip.sample_stereo_at(t.cursor_secs, true);
+                out[0] += s[0] * t.base_gain * g;
+                out[1] += s[1] * t.base_gain * g;
+                let dur = clip.duration_secs_f64();
+                t.cursor_secs += dt;
+                if dur > 0.0 && t.cursor_secs >= dur {
+                    t.cursor_secs = t.cursor_secs.rem_euclid(dur);
+                }
+            } else {
+                t.cursor_secs += dt;
             }
-            cur.cursor_secs += dt;
         }
+        self.tracks.retain(|t| !(t.fade_rate < 0.0 && t.fade <= 0.0));
         out
     }
 }
@@ -228,6 +271,7 @@ pub struct AudioCenter {
     slug_to_entry: HashMap<String, usize>,
     id_to_entry: HashMap<u16, usize>,
     clips: HashMap<u16, Arc<AudioClip>>,
+    load_errors: Vec<String>,
 }
 
 /// Backwards-compatible alias to [`AudioCenter`].
@@ -261,6 +305,7 @@ impl AudioCenter {
             slug_to_entry: HashMap::new(),
             id_to_entry: HashMap::new(),
             clips: HashMap::new(),
+            load_errors: Vec::new(),
         };
         center.apply_catalog(&catalog);
         center
@@ -283,18 +328,24 @@ impl AudioCenter {
         let mut center = Self::builtin_starter(sample_rate);
 
         let catalog_path = assets_dir.join("audio/audio_center.toml");
-        if let Ok(raw) = fs::read_to_string(&catalog_path)
-            && let Ok(cat) = toml::from_str::<AudioCenterCatalog>(&raw)
-        {
-            center.apply_catalog(&cat);
+        if let Ok(raw) = fs::read_to_string(&catalog_path) {
+            match toml::from_str::<AudioCenterCatalog>(&raw) {
+                Ok(cat) => center.apply_catalog(&cat),
+                Err(e) => center.report_load_error(format!(
+                    "'{}' is not a valid audio catalog, using the built-in catalog: {e}",
+                    catalog_path.display()
+                )),
+            }
         }
 
         // Load all cataloged WAV/OGG files from `assets_dir`
         let entries_snapshot = center.entries.clone();
         for entry in &entries_snapshot {
             let full = assets_dir.join(&entry.path);
-            if full.is_file() {
-                let _ = center.load_clip_file(entry.clip_id, &full);
+            if full.is_file()
+                && let Err(e) = center.load_clip_file(entry.clip_id, &full)
+            {
+                center.report_load_error(format!("audio clip '{}' not loaded: {e}", entry.id));
             }
         }
 
@@ -321,7 +372,9 @@ impl AudioCenter {
                     continue;
                 }
                 let next_id = 500u16.saturating_add(center.entries.len() as u16);
-                if center.load_clip_file(next_id, &path).is_ok() {
+                if let Err(e) = center.load_clip_file(next_id, &path) {
+                    center.report_load_error(format!("audio file not loaded: {e}"));
+                } else {
                     let dur = center
                         .clips
                         .get(&next_id)
@@ -345,6 +398,18 @@ impl AudioCenter {
         }
 
         center
+    }
+
+    /// Record a clip or catalog that could not be loaded and print it on stderr, so a broken
+    /// file is never silently replaced by the synthesized fallback sound.
+    fn report_load_error(&mut self, msg: String) {
+        eprintln!("manifold-audio: {msg}");
+        self.load_errors.push(msg);
+    }
+
+    /// Clips or catalog files that failed to load in [`AudioCenter::load_from_dir`].
+    pub fn load_errors(&self) -> &[String] {
+        &self.load_errors
     }
 
     pub fn apply_catalog(&mut self, catalog: &AudioCenterCatalog) {
@@ -432,10 +497,11 @@ impl AudioCenter {
             .unwrap_or("")
             .to_ascii_lowercase();
         let clip = if ext == "ogg" {
-            decode_ogg(&bytes)?
+            decode_ogg(&bytes)
         } else {
-            decode_wav(&bytes)?
-        };
+            decode_wav(&bytes)
+        }
+        .map_err(|e| format!("'{}': {e}", path.display()))?;
         self.register_clip(id, clip);
         Ok(())
     }
@@ -680,7 +746,7 @@ impl AudioCenter {
             SoundKind::AssetClip(id) => self
                 .clips
                 .get(&id)
-                .map(|c| c.duration_secs())
+                .map(|c| c.duration_secs_f64())
                 .unwrap_or(0.5),
         };
         self.voices.push(ActiveVoice {
@@ -690,7 +756,7 @@ impl AudioCenter {
             gain: eff_gain,
             pitch: jitter,
             age: 0.0,
-            duration: (base_dur / jitter).max(0.05),
+            duration: (base_dur / jitter as f64).max(0.05),
         });
     }
 
@@ -708,10 +774,10 @@ impl AudioCenter {
             sample_rate: self.sample_rate as u32,
             registered_assets: self.entries.len(),
             loaded_pcm_clips: self.clips.len(),
-            active_music_track: self.music_deck.current.as_ref().map(|t| t.slug.clone()),
+            active_music_track: self.music_deck.current_slug().map(str::to_string),
             exploration_music_track: self.exploration_music.clone(),
             adaptive_chase_track: self.chase_music.clone(),
-            active_ambience_track: self.ambience_deck.current.as_ref().map(|t| t.slug.clone()),
+            active_ambience_track: self.ambience_deck.current_slug().map(str::to_string),
             active_voices: self.voices.len(),
             bus_volumes,
             muted_buses,
@@ -721,6 +787,7 @@ impl AudioCenter {
     /// Render interleaved stereo `f32` audio frames (`[L0, R0, L1, R1, ...]`) mixing all 5 buses.
     pub fn render_stereo(&mut self, out: &mut [f32]) {
         let dt = 1.0 / self.sample_rate;
+        let dt64 = 1.0 / self.sample_rate as f64;
         for frame in out.chunks_exact_mut(2) {
             if self.duck_envelope > 0.0 {
                 self.duck_envelope = (self.duck_envelope - dt * 0.45).max(0.0);
@@ -732,12 +799,12 @@ impl AudioCenter {
             let ui_bus = self.effective_bus_gain(AudioBus::Ui);
 
             // 1. Music submix deck (dual-track equal-power crossfade)
-            let mus = self.music_deck.sample(dt, &self.clips);
+            let mus = self.music_deck.sample(dt64, &self.clips);
             let mut left = mus[0] * music_bus;
             let mut right = mus[1] * music_bus;
 
             // 2. Ambience submix deck + subtle luminaire hum fallback
-            let amb = self.ambience_deck.sample(dt, &self.clips);
+            let amb = self.ambience_deck.sample(dt64, &self.clips);
             self.hum_phase = (self.hum_phase + 60.0 * dt).fract();
             let p = self.hum_phase * std::f32::consts::TAU;
             let hum = ((p.sin() * 0.25) + ((2.0 * p).sin() * 0.50) + ((4.0 * p).sin() * 0.15))
@@ -759,7 +826,7 @@ impl AudioCenter {
                 let r_pan = ((1.0 + v.pan) * 0.5).sqrt();
                 left += s[0] * v.gain * bus_g * l_pan;
                 right += s[1] * v.gain * bus_g * r_pan;
-                v.age += dt;
+                v.age += dt64;
             }
             self.voices.retain(|v| v.age < v.duration);
 
@@ -797,6 +864,39 @@ impl AudioCenter {
         wav
     }
 
+    /// Render an isolated preview of one catalog asset (`audio preview <slug>`) as a 16-bit
+    /// stereo `.wav`: music and ambience assets play on their deck, everything else as a single
+    /// centred voice. The synthesized luminaire hum is switched off so the file holds only the
+    /// asset itself.
+    pub fn render_preview_wav(&mut self, slug: &str, duration_secs: f32) -> Result<Vec<u8>, String> {
+        let entry = self
+            .entry(slug)
+            .cloned()
+            .ok_or_else(|| format!("unknown audio asset '{slug}' in Audio Center"))?;
+        if !self.clips.contains_key(&entry.clip_id) {
+            return Err(format!(
+                "audio asset '{slug}' has no decoded audio (file '{}' missing or unreadable)",
+                entry.path
+            ));
+        }
+        self.ambient_hum_gain = 0.0;
+        match entry.bus {
+            AudioBus::Music => {
+                self.play_music(slug, 0.0);
+            }
+            AudioBus::Ambience => {
+                self.set_ambience(slug, 0.0);
+            }
+            AudioBus::Ui => {
+                self.play_ui(slug, 1.0);
+            }
+            _ => {
+                self.play_sfx(slug, 0.0, 0.0, 1.0);
+            }
+        }
+        Ok(self.render_offline_wav(duration_secs))
+    }
+
     fn next_white_noise(&mut self) -> f32 {
         let mut x = self.noise_seed;
         x ^= x << 13;
@@ -812,13 +912,14 @@ fn synth_voice_sample(
     clips: &HashMap<u16, Arc<AudioClip>>,
     noise: f32,
 ) -> [f32; 2] {
-    let t = v.age * v.pitch;
+    let t64 = v.age * v.pitch as f64;
+    let t = t64 as f32;
     match v.kind {
         SoundKind::AssetClip(id) => {
             if let Some(clip) = clips.get(&id)
                 && !clip.is_empty()
             {
-                return clip.sample_stereo_at(t, false);
+                return clip.sample_stereo_at(t64, false);
             }
             let env = (-t * 7.0).exp();
             let s = (t * 660.0 * std::f32::consts::TAU).sin() * env * 0.4;
@@ -892,6 +993,10 @@ impl AudioEngine {
         let center_cb = Arc::clone(&center);
 
         let stream_cfg: cpal::StreamConfig = config.into();
+        // Scratch stereo buffer for devices that are not plain stereo; it only grows, so the
+        // real-time callback stops allocating after the first buffer.
+        let mut scratch: Vec<f32> = Vec::new();
+        let mut reported_stream_error = false;
         let stream = device
             .build_output_stream(
                 stream_cfg,
@@ -904,21 +1009,29 @@ impl AudioEngine {
                         ac.render_stereo(data);
                     } else {
                         let frames = data.len() / channels.max(1);
-                        let mut tmp = vec![0.0f32; frames * 2];
-                        ac.render_stereo(&mut tmp);
-                        for (i, chunk) in data.chunks_exact_mut(channels.max(1)).enumerate() {
-                            let mono = 0.5 * (tmp[i * 2] + tmp[i * 2 + 1]);
-                            chunk.fill(mono);
+                        if scratch.len() < frames * 2 {
+                            scratch.resize(frames * 2, 0.0);
                         }
+                        let stereo = &mut scratch[..frames * 2];
+                        ac.render_stereo(stereo);
+                        spread_stereo_to_channels(stereo, data, channels);
                     }
                 },
-                |_| {},
+                move |e| {
+                    if !reported_stream_error {
+                        reported_stream_error = true;
+                        eprintln!("manifold-audio: output stream error, sound may stop: {e}");
+                    }
+                },
                 None,
             )
+            .map_err(|e| eprintln!("manifold-audio: no audio output stream ({e}), running silent"))
             .ok();
 
-        if let Some(s) = &stream {
-            let _ = s.play();
+        if let Some(s) = &stream
+            && let Err(e) = s.play()
+        {
+            eprintln!("manifold-audio: could not start the audio output stream: {e}");
         }
         Self {
             center,
@@ -1000,25 +1113,125 @@ impl AudioEngine {
     }
 }
 
+/// Write interleaved stereo frames (`[L0, R0, L1, R1, ..]`) into a device buffer with
+/// `channels` interleaved channels: mono devices get `(L+R)/2`, stereo and wider devices get
+/// left and right on the first two channels and silence on the rest (centre, LFE and surround
+/// channels are left empty rather than given a copy that would collapse the stereo image).
+pub fn spread_stereo_to_channels(stereo: &[f32], data: &mut [f32], channels: usize) {
+    let channels = channels.max(1);
+    for (i, chunk) in data.chunks_exact_mut(channels).enumerate() {
+        let (l, r) = match stereo.get(i * 2..i * 2 + 2) {
+            Some(lr) => (lr[0], lr[1]),
+            None => (0.0, 0.0),
+        };
+        if channels == 1 {
+            chunk[0] = 0.5 * (l + r);
+        } else {
+            chunk[0] = l;
+            chunk[1] = r;
+            chunk[2..].fill(0.0);
+        }
+    }
+}
+
+const WAVE_FORMAT_PCM: u16 = 0x0001;
+const WAVE_FORMAT_IEEE_FLOAT: u16 = 0x0003;
+const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
+
+/// Decode a RIFF/WAVE file into an [`AudioClip`].
+///
+/// Chunks are found by id (`fmt ` and `data`), with each chunk's size and its pad byte honoured,
+/// so files with `LIST`, `JUNK`, `fact`, `cue ` or other chunks before or after the audio decode
+/// correctly. Supported encodings: integer PCM at 8 (unsigned), 16, 24 and 32 bits, IEEE float
+/// at 32 and 64 bits, and `WAVE_FORMAT_EXTENSIBLE` wrapping either. Channels beyond the first
+/// two are dropped; mono is copied to both sides. A `data` chunk whose declared size runs past
+/// the end of the file (as written by some streaming recorders) is read up to the end.
 pub fn decode_wav(bytes: &[u8]) -> Result<AudioClip, String> {
-    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
-        return Err("invalid WAV header".into());
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err("not a RIFF/WAVE file".into());
     }
-    let channels = u16::from_le_bytes([bytes[22], bytes[23]]).max(1) as usize;
-    let sample_rate = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
-    let bits = u16::from_le_bytes([bytes[34], bytes[35]]);
-    if bits != 16 {
-        return Err(format!("unsupported WAV bit depth {bits} (expected 16-bit PCM)"));
+    let rd_u16 = |b: &[u8], o: usize| u16::from_le_bytes([b[o], b[o + 1]]);
+    let rd_u32 = |b: &[u8], o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+
+    let mut fmt: Option<&[u8]> = None;
+    let mut data: Option<&[u8]> = None;
+    let mut pos = 12usize;
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let size = rd_u32(bytes, pos + 4) as usize;
+        let body_start = pos + 8;
+        let body_end = body_start.saturating_add(size).min(bytes.len());
+        let body = &bytes[body_start..body_end];
+        match id {
+            b"fmt " => fmt = Some(body),
+            b"data" => {
+                data = Some(body);
+                if fmt.is_some() {
+                    break;
+                }
+            }
+            _ => {}
+        }
+        // Chunks are word aligned: an odd-sized chunk is followed by one pad byte.
+        pos = body_start.saturating_add(size).saturating_add(size & 1);
     }
-    let pcm = &bytes[44..];
-    let frame_bytes = channels * 2;
-    let num_frames = pcm.len() / frame_bytes;
+    let fmt = fmt.ok_or("WAV file has no 'fmt ' chunk")?;
+    let data = data.ok_or("WAV file has no 'data' chunk")?;
+    if fmt.len() < 16 {
+        return Err(format!("WAV 'fmt ' chunk is {} bytes (need at least 16)", fmt.len()));
+    }
+    let mut format_tag = rd_u16(fmt, 0);
+    let channels = rd_u16(fmt, 2) as usize;
+    let sample_rate = rd_u32(fmt, 4);
+    let block_align = rd_u16(fmt, 12) as usize;
+    let bits = rd_u16(fmt, 14);
+    if format_tag == WAVE_FORMAT_EXTENSIBLE {
+        // cbSize (2) + valid bits (2) + channel mask (4) + sub-format GUID (16); the first two
+        // bytes of the GUID are the real format tag.
+        if fmt.len() < 26 {
+            return Err("WAVE_FORMAT_EXTENSIBLE 'fmt ' chunk is too short".into());
+        }
+        format_tag = rd_u16(fmt, 24);
+    }
+    if channels == 0 {
+        return Err("WAV file declares 0 channels".into());
+    }
+    if sample_rate == 0 {
+        return Err("WAV file declares a sample rate of 0".into());
+    }
+    let bytes_per_sample = (bits as usize).div_ceil(8);
+    let decode: fn(&[u8]) -> f32 = match (format_tag, bits) {
+        (WAVE_FORMAT_PCM, 8) => |s| (s[0] as f32 - 128.0) / 128.0,
+        (WAVE_FORMAT_PCM, 16) => |s| i16::from_le_bytes([s[0], s[1]]) as f32 / 32_768.0,
+        (WAVE_FORMAT_PCM, 24) => {
+            |s| (i32::from_le_bytes([0, s[0], s[1], s[2]]) >> 8) as f32 / 8_388_608.0
+        }
+        (WAVE_FORMAT_PCM, 32) => {
+            |s| i32::from_le_bytes([s[0], s[1], s[2], s[3]]) as f32 / 2_147_483_648.0
+        }
+        (WAVE_FORMAT_IEEE_FLOAT, 32) => |s| f32::from_le_bytes([s[0], s[1], s[2], s[3]]),
+        (WAVE_FORMAT_IEEE_FLOAT, 64) => {
+            |s| f64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]) as f32
+        }
+        (WAVE_FORMAT_PCM, b) => return Err(format!("unsupported WAV PCM bit depth {b}")),
+        (WAVE_FORMAT_IEEE_FLOAT, b) => return Err(format!("unsupported WAV float bit depth {b}")),
+        (tag, _) => {
+            return Err(format!(
+                "unsupported WAV encoding 0x{tag:04X} (only PCM and IEEE float are supported)"
+            ));
+        }
+    };
+    let frame_bytes = block_align.max(channels * bytes_per_sample);
+    if frame_bytes < channels * bytes_per_sample {
+        return Err("WAV block alignment is smaller than one frame".into());
+    }
+    let num_frames = data.len() / frame_bytes;
     let mut samples_left = Vec::with_capacity(num_frames);
     let mut samples_right = Vec::with_capacity(num_frames);
-    for frame in pcm.chunks_exact(frame_bytes) {
-        let l = i16::from_le_bytes([frame[0], frame[1]]) as f32 / 32768.0;
+    for frame in data.chunks_exact(frame_bytes) {
+        let l = decode(&frame[..bytes_per_sample]);
         let r = if channels >= 2 {
-            i16::from_le_bytes([frame[2], frame[3]]) as f32 / 32768.0
+            decode(&frame[bytes_per_sample..2 * bytes_per_sample])
         } else {
             l
         };
@@ -1090,5 +1303,294 @@ mod tests {
         let clip = decode_wav(&wav).expect("decode generated stereo WAV");
         assert!(clip.samples_left.iter().any(|s| s.abs() > 0.03));
         assert!(clip.samples_right.iter().any(|s| s.abs() > 0.03));
+    }
+
+    fn music_entry(clip_id: u16, slug: &str, bus: AudioBus) -> AudioAssetEntry {
+        AudioAssetEntry {
+            clip_id,
+            id: slug.into(),
+            bus,
+            category: "test".into(),
+            path: format!("test/{slug}.wav"),
+            default_gain: 1.0,
+            looping: bus != AudioBus::Ui,
+            pitch_variance: 0.0,
+            ref_distance: 2.5,
+            duration_secs: 1.0,
+            description: String::new(),
+        }
+    }
+
+    /// Render `secs` of audio in one-second blocks (keeps the buffer small for long renders).
+    fn render_secs(ac: &mut AudioCenter, secs: usize) -> Vec<f32> {
+        let sr = ac.sample_rate as usize;
+        let mut last = vec![0.0f32; sr * 2];
+        for _ in 0..secs {
+            ac.render_stereo(&mut last);
+        }
+        last
+    }
+
+    #[test]
+    fn music_deck_position_stays_in_time_past_ten_minutes() {
+        let sr = 8_000u32;
+        let mut ac = AudioCenter::new(sr);
+        // A 6-second ramp clip, like the built-in loops.
+        let n = 6 * sr as usize;
+        let ramp: Vec<f32> = (0..n).map(|i| i as f32 / n as f32).collect();
+        ac.register_clip(900, AudioClip::from_mono(ramp, sr));
+        ac.register_entry(music_entry(900, "test_ramp", AudioBus::Music));
+        assert!(ac.play_music("test_ramp", 0.0));
+
+        // 610 s of deck time: well past the point (512 s) where an f32 seconds counter
+        // stepping by 1/8000 s stops advancing at the right rate.
+        render_secs(&mut ac, 610);
+        let pos = ac.music_deck.tracks[0].cursor_secs;
+        assert!(
+            (pos - 610.0f64.rem_euclid(6.0)).abs() < 1e-6,
+            "deck position {pos} after 610 s, expected {}",
+            610.0f64.rem_euclid(6.0)
+        );
+        // And it still advances exactly one second per second of output.
+        render_secs(&mut ac, 1);
+        let pos2 = ac.music_deck.tracks[0].cursor_secs;
+        assert!((pos2 - 611.0f64.rem_euclid(6.0)).abs() < 1e-6, "deck position {pos2} after 611 s");
+        assert!(pos2 < 6.0, "position is wrapped at the clip length");
+    }
+
+    #[test]
+    fn crossfade_started_during_a_fade_out_does_not_cut_the_fading_track() {
+        let sr = 8_000u32;
+        let mut ac = AudioCenter::new(sr);
+        ac.set_bus_volume(AudioBus::Master, 1.0);
+        ac.set_bus_volume(AudioBus::Music, 1.0);
+        ac.set_bus_volume(AudioBus::Ambience, 0.0);
+        ac.register_clip(901, AudioClip::from_mono(vec![0.4; sr as usize], sr));
+        ac.register_clip(902, AudioClip::from_mono(vec![0.4; sr as usize], sr));
+        ac.register_entry(music_entry(901, "track_a", AudioBus::Music));
+        ac.register_entry(music_entry(902, "track_b", AudioBus::Music));
+        ac.play_music("track_a", 0.0);
+
+        let mut out = vec![0.0f32; (sr as usize / 2) * 2];
+        let mut all = Vec::new();
+        ac.render_stereo(&mut out);
+        all.extend_from_slice(&out);
+        ac.stop_music(1.0);
+        ac.render_stereo(&mut out); // half way through the fade-out
+        all.extend_from_slice(&out);
+        ac.play_music("track_b", 1.0); // new track while track_a is still fading out
+        assert_eq!(ac.music_deck.tracks.len(), 2, "the fading track is kept");
+        for _ in 0..4 {
+            ac.render_stereo(&mut out);
+            all.extend_from_slice(&out);
+        }
+        let max_step = all
+            .chunks_exact(2)
+            .map(|f| f[0])
+            .collect::<Vec<_>>()
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_step < 0.005, "output jumps by {max_step} between samples (click)");
+        assert_eq!(ac.inspect().active_music_track.as_deref(), Some("track_b"));
+    }
+
+    #[test]
+    fn preview_contains_only_the_asset_and_no_hum() {
+        let sr = 8_000u32;
+        let mut ac = AudioCenter::builtin_starter(sr);
+        ac.register_clip(903, AudioClip::from_mono(vec![0.5; (sr / 10) as usize], sr));
+        ac.register_entry(music_entry(903, "test_blip", AudioBus::Ui));
+        let wav = ac.render_preview_wav("test_blip", 0.5).expect("preview");
+        let clip = decode_wav(&wav).expect("decode preview");
+        assert!(clip.samples_left[..400].iter().any(|s| s.abs() > 0.1), "the blip is audible");
+        assert!(
+            clip.samples_left[1200..].iter().all(|&s| s == 0.0),
+            "after the blip ends the preview is silent (no luminaire hum)"
+        );
+        // An asset whose audio is not loaded is an error, not a fallback beep.
+        let err = AudioCenter::builtin_starter(sr)
+            .render_preview_wav("ui_click_confirm", 0.2)
+            .unwrap_err();
+        assert!(err.contains("no decoded audio"), "{err}");
+    }
+
+    #[test]
+    fn undecodable_files_are_reported_by_load_from_dir() {
+        let dir = std::env::temp_dir().join(format!("manifold_audio_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("audio")).unwrap();
+        fs::write(dir.join("audio/broken_clip.wav"), b"RIFF\x04\x00\x00\x00WAVE").unwrap();
+        fs::write(dir.join("audio/good_clip.wav"), test_wav(1, 1, 8_000, 16, &[], &[0, 0, 0x10, 0])).unwrap();
+        let ac = AudioCenter::load_from_dir(&dir, 8_000);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(ac.entry("good_clip").is_some());
+        assert!(ac.entry("broken_clip").is_none());
+        assert_eq!(ac.load_errors().len(), 1, "{:?}", ac.load_errors());
+        assert!(ac.load_errors()[0].contains("broken_clip.wav"));
+    }
+
+    #[test]
+    fn stereo_is_spread_onto_wide_and_mono_devices() {
+        let stereo = [0.5, -0.25, 0.1, 0.3];
+        let mut six = [9.0f32; 12];
+        spread_stereo_to_channels(&stereo, &mut six, 6);
+        assert_eq!(six, [0.5, -0.25, 0.0, 0.0, 0.0, 0.0, 0.1, 0.3, 0.0, 0.0, 0.0, 0.0]);
+        let mut mono = [9.0f32; 2];
+        spread_stereo_to_channels(&stereo, &mut mono, 1);
+        assert_eq!(mono, [0.125, 0.2]);
+    }
+
+    /// Build a WAV file: `fmt ` chunk (optionally WAVE_FORMAT_EXTENSIBLE), any extra chunks
+    /// (`(id, body)`) before the data chunk, then the data chunk.
+    fn test_wav(
+        format_tag: u16,
+        channels: u16,
+        rate: u32,
+        bits: u16,
+        extra_before: &[(&[u8; 4], &[u8])],
+        data: &[u8],
+    ) -> Vec<u8> {
+        let mut chunks = Vec::new();
+        let push_chunk = |out: &mut Vec<u8>, id: &[u8; 4], body: &[u8]| {
+            out.extend_from_slice(id);
+            out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            out.extend_from_slice(body);
+            if body.len() % 2 == 1 {
+                out.push(0);
+            }
+        };
+        for (id, body) in extra_before {
+            push_chunk(&mut chunks, id, body);
+        }
+        let block = channels * bits.div_ceil(8);
+        let mut fmt = Vec::new();
+        let ext = format_tag == WAVE_FORMAT_EXTENSIBLE;
+        fmt.extend_from_slice(&format_tag.to_le_bytes());
+        fmt.extend_from_slice(&channels.to_le_bytes());
+        fmt.extend_from_slice(&rate.to_le_bytes());
+        fmt.extend_from_slice(&(rate * block as u32).to_le_bytes());
+        fmt.extend_from_slice(&block.to_le_bytes());
+        fmt.extend_from_slice(&bits.to_le_bytes());
+        if ext {
+            fmt.extend_from_slice(&22u16.to_le_bytes());
+            fmt.extend_from_slice(&bits.to_le_bytes());
+            fmt.extend_from_slice(&3u32.to_le_bytes());
+            // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
+            fmt.extend_from_slice(&[
+                0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00,
+                0x38, 0x9B, 0x71,
+            ]);
+        }
+        let mut body = Vec::new();
+        push_chunk(&mut body, b"fmt ", &fmt);
+        body.extend_from_slice(&chunks);
+        push_chunk(&mut body, b"data", data);
+        let mut out = b"RIFF".to_vec();
+        out.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(&body);
+        out
+    }
+
+    #[test]
+    fn wav_chunks_are_found_by_id_with_padding_honoured() {
+        // 16-bit stereo, an odd-sized LIST chunk (pad byte) and a JUNK chunk between fmt and data,
+        // and a trailing chunk after data that must not be read as audio.
+        let data: Vec<u8> = [1000i16, -1000, 16384, -16384]
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .collect();
+        let mut wav = test_wav(
+            WAVE_FORMAT_PCM,
+            2,
+            44_100,
+            16,
+            &[(b"LIST", b"INFOabc"), (b"JUNK", &[0u8; 28])],
+            &data,
+        );
+        wav.extend_from_slice(b"id3 ");
+        wav.extend_from_slice(&6u32.to_le_bytes());
+        wav.extend_from_slice(&[0x7F; 6]);
+        let clip = decode_wav(&wav).expect("decode");
+        assert_eq!(clip.sample_rate, 44_100);
+        assert_eq!(clip.len_frames(), 2);
+        assert!((clip.samples_left[0] - 1000.0 / 32768.0).abs() < 1e-6);
+        assert!((clip.samples_right[0] + 1000.0 / 32768.0).abs() < 1e-6);
+        assert!((clip.samples_left[1] - 0.5).abs() < 1e-6);
+        assert!((clip.samples_right[1] + 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn wav_fmt_chunk_after_other_chunks_is_found() {
+        // `JUNK` first, then `fmt `, then `data` (the layout of many recorder files).
+        let mut body = Vec::new();
+        body.extend_from_slice(b"JUNK");
+        body.extend_from_slice(&4u32.to_le_bytes());
+        body.extend_from_slice(&[0xEE; 4]);
+        let inner = test_wav(WAVE_FORMAT_PCM, 1, 22_050, 16, &[], &[0x00, 0x40]);
+        body.extend_from_slice(&inner[12..]);
+        let mut wav = b"RIFF".to_vec();
+        wav.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(&body);
+        let clip = decode_wav(&wav).expect("decode");
+        assert_eq!(clip.sample_rate, 22_050);
+        assert_eq!(clip.samples_left, vec![0.5]);
+        assert_eq!(clip.samples_right, vec![0.5]);
+    }
+
+    #[test]
+    fn wav_bit_depths_and_float_formats_decode() {
+        // 8-bit unsigned mono
+        let c = decode_wav(&test_wav(WAVE_FORMAT_PCM, 1, 8_000, 8, &[], &[255, 0, 128])).unwrap();
+        assert_eq!(c.samples_left, vec![127.0 / 128.0, -1.0, 0.0]);
+        // 24-bit mono: max, min, zero
+        let c = decode_wav(&test_wav(
+            WAVE_FORMAT_PCM,
+            1,
+            8_000,
+            24,
+            &[],
+            &[0xFF, 0xFF, 0x7F, 0x00, 0x00, 0x80, 0, 0, 0],
+        ))
+        .unwrap();
+        assert!((c.samples_left[0] - 1.0).abs() < 1e-6);
+        assert_eq!(c.samples_left[1], -1.0);
+        assert_eq!(c.samples_left[2], 0.0);
+        // 32-bit integer mono
+        let d32: Vec<u8> = [i32::MIN, 1 << 30].iter().flat_map(|s| s.to_le_bytes()).collect();
+        let c = decode_wav(&test_wav(WAVE_FORMAT_PCM, 1, 8_000, 32, &[], &d32)).unwrap();
+        assert_eq!(c.samples_left, vec![-1.0, 0.5]);
+        // 32-bit float stereo via WAVE_FORMAT_EXTENSIBLE
+        let f32s: Vec<u8> = [0.25f32, -0.5].iter().flat_map(|s| s.to_le_bytes()).collect();
+        let c = decode_wav(&test_wav(WAVE_FORMAT_EXTENSIBLE, 2, 48_000, 32, &[], &f32s)).unwrap();
+        assert_eq!((c.samples_left[0], c.samples_right[0]), (0.25, -0.5));
+        // 64-bit float mono
+        let f64s: Vec<u8> = [0.75f64].iter().flat_map(|s| s.to_le_bytes()).collect();
+        let c = decode_wav(&test_wav(WAVE_FORMAT_IEEE_FLOAT, 1, 8_000, 64, &[], &f64s)).unwrap();
+        assert_eq!(c.samples_left, vec![0.75]);
+        // 4-channel 16-bit keeps only the first two channels
+        let d4: Vec<u8> = [100i16, 200, 300, 400].iter().flat_map(|s| s.to_le_bytes()).collect();
+        let c = decode_wav(&test_wav(WAVE_FORMAT_PCM, 4, 8_000, 16, &[], &d4)).unwrap();
+        assert_eq!(c.len_frames(), 1);
+        assert_eq!(c.samples_right[0], 200.0 / 32768.0);
+    }
+
+    #[test]
+    fn wav_errors_are_reported_and_truncated_data_is_read() {
+        assert!(decode_wav(b"RIFF\x04\x00\x00\x00WAVE").unwrap_err().contains("fmt"));
+        let adpcm = test_wav(0x0002, 1, 8_000, 4, &[], &[0; 4]);
+        assert!(decode_wav(&adpcm).unwrap_err().contains("0x0002"));
+        let zero_rate = test_wav(WAVE_FORMAT_PCM, 1, 0, 16, &[], &[0; 4]);
+        assert!(decode_wav(&zero_rate).unwrap_err().contains("sample rate"));
+        let mut no_data = test_wav(WAVE_FORMAT_PCM, 1, 8_000, 16, &[], &[]);
+        no_data.truncate(no_data.len() - 8);
+        assert!(decode_wav(&no_data).unwrap_err().contains("data"));
+        // Streaming recorders write 0xFFFFFFFF as the data size; read to the end of the file.
+        let mut stream = test_wav(WAVE_FORMAT_PCM, 1, 8_000, 16, &[], &[0, 0x40, 0, 0xC0]);
+        let n = stream.len();
+        stream[n - 8..n - 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(decode_wav(&stream).unwrap().samples_left, vec![0.5, -0.5]);
     }
 }
