@@ -113,7 +113,8 @@ pub fn sample_fields_at(
         let radial_falloff = (1.0 - (r_xy / max_r).clamp(0.0, 1.0) * 0.45).clamp(0.2, 1.0);
         let dir_xy = u.to_root.dir([field.direction[0], field.direction[1]]);
         let raw_dir = [dir_xy[0], dir_xy[1], field.direction[2]];
-        let d_len = (raw_dir[0] * raw_dir[0] + raw_dir[1] * raw_dir[1] + raw_dir[2] * raw_dir[2]).sqrt();
+        let d_len =
+            (raw_dir[0] * raw_dir[0] + raw_dir[1] * raw_dir[1] + raw_dir[2] * raw_dir[2]).sqrt();
         let unit_dir = if d_len > 1e-4 {
             [raw_dir[0] / d_len, raw_dir[1] / d_len, raw_dir[2] / d_len]
         } else {
@@ -152,7 +153,8 @@ pub fn sample_fields_at(
                 let vy = f_xy[1] - pos_xyz[1];
                 let vz = target_z - body_mid_z;
                 let dist = (vx * vx + vy * vy + vz * vz).sqrt().max(0.15);
-                let pull = field.strength * (1.0 - (dist / (max_r + field.height)).clamp(0.0, 0.85));
+                let pull =
+                    field.strength * (1.0 - (dist / (max_r + field.height)).clamp(0.0, 0.85));
                 out.accel[0] += (vx / dist) * pull;
                 out.accel[1] += (vy / dist) * pull;
                 out.accel[2] += (vz / dist) * pull;

@@ -470,6 +470,9 @@ pub enum NpcBehavior {
     GuardPost,
     Flee,
     ChaseHostile,
+    /// Hostile marksman: holds at `tuning.ranged_range` from the player and fires projectiles
+    /// on a cooldown whenever it has a clear line of sight (through portals).
+    Ranged,
 }
 
 impl NpcBehavior {
@@ -482,6 +485,7 @@ impl NpcBehavior {
             Self::GuardPost => "guard_post",
             Self::Flee => "flee",
             Self::ChaseHostile => "chase_hostile",
+            Self::Ranged => "ranged",
         }
     }
 }
@@ -521,6 +525,56 @@ fn default_npc_sight_r() -> f32 {
 }
 fn default_portrait_color() -> [u8; 3] {
     [72, 188, 245]
+}
+
+/// Optional per-NPC combat, pursuit, flight and hitbox tuning ([`NpcSpawnDef::tuning`]).
+/// Every field has a serde default equal to the engine's built-in value.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NpcTuning {
+    /// Walkable-path distance (in cells) within which an out-of-sight hostile hunts the player.
+    pub chase_cells: u32,
+    /// Melee damage per hit (`ChaseHostile`).
+    pub melee_damage: f32,
+    /// Seconds between melee hits.
+    pub attack_interval: f32,
+    /// Distance (cells) a `Ranged` NPC tries to keep from the player.
+    pub ranged_range: f32,
+    /// Seconds between `Ranged` shots.
+    pub ranged_cooldown: f32,
+    /// Projectile speed in cells per second.
+    pub projectile_speed: f32,
+    /// Damage of one projectile hit.
+    pub projectile_damage: f32,
+    /// Projectile collision radius in cells.
+    pub projectile_radius: f32,
+    /// Blast radius of the projectile on impact (`0.0` = no explosion).
+    pub projectile_explosion_radius: f32,
+    /// Hover height above the floor in cells (`0.0` = walks on the floor). Hovering NPCs bob gently.
+    pub hover: f32,
+    /// Hitbox radius override in cells (default: `0.20 * scale` clamped to `0.14..0.30`).
+    pub hitbox_radius: Option<f32>,
+    /// Hitbox height override in cells (default: `0.95 * scale` clamped to `0.55..1.30`).
+    pub hitbox_height: Option<f32>,
+}
+
+impl Default for NpcTuning {
+    fn default() -> Self {
+        Self {
+            chase_cells: 8,
+            melee_damage: 14.0,
+            attack_interval: 1.25,
+            ranged_range: 3.5,
+            ranged_cooldown: 1.6,
+            projectile_speed: 7.0,
+            projectile_damage: 10.0,
+            projectile_radius: 0.06,
+            projectile_explosion_radius: 0.0,
+            hover: 0.0,
+            hitbox_radius: None,
+            hitbox_height: None,
+        }
+    }
 }
 
 /// Compiled declarative NPC record stored inside [`LevelMeta::npcs`].
@@ -566,6 +620,9 @@ pub struct NpcSpawnDef {
     pub voice_sfx: Option<String>,
     #[serde(default = "default_portrait_color")]
     pub portrait_color: [u8; 3],
+    /// Combat, pursuit, flight and hitbox tuning (all optional; defaults match the built-in values).
+    #[serde(default)]
+    pub tuning: NpcTuning,
 }
 
 /// Declarative event trigger condition for Blueprint Rules (Unreal Blueprint Graph equivalent).
@@ -605,6 +662,8 @@ pub enum RuleAction {
     SetNpcBehavior { npc_id: String, behavior: NpcBehavior },
     SetNpcDisposition { npc_id: String, disposition: NpcDisposition },
     OpenNpcDialogue { npc_id: String, node_id: Option<String> },
+    /// Close a door again (its edge becomes the door's `closed_kind`).
+    CloseDoor { door_id: String },
 }
 
 /// Data-driven gameplay rule stored directly in `.toml`/`.ron` level blueprints!

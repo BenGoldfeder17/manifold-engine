@@ -10,8 +10,8 @@ use crate::view::PostProfile;
 use crate::world::{
     ActorPhysicsDef, ActorSpawnDef, ConstraintDef, ConstraintKind, DialogueNodeDef, DoorSpawnDef,
     DynamicLightDef, EdgeKind, EventRuleDef, ForceFieldDef, ForceFieldKind, GeometryMode,
-    LevelMeta, Light, NpcBehavior, NpcDisposition, NpcRole, NpcSpawnDef, Pose, SkySettings,
-    TriggerSpawnDef, World,
+    LevelMeta, Light, NpcBehavior, NpcDisposition, NpcRole, NpcSpawnDef, NpcTuning, Pose,
+    SkySettings, TriggerSpawnDef, World,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -791,6 +791,7 @@ impl LevelBlueprint {
                 quest_objective: n.quest_objective.clone(),
                 voice_sfx: n.voice_sfx.clone(),
                 portrait_color: n.portrait_color,
+                tuning: NpcTuning::default(),
             });
         }
 

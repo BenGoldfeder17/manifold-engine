@@ -7,7 +7,7 @@
 //! - Tracks cross-level [`PersistentProgress`] (inventory tags, completed levels, elapsed time, respawns),
 //!   instant [`CheckpointSnapshot`] save/restore, save-file serialization, and live blueprint hot-reload.
 
-use crate::{GameEvent, GameSession, ManifoldGame};
+use crate::{GameEvent, GameSession, ManifoldGame, PositionalSfx, SessionState};
 use manifold_assets::{AssetRegistry, starter_level_catalog};
 use manifold_audio::{AudioCenter, AudioEngine};
 use manifold_core::blueprint::LevelBlueprint;
@@ -256,6 +256,10 @@ pub struct CheckpointSnapshot {
     pub battery: f32,
     pub flashlight_on: bool,
     pub progress: PersistentProgress,
+    /// Full simulation state of the level when the checkpoint was taken (doors, items, quests,
+    /// actors, NPCs, rules, RNG, player health/ammo/physics). `None` restores only the player
+    /// fields above onto a freshly loaded level.
+    pub session: Option<SessionState>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -263,6 +267,7 @@ struct PendingAudioDirectives {
     music: Option<(String, f32)>,
     ambience: Option<(String, f32)>,
     ui_sfx: Vec<String>,
+    positional_sfx: Vec<PositionalSfx>,
 }
 
 /// Centralized Level Manager coordinating level loading, playlists, checkpoints, hot-reloading, and audio transitions.
@@ -270,6 +275,9 @@ pub struct LevelManager {
     pub campaign_title: String,
     pub auto_advance_on_exit: bool,
     pub auto_respawn_on_caught: bool,
+    /// Seconds the Game Over screen stays up before an automatic respawn (default 2.5).
+    pub respawn_delay_secs: f32,
+    respawn_timer: Option<f32>,
     assets: AssetRegistry,
     levels: Vec<LevelDescriptor>,
     id_to_index: HashMap<String, usize>,
@@ -451,6 +459,8 @@ impl LevelManager {
             campaign_title: campaign_title.into(),
             auto_advance_on_exit,
             auto_respawn_on_caught: true,
+            respawn_delay_secs: 2.5,
+            respawn_timer: None,
             assets,
             levels,
             id_to_index,
@@ -518,8 +528,14 @@ impl LevelManager {
             .ok_or_else(|| format!("level index {idx} out of bounds"))?
             .clone();
         let (world, profile) = desc.source.compile()?;
+        // Keep what the player gathered in the level being left.
+        self.sync_progress_from_session();
         let mut session = GameSession::new(world, self.assets.clone(), profile);
         session.hud.level = (idx + 1) as u32;
+        session.seed_progress(
+            &self.progress.collected_items,
+            &self.progress.completed_quests,
+        );
         session.show_message(
             format!("LOADED [{}/{}] {}", idx + 1, self.levels.len(), desc.title),
             3.2,
@@ -527,6 +543,7 @@ impl LevelManager {
 
         self.current_index = idx;
         self.session = session;
+        self.respawn_timer = None;
         self.progress.current_level_id = desc.id.clone();
         self.world_generation = self.world_generation.wrapping_add(1);
 
@@ -574,22 +591,41 @@ impl LevelManager {
     }
 
     /// Hot-reload the current level directly from its `.toml`/`.ron` source while preserving player pose if valid!
+    /// The player keeps their inventory and quest log; the level itself starts fresh.
     pub fn reload_current_level(&mut self) -> Result<(), String> {
         let saved_pose = self.session.player.pose;
         let saved_pitch = self.session.player.pitch;
         let saved_flash = self.session.player.flashlight_on;
+        let saved_items = self.session.collected_items.clone();
+        let saved_quests = self.session.quests.clone();
 
         let desc = self.current_level().clone();
         let (world, profile) = desc.source.compile()?;
         let mut session = GameSession::new(world, self.assets.clone(), profile);
         session.hud.level = (self.current_index + 1) as u32;
+        session.seed_progress(
+            &self.progress.collected_items,
+            &self.progress.completed_quests,
+        );
+        session.collected_items.extend(saved_items);
+        for q in saved_quests {
+            if !session.quests.iter().any(|e| e.id == q.id) {
+                session.quests.push(q);
+            }
+        }
         if (saved_pose.cell as usize) < session.world.len() {
             session.player.pose = saved_pose;
             session.player.pitch = saved_pitch;
             session.player.flashlight_on = saved_flash;
+            session.player.phys.z = session
+                .world
+                .cell(saved_pose.cell)
+                .floor
+                .at(saved_pose.x, saved_pose.y);
         }
         session.show_message(format!("HOT-RELOADED '{}'", desc.id), 2.5);
         self.session = session;
+        self.respawn_timer = None;
         self.world_generation = self.world_generation.wrapping_add(1);
         self.pending_audio.ui_sfx.push("terminal_chime".into());
         Ok(())
@@ -605,15 +641,18 @@ impl LevelManager {
             battery: self.session.player.battery,
             flashlight_on: self.session.player.flashlight_on,
             progress: self.progress.clone(),
+            session: Some(self.session.capture_state()),
         }
     }
 
     /// Save an explicit user/script checkpoint (`F5`) preserved across level transitions.
     pub fn save_checkpoint(&mut self) {
+        self.sync_progress_from_session();
         self.manual_checkpoint = Some(self.capture_snapshot());
     }
 
-    /// Restore the most recent user checkpoint (`F9`), or the current level's entry checkpoint on respawn.
+    /// Restore the most recent user checkpoint (`F9`, which may be in another level), or the
+    /// current level's entry checkpoint when no user checkpoint exists.
     pub fn restore_checkpoint(&mut self) -> Result<bool, String> {
         let Some(cp) = self
             .manual_checkpoint
@@ -622,15 +661,47 @@ impl LevelManager {
         else {
             return Ok(false);
         };
+        self.apply_checkpoint(cp)
+    }
+
+    /// Respawn after death: the user checkpoint if it was saved in the current level, otherwise
+    /// the current level's entry checkpoint (never a checkpoint from an earlier level).
+    pub fn respawn(&mut self) -> Result<bool, String> {
+        let current = self.current_level().id.clone();
+        let Some(cp) = self
+            .manual_checkpoint
+            .clone()
+            .filter(|cp| cp.level_id == current)
+            .or_else(|| self.entry_checkpoint.clone())
+        else {
+            return Ok(false);
+        };
+        self.apply_checkpoint(cp)
+    }
+
+    /// Seconds left before the pending automatic respawn, if one is scheduled.
+    pub fn respawn_pending(&self) -> Option<f32> {
+        self.respawn_timer
+    }
+
+    fn apply_checkpoint(&mut self, cp: CheckpointSnapshot) -> Result<bool, String> {
+        let live_respawns = self.progress.respawns;
+        let live_elapsed = self.progress.campaign_elapsed_secs;
         if cp.level_id != self.current_level().id {
             self.load_level(&cp.level_id)?;
-        } else {
+        } else if cp.session.is_none() {
             let desc = self.current_level().clone();
             let (world, profile) = desc.source.compile()?;
             let mut session = GameSession::new(world, self.assets.clone(), profile);
             session.hud.level = (self.current_index + 1) as u32;
             self.session = session;
-            self.world_generation = self.world_generation.wrapping_add(1);
+        }
+        self.respawn_timer = None;
+        if let Some(state) = &cp.session {
+            self.session.restore_state(state);
+        } else {
+            self.session
+                .seed_progress(&cp.progress.collected_items, &cp.progress.completed_quests);
         }
         if (cp.pose.cell as usize) < self.session.world.len() {
             self.session.player.pose = cp.pose;
@@ -641,10 +712,24 @@ impl LevelManager {
         self.session.player.battery = cp.battery;
         self.session.player.flashlight_on = cp.flashlight_on;
         self.progress = cp.progress;
-        self.progress.respawns += 1;
+        self.progress.respawns = live_respawns + 1;
+        self.progress.campaign_elapsed_secs = live_elapsed;
+        self.world_generation = self.world_generation.wrapping_add(1);
         self.session.show_message("CHECKPOINT RESTORED", 2.5);
         self.pending_audio.ui_sfx.push("portal_transition".into());
         Ok(true)
+    }
+
+    /// Progress mirrors the session: everything the player holds and every completed quest.
+    fn sync_progress_from_session(&mut self) {
+        self.progress
+            .collected_items
+            .extend(self.session.collected_items.iter().cloned());
+        for q in &self.session.quests {
+            if q.status == crate::QuestStatus::Completed {
+                self.progress.completed_quests.insert(q.id.clone());
+            }
+        }
     }
 
     /// Persist campaign progress & inventory to a `.toml` save file.
@@ -685,6 +770,9 @@ impl LevelManager {
     }
 
     /// Process gameplay events emitted by `session.step` (inventory collection, rules audio/level requests, exit progression, respawn).
+    ///
+    /// Call it every frame, also while the session shows Game Over: an automatic respawn
+    /// (`auto_respawn_on_caught`) happens `respawn_delay_secs` after the player was caught.
     pub fn process_events(&mut self, events: &[GameEvent], dt: f32) {
         self.progress.campaign_elapsed_secs += dt.max(0.0);
         let mut reached_exit = false;
@@ -700,6 +788,11 @@ impl LevelManager {
         for sfx in self.session.queued_sfx.drain(..) {
             self.pending_audio.ui_sfx.push(sfx);
         }
+        self.pending_audio
+            .positional_sfx
+            .append(&mut self.session.queued_positional_sfx);
+        // One inventory rule: progress records exactly what the session says the player holds.
+        self.sync_progress_from_session();
         if self.session.queued_checkpoint {
             self.session.queued_checkpoint = false;
             self.save_checkpoint();
@@ -710,13 +803,14 @@ impl LevelManager {
             match ev {
                 GameEvent::ActorInteracted { actor_id, tag } => {
                     self.progress.interacted_actors.insert(actor_id.clone());
-                    if let Some(t) = tag
-                        && matches!(
-                            t.as_str(),
-                            "pickup" | "loot" | "relic" | "keycard" | "objective_beacon"
-                        )
+                    if self.session.collected_items.contains(actor_id)
+                        || tag.as_deref().is_some_and(|t| {
+                            matches!(
+                                t,
+                                "pickup" | "loot" | "relic" | "keycard" | "objective_beacon"
+                            )
+                        })
                     {
-                        self.progress.collected_items.insert(actor_id.clone());
                         self.pending_audio.ui_sfx.push("powerup_collect".into());
                     }
                 }
@@ -727,7 +821,9 @@ impl LevelManager {
                     self.progress.completed_quests.insert(quest_id.clone());
                 }
                 GameEvent::PortalMirrored { .. } => {
-                    self.pending_audio.ui_sfx.push("mirror_chirality_flip".into());
+                    self.pending_audio
+                        .ui_sfx
+                        .push("mirror_chirality_flip".into());
                 }
                 GameEvent::ExitReached { .. } => reached_exit = true,
                 GameEvent::PlayerCaught { .. } => player_caught = true,
@@ -739,8 +835,15 @@ impl LevelManager {
             let _ = self.load_level(&target_id);
         } else if reached_exit && self.auto_advance_on_exit {
             let _ = self.load_next_level();
-        } else if player_caught && self.auto_respawn_on_caught {
-            let _ = self.restore_checkpoint();
+        } else if player_caught && self.auto_respawn_on_caught && self.respawn_timer.is_none() {
+            // Leave the Game Over screen up for a moment before respawning.
+            self.respawn_timer = Some(self.respawn_delay_secs.max(0.0));
+        } else if let Some(t) = self.respawn_timer.as_mut() {
+            *t -= dt.max(0.0);
+        }
+        if self.respawn_timer.is_some_and(|t| t <= 0.0) {
+            self.respawn_timer = None;
+            let _ = self.respawn();
         }
     }
 
@@ -754,6 +857,9 @@ impl LevelManager {
         }
         for sfx in self.pending_audio.ui_sfx.drain(..) {
             audio_center.play_ui(&sfx, 1.0);
+        }
+        for p in self.pending_audio.positional_sfx.drain(..) {
+            audio_center.play_sfx(&p.slug, p.pan, p.distance, p.gain);
         }
     }
 
@@ -777,7 +883,8 @@ impl ManagedGame {
 
     pub fn from_assets_or_builtin(assets_dir: &Path) -> Self {
         let manager = if assets_dir.is_dir() {
-            LevelManager::load_from_dir(assets_dir).unwrap_or_else(|_| LevelManager::builtin_starter())
+            LevelManager::load_from_dir(assets_dir)
+                .unwrap_or_else(|_| LevelManager::builtin_starter())
         } else {
             LevelManager::builtin_starter()
         };
