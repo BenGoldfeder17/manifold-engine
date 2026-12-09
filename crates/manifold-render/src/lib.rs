@@ -17,7 +17,7 @@ pub mod device;
 pub use debug_cpu::{render_cpu_preview_png, render_unfolded_map_png};
 pub use device::{
     BackendPreference, GpuAdapterReport, GpuContext, build_adapter_report,
-    create_headless_context, enumerate_adapters,
+    create_headless_context, enumerate_adapters, required_limits,
 };
 pub use manifold_upscale::{ActiveUpscaler, GpuVendor, QualityPreset, UpscaleMode};
 
@@ -923,7 +923,16 @@ impl Renderer {
         queue: &wgpu::Queue,
         layers: &[Vec<u8>],
     ) {
-        self.mesh_tex_view = create_mesh_tex_array(device, queue, layers);
+        let max_layers = device.limits().max_texture_array_layers;
+        let keep = clamp_layer_count(layers.len(), max_layers);
+        if keep < layers.len() {
+            eprintln!(
+                "manifold-render: warning: {} mesh texture layers exceed the device limit of {max_layers}; \
+                 layers {keep}.. are dropped and those triangles render untextured",
+                layers.len()
+            );
+        }
+        self.mesh_tex_view = create_mesh_tex_array(device, queue, &layers[..keep]);
     }
 
     /// Upload custom image-based PBR surface textures (`256x256` RGBA8 albedo/normal/ORM layers) & 128-slot map.
@@ -934,8 +943,19 @@ impl Renderer {
         layers: &[Vec<u8>],
         slots: &[u32; 128],
     ) {
-        self.custom_pbr_tex_view = create_mesh_tex_array(device, queue, layers);
-        queue.write_buffer(&self.custom_pbr_slots_buf, 0, bytemuck::cast_slice(slots));
+        let max_layers = device.limits().max_texture_array_layers;
+        let keep = clamp_custom_pbr_layer_count(layers.len(), max_layers);
+        let slots = custom_pbr_slots_within(slots, keep);
+        if keep < layers.len() {
+            eprintln!(
+                "manifold-render: warning: {} custom PBR layers ({} materials) exceed the device limit of \
+                 {max_layers} texture-array layers; materials whose maps do not fit use their procedural look",
+                layers.len(),
+                layers.len() / 3
+            );
+        }
+        self.custom_pbr_tex_view = create_mesh_tex_array(device, queue, &layers[..keep]);
+        queue.write_buffer(&self.custom_pbr_slots_buf, 0, bytemuck::cast_slice(&slots));
     }
 
     pub fn active_upscaler(&self) -> ActiveUpscaler {
@@ -2041,6 +2061,34 @@ fn upload_rgba_tex(
     tex.create_view(&wgpu::TextureViewDescriptor::default())
 }
 
+/// Number of texture-array layers (of `requested`) that fit the device's `max_layers` limit.
+fn clamp_layer_count(requested: usize, max_layers: u32) -> usize {
+    requested.min(max_layers.max(1) as usize)
+}
+
+/// Like [`clamp_layer_count`] but keeps whole albedo/normal/ORM triples.
+fn clamp_custom_pbr_layer_count(requested: usize, max_layers: u32) -> usize {
+    if requested <= max_layers as usize {
+        requested
+    } else {
+        (max_layers as usize / 3) * 3
+    }
+}
+
+/// Disable (`u32::MAX`) every custom PBR slot whose three layers are not all below `kept_layers`.
+fn custom_pbr_slots_within(slots: &[u32; 128], kept_layers: usize) -> [u32; 128] {
+    let mut out = *slots;
+    for s in out.iter_mut() {
+        if *s != u32::MAX && (*s as usize).saturating_add(3) > kept_layers {
+            *s = u32::MAX;
+        }
+    }
+    out
+}
+
+/// Build a `MESH_TEX_SIZE`² RGBA8 texture array from `layers` (one white layer when empty).
+/// The caller must already have clamped `layers` to the device's array-layer limit. A layer with
+/// the wrong byte size is left white instead of failing validation.
 fn create_mesh_tex_array(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -2083,7 +2131,18 @@ fn create_mesh_tex_array(
             },
         );
     } else {
+        let layer_bytes = (MESH_TEX_SIZE * MESH_TEX_SIZE * 4) as usize;
+        let white = vec![255u8; layer_bytes];
         for (i, layer) in layers.iter().enumerate() {
+            let layer: &[u8] = if layer.len() == layer_bytes {
+                layer
+            } else {
+                eprintln!(
+                    "manifold-render: warning: texture layer {i} has {} bytes, expected {layer_bytes}; using white",
+                    layer.len()
+                );
+                &white
+            };
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &tex,
@@ -2124,6 +2183,30 @@ mod tests {
         i.cell = cell;
         i.meta[3] = tag;
         i
+    }
+
+    #[test]
+    fn texture_layers_are_clamped_to_the_device_limit() {
+        assert_eq!(clamp_layer_count(10, 256), 10);
+        assert_eq!(clamp_layer_count(300, 256), 256);
+        assert_eq!(clamp_layer_count(0, 256), 0);
+        // Custom PBR keeps whole albedo/normal/ORM triples.
+        assert_eq!(clamp_custom_pbr_layer_count(255, 256), 255);
+        assert_eq!(clamp_custom_pbr_layer_count(384, 256), 255);
+        assert_eq!(clamp_custom_pbr_layer_count(384, 2048), 384);
+
+        let mut slots = [u32::MAX; 128];
+        slots[0] = 0;
+        slots[5] = 252;
+        slots[9] = 255;
+        slots[127] = 381;
+        let kept = custom_pbr_slots_within(&slots, 255);
+        assert_eq!(kept[0], 0);
+        assert_eq!(kept[5], 252);
+        assert_eq!(kept[9], u32::MAX);
+        assert_eq!(kept[127], u32::MAX);
+        assert_eq!(kept[1], u32::MAX);
+        assert_eq!(custom_pbr_slots_within(&slots, 384), slots);
     }
 
     #[test]

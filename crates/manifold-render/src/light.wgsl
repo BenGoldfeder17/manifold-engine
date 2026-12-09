@@ -282,7 +282,7 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
     let bw = max(1.0 - bu - bv, 0.0);
     let tri = mesh_tris[tri_idx];
     var col = unpack_rgba8_wgsl(tri.rgba).rgb;
-    if (tri.tex_layer != NO_MESH_TEX) {
+    if (tri.tex_layer != NO_MESH_TEX && tri.tex_layer < textureNumLayers(t_mesh_tex)) {
       let uv = unpack_uv16(tri.uvs.x) * bw + unpack_uv16(tri.uvs.y) * bu + unpack_uv16(tri.uvs.z) * bv;
       let tdim = vec2<i32>(textureDimensions(t_mesh_tex));
       let tp = clamp(vec2<i32>(fract(uv) * vec2<f32>(tdim)), vec2<i32>(0), tdim - vec2<i32>(1));
