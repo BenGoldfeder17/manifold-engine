@@ -12,7 +12,7 @@ use manifold_core::motion::{Body as MotionBody, try_move};
 use manifold_core::rng::Rng;
 use manifold_core::solid::{cell_boxes, edge_blocks};
 use manifold_core::topo::{V2, Xf, edge_coords, exit_edge, pass_sight, unfold, xf_of};
-use manifold_core::world::{CellId, ConstraintDef, ForceFieldDef, Pose, World};
+use manifold_core::world::{CellId, ConstraintDef, ConstraintKind, ForceFieldDef, Pose, World};
 use serde::{Deserialize, Serialize};
 
 pub type BodyId = u32;
@@ -97,6 +97,13 @@ pub struct RigidBody {
 
 fn default_true() -> bool {
     true
+}
+
+/// Default player damage at the centre of a projectile's explosion ([`Projectile::explosion_damage`]).
+pub const DEFAULT_EXPLOSION_DAMAGE: f32 = 35.0;
+
+fn default_explosion_damage() -> f32 {
+    DEFAULT_EXPLOSION_DAMAGE
 }
 
 impl RigidBody {
@@ -246,6 +253,10 @@ pub struct Projectile {
     pub restitution: f32,
     pub explosion_radius: f32,
     pub explosion_force: f32,
+    /// Damage the explosion deals to the player at its centre, scaled by distance falloff
+    /// (`35.0` by default, the value the session used before this field existed).
+    #[serde(default = "default_explosion_damage")]
+    pub explosion_damage: f32,
     pub lifetime: f32,
     pub color: [f32; 3],
     pub tag: String,
@@ -309,6 +320,8 @@ pub enum PhysicsEvent {
         damage: f32,
         explosion_radius: f32,
         explosion_force: f32,
+        /// Player damage at the blast centre (scaled by falloff); see [`Projectile::explosion_damage`].
+        explosion_damage: f32,
     },
     ProjectileHitBody {
         projectile_id: ProjectileId,
@@ -320,6 +333,8 @@ pub enum PhysicsEvent {
         damage: f32,
         explosion_radius: f32,
         explosion_force: f32,
+        /// Player damage at the blast centre (scaled by falloff); see [`Projectile::explosion_damage`].
+        explosion_damage: f32,
     },
     ProjectileHitPlayer {
         projectile_id: ProjectileId,
@@ -351,6 +366,8 @@ pub struct PhysicsRayHit {
     pub body_id: Option<BodyId>,
     pub actor_id: Option<String>,
     pub mirrored: bool,
+    /// Unit ray direction at the hit, in `cell`'s chart (the ray turns as it crosses portals).
+    pub dir: [f32; 3],
 }
 
 /// Result of a radial portal-aware explosion impulse.
@@ -408,6 +425,22 @@ impl PhysicsWorld {
         if self.carried_body == Some(id) {
             self.carried_body = None;
         }
+        // Wake anything resting on or against the removed body so it does not hang in the air.
+        if let Some(gone) = self.body(id).cloned() {
+            let reach = gone.shape.radius_xy() + 0.05;
+            for b in &mut self.bodies {
+                if b.id == id || b.pose.cell != gone.pose.cell || !b.sleeping {
+                    continue;
+                }
+                let dx = b.pose.x - gone.pose.x;
+                let dy = b.pose.y - gone.pose.y;
+                let r = reach + b.shape.radius_xy();
+                if dx * dx + dy * dy <= r * r && b.z >= gone.z {
+                    b.wake();
+                    b.grounded = false;
+                }
+            }
+        }
         self.bodies.retain(|b| b.id != id);
         self.constraints
             .retain(|c| c.body_a != id && c.body_b != Some(id));
@@ -462,13 +495,31 @@ impl PhysicsWorld {
     }
 
     /// Resolve actor IDs from a declarative [`ConstraintDef`] and register a live physics constraint.
-    pub fn add_constraint_from_def(&mut self, def: &ConstraintDef) -> Option<ConstraintId> {
-        let body_a = self.body_by_actor(&def.actor_a)?.id;
-        let body_b = def
-            .actor_b
-            .as_deref()
-            .and_then(|aid| self.body_by_actor(aid))
-            .map(|b| b.id);
+    ///
+    /// Fails (registering nothing) when `actor_a` or a named `actor_b` has no body, or when no
+    /// body the constraint would move is dynamic (`mass > 0`). Negative stiffness, damping and
+    /// rest length are clamped to zero.
+    pub fn add_constraint_from_def(&mut self, def: &ConstraintDef) -> Result<ConstraintId, String> {
+        let a = self
+            .body_by_actor(&def.actor_a)
+            .ok_or_else(|| format!("constraint '{}': actor_a '{}' has no body", def.id, def.actor_a))?;
+        let (body_a, a_dynamic) = (a.id, a.inv_mass() > 0.0);
+        let (body_b, b_dynamic) = match def.actor_b.as_deref() {
+            Some(aid) => {
+                let b = self.body_by_actor(aid).ok_or_else(|| {
+                    format!("constraint '{}': actor_b '{aid}' has no body", def.id)
+                })?;
+                (Some(b.id), b.inv_mass() > 0.0)
+            }
+            None => (None, false),
+        };
+        let moves_only_a = matches!(def.kind, ConstraintKind::SliderRail | ConstraintKind::MotorSpinner);
+        if !a_dynamic && (moves_only_a || !b_dynamic) {
+            return Err(format!(
+                "constraint '{}': actor '{}' is static (mass 0), so the {:?} would never move it",
+                def.id, def.actor_a, def.kind
+            ));
+        }
         let c = PhysicsConstraint {
             id: 0,
             name: def.id.clone(),
@@ -477,15 +528,15 @@ impl PhysicsWorld {
             body_b,
             anchor_cell: def.anchor_cell,
             anchor_pos: def.anchor_pos,
-            rest_length: def.rest_length,
-            stiffness: def.stiffness,
-            damping: def.damping,
+            rest_length: def.rest_length.max(0.0),
+            stiffness: def.stiffness.max(0.0),
+            damping: def.damping.max(0.0),
             break_force: def.break_force,
             axis: def.axis,
             broken: false,
             last_tension: 0.0,
         };
-        Some(self.add_constraint(c))
+        Ok(self.add_constraint(c))
     }
 
     pub fn spawn_projectile(&mut self, mut proj: Projectile) -> ProjectileId {
@@ -934,6 +985,7 @@ impl PhysicsWorld {
                 body_id: None,
                 actor_id: None,
                 mirrored: world_hit.mirrored,
+                dir: world_hit.dir,
             })
         } else {
             None
@@ -993,6 +1045,7 @@ impl PhysicsWorld {
                             body_id: Some(b.id),
                             actor_id: b.actor_id.clone(),
                             mirrored,
+                            dir: rd,
                         });
                     }
                 }
@@ -1038,14 +1091,19 @@ impl PhysicsWorld {
         }
 
         // 0. Expire timed shatter debris shards
-        self.bodies.retain_mut(|b| {
+        let mut expired = Vec::new();
+        for b in &mut self.bodies {
             if let Some(ref mut life) = b.lifetime {
                 *life -= dt;
-                *life > 0.0
-            } else {
-                true
+                if *life <= 0.0 {
+                    expired.push(b.id);
+                }
             }
-        });
+        }
+        // `remove_body` also drops constraints, the carry grip, and wakes bodies stacked on top.
+        for id in expired {
+            self.remove_body(id);
+        }
 
         // 1. Integrate every dynamic rigid body with force fields, buoyancy, surface physics & CCD sub-stepping
         let gravity = self.gravity;
@@ -1406,40 +1464,55 @@ impl PhysicsWorld {
                 Some(proj.owner_id.as_str())
             };
 
-            let mut hit_player = false;
-            if proj.owner_id != "player" && proj.pose.cell == player_pose.cell {
-                let pdx = player_pose.x - proj.pose.x;
-                let pdy = player_pose.y - proj.pose.y;
-                let pdz = (player_z + player_height * 0.5) - proj.z;
-                let hit_r = player_radius + proj.radius + 0.08;
-                if pdx * pdx + pdy * pdy < hit_r * hit_r && pdz.abs() < player_height * 0.6 {
-                    events.push(PhysicsEvent::ProjectileHitPlayer {
-                        projectile_id: proj.id,
-                        owner_id: proj.owner_id.clone(),
-                        damage: proj.damage,
-                        cell: player_pose.cell,
-                        pos: [proj.pose.x, proj.pose.y, proj.z],
-                    });
-                    hit_player = true;
-                }
-            }
-            if hit_player {
-                continue;
-            }
+            // Swept test against the player (through portals), resolved against the first
+            // world/body hit along the same step so walls still shield the player.
+            let player_hit = if proj.owner_id != "player" {
+                sweep_projectile_vs_player(
+                    world,
+                    &proj,
+                    step_vec,
+                    player_pose,
+                    player_z,
+                    player_radius,
+                    player_height,
+                )
+            } else {
+                None
+            };
 
-            if let Some(hit) = self.cast_ray(
+            let ray_hit = self.cast_ray(
                 world,
                 proj.pose.cell,
                 [proj.pose.x, proj.pose.y, proj.z],
                 dir,
                 step_len + proj.radius,
                 ignore,
-            ) {
+            );
+
+            if let Some((frac, ppos)) = player_hit
+                && ray_hit.as_ref().is_none_or(|h| frac * step_len <= h.dist)
+            {
+                events.push(PhysicsEvent::ProjectileHitPlayer {
+                    projectile_id: proj.id,
+                    owner_id: proj.owner_id.clone(),
+                    damage: proj.damage,
+                    cell: player_pose.cell,
+                    pos: ppos,
+                });
+                continue;
+            }
+
+            if let Some(hit) = ray_hit {
                 if let Some(bid) = hit.body_id {
                     let im_scale = 0.45 * (proj.damage / 25.0).clamp(0.4, 3.0);
+                    // `hit.dir` is the bolt's direction in the struck body's own chart.
                     self.apply_impulse(
                         bid,
-                        [dir[0] * im_scale, dir[1] * im_scale, dir[2] * im_scale + 0.15],
+                        [
+                            hit.dir[0] * im_scale,
+                            hit.dir[1] * im_scale,
+                            hit.dir[2] * im_scale + 0.15,
+                        ],
                     );
                     events.push(PhysicsEvent::ProjectileHitBody {
                         projectile_id: proj.id,
@@ -1451,10 +1524,18 @@ impl PhysicsWorld {
                         damage: proj.damage,
                         explosion_radius: proj.explosion_radius,
                         explosion_force: proj.explosion_force,
+                        explosion_damage: proj.explosion_damage,
                     });
                     continue;
                 } else if proj.bounces_left > 0 {
                     proj.bounces_left -= 1;
+                    // The ray may have crossed portals before the hit: carry the velocity into the
+                    // hit cell's chart (where `hit.normal` lives) before reflecting it.
+                    let speed = (proj.vel[0] * proj.vel[0]
+                        + proj.vel[1] * proj.vel[1]
+                        + proj.vel[2] * proj.vel[2])
+                        .sqrt();
+                    proj.vel = [hit.dir[0] * speed, hit.dir[1] * speed, hit.dir[2] * speed];
                     let vn = proj.vel[0] * hit.normal[0]
                         + proj.vel[1] * hit.normal[1]
                         + proj.vel[2] * hit.normal[2];
@@ -1465,6 +1546,7 @@ impl PhysicsWorld {
                     proj.pose.cell = hit.cell;
                     proj.pose.x = (hit.pos[0] + hit.normal[0] * 0.02).clamp(0.01, 0.99);
                     proj.pose.y = (hit.pos[1] + hit.normal[1] * 0.02).clamp(0.01, 0.99);
+                    proj.pose.yaw = proj.vel[1].atan2(proj.vel[0]);
                     proj.z = hit.pos[2] + hit.normal[2] * 0.02;
                     proj.pose.mirror ^= hit.mirrored;
                     events.push(PhysicsEvent::ProjectileBounced {
@@ -1485,6 +1567,7 @@ impl PhysicsWorld {
                         damage: proj.damage,
                         explosion_radius: proj.explosion_radius,
                         explosion_force: proj.explosion_force,
+                        explosion_damage: proj.explosion_damage,
                     });
                     continue;
                 }
@@ -1850,4 +1933,54 @@ fn ray_body_intersect(
     let mut n = [0.0; 3];
     n[axis] = if d[axis] > 0.0 { -1.0 } else { 1.0 };
     Some((t, n))
+}
+
+/// Swept projectile-vs-player test for one step: the player's cylinder (radius padded by the
+/// projectile radius and a small margin) is found in the projectile's unfolded neighbourhood,
+/// so a player just across a portal is hit too. Returns the fraction of `step_vec` at which the
+/// projectile enters the cylinder and the hit point in the player's own chart.
+fn sweep_projectile_vs_player(
+    world: &World,
+    proj: &Projectile,
+    step_vec: [f32; 3],
+    player_pose: Pose,
+    player_z: f32,
+    player_radius: f32,
+    player_height: f32,
+) -> Option<(f32, [f32; 3])> {
+    if (player_pose.cell as usize) >= world.len() || (proj.pose.cell as usize) >= world.len() {
+        return None;
+    }
+    let unfolded = unfold(world, proj.pose.cell, 1, 8, pass_sight);
+    let u = unfolded.iter().find(|u| u.cell == player_pose.cell)?;
+    let p = u.to_root.point([player_pose.x, player_pose.y]);
+    let pz = player_z + u.to_root.dz;
+    let o = [proj.pose.x, proj.pose.y, proj.z];
+    let r = player_radius + proj.radius + 0.08;
+    let rel = [o[0] - p[0], o[1] - p[1]];
+    let a = step_vec[0] * step_vec[0] + step_vec[1] * step_vec[1];
+    let b = 2.0 * (rel[0] * step_vec[0] + rel[1] * step_vec[1]);
+    let c = rel[0] * rel[0] + rel[1] * rel[1] - r * r;
+    let t = if c <= 0.0 {
+        0.0
+    } else if a < 1e-12 {
+        return None;
+    } else {
+        let disc = b * b - 4.0 * a * c;
+        if disc < 0.0 {
+            return None;
+        }
+        let t0 = (-b - disc.sqrt()) / (2.0 * a);
+        if !(0.0..=1.0).contains(&t0) {
+            return None;
+        }
+        t0
+    };
+    let z = o[2] + step_vec[2] * t;
+    if z < pz - proj.radius || z > pz + player_height + proj.radius {
+        return None;
+    }
+    let hit_root = [o[0] + step_vec[0] * t, o[1] + step_vec[1] * t];
+    let local = u.to_root.inverse().point(hit_root);
+    Some((t, [local[0], local[1], z - u.to_root.dz]))
 }

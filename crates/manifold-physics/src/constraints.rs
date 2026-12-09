@@ -1,7 +1,7 @@
 //! Portal-aware 3D physics constraints & joints (distance ropes, Hooke springs, linear slider rails, and motor spinners).
 
 use crate::rigid::{BodyId, RigidBody};
-use manifold_core::topo::{pass_sight, unfold};
+use manifold_core::topo::{pass_link, pass_sight, unfold};
 use manifold_core::world::{CellId, ConstraintKind, World};
 use serde::{Deserialize, Serialize};
 
@@ -181,9 +181,24 @@ pub fn solve_constraints(
             continue;
         }
 
-        let unfolded = unfold(world, cell_a, 3, 32, pass_sight);
-        let Some(u) = unfolded.iter().find(|u| u.cell == target_cell) else {
-            continue;
+        // Find the target in body A's chart: first through open space, then (rope pulled through a
+        // closed door, or the body flung far away) along any glued edge. A target that cannot be
+        // reached at all breaks the constraint instead of silently pausing it and snapping later.
+        let near = unfold(world, cell_a, 3, 32, pass_sight);
+        let u = match near.iter().find(|u| u.cell == target_cell) {
+            Some(u) => *u,
+            None => {
+                let far = unfold(world, cell_a, 6, 128, pass_link);
+                match far.iter().find(|u| u.cell == target_cell) {
+                    Some(u) => *u,
+                    None => {
+                        c.broken = true;
+                        c.last_tension = 0.0;
+                        newly_broken.push((c.id, c.name.clone()));
+                        continue;
+                    }
+                }
+            }
         };
 
         let tb_xy = u.to_root.point([target_pos_local_to_b[0], target_pos_local_to_b[1]]);
@@ -311,6 +326,7 @@ pub fn solve_constraints(
                     }
                 }
             }
+            ConstraintKind::SliderRail if inv_m_a <= 0.0 => {}
             ConstraintKind::SliderRail => {
                 // Transform rail axis into cell_a's chart
                 let ax_xy = u.to_root.dir([c.axis[0], c.axis[1]]);

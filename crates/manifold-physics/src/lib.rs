@@ -30,7 +30,8 @@ pub use constraints::{ConstraintId, PhysicsConstraint, solve_constraints};
 pub use fields::{FieldSample, ForceField, sample_fields_at};
 pub use materials::{PhysicsMaterial, surface_physics};
 pub use rigid::{
-    BodyId, ColliderShape, ExplosionHit, PhysicsEvent, PhysicsRayHit, PhysicsWorld, Projectile,
+    BodyId, ColliderShape, DEFAULT_EXPLOSION_DAMAGE, ExplosionHit, PhysicsEvent, PhysicsRayHit,
+    PhysicsWorld, Projectile,
     ProjectileId, RigidBody, TriggerVolume,
 };
 
@@ -155,6 +156,7 @@ mod tests {
             restitution: 0.5,
             explosion_radius: 2.5,
             explosion_force: 18.0,
+            explosion_damage: DEFAULT_EXPLOSION_DAMAGE,
             lifetime: 2.0,
             color: [1.0, 0.4, 0.1],
             tag: "plasma".into(),
@@ -479,6 +481,172 @@ mod tests {
         let c = pw.body(crate_id).unwrap();
         assert!(c.pose.x > 0.55, "the crate must be pushed out of the NPC, x = {}", c.pose.x);
         assert!(!c.sleeping, "the pushed crate must wake");
+    }
+
+    fn turret_bolt(cell: u32, x: f32, y: f32, z: f32, vel: [f32; 3]) -> Projectile {
+        Projectile {
+            id: 0,
+            owner_id: "turret_1".into(),
+            pose: Pose::new(cell, x, y, 0.0),
+            z,
+            vel,
+            radius: 0.05,
+            gravity_scale: 0.0,
+            damage: 12.0,
+            bounces_left: 0,
+            restitution: 0.5,
+            explosion_radius: 0.0,
+            explosion_force: 0.0,
+            explosion_damage: DEFAULT_EXPLOSION_DAMAGE,
+            lifetime: 2.0,
+            color: [1.0, 0.2, 0.1],
+            tag: "turret_laser".into(),
+        }
+    }
+
+    #[test]
+    fn a_fast_bolt_at_a_low_frame_rate_still_hits_the_player_it_passes_through() {
+        let world = make_mobius_portal_corridor();
+        let cell = world.meta.spawn.cell;
+        let player = Pose::new(cell, 0.5, 0.5, 0.0);
+        let mut pw = PhysicsWorld::new();
+        // 7 cells/s at dt = 0.1 moves 0.7 cells per step: the bolt starts 0.38 before the player's
+        // centre and would end 0.32 past it, outside the 0.31 hit radius both times.
+        pw.spawn_projectile(turret_bolt(cell, 0.12, 0.5, 0.5, [7.0, 0.0, 0.0]));
+        let evs = pw.step(&world, player, 0.0, [0.0; 3], 0.18, 0.92, 0.1);
+        assert!(
+            evs.iter().any(|e| matches!(e, PhysicsEvent::ProjectileHitPlayer { .. })),
+            "the bolt's path crosses the player and must hit, got {evs:?}"
+        );
+        assert!(pw.projectiles.is_empty());
+    }
+
+    #[test]
+    fn a_bolt_bouncing_just_after_a_rotated_portal_reflects_in_the_new_cells_chart() {
+        let mut b = WorldBuilder::new();
+        let a = b.euclidean_room(1, 1, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0);
+        let c = b.euclidean_room(1, 1, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0);
+        // Leaving A eastwards enters C through its south edge, heading north (a 90 degree turn).
+        b.link_ex(a.at(0, 0), 0, c.at(0, 0), 3, EdgeKind::Open, false, 0.0);
+        let world = b.finish(LevelMeta {
+            spawn: Pose::new(a.at(0, 0), 0.5, 0.5, 0.0),
+            ..LevelMeta::default()
+        });
+        let mut pw = PhysicsWorld::new();
+        let mut bolt = turret_bolt(a.at(0, 0), 0.85, 0.5, 0.5, [12.0, 0.0, 0.0]);
+        bolt.owner_id = "player".into();
+        bolt.bounces_left = 1;
+        pw.spawn_projectile(bolt);
+        // One 0.1 s step: the bolt crosses into C and strikes C's north wall in the same step.
+        let away = Pose::new(a.at(0, 0), 0.2, 0.2, 0.0);
+        let evs = pw.step(&world, away, 0.0, [0.0; 3], 0.18, 0.92, 0.1);
+        assert!(evs.iter().any(|e| matches!(e, PhysicsEvent::ProjectileBounced { .. })));
+        let p = &pw.projectiles[0];
+        assert_eq!(p.pose.cell, c.at(0, 0));
+        assert!(
+            p.vel[1] < -1.0 && p.vel[0].abs() < 0.5,
+            "the bolt hit C's north wall and must head back south in C's chart, vel = {:?}",
+            p.vel
+        );
+    }
+
+    #[test]
+    fn constraint_defs_that_would_do_nothing_are_rejected() {
+        let world = make_mobius_portal_corridor();
+        let cell = world.meta.spawn.cell;
+        let mut pw = PhysicsWorld::new();
+        pw.add_body(RigidBody::static_hitbox(
+            0,
+            Some("statue".into()),
+            Pose::new(cell, 0.5, 0.5, 0.0),
+            0.0,
+            ColliderShape::Cylinder {
+                radius: 0.2,
+                height: 0.6,
+            },
+        ));
+        pw.add_body(RigidBody::dynamic_prop(
+            0,
+            Some("orb".into()),
+            Pose::new(cell, 0.5, 0.5, 0.0),
+            1.0,
+            ColliderShape::Sphere { radius: 0.1 },
+            2.0,
+            0.2,
+        ));
+        let def = |actor_a: &str, actor_b: Option<&str>, kind| manifold_core::world::ConstraintDef {
+            id: "c".into(),
+            kind,
+            actor_a: actor_a.into(),
+            actor_b: actor_b.map(str::to_string),
+            anchor_cell: cell,
+            anchor_pos: [0.5, 0.5, 2.0],
+            rest_length: 0.5,
+            stiffness: 0.9,
+            damping: 0.2,
+            break_force: 0.0,
+            axis: [0.0, 0.0, 1.0],
+        };
+        assert!(pw.add_constraint_from_def(&def("statue", None, ConstraintKind::MotorSpinner)).is_err());
+        assert!(pw.add_constraint_from_def(&def("statue", None, ConstraintKind::DistanceRope)).is_err());
+        assert!(pw.add_constraint_from_def(&def("orb", Some("typo"), ConstraintKind::DistanceRope)).is_err());
+        assert!(pw.add_constraint_from_def(&def("nobody", None, ConstraintKind::DistanceRope)).is_err());
+        assert!(pw.add_constraint_from_def(&def("statue", Some("orb"), ConstraintKind::DistanceRope)).is_ok());
+        assert!(pw.add_constraint_from_def(&def("orb", None, ConstraintKind::MotorSpinner)).is_ok());
+    }
+
+    #[test]
+    fn a_rope_whose_anchor_is_unreachable_breaks_instead_of_pausing() {
+        let mut b = WorldBuilder::new();
+        let room = b.euclidean_room(1, 1, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0);
+        let island = b.euclidean_room(1, 1, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0);
+        let world = b.finish(LevelMeta {
+            spawn: Pose::new(room.at(0, 0), 0.5, 0.5, 0.0),
+            ..LevelMeta::default()
+        });
+        let mut pw = PhysicsWorld::new();
+        let orb = pw.add_body(RigidBody::dynamic_prop(
+            0,
+            None,
+            Pose::new(room.at(0, 0), 0.5, 0.5, 0.0),
+            1.0,
+            ColliderShape::Sphere { radius: 0.1 },
+            2.0,
+            0.2,
+        ));
+        let cid = pw.add_constraint(PhysicsConstraint::distance_rope(
+            "lost",
+            orb,
+            island.at(0, 0),
+            [0.5, 0.5, 2.0],
+            0.5,
+        ));
+        let evs = pw.step(&world, world.meta.spawn, 0.0, [0.0; 3], 0.18, 0.92, 1.0 / 60.0);
+        assert!(evs.iter().any(|e| matches!(e, PhysicsEvent::ConstraintBroken { constraint_id, .. } if *constraint_id == cid)));
+        assert!(pw.constraints[0].broken);
+    }
+
+    #[test]
+    fn removing_the_bottom_of_a_sleeping_stack_drops_the_top() {
+        let world = make_mobius_portal_corridor();
+        let cell = world.meta.spawn.cell;
+        let mut pw = PhysicsWorld::new();
+        let shape = ColliderShape::Box {
+            half_extents: [0.18, 0.18, 0.18],
+        };
+        let low = pw.add_body(RigidBody::dynamic_prop(0, None, Pose::new(cell, 0.5, 0.5, 0.0), 0.0, shape, 10.0, 0.1));
+        let high = pw.add_body(RigidBody::dynamic_prop(0, None, Pose::new(cell, 0.5, 0.5, 0.0), 0.42, shape, 10.0, 0.1));
+        let away = Pose::new(13, 0.5, 0.5, 0.0);
+        for _ in 0..150 {
+            pw.step(&world, away, 0.0, [0.0; 3], 0.18, 0.92, 1.0 / 60.0);
+        }
+        assert!(pw.body(high).unwrap().sleeping);
+        pw.remove_body(low);
+        for _ in 0..60 {
+            pw.step(&world, away, 0.0, [0.0; 3], 0.18, 0.92, 1.0 / 60.0);
+        }
+        let z = pw.body(high).unwrap().z;
+        assert!(z < 0.05, "the top crate must fall to the floor, z = {z}");
     }
 
     #[test]

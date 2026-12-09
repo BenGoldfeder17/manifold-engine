@@ -468,7 +468,7 @@ impl GameSession {
 
         // Bind declarative physics constraints (`DistanceRope`, `SpringDamper`, `SliderRail`, `MotorSpinner`)
         for con in &world.meta.constraints {
-            physics.add_constraint_from_def(con);
+            let _ = physics.add_constraint_from_def(con);
         }
 
         let mut npcs = Vec::with_capacity(world.meta.npcs.len());
@@ -1285,6 +1285,7 @@ impl GameSession {
                 restitution: 0.85,
                 explosion_radius: 0.0,
                 explosion_force: 0.0,
+                explosion_damage: manifold_physics::DEFAULT_EXPLOSION_DAMAGE,
                 lifetime: 3.0,
                 color: [0.18, 0.90, 1.0],
                 tag: "plasma_bolt".into(),
@@ -1852,6 +1853,7 @@ impl GameSession {
                 restitution: 0.2,
                 explosion_radius: 0.0,
                 explosion_force: 0.0,
+                explosion_damage: manifold_physics::DEFAULT_EXPLOSION_DAMAGE,
                 lifetime: 2.0,
                 color: [1.0, 0.18, 0.10],
                 tag: "turret_laser".into(),
