@@ -819,19 +819,25 @@ fn evaluate_material(m: MatIn) -> Surface {
       s.rough = 0.45;
       s.gloss = 0.18;
     }
-    case 16u { // MARBLE_WHITE
-      let turb = mat_periodic_noise(m.uv, 6u, 211u) * 2.2;
-      let vein = clamp(1.0 - pow(abs(sin((m.uv.x * 3.0 + m.uv.y * 2.0) * PI + turb)), 0.35), 0.0, 1.0) * mat_band(6.0, fp);
-      s.albedo = mix(vec3<f32>(0.88, 0.89, 0.91), vec3<f32>(0.50, 0.53, 0.58), vein * 0.8);
-      s.rough = mix(0.11, 0.25, vein);
-      s.gloss = mix(0.68, 0.40, vein);
+    case 16u { // MARBLE_WHITE (fine Italian Carrara veins + micro crystalline grain)
+      let turb = mat_periodic_noise(m.uv, 6u, 211u) * 2.6 + mat_periodic_noise(m.uv, 14u, 213u) * 0.65;
+      let v1 = pow(clamp(1.0 - abs(sin((m.uv.x * 2.5 + m.uv.y * 1.8) * PI + turb)), 0.0, 1.0), 7.5);
+      let v2 = pow(clamp(1.0 - abs(sin((m.uv.x * 5.0 - m.uv.y * 3.5) * PI + turb * 1.4)), 0.0, 1.0), 11.0);
+      let vein = clamp(v1 * 0.7 + v2 * 0.5, 0.0, 1.0) * mat_band(6.0, fp);
+      let gr = (mat_periodic_noise(m.uv, 28u, 217u) - 0.5) * 0.025 * mat_band(28.0, fp);
+      s.albedo = mix(vec3<f32>(0.84, 0.85, 0.87) + vec3<f32>(gr), vec3<f32>(0.42, 0.45, 0.50), vein * 0.72);
+      s.rough = mix(0.09, 0.24, vein);
+      s.gloss = mix(0.70, 0.38, vein);
     }
-    case 17u { // MARBLE_BLACK
-      let turb = mat_periodic_noise(m.uv, 6u, 223u) * 2.4;
-      let vein = clamp(1.0 - pow(abs(sin((m.uv.x * 3.0 - m.uv.y * 2.0) * PI + turb)), 0.28), 0.0, 1.0) * mat_band(6.0, fp);
-      s.albedo = mix(vec3<f32>(0.08, 0.09, 0.11), vec3<f32>(0.82, 0.66, 0.26), vein * 0.85);
-      s.rough = mix(0.10, 0.22, vein);
-      s.gloss = 0.72;
+    case 17u { // MARBLE_BLACK (authentic Nero Marquina obsidian with delicate hairline gold/ivory veins)
+      let turb = mat_periodic_noise(m.uv, 6u, 223u) * 2.8 + mat_periodic_noise(m.uv, 16u, 227u) * 0.75;
+      let v1 = pow(clamp(1.0 - abs(sin((m.uv.x * 2.2 - m.uv.y * 1.7) * PI + turb)), 0.0, 1.0), 11.0);
+      let v2 = pow(clamp(1.0 - abs(sin((m.uv.x * 4.5 + m.uv.y * 3.0) * PI + turb * 1.3)), 0.0, 1.0), 14.0);
+      let vein = clamp(v1 * 0.85 + v2 * 0.55, 0.0, 1.0) * mat_band(6.0, fp);
+      let fine = (mat_periodic_noise(m.uv, 24u, 229u) - 0.5) * 0.02 * mat_band(24.0, fp);
+      s.albedo = mix(vec3<f32>(0.07, 0.08, 0.10) + vec3<f32>(fine), vec3<f32>(0.76, 0.62, 0.32), vein * 0.80);
+      s.rough = mix(0.08, 0.22, vein);
+      s.gloss = mix(0.76, 0.48, vein);
     }
     case 18u { // GRANITE
       let sp1 = (mat_periodic_noise(m.uv, 24u, 239u) - 0.5) * 0.22 * mat_band(24.0, fp);
@@ -910,13 +916,15 @@ fn evaluate_material(m: MatIn) -> Surface {
       s.rough = 0.24;
       s.gloss = 0.46;
     }
-    case 28u { // SCIFI_HULL
-      let seam = mat_grid_line(m.uv, vec2<f32>(2.0, 2.0), 0.022, fp);
-      let led = select(0.0, 1.0, abs(fract(m.uv.x * 2.0) - 0.5) < 0.06 && abs(fract(m.uv.y * 2.0) - 0.12) < 0.02);
-      s.albedo = mix(vec3<f32>(0.68, 0.71, 0.76), vec3<f32>(0.22, 0.25, 0.30), seam);
-      s.rough = mix(0.28, 0.65, seam);
-      s.gloss = mix(0.54, 0.12, seam);
-      s.emissive = vec3<f32>(0.15, 0.85, 1.2) * led;
+    case 28u { // SCIFI_HULL (brushed satin aerospace composite hull plates with recessed seam & subtle status LED)
+      let seam = mat_grid_line(m.uv, vec2<f32>(2.0, 2.0), 0.024, fp);
+      let brush = (mat_periodic_noise(vec2<f32>(m.uv.x * 4.0, m.uv.y * 0.5), 16u, 301u) - 0.5) * 0.05 * mat_band(24.0, fp);
+      let led = select(0.0, 1.0, abs(fract(m.uv.x * 2.0) - 0.5) < 0.05 && abs(fract(m.uv.y * 2.0) - 0.10) < 0.016);
+      s.albedo = mix(vec3<f32>(0.44, 0.48, 0.54) + vec3<f32>(brush + cell_var * 0.4), vec3<f32>(0.14, 0.16, 0.20), seam);
+      s.rough = mix(0.28, 0.72, seam);
+      s.gloss = mix(0.58, 0.12, seam);
+      s.bump = normalize(vec3<f32>(brush * 1.8, -seam * 0.5, 1.0));
+      s.emissive = vec3<f32>(0.12, 0.82, 1.25) * led;
     }
     case 29u { // GRASS_TURF
       let blade = (mat_periodic_noise(m.uv, 28u, 307u) - 0.5) * 0.14 * mat_band(28.0, fp);

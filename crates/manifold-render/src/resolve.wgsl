@@ -107,30 +107,57 @@ fn fs_resolve(@builtin(position) frag: vec4<f32>) -> ResolveOut {
   let mv_valid = abs(mv_raw.x) <= 2.0 && abs(mv_raw.y) <= 2.0;
   let mv_out = select(vec2<f32>(0.0, 0.0), mv_raw, mv_valid);
 
-  // 5x5 Sparse Edge-Aware Spatial Bilateral Filter on diffuse irradiance
+  // 12-Tap Edge-Aware Spatial Bilateral Filter on diffuse irradiance + roughness-adaptive specular
+  // PLUS Screen-Space Ray-Guided Contact Ambient Occlusion (grounds every crate, NPC, pillar & wall seam!)
   var denoised_diff = diff0;
+  var denoised_spec = spec_em0;
+  var ss_ao = 1.0;
   if (hit_surf >= 2u && hit_surf != 12u && u.mode_flags.x > 0u) {
     var sum_d = diff0;
     var sum_w = 1.0;
-    let offsets = array<vec2<i32>, 8>(
+    var sum_s = spec_em0;
+    var sum_ws = 1.0;
+    var occ = 0.0;
+    let rough0 = alb_r0.a;
+    let spec_blur_w = smoothstep(0.08, 0.45, rough0);
+    let offsets = array<vec2<i32>, 12>(
       vec2<i32>(-1, 0), vec2<i32>(1, 0), vec2<i32>(0, -1), vec2<i32>(0, 1),
-      vec2<i32>(-2, -2), vec2<i32>(2, -2), vec2<i32>(-2, 2), vec2<i32>(2, 2),
+      vec2<i32>(-2, -1), vec2<i32>(2, 1), vec2<i32>(-1, 2), vec2<i32>(1, -2),
+      vec2<i32>(-3, -3), vec2<i32>(3, -3), vec2<i32>(-3, 3), vec2<i32>(3, 3),
     );
-    for (var k: i32 = 0; k < 8; k = k + 1) {
+    for (var k: i32 = 0; k < 12; k = k + 1) {
       let sp = clamp(ip + offsets[k], vec2<i32>(0), dim - vec2<i32>(1));
       let s_ids = textureLoad(t_g_ids, sp, 0).xy;
-      if ((s_ids.y & 0xFu) < 2u || (s_ids.y & 0xFu) == 12u) { continue; }
-      let s_t = textureLoad(t_g_pos_t, sp, 0).w;
+      let s_surf = s_ids.y & 0xFu;
+      if (s_surf < 2u || s_surf == 12u) { continue; }
+      let s_pos_t = textureLoad(t_g_pos_t, sp, 0);
+      let s_t = s_pos_t.w;
       let s_n = decode_oct_n(textureLoad(t_g_norm_mot, sp, 0).xy);
-      let w_depth = exp(-abs(s_t - hit_t) / max(0.08 * hit_t, 0.04));
-      let w_norm = pow(max(dot(n0, s_n), 0.0), 16.0);
-      let w = w_depth * w_norm * select(0.55, 0.85, k < 4);
+
+      // Screen-space contact occlusion when neighbor is closer than us along view (crevice / object contact!)
+      let dt_occ = hit_t - s_t;
+      if (dt_occ > 0.012 && dt_occ < 0.42) {
+        let ang_w = clamp(1.0 - max(dot(n0, s_n), 0.0) * 0.65, 0.25, 1.0);
+        let range_w = 1.0 - smoothstep(0.10, 0.42, dt_occ);
+        occ = occ + ang_w * range_w;
+      }
+
+      let w_depth = exp(-abs(s_t - hit_t) / max(0.07 * hit_t, 0.035));
+      let w_norm = pow(max(dot(n0, s_n), 0.0), 18.0);
+      let w = w_depth * w_norm * select(0.50, 0.88, k < 4);
       if (w > 0.01) {
         sum_d = sum_d + textureLoad(t_diff_irrad, sp, 0).rgb * w;
         sum_w = sum_w + w;
+        let ws = w * spec_blur_w * 0.72;
+        if (ws > 0.01) {
+          sum_s = sum_s + textureLoad(t_spec_emissive, sp, 0).rgb * ws;
+          sum_ws = sum_ws + ws;
+        }
       }
     }
     denoised_diff = sum_d / sum_w;
+    denoised_spec = sum_s / sum_ws;
+    ss_ao = clamp(1.0 - (occ / 12.0) * 1.15, 0.42, 1.0);
   }
 
   var out: ResolveOut;
@@ -170,9 +197,19 @@ fn fs_resolve(@builtin(position) frag: vec4<f32>) -> ResolveOut {
     return out;
   }
 
-  let lit = alb_r0.rgb * denoised_diff + spec_em0;
+  // True linear-light composition: linearize sRGB albedo, apply screen-space contact AO + denoised GI/spec + atmospheric aerial perspective!
+  let lin_albedo = pow(max(alb_r0.rgb, vec3<f32>(0.0)), vec3<f32>(2.2));
+  let lit = lin_albedo * (denoised_diff * ss_ao) + denoised_spec * mix(0.65, 1.0, ss_ao);
   let fog_f = clamp(1.0 - exp(-hit_t * u.fog_info.w), 0.0, 1.0);
-  let hdr = mix(lit, u.fog_info.rgb, fog_f);
+  var fog_col = pow(max(u.fog_info.rgb, vec3<f32>(0.0)), vec3<f32>(2.2));
+  if ((u.mode_flags.w & 2u) != 0u) {
+    // Subtle sun-scattered aerial perspective in outdoor spaces
+    let sun_mu = max(dot(ray_dir, normalize(u.sun_dir.xyz)), 0.0);
+    let scatter = pow(sun_mu, 6.0) * 0.25 * u.sky_zenith.w;
+    fog_col = mix(fog_col, pow(max(u.sky_horizon.rgb, vec3<f32>(0.0)), vec3<f32>(2.2)) * 0.45, 0.45)
+      + pow(max(u.sun_color.rgb, vec3<f32>(0.0)), vec3<f32>(2.2)) * scatter * 0.22;
+  }
+  let hdr = mix(lit, fog_col, fog_f);
   out.hdr_color = vec4<f32>(max(hdr, vec3<f32>(0.0)), 1.0);
   return out;
 }

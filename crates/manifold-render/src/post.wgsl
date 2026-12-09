@@ -94,32 +94,41 @@ fn fs_post_present(in: VsOut) -> @location(0) vec4<f32> {
   }
 
   let bloom = textureSampleLevel(t_bloom, s_linear, uv, 0.0).rgb;
-  var mapped = aces_filmic((hdr + bloom * bloom_amt) * exp_scale);
+  let is_debug = u.flags.w > 0.5;
+  var mapped = select(
+    linear_to_srgb(aces_filmic((hdr + bloom * bloom_amt) * exp_scale)),
+    clamp(hdr, vec3<f32>(0.0), vec3<f32>(1.0)),
+    is_debug
+  );
 
-  if (profile == 1u) {
-    // CinematicFilmic: warm golden lift & fine 35mm grain
-    mapped = pow(mapped, vec3<f32>(0.97, 0.99, 1.03));
-    let grain = (post_hash(in.pos.xy, time) - 0.5) * 0.022;
+  if (!is_debug && profile == 1u) {
+    // CinematicFilmic: subtle warm-highlight / cool-shadow split tone & fine 35mm grain
+    let luma_c = dot(mapped, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let grade = mix(vec3<f32>(0.97, 0.99, 1.04), vec3<f32>(1.03, 1.00, 0.96), smoothstep(0.15, 0.85, luma_c));
+    mapped = clamp(mapped * grade, vec3<f32>(0.0), vec3<f32>(1.0));
+    let grain = (post_hash(in.pos.xy, time) - 0.5) * 0.016;
     mapped = clamp(mapped + vec3<f32>(grain), vec3<f32>(0.0), vec3<f32>(1.0));
-  } else if (profile == 2u) {
+  } else if (!is_debug && profile == 2u) {
     // RetroCamcorder: composite OSD UNDER tape scanlines & grain!
     let hud_tape = textureSampleLevel(t_hud, s_linear, uv, 0.0);
     mapped = mix(mapped, hud_tape.rgb, hud_tape.a);
     let luma = dot(mapped, vec3<f32>(0.299, 0.587, 0.114));
     mapped = mix(mapped, vec3<f32>(luma), 0.15 + threat * 0.40);
     let scan = 0.96 + 0.04 * sin(in.pos.y * 3.14159);
-    let grain = (post_hash(in.pos.xy, time) - 0.5) * (0.04 + threat * 0.08);
+    let grain = (post_hash(in.pos.xy, time) - 0.5) * (0.036 + threat * 0.08);
     mapped = clamp(mapped * scan + vec3<f32>(grain), vec3<f32>(0.0), vec3<f32>(1.0));
-  } else if (profile == 3u) {
-    // HighContrastSciFi: S-curve & cool highlights
-    mapped = smoothstep(vec3<f32>(0.02), vec3<f32>(0.98), mapped) * vec3<f32>(0.96, 1.0, 1.04);
+  } else if (!is_debug && profile == 3u) {
+    // HighContrastSciFi: rich filmic S-curve & crisp cyan-white highlight balance
+    mapped = smoothstep(vec3<f32>(0.015), vec3<f32>(0.985), mapped) * vec3<f32>(0.97, 1.0, 1.03);
     mapped = clamp(mapped, vec3<f32>(0.0), vec3<f32>(1.0));
   }
 
-  // Vignette
-  let centered = in.uv - vec2<f32>(0.5);
-  let vig = clamp(1.0 - dot(centered, centered) * u.flags.z * 1.6, 0.25, 1.0);
-  mapped = mapped * vig;
+  // Subtle lens vignette (disabled for diagnostic G-buffer views)
+  if (!is_debug) {
+    let centered = in.uv - vec2<f32>(0.5);
+    let vig = clamp(1.0 - dot(centered, centered) * u.flags.z * 1.45, 0.30, 1.0);
+    mapped = mapped * vig;
+  }
 
   if (snow > 0.001) {
     let n = post_hash(in.pos.xy * 1.7, time * 3.1);

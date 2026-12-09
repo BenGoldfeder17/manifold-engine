@@ -102,15 +102,79 @@ fn light_flicker_level(light_kind: u32, cell_id: u32, time: f32) -> f32 {
   return 0.0;
 }
 
+fn srgb_to_lin(c: vec3<f32>) -> vec3<f32> {
+  return pow(max(c, vec3<f32>(0.0)), vec3<f32>(2.2));
+}
+
+fn sky_noise2(p: vec2<f32>) -> f32 {
+  let i = floor(p);
+  let f = fract(p);
+  let u = f * f * (3.0 - 2.0 * f);
+  let a = hash_f32(u32(i32(i.x) & 1023) + u32(i32(i.y) & 1023) * 1031u, 19u);
+  let b = hash_f32(u32(i32(i.x + 1.0) & 1023) + u32(i32(i.y) & 1023) * 1031u, 19u);
+  let c = hash_f32(u32(i32(i.x) & 1023) + u32(i32(i.y + 1.0) & 1023) * 1031u, 19u);
+  let d = hash_f32(u32(i32(i.x + 1.0) & 1023) + u32(i32(i.y + 1.0) & 1023) * 1031u, 19u);
+  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
 fn eval_sky_radiance(ray_d: vec3<f32>) -> vec3<f32> {
-  let up_t = pow(clamp(ray_d.z * 0.5 + 0.5, 0.0, 1.0), 0.75);
-  var sky = mix(u.sky_horizon.rgb, u.sky_zenith.rgb, up_t);
+  let zen = srgb_to_lin(u.sky_zenith.rgb);
+  let hor = srgb_to_lin(u.sky_horizon.rgb);
+  let elev = max(ray_d.z, 0.0);
+  let up_t = pow(elev, 0.58);
+  var sky = mix(hor, zen, up_t);
+
+  // Subtle horizon atmospheric scattering band
+  let horiz_glow = exp(-elev * 7.5);
+  sky = sky + hor * horiz_glow * 0.28;
+
+  // Rayleigh + Mie solar scattering halo & sharp sun disc
   let sun_d = normalize(u.sun_dir.xyz);
   let mu = max(dot(ray_d, sun_d), 0.0);
-  let halo = pow(mu, 24.0) * 0.35;
-  let disc = smoothstep(0.9982, 0.9995, mu) * 6.0;
-  sky = sky + u.sun_color.rgb * u.sky_zenith.w * (halo + disc);
+  let sun_lin = srgb_to_lin(u.sun_color.rgb) * u.sky_zenith.w;
+  let mie_wide = pow(mu, 6.0) * 0.16;
+  let mie_tight = pow(mu, 48.0) * 0.45;
+  let disc = smoothstep(0.9986, 0.9996, mu) * 8.0;
+  sky = sky + sun_lin * (mie_wide + mie_tight + disc);
+
+  // Soft sunlit procedural cloud layer above horizon
+  if (ray_d.z > 0.04) {
+    let cuv = ray_d.xy / (ray_d.z + 0.18) * 1.45 + vec2<f32>(u.light_time.w * 0.006, 0.0);
+    let cl = sky_noise2(cuv) * 0.58 + sky_noise2(cuv * 2.3 + vec2<f32>(4.1, 1.7)) * 0.28 + sky_noise2(cuv * 5.1) * 0.14;
+    let density = smoothstep(0.54, 0.84, cl) * smoothstep(0.04, 0.28, ray_d.z) * 0.52;
+    let cloud_lit = mix(hor * 0.85 + vec3<f32>(0.08), sun_lin * 0.95 + hor * 0.5, 0.45 + 0.55 * pow(mu, 2.0));
+    sky = mix(sky, cloud_lit, density);
+  }
   return max(sky, vec3<f32>(0.0));
+}
+
+// Physically-based Cook-Torrance GGX + Schlick Fresnel specular BRDF term (returns specular radiance)
+fn ggx_specular(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, f0: vec3<f32>, rough: f32) -> vec3<f32> {
+  let ndl = max(dot(n, l), 0.0);
+  let ndv = max(dot(n, v), 0.001);
+  if (ndl <= 0.0) { return vec3<f32>(0.0); }
+  let h = normalize(l + v);
+  let ndh = max(dot(n, h), 0.0);
+  let vdh = max(dot(v, h), 0.0);
+  let r = clamp(rough, 0.045, 1.0);
+  let a = r * r;
+  let a2 = a * a;
+  let denom = ndh * ndh * (a2 - 1.0) + 1.0;
+  let d = a2 / max(PI * denom * denom, 1.0e-5);
+  let k = (r + 1.0) * (r + 1.0) * 0.125;
+  let gv = ndv / (ndv * (1.0 - k) + k);
+  let gl = ndl / (ndl * (1.0 - k) + k);
+  let g = gv * gl;
+  let f = f0 + (vec3<f32>(1.0) - f0) * pow(clamp(1.0 - vdh, 0.0, 1.0), 5.0);
+  return min((d * g * f) / max(4.0 * ndv * ndl, 0.001), vec3<f32>(16.0)) * ndl;
+}
+
+fn triplanar_micro(p: vec3<f32>, n: vec3<f32>) -> vec2<f32> {
+  let w = abs(n);
+  let uv = select(select(p.xy, p.xz, w.y > w.x && w.y > w.z), p.yz, w.x >= w.y && w.x >= w.z);
+  let g1 = sky_noise2(uv * 22.0) - 0.5;
+  let g2 = sky_noise2(uv * 54.0 + vec2<f32>(7.3, 2.9)) - 0.5;
+  return vec2<f32>(g1, g2);
 }
 
 fn eval_corner_ambient(c: Cell, p: vec2<f32>) -> f32 {
@@ -207,6 +271,7 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
   var albedo = vec3<f32>(0.5);
   var rough = 0.8;
   var gloss = 0.04;
+  var metallic = 0.0;
   var emissive = vec3<f32>(0.0);
   var shade_n = geom_n;
 
@@ -224,14 +289,29 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
       let tcol = textureLoad(t_mesh_tex, tp, i32(tri.tex_layer), 0);
       col = col * tcol.rgb;
     }
-    albedo = clamp(col, vec3<f32>(0.02), vec3<f32>(0.98));
-    rough = clamp(f32(tri.rough_emit & 0xFFFFu) / 65535.0, 0.04, 1.0);
+    rough = clamp(f32(tri.rough_emit & 0xFFFFu) / 65535.0, 0.05, 0.98);
     let emit_s = (f32((tri.rough_emit >> 16u) & 0xFFFFu) / 65535.0) * 4.0;
-    gloss = clamp((1.0 - rough) * 0.55, 0.0, 0.85);
-    emissive = albedo * emit_s;
+    // Tactile triplanar micro-grain & subtle normal detail so every 3D .glb looks physically milled/painted instead of flat plastic!
+    let micro = triplanar_micro(hit_pos * 1.4, geom_n);
+    let band = clamp(1.0 - footprint * 22.0, 0.0, 1.0);
+    let grain_amp = mix(0.035, 0.09, rough) * band;
+    albedo = clamp(col * (1.0 + micro.x * grain_amp), vec3<f32>(0.02), vec3<f32>(0.96));
+    rough = clamp(rough + micro.y * 0.06 * band, 0.05, 0.98);
+    // Infer metallic finish for low-roughness neutral/gold alloys vs painted dielectrics
+    let max_c = max(albedo.r, max(albedo.g, albedo.b));
+    let min_c = min(albedo.r, min(albedo.g, albedo.b));
+    let sat = (max_c - min_c) / max(max_c, 0.01);
+    let is_gold_like = albedo.r > 0.65 && albedo.g > 0.45 && albedo.b < 0.40;
+    metallic = clamp(select(0.0, (0.45 - rough) * 2.2, rough < 0.42 && (sat < 0.22 || is_gold_like)), 0.0, 0.88);
+    gloss = clamp(mix((1.0 - rough) * 0.45, 0.88, metallic), 0.04, 0.90);
+    let up_m = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(geom_n.z) < 0.9);
+    let tm = normalize(cross(up_m, geom_n));
+    let bm = cross(geom_n, tm);
+    shade_n = normalize(geom_n + (tm * micro.x + bm * micro.y) * (0.09 * band));
+    emissive = srgb_to_lin(albedo) * emit_s * 1.35;
     let inst = mesh_insts[hit_index];
     if ((inst.inst_info.z & 2u) != 0u) {
-      emissive = emissive + vec3<f32>(0.15, 0.55, 0.85);
+      emissive = emissive + vec3<f32>(0.12, 0.55, 0.95);
     }
   } else if (hit_surf == SURF_SPRITE) {
     let sp = sprites[min(hit_index, u32(MAX_SPRITES - 1))];
@@ -277,7 +357,8 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
     albedo = s.albedo;
     rough = s.rough;
     gloss = s.gloss;
-    emissive = s.emissive * u.light_time.rgb;
+    metallic = clamp((gloss - 0.45) * 1.9, 0.0, 0.94);
+    emissive = s.emissive * srgb_to_lin(u.light_time.rgb);
 
     var bump_ts = s.bump;
     // Optional custom image-based PBR texture override (`assets/textures/custom/<slug>_{albedo,normal,orm}.png`)
@@ -290,9 +371,10 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
         let c_alb = textureLoad(t_custom_pbr, pp, i32(base_layer), 0).rgb;
         let c_nrm = textureLoad(t_custom_pbr, pp, i32(base_layer + 1u), 0).rgb * 2.0 - vec3<f32>(1.0);
         let c_orm = textureLoad(t_custom_pbr, pp, i32(base_layer + 2u), 0).rgb;
-        albedo = clamp(c_alb * mix(0.65, 1.0, c_orm.r), vec3<f32>(0.02), vec3<f32>(0.98));
+        albedo = clamp(c_alb * mix(0.60, 1.0, c_orm.r), vec3<f32>(0.02), vec3<f32>(0.98));
         rough = clamp(c_orm.g, 0.04, 1.0);
-        gloss = clamp(mix((1.0 - rough) * 0.45, 0.92, c_orm.b), 0.02, 0.95);
+        metallic = clamp(c_orm.b, 0.0, 0.98);
+        gloss = clamp(mix((1.0 - rough) * 0.48, 0.94, metallic), 0.02, 0.96);
         bump_ts = normalize(vec3<f32>(c_nrm.x, c_nrm.y, max(c_nrm.z, 0.25)));
       }
     }
@@ -354,24 +436,64 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
     }
   }
 
-  // Base ambient fill from portal-baked vertex-ring corner ambient
+  // Compute exact incident/view direction in hit_cell's local dihedral portal frame FIRST so all direct & dynamic lights use true GGX BRDF!
+  let rot_code = (ids.x >> 22u) & 3u;
+  var inc_xy = primary_dir.xy;
+  if (hit_mirrored != ((u.mode_flags.w & 1u) != 0u)) {
+    inc_xy.x = -inc_xy.x;
+  }
+  if (rot_code == 1u) {
+    inc_xy = vec2<f32>(-inc_xy.y, inc_xy.x);
+  } else if (rot_code == 2u) {
+    inc_xy = vec2<f32>(-inc_xy.x, -inc_xy.y);
+  } else if (rot_code == 3u) {
+    inc_xy = vec2<f32>(inc_xy.y, -inc_xy.x);
+  }
+  let inc_dir = normalize(vec3<f32>(inc_xy.x, inc_xy.y, primary_dir.z));
+  let view_dir = -inc_dir;
+  let albedo_lin = srgb_to_lin(albedo);
+  let f0 = mix(vec3<f32>(0.04), albedo_lin, metallic);
+  let diff_energy = 1.0 - metallic * 0.85;
+
+  // Architectural wall-floor / ceiling-wall crevice ambient occlusion!
+  var arch_ao = 1.0;
+  let fz_local = plane_at(c.floor, hit_pos.xy);
+  let cz_local = plane_at(c.ceil, hit_pos.xy);
+  if (hit_surf == SURF_WALL) {
+    let h_floor = max(hit_pos.z - fz_local, 0.0);
+    let h_ceil = max(cz_local - hit_pos.z, 0.0);
+    arch_ao = smoothstep(0.0, 0.22, h_floor) * 0.36 + 0.64;
+    arch_ao = arch_ao * (smoothstep(0.0, 0.16, h_ceil) * 0.22 + 0.78);
+  } else if (hit_surf == SURF_FLOOR) {
+    // Darken gently right against closed room walls for grounded architectural seams
+    var wall_near = 1.0;
+    if (c.e_to[0] == NO_CELL) { wall_near = min(wall_near, 1.0 - hit_pos.x); }
+    if (c.e_to[1] == NO_CELL) { wall_near = min(wall_near, 1.0 - hit_pos.y); }
+    if (c.e_to[2] == NO_CELL) { wall_near = min(wall_near, hit_pos.x); }
+    if (c.e_to[3] == NO_CELL) { wall_near = min(wall_near, hit_pos.y); }
+    arch_ao = smoothstep(0.0, 0.24, wall_near) * 0.38 + 0.62;
+  }
+
+  // Physically grounded hemisphere ambient fill (kept rich & restrained so ray-traced shadows & GI sculpt the room!)
   let amb_level = eval_corner_ambient(c, hit_pos.xy);
   let sky_on = (u.mode_flags.w & 2u) != 0u;
-  let amb_tint = select(u.light_time.rgb * 0.85, mix(u.light_time.rgb, u.sky_horizon.rgb, 0.45), sky_on);
-  var diff_irrad = amb_tint * amb_level;
+  let light_lin = srgb_to_lin(u.light_time.rgb);
+  let sky_top = select(light_lin * 0.55, srgb_to_lin(u.sky_zenith.rgb) * 0.85 + srgb_to_lin(u.sky_horizon.rgb) * 0.35, sky_on);
+  let sky_bot = select(light_lin * 0.24, srgb_to_lin(u.sky_horizon.rgb) * 0.28 + vec3<f32>(0.03), sky_on);
+  let hemi_t = clamp(shade_n.z * 0.5 + 0.5, 0.0, 1.0);
+  var diff_irrad = mix(sky_bot, sky_top, hemi_t) * (amb_level * 0.48 * arch_ao * diff_energy);
   var spec_accum = vec3<f32>(0.0);
 
-  // Camera spotlight / flashlight (zero secondary rays needed since primary ray already proved visibility!)
+  // Camera spotlight / flashlight (Cook-Torrance GGX)
   if ((u.mode_flags.w & 4u) != 0u) {
     let spot_cos = dot(primary_dir, u.cam_fwd_aspect.xyz);
     let cone = smoothstep(u.sun_dir.w, min(u.sun_dir.w + 0.10, 0.999), spot_cos);
     if (cone > 0.0) {
       let atten = cone / (1.0 + 0.18 * hit_t * hit_t) * clamp(1.0 - hit_t / max(u.sky_horizon.w, 1.0), 0.0, 1.0);
-      let ndl = max(dot(shade_n, -primary_dir), 0.0);
-      let fl_col = vec3<f32>(1.0, 0.97, 0.90) * u.sun_color.w;
-      diff_irrad = diff_irrad + fl_col * (ndl * atten);
-      let spec_p = pow(max(dot(reflect(primary_dir, shade_n), -primary_dir), 0.0), mix(8.0, 96.0, 1.0 - rough));
-      spec_accum = spec_accum + fl_col * (spec_p * atten * (0.15 + 0.5 * gloss));
+      let ndl = max(dot(shade_n, view_dir), 0.0);
+      let fl_col = vec3<f32>(1.0, 0.94, 0.82) * (u.sun_color.w * atten);
+      diff_irrad = diff_irrad + fl_col * (ndl * diff_energy);
+      spec_accum = spec_accum + fl_col * ggx_specular(shade_n, view_dir, view_dir, f0, rough);
     }
   }
 
@@ -396,13 +518,10 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
         if (spot <= 0.001) { continue; }
       }
       let win = clamp(1.0 - (dist / rad) * (dist / rad), 0.0, 1.0);
-      let atten = (win * win * spot) / (0.35 + 0.55 * dist * dist);
-      let lcol = dl.color_intensity.rgb * (dl.color_intensity.w * atten);
-      diff_irrad = diff_irrad + lcol * ndl;
-      let h_vec = normalize(ldir - primary_dir);
-      let ndh = max(dot(shade_n, h_vec), 0.0);
-      let sp_pow = pow(ndh, mix(10.0, 96.0, 1.0 - rough)) * (0.08 + 0.65 * gloss);
-      spec_accum = spec_accum + lcol * (sp_pow * ndl);
+      let atten = (win * win * spot) / (0.28 + 0.65 * dist * dist);
+      let lcol = srgb_to_lin(dl.color_intensity.rgb) * (dl.color_intensity.w * atten * 1.15);
+      diff_irrad = diff_irrad + lcol * (ndl * diff_energy);
+      spec_accum = spec_accum + lcol * ggx_specular(shade_n, view_dir, ldir, f0, rough);
     }
   }
 
@@ -423,8 +542,9 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
       if (ndl <= 0.0) { continue; }
       let src_lk = cell_light(cells[lsrc]);
       let flick = select(1.0, light_flicker_level(src_lk, lsrc, time), src_lk != LIGHT_NONE);
-      let rad = u.light_time.rgb * (linfo.w * flick * 1.65 / (1.0 + 0.42 * ldist * ldist));
-      diff_irrad = diff_irrad + rad * ndl;
+      let rad = light_lin * (linfo.w * flick * 1.65 / (0.75 + 0.50 * ldist * ldist));
+      diff_irrad = diff_irrad + rad * (ndl * diff_energy);
+      spec_accum = spec_accum + rad * ggx_specular(shade_n, view_dir, ldir, f0, rough);
     }
     out.diff_irrad = vec4<f32>(diff_irrad, hit_t);
     out.spec_emissive = vec4<f32>(spec_accum + emissive, 1.0);
@@ -455,33 +575,6 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
   var job_ldir = vec3<f32>(0.0, 0.0, 1.0);
   var refl_throughput = vec3<f32>(1.0);
   var refl_bounces = 0u;
-
-  // Approximate view vector in hit_cell's local frame (exact up to portal rotation; reconstruct via normal facing)
-  // Wait: let's store incident ray direction or reconstruct view reflection safely!
-  // Notice: for primary hits, `geom_n` faces `-ray_d_in_hit_cell`! For reflection & specular we want `inc_dir` in `hit_cell`'s frame!
-  // Let's transport `primary_dir` or notice: we can compute `inc_dir` in `hit_cell` by walking OR even better:
-  // wait - in a room without rotation `primary_dir` is already in `hit_cell`, and if rotated by 90/180/270 portals,
-  // can we pack the 2-bit portal rotation + mirror into `ids`?!
-  // HOLD ON! Look at `ids.y` in `gbuffer.wgsl`:
-  // For non-mesh surfaces (`SURF_WALL`, `SURF_FLOOR`, `SURF_MIRROR`), `hit_extra` had 19 free bits!
-  // Wait: even simpler, in `gbuffer.wgsl`, every portal crossing only changes `(x, y)` by one of the 8 dihedral symmetries `D_4` (4 quarter-turn rotations x 2 mirror states, 3 bits total)!!
-  // Wait: we don't even need extra bits if we pack the 2-bit rotation `rot_quarters` in `gbuffer.wgsl`!
-  // Let's check: in `gbuffer.wgsl`, `portal_steps` used 8 bits (`16..23` of `ids.x`) — 6 bits (`0..63`) is plenty for `portal_steps`, leaving bits `22..23` of `ids.x` for the EXACT 2-bit dihedral rotation of `primary_dir.xy` from `start_cell` to `hit_cell`!!
-  // OH!! THINK HOW SMART THAT IS!! Let's decode those 2 bits + `hit_mirrored` right here so planar mirrors across rotated/flipped non-Euclidean portals reflect at the EXACT mathematical angle!!
-  let rot_code = (ids.x >> 22u) & 3u;
-  var inc_xy = primary_dir.xy;
-  if (hit_mirrored != ((u.mode_flags.w & 1u) != 0u)) {
-    inc_xy.x = -inc_xy.x;
-  }
-  if (rot_code == 1u) {
-    inc_xy = vec2<f32>(-inc_xy.y, inc_xy.x);
-  } else if (rot_code == 2u) {
-    inc_xy = vec2<f32>(-inc_xy.x, -inc_xy.y);
-  } else if (rot_code == 3u) {
-    inc_xy = vec2<f32>(inc_xy.y, -inc_xy.x);
-  }
-  let inc_dir = normalize(vec3<f32>(inc_xy.x, inc_xy.y, primary_dir.z));
-  let view_dir = -inc_dir;
 
   var w_state = WALK_CELL;
   var cur_step: CellStepOut;
@@ -516,7 +609,7 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
         if (flick <= 0.001) { continue; }
 
         job_ldir = ldir;
-        job_weight = u.light_time.rgb * (linfo.w * flick * 1.75 / (1.0 + 0.40 * ldist * ldist));
+        job_weight = light_lin * (linfo.w * flick * 1.95 / (0.65 + 0.52 * ldist * ldist));
         r_cell = hit_cell;
         r_o = hit_pos + geom_n * 0.004;
         r_d = ldir;
@@ -537,7 +630,7 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
         if (ndl <= 0.0 || sdir.z <= 0.01) { continue; }
 
         job_ldir = sdir;
-        job_weight = u.sun_color.rgb * u.sky_zenith.w;
+        job_weight = srgb_to_lin(u.sun_color.rgb) * (u.sky_zenith.w * 1.15);
         r_cell = hit_cell;
         r_o = hit_pos + geom_n * 0.005;
         r_d = sdir;
@@ -550,17 +643,18 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
         ray_active = true;
       } else if (job == 5u) {
         job = 6u;
-        if (quality < 2u || gloss < 0.08) { continue; }
+        if (quality < 2u || (gloss < 0.06 && rough > 0.72)) { continue; }
         var refl_d = reflect(inc_dir, shade_n);
         if (rough > 0.04) {
           let r1 = hash_f32(pixel_seed, 97u) - 0.5;
           let r2 = hash_f32(pixel_seed, 101u) - 0.5;
           let r3 = hash_f32(pixel_seed, 103u) - 0.5;
-          refl_d = normalize(refl_d + vec3<f32>(r1, r2, r3) * (rough * 0.35));
+          refl_d = normalize(refl_d + vec3<f32>(r1, r2, r3) * (rough * rough * 0.42));
         }
         if (dot(refl_d, geom_n) <= 0.001) { continue; }
-        let fresnel = gloss + (1.0 - gloss) * pow(1.0 - max(dot(shade_n, view_dir), 0.0), 5.0) * (1.0 - rough);
-        refl_throughput = mix(vec3<f32>(1.0), albedo, clamp(gloss * 0.6, 0.0, 1.0)) * clamp(fresnel, 0.0, 0.97);
+        let ndv_r = max(dot(shade_n, view_dir), 0.0);
+        let fresnel_rgb = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - ndv_r, 5.0) * clamp(1.0 - rough * 0.85, 0.05, 1.0);
+        refl_throughput = clamp(fresnel_rgb * mix(0.92, 1.0, metallic) * select(1.0, 0.96, gloss > 0.92), vec3<f32>(0.0), vec3<f32>(0.97));
         refl_bounces = 0u;
 
         r_cell = hit_cell;
@@ -693,13 +787,10 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
     // Resolve step result for `active_job`
     if (is_shadow) {
       if (active_job == 4u && cur_step.hit_inside && cur_step.surf == SURF_SKY) {
-        // Sun shadow ray reached open sky ceiling -> unoccluded sunlight!
+        // Sun shadow ray reached open sky ceiling -> unoccluded sunlight (Cook-Torrance GGX!)
         let ndl = max(dot(shade_n, job_ldir), 0.0);
-        diff_irrad = diff_irrad + job_weight * ndl;
-        let h_vec = normalize(job_ldir + view_dir);
-        let ndh = max(dot(shade_n, h_vec), 0.0);
-        let sp_pow = pow(ndh, mix(12.0, 128.0, 1.0 - rough)) * (0.08 + 0.75 * gloss);
-        spec_accum = spec_accum + job_weight * sp_pow * ndl;
+        diff_irrad = diff_irrad + job_weight * (ndl * diff_energy);
+        spec_accum = spec_accum + job_weight * ggx_specular(shade_n, view_dir, job_ldir, f0, rough);
         ray_active = false;
         continue;
       }
@@ -712,11 +803,8 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
         // Reached light target unoccluded!
         if (active_job < 4u) {
           let ndl = max(dot(shade_n, job_ldir), 0.0);
-          diff_irrad = diff_irrad + job_weight * ndl;
-          let h_vec = normalize(job_ldir + view_dir);
-          let ndh = max(dot(shade_n, h_vec), 0.0);
-          let sp_pow = pow(ndh, mix(10.0, 96.0, 1.0 - rough)) * (0.06 + 0.55 * gloss);
-          spec_accum = spec_accum + job_weight * sp_pow * ndl;
+          diff_irrad = diff_irrad + job_weight * (ndl * diff_energy);
+          spec_accum = spec_accum + job_weight * ggx_specular(shade_n, view_dir, job_ldir, f0, rough);
         }
         ray_active = false;
         continue;
@@ -733,10 +821,10 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
           sec_rad = eval_sky_radiance(r_d);
         } else if (cur_step.surf == SURF_MESH) {
           let tri = mesh_tris[cur_step.extra];
-          let mc = unpack_rgba8_wgsl(tri.rgba).rgb;
+          let mc = srgb_to_lin(unpack_rgba8_wgsl(tri.rgba).rgb);
           let me = (f32((tri.rough_emit >> 16u) & 0xFFFFu) / 65535.0) * 4.0;
-          let amb2 = eval_corner_ambient(sec_c, sec_pos.xy) * 1.4;
-          sec_rad = mc * (amb2 + me);
+          let amb2 = eval_corner_ambient(sec_c, sec_pos.xy) * 1.1;
+          sec_rad = mc * (amb2 + me * 1.35);
         } else {
           let uvm2 = surface_uv_and_mat(sec_c, cur_step.surf, sec_pos, cur_step.n, cur_step.index);
           let mat2 = u32(uvm2.z);
@@ -764,7 +852,7 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
           m2.time = time;
           let s2 = evaluate_material(m2);
 
-          var sec_irrad = u.light_time.rgb * eval_corner_ambient(sec_c, sec_pos.xy);
+          var sec_irrad = light_lin * (eval_corner_ambient(sec_c, sec_pos.xy) * 0.55);
           for (var l2: i32 = 0; l2 < 2; l2 = l2 + 1) {
             let ls2 = sec_c.light_src[l2];
             if (ls2 == NO_CELL || ls2 >= cell_count) { continue; }
@@ -772,20 +860,22 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
             let lv2 = li2.xyz - sec_pos;
             let ld2 = max(length(lv2), 1.0e-3);
             let ndl2 = max(dot(cur_step.n, lv2 / ld2), 0.0);
-            sec_irrad = sec_irrad + u.light_time.rgb * (li2.w * 1.5 * ndl2 / (1.0 + 0.45 * ld2 * ld2));
+            sec_irrad = sec_irrad + light_lin * (li2.w * 1.65 * ndl2 / (0.65 + 0.52 * ld2 * ld2));
           }
           if (sky_on && cell_ceil_mat(sec_c) == MAT_SKY) {
-            sec_irrad = sec_irrad + u.sun_color.rgb * (u.sky_zenith.w * 0.65 * max(dot(cur_step.n, normalize(u.sun_dir.xyz)), 0.0));
+            sec_irrad = sec_irrad + srgb_to_lin(u.sun_color.rgb) * (u.sky_zenith.w * 0.85 * max(dot(cur_step.n, normalize(u.sun_dir.xyz)), 0.0));
           }
-          sec_rad = s2.albedo * sec_irrad + s2.emissive * u.light_time.rgb;
+          sec_rad = srgb_to_lin(s2.albedo) * sec_irrad + s2.emissive * light_lin;
           let fog2 = clamp(1.0 - exp(-sec_t * u.fog_info.w), 0.0, 1.0);
-          sec_rad = mix(sec_rad, u.fog_info.rgb, fog2);
+          sec_rad = mix(sec_rad, srgb_to_lin(u.fog_info.rgb), fog2);
         }
 
         if (active_job == 5u) {
           spec_accum = spec_accum + sec_rad * refl_throughput;
         } else {
-          diff_irrad = diff_irrad + min(sec_rad, vec3<f32>(3.0)) * 0.42;
+          // Short-range GI ray distance gives real contact darkening in tight corners & under objects!
+          let gi_occ = smoothstep(0.06, 0.52, sec_t) * 0.65 + 0.35;
+          diff_irrad = diff_irrad + min(sec_rad, vec3<f32>(3.5)) * (0.52 * gi_occ * diff_energy);
         }
         ray_active = false;
         continue;

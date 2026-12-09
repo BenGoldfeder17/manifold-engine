@@ -16,6 +16,7 @@ members = [
     "crates/manifold-cli",
     "templates/euclidean-starter",
     "templates/non-euclidean-backrooms",
+    "games/*",
 ]
 
 [workspace.package]

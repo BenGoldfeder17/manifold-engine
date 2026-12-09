@@ -1501,7 +1501,11 @@ impl Renderer {
                 } else {
                     0.0
                 },
-                0.0,
+                if self.config.debug_view != DebugView::None {
+                    1.0
+                } else {
+                    0.0
+                },
             ],
         };
         queue.write_buffer(&self.post_uniform_buf, 0, bytemuck::bytes_of(&post_u));
