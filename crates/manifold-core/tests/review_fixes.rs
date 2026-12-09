@@ -463,3 +463,39 @@ fn sky_is_enabled_for_any_spelling_of_the_sky_material() {
         assert!(world.meta.sky.enabled, "ceil_mat = {spelling:?} must enable the sun and sky");
     }
 }
+
+const TWO_ROOMS: &str = r#"
+name = "overlap"
+spawn = { room = "a", x = 0.5, y = 0.5 }
+[[rooms]]
+id = "a"
+width = 1
+depth = 1
+[[rooms]]
+id = "b"
+width = 1
+depth = 1
+[[rooms]]
+id = "c"
+width = 1
+depth = 1
+[[connections]]
+from_room = "a"
+from_side = "east"
+to_room = "b"
+to_side = "west"
+"#;
+
+#[test]
+fn second_connection_on_the_same_wall_is_an_error() {
+    let e = compile_err(&format!(
+        "{TWO_ROOMS}\n[[connections]]\nfrom_room = \"c\"\nfrom_side = \"south\"\nto_room = \"b\"\nto_side = \"west\"\n"
+    ));
+    assert!(e.contains("already connected"), "{e}");
+}
+
+#[test]
+fn exit_on_a_connected_wall_is_an_error() {
+    let e = compile_err(&format!("{TWO_ROOMS}\n[[exits]]\nroom = \"a\"\nside = \"east\"\n"));
+    assert!(e.contains("already has a connection"), "{e}");
+}

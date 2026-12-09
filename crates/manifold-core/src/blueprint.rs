@@ -625,6 +625,25 @@ impl LevelBlueprint {
                         conn.from_room, conn.from_side, conn.dz
                     ));
                 }
+                let near = *builder.edge(a, sa);
+                if near.linked() && near.to == b && near.to_edge == sb && near.flip == conn.flip {
+                    // Same gluing already made by an earlier pair of this connection
+                    // (a room side glued to itself); keep the first direction.
+                    continue;
+                }
+                let used = |c: u32, e: u8| {
+                    format!(
+                        "connection '{}' {:?} -> '{}' {:?}: the wall of cell {c} side {e} is already connected by an earlier connection",
+                        conn.from_room, conn.from_side, conn.to_room, conn.to_side
+                    )
+                };
+                if near.linked() {
+                    return Err(used(a, sa));
+                }
+                // A one-way connection may arrive on a wall that already leads elsewhere.
+                if !conn.one_way && builder.edge(b, sb).linked() {
+                    return Err(used(b, sb));
+                }
                 if conn.one_way {
                     builder.link_one_way(a, sa, b, sb, conn.kind, conn.flip, conn.dz);
                 } else {
@@ -693,6 +712,12 @@ impl LevelBlueprint {
                 return Err(format!("exit offset {} out of range in '{}'", ex.offset, ex.room));
             }
             let cid = p.side_cell(s, ex.offset);
+            if builder.edge(cid, s).linked() {
+                return Err(format!(
+                    "exit on room '{}' {:?} offset {} is on a wall that already has a connection",
+                    ex.room, ex.side, ex.offset
+                ));
+            }
             builder.set_kind(cid, s, EdgeKind::Exit);
             if ex.exit_sign {
                 builder.set_decor(cid, s, decor::EXIT_SIGN, 0);
