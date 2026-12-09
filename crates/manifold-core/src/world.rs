@@ -602,9 +602,32 @@ pub enum RuleAction {
     SaveCheckpoint,
     StartQuest { quest_id: String, title: String, objective: String },
     CompleteQuest { quest_id: String, reward_item: Option<String> },
-    SetNpcBehavior { npc_id: String, behavior: NpcBehavior },
-    SetNpcDisposition { npc_id: String, disposition: NpcDisposition },
+    SetNpcBehavior {
+        npc_id: String,
+        #[serde(serialize_with = "serialize_unit_enum_as_str")]
+        behavior: NpcBehavior,
+    },
+    SetNpcDisposition {
+        npc_id: String,
+        #[serde(serialize_with = "serialize_unit_enum_as_str")]
+        disposition: NpcDisposition,
+    },
     OpenNpcDialogue { npc_id: String, node_id: Option<String> },
+}
+
+/// Serialize a unit-only enum value as its serde name in a plain string.
+///
+/// TOML and JSON already write unit variants as strings, so their output is unchanged. RON would
+/// otherwise write a bare identifier, which cannot be read back from inside an internally tagged
+/// enum such as [`RuleAction`] (serde buffers it as a unit value and loses the name).
+fn serialize_unit_enum_as_str<T: Serialize, S: serde::Serializer>(
+    value: &T,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match serde_json::to_value(value) {
+        Ok(serde_json::Value::String(s)) => serializer.serialize_str(&s),
+        _ => value.serialize(serializer),
+    }
 }
 
 /// Data-driven gameplay rule stored directly in `.toml`/`.ron` level blueprints!

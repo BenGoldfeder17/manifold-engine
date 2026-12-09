@@ -20,12 +20,8 @@ fn check(name: &str, bp: &LevelBlueprint) {
     let back = LevelBlueprint::from_toml_str(&toml).unwrap_or_else(|e| panic!("{name}: {e}"));
     assert_eq!(back.compile().unwrap(), world, "{name}: TOML round trip changed the world");
     let ron = bp.to_ron_string().unwrap();
-    // Known RON limitation (not related to unknown-field checking): a unit enum value such as
-    // `behavior: follow_player` inside an internally tagged rule action does not deserialize.
-    let ron_tagged_enum = ron.contains("\"set_npc_behavior\"") || ron.contains("\"set_npc_disposition\"");
-    if !ron_tagged_enum {
-        LevelBlueprint::from_ron_str(&ron).unwrap_or_else(|e| panic!("{name}: {e}"));
-    }
+    let back_ron = LevelBlueprint::from_ron_str(&ron).unwrap_or_else(|e| panic!("{name}: {e}"));
+    assert_eq!(&back_ron, bp, "{name}: RON round trip changed the blueprint");
     let json = serde_json::to_string(bp).unwrap();
     LevelBlueprint::from_json_str(&json).unwrap_or_else(|e| panic!("{name}: {e}"));
 }
