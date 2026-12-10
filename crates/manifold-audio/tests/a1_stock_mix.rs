@@ -111,6 +111,11 @@ fn run_stock_scenario(ac: &mut AudioCenter, secs: f32) -> Vec<f32> {
 }
 
 fn write_outputs(name: &str, samples: &[f32], sr: u32) {
+    let s = manifold_audio::RenderStats::of(samples, sr);
+    eprintln!(
+        "{name}: peak {:.4}, rms {:.4}, max step {:.4} at frame {}, clicks(>0.25) {}",
+        s.peak, s.rms, s.max_step, s.max_step_frame, s.clicks
+    );
     let dir = repo_root().join("out/a1_stock");
     std::fs::create_dir_all(&dir).unwrap();
     let raw: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();

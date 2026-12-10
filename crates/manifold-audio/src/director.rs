@@ -1412,7 +1412,10 @@ impl AudioCenter {
             }
         };
         let pos = track.cursor_secs;
-        let boundary = ((pos / unit).ceil() * unit).min(dur);
+        // A cursor within half a sample past a boundary (f64 rounding noise of the per-frame
+        // cursor step) is on that boundary: the switch happens now, not a whole unit later.
+        let half_sample = 0.5 / self.sample_rate as f64;
+        let boundary = (((pos - half_sample) / unit).ceil().max(0.0) * unit).min(dur);
         let frames = ((boundary - pos) * self.sample_rate as f64).round().max(0.0) as u64;
         Some(self.clock + frames)
     }

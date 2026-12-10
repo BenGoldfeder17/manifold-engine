@@ -111,6 +111,23 @@ fn a_bar_quantized_switch_lands_on_the_bar_to_the_sample() {
 }
 
 #[test]
+fn a_request_exactly_on_a_bar_line_switches_on_that_line() {
+    // 1/8000 s is not exact in binary: after `a` has played for N bars uninterrupted the cursor
+    // is the bar line plus or minus accumulated rounding noise (and the 2-bar loop has wrapped).
+    // A request landing exactly on the bar line must switch there, never a bar later.
+    for bars in 1..=24usize {
+        let mut ac = center();
+        ac.load_score_toml(DC_SCORE, "test").unwrap();
+        for _ in 0..bars {
+            render(&mut ac, 16_000);
+        }
+        ac.request_music_state("b").unwrap();
+        assert_eq!(ac.music_state(), Some("b"), "after {bars} bars: on the bar line, not a bar later");
+        assert_eq!(ac.pending_music_transition(), None);
+    }
+}
+
+#[test]
 fn beat_and_loop_end_sync_points() {
     let mut ac = center();
     ac.load_score_toml(DC_SCORE, "test").unwrap();
