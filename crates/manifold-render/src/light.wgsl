@@ -202,7 +202,9 @@ fn surface_uv_and_mat(
     let e = min(hit_index, 3u);
     let ec = edge_coords(e, pos.xy);
     let fz = plane_at(c.floor, pos.xy);
-    return vec3<f32>(clamp(ec.y, 0.0, 1.0), max(pos.z - fz, 0.0), f32(cell_wall_mat(c)));
+    // A wall slab may carry its edge's material override; exit panels, risers and soffits keep the cell's.
+    let m = select(cell_wall_mat(c), edge_wall_mat(c, e), surf == SURF_WALL);
+    return vec3<f32>(clamp(ec.y, 0.0, 1.0), max(pos.z - fz, 0.0), f32(m));
   }
   let u_box = select(fract(pos.x + pos.y), fract(pos.y), abs(n.x) > 0.5);
   let v_box = fract(max(pos.z - c.floor.x, 0.0));
@@ -869,6 +871,11 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
             sec_irrad = sec_irrad + srgb_to_lin(u.sun_color.rgb) * (u.sky_zenith.w * 0.85 * max(dot(cur_step.n, normalize(u.sun_dir.xyz)), 0.0));
           }
           sec_rad = srgb_to_lin(s2.albedo) * sec_irrad + s2.emissive * light_lin;
+          if (cur_step.surf == SURF_WALL && cur_step.index < 4u) {
+            // Emissive frame tint around this edge's opening (linear light), as seen in reflections and GI.
+            let tint2 = edge_frame_tint(sec_c, cur_step.index);
+            sec_rad = sec_rad + tint2.rgb * (tint2.w * edge_frame_weight(sec_c, cur_step.index, sec_pos));
+          }
           let fog2 = clamp(1.0 - exp(-sec_t * u.fog_info.w), 0.0, 1.0);
           sec_rad = mix(sec_rad, srgb_to_lin(u.fog_info.rgb), fog2);
         }

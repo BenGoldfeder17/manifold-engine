@@ -1,4 +1,5 @@
 // Pass 3: Edge-Aware Spatial À-Trous Denoiser, Upscaler Depth/Motion Extraction, and Debug Views.
+// Precede with `manifold_core::wgsl::prelude()` (cell record and per-edge visual helpers).
 
 struct RenderUniforms {
   cam_pos_tan: vec4<f32>,
@@ -27,6 +28,7 @@ struct RenderUniforms {
 @group(0) @binding(4) var t_diff_irrad: texture_2d<f32>;
 @group(0) @binding(5) var t_spec_emissive: texture_2d<f32>;
 @group(0) @binding(6) var t_albedo_rough: texture_2d<f32>;
+@group(0) @binding(7) var<storage, read> cells: array<Cell>;
 
 struct VsOut {
   @builtin(position) pos: vec4<f32>,
@@ -82,7 +84,19 @@ fn fs_resolve(@builtin(position) frag: vec4<f32>) -> ResolveOut {
   let hit_cell = ids.x & 0xFFFFu;
   let portal_steps = (ids.x >> 16u) & 0x3Fu;
   let hit_surf = ids.y & 0xFu;
+  let hit_index = (ids.y >> 4u) & 0xFFu;
   let n0 = decode_oct_n(nm.xy);
+
+  // Emissive frame tint around a wall opening (per-edge visuals). Added here at full resolution,
+  // after the spatial filter, so the thin band is not blurred across the wall.
+  var frame_tint = vec3<f32>(0.0);
+  if (hit_surf == 4u && hit_index < 4u && hit_cell < u.counts.y) { // 4 = SURF_WALL
+    let tc = cells[hit_cell];
+    let tint = edge_frame_tint(tc, hit_index);
+    if (tint.w > 0.0) {
+      frame_tint = tint.rgb * (tint.w * edge_frame_weight(tc, hit_index, pos_t.xyz));
+    }
+  }
 
   // Hyperbolic [0..1] depth for DLSS / TSR closest-depth velocity dilation
   let rw = max(u.res_info.x, 1.0);
@@ -175,7 +189,7 @@ fn fs_resolve(@builtin(position) frag: vec4<f32>) -> ResolveOut {
       case 4u { let st = clamp(f32(portal_steps) / 10.0, 0.0, 1.0); dbg = vec3<f32>(st, 0.4 * (1.0 - st), 1.0 - st); }
       case 5u { dbg = alb_r0.rgb; }
       case 6u { dbg = denoised_diff; }
-      case 7u { dbg = spec_em0; }
+      case 7u { dbg = spec_em0 + frame_tint; }
       case 8u { dbg = vec3<f32>(abs(mv_out.x) * 25.0, abs(mv_out.y) * 25.0, 0.25); }
       default { dbg = vec3<f32>(1.0 - depth_out); }
     }
@@ -210,7 +224,7 @@ fn fs_resolve(@builtin(position) frag: vec4<f32>) -> ResolveOut {
 
   // True linear-light composition: linearize sRGB albedo, apply screen-space contact AO + denoised GI/spec + atmospheric aerial perspective!
   let lin_albedo = pow(max(alb_r0.rgb, vec3<f32>(0.0)), vec3<f32>(2.2));
-  let lit = lin_albedo * (denoised_diff * ss_ao) + denoised_spec * mix(0.65, 1.0, ss_ao);
+  let lit = lin_albedo * (denoised_diff * ss_ao) + denoised_spec * mix(0.65, 1.0, ss_ao) + frame_tint;
   let fog_f = clamp(1.0 - exp(-hit_t * u.fog_info.w), 0.0, 1.0);
   let hdr = mix(lit, fog_col, fog_f);
   out.hdr_color = vec4<f32>(max(hdr, vec3<f32>(0.0)), 1.0);
