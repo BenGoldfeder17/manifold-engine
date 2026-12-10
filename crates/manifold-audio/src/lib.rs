@@ -338,66 +338,113 @@ impl AudioCenter {
             }
         }
 
-        // Load all cataloged WAV/OGG files from `assets_dir`
+        // Load all cataloged WAV/OGG files from `assets_dir`. A catalog entry whose file is
+        // missing and that has no synthesized audio is reported (after discovery, which may
+        // supply a dropped replacement), so it never plays as the fallback beep.
+        let catalog_present = catalog_path.is_file();
         let entries_snapshot = center.entries.clone();
+        let mut missing: Vec<String> = Vec::new();
         for entry in &entries_snapshot {
             let full = assets_dir.join(&entry.path);
-            if full.is_file()
-                && let Err(e) = center.load_clip_file(entry.clip_id, &full)
-            {
-                center.report_load_error(format!("audio clip '{}' not loaded: {e}", entry.id));
+            if full.is_file() {
+                if let Err(e) = center.load_clip_file(entry.clip_id, &full) {
+                    center.report_load_error(format!("audio clip '{}' not loaded: {e}", entry.id));
+                }
+            } else if catalog_present && !center.clips.contains_key(&entry.clip_id) {
+                missing.push(entry.id.clone());
             }
         }
 
-        // Auto-discover any extra user-dropped `.wav` / `.ogg` files in `assets/audio/` and `assets/music/`!
-        for (subdir, default_bus, looping) in [
-            ("audio", AudioBus::Sfx, false),
-            ("music", AudioBus::Music, true),
-        ] {
-            let dir = assets_dir.join(subdir);
-            let Ok(rd) = fs::read_dir(&dir) else { continue };
-            let mut paths: Vec<_> = rd.flatten().map(|e| e.path()).collect();
-            paths.sort();
-            for path in paths {
-                let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                if !ext.eq_ignore_ascii_case("wav") && !ext.eq_ignore_ascii_case("ogg") {
+        // Auto-discover user-dropped `.wav` / `.ogg` files anywhere under `assets/audio/` and
+        // `assets/music/`, addressed by file stem (see `discover_audio_files` for the defaults).
+        let mut discovered_from: HashMap<String, String> = HashMap::new();
+        for file in discover_audio_files(assets_dir) {
+            let stem = file.stem.as_str();
+            if let Some(&idx) = center.slug_to_entry.get(stem) {
+                let own = center.entries[idx].clone();
+                if let Some(first) = discovered_from.get(stem) {
+                    center.report_load_error(format!(
+                        "audio file '{}' not loaded: '{}' already provides the clip '{stem}' (clip names are file stems and must be unique)",
+                        file.rel_path, first
+                    ));
                     continue;
                 }
-                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                if center.slug_to_entry.contains_key(stem) {
-                    continue;
+                if assets_dir.join(&own.path).is_file() {
+                    continue; // the catalog entry's own file wins
                 }
-                let next_id = 500u16.saturating_add(center.entries.len() as u16);
-                if let Err(e) = center.load_clip_file(next_id, &path) {
-                    center.report_load_error(format!("audio file not loaded: {e}"));
-                } else {
-                    let dur = center
-                        .clips
-                        .get(&next_id)
-                        .map(|c| c.duration_secs())
-                        .unwrap_or(1.0);
-                    center.register_entry(AudioAssetEntry {
-                        clip_id: next_id,
-                        id: stem.to_string(),
-                        bus: default_bus,
-                        category: subdir.to_string(),
-                        path: format!("{subdir}/{}", path.file_name().unwrap_or_default().to_string_lossy()),
-                        default_gain: 0.8,
-                        looping,
-                        pitch_variance: 0.0,
-                        ref_distance: 2.5,
-                        duration_secs: dur,
-                        description: format!("Custom discovered {subdir} asset '{stem}'"),
-                    });
+                // The catalog's file is gone: the dropped file with the same stem replaces it.
+                match center.load_clip_file(own.clip_id, &file.path) {
+                    Ok(()) => {
+                        let dur = center.clips.get(&own.clip_id).map(|c| c.duration_secs()).unwrap_or(own.duration_secs);
+                        let e = &mut center.entries[idx];
+                        e.path = file.rel_path.clone();
+                        e.duration_secs = dur;
+                        missing.retain(|m| m != stem);
+                        discovered_from.insert(stem.to_string(), file.rel_path.clone());
+                    }
+                    Err(e) => center.report_load_error(format!("audio file not loaded: {e}")),
                 }
+                continue;
             }
+            let next_id = center.next_free_clip_id();
+            if let Err(e) = center.load_clip_file(next_id, &file.path) {
+                center.report_load_error(format!("audio file not loaded: {e}"));
+            } else {
+                let dur = center
+                    .clips
+                    .get(&next_id)
+                    .map(|c| c.duration_secs())
+                    .unwrap_or(1.0);
+                discovered_from.insert(stem.to_string(), file.rel_path.clone());
+                center.register_entry(AudioAssetEntry {
+                    clip_id: next_id,
+                    id: stem.to_string(),
+                    bus: file.bus,
+                    category: file.category.clone(),
+                    path: file.rel_path.clone(),
+                    default_gain: file.gain,
+                    looping: file.looping,
+                    pitch_variance: 0.0,
+                    ref_distance: 2.5,
+                    duration_secs: dur,
+                    description: format!("Custom discovered {} asset '{stem}'", file.category),
+                });
+            }
+        }
+        for id in missing {
+            let path = center.entry(&id).map(|e| e.path.clone()).unwrap_or_default();
+            center.report_load_error(format!(
+                "audio clip '{id}' is listed in audio_center.toml but its file '{path}' does not exist (and no file named '{id}.wav' / '{id}.ogg' was found under audio/ or music/)"
+            ));
         }
 
         center
+    }
+
+    /// Smallest clip id `>= 500` not used by any registered entry or decoded clip.
+    fn next_free_clip_id(&self) -> u16 {
+        let mut id = 500u16;
+        while id < u16::MAX && (self.id_to_entry.contains_key(&id) || self.clips.contains_key(&id)) {
+            id += 1;
+        }
+        id
+    }
+
+    /// True when the clip `slug` is registered and has decoded (or synthesized) audio.
+    pub fn has_pcm(&self, slug: &str) -> bool {
+        self.clip_id(slug).is_some_and(|id| self.clips.get(&id).is_some_and(|c| !c.is_empty()))
+    }
+
+    /// Length in seconds of the decoded audio of clip `slug`, if it has any.
+    pub fn clip_duration_secs(&self, slug: &str) -> Option<f64> {
+        let id = self.clip_id(slug)?;
+        self.clips.get(&id).map(|c| c.duration_secs_f64())
+    }
+
+    /// Decoded audio of clip `slug`, if it has any.
+    pub fn clip(&self, slug: &str) -> Option<&AudioClip> {
+        let id = self.clip_id(slug)?;
+        self.clips.get(&id).map(|c| c.as_ref())
     }
 
     /// Record a clip or catalog that could not be loaded and print it on stderr, so a broken
@@ -905,6 +952,114 @@ impl AudioCenter {
         self.noise_seed = x;
         ((x & 0xFFFF) as f32 / 32767.5) - 1.0
     }
+}
+
+/// A `.wav` / `.ogg` file found under `assets/audio/` or `assets/music/` and the catalog defaults
+/// it gets when `audio_center.toml` does not list it.
+#[derive(Clone, Debug)]
+struct DiscoveredAudioFile {
+    path: std::path::PathBuf,
+    /// Path relative to the assets folder with `/` separators (`music/stems/boss_drums.wav`).
+    rel_path: String,
+    stem: String,
+    bus: AudioBus,
+    looping: bool,
+    gain: f32,
+    category: String,
+}
+
+/// Every `.wav` / `.ogg` under `assets/audio/` and `assets/music/` (sub-folders included, four
+/// levels deep), sorted by path. Defaults by folder:
+/// - files directly in `audio/`: bus `sfx`, one-shot, gain 0.8, category `audio` (as before);
+/// - files directly in `music/`: bus `music`, looping, gain 0.8, category `music` (as before);
+/// - `audio/ambience/**` or `audio/ambient/**`: bus `ambience`, looping, gain 0.65;
+/// - `audio/ui/**`: bus `ui`, one-shot, gain 0.8;
+/// - any other `audio/<folder>/**`: bus `sfx`, one-shot, gain 0.8, category `<folder>`;
+/// - `music/<folder>/**` (stems, stingers): bus `music`, looping, gain 0.8, category `<folder>`.
+fn discover_audio_files(assets_dir: &Path) -> Vec<DiscoveredAudioFile> {
+    fn walk(dir: &Path, depth: u32, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(rd) = fs::read_dir(dir) else { return };
+        let mut paths: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        for p in paths {
+            if p.is_dir() {
+                if depth < 4 {
+                    walk(&p, depth + 1, out);
+                }
+            } else if p
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("wav") || e.eq_ignore_ascii_case("ogg"))
+            {
+                out.push(p);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    for top in ["audio", "music"] {
+        let root = assets_dir.join(top);
+        let mut paths = Vec::new();
+        walk(&root, 0, &mut paths);
+        for path in paths {
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let rel_inner: Vec<String> = path
+                .strip_prefix(&root)
+                .map(|r| r.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect())
+                .unwrap_or_default();
+            let folder = if rel_inner.len() > 1 {
+                Some(rel_inner[0].to_ascii_lowercase())
+            } else {
+                None
+            };
+            let (bus, looping, gain, category) = match (top, folder.as_deref()) {
+                ("music", None) => (AudioBus::Music, true, 0.8, "music".to_string()),
+                ("music", Some(f)) => (AudioBus::Music, true, 0.8, f.to_string()),
+                (_, None) => (AudioBus::Sfx, false, 0.8, "audio".to_string()),
+                (_, Some("ambience" | "ambient" | "ambiences")) => {
+                    (AudioBus::Ambience, true, 0.65, "ambience".to_string())
+                }
+                (_, Some("ui")) => (AudioBus::Ui, false, 0.8, "ui".to_string()),
+                (_, Some(f)) => (AudioBus::Sfx, false, 0.8, f.to_string()),
+            };
+            found.push(DiscoveredAudioFile {
+                rel_path: format!("{top}/{}", rel_inner.join("/")),
+                path: path.clone(),
+                stem: stem.to_string(),
+                bus,
+                looping,
+                gain,
+                category,
+            });
+        }
+    }
+    found
+}
+
+/// Encode interleaved `f32` samples (`channels` per frame, clamped to `-1..1`) as a 16-bit PCM
+/// RIFF/WAVE file.
+pub fn encode_wav_pcm16(interleaved: &[f32], sample_rate: u32, channels: u16) -> Vec<u8> {
+    let channels = channels.max(1);
+    let data_bytes = (interleaved.len() * 2) as u32;
+    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&channels.to_le_bytes());
+    wav.extend_from_slice(&sample_rate.to_le_bytes());
+    wav.extend_from_slice(&(sample_rate * 2 * channels as u32).to_le_bytes());
+    wav.extend_from_slice(&(2 * channels).to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+    for s in interleaved {
+        let pcm = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
+        wav.extend_from_slice(&pcm.to_le_bytes());
+    }
+    wav
 }
 
 fn synth_voice_sample(
