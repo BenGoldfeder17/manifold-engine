@@ -927,6 +927,46 @@ mod tests {
     }
 
     #[test]
+    fn cpu_twin_skips_cut_out_texels_and_interpolates_smooth_normals() {
+        // Unit quad in the XY plane at z = 0, UV = (x, y); texture layer 0 is transparent for
+        // u < 0.5. Alpha cutoff 0.5.
+        let mut a = tri([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0]);
+        let mut b = tri([0.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]);
+        for (t, uvs) in [(&mut a, [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]), (&mut b, [[0.0, 0.0], [1.0, 1.0], [0.0, 1.0]])] {
+            t.tex_layer = 0;
+            t.material = crate::math::pack_tri_material(0.0, 0.5);
+            t.uv01 = [uvs[0][0], uvs[0][1], uvs[1][0], uvs[1][1]];
+            t.uv2 = [uvs[2][0], uvs[2][1], 0.0, 0.0];
+            let up = crate::math::oct_encode_snorm16([0.0, 0.0, 1.0]);
+            t.normals = [up; 3];
+        }
+        let mut layer = vec![255u8; (MESH_TEX_SIZE * MESH_TEX_SIZE * 4) as usize];
+        for y in 0..MESH_TEX_SIZE as usize {
+            for x in 0..(MESH_TEX_SIZE / 2) as usize {
+                layer[(y * MESH_TEX_SIZE as usize + x) * 4 + 3] = 0;
+            }
+        }
+        let bvh = build_bvh(&[a, b]);
+        let mut frame = MeshGpuFrame::new();
+        let (root, count) = append_bvh_to_frame(&mut frame, &bvh);
+        frame.instances.push(make_gpu_mesh_inst(0, [0.0; 3], 0.0, 1.0, false, root, count, 0, bvh.aabb_min, bvh.aabb_max, 0, 0));
+        let textures = vec![layer];
+        let down = [0.0, 0.0, -1.0];
+        let hit = |x: f32| cpu_ray_mesh_in_cell_textured(&frame, &textures, 0, [x, 0.4, 1.0], down, 10.0);
+        assert!(hit(0.25).is_none(), "transparent texel was hit");
+        assert!(hit(0.75).is_some(), "opaque texel was missed");
+        // Without textures only the base alpha (opaque) counts.
+        assert!(cpu_ray_mesh_in_cell(&frame, 0, [0.25, 0.4, 1.0], down, 10.0).is_some());
+
+        // Smooth normals: tilted vertex normals interpolate; flat ones do not.
+        let mut s = tri([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        s.normals = [[0.0, 0.0, 1.0], [0.6, 0.0, 0.8], [0.0, 0.6, 0.8]].map(crate::math::oct_encode_snorm16);
+        let n = s.normal_at(0.5, 0.0);
+        assert!((n[0] - 0.316).abs() < 0.01 && n[2] > 0.9, "{n:?}");
+        assert!(!s.is_flat());
+    }
+
+    #[test]
     fn footprint_radius_covers_every_yaw() {
         let (lo, hi) = ([-0.5, -0.5, 0.0], [0.5, 0.5, 1.0]);
         let r = footprint_radius(lo, hi, 2.0);

@@ -445,6 +445,8 @@ impl AssetRegistry {
                 return Err(format!("mesh '{}' has a texture layer of {} bytes (expected 256x256 RGBA8)", mesh.id, bad.len()));
             }
             mesh.tex_base = self.mesh_textures.len() as u32;
+            // The cached rest pose holds absolute layers: rebuild it for the new base.
+            mesh.rest_bvh = mesh.compute_rest_bvh();
             self.mesh_textures.extend(mesh.textures.iter().cloned());
             self.mesh_textures_revision += 1;
         }

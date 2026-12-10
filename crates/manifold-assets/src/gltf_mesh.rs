@@ -332,7 +332,9 @@ impl MeshAsset {
         tmp
     }
 
-    fn compute_rest_bvh(&self) -> BuiltBvh {
+    /// Rest-pose BVH; recompute it (into `rest_bvh`) whenever `tex_base` changes, since its
+    /// triangles carry absolute texture layers.
+    pub(crate) fn compute_rest_bvh(&self) -> BuiltBvh {
         if self.is_animated() {
             self.pose_bvh_clip(0, 0.0)
         } else {
