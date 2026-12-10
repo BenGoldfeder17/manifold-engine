@@ -719,9 +719,11 @@ fn trigger_bits() -> [u32; 2] {
 }
 
 /// Turn one pad's raw sample into a [`GamepadFrame`]: radial stick deadzones, triggers held at
-/// or above `trigger_threshold` (their press edge is the frame they cross it, so a trigger
-/// cannot press twice in one pull), other buttons as the backend reports them. `prev_held` is
-/// this pad's `held_mask` from the previous frame.
+/// or above `trigger_threshold` (their press edge is the frame they cross it, or the frame the
+/// backend reports a press event for a trigger that was not held in the previous frame, so a
+/// pull and release between two polls still presses and one pull never presses twice), other
+/// buttons as the backend reports them. `prev_held` is this pad's `held_mask` from the previous
+/// frame.
 pub fn pad_frame(raw: &RawPadSample, prev_held: u32, deadzone: f32, trigger_threshold: f32) -> GamepadFrame {
     let dz = deadzone.clamp(0.05, 0.50);
     let (lx, ly) = apply_radial_deadzone(raw.left_stick.0, raw.left_stick.1, dz);
@@ -738,7 +740,9 @@ pub fn pad_frame(raw: &RawPadSample, prev_held: u32, deadzone: f32, trigger_thre
             held |= bit;
         }
     }
-    let pressed = (raw.press_events & !trig_all) | (held & !prev_held & trig_all);
+    // A trigger presses when it crosses the threshold, or when the backend reports a press event
+    // for it while it was not held in the previous frame (a pull and release between two polls).
+    let pressed = (raw.press_events & !trig_all) | ((held | raw.press_events) & !prev_held & trig_all);
     let event = |name: &str| gamepad_bit(name).is_some_and(|b| raw.press_events & b != 0);
     GamepadFrame {
         connected_count: 1,
@@ -1115,6 +1119,22 @@ mod tests {
         // A lighter threshold from controls.toml.
         let f4 = pad_frame(&sample(0.3, 0), f3.held_mask, 0.16, 0.25);
         assert!(f4.pressed("GamepadRightTrigger"));
+        // A pull and release between two polls (a fast tap at a low frame rate): the trigger is
+        // back at rest but the backend's press event arrived, so it is one press, not held.
+        let f5 = pad_frame(&sample(0.0, rt), 0, 0.16, 0.5);
+        assert!(f5.pressed("GamepadRightTrigger") && !f5.held("GamepadRightTrigger"));
+        // The next poll without an event does not press again.
+        let f6 = pad_frame(&sample(0.0, 0), f5.held_mask, 0.16, 0.5);
+        assert!(!f6.pressed("GamepadRightTrigger"));
+        // Two taps in two polls are two presses.
+        let f7 = pad_frame(&sample(0.0, rt), f6.held_mask, 0.16, 0.5);
+        assert!(f7.pressed("GamepadRightTrigger"));
+        // A pull that crosses both thresholds in one poll presses in that poll only (the
+        // backend's event during a pull already held does not press again: f2 above).
+        let f8 = pad_frame(&sample(0.9, rt), 0, 0.16, 0.5);
+        assert!(f8.pressed("GamepadRightTrigger") && f8.held("GamepadRightTrigger"));
+        let f9 = pad_frame(&sample(0.9, 0), f8.held_mask, 0.16, 0.5);
+        assert!(!f9.pressed("GamepadRightTrigger"));
         // A pad that reports the trigger only as a button keeps the backend's state.
         let digital = RawPadSample { buttons_down: rt, press_events: rt, ..RawPadSample::default() };
         assert!(pad_frame(&digital, 0, 0.16, 0.5).held("GamepadRightTrigger"));
