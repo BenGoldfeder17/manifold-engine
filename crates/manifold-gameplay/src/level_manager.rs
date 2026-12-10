@@ -7,6 +7,10 @@
 //! - Tracks cross-level [`PersistentProgress`] (inventory tags, completed levels, elapsed time, respawns),
 //!   instant [`CheckpointSnapshot`] save/restore, save-file serialization, and live blueprint hot-reload.
 
+use crate::session_audio::{
+    AudioCommand, HeardEvent, apply_audio_live, apply_audio_queue, audio_frame_inputs,
+    audio_frame_inputs_from_center, AudioFrameInputs,
+};
 use crate::{GameEvent, GameSession, ManifoldGame, PositionalSfx, SessionState};
 use manifold_assets::{AssetRegistry, starter_level_catalog};
 use manifold_audio::{AudioCenter, AudioEngine};
@@ -268,6 +272,11 @@ struct PendingAudioDirectives {
     ambience: Option<(String, f32)>,
     ui_sfx: Vec<String>,
     positional_sfx: Vec<PositionalSfx>,
+    /// Level just loaded: the score enters its `[levels.<id>]` (or initial) state.
+    level_loaded: Option<String>,
+    /// Score requests and game events taken from the session before it could be replaced.
+    score_commands: Vec<AudioCommand>,
+    score_events: Vec<HeardEvent>,
 }
 
 /// Centralized Level Manager coordinating level loading, playlists, checkpoints, hot-reloading, and audio transitions.
@@ -449,6 +458,7 @@ impl LevelManager {
         if let Some(a) = &levels[start_idx].ambience_track {
             pending_audio.ambience = Some((a.clone(), 0.8));
         }
+        pending_audio.level_loaded = Some(levels[start_idx].id.clone());
 
         let progress = PersistentProgress {
             current_level_id: start_level_id,
@@ -553,6 +563,7 @@ impl LevelManager {
         if let Some(a) = &desc.ambience_track {
             self.pending_audio.ambience = Some((a.clone(), 1.0));
         }
+        self.pending_audio.level_loaded = Some(desc.id.clone());
         self.pending_audio.ui_sfx.push("portal_transition".into());
         self.entry_checkpoint = Some(self.capture_snapshot());
         Ok(())
@@ -791,6 +802,12 @@ impl LevelManager {
         self.pending_audio
             .positional_sfx
             .append(&mut self.session.queued_positional_sfx);
+        self.pending_audio
+            .score_commands
+            .append(&mut self.session.audio.commands);
+        self.pending_audio
+            .score_events
+            .append(&mut self.session.audio.events);
         // One inventory rule: progress records exactly what the session says the player holds.
         self.sync_progress_from_session();
         if self.session.queued_checkpoint {
@@ -847,8 +864,18 @@ impl LevelManager {
         }
     }
 
-    /// Flush any queued soundtrack crossfades, ambient beds, or UI stingers into an [`AudioCenter`].
+    /// Flush any queued soundtrack crossfades, ambient beds, UI sounds and score work (level
+    /// state, music-state requests, parameters, stingers, game-event sounds, bindings,
+    /// emitters) into an [`AudioCenter`].
     pub fn flush_audio_center(&mut self, audio_center: &mut AudioCenter) {
+        let inputs = audio_frame_inputs_from_center(&self.session, audio_center);
+        self.flush_audio_center_with(audio_center, &inputs);
+    }
+
+    fn flush_audio_center_with(&mut self, audio_center: &mut AudioCenter, inputs: &AudioFrameInputs) {
+        if let Some(level) = self.pending_audio.level_loaded.take() {
+            audio_center.on_level_loaded(&level);
+        }
         if let Some((track, fade)) = self.pending_audio.music.take() {
             audio_center.play_music(&track, fade);
         }
@@ -861,12 +888,21 @@ impl LevelManager {
         for p in self.pending_audio.positional_sfx.drain(..) {
             audio_center.play_sfx(&p.slug, p.pan, p.distance, p.gain);
         }
+        // Score work: requests queued before a level change, then any queued since.
+        let mut commands = std::mem::take(&mut self.pending_audio.score_commands);
+        commands.append(&mut self.session.audio.commands);
+        let mut events = std::mem::take(&mut self.pending_audio.score_events);
+        events.append(&mut self.session.audio.events);
+        apply_audio_live(&self.session, audio_center, inputs);
+        apply_audio_queue(audio_center, &commands, &events);
     }
 
-    /// Flush queued audio directives directly into a live [`AudioEngine`].
+    /// Flush queued audio directives directly into a live [`AudioEngine`]. Bindings and
+    /// emitters are evaluated before the audio lock is taken.
     pub fn flush_audio_engine(&mut self, engine: &AudioEngine) {
+        let inputs = audio_frame_inputs(&self.session, engine);
         engine.with_center(|ac| {
-            self.flush_audio_center(ac);
+            self.flush_audio_center_with(ac, &inputs);
         });
     }
 }
