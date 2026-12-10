@@ -715,6 +715,9 @@ impl PartBuilder {
     }
 
     fn push_tri(&mut self, pts: [[f32; 3]; 3], uvs: [[f32; 2]; 3], normal: [f32; 3], color: [f32; 4], rough: f32, emit: f32) {
+        // Builder UVs span [0, 1]; the 16-bit packer wraps exactly 1.0 to 0, which would collapse
+        // every face onto texel 0, so the far edge is kept one code below 1.
+        let uvs = uvs.map(|uv| uv.map(|c| c.clamp(0.0, 65534.0 / 65535.0)));
         let base = self.vertices.len() as u32;
         for i in 0..3 {
             self.vertices.push(MeshVertex { pos: pts[i], normal, uv: uvs[i], color });
@@ -1156,6 +1159,16 @@ mod tests {
         assert!((top.aabb_max[2] - 1.0).abs() < 1e-3, "top {:?}", top.aabb_max);
         let rest = m.pose_bvh(0.0);
         assert!(rest.aabb_min[2].abs() < 1e-3);
+    }
+
+    #[test]
+    fn builder_uvs_span_the_whole_texture_after_packing() {
+        let mut pb = PartBuilder::new(0);
+        pb.add_box([0.0; 3], [1.0; 3], [1.0; 4], 0.5, 0.0);
+        let part = pb.finish();
+        let t = &part.tris[0];
+        let us: Vec<f32> = [t.uv0, t.uv1, t.uv2].iter().map(|&p| crate::math::unpack_uv_u16x2(p)[0]).collect();
+        assert!(us.iter().any(|&u| u > 0.99), "far edge collapsed to 0: {us:?}");
     }
 
     #[test]
