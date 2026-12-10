@@ -1,5 +1,6 @@
 //! Asset-side mesh texture and import cases found in review: a mesh built from a recipe is not
-//! also loaded from its `.glb` (whose texture layers would stay in the arrays unused).
+//! also loaded from its `.glb`; a mesh owning one kind of layers keeps naming shared layers of
+//! the other; invalid import keys are reported; flat meshes at real or explicit scale get a height.
 
 use manifold_assets::{
     AssetRegistry, CoordSpace, LARGE_MESH_TEX_BYTES, MESH_TEX_BYTES, MESH_TEX_LARGE_BIT, MeshAsset, MeshImportOptions, MeshNode,
@@ -176,4 +177,27 @@ texture_size = 1024
         }
     }
     let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_flat_mesh_at_real_or_explicit_scale_gets_its_largest_extent_as_height() {
+    // A 2 x 1 rug lying flat (z = 0) in authored units.
+    let rug = |opts: MeshImportOptions| {
+        let mut pb = PartBuilder::new(0);
+        pb.add_quad([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0, 1.0, 0.0], [0.0, 1.0, 0.0]], [0.0, 0.0, 1.0], [1.0; 4], 0.5, 0.0);
+        let nodes = vec![MeshNode::from_trs("root", None, [0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3])];
+        MeshAsset::finish_full_with_options("rug", "test", "test", CoordSpace::ManifoldZUp, nodes, vec![pb.finish()], vec![], vec![], opts)
+    };
+    // Target-height sizing already uses the largest extent for a flat mesh.
+    assert!((rug(MeshImportOptions::target_height(0.7)).target_height - 0.7).abs() < 1e-6);
+    let scaled = rug(MeshImportOptions::scale(0.25));
+    assert!((scaled.target_height - 0.5).abs() < 1e-4, "scale: target_height {}", scaled.target_height);
+    let real = rug(MeshImportOptions::real_scale());
+    assert!((real.target_height - 1.0).abs() < 1e-4, "real scale: target_height {}", real.target_height);
+    // An upright mesh still reports its height.
+    let mut pb = PartBuilder::new(0);
+    pb.add_quad([[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [4.0, 0.0, 1.0], [0.0, 0.0, 1.0]], [0.0, -1.0, 0.0], [1.0; 4], 0.5, 0.0);
+    let nodes = vec![MeshNode::from_trs("root", None, [0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3])];
+    let wall = MeshAsset::finish_full_with_options("wall", "test", "test", CoordSpace::ManifoldZUp, nodes, vec![pb.finish()], vec![], vec![], MeshImportOptions::scale(0.5));
+    assert!((wall.target_height - 0.5).abs() < 1e-4, "{}", wall.target_height);
 }
