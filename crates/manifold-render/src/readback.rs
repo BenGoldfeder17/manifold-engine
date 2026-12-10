@@ -24,7 +24,7 @@ pub struct GBufferSample {
     /// Unit normal in the hit cell's chart.
     pub normal: [f32; 3],
     /// Motion vector `prev_uv - cur_uv` (UV units; `16` when the point was behind the previous
-    /// camera).
+    /// camera, `-16` on a view model, which the resolve pass hands on as zero motion).
     pub motion: [f32; 2],
 }
 
@@ -98,6 +98,40 @@ impl Renderer {
             .collect();
         Some(GBufferReadback { width: w, height: h, samples, instances: self.mesh_insts_sorted.clone() })
     }
+
+    /// Copy what the resolve pass of the last frame handed to the upscaler (colour, depth and
+    /// motion vectors) back to the CPU, at render resolution. `None` before the first frame.
+    /// Blocks until the GPU is done.
+    pub fn read_resolved(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<ResolvedReadback> {
+        let targets = self.targets.as_ref()?;
+        let (w, h) = targets.render_size;
+        let hdr = read_texture(device, queue, &targets.resolved_hdr, w, h, 8);
+        let depth = read_texture(device, queue, &targets.dlss_depth, w, h, 4);
+        let mv = read_texture(device, queue, &targets.dlss_motion, w, h, 4);
+        let f16_at = |b: &[u8], o: usize| f16_to_f32(u16::from_le_bytes(b[o..o + 2].try_into().unwrap()));
+        let n = (w * h) as usize;
+        Some(ResolvedReadback {
+            width: w,
+            height: h,
+            color: (0..n).map(|i| [f16_at(&hdr, i * 8), f16_at(&hdr, i * 8 + 2), f16_at(&hdr, i * 8 + 4)]).collect(),
+            depth: (0..n).map(|i| f32::from_le_bytes(depth[i * 4..i * 4 + 4].try_into().unwrap())).collect(),
+            motion: (0..n).map(|i| [f16_at(&mv, i * 4), f16_at(&mv, i * 4 + 2)]).collect(),
+        })
+    }
+}
+
+/// The resolve pass's output for one frame (see [`Renderer::read_resolved`]); row-major,
+/// `width * height` each.
+#[derive(Clone, Debug)]
+pub struct ResolvedReadback {
+    pub width: u32,
+    pub height: u32,
+    /// Linear HDR colour before upscaling and post-processing.
+    pub color: Vec<[f32; 3]>,
+    /// Depth for the upscaler's closest-depth velocity dilation (0 = nearest, 1 = miss or sky).
+    pub depth: Vec<f32>,
+    /// Motion vector `prev_uv - cur_uv` handed to the upscaler.
+    pub motion: Vec<[f32; 2]>,
 }
 
 /// Tightly packed copy of a 2D texture (`px_bytes` per texel).

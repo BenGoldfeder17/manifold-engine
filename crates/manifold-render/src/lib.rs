@@ -18,7 +18,7 @@ pub mod device;
 mod readback;
 
 pub use debug_cpu::{CpuPrimaryHit, trace_primary_with_meshes};
-pub use readback::{GBufferReadback, GBufferSample};
+pub use readback::{GBufferReadback, GBufferSample, ResolvedReadback};
 
 pub use debug_cpu::{render_cpu_preview_png, render_unfolded_map_png};
 pub use device::{
@@ -421,14 +421,14 @@ impl RenderTargets {
             rw,
             rh,
             wgpu::TextureFormat::R32Float,
-            wgpu::TextureUsages::empty(),
+            wgpu::TextureUsages::COPY_SRC, // `Renderer::read_resolved`
         );
         let (dlss_motion, dlss_motion_view) = mk(
             "manifold-upscale-motion",
             rw,
             rh,
             wgpu::TextureFormat::Rg16Float,
-            wgpu::TextureUsages::empty(),
+            wgpu::TextureUsages::COPY_SRC, // `Renderer::read_resolved`
         );
         let (_bloom_tex, bloom_tex_view) = mk(
             "manifold-bloom-quarter",

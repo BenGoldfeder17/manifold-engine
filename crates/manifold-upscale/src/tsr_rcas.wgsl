@@ -121,6 +121,10 @@ fn fs_tsr_accumulate(in: VsOut) -> @location(0) vec4<f32> {
   // and YCoCg 1st/2nd moment neighbourhood statistics.
   var best_depth = 2.0;
   var best_ip = center_i;
+  // Depth 0 marks a first-person view model (nothing else is handed over at 0). Dilate only
+  // among samples of the centre's kind, so the view model's zero motion does not spread onto the
+  // world around it and the world's motion does not reach the view model's edge.
+  let center_vm = textureLoad(t_depth, center_i, 0).r == 0.0;
   var m1 = vec3<f32>(0.0);
   var m2 = vec3<f32>(0.0);
   var c_min = vec3<f32>(1.0e9);
@@ -132,7 +136,8 @@ fn fs_tsr_accumulate(in: VsOut) -> @location(0) vec4<f32> {
     for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
       let ip = clamp(center_i + vec2<i32>(dx, dy), vec2<i32>(0), rdim - vec2<i32>(1));
       let d = textureLoad(t_depth, ip, 0).r;
-      if (d < best_depth) {
+      let same_kind = (d == 0.0) == center_vm;
+      if (d < best_depth && same_kind) {
         best_depth = d;
         best_ip = ip;
       }
@@ -140,8 +145,12 @@ fn fs_tsr_accumulate(in: VsOut) -> @location(0) vec4<f32> {
       let s_ycg = rgb_to_ycocg(s_rgb);
       m1 = m1 + s_ycg;
       m2 = m2 + s_ycg * s_ycg;
-      c_min = min(c_min, s_ycg);
-      c_max = max(c_max, s_ycg);
+      // The history clamp's bounds come from the centre's kind too, so history uncovered from
+      // behind a view model cannot keep its colour.
+      if (same_kind) {
+        c_min = min(c_min, s_ycg);
+        c_max = max(c_max, s_ycg);
+      }
 
       let d_out = (vec2<f32>(ip) + vec2<f32>(0.5) + jitter - p_render) * out_per_render;
       let kw = exp(-dot(d_out, d_out) / (2.0 * TSR_KERNEL_SIGMA * TSR_KERNEL_SIGMA));

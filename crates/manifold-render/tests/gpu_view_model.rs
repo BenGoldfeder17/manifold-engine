@@ -270,7 +270,11 @@ fn view_model_has_zero_motion_vectors_when_the_camera_turns() {
     let shot = last.unwrap();
     let vm: Vec<usize> = shot.view_model_px().into_iter().map(|(i, _)| i).collect();
     assert!(vm.len() > 1500);
-    let moving = vm.iter().filter(|&&i| shot.g.samples[i].motion != [0.0, 0.0]).count();
+    // The G-buffer marks them (motion -16, outside the valid range); the upscaler gets zero.
+    let unmarked = vm.iter().filter(|&&i| shot.g.samples[i].motion != [-16.0, -16.0]).count();
+    assert_eq!(unmarked, 0, "{unmarked} of {} view-model pixels are not marked in the G-buffer", vm.len());
+    let resolved = r.read_resolved(&ctx.device, &ctx.queue).unwrap();
+    let moving = vm.iter().filter(|&&i| resolved.motion[i] != [0.0, 0.0]).count();
     assert_eq!(moving, 0, "{moving} of {} view-model pixels have motion vectors", vm.len());
     // The world behind it does move.
     let walls: Vec<f32> = shot.g.samples.iter().filter(|s| s.surf == 4).map(|s| s.motion[0].abs()).collect();
