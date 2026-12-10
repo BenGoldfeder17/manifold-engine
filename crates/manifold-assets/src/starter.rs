@@ -4362,8 +4362,9 @@ impl AssetRegistry {
 
     /// Add a decal at runtime and return its id (`decal::COUNT` for the first one, then counting
     /// up). `image` is any square image (resized to 128x128); `look` sets its glow and wetness.
-    /// Errors: a non-square image, a name already used (built-in or added), or all
-    /// `decal::MAX_KINDS` ids taken. Upload the atlases again afterwards, as for
+    /// Errors: a non-square image, a name already used (built-in or added), a `look` whose
+    /// `emissive` or `wet_tint` is not finite, or all `decal::MAX_KINDS` ids taken. A negative
+    /// `emissive` is stored as 0 and `wet_tint` clamped to `0..1` ([`DecalLook::checked`]). Upload the atlases again afterwards, as for
     /// [`AssetRegistry::add_sprite_kind`].
     pub fn add_decal(&mut self, name: &str, image: &AtlasImage, look: DecalLook) -> Result<u8, String> {
         if decal::from_name(name).is_some() || self.custom_decals.iter().any(|d| d.name == name) {
@@ -4373,6 +4374,7 @@ impl AssetRegistry {
         if id >= decal::MAX_KINDS {
             return Err(format!("all {} decal ids are in use", decal::MAX_KINDS));
         }
+        let look = look.checked().map_err(|e| format!("decal '{name}': {e}"))?;
         let image = decal_tile_from_image(image).map_err(|e| format!("decal '{name}': {e}"))?;
         self.custom_decals.push(CustomDecal { name: name.to_string(), image, look });
         self.vfx_revision += 1;
@@ -4424,7 +4426,9 @@ impl AssetRegistry {
 
     /// Load `assets/sprites/*.png` and `assets/decals/*.png` (with an optional `<name>.toml`
     /// beside a decal holding its [`DecalLook`]), each folder in file-name order so the ids are
-    /// the same on every run. Unreadable or wrongly sized files are skipped with a warning.
+    /// the same on every run. Unreadable or wrongly sized files are skipped with a warning; a
+    /// TOML that does not parse or holds a non-finite number keeps the decal with the default
+    /// look, and out-of-range values are clamped, each with a warning.
     fn load_custom_vfx(&mut self, assets_dir: &Path) {
         for path in sorted_pngs(&assets_dir.join("sprites")) {
             let name = file_stem(&path);
@@ -4437,8 +4441,13 @@ impl AssetRegistry {
             let name = file_stem(&path);
             let toml_path = path.with_extension("toml");
             let look = match fs::read_to_string(&toml_path) {
-                Ok(raw) => match toml::from_str::<DecalLook>(&raw) {
-                    Ok(l) => l,
+                Ok(raw) => match toml::from_str::<DecalLook>(&raw).map_err(|e| e.to_string()).and_then(|l| Ok((l, l.checked()?))) {
+                    Ok((l, checked)) => {
+                        if checked != l {
+                            self.warn(format!("'{}': emissive raised to 0 or wet_tint clamped to 0..1", toml_path.display()));
+                        }
+                        checked
+                    }
                     Err(e) => {
                         self.warn(format!("ignored '{}' (default look used): {e}", toml_path.display()));
                         DecalLook::default()
