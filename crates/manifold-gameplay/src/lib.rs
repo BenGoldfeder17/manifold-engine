@@ -14,6 +14,7 @@
 
 pub mod level_manager;
 pub mod npc;
+pub mod session_audio;
 
 pub use level_manager::{
     CheckpointSnapshot, LevelDescriptor, LevelManager, LevelPlaylistEntry, LevelPlaylistManifest,
@@ -23,6 +24,7 @@ pub use npc::{
     ActiveNpcDialogue, NpcEntity, NpcStepContext, NpcStepOutcome, QuestEntry, QuestStatus,
     ShotSpec, aim_projectile_at_player,
 };
+pub use session_audio::{AudioCommand, AudioEmitterDef, SessionAudio};
 
 use manifold_assets::{AssetRegistry, MeshGpuFrame, MeshPlacement};
 use manifold_core::consts::{BODY_H, BODY_H_CROUCH, BODY_R, EYE, EYE_CROUCH, decal};
@@ -544,6 +546,9 @@ pub struct GameSession {
     pub setup_warnings: Vec<String>,
     /// `(mesh, clip)` names already reported as unknown.
     warned_anim_clips: BTreeSet<(String, String)>,
+    /// Score and sound-palette requests for the Audio Center (music states, parameters,
+    /// stingers, sounds, emitters), applied by `sync_audio`; see [`session_audio`].
+    pub audio: SessionAudio,
 }
 
 impl GameSession {
@@ -661,6 +666,7 @@ impl GameSession {
             queued_positional_sfx: Vec::new(),
             setup_warnings: Vec::new(),
             warned_anim_clips: BTreeSet::new(),
+            audio: SessionAudio::default(),
         };
 
         // Actors referenced by a constraint must be able to move, so they get a dynamic body
@@ -1611,6 +1617,9 @@ impl GameSession {
                         events_out.push(GameEvent::NpcTalked { npc_id });
                     }
                 }
+                RuleAction::SetMusicState { state } => self.request_music_state(&state),
+                RuleAction::PlayStinger { stinger } => self.fire_stinger(&stinger),
+                RuleAction::SetAudioParam { param, value } => self.set_audio_param(&param, value),
             }
         }
     }
@@ -3032,6 +3041,9 @@ impl GameSession {
             .filter_map(|s| hear(&self.world, &self.player.pose, s, 10))
             .collect();
 
+        // Audio only (reads the frame, changes nothing the simulation uses).
+        self.note_audio_frame(&events, dt);
+
         SessionStepOut {
             events,
             sound_cues,
@@ -3497,7 +3509,9 @@ pub trait ManifoldGame {
     fn world_generation(&self) -> u64 {
         1
     }
-    /// Synchronize level music, ambient beds, or queued stingers with the live [`manifold_audio::AudioEngine`].
+    /// Synchronize level music, ambient beds, queued sounds and the score (music states,
+    /// parameters, stingers, game-event sounds, bindings, emitters; see [`session_audio`])
+    /// with the live [`manifold_audio::AudioEngine`].
     fn sync_audio(&mut self, audio: &manifold_audio::AudioEngine) {
         let sess = self.session_mut();
         if let Some(m) = sess.queued_music.take() {
@@ -3512,6 +3526,8 @@ pub trait ManifoldGame {
         for p in sess.queued_positional_sfx.drain(..) {
             audio.play_sfx(&p.slug, p.pan, p.distance, p.gain);
         }
+        let inputs = session_audio::audio_frame_inputs(sess, audio);
+        audio.with_center(|ac| session_audio::apply_session_score_audio(sess, ac, &inputs));
     }
     /// Optional access to [`LevelManager`] for in-window level switching (`F6`/`F7`), checkpoints (`F5`/`F9`), and hot-reload (`F8`).
     fn level_manager(&self) -> Option<&LevelManager> {

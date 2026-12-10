@@ -399,6 +399,12 @@ impl AudioCenter {
         &self.warnings
     }
 
+    /// Record a run-time problem (for example an unknown state requested by a rule): printed
+    /// once on stderr and kept in [`AudioCenter::runtime_warnings`] and `inspect().warnings`.
+    pub fn report_runtime_warning(&mut self, msg: String) {
+        self.warn_once(msg);
+    }
+
     /// Add a voice, replacing the oldest at the limit (never grows the reserved capacity).
     pub(crate) fn push_voice(&mut self, v: ActiveVoice) {
         if self.voices.len() >= MAX_VOICES {

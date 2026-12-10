@@ -683,6 +683,13 @@ pub enum RuleAction {
     OpenNpcDialogue { npc_id: String, node_id: Option<String> },
     /// Close a door again (its edge becomes the door's `closed_kind`).
     CloseDoor { door_id: String },
+    /// Ask the Audio Center's score for music state `state`; it switches on the score's sync
+    /// point (beat, bar, loop end or now). `manifold audio validate` checks the name.
+    SetMusicState { state: String },
+    /// Fire the score's stinger `stinger` over the music.
+    PlayStinger { stinger: String },
+    /// Set audio parameter `param` (a score parameter or a built-in such as `combat`).
+    SetAudioParam { param: String, value: f32 },
 }
 
 /// Serialize a unit-only enum value as its serde name in a plain string.
