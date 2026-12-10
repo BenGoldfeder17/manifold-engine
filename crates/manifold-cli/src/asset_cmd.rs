@@ -181,6 +181,10 @@ fn assets_dir_from(args: &[String]) -> PathBuf {
 }
 
 fn cmd_asset_new(args: &[String]) -> Result<(), String> {
+    if args.is_empty() || args.iter().any(|a| matches!(a.as_str(), "--help" | "-h" | "help")) {
+        print_asset_help();
+        return Ok(());
+    }
     let kind = args
         .first()
         .map(String::as_str)
@@ -715,7 +719,39 @@ fn cmd_asset_list(args: &[String]) -> Result<(), String> {
                 );
             }
         }
-        _ => {
+        "npc" | "npcs" | "sky" | "skies" | "environment" | "environments" | "env" | "level" | "levels" => {
+            let (sub, title) = match filter.as_str() {
+                "npc" | "npcs" => ("npcs", "NPC Templates"),
+                "level" | "levels" => ("levels", "Level Blueprints"),
+                _ => ("environments", "Sky & Environment Presets"),
+            };
+            let mut stems: Vec<String> = fs::read_dir(dir.join(sub))
+                .map(|rd| {
+                    rd.flatten()
+                        .map(|e| e.path())
+                        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("toml"))
+                        .filter_map(|p| p.file_stem().and_then(|s| s.to_str()).map(str::to_string))
+                        .filter(|s| s != "level_playlist")
+                        .collect()
+                })
+                .unwrap_or_default();
+            stems.sort();
+            let kind = match sub {
+                "npcs" => BuiltinKind::NpcTemplate,
+                "levels" => BuiltinKind::Level,
+                _ => BuiltinKind::Environment,
+            };
+            if stems.is_empty() {
+                // No assets directory: list the built-in set.
+                stems = manifold_assets::builtin_ids(kind).to_vec();
+            }
+            println!("=== {title} ({} in `{}`) ===", stems.len(), dir.join(sub).display());
+            for s in &stems {
+                let tag = if is_builtin_id(kind, s) { "built-in" } else { "custom" };
+                println!("  {s:<34} | {tag}");
+            }
+        }
+        "summary" | "all" => {
             let count_toml = |sub: &str| -> usize {
                 fs::read_dir(dir.join(sub))
                     .map(|rd| {
@@ -733,7 +769,12 @@ fn cmd_asset_list(args: &[String]) -> Result<(), String> {
             println!("  Sky Presets         : {}", count_toml("environments"));
             println!("  Level Blueprints    : {}", count_toml("levels").saturating_sub(1));
             println!("  Custom Mesh Recipes : {}", count_toml("recipes/meshes"));
-            println!("\nRun `manifold asset list <mesh|material|audio|music>` or `manifold asset new --help`.");
+            println!("\nRun `manifold asset list <mesh|material|audio|music|npc|sky|level>` or `manifold asset --help`.");
+        }
+        other => {
+            return Err(format!(
+                "unknown list kind '{other}' (valid: mesh, material, audio, sfx, music, npc, sky, level, summary)"
+            ));
         }
     }
     Ok(())
