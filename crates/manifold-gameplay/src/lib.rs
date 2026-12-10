@@ -14,6 +14,7 @@
 
 pub mod level_manager;
 pub mod npc;
+mod players;
 pub mod weapon;
 
 pub use level_manager::{
@@ -228,6 +229,13 @@ pub enum GameEvent {
     NpcFell {
         npc_id: String,
     },
+    /// Local multiplayer only (a session with guests): player `player` lost its last hit point
+    /// or was caught and is down (no input, not targeted, camera kept). When it was the last
+    /// player standing, [`GameEvent::PlayerCaught`] follows and the game is over. A single-player
+    /// session never sends it.
+    PlayerDown {
+        player: usize,
+    },
 }
 
 /// Portal-aware 3D First-Person Character Controller (Unreal `ACharacter` equivalent).
@@ -276,6 +284,10 @@ pub struct CharacterController {
     /// Weapon events and sounds from methods and timers, reported by the next step.
     weapon_events: Vec<GameEvent>,
     weapon_sfx: Vec<String>,
+    /// Local multiplayer: this player is down (see [`GameEvent::PlayerDown`]). A down player
+    /// gets no input and is not targeted; [`GameSession::revive_player`] stands it up again.
+    /// Never set in a single-player session.
+    pub down: bool,
 }
 
 impl CharacterController {
@@ -309,6 +321,7 @@ impl CharacterController {
             ammo_mirror: Default::default(),
             weapon_events: Vec::new(),
             weapon_sfx: Vec::new(),
+            down: false,
         };
         c.sync_ammo_out();
         c
@@ -408,6 +421,33 @@ pub struct Actor {
     pub ai_state: AiBehaviorState,
     pub ai_target_cell: Option<CellId>,
     pub ai_cooldown: f32,
+    /// In which split-screen views the actor is drawn (default: every view). Used by
+    /// [`GameSession::build_visual_entities_for_view`].
+    pub view_visibility: ViewVisibility,
+}
+
+/// Which local players' views draw an [`Actor`] (split-screen). First-person view models are
+/// `OnlyIn(player)`; a third-person stand-in for a player is `HiddenIn(player)`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ViewVisibility {
+    /// Drawn in every view (the default).
+    #[default]
+    All,
+    /// Drawn only in this player's view.
+    OnlyIn(u8),
+    /// Drawn in every view except this player's.
+    HiddenIn(u8),
+}
+
+impl ViewVisibility {
+    /// Whether a thing with this visibility is drawn in the view of player `view`.
+    pub fn visible_in(self, view: usize) -> bool {
+        match self {
+            Self::All => true,
+            Self::OnlyIn(p) => p as usize == view,
+            Self::HiddenIn(p) => p as usize != view,
+        }
+    }
 }
 
 impl Actor {
@@ -471,6 +511,7 @@ impl Actor {
             ai_target_cell: None,
             ai_cooldown: 1.0,
             anim_clip: None,
+            view_visibility: ViewVisibility::All,
         }
     }
 }
@@ -553,9 +594,14 @@ pub struct SessionState {
     elapsed_secs: f32,
     director_timer: f32,
     hud_objective: String,
+    guests: Vec<CharacterController>,
 }
 
 impl SessionState {
+    /// Local guests (players 1..) when the state was captured.
+    pub fn guest_count(&self) -> usize {
+        self.guests.len()
+    }
     /// Items the player held when the state was captured.
     pub fn collected_items(&self) -> &BTreeSet<String> {
         &self.collected_items
@@ -596,6 +642,11 @@ pub struct SessionStepOut {
     pub sound_cues: Vec<SoundCue>,
     pub dirty_cells: Vec<CellId>,
     pub threat_level: f32,
+    /// One entry per event in `events`: `Some(i)` when player `i`'s own controls produced it this
+    /// frame (jumping, firing and weapon events, interacting and what the interaction did,
+    /// entering water, crossing a mirror portal, reaching an exit), `None` for everything the
+    /// world did (NPCs, projectiles, explosions, rules, triggers).
+    pub event_players: Vec<Option<usize>>,
 }
 
 /// Complete game world, 3D physics, dynamic lights, rules, particles & entity simulation session.
@@ -660,6 +711,19 @@ pub struct GameSession {
     pub setup_warnings: Vec<String>,
     /// `(mesh, clip)` names already reported as unknown.
     warned_anim_clips: BTreeSet<(String, String)>,
+    /// Local guest players 1.. (the `player` field is player 0). Add them with
+    /// [`GameSession::add_guest`]; address any player by index with [`GameSession::player()`]
+    /// and [`GameSession::player_mut`].
+    pub guests: Vec<CharacterController>,
+    /// The player whose conversation is open (`active_npc_dialogue` / `active_dialogue`): only
+    /// that player's interact press advances or closes it, and only that player's HUD shows it.
+    /// A conversation opened by a rule or by game code belongs to player 0.
+    pub dialogue_player: usize,
+    /// Interaction prompt of each guest (`guest_prompts[i - 1]` for player `i`), the guests'
+    /// counterpart of `nearby_prompt`.
+    pub guest_prompts: Vec<Option<UiInteractPrompt>>,
+    /// Player whose controls `step` is simulating (0 outside the per-player part of the step).
+    acting_player: usize,
 }
 
 impl GameSession {
@@ -777,6 +841,10 @@ impl GameSession {
             queued_positional_sfx: Vec::new(),
             setup_warnings: Vec::new(),
             warned_anim_clips: BTreeSet::new(),
+            guests: Vec::new(),
+            dialogue_player: 0,
+            guest_prompts: Vec::new(),
+            acting_player: 0,
         };
 
         // Actors referenced by a constraint must be able to move, so they get a dynamic body
@@ -952,6 +1020,7 @@ impl GameSession {
             node_id: start_node,
             selected_choice: 0,
         });
+        self.dialogue_player = self.acting_player;
         self.queued_sfx.push(voice);
         true
     }
@@ -1284,6 +1353,7 @@ impl GameSession {
                 }
             }
         }
+        self.blast_guests(cell, pos, radius, force, player_damage);
 
         for (cc, cp, cr, cf) in chain_explosions {
             self.trigger_explosion_owned(
@@ -1690,6 +1760,7 @@ impl GameSession {
                 RuleAction::ShowDialogue { speaker, text } => {
                     self.active_npc_dialogue = None;
                     self.active_dialogue = Some((speaker, text));
+                    self.dialogue_player = self.acting_player;
                 }
                 RuleAction::GiveItem { item } => {
                     self.collected_items.insert(item);
@@ -1839,22 +1910,7 @@ impl GameSession {
         muzzle_z: f32,
         spec: &ShotSpec,
     ) -> Option<Projectile> {
-        let sight = unfold(
-            &self.world,
-            self.player.pose.cell,
-            self.sight_depth,
-            self.sight_max_cells.max(1),
-            pass_sight,
-        );
-        aim_projectile_at_player(
-            &self.world,
-            &sight,
-            shooter,
-            muzzle_z,
-            self.player.pose,
-            self.player.phys.z + 0.65,
-            spec,
-        )
+        self.aim_at_player_index(0, shooter, muzzle_z, spec)
     }
 
     /// Queue sound effect `slug` emitted at `pos` in `cell`, panned and attenuated relative to the
@@ -1903,12 +1959,16 @@ impl GameSession {
             elapsed_secs: self.elapsed_secs,
             director_timer: self.director_timer,
             hud_objective: self.hud.objective_text.clone(),
+            guests: self.guests.clone(),
         }
     }
 
     /// Put back a state taken with [`GameSession::capture_state`] on a session of the same level.
     /// Transient effects (particles, lights, dialogue, queued sounds) are cleared, the status is
     /// set to `Playing`, and every cell is queued as dirty so the GPU copy is refreshed.
+    /// Local guests come back as they were saved, but the number of guests stays what it is
+    /// now: a guest who joined after the snapshot stands up fresh next to player 0, a saved
+    /// guest who has since left is not brought back.
     pub fn restore_state(&mut self, state: &SessionState) {
         let s = state.clone();
         self.world = s.world;
@@ -1928,6 +1988,7 @@ impl GameSession {
         self.elapsed_secs = s.elapsed_secs;
         self.director_timer = s.director_timer;
         self.hud.objective_text = s.hud_objective;
+        self.restore_guests(s.guests);
         self.particles.clear();
         self.transient_lights.clear();
         self.active_dialogue = None;
@@ -2078,17 +2139,24 @@ impl GameSession {
             return;
         }
         let len = self.world.len();
-        if self.status == GameStatus::Playing && (self.player.pose.cell as usize) < len {
-            let p = self.player.pose;
-            if self
-                .world
-                .lost_to_void(p.cell, [p.x, p.y], self.player.phys.z, self.player.phys.grounded)
-            {
-                self.player.health = 0.0;
-                self.status = GameStatus::GameOver;
-                events.push(GameEvent::PlayerCaught {
-                    by_actor_id: "void".into(),
-                });
+        for i in 0..self.player_count() {
+            let pl = self.player(i);
+            if self.status == GameStatus::Playing && !pl.down && (pl.pose.cell as usize) < len {
+                let p = pl.pose;
+                if self
+                    .world
+                    .lost_to_void(p.cell, [p.x, p.y], pl.phys.z, pl.phys.grounded)
+                {
+                    self.player_mut(i).health = 0.0;
+                    players::knock_down(
+                        &mut self.player,
+                        &mut self.guests,
+                        &mut self.status,
+                        i,
+                        "void".into(),
+                        events,
+                    );
+                }
             }
         }
         for npc in &mut self.npcs {
@@ -2160,7 +2228,17 @@ impl GameSession {
         }
     }
 
+    /// Advance the session by `dt` with `input` driving player 0 (guests, if any, get no input).
+    /// Same as [`GameSession::step_players`] with one input.
     pub fn step(&mut self, input: &PlayerInput, dt: f32) -> SessionStepOut {
+        self.step_players(std::slice::from_ref(input), dt)
+    }
+
+    /// Advance the session by `dt`: `inputs[i]` drives player `i` (player 0 is the `player`
+    /// field, guests follow; a missing entry means no input, extra entries are ignored). Each
+    /// player's controls are simulated in player order, then the world (physics, projectiles,
+    /// actors, NPCs, rules) once.
+    pub fn step_players(&mut self, inputs: &[PlayerInput], dt: f32) -> SessionStepOut {
         self.check_anim_clips();
         let dt = dt.clamp(0.0, 0.1);
         let mut events = Vec::new();
@@ -2169,6 +2247,7 @@ impl GameSession {
 
         if self.status != GameStatus::Playing {
             return SessionStepOut {
+                event_players: vec![None; events.len()],
                 events,
                 sound_cues: Vec::new(),
                 dirty_cells,
@@ -2178,6 +2257,22 @@ impl GameSession {
 
         self.elapsed_secs += dt;
         self.hitmarker_timer = (self.hitmarker_timer - dt).max(0.0);
+        let (noises, spans) =
+            self.step_all_player_controls(inputs, dt, &mut events, &mut raw_sounds, &mut dirty_cells);
+        self.step_world(dt, &noises, &spans, events, raw_sounds, dirty_cells)
+    }
+
+    /// Sections 1 to 5 of the step for the player in the `player` field (a guest is swapped in
+    /// there while its controls run): look, flashlight, movement, jumps, weapons, throwing,
+    /// markers and interaction. Returns the noise the player made (for stalkers).
+    pub(crate) fn step_player_controls(
+        &mut self,
+        input: &PlayerInput,
+        dt: f32,
+        events: &mut Vec<GameEvent>,
+        raw_sounds: &mut Vec<SoundAt>,
+        dirty_cells: &mut Vec<CellId>,
+    ) -> f32 {
         self.player.tick_weapons(dt);
 
         // 1. Camera look (preserving screen-right turning even after Möbius mirror portal flips!)
@@ -2334,7 +2429,8 @@ impl GameSession {
                 0.8,
             );
         }
-        if self.physics.carried_body.is_some() {
+        // The carried body follows player 0 (the physics world has one carry grip).
+        if self.physics.carried_body.is_some() && self.acting_player == 0 {
             self.physics.step_carry_grab(
                 &self.world,
                 self.player.pose,
@@ -2429,7 +2525,7 @@ impl GameSession {
         }
 
         // 3. Primary Fire (the equipped weapon, see `weapon.rs`) & Secondary Throw (Bouncy Physics Orb / Kick Prop)
-        self.step_player_weapon(input, &mut events);
+        self.step_player_weapon(input, events);
 
         self.throw_cooldown = (self.throw_cooldown - dt).max(0.0);
         if input.throw_prop && self.throw_cooldown <= 0.0 {
@@ -2501,7 +2597,8 @@ impl GameSession {
         }
 
         // 5. Interact (`E`) with dialogue, nearby NPCs, 3D Actors, locked/unlocked doors, or Exit panels
-        if input.interact {
+        // An open conversation only listens to the player who owns it.
+        if input.interact && (!self.has_open_dialogue() || self.dialogue_player == self.acting_player) {
             if let Some(active) = self.active_npc_dialogue.clone() {
                 let has_choices = self
                     .npcs
@@ -2512,7 +2609,7 @@ impl GameSession {
                 match self.interact_choice(&active) {
                     // Events from the choice join this frame's events and are evaluated once below.
                     Some(idx) if has_choices => {
-                        self.select_dialogue_choice_inner(idx, &mut events, &mut dirty_cells);
+                        self.select_dialogue_choice_inner(idx, events, dirty_cells);
                     }
                     // No choices, or every choice is locked: E closes the conversation.
                     _ => self.active_npc_dialogue = None,
@@ -2549,7 +2646,7 @@ impl GameSession {
                         .as_ref()
                         .is_some_and(|k| self.collected_items.contains(k));
                     if !locked || has_key {
-                        self.open_door(&did, &mut events, &mut dirty_cells);
+                        self.open_door(&did, events, dirty_cells);
                         self.show_message(format!("OPENED DOOR '{did}'"), 2.5);
                     } else if let Some(k) = req {
                         self.show_message(format!("LOCKED — REQUIRES '{k}'"), 2.8);
@@ -2557,26 +2654,32 @@ impl GameSession {
                         self.show_message("LOCKED", 2.8);
                     }
                 } else {
-                    self.interact_nearby(&mut events, &mut raw_sounds);
+                    self.interact_nearby(events, raw_sounds);
                 }
             }
         }
+        player_noise
+    }
 
+    /// Sections 6 to 11 of the step, once per frame after every player's controls: physics,
+    /// projectiles, actors, NPCs, particles, void, rules, director, HUD and sound.
+    /// `noises[i]` is player `i`'s noise; `spans` attributes event ranges to players.
+    fn step_world(
+        &mut self,
+        dt: f32,
+        noises: &[f32],
+        spans: &[(usize, std::ops::Range<usize>)],
+        mut events: Vec<GameEvent>,
+        mut raw_sounds: Vec<SoundAt>,
+        mut dirty_cells: Vec<CellId>,
+    ) -> SessionStepOut {
         // 6. Step Portal-Aware 3D Physics World (Rigid Bodies, Bounces, Pushing, Projectiles, Triggers!)
         let player_h = if self.player.crouched {
             BODY_H_CROUCH
         } else {
             BODY_H
         };
-        let phys_events = self.physics.step(
-            &self.world,
-            self.player.pose,
-            self.player.phys.z,
-            self.player.phys.vel,
-            BODY_R,
-            player_h,
-            dt,
-        );
+        let phys_events = self.physics.step_players(&self.world, &self.player_probes(), dt);
         // Whatever the push step could not move out of the way blocks the player.
         self.player.pose = self.physics.separate_player_from_bodies(
             &self.world,
@@ -2585,6 +2688,12 @@ impl GameSession {
             BODY_R,
             player_h,
         );
+        for g in &mut self.guests {
+            let h = if g.crouched { BODY_H_CROUCH } else { BODY_H };
+            g.pose = self
+                .physics
+                .separate_player_from_bodies(&self.world, g.pose, &mut g.phys, BODY_R, h);
+        }
 
         let mut pending_explosions = Vec::new();
         for pev in phys_events {
@@ -2775,20 +2884,34 @@ impl GameSession {
                     }
                 }
                 PhysicsEvent::ProjectileHitPlayer {
-                    damage, owner_id, ..
+                    damage,
+                    owner_id,
+                    player,
+                    ..
                 } => {
-                    self.player.health = (self.player.health - damage).max(0.0);
+                    if player >= self.player_count() {
+                        continue;
+                    }
+                    let hit = players::slot(&mut self.player, &mut self.guests, player);
+                    hit.health = (hit.health - damage).max(0.0);
+                    let dead = hit.health <= 0.0;
                     let shooter = self.shooter_name(&owner_id);
-                    self.show_message(format!("HIT BY {shooter} (-{damage:.0} HP)"), 1.6);
-                    if self.player.health <= 0.0 && self.status == GameStatus::Playing {
-                        self.status = GameStatus::GameOver;
-                        events.push(GameEvent::PlayerCaught {
-                            by_actor_id: if owner_id.is_empty() {
-                                "turret".into()
-                            } else {
-                                owner_id
-                            },
-                        });
+                    let who = if player == 0 { String::new() } else { format!("P{} ", player + 1) };
+                    self.show_message(format!("{who}HIT BY {shooter} (-{damage:.0} HP)"), 1.6);
+                    if dead {
+                        let by = if owner_id.is_empty() {
+                            "turret".into()
+                        } else {
+                            owner_id
+                        };
+                        players::knock_down(
+                            &mut self.player,
+                            &mut self.guests,
+                            &mut self.status,
+                            player,
+                            by,
+                            &mut events,
+                        );
                     }
                 }
                 PhysicsEvent::TriggerEntered {
@@ -2837,7 +2960,6 @@ impl GameSession {
 
         // 7. Update 3D Actors, Automated Defense Turrets & Portal-Aware Stalker AI
         let player_pose = self.player.pose;
-        let player_z = self.player.phys.z;
         let dist_to_player = walk_distances_to(&self.world, &[player_pose.cell]);
         let sight_from_player = unfold(
             &self.world,
@@ -2845,6 +2967,15 @@ impl GameSession {
             self.sight_depth,
             self.sight_max_cells.max(1),
             pass_sight,
+        );
+        // Local multiplayer: threats go for the nearest standing player (see `players.rs`).
+        let guest_maps = self.guest_threat_maps();
+        let targets = players::threat_targets(
+            &self.player,
+            &self.guests,
+            noises,
+            (&dist_to_player, &sight_from_player),
+            &guest_maps,
         );
         let mut max_threat = 0.0f32;
         let mut turret_shots = Vec::new();
@@ -2854,6 +2985,9 @@ impl GameSession {
             if !actor.alive || (actor.pose.cell as usize) >= world_len {
                 continue;
             }
+            let t = players::nearest_target(&targets, actor.pose.cell, [actor.pose.x, actor.pose.y]);
+            let (player_pose, player_z, player_noise) = (t.pose, t.z, t.noise);
+            let (dist_to_player, sight_from_player) = (t.dist, t.sight);
             let speed_mult = if actor.highlight_timer > 0.0 {
                 actor.highlight_timer = (actor.highlight_timer - dt).max(0.0);
                 2.8
@@ -2976,10 +3110,14 @@ impl GameSession {
                 let dx = player_pose.x - actor.pose.x;
                 let dy = player_pose.y - actor.pose.y;
                 if dx * dx + dy * dy < catch_r * catch_r && self.status == GameStatus::Playing {
-                    self.status = GameStatus::GameOver;
-                    events.push(GameEvent::PlayerCaught {
-                        by_actor_id: actor.id.clone(),
-                    });
+                    players::knock_down(
+                        &mut self.player,
+                        &mut self.guests,
+                        &mut self.status,
+                        t.player,
+                        actor.id.clone(),
+                        &mut events,
+                    );
                 }
             } else {
                 let mut best_edge = None;
@@ -3053,29 +3191,36 @@ impl GameSession {
 
         // 7b. Step Portal-Aware NPCs (Patrol, Companion Follow, Guard, Wander, Hostile) & compute Nearby Prompt
         let talking_id = self.active_npc_dialogue.as_ref().map(|d| d.npc_id.clone());
-        let mut best_prompt: Option<(f32, UiInteractPrompt)> = None;
         let mut npc_shots = Vec::new();
         for npc in &mut self.npcs {
             if !npc.alive || (npc.pose.cell as usize) >= world_len {
                 continue;
             }
             let is_talking = talking_id.as_deref() == Some(npc.id.as_str());
+            // Hostiles go for the nearest standing player, a follower follows its player, a
+            // talking NPC faces whoever it is talking to.
+            let t = players::npc_target(&targets, npc, is_talking, self.dialogue_player);
             let ctx = NpcStepContext {
                 world: &self.world,
-                player_pose,
-                player_z,
-                dist_to_player: &dist_to_player,
-                sight_from_player: &sight_from_player,
+                player_pose: t.pose,
+                player_z: t.z,
+                dist_to_player: t.dist,
+                sight_from_player: t.sight,
                 dt,
             };
             let out = npc::step_npc_locomotion(npc, &ctx, is_talking, &mut self.rng);
             if out.damaged_player > 0.0 {
-                self.player.health = (self.player.health - out.damaged_player).max(0.0);
-                if self.player.health <= 0.0 && self.status == GameStatus::Playing {
-                    self.status = GameStatus::GameOver;
-                    events.push(GameEvent::PlayerCaught {
-                        by_actor_id: npc.id.clone(),
-                    });
+                let hurt = players::slot(&mut self.player, &mut self.guests, t.player);
+                hurt.health = (hurt.health - out.damaged_player).max(0.0);
+                if hurt.health <= 0.0 {
+                    players::knock_down(
+                        &mut self.player,
+                        &mut self.guests,
+                        &mut self.status,
+                        t.player,
+                        npc.id.clone(),
+                        &mut events,
+                    );
                 }
             }
             if let Some(shot) = out.fired {
@@ -3088,29 +3233,6 @@ impl GameSession {
                 b.pose = npc.pose;
                 b.z = npc.feet_z(&self.world);
             }
-            if npc.disposition != NpcDisposition::Hostile
-                && let Some(u) = sight_from_player.iter().find(|u| u.cell == npc.pose.cell)
-            {
-                let np = u.to_root.point([npc.pose.x, npc.pose.y]);
-                let d = (np[0] - player_pose.x).hypot(np[1] - player_pose.y);
-                if d <= npc.interact_radius + 0.35
-                    && best_prompt.as_ref().is_none_or(|(bd, _)| d < *bd)
-                {
-                    best_prompt = Some((
-                        d,
-                        UiInteractPrompt {
-                            key_hint: "E".into(),
-                            label: format!("Talk to {}", npc.name),
-                            subtitle: if npc.title.is_empty() {
-                                npc.role_display().into()
-                            } else {
-                                format!("{} · {}", npc.title, npc.faction)
-                            },
-                            accent: npc.portrait_color,
-                        },
-                    ));
-                }
-            }
         }
         for shot in npc_shots {
             raw_sounds.push(SoundAt {
@@ -3121,32 +3243,14 @@ impl GameSession {
             });
             self.physics.spawn_projectile(shot);
         }
-        for actor in &self.actors {
-            if !actor.alive || !self.actor_is_interactable(actor) {
-                continue;
-            }
-            if let Some(u) = sight_from_player.iter().find(|u| u.cell == actor.pose.cell) {
-                let ap = u.to_root.point([actor.pose.x, actor.pose.y]);
-                let d = (ap[0] - player_pose.x).hypot(ap[1] - player_pose.y);
-                if d <= 1.65 && best_prompt.as_ref().is_none_or(|(bd, _)| d < *bd) {
-                    let verb = if actor.tag.as_deref() == Some("pickup") {
-                        "Collect"
-                    } else {
-                        "Interact with"
-                    };
-                    best_prompt = Some((
-                        d,
-                        UiInteractPrompt {
-                            key_hint: "E".into(),
-                            label: format!("{verb} {}", actor.id.replace('_', " ")),
-                            subtitle: actor.tag.clone().unwrap_or_default().to_ascii_uppercase(),
-                            accent: [252, 212, 92],
-                        },
-                    ));
-                }
-            }
-        }
-        self.nearby_prompt = best_prompt.map(|(_, p)| p);
+        self.nearby_prompt = self.interact_prompt_for(player_pose, &sight_from_player);
+        self.guest_prompts = (0..self.guests.len())
+            .map(|gi| {
+                let g = &self.guests[gi];
+                let (_, sight) = guest_maps.get(gi)?.as_ref()?;
+                self.interact_prompt_for(g.pose, sight)
+            })
+            .collect();
 
         // 8. Step Portal-Aware VFX Particles & Transient Explosion/Muzzle Lights
         for p in &mut self.particles {
@@ -3187,11 +3291,18 @@ impl GameSession {
         self.evaluate_rules(&event_snapshot, &mut events, &mut dirty_cells);
 
         // 9b. Whatever took the last hit point (explosion, fall, rule damage) ends the game here.
-        if self.status == GameStatus::Playing && self.player.health <= 0.0 {
-            self.status = GameStatus::GameOver;
-            events.push(GameEvent::PlayerCaught {
-                by_actor_id: "environment".into(),
-            });
+        for i in 0..self.player_count() {
+            let pl = self.player(i);
+            if self.status == GameStatus::Playing && !pl.down && pl.health <= 0.0 {
+                players::knock_down(
+                    &mut self.player,
+                    &mut self.guests,
+                    &mut self.status,
+                    i,
+                    "environment".into(),
+                    &mut events,
+                );
+            }
         }
 
         // 10. Optional Director dynamic luminaire events & incremental light rebake
@@ -3253,22 +3364,7 @@ impl GameSession {
         self.hud.zoom = self.player.zoom;
         self.hud.status_line = match &self.status_line_override {
             Some(line) => line.clone(),
-            None => format!(
-                "CELL {:03}  HP {:3.0}  AMMO {:02}  LIGHT {}{}",
-                self.player.pose.cell,
-                self.player.health,
-                self.player.ammo,
-                if self.player.flashlight_on {
-                    "ON"
-                } else {
-                    "OFF"
-                },
-                if self.player.pose.mirror {
-                    "  [MIRRORED]"
-                } else {
-                    ""
-                }
-            ),
+            None => players::status_line(&self.player),
         };
 
         let sound_cues: Vec<SoundCue> = raw_sounds
@@ -3276,16 +3372,32 @@ impl GameSession {
             .filter_map(|s| hear(&self.world, &self.player.pose, s, 10))
             .collect();
 
+        let mut event_players = vec![None; events.len()];
+        for (player, range) in spans {
+            for slot in event_players.get_mut(range.clone()).into_iter().flatten() {
+                *slot = Some(*player);
+            }
+        }
         SessionStepOut {
             events,
             sound_cues,
             dirty_cells,
             threat_level: max_threat,
+            event_players,
         }
     }
 
     /// Build the dynamic 3D mesh BVH frame and billboard sprites (NPCs, actors, projectiles, physics orbs, and VFX particles).
+    /// The entities of player 0's view; see [`GameSession::build_visual_entities_for_view`].
     pub fn build_visual_entities(&self) -> (MeshGpuFrame, Vec<SpriteInst>) {
+        self.build_visual_entities_for_view(0)
+    }
+
+    /// [`GameSession::build_visual_entities`] for player `view`'s view (split-screen): actors
+    /// whose [`Actor::view_visibility`] hides them in this view are left out. Every player's
+    /// body is a sprite owned by its player index, so the renderer skips a body right in front
+    /// of its own camera (`FrameScene::view_player`).
+    pub fn build_visual_entities_for_view(&self, view: usize) -> (MeshGpuFrame, Vec<SpriteInst>) {
         let mut placements = Vec::with_capacity(self.actors.len() + self.npcs.len());
         // Animation clip of each placement (0 when unnamed or unknown).
         let mut clips: Vec<usize> = Vec::with_capacity(self.actors.len() + self.npcs.len());
@@ -3368,9 +3480,24 @@ impl GameSession {
             alpha: 1.0,
             near_skip: 0.65,
         });
+        for (gi, g) in self.guests.iter().enumerate() {
+            sprites.push(SpriteInst {
+                cell: g.pose.cell,
+                pos: [g.pose.x, g.pose.y, g.phys.z],
+                half_width: 0.20,
+                height: if g.crouched || g.down { 0.50 } else { 0.90 },
+                kind: sprite_kind::PLAYER_BODY,
+                frame: ((self.elapsed_secs * 4.0) as u8) & 3,
+                owner: (gi + 1) as u8,
+                yaw: g.pose.yaw,
+                glow: if g.flashlight_on { 0.4 } else { 0.0 },
+                alpha: 1.0,
+                near_skip: 0.65,
+            });
+        }
 
         for a in &self.actors {
-            if !a.alive {
+            if !a.alive || !a.view_visibility.visible_in(view) {
                 continue;
             }
             if let Some(mesh_id) = &a.mesh_asset
@@ -3573,7 +3700,23 @@ impl GameSession {
         settings: UiSettingsSnapshot,
         active_music: Option<String>,
     ) -> UiRenderContext {
-        let dialogue_tree = self.active_npc_dialogue.as_ref().and_then(|active| {
+        self.build_ui_context_for_player(0, levels, settings, active_music)
+    }
+
+    /// [`GameSession::build_ui_context`] for player `player`'s view (split-screen HUD): that
+    /// player's vitals, weapon, minimap, status line and interaction prompt; the conversation
+    /// only in the HUD of the player who owns it ([`GameSession::dialogue_player`]). Messages,
+    /// objective, quests and inventory are shared. Panics when `player >= player_count()`.
+    pub fn build_ui_context_for_player(
+        &self,
+        player: usize,
+        levels: Vec<UiLevelItem>,
+        settings: UiSettingsSnapshot,
+        active_music: Option<String>,
+    ) -> UiRenderContext {
+        let me = self.player(player);
+        let owns_dialogue = self.dialogue_player == player;
+        let dialogue_tree = self.active_npc_dialogue.as_ref().filter(|_| owns_dialogue).and_then(|active| {
             self.npcs
                 .iter()
                 .find(|n| n.id == active.npc_id && n.alive)
@@ -3586,9 +3729,9 @@ impl GameSession {
                 })
         });
 
-        let unfolded_mm = unfold(&self.world, self.player.pose.cell, 4, 48, pass_sight);
-        let px = self.player.pose.x;
-        let py = self.player.pose.y;
+        let unfolded_mm = unfold(&self.world, me.pose.cell, 4, 48, pass_sight);
+        let px = me.pose.x;
+        let py = me.pose.y;
 
         let mut mm_cells = Vec::with_capacity(unfolded_mm.len());
         for u in &unfolded_mm {
@@ -3662,48 +3805,48 @@ impl GameSession {
             game_status: self.status,
             title: self.hud.title.clone(),
             objective: self.hud.objective_text.clone(),
-            status_line: self.hud.status_line.clone(),
+            status_line: self.status_line_for(player),
             message: self.hud.message.clone(),
-            dialogue: self.active_dialogue.clone(),
+            dialogue: self.active_dialogue.clone().filter(|_| owns_dialogue),
             dialogue_tree,
-            nearby_prompt: self.nearby_prompt.clone(),
+            nearby_prompt: if player == 0 {
+                self.nearby_prompt.clone()
+            } else {
+                self.guest_prompts.get(player - 1).cloned().flatten()
+            },
             npcs: npc_summaries,
             quests: quest_summaries,
             minimap: Some(UiMinimapSnapshot {
                 cells: mm_cells,
                 dots: mm_dots,
-                player_yaw: self.player.pose.yaw,
-                mirrored: self.player.pose.mirror,
+                player_yaw: me.pose.yaw,
+                mirrored: me.pose.mirror,
             }),
-            health: self.player.health,
-            max_health: self.player.max_health,
-            stamina: self.player.stamina,
-            battery: self.player.battery,
-            ammo: self.player.hud_ammo().0,
-            max_ammo: self.player.hud_ammo().1,
-            weapon_label: self
-                .player
+            health: me.health,
+            max_health: me.max_health,
+            stamina: me.stamina,
+            battery: me.battery,
+            ammo: me.hud_ammo().0,
+            max_ammo: me.hud_ammo().1,
+            weapon_label: me
                 .equipped_weapon()
                 .map_or_else(|| "UNARMED".into(), |w| w.def.name.clone()),
-            reserve_ammo: self
-                .player
+            reserve_ammo: me
                 .equipped_weapon()
                 .filter(|w| w.def.reserve > 0 || w.reserve > 0 || w.def.infinite_reserve)
                 .map(|w| w.reserve),
-            reserve_infinite: self
-                .player
+            reserve_infinite: me
                 .equipped_weapon()
                 .is_some_and(|w| w.def.infinite_reserve),
-            reload_progress: self
-                .player
+            reload_progress: me
                 .equipped_weapon()
                 .filter(|w| w.reloading)
                 .map(|w| 1.0 - w.reload_timer / w.def.reload_secs.max(1e-6)),
-            grounded: self.player.phys.grounded,
-            crouched: self.player.crouched,
-            mirrored: self.player.pose.mirror,
-            flashlight_on: self.player.flashlight_on,
-            player_yaw: self.player.pose.yaw,
+            grounded: me.phys.grounded,
+            crouched: me.crouched,
+            mirrored: me.pose.mirror,
+            flashlight_on: me.flashlight_on,
+            player_yaw: me.pose.yaw,
             hitmarker_alpha: (self.hitmarker_timer / 0.22).clamp(0.0, 1.0),
             fps: 60.0,
             items: self.collected_items.iter().cloned().collect(),

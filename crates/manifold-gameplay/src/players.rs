@@ -1,0 +1,589 @@
+//! Local multiplayer (`manifold-gameplay::players`): up to [`MAX_PLAYERS`] players in one
+//! [`GameSession`].
+//!
+//! Player 0 is the session's `player` field, as it always was; players `1..` are the `guests`.
+//! Every player runs the same character physics, weapons (each its own loadout), void and
+//! kill-plane rules, water, jump pads, doors, triggers, interaction and pickups. Hostile NPCs,
+//! stalkers and turrets go for the nearest *standing* player; projectiles and explosions hurt
+//! every player. A player at 0 HP is *down* ([`GameEvent::PlayerDown`]); the game is over only
+//! when every player is down. With no guests nothing here changes what a session does.
+
+use crate::{CharacterController, GameEvent, GameSession, PlayerInput};
+use manifold_core::consts::{BODY_H, BODY_H_CROUCH, BODY_R};
+use manifold_core::motion::{Body, try_move};
+use manifold_core::topo::{Unfolded, pass_sight, unfold};
+use manifold_core::validate::walk_distances_to;
+use manifold_core::view::{Camera, GameStatus, MAX_PLAYERS};
+use manifold_core::world::{CellId, NpcBehavior, NpcDisposition, Pose};
+use manifold_physics::{PlayerProbe, Projectile};
+use manifold_render::FlashlightState;
+use manifold_ui::UiInteractPrompt;
+
+use crate::npc::{NpcEntity, ShotSpec, aim_projectile_at_player};
+
+/// Player `i` (0 = `player`, `i` = `guests[i - 1]`). Panics when there is no such player.
+pub(crate) fn slot<'a>(
+    player: &'a mut CharacterController,
+    guests: &'a mut [CharacterController],
+    i: usize,
+) -> &'a mut CharacterController {
+    if i == 0 { player } else { &mut guests[i - 1] }
+}
+
+/// Player `i` was caught or lost its last hit point.
+///
+/// Single player (no guests): exactly the old rule, Game Over and [`GameEvent::PlayerCaught`]
+/// (nothing else changes, the health is left as it is). With guests: the player goes down
+/// (health 0, [`GameEvent::PlayerDown`]); when nobody is left standing the game is over and
+/// [`GameEvent::PlayerCaught`] names `by`. Does nothing unless the game is `Playing`.
+pub(crate) fn knock_down(
+    player: &mut CharacterController,
+    guests: &mut [CharacterController],
+    status: &mut GameStatus,
+    i: usize,
+    by: String,
+    events: &mut Vec<GameEvent>,
+) {
+    if *status != GameStatus::Playing {
+        return;
+    }
+    if guests.is_empty() {
+        *status = GameStatus::GameOver;
+        events.push(GameEvent::PlayerCaught { by_actor_id: by });
+        return;
+    }
+    if i > guests.len() {
+        return;
+    }
+    let p = slot(player, guests, i);
+    if p.down {
+        return;
+    }
+    p.down = true;
+    p.health = 0.0;
+    events.push(GameEvent::PlayerDown { player: i });
+    if player.down && guests.iter().all(|g| g.down) {
+        *status = GameStatus::GameOver;
+        events.push(GameEvent::PlayerCaught { by_actor_id: by });
+    }
+}
+
+/// The built-in HUD status line for one player.
+pub(crate) fn status_line(p: &CharacterController) -> String {
+    format!(
+        "CELL {:03}  HP {:3.0}  AMMO {:02}  LIGHT {}{}",
+        p.pose.cell,
+        p.health,
+        p.ammo,
+        if p.flashlight_on { "ON" } else { "OFF" },
+        if p.pose.mirror { "  [MIRRORED]" } else { "" }
+    )
+}
+
+/// A player that NPCs, stalkers and turrets can go for this frame, with the maps they need:
+/// walk distances from every cell to the player's cell and the player's sight neighbourhood.
+pub(crate) struct ThreatTarget<'a> {
+    pub player: usize,
+    pub pose: Pose,
+    /// Feet height in the player's chart.
+    pub z: f32,
+    pub noise: f32,
+    pub dist: &'a [u32],
+    pub sight: &'a [Unfolded],
+}
+
+/// Walk distances and sight neighbourhood of each standing guest (`None` when down).
+pub(crate) type GuestMaps = Vec<Option<(Vec<u32>, Vec<Unfolded>)>>;
+
+/// Every standing player as a [`ThreatTarget`], in player order. Player 0 uses `maps0` (the
+/// maps the step computes anyway). When nobody is standing, player 0 is the only target.
+pub(crate) fn threat_targets<'a>(
+    player: &CharacterController,
+    guests: &[CharacterController],
+    noises: &[f32],
+    maps0: (&'a [u32], &'a [Unfolded]),
+    guest_maps: &'a GuestMaps,
+) -> Vec<ThreatTarget<'a>> {
+    let noise = |i: usize| noises.get(i).copied().unwrap_or(0.0);
+    let first = ThreatTarget {
+        player: 0,
+        pose: player.pose,
+        z: player.phys.z,
+        noise: noise(0),
+        dist: maps0.0,
+        sight: maps0.1,
+    };
+    let mut out = Vec::with_capacity(1 + guests.len());
+    let player0_standing = !player.down;
+    for (gi, g) in guests.iter().enumerate() {
+        if g.down {
+            continue;
+        }
+        if let Some(Some((dist, sight))) = guest_maps.get(gi) {
+            out.push(ThreatTarget {
+                player: gi + 1,
+                pose: g.pose,
+                z: g.phys.z,
+                noise: noise(gi + 1),
+                dist,
+                sight,
+            });
+        }
+    }
+    if player0_standing || out.is_empty() {
+        out.insert(0, first);
+    }
+    out
+}
+
+/// The target nearest to a threat standing in `cell` at `xy`: shortest walkable path first,
+/// then the straight-line distance in the target's sight neighbourhood, then the lowest player
+/// index. With one target that target, without looking at anything.
+pub(crate) fn nearest_target<'t, 'a>(
+    targets: &'t [ThreatTarget<'a>],
+    cell: CellId,
+    xy: [f32; 2],
+) -> &'t ThreatTarget<'a> {
+    if targets.len() == 1 {
+        return &targets[0];
+    }
+    let key = |t: &ThreatTarget| {
+        let path = t.dist.get(cell as usize).copied().unwrap_or(u32::MAX);
+        let straight = t
+            .sight
+            .iter()
+            .find(|u| u.cell == cell)
+            .map(|u| {
+                let p = u.to_root.point(xy);
+                (p[0] - t.pose.x).hypot(p[1] - t.pose.y)
+            })
+            .unwrap_or(f32::INFINITY);
+        (path, straight)
+    };
+    let mut best = 0;
+    let mut best_key = key(&targets[0]);
+    for (i, t) in targets.iter().enumerate().skip(1) {
+        let k = key(t);
+        if k.0 < best_key.0 || (k.0 == best_key.0 && k.1 < best_key.1) {
+            best = i;
+            best_key = k;
+        }
+    }
+    &targets[best]
+}
+
+/// The player an NPC reacts to: the player it is talking to, the player a friendly follower
+/// follows (when standing), otherwise the nearest standing player.
+pub(crate) fn npc_target<'t, 'a>(
+    targets: &'t [ThreatTarget<'a>],
+    npc: &NpcEntity,
+    is_talking: bool,
+    dialogue_player: usize,
+) -> &'t ThreatTarget<'a> {
+    if targets.len() == 1 {
+        return &targets[0];
+    }
+    let wanted = if is_talking {
+        Some(dialogue_player)
+    } else if npc.disposition != NpcDisposition::Hostile && npc.behavior == NpcBehavior::FollowPlayer
+    {
+        Some(npc.follow_player)
+    } else {
+        None
+    };
+    if let Some(p) = wanted
+        && let Some(t) = targets.iter().find(|t| t.player == p)
+    {
+        return t;
+    }
+    nearest_target(targets, npc.pose.cell, [npc.pose.x, npc.pose.y])
+}
+
+impl GameSession {
+    /// Number of local players: 1 + the number of guests.
+    pub fn player_count(&self) -> usize {
+        1 + self.guests.len()
+    }
+
+    /// Player `i` (0 is the `player` field, `i > 0` is `guests[i - 1]`). Panics when
+    /// `i >= player_count()`.
+    pub fn player(&self, i: usize) -> &CharacterController {
+        if i == 0 { &self.player } else { &self.guests[i - 1] }
+    }
+
+    /// Player `i`, mutably. Panics when `i >= player_count()`.
+    pub fn player_mut(&mut self, i: usize) -> &mut CharacterController {
+        slot(&mut self.player, &mut self.guests, i)
+    }
+
+    /// Add a local guest standing at `spawn` (feet on the floor there). It gets the default
+    /// loadout, full health, and player 0's movement tuning (speeds, jump, gravity, air control,
+    /// wall-running, maximum health). Returns the new player's index; refuses past
+    /// [`MAX_PLAYERS`] players and a spawn cell that does not exist.
+    pub fn add_guest(&mut self, spawn: Pose) -> Result<usize, String> {
+        if self.player_count() >= MAX_PLAYERS {
+            return Err(format!("add_guest: a session holds at most {MAX_PLAYERS} local players"));
+        }
+        if (spawn.cell as usize) >= self.world.len() {
+            return Err(format!(
+                "add_guest: spawn cell {} does not exist (the world has {} cells)",
+                spawn.cell,
+                self.world.len()
+            ));
+        }
+        let g = self.new_guest(spawn);
+        self.guests.push(g);
+        Ok(self.guests.len())
+    }
+
+    /// Remove player `i` (a guest; player 0 cannot be removed) and return it. Later guests move
+    /// down one index. A conversation the guest owned is closed.
+    pub fn remove_guest(&mut self, i: usize) -> Option<CharacterController> {
+        if i == 0 || i > self.guests.len() {
+            return None;
+        }
+        let g = self.guests.remove(i - 1);
+        if i - 1 < self.guest_prompts.len() {
+            self.guest_prompts.remove(i - 1);
+        }
+        if self.dialogue_player == i {
+            self.dismiss_dialogue();
+            self.dialogue_player = 0;
+        } else if self.dialogue_player > i {
+            self.dialogue_player -= 1;
+        }
+        Some(g)
+    }
+
+    /// A spawn pose for player `i` next to player 0: a third of a cell to player 0's right
+    /// (player 1), left (player 2) or behind (player 3), moved like a body so it never ends
+    /// inside a wall, and carried through a portal (with its yaw and mirror state) if it
+    /// crosses one.
+    pub fn default_guest_spawn(&self, i: usize) -> Pose {
+        let base = self.player.pose;
+        if (base.cell as usize) >= self.world.len() {
+            return base;
+        }
+        let (sy, cy) = base.yaw.sin_cos();
+        let side = if base.mirror { -1.0 } else { 1.0 };
+        let right = [sy * side, -cy * side];
+        let d = 0.35;
+        let delta = match i {
+            1 => [right[0] * d, right[1] * d],
+            2 => [-right[0] * d, -right[1] * d],
+            _ => [-cy * d, -sy * d],
+        };
+        let mv = try_move(
+            &self.world,
+            base.cell,
+            [base.x, base.y],
+            delta,
+            Body {
+                radius: BODY_R,
+                height: BODY_H,
+            },
+        );
+        let mut pose = Pose::new(mv.cell, mv.p[0], mv.p[1], mv.xf.yaw(base.yaw));
+        pose.mirror = base.mirror ^ mv.xf.mirror;
+        pose
+    }
+
+    /// Camera of player `i`'s view (split-screen). Panics when `i >= player_count()`.
+    pub fn view_camera(&self, i: usize) -> Camera {
+        self.player(i).camera(&self.world)
+    }
+
+    /// Flashlight of player `i`'s view.
+    pub fn flashlight_state_for(&self, i: usize) -> FlashlightState {
+        FlashlightState {
+            enabled: self.player(i).flashlight_on,
+            ..FlashlightState::default()
+        }
+    }
+
+    /// Whether player `i` is down (see [`GameEvent::PlayerDown`]). `false` for a player that
+    /// does not exist.
+    pub fn is_player_down(&self, i: usize) -> bool {
+        i < self.player_count() && self.player(i).down
+    }
+
+    /// Stand a downed player up again with `health` (at least 1, at most its maximum).
+    /// Returns `false` when the player is not down or does not exist.
+    pub fn revive_player(&mut self, i: usize, health: f32) -> bool {
+        if !self.is_player_down(i) {
+            return false;
+        }
+        let p = self.player_mut(i);
+        p.down = false;
+        p.health = health.clamp(1.0, p.max_health.max(1.0));
+        true
+    }
+
+    /// [`GameSession::aim_at_player`] for player `i`: a projectile from `shooter` at that
+    /// player's chest, `None` without a clear line of sight or for a player that does not exist.
+    pub fn aim_at_player_index(
+        &self,
+        i: usize,
+        shooter: Pose,
+        muzzle_z: f32,
+        spec: &ShotSpec,
+    ) -> Option<Projectile> {
+        if i >= self.player_count() {
+            return None;
+        }
+        let target = self.player(i);
+        if (target.pose.cell as usize) >= self.world.len() {
+            return None;
+        }
+        let sight = unfold(
+            &self.world,
+            target.pose.cell,
+            self.sight_depth,
+            self.sight_max_cells.max(1),
+            pass_sight,
+        );
+        aim_projectile_at_player(
+            &self.world,
+            &sight,
+            shooter,
+            muzzle_z,
+            target.pose,
+            target.phys.z + 0.65,
+            spec,
+        )
+    }
+
+    /// Owner id of the projectiles of the player whose controls are being simulated:
+    /// `"player"` for player 0, `"player:<i>"` for guest `i`.
+    pub(crate) fn acting_owner_id(&self) -> String {
+        if self.acting_player == 0 {
+            "player".into()
+        } else {
+            format!("player:{}", self.acting_player)
+        }
+    }
+
+    /// Run every player's controls in player order. A guest is swapped into the `player` field
+    /// for its turn, so it goes through exactly the code player 0 does. Returns each player's
+    /// noise and the range of `events` each player produced.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn step_all_player_controls(
+        &mut self,
+        inputs: &[PlayerInput],
+        dt: f32,
+        events: &mut Vec<GameEvent>,
+        raw_sounds: &mut Vec<manifold_core::view::SoundAt>,
+        dirty_cells: &mut Vec<CellId>,
+    ) -> (Vec<f32>, Vec<(usize, std::ops::Range<usize>)>) {
+        let n = self.player_count();
+        let mut noises = Vec::with_capacity(n);
+        let mut spans = Vec::with_capacity(n);
+        for i in 0..n {
+            let input = if self.player(i).down {
+                PlayerInput::default()
+            } else {
+                inputs.get(i).copied().unwrap_or_default()
+            };
+            let start = events.len();
+            let noise = if i == 0 {
+                self.step_player_controls(&input, dt, events, raw_sounds, dirty_cells)
+            } else {
+                std::mem::swap(&mut self.player, &mut self.guests[i - 1]);
+                self.acting_player = i;
+                let noise = self.step_player_controls(&input, dt, events, raw_sounds, dirty_cells);
+                self.acting_player = 0;
+                std::mem::swap(&mut self.player, &mut self.guests[i - 1]);
+                noise
+            };
+            noises.push(noise);
+            spans.push((i, start..events.len()));
+        }
+        (noises, spans)
+    }
+
+    /// Every player's body for the physics step.
+    pub(crate) fn player_probes(&self) -> Vec<PlayerProbe> {
+        (0..self.player_count())
+            .map(|i| {
+                let p = self.player(i);
+                PlayerProbe {
+                    pose: p.pose,
+                    z: p.phys.z,
+                    vel: p.phys.vel,
+                    radius: BODY_R,
+                    height: if p.crouched { BODY_H_CROUCH } else { BODY_H },
+                    targetable: !p.down,
+                }
+            })
+            .collect()
+    }
+
+    /// Walk distances and sight neighbourhood of every standing guest (empty without guests).
+    pub(crate) fn guest_threat_maps(&self) -> GuestMaps {
+        self.guests
+            .iter()
+            .map(|g| {
+                if g.down || (g.pose.cell as usize) >= self.world.len() {
+                    return None;
+                }
+                let dist = walk_distances_to(&self.world, &[g.pose.cell]);
+                let sight = unfold(
+                    &self.world,
+                    g.pose.cell,
+                    self.sight_depth,
+                    self.sight_max_cells.max(1),
+                    pass_sight,
+                );
+                Some((dist, sight))
+            })
+            .collect()
+    }
+
+    /// The interaction prompt for a player standing at `pose` with sight neighbourhood
+    /// `sight`: the nearest friendly (non-hostile) NPC within its interact radius (+0.35) or
+    /// interactable actor within 1.65 cells; an NPC wins a tie with an actor.
+    pub(crate) fn interact_prompt_for(
+        &self,
+        pose: Pose,
+        sight: &[Unfolded],
+    ) -> Option<UiInteractPrompt> {
+        let world_len = self.world.len();
+        let mut best_prompt: Option<(f32, UiInteractPrompt)> = None;
+        for npc in &self.npcs {
+            if !npc.alive || (npc.pose.cell as usize) >= world_len {
+                continue;
+            }
+            if npc.disposition != NpcDisposition::Hostile
+                && let Some(u) = sight.iter().find(|u| u.cell == npc.pose.cell)
+            {
+                let np = u.to_root.point([npc.pose.x, npc.pose.y]);
+                let d = (np[0] - pose.x).hypot(np[1] - pose.y);
+                if d <= npc.interact_radius + 0.35
+                    && best_prompt.as_ref().is_none_or(|(bd, _)| d < *bd)
+                {
+                    best_prompt = Some((
+                        d,
+                        UiInteractPrompt {
+                            key_hint: "E".into(),
+                            label: format!("Talk to {}", npc.name),
+                            subtitle: if npc.title.is_empty() {
+                                npc.role_display().into()
+                            } else {
+                                format!("{} · {}", npc.title, npc.faction)
+                            },
+                            accent: npc.portrait_color,
+                        },
+                    ));
+                }
+            }
+        }
+        for actor in &self.actors {
+            if !actor.alive || !self.actor_is_interactable(actor) {
+                continue;
+            }
+            if let Some(u) = sight.iter().find(|u| u.cell == actor.pose.cell) {
+                let ap = u.to_root.point([actor.pose.x, actor.pose.y]);
+                let d = (ap[0] - pose.x).hypot(ap[1] - pose.y);
+                if d <= 1.65 && best_prompt.as_ref().is_none_or(|(bd, _)| d < *bd) {
+                    let verb = if actor.tag.as_deref() == Some("pickup") {
+                        "Collect"
+                    } else {
+                        "Interact with"
+                    };
+                    best_prompt = Some((
+                        d,
+                        UiInteractPrompt {
+                            key_hint: "E".into(),
+                            label: format!("{verb} {}", actor.id.replace('_', " ")),
+                            subtitle: actor.tag.clone().unwrap_or_default().to_ascii_uppercase(),
+                            accent: [252, 212, 92],
+                        },
+                    ));
+                }
+            }
+        }
+        best_prompt.map(|(_, p)| p)
+    }
+
+    /// The guests' share of an explosion (player 0's is in `trigger_explosion_owned`): the same
+    /// impulse and `player_damage * falloff` for every standing guest in range.
+    pub(crate) fn blast_guests(
+        &mut self,
+        cell: CellId,
+        pos: [f32; 3],
+        radius: f32,
+        force: f32,
+        player_damage: f32,
+    ) {
+        for gi in 0..self.guests.len() {
+            let g = &self.guests[gi];
+            if g.down {
+                continue;
+            }
+            let Some(h) = self
+                .physics
+                .player_explosion_hit(&self.world, cell, pos, radius, force, g.pose, g.phys.z)
+            else {
+                continue;
+            };
+            let g = &mut self.guests[gi];
+            g.phys.vel[0] += h.impulse[0] * 0.22;
+            g.phys.vel[1] += h.impulse[1] * 0.22;
+            g.phys.vel[2] += h.impulse[2] * 0.22;
+            if h.impulse[2] > 0.2 {
+                g.phys.grounded = false;
+            }
+            let dmg = player_damage.max(0.0) * h.falloff;
+            g.health = (g.health - dmg).max(0.0);
+        }
+    }
+
+    /// Put back the guests of a restored state, keeping the current number of guests (see
+    /// [`GameSession::restore_state`]).
+    pub(crate) fn restore_guests(&mut self, saved: Vec<CharacterController>) {
+        let live = self.guests.len();
+        self.guests = saved;
+        self.guests.truncate(live);
+        while self.guests.len() < live {
+            let pose = self.default_guest_spawn(self.guests.len() + 1);
+            let g = self.new_guest(pose);
+            self.guests.push(g);
+        }
+        self.guest_prompts.clear();
+        self.dialogue_player = 0;
+    }
+
+    /// A fresh guest at `spawn` with player 0's movement tuning.
+    fn new_guest(&self, spawn: Pose) -> CharacterController {
+        let p0 = &self.player;
+        let mut g = CharacterController::new(spawn);
+        g.walk_speed = p0.walk_speed;
+        g.sprint_speed = p0.sprint_speed;
+        g.crouch_speed = p0.crouch_speed;
+        g.comfort_bob_scale = p0.comfort_bob_scale;
+        g.max_health = p0.max_health;
+        g.health = p0.max_health;
+        g.phys.gravity = p0.phys.gravity;
+        g.phys.jump_speed = p0.phys.jump_speed;
+        g.phys.air_control = p0.phys.air_control;
+        g.phys.wall_run_enabled = p0.phys.wall_run_enabled;
+        g.phys.wall_run_min_speed = p0.phys.wall_run_min_speed;
+        g.phys.wall_run_gravity_scale = p0.phys.wall_run_gravity_scale;
+        g.phys.wall_run_max_time = p0.phys.wall_run_max_time;
+        if (spawn.cell as usize) < self.world.len() {
+            g.phys.z = self.world.cell(spawn.cell).floor.at(spawn.x, spawn.y);
+        }
+        g
+    }
+
+    /// The HUD status line of player `i` (the session's `status_line_override` when set).
+    pub(crate) fn status_line_for(&self, i: usize) -> String {
+        if i == 0 {
+            return self.hud.status_line.clone();
+        }
+        match &self.status_line_override {
+            Some(line) => line.clone(),
+            None => status_line(self.player(i)),
+        }
+    }
+}

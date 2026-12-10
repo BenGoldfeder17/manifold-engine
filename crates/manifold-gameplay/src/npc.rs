@@ -119,6 +119,9 @@ pub struct NpcEntity {
     pub detour_angle: f32,
     /// Side (`1.0` or `-1.0`) the NPC prefers to go round props.
     pub detour_side: f32,
+    /// Local multiplayer: the player a non-hostile `FollowPlayer` NPC follows (default 0; a
+    /// player who is down or missing falls back to the nearest standing one).
+    pub follow_player: usize,
 }
 
 impl NpcEntity {
@@ -184,6 +187,7 @@ impl NpcEntity {
             detour_timer: 0.0,
             detour_angle: 0.0,
             detour_side: 1.0,
+            follow_player: 0,
         }
     }
 
