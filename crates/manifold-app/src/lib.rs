@@ -978,7 +978,11 @@ impl<G: ManifoldGame> WindowRunner<G> {
             interact: pressed(InputAction::Interact),
             drop_marker: pressed(InputAction::DropMarker),
             zoom_delta: zoom_d * 0.15,
-            abilities: InputAction::ABILITIES.map(pressed),
+            abilities: std::array::from_fn(|i| {
+                InputAction::ABILITIES.get(i).is_some_and(|&a| pressed(a))
+            }),
+            aim_held: false,
+            reload: false,
         };
         self.mouse_delta = (0.0, 0.0);
         self.scroll_delta = 0.0;

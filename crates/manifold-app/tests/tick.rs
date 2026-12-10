@@ -77,9 +77,10 @@ fn before_step_rewrites_the_input_the_session_sees() {
     let yaw0 = game.session.player.pose.yaw;
     let input = PlayerInput {
         look_yaw_delta: 0.0,
-        abilities: [true, false, false, false],
         ..PlayerInput::default()
-    };
+    }
+    .with_ability(0);
+    assert!(!PlayerInput::default().with_ability(99).abilities.contains(&true), "slots past the last are ignored");
     tick_game(&mut game, input, 1.0 / 60.0);
     let turned = (game.session.player.pose.yaw - yaw0).abs();
     assert!((turned - 0.5).abs() < 1e-4, "player turned by {turned}, expected the 0.5 set in before_step");

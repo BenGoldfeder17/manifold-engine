@@ -80,11 +80,33 @@ pub struct PlayerInput {
     /// this in [`ManifoldGame::before_step`].
     #[serde(default)]
     pub fire_held: bool,
-    /// Press edges of the four game-defined ability buttons (`ability_1`..`ability_4` in
+    /// Press edges of the game-defined ability buttons (`ability_1`..`ability_16` in
     /// `controls.toml`, unbound by default). The session ignores them; they exist for games to
-    /// read in [`ManifoldGame::before_step`].
+    /// read in [`ManifoldGame::before_step`] (weapon slots, grenades, a portal gun, ...).
     #[serde(default)]
-    pub abilities: [bool; 4],
+    pub abilities: [bool; ABILITY_SLOTS],
+    /// True on every frame the `aim` action is held (unbound by default). The session ignores
+    /// it; a game reads it for aim-down-sights, a scope or a charged shot.
+    #[serde(default)]
+    pub aim_held: bool,
+    /// Press edge of the `reload` action (`R` by default): reloads the equipped weapon.
+    #[serde(default)]
+    pub reload: bool,
+}
+
+/// Number of game-defined ability buttons in [`PlayerInput::abilities`].
+pub const ABILITY_SLOTS: usize = 16;
+
+impl PlayerInput {
+    /// This input with ability button `slot` (0-based) pressed. Slots past
+    /// [`ABILITY_SLOTS`] are ignored. Handy in tests and scripted input:
+    /// `PlayerInput::default().with_ability(2)`.
+    pub fn with_ability(mut self, slot: usize) -> Self {
+        if let Some(a) = self.abilities.get_mut(slot) {
+            *a = true;
+        }
+        self
+    }
 }
 
 /// High-level gameplay events emitted during [`GameSession::step`].
