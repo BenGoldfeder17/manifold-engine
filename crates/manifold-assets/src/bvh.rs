@@ -885,7 +885,20 @@ pub fn cpu_ray_view_model(
     ray_o: [f32; 3],
     ray_d: [f32; 3],
 ) -> Option<CpuMeshHit> {
-    cpu_ray_instances(frame, textures, &[], ray_o, ray_d, VIEW_MODEL_REACH, |inst| {
+    cpu_ray_view_model_layers(frame, textures, &[], cell, ray_o, ray_d)
+}
+
+/// Like [`cpu_ray_view_model`] with the large texture array too (`large`, indexed by the bits
+/// under [`crate::mesh_texture::MESH_TEX_LARGE_BIT`]), see [`tri_alpha_layers`].
+pub fn cpu_ray_view_model_layers(
+    frame: &MeshGpuFrame,
+    textures: &[Vec<u8>],
+    large: &[Vec<u8>],
+    cell: CellId,
+    ray_o: [f32; 3],
+    ray_d: [f32; 3],
+) -> Option<CpuMeshHit> {
+    cpu_ray_instances(frame, textures, large, ray_o, ray_d, VIEW_MODEL_REACH, |inst| {
         inst.cell == cell && inst.meta[2] & INST_FLAG_VIEWMODEL != 0
     })
 }
@@ -1534,6 +1547,41 @@ mod tests {
         assert!(cpu_ray_view_model(&frame, &[], cell + 1, o, d).is_none(), "only the camera's cell");
         // Beyond the reach it is not drawn.
         assert!(cpu_ray_view_model(&frame, &[], cell, [1.1 - VIEW_MODEL_REACH - 0.01, 0.5, 0.7], d).is_none());
+    }
+
+    #[test]
+    fn view_model_cutouts_read_the_large_texture_array() {
+        // A view-model quad facing -x whose large layer 0 is transparent for u < 0.5.
+        let world = test_world();
+        let cell = world.meta.spawn.cell;
+        let mut a = tri([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 1.0, 1.0]);
+        let mut b = tri([0.0, 0.0, 0.0], [0.0, 1.0, 1.0], [0.0, 0.0, 1.0]);
+        for (t, uvs) in [(&mut a, [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]), (&mut b, [[0.0, 0.0], [1.0, 1.0], [0.0, 1.0]])] {
+            t.tex_layer = crate::mesh_texture::MESH_TEX_LARGE_BIT;
+            t.material = crate::math::pack_tri_material(0.0, 0.5);
+            t.uv01 = [uvs[0][0], uvs[0][1], uvs[1][0], uvs[1][1]];
+            t.uv2 = [uvs[2][0], uvs[2][1], 0.0, 0.0];
+        }
+        let n = crate::mesh_texture::LARGE_MESH_TEX_SIZE as usize;
+        let mut layer = vec![255u8; n * n * 4];
+        for y in 0..n {
+            for x in 0..n / 2 {
+                layer[(y * n + x) * 4 + 3] = 0;
+            }
+        }
+        let large = vec![layer];
+        let bvh = build_bvh(&[a, b]);
+        let mut frame = MeshGpuFrame::new();
+        let (root, count) = append_bvh_to_frame(&mut frame, &bvh);
+        place_view_model_instance(&mut frame, cell, [0.9, 0.0, 0.0], 0.0, MeshTilt::NONE, false, 1.0, root, count, 0, bvh.aabb_min, bvh.aabb_max, 4);
+        let d = [1.0, 0.0, 0.0];
+        let at = |y: f32| [0.5, y, 0.5];
+        // Without the large array only the base alpha counts: both halves are hit.
+        assert!(cpu_ray_view_model(&frame, &[], cell, at(0.25), d).is_some());
+        assert!(cpu_ray_view_model(&frame, &[], cell, at(0.75), d).is_some());
+        // With it the transparent half is cut out, as on the GPU.
+        assert!(cpu_ray_view_model_layers(&frame, &[], &large, cell, at(0.25), d).is_none(), "transparent large texel was hit");
+        assert!(cpu_ray_view_model_layers(&frame, &[], &large, cell, at(0.75), d).is_some(), "opaque large texel was missed");
     }
 
     #[test]
