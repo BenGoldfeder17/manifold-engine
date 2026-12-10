@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 mod asset_cmd;
+mod audio_cmd;
 
 use manifold_assets::{
     AssetRegistry, AtlasImage, bake_starter_content, starter_euclidean_blueprint,
@@ -88,7 +89,7 @@ SUBCOMMANDS:
   info        Enumerate GPUs (NVIDIA, AMD, Apple Silicon, Intel), backends (DX12/Vulkan/Metal) & upscalers
   asset|make  Universal Asset Forge: create ANY new 3D mesh, PBR material, SFX, music, NPC, sky, or level in 1 command, import files, compile TOML recipes, or GPU-preview (`asset --help`)
   bake-assets Materialize 836+ file Starter Content pack (200 .glb models, 128 PBR .toml/.png, 64 .wav SFX & music, 20 skies, 20 NPC templates, 10 levels)
-  audio       Inspect the Audio Center catalog (`audio list`) or render a WAV preview (`audio preview <slug>`)
+  audio       Audio Center: `list`, `preview <slug>`, `validate`, `score`, `timeline <file>`, `init-score` (`audio --help`)
   levels      Inspect the Level Manager playlist (`levels list`) or validate all campaign levels (`levels validate`)
   validate    Compile & lint topological, Euclidean-embedding, collision, and reachability invariants
   shot        Render a headless GPU ray-traced PNG screenshot (supports --ui-screen, --talk-npc, debug buffers, upscalers & profiles)
@@ -116,7 +117,7 @@ fn subcommand_usage(cmd: &str) -> Option<String> {
     let text = match cmd {
         "info" => "manifold info\n  List GPU adapters, backends and upscaler support.".to_string(),
         "bake-assets" => "manifold bake-assets [--dir assets]\n  Write the Starter Content pack into --dir (default ./assets).".to_string(),
-        "audio" => "manifold audio list [--dir assets]\n  List the Audio Center catalog and report clips that failed to load.\nmanifold audio preview <slug> [--out out/audio_preview.wav] [--secs 2.5] [--dir assets]\n  Render one asset alone (no ambience hum) to a 16-bit stereo WAV (0.1-30 s).".to_string(),
+        "audio" => "manifold audio list [--dir assets]\n  List the Audio Center catalog and report clips that failed to load.\nmanifold audio preview <slug> [--out out/audio_preview.wav] [--secs 2.5] [--dir assets]\n  Render one asset alone (no ambience hum) to a 16-bit stereo WAV (0.1-30 s).\nmanifold audio validate [--dir assets]\n  Check audio/score.toml, audio/palette.toml, every clip they use (exists and decodes), stem\n  lengths, tempo data, and the audio rule actions and music tracks of every level; exit 1 on errors.\nmanifold audio score [--dir assets]\n  Print the resolved score: parameters, states and layers, transitions, auto rules, stingers,\n  bindings, mix routes, per-level states (and the palette's entries).\nmanifold audio timeline <timeline.toml> [--out out/audio_timeline.wav] [--dir assets]\n  Render a scripted timeline offline (deterministic) and print peak, RMS, clicks and transitions.\n  Keys: seconds, sample_rate, hum, ambience, [[cue]] at, state, state_now, fade, params, stinger,\n  event, music, stop_music, level.\nmanifold audio init-score [--dir assets] [--force]\n  Write commented audio/score.toml and audio/palette.toml templates to start from.".to_string(),
         "levels" => "manifold levels list [--dir assets]\nmanifold levels validate [--dir assets]\n  List or validate every level in level_playlist.toml (exit 1 if any fails).".to_string(),
         "validate" => format!("manifold validate [WORLD SOURCE]\n  Print the validation report as JSON; exit 1 if the world has errors.\n{WORLD_FLAGS}"),
         "shot" => format!("manifold shot [WORLD SOURCE] [OPTIONS]\n  Render a screenshot PNG.\nOPTIONS:\n  --out <file.png>  (default out/shot.png)   --size WxH (default 1280x720)\n  --quality off|low|high|ultra   --upscale auto|dlss|tsr|metalfx|bilinear\n  --preset native|quality|balanced|performance|ultra   --debug <view>\n  --backend auto|vulkan|dx12|metal   --frames <1-64> (default 4)\n  --showcase <index|name>   --no-hud   --cpu (CPU ray-cast preview, no GPU)\n  --ui-screen hud|dialogue|pause|codex|codex-npcs|levels|settings|controls\n  --talk-npc <npc_id>   (error if the NPC does not exist)\n{WORLD_FLAGS}"),
@@ -220,8 +221,9 @@ fn cmd_bake_assets(args: &[String]) -> Result<(), String> {
 fn cmd_audio(args: &[String]) -> Result<(), String> {
     let sub = args.first().map(String::as_str).unwrap_or("list");
     let mut dir = PathBuf::from("assets");
-    let mut out_path = PathBuf::from("out/audio_preview.wav");
+    let mut out_path = PathBuf::from(if sub == "timeline" { "out/audio_timeline.wav" } else { "out/audio_preview.wav" });
     let mut secs = 2.5f32;
+    let mut force = false;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -237,9 +239,24 @@ fn cmd_audio(args: &[String]) -> Result<(), String> {
                 secs = args[i + 1].parse::<f32>().unwrap_or(2.5).clamp(0.1, 30.0);
                 i += 1;
             }
+            "--force" => force = true,
             _ => {}
         }
         i += 1;
+    }
+
+    match sub {
+        "validate" => return audio_cmd::validate(&dir),
+        "score" => return audio_cmd::print_score(&dir),
+        "timeline" => {
+            let file = args
+                .get(1)
+                .filter(|s| !s.starts_with("--"))
+                .ok_or("usage: manifold audio timeline <timeline.toml> [--out out/audio_timeline.wav] [--dir assets]")?;
+            return audio_cmd::timeline(&dir, Path::new(file), &out_path);
+        }
+        "init-score" => return audio_cmd::init_score(&dir, force),
+        _ => {}
     }
 
     let mut center = if dir.is_dir() {
@@ -298,7 +315,7 @@ fn cmd_audio(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         other => Err(format!(
-            "unknown `manifold audio` action '{other}' (expected `list` or `preview <slug>`)"
+            "unknown `manifold audio` action '{other}' (expected list, preview <slug>, validate, score, timeline <file>, init-score)"
         )),
     }
 }
