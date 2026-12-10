@@ -7,12 +7,15 @@
 use manifold_assets::AssetRegistry;
 use manifold_core::builder::WorldBuilder;
 use manifold_core::consts::mat;
-use manifold_core::view::PostProfile;
+use manifold_core::blueprint::LevelBlueprint;
+use manifold_core::view::{GameStatus, PostProfile};
 use manifold_core::world::{
     ActorPhysicsDef, ActorSpawnDef, DialogueNodeDef, LevelMeta, NpcBehavior, NpcDisposition,
     NpcRole, NpcSpawnDef, NpcTuning, Pose, World,
 };
-use manifold_gameplay::{GameEvent, GameSession, PlayerInput};
+use manifold_gameplay::{
+    GameEvent, GameSession, LevelDescriptor, LevelManager, LevelSource, PlayerInput,
+};
 
 const DT: f32 = 1.0 / 60.0;
 
@@ -145,4 +148,135 @@ fn while_a_guest_talks_player_0_still_picks_things_up_but_does_not_take_over_the
     let out = s.step_players(&[talk(), idle()], DT);
     assert!(!out.events.iter().any(|e| matches!(e, GameEvent::NpcTalked { .. })), "{:?}", out.events);
     assert_eq!(s.dialogue_player, 1, "the conversation stays the guest's");
+}
+
+// ---- Finding 2: checkpoints with down players ---------------------------------------------------
+
+const HALL: &str = r#"
+name = "Hall"
+[spawn]
+room = "hall"
+x = 0.5
+y = 0.5
+
+[[rooms]]
+id = "hall"
+width = 4
+depth = 3
+floor_z = 0.0
+open_sky = true
+light_every = 0
+"#;
+
+/// A level manager on a 4 x 3 hall with an immediate automatic respawn.
+fn hall_manager() -> LevelManager {
+    let desc = LevelDescriptor {
+        id: "hall".into(),
+        title: "Hall".into(),
+        description: String::new(),
+        geometry_mode: Default::default(),
+        music_track: None,
+        ambience_track: None,
+        next_level: None,
+        source: LevelSource::InlineBlueprint(Box::new(
+            LevelBlueprint::from_toml_str(HALL).expect("hall blueprint"),
+        )),
+    };
+    let mut mgr = LevelManager::from_descriptors("Test", AssetRegistry::builtin_starter(), vec![desc], None, false)
+        .expect("manager");
+    mgr.respawn_delay_secs = 0.0;
+    mgr
+}
+
+/// Step the manager's session with `inputs` and hand the events to the manager.
+fn tick(mgr: &mut LevelManager, inputs: &[PlayerInput]) -> Vec<GameEvent> {
+    let out = mgr.session_mut().step_players(inputs, DT);
+    mgr.process_events(&out.events, DT);
+    out.events
+}
+
+#[test]
+fn a_respawn_stands_up_a_guest_who_was_down_when_the_checkpoint_was_saved() {
+    let mut mgr = hall_manager();
+    let spawn = mgr.session().default_guest_spawn(1);
+    mgr.session_mut().add_guest(spawn).unwrap();
+    mgr.session_mut().player_mut(1).health = 0.0;
+    tick(&mut mgr, &[idle(), idle()]);
+    assert!(mgr.session().is_player_down(1));
+    mgr.save_checkpoint(); // F5 while the guest is down (the game is still on)
+
+    // Player 0 dies too: Game Over, then the respawn.
+    mgr.session_mut().player_mut(0).health = 0.0;
+    let ev = tick(&mut mgr, &[idle(), idle()]);
+    assert!(ev.iter().any(|e| matches!(e, GameEvent::PlayerCaught { .. })), "{ev:?}");
+    tick(&mut mgr, &[idle(), idle()]);
+    let s = mgr.session();
+    assert_eq!(s.status, GameStatus::Playing, "respawned");
+    for i in 0..2 {
+        assert!(!s.is_player_down(i), "player {i} stands after the respawn");
+        assert!(s.player(i).health > 0.0, "player {i} has health");
+    }
+    assert_eq!(s.player(1).health, s.player(1).max_health, "saved at 0 HP: back at full health");
+}
+
+#[test]
+fn a_checkpoint_is_not_saved_while_the_game_is_over() {
+    let mut mgr = hall_manager();
+    let spawn = mgr.session().player.pose;
+    // Player 0 walks to the far corner and dies there; F5 on the Game Over screen.
+    place(mgr.session_mut(), 0, Pose::new(11, 0.5, 0.5, 0.0));
+    mgr.session_mut().player.health = 0.0;
+    mgr.session_mut().step(&idle(), DT);
+    assert_eq!(mgr.session().status, GameStatus::GameOver);
+    mgr.save_checkpoint();
+    assert!(mgr.respawn().unwrap());
+    let s = mgr.session();
+    assert_eq!(s.player.pose.cell, spawn.cell, "respawned at the level start, not where it died");
+    assert!(s.player.health > 0.0);
+    mgr.session_mut().step(&idle(), DT);
+    assert_eq!(mgr.session().status, GameStatus::Playing, "no Game Over loop");
+}
+
+#[test]
+fn restoring_an_all_down_snapshot_stands_everyone_up_and_the_game_can_end_again() {
+    let (world, _) = open_room(4, 3, LevelMeta::default());
+    let mut s = session(world);
+    let spawn = s.default_guest_spawn(1);
+    s.add_guest(spawn).unwrap();
+    s.player_mut(1).health = 42.0;
+    knock_down(&mut s, 0);
+    let one_down = s.capture_state();
+    knock_down(&mut s, 1);
+    assert_eq!(s.status, GameStatus::GameOver);
+    let all_down = s.capture_state();
+
+    s.restore_state(&all_down);
+    assert_eq!(s.status, GameStatus::Playing);
+    for i in 0..2 {
+        assert!(!s.is_player_down(i), "player {i} stands");
+        assert_eq!(s.player(i).health, s.player(i).max_health);
+    }
+    s.restore_state(&one_down);
+    assert!(!s.is_player_down(0));
+    assert_eq!(s.player(0).health, s.player(0).max_health);
+    assert_eq!(s.player(1).health, 42.0, "a positive saved health is kept");
+
+    // Nothing is stuck: both going down ends the game again.
+    s.player_mut(0).health = 0.0;
+    s.player_mut(1).health = 0.0;
+    s.step_players(&[idle(), idle()], DT);
+    assert_eq!(s.status, GameStatus::GameOver);
+}
+
+#[test]
+fn a_single_player_snapshot_taken_at_0_hp_restores_at_full_health() {
+    let (world, _) = open_room(3, 3, LevelMeta::default());
+    let mut s = session(world);
+    s.player.health = 0.0;
+    let dead = s.capture_state();
+    s.restore_state(&dead);
+    assert_eq!(s.player.health, s.player.max_health);
+    let out = s.step(&idle(), DT);
+    assert!(out.events.is_empty(), "{:?}", out.events);
+    assert_eq!(s.status, GameStatus::Playing);
 }

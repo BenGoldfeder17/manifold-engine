@@ -562,6 +562,19 @@ impl GameSession {
         self.dialogue_player = 0;
     }
 
+    /// After a checkpoint restore every player stands: not down, and with its saved health when
+    /// that was positive, otherwise full health. A snapshot taken while someone was down (or at
+    /// 0 HP in a single-player session) would otherwise bring the death back with it.
+    pub(crate) fn stand_all_players(&mut self) {
+        for i in 0..self.player_count() {
+            let p = self.player_mut(i);
+            p.down = false;
+            if p.health <= 0.0 || !p.health.is_finite() {
+                p.health = p.max_health.max(1.0);
+            }
+        }
+    }
+
     /// A fresh guest at `spawn` with player 0's movement tuning.
     fn new_guest(&self, spawn: Pose) -> CharacterController {
         let p0 = &self.player;

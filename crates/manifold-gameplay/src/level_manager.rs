@@ -16,7 +16,7 @@ use manifold_assets::{AssetRegistry, starter_level_catalog};
 use manifold_audio::{AudioCenter, AudioEngine};
 use manifold_core::blueprint::LevelBlueprint;
 use manifold_core::validate::{Report, validate};
-use manifold_core::view::PostProfile;
+use manifold_core::view::{GameStatus, PostProfile};
 use manifold_core::world::{GeometryMode, Pose, World};
 use manifold_procgen::{ComposeConfig, LevelArchetype, compose_level};
 use serde::{Deserialize, Serialize};
@@ -661,9 +661,16 @@ impl LevelManager {
     }
 
     /// Save an explicit user/script checkpoint (`F5`) preserved across level transitions.
-    pub fn save_checkpoint(&mut self) {
+    /// Refused (returns `false`, the previous checkpoint stays) unless the session is
+    /// `Playing`: a checkpoint taken on the Game Over or Victory screen would bring that
+    /// moment back on every respawn.
+    pub fn save_checkpoint(&mut self) -> bool {
         self.sync_progress_from_session();
+        if self.session.status != GameStatus::Playing {
+            return false;
+        }
         self.manual_checkpoint = Some(self.capture_snapshot());
+        true
     }
 
     /// Restore the most recent user checkpoint (`F9`, which may be in another level), or the

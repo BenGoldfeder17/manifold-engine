@@ -2294,7 +2294,8 @@ impl GameSession {
 
     /// Put back a state taken with [`GameSession::capture_state`] on a session of the same level.
     /// Transient effects (particles, lights, dialogue, queued sounds) are cleared, the status is
-    /// set to `Playing`, and every cell is queued as dirty so the GPU copy is refreshed.
+    /// set to `Playing`, every player stands (not down; a saved health of 0 or less becomes full
+    /// health), and every cell is queued as dirty so the GPU copy is refreshed.
     /// Local guests come back as they were saved, but the number of guests stays what it is
     /// now: a guest who joined after the snapshot stands up fresh next to player 0, a saved
     /// guest who has since left is not brought back.
@@ -2322,6 +2323,7 @@ impl GameSession {
         self.next_decal_id = s.next_decal_id;
         self.decals_revision += 1;
         self.restore_guests(s.guests);
+        self.stand_all_players();
         self.restore_audio(&s.audio);
         self.particles.clear();
         self.transient_lights.clear();

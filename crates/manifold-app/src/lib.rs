@@ -1165,9 +1165,12 @@ impl<G: ManifoldGame> WindowRunner<G> {
             }
             UiCommand::SaveCheckpoint => {
                 if let Some(mgr) = self.game.level_manager_mut() {
-                    mgr.save_checkpoint();
-                    mgr.session_mut().show_message("CHECKPOINT SAVED [F5]", 2.2);
-                    self.audio.play_ui("terminal_chime", 0.9);
+                    if mgr.save_checkpoint() {
+                        mgr.session_mut().show_message("CHECKPOINT SAVED [F5]", 2.2);
+                        self.audio.play_ui("terminal_chime", 0.9);
+                    } else {
+                        mgr.session_mut().show_message("CHECKPOINTS ARE SAVED ONLY WHILE PLAYING", 2.2);
+                    }
                 } else {
                     self.game
                         .session_mut()
