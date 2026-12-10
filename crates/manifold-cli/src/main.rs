@@ -1337,6 +1337,8 @@ Top level:
   crouch = false               held for every frame
   jump = false                 pressed on the first frame of the step only
   fire = false                 pressed on the first frame only
+  fire_held = false            fire held for every frame (full-automatic weapons keep firing)
+  reload = false               reload pressed on the first frame only
   throw_prop = false           pressed on the first frame only
   interact = false             pressed on the first frame only
   toggle_flashlight = false    pressed on the first frame only
@@ -1345,6 +1347,9 @@ Top level:
   teleport_to_npc = "id"       before the step: stand on this living NPC (failure if missing)
   teleport_to_field = "id"     before the step: stand in this force field (failure if missing)
   select_dialogue_choice = 0   before the step: pick choice N of the open dialogue
+  give_weapon = "smg"          before the step: give and equip a built-in weapon (plasma, smg,
+                               burst_rifle, shotgun, rocket_launcher; failure if unknown)
+  equip_weapon = "plasma"      before the step: equip a carried weapon (failure if not carried)
   capture_shot = "name.png"    after the step: render a GPU screenshot into --out-dir
                                (needs a GPU; default --out-dir out/playtest)
 
@@ -1363,6 +1368,9 @@ Top level:
   water_entered = true         the player entered water (or did not, if false)
   min_constraints = 1          at least this many physics constraints exist
   player_alive = true          health > 0 and not Game Over (or the opposite, if false)
+  weapon = "plasma"            the equipped weapon's id at the end
+  ammo = 24                    rounds in the equipped weapon's magazine at the end
+  reserve_ammo = 0             rounds in the equipped weapon's reserve at the end
 "#;
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1410,6 +1418,10 @@ struct PlaytestStep {
     #[serde(default)]
     fire: bool,
     #[serde(default)]
+    fire_held: bool,
+    #[serde(default)]
+    reload: bool,
+    #[serde(default)]
     throw_prop: bool,
     #[serde(default)]
     interact: bool,
@@ -1425,6 +1437,10 @@ struct PlaytestStep {
     teleport_to_field: Option<String>,
     #[serde(default)]
     select_dialogue_choice: Option<usize>,
+    #[serde(default)]
+    give_weapon: Option<String>,
+    #[serde(default)]
+    equip_weapon: Option<String>,
     #[serde(default)]
     capture_shot: Option<String>,
 }
@@ -1456,6 +1472,12 @@ struct PlaytestExpectations {
     min_constraints: Option<usize>,
     #[serde(default)]
     player_alive: Option<bool>,
+    #[serde(default)]
+    weapon: Option<String>,
+    #[serde(default)]
+    ammo: Option<u32>,
+    #[serde(default)]
+    reserve_ammo: Option<u32>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1466,6 +1488,9 @@ struct PlaytestReport {
     peak_jump_z: f32,
     final_cell: u32,
     final_health: f32,
+    final_weapon: String,
+    final_ammo: u32,
+    final_reserve_ammo: u32,
     npcs_count: usize,
     constraints_count: usize,
     jump_pad_triggered: bool,
@@ -1500,6 +1525,13 @@ fn format_game_event_tag(ev: &GameEvent) -> String {
         GameEvent::QuestStarted { quest_id } => format!("QuestStarted:{quest_id}"),
         GameEvent::QuestCompleted { quest_id } => format!("QuestCompleted:{quest_id}"),
         GameEvent::NpcDefeated { npc_id } => format!("NpcDefeated:{npc_id}"),
+        GameEvent::WeaponFired { weapon_id, .. } => format!("WeaponFired:{weapon_id}"),
+        GameEvent::WeaponDryFired { weapon_id } => format!("WeaponDryFired:{weapon_id}"),
+        GameEvent::WeaponReloadStarted { weapon_id } => format!("WeaponReloadStarted:{weapon_id}"),
+        GameEvent::WeaponReloadFinished { weapon_id } => {
+            format!("WeaponReloadFinished:{weapon_id}")
+        }
+        GameEvent::WeaponEquipped { weapon_id } => format!("WeaponEquipped:{weapon_id}"),
         GameEvent::JumpPadLaunched { field_id } => format!("JumpPadLaunched:{field_id}"),
         GameEvent::PlayerWaterEntered => "PlayerWaterEntered".into(),
         GameEvent::ConstraintBroken { name } => format!("ConstraintBroken:{name}"),
@@ -1692,6 +1724,26 @@ fn cmd_playtest(args: &[String]) -> Result<(), String> {
                 recorded_events.push(format_game_event_tag(ev));
             }
         }
+        if let Some(id) = &step.give_weapon {
+            match manifold_gameplay::WeaponDef::preset(id) {
+                Some(def) => {
+                    let idx = session.give_weapon(def);
+                    session.equip_weapon(idx);
+                }
+                None => failures.push(format!(
+                    "step {step_idx} ('{}'): give_weapon '{id}' is not a built-in weapon",
+                    step.label
+                )),
+            }
+        }
+        if let Some(id) = &step.equip_weapon
+            && !session.equip_weapon_by_id(id)
+        {
+            failures.push(format!(
+                "step {step_idx} ('{}'): equip_weapon '{id}' is not carried",
+                step.label
+            ));
+        }
 
         let frames = step.frames.max(1);
         let yaw_per_frame = step.look_yaw_deg.to_radians() / frames as f32;
@@ -1707,6 +1759,8 @@ fn cmd_playtest(args: &[String]) -> Result<(), String> {
                 crouch: step.crouch,
                 jump: f == 0 && step.jump,
                 fire: f == 0 && step.fire,
+                fire_held: step.fire_held || (f == 0 && step.fire),
+                reload: f == 0 && step.reload,
                 throw_prop: f == 0 && step.throw_prop,
                 toggle_flashlight: f == 0 && step.toggle_flashlight,
                 interact: f == 0 && step.interact,
@@ -1924,6 +1978,30 @@ fn cmd_playtest(args: &[String]) -> Result<(), String> {
         }
     }
 
+    let (final_weapon, final_ammo, final_reserve_ammo) = session
+        .player
+        .equipped_weapon()
+        .map_or((String::new(), 0, 0), |w| {
+            (w.def.id.clone(), w.rounds, w.reserve)
+        });
+    if let Some(want) = &script.expect.weapon
+        && *want != final_weapon
+    {
+        failures.push(format!("expected weapon '{want}' equipped, got '{final_weapon}'"));
+    }
+    if let Some(want) = script.expect.ammo
+        && want != final_ammo
+    {
+        failures.push(format!("expected ammo={want}, got {final_ammo}"));
+    }
+    if let Some(want) = script.expect.reserve_ammo
+        && want != final_reserve_ammo
+    {
+        failures.push(format!(
+            "expected reserve_ammo={want}, got {final_reserve_ammo}"
+        ));
+    }
+
     let report = PlaytestReport {
         name: script.name,
         passed: failures.is_empty(),
@@ -1931,6 +2009,9 @@ fn cmd_playtest(args: &[String]) -> Result<(), String> {
         peak_jump_z,
         final_cell: session.player.pose.cell,
         final_health: session.player.health,
+        final_weapon,
+        final_ammo,
+        final_reserve_ammo,
         npcs_count: session.npcs.len(),
         constraints_count: session.physics.constraints.len(),
         jump_pad_triggered,
@@ -1991,6 +2072,27 @@ mod tests {
             let err = parse_playtest_script(&bad).expect_err(&bad);
             assert!(err.contains("unknown field"), "{err}");
         }
+    }
+
+    #[test]
+    fn playtests_can_switch_weapons_reload_and_check_ammo() {
+        let raw = "name = \"t\"\nblueprint = \"x.toml\"\n\
+            [[steps]]\ngive_weapon = \"smg\"\nfire_held = true\nframes = 30\n\
+            [[steps]]\nreload = true\nequip_weapon = \"plasma\"\n\
+            [expect]\nweapon = \"plasma\"\nammo = 24\nreserve_ammo = 0\n";
+        let s = parse_playtest_script(raw).unwrap();
+        assert_eq!(s.steps[0].give_weapon.as_deref(), Some("smg"));
+        assert!(s.steps[0].fire_held && s.steps[1].reload);
+        assert_eq!(s.steps[1].equip_weapon.as_deref(), Some("plasma"));
+        assert_eq!(s.expect.weapon.as_deref(), Some("plasma"));
+        assert_eq!((s.expect.ammo, s.expect.reserve_ammo), (Some(24), Some(0)));
+        for key in ["fire_held", "reload", "give_weapon", "equip_weapon", "reserve_ammo"] {
+            assert!(PLAYTEST_SCHEMA.contains(key), "schema documents {key}");
+        }
+        let tag = format_game_event_tag(&GameEvent::WeaponReloadFinished {
+            weapon_id: "smg".into(),
+        });
+        assert_eq!(tag, "WeaponReloadFinished:smg");
     }
 
     #[test]

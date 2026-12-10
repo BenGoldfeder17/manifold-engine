@@ -3,7 +3,7 @@
 //! Unreal-Engine-inspired code-and-data gameplay framework designed for LLMs to build complete 3D
 //! Euclidean and Non-Euclidean games:
 //! - [`CharacterController`]: Full 3D portal-aware character physics (gravity, jumping, coyote time,
-//!   walk/sprint/crouch, flashlight, health, plasma weapon, prop throwing, raycast interaction).
+//!   walk/sprint/crouch, flashlight, health, data-driven weapons ([`WeaponDef`]), prop throwing, raycast interaction).
 //! - [`LevelManager`] & [`ManagedGame`]: Multi-level campaign playlists, checkpoints, persistent
 //!   cross-level inventory/progress, live blueprint hot-reloading, and Audio Center sync.
 //! - [`Actor`], [`DoorState`], [`Particle`], & Declarative [`EventRuleDef`] engine: Dynamic pushable
@@ -14,6 +14,7 @@
 
 pub mod level_manager;
 pub mod npc;
+pub mod weapon;
 
 pub use level_manager::{
     CheckpointSnapshot, LevelDescriptor, LevelManager, LevelPlaylistEntry, LevelPlaylistManifest,
@@ -22,6 +23,10 @@ pub use level_manager::{
 pub use npc::{
     ActiveNpcDialogue, NpcEntity, NpcStepContext, NpcStepOutcome, QuestEntry, QuestStatus,
     ShotSpec, aim_projectile_at_player,
+};
+pub use weapon::{
+    CarriedWeapon, FireMode, MuzzleFlash, WeaponBlast, WeaponDef, WeaponProjectile, WeaponRecoil,
+    WeaponSounds,
 };
 
 use manifold_assets::{AssetRegistry, MeshGpuFrame, MeshPlacement};
@@ -162,6 +167,31 @@ pub enum GameEvent {
     NpcDefeated {
         npc_id: String,
     },
+    /// The player's equipped weapon fired one shot of `pellets` projectiles from `pos` in `cell`
+    /// (the muzzle, absolute in that cell's chart) along `dir` (the aim before spread).
+    /// [`GameEvent::PlayerFired`] is emitted with it.
+    WeaponFired {
+        weapon_id: String,
+        pellets: u32,
+        cell: CellId,
+        pos: [f32; 3],
+        dir: [f32; 3],
+    },
+    /// Fire was pressed with an empty magazine.
+    WeaponDryFired {
+        weapon_id: String,
+    },
+    WeaponReloadStarted {
+        weapon_id: String,
+    },
+    /// A reload completed and the rounds are in the magazine.
+    WeaponReloadFinished {
+        weapon_id: String,
+    },
+    /// The player switched to this weapon.
+    WeaponEquipped {
+        weapon_id: String,
+    },
     JumpPadLaunched {
         field_id: String,
     },
@@ -183,9 +213,16 @@ pub struct CharacterController {
     pub max_health: f32,
     pub stamina: f32,
     pub battery: f32,
+    /// Rounds in the equipped weapon's magazine. With `max_ammo`, `fire_cooldown` and
+    /// `ammo_regen_accum` this mirrors the equipped [`CarriedWeapon`] (`rounds`, `def.magazine`,
+    /// `cooldown`, `regen_accum`; all 0 without a weapon): refreshed after every step and weapon
+    /// method, and a value written here is applied to the equipped weapon at the next one.
     pub ammo: u32,
+    /// Magazine size of the equipped weapon (see `ammo`).
     pub max_ammo: u32,
+    /// Seconds until the equipped weapon may fire again (see `ammo`).
     pub fire_cooldown: f32,
+    /// Regeneration progress of the equipped weapon (see `ammo`).
     pub ammo_regen_accum: f32,
     pub flashlight_on: bool,
     pub zoom: f32,
@@ -195,11 +232,22 @@ pub struct CharacterController {
     pub comfort_bob_scale: f32,
     bob_phase: f32,
     step_accum: f32,
+    /// Carried weapons (default: [`WeaponDef::plasma_bolt`] alone). Give, equip, reload and
+    /// refill with the methods in [`weapon`]; edit freely for upgrades.
+    pub weapons: Vec<CarriedWeapon>,
+    /// Index in `weapons` of the weapon the trigger fires (none if out of range).
+    pub equipped: usize,
+    /// Upward pitch (radians) from recoil not yet recovered.
+    pub recoil_pitch: f32,
+    ammo_mirror: weapon::AmmoMirror,
+    /// Weapon events and sounds from methods and timers, reported by the next step.
+    weapon_events: Vec<GameEvent>,
+    weapon_sfx: Vec<String>,
 }
 
 impl CharacterController {
     pub fn new(spawn: Pose) -> Self {
-        Self {
+        let mut c = Self {
             pose: spawn,
             pitch: 0.0,
             phys: CharacterPhysics::default(),
@@ -221,7 +269,15 @@ impl CharacterController {
             comfort_bob_scale: 0.65,
             bob_phase: 0.0,
             step_accum: 0.0,
-        }
+            weapons: vec![CarriedWeapon::new(WeaponDef::plasma_bolt())],
+            equipped: 0,
+            recoil_pitch: 0.0,
+            ammo_mirror: Default::default(),
+            weapon_events: Vec::new(),
+            weapon_sfx: Vec::new(),
+        };
+        c.sync_ammo_out();
+        c
     }
 
     pub fn camera(&self, _world: &World) -> Camera {
@@ -1896,14 +1952,7 @@ impl GameSession {
 
         self.elapsed_secs += dt;
         self.hitmarker_timer = (self.hitmarker_timer - dt).max(0.0);
-        self.player.fire_cooldown = (self.player.fire_cooldown - dt).max(0.0);
-        if self.player.ammo < self.player.max_ammo {
-            self.player.ammo_regen_accum += dt;
-            if self.player.ammo_regen_accum >= 1.15 {
-                self.player.ammo_regen_accum = 0.0;
-                self.player.ammo += 1;
-            }
-        }
+        self.player.tick_weapons(dt);
 
         // 1. Camera look (preserving screen-right turning even after Möbius mirror portal flips!)
         let turn_sign = if self.player.pose.mirror { 1.0 } else { -1.0 };
@@ -2151,47 +2200,8 @@ impl GameSession {
             }
         }
 
-        // 3. Primary Fire (Portal-Crossing Plasma Bolt) & Secondary Throw (Bouncy Physics Orb / Kick Prop)
-        if input.fire && self.player.fire_cooldown <= 0.0 && self.player.ammo > 0 {
-            self.player.fire_cooldown = 0.24;
-            self.player.ammo -= 1;
-            let cam = self.player.camera(&self.world);
-            let fwd3 = cam.basis().0;
-            let spawn_p = [
-                (cam.pos[0] + fwd3[0] * 0.18).clamp(0.02, 0.98),
-                (cam.pos[1] + fwd3[1] * 0.18).clamp(0.02, 0.98),
-                cam.pos[2] - 0.06 + fwd3[2] * 0.18,
-            ];
-            self.physics.spawn_projectile(Projectile {
-                id: 0,
-                owner_id: "player".into(),
-                pose: Pose::new(cam.cell, spawn_p[0], spawn_p[1], cam.yaw),
-                z: spawn_p[2],
-                vel: [fwd3[0] * 12.5, fwd3[1] * 12.5, fwd3[2] * 12.5],
-                radius: 0.06,
-                gravity_scale: 0.02,
-                damage: 32.0,
-                bounces_left: 1,
-                restitution: 0.85,
-                explosion_radius: 0.0,
-                explosion_force: 0.0,
-                explosion_damage: manifold_physics::DEFAULT_EXPLOSION_DAMAGE,
-                lifetime: 3.0,
-                color: [0.18, 0.90, 1.0],
-                tag: "plasma_bolt".into(),
-            });
-            self.transient_lights.push(TransientLight {
-                cell: cam.cell,
-                pos: spawn_p,
-                color: [0.22, 0.90, 1.0],
-                intensity: 3.4,
-                radius: 3.0,
-                age: 0.0,
-                lifetime: 0.10,
-            });
-            self.queued_sfx.push("laser_turret_pulse".into());
-            events.push(GameEvent::PlayerFired);
-        }
+        // 3. Primary Fire (the equipped weapon, see `weapon.rs`) & Secondary Throw (Bouncy Physics Orb / Kick Prop)
+        self.step_player_weapon(input, &mut events);
 
         self.throw_cooldown = (self.throw_cooldown - dt).max(0.0);
         if input.throw_prop && self.throw_cooldown <= 0.0 {
@@ -3435,8 +3445,26 @@ impl GameSession {
             max_health: self.player.max_health,
             stamina: self.player.stamina,
             battery: self.player.battery,
-            ammo: self.player.ammo,
-            max_ammo: self.player.max_ammo,
+            ammo: self.player.hud_ammo().0,
+            max_ammo: self.player.hud_ammo().1,
+            weapon_label: self
+                .player
+                .equipped_weapon()
+                .map_or_else(|| "UNARMED".into(), |w| w.def.name.clone()),
+            reserve_ammo: self
+                .player
+                .equipped_weapon()
+                .filter(|w| w.def.reserve > 0 || w.reserve > 0 || w.def.infinite_reserve)
+                .map(|w| w.reserve),
+            reserve_infinite: self
+                .player
+                .equipped_weapon()
+                .is_some_and(|w| w.def.infinite_reserve),
+            reload_progress: self
+                .player
+                .equipped_weapon()
+                .filter(|w| w.reloading)
+                .map(|w| 1.0 - w.reload_timer / w.def.reload_secs.max(1e-6)),
             grounded: self.player.phys.grounded,
             crouched: self.player.crouched,
             mirrored: self.player.pose.mirror,
