@@ -113,8 +113,9 @@ fn srgb_to_lin(c: vec3<f32>) -> vec3<f32> {
 }
 
 // Mip bias of mesh base-colour textures: slightly sharper than the footprint asks, since TSR
-// accumulates jittered samples over frames.
-const MESH_TEX_LOD_BIAS: f32 = -0.5;
+// accumulates jittered samples over frames. Chosen by eye on a receding tiled floor: -0.5 left a
+// faint moire far away, 0 looked no cleaner than -0.25 but slightly softer mid-distance.
+const MESH_TEX_LOD_BIAS: f32 = -0.25;
 
 // Primary ray direction `d` (camera chart) in the hit cell's chart, using the portal rotation and
 // mirror the G-buffer recorded (the same transform the lighting's incident direction uses).
