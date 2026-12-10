@@ -486,8 +486,10 @@ pub struct ViewModelMount {
     pub pitch: f32,
     /// Radians added to the camera roll (positive raises the model's right side).
     pub roll: f32,
-    /// Which player's camera holds it. Only player 0 exists today (reserved for local
-    /// multiplayer); a mount for another player is not drawn.
+    /// Which local player holds it (0 = `GameSession::player`, `i` = guest `i`): the model is
+    /// placed from that player's camera and drawn only in that player's view
+    /// ([`GameSession::build_visual_entities_for_view`]); a mount for a player who is not in
+    /// the session is not drawn.
     pub player: usize,
 }
 
@@ -3811,18 +3813,20 @@ impl GameSession {
         }
 
         // View models are held in front of the camera of this very frame (no lag, and the right
-        // cell and mirror state right after a portal crossing).
-        let view_camera = self.player.camera(&self.world);
+        // cell and mirror state right after a portal crossing). Each one is drawn only in the
+        // view of the player holding it, placed from that player's camera.
+        let view_camera = (view < self.player_count()).then(|| self.view_camera(view));
         for a in &self.actors {
             if !a.alive || !a.view_visibility.visible_in(view) {
                 continue;
             }
             if let Some(mount) = &a.view_model {
-                if mount.player == 0
+                if mount.player == view
+                    && let Some(view_camera) = &view_camera
                     && let Some(mesh_id) = &a.mesh_asset
                     && self.assets.mesh(mesh_id).is_some()
                 {
-                    let (pose, z, tilt) = mount.place(&view_camera);
+                    let (pose, z, tilt) = mount.place(view_camera);
                     clips.push(clip_of(mesh_id, a.anim_clip.as_deref()));
                     placements.push(MeshPlacement {
                         mesh_id,

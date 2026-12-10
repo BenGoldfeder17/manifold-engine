@@ -2,7 +2,7 @@
 //! go for the nearest standing player; damage reaches every player; the game is over only when
 //! every player is down; checkpoints carry guests; each view gets its own entities and HUD.
 
-use manifold_assets::AssetRegistry;
+use manifold_assets::{AssetRegistry, INST_FLAG_VIEWMODEL};
 use manifold_core::blueprint::LevelBlueprint;
 use manifold_core::builder::WorldBuilder;
 use manifold_core::consts::mat;
@@ -12,8 +12,8 @@ use manifold_core::world::{
     NpcRole, NpcSpawnDef, NpcTuning, Pose, World,
 };
 use manifold_gameplay::{
-    GameEvent, GameSession, LevelDescriptor, LevelManager, LevelSource, PlayerInput,
-    ViewVisibility,
+    Actor, GameEvent, GameSession, LevelDescriptor, LevelManager, LevelSource, PlayerInput,
+    ViewModelMount, ViewVisibility,
 };
 use manifold_physics::{DEFAULT_EXPLOSION_DAMAGE, DEFAULT_SPLASH_DAMAGE, Projectile};
 use manifold_ui::UiSettingsSnapshot;
@@ -625,4 +625,53 @@ fn each_view_gets_its_own_bodies_actors_and_hud() {
     assert_eq!(ui1.health, 37.0);
     assert!(ui1.status_line.contains("HP  37"), "{}", ui1.status_line);
     assert_eq!(s.view_camera(1).cell, r.at(1, 2));
+}
+
+/// Cell-chart point a mesh instance's local origin maps to (inverting its cell-to-local rows).
+fn instance_origin(inst: &manifold_assets::GpuMeshInst) -> [f32; 3] {
+    let mut p = [0.0f32; 3];
+    for row in [inst.c2l_row0, inst.c2l_row1, inst.c2l_row2] {
+        let n2 = row[0] * row[0] + row[1] * row[1] + row[2] * row[2];
+        for k in 0..3 {
+            p[k] -= row[3] * row[k] / n2;
+        }
+    }
+    p
+}
+
+#[test]
+fn a_view_model_is_drawn_only_in_its_players_view_and_held_at_that_players_camera() {
+    let (world, r) = open_room(4, 3, LevelMeta::default());
+    let mut s = session(world);
+    s.add_guest(Pose::new(r.at(3, 2), 0.4, 0.6, 2.0)).unwrap();
+    s.player_mut(1).pitch = -0.3;
+    for (id, player) in [("gun_p0", 0), ("gun_p1", 1)] {
+        let mut gun = Actor::from_spawn_def(&crate_actor(id, Pose::new(r.at(0, 0), 0.5, 0.5, 0.0)));
+        gun.view_model = Some(ViewModelMount { player, ..ViewModelMount::default() });
+        s.spawn_actor(gun);
+    }
+    s.step_players(&[idle(), idle()], DT);
+
+    let view_models = |s: &GameSession, view: usize| -> Vec<manifold_assets::GpuMeshInst> {
+        let frame = s.build_visual_entities_for_view(view).0;
+        frame.instances.iter().copied().filter(|i| i.meta[2] & INST_FLAG_VIEWMODEL != 0).collect()
+    };
+    for view in 0..2 {
+        let vm = view_models(&s, view);
+        assert_eq!(vm.len(), 1, "view {view}: only its own player's view model");
+        let cam = s.view_camera(view);
+        assert_eq!(vm[0].cell, cam.cell, "view {view}: held in its player's camera cell");
+        let (want, _, _) = ViewModelMount::default().place(&cam);
+        let got = instance_origin(&vm[0]);
+        assert!(
+            (got[0] - want.x).abs() < 1e-4 && (got[1] - want.y).abs() < 1e-4,
+            "view {view}: model at {got:?}, its player's camera puts it at {want:?}"
+        );
+    }
+    assert_ne!(s.view_camera(0).cell, s.view_camera(1).cell, "the two cameras are in different cells");
+
+    // Player 1 leaves: its view model is not drawn anywhere.
+    s.remove_guest(1);
+    assert_eq!(view_models(&s, 0).len(), 1, "player 0 keeps its own");
+    assert_eq!(view_models(&s, 1).len(), 0, "no player 1, no player 1 view model");
 }
