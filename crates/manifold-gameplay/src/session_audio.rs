@@ -38,7 +38,8 @@ pub enum AudioCommand {
 /// A looping sound placed in the world (a radio, a machine), heard through portals.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AudioEmitterDef {
-    /// Stable id (re-adding the same id replaces the emitter and keeps its loop position).
+    /// Stable id. Re-adding the same id replaces the emitter: with the same sound it keeps its
+    /// loop position; with another sound the old one fades out and the new one starts.
     pub id: String,
     pub cell: CellId,
     /// Position in the cell's chart (`z` is unused for now: hearing is planar, as for sounds).

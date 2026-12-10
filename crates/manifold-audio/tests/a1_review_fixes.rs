@@ -302,3 +302,108 @@ fn stop_music_and_a_level_load_drop_waiting_stingers() {
         assert!((at - before).abs() < 1e-6, "{how}: the old stinger still played on the bar ({before} -> {at})");
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Findings 4 and 5: emitters out of earshot give up their slots; a louder new emitter takes the
+// quietest one's slot; re-adding an id with another sound replaces the sound.
+
+use manifold_audio::{EmitterFrame, MAX_EMITTERS};
+
+fn em(id: &str, sound: &str, gain: f32) -> EmitterFrame {
+    EmitterFrame { id: id.into(), sound: sound.into(), gain, pan: 0.0 }
+}
+
+/// One game frame: update the emitters, then render 1/60 s.
+fn frame(ac: &mut AudioCenter, frames: &[EmitterFrame]) -> Vec<f32> {
+    ac.update_emitters(frames);
+    render(ac, SR as usize / 60)
+}
+
+fn heard(ac: &AudioCenter) -> Vec<String> {
+    ac.emitter_status().into_iter().map(|(id, _, _)| id).collect()
+}
+
+#[test]
+fn emitters_out_of_earshot_free_their_slots() {
+    let mut ac = center();
+    // 20 emitters along a corridor; the player first hears the first 16.
+    let walk = |near: &dyn Fn(usize) -> bool| -> Vec<EmitterFrame> {
+        (0..20).map(|i| em(&format!("e{i}"), "loop_a", if near(i) { 0.5 } else { 0.0 })).collect()
+    };
+    for _ in 0..10 {
+        frame(&mut ac, &walk(&|i| i < MAX_EMITTERS));
+    }
+    assert_eq!(heard(&ac).len(), MAX_EMITTERS);
+    // Then walks past them and stands next to the 19th.
+    for _ in 0..60 {
+        frame(&mut ac, &walk(&|i| i == 19));
+    }
+    let h = heard(&ac);
+    assert!(h.contains(&"e19".to_string()), "the emitter next to the player is not heard: {h:?}");
+}
+
+#[test]
+fn a_louder_new_emitter_takes_the_quietest_slot() {
+    let mut ac = center();
+    let all = |with_new: bool| -> Vec<EmitterFrame> {
+        let mut v: Vec<EmitterFrame> =
+            (0..MAX_EMITTERS).map(|i| em(&format!("e{i}"), "loop_a", 0.05 + 0.01 * i as f32)).collect();
+        if with_new {
+            v.push(em("quiet_new", "loop_a", 0.01));
+            v.push(em("loud_new", "loop_a", 0.9));
+        }
+        v
+    };
+    for _ in 0..10 {
+        frame(&mut ac, &all(false));
+    }
+    for _ in 0..60 {
+        frame(&mut ac, &all(true));
+    }
+    let h = heard(&ac);
+    assert_eq!(h.len(), MAX_EMITTERS);
+    assert!(h.contains(&"loud_new".to_string()), "{h:?}");
+    assert!(!h.contains(&"e0".to_string()), "the quietest emitter yields its slot: {h:?}");
+    assert!(!h.contains(&"quiet_new".to_string()), "a quieter newcomer does not: {h:?}");
+}
+
+#[test]
+fn an_emitter_back_in_earshot_continues_its_loop() {
+    let mut ac = center();
+    let r = |g: f32| vec![em("r", "ramp_up", g)];
+    // 1 s audible, 1 s out of earshot (its slot is freed), then back.
+    for _ in 0..60 {
+        frame(&mut ac, &r(1.0));
+    }
+    for _ in 0..60 {
+        frame(&mut ac, &r(0.0));
+    }
+    assert!(heard(&ac).is_empty(), "silent and out of earshot: slot freed");
+    let mut out = Vec::new();
+    for _ in 0..30 {
+        out = frame(&mut ac, &r(1.0));
+    }
+    // 150 game frames of 133 output frames: the loop is at 19950 frames (of 32000), as if it
+    // had played all along, not at 30 * 133 = 3990.
+    let pos = 150.0 * (SR as f32 / 60.0).floor();
+    let want = 0.5 * (pos - 1.0) / 32_000.0 * 0.5f32.sqrt();
+    let got = out[out.len() - 1].atanh();
+    assert!((got - want).abs() < 2e-3, "level {got}, loop position level {want}");
+}
+
+#[test]
+fn re_adding_an_emitter_id_with_another_sound_replaces_the_sound() {
+    let mut ac = center();
+    for _ in 0..10 {
+        frame(&mut ac, &[em("radio", "loop_a", 1.0)]);
+    }
+    let mut out = Vec::new();
+    for _ in 0..30 {
+        out = frame(&mut ac, &[em("radio", "loop_b", 1.0)]);
+    }
+    let status = ac.emitter_status();
+    assert_eq!(status.len(), 1, "the old sound has faded out and gone: {status:?}");
+    assert_eq!(status[0].1, "loop_b");
+    let want = (-0.2 * 0.5f32.sqrt()).tanh();
+    assert!((out[out.len() - 1] - want).abs() < 1e-3, "heard {} want {want}", out[out.len() - 1]);
+}

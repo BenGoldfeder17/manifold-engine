@@ -340,6 +340,8 @@ pub struct AudioCenter {
     palette: Option<Palette>,
     /// Looping sources placed in the world (capacity reserved for `MAX_EMITTERS`).
     emitters: Vec<emitters::Emitter>,
+    /// Loop positions of emitters out of earshot that gave up their slot (game thread only).
+    parked_emitters: Vec<emitters::ParkedEmitter>,
     /// Unknown names asked for at run time (deduplicated, at most 64).
     warnings: Vec<String>,
 }
@@ -379,6 +381,7 @@ impl AudioCenter {
             clock: 0,
             palette: None,
             emitters: Vec::with_capacity(MAX_EMITTERS),
+            parked_emitters: Vec::new(),
             warnings: Vec::new(),
         };
         center.apply_catalog(&catalog);
