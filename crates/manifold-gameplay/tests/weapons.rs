@@ -316,8 +316,11 @@ fn the_default_weapon_reproduces_the_old_plasma_bolt_frame_by_frame() {
     );
 }
 
-/// Same words and integers, floats within 1e-3 (relative above 1).
+/// Same words and integers, floats within 1e-3 (relative above 1). A heading of `-pi` equals one
+/// of `+pi`: `atan2` of a velocity pointing exactly west returns either, depending on the sign
+/// of a zero that the platform's maths library produced.
 fn lines_match_approx(a: &str, b: &str) -> bool {
+    let half_turn = |v: f64| (v.abs() - std::f64::consts::PI).abs() <= 1e-3;
     let split = |s: &str| -> Vec<String> {
         s.split(|c: char| c.is_whitespace() || "[](){},=:".contains(c))
             .filter(|t| !t.is_empty())
@@ -331,10 +334,26 @@ fn lines_match_approx(a: &str, b: &str) -> bool {
                 return x == y;
             }
             match (x.parse::<f64>(), y.parse::<f64>()) {
-                (Ok(fx), Ok(fy)) => (fx - fy).abs() <= 1e-3 * fx.abs().max(1.0),
+                (Ok(fx), Ok(fy)) => {
+                    (fx - fy).abs() <= 1e-3 * fx.abs().max(1.0) || (half_turn(fx) && half_turn(fy))
+                }
                 _ => x == y,
             }
         })
+}
+
+#[test]
+fn the_approximate_trace_comparison_accepts_only_what_it_should() {
+    let line = " proj id=5 owner=player at=(4,0.857,0.5,-3.1415925,false) z=0.746 life=2.48 tag=plasma_bolt";
+    // The same heading written as +pi, and noise below the tolerance.
+    assert!(lines_match_approx(line, &line.replace("-3.1415925", "3.1415925")));
+    assert!(lines_match_approx(line, &line.replace("0.746", "0.7461")));
+    // A different heading, a different integer, a different word and a real float change are not.
+    assert!(!lines_match_approx(line, &line.replace("-3.1415925", "3.0")));
+    assert!(!lines_match_approx(line, &line.replace("id=5", "id=6")));
+    assert!(!lines_match_approx(line, &line.replace("false", "true")));
+    assert!(!lines_match_approx(line, &line.replace("0.746", "0.76")));
+    assert!(!lines_match_approx(line, &line.replace(" life=2.48", "")));
 }
 
 // ---------------------------------------------------------------------------------------------
