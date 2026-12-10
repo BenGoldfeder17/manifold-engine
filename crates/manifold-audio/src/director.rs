@@ -984,6 +984,31 @@ fn resolve_score(
             ));
             continue;
         }
+        // Targets that can never match: empty names and unknown roles.
+        for (key, v) in [
+            ("near_npc", &b.near_npc),
+            ("near_npc_role", &b.near_npc_role),
+            ("near_npc_faction", &b.near_npc_faction),
+            ("near_actor", &b.near_actor),
+            ("near_actor_tag", &b.near_actor_tag),
+            ("id", &b.id),
+        ] {
+            if v.as_deref().is_some_and(|s| s.trim().is_empty()) {
+                errs.push(format!("{ctx}: `{key}` is empty"));
+            }
+        }
+        if let Some(role) = &b.near_npc_role
+            && !role.trim().is_empty()
+        {
+            let roles = npc_role_names();
+            if !roles.contains(&role.as_str()) {
+                errs.push(format!(
+                    "{ctx}: unknown NPC role '{role}'{}; roles: {}",
+                    did_you_mean(role, roles.iter().copied()),
+                    name_list(roles.iter().copied())
+                ));
+            }
+        }
         let cond = conds.remove(0);
         let is_near = !matches!(cond, BindingCondition::Zone(_) | BindingCondition::Event { .. });
         let is_event = matches!(cond, BindingCondition::Event { .. });
@@ -1051,6 +1076,17 @@ fn resolve_score(
     } else {
         Err(errs)
     }
+}
+
+/// Names `near_npc_role` accepts (`NpcRole::as_str` of every role).
+pub(crate) fn npc_role_names() -> Vec<&'static str> {
+    use manifold_core::world::NpcRole::{self, *};
+    const ALL: [NpcRole; 8] = [Villager, QuestGiver, Merchant, Guard, Companion, Scholar, Hostile, Patrol];
+    // Exhaustive on purpose: a new role fails to compile here until it is added to `ALL`.
+    let _every_role_listed = |r: NpcRole| match r {
+        Villager | QuestGiver | Merchant | Guard | Companion | Scholar | Hostile | Patrol => (),
+    };
+    ALL.iter().map(|r| r.as_str()).collect()
 }
 
 /// The effects of a binding (copied out so no binding is cloned under the audio lock).

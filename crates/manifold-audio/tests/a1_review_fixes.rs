@@ -458,3 +458,25 @@ fn min_gap_retriggers_play_on_a_center_that_never_renders() {
         assert_eq!(ac.inspect().active_voices, voices, "at {t} s");
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Finding 10: binding targets that can never match are errors at install.
+
+#[test]
+fn binding_targets_that_can_never_match_are_rejected() {
+    let bind = |cond: &str| format!("[stingers.s]\nclip = \"blip_a\"\n[[bindings]]\n{cond}\nradius = 3.0\nstinger = \"s\"\n");
+    let mut ac = center();
+    let e = ac.load_score_toml(&bind("near_npc_role = \"hostle\""), "test").unwrap_err().join("\n");
+    assert!(e.contains("unknown NPC role 'hostle'") && e.contains("did you mean 'hostile'"), "{e}");
+    assert!(e.contains("quest_giver") && e.contains("patrol"), "the valid roles are listed: {e}");
+    for key in ["near_npc", "near_npc_role", "near_npc_faction", "near_actor", "near_actor_tag"] {
+        let e = ac.load_score_toml(&bind(&format!("{key} = \"\"")), "test").unwrap_err().join("\n");
+        assert!(e.contains(&format!("`{key}` is empty")), "{key}: {e}");
+    }
+    let e = ac
+        .load_score_toml("[stingers.s]\nclip = \"blip_a\"\n[[bindings]]\nevent = \"quest_started\"\nid = \"\"\nstinger = \"s\"\n", "test")
+        .unwrap_err()
+        .join("\n");
+    assert!(e.contains("`id` is empty"), "{e}");
+    ac.load_score_toml(&bind("near_npc_role = \"quest_giver\""), "test").unwrap();
+}
