@@ -597,6 +597,12 @@ pub(crate) struct Director {
     pub(crate) master_lp: Lowpass2,
     pub(crate) music_lp_on: bool,
     pub(crate) master_lp_on: bool,
+    /// Music-state requests so far (game requests and event bindings), to tell whether work
+    /// carried over a level change asked for a state.
+    pub(crate) state_requests: u64,
+    /// Requests only record the base state while a level change applies carried work whose
+    /// state the level's own start state replaces (no switch to a state that never sounds).
+    pub(crate) hold_retarget: bool,
 }
 
 impl Director {
@@ -624,6 +630,8 @@ impl Director {
             master_lp: Lowpass2::default(),
             music_lp_on: false,
             master_lp_on: false,
+            state_requests: 0,
+            hold_retarget: false,
         };
         let (params, names) = builtin_params(sample_rate);
         d.params = params;
@@ -1192,6 +1200,7 @@ impl AudioCenter {
     pub fn request_music_state(&mut self, name: &str) -> Result<(), String> {
         let s = self.state_by_name(name)?;
         self.director.base = Some(s);
+        self.director.state_requests += 1;
         self.release_auto_if_not_applicable();
         self.retarget(None, false);
         Ok(())
@@ -1202,6 +1211,7 @@ impl AudioCenter {
     pub fn set_music_state_now(&mut self, name: &str, fade_secs: f32) -> Result<(), String> {
         let s = self.state_by_name(name)?;
         self.director.base = Some(s);
+        self.director.state_requests += 1;
         self.release_auto_if_not_applicable();
         let fade = if fade_secs.is_finite() { fade_secs.clamp(0.0, MAX_FADE_SECS) } else { 0.0 };
         self.retarget(Some(fade), true);
@@ -1328,10 +1338,40 @@ impl AudioCenter {
     /// becomes the base state, zone / proximity bindings start over and quantized stingers of
     /// the old level that have not started are dropped.
     pub fn on_level_loaded(&mut self, level_id: &str) {
+        self.on_level_loaded_with(level_id, false, |_| {});
+    }
+
+    /// The level `level_id` was loaded (or a checkpoint in it restored), and `carried` applies
+    /// the audio work queued in the old session's last frame (state requests, parameters,
+    /// stingers, game events). The carried work runs first, then the level starts:
+    ///
+    /// - a `[levels.<id>]` state always becomes the base state (a carried state request is
+    ///   recorded but never switched to);
+    /// - for a level without one, a state the carried work asked for stays when
+    ///   `keep_carried_state` is true (a level change in the frame of the request), otherwise
+    ///   (and when nothing asked) the score's `initial_state` becomes the base state.
+    ///
+    /// Zone / proximity bindings start over, and quantized stingers of the old level that have
+    /// not started are dropped (stingers the carried work fires are kept).
+    pub fn on_level_loaded_with(
+        &mut self,
+        level_id: &str,
+        keep_carried_state: bool,
+        carried: impl FnOnce(&mut AudioCenter),
+    ) {
+        self.director.stingers_due = [None; MAX_PENDING_STINGERS];
+        let configured = self.director.score.levels.get(level_id).copied();
+        let requests_before = self.director.state_requests;
+        self.director.hold_retarget = configured.is_some() || !keep_carried_state;
+        carried(self);
+        self.director.hold_retarget = false;
         let d = &mut self.director;
-        d.stingers_due = [None; MAX_PENDING_STINGERS];
-        let s = d.score.levels.get(level_id).copied().or(d.score.initial);
-        d.base = s;
+        let requested = d.state_requests != requests_before;
+        d.base = match configured {
+            Some(s) => Some(s),
+            None if keep_carried_state && requested => d.base,
+            None => d.score.initial,
+        };
         for a in &mut d.binding_active {
             *a = false;
         }
@@ -1406,6 +1446,7 @@ impl AudioCenter {
             }
             if let Some(s) = state {
                 self.director.base = Some(s);
+                self.director.state_requests += 1;
                 self.release_auto_if_not_applicable();
                 self.retarget(None, false);
             }
@@ -1601,6 +1642,9 @@ impl AudioCenter {
     /// Move the music toward the desired state. `fade_override` and `immediate` come from
     /// `set_music_state_now`; otherwise the transition rule decides.
     fn retarget(&mut self, fade_override: Option<f32>, immediate: bool) {
+        if self.director.hold_retarget {
+            return;
+        }
         self.reserve_realtime_capacity();
         let Some(desired) = self.director.desired() else { return };
         let d = &self.director;

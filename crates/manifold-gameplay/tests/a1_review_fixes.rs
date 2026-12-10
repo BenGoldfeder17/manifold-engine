@@ -5,7 +5,9 @@ use manifold_assets::{AssetRegistry, starter_euclidean_blueprint};
 use manifold_audio::AudioEngine;
 use manifold_core::view::PostProfile;
 use manifold_core::world::EventRuleDef;
-use manifold_gameplay::{GameSession, ManifoldGame, PlayerInput, StandardGame};
+use manifold_gameplay::{
+    AudioEmitterDef, GameEvent, GameSession, LevelManager, ManagedGame, ManifoldGame, PlayerInput, StandardGame,
+};
 
 fn session_with_rules(rules: Vec<EventRuleDef>) -> GameSession {
     let mut bp = starter_euclidean_blueprint();
@@ -95,4 +97,88 @@ fn a_dialogue_choice_clicked_in_the_ui_reaches_event_bindings() {
     let p = audio.with_center(|ac| ac.parameters()).unwrap();
     assert_eq!(p["chose"], 1.0, "npc_dialogue_choice binding: {p:?}");
     assert_eq!(p["quest"], 1.0, "quest_started raised by the choice: {p:?}");
+}
+
+// Finding 8: a checkpoint restore or respawn in the same level re-enters the level's music
+// state and puts the session's audio (emitters, combat timer) back to the checkpoint's.
+const RESPAWN_SCORE: &str = r#"
+[states.explore]
+track = "@level"
+[states.defeat]
+track = "track_victory_horizon_theme"
+"#;
+
+fn state(audio: &AudioEngine) -> Option<String> {
+    audio.with_center(|ac| ac.music_state().map(str::to_string)).unwrap()
+}
+
+#[test]
+fn a_respawn_in_the_same_level_re_enters_the_level_state() {
+    let audio = AudioEngine::silent();
+    audio.with_center(|ac| ac.load_score_toml(RESPAWN_SCORE, "test").unwrap()).unwrap();
+    let mut game = ManagedGame::new(LevelManager::builtin_starter());
+    game.sync_audio(&audio);
+    assert_eq!(state(&audio).as_deref(), Some("explore"));
+    let level = game.manager.current_level().id.clone();
+    // Caught: the game plays its defeat music, then the automatic respawn happens 2.5 s later.
+    game.manager.session_mut().request_music_state("defeat");
+    game.manager.process_events(&[GameEvent::PlayerCaught { by_actor_id: "hunter".into() }], 0.016);
+    game.sync_audio(&audio);
+    assert_eq!(state(&audio).as_deref(), Some("defeat"));
+    game.manager.process_events(&[], 3.0);
+    assert_eq!(game.manager.current_level().id, level, "respawned in the same level");
+    game.sync_audio(&audio);
+    assert_eq!(state(&audio).as_deref(), Some("explore"), "the respawn re-enters the level's state");
+}
+
+#[test]
+fn a_checkpoint_restore_puts_back_the_session_audio() {
+    let mut game = ManagedGame::new(LevelManager::builtin_starter());
+    let input = PlayerInput::default();
+    let s = game.manager.session_mut();
+    s.player.health = 40.0;
+    s.step(&input, 0.016);
+    game.manager.save_checkpoint();
+    let s = game.manager.session_mut();
+    s.add_audio_emitter(AudioEmitterDef {
+        id: "radio".into(),
+        cell: s.player.pose.cell,
+        pos: [0.5, 0.5, 0.0],
+        sound: "track_marble_classical_arp".into(),
+        gain: 1.0,
+        radius: 4.0,
+    });
+    s.player.health = 100.0;
+    s.step(&input, 0.016);
+    assert!(game.manager.restore_checkpoint().unwrap());
+    let s = game.manager.session_mut();
+    assert!(s.audio_emitters().is_empty(), "an emitter added after the checkpoint is gone");
+    s.step(&input, 0.016);
+    assert_eq!(s.player.health, 40.0);
+    assert_eq!(s.audio_param("combat"), Some(0.0), "restoring to a lower health is not combat");
+}
+
+// Finding 9: the new level's configured start state wins over a request carried over from the
+// old level's last frame.
+#[test]
+fn a_configured_level_state_wins_over_a_request_from_the_old_level() {
+    let mut game = ManagedGame::new(LevelManager::builtin_starter());
+    let next = {
+        let m = &game.manager;
+        m.current_level().next_level.clone().unwrap_or_else(|| m.levels()[1].id.clone())
+    };
+    let score = format!(
+        "[states.explore]\ntrack = \"@level\"\n[states.victory]\ntrack = \"track_victory_horizon_theme\"\n[levels.{next}]\nstate = \"explore\"\n"
+    );
+    let audio = AudioEngine::silent();
+    audio.with_center(|ac| ac.load_score_toml(&score, "test").unwrap()).unwrap();
+    game.sync_audio(&audio);
+    // An exit rule asks for the victory music in the frame the player leaves.
+    game.manager.session_mut().request_music_state("victory");
+    game.manager.process_events(&[GameEvent::ExitReached { cell: 0, edge: 0 }], 0.016);
+    assert_eq!(game.manager.current_level().id, next);
+    game.sync_audio(&audio);
+    assert_eq!(state(&audio).as_deref(), Some("explore"), "[levels.{next}] state wins");
+    let log = audio.with_center(|ac| ac.music_transition_log()).unwrap();
+    assert!(!log.iter().any(|(_, s)| s == "victory"), "the overridden request never played: {log:?}");
 }

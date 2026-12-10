@@ -439,6 +439,8 @@ pub struct SessionState {
     elapsed_secs: f32,
     director_timer: f32,
     hud_objective: String,
+    /// Runtime audio emitters and the combat timer (see `SessionAudio::checkpoint`).
+    audio: SessionAudio,
 }
 
 impl SessionState {
@@ -1726,6 +1728,7 @@ impl GameSession {
             elapsed_secs: self.elapsed_secs,
             director_timer: self.director_timer,
             hud_objective: self.hud.objective_text.clone(),
+            audio: self.audio.checkpoint(),
         }
     }
 
@@ -1751,6 +1754,7 @@ impl GameSession {
         self.elapsed_secs = s.elapsed_secs;
         self.director_timer = s.director_timer;
         self.hud.objective_text = s.hud_objective;
+        self.restore_audio(&s.audio);
         self.particles.clear();
         self.transient_lights.clear();
         self.active_dialogue = None;

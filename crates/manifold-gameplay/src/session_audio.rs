@@ -75,6 +75,18 @@ pub struct SessionAudio {
     emitters: Vec<AudioEmitterDef>,
 }
 
+impl SessionAudio {
+    /// The part of the session's audio a checkpoint keeps: runtime emitters and the combat
+    /// timer (no queued work, events or parameter mirror).
+    pub(crate) fn checkpoint(&self) -> SessionAudio {
+        SessionAudio {
+            emitters: self.emitters.clone(),
+            combat_secs: self.combat_secs,
+            ..SessionAudio::default()
+        }
+    }
+}
+
 /// Name (from `manifold_audio::GAME_EVENT_SOUND_NAMES`) and subject id of a game event.
 ///
 /// Events added later fall into the wildcard arm and make no sound until a name is added here
@@ -209,10 +221,27 @@ impl GameSession {
         }
         a.last_health = Some(hp);
         self.note_audio_events(events);
+        self.mirror_builtin_audio_params();
+    }
+
+    fn mirror_builtin_audio_params(&mut self) {
         let [health, speed, in_water, combat, level_time] = self.builtin_audio_params();
         for (k, v) in [("health", health), ("speed", speed), ("in_water", in_water), ("combat", combat), ("level_time", level_time)] {
             self.audio.params.insert(k.to_string(), v);
         }
+    }
+
+    /// Put back the audio part of a checkpoint (see [`SessionAudio::checkpoint`]) after the
+    /// player was restored: emitters and the combat timer as they were, the restored health as
+    /// the reference for "lost health" (so a restore to lower health is not combat), and no
+    /// game events of the abandoned timeline. Queued requests and the parameter values the
+    /// game set stay (the Audio Center keeps them too).
+    pub(crate) fn restore_audio(&mut self, saved: &SessionAudio) {
+        self.audio.emitters = saved.emitters.clone();
+        self.audio.combat_secs = saved.combat_secs;
+        self.audio.last_health = Some(self.player.health);
+        self.audio.events.clear();
+        self.mirror_builtin_audio_params();
     }
 
     /// Record game events for the audio (palette sounds, score event bindings, the `combat`
