@@ -160,8 +160,11 @@ pub(crate) struct Stem {
     pub(crate) static_gain: f32,
     pub(crate) param: u16,
     pub(crate) curve: Curve,
-    /// Current gain (equal to `static_gain` when no parameter drives it).
+    /// Current gain; it moves toward [`Stem::target_gain`] (at once only when they are equal).
     pub(crate) gain: f32,
+    /// Speed (gain per second) of a state-change ramp in progress; `0` = none: a
+    /// parameter-driven layer then follows its curve at the 20 ms declick slew.
+    pub(crate) rate: f32,
 }
 
 impl Stem {
@@ -171,6 +174,7 @@ impl Stem {
         param: NO_PARAM,
         curve: Curve::IDENTITY,
         gain: 0.0,
+        rate: 0.0,
     };
 
     #[inline]
@@ -197,7 +201,10 @@ pub(crate) struct StemTrack {
     pub(crate) n: u8,
     /// Play position in seconds, kept in `0..lead_clip_duration`.
     pub(crate) cursor_secs: f64,
+    /// Current state gain; it ramps toward `base_target` at `base_rate` (gain per second).
     pub(crate) base_gain: f32,
+    pub(crate) base_target: f32,
+    pub(crate) base_rate: f32,
     pub(crate) fade: f32,
     pub(crate) fade_rate: f32,
 }
@@ -215,17 +222,21 @@ impl StemTrack {
         self.stems[0].clip_id
     }
 
-    /// Take the mix (gains, parameters, curves) of `other`, keeping the current layer gains
-    /// so parameter-driven layers glide to their new values.
-    fn adopt_mix(&mut self, other: &StemTrack) {
-        self.base_gain = other.base_gain;
+    /// Take the mix (gains, parameters, curves) of `other` (same clips), keeping the current
+    /// gains: the state gain and every layer gain ramp linearly to their new values over
+    /// `ramp_secs` (at least the 20 ms declick slew), so a state change on the same music
+    /// follows the transition's fade instead of stepping. Equal values do not move.
+    fn adopt_mix(&mut self, other: &StemTrack, ramp_secs: f32) {
+        let ramp = ramp_secs.max(STEM_SLEW_SECS);
+        let rate = |from: f32, to: f32| if from != to { (to - from).abs() / ramp } else { 0.0 };
+        self.base_target = other.base_target;
+        self.base_rate = rate(self.base_gain, self.base_target);
         for i in 0..self.n as usize {
             let keep = self.stems[i].gain;
             self.stems[i] = other.stems[i];
             self.stems[i].gain = keep;
-            if self.stems[i].param == NO_PARAM {
-                self.stems[i].gain = self.stems[i].static_gain;
-            }
+            // `other`'s gain is its target when it was built (current parameter values).
+            self.stems[i].rate = rate(keep, other.stems[i].gain);
         }
     }
 }
@@ -258,7 +269,7 @@ impl StemDeck {
         let key = track.key();
         if self.current == Some(key) {
             if let Some(t) = self.tracks.iter_mut().find(|t| t.key() == key) {
-                t.adopt_mix(&track);
+                t.adopt_mix(&track, crossfade_secs);
             }
             return;
         }
@@ -276,7 +287,7 @@ impl StemDeck {
         }
         if let Some(t) = self.tracks.iter_mut().find(|t| t.key() == key) {
             t.fade_rate = rate;
-            t.adopt_mix(&track);
+            t.adopt_mix(&track, crossfade_secs);
         } else {
             track.fade = 0.0;
             track.fade_rate = rate;
@@ -330,13 +341,29 @@ impl StemDeck {
             }
             // Equal-power crossfade curve
             let g = (t.fade * FRAC_PI_2).sin();
+            if t.base_gain != t.base_target {
+                let d = t.base_target - t.base_gain;
+                let step = t.base_rate * dt32;
+                if d.abs() <= step || !(step > 0.0) {
+                    t.base_gain = t.base_target;
+                } else {
+                    t.base_gain += step * d.signum();
+                }
+            }
             if let Some(lead) = clips.get(&t.lead_clip()) {
                 let mut acc = [0.0f32; 2];
                 for s in &mut t.stems[..t.n as usize] {
-                    if s.param != NO_PARAM {
-                        let target = s.target_gain(params);
+                    let target = s.target_gain(params);
+                    if s.gain != target {
+                        // A state-change ramp, else the declick slew of a parameter-driven layer.
+                        let step = if s.rate > 0.0 { s.rate * dt32 } else { slew };
                         let d = target - s.gain;
-                        s.gain = if d.abs() <= slew { target } else { s.gain + slew * d.signum() };
+                        if d.abs() <= step {
+                            s.gain = target;
+                            s.rate = 0.0;
+                        } else {
+                            s.gain += step * d.signum();
+                        }
                     }
                     if let Some(clip) = clips.get(&s.clip_id) {
                         let x = clip.sample_stereo_at(t.cursor_secs, true);
@@ -1472,6 +1499,7 @@ impl AudioCenter {
                 param: l.param,
                 curve: l.curve,
                 gain: 0.0,
+                rate: 0.0,
             };
             s.gain = s.target_gain(&self.director.params);
             stems[n] = s;
@@ -1495,6 +1523,8 @@ impl AudioCenter {
             n: n as u8,
             cursor_secs: cursor,
             base_gain: st.gain,
+            base_target: st.gain,
+            base_rate: 0.0,
             fade: 0.0,
             fade_rate: 0.0,
         })

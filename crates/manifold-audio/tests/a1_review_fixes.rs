@@ -134,3 +134,74 @@ bridge = "bridge"
     let got = out[20_000 - 5_000];
     assert!((got - want).abs() < 1e-4, "b enters at {got}, want {want}");
 }
+
+// ---------------------------------------------------------------------------------------------
+// Finding 2: switching between states that share their clips ramps the gains over the fade.
+
+fn max_step(x: &[f32]) -> f32 {
+    x.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max)
+}
+
+#[test]
+fn states_on_the_same_clips_ramp_layer_gains_over_the_transition_fade() {
+    let mut ac = center();
+    ac.load_score_toml(
+        r#"
+[states.loud]
+layers = [{ clip = "dc", gain = 1.0 }]
+[states.quiet]
+layers = [{ clip = "dc", gain = 0.2 }]
+[score]
+initial_state = "loud"
+default_fade = 3.0
+default_sync = "immediate"
+"#,
+        "test",
+    )
+    .unwrap();
+    let before = render(&mut ac, 100);
+    assert!((before[99] - 0.25f32.tanh()).abs() < 1e-6);
+    ac.request_music_state("quiet").unwrap();
+    assert_eq!(ac.music_state(), Some("quiet"));
+    let out = render(&mut ac, 4 * SR as usize);
+    // No jump: a 3 s linear ramp from 0.25 to 0.05 moves 0.2 / 24000 per sample.
+    let step = max_step(&[&before[99..], &out[..]].concat());
+    assert!(step < 1.0e-4, "gain jumped by {step} in one sample");
+    let mid = out[(1.5 * SR as f32) as usize];
+    assert!((mid - 0.15f32.tanh()).abs() < 2e-3, "half way through the fade: {mid}");
+    assert!((out[out.len() - 1] - 0.05f32.tanh()).abs() < 1e-6, "ends at the new gain");
+}
+
+#[test]
+fn set_music_state_now_between_states_on_one_track_ramps_the_state_gain() {
+    let mut ac = center();
+    ac.load_score_toml(
+        r#"
+[states.soft]
+track = "dc"
+gain = 0.4
+[states.full]
+track = "dc"
+gain = 1.0
+[score]
+initial_state = "soft"
+"#,
+        "test",
+    )
+    .unwrap();
+    let before = render(&mut ac, 100);
+    assert!((before[99] - 0.1f32.tanh()).abs() < 1e-6);
+    ac.set_music_state_now("full", 2.0).unwrap();
+    let out = render(&mut ac, 3 * SR as usize);
+    let step = max_step(&[&before[99..], &out[..]].concat());
+    assert!(step < 1.0e-4, "gain jumped by {step} in one sample");
+    let mid = out[SR as usize];
+    assert!((mid - 0.175f32.tanh()).abs() < 2e-3, "half way through the 2 s fade: {mid}");
+    assert!((out[out.len() - 1] - 0.25f32.tanh()).abs() < 1e-6);
+    // A zero fade still glides over the 20 ms declick slew instead of stepping.
+    ac.set_music_state_now("soft", 0.0).unwrap();
+    let out2 = render(&mut ac, 400);
+    let step = max_step(&[&out[out.len() - 1..], &out2[..]].concat());
+    assert!(step < 0.01, "zero-fade gain change stepped by {step}");
+    assert!((out2[399] - 0.1f32.tanh()).abs() < 1e-6);
+}
