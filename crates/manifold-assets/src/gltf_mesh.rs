@@ -15,8 +15,9 @@ use std::f32::consts::{PI, TAU};
 
 pub use crate::gltf_export::export_glb;
 pub use crate::gltf_import::{
-    ImportLimits, load_gltf_bytes, load_gltf_bytes_with_limits, load_gltf_from_bytes,
-    load_gltf_from_path, load_gltf_path,
+    ImportLimits, load_gltf_bytes, load_gltf_bytes_with_limits, load_gltf_bytes_with_options,
+    load_gltf_bytes_with_options_and_limits, load_gltf_from_bytes, load_gltf_from_path,
+    load_gltf_path, load_gltf_path_with_options,
 };
 
 /// Size in bytes of one `256x256` RGBA8 mesh texture layer.
@@ -26,6 +27,78 @@ pub const MESH_TEX_BYTES: usize = (MESH_TEX_SIZE * MESH_TEX_SIZE * 4) as usize;
 pub enum CoordSpace {
     GltfYUp,
     ManifoldZUp,
+}
+
+/// Target height used when a requested one is not a positive finite number (zero, negative, NaN,
+/// infinite). Any positive finite height is used as given, however small.
+pub const FALLBACK_TARGET_HEIGHT: f32 = 0.05;
+
+/// How a mesh's authored units become cells (see [`MeshAsset::norm_scale`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MeshSizing {
+    /// Scale uniformly so the height over the whole animation equals this many cells (for a flat
+    /// model, whose height is below 1/1000 of its largest extent, the largest extent instead).
+    /// The importer's historical behaviour.
+    TargetHeight(f32),
+    /// Authored units are metres (the glTF unit): one cell is
+    /// [`manifold_core::consts::CELL_METERS`] metres, so a 2 cm part is 0.01 cells.
+    RealScale,
+    /// Authored units times this factor are cells (a factor that is not a positive finite number
+    /// is taken as 1).
+    Scale(f32),
+}
+
+/// Where a mesh's local origin (its pivot when placed) ends up.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MeshOrigin {
+    /// Centred on X/Y with the lowest point over the whole animation at `z = 0`. The importer's
+    /// historical behaviour.
+    #[default]
+    Grounded,
+    /// The authored origin stays the pivot: no offset, only the axis change and the scale.
+    Authored,
+}
+
+/// Sizing and origin options for importing or finishing a mesh. The defaults
+/// ([`MeshImportOptions::target_height`]) reproduce the historical import exactly.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MeshImportOptions {
+    pub sizing: MeshSizing,
+    pub origin: MeshOrigin,
+}
+
+impl MeshImportOptions {
+    /// Scaled to `height` cells and grounded (the historical behaviour).
+    pub fn target_height(height: f32) -> Self {
+        Self { sizing: MeshSizing::TargetHeight(height), origin: MeshOrigin::Grounded }
+    }
+
+    /// Metres to cells, grounded.
+    pub fn real_scale() -> Self {
+        Self { sizing: MeshSizing::RealScale, origin: MeshOrigin::Grounded }
+    }
+
+    /// Authored units times `factor` are cells, grounded.
+    pub fn scale(factor: f32) -> Self {
+        Self { sizing: MeshSizing::Scale(factor), origin: MeshOrigin::Grounded }
+    }
+
+    /// The same sizing with the authored origin kept as the pivot.
+    pub fn keep_origin(mut self) -> Self {
+        self.origin = MeshOrigin::Authored;
+        self
+    }
+
+    /// `true` for target-height sizing with a grounded origin (what the loaders without options
+    /// do).
+    pub fn is_default(&self) -> bool {
+        matches!(self.sizing, MeshSizing::TargetHeight(_)) && self.origin == MeshOrigin::Grounded
+    }
+}
+
+/// `height` when it is a positive finite number, else [`FALLBACK_TARGET_HEIGHT`].
+fn valid_target_height(height: f32) -> f32 {
+    if height.is_finite() && height > 0.0 { height } else { FALLBACK_TARGET_HEIGHT }
 }
 
 /// Keyframe interpolation of an [`AnimChannel`] (glTF `sampler.interpolation`).
@@ -193,9 +266,26 @@ pub struct MeshAsset {
     /// legacy loaders that append to a caller-provided list). When `textures` is empty, triangle
     /// layers are taken as absolute GPU layers plus this offset.
     pub tex_base: u32,
+    /// Offset added to an authored point, after the axis change, before [`MeshAsset::norm_scale`].
+    ///
+    /// The full chain from the file's coordinate space (glTF Y-up scene space after the node
+    /// hierarchy, for an imported mesh; the builder's Z-up space for a procedural one) to the
+    /// mesh's local engine space (cells, Z-up, the space placements position and rotate) is
+    /// `local = (A * p + norm_offset) * norm_scale`, where `A` is the axis change
+    /// `(x, y, z) -> (z, x, y)` for [`CoordSpace::GltfYUp`] and the identity for
+    /// [`CoordSpace::ManifoldZUp`]. [`MeshAsset::authored_to_local`] and
+    /// [`MeshAsset::local_to_authored`] apply it. With [`MeshOrigin::Grounded`] the offset centres
+    /// the model on X/Y and puts its lowest point at `z = 0`; with [`MeshOrigin::Authored`] it is
+    /// zero.
     pub norm_offset: [f32; 3],
+    /// Uniform scale from authored units to cells (see [`MeshAsset::norm_offset`] for the chain).
     pub norm_scale: f32,
+    /// Height in cells: the requested height for [`MeshSizing::TargetHeight`], otherwise the
+    /// height the model came out at (its extent along Z over the animation, in cells).
     pub target_height: f32,
+    /// The sizing and origin options the mesh was normalised with (exported files re-import
+    /// identically with them).
+    pub import: MeshImportOptions,
     pub rest_bvh: BuiltBvh,
 }
 
@@ -258,9 +348,39 @@ impl MeshAsset {
     /// when there is no animation. The model is centred on X/Y, its lowest point is put at `z = 0`,
     /// and it is scaled so its height equals `target_height`; when the height is degenerate (below
     /// 1/1000 of the largest extent, e.g. a flat plane) the largest extent is scaled to
-    /// `target_height` instead.
+    /// `target_height` instead. Any positive finite height is honoured, however small; zero,
+    /// negative or non-finite heights use [`FALLBACK_TARGET_HEIGHT`]. Same as
+    /// [`MeshAsset::finish_full_with_options`] with [`MeshImportOptions::target_height`].
     #[allow(clippy::too_many_arguments)]
     pub fn finish_full(
+        id: impl Into<String>,
+        category: impl Into<String>,
+        description: impl Into<String>,
+        coord_space: CoordSpace,
+        nodes: Vec<MeshNode>,
+        parts: Vec<MeshPart>,
+        animations: Vec<AnimationClip>,
+        textures: Vec<Vec<u8>>,
+        target_height: f32,
+    ) -> Self {
+        Self::finish_full_with_options(
+            id,
+            category,
+            description,
+            coord_space,
+            nodes,
+            parts,
+            animations,
+            textures,
+            MeshImportOptions::target_height(target_height),
+        )
+    }
+
+    /// Like [`MeshAsset::finish_full`], with explicit sizing and origin options: bounds are taken
+    /// over the whole animation as described there; [`MeshSizing`] picks the scale and
+    /// [`MeshOrigin`] whether the model is grounded and centred or keeps its authored origin.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_full_with_options(
         id: impl Into<String>,
         category: impl Into<String>,
         description: impl Into<String>,
@@ -269,7 +389,7 @@ impl MeshAsset {
         parts: Vec<MeshPart>,
         mut animations: Vec<AnimationClip>,
         textures: Vec<Vec<u8>>,
-        target_height: f32,
+        options: MeshImportOptions,
     ) -> Self {
         for n in &mut nodes {
             n.children.clear();
@@ -306,7 +426,11 @@ impl MeshAsset {
             tex_base: 0,
             norm_offset: [0.0; 3],
             norm_scale: 1.0,
-            target_height,
+            target_height: match options.sizing {
+                MeshSizing::TargetHeight(h) => h,
+                _ => 0.0,
+            },
+            import: options,
             rest_bvh: BuiltBvh {
                 nodes: Vec::new(),
                 tris: Vec::new(),
@@ -318,18 +442,66 @@ impl MeshAsset {
         if let Some((lo, hi)) = tmp.raw_bounds_over_animation() {
             let ext = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
             let ext_max = ext[0].max(ext[1]).max(ext[2]);
-            let target = target_height.max(0.05);
-            tmp.norm_scale = if !(ext_max > 1.0e-9) || !ext_max.is_finite() {
-                1.0
-            } else if ext[2] < ext_max * 1.0e-3 {
-                target / ext_max
-            } else {
-                target / ext[2]
+            tmp.norm_scale = match options.sizing {
+                MeshSizing::TargetHeight(h) => {
+                    let target = valid_target_height(h);
+                    if !(ext_max > 1.0e-9) || !ext_max.is_finite() {
+                        1.0
+                    } else if ext[2] < ext_max * 1.0e-3 {
+                        target / ext_max
+                    } else {
+                        target / ext[2]
+                    }
+                }
+                MeshSizing::RealScale => 1.0 / manifold_core::consts::CELL_METERS,
+                MeshSizing::Scale(k) => {
+                    if k.is_finite() && k > 0.0 { k } else { 1.0 }
+                }
             };
-            tmp.norm_offset = [-(lo[0] + hi[0]) * 0.5, -(lo[1] + hi[1]) * 0.5, -lo[2]];
+            tmp.norm_offset = match options.origin {
+                MeshOrigin::Grounded => [-(lo[0] + hi[0]) * 0.5, -(lo[1] + hi[1]) * 0.5, -lo[2]],
+                MeshOrigin::Authored => [0.0; 3],
+            };
+            if !matches!(options.sizing, MeshSizing::TargetHeight(_)) && ext[2].is_finite() {
+                tmp.target_height = ext[2] * tmp.norm_scale;
+            }
         }
         tmp.rest_bvh = tmp.compute_rest_bvh();
         tmp
+    }
+
+    /// Map a point from the file's coordinate space (glTF Y-up scene space, after the node
+    /// hierarchy, for an imported mesh; the builder's Z-up space for a procedural one) to the
+    /// mesh's local engine space in cells (Z-up; a placement then rotates, scales and positions
+    /// that space). See [`MeshAsset::norm_offset`] for the chain. Use it to place hands on a
+    /// grip, a magazine in its well or a muzzle flash at the barrel from points read in the
+    /// authoring tool.
+    pub fn authored_to_local(&self, p: [f32; 3]) -> [f32; 3] {
+        let q = self.authored_dir_to_local(p);
+        let (o, s) = (self.norm_offset, self.norm_scale);
+        [(q[0] + o[0]) * s, (q[1] + o[1]) * s, (q[2] + o[2]) * s]
+    }
+
+    /// Inverse of [`MeshAsset::authored_to_local`]: a local engine-space point (cells) in the
+    /// file's coordinate space.
+    pub fn local_to_authored(&self, p: [f32; 3]) -> [f32; 3] {
+        let (o, s) = (self.norm_offset, self.norm_scale);
+        let s = if s != 0.0 && s.is_finite() { s } else { 1.0 };
+        let q = [p[0] / s - o[0], p[1] / s - o[1], p[2] / s - o[2]];
+        match self.coord_space {
+            CoordSpace::GltfYUp => [q[1], q[2], q[0]],
+            CoordSpace::ManifoldZUp => q,
+        }
+    }
+
+    /// Map a direction from the file's coordinate space to the mesh's local engine space (the
+    /// axis change only: the uniform scale does not change directions, and the offset does not
+    /// apply). Not normalised.
+    pub fn authored_dir_to_local(&self, d: [f32; 3]) -> [f32; 3] {
+        match self.coord_space {
+            CoordSpace::GltfYUp => [d[2], d[0], d[1]],
+            CoordSpace::ManifoldZUp => d,
+        }
     }
 
     /// Rest-pose BVH; recompute it (into `rest_bvh`) whenever `tex_base` changes, since its

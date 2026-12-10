@@ -1,9 +1,14 @@
 //! Binary glTF 2.0 (`.glb`) exporter for [`MeshAsset`].
 //!
 //! The file keeps everything the importer reads back:
-//! - the node hierarchy with each node's TRS (or matrix) under one root node whose matrix holds
-//!   the mesh's normalisation (scale + grounding offset) and the Manifold Z-up to glTF Y-up
-//!   rotation, so importing the file with the same `target_height` reproduces the same posed mesh;
+//! - the node hierarchy with each node's TRS (or matrix) under one root node. For a mesh built in
+//!   engine space ([`CoordSpace::ManifoldZUp`]) with the default sizing (target height, grounded)
+//!   the root matrix holds the normalisation (scale + grounding offset) and the Manifold Z-up to
+//!   glTF Y-up rotation; every other mesh (anything imported, or finished with non-default
+//!   [`crate::gltf_mesh::MeshImportOptions`]) is written in its authored coordinates and units,
+//!   the root only changing Z-up to Y-up where needed. Either way, importing the file with the
+//!   mesh's own options ([`MeshAsset::import`]) reproduces the same posed mesh, and for the
+//!   second kind [`MeshAsset::authored_to_local`] keeps mapping the original authored points;
 //! - every mesh part as its own node (child of the part's node, in part order), split into
 //!   primitives by material;
 //! - one material per distinct (roughness, metallic, emission, texture) with
@@ -124,15 +129,23 @@ pub fn export_glb(asset: &MeshAsset) -> Vec<u8> {
     let mut b = GlbBuilder::default();
     let node_count = asset.nodes.len();
 
-    // --- Root node: glTF Y-up <- (scale * (P * p + offset)) ---
+    // --- Root node ---
+    // A mesh built in engine space with the default sizing is written normalised:
+    // glTF Y-up <- (scale * (P * p + offset)). Every other mesh is written in its authored
+    // coordinates (the root only changes Z-up to Y-up when needed), so re-importing with
+    // `asset.import` gives the same mesh and the authored origin and units survive.
     let s = asset.norm_scale;
     let o = asset.norm_offset;
-    let norm: Mat4 = [
-        [s, 0.0, 0.0, 0.0],
-        [0.0, s, 0.0, 0.0],
-        [0.0, 0.0, s, 0.0],
-        [s * o[0], s * o[1], s * o[2], 1.0],
-    ];
+    let norm: Mat4 = if asset.coord_space == CoordSpace::ManifoldZUp && asset.import.is_default() {
+        [
+            [s, 0.0, 0.0, 0.0],
+            [0.0, s, 0.0, 0.0],
+            [0.0, 0.0, s, 0.0],
+            [s * o[0], s * o[1], s * o[2], 1.0],
+        ]
+    } else {
+        MAT4_IDENTITY
+    };
     let to_manifold = match asset.coord_space {
         CoordSpace::ManifoldZUp => MAT4_IDENTITY,
         CoordSpace::GltfYUp => YUP_TO_ZUP,
@@ -439,8 +452,10 @@ mod tests {
 
     fn assert_round_trip(a: &MeshAsset) -> MeshAsset {
         let glb = a.export_glb_bytes();
-        let b = load_gltf_bytes(a.id.clone(), &glb, a.target_height)
+        let b = load_gltf_bytes_with_options(a.id.clone(), &glb, &a.import)
             .unwrap_or_else(|e| panic!("re-import of '{}' failed: {e}", a.id));
+        assert_eq!(a.import, b.import, "{} options", a.id);
+        assert!((a.target_height - b.target_height).abs() < 1e-4, "{} height", a.id);
         assert_eq!(a.rest_bvh.tris.len(), b.rest_bvh.tris.len(), "{}", a.id);
         for k in 0..3 {
             assert!((a.rest_bvh.aabb_min[k] - b.rest_bvh.aabb_min[k]).abs() < 1e-3, "{} bounds", a.id);
@@ -551,6 +566,42 @@ mod tests {
         let p1 = a.posed_triangles(1, 0.6);
         let p2 = a.posed_triangles(1, 0.9);
         assert_eq!(p1[p1.len() - 1].v0, p2[p2.len() - 1].v0);
+    }
+
+    /// The showcase mesh rebuilt with explicit sizing / origin options.
+    fn showcase_with(options: MeshImportOptions) -> MeshAsset {
+        let m = showcase_mesh();
+        MeshAsset::finish_full_with_options(
+            m.id, m.category, m.description, m.coord_space, m.nodes, m.parts, m.animations,
+            m.textures, options,
+        )
+    }
+
+    #[test]
+    fn every_sizing_and_origin_combination_round_trips_and_keeps_the_authored_mapping() {
+        let marker = [0.3, -0.3, 0.5]; // a corner of the body box, in the builder's Z-up space
+        for sizing in [MeshSizing::TargetHeight(0.9), MeshSizing::RealScale, MeshSizing::Scale(0.37)] {
+            for origin in [MeshOrigin::Grounded, MeshOrigin::Authored] {
+                let a = showcase_with(MeshImportOptions { sizing, origin });
+                let b = assert_round_trip(&a);
+                // Exporting the imported (Y-up) mesh again changes nothing either.
+                let c = assert_round_trip(&b);
+                // The engine-space position of an authored point is the same before and after
+                // the round trips (the file keeps the authored coordinates, now Y-up). A Z-up
+                // mesh with the default options is written normalised instead (so the baked
+                // starter files stay as they were): its authored space is then the engine space.
+                let yup = [marker[1], marker[2], marker[0]];
+                let want = a.authored_to_local(marker);
+                let checked: &[&MeshAsset] = if a.import.is_default() { &[&c] } else { &[&b, &c] };
+                let yup = if a.import.is_default() { b.local_to_authored(want) } else { yup };
+                for m in checked {
+                    let got = m.authored_to_local(yup);
+                    assert!((0..3).all(|k| (got[k] - want[k]).abs() < 1e-4), "{sizing:?} {origin:?}: {got:?} vs {want:?}");
+                    let back = m.local_to_authored(got);
+                    assert!((0..3).all(|k| (back[k] - yup[k]).abs() < 1e-4), "{back:?} vs {yup:?}");
+                }
+            }
+        }
     }
 
     #[test]

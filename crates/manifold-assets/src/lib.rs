@@ -65,6 +65,12 @@ pub use gltf_mesh::{
     builtin_survey_drone, export_glb, load_gltf_bytes, load_gltf_bytes_with_limits,
     load_gltf_from_bytes, load_gltf_from_path, load_gltf_path,
 };
+pub use forge::import_mesh_file_with_options;
+pub use gltf_mesh::{
+    FALLBACK_TARGET_HEIGHT, MeshImportOptions, MeshOrigin, MeshSizing,
+    load_gltf_bytes_with_options, load_gltf_bytes_with_options_and_limits,
+    load_gltf_path_with_options,
+};
 pub use materials::{
     MaterialAssetDef, PbrTextureMaps, bake_material_swatch_rgba, bake_pbr_texture_maps,
     builtin_material_defs, materials_wgsl,

@@ -27,8 +27,8 @@
 
 use crate::bvh::{MESH_TEX_SIZE, NO_MESH_TEX};
 use crate::gltf_mesh::{
-    AnimChannel, AnimationClip, ChannelValues, CoordSpace, Interpolation, MeshAsset, MeshNode,
-    MeshPart, MeshVertex, StaticTri,
+    AnimChannel, AnimationClip, ChannelValues, CoordSpace, Interpolation, MeshAsset,
+    MeshImportOptions, MeshNode, MeshPart, MeshVertex, StaticTri,
 };
 use crate::math::{linear_to_srgb, pack_rgba_f32, pack_rough_emit};
 use gltf::mesh::Mode;
@@ -74,7 +74,16 @@ pub fn load_gltf_bytes(
     bytes: &[u8],
     target_height: f32,
 ) -> Result<MeshAsset, String> {
-    import_guarded(id.into(), bytes, None, target_height, &ImportLimits::default())
+    load_gltf_bytes_with_options(id, bytes, &MeshImportOptions::target_height(target_height))
+}
+
+/// Like [`load_gltf_bytes`], with explicit sizing and origin options (see [`MeshImportOptions`]).
+pub fn load_gltf_bytes_with_options(
+    id: impl Into<String>,
+    bytes: &[u8],
+    options: &MeshImportOptions,
+) -> Result<MeshAsset, String> {
+    import_guarded(id.into(), bytes, None, options, &ImportLimits::default())
         .map_err(|e| format!("failed to import glTF bytes: {e}"))
 }
 
@@ -84,9 +93,18 @@ pub fn load_gltf_path(
     path: &Path,
     target_height: f32,
 ) -> Result<MeshAsset, String> {
+    load_gltf_path_with_options(id, path, &MeshImportOptions::target_height(target_height))
+}
+
+/// Like [`load_gltf_path`], with explicit sizing and origin options (see [`MeshImportOptions`]).
+pub fn load_gltf_path_with_options(
+    id: impl Into<String>,
+    path: &Path,
+    options: &MeshImportOptions,
+) -> Result<MeshAsset, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
     let base = path.parent().unwrap_or_else(|| Path::new("."));
-    import_guarded(id.into(), &bytes, Some(base), target_height, &ImportLimits::default())
+    import_guarded(id.into(), &bytes, Some(base), options, &ImportLimits::default())
         .map_err(|e| format!("failed to import glTF '{}': {e}", path.display()))
 }
 
@@ -97,7 +115,17 @@ pub fn load_gltf_bytes_with_limits(
     target_height: f32,
     limits: &ImportLimits,
 ) -> Result<MeshAsset, String> {
-    import_guarded(id.into(), bytes, None, target_height, limits)
+    import_guarded(id.into(), bytes, None, &MeshImportOptions::target_height(target_height), limits)
+}
+
+/// Import with explicit options and [`ImportLimits`].
+pub fn load_gltf_bytes_with_options_and_limits(
+    id: impl Into<String>,
+    bytes: &[u8],
+    options: &MeshImportOptions,
+    limits: &ImportLimits,
+) -> Result<MeshAsset, String> {
+    import_guarded(id.into(), bytes, None, options, limits)
 }
 
 /// Legacy entry point: like [`load_gltf_bytes`], and also appends the mesh's texture layers to
@@ -134,11 +162,11 @@ fn import_guarded(
     id: String,
     bytes: &[u8],
     base: Option<&Path>,
-    target_height: f32,
+    options: &MeshImportOptions,
     limits: &ImportLimits,
 ) -> Result<MeshAsset, String> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        import_inner(id, bytes, base, target_height, limits)
+        import_inner(id, bytes, base, options, limits)
     })) {
         Ok(r) => r,
         Err(_) => Err("malformed glTF (the glTF reader rejected the file's data layout)".into()),
@@ -333,7 +361,7 @@ fn import_inner(
     id: String,
     bytes: &[u8],
     base: Option<&Path>,
-    target_height: f32,
+    options: &MeshImportOptions,
     limits: &ImportLimits,
 ) -> Result<MeshAsset, String> {
     let gltf::Gltf { document: doc, blob } = gltf::Gltf::from_slice(bytes).map_err(|e| e.to_string())?;
@@ -617,7 +645,7 @@ fn import_inner(
         clips.push(AnimationClip::named(anim.name().unwrap_or(""), duration, channels));
     }
 
-    Ok(MeshAsset::finish_full(
+    Ok(MeshAsset::finish_full_with_options(
         id,
         "general",
         "3D Mesh Asset",
@@ -626,13 +654,14 @@ fn import_inner(
         parts,
         clips,
         textures,
-        target_height,
+        *options,
     ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gltf_mesh::FALLBACK_TARGET_HEIGHT;
     use serde_json::{Value, json};
 
     fn glb(json: &Value, bin: &[u8]) -> Vec<u8> {
@@ -695,6 +724,143 @@ mod tests {
             }
         }
         (doc, bin)
+    }
+
+    /// Non-indexed triangle list from glTF (Y-up) positions, in one node at the origin.
+    fn tris_glb(positions: &[[f32; 3]]) -> Vec<u8> {
+        let flat: Vec<f32> = positions.iter().flatten().copied().collect();
+        let mut lo = [f32::MAX; 3];
+        let mut hi = [f32::MIN; 3];
+        for p in positions {
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+        let bin = floats(&flat);
+        let doc = json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [{ "mesh": 0 }],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }],
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": bin.len() }],
+            "accessors": [{ "bufferView": 0, "componentType": 5126, "count": positions.len(),
+                            "type": "VEC3", "min": lo, "max": hi }]
+        });
+        glb(&doc, &bin)
+    }
+
+    /// A 2 cm tall, 1 cm wide card standing on the authored origin (Y-up, metres).
+    fn shell_glb() -> Vec<u8> {
+        let (w, h) = (0.005, 0.02);
+        tris_glb(&[[-w, 0.0, 0.0], [w, 0.0, 0.0], [w, h, 0.0], [-w, 0.0, 0.0], [w, h, 0.0], [-w, h, 0.0]])
+    }
+
+    /// A unit card off the origin: authored x 2..3, y 0.5..1.5, z = -1 (Y-up). Its first vertex,
+    /// (2, 0.5, -1), is the marker.
+    const MARKER: [f32; 3] = [2.0, 0.5, -1.0];
+    fn offset_card_glb() -> Vec<u8> {
+        tris_glb(&[MARKER, [3.0, 0.5, -1.0], [3.0, 1.5, 0.0], MARKER, [3.0, 1.5, 0.0], [2.0, 1.5, 0.0]])
+    }
+
+    /// Height of the rest pose from its vertices (the BVH bounds are padded by 1e-5).
+    fn height(m: &MeshAsset) -> f32 {
+        let z: Vec<f32> = vertices(m).iter().map(|v| v[2]).collect();
+        z.iter().copied().fold(f32::MIN, f32::max) - z.iter().copied().fold(f32::MAX, f32::min)
+    }
+
+    /// Lowest and highest vertex coordinates of the rest pose.
+    fn bounds(m: &MeshAsset) -> ([f32; 3], [f32; 3]) {
+        let v = vertices(m);
+        (
+            std::array::from_fn(|k| v.iter().map(|p| p[k]).fold(f32::MAX, f32::min)),
+            std::array::from_fn(|k| v.iter().map(|p| p[k]).fold(f32::MIN, f32::max)),
+        )
+    }
+
+    /// Every vertex of the rest pose, in local engine space.
+    fn vertices(m: &MeshAsset) -> Vec<[f32; 3]> {
+        let mut v = Vec::new();
+        for t in &m.rest_bvh.tris {
+            v.push(t.v0);
+            v.push(std::array::from_fn(|k| t.v0[k] + t.e1[k]));
+            v.push(std::array::from_fn(|k| t.v0[k] + t.e2[k]));
+        }
+        v
+    }
+
+    fn has_vertex(m: &MeshAsset, p: [f32; 3]) -> bool {
+        vertices(m).iter().any(|v| (0..3).all(|k| (v[k] - p[k]).abs() < 1e-5))
+    }
+
+    #[test]
+    fn small_target_heights_are_not_inflated() {
+        // (Sizing measures the triangle bounds, which are padded by 1e-5: 0.1% on 2 cm.)
+        let m = load_gltf_bytes("shell", &shell_glb(), 0.01).unwrap();
+        assert!((height(&m) - 0.01).abs() < 2e-5, "height {}", height(&m));
+        // Only a height that is not a positive number falls back.
+        for bad in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            let m = load_gltf_bytes("shell", &shell_glb(), bad).unwrap();
+            assert!((height(&m) - FALLBACK_TARGET_HEIGHT).abs() < 1e-4, "{bad}: height {}", height(&m));
+        }
+    }
+
+    #[test]
+    fn real_scale_turns_metres_into_cells() {
+        let m = load_gltf_bytes_with_options("shell", &shell_glb(), &MeshImportOptions::real_scale()).unwrap();
+        assert!((height(&m) - 0.01).abs() < 1e-7, "a 2 cm shell is 0.01 cells tall, got {}", height(&m));
+        assert!((m.target_height - 0.01).abs() < 2e-5, "{}", m.target_height);
+        assert_eq!(m.norm_scale, 0.5);
+        // Explicit scale: authored units times the factor.
+        let m = load_gltf_bytes_with_options("shell", &shell_glb(), &MeshImportOptions::scale(10.0)).unwrap();
+        assert!((height(&m) - 0.2).abs() < 1e-6, "{}", height(&m));
+        // Still grounded and centred by default.
+        let (lo, hi) = bounds(&m);
+        assert!(lo[2].abs() < 2e-4 && (lo[1] + hi[1]).abs() < 1e-6, "{lo:?} {hi:?}");
+    }
+
+    #[test]
+    fn authored_origin_keeps_a_marker_vertex_at_its_mapped_position() {
+        let opts = MeshImportOptions::real_scale().keep_origin();
+        let m = load_gltf_bytes_with_options("card", &offset_card_glb(), &opts).unwrap();
+        assert_eq!(m.norm_offset, [0.0; 3]);
+        // Y-up (x, y, z) metres -> Z-up (z, x, y) / 2.
+        let want = [-0.5, 1.0, 0.25];
+        let got = m.authored_to_local(MARKER);
+        assert!((0..3).all(|k| (got[k] - want[k]).abs() < 1e-6), "{got:?}");
+        assert!(has_vertex(&m, want), "marker not at {want:?}: {:?}", vertices(&m));
+        // The model is not grounded: it floats where it was authored.
+        assert_eq!(bounds(&m).0[2], 0.25);
+        // The mapping is exact for the default import too, and inverts.
+        for opts in [MeshImportOptions::target_height(0.5), MeshImportOptions::scale(3.0).keep_origin()] {
+            let m = load_gltf_bytes_with_options("card", &offset_card_glb(), &opts).unwrap();
+            let p = m.authored_to_local(MARKER);
+            assert!(has_vertex(&m, p), "{opts:?}: {p:?} is not a vertex");
+            let back = m.local_to_authored(p);
+            assert!((0..3).all(|k| (back[k] - MARKER[k]).abs() < 1e-5), "{back:?}");
+            let d = m.authored_dir_to_local([0.0, 1.0, 0.0]);
+            assert_eq!(d, [0.0, 0.0, 1.0], "glTF up is engine up");
+        }
+    }
+
+    #[test]
+    fn the_default_import_is_unchanged() {
+        // Authored Y-up bounds x 2..3, y 0.5..1.5, z -1..0 are Z-up x -1..0, y 2..3, z 0.5..1.5:
+        // scaled by 0.5 / 1 and moved by (0.5, -2.5, -0.5) to sit centred on the floor.
+        // (The measured bounds carry the 1e-5 triangle padding.)
+        let m = load_gltf_bytes("card", &offset_card_glb(), 0.5).unwrap();
+        assert_eq!(m.import, MeshImportOptions::target_height(0.5));
+        assert_eq!(m.target_height, 0.5);
+        let near = |a: [f32; 3], b: [f32; 3]| (0..3).all(|k| (a[k] - b[k]).abs() < 2e-5);
+        assert!((m.norm_scale - 0.5).abs() < 2e-5, "{}", m.norm_scale);
+        assert!(near(m.norm_offset, [0.5, -2.5, -0.5]), "{:?}", m.norm_offset);
+        let (lo, hi) = bounds(&m);
+        assert!(near(lo, [-0.25, -0.25, 0.0]) && near(hi, [0.25, 0.25, 0.5]), "{lo:?} {hi:?}");
+        // The marker (authored x 2, y 0.5, z -1) is the low corner.
+        let p = m.authored_to_local(MARKER);
+        assert!(near(p, [-0.25, -0.25, 0.0]) && has_vertex(&m, p), "{p:?}");
     }
 
     #[test]
