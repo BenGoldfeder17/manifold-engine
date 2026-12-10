@@ -58,6 +58,7 @@ fn pickup_about_to_be_shot() -> (GameSession, usize) {
         explosion_radius: 0.0,
         explosion_force: 0.0,
         explosion_damage: DEFAULT_EXPLOSION_DAMAGE,
+        explosion_splash_damage: manifold_physics::DEFAULT_SPLASH_DAMAGE,
         lifetime: 3.0,
         color: [1.0, 0.2, 0.1],
         tag: "test_bolt".into(),
