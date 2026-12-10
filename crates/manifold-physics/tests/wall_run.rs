@@ -236,3 +236,15 @@ fn the_run_survives_a_rotated_portal_and_keeps_its_side() {
     assert!(n[0].abs() > 0.9 && n[1].abs() < 0.1, "normal turned with the chart: {n:?}");
 }
 
+
+#[test]
+fn turning_the_option_off_during_a_run_ends_it() {
+    let w = corridor();
+    let mut p = runner();
+    let mut pose = Pose::new(0, 0.5, 0.27, 0.0);
+    pose = run_frames(&w, pose, &mut p, [3.15, 0.0], 10);
+    assert!(p.wall_running);
+    p.wall_run_enabled = false;
+    run_frames(&w, pose, &mut p, [3.15, 0.0], 1);
+    assert!(!p.wall_running && p.wall_run_side == 0.0, "run cleared when the option is off");
+}
