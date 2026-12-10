@@ -534,7 +534,7 @@ fn default_portrait_color() -> [u8; 3] {
 /// Optional per-NPC combat, pursuit, flight and hitbox tuning ([`NpcSpawnDef::tuning`]).
 /// Every field has a serde default equal to the engine's built-in value.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct NpcTuning {
     /// Walkable-path distance (in cells) within which an out-of-sight hostile hunts the player.
     pub chase_cells: u32,
@@ -560,6 +560,13 @@ pub struct NpcTuning {
     pub hitbox_radius: Option<f32>,
     /// Hitbox height override in cells (default: `0.95 * scale` clamped to `0.55..1.30`).
     pub hitbox_height: Option<f32>,
+}
+
+impl NpcTuning {
+    /// True when every field still has the engine's built-in value.
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 impl Default for NpcTuning {

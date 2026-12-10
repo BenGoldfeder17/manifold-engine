@@ -151,7 +151,7 @@ pub const NPC_ROLES: &[&str] = &[
 /// Accepted NPC `--behavior` names (aliases included).
 pub const NPC_BEHAVIORS: &[&str] = &[
     "idle", "follow", "follow_player", "patrol", "wander", "guard", "guard_post", "flee", "chase",
-    "chase_hostile",
+    "chase_hostile", "ranged",
 ];
 
 /// Normalise `value` (trimmed, lowercase) and require it to be one of `valid`; the error lists
@@ -2873,6 +2873,7 @@ pub fn create_npc_asset(
         "guard" | "guard_post" => NpcBehavior::GuardPost,
         "flee" => NpcBehavior::Flee,
         "chase" | "chase_hostile" => NpcBehavior::ChaseHostile,
+        "ranged" => NpcBehavior::Ranged,
         _ => NpcBehavior::Idle,
     };
     let disposition = if matches!(role, NpcRole::Hostile) {
@@ -3371,6 +3372,7 @@ pub fn create_level_asset(
             quest_objective: None,
             voice_sfx: Some("npc_voice_synth_friendly".into()),
             portrait_color: [56, 204, 248],
+            tuning: Default::default(),
         }],
         lights: vec![BlueprintLightDef {
             id: "vault_core".into(),

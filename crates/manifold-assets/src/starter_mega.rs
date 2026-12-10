@@ -1054,6 +1054,7 @@ pub fn starter_physics_proving_grounds_blueprint() -> LevelBlueprint {
                 quest_objective: Some("Test the Jump Pad, Buoyancy Pool & recover the Grapple Hook".into()),
                 voice_sfx: Some("npc_voice_synth_friendly".into()),
                 portrait_color: [248, 194, 52],
+                tuning: Default::default(),
             },
             BlueprintNpcDef {
                 id: "npc_cyber_hound".into(),
@@ -1090,6 +1091,7 @@ pub fn starter_physics_proving_grounds_blueprint() -> LevelBlueprint {
                 quest_objective: None,
                 voice_sfx: Some("npc_greet_chime".into()),
                 portrait_color: [54, 232, 255],
+                tuning: Default::default(),
             },
             BlueprintNpcDef {
                 id: "npc_diver_maris".into(),
@@ -1126,6 +1128,7 @@ pub fn starter_physics_proving_grounds_blueprint() -> LevelBlueprint {
                 quest_objective: None,
                 voice_sfx: Some("npc_voice_synth_scholar".into()),
                 portrait_color: [44, 198, 242],
+                tuning: Default::default(),
             },
         ],
         lights: vec![
@@ -1497,6 +1500,7 @@ pub fn starter_zen_garden_blueprint() -> LevelBlueprint {
                 quest_objective: Some("Retrieve the Golden Lotus Chalice in the Jade Tea Pavilion".into()),
                 voice_sfx: Some("npc_voice_synth_scholar".into()),
                 portrait_color: [242, 168, 62],
+                tuning: Default::default(),
             },
             BlueprintNpcDef {
                 id: "npc_lyra_apothecary".into(),
@@ -1544,6 +1548,7 @@ pub fn starter_zen_garden_blueprint() -> LevelBlueprint {
                 quest_objective: None,
                 voice_sfx: Some("npc_voice_synth_scholar".into()),
                 portrait_color: [52, 224, 148],
+                tuning: Default::default(),
             },
         ],
         lights: vec![

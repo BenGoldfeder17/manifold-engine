@@ -828,6 +828,7 @@ pub fn starter_nexus_citadel_blueprint() -> LevelBlueprint {
                 quest_objective: Some("Enter the North Folded Archive and collect archive_data_core".into()),
                 voice_sfx: Some("npc_voice_synth_friendly".into()),
                 portrait_color: [56, 204, 248],
+                tuning: Default::default(),
             },
             BlueprintNpcDef {
                 id: "npc_echo_companion".into(),
@@ -884,6 +885,7 @@ pub fn starter_nexus_citadel_blueprint() -> LevelBlueprint {
                 quest_objective: None,
                 voice_sfx: Some("npc_greet_chime".into()),
                 portrait_color: [56, 245, 192],
+                tuning: Default::default(),
             },
             BlueprintNpcDef {
                 id: "npc_merchant_vex".into(),
@@ -941,6 +943,7 @@ pub fn starter_nexus_citadel_blueprint() -> LevelBlueprint {
                 quest_objective: None,
                 voice_sfx: Some("npc_voice_synth_merchant".into()),
                 portrait_color: [248, 198, 66],
+                tuning: Default::default(),
             },
             BlueprintNpcDef {
                 id: "npc_guard_dax".into(),
@@ -975,6 +978,7 @@ pub fn starter_nexus_citadel_blueprint() -> LevelBlueprint {
                 quest_objective: None,
                 voice_sfx: Some("npc_voice_synth_friendly".into()),
                 portrait_color: [86, 168, 250],
+                tuning: Default::default(),
             },
             BlueprintNpcDef {
                 id: "npc_hacker_zero".into(),
@@ -1014,6 +1018,7 @@ pub fn starter_nexus_citadel_blueprint() -> LevelBlueprint {
                 quest_objective: None,
                 voice_sfx: Some("npc_voice_synth_merchant".into()),
                 portrait_color: [248, 74, 192],
+                tuning: Default::default(),
             },
             BlueprintNpcDef {
                 id: "npc_archive_orin".into(),
@@ -1045,6 +1050,7 @@ pub fn starter_nexus_citadel_blueprint() -> LevelBlueprint {
                 quest_objective: None,
                 voice_sfx: Some("npc_voice_synth_scholar".into()),
                 portrait_color: [184, 118, 255],
+                tuning: Default::default(),
             },
         ],
         lights: vec![
@@ -1369,6 +1375,7 @@ pub fn starter_arctic_observatory_blueprint() -> LevelBlueprint {
                 quest_objective: Some("Speak with Dr. Maya Lin inside the Borealis Dome".into()),
                 voice_sfx: Some("npc_voice_synth_friendly".into()),
                 portrait_color: [248, 212, 54],
+                tuning: Default::default(),
             },
             BlueprintNpcDef {
                 id: "npc_dr_maya".into(),
@@ -1414,6 +1421,7 @@ pub fn starter_arctic_observatory_blueprint() -> LevelBlueprint {
                 quest_objective: None,
                 voice_sfx: Some("npc_voice_synth_friendly".into()),
                 portrait_color: [62, 224, 152],
+                tuning: Default::default(),
             },
         ],
         lights: vec![

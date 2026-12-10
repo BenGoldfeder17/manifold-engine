@@ -344,6 +344,7 @@ fn default_bp_portrait_color() -> [u8; 3] {
 
 /// Declarative NPC definition authored inside `[[npcs]]` in `.toml`/`.ron`/`.json` blueprints.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BlueprintNpcDef {
     pub id: String,
     pub name: String,
@@ -389,6 +390,10 @@ pub struct BlueprintNpcDef {
     pub voice_sfx: Option<String>,
     #[serde(default = "default_bp_portrait_color")]
     pub portrait_color: [u8; 3],
+    /// Optional `[npcs.tuning]` table: combat, pursuit, flight and hitbox values
+    /// ([`NpcTuning`]); omitted keys keep the engine defaults.
+    #[serde(default, skip_serializing_if = "NpcTuning::is_default")]
+    pub tuning: NpcTuning,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -860,7 +865,7 @@ impl LevelBlueprint {
                 quest_objective: n.quest_objective.clone(),
                 voice_sfx: n.voice_sfx.clone(),
                 portrait_color: n.portrait_color,
-                tuning: NpcTuning::default(),
+                tuning: n.tuning.clone(),
             });
         }
 

@@ -1629,6 +1629,7 @@ pub fn starter_euclidean_blueprint() -> LevelBlueprint {
                 quest_objective: Some("Interact with the Survey Drone in Sky Courtyard and reach East Lab".into()),
                 voice_sfx: Some("npc_voice_synth_friendly".into()),
                 portrait_color: [56, 204, 248],
+                tuning: Default::default(),
             },
         ],
         lights: vec![
@@ -1993,6 +1994,7 @@ pub fn starter_non_euclidean_blueprint() -> LevelBlueprint {
                 quest_objective: None,
                 voice_sfx: Some("npc_voice_synth_scholar".into()),
                 portrait_color: [236, 206, 62],
+                tuning: Default::default(),
             },
         ],
         lights: vec![BlueprintLightDef {
@@ -2394,6 +2396,7 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                 quest_objective: None,
                 voice_sfx: Some("npc_voice_synth_friendly".into()),
                 portrait_color: [248, 152, 48],
+                tuning: Default::default(),
             },
         ],
         lights: vec![
@@ -2812,6 +2815,7 @@ pub fn starter_medieval_sanctum_blueprint() -> LevelBlueprint {
                 quest_objective: Some("Retrieve the Sword in the Stone inside the Ember Vault".into()),
                 voice_sfx: Some("npc_voice_synth_scholar".into()),
                 portrait_color: [232, 186, 84],
+                tuning: Default::default(),
             },
         ],
         lights: vec![
@@ -3205,6 +3209,7 @@ pub fn starter_marble_museum_blueprint() -> LevelBlueprint {
                 quest_objective: None,
                 voice_sfx: Some("npc_voice_synth_friendly".into()),
                 portrait_color: [108, 228, 255],
+                tuning: Default::default(),
             },
         ],
         lights: vec![BlueprintLightDef {
@@ -3581,6 +3586,7 @@ pub fn starter_industrial_warehouse_blueprint() -> LevelBlueprint {
                 quest_objective: Some("Detonate the volatile barrel with plasma [LMB] and exit east".into()),
                 voice_sfx: Some("npc_voice_synth_merchant".into()),
                 portrait_color: [248, 162, 58],
+                tuning: Default::default(),
             },
         ],
         lights: vec![

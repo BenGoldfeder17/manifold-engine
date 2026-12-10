@@ -68,8 +68,8 @@ fn forge_generated_levels_parse_strictly_and_compile() {
     std::fs::create_dir_all(&dir).unwrap();
     for mode in ["euclidean", "hybrid", "non_euclidean"] {
         for theme in ["scifi", "zen", "dungeon", "physics", "marble", "arctic", "backrooms"] {
-            let slug = format!("{mode}_{theme}");
-            let (path, _, _) = create_level_asset(&dir, &slug, mode, theme)
+            let slug = format!("gen_{mode}_{theme}");
+            let (path, _, _) = create_level_asset(&dir, &slug, mode, theme, false)
                 .unwrap_or_else(|e| panic!("{slug}: {e}"));
             let src = std::fs::read_to_string(&path).unwrap();
             let bp = LevelBlueprint::from_toml_str(&src).unwrap_or_else(|e| panic!("{slug}: {e}"));

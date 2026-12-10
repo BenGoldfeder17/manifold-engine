@@ -69,7 +69,7 @@ COMMANDS:
                              [--bpm 118] [--duration 6.0] [--force]
   asset new npc <slug>       [--name \"Dr. Nova\"] [--title ..] [--faction ..] [--greeting ..]
                              [--role quest_giver|merchant|guard|companion|scholar|villager|patrol|hostile]
-                             [--behavior idle|follow|patrol|wander|guard|flee|chase] [--mesh <slug|auto>]
+                             [--behavior idle|follow|patrol|wander|guard|flee|chase|ranged] [--mesh <slug|auto>]
                              [--color #hex] [--accent #hex] [--force]
   asset new sky <slug>       [--mood sunset|cyberpunk|arctic|zen|volcanic|space|noir|tropical]
                              [--zenith #hex] [--horizon #hex] [--sun-intensity 2.0] [--force]
