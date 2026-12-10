@@ -205,3 +205,51 @@ initial_state = "soft"
     assert!(step < 0.01, "zero-fade gain change stepped by {step}");
     assert!((out2[399] - 0.1f32.tanh()).abs() < 1e-6);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Finding 6: a non-finite fade completes (as a cut) and timelines reject one.
+
+const TWO_DC_STATES: &str = r#"
+[states.a]
+track = "dc"
+[states.b]
+track = "dc_other"
+[score]
+initial_state = "a"
+"#;
+
+#[test]
+fn a_non_finite_fade_switches_at_once_and_the_reported_state_is_heard() {
+    for fade in [f32::INFINITY, f32::NAN, f32::NEG_INFINITY] {
+        let mut ac = center();
+        ac.load_score_toml(TWO_DC_STATES, "test").unwrap();
+        render(&mut ac, 100);
+        ac.set_music_state_now("b", fade).unwrap();
+        let out = render(&mut ac, 2 * SR as usize);
+        assert_eq!(ac.music_state(), Some("b"));
+        assert!(out.iter().all(|s| s.is_finite()), "fade {fade}: output stays finite");
+        assert!(
+            (out[out.len() - 1] - 0.125f32.tanh()).abs() < 1e-6,
+            "fade {fade}: after 2 s only b is heard, got {}",
+            out[out.len() - 1]
+        );
+    }
+    // A finite fade above the limit is clamped to 60 s, so it ends.
+    let mut ac = center();
+    ac.load_score_toml(TWO_DC_STATES, "test").unwrap();
+    ac.set_music_state_now("b", 1.0e30).unwrap();
+    render(&mut ac, 61 * SR as usize);
+    let out = render(&mut ac, 10);
+    assert!((out[9] - 0.125f32.tanh()).abs() < 1e-6, "a clamped fade completes: {}", out[9]);
+}
+
+#[test]
+fn timeline_fades_must_be_finite_and_in_range() {
+    use manifold_audio::TimelineFile;
+    for bad in ["fade = inf", "fade = nan", "fade = -1.0", "fade = 61.0", "stop_music = inf", "stop_music = -0.5"] {
+        let raw = format!("seconds = 1.0\n[[cue]]\nat = 0.0\nstate_now = \"a\"\n{bad}\n");
+        let e = TimelineFile::from_toml_str(&raw).expect_err(bad);
+        assert!(e.contains("0..60"), "{bad}: {e}");
+    }
+    assert!(TimelineFile::from_toml_str("seconds = 1.0\n[[cue]]\nat = 0.0\nstate_now = \"a\"\nfade = 2.5\n").is_ok());
+}

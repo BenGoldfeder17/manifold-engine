@@ -477,6 +477,14 @@ impl TimelineFile {
             if !(0.0..=tl.seconds).contains(&c.at) {
                 return Err(format!("timeline: cue {} at {} s is outside 0..{} s", i + 1, c.at, tl.seconds));
             }
+            let max = crate::MAX_FADE_SECS;
+            for (key, v) in [("fade", c.fade), ("stop_music", c.stop_music)] {
+                if let Some(v) = v
+                    && !(0.0..=max).contains(&v)
+                {
+                    return Err(format!("timeline: cue {} {key} = {v} (seconds, must be 0..{max})", i + 1));
+                }
+            }
         }
         Ok(tl)
     }

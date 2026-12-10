@@ -24,6 +24,9 @@ pub const MAX_STEMS: usize = 8;
 pub const MAX_CURVE_POINTS: usize = 8;
 /// Quantized stingers waiting for their beat / bar at once (a ninth replaces the soonest).
 pub const MAX_PENDING_STINGERS: usize = 8;
+/// Longest fade `set_music_state_now` and timeline cues accept, in seconds (longer ones are
+/// clamped; a non-finite fade is a cut).
+pub const MAX_FADE_SECS: f32 = 60.0;
 /// Most tracks the music deck mixes at once (as the old dual deck).
 pub(crate) const MAX_DECK_TRACKS: usize = 3;
 const LOG_LEN: usize = 32;
@@ -264,8 +267,9 @@ impl StemDeck {
     }
 
     /// Play `track` (never allocates: the vector's capacity is reserved for one more track than
-    /// the deck keeps).
+    /// the deck keeps). A non-finite crossfade is a cut (it would otherwise never complete).
     pub(crate) fn play(&mut self, mut track: StemTrack, crossfade_secs: f32) {
+        let crossfade_secs = if crossfade_secs.is_finite() { crossfade_secs } else { 0.0 };
         let key = track.key();
         if self.current == Some(key) {
             if let Some(t) = self.tracks.iter_mut().find(|t| t.key() == key) {
@@ -313,7 +317,7 @@ impl StemDeck {
 
     pub(crate) fn stop(&mut self, fade_out_secs: f32) {
         self.current = None;
-        if fade_out_secs <= 0.01 {
+        if !(fade_out_secs > 0.01 && fade_out_secs.is_finite()) {
             self.tracks.clear();
         } else {
             let rate = 1.0 / fade_out_secs;
@@ -1192,11 +1196,13 @@ impl AudioCenter {
     }
 
     /// Switch to music state `name` now, with a `fade_secs` crossfade, ignoring sync points.
+    /// The fade is clamped to `0..=MAX_FADE_SECS`; a non-finite fade switches at once.
     pub fn set_music_state_now(&mut self, name: &str, fade_secs: f32) -> Result<(), String> {
         let s = self.state_by_name(name)?;
         self.director.base = Some(s);
         self.release_auto_if_not_applicable();
-        self.retarget(Some(fade_secs.max(0.0)), true);
+        let fade = if fade_secs.is_finite() { fade_secs.clamp(0.0, MAX_FADE_SECS) } else { 0.0 };
+        self.retarget(Some(fade), true);
         Ok(())
     }
 

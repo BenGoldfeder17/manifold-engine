@@ -29,7 +29,7 @@ pub use center::{
     builtin_music_track_specs, encode_stereo_music_wav_22khz,
 };
 pub use authoring::{AudioValidation, PALETTE_TEMPLATE, RenderStats, SCORE_TEMPLATE, TimelineRender};
-pub use director::{BindingCondition, BindingSignal, MAX_CURVE_POINTS, MAX_PENDING_STINGERS, MAX_STEMS};
+pub use director::{BindingCondition, BindingSignal, MAX_CURVE_POINTS, MAX_FADE_SECS, MAX_PENDING_STINGERS, MAX_STEMS};
 pub use emitters::{EmitterFrame, MAX_EMITTERS};
 pub use palette::{ChooseMode, GAME_EVENT_SOUND_NAMES, PaletteFile, SOUND_CUE_NAMES, SoundDef};
 pub use score::{
