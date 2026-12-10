@@ -76,9 +76,13 @@ struct GbufferOut {
   //   cell-sorted sprite buffer), part = u * 255, extra bits 0..7 = v * 255, bits 8..9 = facing.
   @location(1) ids: vec2<u32>,
   // Rgba16Float (8B): xy = octahedral normal (full sphere, no extra sign bit),
-  //   zw = jitter-free motion vector (prev_uv - cur_uv of the sampled point; 0 without history, 16 when behind the previous camera).
+  //   zw = jitter-free motion vector (prev_uv - cur_uv of the sampled point; 0 without history, 16 when behind the previous camera,
+  //   VIEW_MODEL_MOTION on a view model).
   @location(2) norm_mot: vec4<f32>,
 }
+
+// Motion written for view-model pixels (outside the valid -2..2 range; same value in resolve.wgsl).
+const VIEW_MODEL_MOTION: f32 = -16.0;
 
 fn encode_oct_normal(n: vec3<f32>) -> vec2<f32> {
   let inv = 1.0 / max(abs(n.x) + abs(n.y) + abs(n.z), 1.0e-6);
@@ -317,8 +321,9 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
 
   // Portal-unfolded reprojection motion vector (`prev_uv - cur_uv` in UV [0..1] units):
   // In unfolded start-cell Euclidean chart, the hit lies directly at `cam_pos + primary_dir * hit_t`!
-  // A view model moves with the camera: zero motion, so TSR does not smear it.
-  var mv = vec2<f32>(0.0, 0.0);
+  // A view model moves with the camera: it has no motion. It is written as VIEW_MODEL_MOTION,
+  // which the resolve pass recognises and hands to the upscaler as zero motion at depth 0.
+  var mv = select(vec2<f32>(0.0, 0.0), vec2<f32>(VIEW_MODEL_MOTION), hit_vm);
   if (u.prev_up_valid.w > 0.5 && !hit_vm) {
     let unfolded_hit = u.cam_pos_tan.xyz + primary_dir * hit_t;
     let rel = unfolded_hit - u.prev_pos_tan.xyz;

@@ -49,6 +49,9 @@ struct ResolveOut {
   @location(2) motion: vec2<f32>,    // Rg16Float   (4B) -> Total 16B/sample (well below 32B limit!)
 }
 
+// G-buffer motion of a view-model pixel (`VIEW_MODEL_MOTION` in gbuffer.wgsl).
+const VIEW_MODEL_MOTION: f32 = -16.0;
+
 fn decode_oct_n(p: vec2<f32>) -> vec3<f32> {
   let nz = 1.0 - abs(p.x) - abs(p.y);
   var n = vec3<f32>(p.x, p.y, nz);
@@ -111,11 +114,15 @@ fn fs_resolve(@builtin(position) frag: vec4<f32>) -> ResolveOut {
   let view_z = max(hit_t * max(dot(ray_dir, u.cam_fwd_aspect.xyz), 0.1), 0.05);
   let near_z = 0.05;
   let far_z = 64.0;
-  let depth_out = select(
+  var depth_out = select(
     clamp((far_z / (far_z - near_z)) * (1.0 - near_z / view_z), 0.0, 1.0),
     1.0,
     hit_surf == 0u || hit_surf == 12u
   );
+  // Depth 0 is kept for view models (nearest, zero motion below): the TSR dilation uses it to
+  // keep motion from crossing a view model's outline. The world's order is unchanged.
+  let is_vm = nm.z == VIEW_MODEL_MOTION;
+  depth_out = select(max(depth_out, 1.0e-30), 0.0, is_vm);
 
   let mv_raw = nm.zw;
   let mv_valid = abs(mv_raw.x) <= 2.0 && abs(mv_raw.y) <= 2.0;
@@ -146,7 +153,10 @@ fn fs_resolve(@builtin(position) frag: vec4<f32>) -> ResolveOut {
       if (s_surf < 2u || s_surf == 12u) { continue; }
       let s_pos_t = textureLoad(t_g_pos_t, sp, 0);
       let s_t = s_pos_t.w;
-      let s_n = decode_oct_n(textureLoad(t_g_norm_mot, sp, 0).xy);
+      let s_nm = textureLoad(t_g_norm_mot, sp, 0);
+      // A view model and the world behind it are never paired (no contact AO, no filtering).
+      if ((s_nm.z == VIEW_MODEL_MOTION) != is_vm) { continue; }
+      let s_n = decode_oct_n(s_nm.xy);
 
       // Screen-space contact occlusion when neighbor is closer than us along view (crevice / object contact!)
       let dt_occ = hit_t - s_t;

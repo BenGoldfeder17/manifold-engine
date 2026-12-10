@@ -437,7 +437,8 @@ pub struct Actor {
     /// places it in front of the player's camera every frame in
     /// [`GameSession::build_visual_entities`], so `pose` and `z_offset` are ignored; it is drawn
     /// over walls, casts no shadow, is in no reflection and has no motion blur under TSR. A view
-    /// model has no physics body (one it had is removed on the next step), cannot be interacted
+    /// model has no physics body (one it had is removed first thing in the next step, before
+    /// physics, projectiles and blasts run), cannot be interacted
     /// with, pushed or hit by projectiles, and runs no archetype behaviour.
     pub view_model: Option<ViewModelMount>,
     /// In which split-screen views the actor is drawn (default: every view). Used by
@@ -502,18 +503,40 @@ impl Default for ViewModelMount {
 
 impl ViewModelMount {
     /// Pose (in `camera.cell`), absolute height and tilt of a model held by `camera`.
+    ///
+    /// The mount's yaw, pitch and roll are applied in the camera's own frame (forward, screen
+    /// left, screen up) and the result is carried into the chart by the camera basis, so the
+    /// model keeps the same orientation on screen at any camera pitch and roll. A mount without
+    /// angles copies the camera's yaw, pitch and roll exactly.
     pub fn place(&self, camera: &Camera) -> (Pose, f32, MeshTilt) {
         let (f, r, u) = camera.basis();
         let p = [0, 1, 2].map(|k| camera.pos[k] + f[k] * self.forward + r[k] * self.right + u[k] * self.up);
-        let side = if camera.mirror { -1.0 } else { 1.0 };
-        let pose = Pose {
-            cell: camera.cell,
-            x: p[0],
-            y: p[1],
-            yaw: camera.yaw + self.yaw * side,
-            mirror: camera.mirror,
+        let (yaw, tilt) = if self.yaw == 0.0 && self.pitch == 0.0 && self.roll == 0.0 {
+            (camera.yaw, MeshTilt::new(camera.pitch, camera.roll))
+        } else {
+            // Screen left is `-r` (the mirrored right in a mirrored chart), so the composed axes
+            // have the chart's handedness and the model is the mirror image there.
+            let to_chart = |a: [f32; 3]| [0, 1, 2].map(|k| f[k] * a[0] - r[k] * a[1] + u[k] * a[2]);
+            let [fwd, left, up] = manifold_assets::mesh_axes(self.yaw, MeshTilt::new(self.pitch, self.roll), false).map(to_chart);
+            yaw_tilt_of_axes(fwd, left, up)
         };
-        (pose, p[2], MeshTilt::new(camera.pitch + self.pitch, camera.roll + self.roll))
+        let pose = Pose { cell: camera.cell, x: p[0], y: p[1], yaw, mirror: camera.mirror };
+        (pose, p[2], tilt)
+    }
+}
+
+/// Yaw and tilt whose [`manifold_assets::mesh_axes`] are `fwd`, `left`, `up` (orthonormal, of
+/// either handedness): pitch in `-pi/2..=pi/2`. With `fwd` vertical, roll is taken as zero and
+/// the yaw comes from `up`.
+fn yaw_tilt_of_axes(fwd: [f32; 3], left: [f32; 3], up: [f32; 3]) -> (f32, MeshTilt) {
+    let h = fwd[0].hypot(fwd[1]);
+    let pitch = fwd[2].atan2(h);
+    if h > 1e-6 {
+        (fwd[1].atan2(fwd[0]), MeshTilt::new(pitch, (-left[2]).atan2(up[2])))
+    } else {
+        // Nose straight up (or down): up = -sin(pitch) * (cos yaw, sin yaw, 0).
+        let s = -pitch.signum();
+        ((s * up[1]).atan2(s * up[0]), MeshTilt::new(pitch, 0.0))
     }
 }
 
@@ -2171,6 +2194,19 @@ impl GameSession {
         }))
     }
 
+    /// Removes the physics body of every view-model actor. Called first in [`Self::step`], so an
+    /// actor the game turned into a view model since the last step cannot be pushed, shot or
+    /// caught in a blast during this one.
+    fn remove_view_model_bodies(&mut self) {
+        for actor in &mut self.actors {
+            if actor.view_model.is_some()
+                && let Some(bid) = actor.body_id.take()
+            {
+                self.physics.remove_body(bid);
+            }
+        }
+    }
+
     /// Display name of a projectile's owner for HUD messages: an NPC's name for `"npc:<id>"`, an
     /// actor's id (upper-cased, underscores as spaces) for an actor, `TURRET` otherwise.
     pub fn shooter_name(&self, owner_id: &str) -> String {
@@ -2532,6 +2568,7 @@ impl GameSession {
     /// actors, NPCs, rules) once.
     pub fn step_players(&mut self, inputs: &[PlayerInput], dt: f32) -> SessionStepOut {
         self.check_anim_clips();
+        self.remove_view_model_bodies();
         let dt = dt.clamp(0.0, 0.1);
         let mut events = Vec::new();
         let mut raw_sounds: Vec<SoundAt> = Vec::new();
