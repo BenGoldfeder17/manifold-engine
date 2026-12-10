@@ -147,7 +147,8 @@ fn legacy_event(ev: &GameEvent) -> Option<String> {
         } => Some(format!(
             "Explosion {{ cell: {cell:?}, pos: {pos:?}, radius: {radius:?} }}"
         )),
-        GameEvent::WeaponFired { .. }
+        GameEvent::NpcDamaged { .. }
+        | GameEvent::WeaponFired { .. }
         | GameEvent::WeaponDryFired { .. }
         | GameEvent::WeaponReloadStarted { .. }
         | GameEvent::WeaponReloadFinished { .. }

@@ -381,6 +381,7 @@ pub fn aim_projectile_at_player(
         explosion_radius: spec.explosion_radius,
         explosion_force: spec.explosion_force,
         explosion_damage: spec.explosion_damage,
+        explosion_splash_damage: manifold_physics::DEFAULT_SPLASH_DAMAGE,
         lifetime: spec.lifetime,
         color: spec.color,
         tag: spec.tag.clone(),

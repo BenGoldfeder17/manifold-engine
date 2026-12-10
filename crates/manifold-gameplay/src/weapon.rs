@@ -37,7 +37,7 @@
 
 use crate::{CharacterController, GameEvent, GameSession, PlayerInput, TransientLight};
 use manifold_core::world::Pose;
-use manifold_physics::{DEFAULT_EXPLOSION_DAMAGE, Projectile};
+use manifold_physics::{DEFAULT_EXPLOSION_DAMAGE, DEFAULT_SPLASH_DAMAGE, Projectile};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -104,6 +104,8 @@ pub struct WeaponBlast {
     pub force: f32,
     /// Damage to the player at the centre, scaled by distance falloff.
     pub player_damage: f32,
+    /// Damage to hostile NPCs and destructible actors at the centre, scaled by distance falloff.
+    pub splash_damage: f32,
 }
 
 impl Default for WeaponBlast {
@@ -112,6 +114,7 @@ impl Default for WeaponBlast {
             radius: 0.0,
             force: 0.0,
             player_damage: DEFAULT_EXPLOSION_DAMAGE,
+            splash_damage: DEFAULT_SPLASH_DAMAGE,
         }
     }
 }
@@ -396,6 +399,7 @@ impl WeaponDef {
                 radius: 2.2,
                 force: 16.0,
                 player_damage: DEFAULT_EXPLOSION_DAMAGE,
+                splash_damage: 110.0,
             },
             muzzle_flash: MuzzleFlash {
                 color: [1.0, 0.55, 0.2],
@@ -946,6 +950,7 @@ impl GameSession {
                 explosion_radius: def.blast.radius,
                 explosion_force: def.blast.force,
                 explosion_damage: def.blast.player_damage,
+                explosion_splash_damage: def.blast.splash_damage,
                 lifetime: pr.lifetime,
                 color: pr.color,
                 tag: pr.tag.clone(),

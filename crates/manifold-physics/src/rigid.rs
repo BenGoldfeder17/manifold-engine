@@ -106,6 +106,15 @@ fn default_explosion_damage() -> f32 {
     DEFAULT_EXPLOSION_DAMAGE
 }
 
+/// Default damage an explosion deals at its centre to hostile NPCs and destructible actors
+/// ([`Projectile::explosion_splash_damage`]); the session used this flat value before the field
+/// existed.
+pub const DEFAULT_SPLASH_DAMAGE: f32 = 85.0;
+
+fn default_splash_damage() -> f32 {
+    DEFAULT_SPLASH_DAMAGE
+}
+
 impl RigidBody {
     pub fn dynamic_prop(
         id: BodyId,
@@ -257,6 +266,10 @@ pub struct Projectile {
     /// (`35.0` by default, the value the session used before this field existed).
     #[serde(default = "default_explosion_damage")]
     pub explosion_damage: f32,
+    /// Damage the explosion deals to hostile NPCs and destructible actors at its centre, scaled
+    /// by the same falloff ([`DEFAULT_SPLASH_DAMAGE`] = 85 by default).
+    #[serde(default = "default_splash_damage")]
+    pub explosion_splash_damage: f32,
     pub lifetime: f32,
     pub color: [f32; 3],
     pub tag: String,
@@ -322,6 +335,8 @@ pub enum PhysicsEvent {
         explosion_force: f32,
         /// Player damage at the blast centre (scaled by falloff); see [`Projectile::explosion_damage`].
         explosion_damage: f32,
+        /// NPC and actor damage at the blast centre; see [`Projectile::explosion_splash_damage`].
+        explosion_splash_damage: f32,
     },
     ProjectileHitBody {
         projectile_id: ProjectileId,
@@ -335,6 +350,8 @@ pub enum PhysicsEvent {
         explosion_force: f32,
         /// Player damage at the blast centre (scaled by falloff); see [`Projectile::explosion_damage`].
         explosion_damage: f32,
+        /// NPC and actor damage at the blast centre; see [`Projectile::explosion_splash_damage`].
+        explosion_splash_damage: f32,
     },
     ProjectileHitPlayer {
         projectile_id: ProjectileId,
@@ -1541,6 +1558,7 @@ impl PhysicsWorld {
                         explosion_radius: proj.explosion_radius,
                         explosion_force: proj.explosion_force,
                         explosion_damage: proj.explosion_damage,
+                        explosion_splash_damage: proj.explosion_splash_damage,
                     });
                     continue;
                 } else if proj.bounces_left > 0 {
@@ -1584,6 +1602,7 @@ impl PhysicsWorld {
                         explosion_radius: proj.explosion_radius,
                         explosion_force: proj.explosion_force,
                         explosion_damage: proj.explosion_damage,
+                        explosion_splash_damage: proj.explosion_splash_damage,
                     });
                     continue;
                 }

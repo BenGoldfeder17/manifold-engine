@@ -1363,7 +1363,9 @@ Top level:
   destroyed_actors = ["id"]    each actor is destroyed at the end
   events = ["Tag"]             each event was emitted; "Tag" matches "Tag" or "Tag:<detail>",
                                e.g. "PlayerJumped", "DoorOpened:medbay_bulkhead",
-                               "NpcTalked:npc_dr_vance", "QuestCompleted:<id>"
+                               "NpcTalked:npc_dr_vance", "QuestCompleted:<id>",
+                               "WeaponFired:smg", "NpcDamaged:<npc id>",
+                               "Explosion:player" (the owner; plain "Explosion" matches any)
   jump_pad_triggered = true    a jump pad launched (or did not, if false)
   water_entered = true         the player entered water (or did not, if false)
   min_constraints = 1          at least this many physics constraints exist
@@ -1513,7 +1515,8 @@ fn format_game_event_tag(ev: &GameEvent) -> String {
         GameEvent::DoorOpened { door_id } => format!("DoorOpened:{door_id}"),
         GameEvent::PlayerJumped => "PlayerJumped".into(),
         GameEvent::PlayerFired => "PlayerFired".into(),
-        GameEvent::Explosion { .. } => "Explosion".into(),
+        GameEvent::Explosion { owner_id, .. } if owner_id.is_empty() => "Explosion".into(),
+        GameEvent::Explosion { owner_id, .. } => format!("Explosion:{owner_id}"),
         GameEvent::ExitReached { .. } => "ExitReached".into(),
         GameEvent::PlayerCaught { by_actor_id } => format!("PlayerCaught:{by_actor_id}"),
         GameEvent::LightsChanged { .. } => "LightsChanged".into(),
@@ -1525,6 +1528,7 @@ fn format_game_event_tag(ev: &GameEvent) -> String {
         GameEvent::QuestStarted { quest_id } => format!("QuestStarted:{quest_id}"),
         GameEvent::QuestCompleted { quest_id } => format!("QuestCompleted:{quest_id}"),
         GameEvent::NpcDefeated { npc_id } => format!("NpcDefeated:{npc_id}"),
+        GameEvent::NpcDamaged { npc_id, .. } => format!("NpcDamaged:{npc_id}"),
         GameEvent::WeaponFired { weapon_id, .. } => format!("WeaponFired:{weapon_id}"),
         GameEvent::WeaponDryFired { weapon_id } => format!("WeaponDryFired:{weapon_id}"),
         GameEvent::WeaponReloadStarted { weapon_id } => format!("WeaponReloadStarted:{weapon_id}"),

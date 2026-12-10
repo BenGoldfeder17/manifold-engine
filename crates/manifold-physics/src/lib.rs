@@ -33,6 +33,7 @@ pub use rigid::{
     BodyId, ColliderShape, DEFAULT_EXPLOSION_DAMAGE, ExplosionHit, PhysicsEvent, PhysicsRayHit,
     PhysicsWorld, Projectile, ProjectileId, RigidBody, TriggerVolume,
 };
+pub use rigid::DEFAULT_SPLASH_DAMAGE;
 
 #[cfg(test)]
 mod tests {
@@ -181,6 +182,7 @@ mod tests {
             explosion_radius: 2.5,
             explosion_force: 18.0,
             explosion_damage: DEFAULT_EXPLOSION_DAMAGE,
+            explosion_splash_damage: DEFAULT_SPLASH_DAMAGE,
             lifetime: 2.0,
             color: [1.0, 0.4, 0.1],
             tag: "plasma".into(),
@@ -598,6 +600,7 @@ mod tests {
             explosion_radius: 0.0,
             explosion_force: 0.0,
             explosion_damage: DEFAULT_EXPLOSION_DAMAGE,
+            explosion_splash_damage: DEFAULT_SPLASH_DAMAGE,
             lifetime: 2.0,
             color: [1.0, 0.2, 0.1],
             tag: "turret_laser".into(),

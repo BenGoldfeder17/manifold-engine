@@ -50,7 +50,7 @@ use manifold_core::world::{
 use manifold_light::{BakeConfig, bake, rebake_around};
 use manifold_physics::{
     BodyId, CharacterMoveCmd, CharacterPhysics, ColliderShape, DEFAULT_EXPLOSION_DAMAGE,
-    PhysicsEvent, PhysicsWorld, Projectile, RigidBody, TriggerVolume, step_character_physics_ex,
+    DEFAULT_SPLASH_DAMAGE, PhysicsEvent, PhysicsWorld, Projectile, RigidBody, TriggerVolume, step_character_physics_ex,
 };
 use manifold_render::{DynamicLightInput, FlashlightState};
 pub use manifold_ui::{UiAnchor, UiCustomElement};
@@ -137,6 +137,10 @@ pub enum GameEvent {
         cell: CellId,
         pos: [f32; 3],
         radius: f32,
+        /// Who set it off: the projectile's `owner_id` (`"player"` for the player's weapons,
+        /// `"npc:<id>"`, a turret's actor id), the instigator of the blast that set off a chain
+        /// explosion, empty when unknown.
+        owner_id: String,
     },
     ExitReached {
         cell: CellId,
@@ -166,6 +170,16 @@ pub enum GameEvent {
     },
     NpcDefeated {
         npc_id: String,
+    },
+    /// An NPC lost `amount` health (a projectile hit or explosion splash; emitted before
+    /// [`GameEvent::NpcDefeated`]). `cell` / `pos` is where: the hit point of a projectile, the
+    /// NPC's centre for splash. `source` is the instigator, as in [`GameEvent::Explosion`].
+    NpcDamaged {
+        npc_id: String,
+        amount: f32,
+        cell: CellId,
+        pos: [f32; 3],
+        source: String,
     },
     /// The player's equipped weapon fired one shot of `pellets` projectiles from `pos` in `cell`
     /// (the muzzle, absolute in that cell's chart) along `dir` (the aim before spread).
@@ -1047,7 +1061,9 @@ impl GameSession {
     /// Trigger a portal-propagating explosion with radial blast physics, scorch decal, fire/smoke VFX & dynamic flash!
     ///
     /// `pos` is absolute in `cell`'s chart (floor height included). The player takes
-    /// `player_damage * falloff`; destructible actors and hostile NPCs in range take `85 * falloff`.
+    /// `player_damage * falloff`; destructible actors and hostile NPCs in range take
+    /// [`DEFAULT_SPLASH_DAMAGE`]` * falloff`. The owner is unknown (empty); see
+    /// [`GameSession::trigger_explosion_owned`].
     #[allow(clippy::too_many_arguments)]
     pub fn trigger_explosion(
         &mut self,
@@ -1060,7 +1076,44 @@ impl GameSession {
         dirty_cells: &mut Vec<CellId>,
         raw_sounds: &mut Vec<SoundAt>,
     ) {
-        events.push(GameEvent::Explosion { cell, pos, radius });
+        self.trigger_explosion_owned(
+            cell,
+            pos,
+            radius,
+            force,
+            player_damage,
+            DEFAULT_SPLASH_DAMAGE,
+            "",
+            events,
+            dirty_cells,
+            raw_sounds,
+        );
+    }
+
+    /// [`GameSession::trigger_explosion`] with the damage dealt to hostile NPCs and destructible
+    /// actors at the centre (`splash_damage * falloff`) and the instigator `owner_id`, reported
+    /// in [`GameEvent::Explosion`] and as the `source` of [`GameEvent::NpcDamaged`]. Barrels it
+    /// sets off explode with the same owner.
+    #[allow(clippy::too_many_arguments)]
+    pub fn trigger_explosion_owned(
+        &mut self,
+        cell: CellId,
+        pos: [f32; 3],
+        radius: f32,
+        force: f32,
+        player_damage: f32,
+        splash_damage: f32,
+        owner_id: &str,
+        events: &mut Vec<GameEvent>,
+        dirty_cells: &mut Vec<CellId>,
+        raw_sounds: &mut Vec<SoundAt>,
+    ) {
+        events.push(GameEvent::Explosion {
+            cell,
+            pos,
+            radius,
+            owner_id: owner_id.to_string(),
+        });
         self.queued_sfx.push("explosion_thud".into());
         raw_sounds.push(SoundAt {
             kind: SoundKind::ImpactKnock,
@@ -1146,26 +1199,23 @@ impl GameSession {
                 self.player.health = (self.player.health - dmg).max(0.0);
             } else if let Some(aid) = &h.actor_id {
                 if let Some(npc_id) = aid.strip_prefix("npc:") {
-                    if let Some(npc) = self.npcs.iter_mut().find(|n| {
+                    if let Some(ni) = self.npcs.iter().position(|n| {
                         n.id == npc_id && n.alive && n.disposition == NpcDisposition::Hostile
                     }) {
-                        npc.health -= 85.0 * h.falloff;
-                        npc.highlight_timer = 0.45;
-                        if npc.health <= 0.0 {
-                            npc.alive = false;
-                            let defeated_id = npc.id.clone();
-                            if let Some(bid) = npc.body_id.take() {
-                                self.physics.remove_body(bid);
-                            }
-                            events.push(GameEvent::NpcDefeated {
-                                npc_id: defeated_id,
-                            });
-                        }
+                        let npc = &self.npcs[ni];
+                        let at = [
+                            npc.pose.x,
+                            npc.pose.y,
+                            npc.feet_z(&self.world) + npc.hitbox_height * 0.5,
+                        ];
+                        let ncell = npc.pose.cell;
+                        self.npcs[ni].highlight_timer = 0.45;
+                        self.damage_npc(ni, splash_damage * h.falloff, ncell, at, owner_id, events);
                     }
                 } else if let Some(a) = self.actors.iter_mut().find(|a| a.id == *aid && a.alive)
                     && a.destructible
                 {
-                    a.health -= 85.0 * h.falloff;
+                    a.health -= splash_damage * h.falloff;
                     a.highlight_timer = 0.4;
                     if a.health <= 0.0 {
                         a.alive = false;
@@ -1190,16 +1240,52 @@ impl GameSession {
         }
 
         for (cc, cp, cr, cf) in chain_explosions {
-            self.trigger_explosion(
+            self.trigger_explosion_owned(
                 cc,
                 cp,
                 cr,
                 cf,
                 DEFAULT_EXPLOSION_DAMAGE,
+                DEFAULT_SPLASH_DAMAGE,
+                owner_id,
                 events,
                 dirty_cells,
                 raw_sounds,
             );
+        }
+    }
+
+    /// Take `amount` health from the NPC at `index` (reporting [`GameEvent::NpcDamaged`] when it
+    /// is more than 0) and defeat it when its health runs out.
+    fn damage_npc(
+        &mut self,
+        index: usize,
+        amount: f32,
+        cell: CellId,
+        pos: [f32; 3],
+        source: &str,
+        events: &mut Vec<GameEvent>,
+    ) {
+        let npc = &mut self.npcs[index];
+        npc.health -= amount;
+        if amount > 0.0 {
+            events.push(GameEvent::NpcDamaged {
+                npc_id: npc.id.clone(),
+                amount,
+                cell,
+                pos,
+                source: source.to_string(),
+            });
+        }
+        if npc.health <= 0.0 {
+            npc.alive = false;
+            let defeated_id = npc.id.clone();
+            if let Some(bid) = npc.body_id.take() {
+                self.physics.remove_body(bid);
+            }
+            events.push(GameEvent::NpcDefeated {
+                npc_id: defeated_id,
+            });
         }
     }
 
@@ -2414,11 +2500,13 @@ impl GameSession {
                     );
                 }
                 PhysicsEvent::ProjectileHitWorld {
+                    owner_id,
                     cell,
                     pos,
                     explosion_radius,
                     explosion_force,
                     explosion_damage,
+                    explosion_splash_damage,
                     ..
                 } => {
                     self.spawn_particle_burst(
@@ -2439,10 +2527,13 @@ impl GameSession {
                             explosion_radius,
                             explosion_force,
                             explosion_damage,
+                            explosion_splash_damage,
+                            owner_id,
                         ));
                     }
                 }
                 PhysicsEvent::ProjectileHitBody {
+                    owner_id,
                     actor_id,
                     cell,
                     pos,
@@ -2450,6 +2541,7 @@ impl GameSession {
                     explosion_radius,
                     explosion_force,
                     explosion_damage,
+                    explosion_splash_damage,
                     ..
                 } => {
                     self.spawn_particle_burst(
@@ -2465,24 +2557,15 @@ impl GameSession {
                     );
                     if let Some(aid) = actor_id {
                         if let Some(npc_id) = aid.strip_prefix("npc:") {
-                            if let Some(npc) =
-                                self.npcs.iter_mut().find(|n| n.id == npc_id && n.alive)
+                            if let Some(ni) =
+                                self.npcs.iter().position(|n| n.id == npc_id && n.alive)
                             {
+                                let npc = &mut self.npcs[ni];
                                 npc.highlight_timer = 0.45;
                                 self.hitmarker_timer = 0.22;
                                 self.queued_sfx.push("hitmarker_ping".into());
                                 if npc.disposition == NpcDisposition::Hostile {
-                                    npc.health -= damage;
-                                    if npc.health <= 0.0 {
-                                        npc.alive = false;
-                                        let defeated_id = npc.id.clone();
-                                        if let Some(bid) = npc.body_id.take() {
-                                            self.physics.remove_body(bid);
-                                        }
-                                        events.push(GameEvent::NpcDefeated {
-                                            npc_id: defeated_id,
-                                        });
-                                    }
+                                    self.damage_npc(ni, damage, cell, pos, &owner_id, &mut events);
                                 } else {
                                     let warn = format!(
                                         "HOLD FIRE — {} IS {}",
@@ -2519,6 +2602,8 @@ impl GameSession {
                                             er,
                                             ef,
                                             DEFAULT_EXPLOSION_DAMAGE,
+                                            DEFAULT_SPLASH_DAMAGE,
+                                            owner_id.clone(),
                                         ));
                                     } else {
                                         self.queued_sfx.push("crate_wood_smash".into());
@@ -2542,6 +2627,8 @@ impl GameSession {
                             explosion_radius,
                             explosion_force,
                             explosion_damage,
+                            explosion_splash_damage,
+                            owner_id,
                         ));
                     }
                 }
@@ -2575,13 +2662,15 @@ impl GameSession {
                 PhysicsEvent::TriggerExited { .. } => {}
             }
         }
-        for (ec, ep, er, ef, ed) in pending_explosions {
-            self.trigger_explosion(
+        for (ec, ep, er, ef, ed, es, owner) in pending_explosions {
+            self.trigger_explosion_owned(
                 ec,
                 ep,
                 er,
                 ef,
                 ed,
+                es,
+                &owner,
                 &mut events,
                 &mut dirty_cells,
                 &mut raw_sounds,
