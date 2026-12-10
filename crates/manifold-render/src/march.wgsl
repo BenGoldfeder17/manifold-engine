@@ -24,6 +24,8 @@ const WALK_SCAN_INST: u32 = 1u;
 const WALK_MESH_BVH: u32 = 2u;
 
 const MAX_RAY_STEPS: i32 = 192;
+// Largest BVH leaf (`manifold_assets::bvh::MAX_LEAF_TRIS`).
+const MAX_LEAF_TRIS: u32 = 4u;
 const BIG_T: f32 = 1.0e30;
 
 struct GpuBvhNode {
@@ -33,14 +35,18 @@ struct GpuBvhNode {
   miss_skip: u32,
 }
 
+// 96 bytes, `manifold_assets::GpuMeshTri`.
 struct GpuMeshTri {
   v0: vec3<f32>,
   tex_layer: u32,
   e1: vec3<f32>,
-  rgba: u32,
+  rgba: u32,          // sRGB base colour + alpha (RGBA8)
   e2: vec3<f32>,
   rough_emit: u32,
-  uvs: vec4<u32>,
+  normals: vec3<u32>, // octahedral snorm16 vertex normals (all equal = flat-shaded)
+  material: u32,      // bits 0..7 metallic, bits 8..15 alpha-cutout threshold (0 = opaque)
+  uv01: vec4<f32>,    // unwrapped (u0, v0, u1, v1)
+  uv2: vec4<f32>,     // unwrapped (u2, v2), zw unused
 }
 
 struct GpuMeshInst {
@@ -51,7 +57,7 @@ struct GpuMeshInst {
   c2l_row0: vec4<f32>,
   c2l_row1: vec4<f32>,
   c2l_row2: vec4<f32>,
-  inst_info: vec4<u32>,
+  inst_info: vec4<u32>, // mesh id, BVH node count, INST_FLAG_* bits, first triangle in the frame
 }
 
 struct CellStepOut {
@@ -219,8 +225,70 @@ fn oct_decode_snorm16(p: u32) -> vec3<f32> {
   return normalize(vec3<f32>(ox, oy, sz));
 }
 
-fn unpack_uv16(p: u32) -> vec2<f32> {
-  return vec2<f32>(f32(p & 0xFFFFu) / 65535.0, f32((p >> 16u) & 0xFFFFu) / 65535.0);
+// Unwrapped texture coordinate at barycentrics (u, v) (weights of vertices 1 and 2).
+fn mesh_tri_uv(tri: GpuMeshTri, u: f32, v: f32) -> vec2<f32> {
+  return tri.uv01.xy * (1.0 - u - v) + tri.uv01.zw * u + tri.uv2.xy * v;
+}
+
+// Texel of the mesh texture array for an unwrapped UV: wrapped per sample, nearest texel.
+fn mesh_texel(uv: vec2<f32>) -> vec2<i32> {
+  let tdim = vec2<i32>(textureDimensions(t_mesh_tex));
+  return clamp(vec2<i32>(floor((uv - floor(uv)) * vec2<f32>(tdim))), vec2<i32>(0), tdim - vec2<i32>(1));
+}
+
+fn mesh_tri_has_texture(tri: GpuMeshTri) -> bool {
+  return tri.tex_layer != NO_MESH_TEX && tri.tex_layer < textureNumLayers(t_mesh_tex);
+}
+
+fn mesh_tri_metallic(tri: GpuMeshTri) -> f32 { return f32(tri.material & 0xFFu) / 255.0; }
+fn mesh_tri_cutoff(tri: GpuMeshTri) -> f32 { return f32((tri.material >> 8u) & 0xFFu) / 255.0; }
+
+// Alpha-cutout test for a ray hit at barycentrics (u, v): base alpha times the texel alpha
+// (`textureLoad`, so it is legal inside the ray walk). CPU twin: `manifold_assets::tri_alpha`.
+fn mesh_tri_cut_out(tri: GpuMeshTri, u: f32, v: f32) -> bool {
+  let cut = mesh_tri_cutoff(tri);
+  if (cut <= 0.0) { return false; }
+  var a = f32((tri.rgba >> 24u) & 0xFFu) / 255.0;
+  if (mesh_tri_has_texture(tri)) {
+    a = a * textureLoad(t_mesh_tex, mesh_texel(mesh_tri_uv(tri, u, v)), i32(tri.tex_layer), 0).a;
+  }
+  return a < cut;
+}
+
+fn mesh_local_to_cell_n(inst: GpuMeshInst, n: vec3<f32>) -> vec3<f32> {
+  return normalize(inst.c2l_row0.xyz * n.x + inst.c2l_row1.xyz * n.y + inst.c2l_row2.xyz * n.z);
+}
+
+// Shading normal in the cell chart, facing the ray `d`. A flat triangle keeps its normal flipped
+// toward the ray; a smooth one interpolates its vertex normals and is oriented by its geometric
+// normal. CPU twin: `shading_normal_facing` in `manifold_assets::bvh`.
+fn mesh_shading_normal(inst: GpuMeshInst, tri: GpuMeshTri, u: f32, v: f32, d: vec3<f32>) -> vec3<f32> {
+  let n0 = oct_decode_snorm16(tri.normals.x);
+  if (tri.normals.x == tri.normals.y && tri.normals.y == tri.normals.z) {
+    var nf = mesh_local_to_cell_n(inst, n0);
+    if (dot(nf, d) > 0.0) { nf = -nf; }
+    return nf;
+  }
+  var ng = mesh_local_to_cell_n(inst, cross(tri.e1, tri.e2));
+  if (dot(ng, d) > 0.0) { ng = -ng; }
+  let nl = n0 * (1.0 - u - v) + oct_decode_snorm16(tri.normals.y) * u + oct_decode_snorm16(tri.normals.z) * v;
+  if (dot(nl, nl) < 1.0e-12) { return ng; }
+  var ns = mesh_local_to_cell_n(inst, nl);
+  if (dot(ns, ng) < 0.0) { ns = -ns; }
+  return ns;
+}
+
+// Barycentrics (u, v) of a point on the triangle's plane (local mesh space).
+fn mesh_tri_bary(tri: GpuMeshTri, p: vec3<f32>) -> vec2<f32> {
+  let r = p - tri.v0;
+  let d00 = dot(tri.e1, tri.e1);
+  let d01 = dot(tri.e1, tri.e2);
+  let d11 = dot(tri.e2, tri.e2);
+  let d20 = dot(r, tri.e1);
+  let d21 = dot(r, tri.e2);
+  let den = max(d00 * d11 - d01 * d01, 1.0e-20);
+  let uv = vec2<f32>(d11 * d20 - d01 * d21, d00 * d21 - d01 * d20) / den;
+  return clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0));
 }
 
 fn unpack_rgba8_wgsl(p: u32) -> vec4<f32> {

@@ -1,0 +1,68 @@
+//! Issue 2: every mesh instance records where its triangles start in the frame, so the G-buffer
+//! can store triangle indices relative to the instance (frames past 8,192 triangles used to get
+//! scrambled textures because the frame-global index was cut to 13 bits).
+
+use manifold_assets::{
+    AssetRegistry, CoordSpace, MAX_MESH_TRIS, MeshAsset, MeshNode, PartBuilder,
+    starter::MeshPlacement,
+};
+use manifold_core::consts::{CEIL, mat};
+use manifold_core::world::{LevelMeta, Pose};
+use manifold_core::WorldBuilder;
+
+fn sphere(id: &str, rings: usize, sectors: usize) -> MeshAsset {
+    let mut pb = PartBuilder::new(0);
+    pb.add_uv_sphere([0.0, 0.0, 0.5], 0.5, rings, sectors, [0.8, 0.4, 0.2, 1.0], 0.5, 0.0);
+    let nodes = vec![MeshNode::from_trs("root", None, [0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3])];
+    MeshAsset::finish(id, CoordSpace::ManifoldZUp, nodes, vec![pb.finish()], None, 0.6)
+}
+
+#[test]
+fn instances_record_their_first_triangle_and_relative_indices_fit() {
+    let mut reg = AssetRegistry::builtin_starter();
+    reg.add_mesh(sphere("ball_a", 16, 24), false).unwrap(); // 768 triangles
+    reg.add_mesh(sphere("ball_b", 10, 12), false).unwrap(); // 240 triangles
+    let mut b = WorldBuilder::new();
+    let room = b.euclidean_room(6, 4, 0.0, CEIL, mat::WHITE_TILE, mat::PLASTER, mat::CEIL_TILE, false, 0);
+    let world = b.finish(LevelMeta::default());
+
+    let mut placements = Vec::new();
+    for k in 0..24u32 {
+        placements.push(MeshPlacement {
+            mesh_id: if k % 3 == 2 { "ball_b" } else { "ball_a" },
+            pose: Pose::new(room.at(k % 6, k / 6), 0.5, 0.5, 0.0),
+            z_offset: 0.0,
+            scale: 1.0,
+            anim_time: 0.0,
+            highlighted: false,
+        });
+    }
+    let frame = reg.build_gpu_frame(&world, &placements);
+    assert!(frame.tris.len() > 8192, "frame has only {} triangles", frame.tris.len());
+    assert!(frame.instances.len() >= 24);
+    assert!(frame.limit_warnings().is_empty());
+
+    let mut roots = std::collections::BTreeSet::new();
+    for inst in &frame.instances {
+        roots.insert(inst.bvh_root);
+        let mesh = &reg.meshes()[inst.meta[0] as usize];
+        let posed = &mesh.rest_bvh.tris;
+        let first = inst.meta[3] as usize;
+        // The instance's triangles start at meta[3] and are exactly its posed mesh's triangles.
+        assert_eq!(&frame.tris[first..first + posed.len()], &posed[..], "instance of {}", mesh.id);
+        // Every leaf of its BVH addresses triangles inside that range: relative index < tri count.
+        let (root, count) = (inst.bvh_root as usize, inst.meta[1] as usize);
+        for node in &frame.nodes[root..root + count] {
+            let n = node.leaf_info >> 24;
+            if n == 0 {
+                continue;
+            }
+            let global = (node.leaf_info & 0x00FF_FFFF) as usize;
+            let rel = global - first;
+            assert!(rel + n as usize <= posed.len(), "{}: leaf {rel}+{n} past {}", mesh.id, posed.len());
+            assert!(rel < MAX_MESH_TRIS);
+        }
+    }
+    // Each placement has its own posed copy.
+    assert_eq!(roots.len(), 24);
+}

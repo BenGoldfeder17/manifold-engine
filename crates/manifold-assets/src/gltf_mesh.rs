@@ -9,7 +9,7 @@ use crate::bvh::{BuiltBvh, GpuMeshTri, MESH_TEX_SIZE, NO_MESH_TEX, build_bvh};
 use crate::math::{
     MAT4_IDENTITY, Mat4, QUAT_IDENTITY, Quat, cross3, lerp3, mat4_from_trs, mat4_mul,
     mat4_transform_point, normalize3, oct_encode_snorm16, pack_rgba_f32, pack_rough_emit,
-    pack_uv_u16x2, quat_normalize, quat_slerp, sub3,
+    pack_tri_material, quat_normalize, quat_slerp, sub3,
 };
 use std::f32::consts::{PI, TAU};
 
@@ -151,19 +151,21 @@ pub struct MeshVertex {
     pub color: [f32; 4],
 }
 
+/// One triangle of a [`MeshPart`]. Positions, normals and texture coordinates come from the
+/// part's vertices (`indices`); the rest is per triangle.
 #[derive(Clone, Copy, Debug)]
 pub struct StaticTri {
     pub indices: [u32; 3],
     /// Index into [`MeshAsset::textures`], or [`NO_MESH_TEX`].
     pub tex_layer: u32,
+    /// sRGB-encoded base colour and alpha (RGBA8), multiplied with the texture.
     pub rgba: u32,
     pub rough_emit: u32,
-    pub uv0: u32,
-    pub uv1: u32,
-    pub uv2: u32,
-    /// Metallic factor (kept on the CPU side and in exported `.glb` files; the GPU mesh triangle
-    /// format has no metallic channel).
+    /// Metallic factor `0..1` (8 bits on the GPU).
     pub metallic: f32,
+    /// Alpha-cutout threshold `0..1`: texels whose alpha (times `rgba` alpha) is below it are
+    /// not hit by any ray. `0` = opaque (glTF `OPAQUE`; `MASK` uses `alphaCutoff`, `BLEND` 0.5).
+    pub alpha_cutoff: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -330,7 +332,9 @@ impl MeshAsset {
         tmp
     }
 
-    fn compute_rest_bvh(&self) -> BuiltBvh {
+    /// Rest-pose BVH; recompute it (into `rest_bvh`) whenever `tex_base` changes, since its
+    /// triangles carry absolute texture layers.
+    pub(crate) fn compute_rest_bvh(&self) -> BuiltBvh {
         if self.is_animated() {
             self.pose_bvh_clip(0, 0.0)
         } else {
@@ -511,12 +515,16 @@ impl MeshAsset {
                 let p2 = map_p(mat4_transform_point(&m, vc.pos));
                 let e1 = sub3(p1, p0);
                 let e2 = sub3(p2, p0);
-                let n_raw = map_p(mat3_mul_vec(&nmat, va.normal));
-                let n = if (n_raw[0] * n_raw[0] + n_raw[1] * n_raw[1] + n_raw[2] * n_raw[2]) > 1e-12
-                {
-                    normalize3(n_raw)
-                } else {
-                    normalize3(cross3(e1, e2))
+                let face_n = normalize3(cross3(e1, e2));
+                // Per-vertex normals; a vertex without one uses the face normal. Equal vertex
+                // normals (the usual case for procedural meshes) keep the triangle flat-shaded.
+                let vn = |v: &MeshVertex| {
+                    let n_raw = map_p(mat3_mul_vec(&nmat, v.normal));
+                    if (n_raw[0] * n_raw[0] + n_raw[1] * n_raw[1] + n_raw[2] * n_raw[2]) > 1e-12 {
+                        oct_encode_snorm16(normalize3(n_raw))
+                    } else {
+                        oct_encode_snorm16(face_n)
+                    }
                 };
                 let tex_layer = if st.tex_layer == NO_MESH_TEX {
                     NO_MESH_TEX
@@ -530,7 +538,10 @@ impl MeshAsset {
                     rgba: st.rgba,
                     e2,
                     rough_emit: st.rough_emit,
-                    uvs: [st.uv0, st.uv1, st.uv2, oct_encode_snorm16(n)],
+                    normals: [vn(va), vn(vb), vn(vc)],
+                    material: pack_tri_material(st.metallic, st.alpha_cutoff),
+                    uv01: [va.uv[0], va.uv[1], vb.uv[0], vb.uv[1]],
+                    uv2: [vc.uv[0], vc.uv[1], 0.0, 0.0],
                 });
             }
         }
@@ -685,6 +696,7 @@ pub struct PartBuilder {
     tris: Vec<StaticTri>,
     tex_layer: u32,
     metallic: f32,
+    alpha_cutoff: f32,
 }
 
 impl PartBuilder {
@@ -695,7 +707,13 @@ impl PartBuilder {
             tris: Vec::new(),
             tex_layer: NO_MESH_TEX,
             metallic: 0.0,
+            alpha_cutoff: 0.0,
         }
+    }
+
+    /// Alpha-cutout threshold used by the triangles added from now on (`0` = opaque).
+    pub fn set_alpha_cutoff(&mut self, cutoff: f32) {
+        self.alpha_cutoff = if cutoff.is_finite() { cutoff.clamp(0.0, 1.0) } else { 0.0 };
     }
 
     /// Texture layer (local to the mesh's [`MeshAsset::textures`]) used by the triangles added
@@ -715,9 +733,6 @@ impl PartBuilder {
     }
 
     fn push_tri(&mut self, pts: [[f32; 3]; 3], uvs: [[f32; 2]; 3], normal: [f32; 3], color: [f32; 4], rough: f32, emit: f32) {
-        // Builder UVs span [0, 1]; the 16-bit packer wraps exactly 1.0 to 0, which would collapse
-        // every face onto texel 0, so the far edge is kept one code below 1.
-        let uvs = uvs.map(|uv| uv.map(|c| c.clamp(0.0, 65534.0 / 65535.0)));
         let base = self.vertices.len() as u32;
         for i in 0..3 {
             self.vertices.push(MeshVertex { pos: pts[i], normal, uv: uvs[i], color });
@@ -727,10 +742,8 @@ impl PartBuilder {
             tex_layer: self.tex_layer,
             rgba: pack_rgba_f32(color),
             rough_emit: pack_rough_emit(rough, emit),
-            uv0: pack_uv_u16x2(uvs[0]),
-            uv1: pack_uv_u16x2(uvs[1]),
-            uv2: pack_uv_u16x2(uvs[2]),
             metallic: self.metallic,
+            alpha_cutoff: self.alpha_cutoff,
         });
     }
 
@@ -1162,13 +1175,51 @@ mod tests {
     }
 
     #[test]
-    fn builder_uvs_span_the_whole_texture_after_packing() {
+    fn uvs_reach_the_gpu_unwrapped_so_tiling_survives() {
+        // A quad tiling a texture 4x: corner UVs 0..4 must arrive as 0..4 (the shader wraps per
+        // sample); wrapping per vertex would turn 4.0 into 0 and smear the whole quad.
         let mut pb = PartBuilder::new(0);
-        pb.add_box([0.0; 3], [1.0; 3], [1.0; 4], 0.5, 0.0);
-        let part = pb.finish();
-        let t = &part.tris[0];
-        let us: Vec<f32> = [t.uv0, t.uv1, t.uv2].iter().map(|&p| crate::math::unpack_uv_u16x2(p)[0]).collect();
-        assert!(us.iter().any(|&u| u > 0.99), "far edge collapsed to 0: {us:?}");
+        pb.add_quad_uv(
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+            [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]],
+            [0.0, -1.0, 0.0],
+            [1.0; 4],
+            0.5,
+            0.0,
+        );
+        let nodes = vec![MeshNode::from_trs("root", None, [0.0; 3], QUAT_IDENTITY, [1.0; 3])];
+        let m = MeshAsset::finish("tiles", CoordSpace::ManifoldZUp, nodes, vec![pb.finish()], None, 1.0);
+        let t = &m.posed_triangles(0, 0.0)[0];
+        assert_eq!(t.uv01, [0.0, 0.0, 4.0, 0.0]);
+        assert_eq!(&t.uv2[..2], &[4.0, 4.0]);
+        assert_eq!(t.uv_at(0.5, 0.25), [3.0, 1.0]);
+        // Same vertex normals: flat-shaded.
+        assert!(t.is_flat());
+    }
+
+    #[test]
+    fn distinct_vertex_normals_make_a_smooth_triangle() {
+        let mut part = PartBuilder::new(0).finish();
+        let n = [[0.0, -1.0, 0.0], [0.6, -0.8, 0.0], [-0.6, -0.8, 0.0]];
+        for (i, p) in [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]].into_iter().enumerate() {
+            part.vertices.push(MeshVertex { pos: p, normal: n[i], uv: [0.0; 2], color: [1.0; 4] });
+        }
+        part.tris.push(StaticTri {
+            indices: [0, 1, 2],
+            tex_layer: NO_MESH_TEX,
+            rgba: 0xFFFF_FFFF,
+            rough_emit: 0,
+            metallic: 0.75,
+            alpha_cutoff: 0.5,
+        });
+        let nodes = vec![MeshNode::from_trs("root", None, [0.0; 3], QUAT_IDENTITY, [1.0; 3])];
+        let m = MeshAsset::finish("smooth", CoordSpace::ManifoldZUp, nodes, vec![part], None, 1.0);
+        let t = &m.posed_triangles(0, 0.0)[0];
+        assert!(!t.is_flat());
+        let mid = t.normal_at(0.5, 0.0);
+        assert!((mid[0] - 0.316).abs() < 0.01 && (mid[1] + 0.949).abs() < 0.01, "{mid:?}");
+        let (metal, cut) = crate::math::unpack_tri_material(t.material);
+        assert!((metal - 0.75).abs() < 0.01 && (cut - 0.5).abs() < 0.01);
     }
 
     #[test]

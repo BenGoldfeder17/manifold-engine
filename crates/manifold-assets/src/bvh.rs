@@ -1,6 +1,9 @@
 //! Stackless threaded skip-pointer SAH BVH for GPU ray tracing of 3D meshes across portals.
 
-use crate::math::{cross3, dot3, normalize3, oct_decode_snorm16, sub3, unpack_rgba8, unpack_rough_emit};
+use crate::math::{
+    cross3, dot3, normalize3, oct_decode_snorm16, sub3, unpack_rgba8, unpack_rough_emit,
+    unpack_tri_material,
+};
 use bytemuck::{Pod, Zeroable};
 use manifold_core::topo::{pass_sight, unfold_all};
 use manifold_core::world::{CellId, Pose, World};
@@ -12,6 +15,14 @@ pub const BVH_SENTINEL: u32 = 0xFFFF_FFFF;
 pub const INST_FLAG_MIRRORED: u32 = 1 << 0;
 pub const INST_FLAG_HIGHLIGHTED: u32 = 1 << 1;
 pub const INST_FLAG_PORTAL_DUP: u32 = 1 << 2;
+
+/// Most instances one frame can shade: the G-buffer stores a 16-bit instance index.
+pub const MAX_FRAME_INSTANCES: usize = 1 << 16;
+/// Most triangles one posed mesh can have: the G-buffer stores a 19-bit triangle index relative
+/// to the instance's first triangle.
+pub const MAX_MESH_TRIS: usize = 1 << 19;
+/// Most triangles one frame can hold: BVH leaves address triangles with 24 bits.
+pub const MAX_FRAME_TRIS: usize = 1 << 24;
 
 const AABB_PAD: f32 = 1.0e-5;
 const RAY_T_MIN: f32 = 1.0e-5;
@@ -26,20 +37,63 @@ pub struct GpuBvhNode {
     pub miss_skip: u32,
 }
 
-/// 64-byte posed local-space triangle for ray tracing.
+/// 96-byte posed local-space triangle for ray tracing (`struct GpuMeshTri` in `march.wgsl`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct GpuMeshTri {
     pub v0: [f32; 3],
+    /// Absolute layer in the GPU mesh texture array, or [`NO_MESH_TEX`].
     pub tex_layer: u32,
     pub e1: [f32; 3],
+    /// sRGB-encoded base colour and alpha (RGBA8), multiplied with the texture.
     pub rgba: u32,
     pub e2: [f32; 3],
     pub rough_emit: u32,
-    pub uvs: [u32; 4],
+    /// Octahedral snorm16 normals of vertices 0, 1, 2 (all equal on a flat-shaded triangle).
+    pub normals: [u32; 3],
+    /// Metallic and alpha-cutout threshold, see [`crate::math::pack_tri_material`].
+    pub material: u32,
+    /// Texture coordinates `(u0, v0, u1, v1)`, not wrapped (tiling survives interpolation; the
+    /// shader wraps per sample).
+    pub uv01: [f32; 4],
+    /// Texture coordinates of vertex 2 in `[0..2]`; `[2..4]` are zero.
+    pub uv2: [f32; 4],
 }
 
 impl GpuMeshTri {
+    /// `true` when all three vertex normals are the same (flat shading).
+    #[inline]
+    pub fn is_flat(&self) -> bool {
+        self.normals[0] == self.normals[1] && self.normals[1] == self.normals[2]
+    }
+
+    /// Local-space shading normal at barycentrics `(u, v)` (weights of vertices 1 and 2).
+    pub fn normal_at(&self, u: f32, v: f32) -> [f32; 3] {
+        let n0 = oct_decode_snorm16(self.normals[0]);
+        if self.is_flat() {
+            return n0;
+        }
+        let n1 = oct_decode_snorm16(self.normals[1]);
+        let n2 = oct_decode_snorm16(self.normals[2]);
+        let w = 1.0 - u - v;
+        normalize3([0, 1, 2].map(|k| n0[k] * w + n1[k] * u + n2[k] * v))
+    }
+
+    /// Texture coordinate at barycentrics `(u, v)`, not wrapped.
+    pub fn uv_at(&self, u: f32, v: f32) -> [f32; 2] {
+        let w = 1.0 - u - v;
+        [
+            self.uv01[0] * w + self.uv01[2] * u + self.uv2[0] * v,
+            self.uv01[1] * w + self.uv01[3] * u + self.uv2[1] * v,
+        ]
+    }
+
+    /// Alpha-cutout threshold (`0` = opaque).
+    #[inline]
+    pub fn alpha_cutoff(&self) -> f32 {
+        unpack_tri_material(self.material).1
+    }
+
     #[inline]
     pub fn aabb(&self) -> ([f32; 3], [f32; 3]) {
         let v1 = [
@@ -87,6 +141,8 @@ pub struct GpuMeshInst {
     pub c2l_row0: [f32; 4],
     pub c2l_row1: [f32; 4],
     pub c2l_row2: [f32; 4],
+    /// `[mesh_id, bvh node count, INST_FLAG_* bits, index of the instance's first triangle in
+    /// the frame]` (`inst_info` in WGSL).
     pub meta: [u32; 4],
 }
 
@@ -105,6 +161,52 @@ impl MeshGpuFrame {
 
     pub fn is_empty(&self) -> bool {
         self.instances.is_empty()
+    }
+
+    /// Problems that make this frame render incorrectly: more than [`MAX_FRAME_INSTANCES`]
+    /// instances, more than [`MAX_FRAME_TRIS`] triangles, or a posed mesh with more than
+    /// [`MAX_MESH_TRIS`] triangles. Empty when the frame is within limits.
+    pub fn limit_warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.instances.len() > MAX_FRAME_INSTANCES {
+            out.push(format!(
+                "{} mesh instances in one frame; only {MAX_FRAME_INSTANCES} can be shaded correctly",
+                self.instances.len()
+            ));
+        }
+        if self.tris.len() > MAX_FRAME_TRIS {
+            out.push(format!(
+                "{} mesh triangles in one frame; BVH leaves address at most {MAX_FRAME_TRIS}",
+                self.tris.len()
+            ));
+        }
+        if self.tris.len() > MAX_MESH_TRIS {
+            // Only then can a single mesh be too large: measure each distinct BVH's triangle span.
+            let mut seen = std::collections::HashSet::new();
+            for inst in &self.instances {
+                if !seen.insert(inst.bvh_root) {
+                    continue;
+                }
+                let (root, count) = (inst.bvh_root as usize, inst.meta[1] as usize);
+                let end_tri = self
+                    .nodes
+                    .get(root..root.saturating_add(count).min(self.nodes.len()))
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter(|n| n.leaf_info >> 24 > 0)
+                    .map(|n| (n.leaf_info & 0x00FF_FFFF) + (n.leaf_info >> 24))
+                    .max()
+                    .unwrap_or(0);
+                let span = end_tri.saturating_sub(inst.meta[3]) as usize;
+                if span > MAX_MESH_TRIS {
+                    out.push(format!(
+                        "mesh {} has {span} triangles; only the first {MAX_MESH_TRIS} can be shaded correctly",
+                        inst.meta[0]
+                    ));
+                }
+            }
+        }
+        out
     }
 }
 
@@ -127,8 +229,9 @@ struct BuildNode {
 
 /// Bins per axis of the SAH split search.
 const SAH_BINS: usize = 16;
-/// Largest leaf the SAH may keep when splitting does not pay off.
-const MAX_LEAF_TRIS: u32 = 4;
+/// Largest leaf the SAH may keep when splitting does not pay off (the shaders test up to this many
+/// triangles per leaf; see `MAX_LEAF_TRIS` in `march.wgsl`).
+pub const MAX_LEAF_TRIS: u32 = 4;
 
 #[inline]
 fn union_aabb(a_lo: [f32; 3], a_hi: [f32; 3], b_lo: [f32; 3], b_hi: [f32; 3]) -> ([f32; 3], [f32; 3]) {
@@ -341,7 +444,8 @@ pub fn append_bvh_to_frame(frame: &mut MeshGpuFrame, bvh: &BuiltBvh) -> (u32, u3
     (node_base, bvh.nodes.len() as u32)
 }
 
-/// Instantiate a posed [`BuiltBvh`] inside `world` at `(pose, z_base, scale)`, automatically
+/// Instantiate a posed [`BuiltBvh`] (appended to `frame` with its first triangle at frame index
+/// `first_tri`, i.e. `frame.tris.len()` before [`append_bvh_to_frame`]) inside `world` at `(pose, z_base, scale)`, automatically
 /// duplicating the instance into neighboring cells if its bounding radius overlaps a portal!
 #[allow(clippy::too_many_arguments)]
 pub fn place_bvh_instance_in_world(
@@ -349,6 +453,7 @@ pub fn place_bvh_instance_in_world(
     world: &World,
     bvh_root: u32,
     node_count: u32,
+    first_tri: u32,
     bvh_aabb_min: [f32; 3],
     bvh_aabb_max: [f32; 3],
     mesh_id: u16,
@@ -400,6 +505,7 @@ pub fn place_bvh_instance_in_world(
             mirrored,
             bvh_root,
             node_count,
+            first_tri,
             bvh_aabb_min,
             bvh_aabb_max,
             mesh_id,
@@ -418,6 +524,7 @@ pub fn make_gpu_mesh_inst(
     mirrored: bool,
     bvh_root: u32,
     node_count: u32,
+    first_tri: u32,
     local_min: [f32; 3],
     local_max: [f32; 3],
     mesh_id: u16,
@@ -472,23 +579,60 @@ pub fn make_gpu_mesh_inst(
         c2l_row0: [r0[0], r0[1], r0[2], t0],
         c2l_row1: [r1[0], r1[1], r1[2], t1],
         c2l_row2: [r2[0], r2[1], r2[2], t2],
-        meta: [mesh_id as u32, node_count, flags, 0],
+        meta: [mesh_id as u32, node_count, flags, first_tri],
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CpuMeshHit {
     pub t: f32,
+    /// Shading normal in the cell chart, facing the ray.
     pub normal: [f32; 3],
     pub albedo: [f32; 3],
     pub rough: f32,
     pub emissive: f32,
     pub inst_idx: u32,
+    /// Frame index of the triangle that was hit.
+    pub tri_idx: u32,
+    /// Barycentrics `(u, v)` of the hit (weights of vertices 1 and 2).
+    pub bary: [f32; 2],
 }
 
-/// CPU ray-BVH intersection inside `cell` (mathematical twin of GPU BVH traversal).
+/// Alpha of a triangle at barycentrics `(u, v)`: base-colour alpha times the texel alpha of its
+/// texture layer (`textures` = the GPU texture array, indexed by absolute layer), sampled like
+/// `mesh_tri_alpha` in `march.wgsl`: wrapped UV, nearest texel.
+pub fn tri_alpha(tri: &GpuMeshTri, textures: &[Vec<u8>], u: f32, v: f32) -> f32 {
+    let base = unpack_rgba8(tri.rgba)[3];
+    let Some(layer) = textures.get(tri.tex_layer as usize) else {
+        return base;
+    };
+    if layer.len() < (MESH_TEX_SIZE * MESH_TEX_SIZE * 4) as usize {
+        return base;
+    }
+    let uv = tri.uv_at(u, v);
+    let n = MESH_TEX_SIZE as f32;
+    let tx = ((uv[0] - uv[0].floor()) * n).floor().clamp(0.0, n - 1.0) as usize;
+    let ty = ((uv[1] - uv[1].floor()) * n).floor().clamp(0.0, n - 1.0) as usize;
+    base * layer[(ty * MESH_TEX_SIZE as usize + tx) * 4 + 3] as f32 / 255.0
+}
+
+/// CPU ray-BVH intersection inside `cell` (mathematical twin of GPU BVH traversal), without
+/// textures: alpha cutouts use the base-colour alpha only. See [`cpu_ray_mesh_in_cell_textured`].
 pub fn cpu_ray_mesh_in_cell(
     frame: &MeshGpuFrame,
+    cell: CellId,
+    ray_o: [f32; 3],
+    ray_d: [f32; 3],
+    t_max: f32,
+) -> Option<CpuMeshHit> {
+    cpu_ray_mesh_in_cell_textured(frame, &[], cell, ray_o, ray_d, t_max)
+}
+
+/// CPU twin of the GPU mesh traversal, including alpha cutouts against `textures` (the mesh
+/// texture array, indexed by absolute layer) and smooth-normal interpolation.
+pub fn cpu_ray_mesh_in_cell_textured(
+    frame: &MeshGpuFrame,
+    textures: &[Vec<u8>],
     cell: CellId,
     ray_o: [f32; 3],
     ray_d: [f32; 3],
@@ -504,25 +648,25 @@ pub fn cpu_ray_mesh_in_cell(
         if !ray_aabb_intersects(ray_o, ray_d, inst.cell_aabb_min, inst.cell_aabb_max, best_t) {
             continue;
         }
+        let row = |r: &[f32; 4], p: [f32; 3], w: f32| r[0] * p[0] + r[1] * p[1] + r[2] * p[2] + r[3] * w;
         let lo = [
-            inst.c2l_row0[0] * ray_o[0]
-                + inst.c2l_row0[1] * ray_o[1]
-                + inst.c2l_row0[2] * ray_o[2]
-                + inst.c2l_row0[3],
-            inst.c2l_row1[0] * ray_o[0]
-                + inst.c2l_row1[1] * ray_o[1]
-                + inst.c2l_row1[2] * ray_o[2]
-                + inst.c2l_row1[3],
-            inst.c2l_row2[0] * ray_o[0]
-                + inst.c2l_row2[1] * ray_o[1]
-                + inst.c2l_row2[2] * ray_o[2]
-                + inst.c2l_row2[3],
+            row(&inst.c2l_row0, ray_o, 1.0),
+            row(&inst.c2l_row1, ray_o, 1.0),
+            row(&inst.c2l_row2, ray_o, 1.0),
         ];
         let ld = [
-            inst.c2l_row0[0] * ray_d[0] + inst.c2l_row0[1] * ray_d[1] + inst.c2l_row0[2] * ray_d[2],
-            inst.c2l_row1[0] * ray_d[0] + inst.c2l_row1[1] * ray_d[1] + inst.c2l_row1[2] * ray_d[2],
-            inst.c2l_row2[0] * ray_d[0] + inst.c2l_row2[1] * ray_d[1] + inst.c2l_row2[2] * ray_d[2],
+            row(&inst.c2l_row0, ray_d, 0.0),
+            row(&inst.c2l_row1, ray_d, 0.0),
+            row(&inst.c2l_row2, ray_d, 0.0),
         ];
+        // Local-to-cell transform of a normal: transpose of the cell-to-local rows.
+        let to_cell = |n: [f32; 3]| {
+            normalize3([
+                inst.c2l_row0[0] * n[0] + inst.c2l_row1[0] * n[1] + inst.c2l_row2[0] * n[2],
+                inst.c2l_row0[1] * n[0] + inst.c2l_row1[1] * n[1] + inst.c2l_row2[1] * n[2],
+                inst.c2l_row0[2] * n[0] + inst.c2l_row1[2] * n[1] + inst.c2l_row2[2] * n[2],
+            ])
+        };
 
         let mut node_idx = inst.bvh_root;
         while node_idx != BVH_SENTINEL && (node_idx as usize) < frame.nodes.len() {
@@ -531,50 +675,65 @@ pub fn cpu_ray_mesh_in_cell(
                 node_idx = node.miss_skip;
                 continue;
             }
-            let tri_count = node.leaf_info >> 24;
+            let tri_count = (node.leaf_info >> 24).min(MAX_LEAF_TRIS);
             if tri_count == 0 {
                 node_idx += 1;
                 continue;
             }
             let first_tri = node.leaf_info & 0x00FF_FFFF;
             for ti in 0..tri_count {
-                let tri = &frame.tris[(first_tri + ti) as usize];
-                if let Some(t_hit) = ray_tri_moller_trumbore(lo, ld, tri.v0, tri.e1, tri.e2, best_t)
-                {
-                    best_t = t_hit;
-                    let ln = oct_decode_snorm16(tri.uvs[3]);
-                    let wn = normalize3([
-                        inst.c2l_row0[0] * ln[0]
-                            + inst.c2l_row1[0] * ln[1]
-                            + inst.c2l_row2[0] * ln[2],
-                        inst.c2l_row0[1] * ln[0]
-                            + inst.c2l_row1[1] * ln[1]
-                            + inst.c2l_row2[1] * ln[2],
-                        inst.c2l_row0[2] * ln[0]
-                            + inst.c2l_row1[2] * ln[1]
-                            + inst.c2l_row2[2] * ln[2],
-                    ]);
-                    let face_n = if dot3(wn, ray_d) > 0.0 {
-                        [-wn[0], -wn[1], -wn[2]]
-                    } else {
-                        wn
-                    };
-                    let rgba = unpack_rgba8(tri.rgba);
-                    let (rough, emissive) = unpack_rough_emit(tri.rough_emit);
-                    best = Some(CpuMeshHit {
-                        t: t_hit,
-                        normal: face_n,
-                        albedo: [rgba[0], rgba[1], rgba[2]],
-                        rough,
-                        emissive,
-                        inst_idx: inst_i as u32,
-                    });
+                let tri_idx = first_tri + ti;
+                let Some(tri) = frame.tris.get(tri_idx as usize) else {
+                    continue;
+                };
+                let Some((t_hit, u, v)) = ray_tri_hit_uv(lo, ld, tri.v0, tri.e1, tri.e2, best_t) else {
+                    continue;
+                };
+                let cutoff = tri.alpha_cutoff();
+                if cutoff > 0.0 && tri_alpha(tri, textures, u, v) < cutoff {
+                    continue;
                 }
+                best_t = t_hit;
+                let normal = shading_normal_facing(tri, u, v, ray_d, to_cell);
+                let rgba = unpack_rgba8(tri.rgba);
+                let (rough, emissive) = unpack_rough_emit(tri.rough_emit);
+                best = Some(CpuMeshHit {
+                    t: t_hit,
+                    normal,
+                    albedo: [rgba[0], rgba[1], rgba[2]],
+                    rough,
+                    emissive,
+                    inst_idx: inst_i as u32,
+                    tri_idx,
+                    bary: [u, v],
+                });
             }
             node_idx = node.miss_skip;
         }
     }
     best
+}
+
+/// Shading normal in the cell chart facing the ray, as the shaders compute it: a flat triangle
+/// keeps its normal flipped toward the ray; a smooth one is oriented by its geometric normal.
+fn shading_normal_facing(
+    tri: &GpuMeshTri,
+    u: f32,
+    v: f32,
+    ray_d: [f32; 3],
+    to_cell: impl Fn([f32; 3]) -> [f32; 3],
+) -> [f32; 3] {
+    let neg = |n: [f32; 3]| [-n[0], -n[1], -n[2]];
+    if tri.is_flat() {
+        let n = to_cell(oct_decode_snorm16(tri.normals[0]));
+        return if dot3(n, ray_d) > 0.0 { neg(n) } else { n };
+    }
+    let mut ng = to_cell(cross3(tri.e1, tri.e2));
+    if dot3(ng, ray_d) > 0.0 {
+        ng = neg(ng);
+    }
+    let ns = to_cell(tri.normal_at(u, v));
+    if dot3(ns, ng) < 0.0 { neg(ns) } else { ns }
 }
 
 fn ray_aabb_intersects(
@@ -608,6 +767,7 @@ fn ray_aabb_intersects(
     true
 }
 
+#[cfg(test)]
 fn ray_tri_moller_trumbore(
     o: [f32; 3],
     d: [f32; 3],
@@ -616,6 +776,18 @@ fn ray_tri_moller_trumbore(
     e2: [f32; 3],
     t_max: f32,
 ) -> Option<f32> {
+    ray_tri_hit_uv(o, d, v0, e1, e2, t_max).map(|h| h.0)
+}
+
+/// Möller-Trumbore hit: `(t, u, v)` with `u`, `v` the weights of vertices 1 and 2.
+fn ray_tri_hit_uv(
+    o: [f32; 3],
+    d: [f32; 3],
+    v0: [f32; 3],
+    e1: [f32; 3],
+    e2: [f32; 3],
+    t_max: f32,
+) -> Option<(f32, f32, f32)> {
     let pvec = cross3(d, e2);
     let det = dot3(e1, pvec);
     if det.abs() < 1.0e-9 {
@@ -634,7 +806,7 @@ fn ray_tri_moller_trumbore(
     }
     let t = dot3(e2, qvec) * inv_det;
     if t >= RAY_T_MIN && t < t_max {
-        Some(t)
+        Some((t, u, v))
     } else {
         None
     }
@@ -660,8 +832,7 @@ mod tests {
             e1: sub3(v1, v0),
             rgba: 0xFFFF_FFFF,
             e2: sub3(v2, v0),
-            rough_emit: 0,
-            uvs: [0; 4],
+            ..GpuMeshTri::zeroed()
         }
     }
 
@@ -737,7 +908,7 @@ mod tests {
 
         let mut frame = MeshGpuFrame::new();
         let (root, count) = append_bvh_to_frame(&mut frame, &a);
-        frame.instances.push(make_gpu_mesh_inst(0, [0.0; 3], 0.0, 1.0, false, root, count, a.aabb_min, a.aabb_max, 0, 0));
+        frame.instances.push(make_gpu_mesh_inst(0, [0.0; 3], 0.0, 1.0, false, root, count, 0, a.aabb_min, a.aabb_max, 0, 0));
         let mut s = 7u32;
         for _ in 0..300 {
             let o = [lcg(&mut s) * 3.0 - 1.5, lcg(&mut s) * 3.0 - 1.5, 2.0];
@@ -753,6 +924,46 @@ mod tests {
                 other => panic!("BVH and brute force disagree: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn cpu_twin_skips_cut_out_texels_and_interpolates_smooth_normals() {
+        // Unit quad in the XY plane at z = 0, UV = (x, y); texture layer 0 is transparent for
+        // u < 0.5. Alpha cutoff 0.5.
+        let mut a = tri([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0]);
+        let mut b = tri([0.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]);
+        for (t, uvs) in [(&mut a, [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]), (&mut b, [[0.0, 0.0], [1.0, 1.0], [0.0, 1.0]])] {
+            t.tex_layer = 0;
+            t.material = crate::math::pack_tri_material(0.0, 0.5);
+            t.uv01 = [uvs[0][0], uvs[0][1], uvs[1][0], uvs[1][1]];
+            t.uv2 = [uvs[2][0], uvs[2][1], 0.0, 0.0];
+            let up = crate::math::oct_encode_snorm16([0.0, 0.0, 1.0]);
+            t.normals = [up; 3];
+        }
+        let mut layer = vec![255u8; (MESH_TEX_SIZE * MESH_TEX_SIZE * 4) as usize];
+        for y in 0..MESH_TEX_SIZE as usize {
+            for x in 0..(MESH_TEX_SIZE / 2) as usize {
+                layer[(y * MESH_TEX_SIZE as usize + x) * 4 + 3] = 0;
+            }
+        }
+        let bvh = build_bvh(&[a, b]);
+        let mut frame = MeshGpuFrame::new();
+        let (root, count) = append_bvh_to_frame(&mut frame, &bvh);
+        frame.instances.push(make_gpu_mesh_inst(0, [0.0; 3], 0.0, 1.0, false, root, count, 0, bvh.aabb_min, bvh.aabb_max, 0, 0));
+        let textures = vec![layer];
+        let down = [0.0, 0.0, -1.0];
+        let hit = |x: f32| cpu_ray_mesh_in_cell_textured(&frame, &textures, 0, [x, 0.4, 1.0], down, 10.0);
+        assert!(hit(0.25).is_none(), "transparent texel was hit");
+        assert!(hit(0.75).is_some(), "opaque texel was missed");
+        // Without textures only the base alpha (opaque) counts.
+        assert!(cpu_ray_mesh_in_cell(&frame, 0, [0.25, 0.4, 1.0], down, 10.0).is_some());
+
+        // Smooth normals: tilted vertex normals interpolate; flat ones do not.
+        let mut s = tri([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        s.normals = [[0.0, 0.0, 1.0], [0.6, 0.0, 0.8], [0.0, 0.6, 0.8]].map(crate::math::oct_encode_snorm16);
+        let n = s.normal_at(0.5, 0.0);
+        assert!((n[0] - 0.316).abs() < 0.01 && n[2] > 0.9, "{n:?}");
+        assert!(!s.is_flat());
     }
 
     #[test]

@@ -42,8 +42,10 @@ pub use atlas::{
 };
 pub use bvh::{
     BVH_SENTINEL, BuiltBvh, CpuMeshHit, GpuBvhNode, GpuMeshInst, GpuMeshTri,
-    INST_FLAG_HIGHLIGHTED, INST_FLAG_MIRRORED, INST_FLAG_PORTAL_DUP, MESH_TEX_SIZE, MeshGpuFrame,
-    NO_MESH_TEX, append_bvh_to_frame, build_bvh, cpu_ray_mesh_in_cell, place_bvh_instance_in_world,
+    INST_FLAG_HIGHLIGHTED, INST_FLAG_MIRRORED, INST_FLAG_PORTAL_DUP, MAX_FRAME_INSTANCES,
+    MAX_FRAME_TRIS, MAX_LEAF_TRIS, MAX_MESH_TRIS, MESH_TEX_SIZE, MeshGpuFrame, NO_MESH_TEX,
+    append_bvh_to_frame, build_bvh, cpu_ray_mesh_in_cell, cpu_ray_mesh_in_cell_textured,
+    place_bvh_instance_in_world, tri_alpha,
 };
 pub use forge::{
     BuiltinKind, ForgeBuildSummary, ForgedPbrOutput, MaterialRecipe, MeshNodeRecipe,
@@ -69,7 +71,7 @@ pub use materials::{
 };
 pub use starter::{
     AssetManifest, AssetRegistry, BakedAssetSummary, CustomSlotMeta, EnvironmentPreset,
-    MAX_CUSTOM_PBR_LAYERS, MAX_MESH_TEXTURE_LAYERS, MeshPlacement, bake_starter_content,
+    BASELINE_TEXTURE_LAYERS, MAX_CUSTOM_PBR_LAYERS, MAX_MESH_TEXTURE_LAYERS, MAX_TEXTURE_LAYERS, MeshPlacement, bake_starter_content,
     builtin_environment_presets, starter_euclidean_blueprint,
     starter_industrial_warehouse_blueprint, starter_level_catalog, starter_marble_museum_blueprint,
     starter_medieval_sanctum_blueprint, starter_non_euclidean_blueprint,

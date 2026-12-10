@@ -14,7 +14,7 @@
 
 use crate::bvh::NO_MESH_TEX;
 use crate::gltf_mesh::{ChannelValues, CoordSpace, Interpolation, MeshAsset, StaticTri};
-use crate::math::{MAT4_IDENTITY, Mat4, mat4_mul, normalize3, unpack_rgba8, unpack_rough_emit, unpack_uv_u16x2};
+use crate::math::{MAT4_IDENTITY, Mat4, mat4_mul, normalize3, srgb_to_linear, unpack_rgba8, unpack_rough_emit};
 use serde_json::{Value, json};
 
 #[derive(Default)]
@@ -89,23 +89,21 @@ fn flatten(m: &Mat4) -> Vec<f32> {
     m.iter().flat_map(|c| c.iter().copied()).collect()
 }
 
-/// A UV that packs back to the same 16-bit value: the packer wraps 1.0 to 0, so the top code is
-/// written just below 1.
-fn uv_for_export(packed: u32) -> [f32; 2] {
-    let uv = unpack_uv_u16x2(packed);
-    let fix = |c: f32| if c >= 1.0 { 1.0 - 1.0e-6 } else { c };
-    [fix(uv[0]), fix(uv[1])]
-}
-
 #[derive(Clone, Copy, PartialEq)]
 struct MatKey {
     rough_emit: u32,
     metallic_bits: u32,
     tex_layer: u32,
+    alpha_cutoff_bits: u32,
 }
 
 fn mat_key(st: &StaticTri) -> MatKey {
-    MatKey { rough_emit: st.rough_emit, metallic_bits: st.metallic.to_bits(), tex_layer: st.tex_layer }
+    MatKey {
+        rough_emit: st.rough_emit,
+        metallic_bits: st.metallic.to_bits(),
+        tex_layer: st.tex_layer,
+        alpha_cutoff_bits: st.alpha_cutoff.to_bits(),
+    }
 }
 
 fn encode_png_rgba(rgba: &[u8], w: u32, h: u32) -> Vec<u8> {
@@ -224,6 +222,11 @@ pub fn export_glb(asset: &MeshAsset) -> Vec<u8> {
                 *uses = true;
             }
         }
+        let cutoff = f32::from_bits(key.alpha_cutoff_bits);
+        if cutoff > 0.0 {
+            m["alphaMode"] = json!("MASK");
+            m["alphaCutoff"] = json!(cutoff);
+        }
         if key.tex_layer != NO_MESH_TEX
             && let Some(Some(tex)) = image_for_layer.get(key.tex_layer as usize)
         {
@@ -262,13 +265,15 @@ pub fn export_glb(asset: &MeshAsset) -> Vec<u8> {
                     let e2 = crate::math::sub3(vc.pos, va.pos);
                     normalize3(crate::math::cross3(e1, e2))
                 };
-                let rgba = unpack_rgba8(st.rgba);
-                for (v, packed_uv) in [(va, st.uv0), (vb, st.uv1), (vc, st.uv2)] {
+                // The engine stores albedo sRGB-encoded; glTF vertex colours are linear.
+                let c = unpack_rgba8(st.rgba);
+                let rgba = [srgb_to_linear(c[0]), srgb_to_linear(c[1]), srgb_to_linear(c[2]), c[3]];
+                for v in [va, vb, vc] {
                     pos.extend_from_slice(&v.pos);
                     let n = v.normal;
                     let n = if n[0] * n[0] + n[1] * n[1] + n[2] * n[2] > 1.0e-12 { normalize3(n) } else { geo };
                     nrm.extend_from_slice(&n);
-                    uvs.extend_from_slice(&uv_for_export(packed_uv));
+                    uvs.extend_from_slice(&v.uv);
                     col.extend_from_slice(&rgba);
                 }
             }
@@ -414,9 +419,12 @@ mod tests {
             );
             assert_eq!(x.rgba, y.rgba, "{} tri {i} colour", a.id);
             assert_eq!(x.rough_emit, y.rough_emit, "{} tri {i} roughness/emission", a.id);
-            assert_eq!(&x.uvs[..3], &y.uvs[..3], "{} tri {i} uv", a.id);
-            let (na, nb) = (oct_decode_snorm16(x.uvs[3]), oct_decode_snorm16(y.uvs[3]));
-            assert!((0..3).all(|k| (na[k] - nb[k]).abs() < 2.0e-3), "{} tri {i} normal {na:?} vs {nb:?}", a.id);
+            assert_eq!((x.uv01, x.uv2), (y.uv01, y.uv2), "{} tri {i} uv", a.id);
+            assert_eq!(x.material, y.material, "{} tri {i} metallic/cutout", a.id);
+            for k in 0..3 {
+                let (na, nb) = (oct_decode_snorm16(x.normals[k]), oct_decode_snorm16(y.normals[k]));
+                assert!((0..3).all(|c| (na[c] - nb[c]).abs() < 2.0e-3), "{} tri {i} normal {na:?} vs {nb:?}", a.id);
+            }
             match (x.tex_layer, y.tex_layer) {
                 (NO_MESH_TEX, NO_MESH_TEX) => {}
                 (la, lb) => assert_eq!(

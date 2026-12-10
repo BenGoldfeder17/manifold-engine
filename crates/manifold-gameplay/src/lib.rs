@@ -256,6 +256,9 @@ pub struct Actor {
     pub mesh_asset: Option<String>,
     pub tag: Option<String>,
     pub anim_time: f32,
+    /// Animation clip of `mesh_asset` to play, by name (`None` = clip 0). An unknown name plays
+    /// clip 0 and is reported once in [`GameSession::setup_warnings`].
+    pub anim_clip: Option<String>,
     pub highlight_timer: f32,
     pub alive: bool,
     pub health: f32,
@@ -329,6 +332,7 @@ impl Actor {
             ai_state: AiBehaviorState::Patrol,
             ai_target_cell: None,
             ai_cooldown: 1.0,
+            anim_clip: None,
         }
     }
 }
@@ -516,6 +520,8 @@ pub struct GameSession {
     /// Problems found while building the session (constraints that could not be bound, entities
     /// placed in cells that do not exist). The session still runs.
     pub setup_warnings: Vec<String>,
+    /// `(mesh, clip)` names already reported as unknown.
+    warned_anim_clips: BTreeSet<(String, String)>,
 }
 
 impl GameSession {
@@ -632,6 +638,7 @@ impl GameSession {
             throw_cooldown: 0.0,
             queued_positional_sfx: Vec::new(),
             setup_warnings: Vec::new(),
+            warned_anim_clips: BTreeSet::new(),
         };
 
         // Actors referenced by a constraint must be able to move, so they get a dynamic body
@@ -1819,7 +1826,38 @@ impl GameSession {
     }
 
     /// Advance 3D character physics, dynamic rigid bodies, projectiles, rules, AI, particles & audio by `dt`.
+    /// Report (once each) actors and NPCs whose `anim_clip` names a clip their mesh lacks.
+    fn check_anim_clips(&mut self) {
+        let named = self
+            .actors
+            .iter()
+            .filter_map(|a| Some((a.mesh_asset.as_deref()?, a.anim_clip.as_deref()?, a.id.as_str())))
+            .chain(
+                self.npcs
+                    .iter()
+                    .filter_map(|n| Some((n.mesh_asset.as_str(), n.anim_clip.as_deref()?, n.id.as_str()))),
+            );
+        let mut new = Vec::new();
+        for (mesh, clip, who) in named {
+            let Some(m) = self.assets.mesh(mesh) else { continue };
+            if m.clip_index(clip).is_none() && !self.warned_anim_clips.contains(&(mesh.to_string(), clip.to_string())) {
+                let names: Vec<&str> = (0..m.clip_count()).filter_map(|i| m.clip_name(i)).collect();
+                new.push((
+                    (mesh.to_string(), clip.to_string()),
+                    format!("'{who}': mesh '{mesh}' has no animation clip '{clip}' (clips: {names:?}); playing clip 0"),
+                ));
+            }
+        }
+        for (key, msg) in new {
+            if self.warned_anim_clips.insert(key) {
+                eprintln!("manifold-gameplay: warning: {msg}");
+                self.setup_warnings.push(msg);
+            }
+        }
+    }
+
     pub fn step(&mut self, input: &PlayerInput, dt: f32) -> SessionStepOut {
+        self.check_anim_clips();
         let dt = dt.clamp(0.0, 0.1);
         let mut events = Vec::new();
         let mut raw_sounds: Vec<SoundAt> = Vec::new();
@@ -2983,6 +3021,11 @@ impl GameSession {
     /// Build the dynamic 3D mesh BVH frame and billboard sprites (NPCs, actors, projectiles, physics orbs, and VFX particles).
     pub fn build_visual_entities(&self) -> (MeshGpuFrame, Vec<SpriteInst>) {
         let mut placements = Vec::with_capacity(self.actors.len() + self.npcs.len());
+        // Animation clip of each placement (0 when unnamed or unknown).
+        let mut clips: Vec<usize> = Vec::with_capacity(self.actors.len() + self.npcs.len());
+        let clip_of = |mesh: &str, clip: Option<&str>| {
+            clip.and_then(|c| self.assets.mesh(mesh)?.clip_index(c)).unwrap_or(0)
+        };
         let mut sprites = Vec::new();
 
         // Render all alive articulated 3D NPCs + floating world-space quest/talk badges
@@ -2991,6 +3034,7 @@ impl GameSession {
                 continue;
             }
             if self.assets.mesh(&npc.mesh_asset).is_some() {
+                clips.push(clip_of(&npc.mesh_asset, npc.anim_clip.as_deref()));
                 placements.push(MeshPlacement {
                     mesh_id: &npc.mesh_asset,
                     pose: npc.pose,
@@ -3066,6 +3110,7 @@ impl GameSession {
             if let Some(mesh_id) = &a.mesh_asset
                 && self.assets.mesh(mesh_id).is_some()
             {
+                clips.push(clip_of(mesh_id, a.anim_clip.as_deref()));
                 placements.push(MeshPlacement {
                     mesh_id,
                     pose: a.pose,
@@ -3198,7 +3243,8 @@ impl GameSession {
             });
         }
 
-        let mesh_frame = self.assets.build_gpu_frame(&self.world, &placements);
+        debug_assert_eq!(clips.len(), placements.len());
+        let mesh_frame = self.assets.build_gpu_frame_with_clips(&self.world, &placements, &clips);
         (mesh_frame, sprites)
     }
 

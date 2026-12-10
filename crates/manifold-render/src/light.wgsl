@@ -39,6 +39,8 @@ struct GpuDynamicLight {
 
 struct CustomPbrSlots {
   slots: array<vec4<u32>, 32>,
+  // rgb = linear emissive colour x strength (masked per texel by the ORM alpha), a = 1 when overridden
+  emissive: array<vec4<f32>, 128>,
 }
 
 @group(0) @binding(0) var<uniform> u: RenderUniforms;
@@ -278,17 +280,22 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
   var shade_n = geom_n;
 
   if (hit_surf == SURF_MESH) {
-    let tri_idx = hit_extra >> 6u;
-    let bu = f32(hit_part) / 255.0;
-    let bv = f32(hit_extra & 0x3Fu) / 63.0;
-    let bw = max(1.0 - bu - bv, 0.0);
-    let tri = mesh_tris[tri_idx];
+    // Unpack the mesh payload (see gbuffer.wgsl) and recompute the barycentrics from the hit
+    // point in the instance's local space.
+    let inst_idx = min(hit_index | ((hit_extra & 0xFFu) << 8u), max(u.counts.w, 1u) - 1u);
+    let inst = mesh_insts[inst_idx];
+    let rel_tri = hit_part | (((hit_extra >> 8u) & 0x7FFu) << 8u);
+    let tri = mesh_tris[inst.inst_info.w + rel_tri];
+    let p_local = vec3<f32>(
+      dot(inst.c2l_row0.xyz, hit_pos) + inst.c2l_row0.w,
+      dot(inst.c2l_row1.xyz, hit_pos) + inst.c2l_row1.w,
+      dot(inst.c2l_row2.xyz, hit_pos) + inst.c2l_row2.w,
+    );
+    let bary = mesh_tri_bary(tri, p_local);
+    // Base colour and texture are both sRGB-encoded albedo (decoded once, in the resolve pass).
     var col = unpack_rgba8_wgsl(tri.rgba).rgb;
-    if (tri.tex_layer != NO_MESH_TEX && tri.tex_layer < textureNumLayers(t_mesh_tex)) {
-      let uv = unpack_uv16(tri.uvs.x) * bw + unpack_uv16(tri.uvs.y) * bu + unpack_uv16(tri.uvs.z) * bv;
-      let tdim = vec2<i32>(textureDimensions(t_mesh_tex));
-      let tp = clamp(vec2<i32>(fract(uv) * vec2<f32>(tdim)), vec2<i32>(0), tdim - vec2<i32>(1));
-      let tcol = textureLoad(t_mesh_tex, tp, i32(tri.tex_layer), 0);
+    if (mesh_tri_has_texture(tri)) {
+      let tcol = textureLoad(t_mesh_tex, mesh_texel(mesh_tri_uv(tri, bary.x, bary.y)), i32(tri.tex_layer), 0);
       col = col * tcol.rgb;
     }
     rough = clamp(f32(tri.rough_emit & 0xFFFFu) / 65535.0, 0.05, 0.98);
@@ -304,14 +311,15 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
     let min_c = min(albedo.r, min(albedo.g, albedo.b));
     let sat = (max_c - min_c) / max(max_c, 0.01);
     let is_gold_like = albedo.r > 0.65 && albedo.g > 0.45 && albedo.b < 0.40;
-    metallic = clamp(select(0.0, (0.45 - rough) * 2.2, rough < 0.42 && (sat < 0.22 || is_gold_like)), 0.0, 0.88);
+    let inferred_metal = clamp(select(0.0, (0.45 - rough) * 2.2, rough < 0.42 && (sat < 0.22 || is_gold_like)), 0.0, 0.88);
+    // Authored metallic (glTF metallicFactor) when set; the colour heuristic otherwise.
+    metallic = max(inferred_metal, min(mesh_tri_metallic(tri), 0.94));
     gloss = clamp(mix((1.0 - rough) * 0.45, 0.88, metallic), 0.04, 0.90);
     let up_m = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(geom_n.z) < 0.9);
     let tm = normalize(cross(up_m, geom_n));
     let bm = cross(geom_n, tm);
     shade_n = normalize(geom_n + (tm * micro.x + bm * micro.y) * (0.09 * band));
     emissive = srgb_to_lin(albedo) * emit_s * 1.35;
-    let inst = mesh_insts[hit_index];
     if ((inst.inst_info.z & 2u) != 0u) {
       emissive = emissive + vec3<f32>(0.12, 0.55, 0.95);
     }
@@ -372,12 +380,19 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
         let pp = clamp(vec2<i32>(fract(min_in.uv) * vec2<f32>(pdim)), vec2<i32>(0), pdim - vec2<i32>(1));
         let c_alb = textureLoad(t_custom_pbr, pp, i32(base_layer), 0).rgb;
         let c_nrm = textureLoad(t_custom_pbr, pp, i32(base_layer + 1u), 0).rgb * 2.0 - vec3<f32>(1.0);
-        let c_orm = textureLoad(t_custom_pbr, pp, i32(base_layer + 2u), 0).rgb;
+        let c_orm4 = textureLoad(t_custom_pbr, pp, i32(base_layer + 2u), 0);
+        let c_orm = c_orm4.rgb;
         albedo = clamp(c_alb * mix(0.60, 1.0, c_orm.r), vec3<f32>(0.02), vec3<f32>(0.98));
         rough = clamp(c_orm.g, 0.04, 1.0);
         metallic = clamp(c_orm.b, 0.0, 0.98);
         gloss = clamp(mix((1.0 - rough) * 0.48, 0.94, metallic), 0.02, 0.96);
         bump_ts = normalize(vec3<f32>(c_nrm.x, c_nrm.y, max(c_nrm.z, 0.25)));
+        // The override's own emission replaces the procedural material's (a neon slot overridden
+        // by a photo no longer glows); the ORM alpha masks it per texel.
+        let ce = custom_pbr_slots.emissive[min_in.mat];
+        if (ce.a > 0.5) {
+          emissive = ce.rgb * c_orm4.a * srgb_to_lin(u.light_time.rgb);
+        }
       }
     }
 
@@ -763,25 +778,19 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
           continue;
         }
         let first_tri = node.leaf_info & 0x00FFFFFFu;
-        for (var ti: u32 = 0u; ti < 2u; ti = ti + 1u) {
+        for (var ti: u32 = 0u; ti < MAX_LEAF_TRIS; ti = ti + 1u) {
           if (ti >= tri_cnt) { break; }
           let tri_idx = first_tri + ti;
           let tri = mesh_tris[tri_idx];
-          let th = ray_tri_hit(local_o, local_d, tri.v0, tri.e1, tri.e2, limit_t);
-          if (th.x > 0.0) {
+          // Test against the nearest hit so far, so a later triangle cannot replace a nearer one.
+          let th = ray_tri_hit(local_o, local_d, tri.v0, tri.e1, tri.e2, min(cur_step.best_t, limit_t));
+          if (th.x > 0.0 && !mesh_tri_cut_out(tri, th.y, th.z)) {
             cur_step.best_t = th.x;
             cur_step.hit_inside = true;
             cur_step.surf = SURF_MESH;
             cur_step.index = active_inst;
             cur_step.extra = tri_idx;
-            let ln = oct_decode_snorm16(tri.uvs.w);
-            var wn = normalize(vec3<f32>(
-              inst.c2l_row0.x * ln.x + inst.c2l_row1.x * ln.y + inst.c2l_row2.x * ln.z,
-              inst.c2l_row0.y * ln.x + inst.c2l_row1.y * ln.y + inst.c2l_row2.y * ln.z,
-              inst.c2l_row0.z * ln.x + inst.c2l_row1.z * ln.y + inst.c2l_row2.z * ln.z,
-            ));
-            if (dot(wn, r_d) > 0.0) { wn = -wn; }
-            cur_step.n = wn;
+            cur_step.n = mesh_shading_normal(inst, tri, th.y, th.z, r_d);
           }
         }
         bvh_node = node.miss_skip;
@@ -870,7 +879,24 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
           if (sky_on && cell_ceil_mat(sec_c) == MAT_SKY) {
             sec_irrad = sec_irrad + srgb_to_lin(u.sun_color.rgb) * (u.sky_zenith.w * 0.85 * max(dot(cur_step.n, normalize(u.sun_dir.xyz)), 0.0));
           }
-          sec_rad = srgb_to_lin(s2.albedo) * sec_irrad + s2.emissive * light_lin;
+          // Custom image-based override, as in the direct path: its albedo, and its own emission
+          // in place of the procedural material's.
+          var alb2 = s2.albedo;
+          var em2 = s2.emissive * light_lin;
+          if (mat2 < 128u && cur_step.surf != SURF_EXIT_PANEL) {
+            let base2 = custom_pbr_slots.slots[mat2 >> 2u][mat2 & 3u];
+            if (base2 != NO_MESH_TEX) {
+              let pdim2 = vec2<i32>(textureDimensions(t_custom_pbr));
+              let pp2 = clamp(vec2<i32>(fract(uvm2.xy) * vec2<f32>(pdim2)), vec2<i32>(0), pdim2 - vec2<i32>(1));
+              let orm2 = textureLoad(t_custom_pbr, pp2, i32(base2 + 2u), 0);
+              alb2 = clamp(textureLoad(t_custom_pbr, pp2, i32(base2), 0).rgb * mix(0.60, 1.0, orm2.r), vec3<f32>(0.02), vec3<f32>(0.98));
+              let ce2 = custom_pbr_slots.emissive[mat2];
+              if (ce2.a > 0.5) {
+                em2 = ce2.rgb * orm2.a * light_lin;
+              }
+            }
+          }
+          sec_rad = srgb_to_lin(alb2) * sec_irrad + em2;
           if (cur_step.surf == SURF_WALL && cur_step.index < 4u) {
             // Emissive frame tint around this edge's opening (linear light), as seen in reflections and GI.
             let tint2 = edge_frame_tint(sec_c, cur_step.index);

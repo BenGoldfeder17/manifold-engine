@@ -182,6 +182,30 @@ pub fn unpack_rough_emit(p: u32) -> (f32, f32) {
     (r, e)
 }
 
+/// Exact sRGB transfer function (IEC 61966-2-1): linear `0..1` to encoded `0..1`.
+pub fn linear_to_srgb(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
+}
+
+/// Inverse of [`linear_to_srgb`].
+pub fn srgb_to_linear(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.040_45 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+}
+
+/// Per-triangle material word of a GPU mesh triangle: metallic (`0..1`, 8 bits) in bits 0..8 and
+/// the alpha-cutout threshold (`0..1`, 8 bits, `0` = opaque) in bits 8..16.
+pub fn pack_tri_material(metallic: f32, alpha_cutoff: f32) -> u32 {
+    let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
+    q(metallic) | (q(alpha_cutoff) << 8)
+}
+
+/// Inverse of [`pack_tri_material`]: `(metallic, alpha_cutoff)`.
+pub fn unpack_tri_material(p: u32) -> (f32, f32) {
+    ((p & 0xFF) as f32 / 255.0, ((p >> 8) & 0xFF) as f32 / 255.0)
+}
+
 pub fn pack_uv_u16x2(uv: [f32; 2]) -> u32 {
     let u = (uv[0].rem_euclid(1.0) * 65535.0).round() as u32;
     let v = (uv[1].rem_euclid(1.0) * 65535.0).round() as u32;

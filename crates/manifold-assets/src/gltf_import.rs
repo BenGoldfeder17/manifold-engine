@@ -12,10 +12,14 @@
 //! What is imported: the nodes of the default scene (or of the first scene; all nodes when the file
 //! has no scene) with their hierarchy and TRS / matrix transforms; triangle, triangle-strip and
 //! triangle-fan primitives (point and line primitives are skipped; a file with only those is an
-//! error); per-vertex colour times `baseColorFactor` (averaged per triangle, alpha kept);
-//! roughness, metallic and emission (`emissiveFactor` x `KHR_materials_emissive_strength`) per
-//! material; the base-colour texture (on the texture-coordinate set it names) resampled to
-//! `256x256` RGBA8; and every animation clip with its name and interpolation mode.
+//! error); per-vertex colour times `baseColorFactor` (both linear in glTF; averaged per triangle
+//! and stored sRGB-encoded like every albedo in the engine, alpha kept); per-vertex normals
+//! (smooth shading; a primitive without normals is flat-shaded) and texture coordinates (not
+//! wrapped, so tiling survives); roughness, metallic, emission (`emissiveFactor` x
+//! `KHR_materials_emissive_strength`) and `alphaMode` (`MASK` cuts out below `alphaCutoff`,
+//! `BLEND` is treated as `MASK` at 0.5) per material; the base-colour texture (sRGB, on the
+//! texture-coordinate set it names) resampled to `256x256` RGBA8; and every animation clip with
+//! its name and interpolation mode.
 //!
 //! Not imported: skins (skinned meshes come in their bind pose and joint animation does not move
 //! them), morph targets, cameras, lights, normal / occlusion / metallic-roughness textures,
@@ -26,7 +30,7 @@ use crate::gltf_mesh::{
     AnimChannel, AnimationClip, ChannelValues, CoordSpace, Interpolation, MeshAsset, MeshNode,
     MeshPart, MeshVertex, StaticTri,
 };
-use crate::math::{pack_rgba_f32, pack_rough_emit, pack_uv_u16x2};
+use crate::math::{linear_to_srgb, pack_rgba_f32, pack_rough_emit};
 use gltf::mesh::Mode;
 use std::path::Path;
 
@@ -106,6 +110,7 @@ pub fn load_gltf_from_bytes(
 ) -> Result<MeshAsset, String> {
     let mut asset = load_gltf_bytes(id, bytes, target_height)?;
     asset.tex_base = textures.len() as u32;
+    asset.rest_bvh = asset.compute_rest_bvh();
     textures.extend(asset.textures.iter().cloned());
     Ok(asset)
 }
@@ -120,6 +125,7 @@ pub fn load_gltf_from_path(
 ) -> Result<MeshAsset, String> {
     let mut asset = load_gltf_path(id, path, target_height)?;
     asset.tex_base = textures.len() as u32;
+    asset.rest_bvh = asset.compute_rest_bvh();
     textures.extend(asset.textures.iter().cloned());
     Ok(asset)
 }
@@ -473,6 +479,11 @@ fn import_inner(
             let factor = pbr.base_color_factor();
             let rough = pbr.roughness_factor();
             let metallic = pbr.metallic_factor();
+            let alpha_cutoff = match material.alpha_mode() {
+                gltf::material::AlphaMode::Opaque => 0.0,
+                gltf::material::AlphaMode::Mask => material.alpha_cutoff().unwrap_or(0.5),
+                gltf::material::AlphaMode::Blend => 0.5,
+            };
             let ev = material.emissive_factor();
             let emit = ev[0].max(ev[1]).max(ev[2]) * material.emissive_strength().unwrap_or(1.0);
             let tex_layer = base_tex
@@ -527,15 +538,16 @@ fn import_inner(
                     continue;
                 }
                 let avg = |c: usize| (vertices[i0].color[c] + vertices[i1].color[c] + vertices[i2].color[c]) / 3.0;
+                // glTF colours are linear; the engine stores albedo sRGB-encoded (decoded once
+                // in the resolve pass, like textures and procedural materials).
+                let enc = |c: usize| linear_to_srgb(avg(c));
                 tris.push(StaticTri {
                     indices: idx,
                     tex_layer,
-                    rgba: pack_rgba_f32([avg(0), avg(1), avg(2), avg(3)]),
+                    rgba: pack_rgba_f32([enc(0), enc(1), enc(2), avg(3)]),
                     rough_emit: pack_rough_emit(rough, emit),
-                    uv0: pack_uv_u16x2(vertices[i0].uv),
-                    uv1: pack_uv_u16x2(vertices[i1].uv),
-                    uv2: pack_uv_u16x2(vertices[i2].uv),
                     metallic,
+                    alpha_cutoff,
                 });
             }
             if !tris.is_empty() {
@@ -690,6 +702,34 @@ mod tests {
         let (doc, bin) = triangle_doc(3, json!({}));
         let m = load_gltf_bytes("tri", &glb(&doc, &bin), 1.0).expect("valid file");
         assert_eq!(m.rest_bvh.tris.len(), 1);
+    }
+
+    #[test]
+    fn linear_colour_factors_are_stored_srgb_and_alpha_modes_become_cutoffs() {
+        let mesh = |material: Value| {
+            json!({
+                "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0, "NORMAL": 1 }, "material": 0 }] }],
+                "materials": [material],
+            })
+        };
+        let import = |extra: Value| {
+            let (doc, bin) = triangle_doc(3, extra);
+            load_gltf_bytes("m", &glb(&doc, &bin), 1.0).expect("valid file").rest_bvh.tris[0]
+        };
+        // Linear 0.2 grey is sRGB 124/255; alpha 0.9 stays linear.
+        let t = import(mesh(json!({
+            "pbrMetallicRoughness": { "baseColorFactor": [0.2, 0.2, 0.2, 0.9], "metallicFactor": 0.6 },
+            "alphaMode": "MASK", "alphaCutoff": 0.3
+        })));
+        let c = crate::math::unpack_rgba8(t.rgba);
+        assert_eq!((c[0] * 255.0).round() as u32, 124, "{c:?}");
+        assert!((c[3] - 0.9).abs() < 1.0 / 255.0, "{c:?}");
+        let (metal, cut) = crate::math::unpack_tri_material(t.material);
+        assert!((metal - 0.6).abs() < 0.01 && (cut - 0.3).abs() < 0.01, "{metal} {cut}");
+        let blend = import(mesh(json!({ "alphaMode": "BLEND" })));
+        assert!((crate::math::unpack_tri_material(blend.material).1 - 0.5).abs() < 0.01);
+        let opaque = import(mesh(json!({})));
+        assert_eq!(crate::math::unpack_tri_material(opaque.material).1, 0.0);
     }
 
     #[test]
