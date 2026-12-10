@@ -349,7 +349,10 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
       let flip = hit_mirrored != ((u.mode_flags.w & 1u) != 0u);
       let d_hit = dir_in_hit_chart(primary_dir, (ids.x >> 22u) & 3u, flip);
       let cos_view = abs(dot(geom_n, normalize(d_hit)));
-      let tcol = mesh_base_texel(inst, tri, mesh_tri_uv(tri, bary.x, bary.y), footprint, cos_view);
+      // The true pixel footprint: `footprint` is floored for the micro-grain band, which would
+      // set a minimum mip level on meshes close to the camera.
+      let tex_footprint = hit_t * u.cam_pos_tan.w * 2.0 / rh;
+      let tcol = mesh_base_texel(inst, tri, mesh_tri_uv(tri, bary.x, bary.y), tex_footprint, cos_view);
       col = col * tcol.rgb;
     }
     rough = clamp(f32(tri.rough_emit & 0xFFFFu) / 65535.0, 0.05, 0.98);
