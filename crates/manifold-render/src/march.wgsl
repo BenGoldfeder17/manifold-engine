@@ -107,6 +107,20 @@ fn sprite_lower_bound(cell: u32, count: u32) -> u32 {
   return lo;
 }
 
+// Atlas texel of `frame` (0..4) of sprite `kind` seen from `facing` (0 front, 1 side, 2 back) at
+// (u, v) in 0..1. Each kind is a 4 x 3 block of SPRITE_TILE_W x SPRITE_TILE_H frames; kinds are
+// stacked in column blocks as tall as the atlas (`manifold_assets::sprite_atlas_with`), so the
+// kinds per block come from the atlas height.
+fn sprite_atlas_texel(kind: u32, facing: u32, frame: u32, u_sp: f32, v_sp: f32) -> vec2<i32> {
+  let dim = vec2<i32>(textureDimensions(t_sprite_atlas));
+  let per_block = u32(max(dim.y / (3 * SPRITE_TILE_H), 1));
+  let col = (kind / per_block) * 4u + (frame & 3u);
+  let row = (kind % per_block) * 3u + facing;
+  let px = clamp(i32(col) * SPRITE_TILE_W + i32(u_sp * f32(SPRITE_TILE_W)), 0, dim.x - 1);
+  let py = clamp(i32(row) * SPRITE_TILE_H + i32(v_sp * f32(SPRITE_TILE_H)), 0, dim.y - 1);
+  return vec2<i32>(px, py);
+}
+
 fn snap_to_edge(p: vec2<f32>, e: u32) -> vec2<f32> {
   switch e {
     case 0u { return vec2<f32>(1.0, clamp(p.y, 0.0, 1.0)); }
@@ -550,7 +564,6 @@ fn march_cell_step(
     if (dir_xy_len2 > 1.0e-8) {
       let fwd_xy = normalize(d.xy);
       let right_xy = vec2<f32>(fwd_xy.y, -fwd_xy.x) * select(1.0, -1.0, mirrored);
-      let sp_dim = vec2<i32>(textureDimensions(t_sprite_atlas));
       for (var si: u32 = sprite_lower_bound(cell_idx, sc); si < sc; si = si + 1u) {
         let sp = sprites[si];
         if (sp.ids.x != cell_idx) { break; }
@@ -571,14 +584,7 @@ fn march_cell_step(
         let sp_fwd = vec2<f32>(cos(sp.shape.y), sin(sp.shape.y));
         let face_dot = dot(sp_fwd, -fwd_xy);
         let facing: u32 = select(select(1u, 2u, face_dot < -0.5), 0u, face_dot > 0.5);
-        let row = sprite_kind(sp) * 3u + facing;
-        let col = sprite_frame(sp) & 3u;
-
-        let tile_w = sp_dim.x / 4;
-        let tile_h = sp_dim.y / SPRITE_ATLAS_ROWS;
-        let px = clamp(i32(col) * tile_w + i32(u_sp * f32(tile_w)), 0, sp_dim.x - 1);
-        let py = clamp(i32(row) * tile_h + i32(v_sp * f32(tile_h)), 0, sp_dim.y - 1);
-        let texel = textureLoad(t_sprite_atlas, vec2<i32>(px, py), 0);
+        let texel = textureLoad(t_sprite_atlas, sprite_atlas_texel(sprite_kind(sp), facing, sprite_frame(sp), u_sp, v_sp), 0);
         if (texel.a * sp.shape.w > 0.5) {
           res.best_t = ts;
           res.hit_inside = true;

@@ -34,6 +34,8 @@ struct RenderUniforms {
   sun_dir: vec4<f32>,
   // rgb = sun_color, w = flashlight_intensity
   sun_color: vec4<f32>,
+  // x = decal kinds in the decal buffer (with NONE), y = placed decals after them, zw unused
+  vfx_counts: vec4<u32>,
 }
 
 @group(0) @binding(0) var<uniform> u: RenderUniforms;

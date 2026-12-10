@@ -94,8 +94,45 @@ pub mod sprite_kind {
     pub const VFX_DUST_PUFF: u8 = 15;
     pub const VFX_GRAPPLE_NODE: u8 = 16;
     pub const VFX_FROST_SHARD: u8 = 17;
+    /// Built-in kinds; kinds added from data (`assets/sprites/*.png` or
+    /// `AssetRegistry::add_sprite_kind`) take the ids from `COUNT` up.
     pub const COUNT: u8 = 18;
+    /// Most sprite kinds, built-in and added (ids are `u8`).
+    pub const MAX_KINDS: usize = 256;
+
+    pub const ALL_NAMES: [(&str, u8); 18] = [
+        ("player_body", PLAYER_BODY),
+        ("stalker_entity", STALKER_ENTITY),
+        ("hologram_beacon", HOLOGRAM_BEACON),
+        ("security_guard", SECURITY_GUARD),
+        ("floating_wisp", FLOATING_WISP),
+        ("torch_flame", TORCH_FLAME),
+        ("vfx_spark", VFX_SPARK),
+        ("vfx_fireball", VFX_FIREBALL),
+        ("vfx_smoke", VFX_SMOKE),
+        ("vfx_portal_ring", VFX_PORTAL_RING),
+        ("npc_friendly_badge", NPC_FRIENDLY_BADGE),
+        ("npc_quest_star", NPC_QUEST_STAR),
+        ("vfx_heal_ring", VFX_HEAL_RING),
+        ("vfx_electric_arc", VFX_ELECTRIC_ARC),
+        ("vfx_water_splash", VFX_WATER_SPLASH),
+        ("vfx_dust_puff", VFX_DUST_PUFF),
+        ("vfx_grapple_node", VFX_GRAPPLE_NODE),
+        ("vfx_frost_shard", VFX_FROST_SHARD),
+    ];
+
+    /// Built-in kind by its snake_case name (`"vfx_spark"`); see `AssetRegistry::sprite_kind_id`
+    /// for kinds added from data.
+    pub fn from_name(name: &str) -> Option<u8> {
+        let lower = name.trim().to_ascii_lowercase();
+        ALL_NAMES.iter().find(|(n, _)| *n == lower).map(|&(_, id)| id)
+    }
 }
+
+/// Size of one frame in the sprite atlas (pixels). Each kind has 4 frames (columns) x 3 facings
+/// (rows: front, side, back); see `manifold_assets::sprite_atlas_with` for the layout.
+pub const SPRITE_TILE_W: u32 = 64;
+pub const SPRITE_TILE_H: u32 = 96;
 
 /// Most billboard sprites drawn in one frame. The renderer keeps the first `MAX_SPRITES` of
 /// the frame's list (and reports the rest as dropped), uploads them sorted by cell, and a ray

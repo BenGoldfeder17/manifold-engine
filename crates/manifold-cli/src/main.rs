@@ -652,6 +652,7 @@ fn cmd_shot(args: &[String]) -> Result<(), String> {
             &session.assets.custom_pbr_emissive,
         );
     }
+    renderer.upload_vfx_atlases(&ctx.device, &ctx.queue, &session.assets);
 
     let mut ui = UiController::new();
     if let Some(npc_id) = &talk_npc_arg {
@@ -1822,6 +1823,7 @@ fn cmd_playtest(args: &[String]) -> Result<(), String> {
                         &session.assets.custom_pbr_emissive,
                     );
                 }
+                renderer.upload_vfx_atlases(&ctx.device, &ctx.queue, &session.assets);
                 gpu_ctx_renderer = Some((ctx, renderer));
             }
             let (ctx, renderer) = gpu_ctx_renderer.as_mut().unwrap();

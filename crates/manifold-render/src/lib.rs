@@ -30,6 +30,7 @@ use manifold_assets::{
     AtlasRect, GpuBvhNode, GpuMeshInst, GpuMeshTri, MESH_TEX_SIZE, MeshGpuFrame, decal_atlas,
     decor_atlas, draw_hud_rgba, materials_wgsl, sprite_atlas,
 };
+use manifold_assets::{AssetRegistry, DecalLook, builtin_decal_look};
 use manifold_core::gpu::GpuCell;
 use manifold_core::march::{Surf, march};
 use manifold_core::topo::find_relative_xf;
@@ -262,6 +263,7 @@ struct RenderUniforms {
     sky_horizon: [f32; 4],
     sun_dir: [f32; 4],
     sun_color: [f32; 4],
+    vfx_counts: [u32; 4],
 }
 
 /// `struct CustomPbrSlots` in `light.wgsl`: base layer per material slot (`u32::MAX` = procedural)
@@ -308,6 +310,28 @@ impl From<&AtlasRect> for AtlasRectGpu {
             placement: r.placement,
         }
     }
+}
+
+/// `struct DecalRecord` in `light.wgsl`: one entry of the decal table or one placed decal.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+struct DecalRecordGpu {
+    a: [f32; 4],
+    b: [f32; 4],
+    c: [f32; 4],
+}
+
+/// The decal table records (UV rect, floor placement, look) of a decal atlas's entries.
+fn decal_table_records(rects: &[AtlasRect], looks: &[DecalLook]) -> Vec<DecalRecordGpu> {
+    rects
+        .iter()
+        .zip(looks)
+        .map(|(r, l)| DecalRecordGpu {
+            a: r.uv,
+            b: r.placement,
+            c: [l.emissive, if l.wet { 1.0 } else { 0.0 }, l.wet_tint, 0.0],
+        })
+        .collect()
 }
 
 struct RenderTargets {
@@ -547,6 +571,13 @@ pub struct Renderer {
     decor_rects_buf: wgpu::Buffer,
     decal_atlas_view: wgpu::TextureView,
     decal_rects_buf: wgpu::Buffer,
+    /// Records the decal buffer holds room for.
+    decal_rects_cap: usize,
+    /// The decal table (one record per decal id), then the placed decals sorted by cell.
+    decal_records: Vec<DecalRecordGpu>,
+    decal_kind_count: u32,
+    /// `AssetRegistry::vfx_revision` of the atlases last uploaded (`None` = built-in atlases).
+    vfx_atlas_revision: Option<u64>,
     linear_sampler: wgpu::Sampler,
 
     gbuf_bgl: wgpu::BindGroupLayout,
@@ -872,7 +903,8 @@ impl Renderer {
         let (decal_img, decal_rects) = decal_atlas();
         let decal_atlas_view =
             upload_rgba_tex(device, queue, "manifold-decal-atlas", decal_img.width, decal_img.height, &decal_img.rgba);
-        let decal_gpu: Vec<AtlasRectGpu> = decal_rects.iter().map(AtlasRectGpu::from).collect();
+        let decal_looks: Vec<DecalLook> = (0..decal_rects.len() as u8).map(builtin_decal_look).collect();
+        let decal_gpu = decal_table_records(&decal_rects, &decal_looks);
         let decal_rects_buf = create_storage_buf(
             device,
             "manifold-decal-rects",
@@ -951,6 +983,10 @@ impl Renderer {
             decor_rects_buf,
             decal_atlas_view,
             decal_rects_buf,
+            decal_rects_cap: decal_gpu.len(),
+            decal_kind_count: decal_gpu.len() as u32,
+            decal_records: decal_gpu,
+            vfx_atlas_revision: None,
             linear_sampler,
             gbuf_bgl,
             gbuf_pipe,
@@ -1115,6 +1151,41 @@ impl Renderer {
     /// Dynamic lights left out of the last frame because the GPU light table was full.
     pub fn dropped_dynamic_lights(&self) -> usize {
         self.dropped_dyn_lights
+    }
+
+    /// Rebuild the sprite and decal atlases and the decal table from `assets`: the built-in
+    /// sprite kinds and decals plus those added from data (`assets/sprites/*.png`,
+    /// `assets/decals/*.png`, `AssetRegistry::add_sprite_kind` / `add_decal`). Call it after
+    /// loading a session's assets and again whenever `AssetRegistry::vfx_revision` changes.
+    /// Placed decals are kept. Without a call the renderer draws the built-in atlases.
+    pub fn upload_vfx_atlases(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, assets: &AssetRegistry) {
+        let sp = assets.sprite_atlas();
+        self.sprite_atlas_view =
+            upload_rgba_tex(device, queue, "manifold-sprite-atlas", sp.image.width, sp.image.height, &sp.image.rgba);
+        let da = assets.decal_atlas();
+        self.decal_atlas_view =
+            upload_rgba_tex(device, queue, "manifold-decal-atlas", da.image.width, da.image.height, &da.image.rgba);
+        let placed = self.decal_records.split_off(self.decal_kind_count as usize);
+        self.decal_records = decal_table_records(&da.rects, &da.looks);
+        self.decal_kind_count = self.decal_records.len() as u32;
+        self.decal_records.extend(placed);
+        upload_dynamic_storage(
+            device,
+            queue,
+            "manifold-decal-rects",
+            &mut self.decal_rects_buf,
+            &mut self.decal_rects_cap,
+            &self.decal_records,
+        );
+        self.vfx_atlas_revision = Some(assets.vfx_revision());
+    }
+
+    /// [`Renderer::upload_vfx_atlases`] if `assets.vfx_revision()` differs from the revision last
+    /// uploaded (cheap to call every frame).
+    pub fn sync_vfx_atlases(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, assets: &AssetRegistry) {
+        if self.vfx_atlas_revision != Some(assets.vfx_revision()) {
+            self.upload_vfx_atlases(device, queue, assets);
+        }
     }
 
     /// Sprites left out of the last frame: only the first [`MAX_SPRITES`] of
@@ -1364,6 +1435,12 @@ impl Renderer {
                 scene.sky.sun_color[1],
                 scene.sky.sun_color[2],
                 scene.flashlight.intensity,
+            ],
+            vfx_counts: [
+                self.decal_kind_count,
+                (self.decal_records.len() as u32).saturating_sub(self.decal_kind_count),
+                0,
+                0,
             ],
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));

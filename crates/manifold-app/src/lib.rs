@@ -309,6 +309,7 @@ fn upload_session_assets(
             &sess.assets.custom_pbr_emissive,
         );
     }
+    renderer.upload_vfx_atlases(device, queue, &sess.assets);
 }
 
 /// Re-upload the mesh texture array when the registry gained layers at runtime
@@ -326,6 +327,8 @@ fn sync_mesh_textures(
         // The registry only appends layers: upload just the new ones.
         renderer.append_mesh_textures(device, queue, &sess.assets.mesh_textures);
     }
+    // Sprite kinds and decals added at runtime (the renderer remembers the revision it drew).
+    renderer.sync_vfx_atlases(device, queue, &sess.assets);
 }
 
 fn upload_dirty_cells(

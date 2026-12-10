@@ -208,9 +208,11 @@ pub fn prelude() -> String {
     ] {
         s.push_str(&format!("const SPRITE_{name}: u32 = {v}u;\n"));
     }
+    // Sprite atlas frame size; the number of kinds per atlas column comes from the atlas height.
     s.push_str(&format!(
-        "const SPRITE_ATLAS_ROWS: i32 = {};\n",
-        (crate::view::sprite_kind::COUNT as i32) * 3
+        "const SPRITE_TILE_W: i32 = {};\nconst SPRITE_TILE_H: i32 = {};\n",
+        crate::view::SPRITE_TILE_W,
+        crate::view::SPRITE_TILE_H
     ));
 
     s.push_str(CELL_STRUCT);
