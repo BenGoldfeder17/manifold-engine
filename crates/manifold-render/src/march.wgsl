@@ -23,6 +23,13 @@ const WALK_CELL: u32 = 0u;
 const WALK_SCAN_INST: u32 = 1u;
 const WALK_MESH_BVH: u32 = 2u;
 
+// `manifold_assets::INST_FLAG_VIEWMODEL`: tested only by primary rays in the camera's cell.
+const INST_FLAG_VIEWMODEL: u32 = 8u;
+// `manifold_assets::VIEW_MODEL_REACH`: view-model hits this close to the eye win over walls.
+const VIEW_MODEL_REACH: f32 = 1.5;
+// `mode_flags.w` bit: the frame has view-model instances.
+const VIEW_FLAG_VIEWMODEL: u32 = 8u;
+
 const MAX_RAY_STEPS: i32 = 192;
 // Largest BVH leaf (`manifold_assets::bvh::MAX_LEAF_TRIS`).
 const MAX_LEAF_TRIS: u32 = 4u;
