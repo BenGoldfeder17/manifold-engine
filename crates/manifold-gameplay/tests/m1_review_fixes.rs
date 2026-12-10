@@ -19,7 +19,8 @@ use manifold_core::world::{
 };
 use manifold_ui::UiSettingsSnapshot;
 use manifold_gameplay::{
-    GameEvent, GameSession, LevelDescriptor, LevelManager, LevelSource, PlayerInput,
+    Actor, GameEvent, GameSession, LevelDescriptor, LevelManager, LevelSource, PlayerInput,
+    ViewModelMount, ViewVisibility,
 };
 
 const DT: f32 = 1.0 / 60.0;
@@ -450,4 +451,59 @@ fn two_players_on_one_jump_pad_are_both_launched() {
         .collect();
     assert_eq!(launched, vec![Some(0), Some(1)], "{:?}", out.events);
     assert!(s.player(0).phys.vel[2] > 1.0 && s.player(1).phys.vel[2] > 1.0);
+}
+
+// ---- Finding 6: removing a guest renumbers what refers to players --------------------------------
+
+#[test]
+fn removing_a_guest_renumbers_view_models_visibility_and_followers() {
+    let follower = |id: &str, cell| NpcSpawnDef {
+        behavior: NpcBehavior::FollowPlayer,
+        ..npc_def(id, Pose::new(cell, 0.5, 0.5, 0.0), Vec::new())
+    };
+    let (world, r) = open_room(4, 3, LevelMeta {
+        actors: vec![
+            actor_def("only_p2", Pose::new(5, 0.5, 0.5, 0.0), None),
+            actor_def("hidden_from_p1", Pose::new(6, 0.5, 0.5, 0.0), None),
+            actor_def("hidden_from_p2", Pose::new(7, 0.5, 0.5, 0.0), None),
+        ],
+        npcs: vec![follower("follows_p1", 8), follower("follows_p2", 9)],
+        ..LevelMeta::default()
+    });
+    let mut s = session(world);
+    s.add_guest(Pose::new(r.at(1, 0), 0.5, 0.5, 0.0)).unwrap();
+    s.add_guest(Pose::new(r.at(2, 0), 0.5, 0.5, 0.0)).unwrap();
+    s.actors[0].view_visibility = ViewVisibility::OnlyIn(2);
+    s.actors[1].view_visibility = ViewVisibility::HiddenIn(1);
+    s.actors[2].view_visibility = ViewVisibility::HiddenIn(2);
+    s.npcs[0].follow_player = 1;
+    s.npcs[1].follow_player = 2;
+    for (id, player) in [("gun_p1", 1), ("gun_p2", 2)] {
+        let mut gun = Actor::from_spawn_def(&actor_def(id, Pose::new(0, 0.5, 0.5, 0.0), None));
+        gun.view_model = Some(ViewModelMount { player, ..ViewModelMount::default() });
+        s.spawn_actor(gun);
+    }
+
+    s.remove_guest(1);
+    let actor = |id: &str| s.actors.iter().find(|a| a.id == id);
+    assert!(actor("gun_p1").is_none(), "the leaving player's view model is dropped");
+    assert_eq!(actor("gun_p2").unwrap().view_model.unwrap().player, 1, "player 2 is player 1 now");
+    assert_eq!(actor("only_p2").unwrap().view_visibility, ViewVisibility::OnlyIn(1));
+    assert_eq!(actor("hidden_from_p1").unwrap().view_visibility, ViewVisibility::All);
+    assert_eq!(actor("hidden_from_p2").unwrap().view_visibility, ViewVisibility::HiddenIn(1));
+    let follows = |id: &str| s.npcs.iter().find(|n| n.id == id).unwrap().follow_player;
+    assert_eq!(follows("follows_p1"), 0, "the leaving player's followers follow player 0");
+    assert_eq!(follows("follows_p2"), 1);
+
+    // The former player 2 sees its own gun in view 1, nobody sees one in view 0.
+    let view_models = |view: usize| {
+        s.build_visual_entities_for_view(view)
+            .0
+            .instances
+            .iter()
+            .filter(|i| i.meta[2] & manifold_assets::INST_FLAG_VIEWMODEL != 0)
+            .count()
+    };
+    assert_eq!(view_models(0), 0);
+    assert_eq!(view_models(1), 1);
 }

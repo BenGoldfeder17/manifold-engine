@@ -8,7 +8,7 @@
 //! every player. A player at 0 HP is *down* ([`GameEvent::PlayerDown`]); the game is over only
 //! when every player is down. With no guests nothing here changes what a session does.
 
-use crate::{CharacterController, GameEvent, GameSession, PlayerInput};
+use crate::{CharacterController, GameEvent, GameSession, PlayerInput, ViewVisibility};
 use manifold_core::consts::{BODY_H, BODY_H_CROUCH, BODY_R};
 use manifold_core::motion::{Body, try_move};
 use manifold_core::topo::{Unfolded, pass_sight, unfold};
@@ -252,7 +252,11 @@ impl GameSession {
     }
 
     /// Remove player `i` (a guest; player 0 cannot be removed) and return it. Later guests move
-    /// down one index. A conversation the guest owned is closed.
+    /// down one index, and so does every player index the session holds: a conversation the
+    /// guest owned is closed, its view-model actors
+    /// ([`ViewModelMount::player`](crate::ViewModelMount::player)) are removed,
+    /// actors shown only in or hidden only from its view become visible in every view
+    /// ([`ViewVisibility::All`]), and NPCs that followed it follow player 0.
     pub fn remove_guest(&mut self, i: usize) -> Option<CharacterController> {
         if i == 0 || i > self.guests.len() {
             return None;
@@ -266,6 +270,43 @@ impl GameSession {
             self.dialogue_player = 0;
         } else if self.dialogue_player > i {
             self.dialogue_player -= 1;
+        }
+        let mut dropped = Vec::new();
+        self.actors.retain(|a| {
+            let gone = a.view_model.as_ref().is_some_and(|m| m.player == i);
+            if gone {
+                dropped.extend(a.body_id);
+            }
+            !gone
+        });
+        for bid in dropped {
+            self.physics.remove_body(bid);
+        }
+        let shift = |p: u8| -> Option<u8> {
+            match (p as usize).cmp(&i) {
+                std::cmp::Ordering::Less => Some(p),
+                std::cmp::Ordering::Equal => None,
+                std::cmp::Ordering::Greater => Some(p - 1),
+            }
+        };
+        for a in &mut self.actors {
+            if let Some(m) = a.view_model.as_mut()
+                && m.player > i
+            {
+                m.player -= 1;
+            }
+            a.view_visibility = match a.view_visibility {
+                ViewVisibility::OnlyIn(p) => shift(p).map_or(ViewVisibility::All, ViewVisibility::OnlyIn),
+                ViewVisibility::HiddenIn(p) => shift(p).map_or(ViewVisibility::All, ViewVisibility::HiddenIn),
+                ViewVisibility::All => ViewVisibility::All,
+            };
+        }
+        for npc in &mut self.npcs {
+            if npc.follow_player == i {
+                npc.follow_player = 0;
+            } else if npc.follow_player > i {
+                npc.follow_player -= 1;
+            }
         }
         Some(g)
     }
