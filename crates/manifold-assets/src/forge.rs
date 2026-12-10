@@ -3701,6 +3701,18 @@ sides = 6
 color = "cyan"
 roughness = 0.10
 emissive = 1.6
+
+[[parts]]
+shape = "box"          # box: pos + size [wx, wy, h], or min/max, or pos + pos2 (opposite corners)
+node = "root"
+pos = [-0.2, -0.2, 0.0]
+pos2 = [0.2, 0.2, 0.05]
+color = "white"        # multiplies the texture
+metallic = 0.3
+texture = "textures/my_plate.png"  # optional .png/.jpg, relative to the assets dir; per-shape UVs
+# Other part fields: radius, radius_top, height, sides (segments; pyramid 4 = rectangular base),
+# minor_sides (torus tube), axis = "x" | "y" | "z" (cylinders).
+# replace_builtin = true   # top-level: required when `id` is a built-in mesh
 "##
         }
         "material" | "texture" | "pbr" => {
@@ -3715,7 +3727,7 @@ roughness = 0.22
 metallic = 0.78
 normal_strength = 1.9
 emissive = "#38ccf8"
-tile_scale = 6.0
+tile_scale = 6.0             # rounded to an even number (2..24) so every pattern tiles
 seed = 42
 override_slot = "concrete" # Optional: replaces a GPU PBR slot (0..127) via assets/textures/custom/
 "##
@@ -3781,7 +3793,7 @@ seed = 99
         _ => {
             r#"Available asset kinds for `manifold asset new <kind> <slug>` & `manifold asset schema <kind>`:
   mesh      — Declarative 3D .glb model recipe (templates: prop, npc, vehicle, weapon, tree, crystal, pillar, creature)
-  material  — Seamless 256x256 PBR Albedo/Normal/ORM material (patterns: hex, brick, marble, wood, metal, neon, organic, checker, weave, stone, circuit, water)
+  material  — Seamless 256x256 PBR Albedo/Normal/ORM material (patterns: hex, brick, marble, wood, metal, neon, organic, checker, weave, stone, circuit, water, tiles)
   sfx       — Synthesized 16-bit PCM .wav SFX/ambience (presets: laser, explosion, jump, chime, footstep, portal, impact, whoosh, voice, ambient)
   music     — Looping stereo .wav music track (moods: synthwave, ambient, zen, dungeon, boss, classical, cyber, ocean)
   npc       — Declarative NPC template + optional auto-built animated .glb rig
