@@ -812,3 +812,41 @@ fn weapons_load_from_a_folder_in_file_name_order() {
 fn count_sfx(s: &GameSession, slug: &str) -> usize {
     s.queued_sfx.iter().filter(|x| *x == slug).count()
 }
+
+#[test]
+fn a_weapon_with_a_non_finite_or_out_of_range_number_is_rejected_naming_the_field() {
+    // `key = value` lines placed in their table; each must be refused with the field named.
+    let cases: &[(&str, &str, &str)] = &[
+        ("", "fire_interval = nan", "fire_interval"),
+        ("", "reload_secs = inf", "reload_secs"),
+        ("", "spread_deg = -1.0", "spread_deg"),
+        ("[recoil]", "yaw_jitter_deg = inf", "recoil.yaw_jitter_deg"),
+        ("[recoil]", "pitch_kick_deg = -2.0", "recoil.pitch_kick_deg"),
+        ("[recoil]", "recovery_deg_per_sec = nan", "recoil.recovery_deg_per_sec"),
+        ("[projectile]", "damage = nan", "projectile.damage"),
+        ("[projectile]", "damage = -5.0", "projectile.damage"),
+        ("[projectile]", "gravity_scale = inf", "projectile.gravity_scale"),
+        ("[projectile]", "restitution = 1.5", "projectile.restitution"),
+        ("[projectile]", "restitution = -0.1", "projectile.restitution"),
+        ("[projectile]", "color = [0.5, nan, 0.5]", "projectile.color"),
+        ("[projectile]", "color = [2.0, 0.5, 0.5]", "projectile.color"),
+        ("[blast]", "force = -1.0", "blast.force"),
+        ("[blast]", "player_damage = inf", "blast.player_damage"),
+        ("[blast]", "splash_damage = nan", "blast.splash_damage"),
+        ("[muzzle_flash]", "intensity = -3.0", "muzzle_flash.intensity"),
+        ("[muzzle_flash]", "radius = inf", "muzzle_flash.radius"),
+        ("[muzzle_flash]", "lifetime = nan", "muzzle_flash.lifetime"),
+        ("[muzzle_flash]", "color = [0.5, 0.5, -1.0]", "muzzle_flash.color"),
+    ];
+    for (table, line, field) in cases {
+        let text = format!("id = \"bad\"\n{table}\n{line}\n");
+        let err = WeaponDef::from_toml_str(&text)
+            .expect_err(&format!("{line} in {table:?} must be rejected"));
+        assert!(err.contains(field), "error for {line} must name {field}: {err}");
+    }
+    // Negative gravity (a projectile that rises) is allowed, and every preset validates.
+    assert!(WeaponDef::from_toml_str("id = \"up\"\n[projectile]\ngravity_scale = -0.5\n").is_ok());
+    for p in WeaponDef::presets() {
+        p.validate().unwrap();
+    }
+}

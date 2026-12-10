@@ -443,7 +443,12 @@ impl WeaponDef {
         1.0 / self.fire_interval.max(1e-6)
     }
 
-    /// Check the values a weapon cannot work without.
+    /// Check every value: a non-empty id, `magazine` and `pellets` at least 1, every number
+    /// finite, every number but `projectile.gravity_scale` at least 0, `spread_deg` and
+    /// `recoil.pitch_kick_deg` at most 90, `recoil.yaw_jitter_deg` at most 180,
+    /// `projectile.restitution` in `0..=1` and colour channels in `0..=1`. The error names the
+    /// field. [`WeaponDef::from_toml_str`] calls it; a weapon built in code is not checked unless
+    /// the game calls it.
     pub fn validate(&self) -> Result<(), String> {
         let id = &self.id;
         if id.trim().is_empty() {
@@ -455,23 +460,67 @@ impl WeaponDef {
         if self.pellets == 0 {
             return Err(format!("weapon '{id}': pellets must be at least 1"));
         }
-        let numbers = [
+        let (p, b, r, f) = (
+            &self.projectile,
+            &self.blast,
+            &self.recoil,
+            &self.muzzle_flash,
+        );
+        let non_negative = [
             ("fire_interval", self.fire_interval),
             ("reload_secs", self.reload_secs),
             ("regen_secs", self.regen_secs),
             ("spread_deg", self.spread_deg),
-            ("projectile.speed", self.projectile.speed),
-            ("projectile.lifetime", self.projectile.lifetime),
-            ("projectile.radius", self.projectile.radius),
-            ("blast.radius", self.blast.radius),
+            ("recoil.pitch_kick_deg", r.pitch_kick_deg),
+            ("recoil.yaw_jitter_deg", r.yaw_jitter_deg),
+            ("recoil.recovery_deg_per_sec", r.recovery_deg_per_sec),
+            ("projectile.speed", p.speed),
+            ("projectile.damage", p.damage),
+            ("projectile.lifetime", p.lifetime),
+            ("projectile.radius", p.radius),
+            ("blast.radius", b.radius),
+            ("blast.force", b.force),
+            ("blast.player_damage", b.player_damage),
+            ("blast.splash_damage", b.splash_damage),
+            ("muzzle_flash.intensity", f.intensity),
+            ("muzzle_flash.radius", f.radius),
+            ("muzzle_flash.lifetime", f.lifetime),
         ];
-        for (key, v) in numbers {
+        for (key, v) in non_negative {
             if !v.is_finite() || v < 0.0 {
                 return Err(format!("weapon '{id}': {key} must be a number >= 0, got {v}"));
             }
         }
-        if self.spread_deg > 90.0 {
-            return Err(format!("weapon '{id}': spread_deg must be at most 90"));
+        // Negative gravity is allowed: a projectile that rises.
+        if !p.gravity_scale.is_finite() {
+            return Err(format!(
+                "weapon '{id}': projectile.gravity_scale must be a finite number, got {}",
+                p.gravity_scale
+            ));
+        }
+        let at_most = [
+            ("spread_deg", self.spread_deg, 90.0),
+            ("recoil.pitch_kick_deg", r.pitch_kick_deg, 90.0),
+            ("recoil.yaw_jitter_deg", r.yaw_jitter_deg, 180.0),
+            ("projectile.restitution", p.restitution, 1.0),
+        ];
+        for (key, v, max) in at_most {
+            if v > max {
+                return Err(format!("weapon '{id}': {key} must be at most {max}, got {v}"));
+            }
+        }
+        if !p.restitution.is_finite() || p.restitution < 0.0 {
+            return Err(format!(
+                "weapon '{id}': projectile.restitution must be in 0..=1, got {}",
+                p.restitution
+            ));
+        }
+        for (key, rgb) in [("projectile.color", p.color), ("muzzle_flash.color", f.color)] {
+            if rgb.iter().any(|c| !c.is_finite() || !(0.0..=1.0).contains(c)) {
+                return Err(format!(
+                    "weapon '{id}': {key} must be linear RGB with each channel in 0..=1, got {rgb:?}"
+                ));
+            }
         }
         Ok(())
     }
