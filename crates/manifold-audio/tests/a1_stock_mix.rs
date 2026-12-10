@@ -4,9 +4,12 @@
 //!
 //! The output is written to `out/a1_stock/<scenario>.f32` (raw little-endian `f32` stereo) and
 //! `.wav`. When `out/a1_stock_before/<scenario>.f32` exists (rendered by the engine before the
-//! score system existed) the test requires the new output to be bit-identical to it. The
-//! platform-independent proof is the reference-model test inside `manifold-audio` (`director`
-//! module), which this file does not depend on.
+//! score system existed; `out/` is git-ignored, so only on the machine that made it) the test
+//! requires the new output to be bit-identical to it; elsewhere it only renders and prints
+//! "BIT COMPARISON SKIPPED" (the test names say "if present" for that reason). Float baselines
+//! are not committed because maths libraries differ between platforms. The platform-independent
+//! proof is the pair of reference-model tests inside `manifold-audio` (`director` module): the
+//! old music logic against the stem deck, and against the whole `render_stereo` music path.
 
 use manifold_audio::{AudioBus, AudioCenter};
 use manifold_core::consts::mat;
@@ -148,7 +151,11 @@ fn wav16(stereo: &[f32], sr: u32) -> Vec<u8> {
 fn compare_with_baseline(name: &str, samples: &[f32]) {
     let path = repo_root().join(format!("out/a1_stock_before/{name}.f32"));
     let Ok(raw) = std::fs::read(&path) else {
-        eprintln!("no baseline at {} (skipping the bit comparison)", path.display());
+        eprintln!(
+            "{name}: BIT COMPARISON SKIPPED: no baseline at {} on this machine; only rendering was checked. \
+             The portable proof is manifold-audio's director::tests::stock_score_matches_the_old_music_logic_*",
+            path.display()
+        );
         return;
     };
     let before: Vec<f32> = raw
@@ -169,7 +176,7 @@ fn compare_with_baseline(name: &str, samples: &[f32]) {
 }
 
 #[test]
-fn stock_scenario_with_baked_assets_is_unchanged() {
+fn stock_scenario_with_baked_assets_matches_the_local_baseline_if_present() {
     let mut ac = AudioCenter::load_from_dir(&repo_root().join("assets"), 44_100);
     let out = run_stock_scenario(&mut ac, 15.0);
     assert!(out.iter().any(|s| s.abs() > 0.05), "the scenario is audible");
@@ -178,7 +185,7 @@ fn stock_scenario_with_baked_assets_is_unchanged() {
 }
 
 #[test]
-fn stock_scenario_builtin_starter_is_unchanged() {
+fn stock_scenario_builtin_starter_matches_the_local_baseline_if_present() {
     let mut ac = AudioCenter::builtin_starter(22_050);
     let out = run_stock_scenario(&mut ac, 15.0);
     write_outputs("builtin_starter", &out, 22_050);

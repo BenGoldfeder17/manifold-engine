@@ -241,9 +241,10 @@ fn emitters_are_heard_through_portals_and_fade_with_distance() {
 }
 
 #[test]
-fn no_score_and_no_palette_leave_the_stock_audio_untouched() {
-    // The stock score keeps the old music behaviour and the new queue is empty: a full frame
-    // with sync changes nothing but what the old queues asked for.
+fn without_score_or_palette_sync_audio_plays_the_queued_track_in_the_stock_explore_state() {
+    // Checks state only (no audio is rendered): with the stock score, a frame with sync plays
+    // the queued track in `explore` and adds no warnings or emitters. That the stock sound is
+    // unchanged is proved by the reference-model tests in manifold-audio's `director` module.
     let mut game = StandardGame::new("t", session_with_rules(Vec::new()));
     let audio = AudioEngine::silent();
     game.session.queued_music = Some("track_helios_cyber_pulse".into());

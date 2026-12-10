@@ -1974,9 +1974,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn stock_score_matches_the_old_music_logic_sample_for_sample() {
-        let sr = 8_000u32;
+    const SR: u32 = 8_000;
+    /// A game frame in output frames, deliberately not a divisor of anything.
+    const BLOCK: usize = 133;
+
+    /// A center at 8 kHz with four music clips and the legacy model in its starting state.
+    fn reference_setup() -> (AudioCenter, Legacy) {
+        let sr = SR;
         let mut ac = AudioCenter::new(sr);
         // Clips of different lengths and sample rates, with content that is not periodic in
         // the deck's step, so any cursor or gain difference shows.
@@ -1992,31 +1996,33 @@ mod tests {
         ac.register_entry(entry(902, "chaser", 0.9));
         ac.register_entry(entry(903, "chaser_2", 0.8));
         ac.set_adaptive_chase_track(Some("chaser"));
-        let mut old = Legacy {
+        let old = Legacy {
             deck: CrossfadeDeck::default(),
             exploration: None,
             chase: Some("chaser".into()),
             in_chase: false,
         };
+        (ac, old)
+    }
 
-        let threat = |f: usize| -> f32 {
-            let t = f as f32 / sr as f32;
-            ((t * 1.3).sin() * 0.55 + (t * 0.37).cos() * 0.4 + 0.3).clamp(0.0, 1.0)
-        };
-        let block = 133usize; // a game frame, deliberately not a divisor of anything
-        let mut max_diff = 0.0f32;
-        let mut compared = 0usize;
-        for frame_i in 0..(40 * sr as usize / block) {
-            let f = frame_i * block;
-            // Scripted calls, applied to both.
+    /// A threat curve crossing both chase thresholds many times.
+    fn threat(f: usize) -> f32 {
+        let t = f as f32 / SR as f32;
+        ((t * 1.3).sin() * 0.55 + (t * 0.37).cos() * 0.4 + 0.3).clamp(0.0, 1.0)
+    }
+
+    /// The scripted game-thread calls of game frame `frame_i`, applied to both.
+    fn script(frame_i: usize, ac: &mut AudioCenter, old: &mut Legacy) {
+        let f = frame_i * BLOCK;
+        {
             match frame_i {
                 3 => {
                     ac.play_music("level_a", 0.8);
-                    old.play_music(&ac, "level_a", 0.8);
+                    old.play_music(ac, "level_a", 0.8);
                 }
                 400 => {
                     ac.play_music("level_b", 1.25);
-                    old.play_music(&ac, "level_b", 1.25);
+                    old.play_music(ac, "level_b", 1.25);
                 }
                 900 => {
                     ac.stop_music(1.0);
@@ -2024,7 +2030,7 @@ mod tests {
                 }
                 1100 => {
                     ac.play_music("level_a", 0.0);
-                    old.play_music(&ac, "level_a", 0.0);
+                    old.play_music(ac, "level_a", 0.0);
                 }
                 1500 => {
                     ac.set_adaptive_chase_track(Some("chaser_2"));
@@ -2038,13 +2044,24 @@ mod tests {
                     ac.set_adaptive_chase_track(Some("chaser"));
                     old.chase = Some("chaser".into());
                     ac.play_music("chaser", 1.0);
-                    old.play_music(&ac, "chaser", 1.0);
+                    old.play_music(ac, "chaser", 1.0);
                 }
                 _ => {}
             }
             ac.update_threat_mix(threat(f));
-            old.threat(&ac, threat(f));
-            for _ in 0..block {
+            old.threat(ac, threat(f));
+        }
+    }
+
+    #[test]
+    fn stock_score_matches_the_old_music_logic_sample_for_sample() {
+        let (mut ac, mut old) = reference_setup();
+        let sr = SR;
+        let mut max_diff = 0.0f32;
+        let mut compared = 0usize;
+        for frame_i in 0..(40 * sr as usize / BLOCK) {
+            script(frame_i, &mut ac, &mut old);
+            for _ in 0..BLOCK {
                 let a = ac.music_deck.sample(1.0 / sr as f64, &ac.clips, &ac.director.params, 1.0);
                 let b = old.deck.sample(1.0 / sr as f64, &ac.clips);
                 assert_eq!(
@@ -2064,6 +2081,50 @@ mod tests {
         }
         assert_eq!(max_diff, 0.0);
         assert!(ac.music_transition_log().iter().any(|(_, s)| s == "chase"), "the chase music was entered");
+    }
+
+    /// The same proof one level up: the full `render_stereo` callback (director tick, parameter
+    /// smoothing, the skipped mix-route and low-pass paths, the stem deck, bus gains with mute
+    /// and volume changes, the emitter path skipped, the soft limiter) against the old deck
+    /// through the old music-bus gain and limiter, frame by frame. Ambience, hum and one-shot
+    /// voices are silent here: their code is unchanged and not modelled.
+    #[test]
+    fn stock_score_matches_the_old_music_logic_through_render_stereo() {
+        let (mut ac, mut old) = reference_setup();
+        ac.ambient_hum_gain = 0.0;
+        let dt = 1.0 / SR as f64;
+        let mut frame = [0.0f32; 2];
+        let mut compared = 0usize;
+        for frame_i in 0..(40 * SR as usize / BLOCK) {
+            script(frame_i, &mut ac, &mut old);
+            match frame_i {
+                600 => ac.set_bus_volume(AudioBus::Music, 0.37),
+                1300 => ac.set_bus_muted(AudioBus::Music, true),
+                1400 => ac.set_bus_muted(AudioBus::Music, false),
+                1700 => ac.set_bus_volume(AudioBus::Master, 0.8),
+                _ => {}
+            }
+            for _ in 0..BLOCK {
+                ac.render_stereo(&mut frame);
+                // The old callback: deck * music bus (master * music * (1 - duck), 0 when
+                // muted), plus the silent ambience and hum (+0.0), through tanh.
+                let b = old.deck.sample(dt, &ac.clips);
+                let bus = if ac.is_bus_muted(AudioBus::Master) || ac.is_bus_muted(AudioBus::Music) {
+                    0.0
+                } else {
+                    ac.bus_volume(AudioBus::Master) * ac.bus_volume(AudioBus::Music) * (1.0 - 0.0f32)
+                };
+                let want = [(b[0] * bus + 0.0).tanh(), (b[1] * bus + 0.0).tanh()];
+                assert_eq!(
+                    (frame[0].to_bits(), frame[1].to_bits()),
+                    (want[0].to_bits(), want[1].to_bits()),
+                    "render_stereo differs at frame {compared} (new {frame:?}, old {want:?})"
+                );
+                compared += 1;
+            }
+        }
+        assert!(ac.music_transition_log().iter().any(|(_, s)| s == "chase"), "the chase music was entered");
+        assert_eq!(ac.inspect().active_voices, 0, "nothing but the music deck played");
     }
 
     #[test]
