@@ -311,6 +311,9 @@ fn edge_decor_seed(info: u32) -> u32 { return (info >> 24u) & 0xFFu; }
 fn sprite_kind(s: Sprite) -> u32 { return s.ids.y & 0xFFu; }
 fn sprite_owner(s: Sprite) -> u32 { return (s.ids.y >> 8u) & 0xFFu; }
 fn sprite_frame(s: Sprite) -> u32 { return s.ids.z & 0xFFu; }
+fn sprite_tint(s: Sprite) -> vec3<f32> {
+  return vec3<f32>(f32((s.ids.z >> 8u) & 0xFFu), f32((s.ids.z >> 16u) & 0xFFu), f32(s.ids.z >> 24u)) / 255.0;
+}
 fn plane_at(pl: vec4<f32>, p: vec2<f32>) -> f32 { return pl.x + pl.y * (p.x - 0.5) + pl.z * (p.y - 0.5); }
 "#;
 

@@ -1057,6 +1057,7 @@ fn add_bench_sprites(
             glow: 1.5,
             alpha: 1.0,
             near_skip: 0.05,
+            ..manifold_core::view::SpriteInst::default()
         });
     }
 }

@@ -336,10 +336,12 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
     let px = clamp(i32(col_idx) * tw + i32(u_sp * f32(tw)), 0, sp_dim.x - 1);
     let py = clamp(i32(row) * th_px + i32(v_sp * f32(th_px)), 0, sp_dim.y - 1);
     let texel = textureLoad(t_sprite_atlas, vec2<i32>(px, py), 0);
-    albedo = texel.rgb;
+    // Per-sprite tint (white = unchanged) colours both the albedo and the glow.
+    let tinted = texel.rgb * sprite_tint(sp);
+    albedo = tinted;
     rough = 0.75;
     gloss = 0.05;
-    emissive = srgb_to_lin(texel.rgb) * sp.shape.z * 1.6;
+    emissive = srgb_to_lin(tinted) * sp.shape.z * 1.6;
   } else {
     let uvm = surface_uv_and_mat(c, hit_surf, hit_pos, geom_n, hit_index);
     let lk = cell_light(c);

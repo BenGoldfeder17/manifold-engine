@@ -52,6 +52,7 @@ fn sprite(cell: CellId, x: f32, y: f32, kind: u8) -> SpriteInst {
         glow: 0.0,
         alpha: 1.0,
         near_skip: 0.05,
+        ..SpriteInst::default()
     }
 }
 
@@ -90,7 +91,11 @@ fn renderer(ctx: &GpuContext, world: &World, debug_view: DebugView) -> Renderer 
 
 /// Albedo image of `sprites` and the renderer's dropped-sprite count.
 fn albedo(ctx: &GpuContext, st: &Stage, sprites: &[SpriteInst]) -> (Vec<u8>, usize) {
-    let mut r = renderer(ctx, &st.world, DebugView::Albedo);
+    render(ctx, st, DebugView::Albedo, sprites)
+}
+
+fn render(ctx: &GpuContext, st: &Stage, view: DebugView, sprites: &[SpriteInst]) -> (Vec<u8>, usize) {
+    let mut r = renderer(ctx, &st.world, view);
     let img = r.render_to_rgba8(&ctx.device, &ctx.queue, &scene(&st.world, sprites)).0;
     (img, r.dropped_sprites())
 }
@@ -207,4 +212,52 @@ fn many_sprites_in_one_visible_cell_all_render() {
     }
     assert!(covered > 150, "front sprite must be visible ({covered})");
     assert!(diff_count(&alone, &img) > 50, "the fireballs behind must show around it");
+}
+
+/// Pixels where the sprite covers the view: `img` differs from the empty frame.
+fn covered(img: &[u8], empty: &[u8]) -> Vec<usize> {
+    img.chunks_exact(4)
+        .zip(empty.chunks_exact(4))
+        .enumerate()
+        .filter(|(_, (p, q))| p[..3] != q[..3])
+        .map(|(i, _)| i)
+        .collect()
+}
+
+#[test]
+fn a_tinted_spark_renders_red_in_albedo_and_emission_and_white_tint_changes_nothing() {
+    let Some(ctx) = gpu() else { return };
+    let st = stage();
+    let mut spark = sprite(st.corridor[1], 0.5, 0.5, sprite_kind::VFX_SPARK);
+    spark.glow = 2.0;
+    let mut white = spark;
+    white.tint = [1.0, 1.0, 1.0];
+    let mut red = spark;
+    red.tint = [1.0, 0.1, 0.1];
+    assert_eq!(SpriteInst::default().tint, [1.0, 1.0, 1.0], "the default tint is white");
+
+    for view in [DebugView::Albedo, DebugView::SpecularEmissive, DebugView::None] {
+        let (empty, _) = render(&ctx, &st, view, &[]);
+        let (plain, _) = render(&ctx, &st, view, &[spark]);
+        let (white_img, _) = render(&ctx, &st, view, &[white]);
+        let (red_img, _) = render(&ctx, &st, view, &[red]);
+        save(&format!("tint_{view:?}_plain"), &plain);
+        save(&format!("tint_{view:?}_red"), &red_img);
+        assert_eq!(diff_count(&plain, &white_img), 0, "{view:?}: a white tint must change nothing");
+
+        // The spark is cyan and white; tinted red, its pixels keep their red channel and lose
+        // most of their green and blue.
+        let px = covered(&plain, &empty);
+        assert!(px.len() > 100, "{view:?}: spark covers {} px", px.len());
+        let (mut gb_plain, mut gb_red, mut r_plain, mut r_red) = (0u64, 0u64, 0u64, 0u64);
+        for &i in &px {
+            r_plain += plain[i * 4] as u64;
+            r_red += red_img[i * 4] as u64;
+            gb_plain += plain[i * 4 + 1] as u64 + plain[i * 4 + 2] as u64;
+            gb_red += red_img[i * 4 + 1] as u64 + red_img[i * 4 + 2] as u64;
+        }
+        assert!(gb_red * 2 < gb_plain, "{view:?}: green+blue must drop ({gb_plain} -> {gb_red})");
+        assert!(r_red * 10 > r_plain * 7, "{view:?}: red must stay ({r_plain} -> {r_red})");
+        assert!(r_red * 2 > gb_red, "{view:?}: tinted spark must look red (r {r_red}, g+b {gb_red})");
+    }
 }

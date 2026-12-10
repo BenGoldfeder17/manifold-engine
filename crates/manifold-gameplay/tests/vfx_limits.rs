@@ -57,3 +57,26 @@ fn the_default_particle_budget_fits_the_sprite_cap_and_particles_are_listed_last
     assert!(others < MAX_SPRITES, "player and projectile sprites must fit before the cap");
     assert!(sprites[..others].iter().any(|sp| sp.owner == 0), "the player sprite is listed before the particles");
 }
+
+#[test]
+fn tinted_bursts_draw_the_same_random_numbers_and_carry_their_tint_to_the_sprites() {
+    let (w, cells) = world();
+    let mut plain = session(w.clone());
+    let mut red = session(w);
+    plain.spawn_particle_burst(cells[4], [0.5, 0.5, 0.6], sprite_kind::VFX_SPARK, 12, 1.5, 0.8, 0.5, 0.08, 1.6);
+    red.spawn_particle_burst_tinted(cells[4], [0.5, 0.5, 0.6], sprite_kind::VFX_SPARK, 12, 1.5, 0.8, 0.5, 0.08, 1.6, [0.9, 0.05, 0.05]);
+    assert_eq!(plain.particles.len(), 12);
+    for (a, b) in plain.particles.iter().zip(&red.particles) {
+        assert_eq!((a.pose, a.z, a.vel, a.lifetime), (b.pose, b.z, b.vel, b.lifetime));
+        assert_eq!(a.tint, [1.0; 3]);
+        assert_eq!(b.tint, [0.9, 0.05, 0.05]);
+    }
+    assert_eq!(plain.rng.next_u32(), red.rng.next_u32(), "same random numbers drawn");
+
+    let tail = |s: &GameSession| {
+        let (_, sprites) = s.build_visual_entities();
+        sprites[sprites.len() - s.particles.len()..].to_vec()
+    };
+    assert!(tail(&plain).iter().all(|sp| sp.tint == [1.0; 3]));
+    assert!(tail(&red).iter().all(|sp| sp.tint == [0.9, 0.05, 0.05]));
+}

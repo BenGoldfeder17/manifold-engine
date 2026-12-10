@@ -118,6 +118,29 @@ pub struct SpriteInst {
     pub glow: f32,
     pub alpha: f32,
     pub near_skip: f32,
+    /// Colour multiplied into the sprite's atlas texels before shading, so it tints both the
+    /// albedo and the glow (`0..1` per channel, sRGB like the atlas; stored as 8 bits per
+    /// channel). White (the default) leaves the sprite exactly as drawn in the atlas.
+    pub tint: [f32; 3],
+}
+
+impl Default for SpriteInst {
+    fn default() -> Self {
+        Self {
+            cell: 0,
+            pos: [0.5, 0.5, 0.0],
+            half_width: 0.2,
+            height: 0.4,
+            kind: 0,
+            frame: 0,
+            owner: NO_OWNER,
+            yaw: 0.0,
+            glow: 0.0,
+            alpha: 1.0,
+            near_skip: 0.05,
+            tint: [1.0; 3],
+        }
+    }
 }
 
 #[repr(C)]
@@ -125,7 +148,15 @@ pub struct SpriteInst {
 pub struct GpuSprite {
     pub pos: [f32; 4],
     pub shape: [f32; 4],
+    /// `x` = cell, `y` = kind (bits 0..7) | owner (8..15), `z` = frame (0..7) | tint RGB8
+    /// (8..31, red lowest), `w` = near-skip distance (`f32` bits).
     pub ids: [u32; 4],
+}
+
+/// Pack a `0..1` tint into 24 bits (red in the lowest byte).
+fn pack_tint(t: [f32; 3]) -> u32 {
+    let q = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u32;
+    q(t[0]) | (q(t[1]) << 8) | (q(t[2]) << 16)
 }
 
 impl From<&SpriteInst> for GpuSprite {
@@ -136,7 +167,7 @@ impl From<&SpriteInst> for GpuSprite {
             ids: [
                 s.cell,
                 (s.kind as u32) | ((s.owner as u32) << 8),
-                s.frame as u32,
+                (s.frame as u32) | (pack_tint(s.tint) << 8),
                 s.near_skip.to_bits(),
             ],
         }

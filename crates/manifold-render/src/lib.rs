@@ -2727,6 +2727,7 @@ mod tests {
             glow: 0.0,
             alpha: 1.0,
             near_skip: 0.0,
+            ..SpriteInst::default()
         };
         let cells = [7u32, 2, 7, 0, 9, 2, 2, 7, 5, 0, 9, 9, 1];
         let src: Vec<SpriteInst> = cells.iter().enumerate().map(|(k, &c)| sprite(c, k as u8)).collect();

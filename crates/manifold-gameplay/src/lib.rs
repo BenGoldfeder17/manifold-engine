@@ -467,6 +467,9 @@ pub struct Particle {
     pub lifetime: f32,
     pub gravity_scale: f32,
     pub glow: f32,
+    /// Colour multiplied into the particle's sprite (albedo and glow); white = as drawn.
+    /// See [`GameSession::spawn_particle_burst_tinted`].
+    pub tint: [f32; 3],
 }
 
 #[derive(Clone, Debug)]
@@ -955,6 +958,7 @@ impl GameSession {
     }
 
     /// Spawn a burst of portal-aware VFX particles (`VFX_SPARK`, `VFX_FIREBALL`, `VFX_SMOKE`, `VFX_PORTAL_RING`).
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn_particle_burst(
         &mut self,
         cell: CellId,
@@ -966,6 +970,29 @@ impl GameSession {
         gravity_scale: f32,
         radius: f32,
         glow: f32,
+    ) {
+        self.spawn_particle_burst_tinted(
+            cell, pos, kind, count, speed, lifetime, gravity_scale, radius, glow, [1.0; 3],
+        );
+    }
+
+    /// [`GameSession::spawn_particle_burst`] with every particle's sprite multiplied by `tint`
+    /// (`0..1` per channel, sRGB like the atlas; white = unchanged): a red blood spray from the
+    /// white-ish `VFX_SPARK` or `VFX_WATER_SPLASH`, green acid from `VFX_SMOKE`, and so on. Draws
+    /// the same random numbers as the untinted call.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_particle_burst_tinted(
+        &mut self,
+        cell: CellId,
+        pos: [f32; 3],
+        kind: u8,
+        count: usize,
+        speed: f32,
+        lifetime: f32,
+        gravity_scale: f32,
+        radius: f32,
+        glow: f32,
+        tint: [f32; 3],
     ) {
         if self.particle_budget == 0 {
             return;
@@ -992,6 +1019,7 @@ impl GameSession {
                 lifetime: lifetime * self.rng.range_f32(0.7, 1.2),
                 gravity_scale,
                 glow,
+                tint,
             });
         }
     }
@@ -3100,6 +3128,7 @@ impl GameSession {
                         glow: 1.65,
                         alpha: 0.96,
                         near_skip: 0.05,
+                        ..SpriteInst::default()
                     });
                 } else if npc.disposition == NpcDisposition::Friendly {
                     sprites.push(SpriteInst {
@@ -3114,6 +3143,7 @@ impl GameSession {
                         glow: 1.1,
                         alpha: 0.88,
                         near_skip: 0.05,
+                        ..SpriteInst::default()
                     });
                 }
             }
@@ -3131,6 +3161,7 @@ impl GameSession {
             glow: if self.player.flashlight_on { 0.4 } else { 0.0 },
             alpha: 1.0,
             near_skip: 0.65,
+            ..SpriteInst::default()
         });
 
         for a in &self.actors {
@@ -3165,6 +3196,7 @@ impl GameSession {
                     glow: 0.35,
                     alpha: 1.0,
                     near_skip: 0.05,
+                    ..SpriteInst::default()
                 });
             }
         }
@@ -3188,6 +3220,7 @@ impl GameSession {
                     glow: 1.4,
                     alpha: 0.95,
                     near_skip: 0.05,
+                    ..SpriteInst::default()
                 });
             } else if b.is_debris {
                 let r = b.shape.radius_xy().max(0.04);
@@ -3203,6 +3236,7 @@ impl GameSession {
                     glow: 0.25,
                     alpha: 0.90,
                     near_skip: 0.05,
+                    ..SpriteInst::default()
                 });
             }
         }
@@ -3231,6 +3265,7 @@ impl GameSession {
                     glow: 1.5,
                     alpha: 0.95,
                     near_skip: 0.05,
+                    ..SpriteInst::default()
                 });
             }
         }
@@ -3254,6 +3289,7 @@ impl GameSession {
                 glow: 2.2,
                 alpha: 1.0,
                 near_skip: 0.05,
+                ..SpriteInst::default()
             });
         }
         sprites.append(&mut debris);
@@ -3274,6 +3310,7 @@ impl GameSession {
                 glow: p.glow * (1.0 - frac * 0.7),
                 alpha: (1.0 - frac).clamp(0.15, 1.0),
                 near_skip: 0.05,
+                tint: p.tint,
             });
         }
 
