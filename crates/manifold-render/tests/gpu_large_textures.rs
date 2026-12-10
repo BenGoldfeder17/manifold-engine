@@ -235,8 +235,7 @@ fn one_large_triangle_shows_far_more_than_64_texels_along_an_edge() {
     // grain scales both channels alike, so the texel position x = 255 R / (R + G) survives it.
     let ramp: Vec<u8> = (0..256 * 256).flat_map(|i| { let x = (i % 256) as u8; [x, 255 - x, 0, 255] }).collect();
     // One triangle in the plane x = 0 facing -X: a 4.5-cell bottom edge (u 0 -> 1, left to right
-    // as seen from -X) and a 2-cell height, authored in cells. (A mesh instance is seen only
-    // within two cells of the cell it stands in, so the triangle stays within that.)
+    // as seen from -X) and a 2-cell height, authored in cells.
     let mut part = PartBuilder::new(0);
     part.set_texture(0);
     part.add_tri_uv(

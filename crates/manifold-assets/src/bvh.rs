@@ -485,9 +485,76 @@ pub fn append_bvh_to_frame(frame: &mut MeshGpuFrame, bvh: &BuiltBvh) -> (u32, u3
     (node_base, bvh.nodes.len() as u32)
 }
 
+/// Most portal steps [`place_bvh_instance_in_world`] walks from a mesh's pivot cell to copy it
+/// into the cells its footprint overlaps (see [`instance_unfold_limits`]). A mesh reaching
+/// further than about 16 cells from its pivot is still cut off beyond this.
+pub const MAX_INSTANCE_COPY_STEPS: u32 = 32;
+
+/// Portal steps and cell cap of the flood (`unfold_all`) that copies a mesh instance at
+/// `(x, y)` in its pivot cell, with horizontal footprint radius `horiz_r` (cells, see
+/// [`footprint_radius_tilted`]), into every cell its footprint square overlaps.
+///
+/// On a square grid of cells around the pivot cell, the square `[x - r, x + r] x [y - r, y + r]`
+/// overlaps cells at most `max(east, west) + max(north, south)` steps away, where `east =
+/// floor(x + r)` and `west = floor(r + 1 - x)` (the same inclusive overlap test the placement
+/// uses), likewise north and south. When that is 2 or less (every mesh whose footprint radius is
+/// at most 1 cell, and larger ones placed so that they reach no further), the result is the
+/// historical `(2, 16)`, so such instances are placed exactly as before. Otherwise the depth is
+/// that step count (at most [`MAX_INSTANCE_COPY_STEPS`]) and the cap is the number of grid cells
+/// within it (`2d^2 + 2d + 1`). Portal layouts that are not grid-like can need more steps or
+/// cells than this estimate; a footprint that wraps round a portal loop onto its own cell is
+/// drawn there once per image, as for small meshes.
+pub fn instance_unfold_limits(x: f32, y: f32, horiz_r: f32) -> (u32, usize) {
+    // NaN becomes 0 (`f32::max` ignores NaN); infinity is clamped by the step limit below.
+    let r = horiz_r.max(0.0);
+    let reach = |p: f32| (p + r).floor().max((r + 1.0 - p).floor()).max(0.0);
+    let steps = (reach(x) + reach(y)).min(MAX_INSTANCE_COPY_STEPS as f32) as u32;
+    if steps <= 2 {
+        return (2, 16);
+    }
+    let d = steps as usize;
+    (steps, 2 * d * d + 2 * d + 1)
+}
+
+/// Whether the horizontal footprint of the box `local_min..local_max`, posed at `pos` with the
+/// instance axes `axes` (see [`mesh_axes`]) and `scale`, overlaps the cell square `[0, 1]^2`
+/// (boundary included). A separating-axis test on the cell's axes and the horizontal directions
+/// of the mesh's forward and left axes: exact for an upright mesh, conservative (may report an
+/// overlap that is not there, never the reverse) for a tilted one.
+fn posed_box_overlaps_cell(
+    pos: [f32; 2],
+    axes: [[f32; 3]; 3],
+    scale: f32,
+    local_min: [f32; 3],
+    local_max: [f32; 3],
+) -> bool {
+    let corners: [[f32; 2]; 8] = std::array::from_fn(|c| {
+        let l = [0, 1, 2].map(|k| if c & (1 << k) == 0 { local_min[k] } else { local_max[k] });
+        [0, 1].map(|j| pos[j] + scale * (l[0] * axes[0][j] + l[1] * axes[1][j] + l[2] * axes[2][j]))
+    });
+    let square = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
+    let pad = AABB_PAD;
+    let separated = |a: [f32; 2]| {
+        let len = a[0].hypot(a[1]);
+        if len < 1.0e-6 {
+            return false;
+        }
+        let proj = |p: &[f32; 2]| (p[0] * a[0] + p[1] * a[1]) / len;
+        let (bl, bh) = corners.iter().map(proj).fold((f32::INFINITY, f32::NEG_INFINITY), |(l, h), v| (l.min(v), h.max(v)));
+        let (sl, sh) = square.iter().map(proj).fold((f32::INFINITY, f32::NEG_INFINITY), |(l, h), v| (l.min(v), h.max(v)));
+        bh + pad < sl || bl - pad > sh
+    };
+    let fwd = [axes[0][0], axes[0][1]];
+    let left = [axes[1][0], axes[1][1]];
+    ![[1.0, 0.0], [0.0, 1.0], fwd, left].into_iter().any(separated)
+}
+
 /// Instantiate a posed [`BuiltBvh`] (appended to `frame` with its first triangle at frame index
 /// `first_tri`, i.e. `frame.tris.len()` before [`append_bvh_to_frame`]) inside `world` at `(pose, z_base, scale)`, automatically
 /// duplicating the instance into neighboring cells if its bounding radius overlaps a portal!
+/// The copies reach as many portal steps as the footprint needs ([`instance_unfold_limits`]):
+/// 2 for meshes up to about 2 cells across, more for larger ones, so a wall-sized mesh is drawn
+/// in every cell it overlaps.
 #[allow(clippy::too_many_arguments)]
 pub fn place_bvh_instance_in_world(
     frame: &mut MeshGpuFrame,
@@ -549,7 +616,8 @@ pub fn place_bvh_instance_in_world_tilted(
     // Emit primary cell instance + any portal-overlapping neighbor appearances.
     let horiz_r = footprint_radius_tilted(bvh_aabb_min, bvh_aabb_max, scale, tilt);
 
-    let unfolded = unfold_all(world, pose.cell, 2, 16, pass_sight);
+    let (steps, max_cells) = instance_unfold_limits(pose.x, pose.y, horiz_r);
+    let unfolded = unfold_all(world, pose.cell, steps, max_cells, pass_sight);
     for (idx, u) in unfolded.iter().enumerate() {
         // Transform `pose` (in `pose.cell` == `root`) into `u.cell`'s frame using `u.to_root.inverse()`.
         let root_to_u = u.to_root.inverse();
@@ -590,6 +658,20 @@ pub fn place_bvh_instance_in_world_tilted(
             mesh_id,
             flags,
         );
+        // Copies beyond the historical 2 steps also need the mesh's posed box (much tighter than
+        // the radius square) to reach into the cell; nearer copies keep the radius test alone,
+        // so placements within the old reach are unchanged.
+        if u.depth > 2
+            && !posed_box_overlaps_cell(
+                [center_xy[0], center_xy[1]],
+                mesh_axes(yaw, tilt, mirrored),
+                scale,
+                bvh_aabb_min,
+                bvh_aabb_max,
+            )
+        {
+            continue;
+        }
         frame.instances.push(inst);
     }
 }
@@ -1266,8 +1348,9 @@ mod tests {
         assert!(!s.is_flat());
     }
 
-    /// `place_bvh_instance_in_world` as it was before tilt existed, kept to prove the untilted
-    /// path still produces exactly the same instances.
+    /// `place_bvh_instance_in_world` as it was before tilt existed (and before large footprints
+    /// reached further than 2 portal steps), kept to prove the untilted path still produces
+    /// exactly the same instances wherever 2 steps hold the footprint.
     #[allow(clippy::too_many_arguments)]
     fn legacy_place(
         frame: &mut MeshGpuFrame,
@@ -1342,7 +1425,7 @@ mod tests {
     fn untilted_placement_is_bit_identical_to_the_pre_tilt_function() {
         let world = test_world();
         let mut s = 11u32;
-        let (mut checked, mut copied) = (0, 0);
+        let (mut checked, mut copied, mut reaching) = (0, 0, 0);
         for i in 0..400 {
             let cell = (lcg(&mut s) * world.len() as f32) as u32 % world.len() as u32;
             let mut pose = Pose::new(cell, lcg(&mut s), lcg(&mut s), lcg(&mut s) * 20.0 - 10.0);
@@ -1356,12 +1439,22 @@ mod tests {
             place_bvh_instance_in_world(&mut new, &world, 7, 9, 3, lo, hi, 5, pose, z, scale, hl);
             let mut tilted = MeshGpuFrame::new();
             place_bvh_instance_in_world_tilted(&mut tilted, &world, 7, 9, 3, lo, hi, 5, pose, z, scale, MeshTilt::NONE, hl);
-            assert_eq!(bytes(&old), bytes(&new), "placement {i}");
-            assert_eq!(bytes(&old), bytes(&tilted), "placement {i}");
-            checked += old.instances.len();
-            copied += (old.instances.len() > 1) as usize;
+            assert_eq!(bytes(&new), bytes(&tilted), "placement {i}");
+            let r = footprint_radius(lo, hi, scale.max(0.05));
+            if instance_unfold_limits(pose.x, pose.y, r) == (2, 16) {
+                assert_eq!(bytes(&old), bytes(&new), "placement {i}");
+                checked += old.instances.len();
+                copied += (old.instances.len() > 1) as usize;
+            } else {
+                // A footprint reaching more than 2 portal steps gets further copies: every old
+                // instance is still there, in the same order.
+                let mut rest = new.instances.iter();
+                assert!(old.instances.iter().all(|o| rest.any(|n| n == o)), "placement {i}");
+                reaching += 1;
+            }
         }
-        assert!(checked >= 400 && copied > 40, "too few portal copies compared ({checked}, {copied})");
+        assert!(checked >= 200 && copied > 40, "too few portal copies compared ({checked}, {copied})");
+        assert!(reaching > 40, "too few far-reaching placements ({reaching})");
     }
 
     fn reflect(v: [f32; 3], n: [f32; 3]) -> [f32; 3] {

@@ -58,6 +58,7 @@ pub use bvh::{
     make_gpu_mesh_inst_tilted, mesh_axes, place_bvh_instance_in_world_tilted,
     place_view_model_instance,
 };
+pub use bvh::{MAX_INSTANCE_COPY_STEPS, instance_unfold_limits};
 pub use forge::{
     BuiltinKind, ForgeBuildSummary, ForgedPbrOutput, MaterialRecipe, MeshNodeRecipe,
     MeshPartRecipe, MeshRecipe, MusicRecipe, NpcCreateParams, SfxRecipe, UNBOUND_MATERIAL_ID,
