@@ -232,6 +232,10 @@ pub struct ShowcaseBlueprint {
     pub pose: RoomPoseBlueprint,
 }
 
+/// An actor placed at room coordinates `(x, y)` in cells (the cell is `floor(x), floor(y)`; the
+/// fraction is clamped to `0.05..0.95`). The visible wall surface sits `WALL_T` = 0.06 cells inside
+/// each cell edge, so keep wall-mounted things (paintings, signs, lamps) at least about 0.08 from the
+/// edge, or compute the pose with `manifold_core::topo::wall_mount_pose`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BlueprintActorDef {
@@ -530,6 +534,36 @@ pub struct LevelBlueprint {
     pub constraints: Vec<BlueprintConstraintDef>,
     #[serde(default)]
     pub rules: Vec<EventRuleDef>,
+    /// Kill plane and void rooms (`[void]` table); see [`VoidBlueprint`].
+    #[serde(default, skip_serializing_if = "VoidBlueprint::is_empty")]
+    pub void: VoidBlueprint,
+}
+
+/// `[void]` table of a blueprint: a level-wide kill plane and rooms whose cells are void.
+///
+/// ```toml
+/// [void]
+/// kill_z = -6.0          # feet below this height (cells) are fatal; omit for no kill plane
+/// rooms = ["abyss"]      # every cell of these rooms is a void cell
+/// ```
+///
+/// The player dies in a void cell once standing on its floor (Game Over, then the usual
+/// checkpoint respawn); NPCs, actors and loose bodies there are removed. Void cells count as
+/// unreachable ground in `manifold validate`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VoidBlueprint {
+    #[serde(default)]
+    pub kill_z: Option<f32>,
+    #[serde(default)]
+    pub rooms: Vec<String>,
+}
+
+impl VoidBlueprint {
+    /// True when no kill plane and no void room is declared (such a table is not written back).
+    pub fn is_empty(&self) -> bool {
+        self.kill_z.is_none() && self.rooms.is_empty()
+    }
 }
 
 /// Upper bound on the total cell count of a compiled blueprint (guards against runaway sizes).
@@ -642,7 +676,23 @@ impl LevelBlueprint {
                 c.decal = dk;
                 c.decal_seed = d.seed;
             }
+            if self.void.rooms.iter().any(|r| r == &room.id) {
+                for cid in patch.cells() {
+                    builder.cell_mut(cid).flags |= crate::consts::flag::VOID;
+                }
+            }
             patches.insert(room.id.as_str(), patch);
+        }
+
+        for r in &self.void.rooms {
+            if !patches.contains_key(r.as_str()) {
+                return Err(format!("[void] rooms: unknown room '{r}'"));
+            }
+        }
+        if let Some(k) = self.void.kill_z
+            && !k.is_finite()
+        {
+            return Err(format!("[void] kill_z {k} is not a finite height"));
         }
 
         for conn in &self.connections {
@@ -1019,6 +1069,7 @@ impl LevelBlueprint {
             force_fields,
             constraints,
             rules: self.rules.clone(),
+            kill_z: self.void.kill_z,
         };
         Ok(builder.finish(meta))
     }

@@ -1116,6 +1116,7 @@ pub fn starter_nexus_citadel_blueprint() -> LevelBlueprint {
         }],
         force_fields: vec![],
         constraints: vec![],
+        void: Default::default(),
         rules: vec![
             EventRuleDef {
                 id: "citadel_intro_rule".into(),
@@ -1456,6 +1457,7 @@ pub fn starter_arctic_observatory_blueprint() -> LevelBlueprint {
         doors: vec![],
         force_fields: vec![],
         constraints: vec![],
+        void: Default::default(),
         rules: vec![],
     }
 }

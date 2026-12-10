@@ -12,6 +12,11 @@ use std::collections::VecDeque;
 pub struct Report {
     pub errors: Vec<String>,
     pub warnings: Vec<String>,
+    /// Things the player spawn cannot reach on foot (exits, NPC spawns, interactable or pickup
+    /// actors, triggers) and hostile or follower NPCs that cannot path to the player spawn. Void
+    /// cells count as unreachable ground. Warnings only: `ok()` ignores them; `--strict` does not.
+    #[serde(default)]
+    pub reachability_warnings: Vec<String>,
     pub stats: Stats,
 }
 
@@ -46,6 +51,10 @@ pub fn can_walk(world: &World, cell: CellId, e: u8) -> bool {
     let n = world.cell(edge.to);
     let far = &n.edges[edge.to_edge as usize];
     if !far.kind.crawlable() {
+        return false;
+    }
+    // Void cells are not ground: nothing may walk into one.
+    if world.is_void_cell(edge.to) {
         return false;
     }
     if prop_blocks(n.prop) {
@@ -311,8 +320,8 @@ pub fn validate(world: &World) -> Report {
         ));
     }
 
-    let dist = if world.meta.doors.is_empty() {
-        walk_distances(world, &[s.cell])
+    let unlocked_world: Option<World> = if world.meta.doors.is_empty() {
+        None
     } else {
         // Treat unlockable progression doors as openable when verifying topological exit reachability.
         let mut unlocked = world.clone();
@@ -329,8 +338,10 @@ pub fn validate(world: &World) -> Report {
                 }
             }
         }
-        walk_distances(&unlocked, &[s.cell])
+        Some(unlocked)
     };
+    let open_world = unlocked_world.as_ref().unwrap_or(world);
+    let dist = walk_distances(open_world, &[s.cell]);
     r.stats.reachable = dist.iter().filter(|&&d| d != u32::MAX).count();
     r.stats.exit_steps = u32::MAX;
     for &(c, e) in &world.meta.exits {
@@ -347,6 +358,11 @@ pub fn validate(world: &World) -> Report {
             .push("no exit is reachable on foot from spawn".into());
     }
 
+    if world.is_void_cell(s.cell) {
+        r.errors.push(format!("spawn cell {} is a void cell", s.cell));
+    }
+    r.reachability_warnings = reachability_warnings(open_world, &dist);
+
     let linked = distances(world, s.cell, pass_link);
     let disconnected = linked.iter().filter(|&&d| d == u32::MAX).count();
     if disconnected > 0 {
@@ -355,4 +371,71 @@ pub fn validate(world: &World) -> Report {
         ));
     }
     r
+}
+
+/// Warnings for things the player spawn cannot reach on foot, and for hostile or follower NPCs that
+/// cannot walk to the player spawn. `from_spawn` is [`walk_distances`] from the spawn cell on the
+/// same world (doors treated as openable). Void cells are unreachable ground.
+pub fn reachability_warnings(world: &World, from_spawn: &[u32]) -> Vec<String> {
+    use crate::world::{NpcBehavior, NpcDisposition, RuleCondition};
+    let n = world.len();
+    let unreachable = |c: CellId| (c as usize) < n && from_spawn.get(c as usize) == Some(&u32::MAX);
+    let mut w = Vec::new();
+    for &(c, e) in &world.meta.exits {
+        if unreachable(c) {
+            w.push(format!("exit (cell {c}, edge {e}) cannot be reached on foot from the player spawn"));
+        }
+    }
+    for npc in &world.meta.npcs {
+        if unreachable(npc.pose.cell) {
+            w.push(format!(
+                "npc '{}' spawns in cell {}, which the player spawn cannot reach on foot",
+                npc.id, npc.pose.cell
+            ));
+        }
+    }
+    for a in &world.meta.actors {
+        let interactable = matches!(
+            a.tag.as_deref(),
+            Some("pickup" | "interactable" | "relic" | "loot" | "objective_beacon" | "keycard")
+        ) || world.meta.rules.iter().any(|r| {
+            matches!(&r.when, RuleCondition::OnActorInteracted { actor_id } if *actor_id == a.id)
+        });
+        if interactable && unreachable(a.pose.cell) {
+            w.push(format!(
+                "actor '{}' (interactable or pickup) sits in cell {}, which the player spawn cannot reach on foot",
+                a.id, a.pose.cell
+            ));
+        }
+    }
+    for t in &world.meta.triggers {
+        if unreachable(t.cell) {
+            w.push(format!(
+                "trigger '{}' is in cell {}, which the player spawn cannot reach on foot",
+                t.id, t.cell
+            ));
+        }
+    }
+    // Hostile and follower NPCs must be able to walk to the player's spawn cell.
+    let s = world.meta.spawn.cell;
+    if (s as usize) < n {
+        let to_spawn = walk_distances_to(world, &[s]);
+        for npc in &world.meta.npcs {
+            let hunts = npc.disposition == NpcDisposition::Hostile
+                && matches!(npc.behavior, NpcBehavior::ChaseHostile | NpcBehavior::Ranged);
+            let follows = npc.behavior == NpcBehavior::FollowPlayer;
+            if (hunts || follows)
+                && (npc.pose.cell as usize) < n
+                && to_spawn[npc.pose.cell as usize] == u32::MAX
+            {
+                w.push(format!(
+                    "npc '{}' ({}) in cell {} cannot walk to the player spawn",
+                    npc.id,
+                    if hunts { "hostile" } else { "follower" },
+                    npc.pose.cell
+                ));
+            }
+        }
+    }
+    w
 }

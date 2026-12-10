@@ -4,6 +4,10 @@
 pub const CELL_METERS: f32 = 2.0;
 
 /// Half-thickness of a wall slab inside each sharing cell (0.06 cell = 12 cm per side, 24 cm total wall).
+///
+/// The visible wall surface is therefore `WALL_T` inside the cell edge, not on it: anything placed
+/// closer than 0.06 to an edge (an actor, a sign, a lamp) is inside the wall and invisible. Mount
+/// things on a wall with [`crate::topo::wall_mount_pose`] / [`crate::world::World::wall_mount_pose`].
 pub const WALL_T: f32 = 0.06;
 
 /// Half-width of a corner pillar inside each cell (0.09 cell = 18 cm per quadrant).
@@ -638,4 +642,8 @@ pub mod flag {
     pub const SHOWCASE: u16 = 1 << 2;
     pub const MAIN_PATH: u16 = 1 << 3;
     pub const TRIGGER_ZONE: u16 = 1 << 4;
+    /// Void cell: falling to its floor is fatal (player dies, NPCs, actors and loose bodies are
+    /// removed) and it counts as unreachable ground. Set from the blueprint `[void] rooms`.
+    /// CPU-only meaning: the bit reaches the GPU cell record but no shader reads it.
+    pub const VOID: u16 = 1 << 5;
 }

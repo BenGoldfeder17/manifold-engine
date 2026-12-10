@@ -25,7 +25,7 @@ pub use npc::{
 };
 
 use manifold_assets::{AssetRegistry, MeshGpuFrame, MeshPlacement};
-use manifold_core::consts::{BODY_H, BODY_H_CROUCH, BODY_R, EYE, EYE_CROUCH, decal};
+use manifold_core::consts::{BODY_H, BODY_H_CROUCH, BODY_R, EYE, EYE_CROUCH, decal, flag};
 use manifold_core::gpu::{GpuCell, LightBake, pack_cell, pack_cells};
 use manifold_core::march::{Surf, clear_line, march};
 use manifold_core::motion::{Body, try_move};
@@ -169,6 +169,11 @@ pub enum GameEvent {
     ConstraintBroken {
         name: String,
     },
+    /// An NPC fell below the kill plane or stood in a void cell and was removed (not a defeat:
+    /// [`GameEvent::NpcDefeated`] is not sent).
+    NpcFell {
+        npc_id: String,
+    },
 }
 
 /// Portal-aware 3D First-Person Character Controller (Unreal `ACharacter` equivalent).
@@ -193,6 +198,10 @@ pub struct CharacterController {
     pub sprint_speed: f32,
     pub crouch_speed: f32,
     pub comfort_bob_scale: f32,
+    /// Camera roll (radians) from wall-running, smoothed by [`CharacterController::update_wall_lean`]:
+    /// positive rolls the view so the right of the screen rises (leaning left, away from a wall on
+    /// the right). Always `0.0` unless `phys.wall_run_enabled`.
+    pub wall_lean: f32,
     bob_phase: f32,
     step_accum: f32,
 }
@@ -219,8 +228,30 @@ impl CharacterController {
             sprint_speed: 3.15,
             crouch_speed: 0.95,
             comfort_bob_scale: 0.65,
+            wall_lean: 0.0,
             bob_phase: 0.0,
             step_accum: 0.0,
+        }
+    }
+
+    /// Largest camera roll of a wall-run lean, in radians (about 8 degrees).
+    pub const WALL_LEAN_MAX: f32 = 0.14;
+
+    /// Ease [`CharacterController::wall_lean`] towards the lean of the current wall-run (away from
+    /// the wall: right wall rolls positive, left wall negative; mirrored charts are already
+    /// accounted for by `phys.wall_run_side`) or back to level. Call once per frame.
+    pub fn update_wall_lean(&mut self, dt: f32) {
+        if !self.phys.wall_run_enabled && self.wall_lean == 0.0 {
+            return;
+        }
+        let target = if self.phys.wall_running {
+            self.phys.wall_run_side * Self::WALL_LEAN_MAX
+        } else {
+            0.0
+        };
+        self.wall_lean += (target - self.wall_lean) * (9.0 * dt).clamp(0.0, 1.0);
+        if target == 0.0 && self.wall_lean.abs() < 1.0e-4 {
+            self.wall_lean = 0.0;
         }
     }
 
@@ -234,6 +265,11 @@ impl CharacterController {
             ((self.bob_phase * 0.5).cos() * 0.008) * self.comfort_bob_scale
         } else {
             0.0
+        };
+        let roll = if self.wall_lean == 0.0 {
+            roll
+        } else {
+            roll + self.wall_lean
         };
         let base_fov = 64.0_f32.to_radians();
         let zoomed_fov = (base_fov / self.zoom.clamp(1.0, 3.0)).clamp(0.30, 1.45);
@@ -1878,6 +1914,100 @@ impl GameSession {
         }
     }
 
+    /// Void cells and the kill plane. The player dies (Game Over, [`GameEvent::PlayerCaught`] with
+    /// `by_actor_id: "void"`, then the usual checkpoint respawn) once standing in a void cell or
+    /// with the feet below `kill_z`; NPCs ([`GameEvent::NpcFell`]), actors
+    /// ([`GameEvent::ActorDestroyed`]) and loose physics bodies are removed. Does nothing in a
+    /// level without void cells and without a kill plane.
+    fn apply_void(&mut self, events: &mut Vec<GameEvent>) {
+        if self.world.meta.kill_z.is_none()
+            && !self.world.cells.iter().any(|c| c.flags & flag::VOID != 0)
+        {
+            return;
+        }
+        let len = self.world.len();
+        if self.status == GameStatus::Playing && (self.player.pose.cell as usize) < len {
+            let p = self.player.pose;
+            if self
+                .world
+                .lost_to_void(p.cell, [p.x, p.y], self.player.phys.z, self.player.phys.grounded)
+            {
+                self.player.health = 0.0;
+                self.status = GameStatus::GameOver;
+                events.push(GameEvent::PlayerCaught {
+                    by_actor_id: "void".into(),
+                });
+            }
+        }
+        for npc in &mut self.npcs {
+            if !npc.alive || (npc.pose.cell as usize) >= len {
+                continue;
+            }
+            // A hovering NPC floats over a void cell; only the kill plane takes it.
+            let z = npc.feet_z(&self.world);
+            let lost = if npc.hover > 0.0 {
+                self.world.below_kill_plane(z)
+            } else {
+                self.world
+                    .lost_to_void(npc.pose.cell, [npc.pose.x, npc.pose.y], z, true)
+            };
+            if lost {
+                npc.alive = false;
+                if let Some(bid) = npc.body_id.take() {
+                    self.physics.remove_body(bid);
+                }
+                events.push(GameEvent::NpcFell {
+                    npc_id: npc.id.clone(),
+                });
+            }
+        }
+        for actor in &mut self.actors {
+            if !actor.alive || (actor.pose.cell as usize) >= len {
+                continue;
+            }
+            // An actor with a body is judged by the body (it can be pushed or fall); one
+            // without by its pose, standing on the floor of its cell.
+            let lost = match actor.body_id.and_then(|b| self.physics.body(b)) {
+                Some(b) if (b.pose.cell as usize) < len => {
+                    self.world
+                        .lost_to_void(b.pose.cell, [b.pose.x, b.pose.y], b.z, b.grounded)
+                }
+                _ => {
+                    let z = self.world.cell(actor.pose.cell).floor.at(actor.pose.x, actor.pose.y)
+                        + actor.z_offset;
+                    self.world
+                        .lost_to_void(actor.pose.cell, [actor.pose.x, actor.pose.y], z, true)
+                }
+            };
+            if lost {
+                actor.alive = false;
+                if let Some(bid) = actor.body_id.take() {
+                    self.physics.remove_body(bid);
+                }
+                events.push(GameEvent::ActorDestroyed {
+                    actor_id: actor.id.clone(),
+                });
+            }
+        }
+        // Loose bodies (thrown orbs, debris, bodies without an actor).
+        let gone: Vec<BodyId> = self
+            .physics
+            .bodies
+            .iter()
+            .filter(|b| {
+                b.actor_id.is_none()
+                    && (b.pose.cell as usize) < len
+                    && self
+                        .world
+                        .lost_to_void(b.pose.cell, [b.pose.x, b.pose.y], b.z, b.grounded)
+            })
+            .map(|b| b.id)
+            .collect();
+        for id in gone {
+            self.physics.remove_body(id);
+        }
+    }
+
     pub fn step(&mut self, input: &PlayerInput, dt: f32) -> SessionStepOut {
         self.check_anim_clips();
         let dt = dt.clamp(0.0, 0.1);
@@ -1988,6 +2118,8 @@ impl GameSession {
             dt,
         );
         self.player.pose = move_res.pose;
+
+        self.player.update_wall_lean(dt);
 
         if move_res.jumped || move_res.wall_jumped || move_res.double_jumped {
             events.push(GameEvent::PlayerJumped);
@@ -2937,6 +3069,9 @@ impl GameSession {
             tl.age += dt;
         }
         self.transient_lights.retain(|tl| tl.age < tl.lifetime);
+
+        // 8b. Void cells and the kill plane
+        self.apply_void(&mut events);
 
         // 9. Evaluate Declarative Blueprint Event Rules (Unlock Doors, Triggers, Dialogues, Items!)
         let event_snapshot = events.clone();

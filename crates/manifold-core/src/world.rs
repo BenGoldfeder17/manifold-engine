@@ -327,6 +327,11 @@ pub struct ActorPhysicsDef {
 }
 
 /// Declarative actor placement stored in level metadata / blueprints for gameplay instantiation.
+///
+/// `pose` is local to its cell, in cells. The visible wall surface sits `WALL_T` (0.06) cells inside
+/// the cell edge, so an actor closer than that to an edge is inside the wall and invisible; for
+/// paintings, signs, lamps and turrets use [`World::wall_mount_pose`] (or
+/// [`crate::topo::wall_mount_pose`]) to get a pose in front of the wall, facing into the cell.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ActorSpawnDef {
     pub id: String,
@@ -807,6 +812,10 @@ pub struct LevelMeta {
     pub constraints: Vec<ConstraintDef>,
     #[serde(default)]
     pub rules: Vec<EventRuleDef>,
+    /// Kill plane: the player dies, and NPCs, actors and loose bodies are removed, when their feet
+    /// go below this height (cells, in the chart height of the cell they are in). `None` = no plane.
+    #[serde(default)]
+    pub kill_z: Option<f32>,
 }
 
 impl Default for LevelMeta {
@@ -832,6 +841,7 @@ impl Default for LevelMeta {
             force_fields: Vec::new(),
             constraints: Vec::new(),
             rules: Vec::new(),
+            kill_z: None,
         }
     }
 }
@@ -861,5 +871,59 @@ impl World {
 
     pub fn cell_mut(&mut self, id: CellId) -> &mut Cell {
         &mut self.cells[id as usize]
+    }
+
+    /// True if `cell` is a void cell ([`crate::consts::flag::VOID`]).
+    pub fn is_void_cell(&self, cell: CellId) -> bool {
+        (cell as usize) < self.len() && self.cell(cell).flags & crate::consts::flag::VOID != 0
+    }
+
+    /// True if feet at height `feet_z` are below the level's kill plane
+    /// ([`LevelMeta::kill_z`]).
+    pub fn below_kill_plane(&self, feet_z: f32) -> bool {
+        self.meta.kill_z.is_some_and(|k| feet_z < k)
+    }
+
+    /// True if something with its feet at `feet_z` in `cell` is lost to the void: below the kill
+    /// plane, or in a void cell and `landed` (standing on its floor) or at its floor height.
+    pub fn lost_to_void(&self, cell: CellId, p: [f32; 2], feet_z: f32, landed: bool) -> bool {
+        if self.below_kill_plane(feet_z) {
+            return true;
+        }
+        self.is_void_cell(cell)
+            && (landed || feet_z <= self.cell(cell).floor.at(p[0], p[1]) + 0.05)
+    }
+
+    /// Checked [`crate::topo::wall_mount_pose`]: errors for an unknown cell, an edge above 3, an
+    /// `along` outside `0..=1`, a negative or non-finite `standoff` (or one that reaches past the
+    /// cell middle) and an [`EdgeKind::Open`] edge, which has no wall surface. Doorways and windows
+    /// are accepted; the pose may then lie in the opening, so keep `along` clear of
+    /// [`EdgeKind::opening`] unless the object is meant to hang above or below it.
+    pub fn wall_mount_pose(
+        &self,
+        cell: CellId,
+        edge: u8,
+        along: f32,
+        standoff: f32,
+    ) -> Result<Pose, String> {
+        if (cell as usize) >= self.len() {
+            return Err(format!("wall mount: unknown cell {cell}"));
+        }
+        if edge > 3 {
+            return Err(format!("wall mount: edge {edge} is not 0..=3"));
+        }
+        if !along.is_finite() || !(0.0..=1.0).contains(&along) {
+            return Err(format!("wall mount: along {along} is not in 0..=1"));
+        }
+        if !standoff.is_finite()
+            || standoff < 0.0
+            || crate::consts::WALL_T + standoff > 0.5
+        {
+            return Err(format!("wall mount: standoff {standoff} is not in 0..=0.44"));
+        }
+        if self.cell(cell).edges[edge as usize].kind == EdgeKind::Open {
+            return Err(format!("wall mount: edge {edge} of cell {cell} is open, there is no wall"));
+        }
+        Ok(crate::topo::wall_mount_pose(cell, edge, along, standoff))
     }
 }

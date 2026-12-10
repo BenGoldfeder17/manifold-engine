@@ -1713,6 +1713,7 @@ pub fn starter_euclidean_blueprint() -> LevelBlueprint {
         doors: vec![],
         force_fields: vec![],
         constraints: vec![],
+        void: Default::default(),
         rules: vec![
             EventRuleDef {
                 id: "welcome_courtyard".into(),
@@ -2050,6 +2051,7 @@ pub fn starter_non_euclidean_blueprint() -> LevelBlueprint {
         doors: vec![],
         force_fields: vec![],
         constraints: vec![],
+        void: Default::default(),
         rules: vec![EventRuleDef {
             id: "mobius_notice".into(),
             once: true,
@@ -2490,6 +2492,7 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
         }],
         force_fields: vec![],
         constraints: vec![],
+        void: Default::default(),
         rules: vec![
             EventRuleDef {
                 id: "pickup_keycard_unlocks_medbay".into(),
@@ -2904,6 +2907,7 @@ pub fn starter_medieval_sanctum_blueprint() -> LevelBlueprint {
         doors: vec![],
         force_fields: vec![],
         constraints: vec![],
+        void: Default::default(),
         rules: vec![EventRuleDef {
             id: "claim_excalibur".into(),
             once: true,
@@ -3257,6 +3261,7 @@ pub fn starter_marble_museum_blueprint() -> LevelBlueprint {
         doors: vec![],
         force_fields: vec![],
         constraints: vec![],
+        void: Default::default(),
         rules: vec![],
     }
 }
@@ -3649,6 +3654,7 @@ pub fn starter_industrial_warehouse_blueprint() -> LevelBlueprint {
         doors: vec![],
         force_fields: vec![],
         constraints: vec![],
+        void: Default::default(),
         rules: vec![EventRuleDef {
             id: "barrel_detonated_rule".into(),
             once: true,

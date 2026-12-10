@@ -118,7 +118,7 @@ fn subcommand_usage(cmd: &str) -> Option<String> {
         "bake-assets" => "manifold bake-assets [--dir assets]\n  Write the Starter Content pack into --dir (default ./assets).".to_string(),
         "audio" => "manifold audio list [--dir assets]\n  List the Audio Center catalog and report clips that failed to load.\nmanifold audio preview <slug> [--out out/audio_preview.wav] [--secs 2.5] [--dir assets]\n  Render one asset alone (no ambience hum) to a 16-bit stereo WAV (0.1-30 s).".to_string(),
         "levels" => "manifold levels list [--dir assets]\nmanifold levels validate [--dir assets]\n  List or validate every level in level_playlist.toml (exit 1 if any fails).".to_string(),
-        "validate" => format!("manifold validate [WORLD SOURCE]\n  Print the validation report as JSON; exit 1 if the world has errors.\n{WORLD_FLAGS}"),
+        "validate" => format!("manifold validate [WORLD SOURCE]\n  Print the validation report as JSON (errors, warnings, reachability_warnings); exit 1 if the world has errors.\n  --strict  also exit 1 if there are any warnings.\n{WORLD_FLAGS}"),
         "shot" => format!("manifold shot [WORLD SOURCE] [OPTIONS]\n  Render a screenshot PNG.\nOPTIONS:\n  --out <file.png>  (default out/shot.png)   --size WxH (default 1280x720)\n  --quality off|low|high|ultra   --upscale auto|dlss|tsr|metalfx|bilinear\n  --preset native|quality|balanced|performance|ultra   --debug <view>\n  --backend auto|vulkan|dx12|metal   --frames <1-64> (default 4)\n  --showcase <index|name>   --no-hud   --cpu (CPU ray-cast preview, no GPU)\n  --ui-screen hud|dialogue|pause|codex|codex-npcs|levels|settings|controls\n  --talk-npc <npc_id>   (error if the NPC does not exist)\n{WORLD_FLAGS}"),
         "playtest" => "manifold playtest --script <file.toml> [--out-dir out/playtest] [--size WxH] [--backend ...]\n  Run a scripted playtest; prints a JSON report and exits 1 if an assertion fails.\n  Unknown keys in the script are errors. See the schema in `manifold playtest --schema`.".to_string(),
         "map" => format!("manifold map [WORLD SOURCE] [--out out/map.png] [--size <px>] [--depth <n>]\n  Render the unfolded topology map.\n{WORLD_FLAGS}"),
@@ -306,6 +306,7 @@ fn cmd_audio(args: &[String]) -> Result<(), String> {
 fn cmd_levels(args: &[String]) -> Result<(), String> {
     let sub = args.first().map(String::as_str).unwrap_or("list");
     let mut dir = PathBuf::from("assets");
+    let strict = args.iter().any(|a| a == "--strict");
     let mut i = 1;
     while i < args.len() {
         if args[i] == "--dir" && i + 1 < args.len() {
@@ -347,6 +348,7 @@ fn cmd_levels(args: &[String]) -> Result<(), String> {
             for (id, res) in &results {
                 match res {
                     Ok(rep) if rep.ok() => {
+                        let n_warn = rep.warnings.len() + rep.reachability_warnings.len();
                         println!(
                             "  [OK]   {:<26} | cells={:<3} | reachable={:<3} | euclidean={:<5} | exit_steps={}",
                             id,
@@ -355,6 +357,12 @@ fn cmd_levels(args: &[String]) -> Result<(), String> {
                             rep.stats.is_strictly_euclidean,
                             rep.stats.exit_steps
                         );
+                        for w in rep.warnings.iter().chain(&rep.reachability_warnings) {
+                            println!("         warning: {w}");
+                        }
+                        if strict && n_warn > 0 {
+                            failed += 1;
+                        }
                     }
                     Ok(rep) => {
                         failed += 1;
@@ -466,6 +474,7 @@ fn parse_post_profile(s: &str) -> Result<PostProfile, String> {
 }
 
 fn cmd_validate(args: &[String]) -> Result<(), String> {
+    let strict = args.iter().any(|a| a == "--strict");
     let (world, _) = load_world_from_flags(args)?;
     let report = validate(&world);
     let json = serde_json::to_string_pretty(&report).unwrap_or_default();
@@ -475,6 +484,13 @@ fn cmd_validate(args: &[String]) -> Result<(), String> {
             "world '{}' failed validation with {} error(s)",
             world.meta.name,
             report.errors.len()
+        ));
+    }
+    let n_warn = report.warnings.len() + report.reachability_warnings.len();
+    if strict && n_warn > 0 {
+        return Err(format!(
+            "world '{}' has {n_warn} warning(s) and --strict is set",
+            world.meta.name
         ));
     }
     Ok(())
@@ -1503,6 +1519,7 @@ fn format_game_event_tag(ev: &GameEvent) -> String {
         GameEvent::JumpPadLaunched { field_id } => format!("JumpPadLaunched:{field_id}"),
         GameEvent::PlayerWaterEntered => "PlayerWaterEntered".into(),
         GameEvent::ConstraintBroken { name } => format!("ConstraintBroken:{name}"),
+        GameEvent::NpcFell { npc_id } => format!("NpcFell:{npc_id}"),
     }
 }
 

@@ -1244,6 +1244,7 @@ pub fn starter_physics_proving_grounds_blueprint() -> LevelBlueprint {
                 axis: [0.0, 0.0, 1.0],
             },
         ],
+        void: Default::default(),
         rules: vec![
             EventRuleDef {
                 id: "proving_welcome".into(),
@@ -1571,6 +1572,7 @@ pub fn starter_zen_garden_blueprint() -> LevelBlueprint {
             direction: [0.0, 0.0, 0.0],
         }],
         constraints: vec![],
+        void: Default::default(),
         rules: vec![EventRuleDef {
             id: "zen_intro".into(),
             once: true,
