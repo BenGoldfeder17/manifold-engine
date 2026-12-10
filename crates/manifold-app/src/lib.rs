@@ -311,6 +311,22 @@ fn upload_session_assets(
     }
 }
 
+/// Re-upload the mesh texture array when the registry gained layers at runtime
+/// (`AssetRegistry::add_mesh` / `add_texture_layer`) since `*uploaded` was recorded.
+fn sync_mesh_textures(
+    renderer: &mut Renderer,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    sess: &manifold_gameplay::GameSession,
+    uploaded: &mut u64,
+) {
+    let rev = sess.assets.mesh_textures_revision();
+    if rev != *uploaded {
+        *uploaded = rev;
+        renderer.upload_mesh_textures(device, queue, &sess.assets.mesh_textures);
+    }
+}
+
 fn upload_dirty_cells(
     renderer: &mut Renderer,
     queue: &wgpu::Queue,
@@ -384,6 +400,7 @@ where
         cfg,
     );
     upload_session_assets(&mut renderer, &ctx.device, &ctx.queue, game.session());
+    let mut mesh_tex_rev = game.session().assets.mesh_textures_revision();
     let audio = AudioEngine::silent();
 
     let ui = UiController::new();
@@ -399,6 +416,7 @@ where
         } else {
             upload_dirty_cells(&mut renderer, &ctx.queue, sess, &out.dirty_cells);
         }
+        sync_mesh_textures(&mut renderer, &ctx.device, &ctx.queue, sess, &mut mesh_tex_rev);
         let (meshes, sprites) = sess.build_visual_entities();
         let dyn_lights = sess.build_dynamic_lights();
         let ui_ctx = sess.build_ui_context(Vec::new(), UiSettingsSnapshot::default(), None);
@@ -510,6 +528,7 @@ struct WindowRunner<G: ManifoldGame> {
     ui: UiController,
     menu_pause: MenuPause,
     uploaded_generation: u64,
+    uploaded_mesh_tex_rev: u64,
     mouse_delta: (f32, f32),
     cursor_pos: (f32, f32),
     scroll_delta: f32,
@@ -580,6 +599,7 @@ impl<G: ManifoldGame> WindowRunner<G> {
             ui,
             menu_pause: MenuPause::default(),
             uploaded_generation,
+            uploaded_mesh_tex_rev: u64::MAX,
             mouse_delta: (0.0, 0.0),
             cursor_pos: (0.0, 0.0),
             scroll_delta: 0.0,
@@ -1186,6 +1206,7 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
         let mut renderer = Renderer::new(&device, &queue, &info, surface_config.format, rcfg);
         upload_session_assets(&mut renderer, &device, &queue, self.game.session());
         self.uploaded_generation = self.game.world_generation();
+        self.uploaded_mesh_tex_rev = self.game.session().assets.mesh_textures_revision();
 
         self.gpu = Some(GpuWindowState {
             window,
@@ -1378,6 +1399,13 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
                         &step_out.dirty_cells,
                     );
                 }
+                sync_mesh_textures(
+                    &mut gpu.renderer,
+                    &gpu.device,
+                    &gpu.queue,
+                    self.game.session(),
+                    &mut self.uploaded_mesh_tex_rev,
+                );
 
                 let frame = match gpu.surface.get_current_texture() {
                     wgpu::CurrentSurfaceTexture::Success(tex) => tex,
