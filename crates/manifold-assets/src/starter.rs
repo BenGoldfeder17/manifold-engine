@@ -535,7 +535,7 @@ pub struct BakedAssetSummary {
     pub blueprints: usize,
 }
 
-/// Materialize the complete 440+ file Unreal-style Starter Content directory onto disk under `assets_dir`.
+/// Materialize the complete 836-file Unreal-style Starter Content directory onto disk under `assets_dir`.
 pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, String> {
     let meshes_dir = assets_dir.join("meshes");
     let materials_dir = assets_dir.join("materials");
@@ -594,7 +594,7 @@ pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, Stri
         });
     }
 
-    // 2. Export all 32 `.toml` PBR material definitions + 96 `256x256` PBR `.png` maps (Albedo, Normal, ORM)
+    // 2. Export all 128 `.toml` PBR material definitions + 384 `256x256` PBR `.png` maps (Albedo, Normal, ORM)
     let mut mat_entries = Vec::with_capacity(reg.materials.len());
     let mut textures_count = 0usize;
     for def in &reg.materials {
@@ -685,7 +685,7 @@ pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, Stri
         });
     }
 
-    // 4b. Synthesize all 8 multi-bar stereo `.wav` soundtrack music tracks + `audio/audio_center.toml`
+    // 4b. Synthesize all 16 multi-bar stereo `.wav` soundtrack music tracks + `audio/audio_center.toml`
     let music_specs = manifold_audio::builtin_music_track_specs();
     let mut music_entries = Vec::with_capacity(music_specs.len());
     for spec in &music_specs {
@@ -707,7 +707,7 @@ pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, Stri
     crate::catalog_io::write_audio_center(assets_dir, &audio_catalog)?;
     files_written += 1;
 
-    // 5. Export all 8 declarative Sky & Atmosphere Environment Presets (`assets/environments/*.toml`)
+    // 5. Export all 20 declarative Sky & Atmosphere Environment Presets (`assets/environments/*.toml`)
     let env_presets = builtin_environment_presets();
     let mut env_entries = Vec::with_capacity(env_presets.len());
     for env in &env_presets {
@@ -744,7 +744,7 @@ pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, Stri
         });
     }
 
-    // 6. Export all 8 multi-genre playable `.toml` Level Blueprints (`assets/levels/*.toml`)
+    // 6. Export all 10 multi-genre playable `.toml` Level Blueprints (`assets/levels/*.toml`)
     let blueprints = starter_level_catalog();
     let mut level_entries = Vec::with_capacity(blueprints.len());
     for (id, desc, bp) in &blueprints {
@@ -1105,7 +1105,7 @@ description = "Tranquil dawn cherry-blossom courtyard, Jade Tea Pavilion, and fo
 "#
 }
 
-/// All 14 built-in sky, sun, fog, and post-processing lighting presets.
+/// All 20 built-in sky, sun, fog, and post-processing lighting presets (this list plus the extended and mega presets).
 pub fn builtin_environment_presets() -> Vec<EnvironmentPreset> {
     let mut presets = vec![
         EnvironmentPreset {

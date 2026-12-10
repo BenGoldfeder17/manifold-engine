@@ -1,4 +1,4 @@
-//! 40 Built-In Multi-Genre Starter Content 3D `.glb` Models for Manifold Engine.
+//! Built-In Multi-Genre Starter Content 3D `.glb` Models for Manifold Engine (the first 40 of the 200; see also `mesh_catalog_ext` and `mesh_catalog_mega`).
 //!
 //! Spans 6 game genres: Sci-Fi & Robotics, Architectural & Structural, Industrial & Warehouse,
 //! Office & Liminal/Backrooms, Fantasy & Dungeon, and Nature & Characters (including an Unreal-style
@@ -834,7 +834,7 @@ pub fn builtin_mannequin_pawn() -> MeshAsset {
     )
 }
 
-/// Complete catalog of all 100 built-in Starter Content 3D `.glb` models (40 base + 60 extended including 12 NPCs).
+/// Complete catalog of all 200 built-in Starter Content 3D `.glb` models (this base list plus the extended and mega catalogs, including 24 articulated NPCs & creatures).
 pub fn builtin_mesh_catalog() -> Vec<MeshAsset> {
     let mut list = vec![
         // Sci-Fi & Robotics (8)
