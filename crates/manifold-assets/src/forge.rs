@@ -28,7 +28,7 @@
 use crate::catalog_io;
 use crate::gltf_mesh::{
     AnimChannel, AnimationClip, ChannelValues, CoordSpace, MeshAsset, MeshNode, PartBuilder,
-    load_gltf_path,
+    MeshImportOptions, load_gltf_path_with_options,
 };
 use crate::materials::{MaterialAssetDef, builtin_material_defs};
 use crate::math::{QUAT_IDENTITY, normalize3, quat_from_axis_angle};
@@ -939,7 +939,12 @@ impl MeshRecipe {
             parts,
             animations,
             textures,
-            self.target_height.clamp(0.10, 4.0),
+            // Any positive height up to 4 cells (small parts stay small); nonsense gets the default.
+            if self.target_height.is_finite() && self.target_height > 0.0 {
+                self.target_height.min(4.0)
+            } else {
+                default_target_height()
+            },
         ))
     }
 }
@@ -2727,10 +2732,29 @@ pub fn import_mesh_file(
     target_height: f32,
     force: bool,
 ) -> Result<(PathBuf, MeshAsset), String> {
+    import_mesh_file_with_options(
+        mesh_path,
+        assets_dir,
+        slug,
+        &MeshImportOptions::target_height(target_height),
+        force,
+    )
+}
+
+/// Like [`import_mesh_file`], with explicit sizing and origin options. They are recorded in the
+/// mesh's `assets/assets.toml` entry (`real_scale`, `scale`, `keep_origin`) so the registry
+/// loads the written file the same way; the file keeps the authored coordinates.
+pub fn import_mesh_file_with_options(
+    mesh_path: &Path,
+    assets_dir: &Path,
+    slug: &str,
+    options: &MeshImportOptions,
+    force: bool,
+) -> Result<(PathBuf, MeshAsset), String> {
     let id = sanitize_slug(slug)?;
     check_builtin_collision(BuiltinKind::Mesh, &id, force)?;
     ensure_catalogs_readable(assets_dir)?;
-    let mut loaded = load_gltf_path(&id, mesh_path, target_height)?;
+    let mut loaded = load_gltf_path_with_options(&id, mesh_path, options)?;
     loaded.category = "imported".into();
     loaded.description = format!("Imported glTF 2.0 3D model '{}'", title_case(&id));
 
@@ -3839,14 +3863,18 @@ fn ensure_catalogs_readable(assets_dir: &Path) -> Result<(), String> {
 
 fn upsert_mesh_in_manifest(assets_dir: &Path, asset: &MeshAsset) -> Result<(), String> {
     let mut m = load_or_default_manifest(assets_dir)?;
-    let entry = MeshManifestEntry {
+    let mut entry = MeshManifestEntry {
         id: asset.id.clone(),
         category: asset.category.clone(),
         path: format!("meshes/{}.glb", asset.id),
         target_height: asset.target_height,
         animated: asset.is_animated(),
         description: asset.description.clone(),
+        real_scale: false,
+        scale: None,
+        keep_origin: false,
     };
+    entry.set_import_options(&asset.import);
     if let Some(slot) = m.meshes.iter_mut().find(|e| e.id == entry.id) {
         *slot = entry;
     } else {

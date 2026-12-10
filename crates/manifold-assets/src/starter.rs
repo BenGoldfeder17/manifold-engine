@@ -11,7 +11,7 @@
 
 use crate::atlas::{AtlasImage, decal_atlas, decor_atlas, sprite_atlas};
 use crate::bvh::{MeshGpuFrame, append_bvh_to_frame, place_bvh_instance_in_world};
-use crate::gltf_mesh::{MeshAsset, load_gltf_path};
+use crate::gltf_mesh::{MeshAsset, MeshImportOptions, MeshOrigin, MeshSizing, load_gltf_path_with_options};
 use crate::materials::{MaterialAssetDef, bake_pbr_texture_maps, builtin_material_defs};
 use crate::mesh_catalog::builtin_mesh_catalog;
 use crate::starter_ext::{
@@ -40,8 +40,15 @@ use std::f32::consts::TAU;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// One mesh in `assets/assets.toml`. A hand-written entry needs only `id` and `target_height`;
-/// an empty `category` or `description` keeps the value the mesh would have without the entry.
+/// One mesh in `assets/assets.toml`. A hand-written entry needs only `id` (and usually
+/// `target_height`); an empty `category` or `description`, or a missing or non-positive
+/// `target_height`, keeps the value the mesh would have without the entry.
+///
+/// Optional sizing / origin keys (all off by default, which is the historical import): `scale`
+/// (authored units times this are cells; wins over the other two), `real_scale = true` (authored
+/// metres become cells, one cell being `CELL_METERS` = 2 m), otherwise `target_height`; and
+/// `keep_origin = true` (the authored origin stays the pivot instead of the model being grounded
+/// and centred). See [`MeshManifestEntry::import_options`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MeshManifestEntry {
     pub id: String,
@@ -49,11 +56,48 @@ pub struct MeshManifestEntry {
     pub category: String,
     #[serde(default)]
     pub path: String,
+    #[serde(default)]
     pub target_height: f32,
     #[serde(default)]
     pub animated: bool,
     #[serde(default)]
     pub description: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub real_scale: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_origin: bool,
+}
+
+impl MeshManifestEntry {
+    /// The import options this entry asks for; `fallback_height` is used when `target_height`
+    /// is missing or not a positive number.
+    pub fn import_options(&self, fallback_height: f32) -> MeshImportOptions {
+        let sizing = match self.scale {
+            Some(k) => MeshSizing::Scale(k),
+            None if self.real_scale => MeshSizing::RealScale,
+            None => MeshSizing::TargetHeight(
+                if self.target_height.is_finite() && self.target_height > 0.0 {
+                    self.target_height
+                } else {
+                    fallback_height
+                },
+            ),
+        };
+        let origin = if self.keep_origin { MeshOrigin::Authored } else { MeshOrigin::Grounded };
+        MeshImportOptions { sizing, origin }
+    }
+
+    /// Set the sizing / origin keys from `options` (`target_height` is left alone).
+    pub fn set_import_options(&mut self, options: &MeshImportOptions) {
+        self.real_scale = options.sizing == MeshSizing::RealScale;
+        self.scale = match options.sizing {
+            MeshSizing::Scale(k) => Some(k),
+            _ => None,
+        };
+        self.keep_origin = options.origin == MeshOrigin::Authored;
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -227,16 +271,12 @@ impl AssetRegistry {
         let mut reg = Self::builtin_starter();
         reg.root_dir = Some(assets_dir.to_path_buf());
 
-        // Optional `assets/assets.toml` metadata so custom `.glb` models keep their exact target_height/category/description.
-        let manifest_mesh_meta: HashMap<String, (f32, String, String)> =
+        // Optional `assets/assets.toml` metadata so custom `.glb` models keep their exact
+        // sizing / origin options, category and description.
+        let manifest_mesh_meta: HashMap<String, MeshManifestEntry> =
             match crate::catalog_io::read_manifest(assets_dir) {
                 Ok(m) => m
-                    .map(|m| {
-                        m.meshes
-                            .into_iter()
-                            .map(|e| (e.id, (e.target_height, e.category, e.description)))
-                            .collect()
-                    })
+                    .map(|m| m.meshes.into_iter().map(|e| (e.id.clone(), e)).collect())
                     .unwrap_or_default(),
                 Err(e) => {
                     reg.warn(e);
@@ -270,15 +310,15 @@ impl AssetRegistry {
                     .mesh(&stem)
                     .map(|m| (m.target_height, m.category.clone(), m.description.clone()))
                     .unwrap_or_else(|| (0.85, "custom".into(), format!("Custom glTF mesh '{stem}'")));
-                let (target_h, cat, desc) = match manifest_mesh_meta.get(&stem) {
-                    Some((h, cat, desc)) => (
-                        *h,
-                        if cat.is_empty() { fallback.1 } else { cat.clone() },
-                        if desc.is_empty() { fallback.2 } else { desc.clone() },
+                let (options, cat, desc) = match manifest_mesh_meta.get(&stem) {
+                    Some(e) => (
+                        e.import_options(fallback.0),
+                        if e.category.is_empty() { fallback.1 } else { e.category.clone() },
+                        if e.description.is_empty() { fallback.2 } else { e.description.clone() },
                     ),
-                    None => fallback,
+                    None => (MeshImportOptions::target_height(fallback.0), fallback.1, fallback.2),
                 };
-                match load_gltf_path(&stem, &path, target_h) {
+                match load_gltf_path_with_options(&stem, &path, &options) {
                     Ok(mut loaded) => {
                         loaded.category = cat;
                         loaded.description = desc;
@@ -619,6 +659,9 @@ pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, Stri
             target_height: m.target_height,
             animated: m.is_animated(),
             description: m.description.clone(),
+            real_scale: false,
+            scale: None,
+            keep_origin: false,
         });
     }
 
