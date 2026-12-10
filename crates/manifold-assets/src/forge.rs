@@ -488,7 +488,8 @@ pub struct MeshRecipe {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub replace_builtin: bool,
     /// `1024`: part textures larger than 256 on a side stay at `1024x1024` in the large texture
-    /// array instead of being resampled to `256x256` (the default).
+    /// array instead of being resampled to `256x256` (the default, also `256`); any other value
+    /// is an error.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub texture_size: Option<u32>,
     #[serde(default)]
@@ -547,6 +548,12 @@ impl MeshRecipe {
         let slug = sanitize_slug(&self.id)?;
         if self.parts.is_empty() {
             return Err(format!("mesh recipe '{slug}' must define at least one [[parts]] entry"));
+        }
+        if let Some(s) = self.texture_size
+            && s != crate::bvh::MESH_TEX_SIZE
+            && s != crate::mesh_texture::LARGE_MESH_TEX_SIZE
+        {
+            return Err(format!("mesh recipe '{slug}': texture_size must be 256 or 1024, got {s}"));
         }
 
         // Build node table (`root` is always index 0).

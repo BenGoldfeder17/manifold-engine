@@ -48,7 +48,8 @@ use std::path::{Path, PathBuf};
 /// `target_height`, keeps the value the mesh would have without the entry.
 ///
 /// Optional sizing / origin keys (all off by default, which is the historical import): `scale`
-/// (authored units times this are cells; wins over the other two), `real_scale = true` (authored
+/// (authored units times this are cells; wins over the other two; ignored with a warning when it
+/// is not a positive number), `real_scale = true` (authored
 /// metres become cells, one cell being `CELL_METERS` = 2 m), otherwise `target_height`; and
 /// `keep_origin = true` (the authored origin stays the pivot instead of the model being grounded
 /// and centred). See [`MeshManifestEntry::import_options`].
@@ -81,12 +82,13 @@ pub struct MeshManifestEntry {
 
 impl MeshManifestEntry {
     /// The import options this entry asks for; `fallback_height` is used when `target_height`
-    /// is missing or not a positive number.
+    /// is missing or not a positive number. A `scale` that is not a positive number is ignored
+    /// (see [`MeshManifestEntry::import_warnings`]).
     pub fn import_options(&self, fallback_height: f32) -> MeshImportOptions {
         let sizing = match self.scale {
-            Some(k) => MeshSizing::Scale(k),
-            None if self.real_scale => MeshSizing::RealScale,
-            None => MeshSizing::TargetHeight(
+            Some(k) if k.is_finite() && k > 0.0 => MeshSizing::Scale(k),
+            _ if self.real_scale => MeshSizing::RealScale,
+            _ => MeshSizing::TargetHeight(
                 if self.target_height.is_finite() && self.target_height > 0.0 {
                     self.target_height
                 } else {
@@ -96,6 +98,26 @@ impl MeshManifestEntry {
         };
         let origin = if self.keep_origin { MeshOrigin::Authored } else { MeshOrigin::Grounded };
         MeshImportOptions { sizing, origin, texture_size: self.texture_size.unwrap_or(crate::bvh::MESH_TEX_SIZE) }
+    }
+
+    /// Problems with this entry's import keys (the manifest is read leniently, so they are
+    /// warnings): a `scale` that is not a positive number (ignored) and a `texture_size` other
+    /// than 256 or 1024 (below 1024 it means 256, from 1024 up 1024).
+    pub fn import_warnings(&self) -> Vec<String> {
+        let mut w = Vec::new();
+        if let Some(k) = self.scale
+            && !(k.is_finite() && k > 0.0)
+        {
+            w.push(format!("mesh '{}': scale = {k} is not a positive number and is ignored", self.id));
+        }
+        if let Some(s) = self.texture_size
+            && s != crate::bvh::MESH_TEX_SIZE
+            && s != LARGE_MESH_TEX_SIZE
+        {
+            let used = if s >= LARGE_MESH_TEX_SIZE { LARGE_MESH_TEX_SIZE } else { crate::bvh::MESH_TEX_SIZE };
+            w.push(format!("mesh '{}': texture_size = {s} is not 256 or 1024; using {used}", self.id));
+        }
+        w
     }
 
     /// Set the sizing / origin / texture-size keys from `options` (`target_height` is left alone).
@@ -361,6 +383,9 @@ impl AssetRegistry {
                 };
                 if recipe_ids.contains(&stem) {
                     continue;
+                }
+                for w in manifest_mesh_meta.get(&stem).map(|e| e.import_warnings()).unwrap_or_default() {
+                    reg.warn(format!("assets.toml: {w}"));
                 }
                 // Without a manifest entry: the built-in mesh this file replaces, else the
                 // custom-mesh defaults. An entry's empty category or description falls back too.

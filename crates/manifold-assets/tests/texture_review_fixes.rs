@@ -3,7 +3,7 @@
 
 use manifold_assets::{
     AssetRegistry, CoordSpace, LARGE_MESH_TEX_BYTES, MESH_TEX_BYTES, MESH_TEX_LARGE_BIT, MeshAsset, MeshImportOptions, MeshNode,
-    MeshRecipe, PartBuilder, build_mesh_recipe,
+    MeshRecipe, MeshSizing, NO_MESH_TEX, PartBuilder, build_mesh_recipe, export_glb,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -119,4 +119,61 @@ fn a_mesh_with_one_kind_of_own_layers_keeps_naming_shared_layers_of_the_other() 
     let e = reg.add_mesh(quads("bad_large", &[0, 4 | bit], vec![small.clone()], vec![]), false).unwrap_err();
     assert!(e.contains("large texture layer 4"), "{e}");
     assert_eq!((reg.mesh_textures.len(), reg.large_mesh_textures.len()), (3, 2), "a refused mesh added layers");
+}
+
+#[test]
+fn invalid_scale_and_texture_size_keys_are_reported() {
+    let d = scratch("bad-keys");
+    // A 1x1 cell quad, written as a .glb under four ids.
+    let glb = export_glb(&quads("q", &[NO_MESH_TEX], vec![], vec![]));
+    for id in ["zero_scale", "nan_scale", "odd_size", "fine"] {
+        fs::write(d.join(format!("meshes/{id}.glb")), &glb).unwrap();
+    }
+    fs::write(
+        d.join("assets.toml"),
+        r#"
+[[meshes]]
+id = "zero_scale"
+scale = 0.0
+real_scale = true
+
+[[meshes]]
+id = "nan_scale"
+scale = nan
+target_height = 0.5
+
+[[meshes]]
+id = "odd_size"
+texture_size = 512
+
+[[meshes]]
+id = "fine"
+scale = 0.25
+texture_size = 1024
+"#,
+    )
+    .unwrap();
+    let reg = AssetRegistry::load_from_dir(&d);
+    let warned = |id: &str, what: &str| reg.warnings.iter().any(|w| w.contains(id) && w.contains(what));
+    assert!(warned("zero_scale", "scale"), "{:?}", reg.warnings);
+    assert!(warned("nan_scale", "scale"), "{:?}", reg.warnings);
+    assert!(warned("odd_size", "texture_size"), "{:?}", reg.warnings);
+    assert!(!reg.warnings.iter().any(|w| w.contains("'fine'")), "{:?}", reg.warnings);
+    assert_eq!(reg.warnings.len(), 3, "{:?}", reg.warnings);
+    // An invalid scale is ignored: real_scale / target_height apply as if it were absent.
+    assert_eq!(reg.mesh("zero_scale").unwrap().import.sizing, MeshSizing::RealScale);
+    assert_eq!(reg.mesh("nan_scale").unwrap().import.sizing, MeshSizing::TargetHeight(0.5));
+    assert!((reg.mesh("nan_scale").unwrap().target_height - 0.5).abs() < 1e-6);
+    assert_eq!(reg.mesh("fine").unwrap().import.sizing, MeshSizing::Scale(0.25));
+
+    // Recipes are strict: a texture_size other than 256 or 1024 is an error.
+    for (size, ok) in [(256, true), (1024, true), (512, false), (4096, false)] {
+        let recipe: MeshRecipe = toml::from_str(&format!("id = \"sized\"\ntexture_size = {size}\n[[parts]]\nshape = \"box\"\nsize = [1.0, 1.0, 1.0]\n")).unwrap();
+        let r = recipe.compile();
+        assert_eq!(r.is_ok(), ok, "texture_size {size}: {:?}", r.err());
+        if let Err(e) = r {
+            assert!(e.contains("texture_size"), "{e}");
+        }
+    }
+    let _ = fs::remove_dir_all(&d);
 }
