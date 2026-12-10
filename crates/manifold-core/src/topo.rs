@@ -27,6 +27,24 @@ pub fn edge_point(e: u8, d: f32, f: f32) -> V2 {
     [a[0] + f * t[0] - d * n[0], a[1] + f * t[1] - d * n[1]]
 }
 
+/// Pose just in front of the visible wall surface of `edge` of `cell`, facing into the cell.
+///
+/// The visible surface of a wall is [`crate::consts::WALL_T`] (0.06 cells) inside the cell edge,
+/// not on it, so something placed closer than that to the edge is inside the wall and invisible.
+/// The pose is `WALL_T + standoff` cells from the edge (`standoff` = free space between the wall
+/// surface and the placed object's back; `0.01..0.05` avoids z-fighting). `along` is the position
+/// along the wall in `0..=1`, counted counter-clockwise seen from above like blueprint wall
+/// offsets: East runs south to north, North east to west, West north to south, South west to
+/// east. The yaw faces the cell (the inward normal). Height is left to `z_offset`.
+///
+/// No range checks here: see [`World::wall_mount_pose`] for the checked version.
+pub fn wall_mount_pose(cell: CellId, edge: u8, along: f32, standoff: f32) -> Pose {
+    let e = (edge & 3) as usize;
+    let p = edge_point(edge & 3, crate::consts::WALL_T + standoff, along);
+    let yaw = (-EDGE_N[e][1]).atan2(-EDGE_N[e][0]);
+    Pose::new(cell, p[0], p[1], yaw)
+}
+
 /// Rigid 2D chart transition + vertical elevation shift `dz` + orientation parity `mirror`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Xf {

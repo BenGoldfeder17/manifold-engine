@@ -4,6 +4,10 @@
 pub const CELL_METERS: f32 = 2.0;
 
 /// Half-thickness of a wall slab inside each sharing cell (0.06 cell = 12 cm per side, 24 cm total wall).
+///
+/// The visible wall surface is therefore `WALL_T` inside the cell edge, not on it: anything placed
+/// closer than 0.06 to an edge (an actor, a sign, a lamp) is inside the wall and invisible. Mount
+/// things on a wall with [`crate::topo::wall_mount_pose`] / [`crate::world::World::wall_mount_pose`].
 pub const WALL_T: f32 = 0.06;
 
 /// Half-width of a corner pillar inside each cell (0.09 cell = 18 cm per quadrant).

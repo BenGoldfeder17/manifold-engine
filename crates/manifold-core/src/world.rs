@@ -327,6 +327,11 @@ pub struct ActorPhysicsDef {
 }
 
 /// Declarative actor placement stored in level metadata / blueprints for gameplay instantiation.
+///
+/// `pose` is local to its cell, in cells. The visible wall surface sits `WALL_T` (0.06) cells inside
+/// the cell edge, so an actor closer than that to an edge is inside the wall and invisible; for
+/// paintings, signs, lamps and turrets use [`World::wall_mount_pose`] (or
+/// [`crate::topo::wall_mount_pose`]) to get a pose in front of the wall, facing into the cell.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ActorSpawnDef {
     pub id: String,
@@ -861,5 +866,38 @@ impl World {
 
     pub fn cell_mut(&mut self, id: CellId) -> &mut Cell {
         &mut self.cells[id as usize]
+    }
+
+    /// Checked [`crate::topo::wall_mount_pose`]: errors for an unknown cell, an edge above 3, an
+    /// `along` outside `0..=1`, a negative or non-finite `standoff` (or one that reaches past the
+    /// cell middle) and an [`EdgeKind::Open`] edge, which has no wall surface. Doorways and windows
+    /// are accepted; the pose may then lie in the opening, so keep `along` clear of
+    /// [`EdgeKind::opening`] unless the object is meant to hang above or below it.
+    pub fn wall_mount_pose(
+        &self,
+        cell: CellId,
+        edge: u8,
+        along: f32,
+        standoff: f32,
+    ) -> Result<Pose, String> {
+        if (cell as usize) >= self.len() {
+            return Err(format!("wall mount: unknown cell {cell}"));
+        }
+        if edge > 3 {
+            return Err(format!("wall mount: edge {edge} is not 0..=3"));
+        }
+        if !along.is_finite() || !(0.0..=1.0).contains(&along) {
+            return Err(format!("wall mount: along {along} is not in 0..=1"));
+        }
+        if !standoff.is_finite()
+            || standoff < 0.0
+            || crate::consts::WALL_T + standoff > 0.5
+        {
+            return Err(format!("wall mount: standoff {standoff} is not in 0..=0.44"));
+        }
+        if self.cell(cell).edges[edge as usize].kind == EdgeKind::Open {
+            return Err(format!("wall mount: edge {edge} of cell {cell} is open, there is no wall"));
+        }
+        Ok(crate::topo::wall_mount_pose(cell, edge, along, standoff))
     }
 }

@@ -232,6 +232,10 @@ pub struct ShowcaseBlueprint {
     pub pose: RoomPoseBlueprint,
 }
 
+/// An actor placed at room coordinates `(x, y)` in cells (the cell is `floor(x), floor(y)`; the
+/// fraction is clamped to `0.05..0.95`). The visible wall surface sits `WALL_T` = 0.06 cells inside
+/// each cell edge, so keep wall-mounted things (paintings, signs, lamps) at least about 0.08 from the
+/// edge, or compute the pose with `manifold_core::topo::wall_mount_pose`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BlueprintActorDef {
