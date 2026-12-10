@@ -74,6 +74,10 @@ impl Curve {
         Ok(c)
     }
 
+    pub(crate) fn points(&self) -> &[(f32, f32)] {
+        &self.pts[..self.n as usize]
+    }
+
     #[inline]
     pub(crate) fn eval(&self, x: f32) -> f32 {
         let n = self.n as usize;
@@ -1691,11 +1695,12 @@ impl AudioCenter {
         if d.current.is_some() && d.current != Some(desired) {
             return;
         }
+        let before = self.music_deck.current;
         match self.state_track(desired, EntryPoint::Start) {
             Some(t) => self.music_deck.play(t, crossfade_secs),
             None => return,
         }
-        if self.director.current != Some(desired) {
+        if self.director.current != Some(desired) || self.music_deck.current != before {
             self.director.current = Some(desired);
             self.director.log_transition(self.clock, desired);
         }
