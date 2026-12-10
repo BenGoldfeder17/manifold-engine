@@ -344,6 +344,18 @@ pub struct ActorSpawnDef {
     pub tag: Option<String>,
     #[serde(default)]
     pub physics: ActorPhysicsDef,
+    /// Pitch of the mesh in radians after `pose.yaw` (positive raises its forward axis, like
+    /// `Camera::pitch`). Visual only: the physics collider does not tilt.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub pitch: f32,
+    /// Roll of the mesh in radians about its forward axis after pitch (positive raises its right
+    /// side, like `Camera::roll`). Visual only.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub roll: f32,
+}
+
+fn is_zero(v: &f32) -> bool {
+    *v == 0.0
 }
 
 fn default_scale() -> f32 {

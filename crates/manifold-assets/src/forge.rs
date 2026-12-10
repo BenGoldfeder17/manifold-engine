@@ -3321,6 +3321,8 @@ pub fn create_level_asset(
                 audio_asset: None,
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "vault_showcase".into(),
@@ -3335,6 +3337,8 @@ pub fn create_level_asset(
                 audio_asset: None,
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
         ],
         npcs: vec![BlueprintNpcDef {
@@ -3564,6 +3568,8 @@ pub fn studio_preview_blueprint(mesh_id: Option<&str>, material_slug: Option<&st
             audio_asset: None,
             tag: None,
             physics: ActorPhysicsDef::default(),
+            pitch_deg: 0.0,
+            roll_deg: 0.0,
         });
     } else {
         // Material preview: display a sculptural pedestal to show glossy bounces & GI
@@ -3580,6 +3586,8 @@ pub fn studio_preview_blueprint(mesh_id: Option<&str>, material_slug: Option<&st
             audio_asset: None,
             tag: None,
             physics: ActorPhysicsDef::default(),
+            pitch_deg: 0.0,
+            roll_deg: 0.0,
         });
     }
 

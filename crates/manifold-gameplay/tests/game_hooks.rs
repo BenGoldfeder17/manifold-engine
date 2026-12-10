@@ -95,6 +95,8 @@ fn actor_def(id: &str, pose: Pose, mesh: Option<&str>, tag: Option<&str>) -> Act
         audio_asset: None,
         tag: tag.map(str::to_string),
         physics: ActorPhysicsDef::default(),
+        pitch: 0.0,
+        roll: 0.0,
     }
 }
 

@@ -635,6 +635,8 @@ pub fn starter_nexus_citadel_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "plaza_oak".into(),
@@ -649,6 +651,8 @@ pub fn starter_nexus_citadel_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "plaza_bench".into(),
@@ -663,6 +667,8 @@ pub fn starter_nexus_citadel_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "plaza_hoverbike".into(),
@@ -677,6 +683,8 @@ pub fn starter_nexus_citadel_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "bazaar_vending".into(),
@@ -691,6 +699,8 @@ pub fn starter_nexus_citadel_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: Some("interactable".into()),
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "bazaar_arcade".into(),
@@ -705,6 +715,8 @@ pub fn starter_nexus_citadel_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: Some("interactable".into()),
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "bazaar_billboard".into(),
@@ -719,6 +731,8 @@ pub fn starter_nexus_citadel_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "archive_data_core".into(),
@@ -733,6 +747,8 @@ pub fn starter_nexus_citadel_blueprint() -> LevelBlueprint {
                 audio_asset: Some("powerup_collect".into()),
                 tag: Some("pickup".into()),
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
         ],
         npcs: vec![
@@ -1266,6 +1282,8 @@ pub fn starter_arctic_observatory_blueprint() -> LevelBlueprint {
                 audio_asset: Some("ambient_tavern_hearth".into()),
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "glacier_radar".into(),
@@ -1280,6 +1298,8 @@ pub fn starter_arctic_observatory_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: Some("interactable".into()),
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "arctic_pine".into(),
@@ -1294,6 +1314,8 @@ pub fn starter_arctic_observatory_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "dome_crystal_tree".into(),
@@ -1308,6 +1330,8 @@ pub fn starter_arctic_observatory_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: Some("objective_beacon".into()),
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "dome_teleporter".into(),
@@ -1322,6 +1346,8 @@ pub fn starter_arctic_observatory_blueprint() -> LevelBlueprint {
                 audio_asset: Some("portal_transition".into()),
                 tag: Some("interactable".into()),
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
         ],
         npcs: vec![

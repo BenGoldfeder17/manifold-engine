@@ -110,6 +110,9 @@ pub struct NpcEntity {
     pub wander_timer: f32,
     /// Current wander heading (radians, in the NPC's chart).
     pub wander_heading: f32,
+    /// Pitch and roll of the mesh after `pose.yaw` (a body that fell over, a banking flyer).
+    /// Visual only: the hitbox stays an upright cylinder.
+    pub tilt: manifold_assets::MeshTilt,
 }
 
 impl NpcEntity {
@@ -171,6 +174,7 @@ impl NpcEntity {
             wander_timer: 0.0,
             wander_heading: def.pose.yaw,
             anim_clip: None,
+            tilt: manifold_assets::MeshTilt::NONE,
         }
     }
 

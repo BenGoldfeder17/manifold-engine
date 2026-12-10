@@ -254,6 +254,17 @@ pub struct BlueprintActorDef {
     pub tag: Option<String>,
     #[serde(default)]
     pub physics: ActorPhysicsDef,
+    /// Mesh pitch in degrees after `yaw_deg` (positive tips the front up). Visual only.
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub pitch_deg: f32,
+    /// Mesh roll in degrees about its forward axis after pitch (positive raises its right side).
+    /// Visual only.
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub roll_deg: f32,
+}
+
+fn is_zero_f32(v: &f32) -> bool {
+    *v == 0.0
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -839,6 +850,8 @@ impl LevelBlueprint {
                 audio_asset: a.audio_asset.clone(),
                 tag: a.tag.clone(),
                 physics: a.physics,
+                pitch: a.pitch_deg.to_radians(),
+                roll: a.roll_deg.to_radians(),
             });
         }
 
