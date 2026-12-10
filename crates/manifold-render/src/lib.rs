@@ -471,8 +471,11 @@ pub fn light_shader_source() -> String {
     s
 }
 
-pub fn resolve_shader_source() -> &'static str {
-    include_str!("resolve.wgsl")
+pub fn resolve_shader_source() -> String {
+    let mut s = manifold_core::wgsl::prelude();
+    s.push('\n');
+    s.push_str(include_str!("resolve.wgsl"));
+    s
 }
 
 pub fn post_shader_source() -> &'static str {
@@ -680,6 +683,7 @@ impl Renderer {
                 tex_float_entry(4, false),
                 tex_float_entry(5, false),
                 tex_float_entry(6, false),
+                storage_ro_entry(7),
             ],
         });
         let resolve_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1441,6 +1445,10 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 6,
                     resource: wgpu::BindingResource::TextureView(&targets.albedo_rough_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: self.cells_buf.as_entire_binding(),
                 },
             ],
         });
@@ -2431,12 +2439,64 @@ mod tests {
         assert_eq!(mesh_inst_lower_bound(&[], 3), 0);
     }
 
+    /// Names of all functions called anywhere in `module`.
+    fn called_functions(module: &naga::Module) -> std::collections::HashSet<String> {
+        fn walk(block: &naga::Block, module: &naga::Module, out: &mut std::collections::HashSet<String>) {
+            for stmt in block.iter() {
+                match stmt {
+                    naga::Statement::Call { function, .. } => {
+                        if let Some(n) = &module.functions[*function].name {
+                            out.insert(n.clone());
+                        }
+                    }
+                    naga::Statement::Block(b) => walk(b, module, out),
+                    naga::Statement::If { accept, reject, .. } => {
+                        walk(accept, module, out);
+                        walk(reject, module, out);
+                    }
+                    naga::Statement::Loop { body, continuing, .. } => {
+                        walk(body, module, out);
+                        walk(continuing, module, out);
+                    }
+                    naga::Statement::Switch { cases, .. } => {
+                        for c in cases {
+                            walk(&c.body, module, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut out = std::collections::HashSet::new();
+        for (_, f) in module.functions.iter() {
+            walk(&f.body, module, &mut out);
+        }
+        for ep in &module.entry_points {
+            walk(&ep.function.body, module, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn shaders_use_the_per_edge_visual_helpers() {
+        let light = naga::front::wgsl::parse_str(&light_shader_source()).unwrap();
+        let calls = called_functions(&light);
+        for f in ["edge_wall_mat", "edge_frame_tint", "edge_frame_weight"] {
+            assert!(calls.contains(f), "light.wgsl does not call {f}");
+        }
+        let resolve = naga::front::wgsl::parse_str(&resolve_shader_source()).unwrap();
+        let calls = called_functions(&resolve);
+        for f in ["edge_frame_tint", "edge_frame_weight"] {
+            assert!(calls.contains(f), "resolve.wgsl does not call {f}");
+        }
+    }
+
     #[test]
     fn all_render_shaders_validate_with_naga() {
         for (name, src) in [
             ("gbuffer", gbuffer_shader_source()),
             ("light", light_shader_source()),
-            ("resolve", resolve_shader_source().to_string()),
+            ("resolve", resolve_shader_source()),
             ("post", post_shader_source().to_string()),
         ] {
             let module = naga::front::wgsl::parse_str(&src)
