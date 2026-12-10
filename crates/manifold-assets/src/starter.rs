@@ -57,7 +57,8 @@ use std::path::{Path, PathBuf};
 /// `target_height`, keeps the value the mesh would have without the entry.
 ///
 /// Optional sizing / origin keys (all off by default, which is the historical import): `scale`
-/// (authored units times this are cells; wins over the other two), `real_scale = true` (authored
+/// (authored units times this are cells; wins over the other two; ignored with a warning when it
+/// is not a positive number), `real_scale = true` (authored
 /// metres become cells, one cell being `CELL_METERS` = 2 m), otherwise `target_height`; and
 /// `keep_origin = true` (the authored origin stays the pivot instead of the model being grounded
 /// and centred). See [`MeshManifestEntry::import_options`].
@@ -90,12 +91,13 @@ pub struct MeshManifestEntry {
 
 impl MeshManifestEntry {
     /// The import options this entry asks for; `fallback_height` is used when `target_height`
-    /// is missing or not a positive number.
+    /// is missing or not a positive number. A `scale` that is not a positive number is ignored
+    /// (see [`MeshManifestEntry::import_warnings`]).
     pub fn import_options(&self, fallback_height: f32) -> MeshImportOptions {
         let sizing = match self.scale {
-            Some(k) => MeshSizing::Scale(k),
-            None if self.real_scale => MeshSizing::RealScale,
-            None => MeshSizing::TargetHeight(
+            Some(k) if k.is_finite() && k > 0.0 => MeshSizing::Scale(k),
+            _ if self.real_scale => MeshSizing::RealScale,
+            _ => MeshSizing::TargetHeight(
                 if self.target_height.is_finite() && self.target_height > 0.0 {
                     self.target_height
                 } else {
@@ -105,6 +107,26 @@ impl MeshManifestEntry {
         };
         let origin = if self.keep_origin { MeshOrigin::Authored } else { MeshOrigin::Grounded };
         MeshImportOptions { sizing, origin, texture_size: self.texture_size.unwrap_or(crate::bvh::MESH_TEX_SIZE) }
+    }
+
+    /// Problems with this entry's import keys (the manifest is read leniently, so they are
+    /// warnings): a `scale` that is not a positive number (ignored) and a `texture_size` other
+    /// than 256 or 1024 (below 1024 it means 256, from 1024 up 1024).
+    pub fn import_warnings(&self) -> Vec<String> {
+        let mut w = Vec::new();
+        if let Some(k) = self.scale
+            && !(k.is_finite() && k > 0.0)
+        {
+            w.push(format!("mesh '{}': scale = {k} is not a positive number and is ignored", self.id));
+        }
+        if let Some(s) = self.texture_size
+            && s != crate::bvh::MESH_TEX_SIZE
+            && s != LARGE_MESH_TEX_SIZE
+        {
+            let used = if s >= LARGE_MESH_TEX_SIZE { LARGE_MESH_TEX_SIZE } else { crate::bvh::MESH_TEX_SIZE };
+            w.push(format!("mesh '{}': texture_size = {s} is not 256 or 1024; using {used}", self.id));
+        }
+        w
     }
 
     /// Set the sizing / origin / texture-size keys from `options` (`target_height` is left alone).
@@ -348,6 +370,38 @@ impl AssetRegistry {
                 }
             };
 
+        // Mesh recipes are compiled first: `asset build` writes both `meshes/<id>.glb` and
+        // `recipes/meshes/<id>.toml`, and the recipe wins, so the `.glb` of an id that a recipe
+        // provides is not loaded (its texture layers would stay in the arrays unused). A recipe
+        // that fails to compile or is skipped leaves its `.glb` in place.
+        let mut compiled_recipes: Vec<(PathBuf, Result<(MeshAsset, bool), String>)> = Vec::new();
+        if let Ok(entries) = fs::read_dir(assets_dir.join("recipes/meshes")) {
+            let mut rpaths: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("toml"))
+                .collect();
+            rpaths.sort();
+            for rpath in rpaths {
+                let compiled = fs::read_to_string(&rpath)
+                    .map_err(|e| e.to_string())
+                    .and_then(|raw| {
+                        toml::from_str::<crate::forge::MeshRecipe>(&raw).map_err(|e| e.to_string())
+                    })
+                    .and_then(|recipe| {
+                        let replace = recipe.replace_builtin;
+                        recipe.compile_in(assets_dir).map(|m| (m, replace))
+                    });
+                compiled_recipes.push((rpath, compiled));
+            }
+        }
+        let recipe_ids: std::collections::HashSet<String> = compiled_recipes
+            .iter()
+            .filter_map(|(_, c)| c.as_ref().ok())
+            .filter(|(m, replace)| *replace || !crate::forge::is_builtin_id(crate::forge::BuiltinKind::Mesh, &m.id))
+            .map(|(m, _)| m.id.clone())
+            .collect();
+
         let meshes_dir = assets_dir.join("meshes");
         if let Ok(entries) = fs::read_dir(&meshes_dir) {
             let mut paths: Vec<PathBuf> = entries
@@ -368,6 +422,12 @@ impl AssetRegistry {
                 else {
                     continue;
                 };
+                if recipe_ids.contains(&stem) {
+                    continue;
+                }
+                for w in manifest_mesh_meta.get(&stem).map(|e| e.import_warnings()).unwrap_or_default() {
+                    reg.warn(format!("assets.toml: {w}"));
+                }
                 // Without a manifest entry: the built-in mesh this file replaces, else the
                 // custom-mesh defaults. An entry's empty category or description falls back too.
                 let fallback = reg
@@ -397,24 +457,9 @@ impl AssetRegistry {
 
         // Auto-compile any declarative mesh recipes in `assets/recipes/meshes/*.toml` so editing a
         // recipe TOML updates live animated geometry immediately with zero manual build step!
-        let recipe_meshes_dir = assets_dir.join("recipes/meshes");
-        if let Ok(entries) = fs::read_dir(&recipe_meshes_dir) {
-            let mut rpaths: Vec<PathBuf> = entries
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("toml"))
-                .collect();
-            rpaths.sort();
-            for rpath in rpaths {
-                let compiled = fs::read_to_string(&rpath)
-                    .map_err(|e| e.to_string())
-                    .and_then(|raw| {
-                        toml::from_str::<crate::forge::MeshRecipe>(&raw).map_err(|e| e.to_string())
-                    })
-                    .and_then(|recipe| {
-                        let replace = recipe.replace_builtin;
-                        recipe.compile_in(assets_dir).map(|m| (m, replace))
-                    });
+        // (Compiled above, before the `.glb` files.)
+        {
+            for (rpath, compiled) in compiled_recipes {
                 match compiled {
                     Ok((mesh, replace_builtin)) => {
                         if !replace_builtin
@@ -530,9 +575,12 @@ impl AssetRegistry {
     /// `tex_base` set to where they start, and likewise its [`MeshAsset::large_textures`] to
     /// [`AssetRegistry::large_mesh_textures`] (`large_tex_base`). Large layers beyond
     /// [`AssetRegistry::large_texture_capacity`] are reduced to `256x256` layers (area filter)
-    /// with a warning in [`AssetRegistry::warnings`]. A mesh with no texture layers of its own
-    /// keeps its bases and its triangle layers must then name existing GPU layers (e.g. from
-    /// [`AssetRegistry::add_texture_layer`] / [`AssetRegistry::add_large_texture_layer`]).
+    /// with a warning in [`AssetRegistry::warnings`]. For each array in which a mesh has no
+    /// layers of its own it keeps that base, and its triangles of that kind must name existing
+    /// GPU layers (e.g. from [`AssetRegistry::add_texture_layer`] /
+    /// [`AssetRegistry::add_large_texture_layer`]). (A mesh whose large layers are reduced to
+    /// `256x256` layers owns `256x256` layers from then on, so it should not also name shared
+    /// ones.)
     /// Returns the mesh index.
     ///
     /// Errors: the id exists and `replace` is false; the texture layers would exceed
@@ -551,35 +599,8 @@ impl AssetRegistry {
             return Err(format!("mesh '{}' has a large texture layer of {} bytes (expected 1024x1024 RGBA8)", mesh.id, bad.len()));
         }
         if mesh.textures.is_empty() && mesh.large_textures.is_empty() {
-            let used = |large: bool| {
-                mesh.parts
-                    .iter()
-                    .flat_map(|p| p.tris.iter())
-                    .filter(|t| t.tex_layer != crate::bvh::NO_MESH_TEX && is_large_layer(t.tex_layer) == large)
-                    .map(|t| match large {
-                        true => (t.tex_layer & !MESH_TEX_LARGE_BIT) as u64 + mesh.large_tex_base as u64,
-                        false => t.tex_layer as u64 + mesh.tex_base as u64,
-                    })
-                    .max()
-            };
-            if let Some(l) = used(false)
-                && l >= self.mesh_textures.len() as u64
-            {
-                return Err(format!(
-                    "mesh '{}' uses texture layer {l} but only {} layers exist",
-                    mesh.id,
-                    self.mesh_textures.len()
-                ));
-            }
-            if let Some(l) = used(true)
-                && l >= self.large_mesh_textures.len() as u64
-            {
-                return Err(format!(
-                    "mesh '{}' uses large texture layer {l} but only {} large layers exist",
-                    mesh.id,
-                    self.large_mesh_textures.len()
-                ));
-            }
+            self.check_shared_layers(&mesh, false)?;
+            self.check_shared_layers(&mesh, true)?;
         } else {
             let free_large = self.large_texture_capacity.saturating_sub(self.large_mesh_textures.len());
             if mesh.large_textures.len() > free_large {
@@ -596,8 +617,18 @@ impl AssetRegistry {
             if let Some(bad) = mesh.textures.iter().find(|t| t.len() != crate::gltf_mesh::MESH_TEX_BYTES) {
                 return Err(format!("mesh '{}' has a texture layer of {} bytes (expected 256x256 RGBA8)", mesh.id, bad.len()));
             }
-            mesh.tex_base = self.mesh_textures.len() as u32;
-            mesh.large_tex_base = self.large_mesh_textures.len() as u32;
+            // Only the array(s) the mesh brings layers for are rebased; its triangles of the other
+            // kind name shared layers (checked like those of a mesh without layers of its own).
+            if mesh.textures.is_empty() {
+                self.check_shared_layers(&mesh, false)?;
+            } else {
+                mesh.tex_base = self.mesh_textures.len() as u32;
+            }
+            if mesh.large_textures.is_empty() {
+                self.check_shared_layers(&mesh, true)?;
+            } else {
+                mesh.large_tex_base = self.large_mesh_textures.len() as u32;
+            }
             // The cached rest pose holds absolute layers: rebuild it for the new bases.
             mesh.rest_bvh = mesh.compute_rest_bvh();
             if !mesh.textures.is_empty() {
@@ -622,6 +653,29 @@ impl AssetRegistry {
             }
         };
         Ok(idx as u16)
+    }
+
+    /// Error when a triangle of `mesh` names a `256x256` (`large` false) or large layer
+    /// (relative to the mesh's `tex_base` / `large_tex_base`) that the registry does not hold.
+    fn check_shared_layers(&self, mesh: &MeshAsset, large: bool) -> Result<(), String> {
+        let used = mesh
+            .parts
+            .iter()
+            .flat_map(|p| p.tris.iter())
+            .filter(|t| t.tex_layer != crate::bvh::NO_MESH_TEX && is_large_layer(t.tex_layer) == large)
+            .map(|t| match large {
+                true => (t.tex_layer & !MESH_TEX_LARGE_BIT) as u64 + mesh.large_tex_base as u64,
+                false => t.tex_layer as u64 + mesh.tex_base as u64,
+            })
+            .max();
+        let (have, kind) = if large { (self.large_mesh_textures.len(), "large ") } else { (self.mesh_textures.len(), "") };
+        match used {
+            Some(l) if l >= have as u64 => Err(format!(
+                "mesh '{}' uses {kind}texture layer {l} but only {have} {kind}layers exist",
+                mesh.id
+            )),
+            _ => Ok(()),
+        }
     }
 
     /// Append one `256x256` RGBA8 layer to the GPU mesh texture array and return its layer index.

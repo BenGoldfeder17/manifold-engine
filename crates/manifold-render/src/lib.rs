@@ -1158,7 +1158,9 @@ impl Renderer {
     /// Upload only the layers added since the last upload: `layers` must start with the layers
     /// uploaded before, unchanged (the asset registry only ever appends). New layers go into the
     /// existing array while it has room; otherwise the array grows (by a quarter, within the
-    /// device limit) and is rewritten. Use [`Renderer::upload_mesh_textures`] for an unrelated set.
+    /// device limit): the layers already uploaded are copied on the GPU with their mips and only
+    /// the new layers are built on the CPU, so they are not read again from `layers`. Use
+    /// [`Renderer::upload_mesh_textures`] for an unrelated set.
     pub fn append_mesh_textures(
         &mut self,
         device: &wgpu::Device,
@@ -1182,6 +1184,19 @@ impl Renderer {
         }
         let max = device.limits().max_texture_array_layers as usize;
         let capacity = (keep + keep / 4).min(max).max(keep);
+        if let Some(old) = &self.mesh_tex
+            && self.mesh_tex_uploaded > 0
+        {
+            // Grow: the uploaded layers and their mips are copied on the GPU; only the new
+            // layers are built on the CPU.
+            let (tex, view) = grown_mesh_layer_array(device, queue, old, self.mesh_tex_uploaded as u32, "manifold-mesh-tex-array", MESH_TEX_SIZE, capacity as u32);
+            write_mipped_layers(queue, &tex, &layers[self.mesh_tex_uploaded..keep], self.mesh_tex_uploaded as u32, MESH_TEX_SIZE);
+            self.mesh_tex_view = view;
+            self.mesh_tex = Some(tex);
+            self.mesh_tex_capacity = capacity;
+            self.mesh_tex_uploaded = keep;
+            return;
+        }
         self.realloc_mesh_textures(device, queue, &layers[..keep], capacity);
     }
 
@@ -1240,7 +1255,8 @@ impl Renderer {
     }
 
     /// Upload only the large layers added since the last upload (`layers` must start with the
-    /// layers uploaded before, unchanged), growing the array by a quarter when it is full. Same
+    /// layers uploaded before, unchanged), growing the array by a quarter when it is full (old
+    /// layers copied on the GPU, as in [`Renderer::append_mesh_textures`]). Same
     /// warnings as [`Renderer::upload_large_mesh_textures`], given when new layers arrive.
     pub fn append_large_mesh_textures(
         &mut self,
@@ -1264,7 +1280,21 @@ impl Renderer {
         } else {
             let cap = manifold_assets::LARGE_MESH_TEXTURE_LAYERS.min(device.limits().max_texture_array_layers as usize);
             let capacity = (keep + keep / 4).min(cap).max(keep);
-            self.realloc_large_textures(device, queue, &layers[..keep], capacity);
+            if let Some(old) = &self.large_tex
+                && self.large_tex_uploaded > 0
+            {
+                // Grow as `append_mesh_textures` does: old layers copied on the GPU.
+                let size = self.large_tex_size;
+                let (tex, view) = grown_mesh_layer_array(device, queue, old, self.large_tex_uploaded as u32, "manifold-mesh-tex-large-array", size, capacity as u32);
+                let stored = stored_large_layers(&layers[self.large_tex_uploaded..keep], size);
+                write_mipped_layers(queue, &tex, &stored, self.large_tex_uploaded as u32, size);
+                self.large_tex_view = view;
+                self.large_tex = Some(tex);
+                self.large_tex_capacity = capacity;
+                self.large_tex_uploaded = keep;
+            } else {
+                self.realloc_large_textures(device, queue, &layers[..keep], capacity);
+            }
         }
         self.large_texture_warning(device, layers.len(), keep)
     }
@@ -2793,7 +2823,8 @@ fn create_sized_layer_array(
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        // COPY_SRC: a growing mesh texture array copies its layers into the larger one.
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let view = tex.create_view(&wgpu::TextureViewDescriptor {
@@ -2843,7 +2874,8 @@ fn write_layers(queue: &wgpu::Queue, tex: &wgpu::Texture, layers: &[Vec<u8>], fi
 
 /// Write mesh texture `layers` (each `size`² RGBA8) with their full mip chain into `tex`
 /// (created with every mip level of `size`) starting at array layer `first`. The mips are built
-/// on the CPU (`manifold_assets::mip_chain`: linear-light, alpha-weighted box filter). A layer
+/// on the CPU (`manifold_assets::mip_chain`: linear-light, alpha-weighted box filter) after fully
+/// transparent texels took their neighbours' colour (`bleed_transparent_texels`). A layer
 /// whose byte size is not `size`² RGBA8 is written white instead of failing validation.
 fn write_mipped_layers(queue: &wgpu::Queue, tex: &wgpu::Texture, layers: &[Vec<u8>], first: u32, size: u32) {
     let layer_bytes = (size * size * 4) as usize;
@@ -2876,6 +2908,11 @@ fn write_mipped_layers(queue: &wgpu::Queue, tex: &wgpu::Texture, layers: &[Vec<u
                 wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
             );
         };
+        // Fully transparent texels take their visible neighbours' colour on the GPU copy only
+        // (filtering would blend their hidden colour into cutout edges); the mips are built from
+        // that copy. The registry's layer, which the CPU twin and the exporter read, is unchanged.
+        let bled = manifold_assets::mesh_texture::bleed_transparent_texels(data, size);
+        let data = bled.as_deref().unwrap_or(data);
         write(0, size, data);
         for (k, level) in manifold_assets::mip_chain(data, size).iter().enumerate() {
             write(k as u32 + 1, (size >> (k + 1)).max(1), level);
@@ -2900,7 +2937,9 @@ pub fn large_mesh_texture_size_for(limits: &wgpu::Limits) -> u32 {
     }
 }
 
-/// `layers` (`1024x1024`) as stored at side `size` (reduced with an area filter below 1024).
+/// `layers` (`1024x1024`) as stored at side `size`: below 1024 colour is reduced with an area
+/// filter and alpha point-sampled (`manifold_assets::mesh_texture::reduce_large_layer`), so
+/// cutouts agree with the CPU twin `tri_alpha_layers_stored`.
 fn stored_large_layers(layers: &[Vec<u8>], size: u32) -> std::borrow::Cow<'_, [Vec<u8>]> {
     let large = manifold_assets::LARGE_MESH_TEX_SIZE;
     if size >= large {
@@ -2911,7 +2950,7 @@ fn stored_large_layers(layers: &[Vec<u8>], size: u32) -> std::borrow::Cow<'_, [V
             .iter()
             .map(|l| {
                 if l.len() == manifold_assets::LARGE_MESH_TEX_BYTES {
-                    manifold_assets::resample_rgba_box(large, large, l, size)
+                    manifold_assets::mesh_texture::reduce_large_layer(l, size)
                 } else {
                     l.clone() // wrong size: written white by `write_mipped_layers`, with a warning
                 }
@@ -2930,6 +2969,28 @@ fn empty_large_tex_array(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::Te
 /// An empty mipmapped `size`² mesh texture array for `capacity` layers.
 fn create_mesh_layer_array(device: &wgpu::Device, label: &str, size: u32, capacity: u32) -> (wgpu::Texture, wgpu::TextureView) {
     create_sized_layer_array(device, label, size, capacity, manifold_assets::mip_level_count(size))
+}
+
+/// A new mipmapped `size`² mesh texture array for `capacity` layers holding the first `count`
+/// layers of `old` (same size, every mip level), copied on the GPU.
+fn grown_mesh_layer_array(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    old: &wgpu::Texture,
+    count: u32,
+    label: &str,
+    size: u32,
+    capacity: u32,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let (tex, view) = create_mesh_layer_array(device, label, size, capacity.max(count));
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("manifold-mesh-tex-grow") });
+    for level in 0..manifold_assets::mip_level_count(size).min(old.mip_level_count()) {
+        let side = (size >> level).max(1);
+        let at = |texture| wgpu::TexelCopyTextureInfo { texture, mip_level: level, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All };
+        enc.copy_texture_to_texture(at(old), at(&tex), wgpu::Extent3d { width: side, height: side, depth_or_array_layers: count });
+    }
+    queue.submit([enc.finish()]);
+    (tex, view)
 }
 
 #[cfg(test)]

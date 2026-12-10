@@ -78,8 +78,8 @@ COMMANDS:
                              [--theme scifi|zen|dungeon|physics|marble|arctic|backrooms] [--force]
 
   asset import <file>        Import ANY .glb/.gltf, .png/.jpg/.webp (auto-generates Normal + ORM!), or .wav/.ogg
-                             [--as <slug>] [--override <mat_slot>] [--height 1.0] [--music]
-                             [--real-scale (metres -> cells) | --scale <cells per unit>] [--keep-origin] [--texture-size 256|1024]
+                             [--as <slug>] [--override <mat_slot>] [--music]
+                             [--height 1.0 | --real-scale (metres -> cells) | --scale <cells per unit>] [--keep-origin] [--texture-size 256|1024]
                              [--roughness 0.45] [--metallic 0.0] [--normal-strength 2.0] [--force]
   asset build [recipe.toml]  Compile custom .toml recipes in assets/recipes/ into .glb, .png, or .wav binaries
   asset preview <slug>       Render an instant headless Ultra RT studio preview PNG of any mesh or PBR material
@@ -443,6 +443,9 @@ fn cmd_asset_import(args: &[String]) -> Result<(), String> {
 
     match ext.as_str() {
         "glb" | "gltf" => {
+            if o.str("--height").is_some() && (o.str("--scale").is_some() || o.flag("--real-scale")) {
+                return Err("--height sizes the model to a height; it cannot be combined with --scale or --real-scale".into());
+            }
             let mut options = match (o.f32("--scale")?, o.flag("--real-scale")) {
                 (Some(_), true) => return Err("give either --scale or --real-scale, not both".into()),
                 (Some(k), false) if !(k.is_finite() && k > 0.0) => {
@@ -802,4 +805,33 @@ fn cmd_asset_list(args: &[String]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mesh_import_refuses_height_together_with_a_scale_flag() {
+        let dir = std::env::temp_dir().join(format!("manifold-cli-height-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // The flags are checked before the file is read, so any file will do.
+        let glb = dir.join("model.glb");
+        fs::write(&glb, b"not a model").unwrap();
+        let run = |extra: &[&str]| {
+            let mut args = vec![glb.to_string_lossy().into_owned()];
+            args.extend(extra.iter().map(|s| s.to_string()));
+            args.extend(["--dir".to_string(), dir.join("assets").to_string_lossy().into_owned()]);
+            cmd_asset_import(&args)
+        };
+        for flags in [&["--height", "0.5", "--real-scale"][..], &["--height", "0.5", "--scale", "2"][..]] {
+            let e = run(flags).unwrap_err();
+            assert!(e.contains("--height"), "{flags:?}: {e}");
+        }
+        // Without the conflict the import gets as far as reading the (invalid) file.
+        let e = run(&["--height", "0.5"]).unwrap_err();
+        assert!(!e.contains("--height"), "{e}");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

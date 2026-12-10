@@ -893,6 +893,24 @@ pub fn tri_alpha(tri: &GpuMeshTri, textures: &[Vec<u8>], u: f32, v: f32) -> f32 
 /// Like [`tri_alpha`] with both texture arrays: `textures` (`256x256` layers) and `large`
 /// (`1024x1024` layers, for a `tex_layer` with [`crate::mesh_texture::MESH_TEX_LARGE_BIT`]).
 pub fn tri_alpha_layers(tri: &GpuMeshTri, textures: &[Vec<u8>], large: &[Vec<u8>], u: f32, v: f32) -> f32 {
+    tri_alpha_layers_stored(tri, textures, large, crate::mesh_texture::LARGE_MESH_TEX_SIZE, u, v)
+}
+
+/// Like [`tri_alpha_layers`] for a renderer that stores large layers at side `large_size`
+/// (`manifold_render::Renderer::large_mesh_texture_size`: 256 on a baseline-limits device). A
+/// reduced layer's alpha is that of the level-0 texel under each stored texel's centre (see
+/// [`crate::mesh_texture::reduce_large_layer`]), so this agrees with that device's cutouts.
+pub fn tri_alpha_layers_stored(tri: &GpuMeshTri, textures: &[Vec<u8>], large: &[Vec<u8>], large_size: u32, u: f32, v: f32) -> f32 {
+    if crate::mesh_texture::is_large_layer(tri.tex_layer) && large_size < crate::mesh_texture::LARGE_MESH_TEX_SIZE {
+        let Some(layer) = large.get((tri.tex_layer & !crate::mesh_texture::MESH_TEX_LARGE_BIT) as usize) else {
+            return unpack_rgba8(tri.rgba)[3];
+        };
+        let uv = tri.uv_at(u, v);
+        let s = large_size.max(1) as f32;
+        let texel = |c: f32| crate::mesh_texture::stored_texel_source(((c - c.floor()) * s).floor().clamp(0.0, s - 1.0) as u32, large_size);
+        let i = (texel(uv[1]) * crate::mesh_texture::LARGE_MESH_TEX_SIZE + texel(uv[0])) as usize * 4 + 3;
+        return unpack_rgba8(tri.rgba)[3] * layer.get(i).map_or(1.0, |&a| a as f32 / 255.0);
+    }
     let base = unpack_rgba8(tri.rgba)[3];
     let (layer, size) = if crate::mesh_texture::is_large_layer(tri.tex_layer) {
         let i = tri.tex_layer & !crate::mesh_texture::MESH_TEX_LARGE_BIT;

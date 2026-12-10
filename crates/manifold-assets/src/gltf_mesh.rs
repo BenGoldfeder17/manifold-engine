@@ -305,7 +305,8 @@ pub struct MeshAsset {
     /// Uniform scale from authored units to cells (see [`MeshAsset::norm_offset`] for the chain).
     pub norm_scale: f32,
     /// Height in cells: the requested height for [`MeshSizing::TargetHeight`], otherwise the
-    /// height the model came out at (its extent along Z over the animation, in cells).
+    /// height the model came out at (its extent along Z over the animation, in cells; for a
+    /// flat model its largest extent, as target-height sizing does).
     pub target_height: f32,
     /// The sizing and origin options the mesh was normalised with (exported files re-import
     /// identically with them).
@@ -488,8 +489,11 @@ impl MeshAsset {
                 MeshOrigin::Grounded => [-(lo[0] + hi[0]) * 0.5, -(lo[1] + hi[1]) * 0.5, -lo[2]],
                 MeshOrigin::Authored => [0.0; 3],
             };
-            if !matches!(options.sizing, MeshSizing::TargetHeight(_)) && ext[2].is_finite() {
-                tmp.target_height = ext[2] * tmp.norm_scale;
+            if !matches!(options.sizing, MeshSizing::TargetHeight(_)) {
+                // The height it came out at; a flat mesh uses its largest extent, as
+                // target-height sizing does (gameplay multiplies by this).
+                let h = if ext[2] < ext_max * 1.0e-3 { ext_max } else { ext[2] } * tmp.norm_scale;
+                tmp.target_height = if h.is_finite() && h > 0.0 { h } else { FALLBACK_TARGET_HEIGHT };
             }
         }
         tmp.rest_bvh = tmp.compute_rest_bvh();
