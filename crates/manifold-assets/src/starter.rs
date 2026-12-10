@@ -10,7 +10,10 @@
 //! registered by the Asset Forge in an existing directory are kept.
 
 use crate::atlas::{AtlasImage, decal_atlas, decor_atlas, sprite_atlas};
-use crate::bvh::{MeshGpuFrame, append_bvh_to_frame, place_bvh_instance_in_world};
+use crate::bvh::{
+    MeshGpuFrame, MeshTilt, append_bvh_to_frame, place_bvh_instance_in_world_tilted,
+    place_view_model_instance,
+};
 use crate::gltf_mesh::{MeshAsset, load_gltf_path};
 use crate::materials::{MaterialAssetDef, bake_pbr_texture_maps, builtin_material_defs};
 use crate::mesh_catalog::builtin_mesh_catalog;
@@ -181,14 +184,38 @@ pub struct AssetRegistry {
     mesh_textures_revision: u64,
 }
 
+/// One mesh to draw this frame. Build it with `..Default::default()` so new fields keep working.
 #[derive(Clone, Debug)]
 pub struct MeshPlacement<'a> {
     pub mesh_id: &'a str,
     pub pose: Pose,
+    /// Height of the mesh origin above the floor at `(pose.x, pose.y)`; for a view model
+    /// (`view_model: true`) the absolute height in `pose.cell`'s chart instead.
     pub z_offset: f32,
     pub scale: f32,
     pub anim_time: f32,
     pub highlighted: bool,
+    /// Pitch and roll after `pose.yaw` (visual only; see [`MeshTilt`]).
+    pub tilt: MeshTilt,
+    /// First-person view model: one instance flagged [`crate::INST_FLAG_VIEWMODEL`] at
+    /// `(pose.x, pose.y, z_offset)` in `pose.cell` (the camera's cell), which may lie outside
+    /// the cell; see [`crate::place_view_model_instance`]. `false` by default.
+    pub view_model: bool,
+}
+
+impl Default for MeshPlacement<'_> {
+    fn default() -> Self {
+        Self {
+            mesh_id: "",
+            pose: Pose::new(0, 0.5, 0.5, 0.0),
+            z_offset: 0.0,
+            scale: 1.0,
+            anim_time: 0.0,
+            highlighted: false,
+            tilt: MeshTilt::NONE,
+            view_model: false,
+        }
+    }
 }
 
 impl AssetRegistry {
@@ -531,7 +558,25 @@ impl AssetRegistry {
             // so the G-buffer can store triangle indices relative to it.
             let first_tri = frame.tris.len() as u32;
             let (root, count) = append_bvh_to_frame(&mut frame, &bvh);
-            place_bvh_instance_in_world(
+            if p.view_model {
+                place_view_model_instance(
+                    &mut frame,
+                    p.pose.cell,
+                    [p.pose.x, p.pose.y, p.z_offset],
+                    p.pose.yaw,
+                    p.tilt,
+                    p.pose.mirror,
+                    p.scale,
+                    root,
+                    count,
+                    first_tri,
+                    bvh.aabb_min,
+                    bvh.aabb_max,
+                    idx as u16,
+                );
+                continue;
+            }
+            place_bvh_instance_in_world_tilted(
                 &mut frame,
                 world,
                 root,
@@ -543,6 +588,7 @@ impl AssetRegistry {
                 p.pose,
                 p.z_offset,
                 p.scale,
+                p.tilt,
                 p.highlighted,
             );
         }
@@ -1522,6 +1568,8 @@ pub fn starter_euclidean_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: Some("scale_reference".into()),
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "lobby_plant".into(),
@@ -1536,6 +1584,8 @@ pub fn starter_euclidean_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "courtyard_drone".into(),
@@ -1550,6 +1600,8 @@ pub fn starter_euclidean_blueprint() -> LevelBlueprint {
                 audio_asset: Some("terminal_chime".into()),
                 tag: Some("interactable".into()),
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "courtyard_pine".into(),
@@ -1564,6 +1616,8 @@ pub fn starter_euclidean_blueprint() -> LevelBlueprint {
                 audio_asset: Some("ambient_wind_courtyard".into()),
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "courtyard_lamp".into(),
@@ -1578,6 +1632,8 @@ pub fn starter_euclidean_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "lab_obelisk".into(),
@@ -1592,6 +1648,8 @@ pub fn starter_euclidean_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: Some("objective_beacon".into()),
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "lab_holo".into(),
@@ -1606,6 +1664,8 @@ pub fn starter_euclidean_blueprint() -> LevelBlueprint {
                 audio_asset: Some("terminal_chime".into()),
                 tag: Some("interactable".into()),
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
         ],
         npcs: vec![
@@ -1927,6 +1987,8 @@ pub fn starter_non_euclidean_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "dropped_camcorder".into(),
@@ -1941,6 +2003,8 @@ pub fn starter_non_euclidean_blueprint() -> LevelBlueprint {
                 audio_asset: Some("vhs_tape_glitch".into()),
                 tag: Some("interactable".into()),
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "sanctum_crt".into(),
@@ -1955,6 +2019,8 @@ pub fn starter_non_euclidean_blueprint() -> LevelBlueprint {
                 audio_asset: Some("vhs_tape_glitch".into()),
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "sanctum_sentinel".into(),
@@ -1976,6 +2042,8 @@ pub fn starter_non_euclidean_blueprint() -> LevelBlueprint {
                     explosive_radius: 0.0,
                     explosive_force: 0.0,
                 },
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
         ],
         npcs: vec![
@@ -2238,6 +2306,8 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                     explosive_radius: 0.0,
                     explosive_force: 0.0,
                 },
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "clearance_card".into(),
@@ -2252,6 +2322,8 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                 audio_asset: Some("keycard_pickup".into()),
                 tag: Some("pickup".into()),
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "fusion_reactor".into(),
@@ -2266,6 +2338,8 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                 audio_asset: Some("ambient_reactor_drone".into()),
                 tag: Some("reactor_core".into()),
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "sentry_south".into(),
@@ -2287,6 +2361,8 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                     explosive_radius: 2.0,
                     explosive_force: 10.0,
                 },
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "sentry_north".into(),
@@ -2308,6 +2384,8 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                     explosive_radius: 2.0,
                     explosive_force: 10.0,
                 },
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "spare_battery".into(),
@@ -2322,6 +2400,8 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                 audio_asset: Some("powerup_collect".into()),
                 tag: Some("pickup".into()),
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "cryo_alpha".into(),
@@ -2336,6 +2416,8 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "cryo_beta".into(),
@@ -2350,6 +2432,8 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "medbay_holo".into(),
@@ -2364,6 +2448,8 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                 audio_asset: Some("terminal_chime".into()),
                 tag: Some("interactable".into()),
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "medbay_kit".into(),
@@ -2378,6 +2464,8 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                 audio_asset: Some("powerup_collect".into()),
                 tag: Some("pickup".into()),
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
         ],
         npcs: vec![
@@ -2711,6 +2799,8 @@ pub fn starter_medieval_sanctum_blueprint() -> LevelBlueprint {
                 audio_asset: Some("ambient_dungeon_rumble".into()),
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "nave_torch".into(),
@@ -2725,6 +2815,8 @@ pub fn starter_medieval_sanctum_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "vault_altar".into(),
@@ -2739,6 +2831,8 @@ pub fn starter_medieval_sanctum_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: Some("altar".into()),
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "excalibur_stone".into(),
@@ -2753,6 +2847,8 @@ pub fn starter_medieval_sanctum_blueprint() -> LevelBlueprint {
                 audio_asset: Some("powerup_collect".into()),
                 tag: Some("relic".into()),
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "chest_south".into(),
@@ -2767,6 +2863,8 @@ pub fn starter_medieval_sanctum_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: Some("loot".into()),
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "chest_north".into(),
@@ -2781,6 +2879,8 @@ pub fn starter_medieval_sanctum_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: Some("loot".into()),
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "reliquary_obelisk".into(),
@@ -2795,6 +2895,8 @@ pub fn starter_medieval_sanctum_blueprint() -> LevelBlueprint {
                 audio_asset: Some("mirror_chirality_flip".into()),
                 tag: Some("objective_beacon".into()),
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
         ],
         npcs: vec![
@@ -3096,6 +3198,8 @@ pub fn starter_marble_museum_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "rotunda_pedestal_north".into(),
@@ -3110,6 +3214,8 @@ pub fn starter_marble_museum_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "rotunda_statue".into(),
@@ -3124,6 +3230,8 @@ pub fn starter_marble_museum_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: Some("sculpture".into()),
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "garden_fountain".into(),
@@ -3138,6 +3246,8 @@ pub fn starter_marble_museum_blueprint() -> LevelBlueprint {
                 audio_asset: Some("footstep_water_splash".into()),
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "garden_pine_sw".into(),
@@ -3152,6 +3262,8 @@ pub fn starter_marble_museum_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "garden_pine_ne".into(),
@@ -3166,6 +3278,8 @@ pub fn starter_marble_museum_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "garden_boulder".into(),
@@ -3180,6 +3294,8 @@ pub fn starter_marble_museum_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "noir_obelisk".into(),
@@ -3194,6 +3310,8 @@ pub fn starter_marble_museum_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: Some("exhibit".into()),
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
         ],
         npcs: vec![
@@ -3449,6 +3567,8 @@ pub fn starter_industrial_warehouse_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "bay_crate".into(),
@@ -3463,6 +3583,8 @@ pub fn starter_industrial_warehouse_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "bay_red_barrel".into(),
@@ -3484,6 +3606,8 @@ pub fn starter_industrial_warehouse_blueprint() -> LevelBlueprint {
                     explosive_radius: 3.2,
                     explosive_force: 18.0,
                 },
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "bay_standpipe".into(),
@@ -3498,6 +3622,8 @@ pub fn starter_industrial_warehouse_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "yard_pallet".into(),
@@ -3512,6 +3638,8 @@ pub fn starter_industrial_warehouse_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "yard_drum".into(),
@@ -3526,6 +3654,8 @@ pub fn starter_industrial_warehouse_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "yard_cone_a".into(),
@@ -3540,6 +3670,8 @@ pub fn starter_industrial_warehouse_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "yard_cone_b".into(),
@@ -3554,6 +3686,8 @@ pub fn starter_industrial_warehouse_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "yard_lamp".into(),
@@ -3568,6 +3702,8 @@ pub fn starter_industrial_warehouse_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
         ],
         npcs: vec![

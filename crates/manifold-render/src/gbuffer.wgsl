@@ -135,6 +135,13 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
   let cell_count = u.counts.y;
   let t_max = 60.0;
 
+  // View models first: the camera cell's INST_FLAG_VIEWMODEL instances (the head of its run)
+  // are scanned out to VIEW_MODEL_REACH ignoring the world, by the same cell, scan and BVH
+  // states. A hit there is final (drawn over walls); otherwise the camera cell is walked again
+  // as usual, and every later scan skips view models.
+  var vm_phase = (u.mode_flags.w & VIEW_FLAG_VIEWMODEL) != 0u && inst_count > 0u;
+  var hit_vm = false;
+
   for (var iter: i32 = 0; iter < 384; iter = iter + 1) {
     if (cell >= cell_count) {
       break;
@@ -145,6 +152,12 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
         cell, o, d, just_crossed, entry_edge, back_n,
         true, 0u, u.counts.z, t_total, mirrored
       );
+      if (vm_phase) {
+        // Nothing in the world can hide a view model within its reach.
+        cur_step.hit_entry = false;
+        cur_step.hit_inside = false;
+        cur_step.best_t = VIEW_MODEL_REACH;
+      }
       if (cur_step.hit_entry) {
         hit_surf = cur_step.surf;
         hit_cell = cell;
@@ -169,9 +182,10 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
         if (inst_cursor >= inst_count) { scan_done = true; break; }
         let idx = inst_cursor;
         let inst = mesh_insts[idx];
-        if (inst.cell != cell) { scan_done = true; break; }
+        let is_vm = (inst.inst_info.z & INST_FLAG_VIEWMODEL) != 0u;
+        if (inst.cell != cell || (vm_phase && !is_vm)) { scan_done = true; break; }
         inst_cursor = inst_cursor + 1u;
-        if (ray_aabb_overlap(o, d, inst.cell_aabb_min, inst.cell_aabb_max, cur_step.best_t)) {
+        if (is_vm == vm_phase && ray_aabb_overlap(o, d, inst.cell_aabb_min, inst.cell_aabb_max, cur_step.best_t)) {
           active_inst = idx;
           bvh_node = inst.bvh_root;
           local_o = vec3<f32>(
@@ -191,6 +205,14 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
       }
       if (found_inst || !scan_done) {
         continue;
+      }
+      if (vm_phase) {
+        vm_phase = false;
+        if (!cur_step.hit_inside) {
+          state = WALK_CELL;
+          continue;
+        }
+        hit_vm = true; // committed below like any interior hit
       }
       // Finished testing all 3D mesh instances in `cell`: resolve cell hit or cross portal!
     } else {
@@ -289,8 +311,9 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
 
   // Portal-unfolded reprojection motion vector (`prev_uv - cur_uv` in UV [0..1] units):
   // In unfolded start-cell Euclidean chart, the hit lies directly at `cam_pos + primary_dir * hit_t`!
+  // A view model moves with the camera: zero motion, so TSR does not smear it.
   var mv = vec2<f32>(0.0, 0.0);
-  if (u.prev_up_valid.w > 0.5) {
+  if (u.prev_up_valid.w > 0.5 && !hit_vm) {
     let unfolded_hit = u.cam_pos_tan.xyz + primary_dir * hit_t;
     let rel = unfolded_hit - u.prev_pos_tan.xyz;
     let pz = dot(rel, u.prev_fwd_aspect.xyz);

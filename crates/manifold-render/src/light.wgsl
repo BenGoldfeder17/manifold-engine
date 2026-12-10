@@ -278,6 +278,8 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
   var metallic = 0.0;
   var emissive = vec3<f32>(0.0);
   var shade_n = geom_n;
+  // A view-model hit may lie beyond a wall: no shadow or bounce rays from it (see below).
+  var hit_view_model = false;
 
   if (hit_surf == SURF_MESH) {
     // Unpack the mesh payload (see gbuffer.wgsl) and recompute the barycentrics from the hit
@@ -323,6 +325,7 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
     if ((inst.inst_info.z & 2u) != 0u) {
       emissive = emissive + vec3<f32>(0.12, 0.55, 0.95);
     }
+    hit_view_model = (inst.inst_info.z & INST_FLAG_VIEWMODEL) != 0u;
   } else if (hit_surf == SURF_SPRITE) {
     let sp = sprites[min(hit_index, u32(MAX_SPRITES - 1))];
     let facing = (hit_extra >> 8u) & 3u;
@@ -546,8 +549,9 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
   let quality = u.mode_flags.x;
   let pixel_seed = hash_u32(u32(ip.x) + u32(ip.y) * 4099u, u.mode_flags.z * 7919u + 17u);
 
-  // If quality == 0 (Off), evaluate analytical unshadowed ceiling lights without secondary rays
-  if (quality == 0u) {
+  // If quality == 0 (Off), evaluate analytical unshadowed ceiling lights without secondary rays.
+  // View models always take this path (plus the flashlight and dynamic lights above).
+  if (quality == 0u || hit_view_model) {
     for (var li: i32 = 0; li < LIGHTS_PER_CELL; li = li + 1) {
       let lsrc = c.light_src[li];
       if (lsrc == NO_CELL || lsrc >= u.counts.y) { continue; }
@@ -740,7 +744,9 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
         if (inst.cell != r_cell) { scan_done = true; break; }
         inst_cursor = inst_cursor + 1u;
         let limit_t = min(cur_step.best_t, max(r_tmax - r_t, 0.0));
-        if (ray_aabb_overlap(r_o, r_d, inst.cell_aabb_min, inst.cell_aabb_max, limit_t)) {
+        // View models exist only for the camera's primary rays: no shadow, reflection or GI.
+        if ((inst.inst_info.z & INST_FLAG_VIEWMODEL) == 0u
+            && ray_aabb_overlap(r_o, r_d, inst.cell_aabb_min, inst.cell_aabb_max, limit_t)) {
           active_inst = idx;
           bvh_node = inst.bvh_root;
           local_o = vec3<f32>(

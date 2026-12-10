@@ -30,6 +30,7 @@ pub use weapon::{
 };
 
 use manifold_assets::{AssetRegistry, MeshGpuFrame, MeshPlacement};
+pub use manifold_assets::MeshTilt;
 use manifold_core::consts::{BODY_H, BODY_H_CROUCH, BODY_R, EYE, EYE_CROUCH, decal, flag};
 use manifold_core::gpu::{GpuCell, LightBake, pack_cell, pack_cells};
 use manifold_core::march::{Surf, clear_line, march};
@@ -408,6 +409,62 @@ pub struct Actor {
     pub ai_state: AiBehaviorState,
     pub ai_target_cell: Option<CellId>,
     pub ai_cooldown: f32,
+    /// Pitch and roll of the mesh after `pose.yaw` (from `ActorSpawnDef::pitch` / `roll`).
+    /// Visual only: the physics body stays an upright cylinder.
+    pub tilt: MeshTilt,
+    /// `Some` makes this actor a first-person view model (a held weapon, arms): the engine
+    /// places it in front of the player's camera every frame in
+    /// [`GameSession::build_visual_entities`], so `pose` and `z_offset` are ignored; it is drawn
+    /// over walls, casts no shadow, is in no reflection and has no motion blur under TSR. A view
+    /// model has no physics body (one it had is removed on the next step), cannot be interacted
+    /// with, pushed or hit by projectiles, and runs no archetype behaviour.
+    pub view_model: Option<ViewModelMount>,
+}
+
+/// Where a view-model actor sits relative to a player's camera (see [`Actor::view_model`]).
+/// Offsets follow the camera as it turns, pitches, rolls and crosses portals; in a mirrored
+/// chart they are mirrored with the view, so the model looks the same on screen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ViewModelMount {
+    /// Cells along the view direction (keep it within `manifold_assets::VIEW_MODEL_REACH`).
+    pub forward: f32,
+    /// Cells toward the right edge of the screen.
+    pub right: f32,
+    /// Cells toward the top edge of the screen.
+    pub up: f32,
+    /// Radians added to the camera yaw; positive turns the model toward the screen's left.
+    pub yaw: f32,
+    /// Radians added to the camera pitch (positive tips the model's front up).
+    pub pitch: f32,
+    /// Radians added to the camera roll (positive raises the model's right side).
+    pub roll: f32,
+    /// Which player's camera holds it. Only player 0 exists today (reserved for local
+    /// multiplayer); a mount for another player is not drawn.
+    pub player: usize,
+}
+
+impl Default for ViewModelMount {
+    /// Lower right of the view, a little ahead of the eye, facing where the camera looks.
+    fn default() -> Self {
+        Self { forward: 0.3, right: 0.12, up: -0.12, yaw: 0.0, pitch: 0.0, roll: 0.0, player: 0 }
+    }
+}
+
+impl ViewModelMount {
+    /// Pose (in `camera.cell`), absolute height and tilt of a model held by `camera`.
+    pub fn place(&self, camera: &Camera) -> (Pose, f32, MeshTilt) {
+        let (f, r, u) = camera.basis();
+        let p = [0, 1, 2].map(|k| camera.pos[k] + f[k] * self.forward + r[k] * self.right + u[k] * self.up);
+        let side = if camera.mirror { -1.0 } else { 1.0 };
+        let pose = Pose {
+            cell: camera.cell,
+            x: p[0],
+            y: p[1],
+            yaw: camera.yaw + self.yaw * side,
+            mirror: camera.mirror,
+        };
+        (pose, p[2], MeshTilt::new(camera.pitch + self.pitch, camera.roll + self.roll))
+    }
 }
 
 impl Actor {
@@ -471,6 +528,8 @@ impl Actor {
             ai_target_cell: None,
             ai_cooldown: 1.0,
             anim_clip: None,
+            tilt: MeshTilt::new(def.pitch, def.roll),
+            view_model: None,
         }
     }
 }
@@ -1805,14 +1864,16 @@ impl GameSession {
 
     /// True when pressing interact near this actor does something: it has an interactable tag
     /// (`pickup`, `interactable`, `relic`, `loot`, `objective_beacon`, `keycard`) or a blueprint
-    /// rule reacts to interacting with it. Crates, barrels and turrets are not interactable.
+    /// rule reacts to interacting with it. Crates, barrels, turrets and view models are not
+    /// interactable.
     pub fn actor_is_interactable(&self, actor: &Actor) -> bool {
-        matches!(
+        actor.view_model.is_none()
+            && (matches!(
             actor.tag.as_deref(),
             Some("pickup" | "interactable" | "relic" | "loot" | "objective_beacon" | "keycard")
         ) || self.rules.iter().any(|r| {
             matches!(&r.def.when, RuleCondition::OnActorInteracted { actor_id } if *actor_id == actor.id)
-        })
+        }))
     }
 
     /// Display name of a projectile's owner for HUD messages: an NPC's name for `"npc:<id>"`, an
@@ -2824,6 +2885,13 @@ impl GameSession {
             if !actor.alive {
                 continue;
             }
+            // A view model is drawn at the camera and must not collide, be pushed or be shot.
+            if actor.view_model.is_some() {
+                if let Some(bid) = actor.body_id.take() {
+                    self.physics.remove_body(bid);
+                }
+                continue;
+            }
             if let Some(bid) = actor.body_id
                 && let Some(b) = self.physics.body(bid)
                 && b.inv_mass() > 0.0
@@ -2851,7 +2919,9 @@ impl GameSession {
         let world_len = self.world.len();
 
         for actor in &mut self.actors {
-            if !actor.alive || (actor.pose.cell as usize) >= world_len {
+            if !actor.alive
+                || (actor.view_model.is_none() && (actor.pose.cell as usize) >= world_len)
+            {
                 continue;
             }
             let speed_mult = if actor.highlight_timer > 0.0 {
@@ -2861,6 +2931,9 @@ impl GameSession {
                 1.0
             };
             actor.anim_time += dt * speed_mult;
+            if actor.view_model.is_some() {
+                continue; // animates, but runs no turret or stalker behaviour
+            }
 
             if actor.archetype == ActorArchetype::DefenseTurret {
                 actor.ai_cooldown = (actor.ai_cooldown - dt).max(0.0);
@@ -3308,6 +3381,8 @@ impl GameSession {
                     scale: npc.scale,
                     anim_time: npc.anim_time,
                     highlighted: npc.highlight_timer > 0.0,
+                    tilt: npc.tilt,
+                    ..Default::default()
                 });
             }
             if (npc.pose.cell as usize) < self.world.len() {
@@ -3369,8 +3444,31 @@ impl GameSession {
             near_skip: 0.65,
         });
 
+        // View models are held in front of the camera of this very frame (no lag, and the right
+        // cell and mirror state right after a portal crossing).
+        let view_camera = self.player.camera(&self.world);
         for a in &self.actors {
             if !a.alive {
+                continue;
+            }
+            if let Some(mount) = &a.view_model {
+                if mount.player == 0
+                    && let Some(mesh_id) = &a.mesh_asset
+                    && self.assets.mesh(mesh_id).is_some()
+                {
+                    let (pose, z, tilt) = mount.place(&view_camera);
+                    clips.push(clip_of(mesh_id, a.anim_clip.as_deref()));
+                    placements.push(MeshPlacement {
+                        mesh_id,
+                        pose,
+                        z_offset: z,
+                        scale: a.scale,
+                        anim_time: a.anim_time,
+                        tilt,
+                        view_model: true,
+                        ..Default::default()
+                    });
+                }
                 continue;
             }
             if let Some(mesh_id) = &a.mesh_asset
@@ -3384,6 +3482,8 @@ impl GameSession {
                     scale: a.scale,
                     anim_time: a.anim_time,
                     highlighted: a.highlight_timer > 0.0,
+                    tilt: a.tilt,
+                    ..Default::default()
                 });
             } else if a.archetype == ActorArchetype::StalkerAi
                 && (a.pose.cell as usize) < self.world.len()

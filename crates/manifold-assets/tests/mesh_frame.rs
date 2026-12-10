@@ -35,6 +35,7 @@ fn instances_record_their_first_triangle_and_relative_indices_fit() {
             scale: 1.0,
             anim_time: 0.0,
             highlighted: false,
+            ..Default::default()
         });
     }
     let frame = reg.build_gpu_frame(&world, &placements);

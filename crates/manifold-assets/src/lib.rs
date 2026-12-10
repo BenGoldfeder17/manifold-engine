@@ -47,6 +47,11 @@ pub use bvh::{
     append_bvh_to_frame, build_bvh, cpu_ray_mesh_in_cell, cpu_ray_mesh_in_cell_textured,
     place_bvh_instance_in_world, tri_alpha,
 };
+pub use bvh::{
+    INST_FLAG_VIEWMODEL, MeshTilt, VIEW_MODEL_REACH, cpu_ray_view_model, footprint_radius_tilted,
+    make_gpu_mesh_inst_tilted, mesh_axes, place_bvh_instance_in_world_tilted,
+    place_view_model_instance,
+};
 pub use forge::{
     BuiltinKind, ForgeBuildSummary, ForgedPbrOutput, MaterialRecipe, MeshNodeRecipe,
     MeshPartRecipe, MeshRecipe, MusicRecipe, NpcCreateParams, SfxRecipe, UNBOUND_MATERIAL_ID,

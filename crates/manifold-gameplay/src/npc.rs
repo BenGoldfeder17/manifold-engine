@@ -119,6 +119,9 @@ pub struct NpcEntity {
     pub detour_angle: f32,
     /// Side (`1.0` or `-1.0`) the NPC prefers to go round props.
     pub detour_side: f32,
+    /// Pitch and roll of the mesh after `pose.yaw` (a body that fell over, a banking flyer).
+    /// Visual only: the hitbox stays an upright cylinder.
+    pub tilt: manifold_assets::MeshTilt,
 }
 
 impl NpcEntity {
@@ -184,6 +187,7 @@ impl NpcEntity {
             detour_timer: 0.0,
             detour_angle: 0.0,
             detour_side: 1.0,
+            tilt: manifold_assets::MeshTilt::NONE,
         }
     }
 
