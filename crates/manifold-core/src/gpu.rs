@@ -54,18 +54,26 @@ impl LightBake {
 pub fn pack_cell(world: &World, bake: &LightBake, id: CellId) -> GpuCell {
     let c = world.cell(id);
     let mut g = GpuCell::zeroed();
+    let (mut mat_word, mut tint_word) = (0u32, 0u32);
     for e in 0..4 {
         let edge = &c.edges[e];
+        let (has_mat, mat_id, level, code) = crate::visuals::encode(&edge.visuals);
         g.e_to[e] = edge.to;
         g.e_info[e] = (edge.to_edge as u32 & 3)
             | ((edge.flip as u32) << 2)
+            | ((has_mat as u32) << 3)
+            | (level << 4)
             | ((edge.kind as u32) << 8)
             | ((edge.decor as u32) << 16)
             | ((edge.decor_seed as u32) << 24);
         g.e_dz[e] = edge.dz;
+        mat_word |= mat_id << (7 * e);
+        tint_word |= code << (7 * e);
     }
-    g.floor = [c.floor.z, c.floor.gx, c.floor.gy, 0.0];
-    g.ceil = [c.ceil.z, c.ceil.gx, c.ceil.gy, 0.0];
+    let floor_w = crate::visuals::pack_word(mat_word);
+    let ceil_w = crate::visuals::pack_word(tint_word);
+    g.floor = [c.floor.z, c.floor.gx, c.floor.gy, floor_w];
+    g.ceil = [c.ceil.z, c.ceil.gx, c.ceil.gy, ceil_w];
     g.info = [
         (c.floor_mat as u32)
             | ((c.ceil_mat as u32) << 8)
@@ -93,6 +101,19 @@ pub fn pack_cell(world: &World, bake: &LightBake, id: CellId) -> GpuCell {
         g.light_src[k] = l.src;
     }
     g
+}
+
+/// Read back the per-edge visuals of edge `e` from a packed cell (the CPU twin of the WGSL
+/// `edge_wall_mat` / `edge_frame_tint` helpers); equals `EdgeVisuals::quantized()` of the source.
+pub fn unpack_edge_visuals(g: &GpuCell, e: usize) -> crate::visuals::EdgeVisuals {
+    let info = g.e_info[e];
+    let shift = 7 * e as u32;
+    crate::visuals::decode(
+        info & 8 != 0,
+        (crate::visuals::unpack_word(g.floor[3]) >> shift) & 0x7F,
+        (info >> 4) & 0xF,
+        (crate::visuals::unpack_word(g.ceil[3]) >> shift) & 0x7F,
+    )
 }
 
 pub fn pack_cells(world: &World, bake: &LightBake) -> Vec<GpuCell> {

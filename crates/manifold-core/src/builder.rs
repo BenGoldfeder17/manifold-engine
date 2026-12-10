@@ -67,7 +67,9 @@ impl WorldBuilder {
         self.unlink(a, ea);
         self.unlink(b, eb);
         let (da, sa) = (self.edge(a, ea).decor, self.edge(a, ea).decor_seed);
+        let va = self.edge(a, ea).visuals;
         let (db, sb) = (self.edge(b, eb).decor, self.edge(b, eb).decor_seed);
+        let vb = self.edge(b, eb).visuals;
         self.cells[a as usize].edges[ea as usize] = Edge {
             to: b,
             to_edge: eb,
@@ -76,6 +78,7 @@ impl WorldBuilder {
             dz,
             decor: da,
             decor_seed: sa,
+            visuals: va,
             no_return: false,
         };
         self.cells[b as usize].edges[eb as usize] = Edge {
@@ -86,6 +89,7 @@ impl WorldBuilder {
             dz: -dz,
             decor: db,
             decor_seed: sb,
+            visuals: vb,
             no_return: false,
         };
     }
@@ -118,6 +122,7 @@ impl WorldBuilder {
             self.unlink(a, ea);
         }
         let (da, sa) = (self.edge(a, ea).decor, self.edge(a, ea).decor_seed);
+        let va = self.edge(a, ea).visuals;
         self.cells[a as usize].edges[ea as usize] = Edge {
             to: b,
             to_edge: eb,
@@ -126,6 +131,7 @@ impl WorldBuilder {
             dz,
             decor: da,
             decor_seed: sa,
+            visuals: va,
             no_return: false,
         };
     }

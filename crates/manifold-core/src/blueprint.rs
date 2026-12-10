@@ -133,10 +133,56 @@ pub struct ConnectionBlueprint {
     pub dz: f32,
     #[serde(default)]
     pub one_way: bool,
+    /// Wall material and frame tint applied to both faces of every glued edge pair.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visuals: Option<EdgeVisualsBlueprint>,
 }
 
 fn default_door_kind() -> EdgeKind {
     EdgeKind::Door
+}
+
+/// Per-edge visuals authored on a `[[connections]]` or `[[exits]]` entry, for example
+/// `visuals = { wall_mat = "neon_amber", frame_tint = [1.0, 0.45, 0.0], frame_strength = 2.0 }`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EdgeVisualsBlueprint {
+    /// Material name for this wall's slab, replacing the room's `wall_mat` on this edge only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wall_mat: Option<String>,
+    /// Emissive linear RGB tint (`0..=1` per channel) of the frame around the opening.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_tint: Option<[f32; 3]>,
+    /// Strength of the frame tint, `0..=4` (default `1.0`; white if `frame_tint` is omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_strength: Option<f32>,
+}
+
+impl EdgeVisualsBlueprint {
+    /// Resolve names into packed-ready [`crate::visuals::EdgeVisuals`].
+    pub fn resolve(&self) -> Result<crate::visuals::EdgeVisuals, String> {
+        let wall_mat = match &self.wall_mat {
+            None => None,
+            Some(name) => match mat::from_name(name) {
+                Some(m) if m < mat::COUNT => Some(m),
+                _ => return Err(format!("unknown wall material '{name}' in edge visuals")),
+            },
+        };
+        let frame_tint = if self.frame_tint.is_some() || self.frame_strength.is_some() {
+            Some(crate::visuals::FrameTint {
+                rgb: self.frame_tint.unwrap_or([1.0; 3]),
+                strength: self.frame_strength.unwrap_or(1.0),
+            })
+        } else {
+            None
+        };
+        let v = crate::visuals::EdgeVisuals {
+            wall_mat,
+            frame_tint,
+        };
+        v.check()?;
+        Ok(v)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -158,6 +204,9 @@ pub struct ExitBlueprint {
     pub offset: u32,
     #[serde(default = "default_true")]
     pub exit_sign: bool,
+    /// Wall material and frame tint of the exit wall.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visuals: Option<EdgeVisualsBlueprint>,
 }
 
 fn default_true() -> bool {
@@ -588,6 +637,12 @@ impl LevelBlueprint {
                 .ok_or_else(|| format!("connection unknown to_room '{}'", conn.to_room))?;
             let sa = conn.from_side.index();
             let sb = conn.to_side.index();
+            let conn_visuals = conn
+                .visuals
+                .as_ref()
+                .map(EdgeVisualsBlueprint::resolve)
+                .transpose()
+                .map_err(|e| format!("connection '{}' -> '{}': {e}", conn.from_room, conn.to_room))?;
             let fits = |off: u32, side_len: u32| {
                 off.checked_add(conn.length)
                     .is_some_and(|end| end <= side_len)
@@ -651,6 +706,15 @@ impl LevelBlueprint {
                     builder.link_one_way(a, sa, b, sb, conn.kind, conn.flip, conn.dz);
                 } else {
                     builder.link_ex(a, sa, b, sb, conn.kind, conn.flip, conn.dz);
+                }
+                if let Some(v) = conn_visuals {
+                    builder.cell_mut(a).edges[sa as usize].visuals = v;
+                    // The far face too, unless it belongs to another connection (one-way arrival
+                    // on a wall that leads elsewhere).
+                    let far = *builder.edge(b, sb);
+                    if far.to == a && far.to_edge == sa {
+                        builder.cell_mut(b).edges[sb as usize].visuals = v;
+                    }
                 }
             }
         }
@@ -726,6 +790,11 @@ impl LevelBlueprint {
             builder.set_kind(cid, s, EdgeKind::Exit);
             if ex.exit_sign {
                 builder.set_decor(cid, s, decor::EXIT_SIGN, 0);
+            }
+            if let Some(v) = &ex.visuals {
+                builder.cell_mut(cid).edges[s as usize].visuals = v
+                    .resolve()
+                    .map_err(|e| format!("exit in room '{}': {e}", ex.room))?;
             }
             exits.push((cid, s));
         }

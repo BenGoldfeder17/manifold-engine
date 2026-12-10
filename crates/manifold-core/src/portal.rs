@@ -18,6 +18,7 @@
 //! example changing a door kind) are overwritten when the portal is removed.
 
 use crate::solid::edge_floor_z;
+use crate::visuals::EdgeVisuals;
 use crate::world::{CellId, Edge, EdgeKind, World};
 use serde::{Deserialize, Serialize};
 
@@ -79,11 +80,40 @@ impl World {
     /// edges get a plain wall on their side. Returns `Err` for a cell or edge out of range, an
     /// edge glued to itself, a `Wall` or `Exit` kind, or an edge already replaced by another open
     /// runtime portal.
+    ///
+    /// The two glued faces keep their current [`EdgeVisuals`]; use
+    /// [`World::glue_runtime_with`] to give each mouth its own material or frame tint.
     pub fn glue_runtime(
         &mut self,
         a: (CellId, u8),
         b: (CellId, u8),
         kind: EdgeKind,
+    ) -> Result<GlueHandle, String> {
+        self.glue_impl(a, b, kind, None)
+    }
+
+    /// Like [`World::glue_runtime`], but sets the visuals of face `a` to `visuals_a` and of face
+    /// `b` to `visuals_b` (for example an orange and a blue portal frame). [`World::unglue`]
+    /// restores the previous visuals.
+    pub fn glue_runtime_with(
+        &mut self,
+        a: (CellId, u8),
+        b: (CellId, u8),
+        kind: EdgeKind,
+        visuals_a: EdgeVisuals,
+        visuals_b: EdgeVisuals,
+    ) -> Result<GlueHandle, String> {
+        visuals_a.check()?;
+        visuals_b.check()?;
+        self.glue_impl(a, b, kind, Some((visuals_a, visuals_b)))
+    }
+
+    fn glue_impl(
+        &mut self,
+        a: (CellId, u8),
+        b: (CellId, u8),
+        kind: EdgeKind,
+        visuals: Option<(EdgeVisuals, EdgeVisuals)>,
     ) -> Result<GlueHandle, String> {
         for (name, (c, e)) in [("a", a), ("b", b)] {
             if (c as usize) >= self.len() {
@@ -132,17 +162,21 @@ impl World {
             *far = Edge {
                 decor: far.decor,
                 decor_seed: far.decor_seed,
+                visuals: far.visuals,
                 ..Edge::WALL
             };
         }
-        let (da, sa) = {
+        let (da, sa, mut va) = {
             let ea = &self.cell(a.0).edges[a.1 as usize];
-            (ea.decor, ea.decor_seed)
+            (ea.decor, ea.decor_seed, ea.visuals)
         };
-        let (db, sb) = {
+        let (db, sb, mut vb) = {
             let eb = &self.cell(b.0).edges[b.1 as usize];
-            (eb.decor, eb.decor_seed)
+            (eb.decor, eb.decor_seed, eb.visuals)
         };
+        if let Some((new_a, new_b)) = visuals {
+            (va, vb) = (new_a, new_b);
+        }
         self.cell_mut(a.0).edges[a.1 as usize] = Edge {
             to: b.0,
             to_edge: b.1,
@@ -151,6 +185,7 @@ impl World {
             dz,
             decor: da,
             decor_seed: sa,
+            visuals: va,
             no_return: false,
         };
         self.cell_mut(b.0).edges[b.1 as usize] = Edge {
@@ -161,6 +196,7 @@ impl World {
             dz: -dz,
             decor: db,
             decor_seed: sb,
+            visuals: vb,
             no_return: false,
         };
 

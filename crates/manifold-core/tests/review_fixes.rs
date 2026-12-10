@@ -546,3 +546,42 @@ anchor_z = 1.0
     assert!((world.meta.force_fields[0].pos[2] - 2.1).abs() < 1e-5);
     assert!((world.meta.constraints[0].anchor_pos[2] - 3.0).abs() < 1e-5);
 }
+
+const NPC_RULE_LEVEL: &str = r#"
+name = "npc rules"
+spawn = { room = "a", x = 0.5, y = 0.5 }
+[[rooms]]
+id = "a"
+width = 2
+depth = 1
+[[npcs]]
+id = "n1"
+name = "N"
+room = "a"
+x = 1.5
+y = 0.5
+mesh_asset = "npc_guard"
+[[rules]]
+id = "r1"
+when = { type = "on_level_start" }
+actions = [
+  { type = "set_npc_behavior", npc_id = "n1", behavior = "follow_player" },
+  { type = "set_npc_disposition", npc_id = "n1", disposition = "hostile" },
+]
+"#;
+
+#[test]
+fn ron_round_trip_of_npc_behavior_and_disposition_rule_actions() {
+    let bp = LevelBlueprint::from_toml_str(NPC_RULE_LEVEL).unwrap();
+    let ron = bp.to_ron_string().unwrap();
+    let back = LevelBlueprint::from_ron_str(&ron).unwrap_or_else(|e| panic!("{e}\n{ron}"));
+    assert_eq!(back, bp);
+    // TOML and JSON spell the values exactly as before (plain strings).
+    let toml = bp.to_toml_string().unwrap();
+    assert!(toml.contains("behavior = \"follow_player\""), "{toml}");
+    assert!(toml.contains("disposition = \"hostile\""), "{toml}");
+    let json = serde_json::to_string(&bp.rules).unwrap();
+    assert!(json.contains("\"behavior\":\"follow_player\""), "{json}");
+    assert!(json.contains("\"disposition\":\"hostile\""), "{json}");
+    assert_eq!(LevelBlueprint::from_toml_str(&toml).unwrap(), bp);
+}

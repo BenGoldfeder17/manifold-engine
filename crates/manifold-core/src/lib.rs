@@ -28,11 +28,12 @@ pub mod solid;
 pub mod topo;
 pub mod validate;
 pub mod view;
+pub mod visuals;
 pub mod wgsl;
 pub mod world;
 
 pub use blueprint::{
-    BlueprintConstraintDef, BlueprintForceFieldDef, BlueprintNpcDef, CardinalSide,
+    BlueprintConstraintDef, BlueprintForceFieldDef, BlueprintNpcDef, CardinalSide, EdgeVisualsBlueprint,
     ConnectionBlueprint, LevelBlueprint, RoomBlueprint,
 };
 pub use builder::{Anchor, AnchorKind, Patch, Piece, PieceFn, PieceParams, Port, WorldBuilder};
@@ -40,6 +41,7 @@ pub use gpu::{GpuCell, LIGHTS_PER_CELL, LightBake, LightRef, pack_cell, pack_cel
 pub use march::{Hit, Surf, clear_line, march};
 pub use motion::{Body, Moved, can_stand, try_move};
 pub use portal::{GlueHandle, RuntimePortal};
+pub use visuals::{EdgeVisuals, FrameTint};
 pub use rng::Rng;
 pub use topo::{
     EDGE_A, EDGE_N, EDGE_T, EuclideanEmbedding, Unfolded, V2, Xf, edge_xf, find_relative_xf,
