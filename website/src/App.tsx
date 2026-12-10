@@ -316,9 +316,11 @@ export function App() {
                 Sound that travels through portals.
               </h2>
               <p className="text-base text-slate-400 leading-relaxed">
-                Five submix buses, dual-deck equal-power soundtrack crossfading, automatic sidechain
-                ducking, and adaptive AI pursuit tracks — pre-loaded with 64 `.wav` soundtracks,
-                kinetic physics foley, NPC voice synths, and spatial effects you can audition right here.
+                Five submix buses, sidechain ducking and portal-aware spatial playback. Bring your own
+                score in TOML: music states that switch on the beat or the bar, stems that follow
+                gameplay parameters, stingers, and a sound palette that re-skins every engine sound.
+                Ships with 64 `.wav` tracks and effects (music, physics foley, NPC voices) you can
+                audition right here.
               </p>
               <div className="pt-2 flex flex-wrap gap-2 text-xs font-mono text-slate-400">
                 {['Master', 'Music', 'Ambience', 'Spatial SFX', 'UI'].map((b) => (
