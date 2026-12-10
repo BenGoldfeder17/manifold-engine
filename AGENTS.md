@@ -19,15 +19,17 @@ Manifold replaces a GUI scene editor with **deterministic Rust builders**, **dec
    - Use `WorldBuilder::euclidean_room(...)` or `LevelBlueprint` with `geometry_mode = "euclidean"`.
    - Set `open_sky = true` (`ceil_mat = "sky"`) on outdoor courtyards/arenas to enable procedural atmospheric sky + directional ray-traced sun shadows.
    - Use `EuclideanEmbedding::from_world(&world, root_cell)` whenever your gameplay logic wants global `(X, Y, Z)` meter coordinates (`pose_to_meters`, `meters_to_pose`).
-   - `manifold_core::validate(&world)` mathematically proves your level embeds in $\mathbb{R}^3$ without overlaps, twists, or vertical drift!
+   - `manifold_core::validate(&world)` checks the embedding: no two cells share a unit column with intersecting floor-to-ceiling spans, chart rotations, offsets and lifts agree around every loop, and there are no mirror flips or one-way portals.
 
 2. **Non-Euclidean / Impossible-Space Games (`GeometryMode::NonEuclidean` or `Hybrid`)**:
    - Glue any edge `(cell_a, edge_a)` to any `(cell_b, edge_b)` using `WorldBuilder::link_ex(a, ea, b, eb, kind, flip, dz)` or `[[connections]]` in a `.toml`/`.ron` blueprint:
-     - **Cone Singularities**: Stitch 3, 5, 6, or 7 quadrants around a corner and call `builder.pillar(cell, corner)` so the impossible seam is enclosed by a column (`manifold_procgen::non_euclidean::cone_room`).
-     - **Möbius / Mirror Portals**: Pass `flip = true` to invert left/right chirality when players or rays cross (`Pose::mirror` flips automatically).
-     - **Pocket Dimensions (TARDIS)**: Link a 1x1 exterior doorway into a 10x10 interior hall (`pocket_kiosk`).
-     - **Endless Ramps**: Combine sloped `Plane::sloped(...)` floors with portal elevation offset `dz` (`endless_ramp`).
-     - **Hyperbolic Halls**: Use `{4, 5}` square tilings (`hyperbolic_hall`) for exponential room growth.
+     - **Cone Singularities**: Stitch quadrants around a corner and call `builder.pillar(cell, corner)` so the impossible seam is enclosed by a column. `manifold_procgen::non_euclidean::cone_room` picks 5 or 6 sheets; `cone_room_sheets(b, params, n)` builds any count from 3 to 8.
+     - **Möbius / Mirror Portals**: Pass `flip = true` to invert left/right chirality when players or rays cross. `GameSession` tracks this for the player, NPCs, bodies and projectiles; if you move things yourself with `try_move`, XOR the returned `Moved.xf.mirror` into `Pose::mirror` and map the heading with `xf.yaw`.
+     - **Pocket Dimensions (TARDIS)**: Link a 1x1 exterior doorway into a larger interior (`pocket_kiosk` builds a 5x3 hall).
+     - **Endless Ramps**: Combine sloped `Plane::sloped(...)` floors with portal elevation offset `dz` (`endless_ramp`). Sloped floors exist only through `WorldBuilder`; blueprints cannot express slopes.
+     - **Hyperbolic Halls**: `hyperbolic_hall` is a fixed 13-cell patch in which five rooms meet at each corner of the central room (it is not an expanding tiling).
+     - **One-Way Doors**: `one_way = true` on a `[[connections]]` entry lets bodies walk from → to only. If the target wall has no other connection it links back as a see-through doorway that cannot be walked back through; if it already leads elsewhere, the door behind you leads there.
+     - **Runtime Portals (portal gun)**: `world.glue_runtime((cell_a, edge_a), (cell_b, edge_b), kind)` returns a `GlueHandle`; `world.unglue(handle)` restores the world exactly. Both report the cells whose edges changed. Portals sit on vertical cell edges at floor level with the fixed opening sizes of `EdgeKind`; floor and ceiling portals are not possible.
 
 ## 3. Starter Content Catalog (`assets/` — 836 Files)
 
@@ -71,7 +73,7 @@ Never guess whether your level, custom `.glb` placement, lighting, or shader cha
    cargo run -p manifold-cli -- playtest --script assets/playtests/npc_quest_playtest.toml
    cargo run -p manifold-cli -- playtest --script assets/playtests/physics_proving_playtest.toml
    ```
-   Write custom `.toml` playtests to prove jumping, jump pads, buoyancy pools, constraints, keycard pickups, locked-door rules, explosive barrels, and AI encounters work deterministically (add `capture_shot = "step.png"` to capture mid-playtest GPU frames).
+   Write custom `.toml` playtests to prove jumping, jump pads, buoyancy pools, constraints, keycard pickups, locked-door rules, explosive barrels, and AI encounters work deterministically (add `capture_shot = "step.png"` to capture mid-playtest GPU frames). `manifold playtest --schema` prints every key a script may contain; a misspelled or unknown key is an error, not a silent pass. A playtest runs the engine's built-in gameplay on one blueprint; to script a game crate's own Rust logic and screenshot it, use `manifold_app::run_scripted_shot` (section 6).
 5. **Visual Inspection (2D Map + Ray-Traced Screenshot)**:
    ```bash
    cargo run -p manifold-cli -- map --blueprint <your_level.toml> --out out/verify_map.png
@@ -81,6 +83,6 @@ Never guess whether your level, custom `.glb` placement, lighting, or shader cha
 
 ## 5. Multi-Agent Workspace Rules
 
-- Every library crate enforces `#![forbid(unsafe_code)]` (all raw OS/D3D12 NGX FFI is isolated inside `crates/manifold-upscale/src/dlss.rs`).
-- Use `manifold_core::Rng` for procedural generation (never non-deterministic OS `rand`) so seeds reproduce identically across Windows, Linux, and macOS Apple Silicon.
+- Every library crate enforces `#![forbid(unsafe_code)]`, except `manifold-upscale`, which denies unsafe code everywhere but its `dlss` module (the D3D12/NGX FFI, compiled only when the DLSS SDK is present).
+- Use `manifold_core::Rng` for procedural generation (never non-deterministic OS `rand`) and never iterate a `HashMap` where order reaches the simulation, so a seed and a playtest script replay identically on one machine. Results are not guaranteed bit-identical across operating systems, because the simulation uses the platform's `sin`/`cos`/`atan2`.
 - Keep WGSL shaders free of `textureSample` / `dpdx` / `dpdy` inside ray-marching loops (use `textureLoad` or `textureSampleLevel(..., 0.0)`) and maintain at most one state-machine ray-walk loop per entry point so DX12, Vulkan, and Metal compile times stay sub-second.
