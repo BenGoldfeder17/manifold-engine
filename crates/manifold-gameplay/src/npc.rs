@@ -78,6 +78,9 @@ pub struct NpcEntity {
     pub portrait_color: [u8; 3],
     pub alive: bool,
     pub anim_time: f32,
+    /// Animation clip of `mesh_asset` to play, by name (`None` = clip 0). An unknown name plays
+    /// clip 0 and is reported once in `GameSession::setup_warnings`.
+    pub anim_clip: Option<String>,
     pub highlight_timer: f32,
     pub talked_count: u32,
     /// Seconds until the next melee hit or ranged shot.
@@ -167,6 +170,7 @@ impl NpcEntity {
                 .max(0.1),
             wander_timer: 0.0,
             wander_heading: def.pose.yaw,
+            anim_clip: None,
         }
     }
 
