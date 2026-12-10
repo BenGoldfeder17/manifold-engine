@@ -287,8 +287,18 @@ pub struct UiRenderContext {
     pub max_health: f32,
     pub stamina: f32,
     pub battery: f32,
+    /// Rounds in the equipped weapon's magazine.
     pub ammo: u32,
+    /// Magazine size of the equipped weapon.
     pub max_ammo: u32,
+    /// HUD name of the equipped weapon, drawn before the ammo count (`"PLASMA"`).
+    pub weapon_label: String,
+    /// Rounds in reserve, for weapons that reload from one (`None` hides it).
+    pub reserve_ammo: Option<u32>,
+    /// The reserve never runs out (shown as `INF`).
+    pub reserve_infinite: bool,
+    /// Progress `0..1` of the reload in progress, if any.
+    pub reload_progress: Option<f32>,
     pub grounded: bool,
     pub crouched: bool,
     pub mirrored: bool,
@@ -328,6 +338,10 @@ impl Default for UiRenderContext {
             battery: 1.0,
             ammo: 24,
             max_ammo: 24,
+            weapon_label: "PLASMA".into(),
+            reserve_ammo: None,
+            reserve_infinite: false,
+            reload_progress: None,
             grounded: true,
             crouched: false,
             mirrored: false,
@@ -1016,6 +1030,20 @@ fn ui_scale(h: u32) -> i32 {
 // 1. IN-GAME GLASSMORPHIC HUD (COMPASS, MINIMAP, RETICLE, VITALS, QUEST DOCK)
 // ============================================================================
 
+/// The weapon dock's two texts: `"<label> <ammo>/<magazine>"` and, on the right, `RELOAD` while
+/// reloading or the reserve (`+120`, `+INF`) for weapons that have one.
+fn weapon_dock_text(ctx: &UiRenderContext) -> (String, Option<String>) {
+    let main = format!("{} {:02}/{:02}", ctx.weapon_label, ctx.ammo, ctx.max_ammo);
+    let side = if ctx.reload_progress.is_some() {
+        Some("RELOAD".to_string())
+    } else if ctx.reserve_infinite {
+        Some("+INF".to_string())
+    } else {
+        ctx.reserve_ammo.map(|r| format!("+{r}"))
+    };
+    (main, side)
+}
+
 fn draw_ingame_hud(c: &mut UiCanvas, ctx: &UiRenderContext, s: i32) {
     let w = c.width as i32;
     let h = c.height as i32;
@@ -1253,21 +1281,39 @@ fn draw_ingame_hud(c: &mut UiCanvas, ctx: &UiRenderContext, s: i32) {
     let dock_y = h - pad - dock_h;
     c.draw_glass_panel(dock_x, dock_y, dock_w, dock_h, 6.0 * s as f32, [74, 196, 255], 188);
 
-    let ammo_lbl = format!("PLASMA {:02}/{:02}", ctx.ammo, ctx.max_ammo);
+    // Equipped weapon: name and magazine on the left, reserve (or RELOAD) on the right
+    let (ammo_lbl, side_lbl) = weapon_dock_text(ctx);
+    let side_w = side_lbl
+        .as_deref()
+        .map_or(0, |t| UiCanvas::measure_text(t, s) + 6 * s);
+    if let Some(t) = &side_lbl {
+        let col = if ctx.reload_progress.is_some() {
+            [255, 196, 92, 250]
+        } else {
+            [128, 190, 220, 235]
+        };
+        let tx = dock_x + dock_w - 8 * s - UiCanvas::measure_text(t, s);
+        c.draw_text_crisp(tx, dock_y + 6 * s, t, s, col, true);
+    }
+    let ammo_lbl = truncate_text_px(&ammo_lbl, dock_w - 16 * s - side_w, s);
     c.draw_text_crisp(dock_x + 8 * s, dock_y + 6 * s, &ammo_lbl, s, [172, 238, 255, 250], true);
 
-    // Segmented plasma energy bar
+    // Segmented magazine bar (amber reload progress while reloading)
     let seg_x = dock_x + 8 * s;
     let seg_y = dock_y + 18 * s;
     let seg_w = dock_w - 16 * s;
     let segs = 12i32;
     let seg_gap = 2 * s;
     let one_w = ((seg_w - seg_gap * (segs - 1)) / segs).max(2);
-    let filled_segs = ((ctx.ammo as f32 / ctx.max_ammo.max(1) as f32) * segs as f32).ceil() as i32;
+    let (fill, on_col) = match ctx.reload_progress {
+        Some(p) => (p.clamp(0.0, 1.0), [255, 184, 72, 235]),
+        None => (ctx.ammo as f32 / ctx.max_ammo.max(1) as f32, [68, 214, 255, 235]),
+    };
+    let filled_segs = (fill * segs as f32).ceil() as i32;
     for i in 0..segs {
         let sx = seg_x + i * (one_w + seg_gap);
         let col = if i < filled_segs {
-            [68, 214, 255, 235]
+            on_col
         } else {
             [24, 38, 56, 175]
         };
@@ -3317,5 +3363,61 @@ mod codex_scroll_tests {
         ui.handle_nav(UiNav::Down, &short);
         ui.handle_nav(UiNav::Down, &short);
         assert_eq!((ui.selected, ui.codex_scroll), (2, 0));
+    }
+}
+
+#[cfg(test)]
+mod weapon_dock_tests {
+    use super::*;
+
+    /// Pixels that differ between `a` and `b` in the bottom-right quarter of a `w x h` image.
+    fn dock_diff(a: &[u8], b: &[u8], w: usize, h: usize) -> usize {
+        (h / 2..h)
+            .flat_map(|y| (w / 2..w).map(move |x| (y * w + x) * 4))
+            .filter(|&i| a[i..i + 4] != b[i..i + 4])
+            .count()
+    }
+
+    #[test]
+    fn the_weapon_dock_shows_the_equipped_weapon_its_reserve_and_reloads() {
+        let plasma = UiRenderContext::default();
+        assert_eq!(weapon_dock_text(&plasma), ("PLASMA 24/24".to_string(), None));
+        let smg = UiRenderContext {
+            weapon_label: "SMG".into(),
+            ammo: 7,
+            max_ammo: 30,
+            reserve_ammo: Some(120),
+            ..UiRenderContext::default()
+        };
+        assert_eq!(weapon_dock_text(&smg), ("SMG 07/30".to_string(), Some("+120".to_string())));
+        let endless = UiRenderContext {
+            reserve_ammo: Some(0),
+            reserve_infinite: true,
+            ..smg.clone()
+        };
+        assert_eq!(weapon_dock_text(&endless).1.as_deref(), Some("+INF"));
+        let reloading = UiRenderContext {
+            reload_progress: Some(0.5),
+            ..smg.clone()
+        };
+        assert_eq!(weapon_dock_text(&reloading).1.as_deref(), Some("RELOAD"));
+
+        let ui = UiController::new();
+        let (w, h) = (1280usize, 720usize);
+        let draw = |ctx: &UiRenderContext| ui.render_rgba(ctx, w as u32, h as u32);
+        let base = draw(&plasma);
+        let renamed = draw(&UiRenderContext {
+            weapon_label: "RAILGUN".into(),
+            ..UiRenderContext::default()
+        });
+        assert!(dock_diff(&base, &renamed, w, h) > 20, "the label is drawn from the context");
+        assert!(dock_diff(&draw(&smg), &draw(&reloading), w, h) > 20, "reloading changes the dock");
+        // A very long name is cut short instead of running out of the dock.
+        let long = UiRenderContext {
+            weapon_label: "W".repeat(80),
+            ..UiRenderContext::default()
+        };
+        let img = draw(&long);
+        assert_eq!(img.len(), w * h * 4);
     }
 }

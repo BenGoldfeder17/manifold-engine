@@ -3,7 +3,7 @@
 //! Unreal-Engine-inspired code-and-data gameplay framework designed for LLMs to build complete 3D
 //! Euclidean and Non-Euclidean games:
 //! - [`CharacterController`]: Full 3D portal-aware character physics (gravity, jumping, coyote time,
-//!   walk/sprint/crouch, flashlight, health, plasma weapon, prop throwing, raycast interaction).
+//!   walk/sprint/crouch, flashlight, health, data-driven weapons ([`WeaponDef`]), prop throwing, raycast interaction).
 //! - [`LevelManager`] & [`ManagedGame`]: Multi-level campaign playlists, checkpoints, persistent
 //!   cross-level inventory/progress, live blueprint hot-reloading, and Audio Center sync.
 //! - [`Actor`], [`DoorState`], [`Particle`], & Declarative [`EventRuleDef`] engine: Dynamic pushable
@@ -14,6 +14,7 @@
 
 pub mod level_manager;
 pub mod npc;
+pub mod weapon;
 
 pub use level_manager::{
     CheckpointSnapshot, LevelDescriptor, LevelManager, LevelPlaylistEntry, LevelPlaylistManifest,
@@ -22,6 +23,10 @@ pub use level_manager::{
 pub use npc::{
     ActiveNpcDialogue, NpcEntity, NpcStepContext, NpcStepOutcome, QuestEntry, QuestStatus,
     ShotSpec, aim_projectile_at_player,
+};
+pub use weapon::{
+    CarriedWeapon, FireMode, MuzzleFlash, WeaponBlast, WeaponDef, WeaponProjectile, WeaponRecoil,
+    WeaponSounds,
 };
 
 use manifold_assets::{AssetRegistry, MeshGpuFrame, MeshPlacement};
@@ -45,7 +50,7 @@ use manifold_core::world::{
 use manifold_light::{BakeConfig, bake, rebake_around};
 use manifold_physics::{
     BodyId, CharacterMoveCmd, CharacterPhysics, ColliderShape, DEFAULT_EXPLOSION_DAMAGE,
-    PhysicsEvent, PhysicsWorld, Projectile, RigidBody, TriggerVolume, step_character_physics_ex,
+    DEFAULT_SPLASH_DAMAGE, PhysicsEvent, PhysicsWorld, Projectile, RigidBody, TriggerVolume, step_character_physics_ex,
 };
 use manifold_render::{DynamicLightInput, FlashlightState};
 pub use manifold_ui::{UiAnchor, UiCustomElement};
@@ -132,6 +137,10 @@ pub enum GameEvent {
         cell: CellId,
         pos: [f32; 3],
         radius: f32,
+        /// Who set it off: the projectile's `owner_id` (`"player"` for the player's weapons,
+        /// `"npc:<id>"`, a turret's actor id), the instigator of the blast that set off a chain
+        /// explosion, empty when unknown.
+        owner_id: String,
     },
     ExitReached {
         cell: CellId,
@@ -162,6 +171,41 @@ pub enum GameEvent {
     NpcDefeated {
         npc_id: String,
     },
+    /// An NPC lost `amount` health (a projectile hit or explosion splash; emitted before
+    /// [`GameEvent::NpcDefeated`]). `cell` / `pos` is where: the hit point of a projectile, the
+    /// NPC's centre for splash. `source` is the instigator, as in [`GameEvent::Explosion`].
+    NpcDamaged {
+        npc_id: String,
+        amount: f32,
+        cell: CellId,
+        pos: [f32; 3],
+        source: String,
+    },
+    /// The player's equipped weapon fired one shot of `pellets` projectiles from `pos` in `cell`
+    /// (the muzzle, absolute in that cell's chart) along `dir` (the aim before spread).
+    /// [`GameEvent::PlayerFired`] is emitted with it.
+    WeaponFired {
+        weapon_id: String,
+        pellets: u32,
+        cell: CellId,
+        pos: [f32; 3],
+        dir: [f32; 3],
+    },
+    /// Fire was pressed with an empty magazine.
+    WeaponDryFired {
+        weapon_id: String,
+    },
+    WeaponReloadStarted {
+        weapon_id: String,
+    },
+    /// A reload completed and the rounds are in the magazine.
+    WeaponReloadFinished {
+        weapon_id: String,
+    },
+    /// The player switched to this weapon.
+    WeaponEquipped {
+        weapon_id: String,
+    },
     JumpPadLaunched {
         field_id: String,
     },
@@ -188,9 +232,16 @@ pub struct CharacterController {
     pub max_health: f32,
     pub stamina: f32,
     pub battery: f32,
+    /// Rounds in the equipped weapon's magazine. With `max_ammo`, `fire_cooldown` and
+    /// `ammo_regen_accum` this mirrors the equipped [`CarriedWeapon`] (`rounds`, `def.magazine`,
+    /// `cooldown`, `regen_accum`; all 0 without a weapon): refreshed after every step and weapon
+    /// method, and a value written here is applied to the equipped weapon at the next one.
     pub ammo: u32,
+    /// Magazine size of the equipped weapon (see `ammo`).
     pub max_ammo: u32,
+    /// Seconds until the equipped weapon may fire again (see `ammo`).
     pub fire_cooldown: f32,
+    /// Regeneration progress of the equipped weapon (see `ammo`).
     pub ammo_regen_accum: f32,
     pub flashlight_on: bool,
     pub zoom: f32,
@@ -204,11 +255,22 @@ pub struct CharacterController {
     pub wall_lean: f32,
     bob_phase: f32,
     step_accum: f32,
+    /// Carried weapons (default: [`WeaponDef::plasma_bolt`] alone). Give, equip, reload and
+    /// refill with the methods in [`weapon`]; edit freely for upgrades.
+    pub weapons: Vec<CarriedWeapon>,
+    /// Index in `weapons` of the weapon the trigger fires (none if out of range).
+    pub equipped: usize,
+    /// Upward pitch (radians) from recoil not yet recovered.
+    pub recoil_pitch: f32,
+    ammo_mirror: weapon::AmmoMirror,
+    /// Weapon events and sounds from methods and timers, reported by the next step.
+    weapon_events: Vec<GameEvent>,
+    weapon_sfx: Vec<String>,
 }
 
 impl CharacterController {
     pub fn new(spawn: Pose) -> Self {
-        Self {
+        let mut c = Self {
             pose: spawn,
             pitch: 0.0,
             phys: CharacterPhysics::default(),
@@ -231,7 +293,15 @@ impl CharacterController {
             wall_lean: 0.0,
             bob_phase: 0.0,
             step_accum: 0.0,
-        }
+            weapons: vec![CarriedWeapon::new(WeaponDef::plasma_bolt())],
+            equipped: 0,
+            recoil_pitch: 0.0,
+            ammo_mirror: Default::default(),
+            weapon_events: Vec::new(),
+            weapon_sfx: Vec::new(),
+        };
+        c.sync_ammo_out();
+        c
     }
 
     /// Largest camera roll of a wall-run lean, in radians (about 8 degrees).
@@ -1027,7 +1097,9 @@ impl GameSession {
     /// Trigger a portal-propagating explosion with radial blast physics, scorch decal, fire/smoke VFX & dynamic flash!
     ///
     /// `pos` is absolute in `cell`'s chart (floor height included). The player takes
-    /// `player_damage * falloff`; destructible actors and hostile NPCs in range take `85 * falloff`.
+    /// `player_damage * falloff`; destructible actors and hostile NPCs in range take
+    /// [`DEFAULT_SPLASH_DAMAGE`]` * falloff`. The owner is unknown (empty); see
+    /// [`GameSession::trigger_explosion_owned`].
     #[allow(clippy::too_many_arguments)]
     pub fn trigger_explosion(
         &mut self,
@@ -1040,7 +1112,44 @@ impl GameSession {
         dirty_cells: &mut Vec<CellId>,
         raw_sounds: &mut Vec<SoundAt>,
     ) {
-        events.push(GameEvent::Explosion { cell, pos, radius });
+        self.trigger_explosion_owned(
+            cell,
+            pos,
+            radius,
+            force,
+            player_damage,
+            DEFAULT_SPLASH_DAMAGE,
+            "",
+            events,
+            dirty_cells,
+            raw_sounds,
+        );
+    }
+
+    /// [`GameSession::trigger_explosion`] with the damage dealt to hostile NPCs and destructible
+    /// actors at the centre (`splash_damage * falloff`) and the instigator `owner_id`, reported
+    /// in [`GameEvent::Explosion`] and as the `source` of [`GameEvent::NpcDamaged`]. Barrels it
+    /// sets off explode with the same owner.
+    #[allow(clippy::too_many_arguments)]
+    pub fn trigger_explosion_owned(
+        &mut self,
+        cell: CellId,
+        pos: [f32; 3],
+        radius: f32,
+        force: f32,
+        player_damage: f32,
+        splash_damage: f32,
+        owner_id: &str,
+        events: &mut Vec<GameEvent>,
+        dirty_cells: &mut Vec<CellId>,
+        raw_sounds: &mut Vec<SoundAt>,
+    ) {
+        events.push(GameEvent::Explosion {
+            cell,
+            pos,
+            radius,
+            owner_id: owner_id.to_string(),
+        });
         self.queued_sfx.push("explosion_thud".into());
         raw_sounds.push(SoundAt {
             kind: SoundKind::ImpactKnock,
@@ -1126,26 +1235,23 @@ impl GameSession {
                 self.player.health = (self.player.health - dmg).max(0.0);
             } else if let Some(aid) = &h.actor_id {
                 if let Some(npc_id) = aid.strip_prefix("npc:") {
-                    if let Some(npc) = self.npcs.iter_mut().find(|n| {
+                    if let Some(ni) = self.npcs.iter().position(|n| {
                         n.id == npc_id && n.alive && n.disposition == NpcDisposition::Hostile
                     }) {
-                        npc.health -= 85.0 * h.falloff;
-                        npc.highlight_timer = 0.45;
-                        if npc.health <= 0.0 {
-                            npc.alive = false;
-                            let defeated_id = npc.id.clone();
-                            if let Some(bid) = npc.body_id.take() {
-                                self.physics.remove_body(bid);
-                            }
-                            events.push(GameEvent::NpcDefeated {
-                                npc_id: defeated_id,
-                            });
-                        }
+                        let npc = &self.npcs[ni];
+                        let at = [
+                            npc.pose.x,
+                            npc.pose.y,
+                            npc.feet_z(&self.world) + npc.hitbox_height * 0.5,
+                        ];
+                        let ncell = npc.pose.cell;
+                        self.npcs[ni].highlight_timer = 0.45;
+                        self.damage_npc(ni, splash_damage * h.falloff, ncell, at, owner_id, events);
                     }
                 } else if let Some(a) = self.actors.iter_mut().find(|a| a.id == *aid && a.alive)
                     && a.destructible
                 {
-                    a.health -= 85.0 * h.falloff;
+                    a.health -= splash_damage * h.falloff;
                     a.highlight_timer = 0.4;
                     if a.health <= 0.0 {
                         a.alive = false;
@@ -1170,16 +1276,52 @@ impl GameSession {
         }
 
         for (cc, cp, cr, cf) in chain_explosions {
-            self.trigger_explosion(
+            self.trigger_explosion_owned(
                 cc,
                 cp,
                 cr,
                 cf,
                 DEFAULT_EXPLOSION_DAMAGE,
+                DEFAULT_SPLASH_DAMAGE,
+                owner_id,
                 events,
                 dirty_cells,
                 raw_sounds,
             );
+        }
+    }
+
+    /// Take `amount` health from the NPC at `index` (reporting [`GameEvent::NpcDamaged`] when it
+    /// is more than 0) and defeat it when its health runs out.
+    fn damage_npc(
+        &mut self,
+        index: usize,
+        amount: f32,
+        cell: CellId,
+        pos: [f32; 3],
+        source: &str,
+        events: &mut Vec<GameEvent>,
+    ) {
+        let npc = &mut self.npcs[index];
+        npc.health -= amount;
+        if amount > 0.0 {
+            events.push(GameEvent::NpcDamaged {
+                npc_id: npc.id.clone(),
+                amount,
+                cell,
+                pos,
+                source: source.to_string(),
+            });
+        }
+        if npc.health <= 0.0 {
+            npc.alive = false;
+            let defeated_id = npc.id.clone();
+            if let Some(bid) = npc.body_id.take() {
+                self.physics.remove_body(bid);
+            }
+            events.push(GameEvent::NpcDefeated {
+                npc_id: defeated_id,
+            });
         }
     }
 
@@ -2026,14 +2168,7 @@ impl GameSession {
 
         self.elapsed_secs += dt;
         self.hitmarker_timer = (self.hitmarker_timer - dt).max(0.0);
-        self.player.fire_cooldown = (self.player.fire_cooldown - dt).max(0.0);
-        if self.player.ammo < self.player.max_ammo {
-            self.player.ammo_regen_accum += dt;
-            if self.player.ammo_regen_accum >= 1.15 {
-                self.player.ammo_regen_accum = 0.0;
-                self.player.ammo += 1;
-            }
-        }
+        self.player.tick_weapons(dt);
 
         // 1. Camera look (preserving screen-right turning even after Möbius mirror portal flips!)
         let turn_sign = if self.player.pose.mirror { 1.0 } else { -1.0 };
@@ -2283,47 +2418,8 @@ impl GameSession {
             }
         }
 
-        // 3. Primary Fire (Portal-Crossing Plasma Bolt) & Secondary Throw (Bouncy Physics Orb / Kick Prop)
-        if input.fire && self.player.fire_cooldown <= 0.0 && self.player.ammo > 0 {
-            self.player.fire_cooldown = 0.24;
-            self.player.ammo -= 1;
-            let cam = self.player.camera(&self.world);
-            let fwd3 = cam.basis().0;
-            let spawn_p = [
-                (cam.pos[0] + fwd3[0] * 0.18).clamp(0.02, 0.98),
-                (cam.pos[1] + fwd3[1] * 0.18).clamp(0.02, 0.98),
-                cam.pos[2] - 0.06 + fwd3[2] * 0.18,
-            ];
-            self.physics.spawn_projectile(Projectile {
-                id: 0,
-                owner_id: "player".into(),
-                pose: Pose::new(cam.cell, spawn_p[0], spawn_p[1], cam.yaw),
-                z: spawn_p[2],
-                vel: [fwd3[0] * 12.5, fwd3[1] * 12.5, fwd3[2] * 12.5],
-                radius: 0.06,
-                gravity_scale: 0.02,
-                damage: 32.0,
-                bounces_left: 1,
-                restitution: 0.85,
-                explosion_radius: 0.0,
-                explosion_force: 0.0,
-                explosion_damage: manifold_physics::DEFAULT_EXPLOSION_DAMAGE,
-                lifetime: 3.0,
-                color: [0.18, 0.90, 1.0],
-                tag: "plasma_bolt".into(),
-            });
-            self.transient_lights.push(TransientLight {
-                cell: cam.cell,
-                pos: spawn_p,
-                color: [0.22, 0.90, 1.0],
-                intensity: 3.4,
-                radius: 3.0,
-                age: 0.0,
-                lifetime: 0.10,
-            });
-            self.queued_sfx.push("laser_turret_pulse".into());
-            events.push(GameEvent::PlayerFired);
-        }
+        // 3. Primary Fire (the equipped weapon, see `weapon.rs`) & Secondary Throw (Bouncy Physics Orb / Kick Prop)
+        self.step_player_weapon(input, &mut events);
 
         self.throw_cooldown = (self.throw_cooldown - dt).max(0.0);
         if input.throw_prop && self.throw_cooldown <= 0.0 {
@@ -2536,11 +2632,13 @@ impl GameSession {
                     );
                 }
                 PhysicsEvent::ProjectileHitWorld {
+                    owner_id,
                     cell,
                     pos,
                     explosion_radius,
                     explosion_force,
                     explosion_damage,
+                    explosion_splash_damage,
                     ..
                 } => {
                     self.spawn_particle_burst(
@@ -2561,10 +2659,13 @@ impl GameSession {
                             explosion_radius,
                             explosion_force,
                             explosion_damage,
+                            explosion_splash_damage,
+                            owner_id,
                         ));
                     }
                 }
                 PhysicsEvent::ProjectileHitBody {
+                    owner_id,
                     actor_id,
                     cell,
                     pos,
@@ -2572,6 +2673,7 @@ impl GameSession {
                     explosion_radius,
                     explosion_force,
                     explosion_damage,
+                    explosion_splash_damage,
                     ..
                 } => {
                     self.spawn_particle_burst(
@@ -2587,24 +2689,15 @@ impl GameSession {
                     );
                     if let Some(aid) = actor_id {
                         if let Some(npc_id) = aid.strip_prefix("npc:") {
-                            if let Some(npc) =
-                                self.npcs.iter_mut().find(|n| n.id == npc_id && n.alive)
+                            if let Some(ni) =
+                                self.npcs.iter().position(|n| n.id == npc_id && n.alive)
                             {
+                                let npc = &mut self.npcs[ni];
                                 npc.highlight_timer = 0.45;
                                 self.hitmarker_timer = 0.22;
                                 self.queued_sfx.push("hitmarker_ping".into());
                                 if npc.disposition == NpcDisposition::Hostile {
-                                    npc.health -= damage;
-                                    if npc.health <= 0.0 {
-                                        npc.alive = false;
-                                        let defeated_id = npc.id.clone();
-                                        if let Some(bid) = npc.body_id.take() {
-                                            self.physics.remove_body(bid);
-                                        }
-                                        events.push(GameEvent::NpcDefeated {
-                                            npc_id: defeated_id,
-                                        });
-                                    }
+                                    self.damage_npc(ni, damage, cell, pos, &owner_id, &mut events);
                                 } else {
                                     let warn = format!(
                                         "HOLD FIRE — {} IS {}",
@@ -2641,6 +2734,8 @@ impl GameSession {
                                             er,
                                             ef,
                                             DEFAULT_EXPLOSION_DAMAGE,
+                                            DEFAULT_SPLASH_DAMAGE,
+                                            owner_id.clone(),
                                         ));
                                     } else {
                                         self.queued_sfx.push("crate_wood_smash".into());
@@ -2664,6 +2759,8 @@ impl GameSession {
                             explosion_radius,
                             explosion_force,
                             explosion_damage,
+                            explosion_splash_damage,
+                            owner_id,
                         ));
                     }
                 }
@@ -2697,13 +2794,15 @@ impl GameSession {
                 PhysicsEvent::TriggerExited { .. } => {}
             }
         }
-        for (ec, ep, er, ef, ed) in pending_explosions {
-            self.trigger_explosion(
+        for (ec, ep, er, ef, ed, es, owner) in pending_explosions {
+            self.trigger_explosion_owned(
                 ec,
                 ep,
                 er,
                 ef,
                 ed,
+                es,
+                &owner,
                 &mut events,
                 &mut dirty_cells,
                 &mut raw_sounds,
@@ -3570,8 +3669,26 @@ impl GameSession {
             max_health: self.player.max_health,
             stamina: self.player.stamina,
             battery: self.player.battery,
-            ammo: self.player.ammo,
-            max_ammo: self.player.max_ammo,
+            ammo: self.player.hud_ammo().0,
+            max_ammo: self.player.hud_ammo().1,
+            weapon_label: self
+                .player
+                .equipped_weapon()
+                .map_or_else(|| "UNARMED".into(), |w| w.def.name.clone()),
+            reserve_ammo: self
+                .player
+                .equipped_weapon()
+                .filter(|w| w.def.reserve > 0 || w.reserve > 0 || w.def.infinite_reserve)
+                .map(|w| w.reserve),
+            reserve_infinite: self
+                .player
+                .equipped_weapon()
+                .is_some_and(|w| w.def.infinite_reserve),
+            reload_progress: self
+                .player
+                .equipped_weapon()
+                .filter(|w| w.reloading)
+                .map(|w| 1.0 - w.reload_timer / w.def.reload_secs.max(1e-6)),
             grounded: self.player.phys.grounded,
             crouched: self.player.crouched,
             mirrored: self.player.pose.mirror,
