@@ -67,7 +67,8 @@ struct GbufferOut {
   //   instance's first triangle (`inst_info.w`, 19 bits) = part | ((extra >> 8) & 0x7FF) << 8.
   //   Limits: 65,536 instances per frame, 524,288 triangles per posed mesh
   //   (`manifold_assets::{MAX_FRAME_INSTANCES, MAX_MESH_TRIS}`).
-  //   For SURF_SPRITE: index = sprite, part = u * 255, extra = v * 255 | facing << 8.
+  //   For SURF_SPRITE: sprite (16 bits) = index | ((extra >> 10) & 0xFF) << 8 (an index into the
+  //   cell-sorted sprite buffer), part = u * 255, extra bits 0..7 = v * 255, bits 8..9 = facing.
   @location(1) ids: vec2<u32>,
   // Rgba16Float (8B): xy = octahedral normal (full sphere, no extra sign bit),
   //   zw = jitter-free motion vector (prev_uv - cur_uv of the sampled point; 0 without history, 16 when behind the previous camera).

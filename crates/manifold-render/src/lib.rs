@@ -517,6 +517,10 @@ pub struct Renderer {
     cells_cap: usize,
     cell_count: u32,
     sprites_buf: wgpu::Buffer,
+    /// The frame's sprites as uploaded: the first `MAX_SPRITES` of the list, sorted by cell.
+    sprites_sorted: Vec<GpuSprite>,
+    dropped_sprites: usize,
+    warned_sprite_cap: bool,
     mesh_nodes_buf: wgpu::Buffer,
     mesh_nodes_cap: usize,
     mesh_tris_buf: wgpu::Buffer,
@@ -837,7 +841,7 @@ impl Renderer {
 
         let dummy_cell = GpuCell::zeroed();
         let cells_buf = create_storage_buf(device, "manifold-cells-buf", bytemuck::bytes_of(&dummy_cell));
-        let dummy_sprites = [GpuSprite::zeroed(); MAX_SPRITES];
+        let dummy_sprites = vec![GpuSprite::zeroed(); MAX_SPRITES];
         let sprites_buf = create_storage_buf(
             device,
             "manifold-sprites-buf",
@@ -921,6 +925,9 @@ impl Renderer {
             cells_cap: 1,
             cell_count: 1,
             sprites_buf,
+            sprites_sorted: Vec::with_capacity(MAX_SPRITES),
+            dropped_sprites: 0,
+            warned_sprite_cap: false,
             mesh_nodes_buf,
             mesh_nodes_cap: 1,
             mesh_tris_buf,
@@ -1110,6 +1117,13 @@ impl Renderer {
         self.dropped_dyn_lights
     }
 
+    /// Sprites left out of the last frame: only the first [`MAX_SPRITES`] of
+    /// [`FrameScene::sprites`] are drawn, so put the ones that matter most first
+    /// (`GameSession::build_visual_entities` lists VFX particles last).
+    pub fn dropped_sprites(&self) -> usize {
+        self.dropped_sprites
+    }
+
     pub fn active_upscaler(&self) -> ActiveUpscaler {
         self.upscaler.active_upscaler()
     }
@@ -1148,14 +1162,19 @@ impl Renderer {
             self.prev_camera = None;
         }
 
-        // Upload sprites & dynamic posed 3D mesh BVHs
-        let sprite_count = scene.sprites.len().min(MAX_SPRITES);
+        // Upload sprites (the first `MAX_SPRITES` of the list, sorted by cell) & dynamic posed 3D mesh BVHs
+        let dropped_sprites = pack_sprites(scene.sprites, &mut self.sprites_sorted);
+        if dropped_sprites > 0 && !self.warned_sprite_cap {
+            self.warned_sprite_cap = true;
+            eprintln!(
+                "manifold-render: warning: {dropped_sprites} sprite(s) dropped this frame: only the first \
+                 {MAX_SPRITES} of the list are drawn (warned once)"
+            );
+        }
+        self.dropped_sprites = dropped_sprites;
+        let sprite_count = self.sprites_sorted.len();
         if sprite_count > 0 {
-            let mut gpu_sp = [GpuSprite::zeroed(); MAX_SPRITES];
-            for (i, sp) in scene.sprites.iter().take(sprite_count).enumerate() {
-                gpu_sp[i] = GpuSprite::from(sp);
-            }
-            queue.write_buffer(&self.sprites_buf, 0, bytemuck::cast_slice(&gpu_sp));
+            queue.write_buffer(&self.sprites_buf, 0, bytemuck::cast_slice(&self.sprites_sorted));
         }
 
         let mesh_inst_count = if let Some(mf) = scene.meshes
@@ -2108,6 +2127,23 @@ fn create_storage_buf(device: &wgpu::Device, label: &str, bytes: &[u8]) -> wgpu:
 /// added with all of those cell images or not at all, so a light is never cut off at a cell edge.
 /// When the table cannot hold every light, lights whose cell is fewer portal hops from `view_cell`
 /// go first (ties keep the caller's order). Returns the number of lights dropped.
+/// Pack the first [`MAX_SPRITES`] of `sprites` into `out` in ascending cell order (stable, so
+/// same-cell order is kept; the shaders binary-search a cell's run). Returns how many sprites
+/// past the cap were left out.
+fn pack_sprites(sprites: &[SpriteInst], out: &mut Vec<GpuSprite>) -> usize {
+    let keep = sprites.len().min(MAX_SPRITES);
+    out.clear();
+    out.extend(sprites[..keep].iter().map(GpuSprite::from));
+    out.sort_by_key(|s| s.ids[0]);
+    sprites.len() - keep
+}
+
+/// CPU twin of `sprite_lower_bound` in `march.wgsl` (used by tests).
+#[cfg(test)]
+fn sprite_lower_bound(sprites: &[GpuSprite], cell: u32) -> usize {
+    sprites.partition_point(|s| s.ids[0] < cell)
+}
+
 fn pack_dynamic_lights(
     world: Option<&World>,
     view_cell: Option<u32>,
@@ -2675,5 +2711,39 @@ mod tests {
                 .validate(&module)
                 .unwrap_or_else(|e| panic!("Naga validation error in {name}:\n{e:?}"));
         }
+    }
+
+    #[test]
+    fn sprites_are_capped_in_list_order_and_sorted_into_cell_runs() {
+        let sprite = |cell: u32, tag: u8| SpriteInst {
+            cell,
+            pos: [0.5; 3],
+            half_width: 0.1,
+            height: 0.2,
+            kind: tag,
+            frame: 0,
+            owner: 0,
+            yaw: 0.0,
+            glow: 0.0,
+            alpha: 1.0,
+            near_skip: 0.0,
+        };
+        let cells = [7u32, 2, 7, 0, 9, 2, 2, 7, 5, 0, 9, 9, 1];
+        let src: Vec<SpriteInst> = cells.iter().enumerate().map(|(k, &c)| sprite(c, k as u8)).collect();
+        let mut packed = Vec::new();
+        assert_eq!(pack_sprites(&src, &mut packed), 0);
+        assert!(packed.windows(2).all(|w| w[0].ids[0] <= w[1].ids[0]));
+        for cell in 0..11u32 {
+            let lo = sprite_lower_bound(&packed, cell);
+            let run: Vec<u32> = packed[lo..].iter().take_while(|s| s.ids[0] == cell).map(|s| s.ids[1] & 0xFF).collect();
+            let expect: Vec<u32> = src.iter().filter(|s| s.cell == cell).map(|s| s.kind as u32).collect();
+            assert_eq!(run, expect, "cell {cell}");
+        }
+
+        // Past the cap the end of the list is dropped, whatever the cells.
+        let long: Vec<SpriteInst> = (0..MAX_SPRITES + 10).map(|k| sprite((MAX_SPRITES + 10 - k) as u32, 1)).collect();
+        assert_eq!(pack_sprites(&long, &mut packed), 10);
+        assert_eq!(packed.len(), MAX_SPRITES);
+        assert_eq!(packed[0].ids[0], 11, "the 10 last sprites (cells 1..=10) are the dropped ones");
     }
 }

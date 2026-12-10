@@ -97,7 +97,11 @@ pub mod sprite_kind {
     pub const COUNT: u8 = 18;
 }
 
-pub const MAX_SPRITES: usize = 96;
+/// Most billboard sprites drawn in one frame. The renderer keeps the first `MAX_SPRITES` of
+/// the frame's list (and reports the rest as dropped), uploads them sorted by cell, and a ray
+/// visiting a cell binary-searches that cell's run, so the cost of a cell does not depend on
+/// the total. The G-buffer stores 16 bits of sprite index (8 in `index`, 8 in `extra`).
+pub const MAX_SPRITES: usize = 1024;
 pub const MAX_PLAYERS: usize = 4;
 pub const NO_OWNER: u8 = 255;
 

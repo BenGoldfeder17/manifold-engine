@@ -450,6 +450,11 @@ impl SessionState {
     }
 }
 
+/// Default [`GameSession::particle_budget`]: three quarters of
+/// [`MAX_SPRITES`](manifold_core::view::MAX_SPRITES), leaving the rest for characters,
+/// projectiles, debris and markers.
+pub const DEFAULT_PARTICLE_BUDGET: usize = manifold_core::view::MAX_SPRITES * 3 / 4;
+
 /// Portal-aware 3D VFX particle rendered via GPU billboard sprites.
 #[derive(Clone, Debug)]
 pub struct Particle {
@@ -525,7 +530,10 @@ pub struct GameSession {
     pub director_flicker_enabled: bool,
     director_timer: f32,
     message_timer: f32,
-    /// Maximum live VFX particles; the oldest are dropped beyond it (default 48).
+    /// Maximum live VFX particles; the oldest are dropped beyond it (default
+    /// [`DEFAULT_PARTICLE_BUDGET`], three quarters of `MAX_SPRITES`). Particles are listed last in
+    /// [`GameSession::build_visual_entities`], so when a frame has more sprites than the renderer
+    /// draws, particles are the ones left out.
     pub particle_budget: usize,
     /// Portal depth of the player's sight neighbourhood used by turrets, stalkers and NPCs (default 10).
     pub sight_depth: u32,
@@ -652,7 +660,7 @@ impl GameSession {
             director_flicker_enabled: post_profile == PostProfile::RetroCamcorder,
             director_timer: 4.0,
             message_timer: 0.0,
-            particle_budget: 48,
+            particle_budget: DEFAULT_PARTICLE_BUDGET,
             sight_depth: 10,
             sight_max_cells: 256,
             max_thrown_orbs: 8,
@@ -3161,7 +3169,10 @@ impl GameSession {
             }
         }
 
-        // Render free-standing thrown physics orbs & bouncing shatter debris shards (non-actor rigid bodies)
+        // Render free-standing thrown physics orbs & bouncing shatter debris shards (non-actor rigid
+        // bodies). Debris is listed after projectiles: the renderer draws the first `MAX_SPRITES`
+        // of the list, so the least important sprites (debris, then particles) come last.
+        let mut debris = Vec::new();
         for b in &self.physics.bodies {
             if b.actor_id.is_none() && b.tag == "bouncy_orb" {
                 let r = b.shape.radius_xy();
@@ -3180,7 +3191,7 @@ impl GameSession {
                 });
             } else if b.is_debris {
                 let r = b.shape.radius_xy().max(0.04);
-                sprites.push(SpriteInst {
+                debris.push(SpriteInst {
                     cell: b.pose.cell,
                     pos: [b.pose.x, b.pose.y, b.z],
                     half_width: r * 1.4,
@@ -3245,8 +3256,9 @@ impl GameSession {
                 near_skip: 0.05,
             });
         }
+        sprites.append(&mut debris);
 
-        // Render portal-aware VFX particles
+        // Render portal-aware VFX particles (last: the first sprites dropped past the cap)
         for p in &self.particles {
             let frac = (p.age / p.lifetime.max(0.01)).clamp(0.0, 1.0);
             let frame = ((frac * 3.99) as u8).min(3);

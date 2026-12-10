@@ -324,7 +324,7 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
       emissive = emissive + vec3<f32>(0.12, 0.55, 0.95);
     }
   } else if (hit_surf == SURF_SPRITE) {
-    let sp = sprites[min(hit_index, u32(MAX_SPRITES - 1))];
+    let sp = sprites[min(hit_index | (((hit_extra >> 10u) & 0xFFu) << 8u), max(u.counts.z, 1u) - 1u)];
     let facing = (hit_extra >> 8u) & 3u;
     let u_sp = f32(hit_part) / 255.0;
     let v_sp = f32(hit_extra & 0xFFu) / 255.0;

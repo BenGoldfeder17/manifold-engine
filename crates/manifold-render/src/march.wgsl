@@ -90,6 +90,23 @@ fn mesh_inst_lower_bound(cell: u32, count: u32) -> u32 {
   return lo;
 }
 
+// First index in `sprites[0..count]` whose cell is >= `cell`. The renderer uploads sprites sorted
+// by cell, so a cell's sprites are the contiguous run starting here.
+fn sprite_lower_bound(cell: u32, count: u32) -> u32 {
+  var lo = 0u;
+  var hi = count;
+  for (var it: u32 = 0u; it < 32u; it = it + 1u) {
+    if (lo >= hi) { break; }
+    let mid = lo + (hi - lo) / 2u;
+    if (sprites[mid].ids.x < cell) {
+      lo = mid + 1u;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
 fn snap_to_edge(p: vec2<f32>, e: u32) -> vec2<f32> {
   switch e {
     case 0u { return vec2<f32>(1.0, clamp(p.y, 0.0, 1.0)); }
@@ -526,18 +543,17 @@ fn march_cell_step(
     }
   }
 
-  // Optional alpha-tested upright billboard sprites
+  // Optional alpha-tested upright billboard sprites: only this cell's run of the sorted list
   if (check_sprites && !res.hit_entry && sprite_count > 0u) {
-    let sc = min(i32(sprite_count), MAX_SPRITES);
+    let sc = min(sprite_count, u32(MAX_SPRITES));
     let dir_xy_len2 = dot(d.xy, d.xy);
     if (dir_xy_len2 > 1.0e-8) {
       let fwd_xy = normalize(d.xy);
       let right_xy = vec2<f32>(fwd_xy.y, -fwd_xy.x) * select(1.0, -1.0, mirrored);
       let sp_dim = vec2<i32>(textureDimensions(t_sprite_atlas));
-      for (var si: i32 = 0; si < MAX_SPRITES; si = si + 1) {
-        if (si >= sc) { break; }
+      for (var si: u32 = sprite_lower_bound(cell_idx, sc); si < sc; si = si + 1u) {
         let sp = sprites[si];
-        if (sp.ids.x != cell_idx) { continue; }
+        if (sp.ids.x != cell_idx) { break; }
         let near_skip = bitcast<f32>(sp.ids.w);
         let denom = dot(d.xy, fwd_xy);
         let ts = dot(sp.pos.xy - o.xy, fwd_xy) / denom;
@@ -567,9 +583,10 @@ fn march_cell_step(
           res.best_t = ts;
           res.hit_inside = true;
           res.surf = SURF_SPRITE;
-          res.index = u32(si);
+          // Sprite payload (see gbuffer.wgsl): 16-bit index = index | (extra >> 10) << 8.
+          res.index = si & 0xFFu;
           res.part = u32(clamp(u_sp * 255.0, 0.0, 255.0));
-          res.extra = u32(clamp(v_sp * 255.0, 0.0, 255.0)) | (facing << 8u);
+          res.extra = u32(clamp(v_sp * 255.0, 0.0, 255.0)) | (facing << 8u) | (((si >> 8u) & 0xFFu) << 10u);
           res.n = vec3<f32>(-fwd_xy.x, -fwd_xy.y, 0.0);
         }
       }
