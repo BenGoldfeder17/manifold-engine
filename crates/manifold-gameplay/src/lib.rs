@@ -2359,7 +2359,7 @@ impl GameSession {
             let p = self.player.pose;
             if self
                 .world
-                .lost_to_void(p.cell, [p.x, p.y], self.player.phys.z, self.player.phys.grounded)
+                .lost_to_void(p.cell, [p.x, p.y], self.player.phys.z)
             {
                 self.player.health = 0.0;
                 self.status = GameStatus::GameOver;
@@ -2378,7 +2378,7 @@ impl GameSession {
                 self.world.below_kill_plane(z)
             } else {
                 self.world
-                    .lost_to_void(npc.pose.cell, [npc.pose.x, npc.pose.y], z, true)
+                    .lost_to_void(npc.pose.cell, [npc.pose.x, npc.pose.y], z)
             };
             if lost {
                 npc.alive = false;
@@ -2399,13 +2399,13 @@ impl GameSession {
             let lost = match actor.body_id.and_then(|b| self.physics.body(b)) {
                 Some(b) if (b.pose.cell as usize) < len => {
                     self.world
-                        .lost_to_void(b.pose.cell, [b.pose.x, b.pose.y], b.z, b.grounded)
+                        .lost_to_void(b.pose.cell, [b.pose.x, b.pose.y], b.z)
                 }
                 _ => {
                     let z = self.world.cell(actor.pose.cell).floor.at(actor.pose.x, actor.pose.y)
                         + actor.z_offset;
                     self.world
-                        .lost_to_void(actor.pose.cell, [actor.pose.x, actor.pose.y], z, true)
+                        .lost_to_void(actor.pose.cell, [actor.pose.x, actor.pose.y], z)
                 }
             };
             if lost {
@@ -2428,7 +2428,7 @@ impl GameSession {
                     && (b.pose.cell as usize) < len
                     && self
                         .world
-                        .lost_to_void(b.pose.cell, [b.pose.x, b.pose.y], b.z, b.grounded)
+                        .lost_to_void(b.pose.cell, [b.pose.x, b.pose.y], b.z)
             })
             .map(|b| b.id)
             .collect();

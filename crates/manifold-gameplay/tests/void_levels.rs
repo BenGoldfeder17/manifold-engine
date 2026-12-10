@@ -254,3 +254,39 @@ mass = 20.0
     assert!(s.physics.body(loose_id).is_none(), "loose body removed too");
 }
 
+
+#[test]
+fn standing_on_a_platform_body_inside_a_void_room_is_safe() {
+    let mut s = session(world(VOID_ROOM, ""));
+    // A static platform in the middle abyss cell (cell 12), feet on the abyss floor, top at z = 0.
+    s.physics.add_body(manifold_physics::RigidBody::static_hitbox(
+        0,
+        Some("platform".into()),
+        manifold_core::world::Pose::new(12, 0.5, 0.5, 0.0),
+        -8.0,
+        manifold_physics::ColliderShape::Cylinder {
+            radius: 0.45,
+            height: 8.0,
+        },
+    ));
+    // A loose crate resting on the platform must not be removed either.
+    let mut crate_body = manifold_physics::RigidBody::dynamic_prop(
+        0,
+        None,
+        manifold_core::world::Pose::new(12, 0.5, 0.5, 0.0),
+        0.0,
+        manifold_physics::ColliderShape::Box {
+            half_extents: [0.1, 0.1, 0.1],
+        },
+        5.0,
+        0.1,
+    );
+    crate_body.grounded = true;
+    let crate_id = s.physics.add_body(crate_body);
+    for _ in 0..(2.0 / DT) as usize {
+        s.step(&walk_east(), DT);
+        assert_eq!(s.status, GameStatus::Playing, "z = {}", s.player.phys.z);
+    }
+    assert!(s.player.pose.cell != 4 && s.player.phys.z > -1.0, "player is out on the platform");
+    assert!(s.physics.body(crate_id).is_some(), "crate on the platform kept");
+}

@@ -610,6 +610,10 @@ pub fn step_character_physics_ex(
     // 2b. Opt-in wall-running: decide whether the character runs along the wall it touches.
     if phys.wall_run_enabled {
         update_wall_run(phys, fresh_wall, wall_jumped, in_water, pose.mirror, dt);
+    } else if phys.wall_running {
+        // The option was switched off during a run: end it.
+        phys.wall_running = false;
+        phys.wall_run_side = 0.0;
     }
 
     // 3. Sub-stepped 3D horizontal movement across portals

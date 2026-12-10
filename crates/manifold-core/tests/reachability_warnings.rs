@@ -139,3 +139,16 @@ fn a_spawn_in_a_void_cell_is_an_error() {
     let r = validate(&w);
     assert!(r.errors.iter().any(|e| e.contains("void cell")), "{:?}", r.errors);
 }
+
+#[test]
+fn an_unreachable_showcase_is_a_warning() {
+    let mut w = two_rooms(None, false);
+    w.meta.showcases = vec![
+        ("near".into(), Pose::new(0, 0.5, 0.5, 0.0)),
+        ("far".into(), Pose::new(3, 0.5, 0.5, 0.0)),
+    ];
+    let r = validate(&w);
+    let text = r.reachability_warnings.join("\n");
+    assert!(text.contains("showcase 'far'"), "{text}");
+    assert!(!text.contains("showcase 'near'"), "{text}");
+}
