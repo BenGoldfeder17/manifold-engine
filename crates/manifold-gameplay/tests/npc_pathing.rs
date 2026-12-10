@@ -162,3 +162,47 @@ fn a_hostile_follows_the_path_through_a_rotated_portal_round_a_prop() {
     }
 }
 
+
+/// 3x3 room, a tall prop (blocks sight) in the middle cell, optionally also a void cell.
+fn tall_prop_room(void: bool) -> GameSession {
+    let mut b = WorldBuilder::new();
+    let r = room(&mut b, 3, 3);
+    b.cell_mut(r.at(1, 1)).prop = prop::SERVER_RACK;
+    if void {
+        b.cell_mut(r.at(1, 1)).flags |= manifold_core::consts::flag::VOID;
+    }
+    let npc = npc_def(
+        "brute",
+        Pose::new(r.at(0, 1), 0.5, 0.5, 0.0),
+        NpcBehavior::ChaseHostile,
+        NpcTuning::default(),
+    );
+    let world = b.finish(LevelMeta {
+        spawn: Pose::new(r.at(2, 1), 0.5, 0.5, 0.0),
+        npcs: vec![npc],
+        ..LevelMeta::default()
+    });
+    let mut s = session(world);
+    s.player.health = 10_000.0;
+    s
+}
+
+#[test]
+fn a_hunting_npc_without_sight_goes_round_a_blocking_or_void_cell() {
+    for void in [false, true] {
+        let mut s = tall_prop_room(void);
+        let mut hit = false;
+        for _ in 0..(10.0 / DT) as usize {
+            s.step(&idle(), DT);
+            if s.player.health < 10_000.0 {
+                hit = true;
+                break;
+            }
+        }
+        assert!(
+            hit && s.npcs[0].alive,
+            "void={void}: alive={} stuck in cell {} at ({:.2},{:.2})",
+            s.npcs[0].alive, s.npcs[0].pose.cell, s.npcs[0].pose.x, s.npcs[0].pose.y
+        );
+    }
+}
