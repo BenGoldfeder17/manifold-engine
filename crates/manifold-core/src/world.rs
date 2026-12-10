@@ -885,13 +885,12 @@ impl World {
     }
 
     /// True if something with its feet at `feet_z` in `cell` is lost to the void: below the kill
-    /// plane, or in a void cell and `landed` (standing on its floor) or at its floor height.
-    pub fn lost_to_void(&self, cell: CellId, p: [f32; 2], feet_z: f32, landed: bool) -> bool {
+    /// plane, or in a void cell with the feet at its floor height (standing on a platform body above the floor is safe).
+    pub fn lost_to_void(&self, cell: CellId, p: [f32; 2], feet_z: f32) -> bool {
         if self.below_kill_plane(feet_z) {
             return true;
         }
-        self.is_void_cell(cell)
-            && (landed || feet_z <= self.cell(cell).floor.at(p[0], p[1]) + 0.05)
+        self.is_void_cell(cell) && feet_z <= self.cell(cell).floor.at(p[0], p[1]) + 0.05
     }
 
     /// Checked [`crate::topo::wall_mount_pose`]: errors for an unknown cell, an edge above 3, an
