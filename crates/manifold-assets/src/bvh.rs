@@ -602,18 +602,30 @@ pub struct CpuMeshHit {
 /// texture layer (`textures` = the GPU texture array, indexed by absolute layer), sampled like
 /// `mesh_tri_alpha` in `march.wgsl`: wrapped UV, nearest texel.
 pub fn tri_alpha(tri: &GpuMeshTri, textures: &[Vec<u8>], u: f32, v: f32) -> f32 {
+    tri_alpha_layers(tri, textures, &[], u, v)
+}
+
+/// Like [`tri_alpha`] with both texture arrays: `textures` (`256x256` layers) and `large`
+/// (`1024x1024` layers, for a `tex_layer` with [`crate::mesh_texture::MESH_TEX_LARGE_BIT`]).
+pub fn tri_alpha_layers(tri: &GpuMeshTri, textures: &[Vec<u8>], large: &[Vec<u8>], u: f32, v: f32) -> f32 {
     let base = unpack_rgba8(tri.rgba)[3];
-    let Some(layer) = textures.get(tri.tex_layer as usize) else {
+    let (layer, size) = if crate::mesh_texture::is_large_layer(tri.tex_layer) {
+        let i = tri.tex_layer & !crate::mesh_texture::MESH_TEX_LARGE_BIT;
+        (large.get(i as usize), crate::mesh_texture::LARGE_MESH_TEX_SIZE)
+    } else {
+        (textures.get(tri.tex_layer as usize), MESH_TEX_SIZE)
+    };
+    let Some(layer) = layer else {
         return base;
     };
-    if layer.len() < (MESH_TEX_SIZE * MESH_TEX_SIZE * 4) as usize {
+    if layer.len() < (size * size * 4) as usize {
         return base;
     }
     let uv = tri.uv_at(u, v);
-    let n = MESH_TEX_SIZE as f32;
+    let n = size as f32;
     let tx = ((uv[0] - uv[0].floor()) * n).floor().clamp(0.0, n - 1.0) as usize;
     let ty = ((uv[1] - uv[1].floor()) * n).floor().clamp(0.0, n - 1.0) as usize;
-    base * layer[(ty * MESH_TEX_SIZE as usize + tx) * 4 + 3] as f32 / 255.0
+    base * layer[(ty * size as usize + tx) * 4 + 3] as f32 / 255.0
 }
 
 /// CPU ray-BVH intersection inside `cell` (mathematical twin of GPU BVH traversal), without
@@ -633,6 +645,20 @@ pub fn cpu_ray_mesh_in_cell(
 pub fn cpu_ray_mesh_in_cell_textured(
     frame: &MeshGpuFrame,
     textures: &[Vec<u8>],
+    cell: CellId,
+    ray_o: [f32; 3],
+    ray_d: [f32; 3],
+    t_max: f32,
+) -> Option<CpuMeshHit> {
+    cpu_ray_mesh_in_cell_layers(frame, textures, &[], cell, ray_o, ray_d, t_max)
+}
+
+/// Like [`cpu_ray_mesh_in_cell_textured`] with the large texture array too (`large`, indexed
+/// by the bits under [`crate::mesh_texture::MESH_TEX_LARGE_BIT`]), see [`tri_alpha_layers`].
+pub fn cpu_ray_mesh_in_cell_layers(
+    frame: &MeshGpuFrame,
+    textures: &[Vec<u8>],
+    large: &[Vec<u8>],
     cell: CellId,
     ray_o: [f32; 3],
     ray_d: [f32; 3],
@@ -690,7 +716,7 @@ pub fn cpu_ray_mesh_in_cell_textured(
                     continue;
                 };
                 let cutoff = tri.alpha_cutoff();
-                if cutoff > 0.0 && tri_alpha(tri, textures, u, v) < cutoff {
+                if cutoff > 0.0 && tri_alpha_layers(tri, textures, large, u, v) < cutoff {
                     continue;
                 }
                 best_t = t_hit;

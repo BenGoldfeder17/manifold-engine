@@ -79,7 +79,7 @@ COMMANDS:
 
   asset import <file>        Import ANY .glb/.gltf, .png/.jpg/.webp (auto-generates Normal + ORM!), or .wav/.ogg
                              [--as <slug>] [--override <mat_slot>] [--height 1.0] [--music]
-                             [--real-scale (metres -> cells) | --scale <cells per unit>] [--keep-origin]
+                             [--real-scale (metres -> cells) | --scale <cells per unit>] [--keep-origin] [--texture-size 256|1024]
                              [--roughness 0.45] [--metallic 0.0] [--normal-strength 2.0] [--force]
   asset build [recipe.toml]  Compile custom .toml recipes in assets/recipes/ into .glb, .png, or .wav binaries
   asset preview <slug>       Render an instant headless Ultra RT studio preview PNG of any mesh or PBR material
@@ -425,7 +425,7 @@ fn cmd_asset_import(args: &[String]) -> Result<(), String> {
     }
     let o = Opts::parse(
         &args[1..],
-        &["--as", "--override", "--height", "--scale", "--roughness", "--metallic", "--normal-strength"],
+        &["--as", "--override", "--height", "--scale", "--texture-size", "--roughness", "--metallic", "--normal-strength"],
         &["--music", "--force", "--real-scale", "--keep-origin"],
     )?;
     let dir = o.dir();
@@ -452,16 +452,22 @@ fn cmd_asset_import(args: &[String]) -> Result<(), String> {
                 (None, true) => MeshImportOptions::real_scale(),
                 (None, false) => MeshImportOptions::target_height(o.f32("--height")?.unwrap_or(1.0)),
             };
+            match o.u32("--texture-size")? {
+                None | Some(256) => {}
+                Some(1024) => options = options.with_texture_size(1024),
+                Some(other) => return Err(format!("--texture-size must be 256 or 1024, got {other}")),
+            }
             if o.flag("--keep-origin") {
                 options = options.keep_origin();
             }
             let (dest, asset) = import_mesh_file_with_options(&src, &dir, &slug, &options, force)?;
             println!(
-                "Imported 3D model '{}' ({} tris, {} clips, {} textures, height={:.2} cells) -> {}",
+                "Imported 3D model '{}' ({} tris, {} clips, {} textures + {} large, height={:.2} cells) -> {}",
                 asset.id,
                 asset.rest_bvh.tris.len(),
                 asset.clip_count(),
                 asset.textures.len(),
+                asset.large_textures.len(),
                 asset.target_height,
                 dest.display()
             );

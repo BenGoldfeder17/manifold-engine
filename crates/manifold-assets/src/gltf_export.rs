@@ -20,6 +20,7 @@
 use crate::bvh::NO_MESH_TEX;
 use crate::gltf_mesh::{ChannelValues, CoordSpace, Interpolation, MeshAsset, StaticTri};
 use crate::math::{MAT4_IDENTITY, Mat4, mat4_mul, normalize3, srgb_to_linear, unpack_rgba8, unpack_rough_emit};
+use crate::mesh_texture::{LARGE_MESH_TEX_BYTES, LARGE_MESH_TEX_SIZE, MESH_TEX_LARGE_BIT, is_large_layer};
 use serde_json::{Value, json};
 
 #[derive(Default)]
@@ -136,7 +137,7 @@ pub fn export_glb(asset: &MeshAsset) -> Vec<u8> {
     // `asset.import` gives the same mesh and the authored origin and units survive.
     let s = asset.norm_scale;
     let o = asset.norm_offset;
-    let norm: Mat4 = if asset.coord_space == CoordSpace::ManifoldZUp && asset.import.is_default() {
+    let norm: Mat4 = if asset.coord_space == CoordSpace::ManifoldZUp && asset.import.is_default_sizing() {
         [
             [s, 0.0, 0.0, 0.0],
             [0.0, s, 0.0, 0.0],
@@ -213,6 +214,16 @@ pub fn export_glb(asset: &MeshAsset) -> Vec<u8> {
             image_for_layer[layer] = Some(textures.len() - 1);
         }
     }
+    let mut image_for_large: Vec<Option<usize>> = vec![None; asset.large_textures.len()];
+    for (layer, rgba) in asset.large_textures.iter().enumerate() {
+        if rgba.len() == LARGE_MESH_TEX_BYTES {
+            let png = encode_png_rgba(rgba, LARGE_MESH_TEX_SIZE, LARGE_MESH_TEX_SIZE);
+            let view = b.view(&png);
+            images.push(json!({ "bufferView": view, "mimeType": "image/png" }));
+            textures.push(json!({ "source": images.len() - 1, "sampler": 0 }));
+            image_for_large[layer] = Some(textures.len() - 1);
+        }
+    }
     let mut material_index = |key: MatKey, b_mats: &mut Vec<Value>, uses: &mut bool| -> usize {
         if let Some(i) = mat_keys.iter().position(|k| *k == key) {
             return i;
@@ -240,8 +251,13 @@ pub fn export_glb(asset: &MeshAsset) -> Vec<u8> {
             m["alphaMode"] = json!("MASK");
             m["alphaCutoff"] = json!(cutoff);
         }
+        let image = if is_large_layer(key.tex_layer) {
+            image_for_large.get((key.tex_layer & !MESH_TEX_LARGE_BIT) as usize)
+        } else {
+            image_for_layer.get(key.tex_layer as usize)
+        };
         if key.tex_layer != NO_MESH_TEX
-            && let Some(Some(tex)) = image_for_layer.get(key.tex_layer as usize)
+            && let Some(Some(tex)) = image
         {
             m["pbrMetallicRoughness"]["baseColorTexture"] = json!({ "index": tex });
         }
@@ -381,8 +397,8 @@ pub fn export_glb(asset: &MeshAsset) -> Vec<u8> {
     if !images.is_empty() {
         gltf_json["images"] = json!(images);
         gltf_json["textures"] = json!(textures);
-        // Nearest filtering, repeat wrap (matches the GPU's integer texel fetch).
-        gltf_json["samplers"] = json!([{ "magFilter": 9728, "minFilter": 9728, "wrapS": 10497, "wrapT": 10497 }]);
+        // Linear filtering with linear mipmaps, repeat wrap (how the GPU samples base colour).
+        gltf_json["samplers"] = json!([{ "magFilter": 9729, "minFilter": 9987, "wrapS": 10497, "wrapT": 10497 }]);
     }
     if !animations.is_empty() {
         gltf_json["animations"] = json!(animations);
@@ -416,6 +432,7 @@ pub fn export_glb(asset: &MeshAsset) -> Vec<u8> {
 mod tests {
     use crate::bvh::{GpuMeshTri, NO_MESH_TEX};
     use crate::gltf_mesh::*;
+    use crate::mesh_texture::{LARGE_MESH_TEX_BYTES, MESH_TEX_LARGE_BIT, is_large_layer};
     use crate::math::{QUAT_IDENTITY, oct_decode_snorm16, quat_from_axis_angle};
 
     fn assert_same_pose(a: &MeshAsset, b: &MeshAsset, clip: usize, t: f32) {
@@ -440,12 +457,17 @@ mod tests {
             }
             match (x.tex_layer, y.tex_layer) {
                 (NO_MESH_TEX, NO_MESH_TEX) => {}
-                (la, lb) => assert_eq!(
-                    a.textures[(la - a.tex_base) as usize],
-                    b.textures[(lb - b.tex_base) as usize],
-                    "{} tri {i} texture content",
-                    a.id
-                ),
+                (la, lb) => {
+                    fn content(m: &MeshAsset, l: u32) -> &Vec<u8> {
+                        if is_large_layer(l) {
+                            &m.large_textures[((l & !MESH_TEX_LARGE_BIT) - m.large_tex_base) as usize]
+                        } else {
+                            &m.textures[(l - m.tex_base) as usize]
+                        }
+                    }
+                    assert_eq!(is_large_layer(la), is_large_layer(lb), "{} tri {i} array", a.id);
+                    assert!(content(a, la) == content(b, lb), "{} tri {i} texture content", a.id);
+                }
             }
         }
     }
@@ -582,7 +604,7 @@ mod tests {
         let marker = [0.3, -0.3, 0.5]; // a corner of the body box, in the builder's Z-up space
         for sizing in [MeshSizing::TargetHeight(0.9), MeshSizing::RealScale, MeshSizing::Scale(0.37)] {
             for origin in [MeshOrigin::Grounded, MeshOrigin::Authored] {
-                let a = showcase_with(MeshImportOptions { sizing, origin });
+                let a = showcase_with(MeshImportOptions { sizing, origin, ..MeshImportOptions::target_height(1.0) });
                 let b = assert_round_trip(&a);
                 // Exporting the imported (Y-up) mesh again changes nothing either.
                 let c = assert_round_trip(&b);
@@ -592,8 +614,8 @@ mod tests {
                 // starter files stay as they were): its authored space is then the engine space.
                 let yup = [marker[1], marker[2], marker[0]];
                 let want = a.authored_to_local(marker);
-                let checked: &[&MeshAsset] = if a.import.is_default() { &[&c] } else { &[&b, &c] };
-                let yup = if a.import.is_default() { b.local_to_authored(want) } else { yup };
+                let checked: &[&MeshAsset] = if a.import.is_default_sizing() { &[&c] } else { &[&b, &c] };
+                let yup = if a.import.is_default_sizing() { b.local_to_authored(want) } else { yup };
                 for m in checked {
                     let got = m.authored_to_local(yup);
                     assert!((0..3).all(|k| (got[k] - want[k]).abs() < 1e-4), "{sizing:?} {origin:?}: {got:?} vs {want:?}");
@@ -602,6 +624,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn large_texture_layers_round_trip_as_large_layers() {
+        // The arm part uses a 1024x1024 layer; with texture_size 1024 it comes back large, with
+        // the default it comes back as a 256 layer (area-filtered).
+        let mut m = showcase_mesh();
+        let large: Vec<u8> = (0..LARGE_MESH_TEX_BYTES).map(|i| (i / 4 % 251) as u8 | 1).collect();
+        let layer = m.push_large_texture(large.clone()).unwrap();
+        assert_eq!(layer, MESH_TEX_LARGE_BIT);
+        for t in &mut m.parts[1].tris {
+            t.tex_layer = layer;
+        }
+        let a = MeshAsset::finish_full_with_options(
+            m.id, m.category, m.description, m.coord_space, m.nodes, m.parts, m.animations,
+            m.textures, MeshImportOptions::target_height(0.9).with_texture_size(1024),
+        )
+        .with_large_textures(vec![large]);
+        assert!(a.rest_bvh.tris.iter().any(|t| is_large_layer(t.tex_layer)));
+        let b = assert_round_trip(&a);
+        // (Layer 1 is no longer used by any triangle, so it is not imported.)
+        assert_eq!((b.textures.len(), b.large_textures.len()), (1, 1));
+        let small = load_gltf_bytes(a.id.clone(), &a.export_glb_bytes(), 0.9).unwrap();
+        assert_eq!((small.textures.len(), small.large_textures.len()), (2, 0));
+        assert!(small.rest_bvh.tris.iter().all(|t| !is_large_layer(t.tex_layer)));
     }
 
     #[test]

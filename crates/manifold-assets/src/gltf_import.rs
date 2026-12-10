@@ -18,8 +18,10 @@
 //! wrapped, so tiling survives); roughness, metallic, emission (`emissiveFactor` x
 //! `KHR_materials_emissive_strength`) and `alphaMode` (`MASK` cuts out below `alphaCutoff`,
 //! `BLEND` is treated as `MASK` at 0.5) per material; the base-colour texture (sRGB, on the
-//! texture-coordinate set it names) resampled to `256x256` RGBA8; and every animation clip with
-//! its name and interpolation mode.
+//! texture-coordinate set it names) as a `256x256` RGBA8 layer, or with
+//! [`MeshImportOptions::texture_size`] 1024 and an image larger than 256 on a side as a
+//! `1024x1024` large layer (larger images are reduced with an area filter, smaller ones enlarged
+//! nearest-neighbour); and every animation clip with its name and interpolation mode.
 //!
 //! Not imported: skins (skinned meshes come in their bind pose and joint animation does not move
 //! them), morph targets, cameras, lights, normal / occlusion / metallic-roughness textures,
@@ -31,6 +33,7 @@ use crate::gltf_mesh::{
     MeshImportOptions, MeshNode, MeshPart, MeshVertex, StaticTri,
 };
 use crate::math::{linear_to_srgb, pack_rgba_f32, pack_rough_emit};
+use crate::mesh_texture::{LARGE_MESH_TEX_SIZE, MESH_TEX_LARGE_BIT, resample_rgba_box};
 use gltf::mesh::Mode;
 use std::path::Path;
 
@@ -323,7 +326,15 @@ fn image_bytes(
 }
 
 /// Decode (PNG or JPEG, any bit depth or channel count) and resample to `256x256` RGBA8.
+#[cfg(test)]
 fn decode_image_256(bytes: &[u8], limits: &ImportLimits) -> Result<Vec<u8>, String> {
+    decode_image(bytes, limits, false).map(|(rgba, _)| rgba)
+}
+
+/// Decode (PNG or JPEG, any bit depth or channel count) into a square RGBA8 layer: `1024x1024`
+/// when `large` is allowed and the image is larger than 256 on a side, else `256x256`. Larger
+/// images are reduced with an area (box) filter. Returns the layer and whether it is large.
+fn decode_image(bytes: &[u8], limits: &ImportLimits, large: bool) -> Result<(Vec<u8>, bool), String> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| format!("image format: {e}"))?;
@@ -333,10 +344,13 @@ fn decode_image_256(bytes: &[u8], limits: &ImportLimits) -> Result<Vec<u8>, Stri
     lim.max_alloc = Some(limits.max_image_alloc);
     reader.limits(lim);
     let img = reader.decode().map_err(|e| format!("image decode: {e}"))?.to_rgba8();
-    Ok(resample_rgba_256(img.width(), img.height(), img.as_raw()))
+    let is_large = large && img.width().max(img.height()) > MESH_TEX_SIZE;
+    let side = if is_large { LARGE_MESH_TEX_SIZE } else { MESH_TEX_SIZE };
+    Ok((resample_rgba_box(img.width(), img.height(), img.as_raw(), side), is_large))
 }
 
 /// Nearest-neighbour resample of an RGBA8 image to `256x256` (identity for `256x256` input).
+/// The importer itself reduces images with an area filter ([`resample_rgba_box`]).
 pub fn resample_rgba_256(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
     let dst = MESH_TEX_SIZE as usize;
     let mut out = vec![255u8; dst * dst * 4];
@@ -435,11 +449,23 @@ fn import_inner(
         return Err(format!("{} textures (limit {})", used_images.len(), limits.max_images));
     }
     let mut textures: Vec<Vec<u8>> = Vec::with_capacity(used_images.len());
+    let mut large_textures: Vec<Vec<u8>> = Vec::new();
+    // Layer value of each used image: an index into `textures`, or into `large_textures` with
+    // MESH_TEX_LARGE_BIT set.
+    let mut image_layers: Vec<u32> = Vec::with_capacity(used_images.len());
     for &img in &used_images {
         let raw = image_bytes(&doc, img, &buffers, base, limits)?;
-        textures.push(decode_image_256(&raw, limits).map_err(|e| format!("image #{img}: {e}"))?);
+        let (rgba, is_large) = decode_image(&raw, limits, options.wants_large_textures())
+            .map_err(|e| format!("image #{img}: {e}"))?;
+        if is_large {
+            image_layers.push(large_textures.len() as u32 | MESH_TEX_LARGE_BIT);
+            large_textures.push(rgba);
+        } else {
+            image_layers.push(textures.len() as u32);
+            textures.push(rgba);
+        }
     }
-    let layer_of_image = |img: usize| used_images.binary_search(&img).ok().map(|i| i as u32);
+    let layer_of_image = |img: usize| used_images.binary_search(&img).ok().map(|i| image_layers[i]);
 
     // --- Primitives ---
     let mut parts = Vec::new();
@@ -655,7 +681,8 @@ fn import_inner(
         clips,
         textures,
         *options,
-    ))
+    )
+    .with_large_textures(large_textures))
 }
 
 #[cfg(test)]

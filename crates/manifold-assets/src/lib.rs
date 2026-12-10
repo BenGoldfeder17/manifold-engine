@@ -66,7 +66,9 @@ pub use gltf_mesh::{
     builtin_survey_drone, export_glb, load_gltf_bytes, load_gltf_bytes_with_limits,
     load_gltf_from_bytes, load_gltf_from_path, load_gltf_path,
 };
+pub use bvh::{cpu_ray_mesh_in_cell_layers, tri_alpha_layers};
 pub use forge::import_mesh_file_with_options;
+pub use starter::LARGE_MESH_TEXTURE_LAYERS;
 pub use mesh_texture::{
     LARGE_MESH_TEX_BYTES, LARGE_MESH_TEX_SIZE, MESH_TEX_LARGE_BIT, is_large_layer, mip_chain,
     mip_level_count, resample_rgba_box,

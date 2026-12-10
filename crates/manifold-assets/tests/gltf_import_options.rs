@@ -134,9 +134,10 @@ fn default_entries_serialise_without_the_new_keys() {
         real_scale: false,
         scale: None,
         keep_origin: false,
+        texture_size: None,
     };
     let s = toml::to_string(&e).unwrap();
-    for key in ["real_scale", "scale", "keep_origin"] {
+    for key in ["real_scale", "scale", "keep_origin", "texture_size"] {
         assert!(!s.contains(key), "{s}");
     }
     assert_eq!(e.import_options(0.3), MeshImportOptions::target_height(0.8));

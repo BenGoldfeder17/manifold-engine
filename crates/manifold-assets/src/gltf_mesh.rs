@@ -11,6 +11,7 @@ use crate::math::{
     mat4_transform_point, normalize3, oct_encode_snorm16, pack_rgba_f32, pack_rough_emit,
     pack_tri_material, quat_normalize, quat_slerp, sub3,
 };
+use crate::mesh_texture::{LARGE_MESH_TEX_BYTES, MESH_TEX_LARGE_BIT, is_large_layer};
 use std::f32::consts::{PI, TAU};
 
 pub use crate::gltf_export::export_glb;
@@ -59,28 +60,33 @@ pub enum MeshOrigin {
     Authored,
 }
 
-/// Sizing and origin options for importing or finishing a mesh. The defaults
+/// Sizing, origin and texture options for importing or finishing a mesh. The defaults
 /// ([`MeshImportOptions::target_height`]) reproduce the historical import exactly.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MeshImportOptions {
     pub sizing: MeshSizing,
     pub origin: MeshOrigin,
+    /// Side of the layers the base-colour images go into: `256` (the default: the standard
+    /// array) or [`crate::mesh_texture::LARGE_MESH_TEX_SIZE`] (`1024`: images larger than 256
+    /// on a side go into the large array; smaller ones still use 256 layers). Other values are
+    /// taken as 256.
+    pub texture_size: u32,
 }
 
 impl MeshImportOptions {
     /// Scaled to `height` cells and grounded (the historical behaviour).
     pub fn target_height(height: f32) -> Self {
-        Self { sizing: MeshSizing::TargetHeight(height), origin: MeshOrigin::Grounded }
+        Self { sizing: MeshSizing::TargetHeight(height), origin: MeshOrigin::Grounded, texture_size: MESH_TEX_SIZE }
     }
 
     /// Metres to cells, grounded.
     pub fn real_scale() -> Self {
-        Self { sizing: MeshSizing::RealScale, origin: MeshOrigin::Grounded }
+        Self { sizing: MeshSizing::RealScale, ..Self::target_height(1.0) }
     }
 
     /// Authored units times `factor` are cells, grounded.
     pub fn scale(factor: f32) -> Self {
-        Self { sizing: MeshSizing::Scale(factor), origin: MeshOrigin::Grounded }
+        Self { sizing: MeshSizing::Scale(factor), ..Self::target_height(1.0) }
     }
 
     /// The same sizing with the authored origin kept as the pivot.
@@ -89,9 +95,20 @@ impl MeshImportOptions {
         self
     }
 
+    /// The same options with base-colour images kept at `size` (`256` or `1024`).
+    pub fn with_texture_size(mut self, size: u32) -> Self {
+        self.texture_size = size;
+        self
+    }
+
+    /// `true` when images larger than 256 on a side go into large (`1024x1024`) layers.
+    pub fn wants_large_textures(&self) -> bool {
+        self.texture_size >= crate::mesh_texture::LARGE_MESH_TEX_SIZE
+    }
+
     /// `true` for target-height sizing with a grounded origin (what the loaders without options
-    /// do).
-    pub fn is_default(&self) -> bool {
+    /// do), whatever the texture size.
+    pub fn is_default_sizing(&self) -> bool {
         matches!(self.sizing, MeshSizing::TargetHeight(_)) && self.origin == MeshOrigin::Grounded
     }
 }
@@ -229,7 +246,8 @@ pub struct MeshVertex {
 #[derive(Clone, Copy, Debug)]
 pub struct StaticTri {
     pub indices: [u32; 3],
-    /// Index into [`MeshAsset::textures`], or [`NO_MESH_TEX`].
+    /// Index into [`MeshAsset::textures`]; with [`crate::mesh_texture::MESH_TEX_LARGE_BIT`] set,
+    /// the other bits index [`MeshAsset::large_textures`]; or [`NO_MESH_TEX`].
     pub tex_layer: u32,
     /// sRGB-encoded base colour and alpha (RGBA8), multiplied with the texture.
     pub rgba: u32,
@@ -266,6 +284,12 @@ pub struct MeshAsset {
     /// legacy loaders that append to a caller-provided list). When `textures` is empty, triangle
     /// layers are taken as absolute GPU layers plus this offset.
     pub tex_base: u32,
+    /// The mesh's own `1024x1024` RGBA8 layers for the large texture array; a triangle whose
+    /// `tex_layer` has [`crate::mesh_texture::MESH_TEX_LARGE_BIT`] set indexes this list.
+    pub large_textures: Vec<Vec<u8>>,
+    /// Offset of `large_textures[0]` in the GPU large texture array (set by
+    /// `AssetRegistry::add_mesh`, like [`MeshAsset::tex_base`]).
+    pub large_tex_base: u32,
     /// Offset added to an authored point, after the axis change, before [`MeshAsset::norm_scale`].
     ///
     /// The full chain from the file's coordinate space (glTF Y-up scene space after the node
@@ -424,6 +448,8 @@ impl MeshAsset {
             animations,
             textures,
             tex_base: 0,
+            large_textures: Vec::new(),
+            large_tex_base: 0,
             norm_offset: [0.0; 3],
             norm_scale: 1.0,
             target_height: match options.sizing {
@@ -700,6 +726,9 @@ impl MeshAsset {
                 };
                 let tex_layer = if st.tex_layer == NO_MESH_TEX {
                     NO_MESH_TEX
+                } else if is_large_layer(st.tex_layer) {
+                    let local = st.tex_layer & !MESH_TEX_LARGE_BIT;
+                    local.saturating_add(self.large_tex_base).min(!MESH_TEX_LARGE_BIT - 1) | MESH_TEX_LARGE_BIT
                 } else {
                     st.tex_layer.saturating_add(self.tex_base)
                 };
@@ -736,6 +765,27 @@ impl MeshAsset {
         }
         self.textures.push(rgba);
         Ok((self.textures.len() - 1) as u32)
+    }
+
+    /// Append a `1024x1024` RGBA8 layer for the large texture array and return the value to
+    /// give [`PartBuilder::set_texture`] (its local index with
+    /// [`crate::mesh_texture::MESH_TEX_LARGE_BIT`] set).
+    pub fn push_large_texture(&mut self, rgba: Vec<u8>) -> Result<u32, String> {
+        if rgba.len() != LARGE_MESH_TEX_BYTES {
+            return Err(format!(
+                "large mesh texture layers must be 1024x1024 RGBA8 ({LARGE_MESH_TEX_BYTES} bytes), got {} bytes",
+                rgba.len()
+            ));
+        }
+        self.large_textures.push(rgba);
+        Ok((self.large_textures.len() - 1) as u32 | MESH_TEX_LARGE_BIT)
+    }
+
+    /// The same mesh with `large` as its large texture layers (for builders that pick layer
+    /// indices with [`crate::mesh_texture::MESH_TEX_LARGE_BIT`] before finishing the mesh).
+    pub fn with_large_textures(mut self, large: Vec<Vec<u8>>) -> Self {
+        self.large_textures = large;
+        self
     }
 }
 

@@ -12,6 +12,9 @@
 use crate::atlas::{AtlasImage, decal_atlas, decor_atlas, sprite_atlas};
 use crate::bvh::{MeshGpuFrame, append_bvh_to_frame, place_bvh_instance_in_world};
 use crate::gltf_mesh::{MeshAsset, MeshImportOptions, MeshOrigin, MeshSizing, load_gltf_path_with_options};
+use crate::mesh_texture::{
+    LARGE_MESH_TEX_BYTES, LARGE_MESH_TEX_SIZE, MESH_TEX_LARGE_BIT, is_large_layer, resample_rgba_box,
+};
 use crate::materials::{MaterialAssetDef, bake_pbr_texture_maps, builtin_material_defs};
 use crate::mesh_catalog::builtin_mesh_catalog;
 use crate::starter_ext::{
@@ -49,6 +52,10 @@ use std::path::{Path, PathBuf};
 /// metres become cells, one cell being `CELL_METERS` = 2 m), otherwise `target_height`; and
 /// `keep_origin = true` (the authored origin stays the pivot instead of the model being grounded
 /// and centred). See [`MeshManifestEntry::import_options`].
+///
+/// Optional `texture_size = 1024`: base-colour images larger than 256 on a side stay at
+/// `1024x1024` in the large texture array (see [`LARGE_MESH_TEXTURE_LAYERS`]); without it every
+/// image is reduced to `256x256`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MeshManifestEntry {
     pub id: String,
@@ -68,6 +75,8 @@ pub struct MeshManifestEntry {
     pub scale: Option<f32>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep_origin: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub texture_size: Option<u32>,
 }
 
 impl MeshManifestEntry {
@@ -86,10 +95,10 @@ impl MeshManifestEntry {
             ),
         };
         let origin = if self.keep_origin { MeshOrigin::Authored } else { MeshOrigin::Grounded };
-        MeshImportOptions { sizing, origin }
+        MeshImportOptions { sizing, origin, texture_size: self.texture_size.unwrap_or(crate::bvh::MESH_TEX_SIZE) }
     }
 
-    /// Set the sizing / origin keys from `options` (`target_height` is left alone).
+    /// Set the sizing / origin / texture-size keys from `options` (`target_height` is left alone).
     pub fn set_import_options(&mut self, options: &MeshImportOptions) {
         self.real_scale = options.sizing == MeshSizing::RealScale;
         self.scale = match options.sizing {
@@ -97,6 +106,7 @@ impl MeshManifestEntry {
             _ => None,
         };
         self.keep_origin = options.origin == MeshOrigin::Authored;
+        self.texture_size = options.wants_large_textures().then_some(crate::LARGE_MESH_TEX_SIZE);
     }
 }
 
@@ -181,6 +191,11 @@ pub const MAX_MESH_TEXTURE_LAYERS: usize = MAX_TEXTURE_LAYERS;
 /// Above [`BASELINE_TEXTURE_LAYERS`] this needs a GPU with more texture-array layers; on a
 /// 256-layer device the renderer keeps the first 85 slots and warns.
 pub const MAX_CUSTOM_PBR_LAYERS: usize = 3 * 128;
+/// Most `1024x1024` layers the large mesh texture array holds (the registry's default
+/// [`AssetRegistry::large_texture_capacity`]). The GPU array grows with use: each layer takes
+/// 4 MiB, about 5.3 MiB with its mips, so a full array is about 341 MiB. Layers beyond the
+/// capacity are stored as `256x256` layers with a warning.
+pub const LARGE_MESH_TEXTURE_LAYERS: usize = 64;
 
 /// Side-car metadata of a custom PBR slot override, stored next to its maps as
 /// `assets/textures/custom/<slot>.toml`.
@@ -223,6 +238,11 @@ pub struct AssetRegistry {
     /// Problems found while loading (files skipped, limits reached); each is also printed once.
     pub warnings: Vec<String>,
     mesh_textures_revision: u64,
+    /// `1024x1024` RGBA8 layers of the large mesh texture array (each mesh's own layers start at
+    /// its `large_tex_base`); at most [`AssetRegistry::large_texture_capacity`] of them.
+    pub large_mesh_textures: Vec<Vec<u8>>,
+    large_mesh_textures_revision: u64,
+    large_texture_capacity: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -254,6 +274,9 @@ impl AssetRegistry {
             custom_pbr_emissive: [[0.0; 4]; 128],
             warnings: Vec::new(),
             mesh_textures_revision: 0,
+            large_mesh_textures: Vec::new(),
+            large_mesh_textures_revision: 0,
+            large_texture_capacity: LARGE_MESH_TEXTURE_LAYERS,
         }
     }
 
@@ -462,13 +485,18 @@ impl AssetRegistry {
 
     /// Add (or, with `replace`, replace) a mesh at runtime without going through files. The mesh's
     /// own [`MeshAsset::textures`] are appended to [`AssetRegistry::mesh_textures`] and its
-    /// `tex_base` set to where they start; a mesh with no textures of its own keeps its `tex_base`
-    /// and its triangle layers must then name existing GPU layers (e.g. from
-    /// [`AssetRegistry::add_texture_layer`]). Returns the mesh index.
+    /// `tex_base` set to where they start, and likewise its [`MeshAsset::large_textures`] to
+    /// [`AssetRegistry::large_mesh_textures`] (`large_tex_base`). Large layers beyond
+    /// [`AssetRegistry::large_texture_capacity`] are reduced to `256x256` layers (area filter)
+    /// with a warning in [`AssetRegistry::warnings`]. A mesh with no texture layers of its own
+    /// keeps its bases and its triangle layers must then name existing GPU layers (e.g. from
+    /// [`AssetRegistry::add_texture_layer`] / [`AssetRegistry::add_large_texture_layer`]).
+    /// Returns the mesh index.
     ///
     /// Errors: the id exists and `replace` is false; the texture layers would exceed
-    /// [`MAX_MESH_TEXTURE_LAYERS`]; a triangle names a layer that does not exist; more than 65 535
-    /// meshes. Layers of a replaced mesh stay in the array (unused).
+    /// [`MAX_MESH_TEXTURE_LAYERS`]; a layer has the wrong size; a triangle names a layer that
+    /// does not exist; more than 65 535 meshes. Layers of a replaced mesh stay in the arrays
+    /// (unused).
     pub fn add_mesh(&mut self, mut mesh: MeshAsset, replace: bool) -> Result<u16, String> {
         let existing = self.mesh_lookup.get(&mesh.id).copied();
         if existing.is_some() && !replace {
@@ -477,15 +505,22 @@ impl AssetRegistry {
         if existing.is_none() && self.meshes.len() >= u16::MAX as usize {
             return Err("the registry holds the maximum of 65535 meshes".into());
         }
-        if mesh.textures.is_empty() {
-            let max_layer = mesh
-                .parts
-                .iter()
-                .flat_map(|p| p.tris.iter())
-                .filter(|t| t.tex_layer != crate::bvh::NO_MESH_TEX)
-                .map(|t| t.tex_layer as u64 + mesh.tex_base as u64)
-                .max();
-            if let Some(l) = max_layer
+        if let Some(bad) = mesh.large_textures.iter().find(|t| t.len() != LARGE_MESH_TEX_BYTES) {
+            return Err(format!("mesh '{}' has a large texture layer of {} bytes (expected 1024x1024 RGBA8)", mesh.id, bad.len()));
+        }
+        if mesh.textures.is_empty() && mesh.large_textures.is_empty() {
+            let used = |large: bool| {
+                mesh.parts
+                    .iter()
+                    .flat_map(|p| p.tris.iter())
+                    .filter(|t| t.tex_layer != crate::bvh::NO_MESH_TEX && is_large_layer(t.tex_layer) == large)
+                    .map(|t| match large {
+                        true => (t.tex_layer & !MESH_TEX_LARGE_BIT) as u64 + mesh.large_tex_base as u64,
+                        false => t.tex_layer as u64 + mesh.tex_base as u64,
+                    })
+                    .max()
+            };
+            if let Some(l) = used(false)
                 && l >= self.mesh_textures.len() as u64
             {
                 return Err(format!(
@@ -494,7 +529,20 @@ impl AssetRegistry {
                     self.mesh_textures.len()
                 ));
             }
+            if let Some(l) = used(true)
+                && l >= self.large_mesh_textures.len() as u64
+            {
+                return Err(format!(
+                    "mesh '{}' uses large texture layer {l} but only {} large layers exist",
+                    mesh.id,
+                    self.large_mesh_textures.len()
+                ));
+            }
         } else {
+            let free_large = self.large_texture_capacity.saturating_sub(self.large_mesh_textures.len());
+            if mesh.large_textures.len() > free_large {
+                self.demote_large_layers(&mut mesh, free_large);
+            }
             if self.mesh_textures.len() + mesh.textures.len() > MAX_MESH_TEXTURE_LAYERS {
                 return Err(format!(
                     "mesh '{}' needs {} texture layers but only {} of {MAX_MESH_TEXTURE_LAYERS} are free",
@@ -507,10 +555,17 @@ impl AssetRegistry {
                 return Err(format!("mesh '{}' has a texture layer of {} bytes (expected 256x256 RGBA8)", mesh.id, bad.len()));
             }
             mesh.tex_base = self.mesh_textures.len() as u32;
-            // The cached rest pose holds absolute layers: rebuild it for the new base.
+            mesh.large_tex_base = self.large_mesh_textures.len() as u32;
+            // The cached rest pose holds absolute layers: rebuild it for the new bases.
             mesh.rest_bvh = mesh.compute_rest_bvh();
-            self.mesh_textures.extend(mesh.textures.iter().cloned());
-            self.mesh_textures_revision += 1;
+            if !mesh.textures.is_empty() {
+                self.mesh_textures.extend(mesh.textures.iter().cloned());
+                self.mesh_textures_revision += 1;
+            }
+            if !mesh.large_textures.is_empty() {
+                self.large_mesh_textures.extend(mesh.large_textures.iter().cloned());
+                self.large_mesh_textures_revision += 1;
+            }
         }
         let idx = match existing {
             Some(i) => {
@@ -542,6 +597,77 @@ impl AssetRegistry {
         self.mesh_textures.push(rgba);
         self.mesh_textures_revision += 1;
         Ok((self.mesh_textures.len() - 1) as u32)
+    }
+
+    /// Append one `1024x1024` RGBA8 layer to the large mesh texture array and return the value
+    /// a triangle's `tex_layer` should hold: the layer index with
+    /// [`crate::mesh_texture::MESH_TEX_LARGE_BIT`] set. When the large array is at
+    /// [`AssetRegistry::large_texture_capacity`], the picture is reduced to a `256x256` layer
+    /// instead (area filter, with a warning in [`AssetRegistry::warnings`]) and that layer's
+    /// plain index is returned. Errors: wrong byte size, or no room in either array.
+    pub fn add_large_texture_layer(&mut self, rgba: Vec<u8>) -> Result<u32, String> {
+        if rgba.len() != LARGE_MESH_TEX_BYTES {
+            return Err(format!(
+                "large texture layers must be 1024x1024 RGBA8 ({LARGE_MESH_TEX_BYTES} bytes), got {} bytes",
+                rgba.len()
+            ));
+        }
+        if self.large_mesh_textures.len() < self.large_texture_capacity {
+            self.large_mesh_textures.push(rgba);
+            self.large_mesh_textures_revision += 1;
+            return Ok((self.large_mesh_textures.len() - 1) as u32 | MESH_TEX_LARGE_BIT);
+        }
+        let small = resample_rgba_box(LARGE_MESH_TEX_SIZE, LARGE_MESH_TEX_SIZE, &rgba, crate::bvh::MESH_TEX_SIZE);
+        let layer = self.add_texture_layer(small)?;
+        self.warn(format!(
+            "large texture layer did not fit the large texture array ({} layers); stored as 256x256 layer {layer}",
+            self.large_texture_capacity
+        ));
+        Ok(layer)
+    }
+
+    /// Counter bumped whenever [`AssetRegistry::large_mesh_textures`] changes (see
+    /// [`AssetRegistry::mesh_textures_revision`]).
+    pub fn large_mesh_textures_revision(&self) -> u64 {
+        self.large_mesh_textures_revision
+    }
+
+    /// Most layers the large mesh texture array may hold ([`LARGE_MESH_TEXTURE_LAYERS`] unless
+    /// lowered with [`AssetRegistry::set_large_texture_capacity`]).
+    pub fn large_texture_capacity(&self) -> usize {
+        self.large_texture_capacity
+    }
+
+    /// Lower (or restore, up to [`LARGE_MESH_TEXTURE_LAYERS`]) the large-array capacity used for
+    /// meshes and layers added from now on; layers already held stay.
+    pub fn set_large_texture_capacity(&mut self, layers: usize) {
+        self.large_texture_capacity = layers.min(LARGE_MESH_TEXTURE_LAYERS);
+    }
+
+    /// Move `mesh`'s large layers `keep..` into `256x256` layers of its own (area filter) and
+    /// point its triangles at them, with a warning per layer.
+    fn demote_large_layers(&mut self, mesh: &mut MeshAsset, keep: usize) {
+        let moved = mesh.large_textures.split_off(keep);
+        let first_small = mesh.textures.len() as u32;
+        for rgba in &moved {
+            mesh.textures.push(resample_rgba_box(LARGE_MESH_TEX_SIZE, LARGE_MESH_TEX_SIZE, rgba, crate::bvh::MESH_TEX_SIZE));
+        }
+        for t in mesh.parts.iter_mut().flat_map(|p| p.tris.iter_mut()) {
+            if is_large_layer(t.tex_layer) {
+                let i = t.tex_layer & !MESH_TEX_LARGE_BIT;
+                if i as usize >= keep {
+                    t.tex_layer = first_small + (i - keep as u32);
+                }
+            }
+        }
+        if !moved.is_empty() {
+            self.warn(format!(
+                "mesh '{}': {} large texture layer(s) did not fit the large texture array ({} layers); stored as 256x256 layers",
+                mesh.id,
+                moved.len(),
+                self.large_texture_capacity
+            ));
+        }
     }
 
     /// Build a per-frame [`MeshGpuFrame`] for GPU & CPU ray tracing from active world placements
@@ -662,6 +788,7 @@ pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, Stri
             real_scale: false,
             scale: None,
             keep_origin: false,
+            texture_size: None,
         });
     }
 
