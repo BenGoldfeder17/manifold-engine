@@ -332,19 +332,24 @@ pub fn tick_game<G: ManifoldGame + ?Sized>(game: &mut G, input: PlayerInput, dt:
 /// input). [`ManifoldGame::before_step_players`] gets one input per player in the session (at
 /// least one) and may rewrite them, then [`manifold_gameplay::GameSession::step_players`],
 /// [`ManifoldGame::on_tick`] and [`ManifoldGame::on_level_loaded`] run as in `tick_game`, which
-/// is this function with player 0's input alone.
+/// is this function with player 0's input alone. When the level changed and the new session
+/// has fewer players than the old one had (a game that builds a new session itself, without a
+/// [`manifold_gameplay::LevelManager`]), the missing guests are added
+/// ([`ensure_local_players`]) before `on_level_loaded`, so the hook sees every player.
 pub fn tick_game_players<G: ManifoldGame + ?Sized>(
     game: &mut G,
     inputs: &[PlayerInput],
     dt: f32,
 ) -> SessionStepOut {
     let gen_before = game.world_generation();
+    let players_before = game.session().player_count();
     let mut inputs = inputs.to_vec();
-    inputs.resize(game.session().player_count().max(1), PlayerInput::default());
+    inputs.resize(players_before.max(1), PlayerInput::default());
     game.before_step_players(&mut inputs, dt);
     let out = game.session_mut().step_players(&inputs, dt);
     game.on_tick(&out.events, dt);
     if game.world_generation() != gen_before {
+        ensure_local_players(game, players_before);
         game.on_level_loaded();
     }
     out
