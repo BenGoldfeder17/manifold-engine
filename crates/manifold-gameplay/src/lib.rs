@@ -296,6 +296,11 @@ pub struct CharacterController {
     /// gets no input and is not targeted; [`GameSession::revive_player`] stands it up again.
     /// Never set in a single-player session.
     pub down: bool,
+    /// Local multiplayer: a guest's own throw cooldown and jump-pad cooldowns (one per entry of
+    /// `PhysicsWorld::fields`) while it is not acting. The session and the physics world keep
+    /// those of the player in the `player` field; a guest's are swapped in for its turn.
+    throw_cooldown: f32,
+    pad_cooldowns: Vec<f32>,
 }
 
 impl CharacterController {
@@ -331,6 +336,8 @@ impl CharacterController {
             weapon_events: Vec::new(),
             weapon_sfx: Vec::new(),
             down: false,
+            throw_cooldown: 0.0,
+            pad_cooldowns: Vec::new(),
         };
         c.sync_ammo_out();
         c

@@ -414,7 +414,9 @@ impl GameSession {
             } else {
                 std::mem::swap(&mut self.player, &mut self.guests[i - 1]);
                 self.acting_player = i;
+                self.swap_turn_timers();
                 let noise = self.step_player_controls(&input, dt, events, raw_sounds, dirty_cells);
+                self.swap_turn_timers();
                 self.acting_player = 0;
                 std::mem::swap(&mut self.player, &mut self.guests[i - 1]);
                 noise
@@ -423,6 +425,20 @@ impl GameSession {
             spans.push((i, start..events.len()));
         }
         (noises, spans)
+    }
+
+    /// Swap the per-player timers the controls step keeps outside the controller (the throw
+    /// cooldown in the session, each jump pad's `player_cooldown` in the physics world) with the
+    /// ones stored in the controller in the `player` field. Called around a guest's turn, so
+    /// every player has its own cooldowns, each counted down once per frame in its own turn;
+    /// player 0's stay where they always were.
+    fn swap_turn_timers(&mut self) {
+        std::mem::swap(&mut self.throw_cooldown, &mut self.player.throw_cooldown);
+        let pads = &mut self.player.pad_cooldowns;
+        pads.resize(self.physics.fields.len(), 0.0);
+        for (field, own) in self.physics.fields.iter_mut().zip(pads.iter_mut()) {
+            std::mem::swap(&mut field.player_cooldown, own);
+        }
     }
 
     /// Every player's body for the physics step.

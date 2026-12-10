@@ -16,7 +16,10 @@ pub struct ForceField {
     pub strength: f32,
     pub direction: [f32; 3],
     pub enabled: bool,
-    /// Per-field anti-retrigger cooldown for player jump pads.
+    /// Per-field anti-retrigger cooldown for player jump pads (set and counted down by
+    /// [`crate::PhysicsWorld::sample_player_environment`]). It belongs to the player being
+    /// sampled: with local guests, `manifold-gameplay` swaps each guest's own cooldowns in for
+    /// its turn, so this holds player 0's between turns.
     #[serde(default)]
     pub player_cooldown: f32,
 }

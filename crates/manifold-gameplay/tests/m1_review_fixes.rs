@@ -4,13 +4,16 @@
 //! in triggers, pushes and blasts. Single-player behaviour is covered by the weapon trace test
 //! and the playtests; these tests need guests.
 
+use std::collections::BTreeSet;
+
 use manifold_assets::AssetRegistry;
 use manifold_core::builder::WorldBuilder;
 use manifold_core::consts::mat;
 use manifold_core::blueprint::LevelBlueprint;
 use manifold_core::view::{GameStatus, PostProfile};
 use manifold_core::world::{
-    ActorPhysicsDef, ActorSpawnDef, DialogueChoiceDef, DialogueNodeDef, EventRuleDef, LevelMeta,
+    ActorPhysicsDef, ActorSpawnDef, DialogueChoiceDef, DialogueNodeDef, EventRuleDef,
+    ForceFieldDef, ForceFieldKind, LevelMeta,
     NpcBehavior, NpcDisposition, NpcRole, NpcSpawnDef, NpcTuning, Pose, RuleAction,
     RuleCondition, World,
 };
@@ -376,4 +379,75 @@ fn a_guests_choice_picked_through_the_ui_acts_on_the_guest() {
     assert_eq!(s.dialogue_player, 1, "the follow-up text goes to the guest");
     let ui1 = s.build_ui_context_for_player(1, Vec::new(), UiSettingsSnapshot::default(), None);
     assert!(ui1.dialogue.is_some(), "and is in the guest's HUD");
+}
+
+// ---- Finding 5: per-player throw and jump-pad cooldowns -----------------------------------------
+
+/// Orbs player 0 throws in 60 frames of holding throw, with `guests` idle guests in the session.
+fn orbs_thrown_by_player_0(guests: usize) -> usize {
+    let (world, _) = open_room(6, 3, LevelMeta::default());
+    let mut s = session(world);
+    for i in 1..=guests {
+        let spawn = s.default_guest_spawn(i);
+        s.add_guest(spawn).unwrap();
+    }
+    let mut inputs = vec![idle(); 1 + guests];
+    inputs[0] = PlayerInput { throw_prop: true, ..idle() };
+    let mut seen = BTreeSet::new();
+    for _ in 0..60 {
+        s.step_players(&inputs, DT);
+        seen.extend(s.physics.bodies.iter().filter(|b| b.tag == "bouncy_orb").map(|b| b.id));
+    }
+    seen.len()
+}
+
+#[test]
+fn a_players_throw_rate_does_not_depend_on_how_many_players_there_are() {
+    let one = orbs_thrown_by_player_0(0);
+    // A throw every 0.35 s; a throw that finds an orb just ahead kicks it instead of making a
+    // new one, so one player alone ends up with 2 orbs in this room.
+    assert_eq!(one, 2, "single-player throw rate");
+    assert_eq!(orbs_thrown_by_player_0(1), one, "two players");
+    assert_eq!(orbs_thrown_by_player_0(3), one, "four players");
+}
+
+#[test]
+fn two_players_throwing_on_the_same_frame_throw_two_orbs() {
+    let (world, _) = open_room(6, 3, LevelMeta::default());
+    let mut s = session(world);
+    let spawn = s.default_guest_spawn(1);
+    s.add_guest(spawn).unwrap();
+    let throw = PlayerInput { throw_prop: true, ..idle() };
+    s.step_players(&[throw, throw], DT);
+    assert_eq!(s.physics.bodies.iter().filter(|b| b.tag == "bouncy_orb").count(), 2);
+}
+
+#[test]
+fn two_players_on_one_jump_pad_are_both_launched() {
+    let (world, _) = open_room(3, 3, LevelMeta {
+        force_fields: vec![ForceFieldDef {
+            id: "pad".into(),
+            kind: ForceFieldKind::JumpPad,
+            cell: 0,
+            pos: [0.5, 0.5, 0.0],
+            radius: 0.5,
+            height: 0.3,
+            strength: 8.0,
+            direction: [0.0, 0.0, 1.0],
+        }],
+        ..LevelMeta::default()
+    });
+    let mut s = session(world);
+    place(&mut s, 0, Pose::new(0, 0.4, 0.5, 0.0));
+    s.add_guest(Pose::new(0, 0.6, 0.5, 0.0)).unwrap();
+    let out = s.step_players(&[idle(), idle()], DT);
+    let launched: Vec<Option<usize>> = out
+        .events
+        .iter()
+        .zip(&out.event_players)
+        .filter(|(e, _)| matches!(e, GameEvent::JumpPadLaunched { .. }))
+        .map(|(_, p)| *p)
+        .collect();
+    assert_eq!(launched, vec![Some(0), Some(1)], "{:?}", out.events);
+    assert!(s.player(0).phys.vel[2] > 1.0 && s.player(1).phys.vel[2] > 1.0);
 }
