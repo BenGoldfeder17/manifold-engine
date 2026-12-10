@@ -257,24 +257,62 @@ fn the_default_weapon_reproduces_the_old_plasma_bolt_frame_by_frame() {
     ] {
         assert!(got.contains(needle), "the trace never shows {needle}");
     }
+    let platform = format!(
+        "# recorded on {}-{}",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
     if std::env::var_os("MANIFOLD_BLESS_WEAPON_TRACE").is_some() {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, &got).unwrap();
+        std::fs::write(&path, format!("{platform}\n{got}")).unwrap();
         return;
     }
-    let want = std::fs::read_to_string(&path)
+    let raw = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))
         .replace('\r', "");
+    let (header, want) = raw.split_once('\n').unwrap();
+    // `sin`/`cos`/`atan2` come from the platform's maths library, so floats are compared
+    // bit for bit only on the platform the trace was recorded on (see AGENTS.md section 5).
+    let exact = header == platform;
     let mut frame = "start";
     for (n, (w, g)) in want.lines().zip(got.lines()).enumerate() {
         if w.starts_with('f') {
             frame = w;
         }
-        assert_eq!(w, g, "trace differs at line {} ({frame})", n + 1);
+        if exact {
+            assert_eq!(w, g, "trace differs at line {} ({frame})", n + 1);
+        } else {
+            assert!(
+                lines_match_approx(w, g),
+                "trace differs at line {} ({frame}):\n want {w}\n  got {g}",
+                n + 1
+            );
+        }
     }
     assert_eq!(
         want.lines().count(),
         got.lines().count(),
         "trace length differs"
     );
+}
+
+/// Same words and integers, floats within 1e-3 (relative above 1).
+fn lines_match_approx(a: &str, b: &str) -> bool {
+    let split = |s: &str| -> Vec<String> {
+        s.split(|c: char| c.is_whitespace() || "[](){},=:".contains(c))
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    let (ta, tb) = (split(a), split(b));
+    ta.len() == tb.len()
+        && ta.iter().zip(&tb).all(|(x, y)| {
+            if x.parse::<i128>().is_ok() {
+                return x == y;
+            }
+            match (x.parse::<f64>(), y.parse::<f64>()) {
+                (Ok(fx), Ok(fy)) => (fx - fy).abs() <= 1e-3 * fx.abs().max(1.0),
+                _ => x == y,
+            }
+        })
 }
