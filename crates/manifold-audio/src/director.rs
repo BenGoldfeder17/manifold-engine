@@ -1109,6 +1109,8 @@ impl AudioCenter {
         d.pending = None;
         d.stingers_due = [None; MAX_PENDING_STINGERS];
         d.current = None;
+        // Logged state indices belong to the old score.
+        d.log_count = 0;
         d.music_lp_on = score.mix.iter().any(|m| m.target == MixTarget::MusicLowpass);
         d.master_lp_on = score.mix.iter().any(|m| m.target == MixTarget::MasterLowpass);
         d.mix_gain = [1.0; 5];
@@ -1323,9 +1325,11 @@ impl AudioCenter {
     }
 
     /// The level `level_id` was loaded: its `[levels.<id>]` state (or `initial_state`)
-    /// becomes the base state and zone / proximity bindings start over.
+    /// becomes the base state, zone / proximity bindings start over and quantized stingers of
+    /// the old level that have not started are dropped.
     pub fn on_level_loaded(&mut self, level_id: &str) {
         let d = &mut self.director;
+        d.stingers_due = [None; MAX_PENDING_STINGERS];
         let s = d.score.levels.get(level_id).copied().or(d.score.initial);
         d.base = s;
         for a in &mut d.binding_active {
@@ -1813,10 +1817,12 @@ impl AudioCenter {
         }
     }
 
-    /// `stop_music`: silence, forget auto rules and pending switches.
+    /// `stop_music`: silence, forget auto rules, pending switches and quantized stingers that
+    /// have not started.
     pub(crate) fn director_stop(&mut self, fade_out_secs: f32) {
         self.director.auto_active = None;
         self.director.pending = None;
+        self.director.stingers_due = [None; MAX_PENDING_STINGERS];
         self.director.current = None;
         self.music_deck.stop(fade_out_secs);
     }

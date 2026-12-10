@@ -253,3 +253,52 @@ fn timeline_fades_must_be_finite_and_in_range() {
     }
     assert!(TimelineFile::from_toml_str("seconds = 1.0\n[[cue]]\nat = 0.0\nstate_now = \"a\"\nfade = 2.5\n").is_ok());
 }
+
+// ---------------------------------------------------------------------------------------------
+// Finding 11: installing a score clears the transition log; stop_music and a level load drop
+// quantized stingers that have not started yet.
+
+#[test]
+fn installing_a_score_starts_a_new_transition_log() {
+    let mut ac = center();
+    ac.load_score_toml(TWO_DC_STATES, "first").unwrap();
+    render(&mut ac, 1_000);
+    ac.set_music_state_now("b", 0.0).unwrap();
+    render(&mut ac, 1_000);
+    // In the second score `x` sorts first: an old entry for index 0 would be named `x`.
+    ac.load_score_toml("[states.x]\ntrack = \"dc\"\n[states.y]\ntrack = \"dc_other\"\n[score]\ninitial_state = \"y\"\n", "second")
+        .unwrap();
+    let log = ac.music_transition_log();
+    assert!(!log.iter().any(|(_, s)| s == "x" || s == "a"), "entries of the old score remain: {log:?}");
+    assert_eq!(log.last().map(|(_, s)| s.as_str()), Some("y"));
+}
+
+const STINGER_SCORE: &str = r#"
+[tracks.dc]
+bpm = 120
+[states.a]
+track = "dc"
+[stingers.hit]
+clip = "blip_a"
+sync = "bar"
+[score]
+initial_state = "a"
+"#;
+
+#[test]
+fn stop_music_and_a_level_load_drop_waiting_stingers() {
+    for how in ["stop_music", "level"] {
+        let mut ac = center();
+        ac.load_score_toml(STINGER_SCORE, "test").unwrap();
+        render(&mut ac, 5_000);
+        ac.fire_stinger("hit").unwrap();
+        assert_eq!(ac.inspect().active_voices, 0, "the stinger waits for the bar at 16000");
+        match how {
+            "stop_music" => ac.stop_music(0.0),
+            _ => ac.on_level_loaded("next_level"),
+        }
+        let out = render(&mut ac, 12_000); // frames 5000..17000
+        let (before, at) = (out[15_990 - 5_000], out[16_010 - 5_000]);
+        assert!((at - before).abs() < 1e-6, "{how}: the old stinger still played on the bar ({before} -> {at})");
+    }
+}
