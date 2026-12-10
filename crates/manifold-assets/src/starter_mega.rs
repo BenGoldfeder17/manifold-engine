@@ -661,6 +661,7 @@ pub fn starter_physics_proving_grounds_blueprint() -> LevelBlueprint {
                 flip: false,
                 dz: 0.0,
                 one_way: false,
+                visuals: None,
             },
             ConnectionBlueprint {
                 from_room: "kinetic_atrium".into(),
@@ -674,6 +675,7 @@ pub fn starter_physics_proving_grounds_blueprint() -> LevelBlueprint {
                 flip: false,
                 dz: 0.0,
                 one_way: false,
+                visuals: None,
             },
             ConnectionBlueprint {
                 from_room: "kinetic_atrium".into(),
@@ -687,6 +689,7 @@ pub fn starter_physics_proving_grounds_blueprint() -> LevelBlueprint {
                 flip: false,
                 dz: 0.0,
                 one_way: false,
+                visuals: None,
             },
             // Non-Euclidean Möbius mirror portal linking the Ice Lane directly into the Low-G Dome!
             ConnectionBlueprint {
@@ -701,6 +704,7 @@ pub fn starter_physics_proving_grounds_blueprint() -> LevelBlueprint {
                 flip: true,
                 dz: 0.0,
                 one_way: false,
+                visuals: None,
             },
         ],
         exits: vec![ExitBlueprint {
@@ -708,6 +712,7 @@ pub fn starter_physics_proving_grounds_blueprint() -> LevelBlueprint {
             side: CardinalSide::North,
             offset: 2,
             exit_sign: true,
+            visuals: None,
         }],
         signs: vec![
             WallSignBlueprint { room: "kinetic_atrium".into(), side: CardinalSide::North, offset: 0, decor: "lab_chart".into(), seed: 0 },
@@ -1363,6 +1368,7 @@ pub fn starter_zen_garden_blueprint() -> LevelBlueprint {
                 flip: false,
                 dz: 0.0,
                 one_way: false,
+                visuals: None,
             },
             ConnectionBlueprint {
                 from_room: "lotus_courtyard".into(),
@@ -1376,6 +1382,7 @@ pub fn starter_zen_garden_blueprint() -> LevelBlueprint {
                 flip: false,
                 dz: 0.0,
                 one_way: false,
+                visuals: None,
             },
             // Folded Non-Euclidean sanctuary arch linking Koi Cloister directly into Tea Pavilion!
             ConnectionBlueprint {
@@ -1390,6 +1397,7 @@ pub fn starter_zen_garden_blueprint() -> LevelBlueprint {
                 flip: false,
                 dz: 0.0,
                 one_way: false,
+                visuals: None,
             },
         ],
         exits: vec![ExitBlueprint {
@@ -1397,6 +1405,7 @@ pub fn starter_zen_garden_blueprint() -> LevelBlueprint {
             side: CardinalSide::East,
             offset: 2,
             exit_sign: true,
+            visuals: None,
         }],
         signs: vec![
             WallSignBlueprint { room: "jade_tea_pavilion".into(), side: CardinalSide::South, offset: 2, decor: "tapestry_red".into(), seed: 0 },

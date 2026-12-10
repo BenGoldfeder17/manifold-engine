@@ -2742,6 +2742,7 @@ pub fn create_level_asset(
         flip: false,
         dz: 0.0,
         one_way: false,
+        visuals: None,
     }];
     if !matches!(mode, GeometryMode::Euclidean) {
         // Add a chirality-reversing Non-Euclidean Möbius loop back to the North wall!
@@ -2757,6 +2758,7 @@ pub fn create_level_asset(
             flip: true,
             dz: 0.0,
             one_way: false,
+            visuals: None,
         });
     }
 
@@ -2823,6 +2825,7 @@ pub fn create_level_asset(
             side: CardinalSide::East,
             offset: 2,
             exit_sign: true,
+            visuals: None,
         }],
         signs: vec![],
         showcases: vec![ShowcaseBlueprint {

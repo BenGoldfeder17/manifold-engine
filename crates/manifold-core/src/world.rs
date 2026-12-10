@@ -129,6 +129,9 @@ pub struct Edge {
     /// body's centre may not (see [`crate::builder::WorldBuilder::link_one_way`]).
     #[serde(default)]
     pub no_return: bool,
+    /// Per-edge wall-material override and opening-frame tint of this face (see [`crate::visuals`]).
+    #[serde(default, skip_serializing_if = "crate::visuals::EdgeVisuals::is_none")]
+    pub visuals: crate::visuals::EdgeVisuals,
 }
 
 impl Edge {
@@ -141,6 +144,7 @@ impl Edge {
         decor: 0,
         decor_seed: 0,
         no_return: false,
+        visuals: crate::visuals::EdgeVisuals::NONE,
     };
 
     pub fn linked(&self) -> bool {

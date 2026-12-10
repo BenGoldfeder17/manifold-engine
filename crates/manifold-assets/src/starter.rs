@@ -1164,6 +1164,7 @@ pub fn starter_euclidean_blueprint() -> LevelBlueprint {
                 flip: false,
                 dz: 0.0,
                 one_way: false,
+                visuals: None,
             },
             ConnectionBlueprint {
                 from_room: "sky_courtyard".into(),
@@ -1177,6 +1178,7 @@ pub fn starter_euclidean_blueprint() -> LevelBlueprint {
                 flip: false,
                 dz: 0.0,
                 one_way: false,
+                visuals: None,
             },
         ],
         exits: vec![ExitBlueprint {
@@ -1184,6 +1186,7 @@ pub fn starter_euclidean_blueprint() -> LevelBlueprint {
             side: CardinalSide::East,
             offset: 2,
             exit_sign: true,
+            visuals: None,
         }],
         signs: vec![
             WallSignBlueprint {
@@ -1560,6 +1563,7 @@ pub fn starter_non_euclidean_blueprint() -> LevelBlueprint {
                 flip: false,
                 dz: 0.0,
                 one_way: false,
+                visuals: None,
             },
             // Möbius Hall East wraps back into Foyer North WITH `flip = true` (mirror reversal!)
             ConnectionBlueprint {
@@ -1574,6 +1578,7 @@ pub fn starter_non_euclidean_blueprint() -> LevelBlueprint {
                 flip: true,
                 dz: 0.0,
                 one_way: false,
+                visuals: None,
             },
             ConnectionBlueprint {
                 from_room: "yellow_foyer".into(),
@@ -1587,6 +1592,7 @@ pub fn starter_non_euclidean_blueprint() -> LevelBlueprint {
                 flip: false,
                 dz: 0.0,
                 one_way: false,
+                visuals: None,
             },
         ],
         exits: vec![ExitBlueprint {
@@ -1594,6 +1600,7 @@ pub fn starter_non_euclidean_blueprint() -> LevelBlueprint {
             side: CardinalSide::South,
             offset: 2,
             exit_sign: true,
+            visuals: None,
         }],
         signs: vec![
             WallSignBlueprint {
@@ -1873,6 +1880,7 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                 flip: false,
                 dz: 0.0,
                 one_way: false,
+                visuals: None,
             },
             ConnectionBlueprint {
                 from_room: "reactor_chamber".into(),
@@ -1886,6 +1894,7 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                 flip: false,
                 dz: 0.0,
                 one_way: false,
+                visuals: None,
             },
         ],
         exits: vec![ExitBlueprint {
@@ -1893,6 +1902,7 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
             side: CardinalSide::East,
             offset: 1,
             exit_sign: true,
+            visuals: None,
         }],
         signs: vec![
             WallSignBlueprint {
@@ -2362,6 +2372,7 @@ pub fn starter_medieval_sanctum_blueprint() -> LevelBlueprint {
                 flip: false,
                 dz: 0.0,
                 one_way: false,
+                visuals: None,
             },
             // Impossible orientation-reversing TARDIS pocket vault doorway on North wall!
             ConnectionBlueprint {
@@ -2376,6 +2387,7 @@ pub fn starter_medieval_sanctum_blueprint() -> LevelBlueprint {
                 flip: true,
                 dz: 0.0,
                 one_way: false,
+                visuals: None,
             },
         ],
         exits: vec![ExitBlueprint {
@@ -2383,6 +2395,7 @@ pub fn starter_medieval_sanctum_blueprint() -> LevelBlueprint {
             side: CardinalSide::North,
             offset: 2,
             exit_sign: false,
+            visuals: None,
         }],
         signs: vec![],
         showcases: vec![ShowcaseBlueprint {
@@ -2726,6 +2739,7 @@ pub fn starter_marble_museum_blueprint() -> LevelBlueprint {
                 flip: false,
                 dz: 0.0,
                 one_way: false,
+                visuals: None,
             },
             ConnectionBlueprint {
                 from_room: "sculpture_garden".into(),
@@ -2739,6 +2753,7 @@ pub fn starter_marble_museum_blueprint() -> LevelBlueprint {
                 flip: false,
                 dz: 0.0,
                 one_way: false,
+                visuals: None,
             },
         ],
         exits: vec![ExitBlueprint {
@@ -2746,6 +2761,7 @@ pub fn starter_marble_museum_blueprint() -> LevelBlueprint {
             side: CardinalSide::East,
             offset: 2,
             exit_sign: true,
+            visuals: None,
         }],
         signs: vec![WallSignBlueprint {
             room: "grand_rotunda".into(),
@@ -3080,12 +3096,14 @@ pub fn starter_industrial_warehouse_blueprint() -> LevelBlueprint {
             flip: false,
             dz: 0.0,
             one_way: false,
+            visuals: None,
         }],
         exits: vec![ExitBlueprint {
             room: "asphalt_freight_yard".into(),
             side: CardinalSide::East,
             offset: 2,
             exit_sign: true,
+            visuals: None,
         }],
         signs: vec![
             WallSignBlueprint {

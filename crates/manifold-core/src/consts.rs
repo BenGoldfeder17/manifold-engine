@@ -39,6 +39,9 @@ pub const DROP_MAX: f32 = 0.55;
 /// Geometric epsilon for boundary snapping and surface offset rays.
 pub const EPS: f32 = 1.0e-4;
 
+/// Largest emission strength of a per-edge frame tint ([`crate::visuals::FrameTint`]).
+pub const EDGE_TINT_MAX_STRENGTH: f32 = 4.0;
+
 /// 128 Built-in PBR Procedural & Starter Content Material IDs (`0..128`, plus `SKY = 255`).
 pub mod mat {
     pub const CONCRETE: u8 = 0;

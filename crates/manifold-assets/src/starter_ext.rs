@@ -580,6 +580,7 @@ pub fn starter_nexus_citadel_blueprint() -> LevelBlueprint {
                 flip: false,
                 dz: 0.0,
                 one_way: false,
+                visuals: None,
             },
             // Non-Euclidean mirrored archive vault on the North side of Citadel Concourse
             ConnectionBlueprint {
@@ -594,6 +595,7 @@ pub fn starter_nexus_citadel_blueprint() -> LevelBlueprint {
                 flip: true,
                 dz: 0.0,
                 one_way: false,
+                visuals: None,
             },
         ],
         exits: vec![ExitBlueprint {
@@ -601,6 +603,7 @@ pub fn starter_nexus_citadel_blueprint() -> LevelBlueprint {
             side: CardinalSide::East,
             offset: 2,
             exit_sign: true,
+            visuals: None,
         }],
         signs: vec![
             WallSignBlueprint { room: "citadel_concourse".into(), side: CardinalSide::South, offset: 2, decor: "npc_bulletin".into(), seed: 0 },
@@ -1226,12 +1229,14 @@ pub fn starter_arctic_observatory_blueprint() -> LevelBlueprint {
             flip: false,
             dz: 0.0,
             one_way: false,
+            visuals: None,
         }],
         exits: vec![ExitBlueprint {
             room: "borealis_dome".into(),
             side: CardinalSide::East,
             offset: 2,
             exit_sign: true,
+            visuals: None,
         }],
         signs: vec![
             WallSignBlueprint { room: "borealis_dome".into(), side: CardinalSide::North, offset: 2, decor: "sector_map".into(), seed: 0 },
