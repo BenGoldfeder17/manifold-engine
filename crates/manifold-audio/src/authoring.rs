@@ -154,7 +154,7 @@ impl AudioCenter {
             };
             let tempo = self
                 .state_tempo_desc(st)
-                .map(|(b, m)| format!(", {b} bpm {m}/4"))
+                .map(|(b, m)| format!(", {b} bpm, {m} beats per bar"))
                 .unwrap_or_else(|| ", no tempo (beat/bar sync switches immediately)".into());
             let _ = writeln!(o, "  {}: {layers} (gain {}{tempo})", st.name, st.gain);
         }
@@ -308,7 +308,7 @@ impl AudioCenter {
                     let bars = d0 / bar;
                     if (bars - bars.round()).abs() * bar > 0.002 || bars.round() < 1.0 {
                         v.warnings.push(format!(
-                            "{ctx}: the loop is {d0:.3} s = {bars:.2} bars of {bpb}/4 at {bpm} bpm; bar sync also falls on the loop end"
+                            "{ctx}: the loop is {d0:.3} s = {bars:.2} bars of {bpb} beats at {bpm} bpm; bar sync also falls on the loop end"
                         ));
                     }
                 }

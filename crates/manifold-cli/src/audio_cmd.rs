@@ -224,11 +224,17 @@ pub fn timeline(dir: &Path, file: &Path, out: &Path) -> Result<(), String> {
 pub fn init_score(dir: &Path, force: bool) -> Result<(), String> {
     let audio = dir.join("audio");
     fs::create_dir_all(&audio).map_err(|e| format!("failed creating '{}': {e}", audio.display()))?;
-    for (name, text) in [("score.toml", SCORE_TEMPLATE), ("palette.toml", PALETTE_TEMPLATE)] {
-        let path = audio.join(name);
-        if path.exists() && !force {
-            return Err(format!("'{}' already exists (use --force to overwrite)", path.display()));
+    let files = [("score.toml", SCORE_TEMPLATE), ("palette.toml", PALETTE_TEMPLATE)];
+    // Check both before writing either: a refusal leaves the folder as it was.
+    if !force {
+        let existing: Vec<String> =
+            files.iter().map(|(n, _)| audio.join(n)).filter(|p| p.exists()).map(|p| format!("'{}'", p.display())).collect();
+        if !existing.is_empty() {
+            return Err(format!("{} already exist(s); nothing written (use --force to overwrite)", existing.join(" and ")));
         }
+    }
+    for (name, text) in files {
+        let path = audio.join(name);
         fs::write(&path, text).map_err(|e| format!("failed writing '{}': {e}", path.display()))?;
         println!("Wrote {}", path.display());
     }
@@ -270,5 +276,21 @@ mod tests {
         }
         assert!(!w.contains(&format!("'{real}'")), "an NPC a level has is not reported: {w}");
         assert!(v.errors.is_empty(), "{:?}", v.errors);
+    }
+
+    #[test]
+    fn init_score_writes_nothing_when_either_file_exists() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/a1_review_init_score");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("audio")).unwrap();
+        fs::write(dir.join("audio/palette.toml"), "# the game's own palette\n").unwrap();
+        let e = init_score(&dir, false).unwrap_err();
+        assert!(e.contains("palette.toml") && e.contains("--force"), "{e}");
+        assert!(!dir.join("audio/score.toml").exists(), "score.toml was written before the refusal");
+        assert_eq!(fs::read_to_string(dir.join("audio/palette.toml")).unwrap(), "# the game's own palette\n");
+        init_score(&dir, true).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("audio/score.toml")).unwrap(), SCORE_TEMPLATE);
+        assert_eq!(fs::read_to_string(dir.join("audio/palette.toml")).unwrap(), PALETTE_TEMPLATE);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

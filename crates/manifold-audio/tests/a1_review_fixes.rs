@@ -480,3 +480,18 @@ fn binding_targets_that_can_never_match_are_rejected() {
     assert!(e.contains("`id` is empty"), "{e}");
     ac.load_score_toml(&bind("near_npc_role = \"quest_giver\""), "test").unwrap();
 }
+
+// ---------------------------------------------------------------------------------------------
+// Finding 13: the metre is printed as beats per bar (the score has no beat unit; 6 beats were
+// shown as "6/4" even for a 6/8 piece).
+
+#[test]
+fn the_score_printout_and_validation_state_beats_per_bar() {
+    let mut ac = center();
+    ac.load_score_toml("[tracks.dc]\nbpm = 120\nbeats_per_bar = 6\n[states.a]\ntrack = \"dc\"\n", "test").unwrap();
+    let text = ac.describe_score();
+    assert!(text.contains("6 beats per bar") && !text.contains("6/4"), "{text}");
+    let v = ac.validate_content();
+    let w = v.warnings.join("\n");
+    assert!(w.contains("bars of 6 beats") && !w.contains("6/4"), "{w}");
+}
