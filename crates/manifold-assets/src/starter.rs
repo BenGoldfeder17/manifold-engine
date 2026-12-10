@@ -3992,3 +3992,108 @@ fn default_orm_256(roughness: f32, metallic: f32) -> Vec<u8> {
     }
     out
 }
+
+#[cfg(test)]
+mod registry_tests {
+    use super::*;
+    use crate::forge::{MaterialRecipe, MeshRecipe, build_material_recipe, build_mesh_recipe, mesh_recipe_from_template};
+    use crate::gltf_mesh::{CoordSpace, MESH_TEX_BYTES, MeshNode, PartBuilder};
+    use crate::math::QUAT_IDENTITY;
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn textured_quad(id: &str, layer: u32) -> MeshAsset {
+        let mut pb = PartBuilder::new(0);
+        pb.set_texture(layer);
+        pb.add_box([0.0; 3], [1.0; 3], [1.0; 4], 0.5, 0.0);
+        let nodes = vec![MeshNode::from_trs("root", None, [0.0; 3], QUAT_IDENTITY, [1.0; 3])];
+        MeshAsset::finish(id, CoordSpace::ManifoldZUp, nodes, vec![pb.finish()], None, 1.0)
+    }
+
+    #[test]
+    fn runtime_add_mesh_and_texture_layers_without_files() {
+        let mut reg = AssetRegistry::builtin_starter();
+        let rev0 = reg.mesh_textures_revision();
+        // A mesh carrying its own texture: its layer is appended and remapped.
+        let mut own = textured_quad("runtime_own", 0);
+        own.push_texture(vec![9u8; MESH_TEX_BYTES]).unwrap();
+        let idx = reg.add_mesh(own, false).unwrap();
+        assert_eq!(reg.mesh_index("runtime_own"), Some(idx));
+        assert_eq!(reg.mesh_textures.len(), 1);
+        assert!(reg.mesh_textures_revision() > rev0);
+        let tris = reg.mesh("runtime_own").unwrap().pose_bvh(0.0).tris;
+        assert!(tris.iter().all(|t| reg.mesh_textures[t.tex_layer as usize][0] == 9));
+        // A mesh naming a global layer added with add_texture_layer.
+        let layer = reg.add_texture_layer(vec![5u8; MESH_TEX_BYTES]).unwrap();
+        reg.add_mesh(textured_quad("runtime_global", layer), false).unwrap();
+        assert!(reg.add_mesh(textured_quad("runtime_bad", 99), false).is_err());
+        // Duplicates need `replace`; built-ins can be replaced explicitly.
+        assert!(reg.add_mesh(textured_quad("runtime_global", layer), false).is_err());
+        assert!(reg.add_mesh(textured_quad("cargo_crate", layer), true).is_ok());
+        assert!(reg.add_texture_layer(vec![0u8; 10]).is_err());
+    }
+
+    #[test]
+    fn texture_layers_are_capped() {
+        let mut reg = AssetRegistry::builtin_starter();
+        for _ in 0..MAX_MESH_TEXTURE_LAYERS {
+            reg.add_texture_layer(vec![0u8; MESH_TEX_BYTES]).unwrap();
+        }
+        assert!(reg.add_texture_layer(vec![0u8; MESH_TEX_BYTES]).is_err());
+        let mut m = textured_quad("one_more", 0);
+        m.push_texture(vec![0u8; MESH_TEX_BYTES]).unwrap();
+        assert!(reg.add_mesh(m, false).is_err());
+    }
+
+    #[test]
+    fn textured_recipe_loads_with_its_texture_and_override_carries_emission() {
+        let d = tmp("manifold_registry_texture_test");
+        // A 2x2 PNG used as a part texture (resampled to 256x256).
+        let img = crate::atlas::AtlasImage { width: 2, height: 2, rgba: vec![200, 10, 20, 255].repeat(4) };
+        fs::create_dir_all(d.join("textures")).unwrap();
+        fs::write(d.join("textures/stripe.png"), img.encode_png().unwrap()).unwrap();
+        let mut r: MeshRecipe = mesh_recipe_from_template("tex_crate", "pillar", "#ffffff", "gold", None, None).unwrap();
+        for p in &mut r.parts {
+            p.texture = Some("textures/stripe.png".into());
+        }
+        let (_, _, asset) = build_mesh_recipe(&d, &r).unwrap();
+        assert_eq!(asset.textures.len(), 1);
+        let mat = MaterialRecipe {
+            slug: "glow_hex".into(),
+            display_name: String::new(),
+            category: "custom".into(),
+            pattern: "hex".into(),
+            base_color: "#101010".into(),
+            secondary_color: "#00ffff".into(),
+            roughness: 0.4,
+            metallic: 0.1,
+            normal_strength: 1.0,
+            emissive: Some("#ff8000".into()),
+            tile_scale: 6.0,
+            seed: 3,
+            override_slot: Some("concrete".into()),
+            replace_builtin: false,
+        };
+        build_material_recipe(&d, &mat).unwrap();
+        // Maps for a name that is no material slot are reported, not silently used.
+        fs::copy(d.join("textures/glow_hex_albedo.png"), d.join("textures/custom/bogus_albedo.png")).unwrap();
+
+        let reg = AssetRegistry::load_from_dir(&d);
+        let m = reg.mesh("tex_crate").expect("recipe mesh loaded");
+        assert_eq!(m.textures.len(), 1);
+        let t = &m.pose_bvh(0.0).tris[0];
+        let layer = &reg.mesh_textures[t.tex_layer as usize];
+        assert_eq!(&layer[..3], &[200, 10, 20]);
+        assert_ne!(reg.custom_pbr_slots[0], u32::MAX);
+        let e = reg.custom_pbr_emissive[0];
+        assert!(e[3] == 1.0 && e[0] > 0.9 && e[2] < 0.01, "{e:?}");
+        assert_eq!(reg.custom_pbr_emissive[1][3], 0.0);
+        assert!(reg.warnings.iter().any(|w| w.contains("bogus")));
+        let _ = fs::remove_dir_all(&d);
+    }
+}
