@@ -11,19 +11,19 @@ Every pixel is GPU ray-traced across a unified chart-and-portal world model supp
 | Subsystem | What Ships Out of the Box |
 |---|---|
 | **Geometry** | Unified **Euclidean** (`GeometryMode::Euclidean` + `EuclideanEmbedding`), **Non-Euclidean** (`GeometryMode::NonEuclidean`), and **Hybrid** spaces. |
-| **3D Physics (`manifold-physics`)** | Advanced portal-aware 3D physics: **128-material surface friction/bounciness/drag** (glacier ice sliding, elastic trampoline pads, water drag, mud/sand damping), **portal-aware 3D Force Fields** (`GravityZone` 0G/low-G, `WaterBuoyancy` Archimedes floating & swimming, `WindTunnel`, `VortexAttractor`, `JumpPad`), **portal-aware 3D Constraints & Joints** (`DistanceRope` with tension breaking, `SpringDamper`, `SliderRail`, `MotorSpinner`), **3D rigid-body crate stacking with sleeping/waking**, CCD high-speed sub-stepping (`1..16`), angular tilt wobble, **gravity-grabber carry PD controller**, deterministic **fracture/shatter debris spawning**, parkour character movement (wall-jumping, mid-air double-jump, crouch power-sliding, coyote time, standing on stacked crates), Möbius chirality flips, swept portal-crossing projectiles, raycast hitboxes, radial shockwave explosions & trigger volumes. |
-| **Ray Tracing & Dynamic Lighting** | Cross-vendor single-state-machine WGSL GPU ray tracer: primary rays, soft area-light shadows, directional sun shadows & procedural sky dome, **portal-unfolded colored dynamic point/spot lights**, **4 portal-aware VFX particle archetypes** (`spark`, `fireball`, `smoke`, `portal_ring`), multi-bounce PBR reflections, 1-bounce diffuse GI, **128-slot custom image PBR texture overrides** (`assets/textures/custom/`), and spatial À-Trous denoising (**110.6 FPS @ 1080p High RT**, **23–27 ms Ultra shader compile**). |
+| **3D Physics (`manifold-physics`)** | Portal-aware 3D physics: **per-material surface friction/bounciness/drag** (glacier ice sliding, elastic trampoline pads, water drag, mud/sand damping), **portal-aware 3D Force Fields** (`GravityZone` 0G/low-G, `WaterBuoyancy` Archimedes floating & swimming, `WindTunnel`, `VortexAttractor`, `JumpPad`), **portal-aware 3D Constraints & Joints** (`DistanceRope` with tension breaking, `SpringDamper`, `SliderRail`, `MotorSpinner`; validated when bound, and they break when their anchor becomes unreachable), **3D rigid-body crate stacking** with sleeping bodies woken by impacts, moving hitboxes, force fields or removal of their support, sub-stepped integration (`1..16` steps), angular tilt wobble, deterministic **fracture/shatter debris spawning**, parkour character movement (wall-jumping, mid-air double-jump, crouch power-sliding, coyote time, standing on stacked crates), **solid actors and NPCs** the player cannot walk through, Möbius chirality flips, **swept portal-crossing projectiles** (against the world, bodies and the player), raycast hitboxes, radial shockwave explosions & trigger volumes. A gravity-grab carry controller exists in the physics API (`PhysicsWorld::grab_body`) but is not bound to an input yet. |
+| **Ray Tracing & Dynamic Lighting** | Cross-vendor single-state-machine WGSL GPU ray tracer: primary rays, soft area-light shadows, directional sun shadows & procedural sky dome, **portal-unfolded colored dynamic point/spot lights** (unshadowed; the nearest lights win when the 256-entry light table is full), **4 portal-aware VFX particle archetypes** (`spark`, `fireball`, `smoke`, `portal_ring`), mirror and glossy PBR reflections across portals, 1-bounce diffuse GI, **custom image PBR texture overrides** for the built-in material slots (`assets/textures/custom/`, as many as the GPU's texture-array layers allow), **per-edge wall materials and glowing portal frames**, and a single-pass edge-aware spatial denoiser. Measure your own machine with `manifold bench`. |
 | **3D Meshes & Animations** | Standard **glTF 2.0 / `.glb`** importer & binary exporter, TRS node animations, `256x256` RGBA8 texture array layers, automatic portal-boundary duplication, and stackless SAH BVH (`GpuBvhNode` 32B, `GpuMeshTri` 64B, `GpuMeshInst` 96B). |
 | **Multi-Vendor RHI** | Pure crates.io `wgpu` + `winit` supporting **NVIDIA** (DX12 / Vulkan), **AMD** (Vulkan / DX12), **Apple Silicon M1/M2/M3/M4+** (Metal), and **Intel / Qualcomm** within standard `32B/sample` MRT limits. |
-| **Upscaling** | **NVIDIA DLSS** Super Resolution & DLAA (native NGX D3D12 `x86_64` & `aarch64` via optional `--features dlss` + `DLSS_SDK`), **Cross-Vendor FSR/TSR** (5-tap Catmull-Rom + YCoCg variance clipping + closest-depth velocity dilation) + **AMD FidelityFX RCAS** sharpening, and **Apple Metal TSR+RCAS**. |
-| **836-File Starter Content Pack** | `assets/` pack materialized via `manifold bake-assets`: **200 `.glb` 3D models** across 9 categories (including **24 articulated animated NPCs & creatures**, **16 vehicles & mechs**, **16 weapons & pickups**), **128 PBR `.toml` materials** with **384 seamless `256x256` Albedo/Normal/ORM `.png` texture maps**, **3 hi-res `.png` atlases** (32 wall decors, 28 floor decals, 18 billboard sprite kinds), **48 `.wav` spatial SFX/ambience/physics foley/NPC voice clips**, **16 multi-bar stereo `.wav` music tracks** (`assets/music/`), **`audio_center.toml`**, **20 `.toml` sky & atmosphere presets**, **20 reusable declarative NPC templates** (`assets/npcs/*.toml`), **10 playable `.toml` multi-genre level blueprints** (with `[[force_fields]]`, `[[constraints]]`, `[[npcs]]`, branching dialogue trees, quests, `[[lights]]`, `[[triggers]]`, `[[doors]]`, `[[rules]]`, & actor physics), **`level_playlist.toml`**, **`config/controls.toml`**, **`playtests/smoke_test.toml`, `npc_quest_playtest.toml` & `physics_proving_playtest.toml`**, and master `assets.toml` manifest. |
-| **Portal-Aware NPCs & Quests (`manifold-gameplay::npc`)** | Declarative `[[npcs]]` with roles (`QuestGiver`, `Merchant`, `Guard`, `Companion`, `Scholar`, `Villager`, `Patrol`, `Hostile`), dispositions (`Friendly`, `Neutral`, `Cautious`, `Hostile`), autonomous portal-aware locomotion (`FollowPlayer` across Möbius flips, `Patrol`, `Wander`, `GuardPost`, `Flee`, `ChaseHostile`), branching `[1..4]` dialogue trees with item-gated choices, live Quest Journal, and floating world-space quest/talk overhead indicators. |
+| **Upscaling** | **Cross-Vendor TSR** on every GPU, including Apple Silicon on Metal (jitter-aware temporal reconstruction, 5-tap Catmull-Rom history, YCoCg variance clipping, closest-depth velocity dilation) + **AMD FidelityFX RCAS** sharpening. **NVIDIA DLSS** Super Resolution & DLAA is an optional, experimental path (native NGX D3D12 via `--features dlss` + `DLSS_SDK`): it is not built or tested in CI and has a known frame-ordering defect, see *Known Limitations*. |
+| **836-File Starter Content Pack** | `assets/` pack materialized via `manifold bake-assets`: **200 `.glb` 3D models** across 9 categories (including **24 articulated animated NPCs & creatures**, **16 vehicles & mechs**, **16 weapons & pickups**), **128 PBR `.toml` materials** with **384 seamless `256x256` Albedo/Normal/ORM `.png` texture maps**, **3 hi-res `.png` atlases** (31 wall decors, 27 floor decals, 18 billboard sprite kinds), **48 `.wav` spatial SFX/ambience/physics foley/NPC voice clips**, **16 multi-bar stereo `.wav` music tracks** (`assets/music/`), **`audio_center.toml`**, **20 `.toml` sky & atmosphere presets**, **20 reusable declarative NPC templates** (`assets/npcs/*.toml`), **10 playable `.toml` multi-genre level blueprints** (with `[[force_fields]]`, `[[constraints]]`, `[[npcs]]`, branching dialogue trees, quests, `[[lights]]`, `[[triggers]]`, `[[doors]]`, `[[rules]]`, & actor physics), **`level_playlist.toml`**, **`config/controls.toml`**, **`playtests/smoke_test.toml`, `npc_quest_playtest.toml` & `physics_proving_playtest.toml`**, and master `assets.toml` manifest. |
+| **Portal-Aware NPCs & Quests (`manifold-gameplay::npc`)** | Declarative `[[npcs]]` with roles (`QuestGiver`, `Merchant`, `Guard`, `Companion`, `Scholar`, `Villager`, `Patrol`, `Hostile`), dispositions (`Friendly`, `Neutral`, `Cautious`, `Hostile`), autonomous portal-aware behaviours (`FollowPlayer` across Möbius flips, `Patrol`, `Wander`, `GuardPost` returning to its post, `Flee`, `ChaseHostile` with real line of sight and path-finding around walls, `Ranged` attackers that hold their distance and fire portal-aware bolts), hovering/flying NPCs, per-NPC combat tuning (`[npcs.tuning]`), branching `[1..4]` dialogue trees with item-gated choices, live Quest Journal, and floating world-space quest/talk overhead indicators. |
 | **Audio Center (`manifold-audio`)** | Centralized 5-bus submix (`Master`, `Music`, `Ambience`, `Sfx`, `Ui`), dual-deck equal-power soundtrack & ambience crossfading, automatic sidechain music ducking, adaptive AI-chase tension music, and 3D portal-spatialized `.wav`/`.ogg` playback across **64 built-in clips** (48 SFX/foley + 16 music tracks). |
-| **Level Manager (`manifold-gameplay`)** | Centralized `LevelManager` & `ManagedGame` handling **10-world** `level_playlist.toml` campaigns, cross-level `PersistentProgress` (including talked NPCs & completed quests), instant `F5`/`F9` checkpoints, `F6`/`F7` level switching, `F8` live `.toml` blueprint hot-reloading, and automatic Audio Center soundtrack transitions. |
+| **Level Manager (`manifold-gameplay`)** | Centralized `LevelManager` & `ManagedGame` handling **10-world** `level_playlist.toml` campaigns, inventory and completed quests carried into every level, `F5`/`F9` checkpoints that restore the full level state (doors, items, quests, actors, NPCs, fired rules), automatic respawn after a 2.5 s Game Over screen, `F6`/`F7` level switching, `F8` live `.toml` blueprint hot-reloading, and automatic Audio Center soundtrack transitions. |
 | **Glassmorphic GUI, HUD & Input (`manifold-ui`, `manifold-input`)** | Pure-Rust alpha-composited glassmorphic GUI with mixed-case typography, drop shadows, mouse hover/click & draggable Audio Center sliders, top cardinal compass strip, live portal-aware radar minimap, dynamic reticle + hitmarker, contextual `[E]` interaction pills, procedural NPC avatar portraits in branching dialogue modals, **Quest Journal & NPC Codex (`Tab`)**, **10-world Level Manager** browser, Controls & Asset Inspector, remappable `controls.toml`, and `gilrs` gamepad support. |
-| **Gameplay & Rules Engine** | Unreal-inspired `GameSession`, 3D `CharacterController`, `Actor` (`StaticProp`, `AnimatedProp`, `StalkerAi`, automated `DefenseTurret`), lockable doors with incremental light rebaking, explosive chain reactions, declarative `[[rules]]` event graphs, and `PostProfile` (`CleanModern`, `CinematicFilmic`, `RetroCamcorder`, `HighContrastSciFi`). |
-| **Universal Asset Forge (`manifold asset` / `manifold make`)** | Create **any** new asset in **1 command** or via editable `.toml` recipes in `assets/recipes/`: declarative **3D `.glb` models** (`box`/`cylinder`/`cone`/`frustum`/`sphere`/`torus`/`crystal`/`pyramid`/`capsule` + animated nodes + 8 starter templates), **PBR materials** (12 seamless tileable patterns or **1-command single-image PNG/JPG -> Albedo + Sobel Normal + ORM** auto-converter), **procedural `.wav` SFX & stereo music tracks**, **auto-rigged NPCs**, **sky presets**, **pre-validated playable levels**, and **instant headless Ultra RT studio preview renders** (`manifold asset preview`). |
-| **Headless LLM Tooling** | `manifold` CLI (`info`, `asset`/`make`, `bake-assets`, `audio`, `levels`, `validate`, `shot`, `playtest`, `map`, `agree`, `bench`, `new`) giving LLMs deterministic eyes, 1-command asset authoring, scripted playtest verification, audio/level inspectors, topological linters, G-buffer debug views, and CPU-vs-GPU pixel parity checks without opening a window. |
+| **Gameplay & Rules Engine** | Unreal-inspired `GameSession`, 3D `CharacterController`, `Actor` (`StaticProp`, `AnimatedProp`, `StalkerAi`, automated `DefenseTurret`), lockable doors that open from either side with incremental light rebaking, explosive chain reactions, declarative `[[rules]]` event graphs, **runtime portals** (`open_portal` / `close_portal`, a portal gun in a few lines), runtime NPC spawning and world edits, game hooks (`before_step`, `on_tick`, `on_level_loaded`), custom HUD elements, positional sound from game code, and `PostProfile` (`CleanModern`, `CinematicFilmic`, `RetroCamcorder`, `HighContrastSciFi`). |
+| **Universal Asset Forge (`manifold asset` / `manifold make`)** | Create new assets in **1 command** or via editable `.toml` recipes in `assets/recipes/`: declarative **3D `.glb` models** (`box`/`cylinder`/`cone`/`frustum`/`sphere`/`torus`/`crystal`/`pyramid`/`capsule` parts with colour, roughness, metallic, emissive and optional **textures**, animated nodes, 8 starter templates; exported as real glTF with materials, embedded textures and animation clips), **PBR materials** (seamless tileable patterns, or a **single-image PNG/JPG -> Albedo + Sobel Normal + ORM** converter; drawn in the world when they override a built-in slot), **procedural `.wav` SFX & stereo music tracks**, **auto-rigged NPCs**, **sky presets**, **pre-validated playable levels** registered in the Level Manager playlist, and **headless Ultra RT studio preview renders** (`manifold asset preview`). Unknown names are errors that list the valid ones, and built-in assets are never replaced without `--force`. |
+| **Headless LLM Tooling** | `manifold` CLI (`info`, `asset`/`make`, `bake-assets`, `audio`, `levels`, `validate`, `shot`, `playtest`, `map`, `agree`, `bench`, `new`; `--help` after any of them) giving LLMs deterministic eyes, 1-command asset authoring, strict scripted playtests (`playtest --schema` documents the script format; unknown keys are errors), audio/level inspectors, topological linters, G-buffer debug views, and CPU-vs-GPU pixel parity checks without opening a window. Failures exit non-zero, so they can gate CI. |
 
 ---
 
@@ -41,8 +41,8 @@ Every pixel is GPU ray-traced across a unified chart-and-portal world model supp
   - *Nature, Biomes & Pawns (24)*: 12 core trees/pawns + 12 biome & marine flora (`redwood_tree`, `birch_tree`, `willow_tree`, `cactus_saguaro`, `coral_reef`, `giant_fern`, `bamboo_grove`, `ice_spire`, `lava_vent`, `stalagmite_cluster`, `flower_bed`, `bonsai_tree`)
 - **128 PBR Materials (`assets/materials/*.toml`) & 384 Seamless `256x256` PBR Maps (`_albedo.png`, `_normal.png`, `_orm.png`)**:
   - Includes all 64 core + expanded surfaces (`concrete`..`obsidian_glass`) plus **64 Mega-Pack PBR materials (`64..127`)**: architectural & urban (`limestone_ashlar`, `red_slate`, `herringbone_brick`, `stucco_terracotta`, `concrete_ribbed`, `concrete_wet`, `asphalt_cracked`, `sidewalk_paver`, `ceramic_emerald`, `ceramic_cobalt`, `porcelain_ivory`, `plaster_venetian`), gemstones & carved masonry (`jade_polished`, `malachite_vein`, `lapis_lazuli`, `amethyst_geode`, `onyx_banded`, `alabaster_glow`, `basalt_rough`, `limestone_carved`, `egyptian_sandstone`, `temple_mosaic`), woods & interiors (`cherry_wood`, `birch_plywood`, `ebony_lacquer`, `cork_panel`, `wicker_weave`, `linen_cream`, `silk_royal_blue`, `denim_indigo`, `tartan_plaid`, `carpet_plush_red`, `carpet_cyber_grid`, `rubber_mat`), metals & tech (`galvanized_steel`, `copper_brushed`, `bronze_aged`, `titanium_hex`, `carbon_kevlar`, `steel_riveted`, `hazard_bio_green`, `solar_cell_blue`, `vent_louver`, `pipe_insulated`, `gold_filigree`, `chrome_mirror_hex`), sci-fi & physics pads (`neon_emerald`, `neon_amber`, `neon_violet`, `plasma_conduit`, `quantum_lattice`, `void_starfield`, `forcefield_amber`, `holo_scanline`, `reactor_core_wall`, `trampoline_pad`), and biomes/liquids (`deep_water`, `frozen_pond`, `mud_wet`, `autumn_leaves`, `pine_needles`, `coral_pink`, `volcanic_ash`, `moss_velvet`, plus `"sky"`).
-- **3 Engine Atlases (`assets/textures/*.png`) & 32 Inline Cell Props**:
-  - `decor_atlas.png` (`512x1024`, **32 wall signs/fixtures**), `decal_atlas.png` (`512x896`, **28 floor decals** including jump chevrons, helipads, petal scatter, ice patches & water drains), `sprite_atlas.png` (**18 sprite archetypes** including NPC quest stars, talk badges, gravity rings, water splashes, grapple hooks & debris bursts).
+- **3 Engine Atlases (`assets/textures/*.png`) & 31 Inline Cell Props**:
+  - `decor_atlas.png` (`512x1024`, **31 wall signs/fixtures**), `decal_atlas.png` (`512x896`, **27 floor decals** including jump chevrons, helipads, petal scatter, ice patches & water drains), `sprite_atlas.png` (**18 sprite archetypes** including NPC quest stars, talk badges, gravity rings, water splashes, grapple hooks & debris bursts).
 - **48 Spatial `.wav` SFX, Ambience, Physics Foley & NPC Voice Clips (`assets/audio/*.wav`) + 16 Stereo `.wav` Music Tracks (`assets/music/*.wav`) + `audio_center.toml`**:
   - *Music Tracks (16)*: includes `track_proving_grounds_pulse`, `track_zen_bamboo_flute`, `track_deep_ocean_abyss`, and `track_desert_oasis_oud` alongside the 12 existing multi-genre tracks.
   - *SFX & Physics Foley (48)*: 12 new kinetic physics foley clips (`jump_pad_boing`, `water_splash_big`, `water_swim_stroke`, `ice_slide_scrape`, `rope_snap_twang`, `crate_wood_smash`, `glass_shatter_burst`, `gravity_field_hum`, `wall_jump_kick`, `grapple_fire_zip`, `wind_tunnel_rush`, `ambient_zen_waterfall`) + 36 existing SFX, ambience, NPC voices & UI ticks.
@@ -77,19 +77,22 @@ cargo run -p manifold-cli -- make level neon_arena --mode hybrid --theme physics
 cargo run -p manifold-cli -- asset import my_texture.jpg --as rust_wall --override brick   # auto-generates Sobel Normal + ORM!
 cargo run -p manifold-cli -- asset preview plasma_lantern --out out/preview_lantern.png  # instant GPU ray-traced studio photo!
 
-# 6. Scaffold a brand-new standalone game crate
+# 6. Scaffold a new game crate in games/<slug> (a workspace member), check it renders, then play it
 cargo run -p manifold-cli -- new my-dream-game --mode euclidean
+cargo run -p my-dream-game -- --headless-shot out/my-dream-game.png
+cargo run -p my-dream-game
 ```
 
-### Controls (In-Window — Remappable via `assets/config/controls.toml` + Full Mouse UI & Gamepad Support)
+### Controls (In-Window — Gameplay Actions Remappable via `assets/config/controls.toml`, with Mouse UI & Gamepad Support)
 - **Move / Strafe**: `W A S D` / Arrow Keys / Left Analog Stick
 - **Look**: Raw Mouse (click window to capture cursor) / Right Analog Stick
-- **Jump / Sprint / Crouch**: `Space` (`A`) Jump / Double-Jump / Wall-Jump / Swim Up | `Shift` (`L3`) Sprint | `Ctrl` or `C` (`B`) Crouch / Power-Slide
+- **Jump / Sprint / Crouch**: `Space` (`A`) Jump / Double-Jump / Wall-Jump / Swim Up | `Shift` (`L3`) Sprint | either `Ctrl` or `C` (`B`) Crouch / Power-Slide
 - **Combat & Physics**: Left Click (`RT`) Fire Plasma Bolt | Right Click or `G` (`LT`) Throw Physics Orb / Push & Shatter Props
-- **NPC Dialogue & Interaction**: `E` (`X`) Talk to NPC / Interact / Pickup | `1`–`4` or Mouse Click to pick Dialogue Choices | `F` Flashlight | `Q` Drop Marker | `M` Mute Music
+- **NPC Dialogue & Interaction**: `E` (`X`) Talk to NPC / Interact / Pickup | `1`–`4`, Mouse Click or Gamepad D-pad + `A` to pick Dialogue Choices | `F` Flashlight | `Q` Drop Marker | `M` Mute Music
 - **Glassmorphic Menus & Codex**: `Tab` Quest Journal & NPC Codex | `Esc` (`Start`) Pause Menu, 10-World Level Manager, Draggable Audio Center & RT Settings Sliders, Controls & Engine Asset Inspector (full mouse hover/click/drag + keyboard/gamepad navigation)
 - **Level Manager Hotkeys**: `F5` Save Checkpoint | `F9` Restore Checkpoint | `F6` / `PageDown` Next Level | `F7` / `PageUp` Previous Level | `F8` Hot-Reload Current `.toml` Blueprint
 - **Live Render Toggles**: `F1` Cycle G-Buffer/GI Debug Views | `F2` Cycle Ray-Tracing Quality (`Off`/`Low`/`High`/`Ultra`) | `F3` Cycle Upscaler (`Auto`/`TSR+RCAS`/`Bilinear`) | `F4` Cycle Quality Preset | `F11` Fullscreen
+- **Remapping**: every gameplay action above can be bound in `controls.toml` to keys, mouse buttons (`MouseLeft`, `MouseRight`, `MouseMiddle`, `MouseBack`, `MouseForward`) and gamepad buttons; a partial file is merged over the defaults and mistakes are reported on start. Four extra actions for your own game, `ability_1`..`ability_4`, are unbound by default. `Tab`, `F1`–`F4`, `F11` and the menu navigation keys are fixed. Losing window focus pauses the game.
 
 ---
 
@@ -114,6 +117,9 @@ cargo run -p manifold-cli -- shot --blueprint assets/levels/physics_proving_grou
 cargo run -p manifold-cli -- shot --blueprint assets/levels/zen_garden_sanctuary.toml --quality ultra --no-hud --out out/zen_garden.png
 cargo run -p manifold-cli -- shot --blueprint assets/levels/nexus_citadel_hub.toml --talk-npc npc_dr_vance --ui-screen dialogue --quality ultra --out out/citadel_dialogue.png
 
+# Print the playtest script format (every key; unknown keys are errors)
+cargo run -p manifold-cli -- playtest --schema
+
 # Run deterministic scripted playtests (advanced physics force fields/constraints, keycards, NPC quests & portal companions)
 cargo run -p manifold-cli -- playtest --script assets/playtests/smoke_test.toml
 cargo run -p manifold-cli -- playtest --script assets/playtests/npc_quest_playtest.toml
@@ -132,7 +138,7 @@ cargo run -p manifold-cli -- bench --size 1920x1080 --frames 30
 manifold-engine/
 ├── AGENTS.md                         # Instructions & verification playbook for LLM coding agents
 ├── CLAUDE.md                         # Entry pointer to AGENTS.md
-├── docs/ARCHITECTURE.md              # Deep technical contracts, math, shaders & DLSS/Metal/FSR notes
+├── docs/ARCHITECTURE.md              # Deep technical contracts, math, shaders & upscaler notes
 ├── assets/                           # 836-file Starter Content Pack (.glb, .toml, .png, .wav)
 │   ├── meshes/                       # 200 multi-genre 3D glTF 2.0 .glb models (24 articulated NPCs/creatures)
 │   ├── materials/                    # 128 PBR material .toml definitions
@@ -150,7 +156,7 @@ manifold-engine/
 │   ├── manifold-procgen/             # Modular Euclidean & Non-Euclidean procedural set pieces
 │   ├── manifold-light/               # Portal-aware area light & skylight baker + incremental rebake
 │   ├── manifold-assets/              # glTF/GLB loader & exporter, SAH BVH, 128 PBR materials, 200 meshes & 836-file baker
-│   ├── manifold-upscale/             # NVIDIA DLSS (NGX), Cross-Vendor FSR/TSR + RCAS, Apple Metal TSR
+│   ├── manifold-upscale/             # Cross-vendor TSR + RCAS upscaler; optional experimental NVIDIA DLSS (NGX)
 │   ├── manifold-render/              # Multi-vendor GPU ray tracer, 128-slot PBR, dynamic lights, VFX, denoiser & post
 │   ├── manifold-audio/               # Audio Center 5-bus submix, 64 clips, music decks & 3D portal-spatialized SFX
 │   ├── manifold-ui/                  # Pure-Rust RGBA8 HUD, Pause Menu, Level Select, Settings & Dialogue UI
@@ -158,20 +164,42 @@ manifold-engine/
 │   ├── manifold-gameplay/            # Physics-wired GameSession, LevelManager, Rules, AI, Doors & VFX
 │   ├── manifold-app/                 # Cross-platform winit + wgpu window & headless runner
 │   └── manifold-cli/                 # `manifold` headless LLM verification, playtest & scaffolding CLI
-└── templates/
-    ├── euclidean-starter/            # Playable 3D Euclidean Research Facility starter game
-    └── non-euclidean-backrooms/      # Playable Non-Euclidean Backrooms horror/exploration starter game
+├── games/                            # Your games: `manifold new <slug>` scaffolds a workspace member here
+├── templates/
+│   ├── euclidean-starter/            # Playable 3D Euclidean Research Facility starter game
+│   └── non-euclidean-backrooms/      # Playable Non-Euclidean Backrooms horror/exploration starter game
+└── website/                          # manifoldengine.dev site (Vite + React, built by CI)
 ```
 
 ---
 
-## Enabling Native NVIDIA DLSS (Optional)
+## Enabling Native NVIDIA DLSS (Optional, Experimental)
 
 Out of the box, `cargo build` requires **zero proprietary SDKs** and automatically uses the cross-vendor WGSL **FSR/TSR + FidelityFX RCAS** temporal upscaler across AMD, NVIDIA, Apple Silicon, and Intel.
 
 To enable native hardware **NVIDIA DLSS Super Resolution & DLAA** on Windows (`x86_64` or `aarch64` D3D12):
-1. Download the public [NVIDIA DLSS SDK](https://github.com/NVIDIA/DLSS) into `third_party/dlss-sdk` (or point `DLSS_SDK` to its root directory, and set `DLSS_DLL_DIR` to `lib/Windows_<arch>/rel` or place `nvngx_dlss.dll` beside the binary).
+1. Download the public [NVIDIA DLSS SDK](https://github.com/NVIDIA/DLSS) into `third_party/dlss-sdk` (or point `DLSS_SDK` to its root directory, and set `DLSS_DLL_DIR` to `lib/Windows_<arch>/rel` or place `nvngx_dlss.dll` beside the binary). The static library is looked up in `lib/Windows_<arch>/x64` (or `arm64`) and directly in `lib/Windows_<arch>`.
 2. Build or run with `--features dlss`:
    ```bash
    cargo run -p euclidean-starter --features dlss
    ```
+
+This path is experimental: it is compiled only when the SDK is present, CI does not build or run it, and it has a known defect (NGX is evaluated before the frame's render passes are submitted, so it upscales the previous frame's inputs). The default TSR + RCAS upscaler is the supported path on every GPU.
+
+---
+
+## Known Limitations
+
+- **Portals** sit on vertical cell edges at floor level, with the fixed opening sizes of `EdgeKind` on the 2 m grid. Floor and ceiling portals (and momentum flings through them) are not possible.
+- **Blueprints** cannot express sloped floors or ramps (use `WorldBuilder` and `Plane::sloped`), and levels above 65,536 cells are not supported by the renderer.
+- **Lighting**: dynamic lights and the flashlight cast no shadows; reflection and GI bounces use a reduced shading model (no dynamic lights, no image material overrides).
+- **glTF import**: no skinning (skinned meshes import in their bind pose), no morph targets, no texture transforms; only base-colour textures are used. Meshes are capped at 256 texture layers in total.
+- **Materials**: a forged material is drawn in the world only when it overrides one of the 128 built-in slots; levels cannot yet reference new material names.
+- **DLSS** is experimental and unverified (see above); there is no MetalFX path.
+- **Determinism**: a seed and a playtest script replay identically on one machine; results are not guaranteed bit-identical across operating systems.
+- **UI**: the HUD overlay is drawn on the CPU (about 1.4 ms per frame at 720p while the HUD changes, cached when it does not).
+- **Audio**: an output device that disappears is not reconnected; restart the game.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at your option.
