@@ -41,9 +41,16 @@ pub const GAME_EVENT_SOUND_NAMES: &[&str] = &[
     "quest_started",
     "quest_completed",
     "npc_defeated",
+    "npc_damaged",
+    "weapon_fired",
+    "weapon_dry_fired",
+    "weapon_reload_started",
+    "weapon_reload_finished",
+    "weapon_equipped",
     "jump_pad_launched",
     "player_water_entered",
     "constraint_broken",
+    "npc_fell",
 ];
 
 /// Names of the engine's synthesized sound cues ([`SoundKind`]) other than footsteps.
