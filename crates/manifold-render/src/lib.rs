@@ -532,6 +532,13 @@ pub struct Renderer {
     mesh_tex: Option<wgpu::Texture>,
     mesh_tex_capacity: usize,
     mesh_tex_uploaded: usize,
+    /// The large mesh texture array (G-buffer binding 8, lighting binding 19), its layer
+    /// capacity, how many registry layers are in it, and the side its layers are stored at.
+    large_tex_view: wgpu::TextureView,
+    large_tex: Option<wgpu::Texture>,
+    large_tex_capacity: usize,
+    large_tex_uploaded: usize,
+    large_tex_size: u32,
     dyn_lights_buf: wgpu::Buffer,
     dyn_lights_scratch: Vec<GpuDynamicLight>,
     dropped_dyn_lights: usize,
@@ -602,6 +609,17 @@ impl Renderer {
                 storage_ro_entry(6),
                 wgpu::BindGroupLayoutEntry {
                     binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                // Large (1024x1024) mesh texture array, for alpha cutouts.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: false },
@@ -688,6 +706,17 @@ impl Renderer {
                     binding: 18,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                // Large (1024x1024) mesh texture array: base colour and alpha cutouts.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 19,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
                     count: None,
                 },
             ],
@@ -890,6 +919,7 @@ impl Renderer {
             upload_rgba_tex(device, queue, "manifold-sprite-atlas", sp_img.width, sp_img.height, &sp_img.rgba);
 
         let mesh_tex_view = create_mesh_tex_array(device, queue, &[]);
+        let large_tex_view = empty_large_tex_array(device, queue);
         let dummy_dyn_lights = [GpuDynamicLight::zeroed(); MAX_GPU_DYN_LIGHTS];
         let dyn_lights_buf = create_storage_buf(
             device,
@@ -952,6 +982,11 @@ impl Renderer {
             mesh_tex: None,
             mesh_tex_capacity: 0,
             mesh_tex_uploaded: 0,
+            large_tex_view,
+            large_tex: None,
+            large_tex_capacity: 0,
+            large_tex_uploaded: 0,
+            large_tex_size: large_mesh_texture_size_for(&device.limits()),
             dyn_lights_buf,
             dyn_lights_scratch: Vec::new(),
             dropped_dyn_lights: 0,
@@ -1089,6 +1124,114 @@ impl Renderer {
     /// Layers currently in the mesh texture array (uploaded, capacity).
     pub fn mesh_texture_layers(&self) -> (usize, usize) {
         (self.mesh_tex_uploaded, self.mesh_tex_capacity)
+    }
+
+    /// Replace the large mesh texture array with `layers` (`1024x1024` RGBA8 each, normally
+    /// `AssetRegistry::large_mesh_textures`; triangles name them with `MESH_TEX_LARGE_BIT`), with
+    /// full mip chains. On a device where [`large_mesh_texture_size_for`] is 256 every layer is
+    /// stored reduced to `256x256` (area filter): still textured, only less detailed. Layers past
+    /// [`manifold_assets::LARGE_MESH_TEXTURE_LAYERS`] (or the device's array limit) are dropped
+    /// and render untextured. Returns a warning (also printed) when layers were reduced or
+    /// dropped.
+    pub fn upload_large_mesh_textures(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layers: &[Vec<u8>],
+    ) -> Option<String> {
+        let keep = self.large_layers_that_fit(device, layers.len());
+        self.realloc_large_textures(device, queue, &layers[..keep], keep);
+        self.large_texture_warning(device, layers.len(), keep)
+    }
+
+    /// Upload only the large layers added since the last upload (`layers` must start with the
+    /// layers uploaded before, unchanged), growing the array by a quarter when it is full. Same
+    /// warnings as [`Renderer::upload_large_mesh_textures`], given when new layers arrive.
+    pub fn append_large_mesh_textures(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layers: &[Vec<u8>],
+    ) -> Option<String> {
+        let keep = self.large_layers_that_fit(device, layers.len());
+        if self.large_tex.is_none() || keep < self.large_tex_uploaded {
+            return self.upload_large_mesh_textures(device, queue, layers);
+        }
+        if keep == self.large_tex_uploaded {
+            return None;
+        }
+        if keep <= self.large_tex_capacity
+            && let Some(tex) = &self.large_tex
+        {
+            let stored = stored_large_layers(&layers[self.large_tex_uploaded..keep], self.large_tex_size);
+            write_mipped_layers(queue, tex, &stored, self.large_tex_uploaded as u32, self.large_tex_size);
+            self.large_tex_uploaded = keep;
+        } else {
+            let cap = manifold_assets::LARGE_MESH_TEXTURE_LAYERS.min(device.limits().max_texture_array_layers as usize);
+            let capacity = (keep + keep / 4).min(cap).max(keep);
+            self.realloc_large_textures(device, queue, &layers[..keep], capacity);
+        }
+        self.large_texture_warning(device, layers.len(), keep)
+    }
+
+    /// Large layers currently in the large mesh texture array (uploaded, capacity).
+    pub fn large_mesh_texture_layers(&self) -> (usize, usize) {
+        (self.large_tex_uploaded, self.large_tex_capacity)
+    }
+
+    /// Side at which this renderer stores large mesh texture layers (see
+    /// [`large_mesh_texture_size_for`]).
+    pub fn large_mesh_texture_size(&self) -> u32 {
+        self.large_tex_size
+    }
+
+    fn large_layers_that_fit(&self, device: &wgpu::Device, requested: usize) -> usize {
+        requested
+            .min(manifold_assets::LARGE_MESH_TEXTURE_LAYERS)
+            .min(device.limits().max_texture_array_layers as usize)
+    }
+
+    fn realloc_large_textures(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, layers: &[Vec<u8>], capacity: usize) {
+        self.large_tex_size = large_mesh_texture_size_for(&device.limits());
+        if layers.is_empty() {
+            self.large_tex_view = empty_large_tex_array(device, queue);
+            self.large_tex = None;
+            self.large_tex_capacity = 0;
+            self.large_tex_uploaded = 0;
+            return;
+        }
+        let (tex, view) =
+            create_mesh_layer_array(device, "manifold-mesh-tex-large-array", self.large_tex_size, capacity.max(1) as u32);
+        write_mipped_layers(queue, &tex, &stored_large_layers(layers, self.large_tex_size), 0, self.large_tex_size);
+        self.large_tex_view = view;
+        self.large_tex = Some(tex);
+        self.large_tex_capacity = capacity.max(1);
+        self.large_tex_uploaded = layers.len();
+    }
+
+    fn large_texture_warning(&self, device: &wgpu::Device, requested: usize, kept: usize) -> Option<String> {
+        let mut parts = Vec::new();
+        if kept < requested {
+            parts.push(format!(
+                "{requested} large mesh texture layers exceed the large array's {kept} layers; layers {kept}.. are dropped and those triangles render untextured"
+            ));
+        }
+        if kept > 0 && self.large_tex_size < manifold_assets::LARGE_MESH_TEX_SIZE {
+            let l = device.limits();
+            parts.push(format!(
+                "{kept} large mesh texture layer(s) are stored at {s}x{s}: this device offers only the baseline \
+                 limits ({} texture-array layers, {} px textures), so 1024x1024 detail is not kept",
+                l.max_texture_array_layers,
+                l.max_texture_dimension_2d,
+                s = self.large_tex_size
+            ));
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        let msg = parts.join("; ");
+        eprintln!("manifold-render: warning: {msg}");
+        Some(msg)
     }
 
     /// Upload custom image-based PBR surface textures (`256x256` RGBA8 albedo/normal/ORM layers),
@@ -1444,6 +1587,10 @@ impl Renderer {
                     binding: 7,
                     resource: wgpu::BindingResource::TextureView(&self.mesh_tex_view),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: wgpu::BindingResource::TextureView(&self.large_tex_view),
+                },
             ],
         });
         {
@@ -1544,6 +1691,10 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 18,
                     resource: wgpu::BindingResource::Sampler(&self.mesh_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 19,
+                    resource: wgpu::BindingResource::TextureView(&self.large_tex_view),
                 },
             ],
         });
@@ -2477,6 +2628,50 @@ fn write_mipped_layers(queue: &wgpu::Queue, tex: &wgpu::Texture, layers: &[Vec<u
             write(k as u32 + 1, (size >> (k + 1)).max(1), level);
         }
     }
+}
+
+/// Side at which large mesh texture layers are stored on a device with `limits`:
+/// [`manifold_assets::LARGE_MESH_TEX_SIZE`] (1024), or `MESH_TEX_SIZE` (256) on a device that
+/// offers only the baseline texture-array layers ([`manifold_assets::BASELINE_TEXTURE_LAYERS`],
+/// e.g. under `MANIFOLD_MAX_TEXTURE_LAYERS=256`) or cannot hold 1024-texel textures. A
+/// baseline device is treated as a small one, so large pictures cost it no more memory than
+/// standard layers.
+pub fn large_mesh_texture_size_for(limits: &wgpu::Limits) -> u32 {
+    let large = manifold_assets::LARGE_MESH_TEX_SIZE;
+    if limits.max_texture_dimension_2d < large
+        || limits.max_texture_array_layers as usize <= manifold_assets::BASELINE_TEXTURE_LAYERS
+    {
+        MESH_TEX_SIZE
+    } else {
+        large
+    }
+}
+
+/// `layers` (`1024x1024`) as stored at side `size` (reduced with an area filter below 1024).
+fn stored_large_layers(layers: &[Vec<u8>], size: u32) -> std::borrow::Cow<'_, [Vec<u8>]> {
+    let large = manifold_assets::LARGE_MESH_TEX_SIZE;
+    if size >= large {
+        return std::borrow::Cow::Borrowed(layers);
+    }
+    std::borrow::Cow::Owned(
+        layers
+            .iter()
+            .map(|l| {
+                if l.len() == manifold_assets::LARGE_MESH_TEX_BYTES {
+                    manifold_assets::resample_rgba_box(large, large, l, size)
+                } else {
+                    l.clone() // wrong size: written white by `write_mipped_layers`, with a warning
+                }
+            })
+            .collect(),
+    )
+}
+
+/// The placeholder large array: one white 1x1 layer (no large layers uploaded).
+fn empty_large_tex_array(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
+    let (tex, view) = create_sized_layer_array(device, "manifold-mesh-tex-large-array", 1, 1, 1);
+    write_mipped_layers(queue, &tex, &[vec![255u8; 4]], 0, 1);
+    view
 }
 
 /// An empty mipmapped `size`² mesh texture array for `capacity` layers.

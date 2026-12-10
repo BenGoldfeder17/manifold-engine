@@ -621,6 +621,9 @@ fn cmd_asset_preview(args: &[String]) -> Result<(), String> {
     if !session.assets.mesh_textures.is_empty() {
         renderer.upload_mesh_textures(&ctx.device, &ctx.queue, &session.assets.mesh_textures);
     }
+    if !session.assets.large_mesh_textures.is_empty() {
+        renderer.upload_large_mesh_textures(&ctx.device, &ctx.queue, &session.assets.large_mesh_textures);
+    }
     if !session.assets.custom_pbr_layers.is_empty() {
         renderer.upload_custom_pbr_materials(
             &ctx.device,

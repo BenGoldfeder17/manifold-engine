@@ -63,6 +63,8 @@ struct CustomPbrSlots {
 @group(0) @binding(17) var<uniform> custom_pbr_slots: CustomPbrSlots;
 // Repeat + trilinear sampler for mesh base-colour textures (primary hits only, outside the ray walk).
 @group(0) @binding(18) var s_mesh_tex: sampler;
+// Large (1024x1024) mesh texture layers, for triangles whose tex_layer has MESH_TEX_LARGE_BIT.
+@group(0) @binding(19) var t_mesh_tex_large: texture_2d_array<f32>;
 
 struct VsOut {
   @builtin(position) pos: vec4<f32>,
@@ -146,9 +148,14 @@ fn mesh_tex_lod(inst: GpuMeshInst, tri: GpuMeshTri, tdim: f32, footprint: f32, c
 
 // Filtered base-colour texel (sRGB-encoded rgb, alpha) of a textured mesh triangle at `uv`.
 fn mesh_base_texel(inst: GpuMeshInst, tri: GpuMeshTri, uv: vec2<f32>, footprint: f32, cos_view: f32) -> vec4<f32> {
+  if (mesh_tri_is_large(tri)) {
+    let tdim = f32(textureDimensions(t_mesh_tex_large).x);
+    let lod = mesh_tex_lod(inst, tri, tdim, footprint, cos_view);
+    return textureSampleLevel(t_mesh_tex_large, s_mesh_tex, uv, mesh_tri_layer(tri), lod);
+  }
   let tdim = f32(textureDimensions(t_mesh_tex).x);
   let lod = mesh_tex_lod(inst, tri, tdim, footprint, cos_view);
-  return textureSampleLevel(t_mesh_tex, s_mesh_tex, uv, i32(tri.tex_layer), lod);
+  return textureSampleLevel(t_mesh_tex, s_mesh_tex, uv, mesh_tri_layer(tri), lod);
 }
 
 fn sky_noise2(p: vec2<f32>) -> f32 {

@@ -44,6 +44,7 @@ struct RenderUniforms {
 @group(0) @binding(5) var<storage, read> mesh_tris: array<GpuMeshTri>;
 @group(0) @binding(6) var<storage, read> mesh_insts: array<GpuMeshInst>;
 @group(0) @binding(7) var t_mesh_tex: texture_2d_array<f32>;
+@group(0) @binding(8) var t_mesh_tex_large: texture_2d_array<f32>;
 
 struct VsOut {
   @builtin(position) pos: vec4<f32>,

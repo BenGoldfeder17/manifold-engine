@@ -232,12 +232,33 @@ fn mesh_tri_uv(tri: GpuMeshTri, u: f32, v: f32) -> vec2<f32> {
 
 // Texel of the mesh texture array for an unwrapped UV: wrapped per sample, nearest texel.
 fn mesh_texel(uv: vec2<f32>) -> vec2<i32> {
-  let tdim = vec2<i32>(textureDimensions(t_mesh_tex));
+  return mesh_texel_in(uv, vec2<i32>(textureDimensions(t_mesh_tex)));
+}
+
+// Nearest texel of a `tdim`-sized layer for an unwrapped UV, wrapped per sample.
+fn mesh_texel_in(uv: vec2<f32>, tdim: vec2<i32>) -> vec2<i32> {
   return clamp(vec2<i32>(floor((uv - floor(uv)) * vec2<f32>(tdim))), vec2<i32>(0), tdim - vec2<i32>(1));
 }
 
+// `tex_layer` bit selecting the large (1024x1024) array `t_mesh_tex_large`
+// (`manifold_assets::MESH_TEX_LARGE_BIT`); NO_MESH_TEX (all bits) still means untextured.
+const MESH_TEX_LARGE_BIT: u32 = 0x80000000u;
+
+fn mesh_tri_is_large(tri: GpuMeshTri) -> bool {
+  return (tri.tex_layer & MESH_TEX_LARGE_BIT) != 0u;
+}
+
+// Layer index of a textured triangle within its array.
+fn mesh_tri_layer(tri: GpuMeshTri) -> i32 {
+  return i32(tri.tex_layer & ~MESH_TEX_LARGE_BIT);
+}
+
 fn mesh_tri_has_texture(tri: GpuMeshTri) -> bool {
-  return tri.tex_layer != NO_MESH_TEX && tri.tex_layer < textureNumLayers(t_mesh_tex);
+  if (tri.tex_layer == NO_MESH_TEX) { return false; }
+  if (mesh_tri_is_large(tri)) {
+    return (tri.tex_layer & ~MESH_TEX_LARGE_BIT) < textureNumLayers(t_mesh_tex_large);
+  }
+  return tri.tex_layer < textureNumLayers(t_mesh_tex);
 }
 
 fn mesh_tri_metallic(tri: GpuMeshTri) -> f32 { return f32(tri.material & 0xFFu) / 255.0; }
@@ -250,7 +271,13 @@ fn mesh_tri_cut_out(tri: GpuMeshTri, u: f32, v: f32) -> bool {
   if (cut <= 0.0) { return false; }
   var a = f32((tri.rgba >> 24u) & 0xFFu) / 255.0;
   if (mesh_tri_has_texture(tri)) {
-    a = a * textureLoad(t_mesh_tex, mesh_texel(mesh_tri_uv(tri, u, v)), i32(tri.tex_layer), 0).a;
+    let uv = mesh_tri_uv(tri, u, v);
+    if (mesh_tri_is_large(tri)) {
+      let tdim = vec2<i32>(textureDimensions(t_mesh_tex_large));
+      a = a * textureLoad(t_mesh_tex_large, mesh_texel_in(uv, tdim), mesh_tri_layer(tri), 0).a;
+    } else {
+      a = a * textureLoad(t_mesh_tex, mesh_texel(uv), mesh_tri_layer(tri), 0).a;
+    }
   }
   return a < cut;
 }
