@@ -374,6 +374,7 @@ fn frame_scene<'a>(
         hud: Some(&sess.hud),
         hud_overlay_rgba: overlay,
         reset_history,
+        view_player: 0,
     }
 }
 

@@ -209,6 +209,10 @@ pub struct FrameScene<'a> {
     /// When set, composites directly instead of calling `draw_hud_rgba`.
     pub hud_overlay_rgba: Option<&'a [u8]>,
     pub reset_history: bool,
+    /// Local player whose view this is (split-screen; 0 otherwise): sprites owned by this
+    /// player (`SpriteInst::owner`, e.g. its own body) are skipped right in front of the
+    /// camera.
+    pub view_player: u8,
 }
 
 impl Default for FrameScene<'_> {
@@ -229,6 +233,7 @@ impl Default for FrameScene<'_> {
             hud: None,
             hud_overlay_rgba: None,
             reset_history: false,
+            view_player: 0,
         }
     }
 }
@@ -262,6 +267,8 @@ struct RenderUniforms {
     sky_horizon: [f32; 4],
     sun_dir: [f32; 4],
     sun_color: [f32; 4],
+    /// x = [`FrameScene::view_player`].
+    view_player: [u32; 4],
 }
 
 /// `struct CustomPbrSlots` in `light.wgsl`: base layer per material slot (`u32::MAX` = procedural)
@@ -1346,6 +1353,7 @@ impl Renderer {
                 scene.sky.sun_color[2],
                 scene.flashlight.intensity,
             ],
+            view_player: [scene.view_player as u32, 0, 0, 0],
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 

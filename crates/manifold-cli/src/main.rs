@@ -789,6 +789,7 @@ fn cmd_shot(args: &[String]) -> Result<(), String> {
                 None
             },
             reset_history: f == 0,
+            view_player: 0,
         };
         let res = renderer.render_to_rgba8(&ctx.device, &ctx.queue, &scene);
         rgba = res.0;
@@ -1006,6 +1007,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             hud: Some(&session.hud),
             hud_overlay_rgba: None,
             reset_history: f == 0,
+            view_player: 0,
         };
         let mut enc = ctx
             .device
@@ -1878,6 +1880,7 @@ fn cmd_playtest(args: &[String]) -> Result<(), String> {
                 hud: Some(&session.hud),
                 hud_overlay_rgba: Some(&ui_rgba),
                 reset_history: true,
+                view_player: 0,
             };
             let (rgba, w, h) = renderer.render_to_rgba8(&ctx.device, &ctx.queue, &scene);
             fs::create_dir_all(&out_dir)

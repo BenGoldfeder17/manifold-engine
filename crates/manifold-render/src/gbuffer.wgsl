@@ -34,6 +34,8 @@ struct RenderUniforms {
   sun_dir: vec4<f32>,
   // rgb = sun_color, w = flashlight_intensity
   sun_color: vec4<f32>,
+  // x = local player whose view this is (sprites it owns are skipped near the camera)
+  view_player: vec4<u32>,
 }
 
 @group(0) @binding(0) var<uniform> u: RenderUniforms;
@@ -143,7 +145,7 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
     if (state == WALK_CELL) {
       cur_step = march_cell_step(
         cell, o, d, just_crossed, entry_edge, back_n,
-        true, 0u, u.counts.z, t_total, mirrored
+        true, u.view_player.x, u.counts.z, t_total, mirrored
       );
       if (cur_step.hit_entry) {
         hit_surf = cur_step.surf;

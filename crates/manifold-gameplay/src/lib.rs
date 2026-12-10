@@ -3478,7 +3478,9 @@ impl GameSession {
             yaw: self.player.pose.yaw,
             glow: if self.player.flashlight_on { 0.4 } else { 0.0 },
             alpha: 1.0,
-            near_skip: 0.65,
+            // With guests, the renderer's owner rule hides each body from its own camera, so
+            // the others can see it up close.
+            near_skip: if self.guests.is_empty() { 0.65 } else { 0.05 },
         });
         for (gi, g) in self.guests.iter().enumerate() {
             sprites.push(SpriteInst {
@@ -3492,7 +3494,7 @@ impl GameSession {
                 yaw: g.pose.yaw,
                 glow: if g.flashlight_on { 0.4 } else { 0.0 },
                 alpha: 1.0,
-                near_skip: 0.65,
+                near_skip: 0.05,
             });
         }
 

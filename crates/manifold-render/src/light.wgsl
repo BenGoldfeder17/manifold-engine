@@ -19,6 +19,7 @@ struct RenderUniforms {
   sky_horizon: vec4<f32>,
   sun_dir: vec4<f32>,
   sun_color: vec4<f32>,
+  view_player: vec4<u32>,
 }
 
 struct AtlasRectGpu {

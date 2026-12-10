@@ -635,6 +635,7 @@ fn cmd_asset_preview(args: &[String]) -> Result<(), String> {
             hud: None,
             hud_overlay_rgba: None,
             reset_history: frame == 0,
+            view_player: 0,
         };
         let res = renderer.render_to_rgba8(&ctx.device, &ctx.queue, &scene);
         rgba = res.0;
