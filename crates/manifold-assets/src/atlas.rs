@@ -1,8 +1,11 @@
 //! Hi-Res Procedural RGBA8 Atlases: 32 Wall Decors (`512x1024`), 28 Floor Decals (`512x896`),
 //! 18 Multi-Facing Animated Billboard Sprite kinds, Bitmap Font, and HUD Drawer (tile counts include the empty `NONE` id 0).
+//! Sprite kinds and decals added from data ([`CustomSpriteKind`], [`CustomDecal`]) are appended
+//! after the built-in ones by [`sprite_atlas_with`] and [`decal_atlas_with`].
 
 use manifold_core::consts::{decal, decor};
 use manifold_core::view::{GameStatus, HudState, PostProfile, sprite_kind};
+use serde::{Deserialize, Serialize};
 use std::io::Write;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -303,14 +306,89 @@ pub fn decor_atlas() -> (AtlasImage, Vec<AtlasRect>) {
 
 pub const DECAL_TILE: u32 = 128;
 pub const DECAL_COLS: u32 = 4;
+/// Rows of the built-in decal atlas (custom decals add rows below).
 pub const DECAL_ROWS: u32 = 7;
+
+/// How a decal is shaded, per entry of the decal table (built-in or added from data).
+/// In a decal's `<name>.toml`: `emissive = 2.0`, `wet = true`, `wet_tint = 0.55`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DecalLook {
+    /// Glow strength of the decal's own colour (`0` = none; the built-in glowing decals use 2).
+    pub emissive: f32,
+    /// Mirror-like wet patch: the surface becomes smooth and glossy where the decal is opaque
+    /// (the built-in puddle, oil slick and ice patch).
+    pub wet: bool,
+    /// For a wet decal, how much of its own colour shows (`0` = clear water, the built-in
+    /// puddle; `0.55` = oil or ice).
+    pub wet_tint: f32,
+}
+
+impl Default for DecalLook {
+    fn default() -> Self {
+        Self { emissive: 0.0, wet: false, wet_tint: 0.55 }
+    }
+}
+
+/// The look of built-in decal `id` (the values the shaders used to hard-code).
+pub fn builtin_decal_look(id: u8) -> DecalLook {
+    match id {
+        decal::PUDDLE => DecalLook { wet: true, wet_tint: 0.0, ..DecalLook::default() },
+        decal::OIL_SLICK | decal::ICE_PATCH => DecalLook { wet: true, ..DecalLook::default() },
+        decal::RUNE_CIRCLE
+        | decal::SUMMON_SIGIL
+        | decal::ENERGY_SCORCH
+        | decal::ACID_POOL
+        | decal::JUMP_CHEVRON
+        | decal::MAGIC_ARRAY => DecalLook { emissive: 2.0, ..DecalLook::default() },
+        _ => DecalLook::default(),
+    }
+}
+
+/// A decal added from data: a `DECAL_TILE x DECAL_TILE` RGBA8 image (see
+/// [`decal_tile_from_image`]) and its look.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CustomDecal {
+    pub name: String,
+    pub image: AtlasImage,
+    pub look: DecalLook,
+}
+
+/// The decal atlas with its table: entry `id` has `rects[id]` (atlas UV rect and the floor
+/// placement used by `Cell::decal`) and `looks[id]`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DecalAtlas {
+    pub image: AtlasImage,
+    pub rects: Vec<AtlasRect>,
+    pub looks: Vec<DecalLook>,
+}
+
+/// A decal image made ready for the atlas: any square RGBA8 image, resized to
+/// `DECAL_TILE x DECAL_TILE`. Anything else is an error naming the problem.
+pub fn decal_tile_from_image(img: &AtlasImage) -> Result<AtlasImage, String> {
+    check_rgba(img)?;
+    if img.width != img.height {
+        return Err(format!("a decal image must be square, this one is {}x{}", img.width, img.height));
+    }
+    Ok(resize_rgba(img, DECAL_TILE, DECAL_TILE))
+}
 
 /// Build the `512 x 896` RGBA8 floor decal atlas (all 28 `decal::*` IDs).
 pub fn decal_atlas() -> (AtlasImage, Vec<AtlasRect>) {
+    let atlas = decal_atlas_with(&[]);
+    (atlas.image, atlas.rects)
+}
+
+/// Build the decal atlas: the 28 built-in decals exactly as [`decal_atlas`] draws them, then
+/// `custom` (ids `decal::COUNT..`) in the following tiles, 4 per row (`512 x 128*rows`; at most
+/// `decal::MAX_KINDS` entries in all, which is 64 rows). Extra entries past that are left out.
+pub fn decal_atlas_with(custom: &[CustomDecal]) -> DecalAtlas {
+    let custom = &custom[..custom.len().min(decal::MAX_KINDS - decal::COUNT as usize)];
+    let total = decal::COUNT as u32 + custom.len() as u32;
     let w = DECAL_COLS * DECAL_TILE;
-    let h = DECAL_ROWS * DECAL_TILE;
+    let h = total.div_ceil(DECAL_COLS).max(DECAL_ROWS) * DECAL_TILE;
     let mut img = AtlasImage::new(w, h);
-    let mut rects = Vec::with_capacity(decal::COUNT as usize);
+    let mut rects = Vec::with_capacity(total as usize);
 
     for id in 0..decal::COUNT {
         let col = (id as u32) % DECAL_COLS;
@@ -468,17 +546,155 @@ pub fn decal_atlas() -> (AtlasImage, Vec<AtlasRect>) {
             placement: [0.18, 0.82, 0.18, 0.82],
         });
     }
-    (img, rects)
+    let mut looks: Vec<DecalLook> = (0..decal::COUNT).map(builtin_decal_look).collect();
+    for (k, c) in custom.iter().enumerate() {
+        let id = decal::COUNT as u32 + k as u32;
+        let (col, row) = (id % DECAL_COLS, id / DECAL_COLS);
+        blit(&mut img, &c.image, col * DECAL_TILE, row * DECAL_TILE);
+        rects.push(AtlasRect {
+            uv: [
+                (col * DECAL_TILE) as f32 / w as f32,
+                (row * DECAL_TILE) as f32 / h as f32,
+                ((col + 1) * DECAL_TILE) as f32 / w as f32,
+                ((row + 1) * DECAL_TILE) as f32 / h as f32,
+            ],
+            placement: [0.18, 0.82, 0.18, 0.82],
+        });
+        looks.push(c.look);
+    }
+    DecalAtlas { image: img, rects, looks }
 }
 
-pub const SPRITE_TILE_W: u32 = 64;
-pub const SPRITE_TILE_H: u32 = 96;
+pub const SPRITE_TILE_W: u32 = manifold_core::view::SPRITE_TILE_W;
+pub const SPRITE_TILE_H: u32 = manifold_core::view::SPRITE_TILE_H;
 pub const SPRITE_COLS: u32 = 4;
+/// Rows of the built-in sprite atlas (18 kinds x 3 facings).
 pub const SPRITE_ROWS: u32 = (sprite_kind::COUNT as u32) * 3;
+/// Most sprite kinds stacked in one atlas column block (`28 * 3 * 96 = 8064` pixels, within the
+/// default 8192 texture size); further kinds go into blocks to the right.
+pub const SPRITE_KINDS_PER_BLOCK: u32 = 28;
 
-/// Build the 6-archetype billboard sprite sheet (`player_body`, `stalker_entity`, `hologram_beacon`, `security_guard`, `floating_wisp`, `torch_flame`).
+/// A sprite kind added from data: a `4 x 3` sheet of `SPRITE_TILE_W x SPRITE_TILE_H` frames
+/// (`256 x 288`; columns are animation frames, rows the front, side and back facings), as made
+/// by [`sprite_sheet_from_image`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct CustomSpriteKind {
+    pub name: String,
+    pub sheet: AtlasImage,
+}
+
+/// The sprite atlas and its layout. Kind `k` occupies the `256 x 288` block at column
+/// `k / kinds_per_block` and row `k % kinds_per_block`; `kinds_per_block` is the atlas height
+/// divided by `3 * SPRITE_TILE_H`, which is how the shaders find it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpriteAtlas {
+    pub image: AtlasImage,
+    pub kinds: u32,
+    pub kinds_per_block: u32,
+}
+
+impl SpriteAtlas {
+    /// Top-left pixel of `frame` (0..4) of `kind` seen from `facing` (0 = front, 1 = side, 2 = back).
+    pub fn tile_origin(&self, kind: u8, facing: u32, frame: u32) -> (u32, u32) {
+        let k = kind as u32;
+        let block = (k / self.kinds_per_block, k % self.kinds_per_block);
+        (
+            (block.0 * SPRITE_COLS + (frame & 3)) * SPRITE_TILE_W,
+            (block.1 * 3 + facing) * SPRITE_TILE_H,
+        )
+    }
+}
+
+/// A sprite sheet made ready for the atlas from an image of 4 frames in a row, either one row
+/// (used for all three facings) or three rows (front, side, back). Frames must be 2:3
+/// (width:height), any size; they are resized to `SPRITE_TILE_W x SPRITE_TILE_H`. Anything else
+/// is an error naming the problem.
+pub fn sprite_sheet_from_image(img: &AtlasImage) -> Result<AtlasImage, String> {
+    check_rgba(img)?;
+    let (w, h) = (img.width, img.height);
+    if w == 0 || w % (2 * SPRITE_COLS) != 0 {
+        return Err(format!(
+            "a sprite sheet is 4 frames in a row, each 2:3 (width:height), so its width must be a multiple of 8; this one is {w}x{h}"
+        ));
+    }
+    let fh = w / SPRITE_COLS * 3 / 2;
+    let rows = if h == fh {
+        1
+    } else if h == 3 * fh {
+        3
+    } else {
+        return Err(format!(
+            "a {w}-pixel-wide sprite sheet must be {fh} pixels high (one row) or {} (front, side and back rows); this one is {h}",
+            3 * fh
+        ));
+    };
+    let scaled = resize_rgba(img, SPRITE_COLS * SPRITE_TILE_W, rows * SPRITE_TILE_H);
+    let mut sheet = AtlasImage::new(SPRITE_COLS * SPRITE_TILE_W, 3 * SPRITE_TILE_H);
+    for facing in 0..3 {
+        let src_row = if rows == 1 { 0 } else { facing };
+        let row_bytes = (sheet.width * SPRITE_TILE_H * 4) as usize;
+        sheet.rgba[facing as usize * row_bytes..(facing as usize + 1) * row_bytes]
+            .copy_from_slice(&scaled.rgba[src_row as usize * row_bytes..(src_row as usize + 1) * row_bytes]);
+    }
+    Ok(sheet)
+}
+
+/// Build the 18-kind billboard sprite atlas (`256 x 5184`).
 pub fn sprite_atlas() -> AtlasImage {
-    let mut img = AtlasImage::new(SPRITE_COLS * SPRITE_TILE_W, SPRITE_ROWS * SPRITE_TILE_H);
+    sprite_atlas_with(&[]).image
+}
+
+/// Build the sprite atlas: the 18 built-in kinds exactly as [`sprite_atlas`] draws them, then
+/// `custom` (ids `sprite_kind::COUNT..`), stacked [`SPRITE_KINDS_PER_BLOCK`] kinds per column
+/// block (at most `sprite_kind::MAX_KINDS` kinds in all; extra entries are left out).
+pub fn sprite_atlas_with(custom: &[CustomSpriteKind]) -> SpriteAtlas {
+    let custom = &custom[..custom.len().min(sprite_kind::MAX_KINDS - sprite_kind::COUNT as usize)];
+    let kinds = sprite_kind::COUNT as u32 + custom.len() as u32;
+    let per_block = kinds.min(SPRITE_KINDS_PER_BLOCK);
+    let blocks = kinds.div_ceil(per_block);
+    let img = AtlasImage::new(blocks * SPRITE_COLS * SPRITE_TILE_W, per_block * 3 * SPRITE_TILE_H);
+    let mut atlas = SpriteAtlas { image: draw_builtin_sprites(img), kinds, kinds_per_block: per_block };
+    for (k, c) in custom.iter().enumerate() {
+        let (x, y) = atlas.tile_origin(sprite_kind::COUNT + k as u8, 0, 0);
+        blit(&mut atlas.image, &c.sheet, x, y);
+    }
+    atlas
+}
+
+/// Copy `src` into `dst` with its top-left corner at `(x, y)` (clipped to `dst`).
+fn blit(dst: &mut AtlasImage, src: &AtlasImage, x: u32, y: u32) {
+    let w = src.width.min(dst.width.saturating_sub(x)) as usize;
+    for row in 0..src.height.min(dst.height.saturating_sub(y)) {
+        let s = (row * src.width * 4) as usize;
+        let d = (((y + row) * dst.width + x) * 4) as usize;
+        dst.rgba[d..d + w * 4].copy_from_slice(&src.rgba[s..s + w * 4]);
+    }
+}
+
+fn check_rgba(img: &AtlasImage) -> Result<(), String> {
+    if img.width == 0 || img.height == 0 || img.rgba.len() != (img.width * img.height * 4) as usize {
+        return Err(format!(
+            "image data is {} bytes, not {}x{} RGBA8",
+            img.rgba.len(),
+            img.width,
+            img.height
+        ));
+    }
+    Ok(())
+}
+
+/// `img` scaled to `w x h` (a copy when the size already matches).
+fn resize_rgba(img: &AtlasImage, w: u32, h: u32) -> AtlasImage {
+    if img.width == w && img.height == h {
+        return img.clone();
+    }
+    let src = image::RgbaImage::from_raw(img.width, img.height, img.rgba.clone()).expect("checked RGBA8 size");
+    let filter = if img.width < w { image::imageops::FilterType::Nearest } else { image::imageops::FilterType::Triangle };
+    AtlasImage { width: w, height: h, rgba: image::imageops::resize(&src, w, h, filter).into_raw() }
+}
+
+/// Draw the built-in kinds into rows `0..54` of the first column block of `img`.
+fn draw_builtin_sprites(mut img: AtlasImage) -> AtlasImage {
     for kind in 0..sprite_kind::COUNT {
         for facing in 0..3u32 {
             let row = (kind as u32) * 3 + facing;

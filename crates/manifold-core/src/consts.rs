@@ -598,7 +598,11 @@ pub mod decal {
     pub const ASH_SCATTER: u8 = 25;
     pub const JUMP_CHEVRON: u8 = 26;
     pub const MAGIC_ARRAY: u8 = 27;
+    /// Built-in decals (with `NONE`); decals added from data (`assets/decals/*.png` or
+    /// `AssetRegistry::add_decal`) take the ids from `COUNT` up.
     pub const COUNT: u8 = 28;
+    /// Most decal ids, built-in and added (ids are `u8`, `NONE` included).
+    pub const MAX_KINDS: usize = 256;
 
     pub fn from_name(name: &str) -> Option<u8> {
         match name.trim().to_ascii_lowercase().as_str() {

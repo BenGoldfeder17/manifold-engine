@@ -10,6 +10,12 @@
 //! registered by the Asset Forge in an existing directory are kept.
 
 use crate::atlas::{AtlasImage, decal_atlas, decor_atlas, sprite_atlas};
+use crate::atlas::{
+    CustomDecal, CustomSpriteKind, DecalAtlas, DecalLook, SpriteAtlas, decal_atlas_with,
+    decal_tile_from_image, sprite_atlas_with, sprite_sheet_from_image,
+};
+use manifold_core::consts::decal;
+use manifold_core::view::sprite_kind;
 use crate::bvh::{
     MeshGpuFrame, MeshTilt, append_bvh_to_frame, place_bvh_instance_in_world_tilted,
     place_view_model_instance,
@@ -246,6 +252,11 @@ pub struct AssetRegistry {
     pub large_mesh_textures: Vec<Vec<u8>>,
     large_mesh_textures_revision: u64,
     large_texture_capacity: usize,
+    /// Sprite kinds added from data, ids `sprite_kind::COUNT..` in this order.
+    custom_sprite_kinds: Vec<CustomSpriteKind>,
+    /// Decals added from data, ids `decal::COUNT..` in this order.
+    custom_decals: Vec<CustomDecal>,
+    vfx_revision: u64,
 }
 
 /// One mesh to draw this frame. Build it with `..Default::default()` so new fields keep working.
@@ -304,6 +315,9 @@ impl AssetRegistry {
             large_mesh_textures: Vec::new(),
             large_mesh_textures_revision: 0,
             large_texture_capacity: LARGE_MESH_TEXTURE_LAYERS,
+            custom_sprite_kinds: Vec::new(),
+            custom_decals: Vec::new(),
+            vfx_revision: 0,
         }
     }
 
@@ -487,6 +501,7 @@ impl AssetRegistry {
                 }
             }
         }
+        reg.load_custom_vfx(assets_dir);
         reg
     }
 
@@ -4320,6 +4335,146 @@ fn encode_mono_wav_22khz(duration_secs: f32, sample_fn: fn(f32) -> f32) -> Vec<u
         out.extend_from_slice(&v.to_le_bytes());
     }
     out
+}
+
+/// Sprite kinds and decals added from data (issue #31).
+impl AssetRegistry {
+    /// Add a sprite kind at runtime and return its id (`sprite_kind::COUNT` for the first one,
+    /// then counting up). `sheet` is 4 frames in a row, one row (used for every facing) or
+    /// three (front, side, back), each frame 2:3 (width:height) at any size; see
+    /// [`sprite_sheet_from_image`]. Errors: a bad sheet, a name already used (built-in or added),
+    /// or all `sprite_kind::MAX_KINDS` ids taken. Upload the atlases again afterwards
+    /// (`Renderer::upload_vfx_atlases`; the app does it when [`AssetRegistry::vfx_revision`]
+    /// changes).
+    pub fn add_sprite_kind(&mut self, name: &str, sheet: &AtlasImage) -> Result<u8, String> {
+        if sprite_kind::from_name(name).is_some() || self.custom_sprite_kinds.iter().any(|k| k.name == name) {
+            return Err(format!("a sprite kind called '{name}' already exists"));
+        }
+        let id = sprite_kind::COUNT as usize + self.custom_sprite_kinds.len();
+        if id >= sprite_kind::MAX_KINDS {
+            return Err(format!("all {} sprite kind ids are in use", sprite_kind::MAX_KINDS));
+        }
+        let sheet = sprite_sheet_from_image(sheet).map_err(|e| format!("sprite kind '{name}': {e}"))?;
+        self.custom_sprite_kinds.push(CustomSpriteKind { name: name.to_string(), sheet });
+        self.vfx_revision += 1;
+        Ok(id as u8)
+    }
+
+    /// Add a decal at runtime and return its id (`decal::COUNT` for the first one, then counting
+    /// up). `image` is any square image (resized to 128x128); `look` sets its glow and wetness.
+    /// Errors: a non-square image, a name already used (built-in or added), or all
+    /// `decal::MAX_KINDS` ids taken. Upload the atlases again afterwards, as for
+    /// [`AssetRegistry::add_sprite_kind`].
+    pub fn add_decal(&mut self, name: &str, image: &AtlasImage, look: DecalLook) -> Result<u8, String> {
+        if decal::from_name(name).is_some() || self.custom_decals.iter().any(|d| d.name == name) {
+            return Err(format!("a decal called '{name}' already exists"));
+        }
+        let id = decal::COUNT as usize + self.custom_decals.len();
+        if id >= decal::MAX_KINDS {
+            return Err(format!("all {} decal ids are in use", decal::MAX_KINDS));
+        }
+        let image = decal_tile_from_image(image).map_err(|e| format!("decal '{name}': {e}"))?;
+        self.custom_decals.push(CustomDecal { name: name.to_string(), image, look });
+        self.vfx_revision += 1;
+        Ok(id as u8)
+    }
+
+    /// Id of a sprite kind by name: a built-in one (`"vfx_spark"`) or one added from data.
+    pub fn sprite_kind_id(&self, name: &str) -> Option<u8> {
+        sprite_kind::from_name(name).or_else(|| {
+            let k = self.custom_sprite_kinds.iter().position(|k| k.name == name)?;
+            Some(sprite_kind::COUNT + k as u8)
+        })
+    }
+
+    /// Id of a decal by name: a built-in one (any name `decal::from_name` knows) or one added
+    /// from data.
+    pub fn decal_id(&self, name: &str) -> Option<u8> {
+        decal::from_name(name).or_else(|| {
+            let k = self.custom_decals.iter().position(|d| d.name == name)?;
+            Some(decal::COUNT + k as u8)
+        })
+    }
+
+    /// Sprite kinds added from data, in id order (ids `sprite_kind::COUNT..`).
+    pub fn custom_sprite_kinds(&self) -> &[CustomSpriteKind] {
+        &self.custom_sprite_kinds
+    }
+
+    /// Decals added from data, in id order (ids `decal::COUNT..`).
+    pub fn custom_decals(&self) -> &[CustomDecal] {
+        &self.custom_decals
+    }
+
+    /// Counter bumped whenever a sprite kind or decal is added, so a renderer can tell when to
+    /// rebuild its atlases.
+    pub fn vfx_revision(&self) -> u64 {
+        self.vfx_revision
+    }
+
+    /// The sprite atlas with the built-in and the added kinds.
+    pub fn sprite_atlas(&self) -> SpriteAtlas {
+        sprite_atlas_with(&self.custom_sprite_kinds)
+    }
+
+    /// The decal atlas and table with the built-in and the added decals.
+    pub fn decal_atlas(&self) -> DecalAtlas {
+        decal_atlas_with(&self.custom_decals)
+    }
+
+    /// Load `assets/sprites/*.png` and `assets/decals/*.png` (with an optional `<name>.toml`
+    /// beside a decal holding its [`DecalLook`]), each folder in file-name order so the ids are
+    /// the same on every run. Unreadable or wrongly sized files are skipped with a warning.
+    fn load_custom_vfx(&mut self, assets_dir: &Path) {
+        for path in sorted_pngs(&assets_dir.join("sprites")) {
+            let name = file_stem(&path);
+            let added = read_png_image(&path).and_then(|img| self.add_sprite_kind(&name, &img));
+            if let Err(e) = added {
+                self.warn(format!("skipped sprite '{}': {e}", path.display()));
+            }
+        }
+        for path in sorted_pngs(&assets_dir.join("decals")) {
+            let name = file_stem(&path);
+            let toml_path = path.with_extension("toml");
+            let look = match fs::read_to_string(&toml_path) {
+                Ok(raw) => match toml::from_str::<DecalLook>(&raw) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        self.warn(format!("ignored '{}' (default look used): {e}", toml_path.display()));
+                        DecalLook::default()
+                    }
+                },
+                Err(_) => DecalLook::default(),
+            };
+            let added = read_png_image(&path).and_then(|img| self.add_decal(&name, &img, look));
+            if let Err(e) = added {
+                self.warn(format!("skipped decal '{}': {e}", path.display()));
+            }
+        }
+    }
+}
+
+/// `*.png` files directly in `dir`, sorted by path (none when the folder does not exist).
+fn sorted_pngs(dir: &Path) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("png")))
+                .collect()
+        })
+        .unwrap_or_default();
+    paths.sort();
+    paths
+}
+
+fn file_stem(path: &Path) -> String {
+    path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string()
+}
+
+fn read_png_image(path: &Path) -> Result<AtlasImage, String> {
+    let img = image::open(path).map_err(|e| format!("unreadable image: {e}"))?.to_rgba8();
+    Ok(AtlasImage { width: img.width(), height: img.height(), rgba: img.into_raw() })
 }
 
 fn load_png_rgba_256(path: &Path) -> Option<Vec<u8>> {

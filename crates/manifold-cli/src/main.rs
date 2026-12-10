@@ -123,7 +123,7 @@ fn subcommand_usage(cmd: &str) -> Option<String> {
         "playtest" => "manifold playtest --script <file.toml> [--out-dir out/playtest] [--size WxH] [--backend ...]\n  Run a scripted playtest; prints a JSON report and exits 1 if an assertion fails.\n  Unknown keys in the script are errors. See the schema in `manifold playtest --schema`.".to_string(),
         "map" => format!("manifold map [WORLD SOURCE] [--out out/map.png] [--size <px>] [--depth <n>]\n  Render the unfolded topology map.\n{WORLD_FLAGS}"),
         "agree" => format!("manifold agree [WORLD SOURCE] [--backend auto|vulkan|dx12|metal]\n  CPU vs GPU primary-ray parity; exit 1 below 99.5%.\n{WORLD_FLAGS}"),
-        "bench" => format!("manifold bench [WORLD SOURCE] [--size WxH] [--frames N] [--backend auto|vulkan|dx12|metal]\n  Time shader compilation and frames.\n{WORLD_FLAGS}"),
+        "bench" => format!("manifold bench [WORLD SOURCE] [--size WxH] [--frames N] [--sprites N [--sprites-here]] [--decals N] [--backend auto|vulkan|dx12|metal]\n  Time shader compilation and frames; --sprites adds N spark billboards (spread over every cell, or all in the player's cell), --decals places N decals over the cells' floors, walls and ceilings.\n{WORLD_FLAGS}"),
         "new" => "manifold new <slug> [--mode euclidean|non_euclidean] [--dir <folder>] [--force]\n  Scaffold a game crate. Default folder: games/<slug> inside this workspace (a workspace\n  member, run with `cargo run -p <slug>`). With --dir outside games/, the crate gets its own\n  [workspace] and depends on this engine by absolute path. Refuses a non-empty folder\n  unless --force.".to_string(),
         _ => return None,
     };
@@ -671,6 +671,8 @@ fn cmd_shot(args: &[String]) -> Result<(), String> {
             &session.assets.custom_pbr_emissive,
         );
     }
+    renderer.upload_vfx_atlases(&ctx.device, &ctx.queue, &session.assets);
+    renderer.upload_placed_decals(&ctx.device, &ctx.queue, session.placed_decals());
 
     let mut ui = UiController::new();
     if let Some(npc_id) = &talk_npc_arg {
@@ -923,9 +925,20 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     let (world, post_profile) = load_world_from_flags(args)?;
     let mut frames = 24u32;
     let mut size = (1920u32, 1080u32);
+    let mut extra_sprites = 0usize;
+    let mut placed_decals = 0usize;
+    let sprites_here = args.iter().any(|a| a == "--sprites-here");
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--sprites" if i + 1 < args.len() => {
+                extra_sprites = args[i + 1].parse::<usize>().map_err(|_| "bad --sprites")?;
+                i += 1;
+            }
+            "--decals" if i + 1 < args.len() => {
+                placed_decals = args[i + 1].parse::<usize>().map_err(|_| "bad --decals")?;
+                i += 1;
+            }
             "--frames" if i + 1 < args.len() => {
                 frames = args[i + 1].parse::<u32>().map_err(|_| "bad --frames")?.max(1);
                 i += 1;
@@ -965,6 +978,20 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         cfg,
     );
     renderer.upload_cells(&ctx.device, &ctx.queue, &session.gpu_cells);
+    // `--decals N`: N placed decals over every cell's floor, walls and ceiling in turn.
+    for k in 0..placed_decals {
+        use manifold_core::view::{DecalSurface, PlacedDecal};
+        let cell = (k / 6 % session.world.len().max(1)) as u32;
+        let surface = match k % 6 {
+            0 => DecalSurface::Floor,
+            1 => DecalSurface::Ceiling,
+            s => DecalSurface::Wall(s as u8 - 2),
+        };
+        let h = manifold_core::rng::hash2(k as u32, 0xDE);
+        let pos = [0.2 + 0.6 * (h & 0xFF) as f32 / 255.0, 0.2 + 0.6 * ((h >> 8) & 0xFF) as f32 / 255.0];
+        session.place_decal(PlacedDecal { cell, surface, pos, size: [0.3, 0.3], ..PlacedDecal::default() }, None);
+    }
+    renderer.upload_placed_decals(&ctx.device, &ctx.queue, session.placed_decals());
 
     let out_tex = ctx.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("bench-target"),
@@ -991,7 +1018,8 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             },
             1.0 / 60.0,
         );
-        let (meshes, sprites) = session.build_visual_entities();
+        let (meshes, mut sprites) = session.build_visual_entities();
+        add_bench_sprites(&session, &mut sprites, extra_sprites, sprites_here);
         let dyn_lights = session.build_dynamic_lights();
         let scene = FrameScene {
             world: Some(&session.world),
@@ -1034,7 +1062,47 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         avg_ms,
         1000.0 / avg_ms.max(0.001)
     );
+    if extra_sprites > 0 {
+        println!(
+            "  Extra sprites  : {extra_sprites} ({})",
+            if sprites_here { "all in the camera's cell" } else { "spread over every cell" }
+        );
+    }
+    if placed_decals > 0 {
+        println!("  Placed decals  : {} drawn", session.placed_decals().len() - renderer.dropped_placed_decals());
+    }
     Ok(())
+}
+
+/// `bench --sprites N`: add `N` small spark billboards, one per cell in turn (or all in the
+/// player's cell with `--sprites-here`), at fixed pseudo-random spots, to load the sprite path.
+fn add_bench_sprites(
+    session: &GameSession,
+    sprites: &mut Vec<manifold_core::view::SpriteInst>,
+    n: usize,
+    here: bool,
+) {
+    let cells = session.world.len().max(1);
+    for k in 0..n {
+        let cell = if here { session.player.pose.cell } else { (k % cells) as u32 };
+        let h = manifold_core::rng::hash2(k as u32, 0xB3);
+        let (x, y) = (0.15 + 0.7 * (h & 0xFF) as f32 / 255.0, 0.15 + 0.7 * ((h >> 8) & 0xFF) as f32 / 255.0);
+        let floor = session.world.cell(cell).floor.at(x, y);
+        sprites.push(manifold_core::view::SpriteInst {
+            cell,
+            pos: [x, y, floor + 0.3 + 0.6 * ((h >> 16) & 0xFF) as f32 / 255.0],
+            half_width: 0.08,
+            height: 0.16,
+            kind: manifold_core::view::sprite_kind::VFX_SPARK,
+            frame: (k & 3) as u8,
+            owner: manifold_core::view::NO_OWNER,
+            yaw: 0.0,
+            glow: 1.5,
+            alpha: 1.0,
+            near_skip: 0.05,
+            ..manifold_core::view::SpriteInst::default()
+        });
+    }
 }
 
 /// Engine crates a scaffolded game depends on.
@@ -1859,10 +1927,12 @@ fn cmd_playtest(args: &[String]) -> Result<(), String> {
                         &session.assets.custom_pbr_emissive,
                     );
                 }
+                renderer.upload_vfx_atlases(&ctx.device, &ctx.queue, &session.assets);
                 gpu_ctx_renderer = Some((ctx, renderer));
             }
             let (ctx, renderer) = gpu_ctx_renderer.as_mut().unwrap();
             renderer.upload_cells(&ctx.device, &ctx.queue, &session.gpu_cells);
+            renderer.sync_placed_decals(&ctx.device, &ctx.queue, session.decals_revision(), session.placed_decals());
             let (meshes, sprites) = session.build_visual_entities();
             let dyn_lights = session.build_dynamic_lights();
             let ui_ctx = session.build_ui_context(Vec::new(), UiSettingsSnapshot::default(), None);

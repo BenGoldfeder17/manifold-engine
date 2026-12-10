@@ -41,6 +41,11 @@ pub use atlas::{
     AtlasImage, AtlasRect, SPRITE_COLS, SPRITE_ROWS, SPRITE_TILE_H, SPRITE_TILE_W, decal_atlas,
     decor_atlas, draw_hud_rgba, draw_text, sprite_atlas,
 };
+pub use atlas::{
+    CustomDecal, CustomSpriteKind, DecalAtlas, DecalLook, SPRITE_KINDS_PER_BLOCK, SpriteAtlas,
+    builtin_decal_look, decal_atlas_with, decal_tile_from_image, sprite_atlas_with,
+    sprite_sheet_from_image,
+};
 pub use bvh::{
     BVH_SENTINEL, BuiltBvh, CpuMeshHit, GpuBvhNode, GpuMeshInst, GpuMeshTri,
     INST_FLAG_HIGHLIGHTED, INST_FLAG_MIRRORED, INST_FLAG_PORTAL_DUP, MAX_FRAME_INSTANCES,

@@ -35,6 +35,8 @@ use manifold_assets::{
     decor_atlas, draw_hud_rgba, materials_wgsl, sprite_atlas,
 };
 use manifold_assets::INST_FLAG_VIEWMODEL;
+use manifold_assets::{AssetRegistry, DecalLook, builtin_decal_look};
+use manifold_core::view::{MAX_DECALS_PER_CELL, MAX_PLACED_DECALS, PlacedDecal};
 use manifold_core::gpu::GpuCell;
 use manifold_core::march::{Surf, march};
 use manifold_core::topo::find_relative_xf;
@@ -267,6 +269,7 @@ struct RenderUniforms {
     sky_horizon: [f32; 4],
     sun_dir: [f32; 4],
     sun_color: [f32; 4],
+    vfx_counts: [u32; 4],
 }
 
 /// `struct CustomPbrSlots` in `light.wgsl`: base layer per material slot (`u32::MAX` = procedural)
@@ -313,6 +316,56 @@ impl From<&AtlasRect> for AtlasRectGpu {
             placement: r.placement,
         }
     }
+}
+
+/// `struct DecalRecord` in `light.wgsl`: one entry of the decal table or one placed decal.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+struct DecalRecordGpu {
+    ids: [u32; 4],
+    b: [f32; 4],
+    c: [f32; 4],
+    d: [f32; 4],
+}
+
+/// The decal table records (UV rect, floor placement, look) of a decal atlas's entries.
+fn decal_table_records(rects: &[AtlasRect], looks: &[DecalLook]) -> Vec<DecalRecordGpu> {
+    rects
+        .iter()
+        .zip(looks)
+        .map(|(r, l)| DecalRecordGpu {
+            ids: [l.wet as u32, 0, 0, 0],
+            b: r.uv,
+            c: r.placement,
+            d: [l.emissive, l.wet_tint, 0.0, 0.0],
+        })
+        .collect()
+}
+
+/// Records of the placed decals to draw: those with a decal id in the table (`1..kinds`),
+/// sorted by cell (stable), at most [`MAX_DECALS_PER_CELL`] per cell (the first in list order)
+/// and [`MAX_PLACED_DECALS`] in all. Returns the records and how many decals were left out.
+fn placed_decal_records(decals: &[PlacedDecal], kinds: u32) -> (Vec<DecalRecordGpu>, usize) {
+    let mut sorted: Vec<&PlacedDecal> = decals.iter().filter(|d| d.decal != 0 && (d.decal as u32) < kinds).collect();
+    let mut dropped = decals.len() - sorted.len();
+    sorted.sort_by_key(|d| d.cell);
+    let mut out = Vec::with_capacity(sorted.len().min(MAX_PLACED_DECALS));
+    let mut run = (u32::MAX, 0usize);
+    for d in sorted {
+        run = if run.0 == d.cell { (d.cell, run.1 + 1) } else { (d.cell, 1) };
+        if run.1 > MAX_DECALS_PER_CELL || out.len() >= MAX_PLACED_DECALS {
+            dropped += 1;
+            continue;
+        }
+        let (s, c) = d.rotation.sin_cos();
+        out.push(DecalRecordGpu {
+            ids: [d.cell, d.surface.code() | ((d.decal as u32) << 8), 0, 0],
+            b: [d.pos[0], d.pos[1], (d.size[0] * 0.5).max(1.0e-4), (d.size[1] * 0.5).max(1.0e-4)],
+            c: [c, s, 0.0, 0.0],
+            d: d.tint.map(|v| v.clamp(0.0, 1.0)),
+        });
+    }
+    (out, dropped)
 }
 
 struct RenderTargets {
@@ -522,6 +575,10 @@ pub struct Renderer {
     cells_cap: usize,
     cell_count: u32,
     sprites_buf: wgpu::Buffer,
+    /// The frame's sprites as uploaded: the first `MAX_SPRITES` of the list, sorted by cell.
+    sprites_sorted: Vec<GpuSprite>,
+    dropped_sprites: usize,
+    warned_sprite_cap: bool,
     mesh_nodes_buf: wgpu::Buffer,
     mesh_nodes_cap: usize,
     mesh_tris_buf: wgpu::Buffer,
@@ -555,6 +612,17 @@ pub struct Renderer {
     decor_rects_buf: wgpu::Buffer,
     decal_atlas_view: wgpu::TextureView,
     decal_rects_buf: wgpu::Buffer,
+    /// Records the decal buffer holds room for.
+    decal_rects_cap: usize,
+    /// The decal table (one record per decal id), then the placed decals sorted by cell.
+    decal_records: Vec<DecalRecordGpu>,
+    decal_kind_count: u32,
+    /// `AssetRegistry::vfx_revision` of the atlases last uploaded (`None` = built-in atlases).
+    vfx_atlas_revision: Option<u64>,
+    dropped_placed_decals: usize,
+    warned_placed_decal_cap: bool,
+    /// Revision passed to the last [`Renderer::sync_placed_decals`] upload.
+    placed_decals_revision: Option<u64>,
     linear_sampler: wgpu::Sampler,
     /// Repeat + trilinear sampler for mesh base-colour textures (lighting pass binding 18).
     mesh_sampler: wgpu::Sampler,
@@ -881,7 +949,7 @@ impl Renderer {
 
         let dummy_cell = GpuCell::zeroed();
         let cells_buf = create_storage_buf(device, "manifold-cells-buf", bytemuck::bytes_of(&dummy_cell));
-        let dummy_sprites = [GpuSprite::zeroed(); MAX_SPRITES];
+        let dummy_sprites = vec![GpuSprite::zeroed(); MAX_SPRITES];
         let sprites_buf = create_storage_buf(
             device,
             "manifold-sprites-buf",
@@ -912,7 +980,8 @@ impl Renderer {
         let (decal_img, decal_rects) = decal_atlas();
         let decal_atlas_view =
             upload_rgba_tex(device, queue, "manifold-decal-atlas", decal_img.width, decal_img.height, &decal_img.rgba);
-        let decal_gpu: Vec<AtlasRectGpu> = decal_rects.iter().map(AtlasRectGpu::from).collect();
+        let decal_looks: Vec<DecalLook> = (0..decal_rects.len() as u8).map(builtin_decal_look).collect();
+        let decal_gpu = decal_table_records(&decal_rects, &decal_looks);
         let decal_rects_buf = create_storage_buf(
             device,
             "manifold-decal-rects",
@@ -975,6 +1044,9 @@ impl Renderer {
             cells_cap: 1,
             cell_count: 1,
             sprites_buf,
+            sprites_sorted: Vec::with_capacity(MAX_SPRITES),
+            dropped_sprites: 0,
+            warned_sprite_cap: false,
             mesh_nodes_buf,
             mesh_nodes_cap: 1,
             mesh_tris_buf,
@@ -1003,6 +1075,13 @@ impl Renderer {
             decor_rects_buf,
             decal_atlas_view,
             decal_rects_buf,
+            decal_rects_cap: decal_gpu.len(),
+            decal_kind_count: decal_gpu.len() as u32,
+            decal_records: decal_gpu,
+            vfx_atlas_revision: None,
+            dropped_placed_decals: 0,
+            warned_placed_decal_cap: false,
+            placed_decals_revision: None,
             linear_sampler,
             mesh_sampler,
             gbuf_bgl,
@@ -1278,6 +1357,98 @@ impl Renderer {
         self.dropped_dyn_lights
     }
 
+    /// Rebuild the sprite and decal atlases and the decal table from `assets`: the built-in
+    /// sprite kinds and decals plus those added from data (`assets/sprites/*.png`,
+    /// `assets/decals/*.png`, `AssetRegistry::add_sprite_kind` / `add_decal`). Call it after
+    /// loading a session's assets and again whenever `AssetRegistry::vfx_revision` changes.
+    /// Placed decals are kept. Without a call the renderer draws the built-in atlases.
+    pub fn upload_vfx_atlases(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, assets: &AssetRegistry) {
+        let sp = assets.sprite_atlas();
+        self.sprite_atlas_view =
+            upload_rgba_tex(device, queue, "manifold-sprite-atlas", sp.image.width, sp.image.height, &sp.image.rgba);
+        let da = assets.decal_atlas();
+        self.decal_atlas_view =
+            upload_rgba_tex(device, queue, "manifold-decal-atlas", da.image.width, da.image.height, &da.image.rgba);
+        let placed = self.decal_records.split_off(self.decal_kind_count as usize);
+        self.decal_records = decal_table_records(&da.rects, &da.looks);
+        self.decal_kind_count = self.decal_records.len() as u32;
+        self.decal_records.extend(placed);
+        upload_dynamic_storage(
+            device,
+            queue,
+            "manifold-decal-rects",
+            &mut self.decal_rects_buf,
+            &mut self.decal_rects_cap,
+            &self.decal_records,
+        );
+        self.vfx_atlas_revision = Some(assets.vfx_revision());
+    }
+
+    /// Replace the placed decals (several per cell, on floors, ceilings and walls; see
+    /// [`PlacedDecal`]). Call it when the list changes (`GameSession::decals_revision`), not every
+    /// frame. They are kept in the decal buffer after the decal table, sorted by cell; at most
+    /// [`MAX_DECALS_PER_CELL`] per cell and [`MAX_PLACED_DECALS`] in all are drawn, and decals
+    /// with an id outside the table are skipped. Returns how many were left out (also
+    /// [`Renderer::dropped_placed_decals`]).
+    pub fn upload_placed_decals(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, decals: &[PlacedDecal]) -> usize {
+        let (records, dropped) = placed_decal_records(decals, self.decal_kind_count);
+        if dropped > 0 && !self.warned_placed_decal_cap {
+            self.warned_placed_decal_cap = true;
+            eprintln!(
+                "manifold-render: warning: {dropped} placed decal(s) not drawn: more than {MAX_DECALS_PER_CELL} in a cell, \
+                 more than {MAX_PLACED_DECALS} in all, or an unknown decal id (warned once)"
+            );
+        }
+        self.dropped_placed_decals = dropped;
+        self.placed_decals_revision = None;
+        self.decal_records.truncate(self.decal_kind_count as usize);
+        self.decal_records.extend(records);
+        upload_dynamic_storage(
+            device,
+            queue,
+            "manifold-decal-rects",
+            &mut self.decal_rects_buf,
+            &mut self.decal_rects_cap,
+            &self.decal_records,
+        );
+        dropped
+    }
+
+    /// Placed decals left out by the last [`Renderer::upload_placed_decals`].
+    pub fn dropped_placed_decals(&self) -> usize {
+        self.dropped_placed_decals
+    }
+
+    /// [`Renderer::upload_placed_decals`] unless `revision` (`GameSession::decals_revision`) is
+    /// the one this method uploaded last (cheap to call every frame).
+    pub fn sync_placed_decals(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        revision: u64,
+        decals: &[PlacedDecal],
+    ) {
+        if self.placed_decals_revision != Some(revision) {
+            self.upload_placed_decals(device, queue, decals);
+            self.placed_decals_revision = Some(revision);
+        }
+    }
+
+    /// [`Renderer::upload_vfx_atlases`] if `assets.vfx_revision()` differs from the revision last
+    /// uploaded (cheap to call every frame).
+    pub fn sync_vfx_atlases(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, assets: &AssetRegistry) {
+        if self.vfx_atlas_revision != Some(assets.vfx_revision()) {
+            self.upload_vfx_atlases(device, queue, assets);
+        }
+    }
+
+    /// Sprites left out of the last frame: only the first [`MAX_SPRITES`] of
+    /// [`FrameScene::sprites`] are drawn, so put the ones that matter most first
+    /// (`GameSession::build_visual_entities` lists VFX particles last).
+    pub fn dropped_sprites(&self) -> usize {
+        self.dropped_sprites
+    }
+
     pub fn active_upscaler(&self) -> ActiveUpscaler {
         self.upscaler.active_upscaler()
     }
@@ -1316,14 +1487,19 @@ impl Renderer {
             self.prev_camera = None;
         }
 
-        // Upload sprites & dynamic posed 3D mesh BVHs
-        let sprite_count = scene.sprites.len().min(MAX_SPRITES);
+        // Upload sprites (the first `MAX_SPRITES` of the list, sorted by cell) & dynamic posed 3D mesh BVHs
+        let dropped_sprites = pack_sprites(scene.sprites, &mut self.sprites_sorted);
+        if dropped_sprites > 0 && !self.warned_sprite_cap {
+            self.warned_sprite_cap = true;
+            eprintln!(
+                "manifold-render: warning: {dropped_sprites} sprite(s) dropped this frame: only the first \
+                 {MAX_SPRITES} of the list are drawn (warned once)"
+            );
+        }
+        self.dropped_sprites = dropped_sprites;
+        let sprite_count = self.sprites_sorted.len();
         if sprite_count > 0 {
-            let mut gpu_sp = [GpuSprite::zeroed(); MAX_SPRITES];
-            for (i, sp) in scene.sprites.iter().take(sprite_count).enumerate() {
-                gpu_sp[i] = GpuSprite::from(sp);
-            }
-            queue.write_buffer(&self.sprites_buf, 0, bytemuck::cast_slice(&gpu_sp));
+            queue.write_buffer(&self.sprites_buf, 0, bytemuck::cast_slice(&self.sprites_sorted));
         }
 
         let mut has_view_model = false;
@@ -1518,6 +1694,12 @@ impl Renderer {
                 scene.sky.sun_color[1],
                 scene.sky.sun_color[2],
                 scene.flashlight.intensity,
+            ],
+            vfx_counts: [
+                self.decal_kind_count,
+                (self.decal_records.len() as u32).saturating_sub(self.decal_kind_count),
+                0,
+                0,
             ],
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
@@ -2293,6 +2475,23 @@ fn create_storage_buf(device: &wgpu::Device, label: &str, bytes: &[u8]) -> wgpu:
 /// added with all of those cell images or not at all, so a light is never cut off at a cell edge.
 /// When the table cannot hold every light, lights whose cell is fewer portal hops from `view_cell`
 /// go first (ties keep the caller's order). Returns the number of lights dropped.
+/// Pack the first [`MAX_SPRITES`] of `sprites` into `out` in ascending cell order (stable, so
+/// same-cell order is kept; the shaders binary-search a cell's run). Returns how many sprites
+/// past the cap were left out.
+fn pack_sprites(sprites: &[SpriteInst], out: &mut Vec<GpuSprite>) -> usize {
+    let keep = sprites.len().min(MAX_SPRITES);
+    out.clear();
+    out.extend(sprites[..keep].iter().map(GpuSprite::from));
+    out.sort_by_key(|s| s.ids[0]);
+    sprites.len() - keep
+}
+
+/// CPU twin of `sprite_lower_bound` in `march.wgsl` (used by tests).
+#[cfg(test)]
+fn sprite_lower_bound(sprites: &[GpuSprite], cell: u32) -> usize {
+    sprites.partition_point(|s| s.ids[0] < cell)
+}
+
 fn pack_dynamic_lights(
     world: Option<&World>,
     view_cell: Option<u32>,
@@ -3007,5 +3206,40 @@ mod tests {
                 .validate(&module)
                 .unwrap_or_else(|e| panic!("Naga validation error in {name}:\n{e:?}"));
         }
+    }
+
+    #[test]
+    fn sprites_are_capped_in_list_order_and_sorted_into_cell_runs() {
+        let sprite = |cell: u32, tag: u8| SpriteInst {
+            cell,
+            pos: [0.5; 3],
+            half_width: 0.1,
+            height: 0.2,
+            kind: tag,
+            frame: 0,
+            owner: 0,
+            yaw: 0.0,
+            glow: 0.0,
+            alpha: 1.0,
+            near_skip: 0.0,
+            ..SpriteInst::default()
+        };
+        let cells = [7u32, 2, 7, 0, 9, 2, 2, 7, 5, 0, 9, 9, 1];
+        let src: Vec<SpriteInst> = cells.iter().enumerate().map(|(k, &c)| sprite(c, k as u8)).collect();
+        let mut packed = Vec::new();
+        assert_eq!(pack_sprites(&src, &mut packed), 0);
+        assert!(packed.windows(2).all(|w| w[0].ids[0] <= w[1].ids[0]));
+        for cell in 0..11u32 {
+            let lo = sprite_lower_bound(&packed, cell);
+            let run: Vec<u32> = packed[lo..].iter().take_while(|s| s.ids[0] == cell).map(|s| s.ids[1] & 0xFF).collect();
+            let expect: Vec<u32> = src.iter().filter(|s| s.cell == cell).map(|s| s.kind as u32).collect();
+            assert_eq!(run, expect, "cell {cell}");
+        }
+
+        // Past the cap the end of the list is dropped, whatever the cells.
+        let long: Vec<SpriteInst> = (0..MAX_SPRITES + 10).map(|k| sprite((MAX_SPRITES + 10 - k) as u32, 1)).collect();
+        assert_eq!(pack_sprites(&long, &mut packed), 10);
+        assert_eq!(packed.len(), MAX_SPRITES);
+        assert_eq!(packed[0].ids[0], 11, "the 10 last sprites (cells 1..=10) are the dropped ones");
     }
 }

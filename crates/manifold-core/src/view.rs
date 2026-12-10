@@ -94,10 +94,51 @@ pub mod sprite_kind {
     pub const VFX_DUST_PUFF: u8 = 15;
     pub const VFX_GRAPPLE_NODE: u8 = 16;
     pub const VFX_FROST_SHARD: u8 = 17;
+    /// Built-in kinds; kinds added from data (`assets/sprites/*.png` or
+    /// `AssetRegistry::add_sprite_kind`) take the ids from `COUNT` up.
     pub const COUNT: u8 = 18;
+    /// Most sprite kinds, built-in and added (ids are `u8`).
+    pub const MAX_KINDS: usize = 256;
+
+    pub const ALL_NAMES: [(&str, u8); 18] = [
+        ("player_body", PLAYER_BODY),
+        ("stalker_entity", STALKER_ENTITY),
+        ("hologram_beacon", HOLOGRAM_BEACON),
+        ("security_guard", SECURITY_GUARD),
+        ("floating_wisp", FLOATING_WISP),
+        ("torch_flame", TORCH_FLAME),
+        ("vfx_spark", VFX_SPARK),
+        ("vfx_fireball", VFX_FIREBALL),
+        ("vfx_smoke", VFX_SMOKE),
+        ("vfx_portal_ring", VFX_PORTAL_RING),
+        ("npc_friendly_badge", NPC_FRIENDLY_BADGE),
+        ("npc_quest_star", NPC_QUEST_STAR),
+        ("vfx_heal_ring", VFX_HEAL_RING),
+        ("vfx_electric_arc", VFX_ELECTRIC_ARC),
+        ("vfx_water_splash", VFX_WATER_SPLASH),
+        ("vfx_dust_puff", VFX_DUST_PUFF),
+        ("vfx_grapple_node", VFX_GRAPPLE_NODE),
+        ("vfx_frost_shard", VFX_FROST_SHARD),
+    ];
+
+    /// Built-in kind by its snake_case name (`"vfx_spark"`); see `AssetRegistry::sprite_kind_id`
+    /// for kinds added from data.
+    pub fn from_name(name: &str) -> Option<u8> {
+        let lower = name.trim().to_ascii_lowercase();
+        ALL_NAMES.iter().find(|(n, _)| *n == lower).map(|&(_, id)| id)
+    }
 }
 
-pub const MAX_SPRITES: usize = 96;
+/// Size of one frame in the sprite atlas (pixels). Each kind has 4 frames (columns) x 3 facings
+/// (rows: front, side, back); see `manifold_assets::sprite_atlas_with` for the layout.
+pub const SPRITE_TILE_W: u32 = 64;
+pub const SPRITE_TILE_H: u32 = 96;
+
+/// Most billboard sprites drawn in one frame. The renderer keeps the first `MAX_SPRITES` of
+/// the frame's list (and reports the rest as dropped), uploads them sorted by cell, and a ray
+/// visiting a cell binary-searches that cell's run, so the cost of a cell does not depend on
+/// the total. The G-buffer stores 16 bits of sprite index (8 in `index`, 8 in `extra`).
+pub const MAX_SPRITES: usize = 1024;
 pub const MAX_PLAYERS: usize = 4;
 pub const NO_OWNER: u8 = 255;
 
@@ -114,6 +155,29 @@ pub struct SpriteInst {
     pub glow: f32,
     pub alpha: f32,
     pub near_skip: f32,
+    /// Colour multiplied into the sprite's atlas texels before shading, so it tints both the
+    /// albedo and the glow (`0..1` per channel, sRGB like the atlas; stored as 8 bits per
+    /// channel). White (the default) leaves the sprite exactly as drawn in the atlas.
+    pub tint: [f32; 3],
+}
+
+impl Default for SpriteInst {
+    fn default() -> Self {
+        Self {
+            cell: 0,
+            pos: [0.5, 0.5, 0.0],
+            half_width: 0.2,
+            height: 0.4,
+            kind: 0,
+            frame: 0,
+            owner: NO_OWNER,
+            yaw: 0.0,
+            glow: 0.0,
+            alpha: 1.0,
+            near_skip: 0.05,
+            tint: [1.0; 3],
+        }
+    }
 }
 
 #[repr(C)]
@@ -121,7 +185,15 @@ pub struct SpriteInst {
 pub struct GpuSprite {
     pub pos: [f32; 4],
     pub shape: [f32; 4],
+    /// `x` = cell, `y` = kind (bits 0..7) | owner (8..15), `z` = frame (0..7) | tint RGB8
+    /// (8..31, red lowest), `w` = near-skip distance (`f32` bits).
     pub ids: [u32; 4],
+}
+
+/// Pack a `0..1` tint into 24 bits (red in the lowest byte).
+fn pack_tint(t: [f32; 3]) -> u32 {
+    let q = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u32;
+    q(t[0]) | (q(t[1]) << 8) | (q(t[2]) << 16)
 }
 
 impl From<&SpriteInst> for GpuSprite {
@@ -132,11 +204,104 @@ impl From<&SpriteInst> for GpuSprite {
             ids: [
                 s.cell,
                 (s.kind as u32) | ((s.owner as u32) << 8),
-                s.frame as u32,
+                (s.frame as u32) | (pack_tint(s.tint) << 8),
                 s.near_skip.to_bits(),
             ],
         }
     }
+}
+
+/// Most placed decals drawn at once ([`PlacedDecal`]); the renderer drops the rest.
+pub const MAX_PLACED_DECALS: usize = 4096;
+/// Most placed decals drawn in one cell (all its surfaces together); the renderer keeps the first
+/// ones in list order and `GameSession::place_decal` removes a full cell's oldest decal.
+pub const MAX_DECALS_PER_CELL: usize = 32;
+
+/// The surface of a cell a [`PlacedDecal`] is stamped on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DecalSurface {
+    Floor,
+    Ceiling,
+    /// The wall slab on edge `0..4` (East, North, West, South), facing into the cell.
+    Wall(u8),
+}
+
+impl DecalSurface {
+    /// Code the shaders compare with: floor 0, ceiling 1, wall `e` is `2 + e`.
+    pub fn code(self) -> u32 {
+        match self {
+            Self::Floor => 0,
+            Self::Ceiling => 1,
+            Self::Wall(e) => 2 + (e as u32 & 3),
+        }
+    }
+}
+
+/// A decal placed on a floor, ceiling or wall of a cell, in addition to the cell's own floor
+/// decal (`Cell::decal`): bullet holes, blood, scorch marks. Upload a list of them with
+/// `Renderer::upload_placed_decals`; `GameSession::place_decal` and `stamp_decal_at_hit` keep one.
+///
+/// `pos` is the decal's centre in the surface's coordinates, the ones the lighting pass shades
+/// with: on the floor and ceiling the cell's `(x, y)`; on wall `e`, `(along, height)` where
+/// `along` is `topo::edge_coords(e, p).1` (0..1, counter-clockwise seen from above) and `height`
+/// is above the floor at that point. The image is drawn upright (its top toward `+y` on floors
+/// and ceilings, up on walls) and unmirrored as seen from inside the cell, turned
+/// counter-clockwise (as seen) by `rotation` radians; `size` is its width and height in cells.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PlacedDecal {
+    pub cell: CellId,
+    pub surface: DecalSurface,
+    pub pos: [f32; 2],
+    pub size: [f32; 2],
+    pub rotation: f32,
+    /// Decal id: built-in (`consts::decal::*`) or added from data (`AssetRegistry::add_decal`).
+    pub decal: u8,
+    /// Colour multiplied into the image (`0..1`, sRGB like the atlas) and opacity (`w`).
+    pub tint: [f32; 4],
+}
+
+impl Default for PlacedDecal {
+    fn default() -> Self {
+        Self {
+            cell: 0,
+            surface: DecalSurface::Floor,
+            pos: [0.5, 0.5],
+            size: [0.25, 0.25],
+            rotation: 0.0,
+            decal: crate::consts::decal::SCORCH_MARK,
+            tint: [1.0; 4],
+        }
+    }
+}
+
+/// The decal surface and surface coordinates (see [`PlacedDecal::pos`]) of a point `pos` with
+/// surface normal `normal`, both in `cell`'s chart, such as a ray or projectile hit. `None` when
+/// the point is not on the cell's floor, ceiling or one of its wall slabs (a prop, a pillar, a
+/// mesh, mid-air, an open edge).
+pub fn decal_surface_at(world: &World, cell: CellId, pos: [f32; 3], normal: [f32; 3]) -> Option<(DecalSurface, [f32; 2])> {
+    if cell as usize >= world.len() {
+        return None;
+    }
+    let c = world.cell(cell);
+    let (x, y) = (pos[0], pos[1]);
+    const TOL: f32 = 0.02;
+    if normal[2] > 0.5 {
+        return ((pos[2] - c.floor.at(x, y)).abs() < TOL).then_some((DecalSurface::Floor, [x, y]));
+    }
+    if normal[2] < -0.5 {
+        return ((pos[2] - c.ceil.at(x, y)).abs() < TOL).then_some((DecalSurface::Ceiling, [x, y]));
+    }
+    // The wall whose inward normal (`-EDGE_N`) the hit normal follows most.
+    let e = (0..4u8).max_by(|&a, &b| {
+        let f = |e: u8| -(crate::topo::EDGE_N[e as usize][0] * normal[0] + crate::topo::EDGE_N[e as usize][1] * normal[1]);
+        f(a).total_cmp(&f(b))
+    })?;
+    if c.edges[e as usize].kind == crate::world::EdgeKind::Open {
+        return None;
+    }
+    let (depth, along) = crate::topo::edge_coords(e, [x, y]);
+    (depth <= crate::consts::WALL_T + TOL && depth >= -TOL)
+        .then_some((DecalSurface::Wall(e), [along.clamp(0.0, 1.0), (pos[2] - c.floor.at(x, y)).max(0.0)]))
 }
 
 /// Built-in & asset-driven sound cue categories.

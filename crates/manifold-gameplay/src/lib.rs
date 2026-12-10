@@ -44,6 +44,8 @@ use manifold_core::view::{
     Camera, GameStatus, HudState, NO_OWNER, PostEffectsState, PostProfile, SoundAt, SoundCue,
     SoundKind, SpriteInst, hear, sprite_kind,
 };
+use manifold_core::view::{MAX_DECALS_PER_CELL, MAX_PLACED_DECALS, PlacedDecal, decal_surface_at};
+use manifold_physics::PhysicsRayHit;
 use manifold_core::world::{
     ActorSpawnDef, CellId, DoorSpawnDef, DynamicLightDef, EdgeKind, EventRuleDef, Light,
     NpcDisposition, NpcRole, NpcSpawnDef, Pose, RuleAction, RuleCondition, World,
@@ -612,6 +614,9 @@ pub struct SessionState {
     elapsed_secs: f32,
     director_timer: f32,
     hud_objective: String,
+    placed_decals: Vec<PlacedDecal>,
+    placed_decal_meta: Vec<PlacedDecalMeta>,
+    next_decal_id: u64,
 }
 
 impl SessionState {
@@ -625,6 +630,11 @@ impl SessionState {
     }
 }
 
+/// Default [`GameSession::particle_budget`]: three quarters of
+/// [`MAX_SPRITES`](manifold_core::view::MAX_SPRITES), leaving the rest for characters,
+/// projectiles, debris and markers.
+pub const DEFAULT_PARTICLE_BUDGET: usize = manifold_core::view::MAX_SPRITES * 3 / 4;
+
 /// Portal-aware 3D VFX particle rendered via GPU billboard sprites.
 #[derive(Clone, Debug)]
 pub struct Particle {
@@ -637,6 +647,168 @@ pub struct Particle {
     pub lifetime: f32,
     pub gravity_scale: f32,
     pub glow: f32,
+    /// Colour multiplied into the particle's sprite (albedo and glow); white = as drawn.
+    /// See [`GameSession::spawn_particle_burst_tinted`].
+    pub tint: [f32; 3],
+}
+
+/// Identifies a decal placed with [`GameSession::place_decal`] or [`GameSession::stamp_decal`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct DecalHandle(pub u64);
+
+/// What [`GameSession::stamp_decal`] puts where something hit: the decal id (built-in
+/// `consts::decal::*` or `AssetRegistry::add_decal`), its size in cells (square), rotation
+/// (radians, counter-clockwise as seen), tint (`rgb` x image, `w` = opacity) and optional
+/// lifetime in seconds (it fades out over the last [`DECAL_FADE_SECS`], or the last half of a
+/// shorter lifetime).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DecalStamp {
+    pub decal: u8,
+    pub size: f32,
+    pub rotation: f32,
+    pub tint: [f32; 4],
+    pub lifetime: Option<f32>,
+}
+
+impl Default for DecalStamp {
+    fn default() -> Self {
+        Self { decal: decal::SCORCH_MARK, size: 0.12, rotation: 0.0, tint: [1.0; 4], lifetime: None }
+    }
+}
+
+/// Seconds over which a placed decal with a lifetime fades out before it is removed.
+pub const DECAL_FADE_SECS: f32 = 1.0;
+
+/// Bookkeeping of one placed decal (same index as `GameSession::placed_decals`).
+#[derive(Clone, Debug)]
+struct PlacedDecalMeta {
+    id: u64,
+    opacity: f32,
+    lifetime: Option<f32>,
+    age: f32,
+}
+
+/// Placed decals: several per cell on floors, ceilings and walls (issue #31).
+impl GameSession {
+    /// Place a decal (see [`PlacedDecal`] for its coordinates) and return its handle. With a
+    /// `lifetime` (seconds) it fades out over the last [`DECAL_FADE_SECS`] (or the last half of a
+    /// shorter lifetime) and is then removed. A cell holds at most [`MAX_DECALS_PER_CELL`] and the
+    /// session [`MAX_PLACED_DECALS`]: beyond that the oldest decal (of the cell, then overall) goes.
+    /// Placed decals are saved and restored with [`GameSession::capture_state`] /
+    /// [`GameSession::restore_state`]; the app uploads them when [`GameSession::decals_revision`]
+    /// changes.
+    pub fn place_decal(&mut self, decal: PlacedDecal, lifetime: Option<f32>) -> DecalHandle {
+        let id = self.next_decal_id;
+        self.next_decal_id += 1;
+        while self.placed_decals.iter().filter(|d| d.cell == decal.cell).count() >= MAX_DECALS_PER_CELL {
+            let oldest = self.placed_decals.iter().position(|d| d.cell == decal.cell).expect("counted");
+            self.placed_decals.remove(oldest);
+            self.placed_decal_meta.remove(oldest);
+        }
+        if self.placed_decals.len() >= MAX_PLACED_DECALS {
+            self.placed_decals.remove(0);
+            self.placed_decal_meta.remove(0);
+        }
+        self.placed_decals.push(decal);
+        self.placed_decal_meta.push(PlacedDecalMeta {
+            id,
+            opacity: decal.tint[3],
+            lifetime: lifetime.map(|l| l.max(0.0)),
+            age: 0.0,
+        });
+        self.decals_revision += 1;
+        DecalHandle(id)
+    }
+
+    /// Remove a placed decal; `false` when it is already gone.
+    pub fn remove_decal(&mut self, handle: DecalHandle) -> bool {
+        let Some(i) = self.placed_decal_meta.iter().position(|m| m.id == handle.0) else {
+            return false;
+        };
+        self.placed_decals.remove(i);
+        self.placed_decal_meta.remove(i);
+        self.decals_revision += 1;
+        true
+    }
+
+    /// Remove every placed decal.
+    pub fn clear_decals(&mut self) {
+        if !self.placed_decals.is_empty() {
+            self.placed_decals.clear();
+            self.placed_decal_meta.clear();
+            self.decals_revision += 1;
+        }
+    }
+
+    /// The placed decals as the renderer draws them (fading ones with their current opacity),
+    /// oldest first; pass them to `Renderer::upload_placed_decals` / `sync_placed_decals`.
+    pub fn placed_decals(&self) -> &[PlacedDecal] {
+        &self.placed_decals
+    }
+
+    /// Counter bumped whenever [`GameSession::placed_decals`] changes (placed, removed, faded,
+    /// expired, restored), so the renderer uploads them only then.
+    pub fn decals_revision(&self) -> u64 {
+        self.decals_revision
+    }
+
+    /// Stamp `stamp` where something hit `cell` at `pos` with surface normal `normal` (both in
+    /// `cell`'s chart, as in `PhysicsEvent::ProjectileHitWorld`): on the floor, the ceiling or
+    /// the wall facing the normal, centred on the hit. `None` when the point is not on a floor,
+    /// ceiling or wall of the cell (a prop, a pillar, a mesh, a body).
+    pub fn stamp_decal(&mut self, cell: CellId, pos: [f32; 3], normal: [f32; 3], stamp: &DecalStamp) -> Option<DecalHandle> {
+        let (surface, at) = decal_surface_at(&self.world, cell, pos, normal)?;
+        let decal = PlacedDecal {
+            cell,
+            surface,
+            pos: at,
+            size: [stamp.size, stamp.size],
+            rotation: stamp.rotation,
+            decal: stamp.decal,
+            tint: stamp.tint,
+        };
+        Some(self.place_decal(decal, stamp.lifetime))
+    }
+
+    /// [`GameSession::stamp_decal`] at a ray hit (`PhysicsWorld::cast_ray`); a hit on a body
+    /// gives `None`.
+    pub fn stamp_decal_at_hit(&mut self, hit: &PhysicsRayHit, stamp: &DecalStamp) -> Option<DecalHandle> {
+        if hit.body_id.is_some() {
+            return None;
+        }
+        self.stamp_decal(hit.cell, hit.pos, hit.normal, stamp)
+    }
+
+    /// Age decals that have a lifetime: fade them, remove the expired ones.
+    fn step_placed_decals(&mut self, dt: f32) {
+        let mut changed = false;
+        let mut i = 0;
+        while i < self.placed_decals.len() {
+            let m = &mut self.placed_decal_meta[i];
+            let Some(life) = m.lifetime else {
+                i += 1;
+                continue;
+            };
+            m.age += dt;
+            if m.age >= life {
+                self.placed_decals.remove(i);
+                self.placed_decal_meta.remove(i);
+                changed = true;
+                continue;
+            }
+            let fade = DECAL_FADE_SECS.min(life * 0.5).max(1.0e-3);
+            let k = ((life - m.age) / fade).min(1.0);
+            let alpha = m.opacity * k;
+            if alpha != self.placed_decals[i].tint[3] {
+                self.placed_decals[i].tint[3] = alpha;
+                changed = true;
+            }
+            i += 1;
+        }
+        if changed {
+            self.decals_revision += 1;
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -700,7 +872,10 @@ pub struct GameSession {
     pub director_flicker_enabled: bool,
     director_timer: f32,
     message_timer: f32,
-    /// Maximum live VFX particles; the oldest are dropped beyond it (default 48).
+    /// Maximum live VFX particles; the oldest are dropped beyond it (default
+    /// [`DEFAULT_PARTICLE_BUDGET`], three quarters of `MAX_SPRITES`). Particles are listed last in
+    /// [`GameSession::build_visual_entities`], so when a frame has more sprites than the renderer
+    /// draws, particles are the ones left out.
     pub particle_budget: usize,
     /// Portal depth of the player's sight neighbourhood used by turrets, stalkers and NPCs (default 10).
     pub sight_depth: u32,
@@ -719,6 +894,11 @@ pub struct GameSession {
     pub setup_warnings: Vec<String>,
     /// `(mesh, clip)` names already reported as unknown.
     warned_anim_clips: BTreeSet<(String, String)>,
+    /// Placed decals (what the renderer draws, fades applied) and their bookkeeping, same order.
+    placed_decals: Vec<PlacedDecal>,
+    placed_decal_meta: Vec<PlacedDecalMeta>,
+    next_decal_id: u64,
+    decals_revision: u64,
 }
 
 impl GameSession {
@@ -827,7 +1007,7 @@ impl GameSession {
             director_flicker_enabled: post_profile == PostProfile::RetroCamcorder,
             director_timer: 4.0,
             message_timer: 0.0,
-            particle_budget: 48,
+            particle_budget: DEFAULT_PARTICLE_BUDGET,
             sight_depth: 10,
             sight_max_cells: 256,
             max_thrown_orbs: 8,
@@ -836,6 +1016,10 @@ impl GameSession {
             queued_positional_sfx: Vec::new(),
             setup_warnings: Vec::new(),
             warned_anim_clips: BTreeSet::new(),
+            placed_decals: Vec::new(),
+            placed_decal_meta: Vec::new(),
+            next_decal_id: 1,
+            decals_revision: 0,
         };
 
         // Actors referenced by a constraint must be able to move, so they get a dynamic body
@@ -1122,6 +1306,7 @@ impl GameSession {
     }
 
     /// Spawn a burst of portal-aware VFX particles (`VFX_SPARK`, `VFX_FIREBALL`, `VFX_SMOKE`, `VFX_PORTAL_RING`).
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn_particle_burst(
         &mut self,
         cell: CellId,
@@ -1133,6 +1318,29 @@ impl GameSession {
         gravity_scale: f32,
         radius: f32,
         glow: f32,
+    ) {
+        self.spawn_particle_burst_tinted(
+            cell, pos, kind, count, speed, lifetime, gravity_scale, radius, glow, [1.0; 3],
+        );
+    }
+
+    /// [`GameSession::spawn_particle_burst`] with every particle's sprite multiplied by `tint`
+    /// (`0..1` per channel, sRGB like the atlas; white = unchanged): a red blood spray from the
+    /// white-ish `VFX_SPARK` or `VFX_WATER_SPLASH`, green acid from `VFX_SMOKE`, and so on. Draws
+    /// the same random numbers as the untinted call.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_particle_burst_tinted(
+        &mut self,
+        cell: CellId,
+        pos: [f32; 3],
+        kind: u8,
+        count: usize,
+        speed: f32,
+        lifetime: f32,
+        gravity_scale: f32,
+        radius: f32,
+        glow: f32,
+        tint: [f32; 3],
     ) {
         if self.particle_budget == 0 {
             return;
@@ -1159,6 +1367,7 @@ impl GameSession {
                 lifetime: lifetime * self.rng.range_f32(0.7, 1.2),
                 gravity_scale,
                 glow,
+                tint,
             });
         }
     }
@@ -1964,6 +2173,9 @@ impl GameSession {
             elapsed_secs: self.elapsed_secs,
             director_timer: self.director_timer,
             hud_objective: self.hud.objective_text.clone(),
+            placed_decals: self.placed_decals.clone(),
+            placed_decal_meta: self.placed_decal_meta.clone(),
+            next_decal_id: self.next_decal_id,
         }
     }
 
@@ -1989,6 +2201,10 @@ impl GameSession {
         self.elapsed_secs = s.elapsed_secs;
         self.director_timer = s.director_timer;
         self.hud.objective_text = s.hud_objective;
+        self.placed_decals = s.placed_decals;
+        self.placed_decal_meta = s.placed_decal_meta;
+        self.next_decal_id = s.next_decal_id;
+        self.decals_revision += 1;
         self.particles.clear();
         self.transient_lights.clear();
         self.active_dialogue = None;
@@ -3251,6 +3467,7 @@ impl GameSession {
             tl.age += dt;
         }
         self.transient_lights.retain(|tl| tl.age < tl.lifetime);
+        self.step_placed_decals(dt);
 
         // 8b. Void cells and the kill plane
         self.apply_void(&mut events);
@@ -3411,6 +3628,7 @@ impl GameSession {
                         glow: 1.65,
                         alpha: 0.96,
                         near_skip: 0.05,
+                        ..SpriteInst::default()
                     });
                 } else if npc.disposition == NpcDisposition::Friendly {
                     sprites.push(SpriteInst {
@@ -3425,6 +3643,7 @@ impl GameSession {
                         glow: 1.1,
                         alpha: 0.88,
                         near_skip: 0.05,
+                        ..SpriteInst::default()
                     });
                 }
             }
@@ -3442,6 +3661,7 @@ impl GameSession {
             glow: if self.player.flashlight_on { 0.4 } else { 0.0 },
             alpha: 1.0,
             near_skip: 0.65,
+            ..SpriteInst::default()
         });
 
         // View models are held in front of the camera of this very frame (no lag, and the right
@@ -3501,11 +3721,15 @@ impl GameSession {
                     glow: 0.35,
                     alpha: 1.0,
                     near_skip: 0.05,
+                    ..SpriteInst::default()
                 });
             }
         }
 
-        // Render free-standing thrown physics orbs & bouncing shatter debris shards (non-actor rigid bodies)
+        // Render free-standing thrown physics orbs & bouncing shatter debris shards (non-actor rigid
+        // bodies). Debris is listed after projectiles: the renderer draws the first `MAX_SPRITES`
+        // of the list, so the least important sprites (debris, then particles) come last.
+        let mut debris = Vec::new();
         for b in &self.physics.bodies {
             if b.actor_id.is_none() && b.tag == "bouncy_orb" {
                 let r = b.shape.radius_xy();
@@ -3521,10 +3745,11 @@ impl GameSession {
                     glow: 1.4,
                     alpha: 0.95,
                     near_skip: 0.05,
+                    ..SpriteInst::default()
                 });
             } else if b.is_debris {
                 let r = b.shape.radius_xy().max(0.04);
-                sprites.push(SpriteInst {
+                debris.push(SpriteInst {
                     cell: b.pose.cell,
                     pos: [b.pose.x, b.pose.y, b.z],
                     half_width: r * 1.4,
@@ -3536,6 +3761,7 @@ impl GameSession {
                     glow: 0.25,
                     alpha: 0.90,
                     near_skip: 0.05,
+                    ..SpriteInst::default()
                 });
             }
         }
@@ -3564,6 +3790,7 @@ impl GameSession {
                     glow: 1.5,
                     alpha: 0.95,
                     near_skip: 0.05,
+                    ..SpriteInst::default()
                 });
             }
         }
@@ -3587,10 +3814,12 @@ impl GameSession {
                 glow: 2.2,
                 alpha: 1.0,
                 near_skip: 0.05,
+                ..SpriteInst::default()
             });
         }
+        sprites.append(&mut debris);
 
-        // Render portal-aware VFX particles
+        // Render portal-aware VFX particles (last: the first sprites dropped past the cap)
         for p in &self.particles {
             let frac = (p.age / p.lifetime.max(0.01)).clamp(0.0, 1.0);
             let frame = ((frac * 3.99) as u8).min(3);
@@ -3606,6 +3835,7 @@ impl GameSession {
                 glow: p.glow * (1.0 - frac * 0.7),
                 alpha: (1.0 - frac).clamp(0.15, 1.0),
                 near_skip: 0.05,
+                tint: p.tint,
             });
         }
 
