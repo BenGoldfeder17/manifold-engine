@@ -42,8 +42,10 @@ pub use atlas::{
 };
 pub use bvh::{
     BVH_SENTINEL, BuiltBvh, CpuMeshHit, GpuBvhNode, GpuMeshInst, GpuMeshTri,
-    INST_FLAG_HIGHLIGHTED, INST_FLAG_MIRRORED, INST_FLAG_PORTAL_DUP, MESH_TEX_SIZE, MeshGpuFrame,
-    NO_MESH_TEX, append_bvh_to_frame, build_bvh, cpu_ray_mesh_in_cell, place_bvh_instance_in_world,
+    INST_FLAG_HIGHLIGHTED, INST_FLAG_MIRRORED, INST_FLAG_PORTAL_DUP, MAX_FRAME_INSTANCES,
+    MAX_FRAME_TRIS, MAX_LEAF_TRIS, MAX_MESH_TRIS, MESH_TEX_SIZE, MeshGpuFrame, NO_MESH_TEX,
+    append_bvh_to_frame, build_bvh, cpu_ray_mesh_in_cell, cpu_ray_mesh_in_cell_textured,
+    place_bvh_instance_in_world, tri_alpha,
 };
 pub use forge::{
     BuiltinKind, ForgeBuildSummary, ForgedPbrOutput, MaterialRecipe, MeshNodeRecipe,

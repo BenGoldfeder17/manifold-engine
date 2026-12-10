@@ -43,6 +43,7 @@ struct RenderUniforms {
 @group(0) @binding(4) var<storage, read> mesh_nodes: array<GpuBvhNode>;
 @group(0) @binding(5) var<storage, read> mesh_tris: array<GpuMeshTri>;
 @group(0) @binding(6) var<storage, read> mesh_insts: array<GpuMeshInst>;
+@group(0) @binding(7) var t_mesh_tex: texture_2d_array<f32>;
 
 struct VsOut {
   @builtin(position) pos: vec4<f32>,
@@ -62,8 +63,10 @@ struct GbufferOut {
   // Rg32Uint (8B):
   //   x = cell id (bits 0..15) | portal steps (16..21) | D4 frame rotation (22..23) | part (24..31)
   //   y = surface (0..3) | index (4..11) | mirrored (12) | extra (13..31)
-  //   For SURF_MESH: index = instance & 0xFF, part = barycentric u * 255,
-  //   extra = barycentric v * 63 (6 bits) | triangle index (13 bits) << 6.
+  //   For SURF_MESH: instance (16 bits) = index | (extra & 0xFF) << 8, triangle relative to the
+  //   instance's first triangle (`inst_info.w`, 19 bits) = part | ((extra >> 8) & 0x7FF) << 8.
+  //   Limits: 65,536 instances per frame, 524,288 triangles per posed mesh
+  //   (`manifold_assets::{MAX_FRAME_INSTANCES, MAX_MESH_TRIS}`).
   //   For SURF_SPRITE: index = sprite, part = u * 255, extra = v * 255 | facing << 8.
   @location(1) ids: vec2<u32>,
   // Rgba16Float (8B): xy = octahedral normal (full sphere, no extra sign bit),
@@ -209,26 +212,22 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
           continue;
         }
         let first_tri = node.leaf_info & 0x00FFFFFFu;
-        for (var ti: u32 = 0u; ti < 2u; ti = ti + 1u) {
+        for (var ti: u32 = 0u; ti < MAX_LEAF_TRIS; ti = ti + 1u) {
           if (ti >= tri_cnt) { break; }
           let tri_idx = first_tri + ti;
           let tri = mesh_tris[tri_idx];
           let th = ray_tri_hit(local_o, local_d, tri.v0, tri.e1, tri.e2, cur_step.best_t);
-          if (th.x > 0.0) {
+          if (th.x > 0.0 && !mesh_tri_cut_out(tri, th.y, th.z)) {
             cur_step.best_t = th.x;
             cur_step.hit_inside = true;
             cur_step.surf = SURF_MESH;
+            // Mesh hit payload (see GbufferOut): 16-bit instance, 19-bit triangle index relative
+            // to the instance's first triangle. Barycentrics are recomputed in the light pass.
+            let rel_tri = tri_idx - inst.inst_info.w;
             cur_step.index = active_inst & 0xFFu;
-            cur_step.part = u32(clamp(th.y * 255.0, 0.0, 255.0));
-            cur_step.extra = u32(clamp(th.z * 63.0, 0.0, 63.0)) | ((tri_idx & 0x1FFFu) << 6u);
-            let ln = oct_decode_snorm16(tri.uvs.w);
-            var wn = normalize(vec3<f32>(
-              inst.c2l_row0.x * ln.x + inst.c2l_row1.x * ln.y + inst.c2l_row2.x * ln.z,
-              inst.c2l_row0.y * ln.x + inst.c2l_row1.y * ln.y + inst.c2l_row2.y * ln.z,
-              inst.c2l_row0.z * ln.x + inst.c2l_row1.z * ln.y + inst.c2l_row2.z * ln.z,
-            ));
-            if (dot(wn, d) > 0.0) { wn = -wn; }
-            cur_step.n = wn;
+            cur_step.part = rel_tri & 0xFFu;
+            cur_step.extra = ((active_inst >> 8u) & 0xFFu) | (((rel_tri >> 8u) & 0x7FFu) << 8u);
+            cur_step.n = mesh_shading_normal(inst, tri, th.y, th.z, d);
           }
         }
         bvh_node = node.miss_skip;

@@ -12,10 +12,14 @@
 //! What is imported: the nodes of the default scene (or of the first scene; all nodes when the file
 //! has no scene) with their hierarchy and TRS / matrix transforms; triangle, triangle-strip and
 //! triangle-fan primitives (point and line primitives are skipped; a file with only those is an
-//! error); per-vertex colour times `baseColorFactor` (averaged per triangle, alpha kept);
-//! roughness, metallic and emission (`emissiveFactor` x `KHR_materials_emissive_strength`) per
-//! material; the base-colour texture (on the texture-coordinate set it names) resampled to
-//! `256x256` RGBA8; and every animation clip with its name and interpolation mode.
+//! error); per-vertex colour times `baseColorFactor` (both linear in glTF; averaged per triangle
+//! and stored sRGB-encoded like every albedo in the engine, alpha kept); per-vertex normals
+//! (smooth shading; a primitive without normals is flat-shaded) and texture coordinates (not
+//! wrapped, so tiling survives); roughness, metallic, emission (`emissiveFactor` x
+//! `KHR_materials_emissive_strength`) and `alphaMode` (`MASK` cuts out below `alphaCutoff`,
+//! `BLEND` is treated as `MASK` at 0.5) per material; the base-colour texture (sRGB, on the
+//! texture-coordinate set it names) resampled to `256x256` RGBA8; and every animation clip with
+//! its name and interpolation mode.
 //!
 //! Not imported: skins (skinned meshes come in their bind pose and joint animation does not move
 //! them), morph targets, cameras, lights, normal / occlusion / metallic-roughness textures,
@@ -26,7 +30,7 @@ use crate::gltf_mesh::{
     AnimChannel, AnimationClip, ChannelValues, CoordSpace, Interpolation, MeshAsset, MeshNode,
     MeshPart, MeshVertex, StaticTri,
 };
-use crate::math::{pack_rgba_f32, pack_rough_emit, pack_uv_u16x2};
+use crate::math::{linear_to_srgb, pack_rgba_f32, pack_rough_emit};
 use gltf::mesh::Mode;
 use std::path::Path;
 
@@ -473,6 +477,11 @@ fn import_inner(
             let factor = pbr.base_color_factor();
             let rough = pbr.roughness_factor();
             let metallic = pbr.metallic_factor();
+            let alpha_cutoff = match material.alpha_mode() {
+                gltf::material::AlphaMode::Opaque => 0.0,
+                gltf::material::AlphaMode::Mask => material.alpha_cutoff().unwrap_or(0.5),
+                gltf::material::AlphaMode::Blend => 0.5,
+            };
             let ev = material.emissive_factor();
             let emit = ev[0].max(ev[1]).max(ev[2]) * material.emissive_strength().unwrap_or(1.0);
             let tex_layer = base_tex
@@ -527,15 +536,16 @@ fn import_inner(
                     continue;
                 }
                 let avg = |c: usize| (vertices[i0].color[c] + vertices[i1].color[c] + vertices[i2].color[c]) / 3.0;
+                // glTF colours are linear; the engine stores albedo sRGB-encoded (decoded once
+                // in the resolve pass, like textures and procedural materials).
+                let enc = |c: usize| linear_to_srgb(avg(c));
                 tris.push(StaticTri {
                     indices: idx,
                     tex_layer,
-                    rgba: pack_rgba_f32([avg(0), avg(1), avg(2), avg(3)]),
+                    rgba: pack_rgba_f32([enc(0), enc(1), enc(2), avg(3)]),
                     rough_emit: pack_rough_emit(rough, emit),
-                    uv0: pack_uv_u16x2(vertices[i0].uv),
-                    uv1: pack_uv_u16x2(vertices[i1].uv),
-                    uv2: pack_uv_u16x2(vertices[i2].uv),
                     metallic,
+                    alpha_cutoff,
                 });
             }
             if !tris.is_empty() {

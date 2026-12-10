@@ -501,6 +501,7 @@ pub struct Renderer {
     mesh_insts_cap: usize,
     /// Scratch copy of the frame's instances, sorted by cell before upload.
     mesh_insts_sorted: Vec<GpuMeshInst>,
+    warned_mesh_limits: bool,
     mesh_tex_view: wgpu::TextureView,
     dyn_lights_buf: wgpu::Buffer,
     dyn_lights_scratch: Vec<GpuDynamicLight>,
@@ -568,6 +569,16 @@ impl Renderer {
                 storage_ro_entry(4),
                 storage_ro_entry(5),
                 storage_ro_entry(6),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let gbuf_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -889,6 +900,7 @@ impl Renderer {
             mesh_insts_buf,
             mesh_insts_cap: 1,
             mesh_insts_sorted: Vec::new(),
+            warned_mesh_limits: false,
             mesh_tex_view,
             dyn_lights_buf,
             dyn_lights_scratch: Vec::new(),
@@ -1062,6 +1074,15 @@ impl Renderer {
                 &mut self.mesh_tris_cap,
                 &mf.tris,
             );
+            if !self.warned_mesh_limits {
+                let problems = mf.limit_warnings();
+                if !problems.is_empty() {
+                    self.warned_mesh_limits = true;
+                    for p in problems {
+                        eprintln!("manifold-render: warning: {p} (warned once)");
+                    }
+                }
+            }
             // The shaders find a cell's instances with a binary search, so upload them sorted by cell.
             // Instance indices in the G-buffer refer to this sorted buffer.
             sort_instances_by_cell(&mf.instances, &mut self.mesh_insts_sorted);
@@ -1295,6 +1316,10 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 6,
                     resource: self.mesh_insts_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::TextureView(&self.mesh_tex_view),
                 },
             ],
         });
@@ -2489,6 +2514,36 @@ mod tests {
         for f in ["edge_frame_tint", "edge_frame_weight"] {
             assert!(calls.contains(f), "resolve.wgsl does not call {f}");
         }
+    }
+
+    #[test]
+    fn mesh_structs_match_their_wgsl_layout_and_leaf_size() {
+        let module = naga::front::wgsl::parse_str(&gbuffer_shader_source()).unwrap();
+        let mut layouter = naga::proc::Layouter::default();
+        layouter.update(module.to_ctx()).unwrap();
+        let size_of = |name: &str| {
+            let (h, _) = module
+                .types
+                .iter()
+                .find(|(_, t)| t.name.as_deref() == Some(name))
+                .unwrap_or_else(|| panic!("{name} missing from WGSL"));
+            layouter[h].size as usize
+        };
+        assert_eq!(size_of("GpuMeshTri"), std::mem::size_of::<GpuMeshTri>());
+        assert_eq!(size_of("GpuMeshInst"), std::mem::size_of::<GpuMeshInst>());
+        assert_eq!(size_of("GpuBvhNode"), std::mem::size_of::<GpuBvhNode>());
+        assert_eq!(std::mem::size_of::<GpuMeshTri>() % 16, 0);
+        // The shaders' leaf loop covers the largest leaf the BVH builder makes.
+        let leaf = module
+            .constants
+            .iter()
+            .find(|(_, c)| c.name.as_deref() == Some("MAX_LEAF_TRIS"))
+            .map(|(_, c)| match module.global_expressions[c.init] {
+                naga::Expression::Literal(naga::Literal::U32(v)) => v,
+                ref e => panic!("unexpected MAX_LEAF_TRIS init {e:?}"),
+            })
+            .expect("MAX_LEAF_TRIS in march.wgsl");
+        assert_eq!(leaf, manifold_assets::MAX_LEAF_TRIS);
     }
 
     #[test]

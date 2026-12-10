@@ -503,12 +503,16 @@ impl AssetRegistry {
             let asset = &self.meshes[idx];
             let clip = clips.get(i).copied().unwrap_or(0);
             let bvh = asset.pose_bvh_clip(clip, p.anim_time);
+            // Every instance of this posed mesh records where its triangles start in the frame,
+            // so the G-buffer can store triangle indices relative to it.
+            let first_tri = frame.tris.len() as u32;
             let (root, count) = append_bvh_to_frame(&mut frame, &bvh);
             place_bvh_instance_in_world(
                 &mut frame,
                 world,
                 root,
                 count,
+                first_tri,
                 bvh.aabb_min,
                 bvh.aabb_max,
                 idx as u16,
