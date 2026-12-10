@@ -408,6 +408,14 @@ pub(crate) struct PendingTransition {
     pub(crate) bridge: Option<(DueVoice, u64)>,
     /// The bridge is playing (stage two: start the target at `at`).
     pub(crate) bridged: bool,
+    /// Where the incoming track starts. `SamePosition` is resolved at the switch frame from
+    /// the play position of the music playing then (see `run_pending_transition`).
+    pub(crate) entry: EntryPoint,
+    /// Loop length of the incoming track's lead clip in seconds (`0` = unknown).
+    pub(crate) lead_secs: f64,
+    /// Play position the music would have reached at the end of the bridge (set when the
+    /// bridge starts; used by `SamePosition` after a bridge, when no music is playing).
+    pub(crate) bridge_end_pos: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1573,6 +1581,10 @@ impl AudioCenter {
         let fade = fade_override.unwrap_or(rule.fade);
         let sync = if immediate { SyncPoint::Immediate } else { rule.sync };
         let track = self.state_track(desired, rule.entry);
+        let lead_secs = track
+            .and_then(|t| self.clips.get(&t.lead_clip()))
+            .map(|c| c.duration_secs_f64())
+            .unwrap_or(0.0);
         let at = self.next_sync_frame(sync).unwrap_or(self.clock);
         let stinger = rule.stinger.and_then(|i| {
             let s = &self.director.score.stingers[i as usize];
@@ -1592,6 +1604,9 @@ impl AudioCenter {
             stinger,
             bridge: if immediate { None } else { bridge },
             bridged: false,
+            entry: rule.entry,
+            lead_secs,
+            bridge_end_pos: None,
         };
         if let Some(old) = self.director.pending
             && old.bridged
@@ -1601,6 +1616,7 @@ impl AudioCenter {
             p.bridged = true;
             p.bridge = None;
             p.stinger = None;
+            p.bridge_end_pos = old.bridge_end_pos;
         }
         self.director.pending = Some(p);
         if p.at <= self.clock && !p.bridged {
@@ -1613,6 +1629,11 @@ impl AudioCenter {
     pub(crate) fn run_pending_transition(&mut self) {
         let Some(mut p) = self.director.pending.take() else { return };
         if let Some((bridge, frames)) = p.bridge.take() {
+            // Music time keeps running through the bridge (for `entry = "same_position"`).
+            p.bridge_end_pos = self
+                .music_deck
+                .current_track()
+                .map(|t| t.cursor_secs + frames as f64 / self.sample_rate as f64);
             self.music_deck.stop(p.fade);
             self.start_due_voice(bridge);
             if let Some(s) = p.stinger.take() {
@@ -1625,7 +1646,21 @@ impl AudioCenter {
         }
         let fade = if p.bridged { 0.02 } else { p.fade };
         match p.track {
-            Some(t) => self.music_deck.play(t, fade),
+            Some(mut t) => {
+                if p.entry == EntryPoint::SamePosition && p.lead_secs > 0.0 {
+                    // The play position of this frame (or, after a bridge, where the music
+                    // would be had it kept playing), so the new state stays on the grid.
+                    let pos = if p.bridged {
+                        p.bridge_end_pos
+                    } else {
+                        self.music_deck.current_track().map(|c| c.cursor_secs)
+                    };
+                    if let Some(pos) = pos {
+                        t.cursor_secs = pos.rem_euclid(p.lead_secs);
+                    }
+                }
+                self.music_deck.play(t, fade)
+            }
             None => self.music_deck.stop(fade),
         }
         if let Some(s) = p.stinger {
@@ -1717,8 +1752,13 @@ impl AudioCenter {
                 // Rebuild the waiting switch with the new level track.
                 let entry = self.rule_for(d.current, desired).entry;
                 let track = self.state_track(desired, entry);
+                let lead_secs = track
+                    .and_then(|t| self.clips.get(&t.lead_clip()))
+                    .map(|c| c.duration_secs_f64())
+                    .unwrap_or(0.0);
                 if let Some(pp) = self.director.pending.as_mut() {
                     pp.track = track;
+                    pp.lead_secs = lead_secs;
                 }
             }
             return;

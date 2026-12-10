@@ -1,0 +1,136 @@
+//! Review fixes of the score, palette and emitters: each test reproduces a reviewed defect on
+//! the rendered audio or the public state.
+
+use manifold_audio::{AudioAssetEntry, AudioBus, AudioCenter, AudioClip};
+
+const SR: u32 = 8_000;
+
+fn entry(clip_id: u16, slug: &str, bus: AudioBus) -> AudioAssetEntry {
+    AudioAssetEntry {
+        clip_id,
+        id: slug.into(),
+        bus,
+        category: "test".into(),
+        path: String::new(),
+        default_gain: 1.0,
+        looping: true,
+        pitch_variance: 0.0,
+        ref_distance: 0.0,
+        duration_secs: 1.0,
+        description: String::new(),
+    }
+}
+
+/// An Audio Center at 8 kHz with unit bus volumes, no hum and these clips (4 s = two 4/4 bars
+/// at 120 bpm unless noted): `ramp_up` (sample i = 0.5 i / n) and `ramp_down` (= -0.5 i / n),
+/// so the level tells the play position; `dc` (0.25); `dc_other` (0.125); `blip_a/b/c`
+/// (50 frames of 0.1 / 0.2 / 0.3, sfx bus); `loop_a` / `loop_b` (1 s of 0.2 / -0.2, sfx bus).
+fn center() -> AudioCenter {
+    let mut ac = AudioCenter::new(SR);
+    ac.ambient_hum_gain = 0.0;
+    for b in AudioBus::ALL {
+        ac.set_bus_volume(b, 1.0);
+    }
+    let n = 4 * SR as usize;
+    let clips: Vec<(&str, Vec<f32>, AudioBus)> = vec![
+        ("ramp_up", (0..n).map(|i| 0.5 * i as f32 / n as f32).collect(), AudioBus::Music),
+        ("ramp_down", (0..n).map(|i| -0.5 * i as f32 / n as f32).collect(), AudioBus::Music),
+        ("dc", vec![0.25; n], AudioBus::Music),
+        ("dc_other", vec![0.125; n], AudioBus::Music),
+        ("blip_a", vec![0.1; 50], AudioBus::Sfx),
+        ("blip_b", vec![0.2; 50], AudioBus::Sfx),
+        ("blip_c", vec![0.3; 50], AudioBus::Sfx),
+        ("loop_a", vec![0.2; SR as usize], AudioBus::Sfx),
+        ("loop_b", vec![-0.2; SR as usize], AudioBus::Sfx),
+    ];
+    for (i, (slug, pcm, bus)) in clips.into_iter().enumerate() {
+        let id = 900 + i as u16;
+        ac.register_clip(id, AudioClip::from_mono(pcm, SR));
+        ac.register_entry(entry(id, slug, bus));
+    }
+    ac
+}
+
+/// Left channel of `frames` rendered frames.
+fn render(ac: &mut AudioCenter, frames: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; frames * 2];
+    ac.render_stereo(&mut out);
+    out.chunks_exact(2).map(|f| f[0]).collect()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Finding 1: `entry = "same_position"` takes the play position at the switch, not the request.
+
+#[test]
+fn same_position_entry_uses_the_play_position_of_the_switch_frame() {
+    let mut ac = center();
+    ac.load_score_toml(
+        r#"
+[tracks.ramp_up]
+bpm = 120
+[tracks.ramp_down]
+bpm = 120
+[states.a]
+track = "ramp_up"
+[states.b]
+track = "ramp_down"
+[score]
+initial_state = "a"
+[[transitions]]
+sync = "bar"
+fade = 0.0
+entry = "same_position"
+"#,
+        "test",
+    )
+    .unwrap();
+    render(&mut ac, 5_000);
+    ac.request_music_state("b").unwrap();
+    assert_eq!(ac.pending_music_transition(), Some((16_000, "b".to_string())));
+    let out = render(&mut ac, 12_000); // frames 5000..17000
+    // At frame 16000 `b` must play its own position 16000 (level -0.25), as if it had been
+    // running from the start; from the request's position 5000 it would be -0.078.
+    let want = (-0.5f32 * 16_000.0 / 32_000.0).tanh();
+    let got = out[16_000 - 5_000];
+    assert!((got - want).abs() < 1e-4, "b enters at {got}, same position gives {want}");
+    // and it keeps running on the bar grid: the next frame is one sample further.
+    let next = (-0.5f32 * 16_001.0 / 32_000.0).tanh();
+    assert!((out[16_001 - 5_000] - next).abs() < 1e-4);
+}
+
+#[test]
+fn same_position_entry_after_a_bridge_continues_the_music_time() {
+    let mut ac = center();
+    ac.register_clip(990, AudioClip::from_mono(vec![0.0; 4_000], SR)); // a silent half-second bridge
+    ac.register_entry(entry(990, "bridge", AudioBus::Music));
+    ac.load_score_toml(
+        r#"
+[tracks.ramp_up]
+bpm = 120
+[tracks.ramp_down]
+bpm = 120
+[states.a]
+track = "ramp_up"
+[states.b]
+track = "ramp_down"
+[score]
+initial_state = "a"
+[[transitions]]
+sync = "bar"
+fade = 0.0
+entry = "same_position"
+bridge = "bridge"
+"#,
+        "test",
+    )
+    .unwrap();
+    render(&mut ac, 5_000);
+    ac.request_music_state("b").unwrap();
+    // The bridge starts on the bar (16000) and lasts 4000 frames; b starts at 20000 where the
+    // music would be had it kept playing: position 20000.
+    let out = render(&mut ac, 16_000); // 5000..21000
+    assert_eq!(ac.music_transition_log().last(), Some(&(20_000u64, "b".to_string())));
+    let want = (-0.5f32 * 20_000.0 / 32_000.0).tanh();
+    let got = out[20_000 - 5_000];
+    assert!((got - want).abs() < 1e-4, "b enters at {got}, want {want}");
+}
