@@ -253,6 +253,9 @@ pub struct CharacterController {
     pub equipped: usize,
     /// Upward pitch (radians) from recoil not yet recovered.
     pub recoil_pitch: f32,
+    /// Radians per second `recoil_pitch` recovers at: the recovery rate of the weapon that
+    /// kicked last, whichever weapon is equipped now.
+    pub recoil_recovery: f32,
     ammo_mirror: weapon::AmmoMirror,
     /// Weapon events and sounds from methods and timers, reported by the next step.
     weapon_events: Vec<GameEvent>,
@@ -286,6 +289,7 @@ impl CharacterController {
             weapons: vec![CarriedWeapon::new(WeaponDef::plasma_bolt())],
             equipped: 0,
             recoil_pitch: 0.0,
+            recoil_recovery: 0.0,
             ammo_mirror: Default::default(),
             weapon_events: Vec::new(),
             weapon_sfx: Vec::new(),

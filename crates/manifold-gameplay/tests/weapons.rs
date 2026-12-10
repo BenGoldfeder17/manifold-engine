@@ -850,3 +850,33 @@ fn a_weapon_with_a_non_finite_or_out_of_range_number_is_rejected_naming_the_fiel
         p.validate().unwrap();
     }
 }
+
+#[test]
+fn recoil_recovers_at_the_kicking_weapons_rate_after_switching_weapons() {
+    let mut s = range_session();
+    let shotgun = WeaponDef::shotgun();
+    let (kick, rate) = (
+        shotgun.recoil.pitch_kick_deg.to_radians(),
+        shotgun.recoil.recovery_deg_per_sec.to_radians(),
+    );
+    equip(&mut s, shotgun);
+    s.step(&PlayerInput::default(), DT);
+    let pitch0 = s.player.pitch;
+    s.step(&press(), DT);
+    assert!((s.player.pitch - pitch0 - kick).abs() < 1e-4);
+    // Switch to the plasma bolt (which has no recoil) right after the shot.
+    assert!(s.equip_weapon_by_id("plasma"));
+    let frames = (kick / rate / DT).ceil() as usize + 2;
+    run_frames(&mut s, &PlayerInput::default(), frames);
+    assert!(
+        (s.player.pitch - pitch0).abs() < 1e-4,
+        "the shotgun's kick recovers at the shotgun's rate under the plasma bolt too: pitch {} -> {}",
+        pitch0,
+        s.player.pitch
+    );
+    assert!(s.player.recoil_pitch.abs() < 1e-6);
+    // Switching back does not move the view.
+    assert!(s.equip_weapon_by_id("shotgun"));
+    run_frames(&mut s, &PlayerInput::default(), 60);
+    assert!((s.player.pitch - pitch0).abs() < 1e-4, "pitch {}", s.player.pitch);
+}

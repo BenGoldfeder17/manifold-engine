@@ -864,10 +864,7 @@ impl CharacterController {
             }
         }
         if self.recoil_pitch > 0.0 {
-            let rate = self
-                .equipped_weapon()
-                .map_or(0.0, |w| w.def.recoil.recovery_deg_per_sec.to_radians());
-            let back = (rate * dt).min(self.recoil_pitch);
+            let back = (self.recoil_recovery * dt).min(self.recoil_pitch);
             if back > 0.0 {
                 self.pitch = (self.pitch - back).clamp(-1.45, 1.45);
                 self.recoil_pitch -= back;
@@ -1022,6 +1019,8 @@ impl GameSession {
             let before = self.player.pitch;
             self.player.pitch = (before + rec.pitch_kick_deg.to_radians()).clamp(-1.45, 1.45);
             self.player.recoil_pitch += (self.player.pitch - before).max(0.0);
+            // All unrecovered kick now returns at this weapon's rate, even after a switch.
+            self.player.recoil_recovery = rec.recovery_deg_per_sec.to_radians();
         }
         if rec.yaw_jitter_deg > 0.0 {
             let j = rec.yaw_jitter_deg.to_radians();
