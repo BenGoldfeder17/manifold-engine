@@ -15,8 +15,9 @@ use manifold_core::world::{
     ActorPhysicsDef, ActorSpawnDef, DialogueChoiceDef, DialogueNodeDef, EventRuleDef,
     ForceFieldDef, ForceFieldKind, LevelMeta,
     NpcBehavior, NpcDisposition, NpcRole, NpcSpawnDef, NpcTuning, Pose, RuleAction,
-    RuleCondition, World,
+    RuleCondition, TriggerSpawnDef, World,
 };
+use manifold_physics::{DEFAULT_EXPLOSION_DAMAGE, DEFAULT_SPLASH_DAMAGE, Projectile};
 use manifold_ui::UiSettingsSnapshot;
 use manifold_gameplay::{
     Actor, GameEvent, GameSession, LevelDescriptor, LevelManager, LevelSource, PlayerInput,
@@ -506,4 +507,129 @@ fn removing_a_guest_renumbers_view_models_visibility_and_followers() {
     };
     assert_eq!(view_models(0), 0);
     assert_eq!(view_models(1), 1);
+}
+
+// ---- Finding 8: hit markers per player; down players in triggers, pushes and blasts -------------
+
+fn bolt(owner: &str, cell: u32, x: f32, y: f32, z: f32, vel: [f32; 3]) -> Projectile {
+    Projectile {
+        id: 0,
+        owner_id: owner.into(),
+        pose: Pose::new(cell, x, y, 0.0),
+        z,
+        vel,
+        radius: 0.05,
+        gravity_scale: 0.0,
+        damage: 1.0,
+        bounces_left: 0,
+        restitution: 0.2,
+        explosion_radius: 0.0,
+        explosion_force: 0.0,
+        explosion_damage: DEFAULT_EXPLOSION_DAMAGE,
+        explosion_splash_damage: DEFAULT_SPLASH_DAMAGE,
+        lifetime: 3.0,
+        color: [1.0, 0.2, 0.1],
+        tag: "test_bolt".into(),
+    }
+}
+
+/// The largest hit-marker strength each of two players' HUDs shows over `frames` frames.
+fn hitmarkers(s: &mut GameSession, frames: usize) -> [f32; 2] {
+    let mut best = [0.0f32; 2];
+    for _ in 0..frames {
+        s.step_players(&[idle(), idle()], DT);
+        for (p, b) in best.iter_mut().enumerate() {
+            let ui = s.build_ui_context_for_player(p, Vec::new(), UiSettingsSnapshot::default(), None);
+            *b = b.max(ui.hitmarker_alpha);
+        }
+    }
+    best
+}
+
+#[test]
+fn a_guests_hit_flashes_only_the_guests_hit_marker() {
+    let (world, r) = open_room(6, 3, LevelMeta {
+        actors: vec![actor_def("target", Pose::new(r_at(6, 4, 1), 0.5, 0.5, 0.0), None)],
+        ..LevelMeta::default()
+    });
+    let mut s = session(world);
+    place(&mut s, 0, Pose::new(r.at(0, 2), 0.5, 0.5, 0.0));
+    s.add_guest(Pose::new(r.at(0, 0), 0.5, 0.5, 0.0)).unwrap();
+    s.physics.spawn_projectile(bolt("player:1", r.at(1, 1), 0.5, 0.5, 0.3, [6.0, 0.0, 0.0]));
+    let [p0, p1] = hitmarkers(&mut s, 60);
+    assert!(p1 > 0.5, "the guest's own hit shows in its HUD ({p1})");
+    assert_eq!(p0, 0.0, "not in player 0's");
+
+    s.physics.spawn_projectile(bolt("player", r.at(1, 1), 0.5, 0.5, 0.3, [6.0, 0.0, 0.0]));
+    let [p0, p1] = hitmarkers(&mut s, 60);
+    assert!(p0 > 0.5, "player 0's hit shows in player 0's HUD ({p0})");
+    assert_eq!(p1, 0.0, "not in the guest's");
+}
+
+/// Cell index of column `x`, row `y` in a room `w` cells wide made first in its world.
+fn r_at(w: u32, x: u32, y: u32) -> u32 {
+    y * w + x
+}
+
+#[test]
+fn a_down_player_does_not_count_inside_a_trigger() {
+    let (world, r) = open_room(4, 3, LevelMeta {
+        triggers: vec![TriggerSpawnDef {
+            id: "plate".into(),
+            cell: r_at(4, 2, 1),
+            pos: [0.5, 0.5],
+            radius: 0.4,
+            once: false,
+            event_tag: String::new(),
+        }],
+        ..LevelMeta::default()
+    });
+    let mut s = session(world);
+    s.add_guest(Pose::new(r.at(0, 2), 0.5, 0.5, 0.0)).unwrap();
+    knock_down(&mut s, 1);
+    place(&mut s, 1, Pose::new(r.at(2, 1), 0.5, 0.5, 0.0));
+    let ev = s.step_players(&[idle(), idle()], DT).events;
+    assert!(!ev.iter().any(|e| matches!(e, GameEvent::TriggerEntered { .. })), "{ev:?}");
+    // A standing player on the plate does count.
+    place(&mut s, 0, Pose::new(r.at(2, 1), 0.45, 0.5, 0.0));
+    let ev = s.step_players(&[idle(), idle()], DT).events;
+    assert!(ev.iter().any(|e| matches!(e, GameEvent::TriggerEntered { .. })), "{ev:?}");
+}
+
+#[test]
+fn a_down_player_does_not_push_props() {
+    let (world, r) = open_room(4, 3, LevelMeta {
+        actors: vec![actor_def("crate", Pose::new(r_at(4, 2, 1), 0.5, 0.5, 0.0), None)],
+        ..LevelMeta::default()
+    });
+    let mut s = session(world);
+    s.add_guest(Pose::new(r.at(0, 2), 0.5, 0.5, 0.0)).unwrap();
+    knock_down(&mut s, 1);
+    for _ in 0..30 {
+        s.step_players(&[idle(), idle()], DT); // let the crate settle
+    }
+    let body = s.actors[0].body_id.expect("the crate has a body");
+    let before = s.physics.body(body).unwrap().pose;
+    // The down guest ends up overlapping the crate.
+    place(&mut s, 1, Pose::new(r.at(2, 1), 0.3, 0.5, 0.0));
+    s.step_players(&[idle(), idle()], DT);
+    let after = s.physics.body(body).unwrap().pose;
+    assert!(
+        (after.x - before.x).abs() < 1e-3 && (after.y - before.y).abs() < 1e-3,
+        "the crate stays put: {before:?} -> {after:?}"
+    );
+}
+
+#[test]
+fn a_blast_spares_a_down_player_0_as_it_spares_down_guests() {
+    let (world, r) = open_room(5, 3, LevelMeta::default());
+    let mut s = session(world);
+    place(&mut s, 0, Pose::new(r.at(2, 1), 0.3, 0.5, 0.0));
+    s.add_guest(Pose::new(r.at(4, 2), 0.5, 0.5, 0.0)).unwrap();
+    knock_down(&mut s, 0);
+    s.player_mut(0).phys.vel = [0.0; 3];
+    let (mut ev, mut dirty, mut snd) = (Vec::new(), Vec::new(), Vec::new());
+    s.trigger_explosion(r.at(2, 1), [0.5, 0.5, 0.45], 2.0, 10.0, 40.0, &mut ev, &mut dirty, &mut snd);
+    assert_eq!(s.player(0).phys.vel, [0.0; 3], "no impulse on the down player 0");
+    assert_eq!(s.player(0).health, 0.0);
 }

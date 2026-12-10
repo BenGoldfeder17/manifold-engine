@@ -399,7 +399,8 @@ pub struct PlayerProbe {
     pub vel: [f32; 3],
     pub radius: f32,
     pub height: f32,
-    /// Whether projectiles can hit this player (`false` for a player who is down).
+    /// Whether this player takes part in the step (`false` for a player who is down):
+    /// projectiles hit it, it pushes bodies and it counts as inside triggers.
     pub targetable: bool,
 }
 
@@ -1142,6 +1143,7 @@ impl PhysicsWorld {
     /// bodies (in slice order), projectiles hit the first player along their path
     /// ([`PhysicsEvent::ProjectileHitPlayer::player`] is the index in `players`; projectiles of
     /// players never hit players), and a trigger counts as entered while any player is inside.
+    /// A player whose [`PlayerProbe::targetable`] is `false` (down) does none of these.
     pub fn step_players(
         &mut self,
         world: &World,
@@ -1205,7 +1207,7 @@ impl PhysicsWorld {
         for p in players {
             let (player_pose, player_z, player_vel) = (p.pose, p.z, p.vel);
             let (player_radius, player_height) = (p.radius, p.height);
-            if (player_pose.cell as usize) >= world.len() {
+            if !p.targetable || (player_pose.cell as usize) >= world.len() {
                 continue;
             }
             let unfolded = unfold(world, player_pose.cell, 2, 16, pass_sight);
@@ -1685,17 +1687,19 @@ impl PhysicsWorld {
         self.projectiles = keep;
 
         // 7. Evaluate portal-aware spatial TriggerVolumes against the players (inside while
-        // any player is inside)
+        // any player who takes part is inside)
+        let in_world = |p: &&PlayerProbe| (p.pose.cell as usize) < world.len();
         let around: Vec<(Pose, Vec<manifold_core::topo::Unfolded>)> = if self.triggers.is_empty() {
             Vec::new()
         } else {
             players
                 .iter()
-                .filter(|p| (p.pose.cell as usize) < world.len())
+                .filter(in_world)
+                .filter(|p| p.targetable)
                 .map(|p| (p.pose, unfold(world, p.pose.cell, 2, 16, pass_sight)))
                 .collect()
         };
-        if !around.is_empty() {
+        if !self.triggers.is_empty() && players.iter().any(|p| in_world(&p)) {
             for trig in &mut self.triggers {
                 let inside = around.iter().any(|(player_pose, unfolded)| {
                     unfolded

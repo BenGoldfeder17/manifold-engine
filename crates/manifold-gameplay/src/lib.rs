@@ -301,6 +301,9 @@ pub struct CharacterController {
     /// those of the player in the `player` field; a guest's are swapped in for its turn.
     throw_cooldown: f32,
     pad_cooldowns: Vec<f32>,
+    /// Local multiplayer: seconds left of a guest's hit marker (player 0's is
+    /// [`GameSession::hitmarker_timer`]).
+    hitmarker_timer: f32,
 }
 
 impl CharacterController {
@@ -338,6 +341,7 @@ impl CharacterController {
             down: false,
             throw_cooldown: 0.0,
             pad_cooldowns: Vec::new(),
+            hitmarker_timer: 0.0,
         };
         c.sync_ammo_out();
         c
@@ -942,6 +946,8 @@ pub struct GameSession {
     pub active_dialogue: Option<(String, String)>,
     pub active_npc_dialogue: Option<ActiveNpcDialogue>,
     pub nearby_prompt: Option<UiInteractPrompt>,
+    /// Seconds left of player 0's hit marker (set when a projectile that is not a guest's hits
+    /// an NPC or actor; each guest has its own).
     pub hitmarker_timer: f32,
     pending_dirty_cells: Vec<CellId>,
     pub queued_sfx: Vec<String>,
@@ -1621,7 +1627,8 @@ impl GameSession {
             pos,
             radius,
             force,
-            Some(self.player.pose),
+            // A down player is not pushed or hurt (as `blast_guests` does for guests).
+            (!self.player.down).then_some(self.player.pose),
             self.player.phys.z,
         );
 
@@ -2660,6 +2667,9 @@ impl GameSession {
 
         self.elapsed_secs += dt;
         self.hitmarker_timer = (self.hitmarker_timer - dt).max(0.0);
+        for g in &mut self.guests {
+            g.hitmarker_timer = (g.hitmarker_timer - dt).max(0.0);
+        }
         let (noises, spans) =
             self.step_all_player_controls(inputs, dt, &mut events, &mut raw_sounds, &mut dirty_cells);
         self.step_world(dt, &noises, &spans, events, raw_sounds, dirty_cells)
@@ -3225,6 +3235,11 @@ impl GameSession {
                         0.09,
                         2.0,
                     );
+                    // The hit marker of the guest who fired; player 0's for everything else.
+                    let marker = match players::player_of_owner(&owner_id, self.player_count()) {
+                        Some(g) if g > 0 => &mut self.guests[g - 1].hitmarker_timer,
+                        _ => &mut self.hitmarker_timer,
+                    };
                     if let Some(aid) = actor_id {
                         if let Some(npc_id) = aid.strip_prefix("npc:") {
                             if let Some(ni) =
@@ -3232,7 +3247,7 @@ impl GameSession {
                             {
                                 let npc = &mut self.npcs[ni];
                                 npc.highlight_timer = 0.45;
-                                self.hitmarker_timer = 0.22;
+                                *marker = 0.22;
                                 self.queued_sfx.push("hitmarker_ping".into());
                                 if npc.disposition == NpcDisposition::Hostile {
                                     self.damage_npc(ni, damage, cell, pos, &owner_id, &mut events);
@@ -3249,7 +3264,7 @@ impl GameSession {
                             self.actors.iter_mut().find(|a| a.id == aid && a.alive)
                         {
                             actor.highlight_timer = 0.5;
-                            self.hitmarker_timer = 0.22;
+                            *marker = 0.22;
                             self.queued_sfx.push("hitmarker_ping".into());
                             if actor.destructible {
                                 actor.health -= damage;
@@ -4325,7 +4340,8 @@ impl GameSession {
             mirrored: me.pose.mirror,
             flashlight_on: me.flashlight_on,
             player_yaw: me.pose.yaw,
-            hitmarker_alpha: (self.hitmarker_timer / 0.22).clamp(0.0, 1.0),
+            hitmarker_alpha: (if player == 0 { self.hitmarker_timer } else { me.hitmarker_timer } / 0.22)
+                .clamp(0.0, 1.0),
             fps: 60.0,
             items: self.collected_items.iter().cloned().collect(),
             active_music,

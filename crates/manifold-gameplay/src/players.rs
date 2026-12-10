@@ -83,6 +83,17 @@ pub(crate) fn event_players(
     out
 }
 
+/// The local player whose projectile has owner id `owner_id` (`"player"` is 0, `"player:<i>"`
+/// is `i`), when that player exists.
+pub(crate) fn player_of_owner(owner_id: &str, players: usize) -> Option<usize> {
+    let i = if owner_id == "player" {
+        0
+    } else {
+        owner_id.strip_prefix("player:")?.parse().ok()?
+    };
+    (i < players).then_some(i)
+}
+
 /// The built-in HUD status line for one player.
 pub(crate) fn status_line(p: &CharacterController) -> String {
     format!(
