@@ -1006,6 +1006,14 @@ fn resolve_score(
     }
 }
 
+/// The effects of a binding (copied out so no binding is cloned under the audio lock).
+struct BindingEffects {
+    stinger: Option<u16>,
+    exit_stinger: Option<u16>,
+    set_param: Option<(u16, f32)>,
+    proximity_param: Option<u16>,
+}
+
 /// A transition rule after the lookup (`(from,to)`, `(from,*)`, `(*,to)`, `(*,*)`, defaults).
 struct RuleChoice {
     sync: SyncPoint,
@@ -1016,6 +1024,18 @@ struct RuleChoice {
 }
 
 impl AudioCenter {
+    /// Make sure the vectors the audio callback pushes into have their full capacity (a cloned
+    /// center starts with capacity == length). Game thread only.
+    fn reserve_realtime_capacity(&mut self) {
+        let deck = &mut self.music_deck.tracks;
+        if deck.capacity() < MAX_DECK_TRACKS + 1 {
+            deck.reserve(MAX_DECK_TRACKS + 1 - deck.len());
+        }
+        if self.voices.capacity() < crate::MAX_VOICES {
+            self.voices.reserve(crate::MAX_VOICES - self.voices.len());
+        }
+    }
+
     /// Install the engine's stock score (done by every constructor).
     pub(crate) fn install_stock_score(&mut self) {
         let stock = stock_score();
@@ -1236,6 +1256,7 @@ impl AudioCenter {
     }
 
     fn fire_stinger_index(&mut self, i: u16) {
+        self.reserve_realtime_capacity();
         let s = &self.director.score.stingers[i as usize];
         let (sync, gain, duck) = (s.sync, s.gain, s.duck);
         let Some(mut v) = self.due_voice(&s.clip.clone(), gain, duck) else {
@@ -1286,10 +1307,16 @@ impl AudioCenter {
     pub fn update_bindings(&mut self, signals: &[BindingSignal]) {
         let before = self.director.desired_without_auto();
         for i in 0..self.director.score.bindings.len().min(signals.len()) {
-            let b = self.director.score.bindings[i].clone();
+            let b = &self.director.score.bindings[i];
             if matches!(b.cond, BindingCondition::Event { .. }) {
                 continue;
             }
+            let b = BindingEffects {
+                stinger: b.stinger,
+                exit_stinger: b.exit_stinger,
+                set_param: b.set_param,
+                proximity_param: b.proximity_param,
+            };
             let sig = signals[i];
             let was = self.director.binding_active[i];
             if let Some(p) = b.proximity_param {
@@ -1523,6 +1550,7 @@ impl AudioCenter {
     /// Move the music toward the desired state. `fade_override` and `immediate` come from
     /// `set_music_state_now`; otherwise the transition rule decides.
     fn retarget(&mut self, fade_override: Option<f32>, immediate: bool) {
+        self.reserve_realtime_capacity();
         let Some(desired) = self.director.desired() else { return };
         let d = &self.director;
         if let Some(p) = d.pending {

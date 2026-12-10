@@ -395,7 +395,6 @@ impl AudioCenter {
         let mut out = vec![0.0f32; total * 2];
         let mut frame = 0usize;
         let start_clock = self.clock;
-        let log_before = self.music_transition_log().len();
         for (at, i) in cues {
             let at = at.min(total);
             if at > frame {
@@ -440,10 +439,10 @@ impl AudioCenter {
         if frame < total {
             self.render_stereo(&mut out[frame * 2..]);
         }
+        // The log keeps the last 32 transitions; a longer timeline reports those.
         let log = self.music_transition_log();
         let transitions = log
             .into_iter()
-            .skip(log_before.min(32))
             .filter(|(f, _)| *f >= start_clock)
             .map(|(f, s)| ((f - start_clock) as f64 / sr as f64, f - start_clock, s))
             .collect();

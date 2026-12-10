@@ -131,7 +131,7 @@ struct ActiveVoice {
 /// [`ActiveVoice::tag`] of voices no palette entry started.
 pub(crate) const NO_TAG: u16 = u16::MAX;
 /// Most one-shot voices at once; a new voice beyond it replaces the oldest.
-const MAX_VOICES: usize = 48;
+pub(crate) const MAX_VOICES: usize = 48;
 
 /// One looping track on a [`CrossfadeDeck`].
 ///
