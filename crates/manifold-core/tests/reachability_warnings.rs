@@ -52,6 +52,8 @@ fn pickup(id: &str, cell: u32) -> ActorSpawnDef {
         audio_asset: None,
         tag: Some("pickup".into()),
         physics: ActorPhysicsDef::default(),
+        pitch: 0.0,
+        roll: 0.0,
     }
 }
 

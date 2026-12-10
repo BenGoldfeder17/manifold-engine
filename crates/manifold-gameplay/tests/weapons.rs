@@ -74,6 +74,8 @@ fn actor_def(id: &str, pose: Pose, mesh: &str) -> ActorSpawnDef {
         audio_asset: None,
         tag: None,
         physics: ActorPhysicsDef::default(),
+        pitch: 0.0,
+        roll: 0.0,
     }
 }
 

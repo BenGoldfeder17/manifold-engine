@@ -61,6 +61,10 @@ struct CustomPbrSlots {
 @group(0) @binding(15) var<storage, read> dyn_lights: array<GpuDynamicLight>;
 @group(0) @binding(16) var t_custom_pbr: texture_2d_array<f32>;
 @group(0) @binding(17) var<uniform> custom_pbr_slots: CustomPbrSlots;
+// Repeat + trilinear sampler for mesh base-colour textures (primary hits only, outside the ray walk).
+@group(0) @binding(18) var s_mesh_tex: sampler;
+// Large (1024x1024) mesh texture layers, for triangles whose tex_layer has MESH_TEX_LARGE_BIT.
+@group(0) @binding(19) var t_mesh_tex_large: texture_2d_array<f32>;
 
 struct VsOut {
   @builtin(position) pos: vec4<f32>,
@@ -106,6 +110,53 @@ fn light_flicker_level(light_kind: u32, cell_id: u32, time: f32) -> f32 {
 
 fn srgb_to_lin(c: vec3<f32>) -> vec3<f32> {
   return pow(max(c, vec3<f32>(0.0)), vec3<f32>(2.2));
+}
+
+// Mip bias of mesh base-colour textures: slightly sharper than the footprint asks, since TSR
+// accumulates jittered samples over frames. Chosen by eye on a receding tiled floor: -0.5 left a
+// faint moire far away, 0 looked no cleaner than -0.25 but slightly softer mid-distance.
+const MESH_TEX_LOD_BIAS: f32 = -0.25;
+
+// Primary ray direction `d` (camera chart) in the hit cell's chart, using the portal rotation and
+// mirror the G-buffer recorded (the same transform the lighting's incident direction uses).
+fn dir_in_hit_chart(d: vec3<f32>, rot_code: u32, flip_x: bool) -> vec3<f32> {
+  var xy = d.xy;
+  if (flip_x) { xy.x = -xy.x; }
+  if (rot_code == 1u) {
+    xy = vec2<f32>(-xy.y, xy.x);
+  } else if (rot_code == 2u) {
+    xy = -xy;
+  } else if (rot_code == 3u) {
+    xy = vec2<f32>(xy.y, -xy.x);
+  }
+  return vec3<f32>(xy, d.z);
+}
+
+// Mip level of a `tdim`-texel mesh texture at a primary hit: texels per cell along the surface
+// (sqrt of UV area over local area, times the texture size, times local units per cell from the
+// instance's cell-to-local rows) times the pixel footprint in cells, stretched by the view angle
+// (geometric mean of the two footprint axes, 1 and 1/cos), plus MESH_TEX_LOD_BIAS. No dpdx/dpdy.
+fn mesh_tex_lod(inst: GpuMeshInst, tri: GpuMeshTri, tdim: f32, footprint: f32, cos_view: f32) -> f32 {
+  let duv1 = tri.uv01.zw - tri.uv01.xy;
+  let duv2 = tri.uv2.xy - tri.uv01.xy;
+  let uv_area = abs(duv1.x * duv2.y - duv1.y * duv2.x);
+  let geo_area = length(cross(tri.e1, tri.e2));
+  let local_per_cell = length(inst.c2l_row0.xyz);
+  let texels_per_cell = sqrt(uv_area / max(geo_area, 1.0e-20)) * tdim * local_per_cell;
+  let texels_per_px = texels_per_cell * footprint / sqrt(clamp(cos_view, 0.02, 1.0));
+  return log2(max(texels_per_px, 1.0e-6)) + MESH_TEX_LOD_BIAS;
+}
+
+// Filtered base-colour texel (sRGB-encoded rgb, alpha) of a textured mesh triangle at `uv`.
+fn mesh_base_texel(inst: GpuMeshInst, tri: GpuMeshTri, uv: vec2<f32>, footprint: f32, cos_view: f32) -> vec4<f32> {
+  if (mesh_tri_is_large(tri)) {
+    let tdim = f32(textureDimensions(t_mesh_tex_large).x);
+    let lod = mesh_tex_lod(inst, tri, tdim, footprint, cos_view);
+    return textureSampleLevel(t_mesh_tex_large, s_mesh_tex, uv, mesh_tri_layer(tri), lod);
+  }
+  let tdim = f32(textureDimensions(t_mesh_tex).x);
+  let lod = mesh_tex_lod(inst, tri, tdim, footprint, cos_view);
+  return textureSampleLevel(t_mesh_tex, s_mesh_tex, uv, mesh_tri_layer(tri), lod);
 }
 
 fn sky_noise2(p: vec2<f32>) -> f32 {
@@ -297,7 +348,10 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
     // Base colour and texture are both sRGB-encoded albedo (decoded once, in the resolve pass).
     var col = unpack_rgba8_wgsl(tri.rgba).rgb;
     if (mesh_tri_has_texture(tri)) {
-      let tcol = textureLoad(t_mesh_tex, mesh_texel(mesh_tri_uv(tri, bary.x, bary.y)), i32(tri.tex_layer), 0);
+      let flip = hit_mirrored != ((u.mode_flags.w & 1u) != 0u);
+      let d_hit = dir_in_hit_chart(primary_dir, (ids.x >> 22u) & 3u, flip);
+      let cos_view = abs(dot(geom_n, normalize(d_hit)));
+      let tcol = mesh_base_texel(inst, tri, mesh_tri_uv(tri, bary.x, bary.y), footprint, cos_view);
       col = col * tcol.rgb;
     }
     rough = clamp(f32(tri.rough_emit & 0xFFFFu) / 65535.0, 0.05, 0.98);
