@@ -300,7 +300,8 @@ pub struct Actor {
     /// places it in front of the player's camera every frame in
     /// [`GameSession::build_visual_entities`], so `pose` and `z_offset` are ignored; it is drawn
     /// over walls, casts no shadow, is in no reflection and has no motion blur under TSR. A view
-    /// model has no physics body (one it had is removed on the next step), cannot be interacted
+    /// model has no physics body (one it had is removed first thing in the next step, before
+    /// physics, projectiles and blasts run), cannot be interacted
     /// with, pushed or hit by projectiles, and runs no archetype behaviour.
     pub view_model: Option<ViewModelMount>,
 }
@@ -1710,6 +1711,19 @@ impl GameSession {
         }))
     }
 
+    /// Removes the physics body of every view-model actor. Called first in [`Self::step`], so an
+    /// actor the game turned into a view model since the last step cannot be pushed, shot or
+    /// caught in a blast during this one.
+    fn remove_view_model_bodies(&mut self) {
+        for actor in &mut self.actors {
+            if actor.view_model.is_some()
+                && let Some(bid) = actor.body_id.take()
+            {
+                self.physics.remove_body(bid);
+            }
+        }
+    }
+
     /// Display name of a projectile's owner for HUD messages: an NPC's name for `"npc:<id>"`, an
     /// actor's id (upper-cased, underscores as spaces) for an actor, `TURRET` otherwise.
     pub fn shooter_name(&self, owner_id: &str) -> String {
@@ -1963,6 +1977,7 @@ impl GameSession {
 
     pub fn step(&mut self, input: &PlayerInput, dt: f32) -> SessionStepOut {
         self.check_anim_clips();
+        self.remove_view_model_bodies();
         let dt = dt.clamp(0.0, 0.1);
         let mut events = Vec::new();
         let mut raw_sounds: Vec<SoundAt> = Vec::new();
