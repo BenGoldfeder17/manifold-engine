@@ -71,7 +71,7 @@ pub use materials::{
 };
 pub use starter::{
     AssetManifest, AssetRegistry, BakedAssetSummary, CustomSlotMeta, EnvironmentPreset,
-    MAX_CUSTOM_PBR_LAYERS, MAX_MESH_TEXTURE_LAYERS, MeshPlacement, bake_starter_content,
+    BASELINE_TEXTURE_LAYERS, MAX_CUSTOM_PBR_LAYERS, MAX_MESH_TEXTURE_LAYERS, MAX_TEXTURE_LAYERS, MeshPlacement, bake_starter_content,
     builtin_environment_presets, starter_euclidean_blueprint,
     starter_industrial_warehouse_blueprint, starter_level_catalog, starter_marble_museum_blueprint,
     starter_medieval_sanctum_blueprint, starter_non_euclidean_blueprint,

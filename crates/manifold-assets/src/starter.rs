@@ -115,12 +115,19 @@ pub struct AssetManifest {
     pub levels: Vec<LevelManifestEntry>,
 }
 
-/// Maximum mesh texture layers the registry hands to the GPU texture array (the default wgpu
-/// device limit `max_texture_array_layers` is 256).
-pub const MAX_MESH_TEXTURE_LAYERS: usize = 256;
-/// Maximum custom PBR override layers (3 per overridden material slot, so at most 85 slots) that
-/// fit the same 256-layer limit.
-pub const MAX_CUSTOM_PBR_LAYERS: usize = 255;
+/// Texture-array layers every device has (wgpu's default `max_texture_array_layers`). Stock
+/// Starter Content stays within this, so it renders on any GPU; every layer, stock or not, is
+/// `256x256` RGBA8 (see [`crate::gltf_mesh::MESH_TEX_BYTES`]).
+pub const BASELINE_TEXTURE_LAYERS: usize = 256;
+/// Most layers one GPU texture array may hold in the engine (requested from the adapter up to this
+/// value; a device with fewer gets the extra layers dropped with a warning by the renderer).
+pub const MAX_TEXTURE_LAYERS: usize = 2048;
+/// Maximum mesh texture layers the registry hands to the GPU mesh texture array.
+pub const MAX_MESH_TEXTURE_LAYERS: usize = MAX_TEXTURE_LAYERS;
+/// Maximum custom PBR override layers: albedo, normal and ORM for each of the 128 material slots.
+/// Above [`BASELINE_TEXTURE_LAYERS`] this needs a GPU with more texture-array layers; on a
+/// 256-layer device the renderer keeps the first 85 slots and warns.
+pub const MAX_CUSTOM_PBR_LAYERS: usize = 3 * 128;
 
 /// Side-car metadata of a custom PBR slot override, stored next to its maps as
 /// `assets/textures/custom/<slot>.toml`.
@@ -4071,9 +4078,9 @@ mod registry_tests {
     #[test]
     fn texture_layers_are_capped() {
         let mut reg = AssetRegistry::builtin_starter();
-        for _ in 0..MAX_MESH_TEXTURE_LAYERS {
-            reg.add_texture_layer(vec![0u8; MESH_TEX_BYTES]).unwrap();
-        }
+        reg.add_texture_layer(vec![0u8; MESH_TEX_BYTES]).unwrap();
+        // Fill the array up to the cap with placeholder entries (2,048 real layers would be 512 MiB).
+        reg.mesh_textures.resize(MAX_MESH_TEXTURE_LAYERS, Vec::new());
         assert!(reg.add_texture_layer(vec![0u8; MESH_TEX_BYTES]).is_err());
         let mut m = textured_quad("one_more", 0);
         m.push_texture(vec![0u8; MESH_TEX_BYTES]).unwrap();

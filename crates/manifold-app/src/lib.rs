@@ -323,7 +323,8 @@ fn sync_mesh_textures(
     let rev = sess.assets.mesh_textures_revision();
     if rev != *uploaded {
         *uploaded = rev;
-        renderer.upload_mesh_textures(device, queue, &sess.assets.mesh_textures);
+        // The registry only appends layers: upload just the new ones.
+        renderer.append_mesh_textures(device, queue, &sess.assets.mesh_textures);
     }
 }
 

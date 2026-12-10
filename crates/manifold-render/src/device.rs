@@ -38,6 +38,8 @@ pub struct GpuAdapterReport {
     pub supports_hardware_ray_query: bool,
     pub supports_dlss_ngx_build: bool,
     pub recommended_upscaler: String,
+    /// Texture-array layers the adapter supports (the renderer requests up to 2,048).
+    pub max_texture_array_layers: u32,
 }
 
 pub struct GpuContext {
@@ -81,6 +83,7 @@ pub fn build_adapter_report(adapter: &wgpu::Adapter) -> GpuAdapterReport {
         supports_hardware_ray_query: supports_rq,
         supports_dlss_ngx_build: has_ngx,
         recommended_upscaler: recommended_upscaler.into(),
+        max_texture_array_layers: adapter.limits().max_texture_array_layers,
     }
 }
 
@@ -97,20 +100,48 @@ pub fn enumerate_adapters() -> Vec<GpuAdapterReport> {
     adapters.iter().map(build_adapter_report).collect()
 }
 
+/// Environment variable that lowers the texture-array layer count [`required_limits`] requests
+/// (for testing how content degrades on a smaller device, e.g. `MANIFOLD_MAX_TEXTURE_LAYERS=256`).
+pub const TEXTURE_LAYERS_ENV: &str = "MANIFOLD_MAX_TEXTURE_LAYERS";
+
+/// Texture-array layers to request: the adapter's limit capped at
+/// [`manifold_assets::MAX_TEXTURE_LAYERS`] (2,048), never below the
+/// [`manifold_assets::BASELINE_TEXTURE_LAYERS`] (256) every device has, optionally lowered by
+/// [`TEXTURE_LAYERS_ENV`].
+pub fn texture_layers_to_request(adapter_layers: u32, env_override: Option<&str>) -> u32 {
+    let baseline = manifold_assets::BASELINE_TEXTURE_LAYERS as u32;
+    let mut layers = adapter_layers.min(manifold_assets::MAX_TEXTURE_LAYERS as u32);
+    if let Some(cap) = env_override.and_then(|v| v.trim().parse::<u32>().ok()) {
+        layers = layers.min(cap);
+    }
+    layers.max(baseline)
+}
+
 /// Device limits the renderer should request: `wgpu::Limits::default()` raised to the adapter's
-/// texture resolution and texture-array layer count (custom PBR overrides use 3 layers per material,
-/// so the default of 256 layers holds only 85 overrides).
+/// texture resolution and to [`texture_layers_to_request`] texture-array layers (mesh textures and
+/// custom PBR overrides live in texture arrays; at the 256-layer default only 85 of the 128
+/// material slots can be overridden).
 pub fn required_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
     let supported = adapter.limits();
     let mut limits = wgpu::Limits::default().using_resolution(supported.clone());
-    limits.max_texture_array_layers = limits
-        .max_texture_array_layers
-        .max(supported.max_texture_array_layers);
+    let env = std::env::var(TEXTURE_LAYERS_ENV).ok();
+    limits.max_texture_array_layers =
+        texture_layers_to_request(supported.max_texture_array_layers, env.as_deref());
     limits
 }
 
 /// Create a headless high-performance GPU device across NVIDIA, AMD, Apple Silicon, or Intel.
 pub fn create_headless_context(pref: BackendPreference) -> Result<GpuContext, String> {
+    create_headless_context_with_texture_layers(pref, u32::MAX)
+}
+
+/// Like [`create_headless_context`], with the device's `max_texture_array_layers` capped at
+/// `max_texture_layers` (never below the 256-layer baseline): for testing how content degrades
+/// on a device with fewer texture-array layers.
+pub fn create_headless_context_with_texture_layers(
+    pref: BackendPreference,
+    max_texture_layers: u32,
+) -> Result<GpuContext, String> {
     let backends = pref.to_wgpu_backends();
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends,
@@ -138,7 +169,11 @@ pub fn create_headless_context(pref: BackendPreference) -> Result<GpuContext, St
 
     let info = adapter.get_info();
     let report = build_adapter_report(&adapter);
-    let limits = required_limits(&adapter);
+    let mut limits = required_limits(&adapter);
+    limits.max_texture_array_layers = limits
+        .max_texture_array_layers
+        .min(max_texture_layers)
+        .max(manifold_assets::BASELINE_TEXTURE_LAYERS as u32);
 
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("manifold-gpu-device"),

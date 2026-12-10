@@ -19,7 +19,8 @@ pub mod device;
 pub use debug_cpu::{render_cpu_preview_png, render_unfolded_map_png};
 pub use device::{
     BackendPreference, GpuAdapterReport, GpuContext, build_adapter_report,
-    create_headless_context, enumerate_adapters, required_limits,
+    TEXTURE_LAYERS_ENV, create_headless_context, create_headless_context_with_texture_layers,
+    enumerate_adapters, required_limits, texture_layers_to_request,
 };
 pub use manifold_upscale::{ActiveUpscaler, GpuVendor, QualityPreset, UpscaleMode};
 
@@ -525,6 +526,11 @@ pub struct Renderer {
     mesh_insts_sorted: Vec<GpuMeshInst>,
     warned_mesh_limits: bool,
     mesh_tex_view: wgpu::TextureView,
+    /// The mesh texture array, its layer capacity, and how many layers of the registry's list are
+    /// in it (for [`Renderer::append_mesh_textures`]).
+    mesh_tex: Option<wgpu::Texture>,
+    mesh_tex_capacity: usize,
+    mesh_tex_uploaded: usize,
     dyn_lights_buf: wgpu::Buffer,
     dyn_lights_scratch: Vec<GpuDynamicLight>,
     dropped_dyn_lights: usize,
@@ -923,6 +929,9 @@ impl Renderer {
             mesh_insts_sorted: Vec::new(),
             warned_mesh_limits: false,
             mesh_tex_view,
+            mesh_tex: None,
+            mesh_tex_capacity: 0,
+            mesh_tex_uploaded: 0,
             dyn_lights_buf,
             dyn_lights_scratch: Vec::new(),
             dropped_dyn_lights: 0,
@@ -982,28 +991,91 @@ impl Renderer {
         queue.write_buffer(&self.cells_buf, offset, bytemuck::cast_slice(cells));
     }
 
+    /// Replace the mesh texture array with `layers` (an array sized for exactly these layers).
+    /// Layers past the device's `max_texture_array_layers` are dropped with a warning; triangles
+    /// using them render untextured.
     pub fn upload_mesh_textures(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         layers: &[Vec<u8>],
     ) {
+        let keep = self.mesh_layers_that_fit(device, layers.len());
+        self.realloc_mesh_textures(device, queue, &layers[..keep], keep);
+    }
+
+    /// Upload only the layers added since the last upload: `layers` must start with the layers
+    /// uploaded before, unchanged (the asset registry only ever appends). New layers go into the
+    /// existing array while it has room; otherwise the array grows (by a quarter, within the
+    /// device limit) and is rewritten. Use [`Renderer::upload_mesh_textures`] for an unrelated set.
+    pub fn append_mesh_textures(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layers: &[Vec<u8>],
+    ) {
+        let keep = self.mesh_layers_that_fit(device, layers.len());
+        if self.mesh_tex.is_none() || keep < self.mesh_tex_uploaded {
+            self.upload_mesh_textures(device, queue, layers);
+            return;
+        }
+        if keep == self.mesh_tex_uploaded {
+            return;
+        }
+        if keep <= self.mesh_tex_capacity
+            && let Some(tex) = &self.mesh_tex
+        {
+            write_layers(queue, tex, &layers[self.mesh_tex_uploaded..keep], self.mesh_tex_uploaded as u32);
+            self.mesh_tex_uploaded = keep;
+            return;
+        }
+        let max = device.limits().max_texture_array_layers as usize;
+        let capacity = (keep + keep / 4).min(max).max(keep);
+        self.realloc_mesh_textures(device, queue, &layers[..keep], capacity);
+    }
+
+    fn mesh_layers_that_fit(&self, device: &wgpu::Device, requested: usize) -> usize {
         let max_layers = device.limits().max_texture_array_layers;
-        let keep = clamp_layer_count(layers.len(), max_layers);
-        if keep < layers.len() {
+        let keep = clamp_layer_count(requested, max_layers);
+        if keep < requested {
             eprintln!(
-                "manifold-render: warning: {} mesh texture layers exceed the device limit of {max_layers}; \
-                 layers {keep}.. are dropped and those triangles render untextured",
-                layers.len()
+                "manifold-render: warning: {requested} mesh texture layers exceed the device limit of {max_layers}; \
+                 layers {keep}.. are dropped and those triangles render untextured"
             );
         }
-        self.mesh_tex_view = create_mesh_tex_array(device, queue, &layers[..keep]);
+        keep
+    }
+
+    fn realloc_mesh_textures(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layers: &[Vec<u8>],
+        capacity: usize,
+    ) {
+        let (tex, view) = create_layer_array(device, capacity.max(1) as u32);
+        if layers.is_empty() {
+            write_layers(queue, &tex, &[vec![255u8; (MESH_TEX_SIZE * MESH_TEX_SIZE * 4) as usize]], 0);
+        } else {
+            write_layers(queue, &tex, layers, 0);
+        }
+        self.mesh_tex_view = view;
+        self.mesh_tex = Some(tex);
+        self.mesh_tex_capacity = capacity.max(1);
+        self.mesh_tex_uploaded = layers.len();
+    }
+
+    /// Layers currently in the mesh texture array (uploaded, capacity).
+    pub fn mesh_texture_layers(&self) -> (usize, usize) {
+        (self.mesh_tex_uploaded, self.mesh_tex_capacity)
     }
 
     /// Upload custom image-based PBR surface textures (`256x256` RGBA8 albedo/normal/ORM layers),
     /// the 128-slot map, and each slot's emission (`AssetRegistry::custom_pbr_emissive`: rgb =
     /// linear colour times strength, masked per texel by the ORM alpha; `a = 1` when the slot is
-    /// overridden, which replaces the procedural material's emission).
+    /// overridden, which replaces the procedural material's emission). Returns how many material
+    /// slots are overridden on this device (slots whose maps do not fit the device's texture-array
+    /// layers keep their procedural look, with a warning).
     pub fn upload_custom_pbr_materials(
         &mut self,
         device: &wgpu::Device,
@@ -1011,7 +1083,7 @@ impl Renderer {
         layers: &[Vec<u8>],
         slots: &[u32; 128],
         emissive: &[[f32; 4]; 128],
-    ) {
+    ) -> usize {
         let max_layers = device.limits().max_texture_array_layers;
         let keep = clamp_custom_pbr_layer_count(layers.len(), max_layers);
         let slots = custom_pbr_slots_within(slots, keep);
@@ -1029,6 +1101,7 @@ impl Renderer {
             0,
             bytemuck::bytes_of(&CustomPbrUniform::new(&slots, emissive)),
         );
+        slots.iter().filter(|&&s| s != u32::MAX).count()
     }
 
     /// Dynamic lights left out of the last frame because the GPU light table was full.
@@ -2253,13 +2326,23 @@ fn create_mesh_tex_array(
     queue: &wgpu::Queue,
     layers: &[Vec<u8>],
 ) -> wgpu::TextureView {
-    let count = layers.len().max(1) as u32;
+    let (tex, view) = create_layer_array(device, layers.len().max(1) as u32);
+    if layers.is_empty() {
+        write_layers(queue, &tex, &[vec![255u8; (MESH_TEX_SIZE * MESH_TEX_SIZE * 4) as usize]], 0);
+    } else {
+        write_layers(queue, &tex, layers, 0);
+    }
+    view
+}
+
+/// An empty `MESH_TEX_SIZE`² RGBA8 texture array with room for `capacity` layers (at least 1).
+fn create_layer_array(device: &wgpu::Device, capacity: u32) -> (wgpu::Texture, wgpu::TextureView) {
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("manifold-mesh-tex-array"),
         size: wgpu::Extent3d {
             width: MESH_TEX_SIZE,
             height: MESH_TEX_SIZE,
-            depth_or_array_layers: count,
+            depth_or_array_layers: capacity.max(1),
         },
         mip_level_count: 1,
         sample_count: 1,
@@ -2268,16 +2351,37 @@ fn create_mesh_tex_array(
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    if layers.is_empty() {
-        let white = vec![255u8; (MESH_TEX_SIZE * MESH_TEX_SIZE * 4) as usize];
+    let view = tex.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        ..Default::default()
+    });
+    (tex, view)
+}
+
+/// Write `layers` into `tex` starting at array layer `first`; a layer of the wrong byte size is
+/// written white instead of failing validation.
+fn write_layers(queue: &wgpu::Queue, tex: &wgpu::Texture, layers: &[Vec<u8>], first: u32) {
+    let layer_bytes = (MESH_TEX_SIZE * MESH_TEX_SIZE * 4) as usize;
+    let white = vec![255u8; layer_bytes];
+    for (i, layer) in layers.iter().enumerate() {
+        let z = first + i as u32;
+        let data: &[u8] = if layer.len() == layer_bytes {
+            layer
+        } else {
+            eprintln!(
+                "manifold-render: warning: texture layer {z} has {} bytes, expected {layer_bytes}; using white",
+                layer.len()
+            );
+            &white
+        };
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
-                texture: &tex,
+                texture: tex,
                 mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
+                origin: wgpu::Origin3d { x: 0, y: 0, z },
                 aspect: wgpu::TextureAspect::All,
             },
-            &white,
+            data,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(MESH_TEX_SIZE * 4),
@@ -2289,48 +2393,7 @@ fn create_mesh_tex_array(
                 depth_or_array_layers: 1,
             },
         );
-    } else {
-        let layer_bytes = (MESH_TEX_SIZE * MESH_TEX_SIZE * 4) as usize;
-        let white = vec![255u8; layer_bytes];
-        for (i, layer) in layers.iter().enumerate() {
-            let layer: &[u8] = if layer.len() == layer_bytes {
-                layer
-            } else {
-                eprintln!(
-                    "manifold-render: warning: texture layer {i} has {} bytes, expected {layer_bytes}; using white",
-                    layer.len()
-                );
-                &white
-            };
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &tex,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d {
-                        x: 0,
-                        y: 0,
-                        z: i as u32,
-                    },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                layer,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(MESH_TEX_SIZE * 4),
-                    rows_per_image: Some(MESH_TEX_SIZE),
-                },
-                wgpu::Extent3d {
-                    width: MESH_TEX_SIZE,
-                    height: MESH_TEX_SIZE,
-                    depth_or_array_layers: 1,
-                },
-            );
-        }
     }
-    tex.create_view(&wgpu::TextureViewDescriptor {
-        dimension: Some(wgpu::TextureViewDimension::D2Array),
-        ..Default::default()
-    })
 }
 
 #[cfg(test)]
@@ -2438,6 +2501,19 @@ mod tests {
         // From the middle of cell 0 a radius of 1.2 reaches cells 0 and 1 only (cell 2 starts 1.5 away).
         let cells: Vec<u32> = out.iter().map(|g| g.cell_flags[0]).collect();
         assert_eq!(cells, vec![room.at(0, 0), room.at(1, 0)]);
+    }
+
+    #[test]
+    fn texture_layer_request_is_capped_at_2048_and_never_below_the_baseline() {
+        assert_eq!(texture_layers_to_request(2048, None), 2048);
+        assert_eq!(texture_layers_to_request(8192, None), 2048);
+        assert_eq!(texture_layers_to_request(512, None), 512);
+        assert_eq!(texture_layers_to_request(2048, Some("256")), 256);
+        assert_eq!(texture_layers_to_request(2048, Some("100")), 256);
+        assert_eq!(texture_layers_to_request(2048, Some("nonsense")), 2048);
+        // All 128 material slots fit the custom PBR array at 2,048 layers, 85 at the baseline.
+        assert_eq!(clamp_custom_pbr_layer_count(384, 2048) / 3, 128);
+        assert_eq!(clamp_custom_pbr_layer_count(384, 256) / 3, 85);
     }
 
     #[test]

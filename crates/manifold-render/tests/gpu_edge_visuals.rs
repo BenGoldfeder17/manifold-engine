@@ -178,7 +178,7 @@ fn frame_tint_and_wall_material_change_only_their_edge() {
     let tinted_h = render(&ctx, high, &blueprint(tint, ""));
     let reflected = changed(&plain_h, &tinted_h, 12)
         .into_iter()
-        .filter(|&(x, _)| x < W / 4 || x > W * 3 / 4)
+        .filter(|&(x, _)| !(W / 4..=W * 3 / 4).contains(&x))
         .count();
     assert!(reflected > 20, "tint not visible in reflections ({reflected} px)");
 }
