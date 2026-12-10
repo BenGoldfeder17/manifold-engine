@@ -1,9 +1,10 @@
 //! `manifold audio validate | score | timeline | init-score`: authoring and verification of a
 //! game's score and sound palette without speakers.
 
-use manifold_audio::{AudioCenter, AudioValidation, PALETTE_TEMPLATE, SCORE_TEMPLATE, TimelineFile};
+use manifold_audio::{AudioCenter, AudioValidation, BindingCondition, PALETTE_TEMPLATE, SCORE_TEMPLATE, TimelineFile};
 use manifold_core::world::RuleAction;
 use manifold_gameplay::LevelManager;
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
@@ -16,7 +17,8 @@ fn load_center(dir: &Path, sample_rate: u32) -> AudioCenter {
 }
 
 /// Check every level's audio references (music / ambience tracks, audio rule actions) and the
-/// score's `[levels.<id>]` ids against the Audio Center.
+/// score's `[levels.<id>]` ids against the Audio Center, and warn about proximity bindings
+/// whose NPC, role, faction, actor or tag no level contains.
 fn check_levels(ac: &AudioCenter, mgr: &LevelManager, v: &mut AudioValidation) {
     let ids: Vec<&str> = mgr.levels().iter().map(|l| l.id.as_str()).collect();
     for id in ac.score_file().levels.keys() {
@@ -31,6 +33,9 @@ fn check_levels(ac: &AudioCenter, mgr: &LevelManager, v: &mut AudioValidation) {
     let stingers = ac.stinger_names();
     let params = ac.parameter_names().to_vec();
     let clip = |s: &str| ac.entry(s).is_some();
+    // What the levels contain, for the score's proximity bindings.
+    let (mut npc_ids, mut roles, mut factions) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    let (mut actor_ids, mut tags) = (BTreeSet::new(), BTreeSet::new());
     for d in mgr.levels() {
         let ctx = format!("level '{}'", d.id);
         for (what, t) in [("music_track", &d.music_track), ("ambience_track", &d.ambience_track)] {
@@ -47,6 +52,15 @@ fn check_levels(ac: &AudioCenter, mgr: &LevelManager, v: &mut AudioValidation) {
                 continue;
             }
         };
+        for n in &world.meta.npcs {
+            npc_ids.insert(n.id.clone());
+            roles.insert(n.role.as_str().to_string());
+            factions.insert(n.faction.clone());
+        }
+        for a in &world.meta.actors {
+            actor_ids.insert(a.id.clone());
+            tags.extend(a.tag.clone());
+        }
         let actions = world.meta.rules.iter().map(|r| (format!("rule '{}'", r.id), &r.actions)).chain(
             world.meta.npcs.iter().flat_map(|n| {
                 n.dialogue.iter().flat_map(move |node| {
@@ -80,6 +94,28 @@ fn check_levels(ac: &AudioCenter, mgr: &LevelManager, v: &mut AudioValidation) {
                     v.errors.push(format!("{ctx} {where_}: {b}"));
                 }
             }
+        }
+    }
+    // Proximity bindings whose target no level contains (a warning: the game may spawn it).
+    for (i, c) in ac.binding_conditions().iter().enumerate() {
+        let missing = match c {
+            BindingCondition::NearNpc { id, .. } if !npc_ids.contains(id) => Some(format!("near_npc '{id}': no level has an NPC with this id")),
+            BindingCondition::NearNpcRole { role, .. } if !roles.contains(role) => {
+                Some(format!("near_npc_role '{role}': no level has an NPC with this role"))
+            }
+            BindingCondition::NearNpcFaction { faction, .. } if !factions.contains(faction) => {
+                Some(format!("near_npc_faction '{faction}': no level has an NPC of this faction"))
+            }
+            BindingCondition::NearActor { id, .. } if !actor_ids.contains(id) => {
+                Some(format!("near_actor '{id}': no level has an actor with this id"))
+            }
+            BindingCondition::NearActorTag { tag, .. } if !tags.contains(tag) => {
+                Some(format!("near_actor_tag '{tag}': no level has an actor with this tag"))
+            }
+            _ => None,
+        };
+        if let Some(m) = missing {
+            v.warnings.push(format!("score.toml binding {}: {m}; it holds only for one the game spawns at run time", i + 1));
         }
     }
 }
@@ -188,14 +224,73 @@ pub fn timeline(dir: &Path, file: &Path, out: &Path) -> Result<(), String> {
 pub fn init_score(dir: &Path, force: bool) -> Result<(), String> {
     let audio = dir.join("audio");
     fs::create_dir_all(&audio).map_err(|e| format!("failed creating '{}': {e}", audio.display()))?;
-    for (name, text) in [("score.toml", SCORE_TEMPLATE), ("palette.toml", PALETTE_TEMPLATE)] {
-        let path = audio.join(name);
-        if path.exists() && !force {
-            return Err(format!("'{}' already exists (use --force to overwrite)", path.display()));
+    let files = [("score.toml", SCORE_TEMPLATE), ("palette.toml", PALETTE_TEMPLATE)];
+    // Check both before writing either: a refusal leaves the folder as it was.
+    if !force {
+        let existing: Vec<String> =
+            files.iter().map(|(n, _)| audio.join(n)).filter(|p| p.exists()).map(|p| format!("'{}'", p.display())).collect();
+        if !existing.is_empty() {
+            return Err(format!("{} already exist(s); nothing written (use --force to overwrite)", existing.join(" and ")));
         }
+    }
+    for (name, text) in files {
+        let path = audio.join(name);
         fs::write(&path, text).map_err(|e| format!("failed writing '{}': {e}", path.display()))?;
         println!("Wrote {}", path.display());
     }
     println!("Next: edit them, then `manifold audio validate --dir {}` and `manifold audio score --dir {}`.", dir.display(), dir.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_warns_about_binding_targets_no_level_contains() {
+        let mgr = LevelManager::builtin_starter();
+        let world = mgr
+            .levels()
+            .iter()
+            .filter_map(|d| d.source.compile().ok().map(|(w, _)| w))
+            .find(|w| !w.meta.npcs.is_empty())
+            .expect("a starter level with NPCs");
+        let real = world.meta.npcs[0].id.clone();
+        let mut ac = AudioCenter::builtin_starter(22_050);
+        let bind = |cond: String| format!("[[bindings]]\n{cond}\nradius = 3.0\nstinger = \"s\"\n");
+        let score = [
+            "[stingers.s]\nclip = \"track_victory_horizon_theme\"\n".to_string(),
+            bind(format!("near_npc = \"{real}\"")),
+            bind("near_npc = \"ghost_npc\"".into()),
+            bind("near_npc_faction = \"nobody_faction\"".into()),
+            bind("near_actor = \"no_such_actor\"".into()),
+            bind("near_actor_tag = \"no_such_tag\"".into()),
+        ]
+        .concat();
+        ac.load_score_toml(&score, "test").unwrap();
+        let mut v = AudioValidation::default();
+        check_levels(&ac, &mgr, &mut v);
+        let w = v.warnings.join("\n");
+        for name in ["ghost_npc", "nobody_faction", "no_such_actor", "no_such_tag"] {
+            assert!(w.contains(&format!("'{name}'")), "no warning for {name}: {w}");
+        }
+        assert!(!w.contains(&format!("'{real}'")), "an NPC a level has is not reported: {w}");
+        assert!(v.errors.is_empty(), "{:?}", v.errors);
+    }
+
+    #[test]
+    fn init_score_writes_nothing_when_either_file_exists() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/a1_review_init_score");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("audio")).unwrap();
+        fs::write(dir.join("audio/palette.toml"), "# the game's own palette\n").unwrap();
+        let e = init_score(&dir, false).unwrap_err();
+        assert!(e.contains("palette.toml") && e.contains("--force"), "{e}");
+        assert!(!dir.join("audio/score.toml").exists(), "score.toml was written before the refusal");
+        assert_eq!(fs::read_to_string(dir.join("audio/palette.toml")).unwrap(), "# the game's own palette\n");
+        init_score(&dir, true).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("audio/score.toml")).unwrap(), SCORE_TEMPLATE);
+        assert_eq!(fs::read_to_string(dir.join("audio/palette.toml")).unwrap(), PALETTE_TEMPLATE);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

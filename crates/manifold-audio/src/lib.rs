@@ -29,7 +29,7 @@ pub use center::{
     builtin_music_track_specs, encode_stereo_music_wav_22khz,
 };
 pub use authoring::{AudioValidation, PALETTE_TEMPLATE, RenderStats, SCORE_TEMPLATE, TimelineRender};
-pub use director::{BindingCondition, BindingSignal, MAX_CURVE_POINTS, MAX_PENDING_STINGERS, MAX_STEMS};
+pub use director::{BindingCondition, BindingSignal, MAX_CURVE_POINTS, MAX_FADE_SECS, MAX_PENDING_STINGERS, MAX_STEMS};
 pub use emitters::{EmitterFrame, MAX_EMITTERS};
 pub use palette::{ChooseMode, GAME_EVENT_SOUND_NAMES, PaletteFile, SOUND_CUE_NAMES, SoundDef};
 pub use score::{
@@ -338,8 +338,12 @@ pub struct AudioCenter {
     /// Output frames rendered so far (the clock quantized transitions are scheduled on).
     clock: u64,
     palette: Option<Palette>,
+    /// Game time reported by the game (`set_game_time`), for palette retrigger gaps.
+    game_time: Option<f64>,
     /// Looping sources placed in the world (capacity reserved for `MAX_EMITTERS`).
     emitters: Vec<emitters::Emitter>,
+    /// Loop positions of emitters out of earshot that gave up their slot (game thread only).
+    parked_emitters: Vec<emitters::ParkedEmitter>,
     /// Unknown names asked for at run time (deduplicated, at most 64).
     warnings: Vec<String>,
 }
@@ -378,7 +382,9 @@ impl AudioCenter {
             director: Director::empty(sample_rate.max(8_000) as f32),
             clock: 0,
             palette: None,
+            game_time: None,
             emitters: Vec::with_capacity(MAX_EMITTERS),
+            parked_emitters: Vec::new(),
             warnings: Vec::new(),
         };
         center.apply_catalog(&catalog);

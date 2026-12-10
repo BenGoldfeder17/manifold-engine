@@ -272,8 +272,10 @@ struct PendingAudioDirectives {
     ambience: Option<(String, f32)>,
     ui_sfx: Vec<String>,
     positional_sfx: Vec<PositionalSfx>,
-    /// Level just loaded: the score enters its `[levels.<id>]` (or initial) state.
-    level_loaded: Option<String>,
+    /// Level just loaded (or restored from a checkpoint): the score enters its `[levels.<id>]`
+    /// (or initial) state. The flag keeps a state requested in the old level's last frame for a
+    /// level without its own state (`false` for a checkpoint restore).
+    level_loaded: Option<(String, bool)>,
     /// Score requests and game events taken from the session before it could be replaced.
     score_commands: Vec<AudioCommand>,
     score_events: Vec<HeardEvent>,
@@ -458,7 +460,7 @@ impl LevelManager {
         if let Some(a) = &levels[start_idx].ambience_track {
             pending_audio.ambience = Some((a.clone(), 0.8));
         }
-        pending_audio.level_loaded = Some(levels[start_idx].id.clone());
+        pending_audio.level_loaded = Some((levels[start_idx].id.clone(), true));
 
         let progress = PersistentProgress {
             current_level_id: start_level_id,
@@ -564,7 +566,7 @@ impl LevelManager {
         if let Some(a) = &desc.ambience_track {
             self.pending_audio.ambience = Some((a.clone(), 1.0));
         }
-        self.pending_audio.level_loaded = Some(desc.id.clone());
+        self.pending_audio.level_loaded = Some((desc.id.clone(), true));
         self.pending_audio.ui_sfx.push("portal_transition".into());
         self.entry_checkpoint = Some(self.capture_snapshot());
         Ok(())
@@ -729,6 +731,8 @@ impl LevelManager {
         self.progress.respawns = live_respawns + 1;
         self.progress.campaign_elapsed_secs = live_elapsed;
         self.world_generation = self.world_generation.wrapping_add(1);
+        // The score re-enters the level's start state, also for a restore in the same level.
+        self.pending_audio.level_loaded = Some((self.current_level().id.clone(), false));
         self.session.show_message("CHECKPOINT RESTORED", 2.5);
         self.pending_audio.ui_sfx.push("portal_transition".into());
         Ok(true)
@@ -876,8 +880,16 @@ impl LevelManager {
     }
 
     fn flush_audio_center_with(&mut self, audio_center: &mut AudioCenter, inputs: &AudioFrameInputs) {
-        if let Some(level) = self.pending_audio.level_loaded.take() {
-            audio_center.on_level_loaded(&level);
+        // Score work taken from the session before a level change: applied before the new
+        // level's start state, which wins when the level configures one.
+        let mut commands = std::mem::take(&mut self.pending_audio.score_commands);
+        let mut events = std::mem::take(&mut self.pending_audio.score_events);
+        if let Some((level, keep_carried_state)) = self.pending_audio.level_loaded.take() {
+            audio_center.on_level_loaded_with(&level, keep_carried_state, |ac| {
+                apply_audio_queue(ac, &commands, &events);
+            });
+            commands.clear();
+            events.clear();
         }
         if let Some((track, fade)) = self.pending_audio.music.take() {
             audio_center.play_music(&track, fade);
@@ -891,10 +903,8 @@ impl LevelManager {
         for p in self.pending_audio.positional_sfx.drain(..) {
             audio_center.play_sfx(&p.slug, p.pan, p.distance, p.gain);
         }
-        // Score work: requests queued before a level change, then any queued since.
-        let mut commands = std::mem::take(&mut self.pending_audio.score_commands);
+        // Score work of this frame (and, without a level change, what was taken earlier).
         commands.append(&mut self.session.audio.commands);
-        let mut events = std::mem::take(&mut self.pending_audio.score_events);
         events.append(&mut self.session.audio.events);
         apply_audio_live(&self.session, audio_center, inputs);
         apply_audio_queue(audio_center, &commands, &events);

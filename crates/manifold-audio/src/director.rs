@@ -24,6 +24,9 @@ pub const MAX_STEMS: usize = 8;
 pub const MAX_CURVE_POINTS: usize = 8;
 /// Quantized stingers waiting for their beat / bar at once (a ninth replaces the soonest).
 pub const MAX_PENDING_STINGERS: usize = 8;
+/// Longest fade `set_music_state_now` and timeline cues accept, in seconds (longer ones are
+/// clamped; a non-finite fade is a cut).
+pub const MAX_FADE_SECS: f32 = 60.0;
 /// Most tracks the music deck mixes at once (as the old dual deck).
 pub(crate) const MAX_DECK_TRACKS: usize = 3;
 const LOG_LEN: usize = 32;
@@ -160,8 +163,11 @@ pub(crate) struct Stem {
     pub(crate) static_gain: f32,
     pub(crate) param: u16,
     pub(crate) curve: Curve,
-    /// Current gain (equal to `static_gain` when no parameter drives it).
+    /// Current gain; it moves toward [`Stem::target_gain`] (at once only when they are equal).
     pub(crate) gain: f32,
+    /// Speed (gain per second) of a state-change ramp in progress; `0` = none: a
+    /// parameter-driven layer then follows its curve at the 20 ms declick slew.
+    pub(crate) rate: f32,
 }
 
 impl Stem {
@@ -171,6 +177,7 @@ impl Stem {
         param: NO_PARAM,
         curve: Curve::IDENTITY,
         gain: 0.0,
+        rate: 0.0,
     };
 
     #[inline]
@@ -197,7 +204,10 @@ pub(crate) struct StemTrack {
     pub(crate) n: u8,
     /// Play position in seconds, kept in `0..lead_clip_duration`.
     pub(crate) cursor_secs: f64,
+    /// Current state gain; it ramps toward `base_target` at `base_rate` (gain per second).
     pub(crate) base_gain: f32,
+    pub(crate) base_target: f32,
+    pub(crate) base_rate: f32,
     pub(crate) fade: f32,
     pub(crate) fade_rate: f32,
 }
@@ -215,17 +225,21 @@ impl StemTrack {
         self.stems[0].clip_id
     }
 
-    /// Take the mix (gains, parameters, curves) of `other`, keeping the current layer gains
-    /// so parameter-driven layers glide to their new values.
-    fn adopt_mix(&mut self, other: &StemTrack) {
-        self.base_gain = other.base_gain;
+    /// Take the mix (gains, parameters, curves) of `other` (same clips), keeping the current
+    /// gains: the state gain and every layer gain ramp linearly to their new values over
+    /// `ramp_secs` (at least the 20 ms declick slew), so a state change on the same music
+    /// follows the transition's fade instead of stepping. Equal values do not move.
+    fn adopt_mix(&mut self, other: &StemTrack, ramp_secs: f32) {
+        let ramp = ramp_secs.max(STEM_SLEW_SECS);
+        let rate = |from: f32, to: f32| if from != to { (to - from).abs() / ramp } else { 0.0 };
+        self.base_target = other.base_target;
+        self.base_rate = rate(self.base_gain, self.base_target);
         for i in 0..self.n as usize {
             let keep = self.stems[i].gain;
             self.stems[i] = other.stems[i];
             self.stems[i].gain = keep;
-            if self.stems[i].param == NO_PARAM {
-                self.stems[i].gain = self.stems[i].static_gain;
-            }
+            // `other`'s gain is its target when it was built (current parameter values).
+            self.stems[i].rate = rate(keep, other.stems[i].gain);
         }
     }
 }
@@ -253,12 +267,13 @@ impl StemDeck {
     }
 
     /// Play `track` (never allocates: the vector's capacity is reserved for one more track than
-    /// the deck keeps).
+    /// the deck keeps). A non-finite crossfade is a cut (it would otherwise never complete).
     pub(crate) fn play(&mut self, mut track: StemTrack, crossfade_secs: f32) {
+        let crossfade_secs = if crossfade_secs.is_finite() { crossfade_secs } else { 0.0 };
         let key = track.key();
         if self.current == Some(key) {
             if let Some(t) = self.tracks.iter_mut().find(|t| t.key() == key) {
-                t.adopt_mix(&track);
+                t.adopt_mix(&track, crossfade_secs);
             }
             return;
         }
@@ -276,7 +291,7 @@ impl StemDeck {
         }
         if let Some(t) = self.tracks.iter_mut().find(|t| t.key() == key) {
             t.fade_rate = rate;
-            t.adopt_mix(&track);
+            t.adopt_mix(&track, crossfade_secs);
         } else {
             track.fade = 0.0;
             track.fade_rate = rate;
@@ -302,7 +317,7 @@ impl StemDeck {
 
     pub(crate) fn stop(&mut self, fade_out_secs: f32) {
         self.current = None;
-        if fade_out_secs <= 0.01 {
+        if !(fade_out_secs > 0.01 && fade_out_secs.is_finite()) {
             self.tracks.clear();
         } else {
             let rate = 1.0 / fade_out_secs;
@@ -330,13 +345,29 @@ impl StemDeck {
             }
             // Equal-power crossfade curve
             let g = (t.fade * FRAC_PI_2).sin();
+            if t.base_gain != t.base_target {
+                let d = t.base_target - t.base_gain;
+                let step = t.base_rate * dt32;
+                if d.abs() <= step || !(step > 0.0) {
+                    t.base_gain = t.base_target;
+                } else {
+                    t.base_gain += step * d.signum();
+                }
+            }
             if let Some(lead) = clips.get(&t.lead_clip()) {
                 let mut acc = [0.0f32; 2];
                 for s in &mut t.stems[..t.n as usize] {
-                    if s.param != NO_PARAM {
-                        let target = s.target_gain(params);
+                    let target = s.target_gain(params);
+                    if s.gain != target {
+                        // A state-change ramp, else the declick slew of a parameter-driven layer.
+                        let step = if s.rate > 0.0 { s.rate * dt32 } else { slew };
                         let d = target - s.gain;
-                        s.gain = if d.abs() <= slew { target } else { s.gain + slew * d.signum() };
+                        if d.abs() <= step {
+                            s.gain = target;
+                            s.rate = 0.0;
+                        } else {
+                            s.gain += step * d.signum();
+                        }
                     }
                     if let Some(clip) = clips.get(&s.clip_id) {
                         let x = clip.sample_stereo_at(t.cursor_secs, true);
@@ -408,6 +439,14 @@ pub(crate) struct PendingTransition {
     pub(crate) bridge: Option<(DueVoice, u64)>,
     /// The bridge is playing (stage two: start the target at `at`).
     pub(crate) bridged: bool,
+    /// Where the incoming track starts. `SamePosition` is resolved at the switch frame from
+    /// the play position of the music playing then (see `run_pending_transition`).
+    pub(crate) entry: EntryPoint,
+    /// Loop length of the incoming track's lead clip in seconds (`0` = unknown).
+    pub(crate) lead_secs: f64,
+    /// Play position the music would have reached at the end of the bridge (set when the
+    /// bridge starts; used by `SamePosition` after a bridge, when no music is playing).
+    pub(crate) bridge_end_pos: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -558,6 +597,12 @@ pub(crate) struct Director {
     pub(crate) master_lp: Lowpass2,
     pub(crate) music_lp_on: bool,
     pub(crate) master_lp_on: bool,
+    /// Music-state requests so far (game requests and event bindings), to tell whether work
+    /// carried over a level change asked for a state.
+    pub(crate) state_requests: u64,
+    /// Requests only record the base state while a level change applies carried work whose
+    /// state the level's own start state replaces (no switch to a state that never sounds).
+    pub(crate) hold_retarget: bool,
 }
 
 impl Director {
@@ -585,6 +630,8 @@ impl Director {
             master_lp: Lowpass2::default(),
             music_lp_on: false,
             master_lp_on: false,
+            state_requests: 0,
+            hold_retarget: false,
         };
         let (params, names) = builtin_params(sample_rate);
         d.params = params;
@@ -937,6 +984,31 @@ fn resolve_score(
             ));
             continue;
         }
+        // Targets that can never match: empty names and unknown roles.
+        for (key, v) in [
+            ("near_npc", &b.near_npc),
+            ("near_npc_role", &b.near_npc_role),
+            ("near_npc_faction", &b.near_npc_faction),
+            ("near_actor", &b.near_actor),
+            ("near_actor_tag", &b.near_actor_tag),
+            ("id", &b.id),
+        ] {
+            if v.as_deref().is_some_and(|s| s.trim().is_empty()) {
+                errs.push(format!("{ctx}: `{key}` is empty"));
+            }
+        }
+        if let Some(role) = &b.near_npc_role
+            && !role.trim().is_empty()
+        {
+            let roles = npc_role_names();
+            if !roles.contains(&role.as_str()) {
+                errs.push(format!(
+                    "{ctx}: unknown NPC role '{role}'{}; roles: {}",
+                    did_you_mean(role, roles.iter().copied()),
+                    name_list(roles.iter().copied())
+                ));
+            }
+        }
         let cond = conds.remove(0);
         let is_near = !matches!(cond, BindingCondition::Zone(_) | BindingCondition::Event { .. });
         let is_event = matches!(cond, BindingCondition::Event { .. });
@@ -1006,6 +1078,17 @@ fn resolve_score(
     }
 }
 
+/// Names `near_npc_role` accepts (`NpcRole::as_str` of every role).
+pub(crate) fn npc_role_names() -> Vec<&'static str> {
+    use manifold_core::world::NpcRole::{self, *};
+    const ALL: [NpcRole; 8] = [Villager, QuestGiver, Merchant, Guard, Companion, Scholar, Hostile, Patrol];
+    // Exhaustive on purpose: a new role fails to compile here until it is added to `ALL`.
+    let _every_role_listed = |r: NpcRole| match r {
+        Villager | QuestGiver | Merchant | Guard | Companion | Scholar | Hostile | Patrol => (),
+    };
+    ALL.iter().map(|r| r.as_str()).collect()
+}
+
 /// The effects of a binding (copied out so no binding is cloned under the audio lock).
 struct BindingEffects {
     stinger: Option<u16>,
@@ -1070,6 +1153,8 @@ impl AudioCenter {
         d.pending = None;
         d.stingers_due = [None; MAX_PENDING_STINGERS];
         d.current = None;
+        // Logged state indices belong to the old score.
+        d.log_count = 0;
         d.music_lp_on = score.mix.iter().any(|m| m.target == MixTarget::MusicLowpass);
         d.master_lp_on = score.mix.iter().any(|m| m.target == MixTarget::MasterLowpass);
         d.mix_gain = [1.0; 5];
@@ -1151,17 +1236,21 @@ impl AudioCenter {
     pub fn request_music_state(&mut self, name: &str) -> Result<(), String> {
         let s = self.state_by_name(name)?;
         self.director.base = Some(s);
+        self.director.state_requests += 1;
         self.release_auto_if_not_applicable();
         self.retarget(None, false);
         Ok(())
     }
 
     /// Switch to music state `name` now, with a `fade_secs` crossfade, ignoring sync points.
+    /// The fade is clamped to `0..=MAX_FADE_SECS`; a non-finite fade switches at once.
     pub fn set_music_state_now(&mut self, name: &str, fade_secs: f32) -> Result<(), String> {
         let s = self.state_by_name(name)?;
         self.director.base = Some(s);
+        self.director.state_requests += 1;
         self.release_auto_if_not_applicable();
-        self.retarget(Some(fade_secs.max(0.0)), true);
+        let fade = if fade_secs.is_finite() { fade_secs.clamp(0.0, MAX_FADE_SECS) } else { 0.0 };
+        self.retarget(Some(fade), true);
         Ok(())
     }
 
@@ -1282,11 +1371,43 @@ impl AudioCenter {
     }
 
     /// The level `level_id` was loaded: its `[levels.<id>]` state (or `initial_state`)
-    /// becomes the base state and zone / proximity bindings start over.
+    /// becomes the base state, zone / proximity bindings start over and quantized stingers of
+    /// the old level that have not started are dropped.
     pub fn on_level_loaded(&mut self, level_id: &str) {
+        self.on_level_loaded_with(level_id, false, |_| {});
+    }
+
+    /// The level `level_id` was loaded (or a checkpoint in it restored), and `carried` applies
+    /// the audio work queued in the old session's last frame (state requests, parameters,
+    /// stingers, game events). The carried work runs first, then the level starts:
+    ///
+    /// - a `[levels.<id>]` state always becomes the base state (a carried state request is
+    ///   recorded but never switched to);
+    /// - for a level without one, a state the carried work asked for stays when
+    ///   `keep_carried_state` is true (a level change in the frame of the request), otherwise
+    ///   (and when nothing asked) the score's `initial_state` becomes the base state.
+    ///
+    /// Zone / proximity bindings start over, and quantized stingers of the old level that have
+    /// not started are dropped (stingers the carried work fires are kept).
+    pub fn on_level_loaded_with(
+        &mut self,
+        level_id: &str,
+        keep_carried_state: bool,
+        carried: impl FnOnce(&mut AudioCenter),
+    ) {
+        self.director.stingers_due = [None; MAX_PENDING_STINGERS];
+        let configured = self.director.score.levels.get(level_id).copied();
+        let requests_before = self.director.state_requests;
+        self.director.hold_retarget = configured.is_some() || !keep_carried_state;
+        carried(self);
+        self.director.hold_retarget = false;
         let d = &mut self.director;
-        let s = d.score.levels.get(level_id).copied().or(d.score.initial);
-        d.base = s;
+        let requested = d.state_requests != requests_before;
+        d.base = match configured {
+            Some(s) => Some(s),
+            None if keep_carried_state && requested => d.base,
+            None => d.score.initial,
+        };
         for a in &mut d.binding_active {
             *a = false;
         }
@@ -1361,6 +1482,7 @@ impl AudioCenter {
             }
             if let Some(s) = state {
                 self.director.base = Some(s);
+                self.director.state_requests += 1;
                 self.release_auto_if_not_applicable();
                 self.retarget(None, false);
             }
@@ -1464,6 +1586,7 @@ impl AudioCenter {
                 param: l.param,
                 curve: l.curve,
                 gain: 0.0,
+                rate: 0.0,
             };
             s.gain = s.target_gain(&self.director.params);
             stems[n] = s;
@@ -1487,6 +1610,8 @@ impl AudioCenter {
             n: n as u8,
             cursor_secs: cursor,
             base_gain: st.gain,
+            base_target: st.gain,
+            base_rate: 0.0,
             fade: 0.0,
             fade_rate: 0.0,
         })
@@ -1553,6 +1678,9 @@ impl AudioCenter {
     /// Move the music toward the desired state. `fade_override` and `immediate` come from
     /// `set_music_state_now`; otherwise the transition rule decides.
     fn retarget(&mut self, fade_override: Option<f32>, immediate: bool) {
+        if self.director.hold_retarget {
+            return;
+        }
         self.reserve_realtime_capacity();
         let Some(desired) = self.director.desired() else { return };
         let d = &self.director;
@@ -1573,6 +1701,10 @@ impl AudioCenter {
         let fade = fade_override.unwrap_or(rule.fade);
         let sync = if immediate { SyncPoint::Immediate } else { rule.sync };
         let track = self.state_track(desired, rule.entry);
+        let lead_secs = track
+            .and_then(|t| self.clips.get(&t.lead_clip()))
+            .map(|c| c.duration_secs_f64())
+            .unwrap_or(0.0);
         let at = self.next_sync_frame(sync).unwrap_or(self.clock);
         let stinger = rule.stinger.and_then(|i| {
             let s = &self.director.score.stingers[i as usize];
@@ -1592,6 +1724,9 @@ impl AudioCenter {
             stinger,
             bridge: if immediate { None } else { bridge },
             bridged: false,
+            entry: rule.entry,
+            lead_secs,
+            bridge_end_pos: None,
         };
         if let Some(old) = self.director.pending
             && old.bridged
@@ -1601,6 +1736,7 @@ impl AudioCenter {
             p.bridged = true;
             p.bridge = None;
             p.stinger = None;
+            p.bridge_end_pos = old.bridge_end_pos;
         }
         self.director.pending = Some(p);
         if p.at <= self.clock && !p.bridged {
@@ -1613,6 +1749,11 @@ impl AudioCenter {
     pub(crate) fn run_pending_transition(&mut self) {
         let Some(mut p) = self.director.pending.take() else { return };
         if let Some((bridge, frames)) = p.bridge.take() {
+            // Music time keeps running through the bridge (for `entry = "same_position"`).
+            p.bridge_end_pos = self
+                .music_deck
+                .current_track()
+                .map(|t| t.cursor_secs + frames as f64 / self.sample_rate as f64);
             self.music_deck.stop(p.fade);
             self.start_due_voice(bridge);
             if let Some(s) = p.stinger.take() {
@@ -1625,7 +1766,21 @@ impl AudioCenter {
         }
         let fade = if p.bridged { 0.02 } else { p.fade };
         match p.track {
-            Some(t) => self.music_deck.play(t, fade),
+            Some(mut t) => {
+                if p.entry == EntryPoint::SamePosition && p.lead_secs > 0.0 {
+                    // The play position of this frame (or, after a bridge, where the music
+                    // would be had it kept playing), so the new state stays on the grid.
+                    let pos = if p.bridged {
+                        p.bridge_end_pos
+                    } else {
+                        self.music_deck.current_track().map(|c| c.cursor_secs)
+                    };
+                    if let Some(pos) = pos {
+                        t.cursor_secs = pos.rem_euclid(p.lead_secs);
+                    }
+                }
+                self.music_deck.play(t, fade)
+            }
             None => self.music_deck.stop(fade),
         }
         if let Some(s) = p.stinger {
@@ -1717,8 +1872,13 @@ impl AudioCenter {
                 // Rebuild the waiting switch with the new level track.
                 let entry = self.rule_for(d.current, desired).entry;
                 let track = self.state_track(desired, entry);
+                let lead_secs = track
+                    .and_then(|t| self.clips.get(&t.lead_clip()))
+                    .map(|c| c.duration_secs_f64())
+                    .unwrap_or(0.0);
                 if let Some(pp) = self.director.pending.as_mut() {
                     pp.track = track;
+                    pp.lead_secs = lead_secs;
                 }
             }
             return;
@@ -1737,10 +1897,12 @@ impl AudioCenter {
         }
     }
 
-    /// `stop_music`: silence, forget auto rules and pending switches.
+    /// `stop_music`: silence, forget auto rules, pending switches and quantized stingers that
+    /// have not started.
     pub(crate) fn director_stop(&mut self, fade_out_secs: f32) {
         self.director.auto_active = None;
         self.director.pending = None;
+        self.director.stingers_due = [None; MAX_PENDING_STINGERS];
         self.director.current = None;
         self.music_deck.stop(fade_out_secs);
     }
@@ -1812,9 +1974,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn stock_score_matches_the_old_music_logic_sample_for_sample() {
-        let sr = 8_000u32;
+    const SR: u32 = 8_000;
+    /// A game frame in output frames, deliberately not a divisor of anything.
+    const BLOCK: usize = 133;
+
+    /// A center at 8 kHz with four music clips and the legacy model in its starting state.
+    fn reference_setup() -> (AudioCenter, Legacy) {
+        let sr = SR;
         let mut ac = AudioCenter::new(sr);
         // Clips of different lengths and sample rates, with content that is not periodic in
         // the deck's step, so any cursor or gain difference shows.
@@ -1830,31 +1996,33 @@ mod tests {
         ac.register_entry(entry(902, "chaser", 0.9));
         ac.register_entry(entry(903, "chaser_2", 0.8));
         ac.set_adaptive_chase_track(Some("chaser"));
-        let mut old = Legacy {
+        let old = Legacy {
             deck: CrossfadeDeck::default(),
             exploration: None,
             chase: Some("chaser".into()),
             in_chase: false,
         };
+        (ac, old)
+    }
 
-        let threat = |f: usize| -> f32 {
-            let t = f as f32 / sr as f32;
-            ((t * 1.3).sin() * 0.55 + (t * 0.37).cos() * 0.4 + 0.3).clamp(0.0, 1.0)
-        };
-        let block = 133usize; // a game frame, deliberately not a divisor of anything
-        let mut max_diff = 0.0f32;
-        let mut compared = 0usize;
-        for frame_i in 0..(40 * sr as usize / block) {
-            let f = frame_i * block;
-            // Scripted calls, applied to both.
+    /// A threat curve crossing both chase thresholds many times.
+    fn threat(f: usize) -> f32 {
+        let t = f as f32 / SR as f32;
+        ((t * 1.3).sin() * 0.55 + (t * 0.37).cos() * 0.4 + 0.3).clamp(0.0, 1.0)
+    }
+
+    /// The scripted game-thread calls of game frame `frame_i`, applied to both.
+    fn script(frame_i: usize, ac: &mut AudioCenter, old: &mut Legacy) {
+        let f = frame_i * BLOCK;
+        {
             match frame_i {
                 3 => {
                     ac.play_music("level_a", 0.8);
-                    old.play_music(&ac, "level_a", 0.8);
+                    old.play_music(ac, "level_a", 0.8);
                 }
                 400 => {
                     ac.play_music("level_b", 1.25);
-                    old.play_music(&ac, "level_b", 1.25);
+                    old.play_music(ac, "level_b", 1.25);
                 }
                 900 => {
                     ac.stop_music(1.0);
@@ -1862,7 +2030,7 @@ mod tests {
                 }
                 1100 => {
                     ac.play_music("level_a", 0.0);
-                    old.play_music(&ac, "level_a", 0.0);
+                    old.play_music(ac, "level_a", 0.0);
                 }
                 1500 => {
                     ac.set_adaptive_chase_track(Some("chaser_2"));
@@ -1876,13 +2044,24 @@ mod tests {
                     ac.set_adaptive_chase_track(Some("chaser"));
                     old.chase = Some("chaser".into());
                     ac.play_music("chaser", 1.0);
-                    old.play_music(&ac, "chaser", 1.0);
+                    old.play_music(ac, "chaser", 1.0);
                 }
                 _ => {}
             }
             ac.update_threat_mix(threat(f));
-            old.threat(&ac, threat(f));
-            for _ in 0..block {
+            old.threat(ac, threat(f));
+        }
+    }
+
+    #[test]
+    fn stock_score_matches_the_old_music_logic_sample_for_sample() {
+        let (mut ac, mut old) = reference_setup();
+        let sr = SR;
+        let mut max_diff = 0.0f32;
+        let mut compared = 0usize;
+        for frame_i in 0..(40 * sr as usize / BLOCK) {
+            script(frame_i, &mut ac, &mut old);
+            for _ in 0..BLOCK {
                 let a = ac.music_deck.sample(1.0 / sr as f64, &ac.clips, &ac.director.params, 1.0);
                 let b = old.deck.sample(1.0 / sr as f64, &ac.clips);
                 assert_eq!(
@@ -1902,6 +2081,50 @@ mod tests {
         }
         assert_eq!(max_diff, 0.0);
         assert!(ac.music_transition_log().iter().any(|(_, s)| s == "chase"), "the chase music was entered");
+    }
+
+    /// The same proof one level up: the full `render_stereo` callback (director tick, parameter
+    /// smoothing, the skipped mix-route and low-pass paths, the stem deck, bus gains with mute
+    /// and volume changes, the emitter path skipped, the soft limiter) against the old deck
+    /// through the old music-bus gain and limiter, frame by frame. Ambience, hum and one-shot
+    /// voices are silent here: their code is unchanged and not modelled.
+    #[test]
+    fn stock_score_matches_the_old_music_logic_through_render_stereo() {
+        let (mut ac, mut old) = reference_setup();
+        ac.ambient_hum_gain = 0.0;
+        let dt = 1.0 / SR as f64;
+        let mut frame = [0.0f32; 2];
+        let mut compared = 0usize;
+        for frame_i in 0..(40 * SR as usize / BLOCK) {
+            script(frame_i, &mut ac, &mut old);
+            match frame_i {
+                600 => ac.set_bus_volume(AudioBus::Music, 0.37),
+                1300 => ac.set_bus_muted(AudioBus::Music, true),
+                1400 => ac.set_bus_muted(AudioBus::Music, false),
+                1700 => ac.set_bus_volume(AudioBus::Master, 0.8),
+                _ => {}
+            }
+            for _ in 0..BLOCK {
+                ac.render_stereo(&mut frame);
+                // The old callback: deck * music bus (master * music * (1 - duck), 0 when
+                // muted), plus the silent ambience and hum (+0.0), through tanh.
+                let b = old.deck.sample(dt, &ac.clips);
+                let bus = if ac.is_bus_muted(AudioBus::Master) || ac.is_bus_muted(AudioBus::Music) {
+                    0.0
+                } else {
+                    ac.bus_volume(AudioBus::Master) * ac.bus_volume(AudioBus::Music) * (1.0 - 0.0f32)
+                };
+                let want = [(b[0] * bus + 0.0).tanh(), (b[1] * bus + 0.0).tanh()];
+                assert_eq!(
+                    (frame[0].to_bits(), frame[1].to_bits()),
+                    (want[0].to_bits(), want[1].to_bits()),
+                    "render_stereo differs at frame {compared} (new {frame:?}, old {want:?})"
+                );
+                compared += 1;
+            }
+        }
+        assert!(ac.music_transition_log().iter().any(|(_, s)| s == "chase"), "the chase music was entered");
+        assert_eq!(ac.inspect().active_voices, 0, "nothing but the music deck played");
     }
 
     #[test]

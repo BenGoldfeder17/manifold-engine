@@ -690,6 +690,8 @@ pub struct SessionState {
     placed_decal_meta: Vec<PlacedDecalMeta>,
     next_decal_id: u64,
     guests: Vec<CharacterController>,
+    /// Runtime audio emitters and the combat timer (see `SessionAudio::checkpoint`).
+    audio: SessionAudio,
 }
 
 impl SessionState {
@@ -1312,6 +1314,8 @@ impl GameSession {
             self.evaluate_rules(&snap, &mut events, &mut dirty);
         }
         self.pending_dirty_cells.extend(dirty);
+        // Outside `step`: record the events for score bindings and palette sounds here.
+        self.note_audio_events(&events);
         events
     }
 
@@ -2284,6 +2288,7 @@ impl GameSession {
             placed_decal_meta: self.placed_decal_meta.clone(),
             next_decal_id: self.next_decal_id,
             guests: self.guests.clone(),
+            audio: self.audio.checkpoint(),
         }
     }
 
@@ -2317,6 +2322,7 @@ impl GameSession {
         self.next_decal_id = s.next_decal_id;
         self.decals_revision += 1;
         self.restore_guests(s.guests);
+        self.restore_audio(&s.audio);
         self.particles.clear();
         self.transient_lights.clear();
         self.active_dialogue = None;

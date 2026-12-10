@@ -11,9 +11,11 @@
 //!   `GameSession::play_sound_event`, the `PlaySfx` rule action or `AudioCenter::play_event`.
 //!
 //! Each entry picks one of `clips` (`random`, `round_robin`, or `shuffle` = random without an
-//! immediate repeat) and varies gain and pitch; `min_gap` drops retriggers closer than that,
-//! `max_voices` steals the oldest voice of the same entry. Random choices use the palette's own
-//! generator seeded by `seed`, so a run is reproducible and nothing reaches the simulation.
+//! immediate repeat) and varies gain and pitch; `min_gap` drops retriggers closer than that in
+//! game time (the session reports it every frame through [`AudioCenter::set_game_time`];
+//! without it, rendered audio time), `max_voices` steals the oldest voice of the same entry.
+//! Random choices use the palette's own generator seeded by `seed`, drawn the same way whether
+//! a trigger plays or is dropped, so a run is reproducible and nothing reaches the simulation.
 
 use crate::score::{did_you_mean, name_list};
 use crate::{ActiveVoice, AudioBus, AudioCenter};
@@ -122,7 +124,8 @@ pub struct SoundDef {
     /// Random pitch change, a fraction (`0.05` = +-5 %).
     #[serde(default)]
     pub pitch_variance: f32,
-    /// Seconds of rendered audio during which a retrigger is dropped.
+    /// Seconds of game time (rendered audio time if the game reports none) during which a
+    /// retrigger is dropped.
     #[serde(default)]
     pub min_gap: f32,
     /// Most voices of this entry at once (`0` = no limit); the oldest is stolen.
@@ -190,7 +193,8 @@ struct PEntry {
     def: SoundDef,
     rr: usize,
     last_pick: Option<usize>,
-    last_frame: Option<u64>,
+    /// Game time (seconds) the entry last played.
+    last_time: Option<f64>,
 }
 
 /// An installed palette.
@@ -288,7 +292,7 @@ fn resolve_palette(file: &PaletteFile, ac: &AudioCenter) -> Result<Palette, Vec<
                 def: def.clone(),
                 rr: 0,
                 last_pick: None,
-                last_frame: None,
+                last_time: None,
             });
         }
     }
@@ -320,6 +324,14 @@ impl AudioCenter {
         self.install_palette(&file, source)
     }
 
+    /// Report the game's clock in seconds (the session's elapsed time; gameplay's audio sync
+    /// calls this every frame). Palette `min_gap` is measured on it, so retrigger gaps and the
+    /// random choices after them are the same however much audio the device rendered, also
+    /// with a silent engine. A clock that goes back (new level, restored checkpoint) is fine.
+    pub fn set_game_time(&mut self, secs: f64) {
+        self.game_time = secs.is_finite().then_some(secs);
+    }
+
     /// Remove the palette: every sound plays as the engine's default again.
     pub fn clear_palette(&mut self) {
         self.palette = None;
@@ -347,8 +359,9 @@ impl AudioCenter {
         gain: f32,
         spatial: bool,
     ) -> Option<bool> {
-        let clock = self.clock;
-        let sr = self.sample_rate as f64;
+        // `min_gap` is measured in game time when the game reports it (`set_game_time`, fed
+        // by the session every frame), else in rendered audio time.
+        let now = self.game_time.unwrap_or(self.clock as f64 / self.sample_rate as f64);
         let pal = self.palette.as_mut()?;
         let idx = *pal.index.get(name)?;
         let n = pal.entries[idx as usize].clips.len();
@@ -356,9 +369,21 @@ impl AudioCenter {
             return Some(false);
         }
         let def = pal.entries[idx as usize].def.clone();
-        if let Some(last) = pal.entries[idx as usize].last_frame
+        // Random numbers first, as many per trigger as the entry always draws, whether or not
+        // the trigger is dropped below: later choices never depend on drop decisions.
+        let draw = match def.choose {
+            ChooseMode::Random => pal.next_u64(),
+            ChooseMode::Shuffle if n > 1 => pal.next_u64(),
+            _ => 0,
+        };
+        let gain_mul = if def.gain_variance > 0.0 { 1.0 + pal.next_signed() * def.gain_variance } else { 1.0 };
+        let pitch = (def.pitch * if def.pitch_variance > 0.0 { 1.0 + pal.next_signed() * def.pitch_variance } else { 1.0 })
+            .clamp(0.25, 4.0);
+        // A clock that went back (a new level, a restored checkpoint) does not drop anything.
+        if let Some(last) = pal.entries[idx as usize].last_time
             && def.min_gap > 0.0
-            && ((clock - last) as f64) < def.min_gap as f64 * sr
+            && now >= last
+            && now - last < def.min_gap as f64
         {
             return Some(false);
         }
@@ -372,12 +397,12 @@ impl AudioCenter {
                 e.rr = e.rr.wrapping_add(1);
                 i
             }
-            ChooseMode::Random => (pal.next_u64() % n as u64) as usize,
+            ChooseMode::Random => (draw % n as u64) as usize,
             ChooseMode::Shuffle => {
                 if n == 1 {
                     0
                 } else {
-                    let mut i = (pal.next_u64() % (n as u64 - 1)) as usize;
+                    let mut i = (draw % (n as u64 - 1)) as usize;
                     if let Some(last) = pal.entries[idx as usize].last_pick
                         && i >= last
                     {
@@ -387,12 +412,9 @@ impl AudioCenter {
                 }
             }
         };
-        let gain_mul = if def.gain_variance > 0.0 { 1.0 + pal.next_signed() * def.gain_variance } else { 1.0 };
-        let pitch = (def.pitch * if def.pitch_variance > 0.0 { 1.0 + pal.next_signed() * def.pitch_variance } else { 1.0 })
-            .clamp(0.25, 4.0);
         let e = &mut pal.entries[idx as usize];
         e.last_pick = Some(pick);
-        e.last_frame = Some(clock);
+        e.last_time = Some(now);
         let clip_id = e.clips[pick];
         let bus = def.bus.unwrap_or(default_bus);
         let atten = if spatial {

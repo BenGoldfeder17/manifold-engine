@@ -38,7 +38,8 @@ pub enum AudioCommand {
 /// A looping sound placed in the world (a radio, a machine), heard through portals.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AudioEmitterDef {
-    /// Stable id (re-adding the same id replaces the emitter and keeps its loop position).
+    /// Stable id. Re-adding the same id replaces the emitter: with the same sound it keeps its
+    /// loop position; with another sound the old one fades out and the new one starts.
     pub id: String,
     pub cell: CellId,
     /// Position in the cell's chart (`z` is unused for now: hearing is planar, as for sounds).
@@ -72,6 +73,18 @@ pub struct SessionAudio {
     combat_secs: f32,
     last_health: Option<f32>,
     emitters: Vec<AudioEmitterDef>,
+}
+
+impl SessionAudio {
+    /// The part of the session's audio a checkpoint keeps: runtime emitters and the combat
+    /// timer (no queued work, events or parameter mirror).
+    pub(crate) fn checkpoint(&self) -> SessionAudio {
+        SessionAudio {
+            emitters: self.emitters.clone(),
+            combat_secs: self.combat_secs,
+            ..SessionAudio::default()
+        }
+    }
 }
 
 /// Name (from `manifold_audio::GAME_EVENT_SOUND_NAMES`) and subject id of a game event.
@@ -210,10 +223,42 @@ impl GameSession {
         let hp = self.player.health;
         let a = &mut self.audio;
         a.combat_secs = (a.combat_secs - dt).max(0.0);
-        if a.last_health.is_some_and(|h| hp < h) || events.iter().any(is_combat_event) {
+        if a.last_health.is_some_and(|h| hp < h) {
             a.combat_secs = COMBAT_DECAY_SECS;
         }
         a.last_health = Some(hp);
+        self.note_audio_events(events);
+        self.mirror_builtin_audio_params();
+    }
+
+    fn mirror_builtin_audio_params(&mut self) {
+        let [health, speed, in_water, combat, level_time] = self.builtin_audio_params();
+        for (k, v) in [("health", health), ("speed", speed), ("in_water", in_water), ("combat", combat), ("level_time", level_time)] {
+            self.audio.params.insert(k.to_string(), v);
+        }
+    }
+
+    /// Put back the audio part of a checkpoint (see [`SessionAudio::checkpoint`]) after the
+    /// player was restored: emitters and the combat timer as they were, the restored health as
+    /// the reference for "lost health" (so a restore to lower health is not combat), and no
+    /// game events of the abandoned timeline. Queued requests and the parameter values the
+    /// game set stay (the Audio Center keeps them too).
+    pub(crate) fn restore_audio(&mut self, saved: &SessionAudio) {
+        self.audio.emitters = saved.emitters.clone();
+        self.audio.combat_secs = saved.combat_secs;
+        self.audio.last_health = Some(self.player.health);
+        self.audio.events.clear();
+        self.mirror_builtin_audio_params();
+    }
+
+    /// Record game events for the audio (palette sounds, score event bindings, the `combat`
+    /// parameter). Called by [`GameSession::step`] and for events raised outside it, such as a
+    /// dialogue choice picked in the UI ([`GameSession::select_dialogue_choice`]). Changes
+    /// nothing the simulation uses.
+    pub(crate) fn note_audio_events(&mut self, events: &[GameEvent]) {
+        if events.iter().any(is_combat_event) {
+            self.audio.combat_secs = COMBAT_DECAY_SECS;
+        }
         for ev in events {
             if let Some((name, id)) = game_event_sound_name(ev) {
                 let (cue, positional) = match ev {
@@ -239,10 +284,6 @@ impl GameSession {
         if a.commands.len() > 1024 {
             let drop = a.commands.len() - 1024;
             a.commands.drain(..drop);
-        }
-        let [health, speed, in_water, combat, level_time] = self.builtin_audio_params();
-        for (k, v) in [("health", health), ("speed", speed), ("in_water", in_water), ("combat", combat), ("level_time", level_time)] {
-            self.audio.params.insert(k.to_string(), v);
         }
     }
 
@@ -464,6 +505,7 @@ pub(crate) fn apply_audio_queue(ac: &mut AudioCenter, commands: &[AudioCommand],
 pub(crate) fn apply_audio_live(sess: &GameSession, ac: &mut AudioCenter, inputs: &AudioFrameInputs) {
     let [health, speed, in_water, combat, level_time] = sess.builtin_audio_params();
     ac.set_builtin_parameters(health, speed, in_water, combat, level_time);
+    ac.set_game_time(sess.elapsed_secs as f64);
     if !inputs.signals.is_empty() {
         ac.update_bindings(&inputs.signals);
     }
