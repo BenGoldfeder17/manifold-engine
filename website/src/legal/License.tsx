@@ -17,7 +17,7 @@ export function License() {
       />
 
       <Section title="What the license covers">
-        <p>All the code in the <A href={GITHUB_URL}>manifold-engine repository</A>, and the starter content pack (3D models, materials, textures, sounds, music and levels) that <code className="font-mono text-[13px] text-slate-200">manifold bake-assets</code> generates. The engine makes those assets from its own code, so the same license applies to them.</p>
+        <p>All the code in the <A href={GITHUB_URL}>manifold-engine repository</A>, and the starter content pack (3D models, materials, textures, sounds, music and levels) that <code className="font-mono text-[13px] text-fg">manifold bake-assets</code> generates. The engine makes those assets from its own code, so the same license applies to them.</p>
       </Section>
 
       <Section title="Your choice of license">
@@ -33,10 +33,10 @@ export function License() {
       </Section>
 
       <Section title="What the license does not cover">
-        <ul className="space-y-2 list-disc pl-5 marker:text-sky-400">
-          <li><span className="text-slate-300">The Manifold Engine name and logo.</span> Apache-2.0 (section 6) and MIT grant no trademark rights. You may say truthfully that your game is built with Manifold Engine.</li>
-          <li><span className="text-slate-300">NVIDIA DLSS.</span> The optional DLSS support needs NVIDIA's DLSS SDK, which is proprietary and not included. If you build with it, get it from NVIDIA and follow NVIDIA's license.</li>
-          <li><span className="text-slate-300">Dependencies.</span> The Rust crates the engine depends on keep their own licenses.</li>
+        <ul className="space-y-2 list-disc pl-5 marker:text-muted">
+          <li><span className="text-fg">The Manifold Engine name and logo.</span> Apache-2.0 (section 6) and MIT grant no trademark rights. You may say truthfully that your game is built with Manifold Engine.</li>
+          <li><span className="text-fg">NVIDIA DLSS.</span> The optional DLSS support needs NVIDIA's DLSS SDK, which is proprietary and not included. If you build with it, get it from NVIDIA and follow NVIDIA's license.</li>
+          <li><span className="text-fg">Dependencies.</span> The Rust crates the engine depends on keep their own licenses.</li>
         </ul>
       </Section>
 

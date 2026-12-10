@@ -40,11 +40,11 @@ export function Terms() {
       </Section>
 
       <Section title="No warranty">
-        <p className="text-slate-300 font-medium">This website and the Manifold Engine are provided "as is" and "as available". To the fullest extent the law allows, we disclaim every warranty, express or implied, including merchantability, fitness for a particular purpose and non-infringement.</p>
+        <p className="text-fg font-medium">This website and the Manifold Engine are provided "as is" and "as available". To the fullest extent the law allows, we disclaim every warranty, express or implied, including merchantability, fitness for a particular purpose and non-infringement.</p>
       </Section>
 
       <Section title="Limits on our liability">
-        <p><span className="text-slate-300 font-medium">To the fullest extent the law allows, we are not liable for indirect, incidental, special, consequential or punitive damages, or for lost data, profits or revenue, arising from this website or the engine. Our total liability for any claim is limited to US$50.</span> Some places don't allow these limits, so they may not apply to you.</p>
+        <p><span className="text-fg font-medium">To the fullest extent the law allows, we are not liable for indirect, incidental, special, consequential or punitive damages, or for lost data, profits or revenue, arising from this website or the engine. Our total liability for any claim is limited to US$50.</span> Some places don't allow these limits, so they may not apply to you.</p>
       </Section>
 
       <Section title="Changes">

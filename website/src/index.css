@@ -1,138 +1,82 @@
 @import "tailwindcss";
 
-@layer base {
-  :root {
-    color-scheme: dark;
-  }
+/* The site's whole visual system. Every colour, the radius and the type families come from here. */
+@theme {
+  --color-bg: #0c0d0f;
+  --color-surface: #15171a;
+  --color-line: #2a2d33;
+  --color-fg: #ececee;
+  --color-muted: #a1a5ad;
+  --color-accent: #6cc6e8;
 
+  --radius-ui: 8px;
+
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, "Cascadia Mono", Menlo, monospace;
+
+  /* Type scale (px): 13 caption, 15 small, 17 body, 20 lead/h3, 28-36 h2, 36-48 h1. */
+  --text-caption: 0.8125rem;
+  --text-caption--line-height: 1.5;
+  --text-small: 0.9375rem;
+  --text-small--line-height: 1.55;
+  --text-body: 1.0625rem;
+  --text-body--line-height: 1.6;
+  --text-lead: 1.25rem;
+  --text-lead--line-height: 1.5;
+  --text-h2: 1.75rem;
+  --text-h2--line-height: 1.2;
+  --text-h2-lg: 2.25rem;
+  --text-h2-lg--line-height: 1.15;
+  --text-h1: 2.25rem;
+  --text-h1--line-height: 1.12;
+  --text-h1-lg: 3rem;
+  --text-h1-lg--line-height: 1.1;
+}
+
+@layer base {
   html {
-    scroll-behavior: smooth;
-    background-color: #030509;
+    background-color: var(--color-bg);
+    color-scheme: dark;
+    -webkit-text-size-adjust: 100%;
   }
 
   body {
-    font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
-    background-color: #030509;
-    color: #eef2f7;
-    overflow-x: hidden;
+    background-color: var(--color-bg);
+    color: var(--color-fg);
+    font-family: var(--font-sans);
+    font-size: var(--text-body);
+    line-height: 1.6;
     -webkit-font-smoothing: antialiased;
   }
 
-  h1, h2, h3, h4, .font-display {
-    font-family: 'Space Grotesk', 'Inter', sans-serif;
-    letter-spacing: -0.035em;
+  h1, h2 {
+    letter-spacing: -0.02em;
   }
 
-  code, pre, .font-mono {
-    font-family: 'JetBrains Mono', ui-monospace, monospace;
+  ::selection {
+    background: color-mix(in srgb, var(--color-accent) 35%, transparent);
+    color: var(--color-fg);
   }
-}
 
-/* Smooth GPU-composited reveal transitions */
-.reveal-base {
-  opacity: 0;
-  transform: translate3d(0, 36px, 0) scale(0.985);
-  transition:
-    opacity 0.85s cubic-bezier(0.16, 1, 0.3, 1),
-    transform 0.95s cubic-bezier(0.16, 1, 0.3, 1);
-  will-change: opacity, transform;
-}
-
-.reveal-base.is-visible {
-  opacity: 1;
-  transform: translate3d(0, 0, 0) scale(1);
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .reveal-base {
-    opacity: 1;
-    transform: none;
-    transition: none;
+  /* One visible focus style for every control. */
+  :focus-visible {
+    outline: 2px solid var(--color-accent);
+    outline-offset: 2px;
+    border-radius: 4px;
   }
-  .animate-marquee-left,
-  .animate-marquee-right {
-    animation: none !important;
+
+  [id] {
+    scroll-margin-top: 72px;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    html {
+      scroll-behavior: smooth;
+    }
   }
 }
 
-/* Infinite smooth PBR texture marquee */
-@keyframes marquee-left {
-  0% {
-    transform: translate3d(0, 0, 0);
-  }
-  100% {
-    transform: translate3d(-50%, 0, 0);
-  }
-}
-
-@keyframes marquee-right {
-  0% {
-    transform: translate3d(-50%, 0, 0);
-  }
-  100% {
-    transform: translate3d(0, 0, 0);
-  }
-}
-
-.animate-marquee-left {
-  animation: marquee-left 96s linear infinite;
-}
-
-.animate-marquee-right {
-  animation: marquee-right 108s linear infinite;
-}
-
-.marquee-wrap:hover .animate-marquee-left,
-.marquee-wrap:hover .animate-marquee-right {
-  animation-play-state: paused;
-}
-
-/* Subtle surface tokens */
-.surface-card {
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.035) 0%, rgba(255, 255, 255, 0.012) 100%);
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  box-shadow: 0 30px 90px -30px rgba(0, 0, 0, 0.85);
-}
-
-.surface-elevated {
-  background: rgba(8, 12, 20, 0.78);
-  backdrop-filter: blur(20px);
-  -webkit-backdrop-filter: blur(20px);
-  border: 1px solid rgba(255, 255, 255, 0.09);
-}
-
-/* Clean minimal range slider */
-input[type='range'].minimal-slider {
-  -webkit-appearance: none;
-  appearance: none;
-  background: rgba(255, 255, 255, 0.12);
-  height: 3px;
-  border-radius: 999px;
-}
-
-input[type='range'].minimal-slider::-webkit-slider-thumb {
-  -webkit-appearance: none;
-  appearance: none;
-  width: 12px;
-  height: 12px;
-  border-radius: 999px;
-  background: #f8fafc;
-  box-shadow: 0 0 12px rgba(56, 189, 248, 0.6);
-  cursor: pointer;
-}
-
-/* Hairline custom scrollbar */
-::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
-}
-::-webkit-scrollbar-track {
-  background: #030509;
-}
-::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.14);
-  border-radius: 9999px;
-}
-::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.28);
+/* Range inputs in the system's colours. */
+input[type="range"] {
+  accent-color: var(--color-accent);
 }

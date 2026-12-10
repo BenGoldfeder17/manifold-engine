@@ -1,34 +1,36 @@
 <!doctype html>
-<html lang="en" class="dark scroll-smooth">
+<html lang="en">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Manifold Engine — LLM-First Ray-Traced Rust 3D Game Engine</title>
+    <meta name="color-scheme" content="dark" />
+    <meta name="theme-color" content="#0c0d0f" />
+    <title>Manifold Engine: a ray-traced Rust 3D engine for Euclidean and non-Euclidean worlds</title>
     <meta
       name="description"
-      content="Clone-and-build Unreal-inspired ray-traced Rust 3D game engine for LLMs and developers. Unified Euclidean & Non-Euclidean geometry, advanced portal-aware 3D physics (force fields, buoyancy, joints & stacking), NPCs & quests, glassmorphic GUI, NVIDIA DLSS / AMD FSR+RCAS / Apple Metal, and 836 Starter Assets."
+      content="Manifold Engine is an open-source, GPU ray-traced 3D game engine in Rust for Euclidean and non-Euclidean (portal) worlds. Games are built from Rust code and TOML files instead of an editor, by LLM agents and people, and checked headlessly from the command line."
     />
     <link rel="canonical" href="https://manifoldengine.dev/" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
 
     <meta property="og:type" content="website" />
     <meta property="og:url" content="https://manifoldengine.dev/" />
-    <meta property="og:title" content="Manifold Engine — Ray-Traced Euclidean & Non-Euclidean Rust Engine" />
+    <meta property="og:title" content="Manifold Engine" />
     <meta
       property="og:description"
-      content="Unreal-inspired Rust ray-traced 3D engine designed for LLMs: advanced portal-aware 3D physics (force fields, buoyancy, joints, 3D stacking), NPCs & branching quests, glassmorphic GUI, DLSS/FSR/Metal, Audio Center, and 836 starter assets (200 .glb, 128 PBR, 64 .wav)."
+      content="A ray-traced Rust 3D engine for Euclidean and non-Euclidean worlds, built to be driven from code and TOML and verified headlessly."
     />
-    <meta property="og:image" content="https://manifoldengine.dev/renders/scifi_reactor_station.png" />
+    <meta property="og:image" content="https://manifoldengine.dev/renders/release/zen_garden_sanctuary.jpg" />
     <meta name="twitter:card" content="summary_large_image" />
 
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
-      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap"
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400&display=swap"
       rel="stylesheet"
     />
   </head>
-  <body class="bg-[#05080f] text-slate-100 antialiased selection:bg-cyan-400/30 selection:text-cyan-100">
+  <body>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
