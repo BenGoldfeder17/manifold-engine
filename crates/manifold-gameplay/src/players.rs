@@ -68,6 +68,21 @@ pub(crate) fn knock_down(
     }
 }
 
+/// The player who caused each of the first `len` events of a step (`spans` from
+/// [`GameSession::step_all_player_controls`]; `None` for events the world caused).
+pub(crate) fn event_players(
+    spans: &[(usize, std::ops::Range<usize>)],
+    len: usize,
+) -> Vec<Option<usize>> {
+    let mut out = vec![None; len];
+    for (player, range) in spans {
+        for slot in out.get_mut(range.clone()).into_iter().flatten() {
+            *slot = Some(*player);
+        }
+    }
+    out
+}
+
 /// The built-in HUD status line for one player.
 pub(crate) fn status_line(p: &CharacterController) -> String {
     format!(

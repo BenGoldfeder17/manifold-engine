@@ -1306,12 +1306,21 @@ impl GameSession {
     }
 
     /// Select choice index `choice_idx` in the active branching NPC dialogue, executing its actions & rules.
+    /// The choice is made by the player who owns the conversation
+    /// ([`GameSession::dialogue_player`]): its actions and the rules it triggers heal, hurt and
+    /// show text to that player.
     pub fn select_dialogue_choice(&mut self, choice_idx: usize) -> Vec<GameEvent> {
         let mut events = Vec::new();
         let mut dirty = Vec::new();
-        if self.select_dialogue_choice_inner(choice_idx, &mut events, &mut dirty) {
+        let chooser = if self.dialogue_player < self.player_count() {
+            self.dialogue_player
+        } else {
+            0
+        };
+        if self.select_dialogue_choice_inner(chooser, choice_idx, &mut events, &mut dirty) {
             let snap = events.clone();
-            self.evaluate_rules(&snap, &mut events, &mut dirty);
+            let by = vec![Some(chooser); snap.len()];
+            self.evaluate_rules_for(&snap, &by, &mut events, &mut dirty);
         }
         self.pending_dirty_cells.extend(dirty);
         // Outside `step`: record the events for score bindings and palette sounds here.
@@ -1337,10 +1346,11 @@ impl GameSession {
     }
 
     /// Apply a dialogue choice: its actions run and its events are appended to `events`, but rules
-    /// are not evaluated (the caller evaluates each event exactly once). Returns `false` when
-    /// nothing was chosen.
+    /// are not evaluated (the caller evaluates each event exactly once). `player` makes the
+    /// choice (the actions act on it). Returns `false` when nothing was chosen.
     fn select_dialogue_choice_inner(
         &mut self,
+        player: usize,
         choice_idx: usize,
         events: &mut Vec<GameEvent>,
         dirty: &mut Vec<CellId>,
@@ -1381,7 +1391,7 @@ impl GameSession {
             choice_label: choice.label.clone(),
         });
 
-        self.execute_rule_actions(choice.actions, events, dirty);
+        self.execute_rule_actions_for(player, choice.actions, events, dirty);
 
         match (choice.next_node, next_exists) {
             (Some(next_id), Some(true)) => {
@@ -1965,27 +1975,49 @@ impl GameSession {
     /// then evaluate again against the events those actions produced (up to 4 rounds). Each event
     /// is seen by the rules exactly once; state conditions (`OnItemCollected`, `OnQuestCompleted`)
     /// fire when the state becomes true, not on every frame while it holds.
-    fn evaluate_rules(
+    ///
+    /// `players[k]` is the player who caused `new_events[k]` (missing or `None`: player 0). A
+    /// rule's actions act on the player of the first event that matched it (player 0 for
+    /// `OnLevelStart` and state conditions), and the events those actions produce count as that
+    /// player's in the next round.
+    fn evaluate_rules_for(
         &mut self,
         new_events: &[GameEvent],
+        players: &[Option<usize>],
         events_out: &mut Vec<GameEvent>,
         dirty_cells: &mut Vec<CellId>,
     ) {
         let mut batch: Vec<GameEvent> = new_events.to_vec();
+        let mut batch_players: Vec<Option<usize>> = players.to_vec();
         for _round in 0..4 {
-            let actions = self.match_rules(&batch);
+            let matched = self.match_rules(&batch, &batch_players);
             self.rules_started = true;
-            if actions.is_empty() {
+            if matched.iter().all(|(_, actions)| actions.is_empty()) {
                 break;
             }
             let before = events_out.len();
-            self.execute_rule_actions(actions, events_out, dirty_cells);
+            batch_players.clear();
+            for (player, actions) in matched {
+                self.execute_rule_actions_for(player, actions, events_out, dirty_cells);
+                batch_players.resize(events_out.len() - before, Some(player));
+            }
             batch = events_out[before..].to_vec();
         }
     }
 
-    fn match_rules(&mut self, new_events: &[GameEvent]) -> Vec<RuleAction> {
+    /// The rules that match `new_events` (marked fired), in rule order, each with its actions and
+    /// the player they act on (see [`GameSession::evaluate_rules_for`]).
+    fn match_rules(
+        &mut self,
+        new_events: &[GameEvent],
+        players: &[Option<usize>],
+    ) -> Vec<(usize, Vec<RuleAction>)> {
         let mut actions_to_run = Vec::new();
+        // Whether an event matched, and the player of the first event that did.
+        let by_event = |k: Option<usize>| match k {
+            Some(k) => (true, players.get(k).copied().flatten().unwrap_or(0)),
+            None => (false, 0),
+        };
         for r in &mut self.rules {
             if r.def.once && r.fired {
                 continue;
@@ -2006,60 +2038,77 @@ impl GameSession {
                 ),
                 _ => None,
             };
-            let matched = if let Some(s) = state {
+            let (matched, player) = if let Some(s) = state {
                 let now = s && req_ok;
                 let rising = now && !r.last_state;
                 r.last_state = now;
-                rising
+                (rising, 0)
+            } else if !req_ok {
+                (false, 0)
             } else {
-                req_ok
-                    && match &r.def.when {
-                        RuleCondition::OnLevelStart => !self.rules_started,
-                        RuleCondition::OnActorInteracted { actor_id } => new_events.iter().any(|ev| {
-                            matches!(ev, GameEvent::ActorInteracted { actor_id: a, .. } if a == actor_id)
-                        }),
-                        RuleCondition::OnActorDestroyed { actor_id } => new_events.iter().any(|ev| {
-                            matches!(ev, GameEvent::ActorDestroyed { actor_id: a } if a == actor_id)
-                        }),
-                        RuleCondition::OnTriggerEntered { trigger_id } => {
-                            new_events.iter().any(|ev| {
-                                matches!(ev, GameEvent::TriggerEntered { trigger_id: t, .. } if t == trigger_id)
-                            })
-                        }
-                        RuleCondition::OnNpcTalked { npc_id } => new_events.iter().any(|ev| {
-                            matches!(ev, GameEvent::NpcTalked { npc_id: n } if n == npc_id)
-                        }),
-                        RuleCondition::OnDialogueChoice {
-                            npc_id,
-                            choice_label,
-                        } => new_events.iter().any(|ev| {
-                            matches!(
-                                ev,
-                                GameEvent::NpcDialogueChoice { npc_id: n, choice_label: l }
-                                if n == npc_id && l == choice_label
-                            )
-                        }),
-                        RuleCondition::OnNpcDefeated { npc_id } => new_events.iter().any(|ev| {
-                            matches!(ev, GameEvent::NpcDefeated { npc_id: n } if n == npc_id)
-                        }),
-                        RuleCondition::OnItemCollected { .. }
-                        | RuleCondition::OnQuestCompleted { .. } => false,
+                match &r.def.when {
+                    RuleCondition::OnLevelStart => (!self.rules_started, 0),
+                    RuleCondition::OnActorInteracted { actor_id } => by_event(new_events.iter().position(|ev| {
+                        matches!(ev, GameEvent::ActorInteracted { actor_id: a, .. } if a == actor_id)
+                    })),
+                    RuleCondition::OnActorDestroyed { actor_id } => by_event(new_events.iter().position(|ev| {
+                        matches!(ev, GameEvent::ActorDestroyed { actor_id: a } if a == actor_id)
+                    })),
+                    RuleCondition::OnTriggerEntered { trigger_id } => {
+                        by_event(new_events.iter().position(|ev| {
+                            matches!(ev, GameEvent::TriggerEntered { trigger_id: t, .. } if t == trigger_id)
+                        }))
                     }
+                    RuleCondition::OnNpcTalked { npc_id } => by_event(new_events.iter().position(|ev| {
+                        matches!(ev, GameEvent::NpcTalked { npc_id: n } if n == npc_id)
+                    })),
+                    RuleCondition::OnDialogueChoice {
+                        npc_id,
+                        choice_label,
+                    } => by_event(new_events.iter().position(|ev| {
+                        matches!(
+                            ev,
+                            GameEvent::NpcDialogueChoice { npc_id: n, choice_label: l }
+                            if n == npc_id && l == choice_label
+                        )
+                    })),
+                    RuleCondition::OnNpcDefeated { npc_id } => by_event(new_events.iter().position(|ev| {
+                        matches!(ev, GameEvent::NpcDefeated { npc_id: n } if n == npc_id)
+                    })),
+                    RuleCondition::OnItemCollected { .. }
+                    | RuleCondition::OnQuestCompleted { .. } => (false, 0),
+                }
             };
             if matched {
                 r.fired = true;
-                actions_to_run.extend(r.def.actions.clone());
+                actions_to_run.push((player, r.def.actions.clone()));
             }
         }
         actions_to_run
     }
 
-    fn execute_rule_actions(
+    /// The player a rule or dialogue action for player `player` acts on: the one in the
+    /// `player` field while its controls run (a guest is swapped in there), otherwise
+    /// `player`'s own slot (player 0 for a player that does not exist).
+    fn rule_target_mut(&mut self, player: usize) -> &mut CharacterController {
+        if player == self.acting_player || player >= self.player_count() {
+            &mut self.player
+        } else {
+            self.player_mut(player)
+        }
+    }
+
+    /// Run rule or dialogue `actions` on behalf of player `player`: `HealPlayer` and
+    /// `DamagePlayer` change that player's health, `ShowDialogue` and `OpenNpcDialogue` open
+    /// the conversation for that player. Everything else is shared.
+    fn execute_rule_actions_for(
         &mut self,
+        player: usize,
         actions: Vec<RuleAction>,
         events_out: &mut Vec<GameEvent>,
         dirty_cells: &mut Vec<CellId>,
     ) {
+        let player = if player < self.player_count() { player } else { 0 };
         for act in actions {
             match act {
                 RuleAction::ShowMessage { text, duration } => self.show_message(text, duration),
@@ -2067,19 +2116,21 @@ impl GameSession {
                 RuleAction::ShowDialogue { speaker, text } => {
                     self.active_npc_dialogue = None;
                     self.active_dialogue = Some((speaker, text));
-                    self.dialogue_player = self.acting_player;
+                    self.dialogue_player = player;
                 }
                 RuleAction::GiveItem { item } => {
                     self.collected_items.insert(item);
                 }
                 RuleAction::HealPlayer { amount } => {
-                    self.player.health = (self.player.health + amount).min(self.player.max_health);
+                    let p = self.rule_target_mut(player);
+                    p.health = (p.health + amount).min(p.max_health);
+                    let (pose, z) = (p.pose, p.phys.z);
                     self.spawn_particle_burst(
-                        self.player.pose.cell,
+                        pose.cell,
                         [
-                            self.player.pose.x,
-                            self.player.pose.y,
-                            self.player.phys.z + 0.45,
+                            pose.x,
+                            pose.y,
+                            z + 0.45,
                         ],
                         sprite_kind::VFX_HEAL_RING,
                         4,
@@ -2092,7 +2143,8 @@ impl GameSession {
                 }
                 RuleAction::DamagePlayer { amount } => {
                     // Death (GameOver + PlayerCaught) is handled once, at the end of `step`.
-                    self.player.health = (self.player.health - amount).max(0.0);
+                    let p = self.rule_target_mut(player);
+                    p.health = (p.health - amount).max(0.0);
                 }
                 RuleAction::UnlockDoor { door_id } => {
                     if let Some(d) = self.doors.iter_mut().find(|d| d.def.id == door_id) {
@@ -2174,6 +2226,7 @@ impl GameSession {
                 }
                 RuleAction::OpenNpcDialogue { npc_id, node_id } => {
                     if self.open_npc_dialogue(&npc_id, node_id.as_deref()) {
+                        self.dialogue_player = player;
                         events_out.push(GameEvent::NpcTalked { npc_id });
                     }
                 }
@@ -2956,7 +3009,7 @@ impl GameSession {
                 match self.interact_choice(&active) {
                     // Events from the choice join this frame's events and are evaluated once below.
                     Some(idx) if has_choices => {
-                        self.select_dialogue_choice_inner(idx, events, dirty_cells);
+                        self.select_dialogue_choice_inner(self.acting_player, idx, events, dirty_cells);
                     }
                     // No choices, or every choice is locked: E closes the conversation.
                     _ => self.active_npc_dialogue = None,
@@ -3659,8 +3712,10 @@ impl GameSession {
         self.apply_void(&mut events);
 
         // 9. Evaluate Declarative Blueprint Event Rules (Unlock Doors, Triggers, Dialogues, Items!)
+        // A rule acts on the player whose controls produced the event it reacts to.
         let event_snapshot = events.clone();
-        self.evaluate_rules(&event_snapshot, &mut events, &mut dirty_cells);
+        let by = players::event_players(spans, event_snapshot.len());
+        self.evaluate_rules_for(&event_snapshot, &by, &mut events, &mut dirty_cells);
 
         // 9b. Whatever took the last hit point (explosion, fall, rule damage) ends the game here.
         for i in 0..self.player_count() {
@@ -3748,12 +3803,7 @@ impl GameSession {
         // Audio only (reads the frame, changes nothing the simulation uses).
         self.note_audio_frame(&events, dt);
 
-        let mut event_players = vec![None; events.len()];
-        for (player, range) in spans {
-            for slot in event_players.get_mut(range.clone()).into_iter().flatten() {
-                *slot = Some(*player);
-            }
-        }
+        let event_players = players::event_players(spans, events.len());
         SessionStepOut {
             events,
             sound_cues,

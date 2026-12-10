@@ -10,9 +10,11 @@ use manifold_core::consts::mat;
 use manifold_core::blueprint::LevelBlueprint;
 use manifold_core::view::{GameStatus, PostProfile};
 use manifold_core::world::{
-    ActorPhysicsDef, ActorSpawnDef, DialogueNodeDef, LevelMeta, NpcBehavior, NpcDisposition,
-    NpcRole, NpcSpawnDef, NpcTuning, Pose, World,
+    ActorPhysicsDef, ActorSpawnDef, DialogueChoiceDef, DialogueNodeDef, EventRuleDef, LevelMeta,
+    NpcBehavior, NpcDisposition, NpcRole, NpcSpawnDef, NpcTuning, Pose, RuleAction,
+    RuleCondition, World,
 };
+use manifold_ui::UiSettingsSnapshot;
 use manifold_gameplay::{
     GameEvent, GameSession, LevelDescriptor, LevelManager, LevelSource, PlayerInput,
 };
@@ -279,4 +281,99 @@ fn a_single_player_snapshot_taken_at_0_hp_restores_at_full_health() {
     let out = s.step(&idle(), DT);
     assert!(out.events.is_empty(), "{:?}", out.events);
     assert_eq!(s.status, GameStatus::Playing);
+}
+
+// ---- Finding 3: rule actions act on the player who triggered them --------------------------------
+
+fn rule(id: &str, when: RuleCondition, actions: Vec<RuleAction>) -> EventRuleDef {
+    EventRuleDef {
+        id: id.into(),
+        once: false,
+        when,
+        require_item: None,
+        actions,
+    }
+}
+
+#[test]
+fn a_shrine_used_by_a_guest_heals_the_guest_and_shows_the_guest_the_text() {
+    let (world, r) = open_room(4, 3, LevelMeta {
+        actors: vec![actor_def("shrine", Pose::new(0, 0.6, 0.5, 0.0), None)],
+        rules: vec![rule(
+            "bless",
+            RuleCondition::OnActorInteracted { actor_id: "shrine".into() },
+            vec![
+                RuleAction::HealPlayer { amount: 40.0 },
+                RuleAction::ShowDialogue { speaker: "Shrine".into(), text: "Rest.".into() },
+            ],
+        )],
+        ..LevelMeta::default()
+    });
+    let mut s = session(world);
+    place(&mut s, 0, Pose::new(r.at(3, 2), 0.5, 0.5, 0.0));
+    s.add_guest(Pose::new(r.at(0, 0), 0.2, 0.5, 0.0)).unwrap();
+    s.player_mut(0).health = 30.0;
+    s.player_mut(1).health = 30.0;
+    let out = s.step_players(&[idle(), talk()], DT);
+    assert!(out.events.iter().any(|e| matches!(e, GameEvent::ActorInteracted { .. })), "{:?}", out.events);
+    assert_eq!(s.player(1).health, 70.0, "the guest who used the shrine is healed");
+    assert_eq!(s.player(0).health, 30.0, "player 0 is not");
+    assert_eq!(s.dialogue_player, 1, "the text is shown to the guest");
+    assert!(s.active_dialogue.is_some());
+}
+
+/// A sage whose only choice heals (a choice action) and costs 5 HP (a rule on that choice).
+fn sage_session() -> GameSession {
+    let node = DialogueNodeDef {
+        id: "hello".into(),
+        text: "Seek a blessing?".into(),
+        choices: vec![DialogueChoiceDef {
+            label: "Bless me".into(),
+            next_node: None,
+            require_item: None,
+            actions: vec![
+                RuleAction::HealPlayer { amount: 25.0 },
+                RuleAction::ShowDialogue { speaker: "Sage".into(), text: "Go well.".into() },
+            ],
+        }],
+    };
+    let (world, r) = open_room(4, 3, LevelMeta {
+        npcs: vec![npc_def("sage", Pose::new(0, 0.5, 0.5, 0.0), vec![node])],
+        rules: vec![rule(
+            "toll",
+            RuleCondition::OnDialogueChoice { npc_id: "sage".into(), choice_label: "Bless me".into() },
+            vec![RuleAction::DamagePlayer { amount: 5.0 }],
+        )],
+        ..LevelMeta::default()
+    });
+    let mut s = session(world);
+    place(&mut s, 0, Pose::new(r.at(3, 2), 0.5, 0.5, 0.0));
+    s.add_guest(Pose::new(r.at(0, 0), 0.9, 0.5, 0.0)).unwrap();
+    s.player_mut(0).health = 30.0;
+    s.player_mut(1).health = 30.0;
+    s.step_players(&[idle(), talk()], DT);
+    assert_eq!(s.dialogue_player, 1);
+    assert!(s.active_npc_dialogue.is_some());
+    s
+}
+
+#[test]
+fn a_guest_choosing_with_its_interact_key_gets_the_choice_and_the_rule_it_triggers() {
+    let mut s = sage_session();
+    s.step_players(&[idle(), talk()], DT);
+    assert_eq!(s.player(1).health, 50.0, "30 + 25 from the choice - 5 from the rule");
+    assert_eq!(s.player(0).health, 30.0);
+    assert_eq!(s.dialogue_player, 1);
+}
+
+#[test]
+fn a_guests_choice_picked_through_the_ui_acts_on_the_guest() {
+    let mut s = sage_session();
+    let events = s.select_dialogue_choice(0);
+    assert!(events.iter().any(|e| matches!(e, GameEvent::NpcDialogueChoice { .. })), "{events:?}");
+    assert_eq!(s.player(1).health, 50.0, "30 + 25 from the choice - 5 from the rule");
+    assert_eq!(s.player(0).health, 30.0);
+    assert_eq!(s.dialogue_player, 1, "the follow-up text goes to the guest");
+    let ui1 = s.build_ui_context_for_player(1, Vec::new(), UiSettingsSnapshot::default(), None);
+    assert!(ui1.dialogue.is_some(), "and is in the guest's HUD");
 }
