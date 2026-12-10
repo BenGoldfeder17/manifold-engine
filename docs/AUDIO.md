@@ -53,13 +53,17 @@ assets/audio/ambience/hvac_loop.wav
   A one-layer state (`track = "clip"`) is an ordinary looping track. `track = "@level"` is the
   level's `music_track` from the playlist, `"@chase"` the chase track the engine sets. Two states
   with the same clips are the same music: switching between them only re-targets the layer
-  curves (vertical re-orchestration).
+  curves (vertical re-orchestration), ramping the state gain and every layer gain linearly over
+  the transition's fade (at least the 20 ms declick slew) instead of stepping.
 - **Tempo** (`bpm`, `beats_per_bar`) comes from `[tracks.<clip>]` or the state.
 - **Transitions** are looked up most specific first: `(from, to)`, `(from, *)`, `(*, to)`,
   `(*, *)`, then the score's defaults. Each gives `sync` (`immediate`, `beat`, `bar`, `loop_end`),
   `fade` (seconds), `entry` (`start` or `same_position`), an optional `stinger` played at the
   switch and an optional `bridge` clip played between the two states. Without tempo, beat and bar
-  sync switch immediately (validate warns).
+  sync switch immediately (validate warns). With `entry = "same_position"` the incoming state
+  takes the play position the music has at the switch frame (the beat, bar or loop end), wrapped
+  to the incoming loop's length, so it stays on the bar grid; after a bridge, the position the old
+  music would have reached had it kept playing through the bridge.
 - The **desired state** is: an active auto rule's state (parameter thresholds with hysteresis) >
   the highest-priority active binding's state (zone, proximity) > the base state the game
   requested. A request that arrives while a transition is pending replaces it (latest wins);
@@ -67,18 +71,33 @@ assets/audio/ambience/hvac_loop.wav
 - **Parameters** are named floats with `default`, `min`, `max` and `smoothing` (seconds). The
   engine feeds the built-ins every frame: `threat` (the engine's chase threat), `health` (0..1),
   `speed` (cells/s), `in_water` (0/1), `combat` (1 after firing, kills, explosions, being caught
-  or losing health, falling to 0 over 6 s) and `level_time` (seconds). Declare your own in
-  `[parameters.<name>]`.
+  or losing health, falling to 0 over 6 s) and `level_time` (seconds). With local guests,
+  `health`, `speed` and `in_water` are player 0's. Declare your own in `[parameters.<name>]`.
 - **Stingers** (`[stingers.<name>]`: `clip`, `sync`, `gain`, `duck`) play on the music bus over
   the music, at most 8 pending at a time.
 - **Bindings** (`[[bindings]]`) react to `zone`, `near_npc`, `near_npc_role`, `near_npc_faction`,
   `near_actor`, `near_actor_tag` (with `radius` in cells, measured as path distance through
   portals) or a game `event` (with an optional `id`), and set a `state` (with `priority`), fire a
   `stinger` / `exit_stinger`, set a parameter (`set_param`, `value`) or drive one by closeness
-  (`proximity_param`: 1 at the target, 0 at the radius).
+  (`proximity_param`: 1 at the target, 0 at the radius). Event names are the snake_case game
+  events (`manifold_audio::GAME_EVENT_SOUND_NAMES`, e.g. `player_caught`, `npc_defeated`, and
+  `player_down` with `id` = the local player's index). An empty target or `id` is an error, and
+  `near_npc_role` must be an NPC role name (`villager`, `quest_giver`, `merchant`, `guard`,
+  `companion`, `scholar`, `hostile`, `patrol`); `manifold audio validate` warns about a binding
+  whose NPC id, role, faction, actor id or tag no level contains (the game may spawn one at run
+  time). Event-binding ids are not checked against levels. Dialogue choices picked with the mouse
+  or the UI (`select_dialogue_choice`) reach event bindings like choices taken with the interact
+  key.
 - **Mix routes** (`[[mix]]`) map a parameter through a curve onto `music_lowpass` or
   `master_lowpass` (cut-off in Hz) or `<bus>_gain` multipliers.
-- `[levels.<id>]` gives a level its start state.
+- `[levels.<id>]` gives a level its start state. On a level change the score work queued in the
+  old level's last frame (requests, parameters, stingers, game events) is applied first, then the
+  new level starts: a `[levels.<id>]` state always wins; a level without one keeps a state
+  requested in the frame of the change, else enters `initial_state`. A checkpoint restore or
+  respawn, also in the same level, re-enters the level's state the same way, drops the runtime
+  emitters added after the checkpoint, restores the combat timer, and does not count the restore
+  to a lower health as combat. A level load, a restore and `stop_music` drop quantized stingers
+  that have not started yet.
 
 A score with errors is reported and not used (the stock score stays). A score without `[states]`
 keeps the stock exploration / chase music and adds its stingers, bindings, parameters and mix
@@ -174,10 +193,14 @@ transitions `* -> chase` (immediate, 0.75 s) and `chase -> *` (immediate, 1.40 s
 
 `[events.<engine sound>]` re-skins a sound the engine plays: a hard-coded engine slug, any catalog
 clip slug, a sound-cue name, `footstep` / `footstep.<material>`, or a game event by its snake_case
-name (`npc_defeated`, `weapon_fired`, `explosion`, ...; `manifold_audio::GAME_EVENT_SOUND_NAMES`
-lists them). `[sounds.<any name>]` defines sounds of your own. An entry has `clips` (one or more),
-`choose` (`random`, `round_robin`, `shuffle` = random without immediate repeats), gain and pitch
-with variance, `min_gap` (seconds between retriggers), `max_voices` (steals the entry's oldest
+name (`npc_defeated`, `weapon_fired`, `explosion`, `player_down`, ...;
+`manifold_audio::GAME_EVENT_SOUND_NAMES` lists them). `[sounds.<any name>]` defines sounds of your
+own. An entry has `clips` (one or more), `choose` (`random`, `round_robin`, `shuffle` = random
+without immediate repeats), gain and pitch with variance, `min_gap` (seconds between retriggers,
+in game time: the session's clock, reported every frame by the audio sync; without it, as in
+offline timelines, in rendered audio time; a clock that goes back after a level load or restore
+drops nothing, and a dropped trigger still draws its random numbers, so later choices do not
+shift), `max_voices` (steals the entry's oldest
 voice), `bus`, `rolloff`, `max_distance` and `duck`. Random choices come from the palette's own
 generator seeded by `seed`, never from the simulation, so playtests are unaffected. Game-event
 sounds play in addition to the engine's own sound for that moment (a door already plays
@@ -228,9 +251,15 @@ let health_param = s.audio_param("health");                 // read without the 
 ```
 
 `sync_audio` (called by default, by `ManagedGame` and by the templates) applies all of it every
-frame and feeds the built-in parameters. `set_music_state_now(state, fade)` switches at once;
+frame and feeds the built-in parameters. `set_music_state_now(state, fade)` switches at once
+(the fade is clamped to 0..60 s, `MAX_FADE_SECS`; a fade that is not a finite number is a cut);
 `remove_audio_emitter(id)` fades an emitter out. Emitters are heard through portals with the same
-attenuation as other positional sounds (at most 16; their height is ignored, hearing is planar).
+attenuation as other positional sounds (their height is ignored, hearing is planar). At most 16
+play at once: an emitter out of earshot gives up its slot once it has faded to silence and,
+heard again, continues where its loop would be; with all 16 slots taken, a newcomer louder than
+the quietest playing emitter makes that one fade out (30 ms) and takes its slot, a quieter one
+waits. Re-adding an id with the same sound keeps the loop position; with another sound the old
+one fades out and the new one starts from its beginning.
 
 Blueprint rules (TOML):
 
@@ -260,9 +289,12 @@ that never plays `@level` (warning), every level's `music_track` / `ambience_tra
 rule action in levels and NPC dialogue choices, and `[levels.<id>]` ids against the playlist.
 Unknown names are errors that list the valid ones ("did you mean").
 
+`manifold audio init-score` checks both files before writing either, so a refusal writes nothing.
+The score printout and validate give the metre as "N beats per bar" (the score has no beat unit).
+
 `out/hunt.toml`, a timeline (keys: `seconds`, `sample_rate`, `hum`, `ambience`, and `[[cue]]`
 entries with `at`, `state`, `state_now`, `fade`, `params`, `stinger`, `event`, `music`,
-`stop_music`, `level`):
+`stop_music`, `level`; a `fade` or `stop_music` fade outside 0..60 s is an error):
 
 ```toml
 seconds = 30.0
@@ -294,7 +326,7 @@ current and requested state, the pending transition, layer gains and parameter v
   the next beat, bar or loop end and stores a fully built deck track; the audio callback swaps it
   in on that exact frame. The callback never parses, reads files, formats strings or looks up
   names (states, clips and parameters are indices; stems live in fixed arrays).
-- Limits: 8 stems per state, 8 curve points, 8 pending stingers, 16 emitters.
+- Limits: 8 stems per state, 8 curve points, 8 pending stingers, 16 emitters playing at once.
 - Not available yet: an `[[emitters]]` blueprint section (use `add_audio_emitter`, or actor
   `audio_asset` with `actor_emitters = true`), emitter height, per-level overrides outside
   `[levels.<id>]`, and a partial `audio_center.toml` that only adds entries.
