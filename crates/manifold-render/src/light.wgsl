@@ -681,7 +681,8 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
   let pixel_seed = hash_u32(u32(ip.x) + u32(ip.y) * 4099u, u.mode_flags.z * 7919u + 17u);
 
   // If quality == 0 (Off), evaluate analytical unshadowed ceiling lights without secondary rays.
-  // View models always take this path (plus the flashlight and dynamic lights above).
+  // View models always take this path (plus the flashlight and dynamic lights above, and an
+  // unshadowed sun term under open sky).
   if (quality == 0u || hit_view_model) {
     for (var li: i32 = 0; li < LIGHTS_PER_CELL; li = li + 1) {
       let lsrc = c.light_src[li];
@@ -698,6 +699,17 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
       let rad = light_lin * (linfo.w * flick * 1.65 / (0.75 + 0.50 * ldist * ldist));
       diff_irrad = diff_irrad + rad * (ndl * diff_energy);
       spec_accum = spec_accum + rad * ggx_specular(shade_n, view_dir, ldir, f0, rough);
+    }
+    // A view model under open sky gets the sun, unshadowed (it casts no rays of its own), with
+    // the weight the sun shadow job gives an unoccluded hit.
+    if (hit_view_model && sky_on && cell_ceil_mat(c) == MAT_SKY) {
+      let sdir = normalize(u.sun_dir.xyz);
+      let ndl = max(dot(shade_n, sdir), 0.0);
+      if (ndl > 0.0 && sdir.z > 0.01) {
+        let sun_w = srgb_to_lin(u.sun_color.rgb) * (u.sky_zenith.w * 1.15);
+        diff_irrad = diff_irrad + sun_w * (ndl * diff_energy);
+        spec_accum = spec_accum + sun_w * ggx_specular(shade_n, view_dir, sdir, f0, rough);
+      }
     }
     out.diff_irrad = vec4<f32>(diff_irrad, hit_t);
     out.spec_emissive = vec4<f32>(spec_accum + emissive, 1.0);
