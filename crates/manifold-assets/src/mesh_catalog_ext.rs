@@ -10,15 +10,18 @@
 //! - 6 Nature, Foliage & Outdoor Props (`nature`)
 
 use crate::gltf_mesh::{
-    AnimChannel, AnimationClip, ChannelValues, CoordSpace, MeshAsset, MeshNode, PartBuilder,
+    AnimChannel, AnimationClip, ChannelValues, CoordSpace, Interpolation, MeshAsset, MeshNode,
+    PartBuilder,
 };
 use crate::math::{QUAT_IDENTITY, quat_from_axis_angle};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 fn spin_z_anim(node_idx: usize, duration: f32) -> AnimationClip {
     AnimationClip {
+        name: String::new(),
         duration,
         channels: vec![AnimChannel {
+        interpolation: Interpolation::Linear,
             node_idx,
             times: vec![
                 0.0,
@@ -40,8 +43,10 @@ fn spin_z_anim(node_idx: usize, duration: f32) -> AnimationClip {
 
 fn head_look_anim(node_idx: usize, duration: f32, angle: f32) -> AnimationClip {
     AnimationClip {
+        name: String::new(),
         duration,
         channels: vec![AnimChannel {
+        interpolation: Interpolation::Linear,
             node_idx,
             times: vec![0.0, duration * 0.3, duration * 0.65, duration],
             values: ChannelValues::Rotation(vec![
@@ -56,8 +61,10 @@ fn head_look_anim(node_idx: usize, duration: f32, angle: f32) -> AnimationClip {
 
 fn bob_z_anim(node_idx: usize, base_z: f32, amp: f32, duration: f32) -> AnimationClip {
     AnimationClip {
+        name: String::new(),
         duration,
         channels: vec![AnimChannel {
+        interpolation: Interpolation::Linear,
             node_idx,
             times: vec![0.0, duration * 0.5, duration],
             values: ChannelValues::Translation(vec![
@@ -396,6 +403,7 @@ pub fn builtin_npc_companion_drone() -> MeshAsset {
     halo.add_uv_sphere([0.22, 0.0, 0.0], 0.032, 6, 8, [1.0, 0.82, 0.26, 1.0], 0.10, 2.4);
 
     let anim = AnimationClip {
+        name: String::new(),
         duration: 2.6,
         channels: vec![
             bob_z_anim(0, 0.52, 0.10, 2.6).channels.remove(0),

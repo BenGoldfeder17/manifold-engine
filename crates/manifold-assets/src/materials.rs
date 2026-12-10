@@ -200,8 +200,8 @@ fn sample_pbr_point(def: &MaterialAssetDef, u: f32, v: f32) -> ([f32; 3], f32, f
             }
         }
         mat::BRICK | mat::SANDSTONE => {
-            let rows = if def.id == mat::BRICK { 8.0 } else { 5.0 };
-            let cols = if def.id == mat::BRICK { 4.0 } else { 2.5 };
+            let rows = if def.id == mat::BRICK { 8.0 } else { 6.0 };
+            let cols = if def.id == mat::BRICK { 4.0 } else { 3.0 };
             let row = (v * rows).floor();
             let bu = (u * cols + 0.5 * (row % 2.0)).fract();
             let bv = (v * rows).fract();
@@ -221,7 +221,7 @@ fn sample_pbr_point(def: &MaterialAssetDef, u: f32, v: f32) -> ([f32; 3], f32, f
             let dark = (cx + cy).rem_euclid(2) == 1;
             let fu = (u * 4.0).fract();
             let fv = (v * 4.0).fract();
-            let vein = ((u * 12.0 + n8 * 3.0).sin() * 0.5 + 0.5).powf(4.0) * 0.18;
+            let vein = ((u * 2.0 * std::f32::consts::TAU + n8 * 3.0).sin() * 0.5 + 0.5).powf(4.0) * 0.18;
             col = if dark {
                 mix3(def.secondary_color, def.base_color, vein)
             } else {
@@ -236,7 +236,7 @@ fn sample_pbr_point(def: &MaterialAssetDef, u: f32, v: f32) -> ([f32; 3], f32, f
         }
         mat::MARBLE_WHITE | mat::MARBLE_BLACK => {
             let turb = n8 * 2.2 + n24 * 0.7;
-            let vein = ((u * 6.0 + v * 4.0 + turb).sin().abs()).powf(0.35);
+            let vein = ((u * std::f32::consts::TAU + v * std::f32::consts::PI + turb).sin().abs()).powf(0.35);
             let vein_mask = (1.0 - vein).clamp(0.0, 1.0);
             col = mix3(def.base_color, def.secondary_color, vein_mask * 0.85);
             height = 0.82 - vein_mask * 0.08;
@@ -245,7 +245,7 @@ fn sample_pbr_point(def: &MaterialAssetDef, u: f32, v: f32) -> ([f32; 3], f32, f
         mat::PARQUET_WOOD | mat::WOOD_PLANKS | mat::DARK_WALNUT => {
             let planks = if def.id == mat::PARQUET_WOOD { 8.0 } else { 6.0 };
             let px = (u * planks).fract();
-            let grain = ((v * 28.0 + n8 * 4.0).sin() * 0.5 + 0.5) * 0.25;
+            let grain = ((v * 4.0 * std::f32::consts::TAU + n8 * 4.0).sin() * 0.5 + 0.5) * 0.25;
             col = mix3(def.base_color, def.secondary_color, grain);
             if px < 0.04 || px > 0.96 {
                 col = def.secondary_color;
@@ -388,7 +388,7 @@ fn sample_pbr_point(def: &MaterialAssetDef, u: f32, v: f32) -> ([f32; 3], f32, f
         }
         mat::MAHOGANY | mat::WEATHERED_TIMBER => {
             let px = (u * 5.0).fract();
-            let grain = ((v * 22.0 + n8 * 4.5).sin() * 0.5 + 0.5) * 0.32;
+            let grain = ((v * 3.0 * std::f32::consts::TAU + n8 * 4.5).sin() * 0.5 + 0.5) * 0.32;
             col = mix3(def.base_color, def.secondary_color, grain);
             if px < 0.04 || px > 0.96 {
                 col = def.secondary_color;
@@ -399,8 +399,9 @@ fn sample_pbr_point(def: &MaterialAssetDef, u: f32, v: f32) -> ([f32; 3], f32, f
             }
         }
         mat::TATAMI_MAT => {
+            let (u, v) = (u.rem_euclid(1.0), v.rem_euclid(1.0));
             let border = u < 0.07 || u > 0.93 || v < 0.05 || v > 0.95;
-            let weave = ((u * 48.0).sin() * 0.5 + 0.5) * 0.15;
+            let weave = ((u * 8.0 * std::f32::consts::TAU).sin() * 0.5 + 0.5) * 0.15;
             if border {
                 col = def.secondary_color;
                 height = 0.70;
@@ -411,7 +412,7 @@ fn sample_pbr_point(def: &MaterialAssetDef, u: f32, v: f32) -> ([f32; 3], f32, f
         }
         mat::LEATHER_TUFTED => {
             let du = ((u + v) * 6.0).fract() - 0.5;
-            let dv = ((u - v) * 6.0).fract() - 0.5;
+            let dv = ((u - v) * 6.0).rem_euclid(1.0) - 0.5;
             let seam = (du.abs().min(dv.abs()) < 0.06) as i32 as f32;
             let puff = (1.0 - (du * du + dv * dv).sqrt() * 1.4).clamp(0.0, 1.0);
             col = mix3(def.secondary_color, def.base_color, puff * (1.0 - seam * 0.8));
@@ -420,7 +421,7 @@ fn sample_pbr_point(def: &MaterialAssetDef, u: f32, v: f32) -> ([f32; 3], f32, f
         }
         mat::CHAINLINK_GRATE => {
             let gx = ((u + v) * 14.0).fract() - 0.5;
-            let gy = ((u - v) * 14.0).fract() - 0.5;
+            let gy = ((u - v) * 14.0).rem_euclid(1.0) - 0.5;
             let bar = gx.abs() < 0.14 || gy.abs() < 0.14;
             if bar {
                 col = def.base_color;
@@ -452,6 +453,7 @@ fn sample_pbr_point(def: &MaterialAssetDef, u: f32, v: f32) -> ([f32; 3], f32, f
         }
         mat::RUNE_STONE => {
             let block = (u * 3.0).fract() < 0.05 || (v * 4.0).fract() < 0.06;
+            let (u, v) = (u.rem_euclid(1.0), v.rem_euclid(1.0));
             let ring = (((u - 0.5).hypot(v - 0.5) - 0.28).abs() < 0.032)
                 || ((u - 0.5).abs() < 0.025 && (v - 0.5).abs() < 0.26);
             if ring {
@@ -468,7 +470,7 @@ fn sample_pbr_point(def: &MaterialAssetDef, u: f32, v: f32) -> ([f32; 3], f32, f
             }
         }
         mat::DESERT_SAND | mat::WATER_RIPPLE => {
-            let ripple = ((u * 8.0 + (v * 3.0 + n8 * 1.4).sin() * 0.6) * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+            let ripple = ((u * 8.0 + (v * std::f32::consts::TAU + n8 * 1.4).sin() * 0.6) * std::f32::consts::TAU).sin() * 0.5 + 0.5;
             col = mix3(def.secondary_color, def.base_color, 0.30 + 0.70 * ripple);
             height = 0.35 + ripple * 0.45;
         }
@@ -1205,4 +1207,36 @@ fn evaluate_material(m: MatIn) -> Surface {
   return s;
 }
 "#
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Seamless means sample(u, v) == sample(u + 1, v) == sample(u, v + 1) for every material.
+    #[test]
+    fn every_baked_material_map_is_periodic() {
+        let mut failures = Vec::new();
+        for def in builtin_material_defs() {
+            let mut bad = 0;
+            for i in 0..400u32 {
+                let u = ((i * 7919) % 997) as f32 / 997.0;
+                let v = ((i * 104_729) % 991) as f32 / 991.0;
+                let a = sample_pbr_point(&def, u, v);
+                for b in [sample_pbr_point(&def, u + 1.0, v), sample_pbr_point(&def, u, v + 1.0)] {
+                    let d = (0..3)
+                        .map(|k| (a.0[k] - b.0[k]).abs())
+                        .chain([(a.1 - b.1).abs(), (a.2 - b.2).abs(), (a.3 - b.3).abs(), (a.4 - b.4).abs()])
+                        .fold(0.0f32, f32::max);
+                    if d > 1e-2 {
+                        bad += 1;
+                    }
+                }
+            }
+            if bad > 4 {
+                failures.push(format!("{} ({bad}/800)", def.slug));
+            }
+        }
+        assert!(failures.is_empty(), "non-periodic baked maps: {}", failures.join(", "));
+    }
 }

@@ -9,7 +9,7 @@ license.workspace = true
 manifold-core = { workspace = true }
 manifold-audio = { workspace = true }
 bytemuck = { workspace = true }
-gltf = { workspace = true }
+gltf = { workspace = true, features = ["KHR_materials_emissive_strength"] }
 image = { workspace = true }
 png = { workspace = true }
 serde = { workspace = true }

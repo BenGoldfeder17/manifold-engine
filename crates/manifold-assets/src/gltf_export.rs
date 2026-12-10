@@ -1,0 +1,563 @@
+//! Binary glTF 2.0 (`.glb`) exporter for [`MeshAsset`].
+//!
+//! The file keeps everything the importer reads back:
+//! - the node hierarchy with each node's TRS (or matrix) under one root node whose matrix holds
+//!   the mesh's normalisation (scale + grounding offset) and the Manifold Z-up to glTF Y-up
+//!   rotation, so importing the file with the same `target_height` reproduces the same posed mesh;
+//! - every mesh part as its own node (child of the part's node, in part order), split into
+//!   primitives by material;
+//! - one material per distinct (roughness, metallic, emission, texture) with
+//!   `KHR_materials_emissive_strength` when the emission exceeds 1;
+//! - per-triangle colour (`COLOR_0`), the vertex normals and the triangle texture coordinates;
+//! - the mesh's texture layers as embedded PNG images;
+//! - every animation clip, by name, with its interpolation mode.
+
+use crate::bvh::NO_MESH_TEX;
+use crate::gltf_mesh::{ChannelValues, CoordSpace, Interpolation, MeshAsset, StaticTri};
+use crate::math::{MAT4_IDENTITY, Mat4, mat4_mul, normalize3, unpack_rgba8, unpack_rough_emit, unpack_uv_u16x2};
+use serde_json::{Value, json};
+
+#[derive(Default)]
+struct GlbBuilder {
+    bin: Vec<u8>,
+    views: Vec<Value>,
+    accessors: Vec<Value>,
+}
+
+impl GlbBuilder {
+    fn align(&mut self) {
+        while self.bin.len() % 4 != 0 {
+            self.bin.push(0);
+        }
+    }
+
+    fn view(&mut self, bytes: &[u8]) -> usize {
+        self.align();
+        let offset = self.bin.len();
+        self.bin.extend_from_slice(bytes);
+        self.views.push(json!({ "buffer": 0, "byteOffset": offset, "byteLength": bytes.len() }));
+        self.views.len() - 1
+    }
+
+    /// Float accessor of `n`-component elements (`ty` = SCALAR / VEC2 / VEC3 / VEC4).
+    fn float_accessor(&mut self, data: &[f32], n: usize, ty: &str, min_max: bool) -> usize {
+        let mut bytes = Vec::with_capacity(data.len() * 4);
+        for v in data {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let view = self.view(&bytes);
+        let count = data.len() / n;
+        let mut acc = json!({
+            "bufferView": view,
+            "componentType": 5126,
+            "count": count,
+            "type": ty,
+        });
+        if min_max && count > 0 {
+            let mut lo = vec![f32::INFINITY; n];
+            let mut hi = vec![f32::NEG_INFINITY; n];
+            for e in data.chunks_exact(n) {
+                for i in 0..n {
+                    lo[i] = lo[i].min(e[i]);
+                    hi[i] = hi[i].max(e[i]);
+                }
+            }
+            acc["min"] = json!(lo);
+            acc["max"] = json!(hi);
+        }
+        self.accessors.push(acc);
+        self.accessors.len() - 1
+    }
+}
+
+/// Z-up (Manifold) to Y-up (glTF): `(x, y, z) -> (y, z, x)`.
+const ZUP_TO_YUP: Mat4 = [
+    [0.0, 0.0, 1.0, 0.0],
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+];
+/// Y-up (glTF) to Z-up (Manifold): `(x, y, z) -> (z, x, y)`.
+const YUP_TO_ZUP: Mat4 = [
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+];
+
+fn flatten(m: &Mat4) -> Vec<f32> {
+    m.iter().flat_map(|c| c.iter().copied()).collect()
+}
+
+/// A UV that packs back to the same 16-bit value: the packer wraps 1.0 to 0, so the top code is
+/// written just below 1.
+fn uv_for_export(packed: u32) -> [f32; 2] {
+    let uv = unpack_uv_u16x2(packed);
+    let fix = |c: f32| if c >= 1.0 { 1.0 - 1.0e-6 } else { c };
+    [fix(uv[0]), fix(uv[1])]
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct MatKey {
+    rough_emit: u32,
+    metallic_bits: u32,
+    tex_layer: u32,
+}
+
+fn mat_key(st: &StaticTri) -> MatKey {
+    MatKey { rough_emit: st.rough_emit, metallic_bits: st.metallic.to_bits(), tex_layer: st.tex_layer }
+}
+
+fn encode_png_rgba(rgba: &[u8], w: u32, h: u32) -> Vec<u8> {
+    let mut buf = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut buf, w, h);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        if let Ok(mut writer) = enc.write_header() {
+            let _ = writer.write_image_data(rgba);
+        }
+    }
+    buf
+}
+
+/// Serialise `asset` as a binary glTF 2.0 file (see the module docs for what is kept).
+pub fn export_glb(asset: &MeshAsset) -> Vec<u8> {
+    let mut b = GlbBuilder::default();
+    let node_count = asset.nodes.len();
+
+    // --- Root node: glTF Y-up <- (scale * (P * p + offset)) ---
+    let s = asset.norm_scale;
+    let o = asset.norm_offset;
+    let norm: Mat4 = [
+        [s, 0.0, 0.0, 0.0],
+        [0.0, s, 0.0, 0.0],
+        [0.0, 0.0, s, 0.0],
+        [s * o[0], s * o[1], s * o[2], 1.0],
+    ];
+    let to_manifold = match asset.coord_space {
+        CoordSpace::ManifoldZUp => MAT4_IDENTITY,
+        CoordSpace::GltfYUp => YUP_TO_ZUP,
+    };
+    let root_matrix = mat4_mul(&ZUP_TO_YUP, &mat4_mul(&norm, &to_manifold));
+
+    let animated_nodes: Vec<bool> = {
+        let mut v = vec![false; node_count];
+        for clip in &asset.animations {
+            for ch in &clip.channels {
+                if ch.node_idx < node_count {
+                    v[ch.node_idx] = true;
+                }
+            }
+        }
+        v
+    };
+
+    let mut nodes: Vec<Value> = Vec::with_capacity(1 + node_count + asset.parts.len());
+    nodes.push(json!({
+        "name": "manifold_root",
+        "matrix": flatten(&root_matrix),
+        "children": asset.roots.iter().filter(|&&r| r < node_count).map(|r| r + 1).collect::<Vec<_>>(),
+    }));
+    let mut node_children: Vec<Vec<usize>> = asset
+        .nodes
+        .iter()
+        .map(|n| n.children.iter().filter(|&&c| c < node_count).map(|c| c + 1).collect())
+        .collect();
+    let first_part_node = 1 + node_count;
+    for (pi, part) in asset.parts.iter().enumerate() {
+        if part.node_idx < node_count {
+            node_children[part.node_idx].push(first_part_node + pi);
+        }
+    }
+    for (i, n) in asset.nodes.iter().enumerate() {
+        let mut v = json!({ "name": n.name });
+        match n.base_matrix {
+            Some(m) if !animated_nodes[i] => v["matrix"] = json!(flatten(&m)),
+            _ => {
+                v["translation"] = json!(n.translation);
+                v["rotation"] = json!(n.rotation);
+                v["scale"] = json!(n.scale);
+            }
+        }
+        if !node_children[i].is_empty() {
+            v["children"] = json!(node_children[i]);
+        }
+        nodes.push(v);
+    }
+
+    // --- Materials, textures & images ---
+    let mut mat_keys: Vec<MatKey> = Vec::new();
+    let mut materials: Vec<Value> = Vec::new();
+    let mut uses_emissive_strength = false;
+    let mut image_for_layer: Vec<Option<usize>> = vec![None; asset.textures.len()];
+    let mut images: Vec<Value> = Vec::new();
+    let mut textures: Vec<Value> = Vec::new();
+    for (layer, rgba) in asset.textures.iter().enumerate() {
+        if rgba.len() == crate::gltf_mesh::MESH_TEX_BYTES {
+            let png = encode_png_rgba(rgba, crate::bvh::MESH_TEX_SIZE, crate::bvh::MESH_TEX_SIZE);
+            let view = b.view(&png);
+            images.push(json!({ "bufferView": view, "mimeType": "image/png" }));
+            textures.push(json!({ "source": images.len() - 1, "sampler": 0 }));
+            image_for_layer[layer] = Some(textures.len() - 1);
+        }
+    }
+    let mut material_index = |key: MatKey, b_mats: &mut Vec<Value>, uses: &mut bool| -> usize {
+        if let Some(i) = mat_keys.iter().position(|k| *k == key) {
+            return i;
+        }
+        let (rough, emit) = unpack_rough_emit(key.rough_emit);
+        let mut m = json!({
+            "name": format!("{}_mat{}", asset.id, b_mats.len()),
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [1.0, 1.0, 1.0, 1.0],
+                "metallicFactor": f32::from_bits(key.metallic_bits),
+                "roughnessFactor": rough,
+            },
+        });
+        if emit > 0.0 {
+            if emit <= 1.0 {
+                m["emissiveFactor"] = json!([emit, emit, emit]);
+            } else {
+                m["emissiveFactor"] = json!([1.0, 1.0, 1.0]);
+                m["extensions"] = json!({ "KHR_materials_emissive_strength": { "emissiveStrength": emit } });
+                *uses = true;
+            }
+        }
+        if key.tex_layer != NO_MESH_TEX
+            && let Some(Some(tex)) = image_for_layer.get(key.tex_layer as usize)
+        {
+            m["pbrMetallicRoughness"]["baseColorTexture"] = json!({ "index": tex });
+        }
+        mat_keys.push(key);
+        b_mats.push(m);
+        b_mats.len() - 1
+    };
+
+    // --- One glTF mesh per part, one primitive per run of equal material ---
+    let mut meshes: Vec<Value> = Vec::new();
+    for (pi, part) in asset.parts.iter().enumerate() {
+        let mut primitives = Vec::new();
+        let mut start = 0usize;
+        while start < part.tris.len() {
+            let key = mat_key(&part.tris[start]);
+            let mut end = start + 1;
+            while end < part.tris.len() && mat_key(&part.tris[end]) == key {
+                end += 1;
+            }
+            let mut pos = Vec::new();
+            let mut nrm = Vec::new();
+            let mut uvs = Vec::new();
+            let mut col = Vec::new();
+            for st in &part.tris[start..end] {
+                let (Some(va), Some(vb), Some(vc)) = (
+                    part.vertices.get(st.indices[0] as usize),
+                    part.vertices.get(st.indices[1] as usize),
+                    part.vertices.get(st.indices[2] as usize),
+                ) else {
+                    continue;
+                };
+                let geo = {
+                    let e1 = crate::math::sub3(vb.pos, va.pos);
+                    let e2 = crate::math::sub3(vc.pos, va.pos);
+                    normalize3(crate::math::cross3(e1, e2))
+                };
+                let rgba = unpack_rgba8(st.rgba);
+                for (v, packed_uv) in [(va, st.uv0), (vb, st.uv1), (vc, st.uv2)] {
+                    pos.extend_from_slice(&v.pos);
+                    let n = v.normal;
+                    let n = if n[0] * n[0] + n[1] * n[1] + n[2] * n[2] > 1.0e-12 { normalize3(n) } else { geo };
+                    nrm.extend_from_slice(&n);
+                    uvs.extend_from_slice(&uv_for_export(packed_uv));
+                    col.extend_from_slice(&rgba);
+                }
+            }
+            if !pos.is_empty() {
+                let mat = material_index(key, &mut materials, &mut uses_emissive_strength);
+                let a_pos = b.float_accessor(&pos, 3, "VEC3", true);
+                let a_nrm = b.float_accessor(&nrm, 3, "VEC3", false);
+                let a_uv = b.float_accessor(&uvs, 2, "VEC2", false);
+                let a_col = b.float_accessor(&col, 4, "VEC4", false);
+                primitives.push(json!({
+                    "attributes": { "POSITION": a_pos, "NORMAL": a_nrm, "TEXCOORD_0": a_uv, "COLOR_0": a_col },
+                    "material": mat,
+                    "mode": 4,
+                }));
+            }
+            start = end;
+        }
+        let mut part_node = json!({ "name": format!("{}_part{pi}", asset.id) });
+        if !primitives.is_empty() {
+            meshes.push(json!({ "name": format!("{}_part{pi}", asset.id), "primitives": primitives }));
+            part_node["mesh"] = json!(meshes.len() - 1);
+        }
+        nodes.push(part_node);
+    }
+
+    // --- Animations ---
+    let mut animations: Vec<Value> = Vec::new();
+    for clip in &asset.animations {
+        let mut samplers = Vec::new();
+        let mut channels = Vec::new();
+        // glTF has no explicit clip length: keep a duration longer than the last key by holding
+        // the last value of the first linear/step channel until the end.
+        let last_key = clip
+            .channels
+            .iter()
+            .filter_map(|c| c.times.last().copied())
+            .fold(0.0f32, f32::max);
+        let mut pad_done = !(clip.duration > last_key + 1.0e-6);
+        for ch in &clip.channels {
+            if ch.node_idx >= node_count || !ch.is_well_formed() {
+                continue;
+            }
+            let mut times = ch.times.clone();
+            let (path, mut flat, n, ty): (&str, Vec<f32>, usize, &str) = match &ch.values {
+                ChannelValues::Translation(v) => ("translation", v.iter().flatten().copied().collect(), 3, "VEC3"),
+                ChannelValues::Rotation(v) => ("rotation", v.iter().flatten().copied().collect(), 4, "VEC4"),
+                ChannelValues::Scale(v) => ("scale", v.iter().flatten().copied().collect(), 3, "VEC3"),
+            };
+            if !pad_done && ch.interpolation != Interpolation::CubicSpline {
+                let last: Vec<f32> = flat[flat.len() - n..].to_vec();
+                times.push(clip.duration);
+                flat.extend_from_slice(&last);
+                pad_done = true;
+            }
+            let input = b.float_accessor(&times, 1, "SCALAR", true);
+            let output = b.float_accessor(&flat, n, ty, false);
+            samplers.push(json!({
+                "input": input,
+                "output": output,
+                "interpolation": ch.interpolation.as_gltf_str(),
+            }));
+            channels.push(json!({
+                "sampler": samplers.len() - 1,
+                "target": { "node": ch.node_idx + 1, "path": path },
+            }));
+        }
+        if !channels.is_empty() {
+            animations.push(json!({ "name": clip.name, "samplers": samplers, "channels": channels }));
+        }
+    }
+
+    b.align();
+    let mut gltf_json = json!({
+        "asset": { "version": "2.0", "generator": "Manifold Engine glTF exporter" },
+        "scene": 0,
+        "scenes": [{ "name": asset.id, "nodes": [0] }],
+        "nodes": nodes,
+    });
+    if !b.bin.is_empty() {
+        gltf_json["buffers"] = json!([{ "byteLength": b.bin.len() }]);
+    }
+    if !b.views.is_empty() {
+        gltf_json["bufferViews"] = json!(b.views);
+        gltf_json["accessors"] = json!(b.accessors);
+    }
+    if !meshes.is_empty() {
+        gltf_json["meshes"] = json!(meshes);
+    }
+    if !materials.is_empty() {
+        gltf_json["materials"] = json!(materials);
+    }
+    if !images.is_empty() {
+        gltf_json["images"] = json!(images);
+        gltf_json["textures"] = json!(textures);
+        // Nearest filtering, repeat wrap (matches the GPU's integer texel fetch).
+        gltf_json["samplers"] = json!([{ "magFilter": 9728, "minFilter": 9728, "wrapS": 10497, "wrapT": 10497 }]);
+    }
+    if !animations.is_empty() {
+        gltf_json["animations"] = json!(animations);
+    }
+    if uses_emissive_strength {
+        gltf_json["extensionsUsed"] = json!(["KHR_materials_emissive_strength"]);
+    }
+
+    let mut json_bytes = serde_json::to_vec(&gltf_json).unwrap_or_default();
+    while json_bytes.len() % 4 != 0 {
+        json_bytes.push(b' ');
+    }
+    let has_bin = !b.bin.is_empty();
+    let total_len = 12 + 8 + json_bytes.len() + if has_bin { 8 + b.bin.len() } else { 0 };
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(b"glTF");
+    out.extend_from_slice(&2u32.to_le_bytes());
+    out.extend_from_slice(&(total_len as u32).to_le_bytes());
+    out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+    out.extend_from_slice(&json_bytes);
+    if has_bin {
+        out.extend_from_slice(&(b.bin.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+        out.extend_from_slice(&b.bin);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::bvh::{GpuMeshTri, NO_MESH_TEX};
+    use crate::gltf_mesh::*;
+    use crate::math::{QUAT_IDENTITY, oct_decode_snorm16, quat_from_axis_angle};
+
+    fn assert_same_pose(a: &MeshAsset, b: &MeshAsset, clip: usize, t: f32) {
+        let ta: Vec<GpuMeshTri> = a.posed_triangles(clip, t);
+        let tb: Vec<GpuMeshTri> = b.posed_triangles(clip, t);
+        assert_eq!(ta.len(), tb.len(), "{}: triangle count", a.id);
+        let tol = 2.0e-4;
+        let close = |x: [f32; 3], y: [f32; 3]| (0..3).all(|i| (x[i] - y[i]).abs() <= tol);
+        for (i, (x, y)) in ta.iter().zip(&tb).enumerate() {
+            assert!(
+                close(x.v0, y.v0) && close(x.e1, y.e1) && close(x.e2, y.e2),
+                "{} clip {clip} t={t} tri {i}: {:?}/{:?}/{:?} vs {:?}/{:?}/{:?}",
+                a.id, x.v0, x.e1, x.e2, y.v0, y.e1, y.e2
+            );
+            assert_eq!(x.rgba, y.rgba, "{} tri {i} colour", a.id);
+            assert_eq!(x.rough_emit, y.rough_emit, "{} tri {i} roughness/emission", a.id);
+            assert_eq!(&x.uvs[..3], &y.uvs[..3], "{} tri {i} uv", a.id);
+            let (na, nb) = (oct_decode_snorm16(x.uvs[3]), oct_decode_snorm16(y.uvs[3]));
+            assert!((0..3).all(|k| (na[k] - nb[k]).abs() < 2.0e-3), "{} tri {i} normal {na:?} vs {nb:?}", a.id);
+            match (x.tex_layer, y.tex_layer) {
+                (NO_MESH_TEX, NO_MESH_TEX) => {}
+                (la, lb) => assert_eq!(
+                    a.textures[(la - a.tex_base) as usize],
+                    b.textures[(lb - b.tex_base) as usize],
+                    "{} tri {i} texture content",
+                    a.id
+                ),
+            }
+        }
+    }
+
+    fn assert_round_trip(a: &MeshAsset) -> MeshAsset {
+        let glb = a.export_glb_bytes();
+        let b = load_gltf_bytes(a.id.clone(), &glb, a.target_height)
+            .unwrap_or_else(|e| panic!("re-import of '{}' failed: {e}", a.id));
+        assert_eq!(a.rest_bvh.tris.len(), b.rest_bvh.tris.len(), "{}", a.id);
+        for k in 0..3 {
+            assert!((a.rest_bvh.aabb_min[k] - b.rest_bvh.aabb_min[k]).abs() < 1e-3, "{} bounds", a.id);
+            assert!((a.rest_bvh.aabb_max[k] - b.rest_bvh.aabb_max[k]).abs() < 1e-3, "{} bounds", a.id);
+        }
+        let ma: Vec<f32> = a.parts.iter().flat_map(|p| p.tris.iter().map(|t| t.metallic)).collect();
+        let mb: Vec<f32> = b.parts.iter().flat_map(|p| p.tris.iter().map(|t| t.metallic)).collect();
+        assert_eq!(ma, mb, "{} metallic", a.id);
+        assert_eq!(a.clip_count(), b.clip_count(), "{} clip count", a.id);
+        for c in 0..a.clip_count() {
+            assert_eq!(a.clip_name(c), b.clip_name(c), "{} clip name", a.id);
+            assert!((a.clip_duration(c) - b.clip_duration(c)).abs() < 1e-5, "{} clip duration", a.id);
+            let d = a.clip_duration(c);
+            for t in [0.0, d * 0.13, d * 0.5, d * 0.77, d * 1.4] {
+                assert_same_pose(a, &b, c, t);
+            }
+        }
+        assert_same_pose(a, &b, usize::MAX, 0.0);
+        b
+    }
+
+    #[test]
+    fn every_builtin_mesh_round_trips_through_glb_with_materials_and_animation() {
+        for m in builtin_mesh_catalog() {
+            assert_round_trip(&m);
+        }
+    }
+
+    fn layer(seed: u8) -> Vec<u8> {
+        (0..MESH_TEX_BYTES).map(|i| (i as u8).wrapping_mul(seed).wrapping_add(seed)).collect()
+    }
+
+    /// Textured, multi-clip mesh using all three interpolation modes, metallic and emission > 1.
+    fn showcase_mesh() -> MeshAsset {
+        let nodes = vec![
+            MeshNode::from_trs("root", None, [0.0; 3], QUAT_IDENTITY, [1.0; 3]),
+            MeshNode::from_trs("arm", Some(0), [0.0, 0.0, 0.5], QUAT_IDENTITY, [1.0; 3]),
+        ];
+        let mut body = PartBuilder::new(0);
+        body.set_texture(0);
+        body.set_metallic(0.7);
+        body.add_box([-0.3, -0.3, 0.0], [0.3, 0.3, 0.5], [0.9, 0.5, 0.2, 1.0], 0.33, 2.7);
+        body.set_texture(NO_MESH_TEX);
+        body.set_metallic(0.0);
+        body.add_uv_sphere([0.0, 0.0, 0.7], 0.15, 6, 8, [0.2, 0.8, 0.3, 1.0], 0.6, 0.0);
+        let mut arm = PartBuilder::new(1);
+        arm.set_texture(1);
+        arm.add_frustum_z([0.2, 0.0], 0.0, 0.4, 0.05, 0.03, 7, [1.0; 4], 0.2, 0.6);
+        let spin = AnimationClip::named(
+            "spin",
+            2.0,
+            vec![AnimChannel::linear(
+                1,
+                vec![0.0, 1.0, 2.0],
+                ChannelValues::Rotation(vec![
+                    quat_from_axis_angle([0.0, 0.0, 1.0], 0.0),
+                    quat_from_axis_angle([0.0, 0.0, 1.0], 3.0),
+                    quat_from_axis_angle([0.0, 0.0, 1.0], 6.0),
+                ]),
+            )],
+        );
+        let hop = AnimationClip::named(
+            "hop",
+            1.5,
+            vec![AnimChannel {
+                node_idx: 1,
+                times: vec![0.0, 0.5, 1.0],
+                values: ChannelValues::Translation(vec![[0.0, 0.0, 0.5], [0.0, 0.0, 0.8], [0.0, 0.0, 0.6]]),
+                interpolation: Interpolation::Step,
+            }],
+        );
+        let wobble = AnimationClip::named(
+            "wobble",
+            1.0,
+            vec![AnimChannel {
+                node_idx: 1,
+                times: vec![0.0, 1.0],
+                values: ChannelValues::Scale(vec![
+                    [0.0; 3], [1.0; 3], [2.0, 0.0, 0.0],
+                    [0.0, 3.0, 0.0], [1.5, 1.0, 1.0], [0.0; 3],
+                ]),
+                interpolation: Interpolation::CubicSpline,
+            }],
+        );
+        MeshAsset::finish_full(
+            "showcase",
+            "test",
+            "round-trip showcase",
+            CoordSpace::ManifoldZUp,
+            nodes,
+            vec![body.finish(), arm.finish()],
+            vec![spin, hop, wobble],
+            vec![layer(3), layer(7)],
+            0.9,
+        )
+    }
+
+    #[test]
+    fn textured_multi_clip_mesh_round_trips_and_keeps_clip_names() {
+        let a = showcase_mesh();
+        assert_eq!(a.clip_index("hop"), Some(1));
+        let b = assert_round_trip(&a);
+        assert_eq!(b.textures.len(), 2);
+        assert_eq!(b.clip_index("wobble"), Some(2));
+        // A second round trip stays identical too (exporting an imported Y-up mesh).
+        assert_round_trip(&b);
+        // Step really steps: between keys the pose equals the earlier key.
+        let p1 = a.posed_triangles(1, 0.6);
+        let p2 = a.posed_triangles(1, 0.9);
+        assert_eq!(p1[p1.len() - 1].v0, p2[p2.len() - 1].v0);
+    }
+
+    #[test]
+    fn exported_glb_chunks_are_aligned_and_sized() {
+        let glb = showcase_mesh().export_glb_bytes();
+        let total = u32::from_le_bytes(glb[8..12].try_into().unwrap()) as usize;
+        assert_eq!(total, glb.len());
+        let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        assert_eq!(json_len % 4, 0);
+        let bin_len = u32::from_le_bytes(glb[20 + json_len..24 + json_len].try_into().unwrap()) as usize;
+        assert_eq!(bin_len % 4, 0);
+        assert_eq!(20 + json_len + 8 + bin_len, glb.len());
+        let json: serde_json::Value = serde_json::from_slice(&glb[20..20 + json_len]).unwrap();
+        assert_eq!(json["extensionsUsed"][0], "KHR_materials_emissive_strength");
+        assert_eq!(json["images"].as_array().unwrap().len(), 2);
+        assert_eq!(json["animations"].as_array().unwrap().len(), 3);
+    }
+}

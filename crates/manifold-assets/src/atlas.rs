@@ -1,5 +1,5 @@
-//! Hi-Res Procedural RGBA8 Atlases: 16 Wall Decors (`512x512`), 12 Floor Decals (`512x384`),
-//! 6 Multi-Facing Animated Billboard Sprites, Bitmap Font, and HUD Drawer.
+//! Hi-Res Procedural RGBA8 Atlases: 32 Wall Decors (`512x1024`), 28 Floor Decals (`512x896`),
+//! 18 Multi-Facing Animated Billboard Sprite kinds, Bitmap Font, and HUD Drawer (tile counts include the empty `NONE` id 0).
 
 use manifold_core::consts::{decal, decor};
 use manifold_core::view::{GameStatus, HudState, PostProfile, sprite_kind};
