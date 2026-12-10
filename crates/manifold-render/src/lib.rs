@@ -15,6 +15,10 @@
 
 pub mod debug_cpu;
 pub mod device;
+mod readback;
+
+pub use debug_cpu::{CpuPrimaryHit, trace_primary_with_meshes};
+pub use readback::{GBufferReadback, GBufferSample};
 
 pub use debug_cpu::{render_cpu_preview_png, render_unfolded_map_png};
 pub use device::{
@@ -30,6 +34,7 @@ use manifold_assets::{
     AtlasRect, GpuBvhNode, GpuMeshInst, GpuMeshTri, MESH_TEX_SIZE, MeshGpuFrame, decal_atlas,
     decor_atlas, draw_hud_rgba, materials_wgsl, sprite_atlas,
 };
+use manifold_assets::INST_FLAG_VIEWMODEL;
 use manifold_core::gpu::GpuCell;
 use manifold_core::march::{Surf, march};
 use manifold_core::topo::find_relative_xf;
@@ -381,7 +386,7 @@ impl RenderTargets {
             rw,
             rh,
             wgpu::TextureFormat::Rgba16Float,
-            wgpu::TextureUsages::empty(),
+            wgpu::TextureUsages::COPY_SRC, // `Renderer::read_gbuffer`
         );
         let (_diff_tex, diff_irrad_view) = mk(
             "manifold-diff-irrad",
@@ -1158,6 +1163,7 @@ impl Renderer {
             queue.write_buffer(&self.sprites_buf, 0, bytemuck::cast_slice(&gpu_sp));
         }
 
+        let mut has_view_model = false;
         let mesh_inst_count = if let Some(mf) = scene.meshes
             && !mf.is_empty()
         {
@@ -1188,7 +1194,7 @@ impl Renderer {
             }
             // The shaders find a cell's instances with a binary search, so upload them sorted by cell.
             // Instance indices in the G-buffer refer to this sorted buffer.
-            sort_instances_by_cell(&mf.instances, &mut self.mesh_insts_sorted);
+            has_view_model = sort_instances_by_cell(&mf.instances, &mut self.mesh_insts_sorted);
             upload_dynamic_storage(
                 device,
                 queue,
@@ -1199,6 +1205,7 @@ impl Renderer {
             );
             mf.instances.len() as u32
         } else {
+            self.mesh_insts_sorted.clear();
             0
         };
 
@@ -1275,6 +1282,9 @@ impl Renderer {
         }
         if scene.flashlight.enabled {
             view_flags |= 4;
+        }
+        if has_view_model {
+            view_flags |= 8; // `VIEW_FLAG_VIEWMODEL` in march.wgsl
         }
         view_flags |= (dyn_light_count & 0xFFFF) << 8;
 
@@ -2198,11 +2208,14 @@ fn pack_dynamic_lights_in_order(
     dropped
 }
 
-/// Copy `instances` into `out` in ascending cell order (stable, so same-cell order is kept).
-fn sort_instances_by_cell(instances: &[GpuMeshInst], out: &mut Vec<GpuMeshInst>) {
+/// Copy `instances` into `out` in ascending cell order (stable, so same-cell order is kept),
+/// with each cell's view-model instances ([`INST_FLAG_VIEWMODEL`]) at the head of its run: the
+/// G-buffer's view-model test scans only that head. Returns whether any view model is present.
+fn sort_instances_by_cell(instances: &[GpuMeshInst], out: &mut Vec<GpuMeshInst>) -> bool {
     out.clear();
     out.extend_from_slice(instances);
-    out.sort_by_key(|i| i.cell);
+    out.sort_by_key(|i| (i.cell, i.meta[2] & INST_FLAG_VIEWMODEL == 0));
+    out.iter().any(|i| i.meta[2] & INST_FLAG_VIEWMODEL != 0)
 }
 
 /// CPU twin of `mesh_inst_lower_bound` in `march.wgsl` (used by tests).
@@ -2573,6 +2586,48 @@ mod tests {
             assert_eq!(run, expect, "cell {cell}");
         }
         assert_eq!(mesh_inst_lower_bound(&[], 3), 0);
+    }
+
+    /// The upload order the shaders rely on: a frame built from placements in any order (here
+    /// interleaved across cells, with portal copies and view models) reaches the GPU sorted by
+    /// cell, each cell's view models at the head of its run.
+    #[test]
+    fn uploaded_instances_are_sorted_by_cell_with_view_models_first() {
+        let (world, room) = grid_world(4, 2);
+        let mut frame = MeshGpuFrame::new();
+        let bvh = manifold_assets::build_bvh(&[GpuMeshTri {
+            e1: [0.1, 0.0, 0.0],
+            e2: [0.0, 0.1, 0.1],
+            ..GpuMeshTri::zeroed()
+        }]);
+        let (root, count) = manifold_assets::append_bvh_to_frame(&mut frame, &bvh);
+        let mut tag = 0u16;
+        for k in 0..24u32 {
+            let cell = room.at(k % 4, (k / 4) % 2);
+            let pose = manifold_core::world::Pose::new(cell, if k % 5 == 0 { 0.97 } else { 0.5 }, 0.5, 0.0);
+            if k % 7 == 3 {
+                manifold_assets::place_view_model_instance(&mut frame, cell, [0.5, 0.5, 0.8], 0.0, manifold_assets::MeshTilt::NONE, false, 1.0, root, count, 0, bvh.aabb_min, bvh.aabb_max, tag);
+            } else {
+                manifold_assets::place_bvh_instance_in_world(&mut frame, &world, root, count, 0, bvh.aabb_min, bvh.aabb_max, tag, pose, 0.0, 1.0, false);
+            }
+            tag += 1;
+        }
+        assert!(frame.instances.windows(2).any(|w| w[0].cell > w[1].cell), "test input must be unsorted");
+        let mut uploaded = Vec::new();
+        assert!(sort_instances_by_cell(&frame.instances, &mut uploaded));
+        assert!(!sort_instances_by_cell(&frame.instances[..1], &mut Vec::new()));
+        assert_eq!(uploaded.len(), frame.instances.len());
+        let vm = |i: &GpuMeshInst| i.meta[2] & INST_FLAG_VIEWMODEL != 0;
+        for w in uploaded.windows(2) {
+            assert!(w[0].cell < w[1].cell || (w[0].cell == w[1].cell && (vm(&w[0]) || !vm(&w[1]))), "{w:?}");
+        }
+        // Same instances, same relative order within each (cell, kind) group.
+        for cell in 0..world.len() as u32 {
+            for want_vm in [true, false] {
+                let pick = |v: &[GpuMeshInst]| v.iter().filter(|i| i.cell == cell && vm(i) == want_vm).map(|i| i.meta[0]).collect::<Vec<_>>();
+                assert_eq!(pick(&uploaded), pick(&frame.instances));
+            }
+        }
     }
 
     /// Names of all functions called anywhere in `module`.
