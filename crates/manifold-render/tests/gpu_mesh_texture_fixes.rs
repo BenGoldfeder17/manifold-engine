@@ -1,6 +1,8 @@
-//! Mesh texture sampling cases found in review: textured meshes close to the camera keep their
-//! texture detail (the mip level uses the true pixel footprint, not the micro-grain floor).
-//! Skips when no hardware GPU is available.
+//! Mesh texture cases found in review: textured meshes close to the camera keep their texture
+//! detail (the mip level uses the true pixel footprint, not the micro-grain floor); cutout edges
+//! do not take the colour of transparent texels; large-layer cutouts on a baseline device agree
+//! with the CPU twin; growing a texture array keeps the uploaded layers on the GPU (and a timing
+//! of growth, ignored by default). Skips when no hardware GPU is available.
 //!
 //! Set `MANIFOLD_TEX_FIXES_OUT=<dir>` to also write the rendered PNGs.
 
@@ -133,7 +135,14 @@ impl Shot {
 /// Albedo view at native resolution `size` of `pl`, seen from room x = `cam_x` at height 0.5
 /// looking +X along the row y = 7.5.
 fn render(ctx: &GpuContext, reg: &AssetRegistry, world: &World, pl: MeshPlacement, cam_x: f32, size: (u32, u32)) -> Shot {
-    let frame = reg.build_gpu_frame(world, &[pl]);
+    let mut r = renderer(ctx, world, size);
+    r.upload_mesh_textures(&ctx.device, &ctx.queue, &reg.mesh_textures);
+    r.upload_large_mesh_textures(&ctx.device, &ctx.queue, &reg.large_mesh_textures);
+    shoot(ctx, &mut r, reg, world, pl, cam_x, size)
+}
+
+/// Albedo-view renderer at native resolution `size` with `world`'s cells and no textures.
+fn renderer(ctx: &GpuContext, world: &World, size: (u32, u32)) -> Renderer {
     let cfg = RenderConfig {
         quality: RayQuality::Low,
         upscale_mode: UpscaleMode::Bilinear,
@@ -144,8 +153,12 @@ fn render(ctx: &GpuContext, reg: &AssetRegistry, world: &World, pl: MeshPlacemen
     };
     let mut r = Renderer::new(&ctx.device, &ctx.queue, &ctx.info, wgpu::TextureFormat::Rgba8Unorm, cfg);
     r.upload_cells(&ctx.device, &ctx.queue, &pack_cells(world, &LightBake::flat(world.len(), 0.35)));
-    r.upload_mesh_textures(&ctx.device, &ctx.queue, &reg.mesh_textures);
-    r.upload_large_mesh_textures(&ctx.device, &ctx.queue, &reg.large_mesh_textures);
+    r
+}
+
+/// [`render`] with a renderer whose textures are already uploaded.
+fn shoot(ctx: &GpuContext, r: &mut Renderer, reg: &AssetRegistry, world: &World, pl: MeshPlacement, cam_x: f32, size: (u32, u32)) -> Shot {
+    let frame = reg.build_gpu_frame(world, &[pl]);
     let cx = cam_x.floor() as u32;
     let camera = Camera { cell: cell_east(world, cx), pos: [cam_x - cx as f32, 0.5, 0.5], yaw: 0.0, pitch: 0.0, fov_y: 50f32.to_radians(), ..Camera::default() };
     let rgba = r.render_to_rgba8(&ctx.device, &ctx.queue, &frame_scene(world, &frame, camera)).0;
@@ -297,4 +310,109 @@ fn large_layer_cutouts_agree_with_the_cpu_twin_on_a_baseline_device() {
             assert!((gpu[h] - cpu[h]).abs() < 0.08, "{label} device, half {h}: GPU see-through {:.3} vs CPU twin cut {:.3}", gpu[h], cpu[h]);
         }
     }
+}
+
+/// A flat opaque `n x n` layer.
+fn flat(n: usize, c: [u8; 3]) -> Vec<u8> {
+    (0..n * n).flat_map(|_| [c[0], c[1], c[2], 255]).collect()
+}
+
+#[test]
+fn growing_the_texture_arrays_keeps_the_uploaded_layers_and_their_mips_on_the_gpu() {
+    let ctx = match create_headless_context(BackendPreference::Auto) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("skipping GPU test: {e}");
+            return;
+        }
+    };
+    let w = world();
+    let (orange, blue, green) = ([240u8, 140, 20], [20u8, 60, 230], [30u8, 200, 60]);
+    let mut reg = AssetRegistry::builtin_starter();
+    reg.add_mesh(quad("small_sign", 0, vec![flat(256, orange)], vec![], 0.0), false).unwrap();
+    reg.add_mesh(quad("large_sign", MESH_TEX_LARGE_BIT, vec![], vec![flat(1024, orange)], 0.0), false).unwrap();
+    let size = (320, 180);
+    let mut r = renderer(&ctx, &w, size);
+    r.append_mesh_textures(&ctx.device, &ctx.queue, &reg.mesh_textures);
+    assert!(r.append_large_mesh_textures(&ctx.device, &ctx.queue, &reg.large_mesh_textures).is_none());
+    assert_eq!((r.mesh_texture_layers(), r.large_mesh_texture_layers()), ((1, 1), (1, 1)));
+
+    // Both arrays are full: one more layer makes them grow. The append contract says the first
+    // layers are handed in unchanged; a different first layer (blue) tells whether growing
+    // reads them again from the CPU. It must not: they are copied on the GPU, mips included,
+    // so the signs stay orange near (level 0) and far (small mips).
+    r.append_mesh_textures(&ctx.device, &ctx.queue, &[flat(256, blue), flat(256, green)]);
+    assert!(r.append_large_mesh_textures(&ctx.device, &ctx.queue, &[flat(1024, blue), flat(1024, green)]).is_none());
+    assert_eq!((r.mesh_texture_layers().0, r.large_mesh_texture_layers().0), (2, 2));
+    assert!(r.mesh_texture_layers().1 >= 2 && r.large_mesh_texture_layers().1 >= 2);
+    for id in ["small_sign", "large_sign"] {
+        for (label, cam_x) in [("near", 5.6f32), ("far", 0.5)] {
+            let shot = shoot(&ctx, &mut r, &reg, &w, placement(&w, id, 6.5, 1.0, 0.0), cam_x, size);
+            shot.save(&format!("grown_{id}_{label}.png"));
+            let p = shot.px(size.0 / 2, size.1 / 2);
+            eprintln!("{id} {label}: {p:?}");
+            assert!(
+                p[0].abs_diff(orange[0]) < 30 && p[1].abs_diff(orange[1]) < 30 && p[2].abs_diff(orange[2]) < 30,
+                "{id} {label}: the first layer shows {p:?} after the array grew (orange expected)"
+            );
+        }
+    }
+}
+
+/// Timing of appends that grow the texture arrays (run with `--ignored --nocapture`).
+#[test]
+#[ignore]
+fn measure_texture_array_growth() {
+    let ctx = match create_headless_context(BackendPreference::Auto) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("skipping GPU test: {e}");
+            return;
+        }
+    };
+    let w = world();
+    let finish = |_: &mut Renderer| {
+        // Wait for the GPU so that queued copies and writes are counted.
+        ctx.queue.submit([]);
+        let _ = ctx.device.poll(wgpu::PollType::wait_indefinitely());
+    };
+    // 64 large layers appended one at a time.
+    let mut r = renderer(&ctx, &w, (64, 64));
+    let big = checker(1024);
+    let mut layers: Vec<Vec<u8>> = Vec::new();
+    let (t, mut worst, mut grows) = (std::time::Instant::now(), 0f64, 0);
+    for _ in 0..64 {
+        layers.push(big.clone());
+        let cap = r.large_mesh_texture_layers().1;
+        let t1 = std::time::Instant::now();
+        r.append_large_mesh_textures(&ctx.device, &ctx.queue, &layers);
+        finish(&mut r);
+        worst = worst.max(t1.elapsed().as_secs_f64() * 1e3);
+        grows += (r.large_mesh_texture_layers().1 != cap) as u32;
+    }
+    eprintln!("64 single large appends: {:.0} ms total, {grows} growths, worst append {worst:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+    drop(layers);
+
+    // The 256 array from 1024 to 2048 layers in steps of 32.
+    let mut r = renderer(&ctx, &w, (64, 64));
+    let small = checker(256);
+    let mut layers: Vec<Vec<u8>> = vec![small.clone(); 1024];
+    r.append_mesh_textures(&ctx.device, &ctx.queue, &layers);
+    finish(&mut r);
+    let (mut worst_grow, mut grows, mut other) = (0f64, 0, 0f64);
+    while layers.len() < 2048 {
+        layers.extend(std::iter::repeat_n(small.clone(), 32));
+        let cap = r.mesh_texture_layers().1;
+        let t1 = std::time::Instant::now();
+        r.append_mesh_textures(&ctx.device, &ctx.queue, &layers);
+        finish(&mut r);
+        let dt = t1.elapsed().as_secs_f64() * 1e3;
+        if r.mesh_texture_layers().1 != cap {
+            grows += 1;
+            worst_grow = worst_grow.max(dt);
+        } else {
+            other = other.max(dt);
+        }
+    }
+    eprintln!("256 array 1024 -> {} layers by 32: {grows} growths, worst growing append {worst_grow:.1} ms, worst other append {other:.1} ms", r.mesh_texture_layers().0);
 }
