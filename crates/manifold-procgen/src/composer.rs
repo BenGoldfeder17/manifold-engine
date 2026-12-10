@@ -326,6 +326,8 @@ fn try_compose(cfg: &ComposeConfig, seed: u64) -> World {
             audio_asset: None,
             tag: Some("interactable".into()),
             physics: Default::default(),
+            pitch: 0.0,
+            roll: 0.0,
         });
     }
     if cfg.archetype == LevelArchetype::LiminalBackrooms
@@ -341,6 +343,8 @@ fn try_compose(cfg: &ComposeConfig, seed: u64) -> World {
             audio_asset: None,
             tag: Some("hostile".into()),
             physics: Default::default(),
+            pitch: 0.0,
+            roll: 0.0,
         });
     }
 
@@ -482,6 +486,8 @@ fn build_strict_euclidean_facility(
             audio_asset: None,
             tag: Some("interactable".into()),
             physics: Default::default(),
+            pitch: 0.0,
+            roll: 0.0,
         },
         ActorSpawnDef {
             id: "hall_artifact".into(),
@@ -493,6 +499,8 @@ fn build_strict_euclidean_facility(
             audio_asset: None,
             tag: Some("objective_beacon".into()),
             physics: Default::default(),
+            pitch: 0.0,
+            roll: 0.0,
         },
         ActorSpawnDef {
             id: format!("lab_crate_t{tier}"),
@@ -504,6 +512,8 @@ fn build_strict_euclidean_facility(
             audio_asset: None,
             tag: None,
             physics: Default::default(),
+            pitch: 0.0,
+            roll: 0.0,
         },
     ];
 

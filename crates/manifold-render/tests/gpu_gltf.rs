@@ -169,6 +169,7 @@ fn place(world: &World, id: &'static str, x: f32, y: f32) -> MeshPlacement<'stat
         scale: 1.0,
         anim_time: 0.0,
         highlighted: false,
+        ..Default::default()
     }
 }
 

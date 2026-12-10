@@ -308,6 +308,9 @@ fn upload_session_assets(
     if !sess.assets.mesh_textures.is_empty() {
         renderer.upload_mesh_textures(device, queue, &sess.assets.mesh_textures);
     }
+    if !sess.assets.large_mesh_textures.is_empty() {
+        renderer.upload_large_mesh_textures(device, queue, &sess.assets.large_mesh_textures);
+    }
     if !sess.assets.custom_pbr_layers.is_empty() {
         renderer.upload_custom_pbr_materials(
             device,
@@ -317,6 +320,8 @@ fn upload_session_assets(
             &sess.assets.custom_pbr_emissive,
         );
     }
+    renderer.upload_vfx_atlases(device, queue, &sess.assets);
+    renderer.upload_placed_decals(device, queue, sess.placed_decals());
 }
 
 /// Re-upload the mesh texture array when the registry gained layers at runtime
@@ -328,12 +333,18 @@ fn sync_mesh_textures(
     sess: &manifold_gameplay::GameSession,
     uploaded: &mut u64,
 ) {
-    let rev = sess.assets.mesh_textures_revision();
+    // Both counters only grow, so their sum changes whenever either array does.
+    let rev = sess.assets.mesh_textures_revision() + sess.assets.large_mesh_textures_revision();
     if rev != *uploaded {
         *uploaded = rev;
         // The registry only appends layers: upload just the new ones.
         renderer.append_mesh_textures(device, queue, &sess.assets.mesh_textures);
+        renderer.append_large_mesh_textures(device, queue, &sess.assets.large_mesh_textures);
     }
+    // Sprite kinds and decals added at runtime, and placed decals (the renderer remembers the
+    // revisions it drew).
+    renderer.sync_vfx_atlases(device, queue, &sess.assets);
+    renderer.sync_placed_decals(device, queue, sess.decals_revision(), sess.placed_decals());
 }
 
 fn upload_dirty_cells(

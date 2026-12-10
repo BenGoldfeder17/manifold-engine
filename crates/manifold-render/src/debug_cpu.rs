@@ -3,9 +3,13 @@
 //! Enables LLMs to inspect world topology, impossible overlaps, portals, lights, spawn, and exits
 //! even on zero-GPU headless CI machines!
 
-use manifold_assets::AtlasImage;
-use manifold_core::march::{Surf, march};
-use manifold_core::topo::{EDGE_A, EDGE_T, pass_link, unfold_all};
+use manifold_assets::{
+    AtlasImage, CpuMeshHit, MeshGpuFrame, cpu_ray_mesh_in_cell_textured, cpu_ray_view_model,
+};
+use manifold_core::consts::EPS;
+use manifold_core::march::{Surf, march, snap_to_edge};
+use manifold_core::solid::{Tag, solid_at};
+use manifold_core::topo::{EDGE_A, EDGE_N, EDGE_T, pass_link, unfold_all, xf_of};
 use manifold_core::view::Camera;
 use manifold_core::world::{CellId, EdgeKind, World};
 
@@ -150,6 +154,101 @@ pub fn render_cpu_preview_png(
         }
     }
     img.encode_png()
+}
+
+/// Primary-ray hit of [`trace_primary_with_meshes`], in the G-buffer's terms.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CpuPrimaryHit {
+    /// Surface id as the G-buffer stores it (`SURF_*` in `march.wgsl`; `11` = mesh).
+    pub surf: u32,
+    pub cell: CellId,
+    /// Distance along the portal-unfolded ray.
+    pub t: f32,
+    pub portal_steps: u32,
+    /// The mesh hit (`inst_idx` indexes `frame.instances`, `t` is from the hit cell's entry).
+    pub mesh: Option<CpuMeshHit>,
+    /// The hit is a view model, found by the camera-cell test before the world walk.
+    pub view_model: bool,
+}
+
+/// CPU twin of the G-buffer pass with mesh instances: first the view-model test in the camera's
+/// cell ([`cpu_ray_view_model`]: within `VIEW_MODEL_REACH`, through walls), then the cell walk
+/// of [`march`] with every cell's other mesh instances tested against its nearest surface
+/// ([`cpu_ray_mesh_in_cell_textured`]). `textures` is the mesh texture array (for alpha
+/// cutouts; `&[]` tests base alpha only).
+pub fn trace_primary_with_meshes(
+    world: &World,
+    frame: &MeshGpuFrame,
+    textures: &[Vec<u8>],
+    cell: CellId,
+    o: [f32; 3],
+    d: [f32; 3],
+    t_max: f32,
+) -> CpuPrimaryHit {
+    const SURF_MESH: u32 = 11;
+    let miss = |cell, t, steps| CpuPrimaryHit { surf: 0, cell, t, portal_steps: steps, mesh: None, view_model: false };
+    if (cell as usize) >= world.len() {
+        return miss(cell, 0.0, 0);
+    }
+    if let Some(h) = cpu_ray_view_model(frame, textures, cell, o, d) {
+        return CpuPrimaryHit { surf: SURF_MESH, cell, t: h.t, portal_steps: 0, mesh: Some(h), view_model: true };
+    }
+    let (mut cell, mut o, mut d) = (cell, o, d);
+    let (mut t_total, mut steps) = (0.0f32, 0u32);
+    loop {
+        let remaining = t_max - t_total;
+        // This cell only (`max_steps = 0`): its nearest surface, or a miss at its exit.
+        let in_cell = march(world, cell, o, d, remaining, 0);
+        let t_axis = |p: f32, v: f32| if v > 0.0 { (1.0 - p) / v } else if v < 0.0 { -p / v } else { f32::INFINITY };
+        let (tx, ty) = (t_axis(o[0], d[0]), t_axis(o[1], d[1]));
+        let (t_exit, e) = if tx < ty {
+            (tx.max(0.0), if d[0] > 0.0 { 0u8 } else { 2 })
+        } else {
+            (ty.max(0.0), if d[1] > 0.0 { 1u8 } else { 3 })
+        };
+        let surface_t = (in_cell.surf != Surf::Miss).then_some(in_cell.t);
+        let limit = surface_t.unwrap_or(t_exit).min(remaining.max(0.0));
+        if let Some(m) = cpu_ray_mesh_in_cell_textured(frame, textures, cell, o, d, limit) {
+            return CpuPrimaryHit { surf: SURF_MESH, cell, t: t_total + m.t, portal_steps: steps, mesh: Some(m), view_model: false };
+        }
+        if let Some(st) = surface_t {
+            return CpuPrimaryHit { surf: crate::surf_to_gpu_id(in_cell.surf), cell, t: t_total + st, portal_steps: steps, mesh: None, view_model: false };
+        }
+        if !t_exit.is_finite() || t_total + t_exit > t_max || steps >= 192 {
+            return miss(cell, t_max, steps);
+        }
+        t_total += t_exit;
+        o = [o[0] + d[0] * t_exit, o[1] + d[1] * t_exit, o[2] + d[2] * t_exit];
+        let edge = &world.cell(cell).edges[e as usize];
+        if !edge.linked() {
+            return CpuPrimaryHit { surf: 1, cell, t: t_total, portal_steps: steps, mesh: None, view_model: false };
+        }
+        let x = xf_of(e, edge);
+        let p = snap_to_edge(x.point([o[0], o[1]]), edge.to_edge);
+        let v = x.dir([d[0], d[1]]);
+        o = [p[0], p[1], o[2] + edge.dz];
+        d = [v[0], v[1], d[2]];
+        cell = edge.to;
+        steps += 1;
+        // Entering inside a riser, soffit or solid: the hit is on the entry plane.
+        let nc = world.cell(cell);
+        let back = [EDGE_N[edge.to_edge as usize][0], EDGE_N[edge.to_edge as usize][1]];
+        let entry = if o[2] < nc.floor.at(o[0], o[1]) - EPS {
+            Some(Surf::Riser)
+        } else if nc.ceil_mat != manifold_core::consts::mat::SKY && o[2] > nc.ceil.at(o[0], o[1]) + EPS {
+            Some(Surf::Soffit)
+        } else {
+            solid_at(nc, [o[0] - back[0] * EPS, o[1] - back[1] * EPS], o[2], o[2]).map(|tag| match tag {
+                Tag::Slab { .. } => Surf::Wall,
+                Tag::Pillar { .. } => Surf::Pillar,
+                Tag::ExitPanel { .. } => Surf::ExitPanel,
+                Tag::Prop { .. } => Surf::Prop,
+            })
+        };
+        if let Some(s) = entry {
+            return CpuPrimaryHit { surf: crate::surf_to_gpu_id(s), cell, t: t_total, portal_steps: steps, mesh: None, view_model: false };
+        }
+    }
 }
 
 fn draw_line(img: &mut AtlasImage, mut x0: i32, mut y0: i32, x1: i32, y1: i32, col: [u8; 4]) {

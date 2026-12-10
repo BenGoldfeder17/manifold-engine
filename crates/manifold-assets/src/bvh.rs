@@ -15,6 +15,47 @@ pub const BVH_SENTINEL: u32 = 0xFFFF_FFFF;
 pub const INST_FLAG_MIRRORED: u32 = 1 << 0;
 pub const INST_FLAG_HIGHLIGHTED: u32 = 1 << 1;
 pub const INST_FLAG_PORTAL_DUP: u32 = 1 << 2;
+/// First-person view-model instance (`INST_FLAG_VIEWMODEL` in `march.wgsl`): tested only by
+/// primary rays in the camera's own cell, out to [`VIEW_MODEL_REACH`] through walls; skipped by
+/// shadow, reflection and GI rays; zero motion vectors. See [`place_view_model_instance`].
+pub const INST_FLAG_VIEWMODEL: u32 = 1 << 3;
+/// How far (cells, along the primary ray from the eye) a view-model instance is drawn
+/// (`VIEW_MODEL_REACH` in `march.wgsl`). Its hits within this distance win over any wall.
+pub const VIEW_MODEL_REACH: f32 = 1.5;
+
+/// Pitch and roll of a mesh instance in radians, applied after its yaw: yaw about `+z`, then
+/// pitch about the instance's left axis, then roll about its forward axis. Rotation is about
+/// the instance origin (the centre of the mesh's base).
+///
+/// - Positive `pitch` raises the forward axis (nose up), the same sign as
+///   `manifold_core::view::Camera::pitch`, so `pitch = camera.pitch` makes a held model follow
+///   the view up and down.
+/// - Positive `roll` raises the instance's right side and lowers its left side, the same sign as
+///   `Camera::roll` (a camera with roll `r` sees a model with roll `r` upright).
+///
+/// In a mirrored chart (`Pose::mirror`) the instance is the mirror image of the unmirrored one:
+/// pitch is unchanged and roll still lowers the mesh's own left side.
+///
+/// Tilt is visual only: physics colliders (actor and NPC hitboxes) do not rotate.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MeshTilt {
+    pub pitch: f32,
+    pub roll: f32,
+}
+
+impl MeshTilt {
+    /// No tilt (the default).
+    pub const NONE: Self = Self { pitch: 0.0, roll: 0.0 };
+
+    pub const fn new(pitch: f32, roll: f32) -> Self {
+        Self { pitch, roll }
+    }
+
+    /// `true` when both angles are exactly zero (an upright instance).
+    pub fn is_none(&self) -> bool {
+        self.pitch == 0.0 && self.roll == 0.0
+    }
+}
 
 /// Most instances one frame can shade: the G-buffer stores a 16-bit instance index.
 pub const MAX_FRAME_INSTANCES: usize = 1 << 16;
@@ -462,6 +503,43 @@ pub fn place_bvh_instance_in_world(
     scale: f32,
     highlighted: bool,
 ) {
+    place_bvh_instance_in_world_tilted(
+        frame,
+        world,
+        bvh_root,
+        node_count,
+        first_tri,
+        bvh_aabb_min,
+        bvh_aabb_max,
+        mesh_id,
+        pose,
+        z_base,
+        scale,
+        MeshTilt::NONE,
+        highlighted,
+    );
+}
+
+/// [`place_bvh_instance_in_world`] with a pitch and roll (see [`MeshTilt`]). The portal-overlap
+/// test uses [`footprint_radius_tilted`], so a tilted mesh is still copied into every neighbour
+/// its rotated bounds reach. With [`MeshTilt::NONE`] the instances are bit-identical to the
+/// untilted function's.
+#[allow(clippy::too_many_arguments)]
+pub fn place_bvh_instance_in_world_tilted(
+    frame: &mut MeshGpuFrame,
+    world: &World,
+    bvh_root: u32,
+    node_count: u32,
+    first_tri: u32,
+    bvh_aabb_min: [f32; 3],
+    bvh_aabb_max: [f32; 3],
+    mesh_id: u16,
+    pose: Pose,
+    z_base: f32,
+    scale: f32,
+    tilt: MeshTilt,
+    highlighted: bool,
+) {
     if node_count == 0 || (pose.cell as usize) >= world.len() {
         return;
     }
@@ -469,7 +547,7 @@ pub fn place_bvh_instance_in_world(
     let floor_z = world.cell(pose.cell).floor.at(pose.x, pose.y) + z_base;
 
     // Emit primary cell instance + any portal-overlapping neighbor appearances.
-    let horiz_r = footprint_radius(bvh_aabb_min, bvh_aabb_max, scale);
+    let horiz_r = footprint_radius_tilted(bvh_aabb_min, bvh_aabb_max, scale, tilt);
 
     let unfolded = unfold_all(world, pose.cell, 2, 16, pass_sight);
     for (idx, u) in unfolded.iter().enumerate() {
@@ -497,10 +575,11 @@ pub fn place_bvh_instance_in_world(
             flags |= INST_FLAG_PORTAL_DUP;
         }
 
-        let inst = make_gpu_mesh_inst(
+        let inst = make_gpu_mesh_inst_tilted(
             u.cell,
             [center_xy[0], center_xy[1], inst_z],
             yaw,
+            tilt,
             scale,
             mirrored,
             bvh_root,
@@ -583,6 +662,130 @@ pub fn make_gpu_mesh_inst(
     }
 }
 
+/// Unit axes `[forward, left, up]` of a mesh instance in its cell chart (the images of the mesh's
+/// local `+x`, `+y`, `+z`): yaw about `+z`, then pitch about the left axis, then roll about the
+/// forward axis (see [`MeshTilt`]). In a mirrored chart the left axis is negated before tilting.
+pub fn mesh_axes(yaw: f32, tilt: MeshTilt, mirrored: bool) -> [[f32; 3]; 3] {
+    let (sy, cy) = yaw.sin_cos();
+    let side = if mirrored { -1.0 } else { 1.0 };
+    let left0 = [-sy * side, cy * side, 0.0];
+    let (sp, cp) = tilt.pitch.sin_cos();
+    let fwd = [cy * cp, sy * cp, sp];
+    let up1 = [-cy * sp, -sy * sp, cp];
+    let (sr, cr) = tilt.roll.sin_cos();
+    let left = [
+        left0[0] * cr - up1[0] * sr,
+        left0[1] * cr - up1[1] * sr,
+        -up1[2] * sr,
+    ];
+    let up = [
+        up1[0] * cr + left0[0] * sr,
+        up1[1] * cr + left0[1] * sr,
+        up1[2] * cr,
+    ];
+    [fwd, left, up]
+}
+
+/// [`make_gpu_mesh_inst`] with a pitch and roll (see [`MeshTilt`]). The cell-to-local rows are
+/// the instance axes of [`mesh_axes`] divided by `scale`, and the cell AABB encloses all eight
+/// rotated corners of `local_min..local_max`. With [`MeshTilt::NONE`] the result is bit-identical
+/// to [`make_gpu_mesh_inst`].
+#[allow(clippy::too_many_arguments)]
+pub fn make_gpu_mesh_inst_tilted(
+    cell: CellId,
+    pos: [f32; 3],
+    yaw: f32,
+    tilt: MeshTilt,
+    scale: f32,
+    mirrored: bool,
+    bvh_root: u32,
+    node_count: u32,
+    first_tri: u32,
+    local_min: [f32; 3],
+    local_max: [f32; 3],
+    mesh_id: u16,
+    flags: u32,
+) -> GpuMeshInst {
+    if tilt.is_none() {
+        return make_gpu_mesh_inst(
+            cell, pos, yaw, scale, mirrored, bvh_root, node_count, first_tri, local_min,
+            local_max, mesh_id, flags,
+        );
+    }
+    let inv_s = 1.0 / scale.max(1.0e-4);
+    let axes = mesh_axes(yaw, tilt, mirrored);
+    let rows = axes.map(|a| [a[0] * inv_s, a[1] * inv_s, a[2] * inv_s]);
+    let t = rows.map(|r| -(r[0] * pos[0] + r[1] * pos[1] + r[2] * pos[2]));
+
+    let mut c_min = [f32::INFINITY; 3];
+    let mut c_max = [f32::NEG_INFINITY; 3];
+    for corner in 0..8 {
+        let l = [0, 1, 2].map(|k| if corner & (1 << k) == 0 { local_min[k] } else { local_max[k] });
+        for k in 0..3 {
+            let c = pos[k] + scale * (l[0] * axes[0][k] + l[1] * axes[1][k] + l[2] * axes[2][k]);
+            c_min[k] = c_min[k].min(c);
+            c_max[k] = c_max[k].max(c);
+        }
+    }
+
+    GpuMeshInst {
+        cell_aabb_min: c_min.map(|v| v - AABB_PAD),
+        cell,
+        cell_aabb_max: c_max.map(|v| v + AABB_PAD),
+        bvh_root,
+        c2l_row0: [rows[0][0], rows[0][1], rows[0][2], t[0]],
+        c2l_row1: [rows[1][0], rows[1][1], rows[1][2], t[1]],
+        c2l_row2: [rows[2][0], rows[2][1], rows[2][2], t[2]],
+        meta: [mesh_id as u32, node_count, flags, first_tri],
+    }
+}
+
+/// Add a first-person view-model instance to `frame`: exactly one instance in `cell` at the
+/// absolute position `pos` of that cell's chart (not a height above the floor: a held model can
+/// reach past the cell's walls), flagged [`INST_FLAG_VIEWMODEL`] (and [`INST_FLAG_MIRRORED`] when
+/// `mirrored`). It is never duplicated across portals and never culled for overlapping the cell
+/// edge. The renderer draws it only for primary rays starting in `cell` (the camera's cell), out
+/// to [`VIEW_MODEL_REACH`] and in front of every wall; no shadow, reflection or GI ray sees it.
+#[allow(clippy::too_many_arguments)]
+pub fn place_view_model_instance(
+    frame: &mut MeshGpuFrame,
+    cell: CellId,
+    pos: [f32; 3],
+    yaw: f32,
+    tilt: MeshTilt,
+    mirrored: bool,
+    scale: f32,
+    bvh_root: u32,
+    node_count: u32,
+    first_tri: u32,
+    bvh_aabb_min: [f32; 3],
+    bvh_aabb_max: [f32; 3],
+    mesh_id: u16,
+) {
+    if node_count == 0 {
+        return;
+    }
+    let mut flags = INST_FLAG_VIEWMODEL;
+    if mirrored {
+        flags |= INST_FLAG_MIRRORED;
+    }
+    frame.instances.push(make_gpu_mesh_inst_tilted(
+        cell,
+        pos,
+        yaw,
+        tilt,
+        scale.max(0.05),
+        mirrored,
+        bvh_root,
+        node_count,
+        first_tri,
+        bvh_aabb_min,
+        bvh_aabb_max,
+        mesh_id,
+        flags,
+    ));
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CpuMeshHit {
     pub t: f32,
@@ -602,18 +805,30 @@ pub struct CpuMeshHit {
 /// texture layer (`textures` = the GPU texture array, indexed by absolute layer), sampled like
 /// `mesh_tri_alpha` in `march.wgsl`: wrapped UV, nearest texel.
 pub fn tri_alpha(tri: &GpuMeshTri, textures: &[Vec<u8>], u: f32, v: f32) -> f32 {
+    tri_alpha_layers(tri, textures, &[], u, v)
+}
+
+/// Like [`tri_alpha`] with both texture arrays: `textures` (`256x256` layers) and `large`
+/// (`1024x1024` layers, for a `tex_layer` with [`crate::mesh_texture::MESH_TEX_LARGE_BIT`]).
+pub fn tri_alpha_layers(tri: &GpuMeshTri, textures: &[Vec<u8>], large: &[Vec<u8>], u: f32, v: f32) -> f32 {
     let base = unpack_rgba8(tri.rgba)[3];
-    let Some(layer) = textures.get(tri.tex_layer as usize) else {
+    let (layer, size) = if crate::mesh_texture::is_large_layer(tri.tex_layer) {
+        let i = tri.tex_layer & !crate::mesh_texture::MESH_TEX_LARGE_BIT;
+        (large.get(i as usize), crate::mesh_texture::LARGE_MESH_TEX_SIZE)
+    } else {
+        (textures.get(tri.tex_layer as usize), MESH_TEX_SIZE)
+    };
+    let Some(layer) = layer else {
         return base;
     };
-    if layer.len() < (MESH_TEX_SIZE * MESH_TEX_SIZE * 4) as usize {
+    if layer.len() < (size * size * 4) as usize {
         return base;
     }
     let uv = tri.uv_at(u, v);
-    let n = MESH_TEX_SIZE as f32;
+    let n = size as f32;
     let tx = ((uv[0] - uv[0].floor()) * n).floor().clamp(0.0, n - 1.0) as usize;
     let ty = ((uv[1] - uv[1].floor()) * n).floor().clamp(0.0, n - 1.0) as usize;
-    base * layer[(ty * MESH_TEX_SIZE as usize + tx) * 4 + 3] as f32 / 255.0
+    base * layer[(ty * size as usize + tx) * 4 + 3] as f32 / 255.0
 }
 
 /// CPU ray-BVH intersection inside `cell` (mathematical twin of GPU BVH traversal), without
@@ -629,7 +844,9 @@ pub fn cpu_ray_mesh_in_cell(
 }
 
 /// CPU twin of the GPU mesh traversal, including alpha cutouts against `textures` (the mesh
-/// texture array, indexed by absolute layer) and smooth-normal interpolation.
+/// texture array, indexed by absolute layer) and smooth-normal interpolation. View-model
+/// instances ([`INST_FLAG_VIEWMODEL`]) are skipped, as every GPU ray but the camera's own
+/// primary-ray test skips them; see [`cpu_ray_view_model`].
 pub fn cpu_ray_mesh_in_cell_textured(
     frame: &MeshGpuFrame,
     textures: &[Vec<u8>],
@@ -638,11 +855,68 @@ pub fn cpu_ray_mesh_in_cell_textured(
     ray_d: [f32; 3],
     t_max: f32,
 ) -> Option<CpuMeshHit> {
+    cpu_ray_mesh_in_cell_layers(frame, textures, &[], cell, ray_o, ray_d, t_max)
+}
+
+/// Like [`cpu_ray_mesh_in_cell_textured`] with the large texture array too (`large`, indexed
+/// by the bits under [`crate::mesh_texture::MESH_TEX_LARGE_BIT`]), see [`tri_alpha_layers`].
+/// View-model instances are skipped, as in [`cpu_ray_mesh_in_cell_textured`].
+pub fn cpu_ray_mesh_in_cell_layers(
+    frame: &MeshGpuFrame,
+    textures: &[Vec<u8>],
+    large: &[Vec<u8>],
+    cell: CellId,
+    ray_o: [f32; 3],
+    ray_d: [f32; 3],
+    t_max: f32,
+) -> Option<CpuMeshHit> {
+    cpu_ray_instances(frame, textures, large, ray_o, ray_d, t_max, |inst| {
+        inst.cell == cell && inst.meta[2] & INST_FLAG_VIEWMODEL == 0
+    })
+}
+
+/// CPU twin of the G-buffer's view-model test: the nearest hit on a view-model instance of
+/// `cell` (the camera's cell) within [`VIEW_MODEL_REACH`] of the eye `ray_o`, ignoring walls and
+/// everything else in the world. A primary ray that gets `Some` here ends at that hit.
+pub fn cpu_ray_view_model(
+    frame: &MeshGpuFrame,
+    textures: &[Vec<u8>],
+    cell: CellId,
+    ray_o: [f32; 3],
+    ray_d: [f32; 3],
+) -> Option<CpuMeshHit> {
+    cpu_ray_view_model_layers(frame, textures, &[], cell, ray_o, ray_d)
+}
+
+/// Like [`cpu_ray_view_model`] with the large texture array too (`large`, indexed by the bits
+/// under [`crate::mesh_texture::MESH_TEX_LARGE_BIT`]), see [`tri_alpha_layers`].
+pub fn cpu_ray_view_model_layers(
+    frame: &MeshGpuFrame,
+    textures: &[Vec<u8>],
+    large: &[Vec<u8>],
+    cell: CellId,
+    ray_o: [f32; 3],
+    ray_d: [f32; 3],
+) -> Option<CpuMeshHit> {
+    cpu_ray_instances(frame, textures, large, ray_o, ray_d, VIEW_MODEL_REACH, |inst| {
+        inst.cell == cell && inst.meta[2] & INST_FLAG_VIEWMODEL != 0
+    })
+}
+
+fn cpu_ray_instances(
+    frame: &MeshGpuFrame,
+    textures: &[Vec<u8>],
+    large: &[Vec<u8>],
+    ray_o: [f32; 3],
+    ray_d: [f32; 3],
+    t_max: f32,
+    keep: impl Fn(&GpuMeshInst) -> bool,
+) -> Option<CpuMeshHit> {
     let mut best_t = t_max;
     let mut best: Option<CpuMeshHit> = None;
 
     for (inst_i, inst) in frame.instances.iter().enumerate() {
-        if inst.cell != cell {
+        if !keep(inst) {
             continue;
         }
         if !ray_aabb_intersects(ray_o, ray_d, inst.cell_aabb_min, inst.cell_aabb_max, best_t) {
@@ -690,7 +964,7 @@ pub fn cpu_ray_mesh_in_cell_textured(
                     continue;
                 };
                 let cutoff = tri.alpha_cutoff();
-                if cutoff > 0.0 && tri_alpha(tri, textures, u, v) < cutoff {
+                if cutoff > 0.0 && tri_alpha_layers(tri, textures, large, u, v) < cutoff {
                     continue;
                 }
                 best_t = t_hit;
@@ -819,6 +1093,32 @@ pub fn footprint_radius(local_min: [f32; 3], local_max: [f32; 3], scale: f32) ->
     let x = local_min[0].abs().max(local_max[0].abs());
     let y = local_min[1].abs().max(local_max[1].abs());
     x.hypot(y) * scale
+}
+
+/// Like [`footprint_radius`] for a tilted instance: the largest horizontal distance from the
+/// instance origin of any corner of `local_min..local_max` after pitch and roll, in either
+/// chirality (portal images may be mirrored). Yaw does not change it, so it holds for every
+/// image of the instance. Equal to [`footprint_radius`] for [`MeshTilt::NONE`].
+pub fn footprint_radius_tilted(
+    local_min: [f32; 3],
+    local_max: [f32; 3],
+    scale: f32,
+    tilt: MeshTilt,
+) -> f32 {
+    if tilt.is_none() {
+        return footprint_radius(local_min, local_max, scale);
+    }
+    let mut r2 = 0.0f32;
+    for mirrored in [false, true] {
+        let a = mesh_axes(0.0, tilt, mirrored);
+        for corner in 0..8 {
+            let l = [0, 1, 2].map(|k| if corner & (1 << k) == 0 { local_min[k] } else { local_max[k] });
+            let x = l[0] * a[0][0] + l[1] * a[1][0] + l[2] * a[2][0];
+            let y = l[0] * a[0][1] + l[1] * a[1][1] + l[2] * a[2][1];
+            r2 = r2.max(x * x + y * y);
+        }
+    }
+    r2.sqrt() * scale
 }
 
 #[cfg(test)]
@@ -964,6 +1264,324 @@ mod tests {
         let n = s.normal_at(0.5, 0.0);
         assert!((n[0] - 0.316).abs() < 0.01 && n[2] > 0.9, "{n:?}");
         assert!(!s.is_flat());
+    }
+
+    /// `place_bvh_instance_in_world` as it was before tilt existed, kept to prove the untilted
+    /// path still produces exactly the same instances.
+    #[allow(clippy::too_many_arguments)]
+    fn legacy_place(
+        frame: &mut MeshGpuFrame,
+        world: &World,
+        bvh_root: u32,
+        node_count: u32,
+        first_tri: u32,
+        lo: [f32; 3],
+        hi: [f32; 3],
+        mesh_id: u16,
+        pose: Pose,
+        z_base: f32,
+        scale: f32,
+        highlighted: bool,
+    ) {
+        if node_count == 0 || (pose.cell as usize) >= world.len() {
+            return;
+        }
+        let scale = scale.max(0.05);
+        let floor_z = world.cell(pose.cell).floor.at(pose.x, pose.y) + z_base;
+        let horiz_r = footprint_radius(lo, hi, scale);
+        for (idx, u) in unfold_all(world, pose.cell, 2, 16, pass_sight).iter().enumerate() {
+            let root_to_u = u.to_root.inverse();
+            let c = root_to_u.point([pose.x, pose.y]);
+            if c[0] + horiz_r < 0.0 || c[0] - horiz_r > 1.0 || c[1] + horiz_r < 0.0 || c[1] - horiz_r > 1.0 {
+                continue;
+            }
+            let mirrored = pose.mirror ^ root_to_u.mirror;
+            let mut flags = 0u32;
+            if mirrored {
+                flags |= INST_FLAG_MIRRORED;
+            }
+            if highlighted {
+                flags |= INST_FLAG_HIGHLIGHTED;
+            }
+            if idx > 0 {
+                flags |= INST_FLAG_PORTAL_DUP;
+            }
+            frame.instances.push(make_gpu_mesh_inst(
+                u.cell,
+                [c[0], c[1], floor_z + root_to_u.dz],
+                root_to_u.yaw(pose.yaw),
+                scale,
+                mirrored,
+                bvh_root,
+                node_count,
+                first_tri,
+                lo,
+                hi,
+                mesh_id,
+                flags,
+            ));
+        }
+    }
+
+    /// A 3x3 room plus a mirrored portal, so placements near edges are copied into neighbours.
+    fn test_world() -> World {
+        use manifold_core::consts::{CEIL, mat};
+        use manifold_core::world::{EdgeKind, LevelMeta};
+        let mut b = manifold_core::WorldBuilder::new();
+        let room = b.euclidean_room(3, 3, 0.0, CEIL, mat::WHITE_TILE, mat::BRICK, mat::CEIL_TILE, false, 0);
+        let other = b.euclidean_room(1, 1, 0.1, CEIL, mat::WHITE_TILE, mat::BRICK, mat::CEIL_TILE, false, 0);
+        b.link_ex(room.at(2, 1), 0, other.at(0, 0), 3, EdgeKind::Open, true, 0.1);
+        b.finish(LevelMeta::default())
+    }
+
+    fn bytes(f: &MeshGpuFrame) -> &[u8] {
+        bytemuck::cast_slice(&f.instances)
+    }
+
+    #[test]
+    fn untilted_placement_is_bit_identical_to_the_pre_tilt_function() {
+        let world = test_world();
+        let mut s = 11u32;
+        let (mut checked, mut copied) = (0, 0);
+        for i in 0..400 {
+            let cell = (lcg(&mut s) * world.len() as f32) as u32 % world.len() as u32;
+            let mut pose = Pose::new(cell, lcg(&mut s), lcg(&mut s), lcg(&mut s) * 20.0 - 10.0);
+            pose.mirror = i % 3 == 0;
+            let lo = [-0.3 - lcg(&mut s), -0.2 - lcg(&mut s) * 0.5, 0.0];
+            let hi = [0.1 + lcg(&mut s), 0.2 + lcg(&mut s), 0.4 + lcg(&mut s)];
+            let (scale, z, hl) = (0.02 + lcg(&mut s) * 2.0, lcg(&mut s) * 0.3, i % 2 == 0);
+            let mut old = MeshGpuFrame::new();
+            legacy_place(&mut old, &world, 7, 9, 3, lo, hi, 5, pose, z, scale, hl);
+            let mut new = MeshGpuFrame::new();
+            place_bvh_instance_in_world(&mut new, &world, 7, 9, 3, lo, hi, 5, pose, z, scale, hl);
+            let mut tilted = MeshGpuFrame::new();
+            place_bvh_instance_in_world_tilted(&mut tilted, &world, 7, 9, 3, lo, hi, 5, pose, z, scale, MeshTilt::NONE, hl);
+            assert_eq!(bytes(&old), bytes(&new), "placement {i}");
+            assert_eq!(bytes(&old), bytes(&tilted), "placement {i}");
+            checked += old.instances.len();
+            copied += (old.instances.len() > 1) as usize;
+        }
+        assert!(checked >= 400 && copied > 40, "too few portal copies compared ({checked}, {copied})");
+    }
+
+    fn reflect(v: [f32; 3], n: [f32; 3]) -> [f32; 3] {
+        let k = 2.0 * dot3(v, n);
+        [v[0] - k * n[0], v[1] - k * n[1], v[2] - k * n[2]]
+    }
+
+    fn close(a: [f32; 3], b: [f32; 3], eps: f32) -> bool {
+        (0..3).all(|k| (a[k] - b[k]).abs() <= eps)
+    }
+
+    #[test]
+    fn tilt_signs_follow_the_camera_and_mirror_as_a_mirror_image() {
+        use manifold_core::view::Camera;
+        let mut s = 5u32;
+        for _ in 0..200 {
+            let yaw = lcg(&mut s) * 12.0 - 6.0;
+            let tilt = MeshTilt::new(lcg(&mut s) * 2.4 - 1.2, lcg(&mut s) * 3.0 - 1.5);
+            for mirror in [false, true] {
+                let [f, l, u] = mesh_axes(yaw, tilt, mirror);
+                // Orthonormal, and right-handed exactly when unmirrored.
+                for a in [f, l, u] {
+                    assert!((dot3(a, a) - 1.0).abs() < 1e-5);
+                }
+                assert!(dot3(f, l).abs() < 1e-5 && dot3(f, u).abs() < 1e-5 && dot3(l, u).abs() < 1e-5);
+                let hand = dot3(cross3(f, l), u);
+                assert!((hand - if mirror { -1.0 } else { 1.0 }).abs() < 1e-4);
+                // Same basis as a camera with the same yaw, pitch, roll and mirror flag, so
+                // `tilt = (camera.pitch, camera.roll)` makes a held model follow the view.
+                let cam = Camera { yaw, pitch: tilt.pitch, roll: tilt.roll, mirror, ..Camera::default() };
+                let (cf, cr, cu) = cam.basis();
+                assert!(close(f, cf, 1e-5) && close(u, cu, 1e-5));
+                assert!(close(l, [-cr[0], -cr[1], -cr[2]], 1e-5));
+            }
+            // The mirrored instance is the unmirrored one reflected in the vertical plane through
+            // its forward direction.
+            let n = [-yaw.sin(), yaw.cos(), 0.0];
+            let a = mesh_axes(yaw, tilt, false);
+            let m = mesh_axes(yaw, tilt, true);
+            for k in 0..3 {
+                assert!(close(m[k], reflect(a[k], n), 1e-5), "axis {k}");
+            }
+        }
+        // Signs, spelled out: positive pitch raises the nose, positive roll lowers the left side.
+        let [f, l, _] = mesh_axes(0.7, MeshTilt::new(0.3, 0.0), false);
+        assert!(f[2] > 0.29);
+        let [_, l2, _] = mesh_axes(0.7, MeshTilt::new(0.0, 0.3), false);
+        assert!(l2[2] < -0.29 && l[2].abs() < 1e-6);
+        let [_, lm, _] = mesh_axes(0.7, MeshTilt::new(0.0, 0.3), true);
+        assert!(lm[2] < -0.29, "roll lowers the mesh's own left side in a mirrored chart too");
+    }
+
+    #[test]
+    fn tilted_instance_maps_local_points_and_its_aabb_holds_every_corner() {
+        let mut s = 9u32;
+        for i in 0..200 {
+            let yaw = lcg(&mut s) * 7.0;
+            let tilt = MeshTilt::new(lcg(&mut s) * 3.0 - 1.5, lcg(&mut s) * 3.0 - 1.5);
+            let mirror = i % 2 == 1;
+            let scale = 0.3 + lcg(&mut s) * 2.0;
+            let pos = [lcg(&mut s), lcg(&mut s), lcg(&mut s)];
+            let (lo, hi) = ([-0.4, -0.1, 0.0], [0.2, 0.5, 0.9]);
+            let inst = make_gpu_mesh_inst_tilted(3, pos, yaw, tilt, scale, mirror, 0, 1, 0, lo, hi, 0, 0);
+            let axes = mesh_axes(yaw, tilt, mirror);
+            let to_cell = |l: [f32; 3]| [0, 1, 2].map(|k| pos[k] + scale * (l[0] * axes[0][k] + l[1] * axes[1][k] + l[2] * axes[2][k]));
+            let row = |r: &[f32; 4], p: [f32; 3]| r[0] * p[0] + r[1] * p[1] + r[2] * p[2] + r[3];
+            let (mut tight_lo, mut tight_hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+            for corner in 0..8 {
+                let l = [0, 1, 2].map(|k| if corner & (1 << k) == 0 { lo[k] } else { hi[k] });
+                let p = to_cell(l);
+                let back = [row(&inst.c2l_row0, p), row(&inst.c2l_row1, p), row(&inst.c2l_row2, p)];
+                assert!(close(back, l, 1e-4), "cell-to-local does not invert local-to-cell");
+                for k in 0..3 {
+                    assert!(p[k] >= inst.cell_aabb_min[k] && p[k] <= inst.cell_aabb_max[k]);
+                    tight_lo[k] = tight_lo[k].min(p[k]);
+                    tight_hi[k] = tight_hi[k].max(p[k]);
+                }
+            }
+            // ...and the box is the tight one around the rotated corners, not a loose sphere.
+            for k in 0..3 {
+                assert!((inst.cell_aabb_min[k] - tight_lo[k]).abs() < 1e-4);
+                assert!((inst.cell_aabb_max[k] - tight_hi[k]).abs() < 1e-4);
+            }
+            // The portal-overlap radius holds every rotated corner at any yaw, either chirality.
+            let r = footprint_radius_tilted(lo, hi, scale, tilt);
+            for m in [false, true] {
+                let a = mesh_axes(lcg(&mut s) * 7.0, tilt, m);
+                for corner in 0..8 {
+                    let l = [0, 1, 2].map(|k| if corner & (1 << k) == 0 { lo[k] } else { hi[k] });
+                    let x = scale * (l[0] * a[0][0] + l[1] * a[1][0] + l[2] * a[2][0]);
+                    let y = scale * (l[0] * a[0][1] + l[1] * a[1][1] + l[2] * a[2][1]);
+                    assert!(x.hypot(y) <= r + 1e-4);
+                }
+            }
+        }
+        // A mesh lying on its side reaches further than its upright footprint.
+        let (lo, hi) = ([-0.1, -0.1, 0.0], [0.1, 0.1, 0.85]);
+        assert!(footprint_radius_tilted(lo, hi, 1.0, MeshTilt::new(1.5, 0.0)) > 0.8);
+        assert_eq!(footprint_radius_tilted(lo, hi, 1.0, MeshTilt::NONE), footprint_radius(lo, hi, 1.0));
+    }
+
+    #[test]
+    fn tilted_mesh_near_a_portal_is_copied_into_the_neighbour() {
+        let world = test_world();
+        // A tall thin mesh 0.3 cells from the east edge of the middle cell: upright it stays in
+        // its cell; lying down (pitched 90 degrees, nose east) it reaches into the next cell.
+        let cell = world.cell(world.meta.spawn.cell).edges[0].to; // any interior cell works
+        let pose = Pose::new(cell, 0.7, 0.5, 0.0);
+        let (lo, hi) = ([-0.05, -0.05, 0.0], [0.05, 0.05, 0.6]);
+        let count = |tilt| {
+            let mut f = MeshGpuFrame::new();
+            place_bvh_instance_in_world_tilted(&mut f, &world, 0, 1, 0, lo, hi, 0, pose, 0.0, 1.0, tilt, false);
+            f.instances.len()
+        };
+        assert_eq!(count(MeshTilt::NONE), 1);
+        assert!(count(MeshTilt::new(-1.5, 0.0)) >= 2, "a pitched mesh across the edge must be copied");
+    }
+
+    /// Asymmetric test mesh: an L of two triangles at different heights and sides.
+    fn asym_frame(cell: CellId, pos: [f32; 3], yaw: f32, tilt: MeshTilt, mirror: bool, flags: u32) -> (MeshGpuFrame, BuiltBvh) {
+        let mut tris = vec![
+            tri([0.0, 0.0, 0.0], [0.4, 0.0, 0.0], [0.0, 0.25, 0.0]),
+            tri([0.0, 0.0, 0.1], [0.0, -0.1, 0.5], [0.3, 0.0, 0.3]),
+        ];
+        for t in &mut tris {
+            t.normals = [crate::math::oct_encode_snorm16(normalize3(cross3(t.e1, t.e2))); 3];
+        }
+        let bvh = build_bvh(&tris);
+        let mut frame = MeshGpuFrame::new();
+        let (root, count) = append_bvh_to_frame(&mut frame, &bvh);
+        frame.instances.push(make_gpu_mesh_inst_tilted(cell, pos, yaw, tilt, 1.0, mirror, root, count, 0, bvh.aabb_min, bvh.aabb_max, 0, flags));
+        (frame, bvh)
+    }
+
+    #[test]
+    fn cpu_twin_hits_tilted_triangles_where_the_axes_put_them() {
+        let mut s = 21u32;
+        for i in 0..100 {
+            let (yaw, tilt, mirror) = (lcg(&mut s) * 6.0, MeshTilt::new(lcg(&mut s) * 2.0 - 1.0, lcg(&mut s) * 2.0 - 1.0), i % 2 == 0);
+            let pos = [0.5, 0.5, 0.3];
+            let (frame, bvh) = asym_frame(0, pos, yaw, tilt, mirror, 0);
+            let axes = mesh_axes(yaw, tilt, mirror);
+            for (ti, t) in bvh.tris.iter().enumerate() {
+                // Aim at the triangle's centroid from 2 cells away along its normal side.
+                let c = t.centroid();
+                let p = [0, 1, 2].map(|k| pos[k] + c[0] * axes[0][k] + c[1] * axes[1][k] + c[2] * axes[2][k]);
+                let n = normalize3(cross3(t.e1, t.e2));
+                let nc = [0, 1, 2].map(|k| n[0] * axes[0][k] + n[1] * axes[1][k] + n[2] * axes[2][k]);
+                let o = [p[0] + nc[0] * 2.0, p[1] + nc[1] * 2.0, p[2] + nc[2] * 2.0];
+                let d = [-nc[0], -nc[1], -nc[2]];
+                let hit = cpu_ray_mesh_in_cell(&frame, 0, o, d, 10.0).expect("tilted triangle missed");
+                assert_eq!(hit.tri_idx as usize, ti);
+                assert!((hit.t - 2.0).abs() < 1e-3, "t = {}", hit.t);
+                // The shading normal faces the ray and is the rotated triangle normal.
+                assert!(close(hit.normal, nc, 1e-3));
+            }
+        }
+    }
+
+    #[test]
+    fn view_model_is_one_instance_seen_only_by_the_view_model_test() {
+        let world = test_world();
+        let cell = world.meta.spawn.cell;
+        // At the cell edge and partly outside it: never copied, never culled.
+        let mut frame = MeshGpuFrame::new();
+        let bvh = build_bvh(&[tri([0.0, -0.2, 0.0], [0.0, 0.2, 0.0], [0.0, 0.0, 0.4])]);
+        let (root, count) = append_bvh_to_frame(&mut frame, &bvh);
+        place_view_model_instance(&mut frame, cell, [1.1, 0.5, 0.6], 0.0, MeshTilt::NONE, true, 1.0, root, count, 0, bvh.aabb_min, bvh.aabb_max, 4);
+        assert_eq!(frame.instances.len(), 1);
+        let inst = frame.instances[0];
+        assert_eq!(inst.cell, cell);
+        assert_eq!(inst.meta[2], INST_FLAG_VIEWMODEL | INST_FLAG_MIRRORED);
+        assert!(inst.cell_aabb_max[0] > 1.0);
+        // An ordinary placement in the same spot would be copied east and culled by nothing.
+        let mut ordinary = MeshGpuFrame::new();
+        place_bvh_instance_in_world(&mut ordinary, &world, root, count, 0, bvh.aabb_min, bvh.aabb_max, 4, Pose::new(cell, 0.95, 0.5, 0.0), 0.0, 1.0, false);
+        assert!(ordinary.instances.len() >= 2);
+
+        let (o, d) = ([0.5, 0.5, 0.7], [1.0, 0.0, 0.0]);
+        assert!(cpu_ray_mesh_in_cell(&frame, cell, o, d, 10.0).is_none(), "the world tracer must skip view models");
+        let hit = cpu_ray_view_model(&frame, &[], cell, o, d).expect("view model within reach");
+        assert!((hit.t - 0.6).abs() < 1e-4);
+        assert!(cpu_ray_view_model(&frame, &[], cell + 1, o, d).is_none(), "only the camera's cell");
+        // Beyond the reach it is not drawn.
+        assert!(cpu_ray_view_model(&frame, &[], cell, [1.1 - VIEW_MODEL_REACH - 0.01, 0.5, 0.7], d).is_none());
+    }
+
+    #[test]
+    fn view_model_cutouts_read_the_large_texture_array() {
+        // A view-model quad facing -x whose large layer 0 is transparent for u < 0.5.
+        let world = test_world();
+        let cell = world.meta.spawn.cell;
+        let mut a = tri([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 1.0, 1.0]);
+        let mut b = tri([0.0, 0.0, 0.0], [0.0, 1.0, 1.0], [0.0, 0.0, 1.0]);
+        for (t, uvs) in [(&mut a, [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]), (&mut b, [[0.0, 0.0], [1.0, 1.0], [0.0, 1.0]])] {
+            t.tex_layer = crate::mesh_texture::MESH_TEX_LARGE_BIT;
+            t.material = crate::math::pack_tri_material(0.0, 0.5);
+            t.uv01 = [uvs[0][0], uvs[0][1], uvs[1][0], uvs[1][1]];
+            t.uv2 = [uvs[2][0], uvs[2][1], 0.0, 0.0];
+        }
+        let n = crate::mesh_texture::LARGE_MESH_TEX_SIZE as usize;
+        let mut layer = vec![255u8; n * n * 4];
+        for y in 0..n {
+            for x in 0..n / 2 {
+                layer[(y * n + x) * 4 + 3] = 0;
+            }
+        }
+        let large = vec![layer];
+        let bvh = build_bvh(&[a, b]);
+        let mut frame = MeshGpuFrame::new();
+        let (root, count) = append_bvh_to_frame(&mut frame, &bvh);
+        place_view_model_instance(&mut frame, cell, [0.9, 0.0, 0.0], 0.0, MeshTilt::NONE, false, 1.0, root, count, 0, bvh.aabb_min, bvh.aabb_max, 4);
+        let d = [1.0, 0.0, 0.0];
+        let at = |y: f32| [0.5, y, 0.5];
+        // Without the large array only the base alpha counts: both halves are hit.
+        assert!(cpu_ray_view_model(&frame, &[], cell, at(0.25), d).is_some());
+        assert!(cpu_ray_view_model(&frame, &[], cell, at(0.75), d).is_some());
+        // With it the transparent half is cut out, as on the GPU.
+        assert!(cpu_ray_view_model_layers(&frame, &[], &large, cell, at(0.25), d).is_none(), "transparent large texel was hit");
+        assert!(cpu_ray_view_model_layers(&frame, &[], &large, cell, at(0.75), d).is_some(), "opaque large texel was missed");
     }
 
     #[test]

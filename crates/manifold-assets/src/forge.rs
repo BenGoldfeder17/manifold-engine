@@ -28,7 +28,7 @@
 use crate::catalog_io;
 use crate::gltf_mesh::{
     AnimChannel, AnimationClip, ChannelValues, CoordSpace, MeshAsset, MeshNode, PartBuilder,
-    load_gltf_path,
+    MeshImportOptions, load_gltf_path_with_options,
 };
 use crate::materials::{MaterialAssetDef, builtin_material_defs};
 use crate::math::{QUAT_IDENTITY, normalize3, quat_from_axis_angle};
@@ -487,6 +487,10 @@ pub struct MeshRecipe {
     /// Must be `true` for a recipe whose id is a built-in mesh (it then replaces that mesh).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub replace_builtin: bool,
+    /// `1024`: part textures larger than 256 on a side stay at `1024x1024` in the large texture
+    /// array instead of being resampled to `256x256` (the default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub texture_size: Option<u32>,
     #[serde(default)]
     pub nodes: Vec<MeshNodeRecipe>,
     #[serde(default)]
@@ -657,7 +661,11 @@ impl MeshRecipe {
 
         let mut builders: Vec<PartBuilder> = (0..nodes.len()).map(PartBuilder::new).collect();
         let mut textures: Vec<Vec<u8>> = Vec::new();
+        let mut large_textures: Vec<Vec<u8>> = Vec::new();
         let mut texture_paths: Vec<PathBuf> = Vec::new();
+        // Layer value of each entry of `texture_paths` (large layers carry MESH_TEX_LARGE_BIT).
+        let mut path_layers: Vec<u32> = Vec::new();
+        let large_wanted = self.texture_size.is_some_and(|s| s >= crate::mesh_texture::LARGE_MESH_TEX_SIZE);
 
         for (pi, part) in self.parts.iter().enumerate() {
             let node_idx = *name_to_idx.get(&part.node).ok_or_else(|| {
@@ -679,16 +687,25 @@ impl MeshRecipe {
                 Some(t) => {
                     let path = resolve_asset_path(base, t);
                     match texture_paths.iter().position(|p| *p == path) {
-                        Some(i) => i as u32,
+                        Some(i) => path_layers[i],
                         None => {
-                            if textures.len() >= crate::starter::MAX_MESH_TEXTURE_LAYERS {
+                            if textures.len() + large_textures.len() >= crate::starter::MAX_MESH_TEXTURE_LAYERS {
                                 return Err(format!("mesh recipe '{slug}' uses too many textures"));
                             }
-                            textures.push(load_rgba_256(&path).map_err(|e| {
-                                format!("part #{pi} texture '{t}': {e}")
-                            })?);
+                            let err = |e: String| format!("part #{pi} texture '{t}': {e}");
+                            let layer = match large_wanted.then(|| load_rgba_large(&path)).transpose().map_err(err)? {
+                                Some(Some(big)) => {
+                                    large_textures.push(big);
+                                    (large_textures.len() - 1) as u32 | crate::mesh_texture::MESH_TEX_LARGE_BIT
+                                }
+                                _ => {
+                                    textures.push(load_rgba_256(&path).map_err(err)?);
+                                    (textures.len() - 1) as u32
+                                }
+                            };
                             texture_paths.push(path);
-                            (textures.len() - 1) as u32
+                            path_layers.push(layer);
+                            layer
                         }
                     }
                 }
@@ -930,7 +947,15 @@ impl MeshRecipe {
             self.description.clone()
         };
 
-        Ok(MeshAsset::finish_full(
+        // Any positive height up to 4 cells (small parts stay small); nonsense gets the default.
+        let height = if self.target_height.is_finite() && self.target_height > 0.0 {
+            self.target_height.min(4.0)
+        } else {
+            default_target_height()
+        };
+        let options = MeshImportOptions::target_height(height)
+            .with_texture_size(self.texture_size.unwrap_or(crate::bvh::MESH_TEX_SIZE));
+        Ok(MeshAsset::finish_full_with_options(
             slug,
             &self.category,
             desc,
@@ -939,9 +964,25 @@ impl MeshRecipe {
             parts,
             animations,
             textures,
-            self.target_height.clamp(0.10, 4.0),
-        ))
+            options,
+        )
+        .with_large_textures(large_textures))
     }
+}
+
+/// Load an image as a `1024x1024` large layer (area filter) when it is larger than 256 on a
+/// side; `None` for smaller images (they stay `256x256` layers).
+fn load_rgba_large(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    let im = image::open(path).map_err(|e| format!("open '{}': {e}", path.display()))?.to_rgba8();
+    if im.width().max(im.height()) <= crate::bvh::MESH_TEX_SIZE {
+        return Ok(None);
+    }
+    Ok(Some(crate::mesh_texture::resample_rgba_box(
+        im.width(),
+        im.height(),
+        im.as_raw(),
+        crate::mesh_texture::LARGE_MESH_TEX_SIZE,
+    )))
 }
 
 /// Pyramid with a `wx x wy` rectangular base centred at `(pos.x, pos.y)` on `z = pos.z`.
@@ -1514,6 +1555,7 @@ pub fn mesh_recipe_from_template(
         description: desc,
         target_height: target_height.unwrap_or(default_h),
         replace_builtin: false,
+        texture_size: None,
         nodes,
         parts,
     })
@@ -2727,10 +2769,29 @@ pub fn import_mesh_file(
     target_height: f32,
     force: bool,
 ) -> Result<(PathBuf, MeshAsset), String> {
+    import_mesh_file_with_options(
+        mesh_path,
+        assets_dir,
+        slug,
+        &MeshImportOptions::target_height(target_height),
+        force,
+    )
+}
+
+/// Like [`import_mesh_file`], with explicit sizing and origin options. They are recorded in the
+/// mesh's `assets/assets.toml` entry (`real_scale`, `scale`, `keep_origin`) so the registry
+/// loads the written file the same way; the file keeps the authored coordinates.
+pub fn import_mesh_file_with_options(
+    mesh_path: &Path,
+    assets_dir: &Path,
+    slug: &str,
+    options: &MeshImportOptions,
+    force: bool,
+) -> Result<(PathBuf, MeshAsset), String> {
     let id = sanitize_slug(slug)?;
     check_builtin_collision(BuiltinKind::Mesh, &id, force)?;
     ensure_catalogs_readable(assets_dir)?;
-    let mut loaded = load_gltf_path(&id, mesh_path, target_height)?;
+    let mut loaded = load_gltf_path_with_options(&id, mesh_path, options)?;
     loaded.category = "imported".into();
     loaded.description = format!("Imported glTF 2.0 3D model '{}'", title_case(&id));
 
@@ -3321,6 +3382,8 @@ pub fn create_level_asset(
                 audio_asset: None,
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "vault_showcase".into(),
@@ -3335,6 +3398,8 @@ pub fn create_level_asset(
                 audio_asset: None,
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
         ],
         npcs: vec![BlueprintNpcDef {
@@ -3565,6 +3630,8 @@ pub fn studio_preview_blueprint(mesh_id: Option<&str>, material_slug: Option<&st
             audio_asset: None,
             tag: None,
             physics: ActorPhysicsDef::default(),
+            pitch_deg: 0.0,
+            roll_deg: 0.0,
         });
     } else {
         // Material preview: display a sculptural pedestal to show glossy bounces & GI
@@ -3581,6 +3648,8 @@ pub fn studio_preview_blueprint(mesh_id: Option<&str>, material_slug: Option<&st
             audio_asset: None,
             tag: None,
             physics: ActorPhysicsDef::default(),
+            pitch_deg: 0.0,
+            roll_deg: 0.0,
         });
     }
 
@@ -3841,14 +3910,19 @@ fn ensure_catalogs_readable(assets_dir: &Path) -> Result<(), String> {
 
 fn upsert_mesh_in_manifest(assets_dir: &Path, asset: &MeshAsset) -> Result<(), String> {
     let mut m = load_or_default_manifest(assets_dir)?;
-    let entry = MeshManifestEntry {
+    let mut entry = MeshManifestEntry {
         id: asset.id.clone(),
         category: asset.category.clone(),
         path: format!("meshes/{}.glb", asset.id),
         target_height: asset.target_height,
         animated: asset.is_animated(),
         description: asset.description.clone(),
+        real_scale: false,
+        scale: None,
+        keep_origin: false,
+        texture_size: None,
     };
+    entry.set_import_options(&asset.import);
     if let Some(slot) = m.meshes.iter_mut().find(|e| e.id == entry.id) {
         *slot = entry;
     } else {

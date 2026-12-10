@@ -93,6 +93,7 @@ fn render(ctx: &GpuContext, reg: &AssetRegistry, world: &World, with_wall: bool,
             scale: 1.0,
             anim_time: 0.0,
             highlighted: false,
+            ..Default::default()
         }]
     } else {
         vec![]

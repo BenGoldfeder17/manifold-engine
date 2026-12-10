@@ -19,12 +19,44 @@ struct RenderUniforms {
   sky_horizon: vec4<f32>,
   sun_dir: vec4<f32>,
   sun_color: vec4<f32>,
+  // x = decal kinds in `decal_rects` (with NONE), y = placed decals after them, zw unused
+  vfx_counts: vec4<u32>,
   view_player: vec4<u32>,
 }
 
 struct AtlasRectGpu {
   uv: vec4<f32>,
   placement: vec4<f32>,
+}
+
+// One 64-byte record of the decal buffer (`decal_rects`, binding 11). First the decal table,
+// `u.vfx_counts.x` entries (one per decal id): ids.x = wet (0/1), b = atlas UV rect, c = floor
+// placement (u0, u1, v0, v1), d = (emissive strength, wet tint, 0, 0). Then `u.vfx_counts.y`
+// placed decals sorted by cell: ids = (cell, surface code | decal id << 8, 0, 0), b = (centre u,
+// centre v, half width, half height), c = (cos rotation, sin rotation, 0, 0), d = tint rgb +
+// opacity (`Renderer::upload_placed_decals`).
+struct DecalRecord {
+  ids: vec4<u32>,
+  b: vec4<f32>,
+  c: vec4<f32>,
+  d: vec4<f32>,
+}
+
+// First index in the placed-decal range `[first, first + count)` of `decal_rects` whose cell is
+// >= `cell` (the range is sorted by cell).
+fn placed_decal_lower_bound(cell: u32, first: u32, count: u32) -> u32 {
+  var lo = first;
+  var hi = first + count;
+  for (var it: u32 = 0u; it < 32u; it = it + 1u) {
+    if (lo >= hi) { break; }
+    let mid = lo + (hi - lo) / 2u;
+    if (decal_rects[mid].ids.x < cell) {
+      lo = mid + 1u;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
 }
 
 struct GpuDynamicLight {
@@ -55,13 +87,17 @@ struct CustomPbrSlots {
 @group(0) @binding(8) var t_decor_atlas: texture_2d<f32>;
 @group(0) @binding(9) var<storage, read> decor_rects: array<AtlasRectGpu>;
 @group(0) @binding(10) var t_decal_atlas: texture_2d<f32>;
-@group(0) @binding(11) var<storage, read> decal_rects: array<AtlasRectGpu>;
+@group(0) @binding(11) var<storage, read> decal_rects: array<DecalRecord>;
 @group(0) @binding(12) var t_g_pos_t: texture_2d<f32>;
 @group(0) @binding(13) var t_g_ids: texture_2d<u32>;
 @group(0) @binding(14) var t_g_norm_mot: texture_2d<f32>;
 @group(0) @binding(15) var<storage, read> dyn_lights: array<GpuDynamicLight>;
 @group(0) @binding(16) var t_custom_pbr: texture_2d_array<f32>;
 @group(0) @binding(17) var<uniform> custom_pbr_slots: CustomPbrSlots;
+// Repeat + trilinear sampler for mesh base-colour textures (primary hits only, outside the ray walk).
+@group(0) @binding(18) var s_mesh_tex: sampler;
+// Large (1024x1024) mesh texture layers, for triangles whose tex_layer has MESH_TEX_LARGE_BIT.
+@group(0) @binding(19) var t_mesh_tex_large: texture_2d_array<f32>;
 
 struct VsOut {
   @builtin(position) pos: vec4<f32>,
@@ -107,6 +143,53 @@ fn light_flicker_level(light_kind: u32, cell_id: u32, time: f32) -> f32 {
 
 fn srgb_to_lin(c: vec3<f32>) -> vec3<f32> {
   return pow(max(c, vec3<f32>(0.0)), vec3<f32>(2.2));
+}
+
+// Mip bias of mesh base-colour textures: slightly sharper than the footprint asks, since TSR
+// accumulates jittered samples over frames. Chosen by eye on a receding tiled floor: -0.5 left a
+// faint moire far away, 0 looked no cleaner than -0.25 but slightly softer mid-distance.
+const MESH_TEX_LOD_BIAS: f32 = -0.25;
+
+// Primary ray direction `d` (camera chart) in the hit cell's chart, using the portal rotation and
+// mirror the G-buffer recorded (the same transform the lighting's incident direction uses).
+fn dir_in_hit_chart(d: vec3<f32>, rot_code: u32, flip_x: bool) -> vec3<f32> {
+  var xy = d.xy;
+  if (flip_x) { xy.x = -xy.x; }
+  if (rot_code == 1u) {
+    xy = vec2<f32>(-xy.y, xy.x);
+  } else if (rot_code == 2u) {
+    xy = -xy;
+  } else if (rot_code == 3u) {
+    xy = vec2<f32>(xy.y, -xy.x);
+  }
+  return vec3<f32>(xy, d.z);
+}
+
+// Mip level of a `tdim`-texel mesh texture at a primary hit: texels per cell along the surface
+// (sqrt of UV area over local area, times the texture size, times local units per cell from the
+// instance's cell-to-local rows) times the pixel footprint in cells, stretched by the view angle
+// (geometric mean of the two footprint axes, 1 and 1/cos), plus MESH_TEX_LOD_BIAS. No dpdx/dpdy.
+fn mesh_tex_lod(inst: GpuMeshInst, tri: GpuMeshTri, tdim: f32, footprint: f32, cos_view: f32) -> f32 {
+  let duv1 = tri.uv01.zw - tri.uv01.xy;
+  let duv2 = tri.uv2.xy - tri.uv01.xy;
+  let uv_area = abs(duv1.x * duv2.y - duv1.y * duv2.x);
+  let geo_area = length(cross(tri.e1, tri.e2));
+  let local_per_cell = length(inst.c2l_row0.xyz);
+  let texels_per_cell = sqrt(uv_area / max(geo_area, 1.0e-20)) * tdim * local_per_cell;
+  let texels_per_px = texels_per_cell * footprint / sqrt(clamp(cos_view, 0.02, 1.0));
+  return log2(max(texels_per_px, 1.0e-6)) + MESH_TEX_LOD_BIAS;
+}
+
+// Filtered base-colour texel (sRGB-encoded rgb, alpha) of a textured mesh triangle at `uv`.
+fn mesh_base_texel(inst: GpuMeshInst, tri: GpuMeshTri, uv: vec2<f32>, footprint: f32, cos_view: f32) -> vec4<f32> {
+  if (mesh_tri_is_large(tri)) {
+    let tdim = f32(textureDimensions(t_mesh_tex_large).x);
+    let lod = mesh_tex_lod(inst, tri, tdim, footprint, cos_view);
+    return textureSampleLevel(t_mesh_tex_large, s_mesh_tex, uv, mesh_tri_layer(tri), lod);
+  }
+  let tdim = f32(textureDimensions(t_mesh_tex).x);
+  let lod = mesh_tex_lod(inst, tri, tdim, footprint, cos_view);
+  return textureSampleLevel(t_mesh_tex, s_mesh_tex, uv, mesh_tri_layer(tri), lod);
 }
 
 fn sky_noise2(p: vec2<f32>) -> f32 {
@@ -279,6 +362,8 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
   var metallic = 0.0;
   var emissive = vec3<f32>(0.0);
   var shade_n = geom_n;
+  // A view-model hit may lie beyond a wall: no shadow or bounce rays from it (see below).
+  var hit_view_model = false;
 
   if (hit_surf == SURF_MESH) {
     // Unpack the mesh payload (see gbuffer.wgsl) and recompute the barycentrics from the hit
@@ -296,7 +381,10 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
     // Base colour and texture are both sRGB-encoded albedo (decoded once, in the resolve pass).
     var col = unpack_rgba8_wgsl(tri.rgba).rgb;
     if (mesh_tri_has_texture(tri)) {
-      let tcol = textureLoad(t_mesh_tex, mesh_texel(mesh_tri_uv(tri, bary.x, bary.y)), i32(tri.tex_layer), 0);
+      let flip = hit_mirrored != ((u.mode_flags.w & 1u) != 0u);
+      let d_hit = dir_in_hit_chart(primary_dir, (ids.x >> 22u) & 3u, flip);
+      let cos_view = abs(dot(geom_n, normalize(d_hit)));
+      let tcol = mesh_base_texel(inst, tri, mesh_tri_uv(tri, bary.x, bary.y), footprint, cos_view);
       col = col * tcol.rgb;
     }
     rough = clamp(f32(tri.rough_emit & 0xFFFFu) / 65535.0, 0.05, 0.98);
@@ -324,23 +412,19 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
     if ((inst.inst_info.z & 2u) != 0u) {
       emissive = emissive + vec3<f32>(0.12, 0.55, 0.95);
     }
+    hit_view_model = (inst.inst_info.z & INST_FLAG_VIEWMODEL) != 0u;
   } else if (hit_surf == SURF_SPRITE) {
-    let sp = sprites[min(hit_index, u32(MAX_SPRITES - 1))];
+    let sp = sprites[min(hit_index | (((hit_extra >> 10u) & 0xFFu) << 8u), max(u.counts.z, 1u) - 1u)];
     let facing = (hit_extra >> 8u) & 3u;
     let u_sp = f32(hit_part) / 255.0;
     let v_sp = f32(hit_extra & 0xFFu) / 255.0;
-    let row = sprite_kind(sp) * 3u + facing;
-    let col_idx = sprite_frame(sp) & 3u;
-    let sp_dim = vec2<i32>(textureDimensions(t_sprite_atlas));
-    let tw = sp_dim.x / 4;
-    let th_px = sp_dim.y / SPRITE_ATLAS_ROWS;
-    let px = clamp(i32(col_idx) * tw + i32(u_sp * f32(tw)), 0, sp_dim.x - 1);
-    let py = clamp(i32(row) * th_px + i32(v_sp * f32(th_px)), 0, sp_dim.y - 1);
-    let texel = textureLoad(t_sprite_atlas, vec2<i32>(px, py), 0);
-    albedo = texel.rgb;
+    let texel = textureLoad(t_sprite_atlas, sprite_atlas_texel(sprite_kind(sp), facing, sprite_frame(sp), u_sp, v_sp), 0);
+    // Per-sprite tint (white = unchanged) colours both the albedo and the glow.
+    let tinted = texel.rgb * sprite_tint(sp);
+    albedo = tinted;
     rough = 0.75;
     gloss = 0.05;
-    emissive = srgb_to_lin(texel.rgb) * sp.shape.z * 1.6;
+    emissive = srgb_to_lin(tinted) * sp.shape.z * 1.6;
   } else {
     let uvm = surface_uv_and_mat(c, hit_surf, hit_pos, geom_n, hit_index);
     let lk = cell_light(c);
@@ -424,30 +508,80 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
       }
     }
 
-    // Floor decal, reflective puddle, ice patch, oil slick, jump chevron & glowing rune overlay (28 built-in decals)
+    // Floor decal of the cell (`Cell::decal`): reflective puddle, ice patch, oil slick, jump chevron,
+    // glowing rune and any decal added from data. Wet and glow come from the decal table.
     if (hit_surf == SURF_FLOOR) {
       let dcl = cell_decal(c);
-      if (dcl > 0u && dcl < 28u) {
+      if (dcl > 0u && dcl < u.vfx_counts.x) {
         let dr = decal_rects[dcl];
-        let pl = dr.placement;
+        let pl = dr.c;
         if (uvm.x >= pl.x && uvm.x <= pl.y && uvm.y >= pl.z && uvm.y <= pl.w) {
           let lu = (uvm.x - pl.x) / max(pl.y - pl.x, 1.0e-4);
           let lv = (uvm.y - pl.z) / max(pl.w - pl.z, 1.0e-4);
-          let auv = vec2<f32>(mix(dr.uv.x, dr.uv.z, lu), mix(dr.uv.y, dr.uv.w, lv));
+          let auv = vec2<f32>(mix(dr.b.x, dr.b.z, lu), mix(dr.b.y, dr.b.w, lv));
           let ddim = vec2<i32>(textureDimensions(t_decal_atlas));
           let dp = clamp(vec2<i32>(auv * vec2<f32>(ddim)), vec2<i32>(0), ddim - vec2<i32>(1));
           let dtex = textureLoad(t_decal_atlas, dp, 0);
-          if ((dcl == DECAL_PUDDLE || dcl == DECAL_OIL_SLICK || dcl == DECAL_ICE_PATCH) && dtex.a > 0.1) {
+          let look = vec3<f32>(dr.d.x, f32(dr.ids.x), dr.d.y);
+          if (look.y > 0.5 && dtex.a > 0.1) {
             let wet = dtex.a;
-            albedo = mix(albedo * 0.72, dtex.rgb * 0.65, select(0.0, 0.55, dcl != DECAL_PUDDLE) * wet);
+            albedo = mix(albedo * 0.72, dtex.rgb * 0.65, look.z * wet);
             rough = mix(rough, 0.03, wet);
             gloss = mix(gloss, 0.85, wet);
             shade_n = normalize(mix(shade_n, vec3<f32>(0.0, 0.0, 1.0), wet * 0.92));
           } else {
             albedo = mix(albedo, dtex.rgb, dtex.a * 0.88);
-            if (dcl == DECAL_RUNE_CIRCLE || dcl == DECAL_SUMMON_SIGIL || dcl == DECAL_ENERGY_SCORCH || dcl == DECAL_ACID_POOL || dcl == DECAL_JUMP_CHEVRON || dcl == DECAL_MAGIC_ARRAY) {
-              emissive = emissive + srgb_to_lin(dtex.rgb) * dtex.a * 2.0;
+            if (look.x > 0.0) {
+              emissive = emissive + srgb_to_lin(dtex.rgb) * dtex.a * look.x;
             }
+          }
+        }
+      }
+    }
+
+    // Placed decals (bullet holes, blood, scorch marks) on this cell's floor, ceiling or walls:
+    // binary-search the cell's run of the sorted list and blend every decal covering the hit.
+    let placed_count = u.vfx_counts.y;
+    let on_wall = hit_surf == SURF_WALL && hit_index < 4u;
+    if (placed_count > 0u && (hit_surf == SURF_FLOOR || hit_surf == SURF_CEIL || on_wall)) {
+      var code = 0u;
+      if (hit_surf == SURF_CEIL) { code = 1u; } else if (on_wall) { code = 2u + hit_index; }
+      let kinds = u.vfx_counts.x;
+      let end = kinds + placed_count;
+      let first = placed_decal_lower_bound(hit_cell, kinds, placed_count);
+      let ddim = vec2<i32>(textureDimensions(t_decal_atlas));
+      for (var k: u32 = 0u; k < MAX_DECALS_PER_CELL; k = k + 1u) {
+        let idx = first + k;
+        if (idx >= end) { break; }
+        let pd = decal_rects[idx];
+        if (pd.ids.x != hit_cell) { break; }
+        let did = pd.ids.y >> 8u;
+        if ((pd.ids.y & 0xFFu) != code || did == 0u || did >= kinds) { continue; }
+        // Offset from the centre as seen from inside the cell (walls and ceilings are seen from
+        // the side that runs their first coordinate the other way), turned by -rotation.
+        var dlt = uvm.xy - pd.b.xy;
+        if (code != 0u) { dlt.x = -dlt.x; }
+        let lx = (pd.c.x * dlt.x + pd.c.y * dlt.y) / pd.b.z;
+        let ly = (pd.c.x * dlt.y - pd.c.y * dlt.x) / pd.b.w;
+        if (abs(lx) > 1.0 || abs(ly) > 1.0) { continue; }
+        let kd = decal_rects[did];
+        let auv = vec2<f32>(mix(kd.b.x, kd.b.z, 0.5 + 0.5 * lx), mix(kd.b.y, kd.b.w, 0.5 - 0.5 * ly));
+        let dp = clamp(vec2<i32>(auv * vec2<f32>(ddim)), vec2<i32>(0), ddim - vec2<i32>(1));
+        let dtex = textureLoad(t_decal_atlas, dp, 0);
+        let col = dtex.rgb * pd.d.rgb;
+        let a = dtex.a * pd.d.w;
+        if (kd.ids.x != 0u) {
+          // Wet decal: smooth and glossy where it covers, keeping a share of its colour.
+          if (a > 0.1) {
+            albedo = mix(albedo * 0.72, col * 0.65, kd.d.y * a);
+            rough = mix(rough, 0.03, a);
+            gloss = mix(gloss, 0.85, a);
+            shade_n = normalize(mix(shade_n, geom_n, a * 0.92));
+          }
+        } else {
+          albedo = mix(albedo, col, a);
+          if (kd.d.x > 0.0) {
+            emissive = emissive + srgb_to_lin(col) * a * kd.d.x;
           }
         }
       }
@@ -547,8 +681,10 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
   let quality = u.mode_flags.x;
   let pixel_seed = hash_u32(u32(ip.x) + u32(ip.y) * 4099u, u.mode_flags.z * 7919u + 17u);
 
-  // If quality == 0 (Off), evaluate analytical unshadowed ceiling lights without secondary rays
-  if (quality == 0u) {
+  // If quality == 0 (Off), evaluate analytical unshadowed ceiling lights without secondary rays.
+  // View models always take this path (plus the flashlight and dynamic lights above, and an
+  // unshadowed sun term under open sky).
+  if (quality == 0u || hit_view_model) {
     for (var li: i32 = 0; li < LIGHTS_PER_CELL; li = li + 1) {
       let lsrc = c.light_src[li];
       if (lsrc == NO_CELL || lsrc >= u.counts.y) { continue; }
@@ -564,6 +700,17 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
       let rad = light_lin * (linfo.w * flick * 1.65 / (0.75 + 0.50 * ldist * ldist));
       diff_irrad = diff_irrad + rad * (ndl * diff_energy);
       spec_accum = spec_accum + rad * ggx_specular(shade_n, view_dir, ldir, f0, rough);
+    }
+    // A view model under open sky gets the sun, unshadowed (it casts no rays of its own), with
+    // the weight the sun shadow job gives an unoccluded hit.
+    if (hit_view_model && sky_on && cell_ceil_mat(c) == MAT_SKY) {
+      let sdir = normalize(u.sun_dir.xyz);
+      let ndl = max(dot(shade_n, sdir), 0.0);
+      if (ndl > 0.0 && sdir.z > 0.01) {
+        let sun_w = srgb_to_lin(u.sun_color.rgb) * (u.sky_zenith.w * 1.15);
+        diff_irrad = diff_irrad + sun_w * (ndl * diff_energy);
+        spec_accum = spec_accum + sun_w * ggx_specular(shade_n, view_dir, sdir, f0, rough);
+      }
     }
     out.diff_irrad = vec4<f32>(diff_irrad, hit_t);
     out.spec_emissive = vec4<f32>(spec_accum + emissive, 1.0);
@@ -741,7 +888,9 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
         if (inst.cell != r_cell) { scan_done = true; break; }
         inst_cursor = inst_cursor + 1u;
         let limit_t = min(cur_step.best_t, max(r_tmax - r_t, 0.0));
-        if (ray_aabb_overlap(r_o, r_d, inst.cell_aabb_min, inst.cell_aabb_max, limit_t)) {
+        // View models exist only for the camera's primary rays: no shadow, reflection or GI.
+        if ((inst.inst_info.z & INST_FLAG_VIEWMODEL) == 0u
+            && ray_aabb_overlap(r_o, r_d, inst.cell_aabb_min, inst.cell_aabb_max, limit_t)) {
           active_inst = idx;
           bvh_node = inst.bvh_root;
           local_o = vec3<f32>(

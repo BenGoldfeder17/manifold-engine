@@ -15,6 +15,10 @@
 
 pub mod debug_cpu;
 pub mod device;
+mod readback;
+
+pub use debug_cpu::{CpuPrimaryHit, trace_primary_with_meshes};
+pub use readback::{GBufferReadback, GBufferSample};
 
 pub use debug_cpu::{render_cpu_preview_png, render_unfolded_map_png};
 pub use device::{
@@ -30,6 +34,9 @@ use manifold_assets::{
     AtlasRect, GpuBvhNode, GpuMeshInst, GpuMeshTri, MESH_TEX_SIZE, MeshGpuFrame, decal_atlas,
     decor_atlas, draw_hud_rgba, materials_wgsl, sprite_atlas,
 };
+use manifold_assets::INST_FLAG_VIEWMODEL;
+use manifold_assets::{AssetRegistry, DecalLook, builtin_decal_look};
+use manifold_core::view::{MAX_DECALS_PER_CELL, MAX_PLACED_DECALS, PlacedDecal};
 use manifold_core::gpu::GpuCell;
 use manifold_core::march::{Surf, march};
 use manifold_core::topo::find_relative_xf;
@@ -267,6 +274,7 @@ struct RenderUniforms {
     sky_horizon: [f32; 4],
     sun_dir: [f32; 4],
     sun_color: [f32; 4],
+    vfx_counts: [u32; 4],
     /// x = [`FrameScene::view_player`].
     view_player: [u32; 4],
 }
@@ -315,6 +323,56 @@ impl From<&AtlasRect> for AtlasRectGpu {
             placement: r.placement,
         }
     }
+}
+
+/// `struct DecalRecord` in `light.wgsl`: one entry of the decal table or one placed decal.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+struct DecalRecordGpu {
+    ids: [u32; 4],
+    b: [f32; 4],
+    c: [f32; 4],
+    d: [f32; 4],
+}
+
+/// The decal table records (UV rect, floor placement, look) of a decal atlas's entries.
+fn decal_table_records(rects: &[AtlasRect], looks: &[DecalLook]) -> Vec<DecalRecordGpu> {
+    rects
+        .iter()
+        .zip(looks)
+        .map(|(r, l)| DecalRecordGpu {
+            ids: [l.wet as u32, 0, 0, 0],
+            b: r.uv,
+            c: r.placement,
+            d: [l.emissive, l.wet_tint, 0.0, 0.0],
+        })
+        .collect()
+}
+
+/// Records of the placed decals to draw: those with a decal id in the table (`1..kinds`),
+/// sorted by cell (stable), at most [`MAX_DECALS_PER_CELL`] per cell (the first in list order)
+/// and [`MAX_PLACED_DECALS`] in all. Returns the records and how many decals were left out.
+fn placed_decal_records(decals: &[PlacedDecal], kinds: u32) -> (Vec<DecalRecordGpu>, usize) {
+    let mut sorted: Vec<&PlacedDecal> = decals.iter().filter(|d| d.decal != 0 && (d.decal as u32) < kinds).collect();
+    let mut dropped = decals.len() - sorted.len();
+    sorted.sort_by_key(|d| d.cell);
+    let mut out = Vec::with_capacity(sorted.len().min(MAX_PLACED_DECALS));
+    let mut run = (u32::MAX, 0usize);
+    for d in sorted {
+        run = if run.0 == d.cell { (d.cell, run.1 + 1) } else { (d.cell, 1) };
+        if run.1 > MAX_DECALS_PER_CELL || out.len() >= MAX_PLACED_DECALS {
+            dropped += 1;
+            continue;
+        }
+        let (s, c) = d.rotation.sin_cos();
+        out.push(DecalRecordGpu {
+            ids: [d.cell, d.surface.code() | ((d.decal as u32) << 8), 0, 0],
+            b: [d.pos[0], d.pos[1], (d.size[0] * 0.5).max(1.0e-4), (d.size[1] * 0.5).max(1.0e-4)],
+            c: [c, s, 0.0, 0.0],
+            d: d.tint.map(|v| v.clamp(0.0, 1.0)),
+        });
+    }
+    (out, dropped)
 }
 
 struct RenderTargets {
@@ -388,7 +446,7 @@ impl RenderTargets {
             rw,
             rh,
             wgpu::TextureFormat::Rgba16Float,
-            wgpu::TextureUsages::empty(),
+            wgpu::TextureUsages::COPY_SRC, // `Renderer::read_gbuffer`
         );
         let (_diff_tex, diff_irrad_view) = mk(
             "manifold-diff-irrad",
@@ -524,6 +582,10 @@ pub struct Renderer {
     cells_cap: usize,
     cell_count: u32,
     sprites_buf: wgpu::Buffer,
+    /// The frame's sprites as uploaded: the first `MAX_SPRITES` of the list, sorted by cell.
+    sprites_sorted: Vec<GpuSprite>,
+    dropped_sprites: usize,
+    warned_sprite_cap: bool,
     mesh_nodes_buf: wgpu::Buffer,
     mesh_nodes_cap: usize,
     mesh_tris_buf: wgpu::Buffer,
@@ -539,6 +601,13 @@ pub struct Renderer {
     mesh_tex: Option<wgpu::Texture>,
     mesh_tex_capacity: usize,
     mesh_tex_uploaded: usize,
+    /// The large mesh texture array (G-buffer binding 8, lighting binding 19), its layer
+    /// capacity, how many registry layers are in it, and the side its layers are stored at.
+    large_tex_view: wgpu::TextureView,
+    large_tex: Option<wgpu::Texture>,
+    large_tex_capacity: usize,
+    large_tex_uploaded: usize,
+    large_tex_size: u32,
     dyn_lights_buf: wgpu::Buffer,
     dyn_lights_scratch: Vec<GpuDynamicLight>,
     dropped_dyn_lights: usize,
@@ -550,7 +619,20 @@ pub struct Renderer {
     decor_rects_buf: wgpu::Buffer,
     decal_atlas_view: wgpu::TextureView,
     decal_rects_buf: wgpu::Buffer,
+    /// Records the decal buffer holds room for.
+    decal_rects_cap: usize,
+    /// The decal table (one record per decal id), then the placed decals sorted by cell.
+    decal_records: Vec<DecalRecordGpu>,
+    decal_kind_count: u32,
+    /// `AssetRegistry::vfx_revision` of the atlases last uploaded (`None` = built-in atlases).
+    vfx_atlas_revision: Option<u64>,
+    dropped_placed_decals: usize,
+    warned_placed_decal_cap: bool,
+    /// Revision passed to the last [`Renderer::sync_placed_decals`] upload.
+    placed_decals_revision: Option<u64>,
     linear_sampler: wgpu::Sampler,
+    /// Repeat + trilinear sampler for mesh base-colour textures (lighting pass binding 18).
+    mesh_sampler: wgpu::Sampler,
 
     gbuf_bgl: wgpu::BindGroupLayout,
     gbuf_pipe: wgpu::RenderPipeline,
@@ -615,6 +697,17 @@ impl Renderer {
                     },
                     count: None,
                 },
+                // Large (1024x1024) mesh texture array, for alpha cutouts.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let gbuf_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -662,7 +755,8 @@ impl Renderer {
                     binding: 7,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        // Filterable: the mesh base colour is sampled trilinearly (binding 18).
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
                         view_dimension: wgpu::TextureViewDimension::D2Array,
                         multisampled: false,
                     },
@@ -687,6 +781,24 @@ impl Renderer {
                     count: None,
                 },
                 uniform_entry(17),
+                // Repeat + trilinear sampler for mesh base-colour textures (primary hits).
+                wgpu::BindGroupLayoutEntry {
+                    binding: 18,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                // Large (1024x1024) mesh texture array: base colour and alpha cutouts.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 19,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let light_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -844,7 +956,7 @@ impl Renderer {
 
         let dummy_cell = GpuCell::zeroed();
         let cells_buf = create_storage_buf(device, "manifold-cells-buf", bytemuck::bytes_of(&dummy_cell));
-        let dummy_sprites = [GpuSprite::zeroed(); MAX_SPRITES];
+        let dummy_sprites = vec![GpuSprite::zeroed(); MAX_SPRITES];
         let sprites_buf = create_storage_buf(
             device,
             "manifold-sprites-buf",
@@ -875,7 +987,8 @@ impl Renderer {
         let (decal_img, decal_rects) = decal_atlas();
         let decal_atlas_view =
             upload_rgba_tex(device, queue, "manifold-decal-atlas", decal_img.width, decal_img.height, &decal_img.rgba);
-        let decal_gpu: Vec<AtlasRectGpu> = decal_rects.iter().map(AtlasRectGpu::from).collect();
+        let decal_looks: Vec<DecalLook> = (0..decal_rects.len() as u8).map(builtin_decal_look).collect();
+        let decal_gpu = decal_table_records(&decal_rects, &decal_looks);
         let decal_rects_buf = create_storage_buf(
             device,
             "manifold-decal-rects",
@@ -887,6 +1000,7 @@ impl Renderer {
             upload_rgba_tex(device, queue, "manifold-sprite-atlas", sp_img.width, sp_img.height, &sp_img.rgba);
 
         let mesh_tex_view = create_mesh_tex_array(device, queue, &[]);
+        let large_tex_view = empty_large_tex_array(device, queue);
         let dummy_dyn_lights = [GpuDynamicLight::zeroed(); MAX_GPU_DYN_LIGHTS];
         let dyn_lights_buf = create_storage_buf(
             device,
@@ -915,6 +1029,15 @@ impl Renderer {
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             ..Default::default()
         });
+        let mesh_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("manifold-mesh-tex-trilinear"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            ..Default::default()
+        });
 
         let upscaler = Upscaler::new(device, queue, adapter_info.vendor, adapter_info.backend);
 
@@ -928,6 +1051,9 @@ impl Renderer {
             cells_cap: 1,
             cell_count: 1,
             sprites_buf,
+            sprites_sorted: Vec::with_capacity(MAX_SPRITES),
+            dropped_sprites: 0,
+            warned_sprite_cap: false,
             mesh_nodes_buf,
             mesh_nodes_cap: 1,
             mesh_tris_buf,
@@ -940,6 +1066,11 @@ impl Renderer {
             mesh_tex: None,
             mesh_tex_capacity: 0,
             mesh_tex_uploaded: 0,
+            large_tex_view,
+            large_tex: None,
+            large_tex_capacity: 0,
+            large_tex_uploaded: 0,
+            large_tex_size: large_mesh_texture_size_for(&device.limits()),
             dyn_lights_buf,
             dyn_lights_scratch: Vec::new(),
             dropped_dyn_lights: 0,
@@ -951,7 +1082,15 @@ impl Renderer {
             decor_rects_buf,
             decal_atlas_view,
             decal_rects_buf,
+            decal_rects_cap: decal_gpu.len(),
+            decal_kind_count: decal_gpu.len() as u32,
+            decal_records: decal_gpu,
+            vfx_atlas_revision: None,
+            dropped_placed_decals: 0,
+            warned_placed_decal_cap: false,
+            placed_decals_revision: None,
             linear_sampler,
+            mesh_sampler,
             gbuf_bgl,
             gbuf_pipe,
             light_bgl,
@@ -1033,7 +1172,7 @@ impl Renderer {
         if keep <= self.mesh_tex_capacity
             && let Some(tex) = &self.mesh_tex
         {
-            write_layers(queue, tex, &layers[self.mesh_tex_uploaded..keep], self.mesh_tex_uploaded as u32);
+            write_mipped_layers(queue, tex, &layers[self.mesh_tex_uploaded..keep], self.mesh_tex_uploaded as u32, MESH_TEX_SIZE);
             self.mesh_tex_uploaded = keep;
             return;
         }
@@ -1061,11 +1200,11 @@ impl Renderer {
         layers: &[Vec<u8>],
         capacity: usize,
     ) {
-        let (tex, view) = create_layer_array(device, capacity.max(1) as u32);
+        let (tex, view) = create_mesh_layer_array(device, "manifold-mesh-tex-array", MESH_TEX_SIZE, capacity.max(1) as u32);
         if layers.is_empty() {
-            write_layers(queue, &tex, &[vec![255u8; (MESH_TEX_SIZE * MESH_TEX_SIZE * 4) as usize]], 0);
+            write_mipped_layers(queue, &tex, &[vec![255u8; (MESH_TEX_SIZE * MESH_TEX_SIZE * 4) as usize]], 0, MESH_TEX_SIZE);
         } else {
-            write_layers(queue, &tex, layers, 0);
+            write_mipped_layers(queue, &tex, layers, 0, MESH_TEX_SIZE);
         }
         self.mesh_tex_view = view;
         self.mesh_tex = Some(tex);
@@ -1076,6 +1215,114 @@ impl Renderer {
     /// Layers currently in the mesh texture array (uploaded, capacity).
     pub fn mesh_texture_layers(&self) -> (usize, usize) {
         (self.mesh_tex_uploaded, self.mesh_tex_capacity)
+    }
+
+    /// Replace the large mesh texture array with `layers` (`1024x1024` RGBA8 each, normally
+    /// `AssetRegistry::large_mesh_textures`; triangles name them with `MESH_TEX_LARGE_BIT`), with
+    /// full mip chains. On a device where [`large_mesh_texture_size_for`] is 256 every layer is
+    /// stored reduced to `256x256` (area filter): still textured, only less detailed. Layers past
+    /// [`manifold_assets::LARGE_MESH_TEXTURE_LAYERS`] (or the device's array limit) are dropped
+    /// and render untextured. Returns a warning (also printed) when layers were reduced or
+    /// dropped.
+    pub fn upload_large_mesh_textures(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layers: &[Vec<u8>],
+    ) -> Option<String> {
+        let keep = self.large_layers_that_fit(device, layers.len());
+        self.realloc_large_textures(device, queue, &layers[..keep], keep);
+        self.large_texture_warning(device, layers.len(), keep)
+    }
+
+    /// Upload only the large layers added since the last upload (`layers` must start with the
+    /// layers uploaded before, unchanged), growing the array by a quarter when it is full. Same
+    /// warnings as [`Renderer::upload_large_mesh_textures`], given when new layers arrive.
+    pub fn append_large_mesh_textures(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layers: &[Vec<u8>],
+    ) -> Option<String> {
+        let keep = self.large_layers_that_fit(device, layers.len());
+        if self.large_tex.is_none() || keep < self.large_tex_uploaded {
+            return self.upload_large_mesh_textures(device, queue, layers);
+        }
+        if keep == self.large_tex_uploaded {
+            return None;
+        }
+        if keep <= self.large_tex_capacity
+            && let Some(tex) = &self.large_tex
+        {
+            let stored = stored_large_layers(&layers[self.large_tex_uploaded..keep], self.large_tex_size);
+            write_mipped_layers(queue, tex, &stored, self.large_tex_uploaded as u32, self.large_tex_size);
+            self.large_tex_uploaded = keep;
+        } else {
+            let cap = manifold_assets::LARGE_MESH_TEXTURE_LAYERS.min(device.limits().max_texture_array_layers as usize);
+            let capacity = (keep + keep / 4).min(cap).max(keep);
+            self.realloc_large_textures(device, queue, &layers[..keep], capacity);
+        }
+        self.large_texture_warning(device, layers.len(), keep)
+    }
+
+    /// Large layers currently in the large mesh texture array (uploaded, capacity).
+    pub fn large_mesh_texture_layers(&self) -> (usize, usize) {
+        (self.large_tex_uploaded, self.large_tex_capacity)
+    }
+
+    /// Side at which this renderer stores large mesh texture layers (see
+    /// [`large_mesh_texture_size_for`]).
+    pub fn large_mesh_texture_size(&self) -> u32 {
+        self.large_tex_size
+    }
+
+    fn large_layers_that_fit(&self, device: &wgpu::Device, requested: usize) -> usize {
+        requested
+            .min(manifold_assets::LARGE_MESH_TEXTURE_LAYERS)
+            .min(device.limits().max_texture_array_layers as usize)
+    }
+
+    fn realloc_large_textures(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, layers: &[Vec<u8>], capacity: usize) {
+        self.large_tex_size = large_mesh_texture_size_for(&device.limits());
+        if layers.is_empty() {
+            self.large_tex_view = empty_large_tex_array(device, queue);
+            self.large_tex = None;
+            self.large_tex_capacity = 0;
+            self.large_tex_uploaded = 0;
+            return;
+        }
+        let (tex, view) =
+            create_mesh_layer_array(device, "manifold-mesh-tex-large-array", self.large_tex_size, capacity.max(1) as u32);
+        write_mipped_layers(queue, &tex, &stored_large_layers(layers, self.large_tex_size), 0, self.large_tex_size);
+        self.large_tex_view = view;
+        self.large_tex = Some(tex);
+        self.large_tex_capacity = capacity.max(1);
+        self.large_tex_uploaded = layers.len();
+    }
+
+    fn large_texture_warning(&self, device: &wgpu::Device, requested: usize, kept: usize) -> Option<String> {
+        let mut parts = Vec::new();
+        if kept < requested {
+            parts.push(format!(
+                "{requested} large mesh texture layers exceed the large array's {kept} layers; layers {kept}.. are dropped and those triangles render untextured"
+            ));
+        }
+        if kept > 0 && self.large_tex_size < manifold_assets::LARGE_MESH_TEX_SIZE {
+            let l = device.limits();
+            parts.push(format!(
+                "{kept} large mesh texture layer(s) are stored at {s}x{s}: this device offers only the baseline \
+                 limits ({} texture-array layers, {} px textures), so 1024x1024 detail is not kept",
+                l.max_texture_array_layers,
+                l.max_texture_dimension_2d,
+                s = self.large_tex_size
+            ));
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        let msg = parts.join("; ");
+        eprintln!("manifold-render: warning: {msg}");
+        Some(msg)
     }
 
     /// Upload custom image-based PBR surface textures (`256x256` RGBA8 albedo/normal/ORM layers),
@@ -1117,6 +1364,98 @@ impl Renderer {
         self.dropped_dyn_lights
     }
 
+    /// Rebuild the sprite and decal atlases and the decal table from `assets`: the built-in
+    /// sprite kinds and decals plus those added from data (`assets/sprites/*.png`,
+    /// `assets/decals/*.png`, `AssetRegistry::add_sprite_kind` / `add_decal`). Call it after
+    /// loading a session's assets and again whenever `AssetRegistry::vfx_revision` changes.
+    /// Placed decals are kept. Without a call the renderer draws the built-in atlases.
+    pub fn upload_vfx_atlases(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, assets: &AssetRegistry) {
+        let sp = assets.sprite_atlas();
+        self.sprite_atlas_view =
+            upload_rgba_tex(device, queue, "manifold-sprite-atlas", sp.image.width, sp.image.height, &sp.image.rgba);
+        let da = assets.decal_atlas();
+        self.decal_atlas_view =
+            upload_rgba_tex(device, queue, "manifold-decal-atlas", da.image.width, da.image.height, &da.image.rgba);
+        let placed = self.decal_records.split_off(self.decal_kind_count as usize);
+        self.decal_records = decal_table_records(&da.rects, &da.looks);
+        self.decal_kind_count = self.decal_records.len() as u32;
+        self.decal_records.extend(placed);
+        upload_dynamic_storage(
+            device,
+            queue,
+            "manifold-decal-rects",
+            &mut self.decal_rects_buf,
+            &mut self.decal_rects_cap,
+            &self.decal_records,
+        );
+        self.vfx_atlas_revision = Some(assets.vfx_revision());
+    }
+
+    /// Replace the placed decals (several per cell, on floors, ceilings and walls; see
+    /// [`PlacedDecal`]). Call it when the list changes (`GameSession::decals_revision`), not every
+    /// frame. They are kept in the decal buffer after the decal table, sorted by cell; at most
+    /// [`MAX_DECALS_PER_CELL`] per cell and [`MAX_PLACED_DECALS`] in all are drawn, and decals
+    /// with an id outside the table are skipped. Returns how many were left out (also
+    /// [`Renderer::dropped_placed_decals`]).
+    pub fn upload_placed_decals(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, decals: &[PlacedDecal]) -> usize {
+        let (records, dropped) = placed_decal_records(decals, self.decal_kind_count);
+        if dropped > 0 && !self.warned_placed_decal_cap {
+            self.warned_placed_decal_cap = true;
+            eprintln!(
+                "manifold-render: warning: {dropped} placed decal(s) not drawn: more than {MAX_DECALS_PER_CELL} in a cell, \
+                 more than {MAX_PLACED_DECALS} in all, or an unknown decal id (warned once)"
+            );
+        }
+        self.dropped_placed_decals = dropped;
+        self.placed_decals_revision = None;
+        self.decal_records.truncate(self.decal_kind_count as usize);
+        self.decal_records.extend(records);
+        upload_dynamic_storage(
+            device,
+            queue,
+            "manifold-decal-rects",
+            &mut self.decal_rects_buf,
+            &mut self.decal_rects_cap,
+            &self.decal_records,
+        );
+        dropped
+    }
+
+    /// Placed decals left out by the last [`Renderer::upload_placed_decals`].
+    pub fn dropped_placed_decals(&self) -> usize {
+        self.dropped_placed_decals
+    }
+
+    /// [`Renderer::upload_placed_decals`] unless `revision` (`GameSession::decals_revision`) is
+    /// the one this method uploaded last (cheap to call every frame).
+    pub fn sync_placed_decals(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        revision: u64,
+        decals: &[PlacedDecal],
+    ) {
+        if self.placed_decals_revision != Some(revision) {
+            self.upload_placed_decals(device, queue, decals);
+            self.placed_decals_revision = Some(revision);
+        }
+    }
+
+    /// [`Renderer::upload_vfx_atlases`] if `assets.vfx_revision()` differs from the revision last
+    /// uploaded (cheap to call every frame).
+    pub fn sync_vfx_atlases(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, assets: &AssetRegistry) {
+        if self.vfx_atlas_revision != Some(assets.vfx_revision()) {
+            self.upload_vfx_atlases(device, queue, assets);
+        }
+    }
+
+    /// Sprites left out of the last frame: only the first [`MAX_SPRITES`] of
+    /// [`FrameScene::sprites`] are drawn, so put the ones that matter most first
+    /// (`GameSession::build_visual_entities` lists VFX particles last).
+    pub fn dropped_sprites(&self) -> usize {
+        self.dropped_sprites
+    }
+
     pub fn active_upscaler(&self) -> ActiveUpscaler {
         self.upscaler.active_upscaler()
     }
@@ -1155,16 +1494,22 @@ impl Renderer {
             self.prev_camera = None;
         }
 
-        // Upload sprites & dynamic posed 3D mesh BVHs
-        let sprite_count = scene.sprites.len().min(MAX_SPRITES);
+        // Upload sprites (the first `MAX_SPRITES` of the list, sorted by cell) & dynamic posed 3D mesh BVHs
+        let dropped_sprites = pack_sprites(scene.sprites, &mut self.sprites_sorted);
+        if dropped_sprites > 0 && !self.warned_sprite_cap {
+            self.warned_sprite_cap = true;
+            eprintln!(
+                "manifold-render: warning: {dropped_sprites} sprite(s) dropped this frame: only the first \
+                 {MAX_SPRITES} of the list are drawn (warned once)"
+            );
+        }
+        self.dropped_sprites = dropped_sprites;
+        let sprite_count = self.sprites_sorted.len();
         if sprite_count > 0 {
-            let mut gpu_sp = [GpuSprite::zeroed(); MAX_SPRITES];
-            for (i, sp) in scene.sprites.iter().take(sprite_count).enumerate() {
-                gpu_sp[i] = GpuSprite::from(sp);
-            }
-            queue.write_buffer(&self.sprites_buf, 0, bytemuck::cast_slice(&gpu_sp));
+            queue.write_buffer(&self.sprites_buf, 0, bytemuck::cast_slice(&self.sprites_sorted));
         }
 
+        let mut has_view_model = false;
         let mesh_inst_count = if let Some(mf) = scene.meshes
             && !mf.is_empty()
         {
@@ -1195,7 +1540,7 @@ impl Renderer {
             }
             // The shaders find a cell's instances with a binary search, so upload them sorted by cell.
             // Instance indices in the G-buffer refer to this sorted buffer.
-            sort_instances_by_cell(&mf.instances, &mut self.mesh_insts_sorted);
+            has_view_model = sort_instances_by_cell(&mf.instances, &mut self.mesh_insts_sorted);
             upload_dynamic_storage(
                 device,
                 queue,
@@ -1206,6 +1551,7 @@ impl Renderer {
             );
             mf.instances.len() as u32
         } else {
+            self.mesh_insts_sorted.clear();
             0
         };
 
@@ -1283,6 +1629,9 @@ impl Renderer {
         if scene.flashlight.enabled {
             view_flags |= 4;
         }
+        if has_view_model {
+            view_flags |= 8; // `VIEW_FLAG_VIEWMODEL` in march.wgsl
+        }
         view_flags |= (dyn_light_count & 0xFFFF) << 8;
 
         let uniforms = RenderUniforms {
@@ -1352,6 +1701,12 @@ impl Renderer {
                 scene.sky.sun_color[1],
                 scene.sky.sun_color[2],
                 scene.flashlight.intensity,
+            ],
+            vfx_counts: [
+                self.decal_kind_count,
+                (self.decal_records.len() as u32).saturating_sub(self.decal_kind_count),
+                0,
+                0,
             ],
             view_player: [scene.view_player as u32, 0, 0, 0],
         };
@@ -1431,6 +1786,10 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 7,
                     resource: wgpu::BindingResource::TextureView(&self.mesh_tex_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: wgpu::BindingResource::TextureView(&self.large_tex_view),
                 },
             ],
         });
@@ -1528,6 +1887,14 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 17,
                     resource: self.custom_pbr_slots_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 18,
+                    resource: wgpu::BindingResource::Sampler(&self.mesh_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 19,
+                    resource: wgpu::BindingResource::TextureView(&self.large_tex_view),
                 },
             ],
         });
@@ -2111,6 +2478,23 @@ fn create_storage_buf(device: &wgpu::Device, label: &str, bytes: &[u8]) -> wgpu:
     buf
 }
 
+/// Pack the first [`MAX_SPRITES`] of `sprites` into `out` in ascending cell order (stable, so
+/// same-cell order is kept; the shaders binary-search a cell's run). Returns how many sprites
+/// past the cap were left out.
+fn pack_sprites(sprites: &[SpriteInst], out: &mut Vec<GpuSprite>) -> usize {
+    let keep = sprites.len().min(MAX_SPRITES);
+    out.clear();
+    out.extend(sprites[..keep].iter().map(GpuSprite::from));
+    out.sort_by_key(|s| s.ids[0]);
+    sprites.len() - keep
+}
+
+/// CPU twin of `sprite_lower_bound` in `march.wgsl` (used by tests).
+#[cfg(test)]
+fn sprite_lower_bound(sprites: &[GpuSprite], cell: u32) -> usize {
+    sprites.partition_point(|s| s.ids[0] < cell)
+}
+
 /// Unfold `lights` into per-cell GPU entries (at most [`MAX_GPU_DYN_LIGHTS`]) written to `out`.
 /// Each light is unfolded through sight-passable portals into the cells its radius reaches and is
 /// added with all of those cell images or not at all, so a light is never cut off at a cell edge.
@@ -2206,11 +2590,14 @@ fn pack_dynamic_lights_in_order(
     dropped
 }
 
-/// Copy `instances` into `out` in ascending cell order (stable, so same-cell order is kept).
-fn sort_instances_by_cell(instances: &[GpuMeshInst], out: &mut Vec<GpuMeshInst>) {
+/// Copy `instances` into `out` in ascending cell order (stable, so same-cell order is kept),
+/// with each cell's view-model instances ([`INST_FLAG_VIEWMODEL`]) at the head of its run: the
+/// G-buffer's view-model test scans only that head. Returns whether any view model is present.
+fn sort_instances_by_cell(instances: &[GpuMeshInst], out: &mut Vec<GpuMeshInst>) -> bool {
     out.clear();
     out.extend_from_slice(instances);
-    out.sort_by_key(|i| i.cell);
+    out.sort_by_key(|i| (i.cell, i.meta[2] & INST_FLAG_VIEWMODEL == 0));
+    out.iter().any(|i| i.meta[2] & INST_FLAG_VIEWMODEL != 0)
 }
 
 /// CPU twin of `mesh_inst_lower_bound` in `march.wgsl` (used by tests).
@@ -2351,14 +2738,25 @@ fn create_mesh_tex_array(
 
 /// An empty `MESH_TEX_SIZE`² RGBA8 texture array with room for `capacity` layers (at least 1).
 fn create_layer_array(device: &wgpu::Device, capacity: u32) -> (wgpu::Texture, wgpu::TextureView) {
+    create_sized_layer_array(device, "manifold-mesh-tex-array", MESH_TEX_SIZE, capacity, 1)
+}
+
+/// An empty `size`² RGBA8 texture array with `mips` mip levels and room for `capacity` layers.
+fn create_sized_layer_array(
+    device: &wgpu::Device,
+    label: &str,
+    size: u32,
+    capacity: u32,
+    mips: u32,
+) -> (wgpu::Texture, wgpu::TextureView) {
     let tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("manifold-mesh-tex-array"),
+        label: Some(label),
         size: wgpu::Extent3d {
-            width: MESH_TEX_SIZE,
-            height: MESH_TEX_SIZE,
+            width: size,
+            height: size,
             depth_or_array_layers: capacity.max(1),
         },
-        mip_level_count: 1,
+        mip_level_count: mips.max(1),
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba8Unorm,
@@ -2408,6 +2806,97 @@ fn write_layers(queue: &wgpu::Queue, tex: &wgpu::Texture, layers: &[Vec<u8>], fi
             },
         );
     }
+}
+
+/// Write mesh texture `layers` (each `size`² RGBA8) with their full mip chain into `tex`
+/// (created with every mip level of `size`) starting at array layer `first`. The mips are built
+/// on the CPU (`manifold_assets::mip_chain`: linear-light, alpha-weighted box filter). A layer
+/// whose byte size is not `size`² RGBA8 is written white instead of failing validation.
+fn write_mipped_layers(queue: &wgpu::Queue, tex: &wgpu::Texture, layers: &[Vec<u8>], first: u32, size: u32) {
+    let layer_bytes = (size * size * 4) as usize;
+    let white = vec![255u8; layer_bytes];
+    for (i, layer) in layers.iter().enumerate() {
+        let z = first + i as u32;
+        let data: &[u8] = if layer.len() == layer_bytes {
+            layer
+        } else {
+            eprintln!(
+                "manifold-render: warning: mesh texture layer {z} has {} bytes, expected {layer_bytes} ({size}x{size}); using white",
+                layer.len()
+            );
+            &white
+        };
+        let write = |level: u32, side: u32, bytes: &[u8]| {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: tex,
+                    mip_level: level,
+                    origin: wgpu::Origin3d { x: 0, y: 0, z },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytes,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(side * 4),
+                    rows_per_image: Some(side),
+                },
+                wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+            );
+        };
+        write(0, size, data);
+        for (k, level) in manifold_assets::mip_chain(data, size).iter().enumerate() {
+            write(k as u32 + 1, (size >> (k + 1)).max(1), level);
+        }
+    }
+}
+
+/// Side at which large mesh texture layers are stored on a device with `limits`:
+/// [`manifold_assets::LARGE_MESH_TEX_SIZE`] (1024), or `MESH_TEX_SIZE` (256) on a device that
+/// offers only the baseline texture-array layers ([`manifold_assets::BASELINE_TEXTURE_LAYERS`],
+/// e.g. under `MANIFOLD_MAX_TEXTURE_LAYERS=256`) or cannot hold 1024-texel textures. A
+/// baseline device is treated as a small one, so large pictures cost it no more memory than
+/// standard layers.
+pub fn large_mesh_texture_size_for(limits: &wgpu::Limits) -> u32 {
+    let large = manifold_assets::LARGE_MESH_TEX_SIZE;
+    if limits.max_texture_dimension_2d < large
+        || limits.max_texture_array_layers as usize <= manifold_assets::BASELINE_TEXTURE_LAYERS
+    {
+        MESH_TEX_SIZE
+    } else {
+        large
+    }
+}
+
+/// `layers` (`1024x1024`) as stored at side `size` (reduced with an area filter below 1024).
+fn stored_large_layers(layers: &[Vec<u8>], size: u32) -> std::borrow::Cow<'_, [Vec<u8>]> {
+    let large = manifold_assets::LARGE_MESH_TEX_SIZE;
+    if size >= large {
+        return std::borrow::Cow::Borrowed(layers);
+    }
+    std::borrow::Cow::Owned(
+        layers
+            .iter()
+            .map(|l| {
+                if l.len() == manifold_assets::LARGE_MESH_TEX_BYTES {
+                    manifold_assets::resample_rgba_box(large, large, l, size)
+                } else {
+                    l.clone() // wrong size: written white by `write_mipped_layers`, with a warning
+                }
+            })
+            .collect(),
+    )
+}
+
+/// The placeholder large array: one white 1x1 layer (no large layers uploaded).
+fn empty_large_tex_array(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
+    let (tex, view) = create_sized_layer_array(device, "manifold-mesh-tex-large-array", 1, 1, 1);
+    write_mipped_layers(queue, &tex, &[vec![255u8; 4]], 0, 1);
+    view
+}
+
+/// An empty mipmapped `size`² mesh texture array for `capacity` layers.
+fn create_mesh_layer_array(device: &wgpu::Device, label: &str, size: u32, capacity: u32) -> (wgpu::Texture, wgpu::TextureView) {
+    create_sized_layer_array(device, label, size, capacity, manifold_assets::mip_level_count(size))
 }
 
 #[cfg(test)]
@@ -2583,6 +3072,48 @@ mod tests {
         assert_eq!(mesh_inst_lower_bound(&[], 3), 0);
     }
 
+    /// The upload order the shaders rely on: a frame built from placements in any order (here
+    /// interleaved across cells, with portal copies and view models) reaches the GPU sorted by
+    /// cell, each cell's view models at the head of its run.
+    #[test]
+    fn uploaded_instances_are_sorted_by_cell_with_view_models_first() {
+        let (world, room) = grid_world(4, 2);
+        let mut frame = MeshGpuFrame::new();
+        let bvh = manifold_assets::build_bvh(&[GpuMeshTri {
+            e1: [0.1, 0.0, 0.0],
+            e2: [0.0, 0.1, 0.1],
+            ..GpuMeshTri::zeroed()
+        }]);
+        let (root, count) = manifold_assets::append_bvh_to_frame(&mut frame, &bvh);
+        let mut tag = 0u16;
+        for k in 0..24u32 {
+            let cell = room.at(k % 4, (k / 4) % 2);
+            let pose = manifold_core::world::Pose::new(cell, if k % 5 == 0 { 0.97 } else { 0.5 }, 0.5, 0.0);
+            if k % 7 == 3 {
+                manifold_assets::place_view_model_instance(&mut frame, cell, [0.5, 0.5, 0.8], 0.0, manifold_assets::MeshTilt::NONE, false, 1.0, root, count, 0, bvh.aabb_min, bvh.aabb_max, tag);
+            } else {
+                manifold_assets::place_bvh_instance_in_world(&mut frame, &world, root, count, 0, bvh.aabb_min, bvh.aabb_max, tag, pose, 0.0, 1.0, false);
+            }
+            tag += 1;
+        }
+        assert!(frame.instances.windows(2).any(|w| w[0].cell > w[1].cell), "test input must be unsorted");
+        let mut uploaded = Vec::new();
+        assert!(sort_instances_by_cell(&frame.instances, &mut uploaded));
+        assert!(!sort_instances_by_cell(&frame.instances[..1], &mut Vec::new()));
+        assert_eq!(uploaded.len(), frame.instances.len());
+        let vm = |i: &GpuMeshInst| i.meta[2] & INST_FLAG_VIEWMODEL != 0;
+        for w in uploaded.windows(2) {
+            assert!(w[0].cell < w[1].cell || (w[0].cell == w[1].cell && (vm(&w[0]) || !vm(&w[1]))), "{w:?}");
+        }
+        // Same instances, same relative order within each (cell, kind) group.
+        for cell in 0..world.len() as u32 {
+            for want_vm in [true, false] {
+                let pick = |v: &[GpuMeshInst]| v.iter().filter(|i| i.cell == cell && vm(i) == want_vm).map(|i| i.meta[0]).collect::<Vec<_>>();
+                assert_eq!(pick(&uploaded), pick(&frame.instances));
+            }
+        }
+    }
+
     /// Names of all functions called anywhere in `module`.
     fn called_functions(module: &naga::Module) -> std::collections::HashSet<String> {
         fn walk(block: &naga::Block, module: &naga::Module, out: &mut std::collections::HashSet<String>) {
@@ -2683,5 +3214,40 @@ mod tests {
                 .validate(&module)
                 .unwrap_or_else(|e| panic!("Naga validation error in {name}:\n{e:?}"));
         }
+    }
+
+    #[test]
+    fn sprites_are_capped_in_list_order_and_sorted_into_cell_runs() {
+        let sprite = |cell: u32, tag: u8| SpriteInst {
+            cell,
+            pos: [0.5; 3],
+            half_width: 0.1,
+            height: 0.2,
+            kind: tag,
+            frame: 0,
+            owner: 0,
+            yaw: 0.0,
+            glow: 0.0,
+            alpha: 1.0,
+            near_skip: 0.0,
+            ..SpriteInst::default()
+        };
+        let cells = [7u32, 2, 7, 0, 9, 2, 2, 7, 5, 0, 9, 9, 1];
+        let src: Vec<SpriteInst> = cells.iter().enumerate().map(|(k, &c)| sprite(c, k as u8)).collect();
+        let mut packed = Vec::new();
+        assert_eq!(pack_sprites(&src, &mut packed), 0);
+        assert!(packed.windows(2).all(|w| w[0].ids[0] <= w[1].ids[0]));
+        for cell in 0..11u32 {
+            let lo = sprite_lower_bound(&packed, cell);
+            let run: Vec<u32> = packed[lo..].iter().take_while(|s| s.ids[0] == cell).map(|s| s.ids[1] & 0xFF).collect();
+            let expect: Vec<u32> = src.iter().filter(|s| s.cell == cell).map(|s| s.kind as u32).collect();
+            assert_eq!(run, expect, "cell {cell}");
+        }
+
+        // Past the cap the end of the list is dropped, whatever the cells.
+        let long: Vec<SpriteInst> = (0..MAX_SPRITES + 10).map(|k| sprite((MAX_SPRITES + 10 - k) as u32, 1)).collect();
+        assert_eq!(pack_sprites(&long, &mut packed), 10);
+        assert_eq!(packed.len(), MAX_SPRITES);
+        assert_eq!(packed[0].ids[0], 11, "the 10 last sprites (cells 1..=10) are the dropped ones");
     }
 }

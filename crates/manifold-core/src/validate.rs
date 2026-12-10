@@ -408,6 +408,14 @@ pub fn reachability_warnings(world: &World, from_spawn: &[u32]) -> Vec<String> {
             ));
         }
     }
+    for (name, pose) in &world.meta.showcases {
+        if unreachable(pose.cell) {
+            w.push(format!(
+                "showcase '{name}' is in cell {}, which the player spawn cannot reach on foot",
+                pose.cell
+            ));
+        }
+    }
     for t in &world.meta.triggers {
         if unreachable(t.cell) {
             w.push(format!(

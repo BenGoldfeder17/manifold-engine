@@ -16,6 +16,7 @@ pub mod level_manager;
 pub mod npc;
 mod players;
 pub mod weapon;
+pub mod session_audio;
 
 pub use level_manager::{
     CheckpointSnapshot, LevelDescriptor, LevelManager, LevelPlaylistEntry, LevelPlaylistManifest,
@@ -29,8 +30,10 @@ pub use weapon::{
     CarriedWeapon, FireMode, MuzzleFlash, WeaponBlast, WeaponDef, WeaponProjectile, WeaponRecoil,
     WeaponSounds,
 };
+pub use session_audio::{AudioCommand, AudioEmitterDef, SessionAudio};
 
 use manifold_assets::{AssetRegistry, MeshGpuFrame, MeshPlacement};
+pub use manifold_assets::MeshTilt;
 use manifold_core::consts::{BODY_H, BODY_H_CROUCH, BODY_R, EYE, EYE_CROUCH, decal, flag};
 use manifold_core::gpu::{GpuCell, LightBake, pack_cell, pack_cells};
 use manifold_core::march::{Surf, clear_line, march};
@@ -44,6 +47,8 @@ use manifold_core::view::{
     Camera, GameStatus, HudState, NO_OWNER, PostEffectsState, PostProfile, SoundAt, SoundCue,
     SoundKind, SpriteInst, hear, sprite_kind,
 };
+use manifold_core::view::{MAX_DECALS_PER_CELL, MAX_PLACED_DECALS, PlacedDecal, decal_surface_at};
+use manifold_physics::PhysicsRayHit;
 use manifold_core::world::{
     ActorSpawnDef, CellId, DoorSpawnDef, DynamicLightDef, EdgeKind, EventRuleDef, Light,
     NpcDisposition, NpcRole, NpcSpawnDef, Pose, RuleAction, RuleCondition, World,
@@ -280,6 +285,9 @@ pub struct CharacterController {
     pub equipped: usize,
     /// Upward pitch (radians) from recoil not yet recovered.
     pub recoil_pitch: f32,
+    /// Radians per second `recoil_pitch` recovers at: the recovery rate of the weapon that
+    /// kicked last, whichever weapon is equipped now.
+    pub recoil_recovery: f32,
     ammo_mirror: weapon::AmmoMirror,
     /// Weapon events and sounds from methods and timers, reported by the next step.
     weapon_events: Vec<GameEvent>,
@@ -318,6 +326,7 @@ impl CharacterController {
             weapons: vec![CarriedWeapon::new(WeaponDef::plasma_bolt())],
             equipped: 0,
             recoil_pitch: 0.0,
+            recoil_recovery: 0.0,
             ammo_mirror: Default::default(),
             weapon_events: Vec::new(),
             weapon_sfx: Vec::new(),
@@ -421,6 +430,16 @@ pub struct Actor {
     pub ai_state: AiBehaviorState,
     pub ai_target_cell: Option<CellId>,
     pub ai_cooldown: f32,
+    /// Pitch and roll of the mesh after `pose.yaw` (from `ActorSpawnDef::pitch` / `roll`).
+    /// Visual only: the physics body stays an upright cylinder.
+    pub tilt: MeshTilt,
+    /// `Some` makes this actor a first-person view model (a held weapon, arms): the engine
+    /// places it in front of the player's camera every frame in
+    /// [`GameSession::build_visual_entities`], so `pose` and `z_offset` are ignored; it is drawn
+    /// over walls, casts no shadow, is in no reflection and has no motion blur under TSR. A view
+    /// model has no physics body (one it had is removed on the next step), cannot be interacted
+    /// with, pushed or hit by projectiles, and runs no archetype behaviour.
+    pub view_model: Option<ViewModelMount>,
     /// In which split-screen views the actor is drawn (default: every view). Used by
     /// [`GameSession::build_visual_entities_for_view`].
     pub view_visibility: ViewVisibility,
@@ -447,6 +466,52 @@ impl ViewVisibility {
             Self::OnlyIn(p) => p as usize == view,
             Self::HiddenIn(p) => p as usize != view,
         }
+    }
+}
+
+/// Where a view-model actor sits relative to a player's camera (see [`Actor::view_model`]).
+/// Offsets follow the camera as it turns, pitches, rolls and crosses portals; in a mirrored
+/// chart they are mirrored with the view, so the model looks the same on screen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ViewModelMount {
+    /// Cells along the view direction (keep it within `manifold_assets::VIEW_MODEL_REACH`).
+    pub forward: f32,
+    /// Cells toward the right edge of the screen.
+    pub right: f32,
+    /// Cells toward the top edge of the screen.
+    pub up: f32,
+    /// Radians added to the camera yaw; positive turns the model toward the screen's left.
+    pub yaw: f32,
+    /// Radians added to the camera pitch (positive tips the model's front up).
+    pub pitch: f32,
+    /// Radians added to the camera roll (positive raises the model's right side).
+    pub roll: f32,
+    /// Which player's camera holds it. Only player 0 exists today (reserved for local
+    /// multiplayer); a mount for another player is not drawn.
+    pub player: usize,
+}
+
+impl Default for ViewModelMount {
+    /// Lower right of the view, a little ahead of the eye, facing where the camera looks.
+    fn default() -> Self {
+        Self { forward: 0.3, right: 0.12, up: -0.12, yaw: 0.0, pitch: 0.0, roll: 0.0, player: 0 }
+    }
+}
+
+impl ViewModelMount {
+    /// Pose (in `camera.cell`), absolute height and tilt of a model held by `camera`.
+    pub fn place(&self, camera: &Camera) -> (Pose, f32, MeshTilt) {
+        let (f, r, u) = camera.basis();
+        let p = [0, 1, 2].map(|k| camera.pos[k] + f[k] * self.forward + r[k] * self.right + u[k] * self.up);
+        let side = if camera.mirror { -1.0 } else { 1.0 };
+        let pose = Pose {
+            cell: camera.cell,
+            x: p[0],
+            y: p[1],
+            yaw: camera.yaw + self.yaw * side,
+            mirror: camera.mirror,
+        };
+        (pose, p[2], MeshTilt::new(camera.pitch + self.pitch, camera.roll + self.roll))
     }
 }
 
@@ -511,6 +576,8 @@ impl Actor {
             ai_target_cell: None,
             ai_cooldown: 1.0,
             anim_clip: None,
+            tilt: MeshTilt::new(def.pitch, def.roll),
+            view_model: None,
             view_visibility: ViewVisibility::All,
         }
     }
@@ -594,6 +661,9 @@ pub struct SessionState {
     elapsed_secs: f32,
     director_timer: f32,
     hud_objective: String,
+    placed_decals: Vec<PlacedDecal>,
+    placed_decal_meta: Vec<PlacedDecalMeta>,
+    next_decal_id: u64,
     guests: Vec<CharacterController>,
 }
 
@@ -612,6 +682,11 @@ impl SessionState {
     }
 }
 
+/// Default [`GameSession::particle_budget`]: three quarters of
+/// [`MAX_SPRITES`](manifold_core::view::MAX_SPRITES), leaving the rest for characters,
+/// projectiles, debris and markers.
+pub const DEFAULT_PARTICLE_BUDGET: usize = manifold_core::view::MAX_SPRITES * 3 / 4;
+
 /// Portal-aware 3D VFX particle rendered via GPU billboard sprites.
 #[derive(Clone, Debug)]
 pub struct Particle {
@@ -624,6 +699,168 @@ pub struct Particle {
     pub lifetime: f32,
     pub gravity_scale: f32,
     pub glow: f32,
+    /// Colour multiplied into the particle's sprite (albedo and glow); white = as drawn.
+    /// See [`GameSession::spawn_particle_burst_tinted`].
+    pub tint: [f32; 3],
+}
+
+/// Identifies a decal placed with [`GameSession::place_decal`] or [`GameSession::stamp_decal`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct DecalHandle(pub u64);
+
+/// What [`GameSession::stamp_decal`] puts where something hit: the decal id (built-in
+/// `consts::decal::*` or `AssetRegistry::add_decal`), its size in cells (square), rotation
+/// (radians, counter-clockwise as seen), tint (`rgb` x image, `w` = opacity) and optional
+/// lifetime in seconds (it fades out over the last [`DECAL_FADE_SECS`], or the last half of a
+/// shorter lifetime).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DecalStamp {
+    pub decal: u8,
+    pub size: f32,
+    pub rotation: f32,
+    pub tint: [f32; 4],
+    pub lifetime: Option<f32>,
+}
+
+impl Default for DecalStamp {
+    fn default() -> Self {
+        Self { decal: decal::SCORCH_MARK, size: 0.12, rotation: 0.0, tint: [1.0; 4], lifetime: None }
+    }
+}
+
+/// Seconds over which a placed decal with a lifetime fades out before it is removed.
+pub const DECAL_FADE_SECS: f32 = 1.0;
+
+/// Bookkeeping of one placed decal (same index as `GameSession::placed_decals`).
+#[derive(Clone, Debug)]
+struct PlacedDecalMeta {
+    id: u64,
+    opacity: f32,
+    lifetime: Option<f32>,
+    age: f32,
+}
+
+/// Placed decals: several per cell on floors, ceilings and walls (issue #31).
+impl GameSession {
+    /// Place a decal (see [`PlacedDecal`] for its coordinates) and return its handle. With a
+    /// `lifetime` (seconds) it fades out over the last [`DECAL_FADE_SECS`] (or the last half of a
+    /// shorter lifetime) and is then removed. A cell holds at most [`MAX_DECALS_PER_CELL`] and the
+    /// session [`MAX_PLACED_DECALS`]: beyond that the oldest decal (of the cell, then overall) goes.
+    /// Placed decals are saved and restored with [`GameSession::capture_state`] /
+    /// [`GameSession::restore_state`]; the app uploads them when [`GameSession::decals_revision`]
+    /// changes.
+    pub fn place_decal(&mut self, decal: PlacedDecal, lifetime: Option<f32>) -> DecalHandle {
+        let id = self.next_decal_id;
+        self.next_decal_id += 1;
+        while self.placed_decals.iter().filter(|d| d.cell == decal.cell).count() >= MAX_DECALS_PER_CELL {
+            let oldest = self.placed_decals.iter().position(|d| d.cell == decal.cell).expect("counted");
+            self.placed_decals.remove(oldest);
+            self.placed_decal_meta.remove(oldest);
+        }
+        if self.placed_decals.len() >= MAX_PLACED_DECALS {
+            self.placed_decals.remove(0);
+            self.placed_decal_meta.remove(0);
+        }
+        self.placed_decals.push(decal);
+        self.placed_decal_meta.push(PlacedDecalMeta {
+            id,
+            opacity: decal.tint[3],
+            lifetime: lifetime.map(|l| l.max(0.0)),
+            age: 0.0,
+        });
+        self.decals_revision += 1;
+        DecalHandle(id)
+    }
+
+    /// Remove a placed decal; `false` when it is already gone.
+    pub fn remove_decal(&mut self, handle: DecalHandle) -> bool {
+        let Some(i) = self.placed_decal_meta.iter().position(|m| m.id == handle.0) else {
+            return false;
+        };
+        self.placed_decals.remove(i);
+        self.placed_decal_meta.remove(i);
+        self.decals_revision += 1;
+        true
+    }
+
+    /// Remove every placed decal.
+    pub fn clear_decals(&mut self) {
+        if !self.placed_decals.is_empty() {
+            self.placed_decals.clear();
+            self.placed_decal_meta.clear();
+            self.decals_revision += 1;
+        }
+    }
+
+    /// The placed decals as the renderer draws them (fading ones with their current opacity),
+    /// oldest first; pass them to `Renderer::upload_placed_decals` / `sync_placed_decals`.
+    pub fn placed_decals(&self) -> &[PlacedDecal] {
+        &self.placed_decals
+    }
+
+    /// Counter bumped whenever [`GameSession::placed_decals`] changes (placed, removed, faded,
+    /// expired, restored), so the renderer uploads them only then.
+    pub fn decals_revision(&self) -> u64 {
+        self.decals_revision
+    }
+
+    /// Stamp `stamp` where something hit `cell` at `pos` with surface normal `normal` (both in
+    /// `cell`'s chart, as in `PhysicsEvent::ProjectileHitWorld`): on the floor, the ceiling or
+    /// the wall facing the normal, centred on the hit. `None` when the point is not on a floor,
+    /// ceiling or wall of the cell (a prop, a pillar, a mesh, a body).
+    pub fn stamp_decal(&mut self, cell: CellId, pos: [f32; 3], normal: [f32; 3], stamp: &DecalStamp) -> Option<DecalHandle> {
+        let (surface, at) = decal_surface_at(&self.world, cell, pos, normal)?;
+        let decal = PlacedDecal {
+            cell,
+            surface,
+            pos: at,
+            size: [stamp.size, stamp.size],
+            rotation: stamp.rotation,
+            decal: stamp.decal,
+            tint: stamp.tint,
+        };
+        Some(self.place_decal(decal, stamp.lifetime))
+    }
+
+    /// [`GameSession::stamp_decal`] at a ray hit (`PhysicsWorld::cast_ray`); a hit on a body
+    /// gives `None`.
+    pub fn stamp_decal_at_hit(&mut self, hit: &PhysicsRayHit, stamp: &DecalStamp) -> Option<DecalHandle> {
+        if hit.body_id.is_some() {
+            return None;
+        }
+        self.stamp_decal(hit.cell, hit.pos, hit.normal, stamp)
+    }
+
+    /// Age decals that have a lifetime: fade them, remove the expired ones.
+    fn step_placed_decals(&mut self, dt: f32) {
+        let mut changed = false;
+        let mut i = 0;
+        while i < self.placed_decals.len() {
+            let m = &mut self.placed_decal_meta[i];
+            let Some(life) = m.lifetime else {
+                i += 1;
+                continue;
+            };
+            m.age += dt;
+            if m.age >= life {
+                self.placed_decals.remove(i);
+                self.placed_decal_meta.remove(i);
+                changed = true;
+                continue;
+            }
+            let fade = DECAL_FADE_SECS.min(life * 0.5).max(1.0e-3);
+            let k = ((life - m.age) / fade).min(1.0);
+            let alpha = m.opacity * k;
+            if alpha != self.placed_decals[i].tint[3] {
+                self.placed_decals[i].tint[3] = alpha;
+                changed = true;
+            }
+            i += 1;
+        }
+        if changed {
+            self.decals_revision += 1;
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -692,7 +929,10 @@ pub struct GameSession {
     pub director_flicker_enabled: bool,
     director_timer: f32,
     message_timer: f32,
-    /// Maximum live VFX particles; the oldest are dropped beyond it (default 48).
+    /// Maximum live VFX particles; the oldest are dropped beyond it (default
+    /// [`DEFAULT_PARTICLE_BUDGET`], three quarters of `MAX_SPRITES`). Particles are listed last in
+    /// [`GameSession::build_visual_entities`], so when a frame has more sprites than the renderer
+    /// draws, particles are the ones left out.
     pub particle_budget: usize,
     /// Portal depth of the player's sight neighbourhood used by turrets, stalkers and NPCs (default 10).
     pub sight_depth: u32,
@@ -711,6 +951,14 @@ pub struct GameSession {
     pub setup_warnings: Vec<String>,
     /// `(mesh, clip)` names already reported as unknown.
     warned_anim_clips: BTreeSet<(String, String)>,
+    /// Placed decals (what the renderer draws, fades applied) and their bookkeeping, same order.
+    placed_decals: Vec<PlacedDecal>,
+    placed_decal_meta: Vec<PlacedDecalMeta>,
+    next_decal_id: u64,
+    decals_revision: u64,
+    /// Score and sound-palette requests for the Audio Center (music states, parameters,
+    /// stingers, sounds, emitters), applied by `sync_audio`; see [`session_audio`].
+    pub audio: SessionAudio,
     /// Local guest players 1.. (the `player` field is player 0). Add them with
     /// [`GameSession::add_guest`]; address any player by index with [`GameSession::player()`]
     /// and [`GameSession::player_mut`].
@@ -832,7 +1080,7 @@ impl GameSession {
             director_flicker_enabled: post_profile == PostProfile::RetroCamcorder,
             director_timer: 4.0,
             message_timer: 0.0,
-            particle_budget: 48,
+            particle_budget: DEFAULT_PARTICLE_BUDGET,
             sight_depth: 10,
             sight_max_cells: 256,
             max_thrown_orbs: 8,
@@ -841,6 +1089,11 @@ impl GameSession {
             queued_positional_sfx: Vec::new(),
             setup_warnings: Vec::new(),
             warned_anim_clips: BTreeSet::new(),
+            placed_decals: Vec::new(),
+            placed_decal_meta: Vec::new(),
+            next_decal_id: 1,
+            decals_revision: 0,
+            audio: SessionAudio::default(),
             guests: Vec::new(),
             dialogue_player: 0,
             guest_prompts: Vec::new(),
@@ -1132,6 +1385,7 @@ impl GameSession {
     }
 
     /// Spawn a burst of portal-aware VFX particles (`VFX_SPARK`, `VFX_FIREBALL`, `VFX_SMOKE`, `VFX_PORTAL_RING`).
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn_particle_burst(
         &mut self,
         cell: CellId,
@@ -1143,6 +1397,29 @@ impl GameSession {
         gravity_scale: f32,
         radius: f32,
         glow: f32,
+    ) {
+        self.spawn_particle_burst_tinted(
+            cell, pos, kind, count, speed, lifetime, gravity_scale, radius, glow, [1.0; 3],
+        );
+    }
+
+    /// [`GameSession::spawn_particle_burst`] with every particle's sprite multiplied by `tint`
+    /// (`0..1` per channel, sRGB like the atlas; white = unchanged): a red blood spray from the
+    /// white-ish `VFX_SPARK` or `VFX_WATER_SPLASH`, green acid from `VFX_SMOKE`, and so on. Draws
+    /// the same random numbers as the untinted call.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_particle_burst_tinted(
+        &mut self,
+        cell: CellId,
+        pos: [f32; 3],
+        kind: u8,
+        count: usize,
+        speed: f32,
+        lifetime: f32,
+        gravity_scale: f32,
+        radius: f32,
+        glow: f32,
+        tint: [f32; 3],
     ) {
         if self.particle_budget == 0 {
             return;
@@ -1169,6 +1446,7 @@ impl GameSession {
                 lifetime: lifetime * self.rng.range_f32(0.7, 1.2),
                 gravity_scale,
                 glow,
+                tint,
             });
         }
     }
@@ -1870,20 +2148,25 @@ impl GameSession {
                         events_out.push(GameEvent::NpcTalked { npc_id });
                     }
                 }
+                RuleAction::SetMusicState { state } => self.request_music_state(&state),
+                RuleAction::PlayStinger { stinger } => self.fire_stinger(&stinger),
+                RuleAction::SetAudioParam { param, value } => self.set_audio_param(&param, value),
             }
         }
     }
 
     /// True when pressing interact near this actor does something: it has an interactable tag
     /// (`pickup`, `interactable`, `relic`, `loot`, `objective_beacon`, `keycard`) or a blueprint
-    /// rule reacts to interacting with it. Crates, barrels and turrets are not interactable.
+    /// rule reacts to interacting with it. Crates, barrels, turrets and view models are not
+    /// interactable.
     pub fn actor_is_interactable(&self, actor: &Actor) -> bool {
-        matches!(
+        actor.view_model.is_none()
+            && (matches!(
             actor.tag.as_deref(),
             Some("pickup" | "interactable" | "relic" | "loot" | "objective_beacon" | "keycard")
         ) || self.rules.iter().any(|r| {
             matches!(&r.def.when, RuleCondition::OnActorInteracted { actor_id } if *actor_id == actor.id)
-        })
+        }))
     }
 
     /// Display name of a projectile's owner for HUD messages: an NPC's name for `"npc:<id>"`, an
@@ -1959,6 +2242,9 @@ impl GameSession {
             elapsed_secs: self.elapsed_secs,
             director_timer: self.director_timer,
             hud_objective: self.hud.objective_text.clone(),
+            placed_decals: self.placed_decals.clone(),
+            placed_decal_meta: self.placed_decal_meta.clone(),
+            next_decal_id: self.next_decal_id,
             guests: self.guests.clone(),
         }
     }
@@ -1988,6 +2274,10 @@ impl GameSession {
         self.elapsed_secs = s.elapsed_secs;
         self.director_timer = s.director_timer;
         self.hud.objective_text = s.hud_objective;
+        self.placed_decals = s.placed_decals;
+        self.placed_decal_meta = s.placed_decal_meta;
+        self.next_decal_id = s.next_decal_id;
+        self.decals_revision += 1;
         self.restore_guests(s.guests);
         self.particles.clear();
         self.transient_lights.clear();
@@ -2145,7 +2435,7 @@ impl GameSession {
                 let p = pl.pose;
                 if self
                     .world
-                    .lost_to_void(p.cell, [p.x, p.y], pl.phys.z, pl.phys.grounded)
+                    .lost_to_void(p.cell, [p.x, p.y], pl.phys.z)
                 {
                     self.player_mut(i).health = 0.0;
                     players::knock_down(
@@ -2169,7 +2459,7 @@ impl GameSession {
                 self.world.below_kill_plane(z)
             } else {
                 self.world
-                    .lost_to_void(npc.pose.cell, [npc.pose.x, npc.pose.y], z, true)
+                    .lost_to_void(npc.pose.cell, [npc.pose.x, npc.pose.y], z)
             };
             if lost {
                 npc.alive = false;
@@ -2190,13 +2480,13 @@ impl GameSession {
             let lost = match actor.body_id.and_then(|b| self.physics.body(b)) {
                 Some(b) if (b.pose.cell as usize) < len => {
                     self.world
-                        .lost_to_void(b.pose.cell, [b.pose.x, b.pose.y], b.z, b.grounded)
+                        .lost_to_void(b.pose.cell, [b.pose.x, b.pose.y], b.z)
                 }
                 _ => {
                     let z = self.world.cell(actor.pose.cell).floor.at(actor.pose.x, actor.pose.y)
                         + actor.z_offset;
                     self.world
-                        .lost_to_void(actor.pose.cell, [actor.pose.x, actor.pose.y], z, true)
+                        .lost_to_void(actor.pose.cell, [actor.pose.x, actor.pose.y], z)
                 }
             };
             if lost {
@@ -2219,7 +2509,7 @@ impl GameSession {
                     && (b.pose.cell as usize) < len
                     && self
                         .world
-                        .lost_to_void(b.pose.cell, [b.pose.x, b.pose.y], b.z, b.grounded)
+                        .lost_to_void(b.pose.cell, [b.pose.x, b.pose.y], b.z)
             })
             .map(|b| b.id)
             .collect();
@@ -2947,6 +3237,13 @@ impl GameSession {
             if !actor.alive {
                 continue;
             }
+            // A view model is drawn at the camera and must not collide, be pushed or be shot.
+            if actor.view_model.is_some() {
+                if let Some(bid) = actor.body_id.take() {
+                    self.physics.remove_body(bid);
+                }
+                continue;
+            }
             if let Some(bid) = actor.body_id
                 && let Some(b) = self.physics.body(bid)
                 && b.inv_mass() > 0.0
@@ -2982,7 +3279,9 @@ impl GameSession {
         let world_len = self.world.len();
 
         for actor in &mut self.actors {
-            if !actor.alive || (actor.pose.cell as usize) >= world_len {
+            if !actor.alive
+                || (actor.view_model.is_none() && (actor.pose.cell as usize) >= world_len)
+            {
                 continue;
             }
             let t = players::nearest_target(&targets, actor.pose.cell, [actor.pose.x, actor.pose.y]);
@@ -2995,6 +3294,9 @@ impl GameSession {
                 1.0
             };
             actor.anim_time += dt * speed_mult;
+            if actor.view_model.is_some() {
+                continue; // animates, but runs no turret or stalker behaviour
+            }
 
             if actor.archetype == ActorArchetype::DefenseTurret {
                 actor.ai_cooldown = (actor.ai_cooldown - dt).max(0.0);
@@ -3282,6 +3584,7 @@ impl GameSession {
             tl.age += dt;
         }
         self.transient_lights.retain(|tl| tl.age < tl.lifetime);
+        self.step_placed_decals(dt);
 
         // 8b. Void cells and the kill plane
         self.apply_void(&mut events);
@@ -3372,6 +3675,9 @@ impl GameSession {
             .filter_map(|s| hear(&self.world, &self.player.pose, s, 10))
             .collect();
 
+        // Audio only (reads the frame, changes nothing the simulation uses).
+        self.note_audio_frame(&events, dt);
+
         let mut event_players = vec![None; events.len()];
         for (player, range) in spans {
             for slot in event_players.get_mut(range.clone()).into_iter().flatten() {
@@ -3420,6 +3726,8 @@ impl GameSession {
                     scale: npc.scale,
                     anim_time: npc.anim_time,
                     highlighted: npc.highlight_timer > 0.0,
+                    tilt: npc.tilt,
+                    ..Default::default()
                 });
             }
             if (npc.pose.cell as usize) < self.world.len() {
@@ -3448,6 +3756,7 @@ impl GameSession {
                         glow: 1.65,
                         alpha: 0.96,
                         near_skip: 0.05,
+                        ..SpriteInst::default()
                     });
                 } else if npc.disposition == NpcDisposition::Friendly {
                     sprites.push(SpriteInst {
@@ -3462,6 +3771,7 @@ impl GameSession {
                         glow: 1.1,
                         alpha: 0.88,
                         near_skip: 0.05,
+                        ..SpriteInst::default()
                     });
                 }
             }
@@ -3481,6 +3791,7 @@ impl GameSession {
             // With guests, the renderer's owner rule hides each body from its own camera, so
             // the others can see it up close.
             near_skip: if self.guests.is_empty() { 0.65 } else { 0.05 },
+            ..SpriteInst::default()
         });
         for (gi, g) in self.guests.iter().enumerate() {
             sprites.push(SpriteInst {
@@ -3495,11 +3806,35 @@ impl GameSession {
                 glow: if g.flashlight_on { 0.4 } else { 0.0 },
                 alpha: 1.0,
                 near_skip: 0.05,
+                ..SpriteInst::default()
             });
         }
 
+        // View models are held in front of the camera of this very frame (no lag, and the right
+        // cell and mirror state right after a portal crossing).
+        let view_camera = self.player.camera(&self.world);
         for a in &self.actors {
             if !a.alive || !a.view_visibility.visible_in(view) {
+                continue;
+            }
+            if let Some(mount) = &a.view_model {
+                if mount.player == 0
+                    && let Some(mesh_id) = &a.mesh_asset
+                    && self.assets.mesh(mesh_id).is_some()
+                {
+                    let (pose, z, tilt) = mount.place(&view_camera);
+                    clips.push(clip_of(mesh_id, a.anim_clip.as_deref()));
+                    placements.push(MeshPlacement {
+                        mesh_id,
+                        pose,
+                        z_offset: z,
+                        scale: a.scale,
+                        anim_time: a.anim_time,
+                        tilt,
+                        view_model: true,
+                        ..Default::default()
+                    });
+                }
                 continue;
             }
             if let Some(mesh_id) = &a.mesh_asset
@@ -3513,6 +3848,8 @@ impl GameSession {
                     scale: a.scale,
                     anim_time: a.anim_time,
                     highlighted: a.highlight_timer > 0.0,
+                    tilt: a.tilt,
+                    ..Default::default()
                 });
             } else if a.archetype == ActorArchetype::StalkerAi
                 && (a.pose.cell as usize) < self.world.len()
@@ -3530,11 +3867,15 @@ impl GameSession {
                     glow: 0.35,
                     alpha: 1.0,
                     near_skip: 0.05,
+                    ..SpriteInst::default()
                 });
             }
         }
 
-        // Render free-standing thrown physics orbs & bouncing shatter debris shards (non-actor rigid bodies)
+        // Render free-standing thrown physics orbs & bouncing shatter debris shards (non-actor rigid
+        // bodies). Debris is listed after projectiles: the renderer draws the first `MAX_SPRITES`
+        // of the list, so the least important sprites (debris, then particles) come last.
+        let mut debris = Vec::new();
         for b in &self.physics.bodies {
             if b.actor_id.is_none() && b.tag == "bouncy_orb" {
                 let r = b.shape.radius_xy();
@@ -3550,10 +3891,11 @@ impl GameSession {
                     glow: 1.4,
                     alpha: 0.95,
                     near_skip: 0.05,
+                    ..SpriteInst::default()
                 });
             } else if b.is_debris {
                 let r = b.shape.radius_xy().max(0.04);
-                sprites.push(SpriteInst {
+                debris.push(SpriteInst {
                     cell: b.pose.cell,
                     pos: [b.pose.x, b.pose.y, b.z],
                     half_width: r * 1.4,
@@ -3565,6 +3907,7 @@ impl GameSession {
                     glow: 0.25,
                     alpha: 0.90,
                     near_skip: 0.05,
+                    ..SpriteInst::default()
                 });
             }
         }
@@ -3593,6 +3936,7 @@ impl GameSession {
                     glow: 1.5,
                     alpha: 0.95,
                     near_skip: 0.05,
+                    ..SpriteInst::default()
                 });
             }
         }
@@ -3616,10 +3960,12 @@ impl GameSession {
                 glow: 2.2,
                 alpha: 1.0,
                 near_skip: 0.05,
+                ..SpriteInst::default()
             });
         }
+        sprites.append(&mut debris);
 
-        // Render portal-aware VFX particles
+        // Render portal-aware VFX particles (last: the first sprites dropped past the cap)
         for p in &self.particles {
             let frac = (p.age / p.lifetime.max(0.01)).clamp(0.0, 1.0);
             let frame = ((frac * 3.99) as u8).min(3);
@@ -3635,6 +3981,7 @@ impl GameSession {
                 glow: p.glow * (1.0 - frac * 0.7),
                 alpha: (1.0 - frac).clamp(0.15, 1.0),
                 near_skip: 0.05,
+                tint: p.tint,
             });
         }
 
@@ -3904,7 +4251,9 @@ pub trait ManifoldGame {
     fn world_generation(&self) -> u64 {
         1
     }
-    /// Synchronize level music, ambient beds, or queued stingers with the live [`manifold_audio::AudioEngine`].
+    /// Synchronize level music, ambient beds, queued sounds and the score (music states,
+    /// parameters, stingers, game-event sounds, bindings, emitters; see [`session_audio`])
+    /// with the live [`manifold_audio::AudioEngine`].
     fn sync_audio(&mut self, audio: &manifold_audio::AudioEngine) {
         let sess = self.session_mut();
         if let Some(m) = sess.queued_music.take() {
@@ -3919,6 +4268,8 @@ pub trait ManifoldGame {
         for p in sess.queued_positional_sfx.drain(..) {
             audio.play_sfx(&p.slug, p.pan, p.distance, p.gain);
         }
+        let inputs = session_audio::audio_frame_inputs(sess, audio);
+        audio.with_center(|ac| session_audio::apply_session_score_audio(sess, ac, &inputs));
     }
     /// Optional access to [`LevelManager`] for in-window level switching (`F6`/`F7`), checkpoints (`F5`/`F9`), and hot-reload (`F8`).
     fn level_manager(&self) -> Option<&LevelManager> {

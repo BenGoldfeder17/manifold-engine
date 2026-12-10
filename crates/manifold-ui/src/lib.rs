@@ -3412,12 +3412,59 @@ mod weapon_dock_tests {
         });
         assert!(dock_diff(&base, &renamed, w, h) > 20, "the label is drawn from the context");
         assert!(dock_diff(&draw(&smg), &draw(&reloading), w, h) > 20, "reloading changes the dock");
-        // A very long name is cut short instead of running out of the dock.
-        let long = UiRenderContext {
-            weapon_label: "W".repeat(80),
-            ..UiRenderContext::default()
+    }
+
+    /// Pixels that differ between `a` and `b` (both `w` wide) inside `x0..x1`, `y0..y1`.
+    fn region_diff(a: &[u8], b: &[u8], w: usize, x0: i32, x1: i32, y0: i32, y1: i32) -> usize {
+        (y0..y1)
+            .flat_map(|y| (x0..x1).map(move |x| (y as usize * w + x as usize) * 4))
+            .filter(|&i| a[i..i + 4] != b[i..i + 4])
+            .count()
+    }
+
+    #[test]
+    fn a_long_weapon_name_is_cut_short_before_the_reserve_and_the_dock_edge() {
+        let ui = UiController::new();
+        let (w, h) = (1280usize, 720usize);
+        let s = ui_scale(h as u32);
+        let (dock_w, pad) = (142 * s, 10 * s);
+        let dock_x = w as i32 - pad - dock_w;
+        let dock_y = h as i32 - pad - 36 * s;
+        // The label line, shadow included.
+        let (y0, y1) = (dock_y + 4 * s, dock_y + 16 * s);
+        let draw = |label: &str, reserve: Option<u32>| {
+            ui.render_rgba(
+                &UiRenderContext {
+                    weapon_label: label.into(),
+                    reserve_ammo: reserve,
+                    ..UiRenderContext::default()
+                },
+                w as u32,
+                h as u32,
+            )
         };
-        let img = draw(&long);
-        assert_eq!(img.len(), w * h * 4);
+        let long_name = "W".repeat(80);
+
+        // With a reserve: the name stops before "+120", which is drawn exactly as beside a
+        // short name.
+        let side_x = dock_x + dock_w - 8 * s - UiCanvas::measure_text("+120", s);
+        let (long, short) = (draw(&long_name, Some(120)), draw("X", Some(120)));
+        assert_eq!(
+            region_diff(&long, &short, w, side_x - 2 * s, w as i32, y0, y1),
+            0,
+            "the long name must not run into the reserve or past the dock"
+        );
+        assert!(
+            region_diff(&long, &short, w, dock_x + 8 * s, side_x - 4 * s, y0, y1) > 50,
+            "the long name is drawn up to the reserve"
+        );
+
+        // Without a reserve: it stops before the dock's right edge.
+        let (long, short) = (draw(&long_name, None), draw("X", None));
+        assert_eq!(
+            region_diff(&long, &short, w, dock_x + dock_w - 6 * s, w as i32, y0, y1),
+            0,
+            "the long name must stay inside the dock"
+        );
     }
 }

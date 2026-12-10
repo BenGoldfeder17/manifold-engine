@@ -209,8 +209,14 @@ pub fn prelude() -> String {
         s.push_str(&format!("const SPRITE_{name}: u32 = {v}u;\n"));
     }
     s.push_str(&format!(
-        "const SPRITE_ATLAS_ROWS: i32 = {};\n",
-        (crate::view::sprite_kind::COUNT as i32) * 3
+        "const MAX_DECALS_PER_CELL: u32 = {}u;\n",
+        crate::view::MAX_DECALS_PER_CELL
+    ));
+    // Sprite atlas frame size; the number of kinds per atlas column comes from the atlas height.
+    s.push_str(&format!(
+        "const SPRITE_TILE_W: i32 = {};\nconst SPRITE_TILE_H: i32 = {};\n",
+        crate::view::SPRITE_TILE_W,
+        crate::view::SPRITE_TILE_H
     ));
 
     s.push_str(CELL_STRUCT);
@@ -311,6 +317,9 @@ fn edge_decor_seed(info: u32) -> u32 { return (info >> 24u) & 0xFFu; }
 fn sprite_kind(s: Sprite) -> u32 { return s.ids.y & 0xFFu; }
 fn sprite_owner(s: Sprite) -> u32 { return (s.ids.y >> 8u) & 0xFFu; }
 fn sprite_frame(s: Sprite) -> u32 { return s.ids.z & 0xFFu; }
+fn sprite_tint(s: Sprite) -> vec3<f32> {
+  return vec3<f32>(f32((s.ids.z >> 8u) & 0xFFu), f32((s.ids.z >> 16u) & 0xFFu), f32(s.ids.z >> 24u)) / 255.0;
+}
 fn plane_at(pl: vec4<f32>, p: vec2<f32>) -> f32 { return pl.x + pl.y * (p.x - 0.5) + pl.z * (p.y - 0.5); }
 "#;
 

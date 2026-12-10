@@ -32,6 +32,7 @@ pub mod math;
 pub mod mesh_catalog;
 pub mod mesh_catalog_ext;
 pub mod mesh_catalog_mega;
+pub mod mesh_texture;
 pub mod starter;
 pub mod starter_ext;
 pub mod starter_mega;
@@ -40,12 +41,22 @@ pub use atlas::{
     AtlasImage, AtlasRect, SPRITE_COLS, SPRITE_ROWS, SPRITE_TILE_H, SPRITE_TILE_W, decal_atlas,
     decor_atlas, draw_hud_rgba, draw_text, sprite_atlas,
 };
+pub use atlas::{
+    CustomDecal, CustomSpriteKind, DecalAtlas, DecalLook, SPRITE_KINDS_PER_BLOCK, SpriteAtlas,
+    builtin_decal_look, decal_atlas_with, decal_tile_from_image, sprite_atlas_with,
+    sprite_sheet_from_image,
+};
 pub use bvh::{
     BVH_SENTINEL, BuiltBvh, CpuMeshHit, GpuBvhNode, GpuMeshInst, GpuMeshTri,
     INST_FLAG_HIGHLIGHTED, INST_FLAG_MIRRORED, INST_FLAG_PORTAL_DUP, MAX_FRAME_INSTANCES,
     MAX_FRAME_TRIS, MAX_LEAF_TRIS, MAX_MESH_TRIS, MESH_TEX_SIZE, MeshGpuFrame, NO_MESH_TEX,
     append_bvh_to_frame, build_bvh, cpu_ray_mesh_in_cell, cpu_ray_mesh_in_cell_textured,
     place_bvh_instance_in_world, tri_alpha,
+};
+pub use bvh::{
+    INST_FLAG_VIEWMODEL, MeshTilt, VIEW_MODEL_REACH, cpu_ray_view_model, footprint_radius_tilted,
+    make_gpu_mesh_inst_tilted, mesh_axes, place_bvh_instance_in_world_tilted,
+    place_view_model_instance,
 };
 pub use forge::{
     BuiltinKind, ForgeBuildSummary, ForgedPbrOutput, MaterialRecipe, MeshNodeRecipe,
@@ -64,6 +75,18 @@ pub use gltf_mesh::{
     builtin_column_pillar, builtin_mesh_catalog, builtin_obelisk_core, builtin_sentinel_construct,
     builtin_survey_drone, export_glb, load_gltf_bytes, load_gltf_bytes_with_limits,
     load_gltf_from_bytes, load_gltf_from_path, load_gltf_path,
+};
+pub use bvh::{cpu_ray_mesh_in_cell_layers, cpu_ray_view_model_layers, tri_alpha_layers};
+pub use forge::import_mesh_file_with_options;
+pub use starter::LARGE_MESH_TEXTURE_LAYERS;
+pub use mesh_texture::{
+    LARGE_MESH_TEX_BYTES, LARGE_MESH_TEX_SIZE, MESH_TEX_LARGE_BIT, is_large_layer, mip_chain,
+    mip_level_count, resample_rgba_box,
+};
+pub use gltf_mesh::{
+    FALLBACK_TARGET_HEIGHT, MeshImportOptions, MeshOrigin, MeshSizing,
+    load_gltf_bytes_with_options, load_gltf_bytes_with_options_and_limits,
+    load_gltf_path_with_options,
 };
 pub use materials::{
     MaterialAssetDef, PbrTextureMaps, bake_material_swatch_rgba, bake_pbr_texture_maps,

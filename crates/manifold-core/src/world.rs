@@ -349,6 +349,18 @@ pub struct ActorSpawnDef {
     pub tag: Option<String>,
     #[serde(default)]
     pub physics: ActorPhysicsDef,
+    /// Pitch of the mesh in radians after `pose.yaw` (positive raises its forward axis, like
+    /// `Camera::pitch`). Visual only: the physics collider does not tilt.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub pitch: f32,
+    /// Roll of the mesh in radians about its forward axis after pitch (positive raises its right
+    /// side, like `Camera::roll`). Visual only.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub roll: f32,
+}
+
+fn is_zero(v: &f32) -> bool {
+    *v == 0.0
 }
 
 fn default_scale() -> f32 {
@@ -688,6 +700,13 @@ pub enum RuleAction {
     OpenNpcDialogue { npc_id: String, node_id: Option<String> },
     /// Close a door again (its edge becomes the door's `closed_kind`).
     CloseDoor { door_id: String },
+    /// Ask the Audio Center's score for music state `state`; it switches on the score's sync
+    /// point (beat, bar, loop end or now). `manifold audio validate` checks the name.
+    SetMusicState { state: String },
+    /// Fire the score's stinger `stinger` over the music.
+    PlayStinger { stinger: String },
+    /// Set audio parameter `param` (a score parameter or a built-in such as `combat`).
+    SetAudioParam { param: String, value: f32 },
 }
 
 /// Serialize a unit-only enum value as its serde name in a plain string.
@@ -885,13 +904,12 @@ impl World {
     }
 
     /// True if something with its feet at `feet_z` in `cell` is lost to the void: below the kill
-    /// plane, or in a void cell and `landed` (standing on its floor) or at its floor height.
-    pub fn lost_to_void(&self, cell: CellId, p: [f32; 2], feet_z: f32, landed: bool) -> bool {
+    /// plane, or in a void cell with the feet at its floor height (standing on a platform body above the floor is safe).
+    pub fn lost_to_void(&self, cell: CellId, p: [f32; 2], feet_z: f32) -> bool {
         if self.below_kill_plane(feet_z) {
             return true;
         }
-        self.is_void_cell(cell)
-            && (landed || feet_z <= self.cell(cell).floor.at(p[0], p[1]) + 0.05)
+        self.is_void_cell(cell) && feet_z <= self.cell(cell).floor.at(p[0], p[1]) + 0.05
     }
 
     /// Checked [`crate::topo::wall_mount_pose`]: errors for an unknown cell, an edge above 3, an

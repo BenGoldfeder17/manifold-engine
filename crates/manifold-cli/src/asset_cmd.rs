@@ -4,7 +4,8 @@ use manifold_assets::{
     AssetRegistry, AtlasImage, MaterialRecipe, NpcCreateParams, asset_schema_example,
     build_material_recipe, build_mesh_recipe, build_music_recipe, build_recipes, build_sfx_recipe,
     create_level_asset, create_npc_asset, create_sky_asset, import_audio_file, import_image_as_pbr,
-    import_mesh_file, load_rgba_256, mesh_recipe_from_template, music_recipe_from_mood,
+    import_mesh_file_with_options, load_rgba_256, mesh_recipe_from_template, music_recipe_from_mood,
+    MeshImportOptions,
     sanitize_slug, sfx_recipe_from_preset, studio_preview_blueprint, BuiltinKind, is_builtin_id,
     choose,
 };
@@ -78,6 +79,7 @@ COMMANDS:
 
   asset import <file>        Import ANY .glb/.gltf, .png/.jpg/.webp (auto-generates Normal + ORM!), or .wav/.ogg
                              [--as <slug>] [--override <mat_slot>] [--height 1.0] [--music]
+                             [--real-scale (metres -> cells) | --scale <cells per unit>] [--keep-origin] [--texture-size 256|1024]
                              [--roughness 0.45] [--metallic 0.0] [--normal-strength 2.0] [--force]
   asset build [recipe.toml]  Compile custom .toml recipes in assets/recipes/ into .glb, .png, or .wav binaries
   asset preview <slug>       Render an instant headless Ultra RT studio preview PNG of any mesh or PBR material
@@ -423,8 +425,8 @@ fn cmd_asset_import(args: &[String]) -> Result<(), String> {
     }
     let o = Opts::parse(
         &args[1..],
-        &["--as", "--override", "--height", "--roughness", "--metallic", "--normal-strength"],
-        &["--music", "--force"],
+        &["--as", "--override", "--height", "--scale", "--texture-size", "--roughness", "--metallic", "--normal-strength"],
+        &["--music", "--force", "--real-scale", "--keep-origin"],
     )?;
     let dir = o.dir();
     let default_stem = src
@@ -441,14 +443,31 @@ fn cmd_asset_import(args: &[String]) -> Result<(), String> {
 
     match ext.as_str() {
         "glb" | "gltf" => {
-            let h = o.f32("--height")?.unwrap_or(1.0);
-            let (dest, asset) = import_mesh_file(&src, &dir, &slug, h, force)?;
+            let mut options = match (o.f32("--scale")?, o.flag("--real-scale")) {
+                (Some(_), true) => return Err("give either --scale or --real-scale, not both".into()),
+                (Some(k), false) if !(k.is_finite() && k > 0.0) => {
+                    return Err(format!("--scale must be a positive number, got {k}"));
+                }
+                (Some(k), false) => MeshImportOptions::scale(k),
+                (None, true) => MeshImportOptions::real_scale(),
+                (None, false) => MeshImportOptions::target_height(o.f32("--height")?.unwrap_or(1.0)),
+            };
+            match o.u32("--texture-size")? {
+                None | Some(256) => {}
+                Some(1024) => options = options.with_texture_size(1024),
+                Some(other) => return Err(format!("--texture-size must be 256 or 1024, got {other}")),
+            }
+            if o.flag("--keep-origin") {
+                options = options.keep_origin();
+            }
+            let (dest, asset) = import_mesh_file_with_options(&src, &dir, &slug, &options, force)?;
             println!(
-                "Imported 3D model '{}' ({} tris, {} clips, {} textures, height={:.2} cells) -> {}",
+                "Imported 3D model '{}' ({} tris, {} clips, {} textures + {} large, height={:.2} cells) -> {}",
                 asset.id,
                 asset.rest_bvh.tris.len(),
                 asset.clip_count(),
                 asset.textures.len(),
+                asset.large_textures.len(),
                 asset.target_height,
                 dest.display()
             );
@@ -601,6 +620,9 @@ fn cmd_asset_preview(args: &[String]) -> Result<(), String> {
     renderer.upload_cells(&ctx.device, &ctx.queue, &session.gpu_cells);
     if !session.assets.mesh_textures.is_empty() {
         renderer.upload_mesh_textures(&ctx.device, &ctx.queue, &session.assets.mesh_textures);
+    }
+    if !session.assets.large_mesh_textures.is_empty() {
+        renderer.upload_large_mesh_textures(&ctx.device, &ctx.queue, &session.assets.large_mesh_textures);
     }
     if !session.assets.custom_pbr_layers.is_empty() {
         renderer.upload_custom_pbr_materials(

@@ -8,7 +8,7 @@ use manifold_core::consts::{BODY_H, BODY_R};
 use manifold_core::march::clear_line;
 use manifold_core::motion::{Body, try_move};
 use manifold_core::rng::Rng;
-use manifold_core::topo::{Unfolded, pass_walk};
+use manifold_core::topo::Unfolded;
 use manifold_core::validate::{can_walk, walk_distances_to};
 use manifold_core::world::{
     DialogueNodeDef, NpcBehavior, NpcDisposition, NpcRole, NpcSpawnDef, NpcTuning, Pose, World,
@@ -119,6 +119,9 @@ pub struct NpcEntity {
     pub detour_angle: f32,
     /// Side (`1.0` or `-1.0`) the NPC prefers to go round props.
     pub detour_side: f32,
+    /// Pitch and roll of the mesh after `pose.yaw` (a body that fell over, a banking flyer).
+    /// Visual only: the hitbox stays an upright cylinder.
+    pub tilt: manifold_assets::MeshTilt,
     /// Local multiplayer: the player a non-hostile `FollowPlayer` NPC follows (default 0; a
     /// player who is down or missing falls back to the nearest standing one).
     pub follow_player: usize,
@@ -187,6 +190,7 @@ impl NpcEntity {
             detour_timer: 0.0,
             detour_angle: 0.0,
             detour_side: 1.0,
+            tilt: manifold_assets::MeshTilt::NONE,
             follow_player: 0,
         }
     }
@@ -891,7 +895,7 @@ fn next_portal_step_xy(world: &World, cell: u32, dist_map: &[u32]) -> Option<[f3
     let mut best_d = u32::MAX;
     for e in 0..4u8 {
         let edge = &world.cell(cell).edges[e as usize];
-        if pass_walk(edge) {
+        if can_walk(world, cell, e) {
             let nd = dist_map.get(edge.to as usize).copied().unwrap_or(u32::MAX);
             if nd < best_d {
                 best_d = nd;

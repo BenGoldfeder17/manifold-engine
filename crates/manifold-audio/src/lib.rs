@@ -17,12 +17,29 @@
 
 #![forbid(unsafe_code)]
 
+pub mod authoring;
 pub mod center;
+mod director;
+mod emitters;
+pub mod palette;
+pub mod score;
 
 pub use center::{
     AudioAssetEntry, AudioBus, AudioCenterCatalog, MusicTrackSpec, builtin_audio_catalog_entries,
     builtin_music_track_specs, encode_stereo_music_wav_22khz,
 };
+pub use authoring::{AudioValidation, PALETTE_TEMPLATE, RenderStats, SCORE_TEMPLATE, TimelineRender};
+pub use director::{BindingCondition, BindingSignal, MAX_CURVE_POINTS, MAX_PENDING_STINGERS, MAX_STEMS};
+pub use emitters::{EmitterFrame, MAX_EMITTERS};
+pub use palette::{ChooseMode, GAME_EVENT_SOUND_NAMES, PaletteFile, SOUND_CUE_NAMES, SoundDef};
+pub use score::{
+    AutoRuleDef, BUILTIN_PARAMETERS, BindingDef, EntryPoint, LayerDef, LevelScoreDef, MixRouteDef,
+    MixTarget, ParamDef, ScoreFile, ScoreSettings, StateDef, StingerDef, SyncPoint, TimelineCue,
+    TimelineFile, TrackMeta, TransitionDef, stock_score,
+};
+
+use director::{Director, StemDeck};
+use palette::Palette;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use lewton::inside_ogg::OggStreamReader;
@@ -105,7 +122,16 @@ struct ActiveVoice {
     /// Seconds since the voice started (`f64` so long clips stay sample-accurate).
     age: f64,
     duration: f64,
+    /// Palette entry that started the voice (for its voice limit), or [`NO_TAG`].
+    tag: u16,
+    /// A score stinger or bridge: on the music bus but not ducked.
+    music_cue: bool,
 }
+
+/// [`ActiveVoice::tag`] of voices no palette entry started.
+pub(crate) const NO_TAG: u16 = u16::MAX;
+/// Most one-shot voices at once; a new voice beyond it replaces the oldest.
+pub(crate) const MAX_VOICES: usize = 48;
 
 /// One looping track on a [`CrossfadeDeck`].
 ///
@@ -249,6 +275,39 @@ pub struct AudioCenterStatus {
     pub active_voices: usize,
     pub bus_volumes: HashMap<String, f32>,
     pub muted_buses: Vec<String>,
+    /// Music state playing now (score), `None` when no music plays.
+    #[serde(default)]
+    pub music_state: Option<String>,
+    /// State the game or the level asked for.
+    #[serde(default)]
+    pub base_music_state: Option<String>,
+    /// Waiting transition: `(frame, state)`.
+    #[serde(default)]
+    pub pending_transition: Option<(u64, String)>,
+    /// Layers of the playing state as `(clip, current gain)`.
+    #[serde(default)]
+    pub layer_gains: Vec<(String, f32)>,
+    /// Smoothed value of every parameter.
+    #[serde(default)]
+    pub parameters: std::collections::BTreeMap<String, f32>,
+    /// Output frames rendered so far.
+    #[serde(default)]
+    pub clock_frames: u64,
+    /// Recent transitions `(frame, state)`.
+    #[serde(default)]
+    pub recent_transitions: Vec<(u64, String)>,
+    /// `"stock"` or the score file installed.
+    #[serde(default)]
+    pub score_source: String,
+    /// Palette file installed, if any.
+    #[serde(default)]
+    pub palette_source: Option<String>,
+    /// Diegetic emitters `(id, clip, current gain)`.
+    #[serde(default)]
+    pub emitters: Vec<(String, String, f32)>,
+    /// Unknown names the game asked for at run time (deduplicated).
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 /// Centralized Audio Center managing all SFX, music tracks, ambient loops, mix buses, and 3D spatial voices.
@@ -261,17 +320,28 @@ pub struct AudioCenter {
     hum_phase: f32,
     noise_seed: u32,
     voices: Vec<ActiveVoice>,
-    music_deck: CrossfadeDeck,
+    /// Music: the score's states on a crossfading deck of sample-locked stems.
+    music_deck: StemDeck,
     ambience_deck: CrossfadeDeck,
+    /// The level track (`@level` in the score), set by `play_music`.
     exploration_music: Option<String>,
+    /// The adaptive chase track (`@chase` in the score).
     chase_music: Option<String>,
-    in_chase_music: bool,
     duck_envelope: f32,
     entries: Vec<AudioAssetEntry>,
     slug_to_entry: HashMap<String, usize>,
     id_to_entry: HashMap<u16, usize>,
     clips: HashMap<u16, Arc<AudioClip>>,
     load_errors: Vec<String>,
+    /// Score runtime: states, transitions, parameters, stingers, bindings, mix routes.
+    director: Director,
+    /// Output frames rendered so far (the clock quantized transitions are scheduled on).
+    clock: u64,
+    palette: Option<Palette>,
+    /// Looping sources placed in the world (capacity reserved for `MAX_EMITTERS`).
+    emitters: Vec<emitters::Emitter>,
+    /// Unknown names asked for at run time (deduplicated, at most 64).
+    warnings: Vec<String>,
 }
 
 /// Backwards-compatible alias to [`AudioCenter`].
@@ -294,21 +364,53 @@ impl AudioCenter {
             bus_muted: [false; 5],
             hum_phase: 0.0,
             noise_seed: 0x1234_5678,
-            voices: Vec::with_capacity(48),
-            music_deck: CrossfadeDeck::default(),
+            voices: Vec::with_capacity(MAX_VOICES),
+            music_deck: StemDeck::with_capacity(),
             ambience_deck: CrossfadeDeck::default(),
             exploration_music: None,
             chase_music: Some("track_chase_tension_percussion".into()),
-            in_chase_music: false,
             duck_envelope: 0.0,
             entries: Vec::new(),
             slug_to_entry: HashMap::new(),
             id_to_entry: HashMap::new(),
             clips: HashMap::new(),
             load_errors: Vec::new(),
+            director: Director::empty(sample_rate.max(8_000) as f32),
+            clock: 0,
+            palette: None,
+            emitters: Vec::with_capacity(MAX_EMITTERS),
+            warnings: Vec::new(),
         };
         center.apply_catalog(&catalog);
+        center.install_stock_score();
         center
+    }
+
+    /// Record an unknown name the game asked for at run time (printed once).
+    pub(crate) fn warn_once(&mut self, msg: String) {
+        if self.warnings.len() < 64 && !self.warnings.contains(&msg) {
+            eprintln!("manifold-audio: {msg}");
+            self.warnings.push(msg);
+        }
+    }
+
+    /// Unknown states, parameters, stingers or sounds the game asked for at run time.
+    pub fn runtime_warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    /// Record a run-time problem (for example an unknown state requested by a rule): printed
+    /// once on stderr and kept in [`AudioCenter::runtime_warnings`] and `inspect().warnings`.
+    pub fn report_runtime_warning(&mut self, msg: String) {
+        self.warn_once(msg);
+    }
+
+    /// Add a voice, replacing the oldest at the limit (never grows the reserved capacity).
+    pub(crate) fn push_voice(&mut self, v: ActiveVoice) {
+        if self.voices.len() >= MAX_VOICES {
+            self.voices.remove(0);
+        }
+        self.voices.push(v);
     }
 
     /// Zero-IO Audio Center pre-populated with all 8 synthesized music tracks & catalog metadata in memory.
@@ -338,66 +440,131 @@ impl AudioCenter {
             }
         }
 
-        // Load all cataloged WAV/OGG files from `assets_dir`
+        // Load all cataloged WAV/OGG files from `assets_dir`. A catalog entry whose file is
+        // missing and that has no synthesized audio is reported (after discovery, which may
+        // supply a dropped replacement), so it never plays as the fallback beep.
+        let catalog_present = catalog_path.is_file();
         let entries_snapshot = center.entries.clone();
+        let mut missing: Vec<String> = Vec::new();
         for entry in &entries_snapshot {
             let full = assets_dir.join(&entry.path);
-            if full.is_file()
-                && let Err(e) = center.load_clip_file(entry.clip_id, &full)
-            {
-                center.report_load_error(format!("audio clip '{}' not loaded: {e}", entry.id));
+            if full.is_file() {
+                if let Err(e) = center.load_clip_file(entry.clip_id, &full) {
+                    center.report_load_error(format!("audio clip '{}' not loaded: {e}", entry.id));
+                }
+            } else if catalog_present && !center.clips.contains_key(&entry.clip_id) {
+                missing.push(entry.id.clone());
             }
         }
 
-        // Auto-discover any extra user-dropped `.wav` / `.ogg` files in `assets/audio/` and `assets/music/`!
-        for (subdir, default_bus, looping) in [
-            ("audio", AudioBus::Sfx, false),
-            ("music", AudioBus::Music, true),
-        ] {
-            let dir = assets_dir.join(subdir);
-            let Ok(rd) = fs::read_dir(&dir) else { continue };
-            let mut paths: Vec<_> = rd.flatten().map(|e| e.path()).collect();
-            paths.sort();
-            for path in paths {
-                let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                if !ext.eq_ignore_ascii_case("wav") && !ext.eq_ignore_ascii_case("ogg") {
+        // Auto-discover user-dropped `.wav` / `.ogg` files anywhere under `assets/audio/` and
+        // `assets/music/`, addressed by file stem (see `discover_audio_files` for the defaults).
+        let mut discovered_from: HashMap<String, String> = HashMap::new();
+        for file in discover_audio_files(assets_dir) {
+            let stem = file.stem.as_str();
+            if let Some(&idx) = center.slug_to_entry.get(stem) {
+                let own = center.entries[idx].clone();
+                if let Some(first) = discovered_from.get(stem) {
+                    center.report_load_error(format!(
+                        "audio file '{}' not loaded: '{}' already provides the clip '{stem}' (clip names are file stems and must be unique)",
+                        file.rel_path, first
+                    ));
                     continue;
                 }
-                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                if center.slug_to_entry.contains_key(stem) {
-                    continue;
+                if assets_dir.join(&own.path).is_file() {
+                    continue; // the catalog entry's own file wins
                 }
-                let next_id = 500u16.saturating_add(center.entries.len() as u16);
-                if let Err(e) = center.load_clip_file(next_id, &path) {
-                    center.report_load_error(format!("audio file not loaded: {e}"));
-                } else {
-                    let dur = center
-                        .clips
-                        .get(&next_id)
-                        .map(|c| c.duration_secs())
-                        .unwrap_or(1.0);
-                    center.register_entry(AudioAssetEntry {
-                        clip_id: next_id,
-                        id: stem.to_string(),
-                        bus: default_bus,
-                        category: subdir.to_string(),
-                        path: format!("{subdir}/{}", path.file_name().unwrap_or_default().to_string_lossy()),
-                        default_gain: 0.8,
-                        looping,
-                        pitch_variance: 0.0,
-                        ref_distance: 2.5,
-                        duration_secs: dur,
-                        description: format!("Custom discovered {subdir} asset '{stem}'"),
-                    });
+                // The catalog's file is gone: the dropped file with the same stem replaces it.
+                match center.load_clip_file(own.clip_id, &file.path) {
+                    Ok(()) => {
+                        let dur = center.clips.get(&own.clip_id).map(|c| c.duration_secs()).unwrap_or(own.duration_secs);
+                        let e = &mut center.entries[idx];
+                        e.path = file.rel_path.clone();
+                        e.duration_secs = dur;
+                        missing.retain(|m| m != stem);
+                        discovered_from.insert(stem.to_string(), file.rel_path.clone());
+                    }
+                    Err(e) => center.report_load_error(format!("audio file not loaded: {e}")),
+                }
+                continue;
+            }
+            let next_id = center.next_free_clip_id();
+            if let Err(e) = center.load_clip_file(next_id, &file.path) {
+                center.report_load_error(format!("audio file not loaded: {e}"));
+            } else {
+                let dur = center
+                    .clips
+                    .get(&next_id)
+                    .map(|c| c.duration_secs())
+                    .unwrap_or(1.0);
+                discovered_from.insert(stem.to_string(), file.rel_path.clone());
+                center.register_entry(AudioAssetEntry {
+                    clip_id: next_id,
+                    id: stem.to_string(),
+                    bus: file.bus,
+                    category: file.category.clone(),
+                    path: file.rel_path.clone(),
+                    default_gain: file.gain,
+                    looping: file.looping,
+                    pitch_variance: 0.0,
+                    ref_distance: 2.5,
+                    duration_secs: dur,
+                    description: format!("Custom discovered {} asset '{stem}'", file.category),
+                });
+            }
+        }
+        for id in missing {
+            let path = center.entry(&id).map(|e| e.path.clone()).unwrap_or_default();
+            center.report_load_error(format!(
+                "audio clip '{id}' is listed in audio_center.toml but its file '{path}' does not exist (and no file named '{id}.wav' / '{id}.ogg' was found under audio/ or music/)"
+            ));
+        }
+
+        // The game's score and sound palette (both optional). A file with errors is reported
+        // and not used; the engine's defaults stay in place.
+        for (rel, is_score) in [("audio/score.toml", true), ("audio/palette.toml", false)] {
+            let path = assets_dir.join(rel);
+            let Ok(raw) = fs::read_to_string(&path) else { continue };
+            let source = path.display().to_string();
+            let res = if is_score {
+                center.load_score_toml(&raw, &source)
+            } else {
+                center.load_palette_toml(&raw, &source)
+            };
+            if let Err(errs) = res {
+                for e in errs {
+                    center.report_load_error(format!("{rel} not used: {e}"));
                 }
             }
         }
 
         center
+    }
+
+    /// Smallest clip id `>= 500` not used by any registered entry or decoded clip.
+    fn next_free_clip_id(&self) -> u16 {
+        let mut id = 500u16;
+        while id < u16::MAX && (self.id_to_entry.contains_key(&id) || self.clips.contains_key(&id)) {
+            id += 1;
+        }
+        id
+    }
+
+    /// True when the clip `slug` is registered and has decoded (or synthesized) audio.
+    pub fn has_pcm(&self, slug: &str) -> bool {
+        self.clip_id(slug).is_some_and(|id| self.clips.get(&id).is_some_and(|c| !c.is_empty()))
+    }
+
+    /// Length in seconds of the decoded audio of clip `slug`, if it has any.
+    pub fn clip_duration_secs(&self, slug: &str) -> Option<f64> {
+        let id = self.clip_id(slug)?;
+        self.clips.get(&id).map(|c| c.duration_secs_f64())
+    }
+
+    /// Decoded audio of clip `slug`, if it has any.
+    pub fn clip(&self, slug: &str) -> Option<&AudioClip> {
+        let id = self.clip_id(slug)?;
+        self.clips.get(&id).map(|c| c.as_ref())
     }
 
     /// Record a clip or catalog that could not be loaded and print it on stderr, so a broken
@@ -506,51 +673,34 @@ impl AudioCenter {
         Ok(())
     }
 
-    /// Crossfade the Music deck to `track_slug` (sets the level's primary exploration soundtrack).
+    /// Set the level's track (the score's `@level` layer) and, when the music state that plays
+    /// it is the one playing (stock: `explore`, i.e. not in the chase music), crossfade to it
+    /// now in `crossfade_secs`. Returns false for an unknown slug.
     pub fn play_music(&mut self, track_slug: &str, crossfade_secs: f32) -> bool {
         let Some(entry) = self.entry(track_slug).cloned() else {
             return false;
         };
         self.exploration_music = Some(entry.id.clone());
-        if !self.in_chase_music {
-            self.music_deck
-                .play(entry.id, entry.clip_id, entry.default_gain, crossfade_secs);
-        }
+        self.director_play_level_track(crossfade_secs);
         true
     }
 
+    /// Fade the music out, forget the level track and any pending transition or auto rule.
     pub fn stop_music(&mut self, fade_out_secs: f32) {
         self.exploration_music = None;
-        self.in_chase_music = false;
-        self.music_deck.stop(fade_out_secs);
+        self.director_stop(fade_out_secs);
     }
 
-    /// Configure the adaptive pursuit soundtrack crossfaded in when `update_threat_mix` exceeds `0.45`.
+    /// Set the track of the score's `@chase` layer (stock: the music crossfaded in while the
+    /// `threat` parameter is above 0.48). `None` disables the stock chase music.
     pub fn set_adaptive_chase_track(&mut self, track_slug: Option<&str>) {
         self.chase_music = track_slug.map(str::to_string);
     }
 
-    /// Automatically crossfade between exploration music and chase tension music based on AI `threat_level`.
+    /// Set the `threat` parameter (`0..1`). With the stock score this crossfades to the chase
+    /// music above 0.48 and back below 0.20, as before; a game score uses it like any parameter.
     pub fn update_threat_mix(&mut self, threat_level: f32) {
-        if threat_level > 0.48 && !self.in_chase_music {
-            if let Some(chase_slug) = self.chase_music.clone()
-                && let Some(entry) = self.entry(&chase_slug).cloned()
-            {
-                self.in_chase_music = true;
-                self.music_deck
-                    .play(entry.id, entry.clip_id, entry.default_gain, 0.75);
-            }
-        } else if threat_level < 0.20 && self.in_chase_music {
-            self.in_chase_music = false;
-            if let Some(exp_slug) = self.exploration_music.clone()
-                && let Some(entry) = self.entry(&exp_slug).cloned()
-            {
-                self.music_deck
-                    .play(entry.id, entry.clip_id, entry.default_gain, 1.40);
-            } else {
-                self.music_deck.stop(1.40);
-            }
-        }
+        self.set_param_index(director::P_THREAT, threat_level);
     }
 
     /// Crossfade the continuous environmental Ambience bed to `ambience_slug`.
@@ -567,8 +717,15 @@ impl AudioCenter {
         self.ambience_deck.stop(fade_out_secs);
     }
 
-    /// Play a named SFX or UI asset by slug with explicit pan (`-1..1`), distance, and gain multiplier.
+    /// Play a named SFX or UI asset by slug with explicit pan (`-1..1`), distance, and gain
+    /// multiplier. A palette entry with that name plays instead when there is one.
     pub fn play_sfx(&mut self, slug: &str, pan: f32, distance: f32, gain: f32) -> bool {
+        if self.palette.is_some() {
+            let bus = self.entry(slug).map(|e| e.bus).unwrap_or(AudioBus::Sfx);
+            if self.palette_play(slug, bus, pan, distance, gain, true).is_some() {
+                return true;
+            }
+        }
         let Some(entry) = self.entry(slug).cloned() else {
             return false;
         };
@@ -585,8 +742,12 @@ impl AudioCenter {
         true
     }
 
-    /// Play a non-spatialized centered 2D UI sound effect by slug (gently ducking music).
+    /// Play a non-spatialized centered 2D UI sound effect by slug (gently ducking music). A
+    /// palette entry with that name plays instead when there is one (its `duck` applies).
     pub fn play_ui(&mut self, slug: &str, gain: f32) -> bool {
+        if self.palette.is_some() && self.palette_play(slug, AudioBus::Ui, 0.0, 0.0, gain, false).is_some() {
+            return true;
+        }
         let Some(entry) = self.entry(slug).cloned() else {
             return false;
         };
@@ -613,6 +774,19 @@ impl AudioCenter {
         slug: &str,
         gain: f32,
     ) -> bool {
+        if self.palette_has(slug) {
+            let at = SoundAt {
+                kind: SoundKind::ImpactKnock,
+                cell: source.cell,
+                pos: [source.x, source.y],
+                gain,
+            };
+            if let Some(cue) = hear(world, &listener, &at, 16) {
+                let bus = self.entry(slug).map(|e| e.bus).unwrap_or(AudioBus::Sfx);
+                self.palette_play(slug, bus, cue.pan, cue.distance, gain, true);
+            }
+            return true;
+        }
         let Some(entry) = self.entry(slug).cloned() else {
             return false;
         };
@@ -630,6 +804,9 @@ impl AudioCenter {
 
     /// Trigger a spatialized [`SoundCue`] resolved through the manifold, automatically routing to loaded `.wav` clips when available.
     pub fn trigger(&mut self, cue: SoundCue) {
+        if self.palette.is_some() && self.palette_trigger(&cue).is_some() {
+            return;
+        }
         let (mapped_kind, bus, pitch_var) = self.map_cue_to_catalog(cue.kind);
         self.trigger_with_bus(
             SoundCue {
@@ -721,9 +898,6 @@ impl AudioCenter {
         if eff_gain < 0.004 {
             return;
         }
-        if self.voices.len() >= 48 {
-            self.voices.remove(0);
-        }
         let jitter = if pitch_variance > 0.0 {
             1.0 + self.next_white_noise() * pitch_variance
         } else {
@@ -749,7 +923,7 @@ impl AudioCenter {
                 .map(|c| c.duration_secs_f64())
                 .unwrap_or(0.5),
         };
-        self.voices.push(ActiveVoice {
+        self.push_voice(ActiveVoice {
             kind: cue.kind,
             bus,
             pan: cue.pan.clamp(-1.0, 1.0),
@@ -757,6 +931,8 @@ impl AudioCenter {
             pitch: jitter,
             age: 0.0,
             duration: (base_dur / jitter as f64).max(0.05),
+            tag: NO_TAG,
+            music_cue: false,
         });
     }
 
@@ -770,17 +946,34 @@ impl AudioCenter {
                 muted_buses.push(b.as_str().into());
             }
         }
+        let active_music_track = self
+            .music_deck
+            .current
+            .and_then(|(ids, n)| if n > 0 { self.id_to_entry.get(&ids[0]) } else { None })
+            .and_then(|&i| self.entries.get(i))
+            .map(|e| e.id.clone());
         AudioCenterStatus {
             sample_rate: self.sample_rate as u32,
             registered_assets: self.entries.len(),
             loaded_pcm_clips: self.clips.len(),
-            active_music_track: self.music_deck.current_slug().map(str::to_string),
+            active_music_track,
             exploration_music_track: self.exploration_music.clone(),
             adaptive_chase_track: self.chase_music.clone(),
             active_ambience_track: self.ambience_deck.current_slug().map(str::to_string),
             active_voices: self.voices.len(),
             bus_volumes,
             muted_buses,
+            music_state: self.music_state().map(str::to_string),
+            base_music_state: self.base_music_state().map(str::to_string),
+            pending_transition: self.pending_music_transition(),
+            layer_gains: self.layer_gains(),
+            parameters: self.parameters(),
+            clock_frames: self.clock,
+            recent_transitions: self.music_transition_log(),
+            score_source: self.score_source().to_string(),
+            palette_source: self.palette.as_ref().map(|p| p.source.clone()),
+            emitters: self.emitter_status(),
+            warnings: self.warnings.clone(),
         }
     }
 
@@ -788,18 +981,38 @@ impl AudioCenter {
     pub fn render_stereo(&mut self, out: &mut [f32]) {
         let dt = 1.0 / self.sample_rate;
         let dt64 = 1.0 / self.sample_rate as f64;
+        let slew = dt / director::STEM_SLEW_SECS;
         for frame in out.chunks_exact_mut(2) {
+            // Score: due transitions / stingers on this exact frame, parameter smoothing, mix routes.
+            self.director_tick();
             if self.duck_envelope > 0.0 {
                 self.duck_envelope = (self.duck_envelope - dt * 0.45).max(0.0);
             }
 
-            let music_bus = self.effective_bus_gain(AudioBus::Music);
-            let amb_bus = self.effective_bus_gain(AudioBus::Ambience);
-            let sfx_bus = self.effective_bus_gain(AudioBus::Sfx);
-            let ui_bus = self.effective_bus_gain(AudioBus::Ui);
+            let mut music_bus = self.effective_bus_gain(AudioBus::Music);
+            let mut amb_bus = self.effective_bus_gain(AudioBus::Ambience);
+            let mut sfx_bus = self.effective_bus_gain(AudioBus::Sfx);
+            let mut ui_bus = self.effective_bus_gain(AudioBus::Ui);
+            // Stingers and bridges ride the music bus without being ducked.
+            let mut music_cue_bus = self.unducked_music_bus_gain();
+            if !self.director.score.mix.is_empty() {
+                let g = self.director.mix_gain;
+                let m = g[AudioBus::Master as usize];
+                music_bus *= g[AudioBus::Music as usize] * m;
+                music_cue_bus *= g[AudioBus::Music as usize] * m;
+                amb_bus *= g[AudioBus::Ambience as usize] * m;
+                sfx_bus *= g[AudioBus::Sfx as usize] * m;
+                ui_bus *= g[AudioBus::Ui as usize] * m;
+            }
 
-            // 1. Music submix deck (dual-track equal-power crossfade)
-            let mus = self.music_deck.sample(dt64, &self.clips);
+            // 1. Music submix deck (the score's states: sample-locked stems, equal-power crossfades)
+            let mut mus = self
+                .music_deck
+                .sample(dt64, &self.clips, &self.director.params, slew);
+            if self.director.music_lp_on {
+                let cut = self.director.music_cutoff;
+                mus = self.director.music_lp.process(mus, cut, self.sample_rate);
+            }
             let mut left = mus[0] * music_bus;
             let mut right = mus[1] * music_bus;
 
@@ -819,21 +1032,47 @@ impl AudioCenter {
                 let bus_g = match v.bus {
                     AudioBus::Ui => ui_bus,
                     AudioBus::Ambience => amb_bus,
+                    AudioBus::Music if v.music_cue => music_cue_bus,
                     AudioBus::Music => music_bus,
                     _ => sfx_bus,
                 };
-                let l_pan = ((1.0 - v.pan) * 0.5).sqrt();
-                let r_pan = ((1.0 + v.pan) * 0.5).sqrt();
+                // Score cues play at their authored level next to the music deck (no pan law).
+                let (l_pan, r_pan) = if v.music_cue {
+                    (1.0, 1.0)
+                } else {
+                    (((1.0 - v.pan) * 0.5).sqrt(), ((1.0 + v.pan) * 0.5).sqrt())
+                };
                 left += s[0] * v.gain * bus_g * l_pan;
                 right += s[1] * v.gain * bus_g * r_pan;
                 v.age += dt64;
             }
             self.voices.retain(|v| v.age < v.duration);
 
+            // 4. Diegetic emitters (looping sources placed in the world)
+            if !self.emitters.is_empty() {
+                let e = self.render_emitters(dt64, [sfx_bus, amb_bus, music_bus, ui_bus]);
+                left += e[0];
+                right += e[1];
+            }
+
+            if self.director.master_lp_on {
+                let cut = self.director.master_cutoff;
+                [left, right] = self.director.master_lp.process([left, right], cut, self.sample_rate);
+            }
+
             // Soft limiter
             frame[0] = left.tanh();
             frame[1] = right.tanh();
+            self.clock += 1;
         }
+    }
+
+    /// Music bus gain without the sidechain duck (for stingers and bridges).
+    fn unducked_music_bus_gain(&self) -> f32 {
+        if self.bus_muted[AudioBus::Master as usize] || self.bus_muted[AudioBus::Music as usize] {
+            return 0.0;
+        }
+        self.bus_volumes[AudioBus::Master as usize] * self.bus_volumes[AudioBus::Music as usize]
     }
 
     /// Render `duration_secs` of mixed stereo audio offline into a 16-bit PCM `.wav` byte vector.
@@ -905,6 +1144,114 @@ impl AudioCenter {
         self.noise_seed = x;
         ((x & 0xFFFF) as f32 / 32767.5) - 1.0
     }
+}
+
+/// A `.wav` / `.ogg` file found under `assets/audio/` or `assets/music/` and the catalog defaults
+/// it gets when `audio_center.toml` does not list it.
+#[derive(Clone, Debug)]
+struct DiscoveredAudioFile {
+    path: std::path::PathBuf,
+    /// Path relative to the assets folder with `/` separators (`music/stems/boss_drums.wav`).
+    rel_path: String,
+    stem: String,
+    bus: AudioBus,
+    looping: bool,
+    gain: f32,
+    category: String,
+}
+
+/// Every `.wav` / `.ogg` under `assets/audio/` and `assets/music/` (sub-folders included, four
+/// levels deep), sorted by path. Defaults by folder:
+/// - files directly in `audio/`: bus `sfx`, one-shot, gain 0.8, category `audio` (as before);
+/// - files directly in `music/`: bus `music`, looping, gain 0.8, category `music` (as before);
+/// - `audio/ambience/**` or `audio/ambient/**`: bus `ambience`, looping, gain 0.65;
+/// - `audio/ui/**`: bus `ui`, one-shot, gain 0.8;
+/// - any other `audio/<folder>/**`: bus `sfx`, one-shot, gain 0.8, category `<folder>`;
+/// - `music/<folder>/**` (stems, stingers): bus `music`, looping, gain 0.8, category `<folder>`.
+fn discover_audio_files(assets_dir: &Path) -> Vec<DiscoveredAudioFile> {
+    fn walk(dir: &Path, depth: u32, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(rd) = fs::read_dir(dir) else { return };
+        let mut paths: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        for p in paths {
+            if p.is_dir() {
+                if depth < 4 {
+                    walk(&p, depth + 1, out);
+                }
+            } else if p
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("wav") || e.eq_ignore_ascii_case("ogg"))
+            {
+                out.push(p);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    for top in ["audio", "music"] {
+        let root = assets_dir.join(top);
+        let mut paths = Vec::new();
+        walk(&root, 0, &mut paths);
+        for path in paths {
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let rel_inner: Vec<String> = path
+                .strip_prefix(&root)
+                .map(|r| r.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect())
+                .unwrap_or_default();
+            let folder = if rel_inner.len() > 1 {
+                Some(rel_inner[0].to_ascii_lowercase())
+            } else {
+                None
+            };
+            let (bus, looping, gain, category) = match (top, folder.as_deref()) {
+                ("music", None) => (AudioBus::Music, true, 0.8, "music".to_string()),
+                ("music", Some(f)) => (AudioBus::Music, true, 0.8, f.to_string()),
+                (_, None) => (AudioBus::Sfx, false, 0.8, "audio".to_string()),
+                (_, Some("ambience" | "ambient" | "ambiences")) => {
+                    (AudioBus::Ambience, true, 0.65, "ambience".to_string())
+                }
+                (_, Some("ui")) => (AudioBus::Ui, false, 0.8, "ui".to_string()),
+                (_, Some(f)) => (AudioBus::Sfx, false, 0.8, f.to_string()),
+            };
+            found.push(DiscoveredAudioFile {
+                rel_path: format!("{top}/{}", rel_inner.join("/")),
+                path: path.clone(),
+                stem: stem.to_string(),
+                bus,
+                looping,
+                gain,
+                category,
+            });
+        }
+    }
+    found
+}
+
+/// Encode interleaved `f32` samples (`channels` per frame, clamped to `-1..1`) as a 16-bit PCM
+/// RIFF/WAVE file.
+pub fn encode_wav_pcm16(interleaved: &[f32], sample_rate: u32, channels: u16) -> Vec<u8> {
+    let channels = channels.max(1);
+    let data_bytes = (interleaved.len() * 2) as u32;
+    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&channels.to_le_bytes());
+    wav.extend_from_slice(&sample_rate.to_le_bytes());
+    wav.extend_from_slice(&(sample_rate * 2 * channels as u32).to_le_bytes());
+    wav.extend_from_slice(&(2 * channels).to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+    for s in interleaved {
+        let pcm = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
+        wav.extend_from_slice(&pcm.to_le_bytes());
+    }
+    wav
 }
 
 fn synth_voice_sample(

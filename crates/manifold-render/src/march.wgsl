@@ -23,6 +23,13 @@ const WALK_CELL: u32 = 0u;
 const WALK_SCAN_INST: u32 = 1u;
 const WALK_MESH_BVH: u32 = 2u;
 
+// `manifold_assets::INST_FLAG_VIEWMODEL`: tested only by primary rays in the camera's cell.
+const INST_FLAG_VIEWMODEL: u32 = 8u;
+// `manifold_assets::VIEW_MODEL_REACH`: view-model hits this close to the eye win over walls.
+const VIEW_MODEL_REACH: f32 = 1.5;
+// `mode_flags.w` bit: the frame has view-model instances.
+const VIEW_FLAG_VIEWMODEL: u32 = 8u;
+
 const MAX_RAY_STEPS: i32 = 192;
 // Largest BVH leaf (`manifold_assets::bvh::MAX_LEAF_TRIS`).
 const MAX_LEAF_TRIS: u32 = 4u;
@@ -88,6 +95,37 @@ fn mesh_inst_lower_bound(cell: u32, count: u32) -> u32 {
     }
   }
   return lo;
+}
+
+// First index in `sprites[0..count]` whose cell is >= `cell`. The renderer uploads sprites sorted
+// by cell, so a cell's sprites are the contiguous run starting here.
+fn sprite_lower_bound(cell: u32, count: u32) -> u32 {
+  var lo = 0u;
+  var hi = count;
+  for (var it: u32 = 0u; it < 32u; it = it + 1u) {
+    if (lo >= hi) { break; }
+    let mid = lo + (hi - lo) / 2u;
+    if (sprites[mid].ids.x < cell) {
+      lo = mid + 1u;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
+// Atlas texel of `frame` (0..4) of sprite `kind` seen from `facing` (0 front, 1 side, 2 back) at
+// (u, v) in 0..1. Each kind is a 4 x 3 block of SPRITE_TILE_W x SPRITE_TILE_H frames; kinds are
+// stacked in column blocks as tall as the atlas (`manifold_assets::sprite_atlas_with`), so the
+// kinds per block come from the atlas height.
+fn sprite_atlas_texel(kind: u32, facing: u32, frame: u32, u_sp: f32, v_sp: f32) -> vec2<i32> {
+  let dim = vec2<i32>(textureDimensions(t_sprite_atlas));
+  let per_block = u32(max(dim.y / (3 * SPRITE_TILE_H), 1));
+  let col = (kind / per_block) * 4u + (frame & 3u);
+  let row = (kind % per_block) * 3u + facing;
+  let px = clamp(i32(col) * SPRITE_TILE_W + i32(u_sp * f32(SPRITE_TILE_W)), 0, dim.x - 1);
+  let py = clamp(i32(row) * SPRITE_TILE_H + i32(v_sp * f32(SPRITE_TILE_H)), 0, dim.y - 1);
+  return vec2<i32>(px, py);
 }
 
 fn snap_to_edge(p: vec2<f32>, e: u32) -> vec2<f32> {
@@ -232,12 +270,33 @@ fn mesh_tri_uv(tri: GpuMeshTri, u: f32, v: f32) -> vec2<f32> {
 
 // Texel of the mesh texture array for an unwrapped UV: wrapped per sample, nearest texel.
 fn mesh_texel(uv: vec2<f32>) -> vec2<i32> {
-  let tdim = vec2<i32>(textureDimensions(t_mesh_tex));
+  return mesh_texel_in(uv, vec2<i32>(textureDimensions(t_mesh_tex)));
+}
+
+// Nearest texel of a `tdim`-sized layer for an unwrapped UV, wrapped per sample.
+fn mesh_texel_in(uv: vec2<f32>, tdim: vec2<i32>) -> vec2<i32> {
   return clamp(vec2<i32>(floor((uv - floor(uv)) * vec2<f32>(tdim))), vec2<i32>(0), tdim - vec2<i32>(1));
 }
 
+// `tex_layer` bit selecting the large (1024x1024) array `t_mesh_tex_large`
+// (`manifold_assets::MESH_TEX_LARGE_BIT`); NO_MESH_TEX (all bits) still means untextured.
+const MESH_TEX_LARGE_BIT: u32 = 0x80000000u;
+
+fn mesh_tri_is_large(tri: GpuMeshTri) -> bool {
+  return (tri.tex_layer & MESH_TEX_LARGE_BIT) != 0u;
+}
+
+// Layer index of a textured triangle within its array.
+fn mesh_tri_layer(tri: GpuMeshTri) -> i32 {
+  return i32(tri.tex_layer & ~MESH_TEX_LARGE_BIT);
+}
+
 fn mesh_tri_has_texture(tri: GpuMeshTri) -> bool {
-  return tri.tex_layer != NO_MESH_TEX && tri.tex_layer < textureNumLayers(t_mesh_tex);
+  if (tri.tex_layer == NO_MESH_TEX) { return false; }
+  if (mesh_tri_is_large(tri)) {
+    return (tri.tex_layer & ~MESH_TEX_LARGE_BIT) < textureNumLayers(t_mesh_tex_large);
+  }
+  return tri.tex_layer < textureNumLayers(t_mesh_tex);
 }
 
 fn mesh_tri_metallic(tri: GpuMeshTri) -> f32 { return f32(tri.material & 0xFFu) / 255.0; }
@@ -250,7 +309,13 @@ fn mesh_tri_cut_out(tri: GpuMeshTri, u: f32, v: f32) -> bool {
   if (cut <= 0.0) { return false; }
   var a = f32((tri.rgba >> 24u) & 0xFFu) / 255.0;
   if (mesh_tri_has_texture(tri)) {
-    a = a * textureLoad(t_mesh_tex, mesh_texel(mesh_tri_uv(tri, u, v)), i32(tri.tex_layer), 0).a;
+    let uv = mesh_tri_uv(tri, u, v);
+    if (mesh_tri_is_large(tri)) {
+      let tdim = vec2<i32>(textureDimensions(t_mesh_tex_large));
+      a = a * textureLoad(t_mesh_tex_large, mesh_texel_in(uv, tdim), mesh_tri_layer(tri), 0).a;
+    } else {
+      a = a * textureLoad(t_mesh_tex, mesh_texel(uv), mesh_tri_layer(tri), 0).a;
+    }
   }
   return a < cut;
 }
@@ -526,18 +591,16 @@ fn march_cell_step(
     }
   }
 
-  // Optional alpha-tested upright billboard sprites
+  // Optional alpha-tested upright billboard sprites: only this cell's run of the sorted list
   if (check_sprites && !res.hit_entry && sprite_count > 0u) {
-    let sc = min(i32(sprite_count), MAX_SPRITES);
+    let sc = min(sprite_count, u32(MAX_SPRITES));
     let dir_xy_len2 = dot(d.xy, d.xy);
     if (dir_xy_len2 > 1.0e-8) {
       let fwd_xy = normalize(d.xy);
       let right_xy = vec2<f32>(fwd_xy.y, -fwd_xy.x) * select(1.0, -1.0, mirrored);
-      let sp_dim = vec2<i32>(textureDimensions(t_sprite_atlas));
-      for (var si: i32 = 0; si < MAX_SPRITES; si = si + 1) {
-        if (si >= sc) { break; }
+      for (var si: u32 = sprite_lower_bound(cell_idx, sc); si < sc; si = si + 1u) {
         let sp = sprites[si];
-        if (sp.ids.x != cell_idx) { continue; }
+        if (sp.ids.x != cell_idx) { break; }
         let near_skip = bitcast<f32>(sp.ids.w);
         let denom = dot(d.xy, fwd_xy);
         let ts = dot(sp.pos.xy - o.xy, fwd_xy) / denom;
@@ -555,21 +618,15 @@ fn march_cell_step(
         let sp_fwd = vec2<f32>(cos(sp.shape.y), sin(sp.shape.y));
         let face_dot = dot(sp_fwd, -fwd_xy);
         let facing: u32 = select(select(1u, 2u, face_dot < -0.5), 0u, face_dot > 0.5);
-        let row = sprite_kind(sp) * 3u + facing;
-        let col = sprite_frame(sp) & 3u;
-
-        let tile_w = sp_dim.x / 4;
-        let tile_h = sp_dim.y / SPRITE_ATLAS_ROWS;
-        let px = clamp(i32(col) * tile_w + i32(u_sp * f32(tile_w)), 0, sp_dim.x - 1);
-        let py = clamp(i32(row) * tile_h + i32(v_sp * f32(tile_h)), 0, sp_dim.y - 1);
-        let texel = textureLoad(t_sprite_atlas, vec2<i32>(px, py), 0);
+        let texel = textureLoad(t_sprite_atlas, sprite_atlas_texel(sprite_kind(sp), facing, sprite_frame(sp), u_sp, v_sp), 0);
         if (texel.a * sp.shape.w > 0.5) {
           res.best_t = ts;
           res.hit_inside = true;
           res.surf = SURF_SPRITE;
-          res.index = u32(si);
+          // Sprite payload (see gbuffer.wgsl): 16-bit index = index | (extra >> 10) << 8.
+          res.index = si & 0xFFu;
           res.part = u32(clamp(u_sp * 255.0, 0.0, 255.0));
-          res.extra = u32(clamp(v_sp * 255.0, 0.0, 255.0)) | (facing << 8u);
+          res.extra = u32(clamp(v_sp * 255.0, 0.0, 255.0)) | (facing << 8u) | (((si >> 8u) & 0xFFu) << 10u);
           res.n = vec3<f32>(-fwd_xy.x, -fwd_xy.y, 0.0);
         }
       }

@@ -31,6 +31,7 @@ fn body_sprite(cell: u32, x: f32, owner: u8) -> SpriteInst {
         glow: 0.0,
         alpha: 1.0,
         near_skip: 0.05,
+        ..SpriteInst::default()
     }
 }
 

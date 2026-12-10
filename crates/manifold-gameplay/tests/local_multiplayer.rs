@@ -80,6 +80,8 @@ fn crate_actor(id: &str, pose: Pose) -> ActorSpawnDef {
         audio_asset: None,
         tag: None,
         physics: ActorPhysicsDef::default(),
+        pitch: 0.0,
+        roll: 0.0,
     }
 }
 

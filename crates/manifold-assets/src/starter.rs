@@ -10,8 +10,20 @@
 //! registered by the Asset Forge in an existing directory are kept.
 
 use crate::atlas::{AtlasImage, decal_atlas, decor_atlas, sprite_atlas};
-use crate::bvh::{MeshGpuFrame, append_bvh_to_frame, place_bvh_instance_in_world};
-use crate::gltf_mesh::{MeshAsset, load_gltf_path};
+use crate::atlas::{
+    CustomDecal, CustomSpriteKind, DecalAtlas, DecalLook, SpriteAtlas, decal_atlas_with,
+    decal_tile_from_image, sprite_atlas_with, sprite_sheet_from_image,
+};
+use manifold_core::consts::decal;
+use manifold_core::view::sprite_kind;
+use crate::bvh::{
+    MeshGpuFrame, MeshTilt, append_bvh_to_frame, place_bvh_instance_in_world_tilted,
+    place_view_model_instance,
+};
+use crate::gltf_mesh::{MeshAsset, MeshImportOptions, MeshOrigin, MeshSizing, load_gltf_path_with_options};
+use crate::mesh_texture::{
+    LARGE_MESH_TEX_BYTES, LARGE_MESH_TEX_SIZE, MESH_TEX_LARGE_BIT, is_large_layer, resample_rgba_box,
+};
 use crate::materials::{MaterialAssetDef, bake_pbr_texture_maps, builtin_material_defs};
 use crate::mesh_catalog::builtin_mesh_catalog;
 use crate::starter_ext::{
@@ -40,8 +52,19 @@ use std::f32::consts::TAU;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// One mesh in `assets/assets.toml`. A hand-written entry needs only `id` and `target_height`;
-/// an empty `category` or `description` keeps the value the mesh would have without the entry.
+/// One mesh in `assets/assets.toml`. A hand-written entry needs only `id` (and usually
+/// `target_height`); an empty `category` or `description`, or a missing or non-positive
+/// `target_height`, keeps the value the mesh would have without the entry.
+///
+/// Optional sizing / origin keys (all off by default, which is the historical import): `scale`
+/// (authored units times this are cells; wins over the other two), `real_scale = true` (authored
+/// metres become cells, one cell being `CELL_METERS` = 2 m), otherwise `target_height`; and
+/// `keep_origin = true` (the authored origin stays the pivot instead of the model being grounded
+/// and centred). See [`MeshManifestEntry::import_options`].
+///
+/// Optional `texture_size = 1024`: base-colour images larger than 256 on a side stay at
+/// `1024x1024` in the large texture array (see [`LARGE_MESH_TEXTURE_LAYERS`]); without it every
+/// image is reduced to `256x256`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MeshManifestEntry {
     pub id: String,
@@ -49,11 +72,51 @@ pub struct MeshManifestEntry {
     pub category: String,
     #[serde(default)]
     pub path: String,
+    #[serde(default)]
     pub target_height: f32,
     #[serde(default)]
     pub animated: bool,
     #[serde(default)]
     pub description: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub real_scale: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_origin: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub texture_size: Option<u32>,
+}
+
+impl MeshManifestEntry {
+    /// The import options this entry asks for; `fallback_height` is used when `target_height`
+    /// is missing or not a positive number.
+    pub fn import_options(&self, fallback_height: f32) -> MeshImportOptions {
+        let sizing = match self.scale {
+            Some(k) => MeshSizing::Scale(k),
+            None if self.real_scale => MeshSizing::RealScale,
+            None => MeshSizing::TargetHeight(
+                if self.target_height.is_finite() && self.target_height > 0.0 {
+                    self.target_height
+                } else {
+                    fallback_height
+                },
+            ),
+        };
+        let origin = if self.keep_origin { MeshOrigin::Authored } else { MeshOrigin::Grounded };
+        MeshImportOptions { sizing, origin, texture_size: self.texture_size.unwrap_or(crate::bvh::MESH_TEX_SIZE) }
+    }
+
+    /// Set the sizing / origin / texture-size keys from `options` (`target_height` is left alone).
+    pub fn set_import_options(&mut self, options: &MeshImportOptions) {
+        self.real_scale = options.sizing == MeshSizing::RealScale;
+        self.scale = match options.sizing {
+            MeshSizing::Scale(k) => Some(k),
+            _ => None,
+        };
+        self.keep_origin = options.origin == MeshOrigin::Authored;
+        self.texture_size = options.wants_large_textures().then_some(crate::LARGE_MESH_TEX_SIZE);
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -137,6 +200,11 @@ pub const MAX_MESH_TEXTURE_LAYERS: usize = MAX_TEXTURE_LAYERS;
 /// Above [`BASELINE_TEXTURE_LAYERS`] this needs a GPU with more texture-array layers; on a
 /// 256-layer device the renderer keeps the first 85 slots and warns.
 pub const MAX_CUSTOM_PBR_LAYERS: usize = 3 * 128;
+/// Most `1024x1024` layers the large mesh texture array holds (the registry's default
+/// [`AssetRegistry::large_texture_capacity`]). The GPU array grows with use: each layer takes
+/// 4 MiB, about 5.3 MiB with its mips, so a full array is about 341 MiB. Layers beyond the
+/// capacity are stored as `256x256` layers with a warning.
+pub const LARGE_MESH_TEXTURE_LAYERS: usize = 64;
 
 /// Side-car metadata of a custom PBR slot override, stored next to its maps as
 /// `assets/textures/custom/<slot>.toml`.
@@ -179,16 +247,50 @@ pub struct AssetRegistry {
     /// Problems found while loading (files skipped, limits reached); each is also printed once.
     pub warnings: Vec<String>,
     mesh_textures_revision: u64,
+    /// `1024x1024` RGBA8 layers of the large mesh texture array (each mesh's own layers start at
+    /// its `large_tex_base`); at most [`AssetRegistry::large_texture_capacity`] of them.
+    pub large_mesh_textures: Vec<Vec<u8>>,
+    large_mesh_textures_revision: u64,
+    large_texture_capacity: usize,
+    /// Sprite kinds added from data, ids `sprite_kind::COUNT..` in this order.
+    custom_sprite_kinds: Vec<CustomSpriteKind>,
+    /// Decals added from data, ids `decal::COUNT..` in this order.
+    custom_decals: Vec<CustomDecal>,
+    vfx_revision: u64,
 }
 
+/// One mesh to draw this frame. Build it with `..Default::default()` so new fields keep working.
 #[derive(Clone, Debug)]
 pub struct MeshPlacement<'a> {
     pub mesh_id: &'a str,
     pub pose: Pose,
+    /// Height of the mesh origin above the floor at `(pose.x, pose.y)`; for a view model
+    /// (`view_model: true`) the absolute height in `pose.cell`'s chart instead.
     pub z_offset: f32,
     pub scale: f32,
     pub anim_time: f32,
     pub highlighted: bool,
+    /// Pitch and roll after `pose.yaw` (visual only; see [`MeshTilt`]).
+    pub tilt: MeshTilt,
+    /// First-person view model: one instance flagged [`crate::INST_FLAG_VIEWMODEL`] at
+    /// `(pose.x, pose.y, z_offset)` in `pose.cell` (the camera's cell), which may lie outside
+    /// the cell; see [`crate::place_view_model_instance`]. `false` by default.
+    pub view_model: bool,
+}
+
+impl Default for MeshPlacement<'_> {
+    fn default() -> Self {
+        Self {
+            mesh_id: "",
+            pose: Pose::new(0, 0.5, 0.5, 0.0),
+            z_offset: 0.0,
+            scale: 1.0,
+            anim_time: 0.0,
+            highlighted: false,
+            tilt: MeshTilt::NONE,
+            view_model: false,
+        }
+    }
 }
 
 impl AssetRegistry {
@@ -210,6 +312,12 @@ impl AssetRegistry {
             custom_pbr_emissive: [[0.0; 4]; 128],
             warnings: Vec::new(),
             mesh_textures_revision: 0,
+            large_mesh_textures: Vec::new(),
+            large_mesh_textures_revision: 0,
+            large_texture_capacity: LARGE_MESH_TEXTURE_LAYERS,
+            custom_sprite_kinds: Vec::new(),
+            custom_decals: Vec::new(),
+            vfx_revision: 0,
         }
     }
 
@@ -227,16 +335,12 @@ impl AssetRegistry {
         let mut reg = Self::builtin_starter();
         reg.root_dir = Some(assets_dir.to_path_buf());
 
-        // Optional `assets/assets.toml` metadata so custom `.glb` models keep their exact target_height/category/description.
-        let manifest_mesh_meta: HashMap<String, (f32, String, String)> =
+        // Optional `assets/assets.toml` metadata so custom `.glb` models keep their exact
+        // sizing / origin options, category and description.
+        let manifest_mesh_meta: HashMap<String, MeshManifestEntry> =
             match crate::catalog_io::read_manifest(assets_dir) {
                 Ok(m) => m
-                    .map(|m| {
-                        m.meshes
-                            .into_iter()
-                            .map(|e| (e.id, (e.target_height, e.category, e.description)))
-                            .collect()
-                    })
+                    .map(|m| m.meshes.into_iter().map(|e| (e.id.clone(), e)).collect())
                     .unwrap_or_default(),
                 Err(e) => {
                     reg.warn(e);
@@ -270,15 +374,15 @@ impl AssetRegistry {
                     .mesh(&stem)
                     .map(|m| (m.target_height, m.category.clone(), m.description.clone()))
                     .unwrap_or_else(|| (0.85, "custom".into(), format!("Custom glTF mesh '{stem}'")));
-                let (target_h, cat, desc) = match manifest_mesh_meta.get(&stem) {
-                    Some((h, cat, desc)) => (
-                        *h,
-                        if cat.is_empty() { fallback.1 } else { cat.clone() },
-                        if desc.is_empty() { fallback.2 } else { desc.clone() },
+                let (options, cat, desc) = match manifest_mesh_meta.get(&stem) {
+                    Some(e) => (
+                        e.import_options(fallback.0),
+                        if e.category.is_empty() { fallback.1 } else { e.category.clone() },
+                        if e.description.is_empty() { fallback.2 } else { e.description.clone() },
                     ),
-                    None => fallback,
+                    None => (MeshImportOptions::target_height(fallback.0), fallback.1, fallback.2),
                 };
-                match load_gltf_path(&stem, &path, target_h) {
+                match load_gltf_path_with_options(&stem, &path, &options) {
                     Ok(mut loaded) => {
                         loaded.category = cat;
                         loaded.description = desc;
@@ -397,6 +501,7 @@ impl AssetRegistry {
                 }
             }
         }
+        reg.load_custom_vfx(assets_dir);
         reg
     }
 
@@ -422,13 +527,18 @@ impl AssetRegistry {
 
     /// Add (or, with `replace`, replace) a mesh at runtime without going through files. The mesh's
     /// own [`MeshAsset::textures`] are appended to [`AssetRegistry::mesh_textures`] and its
-    /// `tex_base` set to where they start; a mesh with no textures of its own keeps its `tex_base`
-    /// and its triangle layers must then name existing GPU layers (e.g. from
-    /// [`AssetRegistry::add_texture_layer`]). Returns the mesh index.
+    /// `tex_base` set to where they start, and likewise its [`MeshAsset::large_textures`] to
+    /// [`AssetRegistry::large_mesh_textures`] (`large_tex_base`). Large layers beyond
+    /// [`AssetRegistry::large_texture_capacity`] are reduced to `256x256` layers (area filter)
+    /// with a warning in [`AssetRegistry::warnings`]. A mesh with no texture layers of its own
+    /// keeps its bases and its triangle layers must then name existing GPU layers (e.g. from
+    /// [`AssetRegistry::add_texture_layer`] / [`AssetRegistry::add_large_texture_layer`]).
+    /// Returns the mesh index.
     ///
     /// Errors: the id exists and `replace` is false; the texture layers would exceed
-    /// [`MAX_MESH_TEXTURE_LAYERS`]; a triangle names a layer that does not exist; more than 65 535
-    /// meshes. Layers of a replaced mesh stay in the array (unused).
+    /// [`MAX_MESH_TEXTURE_LAYERS`]; a layer has the wrong size; a triangle names a layer that
+    /// does not exist; more than 65 535 meshes. Layers of a replaced mesh stay in the arrays
+    /// (unused).
     pub fn add_mesh(&mut self, mut mesh: MeshAsset, replace: bool) -> Result<u16, String> {
         let existing = self.mesh_lookup.get(&mesh.id).copied();
         if existing.is_some() && !replace {
@@ -437,15 +547,22 @@ impl AssetRegistry {
         if existing.is_none() && self.meshes.len() >= u16::MAX as usize {
             return Err("the registry holds the maximum of 65535 meshes".into());
         }
-        if mesh.textures.is_empty() {
-            let max_layer = mesh
-                .parts
-                .iter()
-                .flat_map(|p| p.tris.iter())
-                .filter(|t| t.tex_layer != crate::bvh::NO_MESH_TEX)
-                .map(|t| t.tex_layer as u64 + mesh.tex_base as u64)
-                .max();
-            if let Some(l) = max_layer
+        if let Some(bad) = mesh.large_textures.iter().find(|t| t.len() != LARGE_MESH_TEX_BYTES) {
+            return Err(format!("mesh '{}' has a large texture layer of {} bytes (expected 1024x1024 RGBA8)", mesh.id, bad.len()));
+        }
+        if mesh.textures.is_empty() && mesh.large_textures.is_empty() {
+            let used = |large: bool| {
+                mesh.parts
+                    .iter()
+                    .flat_map(|p| p.tris.iter())
+                    .filter(|t| t.tex_layer != crate::bvh::NO_MESH_TEX && is_large_layer(t.tex_layer) == large)
+                    .map(|t| match large {
+                        true => (t.tex_layer & !MESH_TEX_LARGE_BIT) as u64 + mesh.large_tex_base as u64,
+                        false => t.tex_layer as u64 + mesh.tex_base as u64,
+                    })
+                    .max()
+            };
+            if let Some(l) = used(false)
                 && l >= self.mesh_textures.len() as u64
             {
                 return Err(format!(
@@ -454,7 +571,20 @@ impl AssetRegistry {
                     self.mesh_textures.len()
                 ));
             }
+            if let Some(l) = used(true)
+                && l >= self.large_mesh_textures.len() as u64
+            {
+                return Err(format!(
+                    "mesh '{}' uses large texture layer {l} but only {} large layers exist",
+                    mesh.id,
+                    self.large_mesh_textures.len()
+                ));
+            }
         } else {
+            let free_large = self.large_texture_capacity.saturating_sub(self.large_mesh_textures.len());
+            if mesh.large_textures.len() > free_large {
+                self.demote_large_layers(&mut mesh, free_large);
+            }
             if self.mesh_textures.len() + mesh.textures.len() > MAX_MESH_TEXTURE_LAYERS {
                 return Err(format!(
                     "mesh '{}' needs {} texture layers but only {} of {MAX_MESH_TEXTURE_LAYERS} are free",
@@ -467,10 +597,17 @@ impl AssetRegistry {
                 return Err(format!("mesh '{}' has a texture layer of {} bytes (expected 256x256 RGBA8)", mesh.id, bad.len()));
             }
             mesh.tex_base = self.mesh_textures.len() as u32;
-            // The cached rest pose holds absolute layers: rebuild it for the new base.
+            mesh.large_tex_base = self.large_mesh_textures.len() as u32;
+            // The cached rest pose holds absolute layers: rebuild it for the new bases.
             mesh.rest_bvh = mesh.compute_rest_bvh();
-            self.mesh_textures.extend(mesh.textures.iter().cloned());
-            self.mesh_textures_revision += 1;
+            if !mesh.textures.is_empty() {
+                self.mesh_textures.extend(mesh.textures.iter().cloned());
+                self.mesh_textures_revision += 1;
+            }
+            if !mesh.large_textures.is_empty() {
+                self.large_mesh_textures.extend(mesh.large_textures.iter().cloned());
+                self.large_mesh_textures_revision += 1;
+            }
         }
         let idx = match existing {
             Some(i) => {
@@ -504,6 +641,77 @@ impl AssetRegistry {
         Ok((self.mesh_textures.len() - 1) as u32)
     }
 
+    /// Append one `1024x1024` RGBA8 layer to the large mesh texture array and return the value
+    /// a triangle's `tex_layer` should hold: the layer index with
+    /// [`crate::mesh_texture::MESH_TEX_LARGE_BIT`] set. When the large array is at
+    /// [`AssetRegistry::large_texture_capacity`], the picture is reduced to a `256x256` layer
+    /// instead (area filter, with a warning in [`AssetRegistry::warnings`]) and that layer's
+    /// plain index is returned. Errors: wrong byte size, or no room in either array.
+    pub fn add_large_texture_layer(&mut self, rgba: Vec<u8>) -> Result<u32, String> {
+        if rgba.len() != LARGE_MESH_TEX_BYTES {
+            return Err(format!(
+                "large texture layers must be 1024x1024 RGBA8 ({LARGE_MESH_TEX_BYTES} bytes), got {} bytes",
+                rgba.len()
+            ));
+        }
+        if self.large_mesh_textures.len() < self.large_texture_capacity {
+            self.large_mesh_textures.push(rgba);
+            self.large_mesh_textures_revision += 1;
+            return Ok((self.large_mesh_textures.len() - 1) as u32 | MESH_TEX_LARGE_BIT);
+        }
+        let small = resample_rgba_box(LARGE_MESH_TEX_SIZE, LARGE_MESH_TEX_SIZE, &rgba, crate::bvh::MESH_TEX_SIZE);
+        let layer = self.add_texture_layer(small)?;
+        self.warn(format!(
+            "large texture layer did not fit the large texture array ({} layers); stored as 256x256 layer {layer}",
+            self.large_texture_capacity
+        ));
+        Ok(layer)
+    }
+
+    /// Counter bumped whenever [`AssetRegistry::large_mesh_textures`] changes (see
+    /// [`AssetRegistry::mesh_textures_revision`]).
+    pub fn large_mesh_textures_revision(&self) -> u64 {
+        self.large_mesh_textures_revision
+    }
+
+    /// Most layers the large mesh texture array may hold ([`LARGE_MESH_TEXTURE_LAYERS`] unless
+    /// lowered with [`AssetRegistry::set_large_texture_capacity`]).
+    pub fn large_texture_capacity(&self) -> usize {
+        self.large_texture_capacity
+    }
+
+    /// Lower (or restore, up to [`LARGE_MESH_TEXTURE_LAYERS`]) the large-array capacity used for
+    /// meshes and layers added from now on; layers already held stay.
+    pub fn set_large_texture_capacity(&mut self, layers: usize) {
+        self.large_texture_capacity = layers.min(LARGE_MESH_TEXTURE_LAYERS);
+    }
+
+    /// Move `mesh`'s large layers `keep..` into `256x256` layers of its own (area filter) and
+    /// point its triangles at them, with a warning per layer.
+    fn demote_large_layers(&mut self, mesh: &mut MeshAsset, keep: usize) {
+        let moved = mesh.large_textures.split_off(keep);
+        let first_small = mesh.textures.len() as u32;
+        for rgba in &moved {
+            mesh.textures.push(resample_rgba_box(LARGE_MESH_TEX_SIZE, LARGE_MESH_TEX_SIZE, rgba, crate::bvh::MESH_TEX_SIZE));
+        }
+        for t in mesh.parts.iter_mut().flat_map(|p| p.tris.iter_mut()) {
+            if is_large_layer(t.tex_layer) {
+                let i = t.tex_layer & !MESH_TEX_LARGE_BIT;
+                if i as usize >= keep {
+                    t.tex_layer = first_small + (i - keep as u32);
+                }
+            }
+        }
+        if !moved.is_empty() {
+            self.warn(format!(
+                "mesh '{}': {} large texture layer(s) did not fit the large texture array ({} layers); stored as 256x256 layers",
+                mesh.id,
+                moved.len(),
+                self.large_texture_capacity
+            ));
+        }
+    }
+
     /// Build a per-frame [`MeshGpuFrame`] for GPU & CPU ray tracing from active world placements
     /// (every placement plays animation clip 0).
     pub fn build_gpu_frame(&self, world: &World, placements: &[MeshPlacement<'_>]) -> MeshGpuFrame {
@@ -531,7 +739,25 @@ impl AssetRegistry {
             // so the G-buffer can store triangle indices relative to it.
             let first_tri = frame.tris.len() as u32;
             let (root, count) = append_bvh_to_frame(&mut frame, &bvh);
-            place_bvh_instance_in_world(
+            if p.view_model {
+                place_view_model_instance(
+                    &mut frame,
+                    p.pose.cell,
+                    [p.pose.x, p.pose.y, p.z_offset],
+                    p.pose.yaw,
+                    p.tilt,
+                    p.pose.mirror,
+                    p.scale,
+                    root,
+                    count,
+                    first_tri,
+                    bvh.aabb_min,
+                    bvh.aabb_max,
+                    idx as u16,
+                );
+                continue;
+            }
+            place_bvh_instance_in_world_tilted(
                 &mut frame,
                 world,
                 root,
@@ -543,6 +769,7 @@ impl AssetRegistry {
                 p.pose,
                 p.z_offset,
                 p.scale,
+                p.tilt,
                 p.highlighted,
             );
         }
@@ -619,6 +846,10 @@ pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, Stri
             target_height: m.target_height,
             animated: m.is_animated(),
             description: m.description.clone(),
+            real_scale: false,
+            scale: None,
+            keep_origin: false,
+            texture_size: None,
         });
     }
 
@@ -1522,6 +1753,8 @@ pub fn starter_euclidean_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: Some("scale_reference".into()),
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "lobby_plant".into(),
@@ -1536,6 +1769,8 @@ pub fn starter_euclidean_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "courtyard_drone".into(),
@@ -1550,6 +1785,8 @@ pub fn starter_euclidean_blueprint() -> LevelBlueprint {
                 audio_asset: Some("terminal_chime".into()),
                 tag: Some("interactable".into()),
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "courtyard_pine".into(),
@@ -1564,6 +1801,8 @@ pub fn starter_euclidean_blueprint() -> LevelBlueprint {
                 audio_asset: Some("ambient_wind_courtyard".into()),
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "courtyard_lamp".into(),
@@ -1578,6 +1817,8 @@ pub fn starter_euclidean_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "lab_obelisk".into(),
@@ -1592,6 +1833,8 @@ pub fn starter_euclidean_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: Some("objective_beacon".into()),
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "lab_holo".into(),
@@ -1606,6 +1849,8 @@ pub fn starter_euclidean_blueprint() -> LevelBlueprint {
                 audio_asset: Some("terminal_chime".into()),
                 tag: Some("interactable".into()),
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
         ],
         npcs: vec![
@@ -1927,6 +2172,8 @@ pub fn starter_non_euclidean_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "dropped_camcorder".into(),
@@ -1941,6 +2188,8 @@ pub fn starter_non_euclidean_blueprint() -> LevelBlueprint {
                 audio_asset: Some("vhs_tape_glitch".into()),
                 tag: Some("interactable".into()),
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "sanctum_crt".into(),
@@ -1955,6 +2204,8 @@ pub fn starter_non_euclidean_blueprint() -> LevelBlueprint {
                 audio_asset: Some("vhs_tape_glitch".into()),
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "sanctum_sentinel".into(),
@@ -1976,6 +2227,8 @@ pub fn starter_non_euclidean_blueprint() -> LevelBlueprint {
                     explosive_radius: 0.0,
                     explosive_force: 0.0,
                 },
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
         ],
         npcs: vec![
@@ -2238,6 +2491,8 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                     explosive_radius: 0.0,
                     explosive_force: 0.0,
                 },
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "clearance_card".into(),
@@ -2252,6 +2507,8 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                 audio_asset: Some("keycard_pickup".into()),
                 tag: Some("pickup".into()),
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "fusion_reactor".into(),
@@ -2266,6 +2523,8 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                 audio_asset: Some("ambient_reactor_drone".into()),
                 tag: Some("reactor_core".into()),
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "sentry_south".into(),
@@ -2287,6 +2546,8 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                     explosive_radius: 2.0,
                     explosive_force: 10.0,
                 },
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "sentry_north".into(),
@@ -2308,6 +2569,8 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                     explosive_radius: 2.0,
                     explosive_force: 10.0,
                 },
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "spare_battery".into(),
@@ -2322,6 +2585,8 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                 audio_asset: Some("powerup_collect".into()),
                 tag: Some("pickup".into()),
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "cryo_alpha".into(),
@@ -2336,6 +2601,8 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "cryo_beta".into(),
@@ -2350,6 +2617,8 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "medbay_holo".into(),
@@ -2364,6 +2633,8 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                 audio_asset: Some("terminal_chime".into()),
                 tag: Some("interactable".into()),
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "medbay_kit".into(),
@@ -2378,6 +2649,8 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                 audio_asset: Some("powerup_collect".into()),
                 tag: Some("pickup".into()),
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
         ],
         npcs: vec![
@@ -2711,6 +2984,8 @@ pub fn starter_medieval_sanctum_blueprint() -> LevelBlueprint {
                 audio_asset: Some("ambient_dungeon_rumble".into()),
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "nave_torch".into(),
@@ -2725,6 +3000,8 @@ pub fn starter_medieval_sanctum_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "vault_altar".into(),
@@ -2739,6 +3016,8 @@ pub fn starter_medieval_sanctum_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: Some("altar".into()),
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "excalibur_stone".into(),
@@ -2753,6 +3032,8 @@ pub fn starter_medieval_sanctum_blueprint() -> LevelBlueprint {
                 audio_asset: Some("powerup_collect".into()),
                 tag: Some("relic".into()),
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "chest_south".into(),
@@ -2767,6 +3048,8 @@ pub fn starter_medieval_sanctum_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: Some("loot".into()),
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "chest_north".into(),
@@ -2781,6 +3064,8 @@ pub fn starter_medieval_sanctum_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: Some("loot".into()),
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "reliquary_obelisk".into(),
@@ -2795,6 +3080,8 @@ pub fn starter_medieval_sanctum_blueprint() -> LevelBlueprint {
                 audio_asset: Some("mirror_chirality_flip".into()),
                 tag: Some("objective_beacon".into()),
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
         ],
         npcs: vec![
@@ -3096,6 +3383,8 @@ pub fn starter_marble_museum_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "rotunda_pedestal_north".into(),
@@ -3110,6 +3399,8 @@ pub fn starter_marble_museum_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "rotunda_statue".into(),
@@ -3124,6 +3415,8 @@ pub fn starter_marble_museum_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: Some("sculpture".into()),
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "garden_fountain".into(),
@@ -3138,6 +3431,8 @@ pub fn starter_marble_museum_blueprint() -> LevelBlueprint {
                 audio_asset: Some("footstep_water_splash".into()),
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "garden_pine_sw".into(),
@@ -3152,6 +3447,8 @@ pub fn starter_marble_museum_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "garden_pine_ne".into(),
@@ -3166,6 +3463,8 @@ pub fn starter_marble_museum_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "garden_boulder".into(),
@@ -3180,6 +3479,8 @@ pub fn starter_marble_museum_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "noir_obelisk".into(),
@@ -3194,6 +3495,8 @@ pub fn starter_marble_museum_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: Some("exhibit".into()),
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
         ],
         npcs: vec![
@@ -3449,6 +3752,8 @@ pub fn starter_industrial_warehouse_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "bay_crate".into(),
@@ -3463,6 +3768,8 @@ pub fn starter_industrial_warehouse_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "bay_red_barrel".into(),
@@ -3484,6 +3791,8 @@ pub fn starter_industrial_warehouse_blueprint() -> LevelBlueprint {
                     explosive_radius: 3.2,
                     explosive_force: 18.0,
                 },
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "bay_standpipe".into(),
@@ -3498,6 +3807,8 @@ pub fn starter_industrial_warehouse_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "yard_pallet".into(),
@@ -3512,6 +3823,8 @@ pub fn starter_industrial_warehouse_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "yard_drum".into(),
@@ -3526,6 +3839,8 @@ pub fn starter_industrial_warehouse_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "yard_cone_a".into(),
@@ -3540,6 +3855,8 @@ pub fn starter_industrial_warehouse_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "yard_cone_b".into(),
@@ -3554,6 +3871,8 @@ pub fn starter_industrial_warehouse_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
             BlueprintActorDef {
                 id: "yard_lamp".into(),
@@ -3568,6 +3887,8 @@ pub fn starter_industrial_warehouse_blueprint() -> LevelBlueprint {
                 audio_asset: None,
                 tag: None,
                 physics: ActorPhysicsDef::default(),
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
         ],
         npcs: vec![
@@ -4014,6 +4335,146 @@ fn encode_mono_wav_22khz(duration_secs: f32, sample_fn: fn(f32) -> f32) -> Vec<u
         out.extend_from_slice(&v.to_le_bytes());
     }
     out
+}
+
+/// Sprite kinds and decals added from data (issue #31).
+impl AssetRegistry {
+    /// Add a sprite kind at runtime and return its id (`sprite_kind::COUNT` for the first one,
+    /// then counting up). `sheet` is 4 frames in a row, one row (used for every facing) or
+    /// three (front, side, back), each frame 2:3 (width:height) at any size; see
+    /// [`sprite_sheet_from_image`]. Errors: a bad sheet, a name already used (built-in or added),
+    /// or all `sprite_kind::MAX_KINDS` ids taken. Upload the atlases again afterwards
+    /// (`Renderer::upload_vfx_atlases`; the app does it when [`AssetRegistry::vfx_revision`]
+    /// changes).
+    pub fn add_sprite_kind(&mut self, name: &str, sheet: &AtlasImage) -> Result<u8, String> {
+        if sprite_kind::from_name(name).is_some() || self.custom_sprite_kinds.iter().any(|k| k.name == name) {
+            return Err(format!("a sprite kind called '{name}' already exists"));
+        }
+        let id = sprite_kind::COUNT as usize + self.custom_sprite_kinds.len();
+        if id >= sprite_kind::MAX_KINDS {
+            return Err(format!("all {} sprite kind ids are in use", sprite_kind::MAX_KINDS));
+        }
+        let sheet = sprite_sheet_from_image(sheet).map_err(|e| format!("sprite kind '{name}': {e}"))?;
+        self.custom_sprite_kinds.push(CustomSpriteKind { name: name.to_string(), sheet });
+        self.vfx_revision += 1;
+        Ok(id as u8)
+    }
+
+    /// Add a decal at runtime and return its id (`decal::COUNT` for the first one, then counting
+    /// up). `image` is any square image (resized to 128x128); `look` sets its glow and wetness.
+    /// Errors: a non-square image, a name already used (built-in or added), or all
+    /// `decal::MAX_KINDS` ids taken. Upload the atlases again afterwards, as for
+    /// [`AssetRegistry::add_sprite_kind`].
+    pub fn add_decal(&mut self, name: &str, image: &AtlasImage, look: DecalLook) -> Result<u8, String> {
+        if decal::from_name(name).is_some() || self.custom_decals.iter().any(|d| d.name == name) {
+            return Err(format!("a decal called '{name}' already exists"));
+        }
+        let id = decal::COUNT as usize + self.custom_decals.len();
+        if id >= decal::MAX_KINDS {
+            return Err(format!("all {} decal ids are in use", decal::MAX_KINDS));
+        }
+        let image = decal_tile_from_image(image).map_err(|e| format!("decal '{name}': {e}"))?;
+        self.custom_decals.push(CustomDecal { name: name.to_string(), image, look });
+        self.vfx_revision += 1;
+        Ok(id as u8)
+    }
+
+    /// Id of a sprite kind by name: a built-in one (`"vfx_spark"`) or one added from data.
+    pub fn sprite_kind_id(&self, name: &str) -> Option<u8> {
+        sprite_kind::from_name(name).or_else(|| {
+            let k = self.custom_sprite_kinds.iter().position(|k| k.name == name)?;
+            Some(sprite_kind::COUNT + k as u8)
+        })
+    }
+
+    /// Id of a decal by name: a built-in one (any name `decal::from_name` knows) or one added
+    /// from data.
+    pub fn decal_id(&self, name: &str) -> Option<u8> {
+        decal::from_name(name).or_else(|| {
+            let k = self.custom_decals.iter().position(|d| d.name == name)?;
+            Some(decal::COUNT + k as u8)
+        })
+    }
+
+    /// Sprite kinds added from data, in id order (ids `sprite_kind::COUNT..`).
+    pub fn custom_sprite_kinds(&self) -> &[CustomSpriteKind] {
+        &self.custom_sprite_kinds
+    }
+
+    /// Decals added from data, in id order (ids `decal::COUNT..`).
+    pub fn custom_decals(&self) -> &[CustomDecal] {
+        &self.custom_decals
+    }
+
+    /// Counter bumped whenever a sprite kind or decal is added, so a renderer can tell when to
+    /// rebuild its atlases.
+    pub fn vfx_revision(&self) -> u64 {
+        self.vfx_revision
+    }
+
+    /// The sprite atlas with the built-in and the added kinds.
+    pub fn sprite_atlas(&self) -> SpriteAtlas {
+        sprite_atlas_with(&self.custom_sprite_kinds)
+    }
+
+    /// The decal atlas and table with the built-in and the added decals.
+    pub fn decal_atlas(&self) -> DecalAtlas {
+        decal_atlas_with(&self.custom_decals)
+    }
+
+    /// Load `assets/sprites/*.png` and `assets/decals/*.png` (with an optional `<name>.toml`
+    /// beside a decal holding its [`DecalLook`]), each folder in file-name order so the ids are
+    /// the same on every run. Unreadable or wrongly sized files are skipped with a warning.
+    fn load_custom_vfx(&mut self, assets_dir: &Path) {
+        for path in sorted_pngs(&assets_dir.join("sprites")) {
+            let name = file_stem(&path);
+            let added = read_png_image(&path).and_then(|img| self.add_sprite_kind(&name, &img));
+            if let Err(e) = added {
+                self.warn(format!("skipped sprite '{}': {e}", path.display()));
+            }
+        }
+        for path in sorted_pngs(&assets_dir.join("decals")) {
+            let name = file_stem(&path);
+            let toml_path = path.with_extension("toml");
+            let look = match fs::read_to_string(&toml_path) {
+                Ok(raw) => match toml::from_str::<DecalLook>(&raw) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        self.warn(format!("ignored '{}' (default look used): {e}", toml_path.display()));
+                        DecalLook::default()
+                    }
+                },
+                Err(_) => DecalLook::default(),
+            };
+            let added = read_png_image(&path).and_then(|img| self.add_decal(&name, &img, look));
+            if let Err(e) = added {
+                self.warn(format!("skipped decal '{}': {e}", path.display()));
+            }
+        }
+    }
+}
+
+/// `*.png` files directly in `dir`, sorted by path (none when the folder does not exist).
+fn sorted_pngs(dir: &Path) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("png")))
+                .collect()
+        })
+        .unwrap_or_default();
+    paths.sort();
+    paths
+}
+
+fn file_stem(path: &Path) -> String {
+    path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string()
+}
+
+fn read_png_image(path: &Path) -> Result<AtlasImage, String> {
+    let img = image::open(path).map_err(|e| format!("unreadable image: {e}"))?.to_rgba8();
+    Ok(AtlasImage { width: img.width(), height: img.height(), rgba: img.into_raw() })
 }
 
 fn load_png_rgba_256(path: &Path) -> Option<Vec<u8>> {
