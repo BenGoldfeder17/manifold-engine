@@ -9,7 +9,7 @@ use manifold_core::march::clear_line;
 use manifold_core::motion::{Body, try_move};
 use manifold_core::rng::Rng;
 use manifold_core::topo::{Unfolded, pass_walk};
-use manifold_core::validate::walk_distances_to;
+use manifold_core::validate::{can_walk, walk_distances_to};
 use manifold_core::world::{
     DialogueNodeDef, NpcBehavior, NpcDisposition, NpcRole, NpcSpawnDef, NpcTuning, Pose, World,
 };
@@ -110,6 +110,15 @@ pub struct NpcEntity {
     pub wander_timer: f32,
     /// Current wander heading (radians, in the NPC's chart).
     pub wander_heading: f32,
+    /// Seconds a chasing NPC keeps following the walk-distance path after a blocked beeline, so
+    /// that beelining and path-following cannot alternate frame by frame.
+    pub path_hold: f32,
+    /// Seconds the current detour angle round a low prop stays committed.
+    pub detour_timer: f32,
+    /// Committed detour angle (radians, relative to the direction to the target; `0` = none).
+    pub detour_angle: f32,
+    /// Side (`1.0` or `-1.0`) the NPC prefers to go round props.
+    pub detour_side: f32,
 }
 
 impl NpcEntity {
@@ -171,6 +180,10 @@ impl NpcEntity {
             wander_timer: 0.0,
             wander_heading: def.pose.yaw,
             anim_clip: None,
+            path_hold: 0.0,
+            detour_timer: 0.0,
+            detour_angle: 0.0,
+            detour_side: 1.0,
         }
     }
 
@@ -462,6 +475,8 @@ pub fn step_npc_locomotion(
     npc.highlight_timer = (npc.highlight_timer - dt).max(0.0);
     npc.attack_cooldown = (npc.attack_cooldown - dt).max(0.0);
     npc.dwell_timer = (npc.dwell_timer - dt).max(0.0);
+    npc.path_hold = (npc.path_hold - dt).max(0.0);
+    npc.detour_timer = (npc.detour_timer - dt).max(0.0);
 
     let view = player_view(npc, ctx);
 
@@ -732,8 +747,11 @@ fn face(npc: &mut NpcEntity, dir: [f32; 2], rate: f32) {
     npc.pose.yaw = lerp_angle(npc.pose.yaw, want_yaw, rate.min(1.0));
 }
 
-/// Step straight at the player; if the step is blocked (a door jamb, a pillar) and the player is
-/// in another cell, take this frame's step towards the middle of the next doorway instead.
+/// Step straight at the player when the straight line is walkable for the NPC; otherwise follow the
+/// walk-distance path (through the doorways, steering round low props that do not block sight).
+///
+/// A beeline that still gets blocked (a door jamb) hands over to the path for `path_hold` seconds,
+/// so the two behaviours cannot alternate every frame.
 fn beeline_or_doorway(
     npc: &mut NpcEntity,
     ctx: &NpcStepContext,
@@ -742,24 +760,88 @@ fn beeline_or_doorway(
     body: Body,
 ) {
     let len = dir[0].hypot(dir[1]).max(1e-4);
+    let d = [dir[0] / len, dir[1] / len];
+    let same_cell = npc.pose.cell == ctx.player_pose.cell;
+    let target = if same_cell {
+        Some([ctx.player_pose.x, ctx.player_pose.y])
+    } else {
+        next_portal_step_xy(ctx.world, npc.pose.cell, ctx.dist_to_player)
+    };
+    let hold = npc.path_hold > 0.0 || npc.detour_timer > 0.0;
+    if let Some(t) = target
+        && (hold || !straight_walkable(ctx.world, npc.pose, d, len.min(16.0), body))
+    {
+        steer_to(npc, ctx, t, speed, body);
+        return;
+    }
     let before = npc.pose;
-    let blocked = move_npc_step(
-        npc,
-        ctx.world,
-        [dir[0] / len, dir[1] / len],
-        speed,
-        ctx.dt,
-        body,
-    );
+    let blocked = move_npc_step(npc, ctx.world, d, speed, ctx.dt, body);
     if blocked
-        && npc.pose.cell != ctx.player_pose.cell
-        && let Some(target) = next_portal_step_xy(ctx.world, before.cell, ctx.dist_to_player)
+        && !same_cell
+        && let Some(t) = target
     {
         npc.pose = before;
-        let v = [target[0] - before.x, target[1] - before.y];
-        let l = v[0].hypot(v[1]).max(1e-4);
-        move_npc_step(npc, ctx.world, [v[0] / l, v[1] / l], speed, ctx.dt, body);
+        npc.path_hold = 0.5;
+        steer_to(npc, ctx, t, speed, body);
     }
+}
+
+/// True when a body walking from `pose` along `dir` (in the pose's chart) for `dist` cells is never
+/// blocked and only crosses edges that [`can_walk`] allows. Portals are followed, so `dir` is
+/// carried through rotation and mirroring.
+fn straight_walkable(world: &World, pose: Pose, dir: [f32; 2], dist: f32, body: Body) -> bool {
+    const STEP: f32 = 0.2;
+    let (mut cell, mut p, mut d, mut left) = (pose.cell, [pose.x, pose.y], dir, dist);
+    while left > 1e-4 {
+        let s = left.min(STEP);
+        let mv = try_move(world, cell, p, [d[0] * s, d[1] * s], body);
+        if mv.blocked {
+            return false;
+        }
+        if mv.cell != cell {
+            let crossed = (0..4u8).any(|e| {
+                world.cell(cell).edges[e as usize].to == mv.cell && can_walk(world, cell, e)
+            });
+            if !crossed {
+                return false;
+            }
+            d = mv.xf.dir(d);
+        }
+        cell = mv.cell;
+        p = mv.p;
+        left -= s;
+    }
+    true
+}
+
+/// One step towards `target` (a point in the NPC's chart), going round whatever blocks the direct
+/// line. A detour angle is committed for a short time so the NPC does not dither at a corner.
+fn steer_to(npc: &mut NpcEntity, ctx: &NpcStepContext, target: [f32; 2], speed: f32, body: Body) {
+    let base = (target[1] - npc.pose.y).atan2(target[0] - npc.pose.x);
+    let probe = |pose: Pose, a: f32| {
+        straight_walkable(ctx.world, pose, [(base + a).cos(), (base + a).sin()], 0.4, body)
+    };
+    if npc.detour_timer > 0.0 && probe(npc.pose, npc.detour_angle) {
+        // keep the committed detour
+    } else {
+        npc.detour_angle = 0.0;
+        if !probe(npc.pose, 0.0) {
+            let side = npc.detour_side;
+            'search: for s in [side, -side] {
+                for deg in [35.0f32, 70.0, 105.0, 140.0] {
+                    let a = s * deg.to_radians();
+                    if probe(npc.pose, a) {
+                        npc.detour_angle = a;
+                        npc.detour_side = s;
+                        npc.detour_timer = 0.45;
+                        break 'search;
+                    }
+                }
+            }
+        }
+    }
+    let a = base + npc.detour_angle;
+    move_npc_step(npc, ctx.world, [a.cos(), a.sin()], speed, ctx.dt, body);
 }
 
 /// Follow the walkable path to the player if it is at most `chase_cells` long. Returns whether
