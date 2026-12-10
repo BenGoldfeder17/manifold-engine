@@ -544,6 +544,8 @@ pub struct Renderer {
     decal_atlas_view: wgpu::TextureView,
     decal_rects_buf: wgpu::Buffer,
     linear_sampler: wgpu::Sampler,
+    /// Repeat + trilinear sampler for mesh base-colour textures (lighting pass binding 18).
+    mesh_sampler: wgpu::Sampler,
 
     gbuf_bgl: wgpu::BindGroupLayout,
     gbuf_pipe: wgpu::RenderPipeline,
@@ -655,7 +657,8 @@ impl Renderer {
                     binding: 7,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        // Filterable: the mesh base colour is sampled trilinearly (binding 18).
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
                         view_dimension: wgpu::TextureViewDimension::D2Array,
                         multisampled: false,
                     },
@@ -680,6 +683,13 @@ impl Renderer {
                     count: None,
                 },
                 uniform_entry(17),
+                // Repeat + trilinear sampler for mesh base-colour textures (primary hits).
+                wgpu::BindGroupLayoutEntry {
+                    binding: 18,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
         let light_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -908,6 +918,15 @@ impl Renderer {
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             ..Default::default()
         });
+        let mesh_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("manifold-mesh-tex-trilinear"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            ..Default::default()
+        });
 
         let upscaler = Upscaler::new(device, queue, adapter_info.vendor, adapter_info.backend);
 
@@ -945,6 +964,7 @@ impl Renderer {
             decal_atlas_view,
             decal_rects_buf,
             linear_sampler,
+            mesh_sampler,
             gbuf_bgl,
             gbuf_pipe,
             light_bgl,
@@ -1026,7 +1046,7 @@ impl Renderer {
         if keep <= self.mesh_tex_capacity
             && let Some(tex) = &self.mesh_tex
         {
-            write_layers(queue, tex, &layers[self.mesh_tex_uploaded..keep], self.mesh_tex_uploaded as u32);
+            write_mipped_layers(queue, tex, &layers[self.mesh_tex_uploaded..keep], self.mesh_tex_uploaded as u32, MESH_TEX_SIZE);
             self.mesh_tex_uploaded = keep;
             return;
         }
@@ -1054,11 +1074,11 @@ impl Renderer {
         layers: &[Vec<u8>],
         capacity: usize,
     ) {
-        let (tex, view) = create_layer_array(device, capacity.max(1) as u32);
+        let (tex, view) = create_mesh_layer_array(device, "manifold-mesh-tex-array", MESH_TEX_SIZE, capacity.max(1) as u32);
         if layers.is_empty() {
-            write_layers(queue, &tex, &[vec![255u8; (MESH_TEX_SIZE * MESH_TEX_SIZE * 4) as usize]], 0);
+            write_mipped_layers(queue, &tex, &[vec![255u8; (MESH_TEX_SIZE * MESH_TEX_SIZE * 4) as usize]], 0, MESH_TEX_SIZE);
         } else {
-            write_layers(queue, &tex, layers, 0);
+            write_mipped_layers(queue, &tex, layers, 0, MESH_TEX_SIZE);
         }
         self.mesh_tex_view = view;
         self.mesh_tex = Some(tex);
@@ -1520,6 +1540,10 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 17,
                     resource: self.custom_pbr_slots_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 18,
+                    resource: wgpu::BindingResource::Sampler(&self.mesh_sampler),
                 },
             ],
         });
@@ -2343,14 +2367,25 @@ fn create_mesh_tex_array(
 
 /// An empty `MESH_TEX_SIZE`² RGBA8 texture array with room for `capacity` layers (at least 1).
 fn create_layer_array(device: &wgpu::Device, capacity: u32) -> (wgpu::Texture, wgpu::TextureView) {
+    create_sized_layer_array(device, "manifold-mesh-tex-array", MESH_TEX_SIZE, capacity, 1)
+}
+
+/// An empty `size`² RGBA8 texture array with `mips` mip levels and room for `capacity` layers.
+fn create_sized_layer_array(
+    device: &wgpu::Device,
+    label: &str,
+    size: u32,
+    capacity: u32,
+    mips: u32,
+) -> (wgpu::Texture, wgpu::TextureView) {
     let tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("manifold-mesh-tex-array"),
+        label: Some(label),
         size: wgpu::Extent3d {
-            width: MESH_TEX_SIZE,
-            height: MESH_TEX_SIZE,
+            width: size,
+            height: size,
             depth_or_array_layers: capacity.max(1),
         },
-        mip_level_count: 1,
+        mip_level_count: mips.max(1),
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba8Unorm,
@@ -2400,6 +2435,53 @@ fn write_layers(queue: &wgpu::Queue, tex: &wgpu::Texture, layers: &[Vec<u8>], fi
             },
         );
     }
+}
+
+/// Write mesh texture `layers` (each `size`² RGBA8) with their full mip chain into `tex`
+/// (created with every mip level of `size`) starting at array layer `first`. The mips are built
+/// on the CPU (`manifold_assets::mip_chain`: linear-light, alpha-weighted box filter). A layer
+/// whose byte size is not `size`² RGBA8 is written white instead of failing validation.
+fn write_mipped_layers(queue: &wgpu::Queue, tex: &wgpu::Texture, layers: &[Vec<u8>], first: u32, size: u32) {
+    let layer_bytes = (size * size * 4) as usize;
+    let white = vec![255u8; layer_bytes];
+    for (i, layer) in layers.iter().enumerate() {
+        let z = first + i as u32;
+        let data: &[u8] = if layer.len() == layer_bytes {
+            layer
+        } else {
+            eprintln!(
+                "manifold-render: warning: mesh texture layer {z} has {} bytes, expected {layer_bytes} ({size}x{size}); using white",
+                layer.len()
+            );
+            &white
+        };
+        let write = |level: u32, side: u32, bytes: &[u8]| {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: tex,
+                    mip_level: level,
+                    origin: wgpu::Origin3d { x: 0, y: 0, z },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytes,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(side * 4),
+                    rows_per_image: Some(side),
+                },
+                wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+            );
+        };
+        write(0, size, data);
+        for (k, level) in manifold_assets::mip_chain(data, size).iter().enumerate() {
+            write(k as u32 + 1, (size >> (k + 1)).max(1), level);
+        }
+    }
+}
+
+/// An empty mipmapped `size`² mesh texture array for `capacity` layers.
+fn create_mesh_layer_array(device: &wgpu::Device, label: &str, size: u32, capacity: u32) -> (wgpu::Texture, wgpu::TextureView) {
+    create_sized_layer_array(device, label, size, capacity, manifold_assets::mip_level_count(size))
 }
 
 #[cfg(test)]

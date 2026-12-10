@@ -32,6 +32,7 @@ pub mod math;
 pub mod mesh_catalog;
 pub mod mesh_catalog_ext;
 pub mod mesh_catalog_mega;
+pub mod mesh_texture;
 pub mod starter;
 pub mod starter_ext;
 pub mod starter_mega;
@@ -66,6 +67,10 @@ pub use gltf_mesh::{
     load_gltf_from_bytes, load_gltf_from_path, load_gltf_path,
 };
 pub use forge::import_mesh_file_with_options;
+pub use mesh_texture::{
+    LARGE_MESH_TEX_BYTES, LARGE_MESH_TEX_SIZE, MESH_TEX_LARGE_BIT, is_large_layer, mip_chain,
+    mip_level_count, resample_rgba_box,
+};
 pub use gltf_mesh::{
     FALLBACK_TARGET_HEIGHT, MeshImportOptions, MeshOrigin, MeshSizing,
     load_gltf_bytes_with_options, load_gltf_bytes_with_options_and_limits,
