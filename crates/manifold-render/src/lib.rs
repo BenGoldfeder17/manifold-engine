@@ -216,6 +216,10 @@ pub struct FrameScene<'a> {
     /// When set, composites directly instead of calling `draw_hud_rgba`.
     pub hud_overlay_rgba: Option<&'a [u8]>,
     pub reset_history: bool,
+    /// Local player whose view this is (split-screen; 0 otherwise): sprites owned by this
+    /// player (`SpriteInst::owner`, e.g. its own body) are skipped right in front of the
+    /// camera.
+    pub view_player: u8,
 }
 
 impl Default for FrameScene<'_> {
@@ -236,6 +240,7 @@ impl Default for FrameScene<'_> {
             hud: None,
             hud_overlay_rgba: None,
             reset_history: false,
+            view_player: 0,
         }
     }
 }
@@ -270,6 +275,8 @@ struct RenderUniforms {
     sun_dir: [f32; 4],
     sun_color: [f32; 4],
     vfx_counts: [u32; 4],
+    /// x = [`FrameScene::view_player`].
+    view_player: [u32; 4],
 }
 
 /// `struct CustomPbrSlots` in `light.wgsl`: base layer per material slot (`u32::MAX` = procedural)
@@ -641,6 +648,9 @@ pub struct Renderer {
     targets: Option<RenderTargets>,
     frame_index: u32,
     prev_camera: Option<Camera>,
+    /// `[x, y, w, h]` of the target the present pass draws into while
+    /// [`Renderer::render_frame_in_rect`] runs (`None`: the whole target, cleared first).
+    present_rect: Option<[u32; 4]>,
 }
 
 impl Renderer {
@@ -1097,6 +1107,7 @@ impl Renderer {
             targets: None,
             frame_index: 0,
             prev_camera: None,
+            present_rect: None,
         }
     }
 
@@ -1453,6 +1464,26 @@ impl Renderer {
         self.upscaler.active_upscaler()
     }
 
+    /// [`Renderer::render_frame`] into the rectangle `rect = [x, y, width, height]` of
+    /// `target_view` (split-screen: one renderer per view, each with its own history), leaving
+    /// the rest of the target as it was. The frame is rendered at `config.output_size` and
+    /// stretched to the rectangle, so set `output_size` to the rectangle's size for 1:1 pixels.
+    /// The rectangle must lie inside the target. Nothing clears the target first: clear it
+    /// yourself where no view covers it.
+    pub fn render_frame_in_rect(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        rect: [u32; 4],
+        scene: &FrameScene<'_>,
+    ) {
+        self.present_rect = Some([rect[0], rect[1], rect[2].max(1), rect[3].max(1)]);
+        self.render_frame(device, queue, encoder, target_view, scene);
+        self.present_rect = None;
+    }
+
     /// Encode a complete ray-traced + denoised + upscaled + post-processed frame into `target_view`.
     pub fn render_frame(
         &mut self,
@@ -1701,6 +1732,7 @@ impl Renderer {
                 0,
                 0,
             ],
+            view_player: [scene.view_player as u32, 0, 0, 0],
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
@@ -2108,14 +2140,23 @@ impl Renderer {
             ],
         });
         {
+            let mut att = clear_att(target_view);
+            if self.present_rect.is_some() {
+                // Split-screen: keep what the other views drew.
+                att.ops.load = wgpu::LoadOp::Load;
+            }
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("manifold-pass-present"),
-                color_attachments: &[Some(clear_att(target_view))],
+                color_attachments: &[Some(att)],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+            if let Some([x, y, w, h]) = self.present_rect {
+                pass.set_viewport(x as f32, y as f32, w as f32, h as f32, 0.0, 1.0);
+                pass.set_scissor_rect(x, y, w, h);
+            }
             pass.set_pipeline(&self.present_pipe);
             pass.set_bind_group(0, &present_bg, &[]);
             pass.draw(0..3, 0..1);

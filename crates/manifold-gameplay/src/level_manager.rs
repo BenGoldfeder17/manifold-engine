@@ -541,6 +541,7 @@ impl LevelManager {
         // Keep what the player gathered in the level being left.
         self.sync_progress_from_session();
         let mut session = GameSession::new(world, self.assets.clone(), profile);
+        carry_local_players(&self.session, &mut session);
         session.hud.level = (idx + 1) as u32;
         session.seed_progress(
             &self.progress.collected_items,
@@ -634,6 +635,7 @@ impl LevelManager {
                 .floor
                 .at(saved_pose.x, saved_pose.y);
         }
+        carry_local_players(&self.session, &mut session);
         session.show_message(format!("HOT-RELOADED '{}'", desc.id), 2.5);
         self.session = session;
         self.respawn_timer = None;
@@ -704,6 +706,7 @@ impl LevelManager {
             let desc = self.current_level().clone();
             let (world, profile) = desc.source.compile()?;
             let mut session = GameSession::new(world, self.assets.clone(), profile);
+            carry_local_players(&self.session, &mut session);
             session.hud.level = (self.current_index + 1) as u32;
             self.session = session;
         }
@@ -959,5 +962,16 @@ impl ManifoldGame for ManagedGame {
 
     fn level_manager_mut(&mut self) -> Option<&mut LevelManager> {
         Some(&mut self.manager)
+    }
+}
+
+/// Local multiplayer: a new session for a level starts with as many guests as the session it
+/// replaces, standing next to its player 0 (fresh, with the default loadout, like player 0).
+fn carry_local_players(old: &GameSession, new: &mut GameSession) {
+    for i in 1..=old.guests.len() {
+        let spawn = new.default_guest_spawn(i);
+        if new.add_guest(spawn).is_err() {
+            break;
+        }
     }
 }

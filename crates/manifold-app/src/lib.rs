@@ -7,18 +7,20 @@
 //!   HUD, and Dialogue overlay (`manifold-ui`).
 //! - Dynamic colored portal-unfolded lighting, custom image PBR texture arrays, and `--headless-shot`.
 //!
-//! Every frame, in the window and headless alike, a game is advanced with [`tick_game`]:
-//! `before_step` -> `GameSession::step` -> `on_tick` -> `on_level_loaded` (when the level
+//! Every frame, in the window and headless alike, a game is advanced with [`tick_game_players`]
+//! ([`tick_game`] is its one-player case): `before_step_players` (by default `before_step` for
+//! player 0) -> `GameSession::step_players` -> `on_tick` -> `on_level_loaded` (when the level
 //! changed). [`run_scripted_shot`] drives a game headlessly for a number of frames with
-//! scripted input and saves the last frame as a PNG.
+//! scripted input and saves the last frame as a PNG; [`run_scripted_shot_players`] does the
+//! same for local split-screen multiplayer (`--players N`, [`split_screen_rects`]).
 
 #![forbid(unsafe_code)]
 
 use manifold_assets::AtlasImage;
 use manifold_audio::{AudioBus, AudioEngine};
-use manifold_core::view::{GameStatus, PostProfile};
+use manifold_core::view::{GameStatus, MAX_PLAYERS, PostProfile};
 use manifold_gameplay::{ManifoldGame, PlayerInput, SessionStepOut};
-use manifold_input::{GamepadFrame, GamepadPoller, InputAction, InputMap, InputState};
+use manifold_input::{GamepadFrame, GamepadPoller, GamepadSnapshot, InputAction, InputMap, InputState};
 use manifold_render::{
     BackendPreference, DebugView, FrameScene, QualityPreset, RayQuality, RenderConfig, Renderer,
     UpscaleMode, create_headless_context,
@@ -56,6 +58,15 @@ pub struct AppOptions {
     /// `--windowed` turns it off again). `F11` still toggles it at runtime, and the renderer
     /// takes its size from the window, so `initial_size` only matters in a window.
     pub fullscreen: bool,
+    /// Local players sharing the window (`--players N`, 1 to [`MAX_PLAYERS`]; default 1).
+    /// With more than one, the app adds the missing guests to the session (next to player 0,
+    /// again after every level load), splits the window into one view per player
+    /// ([`split_screen_rects`]) and gives player `i > 0` the gamepad in slot `i`.
+    pub local_players: usize,
+    /// How two players share the window (`--split horizontal|vertical`; default
+    /// [`SplitDirection::Horizontal`], one view above the other). Three or four players always
+    /// get quadrants.
+    pub split: SplitDirection,
 }
 
 impl Default for AppOptions {
@@ -67,13 +78,72 @@ impl Default for AppOptions {
             headless_shot: None,
             assets_dir: None,
             fullscreen: false,
+            local_players: 1,
+            split: SplitDirection::Horizontal,
         }
+    }
+}
+
+/// How the window is divided between two local players (see [`split_screen_rects`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SplitDirection {
+    /// Player 0 on top, player 1 below (`--split horizontal`, the default).
+    #[default]
+    Horizontal,
+    /// Player 0 on the left, player 1 on the right (`--split vertical`).
+    Vertical,
+}
+
+/// One local player's rectangle of the window or headless image, in pixels from the top left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ViewRect {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl ViewRect {
+    /// `[x, y, w, h]`, as [`Renderer::render_frame_in_rect`] takes it.
+    pub fn as_array(self) -> [u32; 4] {
+        [self.x, self.y, self.w, self.h]
+    }
+}
+
+/// The view rectangle of each of `players` local players (clamped to 1..=[`MAX_PLAYERS`]) in a
+/// window of `size`: one player gets the whole window; two split it in half (`split`); three
+/// and four get quadrants in reading order (with three, the bottom-right quadrant stays empty).
+/// The rectangles never overlap and tile the window exactly (an odd pixel goes to the lower or
+/// right view); in a window too small to split, every view is at least 1x1 and may overlap.
+pub fn split_screen_rects(players: usize, size: (u32, u32), split: SplitDirection) -> Vec<ViewRect> {
+    let (w, h) = (size.0.max(1), size.1.max(1));
+    let (w0, h0) = (w / 2, h / 2);
+    let r = |x: u32, y: u32, rw: u32, rh: u32| ViewRect {
+        x: x.min(w - 1),
+        y: y.min(h - 1),
+        w: rw.max(1),
+        h: rh.max(1),
+    };
+    match players.clamp(1, MAX_PLAYERS) {
+        1 => vec![r(0, 0, w, h)],
+        2 => match split {
+            SplitDirection::Horizontal => vec![r(0, 0, w, h0), r(0, h0, w, h - h0)],
+            SplitDirection::Vertical => vec![r(0, 0, w0, h), r(w0, 0, w - w0, h)],
+        },
+        n => [
+            r(0, 0, w0, h0),
+            r(w0, 0, w - w0, h0),
+            r(0, h0, w0, h - h0),
+            r(w0, h0, w - w0, h - h0),
+        ][..n]
+            .to_vec(),
     }
 }
 
 impl AppOptions {
     /// Parse `--headless-shot <path>`, `--size WxH`, `--backend vulkan|dx12|metal`, `--quality`,
-    /// `--assets <dir>` and `--fullscreen` / `--windowed` (the last one given wins) from
+    /// `--assets <dir>`, `--players N`, `--split horizontal|vertical` and `--fullscreen` /
+    /// `--windowed` (the last one given wins) from
     /// `std::env::args()`. Values that cannot be parsed are reported on stderr and the default
     /// is kept.
     pub fn from_env_args() -> Self {
@@ -96,6 +166,21 @@ impl AppOptions {
                 }
                 ("--assets", Some(v)) => {
                     opts.assets_dir = Some(PathBuf::from(v));
+                    i += 1;
+                }
+                ("--players", Some(v)) => {
+                    match v.parse::<usize>() {
+                        Ok(n) if (1..=MAX_PLAYERS).contains(&n) => opts.local_players = n,
+                        _ => eprintln!("manifold-app: ignoring --players '{v}' (expected 1 to {MAX_PLAYERS})"),
+                    }
+                    i += 1;
+                }
+                ("--split", Some(v)) => {
+                    match v.to_ascii_lowercase().as_str() {
+                        "horizontal" | "h" | "top-bottom" => opts.split = SplitDirection::Horizontal,
+                        "vertical" | "v" | "side-by-side" => opts.split = SplitDirection::Vertical,
+                        _ => eprintln!("manifold-app: ignoring --split '{v}' (expected horizontal or vertical)"),
+                    }
                     i += 1;
                 }
                 ("--size", Some(v)) => {
@@ -239,10 +324,25 @@ fn parse_wh(s: &str) -> Option<(u32, u32)> {
 /// [`manifold_gameplay::GameSession::step`], [`ManifoldGame::on_tick`], and
 /// [`ManifoldGame::on_level_loaded`] if [`ManifoldGame::world_generation`] changed during the
 /// frame. Returns the session's step output.
-pub fn tick_game<G: ManifoldGame + ?Sized>(game: &mut G, mut input: PlayerInput, dt: f32) -> SessionStepOut {
+pub fn tick_game<G: ManifoldGame + ?Sized>(game: &mut G, input: PlayerInput, dt: f32) -> SessionStepOut {
+    tick_game_players(game, std::slice::from_ref(&input), dt)
+}
+
+/// [`tick_game`] for every local player: `inputs[i]` drives player `i` (missing entries mean no
+/// input). [`ManifoldGame::before_step_players`] gets one input per player in the session (at
+/// least one) and may rewrite them, then [`manifold_gameplay::GameSession::step_players`],
+/// [`ManifoldGame::on_tick`] and [`ManifoldGame::on_level_loaded`] run as in `tick_game`, which
+/// is this function with player 0's input alone.
+pub fn tick_game_players<G: ManifoldGame + ?Sized>(
+    game: &mut G,
+    inputs: &[PlayerInput],
+    dt: f32,
+) -> SessionStepOut {
     let gen_before = game.world_generation();
-    game.before_step(&mut input, dt);
-    let out = game.session_mut().step(&input, dt);
+    let mut inputs = inputs.to_vec();
+    inputs.resize(game.session().player_count().max(1), PlayerInput::default());
+    game.before_step_players(&mut inputs, dt);
+    let out = game.session_mut().step_players(&inputs, dt);
     game.on_tick(&out.events, dt);
     if game.world_generation() != gen_before {
         game.on_level_loaded();
@@ -250,20 +350,47 @@ pub fn tick_game<G: ManifoldGame + ?Sized>(game: &mut G, mut input: PlayerInput,
     out
 }
 
+/// Give the session `players` local players (1 to [`MAX_PLAYERS`]): missing guests are added
+/// next to player 0 ([`manifold_gameplay::GameSession::default_guest_spawn`]); existing ones
+/// are kept. The app calls this at start-up and after every level change when
+/// [`AppOptions::local_players`] is above 1.
+pub fn ensure_local_players<G: ManifoldGame + ?Sized>(game: &mut G, players: usize) {
+    let sess = game.session_mut();
+    while sess.player_count() < players.min(MAX_PLAYERS) {
+        let spawn = sess.default_guest_spawn(sess.player_count());
+        if let Err(e) = sess.add_guest(spawn) {
+            eprintln!("manifold-app: could not add local player {}: {e}", sess.player_count());
+            break;
+        }
+    }
+}
+
 /// Run `game` for `frames` frames at [`HEADLESS_DT`] without a GPU: each frame `script` gets
 /// the game and the frame index (to stage the scene) and returns that frame's input, the game
 /// is advanced with [`tick_game`], and `each_frame` is called with the game, the frame index,
 /// the step output and whether the level was replaced since the previous frame.
-pub fn drive_scripted_frames<G, S, F>(game: &mut G, frames: u32, mut script: S, mut each_frame: F)
+pub fn drive_scripted_frames<G, S, F>(game: &mut G, frames: u32, mut script: S, each_frame: F)
 where
     G: ManifoldGame,
     S: FnMut(&mut G, u32) -> PlayerInput,
     F: FnMut(&mut G, u32, &SessionStepOut, bool),
 {
+    drive_scripted_frames_players(game, frames, |g, f| vec![script(g, f)], each_frame);
+}
+
+/// [`drive_scripted_frames`] for local multiplayer: `script` returns one [`PlayerInput`] per
+/// player (index `i` drives player `i`; missing entries mean no input) and the game is
+/// advanced with [`tick_game_players`].
+pub fn drive_scripted_frames_players<G, S, F>(game: &mut G, frames: u32, mut script: S, mut each_frame: F)
+where
+    G: ManifoldGame,
+    S: FnMut(&mut G, u32) -> Vec<PlayerInput>,
+    F: FnMut(&mut G, u32, &SessionStepOut, bool),
+{
     let mut generation = game.world_generation();
     for frame in 0..frames {
-        let input = script(game, frame);
-        let out = tick_game(game, input, HEADLESS_DT);
+        let inputs = script(game, frame);
+        let out = tick_game_players(game, &inputs, HEADLESS_DT);
         let now = game.world_generation();
         let level_changed = now != generation;
         generation = now;
@@ -277,6 +404,9 @@ where
 /// cannot be created.
 pub fn run_game<G: ManifoldGame + 'static>(mut game: G, opts: AppOptions) -> Result<(), String> {
     if let Some(shot_path) = opts.headless_shot.clone() {
+        if opts.local_players > 1 {
+            return run_scripted_shot_players(&mut game, &opts, 4, |_, _| Vec::new(), &shot_path);
+        }
         return run_scripted_shot(
             &mut game,
             &opts,
@@ -368,11 +498,12 @@ fn frame_scene<'a>(
     dyn_lights: &'a [manifold_render::DynamicLightInput],
     overlay: Option<&'a [u8]>,
     reset_history: bool,
+    view: usize,
 ) -> FrameScene<'a> {
     FrameScene {
         world: Some(&sess.world),
-        camera: sess.player.camera(&sess.world),
-        flashlight: sess.flashlight_state(),
+        camera: sess.view_camera(view),
+        flashlight: sess.flashlight_state_for(view),
         sprites,
         meshes: Some(meshes),
         dynamic_lights: dyn_lights,
@@ -382,9 +513,11 @@ fn frame_scene<'a>(
         light_color: sess.world.meta.light_color,
         time_secs: sess.elapsed_secs,
         post: sess.post,
-        hud: Some(&sess.hud),
+        // The session HUD is player 0's; a guest's view shows only its overlay.
+        hud: (view == 0).then_some(&sess.hud),
         hud_overlay_rgba: overlay,
         reset_history,
+        view_player: view as u8,
     }
 }
 
@@ -449,6 +582,7 @@ where
             &dyn_lights,
             overlay,
             frame_i == 0 || level_changed,
+            0,
         );
         let res = renderer.render_to_rgba8(&ctx.device, &ctx.queue, &scene);
         if res.0.is_empty() && render_error.is_none() {
@@ -486,6 +620,203 @@ where
         path.display()
     );
     Ok(())
+}
+
+/// [`run_scripted_shot`] for local multiplayer (split-screen without a window): the session
+/// gets [`AppOptions::local_players`] players ([`ensure_local_players`], again after a level
+/// change), `script` returns one [`PlayerInput`] per player each frame (see
+/// [`drive_scripted_frames_players`]), and every view is drawn by its own [`Renderer`] (own
+/// history and render size) into its rectangle of one `initial_size` image, with its own
+/// player's HUD, exactly as the window does ([`split_screen_rects`] with
+/// [`AppOptions::split`]). The last frame is saved to `path` as a PNG. `--headless-shot` with
+/// `--players N` (N > 1) calls this with 4 frames of empty input.
+pub fn run_scripted_shot_players<G, S>(
+    game: &mut G,
+    opts: &AppOptions,
+    frames: u32,
+    script: S,
+    path: &Path,
+) -> Result<(), String>
+where
+    G: ManifoldGame,
+    S: FnMut(&mut G, u32) -> Vec<PlayerInput>,
+{
+    let players = opts.local_players.clamp(1, MAX_PLAYERS);
+    ensure_local_players(game, players);
+    let ctx = create_headless_context(opts.backend)?;
+    let (out_w, out_h) = (opts.initial_size.0.max(1), opts.initial_size.1.max(1));
+    let rects = split_screen_rects(players, (out_w, out_h), opts.split);
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let mut views: Vec<(Renderer, u64)> = rects
+        .iter()
+        .map(|rect| {
+            let mut cfg = opts.render_config;
+            cfg.output_size = (rect.w, rect.h);
+            let mut r = Renderer::new(&ctx.device, &ctx.queue, &ctx.info, format, cfg);
+            upload_session_assets(&mut r, &ctx.device, &ctx.queue, game.session());
+            (r, game.session().assets.mesh_textures_revision())
+        })
+        .collect();
+    let target = ctx.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("manifold-split-screen-shot"),
+        size: wgpu::Extent3d {
+            width: out_w,
+            height: out_h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    let audio = AudioEngine::silent();
+    let ui = UiController::new();
+    drive_scripted_frames_players(game, frames.max(1), script, |game, frame_i, out, level_changed| {
+        game.sync_audio(&audio);
+        if level_changed {
+            ensure_local_players(game, players);
+        }
+        let sess = game.session();
+        let mut enc = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("manifold-split-screen-shot"),
+        });
+        clear_target(&mut enc, &target_view);
+        for (i, ((renderer, mesh_tex_rev), rect)) in views.iter_mut().zip(&rects).enumerate() {
+            if level_changed {
+                upload_session_assets(renderer, &ctx.device, &ctx.queue, sess);
+            } else {
+                upload_dirty_cells(renderer, &ctx.queue, sess, &out.dirty_cells);
+            }
+            sync_mesh_textures(renderer, &ctx.device, &ctx.queue, sess, mesh_tex_rev);
+            if i >= sess.player_count() {
+                continue;
+            }
+            let (meshes, sprites) = sess.build_visual_entities_for_view(i);
+            let dyn_lights = sess.build_dynamic_lights();
+            let ui_ctx = sess.build_ui_context_for_player(i, Vec::new(), UiSettingsSnapshot::default(), None);
+            let ui_rgba = ui.render_rgba(&ui_ctx, rect.w, rect.h);
+            let overlay = (renderer.config.debug_view == DebugView::None).then_some(ui_rgba.as_slice());
+            let scene = frame_scene(
+                sess,
+                &meshes,
+                &sprites,
+                &dyn_lights,
+                overlay,
+                frame_i == 0 || level_changed,
+                i,
+            );
+            renderer.render_frame_in_rect(&ctx.device, &ctx.queue, &mut enc, &target_view, rect.as_array(), &scene);
+        }
+        ctx.queue.submit([enc.finish()]);
+    });
+    let rgba = read_back_rgba8(&ctx.device, &ctx.queue, &target, out_w, out_h)?;
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed creating '{}': {e}", parent.display()))?;
+    }
+    let img = AtlasImage {
+        width: out_w,
+        height: out_h,
+        rgba,
+    };
+    std::fs::write(path, img.encode_png()?)
+        .map_err(|e| format!("failed writing '{}': {e}", path.display()))?;
+    println!(
+        "Saved headless split-screen screenshot ({}x{}, {} players, {} frames) on {} [{}] using {} -> {}",
+        out_w,
+        out_h,
+        players,
+        frames.max(1),
+        ctx.report.name,
+        ctx.report.backend,
+        views[0].0.active_upscaler().as_str(),
+        path.display()
+    );
+    Ok(())
+}
+
+/// Clear `view` to black (the parts of a split-screen frame no view covers).
+fn clear_target(enc: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
+    let _ = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("manifold-split-screen-clear"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+}
+
+/// Read an RGBA8 texture of `w x h` back to the CPU (rows packed, top row first).
+fn read_back_rgba8(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    tex: &wgpu::Texture,
+    w: u32,
+    h: u32,
+) -> Result<Vec<u8>, String> {
+    let row_bytes = (w * 4).div_ceil(256) * 256;
+    let stage = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("manifold-split-screen-readback"),
+        size: (row_bytes * h) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("manifold-split-screen-readback"),
+    });
+    enc.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &stage,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row_bytes),
+                rows_per_image: Some(h),
+            },
+        },
+        wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit([enc.finish()]);
+    let slice = stage.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |_| {});
+    device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .map_err(|e| format!("waiting for the GPU failed: {e}"))?;
+    let mapped = slice
+        .get_mapped_range()
+        .map_err(|e| format!("could not read the rendered frame back: {e}"))?;
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        let off = (y * row_bytes) as usize;
+        rgba.extend_from_slice(&mapped[off..off + (w * 4) as usize]);
+    }
+    drop(mapped);
+    stage.unmap();
+    Ok(rgba)
 }
 
 /// Remembers the game status from before a menu paused the game, so closing the menu restores
@@ -534,6 +865,9 @@ struct GpuWindowState {
     device: wgpu::Device,
     queue: wgpu::Queue,
     renderer: Renderer,
+    /// Split-screen: the renderer of each guest's view (player `i` at `i - 1`) and the mesh
+    /// texture revision it has uploaded. Empty with one local player.
+    guest_views: Vec<(Renderer, u64)>,
 }
 
 struct WindowRunner<G: ManifoldGame> {
@@ -561,6 +895,10 @@ struct WindowRunner<G: ManifoldGame> {
     fps_display: f32,
     fps_display_age: f32,
     last_tick: Instant,
+    /// Split-screen: button state of each guest's pad (player `i` at `i - 1`).
+    guest_inputs: Vec<InputState>,
+    /// Split-screen: HUD overlay cache of each guest's view (player `i` at `i - 1`).
+    guest_uis: Vec<UiController>,
 }
 
 fn mouse_button_name(button: MouseButton) -> Option<&'static str> {
@@ -595,8 +933,60 @@ pub fn gamepad_route(menu_open: bool, dialogue_open: bool) -> GamepadRoute {
     }
 }
 
+/// One player's [`PlayerInput`] from its binding state `st` (keys, mouse buttons and pad
+/// buttons), its pad's sticks `gp`, the mouse movement `mouse` (already zero when the cursor is
+/// not captured) and the wheel `scroll`.
+fn player_input(
+    map: &InputMap,
+    st: &InputState,
+    gp: &GamepadFrame,
+    mouse: (f32, f32),
+    scroll: f32,
+    dt: f32,
+) -> PlayerInput {
+    let held = |a| st.action_held(map, a);
+    let pressed = |a| st.action_pressed(map, a);
+
+    let kb_fwd = (held(InputAction::MoveForward) as i32 - held(InputAction::MoveBackward) as i32) as f32;
+    let kb_right = (held(InputAction::MoveRight) as i32 - held(InputAction::MoveLeft) as i32) as f32;
+
+    let sens = map.mouse_sensitivity;
+    let invert = if map.invert_y { -1.0 } else { 1.0 };
+    let (mdx, mdy) = mouse;
+    let zoom_d = scroll;
+
+    let yaw_delta = mdx * sens + gp.look_yaw_rate * map.gamepad_look_speed * dt;
+    let pitch_delta = (mdy * sens + gp.look_pitch_rate * map.gamepad_look_speed * dt) * invert;
+
+    PlayerInput {
+        move_forward: (kb_fwd + gp.move_forward).clamp(-1.0, 1.0),
+        move_right: (kb_right + gp.move_right).clamp(-1.0, 1.0),
+        look_yaw_delta: yaw_delta,
+        look_pitch_delta: pitch_delta,
+        sprint: held(InputAction::Sprint),
+        crouch: held(InputAction::Crouch),
+        jump: pressed(InputAction::Jump),
+        fire: pressed(InputAction::PrimaryFire),
+        fire_held: held(InputAction::PrimaryFire),
+        throw_prop: pressed(InputAction::SecondaryThrow),
+        toggle_flashlight: pressed(InputAction::Flashlight),
+        interact: pressed(InputAction::Interact),
+        drop_marker: pressed(InputAction::DropMarker),
+        zoom_delta: zoom_d * 0.15,
+        abilities: std::array::from_fn(|i| {
+            InputAction::ABILITIES.get(i).is_some_and(|&a| pressed(a))
+        }),
+        aim_held: held(InputAction::Aim),
+        reload: pressed(InputAction::Reload),
+        scroll: zoom_d,
+    }
+}
+
 impl<G: ManifoldGame> WindowRunner<G> {
     fn new(mut game: G, opts: AppOptions) -> Self {
+        if opts.local_players > 1 {
+            ensure_local_players(&mut game, opts.local_players);
+        }
         let assets_dir = opts.resolved_assets_dir();
         let audio = AudioEngine::start_with_assets(assets_dir.as_deref());
         game.sync_audio(&audio);
@@ -630,6 +1020,8 @@ impl<G: ManifoldGame> WindowRunner<G> {
             fps_display: 60.0,
             fps_display_age: 0.0,
             last_tick: Instant::now(),
+            guest_inputs: Vec::new(),
+            guest_uis: Vec::new(),
         }
     }
 
@@ -668,6 +1060,22 @@ impl<G: ManifoldGame> WindowRunner<G> {
     }
 
     fn build_ui_context(&self) -> UiRenderContext {
+        self.build_ui_context_for(0)
+    }
+
+    /// The local player whose controls drive the UI right now: the owner of an open
+    /// conversation (when no menu is open), otherwise player 0.
+    fn ui_player(&self) -> usize {
+        let sess = self.game.session();
+        if !self.ui.is_menu_open() && sess.has_open_dialogue() && sess.dialogue_player < sess.player_count() {
+            sess.dialogue_player
+        } else {
+            0
+        }
+    }
+
+    /// The UI context (HUD, menus) of local player `player`'s view.
+    fn build_ui_context_for(&self, player: usize) -> UiRenderContext {
         let levels = if let Some(mgr) = self.game.level_manager() {
             let cur_idx = mgr.current_index();
             mgr.levels()
@@ -728,7 +1136,7 @@ impl<G: ManifoldGame> WindowRunner<G> {
         let mut ctx = self
             .game
             .session()
-            .build_ui_context(levels, settings, active_music);
+            .build_ui_context_for_player(player, levels, settings, active_music);
         ctx.fps = self.fps_display;
         // The HUD only shows whole seconds (or camcorder frames), so a finer clock would make
         // every frame look different to the overlay cache.
@@ -744,7 +1152,7 @@ impl<G: ManifoldGame> WindowRunner<G> {
     fn resume_from_menu(&mut self) {
         let status = &mut self.game.session_mut().status;
         self.menu_pause.leave(status);
-        if !self.game.session().has_open_dialogue() {
+        if !self.player_in_dialogue(0) {
             self.set_cursor_capture(true);
         }
     }
@@ -881,7 +1289,7 @@ impl<G: ManifoldGame> WindowRunner<G> {
     }
 
     fn dispatch_ui_nav(&mut self, nav: UiNav, event_loop: &ActiveEventLoop) {
-        let ctx = self.build_ui_context();
+        let ctx = self.build_ui_context_for(self.ui_player());
         let cmd = self.ui.handle_nav(nav, &ctx);
         if self.ui.is_menu_open() {
             self.enter_menu();
@@ -957,57 +1365,93 @@ impl<G: ManifoldGame> WindowRunner<G> {
     ];
 
     fn build_input(&mut self, gp: GamepadFrame, dt: f32) -> PlayerInput {
-        if self.ui.is_menu_open() || self.game.session().has_open_dialogue() {
+        if self.ui.is_menu_open() || self.player_in_dialogue(0) {
             self.mouse_delta = (0.0, 0.0);
             self.scroll_delta = 0.0;
             self.input.end_frame();
             return PlayerInput::default();
         }
-        let map = &self.input_map;
-        let st = &self.input;
-        let held = |a| st.action_held(map, a);
-        let pressed = |a| st.action_pressed(map, a);
-
-        let kb_fwd = (held(InputAction::MoveForward) as i32 - held(InputAction::MoveBackward) as i32) as f32;
-        let kb_right = (held(InputAction::MoveRight) as i32 - held(InputAction::MoveLeft) as i32) as f32;
-
-        let sens = map.mouse_sensitivity;
-        let invert = if map.invert_y { -1.0 } else { 1.0 };
-        let (mdx, mdy) = self.mouse_delta;
-        let zoom_d = self.scroll_delta;
-
-        let yaw_delta = (if self.cursor_captured { mdx * sens } else { 0.0 })
-            + gp.look_yaw_rate * map.gamepad_look_speed * dt;
-        let pitch_delta = ((if self.cursor_captured { mdy * sens } else { 0.0 })
-            + gp.look_pitch_rate * map.gamepad_look_speed * dt)
-            * invert;
-
-        let input = PlayerInput {
-            move_forward: (kb_fwd + gp.move_forward).clamp(-1.0, 1.0),
-            move_right: (kb_right + gp.move_right).clamp(-1.0, 1.0),
-            look_yaw_delta: yaw_delta,
-            look_pitch_delta: pitch_delta,
-            sprint: held(InputAction::Sprint),
-            crouch: held(InputAction::Crouch),
-            jump: pressed(InputAction::Jump),
-            fire: pressed(InputAction::PrimaryFire),
-            fire_held: held(InputAction::PrimaryFire),
-            throw_prop: pressed(InputAction::SecondaryThrow),
-            toggle_flashlight: pressed(InputAction::Flashlight),
-            interact: pressed(InputAction::Interact),
-            drop_marker: pressed(InputAction::DropMarker),
-            zoom_delta: zoom_d * 0.15,
-            abilities: std::array::from_fn(|i| {
-                InputAction::ABILITIES.get(i).is_some_and(|&a| pressed(a))
-            }),
-            aim_held: held(InputAction::Aim),
-            reload: pressed(InputAction::Reload),
-            scroll: zoom_d,
-        };
+        let mouse = if self.cursor_captured { self.mouse_delta } else { (0.0, 0.0) };
+        let input = player_input(&self.input_map, &self.input, &gp, mouse, self.scroll_delta, dt);
         self.mouse_delta = (0.0, 0.0);
         self.scroll_delta = 0.0;
         self.input.end_frame();
         input
+    }
+
+    /// The mouse position relative to the area player 0's UI is drawn in, and that area's
+    /// size: the whole window, or player 0's view in split-screen while no menu is open.
+    fn ui_pointer(&self) -> (f32, f32, u32, u32) {
+        let (x, y) = self.cursor_pos;
+        let Some(gpu) = self.gpu.as_ref() else {
+            let (w, h) = self.opts.initial_size;
+            return (x, y, w, h);
+        };
+        if self.opts.local_players <= 1 {
+            let (w, h) = gpu.renderer.config.output_size;
+            return (x, y, w, h);
+        }
+        let size = (gpu.surface_config.width, gpu.surface_config.height);
+        if self.ui.is_menu_open() {
+            return (x, y, size.0, size.1);
+        }
+        let r = split_screen_rects(self.opts.local_players, size, self.opts.split)[0];
+        (x - r.x as f32, y - r.y as f32, r.w, r.h)
+    }
+
+    /// Whether local player `i` is in the open conversation (its controls drive the dialogue,
+    /// not the game). Always player 0 in a single-player session.
+    fn player_in_dialogue(&self, i: usize) -> bool {
+        let sess = self.game.session();
+        sess.has_open_dialogue() && sess.dialogue_player == i
+    }
+
+    /// Split-screen: route every pad (pause and menus from any pad, a conversation from its
+    /// owner's controls, gameplay from each player's own pad slot) and build one input per
+    /// player. Player 0 gets keyboard, mouse and pad 0; player `i > 0` gets pad `i` only.
+    fn split_screen_inputs(&mut self, pads: &GamepadSnapshot, dt: f32, event_loop: &ActiveEventLoop) -> Vec<PlayerInput> {
+        let n = self.opts.local_players.clamp(1, MAX_PLAYERS);
+        self.guest_inputs.resize_with(n - 1, InputState::new);
+        let frames: Vec<GamepadFrame> = (0..n).map(|i| pads.pad(i).copied().unwrap_or_default()).collect();
+        let menu_open = self.ui.is_menu_open();
+        let pause = self.input_map.matches(InputAction::Pause, |b| pads.merged.pressed(b));
+        for (i, frame) in frames.iter().enumerate() {
+            let route = gamepad_route(menu_open, self.player_in_dialogue(i));
+            let edges = route == GamepadRoute::Gameplay && !pause;
+            match i {
+                0 => self.input.set_gamepad(frame, edges),
+                _ => self.guest_inputs[i - 1].set_gamepad(frame, edges),
+            }
+        }
+        if pause {
+            self.dispatch_ui_nav(UiNav::TogglePause, event_loop);
+        } else if menu_open {
+            self.handle_gamepad(&pads.merged, event_loop);
+        } else if self.game.session().has_open_dialogue() {
+            let owner = self.game.session().dialogue_player;
+            if let Some(frame) = frames.get(owner) {
+                let gp = *frame;
+                self.handle_gamepad(&gp, event_loop);
+            }
+        } else {
+            self.handle_gamepad(&frames[0], event_loop);
+        }
+        // `handle_gamepad` also fed player 0's state with the frame it routed; put pad 0 back.
+        let route0 = gamepad_route(self.ui.is_menu_open(), self.player_in_dialogue(0));
+        self.input.set_gamepad(&frames[0], route0 == GamepadRoute::Gameplay && !pause);
+
+        let mut inputs = vec![self.build_input(frames[0], dt)];
+        for (i, frame) in frames.iter().enumerate().skip(1) {
+            let blocked = self.ui.is_menu_open() || self.player_in_dialogue(i);
+            let st = &mut self.guest_inputs[i - 1];
+            inputs.push(if blocked {
+                PlayerInput::default()
+            } else {
+                player_input(&self.input_map, st, frame, (0.0, 0.0), 0.0, dt)
+            });
+            st.end_frame();
+        }
+        inputs
     }
 
     fn handle_key_press(&mut self, code: KeyCode, event_loop: &ActiveEventLoop) {
@@ -1036,7 +1480,7 @@ impl<G: ManifoldGame> WindowRunner<G> {
                 self.dispatch_ui_nav(nav, event_loop);
             }
             true
-        } else if self.game.session().has_open_dialogue() {
+        } else if self.player_in_dialogue(0) {
             let digit = match code {
                 KeyCode::Digit1 => Some(0),
                 KeyCode::Digit2 => Some(1),
@@ -1227,6 +1671,15 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
         upload_session_assets(&mut renderer, &device, &queue, self.game.session());
         self.uploaded_generation = self.game.world_generation();
         self.uploaded_mesh_tex_rev = self.game.session().assets.mesh_textures_revision();
+        // Split-screen: one more renderer (own history and render size) per guest view; the
+        // views are laid out every frame from the window size.
+        let guest_views = (1..self.opts.local_players.clamp(1, MAX_PLAYERS))
+            .map(|_| {
+                let mut r = Renderer::new(&device, &queue, &info, surface_config.format, rcfg);
+                upload_session_assets(&mut r, &device, &queue, self.game.session());
+                (r, self.uploaded_mesh_tex_rev)
+            })
+            .collect();
 
         self.gpu = Some(GpuWindowState {
             window,
@@ -1235,6 +1688,7 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
             device,
             queue,
             renderer,
+            guest_views,
         });
         self.set_cursor_capture(true);
         self.last_tick = Instant::now();
@@ -1266,16 +1720,12 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor_pos = (position.x as f32, position.y as f32);
-                if self.ui.is_menu_open() || self.game.session().has_open_dialogue() {
-                    let (w, h) = self
-                        .gpu
-                        .as_ref()
-                        .map(|g| g.renderer.config.output_size)
-                        .unwrap_or(self.opts.initial_size);
+                if self.ui.is_menu_open() || self.player_in_dialogue(0) {
+                    let (px, py, w, h) = self.ui_pointer();
                     let ctx = self.build_ui_context();
                     if let Some(cmd) = self.ui.handle_pointer_move(
-                        self.cursor_pos.0,
-                        self.cursor_pos.1,
+                        px,
+                        py,
                         w,
                         h,
                         &ctx,
@@ -1301,17 +1751,13 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
                 button,
                 ..
             } => {
-                if self.ui.is_menu_open() || self.game.session().has_open_dialogue() {
+                if self.ui.is_menu_open() || self.player_in_dialogue(0) {
                     if button == MouseButton::Left {
-                        let (w, h) = self
-                            .gpu
-                            .as_ref()
-                            .map(|g| g.renderer.config.output_size)
-                            .unwrap_or(self.opts.initial_size);
+                        let (px, py, w, h) = self.ui_pointer();
                         let ctx = self.build_ui_context();
                         let cmd = self.ui.handle_pointer_down(
-                            self.cursor_pos.0,
-                            self.cursor_pos.1,
+                            px,
+                            py,
                             w,
                             h,
                             &ctx,
@@ -1377,19 +1823,27 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
                     self.fps_display_age = 0.0;
                     self.fps_display = self.fps_smoothed.round();
                 }
-                if self.game.session().has_open_dialogue() && self.cursor_captured {
+                if self.player_in_dialogue(0) && self.cursor_captured {
                     self.set_cursor_capture(false);
                 }
 
                 let pads = self
                     .gamepad
                     .poll_pads(self.input_map.gamepad_deadzone, self.input_map.gamepad_trigger_threshold);
-                let gp = pads.merged;
-                self.handle_gamepad(&gp, event_loop);
-
-                let input = self.build_input(gp, dt);
-                let step_out = tick_game(&mut self.game, input, dt);
+                let split = self.opts.local_players > 1;
+                let inputs = if split {
+                    self.split_screen_inputs(&pads, dt, event_loop)
+                } else {
+                    let gp = pads.merged;
+                    self.handle_gamepad(&gp, event_loop);
+                    vec![self.build_input(gp, dt)]
+                };
+                let step_out = tick_game_players(&mut self.game, &inputs, dt);
                 self.game.sync_audio(&self.audio);
+                if split && self.game.world_generation() != self.uploaded_generation {
+                    // A new session (level load, checkpoint): bring the guests back.
+                    ensure_local_players(&mut self.game, self.opts.local_players);
+                }
 
                 let hum = if self.game.session().world.meta.sky.enabled {
                     0.012
@@ -1400,6 +1854,14 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
                     .submit_frame(&step_out.sound_cues, hum, step_out.threat_level);
 
                 let ui_ctx = self.build_ui_context();
+                // Split-screen HUDs of the guests (the menus are drawn full-window by view 0).
+                let guest_ctxs: Vec<UiRenderContext> = if split && !self.ui.is_menu_open() {
+                    (1..self.game.session().player_count().min(self.opts.local_players))
+                        .map(|i| self.build_ui_context_for(i))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 let Some(gpu) = &mut self.gpu else { return };
 
                 let mut level_switched = false;
@@ -1414,6 +1876,9 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
                         &gpu.queue,
                         self.game.session(),
                     );
+                    for (r, _) in &mut gpu.guest_views {
+                        upload_session_assets(r, &gpu.device, &gpu.queue, self.game.session());
+                    }
                 } else {
                     upload_dirty_cells(
                         &mut gpu.renderer,
@@ -1421,6 +1886,9 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
                         self.game.session(),
                         &step_out.dirty_cells,
                     );
+                    for (r, _) in &mut gpu.guest_views {
+                        upload_dirty_cells(r, &gpu.queue, self.game.session(), &step_out.dirty_cells);
+                    }
                 }
                 sync_mesh_textures(
                     &mut gpu.renderer,
@@ -1429,6 +1897,9 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
                     self.game.session(),
                     &mut self.uploaded_mesh_tex_rev,
                 );
+                for (r, rev) in &mut gpu.guest_views {
+                    sync_mesh_textures(r, &gpu.device, &gpu.queue, self.game.session(), rev);
+                }
 
                 let frame = match gpu.surface.get_current_texture() {
                     wgpu::CurrentSurfaceTexture::Success(tex) => tex,
@@ -1449,7 +1920,51 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
                             label: Some("manifold-window-frame"),
                         });
 
-                {
+                if split {
+                    let sess = self.game.session();
+                    let size = (gpu.surface_config.width, gpu.surface_config.height);
+                    let menu_open = self.ui.is_menu_open();
+                    // Menus and the pause screen are full-window over player 0's view.
+                    let rects = if menu_open {
+                        split_screen_rects(1, size, self.opts.split)
+                    } else {
+                        split_screen_rects(self.opts.local_players, size, self.opts.split)
+                    };
+                    let dyn_lights = sess.build_dynamic_lights();
+                    let base_cfg = gpu.renderer.config;
+                    clear_target(&mut enc, &view);
+                    self.guest_uis.resize_with(gpu.guest_views.len(), UiController::new);
+                    for (i, rect) in rects.iter().enumerate() {
+                        if i >= sess.player_count() {
+                            continue;
+                        }
+                        let (meshes, sprites) = sess.build_visual_entities_for_view(i);
+                        let (renderer, ui_rgba) = if i == 0 {
+                            let rgba = self.ui.render_rgba_cached(&ui_ctx, rect.w, rect.h);
+                            (&mut gpu.renderer, rgba)
+                        } else {
+                            let Some((r, _)) = gpu.guest_views.get_mut(i - 1) else { continue };
+                            let Some(ctx) = guest_ctxs.get(i - 1) else { continue };
+                            // Guests follow the settings menu (quality, upscaler, debug view).
+                            r.config = base_cfg;
+                            let gui = &mut self.guest_uis[i - 1];
+                            gui.dialogue_selected = self.ui.dialogue_selected;
+                            (r, gui.render_rgba_cached(ctx, rect.w, rect.h))
+                        };
+                        renderer.config.output_size = (rect.w, rect.h);
+                        let show_ui = renderer.config.debug_view == DebugView::None || menu_open;
+                        let scene = frame_scene(
+                            sess,
+                            &meshes,
+                            &sprites,
+                            &dyn_lights,
+                            if show_ui { Some(ui_rgba) } else { None },
+                            level_switched,
+                            i,
+                        );
+                        renderer.render_frame_in_rect(&gpu.device, &gpu.queue, &mut enc, &view, rect.as_array(), &scene);
+                    }
+                } else {
                     let sess = self.game.session();
                     let (meshes, sprites) = sess.build_visual_entities();
                     let dyn_lights = sess.build_dynamic_lights();
@@ -1464,6 +1979,7 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
                         &dyn_lights,
                         if show_ui { Some(ui_rgba) } else { None },
                         level_switched,
+                        0,
                     );
                     gpu.renderer
                         .render_frame(&gpu.device, &gpu.queue, &mut enc, &view, &scene);
@@ -1558,6 +2074,80 @@ mod tests {
         let o = parse(&["--fullscreen", "--quality", "low"]);
         assert!(o.fullscreen);
         assert_eq!(o.render_config.quality, RayQuality::Low);
+    }
+
+    #[test]
+    fn players_and_split_flags_parse_and_reject_bad_values() {
+        let parse = |a: &[&str]| AppOptions::from_args(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let o = parse(&[]);
+        assert_eq!((o.local_players, o.split), (1, SplitDirection::Horizontal), "one player, top/bottom");
+        let o = parse(&["--players", "2", "--split", "vertical", "--quality", "low"]);
+        assert_eq!((o.local_players, o.split), (2, SplitDirection::Vertical));
+        assert_eq!(o.render_config.quality, RayQuality::Low, "later flags still parse");
+        assert_eq!(parse(&["--players", "4", "--split", "H"]).split, SplitDirection::Horizontal);
+        assert_eq!(parse(&["--players", "4"]).local_players, MAX_PLAYERS);
+        for bad in ["0", "5", "two", "-1"] {
+            assert_eq!(parse(&["--players", bad]).local_players, 1, "--players {bad} is refused");
+        }
+        let o = parse(&["--players", "3", "--split", "diagonal"]);
+        assert_eq!((o.local_players, o.split), (3, SplitDirection::Horizontal), "a bad --split keeps the default");
+    }
+
+    /// Every pixel of the window is in exactly one view (as many views as players, up to 4).
+    fn assert_tiles(rects: &[ViewRect], size: (u32, u32), covered_views: usize) {
+        let mut hits = vec![0u8; (size.0 * size.1) as usize];
+        for r in rects {
+            assert!(r.x + r.w <= size.0 && r.y + r.h <= size.1, "{r:?} inside {size:?}");
+            for y in r.y..r.y + r.h {
+                for x in r.x..r.x + r.w {
+                    hits[(y * size.0 + x) as usize] += 1;
+                }
+            }
+        }
+        assert!(hits.iter().all(|&h| h <= 1), "views overlap in {size:?}: {rects:?}");
+        if covered_views == rects.len() && rects.len() != 3 {
+            assert!(hits.iter().all(|&h| h == 1), "views leave gaps in {size:?}: {rects:?}");
+        }
+    }
+
+    #[test]
+    fn split_screen_layouts_tile_the_window_including_odd_sizes() {
+        let r = |x, y, w, h| ViewRect { x, y, w, h };
+        let h = SplitDirection::Horizontal;
+        let v = SplitDirection::Vertical;
+        assert_eq!(split_screen_rects(1, (1280, 720), h), [r(0, 0, 1280, 720)]);
+        assert_eq!(split_screen_rects(2, (1280, 720), h), [r(0, 0, 1280, 360), r(0, 360, 1280, 360)]);
+        assert_eq!(split_screen_rects(2, (1280, 720), v), [r(0, 0, 640, 720), r(640, 0, 640, 720)]);
+        // Odd sizes: the extra pixel goes to the lower / right view.
+        assert_eq!(split_screen_rects(2, (1281, 721), h), [r(0, 0, 1281, 360), r(0, 360, 1281, 361)]);
+        assert_eq!(split_screen_rects(2, (1281, 721), v), [r(0, 0, 640, 721), r(640, 0, 641, 721)]);
+        assert_eq!(
+            split_screen_rects(4, (1281, 721), h),
+            [r(0, 0, 640, 360), r(640, 0, 641, 360), r(0, 360, 640, 361), r(640, 360, 641, 361)]
+        );
+        // Three players: three quadrants in reading order, the fourth stays empty; the split
+        // direction only matters for two.
+        let three = split_screen_rects(3, (801, 601), v);
+        assert_eq!(three, split_screen_rects(4, (801, 601), h)[..3]);
+        // Out-of-range counts are clamped.
+        assert_eq!(split_screen_rects(0, (640, 480), h).len(), 1);
+        assert_eq!(split_screen_rects(9, (640, 480), h).len(), MAX_PLAYERS);
+        for size in [(1280, 720), (1281, 721), (7, 5), (2, 2), (3, 2)] {
+            for n in 1..=MAX_PLAYERS {
+                for split in [h, v] {
+                    let rects = split_screen_rects(n, size, split);
+                    assert_eq!(rects.len(), n);
+                    assert_tiles(&rects, size, n);
+                }
+            }
+        }
+        // Too small to split: every view is still at least 1x1 and inside the window.
+        for r in split_screen_rects(4, (1, 1), h) {
+            assert_eq!(r, ViewRect { x: 0, y: 0, w: 1, h: 1 });
+        }
+        for r in split_screen_rects(2, (3, 1), h) {
+            assert!(r.w >= 1 && r.h >= 1 && r.x + r.w <= 3 && r.y + r.h <= 1, "{r:?}");
+        }
     }
 
     #[test]

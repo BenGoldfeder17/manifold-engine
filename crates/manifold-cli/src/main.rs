@@ -811,6 +811,7 @@ fn cmd_shot(args: &[String]) -> Result<(), String> {
                 None
             },
             reset_history: f == 0,
+            view_player: 0,
         };
         let res = renderer.render_to_rgba8(&ctx.device, &ctx.queue, &scene);
         rgba = res.0;
@@ -1054,6 +1055,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             hud: Some(&session.hud),
             hud_overlay_rgba: None,
             reset_history: f == 0,
+            view_player: 0,
         };
         let mut enc = ctx
             .device
@@ -1644,6 +1646,7 @@ fn format_game_event_tag(ev: &GameEvent) -> String {
         GameEvent::PlayerWaterEntered => "PlayerWaterEntered".into(),
         GameEvent::ConstraintBroken { name } => format!("ConstraintBroken:{name}"),
         GameEvent::NpcFell { npc_id } => format!("NpcFell:{npc_id}"),
+        GameEvent::PlayerDown { player } => format!("PlayerDown:{player}"),
     }
 }
 
@@ -1993,6 +1996,7 @@ fn run_playtest(
                 hud: Some(&session.hud),
                 hud_overlay_rgba: Some(&ui_rgba),
                 reset_history: true,
+                view_player: 0,
             };
             let (rgba, w, h) = renderer.render_to_rgba8(&ctx.device, &ctx.queue, &scene);
             fs::create_dir_all(&out_dir)

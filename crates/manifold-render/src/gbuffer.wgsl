@@ -36,6 +36,8 @@ struct RenderUniforms {
   sun_color: vec4<f32>,
   // x = decal kinds in the decal buffer (with NONE), y = placed decals after them, zw unused
   vfx_counts: vec4<u32>,
+  // x = local player whose view this is (sprites it owns are skipped near the camera)
+  view_player: vec4<u32>,
 }
 
 @group(0) @binding(0) var<uniform> u: RenderUniforms;
@@ -154,7 +156,7 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
     if (state == WALK_CELL) {
       cur_step = march_cell_step(
         cell, o, d, just_crossed, entry_edge, back_n,
-        true, 0u, u.counts.z, t_total, mirrored
+        true, u.view_player.x, u.counts.z, t_total, mirrored
       );
       if (vm_phase) {
         // Nothing in the world can hide a view model within its reach.

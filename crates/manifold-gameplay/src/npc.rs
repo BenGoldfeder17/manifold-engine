@@ -122,6 +122,9 @@ pub struct NpcEntity {
     /// Pitch and roll of the mesh after `pose.yaw` (a body that fell over, a banking flyer).
     /// Visual only: the hitbox stays an upright cylinder.
     pub tilt: manifold_assets::MeshTilt,
+    /// Local multiplayer: the player a non-hostile `FollowPlayer` NPC follows (default 0; a
+    /// player who is down or missing falls back to the nearest standing one).
+    pub follow_player: usize,
 }
 
 impl NpcEntity {
@@ -188,6 +191,7 @@ impl NpcEntity {
             detour_angle: 0.0,
             detour_side: 1.0,
             tilt: manifold_assets::MeshTilt::NONE,
+            follow_player: 0,
         }
     }
 

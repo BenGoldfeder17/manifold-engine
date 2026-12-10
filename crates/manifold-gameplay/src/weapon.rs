@@ -984,7 +984,7 @@ impl GameSession {
             };
             self.physics.spawn_projectile(Projectile {
                 id: 0,
-                owner_id: "player".into(),
+                owner_id: self.acting_owner_id(),
                 pose: Pose::new(cam.cell, spawn_p[0], spawn_p[1], cam.yaw),
                 z: spawn_p[2],
                 vel: [dir[0] * pr.speed, dir[1] * pr.speed, dir[2] * pr.speed],
