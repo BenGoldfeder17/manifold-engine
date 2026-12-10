@@ -223,11 +223,15 @@ impl GameSession {
                 self.audio.events.push(HeardEvent { name, id, cue, positional });
             }
         }
-        // Keep the queue bounded if nobody syncs audio (headless runs without an engine).
+        // Keep the queues bounded if nobody syncs audio (headless runs without an engine).
         let a = &mut self.audio;
         if a.events.len() > 256 {
             let drop = a.events.len() - 256;
             a.events.drain(..drop);
+        }
+        if a.commands.len() > 1024 {
+            let drop = a.commands.len() - 1024;
+            a.commands.drain(..drop);
         }
         let [health, speed, in_water, combat, level_time] = self.builtin_audio_params();
         for (k, v) in [("health", health), ("speed", speed), ("in_water", in_water), ("combat", combat), ("level_time", level_time)] {
