@@ -8,7 +8,7 @@ use manifold_core::consts::{CEIL, WALL_T, mat};
 use manifold_core::gpu::{LightBake, pack_cells};
 use manifold_core::march::{Surf, march};
 use manifold_core::view::{Camera, DecalSurface, PlacedDecal, decal_surface_at};
-use manifold_core::world::{CellId, LevelMeta, Pose, World};
+use manifold_core::world::{CellId, EdgeKind, LevelMeta, Pose, World};
 use manifold_render::{
     BackendPreference, DebugView, FrameScene, GpuContext, RayQuality, RenderConfig, Renderer,
     UpscaleMode, create_headless_context,
@@ -269,6 +269,77 @@ fn frames_without_placed_decals_or_with_decals_out_of_view_are_unchanged() {
         assert_eq!(changed(&never, &empty).len(), 0, "{view:?}: an empty decal list changed the frame");
         assert_eq!(changed(&never, &out_of_view).len(), 0, "{view:?}: decals out of view changed the frame");
     }
+}
+
+/// Wall decals next to a window opening stay on the wall's face: the jambs, the sill's top and
+/// the lintel's underside (the slab's other faces, which report the same wall) are untouched.
+#[test]
+fn wall_decals_next_to_an_opening_do_not_bleed_onto_jambs_sills_or_lintels() {
+    let Some(ctx) = gpu() else { return };
+    let mut b = WorldBuilder::new();
+    let r = b.euclidean_room(3, 3, 0.0, CEIL, mat::CONCRETE, mat::PLASTER, mat::CEIL_TILE, false, 1);
+    let c = r.at(1, 1);
+    // Window on the north wall of the middle cell: along 0.20..0.80 (x 0.80..0.20), z 0.45..0.95.
+    b.set_kind(c, 1, EdgeKind::Window);
+    let world = b.finish(LevelMeta { spawn: Pose::new(c, 0.5, 0.5, 0.0), ..LevelMeta::default() });
+    let (reg, ids) = registry();
+    let cam = Camera { cell: c, pos: [0.5, 0.35, 0.7], yaw: std::f32::consts::FRAC_PI_2, pitch: 0.0, fov_y: 70.0_f32.to_radians(), ..Camera::default() };
+    let decals = [
+        // Over the east jamb (along 0.20), the sill top (z 0.45) and the west jamb and lintel (z 0.95).
+        placed(c, DecalSurface::Wall(1), [0.15, 0.7], 0.2, ids[0]),
+        placed(c, DecalSurface::Wall(1), [0.5, 0.38], 0.3, ids[1]),
+        placed(c, DecalSurface::Wall(1), [0.85, 1.0], 0.2, ids[2]),
+    ];
+    let (plain, _) = render(&ctx, &world, &reg, cam, None, DebugView::Albedo);
+    let (img, _) = render(&ctx, &world, &reg, cam, Some(&decals), DebugView::Albedo);
+    save("decals_window_plain", &plain);
+    save("decals_window", &img);
+
+    // Each decal still shows on the wall's face, at its centre.
+    for (p, channel) in [([0.85, 1.0 - WALL_T, 0.7], 0usize), ([0.5, 1.0 - WALL_T, 0.38], 1), ([0.15, 1.0 - WALL_T, 1.0], 2)] {
+        let (x, y) = project(&cam, p).expect("decal centre in view");
+        assert_eq!(dominant(px(&img, x, y)), Some(channel), "decal at {p:?} -> pixel ({x},{y}) is {:?}", px(&img, x, y));
+    }
+
+    // What each pixel shows, from the CPU tracer: 0 = the north wall's face (normal into the
+    // cell), 1 = another face of that wall's slab pieces (jamb, sill top, lintel underside),
+    // 2 = anything else. Only pixels whose 3x3 neighbourhood is one class are judged, so the
+    // render scale and edge pixels cannot blur the classes.
+    let aspect = W as f32 / H as f32;
+    let class: Vec<u8> = (0..W * H)
+        .map(|i| {
+            let (x, y) = (i % W, i / W);
+            let ndc = ((x as f32 + 0.5) / W as f32 * 2.0 - 1.0, 1.0 - (y as f32 + 0.5) / H as f32 * 2.0);
+            let hit = march(&world, cam.cell, cam.pos, cam.ray(ndc.0, ndc.1, aspect), 30.0, 16);
+            match (hit.surf, hit.cell == c && hit.index == 1) {
+                (Surf::Wall, true) if hit.n[1] < -0.9 => 0,
+                (Surf::Wall, true) => 1,
+                _ => 2,
+            }
+        })
+        .collect();
+    let interior = |x: u32, y: u32| {
+        let k = class[(y * W + x) as usize];
+        (x > 0 && y > 0 && x + 1 < W && y + 1 < H) && (0..9).all(|n| class[((y + n / 3 - 1) * W + x + n % 3 - 1) as usize] == k)
+    };
+    let mut changed_by_class = [0usize; 3];
+    let mut side_px = 0;
+    for y in 0..H {
+        for x in 0..W {
+            if !interior(x, y) {
+                continue;
+            }
+            let k = class[(y * W + x) as usize] as usize;
+            side_px += (k == 1) as usize;
+            if px(&plain, x, y) != px(&img, x, y) {
+                changed_by_class[k] += 1;
+            }
+        }
+    }
+    assert!(side_px > 300, "the jambs, sill and lintel are in view ({side_px} px)");
+    assert!(changed_by_class[0] > 600, "the decals cover the wall face ({} px)", changed_by_class[0]);
+    assert_eq!(changed_by_class[1], 0, "decal stripes on jambs, sill or lintel");
+    assert_eq!(changed_by_class[2], 0, "decals changed pixels off the wall");
 }
 
 #[test]

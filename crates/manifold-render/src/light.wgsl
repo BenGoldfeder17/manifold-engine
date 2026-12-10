@@ -484,7 +484,9 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
     // Placed decals (bullet holes, blood, scorch marks) on this cell's floor, ceiling or walls:
     // binary-search the cell's run of the sorted list and blend every decal covering the hit.
     let placed_count = u.vfx_counts.y;
-    let on_wall = hit_surf == SURF_WALL && hit_index < 4u;
+    // Only the wall's face toward the cell: the slab pieces' other faces (door and window jambs,
+    // sill tops, lintel undersides) report the same wall but would show the decal stretched.
+    let on_wall = hit_surf == SURF_WALL && hit_index < 4u && dot(geom_n.xy, edge_n(hit_index)) < -0.9;
     if (placed_count > 0u && (hit_surf == SURF_FLOOR || hit_surf == SURF_CEIL || on_wall)) {
       var code = 0u;
       if (hit_surf == SURF_CEIL) { code = 1u; } else if (on_wall) { code = 2u + hit_index; }
