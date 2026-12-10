@@ -4146,6 +4146,19 @@ mod tests {
     }
 
     #[test]
+    fn imported_photos_are_stored_linear() {
+        let d = tmp("manifold_forge_srgb_test");
+        let img = crate::atlas::AtlasImage { width: 4, height: 4, rgba: vec![128, 128, 128, 255].repeat(16) };
+        let src = d.join("grey.png");
+        fs::write(&src, img.encode_png().unwrap()).unwrap();
+        let out = import_image_as_pbr(&src, &d, "grey_photo", None, 0.5, 0.0, 1.0, false).unwrap();
+        let albedo = load_rgba_256(&out.albedo_path).unwrap();
+        // sRGB 128 is linear 0.216 (55/255), not 128.
+        assert!((albedo[0] as i32 - 55).abs() <= 1, "{}", albedo[0]);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn forge_orm_alpha_is_the_emission_mask() {
         let rec = MaterialRecipe {
             slug: "glow".into(),
