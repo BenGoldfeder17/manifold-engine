@@ -359,6 +359,9 @@ pub enum PhysicsEvent {
         damage: f32,
         cell: CellId,
         pos: [f32; 3],
+        /// Index of the struck player in the slice given to [`PhysicsWorld::step_players`]
+        /// (always 0 from [`PhysicsWorld::step`]).
+        player: usize,
     },
     TriggerEntered {
         trigger_id: String,
@@ -385,6 +388,25 @@ pub struct PhysicsRayHit {
     pub mirrored: bool,
     /// Unit ray direction at the hit, in `cell`'s chart (the ray turns as it crosses portals).
     pub dir: [f32; 3],
+}
+
+/// One player's body as [`PhysicsWorld::step_players`] sees it: feet at `z` (absolute in
+/// `pose.cell`'s chart), a cylinder of `radius` and `height`, moving at `vel`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlayerProbe {
+    pub pose: Pose,
+    pub z: f32,
+    pub vel: [f32; 3],
+    pub radius: f32,
+    pub height: f32,
+    /// Whether projectiles can hit this player (`false` for a player who is down).
+    pub targetable: bool,
+}
+
+/// True for the owner id of a player's projectile: `"player"` (player 0) or `"player:<i>"`
+/// (local guest `i`). Player projectiles never hit players.
+pub fn is_player_owner(owner_id: &str) -> bool {
+    owner_id == "player" || owner_id.starts_with("player:")
 }
 
 /// Result of a radial portal-aware explosion impulse.
@@ -950,35 +972,33 @@ impl PhysicsWorld {
         }
 
         if let Some(pp) = player_pose
-            && let Some(u) = unfolded.iter().find(|u| u.cell == pp.cell)
+            && let Some(hit) = player_blast_hit(&unfolded, center_pos, radius, force, pp, player_z)
         {
-            let rp = u.to_root.point([pp.x, pp.y]);
-            let rz = player_z + 0.45 + u.to_root.dz;
-            let dx = rp[0] - center_pos[0];
-            let dy = rp[1] - center_pos[1];
-            let dz = rz - center_pos[2];
-            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-            if dist < radius {
-                let falloff = (1.0 - dist / radius).powf(1.35);
-                let inv_d = if dist > 1e-4 { 1.0 / dist } else { 0.0 };
-                let from_root = u.to_root.inverse();
-                let local_xy = from_root.dir([dx * inv_d, dy * inv_d]);
-                let imp = [
-                    local_xy[0] * force * falloff * 0.65,
-                    local_xy[1] * force * falloff * 0.65,
-                    (0.35 + dz * inv_d).clamp(0.2, 1.0) * force * falloff * 0.55,
-                ];
-                hits.push(ExplosionHit {
-                    body_id: None,
-                    actor_id: Some("player".into()),
-                    is_player: true,
-                    distance: dist,
-                    falloff,
-                    impulse: imp,
-                });
-            }
+            hits.push(hit);
         }
         hits
+    }
+
+    /// The hit a radial explosion (as in [`PhysicsWorld::apply_radial_impulse`]) deals a player
+    /// standing at `pose` with feet at `z`, without touching any body. Used for every player
+    /// after the first in local multiplayer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn player_explosion_hit(
+        &self,
+        world: &World,
+        center_cell: CellId,
+        center_pos: [f32; 3],
+        radius: f32,
+        force: f32,
+        pose: Pose,
+        z: f32,
+    ) -> Option<ExplosionHit> {
+        if radius <= 0.01 || (center_cell as usize) >= world.len() {
+            return None;
+        }
+        let max_steps = (radius.ceil() as u32 + 2).min(8);
+        let unfolded = unfold(world, center_cell, max_steps, 128, pass_sight);
+        player_blast_hit(&unfolded, center_pos, radius, force, pose, z)
     }
 
     /// Cast a 3D ray through portals against both world geometry (`march`) AND all rigid body hitboxes!
@@ -1107,6 +1127,27 @@ impl PhysicsWorld {
         player_height: f32,
         dt: f32,
     ) -> Vec<PhysicsEvent> {
+        let player = PlayerProbe {
+            pose: player_pose,
+            z: player_z,
+            vel: player_vel,
+            radius: player_radius,
+            height: player_height,
+            targetable: true,
+        };
+        self.step_players(world, &[player], dt)
+    }
+
+    /// [`PhysicsWorld::step`] for any number of players (local multiplayer): every player pushes
+    /// bodies (in slice order), projectiles hit the first player along their path
+    /// ([`PhysicsEvent::ProjectileHitPlayer::player`] is the index in `players`; projectiles of
+    /// players never hit players), and a trigger counts as entered while any player is inside.
+    pub fn step_players(
+        &mut self,
+        world: &World,
+        players: &[PlayerProbe],
+        dt: f32,
+    ) -> Vec<PhysicsEvent> {
         let dt = dt.clamp(0.0, 0.1);
         let mut events = Vec::new();
         if world.is_empty() || dt <= 1e-6 {
@@ -1160,8 +1201,13 @@ impl PhysicsWorld {
             step_rigid_body(world, body, gravity, &sample, dt, &mut events);
         }
 
-        // 2. Player pushing dynamic rigid bodies (portal-unfolded around player!)
-        if (player_pose.cell as usize) < world.len() {
+        // 2. Player pushing dynamic rigid bodies (portal-unfolded around each player!)
+        for p in players {
+            let (player_pose, player_z, player_vel) = (p.pose, p.z, p.vel);
+            let (player_radius, player_height) = (p.radius, p.height);
+            if (player_pose.cell as usize) >= world.len() {
+                continue;
+            }
             let unfolded = unfold(world, player_pose.cell, 2, 16, pass_sight);
             for body in &mut self.bodies {
                 if !body.can_be_pushed
@@ -1497,21 +1543,23 @@ impl PhysicsWorld {
                 Some(proj.owner_id.as_str())
             };
 
-            // Swept test against the player (through portals), resolved against the first
-            // world/body hit along the same step so walls still shield the player.
-            let player_hit = if proj.owner_id != "player" {
-                sweep_projectile_vs_player(
-                    world,
-                    &proj,
-                    step_vec,
-                    player_pose,
-                    player_z,
-                    player_radius,
-                    player_height,
-                )
-            } else {
-                None
-            };
+            // Swept test against the players (through portals), resolved against the first
+            // world/body hit along the same step so walls still shield them. The nearest
+            // player along the path is hit (ties: the lowest index).
+            let mut player_hit: Option<(usize, f32, [f32; 3])> = None;
+            if !is_player_owner(&proj.owner_id) {
+                for (pi, p) in players.iter().enumerate() {
+                    if !p.targetable {
+                        continue;
+                    }
+                    if let Some((frac, ppos)) = sweep_projectile_vs_player(
+                        world, &proj, step_vec, p.pose, p.z, p.radius, p.height,
+                    ) && player_hit.is_none_or(|(_, best, _)| frac < best)
+                    {
+                        player_hit = Some((pi, frac, ppos));
+                    }
+                }
+            }
 
             let ray_hit = self.cast_ray(
                 world,
@@ -1522,15 +1570,16 @@ impl PhysicsWorld {
                 ignore,
             );
 
-            if let Some((frac, ppos)) = player_hit
+            if let Some((pi, frac, ppos)) = player_hit
                 && ray_hit.as_ref().is_none_or(|h| frac * step_len <= h.dist)
             {
                 events.push(PhysicsEvent::ProjectileHitPlayer {
                     projectile_id: proj.id,
                     owner_id: proj.owner_id.clone(),
                     damage: proj.damage,
-                    cell: player_pose.cell,
+                    cell: players[pi].pose.cell,
                     pos: ppos,
+                    player: pi,
                 });
                 continue;
             }
@@ -1635,11 +1684,21 @@ impl PhysicsWorld {
         }
         self.projectiles = keep;
 
-        // 7. Evaluate portal-aware spatial TriggerVolumes against player
-        if (player_pose.cell as usize) < world.len() && !self.triggers.is_empty() {
-            let unfolded = unfold(world, player_pose.cell, 2, 16, pass_sight);
+        // 7. Evaluate portal-aware spatial TriggerVolumes against the players (inside while
+        // any player is inside)
+        let around: Vec<(Pose, Vec<manifold_core::topo::Unfolded>)> = if self.triggers.is_empty() {
+            Vec::new()
+        } else {
+            players
+                .iter()
+                .filter(|p| (p.pose.cell as usize) < world.len())
+                .map(|p| (p.pose, unfold(world, p.pose.cell, 2, 16, pass_sight)))
+                .collect()
+        };
+        if !around.is_empty() {
             for trig in &mut self.triggers {
-                let inside = unfolded
+                let inside = around.iter().any(|(player_pose, unfolded)| {
+                    unfolded
                     .iter()
                     .find(|u| u.cell == trig.cell)
                     .is_some_and(|u| {
@@ -1647,7 +1706,8 @@ impl PhysicsWorld {
                         let dx = tp[0] - player_pose.x;
                         let dy = tp[1] - player_pose.y;
                         dx * dx + dy * dy <= trig.radius * trig.radius
-                    });
+                    })
+                });
                 if inside && !trig.player_inside {
                     trig.player_inside = true;
                     if !trig.once || trig.fired_count == 0 {
@@ -1971,6 +2031,45 @@ fn ray_body_intersect(
     let mut n = [0.0; 3];
     n[axis] = if d[axis] > 0.0 { -1.0 } else { 1.0 };
     Some((t, n))
+}
+
+/// The player part of a radial explosion over the blast's `unfolded` neighbourhood.
+fn player_blast_hit(
+    unfolded: &[manifold_core::topo::Unfolded],
+    center_pos: [f32; 3],
+    radius: f32,
+    force: f32,
+    pp: Pose,
+    player_z: f32,
+) -> Option<ExplosionHit> {
+    let u = unfolded.iter().find(|u| u.cell == pp.cell)?;
+    let rp = u.to_root.point([pp.x, pp.y]);
+    let rz = player_z + 0.45 + u.to_root.dz;
+    let dx = rp[0] - center_pos[0];
+    let dy = rp[1] - center_pos[1];
+    let dz = rz - center_pos[2];
+    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
+    if !(dist < radius) {
+        return None;
+    }
+    let falloff = (1.0 - dist / radius).powf(1.35);
+    let inv_d = if dist > 1e-4 { 1.0 / dist } else { 0.0 };
+    let from_root = u.to_root.inverse();
+    let local_xy = from_root.dir([dx * inv_d, dy * inv_d]);
+    let imp = [
+        local_xy[0] * force * falloff * 0.65,
+        local_xy[1] * force * falloff * 0.65,
+        (0.35 + dz * inv_d).clamp(0.2, 1.0) * force * falloff * 0.55,
+    ];
+    Some(ExplosionHit {
+        body_id: None,
+        actor_id: Some("player".into()),
+        is_player: true,
+        distance: dist,
+        falloff,
+        impulse: imp,
+    })
 }
 
 /// Swept projectile-vs-player test for one step: the player's cylinder (radius padded by the

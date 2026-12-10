@@ -34,6 +34,7 @@ pub use rigid::{
     PhysicsWorld, Projectile, ProjectileId, RigidBody, TriggerVolume,
 };
 pub use rigid::DEFAULT_SPLASH_DAMAGE;
+pub use rigid::{PlayerProbe, is_player_owner};
 
 #[cfg(test)]
 mod tests {
