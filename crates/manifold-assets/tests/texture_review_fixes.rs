@@ -1,7 +1,10 @@
 //! Asset-side mesh texture and import cases found in review: a mesh built from a recipe is not
 //! also loaded from its `.glb` (whose texture layers would stay in the arrays unused).
 
-use manifold_assets::{AssetRegistry, MeshRecipe, build_mesh_recipe};
+use manifold_assets::{
+    AssetRegistry, CoordSpace, LARGE_MESH_TEX_BYTES, MESH_TEX_BYTES, MESH_TEX_LARGE_BIT, MeshAsset, MeshImportOptions, MeshNode,
+    MeshRecipe, PartBuilder, build_mesh_recipe,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -68,4 +71,52 @@ texture = "textures/icon.png"
     assert_eq!(m.textures.len() + m.large_textures.len(), 2);
     assert_eq!(reg.mesh_textures.len() + reg.large_mesh_textures.len(), 2);
     let _ = fs::remove_dir_all(&d);
+}
+
+/// One quad per entry of `layers` (a value for `set_texture`), with own `small` / `large` layers.
+fn quads(id: &str, layers: &[u32], small: Vec<Vec<u8>>, large: Vec<Vec<u8>>) -> MeshAsset {
+    let mut pb = PartBuilder::new(0);
+    for (k, &layer) in layers.iter().enumerate() {
+        let y = k as f32;
+        pb.set_texture(layer);
+        pb.add_quad([[0.0, y, 0.0], [0.0, y + 0.9, 0.0], [0.0, y + 0.9, 1.0], [0.0, y, 1.0]], [-1.0, 0.0, 0.0], [1.0; 4], 0.5, 0.0);
+    }
+    let nodes = vec![MeshNode::from_trs("root", None, [0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3])];
+    let opts = MeshImportOptions::target_height(1.0).with_texture_size(if large.is_empty() { 256 } else { 1024 });
+    MeshAsset::finish_full_with_options(id, "test", "test", CoordSpace::ManifoldZUp, nodes, vec![pb.finish()], vec![], small, opts)
+        .with_large_textures(large)
+}
+
+fn used_layers(reg: &AssetRegistry, id: &str) -> Vec<u32> {
+    let mut l: Vec<u32> = reg.mesh(id).unwrap().rest_bvh.tris.iter().map(|t| t.tex_layer).collect();
+    l.sort_unstable();
+    l.dedup();
+    l
+}
+
+#[test]
+fn a_mesh_with_one_kind_of_own_layers_keeps_naming_shared_layers_of_the_other() {
+    let small = vec![7u8; MESH_TEX_BYTES];
+    let large = vec![9u8; LARGE_MESH_TEX_BYTES];
+    let bit = MESH_TEX_LARGE_BIT;
+    let mut reg = AssetRegistry::builtin_starter();
+    // Shared layers: 256 layers 0 and 1, large layer 0.
+    assert_eq!(reg.add_texture_layer(small.clone()).unwrap(), 0);
+    assert_eq!(reg.add_texture_layer(small.clone()).unwrap(), 1);
+    assert_eq!(reg.add_large_texture_layer(large.clone()).unwrap(), bit);
+
+    // Own large layer + shared 256 layer 1: the 256 triangles still name layer 1.
+    reg.add_mesh(quads("own_large", &[bit, 1], vec![], vec![large.clone()]), false).unwrap();
+    assert_eq!(used_layers(&reg, "own_large"), vec![1, 1 | bit]);
+    // Own 256 layer + shared large layer 0: the large triangles still name large layer 0.
+    reg.add_mesh(quads("own_small", &[0, bit], vec![small.clone()], vec![]), false).unwrap();
+    assert_eq!(used_layers(&reg, "own_small"), vec![2, bit]);
+    assert_eq!((reg.mesh_textures.len(), reg.large_mesh_textures.len()), (3, 2));
+
+    // Shared layers that do not exist are refused, as for a mesh without layers of its own.
+    let e = reg.add_mesh(quads("bad_small", &[bit, 5], vec![], vec![large.clone()]), false).unwrap_err();
+    assert!(e.contains("texture layer 5"), "{e}");
+    let e = reg.add_mesh(quads("bad_large", &[0, 4 | bit], vec![small.clone()], vec![]), false).unwrap_err();
+    assert!(e.contains("large texture layer 4"), "{e}");
+    assert_eq!((reg.mesh_textures.len(), reg.large_mesh_textures.len()), (3, 2), "a refused mesh added layers");
 }

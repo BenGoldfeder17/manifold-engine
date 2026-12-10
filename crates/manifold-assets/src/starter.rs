@@ -508,9 +508,12 @@ impl AssetRegistry {
     /// `tex_base` set to where they start, and likewise its [`MeshAsset::large_textures`] to
     /// [`AssetRegistry::large_mesh_textures`] (`large_tex_base`). Large layers beyond
     /// [`AssetRegistry::large_texture_capacity`] are reduced to `256x256` layers (area filter)
-    /// with a warning in [`AssetRegistry::warnings`]. A mesh with no texture layers of its own
-    /// keeps its bases and its triangle layers must then name existing GPU layers (e.g. from
-    /// [`AssetRegistry::add_texture_layer`] / [`AssetRegistry::add_large_texture_layer`]).
+    /// with a warning in [`AssetRegistry::warnings`]. For each array in which a mesh has no
+    /// layers of its own it keeps that base, and its triangles of that kind must name existing
+    /// GPU layers (e.g. from [`AssetRegistry::add_texture_layer`] /
+    /// [`AssetRegistry::add_large_texture_layer`]). (A mesh whose large layers are reduced to
+    /// `256x256` layers owns `256x256` layers from then on, so it should not also name shared
+    /// ones.)
     /// Returns the mesh index.
     ///
     /// Errors: the id exists and `replace` is false; the texture layers would exceed
@@ -529,35 +532,8 @@ impl AssetRegistry {
             return Err(format!("mesh '{}' has a large texture layer of {} bytes (expected 1024x1024 RGBA8)", mesh.id, bad.len()));
         }
         if mesh.textures.is_empty() && mesh.large_textures.is_empty() {
-            let used = |large: bool| {
-                mesh.parts
-                    .iter()
-                    .flat_map(|p| p.tris.iter())
-                    .filter(|t| t.tex_layer != crate::bvh::NO_MESH_TEX && is_large_layer(t.tex_layer) == large)
-                    .map(|t| match large {
-                        true => (t.tex_layer & !MESH_TEX_LARGE_BIT) as u64 + mesh.large_tex_base as u64,
-                        false => t.tex_layer as u64 + mesh.tex_base as u64,
-                    })
-                    .max()
-            };
-            if let Some(l) = used(false)
-                && l >= self.mesh_textures.len() as u64
-            {
-                return Err(format!(
-                    "mesh '{}' uses texture layer {l} but only {} layers exist",
-                    mesh.id,
-                    self.mesh_textures.len()
-                ));
-            }
-            if let Some(l) = used(true)
-                && l >= self.large_mesh_textures.len() as u64
-            {
-                return Err(format!(
-                    "mesh '{}' uses large texture layer {l} but only {} large layers exist",
-                    mesh.id,
-                    self.large_mesh_textures.len()
-                ));
-            }
+            self.check_shared_layers(&mesh, false)?;
+            self.check_shared_layers(&mesh, true)?;
         } else {
             let free_large = self.large_texture_capacity.saturating_sub(self.large_mesh_textures.len());
             if mesh.large_textures.len() > free_large {
@@ -574,8 +550,18 @@ impl AssetRegistry {
             if let Some(bad) = mesh.textures.iter().find(|t| t.len() != crate::gltf_mesh::MESH_TEX_BYTES) {
                 return Err(format!("mesh '{}' has a texture layer of {} bytes (expected 256x256 RGBA8)", mesh.id, bad.len()));
             }
-            mesh.tex_base = self.mesh_textures.len() as u32;
-            mesh.large_tex_base = self.large_mesh_textures.len() as u32;
+            // Only the array(s) the mesh brings layers for are rebased; its triangles of the other
+            // kind name shared layers (checked like those of a mesh without layers of its own).
+            if mesh.textures.is_empty() {
+                self.check_shared_layers(&mesh, false)?;
+            } else {
+                mesh.tex_base = self.mesh_textures.len() as u32;
+            }
+            if mesh.large_textures.is_empty() {
+                self.check_shared_layers(&mesh, true)?;
+            } else {
+                mesh.large_tex_base = self.large_mesh_textures.len() as u32;
+            }
             // The cached rest pose holds absolute layers: rebuild it for the new bases.
             mesh.rest_bvh = mesh.compute_rest_bvh();
             if !mesh.textures.is_empty() {
@@ -600,6 +586,29 @@ impl AssetRegistry {
             }
         };
         Ok(idx as u16)
+    }
+
+    /// Error when a triangle of `mesh` names a `256x256` (`large` false) or large layer
+    /// (relative to the mesh's `tex_base` / `large_tex_base`) that the registry does not hold.
+    fn check_shared_layers(&self, mesh: &MeshAsset, large: bool) -> Result<(), String> {
+        let used = mesh
+            .parts
+            .iter()
+            .flat_map(|p| p.tris.iter())
+            .filter(|t| t.tex_layer != crate::bvh::NO_MESH_TEX && is_large_layer(t.tex_layer) == large)
+            .map(|t| match large {
+                true => (t.tex_layer & !MESH_TEX_LARGE_BIT) as u64 + mesh.large_tex_base as u64,
+                false => t.tex_layer as u64 + mesh.tex_base as u64,
+            })
+            .max();
+        let (have, kind) = if large { (self.large_mesh_textures.len(), "large ") } else { (self.mesh_textures.len(), "") };
+        match used {
+            Some(l) if l >= have as u64 => Err(format!(
+                "mesh '{}' uses {kind}texture layer {l} but only {have} {kind}layers exist",
+                mesh.id
+            )),
+            _ => Ok(()),
+        }
     }
 
     /// Append one `256x256` RGBA8 layer to the GPU mesh texture array and return its layer index.
