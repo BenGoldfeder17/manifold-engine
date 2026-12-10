@@ -39,6 +39,7 @@ fn every_event() -> Vec<GameEvent> {
         GameEvent::PlayerWaterEntered,
         GameEvent::ConstraintBroken { name: s("rope") },
         GameEvent::NpcFell { npc_id: s("n") },
+        GameEvent::PlayerDown { player: 1 },
     ]
 }
 
