@@ -330,6 +330,17 @@ impl Default for DecalLook {
     }
 }
 
+impl DecalLook {
+    /// This look as the shaders may use it: an error when `emissive` or `wet_tint` is not a
+    /// finite number, otherwise `emissive` raised to at least 0 and `wet_tint` clamped to `0..1`.
+    pub fn checked(self) -> Result<DecalLook, String> {
+        if !self.emissive.is_finite() || !self.wet_tint.is_finite() {
+            return Err(format!("emissive and wet_tint must be finite numbers (emissive = {}, wet_tint = {})", self.emissive, self.wet_tint));
+        }
+        Ok(DecalLook { emissive: self.emissive.max(0.0), wet_tint: self.wet_tint.clamp(0.0, 1.0), ..self })
+    }
+}
+
 /// The look of built-in decal `id` (the values the shaders used to hard-code).
 pub fn builtin_decal_look(id: u8) -> DecalLook {
     match id {

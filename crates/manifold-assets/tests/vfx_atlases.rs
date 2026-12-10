@@ -115,6 +115,43 @@ fn files_in_sprites_and_decals_are_loaded_in_name_order_and_bad_files_become_war
 }
 
 #[test]
+fn decal_looks_that_are_not_finite_are_refused_and_out_of_range_ones_clamped() {
+    let dir = temp_dir("looks");
+    let write = |name: &str, toml: &str| {
+        std::fs::write(dir.join(format!("decals/{name}.png")), solid(16, 16, [9, 9, 9, 255]).encode_png().unwrap()).unwrap();
+        std::fs::write(dir.join(format!("decals/{name}.toml")), toml).unwrap();
+    };
+    write("a_nan_glow", "emissive = nan\n");
+    write("b_inf_glow", "emissive = inf\n");
+    write("c_nan_tint", "wet = true\nwet_tint = -nan\n");
+    write("d_big_tint", "wet = true\nwet_tint = 5.0\nemissive = -3.0\n");
+    let reg = AssetRegistry::load_from_dir(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    // All four decals are kept; the non-finite ones with the default look and a warning.
+    assert_eq!(reg.custom_decals().len(), 4);
+    for (k, name) in ["a_nan_glow.toml", "b_inf_glow.toml", "c_nan_tint.toml"].into_iter().enumerate() {
+        assert_eq!(reg.custom_decals()[k].look, DecalLook::default(), "{name}");
+        assert!(reg.warnings.iter().any(|w| w.contains(name)), "no warning for {name}: {:?}", reg.warnings);
+    }
+    assert_eq!(reg.custom_decals()[3].look, DecalLook { emissive: 0.0, wet: true, wet_tint: 1.0 });
+    assert!(reg.warnings.iter().any(|w| w.contains("d_big_tint.toml")), "no warning for the clamped look: {:?}", reg.warnings);
+    for look in reg.decal_atlas().looks {
+        assert!(look.emissive.is_finite() && look.emissive >= 0.0 && (0.0..=1.0).contains(&look.wet_tint), "{look:?}");
+    }
+
+    // The same checks at runtime.
+    let mut reg = AssetRegistry::builtin_starter();
+    let img = solid(16, 16, [9, 9, 9, 255]);
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert!(reg.add_decal("glow", &img, DecalLook { emissive: bad, ..DecalLook::default() }).is_err(), "emissive {bad}");
+        assert!(reg.add_decal("tint", &img, DecalLook { wet_tint: bad, ..DecalLook::default() }).is_err(), "wet_tint {bad}");
+    }
+    assert!(reg.custom_decals().is_empty());
+    let id = reg.add_decal("loud", &img, DecalLook { emissive: -1.0, wet: true, wet_tint: 5.0 }).unwrap();
+    assert_eq!(reg.decal_atlas().looks[id as usize], DecalLook { emissive: 0.0, wet: true, wet_tint: 1.0 });
+}
+
+#[test]
 fn runtime_additions_check_names_sizes_and_the_id_limit() {
     let mut reg = AssetRegistry::builtin_starter();
     let rev = reg.vfx_revision();
