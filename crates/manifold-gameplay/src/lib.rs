@@ -2354,13 +2354,19 @@ impl GameSession {
         }
     }
 
-    /// Interact with the closest friendly NPC or interactable actor near the player.
-    fn interact_nearby(&mut self, events: &mut Vec<GameEvent>, raw_sounds: &mut Vec<SoundAt>) {
+    /// Interact with the closest friendly NPC or interactable actor near the player (only
+    /// actors when `talk` is false: another player's conversation is open).
+    fn interact_nearby(
+        &mut self,
+        events: &mut Vec<GameEvent>,
+        raw_sounds: &mut Vec<SoundAt>,
+        talk: bool,
+    ) {
         let unfolded = unfold(&self.world, self.player.pose.cell, 2, 16, pass_sight);
 
         let mut closest_npc: Option<(String, f32)> = None;
         for npc in &self.npcs {
-            if !npc.alive || npc.disposition == NpcDisposition::Hostile {
+            if !talk || !npc.alive || npc.disposition == NpcDisposition::Hostile {
                 continue;
             }
             if let Some(u) = unfolded.iter().find(|u| u.cell == npc.pose.cell) {
@@ -2932,9 +2938,13 @@ impl GameSession {
         }
 
         // 5. Interact (`E`) with dialogue, nearby NPCs, 3D Actors, locked/unlocked doors, or Exit panels
-        // An open conversation only listens to the player who owns it.
-        if input.interact && (!self.has_open_dialogue() || self.dialogue_player == self.acting_player) {
-            if let Some(active) = self.active_npc_dialogue.clone() {
+        // An open conversation only listens to the player who owns it; another player's press
+        // goes to doors, exit panels and things nearby, but starts no second conversation.
+        let other_talking = self.has_open_dialogue() && self.dialogue_player != self.acting_player;
+        if input.interact {
+            if other_talking {
+                self.interact_world(events, raw_sounds, dirty_cells, false);
+            } else if let Some(active) = self.active_npc_dialogue.clone() {
                 let has_choices = self
                     .npcs
                     .iter()
@@ -2952,48 +2962,60 @@ impl GameSession {
             } else if self.active_dialogue.is_some() {
                 self.active_dialogue = None;
             } else {
-                // A door or exit panel the player is looking at wins over anything merely nearby.
-                let cam = self.player.camera(&self.world);
-                let fwd3 = cam.basis().0;
-                let hit = march(&self.world, cam.cell, cam.pos, fwd3, 1.4, 4);
-                let door_match = if hit.surf == Surf::Wall {
-                    self.doors
-                        .iter()
-                        .find(|d| {
-                            !d.def.open
-                                && ((d.def.cell == hit.cell && d.def.edge == hit.index)
-                                    || self.door_twin(d.def.cell, d.def.edge)
-                                        == Some((hit.cell, hit.index)))
-                        })
-                        .map(|d| (d.def.id.clone(), d.def.locked, d.def.required_item.clone()))
-                } else {
-                    None
-                };
-                if hit.surf == Surf::ExitPanel {
-                    self.status = GameStatus::Victory;
-                    events.push(GameEvent::ExitReached {
-                        cell: hit.cell,
-                        edge: hit.index,
-                    });
-                } else if let Some((did, locked, req)) = door_match {
-                    // A locked door opens only with its key; one with no key is opened by rules.
-                    let has_key = req
-                        .as_ref()
-                        .is_some_and(|k| self.collected_items.contains(k));
-                    if !locked || has_key {
-                        self.open_door(&did, events, dirty_cells);
-                        self.show_message(format!("OPENED DOOR '{did}'"), 2.5);
-                    } else if let Some(k) = req {
-                        self.show_message(format!("LOCKED — REQUIRES '{k}'"), 2.8);
-                    } else {
-                        self.show_message("LOCKED", 2.8);
-                    }
-                } else {
-                    self.interact_nearby(events, raw_sounds);
-                }
+                self.interact_world(events, raw_sounds, dirty_cells, true);
             }
         }
         player_noise
+    }
+
+    /// An interact press that is not about the open conversation: a door or exit panel the
+    /// player is looking at wins over anything merely nearby; `talk` lets it start a
+    /// conversation with a nearby NPC.
+    fn interact_world(
+        &mut self,
+        events: &mut Vec<GameEvent>,
+        raw_sounds: &mut Vec<SoundAt>,
+        dirty_cells: &mut Vec<CellId>,
+        talk: bool,
+    ) {
+        let cam = self.player.camera(&self.world);
+        let fwd3 = cam.basis().0;
+        let hit = march(&self.world, cam.cell, cam.pos, fwd3, 1.4, 4);
+        let door_match = if hit.surf == Surf::Wall {
+            self.doors
+                .iter()
+                .find(|d| {
+                    !d.def.open
+                        && ((d.def.cell == hit.cell && d.def.edge == hit.index)
+                            || self.door_twin(d.def.cell, d.def.edge)
+                                == Some((hit.cell, hit.index)))
+                })
+                .map(|d| (d.def.id.clone(), d.def.locked, d.def.required_item.clone()))
+        } else {
+            None
+        };
+        if hit.surf == Surf::ExitPanel {
+            self.status = GameStatus::Victory;
+            events.push(GameEvent::ExitReached {
+                cell: hit.cell,
+                edge: hit.index,
+            });
+        } else if let Some((did, locked, req)) = door_match {
+            // A locked door opens only with its key; one with no key is opened by rules.
+            let has_key = req
+                .as_ref()
+                .is_some_and(|k| self.collected_items.contains(k));
+            if !locked || has_key {
+                self.open_door(&did, events, dirty_cells);
+                self.show_message(format!("OPENED DOOR '{did}'"), 2.5);
+            } else if let Some(k) = req {
+                self.show_message(format!("LOCKED — REQUIRES '{k}'"), 2.8);
+            } else {
+                self.show_message("LOCKED", 2.8);
+            }
+        } else {
+            self.interact_nearby(events, raw_sounds, talk);
+        }
     }
 
     /// Sections 6 to 11 of the step, once per frame after every player's controls: physics,
@@ -3652,6 +3674,7 @@ impl GameSession {
                 );
             }
         }
+        self.close_dialogue_of_down_owner();
 
         // 10. Optional Director dynamic luminaire events & incremental light rebake
         if self.director_flicker_enabled && !self.world.is_empty() {

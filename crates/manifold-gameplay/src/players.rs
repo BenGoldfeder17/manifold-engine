@@ -307,6 +307,15 @@ impl GameSession {
         i < self.player_count() && self.player(i).down
     }
 
+    /// Close the open conversation when the player who owns it is down: a down player gets no
+    /// input, so nobody could advance or close it. Called at the end of every step.
+    pub(crate) fn close_dialogue_of_down_owner(&mut self) {
+        if self.has_open_dialogue() && self.is_player_down(self.dialogue_player) {
+            self.dismiss_dialogue();
+            self.dialogue_player = 0;
+        }
+    }
+
     /// Stand a downed player up again with `health` (at least 1, at most its maximum).
     /// Returns `false` when the player is not down or does not exist.
     pub fn revive_player(&mut self, i: usize, health: f32) -> bool {
