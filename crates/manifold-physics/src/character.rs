@@ -17,6 +17,15 @@ pub const DEFAULT_GRAVITY: f32 = 9.81 / CELL_METERS;
 /// Default character upward jump velocity in cell units (`~0.61` cell = `1.22m` peak jump apex).
 pub const DEFAULT_JUMP_SPEED: f32 = 2.45;
 
+/// Default minimum speed along a wall (cells per second) to start and keep wall-running.
+pub const DEFAULT_WALL_RUN_MIN_SPEED: f32 = 1.6;
+
+/// Default fraction of gravity that still acts while wall-running.
+pub const DEFAULT_WALL_RUN_GRAVITY_SCALE: f32 = 0.1;
+
+/// Default longest wall-run (seconds) on one wall per airtime.
+pub const DEFAULT_WALL_RUN_MAX_TIME: f32 = 1.4;
+
 fn default_one() -> f32 {
     1.0
 }
@@ -27,6 +36,18 @@ fn default_friction() -> f32 {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_wall_run_min_speed() -> f32 {
+    DEFAULT_WALL_RUN_MIN_SPEED
+}
+
+fn default_wall_run_gravity_scale() -> f32 {
+    DEFAULT_WALL_RUN_GRAVITY_SCALE
+}
+
+fn default_wall_run_max_time() -> f32 {
+    DEFAULT_WALL_RUN_MAX_TIME
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -60,6 +81,37 @@ pub struct CharacterPhysics {
     /// Optional dynamic rigid body currently held with the gravity-grabber.
     #[serde(default)]
     pub carrying_body: Option<u32>,
+    /// Opt-in wall-running (default `false`; with it off nothing below is read and the movement is
+    /// bit-identical to a build without wall-running). Airborne, next to a wall and moving along it
+    /// faster than `wall_run_min_speed`, the character keeps its height (gravity is scaled by
+    /// `wall_run_gravity_scale`) for up to `wall_run_max_time` seconds per wall and airtime. It ends
+    /// on losing contact, slowing down, timing out or landing, and the existing wall-jump leaves it.
+    #[serde(default)]
+    pub wall_run_enabled: bool,
+    /// Minimum speed along the wall (cells per second) to start a run; a run in progress continues
+    /// down to 60 % of it.
+    #[serde(default = "default_wall_run_min_speed")]
+    pub wall_run_min_speed: f32,
+    /// Fraction of gravity applied while wall-running (`0.0` = hovers).
+    #[serde(default = "default_wall_run_gravity_scale")]
+    pub wall_run_gravity_scale: f32,
+    /// Seconds a wall can be run on per airtime; runs on the same wall share the budget.
+    #[serde(default = "default_wall_run_max_time")]
+    pub wall_run_max_time: f32,
+    /// True while wall-running (read-only state).
+    #[serde(default)]
+    pub wall_running: bool,
+    /// Which side the wall is on while wall-running, as the player sees it: `+1.0` right, `-1.0`
+    /// left (mirrored charts are accounted for); `0.0` when not wall-running.
+    #[serde(default)]
+    pub wall_run_side: f32,
+    /// Normal of the wall the run budget refers to (chart-local, carried across portals); `None`
+    /// until the first run of an airtime, reset on landing.
+    #[serde(default)]
+    pub wall_run_wall: Option<[f32; 2]>,
+    /// Seconds of wall-running left on `wall_run_wall`.
+    #[serde(default)]
+    pub wall_run_left: f32,
 }
 
 impl Default for CharacterPhysics {
@@ -81,6 +133,14 @@ impl Default for CharacterPhysics {
             gravity_scale: 1.0,
             surface_friction: 0.72,
             carrying_body: None,
+            wall_run_enabled: false,
+            wall_run_min_speed: DEFAULT_WALL_RUN_MIN_SPEED,
+            wall_run_gravity_scale: DEFAULT_WALL_RUN_GRAVITY_SCALE,
+            wall_run_max_time: DEFAULT_WALL_RUN_MAX_TIME,
+            wall_running: false,
+            wall_run_side: 0.0,
+            wall_run_wall: None,
+            wall_run_left: 0.0,
         }
     }
 }
@@ -308,6 +368,70 @@ fn detect_nearby_wall_normal(
     None
 }
 
+/// Start, continue or end a wall-run for this frame (see [`CharacterPhysics::wall_run_enabled`]).
+///
+/// `fresh_wall` is the wall normal found touching the character this frame (chart-local, pointing
+/// from the wall towards the character). The side reported in `wall_run_side` is the side the wall
+/// appears on to the player: the right of the direction of travel in a normal chart, the left in a
+/// mirrored one.
+fn update_wall_run(
+    phys: &mut CharacterPhysics,
+    fresh_wall: Option<[f32; 2]>,
+    wall_jumped: bool,
+    in_water: bool,
+    mirrored: bool,
+    dt: f32,
+) {
+    let end = |phys: &mut CharacterPhysics| {
+        phys.wall_running = false;
+        phys.wall_run_side = 0.0;
+    };
+    if phys.grounded || in_water || wall_jumped {
+        end(phys);
+        return;
+    }
+    let Some(wn) = fresh_wall else {
+        end(phys);
+        return;
+    };
+    let tangent = [-wn[1], wn[0]];
+    let along = phys.vel[0] * tangent[0] + phys.vel[1] * tangent[1];
+    let speed = along.abs();
+    let same_wall = |w: [f32; 2]| w[0] * wn[0] + w[1] * wn[1] > 0.7;
+    if phys.wall_running {
+        let held = phys.wall_run_wall.is_some_and(same_wall);
+        phys.wall_run_left -= dt;
+        if !held || speed < phys.wall_run_min_speed * 0.6 || phys.wall_run_left <= 0.0 {
+            end(phys);
+            return;
+        }
+    } else {
+        if speed < phys.wall_run_min_speed {
+            return;
+        }
+        match phys.wall_run_wall {
+            Some(w) if same_wall(w) => {
+                if phys.wall_run_left <= 0.0 {
+                    return; // this wall's budget is spent for this airtime
+                }
+            }
+            _ => {
+                phys.wall_run_wall = Some(wn);
+                phys.wall_run_left = phys.wall_run_max_time;
+            }
+        }
+        phys.wall_running = true;
+        // Neither a hard fall nor the rest of a jump carries into the run: it starts gently.
+        phys.vel[2] = phys.vel[2].clamp(-0.6, 0.5);
+    }
+    // Side as seen by the player: right of the travel direction, mirrored charts swap it.
+    let dir = if along >= 0.0 { tangent } else { [-tangent[0], -tangent[1]] };
+    let to_wall = [-wn[0], -wn[1]];
+    let screen_right = if mirrored { [-dir[1], dir[0]] } else { [dir[1], -dir[0]] };
+    let side = to_wall[0] * screen_right[0] + to_wall[1] * screen_right[1];
+    phys.wall_run_side = if side >= 0.0 { 1.0 } else { -1.0 };
+}
+
 /// Step full 3D portal-aware character movement using default Earth gravity & no external force fields.
 pub fn step_character_physics(
     world: &World,
@@ -364,11 +488,15 @@ pub fn step_character_physics_ex(
     phys.surface_friction = mat_phys.friction;
 
     // 1. Coyote time, wall-contact timer, crouch power-slide & jump input buffering
+    let mut fresh_wall: Option<[f32; 2]> = None;
     if phys.grounded {
         phys.coyote_timer = 0.10;
         phys.double_jump_available = true;
         phys.wall_contact_timer = 0.0;
         phys.wall_normal = None;
+        phys.wall_running = false;
+        phys.wall_run_side = 0.0;
+        phys.wall_run_wall = None;
     } else {
         phys.coyote_timer = (phys.coyote_timer - dt).max(0.0);
         phys.wall_contact_timer = (phys.wall_contact_timer - dt).max(0.0);
@@ -381,6 +509,7 @@ pub fn step_character_physics_ex(
         {
             phys.wall_normal = Some(wn);
             phys.wall_contact_timer = 0.16;
+            fresh_wall = Some(wn);
         }
     }
 
@@ -443,6 +572,8 @@ pub fn step_character_physics_ex(
         phys.double_jump_available = true;
         phys.jump_buffer_timer = 0.0;
         wall_jumped = true;
+        phys.wall_running = false;
+        phys.wall_run_side = 0.0;
     } else if cmd.jump_pressed && !phys.grounded && phys.double_jump_available {
         // Mid-air double-jump!
         phys.vel[2] = phys.jump_speed * 0.88;
@@ -475,6 +606,11 @@ pub fn step_character_physics_ex(
     };
     phys.vel[0] += (target_vx - phys.vel[0]) * blend + env.field_accel[0] * dt;
     phys.vel[1] += (target_vy - phys.vel[1]) * blend + env.field_accel[1] * dt;
+
+    // 2b. Opt-in wall-running: decide whether the character runs along the wall it touches.
+    if phys.wall_run_enabled {
+        update_wall_run(phys, fresh_wall, wall_jumped, in_water, pose.mirror, dt);
+    }
 
     // 3. Sub-stepped 3D horizontal movement across portals
     let step_allow = if phys.grounded { STEP_MAX } else { 0.08 };
@@ -550,6 +686,9 @@ pub fn step_character_physics_ex(
             if let Some(wn) = phys.wall_normal {
                 phys.wall_normal = Some(x.dir(wn));
             }
+            if let Some(wn) = phys.wall_run_wall {
+                phys.wall_run_wall = Some(x.dir(wn));
+            }
             sub_xy = x.dir(sub_xy);
             total_xf = total_xf.then(&x);
             pose.cell = edge.to;
@@ -586,7 +725,11 @@ pub fn step_character_physics_ex(
         || env.field_accel[2] > 0.25
     {
         if !in_water {
-            phys.vel[2] -= phys.gravity * env.gravity_scale * dt;
+            if phys.wall_running {
+                phys.vel[2] -= phys.gravity * env.gravity_scale * phys.wall_run_gravity_scale * dt;
+            } else {
+                phys.vel[2] -= phys.gravity * env.gravity_scale * dt;
+            }
             // Gentle wall-slide friction when descending along a wall, except over a void cell or
             // below the kill plane, where it would let a player slide down a cliff unhurt.
             if phys.wall_contact_timer > 0.0
@@ -640,6 +783,13 @@ pub fn step_character_physics_ex(
         phys.z = floor_z;
         phys.vel[2] = 0.0;
         phys.grounded = true;
+    }
+
+    if phys.wall_run_enabled && phys.grounded {
+        // Landing ends the run and gives the next airtime a fresh budget.
+        phys.wall_running = false;
+        phys.wall_run_side = 0.0;
+        phys.wall_run_wall = None;
     }
 
     CharacterStepResult {

@@ -198,6 +198,10 @@ pub struct CharacterController {
     pub sprint_speed: f32,
     pub crouch_speed: f32,
     pub comfort_bob_scale: f32,
+    /// Camera roll (radians) from wall-running, smoothed by [`CharacterController::update_wall_lean`]:
+    /// positive rolls the view so the right of the screen rises (leaning left, away from a wall on
+    /// the right). Always `0.0` unless `phys.wall_run_enabled`.
+    pub wall_lean: f32,
     bob_phase: f32,
     step_accum: f32,
 }
@@ -224,8 +228,30 @@ impl CharacterController {
             sprint_speed: 3.15,
             crouch_speed: 0.95,
             comfort_bob_scale: 0.65,
+            wall_lean: 0.0,
             bob_phase: 0.0,
             step_accum: 0.0,
+        }
+    }
+
+    /// Largest camera roll of a wall-run lean, in radians (about 8 degrees).
+    pub const WALL_LEAN_MAX: f32 = 0.14;
+
+    /// Ease [`CharacterController::wall_lean`] towards the lean of the current wall-run (away from
+    /// the wall: right wall rolls positive, left wall negative; mirrored charts are already
+    /// accounted for by `phys.wall_run_side`) or back to level. Call once per frame.
+    pub fn update_wall_lean(&mut self, dt: f32) {
+        if !self.phys.wall_run_enabled && self.wall_lean == 0.0 {
+            return;
+        }
+        let target = if self.phys.wall_running {
+            self.phys.wall_run_side * Self::WALL_LEAN_MAX
+        } else {
+            0.0
+        };
+        self.wall_lean += (target - self.wall_lean) * (9.0 * dt).clamp(0.0, 1.0);
+        if target == 0.0 && self.wall_lean.abs() < 1.0e-4 {
+            self.wall_lean = 0.0;
         }
     }
 
@@ -239,6 +265,11 @@ impl CharacterController {
             ((self.bob_phase * 0.5).cos() * 0.008) * self.comfort_bob_scale
         } else {
             0.0
+        };
+        let roll = if self.wall_lean == 0.0 {
+            roll
+        } else {
+            roll + self.wall_lean
         };
         let base_fov = 64.0_f32.to_radians();
         let zoomed_fov = (base_fov / self.zoom.clamp(1.0, 3.0)).clamp(0.30, 1.45);
@@ -2087,6 +2118,8 @@ impl GameSession {
             dt,
         );
         self.player.pose = move_res.pose;
+
+        self.player.update_wall_lean(dt);
 
         if move_res.jumped || move_res.wall_jumped || move_res.double_jumped {
             events.push(GameEvent::PlayerJumped);
