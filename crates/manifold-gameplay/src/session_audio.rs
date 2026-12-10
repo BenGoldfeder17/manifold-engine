@@ -204,10 +204,25 @@ impl GameSession {
         let hp = self.player.health;
         let a = &mut self.audio;
         a.combat_secs = (a.combat_secs - dt).max(0.0);
-        if a.last_health.is_some_and(|h| hp < h) || events.iter().any(is_combat_event) {
+        if a.last_health.is_some_and(|h| hp < h) {
             a.combat_secs = COMBAT_DECAY_SECS;
         }
         a.last_health = Some(hp);
+        self.note_audio_events(events);
+        let [health, speed, in_water, combat, level_time] = self.builtin_audio_params();
+        for (k, v) in [("health", health), ("speed", speed), ("in_water", in_water), ("combat", combat), ("level_time", level_time)] {
+            self.audio.params.insert(k.to_string(), v);
+        }
+    }
+
+    /// Record game events for the audio (palette sounds, score event bindings, the `combat`
+    /// parameter). Called by [`GameSession::step`] and for events raised outside it, such as a
+    /// dialogue choice picked in the UI ([`GameSession::select_dialogue_choice`]). Changes
+    /// nothing the simulation uses.
+    pub(crate) fn note_audio_events(&mut self, events: &[GameEvent]) {
+        if events.iter().any(is_combat_event) {
+            self.audio.combat_secs = COMBAT_DECAY_SECS;
+        }
         for ev in events {
             if let Some((name, id)) = game_event_sound_name(ev) {
                 let (cue, positional) = match ev {
@@ -233,10 +248,6 @@ impl GameSession {
         if a.commands.len() > 1024 {
             let drop = a.commands.len() - 1024;
             a.commands.drain(..drop);
-        }
-        let [health, speed, in_water, combat, level_time] = self.builtin_audio_params();
-        for (k, v) in [("health", health), ("speed", speed), ("in_water", in_water), ("combat", combat), ("level_time", level_time)] {
-            self.audio.params.insert(k.to_string(), v);
         }
     }
 

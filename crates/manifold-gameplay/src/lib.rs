@@ -855,6 +855,8 @@ impl GameSession {
             self.evaluate_rules(&snap, &mut events, &mut dirty);
         }
         self.pending_dirty_cells.extend(dirty);
+        // Outside `step`: record the events for score bindings and palette sounds here.
+        self.note_audio_events(&events);
         events
     }
 
