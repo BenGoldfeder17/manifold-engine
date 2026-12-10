@@ -653,6 +653,7 @@ fn cmd_shot(args: &[String]) -> Result<(), String> {
         );
     }
     renderer.upload_vfx_atlases(&ctx.device, &ctx.queue, &session.assets);
+    renderer.upload_placed_decals(&ctx.device, &ctx.queue, session.placed_decals());
 
     let mut ui = UiController::new();
     if let Some(npc_id) = &talk_npc_arg {
@@ -1828,6 +1829,7 @@ fn cmd_playtest(args: &[String]) -> Result<(), String> {
             }
             let (ctx, renderer) = gpu_ctx_renderer.as_mut().unwrap();
             renderer.upload_cells(&ctx.device, &ctx.queue, &session.gpu_cells);
+            renderer.sync_placed_decals(&ctx.device, &ctx.queue, session.decals_revision(), session.placed_decals());
             let (meshes, sprites) = session.build_visual_entities();
             let dyn_lights = session.build_dynamic_lights();
             let ui_ctx = session.build_ui_context(Vec::new(), UiSettingsSnapshot::default(), None);

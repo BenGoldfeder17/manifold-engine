@@ -31,6 +31,7 @@ use manifold_assets::{
     decor_atlas, draw_hud_rgba, materials_wgsl, sprite_atlas,
 };
 use manifold_assets::{AssetRegistry, DecalLook, builtin_decal_look};
+use manifold_core::view::{MAX_DECALS_PER_CELL, MAX_PLACED_DECALS, PlacedDecal};
 use manifold_core::gpu::GpuCell;
 use manifold_core::march::{Surf, march};
 use manifold_core::topo::find_relative_xf;
@@ -316,9 +317,10 @@ impl From<&AtlasRect> for AtlasRectGpu {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 struct DecalRecordGpu {
-    a: [f32; 4],
+    ids: [u32; 4],
     b: [f32; 4],
     c: [f32; 4],
+    d: [f32; 4],
 }
 
 /// The decal table records (UV rect, floor placement, look) of a decal atlas's entries.
@@ -327,11 +329,38 @@ fn decal_table_records(rects: &[AtlasRect], looks: &[DecalLook]) -> Vec<DecalRec
         .iter()
         .zip(looks)
         .map(|(r, l)| DecalRecordGpu {
-            a: r.uv,
-            b: r.placement,
-            c: [l.emissive, if l.wet { 1.0 } else { 0.0 }, l.wet_tint, 0.0],
+            ids: [l.wet as u32, 0, 0, 0],
+            b: r.uv,
+            c: r.placement,
+            d: [l.emissive, l.wet_tint, 0.0, 0.0],
         })
         .collect()
+}
+
+/// Records of the placed decals to draw: those with a decal id in the table (`1..kinds`),
+/// sorted by cell (stable), at most [`MAX_DECALS_PER_CELL`] per cell (the first in list order)
+/// and [`MAX_PLACED_DECALS`] in all. Returns the records and how many decals were left out.
+fn placed_decal_records(decals: &[PlacedDecal], kinds: u32) -> (Vec<DecalRecordGpu>, usize) {
+    let mut sorted: Vec<&PlacedDecal> = decals.iter().filter(|d| d.decal != 0 && (d.decal as u32) < kinds).collect();
+    let mut dropped = decals.len() - sorted.len();
+    sorted.sort_by_key(|d| d.cell);
+    let mut out = Vec::with_capacity(sorted.len().min(MAX_PLACED_DECALS));
+    let mut run = (u32::MAX, 0usize);
+    for d in sorted {
+        run = if run.0 == d.cell { (d.cell, run.1 + 1) } else { (d.cell, 1) };
+        if run.1 > MAX_DECALS_PER_CELL || out.len() >= MAX_PLACED_DECALS {
+            dropped += 1;
+            continue;
+        }
+        let (s, c) = d.rotation.sin_cos();
+        out.push(DecalRecordGpu {
+            ids: [d.cell, d.surface.code() | ((d.decal as u32) << 8), 0, 0],
+            b: [d.pos[0], d.pos[1], (d.size[0] * 0.5).max(1.0e-4), (d.size[1] * 0.5).max(1.0e-4)],
+            c: [c, s, 0.0, 0.0],
+            d: d.tint.map(|v| v.clamp(0.0, 1.0)),
+        });
+    }
+    (out, dropped)
 }
 
 struct RenderTargets {
@@ -578,6 +607,10 @@ pub struct Renderer {
     decal_kind_count: u32,
     /// `AssetRegistry::vfx_revision` of the atlases last uploaded (`None` = built-in atlases).
     vfx_atlas_revision: Option<u64>,
+    dropped_placed_decals: usize,
+    warned_placed_decal_cap: bool,
+    /// Revision passed to the last [`Renderer::sync_placed_decals`] upload.
+    placed_decals_revision: Option<u64>,
     linear_sampler: wgpu::Sampler,
 
     gbuf_bgl: wgpu::BindGroupLayout,
@@ -987,6 +1020,9 @@ impl Renderer {
             decal_kind_count: decal_gpu.len() as u32,
             decal_records: decal_gpu,
             vfx_atlas_revision: None,
+            dropped_placed_decals: 0,
+            warned_placed_decal_cap: false,
+            placed_decals_revision: None,
             linear_sampler,
             gbuf_bgl,
             gbuf_pipe,
@@ -1178,6 +1214,56 @@ impl Renderer {
             &self.decal_records,
         );
         self.vfx_atlas_revision = Some(assets.vfx_revision());
+    }
+
+    /// Replace the placed decals (several per cell, on floors, ceilings and walls; see
+    /// [`PlacedDecal`]). Call it when the list changes (`GameSession::decals_revision`), not every
+    /// frame. They are kept in the decal buffer after the decal table, sorted by cell; at most
+    /// [`MAX_DECALS_PER_CELL`] per cell and [`MAX_PLACED_DECALS`] in all are drawn, and decals
+    /// with an id outside the table are skipped. Returns how many were left out (also
+    /// [`Renderer::dropped_placed_decals`]).
+    pub fn upload_placed_decals(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, decals: &[PlacedDecal]) -> usize {
+        let (records, dropped) = placed_decal_records(decals, self.decal_kind_count);
+        if dropped > 0 && !self.warned_placed_decal_cap {
+            self.warned_placed_decal_cap = true;
+            eprintln!(
+                "manifold-render: warning: {dropped} placed decal(s) not drawn: more than {MAX_DECALS_PER_CELL} in a cell, \
+                 more than {MAX_PLACED_DECALS} in all, or an unknown decal id (warned once)"
+            );
+        }
+        self.dropped_placed_decals = dropped;
+        self.placed_decals_revision = None;
+        self.decal_records.truncate(self.decal_kind_count as usize);
+        self.decal_records.extend(records);
+        upload_dynamic_storage(
+            device,
+            queue,
+            "manifold-decal-rects",
+            &mut self.decal_rects_buf,
+            &mut self.decal_rects_cap,
+            &self.decal_records,
+        );
+        dropped
+    }
+
+    /// Placed decals left out by the last [`Renderer::upload_placed_decals`].
+    pub fn dropped_placed_decals(&self) -> usize {
+        self.dropped_placed_decals
+    }
+
+    /// [`Renderer::upload_placed_decals`] unless `revision` (`GameSession::decals_revision`) is
+    /// the one this method uploaded last (cheap to call every frame).
+    pub fn sync_placed_decals(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        revision: u64,
+        decals: &[PlacedDecal],
+    ) {
+        if self.placed_decals_revision != Some(revision) {
+            self.upload_placed_decals(device, queue, decals);
+            self.placed_decals_revision = Some(revision);
+        }
     }
 
     /// [`Renderer::upload_vfx_atlases`] if `assets.vfx_revision()` differs from the revision last

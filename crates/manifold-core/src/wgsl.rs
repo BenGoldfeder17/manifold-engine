@@ -208,6 +208,10 @@ pub fn prelude() -> String {
     ] {
         s.push_str(&format!("const SPRITE_{name}: u32 = {v}u;\n"));
     }
+    s.push_str(&format!(
+        "const MAX_DECALS_PER_CELL: u32 = {}u;\n",
+        crate::view::MAX_DECALS_PER_CELL
+    ));
     // Sprite atlas frame size; the number of kinds per atlas column comes from the atlas height.
     s.push_str(&format!(
         "const SPRITE_TILE_W: i32 = {};\nconst SPRITE_TILE_H: i32 = {};\n",

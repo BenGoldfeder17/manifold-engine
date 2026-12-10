@@ -28,15 +28,34 @@ struct AtlasRectGpu {
   placement: vec4<f32>,
 }
 
-// One 48-byte record of the decal buffer (`decal_rects`, binding 11): first the decal table,
-// `u.vfx_counts.x` kinds: a = atlas UV rect, b = floor placement (u0, u1, v0, v1), c = look
-// (emissive strength, wet 0/1, wet tint, 0). Then `u.vfx_counts.y` placed decals sorted by cell:
-// a = (cell bits, surface | decal id << 8 bits, centre u, centre v), b = (half width, half
-// height, cos rotation, sin rotation), c = tint rgb + opacity (see `Renderer::upload_placed_decals`).
+// One 64-byte record of the decal buffer (`decal_rects`, binding 11). First the decal table,
+// `u.vfx_counts.x` entries (one per decal id): ids.x = wet (0/1), b = atlas UV rect, c = floor
+// placement (u0, u1, v0, v1), d = (emissive strength, wet tint, 0, 0). Then `u.vfx_counts.y`
+// placed decals sorted by cell: ids = (cell, surface code | decal id << 8, 0, 0), b = (centre u,
+// centre v, half width, half height), c = (cos rotation, sin rotation, 0, 0), d = tint rgb +
+// opacity (`Renderer::upload_placed_decals`).
 struct DecalRecord {
-  a: vec4<f32>,
+  ids: vec4<u32>,
   b: vec4<f32>,
   c: vec4<f32>,
+  d: vec4<f32>,
+}
+
+// First index in the placed-decal range `[first, first + count)` of `decal_rects` whose cell is
+// >= `cell` (the range is sorted by cell).
+fn placed_decal_lower_bound(cell: u32, first: u32, count: u32) -> u32 {
+  var lo = first;
+  var hi = first + count;
+  for (var it: u32 = 0u; it < 32u; it = it + 1u) {
+    if (lo >= hi) { break; }
+    let mid = lo + (hi - lo) / 2u;
+    if (decal_rects[mid].ids.x < cell) {
+      lo = mid + 1u;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
 }
 
 struct GpuDynamicLight {
@@ -437,15 +456,15 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
       let dcl = cell_decal(c);
       if (dcl > 0u && dcl < u.vfx_counts.x) {
         let dr = decal_rects[dcl];
-        let pl = dr.b;
+        let pl = dr.c;
         if (uvm.x >= pl.x && uvm.x <= pl.y && uvm.y >= pl.z && uvm.y <= pl.w) {
           let lu = (uvm.x - pl.x) / max(pl.y - pl.x, 1.0e-4);
           let lv = (uvm.y - pl.z) / max(pl.w - pl.z, 1.0e-4);
-          let auv = vec2<f32>(mix(dr.a.x, dr.a.z, lu), mix(dr.a.y, dr.a.w, lv));
+          let auv = vec2<f32>(mix(dr.b.x, dr.b.z, lu), mix(dr.b.y, dr.b.w, lv));
           let ddim = vec2<i32>(textureDimensions(t_decal_atlas));
           let dp = clamp(vec2<i32>(auv * vec2<f32>(ddim)), vec2<i32>(0), ddim - vec2<i32>(1));
           let dtex = textureLoad(t_decal_atlas, dp, 0);
-          let look = dr.c;
+          let look = vec3<f32>(dr.d.x, f32(dr.ids.x), dr.d.y);
           if (look.y > 0.5 && dtex.a > 0.1) {
             let wet = dtex.a;
             albedo = mix(albedo * 0.72, dtex.rgb * 0.65, look.z * wet);
@@ -457,6 +476,54 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
             if (look.x > 0.0) {
               emissive = emissive + srgb_to_lin(dtex.rgb) * dtex.a * look.x;
             }
+          }
+        }
+      }
+    }
+
+    // Placed decals (bullet holes, blood, scorch marks) on this cell's floor, ceiling or walls:
+    // binary-search the cell's run of the sorted list and blend every decal covering the hit.
+    let placed_count = u.vfx_counts.y;
+    let on_wall = hit_surf == SURF_WALL && hit_index < 4u;
+    if (placed_count > 0u && (hit_surf == SURF_FLOOR || hit_surf == SURF_CEIL || on_wall)) {
+      var code = 0u;
+      if (hit_surf == SURF_CEIL) { code = 1u; } else if (on_wall) { code = 2u + hit_index; }
+      let kinds = u.vfx_counts.x;
+      let end = kinds + placed_count;
+      let first = placed_decal_lower_bound(hit_cell, kinds, placed_count);
+      let ddim = vec2<i32>(textureDimensions(t_decal_atlas));
+      for (var k: u32 = 0u; k < MAX_DECALS_PER_CELL; k = k + 1u) {
+        let idx = first + k;
+        if (idx >= end) { break; }
+        let pd = decal_rects[idx];
+        if (pd.ids.x != hit_cell) { break; }
+        let did = pd.ids.y >> 8u;
+        if ((pd.ids.y & 0xFFu) != code || did == 0u || did >= kinds) { continue; }
+        // Offset from the centre as seen from inside the cell (walls and ceilings are seen from
+        // the side that runs their first coordinate the other way), turned by -rotation.
+        var dlt = uvm.xy - pd.b.xy;
+        if (code != 0u) { dlt.x = -dlt.x; }
+        let lx = (pd.c.x * dlt.x + pd.c.y * dlt.y) / pd.b.z;
+        let ly = (pd.c.x * dlt.y - pd.c.y * dlt.x) / pd.b.w;
+        if (abs(lx) > 1.0 || abs(ly) > 1.0) { continue; }
+        let kd = decal_rects[did];
+        let auv = vec2<f32>(mix(kd.b.x, kd.b.z, 0.5 + 0.5 * lx), mix(kd.b.y, kd.b.w, 0.5 - 0.5 * ly));
+        let dp = clamp(vec2<i32>(auv * vec2<f32>(ddim)), vec2<i32>(0), ddim - vec2<i32>(1));
+        let dtex = textureLoad(t_decal_atlas, dp, 0);
+        let col = dtex.rgb * pd.d.rgb;
+        let a = dtex.a * pd.d.w;
+        if (kd.ids.x != 0u) {
+          // Wet decal: smooth and glossy where it covers, keeping a share of its colour.
+          if (a > 0.1) {
+            albedo = mix(albedo * 0.72, col * 0.65, kd.d.y * a);
+            rough = mix(rough, 0.03, a);
+            gloss = mix(gloss, 0.85, a);
+            shade_n = normalize(mix(shade_n, geom_n, a * 0.92));
+          }
+        } else {
+          albedo = mix(albedo, col, a);
+          if (kd.d.x > 0.0) {
+            emissive = emissive + srgb_to_lin(col) * a * kd.d.x;
           }
         }
       }

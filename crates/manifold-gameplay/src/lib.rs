@@ -38,6 +38,8 @@ use manifold_core::view::{
     Camera, GameStatus, HudState, NO_OWNER, PostEffectsState, PostProfile, SoundAt, SoundCue,
     SoundKind, SpriteInst, hear, sprite_kind,
 };
+use manifold_core::view::{MAX_DECALS_PER_CELL, MAX_PLACED_DECALS, PlacedDecal, decal_surface_at};
+use manifold_physics::PhysicsRayHit;
 use manifold_core::world::{
     ActorSpawnDef, CellId, DoorSpawnDef, DynamicLightDef, EdgeKind, EventRuleDef, Light,
     NpcDisposition, NpcRole, NpcSpawnDef, Pose, RuleAction, RuleCondition, World,
@@ -437,6 +439,9 @@ pub struct SessionState {
     elapsed_secs: f32,
     director_timer: f32,
     hud_objective: String,
+    placed_decals: Vec<PlacedDecal>,
+    placed_decal_meta: Vec<PlacedDecalMeta>,
+    next_decal_id: u64,
 }
 
 impl SessionState {
@@ -470,6 +475,165 @@ pub struct Particle {
     /// Colour multiplied into the particle's sprite (albedo and glow); white = as drawn.
     /// See [`GameSession::spawn_particle_burst_tinted`].
     pub tint: [f32; 3],
+}
+
+/// Identifies a decal placed with [`GameSession::place_decal`] or [`GameSession::stamp_decal`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct DecalHandle(pub u64);
+
+/// What [`GameSession::stamp_decal`] puts where something hit: the decal id (built-in
+/// `consts::decal::*` or `AssetRegistry::add_decal`), its size in cells (square), rotation
+/// (radians, counter-clockwise as seen), tint (`rgb` x image, `w` = opacity) and optional
+/// lifetime in seconds (it fades out over the last [`DECAL_FADE_SECS`], or the last half of a
+/// shorter lifetime).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DecalStamp {
+    pub decal: u8,
+    pub size: f32,
+    pub rotation: f32,
+    pub tint: [f32; 4],
+    pub lifetime: Option<f32>,
+}
+
+impl Default for DecalStamp {
+    fn default() -> Self {
+        Self { decal: decal::SCORCH_MARK, size: 0.12, rotation: 0.0, tint: [1.0; 4], lifetime: None }
+    }
+}
+
+/// Seconds over which a placed decal with a lifetime fades out before it is removed.
+pub const DECAL_FADE_SECS: f32 = 1.0;
+
+/// Bookkeeping of one placed decal (same index as `GameSession::placed_decals`).
+#[derive(Clone, Debug)]
+struct PlacedDecalMeta {
+    id: u64,
+    opacity: f32,
+    lifetime: Option<f32>,
+    age: f32,
+}
+
+/// Placed decals: several per cell on floors, ceilings and walls (issue #31).
+impl GameSession {
+    /// Place a decal (see [`PlacedDecal`] for its coordinates) and return its handle. With a
+    /// `lifetime` (seconds) it fades out over the last [`DECAL_FADE_SECS`] (or the last half of a
+    /// shorter lifetime) and is then removed. A cell holds at most [`MAX_DECALS_PER_CELL`] and the
+    /// session [`MAX_PLACED_DECALS`]: beyond that the oldest decal (of the cell, then overall) goes.
+    /// Placed decals are saved and restored with [`GameSession::capture_state`] /
+    /// [`GameSession::restore_state`]; the app uploads them when [`GameSession::decals_revision`]
+    /// changes.
+    pub fn place_decal(&mut self, decal: PlacedDecal, lifetime: Option<f32>) -> DecalHandle {
+        let id = self.next_decal_id;
+        self.next_decal_id += 1;
+        while self.placed_decals.iter().filter(|d| d.cell == decal.cell).count() >= MAX_DECALS_PER_CELL {
+            let oldest = self.placed_decals.iter().position(|d| d.cell == decal.cell).expect("counted");
+            self.placed_decals.remove(oldest);
+            self.placed_decal_meta.remove(oldest);
+        }
+        if self.placed_decals.len() >= MAX_PLACED_DECALS {
+            self.placed_decals.remove(0);
+            self.placed_decal_meta.remove(0);
+        }
+        self.placed_decals.push(decal);
+        self.placed_decal_meta.push(PlacedDecalMeta {
+            id,
+            opacity: decal.tint[3],
+            lifetime: lifetime.map(|l| l.max(0.0)),
+            age: 0.0,
+        });
+        self.decals_revision += 1;
+        DecalHandle(id)
+    }
+
+    /// Remove a placed decal; `false` when it is already gone.
+    pub fn remove_decal(&mut self, handle: DecalHandle) -> bool {
+        let Some(i) = self.placed_decal_meta.iter().position(|m| m.id == handle.0) else {
+            return false;
+        };
+        self.placed_decals.remove(i);
+        self.placed_decal_meta.remove(i);
+        self.decals_revision += 1;
+        true
+    }
+
+    /// Remove every placed decal.
+    pub fn clear_decals(&mut self) {
+        if !self.placed_decals.is_empty() {
+            self.placed_decals.clear();
+            self.placed_decal_meta.clear();
+            self.decals_revision += 1;
+        }
+    }
+
+    /// The placed decals as the renderer draws them (fading ones with their current opacity),
+    /// oldest first; pass them to `Renderer::upload_placed_decals` / `sync_placed_decals`.
+    pub fn placed_decals(&self) -> &[PlacedDecal] {
+        &self.placed_decals
+    }
+
+    /// Counter bumped whenever [`GameSession::placed_decals`] changes (placed, removed, faded,
+    /// expired, restored), so the renderer uploads them only then.
+    pub fn decals_revision(&self) -> u64 {
+        self.decals_revision
+    }
+
+    /// Stamp `stamp` where something hit `cell` at `pos` with surface normal `normal` (both in
+    /// `cell`'s chart, as in `PhysicsEvent::ProjectileHitWorld`): on the floor, the ceiling or
+    /// the wall facing the normal, centred on the hit. `None` when the point is not on a floor,
+    /// ceiling or wall of the cell (a prop, a pillar, a mesh, a body).
+    pub fn stamp_decal(&mut self, cell: CellId, pos: [f32; 3], normal: [f32; 3], stamp: &DecalStamp) -> Option<DecalHandle> {
+        let (surface, at) = decal_surface_at(&self.world, cell, pos, normal)?;
+        let decal = PlacedDecal {
+            cell,
+            surface,
+            pos: at,
+            size: [stamp.size, stamp.size],
+            rotation: stamp.rotation,
+            decal: stamp.decal,
+            tint: stamp.tint,
+        };
+        Some(self.place_decal(decal, stamp.lifetime))
+    }
+
+    /// [`GameSession::stamp_decal`] at a ray hit (`PhysicsWorld::cast_ray`); a hit on a body
+    /// gives `None`.
+    pub fn stamp_decal_at_hit(&mut self, hit: &PhysicsRayHit, stamp: &DecalStamp) -> Option<DecalHandle> {
+        if hit.body_id.is_some() {
+            return None;
+        }
+        self.stamp_decal(hit.cell, hit.pos, hit.normal, stamp)
+    }
+
+    /// Age decals that have a lifetime: fade them, remove the expired ones.
+    fn step_placed_decals(&mut self, dt: f32) {
+        let mut changed = false;
+        let mut i = 0;
+        while i < self.placed_decals.len() {
+            let m = &mut self.placed_decal_meta[i];
+            let Some(life) = m.lifetime else {
+                i += 1;
+                continue;
+            };
+            m.age += dt;
+            if m.age >= life {
+                self.placed_decals.remove(i);
+                self.placed_decal_meta.remove(i);
+                changed = true;
+                continue;
+            }
+            let fade = DECAL_FADE_SECS.min(life * 0.5).max(1.0e-3);
+            let k = ((life - m.age) / fade).min(1.0);
+            let alpha = m.opacity * k;
+            if alpha != self.placed_decals[i].tint[3] {
+                self.placed_decals[i].tint[3] = alpha;
+                changed = true;
+            }
+            i += 1;
+        }
+        if changed {
+            self.decals_revision += 1;
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -555,6 +719,11 @@ pub struct GameSession {
     pub setup_warnings: Vec<String>,
     /// `(mesh, clip)` names already reported as unknown.
     warned_anim_clips: BTreeSet<(String, String)>,
+    /// Placed decals (what the renderer draws, fades applied) and their bookkeeping, same order.
+    placed_decals: Vec<PlacedDecal>,
+    placed_decal_meta: Vec<PlacedDecalMeta>,
+    next_decal_id: u64,
+    decals_revision: u64,
 }
 
 impl GameSession {
@@ -672,6 +841,10 @@ impl GameSession {
             queued_positional_sfx: Vec::new(),
             setup_warnings: Vec::new(),
             warned_anim_clips: BTreeSet::new(),
+            placed_decals: Vec::new(),
+            placed_decal_meta: Vec::new(),
+            next_decal_id: 1,
+            decals_revision: 0,
         };
 
         // Actors referenced by a constraint must be able to move, so they get a dynamic body
@@ -1751,6 +1924,9 @@ impl GameSession {
             elapsed_secs: self.elapsed_secs,
             director_timer: self.director_timer,
             hud_objective: self.hud.objective_text.clone(),
+            placed_decals: self.placed_decals.clone(),
+            placed_decal_meta: self.placed_decal_meta.clone(),
+            next_decal_id: self.next_decal_id,
         }
     }
 
@@ -1776,6 +1952,10 @@ impl GameSession {
         self.elapsed_secs = s.elapsed_secs;
         self.director_timer = s.director_timer;
         self.hud.objective_text = s.hud_objective;
+        self.placed_decals = s.placed_decals;
+        self.placed_decal_meta = s.placed_decal_meta;
+        self.next_decal_id = s.next_decal_id;
+        self.decals_revision += 1;
         self.particles.clear();
         self.transient_lights.clear();
         self.active_dialogue = None;
@@ -2973,6 +3153,7 @@ impl GameSession {
             tl.age += dt;
         }
         self.transient_lights.retain(|tl| tl.age < tl.lifetime);
+        self.step_placed_decals(dt);
 
         // 9. Evaluate Declarative Blueprint Event Rules (Unlock Doors, Triggers, Dialogues, Items!)
         let event_snapshot = events.clone();
