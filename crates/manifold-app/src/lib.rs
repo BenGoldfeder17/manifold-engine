@@ -938,6 +938,21 @@ pub fn gamepad_route(menu_open: bool, dialogue_open: bool) -> GamepadRoute {
     }
 }
 
+/// Split-screen: whether pad `i`'s presses reach player `i`'s gameplay this frame, decided once
+/// from the UI state at the moment the pads were read (a menu open, the owner of an open
+/// conversation, pause pressed on any pad), before this frame's navigation runs. A press that
+/// closes a menu or ends its player's conversation must not also act in the game.
+fn split_pad_gameplay_edges(
+    players: usize,
+    menu_open: bool,
+    dialogue_owner: Option<usize>,
+    pause: bool,
+) -> Vec<bool> {
+    (0..players)
+        .map(|i| !pause && gamepad_route(menu_open, dialogue_owner == Some(i)) == GamepadRoute::Gameplay)
+        .collect()
+}
+
 /// One player's [`PlayerInput`] from its binding state `st` (keys, mouse buttons and pad
 /// buttons), its pad's sticks `gp`, the mouse movement `mouse` (already zero when the cursor is
 /// not captured) and the wheel `scroll`.
@@ -1423,12 +1438,14 @@ impl<G: ManifoldGame> WindowRunner<G> {
         let frames: Vec<GamepadFrame> = (0..n).map(|i| pads.pad(i).copied().unwrap_or_default()).collect();
         let menu_open = self.ui.is_menu_open();
         let pause = self.input_map.matches(InputAction::Pause, |b| pads.merged.pressed(b));
+        let sess = self.game.session();
+        let dialogue_owner = sess.has_open_dialogue().then_some(sess.dialogue_player);
+        // Decided once, before any navigation below can close a menu or a conversation.
+        let edges = split_pad_gameplay_edges(n, menu_open, dialogue_owner, pause);
         for (i, frame) in frames.iter().enumerate() {
-            let route = gamepad_route(menu_open, self.player_in_dialogue(i));
-            let edges = route == GamepadRoute::Gameplay && !pause;
             match i {
-                0 => self.input.set_gamepad(frame, edges),
-                _ => self.guest_inputs[i - 1].set_gamepad(frame, edges),
+                0 => self.input.set_gamepad(frame, edges[0]),
+                _ => self.guest_inputs[i - 1].set_gamepad(frame, edges[i]),
             }
         }
         if pause {
@@ -1444,9 +1461,9 @@ impl<G: ManifoldGame> WindowRunner<G> {
         } else {
             self.handle_gamepad(&frames[0], event_loop);
         }
-        // `handle_gamepad` also fed player 0's state with the frame it routed; put pad 0 back.
-        let route0 = gamepad_route(self.ui.is_menu_open(), self.player_in_dialogue(0));
-        self.input.set_gamepad(&frames[0], route0 == GamepadRoute::Gameplay && !pause);
+        // `handle_gamepad` also fed player 0's state with the frame it routed; put pad 0 back,
+        // with the decision made before the navigation (not the menu state it left behind).
+        self.input.set_gamepad(&frames[0], edges[0]);
 
         let mut inputs = vec![self.build_input(frames[0], dt)];
         for (i, frame) in frames.iter().enumerate().skip(1) {
@@ -2057,6 +2074,20 @@ mod tests {
         assert_eq!(gamepad_route(true, true), GamepadRoute::Menu);
         assert_eq!(gamepad_route(false, true), GamepadRoute::Dialogue);
         assert_eq!(gamepad_route(false, false), GamepadRoute::Gameplay);
+    }
+
+    #[test]
+    fn split_screen_pad_presses_follow_the_ui_state_from_before_the_frames_navigation() {
+        // A menu was open when the pads were read: no pad's press reaches gameplay, also not
+        // pad 0's after its "A on Resume" closed the menu.
+        assert_eq!(split_pad_gameplay_edges(2, true, None, false), vec![false, false]);
+        // Player 0 was in a conversation: its pad drives the dialogue only, even when the
+        // press ended the conversation; the guest's pad plays.
+        assert_eq!(split_pad_gameplay_edges(2, false, Some(0), false), vec![false, true]);
+        assert_eq!(split_pad_gameplay_edges(3, false, Some(2), false), vec![true, true, false]);
+        // Pause pressed on any pad: nobody's press reaches gameplay this frame.
+        assert_eq!(split_pad_gameplay_edges(2, false, None, true), vec![false, false]);
+        assert_eq!(split_pad_gameplay_edges(4, false, None, false), vec![true; 4]);
     }
 
     #[test]
