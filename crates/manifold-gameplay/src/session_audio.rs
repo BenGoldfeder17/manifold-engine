@@ -458,6 +458,7 @@ pub(crate) fn apply_audio_queue(ac: &mut AudioCenter, commands: &[AudioCommand],
 pub(crate) fn apply_audio_live(sess: &GameSession, ac: &mut AudioCenter, inputs: &AudioFrameInputs) {
     let [health, speed, in_water, combat, level_time] = sess.builtin_audio_params();
     ac.set_builtin_parameters(health, speed, in_water, combat, level_time);
+    ac.set_game_time(sess.elapsed_secs as f64);
     if !inputs.signals.is_empty() {
         ac.update_bindings(&inputs.signals);
     }

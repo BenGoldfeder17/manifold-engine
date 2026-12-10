@@ -407,3 +407,54 @@ fn re_adding_an_emitter_id_with_another_sound_replaces_the_sound() {
     let want = (-0.2 * 0.5f32.sqrt()).tanh();
     assert!((out[out.len() - 1] - want).abs() < 1e-3, "heard {} want {want}", out[out.len() - 1]);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Finding 7: palette `min_gap` is timed in game time, and random choices do not depend on how
+// much audio was rendered between triggers or on which triggers were dropped.
+
+const ZAP: &str = "seed = 11\n[sounds.zap]\nclips = [\"blip_a\", \"blip_b\", \"blip_c\"]\nchoose = \"random\"\n";
+
+/// Fire `zap` at game times `k * step` and report which clip each trigger played (`None` =
+/// dropped), rendering `render_frames` between triggers.
+fn zap_picks(min_gap: f32, step: f64, render_frames: usize) -> Vec<Option<usize>> {
+    let mut ac = center();
+    ac.load_palette_toml(&format!("{ZAP}min_gap = {min_gap}\n"), "test").unwrap();
+    (0..30)
+        .map(|k| {
+            ac.set_game_time(k as f64 * step);
+            ac.play_event("zap", 1.0);
+            let out = render(&mut ac, render_frames);
+            let level = out[20].atanh() / 0.5f32.sqrt();
+            (level > 0.05).then(|| ((level / 0.1).round() as usize).clamp(1, 3) - 1)
+        })
+        .collect()
+}
+
+#[test]
+fn min_gap_is_timed_in_game_time_and_choices_do_not_depend_on_rendering() {
+    // The callback rendered 100 or 900 frames (12.5 / 112.5 ms) between footsteps 60 ms of
+    // game time apart: the same triggers are dropped and the same clips chosen.
+    let a = zap_picks(0.1, 0.06, 100);
+    let b = zap_picks(0.1, 0.06, 900);
+    assert_eq!(a, b);
+    assert!(a.iter().any(Option::is_none) && a.iter().any(Option::is_some), "{a:?}");
+    // Dropping a trigger does not shift the later random choices.
+    let all = zap_picks(0.0, 0.06, 100);
+    for (k, p) in a.iter().enumerate() {
+        if let Some(p) = p {
+            assert_eq!(Some(*p), all[k], "trigger {k}: {a:?} vs {all:?}");
+        }
+    }
+}
+
+#[test]
+fn min_gap_retriggers_play_on_a_center_that_never_renders() {
+    // A silent engine never advances the render clock; game time still moves.
+    let mut ac = center();
+    ac.load_palette_toml(&format!("{ZAP}min_gap = 0.1\n"), "test").unwrap();
+    for (t, voices) in [(0.0, 1), (0.05, 1), (0.2, 2), (0.25, 2), (0.4, 3)] {
+        ac.set_game_time(t);
+        ac.play_event("zap", 1.0);
+        assert_eq!(ac.inspect().active_voices, voices, "at {t} s");
+    }
+}

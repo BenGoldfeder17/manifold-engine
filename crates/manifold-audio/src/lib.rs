@@ -338,6 +338,8 @@ pub struct AudioCenter {
     /// Output frames rendered so far (the clock quantized transitions are scheduled on).
     clock: u64,
     palette: Option<Palette>,
+    /// Game time reported by the game (`set_game_time`), for palette retrigger gaps.
+    game_time: Option<f64>,
     /// Looping sources placed in the world (capacity reserved for `MAX_EMITTERS`).
     emitters: Vec<emitters::Emitter>,
     /// Loop positions of emitters out of earshot that gave up their slot (game thread only).
@@ -380,6 +382,7 @@ impl AudioCenter {
             director: Director::empty(sample_rate.max(8_000) as f32),
             clock: 0,
             palette: None,
+            game_time: None,
             emitters: Vec::with_capacity(MAX_EMITTERS),
             parked_emitters: Vec::new(),
             warnings: Vec::new(),
