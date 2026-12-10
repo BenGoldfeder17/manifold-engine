@@ -2616,6 +2616,44 @@ fn draw_custom_element(c: &mut UiCanvas, el: &UiCustomElement, s: i32) {
 mod tests {
     use super::*;
 
+    /// Per-part timing probe for the HUD (run with `--ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn hud_part_timing() {
+        let n = 50;
+        let time = |name: &str, f: &mut dyn FnMut(&mut UiCanvas)| {
+            let mut c = UiCanvas::new(1280, 720);
+            let t0 = std::time::Instant::now();
+            for _ in 0..n {
+                f(&mut c);
+            }
+            println!("{name}: {:.3} ms", t0.elapsed().as_secs_f64() * 1000.0 / n as f64);
+        };
+        let mm = UiMinimapSnapshot {
+            cells: (0..25)
+                .map(|i| UiMinimapCell {
+                    dx: (i % 5) as f32 - 2.0,
+                    dy: (i / 5) as f32 - 2.0,
+                    is_exit: false,
+                    is_open_sky: false,
+                })
+                .collect(),
+            ..UiMinimapSnapshot::default()
+        };
+        time("glass panel 460x60", &mut |c| c.draw_glass_panel(20, 20, 460, 60, 12.0, [68, 198, 255], 178));
+        time("glass panel 272x88", &mut |c| c.draw_glass_panel(20, 600, 272, 88, 12.0, [68, 198, 255], 188));
+        time("compass", &mut |c| draw_compass_strip(c, 640, 20, 260, 32, 0.3, false, 2));
+        time("minimap", &mut |c| draw_minimap_radar(c, 1120, 20, 140, &mm, 1));
+        time("text 40 chars s2", &mut |c| c.draw_text_crisp(30, 30, "Aether Euclidean Research Facility HUD.", 2, [244, 250, 255, 250], true));
+        time("text 40 chars s1", &mut |c| c.draw_text_crisp(30, 30, "INTERACT [E] WITH 3D ARTIFACTS OR REACH.", 1, [244, 250, 255, 250], true));
+        time("reticle lines", &mut |c| {
+            for i in 0..4 {
+                c.draw_line_aa(630.0 + i as f32, 360.0, 640.0, 360.0, 2.4, [232, 246, 255, 210]);
+            }
+        });
+        time("full hud", &mut |c| draw_ingame_hud(c, &UiRenderContext { minimap: Some(mm.clone()), ..UiRenderContext::default() }, 2));
+    }
+
     /// Timing probe for the CPU overlay (run with `--ignored --nocapture`).
     #[test]
     #[ignore]
