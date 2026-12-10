@@ -81,18 +81,30 @@ fn read_optional(path: &Path) -> Result<Option<String>, String> {
 }
 
 /// Read `assets.toml`. `Ok(None)` when the file does not exist; `Err` when it exists but is
-/// unreadable or does not parse.
+/// unreadable or does not parse. Fields the file leaves out take defaults, and an empty header
+/// (engine version, catalog paths) is filled in, so a partial hand-written manifest stays valid
+/// when a tool writes it back.
 pub fn read_manifest(assets_dir: &Path) -> Result<Option<AssetManifest>, String> {
     let path = assets_dir.join(MANIFEST_REL);
     let Some(raw) = read_optional(&path)? else {
         return Ok(None);
     };
-    toml::from_str::<AssetManifest>(&raw).map(Some).map_err(|e| {
+    let mut m = toml::from_str::<AssetManifest>(&raw).map_err(|e| {
         format!(
             "'{}' is not a valid asset manifest ({e}); fix it or delete it so it can be regenerated",
             path.display()
         )
-    })
+    })?;
+    if m.engine_version.is_empty() {
+        m.engine_version = env!("CARGO_PKG_VERSION").into();
+    }
+    if m.audio_center_manifest.is_empty() {
+        m.audio_center_manifest = AUDIO_CENTER_REL.into();
+    }
+    if m.level_playlist_manifest.is_empty() {
+        m.level_playlist_manifest = PLAYLIST_REL.into();
+    }
+    Ok(Some(m))
 }
 
 /// Read `audio/audio_center.toml`, with the same contract as [`read_manifest`].

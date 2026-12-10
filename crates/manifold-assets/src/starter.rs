@@ -40,13 +40,19 @@ use std::f32::consts::TAU;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// One mesh in `assets/assets.toml`. A hand-written entry needs only `id` and `target_height`;
+/// an empty `category` or `description` keeps the value the mesh would have without the entry.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MeshManifestEntry {
     pub id: String,
+    #[serde(default)]
     pub category: String,
+    #[serde(default)]
     pub path: String,
     pub target_height: f32,
+    #[serde(default)]
     pub animated: bool,
+    #[serde(default)]
     pub description: String,
 }
 
@@ -99,7 +105,10 @@ pub struct LevelManifestEntry {
 }
 
 /// Top-level `assets/assets.toml` manifest indexing all Starter & Custom Content in a project.
+/// Every field is optional in the file: a game's manifest may hold only the entries it needs
+/// (for example `[[meshes]]` with `id` and `target_height`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AssetManifest {
     pub engine_version: String,
     pub total_files: usize,
@@ -255,14 +264,20 @@ impl AssetRegistry {
                 else {
                     continue;
                 };
-                let (target_h, cat, desc) = manifest_mesh_meta
-                    .get(&stem)
-                    .cloned()
-                    .or_else(|| {
-                        reg.mesh(&stem)
-                            .map(|m| (m.target_height, m.category.clone(), m.description.clone()))
-                    })
+                // Without a manifest entry: the built-in mesh this file replaces, else the
+                // custom-mesh defaults. An entry's empty category or description falls back too.
+                let fallback = reg
+                    .mesh(&stem)
+                    .map(|m| (m.target_height, m.category.clone(), m.description.clone()))
                     .unwrap_or_else(|| (0.85, "custom".into(), format!("Custom glTF mesh '{stem}'")));
+                let (target_h, cat, desc) = match manifest_mesh_meta.get(&stem) {
+                    Some((h, cat, desc)) => (
+                        *h,
+                        if cat.is_empty() { fallback.1 } else { cat.clone() },
+                        if desc.is_empty() { fallback.2 } else { desc.clone() },
+                    ),
+                    None => fallback,
+                };
                 match load_gltf_path(&stem, &path, target_h) {
                     Ok(mut loaded) => {
                         loaded.category = cat;
