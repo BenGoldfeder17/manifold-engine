@@ -123,24 +123,42 @@ fn the_multiplayer_hook_sees_one_input_per_player_and_can_rewrite_a_guests() {
     assert!(game.session.player(1).pose != start, "the hook made player 1 walk");
 }
 
-#[test]
-fn tick_game_is_tick_game_players_with_one_input() {
-    let mut a = StandardGame::new("a", session());
-    let mut b = StandardGame::new("b", session());
-    for f in 0..120 {
-        let input = PlayerInput {
-            move_forward: if f % 40 < 30 { 1.0 } else { -0.5 },
-            look_yaw_delta: 0.01,
-            jump: f % 50 == 7,
-            fire: f % 17 == 3,
-            ..PlayerInput::default()
-        };
-        let oa = tick_game(&mut a, input, DT);
-        let ob = tick_game_players(&mut b, &[input], DT);
-        assert_eq!(format!("{:?}", oa.events), format!("{:?}", ob.events), "frame {f}");
+/// A game that records every input its single-player hook is given.
+struct RecordingGame {
+    session: GameSession,
+    seen: Vec<PlayerInput>,
+}
+
+impl ManifoldGame for RecordingGame {
+    fn title(&self) -> &str {
+        "recording"
     }
-    assert_eq!(format!("{:?}", a.session.player), format!("{:?}", b.session.player));
-    assert_eq!(a.session.rng, b.session.rng);
+    fn session(&self) -> &GameSession {
+        &self.session
+    }
+    fn session_mut(&mut self) -> &mut GameSession {
+        &mut self.session
+    }
+    fn before_step(&mut self, input: &mut PlayerInput, _dt: f32) {
+        self.seen.push(*input);
+    }
+}
+
+#[test]
+fn the_default_multiplayer_hook_hands_before_step_player_0s_input_only() {
+    let mut game = RecordingGame { session: session(), seen: Vec::new() };
+    ensure_local_players(&mut game, 3);
+    let p0 = PlayerInput { move_forward: 0.25, look_yaw_delta: 0.01, ..PlayerInput::default() };
+    let p1 = PlayerInput { move_forward: -0.5, jump: true, ..PlayerInput::default() };
+    let p2 = PlayerInput { move_right: 0.75, fire: true, ..PlayerInput::default() };
+    for _ in 0..4 {
+        tick_game_players(&mut game, &[p0, p1, p2], DT);
+    }
+    assert_eq!(game.seen.len(), 4, "before_step runs once per frame, not once per player");
+    assert!(game.seen.iter().all(|i| *i == p0), "it only ever sees player 0's input: {:?}", game.seen);
+    // `tick_game` is the one-player case of the same path.
+    tick_game(&mut game, p1, DT);
+    assert_eq!(game.seen.last(), Some(&p1));
 }
 
 fn render_config(size: (u32, u32)) -> RenderConfig {
