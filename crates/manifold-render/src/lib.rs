@@ -2470,11 +2470,6 @@ fn create_storage_buf(device: &wgpu::Device, label: &str, bytes: &[u8]) -> wgpu:
     buf
 }
 
-/// Unfold `lights` into per-cell GPU entries (at most [`MAX_GPU_DYN_LIGHTS`]) written to `out`.
-/// Each light is unfolded through sight-passable portals into the cells its radius reaches and is
-/// added with all of those cell images or not at all, so a light is never cut off at a cell edge.
-/// When the table cannot hold every light, lights whose cell is fewer portal hops from `view_cell`
-/// go first (ties keep the caller's order). Returns the number of lights dropped.
 /// Pack the first [`MAX_SPRITES`] of `sprites` into `out` in ascending cell order (stable, so
 /// same-cell order is kept; the shaders binary-search a cell's run). Returns how many sprites
 /// past the cap were left out.
@@ -2492,6 +2487,11 @@ fn sprite_lower_bound(sprites: &[GpuSprite], cell: u32) -> usize {
     sprites.partition_point(|s| s.ids[0] < cell)
 }
 
+/// Unfold `lights` into per-cell GPU entries (at most [`MAX_GPU_DYN_LIGHTS`]) written to `out`.
+/// Each light is unfolded through sight-passable portals into the cells its radius reaches and is
+/// added with all of those cell images or not at all, so a light is never cut off at a cell edge.
+/// When the table cannot hold every light, lights whose cell is fewer portal hops from `view_cell`
+/// go first (ties keep the caller's order). Returns the number of lights dropped.
 fn pack_dynamic_lights(
     world: Option<&World>,
     view_cell: Option<u32>,
