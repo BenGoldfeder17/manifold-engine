@@ -587,8 +587,13 @@ pub fn step_character_physics_ex(
     {
         if !in_water {
             phys.vel[2] -= phys.gravity * env.gravity_scale * dt;
-            // Gentle wall-slide friction when descending along a wall
-            if phys.wall_contact_timer > 0.0 && phys.vel[2] < -1.2 {
+            // Gentle wall-slide friction when descending along a wall, except over a void cell or
+            // below the kill plane, where it would let a player slide down a cliff unhurt.
+            if phys.wall_contact_timer > 0.0
+                && phys.vel[2] < -1.2
+                && !world.is_void_cell(pose.cell)
+                && !world.below_kill_plane(phys.z)
+            {
                 phys.vel[2] = -1.2;
             }
         }

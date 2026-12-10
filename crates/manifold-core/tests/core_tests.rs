@@ -199,6 +199,7 @@ fn mobius_mirror_blueprint_compiles_and_flips_handedness() {
         doors: vec![],
         force_fields: vec![],
         constraints: vec![],
+        void: Default::default(),
         rules: vec![],
     };
 

@@ -3406,6 +3406,7 @@ pub fn create_level_asset(
             vec![]
         },
         constraints: Vec::<BlueprintConstraintDef>::new(),
+        void: Default::default(),
         rules: vec![EventRuleDef {
             id: "welcome_rule".into(),
             once: true,
@@ -3663,6 +3664,7 @@ pub fn studio_preview_blueprint(mesh_id: Option<&str>, material_slug: Option<&st
         doors: vec![],
         force_fields: vec![],
         constraints: vec![],
+        void: Default::default(),
         rules: vec![],
     }
 }

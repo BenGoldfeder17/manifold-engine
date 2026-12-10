@@ -812,6 +812,10 @@ pub struct LevelMeta {
     pub constraints: Vec<ConstraintDef>,
     #[serde(default)]
     pub rules: Vec<EventRuleDef>,
+    /// Kill plane: the player dies, and NPCs, actors and loose bodies are removed, when their feet
+    /// go below this height (cells, in the chart height of the cell they are in). `None` = no plane.
+    #[serde(default)]
+    pub kill_z: Option<f32>,
 }
 
 impl Default for LevelMeta {
@@ -837,6 +841,7 @@ impl Default for LevelMeta {
             force_fields: Vec::new(),
             constraints: Vec::new(),
             rules: Vec::new(),
+            kill_z: None,
         }
     }
 }
@@ -866,6 +871,27 @@ impl World {
 
     pub fn cell_mut(&mut self, id: CellId) -> &mut Cell {
         &mut self.cells[id as usize]
+    }
+
+    /// True if `cell` is a void cell ([`crate::consts::flag::VOID`]).
+    pub fn is_void_cell(&self, cell: CellId) -> bool {
+        (cell as usize) < self.len() && self.cell(cell).flags & crate::consts::flag::VOID != 0
+    }
+
+    /// True if feet at height `feet_z` are below the level's kill plane
+    /// ([`LevelMeta::kill_z`]).
+    pub fn below_kill_plane(&self, feet_z: f32) -> bool {
+        self.meta.kill_z.is_some_and(|k| feet_z < k)
+    }
+
+    /// True if something with its feet at `feet_z` in `cell` is lost to the void: below the kill
+    /// plane, or in a void cell and `landed` (standing on its floor) or at its floor height.
+    pub fn lost_to_void(&self, cell: CellId, p: [f32; 2], feet_z: f32, landed: bool) -> bool {
+        if self.below_kill_plane(feet_z) {
+            return true;
+        }
+        self.is_void_cell(cell)
+            && (landed || feet_z <= self.cell(cell).floor.at(p[0], p[1]) + 0.05)
     }
 
     /// Checked [`crate::topo::wall_mount_pose`]: errors for an unknown cell, an edge above 3, an

@@ -642,4 +642,8 @@ pub mod flag {
     pub const SHOWCASE: u16 = 1 << 2;
     pub const MAIN_PATH: u16 = 1 << 3;
     pub const TRIGGER_ZONE: u16 = 1 << 4;
+    /// Void cell: falling to its floor is fatal (player dies, NPCs, actors and loose bodies are
+    /// removed) and it counts as unreachable ground. Set from the blueprint `[void] rooms`.
+    /// CPU-only meaning: the bit reaches the GPU cell record but no shader reads it.
+    pub const VOID: u16 = 1 << 5;
 }
