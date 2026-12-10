@@ -74,7 +74,7 @@ impl EdgeVisuals {
         Ok(())
     }
 
-    /// The value as the GPU sees it after quantisation (what [`unpack`] returns).
+    /// The value as the GPU sees it after quantisation (what [`decode`] returns).
     pub fn quantized(&self) -> EdgeVisuals {
         let (has_mat, mat_id, level, code) = encode(self);
         decode(has_mat, mat_id, level, code)

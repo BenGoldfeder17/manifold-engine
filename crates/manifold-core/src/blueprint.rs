@@ -42,8 +42,11 @@ pub struct RoomBlueprint {
     pub id: String,
     pub width: u32,
     pub depth: u32,
+    /// Floor height in cells (one cell is [`CELL_METERS`] = 2 m), absolute.
     #[serde(default)]
     pub floor_z: f32,
+    /// Ceiling height in cells, absolute (not measured from the floor). The default 1.4 is a
+    /// 2.8 m ceiling; 2.8 is a 5.6 m hall.
     #[serde(default = "default_ceil")]
     pub ceil_z: f32,
     #[serde(default = "default_floor_mat")]
@@ -110,15 +113,24 @@ pub struct RoomDecalDef {
 }
 
 /// Portal or Euclidean doorway joining a wall segment of `from_room` to `to_room`.
+///
+/// Offsets count the cells along a wall counter-clockwise seen from above (x east, y north),
+/// from 0: `east` runs south to north, `north` east to west, `west` north to south, `south`
+/// west to east. The two walls are paired in opposite order, as walls facing each other need:
+/// cell `from_offset + i` meets cell `to_offset + length - 1 - i`. For the same rows of two rooms
+/// side by side (`east` to `west`, from row `y`): `to_offset = to_room.depth - length - y`.
+/// With `flip` the pairs run in the same order (`to_offset + i`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectionBlueprint {
     pub from_room: String,
     pub from_side: CardinalSide,
+    /// First cell of the segment on `from_side` (see the type docs for the direction).
     #[serde(default)]
     pub from_offset: u32,
     pub to_room: String,
     pub to_side: CardinalSide,
+    /// First cell of the segment on `to_side`; the segment is walked in reverse unless `flip`.
     #[serde(default)]
     pub to_offset: u32,
     #[serde(default = "default_len_one")]

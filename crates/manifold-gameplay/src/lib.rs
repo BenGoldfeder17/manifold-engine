@@ -3449,6 +3449,13 @@ impl GameSession {
 }
 
 /// Top-level trait implemented by games built on Manifold Engine.
+///
+/// Each frame `manifold_app::tick_game` calls [`ManifoldGame::before_step`], then
+/// [`GameSession::step`], then [`ManifoldGame::on_tick`], then
+/// [`ManifoldGame::on_level_loaded`] if [`ManifoldGame::world_generation`] changed; the app
+/// then uploads the changed cells and draws. `step` simulates nothing unless the status is
+/// [`GameStatus::Playing`], but `before_step` and `on_tick` run on every frame (paused, in a
+/// menu, Game Over, Victory), so a game guards its own logic with the session status.
 pub trait ManifoldGame {
     fn title(&self) -> &str;
     fn session(&self) -> &GameSession;
@@ -3458,6 +3465,8 @@ pub trait ManifoldGame {
     /// [`PlayerInput::fire_held`]), change or cancel what the session will see, and edit the
     /// session (spawn NPCs, change cells) before it is simulated.
     fn before_step(&mut self, _input: &mut PlayerInput, _dt: f32) {}
+    /// Called once per frame after [`GameSession::step`] with the events it produced (none
+    /// while the game is not `Playing`, but the call still happens).
     fn on_tick(&mut self, _events: &[GameEvent], _dt: f32) {}
     /// Called after [`ManifoldGame::world_generation`] changes: a level was loaded, restored
     /// from a checkpoint or hot-reloaded, and [`ManifoldGame::session`] is now a new session.

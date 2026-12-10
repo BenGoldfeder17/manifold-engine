@@ -534,7 +534,7 @@ impl UiCanvas {
         }
     }
 
-    /// Measure pixel width of a string rendered with [`draw_text_crisp`] at integer `scale`.
+    /// Measure pixel width of a string rendered with [`Self::draw_text_crisp`] at integer `scale`.
     pub fn measure_text(text: &str, scale: i32) -> i32 {
         let s = scale.max(1);
         let chars = text.chars().count() as i32;
@@ -545,7 +545,7 @@ impl UiCanvas {
         }
     }
 
-    /// Line height in pixels for [`draw_text_crisp`] at integer `scale`.
+    /// Line height in pixels for [`Self::draw_text_crisp`] at integer `scale`.
     pub fn line_height(scale: i32) -> i32 {
         8 * scale.max(1)
     }
