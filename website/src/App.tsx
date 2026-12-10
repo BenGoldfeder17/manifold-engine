@@ -13,6 +13,7 @@ import { MinimalPortalLab } from './components/MinimalPortalLab';
 import { MinimalAudioStage } from './components/MinimalAudioStage';
 import { PbrMarqueeExplorer } from './components/PbrMarqueeExplorer';
 import { AssetForge } from './components/AssetForge';
+import { LegalLinks } from './legal/LegalPage';
 
 const GITHUB_URL = 'https://github.com/BenGoldfeder17/manifold-engine';
 const CLONE_CMD = 'git clone https://github.com/BenGoldfeder17/manifold-engine.git && cd manifold-engine && cargo run -p euclidean-starter';
@@ -482,6 +483,7 @@ export function App() {
             <img src="/favicon.svg" alt="" className="w-5 h-5 opacity-80" />
             <span>manifoldengine.dev · MIT / Apache-2.0</span>
           </div>
+          <LegalLinks />
           <a
             href={GITHUB_URL}
             target="_blank"
