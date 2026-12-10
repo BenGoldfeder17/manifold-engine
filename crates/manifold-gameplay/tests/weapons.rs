@@ -685,10 +685,14 @@ fn a_checkpoint_carries_the_loadout() {
     s.equip_weapon(0);
     s.give_weapon(WeaponDef::shotgun());
     run_frames(&mut s, &press(), 1);
+    s.equip_weapon_by_id("shotgun");
     s.restore_state(&saved);
     assert_eq!(s.player.weapons, before.weapons);
     assert_eq!(s.player.equipped, 1);
     assert_eq!(s.player.ammo, 29);
+    // What happened after the checkpoint is not reported after restoring it.
+    let ev = run_frames(&mut s, &PlayerInput::default(), 1);
+    assert!(!has(&ev, |e| matches!(e, GameEvent::WeaponEquipped { .. })), "{ev:?}");
 }
 
 #[test]
