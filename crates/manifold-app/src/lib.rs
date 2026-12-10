@@ -52,6 +52,10 @@ pub struct AppOptions {
     /// Folder holding the game's assets (`config/controls.toml`, `audio/`, `music/`, ...).
     /// `None` means search for it; see [`find_assets_dir`].
     pub assets_dir: Option<PathBuf>,
+    /// Open the window borderless fullscreen on the current monitor (`--fullscreen`;
+    /// `--windowed` turns it off again). `F11` still toggles it at runtime, and the renderer
+    /// takes its size from the window, so `initial_size` only matters in a window.
+    pub fullscreen: bool,
 }
 
 impl Default for AppOptions {
@@ -62,14 +66,16 @@ impl Default for AppOptions {
             render_config: RenderConfig::default(),
             headless_shot: None,
             assets_dir: None,
+            fullscreen: false,
         }
     }
 }
 
 impl AppOptions {
-    /// Parse `--headless-shot <path>`, `--size WxH`, `--backend vulkan|dx12|metal`, `--quality`
-    /// and `--assets <dir>` from `std::env::args()`. Values that cannot be parsed are reported
-    /// on stderr and the default is kept.
+    /// Parse `--headless-shot <path>`, `--size WxH`, `--backend vulkan|dx12|metal`, `--quality`,
+    /// `--assets <dir>` and `--fullscreen` / `--windowed` (the last one given wins) from
+    /// `std::env::args()`. Values that cannot be parsed are reported on stderr and the default
+    /// is kept.
     pub fn from_env_args() -> Self {
         let args: Vec<String> = std::env::args().skip(1).collect();
         Self::from_args(&args)
@@ -82,6 +88,8 @@ impl AppOptions {
         while i < args.len() {
             let value = args.get(i + 1);
             match (args[i].as_str(), value) {
+                ("--fullscreen", _) => opts.fullscreen = true,
+                ("--windowed", _) => opts.fullscreen = false,
                 ("--headless-shot", Some(v)) => {
                     opts.headless_shot = Some(PathBuf::from(v));
                     i += 1;
@@ -981,8 +989,9 @@ impl<G: ManifoldGame> WindowRunner<G> {
             abilities: std::array::from_fn(|i| {
                 InputAction::ABILITIES.get(i).is_some_and(|&a| pressed(a))
             }),
-            aim_held: false,
-            reload: false,
+            aim_held: held(InputAction::Aim),
+            reload: pressed(InputAction::Reload),
+            scroll: zoom_d,
         };
         self.mouse_delta = (0.0, 0.0);
         self.scroll_delta = 0.0;
@@ -1135,7 +1144,8 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
             .with_inner_size(PhysicalSize::new(
                 self.opts.initial_size.0,
                 self.opts.initial_size.1,
-            ));
+            ))
+            .with_fullscreen(self.opts.fullscreen.then_some(Fullscreen::Borderless(None)));
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
             Err(e) => return self.fail_startup(event_loop, format!("could not create a window: {e}")),
@@ -1360,7 +1370,10 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
                     self.set_cursor_capture(false);
                 }
 
-                let gp = self.gamepad.poll(self.input_map.gamepad_deadzone);
+                let pads = self
+                    .gamepad
+                    .poll_pads(self.input_map.gamepad_deadzone, self.input_map.gamepad_trigger_threshold);
+                let gp = pads.merged;
                 self.handle_gamepad(&gp, event_loop);
 
                 let input = self.build_input(gp, dt);
@@ -1521,6 +1534,19 @@ mod tests {
         assert_eq!(o.assets_dir.as_deref(), Some(Path::new("x/assets")));
         assert_eq!(o.initial_size, (1280, 720), "0x0 is rejected");
         assert_eq!(o.render_config.quality, RayQuality::Ultra);
+        assert!(!o.fullscreen, "windowed unless asked");
+    }
+
+    #[test]
+    fn fullscreen_and_windowed_flags_last_one_wins() {
+        let parse = |a: &[&str]| AppOptions::from_args(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert!(parse(&["--fullscreen"]).fullscreen);
+        assert!(!parse(&["--fullscreen", "--windowed"]).fullscreen);
+        assert!(parse(&["--windowed", "--size", "800x600", "--fullscreen"]).fullscreen);
+        // The flag takes no value: what follows it is still parsed.
+        let o = parse(&["--fullscreen", "--quality", "low"]);
+        assert!(o.fullscreen);
+        assert_eq!(o.render_config.quality, RayQuality::Low);
     }
 
     #[test]

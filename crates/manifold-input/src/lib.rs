@@ -26,6 +26,11 @@
 //!
 //! Any action can be bound to any of these. Menu navigation (arrows / WASD / Enter / Space /
 //! Backspace, D-pad / South / East), `Tab` (codex), `F1`-`F4` and `F11` are fixed.
+//!
+//! Gamepads: every connected pad gets a stable slot (`0, 1, ...` in connection order; a slot
+//! is freed when its pad disconnects and reused by the next pad). [`GamepadPoller::poll_pads`]
+//! returns one [`GamepadFrame`] per slot plus all of them merged; single-player games use the
+//! merged frame. Analog triggers count as held above `gamepad_trigger_threshold`.
 
 #![forbid(unsafe_code)]
 
@@ -58,7 +63,7 @@ pub enum InputAction {
     PrevLevel,
     HotReload,
     MuteMusic,
-    /// Game-defined ability buttons, surfaced as `PlayerInput::abilities[0..4]` press edges.
+    /// Game-defined ability buttons, surfaced as `PlayerInput::abilities[0..16]` press edges.
     /// Unbound by default.
     #[serde(rename = "ability_1")]
     Ability1,
@@ -68,10 +73,40 @@ pub enum InputAction {
     Ability3,
     #[serde(rename = "ability_4")]
     Ability4,
+    #[serde(rename = "ability_5")]
+    Ability5,
+    #[serde(rename = "ability_6")]
+    Ability6,
+    #[serde(rename = "ability_7")]
+    Ability7,
+    #[serde(rename = "ability_8")]
+    Ability8,
+    #[serde(rename = "ability_9")]
+    Ability9,
+    #[serde(rename = "ability_10")]
+    Ability10,
+    #[serde(rename = "ability_11")]
+    Ability11,
+    #[serde(rename = "ability_12")]
+    Ability12,
+    #[serde(rename = "ability_13")]
+    Ability13,
+    #[serde(rename = "ability_14")]
+    Ability14,
+    #[serde(rename = "ability_15")]
+    Ability15,
+    #[serde(rename = "ability_16")]
+    Ability16,
+    /// Held aim (aim down sights, a scope, a charged throw), surfaced as
+    /// `PlayerInput::aim_held`. Unbound by default because the right mouse button and the left
+    /// trigger already throw props (`secondary_throw`).
+    Aim,
+    /// Reload the equipped weapon (`PlayerInput::reload`). `R` and the right bumper by default.
+    Reload,
 }
 
 impl InputAction {
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 37] = [
         Self::MoveForward,
         Self::MoveBackward,
         Self::MoveLeft,
@@ -80,6 +115,8 @@ impl InputAction {
         Self::Sprint,
         Self::Crouch,
         Self::PrimaryFire,
+        Self::Reload,
+        Self::Aim,
         Self::SecondaryThrow,
         Self::Interact,
         Self::Flashlight,
@@ -95,10 +132,39 @@ impl InputAction {
         Self::Ability2,
         Self::Ability3,
         Self::Ability4,
+        Self::Ability5,
+        Self::Ability6,
+        Self::Ability7,
+        Self::Ability8,
+        Self::Ability9,
+        Self::Ability10,
+        Self::Ability11,
+        Self::Ability12,
+        Self::Ability13,
+        Self::Ability14,
+        Self::Ability15,
+        Self::Ability16,
     ];
 
-    /// The four ability actions, in `PlayerInput::abilities` order.
-    pub const ABILITIES: [Self; 4] = [Self::Ability1, Self::Ability2, Self::Ability3, Self::Ability4];
+    /// The sixteen ability actions, in `PlayerInput::abilities` order.
+    pub const ABILITIES: [Self; 16] = [
+        Self::Ability1,
+        Self::Ability2,
+        Self::Ability3,
+        Self::Ability4,
+        Self::Ability5,
+        Self::Ability6,
+        Self::Ability7,
+        Self::Ability8,
+        Self::Ability9,
+        Self::Ability10,
+        Self::Ability11,
+        Self::Ability12,
+        Self::Ability13,
+        Self::Ability14,
+        Self::Ability15,
+        Self::Ability16,
+    ];
 
     /// The name used for this action in `controls.toml`.
     pub fn config_name(self) -> &'static str {
@@ -126,6 +192,20 @@ impl InputAction {
             Self::Ability2 => "ability_2",
             Self::Ability3 => "ability_3",
             Self::Ability4 => "ability_4",
+            Self::Ability5 => "ability_5",
+            Self::Ability6 => "ability_6",
+            Self::Ability7 => "ability_7",
+            Self::Ability8 => "ability_8",
+            Self::Ability9 => "ability_9",
+            Self::Ability10 => "ability_10",
+            Self::Ability11 => "ability_11",
+            Self::Ability12 => "ability_12",
+            Self::Ability13 => "ability_13",
+            Self::Ability14 => "ability_14",
+            Self::Ability15 => "ability_15",
+            Self::Ability16 => "ability_16",
+            Self::Aim => "aim",
+            Self::Reload => "reload",
         }
     }
 
@@ -160,6 +240,20 @@ impl InputAction {
             Self::Ability2 => "Ability 2",
             Self::Ability3 => "Ability 3",
             Self::Ability4 => "Ability 4",
+            Self::Ability5 => "Ability 5",
+            Self::Ability6 => "Ability 6",
+            Self::Ability7 => "Ability 7",
+            Self::Ability8 => "Ability 8",
+            Self::Ability9 => "Ability 9",
+            Self::Ability10 => "Ability 10",
+            Self::Ability11 => "Ability 11",
+            Self::Ability12 => "Ability 12",
+            Self::Ability13 => "Ability 13",
+            Self::Ability14 => "Ability 14",
+            Self::Ability15 => "Ability 15",
+            Self::Ability16 => "Ability 16",
+            Self::Aim => "Aim (hold)",
+            Self::Reload => "Reload",
         }
     }
 }
@@ -293,6 +387,9 @@ pub struct InputMap {
     pub mouse_sensitivity: f32,
     pub gamepad_look_speed: f32,
     pub gamepad_deadzone: f32,
+    /// How far (`0..1`) an analog trigger (`GamepadLeftTrigger`, `GamepadRightTrigger`) must be
+    /// pulled to count as held; the press edge is the frame it crosses this value.
+    pub gamepad_trigger_threshold: f32,
     pub invert_y: bool,
     pub bindings: BTreeMap<InputAction, Vec<String>>,
 }
@@ -322,6 +419,8 @@ impl Default for InputMap {
         bind(InputAction::PrevLevel, &["F7", "PageUp"]);
         bind(InputAction::HotReload, &["F8"]);
         bind(InputAction::MuteMusic, &["KeyM"]);
+        bind(InputAction::Reload, &["KeyR", "GamepadRightBumper"]);
+        bind(InputAction::Aim, &[]);
         for a in InputAction::ABILITIES {
             bind(a, &[]);
         }
@@ -330,11 +429,16 @@ impl Default for InputMap {
             mouse_sensitivity: 0.0024,
             gamepad_look_speed: 2.35,
             gamepad_deadzone: 0.16,
+            gamepad_trigger_threshold: DEFAULT_TRIGGER_THRESHOLD,
             invert_y: false,
             bindings,
         }
     }
 }
+
+/// How far (`0..1`) an analog trigger must be pulled to count as held, unless `controls.toml`
+/// sets `gamepad_trigger_threshold`.
+pub const DEFAULT_TRIGGER_THRESHOLD: f32 = 0.5;
 
 /// `controls.toml` as written by a user: every field optional, action names as plain strings
 /// so unknown ones can be reported instead of failing the whole file.
@@ -343,6 +447,7 @@ struct RawControls {
     mouse_sensitivity: Option<f32>,
     gamepad_look_speed: Option<f32>,
     gamepad_deadzone: Option<f32>,
+    gamepad_trigger_threshold: Option<f32>,
     invert_y: Option<bool>,
     bindings: Option<BTreeMap<String, Vec<String>>>,
     #[serde(flatten)]
@@ -389,6 +494,15 @@ impl InputMap {
         }
         if let Some(v) = parsed.gamepad_deadzone {
             map.gamepad_deadzone = v;
+        }
+        if let Some(v) = parsed.gamepad_trigger_threshold {
+            if (0.05..=0.95).contains(&v) {
+                map.gamepad_trigger_threshold = v;
+            } else {
+                warnings.push(format!(
+                    "gamepad_trigger_threshold {v} is outside 0.05..0.95; using {DEFAULT_TRIGGER_THRESHOLD}"
+                ));
+            }
         }
         if let Some(v) = parsed.invert_y {
             map.invert_y = v;
@@ -566,9 +680,143 @@ impl GamepadFrame {
     }
 }
 
+/// Every connected pad for one frame: `pads` holds `(slot, frame)` for each pad, by slot, and
+/// `merged` is all of them together (sticks summed and clamped, buttons and menu edges combined).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GamepadSnapshot {
+    pub merged: GamepadFrame,
+    pub pads: Vec<(usize, GamepadFrame)>,
+}
+
+impl GamepadSnapshot {
+    /// The frame of the pad in `slot`, if one is connected there.
+    pub fn pad(&self, slot: usize) -> Option<&GamepadFrame> {
+        self.pads.iter().find(|(s, _)| *s == slot).map(|(_, f)| f)
+    }
+}
+
+/// One pad's raw state as read from the backend, before deadzones and thresholds. Bit `i` of
+/// the masks is [`GAMEPAD_BUTTONS`]`[i]`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RawPadSample {
+    pub left_stick: (f32, f32),
+    pub right_stick: (f32, f32),
+    /// Buttons the backend reports as down.
+    pub buttons_down: u32,
+    /// Analog values (`0..1`) of the left and right triggers; `None` when the pad reports them
+    /// only as buttons.
+    pub triggers: [Option<f32>; 2],
+    /// Buttons with a press event since the previous poll (a tap shorter than a frame shows
+    /// here even though it is no longer down).
+    pub press_events: u32,
+}
+
+fn trigger_bits() -> [u32; 2] {
+    [
+        gamepad_bit("GamepadLeftTrigger").unwrap_or(0),
+        gamepad_bit("GamepadRightTrigger").unwrap_or(0),
+    ]
+}
+
+/// Turn one pad's raw sample into a [`GamepadFrame`]: radial stick deadzones, triggers held at
+/// or above `trigger_threshold` (their press edge is the frame they cross it, so a trigger
+/// cannot press twice in one pull), other buttons as the backend reports them. `prev_held` is
+/// this pad's `held_mask` from the previous frame.
+pub fn pad_frame(raw: &RawPadSample, prev_held: u32, deadzone: f32, trigger_threshold: f32) -> GamepadFrame {
+    let dz = deadzone.clamp(0.05, 0.50);
+    let (lx, ly) = apply_radial_deadzone(raw.left_stick.0, raw.left_stick.1, dz);
+    let (rx, ry) = apply_radial_deadzone(raw.right_stick.0, raw.right_stick.1, dz);
+    let trig = trigger_bits();
+    let trig_all = trig[0] | trig[1];
+    let mut held = raw.buttons_down & !trig_all;
+    for (k, bit) in trig.iter().enumerate() {
+        let down = match raw.triggers[k] {
+            Some(v) => v >= trigger_threshold,
+            None => raw.buttons_down & bit != 0,
+        };
+        if down {
+            held |= bit;
+        }
+    }
+    let pressed = (raw.press_events & !trig_all) | (held & !prev_held & trig_all);
+    let event = |name: &str| gamepad_bit(name).is_some_and(|b| raw.press_events & b != 0);
+    GamepadFrame {
+        connected_count: 1,
+        move_forward: ly,
+        move_right: lx,
+        look_yaw_rate: rx,
+        look_pitch_rate: -ry,
+        pressed_mask: pressed,
+        held_mask: held,
+        menu_up: event("GamepadDPadUp"),
+        menu_down: event("GamepadDPadDown"),
+        menu_left: event("GamepadDPadLeft"),
+        menu_right: event("GamepadDPadRight"),
+        menu_confirm: event("GamepadSouth"),
+        menu_back: event("GamepadEast"),
+    }
+}
+
+/// All pads as one frame, the way a single-player game sees them.
+pub fn merge_pad_frames(pads: &[(usize, GamepadFrame)]) -> GamepadFrame {
+    let mut out = GamepadFrame::default();
+    for (_, f) in pads {
+        out.connected_count += 1;
+        out.move_forward = (out.move_forward + f.move_forward).clamp(-1.0, 1.0);
+        out.move_right = (out.move_right + f.move_right).clamp(-1.0, 1.0);
+        out.look_yaw_rate += f.look_yaw_rate;
+        out.look_pitch_rate += f.look_pitch_rate;
+        out.pressed_mask |= f.pressed_mask;
+        out.held_mask |= f.held_mask;
+        out.menu_up |= f.menu_up;
+        out.menu_down |= f.menu_down;
+        out.menu_left |= f.menu_left;
+        out.menu_right |= f.menu_right;
+        out.menu_confirm |= f.menu_confirm;
+        out.menu_back |= f.menu_back;
+    }
+    out
+}
+
+/// Stable pad slots: a pad keeps its slot while connected; a disconnect frees the slot and the
+/// next new pad takes the lowest free one.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PadSlots {
+    slots: Vec<Option<usize>>,
+}
+
+impl PadSlots {
+    /// Update with the backend ids connected now (in the backend's order) and return
+    /// `(slot, id)` for each, by slot.
+    pub fn update(&mut self, connected: &[usize]) -> Vec<(usize, usize)> {
+        for s in &mut self.slots {
+            if s.is_some_and(|id| !connected.contains(&id)) {
+                *s = None;
+            }
+        }
+        for &id in connected {
+            if self.slots.contains(&Some(id)) {
+                continue;
+            }
+            match self.slots.iter().position(Option::is_none) {
+                Some(free) => self.slots[free] = Some(id),
+                None => self.slots.push(Some(id)),
+            }
+        }
+        self.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, s)| s.map(|id| (slot, id)))
+            .collect()
+    }
+}
+
 /// Safe live `gilrs` gamepad poller (gracefully becomes a no-op if no controller backend is present).
 pub struct GamepadPoller {
     gilrs: Option<Gilrs>,
+    slots: PadSlots,
+    /// `held_mask` of each slot in the previous poll (trigger press edges).
+    prev_held: Vec<u32>,
 }
 
 impl Default for GamepadPoller {
@@ -581,55 +829,71 @@ impl GamepadPoller {
     pub fn new() -> Self {
         Self {
             gilrs: Gilrs::new().ok(),
+            slots: PadSlots::default(),
+            prev_held: Vec::new(),
         }
     }
 
+    /// All connected pads merged into one frame, triggers at [`DEFAULT_TRIGGER_THRESHOLD`].
+    /// See [`GamepadPoller::poll_pads`] for one frame per pad.
     pub fn poll(&mut self, deadzone: f32) -> GamepadFrame {
-        let mut out = GamepadFrame::default();
-        let Some(gilrs) = &mut self.gilrs else {
-            return out;
-        };
+        self.poll_pads(deadzone, DEFAULT_TRIGGER_THRESHOLD).merged
+    }
 
+    /// One [`GamepadFrame`] per connected pad, by stable slot, plus the merged frame.
+    pub fn poll_pads(&mut self, deadzone: f32, trigger_threshold: f32) -> GamepadSnapshot {
+        let Some(gilrs) = &mut self.gilrs else {
+            return GamepadSnapshot::default();
+        };
+        let mut events: Vec<(usize, u32)> = Vec::new();
         while let Some(ev) = gilrs.next_event() {
-            if let EventType::ButtonPressed(btn, _) = ev.event {
-                if let Some(i) = GAMEPAD_BUTTONS.iter().position(|(_, b)| *b == btn) {
-                    out.pressed_mask |= 1 << i;
-                }
-                match btn {
-                    Button::South => out.menu_confirm = true,
-                    Button::East => out.menu_back = true,
-                    Button::DPadUp => out.menu_up = true,
-                    Button::DPadDown => out.menu_down = true,
-                    Button::DPadLeft => out.menu_left = true,
-                    Button::DPadRight => out.menu_right = true,
-                    _ => {}
+            if let EventType::ButtonPressed(btn, _) = ev.event
+                && let Some(i) = GAMEPAD_BUTTONS.iter().position(|(_, b)| *b == btn)
+            {
+                let id: usize = ev.id.into();
+                match events.iter_mut().find(|(e, _)| *e == id) {
+                    Some(e) => e.1 |= 1 << i,
+                    None => events.push((id, 1 << i)),
                 }
             }
         }
-
-        let dz = deadzone.clamp(0.05, 0.50);
-        for (_, gp) in gilrs.gamepads() {
+        let mut raw: Vec<(usize, RawPadSample)> = Vec::new();
+        for (gid, gp) in gilrs.gamepads() {
             if !gp.is_connected() {
                 continue;
             }
-            out.connected_count += 1;
-            let (lx, ly) =
-                apply_radial_deadzone(gp.value(Axis::LeftStickX), gp.value(Axis::LeftStickY), dz);
-            let (rx, ry) =
-                apply_radial_deadzone(gp.value(Axis::RightStickX), gp.value(Axis::RightStickY), dz);
-
-            out.move_right = (out.move_right + lx).clamp(-1.0, 1.0);
-            out.move_forward = (out.move_forward + ly).clamp(-1.0, 1.0);
-            out.look_yaw_rate += rx;
-            out.look_pitch_rate -= ry;
-
+            let id: usize = gid.into();
+            let mut s = RawPadSample {
+                left_stick: (gp.value(Axis::LeftStickX), gp.value(Axis::LeftStickY)),
+                right_stick: (gp.value(Axis::RightStickX), gp.value(Axis::RightStickY)),
+                triggers: [Button::LeftTrigger2, Button::RightTrigger2]
+                    .map(|b| gp.button_data(b).map(|d| d.value())),
+                press_events: events.iter().find(|(e, _)| *e == id).map_or(0, |e| e.1),
+                ..RawPadSample::default()
+            };
             for (i, (_, b)) in GAMEPAD_BUTTONS.iter().enumerate() {
                 if gp.is_pressed(*b) {
-                    out.held_mask |= 1 << i;
+                    s.buttons_down |= 1 << i;
                 }
             }
+            raw.push((id, s));
         }
-        out
+        let ids: Vec<usize> = raw.iter().map(|r| r.0).collect();
+        let slots = self.slots.update(&ids);
+        let mut prev = vec![0u32; slots.iter().map(|(s, _)| s + 1).max().unwrap_or(0)];
+        for (slot, _) in &slots {
+            prev[*slot] = self.prev_held.get(*slot).copied().unwrap_or(0);
+        }
+        let mut snap = GamepadSnapshot::default();
+        for (slot, id) in slots {
+            let s = raw.iter().find(|r| r.0 == id).map(|r| r.1).unwrap_or_default();
+            let f = pad_frame(&s, prev[slot], deadzone, trigger_threshold);
+            prev[slot] = f.held_mask;
+            snap.pads.push((slot, f));
+        }
+        self.prev_held = prev;
+        snap.merged = merge_pad_frames(&snap.pads);
+        snap
     }
 }
 
@@ -791,6 +1055,104 @@ mod tests {
         assert_eq!(display_name("ArrowUp"), "Up");
         assert_eq!(display_name("GamepadDPadDown"), "Pad Down");
         assert_eq!(display_name("F5"), "F5");
+    }
+
+    fn bit(name: &str) -> u32 {
+        gamepad_bit(name).unwrap()
+    }
+
+    #[test]
+    fn reload_aim_and_sixteen_abilities_are_bindable() {
+        let map = InputMap::default();
+        assert_eq!(map.bound_names(InputAction::Reload), ["KeyR".to_string(), "GamepadRightBumper".to_string()]);
+        assert!(map.bound_names(InputAction::Aim).is_empty(), "aim is unbound: right mouse throws props");
+        assert_eq!(InputAction::ABILITIES.len(), 16);
+        assert_eq!(InputAction::ABILITIES[15].config_name(), "ability_16");
+        for a in InputAction::ALL {
+            assert_eq!(InputAction::from_config_name(a.config_name()), Some(a));
+        }
+        let (map, warnings) = InputMap::parse_toml(
+            "gamepad_trigger_threshold = 0.3\n[bindings]\naim = [\"MouseRight\", \"GamepadLeftTrigger\"]\nsecondary_throw = [\"KeyG\"]\nability_16 = [\"Digit0\"]\nreload = [\"KeyT\"]\n",
+        )
+        .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(map.gamepad_trigger_threshold, 0.3);
+        let mut st = InputState::new();
+        st.press("MouseRight", true);
+        st.press("Digit0", true);
+        st.press("KeyT", true);
+        assert!(st.action_held(&map, InputAction::Aim));
+        assert!(!st.action_pressed(&map, InputAction::SecondaryThrow));
+        assert!(st.action_pressed(&map, InputAction::Ability16));
+        assert!(st.action_pressed(&map, InputAction::Reload));
+        // The new keys survive a round trip through the serialized file.
+        let again: InputMap = toml::from_str(&map.to_toml_string().unwrap()).unwrap();
+        assert_eq!(again, map);
+        // An absurd threshold is reported and ignored.
+        let (map, warnings) = InputMap::parse_toml("gamepad_trigger_threshold = 1.5\n").unwrap();
+        assert_eq!(map.gamepad_trigger_threshold, DEFAULT_TRIGGER_THRESHOLD);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+    }
+
+    #[test]
+    fn analog_triggers_hold_above_the_threshold_and_press_once_per_pull() {
+        let rt = bit("GamepadRightTrigger");
+        let sample = |v: f32, events: u32| RawPadSample {
+            triggers: [None, Some(v)],
+            buttons_down: if v >= 0.75 { rt } else { 0 }, // the backend's own 0.75 threshold
+            press_events: events,
+            ..RawPadSample::default()
+        };
+        // Pulled to 0.6: held at the default 0.5 threshold although the backend says "up".
+        let f1 = pad_frame(&sample(0.6, 0), 0, 0.16, 0.5);
+        assert!(f1.held("GamepadRightTrigger") && f1.pressed("GamepadRightTrigger"));
+        // Pulled further: the backend now fires its own press event; no second press edge.
+        let f2 = pad_frame(&sample(0.9, rt), f1.held_mask, 0.16, 0.5);
+        assert!(f2.held("GamepadRightTrigger") && !f2.pressed("GamepadRightTrigger"));
+        // Below the threshold: released, even with a stale backend event.
+        let f3 = pad_frame(&sample(0.3, rt), f2.held_mask, 0.16, 0.5);
+        assert!(!f3.held("GamepadRightTrigger") && !f3.pressed("GamepadRightTrigger"));
+        // A lighter threshold from controls.toml.
+        let f4 = pad_frame(&sample(0.3, 0), f3.held_mask, 0.16, 0.25);
+        assert!(f4.pressed("GamepadRightTrigger"));
+        // A pad that reports the trigger only as a button keeps the backend's state.
+        let digital = RawPadSample { buttons_down: rt, press_events: rt, ..RawPadSample::default() };
+        assert!(pad_frame(&digital, 0, 0.16, 0.5).held("GamepadRightTrigger"));
+        // A tap shorter than a frame on an ordinary button is still a press.
+        let tap = RawPadSample { press_events: bit("GamepadSouth"), ..RawPadSample::default() };
+        let f = pad_frame(&tap, 0, 0.16, 0.5);
+        assert!(f.pressed("GamepadSouth") && !f.held("GamepadSouth") && f.menu_confirm);
+    }
+
+    #[test]
+    fn pads_keep_their_slots_and_stay_separate_until_merged() {
+        let mut slots = PadSlots::default();
+        assert_eq!(slots.update(&[7, 3]), [(0, 7), (1, 3)]);
+        assert_eq!(slots.update(&[3, 7]), [(0, 7), (1, 3)], "order of the backend list does not matter");
+        assert_eq!(slots.update(&[3]), [(1, 3)], "pad 3 keeps slot 1 when pad 7 leaves");
+        assert_eq!(slots.update(&[3, 9]), [(0, 9), (1, 3)], "a new pad takes the free slot");
+        assert_eq!(slots.update(&[]), []);
+
+        let a = pad_frame(
+            &RawPadSample { left_stick: (0.0, 0.8), press_events: bit("GamepadSouth"), buttons_down: bit("GamepadSouth"), ..RawPadSample::default() },
+            0,
+            0.16,
+            0.5,
+        );
+        let b = pad_frame(
+            &RawPadSample { left_stick: (0.0, 0.9), triggers: [None, Some(1.0)], ..RawPadSample::default() },
+            0,
+            0.16,
+            0.5,
+        );
+        let snap = GamepadSnapshot { merged: merge_pad_frames(&[(0, a), (1, b)]), pads: vec![(0, a), (1, b)] };
+        assert!(snap.pad(0).unwrap().pressed("GamepadSouth") && !snap.pad(0).unwrap().held("GamepadRightTrigger"));
+        assert!(snap.pad(1).unwrap().held("GamepadRightTrigger") && !snap.pad(1).unwrap().pressed("GamepadSouth"));
+        assert!(snap.pad(2).is_none());
+        let m = snap.merged;
+        assert_eq!(m.connected_count, 2);
+        assert!(m.pressed("GamepadSouth") && m.held("GamepadRightTrigger") && m.menu_confirm);
+        assert_eq!(m.move_forward, 1.0, "sticks are summed and clamped");
     }
 
     #[test]

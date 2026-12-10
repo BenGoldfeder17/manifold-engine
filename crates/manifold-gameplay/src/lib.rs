@@ -79,10 +79,14 @@ pub struct PlayerInput {
     pub toggle_flashlight: bool,
     pub interact: bool,
     pub drop_marker: bool,
+    /// Camera zoom change this frame (the mouse wheel scaled by 0.15 in the window); the session
+    /// adds it to the player's zoom. A game that uses the wheel for something else (weapon
+    /// switching) reads [`PlayerInput::scroll`] and sets this to `0.0` in
+    /// [`ManifoldGame::before_step`].
     pub zoom_delta: f32,
     /// True on every frame the fire button or key is down (`fire` is only the press edge).
-    /// The session itself fires on `fire`; a game can do hold-to-fire by setting `fire` from
-    /// this in [`ManifoldGame::before_step`].
+    /// Full-automatic weapons fire while it is held; semi-automatic and burst weapons fire on
+    /// `fire`.
     #[serde(default)]
     pub fire_held: bool,
     /// Press edges of the game-defined ability buttons (`ability_1`..`ability_16` in
@@ -94,9 +98,15 @@ pub struct PlayerInput {
     /// it; a game reads it for aim-down-sights, a scope or a charged shot.
     #[serde(default)]
     pub aim_held: bool,
-    /// Press edge of the `reload` action (`R` by default): reloads the equipped weapon.
+    /// Press edge of the `reload` action (`R` and the right bumper by default): reloads the
+    /// equipped weapon.
     #[serde(default)]
     pub reload: bool,
+    /// Raw mouse-wheel movement this frame in notches (lines; touchpad pixels / 40), positive
+    /// when the wheel is pushed away from the player. The session ignores it (it zooms with
+    /// [`PlayerInput::zoom_delta`]); games read it for weapon switching and the like.
+    #[serde(default)]
+    pub scroll: f32,
 }
 
 /// Number of game-defined ability buttons in [`PlayerInput::abilities`].
