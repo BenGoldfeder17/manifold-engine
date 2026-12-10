@@ -2590,7 +2590,8 @@ fn write_layers(queue: &wgpu::Queue, tex: &wgpu::Texture, layers: &[Vec<u8>], fi
 
 /// Write mesh texture `layers` (each `size`² RGBA8) with their full mip chain into `tex`
 /// (created with every mip level of `size`) starting at array layer `first`. The mips are built
-/// on the CPU (`manifold_assets::mip_chain`: linear-light, alpha-weighted box filter). A layer
+/// on the CPU (`manifold_assets::mip_chain`: linear-light, alpha-weighted box filter) after fully
+/// transparent texels took their neighbours' colour (`bleed_transparent_texels`). A layer
 /// whose byte size is not `size`² RGBA8 is written white instead of failing validation.
 fn write_mipped_layers(queue: &wgpu::Queue, tex: &wgpu::Texture, layers: &[Vec<u8>], first: u32, size: u32) {
     let layer_bytes = (size * size * 4) as usize;
@@ -2623,6 +2624,11 @@ fn write_mipped_layers(queue: &wgpu::Queue, tex: &wgpu::Texture, layers: &[Vec<u
                 wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
             );
         };
+        // Fully transparent texels take their visible neighbours' colour on the GPU copy only
+        // (filtering would blend their hidden colour into cutout edges); the mips are built from
+        // that copy. The registry's layer, which the CPU twin and the exporter read, is unchanged.
+        let bled = manifold_assets::mesh_texture::bleed_transparent_texels(data, size);
+        let data = bled.as_deref().unwrap_or(data);
         write(0, size, data);
         for (k, level) in manifold_assets::mip_chain(data, size).iter().enumerate() {
             write(k as u32 + 1, (size >> (k + 1)).max(1), level);

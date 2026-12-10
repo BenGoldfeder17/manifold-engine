@@ -176,3 +176,49 @@ fn a_small_textured_mesh_close_up_keeps_its_texels() {
     assert!(near_sd > 30.0 && near_flips > 40, "close small checker is blurred: sd {near_sd:.1}, {near_flips} flips");
     assert!(near_sd > far_sd * 0.6, "close small checker much softer than the same projection far away: sd {near_sd:.1} vs {far_sd:.1}");
 }
+
+#[test]
+fn cutout_edges_do_not_take_the_colour_of_transparent_texels() {
+    let ctx = match create_headless_context(BackendPreference::Auto) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("skipping GPU test: {e}");
+            return;
+        }
+    };
+    let w = world();
+    // A white card cut into 16-texel stripes; the transparent texels are black or white. Seen
+    // from 10 cells (trilinear between mips 1 and 2) the visible edges must not turn grey.
+    let card = |transparent: [u8; 4]| -> Vec<u8> {
+        (0..256 * 256).flat_map(|i| if (i % 256 / 16) % 2 == 0 { transparent } else { [255, 255, 255, 255] }).collect()
+    };
+    let mut reg = AssetRegistry::builtin_starter();
+    reg.add_mesh(quad("card_black", 0, vec![card([0, 0, 0, 0])], vec![], 0.5), false).unwrap();
+    reg.add_mesh(quad("card_white", 0, vec![card([255, 255, 255, 0])], vec![], 0.5), false).unwrap();
+    let size = (1280, 720);
+    let darkest_card_pixel = |id: &'static str| {
+        let shot = render(&ctx, &reg, &w, placement(&w, id, 12.5, 1.0, 0.0), 2.5, size);
+        shot.save(&format!("{id}_cutout.png"));
+        // Pixels of the card (bright) in the middle of the image; the wall behind is grey-blue.
+        let mut card_px = 0;
+        let mut darkest = 255f32;
+        for y in size.1 / 2 - 15..size.1 / 2 + 15 {
+            for x in size.0 / 2 - 15..size.0 / 2 + 15 {
+                let p = shot.px(x, y);
+                // The wall is about (190, 195, 200); the card is white, a fringe grey.
+                let l = shot.luma(x, y);
+                if l > 120.0 && p[0].abs_diff(p[2]) < 6 && !(p[2] > p[0] + 3) {
+                    card_px += 1;
+                    darkest = darkest.min(l);
+                }
+            }
+        }
+        (card_px, darkest)
+    };
+    let (n_white, white) = darkest_card_pixel("card_white");
+    let (n_black, black) = darkest_card_pixel("card_black");
+    eprintln!("transparent white: {n_white} card px, darkest {white:.0}; transparent black: {n_black} card px, darkest {black:.0}");
+    assert!(n_white > 100 && n_black > 100, "card not visible: {n_white} / {n_black} px");
+    assert!(white > 225.0, "the card with white transparent texels has dark pixels: {white:.0}");
+    assert!(black > white - 15.0, "cutout edges darken towards the transparent texels' black: darkest {black:.0} vs {white:.0}");
+}

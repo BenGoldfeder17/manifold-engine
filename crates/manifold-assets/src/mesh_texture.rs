@@ -101,6 +101,111 @@ pub fn downsample_half(rgba: &[u8], size: u32) -> Vec<u8> {
     out
 }
 
+/// Copy of a square layer of side `size` in which every fully transparent texel (alpha 0) takes
+/// the colour of the visible texels nearest to it, or `None` when the layer has no fully
+/// transparent texel or no visible one. Alpha and the colour of visible texels are unchanged.
+///
+/// For GPU upload: colour is filtered (bilinear, mips) while alpha cutouts read the nearest
+/// level-0 texel, so a visible edge texel would otherwise blend in the hidden colour of its
+/// transparent neighbours (often black). Two rings of transparent texels around visible ones
+/// take the average of their visible / already filled 8-neighbours (wrapping, like the repeat
+/// sampler); the rest is filled by pull-push (the alpha-weighted average of the smallest
+/// enclosing power-of-two block holding visible texels). Averages are in linear light.
+pub fn bleed_transparent_texels(rgba: &[u8], size: u32) -> Option<Vec<u8>> {
+    let s = size.max(1) as usize;
+    let n = s * s;
+    if rgba.len() < n * 4 {
+        return None;
+    }
+    let visible = rgba.chunks_exact(4).take(n).filter(|p| p[3] > 0).count();
+    if visible == 0 || visible == n {
+        return None;
+    }
+    let lut = decode_lut();
+    // Linear colour and "known" flag per texel; known = visible or filled.
+    let mut col: Vec<[f32; 3]> = rgba.chunks_exact(4).take(n).map(|p| [lut[p[0] as usize], lut[p[1] as usize], lut[p[2] as usize]]).collect();
+    let mut known: Vec<bool> = rgba.chunks_exact(4).take(n).map(|p| p[3] > 0).collect();
+    for _ in 0..2 {
+        let mut filled = Vec::new();
+        for y in 0..s {
+            for x in 0..s {
+                if known[y * s + x] {
+                    continue;
+                }
+                let (mut sum, mut k) = ([0f32; 3], 0f32);
+                for (dx, dy) in [(1, 0), (s - 1, 0), (0, 1), (0, s - 1), (1, 1), (s - 1, 1), (1, s - 1), (s - 1, s - 1)] {
+                    let j = ((y + dy) % s) * s + (x + dx) % s;
+                    if known[j] {
+                        for c in 0..3 {
+                            sum[c] += col[j][c];
+                        }
+                        k += 1.0;
+                    }
+                }
+                if k > 0.0 {
+                    filled.push((y * s + x, [sum[0] / k, sum[1] / k, sum[2] / k]));
+                }
+            }
+        }
+        for (i, c) in filled {
+            col[i] = c;
+            known[i] = true;
+        }
+    }
+    if known.iter().any(|k| !k) {
+        // Pull: per level, the average of the known texels of each 2x2 block.
+        let mut levels: Vec<(usize, Vec<[f32; 3]>, Vec<bool>)> = vec![(s, col.clone(), known.clone())];
+        while levels.last().unwrap().0 > 1 {
+            let (side, c, kn) = levels.last().unwrap();
+            let d = (side / 2).max(1);
+            let (mut nc, mut nk) = (vec![[0f32; 3]; d * d], vec![false; d * d]);
+            for y in 0..d {
+                for x in 0..d {
+                    let (mut sum, mut k) = ([0f32; 3], 0f32);
+                    for (sx, sy) in [(2 * x, 2 * y), (2 * x + 1, 2 * y), (2 * x, 2 * y + 1), (2 * x + 1, 2 * y + 1)] {
+                        let j = sy.min(side - 1) * side + sx.min(side - 1);
+                        if kn[j] {
+                            for ch in 0..3 {
+                                sum[ch] += c[j][ch];
+                            }
+                            k += 1.0;
+                        }
+                    }
+                    if k > 0.0 {
+                        nc[y * d + x] = [sum[0] / k, sum[1] / k, sum[2] / k];
+                        nk[y * d + x] = true;
+                    }
+                }
+            }
+            levels.push((d, nc, nk));
+        }
+        // Push: an unknown texel takes its parent's colour, coarsest level first.
+        for l in (0..levels.len() - 1).rev() {
+            let (parent_side, parent) = (levels[l + 1].0, levels[l + 1].1.clone());
+            let (side, c, kn) = &mut levels[l];
+            for y in 0..*side {
+                for x in 0..*side {
+                    let i = y * *side + x;
+                    if !kn[i] {
+                        c[i] = parent[(y / 2).min(parent_side - 1) * parent_side + (x / 2).min(parent_side - 1)];
+                        kn[i] = true;
+                    }
+                }
+            }
+        }
+        col = levels.swap_remove(0).1;
+    }
+    let mut out = rgba[..n * 4].to_vec();
+    for (i, p) in out.chunks_exact_mut(4).enumerate() {
+        if p[3] == 0 {
+            for c in 0..3 {
+                p[c] = encode_srgb(col[i][c]);
+            }
+        }
+    }
+    Some(out)
+}
+
 /// Every mip level of a square layer of side `size`, from level 1 (half size) down to `1x1`;
 /// level 0 is the layer itself and is not repeated.
 pub fn mip_chain(rgba: &[u8], size: u32) -> Vec<Vec<u8>> {
@@ -228,6 +333,40 @@ mod tests {
         // All transparent: the plain average colour.
         let t = vec![255, 255, 255, 0, 0, 0, 0, 0, 255, 255, 255, 0, 0, 0, 0, 0];
         assert_eq!(downsample_half(&t, 2), vec![188, 188, 188, 0]);
+    }
+
+    #[test]
+    fn transparent_texels_take_the_colour_of_the_nearest_visible_ones() {
+        // 8x8: column 0 opaque red, column 5 opaque blue, the rest transparent black.
+        let s = 8usize;
+        let mut l = vec![0u8; s * s * 4];
+        for y in 0..s {
+            l[(y * s) * 4..(y * s) * 4 + 4].copy_from_slice(&[200, 20, 20, 255]);
+            l[(y * s + 5) * 4..(y * s + 5) * 4 + 4].copy_from_slice(&[20, 20, 200, 255]);
+        }
+        let b = bleed_transparent_texels(&l, s as u32).expect("has transparent texels");
+        let px = |x: usize, y: usize| &b[(y * s + x) * 4..(y * s + x) * 4 + 4];
+        for y in 0..s {
+            // Visible texels and every alpha are unchanged.
+            assert_eq!(px(0, y), &[200, 20, 20, 255]);
+            assert_eq!(px(5, y), &[20, 20, 200, 255]);
+            assert!((0..s).all(|x| px(x, y)[3] == l[(y * s + x) * 4 + 3]));
+            // Direct neighbours take the neighbour's colour (column 7 wraps to column 0).
+            assert_eq!(&px(1, y)[..3], &[200, 20, 20]);
+            assert_eq!(&px(7, y)[..3], &[200, 20, 20]);
+            assert_eq!(&px(4, y)[..3], &[20, 20, 200]);
+            assert_eq!(&px(6, y)[..3], &[20, 20, 200]);
+            // Nothing stays black.
+            assert!((0..s).all(|x| px(x, y)[..3].iter().any(|&c| c >= 20)), "row {y}: {:?}", &b[y * s * 4..(y + 1) * s * 4]);
+        }
+        // Far from any visible texel (pull-push): a 64x64 layer with one opaque green texel.
+        let mut g = vec![0u8; 64 * 64 * 4];
+        g[(10 * 64 + 10) * 4..(10 * 64 + 10) * 4 + 4].copy_from_slice(&[30, 220, 60, 255]);
+        let gb = bleed_transparent_texels(&g, 64).unwrap();
+        assert!(gb.chunks(4).all(|p| p[..3] == [30, 220, 60]), "pull-push leaves texels unfilled");
+        // Nothing to do: fully opaque or fully transparent layers.
+        assert!(bleed_transparent_texels(&checker(4), 4).is_none());
+        assert!(bleed_transparent_texels(&[0u8; 64], 4).is_none());
     }
 
     #[test]
