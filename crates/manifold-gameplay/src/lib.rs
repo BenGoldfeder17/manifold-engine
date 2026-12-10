@@ -30,6 +30,7 @@ use manifold_core::gpu::{GpuCell, LightBake, pack_cell, pack_cells};
 use manifold_core::march::{Surf, clear_line, march};
 use manifold_core::motion::{Body, try_move};
 pub use manifold_core::portal::GlueHandle;
+pub use manifold_core::visuals::{EdgeVisuals, FrameTint};
 use manifold_core::rng::Rng;
 use manifold_core::topo::{exit_edge, pass_sight, pass_walk, unfold, xf_of};
 use manifold_core::validate::walk_distances_to;
@@ -347,12 +348,36 @@ struct RuleState {
     last_state: bool,
 }
 
-/// Optional look of a runtime portal opened with [`GameSession::open_portal_with`]. It has no
-/// fields yet; per-edge visuals (wall material override, frame tint) will be added here, and
-/// `PortalStyle::default()` will always mean "look like an ordinary opening".
-#[derive(Clone, Debug, Default, PartialEq)]
+/// Optional look of a runtime portal opened with [`GameSession::open_portal_with`]: a wall
+/// material override and a glowing frame tint for each of its two mouths, so a portal gun can
+/// colour its portals differently. `None` keeps whatever visuals that wall already has, and
+/// `PortalStyle::default()` means "look like an ordinary opening". Closing the portal restores
+/// the walls' previous visuals.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[non_exhaustive]
-pub struct PortalStyle {}
+pub struct PortalStyle {
+    /// Visuals of the mouth on edge `a` (the first edge passed to `open_portal_with`).
+    pub mouth_a: Option<EdgeVisuals>,
+    /// Visuals of the mouth on edge `b`.
+    pub mouth_b: Option<EdgeVisuals>,
+}
+
+impl PortalStyle {
+    /// Both mouths get a frame glowing in `rgb` (linear, `0..1`) at `strength`
+    /// (`0..EDGE_TINT_MAX_STRENGTH`).
+    pub fn tinted(rgb_a: [f32; 3], rgb_b: [f32; 3], strength: f32) -> Self {
+        let mouth = |rgb| {
+            Some(EdgeVisuals {
+                wall_mat: None,
+                frame_tint: Some(FrameTint { rgb, strength }),
+            })
+        };
+        Self {
+            mouth_a: mouth(rgb_a),
+            mouth_b: mouth(rgb_b),
+        }
+    }
+}
 
 /// A positional sound effect queued by [`GameSession::play_sfx_at`], already resolved relative to
 /// the player through portals (`pan` -1 = left .. 1 = right, `distance` in cells).
@@ -1242,7 +1267,7 @@ impl GameSession {
         a: (CellId, u8),
         b: (CellId, u8),
         kind: EdgeKind,
-        _style: &PortalStyle,
+        style: &PortalStyle,
     ) -> Result<GlueHandle, String> {
         for (c, e) in [a, b] {
             if (c as usize) >= self.world.len() || e > 3 {
@@ -1259,7 +1284,12 @@ impl GameSession {
                 }
             }
         }
-        let handle = self.world.glue_runtime(a, b, kind)?;
+        let current = |w: &World, (c, e): (CellId, u8)| w.cell(c).edges[e as usize].visuals;
+        let visuals_a = style.mouth_a.unwrap_or_else(|| current(&self.world, a));
+        let visuals_b = style.mouth_b.unwrap_or_else(|| current(&self.world, b));
+        let handle = self
+            .world
+            .glue_runtime_with(a, b, kind, visuals_a, visuals_b)?;
         let changed = handle.changed_cells().to_vec();
         self.after_topology_change(&changed);
         Ok(handle)

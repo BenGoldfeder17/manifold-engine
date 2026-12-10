@@ -1677,3 +1677,49 @@ fn portal_target_returns_the_wall_in_view_and_refuses_doors_and_openings() {
         "a closed door cannot take a portal"
     );
 }
+
+#[test]
+fn a_styled_portal_colours_each_mouth_and_closing_restores_the_walls() {
+    use manifold_gameplay::PortalStyle;
+
+    let mut b = WorldBuilder::new();
+    let cells: Vec<CellId> = (0..2).map(|_| room(&mut b, 1, 1, 0.0).at(0, 0)).collect();
+    let world = b.finish(LevelMeta {
+        spawn: Pose::new(cells[0], 0.5, 0.5, 0.0),
+        ..LevelMeta::default()
+    });
+    let mut s = session(world);
+    let original = s.world.clone();
+    let orange = [1.0, 0.43, 0.0];
+    let blue = [0.0, 0.43, 1.0];
+
+    let handle = s
+        .open_portal_with(
+            (cells[0], 0),
+            (cells[1], 2),
+            EdgeKind::Door,
+            &PortalStyle::tinted(orange, blue, 2.0),
+        )
+        .unwrap();
+    let tint_of = |s: &GameSession, c: CellId, e: usize| {
+        s.world.cell(c).edges[e]
+            .visuals
+            .frame_tint
+            .map(|t| (t.rgb, t.strength))
+    };
+    assert_eq!(tint_of(&s, cells[0], 0), Some((orange, 2.0)));
+    assert_eq!(tint_of(&s, cells[1], 2), Some((blue, 2.0)));
+    assert_eq!(
+        tint_of(&s, cells[0], 1),
+        None,
+        "the other walls of the cell keep their look"
+    );
+    // The packed GPU cells carry the tint and are reported for upload on the next step.
+    let packed = manifold_core::gpu::unpack_edge_visuals(&s.gpu_cells[cells[0] as usize], 0);
+    assert!(packed.frame_tint.is_some());
+    let out = s.step(&idle(), 1.0 / 60.0);
+    assert!(out.dirty_cells.contains(&cells[0]) && out.dirty_cells.contains(&cells[1]));
+
+    s.close_portal(handle).unwrap();
+    assert_eq!(s.world, original, "closing restores the walls' previous look");
+}
