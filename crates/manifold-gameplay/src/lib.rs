@@ -4230,8 +4230,9 @@ impl GameSession {
 
 /// Top-level trait implemented by games built on Manifold Engine.
 ///
-/// Each frame `manifold_app::tick_game` calls [`ManifoldGame::before_step`], then
-/// [`GameSession::step`], then [`ManifoldGame::on_tick`], then
+/// Each frame `manifold_app::tick_game` calls [`ManifoldGame::before_step_players`] (by
+/// default [`ManifoldGame::before_step`] with player 0's input), then
+/// [`GameSession::step_players`], then [`ManifoldGame::on_tick`], then
 /// [`ManifoldGame::on_level_loaded`] if [`ManifoldGame::world_generation`] changed; the app
 /// then uploads the changed cells and draws. `step` simulates nothing unless the status is
 /// [`GameStatus::Playing`], but `before_step` and `on_tick` run on every frame (paused, in a
@@ -4245,6 +4246,16 @@ pub trait ManifoldGame {
     /// [`PlayerInput::fire_held`]), change or cancel what the session will see, and edit the
     /// session (spawn NPCs, change cells) before it is simulated.
     fn before_step(&mut self, _input: &mut PlayerInput, _dt: f32) {}
+    /// Local multiplayer form of [`ManifoldGame::before_step`]: `inputs[i]` is player `i`'s
+    /// input for this frame (one entry per player in the session, at least one), and what is
+    /// left in it after this call is what [`GameSession::step_players`] sees. The default calls
+    /// `before_step` with player 0's input only, so a single-player game needs nothing new;
+    /// override this one instead of `before_step` to see or rewrite the guests' inputs.
+    fn before_step_players(&mut self, inputs: &mut [PlayerInput], dt: f32) {
+        if let Some(first) = inputs.first_mut() {
+            self.before_step(first, dt);
+        }
+    }
     /// Called once per frame after [`GameSession::step`] with the events it produced (none
     /// while the game is not `Playing`, but the call still happens).
     fn on_tick(&mut self, _events: &[GameEvent], _dt: f32) {}
