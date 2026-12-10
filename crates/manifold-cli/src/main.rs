@@ -1706,7 +1706,30 @@ fn cmd_playtest(args: &[String]) -> Result<(), String> {
 
     let script_path = script_path
         .ok_or("usage: manifold playtest --script <path.toml> [--out-dir out/playtest] (schema: manifold playtest --schema)")?;
-    let raw_script = fs::read_to_string(&script_path)
+    let report = run_playtest(&script_path, &out_dir, backend, size)?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).unwrap_or_default()
+    );
+    if !report.passed {
+        return Err(format!(
+            "playtest '{}' failed with {} assertion error(s)",
+            report.name,
+            report.failures.len()
+        ));
+    }
+    Ok(())
+}
+
+/// Run the playtest script at `script_path` and return its report. Failed assertions are in
+/// the report's `failures`; an `Err` means the script or its level could not be run.
+fn run_playtest(
+    script_path: &Path,
+    out_dir: &Path,
+    backend: BackendPreference,
+    size: (u32, u32),
+) -> Result<PlaytestReport, String> {
+    let raw_script = fs::read_to_string(script_path)
         .map_err(|e| format!("cannot read playtest script '{}': {e}", script_path.display()))?;
     let script = parse_playtest_script(&raw_script)
         .map_err(|e| format!("invalid playtest script '{}': {e}", script_path.display()))?;
@@ -2122,18 +2145,7 @@ fn cmd_playtest(args: &[String]) -> Result<(), String> {
         captured_shots,
         failures,
     };
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&report).unwrap_or_default()
-    );
-    if !report.passed {
-        return Err(format!(
-            "playtest '{}' failed with {} assertion error(s)",
-            report.name,
-            report.failures.len()
-        ));
-    }
-    Ok(())
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -2172,7 +2184,7 @@ mod tests {
     }
 
     #[test]
-    fn playtests_can_switch_weapons_reload_and_check_ammo() {
+    fn playtest_weapon_keys_parse_and_are_documented() {
         let raw = "name = \"t\"\nblueprint = \"x.toml\"\n\
             [[steps]]\ngive_weapon = \"smg\"\nfire_held = true\nframes = 30\n\
             [[steps]]\nreload = true\nequip_weapon = \"plasma\"\n\
@@ -2190,6 +2202,70 @@ mod tests {
             weapon_id: "smg".into(),
         });
         assert_eq!(tag, "WeaponReloadFinished:smg");
+    }
+
+    #[test]
+    fn playtests_can_switch_weapons_reload_and_check_ammo() {
+        let dir = std::env::temp_dir().join(format!("manifold_playtest_weapons_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let level = engine_root().join("assets/levels/euclidean_facility.toml");
+        let level = level.display().to_string().replace('\\', "/");
+        // Five SMG shots (one every 6 frames), a reload (1.6 s) from the 120-round reserve.
+        let steps = "[[steps]]\nlabel = \"spray\"\ngive_weapon = \"smg\"\nfire = true\n\
+            fire_held = true\nframes = 30\n\
+            [[steps]]\nlabel = \"reload\"\nreload = true\nframes = 120\n";
+        let run = |name: &str, extra_steps: &str, expect: &str| {
+            let path = dir.join(format!("{name}.toml"));
+            let text = format!(
+                "name = \"{name}\"\nblueprint = \"{level}\"\n{steps}{extra_steps}[expect]\n{expect}"
+            );
+            fs::write(&path, text).unwrap();
+            run_playtest(&path, &dir.join("shots"), BackendPreference::Auto, (64, 64)).unwrap()
+        };
+
+        let ok = run(
+            "smg",
+            "",
+            "weapon = \"smg\"\nammo = 30\nreserve_ammo = 115\n\
+             events = [\"WeaponFired:smg\", \"WeaponReloadStarted:smg\", \"WeaponReloadFinished:smg\"]\n",
+        );
+        assert!(ok.passed, "{:?}", ok.failures);
+        assert_eq!(
+            (ok.final_weapon.as_str(), ok.final_ammo, ok.final_reserve_ammo),
+            ("smg", 30, 115)
+        );
+        let shots = ok.recorded_events.iter().filter(|e| *e == "WeaponFired:smg").count();
+        assert_eq!(shots, 5);
+
+        let back = run(
+            "back_to_plasma",
+            "[[steps]]\nequip_weapon = \"plasma\"\n",
+            "weapon = \"plasma\"\nammo = 24\nreserve_ammo = 0\n",
+        );
+        assert!(back.passed, "{:?}", back.failures);
+        assert!(back.recorded_events.iter().any(|e| e == "WeaponEquipped:plasma"));
+
+        // Wrong expectations and unknown weapons are reported as failures.
+        let bad = run(
+            "bad",
+            "[[steps]]\ngive_weapon = \"bfg\"\n[[steps]]\nequip_weapon = \"railgun\"\n",
+            "weapon = \"plasma\"\nammo = 29\nreserve_ammo = 0\n",
+        );
+        assert!(!bad.passed);
+        for want in [
+            "give_weapon 'bfg' is not a built-in weapon",
+            "equip_weapon 'railgun' is not carried",
+            "expected weapon 'plasma' equipped, got 'smg'",
+            "expected ammo=29, got 30",
+            "expected reserve_ammo=0, got 115",
+        ] {
+            assert!(
+                bad.failures.iter().any(|f| f.contains(want)),
+                "missing failure '{want}' in {:?}",
+                bad.failures
+            );
+        }
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
