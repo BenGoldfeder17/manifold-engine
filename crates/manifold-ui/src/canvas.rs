@@ -9,6 +9,65 @@ pub struct UiCanvas {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+    /// Per-source-alpha blend tables for solid spans (see [`BlendLut`]), a few kept at once
+    /// because text and its shadow alternate between two alphas.
+    luts: Vec<BlendLut>,
+    next_lut: usize,
+}
+
+/// The per-destination-alpha terms of [`UiCanvas::blend_px`] for one source alpha, computed
+/// with exactly the same float operations, so a span blended through the table is bit-identical
+/// to blending each pixel with `blend_px`, without a division per pixel.
+struct BlendLut {
+    sa_u8: u8,
+    sa: f32,
+    da_rem: [f32; 256],
+    inv_out: [f32; 256],
+    out_alpha: [u8; 256],
+    /// `out_a <= 1e-5`: `blend_px` leaves the pixel untouched.
+    skip: [bool; 256],
+}
+
+impl BlendLut {
+    fn new(sa_u8: u8) -> Self {
+        let sa = sa_u8 as f32 / 255.0;
+        let mut lut = Self {
+            sa_u8,
+            sa,
+            da_rem: [0.0; 256],
+            inv_out: [0.0; 256],
+            out_alpha: [0; 256],
+            skip: [false; 256],
+        };
+        for d in 0..256usize {
+            let da = d as f32 / 255.0;
+            let out_a = sa + da * (1.0 - sa);
+            lut.skip[d] = out_a <= 1e-5;
+            lut.inv_out[d] = 1.0 / out_a;
+            lut.da_rem[d] = da * (1.0 - sa);
+            lut.out_alpha[d] = (out_a * 255.0).clamp(0.0, 255.0) as u8;
+        }
+        lut
+    }
+}
+
+const LUT_SLOTS: usize = 4;
+
+/// Signed distance from a pixel to a rounded rectangle's edge, given the pixel's offsets
+/// `dx`, `dy` past the inner (radius-shrunk) box: the same value as
+/// `dx.max(0).hypot(dy.max(0)) + dx.max(dy).min(0) - r`, with the square root taken only in
+/// the corners (`hypot(v, 0) == |v|` and adding `0.0` is exact, so the results are identical).
+#[inline]
+fn rounded_rect_dist(dx: f32, dy: f32, r: f32) -> f32 {
+    if dx <= 0.0 && dy <= 0.0 {
+        dx.max(dy) - r
+    } else if dy <= 0.0 {
+        dx - r
+    } else if dx <= 0.0 {
+        dy - r
+    } else {
+        dx.hypot(dy) - r
+    }
 }
 
 impl UiCanvas {
@@ -17,6 +76,76 @@ impl UiCanvas {
             width,
             height,
             rgba: vec![0u8; (width as usize) * (height as usize) * 4],
+            luts: Vec::with_capacity(LUT_SLOTS),
+            next_lut: 0,
+        }
+    }
+
+    fn lut_index(&mut self, sa: u8) -> usize {
+        if let Some(i) = self.luts.iter().position(|l| l.sa_u8 == sa) {
+            return i;
+        }
+        if self.luts.len() < LUT_SLOTS {
+            self.luts.push(BlendLut::new(sa));
+            return self.luts.len() - 1;
+        }
+        let i = self.next_lut;
+        self.next_lut = (self.next_lut + 1) % LUT_SLOTS;
+        self.luts[i] = BlendLut::new(sa);
+        i
+    }
+
+    /// Blend a solid colour over pixels `x0..x1` of row `y` (clipped to the canvas). Same
+    /// result as calling [`UiCanvas::blend_px`] on each pixel.
+    pub fn blend_span(&mut self, y: i32, x0: i32, x1: i32, col: [u8; 4]) {
+        if col[3] == 0 || y < 0 || y >= self.height as i32 {
+            return;
+        }
+        let x0 = x0.max(0);
+        let x1 = x1.min(self.width as i32);
+        if x0 >= x1 {
+            return;
+        }
+        let row = (y as usize) * (self.width as usize);
+        let start = (row + x0 as usize) * 4;
+        let end = (row + x1 as usize) * 4;
+        if col[3] == 255 {
+            for px in self.rgba[start..end].chunks_exact_mut(4) {
+                px.copy_from_slice(&col);
+            }
+            return;
+        }
+        let li = self.lut_index(col[3]);
+        let lut = &self.luts[li];
+        let sa = lut.sa;
+        let src = [col[0] as f32 * sa, col[1] as f32 * sa, col[2] as f32 * sa];
+        // Runs of identical destination pixels (flat panel interiors) give identical results,
+        // so the last result is reused.
+        let mut last_in: Option<[u8; 4]> = None;
+        let mut last_out = [0u8; 4];
+        for px in self.rgba[start..end].chunks_exact_mut(4) {
+            let d = px[3] as usize;
+            if d == 0 {
+                px.copy_from_slice(&col);
+                continue;
+            }
+            if lut.skip[d] {
+                continue;
+            }
+            let cur = [px[0], px[1], px[2], px[3]];
+            if last_in == Some(cur) {
+                px.copy_from_slice(&last_out);
+                continue;
+            }
+            let da_rem = lut.da_rem[d];
+            let inv = lut.inv_out[d];
+            for c in 0..3 {
+                let v = (src[c] + px[c] as f32 * da_rem) * inv;
+                px[c] = v.clamp(0.0, 255.0) as u8;
+            }
+            px[3] = lut.out_alpha[d];
+            last_in = Some(cur);
+            last_out = [px[0], px[1], px[2], px[3]];
         }
     }
 
@@ -68,9 +197,7 @@ impl UiCanvas {
         let x1 = (x + w).min(self.width as i32);
         let y1 = (y + h).min(self.height as i32);
         for py in y0..y1 {
-            for px in x0..x1 {
-                self.blend_px(px, py, col);
-            }
+            self.blend_span(py, x0, x1, col);
         }
     }
 
@@ -94,9 +221,7 @@ impl UiCanvas {
         for py in y0..y1 {
             let t = ((py - y) as f32 / denom).clamp(0.0, 1.0);
             let col = lerp_rgba(top, bot, t);
-            for px in x0..x1 {
-                self.blend_px(px, py, col);
-            }
+            self.blend_span(py, x0, x1, col);
         }
     }
 
@@ -128,7 +253,7 @@ impl UiCanvas {
             let dy = ((py as f32 + 0.5) - cy).abs() - hy;
             for px in x0..x1 {
                 let dx = ((px as f32 + 0.5) - cx).abs() - hx;
-                let dist = (dx.max(0.0).hypot(dy.max(0.0))) + dx.max(dy).min(0.0) - r;
+                let dist = rounded_rect_dist(dx, dy, r);
                 let cov = (0.5 - dist).clamp(0.0, 1.0);
                 if cov > 0.002 {
                     let t = ((px - x) as f32 / w_denom).clamp(0.0, 1.0);
@@ -170,18 +295,25 @@ impl UiCanvas {
             let t = ((py - y) as f32 / h_denom).clamp(0.0, 1.0);
             let col = lerp_rgba(top, bot, t);
             let dy = ((py as f32 + 0.5) - cy).abs() - hy;
+            // Fully covered pixels are collected into runs and blended as spans.
+            let mut run_start: Option<i32> = None;
             for px in x0..x1 {
                 let dx = ((px as f32 + 0.5) - cx).abs() - hx;
-                if dx <= 0.0 && dy <= 0.0 && dx.max(dy) - r <= -0.5 {
-                    // Fully inside: no edge coverage to compute.
-                    self.blend_px(px, py, col);
+                let dist = rounded_rect_dist(dx, dy, r);
+                let cov = (0.5 - dist).clamp(0.0, 1.0);
+                if cov >= 1.0 {
+                    run_start.get_or_insert(px);
                     continue;
                 }
-                let dist = (dx.max(0.0).hypot(dy.max(0.0))) + dx.max(dy).min(0.0) - r;
-                let cov = (0.5 - dist).clamp(0.0, 1.0);
+                if let Some(s) = run_start.take() {
+                    self.blend_span(py, s, px, col);
+                }
                 if cov > 0.002 {
                     self.blend_px_cov(px, py, col, cov);
                 }
+            }
+            if let Some(s) = run_start {
+                self.blend_span(py, s, x1, col);
             }
         }
     }
@@ -223,7 +355,7 @@ impl UiCanvas {
                     px = (right_band).max(px + 1);
                     continue;
                 }
-                let dist = (dx.max(0.0).hypot(dy.max(0.0))) + dx.max(dy).min(0.0) - r;
+                let dist = rounded_rect_dist(dx, dy, r);
                 if dist > 1.0 || dist < -(thickness + 1.0) {
                     px += 1;
                     continue;
@@ -317,15 +449,30 @@ impl UiCanvas {
         let y0 = ((cy - r - 1.5).floor() as i32).max(0);
         let x1 = ((cx + r + 1.5).ceil() as i32).min(self.width as i32);
         let y1 = ((cy + r + 1.5).ceil() as i32).min(self.height as i32);
+        // Pixels this far inside are certainly fully covered (`hypot - r <= -0.5`); the small
+        // margin keeps rounding from ever changing the result.
+        let safe = (r - 0.51).max(0.0);
+        let safe2 = safe * safe;
         for py in y0..y1 {
             let dy = py as f32 + 0.5 - cy;
+            let mut run_start: Option<i32> = None;
             for px in x0..x1 {
                 let dx = px as f32 + 0.5 - cx;
+                if safe > 0.0 && dx * dx + dy * dy < safe2 {
+                    run_start.get_or_insert(px);
+                    continue;
+                }
+                if let Some(s) = run_start.take() {
+                    self.blend_span(py, s, px, col);
+                }
                 let dist = dx.hypot(dy) - r;
                 let cov = (0.5 - dist).clamp(0.0, 1.0);
                 if cov > 0.002 {
                     self.blend_px_cov(px, py, col, cov);
                 }
+            }
+            if let Some(s) = run_start {
+                self.blend_span(py, s, x1, col);
             }
         }
     }
@@ -339,10 +486,16 @@ impl UiCanvas {
         let y0 = ((cy - r - half_t - 1.5).floor() as i32).max(0);
         let x1 = ((cx + r + half_t + 1.5).ceil() as i32).min(self.width as i32);
         let y1 = ((cy + r + half_t + 1.5).ceil() as i32).min(self.height as i32);
+        // Pixels well inside the ring are never touched (their coverage is below zero).
+        let hole = (r - half_t - 1.5).max(0.0);
+        let hole2 = hole * hole;
         for py in y0..y1 {
             let dy = py as f32 + 0.5 - cy;
             for px in x0..x1 {
                 let dx = px as f32 + 0.5 - cx;
+                if dx * dx + dy * dy < hole2 {
+                    continue;
+                }
                 let dist = (dx.hypot(dy) - r).abs() - half_t;
                 let cov = (0.5 - dist).clamp(0.0, 1.0);
                 if cov > 0.002 {
@@ -722,5 +875,165 @@ fn glyph_5x8(ch: char) -> [u8; 8] {
         '·' | '•' => [0, 0, 0, 0b00100, 0b00100, 0, 0, 0],
         'Ö' | 'ö' => [0b01010, 0, 0b01110, 0b10001, 0b10001, 0b10001, 0b01110, 0],
         _ => [0; 8],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The drawing code as it was before the span fast paths: every pixel through
+    /// `blend_px` / `blend_px_cov` with the full distance formula.
+    mod reference {
+        use super::UiCanvas;
+
+        pub fn fill_rect(c: &mut UiCanvas, x: i32, y: i32, w: i32, h: i32, col: [u8; 4]) {
+            if w <= 0 || h <= 0 || col[3] == 0 {
+                return;
+            }
+            for py in y.max(0)..(y + h).min(c.height as i32) {
+                for px in x.max(0)..(x + w).min(c.width as i32) {
+                    c.blend_px(px, py, col);
+                }
+            }
+        }
+
+        pub fn fill_vgrad_rounded_rect(
+            c: &mut UiCanvas,
+            x: i32,
+            y: i32,
+            w: i32,
+            h: i32,
+            radius: f32,
+            top: [u8; 4],
+            bot: [u8; 4],
+        ) {
+            let r = radius.min(w as f32 * 0.5).min(h as f32 * 0.5).max(0.0);
+            let cx = x as f32 + w as f32 * 0.5;
+            let cy = y as f32 + h as f32 * 0.5;
+            let hx = w as f32 * 0.5 - r;
+            let hy = h as f32 * 0.5 - r;
+            let h_denom = (h - 1).max(1) as f32;
+            for py in (y - 1).max(0)..(y + h + 1).min(c.height as i32) {
+                let t = ((py - y) as f32 / h_denom).clamp(0.0, 1.0);
+                let col = super::lerp_rgba(top, bot, t);
+                let dy = ((py as f32 + 0.5) - cy).abs() - hy;
+                for px in (x - 1).max(0)..(x + w + 1).min(c.width as i32) {
+                    let dx = ((px as f32 + 0.5) - cx).abs() - hx;
+                    let dist = (dx.max(0.0).hypot(dy.max(0.0))) + dx.max(dy).min(0.0) - r;
+                    let cov = (0.5 - dist).clamp(0.0, 1.0);
+                    if cov > 0.002 {
+                        c.blend_px_cov(px, py, col, cov);
+                    }
+                }
+            }
+        }
+
+        pub fn fill_circle_aa(c: &mut UiCanvas, cx: f32, cy: f32, r: f32, col: [u8; 4]) {
+            for py in ((cy - r - 1.5).floor() as i32).max(0)..((cy + r + 1.5).ceil() as i32).min(c.height as i32) {
+                let dy = py as f32 + 0.5 - cy;
+                for px in ((cx - r - 1.5).floor() as i32).max(0)..((cx + r + 1.5).ceil() as i32).min(c.width as i32) {
+                    let dx = px as f32 + 0.5 - cx;
+                    let cov = (0.5 - (dx.hypot(dy) - r)).clamp(0.0, 1.0);
+                    if cov > 0.002 {
+                        c.blend_px_cov(px, py, col, cov);
+                    }
+                }
+            }
+        }
+
+        pub fn stroke_circle_aa(c: &mut UiCanvas, cx: f32, cy: f32, r: f32, t: f32, col: [u8; 4]) {
+            let half_t = (t * 0.5).max(0.5);
+            for py in ((cy - r - half_t - 1.5).floor() as i32).max(0)..((cy + r + half_t + 1.5).ceil() as i32).min(c.height as i32) {
+                let dy = py as f32 + 0.5 - cy;
+                for px in ((cx - r - half_t - 1.5).floor() as i32).max(0)..((cx + r + half_t + 1.5).ceil() as i32).min(c.width as i32) {
+                    let dx = px as f32 + 0.5 - cx;
+                    let cov = (0.5 - ((dx.hypot(dy) - r).abs() - half_t)).clamp(0.0, 1.0);
+                    if cov > 0.002 {
+                        c.blend_px_cov(px, py, col, cov);
+                    }
+                }
+            }
+        }
+
+        pub fn stroke_rounded_rect(c: &mut UiCanvas, x: i32, y: i32, w: i32, h: i32, radius: f32, t: f32, col: [u8; 4]) {
+            let r = radius.min(w as f32 * 0.5).min(h as f32 * 0.5).max(0.0);
+            let cx = x as f32 + w as f32 * 0.5;
+            let cy = y as f32 + h as f32 * 0.5;
+            let hx = w as f32 * 0.5 - r;
+            let hy = h as f32 * 0.5 - r;
+            let pad = t.ceil() as i32 + 1;
+            for py in (y - pad).max(0)..(y + h + pad).min(c.height as i32) {
+                let dy = ((py as f32 + 0.5) - cy).abs() - hy;
+                for px in (x - pad).max(0)..(x + w + pad).min(c.width as i32) {
+                    let dx = ((px as f32 + 0.5) - cx).abs() - hx;
+                    let dist = (dx.max(0.0).hypot(dy.max(0.0))) + dx.max(dy).min(0.0) - r;
+                    if dist > 1.0 || dist < -(t + 1.0) {
+                        continue;
+                    }
+                    let cov = (0.5 - dist).clamp(0.0, 1.0).min((0.5 + dist + t).clamp(0.0, 1.0));
+                    if cov > 0.002 {
+                        c.blend_px_cov(px, py, col, cov);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Deterministic pseudo-random sequence for shape parameters.
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u32 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.0 >> 33) as u32
+        }
+        fn range(&mut self, lo: i32, hi: i32) -> i32 {
+            lo + (self.next() % (hi - lo) as u32) as i32
+        }
+        fn col(&mut self) -> [u8; 4] {
+            let a = [0u8, 3, 52, 128, 178, 200, 234, 250, 255][(self.next() % 9) as usize];
+            [self.next() as u8, self.next() as u8, self.next() as u8, a]
+        }
+    }
+
+    #[test]
+    fn fast_paths_draw_exactly_what_per_pixel_blending_draws() {
+        let (w, h) = (257u32, 181u32);
+        let mut fast = UiCanvas::new(w, h);
+        let mut slow = UiCanvas::new(w, h);
+        let mut rng = Lcg(7);
+        for i in 0..400 {
+            let (x, y) = (rng.range(-40, w as i32), rng.range(-40, h as i32));
+            let (bw, bh) = (rng.range(1, 160), rng.range(1, 120));
+            let radius = rng.range(0, 30) as f32 * 0.5;
+            let (c1, c2) = (rng.col(), rng.col());
+            match i % 5 {
+                0 => {
+                    fast.fill_rect(x, y, bw, bh, c1);
+                    reference::fill_rect(&mut slow, x, y, bw, bh, c1);
+                }
+                1 => {
+                    fast.fill_vgrad_rounded_rect(x, y, bw, bh, radius, c1, c2);
+                    reference::fill_vgrad_rounded_rect(&mut slow, x, y, bw, bh, radius, c1, c2);
+                }
+                2 => {
+                    let r = rng.range(1, 60) as f32 * 0.7;
+                    fast.fill_circle_aa(x as f32 + 0.3, y as f32 + 0.6, r, c1);
+                    reference::fill_circle_aa(&mut slow, x as f32 + 0.3, y as f32 + 0.6, r, c1);
+                }
+                3 => {
+                    let r = rng.range(1, 60) as f32 * 0.7;
+                    let t = rng.range(1, 6) as f32 * 0.6;
+                    fast.stroke_circle_aa(x as f32 + 0.5, y as f32 + 0.25, r, t, c1);
+                    reference::stroke_circle_aa(&mut slow, x as f32 + 0.5, y as f32 + 0.25, r, t, c1);
+                }
+                _ => {
+                    let t = rng.range(1, 5) as f32 * 0.5;
+                    fast.stroke_rounded_rect(x, y, bw, bh, radius, t, c1);
+                    reference::stroke_rounded_rect(&mut slow, x, y, bw, bh, radius, t, c1);
+                }
+            }
+            assert!(fast.rgba == slow.rgba, "canvases differ after shape {i}");
+        }
     }
 }

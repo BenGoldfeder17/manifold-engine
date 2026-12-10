@@ -378,6 +378,8 @@ pub struct UiController {
     pub control_rows: Vec<(String, String)>,
     /// First visible row of the Level Manager list.
     level_scroll: usize,
+    /// First visible item of the current Codex tab (quests, or NPC cards two per row).
+    codex_scroll: usize,
     dragging_slider: Option<(usize, i32, i32)>,
     overlay_cache: Option<OverlayCache>,
     overlay_redraws: u64,
@@ -413,12 +415,14 @@ impl UiController {
     pub fn open_codex(&mut self) {
         self.screen = UiScreen::Codex;
         self.selected = 0;
+        self.codex_scroll = 0;
         self.dragging_slider = None;
     }
 
     pub fn close_menu(&mut self) {
         self.screen = UiScreen::InGame;
         self.selected = 0;
+        self.codex_scroll = 0;
         self.dragging_slider = None;
     }
 
@@ -446,10 +450,55 @@ impl UiController {
     /// Process a UI navigation input and return an optional [`UiCommand`] to execute.
     pub fn handle_nav(&mut self, nav: UiNav, ctx: &UiRenderContext) -> Option<UiCommand> {
         let cmd = self.handle_nav_inner(nav, ctx);
-        if self.screen == UiScreen::LevelSelect {
-            self.keep_level_visible(ctx.levels.len());
+        match self.screen {
+            UiScreen::LevelSelect => self.keep_level_visible(ctx.levels.len()),
+            UiScreen::Codex => self.keep_codex_visible(ctx),
+            _ => {}
         }
         cmd
+    }
+
+    /// Mouse wheel over an open menu: `lines > 0` (wheel up) moves the selection up in the
+    /// scrolling lists (Codex, Level Manager), one item per line.
+    pub fn handle_scroll(&mut self, lines: f32, ctx: &UiRenderContext) {
+        if !matches!(self.screen, UiScreen::Codex | UiScreen::LevelSelect) || !lines.is_finite() {
+            return;
+        }
+        let steps = lines.round().clamp(-50.0, 50.0) as i32;
+        let count = self.item_count(ctx).max(1);
+        let sel = (self.selected as i32 - steps).clamp(0, count as i32 - 1);
+        self.selected = sel as usize;
+        match self.screen {
+            UiScreen::LevelSelect => self.keep_level_visible(ctx.levels.len()),
+            _ => self.keep_codex_visible(ctx),
+        }
+    }
+
+    /// Number of items in the open Codex tab.
+    fn codex_len(&self, ctx: &UiRenderContext) -> usize {
+        if self.codex_tab == 0 { ctx.quests.len() } else { ctx.npcs.len() }
+    }
+
+    /// Scroll the open Codex tab so the selected quest or NPC card is visible.
+    fn keep_codex_visible(&mut self, ctx: &UiRenderContext) {
+        let (visible, per_row) = codex_window(self.codex_tab);
+        let count = self.codex_len(ctx);
+        self.selected = self.selected.min(count.saturating_sub(1));
+        if count <= visible {
+            self.codex_scroll = 0;
+            return;
+        }
+        let rows_visible = visible / per_row;
+        let total_rows = count.div_ceil(per_row);
+        let sel_row = self.selected / per_row;
+        let mut first = self.codex_scroll / per_row;
+        if sel_row < first {
+            first = sel_row;
+        } else if sel_row >= first + rows_visible {
+            first = sel_row + 1 - rows_visible;
+        }
+        first = first.min(total_rows - rows_visible);
+        self.codex_scroll = first * per_row;
     }
 
     fn handle_nav_inner(&mut self, nav: UiNav, ctx: &UiRenderContext) -> Option<UiCommand> {
@@ -593,6 +642,7 @@ impl UiController {
                 },
                 UiScreen::Codex => {
                     self.codex_tab = 1 - self.codex_tab.min(1);
+                    self.selected = 0;
                     None
                 }
                 UiScreen::LevelSelect => {
@@ -687,7 +737,14 @@ impl UiController {
                     }
                 }
             }
-            UiScreen::Codex | UiScreen::Controls => {}
+            UiScreen::Codex => {
+                let count = self.codex_len(ctx);
+                let rects = codex_item_rects(w as i32, h as i32, s, self.codex_tab, count, self.codex_scroll);
+                if let Some((i, _)) = rects.into_iter().find(|(_, r)| r.contains(px, py)) {
+                    self.selected = i;
+                }
+            }
+            UiScreen::Controls => {}
         }
         None
     }
@@ -748,13 +805,15 @@ impl UiController {
             }
             UiScreen::Codex => {
                 let tabs = codex_tab_rects(w as i32, h as i32, s);
-                if tabs[0].contains(px, py) {
-                    self.codex_tab = 0;
-                    return None;
-                }
-                if tabs[1].contains(px, py) {
-                    self.codex_tab = 1;
-                    return None;
+                for tab in 0..2 {
+                    if tabs[tab].contains(px, py) {
+                        if self.codex_tab != tab {
+                            self.codex_tab = tab;
+                            self.selected = 0;
+                            self.codex_scroll = 0;
+                        }
+                        return None;
+                    }
                 }
                 if tabs[2].contains(px, py) {
                     self.close_menu();
@@ -819,7 +878,7 @@ impl UiController {
         match self.screen {
             UiScreen::InGame => 0,
             UiScreen::PauseMenu => 8,
-            UiScreen::Codex => 2,
+            UiScreen::Codex => self.codex_len(ctx).max(1),
             UiScreen::LevelSelect => ctx.levels.len().max(1),
             UiScreen::Settings => 13,
             UiScreen::Controls => 1,
@@ -892,7 +951,9 @@ impl UiController {
             c.fill_vgrad_rect(0, 0, w as i32, h as i32, [4, 8, 16, 178], [6, 10, 18, 206]);
             match self.screen {
                 UiScreen::PauseMenu => draw_pause_menu(&mut c, ctx, self.selected, s),
-                UiScreen::Codex => draw_codex_screen(&mut c, ctx, self.codex_tab, s),
+                UiScreen::Codex => {
+                    draw_codex_screen(&mut c, ctx, self.codex_tab, self.selected, self.codex_scroll, s)
+                }
                 UiScreen::LevelSelect => {
                     draw_level_select(&mut c, ctx, self.selected, self.level_scroll, s)
                 }
@@ -1905,7 +1966,52 @@ fn codex_tab_rects(w: i32, h: i32, s: i32) -> [Rect; 3] {
     ]
 }
 
-fn draw_codex_screen(c: &mut UiCanvas, ctx: &UiRenderContext, tab: usize, s: i32) {
+/// `(items visible at once, items per row)` for a Codex tab: 4 quest cards, or 6 NPC cards
+/// in two columns.
+fn codex_window(tab: usize) -> (usize, usize) {
+    if tab == 0 { (4, 1) } else { (6, 2) }
+}
+
+/// Card rectangles of the visible Codex items as `(item index, rect)`, starting at `scroll`.
+fn codex_item_rects(w: i32, h: i32, s: i32, tab: usize, count: usize, scroll: usize) -> Vec<(usize, Rect)> {
+    let mw = (410 * s).min(w - 24 * s);
+    let mh = (224 * s).min(h - 24 * s);
+    let mx = (w - mw) / 2;
+    let my = (h - mh) / 2;
+    let body_x = mx + 12 * s;
+    let body_y = my + 48 * s;
+    let body_w = mw - 24 * s;
+    let (visible, per_row) = codex_window(tab);
+    let first = scroll.min(count.saturating_sub(1));
+    (first..count.min(first + visible))
+        .map(|i| {
+            let slot = (i - first) as i32;
+            let rect = if per_row == 1 {
+                Rect { x: body_x, y: body_y + slot * 34 * s, w: body_w, h: 30 * s }
+            } else {
+                let gap = 6 * s;
+                let card_w = (body_w - gap) / 2;
+                let card_h = 46 * s;
+                Rect {
+                    x: body_x + (slot % 2) * (card_w + gap),
+                    y: body_y + (slot / 2) * (card_h + gap),
+                    w: card_w,
+                    h: card_h,
+                }
+            };
+            (i, rect)
+        })
+        .collect()
+}
+
+fn draw_codex_screen(
+    c: &mut UiCanvas,
+    ctx: &UiRenderContext,
+    tab: usize,
+    selected: usize,
+    scroll: usize,
+    s: i32,
+) {
     let w = c.width as i32;
     let h = c.height as i32;
     let sub_s = (s - 1).max(1);
@@ -1957,6 +2063,17 @@ fn draw_codex_screen(c: &mut UiCanvas, ctx: &UiRenderContext, tab: usize, s: i32
     let body_y = my + 48 * s;
     let body_w = mw - 24 * s;
 
+    // Scroll position when the tab holds more than fits.
+    let count = if tab == 0 { ctx.quests.len() } else { ctx.npcs.len() };
+    let rects = codex_item_rects(w, h, s, tab, count, scroll);
+    if let (Some((first, _)), Some((last, _))) = (rects.first(), rects.last())
+        && (*first > 0 || last + 1 < count)
+    {
+        let more = format!("{}-{} of {} [UP/DOWN]", first + 1, last + 1, count);
+        let tw = UiCanvas::measure_text(&more, sub_s);
+        c.draw_text_crisp(mx + mw - tw - 14 * s, my + 31 * s, &more, sub_s, [152, 198, 228, 215], false);
+    }
+
     if tab == 0 {
         // Tab 0: Quests & Inventory
         if ctx.quests.is_empty() {
@@ -1970,11 +2087,21 @@ fn draw_codex_screen(c: &mut UiCanvas, ctx: &UiRenderContext, tab: usize, s: i32
                 true,
             );
         } else {
-            for (qi, q) in ctx.quests.iter().take(4).enumerate() {
-                let qy = body_y + qi as i32 * 34 * s;
+            for &(qi, r) in &rects {
+                let q = &ctx.quests[qi];
+                let qy = r.y;
                 let accent = if q.completed { [64, 232, 158] } else { [252, 204, 78] };
-                c.fill_rounded_rect(body_x, qy, body_w, 30 * s, 5.0 * s as f32, [12, 20, 32, 205]);
-                c.stroke_rounded_rect(body_x, qy, body_w, 30 * s, 5.0 * s as f32, 1.1, [accent[0], accent[1], accent[2], 190]);
+                let is_sel = qi == selected && count > 1;
+                c.fill_rounded_rect(body_x, qy, body_w, 30 * s, 5.0 * s as f32, if is_sel { [22, 40, 60, 225] } else { [12, 20, 32, 205] });
+                c.stroke_rounded_rect(
+                    body_x,
+                    qy,
+                    body_w,
+                    30 * s,
+                    5.0 * s as f32,
+                    if is_sel { 2.0 } else { 1.1 },
+                    [accent[0], accent[1], accent[2], if is_sel { 255 } else { 190 }],
+                );
                 c.fill_rounded_rect(body_x + 3 * s, qy + 4 * s, 2 * s, 22 * s, s as f32, [accent[0], accent[1], accent[2], 245]);
 
                 c.draw_text_crisp(
@@ -2027,20 +2154,23 @@ fn draw_codex_screen(c: &mut UiCanvas, ctx: &UiRenderContext, tab: usize, s: i32
         );
     } else {
         // Tab 1: Live NPC Directory (2-column grid of NPC portrait cards!)
-        let cols = 2;
-        let gap = 6 * s;
-        let card_w = (body_w - gap) / cols;
-        let card_h = 46 * s;
         if ctx.npcs.is_empty() {
             c.draw_text_crisp(body_x + 8 * s, body_y + 10 * s, "No NPCs present in this world.", sub_s, [190, 210, 230, 225], true);
         } else {
-            for (ni, npc) in ctx.npcs.iter().take(6).enumerate() {
-                let col = (ni as i32) % cols;
-                let row = (ni as i32) / cols;
-                let cx = body_x + col * (card_w + gap);
-                let cy = body_y + row * (card_h + gap);
-                c.fill_rounded_rect(cx, cy, card_w, card_h, 5.0 * s as f32, [12, 20, 32, 212]);
-                c.stroke_rounded_rect(cx, cy, card_w, card_h, 5.0 * s as f32, 1.1, [npc.portrait_color[0], npc.portrait_color[1], npc.portrait_color[2], 185]);
+            for &(ni, r) in &rects {
+                let npc = &ctx.npcs[ni];
+                let (cx, cy, card_w, card_h) = (r.x, r.y, r.w, r.h);
+                let is_sel = ni == selected && count > 1;
+                c.fill_rounded_rect(cx, cy, card_w, card_h, 5.0 * s as f32, if is_sel { [22, 38, 58, 228] } else { [12, 20, 32, 212] });
+                c.stroke_rounded_rect(
+                    cx,
+                    cy,
+                    card_w,
+                    card_h,
+                    5.0 * s as f32,
+                    if is_sel { 2.0 } else { 1.1 },
+                    [npc.portrait_color[0], npc.portrait_color[1], npc.portrait_color[2], if is_sel { 255 } else { 185 }],
+                );
 
                 let psz = 34 * s;
                 c.draw_npc_portrait(cx + 6 * s, cy + 6 * s, psz, npc.portrait_color, npc.disposition_color, &npc.role_label);
@@ -2616,6 +2746,44 @@ fn draw_custom_element(c: &mut UiCanvas, el: &UiCustomElement, s: i32) {
 mod tests {
     use super::*;
 
+    /// Per-part timing probe for the HUD (run with `--ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn hud_part_timing() {
+        let n = 50;
+        let time = |name: &str, f: &mut dyn FnMut(&mut UiCanvas)| {
+            let mut c = UiCanvas::new(1280, 720);
+            let t0 = std::time::Instant::now();
+            for _ in 0..n {
+                f(&mut c);
+            }
+            println!("{name}: {:.3} ms", t0.elapsed().as_secs_f64() * 1000.0 / n as f64);
+        };
+        let mm = UiMinimapSnapshot {
+            cells: (0..25)
+                .map(|i| UiMinimapCell {
+                    dx: (i % 5) as f32 - 2.0,
+                    dy: (i / 5) as f32 - 2.0,
+                    is_exit: false,
+                    is_open_sky: false,
+                })
+                .collect(),
+            ..UiMinimapSnapshot::default()
+        };
+        time("glass panel 460x60", &mut |c| c.draw_glass_panel(20, 20, 460, 60, 12.0, [68, 198, 255], 178));
+        time("glass panel 272x88", &mut |c| c.draw_glass_panel(20, 600, 272, 88, 12.0, [68, 198, 255], 188));
+        time("compass", &mut |c| draw_compass_strip(c, 640, 20, 260, 32, 0.3, false, 2));
+        time("minimap", &mut |c| draw_minimap_radar(c, 1120, 20, 140, &mm, 1));
+        time("text 40 chars s2", &mut |c| c.draw_text_crisp(30, 30, "Aether Euclidean Research Facility HUD.", 2, [244, 250, 255, 250], true));
+        time("text 40 chars s1", &mut |c| c.draw_text_crisp(30, 30, "INTERACT [E] WITH 3D ARTIFACTS OR REACH.", 1, [244, 250, 255, 250], true));
+        time("reticle lines", &mut |c| {
+            for i in 0..4 {
+                c.draw_line_aa(630.0 + i as f32, 360.0, 640.0, 360.0, 2.4, [232, 246, 255, 210]);
+            }
+        });
+        time("full hud", &mut |c| draw_ingame_hud(c, &UiRenderContext { minimap: Some(mm.clone()), ..UiRenderContext::default() }, 2));
+    }
+
     /// Timing probe for the CPU overlay (run with `--ignored --nocapture`).
     #[test]
     #[ignore]
@@ -3044,5 +3212,110 @@ mod tests {
         let _ = ui.render_rgba_cached(&ctx2, 640, 360);
         let _ = ui.render_rgba_cached(&ctx2, 800, 450);
         assert_eq!(ui.overlay_redraw_count(), 4);
+    }
+}
+
+#[cfg(test)]
+mod codex_scroll_tests {
+    use super::*;
+
+    fn quests(n: usize) -> Vec<UiQuestSummary> {
+        (0..n)
+            .map(|i| UiQuestSummary {
+                id: format!("q{i}"),
+                title: format!("Quest {i}"),
+                objective: format!("Do thing {i}"),
+                completed: i % 3 == 0,
+                reward_item: None,
+            })
+            .collect()
+    }
+
+    fn npcs(n: usize) -> Vec<UiNpcSummary> {
+        (0..n)
+            .map(|i| UiNpcSummary {
+                id: format!("npc{i}"),
+                name: format!("NPC {i}"),
+                title: String::new(),
+                faction: "Test".into(),
+                role_label: "Villager".into(),
+                disposition_label: "Friendly".into(),
+                disposition_color: [60, 220, 150],
+                portrait_color: [60, 160, 240],
+                behavior_label: "Idle".into(),
+                distance_cells: Some(i as f32),
+                talked: false,
+                has_quest: false,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn quest_journal_scrolls_to_reach_every_quest() {
+        let (w, h) = (1280i32, 720i32);
+        let s = ui_scale(h as u32);
+        let ctx = UiRenderContext {
+            quests: quests(9),
+            ..UiRenderContext::default()
+        };
+        let mut ui = UiController::new();
+        ui.handle_nav(UiNav::ToggleCodex, &ctx);
+        assert_eq!((ui.screen, ui.codex_tab), (UiScreen::Codex, 0));
+        for _ in 0..8 {
+            ui.handle_nav(UiNav::Down, &ctx);
+        }
+        assert_eq!(ui.selected, 8, "the last quest can be selected");
+        let rects = codex_item_rects(w, h, s, 0, 9, ui.codex_scroll);
+        assert_eq!(rects.len(), 4);
+        assert_eq!(rects.last().unwrap().0, 8, "and is on screen");
+        // Every visible card sits above the inventory strip.
+        let mh = (224 * s).min(h - 24 * s);
+        let inv_y = (h - mh) / 2 + mh - 42 * s;
+        for (_, r) in &rects {
+            assert!(r.y + r.h <= inv_y, "{r:?} overlaps the inventory strip at {inv_y}");
+        }
+        // The wheel scrolls back up one item per line, and the drawing changes with it.
+        let at_bottom = ui.render_rgba(&ctx, w as u32, h as u32);
+        ui.handle_scroll(8.0, &ctx);
+        assert_eq!((ui.selected, ui.codex_scroll), (0, 0));
+        assert_ne!(ui.render_rgba(&ctx, w as u32, h as u32), at_bottom);
+        // Hovering a card selects it.
+        ui.handle_scroll(-5.0, &ctx);
+        let rects = codex_item_rects(w, h, s, 0, 9, ui.codex_scroll);
+        let (idx, r) = rects[0];
+        ui.handle_pointer_move((r.x + 30) as f32, (r.y + 5) as f32, w as u32, h as u32, &ctx);
+        assert_eq!(ui.selected, idx);
+    }
+
+    #[test]
+    fn npc_directory_scrolls_by_rows_of_two() {
+        let ctx = UiRenderContext {
+            npcs: npcs(11),
+            ..UiRenderContext::default()
+        };
+        let mut ui = UiController::new();
+        ui.open_codex();
+        ui.handle_nav(UiNav::Right, &ctx);
+        assert_eq!(ui.codex_tab, 1);
+        for _ in 0..10 {
+            ui.handle_nav(UiNav::Down, &ctx);
+        }
+        assert_eq!(ui.selected, 10);
+        // Rows of two: items 6..=10 are the last three rows (the third has one card).
+        assert_eq!(ui.codex_scroll, 6);
+        let rects = codex_item_rects(1280, 720, 2, 1, 11, ui.codex_scroll);
+        assert_eq!(rects.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [6, 7, 8, 9, 10]);
+        // Left switches tab and resets the list.
+        ui.handle_nav(UiNav::Left, &ctx);
+        assert_eq!((ui.codex_tab, ui.selected, ui.codex_scroll), (0, 0, 0));
+        // Short lists never scroll.
+        let short = UiRenderContext {
+            npcs: npcs(3),
+            ..UiRenderContext::default()
+        };
+        ui.handle_nav(UiNav::Right, &short);
+        ui.handle_nav(UiNav::Down, &short);
+        ui.handle_nav(UiNav::Down, &short);
+        assert_eq!((ui.selected, ui.codex_scroll), (2, 0));
     }
 }

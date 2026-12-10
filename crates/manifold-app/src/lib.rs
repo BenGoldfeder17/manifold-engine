@@ -1148,7 +1148,7 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
             }
         };
         let info = adapter.get_info();
-        let limits = wgpu::Limits::default().using_resolution(adapter.limits());
+        let limits = manifold_render::required_limits(&adapter);
         let (device, queue) = match pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
                 label: Some("manifold-window-device"),
@@ -1293,7 +1293,13 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
                     MouseScrollDelta::LineDelta(_, ly) => ly,
                     MouseScrollDelta::PixelDelta(pos) => (pos.y as f32) / 40.0,
                 };
-                self.scroll_delta += y;
+                if self.ui.is_menu_open() {
+                    // Scroll the Codex and Level Manager lists instead of zooming.
+                    let ctx = self.build_ui_context();
+                    self.ui.handle_scroll(y, &ctx);
+                } else {
+                    self.scroll_delta += y;
+                }
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(code) = event.physical_key {
