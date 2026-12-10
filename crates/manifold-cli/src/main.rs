@@ -123,7 +123,7 @@ fn subcommand_usage(cmd: &str) -> Option<String> {
         "playtest" => "manifold playtest --script <file.toml> [--out-dir out/playtest] [--size WxH] [--backend ...]\n  Run a scripted playtest; prints a JSON report and exits 1 if an assertion fails.\n  Unknown keys in the script are errors. See the schema in `manifold playtest --schema`.".to_string(),
         "map" => format!("manifold map [WORLD SOURCE] [--out out/map.png] [--size <px>] [--depth <n>]\n  Render the unfolded topology map.\n{WORLD_FLAGS}"),
         "agree" => format!("manifold agree [WORLD SOURCE] [--backend auto|vulkan|dx12|metal]\n  CPU vs GPU primary-ray parity; exit 1 below 99.5%.\n{WORLD_FLAGS}"),
-        "bench" => format!("manifold bench [WORLD SOURCE] [--size WxH] [--frames N] [--sprites N [--sprites-here]] [--backend auto|vulkan|dx12|metal]\n  Time shader compilation and frames; --sprites adds N spark billboards (spread over every cell, or all in the player's cell).\n{WORLD_FLAGS}"),
+        "bench" => format!("manifold bench [WORLD SOURCE] [--size WxH] [--frames N] [--sprites N [--sprites-here]] [--decals N] [--backend auto|vulkan|dx12|metal]\n  Time shader compilation and frames; --sprites adds N spark billboards (spread over every cell, or all in the player's cell), --decals places N decals over the cells' floors, walls and ceilings.\n{WORLD_FLAGS}"),
         "new" => "manifold new <slug> [--mode euclidean|non_euclidean] [--dir <folder>] [--force]\n  Scaffold a game crate. Default folder: games/<slug> inside this workspace (a workspace\n  member, run with `cargo run -p <slug>`). With --dir outside games/, the crate gets its own\n  [workspace] and depends on this engine by absolute path. Refuses a non-empty folder\n  unless --force.".to_string(),
         _ => return None,
     };
@@ -907,12 +907,17 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     let mut frames = 24u32;
     let mut size = (1920u32, 1080u32);
     let mut extra_sprites = 0usize;
+    let mut placed_decals = 0usize;
     let sprites_here = args.iter().any(|a| a == "--sprites-here");
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--sprites" if i + 1 < args.len() => {
                 extra_sprites = args[i + 1].parse::<usize>().map_err(|_| "bad --sprites")?;
+                i += 1;
+            }
+            "--decals" if i + 1 < args.len() => {
+                placed_decals = args[i + 1].parse::<usize>().map_err(|_| "bad --decals")?;
                 i += 1;
             }
             "--frames" if i + 1 < args.len() => {
@@ -954,6 +959,20 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         cfg,
     );
     renderer.upload_cells(&ctx.device, &ctx.queue, &session.gpu_cells);
+    // `--decals N`: N placed decals over every cell's floor, walls and ceiling in turn.
+    for k in 0..placed_decals {
+        use manifold_core::view::{DecalSurface, PlacedDecal};
+        let cell = (k / 6 % session.world.len().max(1)) as u32;
+        let surface = match k % 6 {
+            0 => DecalSurface::Floor,
+            1 => DecalSurface::Ceiling,
+            s => DecalSurface::Wall(s as u8 - 2),
+        };
+        let h = manifold_core::rng::hash2(k as u32, 0xDE);
+        let pos = [0.2 + 0.6 * (h & 0xFF) as f32 / 255.0, 0.2 + 0.6 * ((h >> 8) & 0xFF) as f32 / 255.0];
+        session.place_decal(PlacedDecal { cell, surface, pos, size: [0.3, 0.3], ..PlacedDecal::default() }, None);
+    }
+    renderer.upload_placed_decals(&ctx.device, &ctx.queue, session.placed_decals());
 
     let out_tex = ctx.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("bench-target"),
@@ -1029,6 +1048,9 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             "  Extra sprites  : {extra_sprites} ({})",
             if sprites_here { "all in the camera's cell" } else { "spread over every cell" }
         );
+    }
+    if placed_decals > 0 {
+        println!("  Placed decals  : {} drawn", session.placed_decals().len() - renderer.dropped_placed_decals());
     }
     Ok(())
 }
