@@ -125,6 +125,11 @@ struct BuildNode {
     right: u32,
 }
 
+/// Bins per axis of the SAH split search.
+const SAH_BINS: usize = 16;
+/// Largest leaf the SAH may keep when splitting does not pay off.
+const MAX_LEAF_TRIS: u32 = 4;
+
 #[inline]
 fn union_aabb(a_lo: [f32; 3], a_hi: [f32; 3], b_lo: [f32; 3], b_hi: [f32; 3]) -> ([f32; 3], [f32; 3]) {
     (
@@ -133,7 +138,19 @@ fn union_aabb(a_lo: [f32; 3], a_hi: [f32; 3], b_lo: [f32; 3], b_hi: [f32; 3]) ->
     )
 }
 
-/// Build a stackless pre-order SAH/median binary BVH with `miss_skip` ropes.
+#[inline]
+fn half_area(lo: [f32; 3], hi: [f32; 3]) -> f32 {
+    let d = [(hi[0] - lo[0]).max(0.0), (hi[1] - lo[1]).max(0.0), (hi[2] - lo[2]).max(0.0)];
+    d[0] * d[1] + d[1] * d[2] + d[2] * d[0]
+}
+
+const EMPTY_LO: [f32; 3] = [f32::INFINITY; 3];
+const EMPTY_HI: [f32; 3] = [f32::NEG_INFINITY; 3];
+
+/// Build a stackless pre-order binary BVH with `miss_skip` ropes using a binned surface-area
+/// heuristic (16 bins on each axis, leaves of at most 4 triangles, median split when the
+/// centroids coincide). The build is iterative and deterministic: the same triangles in the same
+/// order always give the same tree.
 pub fn build_bvh(tris: &[GpuMeshTri]) -> BuiltBvh {
     if tris.is_empty() {
         return BuiltBvh {
@@ -143,142 +160,157 @@ pub fn build_bvh(tris: &[GpuMeshTri]) -> BuiltBvh {
             aabb_max: [0.0; 3],
         };
     }
+    let boxes: Vec<([f32; 3], [f32; 3])> = tris.iter().map(|t| t.aabb()).collect();
+    // Non-finite centroids (degenerate input) are pinned to 0 so they cannot poison the bins.
+    let cents: Vec<[f32; 3]> = tris
+        .iter()
+        .map(|t| {
+            let c = t.centroid();
+            [0, 1, 2].map(|a| if c[a].is_finite() { c[a] } else { 0.0 })
+        })
+        .collect();
     let mut indices: Vec<u32> = (0..tris.len() as u32).collect();
     let mut arena: Vec<BuildNode> = Vec::with_capacity(tris.len() * 2);
-    let root = build_recursive(tris, &mut indices, 0, tris.len() as u32, &mut arena);
-    let root_lo = arena[root as usize].lo;
-    let root_hi = arena[root as usize].hi;
+    arena.push(BuildNode { lo: EMPTY_LO, hi: EMPTY_HI, first: 0, count: 0, left: 0, right: 0 });
+    let mut work: Vec<(usize, usize, usize)> = vec![(0, 0, tris.len())];
+    let mut scratch: Vec<u32> = Vec::with_capacity(tris.len());
+
+    while let Some((ni, start, count)) = work.pop() {
+        let slice = &mut indices[start..start + count];
+        let (mut lo, mut hi) = (EMPTY_LO, EMPTY_HI);
+        let (mut c_lo, mut c_hi) = (EMPTY_LO, EMPTY_HI);
+        for &i in slice.iter() {
+            let (blo, bhi) = boxes[i as usize];
+            (lo, hi) = union_aabb(lo, hi, blo, bhi);
+            (c_lo, c_hi) = union_aabb(c_lo, c_hi, cents[i as usize], cents[i as usize]);
+        }
+        arena[ni].lo = lo;
+        arena[ni].hi = hi;
+        arena[ni].first = start as u32;
+        arena[ni].count = count as u32;
+        if count <= 2 {
+            continue;
+        }
+
+        // Best binned SAH split over the three axes: (cost, axis, first bin of the right side).
+        let mut best: Option<(f32, usize, usize)> = None;
+        for axis in 0..3 {
+            let ext = c_hi[axis] - c_lo[axis];
+            if !(ext > 1.0e-12) {
+                continue;
+            }
+            let scale = SAH_BINS as f32 / ext;
+            let bin_of = |c: f32| (((c - c_lo[axis]) * scale) as usize).min(SAH_BINS - 1);
+            let mut bin_n = [0u32; SAH_BINS];
+            let mut bin_b = [(EMPTY_LO, EMPTY_HI); SAH_BINS];
+            for &i in slice.iter() {
+                let b = bin_of(cents[i as usize][axis]);
+                bin_n[b] += 1;
+                let (blo, bhi) = boxes[i as usize];
+                bin_b[b] = union_aabb(bin_b[b].0, bin_b[b].1, blo, bhi);
+            }
+            // Prefix (left) and suffix (right) sweeps.
+            let mut left_area = [0.0f32; SAH_BINS];
+            let mut left_n = [0u32; SAH_BINS];
+            let (mut l_lo, mut l_hi, mut n) = (EMPTY_LO, EMPTY_HI, 0u32);
+            for b in 0..SAH_BINS {
+                (l_lo, l_hi) = union_aabb(l_lo, l_hi, bin_b[b].0, bin_b[b].1);
+                n += bin_n[b];
+                left_area[b] = half_area(l_lo, l_hi);
+                left_n[b] = n;
+            }
+            let (mut r_lo, mut r_hi, mut rn) = (EMPTY_LO, EMPTY_HI, 0u32);
+            for split in (1..SAH_BINS).rev() {
+                (r_lo, r_hi) = union_aabb(r_lo, r_hi, bin_b[split].0, bin_b[split].1);
+                rn += bin_n[split];
+                let ln = left_n[split - 1];
+                if ln == 0 || rn == 0 {
+                    continue;
+                }
+                let cost = left_area[split - 1] * ln as f32 + half_area(r_lo, r_hi) * rn as f32;
+                if best.is_none_or(|(c, _, _)| cost < c) {
+                    best = Some((cost, axis, split));
+                }
+            }
+        }
+
+        let parent_area = half_area(lo, hi).max(1.0e-30);
+        let split_at = match best {
+            Some((cost, axis, split)) => {
+                let sah = 1.0 + cost / parent_area;
+                if count as u32 <= MAX_LEAF_TRIS && sah >= count as f32 {
+                    continue; // a leaf is cheaper
+                }
+                let scale = SAH_BINS as f32 / (c_hi[axis] - c_lo[axis]);
+                let goes_left = |i: u32| {
+                    (((cents[i as usize][axis] - c_lo[axis]) * scale) as usize).min(SAH_BINS - 1) < split
+                };
+                // Stable partition keeps the order deterministic.
+                scratch.clear();
+                scratch.extend(slice.iter().copied().filter(|&i| goes_left(i)));
+                let n_left = scratch.len();
+                scratch.extend(slice.iter().copied().filter(|&i| !goes_left(i)));
+                slice.copy_from_slice(&scratch);
+                n_left
+            }
+            None => {
+                // All centroids coincide: any split is as good as another.
+                if count as u32 <= MAX_LEAF_TRIS {
+                    continue;
+                }
+                count / 2
+            }
+        };
+
+        let left = arena.len();
+        arena.push(BuildNode { lo: EMPTY_LO, hi: EMPTY_HI, first: 0, count: 0, left: 0, right: 0 });
+        let right = arena.len();
+        arena.push(BuildNode { lo: EMPTY_LO, hi: EMPTY_HI, first: 0, count: 0, left: 0, right: 0 });
+        arena[ni].count = 0;
+        arena[ni].left = left as u32;
+        arena[ni].right = right as u32;
+        work.push((right, start + split_at, count - split_at));
+        work.push((left, start, split_at));
+    }
+
+    // Children always come after their parent in the arena, so a reverse sweep sizes subtrees.
+    let mut size = vec![1u32; arena.len()];
+    for i in (0..arena.len()).rev() {
+        if arena[i].count == 0 {
+            size[i] = 1 + size[arena[i].left as usize] + size[arena[i].right as usize];
+        }
+    }
 
     let mut ordered_tris = Vec::with_capacity(tris.len());
     let mut gpu_nodes = Vec::with_capacity(arena.len());
-    flatten_preorder(&arena, root, BVH_SENTINEL, tris, &indices, &mut ordered_tris, &mut gpu_nodes);
+    let mut stack: Vec<(usize, u32)> = vec![(0, BVH_SENTINEL)];
+    while let Some((ai, miss_skip)) = stack.pop() {
+        let n = &arena[ai];
+        let my_idx = gpu_nodes.len() as u32;
+        if n.count > 0 {
+            let first_tri = ordered_tris.len() as u32;
+            for k in 0..n.count {
+                ordered_tris.push(tris[indices[(n.first + k) as usize] as usize]);
+            }
+            gpu_nodes.push(GpuBvhNode {
+                aabb_min: n.lo,
+                leaf_info: ((n.count & 0xFF) << 24) | (first_tri & 0x00FF_FFFF),
+                aabb_max: n.hi,
+                miss_skip,
+            });
+        } else {
+            gpu_nodes.push(GpuBvhNode { aabb_min: n.lo, leaf_info: 0, aabb_max: n.hi, miss_skip });
+            let right_out = my_idx + 1 + size[n.left as usize];
+            stack.push((n.right as usize, miss_skip));
+            stack.push((n.left as usize, right_out));
+        }
+    }
 
     BuiltBvh {
         nodes: gpu_nodes,
         tris: ordered_tris,
-        aabb_min: root_lo,
-        aabb_max: root_hi,
-    }
-}
-
-fn build_recursive(
-    tris: &[GpuMeshTri],
-    indices: &mut [u32],
-    start: u32,
-    count: u32,
-    arena: &mut Vec<BuildNode>,
-) -> u32 {
-    let slice = &mut indices[start as usize..(start + count) as usize];
-    let (mut lo, mut hi) = tris[slice[0] as usize].aabb();
-    let (mut c_lo, mut c_hi) = {
-        let c = tris[slice[0] as usize].centroid();
-        (c, c)
-    };
-    for &idx in &slice[1..] {
-        let (tlo, thi) = tris[idx as usize].aabb();
-        (lo, hi) = union_aabb(lo, hi, tlo, thi);
-        let c = tris[idx as usize].centroid();
-        for a in 0..3 {
-            c_lo[a] = c_lo[a].min(c[a]);
-            c_hi[a] = c_hi[a].max(c[a]);
-        }
-    }
-
-    let node_idx = arena.len() as u32;
-    arena.push(BuildNode {
-        lo,
-        hi,
-        first: start,
-        count,
-        left: 0,
-        right: 0,
-    });
-
-    if count <= 2 {
-        return node_idx;
-    }
-
-    let ext = [c_hi[0] - c_lo[0], c_hi[1] - c_lo[1], c_hi[2] - c_lo[2]];
-    let axis = if ext[0] >= ext[1] && ext[0] >= ext[2] {
-        0
-    } else if ext[1] >= ext[2] {
-        1
-    } else {
-        2
-    };
-
-    slice.sort_by(|&a, &b| {
-        tris[a as usize].centroid()[axis].total_cmp(&tris[b as usize].centroid()[axis])
-    });
-
-    let mid = count / 2;
-    let left = build_recursive(tris, indices, start, mid, arena);
-    let right = build_recursive(tris, indices, start + mid, count - mid, arena);
-    arena[node_idx as usize].count = 0;
-    arena[node_idx as usize].left = left;
-    arena[node_idx as usize].right = right;
-    node_idx
-}
-
-fn flatten_preorder(
-    arena: &[BuildNode],
-    idx: u32,
-    miss_skip: u32,
-    src_tris: &[GpuMeshTri],
-    indices: &[u32],
-    out_tris: &mut Vec<GpuMeshTri>,
-    out_nodes: &mut Vec<GpuBvhNode>,
-) {
-    let n = &arena[idx as usize];
-    let my_gpu_idx = out_nodes.len() as u32;
-    out_nodes.push(GpuBvhNode::zeroed());
-
-    if n.count > 0 {
-        let first_tri = out_tris.len() as u32;
-        for i in 0..n.count {
-            out_tris.push(src_tris[indices[(n.first + i) as usize] as usize]);
-        }
-        out_nodes[my_gpu_idx as usize] = GpuBvhNode {
-            aabb_min: n.lo,
-            leaf_info: ((n.count & 0xFF) << 24) | (first_tri & 0x00FF_FFFF),
-            aabb_max: n.hi,
-            miss_skip,
-        };
-    } else {
-        let right_placeholder_skip = subtree_node_count(arena, n.left) + my_gpu_idx + 1;
-        flatten_preorder(
-            arena,
-            n.left,
-            right_placeholder_skip,
-            src_tris,
-            indices,
-            out_tris,
-            out_nodes,
-        );
-        flatten_preorder(
-            arena,
-            n.right,
-            miss_skip,
-            src_tris,
-            indices,
-            out_tris,
-            out_nodes,
-        );
-        out_nodes[my_gpu_idx as usize] = GpuBvhNode {
-            aabb_min: n.lo,
-            leaf_info: 0,
-            aabb_max: n.hi,
-            miss_skip,
-        };
-    }
-}
-
-fn subtree_node_count(arena: &[BuildNode], idx: u32) -> u32 {
-    let n = &arena[idx as usize];
-    if n.count > 0 {
-        1
-    } else {
-        1 + subtree_node_count(arena, n.left) + subtree_node_count(arena, n.right)
+        aabb_min: arena[0].lo,
+        aabb_max: arena[0].hi,
     }
 }
 
@@ -332,12 +364,7 @@ pub fn place_bvh_instance_in_world(
     let floor_z = world.cell(pose.cell).floor.at(pose.x, pose.y) + z_base;
 
     // Emit primary cell instance + any portal-overlapping neighbor appearances.
-    let horiz_r = bvh_aabb_min[0]
-        .abs()
-        .max(bvh_aabb_max[0].abs())
-        .max(bvh_aabb_min[1].abs())
-        .max(bvh_aabb_max[1].abs())
-        * scale;
+    let horiz_r = footprint_radius(bvh_aabb_min, bvh_aabb_max, scale);
 
     let unfolded = unfold_all(world, pose.cell, 2, 16, pass_sight);
     for (idx, u) in unfolded.iter().enumerate() {
@@ -610,5 +637,135 @@ fn ray_tri_moller_trumbore(
         Some(t)
     } else {
         None
+    }
+}
+
+/// Radius around the instance origin that contains the mesh footprint at every yaw: the
+/// distance to the farthest corner of the local X/Y bounds (not the largest single coordinate,
+/// which misses corners of a rotated mesh).
+pub fn footprint_radius(local_min: [f32; 3], local_max: [f32; 3], scale: f32) -> f32 {
+    let x = local_min[0].abs().max(local_max[0].abs());
+    let y = local_min[1].abs().max(local_max[1].abs());
+    x.hypot(y) * scale
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tri(v0: [f32; 3], v1: [f32; 3], v2: [f32; 3]) -> GpuMeshTri {
+        GpuMeshTri {
+            v0,
+            tex_layer: NO_MESH_TEX,
+            e1: sub3(v1, v0),
+            rgba: 0xFFFF_FFFF,
+            e2: sub3(v2, v0),
+            rough_emit: 0,
+            uvs: [0; 4],
+        }
+    }
+
+    fn lcg(s: &mut u32) -> f32 {
+        *s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (*s >> 8) as f32 / 16_777_216.0
+    }
+
+    fn random_tris(n: usize, seed: u32) -> Vec<GpuMeshTri> {
+        let mut s = seed;
+        (0..n)
+            .map(|_| {
+                let c = [lcg(&mut s) * 2.0 - 1.0, lcg(&mut s) * 2.0 - 1.0, lcg(&mut s)];
+                let p = |s: &mut u32| [c[0] + (lcg(s) - 0.5) * 0.2, c[1] + (lcg(s) - 0.5) * 0.2, c[2] + (lcg(s) - 0.5) * 0.2];
+                let (a, b, d) = (p(&mut s), p(&mut s), p(&mut s));
+                tri(a, b, d)
+            })
+            .collect()
+    }
+
+    /// Every node visited exactly once when every box is "hit", and every triangle referenced
+    /// by exactly one leaf.
+    fn check_structure(b: &BuiltBvh, n_tris: usize) {
+        let mut visited = vec![false; b.nodes.len()];
+        let mut seen_tris = vec![false; b.tris.len()];
+        let mut idx = 0u32;
+        while idx != BVH_SENTINEL {
+            assert!(!visited[idx as usize], "node {idx} visited twice");
+            visited[idx as usize] = true;
+            let node = &b.nodes[idx as usize];
+            let count = node.leaf_info >> 24;
+            if count == 0 {
+                idx += 1;
+            } else {
+                let first = node.leaf_info & 0x00FF_FFFF;
+                for k in first..first + count {
+                    assert!(!seen_tris[k as usize]);
+                    seen_tris[k as usize] = true;
+                }
+                idx = node.miss_skip;
+            }
+        }
+        assert!(visited.iter().all(|&v| v), "unreachable nodes");
+        assert!(seen_tris.iter().all(|&v| v));
+        assert_eq!(b.tris.len(), n_tris);
+    }
+
+    #[test]
+    fn empty_single_and_degenerate_inputs() {
+        let e = build_bvh(&[]);
+        assert!(e.nodes.is_empty() && e.tris.is_empty());
+        let one = build_bvh(&[tri([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0])]);
+        assert_eq!(one.nodes.len(), 1);
+        assert_eq!(one.nodes[0].miss_skip, BVH_SENTINEL);
+        check_structure(&one, 1);
+        // 100 identical zero-area triangles: all centroids coincide.
+        let same: Vec<_> = (0..100).map(|_| tri([0.5; 3], [0.5; 3], [0.5; 3])).collect();
+        check_structure(&build_bvh(&same), 100);
+        // NaN vertices must not break the build.
+        let mut with_nan = random_tris(50, 3);
+        with_nan.push(tri([f32::NAN; 3], [0.0; 3], [1.0; 3]));
+        check_structure(&build_bvh(&with_nan), 51);
+    }
+
+    #[test]
+    fn sah_bvh_is_deterministic_well_formed_and_finds_the_nearest_hit() {
+        let tris = random_tris(3000, 42);
+        let a = build_bvh(&tris);
+        let b = build_bvh(&tris);
+        assert_eq!(a.nodes, b.nodes);
+        assert_eq!(a.tris, b.tris);
+        check_structure(&a, tris.len());
+
+        let mut frame = MeshGpuFrame::new();
+        let (root, count) = append_bvh_to_frame(&mut frame, &a);
+        frame.instances.push(make_gpu_mesh_inst(0, [0.0; 3], 0.0, 1.0, false, root, count, a.aabb_min, a.aabb_max, 0, 0));
+        let mut s = 7u32;
+        for _ in 0..300 {
+            let o = [lcg(&mut s) * 3.0 - 1.5, lcg(&mut s) * 3.0 - 1.5, 2.0];
+            let d = normalize3([lcg(&mut s) - 0.5, lcg(&mut s) - 0.5, -1.0]);
+            let brute = tris
+                .iter()
+                .filter_map(|t| ray_tri_moller_trumbore(o, d, t.v0, t.e1, t.e2, 1.0e9))
+                .fold(None, |m: Option<f32>, t| Some(m.map_or(t, |m| m.min(t))));
+            let hit = cpu_ray_mesh_in_cell(&frame, 0, o, d, 1.0e9).map(|h| h.t);
+            match (brute, hit) {
+                (None, None) => {}
+                (Some(x), Some(y)) => assert!((x - y).abs() < 1e-5, "{x} vs {y}"),
+                other => panic!("BVH and brute force disagree: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn footprint_radius_covers_every_yaw() {
+        let (lo, hi) = ([-0.5, -0.5, 0.0], [0.5, 0.5, 1.0]);
+        let r = footprint_radius(lo, hi, 2.0);
+        for i in 0..64 {
+            let yaw = i as f32 / 64.0 * std::f32::consts::TAU;
+            let (s, c) = yaw.sin_cos();
+            for (x, y) in [(lo[0], lo[1]), (hi[0], lo[1]), (lo[0], hi[1]), (hi[0], hi[1])] {
+                let (rx, ry) = ((x * c - y * s) * 2.0, (x * s + y * c) * 2.0);
+                assert!(rx.hypot(ry) <= r + 1e-5, "corner at yaw {yaw} outside radius");
+            }
+        }
     }
 }
