@@ -307,6 +307,38 @@ impl AssetRegistry {
                 }
             };
 
+        // Mesh recipes are compiled first: `asset build` writes both `meshes/<id>.glb` and
+        // `recipes/meshes/<id>.toml`, and the recipe wins, so the `.glb` of an id that a recipe
+        // provides is not loaded (its texture layers would stay in the arrays unused). A recipe
+        // that fails to compile or is skipped leaves its `.glb` in place.
+        let mut compiled_recipes: Vec<(PathBuf, Result<(MeshAsset, bool), String>)> = Vec::new();
+        if let Ok(entries) = fs::read_dir(assets_dir.join("recipes/meshes")) {
+            let mut rpaths: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("toml"))
+                .collect();
+            rpaths.sort();
+            for rpath in rpaths {
+                let compiled = fs::read_to_string(&rpath)
+                    .map_err(|e| e.to_string())
+                    .and_then(|raw| {
+                        toml::from_str::<crate::forge::MeshRecipe>(&raw).map_err(|e| e.to_string())
+                    })
+                    .and_then(|recipe| {
+                        let replace = recipe.replace_builtin;
+                        recipe.compile_in(assets_dir).map(|m| (m, replace))
+                    });
+                compiled_recipes.push((rpath, compiled));
+            }
+        }
+        let recipe_ids: std::collections::HashSet<String> = compiled_recipes
+            .iter()
+            .filter_map(|(_, c)| c.as_ref().ok())
+            .filter(|(m, replace)| *replace || !crate::forge::is_builtin_id(crate::forge::BuiltinKind::Mesh, &m.id))
+            .map(|(m, _)| m.id.clone())
+            .collect();
+
         let meshes_dir = assets_dir.join("meshes");
         if let Ok(entries) = fs::read_dir(&meshes_dir) {
             let mut paths: Vec<PathBuf> = entries
@@ -327,6 +359,9 @@ impl AssetRegistry {
                 else {
                     continue;
                 };
+                if recipe_ids.contains(&stem) {
+                    continue;
+                }
                 // Without a manifest entry: the built-in mesh this file replaces, else the
                 // custom-mesh defaults. An entry's empty category or description falls back too.
                 let fallback = reg
@@ -356,24 +391,9 @@ impl AssetRegistry {
 
         // Auto-compile any declarative mesh recipes in `assets/recipes/meshes/*.toml` so editing a
         // recipe TOML updates live animated geometry immediately with zero manual build step!
-        let recipe_meshes_dir = assets_dir.join("recipes/meshes");
-        if let Ok(entries) = fs::read_dir(&recipe_meshes_dir) {
-            let mut rpaths: Vec<PathBuf> = entries
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("toml"))
-                .collect();
-            rpaths.sort();
-            for rpath in rpaths {
-                let compiled = fs::read_to_string(&rpath)
-                    .map_err(|e| e.to_string())
-                    .and_then(|raw| {
-                        toml::from_str::<crate::forge::MeshRecipe>(&raw).map_err(|e| e.to_string())
-                    })
-                    .and_then(|recipe| {
-                        let replace = recipe.replace_builtin;
-                        recipe.compile_in(assets_dir).map(|m| (m, replace))
-                    });
+        // (Compiled above, before the `.glb` files.)
+        {
+            for (rpath, compiled) in compiled_recipes {
                 match compiled {
                     Ok((mesh, replace_builtin)) => {
                         if !replace_builtin
