@@ -4,14 +4,17 @@
 //!
 //! Set `MANIFOLD_TEX_FIXES_OUT=<dir>` to also write the rendered PNGs.
 
-use manifold_assets::{AssetRegistry, CoordSpace, MeshAsset, MeshGpuFrame, MeshImportOptions, MeshNode, PartBuilder, starter::MeshPlacement};
+use manifold_assets::{
+    AssetRegistry, CoordSpace, MESH_TEX_LARGE_BIT, MeshAsset, MeshGpuFrame, MeshImportOptions, MeshNode, PartBuilder,
+    starter::MeshPlacement, tri_alpha_layers_stored,
+};
 use manifold_core::blueprint::LevelBlueprint;
 use manifold_core::gpu::{LightBake, pack_cells};
 use manifold_core::view::Camera;
 use manifold_core::world::{Pose, World};
 use manifold_render::{
     BackendPreference, DebugView, FrameScene, GpuContext, QualityPreset, RayQuality, RenderConfig, Renderer,
-    UpscaleMode, create_headless_context,
+    UpscaleMode, create_headless_context, create_headless_context_with_texture_layers,
 };
 
 fn world() -> World {
@@ -221,4 +224,77 @@ fn cutout_edges_do_not_take_the_colour_of_transparent_texels() {
     assert!(n_white > 100 && n_black > 100, "card not visible: {n_white} / {n_black} px");
     assert!(white > 225.0, "the card with white transparent texels has dark pixels: {white:.0}");
     assert!(black > white - 15.0, "cutout edges darken towards the transparent texels' black: darkest {black:.0} vs {white:.0}");
+}
+
+/// Fraction of the pixels in `rect` (x0, x1, y0, y1) that do not show the white card.
+fn see_through(shot: &Shot, rect: (u32, u32, u32, u32)) -> f32 {
+    let (mut n, mut see) = (0, 0);
+    for y in rect.2..rect.3 {
+        for x in rect.0..rect.1 {
+            n += 1;
+            if shot.px(x, y).iter().any(|&c| c < 235) {
+                see += 1;
+            }
+        }
+    }
+    see as f32 / n as f32
+}
+
+#[test]
+fn large_layer_cutouts_agree_with_the_cpu_twin_on_a_baseline_device() {
+    let ctx = match create_headless_context(BackendPreference::Auto) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("skipping GPU test: {e}");
+            return;
+        }
+    };
+    let baseline = create_headless_context_with_texture_layers(BackendPreference::Auto, 256).expect("baseline device");
+    // A white 1024 cutout layer made of 4x4 blocks (one 256 texel each). Left half (u < 0.5):
+    // only the texel under each block's centre, (2, 2), is opaque; right half: only it is
+    // transparent. Averaged, the left half is almost transparent and the right almost opaque;
+    // sampled like the CPU twin at 256, the opposite.
+    let tex: Vec<u8> = (0..1024 * 1024)
+        .flat_map(|i| {
+            let (x, y) = (i % 1024, i / 1024);
+            let centre = x % 4 == 2 && y % 4 == 2;
+            let opaque = if x < 512 { centre } else { !centre };
+            [255, 255, 255, if opaque { 255 } else { 0 }]
+        })
+        .collect();
+    let w = world();
+    let mut reg = AssetRegistry::builtin_starter();
+    reg.add_mesh(quad("blocks", MESH_TEX_LARGE_BIT, vec![], vec![tex], 0.5), false).unwrap();
+
+    // CPU twin: cut fraction of each half, for large layers stored at 1024 and at 256.
+    let tris = &reg.mesh("blocks").unwrap().rest_bvh.tris;
+    let twin = |stored: u32| {
+        let (mut cut, mut n) = ([0f32; 2], [0f32; 2]);
+        for tri in tris.iter() {
+            for i in 0..200 {
+                for j in 0..200 - i {
+                    let (bu, bv) = ((i as f32 + 0.33) / 200.0, (j as f32 + 0.33) / 200.0);
+                    let half = (tri.uv_at(bu, bv)[0] >= 0.5) as usize;
+                    n[half] += 1.0;
+                    if tri_alpha_layers_stored(tri, &reg.mesh_textures, &reg.large_mesh_textures, stored, bu, bv) < tri.alpha_cutoff() {
+                        cut[half] += 1.0;
+                    }
+                }
+            }
+        }
+        [cut[0] / n[0], cut[1] / n[1]]
+    };
+    let size = (640, 360);
+    let (cx, cy) = (size.0 / 2, size.1 / 2);
+    let (left, right) = ((cx - 130, cx - 20, cy - 60, cy + 60), (cx + 20, cx + 130, cy - 60, cy + 60));
+    for (label, device, stored) in [("normal", &ctx, 1024u32), ("baseline", &baseline, 256)] {
+        let shot = render(device, &reg, &w, placement(&w, "blocks", 6.5, 1.0, 0.0), 5.3, size);
+        shot.save(&format!("blocks_{label}.png"));
+        let gpu = [see_through(&shot, left), see_through(&shot, right)];
+        let cpu = twin(stored);
+        eprintln!("{label} device: GPU see-through left {:.3} right {:.3}; CPU twin at {stored}: cut left {:.3} right {:.3}", gpu[0], gpu[1], cpu[0], cpu[1]);
+        for h in 0..2 {
+            assert!((gpu[h] - cpu[h]).abs() < 0.08, "{label} device, half {h}: GPU see-through {:.3} vs CPU twin cut {:.3}", gpu[h], cpu[h]);
+        }
+    }
 }

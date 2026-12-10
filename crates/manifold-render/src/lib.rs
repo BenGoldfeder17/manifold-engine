@@ -2653,7 +2653,9 @@ pub fn large_mesh_texture_size_for(limits: &wgpu::Limits) -> u32 {
     }
 }
 
-/// `layers` (`1024x1024`) as stored at side `size` (reduced with an area filter below 1024).
+/// `layers` (`1024x1024`) as stored at side `size`: below 1024 colour is reduced with an area
+/// filter and alpha point-sampled (`manifold_assets::mesh_texture::reduce_large_layer`), so
+/// cutouts agree with the CPU twin `tri_alpha_layers_stored`.
 fn stored_large_layers(layers: &[Vec<u8>], size: u32) -> std::borrow::Cow<'_, [Vec<u8>]> {
     let large = manifold_assets::LARGE_MESH_TEX_SIZE;
     if size >= large {
@@ -2664,7 +2666,7 @@ fn stored_large_layers(layers: &[Vec<u8>], size: u32) -> std::borrow::Cow<'_, [V
             .iter()
             .map(|l| {
                 if l.len() == manifold_assets::LARGE_MESH_TEX_BYTES {
-                    manifold_assets::resample_rgba_box(large, large, l, size)
+                    manifold_assets::mesh_texture::reduce_large_layer(l, size)
                 } else {
                     l.clone() // wrong size: written white by `write_mipped_layers`, with a warning
                 }

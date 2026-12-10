@@ -277,6 +277,36 @@ pub fn resample_rgba_box(w: u32, h: u32, rgba: &[u8], dst: u32) -> Vec<u8> {
     out
 }
 
+/// Level-0 texel (column or row of a `1024x1024` large layer) under the centre of texel `t` of
+/// that layer stored at side `size` (see [`reduce_large_layer`]).
+pub fn stored_texel_source(t: u32, size: u32) -> u32 {
+    let s = size.clamp(1, LARGE_MESH_TEX_SIZE) as u64;
+    (((2 * t as u64 + 1) * LARGE_MESH_TEX_SIZE as u64) / (2 * s)).min(LARGE_MESH_TEX_SIZE as u64 - 1) as u32
+}
+
+/// A `1024x1024` large layer as a renderer stores it at side `size` (`256` on a device with only
+/// the baseline limits): colour reduced with the area filter ([`resample_rgba_box`]), alpha
+/// point-sampled, each stored texel keeping the alpha of the level-0 texel under its centre
+/// ([`stored_texel_source`]). Alpha cutouts then stay a yes / no of real texels that the CPU
+/// twin repeats (`bvh::tri_alpha_layers_stored`), instead of thresholding an average.
+/// At `size` 1024 or more, or for a buffer that is not `1024x1024` RGBA8, a plain copy.
+pub fn reduce_large_layer(rgba: &[u8], size: u32) -> Vec<u8> {
+    let large = LARGE_MESH_TEX_SIZE;
+    if size >= large || rgba.len() != LARGE_MESH_TEX_BYTES {
+        return rgba.to_vec();
+    }
+    let mut out = resample_rgba_box(large, large, rgba, size);
+    let s = size.max(1);
+    for y in 0..s {
+        let sy = stored_texel_source(y, s) as usize;
+        for x in 0..s {
+            let sx = stored_texel_source(x, s) as usize;
+            out[((y * s + x) * 4 + 3) as usize] = rgba[(sy * large as usize + sx) * 4 + 3];
+        }
+    }
+    out
+}
+
 /// [`resample_rgba_box`] to a standard `256x256` layer.
 pub fn resample_rgba_box_256(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
     resample_rgba_box(w, h, rgba, MESH_TEX_SIZE)
@@ -367,6 +397,23 @@ mod tests {
         // Nothing to do: fully opaque or fully transparent layers.
         assert!(bleed_transparent_texels(&checker(4), 4).is_none());
         assert!(bleed_transparent_texels(&[0u8; 64], 4).is_none());
+    }
+
+    #[test]
+    fn a_reduced_large_layer_point_samples_alpha_and_averages_colour() {
+        assert_eq!((stored_texel_source(0, 256), stored_texel_source(255, 256)), (2, 1022));
+        assert_eq!((stored_texel_source(0, 1024), stored_texel_source(1023, 1024)), (0, 1023));
+        // Two-texel alpha stripes over one-texel black / white colour stripes.
+        let l: Vec<u8> = (0..1024 * 1024)
+            .flat_map(|i| { let x = i % 1024; let v = if x % 2 == 0 { 0 } else { 255 }; [v, v, v, if (x / 2) % 2 == 1 { 255 } else { 0 }] })
+            .collect();
+        let r = reduce_large_layer(&l, 256);
+        assert_eq!(r.len(), 256 * 256 * 4);
+        for p in r.chunks(4) {
+            // Alpha of texel 4t + 2 (opaque); colour the average of the visible texels 2 and 3.
+            assert_eq!(p, [188, 188, 188, 255]);
+        }
+        assert_eq!(reduce_large_layer(&l, 1024), l);
     }
 
     #[test]
