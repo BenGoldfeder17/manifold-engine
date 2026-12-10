@@ -29,6 +29,7 @@ use manifold_core::consts::{BODY_H, BODY_H_CROUCH, BODY_R, EYE, EYE_CROUCH, deca
 use manifold_core::gpu::{GpuCell, LightBake, pack_cell, pack_cells};
 use manifold_core::march::{Surf, clear_line, march};
 use manifold_core::motion::{Body, try_move};
+pub use manifold_core::portal::GlueHandle;
 use manifold_core::rng::Rng;
 use manifold_core::topo::{exit_edge, pass_sight, pass_walk, unfold, xf_of};
 use manifold_core::validate::walk_distances_to;
@@ -345,6 +346,13 @@ struct RuleState {
     /// the frame the state becomes true instead of on every frame while it holds.
     last_state: bool,
 }
+
+/// Optional look of a runtime portal opened with [`GameSession::open_portal_with`]. It has no
+/// fields yet; per-edge visuals (wall material override, frame tint) will be added here, and
+/// `PortalStyle::default()` will always mean "look like an ordinary opening".
+#[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct PortalStyle {}
 
 /// A positional sound effect queued by [`GameSession::play_sfx_at`], already resolved relative to
 /// the player through portals (`pan` -1 = left .. 1 = right, `distance` in cells).
@@ -1192,6 +1200,123 @@ impl GameSession {
         });
         self.queued_sfx.push("door_hydraulic_open".into());
         true
+    }
+
+    /// Edge slots `(cell, edge)` that belong to a declared door (both faces of a two-way gluing)
+    /// or to an exit.
+    fn reserved_edge(&self, cell: CellId, edge: u8) -> Option<String> {
+        for d in &self.doors {
+            if (d.def.cell, d.def.edge) == (cell, edge)
+                || self.door_twin(d.def.cell, d.def.edge) == Some((cell, edge))
+            {
+                return Some(format!(
+                    "edge {edge} of cell {cell} holds door '{}'",
+                    d.def.id
+                ));
+            }
+        }
+        let is_exit = self.world.meta.exits.contains(&(cell, edge))
+            || ((cell as usize) < self.world.len()
+                && edge < 4
+                && self.world.cell(cell).edges[edge as usize].kind == EdgeKind::Exit);
+        is_exit.then(|| format!("edge {edge} of cell {cell} is a level exit"))
+    }
+
+    /// Open a runtime portal gluing edge `a = (cell, edge)` to edge `b` with an opening of `kind`
+    /// (see [`World::glue_runtime`]): lighting and GPU cells of the changed cells are refreshed
+    /// (reported in the next `step`'s `dirty_cells`) and sleeping bodies in and next to them are
+    /// woken so they react to the new opening. Refuses edges a declared door or exit sits on, and
+    /// edges whose old neighbour face is a door. Close it with [`GameSession::close_portal`].
+    pub fn open_portal(
+        &mut self,
+        a: (CellId, u8),
+        b: (CellId, u8),
+        kind: EdgeKind,
+    ) -> Result<GlueHandle, String> {
+        self.open_portal_with(a, b, kind, &PortalStyle::default())
+    }
+
+    /// [`GameSession::open_portal`] with an explicit [`PortalStyle`].
+    pub fn open_portal_with(
+        &mut self,
+        a: (CellId, u8),
+        b: (CellId, u8),
+        kind: EdgeKind,
+        _style: &PortalStyle,
+    ) -> Result<GlueHandle, String> {
+        for (c, e) in [a, b] {
+            if (c as usize) >= self.world.len() || e > 3 {
+                return Err(format!("open_portal: edge {e} of cell {c} does not exist"));
+            }
+            // The glue also walls off the old neighbour's face, so that face must be free too.
+            let mut slots = vec![(c, e)];
+            if let Some(twin) = self.door_twin(c, e) {
+                slots.push(twin);
+            }
+            for (sc, se) in slots {
+                if let Some(why) = self.reserved_edge(sc, se) {
+                    return Err(format!("open_portal: {why}"));
+                }
+            }
+        }
+        let handle = self.world.glue_runtime(a, b, kind)?;
+        let changed = handle.changed_cells().to_vec();
+        self.after_topology_change(&changed);
+        Ok(handle)
+    }
+
+    /// Close a portal opened with [`GameSession::open_portal`], restoring every edge it replaced
+    /// exactly, refreshing the changed cells and waking bodies next to them. `Err` for a handle
+    /// whose portal is no longer open.
+    pub fn close_portal(&mut self, handle: GlueHandle) -> Result<(), String> {
+        let changed = self.world.unglue(handle)?;
+        self.after_topology_change(&changed);
+        Ok(())
+    }
+
+    /// The `(cell, edge)` of the solid wall the player is looking at within `max_dist` cells, if
+    /// it can take a portal: a plain `Wall` edge that is not a door, an exit or part of an open
+    /// runtime portal. `None` for floors, props, openings and anything out of range.
+    pub fn portal_target(&self, max_dist: f32) -> Option<(CellId, u8)> {
+        let cam = self.player.camera(&self.world);
+        let fwd = cam.basis().0;
+        let steps = 4 * (max_dist.max(0.0).ceil() as u32 + 2);
+        let hit = march(&self.world, cam.cell, cam.pos, fwd, max_dist, steps);
+        if hit.surf != Surf::Wall || hit.index > 3 || (hit.cell as usize) >= self.world.len() {
+            return None;
+        }
+        let (cell, edge) = (hit.cell, hit.index);
+        let ok = self.world.cell(cell).edges[edge as usize].kind == EdgeKind::Wall
+            && !self.world.is_runtime_portal_edge(cell, edge)
+            && self.reserved_edge(cell, edge).is_none()
+            && self
+                .door_twin(cell, edge)
+                .is_none_or(|(tc, te)| self.reserved_edge(tc, te).is_none());
+        ok.then_some((cell, edge))
+    }
+
+    /// Refresh lighting/GPU cells for `changed` and wake sleeping bodies in those cells and their
+    /// neighbours. NPC and AI paths, sight and constraint unfoldings are recomputed every frame,
+    /// so nothing else caches the topology.
+    fn after_topology_change(&mut self, changed: &[CellId]) {
+        self.refresh_cells(changed);
+        let n = self.world.len();
+        let mut near: BTreeSet<CellId> = changed.iter().copied().collect();
+        for &c in changed {
+            if (c as usize) < n {
+                for e in &self.world.cell(c).edges {
+                    if e.linked() && (e.to as usize) < n {
+                        near.insert(e.to);
+                    }
+                }
+            }
+        }
+        for b in &mut self.physics.bodies {
+            if b.sleeping && b.inv_mass() > 0.0 && near.contains(&b.pose.cell) {
+                b.wake();
+                b.grounded = false;
+            }
+        }
     }
 
     /// Close an open door again: its edge becomes the door's `closed_kind` (both sides of a

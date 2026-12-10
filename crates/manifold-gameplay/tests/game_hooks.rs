@@ -1435,3 +1435,245 @@ fn play_sfx_at_pans_left_and_right_and_is_silent_behind_a_sealed_wall() {
         q[1]
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// Issue 9: runtime portals
+// ---------------------------------------------------------------------------------------------
+
+/// Room A (3x1, floor 0) and room B (2x1, floor 0.5), not connected. Player in A's middle cell
+/// facing east, a crate resting in the cell next to the portal cell.
+fn portal_rooms(
+    npcs: Vec<NpcSpawnDef>,
+    player_in_b: bool,
+) -> (
+    World,
+    manifold_core::builder::Patch,
+    manifold_core::builder::Patch,
+) {
+    let mut b = WorldBuilder::new();
+    let a = room(&mut b, 3, 1, 0.0);
+    let bp = room(&mut b, 2, 1, 0.5);
+    let spawn = if player_in_b {
+        Pose::new(bp.at(1, 0), 0.5, 0.5, 0.0)
+    } else {
+        Pose::new(a.at(1, 0), 0.5, 0.5, 0.0)
+    };
+    let crate_def = actor_def(
+        "crate_1",
+        Pose::new(a.at(1, 0), 0.15, 0.8, 0.0),
+        Some("cargo_crate"),
+        None,
+    );
+    let world = b.finish(LevelMeta {
+        spawn,
+        npcs,
+        actors: vec![crate_def],
+        ..LevelMeta::default()
+    });
+    (world, a, bp)
+}
+
+#[test]
+fn the_player_walks_through_an_opened_portal_and_arrives_at_the_right_height() {
+    let (world, a, bp) = portal_rooms(Vec::new(), false);
+    let mut s = session(world);
+    s.open_portal((a.at(2, 0), 0), (bp.at(0, 0), 2), EdgeKind::Door)
+        .unwrap();
+    let walk = PlayerInput {
+        move_forward: 1.0,
+        ..PlayerInput::default()
+    };
+    run(&mut s, &walk, 2.5);
+    assert!(
+        s.player.pose.cell == bp.at(0, 0) || s.player.pose.cell == bp.at(1, 0),
+        "player must be in room B, is in cell {}",
+        s.player.pose.cell
+    );
+    assert!(
+        (s.player.phys.z - 0.5).abs() < 0.03,
+        "feet on B's floor, z = {}",
+        s.player.phys.z
+    );
+}
+
+#[test]
+fn a_plasma_bolt_fired_through_an_open_portal_crosses_it() {
+    let (world, a, bp) = portal_rooms(Vec::new(), false);
+    let mut s = session(world);
+    s.open_portal((a.at(2, 0), 0), (bp.at(0, 0), 2), EdgeKind::Door)
+        .unwrap();
+    let fire = PlayerInput {
+        fire: true,
+        ..PlayerInput::default()
+    };
+    s.step(&fire, DT);
+    let mut crossed = false;
+    for _ in 0..40 {
+        s.step(&idle(), DT);
+        crossed |= s
+            .physics
+            .projectiles
+            .iter()
+            .any(|p| p.pose.cell == bp.at(0, 0) || p.pose.cell == bp.at(1, 0));
+    }
+    assert!(crossed, "the bolt must fly through the portal into room B");
+}
+
+#[test]
+fn a_following_npc_paths_through_an_open_portal() {
+    let follower = |a: &manifold_core::builder::Patch| {
+        npc_def(
+            "buddy",
+            Pose::new(a.at(0, 0), 0.5, 0.5, 0.0),
+            NpcBehavior::FollowPlayer,
+            NpcDisposition::Friendly,
+        )
+    };
+    // Without a portal the rooms are not connected and the follower cannot reach the player.
+    let probe = portal_rooms(Vec::new(), true).1;
+    let (world, a, bp) = portal_rooms(vec![follower(&probe)], true);
+    let mut closed = session(world.clone());
+    run(&mut closed, &idle(), 3.0);
+    assert!(
+        closed.npcs[0].pose.cell < bp.base,
+        "no path without the portal"
+    );
+
+    let mut s = session(world);
+    s.open_portal((a.at(2, 0), 0), (bp.at(0, 0), 2), EdgeKind::Door)
+        .unwrap();
+    run(&mut s, &idle(), 6.0);
+    assert!(
+        s.npcs[0].pose.cell >= bp.base,
+        "the follower must walk through the portal, is in cell {}",
+        s.npcs[0].pose.cell
+    );
+}
+
+#[test]
+fn closing_a_portal_restores_the_world_exactly_and_reports_dirty_cells() {
+    let (world, a, bp) = portal_rooms(Vec::new(), false);
+    let mut s = session(world);
+    run(&mut s, &idle(), 2.0);
+    let crate_body = s.physics.body_by_actor("crate_1").unwrap().id;
+    assert!(
+        s.physics.body(crate_body).unwrap().sleeping,
+        "crate settles first"
+    );
+    let before = s.world.clone();
+
+    let h = s
+        .open_portal((a.at(2, 0), 0), (bp.at(0, 0), 2), EdgeKind::Door)
+        .unwrap();
+    assert!(
+        !s.physics.body(crate_body).unwrap().sleeping,
+        "opening wakes bodies next to the portal"
+    );
+    let out = s.step(&idle(), DT);
+    for c in [a.at(2, 0), bp.at(0, 0)] {
+        assert!(out.dirty_cells.contains(&c), "opening must dirty cell {c}");
+    }
+    assert_ne!(s.world, before);
+
+    s.close_portal(h).unwrap();
+    assert_eq!(s.world, before, "closing must restore the world exactly");
+    let out = s.step(&idle(), DT);
+    for c in [a.at(2, 0), bp.at(0, 0)] {
+        assert!(out.dirty_cells.contains(&c), "closing must dirty cell {c}");
+    }
+}
+
+#[test]
+fn a_portal_cannot_be_opened_on_a_door_edge() {
+    let mut b = WorldBuilder::new();
+    let r = room(&mut b, 2, 1, 0.0);
+    let far = room(&mut b, 1, 1, 0.0).at(0, 0);
+    let (west, east) = (r.at(0, 0), r.at(1, 0));
+    b.set_kind(west, 0, EdgeKind::Wall);
+    let world = b.finish(LevelMeta {
+        spawn: Pose::new(west, 0.5, 0.5, 0.0),
+        doors: vec![door(west, false, None)],
+        ..LevelMeta::default()
+    });
+    let mut s = session(world);
+    let before = s.world.clone();
+    let err = s
+        .open_portal((west, 0), (far, 2), EdgeKind::Door)
+        .unwrap_err();
+    assert!(err.contains("door"), "{err}");
+    let err = s
+        .open_portal((far, 2), (east, 2), EdgeKind::Door)
+        .unwrap_err();
+    assert!(
+        err.contains("door"),
+        "the door's other face is refused too: {err}"
+    );
+    assert_eq!(s.world, before);
+}
+
+#[test]
+fn two_portals_open_at_once_close_in_either_order() {
+    let mut b = WorldBuilder::new();
+    let cells: Vec<CellId> = (0..4).map(|_| room(&mut b, 1, 1, 0.0).at(0, 0)).collect();
+    let world = b.finish(LevelMeta {
+        spawn: Pose::new(cells[0], 0.5, 0.5, 0.0),
+        ..LevelMeta::default()
+    });
+    let mut s = session(world);
+    let original = s.world.clone();
+    for close_first_one_first in [true, false] {
+        let h1 = s
+            .open_portal((cells[0], 0), (cells[1], 2), EdgeKind::Wide)
+            .unwrap();
+        let h2 = s
+            .open_portal((cells[2], 0), (cells[3], 2), EdgeKind::Door)
+            .unwrap();
+        assert!(
+            s.open_portal((cells[0], 0), (cells[3], 1), EdgeKind::Door)
+                .is_err(),
+            "an edge already used by an open portal is refused"
+        );
+        let stale = if close_first_one_first {
+            s.close_portal(h1.clone()).unwrap();
+            s.close_portal(h2).unwrap();
+            h1
+        } else {
+            s.close_portal(h2.clone()).unwrap();
+            s.close_portal(h1).unwrap();
+            h2
+        };
+        assert_eq!(s.world, original);
+        assert!(
+            s.close_portal(stale).is_err(),
+            "a closed portal's handle is stale"
+        );
+    }
+}
+
+#[test]
+fn portal_target_returns_the_wall_in_view_and_refuses_doors_and_openings() {
+    let (world, a, bp) = portal_rooms(Vec::new(), false);
+    let mut s = session(world);
+    // Facing east down room A: its far east wall is 1.5 cells away.
+    assert_eq!(s.portal_target(3.0), Some((a.at(2, 0), 0)));
+    assert_eq!(s.portal_target(1.0), None, "out of range");
+    s.open_portal((a.at(2, 0), 0), (bp.at(0, 0), 2), EdgeKind::Door)
+        .unwrap();
+    assert_ne!(
+        s.portal_target(3.0),
+        Some((a.at(2, 0), 0)),
+        "an open portal is not a wall"
+    );
+
+    let (world, _, _) = door_world(
+        door(0, false, None),
+        Vec::new(),
+        Pose::new(0, 0.6, 0.5, 0.0),
+    );
+    let s = session(world);
+    assert_eq!(
+        s.portal_target(2.0),
+        None,
+        "a closed door cannot take a portal"
+    );
+}
