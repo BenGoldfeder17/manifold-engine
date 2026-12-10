@@ -424,7 +424,8 @@ impl AudioCenter {
             gain: eff,
             pitch,
             age: 0.0,
-            duration: (dur / pitch as f64).max(0.05),
+            // Exactly the clip at this pitch (a short clip must not hold its last sample).
+            duration: (dur / pitch as f64).max(1.0e-3),
             tag: idx,
             music_cue: false,
         });
