@@ -1,5 +1,5 @@
 //! GPU check that presenting into a hardware sRGB target gives the same pixels as the
-//! manual sRGB encode used for `Rgba8Unorm` targets. Skips when no adapter is available.
+//! manual sRGB encode used for `Rgba8Unorm` targets. Skips when no hardware GPU is available.
 
 use manifold_core::consts::{CEIL, EYE, mat};
 use manifold_core::gpu::{LightBake, pack_cells};

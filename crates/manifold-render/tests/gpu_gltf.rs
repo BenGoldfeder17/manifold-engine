@@ -1,6 +1,6 @@
 //! GPU checks of glTF meshes after a real export/import round trip: sRGB base-colour textures are
 //! decoded exactly once, UVs past 1 tile instead of smearing, alpha-masked texels are not hit,
-//! and smooth vertex normals interpolate. Skips when no adapter is available.
+//! and smooth vertex normals interpolate. Skips when no hardware GPU is available.
 //!
 //! Set `MANIFOLD_GLTF_OUT=<dir>` to also write the rendered PNGs (lit scene + debug views).
 

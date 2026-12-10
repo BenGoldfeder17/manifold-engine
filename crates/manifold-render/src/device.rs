@@ -130,7 +130,106 @@ pub fn required_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
     limits
 }
 
+/// Environment variable that chooses the [`SoftwareGpuPolicy`]: `allow` or `force`.
+pub const SOFTWARE_GPU_ENV: &str = "MANIFOLD_SOFTWARE_GPU";
+
+/// What to do with a software (CPU) adapter such as the Microsoft Basic Render Driver or
+/// llvmpipe. The ray tracer needs minutes per frame there even at 160x90, and some drivers lose
+/// the device outright, so by default a machine without a hardware GPU gets an error.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SoftwareGpuPolicy {
+    /// Only hardware GPUs; a software adapter is an error. The default.
+    #[default]
+    Refuse,
+    /// Use a software adapter when there is no hardware GPU (`MANIFOLD_SOFTWARE_GPU=allow`).
+    Allow,
+    /// Use the software adapter even when a hardware GPU exists (`MANIFOLD_SOFTWARE_GPU=force`):
+    /// reproduces what a machine without a GPU does.
+    Force,
+}
+
+impl SoftwareGpuPolicy {
+    /// Parse a [`SOFTWARE_GPU_ENV`] value; anything but `allow` or `force` refuses.
+    pub fn from_env_value(value: Option<&str>) -> Self {
+        match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("allow") => Self::Allow,
+            Some("force") => Self::Force,
+            _ => Self::Refuse,
+        }
+    }
+
+    /// The policy [`SOFTWARE_GPU_ENV`] selects.
+    pub fn from_env() -> Self {
+        Self::from_env_value(std::env::var(SOFTWARE_GPU_ENV).ok().as_deref())
+    }
+}
+
+/// Whether the engine may render on an adapter of `device_type` named `name`: `Err` with a
+/// readable message for a software (CPU) adapter under [`SoftwareGpuPolicy::Refuse`].
+pub fn check_adapter_kind(
+    name: &str,
+    device_type: wgpu::DeviceType,
+    policy: SoftwareGpuPolicy,
+) -> Result<(), String> {
+    if device_type == wgpu::DeviceType::Cpu && policy == SoftwareGpuPolicy::Refuse {
+        return Err(format!(
+            "no hardware GPU: the only adapter is the software renderer '{name}', which needs \
+             minutes per frame; use `manifold shot --cpu` for a CPU preview, or set \
+             {SOFTWARE_GPU_ENV}=allow to render on it anyway"
+        ));
+    }
+    Ok(())
+}
+
+/// Pick the adapter the engine renders with: the fastest hardware GPU `instance` offers (one
+/// that can present to `surface` when given). Software adapters follow
+/// [`SoftwareGpuPolicy::from_env`]; using one prints a warning.
+pub fn request_adapter(
+    instance: &wgpu::Instance,
+    surface: Option<&wgpu::Surface<'_>>,
+) -> Result<wgpu::Adapter, String> {
+    request_adapter_with_policy(instance, surface, SoftwareGpuPolicy::from_env())
+}
+
+/// [`request_adapter`] with an explicit policy.
+pub fn request_adapter_with_policy(
+    instance: &wgpu::Instance,
+    surface: Option<&wgpu::Surface<'_>>,
+    policy: SoftwareGpuPolicy,
+) -> Result<wgpu::Adapter, String> {
+    let request = |power_preference, force_fallback_adapter| {
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference,
+            compatible_surface: surface,
+            force_fallback_adapter,
+            apply_limit_buckets: false,
+        }))
+    };
+    let software = || {
+        request(wgpu::PowerPreference::LowPower, true)
+            .map_err(|e| format!("no software GPU adapter found: {e}"))
+    };
+    let adapter = match policy {
+        SoftwareGpuPolicy::Force => software()?,
+        SoftwareGpuPolicy::Allow => {
+            request(wgpu::PowerPreference::HighPerformance, false).or_else(|_| software())?
+        }
+        SoftwareGpuPolicy::Refuse => request(wgpu::PowerPreference::HighPerformance, false)
+            .map_err(|e| format!("no GPU adapter found: {e}"))?,
+    };
+    let info = adapter.get_info();
+    check_adapter_kind(&info.name, info.device_type, policy)?;
+    if info.device_type == wgpu::DeviceType::Cpu {
+        eprintln!(
+            "manifold-render: warning: rendering on the software adapter '{}'; expect minutes per frame",
+            info.name
+        );
+    }
+    Ok(adapter)
+}
+
 /// Create a headless high-performance GPU device across NVIDIA, AMD, Apple Silicon, or Intel.
+/// Fails on a machine with no hardware GPU unless [`SOFTWARE_GPU_ENV`] allows a software adapter.
 pub fn create_headless_context(pref: BackendPreference) -> Result<GpuContext, String> {
     create_headless_context_with_texture_layers(pref, u32::MAX)
 }
@@ -151,21 +250,8 @@ pub fn create_headless_context_with_texture_layers(
         display: None,
     });
 
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-        apply_limit_buckets: false,
-    }))
-    .or_else(|_| {
-        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: None,
-            force_fallback_adapter: true,
-            apply_limit_buckets: false,
-        }))
-    })
-    .map_err(|e| format!("no compatible GPU adapter found for {pref:?}: {e}"))?;
+    let adapter = request_adapter(&instance, None)
+        .map_err(|e| format!("no usable GPU adapter for backend {pref:?}: {e}"))?;
 
     let info = adapter.get_info();
     let report = build_adapter_report(&adapter);
@@ -193,4 +279,36 @@ pub fn create_headless_context_with_texture_layers(
         info,
         report,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn software_gpu_policy_parses_allow_and_force_and_refuses_anything_else() {
+        assert_eq!(SoftwareGpuPolicy::from_env_value(None), SoftwareGpuPolicy::Refuse);
+        assert_eq!(SoftwareGpuPolicy::from_env_value(Some("")), SoftwareGpuPolicy::Refuse);
+        assert_eq!(SoftwareGpuPolicy::from_env_value(Some("1")), SoftwareGpuPolicy::Refuse);
+        assert_eq!(SoftwareGpuPolicy::from_env_value(Some("allow")), SoftwareGpuPolicy::Allow);
+        assert_eq!(SoftwareGpuPolicy::from_env_value(Some(" Force ")), SoftwareGpuPolicy::Force);
+    }
+
+    #[test]
+    fn a_software_adapter_is_refused_unless_the_policy_allows_it() {
+        let warp = "Microsoft Basic Render Driver";
+        let err = check_adapter_kind(warp, wgpu::DeviceType::Cpu, SoftwareGpuPolicy::Refuse).unwrap_err();
+        assert!(err.contains(warp) && err.contains(SOFTWARE_GPU_ENV), "{err}");
+        assert!(check_adapter_kind(warp, wgpu::DeviceType::Cpu, SoftwareGpuPolicy::Allow).is_ok());
+        assert!(check_adapter_kind(warp, wgpu::DeviceType::Cpu, SoftwareGpuPolicy::Force).is_ok());
+        // Hardware of every kind is always fine.
+        for kind in [
+            wgpu::DeviceType::DiscreteGpu,
+            wgpu::DeviceType::IntegratedGpu,
+            wgpu::DeviceType::VirtualGpu,
+            wgpu::DeviceType::Other,
+        ] {
+            assert!(check_adapter_kind("gpu", kind, SoftwareGpuPolicy::Refuse).is_ok());
+        }
+    }
 }

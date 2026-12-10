@@ -1,6 +1,6 @@
 //! More than 256 texture-array layers where the device allows it (up to 2,048), and a clean
 //! fallback with a warning on a 256-layer device. Needs a GPU with more than 256 layers for the
-//! first half; skips when no adapter is available.
+//! first half; skips when no hardware GPU is available.
 
 use manifold_assets::{AssetRegistry, CoordSpace, MeshAsset, MeshNode, PartBuilder, starter::MeshPlacement};
 use manifold_core::blueprint::LevelBlueprint;

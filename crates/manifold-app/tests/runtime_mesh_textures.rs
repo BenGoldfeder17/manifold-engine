@@ -1,13 +1,13 @@
 //! A textured mesh added to the registry while the game runs is drawn with its texture: the
 //! headless shot path re-uploads the mesh texture array when the registry's revision changes.
-//! Needs a GPU; skips when no adapter is available.
+//! Needs a hardware GPU; skips when there is none (a software adapter does not count).
 
 use manifold_app::{AppOptions, run_scripted_shot};
 use manifold_assets::{CoordSpace, MeshAsset, MeshNode, PartBuilder, load_rgba_256};
 use manifold_core::LevelBlueprint;
 use manifold_core::view::PostProfile;
 use manifold_gameplay::{GameSession, PlayerInput, StandardGame};
-use manifold_render::{DebugView, UpscaleMode};
+use manifold_render::{DebugView, UpscaleMode, create_headless_context};
 
 const LEVEL: &str = r#"
 name = "late texture"
@@ -46,13 +46,17 @@ fn mesh_textures_added_at_runtime_are_uploaded() {
     let session = GameSession::new(world, manifold_assets::AssetRegistry::builtin_starter(), PostProfile::CleanModern);
     let mut game = StandardGame::new("late texture", session);
     let mut opts = AppOptions { initial_size: (160, 90), ..AppOptions::default() };
+    if let Err(e) = create_headless_context(opts.backend) {
+        eprintln!("skipping GPU test: {e}");
+        return;
+    }
     opts.render_config.upscale_mode = UpscaleMode::Bilinear;
     opts.render_config.debug_view = DebugView::Albedo;
     let dir = std::env::temp_dir().join(format!("manifold-runtime-tex-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let shot = dir.join("shot.png");
 
-    let res = run_scripted_shot(
+    run_scripted_shot(
         &mut game,
         &opts,
         3,
@@ -64,11 +68,8 @@ fn mesh_textures_added_at_runtime_are_uploaded() {
             PlayerInput::default()
         },
         &shot,
-    );
-    if let Err(e) = res {
-        eprintln!("skipping GPU test: {e}");
-        return;
-    }
+    )
+    .expect("scripted shot");
     let rgba = load_rgba_256(&shot).expect("read shot");
     let _ = std::fs::remove_dir_all(&dir);
     // Centre of the view is the box: red texture, not the untextured white base colour.

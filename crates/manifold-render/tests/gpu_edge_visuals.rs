@@ -1,5 +1,5 @@
 //! GPU check of per-edge visuals: a door's frame tint lights only the band around the opening,
-//! and a wall-material override changes only that one wall. Skips when no adapter is available.
+//! and a wall-material override changes only that one wall. Skips when no hardware GPU is available.
 
 use manifold_core::blueprint::LevelBlueprint;
 use manifold_core::consts::EYE;

@@ -1150,14 +1150,8 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
                 return self.fail_startup(event_loop, format!("could not create a drawing surface for the window: {e}"));
             }
         };
-        let adapter = match pollster::block_on(instance.request_adapter(
-            &wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: Some(&surface),
-                force_fallback_adapter: false,
-                apply_limit_buckets: false,
-            },
-        )) {
+        // Hardware GPUs only: a software adapter needs minutes per frame (see `SoftwareGpuPolicy`).
+        let adapter = match manifold_render::request_adapter(&instance, Some(&surface)) {
             Ok(a) => a,
             Err(e) => {
                 return self.fail_startup(

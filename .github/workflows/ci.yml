@@ -32,6 +32,7 @@ jobs:
       - name: Cache Cargo registry & target
         uses: Swatinem/rust-cache@v2
 
+      # GPU tests skip on runners without a hardware GPU (a software adapter does not count).
       - name: Run full workspace unit & integration tests
         run: cargo test --workspace
 
@@ -45,7 +46,9 @@ jobs:
       - name: Validate one blueprint (JSON report, exit 1 on errors)
         run: cargo run -p manifold-cli -- validate --blueprint assets/levels/physics_proving_grounds.toml
 
+      # bash on every OS: PowerShell would only report the last command's exit code.
       - name: Run the three scripted playtests
+        shell: bash
         run: |
           cargo run -p manifold-cli -- playtest --script assets/playtests/smoke_test.toml
           cargo run -p manifold-cli -- playtest --script assets/playtests/npc_quest_playtest.toml

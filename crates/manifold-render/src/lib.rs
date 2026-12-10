@@ -18,9 +18,10 @@ pub mod device;
 
 pub use debug_cpu::{render_cpu_preview_png, render_unfolded_map_png};
 pub use device::{
-    BackendPreference, GpuAdapterReport, GpuContext, build_adapter_report,
-    TEXTURE_LAYERS_ENV, create_headless_context, create_headless_context_with_texture_layers,
-    enumerate_adapters, required_limits, texture_layers_to_request,
+    BackendPreference, GpuAdapterReport, GpuContext, SOFTWARE_GPU_ENV, SoftwareGpuPolicy,
+    TEXTURE_LAYERS_ENV, build_adapter_report, check_adapter_kind, create_headless_context,
+    create_headless_context_with_texture_layers, enumerate_adapters, request_adapter,
+    request_adapter_with_policy, required_limits, texture_layers_to_request,
 };
 pub use manifold_upscale::{ActiveUpscaler, GpuVendor, QualityPreset, UpscaleMode};
 
@@ -1824,7 +1825,7 @@ impl Renderer {
         device
             .poll(wgpu::PollType::wait_indefinitely())
             .expect("poll headless GPU render");
-        let mapped = slice.get_mapped_range().expect("map headless readback");
+        let mapped = slice.get_mapped_range().expect(READBACK_FAILED);
         let mut rgba = Vec::with_capacity((out_w * out_h * 4) as usize);
         for py in 0..out_h {
             let off = (py * row_bytes) as usize;
@@ -1930,8 +1931,8 @@ impl Renderer {
             .poll(wgpu::PollType::wait_indefinitely())
             .expect("poll parity");
 
-        let pos_map = pos_stage.slice(..).get_mapped_range().unwrap();
-        let ids_map = ids_stage.slice(..).get_mapped_range().unwrap();
+        let pos_map = pos_stage.slice(..).get_mapped_range().expect(READBACK_FAILED);
+        let ids_map = ids_stage.slice(..).get_mapped_range().expect(READBACK_FAILED);
 
         let aspect = rw as f32 / rh as f32;
         let mut total = 0usize;
@@ -2294,6 +2295,11 @@ fn upload_rgba_tex(
 }
 
 /// Number of texture-array layers (of `requested`) that fit the device's `max_layers` limit.
+/// Panic message when a rendered frame cannot be mapped for reading: wgpu only refuses the
+/// mapping after the device is gone (the driver crashed, timed out or ran out of memory).
+const READBACK_FAILED: &str = "could not read the rendered frame back: the GPU device was lost \
+     (driver crash, timeout or out of memory)";
+
 fn clamp_layer_count(requested: usize, max_layers: u32) -> usize {
     requested.min(max_layers.max(1) as usize)
 }

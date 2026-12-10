@@ -89,7 +89,8 @@ Never guess whether your level, custom `.glb` placement, lighting, or shader cha
 
 - Every library crate enforces `#![forbid(unsafe_code)]`, except `manifold-upscale`, which denies unsafe code everywhere but its `dlss` module (the D3D12/NGX FFI, compiled only when the DLSS SDK is present).
 - Use `manifold_core::Rng` for procedural generation (never non-deterministic OS `rand`) and never iterate a `HashMap` where order reaches the simulation, so a seed and a playtest script replay identically on one machine. Results are not guaranteed bit-identical across operating systems, because the simulation uses the platform's `sin`/`cos`/`atan2`.
-- Keep WGSL shaders free of `textureSample` / `dpdx` / `dpdy` inside ray-marching loops (use `textureLoad` or `textureSampleLevel(..., 0.0)`) and maintain at most one state-machine ray-walk loop per entry point so DX12, Vulkan, and Metal compile times stay sub-second.
+- Keep WGSL shaders free of `textureSample` / `dpdx` / `dpdy` inside ray-marching loops (use `textureLoad` or `textureSampleLevel(..., 0.0)`) and maintain at most one state-machine ray-walk loop per entry point so shader compile times stay low: about 0.2 s on Vulkan and about 2 s on DX12 with `dxcompiler.dll` on `PATH` (without it `wgpu` falls back to FXC, which takes about 40 s).
+- GPU code and GPU tests need a hardware GPU. With only a software adapter (Microsoft Basic Render Driver, llvmpipe) `create_headless_context` and `manifold_render::request_adapter` return an error, so GPU tests skip and games stop with a message; a software adapter needs minutes per frame. `MANIFOLD_SOFTWARE_GPU=allow` uses a software adapter when there is no hardware GPU and `MANIFOLD_SOFTWARE_GPU=force` uses it always (to reproduce a machine without a GPU).
 
 ## 6. Writing Game Logic in Rust
 
