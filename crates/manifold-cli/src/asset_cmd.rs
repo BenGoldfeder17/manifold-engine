@@ -608,6 +608,7 @@ fn cmd_asset_preview(args: &[String]) -> Result<(), String> {
             &ctx.queue,
             &session.assets.custom_pbr_layers,
             &session.assets.custom_pbr_slots,
+            &session.assets.custom_pbr_emissive,
         );
     }
 

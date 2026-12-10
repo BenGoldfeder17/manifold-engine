@@ -262,6 +262,28 @@ struct RenderUniforms {
     sun_color: [f32; 4],
 }
 
+/// `struct CustomPbrSlots` in `light.wgsl`: base layer per material slot (`u32::MAX` = procedural)
+/// and per-slot emission (rgb linear x strength, `a = 1` when overridden).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct CustomPbrUniform {
+    slots: [u32; 128],
+    emissive: [[f32; 4]; 128],
+}
+
+impl CustomPbrUniform {
+    /// Slots that are disabled (`u32::MAX`) get no emission override either.
+    fn new(slots: &[u32; 128], emissive: &[[f32; 4]; 128]) -> Self {
+        let mut e = *emissive;
+        for (k, s) in slots.iter().enumerate() {
+            if *s == u32::MAX {
+                e[k] = [0.0; 4];
+            }
+        }
+        Self { slots: *slots, emissive: e }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 struct PostUniforms {
@@ -858,17 +880,16 @@ impl Renderer {
             bytemuck::cast_slice(&dummy_dyn_lights),
         );
         let custom_pbr_tex_view = create_mesh_tex_array(device, queue, &[]);
-        let default_slots = [u32::MAX; 128];
         let custom_pbr_slots_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("manifold-custom-pbr-slots"),
-            size: std::mem::size_of::<[u32; 128]>() as u64,
+            size: std::mem::size_of::<CustomPbrUniform>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         queue.write_buffer(
             &custom_pbr_slots_buf,
             0,
-            bytemuck::cast_slice(&default_slots),
+            bytemuck::bytes_of(&CustomPbrUniform::new(&[u32::MAX; 128], &[[0.0; 4]; 128])),
         );
 
         let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -979,13 +1000,17 @@ impl Renderer {
         self.mesh_tex_view = create_mesh_tex_array(device, queue, &layers[..keep]);
     }
 
-    /// Upload custom image-based PBR surface textures (`256x256` RGBA8 albedo/normal/ORM layers) & 128-slot map.
+    /// Upload custom image-based PBR surface textures (`256x256` RGBA8 albedo/normal/ORM layers),
+    /// the 128-slot map, and each slot's emission (`AssetRegistry::custom_pbr_emissive`: rgb =
+    /// linear colour times strength, masked per texel by the ORM alpha; `a = 1` when the slot is
+    /// overridden, which replaces the procedural material's emission).
     pub fn upload_custom_pbr_materials(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         layers: &[Vec<u8>],
         slots: &[u32; 128],
+        emissive: &[[f32; 4]; 128],
     ) {
         let max_layers = device.limits().max_texture_array_layers;
         let keep = clamp_custom_pbr_layer_count(layers.len(), max_layers);
@@ -999,7 +1024,11 @@ impl Renderer {
             );
         }
         self.custom_pbr_tex_view = create_mesh_tex_array(device, queue, &layers[..keep]);
-        queue.write_buffer(&self.custom_pbr_slots_buf, 0, bytemuck::cast_slice(&slots));
+        queue.write_buffer(
+            &self.custom_pbr_slots_buf,
+            0,
+            bytemuck::bytes_of(&CustomPbrUniform::new(&slots, emissive)),
+        );
     }
 
     /// Dynamic lights left out of the last frame because the GPU light table was full.

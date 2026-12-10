@@ -39,6 +39,8 @@ struct GpuDynamicLight {
 
 struct CustomPbrSlots {
   slots: array<vec4<u32>, 32>,
+  // rgb = linear emissive colour x strength (masked per texel by the ORM alpha), a = 1 when overridden
+  emissive: array<vec4<f32>, 128>,
 }
 
 @group(0) @binding(0) var<uniform> u: RenderUniforms;
@@ -378,12 +380,19 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
         let pp = clamp(vec2<i32>(fract(min_in.uv) * vec2<f32>(pdim)), vec2<i32>(0), pdim - vec2<i32>(1));
         let c_alb = textureLoad(t_custom_pbr, pp, i32(base_layer), 0).rgb;
         let c_nrm = textureLoad(t_custom_pbr, pp, i32(base_layer + 1u), 0).rgb * 2.0 - vec3<f32>(1.0);
-        let c_orm = textureLoad(t_custom_pbr, pp, i32(base_layer + 2u), 0).rgb;
+        let c_orm4 = textureLoad(t_custom_pbr, pp, i32(base_layer + 2u), 0);
+        let c_orm = c_orm4.rgb;
         albedo = clamp(c_alb * mix(0.60, 1.0, c_orm.r), vec3<f32>(0.02), vec3<f32>(0.98));
         rough = clamp(c_orm.g, 0.04, 1.0);
         metallic = clamp(c_orm.b, 0.0, 0.98);
         gloss = clamp(mix((1.0 - rough) * 0.48, 0.94, metallic), 0.02, 0.96);
         bump_ts = normalize(vec3<f32>(c_nrm.x, c_nrm.y, max(c_nrm.z, 0.25)));
+        // The override's own emission replaces the procedural material's (a neon slot overridden
+        // by a photo no longer glows); the ORM alpha masks it per texel.
+        let ce = custom_pbr_slots.emissive[min_in.mat];
+        if (ce.a > 0.5) {
+          emissive = ce.rgb * c_orm4.a * srgb_to_lin(u.light_time.rgb);
+        }
       }
     }
 
@@ -870,7 +879,24 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
           if (sky_on && cell_ceil_mat(sec_c) == MAT_SKY) {
             sec_irrad = sec_irrad + srgb_to_lin(u.sun_color.rgb) * (u.sky_zenith.w * 0.85 * max(dot(cur_step.n, normalize(u.sun_dir.xyz)), 0.0));
           }
-          sec_rad = srgb_to_lin(s2.albedo) * sec_irrad + s2.emissive * light_lin;
+          // Custom image-based override, as in the direct path: its albedo, and its own emission
+          // in place of the procedural material's.
+          var alb2 = s2.albedo;
+          var em2 = s2.emissive * light_lin;
+          if (mat2 < 128u && cur_step.surf != SURF_EXIT_PANEL) {
+            let base2 = custom_pbr_slots.slots[mat2 >> 2u][mat2 & 3u];
+            if (base2 != NO_MESH_TEX) {
+              let pdim2 = vec2<i32>(textureDimensions(t_custom_pbr));
+              let pp2 = clamp(vec2<i32>(fract(uvm2.xy) * vec2<f32>(pdim2)), vec2<i32>(0), pdim2 - vec2<i32>(1));
+              let orm2 = textureLoad(t_custom_pbr, pp2, i32(base2 + 2u), 0);
+              alb2 = clamp(textureLoad(t_custom_pbr, pp2, i32(base2), 0).rgb * mix(0.60, 1.0, orm2.r), vec3<f32>(0.02), vec3<f32>(0.98));
+              let ce2 = custom_pbr_slots.emissive[mat2];
+              if (ce2.a > 0.5) {
+                em2 = ce2.rgb * orm2.a * light_lin;
+              }
+            }
+          }
+          sec_rad = srgb_to_lin(alb2) * sec_irrad + em2;
           if (cur_step.surf == SURF_WALL && cur_step.index < 4u) {
             // Emissive frame tint around this edge's opening (linear light), as seen in reflections and GI.
             let tint2 = edge_frame_tint(sec_c, cur_step.index);

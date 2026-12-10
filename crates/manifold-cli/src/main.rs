@@ -649,6 +649,7 @@ fn cmd_shot(args: &[String]) -> Result<(), String> {
             &ctx.queue,
             &session.assets.custom_pbr_layers,
             &session.assets.custom_pbr_slots,
+            &session.assets.custom_pbr_emissive,
         );
     }
 
@@ -1774,6 +1775,7 @@ fn cmd_playtest(args: &[String]) -> Result<(), String> {
                         &ctx.queue,
                         &session.assets.custom_pbr_layers,
                         &session.assets.custom_pbr_slots,
+                        &session.assets.custom_pbr_emissive,
                     );
                 }
                 gpu_ctx_renderer = Some((ctx, renderer));

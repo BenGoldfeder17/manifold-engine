@@ -306,6 +306,7 @@ fn upload_session_assets(
             queue,
             &sess.assets.custom_pbr_layers,
             &sess.assets.custom_pbr_slots,
+            &sess.assets.custom_pbr_emissive,
         );
     }
 }
