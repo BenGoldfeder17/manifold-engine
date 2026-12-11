@@ -300,8 +300,12 @@ pub fn decal_surface_at(world: &World, cell: CellId, pos: [f32; 3], normal: [f32
         return None;
     }
     let (depth, along) = crate::topo::edge_coords(e, [x, y]);
-    (depth <= crate::consts::WALL_T + TOL && depth >= -TOL)
-        .then_some((DecalSurface::Wall(e), [along.clamp(0.0, 1.0), (pos[2] - c.floor.at(x, y)).max(0.0)]))
+    (-TOL..=crate::consts::WALL_T + TOL)
+        .contains(&depth)
+        .then_some((
+            DecalSurface::Wall(e),
+            [along.clamp(0.0, 1.0), (pos[2] - c.floor.at(x, y)).max(0.0)],
+        ))
 }
 
 /// Built-in & asset-driven sound cue categories.
