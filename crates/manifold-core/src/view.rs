@@ -451,6 +451,11 @@ pub struct HudState {
     pub objective_text: String,
     pub status_line: String,
     pub message: Option<String>,
+    /// Hide the built-in combat panels (compass, radar, FPS / music pill, vitals card and weapon
+    /// dock) and keep only the title / objective card, the crosshair, toasts and the game's own
+    /// HUD elements. For games that are not about fighting. Default `false`.
+    #[serde(default)]
+    pub minimal: bool,
 }
 
 impl Default for HudState {
@@ -471,6 +476,7 @@ impl Default for HudState {
             objective_text: String::new(),
             status_line: String::new(),
             message: None,
+            minimal: false,
         }
     }
 }

@@ -315,6 +315,8 @@ pub struct UiRenderContext {
     pub asset_stats: UiAssetStats,
     /// Game-defined HUD elements (`GameSession::hud_custom`), drawn over the built-in HUD.
     pub custom: Vec<UiCustomElement>,
+    /// `HudState::minimal`: skip the compass, radar, telemetry pill, vitals card and weapon dock.
+    pub hud_minimal: bool,
 }
 
 impl Default for UiRenderContext {
@@ -357,6 +359,7 @@ impl Default for UiRenderContext {
             settings: UiSettingsSnapshot::default(),
             asset_stats: UiAssetStats::default(),
             custom: Vec::new(),
+            hud_minimal: false,
         }
     }
 }
@@ -1091,13 +1094,14 @@ fn draw_ingame_hud(c: &mut UiCanvas, ctx: &UiRenderContext, s: i32) {
     }
 
     // Top-Center Smooth Cardinal Compass Strip (only when screen is wide enough)
-    if w >= 560 {
+    if w >= 560 && !ctx.hud_minimal {
         draw_compass_strip(c, w / 2, pad, (130 * s).min(w / 4), 16 * s, ctx.player_yaw, ctx.mirrored, s);
     }
 
     // Top-Right Portal-Aware Minimap Radar & BGM / Telemetry Chips
     let mut right_cursor_y = pad;
     if ctx.settings.show_minimap
+        && !ctx.hud_minimal
         && let Some(mm) = &ctx.minimap
     {
         let map_sz = (70 * s).min(h / 4);
@@ -1107,7 +1111,7 @@ fn draw_ingame_hud(c: &mut UiCanvas, ctx: &UiRenderContext, s: i32) {
     }
 
     // Compact Audio Center BGM & Telemetry pill under minimap
-    if ctx.settings.show_telemetry {
+    if ctx.settings.show_telemetry && !ctx.hud_minimal {
         if let Some(tr) = &ctx.active_music {
             let clean = tr.replace("track_", "").replace('_', " ");
             let badge = format!("BGM {}", truncate_text_px(&clean, 100 * s, sub_s));
@@ -1172,6 +1176,10 @@ fn draw_ingame_hud(c: &mut UiCanvas, ctx: &UiRenderContext, s: i32) {
     // so the dialogue card frames the NPC cleanly with zero overlap.
     let in_dialogue = ctx.dialogue_tree.is_some() || ctx.dialogue.is_some();
     if in_dialogue {
+        return;
+    }
+    if ctx.hud_minimal {
+        draw_toast(c, ctx, w, pad, s);
         return;
     }
 
@@ -1350,7 +1358,11 @@ fn draw_ingame_hud(c: &mut UiCanvas, ctx: &UiRenderContext, s: i32) {
         );
     }
 
-    // Center-Top Toast Notification Banner
+    draw_toast(c, ctx, w, pad, s);
+}
+
+/// Center-top toast notification banner (`HudState::message`).
+fn draw_toast(c: &mut UiCanvas, ctx: &UiRenderContext, w: i32, pad: i32, s: i32) {
     if let Some(msg) = &ctx.message {
         let tw = UiCanvas::measure_text(msg, s).min(w - 40 * s);
         let pw = tw + 20 * s;
@@ -3412,6 +3424,38 @@ mod weapon_dock_tests {
         });
         assert!(dock_diff(&base, &renamed, w, h) > 20, "the label is drawn from the context");
         assert!(dock_diff(&draw(&smg), &draw(&reloading), w, h) > 20, "reloading changes the dock");
+    }
+
+    #[test]
+    fn a_minimal_hud_drops_the_combat_panels_and_keeps_the_title_toasts_and_game_elements() {
+        let ui = UiController::new();
+        let (w, h) = (1280usize, 720usize);
+        let full = UiRenderContext {
+            message: Some("A TOAST".into()),
+            custom: vec![UiCustomElement::Counter {
+                anchor: UiAnchor::CenterRight,
+                offset: [0.0, 0.0],
+                label: "CATS".into(),
+                value: "3 / 7".into(),
+                color: [236, 196, 128],
+            }],
+            ..UiRenderContext::default()
+        };
+        let minimal = UiRenderContext { hud_minimal: true, ..full.clone() };
+        let a = ui.render_rgba(&full, w as u32, h as u32);
+        let b = ui.render_rgba(&minimal, w as u32, h as u32);
+        let drawn = |img: &[u8], x0: usize, x1: usize, y0: usize, y1: usize| {
+            (y0..y1).flat_map(|y| (x0..x1).map(move |x| (y * w + x) * 4 + 3)).filter(|&i| img[i] > 0).count()
+        };
+        // vitals card (bottom left) and weapon dock (bottom right) are gone
+        assert!(drawn(&a, 0, 320, h - 120, h) > 1000 && drawn(&b, 0, 320, h - 120, h) == 0);
+        assert!(drawn(&a, w - 320, w, h - 120, h) > 1000 && drawn(&b, w - 320, w, h - 120, h) == 0);
+        // and so is the compass strip at the top centre
+        assert!(drawn(&a, w / 2 - 60, w / 2 + 60, 0, 30) > 0 && drawn(&b, w / 2 - 60, w / 2 + 60, 0, 30) == 0);
+        // the title card, the toast and the game's own counter are unchanged
+        assert_eq!(region_diff(&a, &b, w, 0, 500, 0, 100), 0, "title card");
+        assert!(drawn(&b, w / 2 - 150, w / 2 + 150, 30, 160) > 0, "toast");
+        assert_eq!(region_diff(&a, &b, w, w as i32 - 360, w as i32, h as i32 / 2 - 60, h as i32 / 2 + 60), 0, "custom counter");
     }
 
     /// Pixels that differ between `a` and `b` (both `w` wide) inside `x0..x1`, `y0..y1`.
