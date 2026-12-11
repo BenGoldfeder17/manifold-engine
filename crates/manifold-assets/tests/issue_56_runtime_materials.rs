@@ -129,6 +129,29 @@ fn set_and_clear_override() {
     assert_eq!(reg.custom_pbr_layer_revisions().len(), 9);
     let bases = [reg.custom_pbr_slots[5], reg.custom_pbr_slots[6], reg.custom_pbr_slots[128]];
     assert_eq!(bases, [0, 3, 6], "every slot got its own layers");
+    // Slots overridden before the list was emptied (129..=254, 0, 1) do not alias the new layers.
+    for k in (0..255usize).filter(|k| ![5, 6, 128].contains(k)) {
+        assert_eq!(reg.custom_pbr_slots[k], u32::MAX, "slot {k} still names a layer");
+    }
+}
+
+#[test]
+fn slots_set_before_the_layer_list_was_emptied_are_disabled() {
+    let mut reg = AssetRegistry::builtin_starter();
+    let mut red = MaterialOverride::new(solid(4, [255, 0, 0, 255]));
+    red.emissive = [1.0, 0.0, 0.0];
+    red.scale = 0.5;
+    reg.set_material_override(200, red).unwrap();
+    assert_eq!(reg.custom_pbr_slots[200], 0);
+    // A game drops every override layer (as it may before refilling the list itself) ...
+    reg.custom_pbr_layers.clear();
+    // ... and then sets an unrelated slot from code, which takes layers 0..3.
+    reg.set_material_override(5, MaterialOverride::new(solid(4, [0, 0, 255, 255]))).unwrap();
+    assert_eq!(reg.custom_pbr_slots[5], 0);
+    assert_eq!(reg.custom_pbr_slots[200], u32::MAX, "slot 200 (never set again) would render slot 5's image");
+    assert_eq!(reg.custom_pbr_emissive[200], [0.0; 4]);
+    assert_eq!(reg.custom_pbr_scale[200], 1.0);
+    assert!(!reg.clear_material_override(200), "slot 200 has no override any more");
 }
 
 #[test]

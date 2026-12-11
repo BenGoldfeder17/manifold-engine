@@ -921,11 +921,18 @@ impl AssetRegistry {
         }
         let rev = next_custom_pbr_revision();
         if self.custom_pbr_layer_revs.len() != len {
-            // Layers were added or removed directly: allocations past the end are dropped (they
-            // would alias layers appended later) and every layer counts as changed.
+            // Layers were added or removed directly: allocations and slots past the end are
+            // dropped (they would alias layers appended later; the renderer already drew those
+            // slots procedurally) and every layer counts as changed.
             for a in self.custom_pbr_alloc.iter_mut() {
                 if !fits(*a) {
                     *a = u32::MAX;
+                }
+            }
+            let tables = self.custom_pbr_emissive.iter_mut().zip(self.custom_pbr_scale.iter_mut());
+            for (b, (e, sc)) in self.custom_pbr_slots.iter_mut().zip(tables) {
+                if *b != u32::MAX && !fits(*b) {
+                    (*b, *e, *sc) = (u32::MAX, [0.0; 4], 1.0);
                 }
             }
             self.custom_pbr_layer_revs = vec![rev; len];
