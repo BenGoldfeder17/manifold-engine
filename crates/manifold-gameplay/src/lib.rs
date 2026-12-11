@@ -504,7 +504,7 @@ pub struct Actor {
     /// Seconds the stalker has not moved while trying to (AI state).
     pub stuck_secs: f32,
     /// Pitch and roll of the mesh after `pose.yaw` (from `ActorSpawnDef::pitch` / `roll`).
-    /// Visual only: the physics body stays an upright cylinder.
+    /// Visual only: the physics body does not tilt.
     pub tilt: MeshTilt,
     /// `Some` makes this actor a first-person view model (a held weapon, arms): the engine
     /// places it in front of the player's camera every frame in
