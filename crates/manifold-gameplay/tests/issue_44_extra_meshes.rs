@@ -89,6 +89,36 @@ fn view_visibility_is_respected() {
 }
 
 #[test]
+fn unknown_names_are_reported_once() {
+    let (mut s, cells) = session();
+    s.extra_meshes = vec![
+        ExtraMesh { mesh_id: "kerb_red".into(), ..block_at(cells[1][1]) },
+        block_at(cells[2][2]),
+        ExtraMesh { mesh_id: "kerb_red".into(), ..block_at(cells[3][3]) },
+        ExtraMesh { anim_clip: Some("wobble".into()), ..block_at(cells[0][3]) },
+    ];
+    let before = s.setup_warnings.len();
+    for _ in 0..10 {
+        let _ = s.step(&PlayerInput::default(), DT);
+    }
+    let new = &s.setup_warnings[before..];
+    assert_eq!(new.iter().filter(|w| w.contains("'kerb_red'")).count(), 1, "one warning per unknown mesh id: {new:?}");
+    assert_eq!(new.iter().filter(|w| w.contains("'wobble'")).count(), 1, "one warning per unknown clip: {new:?}");
+    assert_eq!(new.len(), 2, "{new:?}");
+    // The unknown mesh is still not drawn; the others are.
+    assert_eq!(pivot_cells(&s.build_visual_entities().0), vec![cells[2][2], cells[0][3]]);
+
+    // A new unknown id is reported at the next step, the old one not again.
+    s.extra_meshes.push(ExtraMesh { mesh_id: "kerb_blue".into(), ..block_at(cells[1][2]) });
+    for _ in 0..5 {
+        let _ = s.step(&PlayerInput::default(), DT);
+    }
+    let new = &s.setup_warnings[before..];
+    assert_eq!(new.len(), 3, "{new:?}");
+    assert!(new[2].contains("'kerb_blue'"), "{new:?}");
+}
+
+#[test]
 fn not_saved_in_checkpoints() {
     let (mut s, cells) = session();
     s.extra_meshes = vec![block_at(cells[1][1])];

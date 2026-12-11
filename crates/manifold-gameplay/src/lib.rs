@@ -540,7 +540,8 @@ impl ViewModelMount {
 /// Build it with `..ExtraMesh::default()`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExtraMesh {
-    /// Mesh id in the session's `AssetRegistry`; an unknown id is not drawn.
+    /// Mesh id in the session's `AssetRegistry`; an unknown id is not drawn and is reported once
+    /// in [`GameSession::setup_warnings`] by the next step.
     pub mesh_id: String,
     /// Position, yaw and mirror state in this world (`pose.cell` is the chart of `z`).
     pub pose: Pose,
@@ -556,7 +557,8 @@ pub struct ExtraMesh {
     pub tilt: MeshTilt,
     /// Seconds into the animation clip (wrapped to the clip's length).
     pub anim_time: f32,
-    /// Animation clip by name (`None` = clip 0; an unknown name plays clip 0).
+    /// Animation clip by name (`None` = clip 0; an unknown name plays clip 0 and is reported once
+    /// in [`GameSession::setup_warnings`]).
     pub anim_clip: Option<String>,
     pub highlighted: bool,
     /// Split-screen views that draw it (default every view).
@@ -985,8 +987,11 @@ pub struct GameSession {
     pub particles: Vec<Particle>,
     /// Meshes the game draws this frame without actors (props of its own simulation, karts, ragdoll
     /// limbs), after the actors. The poses refer to this world. The session does not change this
-    /// list during play and does not save it in checkpoints; unknown mesh ids are skipped.
+    /// list during play and does not save it in checkpoints; unknown mesh ids are skipped, and
+    /// reported once each in [`GameSession::setup_warnings`] by the next step.
     pub extra_meshes: Vec<ExtraMesh>,
+    /// Mesh ids of `extra_meshes` already reported as unknown.
+    warned_extra_meshes: BTreeSet<String>,
     pub dynamic_lights: Vec<DynamicLightDef>,
     transient_lights: Vec<TransientLight>,
     rules: Vec<RuleState>,
@@ -1145,6 +1150,7 @@ impl GameSession {
             doors,
             particles: Vec::new(),
             extra_meshes: Vec::new(),
+            warned_extra_meshes: BTreeSet::new(),
             dynamic_lights,
             transient_lights: Vec::new(),
             rules,
@@ -2699,6 +2705,7 @@ impl GameSession {
     /// actors, NPCs, rules) once.
     pub fn step_players(&mut self, inputs: &[PlayerInput], dt: f32) -> SessionStepOut {
         self.check_anim_clips();
+        self.check_extra_meshes();
         self.remove_view_model_bodies();
         let dt = dt.clamp(0.0, 0.1);
         let mut events = Vec::new();
@@ -4202,6 +4209,42 @@ impl GameSession {
         debug_assert_eq!(clips.len(), placements.len());
         let mesh_frame = self.assets.build_gpu_frame_with_clips(&self.world, &placements, &clips);
         (mesh_frame, sprites)
+    }
+
+    /// Report (once each) `extra_meshes` entries whose mesh id the registry does not hold, or
+    /// whose `anim_clip` names a clip their mesh lacks, in [`GameSession::setup_warnings`].
+    fn check_extra_meshes(&mut self) {
+        let mut new = Vec::new();
+        for e in &self.extra_meshes {
+            match (self.assets.mesh(&e.mesh_id), e.anim_clip.as_deref()) {
+                (None, _) if !self.warned_extra_meshes.contains(&e.mesh_id) => {
+                    let msg = format!("unknown mesh '{}' used by extra_meshes: not drawn", e.mesh_id);
+                    new.push((e.mesh_id.clone(), None, msg));
+                }
+                (Some(m), Some(clip))
+                    if m.clip_index(clip).is_none()
+                        && !self.warned_anim_clips.contains(&(e.mesh_id.clone(), clip.to_string())) =>
+                {
+                    let names: Vec<&str> = (0..m.clip_count()).filter_map(|i| m.clip_name(i)).collect();
+                    let msg = format!(
+                        "extra_meshes: mesh '{}' has no animation clip '{clip}' (clips: {names:?}); playing clip 0",
+                        e.mesh_id
+                    );
+                    new.push((e.mesh_id.clone(), Some(clip.to_string()), msg));
+                }
+                _ => {}
+            }
+        }
+        for (mesh, clip, msg) in new {
+            let first = match clip {
+                None => self.warned_extra_meshes.insert(mesh),
+                Some(clip) => self.warned_anim_clips.insert((mesh, clip)),
+            };
+            if first {
+                eprintln!("manifold-gameplay: warning: {msg}");
+                self.setup_warnings.push(msg);
+            }
+        }
     }
 
     /// Build active colored dynamic point/spot lights for [`manifold_render::FrameScene::dynamic_lights`].
