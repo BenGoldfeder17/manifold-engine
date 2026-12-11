@@ -874,6 +874,7 @@ impl GameSession {
         g.phys.wall_run_gravity_scale = p0.phys.wall_run_gravity_scale;
         g.phys.wall_run_max_time = p0.phys.wall_run_max_time;
         g.view = p0.view;
+        g.avatar = p0.avatar.clone();
         if (spawn.cell as usize) < self.world.len() {
             g.phys.z = self.world.cell(spawn.cell).floor.at(spawn.x, spawn.y);
         }

@@ -16,6 +16,7 @@ pub mod level_manager;
 pub mod npc;
 mod players;
 pub mod third_person;
+pub mod avatar;
 pub mod weapon;
 pub mod session_audio;
 
@@ -33,6 +34,7 @@ pub use weapon::{
 };
 pub use session_audio::{AudioCommand, AudioEmitterDef, SessionAudio};
 pub use third_person::{OWN_BODY_HIDE_DIST, PlayerView, THIRD_PERSON_AIM_RANGE, ThirdPersonRig, ViewMode};
+pub use avatar::{AvatarClips, AvatarState, PlayerAvatar};
 
 use manifold_assets::{AssetRegistry, MeshGpuFrame, MeshPlacement};
 pub use manifold_assets::MeshTilt;
@@ -354,6 +356,13 @@ pub struct CharacterController {
     /// [`third_person`] module.
     pub view: PlayerView,
     view_ease: third_person::ViewEase,
+    /// Mesh drawn as this player's body instead of the `PLAYER_BODY` sprite (`None`: the sprite).
+    /// Kept by checkpoint restores, carried by `LevelManager` loads, copied to new guests from
+    /// player 0. See [`PlayerAvatar`], [`GameSession::set_player_avatar`] and the [`avatar`]
+    /// module.
+    pub avatar: Option<PlayerAvatar>,
+    /// The avatar's movement state and the seconds its clip has played.
+    avatar_anim: (AvatarState, f32),
     bob_phase: f32,
     step_accum: f32,
     /// Carried weapons (default: [`WeaponDef::plasma_bolt`] alone). Give, equip, reload and
@@ -445,6 +454,8 @@ impl CharacterController {
             wall_lean: 0.0,
             view: PlayerView::default(),
             view_ease: Default::default(),
+            avatar: None,
+            avatar_anim: (AvatarState::Idle, 0.0),
             bob_phase: 0.0,
             step_accum: 0.0,
             weapons: vec![CarriedWeapon::new(WeaponDef::plasma_bolt())],
@@ -3172,11 +3183,15 @@ impl GameSession {
     /// Local guests come back as they were saved, but the number of guests stays what it is
     /// now: a guest who joined after the snapshot stands up fresh next to player 0, a saved
     /// guest who has since left is not brought back. Every player keeps its current view
-    /// ([`CharacterController::view`], a player setting) and the camera's eased reach.
+    /// ([`CharacterController::view`], a player setting) and the camera's eased reach, and its
+    /// current avatar ([`CharacterController::avatar`]) and the avatar's clip time.
     pub fn restore_state(&mut self, state: &SessionState) {
         let s = state.clone();
         let live_views: Vec<_> = (0..self.player_count())
-            .map(|i| (self.player(i).view, self.player(i).view_ease))
+            .map(|i| {
+                let p = self.player(i);
+                (p.view, p.view_ease, p.avatar.clone(), p.avatar_anim)
+            })
             .collect();
         self.world = s.world;
         self.light_bake = s.light_bake;
@@ -3200,10 +3215,12 @@ impl GameSession {
         self.next_decal_id = s.next_decal_id;
         self.decals_revision += 1;
         self.restore_guests(s.guests);
-        for (i, (view, ease)) in live_views.into_iter().enumerate().take(self.player_count()) {
+        for (i, (view, ease, avatar, anim)) in live_views.into_iter().enumerate().take(self.player_count()) {
             let p = self.player_mut(i);
             p.view = view;
             p.view_ease = ease;
+            p.avatar = avatar;
+            p.avatar_anim = anim;
         }
         self.stand_all_players();
         self.restore_audio(&s.audio);
@@ -3400,8 +3417,11 @@ impl GameSession {
     }
 
     /// Advance 3D character physics, dynamic rigid bodies, projectiles, rules, AI, particles & audio by `dt`.
-    /// Report (once each) actors and NPCs whose `anim_clip` names a clip their mesh lacks.
+    /// Report (once each) actors and NPCs whose `anim_clip` names a clip their mesh lacks, and
+    /// players' avatars with bad values, an unknown mesh or clip names their mesh lacks
+    /// ([`GameSession::set_player_avatar`]).
     fn check_anim_clips(&mut self) {
+        self.check_avatars();
         let named = self
             .actors
             .iter()
@@ -3679,6 +3699,7 @@ impl GameSession {
 
         self.player.update_wall_lean(dt);
         self.player.update_view(&self.world, dt);
+        self.player.update_avatar_anim(dt);
 
         if move_res.jumped || move_res.wall_jumped || move_res.double_jumped {
             events.push(GameEvent::PlayerJumped);
@@ -4927,7 +4948,9 @@ impl GameSession {
     /// of its own camera (`FrameScene::view_player`); in a built-in third-person view
     /// ([`GameSession::third_person_active`]) the viewing player's own body is instead drawn from
     /// [`OWN_BODY_HIDE_DIST`] of the camera on, with copies in the neighbour cells it reaches into
-    /// (see the [`third_person`] module), and view models are not drawn.
+    /// (see the [`third_person`] module), and view models are not drawn. A player with an avatar
+    /// ([`GameSession::set_player_avatar`]) is its mesh instead, except in its own view while
+    /// [`GameSession::own_body_visible`] is `false` (see the [`avatar`] module).
     pub fn build_visual_entities_for_view(&self, view: usize) -> (MeshGpuFrame, Vec<SpriteInst>) {
         let mut placements = Vec::with_capacity(self.actors.len() + self.npcs.len());
         // Animation clip of each placement (0 when unnamed or unknown).
@@ -5004,9 +5027,21 @@ impl GameSession {
 
         // A game that draws its own bodies turns the billboards off (`player_body_sprites`). In a
         // built-in third-person view the viewing player's own body is drawn whole and up close.
+        // A player with an avatar is its mesh instead, where the view shows it (see `avatar`).
         let body_sprites = self.player_body_sprites;
         let own_third_person = self.third_person_active(view).then_some(view);
-        if body_sprites {
+        let mut body_sprite = [false; manifold_core::view::MAX_PLAYERS];
+        for (i, sprite) in body_sprite.iter_mut().enumerate().take(self.player_count()) {
+            match self.body_draw(i, view) {
+                avatar::BodyDraw::Mesh(m, clip) => {
+                    clips.push(clip);
+                    placements.push(m);
+                }
+                avatar::BodyDraw::Nothing => {}
+                avatar::BodyDraw::Sprite => *sprite = body_sprites,
+            }
+        }
+        if body_sprite[0] {
             third_person::push_body_sprite(&self.world, &mut sprites, SpriteInst {
                 cell: self.player.pose.cell,
                 pos: [self.player.pose.x, self.player.pose.y, self.player.phys.z],
@@ -5024,7 +5059,7 @@ impl GameSession {
                 ..SpriteInst::default()
             }, own_third_person == Some(0));
         }
-        for (gi, g) in self.guests.iter().enumerate().filter(|_| body_sprites) {
+        for (gi, g) in self.guests.iter().enumerate().filter(|(gi, _)| body_sprite[gi + 1]) {
             third_person::push_body_sprite(&self.world, &mut sprites, SpriteInst {
                 cell: g.pose.cell,
                 pos: [g.pose.x, g.pose.y, g.phys.z],

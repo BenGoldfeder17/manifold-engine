@@ -1137,7 +1137,8 @@ impl ManifoldGame for ManagedGame {
 /// Local multiplayer: a new session for a level starts with as many guests as the session it
 /// replaces, standing next to its player 0 (fresh, with the default loadout, like player 0),
 /// and every player's view settings ([`CharacterController::view`](crate::CharacterController::view);
-/// a third-person camera starts fully out).
+/// a third-person camera starts fully out) and avatar
+/// ([`CharacterController::avatar`](crate::CharacterController::avatar)).
 fn carry_local_players(old: &GameSession, new: &mut GameSession) {
     for i in 1..=old.guests.len() {
         let spawn = new.default_guest_spawn(i);
@@ -1147,6 +1148,7 @@ fn carry_local_players(old: &GameSession, new: &mut GameSession) {
     }
     for i in 0..old.player_count().min(new.player_count()) {
         new.player_mut(i).view = old.player(i).view;
+        new.player_mut(i).avatar = old.player(i).avatar.clone();
     }
 }
 
