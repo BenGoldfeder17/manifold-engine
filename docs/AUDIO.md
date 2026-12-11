@@ -22,12 +22,47 @@ catalog entry is needed. Folder defaults:
 | `audio/<anything else>/` | sfx, category `<folder>` | no |
 | `music/**` | music (gain 0.8) | yes |
 
+`.ogg` means Ogg **Vorbis**. Ogg Opus, FLAC and Speex files are not decoded: loading one fails
+with an error that names the codec it holds and suggests converting it (e.g.
+`ffmpeg -i in.ogg -c:a libvorbis out.ogg`); the codec is read from the file's first Ogg page,
+so a file that does not begin with one (junk before the first page) gets the decoder's own
+error instead. Ogg Vorbis files that carry other streams next to the audio (a Skeleton index,
+metadata or a video stream) are read: the first Vorbis stream is decoded and the rest is
+ignored. A chained Ogg file (several Vorbis streams one after another) plays as one clip when
+every link has the same channel count and sample rate; one whose links differ in either is
+refused, with both formats in the error. When the decoder itself rejects a file, the error names
+its error kind (for example `BadHeader(HeaderBadFormat)`) and the stream's channels and sample
+rate when they could be read.
+
 An entry in `audio/audio_center.toml` still overrides bus, gain and id (note that an
-`audio_center.toml` replaces the whole built-in catalog, as before). A dropped file replaces a
+`audio_center.toml` replaces the whole built-in catalog, as before; across several assets
+folders the catalogs are merged, see below). A dropped file replaces a
 catalog clip whose file is missing; two files with the same stem, or a catalog clip with neither a
 file nor synthesized audio, are load errors. A file that does not decode is reported
 (`manifold audio list`, `manifold audio validate`), never replaced by a beep. Stems of one state
 must have the same length (validate checks it).
+
+A game can keep its sounds in its own folder and still hear the engine's (from the game's folder
+`--assets assets --assets ../../assets`, or `AudioCenter::load_from_dirs(&[game, engine],
+sample_rate)`). Earlier folders win:
+
+- **Catalogs.** The `audio_center.toml` files of all folders are merged. An entry wins over a
+  later folder's entry with the same id. Bus volumes come from the first folder that has a
+  catalog.
+- **Clip id clashes.** Suppose a game entry has a new name but reuses another entry's
+  `clip_id`. It is moved to a free id, and a load error names both clips. Sounds are played by
+  name, so this changes nothing for the game. Ids are compared after the merge, so a game
+  catalog may move an engine entry to another id and give its old id to a new entry, or swap
+  two entries' ids, without a clash, whatever the order of its lines.
+- **Files.** A clip's file and a dropped file both come from the earliest folder that has the
+  clip's name, even at another path inside the folder: `audio/sfx/footstep_wood.wav` in the game
+  folder replaces the engine's `audio/footstep_wood.wav`. A later folder's file with the same
+  name is skipped without a message. Two files with the same name in one folder are still an
+  error. A clip is missing only if no folder has it.
+- **Score and palette.** `score.toml` and `palette.toml` come from the first folder that has
+  them.
+
+`manifold audio list` / `validate` still read one folder.
 
 ```
 assets/music/night_shift/explore_pad.ogg      (8 bars at 96 bpm = 20 s)
@@ -69,10 +104,16 @@ assets/audio/ambience/hvac_loop.wav
   requested. A request that arrives while a transition is pending replaces it (latest wins);
   asking for the state already playing cancels the pending one.
 - **Parameters** are named floats with `default`, `min`, `max` and `smoothing` (seconds). The
-  engine feeds the built-ins every frame: `threat` (the engine's chase threat), `health` (0..1),
+  engine feeds the built-ins every frame: `threat` (the engine's chase threat: the larger of the
+  built-in stalkers' threat and the game's `session.extra_threat`), `health` (0..1),
   `speed` (cells/s), `in_water` (0/1), `combat` (1 after firing, kills, explosions, being caught
   or losing health, falling to 0 over 6 s) and `level_time` (seconds). With local guests,
   `health`, `speed` and `in_water` are player 0's. Declare your own in `[parameters.<name>]`.
+  `set_audio_param` on a built-in is overwritten by the next frame's value; to raise `threat` for
+  enemies of your own, set `session.extra_threat` (0..1, values above 1 count as 1, NaN and
+  infinities add nothing; the session never lowers it, so set it back to 0 when the enemy is
+  gone). It also drives the camcorder glitch (`post.threat`), as the stalkers' threat does.
+  While the game is not `Playing`, `threat` is fed 0.
 - **Stingers** (`[stingers.<name>]`: `clip`, `sync`, `gain`, `duck`) play on the music bus over
   the music, at most 8 pending at a time.
 - **Bindings** (`[[bindings]]`) react to `zone`, `near_npc`, `near_npc_role`, `near_npc_faction`,
@@ -239,6 +280,7 @@ max_distance = 10.0
 // In ManifoldGame::on_tick or before_step; nothing here touches the audio thread.
 let s = game.session_mut();
 s.set_audio_param("intensity", hunters_close as f32 / 3.0);
+s.extra_threat = if my_enemy_close { 0.9 } else { 0.0 };   // your own enemies drive `threat`
 if alarm_raised { s.request_music_state("hunt"); }         // waits for the bar, bridge, then hunt
 s.fire_stinger("spotted");                                  // on the next beat, ducks the music
 s.play_sound_event("radio_static", 0.8);                    // a palette sound, centred
@@ -246,20 +288,70 @@ s.play_sound_event_at(cell, [0.5, 0.5, 0.4], "radio_static", 1.0); // through po
 s.add_audio_emitter(AudioEmitterDef {                       // a looping radio in the world
     id: "lobby_radio".into(), cell, pos: [0.5, 0.5, 0.4],
     sound: "hvac_loop".into(), gain: 0.8, radius: 6.0,
+    ..AudioEmitterDef::default()                            // pitch 1.0
 });
+if let Some(e) = s.audio_emitter_mut("kart_engine") {      // move and retune it in place
+    e.cell = kart.cell; e.pos = kart.pos;
+    e.gain = 0.4 + 0.6 * throttle; e.pitch = 0.8 + rpm / 4000.0;
+}
+s.play_sfx_at_pitched(cell, pos, "tyre_squeal", 1.0, 1.3); // one-shot, a little higher
+s.play_sound_event_pitched("engine_note", 0.7, 1.5);       // centred, e.g. heard from inside
 let health_param = s.audio_param("health");                 // read without the audio lock
 ```
 
 `sync_audio` (called by default, by `ManagedGame` and by the templates) applies all of it every
 frame and feeds the built-in parameters. `set_music_state_now(state, fade)` switches at once
 (the fade is clamped to 0..60 s, `MAX_FADE_SECS`; a fade that is not a finite number is a cut);
-`remove_audio_emitter(id)` fades an emitter out. Emitters are heard through portals with the same
+`remove_audio_emitter(id)` fades an emitter out. `audio_emitter_mut(id)` returns the emitter to
+change in place (`None` for an unknown id): a new `cell`/`pos`, `gain`, `radius` or `pitch`
+applies at the next `sync_audio`; the loop keeps playing and gain and pan glide to the new values
+(pitch changes at once, without a glide). Changing its `sound` restarts it as re-adding would; to
+change its `id`, remove it and add it again. Actor emitters (`actor_emitters = true`) are not in
+that list and always play at pitch 1. Emitters are heard through portals with the same
 attenuation as other positional sounds (their height is ignored, hearing is planar). At most 16
 play at once: an emitter out of earshot gives up its slot once it has faded to silence and,
 heard again, continues where its loop would be; with all 16 slots taken, a newcomer louder than
 the quietest playing emitter makes that one fade out (30 ms) and takes its slot, a quieter one
 waits. Re-adding an id with the same sound keeps the loop position; with another sound the old
 one fades out and the new one starts from its beginning.
+
+How far a positional sound carries: `play_sound_event_at` and `play_sfx_at` are heard within
+`manifold_audio::audible_distance(gain)` cells of the listener (`session.listener_pose()`: player
+0, or view 0's game camera when the game set one), the distance at which the mixer's attenuation
+`1 / (1 + 0.35 d^2)` brings the sound below `MIN_AUDIBLE_GAIN` (0.004): about 27 cells (54 m) at
+gain 1 and 53 cells at gain 4, never more than `MAX_SFX_RANGE` (64 cells). The distance is
+straight-line, measured in the listener's unfolded chart through open portals and see-through
+edges (walls and closed doors still block), so in an open area the range is a circle, not a
+count of cell crossings. The range assumes the default rolloff (0.35) and a catalog gain of 1,
+and `play_sound_event_at` derives it from its `gain` argument alone: a palette sound with
+`rolloff = 0.1` or a larger catalog gain is still audible past it and would be cut short (the
+palette's own `max_distance` is not consulted), so play such a sound with
+`play_sfx_at_range(cell, pos, slug, gain, max_dist)` and the range you want. Built-in cues
+(footsteps, alerts, impacts), emitters and zone / proximity bindings keep their reach of
+10 portal steps. Where portals make a place appear more than once, the sound is heard from the
+appearance reached first through nearer squares, which can be farther than the nearest
+appearance (the built-in 10-step cues may pick the nearer one, so the same sound can be heard at
+a different distance and pan through the two paths). A heard sound costs about `pi * d^2` cells
+of search for a sound `d` cells away in the open (0.07 ms at 6 cells); one that is not heard
+costs the whole area within the range (up to about 7 ms at 64 cells in a fully open grid).
+
+**Pitch.** `pitch` is a playback rate: `1.0` plays as recorded, `2.0` an octave up and twice as
+fast, `0.5` an octave down and twice as long. It is clamped to `0.25..=4.0`; NaN plays at `1.0`.
+It exists on emitters (`AudioEmitterDef::pitch`, default 1) and on one-shots:
+`play_sfx_at_pitched(cell, pos, slug, gain, pitch)` (same hearing range as `play_sfx_at`),
+`play_sound_event_pitched(name, gain, pitch)` and
+`play_sound_event_at_pitched(cell, pos, name, gain, pitch)`; on the `AudioCenter`,
+`play_sfx_pitched`, `play_event_pitched` and `play_event_at_pitched` (and
+`AudioEngine::play_sfx_pitched`). A one-shot at pitch 2 lasts half as long. The pitch multiplies
+the sound's own variation: a catalog entry's `pitch_variance` jitter, and a palette entry's
+`pitch` and `pitch_variance` (an entry with `pitch = 0.8` played at 2.0 plays at 1.6; the
+product is not clamped again, so it can go from 1/16 to 16). An emitter that gave up its slot
+while out of earshot keeps moving through its loop at the pitch it had when it went silent.
+Not pitched: built-in engine cues (footsteps, alerts and other `SoundCue`s), `queued_sfx` /
+`play_ui` UI sounds, music and ambience beds; there is no Doppler shift. `AudioEmitterDef`,
+`EmitterFrame`, `PositionalSfx` and `AudioCommand::Sound` have a `pitch: f32` field: full struct
+literals add `..AudioEmitterDef::default()` / `..EmitterFrame::default()`, or `pitch: 1.0` (for
+`PositionalSfx` and `Sound { .. }`, which have no `Default`).
 
 Blueprint rules (TOML):
 
@@ -273,6 +365,76 @@ actions = [
   { type = "play_stinger", stinger = "spotted" },
 ]
 ```
+
+### Sounds made in code
+
+A game that synthesises or embeds its own audio registers it by slug from the session; it then
+plays like any clip by slug (`play_sfx_at`, `play_sound_event*`, emitters); a palette or score
+file that names it must be loaded again after it is registered (see the last point below):
+
+```rust
+use manifold_audio::{AudioBus, AudioClip};
+
+// A 0.4 s purr made in memory (mono, any sample rate; each clip plays at its own rate).
+let sr = 22_050;
+let purr: Vec<f32> = (0..(sr as f32 * 0.4) as usize)
+    .map(|i| { let t = i as f32 / sr as f32; (t * 55.0 * std::f32::consts::TAU).sin() * 0.3 })
+    .collect();
+let s = game.session_mut();
+s.register_sound("cat_purr", AudioClip::from_mono(purr, sr), AudioBus::Sfx, true);
+s.play_sfx_at(cat.cell, cat.pos, "cat_purr", 0.8);             // plays this frame already
+s.add_audio_emitter(AudioEmitterDef {                           // a looping purr that follows the cat
+    id: "purr".into(), cell: cat.cell, pos: cat.pos, sound: "cat_purr".into(),
+    ..AudioEmitterDef::default()
+});
+```
+
+- **When it is applied.** `register_sound` is queued like every other audio request and applied by
+  the next audio sync *before* that sync plays anything: by the default
+  `ManifoldGame::sync_audio`, by `session_audio::apply_session_score_audio` (a game with its own
+  `sync_audio` that plays sounds before calling that function calls
+  `session_audio::apply_pending_sounds(sess, ac)` first) and by `LevelManager`'s flush. So a sound
+  registered and played in the same frame plays. Registering a slug again before the sync
+  replaces the queued one. Headless runs that never sync audio keep at most one queued entry per
+  slug, in the session and in a `LevelManager` driven by `process_events` without a flush.
+- **Ids.** You never pick a clip id. A new slug gets the id one above the highest clip id in use
+  (catalog entries and clips registered by id); when that would be 65535 (`u16::MAX`, the "no
+  clip" id), the first free id at or above 500. An existing slug keeps its id and gets the new
+  clip, bus and looping. `AudioCenter::register_sound(slug, clip, bus, looping) -> u16` (the call
+  the sync makes; also usable through `AudioEngine::with_center`) returns the id, or `u16::MAX`
+  when nothing was registered. The built-in clips use ids 0-47 and 100-116 (116 is
+  `footstep_grass`, which grass floors play). A game that registers clips under ids it picks
+  itself (`register_entry` + `register_clip`) should use ids from 500 up, or `register_sound`,
+  which picks a free id: an id shared with a built-in entry makes that entry play the game's clip
+  (with id 116, every grass footstep).
+- **What is refused.** An empty slug, a clip with no samples, a sample rate of 0 (build such a
+  clip only as a struct literal: `AudioClip::from_mono` raises the rate to at least 8000) or a
+  non-finite sample (it would turn the whole mix into NaN). `GameSession::register_sound` does not
+  queue it and adds a warning naming the slug to `session.setup_warnings`;
+  `AudioCenter::register_sound` adds one to `runtime_warnings()` and returns `u16::MAX`.
+- **The entry.** Gain 1 (scale it with the gain you play it at), no pitch variation, category
+  `"game"`, `ref_distance` 2.5, an empty `path`, the clip's duration.
+- **How long it lasts.** The Audio Center outlives sessions: a registered sound stays across level
+  loads, checkpoints, respawns and `GameSession::replace_world` (registrations are not part of
+  checkpoints; `replace_world` carries the sounds still queued into the new session, so
+  registering before or after the swap in the same frame both work). Registering the same slug
+  again (for example in `on_level_loaded`) replaces it without a new id. With a `LevelManager`, a
+  level change made through `process_events` (exits, `queued_load_level`, respawns) keeps the
+  sounds registered that frame; calling `load_level` / `load_next_level` / `load_prev_level` /
+  `reload_current_level` / `restore_checkpoint` / `respawn` directly in the same frame, before the
+  sync, drops them, so register in `on_level_loaded`. If the audio lock is poisoned
+  (`AudioEngine::with_center` returns `None`) the registration is dropped like every other request
+  of that sync.
+- **Replacing.** A registered sound replaces a built-in or file clip of the same slug (files are
+  loaded only when the engine starts, before any session registers), and nothing the engine does
+  replaces it afterwards. The game's own `AudioCenter::register_clip` or `load_clip_file` on its
+  id, or `register_entry` on its slug, do; `AudioCenter::apply_catalog` clears every entry and so
+  drops every registered sound (register again after it).
+- **Palette and score files.** They are checked when they are loaded (at engine start), so a
+  `palette.toml` or `score.toml` that names a sound registered later fails its check (reported in
+  `load_errors()`, and the file is not used). To use one, load the file again after the sound is
+  registered: `AudioCenter::load_palette_toml` (palette) or `AudioCenter::load_score_toml`
+  (score) through `AudioEngine::with_center`.
 
 ## 5. Verify without speakers
 
@@ -329,7 +491,9 @@ current and requested state, the pending transition, layer gains and parameter v
 - Limits: 8 stems per state, 8 curve points, 8 pending stingers, 16 emitters playing at once.
 - Not available yet: an `[[emitters]]` blueprint section (use `add_audio_emitter`, or actor
   `audio_asset` with `actor_emitters = true`), emitter height, per-level overrides outside
-  `[levels.<id>]`, and a partial `audio_center.toml` that only adds entries.
+  `[levels.<id>]`, a partial `audio_center.toml` that only adds entries (across several assets
+  folders the catalogs are merged, section 1), pitch for built-in engine cues (footsteps,
+  alerts), for UI sounds and for music, and Doppler.
 - **Verification status**: the score, palette and emitter behaviour is tested by deterministic
   offline renders and numeric checks (sample-exact transition frames, crossfade continuity, stem
   phase and gain, parameter smoothing, low-pass and gain routes, palette choices and limits; the
