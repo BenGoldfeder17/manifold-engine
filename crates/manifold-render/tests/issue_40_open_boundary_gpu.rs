@@ -1,7 +1,8 @@
 //! Open-sky world boundaries on the GPU (`flag::OPEN_BOUNDARY`): the CPU and GPU walks agree on a
 //! flagged world, the far edge of an open-sky room is sky in the G-buffer, the face a portal
-//! leaves behind inside it stays a wall, and sun shadow rays that leave through the boundary or
-//! run out of range in a flagged cell are lit. Skips without a hardware GPU.
+//! leaves behind inside it stays a wall, the floor is not darkened along the world's edge, and sun
+//! shadow rays that leave through the boundary or run out of range in a flagged cell are lit.
+//! Skips without a hardware GPU.
 //!
 //! Set `MANIFOLD_ISSUE40_OUT=<dir>` to also write the rendered PNGs.
 
@@ -282,6 +283,44 @@ fn portal_back_face_stays_a_wall_on_the_gpu() {
     let rep = r.check_cpu_gpu_parity(&ctx.device, &ctx.queue, &world, cam);
     let off = rep.total_pixels - rep.matching_pixels;
     assert!(off <= rep.total_pixels / 5000, "CPU and GPU disagree on {off} pixels");
+}
+
+/// The floor's wall-seam darkening is left out along the world's edge, where there is no wall,
+/// and kept along an ordinary boundary wall.
+#[test]
+fn no_seam_darkening_along_the_world_edge() {
+    let Some(ctx) = gpu() else { return };
+    for flagged in [true, false] {
+        let (world, room) = sky_room(10, 10, flagged);
+        // Down at the floor of the west ring column. Quality Off and the sky off: no shadow rays,
+        // so the floor's diffuse light is the ambient term the seam darkening scales.
+        let cam = camera(room.at(1, 5), [0.62, 0.47, EYE], std::f32::consts::PI + 0.02, -0.75);
+        let mut r = renderer(&ctx, &world, RayQuality::Off, (W, H));
+        r.config.debug_view = DebugView::DiffuseIrradiance;
+        let img = r.render_to_rgba8(&ctx.device, &ctx.queue, &scene(&world, cam, SkySettings::default())).0;
+        save(&format!("seam_{flagged}.png"), &img);
+        let g = r.read_gbuffer(&ctx.device, &ctx.queue).expect("G-buffer");
+        let band = |lo: f32, hi: f32| -> Vec<usize> {
+            (0..H)
+                .flat_map(|y| (0..W).map(move |x| (x, y)))
+                .filter(|&(x, y)| {
+                    let s = g.at(x, y);
+                    s.surf == SURF_FLOOR && room.contains(s.cell) && room.xy(s.cell).0 == 0 && s.pos[0] >= lo && s.pos[0] <= hi
+                })
+                .map(|(x, y)| (y * W + x) as usize)
+                .collect()
+        };
+        // Within 0.14 cell of the edge (beyond the slab's WALL_T) against the middle of the cells.
+        let (near, mid) = (band(0.07, 0.14), band(0.4, 0.6));
+        let (l_near, l_mid) = (mean_lum(&img, &near), mean_lum(&img, &mid));
+        eprintln!("flagged {flagged}: near the edge {} px at {l_near:.1}, mid-cell {} px at {l_mid:.1}", near.len(), mid.len());
+        assert!(near.len() > 300 && mid.len() > 300, "too little floor in view: {} / {}", near.len(), mid.len());
+        if flagged {
+            assert!(l_near >= 0.95 * l_mid, "the floor is darkened along the world's edge: {l_near:.1} vs {l_mid:.1}");
+        } else {
+            assert!(l_near <= 0.9 * l_mid, "no seam darkening along a boundary wall: {l_near:.1} vs {l_mid:.1}");
+        }
+    }
 }
 
 /// Frame time of the open-sky repro, flagged and not (`cargo test -p manifold-render --test
