@@ -127,6 +127,132 @@ fn unlinked_door_in_a_flagged_cell_opens_to_sky() {
     }
 }
 
+/// Walls that portals leave behind inside a flagged area (the old neighbours' faces, which gluing
+/// unlinks) and inner edges unlinked by the game stay walls for rays: only the patch's outer ring
+/// is the world's edge.
+#[test]
+fn portal_back_faces_in_a_flagged_area_stay_walls() {
+    let (west, south) = ([-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]);
+    // Behind the mouth at (2,2) edge 0: (3,2) edge 2, seen from (4,2). Behind the mouth at (1,4)
+    // edge 1: (1,5) edge 3, seen from inside (1,5).
+    let check = |world: &World, room: &Patch, what: &str| {
+        let h = march(world, room.at(4, 2), [0.5, 0.5, 0.5], west, 60.0, 64);
+        assert_eq!((h.surf, h.cell, h.index), (Surf::Wall, room.at(3, 2), 2), "{what}: {h:?}");
+        assert!((h.pos[0] - WALL_T).abs() < 1.0e-5, "{what}: the hit is on the slab face: {h:?}");
+        assert!(!open_boundary_edge(world.cell(room.at(3, 2)), 2), "{what}");
+        assert!(!open_boundary_slab(world.cell(room.at(3, 2)), 2), "{what}");
+        assert_eq!(ray_solid_at(world.cell(room.at(3, 2)), [0.03, 0.5], 0.0, 1.0), Some(Tag::Slab { edge: 2, part: SlabPart::Whole }), "{what}");
+        let h = march(world, room.at(1, 5), [0.5, 0.9, 0.5], south, 60.0, 64);
+        assert_eq!((h.surf, h.cell, h.index), (Surf::Wall, room.at(1, 5), 3), "{what}: {h:?}");
+        // The outer ring is still the world's edge (row 3 runs west to the ring).
+        let h = march(world, room.at(4, 3), [0.5, 0.5, 0.5], west, 60.0, 64);
+        let flagged = world.cell(room.at(0, 3)).flags & flag::OPEN_BOUNDARY != 0;
+        let want = if flagged { Surf::Sky } else { Surf::Wall };
+        assert_eq!((h.surf, h.cell, h.index), (want, room.at(0, 3), 2), "{what}: {h:?}");
+    };
+    for flagged in [false, true] {
+        // A runtime portal, glued in a 6x6 open-sky room with a linked inner wall between (2,2)
+        // and (3,2).
+        let (mut b, room) = builder_room(6, 6, true);
+        b.set_kind(room.at(2, 2), 0, EdgeKind::Wall);
+        if flagged {
+            b.open_boundary(&room);
+        }
+        let mut world = finish(b, &room);
+        world.glue_runtime((room.at(2, 2), 0), (room.at(1, 4), 1), EdgeKind::Door).expect("glue");
+        assert!(!world.cell(room.at(3, 2)).edges[2].linked());
+        check(&world, &room, &format!("runtime portal, flagged {flagged}"));
+
+        // Build-time portals, linked before and after `open_boundary`.
+        for link_first in [false, true] {
+            let (mut b, room) = builder_room(6, 6, true);
+            if link_first {
+                b.link(room.at(2, 2), 0, room.at(1, 4), 1, EdgeKind::Door);
+            }
+            if flagged {
+                b.open_boundary(&room);
+            }
+            if !link_first {
+                b.link(room.at(2, 2), 0, room.at(1, 4), 1, EdgeKind::Door);
+            }
+            check(&finish(b, &room), &room, &format!("build-time portal, linked first {link_first}, flagged {flagged}"));
+        }
+
+        // Inner edges the game unlinks itself, before and after `open_boundary`.
+        for unlink_first in [false, true] {
+            let (mut b, room) = builder_room(6, 6, true);
+            if unlink_first {
+                b.unlink(room.at(2, 2), 0);
+                b.unlink(room.at(1, 4), 1);
+            }
+            if flagged {
+                b.open_boundary(&room);
+            }
+            if !unlink_first {
+                b.unlink(room.at(2, 2), 0);
+                b.unlink(room.at(1, 4), 1);
+            }
+            check(&finish(b, &room), &room, &format!("unlinked inner edges, unlinked first {unlink_first}, flagged {flagged}"));
+        }
+    }
+}
+
+/// `open_boundary` records the world's edge per edge: the patch's outer-ring edges that are
+/// unlinked when it runs. Calling it again records the edges anew.
+#[test]
+fn open_boundary_records_the_unlinked_outer_ring() {
+    let bit = |e: u8| flag::OPEN_BOUNDARY_EDGE0 << e;
+    let (mut b, room) = builder_room(4, 3, true);
+    b.open_boundary(&room);
+    for c in room.cells() {
+        let (x, y) = room.xy(c);
+        let outer = [x == 3, y == 2, x == 0, y == 0];
+        for e in 0..4u8 {
+            assert_eq!(b.cell(c).flags & bit(e) != 0, outer[e as usize], "cell ({x}, {y}) edge {e}");
+        }
+    }
+    assert_eq!(b.cell(room.at(1, 1)).flags, flag::OPEN_BOUNDARY, "an inner cell has no world edge");
+    assert_eq!(b.cell(room.at(0, 0)).flags, flag::OPEN_BOUNDARY | bit(2) | bit(3));
+
+    // Two open-sky rooms linked along a seam before the call: the seam is not the world's edge,
+    // so a portal glued on it later leaves a wall behind its mouth.
+    let mut b = WorldBuilder::new();
+    let wr = b.euclidean_room(3, 3, 0.0, CEIL_Z, mat::WHITE_TILE, mat::PLASTER, mat::CEIL_TILE, true, 0);
+    let er = b.euclidean_room(3, 3, 0.0, CEIL_Z, mat::WHITE_TILE, mat::PLASTER, mat::CEIL_TILE, true, 0);
+    for y in 0..3 {
+        b.link(wr.at(2, y), 0, er.at(0, y), 2, EdgeKind::Open);
+    }
+    assert_eq!(b.open_boundary(&wr) + b.open_boundary(&er), 18);
+    assert_eq!(b.cell(wr.at(2, 1)).flags & bit(0), 0);
+    assert_eq!(b.cell(er.at(0, 1)).flags & bit(2), 0);
+    assert_ne!(b.cell(wr.at(0, 1)).flags & bit(2), 0);
+    let mut world = finish(b, &wr);
+    world.glue_runtime((wr.at(2, 1), 0), (wr.at(1, 1), 1), EdgeKind::Door).expect("glue");
+    let h = march(&world, er.at(2, 1), [0.5, 0.5, 0.5], [-1.0, 0.0, 0.0], 60.0, 64);
+    assert_eq!((h.surf, h.cell, h.index), (Surf::Wall, er.at(0, 1), 2), "{h:?}");
+    // The far ends of both rooms are still open to the sky.
+    let h = march(&world, er.at(0, 0), [0.5, 0.5, 0.5], [1.0, 0.0, 0.0], 60.0, 64);
+    assert_eq!((h.surf, h.cell, h.index), (Surf::Sky, er.at(2, 0), 0), "{h:?}");
+
+    // Linked after the call, the seam keeps its record until `open_boundary` runs again.
+    let (mut b, room) = builder_room(3, 3, true);
+    let other = b.euclidean_room(3, 3, 0.0, CEIL_Z, mat::WHITE_TILE, mat::PLASTER, mat::CEIL_TILE, true, 0);
+    b.open_boundary(&room);
+    b.link(room.at(2, 1), 0, other.at(0, 1), 2, EdgeKind::Open);
+    assert_ne!(b.cell(room.at(2, 1)).flags & bit(0), 0);
+    assert!(!open_boundary_edge(b.cell(room.at(2, 1)), 0), "a linked edge never opens to the sky");
+    b.open_boundary(&room);
+    assert_eq!(b.cell(room.at(2, 1)).flags & bit(0), 0);
+    assert_ne!(b.cell(room.at(2, 0)).flags & bit(0), 0, "the rest of the ring is kept");
+
+    // Without `OPEN_BOUNDARY` a recorded edge does nothing.
+    let (mut b, room) = builder_room(3, 3, true);
+    b.open_boundary(&room);
+    b.cell_mut(room.at(0, 1)).flags &= !flag::OPEN_BOUNDARY;
+    assert!(!open_boundary_edge(b.cell(room.at(0, 1)), 2));
+    assert!(open_boundary_edge(b.cell(room.at(0, 0)), 2));
+}
+
 #[test]
 fn walking_is_unchanged() {
     let body = Body { radius: BODY_R, height: BODY_H };

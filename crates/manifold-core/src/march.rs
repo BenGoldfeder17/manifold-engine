@@ -23,8 +23,8 @@ pub enum Surf {
     Soffit,
     ExitPanel,
     Prop,
-    /// Open outdoor sky dome (`ceil_mat == mat::SKY`), or the world's edge: an unlinked edge of a
-    /// cell with `flag::OPEN_BOUNDARY` (hit on the edge plane, `index` = the edge).
+    /// Open outdoor sky dome (`ceil_mat == mat::SKY`), or the world's edge of an open-sky area
+    /// (`solid::open_boundary_edge`; hit on the edge plane, `index` = the edge).
     Sky,
 }
 

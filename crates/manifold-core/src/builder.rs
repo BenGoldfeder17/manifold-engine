@@ -233,22 +233,35 @@ impl WorldBuilder {
         patch
     }
 
-    /// Mark `patch` as an open-sky area whose unlinked edges are the world's edge: set
-    /// `flag::OPEN_BOUNDARY` on every cell of the patch whose ceiling is `mat::SKY`. See the flag for
-    /// what changes (rays only; bodies are still stopped). Inner edges of the patch must stay linked
-    /// (use kind `Wall` for inner walls): an unlinked inner edge of a flagged cell opens to sky too.
-    /// Ray casts through `march` (physics, aiming) end on a boundary edge's plane as `Surf::Sky`, so
-    /// a portal cannot be aimed at it.
+    /// Mark `patch` as an open-sky area whose outer edges are the world's edge: on every cell of the
+    /// patch whose ceiling is `mat::SKY`, set `flag::OPEN_BOUNDARY` and record as the world's edge
+    /// (`flag::OPEN_BOUNDARY_EDGE0 << e`) exactly those edges on the patch's outer ring that are
+    /// unlinked now. See the flag for what changes (rays only; bodies are still stopped). Edges
+    /// unlinked later (the faces portals and links leave behind, inner walls) stay walls, and so do
+    /// unlinked inner edges; link the area's rooms to each other before calling this (or call it
+    /// again). Ray casts through `march` (physics, aiming) end on a boundary edge's plane as
+    /// `Surf::Sky`, so a portal cannot be aimed at it.
     /// Ids of `patch` outside this builder are skipped. Returns how many cells were flagged (the
     /// patch's open-sky cells, including any that already had the flag).
     pub fn open_boundary(&mut self, patch: &Patch) -> usize {
+        use crate::consts::flag::{OPEN_BOUNDARY, OPEN_BOUNDARY_EDGE0};
         let len = self.cells.len() as u64;
         let start = (patch.base as u64).min(len) as usize;
         let end = (patch.base as u64 + patch.w as u64 * patch.h as u64).min(len) as usize;
         let mut flagged = 0;
-        for c in &mut self.cells[start..end] {
+        for (i, c) in self.cells[start..end].iter_mut().enumerate() {
             if c.ceil_mat == mat::SKY {
-                c.flags |= crate::consts::flag::OPEN_BOUNDARY;
+                // Position in the patch (the range is empty unless it starts at `patch.base`).
+                let (k, w) = (i as u64, patch.w as u64);
+                let (x, y) = (k % w, k / w);
+                let ring = [x + 1 == w, y + 1 == patch.h as u64, x == 0, y == 0];
+                let mut flags = (c.flags & !(OPEN_BOUNDARY_EDGE0 * 0xF)) | OPEN_BOUNDARY;
+                for (e, (&outer, edge)) in ring.iter().zip(&c.edges).enumerate() {
+                    if outer && !edge.linked() {
+                        flags |= OPEN_BOUNDARY_EDGE0 << e;
+                    }
+                }
+                c.flags = flags;
                 flagged += 1;
             }
         }

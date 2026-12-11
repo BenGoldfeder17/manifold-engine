@@ -1,7 +1,7 @@
 //! Open-sky world boundaries on the GPU (`flag::OPEN_BOUNDARY`): the CPU and GPU walks agree on a
-//! flagged world, the far edge of an open-sky room is sky in the G-buffer, and sun shadow rays
-//! that leave through the boundary or run out of range in a flagged cell are lit. Skips without
-//! a hardware GPU.
+//! flagged world, the far edge of an open-sky room is sky in the G-buffer, the face a portal
+//! leaves behind inside it stays a wall, and sun shadow rays that leave through the boundary or
+//! run out of range in a flagged cell are lit. Skips without a hardware GPU.
 //!
 //! Set `MANIFOLD_ISSUE40_OUT=<dir>` to also write the rendered PNGs.
 
@@ -10,7 +10,7 @@ use manifold_core::consts::{EYE, mat};
 use manifold_core::gpu::{LightBake, pack_cells};
 use manifold_core::view::Camera;
 use manifold_core::world::{LevelMeta, Pose, SkySettings, World};
-use manifold_core::{Patch, WorldBuilder};
+use manifold_core::{EdgeKind, Patch, WorldBuilder};
 use manifold_render::{
     BackendPreference, DebugView, FrameScene, GBufferReadback, GpuContext, RayQuality, RenderConfig, Renderer,
     UpscaleMode, create_headless_context, trace_primary_with_meshes,
@@ -252,6 +252,36 @@ fn sun_rule_lights_floor_beyond_24_cells() {
     eprintln!("{} floor px in rows 30-39: unflagged {l_plain:.1}, flagged {l_flagged:.1}", px.len());
     assert!(px.len() > 5000, "too little floor 30+ rows from the edge: {}", px.len());
     assert!(l_flagged >= 1.5 * l_plain, "the far floor is not sunlit: flagged {l_flagged:.1}, unflagged {l_plain:.1}");
+}
+
+/// The face a portal leaves behind inside a flagged area (the old neighbour's face, which gluing
+/// unlinks) is a wall on the GPU and in the CPU twin, not a floor-to-sky strip of the world's edge.
+#[test]
+fn portal_back_face_stays_a_wall_on_the_gpu() {
+    let Some(ctx) = gpu() else { return };
+    let mut b = WorldBuilder::new();
+    let room = b.euclidean_room(6, 6, 0.0, 30.0, mat::WHITE_TILE, mat::PLASTER, mat::CEIL_TILE, true, 0);
+    b.set_kind(room.at(2, 2), 0, EdgeKind::Wall);
+    assert_eq!(b.open_boundary(&room), 36);
+    let spawn = Pose::new(room.at(4, 2), 0.5, 0.5, NORTH);
+    let mut world = b.finish(LevelMeta { spawn, ..LevelMeta::default() });
+    world.glue_runtime((room.at(2, 2), 0), (room.at(1, 4), 1), EdgeKind::Door).expect("glue");
+    let back = room.at(3, 2);
+
+    // Looking west from (4,2) at the back of the portal wall: (3,2) edge 2.
+    let cam = camera(room.at(4, 2), [0.43, 0.47, EYE], std::f32::consts::PI + 0.02, 0.02);
+    let (_, g) = shoot(&ctx, &world, RayQuality::High, cam, SkySettings::default(), "portal_back_face");
+    let s = g.at(W / 2, H / 2);
+    assert_eq!((s.surf, s.cell, s.index), (SURF_WALL, back, 2), "{s:?}");
+    let cpu = trace_primary_with_meshes(&world, &MeshGpuFrame::default(), &[], cam.cell, cam.pos, pixel_ray(&cam, W / 2, H / 2), 60.0);
+    assert_eq!((cpu.surf, cpu.cell), (SURF_WALL, back), "{cpu:?}");
+    let holes = g.samples.iter().filter(|s| s.surf == SURF_SKY && s.cell == back && s.index == 2).count();
+    assert_eq!(holes, 0, "{holes} pixels see sky through the back of the portal wall");
+
+    let mut r = renderer(&ctx, &world, RayQuality::High, (320, 180));
+    let rep = r.check_cpu_gpu_parity(&ctx.device, &ctx.queue, &world, cam);
+    let off = rep.total_pixels - rep.matching_pixels;
+    assert!(off <= rep.total_pixels / 5000, "CPU and GPU disagree on {off} pixels");
 }
 
 /// Frame time of the open-sky repro, flagged and not (`cargo test -p manifold-render --test

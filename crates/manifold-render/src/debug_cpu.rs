@@ -176,8 +176,8 @@ pub struct CpuPrimaryHit {
 /// of [`march`] with every cell's other mesh instances tested against its nearest surface
 /// ([`cpu_ray_mesh_in_cell_textured`]). `textures` is the mesh texture array (for alpha
 /// cutouts; `&[]` tests base alpha only). Open world boundaries (`flag::OPEN_BOUNDARY`) follow
-/// `march`: no slab on an unlinked `Wall` edge, sky (`12`) where the ray leaves through an
-/// unlinked edge.
+/// `march`: no slab on an unlinked `Wall` edge on the world's edge, sky (`12`) where the ray
+/// leaves through one (`open_boundary_edge`).
 pub fn trace_primary_with_meshes(
     world: &World,
     frame: &MeshGpuFrame,

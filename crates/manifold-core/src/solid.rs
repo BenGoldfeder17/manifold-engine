@@ -335,10 +335,13 @@ pub fn solid_at(cell: &Cell, p: V2, zlo: f32, zhi: f32) -> Option<Tag> {
 }
 
 /// True when a ray leaving `cell` through edge `e` ends in open sky: the cell has
-/// `flag::OPEN_BOUNDARY` and the edge is unlinked.
+/// `flag::OPEN_BOUNDARY`, the edge is marked as the world's edge (`flag::OPEN_BOUNDARY_EDGE0 << e`)
+/// and it is unlinked.
 pub fn open_boundary_edge(cell: &Cell, e: u8) -> bool {
-    cell.flags & crate::consts::flag::OPEN_BOUNDARY != 0
-        && cell.edges.get(e as usize).is_some_and(|edge| !edge.linked())
+    use crate::consts::flag::{OPEN_BOUNDARY, OPEN_BOUNDARY_EDGE0};
+    let Some(edge) = cell.edges.get(e as usize) else { return false };
+    let mask = OPEN_BOUNDARY | (OPEN_BOUNDARY_EDGE0 << e);
+    cell.flags & mask == mask && !edge.linked()
 }
 
 /// True when edge `e`'s wall slab is left out for rays: `open_boundary_edge` and kind `Wall`.
