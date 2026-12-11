@@ -2986,7 +2986,7 @@ impl GameSession {
                 orbs.sort_unstable();
                 let keep = self.max_thrown_orbs.max(1) - 1;
                 if orbs.len() > keep {
-                    for id in orbs[..orbs.len() - keep].to_vec() {
+                    for &id in &orbs[..orbs.len() - keep] {
                         self.physics.remove_body(id);
                     }
                 }
@@ -3469,7 +3469,7 @@ impl GameSession {
                         };
                         if let Some(shot) = aim_projectile_at_player(
                             &self.world,
-                            &sight_from_player,
+                            sight_from_player,
                             actor.pose,
                             a_z,
                             player_pose,
