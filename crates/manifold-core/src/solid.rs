@@ -52,6 +52,7 @@ impl Boxes {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn edge_box(e: u8, d0: f32, d1: f32, f0: f32, f1: f32, z0: f32, z1: f32, tag: Tag) -> SolidBox {
     let p = edge_point(e, d0, f0);
     let q = edge_point(e, d1, f1);
