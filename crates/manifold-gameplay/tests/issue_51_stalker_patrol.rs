@@ -230,6 +230,40 @@ fn investigate_unreachable_target_gives_up() {
 }
 
 #[test]
+fn investigate_a_prop_cell_walks_into_it() {
+    // Corridor S - A - T; T holds a server rack that `can_walk` refuses from A, yet a body can
+    // enter T beside it. The player is in a separate room, out of sight and silent. The stalker
+    // walks into T and only then returns to Patrol.
+    let mut b = WorldBuilder::new();
+    let r = open_room(&mut b, 3, 1);
+    let (a, t) = (r.at(1, 0), r.at(2, 0));
+    b.cell_mut(t).prop = prop::SERVER_RACK;
+    b.cell_mut(t).prop_seed = 0;
+    let home = open_room(&mut b, 1, 1).at(0, 0);
+    let world = b.finish(LevelMeta::default());
+    assert!(!manifold_core::validate::can_walk(&world, a, 0), "can_walk refuses A -> T");
+    let player = Pose::new(home, 0.5, 0.5, 0.0);
+    let (mut s, i) = session_with(world, player, "stalker", Pose::new(r.at(0, 0), 0.5, 0.5, 0.0), StalkerTuning::default());
+    s.actors[i].ai_state = AiBehaviorState::Investigate;
+    s.actors[i].ai_target_cell = Some(t);
+    let mut reached = false;
+    for _ in 0..(5.0 / DT) as usize {
+        step_still(&mut s);
+        if s.actors[i].ai_state != AiBehaviorState::Investigate {
+            break;
+        }
+        reached |= s.actors[i].pose.cell == t;
+    }
+    assert!(
+        reached || s.actors[i].pose.cell == t,
+        "the stalker gave up on the prop cell before entering it; state {:?}, pose {:?}",
+        s.actors[i].ai_state,
+        s.actors[i].pose
+    );
+    assert_eq!(s.actors[i].ai_state, AiBehaviorState::Patrol, "it gives up once it is in T");
+}
+
+#[test]
 fn stuck_patrol_repicks() {
     // Column S, C, N. A barricade spans C's middle from wall to wall; the stalker stands in C's
     // south half, so it can leave south but not north. The player is in a separate room.

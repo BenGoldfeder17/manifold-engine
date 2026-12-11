@@ -143,3 +143,76 @@ fn stalker_steps_into_a_prop_cell_to_reach_a_seen_player() {
         s.actors[i].pose
     );
 }
+
+/// An open 3x3 room; the middle cell C holds a server rack (x 0.32..0.68, y 0.28..0.72). The
+/// stalker is in the north-middle cell N, the player stands still in the south-middle cell S,
+/// hidden by the rack. The shortest walk N-C-S runs straight through the rack; the way round
+/// (east or west side) is free. Returns the status, the stalker's state and pose after at most 10 s.
+fn rack_room(
+    tuning: manifold_core::world::StalkerTuning,
+    investigate: bool,
+) -> (manifold_core::view::GameStatus, manifold_gameplay::AiBehaviorState, Pose) {
+    use manifold_core::consts::prop;
+    use manifold_core::march::clear_line;
+    use manifold_core::validate::can_walk;
+    use manifold_core::view::GameStatus;
+    use manifold_gameplay::AiBehaviorState;
+
+    let mut b = WorldBuilder::new();
+    let r = b.euclidean_room(3, 3, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0);
+    let (n, c, s_cell) = (r.at(1, 2), r.at(1, 1), r.at(1, 0));
+    b.cell_mut(c).prop = prop::SERVER_RACK;
+    b.cell_mut(c).prop_seed = 0;
+    let mut world = b.finish(LevelMeta::default());
+    assert!(!can_walk(&world, n, 3), "can_walk refuses N -> C");
+    assert!(
+        !clear_line(&world, s_cell, [0.5, 0.5, 0.7], [0.5, 2.5, 0.7]),
+        "the rack hides the player"
+    );
+    world.meta.spawn = Pose::new(s_cell, 0.5, 0.5, std::f32::consts::FRAC_PI_2);
+    let mut s = GameSession::new(world, AssetRegistry::builtin_starter(), PostProfile::CleanModern);
+    let mut def = ActorSpawnDef::new(
+        "hunter",
+        "stalker_ai",
+        Pose::new(n, 0.5, 0.5, -std::f32::consts::FRAC_PI_2),
+    );
+    def.stalker = tuning;
+    let i = s.spawn_actor_from_def(&def);
+    if investigate {
+        s.actors[i].ai_state = AiBehaviorState::Investigate;
+        s.actors[i].ai_target_cell = Some(s_cell);
+    }
+    for _ in 0..(10.0 / DT) as usize {
+        s.step(&PlayerInput::default(), DT);
+        if s.status != GameStatus::Playing {
+            break;
+        }
+    }
+    (s.status, s.actors[i].ai_state, s.actors[i].pose)
+}
+
+/// A prop cell is entered only when it is the goal: on the way through, the route goes round it.
+#[test]
+fn investigating_stalker_goes_round_a_rack_on_its_route() {
+    let (status, state, pose) =
+        rack_room(manifold_core::world::StalkerTuning::default(), true);
+    assert_eq!(
+        status,
+        manifold_core::view::GameStatus::GameOver,
+        "state {state:?}, pose {pose:?}"
+    );
+}
+
+#[test]
+fn omniscient_stalker_goes_round_a_rack_on_its_route() {
+    let t = manifold_core::world::StalkerTuning {
+        omniscient: true,
+        ..manifold_core::world::StalkerTuning::default()
+    };
+    let (status, state, pose) = rack_room(t, false);
+    assert_eq!(
+        status,
+        manifold_core::view::GameStatus::GameOver,
+        "state {state:?}, pose {pose:?}"
+    );
+}
