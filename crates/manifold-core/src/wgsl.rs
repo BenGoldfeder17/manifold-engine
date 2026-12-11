@@ -406,4 +406,17 @@ fn edge_frame_weight(c: Cell, e: u32, p: vec3<f32>) -> f32 {
   let in_z = zr >= op.z - FRAME_BAND && zr <= op.w + FRAME_BAND;
   return select(0.0, 1.0, in_f && in_z && ec.x <= WALL_T + 1.0e-3);
 }
+// Frame band on an exit panel, which fills its edge's opening: 1 within FRAME_BAND of the
+// opening's sides and top (and of its bottom when the opening starts above the floor), 0 in the
+// panel's interior and for edges without an opening.
+fn edge_panel_frame_weight(c: Cell, e: u32, p: vec3<f32>) -> f32 {
+  let op = kind_opening(edge_kind(c.e_info[e]));
+  if (op.x > op.y) { return 0.0; }
+  let ec = edge_coords(e, p.xy);
+  let zr = p.z - edge_floor_z(c, e);
+  let near_side = ec.y < op.x + FRAME_BAND || ec.y > op.y - FRAME_BAND;
+  let near_top = zr > op.w - FRAME_BAND;
+  let near_bottom = op.z > 0.0 && zr < op.z + FRAME_BAND;
+  return select(0.0, 1.0, near_side || near_top || near_bottom);
+}
 "#;

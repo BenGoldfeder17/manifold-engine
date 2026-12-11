@@ -288,8 +288,8 @@ fn surface_uv_and_mat(
     let e = min(hit_index, 3u);
     let ec = edge_coords(e, pos.xy);
     let fz = plane_at(c.floor, pos.xy);
-    // A wall slab may carry its edge's material override; exit panels, risers and soffits keep the cell's.
-    let m = select(cell_wall_mat(c), edge_wall_mat(c, e), surf == SURF_WALL);
+    // A wall slab and an exit panel may carry their edge's material override; risers and soffits keep the cell's.
+    let m = select(cell_wall_mat(c), edge_wall_mat(c, e), surf == SURF_WALL || surf == SURF_EXIT_PANEL);
     return vec3<f32>(clamp(ec.y, 0.0, 1.0), max(pos.z - fz, 0.0), f32(m));
   }
   let u_box = select(fract(pos.x + pos.y), fract(pos.y), abs(n.x) > 0.5);
@@ -439,7 +439,7 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
     else if (hit_surf == SURF_CEIL) { m_surf = 1u; }
     else if (hit_surf == SURF_PILLAR) { m_surf = 4u; }
     else if (hit_surf == SURF_PROP) { m_surf = 5u; }
-    else if (hit_surf == SURF_EXIT_PANEL) { m_surf = 6u; }
+    else if (hit_surf == SURF_EXIT_PANEL) { m_surf = select(6u, 2u, edge_has_wall_mat(c.e_info[min(hit_index, 3u)])); }
     else if (hit_surf == SURF_RISER || hit_surf == SURF_SOFFIT) { m_surf = 7u; }
 
     var min_in: MatIn;

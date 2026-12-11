@@ -90,14 +90,16 @@ fn fs_resolve(@builtin(position) frag: vec4<f32>) -> ResolveOut {
   let hit_index = (ids.y >> 4u) & 0xFFu;
   let n0 = decode_oct_n(nm.xy);
 
-  // Emissive frame tint around a wall opening (per-edge visuals). Added here at full resolution,
-  // after the spatial filter, so the thin band is not blurred across the wall.
+  // Emissive frame tint around a wall opening (per-edge visuals), and on an exit panel a band
+  // just inside its opening. Added here at full resolution, after the spatial filter, so the thin
+  // band is not blurred across the wall.
   var frame_tint = vec3<f32>(0.0);
-  if (hit_surf == 4u && hit_index < 4u && hit_cell < u.counts.y) { // 4 = SURF_WALL
+  if ((hit_surf == 4u || hit_surf == 8u) && hit_index < 4u && hit_cell < u.counts.y) { // 4 = SURF_WALL, 8 = SURF_EXIT_PANEL
     let tc = cells[hit_cell];
     let tint = edge_frame_tint(tc, hit_index);
     if (tint.w > 0.0) {
-      frame_tint = tint.rgb * (tint.w * edge_frame_weight(tc, hit_index, pos_t.xyz));
+      let fw = select(edge_frame_weight(tc, hit_index, pos_t.xyz), edge_panel_frame_weight(tc, hit_index, pos_t.xyz), hit_surf == 8u);
+      frame_tint = tint.rgb * (tint.w * fw);
     }
   }
 
