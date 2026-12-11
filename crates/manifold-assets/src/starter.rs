@@ -286,14 +286,17 @@ pub struct AssetRegistry {
 pub struct MeshPlacement<'a> {
     pub mesh_id: &'a str,
     pub pose: Pose,
-    /// Height of the mesh origin above the floor at `(pose.x, pose.y)`; for a view model
-    /// (`view_model: true`) the absolute height in `pose.cell`'s chart instead.
+    /// Height of the mesh origin above the floor at `(pose.x, pose.y)`; with `absolute_z`, and
+    /// for a view model (`view_model: true`), the absolute height in `pose.cell`'s chart instead.
     pub z_offset: f32,
     pub scale: f32,
     pub anim_time: f32,
     pub highlighted: bool,
     /// Pitch and roll after `pose.yaw` (visual only; see [`MeshTilt`]).
     pub tilt: MeshTilt,
+    /// `z_offset` is the absolute height in `pose.cell`'s chart instead of a height above the floor
+    /// at `(pose.x, pose.y)` (default `false`). Ignored for view models (always absolute).
+    pub absolute_z: bool,
     /// First-person view model: one instance flagged [`crate::INST_FLAG_VIEWMODEL`] at
     /// `(pose.x, pose.y, z_offset)` in `pose.cell` (the camera's cell), which may lie outside
     /// the cell; see [`crate::place_view_model_instance`]. `false` by default.
@@ -310,6 +313,7 @@ impl Default for MeshPlacement<'_> {
             anim_time: 0.0,
             highlighted: false,
             tilt: MeshTilt::NONE,
+            absolute_z: false,
             view_model: false,
         }
     }
@@ -827,6 +831,16 @@ impl AssetRegistry {
                 );
                 continue;
             }
+            // An absolute height becomes the height above the floor at the pose, so the pivot
+            // instance lands at `z_offset` (its portal copies follow it).
+            let z_base = if p.absolute_z {
+                let Some(cell) = world.cells.get(p.pose.cell as usize) else {
+                    continue;
+                };
+                p.z_offset - cell.floor.at(p.pose.x, p.pose.y)
+            } else {
+                p.z_offset
+            };
             place_bvh_instance_in_world_tilted(
                 &mut frame,
                 world,
@@ -837,7 +851,7 @@ impl AssetRegistry {
                 aabb_max,
                 idx as u16,
                 p.pose,
-                p.z_offset,
+                z_base,
                 p.scale,
                 p.tilt,
                 p.highlighted,
