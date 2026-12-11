@@ -17,7 +17,7 @@ use manifold_core::blueprint::LevelBlueprint;
 use manifold_core::validate::validate;
 use manifold_core::view::PostProfile;
 use manifold_core::world::World;
-use manifold_gameplay::{GameEvent, GameSession, LevelManager, PlayerInput};
+use manifold_gameplay::{GameEvent, GameSession, LevelManager, PlayerInput, ViewMode};
 use manifold_procgen::{ComposeConfig, LevelArchetype, compose_level};
 use manifold_render::{
     BackendPreference, DebugView, FrameScene, QualityPreset, RayQuality, RenderConfig, Renderer,
@@ -121,7 +121,7 @@ fn subcommand_usage(cmd: &str) -> Option<String> {
         "audio" => "manifold audio list [--dir assets]\n  List the Audio Center catalog and report clips that failed to load.\nmanifold audio preview <slug> [--out out/audio_preview.wav] [--secs 2.5] [--dir assets]\n  Render one asset alone (no ambience hum) to a 16-bit stereo WAV (0.1-30 s).\nmanifold audio validate [--dir assets]\n  Check audio/score.toml, audio/palette.toml, every clip they use (exists and decodes), stem\n  lengths, tempo data, and the audio rule actions and music tracks of every level; exit 1 on errors.\nmanifold audio score [--dir assets]\n  Print the resolved score: parameters, states and layers, transitions, auto rules, stingers,\n  bindings, mix routes, per-level states (and the palette's entries).\nmanifold audio timeline <timeline.toml> [--out out/audio_timeline.wav] [--dir assets]\n  Render a scripted timeline offline (deterministic) and print peak, RMS, clicks and transitions.\n  Keys: seconds, sample_rate, hum, ambience, [[cue]] at, state, state_now, fade, params, stinger,\n  event, music, stop_music, level.\nmanifold audio init-score [--dir assets] [--force]\n  Write commented audio/score.toml and audio/palette.toml templates to start from.".to_string(),
         "levels" => "manifold levels list [--dir assets]\nmanifold levels validate [--dir assets] [--strict]\n  List or validate every level in level_playlist.toml (exit 1 if any fails; warnings are printed, and --strict also fails on any warning).".to_string(),
         "validate" => format!("manifold validate [WORLD SOURCE]\n  Print the validation report as JSON (errors, warnings, reachability_warnings); exit 1 if the world has errors.\n  --strict  also exit 1 if there are any warnings.\n{WORLD_FLAGS}"),
-        "shot" => format!("manifold shot [WORLD SOURCE] [OPTIONS]\n  Render a screenshot PNG.\nOPTIONS:\n  --out <file.png>  (default out/shot.png)   --size WxH (default 1280x720)\n  --quality off|low|high|ultra   --upscale auto|dlss|tsr|bilinear (metalfx = tsr)\n  --preset native|quality|balanced|performance|ultra   --debug <view>\n  --backend auto|vulkan|dx12|metal   --frames <1-64> (default 4)\n  --showcase <index|name>   --no-hud   --cpu (CPU ray-cast preview, no GPU)\n  --ui-screen hud|dialogue|pause|codex|codex-npcs|levels|settings|controls\n  --talk-npc <npc_id>   (error if the NPC does not exist)\n{WORLD_FLAGS}"),
+        "shot" => format!("manifold shot [WORLD SOURCE] [OPTIONS]\n  Render a screenshot PNG.\nOPTIONS:\n  --out <file.png>  (default out/shot.png)   --size WxH (default 1280x720)\n  --quality off|low|high|ultra   --upscale auto|dlss|tsr|bilinear (metalfx = tsr)\n  --preset native|quality|balanced|performance|ultra   --debug <view>\n  --backend auto|vulkan|dx12|metal   --frames <1-64> (default 4)\n  --showcase <index|name>   --no-hud   --cpu (CPU ray-cast preview, no GPU)\n  --third-person  (player 0's built-in third-person view, snapped fully out)\n  --ui-screen hud|dialogue|pause|codex|codex-npcs|levels|settings|controls\n  --talk-npc <npc_id>   (error if the NPC does not exist)\n{WORLD_FLAGS}"),
         "playtest" => "manifold playtest --script <file.toml> [--out-dir out/playtest] [--size WxH] [--backend ...]\n  Run a scripted playtest; prints a JSON report and exits 1 if an assertion fails.\n  Unknown keys in the script are errors. See the schema in `manifold playtest --schema`.".to_string(),
         "map" => format!("manifold map [WORLD SOURCE] [--out out/map.png] [--size <px>] [--depth <n>]\n  Render the unfolded topology map.\n{WORLD_FLAGS}"),
         "agree" => format!("manifold agree [WORLD SOURCE] [--backend auto|vulkan|dx12|metal]\n  CPU vs GPU primary-ray parity; exit 1 below 99.5%.\n{WORLD_FLAGS}"),
@@ -585,6 +585,7 @@ fn cmd_shot(args: &[String]) -> Result<(), String> {
     let mut show_hud = true;
     let mut ui_screen_arg: Option<String> = None;
     let mut talk_npc_arg: Option<String> = None;
+    let mut third_person = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -602,6 +603,9 @@ fn cmd_shot(args: &[String]) -> Result<(), String> {
                     b.parse().map_err(|_| "bad height")?,
                 );
                 i += 1;
+            }
+            "--third-person" => {
+                third_person = true;
             }
             "--quality" if i + 1 < args.len() => {
                 quality = match args[i + 1].to_ascii_lowercase().as_str() {
@@ -702,6 +706,10 @@ fn cmd_shot(args: &[String]) -> Result<(), String> {
             session.player.pose = *p;
         }
     }
+    if third_person {
+        session.set_view_mode(0, ViewMode::ThirdPerson);
+        session.player.snap_view();
+    }
 
     if let Some(parent) = out_path.parent()
         && !parent.as_os_str().is_empty()
@@ -710,7 +718,7 @@ fn cmd_shot(args: &[String]) -> Result<(), String> {
     }
 
     if cpu_only {
-        let cam = session.player.camera(&session.world);
+        let cam = session.view_camera(0);
         let png = render_cpu_preview_png(&session.world, &cam, size.0, size.1)?;
         fs::write(&out_path, png).map_err(|e| format!("write error: {e}"))?;
         println!("Wrote CPU ray-cast preview -> {}", out_path.display());
@@ -845,7 +853,7 @@ fn cmd_shot(args: &[String]) -> Result<(), String> {
         let ui_rgba = ui.render_rgba(&ui_ctx, size.0, size.1);
         let scene = FrameScene {
             world: Some(&session.world),
-            camera: session.player.camera(&session.world),
+            camera: session.view_camera(0),
             flashlight: session.flashlight_state(),
             sprites: &sprites,
             meshes: Some(&meshes),
