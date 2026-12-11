@@ -1763,6 +1763,7 @@ fn player_input(
         fire_held: held(InputAction::PrimaryFire),
         throw_prop: pressed(InputAction::SecondaryThrow),
         toggle_flashlight: pressed(InputAction::Flashlight),
+        toggle_view: pressed(InputAction::ToggleView),
         interact: pressed(InputAction::Interact),
         interact_held: held(InputAction::Interact),
         drop_marker: pressed(InputAction::DropMarker),
@@ -3324,6 +3325,26 @@ mod tests {
         assert!(!third.jump && !third.jump_held && !third.interact_held);
         assert_eq!(third.abilities_held, [false; manifold_gameplay::ABILITY_SLOTS]);
         assert_eq!(third.triggers, [0.0, 0.0]);
+    }
+
+    /// Issue 38: `V` (the default `toggle_view` binding) gives the press edge `toggle_view`, on
+    /// the first frame only.
+    #[test]
+    fn toggle_view_comes_from_its_binding() {
+        let map = InputMap::default();
+        let pad = GamepadFrame::default();
+        let mut st = InputState::new();
+        st.press("KeyV", true);
+        let first = player_input(&map, &st, &pad, (0.0, 0.0), 0.0, 1.0 / 60.0);
+        assert!(first.toggle_view);
+        st.end_frame();
+        let second = player_input(&map, &st, &pad, (0.0, 0.0), 0.0, 1.0 / 60.0);
+        assert!(!second.toggle_view, "an edge: held down it does not toggle again");
+        st.release("KeyV");
+        st.end_frame();
+        st.press("KeyF", true);
+        let other = player_input(&map, &st, &pad, (0.0, 0.0), 0.0, 1.0 / 60.0);
+        assert!(!other.toggle_view && other.toggle_flashlight);
     }
 
     /// Issue 46: a pad press that a menu or dialogue used (`set_gamepad` with `edges` false, as

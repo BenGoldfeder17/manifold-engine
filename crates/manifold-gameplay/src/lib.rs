@@ -73,8 +73,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 /// Device-independent per-frame player controls (from Keyboard/Mouse, Gamepad, or Playtest Script).
 ///
 /// Buttons come in two kinds. A **press edge** is true only on the frame the button goes down
-/// (`jump`, `fire`, `throw_prop`, `toggle_flashlight`, `interact`, `drop_marker`, `abilities`,
-/// `reload`). A **held** state is true on every frame the button is down (`sprint`, `crouch`,
+/// (`jump`, `fire`, `throw_prop`, `toggle_flashlight`, `toggle_view`, `interact`, `drop_marker`,
+/// `abilities`, `reload`). A **held** state is true on every frame the button is down (`sprint`, `crouch`,
 /// `fire_held`, `aim_held`, `jump_held`, `interact_held`, `abilities_held`). A press that reaches
 /// the game sets both kinds of its button together (`jump` and `jump_held` on the first frame).
 /// While a menu or dialogue has the input, the window passes `PlayerInput::default()` (all off).
@@ -117,6 +117,15 @@ pub struct PlayerInput {
     pub throw_prop: bool,
     /// Press edge: toggle the flashlight.
     pub toggle_flashlight: bool,
+    /// Press edge (true on the frame the button goes down, `V` / Pad R3 by default): switch this
+    /// player between first- and third-person view ([`PlayerView::mode`]). Ignored when the
+    /// player's view is [`PlayerView::locked`], and like every control while the session is not
+    /// `Playing` (paused, a menu or a conversation: the window then sends no input) and while the
+    /// player is down. With a game camera in use ([`GameSession::set_camera_override`]) the mode
+    /// still flips and shows once the camera is cleared. A game reads or cancels it in
+    /// [`ManifoldGame::before_step`] like any input.
+    #[serde(default)]
+    pub toggle_view: bool,
     /// Press edge: interact with what the player faces (talk, use, pick up).
     pub interact: bool,
     /// Held: the interact button is down, for hold-to-interact ("hold to pet"). The session
@@ -2443,8 +2452,9 @@ impl GameSession {
     /// [`GameSession::register_sound`] that no audio sync has registered yet are carried into
     /// the new session (the Audio Center keeps registered sounds across worlds). Call it from
     /// `ManifoldGame::before_step` or `on_tick`: the app then
-    /// notices the new generation at the end of the frame, calls `on_level_loaded` and re-uploads
-    /// everything to the GPU. Called from anywhere else (a window event, a menu callback), the GPU
+    /// notices the new generation at the end of the frame, gives each player whose new view is
+    /// still the default its previous [`PlayerView`] back, calls `on_level_loaded` (which may set
+    /// the views again) and re-uploads everything to the GPU. Called from anywhere else (a window event, a menu callback), the GPU
     /// re-upload still happens at the next render, but `on_level_loaded` is not called.
     ///
     /// Not for a session owned by a `LevelManager` (`ManagedGame`): its
@@ -3577,6 +3587,14 @@ impl GameSession {
         // 1. Camera look (preserving screen-right turning even after Möbius mirror portal flips!)
         let turn_sign = if self.player.pose.mirror { 1.0 } else { -1.0 };
         self.player.pose.yaw += input.look_yaw_delta * turn_sign;
+        // The view toggle comes before the pitch clamp, so this step already keeps to the new
+        // mode's limits.
+        if input.toggle_view && !self.player.view.locked {
+            self.player.view.mode = match self.player.view.mode {
+                ViewMode::FirstPerson => ViewMode::ThirdPerson,
+                ViewMode::ThirdPerson => ViewMode::FirstPerson,
+            };
+        }
         let (lo, hi) = self.player.pitch_limits();
         self.player.pitch = (self.player.pitch - input.look_pitch_delta).clamp(lo, hi);
         self.player.zoom = (self.player.zoom + input.zoom_delta).clamp(1.0, 3.0);

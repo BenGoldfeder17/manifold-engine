@@ -44,9 +44,15 @@
 //!   casts no shadows and reaches the cells within 3 cell steps of the character (about 6 m,
 //!   against the headlamp's 12 cells), and takes up to 24 of the frame's 256 GPU dynamic-light
 //!   slots.
+//! - **Switching.** A player switches its own view with [`crate::PlayerInput::toggle_view`]
+//!   (`V` and the right-stick click by default) unless its view is [`PlayerView::locked`]; the
+//!   game sets it with [`GameSession::set_view_mode`] either way.
 //! - **A player setting.** A checkpoint restore keeps the current view, `LevelManager` level
-//!   loads carry every player's view, and a new guest copies player 0's. `replace_world` builds
-//!   fresh players in first person: set the view again in `on_level_loaded`.
+//!   loads carry every player's view, and a new guest copies player 0's. `replace_world` makes
+//!   fresh players; when it is called from `before_step` or `on_tick`, the app gives each player
+//!   its previous view back unless the new view differs from the default; set the view in
+//!   `on_level_loaded` to override. A replacement outside those hooks, or a new session without a
+//!   new `world_generation`, keeps no view.
 //! - A game camera ([`GameSession::set_camera_override`]) wins over the built-in view: the view
 //!   then shows the game's camera, with view models and the body sprite as in first person, and the
 //!   player aims from the eye and has the headlamp, as in first person.
@@ -212,6 +218,11 @@ pub struct PlayerView {
     pub mode: ViewMode,
     /// The third-person camera.
     pub third_person: ThirdPersonRig,
+    /// The player's own toggle ([`crate::PlayerInput::toggle_view`]) is ignored (default
+    /// `false`); the game still sets the mode with [`GameSession::set_view_mode`]. A
+    /// first-person-only game sets it for every player (a new guest copies player 0's view, this
+    /// included), and the app's `--third-person` / `--first-person` leave such players alone.
+    pub locked: bool,
 }
 
 /// Eased third-person reach of one player: the pivot fraction and the pivot-to-camera distance
@@ -458,7 +469,7 @@ impl GameSession {
     }
 
     /// Set player `player`'s view mode; `false` (nothing changed) for a player that does not
-    /// exist. Switching to third person during play eases the camera out from the head (call
+    /// exist. Works also when the player's view is [`PlayerView::locked`]. Switching to third person during play eases the camera out from the head (call
     /// [`CharacterController::snap_view`] to start fully out). See the module docs.
     pub fn set_view_mode(&mut self, player: usize, mode: ViewMode) -> bool {
         if player >= self.player_count() {

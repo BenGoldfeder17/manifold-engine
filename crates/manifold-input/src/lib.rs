@@ -13,6 +13,9 @@
 //! Every field is optional; anything missing keeps its default. A `[bindings]` table replaces
 //! only the actions it lists (`action = ["Name", ...]`, an empty list unbinds the action), so a
 //! file containing just `jump = ["KeyJ"]` rebinds jump and leaves everything else alone.
+//! One exception keeps older files working: when a file does not list `toggle_view` (added after
+//! games wrote their files), its default names (`KeyV`, `GamepadRightThumb`) that the file binds
+//! to another action are left out of `toggle_view`, with a warning naming both.
 //! Unknown action names, unknown binding names and unknown top-level keys are reported as
 //! warnings (on stderr by [`InputMap::load_or_default`]) and ignored; a file that is not valid
 //! TOML is reported and the defaults are used.
@@ -36,7 +39,7 @@
 
 use gilrs::{Axis, Button, EventType, Gilrs};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -103,10 +106,13 @@ pub enum InputAction {
     Aim,
     /// Reload the equipped weapon (`PlayerInput::reload`). `R` and the right bumper by default.
     Reload,
+    /// Switch this player between first- and third-person view (`PlayerInput::toggle_view`).
+    /// `V` and the right-stick click by default.
+    ToggleView,
 }
 
 impl InputAction {
-    pub const ALL: [Self; 37] = [
+    pub const ALL: [Self; 38] = [
         Self::MoveForward,
         Self::MoveBackward,
         Self::MoveLeft,
@@ -121,6 +127,7 @@ impl InputAction {
         Self::Interact,
         Self::Flashlight,
         Self::DropMarker,
+        Self::ToggleView,
         Self::Pause,
         Self::QuickSave,
         Self::QuickLoad,
@@ -206,6 +213,7 @@ impl InputAction {
             Self::Ability16 => "ability_16",
             Self::Aim => "aim",
             Self::Reload => "reload",
+            Self::ToggleView => "toggle_view",
         }
     }
 
@@ -254,6 +262,7 @@ impl InputAction {
             Self::Ability16 => "Ability 16",
             Self::Aim => "Aim (hold)",
             Self::Reload => "Reload",
+            Self::ToggleView => "Third-person view",
         }
     }
 }
@@ -412,6 +421,7 @@ impl Default for InputMap {
         bind(InputAction::Interact, &["KeyE", "GamepadWest"]);
         bind(InputAction::Flashlight, &["KeyF", "GamepadNorth"]);
         bind(InputAction::DropMarker, &["KeyQ", "GamepadDPadDown"]);
+        bind(InputAction::ToggleView, &["KeyV", "GamepadRightThumb"]);
         bind(InputAction::Pause, &["Escape", "GamepadStart"]);
         bind(InputAction::QuickSave, &["F5"]);
         bind(InputAction::QuickLoad, &["F9"]);
@@ -439,6 +449,11 @@ impl Default for InputMap {
 /// How far (`0..1`) an analog trigger must be pulled to count as held, unless `controls.toml`
 /// sets `gamepad_trigger_threshold`.
 pub const DEFAULT_TRIGGER_THRESHOLD: f32 = 0.5;
+
+/// Actions added after games wrote their `controls.toml` files: when a file does not list one of
+/// these, its default names that the file binds to another action are left out (with a
+/// warning), so a game that already used `V` for an ability does not also switch views on it.
+const GIVE_WAY: &[InputAction] = &[InputAction::ToggleView];
 
 /// `controls.toml` as written by a user: every field optional, action names as plain strings
 /// so unknown ones can be reported instead of failing the whole file.
@@ -510,11 +525,13 @@ impl InputMap {
         for key in parsed.unknown.keys() {
             warnings.push(format!("unknown setting '{key}' ignored"));
         }
+        let mut listed = BTreeSet::new();
         for (action_name, names) in parsed.bindings.unwrap_or_default() {
             let Some(action) = InputAction::from_config_name(&action_name) else {
                 warnings.push(format!("unknown action '{action_name}' in [bindings] ignored"));
                 continue;
             };
+            listed.insert(action);
             let mut kept = Vec::with_capacity(names.len());
             for n in names {
                 if is_known_binding_name(&n) {
@@ -526,6 +543,30 @@ impl InputMap {
                 }
             }
             map.bindings.insert(action, kept);
+        }
+        // Defaults of actions added after games wrote their files give way to the file's own
+        // use of those names.
+        for &give in GIVE_WAY {
+            if listed.contains(&give) {
+                continue;
+            }
+            let defaults = map.bindings.get(&give).cloned().unwrap_or_default();
+            let mut kept = Vec::with_capacity(defaults.len());
+            for name in defaults {
+                let other = listed
+                    .iter()
+                    .copied()
+                    .find(|&a| a != give && map.bound_names(a).contains(&name));
+                match other {
+                    Some(other) => warnings.push(format!(
+                        "default binding '{name}' of '{}' left out: this file binds it to '{}'",
+                        give.config_name(),
+                        other.config_name()
+                    )),
+                    None => kept.push(name),
+                }
+            }
+            map.bindings.insert(give, kept);
         }
         Ok((map, warnings))
     }
