@@ -1777,6 +1777,13 @@ impl GameSession {
     /// notices the new generation at the end of the frame, calls `on_level_loaded` and re-uploads
     /// everything to the GPU. Called from anywhere else (a window event, a menu callback), the GPU
     /// re-upload still happens at the next render, but `on_level_loaded` is not called.
+    ///
+    /// Not for a session owned by a `LevelManager` (`ManagedGame`): its
+    /// `ManifoldGame::world_generation` is the manager's counter, which this does not change, so
+    /// the app neither calls `on_level_loaded` nor re-uploads the world, and a respawn restores the
+    /// manager's checkpoint of the old world. There, give the level a
+    /// `LevelSource::World` or `LevelSource::Generator` and load it with
+    /// `LevelManager::load_level`.
     pub fn replace_world(&mut self, world: World, post_profile: PostProfile) {
         let assets = std::mem::replace(&mut self.assets, AssetRegistry::empty());
         let guests = self.guests.len();
