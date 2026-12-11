@@ -32,7 +32,7 @@ struct GlbBuilder {
 
 impl GlbBuilder {
     fn align(&mut self) {
-        while self.bin.len() % 4 != 0 {
+        while !self.bin.len().is_multiple_of(4) {
             self.bin.push(0);
         }
     }
@@ -340,7 +340,7 @@ pub fn export_glb(asset: &MeshAsset) -> Vec<u8> {
             .iter()
             .filter_map(|c| c.times.last().copied())
             .fold(0.0f32, f32::max);
-        let mut pad_done = !(clip.duration > last_key + 1.0e-6);
+        let mut pad_done = clip.duration <= last_key + 1.0e-6 || clip.duration.is_nan();
         for ch in &clip.channels {
             if ch.node_idx >= node_count || !ch.is_well_formed() {
                 continue;
@@ -408,7 +408,7 @@ pub fn export_glb(asset: &MeshAsset) -> Vec<u8> {
     }
 
     let mut json_bytes = serde_json::to_vec(&gltf_json).unwrap_or_default();
-    while json_bytes.len() % 4 != 0 {
+    while !json_bytes.len().is_multiple_of(4) {
         json_bytes.push(b' ');
     }
     let has_bin = !b.bin.is_empty();
