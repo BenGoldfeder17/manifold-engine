@@ -475,6 +475,13 @@ pub struct MeshPartRecipe {
 
 /// Complete declarative 3D model blueprint stored in `assets/recipes/meshes/<slug>.toml`
 /// and compiled into binary glTF 2.0 `assets/meshes/<slug>.glb`.
+///
+/// Recipes are authored in [`CoordSpace::ManifoldZUp`] (Z up). Sizing works as in `assets.toml`:
+/// `scale` (authored units times this are cells) wins, then `real_scale` (the coordinates are
+/// metres, one cell being 2 m), otherwise the model is scaled to `target_height` cells; with
+/// `keep_origin` the authored origin stays the pivot instead of the model being grounded and
+/// centred (for parts that rotate about a joint: wheels, limbs). Code that builds a recipe
+/// should start from [`MeshRecipe::default`] and update fields, so later fields keep it compiling.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MeshRecipe {
     pub id: String,
@@ -482,8 +489,20 @@ pub struct MeshRecipe {
     pub category: String,
     #[serde(default)]
     pub description: String,
+    /// Height in cells the model is scaled to (any positive value up to 4; others give the
+    /// default 0.9). Ignored when `scale` or `real_scale` is set.
     #[serde(default = "default_target_height")]
     pub target_height: f32,
+    /// Authored metres become cells (1 cell = 2 m) instead of scaling to `target_height`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub real_scale: bool,
+    /// Authored units times this are cells; wins over `real_scale` and `target_height`. Must be a
+    /// positive number (else an error).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f32>,
+    /// Keep the authored origin as the pivot (default: grounded and centred).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_origin: bool,
     /// Must be `true` for a recipe whose id is a built-in mesh (it then replaces that mesh).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub replace_builtin: bool,
@@ -496,6 +515,26 @@ pub struct MeshRecipe {
     pub nodes: Vec<MeshNodeRecipe>,
     #[serde(default)]
     pub parts: Vec<MeshPartRecipe>,
+}
+
+impl Default for MeshRecipe {
+    /// An empty recipe with the TOML defaults (id `""`, category `custom`, height 0.9 cells,
+    /// grounded); it needs an `id` and at least one part to compile.
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            category: default_custom_cat(),
+            description: String::new(),
+            target_height: default_target_height(),
+            real_scale: false,
+            scale: None,
+            keep_origin: false,
+            replace_builtin: false,
+            texture_size: None,
+            nodes: Vec::new(),
+            parts: Vec::new(),
+        }
+    }
 }
 
 /// One animation cycle as fractions of the cycle (`0..=1`) and values.
@@ -554,6 +593,11 @@ impl MeshRecipe {
             && s != crate::mesh_texture::LARGE_MESH_TEX_SIZE
         {
             return Err(format!("mesh recipe '{slug}': texture_size must be 256 or 1024, got {s}"));
+        }
+        if let Some(k) = self.scale
+            && !(k.is_finite() && k > 0.0)
+        {
+            return Err(format!("mesh recipe '{slug}': scale must be a positive number, got {k}"));
         }
 
         // Build node table (`root` is always index 0).
@@ -960,7 +1004,7 @@ impl MeshRecipe {
         } else {
             default_target_height()
         };
-        let options = MeshImportOptions::target_height(height)
+        let options = MeshImportOptions::from_keys(self.scale, self.real_scale, height, self.keep_origin)
             .with_texture_size(self.texture_size.unwrap_or(crate::bvh::MESH_TEX_SIZE));
         Ok(MeshAsset::finish_full_with_options(
             slug,
@@ -1561,10 +1605,9 @@ pub fn mesh_recipe_from_template(
         category: cat.into(),
         description: desc,
         target_height: target_height.unwrap_or(default_h),
-        replace_builtin: false,
-        texture_size: None,
         nodes,
         parts,
+        ..MeshRecipe::default()
     })
 }
 
