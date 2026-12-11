@@ -6,6 +6,7 @@
 use crate::materials::surface_physics;
 use manifold_core::consts::{BODY_H, BODY_H_CROUCH, BODY_R, CELL_METERS, STEP_MAX, mat};
 use manifold_core::march::snap_to_edge;
+use manifold_core::motion::centre_crosses_no_return;
 use manifold_core::solid::{Tag, cell_boxes, edge_blocks};
 use manifold_core::topo::{V2, Xf, edge_coords, exit_edge, xf_of};
 use manifold_core::world::{CellId, EdgeKind, Pose, World};
@@ -445,6 +446,10 @@ pub fn step_character_physics(
 
 /// Full 3D portal-aware character movement with surface material friction, ice sliding, trampoline bounce pads,
 /// wall-jumping, air double-jumping, crouch power-sliding, water buoyancy/swimming, low-G zones, and crate standing.
+///
+/// The character's centre never crosses the arrival side of a one-way portal
+/// ([`manifold_core::world::Edge::no_return`]): it stops and slides along that edge as along a
+/// wall (and can wall-jump off it), while its rim may reach through the opening.
 pub fn step_character_physics_ex(
     world: &World,
     mut pose: Pose,
@@ -636,6 +641,12 @@ pub fn step_character_physics_ex(
                 continue;
             }
             let q = [pose.x + t[0], pose.y + t[1]];
+            // The centre may not cross the arrival side of a one-way portal (as in `try_move`):
+            // the move is refused and the axis-split tries slide along the edge as along a wall.
+            if centre_crosses_no_return(world, pose.cell, q) {
+                blocked_xy = true;
+                continue;
+            }
             match cylinder_probe_3d(world, pose.cell, q, phys.z, radius, height, step_allow) {
                 ProbeHit::Clear => {
                     pose.x = q[0];

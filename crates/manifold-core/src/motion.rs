@@ -106,14 +106,23 @@ fn body_stop(world: &World, cell: CellId, p: V2, body: Body) -> Stop {
     worst
 }
 
-/// True if moving the body centre to `q` (in `cell`'s chart) would cross an edge whose
-/// [`crate::world::Edge::no_return`] is set (the arrival side of a one-way portal).
-fn centre_crosses_no_return(world: &World, cell: CellId, q: V2) -> bool {
+/// True if moving a body's centre from `cell`'s chart to the point `q` of that chart (at most a
+/// few cells away; four crossings are followed) would cross an edge whose
+/// [`crate::world::Edge::no_return`] is set: the arrival side of a one-way portal, which rays,
+/// light and sound cross but a walking body's centre may not. Used by [`try_move`], the character
+/// controller and rigid bodies (`manifold-physics`).
+///
+/// A crossing of an unlinked edge (a wall) is not a no-return crossing and gives `false`, as does
+/// a `cell` outside the world.
+pub fn centre_crosses_no_return(world: &World, cell: CellId, q: V2) -> bool {
     let (mut cell, mut q) = (cell, q);
     for _ in 0..4 {
         let Some(e) = exit_edge(q) else {
             return false;
         };
+        if (cell as usize) >= world.len() {
+            return false;
+        }
         let edge = &world.cell(cell).edges[e as usize];
         if !edge.linked() {
             return false;
