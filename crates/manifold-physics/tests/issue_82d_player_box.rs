@@ -1,11 +1,12 @@
 //! The player collides with, pushes and stands on a box body's real footprint (a rectangle turned
 //! with the body and mapped through portals), not a disc of its larger half size; bodies two
-//! portal steps away count; spheres and cylinders keep the circle tests.
+//! portal steps away count, and a long box further; spheres and cylinders keep the circle tests
+//! and the two-step reach, wherever a long box is.
 
 use std::f32::consts::FRAC_PI_2;
 
 use manifold_core::builder::{Patch, WorldBuilder};
-use manifold_core::consts::mat;
+use manifold_core::consts::{BODY_R, mat};
 use manifold_core::motion::{Body as MotionBody, try_move};
 use manifold_core::world::{EdgeKind, LevelMeta, Pose, World};
 use manifold_physics::{
@@ -524,4 +525,154 @@ fn cylinders_are_unchanged() {
     v[1] -= n[1] * vn;
     assert_eq!(phys.vel[0].to_bits(), v[0].to_bits());
     assert_eq!(phys.vel[1].to_bits(), v[1].to_bits());
+}
+
+/// A 1x1 open-sky room.
+fn unit_room(b: &mut WorldBuilder) -> u32 {
+    b.euclidean_room(1, 1, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0).at(0, 0)
+}
+
+/// Five 1x1 rooms glued into a "four right turns" loop: A east -> K, K north -> L, L west -> M,
+/// M south -> N. Unfolded from A, N lands exactly on A (four steps), but N is another place.
+/// A separate 5x1 room, connected to nothing, holds a 6 m hedge. Returns (world, A, N, hedge).
+fn four_turn_loop() -> (World, u32, u32, RigidBody) {
+    let mut b = WorldBuilder::new();
+    let a = unit_room(&mut b);
+    let k = unit_room(&mut b);
+    let l = unit_room(&mut b);
+    let m = unit_room(&mut b);
+    let n = unit_room(&mut b);
+    let far = b.euclidean_room(5, 1, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0);
+    b.link(a, 0, k, 2, EdgeKind::Open);
+    b.link(k, 1, l, 3, EdgeKind::Open);
+    b.link(l, 2, m, 0, EdgeKind::Open);
+    b.link(m, 3, n, 1, EdgeKind::Open);
+    let world = b.finish(LevelMeta {
+        spawn: Pose::new(a, 0.5, 0.5, 0.0),
+        ..LevelMeta::default()
+    });
+    let hedge = RigidBody::static_hitbox(
+        2,
+        Some("hedge".into()),
+        Pose::new(far.at(2, 0), 0.5, 0.5, 0.0),
+        0.0,
+        boxed([1.5, 0.1, 0.5]),
+    );
+    (world, a, n, hedge)
+}
+
+#[test]
+fn a_long_box_elsewhere_does_not_bring_bodies_through_a_loop() {
+    let (world, a, n, hedge) = four_turn_loop();
+    let npc = RigidBody::static_hitbox(
+        0,
+        Some("npc".into()),
+        Pose::new(n, 0.5, 0.5, 0.0),
+        0.0,
+        ColliderShape::Cylinder { radius: 0.2, height: 1.8 },
+    );
+    let crate_n = RigidBody::static_hitbox(
+        1,
+        None,
+        Pose::new(n, 0.5, 0.5, 0.0),
+        0.0,
+        boxed([0.3, 0.3, 0.35]),
+    );
+    let player = Pose::new(a, 0.6, 0.5, 0.0);
+    for with_hedge in [false, true] {
+        let mut pw = PhysicsWorld::new();
+        pw.add_body(npc.clone());
+        if with_hedge {
+            pw.add_body(hedge.clone());
+        }
+        let out = separate(&pw, &world, player, BODY_R);
+        assert_eq!(out, player, "hedge={with_hedge}: pushed by a body in N");
+
+        let mut pw = PhysicsWorld::new();
+        pw.add_body(crate_n.clone());
+        if with_hedge {
+            pw.add_body(hedge.clone());
+        }
+        let support = pw.player_support_z(&world, player, 0.65, BODY_R, 0.24);
+        assert_eq!(support, None, "hedge={with_hedge}: held up by a crate in N");
+    }
+
+    // A dynamic crate in N is not pushed by the player in A either.
+    let crate_after = |player: Option<Pose>| {
+        let mut pw = PhysicsWorld::new();
+        pw.add_body(hedge.clone());
+        let id = pw.add_body(RigidBody::dynamic_prop(
+            0,
+            None,
+            Pose::new(n, 0.5, 0.5, 0.0),
+            0.0,
+            boxed([0.3, 0.3, 0.3]),
+            20.0,
+            0.1,
+        ));
+        for _ in 0..30 {
+            let probes: Vec<PlayerProbe> = player
+                .map(|pose| PlayerProbe {
+                    pose,
+                    z: 0.0,
+                    vel: [0.0; 3],
+                    radius: BODY_R,
+                    height: H,
+                    targetable: true,
+                })
+                .into_iter()
+                .collect();
+            pw.step_players(&world, &probes, DT);
+        }
+        let p = pw.body(id).unwrap().pose;
+        (p.cell, p.x, p.y)
+    };
+    assert_eq!(crate_after(Some(player)), crate_after(None), "crate in N pushed from A");
+}
+
+/// Three right turns that do not lead back: A north -> P, P east -> Q, Q south -> R. Unfolded
+/// from A, R (three steps) lands where K, A's real east neighbour, is. A 1.6 m crate (half 0.4 x
+/// 0.4 cells) sits in a separate room connected to nothing.
+#[test]
+fn an_ordinary_crate_elsewhere_does_not_widen_the_search() {
+    let mut b = WorldBuilder::new();
+    let a = unit_room(&mut b);
+    let k = unit_room(&mut b);
+    let p = unit_room(&mut b);
+    let q = unit_room(&mut b);
+    let r = unit_room(&mut b);
+    let far = unit_room(&mut b);
+    b.link(a, 0, k, 2, EdgeKind::Open);
+    b.link(a, 1, p, 3, EdgeKind::Open);
+    b.link(p, 0, q, 2, EdgeKind::Open);
+    b.link(q, 3, r, 1, EdgeKind::Open);
+    let world = b.finish(LevelMeta {
+        spawn: Pose::new(a, 0.5, 0.5, 0.0),
+        ..LevelMeta::default()
+    });
+    // An NPC-sized hitbox in R near its west side: in A's chart it is at x 1.2, inside K.
+    let npc = RigidBody::static_hitbox(
+        0,
+        Some("npc".into()),
+        Pose::new(r, 0.2, 0.5, 0.0),
+        0.0,
+        ColliderShape::Cylinder { radius: 0.2, height: 1.8 },
+    );
+    let crate_far = RigidBody::static_hitbox(
+        1,
+        None,
+        Pose::new(far, 0.5, 0.5, 0.0),
+        0.0,
+        boxed([0.4, 0.4, 0.4]),
+    );
+    let player = Pose::new(a, 0.85, 0.5, 0.0);
+    for with_crate in [false, true] {
+        let mut pw = PhysicsWorld::new();
+        pw.add_body(npc.clone());
+        if with_crate {
+            pw.add_body(crate_far.clone());
+        }
+        let out = separate(&pw, &world, player, BODY_R);
+        assert_eq!(out, player, "crate={with_crate}: pushed by a body in R");
+    }
 }

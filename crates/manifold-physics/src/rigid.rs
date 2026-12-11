@@ -97,39 +97,62 @@ pub fn circle_box_contact_xy(
 /// within these steps of its centre's cell).
 const MAX_PLAYER_BODY_STEPS: u32 = 8;
 
-/// Cells around `root` where a body can touch a player of `radius`: two portal steps, or more
-/// when a box body's footprint reaches further. A point within `reach` of a body's centre lies
-/// at most `ceil(reach * sqrt(2)) + 1` cell steps from the centre's cell, where `reach` is the
-/// box's half diagonal plus `radius`; capped at [`MAX_PLAYER_BODY_STEPS`]. Debris is skipped
-/// (the tests ignore it), so stock content keeps the two-step neighbourhood.
+/// Portal steps from the player's cell within which `shape` can touch a player of `radius`: two
+/// for spheres, cylinders and boxes whose half diagonal plus `radius` (`reach`) is at most one
+/// cell, more for longer boxes. A point within `reach` of a centre is `|dx| + |dy| <= reach *
+/// sqrt(2)` away, which is at most `min(2 * ceil(reach), floor(reach * sqrt(2)) + 2)` cell steps;
+/// capped at [`MAX_PLAYER_BODY_STEPS`]. NaN sizes never touch (the contact test gives `None`)
+/// and keep two steps; infinite ones hit the cap.
+fn player_body_steps(shape: &ColliderShape, radius: f32) -> u32 {
+    let ColliderShape::Box { half_extents } = *shape else {
+        return 2;
+    };
+    let radius = if radius.is_finite() { radius.abs() } else { 0.0 };
+    let reach = half_extents[0].hypot(half_extents[1]) + radius;
+    if reach.is_nan() || reach <= 1.0 {
+        return 2;
+    }
+    let steps = (2.0 * reach.ceil()).min((reach * std::f32::consts::SQRT_2).floor() + 2.0);
+    steps.min(MAX_PLAYER_BODY_STEPS as f32) as u32
+}
+
+/// Cells around `root` where a body can touch a player of `radius`: as many portal steps as the
+/// furthest-reaching non-debris body needs ([`player_body_steps`]; two when there is no long
+/// box). Each caller skips a body found deeper than its own [`player_body_steps`], so a long box
+/// somewhere does not bring every other body in from far away (in a portal level a cell several
+/// steps out can unfold onto the player's own spot while being another place). Beyond two steps
+/// the flood stops at the cell count of a flat grid's diamond of that depth.
 fn unfold_player_bodies(
     world: &World,
     root: CellId,
     bodies: &[RigidBody],
     radius: f32,
 ) -> Vec<Unfolded> {
-    let mut reach = 0.0f32;
-    for b in bodies {
-        if b.is_debris {
-            continue;
-        }
-        if let ColliderShape::Box { half_extents } = b.shape {
-            let r = half_extents[0].hypot(half_extents[1]);
-            // NaN sizes never touch (the contact test gives `None`); infinite ones hit the cap.
-            if r > reach {
-                reach = r;
-            }
-        }
-    }
-    let radius = if radius.is_finite() { radius.abs() } else { 0.0 };
-    let steps = ((reach + radius) * std::f32::consts::SQRT_2).ceil() + 1.0;
-    if steps > 2.0 {
-        let depth = steps.min(MAX_PLAYER_BODY_STEPS as f32) as u32;
-        // Each cell is visited at most once, so the depth alone bounds the flood.
-        unfold(world, root, depth, world.len(), pass_sight)
+    let depth = bodies
+        .iter()
+        .filter(|b| !b.is_debris)
+        .map(|b| player_body_steps(&b.shape, radius))
+        .max()
+        .unwrap_or(2);
+    if depth > 2 {
+        let d = depth as usize;
+        unfold(world, root, depth, 2 * d * (d + 1) + 1, pass_sight)
     } else {
         unfold(world, root, 2, 16, pass_sight)
     }
+}
+
+/// The unfolded appearance of `body`'s cell around the player, if it is within the steps that
+/// body can reach the player from.
+fn player_body_cell<'a>(
+    unfolded: &'a [Unfolded],
+    body: &RigidBody,
+    radius: f32,
+) -> Option<&'a Unfolded> {
+    unfolded
+        .iter()
+        .find(|u| u.cell == body.pose.cell)
+        .filter(|u| u.depth <= player_body_steps(&body.shape, radius))
 }
 
 /// Portal-aware 3D rigid body (stackable crates, buoyant barrels, bouncing orbs, shatter debris, actor hitboxes).
@@ -826,7 +849,7 @@ impl PhysicsWorld {
             if b.is_debris || Some(b.id) == self.carried_body {
                 continue;
             }
-            let Some(u) = unfolded.iter().find(|u| u.cell == b.pose.cell) else {
+            let Some(u) = player_body_cell(&unfolded, b, player_radius) else {
                 continue;
             };
             let b_xy = u.to_root.point([b.pose.x, b.pose.y]);
@@ -885,7 +908,7 @@ impl PhysicsWorld {
             if b.is_debris || !b.blocks_player || Some(b.id) == self.carried_body {
                 continue;
             }
-            let Some(u) = unfolded.iter().find(|u| u.cell == b.pose.cell) else {
+            let Some(u) = player_body_cell(&unfolded, b, radius) else {
                 continue;
             };
             let bh = b.shape.height();
@@ -1339,7 +1362,7 @@ impl PhysicsWorld {
                 {
                     continue;
                 }
-                let Some(u) = unfolded.iter().find(|u| u.cell == body.pose.cell) else {
+                let Some(u) = player_body_cell(&unfolded, body, player_radius) else {
                     continue;
                 };
                 let b_root_xy = u.to_root.point([body.pose.x, body.pose.y]);
