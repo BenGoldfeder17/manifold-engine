@@ -31,6 +31,20 @@ fn world() -> World {
     })
 }
 
+/// Luma spread (95th minus 5th percentile, 0..255) of a PNG: a frame showing the room (floor,
+/// walls, ceiling, a lit cell) has a wide one; an empty or fog-only frame a narrow one.
+fn luma_spread(path: &std::path::Path) -> f32 {
+    let rgba = manifold_assets::load_rgba_256(path).expect("decode the shot");
+    let mut luma: Vec<f32> = rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|p| 0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32)
+        .collect();
+    luma.sort_by(f32::total_cmp);
+    luma[luma.len() * 95 / 100] - luma[luma.len() * 5 / 100]
+}
+
 #[test]
 fn verify_world_reports_validation_and_map_without_needing_a_gpu() {
     let w = world();
@@ -55,6 +69,8 @@ fn verify_world_reports_validation_and_map_without_needing_a_gpu() {
                 assert_eq!(shot, dir.join(format!("shot_{i}.png")));
                 let png = std::fs::read(&shot).expect("shot written");
                 assert_eq!(&png[1..4], b"PNG");
+                let spread = luma_spread(&shot);
+                assert!(spread > 40.0, "pose {i}: the shot is near uniform (luma p5..p95 {spread})");
             }
             assert!(rep.ok());
         }
