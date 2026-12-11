@@ -288,8 +288,9 @@ impl GameSession {
     /// example in `on_level_loaded`) replaces it without a new id; until the sync, registering
     /// a slug again replaces the queued one. With a `LevelManager`, a level change made through
     /// `process_events` keeps sounds registered that frame; one requested by calling
-    /// `load_level` / `load_next_level` / `reload_current_level` / `restore_checkpoint`
-    /// directly in the same frame drops them, so register in `on_level_loaded`. When the
+    /// `load_level` / `load_next_level` / `load_prev_level` / `reload_current_level` /
+    /// `restore_checkpoint` / `respawn` directly in the same frame drops them, so register in
+    /// `on_level_loaded`. When the
     /// audio lock is poisoned (`AudioEngine::with_center` returns `None`) the registration is
     /// dropped like every other request of that sync.
     ///
