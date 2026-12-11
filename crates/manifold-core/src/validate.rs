@@ -4,7 +4,7 @@ use crate::consts::{BODY_H, BODY_H_CROUCH, BODY_R, DROP_MAX, STEP_MAX, WALL_T, m
 use crate::motion::{Body, can_stand};
 use crate::solid::prop_blocks;
 use crate::topo::{EuclideanEmbedding, distances, edge_point, pass_crawl, pass_link, vertex_ring};
-use crate::world::{CellId, EdgeKind, GeometryMode, World};
+use crate::world::{CellId, EdgeKind, GeometryMode, Plane, Pose, World};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
@@ -157,7 +157,207 @@ pub fn walk_distances_to(world: &World, to: &[CellId]) -> Vec<u32> {
     dist
 }
 
+/// The most messages [`non_finite_values`] returns (the same cap as [`validate`]'s errors).
+const MAX_NON_FINITE_MESSAGES: usize = 200;
+
+fn all_finite(values: impl IntoIterator<Item = f32>) -> bool {
+    values.into_iter().all(f32::is_finite)
+}
+
+fn plane_is_finite(p: &Plane) -> bool {
+    all_finite([p.z, p.gx, p.gy])
+}
+
+fn pose_is_finite(p: &Pose) -> bool {
+    all_finite([p.x, p.y, p.yaw])
+}
+
+fn pose_text(p: &Pose) -> String {
+    format!("x={}, y={}, yaw={}", p.x, p.y, p.yaw)
+}
+
+fn list_text(values: &[f32]) -> String {
+    let parts: Vec<String> = values.iter().map(|v| v.to_string()).collect();
+    format!("[{}]", parts.join(", "))
+}
+
+/// Every non-finite (NaN or infinite) number in `world` that would corrupt geometry, lighting or
+/// placement, one readable message each (at most 200): cell floor/ceiling planes (`z`, `gx`,
+/// `gy`) and edge lifts `dz`; the spawn pose (`x`, `y`, `yaw`); actor, NPC (and NPC waypoint)
+/// poses with `z_offset`, `scale`, `pitch`, `roll`; dynamic light `pos`, `color`, `intensity`,
+/// `radius`, `flicker`, `spot_dir`, `spot_cos`; trigger `pos`/`radius`; force field
+/// `pos`/`radius`/`height`/`strength`/`direction`; constraint `anchor_pos`; `kill_z`; every
+/// [`SkySettings`](crate::world::SkySettings) field (colours, `sun_dir`, `sun_intensity`); fog and
+/// light colours/density; showcase poses.
+///
+/// Each message names the item by cell index or id and lists the values of the group that holds
+/// the bad number, e.g. `cell 12: floor plane has a non-finite value (z=NaN, gx=0, gy=0)` or
+/// `actor 'lantern': pose has a non-finite value (x=NaN, y=0.5, ...)`. [`validate`] reports every
+/// one of them as an error; game code that builds a world in Rust can call this right after
+/// [`WorldBuilder::finish`](crate::builder::WorldBuilder::finish). Range checks (huge but finite
+/// values) and mesh or texture data are not part of it.
+pub fn non_finite_values(world: &World) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push = |msg: String| {
+        if out.len() < MAX_NON_FINITE_MESSAGES {
+            out.push(msg);
+        }
+    };
+    for (ci, c) in world.cells.iter().enumerate() {
+        for (what, p) in [("floor", &c.floor), ("ceiling", &c.ceil)] {
+            if !plane_is_finite(p) {
+                push(format!(
+                    "cell {ci}: {what} plane has a non-finite value (z={}, gx={}, gy={})",
+                    p.z, p.gx, p.gy
+                ));
+            }
+        }
+        for (e, edge) in c.edges.iter().enumerate() {
+            if !edge.dz.is_finite() {
+                push(format!(
+                    "cell {ci} edge {e}: lift has a non-finite value (dz={})",
+                    edge.dz
+                ));
+            }
+        }
+    }
+
+    let m = &world.meta;
+    if !pose_is_finite(&m.spawn) {
+        push(format!(
+            "spawn pose has a non-finite value ({})",
+            pose_text(&m.spawn)
+        ));
+    }
+    for (name, p) in &m.showcases {
+        if !pose_is_finite(p) {
+            push(format!(
+                "showcase '{name}': pose has a non-finite value ({})",
+                pose_text(p)
+            ));
+        }
+    }
+    for a in &m.actors {
+        if !pose_is_finite(&a.pose) || !all_finite([a.z_offset, a.scale, a.pitch, a.roll]) {
+            push(format!(
+                "actor '{}': pose has a non-finite value ({}, z_offset={}, scale={}, pitch={}, roll={})",
+                a.id,
+                pose_text(&a.pose),
+                a.z_offset,
+                a.scale,
+                a.pitch,
+                a.roll
+            ));
+        }
+    }
+    for npc in &m.npcs {
+        if !pose_is_finite(&npc.pose) || !npc.scale.is_finite() {
+            push(format!(
+                "npc '{}': pose has a non-finite value ({}, scale={})",
+                npc.id,
+                pose_text(&npc.pose),
+                npc.scale
+            ));
+        }
+        for (i, wp) in npc.waypoints.iter().enumerate() {
+            if !pose_is_finite(wp) {
+                push(format!(
+                    "npc '{}' waypoint {i}: pose has a non-finite value ({})",
+                    npc.id,
+                    pose_text(wp)
+                ));
+            }
+        }
+    }
+    for l in &m.lights {
+        let scalars = [l.intensity, l.radius, l.flicker, l.spot_cos];
+        if !all_finite(l.pos.into_iter().chain(l.color).chain(l.spot_dir).chain(scalars)) {
+            push(format!(
+                "light '{}': a setting has a non-finite value (pos={}, color={}, intensity={}, radius={}, flicker={}, spot_dir={}, spot_cos={})",
+                l.id,
+                list_text(&l.pos),
+                list_text(&l.color),
+                l.intensity,
+                l.radius,
+                l.flicker,
+                list_text(&l.spot_dir),
+                l.spot_cos
+            ));
+        }
+    }
+    for t in &m.triggers {
+        if !all_finite(t.pos.into_iter().chain([t.radius])) {
+            push(format!(
+                "trigger '{}': position or radius has a non-finite value (pos={}, radius={})",
+                t.id,
+                list_text(&t.pos),
+                t.radius
+            ));
+        }
+    }
+    for f in &m.force_fields {
+        let scalars = [f.radius, f.height, f.strength];
+        if !all_finite(f.pos.into_iter().chain(f.direction).chain(scalars)) {
+            push(format!(
+                "force field '{}': a setting has a non-finite value (pos={}, radius={}, height={}, strength={}, direction={})",
+                f.id,
+                list_text(&f.pos),
+                f.radius,
+                f.height,
+                f.strength,
+                list_text(&f.direction)
+            ));
+        }
+    }
+    for c in &m.constraints {
+        if !all_finite(c.anchor_pos) {
+            push(format!(
+                "constraint '{}': anchor has a non-finite value (anchor_pos={})",
+                c.id,
+                list_text(&c.anchor_pos)
+            ));
+        }
+    }
+    if let Some(kz) = m.kill_z
+        && !kz.is_finite()
+    {
+        push(format!("kill plane has a non-finite value (kill_z={kz})"));
+    }
+    let s = &m.sky;
+    let sky = s
+        .zenith_color
+        .into_iter()
+        .chain(s.horizon_color)
+        .chain(s.sun_dir)
+        .chain(s.sun_color)
+        .chain([s.sun_intensity]);
+    if !all_finite(sky) {
+        push(format!(
+            "sky: a setting has a non-finite value (zenith_color={}, horizon_color={}, sun_dir={}, sun_color={}, sun_intensity={})",
+            list_text(&s.zenith_color),
+            list_text(&s.horizon_color),
+            list_text(&s.sun_dir),
+            list_text(&s.sun_color),
+            s.sun_intensity
+        ));
+    }
+    if !all_finite(m.fog_color.into_iter().chain(m.light_color).chain([m.fog_density])) {
+        push(format!(
+            "fog or light colour has a non-finite value (fog_color={}, fog_density={}, light_color={})",
+            list_text(&m.fog_color),
+            m.fog_density,
+            list_text(&m.light_color)
+        ));
+    }
+    out
+}
+
 /// Validate all topological, collision, reachability, and mode-specific invariants of `world`.
+///
+/// Every non-finite number listed by [`non_finite_values`] is an error. Like the per-cell topology
+/// errors, these stop the later checks (corners, spawn, exits, reachability), which would
+/// otherwise compute with NaN: errors those checks would find stay hidden until the values are
+/// fixed.
 pub fn validate(world: &World) -> Report {
     let mut r = Report::default();
     let n = world.len();
@@ -171,6 +371,9 @@ pub fn validate(world: &World) -> Report {
     if n == 0 {
         r.errors.push("world contains zero cells".into());
         return r;
+    }
+    for msg in non_finite_values(world) {
+        push_err(&mut r, msg);
     }
 
     for (ci, c) in world.cells.iter().enumerate() {
@@ -225,7 +428,10 @@ pub fn validate(world: &World) -> Report {
                 far.to as usize == ci && far.to_edge as usize == e && far.flip == edge.flip;
             if !back || edge.no_return {
                 r.stats.one_way += 1;
-            } else if (far.dz + edge.dz).abs() > 1.0e-4 {
+            } else if edge.dz.is_finite()
+                && far.dz.is_finite()
+                && (far.dz + edge.dz).abs() > 1.0e-4
+            {
                 push_err(
                     &mut r,
                     format!(
@@ -235,7 +441,7 @@ pub fn validate(world: &World) -> Report {
                 );
             }
         }
-        if c.ceil_mat != mat::SKY {
+        if c.ceil_mat != mat::SKY && plane_is_finite(&c.floor) && plane_is_finite(&c.ceil) {
             for (x, y) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0), (0.5, 0.5)] {
                 if c.ceil.at(x, y) - c.floor.at(x, y) < 0.3 {
                     push_err(
