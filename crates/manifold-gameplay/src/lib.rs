@@ -969,8 +969,8 @@ pub struct Particle {
     pub tint: [f32; 3],
 }
 
-/// Keys of the engine's own HUD messages (see [`BuiltinMessages`]), with their default templates
-/// in [`BUILTIN_MESSAGE_DEFAULTS`].
+/// Keys of the engine's own HUD messages (see [`BuiltinMessages`]); a key's default template is
+/// what [`BuiltinMessages::template`] returns for it while it is not overridden.
 pub const BUILTIN_MESSAGE_KEYS: &[&str] = &[
     "collected",
     "activated",
