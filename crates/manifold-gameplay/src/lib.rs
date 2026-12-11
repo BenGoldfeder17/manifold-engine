@@ -4474,6 +4474,7 @@ pub trait ManifoldGame {
     /// with the live [`manifold_audio::AudioEngine`].
     fn sync_audio(&mut self, audio: &manifold_audio::AudioEngine) {
         let sess = self.session_mut();
+        audio.with_center(|ac| session_audio::apply_pending_sounds(sess, ac));
         if let Some(m) = sess.queued_music.take() {
             audio.play_music(&m, 1.0);
         }

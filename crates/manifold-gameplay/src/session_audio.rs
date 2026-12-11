@@ -9,7 +9,7 @@
 //! is consumed and no simulation state is changed.
 
 use crate::{GameEvent, GameSession};
-use manifold_audio::{AudioCenter, AudioEngine, BindingCondition, BindingSignal, EmitterFrame};
+use manifold_audio::{AudioBus, AudioCenter, AudioClip, AudioEngine, BindingCondition, BindingSignal, EmitterFrame};
 use manifold_core::topo::{pass_sight, unfold};
 use manifold_core::view::{SoundAt, SoundKind, hear};
 use manifold_core::world::CellId;
@@ -74,6 +74,15 @@ pub(crate) struct HeardEvent {
     positional: bool,
 }
 
+/// A sound made in memory waiting to be registered ([`GameSession::register_sound`]).
+#[derive(Clone, Debug)]
+pub(crate) struct PendingSound {
+    slug: String,
+    clip: AudioClip,
+    bus: AudioBus,
+    looping: bool,
+}
+
 /// Audio state the session keeps for the Audio Center ([`GameSession::audio`]).
 #[derive(Clone, Debug, Default)]
 pub struct SessionAudio {
@@ -85,9 +94,17 @@ pub struct SessionAudio {
     combat_secs: f32,
     last_health: Option<f32>,
     emitters: Vec<AudioEmitterDef>,
+    /// Sounds made in memory for the next sync to register (one per slug; not checkpointed).
+    pending_sounds: Vec<PendingSound>,
 }
 
 impl SessionAudio {
+    /// Take the sounds waiting to be registered (the level manager keeps them across a level
+    /// change).
+    pub(crate) fn take_pending_sounds(&mut self) -> Vec<PendingSound> {
+        std::mem::take(&mut self.pending_sounds)
+    }
+
     /// The part of the session's audio a checkpoint keeps: runtime emitters and the combat
     /// timer (no queued work, events or parameter mirror).
     pub(crate) fn checkpoint(&self) -> SessionAudio {
@@ -254,6 +271,55 @@ impl GameSession {
     /// Emitters added at runtime.
     pub fn audio_emitters(&self) -> &[AudioEmitterDef] {
         &self.audio.emitters
+    }
+
+    /// Make a sound made in memory (synthesised or embedded) playable by `slug`, like any clip:
+    /// [`GameSession::play_sfx_at`], [`GameSession::play_sound_event`] and its variants,
+    /// emitters ([`AudioEmitterDef::sound`]). It plays on `bus` at gain 1 with no pitch
+    /// variation, looping when `looping` (for emitters and ambience). The Audio Center gives it
+    /// a clip id (`AudioCenter::register_sound`): one above the highest in use for a new slug;
+    /// an existing slug, built-in or file clips included, keeps its id and gets the new clip.
+    ///
+    /// Applied by the next audio sync before that sync's other requests (the default
+    /// [`ManifoldGame::sync_audio`](crate::ManifoldGame::sync_audio),
+    /// [`apply_session_score_audio`] and the [`LevelManager`](crate::LevelManager) flush), so a
+    /// sound registered and played in the same frame plays. The Audio Center outlives sessions:
+    /// a registered sound stays across level loads, and registering the same slug again (for
+    /// example in `on_level_loaded`) replaces it without a new id; until the sync, registering
+    /// a slug again replaces the queued one. With a `LevelManager`, a level change made through
+    /// `process_events` keeps sounds registered that frame; one requested by calling
+    /// `load_level` / `load_next_level` / `reload_current_level` / `restore_checkpoint`
+    /// directly in the same frame drops them, so register in `on_level_loaded`. When the
+    /// audio lock is poisoned (`AudioEngine::with_center` returns `None`) the registration is
+    /// dropped like every other request of that sync.
+    ///
+    /// An empty slug, a clip with no samples, a sample rate of 0 or a non-finite sample is not
+    /// queued; a warning naming the slug goes to `setup_warnings`. A palette or score file is
+    /// checked when the engine starts, so it cannot name a sound registered later unless the
+    /// game reloads it afterwards (`AudioCenter::load_palette_toml` / `load_score_toml` through
+    /// `AudioEngine::with_center`).
+    pub fn register_sound(&mut self, slug: &str, clip: AudioClip, bus: AudioBus, looping: bool) {
+        let why = if slug.is_empty() {
+            Some("the slug is empty")
+        } else if clip.is_empty() {
+            Some("the clip has no samples")
+        } else if clip.sample_rate == 0 {
+            Some("the clip's sample rate is 0")
+        } else if !clip.samples_left.iter().chain(&clip.samples_right).all(|s| s.is_finite()) {
+            Some("the clip has a non-finite sample")
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            self.setup_warnings.push(format!("sound '{slug}' not registered: {why}"));
+            return;
+        }
+        let sound = PendingSound { slug: slug.to_string(), clip, bus, looping };
+        let pending = &mut self.audio.pending_sounds;
+        match pending.iter_mut().find(|p| p.slug == slug) {
+            Some(queued) => *queued = sound,
+            None => pending.push(sound),
+        }
     }
 
     /// Record the frame's game events for the audio and update the built-in parameters.
@@ -556,10 +622,29 @@ pub(crate) fn apply_audio_live(sess: &GameSession, ac: &mut AudioCenter, inputs:
 
 /// Apply this frame's score work for `sess` to `ac`: built-in parameters, queued commands,
 /// the frame's game events (palette sounds, score event bindings), bindings and emitters.
-/// The legacy queues (`queued_music`, `queued_sfx`, ...) are not touched here.
+/// The legacy queues (`queued_music`, `queued_sfx`, ...) are not touched here. Sounds queued by
+/// [`GameSession::register_sound`] are registered first ([`apply_pending_sounds`]).
 pub fn apply_session_score_audio(sess: &mut GameSession, ac: &mut AudioCenter, inputs: &AudioFrameInputs) {
+    apply_pending_sounds(sess, ac);
     let commands = std::mem::take(&mut sess.audio.commands);
     let events = std::mem::take(&mut sess.audio.events);
     apply_audio_live(sess, ac, inputs);
     apply_audio_queue(ac, &commands, &events);
+}
+
+/// Register `sounds` with `ac` in the order they were queued (refusals become runtime warnings
+/// of the Audio Center).
+pub(crate) fn register_pending_sounds(ac: &mut AudioCenter, sounds: Vec<PendingSound>) {
+    for s in sounds {
+        ac.register_sound(&s.slug, s.clip, s.bus, s.looping);
+    }
+}
+
+/// Register every sound queued by [`GameSession::register_sound`] with `ac` (and empty the
+/// queue). Called first by [`apply_session_score_audio`] and by the default
+/// [`ManifoldGame::sync_audio`](crate::ManifoldGame::sync_audio) before it plays the queued
+/// sounds; a game with its own `sync_audio` that plays sounds before calling
+/// `apply_session_score_audio` calls this first.
+pub fn apply_pending_sounds(sess: &mut GameSession, ac: &mut AudioCenter) {
+    register_pending_sounds(ac, sess.audio.take_pending_sounds());
 }

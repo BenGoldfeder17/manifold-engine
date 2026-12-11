@@ -9,7 +9,8 @@
 
 use crate::session_audio::{
     AudioCommand, HeardEvent, apply_audio_live, apply_audio_queue, audio_frame_inputs,
-    audio_frame_inputs_from_center, AudioFrameInputs,
+    audio_frame_inputs_from_center, AudioFrameInputs, PendingSound, apply_pending_sounds,
+    register_pending_sounds,
 };
 use crate::{GameEvent, GameSession, ManifoldGame, PositionalSfx, SessionState};
 use manifold_assets::{AssetRegistry, starter_level_catalog};
@@ -279,6 +280,8 @@ struct PendingAudioDirectives {
     /// Score requests and game events taken from the session before it could be replaced.
     score_commands: Vec<AudioCommand>,
     score_events: Vec<HeardEvent>,
+    /// Sounds made in memory taken from the session before it could be replaced.
+    sounds: Vec<PendingSound>,
 }
 
 /// Centralized Level Manager coordinating level loading, playlists, checkpoints, hot-reloading, and audio transitions.
@@ -822,6 +825,7 @@ impl LevelManager {
         self.pending_audio
             .score_events
             .append(&mut self.session.audio.events);
+        self.pending_audio.sounds.append(&mut self.session.audio.take_pending_sounds());
         // One inventory rule: progress records exactly what the session says the player holds.
         self.sync_progress_from_session();
         if self.session.queued_checkpoint {
@@ -889,6 +893,10 @@ impl LevelManager {
     fn flush_audio_center_with(&mut self, audio_center: &mut AudioCenter, inputs: &AudioFrameInputs) {
         // Score work taken from the session before a level change: applied before the new
         // level's start state, which wins when the level configures one.
+        // Sounds made in memory (taken earlier, then this frame's) are registered before
+        // anything plays.
+        register_pending_sounds(audio_center, std::mem::take(&mut self.pending_audio.sounds));
+        apply_pending_sounds(&mut self.session, audio_center);
         let mut commands = std::mem::take(&mut self.pending_audio.score_commands);
         let mut events = std::mem::take(&mut self.pending_audio.score_events);
         if let Some((level, keep_carried_state)) = self.pending_audio.level_loaded.take() {

@@ -690,6 +690,80 @@ impl AudioCenter {
         self.clips.insert(id, Arc::new(clip));
     }
 
+    /// Register, or replace, a sound made in memory under `slug`, playable like any clip
+    /// (`play_sfx`, positional sounds, emitters, `play_event` by slug). A new slug gets the id one
+    /// above the highest clip id in use (or, when that would be `u16::MAX`, the first free id at
+    /// or above 500); an existing slug keeps its id and gets the new clip, bus and `looping`
+    /// (this also replaces a built-in or file clip of that slug). The entry plays at gain 1 with
+    /// no pitch variation, category `"game"`. Returns the clip id, or `u16::MAX` when nothing was
+    /// registered: an empty slug, a clip with no samples, a sample rate of 0, a non-finite sample,
+    /// or no free id; a runtime warning ([`AudioCenter::runtime_warnings`]) names the slug.
+    ///
+    /// The game's own `register_clip`, `register_entry` or `load_clip_file` on that id or slug
+    /// replace the sound, and `apply_catalog` drops every registered sound (register again after
+    /// it). A palette or score file is checked when it is loaded (at engine start), so it cannot
+    /// name a sound registered later; to use one, call `AudioCenter::load_palette_toml`
+    /// (palette) or `AudioCenter::load_score_toml` (score) through `AudioEngine::with_center`
+    /// after the sound is registered.
+    pub fn register_sound(&mut self, slug: &str, clip: AudioClip, bus: AudioBus, looping: bool) -> u16 {
+        if let Some(why) = Self::unplayable_sound(slug, &clip) {
+            self.report_runtime_warning(format!("sound '{slug}' not registered: {why}"));
+            return u16::MAX;
+        }
+        let id = match self.clip_id(slug) {
+            Some(id) => id,
+            None => {
+                // Highest id over entries and over clips registered by id alone (a maximum over
+                // map keys does not depend on iteration order).
+                let max = self.id_to_entry.keys().chain(self.clips.keys()).copied().max().unwrap_or(0);
+                let id = max.checked_add(1).filter(|&id| id < u16::MAX).unwrap_or_else(|| self.next_free_clip_id());
+                if self.id_to_entry.contains_key(&id) || self.clips.contains_key(&id) {
+                    self.report_runtime_warning(format!("sound '{slug}' not registered: no free clip id"));
+                    return u16::MAX;
+                }
+                id
+            }
+        };
+        // `u16::MAX` is the "no clip" id (and what `next_free_clip_id` returns when 500..65534
+        // are all taken): never handed out.
+        if id == u16::MAX {
+            self.report_runtime_warning(format!("sound '{slug}' not registered: no free clip id"));
+            return u16::MAX;
+        }
+        let duration_secs = clip.duration_secs();
+        self.clips.insert(id, Arc::new(clip));
+        self.register_entry(AudioAssetEntry {
+            clip_id: id,
+            id: slug.to_string(),
+            bus,
+            category: "game".to_string(),
+            path: String::new(),
+            default_gain: 1.0,
+            looping,
+            pitch_variance: 0.0,
+            ref_distance: 2.5,
+            duration_secs,
+            description: format!("Sound '{slug}' registered from memory"),
+        });
+        id
+    }
+
+    /// Why `register_sound` refuses `clip` under `slug`, if it does. A zero rate gives a
+    /// meaningless duration and a non-finite sample turns the whole mix into NaN.
+    fn unplayable_sound(slug: &str, clip: &AudioClip) -> Option<&'static str> {
+        if slug.is_empty() {
+            Some("the slug is empty")
+        } else if clip.is_empty() {
+            Some("the clip has no samples")
+        } else if clip.sample_rate == 0 {
+            Some("the clip's sample rate is 0")
+        } else if !clip.samples_left.iter().chain(&clip.samples_right).all(|s| s.is_finite()) {
+            Some("the clip has a non-finite sample")
+        } else {
+            None
+        }
+    }
+
     pub fn load_clip_file(&mut self, id: u16, path: &Path) -> Result<(), String> {
         let bytes =
             fs::read(path).map_err(|e| format!("failed reading '{}': {e}", path.display()))?;
