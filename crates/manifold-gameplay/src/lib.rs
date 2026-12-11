@@ -4496,9 +4496,12 @@ pub trait ManifoldGame {
     /// from a checkpoint or hot-reloaded, and [`ManifoldGame::session`] is now a new session.
     fn on_level_loaded(&mut self) {}
     /// Changes whenever the session's world is replaced (see [`GameSession::replace_world`]); a
-    /// game that builds new sessions itself returns its own counter (and should add the session's
-    /// if it also calls `replace_world`). The app calls [`ManifoldGame::on_level_loaded`] and
-    /// uploads the whole world to the GPU again when it changes.
+    /// game that builds new sessions itself returns its own counter, and if it also calls
+    /// `replace_world` it returns `(own << 32) ^ self.session().world_generation()` (not a sum:
+    /// a new session restarts at 1, so `own + 1` after a level change can equal the old sum after
+    /// a `replace_world`, and the change would go unseen). The app calls
+    /// [`ManifoldGame::on_level_loaded`] and uploads the whole world to the GPU again when it
+    /// changes.
     fn world_generation(&self) -> u64 {
         self.session().world_generation()
     }
