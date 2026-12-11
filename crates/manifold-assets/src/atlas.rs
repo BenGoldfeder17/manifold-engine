@@ -879,7 +879,7 @@ pub fn draw_hud_rgba(hud: &HudState, profile: PostProfile, rgba: &mut [u8], w: u
         return;
     }
     let mut img = AtlasImage::new(w, h);
-    let scale = ((h / 360).max(1)).min(3) as i32;
+    let scale = (h / 360).clamp(1, 3) as i32;
     let pad = 14 * scale;
 
     if profile == PostProfile::RetroCamcorder {

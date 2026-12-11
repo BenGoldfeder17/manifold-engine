@@ -988,7 +988,7 @@ impl AudioCenter {
         let dt = 1.0 / self.sample_rate;
         let dt64 = 1.0 / self.sample_rate as f64;
         let slew = dt / director::STEM_SLEW_SECS;
-        for frame in out.chunks_exact_mut(2) {
+        for frame in out.as_chunks_mut::<2>().0 {
             // Score: due transitions / stingers on this exact frame, parameter smoothing, mix routes.
             self.director_tick();
             if self.duck_envelope > 0.0 {
@@ -1738,7 +1738,9 @@ mod tests {
             all.extend_from_slice(&out);
         }
         let max_step = all
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|f| f[0])
             .collect::<Vec<_>>()
             .windows(2)

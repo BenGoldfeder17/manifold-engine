@@ -472,7 +472,7 @@ impl MeshAsset {
             tmp.norm_scale = match options.sizing {
                 MeshSizing::TargetHeight(h) => {
                     let target = valid_target_height(h);
-                    if !(ext_max > 1.0e-9) || !ext_max.is_finite() {
+                    if ext_max <= 1.0e-9 || !ext_max.is_finite() {
                         1.0
                     } else if ext[2] < ext_max * 1.0e-3 {
                         target / ext_max
@@ -818,11 +818,11 @@ fn normal_matrix(m: &Mat4) -> [[f32; 3]; 3] {
     // a[r][c] = element at row r, column c.
     let a = |r: usize, c: usize| m[c][r];
     let mut out = [[0.0f32; 3]; 3];
-    for r in 0..3 {
-        for c in 0..3 {
+    for (r, row) in out.iter_mut().enumerate() {
+        for (c, cell) in row.iter_mut().enumerate() {
             let (r1, r2) = ((r + 1) % 3, (r + 2) % 3);
             let (c1, c2) = ((c + 1) % 3, (c + 2) % 3);
-            out[r][c] = a(r1, c1) * a(r2, c2) - a(r1, c2) * a(r2, c1);
+            *cell = a(r1, c1) * a(r2, c2) - a(r1, c2) * a(r2, c1);
         }
     }
     out
@@ -848,7 +848,7 @@ fn key_cursor(times: &[f32], t: f32) -> (usize, usize, f32, f32) {
     let k0 = times.partition_point(|&kt| kt <= t).saturating_sub(1).min(last);
     let k1 = (k0 + 1).min(last);
     let dt = times[k1] - times[k0];
-    if !(dt > 1.0e-9) {
+    if dt <= 1.0e-9 || dt.is_nan() {
         return (k1, k1, 0.0, 0.0);
     }
     (k0, k1, ((t - times[k0]) / dt).clamp(0.0, 1.0), dt)

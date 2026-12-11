@@ -3179,8 +3179,8 @@ mod tests {
             ..GpuMeshTri::zeroed()
         }]);
         let (root, count) = manifold_assets::append_bvh_to_frame(&mut frame, &bvh);
-        let mut tag = 0u16;
-        for k in 0..24u32 {
+        for (tag, k) in (0..24u32).enumerate() {
+            let tag = tag as u16;
             let cell = room.at(k % 4, (k / 4) % 2);
             let pose = manifold_core::world::Pose::new(cell, if k % 5 == 0 { 0.97 } else { 0.5 }, 0.5, 0.0);
             if k % 7 == 3 {
@@ -3188,7 +3188,6 @@ mod tests {
             } else {
                 manifold_assets::place_bvh_instance_in_world(&mut frame, &world, root, count, 0, bvh.aabb_min, bvh.aabb_max, tag, pose, 0.0, 1.0, false);
             }
-            tag += 1;
         }
         assert!(frame.instances.windows(2).any(|w| w[0].cell > w[1].cell), "test input must be unsorted");
         let mut uploaded = Vec::new();

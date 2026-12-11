@@ -1809,7 +1809,10 @@ fn recipe_texel(pat: &str, scale: f32, period: i32, seed: u32, u: f32, v: f32) -
     }
 }
 
-fn bake_recipe_pbr_maps(recipe: &MaterialRecipe, size: usize) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), String> {
+/// Baked PBR maps of one material recipe: albedo, normal and ORM.
+type PbrMaps = (Vec<u8>, Vec<u8>, Vec<u8>);
+
+fn bake_recipe_pbr_maps(recipe: &MaterialRecipe, size: usize) -> Result<PbrMaps, String> {
     let c0 = parse_color(&recipe.base_color)?;
     let c1 = parse_color(&recipe.secondary_color)?;
     let emit = match recipe.emissive.as_deref() {
@@ -2060,7 +2063,7 @@ pub fn import_image_as_pbr(
         .resize_exact(256, 256, image::imageops::FilterType::Triangle)
         .to_rgba8();
     let mut albedo = resized.into_raw();
-    for px in albedo.chunks_exact_mut(4) {
+    for px in albedo.as_chunks_mut::<4>().0 {
         px[0] = srgb8_to_linear8(px[0]);
         px[1] = srgb8_to_linear8(px[1]);
         px[2] = srgb8_to_linear8(px[2]);
@@ -2663,7 +2666,7 @@ pub fn encode_music_recipe_wav(recipe: &MusicRecipe) -> Vec<u8> {
         let lead_sig = ((t * lead_hz * TAU).sin() * 0.7 + (t * lead_hz * 2.0 * TAU).sin() * 0.3)
             * lead_env
             * recipe.lead_level;
-        let pan = if step_i % 2 == 0 { 0.32 } else { 0.68 };
+        let pan = if step_i.is_multiple_of(2) { 0.32 } else { 0.68 };
 
         // Crisp synthesized kick + hi-hat percussion
         let beat_frac = (t / beat_secs).fract();
@@ -4236,7 +4239,11 @@ mod tests {
     #[test]
     fn imported_photos_are_stored_linear() {
         let d = tmp("manifold_forge_srgb_test");
-        let img = crate::atlas::AtlasImage { width: 4, height: 4, rgba: vec![128, 128, 128, 255].repeat(16) };
+        let img = crate::atlas::AtlasImage {
+            width: 4,
+            height: 4,
+            rgba: [128, 128, 128, 255].repeat(16),
+        };
         let src = d.join("grey.png");
         fs::write(&src, img.encode_png().unwrap()).unwrap();
         let out = import_image_as_pbr(&src, &d, "grey_photo", None, 0.5, 0.0, 1.0, false).unwrap();
@@ -4265,7 +4272,7 @@ mod tests {
             replace_builtin: false,
         };
         let (_, _, orm) = bake_recipe_pbr_maps(&rec, 64).unwrap();
-        let alphas: Vec<u8> = orm.chunks_exact(4).map(|p| p[3]).collect();
+        let alphas: Vec<u8> = orm.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
         assert!(alphas.contains(&255) && alphas.contains(&0));
     }
 }

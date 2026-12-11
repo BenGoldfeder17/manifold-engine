@@ -104,7 +104,14 @@ fn render(
 
 /// Indices of pixels where `a` and `b` differ.
 fn changed(a: &[u8], b: &[u8]) -> Vec<usize> {
-    a.chunks_exact(4).zip(b.chunks_exact(4)).enumerate().filter(|(_, (p, q))| p[..3] != q[..3]).map(|(i, _)| i).collect()
+    a.as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<4>().0.iter())
+        .enumerate()
+        .filter(|(_, (p, q))| p[..3] != q[..3])
+        .map(|(i, _)| i)
+        .collect()
 }
 
 fn mean_rgb(img: &[u8], px: &[usize]) -> [f32; 3] {

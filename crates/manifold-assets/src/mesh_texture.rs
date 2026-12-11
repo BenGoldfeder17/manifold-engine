@@ -117,14 +117,32 @@ pub fn bleed_transparent_texels(rgba: &[u8], size: u32) -> Option<Vec<u8>> {
     if rgba.len() < n * 4 {
         return None;
     }
-    let visible = rgba.chunks_exact(4).take(n).filter(|p| p[3] > 0).count();
+    let visible = rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .take(n)
+        .filter(|p| p[3] > 0)
+        .count();
     if visible == 0 || visible == n {
         return None;
     }
     let lut = decode_lut();
     // Linear colour and "known" flag per texel; known = visible or filled.
-    let mut col: Vec<[f32; 3]> = rgba.chunks_exact(4).take(n).map(|p| [lut[p[0] as usize], lut[p[1] as usize], lut[p[2] as usize]]).collect();
-    let mut known: Vec<bool> = rgba.chunks_exact(4).take(n).map(|p| p[3] > 0).collect();
+    let mut col: Vec<[f32; 3]> = rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .take(n)
+        .map(|p| [lut[p[0] as usize], lut[p[1] as usize], lut[p[2] as usize]])
+        .collect();
+    let mut known: Vec<bool> = rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .take(n)
+        .map(|p| p[3] > 0)
+        .collect();
     for _ in 0..2 {
         let mut filled = Vec::new();
         for y in 0..s {
@@ -196,7 +214,7 @@ pub fn bleed_transparent_texels(rgba: &[u8], size: u32) -> Option<Vec<u8>> {
         col = levels.swap_remove(0).1;
     }
     let mut out = rgba[..n * 4].to_vec();
-    for (i, p) in out.chunks_exact_mut(4).enumerate() {
+    for (i, p) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         if p[3] == 0 {
             for c in 0..3 {
                 p[c] = encode_srgb(col[i][c]);
@@ -319,7 +337,11 @@ mod tests {
     fn checker(size: usize) -> Vec<u8> {
         (0..size * size)
             .flat_map(|i| {
-                let v = if (i % size + i / size) % 2 == 0 { 0 } else { 255 };
+                let v = if (i % size + i / size).is_multiple_of(2) {
+                    0
+                } else {
+                    255
+                };
                 [v, v, v, 255]
             })
             .collect()

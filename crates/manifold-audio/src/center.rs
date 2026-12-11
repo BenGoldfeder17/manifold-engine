@@ -491,7 +491,7 @@ fn synth_track_chase(t: f32, dur: f32) -> [f32; 2] {
     let env = (st / 0.005).min(1.0) * (-st * 22.0).exp();
     let f = ost[step];
     let stacc = ((t * f * TAU).sin() + (t * f * 2.01 * TAU).sin() * 0.5).tanh() * env * 0.34;
-    let pan = if step % 2 == 0 { -0.25 } else { 0.25 };
+    let pan = if step.is_multiple_of(2) { -0.25 } else { 0.25 };
     let e = loop_edge_env(t, dur);
     [
         (pulse_kick + stacc * (0.8 - pan)) * e,
@@ -532,7 +532,7 @@ fn synth_track_citadel_hub(t: f32, dur: f32) -> [f32; 2] {
     let nt = t % 0.1875;
     let env = (nt / 0.006).min(1.0) * (-nt * 9.0).exp();
     let marimba = (t * note * TAU).sin() * env * 0.24;
-    let pan = if step % 2 == 0 { -0.25 } else { 0.25 };
+    let pan = if step.is_multiple_of(2) { -0.25 } else { 0.25 };
     let e = loop_edge_env(t, dur);
     [(pad[0] + marimba * (0.8 - pan)) * e, (pad[1] + marimba * (0.8 + pan)) * e]
 }
@@ -591,7 +591,7 @@ fn synth_track_proving_grounds(t: f32, dur: f32) -> [f32; 2] {
     let bt = t % 0.5;
     let kick = ((56.0 * bt + 10.0 * (-bt * 24.0).exp()) * TAU).sin() * (-bt * 12.0).exp() * 0.36;
     let pad = soft_pad(t, &[164.81, 246.94, 329.63, 392.00], 0.28);
-    let pan = if step % 2 == 0 { -0.22 } else { 0.22 };
+    let pan = if step.is_multiple_of(2) { -0.22 } else { 0.22 };
     let e = loop_edge_env(t, dur);
     [(pad[0] + kick + arp * (0.85 - pan)) * e, (pad[1] + kick + arp * (0.85 + pan)) * e]
 }

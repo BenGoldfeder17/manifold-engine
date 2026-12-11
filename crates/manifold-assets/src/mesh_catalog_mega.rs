@@ -92,6 +92,7 @@ fn single_part(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn animated_spin(
     id: &str,
     category: &str,

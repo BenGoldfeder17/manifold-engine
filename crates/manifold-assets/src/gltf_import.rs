@@ -578,7 +578,12 @@ fn import_inner(
                 Mode::TriangleFan => (1..raw_indices.len().saturating_sub(1))
                     .map(|i| [raw_indices[0], raw_indices[i], raw_indices[i + 1]])
                     .collect(),
-                _ => raw_indices.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect(),
+                _ => raw_indices
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .map(|c| [c[0], c[1], c[2]])
+                    .collect(),
             };
             tri_total += tri_indices.len();
             if tri_total > limits.max_triangles {
@@ -693,11 +698,11 @@ mod tests {
 
     fn glb(json: &Value, bin: &[u8]) -> Vec<u8> {
         let mut j = serde_json::to_vec(json).unwrap();
-        while j.len() % 4 != 0 {
+        while !j.len().is_multiple_of(4) {
             j.push(b' ');
         }
         let mut b = bin.to_vec();
-        while b.len() % 4 != 0 {
+        while !b.len().is_multiple_of(4) {
             b.push(0);
         }
         let total = 12 + 8 + j.len() + 8 + b.len();

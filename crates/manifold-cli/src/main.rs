@@ -1754,7 +1754,7 @@ fn run_playtest(
     let script = parse_playtest_script(&raw_script)
         .map_err(|e| format!("invalid playtest script '{}': {e}", script_path.display()))?;
 
-    let bp_path = resolve_playtest_blueprint(&script_path, &script.blueprint)?;
+    let bp_path = resolve_playtest_blueprint(script_path, &script.blueprint)?;
     let bp_raw = fs::read_to_string(&bp_path)
         .map_err(|e| format!("cannot read blueprint '{}': {e}", bp_path.display()))?;
     let ext = bp_path
@@ -1999,7 +1999,7 @@ fn run_playtest(
                 view_player: 0,
             };
             let (rgba, w, h) = renderer.render_to_rgba8(&ctx.device, &ctx.queue, &scene);
-            fs::create_dir_all(&out_dir)
+            fs::create_dir_all(out_dir)
                 .map_err(|e| format!("failed creating '{}': {e}", out_dir.display()))?;
             let shot_path = out_dir.join(shot_name);
             let img = AtlasImage {

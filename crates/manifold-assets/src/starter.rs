@@ -374,7 +374,9 @@ impl AssetRegistry {
         // `recipes/meshes/<id>.toml`, and the recipe wins, so the `.glb` of an id that a recipe
         // provides is not loaded (its texture layers would stay in the arrays unused). A recipe
         // that fails to compile or is skipped leaves its `.glb` in place.
-        let mut compiled_recipes: Vec<(PathBuf, Result<(MeshAsset, bool), String>)> = Vec::new();
+        // (source path, compiled mesh + whether it overrides a built-in id, or the error).
+        type CompiledRecipe = (PathBuf, Result<(MeshAsset, bool), String>);
+        let mut compiled_recipes: Vec<CompiledRecipe> = Vec::new();
         if let Ok(entries) = fs::read_dir(assets_dir.join("recipes/meshes")) {
             let mut rpaths: Vec<PathBuf> = entries
                 .flatten()
@@ -1500,7 +1502,7 @@ pub fn builtin_environment_presets() -> Vec<EnvironmentPreset> {
                 enabled: true,
                 zenith_color: [0.36, 0.16, 0.10],
                 horizon_color: [0.82, 0.46, 0.26],
-                sun_dir: [0.6401844, -0.3841106, 0.6652580],
+                sun_dir: [0.6401844, -0.3841106, 0.665_258],
                 sun_color: [1.0, 0.86, 0.72],
                 sun_intensity: 2.35,
             },
@@ -4555,7 +4557,7 @@ fn load_png_rgba_256(path: &Path) -> Option<Vec<u8>> {
 
 fn flat_normal_256() -> Vec<u8> {
     let mut out = vec![0u8; 256 * 256 * 4];
-    for px in out.chunks_exact_mut(4) {
+    for px in out.as_chunks_mut::<4>().0 {
         px[0] = 128;
         px[1] = 128;
         px[2] = 255;
@@ -4568,7 +4570,7 @@ fn default_orm_256(roughness: f32, metallic: f32) -> Vec<u8> {
     let r = (roughness.clamp(0.02, 1.0) * 255.0).round() as u8;
     let m = (metallic.clamp(0.0, 1.0) * 255.0).round() as u8;
     let mut out = vec![0u8; 256 * 256 * 4];
-    for px in out.chunks_exact_mut(4) {
+    for px in out.as_chunks_mut::<4>().0 {
         px[0] = 255;
         px[1] = r;
         px[2] = m;
@@ -4638,7 +4640,11 @@ mod registry_tests {
     fn textured_recipe_loads_with_its_texture_and_override_carries_emission() {
         let d = tmp("manifold_registry_texture_test");
         // A 2x2 PNG used as a part texture (resampled to 256x256).
-        let img = crate::atlas::AtlasImage { width: 2, height: 2, rgba: vec![200, 10, 20, 255].repeat(4) };
+        let img = crate::atlas::AtlasImage {
+            width: 2,
+            height: 2,
+            rgba: [200, 10, 20, 255].repeat(4),
+        };
         fs::create_dir_all(d.join("textures")).unwrap();
         fs::write(d.join("textures/stripe.png"), img.encode_png().unwrap()).unwrap();
         let mut r: MeshRecipe = mesh_recipe_from_template("tex_crate", "pillar", "#ffffff", "gold", None, None).unwrap();

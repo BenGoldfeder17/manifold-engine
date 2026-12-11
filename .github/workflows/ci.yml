@@ -33,6 +33,9 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       # GPU tests skip on runners without a hardware GPU (a software adapter does not count).
+      - name: Clippy (deny warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
       - name: Run full workspace unit & integration tests
         run: cargo test --workspace
 
