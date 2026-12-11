@@ -40,9 +40,9 @@ use manifold_core::march::{Surf, clear_line, march};
 use manifold_core::motion::{Body, try_move};
 pub use manifold_core::portal::GlueHandle;
 pub use manifold_core::visuals::{EdgeVisuals, FrameTint};
-use manifold_core::rng::Rng;
-use manifold_core::topo::{exit_edge, pass_sight, pass_walk, unfold, xf_of};
-use manifold_core::validate::walk_distances_to;
+use manifold_core::rng::{Rng, hash2};
+use manifold_core::topo::{Unfolded, exit_edge, pass_sight, pass_walk, unfold, xf_of};
+use manifold_core::validate::{can_walk, can_walk_past_props, walk_distances_to};
 use manifold_core::view::{
     Camera, GameStatus, HudState, NO_OWNER, PostEffectsState, PostProfile, SoundAt, SoundCue,
     SoundKind, SpriteInst, hear, sprite_kind,
@@ -51,7 +51,7 @@ use manifold_core::view::{MAX_DECALS_PER_CELL, MAX_PLACED_DECALS, PlacedDecal, d
 use manifold_physics::PhysicsRayHit;
 use manifold_core::world::{
     ActorSpawnDef, CellId, DoorSpawnDef, DynamicLightDef, EdgeKind, EventRuleDef, Light,
-    NpcDisposition, NpcRole, NpcSpawnDef, Pose, RuleAction, RuleCondition, World,
+    NpcDisposition, NpcRole, NpcSpawnDef, Pose, RuleAction, RuleCondition, StalkerTuning, World,
 };
 use manifold_light::{BakeConfig, bake, rebake_around};
 use manifold_physics::{
@@ -65,7 +65,7 @@ use manifold_ui::{
     UiNpcSummary, UiQuestSummary, UiRenderContext, UiSettingsSnapshot,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Device-independent per-frame player controls (from Keyboard/Mouse, Gamepad, or Playtest Script).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -304,6 +304,42 @@ pub struct CharacterController {
     /// Local multiplayer: seconds left of a guest's hit marker (player 0's is
     /// [`GameSession::hitmarker_timer`]).
     hitmarker_timer: f32,
+    /// The exit edge this player is touching (only kept while
+    /// [`GameSession::exit_ends_level`] is `false`), so a touch reports
+    /// [`GameEvent::ExitReached`] once and not on every frame of pushing against the panel or
+    /// of drifting into it after letting go. It is cleared only once the player has left the
+    /// exit (see [`EXIT_RELEASE_DIST`]). A session snapshot restores it with the player: a player
+    /// restored while touching an exit reports it again only after leaving it.
+    touching_exit: Option<(CellId, u8)>,
+}
+
+/// How far (cells) the edge of a player's body may be from the panel of the exit it touched
+/// and still count as touching it. A player stopped against the panel stands `EXIT_PANEL_T`
+/// plus the body radius from the edge, and as the velocity decays after the key is let go the
+/// body drifts the last few hundredths of a cell into the panel, touching it on some frames and
+/// not on others; this margin keeps that one touch.
+const EXIT_RELEASE_DIST: f32 = 0.1;
+
+/// Whether a player at `pose` is still at the exit `(ec, ee)`: within `BODY_R + EXIT_PANEL_T +
+/// EXIT_RELEASE_DIST` of edge `ee` of cell `ec`, either in that cell or in a linked neighbour
+/// through a door it stands next to (the probe can reach an exit across a cell boundary).
+fn still_at_exit(world: &World, pose: &Pose, (ec, ee): (CellId, u8)) -> bool {
+    use manifold_core::consts::EXIT_PANEL_T;
+    use manifold_core::topo::edge_coords;
+    let reach = BODY_R + EXIT_PANEL_T + EXIT_RELEASE_DIST;
+    let p = [pose.x, pose.y];
+    if pose.cell == ec {
+        return edge_coords(ee, p).0 <= reach;
+    }
+    if (pose.cell as usize) >= world.len() {
+        return false;
+    }
+    world.cell(pose.cell).edges.iter().enumerate().any(|(e, edge)| {
+        edge.linked()
+            && edge.to == ec
+            && edge_coords(e as u8, p).0 <= reach
+            && edge_coords(ee, xf_of(e as u8, edge).point(p)).0 <= reach
+    })
 }
 
 impl CharacterController {
@@ -342,6 +378,7 @@ impl CharacterController {
             throw_cooldown: 0.0,
             pad_cooldowns: Vec::new(),
             hitmarker_timer: 0.0,
+            touching_exit: None,
         };
         c.sync_ammo_out();
         c
@@ -426,6 +463,17 @@ pub struct Actor {
     pub scale: f32,
     pub mesh_asset: Option<String>,
     pub tag: Option<String>,
+    /// Name shown to the player (prompt, `collected` / `activated` messages, `shooter_name`);
+    /// `None` uses the id. From `ActorSpawnDef::display_name`. See [`Actor::display_label`].
+    pub display_name: Option<String>,
+    /// Whole label of the interaction prompt (e.g. `"Hold to pet"`); `None` = `Collect <name>` /
+    /// `Interact with <name>`. From `ActorSpawnDef::interact_prompt`.
+    pub interact_prompt: Option<String>,
+    /// How near (cells, straight line in the player's view) the player must be to interact with
+    /// this actor or be offered its prompt; a clear line from the player's eye to the actor is
+    /// needed as well. From `ActorSpawnDef::interact_radius` (default
+    /// [`DEFAULT_ACTOR_INTERACT_RADIUS`]); a game may change it at run time.
+    pub interact_radius: f32,
     pub anim_time: f32,
     /// Animation clip of `mesh_asset` to play, by name (`None` = clip 0). An unknown name plays
     /// clip 0 and is reported once in [`GameSession::setup_warnings`].
@@ -441,8 +489,22 @@ pub struct Actor {
     pub ai_state: AiBehaviorState,
     pub ai_target_cell: Option<CellId>,
     pub ai_cooldown: f32,
+    /// Speeds, hearing, catch margin and threat range of a [`ActorArchetype::StalkerAi`] (from
+    /// `ActorSpawnDef::stalker`); other archetypes ignore it. Read every step, so a game may change
+    /// it at run time (`actor.stalker.chase_speed += 0.2`). Negative or non-finite speeds and catch
+    /// margins act as 0.
+    pub stalker: StalkerTuning,
+    /// Seconds since a chasing stalker last saw its target (AI state).
+    pub lost_sight_secs: f32,
+    /// Edge of the current cell the stalker entered through while patrolling (AI state).
+    pub patrol_from: Option<u8>,
+    /// Patrol choices made so far (AI state): part of the patrol hash, so the wander does not settle
+    /// into a short loop, and bumped to re-pick when the stalker is stuck.
+    pub patrol_steps: u32,
+    /// Seconds the stalker has not moved while trying to (AI state).
+    pub stuck_secs: f32,
     /// Pitch and roll of the mesh after `pose.yaw` (from `ActorSpawnDef::pitch` / `roll`).
-    /// Visual only: the physics body stays an upright cylinder.
+    /// Visual only: the physics body does not tilt.
     pub tilt: MeshTilt,
     /// `Some` makes this actor a first-person view model (a held weapon, arms): the engine
     /// places it in front of the player's camera every frame in
@@ -551,6 +613,94 @@ fn yaw_tilt_of_axes(fwd: [f32; 3], left: [f32; 3], up: [f32; 3]) -> (f32, MeshTi
     }
 }
 
+/// Whether a stalker in `cell` heading for `goal` may go through door `e`: a walkable kind
+/// (`pass_walk`: no vents) and `can_walk` (not the arrival side of a one-way door, not into a void
+/// cell, no step, drop or ceiling it cannot pass, no prop it cannot stand beside just inside the
+/// door). Into the goal cell itself `can_walk_past_props` is used instead, so a player standing
+/// beside a desk or rack, or an investigated cell holding one, is still reached (the stalker moves
+/// with `try_move`, which decides whether it fits past the prop). On its way through, the route
+/// goes round prop cells: it steers straight at the next door and does not walk round a prop
+/// inside a cell. `goal = None` (patrol) never enters such a cell.
+fn stalker_can_step(world: &World, cell: CellId, e: u8, goal: Option<CellId>) -> bool {
+    let edge = &world.cell(cell).edges[e as usize];
+    pass_walk(edge)
+        && if goal == Some(edge.to) {
+            can_walk_past_props(world, cell, e)
+        } else {
+            can_walk(world, cell, e)
+        }
+}
+
+/// Walk distances to `to` over the edges a stalker heading for `to` can take
+/// ([`stalker_can_step`]: no vents, not the arrival side of a one-way door, prop cells only as
+/// the goal). `u32::MAX` = unreachable.
+fn stalker_distances_to(world: &World, to: CellId) -> Vec<u32> {
+    let mut back: Vec<Vec<CellId>> = vec![Vec::new(); world.len()];
+    for c in 0..world.len() as CellId {
+        for e in 0..4u8 {
+            let edge = &world.cell(c).edges[e as usize];
+            if stalker_can_step(world, c, e, Some(to)) {
+                back[edge.to as usize].push(c);
+            }
+        }
+    }
+    let mut dist = vec![u32::MAX; world.len()];
+    let mut queue = VecDeque::new();
+    if (to as usize) < world.len() {
+        dist[to as usize] = 0;
+        queue.push_back(to);
+    }
+    while let Some(c) = queue.pop_front() {
+        for &p in &back[c as usize] {
+            if dist[p as usize] == u32::MAX {
+                dist[p as usize] = dist[c as usize] + 1;
+                queue.push_back(p);
+            }
+        }
+    }
+    dist
+}
+
+/// A game-set stalker speed or margin as used: negative and non-finite values act as 0.
+fn non_negative(v: f32) -> f32 {
+    if v.is_finite() { v.max(0.0) } else { 0.0 }
+}
+
+/// The door a patrolling stalker heads for in its cell: one it can walk through
+/// ([`stalker_can_step`]), not the one it came in by (`patrol_from`) unless that is the only
+/// one. The pick is a hash of the cell, the actor id, `patrol_steps` and `patrol_from` (no `Rng`):
+/// the same every frame in this cell, new after each crossing and each stuck re-pick. `None` =
+/// no door (it stands still).
+fn patrol_door(world: &World, actor: &Actor) -> Option<u8> {
+    let here = actor.pose.cell;
+    let mut doors = [0u8; 4];
+    let mut n = 0;
+    for e in 0..4u8 {
+        if stalker_can_step(world, here, e, None) {
+            doors[n] = e;
+            n += 1;
+        }
+    }
+    if n > 1
+        && let Some(k) = doors[..n].iter().position(|&e| Some(e) == actor.patrol_from)
+    {
+        doors.copy_within(k + 1..n, k);
+        n -= 1;
+    }
+    if n == 0 {
+        return None;
+    }
+    // FNV-1a of the id: a stable per-actor salt.
+    let id_hash = actor
+        .id
+        .bytes()
+        .fold(0x811C_9DC5u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193));
+    let salt = id_hash
+        ^ actor.patrol_steps.wrapping_mul(0x9E37_79B9)
+        ^ actor.patrol_from.unwrap_or(4) as u32;
+    Some(doors[hash2(here, salt) as usize % n])
+}
+
 impl Actor {
     pub fn from_spawn_def(def: &ActorSpawnDef) -> Self {
         let archetype = match def.archetype.as_str() {
@@ -599,6 +749,12 @@ impl Actor {
             scale: def.scale,
             mesh_asset: def.mesh_asset.clone(),
             tag: def.tag.clone(),
+            display_name: def.display_name.clone(),
+            interact_prompt: def.interact_prompt.clone(),
+            interact_radius: def
+                .interact_radius
+                .filter(|r| r.is_finite() && *r > 0.0)
+                .unwrap_or(DEFAULT_ACTOR_INTERACT_RADIUS),
             anim_time: 0.0,
             highlight_timer: 0.0,
             alive: true,
@@ -611,11 +767,21 @@ impl Actor {
             ai_state: AiBehaviorState::Patrol,
             ai_target_cell: None,
             ai_cooldown: 1.0,
+            stalker: def.stalker.clone(),
+            lost_sight_secs: 0.0,
+            patrol_from: None,
+            patrol_steps: 0,
+            stuck_secs: 0.0,
             anim_clip: None,
             tilt: MeshTilt::new(def.pitch, def.roll),
             view_model: None,
             view_visibility: ViewVisibility::All,
         }
+    }
+
+    /// The name the player sees: `display_name`, or the id when it is unset.
+    pub fn display_label(&self) -> String {
+        self.display_name.clone().unwrap_or_else(|| self.id.clone())
     }
 }
 
@@ -725,6 +891,77 @@ impl SessionState {
 /// projectiles, debris and markers.
 pub const DEFAULT_PARTICLE_BUDGET: usize = manifold_core::view::MAX_SPRITES * 3 / 4;
 
+/// Default [`Actor::interact_radius`]: how near, in cells, the player must be to interact with
+/// an actor whose `ActorSpawnDef::interact_radius` is not set.
+pub const DEFAULT_ACTOR_INTERACT_RADIUS: f32 = 1.65;
+
+/// With [`GameSession::interact_by_gaze`], the largest angle in radians between a player's view
+/// direction and the direction from the eye to an NPC or actor for it to be the target.
+pub const INTERACT_GAZE_MAX_ANGLE: f32 = 0.6;
+
+/// Meshes whose actors are pushable by default (`ActorPhysicsDef::pushable` unset): a dynamic
+/// 15 kg body with restitution 0.28 (unless `mass` / `restitution` are set) that the player can
+/// shove and pick up.
+pub const DEFAULT_PUSHABLE_MESHES: &[&str] = &[
+    "cargo_crate",
+    "oil_drum",
+    "explosive_barrel",
+    "traffic_cone",
+    "wooden_pallet",
+];
+
+/// An actor's collider from `def.physics`: a box when `half_extents` is set, else a cylinder
+/// whose `radius` / `height` come from the keys when set and otherwise from the automatic rule
+/// (`0.20 * scale` clamped to `0.10..=0.34`; `target_h`, the mesh height times scale, clamped to
+/// `0.24..=1.35`). Bad values and keys the box makes moot are reported in `warnings`.
+fn actor_collider_shape(def: &ActorSpawnDef, target_h: f32, warnings: &mut Vec<String>) -> ColliderShape {
+    let p = &def.physics;
+    let positive = |v: f32| v.is_finite() && v > 0.0;
+    if p.half_extents != [0.0; 3] {
+        if p.half_extents.iter().all(|&v| positive(v)) {
+            if p.radius != 0.0 || p.height != 0.0 {
+                warnings.push(format!(
+                    "actor '{}': physics.radius and physics.height are ignored because \
+                     physics.half_extents is set",
+                    def.id
+                ));
+            }
+            return ColliderShape::Box {
+                half_extents: p.half_extents,
+            };
+        }
+        warnings.push(format!(
+            "actor '{}': physics.half_extents {:?} needs three positive numbers; using the \
+             automatic collider",
+            def.id, p.half_extents
+        ));
+    }
+    let mut key = |name: &str, v: f32, auto: f32| {
+        if v == 0.0 {
+            auto
+        } else if positive(v) {
+            v
+        } else {
+            warnings.push(format!(
+                "actor '{}': physics.{name} {v} is not a positive number; using the automatic \
+                 collider",
+                def.id
+            ));
+            auto
+        }
+    };
+    let radius = key("radius", p.radius, (0.20 * def.scale).clamp(0.10, 0.34));
+    let height = key("height", p.height, target_h.clamp(0.24, 1.35));
+    ColliderShape::Cylinder { radius, height }
+}
+
+/// What an interact press reaches: `GameSession::npcs[i]` or `GameSession::actors[i]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InteractTarget {
+    Npc(usize),
+    Actor(usize),
+}
+
 /// Portal-aware 3D VFX particle rendered via GPU billboard sprites.
 #[derive(Clone, Debug)]
 pub struct Particle {
@@ -740,6 +977,144 @@ pub struct Particle {
     /// Colour multiplied into the particle's sprite (albedo and glow); white = as drawn.
     /// See [`GameSession::spawn_particle_burst_tinted`].
     pub tint: [f32; 3],
+}
+
+/// Keys of the engine's own HUD messages (see [`BuiltinMessages`]); a key's default template is
+/// what [`BuiltinMessages::template`] returns for it while it is not overridden.
+pub const BUILTIN_MESSAGE_KEYS: &[&str] = &[
+    "collected",
+    "activated",
+    "requires_item",
+    "quest_started",
+    "quest_completed",
+    "mirror_crossed",
+    "exit_reached",
+    "prop_launched",
+    "door_opened",
+    "door_locked_key",
+    "door_locked",
+    "hold_fire",
+    "hit_by",
+    "level_loaded",
+    "level_reloaded",
+    "checkpoint_restored",
+    "checkpoint_saved",
+    "checkpoint_refused",
+    "checkpoint_unavailable",
+    "music_muted",
+    "music_unmuted",
+];
+
+/// Default template of each key of [`BUILTIN_MESSAGE_KEYS`], in the same order.
+const BUILTIN_MESSAGE_DEFAULTS: &[&str] = &[
+    "COLLECTED {name}",
+    "ACTIVATED {name}",
+    "REQUIRES ITEM: {item}",
+    "QUEST STARTED: {title}",
+    "QUEST COMPLETED: {quest}",
+    "SPATIAL CHIRALITY INVERTED [MIRROR PORTAL]",
+    "EXIT REACHED - LEVEL COMPLETE",
+    "PROP LAUNCHED",
+    "OPENED DOOR '{door}'",
+    "LOCKED — REQUIRES '{item}'",
+    "LOCKED",
+    "HOLD FIRE — {name} IS {disposition}",
+    "{player}HIT BY {shooter} (-{damage} HP)",
+    "LOADED [{index}/{count}] {title}",
+    "HOT-RELOADED '{level}'",
+    "CHECKPOINT RESTORED",
+    "CHECKPOINT SAVED [F5]",
+    "CHECKPOINTS ARE SAVED ONLY WHILE PLAYING",
+    "CHECKPOINTS NEED A LEVEL MANAGER",
+    "AUDIO CENTER: MUSIC MUTED [M]",
+    "AUDIO CENTER: MUSIC ACTIVE [M]",
+];
+const _: () = assert!(BUILTIN_MESSAGE_KEYS.len() == BUILTIN_MESSAGE_DEFAULTS.len());
+
+/// Texts of the messages the engine shows by itself (pickups, doors, mirror crossings, the exit,
+/// level loads, checkpoints, ...), by key of [`BUILTIN_MESSAGE_KEYS`]. `{name}`-style placeholders
+/// are filled in when the message is shown. Messages a game or a blueprint rule shows
+/// ([`GameSession::show_message`], `ShowMessage` actions) are not built-in and never filtered.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BuiltinMessages {
+    /// `false`: no built-in message is shown (default `true`).
+    pub enabled: bool,
+    /// Replacement templates by key; an empty template hides that message.
+    pub overrides: BTreeMap<String, String>,
+}
+
+impl Default for BuiltinMessages {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            overrides: BTreeMap::new(),
+        }
+    }
+}
+
+impl BuiltinMessages {
+    fn check_key(key: &str) -> Result<(), String> {
+        if BUILTIN_MESSAGE_KEYS.contains(&key) {
+            Ok(())
+        } else {
+            Err(format!(
+                "unknown built-in message '{key}' (known: {})",
+                BUILTIN_MESSAGE_KEYS.join(", ")
+            ))
+        }
+    }
+
+    /// Replace the template of `key`. Unknown keys are an error listing the known ones.
+    pub fn set(&mut self, key: &str, template: impl Into<String>) -> Result<(), String> {
+        Self::check_key(key)?;
+        self.overrides.insert(key.to_string(), template.into());
+        Ok(())
+    }
+
+    /// Hide message `key` (same as `set(key, "")`).
+    pub fn hide(&mut self, key: &str) -> Result<(), String> {
+        self.set(key, "")
+    }
+
+    /// The template in use for `key` (override or default); `None` for an unknown key.
+    pub fn template(&self, key: &str) -> Option<&str> {
+        let i = BUILTIN_MESSAGE_KEYS.iter().position(|k| *k == key)?;
+        Some(
+            self.overrides
+                .get(key)
+                .map(String::as_str)
+                .unwrap_or(BUILTIN_MESSAGE_DEFAULTS[i]),
+        )
+    }
+}
+
+/// Fill `{name}` placeholders of `template` from `vars` in one pass: substituted text is never
+/// scanned again, and a placeholder not in `vars` stays as written.
+fn fill_message_template(template: &str, vars: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        let value = after.find('}').and_then(|close| {
+            let name = &after[..close];
+            vars.iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| (*v, close))
+        });
+        match value {
+            Some((v, close)) => {
+                out.push_str(v);
+                rest = &after[close + 1..];
+            }
+            None => {
+                out.push('{');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Identifies a decal placed with [`GameSession::place_decal`] or [`GameSession::stamp_decal`].
@@ -946,6 +1321,19 @@ pub struct GameSession {
     pub active_dialogue: Option<(String, String)>,
     pub active_npc_dialogue: Option<ActiveNpcDialogue>,
     pub nearby_prompt: Option<UiInteractPrompt>,
+    /// How the interact key and the prompt choose among the NPCs and actors in reach: `false`
+    /// (default) the nearest; `true` the one closest to where the player looks (the smallest
+    /// angle between the eye's view direction and the direction to it, if below
+    /// [`INTERACT_GAZE_MAX_ANGLE`]; nothing otherwise).
+    pub interact_by_gaze: bool,
+    /// What reaching an exit does. `true` (default): walking into an exit edge or using its panel
+    /// ends the level (status [`GameStatus::Victory`], [`GameEvent::ExitReached`], the objective
+    /// chime and the built-in `exit_reached` message). `false`: it only emits
+    /// [`GameEvent::ExitReached`] (once per touch and player while walking into it, and on every
+    /// press at the panel) and, for a touch, the objective chime; the status stays `Playing`, no
+    /// message is shown, and the game decides what happens. A [`LevelManager`] still loads the
+    /// next level on that event while its `auto_advance_on_exit` is on.
+    pub exit_ends_level: bool,
     /// Seconds left of player 0's hit marker (set when a projectile that is not a guest's hits
     /// an NPC or actor; each guest has its own).
     pub hitmarker_timer: f32,
@@ -982,6 +1370,9 @@ pub struct GameSession {
     pub max_thrown_orbs: usize,
     /// Seconds a thrown orb lives (default 12).
     pub thrown_orb_lifetime: f32,
+    /// Texts of the engine's own HUD messages: replace, hide or switch them off (see
+    /// [`BuiltinMessages`]). A [`LevelManager`] copies its table into each session it creates.
+    pub messages: BuiltinMessages,
     throw_cooldown: f32,
     /// Positional sound effects queued by [`GameSession::play_sfx_at`]; drained by
     /// [`ManifoldGame::sync_audio`] (or the [`LevelManager`]).
@@ -998,6 +1389,8 @@ pub struct GameSession {
     placed_decal_meta: Vec<PlacedDecalMeta>,
     next_decal_id: u64,
     decals_revision: u64,
+    /// Ids of actors already reported as spawned without a physics body by `spawn_actor`.
+    warned_bodyless: BTreeSet<String>,
     /// Score and sound-palette requests for the Audio Center (music states, parameters,
     /// stingers, sounds, emitters), applied by `sync_audio`; see [`session_audio`].
     pub audio: SessionAudio,
@@ -1105,6 +1498,8 @@ impl GameSession {
             active_dialogue: None,
             active_npc_dialogue: None,
             nearby_prompt: None,
+            interact_by_gaze: false,
+            exit_ends_level: true,
             hitmarker_timer: 0.0,
             pending_dirty_cells: Vec::new(),
             queued_sfx: Vec::new(),
@@ -1127,6 +1522,7 @@ impl GameSession {
             sight_max_cells: 256,
             max_thrown_orbs: 8,
             thrown_orb_lifetime: 12.0,
+            messages: BuiltinMessages::default(),
             throw_cooldown: 0.0,
             queued_positional_sfx: Vec::new(),
             setup_warnings: Vec::new(),
@@ -1136,6 +1532,7 @@ impl GameSession {
             placed_decal_meta: Vec::new(),
             next_decal_id: 1,
             decals_revision: 0,
+            warned_bodyless: BTreeSet::new(),
             audio: SessionAudio::default(),
             guests: Vec::new(),
             dialogue_player: 0,
@@ -1193,13 +1590,13 @@ impl GameSession {
             .floor
             .at(def.pose.x, def.pose.y);
         let mesh_str = def.mesh_asset.as_deref().unwrap_or("");
-        let is_pushable_mesh = matches!(
-            mesh_str,
-            "cargo_crate" | "oil_drum" | "explosive_barrel" | "traffic_cone" | "wooden_pallet"
-        );
+        // The list gives the default; `physics.pushable` decides only whether the player may
+        // shove or pick the body up (a listed mesh keeps its 15 kg body either way).
+        let listed = DEFAULT_PUSHABLE_MESHES.contains(&mesh_str);
+        let pushable = def.physics.pushable.unwrap_or(listed);
         let mass = if def.physics.mass > 0.0 {
             def.physics.mass
-        } else if is_pushable_mesh {
+        } else if listed || pushable {
             15.0
         } else if needs_dynamic_body {
             5.0
@@ -1208,7 +1605,7 @@ impl GameSession {
         };
         let rest = if def.physics.restitution > 0.0 {
             def.physics.restitution
-        } else if is_pushable_mesh {
+        } else if listed || pushable {
             0.28
         } else {
             0.15
@@ -1219,10 +1616,14 @@ impl GameSession {
             .and_then(|id| self.assets.mesh(id))
             .map(|m| m.target_height * def.scale)
             .unwrap_or(0.65);
-        let shape = ColliderShape::Cylinder {
-            radius: (0.20 * def.scale).clamp(0.10, 0.34),
-            height: target_h.clamp(0.24, 1.35),
-        };
+        let shape = actor_collider_shape(def, target_h, &mut self.setup_warnings);
+        if def.physics.pushable == Some(true) && actor.archetype == ActorArchetype::StalkerAi {
+            self.setup_warnings.push(format!(
+                "actor '{}': physics.pushable = true is ignored: a stalker always gets a static \
+                 hitbox",
+                def.id
+            ));
+        }
         let mut body = if mass > 0.0 && actor.archetype != ActorArchetype::StalkerAi {
             RigidBody::dynamic_prop(
                 0,
@@ -1242,6 +1643,9 @@ impl GameSession {
                 shape,
             )
         };
+        if def.physics.pushable == Some(false) {
+            body.can_be_pushed = false;
+        }
         // Pickups are walked over and collected, not bumped into.
         body.blocks_player = actor.tag.as_deref() != Some("pickup");
         actor.body_id = Some(self.physics.add_body(body));
@@ -1279,13 +1683,73 @@ impl GameSession {
         self.npcs.last_mut().expect("just pushed")
     }
 
+    /// Add an already built [`Actor`] as it is: no physics body is created, so the player walks
+    /// through it and projectiles pass it. Meant for view models and decoration; to spawn a
+    /// stalker, turret or solid prop with the body a level actor gets, use
+    /// [`GameSession::spawn_actor_from_def`]. A body-less stalker or turret (without a view
+    /// model) is reported once per id in [`GameSession::setup_warnings`].
     pub fn spawn_actor(&mut self, actor: Actor) {
+        if actor.body_id.is_none()
+            && actor.view_model.is_none()
+            && matches!(
+                actor.archetype,
+                ActorArchetype::StalkerAi | ActorArchetype::DefenseTurret
+            )
+            && self.warned_bodyless.insert(actor.id.clone())
+        {
+            let msg = format!(
+                "actor '{}' was spawned without a physics body: the player walks through it and it \
+                 cannot be shot (its catch reach uses a 0.16 default radius); use \
+                 GameSession::spawn_actor_from_def",
+                actor.id
+            );
+            eprintln!("manifold-gameplay: warning: {msg}");
+            self.setup_warnings.push(msg);
+        }
         self.actors.push(actor);
+    }
+
+    /// Spawn an actor from a spawn definition with everything a level actor gets: its physics body
+    /// (collider that blocks the player unless tagged `pickup`, projectile hits, explosions; a
+    /// stalker's catch radius comes from it), dynamic for pushable meshes
+    /// ([`DEFAULT_PUSHABLE_MESHES`] or `physics.pushable = true`) or a positive `physics.mass`,
+    /// shaped by the `physics` collider keys (`radius`, `half_extents`, `height`). (A level constraint naming its id makes the body dynamic, but constraints are
+    /// bound only when the session is built: none is created here.) Returns its index in `actors`.
+    /// A def placed in a cell that does not exist adds a dead actor and a `setup_warnings` entry,
+    /// as for level actors. The def is not added to `world.meta.actors`.
+    pub fn spawn_actor_from_def(&mut self, def: &ActorSpawnDef) -> usize {
+        let constrained = self
+            .world
+            .meta
+            .constraints
+            .iter()
+            .any(|c| c.actor_a == def.id || c.actor_b.as_deref() == Some(def.id.as_str()));
+        self.add_actor_from_def(def, constrained);
+        self.actors.len() - 1
     }
 
     pub fn show_message(&mut self, text: impl Into<String>, duration_secs: f32) {
         self.hud.message = Some(text.into());
         self.message_timer = duration_secs.max(0.5);
+    }
+
+    /// Show built-in message `key` (one of [`BUILTIN_MESSAGE_KEYS`]) with `vars`
+    /// (`("name", "lantern")` fills `{name}`) for `secs`, unless [`GameSession::messages`] is
+    /// disabled or the key's template is empty. An unknown key shows nothing and is reported once
+    /// in [`GameSession::setup_warnings`].
+    pub fn builtin_message(&mut self, key: &str, vars: &[(&str, &str)], secs: f32) {
+        let Some(template) = self.messages.template(key) else {
+            let warning = format!("unknown built-in message '{key}'");
+            if !self.setup_warnings.contains(&warning) {
+                self.setup_warnings.push(warning);
+            }
+            return;
+        };
+        if !self.messages.enabled || template.is_empty() {
+            return;
+        }
+        let text = fill_message_template(template, vars);
+        self.show_message(text, secs);
     }
 
     pub fn dismiss_dialogue(&mut self) {
@@ -1396,7 +1860,8 @@ impl GameSession {
         if let Some(req) = &choice.require_item
             && !self.collected_items.contains(req)
         {
-            self.show_message(format!("REQUIRES ITEM: {}", req.to_ascii_uppercase()), 2.4);
+            let item = req.to_ascii_uppercase();
+            self.builtin_message("requires_item", &[("item", &item)], 2.4);
             self.queued_sfx.push("ui_back_whoosh".into());
             return false;
         }
@@ -2285,10 +2750,8 @@ impl GameSession {
                         });
                     }
                     self.hud.objective_text = objective;
-                    self.show_message(
-                        format!("QUEST STARTED: {}", title.to_ascii_uppercase()),
-                        3.4,
-                    );
+                    let title = title.to_ascii_uppercase();
+                    self.builtin_message("quest_started", &[("title", &title)], 3.4);
                     events_out.push(GameEvent::QuestStarted { quest_id });
                 }
                 RuleAction::CompleteQuest {
@@ -2310,10 +2773,8 @@ impl GameSession {
                     if let Some(item) = reward_item {
                         self.collected_items.insert(item);
                     }
-                    self.show_message(
-                        format!("QUEST COMPLETED: {}", quest_id.to_ascii_uppercase()),
-                        3.6,
-                    );
+                    let quest = quest_id.to_ascii_uppercase();
+                    self.builtin_message("quest_completed", &[("quest", &quest)], 3.6);
                     events_out.push(GameEvent::QuestCompleted { quest_id });
                 }
                 RuleAction::SetNpcBehavior { npc_id, behavior } => {
@@ -2370,15 +2831,21 @@ impl GameSession {
     }
 
     /// Display name of a projectile's owner for HUD messages: an NPC's name for `"npc:<id>"`, an
-    /// actor's id (upper-cased, underscores as spaces) for an actor, `TURRET` otherwise.
+    /// actor's `display_name` or else its id (underscores as spaces), upper-cased, for an actor,
+    /// `TURRET` otherwise.
     pub fn shooter_name(&self, owner_id: &str) -> String {
         if let Some(npc_id) = owner_id.strip_prefix("npc:")
             && let Some(npc) = self.npcs.iter().find(|n| n.id == npc_id)
         {
             return npc.name.to_ascii_uppercase();
         }
-        if !owner_id.is_empty() && self.actors.iter().any(|a| a.id == owner_id) {
-            return owner_id.replace('_', " ").to_ascii_uppercase();
+        if !owner_id.is_empty()
+            && let Some(actor) = self.actors.iter().find(|a| a.id == owner_id)
+        {
+            return match &actor.display_name {
+                Some(name) => name.to_ascii_uppercase(),
+                None => owner_id.replace('_', " ").to_ascii_uppercase(),
+            };
         }
         "TURRET".into()
     }
@@ -2514,59 +2981,141 @@ impl GameSession {
         }
     }
 
-    /// Interact with the closest friendly NPC or interactable actor near the player (only
-    /// actors when `talk` is false: another player's conversation is open).
+    /// Whether the player at `pose` (feet at `feet_z`, eye `eye_z` above them) can reach actor
+    /// `a`, seen through `u` (the actor's cell in the player's sight unfolding): within
+    /// `a.interact_radius` (straight line in the player's chart) and with a clear line from the
+    /// eye to the actor (aimed at 0.25 above its base, or, if blocked, 0.6 above it). Returns the
+    /// squared distance and the point (in the player's chart) the clear line reached.
+    fn actor_in_reach(
+        &self,
+        pose: Pose,
+        feet_z: f32,
+        eye_z: f32,
+        a: &Actor,
+        u: &Unfolded,
+    ) -> Option<(f32, [f32; 3])> {
+        let ap = u.to_root.point([a.pose.x, a.pose.y]);
+        let d2 = (ap[0] - pose.x).powi(2) + (ap[1] - pose.y).powi(2);
+        // Written so that a NaN distance or radius is out of reach.
+        (d2 <= a.interact_radius * a.interact_radius).then_some(())?;
+        let base = self.world.cell(a.pose.cell).floor.at(a.pose.x, a.pose.y)
+            + u.to_root.dz
+            + a.z_offset;
+        let eye = [pose.x, pose.y, feet_z + eye_z];
+        [0.25, 0.6]
+            .into_iter()
+            .map(|h| [ap[0], ap[1], base + h])
+            .find(|&target| clear_line(&self.world, pose.cell, eye, target))
+            .map(|target| (d2, target))
+    }
+
+    /// What an interact press by the player at `pose` (feet at `feet_z`, eye `eye_z` above them,
+    /// looking along `view_dir`) reaches, among the cells of its sight unfolding `sight`:
+    /// friendly NPCs within their `interact_radius + npc_slack` (none when `npc_slack` is
+    /// `None`) and interactable actors that pass [`Self::actor_in_reach`]. The nearest wins
+    /// (an NPC wins a tie), or with [`Self::interact_by_gaze`] the one at the smallest angle
+    /// from `view_dir`, if below [`INTERACT_GAZE_MAX_ANGLE`]. The prompt and the press use this
+    /// one rule, so they agree on every actor; they differ only for a friendly NPC between its
+    /// `interact_radius` and 0.35 beyond it, which the prompt offers (`npc_slack` 0.35) and the
+    /// press does not reach (`npc_slack` 0): there the prompt can name the NPC while a press acts
+    /// on another target or on nothing.
+    pub(crate) fn interact_target(
+        &self,
+        pose: Pose,
+        feet_z: f32,
+        eye_z: f32,
+        view_dir: [f32; 3],
+        sight: &[Unfolded],
+        npc_slack: Option<f32>,
+    ) -> Option<InteractTarget> {
+        let eye = [pose.x, pose.y, feet_z + eye_z];
+        // Nearest-first scores by distance, gaze by angle; `None` = not a candidate.
+        let score = |d2: f32, target: [f32; 3]| -> Option<f32> {
+            if !self.interact_by_gaze {
+                return Some(d2);
+            }
+            let v = [0, 1, 2].map(|k| target[k] - eye[k]);
+            let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            let angle = if len < 1.0e-6 {
+                0.0
+            } else {
+                let dot = v[0] * view_dir[0] + v[1] * view_dir[1] + v[2] * view_dir[2];
+                (dot / len).clamp(-1.0, 1.0).acos()
+            };
+            (angle < INTERACT_GAZE_MAX_ANGLE).then_some(angle)
+        };
+        let mut best: Option<(f32, InteractTarget)> = None;
+        if let Some(slack) = npc_slack {
+            for (ni, npc) in self.npcs.iter().enumerate() {
+                if !npc.alive || npc.disposition == NpcDisposition::Hostile {
+                    continue;
+                }
+                let Some(u) = sight.iter().find(|u| u.cell == npc.pose.cell) else {
+                    continue;
+                };
+                let np = u.to_root.point([npc.pose.x, npc.pose.y]);
+                let d2 = (np[0] - pose.x).powi(2) + (np[1] - pose.y).powi(2);
+                let reach = npc.interact_radius + slack;
+                if d2 > reach * reach {
+                    continue;
+                }
+                let target = [np[0], np[1], npc.feet_z(&self.world) + u.to_root.dz + 0.6];
+                if let Some(s) = score(d2, target)
+                    && best.as_ref().is_none_or(|(b, _)| s < *b)
+                {
+                    best = Some((s, InteractTarget::Npc(ni)));
+                }
+            }
+        }
+        for (ai, actor) in self.actors.iter().enumerate() {
+            if !actor.alive || !self.actor_is_interactable(actor) {
+                continue;
+            }
+            let Some(u) = sight.iter().find(|u| u.cell == actor.pose.cell) else {
+                continue;
+            };
+            if let Some((d2, target)) = self.actor_in_reach(pose, feet_z, eye_z, actor, u)
+                && let Some(s) = score(d2, target)
+                && best.as_ref().is_none_or(|(b, _)| s < *b)
+            {
+                best = Some((s, InteractTarget::Actor(ai)));
+            }
+        }
+        best.map(|(_, t)| t)
+    }
+
+    /// Interact with the friendly NPC or interactable actor [`Self::interact_target`] picks for
+    /// the acting player (only actors when `talk` is false: another player's conversation is
+    /// open).
     fn interact_nearby(
         &mut self,
         events: &mut Vec<GameEvent>,
         raw_sounds: &mut Vec<SoundAt>,
         talk: bool,
     ) {
-        let unfolded = unfold(&self.world, self.player.pose.cell, 2, 16, pass_sight);
+        // The same neighbourhood the prompt uses, so the prompt and the press agree.
+        let unfolded = unfold(
+            &self.world,
+            self.player.pose.cell,
+            self.sight_depth,
+            self.sight_max_cells.max(1),
+            pass_sight,
+        );
+        let target = self.interact_target(
+            self.player.pose,
+            self.player.phys.z,
+            self.player.eye_z_current,
+            self.player.camera(&self.world).basis().0,
+            &unfolded,
+            talk.then_some(0.0),
+        );
 
-        let mut closest_npc: Option<(String, f32)> = None;
-        for npc in &self.npcs {
-            if !talk || !npc.alive || npc.disposition == NpcDisposition::Hostile {
-                continue;
-            }
-            if let Some(u) = unfolded.iter().find(|u| u.cell == npc.pose.cell) {
-                let np = u.to_root.point([npc.pose.x, npc.pose.y]);
-                let d2 =
-                    (np[0] - self.player.pose.x).powi(2) + (np[1] - self.player.pose.y).powi(2);
-                if d2 <= npc.interact_radius * npc.interact_radius
-                    && closest_npc.as_ref().is_none_or(|(_, best)| d2 < *best)
-                {
-                    closest_npc = Some((npc.id.clone(), d2));
-                }
-            }
-        }
-
-        let mut closest_actor: Option<(usize, f32)> = None;
-        for (ai, actor) in self.actors.iter().enumerate() {
-            if !actor.alive || !self.actor_is_interactable(actor) {
-                continue;
-            }
-            if let Some(u) = unfolded.iter().find(|u| u.cell == actor.pose.cell) {
-                let ap = u.to_root.point([actor.pose.x, actor.pose.y]);
-                let d2 =
-                    (ap[0] - self.player.pose.x).powi(2) + (ap[1] - self.player.pose.y).powi(2);
-                if d2 <= 1.65 * 1.65 && closest_actor.as_ref().is_none_or(|(_, best)| d2 < *best) {
-                    closest_actor = Some((ai, d2));
-                }
-            }
-        }
-
-        let pick_npc = match (&closest_npc, &closest_actor) {
-            (Some((_, nd2)), Some((_, ad2))) => *nd2 <= *ad2,
-            (Some(_), None) => true,
-            _ => false,
-        };
-
-        if pick_npc && let Some((npc_id, _)) = closest_npc {
+        if let Some(InteractTarget::Npc(ni)) = target {
+            let npc_id = self.npcs[ni].id.clone();
             if self.open_npc_dialogue(&npc_id, None) {
                 events.push(GameEvent::NpcTalked { npc_id });
             }
-        } else if let Some((ai, _)) = closest_actor {
+        } else if let Some(InteractTarget::Actor(ai)) = target {
             let actor = &mut self.actors[ai];
             actor.highlight_timer = 2.0;
             let is_pickup = actor.tag.as_deref() == Some("pickup");
@@ -2587,12 +3136,9 @@ impl GameSession {
                 pos: [actor.pose.x, actor.pose.y],
                 gain: 0.9,
             });
-            let msg = if is_pickup {
-                format!("COLLECTED {}", actor.id)
-            } else {
-                format!("ACTIVATED {}", actor.id)
-            };
-            self.show_message(msg, 2.5);
+            let key = if is_pickup { "collected" } else { "activated" };
+            let name = actor.display_label();
+            self.builtin_message(key, &[("name", &name)], 2.5);
         }
     }
 
@@ -2976,19 +3522,41 @@ impl GameSession {
                 0.24,
                 1.4,
             );
-            self.show_message("SPATIAL CHIRALITY INVERTED [MIRROR PORTAL]", 2.8);
+            self.builtin_message("mirror_crossed", &[], 2.8);
         }
 
-        if let Some((ec, ee)) = move_res.touched_exit {
-            self.status = GameStatus::Victory;
-            events.push(GameEvent::ExitReached { cell: ec, edge: ee });
-            raw_sounds.push(SoundAt {
-                kind: SoundKind::ObjectiveComplete,
-                cell: ec,
-                pos: [0.5, 0.5],
-                gain: 0.95,
-            });
-            self.show_message("EXIT REACHED - LEVEL COMPLETE", 5.0);
+        if self.exit_ends_level {
+            if let Some((ec, ee)) = move_res.touched_exit {
+                self.status = GameStatus::Victory;
+                events.push(GameEvent::ExitReached { cell: ec, edge: ee });
+                raw_sounds.push(SoundAt {
+                    kind: SoundKind::ObjectiveComplete,
+                    cell: ec,
+                    pos: [0.5, 0.5],
+                    gain: 0.95,
+                });
+                self.builtin_message("exit_reached", &[], 5.0);
+            }
+        } else {
+            // The game decides what an exit does: report each new touch once, keep playing.
+            if let Some((ec, ee)) = move_res.touched_exit
+                && self.player.touching_exit != move_res.touched_exit
+            {
+                events.push(GameEvent::ExitReached { cell: ec, edge: ee });
+                raw_sounds.push(SoundAt {
+                    kind: SoundKind::ObjectiveComplete,
+                    cell: ec,
+                    pos: [0.5, 0.5],
+                    gain: 0.95,
+                });
+            }
+            if move_res.touched_exit.is_some() {
+                self.player.touching_exit = move_res.touched_exit;
+            } else if let Some(t) = self.player.touching_exit
+                && !still_at_exit(&self.world, &self.player.pose, t)
+            {
+                self.player.touching_exit = None;
+            }
         }
 
         let move_dist = wish_len.min(1.0) * speed * dt;
@@ -3047,7 +3615,7 @@ impl GameSession {
                     bid,
                     [fwd3[0] * 48.0, fwd3[1] * 48.0, (fwd3[2] + 0.35) * 42.0],
                 );
-                self.show_message("PROP LAUNCHED", 1.5);
+                self.builtin_message("prop_launched", &[], 1.5);
             } else {
                 let mut orb = RigidBody::dynamic_prop(
                     0,
@@ -3158,7 +3726,9 @@ impl GameSession {
             None
         };
         if hit.surf == Surf::ExitPanel {
-            self.status = GameStatus::Victory;
+            if self.exit_ends_level {
+                self.status = GameStatus::Victory;
+            }
             events.push(GameEvent::ExitReached {
                 cell: hit.cell,
                 edge: hit.index,
@@ -3170,11 +3740,11 @@ impl GameSession {
                 .is_some_and(|k| self.collected_items.contains(k));
             if !locked || has_key {
                 self.open_door(&did, events, dirty_cells);
-                self.show_message(format!("OPENED DOOR '{did}'"), 2.5);
+                self.builtin_message("door_opened", &[("door", &did)], 2.5);
             } else if let Some(k) = req {
-                self.show_message(format!("LOCKED — REQUIRES '{k}'"), 2.8);
+                self.builtin_message("door_locked_key", &[("item", &k)], 2.8);
             } else {
-                self.show_message("LOCKED", 2.8);
+                self.builtin_message("door_locked", &[], 2.8);
             }
         } else {
             self.interact_nearby(events, raw_sounds, talk);
@@ -3343,12 +3913,14 @@ impl GameSession {
                                 if npc.disposition == NpcDisposition::Hostile {
                                     self.damage_npc(ni, damage, cell, pos, &owner_id, &mut events);
                                 } else {
-                                    let warn = format!(
-                                        "HOLD FIRE — {} IS {}",
-                                        npc.name.to_ascii_uppercase(),
-                                        npc.disposition.as_str().to_ascii_uppercase()
+                                    let name = npc.name.to_ascii_uppercase();
+                                    let disposition =
+                                        npc.disposition.as_str().to_ascii_uppercase();
+                                    self.builtin_message(
+                                        "hold_fire",
+                                        &[("name", &name), ("disposition", &disposition)],
+                                        2.0,
                                     );
-                                    self.show_message(warn, 2.0);
                                 }
                             }
                         } else if let Some(actor) =
@@ -3422,7 +3994,12 @@ impl GameSession {
                     let dead = hit.health <= 0.0;
                     let shooter = self.shooter_name(&owner_id);
                     let who = if player == 0 { String::new() } else { format!("P{} ", player + 1) };
-                    self.show_message(format!("{who}HIT BY {shooter} (-{damage:.0} HP)"), 1.6);
+                    let damage_text = format!("{damage:.0}");
+                    self.builtin_message(
+                        "hit_by",
+                        &[("player", &who), ("shooter", &shooter), ("damage", &damage_text)],
+                        1.6,
+                    );
                     if dead {
                         let by = if owner_id.is_empty() {
                             "turret".into()
@@ -3493,6 +4070,8 @@ impl GameSession {
         // 7. Update 3D Actors, Automated Defense Turrets & Portal-Aware Stalker AI
         let player_pose = self.player.pose;
         let dist_to_player = walk_distances_to(&self.world, &[player_pose.cell]);
+        // Fields the stalkers descend, one per target cell this frame (see `stalker_distances_to`).
+        let mut stalker_fields: Vec<(CellId, Vec<u32>)> = Vec::new();
         let sight_from_player = unfold(
             &self.world,
             player_pose.cell,
@@ -3584,8 +4163,9 @@ impl GameSession {
                 .get(actor.pose.cell as usize)
                 .copied()
                 .unwrap_or(u32::MAX);
-            if graph_d < 10 {
-                let t = 1.0 - (graph_d as f32 / 10.0);
+            let threat_cells = actor.stalker.threat_cells;
+            if threat_cells > 0 && graph_d < threat_cells {
+                let t = 1.0 - (graph_d as f32 / threat_cells as f32);
                 max_threat = max_threat.max(t);
             }
 
@@ -3621,17 +4201,27 @@ impl GameSession {
                 }
                 actor.ai_state = AiBehaviorState::Chase;
                 actor.ai_target_cell = Some(player_pose.cell);
+                actor.lost_sight_secs = 0.0;
                 max_threat = max_threat.max(0.85);
-            } else if player_noise > 0.4 && graph_d <= 12 {
-                actor.ai_state = AiBehaviorState::Investigate;
+            } else if player_noise > actor.stalker.hearing_noise
+                && graph_d <= actor.stalker.hearing_cells
+            {
+                // A chasing stalker that hears the player keeps chasing (it hears where they are)
+                // and gains no lost-sight time; any other goes to look.
+                if actor.ai_state != AiBehaviorState::Chase {
+                    actor.ai_state = AiBehaviorState::Investigate;
+                }
                 actor.ai_target_cell = Some(player_pose.cell);
+            } else if actor.ai_state == AiBehaviorState::Chase {
+                actor.lost_sight_secs += dt;
+                if !actor.stalker.omniscient
+                    && actor.lost_sight_secs >= non_negative(actor.stalker.lose_sight_secs)
+                {
+                    // `ai_target_cell` stays the cell where it last saw (or heard) the player.
+                    actor.ai_state = AiBehaviorState::Investigate;
+                }
             }
-
-            let ai_speed = match actor.ai_state {
-                AiBehaviorState::Chase => 2.15,
-                AiBehaviorState::Investigate => 1.35,
-                AiBehaviorState::Patrol => 0.85,
-            };
+            let omniscient = actor.stalker.omniscient;
 
             // The player is pushed out of the stalker's hitbox, so "caught" means touching it.
             let stalker_r = self
@@ -3639,14 +4229,16 @@ impl GameSession {
                 .body(actor.body_id.unwrap_or(BodyId::MAX))
                 .map(|b| b.shape.radius_xy())
                 .unwrap_or(0.16);
-            let catch_r = BODY_R + stalker_r + 0.06;
+            let catch_r = BODY_R + stalker_r + non_negative(actor.stalker.catch_margin);
 
-            let mut target_xy = [0.5f32, 0.5f32];
-            if actor.pose.cell == player_pose.cell && actor.ai_state == AiBehaviorState::Chase {
-                target_xy = [player_pose.x, player_pose.y];
+            let here = actor.pose.cell;
+            if here == player_pose.cell
+                && (omniscient || actor.ai_state != AiBehaviorState::Patrol)
+                && self.status == GameStatus::Playing
+            {
                 let dx = player_pose.x - actor.pose.x;
                 let dy = player_pose.y - actor.pose.y;
-                if dx * dx + dy * dy < catch_r * catch_r && self.status == GameStatus::Playing {
+                if dx * dx + dy * dy < catch_r * catch_r {
                     players::knock_down(
                         &mut self.player,
                         &mut self.guests,
@@ -3656,36 +4248,97 @@ impl GameSession {
                         &mut events,
                     );
                 }
-            } else {
-                let mut best_edge = None;
+            }
+
+            // Where it goes this frame: Chase (and an omniscient stalker in any state) homes on
+            // the player; Investigate walks to `ai_target_cell`, goes for the player if they are
+            // in that cell and otherwise gives up there; Patrol wanders door to door. `None` =
+            // stand still this frame.
+            let door_point = |e: u8| match e {
+                0 => [1.05, 0.5],
+                1 => [0.5, 1.05],
+                2 => [-0.05, 0.5],
+                _ => [0.5, -0.05],
+            };
+            let mut target_xy = None;
+            let mut goal_cell = None;
+            let mut give_up = false;
+            if omniscient || actor.ai_state == AiBehaviorState::Chase {
+                if here == player_pose.cell {
+                    target_xy = Some([player_pose.x, player_pose.y]);
+                } else {
+                    goal_cell = Some(player_pose.cell);
+                }
+            } else if actor.ai_state == AiBehaviorState::Investigate {
+                match actor.ai_target_cell {
+                    Some(tc) if (tc as usize) < world_len => {
+                        if here != tc {
+                            goal_cell = Some(tc);
+                        } else if player_pose.cell == tc {
+                            target_xy = Some([player_pose.x, player_pose.y]);
+                        } else {
+                            give_up = true; // arrived; nobody here
+                        }
+                    }
+                    _ => give_up = true, // no target, or one outside the world (level change)
+                }
+            }
+            let mut chosen_edge = None;
+            if let Some(goal) = goal_cell {
+                // Descend a field over the doors the stalker can walk through, and only step
+                // toward such a door: `dist_to_player` runs through vents and `pass_walk` alone
+                // takes the arrival side of a one-way door, where `try_move` refuses to cross.
+                let field = match stalker_fields.iter().position(|(c, _)| *c == goal) {
+                    Some(k) => &stalker_fields[k].1,
+                    None => {
+                        let f = stalker_distances_to(&self.world, goal);
+                        stalker_fields.push((goal, f));
+                        &stalker_fields[stalker_fields.len() - 1].1
+                    }
+                };
                 let mut best_d = u32::MAX;
                 for e in 0..4u8 {
-                    let edge = &self.world.cell(actor.pose.cell).edges[e as usize];
-                    if pass_walk(edge) {
-                        let nd = dist_to_player
-                            .get(edge.to as usize)
-                            .copied()
-                            .unwrap_or(u32::MAX);
+                    let edge = &self.world.cell(here).edges[e as usize];
+                    if stalker_can_step(&self.world, here, e, Some(goal)) {
+                        let nd = field.get(edge.to as usize).copied().unwrap_or(u32::MAX);
                         if nd < best_d {
                             best_d = nd;
-                            best_edge = Some(e);
+                            chosen_edge = Some(e);
                         }
                     }
                 }
-                if let Some(e) = best_edge {
-                    target_xy = match e {
-                        0 => [1.05, 0.5],
-                        1 => [0.5, 1.05],
-                        2 => [-0.05, 0.5],
-                        _ => [0.5, -0.05],
-                    };
+                match chosen_edge {
+                    Some(e) => target_xy = Some(door_point(e)),
+                    // An investigated cell it cannot walk to (void, one-way, vent only).
+                    None if !omniscient && actor.ai_state == AiBehaviorState::Investigate => {
+                        give_up = true
+                    }
+                    // Chasing a player it cannot walk to: wait in the middle of the cell.
+                    None => target_xy = Some([0.5, 0.5]),
                 }
             }
+            if give_up {
+                actor.ai_state = AiBehaviorState::Patrol;
+                actor.ai_target_cell = None;
+            } else if actor.ai_state == AiBehaviorState::Patrol && !omniscient {
+                chosen_edge = patrol_door(&self.world, actor);
+                target_xy = chosen_edge.map(door_point);
+            }
+            if actor.ai_state != AiBehaviorState::Patrol {
+                actor.patrol_from = None;
+            }
+            let ai_speed = non_negative(match actor.ai_state {
+                AiBehaviorState::Chase => actor.stalker.chase_speed,
+                AiBehaviorState::Investigate => actor.stalker.investigate_speed,
+                AiBehaviorState::Patrol => actor.stalker.patrol_speed,
+            });
 
+            let target_xy = target_xy.unwrap_or([actor.pose.x, actor.pose.y]);
             let vx = target_xy[0] - actor.pose.x;
             let vy = target_xy[1] - actor.pose.y;
             let vlen = (vx * vx + vy * vy).sqrt();
             if vlen > 1.0e-3 {
+                let old = actor.pose;
                 actor.pose.yaw = vy.atan2(vx);
                 let ai_body = Body {
                     radius: BODY_R * 0.9,
@@ -3712,6 +4365,41 @@ impl GameSession {
                         .cell(actor.pose.cell)
                         .floor
                         .at(actor.pose.x, actor.pose.y);
+                }
+                if mv.cell != old.cell {
+                    // The edge it came in by: the far side of the door it chose, else any edge
+                    // of the new cell leading back.
+                    let came_by = chosen_edge
+                        .map(|e| self.world.cell(old.cell).edges[e as usize])
+                        .filter(|edge| edge.to == mv.cell)
+                        .map(|edge| edge.to_edge)
+                        .or_else(|| {
+                            (0..4u8).find(|&e| self.world.cell(mv.cell).edges[e as usize].to == old.cell)
+                        });
+                    actor.patrol_from =
+                        if actor.ai_state == AiBehaviorState::Patrol { came_by } else { None };
+                    actor.patrol_steps = actor.patrol_steps.wrapping_add(1);
+                    actor.stuck_secs = 0.0;
+                } else if ai_speed > 0.0
+                    && (mv.p[0] - old.x).hypot(mv.p[1] - old.y) < 1.0e-4
+                {
+                    actor.stuck_secs += dt;
+                    if actor.stuck_secs >= 1.0 {
+                        // Re-pick: a patroller takes the next hash that names another door, if
+                        // its cell has one (a fixed number of tries; deterministic).
+                        actor.patrol_steps = actor.patrol_steps.wrapping_add(1);
+                        if actor.ai_state == AiBehaviorState::Patrol && !omniscient {
+                            for _ in 0..16 {
+                                if patrol_door(&self.world, actor) != chosen_edge {
+                                    break;
+                                }
+                                actor.patrol_steps = actor.patrol_steps.wrapping_add(1);
+                            }
+                        }
+                        actor.stuck_secs = 0.0;
+                    }
+                } else {
+                    actor.stuck_secs = 0.0;
                 }
             }
         }
@@ -3780,12 +4468,19 @@ impl GameSession {
             });
             self.physics.spawn_projectile(shot);
         }
-        self.nearby_prompt = self.interact_prompt_for(player_pose, &sight_from_player);
+        self.nearby_prompt = self.interact_prompt_for(
+            player_pose,
+            self.player.phys.z,
+            self.player.eye_z_current,
+            self.player.camera(&self.world).basis().0,
+            &sight_from_player,
+        );
         self.guest_prompts = (0..self.guests.len())
             .map(|gi| {
                 let g = &self.guests[gi];
                 let (_, sight) = guest_maps.get(gi)?.as_ref()?;
-                self.interact_prompt_for(g.pose, sight)
+                let view_dir = g.camera(&self.world).basis().0;
+                self.interact_prompt_for(g.pose, g.phys.z, g.eye_z_current, view_dir, sight)
             })
             .collect();
 

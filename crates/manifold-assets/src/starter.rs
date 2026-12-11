@@ -1832,6 +1832,7 @@ pub fn starter_euclidean_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "lobby_plant".into(),
@@ -1848,6 +1849,7 @@ pub fn starter_euclidean_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "courtyard_drone".into(),
@@ -1864,6 +1866,7 @@ pub fn starter_euclidean_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "courtyard_pine".into(),
@@ -1880,6 +1883,7 @@ pub fn starter_euclidean_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "courtyard_lamp".into(),
@@ -1896,6 +1900,7 @@ pub fn starter_euclidean_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "lab_obelisk".into(),
@@ -1912,6 +1917,7 @@ pub fn starter_euclidean_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "lab_holo".into(),
@@ -1928,6 +1934,7 @@ pub fn starter_euclidean_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
         ],
         npcs: vec![
@@ -2251,6 +2258,7 @@ pub fn starter_non_euclidean_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "dropped_camcorder".into(),
@@ -2267,6 +2275,7 @@ pub fn starter_non_euclidean_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "sanctum_crt".into(),
@@ -2283,6 +2292,7 @@ pub fn starter_non_euclidean_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "sanctum_sentinel".into(),
@@ -2303,9 +2313,11 @@ pub fn starter_non_euclidean_blueprint() -> LevelBlueprint {
                     destructible: true,
                     explosive_radius: 0.0,
                     explosive_force: 0.0,
+                    ..ActorPhysicsDef::default()
                 },
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
         ],
         npcs: vec![
@@ -2567,9 +2579,11 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                     destructible: true,
                     explosive_radius: 0.0,
                     explosive_force: 0.0,
+                    ..ActorPhysicsDef::default()
                 },
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "clearance_card".into(),
@@ -2586,6 +2600,7 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "fusion_reactor".into(),
@@ -2602,6 +2617,7 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "sentry_south".into(),
@@ -2622,9 +2638,11 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                     destructible: true,
                     explosive_radius: 2.0,
                     explosive_force: 10.0,
+                    ..ActorPhysicsDef::default()
                 },
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "sentry_north".into(),
@@ -2645,9 +2663,11 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                     destructible: true,
                     explosive_radius: 2.0,
                     explosive_force: 10.0,
+                    ..ActorPhysicsDef::default()
                 },
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "spare_battery".into(),
@@ -2664,6 +2684,7 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "cryo_alpha".into(),
@@ -2680,6 +2701,7 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "cryo_beta".into(),
@@ -2696,6 +2718,7 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "medbay_holo".into(),
@@ -2712,6 +2735,7 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "medbay_kit".into(),
@@ -2728,6 +2752,7 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
         ],
         npcs: vec![
@@ -3063,6 +3088,7 @@ pub fn starter_medieval_sanctum_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "nave_torch".into(),
@@ -3079,6 +3105,7 @@ pub fn starter_medieval_sanctum_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "vault_altar".into(),
@@ -3095,6 +3122,7 @@ pub fn starter_medieval_sanctum_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "excalibur_stone".into(),
@@ -3111,6 +3139,7 @@ pub fn starter_medieval_sanctum_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "chest_south".into(),
@@ -3127,6 +3156,7 @@ pub fn starter_medieval_sanctum_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "chest_north".into(),
@@ -3143,6 +3173,7 @@ pub fn starter_medieval_sanctum_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "reliquary_obelisk".into(),
@@ -3159,6 +3190,7 @@ pub fn starter_medieval_sanctum_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
         ],
         npcs: vec![
@@ -3462,6 +3494,7 @@ pub fn starter_marble_museum_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "rotunda_pedestal_north".into(),
@@ -3478,6 +3511,7 @@ pub fn starter_marble_museum_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "rotunda_statue".into(),
@@ -3494,6 +3528,7 @@ pub fn starter_marble_museum_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "garden_fountain".into(),
@@ -3510,6 +3545,7 @@ pub fn starter_marble_museum_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "garden_pine_sw".into(),
@@ -3526,6 +3562,7 @@ pub fn starter_marble_museum_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "garden_pine_ne".into(),
@@ -3542,6 +3579,7 @@ pub fn starter_marble_museum_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "garden_boulder".into(),
@@ -3558,6 +3596,7 @@ pub fn starter_marble_museum_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "noir_obelisk".into(),
@@ -3574,6 +3613,7 @@ pub fn starter_marble_museum_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
         ],
         npcs: vec![
@@ -3831,6 +3871,7 @@ pub fn starter_industrial_warehouse_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "bay_crate".into(),
@@ -3847,6 +3888,7 @@ pub fn starter_industrial_warehouse_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "bay_red_barrel".into(),
@@ -3867,9 +3909,11 @@ pub fn starter_industrial_warehouse_blueprint() -> LevelBlueprint {
                     destructible: true,
                     explosive_radius: 3.2,
                     explosive_force: 18.0,
+                    ..ActorPhysicsDef::default()
                 },
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "bay_standpipe".into(),
@@ -3886,6 +3930,7 @@ pub fn starter_industrial_warehouse_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "yard_pallet".into(),
@@ -3902,6 +3947,7 @@ pub fn starter_industrial_warehouse_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "yard_drum".into(),
@@ -3918,6 +3964,7 @@ pub fn starter_industrial_warehouse_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "yard_cone_a".into(),
@@ -3934,6 +3981,7 @@ pub fn starter_industrial_warehouse_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "yard_cone_b".into(),
@@ -3950,6 +3998,7 @@ pub fn starter_industrial_warehouse_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "yard_lamp".into(),
@@ -3966,6 +4015,7 @@ pub fn starter_industrial_warehouse_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
         ],
         npcs: vec![

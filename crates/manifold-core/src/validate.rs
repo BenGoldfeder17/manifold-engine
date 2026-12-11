@@ -43,6 +43,18 @@ impl Report {
 
 /// True if a player body can traverse from `cell` across edge `e` (standing or crouched).
 pub fn can_walk(world: &World, cell: CellId, e: u8) -> bool {
+    walk_edge(world, cell, e, true)
+}
+
+/// [`can_walk`] without its prop test: a prop in the cell entered does not refuse the edge
+/// (`can_walk` refuses it when a body cannot stand just inside the door on its centre line, as
+/// with a rack or desk in the middle of the cell, yet a body can still enter beside it). For agents that move with
+/// collision (`motion::try_move`), which then decides whether the prop lets them in.
+pub fn can_walk_past_props(world: &World, cell: CellId, e: u8) -> bool {
+    walk_edge(world, cell, e, false)
+}
+
+fn walk_edge(world: &World, cell: CellId, e: u8, props: bool) -> bool {
     let c = world.cell(cell);
     let edge = &c.edges[e as usize];
     if !pass_crawl(edge) || edge.no_return {
@@ -57,7 +69,7 @@ pub fn can_walk(world: &World, cell: CellId, e: u8) -> bool {
     if world.is_void_cell(edge.to) {
         return false;
     }
-    if prop_blocks(n.prop) {
+    if props && prop_blocks(n.prop) {
         // A prop only blocks the cell if a body cannot stand just inside the entry edge
         // (low props such as a dais can be stepped onto; a desk in a corridor cannot).
         let body = Body {
@@ -493,6 +505,36 @@ pub fn validate(world: &World) -> Report {
         r.warnings.push(format!(
             "{bare} non-Euclidean corner(s) lack a pillar or wall end (will expose an open seam)"
         ));
+    }
+
+    // Stalker tuning: a negative or non-finite value is a mistake (speeds, the catch margin and
+    // `lose_sight_secs` then act as 0; a NaN `hearing_noise` never hears, a negative one hears a still player).
+    for a in &world.meta.actors {
+        let t = &a.stalker;
+        for (key, v) in [
+            ("chase_speed", t.chase_speed),
+            ("investigate_speed", t.investigate_speed),
+            ("patrol_speed", t.patrol_speed),
+            ("hearing_noise", t.hearing_noise),
+            ("catch_margin", t.catch_margin),
+            ("lose_sight_secs", t.lose_sight_secs),
+        ] {
+            if !v.is_finite() || v < 0.0 {
+                r.warnings.push(format!(
+                    "actor '{}': stalker {key} = {v} must be a finite number >= 0",
+                    a.id
+                ));
+            }
+        }
+        // A bad interaction reach falls back to the default (1.65).
+        if let Some(v) = a.interact_radius
+            && (!v.is_finite() || v <= 0.0)
+        {
+            r.warnings.push(format!(
+                "actor '{}': interact_radius = {v} must be a finite number > 0 (using 1.65)",
+                a.id
+            ));
+        }
     }
 
     let s = world.meta.spawn;

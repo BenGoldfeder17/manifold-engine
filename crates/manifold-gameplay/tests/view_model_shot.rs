@@ -39,6 +39,7 @@ fn pickup_about_to_be_shot() -> (GameSession, usize) {
         physics: ActorPhysicsDef { health: 5.0, destructible: true, ..ActorPhysicsDef::default() },
         pitch: 0.0,
         roll: 0.0,
+        ..ActorSpawnDef::default()
     };
     let mut s = GameSession::new(world_with(vec![def]), assets(), PostProfile::CleanModern);
     let i = s.actors.iter().position(|a| a.id == "pickup").unwrap();

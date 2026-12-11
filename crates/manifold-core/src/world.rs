@@ -306,7 +306,18 @@ impl Default for SkySettings {
 }
 
 /// Optional declarative physics & combat parameters attached to an actor.
+///
+/// The collider keys (`radius`, `half_extents`, `height`, `pushable`) are opt-in: left at their
+/// defaults, the collider follows the automatic rule. Bad values (not finite, negative, a box with
+/// a zero side) are reported in the session's `setup_warnings` when the body is built, and the
+/// automatic value is used. Colliders are meant to fit within about one cell of the actor's
+/// cell: the player is tested against bodies up to one portal step away, a dynamic body only
+/// against the walls of its own cell, and rays and projectiles hit a body only inside its own
+/// cell. Interaction reach is measured from the actor's centre, not from its collider.
+///
+/// Unknown keys are an error when a blueprint or level is parsed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ActorPhysicsDef {
     /// Dynamic rigid-body mass in kg (`0.0` = static / kinematic collider or auto-inferred by mesh).
     #[serde(default)]
@@ -324,6 +335,30 @@ pub struct ActorPhysicsDef {
     pub explosive_radius: f32,
     #[serde(default)]
     pub explosive_force: f32,
+    /// Collider radius in cells (cylinder). `0.0` = automatic (`0.20 * scale`, clamped to
+    /// `0.10..=0.34`). Not multiplied by `scale`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub radius: f32,
+    /// Box collider half sizes in cells: `[along the actor's facing (yaw), across it, half height]`.
+    /// All zero = no box (the cylinder is used). When set, the box replaces the cylinder: the
+    /// player is pushed out of (and stands on) the box's footprint turned with the actor's yaw;
+    /// body-to-body contacts, the stalker catch and a dynamic body's contacts with walls use a circle
+    /// of the larger half size, and ray and projectile hits an axis-aligned square of it. Not
+    /// multiplied by `scale`.
+    #[serde(default, skip_serializing_if = "is_zero3")]
+    pub half_extents: [f32; 3],
+    /// Collider height in cells for the cylinder. `0.0` = automatic (mesh height x scale, clamped to
+    /// `0.24..=1.35`). Not multiplied by `scale`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub height: f32,
+    /// Whether the player can shove or pick up (gravity grabber) the body. `None` = automatic (the
+    /// meshes in `manifold_gameplay::DEFAULT_PUSHABLE_MESHES`); `Some(true)` = like those (a dynamic
+    /// 15 kg body, restitution 0.28, unless `mass` / `restitution` are set); `Some(false)` = never
+    /// shoved or picked up; a listed mesh keeps its 15 kg dynamic body (it falls, blasts move it).
+    /// Ignored for stalker actors (archetype `stalker_ai`, `hostile` or `enemy`), which always get a
+    /// static hitbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pushable: Option<bool>,
 }
 
 /// Declarative actor placement stored in level metadata / blueprints for gameplay instantiation.
@@ -347,8 +382,27 @@ pub struct ActorSpawnDef {
     pub audio_asset: Option<String>,
     #[serde(default)]
     pub tag: Option<String>,
+    /// Name shown to the player in the interaction prompt (`Collect <name>`) and in the built-in
+    /// `collected` / `activated` messages. `None`: the prompt shows the id with underscores as
+    /// spaces and the messages show the id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    /// Whole label of this actor's interaction prompt (for example `"Hold to pet"`), replacing
+    /// `Collect <name>` / `Interact with <name>`. `None`: the built-in label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interact_prompt: Option<String>,
+    /// How near (in cells, a straight line in the player's view) the player must be to interact
+    /// with this actor or see its prompt; a clear line from the player's eye is needed as well.
+    /// `None`, or a value that is not a finite number > 0, means 1.65
+    /// (`manifold_gameplay::DEFAULT_ACTOR_INTERACT_RADIUS`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interact_radius: Option<f32>,
     #[serde(default)]
     pub physics: ActorPhysicsDef,
+    /// Speeds, hearing, catch margin and threat range of a `stalker_ai` actor (ignored by other
+    /// archetypes). Copied to `Actor::stalker` at spawn, where a game may change it at run time.
+    #[serde(default, skip_serializing_if = "StalkerTuning::is_default")]
+    pub stalker: StalkerTuning,
     /// Pitch of the mesh in radians after `pose.yaw` (positive raises its forward axis, like
     /// `Camera::pitch`). Visual only: the physics collider does not tilt.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -363,8 +417,48 @@ fn is_zero(v: &f32) -> bool {
     *v == 0.0
 }
 
+fn is_zero3(v: &[f32; 3]) -> bool {
+    v.iter().all(|c| *c == 0.0)
+}
+
 fn default_scale() -> f32 {
     1.0
+}
+
+impl Default for ActorSpawnDef {
+    /// A static prop called `""` in the middle of cell 0, scale 1, no mesh, no physics.
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            archetype: "static_prop".into(),
+            pose: Pose::new(0, 0.5, 0.5, 0.0),
+            z_offset: 0.0,
+            scale: 1.0,
+            mesh_asset: None,
+            audio_asset: None,
+            tag: None,
+            display_name: None,
+            interact_prompt: None,
+            interact_radius: None,
+            physics: ActorPhysicsDef::default(),
+            stalker: StalkerTuning::default(),
+            pitch: 0.0,
+            roll: 0.0,
+        }
+    }
+}
+
+impl ActorSpawnDef {
+    /// [`ActorSpawnDef::default`] with `id`, `archetype` (as in blueprints: `"stalker_ai"`,
+    /// `"turret"`, `"static_prop"`, ...) and `pose`.
+    pub fn new(id: impl Into<String>, archetype: impl Into<String>, pose: Pose) -> Self {
+        Self {
+            id: id.into(),
+            archetype: archetype.into(),
+            pose,
+            ..Self::default()
+        }
+    }
 }
 
 /// Dynamic colored point or spotlight placed in a cell chart.
@@ -601,6 +695,57 @@ impl Default for NpcTuning {
             hover: 0.0,
             hitbox_radius: None,
             hitbox_height: None,
+        }
+    }
+}
+
+/// Per-actor tuning of a `stalker_ai` actor ([`ActorSpawnDef::stalker`], blueprint
+/// `[actors.stalker]`). Every field has a serde default equal to the engine's built-in value.
+/// Other archetypes ignore it. Negative or NaN speeds, margins and `lose_sight_secs` act as 0.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StalkerTuning {
+    /// Cells per second while chasing (seen the player).
+    pub chase_speed: f32,
+    /// Cells per second while investigating a heard noise.
+    pub investigate_speed: f32,
+    /// Cells per second while patrolling.
+    pub patrol_speed: f32,
+    /// Walk distance (cells, through doors) within which a loud enough player is heard.
+    pub hearing_cells: u32,
+    /// Player noise above which it is heard (crouch-walk 0.15, walk 0.45, sprint 1.0).
+    pub hearing_noise: f32,
+    /// Extra reach beyond touching (cells) at which the player is caught.
+    pub catch_margin: f32,
+    /// Walk distance (cells) within which the stalker raises `threat` (1 at 0 cells, 0 at this
+    /// distance). `0` = this stalker raises no threat.
+    pub threat_cells: u32,
+    /// Seconds a chasing stalker keeps homing after losing sight, then investigates the last seen cell.
+    pub lose_sight_secs: f32,
+    /// Old behaviour: home on the player in every state (no wandering), never stop chasing, and
+    /// catch in every state.
+    pub omniscient: bool,
+}
+
+impl StalkerTuning {
+    /// True when every field still has the engine's built-in value.
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl Default for StalkerTuning {
+    fn default() -> Self {
+        Self {
+            chase_speed: 2.15,
+            investigate_speed: 1.35,
+            patrol_speed: 0.85,
+            hearing_cells: 12,
+            hearing_noise: 0.4,
+            catch_margin: 0.06,
+            threat_cells: 10,
+            lose_sight_secs: 4.0,
+            omniscient: false,
         }
     }
 }

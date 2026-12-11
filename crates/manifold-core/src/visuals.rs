@@ -154,6 +154,28 @@ pub fn frame_weight(cell: &Cell, e: u8, p: [f32; 3]) -> f32 {
     }
 }
 
+/// CPU twin of the WGSL `edge_panel_frame_weight`: `1.0` if chart point `p` on the exit panel of
+/// edge `e` (which fills the edge's opening) lies within [`FRAME_BAND`] of the opening's sides or
+/// top (or of its bottom when the opening starts above the floor), `0.0` in the panel's interior
+/// or if the edge has no opening. [`frame_weight`] cannot serve here: the panel lies inside the
+/// wall's depth, so it would be `1.0` on the whole panel.
+pub fn panel_frame_weight(cell: &Cell, e: u8, p: [f32; 3]) -> f32 {
+    let kind: EdgeKind = cell.edges[e as usize].kind;
+    let Some(o) = kind.opening() else {
+        return 0.0;
+    };
+    let (_, f) = edge_coords(e, [p[0], p[1]]);
+    let zr = p[2] - crate::solid::edge_floor_z(cell, e);
+    let near_side = f < o.f0 + FRAME_BAND || f > o.f1 - FRAME_BAND;
+    let near_top = zr > o.z1 - FRAME_BAND;
+    let near_bottom = o.z0 > 0.0 && zr < o.z0 + FRAME_BAND;
+    if near_side || near_top || near_bottom {
+        1.0
+    } else {
+        0.0
+    }
+}
+
 impl crate::world::World {
     /// Set the visuals of edge `edge` of `cell`; with `both_faces`, also of the face it is glued
     /// to (if linked). Returns the cells whose packed GPU record changed (sorted, unique), or

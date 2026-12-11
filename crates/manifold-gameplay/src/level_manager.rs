@@ -11,7 +11,7 @@ use crate::session_audio::{
     AudioCommand, HeardEvent, apply_audio_live, apply_audio_queue, audio_frame_inputs,
     audio_frame_inputs_from_center, AudioFrameInputs,
 };
-use crate::{GameEvent, GameSession, ManifoldGame, PositionalSfx, SessionState};
+use crate::{BuiltinMessages, GameEvent, GameSession, ManifoldGame, PositionalSfx, SessionState};
 use manifold_assets::{AssetRegistry, starter_level_catalog};
 use manifold_audio::{AudioCenter, AudioEngine};
 use manifold_core::blueprint::LevelBlueprint;
@@ -395,6 +395,8 @@ pub struct LevelManager {
     manual_checkpoint: Option<CheckpointSnapshot>,
     world_generation: u64,
     pending_audio: PendingAudioDirectives,
+    /// Built-in message table copied into every session this manager creates.
+    messages: BuiltinMessages,
 }
 
 impl LevelManager {
@@ -579,6 +581,7 @@ impl LevelManager {
             manual_checkpoint: None,
             world_generation: 1,
             pending_audio,
+            messages: BuiltinMessages::default(),
         };
         mgr.entry_checkpoint = Some(mgr.capture_snapshot());
         Ok(mgr)
@@ -597,6 +600,20 @@ impl LevelManager {
 
     pub fn levels(&self) -> &[LevelDescriptor] {
         &self.levels
+    }
+
+    /// Set the built-in message table (see [`BuiltinMessages`]) of the current session and of
+    /// every session the manager creates from now on (level loads, hot reloads, checkpoint
+    /// restores), including the messages the manager itself shows (`level_loaded`,
+    /// `level_reloaded`, `checkpoint_restored`).
+    pub fn set_messages(&mut self, messages: BuiltinMessages) {
+        self.session.messages = messages.clone();
+        self.messages = messages;
+    }
+
+    /// The built-in message table given to each new session (see [`LevelManager::set_messages`]).
+    pub fn messages(&self) -> &BuiltinMessages {
+        &self.messages
     }
 
     pub fn current_index(&self) -> usize {
@@ -645,8 +662,14 @@ impl LevelManager {
             &self.progress.collected_items,
             &self.progress.completed_quests,
         );
-        session.show_message(
-            format!("LOADED [{}/{}] {}", idx + 1, self.levels.len(), desc.title),
+        session.messages = self.messages.clone();
+        session.builtin_message(
+            "level_loaded",
+            &[
+                ("index", &(idx + 1).to_string()),
+                ("count", &self.levels.len().to_string()),
+                ("title", &desc.title),
+            ],
             3.2,
         );
 
@@ -734,7 +757,8 @@ impl LevelManager {
                 .at(saved_pose.x, saved_pose.y);
         }
         carry_local_players(&self.session, &mut session);
-        session.show_message(format!("HOT-RELOADED '{}'", desc.id), 2.5);
+        session.messages = self.messages.clone();
+        session.builtin_message("level_reloaded", &[("level", &desc.id)], 2.5);
         self.session = session;
         self.respawn_timer = None;
         self.world_generation = self.world_generation.wrapping_add(1);
@@ -836,7 +860,8 @@ impl LevelManager {
         self.world_generation = self.world_generation.wrapping_add(1);
         // The score re-enters the level's start state, also for a restore in the same level.
         self.pending_audio.level_loaded = Some((self.current_level().id.clone(), false));
-        self.session.show_message("CHECKPOINT RESTORED", 2.5);
+        self.session.messages = self.messages.clone();
+        self.session.builtin_message("checkpoint_restored", &[], 2.5);
         self.pending_audio.ui_sfx.push("portal_transition".into());
         Ok(true)
     }

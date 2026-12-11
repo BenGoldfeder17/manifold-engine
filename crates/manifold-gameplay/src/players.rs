@@ -8,7 +8,7 @@
 //! every player. A player at 0 HP is *down* ([`GameEvent::PlayerDown`]); the game is over only
 //! when every player is down. With no guests nothing here changes what a session does.
 
-use crate::{CharacterController, GameEvent, GameSession, PlayerInput, ViewVisibility};
+use crate::{CharacterController, GameEvent, GameSession, InteractTarget, PlayerInput, ViewVisibility};
 use manifold_core::consts::{BODY_H, BODY_H_CROUCH, BODY_R};
 use manifold_core::motion::{Body, try_move};
 use manifold_core::topo::{Unfolded, pass_sight, unfold};
@@ -531,70 +531,53 @@ impl GameSession {
             .collect()
     }
 
-    /// The interaction prompt for a player standing at `pose` with sight neighbourhood
-    /// `sight`: the nearest friendly (non-hostile) NPC within its interact radius (+0.35) or
-    /// interactable actor within 1.65 cells; an NPC wins a tie with an actor.
+    /// The interaction prompt for a player standing at `pose` (feet at `feet_z`, eye `eye_z`
+    /// above them, looking along `view_dir`) with sight neighbourhood `sight`: what
+    /// [`GameSession::interact_target`] picks, with friendly NPCs offered up to 0.35 beyond
+    /// their interact radius; interactable actors need their `interact_radius` and a clear line
+    /// from the eye.
     pub(crate) fn interact_prompt_for(
         &self,
         pose: Pose,
+        feet_z: f32,
+        eye_z: f32,
+        view_dir: [f32; 3],
         sight: &[Unfolded],
     ) -> Option<UiInteractPrompt> {
-        let world_len = self.world.len();
-        let mut best_prompt: Option<(f32, UiInteractPrompt)> = None;
-        for npc in &self.npcs {
-            if !npc.alive || (npc.pose.cell as usize) >= world_len {
-                continue;
-            }
-            if npc.disposition != NpcDisposition::Hostile
-                && let Some(u) = sight.iter().find(|u| u.cell == npc.pose.cell)
-            {
-                let np = u.to_root.point([npc.pose.x, npc.pose.y]);
-                let d = (np[0] - pose.x).hypot(np[1] - pose.y);
-                if d <= npc.interact_radius + 0.35
-                    && best_prompt.as_ref().is_none_or(|(bd, _)| d < *bd)
-                {
-                    best_prompt = Some((
-                        d,
-                        UiInteractPrompt {
-                            key_hint: "E".into(),
-                            label: format!("Talk to {}", npc.name),
-                            subtitle: if npc.title.is_empty() {
-                                npc.role_display().into()
-                            } else {
-                                format!("{} · {}", npc.title, npc.faction)
-                            },
-                            accent: npc.portrait_color,
-                        },
-                    ));
-                }
-            }
-        }
-        for actor in &self.actors {
-            if !actor.alive || !self.actor_is_interactable(actor) {
-                continue;
-            }
-            if let Some(u) = sight.iter().find(|u| u.cell == actor.pose.cell) {
-                let ap = u.to_root.point([actor.pose.x, actor.pose.y]);
-                let d = (ap[0] - pose.x).hypot(ap[1] - pose.y);
-                if d <= 1.65 && best_prompt.as_ref().is_none_or(|(bd, _)| d < *bd) {
-                    let verb = if actor.tag.as_deref() == Some("pickup") {
-                        "Collect"
+        match self.interact_target(pose, feet_z, eye_z, view_dir, sight, Some(0.35))? {
+            InteractTarget::Npc(ni) => {
+                let npc = &self.npcs[ni];
+                Some(UiInteractPrompt {
+                    key_hint: "E".into(),
+                    label: format!("Talk to {}", npc.name),
+                    subtitle: if npc.title.is_empty() {
+                        npc.role_display().into()
                     } else {
-                        "Interact with"
-                    };
-                    best_prompt = Some((
-                        d,
-                        UiInteractPrompt {
-                            key_hint: "E".into(),
-                            label: format!("{verb} {}", actor.id.replace('_', " ")),
-                            subtitle: actor.tag.clone().unwrap_or_default().to_ascii_uppercase(),
-                            accent: [252, 212, 92],
-                        },
-                    ));
-                }
+                        format!("{} · {}", npc.title, npc.faction)
+                    },
+                    accent: npc.portrait_color,
+                })
+            }
+            InteractTarget::Actor(ai) => {
+                let actor = &self.actors[ai];
+                let verb = if actor.tag.as_deref() == Some("pickup") {
+                    "Collect"
+                } else {
+                    "Interact with"
+                };
+                let label = match (&actor.interact_prompt, &actor.display_name) {
+                    (Some(text), _) => text.clone(),
+                    (None, Some(name)) => format!("{verb} {name}"),
+                    (None, None) => format!("{verb} {}", actor.id.replace('_', " ")),
+                };
+                Some(UiInteractPrompt {
+                    key_hint: "E".into(),
+                    label,
+                    subtitle: actor.tag.clone().unwrap_or_default().to_ascii_uppercase(),
+                    accent: [252, 212, 92],
+                })
             }
         }
-        best_prompt.map(|(_, p)| p)
     }
 
     /// The guests' share of an explosion (player 0's is in `trigger_explosion_owned`): the same
