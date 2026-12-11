@@ -7,7 +7,7 @@ use manifold_core::blueprint::LevelBlueprint;
 use manifold_core::builder::WorldBuilder;
 use manifold_core::consts::mat;
 use manifold_core::view::{Camera, PostProfile, sprite_kind};
-use manifold_core::world::{LevelMeta, Pose, World};
+use manifold_core::world::{EdgeKind, LevelMeta, Pose, World};
 use manifold_gameplay::{Actor, AudioCommand, AudioEmitterDef, GameSession, ViewModelMount};
 
 /// A 6 x 3 room; returns the world and the cell at `(x, y)` of the room.
@@ -78,7 +78,8 @@ fn view_camera_returns_the_override() {
     assert_eq!(s.view_camera(0), eye, "None goes back to the player's eye");
     assert_eq!(s.camera_override(0), None);
 
-    // Bad cameras are ignored with one warning each, and leave the view as it was.
+    // Bad cameras are ignored and leave the view as it was; each kind of refusal is reported
+    // once (non-finite values, then a cell that does not exist).
     let bad = [
         Camera { pos: [f32::NAN, 0.5, 0.8], ..cam },
         Camera { yaw: f32::INFINITY, ..cam },
@@ -90,11 +91,14 @@ fn view_camera_returns_the_override() {
     for (k, c) in bad.into_iter().enumerate() {
         s.set_camera_override(0, Some(c));
         assert_eq!(s.view_camera(0), eye, "bad camera {k} was used");
-        assert_eq!(s.setup_warnings.len(), k + 1, "bad camera {k}: {:?}", s.setup_warnings);
+        let want = if k < 5 { 1 } else { 2 };
+        assert_eq!(s.setup_warnings.len(), want, "bad camera {k}: {:?}", s.setup_warnings);
     }
+    assert!(s.setup_warnings[0].contains("non-finite"), "{:?}", s.setup_warnings);
+    assert!(s.setup_warnings[1].contains("cell 10000"), "{:?}", s.setup_warnings);
     // A view that does not exist is refused too.
     s.set_camera_override(1, Some(cam));
-    assert_eq!(s.setup_warnings.len(), bad.len() + 1);
+    assert_eq!(s.setup_warnings.len(), 3);
     assert_eq!(s.camera_override(1), None);
 
     // fov_y is clamped to 0.05..3.0 rad.
@@ -227,4 +231,164 @@ fn split_screen_overrides_are_per_view_and_shift_on_remove_guest() {
     assert_eq!(s.view_camera(1), cam);
     assert_eq!(s.camera_override(2), None);
     assert_eq!(s.view_camera(0), s.player.camera(&s.world));
+}
+
+#[test]
+fn a_camera_outside_its_cell_is_carried_into_the_cell_it_is_in() {
+    let mut b = WorldBuilder::new();
+    let r = b.euclidean_room(6, 1, 0.0, 1.4, mat::CONCRETE, mat::BRICK, mat::CEIL_TILE, false, 0);
+    let world = b.finish(LevelMeta { spawn: Pose::new(r.at(4, 0), 0.5, 0.5, 0.0), ..LevelMeta::default() });
+    let mut s = session(world);
+    // A chase camera three cells behind a kart in column 4, written in the kart's cell.
+    let cam = Camera { cell: r.at(4, 0), pos: [-2.5, 0.5, 0.8], yaw: 0.3, pitch: -0.1, roll: 0.05, mirror: false, fov_y: 1.2 };
+    s.set_camera_override(0, Some(cam));
+    assert!(s.setup_warnings.is_empty(), "{:?}", s.setup_warnings);
+    let v = s.view_camera(0);
+    assert_eq!(v.cell, r.at(1, 0), "the camera is in column 1");
+    assert!(close(v.pos, [0.5, 0.5, 0.8]), "{:?}", v.pos);
+    assert!((v.yaw - 0.3).abs() < 1e-5 && v.pitch == cam.pitch && v.roll == cam.roll && !v.mirror, "{v:?}");
+    let lp = s.listener_pose();
+    assert_eq!((lp.cell, lp.x, lp.y), (v.cell, v.pos[0], v.pos[1]), "sound is heard from the carried camera");
+
+    // Beyond a wall of its cell it cannot be carried: refused once, the view keeps its camera.
+    for _ in 0..3 {
+        s.set_camera_override(0, Some(Camera { pos: [0.5, -1.0, 0.8], ..cam }));
+    }
+    assert_eq!(s.view_camera(0), v);
+    assert_eq!(s.setup_warnings.len(), 1, "{:?}", s.setup_warnings);
+    assert!(s.setup_warnings[0].contains("wall"), "{:?}", s.setup_warnings);
+
+    // Through a mirrored seam the camera's yaw and mirror state are carried as a body's are.
+    let mut b = WorldBuilder::new();
+    let a = b.grid(3, 3);
+    let c = b.grid(3, 3);
+    b.seam(&a, 0, 0, &c, 2, 0, 3, EdgeKind::Open, true, 0.0);
+    let world = b.finish(LevelMeta { spawn: Pose::new(a.at(1, 1), 0.5, 0.5, 0.0), ..LevelMeta::default() });
+    let mut s = session(world);
+    let cam = Camera { cell: a.at(2, 1), pos: [1.6, 0.3, 0.7], yaw: 0.4, ..cam };
+    let l = manifold_core::topo::locate(&s.world, cam.cell, [1.6, 0.3]).expect("the point is past an open seam");
+    assert!(l.xf.mirror, "the test seam mirrors");
+    s.set_camera_override(0, Some(cam));
+    let v = s.view_camera(0);
+    assert_eq!(v.cell, l.cell);
+    assert!(close(v.pos, [l.p[0], l.p[1], 0.7 + l.xf.dz]), "{:?} vs {l:?}", v.pos);
+    assert!((v.yaw - l.xf.yaw(0.4)).abs() < 1e-5 && v.mirror, "{v:?}");
+}
+
+#[test]
+fn a_camera_refused_every_frame_is_reported_once() {
+    let (world, at) = room();
+    let mut s = session(world);
+    let bad = Camera { pos: [f32::NAN, 0.5, 0.8], ..camera_at(at(0, 1), 0.5, 0.5, 0.0, 1.0) };
+    for frame in 0..600 {
+        s.set_camera_override(0, Some(Camera { yaw: frame as f32 * 0.01, ..bad }));
+    }
+    assert_eq!(s.setup_warnings.len(), 1, "{} warnings", s.setup_warnings.len());
+    for _ in 0..600 {
+        s.set_camera_override(3, None);
+    }
+    assert_eq!(s.setup_warnings.len(), 2, "{} warnings", s.setup_warnings.len());
+}
+
+#[test]
+fn a_new_guest_does_not_inherit_a_stale_camera() {
+    let (world, at) = room();
+    let mut s = session(world);
+    let spawn = s.default_guest_spawn(1);
+    s.add_guest(spawn).unwrap();
+    let cam = camera_at(at(0, 1), 0.5, 0.5, 0.0, 1.0);
+    s.set_camera_override(1, Some(cam));
+    s.guests.pop(); // the game drops its guest by editing the field
+    assert_eq!(s.camera_override(1), None);
+    s.add_guest(spawn).unwrap();
+    assert_eq!(s.camera_override(1), None, "the new guest got the old guest's camera");
+    assert_eq!(s.view_camera(1), s.player(1).camera(&s.world));
+}
+
+#[test]
+fn a_camera_written_into_the_field_is_still_checked() {
+    let (world, at) = room();
+    let mut s = session(world);
+    let nan = Camera { pos: [f32::NAN, 0.5, 0.8], ..camera_at(at(0, 1), 0.5, 0.5, 0.0, 1.0) };
+    s.camera_overrides = vec![Some(nan)];
+    assert_eq!(s.camera_override(0), None);
+    assert_eq!(s.view_camera(0), s.player.camera(&s.world));
+    assert_eq!(s.listener_pose(), s.player.pose);
+}
+
+#[test]
+fn step_sounds_and_explosions_are_heard_from_the_camera() {
+    use manifold_audio::AudioCenter;
+    use manifold_core::view::SoundKind;
+    use manifold_gameplay::{PlayerInput, session_audio};
+    use manifold_physics::Projectile;
+
+    // Footsteps: the player walks east from the west end of a 6 x 1 room; the camera is at the
+    // east end, so each footstep is heard from about 5 cells away.
+    let mut b = WorldBuilder::new();
+    let r = b.euclidean_room(6, 1, 0.0, 1.4, mat::CONCRETE, mat::BRICK, mat::CEIL_TILE, false, 0);
+    let world = b.finish(LevelMeta { spawn: Pose::new(r.at(0, 0), 0.2, 0.5, 0.0), ..LevelMeta::default() });
+    let mut s = session(world);
+    let cam = camera_at(r.at(5, 0), 0.8, 0.5, std::f32::consts::PI, 1.2);
+    s.set_camera_override(0, Some(cam));
+    let walk = PlayerInput { move_forward: 1.0, ..PlayerInput::default() };
+    let mut heard = None;
+    for _ in 0..240 {
+        let out = s.step(&walk, 1.0 / 60.0);
+        if let Some(cue) = out.sound_cues.iter().find(|c| matches!(c.kind, SoundKind::Footstep(_))) {
+            let column = (0..6).position(|x| r.at(x, 0) == s.player.pose.cell).unwrap() as f32;
+            heard = Some((cue.distance, 5.8 - (column + s.player.pose.x)));
+            break;
+        }
+    }
+    let (distance, want) = heard.expect("a footstep within 4 s of walking");
+    assert!(want > 2.0, "the test footstep should be far from the camera ({want})");
+    assert!((distance - want).abs() < 0.15, "footstep heard {distance} cells away, the camera is {want} away");
+
+    // Explosions: a shell bursts in a closed room the player cannot hear, where the camera is.
+    let explode = |with_camera: bool| {
+        let mut b = WorldBuilder::new();
+        let r = b.euclidean_room(6, 1, 0.0, 1.4, mat::CONCRETE, mat::BRICK, mat::CEIL_TILE, false, 0);
+        let other = b.euclidean_room(3, 1, 0.0, 1.4, mat::CONCRETE, mat::BRICK, mat::CEIL_TILE, false, 0);
+        let world = b.finish(LevelMeta { spawn: Pose::new(r.at(0, 0), 0.5, 0.5, 0.0), ..LevelMeta::default() });
+        let mut s = session(world);
+        if with_camera {
+            s.set_camera_override(0, Some(camera_at(other.at(0, 0), 0.5, 0.5, 0.0, 1.2)));
+        }
+        s.physics.spawn_projectile(Projectile {
+            id: 0,
+            owner_id: "test".into(),
+            pose: Pose::new(other.at(1, 0), 0.5, 0.5, 0.0),
+            z: 0.5,
+            vel: [6.0, 0.0, 0.0],
+            radius: 0.05,
+            gravity_scale: 0.0,
+            damage: 0.0,
+            bounces_left: 0,
+            restitution: 0.2,
+            explosion_radius: 0.5,
+            explosion_force: 0.0,
+            explosion_damage: 0.0,
+            explosion_splash_damage: 0.0,
+            lifetime: 3.0,
+            color: [1.0, 0.2, 0.1],
+            tag: "test_shell".into(),
+        });
+        let mut ac = AudioCenter::builtin_starter(22_050);
+        ac.load_palette_toml("[sounds.explosion]\nclips = [\"ui_click_confirm\"]\n", "test").unwrap();
+        let mut exploded = false;
+        let mut played = 0;
+        for _ in 0..60 {
+            let out = s.step(&PlayerInput::default(), 1.0 / 60.0);
+            exploded |= out.events.iter().any(|e| matches!(e, manifold_gameplay::GameEvent::Explosion { .. }));
+            let before = ac.inspect().active_voices;
+            let inputs = session_audio::audio_frame_inputs_from_center(&s, &ac);
+            session_audio::apply_session_score_audio(&mut s, &mut ac, &inputs);
+            played += ac.inspect().active_voices - before;
+        }
+        assert!(exploded, "the test shell exploded");
+        played
+    };
+    assert_eq!(explode(false), 0, "the player hears nothing from the closed room");
+    assert_eq!(explode(true), 1, "the camera in the closed room hears the explosion");
 }

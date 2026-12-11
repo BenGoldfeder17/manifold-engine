@@ -1028,6 +1028,8 @@ pub struct GameSession {
     /// Not saved in checkpoints (`restore_state` keeps the live ones); a new session (level
     /// load) starts without overrides.
     pub camera_overrides: Vec<Option<Camera>>,
+    /// `(view, reason)` of refused game cameras already reported in `setup_warnings`.
+    warned_camera_overrides: BTreeSet<(usize, &'static str)>,
     /// Draw a `PLAYER_BODY` billboard for each local player (default `true`). A game that draws
     /// its own bodies (a kart, a rider) turns it off.
     pub player_body_sprites: bool,
@@ -1160,6 +1162,7 @@ impl GameSession {
             dialogue_player: 0,
             guest_prompts: Vec::new(),
             camera_overrides: Vec::new(),
+            warned_camera_overrides: BTreeSet::new(),
             player_body_sprites: true,
             acting_player: 0,
         };
