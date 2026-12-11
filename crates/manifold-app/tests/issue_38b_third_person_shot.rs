@@ -77,7 +77,12 @@ fn third_person(s: &mut GameSession) {
 
 /// Render view 0 of `s` with `sprites` and read its G-buffer.
 fn shoot(ctx: &GpuContext, s: &GameSession, sprites: &[SpriteInst], name: &str) -> GBufferReadback {
-    let cfg = RenderConfig { upscale_mode: UpscaleMode::Bilinear, output_size: (W, H), ..RenderConfig::default() };
+    shoot_sized(ctx, s, sprites, name, (W, H))
+}
+
+/// [`shoot`] at `size`.
+fn shoot_sized(ctx: &GpuContext, s: &GameSession, sprites: &[SpriteInst], name: &str, size: (u32, u32)) -> GBufferReadback {
+    let cfg = RenderConfig { upscale_mode: UpscaleMode::Bilinear, output_size: size, ..RenderConfig::default() };
     let mut r = Renderer::new(&ctx.device, &ctx.queue, &ctx.info, wgpu::TextureFormat::Rgba8Unorm, cfg);
     r.upload_cells(&ctx.device, &ctx.queue, &s.gpu_cells);
     r.upload_vfx_atlases(&ctx.device, &ctx.queue, &s.assets);
@@ -205,4 +210,31 @@ fn the_body_is_whole_beside_a_cell_edge() {
     let g = shoot(&ctx, &s, &cut, "38b_edge_cut");
     assert!(sprite_cells(&g, r.at(1, 1)) > 0);
     assert_eq!(sprite_cells(&g, r.at(1, 0)), 0, "no body south of the edge without the copy");
+}
+
+#[test]
+fn the_body_is_in_frame_with_a_wall_half_a_cell_behind() {
+    let Some(ctx) = gpu() else { return };
+    // An 8 x 1 corridor, the player facing north half a cell from the south wall (the distance of
+    // the stock facility's spawn): the camera is pulled in to 0.36 behind the pivot.
+    let mut b = WorldBuilder::new();
+    let c = b.euclidean_room(8, 1, 0.0, 1.6, mat::CONCRETE, mat::BRICK, mat::CEIL_TILE, false, 1);
+    let pose = Pose::new(c.at(3, 0), 0.5, 0.5, std::f32::consts::FRAC_PI_2);
+    let mut s = session_at(b.finish(LevelMeta { spawn: pose, ..LevelMeta::default() }), pose);
+    third_person(&mut s);
+    let fc = s.player.third_person_camera(&s.world).expect("camera");
+    assert!((fc.boom - 0.36).abs() <= 0.005, "{fc:?}");
+    // 16:9, the field the framing rule's figures use.
+    let sprites = s.build_visual_entities_for_view(0).1;
+    let g = shoot_sized(&ctx, &s, &sprites, "38b_corridor_framed", (160, 90));
+    let (w, h) = (g.width, g.height);
+    let body: Vec<(u32, u32)> = (0..h)
+        .flat_map(|y| (0..w).map(move |x| (x, y)))
+        .filter(|&(x, y)| g.at(x, y).surf == SURF_SPRITE)
+        .collect();
+    let upper = body.iter().filter(|&&(_, y)| y < h / 2).count();
+    let right = body.iter().filter(|&&(x, _)| x >= w / 2).count();
+    eprintln!("{w}x{h}: {} body samples, {upper} in the upper half, {right} in the right half", body.len());
+    assert!(upper > 0, "the head and shoulders are in the upper half of the view");
+    assert_eq!(right, 0, "the body stays left of the crosshair");
 }

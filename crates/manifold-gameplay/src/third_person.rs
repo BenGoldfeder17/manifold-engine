@@ -23,6 +23,21 @@
 //!   third person during play eases the camera out from the head; a player already in third
 //!   person when its controller is new (session start, level load, new guest) or after
 //!   [`CharacterController::snap_view`] starts fully out.
+//! - **Framing in tight spaces.** While the camera stands close behind the pivot (a wall less than
+//!   about one cell behind the player: a spawn with its back to a wall, a one-cell corridor), the
+//!   pivot comes down, never up, just enough that the bottom of the view reaches the middle of the
+//!   body, but never so far that the top of the head leaves the view: with a wall half a cell
+//!   behind (the camera pulled in to 0.36 cells) the head, shoulders and chest show at the left,
+//!   the head near the top of the view; with a wall 0.3 cells behind (0.16) only the inner 0.08
+//!   cells of the body's 0.4-cell width are in view, at the left edge, since a body 0.3 cells
+//!   beside the crosshair cannot fit a view that close: the built-in body sprite's figure is
+//!   narrower than its billboard and is then not seen, while a mesh avatar wider than about 0.25
+//!   cells shows its inner edge. The crosshair stays 0.1 cells clear of the body (the shoulder
+//!   does not move), the camera keeps looking along the look (nothing tilts), the pivot's height
+//!   follows the camera's distance (it drops in the frame a wall pulls the camera in and rises as
+//!   the camera eases out), and with the default rig and field of view the rig's
+//!   [`ThirdPersonRig::height`] is used as set from 1.08 cells back (0.91 at level pitch) and
+//!   whenever the player looks down more than about 58 degrees.
 //! - **What the view shows.** The player's own body sprite is seen: in its own third-person view
 //!   it is hidden only within [`OWN_BODY_HIDE_DIST`] of the camera, and it is drawn whole where it
 //!   reaches over a cell edge (copies go into the neighbour cells it reaches into, since the
@@ -80,6 +95,36 @@ const PIVOT_FRACTIONS: [f32; 5] = [1.0, 0.75, 0.5, 0.25, 0.0];
 /// share of the farthest camera's distance behind the pivot is smaller.
 const PULL_IN_KEEP: f32 = 0.8;
 
+/// Top of the body above the eye: the body sprite's top is 0.08 above the eye standing
+/// (0.90 - 0.82) and crouched (0.50 - 0.42).
+const HEAD_TOP: f32 = 0.08;
+/// Room the framing keeps between the top of the body and the frame's upper edge.
+const HEAD_ROOM: f32 = 0.02;
+
+/// Pivot height above the eye for a camera `boom` behind the pivot, at look pitch `pitch`, with
+/// vertical field `fov_y`: `full` (the rig's height times the pivot fraction), lowered (never
+/// raised) until the frame's lower edge reaches the middle of the body (halfway between the feet,
+/// `eye_height` below the eye, and `HEAD_TOP`), but not below the height that keeps
+/// `HEAD_TOP + HEAD_ROOM` inside the frame's upper edge: the head wins when the frame is too
+/// short for both.
+///
+/// For a camera `b` behind a pivot `h` above the eye, looking at pitch `p`, a point `z` above the
+/// eye on the vertical through the eye has the view-space slope `(z - h) cos p / (b + (z - h) sin
+/// p)`; setting it to `-tan(half)` and `tan(half)` puts the lower edge at `z - h = -b sin(half) /
+/// cos(p - half)` and the upper edge at `z - h = b sin(half) / cos(p + half)`. The shoulder does
+/// not enter: the view's right is perpendicular to both the look and the vertical.
+fn framed_height(full: f32, boom: f32, pitch: f32, fov_y: f32, eye_height: f32) -> f32 {
+    let half = 0.5 * fov_y;
+    let k = boom * half.sin();
+    // How far below / above the pivot the frame's lower / upper edge crosses the vertical through
+    // the eye; infinite when that edge never meets it.
+    let reach = |c: f32| if c > 1.0e-4 { k / c } else { f32::INFINITY };
+    let below = reach((pitch - half).cos());
+    let above = reach((pitch + half).cos());
+    let middle = 0.5 * (HEAD_TOP - eye_height);
+    full.min((middle + below).max(HEAD_TOP + HEAD_ROOM - above))
+}
+
 /// How a local player's view is drawn.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -100,7 +145,8 @@ pub enum ViewMode {
 pub struct ThirdPersonRig {
     /// Behind the pivot (default 1.4 = 2.8 m; 0..=8).
     pub distance: f32,
-    /// Pivot above the eye (default 0.2; -1..=2).
+    /// Pivot above the eye (default 0.2; -1..=2). Lowered, never raised, while the camera stands
+    /// close behind the pivot, so the body stays in frame (see the module docs).
     pub height: f32,
     /// Pivot to the right of the eye on screen (default 0.3; -1..=1; negative = left shoulder).
     /// Pulled in, down to 0, where a narrower opening behind the player needs it (see the module
@@ -289,7 +335,8 @@ impl CharacterController {
     }
 
     /// The third-person camera as this frame places it (eased reach and shoulder, pulled in by the
-    /// geometry); `None` in first person or when the player's cell is outside the world.
+    /// geometry, the pivot lowered while the camera stands close behind it; see the module docs);
+    /// `None` in first person or when the player's cell is outside the world.
     pub fn third_person_camera(&self, world: &World) -> Option<FollowCamera> {
         if self.view.mode != ViewMode::ThirdPerson {
             return None;
@@ -303,7 +350,7 @@ impl CharacterController {
         } else {
             (e.pivot, e.boom)
         };
-        self.follow(world, &rig, pivot, boom)
+        self.follow_framed(world, &rig, pivot, boom)
     }
 
     /// What this player's view shows when no game camera is in use: [`CharacterController::camera`]
@@ -368,6 +415,28 @@ impl CharacterController {
         };
         let fov = rig.fov_y.unwrap_or_else(|| self.eye_fov());
         follow_camera(world, self.pose.cell, self.eye_pos(), self.pose.yaw, self.pitch, self.pose.mirror, offsets, fov)
+    }
+
+    /// `follow` with the pivot lowered for the placed boom (`framed_height`): one more placement
+    /// only when the camera stands close enough behind the pivot that the height comes down (else
+    /// the first placement, unchanged). The second placement is clamped by the geometry like the
+    /// first, and the height is not computed again for its boom (no iteration); when it fails, the
+    /// first placement is used.
+    fn follow_framed(&self, world: &World, rig: &ThirdPersonRig, pivot: f32, boom: f32) -> Option<FollowCamera> {
+        let first = self.follow(world, rig, pivot, boom)?;
+        let full = rig.height * pivot;
+        let fov = rig.fov_y.unwrap_or_else(|| self.eye_fov());
+        let h = framed_height(full, first.boom, self.pitch, fov, self.eye_z_current);
+        if h >= full {
+            return Some(first);
+        }
+        let offsets = FollowOffsets {
+            distance: boom.min(rig.distance),
+            height: h,
+            shoulder: rig.shoulder * pivot,
+        };
+        let framed = follow_camera(world, self.pose.cell, self.eye_pos(), self.pose.yaw, self.pitch, self.pose.mirror, offsets, fov);
+        Some(framed.unwrap_or(first))
     }
 
     /// Pivot fraction and boom the camera aims for in this frame's geometry: the pivot as far out
