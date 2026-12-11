@@ -1,7 +1,10 @@
 //! Issue 44: a game draws meshes without actors through `GameSession::extra_meshes`, a plain
 //! per-frame list the session draws but never changes or saves in checkpoints.
 
-use manifold_assets::{AssetRegistry, CoordSpace, INST_FLAG_PORTAL_DUP, MeshAsset, MeshGpuFrame, MeshNode, PartBuilder};
+use manifold_assets::{
+    AnimChannel, AnimationClip, AssetRegistry, ChannelValues, CoordSpace, INST_FLAG_PORTAL_DUP, MeshAsset, MeshGpuFrame,
+    MeshNode, PartBuilder,
+};
 use manifold_core::builder::WorldBuilder;
 use manifold_core::consts::mat;
 use manifold_core::view::PostProfile;
@@ -116,6 +119,49 @@ fn unknown_names_are_reported_once() {
     let new = &s.setup_warnings[before..];
     assert_eq!(new.len(), 3, "{new:?}");
     assert!(new[2].contains("'kerb_blue'"), "{new:?}");
+}
+
+/// A box on a child node; clip "lift" holds it 0.5 up, clip "slide" moves it from 0 to 0.6
+/// along +X over 1 second.
+fn two_clip_mesh() -> MeshAsset {
+    let mut pb = PartBuilder::new(1);
+    pb.add_box([-0.25, -0.25, 0.0], [0.25, 0.25, 0.5], [1.0; 4], 0.5, 0.0);
+    let id = [0.0, 0.0, 0.0, 1.0];
+    let nodes = vec![
+        MeshNode::from_trs("root", None, [0.0; 3], id, [1.0; 3]),
+        MeshNode::from_trs("body", Some(0), [0.0; 3], id, [1.0; 3]),
+    ];
+    let clip = |name: &str, a: [f32; 3], b: [f32; 3]| {
+        AnimationClip::named(name, 1.0, vec![AnimChannel::linear(1, vec![0.0, 1.0], ChannelValues::Translation(vec![a, b]))])
+    };
+    let clips = vec![clip("lift", [0.0, 0.0, 0.5], [0.0, 0.0, 0.5]), clip("slide", [0.0; 3], [0.6, 0.0, 0.0])];
+    MeshAsset::finish_full("two_clip", "test", "test", CoordSpace::ManifoldZUp, nodes, vec![pb.finish()], clips, vec![], 1.0)
+}
+
+#[test]
+fn animation_reaches_the_frame() {
+    let (mut s, cells) = session();
+    s.assets.add_mesh(two_clip_mesh(), false).unwrap();
+    let mesh = s.assets.mesh("two_clip").unwrap();
+    assert_eq!(mesh.clip_index("slide"), Some(1));
+    let (clip, t) = (1, 0.3);
+    let want = mesh.pose_bvh_clip(clip, t).tris;
+    // The pose depends on both the clip and the time, so dropping either would show.
+    assert_ne!(want, mesh.pose_bvh_clip(0, t).tris);
+    assert_ne!(want, mesh.pose_bvh_clip(clip, 0.0).tris);
+
+    s.extra_meshes = vec![ExtraMesh {
+        mesh_id: "two_clip".into(),
+        pose: Pose::new(cells[1][1], 0.5, 0.5, 0.0),
+        anim_clip: Some("slide".into()),
+        anim_time: t,
+        ..ExtraMesh::default()
+    }];
+    let (frame, _) = s.build_visual_entities();
+    let inst = frame.instances.first().expect("an instance");
+    let first = inst.meta[3] as usize;
+    let got = frame.tris.get(first..first + want.len());
+    assert!(got == Some(&want[..]), "the frame's triangles are not clip 'slide' at {t} s");
 }
 
 #[test]
