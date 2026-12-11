@@ -97,8 +97,8 @@ fn camera(world: &World, cx: u32, cy: u32, pos: [f32; 3]) -> Camera {
     Camera { cell: cell_at(world, cx, cy), pos, yaw: 0.0, pitch: 0.0, fov_y: FOV_Y_DEG.to_radians(), ..Camera::default() }
 }
 
-/// Albedo view of `world` from `camera` with `reg`'s overrides.
-fn render(ctx: &GpuContext, reg: &AssetRegistry, world: &World, camera: Camera, name: &str) -> Vec<u8> {
+/// Renderer for the albedo view of `world`.
+fn albedo_renderer(ctx: &GpuContext, world: &World) -> Renderer {
     let cfg = RenderConfig {
         quality: RayQuality::Low,
         upscale_mode: UpscaleMode::Bilinear,
@@ -108,7 +108,18 @@ fn render(ctx: &GpuContext, reg: &AssetRegistry, world: &World, camera: Camera, 
     };
     let mut r = Renderer::new(&ctx.device, &ctx.queue, &ctx.info, wgpu::TextureFormat::Rgba8Unorm, cfg);
     r.upload_cells(&ctx.device, &ctx.queue, &pack_cells(world, &LightBake::flat(world.len(), 0.35)));
+    r
+}
+
+/// Albedo view of `world` from `camera` with `reg`'s overrides.
+fn render(ctx: &GpuContext, reg: &AssetRegistry, world: &World, camera: Camera, name: &str) -> Vec<u8> {
+    let mut r = albedo_renderer(ctx, world);
     assert_eq!(r.upload_material_overrides(&ctx.device, &ctx.queue, reg), 1, "one overridden material slot");
+    frame(ctx, &mut r, reg, world, camera, name)
+}
+
+/// One frame of `r` (overrides already uploaded) from `camera`.
+fn frame(ctx: &GpuContext, r: &mut Renderer, reg: &AssetRegistry, world: &World, camera: Camera, name: &str) -> Vec<u8> {
     let frame = reg.build_gpu_frame(world, &[]);
     let scene = FrameScene {
         world: Some(world),
@@ -281,6 +292,31 @@ fn override_frame_time() {
         let (with, without) = if round % 2 == 0 { (time(true), time(false)) } else { let n = time(false); (time(true), n) };
         eprintln!("round {round}: overridden {with:.2} ms/frame, procedural {without:.2} ms/frame");
     }
+}
+
+/// A registry without overrides, uploaded after one with them (the next level of a game), clears
+/// them: the floor shows its procedural material again.
+#[test]
+fn an_upload_without_overrides_clears_them() {
+    let Some(ctx) = gpu() else { return };
+    let w = room(4, 1);
+    let mut reg = AssetRegistry::builtin_starter();
+    override_material(&mut reg, FLOOR, layer(|_, _| [230, 20, 20, 255]), layer(|_, _| ORM_PLAIN), 1.0);
+    let mut r = albedo_renderer(&ctx, &w);
+    let cam = Camera { pitch: -0.6, ..camera(&w, 0, 0, [0.5, 0.5, 0.6]) };
+    let floor_px = |img: &[u8]| {
+        let i = (((H * 3 / 4) * W + W / 2) * 4) as usize;
+        [img[i], img[i + 1], img[i + 2]]
+    };
+    assert_eq!(r.upload_material_overrides(&ctx.device, &ctx.queue, &reg), 1);
+    let red = floor_px(&frame(&ctx, &mut r, &reg, &w, cam, "clear_before"));
+    let plain = AssetRegistry::builtin_starter();
+    assert_eq!(r.upload_material_overrides(&ctx.device, &ctx.queue, &plain), 0);
+    let tile = floor_px(&frame(&ctx, &mut r, &plain, &w, cam, "clear_after"));
+    eprintln!("floor with the override {red:?}, after clearing {tile:?}");
+    assert!(red[0] > 200 && red[1] < 50 && red[2] < 50, "the override is not on the floor: {red:?}");
+    // The procedural white tile is a nearly neutral grey (about [112, 117, 125] here), not red.
+    assert!(tile[0].abs_diff(tile[1]) < 40 && tile[1] > 60 && tile[2] > 60, "the override stayed after clearing: {tile:?}");
 }
 
 #[test]
