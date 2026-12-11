@@ -60,6 +60,7 @@ pub fn builtin_material_defs() -> Vec<MaterialAssetDef> {
         orm_map: format!("textures/{slug}_orm.png"),
     };
 
+    #[rustfmt::skip]
     let base = vec![
         mk(mat::CONCRETE, "concrete", "architectural", "Architectural Cast Concrete", [0.46, 0.47, 0.48], [0.34, 0.35, 0.37], 0.82, 0.0, 1.4, [0.0; 3]),
         mk(mat::CARPET, "carpet", "interior", "Commercial Loop-Pile Carpet", [0.50, 0.44, 0.25], [0.38, 0.33, 0.18], 0.95, 0.0, 1.8, [0.0; 3]),

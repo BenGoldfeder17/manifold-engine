@@ -229,6 +229,7 @@ pub fn builtin_audio_catalog_entries() -> Vec<AudioAssetEntry> {
         description: desc.into(),
     };
 
+    #[rustfmt::skip]
     let mut list = vec![
         // Ambience beds (0..3)
         mk_sfx(0, "ambient_fluorescent_hum", AudioBus::Ambience, "ambience", 0.55, true, 0.0, 1.50, "60Hz/120Hz/240Hz spatial office luminaire ballast hum loop"),

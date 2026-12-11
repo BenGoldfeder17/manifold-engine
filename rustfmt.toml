@@ -1,0 +1,10 @@
+# Engine code style: `cargo fmt --all` applies it, and CI fails on any file `cargo fmt --all --check`
+# would change. Stable options only (CI uses the stable toolchain), chosen to match the code as
+# written: code wrapped at 120 columns (comments and string literals are not wrapped); calls,
+# struct literals, chains and `if`/`else` kept on one line while they fit; an array literal on one
+# line only up to 80 columns, so 4x4 matrices keep one row per line. Hand-laid tables of positional
+# rows carry `#[rustfmt::skip]`.
+edition = "2024"
+max_width = 120
+use_small_heuristics = "Max"
+array_width = 80

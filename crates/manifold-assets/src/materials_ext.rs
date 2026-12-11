@@ -5,6 +5,7 @@ use crate::materials::MaterialAssetDef;
 use manifold_core::consts::mat;
 
 /// Build material definitions for IDs `64..127` (Architectural/Urban, Gemstones/Ancient, Woods/Fabrics, Metals/Industrial, Sci-Fi/Physics Pads, Biomes/Liquids).
+#[rustfmt::skip]
 pub fn extended_64_material_defs() -> Vec<MaterialAssetDef> {
     let mk = |id: u8,
               slug: &str,
