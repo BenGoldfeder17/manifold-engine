@@ -1607,7 +1607,9 @@ pub fn decode_wav(bytes: &[u8]) -> Result<AudioClip, String> {
 /// Decode an Ogg Vorbis file to a clip.
 ///
 /// Only Vorbis is decoded. A file whose Ogg pages hold no Vorbis stream (Opus, FLAC, Speex, ...)
-/// fails with an error naming what it holds and how to convert it. In a file with several
+/// fails with an error naming what it holds and how to convert it (an Opus, FLAC or Speex file
+/// is named from its first page even when bytes after the pages, such as a tag, stop the full
+/// page walk). In a file with several
 /// streams per link (a Skeleton index, metadata or video next to the audio) the first Vorbis
 /// stream of each link is decoded and the others are dropped. A chained file whose links differ
 /// in channel count or sample rate is refused (one clip has one format). When the pages cannot
@@ -1665,10 +1667,20 @@ pub fn decode_ogg(bytes: &[u8]) -> Result<AudioClip, String> {
     }
     // (d) Decode with lewton.
     let input = filtered.as_deref().unwrap_or(bytes);
+    // When the walk failed (e.g. a tag after the last page), a whole first page still names
+    // the codec of a file that is not Vorbis.
+    let first_codec = if walk.is_none() { ogg_first_page_codec(bytes) } else { None };
     let fail = |stage: &str, e: lewton::VorbisError| -> String {
         if !bytes.windows(4).any(|w| w == b"OggS") {
             return "not an Ogg file (no Ogg page found); only Ogg Vorbis (or WAV) is supported"
                 .to_string();
+        }
+        if let Some(codec) = first_codec.filter(|c| matches!(*c, "Opus" | "FLAC" | "Speex")) {
+            return format!(
+                "Ogg file holds {} (its first stream; the rest of the file is not a run of \
+                 Ogg pages); only Ogg Vorbis (or WAV) is supported: {OGG_CONVERT_HINT}",
+                ogg_codec_desc(codec)
+            );
         }
         let format = match first_vorbis_ident {
             Some((ch, rate)) => format!(" (Vorbis stream: {ch} ch {rate} Hz)"),
@@ -1790,6 +1802,16 @@ fn ogg_pages(bytes: &[u8]) -> Result<Vec<OggPage>, String> {
         return Err("no Ogg page".into());
     }
     Ok(pages)
+}
+
+/// The codec of the stream begun by a whole Ogg page at offset 0, whatever follows it (only
+/// used to word an error when [`ogg_pages`] fails on the whole file).
+fn ogg_first_page_codec(bytes: &[u8]) -> Option<&'static str> {
+    let segments = *bytes.get(26)? as usize;
+    let body_len: usize = bytes.get(27..27 + segments)?.iter().map(|&l| l as usize).sum();
+    let first = bytes.get(..27 + segments + body_len)?;
+    let pages = ogg_pages(first).ok()?;
+    Some(ogg_codec(&first[pages.first()?.first_packet.clone()]))
 }
 
 /// Group the beginning-of-stream pages of a successful walk into links.

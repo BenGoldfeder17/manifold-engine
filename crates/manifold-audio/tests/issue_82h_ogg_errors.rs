@@ -120,6 +120,26 @@ fn flac_and_unknown_are_named() {
 }
 
 #[test]
+fn opus_file_with_a_trailer_is_still_named() {
+    // An ID3v1 tag after the last page: the page walk fails, the decoder gets the bytes as they
+    // are, and the error still says what the first stream holds.
+    let mut bytes = page(BOS, 0, 7, 0, &[b"OpusHead\x01\x02\x38\x01\x80\xbb\x00\x00\x00\x00\x00"]);
+    let mut tag = b"TAG".to_vec();
+    tag.resize(128, b' ');
+    bytes.extend(tag);
+    let e = err_of(&bytes);
+    assert!(e.contains("Opus"), "{e}");
+    assert!(e.contains("ffmpeg"), "{e}");
+
+    // A Vorbis first page with a trailer keeps the decoder's own error.
+    let mut bytes = page(BOS, 0, 3, 0, &[&ident(2, 44_100, 112_000, 0xb8, 0)]);
+    bytes.extend(b"TAG trailer".iter());
+    let e = err_of(&bytes);
+    assert!(e.contains("BadHeader("), "{e}");
+    assert!(!e.contains("first stream"), "{e}");
+}
+
+#[test]
 fn skeleton_then_vorbis_reaches_vorbis_headers() {
     let mut bytes = page(BOS, 0, 1, 0, &[b"fishead\x00\x03\x00\x00\x00\x00\x00\x00\x00"]);
     bytes.extend(page(BOS, 0, 2, 0, &[&ident_2ch_44k()]));
