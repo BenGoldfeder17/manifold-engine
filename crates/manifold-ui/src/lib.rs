@@ -819,8 +819,8 @@ impl UiController {
             }
             UiScreen::Codex => {
                 let tabs = codex_tab_rects(w as i32, h as i32, s);
-                for tab in 0..2 {
-                    if tabs[tab].contains(px, py) {
+                for (tab, rect) in tabs.iter().enumerate() {
+                    if rect.contains(px, py) {
                         if self.codex_tab != tab {
                             self.codex_tab = tab;
                             self.selected = 0;
@@ -1363,6 +1363,7 @@ fn draw_ingame_hud(c: &mut UiCanvas, ctx: &UiRenderContext, s: i32) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_compass_strip(
     c: &mut UiCanvas,
     cx: i32,
@@ -1489,6 +1490,7 @@ fn draw_minimap_radar(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_glass_bar(
     c: &mut UiCanvas,
     x: i32,
@@ -2408,21 +2410,21 @@ fn settings_layout(w: i32, h: i32, s: i32) -> SettingsLayout {
     let mut row_rects = Vec::with_capacity(13);
     let mut slider_tracks = [Rect { x: 0, y: 0, w: 0, h: 0 }; 5];
     for i in 0..13 {
-        let r = Rect {
+        row_rects.push(Rect {
             x: mx + 12 * s,
-            y: my + 26 * s + i as i32 * row_step,
+            y: my + 26 * s + i * row_step,
             w: mw - 24 * s,
             h: row_h,
+        });
+    }
+    for (i, track) in slider_tracks.iter_mut().enumerate() {
+        let r = row_rects[i];
+        *track = Rect {
+            x: r.x + r.w - 134 * s,
+            y: r.y + 4 * s,
+            w: 94 * s,
+            h: 6 * s,
         };
-        if i < 5 {
-            slider_tracks[i] = Rect {
-                x: r.x + r.w - 134 * s,
-                y: r.y + 4 * s,
-                w: 94 * s,
-                h: 6 * s,
-            };
-        }
-        row_rects.push(r);
     }
     SettingsLayout {
         panel: Rect { x: mx, y: my, w: mw, h: mh },
