@@ -112,6 +112,30 @@ impl AudioClip {
     }
 }
 
+/// Voices quieter than this after distance attenuation are not played.
+pub const MIN_AUDIBLE_GAIN: f32 = 0.004;
+
+/// Distance attenuation of built-in cues: `1 / (1 + 0.35 d^2)` (`d` in cells).
+const ROLLOFF: f32 = 0.35;
+
+fn distance_attenuation(d: f32) -> f32 {
+    1.0 / (1.0 + ROLLOFF * d * d)
+}
+
+/// Distance (cells) beyond which a sound of `gain` is inaudible:
+/// `sqrt(max(gain / MIN_AUDIBLE_GAIN - 1, 0) / 0.35)`; 0 for `gain <= MIN_AUDIBLE_GAIN` or NaN.
+///
+/// This is the mixer's cut-off for the default rolloff (0.35) and a catalog entry gain of 1
+/// (gain 1 reaches about 27 cells, gain 4 about 53). A palette sound with a smaller `rolloff`
+/// or a larger entry gain stays audible farther than this, so a range derived from it can cut
+/// such a sound early: give those sounds an explicit range (`GameSession::play_sfx_at_range`).
+pub fn audible_distance(gain: f32) -> f32 {
+    if gain.is_nan() || gain <= MIN_AUDIBLE_GAIN {
+        return 0.0;
+    }
+    ((gain / MIN_AUDIBLE_GAIN - 1.0) / ROLLOFF).sqrt()
+}
+
 #[derive(Clone, Debug)]
 struct ActiveVoice {
     kind: SoundKind,
@@ -898,10 +922,10 @@ impl AudioCenter {
         let atten = if bus == AudioBus::Ui {
             1.0
         } else {
-            1.0 / (1.0 + 0.35 * cue.distance * cue.distance)
+            distance_attenuation(cue.distance)
         };
         let eff_gain = (cue.gain * atten).clamp(0.0, 1.5);
-        if eff_gain < 0.004 {
+        if eff_gain < MIN_AUDIBLE_GAIN {
             return;
         }
         let jitter = if pitch_variance > 0.0 {

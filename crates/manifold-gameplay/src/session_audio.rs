@@ -181,14 +181,17 @@ impl GameSession {
 
     /// Play sound `name` (a palette entry or a clip slug) at `pos` in `cell`, panned and
     /// attenuated relative to the listener ([`GameSession::listener_pose`]: view 0's game
-    /// camera, else the player) through portals. Returns false (and queues nothing) when the
-    /// listener cannot hear the spot.
+    /// camera, else the player) through portals. Heard as far as it is audible, as for
+    /// [`GameSession::play_sfx_at`]: within `manifold_audio::audible_distance(gain)` cells, at
+    /// most [`crate::MAX_SFX_RANGE`], in straight-line distance. Returns false (and queues
+    /// nothing) when the listener cannot hear the spot.
     pub fn play_sound_event_at(&mut self, cell: CellId, pos: [f32; 3], name: &str, gain: f32) -> bool {
         if (cell as usize) >= self.world.len() {
             return false;
         }
         let at = SoundAt { kind: SoundKind::ImpactKnock, cell, pos: [pos[0], pos[1]], gain };
-        let Some(cue) = hear(&self.world, &self.listener_pose(), &at, AUDIO_REACH_STEPS) else {
+        let range = manifold_audio::audible_distance(gain).min(crate::MAX_SFX_RANGE);
+        let Some(cue) = manifold_core::view::hear_within(&self.world, &self.listener_pose(), &at, range) else {
             return false;
         };
         self.audio.commands.push(AudioCommand::Sound {

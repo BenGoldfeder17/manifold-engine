@@ -363,6 +363,44 @@ pub fn hear(world: &World, listener: &Pose, at: &SoundAt, max_steps: u32) -> Opt
     best
 }
 
+/// Cells each flood of [`hear_within`] may unfold. A 64-cell range in a fully open world holds
+/// about 12,900 cells; beyond the cap the cells most portal steps away are left out.
+const HEAR_WITHIN_MAX_CELLS: usize = 16384;
+
+/// `hear` bounded by straight-line distance `max_dist` (cells) instead of portal steps: the
+/// nearest image of the sound within `max_dist` of the listener, searched from both ends as
+/// `hear` does. `None` beyond `max_dist` or without a sight path.
+///
+/// Distance is measured in the listener's unfolded chart, so in an open area the range is a
+/// circle, not a diamond of cell crossings. A sound in the listener's own cell is measured
+/// directly (as in `hear`) and is not heard when farther than `max_dist`. A non-finite or
+/// negative `max_dist` hears nothing.
+pub fn hear_within(world: &World, listener: &Pose, at: &SoundAt, max_dist: f32) -> Option<SoundCue> {
+    if !max_dist.is_finite() || max_dist < 0.0 {
+        return None;
+    }
+    if at.cell == listener.cell {
+        let cue = cue_from(listener, at.pos, at);
+        return (cue.distance <= max_dist).then_some(cue);
+    }
+    let mut best: Option<SoundCue> = None;
+    let mut consider = |cue: SoundCue| {
+        if cue.distance <= max_dist && best.is_none_or(|b| cue.distance < b.distance) {
+            best = Some(cue);
+        }
+    };
+    let from = [listener.x, listener.y];
+    let fwd = crate::topo::unfold_within(world, listener.cell, from, max_dist, HEAR_WITHIN_MAX_CELLS, pass_sight);
+    for u in fwd.iter().filter(|u| u.cell == at.cell) {
+        consider(cue_from(listener, u.to_root.point(at.pos), at));
+    }
+    let rev = crate::topo::unfold_within(world, at.cell, at.pos, max_dist, HEAR_WITHIN_MAX_CELLS, pass_sight);
+    for u in rev.iter().filter(|u| u.cell == listener.cell) {
+        consider(cue_from(listener, u.to_root.inverse().point(at.pos), at));
+    }
+    best
+}
+
 fn cue_from(listener: &Pose, p: [f32; 2], at: &SoundAt) -> SoundCue {
     let v = [p[0] - listener.x, p[1] - listener.y];
     let distance = (v[0] * v[0] + v[1] * v[1]).sqrt();

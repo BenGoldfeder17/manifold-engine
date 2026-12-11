@@ -769,6 +769,10 @@ impl Default for DecalStamp {
 /// Seconds over which a placed decal with a lifetime fades out before it is removed.
 pub const DECAL_FADE_SECS: f32 = 1.0;
 
+/// Longest hearing range (cells) of [`GameSession::play_sfx_at`] and
+/// [`GameSession::play_sound_event_at`], whatever the gain.
+pub const MAX_SFX_RANGE: f32 = 64.0;
+
 /// Bookkeeping of one placed decal (same index as `GameSession::placed_decals`).
 #[derive(Clone, Debug)]
 struct PlacedDecalMeta {
@@ -2317,10 +2321,26 @@ impl GameSession {
 
     /// Queue sound effect `slug` emitted at `pos` in `cell`, panned and attenuated relative to the
     /// listener ([`GameSession::listener_pose`]: view 0's game camera, else the player) through
-    /// portals (the same unfolding the built-in sounds use). Nothing is queued when the listener
-    /// cannot hear the spot (no open path within 10 portal steps). Returns whether it
-    /// was queued; [`ManifoldGame::sync_audio`] plays the queue.
+    /// portals. The sound is heard as far as it is audible: within
+    /// `manifold_audio::audible_distance(gain)` cells (about 27 at gain 1, 53 at gain 4), at most
+    /// [`MAX_SFX_RANGE`], measured as straight-line distance through sight-passable portals, not
+    /// as a count of cell crossings. That range is the mixer's cut-off for the default rolloff
+    /// and a catalog entry gain of 1; a palette sound with a smaller `rolloff` or a larger entry
+    /// gain can be cut early, so give it an explicit range with
+    /// [`GameSession::play_sfx_at_range`]. Nothing is queued when the listener cannot hear the
+    /// spot. Returns whether it was queued; [`ManifoldGame::sync_audio`] plays the queue.
     pub fn play_sfx_at(&mut self, cell: CellId, pos: [f32; 3], slug: &str, gain: f32) -> bool {
+        let range = manifold_audio::audible_distance(gain).min(MAX_SFX_RANGE);
+        self.play_sfx_at_range(cell, pos, slug, gain, range)
+    }
+
+    /// [`GameSession::play_sfx_at`] with an explicit hearing range: queued only when the
+    /// listener ([`GameSession::listener_pose`]) is within `max_dist` cells of the spot, measured
+    /// as straight-line distance through sight-passable portals (see
+    /// [`manifold_core::view::hear_within`]). Use it for a palette sound whose `rolloff` or entry
+    /// gain makes it carry farther than its gain alone says. A non-finite or negative `max_dist`
+    /// queues nothing. Returns whether it was queued.
+    pub fn play_sfx_at_range(&mut self, cell: CellId, pos: [f32; 3], slug: &str, gain: f32, max_dist: f32) -> bool {
         if (cell as usize) >= self.world.len() {
             return false;
         }
@@ -2330,7 +2350,7 @@ impl GameSession {
             pos: [pos[0], pos[1]],
             gain,
         };
-        let Some(cue) = hear(&self.world, &self.listener_pose(), &at, 10) else {
+        let Some(cue) = manifold_core::view::hear_within(&self.world, &self.listener_pose(), &at, max_dist) else {
             return false;
         };
         self.queued_positional_sfx.push(PositionalSfx {

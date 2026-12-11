@@ -366,6 +366,88 @@ pub fn unfold_all(
     out
 }
 
+/// Like [`unfold_all`], but a cell is expanded only while the closest point of its unit square,
+/// in `root`'s chart, lies within `max_dist` of `from` (a point in `root`). At most `max_cells`
+/// entries. Cost grows with the area within `max_dist`, not with portal steps.
+///
+/// Breadth-first by portal steps, so when `max_cells` truncates the flood the cells most steps
+/// away are the ones left out. Empty when `root` is not a cell, `max_cells` is 0, `from` is not
+/// finite, or `root`'s own square is farther than `max_dist` (a NaN or negative `max_dist`).
+pub fn unfold_within(
+    world: &World,
+    root: CellId,
+    from: [f32; 2],
+    max_dist: f32,
+    max_cells: usize,
+    pass: impl Fn(&Edge) -> bool,
+) -> Vec<Unfolded> {
+    // Distance from `from` to the cell square `[0, 1]^2` placed in `root`'s chart by `x`. `x` is
+    // rigid, so this is the distance from `from`, taken into the cell's own chart, to `[0, 1]^2`.
+    let square_dist = |x: &Xf| {
+        let q = x.inverse().point(from);
+        let dx = (-q[0]).max(q[0] - 1.0).max(0.0);
+        let dy = (-q[1]).max(q[1] - 1.0).max(0.0);
+        (dx * dx + dy * dy).sqrt()
+    };
+    if (root as usize) >= world.len()
+        || max_cells == 0
+        || !from[0].is_finite()
+        || !from[1].is_finite()
+        || max_dist.is_nan()
+        || square_dist(&Xf::IDENTITY) > max_dist
+    {
+        return Vec::new();
+    }
+    let key = |cell: CellId, x: &Xf| {
+        let c = x.point([0.5, 0.5]);
+        let u = x.dir([1.0, 0.0]);
+        (
+            cell,
+            (c[0] * 100.0).round() as i64,
+            (c[1] * 100.0).round() as i64,
+            (x.dz * 100.0).round() as i64,
+            (u[0] * 2.0).round() as i8,
+            (u[1] * 2.0).round() as i8,
+            x.mirror,
+        )
+    };
+    let mut out = vec![Unfolded {
+        cell: root,
+        to_root: Xf::IDENTITY,
+        depth: 0,
+        parent: u32::MAX,
+        via_edge: 0,
+    }];
+    let mut seen = HashSet::new();
+    seen.insert(key(root, &Xf::IDENTITY));
+    let mut head = 0;
+    while head < out.len() && out.len() < max_cells {
+        let cur = out[head];
+        head += 1;
+        for e in 0..4u8 {
+            let edge = &world.cell(cur.cell).edges[e as usize];
+            if !pass(edge) {
+                continue;
+            }
+            let to_root = xf_of(e, edge).inverse().then(&cur.to_root);
+            if square_dist(&to_root) > max_dist || !seen.insert(key(edge.to, &to_root)) {
+                continue;
+            }
+            out.push(Unfolded {
+                cell: edge.to,
+                to_root,
+                depth: cur.depth + 1,
+                parent: head as u32 - 1,
+                via_edge: e,
+            });
+            if out.len() >= max_cells {
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// Graph step distance from `root` to every cell (`u32::MAX` if unreachable).
 pub fn distances(world: &World, root: CellId, pass: impl Fn(&Edge) -> bool) -> Vec<u32> {
     let mut d = vec![u32::MAX; world.len()];
