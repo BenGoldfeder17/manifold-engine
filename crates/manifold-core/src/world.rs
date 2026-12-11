@@ -644,7 +644,7 @@ impl Default for NpcTuning {
 
 /// Per-actor tuning of a `stalker_ai` actor ([`ActorSpawnDef::stalker`], blueprint
 /// `[actors.stalker]`). Every field has a serde default equal to the engine's built-in value.
-/// Other archetypes ignore it. Negative or NaN speeds and margins act as 0.
+/// Other archetypes ignore it. Negative or NaN speeds, margins and `lose_sight_secs` act as 0.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct StalkerTuning {
@@ -663,6 +663,11 @@ pub struct StalkerTuning {
     /// Walk distance (cells) within which the stalker raises `threat` (1 at 0 cells, 0 at this
     /// distance). `0` = this stalker raises no threat.
     pub threat_cells: u32,
+    /// Seconds a chasing stalker keeps homing after losing sight, then investigates the last seen cell.
+    pub lose_sight_secs: f32,
+    /// Old behaviour: home on the player in every state (no wandering), never stop chasing, and
+    /// catch in every state.
+    pub omniscient: bool,
 }
 
 impl StalkerTuning {
@@ -682,6 +687,8 @@ impl Default for StalkerTuning {
             hearing_noise: 0.4,
             catch_margin: 0.06,
             threat_cells: 10,
+            lose_sight_secs: 4.0,
+            omniscient: false,
         }
     }
 }

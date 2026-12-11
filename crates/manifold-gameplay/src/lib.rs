@@ -40,7 +40,7 @@ use manifold_core::march::{Surf, clear_line, march};
 use manifold_core::motion::{Body, try_move};
 pub use manifold_core::portal::GlueHandle;
 pub use manifold_core::visuals::{EdgeVisuals, FrameTint};
-use manifold_core::rng::Rng;
+use manifold_core::rng::{Rng, hash2};
 use manifold_core::topo::{exit_edge, pass_sight, pass_walk, unfold, xf_of};
 use manifold_core::validate::{can_walk, walk_distances_to};
 use manifold_core::view::{
@@ -446,6 +446,15 @@ pub struct Actor {
     /// it at run time (`actor.stalker.chase_speed += 0.2`). Negative or non-finite speeds and catch
     /// margins act as 0.
     pub stalker: StalkerTuning,
+    /// Seconds since a chasing stalker last saw its target (AI state).
+    pub lost_sight_secs: f32,
+    /// Edge of the current cell the stalker entered through while patrolling (AI state).
+    pub patrol_from: Option<u8>,
+    /// Patrol choices made so far (AI state): part of the patrol hash, so the wander does not settle
+    /// into a short loop, and bumped to re-pick when the stalker is stuck.
+    pub patrol_steps: u32,
+    /// Seconds the stalker has not moved while trying to (AI state).
+    pub stuck_secs: f32,
     /// Pitch and roll of the mesh after `pose.yaw` (from `ActorSpawnDef::pitch` / `roll`).
     /// Visual only: the physics body stays an upright cylinder.
     pub tilt: MeshTilt,
@@ -590,6 +599,41 @@ fn non_negative(v: f32) -> f32 {
     if v.is_finite() { v.max(0.0) } else { 0.0 }
 }
 
+/// The door a patrolling stalker heads for in its cell: one it can walk through
+/// (`pass_walk && can_walk`), not the one it came in by (`patrol_from`) unless that is the only
+/// one. The pick is a hash of the cell, the actor id, `patrol_steps` and `patrol_from` (no `Rng`):
+/// the same every frame in this cell, new after each crossing and each stuck re-pick. `None` =
+/// no door (it stands still).
+fn patrol_door(world: &World, actor: &Actor) -> Option<u8> {
+    let here = actor.pose.cell;
+    let mut doors = [0u8; 4];
+    let mut n = 0;
+    for e in 0..4u8 {
+        if pass_walk(&world.cell(here).edges[e as usize]) && can_walk(world, here, e) {
+            doors[n] = e;
+            n += 1;
+        }
+    }
+    if n > 1
+        && let Some(k) = doors[..n].iter().position(|&e| Some(e) == actor.patrol_from)
+    {
+        doors.copy_within(k + 1..n, k);
+        n -= 1;
+    }
+    if n == 0 {
+        return None;
+    }
+    // FNV-1a of the id: a stable per-actor salt.
+    let id_hash = actor
+        .id
+        .bytes()
+        .fold(0x811C_9DC5u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193));
+    let salt = id_hash
+        ^ actor.patrol_steps.wrapping_mul(0x9E37_79B9)
+        ^ actor.patrol_from.unwrap_or(4) as u32;
+    Some(doors[hash2(here, salt) as usize % n])
+}
+
 impl Actor {
     pub fn from_spawn_def(def: &ActorSpawnDef) -> Self {
         let archetype = match def.archetype.as_str() {
@@ -651,6 +695,10 @@ impl Actor {
             ai_target_cell: None,
             ai_cooldown: 1.0,
             stalker: def.stalker.clone(),
+            lost_sight_secs: 0.0,
+            patrol_from: None,
+            patrol_steps: 0,
+            stuck_secs: 0.0,
             anim_clip: None,
             tilt: MeshTilt::new(def.pitch, def.roll),
             view_model: None,
@@ -3616,19 +3664,27 @@ impl GameSession {
                 }
                 actor.ai_state = AiBehaviorState::Chase;
                 actor.ai_target_cell = Some(player_pose.cell);
+                actor.lost_sight_secs = 0.0;
                 max_threat = max_threat.max(0.85);
             } else if player_noise > actor.stalker.hearing_noise
                 && graph_d <= actor.stalker.hearing_cells
             {
-                actor.ai_state = AiBehaviorState::Investigate;
+                // A chasing stalker that hears the player keeps chasing (it hears where they are)
+                // and gains no lost-sight time; any other goes to look.
+                if actor.ai_state != AiBehaviorState::Chase {
+                    actor.ai_state = AiBehaviorState::Investigate;
+                }
                 actor.ai_target_cell = Some(player_pose.cell);
+            } else if actor.ai_state == AiBehaviorState::Chase {
+                actor.lost_sight_secs += dt;
+                if !actor.stalker.omniscient
+                    && actor.lost_sight_secs >= non_negative(actor.stalker.lose_sight_secs)
+                {
+                    // `ai_target_cell` stays the cell where it last saw (or heard) the player.
+                    actor.ai_state = AiBehaviorState::Investigate;
+                }
             }
-
-            let ai_speed = non_negative(match actor.ai_state {
-                AiBehaviorState::Chase => actor.stalker.chase_speed,
-                AiBehaviorState::Investigate => actor.stalker.investigate_speed,
-                AiBehaviorState::Patrol => actor.stalker.patrol_speed,
-            });
+            let omniscient = actor.stalker.omniscient;
 
             // The player is pushed out of the stalker's hitbox, so "caught" means touching it.
             let stalker_r = self
@@ -3638,12 +3694,14 @@ impl GameSession {
                 .unwrap_or(0.16);
             let catch_r = BODY_R + stalker_r + non_negative(actor.stalker.catch_margin);
 
-            let mut target_xy = [0.5f32, 0.5f32];
-            if actor.pose.cell == player_pose.cell && actor.ai_state == AiBehaviorState::Chase {
-                target_xy = [player_pose.x, player_pose.y];
+            let here = actor.pose.cell;
+            if here == player_pose.cell
+                && (omniscient || actor.ai_state != AiBehaviorState::Patrol)
+                && self.status == GameStatus::Playing
+            {
                 let dx = player_pose.x - actor.pose.x;
                 let dy = player_pose.y - actor.pose.y;
-                if dx * dx + dy * dy < catch_r * catch_r && self.status == GameStatus::Playing {
+                if dx * dx + dy * dy < catch_r * catch_r {
                     players::knock_down(
                         &mut self.player,
                         &mut self.guests,
@@ -3653,44 +3711,97 @@ impl GameSession {
                         &mut events,
                     );
                 }
-            } else {
+            }
+
+            // Where it goes this frame: Chase (and an omniscient stalker in any state) homes on
+            // the player; Investigate walks to `ai_target_cell`, goes for the player if they are
+            // in that cell and otherwise gives up there; Patrol wanders door to door. `None` =
+            // stand still this frame.
+            let door_point = |e: u8| match e {
+                0 => [1.05, 0.5],
+                1 => [0.5, 1.05],
+                2 => [-0.05, 0.5],
+                _ => [0.5, -0.05],
+            };
+            let mut target_xy = None;
+            let mut goal_cell = None;
+            let mut give_up = false;
+            if omniscient || actor.ai_state == AiBehaviorState::Chase {
+                if here == player_pose.cell {
+                    target_xy = Some([player_pose.x, player_pose.y]);
+                } else {
+                    goal_cell = Some(player_pose.cell);
+                }
+            } else if actor.ai_state == AiBehaviorState::Investigate {
+                match actor.ai_target_cell {
+                    Some(tc) if (tc as usize) < world_len => {
+                        if here != tc {
+                            goal_cell = Some(tc);
+                        } else if player_pose.cell == tc {
+                            target_xy = Some([player_pose.x, player_pose.y]);
+                        } else {
+                            give_up = true; // arrived; nobody here
+                        }
+                    }
+                    _ => give_up = true, // no target, or one outside the world (level change)
+                }
+            }
+            let mut chosen_edge = None;
+            if let Some(goal) = goal_cell {
                 // Descend a field over the doors the stalker can walk through, and only step
                 // toward such a door: `dist_to_player` runs through vents and `pass_walk` alone
                 // takes the arrival side of a one-way door, where `try_move` refuses to cross.
-                let field = match stalker_fields.iter().position(|(c, _)| *c == player_pose.cell) {
+                let field = match stalker_fields.iter().position(|(c, _)| *c == goal) {
                     Some(k) => &stalker_fields[k].1,
                     None => {
-                        let f = stalker_distances_to(&self.world, player_pose.cell);
-                        stalker_fields.push((player_pose.cell, f));
+                        let f = stalker_distances_to(&self.world, goal);
+                        stalker_fields.push((goal, f));
                         &stalker_fields[stalker_fields.len() - 1].1
                     }
                 };
-                let mut best_edge = None;
                 let mut best_d = u32::MAX;
                 for e in 0..4u8 {
-                    let edge = &self.world.cell(actor.pose.cell).edges[e as usize];
-                    if pass_walk(edge) && can_walk(&self.world, actor.pose.cell, e) {
+                    let edge = &self.world.cell(here).edges[e as usize];
+                    if pass_walk(edge) && can_walk(&self.world, here, e) {
                         let nd = field.get(edge.to as usize).copied().unwrap_or(u32::MAX);
                         if nd < best_d {
                             best_d = nd;
-                            best_edge = Some(e);
+                            chosen_edge = Some(e);
                         }
                     }
                 }
-                if let Some(e) = best_edge {
-                    target_xy = match e {
-                        0 => [1.05, 0.5],
-                        1 => [0.5, 1.05],
-                        2 => [-0.05, 0.5],
-                        _ => [0.5, -0.05],
-                    };
+                match chosen_edge {
+                    Some(e) => target_xy = Some(door_point(e)),
+                    // An investigated cell it cannot walk to (void, one-way, vent only).
+                    None if !omniscient && actor.ai_state == AiBehaviorState::Investigate => {
+                        give_up = true
+                    }
+                    // Chasing a player it cannot walk to: wait in the middle of the cell.
+                    None => target_xy = Some([0.5, 0.5]),
                 }
             }
+            if give_up {
+                actor.ai_state = AiBehaviorState::Patrol;
+                actor.ai_target_cell = None;
+            } else if actor.ai_state == AiBehaviorState::Patrol && !omniscient {
+                chosen_edge = patrol_door(&self.world, actor);
+                target_xy = chosen_edge.map(door_point);
+            }
+            if actor.ai_state != AiBehaviorState::Patrol {
+                actor.patrol_from = None;
+            }
+            let ai_speed = non_negative(match actor.ai_state {
+                AiBehaviorState::Chase => actor.stalker.chase_speed,
+                AiBehaviorState::Investigate => actor.stalker.investigate_speed,
+                AiBehaviorState::Patrol => actor.stalker.patrol_speed,
+            });
 
+            let target_xy = target_xy.unwrap_or([actor.pose.x, actor.pose.y]);
             let vx = target_xy[0] - actor.pose.x;
             let vy = target_xy[1] - actor.pose.y;
             let vlen = (vx * vx + vy * vy).sqrt();
             if vlen > 1.0e-3 {
+                let old = actor.pose;
                 actor.pose.yaw = vy.atan2(vx);
                 let ai_body = Body {
                     radius: BODY_R * 0.9,
@@ -3717,6 +3828,41 @@ impl GameSession {
                         .cell(actor.pose.cell)
                         .floor
                         .at(actor.pose.x, actor.pose.y);
+                }
+                if mv.cell != old.cell {
+                    // The edge it came in by: the far side of the door it chose, else any edge
+                    // of the new cell leading back.
+                    let came_by = chosen_edge
+                        .map(|e| self.world.cell(old.cell).edges[e as usize])
+                        .filter(|edge| edge.to == mv.cell)
+                        .map(|edge| edge.to_edge)
+                        .or_else(|| {
+                            (0..4u8).find(|&e| self.world.cell(mv.cell).edges[e as usize].to == old.cell)
+                        });
+                    actor.patrol_from =
+                        if actor.ai_state == AiBehaviorState::Patrol { came_by } else { None };
+                    actor.patrol_steps = actor.patrol_steps.wrapping_add(1);
+                    actor.stuck_secs = 0.0;
+                } else if ai_speed > 0.0
+                    && (mv.p[0] - old.x).hypot(mv.p[1] - old.y) < 1.0e-4
+                {
+                    actor.stuck_secs += dt;
+                    if actor.stuck_secs >= 1.0 {
+                        // Re-pick: a patroller takes the next hash that names another door, if
+                        // its cell has one (a fixed number of tries; deterministic).
+                        actor.patrol_steps = actor.patrol_steps.wrapping_add(1);
+                        if actor.ai_state == AiBehaviorState::Patrol && !omniscient {
+                            for _ in 0..16 {
+                                if patrol_door(&self.world, actor) != chosen_edge {
+                                    break;
+                                }
+                                actor.patrol_steps = actor.patrol_steps.wrapping_add(1);
+                            }
+                        }
+                        actor.stuck_secs = 0.0;
+                    }
+                } else {
+                    actor.stuck_secs = 0.0;
                 }
             }
         }

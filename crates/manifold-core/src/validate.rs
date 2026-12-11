@@ -289,8 +289,8 @@ pub fn validate(world: &World) -> Report {
         ));
     }
 
-    // Stalker tuning: a negative or non-finite value is a mistake (speeds and the catch margin
-    // then act as 0; a NaN `hearing_noise` never hears, a negative one hears a still player).
+    // Stalker tuning: a negative or non-finite value is a mistake (speeds, the catch margin and
+    // `lose_sight_secs` then act as 0; a NaN `hearing_noise` never hears, a negative one hears a still player).
     for a in &world.meta.actors {
         let t = &a.stalker;
         for (key, v) in [
@@ -299,6 +299,7 @@ pub fn validate(world: &World) -> Report {
             ("patrol_speed", t.patrol_speed),
             ("hearing_noise", t.hearing_noise),
             ("catch_margin", t.catch_margin),
+            ("lose_sight_secs", t.lose_sight_secs),
         ] {
             if !v.is_finite() || v < 0.0 {
                 r.warnings.push(format!(
