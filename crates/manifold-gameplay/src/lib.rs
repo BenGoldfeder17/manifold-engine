@@ -1430,6 +1430,8 @@ pub struct GameSession {
     /// limbs), after the actors. The poses refer to this world. The session does not change this
     /// list during play and does not save it in checkpoints; unknown mesh ids are skipped, and
     /// reported once each in [`GameSession::setup_warnings`] by the next step.
+    /// [`GameSession::replace_world`] empties it (its poses name cells of the old world) and forgets
+    /// which ids were reported, so a game adds its meshes again for the new world.
     pub extra_meshes: Vec<ExtraMesh>,
     /// Mesh ids of `extra_meshes` already reported as unknown.
     warned_extra_meshes: BTreeSet<String>,
@@ -2393,7 +2395,8 @@ impl GameSession {
     /// `world_generation()` + 1. Lighting is baked for the new world; player, actors, NPCs,
     /// physics, HUD (`session.hud`, including its panel switches, `minimal` and the Game Over /
     /// Victory texts) and every setting are those of `GameSession::new`. `has_level_manager` is
-    /// kept: it says what owns the session, not anything about the world. Call it from
+    /// kept: it says what owns the session, not anything about the world. `extra_meshes` is
+    /// emptied, since its poses name cells of the old world. Call it from
     /// `ManifoldGame::before_step` or `on_tick`: the app then
     /// notices the new generation at the end of the frame, calls `on_level_loaded` and re-uploads
     /// everything to the GPU. Called from anywhere else (a window event, a menu callback), the GPU
