@@ -1508,17 +1508,21 @@ fn player_input(
         sprint: held(InputAction::Sprint),
         crouch: held(InputAction::Crouch),
         jump: pressed(InputAction::Jump),
+        jump_held: held(InputAction::Jump),
         fire: pressed(InputAction::PrimaryFire),
         fire_held: held(InputAction::PrimaryFire),
         throw_prop: pressed(InputAction::SecondaryThrow),
         toggle_flashlight: pressed(InputAction::Flashlight),
         interact: pressed(InputAction::Interact),
+        interact_held: held(InputAction::Interact),
         drop_marker: pressed(InputAction::DropMarker),
         zoom_delta: zoom_d * 0.15,
         abilities: std::array::from_fn(|i| {
             InputAction::ABILITIES.get(i).is_some_and(|&a| pressed(a))
         }),
+        abilities_held: std::array::from_fn(|i| InputAction::ABILITIES.get(i).is_some_and(|&a| held(a))),
         aim_held: held(InputAction::Aim),
+        triggers: gp.triggers,
         reload: pressed(InputAction::Reload),
         scroll: zoom_d,
     }
@@ -2936,5 +2940,44 @@ mod tests {
             assert_eq!(frame_ticks_game(RedrawPolicy::Throttled, status), status != GameStatus::Playing, "{status:?}");
             assert!(!frame_ticks_game(RedrawPolicy::Paused, status), "{status:?}");
         }
+    }
+
+    #[test]
+    fn jump_is_an_edge_and_jump_held_is_held() {
+        let (map, warnings) = InputMap::parse_toml(
+            "[bindings]\njump = [\"Space\"]\ninteract = [\"KeyE\"]\nability_3 = [\"KeyQ\"]\n",
+        )
+        .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let pad = GamepadFrame { triggers: [0.25, 0.75], ..GamepadFrame::default() };
+        let mut st = InputState::new();
+
+        // Frame 1: Space, E and Q go down: press edges and held states are both set.
+        st.press("Space", true);
+        st.press("KeyE", true);
+        st.press("KeyQ", true);
+        let first = player_input(&map, &st, &pad, (0.0, 0.0), 0.0, 1.0 / 60.0);
+        assert!(first.jump && first.jump_held);
+        assert!(first.interact && first.interact_held);
+        assert!(first.abilities[2] && first.abilities_held[2]);
+        assert_eq!(first.abilities_held.iter().filter(|&&b| b).count(), 1);
+        assert_eq!(first.triggers, [0.25, 0.75], "trigger axes come from the pad frame");
+        st.end_frame();
+
+        // Frame 2: still down. The edges are gone, the held states stay.
+        let second = player_input(&map, &st, &pad, (0.0, 0.0), 0.0, 1.0 / 60.0);
+        assert!(!second.jump && second.jump_held);
+        assert!(!second.interact && second.interact_held);
+        assert!(!second.abilities[2] && second.abilities_held[2]);
+        st.end_frame();
+
+        // Frame 3: released. Nothing is held.
+        st.release("Space");
+        st.release("KeyE");
+        st.release("KeyQ");
+        let third = player_input(&map, &st, &GamepadFrame::default(), (0.0, 0.0), 0.0, 1.0 / 60.0);
+        assert!(!third.jump && !third.jump_held && !third.interact_held);
+        assert_eq!(third.abilities_held, [false; manifold_gameplay::ABILITY_SLOTS]);
+        assert_eq!(third.triggers, [0.0, 0.0]);
     }
 }
