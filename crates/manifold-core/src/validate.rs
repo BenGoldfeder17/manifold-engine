@@ -195,7 +195,9 @@ fn list_text(values: &[f32]) -> String {
 
 /// Every non-finite (NaN or infinite) number in `world` that would corrupt geometry, lighting or
 /// placement, one readable message each (at most 200): cell floor/ceiling planes (`z`, `gx`,
-/// `gy`) and edge lifts `dz`; the spawn pose (`x`, `y`, `yaw`); actor, NPC (and NPC waypoint)
+/// `gy`), edge lifts `dz` and floor blends (a blend that fails
+/// [`FloorBlend::check`](crate::world::FloorBlend::check), which the GPU would draw as no blend:
+/// a non-finite `angle`, `offset` or `width`, or a `width` outside `0..=0.5`); the spawn pose (`x`, `y`, `yaw`); actor, NPC (and NPC waypoint)
 /// poses with `z_offset`, `scale`, `pitch`, `roll`; dynamic light `pos`, `color`, `intensity`,
 /// `radius`, `flicker`, `spot_dir`, `spot_cos`; trigger `pos`/`radius`; force field
 /// `pos`/`radius`/`height`/`strength`/`direction`; constraint `anchor_pos`; `kill_z`; every
@@ -206,8 +208,8 @@ fn list_text(values: &[f32]) -> String {
 /// the bad number, e.g. `cell 12: floor plane has a non-finite value (z=NaN, gx=0, gy=0)` or
 /// `actor 'lantern': pose has a non-finite value (x=NaN, y=0.5, ...)`. [`validate`] reports every
 /// one of them as an error; game code that builds a world in Rust can call this right after
-/// [`WorldBuilder::finish`](crate::builder::WorldBuilder::finish). Range checks (huge but finite
-/// values) and mesh or texture data are not part of it.
+/// [`WorldBuilder::finish`](crate::builder::WorldBuilder::finish). Other range checks (huge but
+/// finite values) and mesh or texture data are not part of it.
 pub fn non_finite_values(world: &World) -> Vec<String> {
     let mut out = Vec::new();
     let mut push = |msg: String| {
@@ -231,6 +233,11 @@ pub fn non_finite_values(world: &World) -> Vec<String> {
                     edge.dz
                 ));
             }
+        }
+        if let Some(blend) = &c.floor_blend
+            && let Err(msg) = blend.check()
+        {
+            push(format!("cell {ci}: {msg}"));
         }
     }
 
