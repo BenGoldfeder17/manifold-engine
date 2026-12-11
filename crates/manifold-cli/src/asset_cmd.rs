@@ -659,6 +659,8 @@ fn cmd_asset_preview(args: &[String]) -> Result<(), String> {
             post: session.post,
             hud: None,
             hud_overlay_rgba: None,
+            hud_overlay_revision: None,
+            hud_overlay_dirty: None,
             reset_history: frame == 0,
             view_player: 0,
         };

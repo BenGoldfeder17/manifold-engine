@@ -215,6 +215,13 @@ pub struct FrameScene<'a> {
     /// Optional pre-rendered `output_w x output_h x 4` RGBA8 UI overlay (from `manifold-ui`).
     /// When set, composites directly instead of calling `draw_hud_rgba`.
     pub hud_overlay_rgba: Option<&'a [u8]>,
+    /// Revision of `hud_overlay_rgba` (e.g. `UiController::overlay_revision`): the renderer
+    /// skips the upload when its overlay texture already holds this revision, and uploads only
+    /// `hud_overlay_dirty` when it holds the one before. `None` uploads the overlay every frame.
+    pub hud_overlay_revision: Option<u64>,
+    /// Rectangles `[x, y, w, h]` of `hud_overlay_rgba` changed since revision - 1 (e.g.
+    /// `UiController::overlay_dirty_rects`); `None` = all of it.
+    pub hud_overlay_dirty: Option<&'a [[u32; 4]]>,
     pub reset_history: bool,
     /// Local player whose view this is (split-screen; 0 otherwise): sprites owned by this
     /// player (`SpriteInst::owner`, e.g. its own body) are skipped right in front of the
@@ -239,6 +246,8 @@ impl Default for FrameScene<'_> {
             post: PostEffectsState::default(),
             hud: None,
             hud_overlay_rgba: None,
+            hud_overlay_revision: None,
+            hud_overlay_dirty: None,
             reset_history: false,
             view_player: 0,
         }
@@ -397,6 +406,9 @@ struct RenderTargets {
     hud_tex: wgpu::Texture,
     hud_tex_view: wgpu::TextureView,
     hud_cpu_buf: Vec<u8>,
+    /// `FrameScene::hud_overlay_revision` of the overlay `hud_tex` holds (`None`: unknown, or
+    /// drawn by the renderer itself).
+    hud_revision: Option<u64>,
 }
 
 impl RenderTargets {
@@ -536,7 +548,32 @@ impl RenderTargets {
             hud_tex,
             hud_tex_view,
             hud_cpu_buf: vec![0u8; (ow * oh * 4) as usize],
+            hud_revision: None,
         }
+    }
+
+    /// Upload the rectangle `[x, y, w, h]` (inside the overlay) of `hud_cpu_buf` to `hud_tex`.
+    fn write_hud_rect(&self, queue: &wgpu::Queue, [x, y, w, h]: [u32; 4]) {
+        let row_px = self.output_size.0 as u64;
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.hud_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x, y, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            &self.hud_cpu_buf,
+            wgpu::TexelCopyBufferLayout {
+                offset: (y as u64 * row_px + x as u64) * 4,
+                bytes_per_row: Some(self.output_size.0 * 4),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
     }
 }
 
@@ -651,6 +688,8 @@ pub struct Renderer {
     /// `[x, y, w, h]` of the target the present pass draws into while
     /// [`Renderer::render_frame_in_rect`] runs (`None`: the whole target, cleared first).
     present_rect: Option<[u32; 4]>,
+    /// HUD overlay uploads so far: full, partial, skipped ([`Renderer::hud_overlay_uploads`]).
+    hud_overlay_uploads: (u64, u64, u64),
 }
 
 impl Renderer {
@@ -1108,6 +1147,7 @@ impl Renderer {
             frame_index: 0,
             prev_camera: None,
             present_rect: None,
+            hud_overlay_uploads: (0, 0, 0),
         }
     }
 
@@ -1494,6 +1534,15 @@ impl Renderer {
         self.upscaler.active_upscaler()
     }
 
+    /// HUD overlay texture uploads so far, as `(full, partial, skipped)`: an overlay with a
+    /// [`FrameScene::hud_overlay_revision`] is skipped when the texture already holds that
+    /// revision, and uploaded only in its [`FrameScene::hud_overlay_dirty`] rectangles when the
+    /// texture holds the revision before; everything else (including the built-in HUD) is a
+    /// full upload.
+    pub fn hud_overlay_uploads(&self) -> (u64, u64, u64) {
+        self.hud_overlay_uploads
+    }
+
     /// [`Renderer::render_frame`] into the rectangle `rect = [x, y, width, height]` of
     /// `target_view` (split-screen: one renderer per view, each with its own history), leaving
     /// the rest of the target as it was. The frame is rendered at `config.output_size` and
@@ -1768,41 +1817,58 @@ impl Renderer {
 
         let targets = self.targets.as_mut().unwrap();
 
-        // Update HUD overlay RGBA8 texture (`manifold-ui` pre-rendered buffer or built-in `draw_hud_rgba`)
+        // Update HUD overlay RGBA8 texture (`manifold-ui` pre-rendered buffer or built-in `draw_hud_rgba`).
+        // An overlay with a revision is not uploaded again while the texture holds that revision,
+        // and only its changed rectangles are uploaded when the texture holds the one before.
+        let full_rect = [0, 0, out_sz.0, out_sz.1];
         if let Some(overlay) = scene.hud_overlay_rgba
             && overlay.len() == targets.hud_cpu_buf.len()
         {
-            targets.hud_cpu_buf.copy_from_slice(overlay);
-        } else if let Some(hud) = scene.hud {
-            draw_hud_rgba(
-                hud,
-                scene.post.profile,
-                &mut targets.hud_cpu_buf,
-                out_sz.0,
-                out_sz.1,
-            );
+            let revision = scene.hud_overlay_revision;
+            let previous = revision.and_then(|r| r.checked_sub(1));
+            if revision.is_some() && revision == targets.hud_revision {
+                self.hud_overlay_uploads.2 += 1;
+            } else if let Some(rects) = scene.hud_overlay_dirty
+                && previous.is_some()
+                && previous == targets.hud_revision
+            {
+                for &[x, y, w, h] in rects {
+                    // Clamped to the overlay; empty rectangles upload nothing.
+                    let (x0, y0) = (x.min(out_sz.0), y.min(out_sz.1));
+                    let (x1, y1) = (x.saturating_add(w).min(out_sz.0), y.saturating_add(h).min(out_sz.1));
+                    if x0 >= x1 || y0 >= y1 {
+                        continue;
+                    }
+                    for row in y0 as usize..y1 as usize {
+                        let a = (row * out_sz.0 as usize + x0 as usize) * 4;
+                        let b = (row * out_sz.0 as usize + x1 as usize) * 4;
+                        targets.hud_cpu_buf[a..b].copy_from_slice(&overlay[a..b]);
+                    }
+                    targets.write_hud_rect(queue, [x0, y0, x1 - x0, y1 - y0]);
+                }
+                self.hud_overlay_uploads.1 += 1;
+            } else {
+                targets.hud_cpu_buf.copy_from_slice(overlay);
+                targets.write_hud_rect(queue, full_rect);
+                self.hud_overlay_uploads.0 += 1;
+            }
+            targets.hud_revision = revision;
         } else {
-            targets.hud_cpu_buf.fill(0);
+            if let Some(hud) = scene.hud {
+                draw_hud_rgba(
+                    hud,
+                    scene.post.profile,
+                    &mut targets.hud_cpu_buf,
+                    out_sz.0,
+                    out_sz.1,
+                );
+            } else {
+                targets.hud_cpu_buf.fill(0);
+            }
+            targets.write_hud_rect(queue, full_rect);
+            self.hud_overlay_uploads.0 += 1;
+            targets.hud_revision = None;
         }
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &targets.hud_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &targets.hud_cpu_buf,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(out_sz.0 * 4),
-                rows_per_image: Some(out_sz.1),
-            },
-            wgpu::Extent3d {
-                width: out_sz.0,
-                height: out_sz.1,
-                depth_or_array_layers: 1,
-            },
-        );
 
         // Pass 1: G-Buffer Primary Ray Trace
         let gbuf_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
