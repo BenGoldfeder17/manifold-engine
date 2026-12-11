@@ -108,6 +108,7 @@ Run `manifold <SUBCOMMAND> --help` for a subcommand's options.
 const WORLD_FLAGS: &str = "\
 WORLD SOURCE (default: a procedural Euclidean facility):
   --blueprint <file.toml|.ron|.json>   Level blueprint to load
+  --world <file.ron|.json>   World saved by game code (World::to_ron_string)
   --archetype <euclidean|backrooms|hybrid>  Procedural archetype (alias --template)
   --seed <u64>  --tier <u32>           Procedural seed and depth tier
   --post <clean|cinematic|camcorder|scifi>  Override the post-process profile";
@@ -405,6 +406,7 @@ fn cmd_levels(args: &[String]) -> Result<(), String> {
 
 fn load_world_from_flags(args: &[String]) -> Result<(World, PostProfile), String> {
     let mut blueprint_path: Option<PathBuf> = None;
+    let mut world_path: Option<PathBuf> = None;
     let mut archetype = LevelArchetype::EuclideanFacility;
     let mut seed = 42u64;
     let mut tier = 1u32;
@@ -415,6 +417,10 @@ fn load_world_from_flags(args: &[String]) -> Result<(World, PostProfile), String
         match args[i].as_str() {
             "--blueprint" if i + 1 < args.len() => {
                 blueprint_path = Some(PathBuf::from(&args[i + 1]));
+                i += 1;
+            }
+            "--world" if i + 1 < args.len() => {
+                world_path = Some(PathBuf::from(&args[i + 1]));
                 i += 1;
             }
             "--archetype" | "--template" if i + 1 < args.len() => {
@@ -445,6 +451,14 @@ fn load_world_from_flags(args: &[String]) -> Result<(World, PostProfile), String
             _ => {}
         }
         i += 1;
+    }
+
+    if let Some(path) = world_path {
+        if blueprint_path.is_some() {
+            return Err("use one of --world and --blueprint, not both".into());
+        }
+        let world = read_world_file(&path)?;
+        return Ok((world, post_override.unwrap_or(PostProfile::CleanModern)));
     }
 
     if let Some(path) = blueprint_path {
@@ -478,6 +492,30 @@ fn load_world_from_flags(args: &[String]) -> Result<(World, PostProfile), String
         seed,
     });
     Ok((world, post_override.unwrap_or(default_profile)))
+}
+
+/// Read a world file written by game code: `.ron` ([`World::from_ron_str`]) or `.json`
+/// ([`World::from_json_str`]); any other extension is an error naming the two.
+fn read_world_file(path: &Path) -> Result<World, String> {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext != "ron" && ext != "json" {
+        return Err(format!(
+            "world file '{}' must end in .ron or .json",
+            path.display()
+        ));
+    }
+    let raw =
+        fs::read_to_string(path).map_err(|e| format!("cannot read '{}': {e}", path.display()))?;
+    let parsed = if ext == "ron" {
+        World::from_ron_str(&raw)
+    } else {
+        World::from_json_str(&raw)
+    };
+    parsed.map_err(|e| format!("'{}': {e}", path.display()))
 }
 
 fn parse_post_profile(s: &str) -> Result<PostProfile, String> {
@@ -1421,15 +1459,18 @@ fn cmd_new(args: &[String]) -> Result<(), String> {
 /// loudly instead of being skipped.
 const PLAYTEST_SCHEMA: &str = r#"PLAYTEST SCRIPT SCHEMA (`manifold playtest --script <file.toml>`)
 
-A playtest loads one level blueprint into a GameSession (the engine's built-in gameplay; a
-game crate's own Rust logic is not run), plays the steps in order, then checks the [expect]
-assertions. It prints a JSON report on stdout and exits 1 if any assertion fails. Unknown keys
-are errors.
+A playtest loads one level (a blueprint, or a world file saved by game code) into a
+GameSession (the engine's built-in gameplay; a game crate's own Rust logic is not run), plays
+the steps in order, then checks the [expect] assertions. It prints a JSON report on stdout and
+exits 1 if any assertion fails. Unknown keys are errors.
 
 Top level:
   name      = "..."            required, report title
-  blueprint = "path.toml"      required; .toml/.ron/.json, found relative to the working
-                               directory, the script's folder, or up to 3 folders above it
+  blueprint = "path.toml"      the level blueprint; .toml/.ron/.json, found relative to the
+                               working directory, the script's folder, or up to 3 folders above it
+  world     = "path.ron"       instead of blueprint: a world file (.ron/.json) written with
+                               World::to_ron_string / to_json_string, found the same way and
+                               played with the clean post profile; set exactly one of the two
   dt        = 0.0166667        optional seconds per frame (default 1/60, clamped 1/240..0.05)
 
 [[steps]]                      zero or more, run in order; every key optional
@@ -1485,7 +1526,12 @@ Top level:
 #[serde(deny_unknown_fields)]
 struct PlaytestScript {
     name: String,
-    blueprint: String,
+    /// Level blueprint; exactly one of `blueprint` and `world` is set.
+    #[serde(default)]
+    blueprint: Option<String>,
+    /// World file written by game code (`.ron` / `.json`, see `World::to_ron_string`).
+    #[serde(default)]
+    world: Option<String>,
     #[serde(default = "default_playtest_dt")]
     dt: f32,
     #[serde(default)]
@@ -1754,26 +1800,53 @@ fn run_playtest(
     let script = parse_playtest_script(&raw_script)
         .map_err(|e| format!("invalid playtest script '{}': {e}", script_path.display()))?;
 
-    let bp_path = resolve_playtest_blueprint(&script_path, &script.blueprint)?;
-    let bp_raw = fs::read_to_string(&bp_path)
-        .map_err(|e| format!("cannot read blueprint '{}': {e}", bp_path.display()))?;
-    let ext = bp_path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let bp = if ext == "ron" {
-        LevelBlueprint::from_ron_str(&bp_raw)?
-    } else if ext == "json" {
-        LevelBlueprint::from_json_str(&bp_raw)?
-    } else {
-        LevelBlueprint::from_toml_str(&bp_raw)?
+    let (level_path, world, post_profile) = match (&script.blueprint, &script.world) {
+        (Some(bp_ref), None) => {
+            let bp_path = resolve_playtest_blueprint(script_path, bp_ref)?;
+            let bp_raw = fs::read_to_string(&bp_path)
+                .map_err(|e| format!("cannot read blueprint '{}': {e}", bp_path.display()))?;
+            let ext = bp_path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let bp = if ext == "ron" {
+                LevelBlueprint::from_ron_str(&bp_raw)?
+            } else if ext == "json" {
+                LevelBlueprint::from_json_str(&bp_raw)?
+            } else {
+                LevelBlueprint::from_toml_str(&bp_raw)?
+            };
+            let world = bp.compile()?;
+            (bp_path, world, bp.post_profile)
+        }
+        (None, Some(world_ref)) => {
+            let world_path = resolve_playtest_blueprint(script_path, world_ref).map_err(|_| {
+                format!(
+                    "playtest world '{}' not found relative to cwd or '{}'",
+                    world_ref,
+                    script_path.display()
+                )
+            })?;
+            let world = read_world_file(&world_path)?;
+            (world_path, world, PostProfile::CleanModern)
+        }
+        (Some(_), Some(_)) => {
+            return Err(format!(
+                "playtest script '{}' sets both `blueprint` and `world`; use one",
+                script_path.display()
+            ));
+        }
+        (None, None) => {
+            return Err(format!(
+                "playtest script '{}' needs a level: `blueprint = \"...\"` or `world = \"...\"`",
+                script_path.display()
+            ));
+        }
     };
-    let post_profile = bp.post_profile;
-    let world = bp.compile()?;
 
-    // Discover assets dir near blueprint or cwd
-    let assets_dir = bp_path
+    // Discover assets dir near the level file or cwd
+    let assets_dir = level_path
         .parent()
         .and_then(|p| p.parent())
         .filter(|p| p.join("assets.toml").is_file() || p.join("meshes").is_dir())
