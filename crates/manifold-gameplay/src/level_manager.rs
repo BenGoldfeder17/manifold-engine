@@ -908,7 +908,7 @@ impl LevelManager {
             audio_center.play_ui(&sfx, 1.0);
         }
         for p in self.pending_audio.positional_sfx.drain(..) {
-            audio_center.play_sfx(&p.slug, p.pan, p.distance, p.gain);
+            audio_center.play_sfx_pitched(&p.slug, p.pan, p.distance, p.gain, p.pitch);
         }
         // Score work of this frame (and, without a level change, what was taken earlier).
         commands.append(&mut self.session.audio.commands);

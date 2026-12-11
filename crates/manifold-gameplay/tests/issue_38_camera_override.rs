@@ -140,6 +140,7 @@ fn sounds_are_heard_from_the_camera() {
         sound: "radio_loop".into(),
         gain: 1.0,
         radius: 2.0,
+        ..AudioEmitterDef::default()
     });
     let frames = s.audio_emitter_frames(false, &|_| true);
     assert!((frames[0].gain - 1.0).abs() < 0.01, "emitter at the camera heard at gain {}", frames[0].gain);

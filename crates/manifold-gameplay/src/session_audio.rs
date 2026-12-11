@@ -32,8 +32,9 @@ pub enum AudioCommand {
     /// Fire a stinger.
     Stinger(String),
     /// Play a palette sound (or a clip by slug), already resolved relative to the listener
-    /// ([`GameSession::listener_pose`]).
-    Sound { name: String, pan: f32, distance: f32, gain: f32, spatial: bool },
+    /// ([`GameSession::listener_pose`]). `pitch` is the playback rate (`1` as recorded, `2` an
+    /// octave up and twice as fast; the Audio Center clamps it to `0.25..=4.0`).
+    Sound { name: String, pan: f32, distance: f32, gain: f32, spatial: bool, pitch: f32 },
 }
 
 /// A looping sound placed in the world (a radio, a machine), heard through portals.
@@ -48,8 +49,18 @@ pub struct AudioEmitterDef {
     /// Looping clip slug.
     pub sound: String,
     pub gain: f32,
+    /// Playback rate: `1` as recorded, `2` an octave up and twice as fast (an engine note
+    /// following RPM). Clamped by the Audio Center to `0.25..=4.0`; NaN plays at `1`.
+    pub pitch: f32,
     /// Not heard beyond this many cells (path distance through portals).
     pub radius: f32,
+}
+
+impl Default for AudioEmitterDef {
+    /// Empty id and sound in cell 0 at `[0.5, 0.5, 0.0]`, gain 1, pitch 1, radius 8 cells.
+    fn default() -> Self {
+        AudioEmitterDef { id: String::new(), cell: 0, pos: [0.5, 0.5, 0.0], sound: String::new(), gain: 1.0, pitch: 1.0, radius: 8.0 }
+    }
 }
 
 /// A game event seen this frame, for palette sounds and score bindings.
@@ -170,12 +181,20 @@ impl GameSession {
 
     /// Play sound `name` (a palette entry or a clip slug) centred.
     pub fn play_sound_event(&mut self, name: &str, gain: f32) {
+        self.play_sound_event_pitched(name, gain, 1.0);
+    }
+
+    /// [`GameSession::play_sound_event`] at playback rate `pitch` (`2` = an octave up and twice
+    /// as fast; clamped to `0.25..=4.0` when played): a centred sound such as an engine note
+    /// heard from inside the vehicle.
+    pub fn play_sound_event_pitched(&mut self, name: &str, gain: f32, pitch: f32) {
         self.audio.commands.push(AudioCommand::Sound {
             name: name.to_string(),
             pan: 0.0,
             distance: 0.0,
             gain,
             spatial: false,
+            pitch,
         });
     }
 
@@ -186,6 +205,12 @@ impl GameSession {
     /// most [`crate::MAX_SFX_RANGE`], in straight-line distance. Returns false (and queues
     /// nothing) when the listener cannot hear the spot.
     pub fn play_sound_event_at(&mut self, cell: CellId, pos: [f32; 3], name: &str, gain: f32) -> bool {
+        self.play_sound_event_at_pitched(cell, pos, name, gain, 1.0)
+    }
+
+    /// [`GameSession::play_sound_event_at`] at playback rate `pitch` (as for
+    /// [`GameSession::play_sound_event_pitched`]); heard within the same range.
+    pub fn play_sound_event_at_pitched(&mut self, cell: CellId, pos: [f32; 3], name: &str, gain: f32, pitch: f32) -> bool {
         if (cell as usize) >= self.world.len() {
             return false;
         }
@@ -200,6 +225,7 @@ impl GameSession {
             distance: cue.distance,
             gain,
             spatial: true,
+            pitch,
         });
         true
     }
@@ -215,6 +241,14 @@ impl GameSession {
         let n = self.audio.emitters.len();
         self.audio.emitters.retain(|e| e.id != id);
         self.audio.emitters.len() != n
+    }
+
+    /// The emitter with id `id`, to move it or change its gain, pitch or radius in place (it
+    /// keeps its loop and glides to the new gain and pan); `None` when there is no such emitter.
+    /// Changing `sound` restarts it as re-adding would; to change `id`, remove it and add it
+    /// again. Actor emitters are not listed here.
+    pub fn audio_emitter_mut(&mut self, id: &str) -> Option<&mut AudioEmitterDef> {
+        self.audio.emitters.iter_mut().find(|e| e.id == id)
     }
 
     /// Emitters added at runtime.
@@ -395,8 +429,7 @@ impl GameSession {
                         cell: a.pose.cell,
                         pos: [a.pose.x, a.pose.y, a.z_offset],
                         sound,
-                        gain: 1.0,
-                        radius: 8.0,
+                        ..AudioEmitterDef::default()
                     });
                 }
             }
@@ -415,7 +448,7 @@ impl GameSession {
                     Some(c) => (0.0, c.pan),
                     None => (0.0, 0.0),
                 };
-                EmitterFrame { id: e.id.clone(), sound: e.sound.clone(), gain, pan }
+                EmitterFrame { id: e.id.clone(), sound: e.sound.clone(), gain, pan, pitch: e.pitch }
             })
             .collect()
     }
@@ -473,11 +506,11 @@ pub fn apply_audio_command(ac: &mut AudioCenter, cmd: &AudioCommand) {
         AudioCommand::SetStateNow(s, f) => ac.set_music_state_now(s, *f),
         AudioCommand::SetParam(p, v) => ac.set_param(p, *v),
         AudioCommand::Stinger(s) => ac.fire_stinger(s),
-        AudioCommand::Sound { name, pan, distance, gain, spatial } => {
+        AudioCommand::Sound { name, pan, distance, gain, spatial, pitch } => {
             let known = if *spatial {
-                ac.play_event_at(name, *pan, *distance, *gain)
+                ac.play_event_at_pitched(name, *pan, *distance, *gain, *pitch)
             } else {
-                ac.play_event(name, *gain)
+                ac.play_event_pitched(name, *gain, *pitch)
             };
             if known { Ok(()) } else { Err(format!("unknown sound '{name}' (not in the palette and not a clip)")) }
         }

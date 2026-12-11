@@ -136,6 +136,11 @@ pub fn audible_distance(gain: f32) -> f32 {
     ((gain / MIN_AUDIBLE_GAIN - 1.0) / ROLLOFF).sqrt()
 }
 
+/// A playback-rate multiplier as the mixer uses it: clamped to `0.25..=4.0`, NaN -> `1.0`.
+pub(crate) fn clamp_pitch(pitch: f32) -> f32 {
+    if pitch.is_nan() { 1.0 } else { pitch.clamp(0.25, 4.0) }
+}
+
 #[derive(Clone, Debug)]
 struct ActiveVoice {
     kind: SoundKind,
@@ -750,9 +755,18 @@ impl AudioCenter {
     /// Play a named SFX or UI asset by slug with explicit pan (`-1..1`), distance, and gain
     /// multiplier. A palette entry with that name plays instead when there is one.
     pub fn play_sfx(&mut self, slug: &str, pan: f32, distance: f32, gain: f32) -> bool {
+        self.play_sfx_pitched(slug, pan, distance, gain, 1.0)
+    }
+
+    /// [`AudioCenter::play_sfx`] at playback rate `pitch`: `2.0` plays an octave up and twice
+    /// as fast, `0.5` an octave down and twice as long. Clamped to `0.25..=4.0`; NaN plays as
+    /// recorded. It multiplies the entry's own random pitch variation (and a palette entry's
+    /// `pitch`).
+    pub fn play_sfx_pitched(&mut self, slug: &str, pan: f32, distance: f32, gain: f32, pitch: f32) -> bool {
+        let pitch = clamp_pitch(pitch);
         if self.palette.is_some() {
             let bus = self.entry(slug).map(|e| e.bus).unwrap_or(AudioBus::Sfx);
-            if self.palette_play(slug, bus, pan, distance, gain, true).is_some() {
+            if self.palette_play(slug, bus, pan, distance, gain, true, pitch).is_some() {
                 return true;
             }
         }
@@ -768,6 +782,7 @@ impl AudioCenter {
             },
             entry.bus,
             entry.pitch_variance,
+            pitch,
         );
         true
     }
@@ -775,7 +790,7 @@ impl AudioCenter {
     /// Play a non-spatialized centered 2D UI sound effect by slug (gently ducking music). A
     /// palette entry with that name plays instead when there is one (its `duck` applies).
     pub fn play_ui(&mut self, slug: &str, gain: f32) -> bool {
-        if self.palette.is_some() && self.palette_play(slug, AudioBus::Ui, 0.0, 0.0, gain, false).is_some() {
+        if self.palette.is_some() && self.palette_play(slug, AudioBus::Ui, 0.0, 0.0, gain, false, 1.0).is_some() {
             return true;
         }
         let Some(entry) = self.entry(slug).cloned() else {
@@ -791,6 +806,7 @@ impl AudioCenter {
             },
             AudioBus::Ui,
             0.0,
+            1.0,
         );
         true
     }
@@ -813,7 +829,7 @@ impl AudioCenter {
             };
             if let Some(cue) = hear(world, &listener, &at, 16) {
                 let bus = self.entry(slug).map(|e| e.bus).unwrap_or(AudioBus::Sfx);
-                self.palette_play(slug, bus, cue.pan, cue.distance, gain, true);
+                self.palette_play(slug, bus, cue.pan, cue.distance, gain, true, 1.0);
             }
             return true;
         }
@@ -827,7 +843,7 @@ impl AudioCenter {
             gain: gain * entry.default_gain,
         };
         if let Some(cue) = hear(world, &listener, &raw, 16) {
-            self.trigger_with_bus(cue, entry.bus, entry.pitch_variance);
+            self.trigger_with_bus(cue, entry.bus, entry.pitch_variance, 1.0);
         }
         true
     }
@@ -845,6 +861,7 @@ impl AudioCenter {
             },
             bus,
             pitch_var,
+            1.0,
         );
     }
 
@@ -918,7 +935,8 @@ impl AudioCenter {
         }
     }
 
-    fn trigger_with_bus(&mut self, cue: SoundCue, bus: AudioBus, pitch_variance: f32) {
+    /// `pitch` is the caller's playback rate (already clamped); it multiplies the jitter.
+    fn trigger_with_bus(&mut self, cue: SoundCue, bus: AudioBus, pitch_variance: f32, pitch: f32) {
         let atten = if bus == AudioBus::Ui {
             1.0
         } else {
@@ -953,14 +971,18 @@ impl AudioCenter {
                 .map(|c| c.duration_secs_f64())
                 .unwrap_or(0.5),
         };
+        let rate = jitter * pitch;
+        // A pitched clip lasts exactly its length at that rate (a short clip played fast must
+        // not hold its last sample); unpitched voices keep their 50 ms minimum.
+        let min_dur = if pitch == 1.0 { 0.05 } else { 1.0e-3 };
         self.push_voice(ActiveVoice {
             kind: cue.kind,
             bus,
             pan: cue.pan.clamp(-1.0, 1.0),
             gain: eff_gain,
-            pitch: jitter,
+            pitch: rate,
             age: 0.0,
-            duration: (base_dur / jitter as f64).max(0.05),
+            duration: (base_dur / rate as f64).max(min_dur),
             tag: NO_TAG,
             music_cue: false,
         });
@@ -1460,6 +1482,13 @@ impl AudioEngine {
     pub fn play_sfx(&self, slug: &str, pan: f32, distance: f32, gain: f32) {
         self.with_center(|ac| {
             ac.play_sfx(slug, pan, distance, gain);
+        });
+    }
+
+    /// [`AudioCenter::play_sfx_pitched`] on the live center.
+    pub fn play_sfx_pitched(&self, slug: &str, pan: f32, distance: f32, gain: f32, pitch: f32) {
+        self.with_center(|ac| {
+            ac.play_sfx_pitched(slug, pan, distance, gain, pitch);
         });
     }
 

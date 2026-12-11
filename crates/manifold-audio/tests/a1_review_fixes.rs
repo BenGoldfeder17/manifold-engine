@@ -310,7 +310,7 @@ fn stop_music_and_a_level_load_drop_waiting_stingers() {
 use manifold_audio::{EmitterFrame, MAX_EMITTERS};
 
 fn em(id: &str, sound: &str, gain: f32) -> EmitterFrame {
-    EmitterFrame { id: id.into(), sound: sound.into(), gain, pan: 0.0 }
+    EmitterFrame { id: id.into(), sound: sound.into(), gain, pan: 0.0, ..EmitterFrame::default() }
 }
 
 /// One game frame: update the emitters, then render 1/60 s.

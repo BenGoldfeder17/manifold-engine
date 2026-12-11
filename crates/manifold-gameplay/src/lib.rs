@@ -673,6 +673,9 @@ pub struct PositionalSfx {
     pub pan: f32,
     pub distance: f32,
     pub gain: f32,
+    /// Playback rate: `1` as recorded, `2` an octave up and twice as fast (clamped to
+    /// `0.25..=4.0` when played).
+    pub pitch: f32,
 }
 
 /// Restorable copy of everything a [`GameSession`] simulates (world edits, lighting, player,
@@ -2358,7 +2361,21 @@ impl GameSession {
             pan: cue.pan,
             distance: cue.distance,
             gain,
+            pitch: 1.0,
         });
+        true
+    }
+
+    /// [`GameSession::play_sfx_at`] at playback rate `pitch`: `2` plays an octave up and twice
+    /// as fast, `0.5` an octave down (an engine rev, a pitched impact). Clamped to `0.25..=4.0`
+    /// when played; NaN plays as recorded. Heard within the same range as `play_sfx_at`.
+    pub fn play_sfx_at_pitched(&mut self, cell: CellId, pos: [f32; 3], slug: &str, gain: f32, pitch: f32) -> bool {
+        if !self.play_sfx_at(cell, pos, slug, gain) {
+            return false;
+        }
+        if let Some(p) = self.queued_positional_sfx.last_mut() {
+            p.pitch = pitch;
+        }
         true
     }
 
@@ -4459,7 +4476,7 @@ pub trait ManifoldGame {
             audio.play_ui(&sfx, 1.0);
         }
         for p in sess.queued_positional_sfx.drain(..) {
-            audio.play_sfx(&p.slug, p.pan, p.distance, p.gain);
+            audio.play_sfx_pitched(&p.slug, p.pan, p.distance, p.gain, p.pitch);
         }
         let inputs = session_audio::audio_frame_inputs(sess, audio);
         audio.with_center(|ac| session_audio::apply_session_score_audio(sess, ac, &inputs));

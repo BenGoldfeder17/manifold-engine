@@ -198,6 +198,7 @@ fn emitters_are_heard_through_portals_and_fade_with_distance() {
         sound: "track_marble_classical_arp".into(),
         gain: 1.0,
         radius: 4.0,
+        ..AudioEmitterDef::default()
     });
     let mut game = StandardGame::new("t", session);
     let audio = AudioEngine::silent();
