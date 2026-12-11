@@ -321,8 +321,10 @@ impl GameSession {
     /// guest owned is closed, its view-model actors
     /// ([`ViewModelMount::player`](crate::ViewModelMount::player)) are removed,
     /// actors shown only in or hidden only from its view become visible in every view
-    /// ([`ViewVisibility::All`]), NPCs that followed it follow player 0, and its game camera
-    /// ([`GameSession::set_camera_override`]) is dropped.
+    /// ([`ViewVisibility::All`]), NPCs that followed it follow player 0, its game camera
+    /// ([`GameSession::set_camera_override`]) is dropped, and its
+    /// [`hud_custom_per_player`](GameSession::hud_custom_per_player) entry is removed (later
+    /// entries move down).
     pub fn remove_guest(&mut self, i: usize) -> Option<CharacterController> {
         if i == 0 || i > self.guests.len() {
             return None;
@@ -330,6 +332,9 @@ impl GameSession {
         let g = self.guests.remove(i - 1);
         if i - 1 < self.guest_prompts.len() {
             self.guest_prompts.remove(i - 1);
+        }
+        if i < self.hud_custom_per_player.len() {
+            self.hud_custom_per_player.remove(i);
         }
         if self.dialogue_player == i {
             self.dismiss_dialogue();

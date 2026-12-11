@@ -699,6 +699,8 @@ fn frame_scene<'a>(
         // The session HUD is player 0's; a guest's view shows only its overlay.
         hud: (view == 0).then_some(&sess.hud),
         hud_overlay_rgba: overlay,
+        hud_overlay_revision: None,
+        hud_overlay_dirty: None,
         reset_history,
         view_player: view as u8,
     }
@@ -2139,9 +2141,9 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
                             continue;
                         }
                         let (meshes, sprites) = sess.build_visual_entities_for_view(i);
-                        let (renderer, ui_rgba) = if i == 0 {
-                            let rgba = self.ui.render_rgba_cached(&ui_ctx, rect.w, rect.h);
-                            (&mut gpu.renderer, rgba)
+                        let (renderer, ui) = if i == 0 {
+                            let _ = self.ui.render_rgba_cached(&ui_ctx, rect.w, rect.h);
+                            (&mut gpu.renderer, &self.ui)
                         } else {
                             let Some((r, _)) = gpu.guest_views.get_mut(i - 1) else { continue };
                             let Some(ctx) = guest_ctxs.get(i - 1) else { continue };
@@ -2149,19 +2151,25 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
                             r.config = base_cfg;
                             let gui = &mut self.guest_uis[i - 1];
                             gui.dialogue_selected = self.ui.dialogue_selected;
-                            (r, gui.render_rgba_cached(ctx, rect.w, rect.h))
+                            let _ = gui.render_rgba_cached(ctx, rect.w, rect.h);
+                            (r, &*gui)
                         };
                         renderer.config.output_size = (rect.w, rect.h);
                         let show_ui = renderer.config.debug_view == DebugView::None || menu_open;
-                        let scene = frame_scene(
+                        let mut scene = frame_scene(
                             sess,
                             &meshes,
                             &sprites,
                             &dyn_lights,
-                            if show_ui { Some(ui_rgba) } else { None },
+                            if show_ui { ui.cached_overlay() } else { None },
                             level_switched,
                             i,
                         );
+                        if show_ui {
+                            // Upload only what changed since the overlay this renderer holds.
+                            scene.hud_overlay_revision = Some(ui.overlay_revision());
+                            scene.hud_overlay_dirty = ui.overlay_dirty_rects();
+                        }
                         renderer.render_frame_in_rect(&gpu.device, &gpu.queue, &mut enc, &view, rect.as_array(), &scene);
                     }
                 } else {
@@ -2171,16 +2179,21 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
                     let out_sz = gpu.renderer.config.output_size;
                     let show_ui = gpu.renderer.config.debug_view == DebugView::None
                         || self.ui.is_menu_open();
-                    let ui_rgba = self.ui.render_rgba_cached(&ui_ctx, out_sz.0, out_sz.1);
-                    let scene = frame_scene(
+                    let _ = self.ui.render_rgba_cached(&ui_ctx, out_sz.0, out_sz.1);
+                    let mut scene = frame_scene(
                         sess,
                         &meshes,
                         &sprites,
                         &dyn_lights,
-                        if show_ui { Some(ui_rgba) } else { None },
+                        if show_ui { self.ui.cached_overlay() } else { None },
                         level_switched,
                         0,
                     );
+                    if show_ui {
+                        // Upload only what changed since the overlay the renderer holds.
+                        scene.hud_overlay_revision = Some(self.ui.overlay_revision());
+                        scene.hud_overlay_dirty = self.ui.overlay_dirty_rects();
+                    }
                     gpu.renderer
                         .render_frame(&gpu.device, &gpu.queue, &mut enc, &view, &scene);
                 }

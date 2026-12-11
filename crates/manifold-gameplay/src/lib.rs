@@ -1352,11 +1352,18 @@ pub struct GameSession {
     pub queued_load_level: Option<String>,
     pub queued_checkpoint: bool,
     pub status: GameStatus,
+    /// The session belongs to a `LevelManager`: the built-in Game Over / Victory subtitles mention
+    /// `[F9]` / `[F6]`; set by `LevelManager` on every session it creates. Default `false`.
+    pub has_level_manager: bool,
     pub post: PostEffectsState,
     pub hud: HudState,
     /// Game-defined HUD elements (boss bars, score and wave counters, banners) drawn over the
     /// built-in HUD. The session never changes this list; the game owns it.
     pub hud_custom: Vec<UiCustomElement>,
+    /// Game-defined HUD elements for one local player each (`hud_custom_per_player[i]` is drawn in
+    /// player `i`'s view after the shared `hud_custom`). Missing entries mean none. The session never
+    /// changes it, except that `remove_guest(i)` removes entry `i`.
+    pub hud_custom_per_player: Vec<Vec<UiCustomElement>>,
     /// When set, replaces the built-in `CELL .. HP .. AMMO ..` status line, which
     /// [`GameSession::step`] otherwise rewrites every frame.
     pub status_line_override: Option<String>,
@@ -1534,9 +1541,11 @@ impl GameSession {
             queued_load_level: None,
             queued_checkpoint: false,
             status: GameStatus::Playing,
+            has_level_manager: false,
             post,
             hud,
             hud_custom: Vec::new(),
+            hud_custom_per_player: Vec::new(),
             status_line_override: None,
             rng: Rng::new(seed ^ 0xA5A5_5A5A),
             elapsed_secs: 0.0,
@@ -5052,7 +5061,9 @@ impl GameSession {
     /// [`GameSession::build_ui_context`] for player `player`'s view (split-screen HUD): that
     /// player's vitals, weapon, minimap, status line and interaction prompt; the conversation
     /// only in the HUD of the player who owns it ([`GameSession::dialogue_player`]). Messages,
-    /// objective, quests and inventory are shared. Panics when `player >= player_count()`.
+    /// objective, quests and inventory are shared. Custom elements: the shared
+    /// [`GameSession::hud_custom`] followed by [`GameSession::hud_custom_per_player`]`[player]`
+    /// (none when that entry is missing). Panics when `player >= player_count()`.
     pub fn build_ui_context_for_player(
         &self,
         player: usize,
@@ -5200,6 +5211,10 @@ impl GameSession {
             active_music,
             elapsed_secs: self.elapsed_secs,
             crosshair: self.hud.crosshair,
+            panels: self.hud.effective_panels(),
+            game_over_text: self.hud.game_over_text.clone(),
+            victory_text: self.hud.victory_text.clone(),
+            has_level_manager: self.has_level_manager,
             levels,
             settings,
             asset_stats: UiAssetStats {
@@ -5210,8 +5225,13 @@ impl GameSession {
                 active_actors: self.actors.iter().filter(|a| a.alive).count(),
                 cells: self.world.len(),
             },
-            custom: self.hud_custom.clone(),
-            hud_minimal: self.hud.minimal,
+            custom: {
+                let mut v = self.hud_custom.clone();
+                if let Some(own) = self.hud_custom_per_player.get(player) {
+                    v.extend(own.iter().cloned());
+                }
+                v
+            },
         }
     }
 

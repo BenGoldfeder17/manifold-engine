@@ -867,6 +867,8 @@ fn cmd_shot(args: &[String]) -> Result<(), String> {
             } else {
                 None
             },
+            hud_overlay_revision: None,
+            hud_overlay_dirty: None,
             reset_history: f == 0,
             view_player: 0,
         };
@@ -1113,6 +1115,8 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             post: session.post,
             hud: Some(&session.hud),
             hud_overlay_rgba: None,
+            hud_overlay_revision: None,
+            hud_overlay_dirty: None,
             reset_history: f == 0,
             view_player: 0,
         };
@@ -2233,6 +2237,8 @@ fn run_playtest(
                 post: session.post,
                 hud: Some(&session.hud),
                 hud_overlay_rgba: Some(&ui_rgba),
+                hud_overlay_revision: None,
+                hud_overlay_dirty: None,
                 reset_history: true,
                 view_player: 0,
             };

@@ -552,6 +552,7 @@ impl LevelManager {
         let (world, profile) = levels[start_idx].source.compile()?;
         let mut session = GameSession::new(world, assets.clone(), profile);
         session.hud.level = (start_idx + 1) as u32;
+        session.has_level_manager = true;
 
         let start_level_id = levels[start_idx].id.clone();
         let mut pending_audio = PendingAudioDirectives::default();
@@ -661,6 +662,7 @@ impl LevelManager {
         let mut session = GameSession::new(world, self.assets.clone(), profile);
         carry_local_players(&self.session, &mut session);
         session.hud.level = (idx + 1) as u32;
+        session.has_level_manager = true;
         session.seed_progress(
             &self.progress.collected_items,
             &self.progress.completed_quests,
@@ -739,6 +741,7 @@ impl LevelManager {
         let (world, profile) = desc.source.compile()?;
         let mut session = GameSession::new(world, self.assets.clone(), profile);
         session.hud.level = (self.current_index + 1) as u32;
+        session.has_level_manager = true;
         session.seed_progress(
             &self.progress.collected_items,
             &self.progress.completed_quests,
@@ -840,6 +843,7 @@ impl LevelManager {
             let mut session = GameSession::new(world, self.assets.clone(), profile);
             carry_local_players(&self.session, &mut session);
             session.hud.level = (self.current_index + 1) as u32;
+            session.has_level_manager = true;
             self.session = session;
         }
         self.respawn_timer = None;
