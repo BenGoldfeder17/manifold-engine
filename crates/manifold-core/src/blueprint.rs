@@ -256,6 +256,14 @@ pub struct BlueprintActorDef {
     pub audio_asset: Option<String>,
     #[serde(default)]
     pub tag: Option<String>,
+    /// Name shown in the interaction prompt and the `collected` / `activated` messages (default:
+    /// the id).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    /// Whole label of the interaction prompt, e.g. `"Hold to pet"` (default `Collect <name>` /
+    /// `Interact with <name>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interact_prompt: Option<String>,
     /// Interaction reach in cells (default 1.65); the player also needs a clear line to the actor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interact_radius: Option<f32>,
@@ -293,6 +301,8 @@ impl Default for BlueprintActorDef {
             mesh_asset: None,
             audio_asset: None,
             tag: None,
+            display_name: None,
+            interact_prompt: None,
             interact_radius: None,
             physics: ActorPhysicsDef::default(),
             stalker: StalkerTuning::default(),
@@ -930,6 +940,8 @@ impl LevelBlueprint {
                 mesh_asset: a.mesh_asset.clone(),
                 audio_asset: a.audio_asset.clone(),
                 tag: a.tag.clone(),
+                display_name: a.display_name.clone(),
+                interact_prompt: a.interact_prompt.clone(),
                 interact_radius: a.interact_radius,
                 physics: a.physics,
                 stalker: a.stalker.clone(),

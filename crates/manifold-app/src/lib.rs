@@ -1186,15 +1186,15 @@ impl<G: ManifoldGame> WindowRunner<G> {
             UiCommand::SaveCheckpoint => {
                 if let Some(mgr) = self.game.level_manager_mut() {
                     if mgr.save_checkpoint() {
-                        mgr.session_mut().show_message("CHECKPOINT SAVED [F5]", 2.2);
+                        mgr.session_mut().builtin_message("checkpoint_saved", &[], 2.2);
                         self.audio.play_ui("terminal_chime", 0.9);
                     } else {
-                        mgr.session_mut().show_message("CHECKPOINTS ARE SAVED ONLY WHILE PLAYING", 2.2);
+                        mgr.session_mut().builtin_message("checkpoint_refused", &[], 2.2);
                     }
                 } else {
                     self.game
                         .session_mut()
-                        .show_message("CHECKPOINTS NEED A LEVEL MANAGER", 2.2);
+                        .builtin_message("checkpoint_unavailable", &[], 2.2);
                 }
                 if !self.ui.is_menu_open() {
                     self.resume_from_menu();
@@ -1364,12 +1364,9 @@ impl<G: ManifoldGame> WindowRunner<G> {
                         next
                     })
                     .unwrap_or(false);
-                self.game.session_mut().show_message(
-                    if muted {
-                        "AUDIO CENTER: MUSIC MUTED [M]"
-                    } else {
-                        "AUDIO CENTER: MUSIC ACTIVE [M]"
-                    },
+                self.game.session_mut().builtin_message(
+                    if muted { "music_muted" } else { "music_unmuted" },
+                    &[],
                     2.0,
                 );
             }

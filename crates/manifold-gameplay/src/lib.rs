@@ -65,7 +65,7 @@ use manifold_ui::{
     UiNpcSummary, UiQuestSummary, UiRenderContext, UiSettingsSnapshot,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Device-independent per-frame player controls (from Keyboard/Mouse, Gamepad, or Playtest Script).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -426,6 +426,12 @@ pub struct Actor {
     pub scale: f32,
     pub mesh_asset: Option<String>,
     pub tag: Option<String>,
+    /// Name shown to the player (prompt, `collected` / `activated` messages, `shooter_name`);
+    /// `None` uses the id. From `ActorSpawnDef::display_name`. See [`Actor::display_label`].
+    pub display_name: Option<String>,
+    /// Whole label of the interaction prompt (e.g. `"Hold to pet"`); `None` = `Collect <name>` /
+    /// `Interact with <name>`. From `ActorSpawnDef::interact_prompt`.
+    pub interact_prompt: Option<String>,
     /// How near (cells, straight line in the player's view) the player must be to interact with
     /// this actor or be offered its prompt; a clear line from the player's eye to the actor is
     /// needed as well. From `ActorSpawnDef::interact_radius` (default
@@ -687,6 +693,8 @@ impl Actor {
             scale: def.scale,
             mesh_asset: def.mesh_asset.clone(),
             tag: def.tag.clone(),
+            display_name: def.display_name.clone(),
+            interact_prompt: def.interact_prompt.clone(),
             interact_radius: def
                 .interact_radius
                 .filter(|r| r.is_finite() && *r > 0.0)
@@ -713,6 +721,11 @@ impl Actor {
             view_model: None,
             view_visibility: ViewVisibility::All,
         }
+    }
+
+    /// The name the player sees: `display_name`, or the id when it is unset.
+    pub fn display_label(&self) -> String {
+        self.display_name.clone().unwrap_or_else(|| self.id.clone())
     }
 }
 
@@ -852,6 +865,144 @@ pub struct Particle {
     /// Colour multiplied into the particle's sprite (albedo and glow); white = as drawn.
     /// See [`GameSession::spawn_particle_burst_tinted`].
     pub tint: [f32; 3],
+}
+
+/// Keys of the engine's own HUD messages (see [`BuiltinMessages`]), with their default templates
+/// in [`BUILTIN_MESSAGE_DEFAULTS`].
+pub const BUILTIN_MESSAGE_KEYS: &[&str] = &[
+    "collected",
+    "activated",
+    "requires_item",
+    "quest_started",
+    "quest_completed",
+    "mirror_crossed",
+    "exit_reached",
+    "prop_launched",
+    "door_opened",
+    "door_locked_key",
+    "door_locked",
+    "hold_fire",
+    "hit_by",
+    "level_loaded",
+    "level_reloaded",
+    "checkpoint_restored",
+    "checkpoint_saved",
+    "checkpoint_refused",
+    "checkpoint_unavailable",
+    "music_muted",
+    "music_unmuted",
+];
+
+/// Default template of each key of [`BUILTIN_MESSAGE_KEYS`], in the same order.
+const BUILTIN_MESSAGE_DEFAULTS: &[&str] = &[
+    "COLLECTED {name}",
+    "ACTIVATED {name}",
+    "REQUIRES ITEM: {item}",
+    "QUEST STARTED: {title}",
+    "QUEST COMPLETED: {quest}",
+    "SPATIAL CHIRALITY INVERTED [MIRROR PORTAL]",
+    "EXIT REACHED - LEVEL COMPLETE",
+    "PROP LAUNCHED",
+    "OPENED DOOR '{door}'",
+    "LOCKED — REQUIRES '{item}'",
+    "LOCKED",
+    "HOLD FIRE — {name} IS {disposition}",
+    "{player}HIT BY {shooter} (-{damage} HP)",
+    "LOADED [{index}/{count}] {title}",
+    "HOT-RELOADED '{level}'",
+    "CHECKPOINT RESTORED",
+    "CHECKPOINT SAVED [F5]",
+    "CHECKPOINTS ARE SAVED ONLY WHILE PLAYING",
+    "CHECKPOINTS NEED A LEVEL MANAGER",
+    "AUDIO CENTER: MUSIC MUTED [M]",
+    "AUDIO CENTER: MUSIC ACTIVE [M]",
+];
+const _: () = assert!(BUILTIN_MESSAGE_KEYS.len() == BUILTIN_MESSAGE_DEFAULTS.len());
+
+/// Texts of the messages the engine shows by itself (pickups, doors, mirror crossings, the exit,
+/// level loads, checkpoints, ...), by key of [`BUILTIN_MESSAGE_KEYS`]. `{name}`-style placeholders
+/// are filled in when the message is shown. Messages a game or a blueprint rule shows
+/// ([`GameSession::show_message`], `ShowMessage` actions) are not built-in and never filtered.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BuiltinMessages {
+    /// `false`: no built-in message is shown (default `true`).
+    pub enabled: bool,
+    /// Replacement templates by key; an empty template hides that message.
+    pub overrides: BTreeMap<String, String>,
+}
+
+impl Default for BuiltinMessages {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            overrides: BTreeMap::new(),
+        }
+    }
+}
+
+impl BuiltinMessages {
+    fn check_key(key: &str) -> Result<(), String> {
+        if BUILTIN_MESSAGE_KEYS.contains(&key) {
+            Ok(())
+        } else {
+            Err(format!(
+                "unknown built-in message '{key}' (known: {})",
+                BUILTIN_MESSAGE_KEYS.join(", ")
+            ))
+        }
+    }
+
+    /// Replace the template of `key`. Unknown keys are an error listing the known ones.
+    pub fn set(&mut self, key: &str, template: impl Into<String>) -> Result<(), String> {
+        Self::check_key(key)?;
+        self.overrides.insert(key.to_string(), template.into());
+        Ok(())
+    }
+
+    /// Hide message `key` (same as `set(key, "")`).
+    pub fn hide(&mut self, key: &str) -> Result<(), String> {
+        self.set(key, "")
+    }
+
+    /// The template in use for `key` (override or default); `None` for an unknown key.
+    pub fn template(&self, key: &str) -> Option<&str> {
+        let i = BUILTIN_MESSAGE_KEYS.iter().position(|k| *k == key)?;
+        Some(
+            self.overrides
+                .get(key)
+                .map(String::as_str)
+                .unwrap_or(BUILTIN_MESSAGE_DEFAULTS[i]),
+        )
+    }
+}
+
+/// Fill `{name}` placeholders of `template` from `vars` in one pass: substituted text is never
+/// scanned again, and a placeholder not in `vars` stays as written.
+fn fill_message_template(template: &str, vars: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        let value = after.find('}').and_then(|close| {
+            let name = &after[..close];
+            vars.iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| (*v, close))
+        });
+        match value {
+            Some((v, close)) => {
+                out.push_str(v);
+                rest = &after[close + 1..];
+            }
+            None => {
+                out.push('{');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Identifies a decal placed with [`GameSession::place_decal`] or [`GameSession::stamp_decal`].
@@ -1099,6 +1250,9 @@ pub struct GameSession {
     pub max_thrown_orbs: usize,
     /// Seconds a thrown orb lives (default 12).
     pub thrown_orb_lifetime: f32,
+    /// Texts of the engine's own HUD messages: replace, hide or switch them off (see
+    /// [`BuiltinMessages`]). A [`LevelManager`] copies its table into each session it creates.
+    pub messages: BuiltinMessages,
     throw_cooldown: f32,
     /// Positional sound effects queued by [`GameSession::play_sfx_at`]; drained by
     /// [`ManifoldGame::sync_audio`] (or the [`LevelManager`]).
@@ -1245,6 +1399,7 @@ impl GameSession {
             sight_max_cells: 256,
             max_thrown_orbs: 8,
             thrown_orb_lifetime: 12.0,
+            messages: BuiltinMessages::default(),
             throw_cooldown: 0.0,
             queued_positional_sfx: Vec::new(),
             setup_warnings: Vec::new(),
@@ -1446,6 +1601,25 @@ impl GameSession {
         self.message_timer = duration_secs.max(0.5);
     }
 
+    /// Show built-in message `key` (one of [`BUILTIN_MESSAGE_KEYS`]) with `vars`
+    /// (`("name", "lantern")` fills `{name}`) for `secs`, unless [`GameSession::messages`] is
+    /// disabled or the key's template is empty. An unknown key shows nothing and is reported once
+    /// in [`GameSession::setup_warnings`].
+    pub fn builtin_message(&mut self, key: &str, vars: &[(&str, &str)], secs: f32) {
+        let Some(template) = self.messages.template(key) else {
+            let warning = format!("unknown built-in message '{key}'");
+            if !self.setup_warnings.contains(&warning) {
+                self.setup_warnings.push(warning);
+            }
+            return;
+        };
+        if !self.messages.enabled || template.is_empty() {
+            return;
+        }
+        let text = fill_message_template(template, vars);
+        self.show_message(text, secs);
+    }
+
     pub fn dismiss_dialogue(&mut self) {
         self.active_dialogue = None;
         self.active_npc_dialogue = None;
@@ -1554,7 +1728,8 @@ impl GameSession {
         if let Some(req) = &choice.require_item
             && !self.collected_items.contains(req)
         {
-            self.show_message(format!("REQUIRES ITEM: {}", req.to_ascii_uppercase()), 2.4);
+            let item = req.to_ascii_uppercase();
+            self.builtin_message("requires_item", &[("item", &item)], 2.4);
             self.queued_sfx.push("ui_back_whoosh".into());
             return false;
         }
@@ -2355,10 +2530,8 @@ impl GameSession {
                         });
                     }
                     self.hud.objective_text = objective;
-                    self.show_message(
-                        format!("QUEST STARTED: {}", title.to_ascii_uppercase()),
-                        3.4,
-                    );
+                    let title = title.to_ascii_uppercase();
+                    self.builtin_message("quest_started", &[("title", &title)], 3.4);
                     events_out.push(GameEvent::QuestStarted { quest_id });
                 }
                 RuleAction::CompleteQuest {
@@ -2380,10 +2553,8 @@ impl GameSession {
                     if let Some(item) = reward_item {
                         self.collected_items.insert(item);
                     }
-                    self.show_message(
-                        format!("QUEST COMPLETED: {}", quest_id.to_ascii_uppercase()),
-                        3.6,
-                    );
+                    let quest = quest_id.to_ascii_uppercase();
+                    self.builtin_message("quest_completed", &[("quest", &quest)], 3.6);
                     events_out.push(GameEvent::QuestCompleted { quest_id });
                 }
                 RuleAction::SetNpcBehavior { npc_id, behavior } => {
@@ -2440,15 +2611,21 @@ impl GameSession {
     }
 
     /// Display name of a projectile's owner for HUD messages: an NPC's name for `"npc:<id>"`, an
-    /// actor's id (upper-cased, underscores as spaces) for an actor, `TURRET` otherwise.
+    /// actor's `display_name` or else its id (underscores as spaces), upper-cased, for an actor,
+    /// `TURRET` otherwise.
     pub fn shooter_name(&self, owner_id: &str) -> String {
         if let Some(npc_id) = owner_id.strip_prefix("npc:")
             && let Some(npc) = self.npcs.iter().find(|n| n.id == npc_id)
         {
             return npc.name.to_ascii_uppercase();
         }
-        if !owner_id.is_empty() && self.actors.iter().any(|a| a.id == owner_id) {
-            return owner_id.replace('_', " ").to_ascii_uppercase();
+        if !owner_id.is_empty()
+            && let Some(actor) = self.actors.iter().find(|a| a.id == owner_id)
+        {
+            return match &actor.display_name {
+                Some(name) => name.to_ascii_uppercase(),
+                None => owner_id.replace('_', " ").to_ascii_uppercase(),
+            };
         }
         "TURRET".into()
     }
@@ -2736,12 +2913,9 @@ impl GameSession {
                 pos: [actor.pose.x, actor.pose.y],
                 gain: 0.9,
             });
-            let msg = if is_pickup {
-                format!("COLLECTED {}", actor.id)
-            } else {
-                format!("ACTIVATED {}", actor.id)
-            };
-            self.show_message(msg, 2.5);
+            let key = if is_pickup { "collected" } else { "activated" };
+            let name = actor.display_label();
+            self.builtin_message(key, &[("name", &name)], 2.5);
         }
     }
 
@@ -3125,7 +3299,7 @@ impl GameSession {
                 0.24,
                 1.4,
             );
-            self.show_message("SPATIAL CHIRALITY INVERTED [MIRROR PORTAL]", 2.8);
+            self.builtin_message("mirror_crossed", &[], 2.8);
         }
 
         if let Some((ec, ee)) = move_res.touched_exit {
@@ -3137,7 +3311,7 @@ impl GameSession {
                 pos: [0.5, 0.5],
                 gain: 0.95,
             });
-            self.show_message("EXIT REACHED - LEVEL COMPLETE", 5.0);
+            self.builtin_message("exit_reached", &[], 5.0);
         }
 
         let move_dist = wish_len.min(1.0) * speed * dt;
@@ -3196,7 +3370,7 @@ impl GameSession {
                     bid,
                     [fwd3[0] * 48.0, fwd3[1] * 48.0, (fwd3[2] + 0.35) * 42.0],
                 );
-                self.show_message("PROP LAUNCHED", 1.5);
+                self.builtin_message("prop_launched", &[], 1.5);
             } else {
                 let mut orb = RigidBody::dynamic_prop(
                     0,
@@ -3319,11 +3493,11 @@ impl GameSession {
                 .is_some_and(|k| self.collected_items.contains(k));
             if !locked || has_key {
                 self.open_door(&did, events, dirty_cells);
-                self.show_message(format!("OPENED DOOR '{did}'"), 2.5);
+                self.builtin_message("door_opened", &[("door", &did)], 2.5);
             } else if let Some(k) = req {
-                self.show_message(format!("LOCKED — REQUIRES '{k}'"), 2.8);
+                self.builtin_message("door_locked_key", &[("item", &k)], 2.8);
             } else {
-                self.show_message("LOCKED", 2.8);
+                self.builtin_message("door_locked", &[], 2.8);
             }
         } else {
             self.interact_nearby(events, raw_sounds, talk);
@@ -3492,12 +3666,14 @@ impl GameSession {
                                 if npc.disposition == NpcDisposition::Hostile {
                                     self.damage_npc(ni, damage, cell, pos, &owner_id, &mut events);
                                 } else {
-                                    let warn = format!(
-                                        "HOLD FIRE — {} IS {}",
-                                        npc.name.to_ascii_uppercase(),
-                                        npc.disposition.as_str().to_ascii_uppercase()
+                                    let name = npc.name.to_ascii_uppercase();
+                                    let disposition =
+                                        npc.disposition.as_str().to_ascii_uppercase();
+                                    self.builtin_message(
+                                        "hold_fire",
+                                        &[("name", &name), ("disposition", &disposition)],
+                                        2.0,
                                     );
-                                    self.show_message(warn, 2.0);
                                 }
                             }
                         } else if let Some(actor) =
@@ -3571,7 +3747,12 @@ impl GameSession {
                     let dead = hit.health <= 0.0;
                     let shooter = self.shooter_name(&owner_id);
                     let who = if player == 0 { String::new() } else { format!("P{} ", player + 1) };
-                    self.show_message(format!("{who}HIT BY {shooter} (-{damage:.0} HP)"), 1.6);
+                    let damage_text = format!("{damage:.0}");
+                    self.builtin_message(
+                        "hit_by",
+                        &[("player", &who), ("shooter", &shooter), ("damage", &damage_text)],
+                        1.6,
+                    );
                     if dead {
                         let by = if owner_id.is_empty() {
                             "turret".into()

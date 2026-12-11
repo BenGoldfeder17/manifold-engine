@@ -565,9 +565,14 @@ impl GameSession {
                 } else {
                     "Interact with"
                 };
+                let label = match (&actor.interact_prompt, &actor.display_name) {
+                    (Some(text), _) => text.clone(),
+                    (None, Some(name)) => format!("{verb} {name}"),
+                    (None, None) => format!("{verb} {}", actor.id.replace('_', " ")),
+                };
                 Some(UiInteractPrompt {
                     key_hint: "E".into(),
-                    label: format!("{verb} {}", actor.id.replace('_', " ")),
+                    label,
                     subtitle: actor.tag.clone().unwrap_or_default().to_ascii_uppercase(),
                     accent: [252, 212, 92],
                 })

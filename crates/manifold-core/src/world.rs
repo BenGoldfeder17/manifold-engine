@@ -347,6 +347,15 @@ pub struct ActorSpawnDef {
     pub audio_asset: Option<String>,
     #[serde(default)]
     pub tag: Option<String>,
+    /// Name shown to the player in the interaction prompt (`Collect <name>`) and in the built-in
+    /// `collected` / `activated` messages. `None`: the prompt shows the id with underscores as
+    /// spaces and the messages show the id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    /// Whole label of this actor's interaction prompt (for example `"Hold to pet"`), replacing
+    /// `Collect <name>` / `Interact with <name>`. `None`: the built-in label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interact_prompt: Option<String>,
     /// How near (in cells, a straight line in the player's view) the player must be to interact
     /// with this actor or see its prompt; a clear line from the player's eye is needed as well.
     /// `None`, or a value that is not a finite number > 0, means 1.65
@@ -389,6 +398,8 @@ impl Default for ActorSpawnDef {
             mesh_asset: None,
             audio_asset: None,
             tag: None,
+            display_name: None,
+            interact_prompt: None,
             interact_radius: None,
             physics: ActorPhysicsDef::default(),
             stalker: StalkerTuning::default(),
