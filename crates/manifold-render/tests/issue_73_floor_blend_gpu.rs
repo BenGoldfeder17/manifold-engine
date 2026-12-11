@@ -1,6 +1,7 @@
 //! Floor blends on the GPU (issue #73): a cell's second floor material shows on its side of the
-//! blend line, a soft band mixes the two materials by the blend weight, and what rays hit is
-//! unchanged (CPU/GPU parity). Skips without a hardware GPU.
+//! blend line, a soft band mixes the two materials by the blend weight, reflections show each
+//! side's own material, and what rays hit is unchanged (CPU/GPU parity). Skips without a hardware
+//! GPU.
 //!
 //! The ignored `road_screenshot` renders a curved road on a hill built with
 //! `WorldBuilder::set_floor_heights` and `paint_floor_band` to `out/issue73_road.png` (and the
@@ -8,7 +9,7 @@
 
 use manifold_assets::AtlasImage;
 use manifold_core::builder::WorldBuilder;
-use manifold_core::consts::{CEIL, mat};
+use manifold_core::consts::{CEIL, WALL_T, mat};
 use manifold_core::gpu::{LightBake, pack_cells};
 use manifold_core::view::Camera;
 use manifold_core::world::{FloorBlend, LevelMeta, Pose, World};
@@ -185,6 +186,80 @@ fn soft_band_blends() {
     }
     assert!(on_line > 60 && in_band > 3000, "on the line {on_line}, in the band {in_band}");
     eprintln!("largest difference between mix and weight: {worst:.3}");
+}
+
+/// One closed cell with mirror walls and the given floor and blend.
+fn mirror_cell(floor_mat: u8, blend: Option<FloorBlend>) -> World {
+    let mut b = WorldBuilder::new();
+    let r = b.euclidean_room(1, 1, 0.0, CEIL, floor_mat, mat::MIRROR, mat::CEIL_TILE, false, 1);
+    b.cell_mut(r.at(0, 0)).floor_blend = blend;
+    b.finish(LevelMeta { spawn: Pose::new(r.at(0, 0), 0.5, 0.5, 0.0), ..LevelMeta::default() })
+}
+
+/// In the south half of the cell, looking north and down at the north wall.
+fn mirror_camera() -> Camera {
+    Camera { cell: 0, pos: [0.5, 0.2, 0.75], yaw: std::f32::consts::FRAC_PI_2, pitch: -0.5, fov_y: 64.0_f32.to_radians(), ..Camera::default() }
+}
+
+/// For pixel `(x, y)` of the mirror camera: where its ray, after the north wall reflects it,
+/// meets the floor, when the primary ray hits that wall and the reflected one reaches the floor
+/// `margin` inside the walls without touching another wall first.
+fn reflected_floor_point(x: u32, y: u32, margin: f32) -> Option<[f32; 2]> {
+    let cam = mirror_camera();
+    let ndc = ((x as f32 + 0.5) / W as f32 * 2.0 - 1.0, 1.0 - (y as f32 + 0.5) / H as f32 * 2.0);
+    let d = cam.ray(ndc.0, ndc.1, W as f32 / H as f32);
+    let (lo, hi) = (WALL_T, 1.0 - WALL_T);
+    if d[1] <= 1.0e-3 || d[2] >= -1.0e-3 {
+        return None;
+    }
+    let t = (hi - cam.pos[1]) / d[1];
+    let p = [cam.pos[0] + d[0] * t, hi, cam.pos[2] + d[2] * t];
+    // The wall itself, away from its corners, floor and ceiling.
+    if !(p[0] > lo + 0.05 && p[0] < hi - 0.05 && p[2] > 0.05 && p[2] < CEIL - 0.05) {
+        return None;
+    }
+    let t2 = -p[2] / d[2];
+    let q = [p[0] + d[0] * t2, p[1] - d[1] * t2];
+    q.iter().all(|&v| v > lo + margin && v < hi - margin).then_some(q)
+}
+
+#[test]
+fn reflections_take_the_side_material() {
+    let Some(ctx) = gpu() else { return };
+    // Reflections run at High quality (`render_sized` uses it for the final image).
+    let shot = |floor: u8, blend: Option<FloorBlend>| render_sized(&ctx, &mirror_cell(floor, blend), mirror_camera(), DebugView::None, (W, H));
+    let (conc, grass) = (shot(mat::CONCRETE, None), shot(mat::GRASS_TURF, None));
+    let blend = FloorBlend { mat: mat::GRASS_TURF, angle: 0.0, offset: 0.0, width: 0.0 };
+    let img = shot(mat::CONCRETE, Some(blend));
+    save("issue73_mirror_sharp", &img, (W, H));
+    save("issue73_mirror_concrete", &conc, (W, H));
+    save("issue73_mirror_grass", &grass, (W, H));
+    // The blend line x = 0.5 is reflected onto itself: the reflected floor's west part is
+    // concrete, its east part grass.
+    let (mut west, mut east, mut worst) = (0, 0, 0.0f32);
+    for y in 0..H {
+        for x in 0..W {
+            let Some(q) = reflected_floor_point(x, y, 0.08) else { continue };
+            let (p, c, g) = (px(&img, x, y), px(&conc, x, y), px(&grass, x, y));
+            let span = len(sub(g, c));
+            if span < 12.0 || (q[0] - 0.5).abs() < 0.06 {
+                continue; // the two floors look alike here, or the line is near
+            }
+            let (want, other, side) = if q[0] < 0.5 { (c, g, "concrete") } else { (g, c, "grass") };
+            if q[0] < 0.5 {
+                west += 1;
+            } else {
+                east += 1;
+            }
+            worst = worst.max(len(sub(p, want)) / span);
+            assert!(
+                len(sub(p, want)) <= 0.25 * span,
+                "pixel ({x},{y}) reflects floor point {q:?} ({side} side) as {p:?}: {side} alone gives {want:?}, the other {other:?}"
+            );
+        }
+    }
+    eprintln!("judged mirror pixels: west {west}, east {east}; largest difference {worst:.3} of the two floors' contrast");
+    assert!(west > 300 && east > 300, "judged mirror pixels: west {west}, east {east}");
 }
 
 #[test]
