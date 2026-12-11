@@ -26,7 +26,7 @@
 //!   it, a new guest copies player 0's. `replace_world` makes fresh players without one: set it
 //!   again in `on_level_loaded`.
 
-use crate::third_person::OWN_BODY_HIDE_DIST;
+use crate::third_person::{OWN_BODY_HIDE_DIST, join_problems};
 use crate::{CharacterController, GameSession};
 use manifold_assets::{MeshAsset, MeshPlacement};
 use manifold_core::topo::{pass_link, unfold};
@@ -119,8 +119,9 @@ impl AvatarClips {
 }
 
 /// A mesh drawn as a player's body (see [`CharacterController::avatar`] and the module docs).
-/// Bad values (a non-finite offset, a scale that is not finite and above 0) are reported once in
-/// `GameSession::setup_warnings` and replaced ([`PlayerAvatar::sanitized`]).
+/// Bad values (a non-finite offset, a scale that is not finite and above 0) are reported in
+/// `GameSession::setup_warnings`, once per player and field (a value that keeps changing is not
+/// reported again), and replaced ([`PlayerAvatar::sanitized`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PlayerAvatar {
@@ -167,19 +168,24 @@ impl PlayerAvatar {
     /// `Err` naming every non-finite or out-of-range field in one message (`"scale is NaN;
     /// z_offset is inf"`).
     pub fn check(&self) -> Result<(), String> {
+        join_problems(&self.problems())
+    }
+
+    /// What [`PlayerAvatar::check`] reports, one `(field, message)` per problem.
+    fn problems(&self) -> Vec<(&'static str, String)> {
         let mut bad = Vec::new();
         if !self.scale.is_finite() {
-            bad.push(format!("scale is {}", self.scale));
+            bad.push(("scale", format!("scale is {}", self.scale)));
         } else if self.scale <= 0.0 {
-            bad.push(format!("scale {} is not above 0", self.scale));
+            bad.push(("scale", format!("scale {} is not above 0", self.scale)));
         }
         if !self.z_offset.is_finite() {
-            bad.push(format!("z_offset is {}", self.z_offset));
+            bad.push(("z_offset", format!("z_offset is {}", self.z_offset)));
         }
         if !self.yaw_offset.is_finite() {
-            bad.push(format!("yaw_offset is {}", self.yaw_offset));
+            bad.push(("yaw_offset", format!("yaw_offset is {}", self.yaw_offset)));
         }
-        if bad.is_empty() { Ok(()) } else { Err(bad.join("; ")) }
+        bad
     }
 
     /// The same avatar with a non-finite or non-positive `scale` replaced by 1.0 and a
@@ -270,19 +276,20 @@ pub(crate) enum BodyDraw<'a> {
 
 impl GameSession {
     /// Give player `player` an avatar (`None`: back to the body sprite). `false` (nothing
-    /// changed) for a player that does not exist. Bad values are reported once in
-    /// `setup_warnings` and stored sanitized ([`PlayerAvatar::sanitized`]); a mesh id the registry
-    /// lacks is reported at the next step and the sprite is drawn.
+    /// changed) for a player that does not exist. Bad values are reported in `setup_warnings`
+    /// (once per player and field) and stored sanitized ([`PlayerAvatar::sanitized`]); a mesh id
+    /// the registry lacks is reported at the next step and the sprite is drawn.
     pub fn set_player_avatar(&mut self, player: usize, avatar: Option<PlayerAvatar>) -> bool {
         if player >= self.player_count() {
             return false;
         }
-        let avatar = avatar.map(|av| match av.check() {
-            Ok(()) => av,
-            Err(err) => {
-                self.warn_avatar(format!("player {player} avatar: {err}; using the corrected values"));
-                av.sanitized()
+        let avatar = avatar.map(|av| {
+            let bad = av.problems();
+            if bad.is_empty() {
+                return av;
             }
+            self.warn_avatar_values(player, &bad);
+            av.sanitized()
         });
         self.player_mut(player).avatar = avatar;
         true
@@ -372,16 +379,17 @@ impl GameSession {
         }
     }
 
-    /// Report avatars with bad values (written back sanitized), unknown meshes and clip names
-    /// their mesh lacks, once each, in `setup_warnings`.
+    /// Report avatars with bad values (written back sanitized; once per player and field),
+    /// unknown meshes and clip names their mesh lacks (once each) in `setup_warnings`.
     pub(crate) fn check_avatars(&mut self) {
         for i in 0..self.player_count() {
             let Some(av) = self.player(i).avatar.as_ref() else {
                 continue;
             };
-            if let Err(err) = av.check() {
+            let bad = av.problems();
+            if !bad.is_empty() {
                 let fixed = av.sanitized();
-                self.warn_avatar(format!("player {i} avatar: {err}; using the corrected values"));
+                self.warn_avatar_values(i, &bad);
                 self.player_mut(i).avatar = Some(fixed);
             }
             let av = self.player(i).avatar.as_ref().expect("checked above");
@@ -410,6 +418,16 @@ impl GameSession {
                     self.setup_warnings.push(msg);
                 }
             }
+        }
+    }
+
+    /// Report player `player`'s bad avatar values (`(field, message)` problems), once per player
+    /// and field: a value that keeps changing is not reported again.
+    fn warn_avatar_values(&mut self, player: usize, bad: &[(&'static str, String)]) {
+        if self.first_report(player, "avatar", bad)
+            && let Err(err) = join_problems(bad)
+        {
+            self.warn_avatar(format!("player {player} avatar: {err}; using the corrected values"));
         }
     }
 

@@ -399,6 +399,36 @@ fn bad_values_are_reported_and_replaced() {
     assert_eq!(avatar_warnings(&s).len(), 1, "once: {:?}", s.setup_warnings);
 }
 
+/// A game that writes a different bad value every frame gets one warning per player and field,
+/// not one per value.
+#[test]
+fn a_changing_bad_avatar_value_is_reported_once() {
+    let (w, r) = one_room(5, 5);
+    let mut s = session(w);
+    place(&mut s, 0, Pose::new(r.at(2, 2), 0.5, 0.5, 0.0));
+    // Written into the field: fixed at each step.
+    for i in 0..10 {
+        s.player.avatar = Some(PlayerAvatar { scale: -0.1 - i as f32 * 0.1, ..PlayerAvatar::new("figure") });
+        step_all(&mut s, idle(), 1);
+        assert_eq!(s.player.avatar.as_ref().map(|a| a.scale), Some(1.0), "stored sanitized");
+    }
+    let warnings = avatar_warnings(&s);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("player 0 avatar: scale -0.1 is not above 0"), "{}", warnings[0]);
+    // Through set_player_avatar.
+    for i in 0..5 {
+        assert!(s.set_player_avatar(0, Some(PlayerAvatar { scale: -2.0 - i as f32, ..PlayerAvatar::new("figure") })));
+    }
+    assert_eq!(avatar_warnings(&s).len(), 1, "{:?}", s.setup_warnings);
+    // Another field going bad is reported once.
+    for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert!(s.set_player_avatar(0, Some(PlayerAvatar { z_offset: v, ..PlayerAvatar::new("figure") })));
+    }
+    let warnings = avatar_warnings(&s);
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(warnings[1].contains("player 0 avatar: z_offset is NaN"), "{}", warnings[1]);
+}
+
 /// Unit image of the mesh's local +y in the instance's chart (from the cell-to-local rows).
 fn mesh_y_axis(i: &manifold_assets::GpuMeshInst) -> [f32; 2] {
     let r = i.c2l_row1;

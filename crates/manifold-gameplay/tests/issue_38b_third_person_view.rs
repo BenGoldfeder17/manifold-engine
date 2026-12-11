@@ -643,6 +643,46 @@ fn bad_rig_values_warn_once() {
     assert!(warnings[0].contains("player 0") && warnings[0].contains("distance") && warnings[0].contains("pitch_min"), "{}", warnings[0]);
 }
 
+/// A game that changes a bad value every frame (a zoom lerped past the range) gets one warning
+/// per player and field, not one per value.
+#[test]
+fn a_changing_bad_rig_value_is_reported_once() {
+    let rig_warnings =
+        |s: &GameSession| s.setup_warnings.iter().filter(|w| w.contains("third-person rig")).cloned().collect::<Vec<_>>();
+    let (w, r) = one_room(5, 5, 2.0);
+    let mut s = session(w);
+    place(&mut s, 0, Pose::new(r.at(2, 2), 0.5, 0.5, 0.0));
+    assert!(s.set_view_mode(0, ViewMode::ThirdPerson));
+    for i in 0..10 {
+        s.player.view.third_person.distance = 9.0 + i as f32 * 0.1;
+        s.step(&idle(), DT);
+    }
+    let w1 = rig_warnings(&s);
+    assert_eq!(w1.len(), 1, "{w1:?}");
+    assert!(w1[0].contains("player 0") && w1[0].contains("distance 9 is outside"), "{}", w1[0]);
+
+    // Another field going bad is reported once, naming every bad field.
+    for i in 0..10 {
+        s.player.view.third_person.height = 3.0 + i as f32 * 0.1;
+        s.step(&idle(), DT);
+    }
+    let w2 = rig_warnings(&s);
+    assert_eq!(w2.len(), 2, "{w2:?}");
+    assert!(w2[1].contains("height 3 is outside") && w2[1].contains("distance 9.9 is outside"), "{}", w2[1]);
+
+    // A new guest copies player 0's rig: its own warning, once.
+    s.add_guest(Pose::new(r.at(2, 3), 0.5, 0.5, 0.0)).expect("guest");
+    for i in 0..10 {
+        for p in 0..2 {
+            s.player_mut(p).view.third_person.distance = 10.0 + i as f32 * 0.1;
+        }
+        s.step_players(&[idle(), idle()], DT);
+    }
+    let w3 = rig_warnings(&s);
+    assert_eq!(w3.len(), 3, "{w3:?}");
+    assert!(w3[2].contains("player 1"), "{}", w3[2]);
+}
+
 #[test]
 fn replace_world_starts_in_first_person() {
     let (w, r) = one_room(5, 5, 2.0);

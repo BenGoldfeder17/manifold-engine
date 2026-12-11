@@ -92,8 +92,9 @@ pub enum ViewMode {
 }
 
 /// The built-in third-person camera of one player (cells and radians). Out-of-range or
-/// non-finite values are reported once in `GameSession::setup_warnings` and replaced
-/// ([`ThirdPersonRig::sanitized`]). A game may change it at run time; the camera eases to it.
+/// non-finite values are reported in `GameSession::setup_warnings`, once per player and field (a
+/// value that keeps changing is not reported again), and replaced ([`ThirdPersonRig::sanitized`]).
+/// A game may change it at run time; the camera eases to it.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ThirdPersonRig {
@@ -148,6 +149,12 @@ fn range_error(name: &str, v: f32, (lo, hi): (f32, f32)) -> Option<String> {
     }
 }
 
+/// `Ok` without problems, else `Err` with every `(field, message)` problem's message, in order,
+/// joined by `"; "`.
+pub(crate) fn join_problems(bad: &[(&'static str, String)]) -> Result<(), String> {
+    if bad.is_empty() { Ok(()) } else { Err(bad.iter().map(|(_, m)| m.as_str()).collect::<Vec<_>>().join("; ")) }
+}
+
 /// `v` clamped to `lo..=hi`, or `default` when it is not finite.
 fn fix(v: f32, default: f32, (lo, hi): (f32, f32)) -> f32 {
     if v.is_finite() { v.clamp(lo, hi) } else { default }
@@ -166,27 +173,33 @@ impl ThirdPersonRig {
     /// `Err` naming every field that is not finite or outside its range, and pitch limits out of
     /// order, in one message (`"distance is NaN; pitch_min 2 is outside -1.45..=1.45"`).
     pub fn check(&self) -> Result<(), String> {
+        join_problems(&self.problems())
+    }
+
+    /// What [`ThirdPersonRig::check`] reports, one `(field, message)` per problem.
+    fn problems(&self) -> Vec<(&'static str, String)> {
         let mut bad = Vec::new();
-        bad.extend(range_error("distance", self.distance, DISTANCE_RANGE));
-        bad.extend(range_error("height", self.height, HEIGHT_RANGE));
-        bad.extend(range_error("shoulder", self.shoulder, SHOULDER_RANGE));
-        let pitch_min = range_error("pitch_min", self.pitch_min, PITCH_RANGE);
-        let pitch_max = range_error("pitch_max", self.pitch_max, PITCH_RANGE);
+        let range = |name: &'static str, v: f32, r: (f32, f32)| range_error(name, v, r).map(|m| (name, m));
+        bad.extend(range("distance", self.distance, DISTANCE_RANGE));
+        bad.extend(range("height", self.height, HEIGHT_RANGE));
+        bad.extend(range("shoulder", self.shoulder, SHOULDER_RANGE));
+        let pitch_min = range("pitch_min", self.pitch_min, PITCH_RANGE);
+        let pitch_max = range("pitch_max", self.pitch_max, PITCH_RANGE);
         let pitch_ok = pitch_min.is_none() && pitch_max.is_none();
         bad.extend(pitch_min);
         bad.extend(pitch_max);
         if pitch_ok && self.pitch_min > self.pitch_max {
-            bad.push(format!("pitch_min {} is above pitch_max {}", self.pitch_min, self.pitch_max));
+            bad.push(("pitch order", format!("pitch_min {} is above pitch_max {}", self.pitch_min, self.pitch_max)));
         }
         if !self.return_rate.is_finite() {
-            bad.push(format!("return_rate is {}", self.return_rate));
+            bad.push(("return_rate", format!("return_rate is {}", self.return_rate)));
         } else if self.return_rate < 0.0 {
-            bad.push(format!("return_rate {} is below 0", self.return_rate));
+            bad.push(("return_rate", format!("return_rate {} is below 0", self.return_rate)));
         }
         if let Some(f) = self.fov_y {
-            bad.extend(range_error("fov_y", f, FOV_RANGE));
+            bad.extend(range("fov_y", f, FOV_RANGE));
         }
-        if bad.is_empty() { Ok(()) } else { Err(bad.join("; ")) }
+        bad
     }
 
     /// Every field finite and in range: a non-finite field takes its default (`fov_y`: `None`),
@@ -492,19 +505,29 @@ impl GameSession {
             && self.camera_override(view).is_none()
     }
 
-    /// Report rigs that fail [`ThirdPersonRig::check`] in `setup_warnings` (once per message; the
-    /// sanitized values are used).
+    /// Report rigs that fail [`ThirdPersonRig::check`] in `setup_warnings` (once per player and
+    /// field: a value that keeps changing is not reported again; the sanitized values are used).
     pub(crate) fn check_view_rigs(&mut self) {
         for i in 0..self.player_count() {
-            let Err(err) = self.player(i).view.third_person.check() else {
+            let bad = self.player(i).view.third_person.problems();
+            if !self.first_report(i, "third-person rig", &bad) {
                 continue;
-            };
-            let msg = format!("player {i}: third-person rig: {err}; using the corrected values");
-            if !self.setup_warnings.contains(&msg) {
-                eprintln!("manifold-gameplay: warning: {msg}");
-                self.setup_warnings.push(msg);
             }
+            let Err(err) = join_problems(&bad) else { continue };
+            let msg = format!("player {i}: third-person rig: {err}; using the corrected values");
+            eprintln!("manifold-gameplay: warning: {msg}");
+            self.setup_warnings.push(msg);
         }
+    }
+
+    /// Whether any field of `bad` (`(field, message)` problems of player `player`'s `setting`) is
+    /// reported for the first time; marks them all as reported.
+    pub(crate) fn first_report(&mut self, player: usize, setting: &'static str, bad: &[(&'static str, String)]) -> bool {
+        let mut first = false;
+        for (field, _) in bad {
+            first |= self.warned_player_values.insert((player, setting, field));
+        }
+        first
     }
 }
 

@@ -1610,6 +1610,9 @@ pub struct GameSession {
     pub camera_overrides: Vec<Option<Camera>>,
     /// `(view, reason)` of refused game cameras already reported in `setup_warnings`.
     warned_camera_overrides: BTreeSet<(usize, &'static str)>,
+    /// `(player, setting, field)` of bad player settings (third-person rig, avatar) already
+    /// reported in `setup_warnings`, so a value that keeps changing is reported once.
+    warned_player_values: BTreeSet<(usize, &'static str, &'static str)>,
     /// Draw a `PLAYER_BODY` billboard for each local player (default `true`). A game that draws
     /// its own bodies (a kart, a rider) turns it off. Like `camera_overrides` it belongs to this
     /// session: a new session (level load, hot reload, a respawn that rebuilds the session,
@@ -1755,6 +1758,7 @@ impl GameSession {
             guest_prompts: Vec::new(),
             camera_overrides: Vec::new(),
             warned_camera_overrides: BTreeSet::new(),
+            warned_player_values: BTreeSet::new(),
             player_body_sprites: true,
             acting_player: 0,
         };
