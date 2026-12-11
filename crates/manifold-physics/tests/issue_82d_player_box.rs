@@ -189,18 +189,42 @@ fn one_box(cell: u32, x: f32, y: f32, yaw: f32) -> PhysicsWorld {
     pw
 }
 
+/// One gluing of `box_through_a_portal_and_a_mirror`: the box at `c_pt` in C, and the same box
+/// worked out by hand in A (`a_pt`, `a_yaw`).
+struct GluingCase {
+    name: &'static str,
+    c_edge: u8,
+    flip: bool,
+    c_pt: [f32; 2],
+    a_pt: [f32; 2],
+    a_yaw: f32,
+}
+
 #[test]
 fn box_through_a_portal_and_a_mirror() {
     let yaw = 30f32.to_radians();
     let radius = 0.3;
-    // (C point, C yaw) -> (A point, A yaw), worked out by hand for each gluing.
-    let cases: [(&str, u8, bool, [f32; 2], [f32; 2], f32); 2] = [
+    let cases = [
         // Rotated: A east to C south; (u, v) of C is (1 + v, 1 - u) in A, a yaw t is t - 90.
-        ("rotated", 3, false, [0.5, 0.25], [1.25, 0.5], yaw - FRAC_PI_2),
+        GluingCase {
+            name: "rotated",
+            c_edge: 3,
+            flip: false,
+            c_pt: [0.5, 0.25],
+            a_pt: [1.25, 0.5],
+            a_yaw: yaw - FRAC_PI_2,
+        },
         // Mirrored: A east to C west, flipped; (u, v) is (1 + u, 1 - v), a yaw t is -t.
-        ("mirrored", 2, true, [0.25, 0.4], [1.25, 0.6], -yaw),
+        GluingCase {
+            name: "mirrored",
+            c_edge: 2,
+            flip: true,
+            c_pt: [0.25, 0.4],
+            a_pt: [1.25, 0.6],
+            a_yaw: -yaw,
+        },
     ];
-    for (name, c_edge, flip, c_pt, a_pt, a_yaw) in cases {
+    for GluingCase { name, c_edge, flip, c_pt, a_pt, a_yaw } in cases {
         let (world, a, c) = two_rooms(c_edge, flip);
         let player = Pose::new(a, 0.85, 0.5, 0.0);
 
@@ -228,6 +252,136 @@ fn box_two_cells_away_still_blocks() {
     let out = separate(&pw, &world, pose, R);
     let g = global(&patch, out);
     assert!(g[0] - BOX_C[0] >= 1.65 - TOL, "pushed east out of the end, at {}", g[0] - BOX_C[0]);
+}
+
+#[test]
+fn support_from_a_box_two_cells_away() {
+    let (world, patch) = open_room();
+    // Box x 1.1..3.9 (centre 2.5), top 0.7; the player stands at x 4.05 in cell (4, 2).
+    let pw = static_box(&patch, [1.4, 0.1, 0.35], 0.0);
+    let pose = Pose::new(patch.at(4, 2), 0.05, 0.5, 0.0);
+    assert_eq!(pw.player_support_z(&world, pose, 0.65, R, 0.24), Some(0.7));
+}
+
+/// A 7x7 open-sky room (same frame rule as `open_room`).
+fn open_room_7() -> (World, Patch) {
+    let mut b = WorldBuilder::new();
+    let patch = b.euclidean_room(7, 7, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0);
+    let world = b.finish(LevelMeta {
+        spawn: Pose::new(patch.at(0, 0), 0.5, 0.5, 0.0),
+        ..LevelMeta::default()
+    });
+    (world, patch)
+}
+
+/// A 10.4 m hedge: half length 2.6 around (3.5, 3.5) of the 7x7 room, so its east end (x 6.1)
+/// lies in cells three steps east of its own.
+const HEDGE_C: [f32; 2] = [3.5, 3.5];
+
+fn hedge(patch: &Patch, half: [f32; 3]) -> RigidBody {
+    RigidBody::static_hitbox(
+        0,
+        Some("hedge".into()),
+        Pose::new(patch.at(3, 3), 0.5, 0.5, 0.0),
+        0.0,
+        boxed(half),
+    )
+}
+
+#[test]
+fn long_box_end_blocks_three_cells_away() {
+    let (world, patch) = open_room_7();
+    let mut pw = PhysicsWorld::new();
+    pw.add_body(hedge(&patch, [2.6, 0.1, 0.5]));
+    let end = HEDGE_C[0] + 2.6 + R;
+
+    // Standing at x 6.05, inside the footprint: pushed east out of the end face.
+    let out = separate(&pw, &world, Pose::new(patch.at(6, 3), 0.05, 0.5, 0.0), R);
+    let g = global(&patch, out);
+    assert!(g[0] >= end - TOL, "standing in the end: pushed to x {}", g[0]);
+    assert!(close(g[1], HEDGE_C[1], TOL), "pushed straight out, y={}", g[1]);
+
+    // Walking west along the hedge's axis into its end: stopped at the end face, never popped
+    // sideways.
+    let mut pose = Pose::new(patch.at(6, 3), 0.7, 0.5, std::f32::consts::PI);
+    let mut phys = CharacterPhysics {
+        grounded: true,
+        ..CharacterPhysics::default()
+    };
+    let cmd = CharacterMoveCmd {
+        wish_vel_xy: [-2.0, 0.0],
+        radius: R,
+        ..CharacterMoveCmd::default()
+    };
+    for frame in 0..240 {
+        let (env, _) = pw.sample_player_environment(&world, pose, phys.z, R, H, DT);
+        pose = step_character_physics_ex(&world, pose, &mut phys, &cmd, &env, DT).pose;
+        pose = pw.separate_player_from_bodies(&world, pose, &mut phys, R, H);
+        let g = global(&patch, pose);
+        assert!(g[0] >= end - TOL, "frame {frame}: walked into the end, x {}", g[0]);
+        assert!(close(g[1], HEDGE_C[1], TOL), "frame {frame}: popped sideways, y {}", g[1]);
+    }
+}
+
+#[test]
+fn support_and_push_from_a_long_box_three_cells_away() {
+    let (world, patch) = open_room_7();
+    // Top 0.7; the player stands over its end at x 6.05.
+    let mut pw = PhysicsWorld::new();
+    pw.add_body(hedge(&patch, [2.6, 0.1, 0.35]));
+    let pose = Pose::new(patch.at(6, 3), 0.05, 0.5, 0.0);
+    assert_eq!(pw.player_support_z(&world, pose, 0.65, R, 0.24), Some(0.7));
+
+    // A dynamic plank of the same size is pushed west by a player touching its east end.
+    let plank = |player: Option<Pose>| {
+        let mut pw = PhysicsWorld::new();
+        let id = pw.add_body(RigidBody::dynamic_prop(
+            0,
+            None,
+            Pose::new(patch.at(3, 3), 0.5, 0.5, 0.0),
+            0.0,
+            boxed([2.6, 0.1, 0.3]),
+            20.0,
+            0.1,
+        ));
+        for _ in 0..30 {
+            let probes: Vec<PlayerProbe> = player
+                .map(|pose| PlayerProbe {
+                    pose,
+                    z: 0.0,
+                    vel: [0.0; 3],
+                    radius: R,
+                    height: H,
+                    targetable: true,
+                })
+                .into_iter()
+                .collect();
+            pw.step_players(&world, &probes, DT);
+        }
+        global(&patch, pw.body(id).unwrap().pose)
+    };
+    let control = plank(None);
+    let pushed = plank(Some(pose));
+    assert!(pushed[0] < control[0] - 0.01, "pushed west: {pushed:?} vs {control:?}");
+}
+
+#[test]
+fn huge_and_bad_box_sizes_do_not_panic() {
+    let (world, patch) = open_room_7();
+    let pose = Pose::new(patch.at(6, 3), 0.05, 0.5, 0.0);
+    for half in [
+        [1e30, 0.1, 0.5],
+        [f32::INFINITY, 0.1, 0.5],
+        [f32::NAN, 0.1, 0.5],
+        [-2.6, -0.1, 0.5],
+        [0.0, 0.0, 0.5],
+    ] {
+        let mut pw = PhysicsWorld::new();
+        pw.add_body(hedge(&patch, half));
+        let out = separate(&pw, &world, pose, R);
+        assert!(out.x.is_finite() && out.y.is_finite(), "{half:?}: {out:?}");
+        let _ = pw.player_support_z(&world, pose, 0.65, R, 0.24);
+    }
 }
 
 #[test]

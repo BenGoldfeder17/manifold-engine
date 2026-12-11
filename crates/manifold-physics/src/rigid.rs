@@ -11,7 +11,7 @@ use manifold_core::march::{Surf, march, snap_to_edge};
 use manifold_core::motion::{Body as MotionBody, try_move};
 use manifold_core::rng::Rng;
 use manifold_core::solid::{cell_boxes, edge_blocks};
-use manifold_core::topo::{V2, Xf, edge_coords, exit_edge, pass_sight, unfold, xf_of};
+use manifold_core::topo::{Unfolded, V2, Xf, edge_coords, exit_edge, pass_sight, unfold, xf_of};
 use manifold_core::world::{CellId, ConstraintDef, ConstraintKind, ForceFieldDef, Pose, World};
 use serde::{Deserialize, Serialize};
 
@@ -90,6 +90,46 @@ pub fn circle_box_contact_xy(
     // Back by +yaw.
     let n = [n_local[0] * co - n_local[1] * s, n_local[0] * s + n_local[1] * co];
     Some((n, depth))
+}
+
+/// Most portal steps around the player that the player-vs-body tests look through for a long
+/// box (a box whose half diagonal plus the player's radius is above about 4.9 cells is seen only
+/// within these steps of its centre's cell).
+const MAX_PLAYER_BODY_STEPS: u32 = 8;
+
+/// Cells around `root` where a body can touch a player of `radius`: two portal steps, or more
+/// when a box body's footprint reaches further. A point within `reach` of a body's centre lies
+/// at most `ceil(reach * sqrt(2)) + 1` cell steps from the centre's cell, where `reach` is the
+/// box's half diagonal plus `radius`; capped at [`MAX_PLAYER_BODY_STEPS`]. Debris is skipped
+/// (the tests ignore it), so stock content keeps the two-step neighbourhood.
+fn unfold_player_bodies(
+    world: &World,
+    root: CellId,
+    bodies: &[RigidBody],
+    radius: f32,
+) -> Vec<Unfolded> {
+    let mut reach = 0.0f32;
+    for b in bodies {
+        if b.is_debris {
+            continue;
+        }
+        if let ColliderShape::Box { half_extents } = b.shape {
+            let r = half_extents[0].hypot(half_extents[1]);
+            // NaN sizes never touch (the contact test gives `None`); infinite ones hit the cap.
+            if r > reach {
+                reach = r;
+            }
+        }
+    }
+    let radius = if radius.is_finite() { radius.abs() } else { 0.0 };
+    let steps = ((reach + radius) * std::f32::consts::SQRT_2).ceil() + 1.0;
+    if steps > 2.0 {
+        let depth = steps.min(MAX_PLAYER_BODY_STEPS as f32) as u32;
+        // Each cell is visited at most once, so the depth alone bounds the flood.
+        unfold(world, root, depth, world.len(), pass_sight)
+    } else {
+        unfold(world, root, 2, 16, pass_sight)
+    }
 }
 
 /// Portal-aware 3D rigid body (stackable crates, buoyant barrels, bouncing orbs, shatter debris, actor hitboxes).
@@ -767,7 +807,8 @@ impl PhysicsWorld {
     /// A body counts when its top is within `step_up` above `player_z` (and at most 0.18 below)
     /// and the player's centre, widened to `0.65 * player_radius`, overlaps the body's footprint:
     /// a box's turned rectangle ([`circle_box_contact_xy`]), a sphere's or cylinder's circle.
-    /// Bodies within two portal steps of the player's cell are looked at.
+    /// Bodies within two portal steps of the player's cell are looked at, and further when a
+    /// box body's footprint reaches that far (up to eight steps).
     pub fn player_support_z(
         &self,
         world: &World,
@@ -779,7 +820,7 @@ impl PhysicsWorld {
         if (player_pose.cell as usize) >= world.len() || self.bodies.is_empty() {
             return None;
         }
-        let unfolded = unfold(world, player_pose.cell, 2, 16, pass_sight);
+        let unfolded = unfold_player_bodies(world, player_pose.cell, &self.bodies, player_radius);
         let mut best: Option<f32> = None;
         for b in &self.bodies {
             if b.is_debris || Some(b.id) == self.carried_body {
@@ -821,7 +862,8 @@ impl PhysicsWorld {
     /// NPCs and turrets, and crates that could not be pushed any further), sliding along walls and
     /// through portals with [`try_move`]. The player's velocity into each body is removed.
     /// A box blocks its footprint turned with the body ([`circle_box_contact_xy`]); spheres and
-    /// cylinders block a circle. Bodies within two portal steps of the player's cell are looked at.
+    /// cylinders block a circle. Bodies within two portal steps of the player's cell are looked at,
+    /// and further when a box body's footprint reaches that far (up to eight steps).
     ///
     /// Bodies the player stands on or can step onto (top within `STEP_MAX`), debris, the carried
     /// body and bodies with `blocks_player == false` are ignored. Returns the corrected pose; when
@@ -837,7 +879,7 @@ impl PhysicsWorld {
         if (pose.cell as usize) >= world.len() || self.bodies.is_empty() {
             return pose;
         }
-        let unfolded = unfold(world, pose.cell, 2, 16, pass_sight);
+        let unfolded = unfold_player_bodies(world, pose.cell, &self.bodies, radius);
         let mut push = [0.0f32; 2];
         for b in &self.bodies {
             if b.is_debris || !b.blocks_player || Some(b.id) == self.carried_body {
@@ -1288,7 +1330,8 @@ impl PhysicsWorld {
             if !p.targetable || (player_pose.cell as usize) >= world.len() {
                 continue;
             }
-            let unfolded = unfold(world, player_pose.cell, 2, 16, pass_sight);
+            let unfolded =
+                unfold_player_bodies(world, player_pose.cell, &self.bodies, player_radius);
             for body in &mut self.bodies {
                 if !body.can_be_pushed
                     || body.inv_mass() == 0.0
