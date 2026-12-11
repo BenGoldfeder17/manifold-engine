@@ -775,6 +775,11 @@ impl AssetRegistry {
     /// Like [`AssetRegistry::build_gpu_frame`], with placement `i` playing animation clip
     /// `clips[i]` (clip 0 when `clips` is shorter; an index the mesh does not have gives its rest
     /// pose). See [`MeshAsset::clip_index`] to look clips up by name.
+    ///
+    /// Placements of one mesh in one pose share one copy of its posed BVH and triangles in the
+    /// frame: a mesh without animation always, an animated one at the same clip and the same
+    /// wrapped animation time (exactly). Each pose is appended where it first appears in
+    /// `placements`.
     pub fn build_gpu_frame_with_clips(
         &self,
         world: &World,
@@ -782,17 +787,28 @@ impl AssetRegistry {
         clips: &[usize],
     ) -> MeshGpuFrame {
         let mut frame = MeshGpuFrame::new();
+        // (mesh, pose key) -> (BVH root, node count, first triangle, AABB min, AABB max) of the
+        // posed BVH already in the frame. Only looked up, never iterated.
+        let mut posed = HashMap::new();
         for (i, p) in placements.iter().enumerate() {
             let Some(&idx) = self.mesh_lookup.get(p.mesh_id) else {
                 continue;
             };
             let asset = &self.meshes[idx];
             let clip = clips.get(i).copied().unwrap_or(0);
-            let bvh = asset.pose_bvh_clip(clip, p.anim_time);
-            // Every instance of this posed mesh records where its triangles start in the frame,
-            // so the G-buffer can store triangle indices relative to it.
-            let first_tri = frame.tris.len() as u32;
-            let (root, count) = append_bvh_to_frame(&mut frame, &bvh);
+            let (key_clip, key_time) = asset.pose_key(clip, p.anim_time);
+            let (root, count, first_tri, aabb_min, aabb_max) = *posed.entry((idx, key_clip, key_time)).or_insert_with(|| {
+                // A mesh without animation is appended from its cached rest pose, uncloned.
+                let bvh = match asset.rest_bvh_ref() {
+                    Some(rest) => std::borrow::Cow::Borrowed(rest),
+                    None => std::borrow::Cow::Owned(asset.pose_bvh_clip(clip, p.anim_time)),
+                };
+                // Every instance of this posed mesh records where its triangles start in the
+                // frame, so the G-buffer can store triangle indices relative to it.
+                let first_tri = frame.tris.len() as u32;
+                let (root, count) = append_bvh_to_frame(&mut frame, &bvh);
+                (root, count, first_tri, bvh.aabb_min, bvh.aabb_max)
+            });
             if p.view_model {
                 place_view_model_instance(
                     &mut frame,
@@ -805,8 +821,8 @@ impl AssetRegistry {
                     root,
                     count,
                     first_tri,
-                    bvh.aabb_min,
-                    bvh.aabb_max,
+                    aabb_min,
+                    aabb_max,
                     idx as u16,
                 );
                 continue;
@@ -817,8 +833,8 @@ impl AssetRegistry {
                 root,
                 count,
                 first_tri,
-                bvh.aabb_min,
-                bvh.aabb_max,
+                aabb_min,
+                aabb_max,
                 idx as u16,
                 p.pose,
                 p.z_offset,
