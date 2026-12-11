@@ -19,7 +19,7 @@
 use manifold_assets::AtlasImage;
 use manifold_audio::{AudioBus, AudioEngine};
 use manifold_core::view::{GameStatus, MAX_PLAYERS, PostProfile};
-use manifold_gameplay::{FrameStats, ManifoldGame, PlayerInput, SessionStepOut};
+use manifold_gameplay::{FrameStats, ManifoldGame, PlayerInput, PlayerView, SessionStepOut, ViewMode};
 use manifold_input::{GamepadFrame, GamepadPoller, GamepadSnapshot, InputAction, InputMap, InputState};
 use manifold_render::{
     BackendPreference, DebugView, FrameScene, QualityPreset, RayQuality, RenderConfig, Renderer,
@@ -83,6 +83,11 @@ pub struct AppOptions {
     /// [`SplitDirection::Horizontal`], one view above the other). Three or four players always
     /// get quadrants.
     pub split: SplitDirection,
+    /// `--third-person` / `--first-person` (the last one given wins): every unlocked local player
+    /// starts in that view, fully out ([`apply_start_view`]; players whose
+    /// [`manifold_gameplay::PlayerView::locked`] is set are skipped and named on stderr). `None`
+    /// (default) leaves the game's choice.
+    pub start_view: Option<ViewMode>,
     /// Dynamic resolution (`--target-fps N`, N > 0; default `None`, off): in a window, every
     /// 0.5 s of play the traced height ([`RenderConfig::max_render_height`]) is lowered by 10 %
     /// when the smoothed frame rate is more than 10 % below `N` and raised by 10 % when it
@@ -110,6 +115,7 @@ impl Default for AppOptions {
             fullscreen: false,
             local_players: 1,
             split: SplitDirection::Horizontal,
+            start_view: None,
             target_fps: None,
         }
     }
@@ -269,7 +275,8 @@ fn game_render_config<G: ManifoldGame>(game: &mut G, config: RenderConfig, stats
 /// value is missing).
 pub const APP_FLAGS: &[&str] = &[
     "--fullscreen", "--windowed", "--headless-shot", "--assets", "--players", "--split", "--size",
-    "--backend", "--quality", "--preset", "--max-render-height", "--target-fps",
+    "--backend", "--quality", "--preset", "--max-render-height", "--target-fps", "--third-person",
+    "--first-person",
 ];
 
 /// Whether `flag` is one of [`APP_FLAGS`] (exactly; `--size=800x600` is not).
@@ -305,7 +312,9 @@ fn unknown_flag_hint(flag: &str, game_flags: &[&str]) -> String {
         .filter(|&(d, _)| d <= 2)
         .min_by_key(|&(d, _)| d);
     match nearest {
-        Some((_, known)) if has_value && matches!(known, "--fullscreen" | "--windowed") => {
+        Some((_, known))
+            if has_value && matches!(known, "--fullscreen" | "--windowed" | "--third-person" | "--first-person") =>
+        {
             format!(" (did you mean '{known}'? it takes no value)")
         }
         Some((_, known)) if has_value => {
@@ -321,8 +330,9 @@ impl AppOptions {
     /// headless), `--backend vulkan|dx12|metal`, `--quality`,
     /// `--preset native|quality|balanced|performance|ultra`, `--max-render-height N` (0 = no cap),
     /// `--target-fps N` (dynamic resolution, window only),
-    /// `--assets <dir>` (repeatable: an ordered search path), `--players N`, `--split horizontal|vertical` and `--fullscreen` /
-    /// `--windowed` (the last one given wins) from
+    /// `--assets <dir>` (repeatable: an ordered search path), `--players N`, `--split horizontal|vertical`,
+    /// `--third-person` / `--first-person` ([`AppOptions::start_view`]; the last one given wins)
+    /// and `--fullscreen` / `--windowed` (the last one given wins) from
     /// `std::env::args()`. Values that cannot be parsed are reported on stderr and the default
     /// is kept. Any other `--` flag is reported on stderr (with the nearest known flag when it
     /// looks like a typo), listed in [`AppOptions::unknown_flags`] and ignored; a game that reads
@@ -354,6 +364,8 @@ impl AppOptions {
             match (args[i].as_str(), value) {
                 ("--fullscreen", _) => opts.fullscreen = true,
                 ("--windowed", _) => opts.fullscreen = false,
+                ("--third-person", _) => opts.start_view = Some(ViewMode::ThirdPerson),
+                ("--first-person", _) => opts.start_view = Some(ViewMode::FirstPerson),
                 ("--headless-shot", Some(v)) => {
                     opts.headless_shot = Some(PathBuf::from(v));
                     i += 1;
@@ -642,6 +654,15 @@ pub fn tick_game<G: ManifoldGame + ?Sized>(game: &mut G, input: PlayerInput, dt:
 /// has fewer players than the old one had (a game that builds a new session itself, without a
 /// [`manifold_gameplay::LevelManager`]), the missing guests are added
 /// ([`ensure_local_players`]) before `on_level_loaded`, so the hook sees every player.
+///
+/// Players keep their view across such a level change: each player's
+/// [`manifold_gameplay::PlayerView`] is copied before `before_step_players` (which may replace the
+/// session) and again right after the step while the generation is unchanged (so a
+/// `toggle_view` pressed in this frame counts; `on_tick` may replace the session after it). When
+/// the level changed, every player of the new session whose view is still
+/// `PlayerView::default()` gets its copied view back (fully out, `snap_view`), after the guests
+/// are added and before `on_level_loaded`, so the game has the last word. A session replaced
+/// outside this function, or without a new [`ManifoldGame::world_generation`], keeps no view.
 pub fn tick_game_players<G: ManifoldGame + ?Sized>(
     game: &mut G,
     inputs: &[PlayerInput],
@@ -649,22 +670,88 @@ pub fn tick_game_players<G: ManifoldGame + ?Sized>(
 ) -> SessionStepOut {
     let gen_before = game.world_generation();
     let players_before = game.session().player_count();
+    let mut views = player_views(game);
     let mut inputs = inputs.to_vec();
     inputs.resize(players_before.max(1), PlayerInput::default());
     game.before_step_players(&mut inputs, dt);
     let out = game.session_mut().step_players(&inputs, dt);
+    if game.world_generation() == gen_before {
+        views = player_views(game);
+    }
     game.on_tick(&out.events, dt);
     if game.world_generation() != gen_before {
         ensure_local_players(game, players_before);
+        restore_player_views(game, &views);
         game.on_level_loaded();
     }
     out
 }
 
+/// Every local player's view (`None` past the last player). No allocation.
+fn player_views<G: ManifoldGame + ?Sized>(game: &G) -> [Option<PlayerView>; MAX_PLAYERS] {
+    let sess = game.session();
+    std::array::from_fn(|i| (i < sess.player_count()).then(|| sess.player(i).view))
+}
+
+/// Give each player of a new session whose view is still the default its view from `views`,
+/// fully out.
+fn restore_player_views<G: ManifoldGame + ?Sized>(game: &mut G, views: &[Option<PlayerView>; MAX_PLAYERS]) {
+    let sess = game.session_mut();
+    for (i, v) in views.iter().enumerate().take(sess.player_count()) {
+        if let Some(v) = *v {
+            let p = sess.player_mut(i);
+            if p.view == PlayerView::default() && v != p.view {
+                p.view = v;
+                p.snap_view();
+            }
+        }
+    }
+}
+
+/// Put every local player whose view is not `locked` in `mode`, snapped fully out
+/// (`snap_view`); locked players are left alone and named once on stderr. The app calls this
+/// at start-up with [`AppOptions::start_view`].
+pub fn apply_start_view<G: ManifoldGame + ?Sized>(game: &mut G, mode: ViewMode) {
+    let sess = game.session_mut();
+    let mut skipped = Vec::new();
+    for i in 0..sess.player_count() {
+        let p = sess.player_mut(i);
+        if p.view.locked {
+            skipped.push(i.to_string());
+        } else {
+            p.view.mode = mode;
+            p.snap_view();
+        }
+    }
+    if !skipped.is_empty() {
+        let flag = match mode {
+            ViewMode::ThirdPerson => "--third-person",
+            ViewMode::FirstPerson => "--first-person",
+        };
+        eprintln!(
+            "manifold-app: {flag} left local player(s) {} alone: the game locks their view",
+            skipped.join(", ")
+        );
+    }
+}
+
+/// Start-up players: `ensure_local_players(game, opts.local_players)` when it is above 1, then
+/// `apply_start_view(game, mode)` when `opts.start_view` is `Some(mode)`.
+fn start_local_players<G: ManifoldGame + ?Sized>(game: &mut G, opts: &AppOptions) {
+    if opts.local_players > 1 {
+        ensure_local_players(game, opts.local_players);
+    }
+    if let Some(mode) = opts.start_view {
+        apply_start_view(game, mode);
+    }
+}
+
 /// Give the session `players` local players (1 to [`MAX_PLAYERS`]): missing guests are added
 /// next to player 0 ([`manifold_gameplay::GameSession::default_guest_spawn`]); existing ones
 /// are kept. The app calls this at start-up and after every level change when
-/// [`AppOptions::local_players`] is above 1.
+/// [`AppOptions::local_players`] is above 1. A new guest copies player 0's view; after a level
+/// change inside [`tick_game_players`] the guests added here then get their own previous view
+/// back from the copies that function keeps.
 pub fn ensure_local_players<G: ManifoldGame + ?Sized>(game: &mut G, players: usize) {
     let sess = game.session_mut();
     while sess.player_count() < players.min(MAX_PLAYERS) {
@@ -1072,7 +1159,8 @@ impl ScriptedShotStats {
 /// GPU; the earlier ones are rendered without a HUD into an offscreen target, and each frame
 /// waits for the GPU before the next starts. [`run_scripted_shot_with_stats`] also returns
 /// the work done and the time of each frame. `--headless-shot` calls this with 4 frames of
-/// empty input.
+/// empty input. With [`AppOptions::start_view`] set, [`apply_start_view`] runs before the first
+/// frame (no guests are added here).
 pub fn run_scripted_shot<G, S>(
     game: &mut G,
     opts: &AppOptions,
@@ -1140,6 +1228,9 @@ where
     let mut out_h = 0;
     let mut render_error: Option<String> = None;
     let frames = frames.max(1);
+    if let Some(mode) = opts.start_view {
+        apply_start_view(game, mode);
+    }
     let mut frame_start = Instant::now();
     drive_scripted_frames(game, frames, script, |game, frame_i, out, level_changed| {
         game.sync_audio(&audio);
@@ -1230,7 +1321,7 @@ where
 
 /// [`run_scripted_shot`] for local multiplayer (split-screen without a window): the session
 /// gets [`AppOptions::local_players`] players ([`ensure_local_players`], again after a level
-/// change), `script` returns one [`PlayerInput`] per player each frame (see
+/// change; then [`apply_start_view`] with [`AppOptions::start_view`] when set), `script` returns one [`PlayerInput`] per player each frame (see
 /// [`drive_scripted_frames_players`]), and every view is drawn by its own [`Renderer`] (own
 /// history and render size) into its rectangle of one `initial_size` image, with its own
 /// player's HUD, exactly as the window does ([`split_screen_rects`] with
@@ -1267,7 +1358,7 @@ where
 {
     let mut stats = ScriptedShotStats::default();
     let players = opts.local_players.clamp(1, MAX_PLAYERS);
-    ensure_local_players(game, players);
+    start_local_players(game, opts);
     let ctx = create_headless_context(opts.backend)?;
     let (out_w, out_h) = (opts.initial_size.0.max(1), opts.initial_size.1.max(1));
     let rects = split_screen_rects(players, (out_w, out_h), opts.split);
@@ -1781,9 +1872,7 @@ fn player_input(
 
 impl<G: ManifoldGame> WindowRunner<G> {
     fn new(mut game: G, opts: AppOptions) -> Self {
-        if opts.local_players > 1 {
-            ensure_local_players(&mut game, opts.local_players);
-        }
+        start_local_players(&mut game, &opts);
         let assets_dirs = opts.resolved_assets_dirs();
         let audio = AudioEngine::start_with_asset_dirs(&assets_dirs);
         game.sync_audio(&audio);
@@ -3345,6 +3434,44 @@ mod tests {
         st.press("KeyF", true);
         let other = player_input(&map, &st, &pad, (0.0, 0.0), 0.0, 1.0 / 60.0);
         assert!(!other.toggle_view && other.toggle_flashlight);
+    }
+
+    /// Issue 38: the start-up step adds the guests of `--players`, then puts every player in
+    /// the view of `--third-person`.
+    #[test]
+    fn start_up_applies_the_flag_to_every_local_player() {
+        use manifold_core::builder::WorldBuilder;
+        use manifold_core::consts::mat;
+        use manifold_core::world::{LevelMeta, Pose};
+        let mut b = WorldBuilder::new();
+        let r = b.euclidean_room(6, 6, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::CEIL_TILE, false, 0);
+        let world = b.finish(LevelMeta { spawn: Pose::new(r.at(3, 3), 0.5, 0.5, 0.0), ..LevelMeta::default() });
+        let session = manifold_gameplay::GameSession::new(
+            world,
+            manifold_assets::AssetRegistry::builtin_starter(),
+            PostProfile::CleanModern,
+        );
+        let mut game = manifold_gameplay::StandardGame::new("start-up", session);
+        let opts = AppOptions { local_players: 2, start_view: Some(ViewMode::ThirdPerson), ..AppOptions::default() };
+        start_local_players(&mut game, &opts);
+        let s = game.session();
+        assert_eq!(s.player_count(), 2);
+        assert_eq!(s.view_mode(0), ViewMode::ThirdPerson);
+        assert_eq!(s.view_mode(1), ViewMode::ThirdPerson);
+
+        // Without the flag nothing but the guests changes; one player adds no guest.
+        let mut b = WorldBuilder::new();
+        let r = b.euclidean_room(4, 4, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::CEIL_TILE, false, 0);
+        let world = b.finish(LevelMeta { spawn: Pose::new(r.at(2, 2), 0.5, 0.5, 0.0), ..LevelMeta::default() });
+        let session = manifold_gameplay::GameSession::new(
+            world,
+            manifold_assets::AssetRegistry::builtin_starter(),
+            PostProfile::CleanModern,
+        );
+        let mut game = manifold_gameplay::StandardGame::new("start-up", session);
+        start_local_players(&mut game, &AppOptions::default());
+        assert_eq!(game.session().player_count(), 1);
+        assert_eq!(game.session().view_mode(0), ViewMode::FirstPerson);
     }
 
     /// Issue 46: a pad press that a menu or dialogue used (`set_gamepad` with `edges` false, as
