@@ -58,7 +58,7 @@ use manifold_physics::{
     BodyId, CharacterMoveCmd, CharacterPhysics, ColliderShape, DEFAULT_EXPLOSION_DAMAGE,
     DEFAULT_SPLASH_DAMAGE, PhysicsEvent, PhysicsWorld, Projectile, RigidBody, TriggerVolume, step_character_physics_ex,
 };
-use manifold_render::{DynamicLightInput, FlashlightState};
+use manifold_render::{DynamicLightInput, FlashlightState, RenderConfig};
 pub use manifold_ui::{UiAnchor, UiCustomElement};
 use manifold_ui::{
     UiAssetStats, UiInteractPrompt, UiLevelItem, UiMinimapCell, UiMinimapDot, UiMinimapSnapshot,
@@ -4370,6 +4370,22 @@ impl GameSession {
     }
 }
 
+/// Frame timing and sizes passed to [`ManifoldGame::adjust_render_config`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FrameStats {
+    /// Size of the window's drawable area (the headless image's size in a headless shot), in
+    /// pixels.
+    pub output_size: (u32, u32),
+    /// Size player 0's view was traced at in the last frame (before upscaling; before the first
+    /// frame, the size it will use), in pixels.
+    pub render_size: (u32, u32),
+    /// Duration of the last frame in seconds (headless: the fixed step,
+    /// `manifold_app::HEADLESS_DT`).
+    pub frame_secs: f32,
+    /// Frames per second, smoothed over the last frames (headless: `1 / frame_secs`).
+    pub fps: f32,
+}
+
 /// Top-level trait implemented by games built on Manifold Engine.
 ///
 /// Each frame `manifold_app::tick_game` calls [`ManifoldGame::before_step_players`] (by
@@ -4401,6 +4417,12 @@ pub trait ManifoldGame {
     /// Called once per frame after [`GameSession::step`] with the events it produced (none
     /// while the game is not `Playing`, but the call still happens).
     fn on_tick(&mut self, _events: &[GameEvent], _dt: f32) {}
+    /// Called every frame after `on_tick` with the renderer settings of player 0's view; change
+    /// `config` to adapt quality, preset, upscaler or `max_render_height` (applied to every view;
+    /// `output_size` is the window's and is ignored). Headless shots call it too. It runs after
+    /// the app's dynamic resolution (`--target-fps`), so a game that sets `max_render_height`
+    /// every frame overrides it. The default changes nothing.
+    fn adjust_render_config(&mut self, _config: &mut RenderConfig, _stats: &FrameStats) {}
     /// Called after [`ManifoldGame::world_generation`] changes: a level was loaded, restored
     /// from a checkpoint or hot-reloaded, and [`ManifoldGame::session`] is now a new session.
     fn on_level_loaded(&mut self) {}

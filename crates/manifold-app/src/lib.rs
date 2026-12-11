@@ -19,7 +19,7 @@
 use manifold_assets::AtlasImage;
 use manifold_audio::{AudioBus, AudioEngine};
 use manifold_core::view::{GameStatus, MAX_PLAYERS, PostProfile};
-use manifold_gameplay::{ManifoldGame, PlayerInput, SessionStepOut};
+use manifold_gameplay::{FrameStats, ManifoldGame, PlayerInput, SessionStepOut};
 use manifold_input::{GamepadFrame, GamepadPoller, GamepadSnapshot, InputAction, InputMap, InputState};
 use manifold_render::{
     BackendPreference, DebugView, FrameScene, QualityPreset, RayQuality, RenderConfig, Renderer,
@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 use winit::application::ApplicationHandler;
-use winit::dpi::PhysicalSize;
+use winit::dpi::LogicalSize;
 use winit::event::{
     DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent,
 };
@@ -48,6 +48,10 @@ pub const HEADLESS_DT: f32 = 1.0 / 60.0;
 
 #[derive(Clone, Debug)]
 pub struct AppOptions {
+    /// Window size (`--size WxH`; default 1280x720), in logical pixels: the window is created
+    /// at this size times the display's scale factor (1280x720 at 150 % scaling is 1920x1080
+    /// physical pixels), and the renderer then takes its size from the window. A headless shot
+    /// is this many pixels.
     pub initial_size: (u32, u32),
     pub backend: BackendPreference,
     pub render_config: RenderConfig,
@@ -79,6 +83,15 @@ pub struct AppOptions {
     /// [`SplitDirection::Horizontal`], one view above the other). Three or four players always
     /// get quadrants.
     pub split: SplitDirection,
+    /// Dynamic resolution (`--target-fps N`, N > 0; default `None`, off): in a window, every
+    /// 0.5 s of play the traced height ([`RenderConfig::max_render_height`]) is lowered by 10 %
+    /// when the smoothed frame rate is more than 10 % below `N` and raised by 10 % when it
+    /// reaches `N`, between 360 px and the preset's height (or `--max-render-height`, when
+    /// lower); see [`dynamic_render_height`]. It waits while a menu is open or the game is not
+    /// playing, and does nothing where the cap cannot act ([`Renderer::render_cap_applies`]:
+    /// debug views, `Bilinear`, DLSS). Each step resizes the render targets and restarts the
+    /// temporal history. Headless shots ignore it, so they stay deterministic.
+    pub target_fps: Option<f32>,
 }
 
 impl Default for AppOptions {
@@ -94,6 +107,7 @@ impl Default for AppOptions {
             fullscreen: false,
             local_players: 1,
             split: SplitDirection::Horizontal,
+            target_fps: None,
         }
     }
 }
@@ -154,13 +168,92 @@ pub fn split_screen_rects(players: usize, size: (u32, u32), split: SplitDirectio
     }
 }
 
+/// The next traced height for dynamic resolution ([`AppOptions::target_fps`]), from the
+/// current one and `frame_secs`, the smoothed frame time (`1 / smoothed fps`; vsync keeps it at
+/// or above the display's refresh period): more than 10 % over the target's frame time
+/// (`frame_secs > 1.1 / target_fps`) gives 10 % less; at or under the target with a 5 % margin
+/// (`frame_secs <= 1 / (0.95 * target_fps)`, so a game held at the target by vsync counts as
+/// meeting it) gives 10 % more; in between, or with a frame time or target that is not a
+/// positive number, the height is kept. A step always moves at least one pixel. The result
+/// lies in `min_h..=max_h`, except that `max_h` wins when `min_h > max_h` (a view shorter than
+/// the floor), and is never 0.
+pub fn dynamic_render_height(current: u32, frame_secs: f32, target_fps: f32, min_h: u32, max_h: u32) -> u32 {
+    let timing_ok = frame_secs.is_finite() && frame_secs > 0.0 && target_fps.is_finite() && target_fps > 0.0;
+    let v = if !timing_ok {
+        current
+    } else if frame_secs > 1.1 / target_fps {
+        ((current as f32 * 0.9).round() as u32).min(current.saturating_sub(1))
+    } else if frame_secs <= 1.0 / (0.95 * target_fps) {
+        ((current as f32 * 1.1).round() as u32).max(current.saturating_add(1))
+    } else {
+        current
+    };
+    // Not `clamp`: it panics when `min_h > max_h`.
+    v.min(max_h).max(min_h.min(max_h)).max(1)
+}
+
+/// Seconds of play between two dynamic-resolution steps.
+const DYN_RES_INTERVAL: f32 = 0.5;
+/// Lowest traced height dynamic resolution goes to (unless the view is shorter).
+const DYN_RES_MIN_HEIGHT: u32 = 360;
+
+/// One frame of dynamic resolution ([`AppOptions::target_fps`]) in a window. `timer` and
+/// `height` are the controller's state (`WindowRunner::dyn_timer` and `dyn_height`). When
+/// `target_fps` is `None` or `can_step` is false (a menu is open, the game is not playing, or
+/// the cap cannot change the traced size) the timer restarts, so the first step comes a full
+/// interval after play resumes. Every [`DYN_RES_INTERVAL`] of play it returns the new
+/// `max_render_height`: [`dynamic_render_height`] from `height` (the first time from the traced
+/// height `traced_h`) with the smoothed frame time `1 / fps_smoothed`, between
+/// [`DYN_RES_MIN_HEIGHT`] and the preset's height for player 0's view (`view.output_size.1 *
+/// view.quality_preset.render_scale()`), lowered to `configured_cap` (the options' own
+/// `--max-render-height`) when that is above 0.
+#[allow(clippy::too_many_arguments)]
+fn dynamic_resolution_step(
+    timer: &mut f32,
+    height: &mut Option<u32>,
+    dt: f32,
+    target_fps: Option<f32>,
+    can_step: bool,
+    fps_smoothed: f32,
+    traced_h: u32,
+    view: &RenderConfig,
+    configured_cap: u32,
+) -> Option<u32> {
+    let Some(target) = target_fps.filter(|_| can_step) else {
+        *timer = 0.0;
+        return None;
+    };
+    *timer += dt;
+    if *timer < DYN_RES_INTERVAL {
+        return None;
+    }
+    *timer = 0.0;
+    let mut max_h = (view.output_size.1.max(1) as f32 * view.quality_preset.render_scale()).round() as u32;
+    if configured_cap > 0 {
+        max_h = max_h.min(configured_cap);
+    }
+    let current = height.unwrap_or(traced_h);
+    let next = dynamic_render_height(current, 1.0 / fps_smoothed.max(1.0e-3), target, DYN_RES_MIN_HEIGHT, max_h);
+    *height = Some(next);
+    Some(next)
+}
+
+/// `config` after [`ManifoldGame::adjust_render_config`] has run on a copy of it, with
+/// `config`'s `output_size` kept (the window or view decides that, not the game).
+fn game_render_config<G: ManifoldGame>(game: &mut G, config: RenderConfig, stats: &FrameStats) -> RenderConfig {
+    let mut adjusted = config;
+    game.adjust_render_config(&mut adjusted, stats);
+    adjusted.output_size = config.output_size;
+    adjusted
+}
+
 /// The flags [`AppOptions::from_args`] understands. Every other `--` flag is reported as unknown
 /// unless the game declares it with [`AppOptions::from_args_with`]. A flag added to the parser
 /// must be added here too (a value flag missing from this list is not warned about when its
 /// value is missing).
 pub const APP_FLAGS: &[&str] = &[
     "--fullscreen", "--windowed", "--headless-shot", "--assets", "--players", "--split", "--size",
-    "--backend", "--quality",
+    "--backend", "--quality", "--preset", "--max-render-height", "--target-fps",
 ];
 
 /// Whether `flag` is one of [`APP_FLAGS`] (exactly; `--size=800x600` is not).
@@ -208,7 +301,10 @@ fn unknown_flag_hint(flag: &str, game_flags: &[&str]) -> String {
 }
 
 impl AppOptions {
-    /// Parse `--headless-shot <path>`, `--size WxH`, `--backend vulkan|dx12|metal`, `--quality`,
+    /// Parse `--headless-shot <path>`, `--size WxH` (logical pixels in a window, pixels
+    /// headless), `--backend vulkan|dx12|metal`, `--quality`,
+    /// `--preset native|quality|balanced|performance|ultra`, `--max-render-height N` (0 = no cap),
+    /// `--target-fps N` (dynamic resolution, window only),
     /// `--assets <dir>` (repeatable: an ordered search path), `--players N`, `--split horizontal|vertical` and `--fullscreen` /
     /// `--windowed` (the last one given wins) from
     /// `std::env::args()`. Values that cannot be parsed are reported on stderr and the default
@@ -305,6 +401,31 @@ impl AppOptions {
                             RayQuality::High
                         }
                     };
+                    i += 1;
+                }
+                ("--preset", Some(v)) => {
+                    match QualityPreset::from_name(v) {
+                        Some(p) => opts.render_config.quality_preset = p,
+                        None => eprintln!(
+                            "manifold-app: ignoring --preset '{v}' (expected native, quality, balanced, performance or ultra)"
+                        ),
+                    }
+                    i += 1;
+                }
+                ("--max-render-height", Some(v)) => {
+                    match v.parse::<u32>() {
+                        Ok(h) => opts.render_config.max_render_height = h,
+                        Err(_) => eprintln!(
+                            "manifold-app: ignoring --max-render-height '{v}' (expected a height in pixels, 0 for no cap)"
+                        ),
+                    }
+                    i += 1;
+                }
+                ("--target-fps", Some(v)) => {
+                    match v.parse::<f32>() {
+                        Ok(fps) if fps.is_finite() && fps > 0.0 => opts.target_fps = Some(fps),
+                        _ => eprintln!("manifold-app: ignoring --target-fps '{v}' (expected a frame rate above 0)"),
+                    }
                     i += 1;
                 }
                 ("--", _) => break,
@@ -684,6 +805,8 @@ pub struct ScriptedShotStats {
     /// Wall time of each frame in seconds: the script, the tick, the uploads, the render and
     /// the wait for the GPU; the last frame also includes the HUD draw and the read-back.
     pub frame_secs: Vec<f32>,
+    /// Size the last frame was traced at (player 0's view), before upscaling.
+    pub last_render_size: (u32, u32),
 }
 
 impl ScriptedShotStats {
@@ -724,8 +847,10 @@ impl ScriptedShotStats {
 /// Each frame, `script` gets the game and the frame index and returns that frame's
 /// [`PlayerInput`]; it can also stage the scene (move the player, open a dialogue, change
 /// cells). The game is advanced with [`tick_game`] at [`HEADLESS_DT`], queued audio is drained
-/// into a silent [`AudioEngine`], changed cells are re-uploaded, a level switch re-uploads the
-/// whole session, and every frame is rendered (so temporal effects settle). Only the last
+/// into a silent [`AudioEngine`], `ManifoldGame::adjust_render_config` adjusts the renderer
+/// (with [`FrameStats`] of the shot's size and the fixed step; [`AppOptions::target_fps`] is
+/// not used, so shots stay deterministic), changed cells are re-uploaded, a level switch
+/// re-uploads the whole session, and every frame is rendered (so temporal effects settle). Only the last
 /// frame, the one saved, gets the HUD overlay (drawn on the CPU) and is read back from the
 /// GPU; the earlier ones are rendered without a HUD into an offscreen target, and each frame
 /// waits for the GPU before the next starts. [`run_scripted_shot_with_stats`] also returns
@@ -801,6 +926,14 @@ where
     let mut frame_start = Instant::now();
     drive_scripted_frames(game, frames, script, |game, frame_i, out, level_changed| {
         game.sync_audio(&audio);
+        // The game's render settings for this frame (`--target-fps` is not used headless).
+        let frame_stats = FrameStats {
+            output_size: opts.initial_size,
+            render_size: renderer.render_size(),
+            frame_secs: HEADLESS_DT,
+            fps: 1.0 / HEADLESS_DT,
+        };
+        renderer.config = game_render_config(game, renderer.config, &frame_stats);
         let sess = game.session();
         if level_changed {
             upload_session_assets(&mut renderer, &ctx.device, &ctx.queue, sess);
@@ -832,7 +965,7 @@ where
             let ui_ctx = sess.build_ui_context(Vec::new(), UiSettingsSnapshot::default(), None);
             let ui_rgba = ui.render_rgba(&ui_ctx, cfg.output_size.0, cfg.output_size.1);
             stats.hud_draws += 1;
-            let overlay = (cfg.debug_view == DebugView::None).then_some(ui_rgba.as_slice());
+            let overlay = (renderer.config.debug_view == DebugView::None).then_some(ui_rgba.as_slice());
             let scene = frame_scene(sess, &meshes, &sprites, &dyn_lights, overlay, reset_history, 0);
             let res = renderer.render_to_rgba8(&ctx.device, &ctx.queue, &scene);
             stats.readbacks += 1;
@@ -843,6 +976,7 @@ where
             out_w = res.1;
             out_h = res.2;
         }
+        stats.last_render_size = renderer.render_size();
         stats.frames += 1;
         stats.frame_secs.push(frame_start.elapsed().as_secs_f32());
         frame_start = Instant::now();
@@ -883,7 +1017,8 @@ where
 /// [`drive_scripted_frames_players`]), and every view is drawn by its own [`Renderer`] (own
 /// history and render size) into its rectangle of one `initial_size` image, with its own
 /// player's HUD, exactly as the window does ([`split_screen_rects`] with
-/// [`AppOptions::split`]). The last frame is saved to `path` as a PNG; only it draws the HUDs
+/// [`AppOptions::split`]). `ManifoldGame::adjust_render_config` runs once per frame on player
+/// 0's settings and what it returns goes to every view. The last frame is saved to `path` as a PNG; only it draws the HUDs
 /// (one per view) and is read back, and each frame waits for the GPU before the next starts.
 /// [`run_scripted_shot_players_with_stats`] also returns the work done. `--headless-shot` with
 /// `--players N` (N > 1) calls this with 4 frames of empty input.
@@ -956,6 +1091,18 @@ where
         if level_changed {
             ensure_local_players(game, players);
         }
+        // The game's render settings for this frame, from player 0's view and applied to every
+        // view, each keeping its own output size (`--target-fps` is not used headless).
+        let frame_stats = FrameStats {
+            output_size: opts.initial_size,
+            render_size: views[0].0.render_size(),
+            frame_secs: HEADLESS_DT,
+            fps: 1.0 / HEADLESS_DT,
+        };
+        let adjusted = game_render_config(game, views[0].0.config, &frame_stats);
+        for (renderer, _) in &mut views {
+            renderer.config = RenderConfig { output_size: renderer.config.output_size, ..adjusted };
+        }
         let sess = game.session();
         let mut enc = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("manifold-split-screen-shot"),
@@ -1014,6 +1161,7 @@ where
     if let Some(e) = wait_error {
         return Err(e);
     }
+    stats.last_render_size = views[0].0.render_size();
     let rgba = read_back_rgba8(&ctx.device, &ctx.queue, &target, out_w, out_h)?;
     stats.readbacks += 1;
     stats.frame_secs.push(frame_start.elapsed().as_secs_f32());
@@ -1199,6 +1347,10 @@ struct WindowRunner<G: ManifoldGame> {
     fps_display: f32,
     fps_display_age: f32,
     last_tick: Instant,
+    /// Dynamic resolution (`--target-fps`): seconds of play since its last step (restarted
+    /// while it waits; see `dynamic_resolution_step`), and the traced height it last chose.
+    dyn_timer: f32,
+    dyn_height: Option<u32>,
     /// Split-screen: button state of each guest's pad (player `i` at `i - 1`).
     guest_inputs: Vec<InputState>,
     /// Split-screen: HUD overlay cache of each guest's view (player `i` at `i - 1`).
@@ -1340,6 +1492,8 @@ impl<G: ManifoldGame> WindowRunner<G> {
             fps_display: 60.0,
             fps_display_age: 0.0,
             last_tick: Instant::now(),
+            dyn_timer: 0.0,
+            dyn_height: None,
             guest_inputs: Vec::new(),
             guest_uis: Vec::new(),
         }
@@ -1912,6 +2066,37 @@ impl<G: ManifoldGame> WindowRunner<G> {
             }
         }
     }
+
+    /// This frame's renderer settings: dynamic resolution (`--target-fps`) writes
+    /// `max_render_height`, then `ManifoldGame::adjust_render_config` sees the result and may
+    /// change it (so a game that sets the cap every frame wins). Guest views copy player 0's
+    /// settings when they are drawn. `dt` is this frame's duration.
+    fn update_render_config(&mut self, dt: f32) {
+        let Some(gpu) = &mut self.gpu else { return };
+        let frame_stats = FrameStats {
+            output_size: (gpu.surface_config.width, gpu.surface_config.height),
+            render_size: gpu.renderer.render_size(),
+            frame_secs: dt,
+            fps: self.fps_smoothed,
+        };
+        let can_step = !self.ui.is_menu_open()
+            && self.game.session().status == GameStatus::Playing
+            && gpu.renderer.render_cap_applies();
+        if let Some(h) = dynamic_resolution_step(
+            &mut self.dyn_timer,
+            &mut self.dyn_height,
+            dt,
+            self.opts.target_fps,
+            can_step,
+            self.fps_smoothed,
+            frame_stats.render_size.1,
+            &gpu.renderer.config,
+            self.opts.render_config.max_render_height,
+        ) {
+            gpu.renderer.config.max_render_height = h;
+        }
+        gpu.renderer.config = game_render_config(&mut self.game, gpu.renderer.config, &frame_stats);
+    }
 }
 
 impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
@@ -1921,7 +2106,8 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
         }
         let attrs = Window::default_attributes()
             .with_title(self.game.title())
-            .with_inner_size(PhysicalSize::new(
+            // Logical pixels: the same apparent size on a high-DPI display.
+            .with_inner_size(LogicalSize::new(
                 self.opts.initial_size.0,
                 self.opts.initial_size.1,
             ))
@@ -2165,6 +2351,7 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
                 };
                 let step_out = tick_game_players(&mut self.game, &inputs, dt);
                 self.game.sync_audio(&self.audio);
+                self.update_render_config(dt);
                 if split && self.game.world_generation() != self.uploaded_generation {
                     // A new session (level load, checkpoint): bring the guests back.
                     ensure_local_players(&mut self.game, self.opts.local_players);
@@ -2517,5 +2704,84 @@ mod tests {
         assert_eq!(src, AssetsDirSource::Explicit);
         assert!(find_assets_dir(Some(&root.join("nope")), None, &cwd, Some(&exe)).is_none());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Issue 72: the window's dynamic-resolution controller (`dynamic_resolution_step`) steps
+    /// every 0.5 s of play only, waits a full interval after a pause, starts from the traced
+    /// height, and stays between the floor and the preset's (or the configured) height.
+    #[test]
+    fn issue_72_dynamic_resolution_controller() {
+        // A 1920x1080 view at the Quality preset traces 720 rows.
+        let view = RenderConfig { output_size: (1920, 1080), quality_preset: QualityPreset::Quality, ..RenderConfig::default() };
+        let dt = 0.125; // exact in binary: four frames are exactly one interval
+        let (slow, fast) = (30.0, 120.0);
+        let step = |t: &mut f32, h: &mut Option<u32>, target: Option<f32>, can: bool, fps: f32, traced: u32, v: &RenderConfig, cap: u32| {
+            dynamic_resolution_step(t, h, dt, target, can, fps, traced, v, cap)
+        };
+
+        // Off without a target: no steps, ever.
+        let (mut t, mut h) = (0.0, None);
+        for _ in 0..40 {
+            assert_eq!(step(&mut t, &mut h, None, true, slow, 720, &view, 0), None);
+        }
+        assert_eq!((t, h), (0.0, None));
+
+        // Slow frames: nothing for three frames, then 10 % less than the traced height.
+        for _ in 0..3 {
+            assert_eq!(step(&mut t, &mut h, Some(60.0), true, slow, 700, &view, 0), None);
+        }
+        assert_eq!(step(&mut t, &mut h, Some(60.0), true, slow, 700, &view, 0), Some(630));
+        // Later steps start from the controller's own height, not the traced one.
+        for _ in 0..3 {
+            assert_eq!(step(&mut t, &mut h, Some(60.0), true, slow, 999, &view, 0), None);
+        }
+        assert_eq!(step(&mut t, &mut h, Some(60.0), true, slow, 999, &view, 0), Some(567));
+
+        // A menu (or a pause, or a view the cap cannot change) restarts the interval: after it,
+        // a full 0.5 s of play passes before the next step.
+        for _ in 0..3 {
+            assert_eq!(step(&mut t, &mut h, Some(60.0), true, slow, 567, &view, 0), None);
+        }
+        assert_eq!(step(&mut t, &mut h, Some(60.0), false, slow, 567, &view, 0), None);
+        assert_eq!(t, 0.0);
+        for _ in 0..3 {
+            assert_eq!(step(&mut t, &mut h, Some(60.0), true, slow, 567, &view, 0), None);
+        }
+        assert_eq!(step(&mut t, &mut h, Some(60.0), true, slow, 567, &view, 0), Some(510));
+
+        // Frames at exactly the target (vsync) grow, up to the preset's height and no further.
+        let mut last = 510;
+        for _ in 0..20 {
+            for _ in 0..3 {
+                step(&mut t, &mut h, Some(60.0), true, 60.0, 0, &view, 0);
+            }
+            let next = step(&mut t, &mut h, Some(60.0), true, 60.0, 0, &view, 0).unwrap();
+            assert!(next >= last && next <= 720, "{last} -> {next}");
+            last = next;
+        }
+        assert_eq!(last, 720);
+
+        // The options' own --max-render-height is the top when it is lower.
+        let (mut t, mut h) = (0.0, None);
+        let mut got = None;
+        for _ in 0..4 {
+            got = step(&mut t, &mut h, Some(60.0), true, fast, 590, &view, 600);
+        }
+        assert_eq!(got, Some(600));
+
+        // Slow frames stop at the 360 px floor.
+        let (mut t, mut h) = (0.0, Some(380));
+        for _ in 0..4 {
+            got = step(&mut t, &mut h, Some(60.0), true, slow, 0, &view, 0);
+        }
+        assert_eq!(got, Some(360));
+
+        // A split-screen view shorter than the floor: the view's preset height wins, no panic.
+        let short = RenderConfig { output_size: (640, 240), ..view };
+        let (mut t, mut h) = (0.0, None);
+        for _ in 0..4 {
+            got = step(&mut t, &mut h, Some(60.0), true, slow, 160, &short, 0);
+        }
+        assert_eq!(got, Some(160));
     }
 }
