@@ -583,6 +583,8 @@ fn cmd_asset_preview(args: &[String]) -> Result<(), String> {
                 .map(|d| d.emissive)
                 .unwrap_or([0.0; 3]);
             assets.custom_pbr_emissive[0] = [emissive[0], emissive[1], emissive[2], 1.0];
+            // One image per cell, not the scale of `concrete`'s own override.
+            assets.custom_pbr_scale[0] = 1.0;
             "concrete".into()
         };
         studio_preview_blueprint(None, Some(&mat_slot))
@@ -629,13 +631,7 @@ fn cmd_asset_preview(args: &[String]) -> Result<(), String> {
         renderer.upload_large_mesh_textures(&ctx.device, &ctx.queue, &session.assets.large_mesh_textures);
     }
     if !session.assets.custom_pbr_layers.is_empty() {
-        renderer.upload_custom_pbr_materials(
-            &ctx.device,
-            &ctx.queue,
-            &session.assets.custom_pbr_layers,
-            &session.assets.custom_pbr_slots,
-            &session.assets.custom_pbr_emissive,
-        );
+        renderer.upload_material_overrides(&ctx.device, &ctx.queue, &session.assets);
     }
 
     let mut rgba = Vec::new();

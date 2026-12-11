@@ -71,9 +71,12 @@ struct GpuDynamicLight {
 }
 
 struct CustomPbrSlots {
-  slots: array<vec4<u32>, 32>,
+  // per material id 0..255 (game ids 128..254 included), 4 per vec4
+  slots: array<vec4<u32>, 64>,
   // rgb = linear emissive colour x strength (masked per texel by the ORM alpha), a = 1 when overridden
-  emissive: array<vec4<f32>, 128>,
+  emissive: array<vec4<f32>, 256>,
+  // x = image size in cells (scale), yzw reserved (0)
+  params: array<vec4<f32>, 256>,
 }
 
 @group(0) @binding(0) var<uniform> u: RenderUniforms;
@@ -192,6 +195,16 @@ fn mesh_base_texel(inst: GpuMeshInst, tri: GpuMeshTri, uv: vec2<f32>, footprint:
   return textureSampleLevel(t_mesh_tex, s_mesh_tex, uv, mesh_tri_layer(tri), lod);
 }
 
+fn custom_pbr_scale(m: u32) -> f32 { return max(custom_pbr_slots.params[m].x, 1.0e-3); }
+
+// Mip level of a custom PBR override at a primary hit: texels per cell (array side / scale)
+// times the true pixel footprint in cells, stretched by the view angle, plus MESH_TEX_LOD_BIAS.
+fn custom_pbr_lod(sc: f32, tex_footprint: f32, cos_view: f32) -> f32 {
+  let tdim = f32(textureDimensions(t_custom_pbr).x);
+  let texels_per_px = tdim / sc * tex_footprint / sqrt(clamp(cos_view, 0.02, 1.0));
+  return log2(max(texels_per_px, 1.0e-6)) + MESH_TEX_LOD_BIAS;
+}
+
 fn sky_noise2(p: vec2<f32>) -> f32 {
   let i = floor(p);
   let f = fract(p);
@@ -279,7 +292,8 @@ fn surface_uv_and_mat(
 ) -> vec3<f32> {
   // Returns vec3(u, v, mat_id_as_f32)
   if (surf == SURF_FLOOR) {
-    return vec3<f32>(fract(pos.x), fract(pos.y), f32(cell_floor_mat(c)));
+    // The side of the cell's floor blend `pos` is on (primary hits blend across the band in fs_light).
+    return vec3<f32>(fract(pos.x), fract(pos.y), f32(cell_floor_mat_at(c, pos.xy)));
   }
   if (surf == SURF_CEIL) {
     return vec3<f32>(fract(pos.x), fract(pos.y), f32(cell_ceil_mat(c)));
@@ -305,6 +319,58 @@ fn cosine_hemisphere(n: vec3<f32>, r1: f32, r2: f32) -> vec3<f32> {
   let t = normalize(cross(up_ref, n));
   let b = cross(n, t);
   return normalize(t * (cos(phi) * sin_theta) + b * (sin(phi) * sin_theta) + n * cos_theta);
+}
+
+struct CellSurfMat {
+  albedo: vec3<f32>,
+  rough: f32,
+  gloss: f32,
+  metallic: f32,
+  emissive: vec3<f32>,
+  bump: vec3<f32>,
+}
+
+// Procedural material plus the optional image override of one cell surface (primary hits).
+// `tex_footprint` is the true pixel footprint in cells and `cos_view` the view cosine in the
+// hit chart, both for the override's mip level. The only place primary hits on cell surfaces
+// evaluate a material (fs_light calls it once, or twice inside a floor blend's band).
+fn eval_cell_surface(mi: MatIn, m_surf: u32, tex_footprint: f32, cos_view: f32) -> CellSurfMat {
+  var o: CellSurfMat;
+  let s = evaluate_material(mi);
+  o.albedo = s.albedo;
+  o.rough = s.rough;
+  o.gloss = s.gloss;
+  o.metallic = clamp((s.gloss - 0.45) * 1.9, 0.0, 0.94);
+  o.emissive = s.emissive * srgb_to_lin(u.light_time.rgb);
+  o.bump = s.bump;
+  // Optional custom image-based PBR texture override (`assets/textures/custom/<slug>_{albedo,normal,orm}.png`)
+  if (mi.mat < 255u && m_surf != 6u) {
+    let slot_v = custom_pbr_slots.slots[mi.mat >> 2u];
+    let base_layer = slot_v[mi.mat & 3u];
+    if (base_layer != NO_MESH_TEX) {
+      // Filtered (bilinear up close, trilinear mips far away) at the level the true pixel
+      // footprint and the view angle in the hit chart ask for; the repeat sampler tiles `uvs`.
+      let sc = custom_pbr_scale(mi.mat);
+      let uvs = mi.uv / sc;
+      let lod = custom_pbr_lod(sc, tex_footprint, cos_view);
+      let c_alb = textureSampleLevel(t_custom_pbr, s_mesh_tex, uvs, i32(base_layer), lod).rgb;
+      let c_nrm = textureSampleLevel(t_custom_pbr, s_mesh_tex, uvs, i32(base_layer + 1u), lod).rgb * 2.0 - vec3<f32>(1.0);
+      let c_orm4 = textureSampleLevel(t_custom_pbr, s_mesh_tex, uvs, i32(base_layer + 2u), lod);
+      let c_orm = c_orm4.rgb;
+      o.albedo = clamp(c_alb * mix(0.60, 1.0, c_orm.r), vec3<f32>(0.02), vec3<f32>(0.98));
+      o.rough = clamp(c_orm.g, 0.04, 1.0);
+      o.metallic = clamp(c_orm.b, 0.0, 0.98);
+      o.gloss = clamp(mix((1.0 - o.rough) * 0.48, 0.94, o.metallic), 0.02, 0.96);
+      o.bump = normalize(vec3<f32>(c_nrm.x, c_nrm.y, max(c_nrm.z, 0.25)));
+      // The override's own emission replaces the procedural material's (a neon slot overridden
+      // by a photo no longer glows); the ORM alpha masks it per texel.
+      let ce = custom_pbr_slots.emissive[mi.mat];
+      if (ce.a > 0.5) {
+        o.emissive = ce.rgb * c_orm4.a * srgb_to_lin(u.light_time.rgb);
+      }
+    }
+  }
+  return o;
 }
 
 @fragment
@@ -453,38 +519,37 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
     min_in.light_kind = lk;
     min_in.time = time;
 
-    let s = evaluate_material(min_in);
-    albedo = s.albedo;
-    rough = s.rough;
-    gloss = s.gloss;
-    metallic = clamp((gloss - 0.45) * 1.9, 0.0, 0.94);
-    emissive = s.emissive * srgb_to_lin(u.light_time.rgb);
-
-    var bump_ts = s.bump;
-    // Optional custom image-based PBR texture override (`assets/textures/custom/<slug>_{albedo,normal,orm}.png`)
-    if (min_in.mat < 128u && m_surf != 6u) {
-      let slot_v = custom_pbr_slots.slots[min_in.mat >> 2u];
-      let base_layer = slot_v[min_in.mat & 3u];
-      if (base_layer != NO_MESH_TEX) {
-        let pdim = vec2<i32>(textureDimensions(t_custom_pbr));
-        let pp = clamp(vec2<i32>(fract(min_in.uv) * vec2<f32>(pdim)), vec2<i32>(0), pdim - vec2<i32>(1));
-        let c_alb = textureLoad(t_custom_pbr, pp, i32(base_layer), 0).rgb;
-        let c_nrm = textureLoad(t_custom_pbr, pp, i32(base_layer + 1u), 0).rgb * 2.0 - vec3<f32>(1.0);
-        let c_orm4 = textureLoad(t_custom_pbr, pp, i32(base_layer + 2u), 0);
-        let c_orm = c_orm4.rgb;
-        albedo = clamp(c_alb * mix(0.60, 1.0, c_orm.r), vec3<f32>(0.02), vec3<f32>(0.98));
-        rough = clamp(c_orm.g, 0.04, 1.0);
-        metallic = clamp(c_orm.b, 0.0, 0.98);
-        gloss = clamp(mix((1.0 - rough) * 0.48, 0.94, metallic), 0.02, 0.96);
-        bump_ts = normalize(vec3<f32>(c_nrm.x, c_nrm.y, max(c_nrm.z, 0.25)));
-        // The override's own emission replaces the procedural material's (a neon slot overridden
-        // by a photo no longer glows); the ORM alpha masks it per texel.
-        let ce = custom_pbr_slots.emissive[min_in.mat];
-        if (ce.a > 0.5) {
-          emissive = ce.rgb * c_orm4.a * srgb_to_lin(u.light_time.rgb);
-        }
+    // View cosine in the hit chart and the true pixel footprint (`footprint` is floored for the
+    // procedural grain), for the mip level of image overrides.
+    let d_hit = dir_in_hit_chart(primary_dir, (ids.x >> 22u) & 3u, hit_mirrored != ((u.mode_flags.w & 1u) != 0u));
+    let cos_view_o = abs(dot(geom_n, normalize(d_hit)));
+    let tex_fp = hit_t * u.cam_pos_tan.w * 2.0 / rh;
+    // Inside a floor blend's band (`Cell::floor_blend`) the two floor materials are evaluated and
+    // mixed by weight; everywhere else this runs once with `min_in` as it is.
+    let bt = select(0.0, cell_floor_blend_t(c, hit_pos.xy), hit_surf == SURF_FLOOR);
+    let two = bt > 0.0 && bt < 1.0;
+    var acc: CellSurfMat;
+    for (var k = 0u; k < select(1u, 2u, two); k = k + 1u) {
+      var mi = min_in;
+      var wk = 1.0;
+      if (two) {
+        mi.mat = select(cell_floor_mat(c), cell_floor_blend_mat(c), k == 1u);
+        wk = select(1.0 - bt, bt, k == 1u);
       }
+      let sm = eval_cell_surface(mi, m_surf, tex_fp, cos_view_o);
+      acc.albedo = acc.albedo + sm.albedo * wk;
+      acc.rough = acc.rough + sm.rough * wk;
+      acc.gloss = acc.gloss + sm.gloss * wk;
+      acc.metallic = acc.metallic + sm.metallic * wk;
+      acc.emissive = acc.emissive + sm.emissive * wk;
+      acc.bump = acc.bump + sm.bump * wk;
     }
+    albedo = acc.albedo;
+    rough = acc.rough;
+    gloss = acc.gloss;
+    metallic = acc.metallic;
+    emissive = acc.emissive;
+    var bump_ts = acc.bump;
 
     // Perturb shading normal gently from procedural or image-based tangent-space normal map
     let up_ref = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(geom_n.z) < 0.9);
@@ -1045,11 +1110,11 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
           // in place of the procedural material's.
           var alb2 = s2.albedo;
           var em2 = s2.emissive * light_lin;
-          if (mat2 < 128u && cur_step.surf != SURF_EXIT_PANEL) {
+          if (mat2 < 255u && cur_step.surf != SURF_EXIT_PANEL) {
             let base2 = custom_pbr_slots.slots[mat2 >> 2u][mat2 & 3u];
             if (base2 != NO_MESH_TEX) {
               let pdim2 = vec2<i32>(textureDimensions(t_custom_pbr));
-              let pp2 = clamp(vec2<i32>(fract(uvm2.xy) * vec2<f32>(pdim2)), vec2<i32>(0), pdim2 - vec2<i32>(1));
+              let pp2 = clamp(vec2<i32>(fract(uvm2.xy / custom_pbr_scale(mat2)) * vec2<f32>(pdim2)), vec2<i32>(0), pdim2 - vec2<i32>(1));
               let orm2 = textureLoad(t_custom_pbr, pp2, i32(base2 + 2u), 0);
               alb2 = clamp(textureLoad(t_custom_pbr, pp2, i32(base2), 0).rgb * mix(0.60, 1.0, orm2.r), vec3<f32>(0.02), vec3<f32>(0.98));
               let ce2 = custom_pbr_slots.emissive[mat2];

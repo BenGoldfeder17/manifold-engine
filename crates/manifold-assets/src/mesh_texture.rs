@@ -221,6 +221,51 @@ pub fn mip_chain(rgba: &[u8], size: u32) -> Vec<Vec<u8>> {
     levels
 }
 
+/// Mip levels 1.. of a square RGBA8 layer of side `size`, each texel the plain average of its
+/// 2x2 block (no alpha weighting, no bleeding). `srgb_colour = true`: rgb is averaged in linear
+/// light and re-encoded as sRGB (colour maps); `false`: every channel is averaged as stored
+/// (normal, ORM and other data maps). Alpha is always a plain average.
+pub fn mip_chain_unweighted(data: &[u8], size: u32, srgb_colour: bool) -> Vec<Vec<u8>> {
+    let mut levels: Vec<Vec<u8>> = Vec::new();
+    let mut side = size.max(1);
+    while side > 1 {
+        let next = downsample_half_unweighted(levels.last().map_or(data, Vec::as_slice), side, srgb_colour);
+        side /= 2;
+        levels.push(next);
+    }
+    levels
+}
+
+/// One level of [`mip_chain_unweighted`]: half the side (at least 1), each texel the plain
+/// average of a 2x2 block. A buffer too short for `size`² RGBA8 gives zeros (as
+/// [`downsample_half`]).
+fn downsample_half_unweighted(rgba: &[u8], size: u32, srgb_colour: bool) -> Vec<u8> {
+    let s = size.max(1) as usize;
+    let d = (size / 2).max(1) as usize;
+    let mut out = vec![0u8; d * d * 4];
+    if rgba.len() < s * s * 4 {
+        return out;
+    }
+    let lut = decode_lut();
+    for y in 0..d {
+        for x in 0..d {
+            let block = [(2 * x, 2 * y), (2 * x + 1, 2 * y), (2 * x, 2 * y + 1), (2 * x + 1, 2 * y + 1)].map(|(sx, sy)| {
+                let i = (sy.min(s - 1) * s + sx.min(s - 1)) * 4;
+                &rgba[i..i + 4]
+            });
+            let o = (y * d + x) * 4;
+            for c in 0..4 {
+                out[o + c] = if srgb_colour && c < 3 {
+                    encode_srgb(block.iter().map(|p| lut[p[c] as usize]).sum::<f32>() * 0.25)
+                } else {
+                    ((block.iter().map(|p| p[c] as u32).sum::<u32>() + 2) / 4) as u8
+                };
+            }
+        }
+    }
+    out
+}
+
 /// Resample an RGBA8 image (`w x h`) to a square `dst x dst` layer. An image no larger than the
 /// layer on either side is copied (when it is exactly `dst x dst`) or enlarged nearest-neighbour;
 /// otherwise each layer texel is the area-weighted (box) average of the source texels it covers,

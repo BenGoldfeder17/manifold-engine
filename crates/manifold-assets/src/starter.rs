@@ -218,10 +218,13 @@ pub const BASELINE_TEXTURE_LAYERS: usize = 256;
 pub const MAX_TEXTURE_LAYERS: usize = 2048;
 /// Maximum mesh texture layers the registry hands to the GPU mesh texture array.
 pub const MAX_MESH_TEXTURE_LAYERS: usize = MAX_TEXTURE_LAYERS;
-/// Maximum custom PBR override layers: albedo, normal and ORM for each of the 128 material slots.
-/// Above [`BASELINE_TEXTURE_LAYERS`] this needs a GPU with more texture-array layers; on a
-/// 256-layer device the renderer keeps the first 85 slots and warns.
+/// Maximum custom PBR override layers: albedo, normal and ORM for at most 128 overridden material
+/// slots at once, built-in or game ids. Above [`BASELINE_TEXTURE_LAYERS`] this needs a GPU with
+/// more texture-array layers; on a 256-layer device the renderer keeps the first 85 slots and
+/// warns.
 pub const MAX_CUSTOM_PBR_LAYERS: usize = 3 * 128;
+/// First material id a game may define itself (`128..=254`; 255 is `mat::SKY`).
+pub const GAME_MATERIAL_FIRST: u8 = 128;
 /// Most `1024x1024` layers the large mesh texture array holds (the registry's default
 /// [`AssetRegistry::large_texture_capacity`]). The GPU array grows with use: each layer takes
 /// 4 MiB, about 5.3 MiB with its mips, so a full array is about 341 MiB. Layers beyond the
@@ -241,10 +244,74 @@ pub struct CustomSlotMeta {
     /// Scalar applied to `emissive`.
     #[serde(default = "default_emissive_strength")]
     pub emissive_strength: f32,
+    /// Size of one image in cells, `[0.001, 1]` (1.0 = one image per cell face).
+    #[serde(default = "default_override_scale", skip_serializing_if = "is_default_override_scale")]
+    pub scale: f32,
 }
 
 fn default_emissive_strength() -> f32 {
     1.0
+}
+
+fn default_override_scale() -> f32 {
+    1.0
+}
+
+fn is_default_override_scale(v: &f32) -> bool {
+    *v == 1.0
+}
+
+/// Smallest material override image size in cells (1/1000 of a cell): the renderer's shader
+/// clamps the scale it reads to this value, so smaller ones are refused.
+pub const MIN_OVERRIDE_SCALE: f32 = 1.0e-3;
+
+/// `raw` as a material override's image size in cells ([`CustomSlotMeta::scale`],
+/// [`AssetRegistry::custom_pbr_scale`]): an error for a value that is not finite or not in
+/// `[MIN_OVERRIDE_SCALE, 1]` (cells have independent charts, so one image cannot span several
+/// cells).
+pub fn checked_override_scale(raw: f32) -> Result<f32, String> {
+    if !raw.is_finite() {
+        Err(format!("scale {raw} is not a finite number"))
+    } else if !(MIN_OVERRIDE_SCALE..=1.0).contains(&raw) {
+        Err(format!("scale {raw} is outside [{MIN_OVERRIDE_SCALE}, 1]"))
+    } else {
+        Ok(raw)
+    }
+}
+
+impl Default for CustomSlotMeta {
+    fn default() -> Self {
+        Self { source: String::new(), emissive: [0.0; 3], emissive_strength: 1.0, scale: 1.0 }
+    }
+}
+
+/// An image-based material for [`AssetRegistry::set_material_override`]. Build it with
+/// [`MaterialOverride::new`] and set fields; it is `#[non_exhaustive]` so later fields (more maps)
+/// do not break games.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct MaterialOverride {
+    /// Base colour, sRGB (any size; resized to 256x256 with the same triangle filter as files in
+    /// `textures/custom/`).
+    pub albedo: AtlasImage,
+    /// Tangent-space normal map (`None` = flat).
+    pub normal: Option<AtlasImage>,
+    /// Per-texel occlusion (r), roughness (g), metallic (b); alpha masks the emission.
+    /// `None` = uniform: for a built-in slot (< 128) that material's own roughness and metallic
+    /// (as for files), for a game id roughness 0.8, metallic 0.
+    pub orm: Option<AtlasImage>,
+    /// Linear emissive colour (default black), times `emissive_strength` (default 1.0).
+    pub emissive: [f32; 3],
+    pub emissive_strength: f32,
+    /// Image size in cells, `[0.001, 1]` (see [`CustomSlotMeta::scale`]; default 1.0).
+    pub scale: f32,
+}
+
+impl MaterialOverride {
+    /// `albedo` alone: flat normal, uniform ORM, no emission, one image per cell face.
+    pub fn new(albedo: AtlasImage) -> Self {
+        Self { albedo, normal: None, orm: None, emissive: [0.0; 3], emissive_strength: 1.0, scale: 1.0 }
+    }
 }
 
 /// Runtime asset registry holding loaded 3D meshes, `256x256` RGBA8 mesh texture layers,
@@ -258,14 +325,29 @@ pub struct AssetRegistry {
     pub mesh_textures: Vec<Vec<u8>>,
     pub materials: Vec<MaterialAssetDef>,
     /// Packed `256x256` RGBA8 layers (`3` layers per custom material: albedo, normal, ORM).
+    /// A game that empties and refills this list itself must also set to `u32::MAX` the
+    /// `custom_pbr_slots` entries of the slots it set before with
+    /// [`AssetRegistry::set_material_override`], or those slots draw its new layers.
     pub custom_pbr_layers: Vec<Vec<u8>>,
-    /// Per-material slot (`0..128`): `0xFFFF_FFFF` = procedural WGSL material, else base layer index in `custom_pbr_layers`.
-    pub custom_pbr_slots: [u32; 128],
-    /// Per-material slot (`0..128`): `rgb` = linear emissive colour of the custom override
+    /// Per material id `0..=254` (built-in `0..128`, game ids from [`GAME_MATERIAL_FIRST`]):
+    /// `0xFFFF_FFFF` = procedural WGSL material, else base layer index in `custom_pbr_layers`.
+    pub custom_pbr_slots: [u32; 256],
+    /// Per material id `0..=254`: `rgb` = linear emissive colour of the custom override
     /// (already multiplied by its strength; the shader multiplies it by the ORM map's alpha), `a` =
     /// `1.0` when the slot is overridden (the procedural emission of the slot must then be dropped),
     /// `0.0` otherwise.
-    pub custom_pbr_emissive: [[f32; 4]; 128],
+    pub custom_pbr_emissive: [[f32; 4]; 256],
+    /// Per material id `0..=254`: size of one override image in cells, `[0.001, 1]` (1.0 = one
+    /// image per cell face; 0.5 = the image repeats twice across a cell). Read from the `scale`
+    /// key of `textures/custom/<slug>.toml`; the renderer treats a value outside the range as 1.0.
+    pub custom_pbr_scale: [f32; 256],
+    /// Per material id: base layer of the three layers [`AssetRegistry::set_material_override`]
+    /// gave the slot, kept after a clear so the layers are reused (`u32::MAX` = none).
+    custom_pbr_alloc: [u32; 256],
+    /// Revision of the last override change (see [`AssetRegistry::custom_pbr_revision`]).
+    custom_pbr_revision: u64,
+    /// Per `custom_pbr_layers` layer: the revision at which it was last written.
+    custom_pbr_layer_revs: Vec<u64>,
     /// Problems found while loading (files skipped, limits reached); each is also printed once.
     pub warnings: Vec<String>,
     mesh_textures_revision: u64,
@@ -341,8 +423,12 @@ impl AssetRegistry {
             mesh_textures: Vec::new(),
             materials: builtin_material_defs(),
             custom_pbr_layers: Vec::new(),
-            custom_pbr_slots: [u32::MAX; 128],
-            custom_pbr_emissive: [[0.0; 4]; 128],
+            custom_pbr_slots: [u32::MAX; 256],
+            custom_pbr_emissive: [[0.0; 4]; 256],
+            custom_pbr_scale: [1.0; 256],
+            custom_pbr_alloc: [u32::MAX; 256],
+            custom_pbr_revision: 0,
+            custom_pbr_layer_revs: Vec::new(),
             warnings: Vec::new(),
             mesh_textures_revision: 0,
             large_mesh_textures: Vec::new(),
@@ -556,13 +642,28 @@ impl AssetRegistry {
                     },
                     Err(_) => None,
                 };
-                let base_layer = reg.custom_pbr_layers.len() as u32;
-                reg.custom_pbr_layers.push(albedo_256);
-                reg.custom_pbr_layers.push(normal_256);
-                reg.custom_pbr_layers.push(orm_256);
-                reg.custom_pbr_slots[def.id as usize] = base_layer;
+                let scale = match meta.as_ref().map(|m| checked_override_scale(m.scale)) {
+                    None => 1.0,
+                    Some(Ok(s)) => {
+                        if ((1.0 / s) - (1.0 / s).round()).abs() > 1.0e-3 {
+                            reg.warn(format!(
+                                "'{}': scale {s} does not divide a cell evenly (1 / scale is not a whole number), \
+                                 so the image shows a seam at cell edges",
+                                meta_path.display()
+                            ));
+                        }
+                        s
+                    }
+                    Some(Err(e)) => {
+                        reg.warn(format!("'{}': {e}; using 1.0 (one image per cell)", meta_path.display()));
+                        1.0
+                    }
+                };
                 let (e, s) = meta.map(|m| (m.emissive, m.emissive_strength)).unwrap_or(([0.0; 3], 1.0));
-                reg.custom_pbr_emissive[def.id as usize] = [e[0] * s, e[1] * s, e[2] * s, 1.0];
+                let emissive = [e[0] * s, e[1] * s, e[2] * s, 1.0];
+                if let Err(e) = reg.put_override_layers(def.id, albedo_256, normal_256, orm_256, emissive, scale) {
+                    reg.warn(format!("skipped custom PBR override '{}': {e}", def.slug));
+                }
             }
             // Maps whose name matches no material slot are never used: say so.
             if let Ok(rd) = fs::read_dir(&custom_dir) {
@@ -754,6 +855,166 @@ impl AssetRegistry {
             self.large_texture_capacity
         ));
         Ok(layer)
+    }
+
+    /// Override material `slot` (`0..=254`) with images, in this registry only (a built-in slot
+    /// changes for this registry, not for other games or registries). Re-setting a slot reuses its
+    /// layers. Overrides set on `GameSession::assets` last for that session; set them on
+    /// `LevelManager::assets_mut()` to keep them across level loads. Errors: slot 255; no free
+    /// layers (`MAX_CUSTOM_PBR_LAYERS`); an image with zero size or whose `rgba` length is not
+    /// `width * height * 4`; non-finite `emissive`, a negative or non-finite `emissive_strength`; a
+    /// `scale` outside `[0.001, 1]`. On an error the registry is unchanged.
+    ///
+    /// Game ids (`GAME_MATERIAL_FIRST..=254`) can be any cell's `floor_mat`, `wall_mat` or
+    /// `ceil_mat` (not a per-edge `EdgeVisuals::wall_mat`, which takes built-in ids only);
+    /// without an override they render with built-in material 127's look. The renderer picks a
+    /// change up on the app's next frame (`Renderer::sync_material_overrides`), writing only this
+    /// slot's three layers.
+    pub fn set_material_override(&mut self, slot: u8, o: MaterialOverride) -> Result<(), String> {
+        if slot == manifold_core::consts::mat::SKY {
+            return Err(format!("material slot {slot} is the sky and cannot be overridden"));
+        }
+        check_override_image("albedo", &o.albedo)?;
+        if let Some(n) = &o.normal {
+            check_override_image("normal", n)?;
+        }
+        if let Some(orm) = &o.orm {
+            check_override_image("ORM", orm)?;
+        }
+        if !o.emissive.iter().all(|e| e.is_finite()) {
+            return Err(format!("emissive {:?} is not finite", o.emissive));
+        }
+        if !o.emissive_strength.is_finite() || o.emissive_strength < 0.0 {
+            return Err(format!("emissive_strength {} is negative or not finite", o.emissive_strength));
+        }
+        let scale = checked_override_scale(o.scale)?;
+        let albedo = override_image_256(&o.albedo);
+        let normal = o.normal.as_ref().map(override_image_256).unwrap_or_else(flat_normal_256);
+        let orm = match &o.orm {
+            Some(orm) => override_image_256(orm),
+            None => {
+                let own = self.materials.iter().find(|d| d.id == slot && slot < GAME_MATERIAL_FIRST);
+                let (r, m) = own.map(|d| (d.roughness, d.metallic)).unwrap_or((0.8, 0.0));
+                default_orm_256(r, m)
+            }
+        };
+        let (e, s) = (o.emissive, o.emissive_strength);
+        self.put_override_layers(slot, albedo, normal, orm, [e[0] * s, e[1] * s, e[2] * s, 1.0], scale)
+            .map_err(|e| format!("material slot {slot}: {e}"))
+    }
+
+    /// Back to the procedural material; `false` when the slot had no override. Its layers stay
+    /// allocated: the next `set_material_override` of that slot, or of any slot without layers,
+    /// reuses them (unless the game has since pointed another slot's `custom_pbr_slots` entry at
+    /// them).
+    pub fn clear_material_override(&mut self, slot: u8) -> bool {
+        let s = slot as usize;
+        if self.custom_pbr_slots[s] == u32::MAX {
+            return false;
+        }
+        self.custom_pbr_slots[s] = u32::MAX;
+        self.custom_pbr_emissive[s] = [0.0; 4];
+        self.custom_pbr_scale[s] = 1.0;
+        self.custom_pbr_revision = next_custom_pbr_revision();
+        true
+    }
+
+    /// Changes whenever overrides change (load, set, clear). Values come from one process-wide
+    /// counter, so two registries that differ never report the same value. Direct edits of the
+    /// public `custom_pbr_*` fields do not change it.
+    pub fn custom_pbr_revision(&self) -> u64 {
+        self.custom_pbr_revision
+    }
+
+    /// One entry per `custom_pbr_layers` layer: the revision at which it was last written (the
+    /// list is shorter or longer than the layers when a game edited them directly; the next
+    /// `set_material_override` stamps them all again).
+    pub fn custom_pbr_layer_revisions(&self) -> &[u64] {
+        &self.custom_pbr_layer_revs
+    }
+
+    /// Store one override's three `256x256` layers for `slot` (shared by the file loader and
+    /// [`AssetRegistry::set_material_override`]): the slot's own layers when it has some, else
+    /// those of a cleared slot, else three new ones; layers that another slot's
+    /// `custom_pbr_slots` entry points at are never reused. Stamps the registry and the three
+    /// layers with one new revision. On an error (no free layers) nothing changes.
+    fn put_override_layers(
+        &mut self,
+        slot: u8,
+        albedo: Vec<u8>,
+        normal: Vec<u8>,
+        orm: Vec<u8>,
+        emissive: [f32; 4],
+        scale: f32,
+    ) -> Result<(), String> {
+        let s = slot as usize;
+        let len = self.custom_pbr_layers.len();
+        // An allocation past the end (a game emptied the public layer list) counts as none.
+        let fits = |base: u32| base != u32::MAX && (base as usize).saturating_add(3) <= len;
+        // Layers another enabled slot draws from: a game that refilled the list itself may have
+        // pointed its own slots at layers an allocation still names, so such a triple is not
+        // reused (the next choice is taken instead, in the end three new layers).
+        let mut claimed = vec![false; len];
+        for (k, &b) in self.custom_pbr_slots.iter().enumerate() {
+            if k != s && b != u32::MAX {
+                let b = b as usize;
+                claimed[b.min(len)..b.saturating_add(3).min(len)].fill(true);
+            }
+        }
+        let usable = |base: u32| fits(base) && !claimed[base as usize..base as usize + 3].contains(&true);
+        let own = usable(self.custom_pbr_alloc[s]).then_some(self.custom_pbr_alloc[s] as usize);
+        let freed = match own {
+            Some(_) => None,
+            None => (0..self.custom_pbr_alloc.len())
+                .find(|&k| usable(self.custom_pbr_alloc[k]) && self.custom_pbr_slots[k] == u32::MAX),
+        };
+        if own.is_none() && freed.is_none() && len + 3 > MAX_CUSTOM_PBR_LAYERS {
+            return Err(format!(
+                "at most {} overridden material slots fit the GPU texture array",
+                MAX_CUSTOM_PBR_LAYERS / 3
+            ));
+        }
+        let rev = next_custom_pbr_revision();
+        if self.custom_pbr_layer_revs.len() != len {
+            // Layers were added or removed directly: allocations and slots past the end are
+            // dropped (they would alias layers appended later; the renderer already drew those
+            // slots procedurally) and every layer counts as changed.
+            for a in self.custom_pbr_alloc.iter_mut() {
+                if !fits(*a) {
+                    *a = u32::MAX;
+                }
+            }
+            let tables = self.custom_pbr_emissive.iter_mut().zip(self.custom_pbr_scale.iter_mut());
+            for (b, (e, sc)) in self.custom_pbr_slots.iter_mut().zip(tables) {
+                if *b != u32::MAX && !fits(*b) {
+                    (*b, *e, *sc) = (u32::MAX, [0.0; 4], 1.0);
+                }
+            }
+            self.custom_pbr_layer_revs = vec![rev; len];
+        }
+        let base = match (own, freed) {
+            (Some(b), _) => b,
+            (None, Some(k)) => {
+                let b = self.custom_pbr_alloc[k] as usize;
+                self.custom_pbr_alloc[k] = u32::MAX;
+                b
+            }
+            (None, None) => {
+                self.custom_pbr_layers.resize(len + 3, Vec::new());
+                self.custom_pbr_layer_revs.resize(len + 3, rev);
+                len
+            }
+        };
+        self.custom_pbr_layers[base] = albedo;
+        self.custom_pbr_layers[base + 1] = normal;
+        self.custom_pbr_layers[base + 2] = orm;
+        self.custom_pbr_layer_revs[base..base + 3].fill(rev);
+        self.custom_pbr_alloc[s] = base as u32;
+        self.custom_pbr_slots[s] = base as u32;
+        self.custom_pbr_emissive[s] = emissive;
+        self.custom_pbr_scale[s] = scale;
+        self.custom_pbr_revision = rev;
+        Ok(())
     }
 
     /// Counter bumped whenever [`AssetRegistry::large_mesh_textures`] changes (see
@@ -4665,12 +4926,51 @@ fn load_png_rgba_256(path: &Path) -> Option<Vec<u8>> {
         return None;
     }
     let img = image::open(path).ok()?.to_rgba8();
+    Some(rgba_256(img))
+}
+
+/// `img` as a `256x256` RGBA8 override layer: kept as is at that size, else resized with the
+/// triangle filter (for files and [`AssetRegistry::set_material_override`] alike).
+fn rgba_256(img: image::RgbaImage) -> Vec<u8> {
     let resized = if img.width() == 256 && img.height() == 256 {
         img
     } else {
         image::imageops::resize(&img, 256, 256, image::imageops::FilterType::Triangle)
     };
-    Some(resized.into_raw())
+    resized.into_raw()
+}
+
+/// `img` (checked by `check_override_image`) as a `256x256` override layer.
+fn override_image_256(img: &AtlasImage) -> Vec<u8> {
+    match image::RgbaImage::from_raw(img.width, img.height, img.rgba.clone()) {
+        Some(raw) => rgba_256(raw),
+        None => vec![255; 256 * 256 * 4], // unreachable after `check_override_image`
+    }
+}
+
+/// An error for an image with zero size or whose `rgba` length is not `width * height * 4`.
+fn check_override_image(name: &str, img: &AtlasImage) -> Result<(), String> {
+    if img.width == 0 || img.height == 0 {
+        return Err(format!("{name} image is {}x{}: it needs at least one texel", img.width, img.height));
+    }
+    let want = img.width as u64 * img.height as u64 * 4;
+    if img.rgba.len() as u64 != want {
+        return Err(format!(
+            "{name} image is {}x{} but has {} bytes of RGBA8 ({want} expected)",
+            img.width,
+            img.height,
+            img.rgba.len()
+        ));
+    }
+    Ok(())
+}
+
+/// Process-wide source of [`AssetRegistry::custom_pbr_revision`] values, so two registries that
+/// differ never report the same revision. Rendering bookkeeping only (never read by simulation).
+static NEXT_CUSTOM_PBR_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_custom_pbr_revision() -> u64 {
+    NEXT_CUSTOM_PBR_REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 fn flat_normal_256() -> Vec<u8> {

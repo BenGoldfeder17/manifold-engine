@@ -289,6 +289,7 @@ struct Cell {
   ambient: vec4<f32>,
   lights: array<vec4<f32>, 4>,
   light_src: vec4<u32>,
+  floor_blend: vec4<u32>,
 }
 
 struct Sprite {
@@ -321,6 +322,21 @@ fn sprite_tint(s: Sprite) -> vec3<f32> {
   return vec3<f32>(f32((s.ids.z >> 8u) & 0xFFu), f32((s.ids.z >> 16u) & 0xFFu), f32(s.ids.z >> 24u)) / 255.0;
 }
 fn plane_at(pl: vec4<f32>, p: vec2<f32>) -> f32 { return pl.x + pl.y * (p.x - 0.5) + pl.z * (p.y - 0.5); }
+fn cell_floor_blend_on(c: Cell) -> bool { return (c.floor_blend.x & 0x100u) != 0u; }
+fn cell_floor_blend_mat(c: Cell) -> u32 { return c.floor_blend.x & 0xFFu; }
+// Blend weight of the second floor material at cell-local p: 0 = floor_mat, 1 = blend mat.
+fn cell_floor_blend_t(c: Cell, p: vec2<f32>) -> f32 {
+  if (!cell_floor_blend_on(c)) { return 0.0; }
+  let n = unpack2x16snorm(c.floor_blend.y);
+  let w = f32((c.floor_blend.x >> 16u) & 0xFFu) / 255.0 * 0.5;
+  let d = dot(p - vec2<f32>(0.5), n) - bitcast<f32>(c.floor_blend.z);
+  // smoothstep is undefined for a zero-width band: take the hard side there (d > 0, as below).
+  return select(select(0.0, 1.0, d > 0.0), smoothstep(-0.5 * w, 0.5 * w, d), w > 0.0);
+}
+// Floor material at p without blending (secondary rays): the side t > 0.5 is on.
+fn cell_floor_mat_at(c: Cell, p: vec2<f32>) -> u32 {
+  return select(cell_floor_mat(c), cell_floor_blend_mat(c), cell_floor_blend_t(c, p) > 0.5);
+}
 "#;
 
 const TOPO_FNS: &str = r#"
