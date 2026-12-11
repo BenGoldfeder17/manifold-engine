@@ -80,6 +80,54 @@ fn flood_cost_is_bounded() {
 }
 
 #[test]
+fn a_sound_reached_around_a_wall_is_heard() {
+    // Two 5 x 5 rooms side by side, joined only by their top row: a sound one cell east of the
+    // listener through the wall is reached by going up four cells and back down.
+    let mut b = WorldBuilder::new();
+    let a = b.grid(5, 5);
+    let c = b.grid(5, 5);
+    b.link(a.at(4, 4), 0, c.at(0, 4), 2, EdgeKind::Open);
+    let w = b.finish(LevelMeta::default());
+    let listener = Pose::new(a.at(4, 0), 0.5, 0.5, 0.0);
+    let at = sound(c.at(0, 0), [0.5, 0.5]);
+    let old = hear(&w, &listener, &at, 10).expect("hear finds the sound around the wall");
+    let new = hear_within(&w, &listener, &at, 27.0).expect("hear_within finds the sound around the wall");
+    assert!((new.distance - old.distance).abs() < 1.0e-4, "distance {} vs hear {}", new.distance, old.distance);
+    assert!((new.pan - old.pan).abs() < 1.0e-4, "pan {} vs hear {}", new.pan, old.pan);
+}
+
+/// Per-call cost against the old `hear(.., 10)`; run with `--ignored --nocapture`.
+#[test]
+#[ignore]
+fn timing_against_hear() {
+    use std::time::Instant;
+    let mut b = WorldBuilder::new();
+    let p = b.grid(160, 160);
+    let w = b.finish(LevelMeta::default());
+    let listener = Pose::new(p.at(80, 80), 0.5, 0.5, 0.0);
+    let at = sound(p.at(85, 83), [0.5, 0.5]);
+    let n = 50;
+    let t = Instant::now();
+    for _ in 0..n {
+        assert!(hear(&w, &listener, &at, 10).is_some());
+    }
+    eprintln!("hear(.., 10): {:.3} ms per call", t.elapsed().as_secs_f64() * 1000.0 / n as f64);
+    for d in [26.67f32, 53.43, 64.0] {
+        let t = Instant::now();
+        for _ in 0..n {
+            assert!(hear_within(&w, &listener, &at, d).is_some());
+        }
+        eprintln!("hear_within {d} cells: {:.3} ms per call", t.elapsed().as_secs_f64() * 1000.0 / n as f64);
+    }
+    let unheard = sound(p.at(150, 80), [0.5, 0.5]);
+    let t = Instant::now();
+    for _ in 0..n {
+        assert!(hear_within(&w, &listener, &unheard, 64.0).is_none());
+    }
+    eprintln!("hear_within 64 cells, sound 70 away: {:.3} ms per call", t.elapsed().as_secs_f64() * 1000.0 / n as f64);
+}
+
+#[test]
 fn portals_and_mirrors() {
     let mut b = WorldBuilder::new();
     let a = b.grid(3, 3);

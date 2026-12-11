@@ -381,14 +381,7 @@ pub fn unfold_within(
     max_cells: usize,
     pass: impl Fn(&Edge) -> bool,
 ) -> Vec<Unfolded> {
-    // Distance from `from` to the cell square `[0, 1]^2` placed in `root`'s chart by `x`. `x` is
-    // rigid, so this is the distance from `from`, taken into the cell's own chart, to `[0, 1]^2`.
-    let square_dist = |x: &Xf| {
-        let q = x.inverse().point(from);
-        let dx = (-q[0]).max(q[0] - 1.0).max(0.0);
-        let dy = (-q[1]).max(q[1] - 1.0).max(0.0);
-        (dx * dx + dy * dy).sqrt()
-    };
+    let square_dist = |x: &Xf| square_distance(x, from);
     if (root as usize) >= world.len()
         || max_cells == 0
         || !from[0].is_finite()
@@ -398,19 +391,6 @@ pub fn unfold_within(
     {
         return Vec::new();
     }
-    let key = |cell: CellId, x: &Xf| {
-        let c = x.point([0.5, 0.5]);
-        let u = x.dir([1.0, 0.0]);
-        (
-            cell,
-            (c[0] * 100.0).round() as i64,
-            (c[1] * 100.0).round() as i64,
-            (x.dz * 100.0).round() as i64,
-            (u[0] * 2.0).round() as i8,
-            (u[1] * 2.0).round() as i8,
-            x.mirror,
-        )
-    };
     let mut out = vec![Unfolded {
         cell: root,
         to_root: Xf::IDENTITY,
@@ -419,7 +399,7 @@ pub fn unfold_within(
         via_edge: 0,
     }];
     let mut seen = HashSet::new();
-    seen.insert(key(root, &Xf::IDENTITY));
+    seen.insert(image_key(root, &Xf::IDENTITY));
     let mut head = 0;
     while head < out.len() && out.len() < max_cells {
         let cur = out[head];
@@ -430,7 +410,7 @@ pub fn unfold_within(
                 continue;
             }
             let to_root = xf_of(e, edge).inverse().then(&cur.to_root);
-            if square_dist(&to_root) > max_dist || !seen.insert(key(edge.to, &to_root)) {
+            if square_dist(&to_root) > max_dist || !seen.insert(image_key(edge.to, &to_root)) {
                 continue;
             }
             out.push(Unfolded {
@@ -446,6 +426,31 @@ pub fn unfold_within(
         }
     }
     out
+}
+
+/// Distance from `from` to the cell square `[0, 1]^2` placed in a root chart by `x`. `x` is
+/// rigid, so this is the distance from `from`, taken into the cell's own chart, to `[0, 1]^2`.
+pub(crate) fn square_distance(x: &Xf, from: V2) -> f32 {
+    let q = x.inverse().point(from);
+    let dx = (-q[0]).max(q[0] - 1.0).max(0.0);
+    let dy = (-q[1]).max(q[1] - 1.0).max(0.0);
+    (dx * dx + dy * dy).sqrt()
+}
+
+/// Dedupe key of one appearance of `cell` placed in a root chart by `x` (the same key as
+/// [`unfold_all`]'s): the cell, its centre to 0.01 cells, its height shift, its orientation.
+pub(crate) fn image_key(cell: CellId, x: &Xf) -> (CellId, i64, i64, i64, i8, i8, bool) {
+    let c = x.point([0.5, 0.5]);
+    let u = x.dir([1.0, 0.0]);
+    (
+        cell,
+        (c[0] * 100.0).round() as i64,
+        (c[1] * 100.0).round() as i64,
+        (x.dz * 100.0).round() as i64,
+        (u[0] * 2.0).round() as i8,
+        (u[1] * 2.0).round() as i8,
+        x.mirror,
+    )
 }
 
 /// Graph step distance from `root` to every cell (`u32::MAX` if unreachable).
