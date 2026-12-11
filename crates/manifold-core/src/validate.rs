@@ -177,8 +177,7 @@ pub fn validate(world: &World) -> Report {
         if c.ceil_mat == mat::SKY {
             r.stats.sky_cells += 1;
         }
-        for e in 0..4usize {
-            let edge = &c.edges[e];
+        for (e, edge) in c.edges.iter().enumerate() {
             if !edge.linked() {
                 if !matches!(edge.kind, EdgeKind::Wall | EdgeKind::Exit) {
                     push_err(
