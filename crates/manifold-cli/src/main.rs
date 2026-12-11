@@ -108,6 +108,7 @@ Run `manifold <SUBCOMMAND> --help` for a subcommand's options.
 const WORLD_FLAGS: &str = "\
 WORLD SOURCE (default: a procedural Euclidean facility):
   --blueprint <file.toml|.ron|.json>   Level blueprint to load
+  --world <file.ron|.json>   World saved by game code (World::to_ron_string)
   --archetype <euclidean|backrooms|hybrid>  Procedural archetype (alias --template)
   --seed <u64>  --tier <u32>           Procedural seed and depth tier
   --post <clean|cinematic|camcorder|scifi>  Override the post-process profile";
@@ -125,7 +126,7 @@ fn subcommand_usage(cmd: &str) -> Option<String> {
         "map" => format!("manifold map [WORLD SOURCE] [--out out/map.png] [--size <px>] [--depth <n>]\n  Render the unfolded topology map.\n{WORLD_FLAGS}"),
         "agree" => format!("manifold agree [WORLD SOURCE] [--backend auto|vulkan|dx12|metal]\n  CPU vs GPU primary-ray parity; exit 1 below 99.5%.\n{WORLD_FLAGS}"),
         "bench" => format!("manifold bench [WORLD SOURCE] [--size WxH] [--frames N] [--sprites N [--sprites-here]] [--decals N] [--backend auto|vulkan|dx12|metal]\n  Time shader compilation and frames; --sprites adds N spark billboards (spread over every cell, or all in the player's cell), --decals places N decals over the cells' floors, walls and ceilings.\n{WORLD_FLAGS}"),
-        "new" => "manifold new <slug> [--mode euclidean|non_euclidean] [--dir <folder>] [--force]\n  Scaffold a game crate. Default folder: games/<slug> inside this workspace (a workspace\n  member, run with `cargo run -p <slug>`). With --dir outside games/, the crate gets its own\n  [workspace] and depends on this engine by absolute path. Refuses a non-empty folder\n  unless --force.".to_string(),
+        "new" => "manifold new <slug> [--mode euclidean|non_euclidean] [--dir <folder>] [--member] [--force]\n  Scaffold a game crate with its own [workspace] and Cargo.lock, so building it never changes\n  the engine's Cargo.lock. Default folder: games/<slug>; run it with `cd games/<slug>` then\n  `cargo run`. Inside this checkout it depends on the engine crates by relative path, starts\n  from a copy of the engine's Cargo.lock and shares the engine's target/ (.cargo/config.toml).\n  With --dir outside this checkout it depends on the engine by absolute path and has its own\n  target/. --member scaffolds the old layout instead: a member of this workspace (folder\n  directly under games/) that you add to `members` in the root Cargo.toml by hand, which\n  changes the engine's Cargo.lock. Refuses a non-empty folder unless --force.".to_string(),
         _ => return None,
     };
     Some(text)
@@ -405,6 +406,7 @@ fn cmd_levels(args: &[String]) -> Result<(), String> {
 
 fn load_world_from_flags(args: &[String]) -> Result<(World, PostProfile), String> {
     let mut blueprint_path: Option<PathBuf> = None;
+    let mut world_path: Option<PathBuf> = None;
     let mut archetype = LevelArchetype::EuclideanFacility;
     let mut seed = 42u64;
     let mut tier = 1u32;
@@ -417,6 +419,11 @@ fn load_world_from_flags(args: &[String]) -> Result<(World, PostProfile), String
                 blueprint_path = Some(PathBuf::from(&args[i + 1]));
                 i += 1;
             }
+            "--world" if i + 1 < args.len() => {
+                world_path = Some(PathBuf::from(&args[i + 1]));
+                i += 1;
+            }
+            flag @ ("--world" | "--blueprint") => return Err(format!("{flag} needs a file")),
             "--archetype" | "--template" if i + 1 < args.len() => {
                 archetype = match args[i + 1].to_ascii_lowercase().as_str() {
                     "euclidean" | "facility" => LevelArchetype::EuclideanFacility,
@@ -445,6 +452,14 @@ fn load_world_from_flags(args: &[String]) -> Result<(World, PostProfile), String
             _ => {}
         }
         i += 1;
+    }
+
+    if let Some(path) = world_path {
+        if blueprint_path.is_some() {
+            return Err("use one of --world and --blueprint, not both".into());
+        }
+        let world = read_world_file(&path)?;
+        return Ok((world, post_override.unwrap_or(PostProfile::CleanModern)));
     }
 
     if let Some(path) = blueprint_path {
@@ -478,6 +493,47 @@ fn load_world_from_flags(args: &[String]) -> Result<(World, PostProfile), String
         seed,
     });
     Ok((world, post_override.unwrap_or(default_profile)))
+}
+
+/// Read a world file written by game code: `.ron` ([`World::from_ron_str`]) or `.json`
+/// ([`World::from_json_str`]); any other extension is an error naming the two.
+fn read_world_file(path: &Path) -> Result<World, String> {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext != "ron" && ext != "json" {
+        return Err(format!(
+            "world file '{}' must end in .ron or .json",
+            path.display()
+        ));
+    }
+    let raw =
+        fs::read_to_string(path).map_err(|e| format!("cannot read '{}': {e}", path.display()))?;
+    let parsed = if ext == "ron" {
+        World::from_ron_str(&raw)
+    } else {
+        World::from_json_str(&raw)
+    };
+    parsed.map_err(|e| format!("'{}': {e}", path.display()))
+}
+
+/// Refuse a world a session cannot host: no cells, or the spawn cell outside it (a world file can
+/// hold either; a blueprint cannot). `validate` and `map` still report on such a world.
+fn check_world_runnable(world: &World) -> Result<(), String> {
+    let name = &world.meta.name;
+    if world.is_empty() {
+        return Err(format!("world '{name}' has no cells"));
+    }
+    let spawn = world.meta.spawn.cell;
+    if spawn as usize >= world.len() {
+        return Err(format!(
+            "world '{name}': spawn cell {spawn} is outside the world ({} cells)",
+            world.len()
+        ));
+    }
+    Ok(())
 }
 
 fn parse_post_profile(s: &str) -> Result<PostProfile, String> {
@@ -515,6 +571,7 @@ fn cmd_validate(args: &[String]) -> Result<(), String> {
 
 fn cmd_shot(args: &[String]) -> Result<(), String> {
     let (world, post_profile) = load_world_from_flags(args)?;
+    check_world_runnable(&world)?;
     let mut out_path = PathBuf::from("out/shot.png");
     let mut size = (1280u32, 720u32);
     let mut quality = RayQuality::High;
@@ -897,6 +954,7 @@ fn cmd_map(args: &[String]) -> Result<(), String> {
 
 fn cmd_agree(args: &[String]) -> Result<(), String> {
     let (world, post_profile) = load_world_from_flags(args)?;
+    check_world_runnable(&world)?;
     let backend = flag_value(args, "--backend")
         .map(parse_backend)
         .transpose()?
@@ -941,6 +999,7 @@ fn cmd_agree(args: &[String]) -> Result<(), String> {
 
 fn cmd_bench(args: &[String]) -> Result<(), String> {
     let (world, post_profile) = load_world_from_flags(args)?;
+    check_world_runnable(&world)?;
     let mut frames = 24u32;
     let mut size = (1920u32, 1080u32);
     let mut extra_sprites = 0usize;
@@ -1220,8 +1279,48 @@ fn toml_path(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
 }
 
+/// `to` as a path relative to the folder `from` (both absolute, without `..`), e.g. `../..` from
+/// `<root>/games/<slug>` to `<root>`. `None` when no relative path exists (another drive on
+/// Windows).
+fn relative_path(from: &Path, to: &Path) -> Option<PathBuf> {
+    let from: Vec<_> = from.components().collect();
+    let to: Vec<_> = to.components().collect();
+    if from.first() != to.first() {
+        return None;
+    }
+    let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+    let mut rel = PathBuf::new();
+    for _ in common..from.len() {
+        rel.push("..");
+    }
+    for c in &to[common..] {
+        rel.push(c.as_os_str());
+    }
+    if rel.as_os_str().is_empty() {
+        rel.push(".");
+    }
+    Some(rel)
+}
+
+/// The `[profile.*]` tables of the engine's root `Cargo.toml`, copied into standalone games so
+/// they build with the same settings and, inside this checkout, reuse the engine crates already
+/// built in the shared `target/`. A unit test keeps this equal to the root file.
+const ENGINE_PROFILES: &str = "[profile.dev]
+opt-level = 1
+debug = \"line-tables-only\"
+
+[profile.dev.package.\"*\"]
+opt-level = 2
+debug = false
+
+[profile.release]
+codegen-units = 16
+incremental = true
+";
+
 /// `Cargo.toml` for a scaffolded game. `engine` is `None` for a member of this workspace
-/// (`games/<slug>`), or the engine root for a standalone crate with its own `[workspace]`.
+/// (`--member`), or the engine root for a standalone crate with its own `[workspace]`: a path
+/// relative to the game's folder (`../..` for `games/<slug>`) or an absolute one.
 fn scaffold_manifest(slug: &str, engine: Option<&Path>) -> String {
     let mut s = format!("[package]\nname = \"{slug}\"\nversion = \"0.1.0\"\n");
     match engine {
@@ -1242,25 +1341,54 @@ fn scaffold_manifest(slug: &str, engine: Option<&Path>) -> String {
     }
     if engine.is_some() {
         s.push_str(
-            "\n# Same optimisation levels as the engine workspace, so the game runs at full speed in dev builds.\n[profile.dev]\nopt-level = 1\n\n[profile.dev.package.\"*\"]\nopt-level = 2\n",
+            "\n# Same profiles as the engine workspace, so the game runs at full speed in dev builds\n# and reuses engine crates built with the same settings.\n",
         );
+        s.push_str(ENGINE_PROFILES);
     }
     s
 }
 
-/// `src/main.rs` for a scaffolded game. `engine_assets` is a fallback assets folder baked in
-/// for standalone crates (the engine's own `assets/`).
-fn scaffold_main_rs(slug: &str, non_euclidean: bool, engine_assets: Option<&Path>) -> String {
+/// Where a standalone game's `main.rs` finds the engine's `assets/` folder when no other assets
+/// folder is found.
+#[derive(Clone, Copy)]
+enum EngineAssets<'a> {
+    /// Relative to the game's folder (`CARGO_MANIFEST_DIR`): a game inside this checkout, which
+    /// then still finds the assets when its binary runs from elsewhere.
+    FromManifestDir(&'a Path),
+    /// An absolute path: a game outside this checkout.
+    Absolute(&'a Path),
+}
+
+/// `src/main.rs` for a scaffolded game. `engine_assets` is `None` for a member of this
+/// workspace, or the fallback assets folder baked in for a standalone crate (the engine's own
+/// `assets/`).
+fn scaffold_main_rs(slug: &str, non_euclidean: bool, engine_assets: Option<EngineAssets>) -> String {
     let (music, amb) = if non_euclidean {
         ("track_liminal_tape_drone", "ambient_fluorescent_hum")
     } else {
         ("track_aether_ambient_synth", "ambient_wind_courtyard")
     };
-    let (fallback_const, fallback) = match engine_assets {
-        Some(p) => (
+    let run_doc = if engine_assets.is_some() {
+        format!(
+            "//! Run it:            cargo run                  (inside this folder)\n//! Headless check:    cargo run -- --headless-shot out/{slug}.png"
+        )
+    } else {
+        format!(
+            "//! Run it:            cargo run -p {slug}            (or `cargo run` inside this folder)\n//! Headless check:    cargo run -p {slug} -- --headless-shot out/{slug}.png"
+        )
+    };
+    let assets_value = match engine_assets {
+        Some(EngineAssets::FromManifestDir(p)) => Some(format!(
+            "concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/{}\")",
+            toml_path(p)
+        )),
+        Some(EngineAssets::Absolute(p)) => Some(format!("\"{}\"", toml_path(p))),
+        None => None,
+    };
+    let (fallback_const, fallback) = match assets_value {
+        Some(value) => (
             format!(
-                "\n/// The engine's assets folder, used when no other assets folder is found.\nconst ENGINE_ASSETS: &str = \"{}\";\n",
-                toml_path(p)
+                "\n/// The engine's assets folder, used when no other assets folder is found.\nconst ENGINE_ASSETS: &str = {value};\n"
             ),
             "\n    // Built outside the engine workspace: fall back to the engine's assets folder.\n    if opts.assets_dir.is_none() && std::path::Path::new(ENGINE_ASSETS).is_dir() {\n        opts.assets_dir = Some(ENGINE_ASSETS.into());\n    }\n".to_string(),
         ),
@@ -1269,8 +1397,7 @@ fn scaffold_main_rs(slug: &str, non_euclidean: bool, engine_assets: Option<&Path
     format!(
         r#"//! {slug}: a Manifold Engine game.
 //!
-//! Run it:            cargo run -p {slug}            (or `cargo run` inside this folder)
-//! Headless check:    cargo run -p {slug} -- --headless-shot out/{slug}.png
+{run_doc}
 
 #![forbid(unsafe_code)]
 
@@ -1310,8 +1437,41 @@ fn main() {{
     )
 }
 
+/// Files a standalone game inside this checkout needs besides its sources:
+/// `.cargo/config.toml`, which points cargo at the engine's `target/` (cargo reads it when it
+/// runs inside the game's folder), and a copy of the engine's `Cargo.lock`, so the game builds
+/// with the engine's pinned versions (offline too) and reuses the engine crates already built.
+/// Without a `Cargo.lock` in `root` only the config is written.
+fn write_in_root_files(root: &Path, target_dir: &Path) -> Result<(), String> {
+    let engine_target = relative_path(target_dir, root)
+        .unwrap_or_else(|| root.to_path_buf())
+        .join("target");
+    let config_dir = target_dir.join(".cargo");
+    fs::create_dir_all(&config_dir)
+        .map_err(|e| format!("failed creating '{}': {e}", config_dir.display()))?;
+    fs::write(
+        config_dir.join("config.toml"),
+        format!(
+            "# Build into the engine checkout's target folder, so engine crates built there are reused.\n[build]\ntarget-dir = \"{}\"\n",
+            toml_path(&engine_target)
+        ),
+    )
+    .map_err(|e| format!("failed writing .cargo/config.toml: {e}"))?;
+    let lock = root.join("Cargo.lock");
+    if lock.is_file() {
+        fs::copy(&lock, target_dir.join("Cargo.lock"))
+            .map_err(|e| format!("failed copying '{}': {e}", lock.display()))?;
+    }
+    Ok(())
+}
+
 fn cmd_new(args: &[String]) -> Result<(), String> {
-    let usage = "usage: manifold new <game-slug> [--mode euclidean|non_euclidean] [--dir <folder>] [--force]";
+    cmd_new_in(&engine_root(), args)
+}
+
+/// `manifold new` against the engine checkout at `root`.
+fn cmd_new_in(root: &Path, args: &[String]) -> Result<(), String> {
+    let usage = "usage: manifold new <game-slug> [--mode euclidean|non_euclidean] [--dir <folder>] [--member] [--force]";
     let slug = args
         .first()
         .filter(|s| !s.starts_with("--"))
@@ -1321,6 +1481,7 @@ fn cmd_new(args: &[String]) -> Result<(), String> {
     let mut mode = "euclidean".to_string();
     let mut dir_arg: Option<PathBuf> = None;
     let mut force = false;
+    let mut member_flag = false;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -1333,6 +1494,7 @@ fn cmd_new(args: &[String]) -> Result<(), String> {
                 i += 1;
             }
             "--force" => force = true,
+            "--member" => member_flag = true,
             other => return Err(format!("unexpected argument '{other}'. {usage}")),
         }
         i += 1;
@@ -1347,7 +1509,6 @@ fn cmd_new(args: &[String]) -> Result<(), String> {
         }
     };
 
-    let root = engine_root();
     let games_dir = root.join("games");
     let target_dir = match &dir_arg {
         Some(d) => absolute(d),
@@ -1359,7 +1520,22 @@ fn cmd_new(args: &[String]) -> Result<(), String> {
             target_dir.display()
         ));
     }
-    let is_member = target_dir.parent() == Some(games_dir.as_path());
+    let is_member = member_flag;
+    if is_member && target_dir.parent() != Some(games_dir.as_path()) {
+        return Err(format!(
+            "--member scaffolds a member of the engine workspace, which must be a folder directly under '{}'; '{}' is not (drop --member for a game with its own workspace)",
+            games_dir.display(),
+            target_dir.display()
+        ));
+    }
+    let in_root = target_dir.starts_with(root);
+    // Inside this checkout a standalone game points at the engine by relative path, so the
+    // checkout can move; elsewhere (or with no relative path) by absolute path.
+    let engine_path = if in_root {
+        relative_path(&target_dir, root).unwrap_or_else(|| root.to_path_buf())
+    } else {
+        root.to_path_buf()
+    };
     if let Ok(mut entries) = fs::read_dir(&target_dir)
         && entries.next().is_some()
         && !force
@@ -1383,18 +1559,27 @@ fn cmd_new(args: &[String]) -> Result<(), String> {
     fs::write(target_dir.join("levels/main_level.toml"), bp.to_toml_string()?)
         .map_err(|e| format!("failed writing blueprint: {e}"))?;
 
-    let engine = (!is_member).then_some(root.as_path());
+    let engine = (!is_member).then_some(engine_path.as_path());
     fs::write(target_dir.join("Cargo.toml"), scaffold_manifest(&slug, engine))
         .map_err(|e| format!("failed writing Cargo.toml: {e}"))?;
-    let engine_assets = (!is_member).then(|| root.join("assets"));
+    let engine_assets_path = engine_path.join("assets");
+    let engine_assets = match (is_member, in_root) {
+        (true, _) => None,
+        (false, true) => Some(EngineAssets::FromManifestDir(&engine_assets_path)),
+        (false, false) => Some(EngineAssets::Absolute(&engine_assets_path)),
+    };
     fs::write(
         target_dir.join("src/main.rs"),
-        scaffold_main_rs(&slug, non_euclidean, engine_assets.as_deref()),
+        scaffold_main_rs(&slug, non_euclidean, engine_assets),
     )
     .map_err(|e| format!("failed writing src/main.rs: {e}"))?;
     if !is_member {
-        fs::write(target_dir.join(".gitignore"), "/target\n")
-            .map_err(|e| format!("failed writing .gitignore: {e}"))?;
+        if in_root {
+            write_in_root_files(root, &target_dir)?;
+        } else {
+            fs::write(target_dir.join(".gitignore"), "/target\n")
+                .map_err(|e| format!("failed writing .gitignore: {e}"))?;
+        }
     }
 
     println!(
@@ -1403,9 +1588,25 @@ fn cmd_new(args: &[String]) -> Result<(), String> {
         target_dir.display()
     );
     if is_member {
-        println!("Next (from '{}'):", root.display());
+        let rel = relative_path(root, &target_dir).unwrap_or_else(|| target_dir.clone());
+        println!(
+            "Workspace member: add \"{}\" to `members` in '{}' by hand (building it then adds it to the engine's Cargo.lock). Next (from '{}'):",
+            toml_path(&rel),
+            root.join("Cargo.toml").display(),
+            root.display()
+        );
         println!("  cargo run -p {slug} -- --headless-shot out/{slug}.png   # check it renders");
         println!("  cargo run -p {slug}                                     # play it");
+    } else if in_root {
+        let rel = relative_path(root, &target_dir).unwrap_or_else(|| target_dir.clone());
+        println!(
+            "Standalone workspace (own Cargo.lock, engine at '{}', builds into the engine's target/). Next (from '{}'):",
+            toml_path(&engine_path),
+            root.display()
+        );
+        println!("  cd {}", toml_path(&rel));
+        println!("  cargo run -- --headless-shot out/{slug}.png   # check it renders");
+        println!("  cargo run                                     # play it");
     } else {
         println!("Standalone crate (own [workspace], engine at '{}'). Next:", root.display());
         println!("  cd \"{}\"", target_dir.display());
@@ -1421,15 +1622,18 @@ fn cmd_new(args: &[String]) -> Result<(), String> {
 /// loudly instead of being skipped.
 const PLAYTEST_SCHEMA: &str = r#"PLAYTEST SCRIPT SCHEMA (`manifold playtest --script <file.toml>`)
 
-A playtest loads one level blueprint into a GameSession (the engine's built-in gameplay; a
-game crate's own Rust logic is not run), plays the steps in order, then checks the [expect]
-assertions. It prints a JSON report on stdout and exits 1 if any assertion fails. Unknown keys
-are errors.
+A playtest loads one level (a blueprint, or a world file saved by game code) into a
+GameSession (the engine's built-in gameplay; a game crate's own Rust logic is not run), plays
+the steps in order, then checks the [expect] assertions. It prints a JSON report on stdout and
+exits 1 if any assertion fails. Unknown keys are errors.
 
 Top level:
   name      = "..."            required, report title
-  blueprint = "path.toml"      required; .toml/.ron/.json, found relative to the working
-                               directory, the script's folder, or up to 3 folders above it
+  blueprint = "path.toml"      the level blueprint; .toml/.ron/.json, found relative to the
+                               working directory, the script's folder, or up to 3 folders above it
+  world     = "path.ron"       instead of blueprint: a world file (.ron/.json) written with
+                               World::to_ron_string / to_json_string, found the same way and
+                               played with the clean post profile; set exactly one of the two
   dt        = 0.0166667        optional seconds per frame (default 1/60, clamped 1/240..0.05)
 
 [[steps]]                      zero or more, run in order; every key optional
@@ -1485,7 +1689,12 @@ Top level:
 #[serde(deny_unknown_fields)]
 struct PlaytestScript {
     name: String,
-    blueprint: String,
+    /// Level blueprint; exactly one of `blueprint` and `world` is set.
+    #[serde(default)]
+    blueprint: Option<String>,
+    /// World file written by game code (`.ron` / `.json`, see `World::to_ron_string`).
+    #[serde(default)]
+    world: Option<String>,
     #[serde(default = "default_playtest_dt")]
     dt: f32,
     #[serde(default)]
@@ -1754,26 +1963,55 @@ fn run_playtest(
     let script = parse_playtest_script(&raw_script)
         .map_err(|e| format!("invalid playtest script '{}': {e}", script_path.display()))?;
 
-    let bp_path = resolve_playtest_blueprint(&script_path, &script.blueprint)?;
-    let bp_raw = fs::read_to_string(&bp_path)
-        .map_err(|e| format!("cannot read blueprint '{}': {e}", bp_path.display()))?;
-    let ext = bp_path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let bp = if ext == "ron" {
-        LevelBlueprint::from_ron_str(&bp_raw)?
-    } else if ext == "json" {
-        LevelBlueprint::from_json_str(&bp_raw)?
-    } else {
-        LevelBlueprint::from_toml_str(&bp_raw)?
+    let (level_path, world, post_profile) = match (&script.blueprint, &script.world) {
+        (Some(bp_ref), None) => {
+            let bp_path = resolve_playtest_blueprint(script_path, bp_ref)?;
+            let bp_raw = fs::read_to_string(&bp_path)
+                .map_err(|e| format!("cannot read blueprint '{}': {e}", bp_path.display()))?;
+            let ext = bp_path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let bp = if ext == "ron" {
+                LevelBlueprint::from_ron_str(&bp_raw)?
+            } else if ext == "json" {
+                LevelBlueprint::from_json_str(&bp_raw)?
+            } else {
+                LevelBlueprint::from_toml_str(&bp_raw)?
+            };
+            let world = bp.compile()?;
+            (bp_path, world, bp.post_profile)
+        }
+        (None, Some(world_ref)) => {
+            let world_path = resolve_playtest_blueprint(script_path, world_ref).map_err(|_| {
+                format!(
+                    "playtest world '{}' not found relative to cwd or '{}'",
+                    world_ref,
+                    script_path.display()
+                )
+            })?;
+            let world = read_world_file(&world_path)?;
+            check_world_runnable(&world)
+                .map_err(|e| format!("playtest world '{}': {e}", world_path.display()))?;
+            (world_path, world, PostProfile::CleanModern)
+        }
+        (Some(_), Some(_)) => {
+            return Err(format!(
+                "playtest script '{}' sets both `blueprint` and `world`; use one",
+                script_path.display()
+            ));
+        }
+        (None, None) => {
+            return Err(format!(
+                "playtest script '{}' needs a level: `blueprint = \"...\"` or `world = \"...\"`",
+                script_path.display()
+            ));
+        }
     };
-    let post_profile = bp.post_profile;
-    let world = bp.compile()?;
 
-    // Discover assets dir near blueprint or cwd
-    let assets_dir = bp_path
+    // Discover assets dir near the level file or cwd
+    let assets_dir = level_path
         .parent()
         .and_then(|p| p.parent())
         .filter(|p| p.join("assets.toml").is_file() || p.join("meshes").is_dir())
@@ -2309,6 +2547,7 @@ mod tests {
         assert!(member.contains("manifold-app = { workspace = true }"));
         assert!(!member.contains("[workspace]"));
         assert!(!member.contains("path ="));
+        assert!(!member.contains("[profile."), "a member uses the workspace's profiles");
 
         let root = Path::new("C:/engine");
         let standalone = scaffold_manifest("my-game", Some(root));
@@ -2320,9 +2559,176 @@ mod tests {
         let main_member = scaffold_main_rs("my-game", false, None);
         assert!(!main_member.contains("ENGINE_ASSETS"));
         assert!(main_member.contains("resolved_assets_dir"));
-        let main_alone = scaffold_main_rs("my-game", true, Some(Path::new("C:/engine/assets")));
+        assert!(main_member.contains("cargo run -p my-game"));
+        let main_alone = scaffold_main_rs(
+            "my-game",
+            true,
+            Some(EngineAssets::Absolute(Path::new("C:/engine/assets"))),
+        );
         assert!(main_alone.contains("const ENGINE_ASSETS: &str = \"C:/engine/assets\";"));
         assert!(main_alone.contains("track_liminal_tape_drone"));
+        assert!(!main_alone.contains("cargo run -p"), "a standalone game runs with plain `cargo run`");
+    }
+
+    /// A fake engine checkout in the temp folder (a `Cargo.toml` and a `Cargo.lock`), so
+    /// `manifold new` can be run against it without writing inside the real checkout.
+    fn fake_engine_root(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("manifold_issue47_{}_{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("games")).unwrap();
+        fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = []\nexclude = [\"games\"]\n").unwrap();
+        fs::write(
+            root.join("Cargo.lock"),
+            "# fake lock\nversion = 4\n\n[[package]]\nname = \"bytemuck\"\nversion = \"1.25.0\"\n",
+        )
+        .unwrap();
+        absolute(&root)
+    }
+
+    fn new_in(root: &Path, args: &[&str]) -> Result<(), String> {
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        cmd_new_in(root, &args)
+    }
+
+    #[test]
+    fn default_scaffold_is_a_standalone_workspace_with_relative_paths() {
+        let root = fake_engine_root("default");
+        let lock_before = fs::read(root.join("Cargo.lock")).unwrap();
+        new_in(&root, &["t47-game", "--mode", "euclidean"]).unwrap();
+        let game = root.join("games/t47-game");
+
+        let manifest = fs::read_to_string(game.join("Cargo.toml")).unwrap();
+        assert!(manifest.contains("\n[workspace]\n"), "{manifest}");
+        assert!(manifest.contains("manifold-app = { path = \"../../crates/manifold-app\" }"), "{manifest}");
+        assert!(manifest.contains("manifold-core = { path = \"../../crates/manifold-core\" }"), "{manifest}");
+        assert!(!manifest.contains(&toml_path(&root)), "no absolute engine path: {manifest}");
+        assert!(manifest.contains("[profile.dev]\nopt-level = 1\ndebug = \"line-tables-only\""), "{manifest}");
+        assert!(manifest.contains(ENGINE_PROFILES), "{manifest}");
+        assert!(manifest.parse::<toml::Table>().is_ok(), "valid TOML: {manifest}");
+
+        let config = fs::read_to_string(game.join(".cargo/config.toml")).unwrap();
+        assert!(config.contains("target-dir = \"../../target\""), "{config}");
+        assert_eq!(fs::read(game.join("Cargo.lock")).unwrap(), lock_before, "engine lock copied");
+        assert_eq!(fs::read(root.join("Cargo.lock")).unwrap(), lock_before, "engine lock untouched");
+        assert!(!game.join(".gitignore").exists(), "an in-checkout game builds into the engine's target");
+
+        let main_rs = fs::read_to_string(game.join("src/main.rs")).unwrap();
+        assert!(
+            main_rs.contains("concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/../../assets\")"),
+            "{main_rs}"
+        );
+        assert!(!main_rs.contains("cargo run -p"), "{main_rs}");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn member_flag_keeps_the_old_manifest() {
+        let root = fake_engine_root("member");
+        new_in(&root, &["t47-member", "--member"]).unwrap();
+        let game = root.join("games/t47-member");
+        let manifest = fs::read_to_string(game.join("Cargo.toml")).unwrap();
+        assert_eq!(manifest, scaffold_manifest("t47-member", None));
+        assert!(!game.join(".cargo").exists());
+        assert!(!game.join("Cargo.lock").exists());
+        assert!(!game.join(".gitignore").exists());
+        let main_rs = fs::read_to_string(game.join("src/main.rs")).unwrap();
+        assert!(!main_rs.contains("ENGINE_ASSETS"));
+        assert!(main_rs.contains("cargo run -p t47-member"));
+
+        // --member with a folder directly under games/ is fine; anywhere else it is an error.
+        let other = root.join("games/other-name");
+        new_in(&root, &["t47-m2", "--member", "--dir", &other.to_string_lossy()]).unwrap();
+        assert!(other.join("Cargo.toml").is_file());
+        for bad in [root.join("tools/g"), root.join("games/a/b"), std::env::temp_dir().join("elsewhere_t47")] {
+            let err = new_in(&root, &["t47-m3", "--member", "--dir", &bad.to_string_lossy()])
+                .expect_err("--member outside games/ is an error");
+            assert!(err.contains("--member"), "{err}");
+            assert!(!bad.join("Cargo.toml").exists(), "nothing written for {}", bad.display());
+        }
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn config_toml_points_at_the_engine_target() {
+        let root = fake_engine_root("config");
+        for (game, want) in [
+            ("games/slug", "../../target"),
+            ("games/a/b", "../../../target"),
+            ("tools/g", "../../target"),
+        ] {
+            let dir = root.join(game);
+            fs::create_dir_all(&dir).unwrap();
+            write_in_root_files(&root, &dir).unwrap();
+            let config = fs::read_to_string(dir.join(".cargo/config.toml")).unwrap();
+            let table: toml::Table = config.parse().unwrap();
+            assert_eq!(table["build"]["target-dir"].as_str(), Some(want), "{game}: {config}");
+        }
+        // A deeper in-checkout folder also gets relative crate paths through `new`.
+        let deep = root.join("games/a/deep-game");
+        new_in(&root, &["deep-game", "--dir", &deep.to_string_lossy()]).unwrap();
+        let manifest = fs::read_to_string(deep.join("Cargo.toml")).unwrap();
+        assert!(manifest.contains("path = \"../../../crates/manifold-app\""), "{manifest}");
+        let main_rs = fs::read_to_string(deep.join("src/main.rs")).unwrap();
+        assert!(main_rs.contains("\"/../../../assets\")"), "{main_rs}");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn lock_file_is_copied() {
+        let root = fake_engine_root("lock");
+        let dir = root.join("games/locked");
+        fs::create_dir_all(&dir).unwrap();
+        write_in_root_files(&root, &dir).unwrap();
+        assert_eq!(
+            fs::read(dir.join("Cargo.lock")).unwrap(),
+            fs::read(root.join("Cargo.lock")).unwrap()
+        );
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn assets_fallback_uses_the_manifest_dir() {
+        let main_rs = scaffold_main_rs(
+            "my-game",
+            false,
+            Some(EngineAssets::FromManifestDir(Path::new("../../assets"))),
+        );
+        assert!(
+            main_rs.contains(
+                "const ENGINE_ASSETS: &str = concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/../../assets\");"
+            ),
+            "{main_rs}"
+        );
+        assert!(main_rs.contains("opts.assets_dir = Some(ENGINE_ASSETS.into());"));
+        assert!(main_rs.contains("track_aether_ambient_synth"));
+    }
+
+    #[test]
+    fn relative_paths_between_folders() {
+        let base = absolute(&std::env::temp_dir()).join("rel47");
+        assert_eq!(relative_path(&base.join("games/g"), &base), Some(PathBuf::from("../..")));
+        assert_eq!(relative_path(&base.join("games/a/b"), &base), Some(PathBuf::from("../../..")));
+        assert_eq!(
+            relative_path(&base.join("games/g"), &base.join("target")),
+            Some(PathBuf::from("../../target"))
+        );
+        assert_eq!(relative_path(&base, &base), Some(PathBuf::from(".")));
+        #[cfg(windows)]
+        assert_eq!(relative_path(Path::new("C:/a/b"), Path::new("D:/a")), None);
+    }
+
+    #[test]
+    fn engine_profiles_match_the_root_manifest() {
+        let root_manifest = fs::read_to_string(engine_root().join("Cargo.toml")).unwrap();
+        let root: toml::Table = root_manifest.parse().unwrap();
+        let copied: toml::Table = ENGINE_PROFILES.parse().unwrap();
+        assert_eq!(copied.get("profile"), root.get("profile"), "ENGINE_PROFILES is out of date");
+        assert_eq!(copied.len(), 1, "only [profile.*] tables");
+        // The root workspace leaves game folders out, so building a game never edits its lock.
+        let ws = root["workspace"].as_table().unwrap();
+        let members: Vec<&str> = ws["members"].as_array().unwrap().iter().filter_map(|m| m.as_str()).collect();
+        assert!(!members.iter().any(|m| m.starts_with("games")), "{members:?}");
+        assert_eq!(ws["exclude"].as_array().unwrap()[0].as_str(), Some("games"));
     }
 
     #[test]

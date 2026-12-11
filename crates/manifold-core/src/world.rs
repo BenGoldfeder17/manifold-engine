@@ -944,4 +944,28 @@ impl World {
         }
         Ok(crate::topo::wall_mount_pose(cell, edge, along, standoff))
     }
+
+    /// The world as pretty RON, for `manifold <cmd> --world file.ron`. Reading it back with
+    /// [`World::from_ron_str`] gives an equal world when every value is finite; a NaN or infinite
+    /// value may fail to write or read, and a world that reads back with one fails `validate`.
+    pub fn to_ron_string(&self) -> Result<String, String> {
+        ron::ser::to_string_pretty(self, ron::ser::PrettyConfig::default())
+            .map_err(|e| format!("RON world serialize error: {e}"))
+    }
+
+    /// Read a world written by [`World::to_ron_string`].
+    pub fn from_ron_str(s: &str) -> Result<World, String> {
+        ron::from_str(s).map_err(|e| format!("RON world parse error: {e}"))
+    }
+
+    /// The world as pretty JSON, for `manifold <cmd> --world file.json`. NaN and infinite values
+    /// are written as `null`, which [`World::from_json_str`] rejects.
+    pub fn to_json_string(&self) -> Result<String, String> {
+        serde_json::to_string_pretty(self).map_err(|e| format!("JSON world serialize error: {e}"))
+    }
+
+    /// Read a world written by [`World::to_json_string`].
+    pub fn from_json_str(s: &str) -> Result<World, String> {
+        serde_json::from_str(s).map_err(|e| format!("JSON world parse error: {e}"))
+    }
 }

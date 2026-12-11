@@ -343,6 +343,29 @@ impl AssetRegistry {
         }
     }
 
+    /// A registry with nothing in it, not even the built-in meshes and materials: a placeholder for
+    /// moving a registry out of a struct (`std::mem::replace`). Not meant for rendering.
+    pub fn empty() -> Self {
+        Self {
+            root_dir: None,
+            meshes: Vec::new(),
+            mesh_lookup: HashMap::new(),
+            mesh_textures: Vec::new(),
+            materials: Vec::new(),
+            custom_pbr_layers: Vec::new(),
+            custom_pbr_slots: [u32::MAX; 128],
+            custom_pbr_emissive: [[0.0; 4]; 128],
+            warnings: Vec::new(),
+            mesh_textures_revision: 0,
+            large_mesh_textures: Vec::new(),
+            large_mesh_textures_revision: 0,
+            large_texture_capacity: LARGE_MESH_TEXTURE_LAYERS,
+            custom_sprite_kinds: Vec::new(),
+            custom_decals: Vec::new(),
+            vfx_revision: 0,
+        }
+    }
+
     fn warn(&mut self, msg: String) {
         eprintln!("manifold-assets: warning: {msg}");
         self.warnings.push(msg);

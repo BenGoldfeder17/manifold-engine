@@ -174,9 +174,24 @@ pub enum LevelSource {
         seed: u64,
         post_profile: PostProfile,
     },
+    /// A world built in Rust (`WorldBuilder::finish`); each load uses a clone of it, so loading
+    /// or hot-reloading the level again starts from this world.
+    World(Box<World>, PostProfile),
+    /// A world built by `build(seed)` each time the level is loaded or hot-reloaded: the same
+    /// seed gives the same level again. A plain function pointer, so the descriptor stays
+    /// `Clone`.
+    Generator {
+        build: fn(u64) -> World,
+        seed: u64,
+        post_profile: PostProfile,
+    },
 }
 
 impl LevelSource {
+    /// The level's world and post profile. A world built in Rust ([`LevelSource::World`],
+    /// [`LevelSource::Generator`]) is refused when it has no cells or its spawn cell is outside
+    /// it; nothing else is checked here (hosts call [`validate`], e.g.
+    /// [`LevelManager::validate_all_levels`]).
     pub fn compile(&self) -> Result<(World, PostProfile), String> {
         match self {
             Self::BlueprintFile(path) => {
@@ -216,8 +231,38 @@ impl LevelSource {
                 });
                 Ok((world, *post_profile))
             }
+            Self::World(world, post_profile) => {
+                check_rust_world(world, "LevelSource::World")?;
+                Ok(((**world).clone(), *post_profile))
+            }
+            Self::Generator {
+                build,
+                seed,
+                post_profile,
+            } => {
+                let world = build(*seed);
+                check_rust_world(&world, &format!("LevelSource::Generator (seed {seed})"))?;
+                Ok((world, *post_profile))
+            }
         }
     }
+}
+
+/// The checks a world built in Rust gets before it is hosted. [`GameSession::new`] accepts a world
+/// with no cells or with the spawn cell outside it, and the player would then stand in no cell.
+fn check_rust_world(world: &World, source: &str) -> Result<(), String> {
+    let name = &world.meta.name;
+    if world.is_empty() {
+        return Err(format!("{source}: level '{name}' has no cells"));
+    }
+    let spawn = world.meta.spawn.cell;
+    if spawn as usize >= world.len() {
+        return Err(format!(
+            "{source}: level '{name}': spawn cell {spawn} is outside the world ({} cells)",
+            world.len()
+        ));
+    }
+    Ok(())
 }
 
 /// Complete registration record for a playable level inside [`LevelManager`].
@@ -231,6 +276,57 @@ pub struct LevelDescriptor {
     pub ambience_track: Option<String>,
     pub next_level: Option<String>,
     pub source: LevelSource,
+}
+
+impl LevelDescriptor {
+    /// A level from a world built in Rust ([`LevelSource::World`]): title `title`, description
+    /// "Built in Rust", geometry mode from `world.meta.geometry_mode`, no music or ambience, no
+    /// next level. Host it with [`LevelManager::from_descriptors`] and [`ManagedGame::new`] to
+    /// get checkpoints, the respawn after Game Over, hot reload, progress and next-level loading.
+    pub fn from_world(
+        id: impl Into<String>,
+        title: impl Into<String>,
+        world: World,
+        post_profile: PostProfile,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            title: title.into(),
+            description: "Built in Rust".into(),
+            geometry_mode: world.meta.geometry_mode,
+            music_track: None,
+            ambience_track: None,
+            next_level: None,
+            source: LevelSource::World(Box::new(world), post_profile),
+        }
+    }
+
+    /// A level built by `build(seed)` on every load ([`LevelSource::Generator`]), with the same
+    /// defaults as [`LevelDescriptor::from_world`]. The geometry mode comes from one call of
+    /// `build(seed)` made here; an empty world is not caught here but by
+    /// [`LevelSource::compile`], as `Err`, when the level loads.
+    pub fn generated(
+        id: impl Into<String>,
+        title: impl Into<String>,
+        build: fn(u64) -> World,
+        seed: u64,
+        post_profile: PostProfile,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            title: title.into(),
+            description: "Built in Rust".into(),
+            geometry_mode: build(seed).meta.geometry_mode,
+            music_track: None,
+            ambience_track: None,
+            next_level: None,
+            source: LevelSource::Generator {
+                build,
+                seed,
+                post_profile,
+            },
+        }
+    }
 }
 
 /// Persistent cross-level player progress, inventory tags, and campaign stats (TOML-serializable).

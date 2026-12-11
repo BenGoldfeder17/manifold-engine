@@ -403,6 +403,184 @@ where
     }
 }
 
+/// What [`verify_world`] found. [`VerifyReport::ok`] is true when validation has no errors, no
+/// pose was bad and every parity check that ran matched at least 99.5 % (the `manifold agree`
+/// threshold).
+#[derive(Clone, Debug)]
+pub struct VerifyReport {
+    pub validation: manifold_core::validate::Report,
+    /// The unfolded topology map around the spawn (`map.png` in `out_dir`); `None` when the
+    /// world has validation errors (nothing is rendered then).
+    pub map_png: Option<std::path::PathBuf>,
+    /// Per usable pose: the CPU/GPU primary-ray parity and the screenshot path (`shot_<i>.png`,
+    /// `i` the pose's index in the `poses` argument); both `None` when there is no GPU.
+    pub poses: Vec<(
+        manifold_core::world::Pose,
+        Option<manifold_render::ParityReport>,
+        Option<std::path::PathBuf>,
+    )>,
+    /// Poses that could not be used (index in the `poses` argument and the reason): a cell out
+    /// of range, a non-finite value, or `x` / `y` outside `0..=1`.
+    pub bad_poses: Vec<(usize, String)>,
+    /// GPU adapter used (`"<name> [<backend>]"`), or why the GPU checks were skipped (`"no GPU:
+    /// ..."`, or `"skipped: world has validation errors"`).
+    pub gpu: Result<String, String>,
+}
+
+impl VerifyReport {
+    /// No validation errors, no bad pose, and every parity check that ran at least 99.5 %. GPU
+    /// checks that were skipped for lack of a GPU do not fail it.
+    pub fn ok(&self) -> bool {
+        self.validation.ok()
+            && self.bad_poses.is_empty()
+            && self
+                .poses
+                .iter()
+                .all(|(_, parity, _)| parity.is_none_or(|p| p.agreement_ratio >= 0.995))
+    }
+}
+
+/// The `validate` / `map` / `agree` / `shot` loop of AGENTS.md section 4 for a world built in
+/// code, as `manifold validate|map|agree|shot --world <file>` runs it on a saved world.
+///
+/// Validates `world` first; if that has errors nothing else runs or is written (a NaN or empty
+/// world never reaches the light bake or the tracer). Otherwise writes `map.png` (the unfolded
+/// map around the spawn, depth 10, 768 px) into `out_dir` (created), checks each pose (`poses`
+/// empty means the spawn) and, when a GPU is available, measures CPU/GPU parity from it
+/// (320x180) and renders `shot_<i>.png` (640x360, 4 frames, no HUD) in a session built with the
+/// starter assets and [`PostProfile::CleanModern`]. Without a GPU the GPU parts are skipped and
+/// reported in [`VerifyReport::gpu`], not failed. `Err` only for errors writing files; a failing
+/// world is `Ok` with [`VerifyReport::ok`] false.
+pub fn verify_world(
+    world: &manifold_core::world::World,
+    poses: &[manifold_core::world::Pose],
+    out_dir: &std::path::Path,
+    backend: manifold_render::BackendPreference,
+) -> Result<VerifyReport, String> {
+    let mut report = VerifyReport {
+        validation: manifold_core::validate(world),
+        map_png: None,
+        poses: Vec::new(),
+        bad_poses: Vec::new(),
+        gpu: Err("skipped: world has validation errors".into()),
+    };
+    if !report.validation.ok() {
+        return Ok(report);
+    }
+
+    let spawn = [world.meta.spawn];
+    let poses = if poses.is_empty() { &spawn[..] } else { poses };
+    let mut good = Vec::new();
+    for (i, p) in poses.iter().enumerate() {
+        if (p.cell as usize) >= world.len() {
+            report
+                .bad_poses
+                .push((i, format!("cell {} is out of range (cells={})", p.cell, world.len())));
+        } else if !(p.x.is_finite() && p.y.is_finite() && p.yaw.is_finite()) {
+            report.bad_poses.push((
+                i,
+                format!("non-finite value (x={}, y={}, yaw={})", p.x, p.y, p.yaw),
+            ));
+        } else if !(0.0..=1.0).contains(&p.x) || !(0.0..=1.0).contains(&p.y) {
+            report
+                .bad_poses
+                .push((i, format!("x={} y={} is outside the cell (0..=1)", p.x, p.y)));
+        } else {
+            good.push((i, *p));
+        }
+    }
+
+    std::fs::create_dir_all(out_dir)
+        .map_err(|e| format!("cannot create '{}': {e}", out_dir.display()))?;
+    let map_path = out_dir.join("map.png");
+    let png = manifold_render::render_unfolded_map_png(world, world.meta.spawn.cell, 10, 768)?;
+    std::fs::write(&map_path, png)
+        .map_err(|e| format!("cannot write '{}': {e}", map_path.display()))?;
+    report.map_png = Some(map_path);
+
+    let ctx = match manifold_render::create_headless_context(backend) {
+        Ok(ctx) => ctx,
+        Err(e) => {
+            report.gpu = Err(format!("no GPU: {e}"));
+            report.poses = good.into_iter().map(|(_, p)| (p, None, None)).collect();
+            return Ok(report);
+        }
+    };
+    report.gpu = Ok(format!("{} [{}]", ctx.report.name, ctx.report.backend));
+
+    let mut session = manifold_gameplay::GameSession::new(
+        world.clone(),
+        manifold_assets::AssetRegistry::builtin_starter(),
+        manifold_core::view::PostProfile::CleanModern,
+    );
+    let mut parity_renderer = manifold_render::Renderer::new(
+        &ctx.device,
+        &ctx.queue,
+        &ctx.info,
+        wgpu::TextureFormat::Rgba8Unorm,
+        manifold_render::RenderConfig {
+            output_size: (320, 180),
+            upscale_mode: manifold_render::UpscaleMode::Bilinear,
+            ..manifold_render::RenderConfig::default()
+        },
+    );
+    parity_renderer.upload_cells(&ctx.device, &ctx.queue, &session.gpu_cells);
+    let mut shot_renderer = manifold_render::Renderer::new(
+        &ctx.device,
+        &ctx.queue,
+        &ctx.info,
+        wgpu::TextureFormat::Rgba8Unorm,
+        manifold_render::RenderConfig {
+            output_size: (640, 360),
+            ..manifold_render::RenderConfig::default()
+        },
+    );
+    upload_session_assets(&mut shot_renderer, &ctx.device, &ctx.queue, &session);
+
+    for (i, pose) in good {
+        session.player.pose = pose;
+        session.player.phys.z = session.world.cell(pose.cell).floor.at(pose.x, pose.y);
+        session.player.phys.vel = [0.0; 3];
+        session.player.phys.grounded = true;
+        let camera = session.player.camera(&session.world);
+        let parity =
+            parity_renderer.check_cpu_gpu_parity(&ctx.device, &ctx.queue, &session.world, camera);
+
+        let (meshes, sprites) = session.build_visual_entities();
+        let dyn_lights = session.build_dynamic_lights();
+        let mut frame = (Vec::new(), 0, 0);
+        for f in 0..4 {
+            let scene = manifold_render::FrameScene {
+                world: Some(&session.world),
+                camera,
+                flashlight: session.flashlight_state(),
+                sprites: &sprites,
+                meshes: Some(&meshes),
+                dynamic_lights: &dyn_lights,
+                sky: session.world.meta.sky,
+                fog_color: session.world.meta.fog_color,
+                fog_density: session.world.meta.fog_density,
+                light_color: session.world.meta.light_color,
+                time_secs: session.elapsed_secs,
+                post: session.post,
+                reset_history: f == 0,
+                ..manifold_render::FrameScene::default()
+            };
+            frame = shot_renderer.render_to_rgba8(&ctx.device, &ctx.queue, &scene);
+        }
+        let image = manifold_assets::AtlasImage {
+            width: frame.1,
+            height: frame.2,
+            rgba: frame.0,
+        };
+        let shot_path = out_dir.join(format!("shot_{i}.png"));
+        std::fs::write(&shot_path, image.encode_png()?)
+            .map_err(|e| format!("cannot write '{}': {e}", shot_path.display()))?;
+        report.poses.push((pose, Some(parity), Some(shot_path)));
+    }
+    Ok(report)
+}
+
 /// Run a [`ManifoldGame`] either in a live interactive window or headlessly if `--headless-shot` was passed.
 ///
 /// Returns `Err` with a readable message when the window, surface, GPU adapter or device
