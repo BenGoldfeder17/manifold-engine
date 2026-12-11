@@ -118,3 +118,57 @@ fn playtest_script_with_world_key() {
     assert!(stderr.contains("world") && stderr.contains("blueprint"), "{stderr}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Writes `empty.ron` (no cells) and `spawn_oob.ron` (spawn cell 99 of 9) into `dir`.
+fn write_unhostable_worlds(dir: &Path) {
+    std::fs::write(dir.join("empty.ron"), World::default().to_ron_string().unwrap()).unwrap();
+    let mut oob = small_world();
+    oob.meta.spawn.cell = 99;
+    std::fs::write(dir.join("spawn_oob.ron"), oob.to_ron_string().unwrap()).unwrap();
+}
+
+#[test]
+fn world_with_no_cells_or_spawn_outside_is_not_run() {
+    let dir = scratch_dir("unhostable");
+    std::fs::create_dir_all(dir.join("levels")).unwrap();
+    std::fs::create_dir_all(dir.join("playtests")).unwrap();
+    write_unhostable_worlds(&dir.join("levels"));
+
+    for (file, expect) in [("empty.ron", "no cells"), ("spawn_oob.ron", "outside the world")] {
+        let script = format!(
+            "name = \"bad world\"\nworld = \"levels/{file}\"\n[[steps]]\nframes = 5\nmove_forward = 0.5\n"
+        );
+        std::fs::write(dir.join("playtests/bad.toml"), script).unwrap();
+        let (ok, stdout, stderr) = run(&dir, &["playtest", "--script", "playtests/bad.toml"]);
+        assert!(!ok, "a playtest on {file} must fail:\n{stdout}\n{stderr}");
+        assert!(stderr.contains(expect), "playtest {file}: {stderr}");
+
+        let world = format!("levels/{file}");
+        // Refused before any GPU work, so the message is the same with or without a GPU.
+        for cmd in [
+            vec!["shot", "--world", world.as_str(), "--out", "out/x.png", "--size", "64x36"],
+            vec!["agree", "--world", world.as_str()],
+            vec!["bench", "--world", world.as_str(), "--frames", "1"],
+        ] {
+            let (ok, stdout, stderr) = run(&dir, &cmd);
+            assert!(!ok, "{cmd:?} must fail:\n{stdout}\n{stderr}");
+            assert!(stderr.contains(expect), "{cmd:?}: {stderr}");
+        }
+
+        // validate still reports on such a world rather than refusing to read it.
+        let (_, stdout, stderr) = run(&dir, &["validate", "--world", world.as_str()]);
+        assert!(serde_json::from_str::<serde_json::Value>(&stdout).is_ok(), "{stdout}\n{stderr}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn world_or_blueprint_flag_without_a_value_is_an_error() {
+    let dir = scratch_dir("novalue");
+    for (cmd, flag) in [("validate", "--world"), ("agree", "--world"), ("validate", "--blueprint")] {
+        let (ok, stdout, stderr) = run(&dir, &[cmd, flag]);
+        assert!(!ok, "`{cmd} {flag}` with no file must fail, not check the default world:\n{stdout}");
+        assert!(stderr.contains(&format!("{flag} needs a file")), "`{cmd} {flag}`: {stderr}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

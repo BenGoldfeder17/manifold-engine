@@ -423,6 +423,7 @@ fn load_world_from_flags(args: &[String]) -> Result<(World, PostProfile), String
                 world_path = Some(PathBuf::from(&args[i + 1]));
                 i += 1;
             }
+            flag @ ("--world" | "--blueprint") => return Err(format!("{flag} needs a file")),
             "--archetype" | "--template" if i + 1 < args.len() => {
                 archetype = match args[i + 1].to_ascii_lowercase().as_str() {
                     "euclidean" | "facility" => LevelArchetype::EuclideanFacility,
@@ -518,6 +519,23 @@ fn read_world_file(path: &Path) -> Result<World, String> {
     parsed.map_err(|e| format!("'{}': {e}", path.display()))
 }
 
+/// Refuse a world a session cannot host: no cells, or the spawn cell outside it (a world file can
+/// hold either; a blueprint cannot). `validate` and `map` still report on such a world.
+fn check_world_runnable(world: &World) -> Result<(), String> {
+    let name = &world.meta.name;
+    if world.is_empty() {
+        return Err(format!("world '{name}' has no cells"));
+    }
+    let spawn = world.meta.spawn.cell;
+    if spawn as usize >= world.len() {
+        return Err(format!(
+            "world '{name}': spawn cell {spawn} is outside the world ({} cells)",
+            world.len()
+        ));
+    }
+    Ok(())
+}
+
 fn parse_post_profile(s: &str) -> Result<PostProfile, String> {
     match s.trim().to_ascii_lowercase().as_str() {
         "clean" | "modern" | "clean_modern" => Ok(PostProfile::CleanModern),
@@ -553,6 +571,7 @@ fn cmd_validate(args: &[String]) -> Result<(), String> {
 
 fn cmd_shot(args: &[String]) -> Result<(), String> {
     let (world, post_profile) = load_world_from_flags(args)?;
+    check_world_runnable(&world)?;
     let mut out_path = PathBuf::from("out/shot.png");
     let mut size = (1280u32, 720u32);
     let mut quality = RayQuality::High;
@@ -935,6 +954,7 @@ fn cmd_map(args: &[String]) -> Result<(), String> {
 
 fn cmd_agree(args: &[String]) -> Result<(), String> {
     let (world, post_profile) = load_world_from_flags(args)?;
+    check_world_runnable(&world)?;
     let backend = flag_value(args, "--backend")
         .map(parse_backend)
         .transpose()?
@@ -979,6 +999,7 @@ fn cmd_agree(args: &[String]) -> Result<(), String> {
 
 fn cmd_bench(args: &[String]) -> Result<(), String> {
     let (world, post_profile) = load_world_from_flags(args)?;
+    check_world_runnable(&world)?;
     let mut frames = 24u32;
     let mut size = (1920u32, 1080u32);
     let mut extra_sprites = 0usize;
@@ -1971,6 +1992,8 @@ fn run_playtest(
                 )
             })?;
             let world = read_world_file(&world_path)?;
+            check_world_runnable(&world)
+                .map_err(|e| format!("playtest world '{}': {e}", world_path.display()))?;
             (world_path, world, PostProfile::CleanModern)
         }
         (Some(_), Some(_)) => {
