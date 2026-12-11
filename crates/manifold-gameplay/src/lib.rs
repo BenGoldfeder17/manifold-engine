@@ -536,6 +536,47 @@ impl ViewModelMount {
     }
 }
 
+/// A mesh the game draws this frame without an `Actor` (see `GameSession::extra_meshes`).
+/// Build it with `..ExtraMesh::default()`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExtraMesh {
+    /// Mesh id in the session's `AssetRegistry`; an unknown id is not drawn.
+    pub mesh_id: String,
+    /// Position, yaw and mirror state in this world (`pose.cell` is the chart of `z`).
+    pub pose: Pose,
+    /// Height above the floor at the pose, or (with `absolute_z`) absolute in the pose's chart.
+    pub z: f32,
+    pub absolute_z: bool,
+    /// Uniform scale (default 1.0).
+    pub scale: f32,
+    /// Pitch and roll after `pose.yaw` (visual only; see [`MeshTilt`]).
+    pub tilt: MeshTilt,
+    /// Seconds into the animation clip (wrapped to the clip's length).
+    pub anim_time: f32,
+    /// Animation clip by name (`None` = clip 0; an unknown name plays clip 0).
+    pub anim_clip: Option<String>,
+    pub highlighted: bool,
+    /// Split-screen views that draw it (default every view).
+    pub view_visibility: ViewVisibility,
+}
+
+impl Default for ExtraMesh {
+    fn default() -> Self {
+        Self {
+            mesh_id: String::new(),
+            pose: Pose::new(0, 0.5, 0.5, 0.0),
+            z: 0.0,
+            absolute_z: false,
+            scale: 1.0,
+            tilt: MeshTilt::NONE,
+            anim_time: 0.0,
+            anim_clip: None,
+            highlighted: false,
+            view_visibility: ViewVisibility::All,
+        }
+    }
+}
+
 /// Yaw and tilt whose [`manifold_assets::mesh_axes`] are `fwd`, `left`, `up` (orthonormal, of
 /// either handedness): pitch in `-pi/2..=pi/2`. With `fwd` vertical, roll is taken as zero and
 /// the yaw comes from `up`.
@@ -938,6 +979,10 @@ pub struct GameSession {
     pub quests: Vec<QuestEntry>,
     pub doors: Vec<DoorState>,
     pub particles: Vec<Particle>,
+    /// Meshes the game draws this frame without actors (props of its own simulation, karts, ragdoll
+    /// limbs), after the actors. The poses refer to this world. The session does not change this
+    /// list during play and does not save it in checkpoints; unknown mesh ids are skipped.
+    pub extra_meshes: Vec<ExtraMesh>,
     pub dynamic_lights: Vec<DynamicLightDef>,
     transient_lights: Vec<TransientLight>,
     rules: Vec<RuleState>,
@@ -1095,6 +1140,7 @@ impl GameSession {
             quests: Vec::new(),
             doors,
             particles: Vec::new(),
+            extra_meshes: Vec::new(),
             dynamic_lights,
             transient_lights: Vec::new(),
             rules,
@@ -4126,6 +4172,25 @@ impl GameSession {
                 alpha: (1.0 - frac).clamp(0.15, 1.0),
                 near_skip: 0.05,
                 tint: p.tint,
+            });
+        }
+
+        // The game's own meshes, after the actors.
+        for e in &self.extra_meshes {
+            if !e.view_visibility.visible_in(view) || self.assets.mesh(&e.mesh_id).is_none() {
+                continue;
+            }
+            clips.push(clip_of(&e.mesh_id, e.anim_clip.as_deref()));
+            placements.push(MeshPlacement {
+                mesh_id: &e.mesh_id,
+                pose: e.pose,
+                z_offset: e.z,
+                absolute_z: e.absolute_z,
+                scale: e.scale,
+                tilt: e.tilt,
+                anim_time: e.anim_time,
+                highlighted: e.highlighted,
+                ..Default::default()
             });
         }
 
