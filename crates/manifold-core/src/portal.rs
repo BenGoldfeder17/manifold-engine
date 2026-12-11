@@ -130,10 +130,10 @@ impl World {
         self.glue_impl(a, b, kind, Some((visuals_a, visuals_b)), false)
     }
 
-    /// One-way runtime portal with an opening of `kind`: a body moved with
-    /// [`crate::motion::try_move`] may walk from edge `from = (cell, edge)` into edge `to`, but
-    /// not back (see [`crate::builder::WorldBuilder::link_one_way`]). `from` always leads to `to`
-    /// and never gets [`Edge::no_return`]. What happens to `to` depends on what it is now:
+    /// One-way runtime portal with an opening of `kind`: a body (the player, NPCs, rigid bodies)
+    /// may walk from edge `from = (cell, edge)` into edge `to`, but not back (see
+    /// [`crate::builder::WorldBuilder::link_one_way`]). `from` always leads to `to` and never gets
+    /// [`Edge::no_return`]. What happens to `to` depends on what it is now:
     ///
     /// 1. A plain unlinked wall: it is linked back to `from` with [`Edge::no_return`] set, so
     ///    rays, light and sound see through and the arrival is seamless. Both edges are written

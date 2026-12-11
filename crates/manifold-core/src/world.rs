@@ -126,7 +126,9 @@ pub struct Edge {
     pub decor: u8,
     pub decor_seed: u8,
     /// Arrival side of a one-way portal: rays, light and sound cross this edge, but a walking
-    /// body's centre may not (see [`crate::builder::WorldBuilder::link_one_way`]).
+    /// body's centre may not (see [`crate::builder::WorldBuilder::link_one_way`]). The player
+    /// controller and rigid bodies obey it too (see [`crate::motion::centre_crosses_no_return`]);
+    /// shots and particles cross it.
     #[serde(default)]
     pub no_return: bool,
     /// Per-edge wall-material override and opening-frame tint of this face (see [`crate::visuals`]).

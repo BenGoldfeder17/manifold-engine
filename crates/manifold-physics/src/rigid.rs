@@ -2120,7 +2120,8 @@ fn resolve_body_portal_crossings(
         let c = world.cell(body.pose.cell);
         let edge = &c.edges[e as usize];
         let (_, f) = edge_coords(e, [body.pose.x, body.pose.y]);
-        if !edge.linked() || edge_blocks(c, e, f, body.z + 0.02, body.z + height - 0.02) {
+        // The arrival side of a one-way portal (`no_return`) stops a body like a wall.
+        if !edge.walk_through() || edge_blocks(c, e, f, body.z + 0.02, body.z + height - 0.02) {
             let s = snap_to_edge([body.pose.x, body.pose.y], e);
             body.pose.x = s[0].clamp(0.06, 0.94);
             body.pose.y = s[1].clamp(0.06, 0.94);

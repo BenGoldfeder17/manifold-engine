@@ -2581,9 +2581,9 @@ impl GameSession {
 
     /// [`GameSession::open_portal`] for a one-way portal (see [`World::glue_runtime_one_way`]):
     /// `from` leads to `to`; when `to` was a plain wall it leads back to `from` as the arrival
-    /// side (`no_return`), so rays, light and sound see through both ways. NPCs and AI actors,
-    /// which move with `try_move`, may walk from `from` into `to` but not back. The player
-    /// controller and physics bodies do not check `no_return` and can cross back.
+    /// side (`no_return`), so rays, light and sound see through both ways. Bodies (the player and
+    /// guests, NPCs and AI actors, rigid bodies) may walk or roll from `from` into `to` but not
+    /// back; shots and particles cross both ways, like rays.
     ///
     /// Refuses edges a declared door or exit sits on (`to` too when it already leads elsewhere
     /// and is left unchanged) and edges whose old neighbour face is a door; refreshes lighting
