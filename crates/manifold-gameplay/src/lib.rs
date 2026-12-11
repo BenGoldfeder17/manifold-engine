@@ -956,8 +956,8 @@ pub struct GameSession {
     pub queued_load_level: Option<String>,
     pub queued_checkpoint: bool,
     pub status: GameStatus,
-    /// The session belongs to a `LevelManager`: the HUD shows the F5/F9/F6 hints; set by
-    /// `LevelManager` on every session it creates. Default `false`.
+    /// The session belongs to a `LevelManager`: the built-in Game Over / Victory subtitles mention
+    /// `[F9]` / `[F6]`; set by `LevelManager` on every session it creates. Default `false`.
     pub has_level_manager: bool,
     pub post: PostEffectsState,
     pub hud: HudState,
