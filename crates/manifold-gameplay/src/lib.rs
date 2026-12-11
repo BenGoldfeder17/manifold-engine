@@ -32,11 +32,12 @@ pub use weapon::{
     WeaponSounds,
 };
 pub use session_audio::{AudioCommand, AudioEmitterDef, SessionAudio};
-pub use third_person::{OWN_BODY_HIDE_DIST, PlayerView, ThirdPersonRig, ViewMode};
+pub use third_person::{OWN_BODY_HIDE_DIST, PlayerView, THIRD_PERSON_AIM_RANGE, ThirdPersonRig, ViewMode};
 
 use manifold_assets::{AssetRegistry, MeshGpuFrame, MeshPlacement};
 pub use manifold_assets::MeshTilt;
 use manifold_core::consts::{BODY_H, BODY_H_CROUCH, BODY_R, EYE, EYE_CROUCH, decal, flag};
+use manifold_core::follow::walk_segment;
 use manifold_core::gpu::{GpuCell, LightBake, pack_cell, pack_cells};
 use manifold_core::march::{Surf, clear_line, march};
 use manifold_core::motion::{Body, try_move};
@@ -259,7 +260,8 @@ pub enum GameEvent {
         source: String,
     },
     /// The player's equipped weapon fired one shot of `pellets` projectiles from `pos` in `cell`
-    /// (the muzzle, absolute in that cell's chart) along `dir` (the aim before spread).
+    /// (the muzzle, absolute in that cell's chart) along `dir` (the aim before spread, toward the
+    /// crosshair's target in third person: [`GameSession::aim_camera`]).
     /// [`GameEvent::PlayerFired`] is emitted with it.
     WeaponFired {
         weapon_id: String,
@@ -2682,11 +2684,12 @@ impl GameSession {
         Ok(())
     }
 
-    /// The `(cell, edge)` of the solid wall the player is looking at within `max_dist` cells, if
-    /// it can take a portal: a plain `Wall` edge that is not a door, an exit or part of an open
-    /// runtime portal. `None` for floors, props, openings and anything out of range.
+    /// The `(cell, edge)` of the solid wall under the crosshair (player 0's aim camera,
+    /// [`GameSession::aim_camera`]) within `max_dist` cells of the eye, if it can take a portal: a
+    /// plain `Wall` edge that is not a door, an exit or part of an open runtime portal. `None` for
+    /// floors, props, openings and anything out of range.
     pub fn portal_target(&self, max_dist: f32) -> Option<(CellId, u8)> {
-        let cam = self.player.camera(&self.world);
+        let cam = self.aim_camera(0);
         let fwd = cam.basis().0;
         let steps = 4 * (max_dist.max(0.0).ceil() as u32 + 2);
         let hit = march(&self.world, cam.cell, cam.pos, fwd, max_dist, steps);
@@ -3349,7 +3352,7 @@ impl GameSession {
             self.player.pose,
             self.player.phys.z,
             self.player.eye_z_current,
-            self.player.camera(&self.world).basis().0,
+            self.acting_aim_camera().basis().0,
             &unfolded,
             talk.then_some(0.0),
         );
@@ -3850,7 +3853,7 @@ impl GameSession {
         self.throw_cooldown = (self.throw_cooldown - dt).max(0.0);
         if input.throw_prop && self.throw_cooldown <= 0.0 {
             self.throw_cooldown = 0.35;
-            let cam = self.player.camera(&self.world);
+            let cam = self.acting_aim_camera();
             let fwd3 = cam.basis().0;
             // Launch a bouncy portal-crossing physics impulse orb OR kick nearest physics prop!
             if let Some(hit) =
@@ -3948,8 +3951,8 @@ impl GameSession {
     }
 
     /// An interact press that is not about the open conversation: a door or exit panel the
-    /// player is looking at wins over anything merely nearby; `talk` lets it start a
-    /// conversation with a nearby NPC.
+    /// player aims at ([`GameSession::aim_camera`]: under the crosshair in third person) wins over
+    /// anything merely nearby; `talk` lets it start a conversation with a nearby NPC.
     fn interact_world(
         &mut self,
         events: &mut Vec<GameEvent>,
@@ -3957,7 +3960,7 @@ impl GameSession {
         dirty_cells: &mut Vec<CellId>,
         talk: bool,
     ) {
-        let cam = self.player.camera(&self.world);
+        let cam = self.acting_aim_camera();
         let fwd3 = cam.basis().0;
         let hit = march(&self.world, cam.cell, cam.pos, fwd3, 1.4, 4);
         let door_match = if hit.surf == Surf::Wall {
@@ -4743,14 +4746,14 @@ impl GameSession {
             player_pose,
             self.player.phys.z,
             self.player.eye_z_current,
-            self.player.camera(&self.world).basis().0,
+            self.aim_camera(0).basis().0,
             &sight_from_player,
         );
         self.guest_prompts = (0..self.guests.len())
             .map(|gi| {
                 let g = &self.guests[gi];
                 let (_, sight) = guest_maps.get(gi)?.as_ref()?;
-                let view_dir = g.camera(&self.world).basis().0;
+                let view_dir = self.aim_camera(gi + 1).basis().0;
                 self.interact_prompt_for(g.pose, g.phys.z, g.eye_z_current, view_dir, sight)
             })
             .collect();
@@ -5260,10 +5263,19 @@ impl GameSession {
     }
 
     /// Build active colored dynamic point/spot lights for [`manifold_render::FrameScene::dynamic_lights`].
+    ///
+    /// The flashlight of a player in a built-in third-person view
+    /// ([`GameSession::third_person_active`]) is one of them: a spot light at the character's eye
+    /// (0.15 cells ahead of it along the aim, [`GameSession::aim_camera`]) pointing along the aim,
+    /// with the headlamp's colour, intensity, range and cone, seen in every view. Like every
+    /// dynamic light it casts no shadows, lights only the cells within 3 cell steps of the
+    /// character (the renderer's dynamic-light reach; the headlamp reaches 12 cells) and takes up
+    /// to 24 of the frame's 256 GPU dynamic-light slots (one per cell it reaches).
     pub fn build_dynamic_lights(&self) -> Vec<DynamicLightInput> {
         let mut out = Vec::with_capacity(
             self.dynamic_lights.len()
                 + self.transient_lights.len()
+                + self.player_count()
                 + self.physics.projectiles.len(),
         );
         for (i, dl) in self.dynamic_lights.iter().enumerate() {
@@ -5294,6 +5306,28 @@ impl GameSession {
                 radius: tl.radius,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+            });
+        }
+        // The headlamp's linear colour (1.0, 0.94, 0.82) to the power 1/2.2: dynamic-light colours
+        // are sRGB-like, raised to 2.2 by the lighting pass.
+        const CHARACTER_FLASHLIGHT_COLOR: [f32; 3] = [1.0, 0.972, 0.914];
+        let lamp = FlashlightState::default();
+        for i in 0..self.player_count() {
+            if !self.player(i).flashlight_on || !self.third_person_active(i) {
+                continue;
+            }
+            let aim = self.aim_camera(i);
+            let Some(end) = walk_segment(&self.world, aim.cell, aim.pos, aim.basis().0, 0.15, 0.02) else {
+                continue;
+            };
+            out.push(DynamicLightInput {
+                cell: end.cell,
+                pos: end.pos,
+                color: CHARACTER_FLASHLIGHT_COLOR,
+                intensity: lamp.intensity,
+                radius: lamp.range,
+                spot_dir: end.dir,
+                spot_cos: lamp.spot_cos,
             });
         }
         for proj in &self.physics.projectiles {
@@ -5498,9 +5532,10 @@ impl GameSession {
         }
     }
 
+    /// [`GameSession::flashlight_state_for`] of player 0's view.
     pub fn flashlight_state(&self) -> FlashlightState {
         FlashlightState {
-            enabled: self.player.flashlight_on,
+            enabled: self.player.flashlight_on && !self.third_person_active(0),
             ..FlashlightState::default()
         }
     }

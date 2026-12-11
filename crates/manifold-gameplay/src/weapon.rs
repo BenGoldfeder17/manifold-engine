@@ -955,10 +955,12 @@ impl GameSession {
         self.player.sync_ammo_out();
     }
 
-    /// Spawn one shot of `def` from the player's eye: projectiles, muzzle flash, recoil, and the
-    /// shot events and sound (queued on the player).
+    /// Spawn one shot of `def` from the muzzle by the player's eye toward the aim
+    /// ([`GameSession::aim_camera`]: the crosshair's target in third person; the bolt flies 0.06
+    /// below the eye-to-target line, as in first person): projectiles, muzzle flash, recoil, and
+    /// the shot events and sound (queued on the player).
     fn fire_weapon_shot(&mut self, def: &WeaponDef) {
-        let cam = self.player.camera(&self.world);
+        let cam = self.acting_aim_camera();
         let (fwd3, right, up) = cam.basis();
         let spawn_p = [
             (cam.pos[0] + fwd3[0] * 0.18).clamp(0.02, 0.98),

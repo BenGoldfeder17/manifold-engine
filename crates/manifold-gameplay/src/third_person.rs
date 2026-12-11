@@ -29,17 +29,35 @@
 //!   renderer tests a sprite only in its own cell). Other sprites, other views and first-person
 //!   views are unchanged. First-person view models are not drawn. The look pitch keeps to the
 //!   rig's limits, the recoil kick and its recovery included.
+//! - **Aiming.** The crosshair means what it shows: shots, throws, doors and exit panels,
+//!   [`GameSession::portal_target`], gaze targeting and interaction prompts use
+//!   [`GameSession::aim_camera`], the eye turned toward the point the screen centre shows (up to
+//!   [`THIRD_PERSON_AIM_RANGE`]; sky counts as that range). Shots still leave the muzzle by the eye
+//!   (0.18 ahead, 0.06 below) and fly 0.06 below the eye-to-point line, as in first person, so
+//!   cover between the eye and the point stops them: the camera peeking past a corner does not let
+//!   the character shoot around it. Movement is camera-relative already (the camera looks along
+//!   the player's heading, in mirrored charts too); the listener stays with the character and the
+//!   HUD is unchanged.
+//! - **Flashlight.** The camera headlamp is off in a third-person view (it would light the
+//!   character's back); the player's flashlight is a spot light at the character's eye along the
+//!   aim instead ([`GameSession::build_dynamic_lights`]), seen in every view. As a dynamic light it
+//!   casts no shadows and reaches the cells within 3 cell steps of the character (about 6 m,
+//!   against the headlamp's 12 cells), and takes up to 24 of the frame's 256 GPU dynamic-light
+//!   slots.
 //! - **A player setting.** A checkpoint restore keeps the current view, `LevelManager` level
 //!   loads carry every player's view, and a new guest copies player 0's. `replace_world` builds
 //!   fresh players in first person: set the view again in `on_level_loaded`.
 //! - A game camera ([`GameSession::set_camera_override`]) wins over the built-in view: the view
-//!   then shows the game's camera, with view models and the body sprite as in first person.
+//!   then shows the game's camera, with view models and the body sprite as in first person, and the
+//!   player aims from the eye and has the headlamp, as in first person.
 
 use crate::{CharacterController, GameSession};
 use manifold_core::follow::{FollowCamera, FollowOffsets, follow_camera};
+use manifold_core::march::Surf;
 use manifold_core::topo::xf_of;
 use manifold_core::view::{Camera, NO_OWNER, SpriteInst};
 use manifold_core::world::{CellId, World};
+use manifold_physics::PhysicsWorld;
 use serde::{Deserialize, Serialize};
 
 /// In a third-person view the player's own body is not drawn closer than this to the camera
@@ -354,7 +372,91 @@ impl CharacterController {
     }
 }
 
+/// How far the third-person aim ray looks for the point under the crosshair (cells; 128 m).
+pub const THIRD_PERSON_AIM_RANGE: f32 = 64.0;
+
+/// The aim from the eye counts as degenerate (the look direction is used) when the point under
+/// the crosshair is less than this cosine from the look: beside or behind the pivot.
+const AIM_MIN_COS: f32 = 0.5;
+
+impl CharacterController {
+    /// The camera this player aims with: [`CharacterController::camera`] in first person; in third
+    /// person the eye ([`CharacterController::eye_pos`], no head bob, roll 0) looking at the point
+    /// under the screen centre. That point is where the camera's centre ray, cast from the pivot
+    /// with [`PhysicsWorld::cast_ray`] (cell geometry through portals as `march` sees it, plus
+    /// every hitbox a shot can hit: NPCs, actor bodies, props, orbs), first hits something within
+    /// [`THIRD_PERSON_AIM_RANGE`]; sky (a sky lid or the world's open edge) and nothing in range
+    /// count as a point at that range. Ignores game camera overrides: use
+    /// [`GameSession::aim_camera`].
+    ///
+    /// The direction is formed in the eye's chart, unfolded: the eye-to-pivot leg plus the ray's
+    /// length along the look, so it holds when the pivot or the point is across a portal or a
+    /// mirrored seam. In non-Euclidean worlds the eye's straight line and the crosshair's ray meet
+    /// at the point in that unfolded frame; a seam or cone point inside the thin triangle
+    /// eye-pivot-point (at most the pivot offset wide, 0.36 cells with the default rig) can make
+    /// the eye's line reach another surface. When the point is beside or behind the pivot (a
+    /// surface right in front of it, or the pivot inside a body's box) the look direction is used.
+    /// No random numbers.
+    pub fn aim_camera(&self, world: &World, physics: &PhysicsWorld) -> Camera {
+        let Some(fc) = self.third_person_camera(world) else {
+            return self.camera(world);
+        };
+        let (sy, cy) = self.pose.yaw.sin_cos();
+        let (sp, cp) = self.pitch.sin_cos();
+        let f = [cy * cp, sy * cp, sp];
+        let t = match physics.cast_ray(world, fc.pivot_cell, fc.pivot_pos, fc.pivot_dir, THIRD_PERSON_AIM_RANGE, None) {
+            Some(h) if h.surf != Surf::Sky => h.dist,
+            _ => THIRD_PERSON_AIM_RANGE,
+        };
+        let o = fc.pivot_offset;
+        let a = [o[0] + f[0] * t, o[1] + f[1] * t, o[2] + f[2] * t];
+        let len = norm3(a);
+        let toward = len >= 1.0e-4 && (a[0] * f[0] + a[1] * f[1] + a[2] * f[2]) >= AIM_MIN_COS * len;
+        // A chart's yaw is the angle of the forward vector in either handedness (`mirror` only
+        // flips the right vector), so the aim's yaw and pitch come straight from `a`.
+        let (yaw, pitch) = if toward {
+            (a[1].atan2(a[0]), a[2].atan2(a[0].hypot(a[1])))
+        } else {
+            (self.pose.yaw, self.pitch)
+        };
+        Camera {
+            cell: self.pose.cell,
+            pos: self.eye_pos(),
+            yaw,
+            pitch,
+            roll: 0.0,
+            mirror: self.pose.mirror,
+            fov_y: self.eye_fov(),
+        }
+    }
+}
+
 impl GameSession {
+    /// The camera player `i` aims with (shots, throws, doors and exit panels, `portal_target`,
+    /// gaze targeting and prompts): the eye camera ([`CharacterController::camera`]) while a game
+    /// camera is in use for view `i` ([`GameSession::camera_override`]: a game with its own camera
+    /// aims from the character), else [`CharacterController::aim_camera`] (the eye in first
+    /// person, the eye turned toward the crosshair's point in third person). Panics when
+    /// `i >= player_count()`, like `view_camera`.
+    pub fn aim_camera(&self, i: usize) -> Camera {
+        let p = self.player(i);
+        if self.camera_override(i).is_some() {
+            p.camera(&self.world)
+        } else {
+            p.aim_camera(&self.world, &self.physics)
+        }
+    }
+
+    /// [`GameSession::aim_camera`] of the player whose controls are being simulated (inside the
+    /// per-player part of the step that player is swapped into `self.player`).
+    pub(crate) fn acting_aim_camera(&self) -> Camera {
+        if self.camera_override(self.acting_player).is_some() {
+            self.player.camera(&self.world)
+        } else {
+            self.player.aim_camera(&self.world, &self.physics)
+        }
+    }
+
     /// Set player `player`'s view mode; `false` (nothing changed) for a player that does not
     /// exist. Switching to third person during play eases the camera out from the head (call
     /// [`CharacterController::snap_view`] to start fully out). See the module docs.
