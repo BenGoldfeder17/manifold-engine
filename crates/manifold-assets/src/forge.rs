@@ -1630,19 +1630,23 @@ pub fn resolve_override_slot(slot: &str) -> Result<(String, u8), String> {
         })
 }
 
-/// Write `textures/custom/<slot>.toml` (source and emissive of a GPU slot override).
+/// Write `textures/custom/<slot>.toml` (source and emissive of a GPU slot override). Starts from
+/// the existing file when it parses, so fields set by hand there (`scale`) are kept; keys that
+/// are not fields of [`crate::starter::CustomSlotMeta`], and comments, are not.
 fn write_custom_slot_meta(
     custom_dir: &Path,
     slot: &str,
     source: &str,
     emissive: [f32; 3],
 ) -> Result<(), String> {
-    let meta = crate::starter::CustomSlotMeta {
-        source: source.into(),
-        emissive,
-        emissive_strength: 1.0,
-    };
     let path = custom_dir.join(format!("{slot}.toml"));
+    let mut meta = fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| toml::from_str::<crate::starter::CustomSlotMeta>(&raw).ok())
+        .unwrap_or_default();
+    meta.source = source.into();
+    meta.emissive = emissive;
+    meta.emissive_strength = 1.0;
     fs::write(&path, toml::to_string_pretty(&meta).map_err(|e| e.to_string())?)
         .map_err(|e| format!("write '{}': {e}", path.display()))
 }

@@ -241,10 +241,40 @@ pub struct CustomSlotMeta {
     /// Scalar applied to `emissive`.
     #[serde(default = "default_emissive_strength")]
     pub emissive_strength: f32,
+    /// Size of one image in cells, `(0, 1]` (1.0 = one image per cell face).
+    #[serde(default = "default_override_scale", skip_serializing_if = "is_default_override_scale")]
+    pub scale: f32,
 }
 
 fn default_emissive_strength() -> f32 {
     1.0
+}
+
+fn default_override_scale() -> f32 {
+    1.0
+}
+
+fn is_default_override_scale(v: &f32) -> bool {
+    *v == 1.0
+}
+
+/// `raw` as a material override's image size in cells ([`CustomSlotMeta::scale`],
+/// [`AssetRegistry::custom_pbr_scale`]): an error for a value that is not finite or not in
+/// `(0, 1]` (cells have independent charts, so one image cannot span several cells).
+pub fn checked_override_scale(raw: f32) -> Result<f32, String> {
+    if !raw.is_finite() {
+        Err(format!("scale {raw} is not a finite number"))
+    } else if raw <= 0.0 || raw > 1.0 {
+        Err(format!("scale {raw} is outside (0, 1]"))
+    } else {
+        Ok(raw)
+    }
+}
+
+impl Default for CustomSlotMeta {
+    fn default() -> Self {
+        Self { source: String::new(), emissive: [0.0; 3], emissive_strength: 1.0, scale: 1.0 }
+    }
 }
 
 /// Runtime asset registry holding loaded 3D meshes, `256x256` RGBA8 mesh texture layers,
@@ -266,6 +296,10 @@ pub struct AssetRegistry {
     /// `1.0` when the slot is overridden (the procedural emission of the slot must then be dropped),
     /// `0.0` otherwise.
     pub custom_pbr_emissive: [[f32; 4]; 128],
+    /// Per-material slot (`0..128`): size of one override image in cells, `(0, 1]` (1.0 = one
+    /// image per cell face; 0.5 = the image repeats twice across a cell). Read from the `scale`
+    /// key of `textures/custom/<slug>.toml`; the renderer treats a value outside the range as 1.0.
+    pub custom_pbr_scale: [f32; 128],
     /// Problems found while loading (files skipped, limits reached); each is also printed once.
     pub warnings: Vec<String>,
     mesh_textures_revision: u64,
@@ -332,6 +366,7 @@ impl AssetRegistry {
             custom_pbr_layers: Vec::new(),
             custom_pbr_slots: [u32::MAX; 128],
             custom_pbr_emissive: [[0.0; 4]; 128],
+            custom_pbr_scale: [1.0; 128],
             warnings: Vec::new(),
             mesh_textures_revision: 0,
             large_mesh_textures: Vec::new(),
@@ -527,6 +562,24 @@ impl AssetRegistry {
                 reg.custom_pbr_layers.push(normal_256);
                 reg.custom_pbr_layers.push(orm_256);
                 reg.custom_pbr_slots[def.id as usize] = base_layer;
+                let scale = match meta.as_ref().map(|m| checked_override_scale(m.scale)) {
+                    None => 1.0,
+                    Some(Ok(s)) => {
+                        if ((1.0 / s) - (1.0 / s).round()).abs() > 1.0e-3 {
+                            reg.warn(format!(
+                                "'{}': scale {s} does not divide a cell evenly (1 / scale is not a whole number), \
+                                 so the image shows a seam at cell edges",
+                                meta_path.display()
+                            ));
+                        }
+                        s
+                    }
+                    Some(Err(e)) => {
+                        reg.warn(format!("'{}': {e}; using 1.0 (one image per cell)", meta_path.display()));
+                        1.0
+                    }
+                };
+                reg.custom_pbr_scale[def.id as usize] = scale;
                 let (e, s) = meta.map(|m| (m.emissive, m.emissive_strength)).unwrap_or(([0.0; 3], 1.0));
                 reg.custom_pbr_emissive[def.id as usize] = [e[0] * s, e[1] * s, e[2] * s, 1.0];
             }
