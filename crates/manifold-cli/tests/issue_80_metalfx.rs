@@ -1,6 +1,7 @@
 //! GitHub issue 80: there is no MetalFX path, so `manifold shot --upscale metalfx` says so on
 //! stderr and runs TSR+RCAS; an unknown `--upscale` value is still an error.
-//! Uses the CPU preview (`--cpu`), so it needs no GPU.
+//! Uses the CPU preview (`--cpu`), so it needs no GPU, except the test of the upscaler a GPU shot
+//! runs, which skips without one.
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -56,6 +57,41 @@ fn upscale_metalfx_warns_and_runs_tsr() {
     let out = shot(&dir, "tsr");
     assert!(out.status.success());
     assert!(!String::from_utf8_lossy(&out.stderr).contains("MetalFX"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The upscaler a GPU `shot` reports (`upscaler=<name>,` on stdout).
+fn gpu_shot_upscaler(dir: &PathBuf, upscale: &str) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_manifold"))
+        .args(["shot", "--blueprint", "room.toml", "--upscale", upscale])
+        .args(["--size", "64x36", "--frames", "1", "--out", "g.png"])
+        .current_dir(dir)
+        .env_remove("MANIFOLD_ASSETS_DIR")
+        .output()
+        .expect("run the manifold binary");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "GPU `shot --upscale {upscale}` failed:\n{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rest = stdout.split_once("upscaler=").map(|(_, r)| r).unwrap_or_else(|| panic!("no upscaler in:\n{stdout}"));
+    rest.split(',').next().unwrap_or_default().to_string()
+}
+
+/// On the GPU, `metalfx` runs exactly what `tsr` runs (on a non-Apple adapter the old `MetalFx`
+/// mode reported "Apple Metal TSR+RCAS"). Skips without a GPU.
+#[test]
+fn upscale_metalfx_runs_the_tsr_upscaler_on_the_gpu() {
+    if let Err(e) = manifold_render::create_headless_context(manifold_render::BackendPreference::Auto) {
+        eprintln!("skipping GPU test: {e}");
+        return;
+    }
+    let dir = scratch_dir("gpu");
+    let tsr = gpu_shot_upscaler(&dir, "tsr");
+    let metalfx = gpu_shot_upscaler(&dir, "metalfx");
+    eprintln!("tsr: {tsr}, metalfx: {metalfx}");
+    assert_eq!(metalfx, tsr, "--upscale metalfx does not run the TSR+RCAS upscaler");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
