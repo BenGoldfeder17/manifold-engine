@@ -394,7 +394,9 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
     let emit_s = (f32((tri.rough_emit >> 16u) & 0xFFFFu) / 65535.0) * 4.0;
     // Tactile triplanar micro-grain & subtle normal detail so every 3D .glb looks physically milled/painted instead of flat plastic!
     let micro = triplanar_micro(hit_pos * 1.4, geom_n);
-    let band = clamp(1.0 - footprint * 22.0, 0.0, 1.0);
+    // Textured triangles carry their own detail: the procedural grain is only for flat-coloured
+    // props, and on textured surfaces it shimmers as noise under the jittered upscaler.
+    let band = select(clamp(1.0 - footprint * 22.0, 0.0, 1.0), 0.0, mesh_tri_has_texture(tri));
     let grain_amp = mix(0.035, 0.09, rough) * band;
     albedo = clamp(col * (1.0 + micro.x * grain_amp), vec3<f32>(0.02), vec3<f32>(0.96));
     rough = clamp(rough + micro.y * 0.06 * band, 0.05, 0.98);
