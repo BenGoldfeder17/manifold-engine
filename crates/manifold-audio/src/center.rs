@@ -1,8 +1,7 @@
 //! Built-in procedural multi-bar soundtrack synthesizer & Audio Center catalog definitions.
 //!
-//! Provides 8 seamless looping music tracks across genres (Euclidean Sci-Fi, Liminal Backrooms,
-//! Cyberpunk Reactor, Arcane Cathedral, Classical Marble Gallery, Industrial Foundry, AI Chase
-//! Tension, and Victory Fanfare) plus declarative metadata for all 20 Starter SFX & ambience clips.
+//! Provides 16 seamless looping music tracks ([`builtin_music_track_specs`]) plus declarative
+//! metadata for all 49 built-in SFX & ambience clips ([`builtin_audio_catalog_entries`]).
 
 use serde::{Deserialize, Serialize};
 use std::f32::consts::TAU;

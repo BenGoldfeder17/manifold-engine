@@ -448,7 +448,11 @@ impl AudioCenter {
         self.voices.push(v);
     }
 
-    /// Zero-IO Audio Center pre-populated with all 8 synthesized music tracks & catalog metadata in memory.
+    /// Zero-IO Audio Center with all 16 built-in music tracks ([`builtin_music_track_specs`], clip
+    /// ids 100..115) synthesized in memory, plus the built-in catalog metadata. Sound effects and
+    /// any music files come from `assets/` through [`AudioCenter::load_from_dir`] (or
+    /// [`AudioCenter::load_from_dirs`]), which starts from this and replaces clips with the files
+    /// it finds.
     pub fn builtin_starter(sample_rate: u32) -> Self {
         let mut center = Self::new(sample_rate);
         for spec in builtin_music_track_specs() {
