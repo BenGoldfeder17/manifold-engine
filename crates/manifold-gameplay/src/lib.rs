@@ -1012,7 +1012,8 @@ pub struct GameSession {
     pub guest_prompts: Vec<Option<UiInteractPrompt>>,
     /// Game-supplied camera of each local player's view (`camera_overrides[i]` for player `i`;
     /// missing or `None` = that player's eye). Set with [`GameSession::set_camera_override`].
-    /// Not saved in checkpoints; a new session (level load) starts without overrides.
+    /// Not saved in checkpoints (`restore_state` keeps the live ones); a new session (level
+    /// load) starts without overrides.
     pub camera_overrides: Vec<Option<Camera>>,
     /// Draw a `PLAYER_BODY` billboard for each local player (default `true`). A game that draws
     /// its own bodies (a kart, a rider) turns it off.
