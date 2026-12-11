@@ -12,7 +12,7 @@ pub mod canvas;
 
 use crate::canvas::{UiCanvas, truncate_text_px, wrap_text_px};
 use manifold_audio::AudioBus;
-use manifold_core::view::{GameStatus, HudPanels, PostProfile};
+use manifold_core::view::{GameStatus, HudPanels, PostProfile, StatusText};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -312,6 +312,13 @@ pub struct UiRenderContext {
     pub crosshair: bool,
     /// Which built-in HUD panels are drawn (`HudState::effective_panels`). All on by default.
     pub panels: HudPanels,
+    /// Game Over panel text (`HudState::game_over_text`); `None` draws the built-in one.
+    pub game_over_text: Option<StatusText>,
+    /// Victory panel text (`HudState::victory_text`); `None` draws the built-in one.
+    pub victory_text: Option<StatusText>,
+    /// The session belongs to a `LevelManager` (`GameSession::has_level_manager`): the built-in
+    /// Game Over / Victory subtitles mention `[F9]` / `[F6]` only when this is set.
+    pub has_level_manager: bool,
     pub levels: Vec<UiLevelItem>,
     pub settings: UiSettingsSnapshot,
     pub asset_stats: UiAssetStats,
@@ -356,6 +363,9 @@ impl Default for UiRenderContext {
             elapsed_secs: 0.0,
             crosshair: true,
             panels: HudPanels::ALL,
+            game_over_text: None,
+            victory_text: None,
+            has_level_manager: false,
             levels: Vec::new(),
             settings: UiSettingsSnapshot::default(),
             asset_stats: UiAssetStats::default(),
@@ -956,11 +966,24 @@ impl UiController {
                 draw_interact_prompt(&mut c, prompt, s);
             }
 
-            // Victory or GameOver full-screen glass banner
+            // Victory or GameOver full-screen glass banner: the game's text, else the built-in one,
+            // which mentions F6 / F9 only when a LevelManager handles those keys.
             if ctx.panels.status_modal && ctx.game_status == GameStatus::Victory {
-                draw_status_modal(&mut c, "SECTOR CLEARED", "EXIT PORTAL REACHED · PRESS [F6] FOR NEXT WORLD OR [ESC] FOR MENU", [52, 224, 156], s);
+                let sub = if ctx.has_level_manager {
+                    "EXIT PORTAL REACHED · PRESS [F6] FOR NEXT WORLD OR [ESC] FOR MENU"
+                } else {
+                    "EXIT PORTAL REACHED · PRESS [ESC] FOR MENU"
+                };
+                let (heading, sub) = status_modal_text(&ctx.victory_text, "SECTOR CLEARED", sub);
+                draw_status_modal(&mut c, heading, sub, [52, 224, 156], s);
             } else if ctx.panels.status_modal && ctx.game_status == GameStatus::GameOver {
-                draw_status_modal(&mut c, "SIGNAL LOST", "OPERATOR INCAPACITATED · PRESS [F9] RESTORE CHECKPOINT OR [ESC] FOR MENU", [242, 74, 86], s);
+                let sub = if ctx.has_level_manager {
+                    "OPERATOR INCAPACITATED · PRESS [F9] RESTORE CHECKPOINT OR [ESC] FOR MENU"
+                } else {
+                    "OPERATOR INCAPACITATED · PRESS [ESC] FOR MENU"
+                };
+                let (heading, sub) = status_modal_text(&ctx.game_over_text, "SIGNAL LOST", sub);
+                draw_status_modal(&mut c, heading, sub, [242, 74, 86], s);
             }
         }
 
@@ -1852,6 +1875,17 @@ fn draw_simple_dialogue(c: &mut UiCanvas, speaker: &str, body: &str, s: i32) {
     draw_branching_dialogue(c, &tree, 0, s);
 }
 
+/// Heading and subtitle of the Game Over / Victory panel: the game's `custom` text when set, else
+/// the built-in ones.
+fn status_modal_text<'a>(custom: &'a Option<StatusText>, heading: &'a str, sub: &'a str) -> (&'a str, &'a str) {
+    match custom {
+        Some(t) => (&t.title, &t.subtitle),
+        None => (heading, sub),
+    }
+}
+
+/// Glass panel in the middle of the screen with a large `heading` and a smaller `sub` line, both
+/// truncated to the panel's width. An empty `sub` draws the heading alone.
 fn draw_status_modal(c: &mut UiCanvas, heading: &str, sub: &str, accent: [u8; 3], s: i32) {
     let w = c.width as i32;
     let h = c.height as i32;
@@ -1861,7 +1895,14 @@ fn draw_status_modal(c: &mut UiCanvas, heading: &str, sub: &str, accent: [u8; 3]
     let px = (w - pw) / 2;
     let py = (h - ph) / 2;
     c.draw_glass_panel(px, py, pw, ph, 8.0 * s as f32, accent, 228);
-    c.draw_text_centered(w / 2, py + 12 * s, heading, s + 1, [252, 254, 255, 255], true);
+    c.draw_text_centered(
+        w / 2,
+        py + 12 * s,
+        &truncate_text_px(heading, pw - 20 * s, s + 1),
+        s + 1,
+        [252, 254, 255, 255],
+        true,
+    );
     c.draw_text_centered(
         w / 2,
         py + 32 * s,

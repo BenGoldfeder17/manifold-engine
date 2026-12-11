@@ -956,6 +956,9 @@ pub struct GameSession {
     pub queued_load_level: Option<String>,
     pub queued_checkpoint: bool,
     pub status: GameStatus,
+    /// The session belongs to a `LevelManager`: the HUD shows the F5/F9/F6 hints; set by
+    /// `LevelManager` on every session it creates. Default `false`.
+    pub has_level_manager: bool,
     pub post: PostEffectsState,
     pub hud: HudState,
     /// Game-defined HUD elements (boss bars, score and wave counters, banners) drawn over the
@@ -1111,6 +1114,7 @@ impl GameSession {
             queued_load_level: None,
             queued_checkpoint: false,
             status: GameStatus::Playing,
+            has_level_manager: false,
             post,
             hud,
             hud_custom: Vec::new(),
@@ -4348,6 +4352,9 @@ impl GameSession {
             elapsed_secs: self.elapsed_secs,
             crosshair: self.hud.crosshair,
             panels: self.hud.effective_panels(),
+            game_over_text: self.hud.game_over_text.clone(),
+            victory_text: self.hud.victory_text.clone(),
+            has_level_manager: self.has_level_manager,
             levels,
             settings,
             asset_stats: UiAssetStats {

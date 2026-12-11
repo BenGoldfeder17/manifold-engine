@@ -452,6 +452,18 @@ pub struct HudState {
     /// so a game sets these again in `on_level_loaded`.
     #[serde(default)]
     pub panels: HudPanels,
+    /// Title and subtitle of the Game Over panel. `None` (the default) draws the built-in
+    /// "SIGNAL LOST" panel, whose subtitle mentions `[F9]` only when the session belongs to a
+    /// `LevelManager`. An empty subtitle draws the title alone. Hide the panel with
+    /// `panels.status_modal = false`.
+    #[serde(default)]
+    pub game_over_text: Option<StatusText>,
+    /// Title and subtitle of the Victory panel. `None` (the default) draws the built-in
+    /// "SECTOR CLEARED" panel, whose subtitle mentions `[F6]` only when the session belongs to a
+    /// `LevelManager`. An empty subtitle draws the title alone. Hide the panel with
+    /// `panels.status_modal = false`.
+    #[serde(default)]
+    pub victory_text: Option<StatusText>,
     pub objective_text: String,
     pub status_line: String,
     pub message: Option<String>,
@@ -481,6 +493,8 @@ impl Default for HudState {
             mirrored: false,
             crosshair: true,
             panels: HudPanels::default(),
+            game_over_text: None,
+            victory_text: None,
             objective_text: String::new(),
             status_line: String::new(),
             message: None,
@@ -572,6 +586,13 @@ impl HudPanels {
             status_modal: self.status_modal && other.status_modal,
         }
     }
+}
+
+/// Title and subtitle of the Game Over or Victory panel (`HudState::game_over_text` / `victory_text`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct StatusText {
+    pub title: String,
+    pub subtitle: String,
 }
 
 impl HudState {
