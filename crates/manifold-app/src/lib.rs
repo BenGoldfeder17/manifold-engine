@@ -3142,4 +3142,27 @@ mod tests {
         assert_eq!(third.abilities_held, [false; manifold_gameplay::ABILITY_SLOTS]);
         assert_eq!(third.triggers, [0.0, 0.0]);
     }
+
+    /// Issue 46: a pad press that a menu or dialogue used (`set_gamepad` with `edges` false, as
+    /// `handle_gamepad` does) gives no press edge, but the button reads as held for as long as it
+    /// stays down, as `PlayerInput`'s rustdoc says.
+    #[test]
+    fn a_press_used_by_a_menu_reads_as_held_without_an_edge() {
+        let (map, warnings) = InputMap::parse_toml("[bindings]\njump = [\"GamepadSouth\"]\n").unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let south = 1u32; // bit 0: GamepadSouth
+        let down = GamepadFrame { pressed_mask: south, held_mask: south, ..GamepadFrame::default() };
+        let still_down = GamepadFrame { held_mask: south, ..GamepadFrame::default() };
+        let mut st = InputState::new();
+
+        // South closes the pause menu: its press goes to the menu.
+        st.set_gamepad(&down, false);
+        let first = player_input(&map, &st, &down, (0.0, 0.0), 0.0, 1.0 / 60.0);
+        assert!(!first.jump && first.jump_held, "{first:?}");
+        st.end_frame();
+        // The menu is closed and South is still down: held, and still no edge.
+        st.set_gamepad(&still_down, true);
+        let second = player_input(&map, &st, &still_down, (0.0, 0.0), 0.0, 1.0 / 60.0);
+        assert!(!second.jump && second.jump_held, "{second:?}");
+    }
 }

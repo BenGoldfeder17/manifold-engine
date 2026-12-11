@@ -72,9 +72,13 @@ use std::collections::BTreeSet;
 /// Buttons come in two kinds. A **press edge** is true only on the frame the button goes down
 /// (`jump`, `fire`, `throw_prop`, `toggle_flashlight`, `interact`, `drop_marker`, `abilities`,
 /// `reload`). A **held** state is true on every frame the button is down (`sprint`, `crouch`,
-/// `fire_held`, `aim_held`, `jump_held`, `interact_held`, `abilities_held`). The window sets
-/// both kinds of the same button together (`jump` and `jump_held` on the first frame). While a
-/// menu or dialogue has the input, the window passes `PlayerInput::default()` (all off).
+/// `fire_held`, `aim_held`, `jump_held`, `interact_held`, `abilities_held`). A press that reaches
+/// the game sets both kinds of its button together (`jump` and `jump_held` on the first frame).
+/// While a menu or dialogue has the input, the window passes `PlayerInput::default()` (all off).
+/// A gamepad press that a menu or dialogue used (pad South closing the pause menu or ending a
+/// conversation, also the default jump button) gives no edge, but the button reads as held from
+/// the next frame the game gets input until it is released: a game that starts something on a
+/// hold ("hold jump to boost") waits for the press edge first.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PlayerInput {
     /// Walk axis, `-1..1`: positive forward, negative backward (keys and left stick summed and
