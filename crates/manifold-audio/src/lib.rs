@@ -51,7 +51,7 @@ use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_2;
 use std::fs;
 use std::io::Cursor;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// Decoded PCM audio clip supporting both mono SFX and stereo music tracks.
@@ -432,29 +432,87 @@ impl AudioCenter {
     }
 
     /// Load Audio Center from `assets_dir` (`assets/audio/audio_center.toml`, `assets/audio/*`, `assets/music/*`).
+    /// The same as [`AudioCenter::load_from_dirs`] with one folder.
     pub fn load_from_dir(assets_dir: &Path, sample_rate: u32) -> Self {
-        let mut center = Self::builtin_starter(sample_rate);
+        Self::load_from_dirs(&[assets_dir.to_path_buf()], sample_rate)
+    }
 
-        let catalog_path = assets_dir.join("audio/audio_center.toml");
-        if let Ok(raw) = fs::read_to_string(&catalog_path) {
-            match toml::from_str::<AudioCenterCatalog>(&raw) {
-                Ok(cat) => center.apply_catalog(&cat),
-                Err(e) => center.report_load_error(format!(
-                    "'{}' is not a valid audio catalog, using the built-in catalog: {e}",
-                    catalog_path.display()
-                )),
+    /// [`AudioCenter::load_from_dir`] over an ordered search path of assets folders (a game's
+    /// own folder before the engine's), earlier folders winning. Folders that do not exist are
+    /// skipped.
+    /// - Catalogs (`audio/audio_center.toml`) are merged: the last folder's catalog is applied
+    ///   first, then each earlier folder's entries over it (an earlier folder wins by entry id).
+    ///   An earlier folder's entry whose `clip_id` another slug of the merged catalog already
+    ///   uses gets a free clip id instead (reported in [`AudioCenter::load_errors`]), so each
+    ///   slug plays its own sound. Bus volumes come from the first folder that has a catalog.
+    /// - Each entry's file is looked up in the folders in order, starting with the folder whose
+    ///   catalog declared it. A clip is reported missing only if no folder has it.
+    /// - Dropped `.wav` / `.ogg` files are discovered in every folder. Precedence is by folder,
+    ///   not by path: a file of an entry's stem in an earlier folder than the one its clip came
+    ///   from replaces that clip (`audio/sfx/footstep_wood.wav` in the game folder overrides the
+    ///   engine's `audio/footstep_wood.wav`); a later folder's file of the same stem is skipped.
+    ///   Two files of one stem inside one folder are still an error.
+    /// - `audio/score.toml` and `audio/palette.toml` come from the first folder that has them.
+    ///
+    /// Entry paths stay relative to the folder their file came from.
+    pub fn load_from_dirs(dirs: &[PathBuf], sample_rate: u32) -> Self {
+        let mut center = Self::builtin_starter(sample_rate);
+        let dirs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).filter(|d| d.is_dir()).collect();
+
+        let mut catalog_present = false;
+        let mut catalogs: Vec<(usize, AudioCenterCatalog)> = Vec::new();
+        for (fi, dir) in dirs.iter().enumerate() {
+            let catalog_path = dir.join("audio/audio_center.toml");
+            catalog_present |= catalog_path.is_file();
+            if let Ok(raw) = fs::read_to_string(&catalog_path) {
+                match toml::from_str::<AudioCenterCatalog>(&raw) {
+                    Ok(cat) => catalogs.push((fi, cat)),
+                    Err(e) => center.report_load_error(format!(
+                        "'{}' is not a valid audio catalog, using the built-in catalog: {e}",
+                        catalog_path.display()
+                    )),
+                }
             }
         }
+        // The folder whose catalog declared each entry (none: the built-in catalog).
+        let mut declared_in: HashMap<String, usize> = HashMap::new();
+        if let Some((last_fi, last)) = catalogs.last() {
+            center.apply_catalog(last);
+            for e in &last.entries {
+                declared_in.insert(e.id.clone(), *last_fi);
+            }
+            for (fi, cat) in catalogs.iter().rev().skip(1) {
+                center.merge_catalog_entries(&cat.entries, dirs[*fi]);
+                for e in &cat.entries {
+                    declared_in.insert(e.id.clone(), *fi);
+                }
+            }
+            let first = &catalogs[0].1;
+            center.bus_volumes = [
+                first.master_volume,
+                first.music_volume,
+                first.ambience_volume,
+                first.sfx_volume,
+                first.ui_volume,
+            ];
+        }
 
-        // Load all cataloged WAV/OGG files from `assets_dir`. A catalog entry whose file is
-        // missing and that has no synthesized audio is reported (after discovery, which may
-        // supply a dropped replacement), so it never plays as the fallback beep.
-        let catalog_present = catalog_path.is_file();
+        // Load all cataloged WAV/OGG files. A catalog entry whose file is missing and that has
+        // no synthesized audio is reported (after discovery, which may supply a dropped
+        // replacement), so it never plays as the fallback beep.
         let entries_snapshot = center.entries.clone();
         let mut missing: Vec<String> = Vec::new();
+        // The folder each entry's file was found in (by slug).
+        let mut clip_from: HashMap<String, usize> = HashMap::new();
         for entry in &entries_snapshot {
-            let full = assets_dir.join(&entry.path);
-            if full.is_file() {
+            let declared = declared_in.get(&entry.id).copied();
+            let found = declared
+                .into_iter()
+                .chain((0..dirs.len()).filter(|&fi| Some(fi) != declared))
+                .map(|fi| (fi, dirs[fi].join(&entry.path)))
+                .find(|(_, full)| full.is_file());
+            if let Some((fi, full)) = found {
+                clip_from.insert(entry.id.clone(), fi);
                 if let Err(e) = center.load_clip_file(entry.clip_id, &full) {
                     center.report_load_error(format!("audio clip '{}' not loaded: {e}", entry.id));
                 }
@@ -463,74 +521,92 @@ impl AudioCenter {
             }
         }
 
-        // Auto-discover user-dropped `.wav` / `.ogg` files anywhere under `assets/audio/` and
-        // `assets/music/`, addressed by file stem (see `discover_audio_files` for the defaults).
-        let mut discovered_from: HashMap<String, String> = HashMap::new();
-        for file in discover_audio_files(assets_dir) {
-            let stem = file.stem.as_str();
-            if let Some(&idx) = center.slug_to_entry.get(stem) {
-                let own = center.entries[idx].clone();
-                if let Some(first) = discovered_from.get(stem) {
-                    center.report_load_error(format!(
-                        "audio file '{}' not loaded: '{}' already provides the clip '{stem}' (clip names are file stems and must be unique)",
-                        file.rel_path, first
-                    ));
+        // Auto-discover user-dropped `.wav` / `.ogg` files anywhere under `audio/` and `music/`
+        // of every folder, addressed by file stem (see `discover_audio_files` for the defaults).
+        // Value: the folder and relative path of the dropped file that provides the stem.
+        let mut discovered_from: HashMap<String, (usize, String)> = HashMap::new();
+        for (fi, dir) in dirs.iter().enumerate() {
+            for file in discover_audio_files(dir) {
+                let stem = file.stem.as_str();
+                if let Some(&idx) = center.slug_to_entry.get(stem) {
+                    let own = center.entries[idx].clone();
+                    if let Some((first_fi, first)) = discovered_from.get(stem) {
+                        if *first_fi == fi {
+                            center.report_load_error(format!(
+                                "audio file '{}' not loaded: '{}' already provides the clip '{stem}' (clip names are file stems and must be unique)",
+                                file.rel_path, first
+                            ));
+                        }
+                        continue; // otherwise an earlier folder's file of this stem wins
+                    }
+                    if clip_from.get(stem).is_some_and(|&from| from <= fi) {
+                        continue; // the catalog entry's own file (this or an earlier folder) wins
+                    }
+                    // The catalog's file is gone, or only a later folder has it: the dropped file
+                    // with the same stem replaces it.
+                    match center.load_clip_file(own.clip_id, &file.path) {
+                        Ok(()) => {
+                            let dur = center.clips.get(&own.clip_id).map(|c| c.duration_secs()).unwrap_or(own.duration_secs);
+                            let e = &mut center.entries[idx];
+                            e.path = file.rel_path.clone();
+                            e.duration_secs = dur;
+                            missing.retain(|m| m != stem);
+                            discovered_from.insert(stem.to_string(), (fi, file.rel_path.clone()));
+                            clip_from.insert(stem.to_string(), fi);
+                        }
+                        Err(e) => center.report_load_error(format!("audio file not loaded: {e}")),
+                    }
                     continue;
                 }
-                if assets_dir.join(&own.path).is_file() {
-                    continue; // the catalog entry's own file wins
+                let next_id = center.next_free_clip_id();
+                if let Err(e) = center.load_clip_file(next_id, &file.path) {
+                    center.report_load_error(format!("audio file not loaded: {e}"));
+                } else {
+                    let dur = center
+                        .clips
+                        .get(&next_id)
+                        .map(|c| c.duration_secs())
+                        .unwrap_or(1.0);
+                    discovered_from.insert(stem.to_string(), (fi, file.rel_path.clone()));
+                    clip_from.insert(stem.to_string(), fi);
+                    center.register_entry(AudioAssetEntry {
+                        clip_id: next_id,
+                        id: stem.to_string(),
+                        bus: file.bus,
+                        category: file.category.clone(),
+                        path: file.rel_path.clone(),
+                        default_gain: file.gain,
+                        looping: file.looping,
+                        pitch_variance: 0.0,
+                        ref_distance: 2.5,
+                        duration_secs: dur,
+                        description: format!("Custom discovered {} asset '{stem}'", file.category),
+                    });
                 }
-                // The catalog's file is gone: the dropped file with the same stem replaces it.
-                match center.load_clip_file(own.clip_id, &file.path) {
-                    Ok(()) => {
-                        let dur = center.clips.get(&own.clip_id).map(|c| c.duration_secs()).unwrap_or(own.duration_secs);
-                        let e = &mut center.entries[idx];
-                        e.path = file.rel_path.clone();
-                        e.duration_secs = dur;
-                        missing.retain(|m| m != stem);
-                        discovered_from.insert(stem.to_string(), file.rel_path.clone());
-                    }
-                    Err(e) => center.report_load_error(format!("audio file not loaded: {e}")),
-                }
-                continue;
-            }
-            let next_id = center.next_free_clip_id();
-            if let Err(e) = center.load_clip_file(next_id, &file.path) {
-                center.report_load_error(format!("audio file not loaded: {e}"));
-            } else {
-                let dur = center
-                    .clips
-                    .get(&next_id)
-                    .map(|c| c.duration_secs())
-                    .unwrap_or(1.0);
-                discovered_from.insert(stem.to_string(), file.rel_path.clone());
-                center.register_entry(AudioAssetEntry {
-                    clip_id: next_id,
-                    id: stem.to_string(),
-                    bus: file.bus,
-                    category: file.category.clone(),
-                    path: file.rel_path.clone(),
-                    default_gain: file.gain,
-                    looping: file.looping,
-                    pitch_variance: 0.0,
-                    ref_distance: 2.5,
-                    duration_secs: dur,
-                    description: format!("Custom discovered {} asset '{stem}'", file.category),
-                });
             }
         }
+        let anywhere = if dirs.len() > 1 {
+            format!(" in any of the {} assets folders", dirs.len())
+        } else {
+            String::new()
+        };
         for id in missing {
             let path = center.entry(&id).map(|e| e.path.clone()).unwrap_or_default();
             center.report_load_error(format!(
-                "audio clip '{id}' is listed in audio_center.toml but its file '{path}' does not exist (and no file named '{id}.wav' / '{id}.ogg' was found under audio/ or music/)"
+                "audio clip '{id}' is listed in audio_center.toml but its file '{path}' does not exist{anywhere} (and no file named '{id}.wav' / '{id}.ogg' was found under audio/ or music/)"
             ));
         }
 
-        // The game's score and sound palette (both optional). A file with errors is reported
-        // and not used; the engine's defaults stay in place.
+        // The game's score and sound palette (both optional), each from the first folder that
+        // has it. A file with errors is reported and not used; the engine's defaults stay in
+        // place.
         for (rel, is_score) in [("audio/score.toml", true), ("audio/palette.toml", false)] {
-            let path = assets_dir.join(rel);
-            let Ok(raw) = fs::read_to_string(&path) else { continue };
+            let Some((path, raw)) = dirs.iter().find_map(|dir| {
+                let path = dir.join(rel);
+                fs::read_to_string(&path).ok().map(|raw| (path, raw))
+            }) else {
+                continue;
+            };
             let source = path.display().to_string();
             let res = if is_score {
                 center.load_score_toml(&raw, &source)
@@ -554,6 +630,52 @@ impl AudioCenter {
             id += 1;
         }
         id
+    }
+
+    /// The slug of the registered entry that plays clip `clip_id`, if any.
+    fn clip_owner(&self, clip_id: u16) -> Option<String> {
+        let &idx = self.id_to_entry.get(&clip_id)?;
+        let e = self.entries.get(idx)?;
+        (e.clip_id == clip_id).then(|| e.id.clone())
+    }
+
+    /// [`AudioCenter::register_entry`] that also forgets the clip id an entry of the same slug
+    /// had before, so the old id no longer leads to this entry.
+    fn replace_entry(&mut self, entry: AudioAssetEntry) {
+        if let Some(&idx) = self.slug_to_entry.get(&entry.id) {
+            let old = self.entries[idx].clip_id;
+            if old != entry.clip_id && self.id_to_entry.get(&old) == Some(&idx) {
+                self.id_to_entry.remove(&old);
+            }
+        }
+        self.register_entry(entry);
+    }
+
+    /// Register an earlier assets folder's catalog `entries` over the merged catalog (see
+    /// [`AudioCenter::load_from_dirs`]): an entry replaces the one of the same slug; an entry
+    /// whose clip id another slug already uses moves to a free id, with a load error naming both
+    /// slugs, so neither plays the other's file.
+    fn merge_catalog_entries(&mut self, entries: &[AudioAssetEntry], dir: &Path) {
+        let mut clashing = Vec::new();
+        for e in entries {
+            match self.clip_owner(e.clip_id) {
+                Some(owner) if owner != e.id => clashing.push((e.clone(), owner)),
+                _ => self.replace_entry(e.clone()),
+            }
+        }
+        // Free ids are taken after the rest of this catalog is in, so none of its ids is taken.
+        for (mut e, owner) in clashing {
+            let free = self.next_free_clip_id();
+            self.report_load_error(format!(
+                "audio clip '{}' in '{}' has the clip_id {} that '{owner}' already uses; '{}' gets clip_id {free} instead (sounds are played by name)",
+                e.id,
+                dir.join("audio/audio_center.toml").display(),
+                e.clip_id,
+                e.id
+            ));
+            e.clip_id = free;
+            self.replace_entry(e);
+        }
     }
 
     /// True when the clip `slug` is registered and has decoded (or synthesized) audio.
@@ -580,7 +702,8 @@ impl AudioCenter {
         self.load_errors.push(msg);
     }
 
-    /// Clips or catalog files that failed to load in [`AudioCenter::load_from_dir`].
+    /// Clips or catalog files that failed to load in [`AudioCenter::load_from_dir`] /
+    /// [`AudioCenter::load_from_dirs`] (and catalog entries that had to move to a free clip id).
     pub fn load_errors(&self) -> &[String] {
         &self.load_errors
     }
@@ -1329,19 +1452,23 @@ pub struct AudioEngine {
 impl AudioEngine {
     /// Start live system audio output loaded from `assets_dir` (or zero-IO built-in fallback) if an audio device exists.
     pub fn start_with_assets(assets_dir: Option<&Path>) -> Self {
+        Self::start_with_asset_dirs(&assets_dir.map(Path::to_path_buf).into_iter().collect::<Vec<_>>())
+    }
+
+    /// [`AudioEngine::start_with_assets`] over an ordered search path of assets folders, loaded
+    /// with [`AudioCenter::load_from_dirs`] (earlier folders win). With no existing folder the
+    /// built-in starter content is used.
+    pub fn start_with_asset_dirs(dirs: &[PathBuf]) -> Self {
         let host = cpal::default_host();
         let Some(device) = host.default_output_device() else {
-            return Self::silent_with_assets(assets_dir);
+            return Self::silent_with_asset_dirs(dirs);
         };
         let Ok(config) = device.default_output_config() else {
-            return Self::silent_with_assets(assets_dir);
+            return Self::silent_with_asset_dirs(dirs);
         };
         let sr = config.sample_rate();
         let channels = config.channels() as usize;
-        let inner = match assets_dir {
-            Some(dir) if dir.is_dir() => AudioCenter::load_from_dir(dir, sr),
-            _ => AudioCenter::builtin_starter(sr),
-        };
+        let inner = Self::load_center(dirs, sr);
         let center = Arc::new(Mutex::new(inner));
         let center_cb = Arc::clone(&center);
 
@@ -1402,13 +1529,25 @@ impl AudioEngine {
     }
 
     pub fn silent_with_assets(assets_dir: Option<&Path>) -> Self {
-        let inner = match assets_dir {
-            Some(dir) if dir.is_dir() => AudioCenter::load_from_dir(dir, 44_100),
-            _ => AudioCenter::builtin_starter(44_100),
-        };
+        Self::silent_with_asset_dirs(&assets_dir.map(Path::to_path_buf).into_iter().collect::<Vec<_>>())
+    }
+
+    /// [`AudioEngine::silent_with_assets`] over an ordered search path of assets folders (see
+    /// [`AudioEngine::start_with_asset_dirs`]).
+    pub fn silent_with_asset_dirs(dirs: &[PathBuf]) -> Self {
         Self {
-            center: Arc::new(Mutex::new(inner)),
+            center: Arc::new(Mutex::new(Self::load_center(dirs, 44_100))),
             _stream: None,
+        }
+    }
+
+    /// The Audio Center for `dirs`: [`AudioCenter::load_from_dirs`] over the folders that
+    /// exist, or the built-in starter content when none does.
+    fn load_center(dirs: &[PathBuf], sample_rate: u32) -> AudioCenter {
+        if dirs.iter().any(|d| d.is_dir()) {
+            AudioCenter::load_from_dirs(dirs, sample_rate)
+        } else {
+            AudioCenter::builtin_starter(sample_rate)
         }
     }
 
