@@ -306,3 +306,35 @@ fn split_screen_shot_applies_the_game_hook() {
         assert_eq!(c.quality, RayQuality::Off);
     }
 }
+
+/// The hook's settings reach the guest's view too, not only player 0's: a split-screen shot whose
+/// hook sets the cap and `quality` is the same image, byte for byte, as one whose options give
+/// every view those settings from the start. (A guest left at 60 traced rows and full ray
+/// quality draws its half differently.)
+#[test]
+fn split_screen_guests_get_the_hook_settings() {
+    let mut o = opts(320, 180);
+    o.local_players = 2;
+    if no_gpu(&o) {
+        return;
+    }
+    let dir = scratch_dir("split-guests");
+    let shot = |o: &AppOptions, name: &str| {
+        let path = dir.join(name);
+        let mut g = CapGame::new(30);
+        let stats = run_scripted_shot_players_with_stats(&mut g, o, 4, |_, _| Vec::new(), &path).expect("shot");
+        assert_eq!(stats.last_render_size, (107, 30), "{name}: {stats:?}");
+        std::fs::read(&path).expect("the PNG was written")
+    };
+    // Every view gets the settings from the options; the hook then changes nothing.
+    let mut given = o.clone();
+    given.render_config.max_render_height = 30;
+    given.render_config.quality = RayQuality::Off;
+    let from_options = shot(&given, "options.png");
+    // Only the hook sets them.
+    let from_hook = shot(&o, "hook.png");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(png_size(&from_hook), (320, 180));
+    assert!(from_hook == from_options, "a view drew without the hook's settings");
+}
