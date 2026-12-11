@@ -316,11 +316,7 @@ impl GameSession {
             return;
         }
         let sound = PendingSound { slug: slug.to_string(), clip, bus, looping };
-        let pending = &mut self.audio.pending_sounds;
-        match pending.iter_mut().find(|p| p.slug == slug) {
-            Some(queued) => *queued = sound,
-            None => pending.push(sound),
-        }
+        queue_pending_sound(&mut self.audio.pending_sounds, sound);
     }
 
     /// Record the frame's game events for the audio and update the built-in parameters.
@@ -631,6 +627,15 @@ pub fn apply_session_score_audio(sess: &mut GameSession, ac: &mut AudioCenter, i
     let events = std::mem::take(&mut sess.audio.events);
     apply_audio_live(sess, ac, inputs);
     apply_audio_queue(ac, &commands, &events);
+}
+
+/// Queue `sound` for registration, replacing a queued sound of the same slug in place, so a
+/// queue holds one entry per slug however often a game registers it before a sync.
+pub(crate) fn queue_pending_sound(queue: &mut Vec<PendingSound>, sound: PendingSound) {
+    match queue.iter_mut().find(|p| p.slug == sound.slug) {
+        Some(queued) => *queued = sound,
+        None => queue.push(sound),
+    }
 }
 
 /// Register `sounds` with `ac` in the order they were queued (refusals become runtime warnings

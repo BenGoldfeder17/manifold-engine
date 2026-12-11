@@ -10,7 +10,7 @@
 use crate::session_audio::{
     AudioCommand, HeardEvent, apply_audio_live, apply_audio_queue, audio_frame_inputs,
     audio_frame_inputs_from_center, AudioFrameInputs, PendingSound, apply_pending_sounds,
-    register_pending_sounds,
+    queue_pending_sound, register_pending_sounds,
 };
 use crate::{GameEvent, GameSession, ManifoldGame, PositionalSfx, SessionState};
 use manifold_assets::{AssetRegistry, starter_level_catalog};
@@ -825,7 +825,9 @@ impl LevelManager {
         self.pending_audio
             .score_events
             .append(&mut self.session.audio.events);
-        self.pending_audio.sounds.append(&mut self.session.audio.take_pending_sounds());
+        for sound in self.session.audio.take_pending_sounds() {
+            queue_pending_sound(&mut self.pending_audio.sounds, sound);
+        }
         // One inventory rule: progress records exactly what the session says the player holds.
         self.sync_progress_from_session();
         if self.session.queued_checkpoint {
@@ -998,5 +1000,45 @@ fn carry_local_players(old: &GameSession, new: &mut GameSession) {
         if new.add_guest(spawn).is_err() {
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod pending_sound_queue {
+    use super::*;
+    use manifold_audio::{AudioBus, AudioClip};
+
+    /// A level manager driven by `process_events` without an audio flush (a headless loop) keeps
+    /// one queued registration per slug, as the session does (#82).
+    #[test]
+    fn re_registering_a_slug_every_frame_does_not_grow_the_queue() {
+        let bp = LevelBlueprint::from_toml_str(
+            "name = \"a\"\ngeometry_mode = \"euclidean\"\n[spawn]\nroom = \"r\"\nx = 0.5\ny = 0.5\n\
+             [[rooms]]\nid = \"r\"\nwidth = 3\ndepth = 1\n",
+        )
+        .unwrap();
+        let desc = LevelDescriptor {
+            id: "a".into(),
+            title: "a".into(),
+            description: String::new(),
+            geometry_mode: GeometryMode::Euclidean,
+            music_track: None,
+            ambience_track: None,
+            next_level: None,
+            source: LevelSource::InlineBlueprint(Box::new(bp)),
+        };
+        let mut mgr = LevelManager::from_descriptors("test", AssetRegistry::builtin_starter(), vec![desc], Some("a"), true)
+            .expect("the level compiles");
+        let clip = |v: f32| AudioClip::from_mono(vec![v; 64], 22_050);
+        for frame in 0..10 {
+            mgr.session_mut().register_sound("engine_note", clip(0.1 + frame as f32 * 0.01), AudioBus::Sfx, true);
+            mgr.session_mut().register_sound("horn", clip(0.2), AudioBus::Sfx, false);
+            mgr.process_events(&[], 1.0 / 60.0);
+        }
+        let queued = &mgr.pending_audio.sounds;
+        assert_eq!(queued.len(), 2, "{} queued registrations", queued.len());
+        let first = format!("{:?}", queued[0]);
+        assert!(first.contains("\"engine_note\"") && first.contains("0.19"), "the newest engine note is kept: {first}");
+        assert!(format!("{:?}", queued[1]).contains("\"horn\""));
     }
 }
