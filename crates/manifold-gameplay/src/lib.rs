@@ -42,7 +42,7 @@ pub use manifold_core::portal::GlueHandle;
 pub use manifold_core::visuals::{EdgeVisuals, FrameTint};
 use manifold_core::rng::Rng;
 use manifold_core::topo::{exit_edge, pass_sight, pass_walk, unfold, xf_of};
-use manifold_core::validate::walk_distances_to;
+use manifold_core::validate::{can_walk, walk_distances_to};
 use manifold_core::view::{
     Camera, GameStatus, HudState, NO_OWNER, PostEffectsState, PostProfile, SoundAt, SoundCue,
     SoundKind, SpriteInst, hear, sprite_kind,
@@ -65,7 +65,7 @@ use manifold_ui::{
     UiNpcSummary, UiQuestSummary, UiRenderContext, UiSettingsSnapshot,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 
 /// Device-independent per-frame player controls (from Keyboard/Mouse, Gamepad, or Playtest Script).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -549,6 +549,35 @@ fn yaw_tilt_of_axes(fwd: [f32; 3], left: [f32; 3], up: [f32; 3]) -> (f32, MeshTi
         let s = -pitch.signum();
         ((s * up[1]).atan2(s * up[0]), MeshTilt::new(pitch, 0.0))
     }
+}
+
+/// Walk distances to `to` over the edges a stalker can take (`pass_walk && can_walk`: no vents,
+/// not the arrival side of a one-way door). `u32::MAX` = unreachable.
+fn stalker_distances_to(world: &World, to: CellId) -> Vec<u32> {
+    let mut back: Vec<Vec<CellId>> = vec![Vec::new(); world.len()];
+    for c in 0..world.len() as CellId {
+        for e in 0..4u8 {
+            let edge = &world.cell(c).edges[e as usize];
+            if pass_walk(edge) && can_walk(world, c, e) {
+                back[edge.to as usize].push(c);
+            }
+        }
+    }
+    let mut dist = vec![u32::MAX; world.len()];
+    let mut queue = VecDeque::new();
+    if (to as usize) < world.len() {
+        dist[to as usize] = 0;
+        queue.push_back(to);
+    }
+    while let Some(c) = queue.pop_front() {
+        for &p in &back[c as usize] {
+            if dist[p as usize] == u32::MAX {
+                dist[p as usize] = dist[c as usize] + 1;
+                queue.push_back(p);
+            }
+        }
+    }
+    dist
 }
 
 impl Actor {
@@ -3445,6 +3474,8 @@ impl GameSession {
         // 7. Update 3D Actors, Automated Defense Turrets & Portal-Aware Stalker AI
         let player_pose = self.player.pose;
         let dist_to_player = walk_distances_to(&self.world, &[player_pose.cell]);
+        // Fields the stalkers descend, one per target cell this frame (see `stalker_distances_to`).
+        let mut stalker_fields: Vec<(CellId, Vec<u32>)> = Vec::new();
         let sight_from_player = unfold(
             &self.world,
             player_pose.cell,
@@ -3609,15 +3640,23 @@ impl GameSession {
                     );
                 }
             } else {
+                // Descend a field over the doors the stalker can walk through, and only step
+                // toward such a door: `dist_to_player` runs through vents and `pass_walk` alone
+                // takes the arrival side of a one-way door, where `try_move` refuses to cross.
+                let field = match stalker_fields.iter().position(|(c, _)| *c == player_pose.cell) {
+                    Some(k) => &stalker_fields[k].1,
+                    None => {
+                        let f = stalker_distances_to(&self.world, player_pose.cell);
+                        stalker_fields.push((player_pose.cell, f));
+                        &stalker_fields[stalker_fields.len() - 1].1
+                    }
+                };
                 let mut best_edge = None;
                 let mut best_d = u32::MAX;
                 for e in 0..4u8 {
                     let edge = &self.world.cell(actor.pose.cell).edges[e as usize];
-                    if pass_walk(edge) {
-                        let nd = dist_to_player
-                            .get(edge.to as usize)
-                            .copied()
-                            .unwrap_or(u32::MAX);
+                    if pass_walk(edge) && can_walk(&self.world, actor.pose.cell, e) {
+                        let nd = field.get(edge.to as usize).copied().unwrap_or(u32::MAX);
                         if nd < best_d {
                             best_d = nd;
                             best_edge = Some(e);
