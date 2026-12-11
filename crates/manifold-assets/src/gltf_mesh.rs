@@ -200,6 +200,13 @@ impl AnimationClip {
     fn is_playable(&self) -> bool {
         !self.channels.is_empty() && self.duration > 1.0e-5
     }
+
+    /// `time_secs` wrapped to the clip's duration (0 when that is not finite): the time a pose of
+    /// this clip is sampled at.
+    fn wrapped_time(&self, time_secs: f32) -> f32 {
+        let t = time_secs.rem_euclid(self.duration);
+        if t.is_finite() { t } else { 0.0 }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -609,11 +616,31 @@ impl MeshAsset {
     /// Posed BVH of clip `clip` at `time_secs` (wrapped to the clip duration). A clip index that
     /// does not exist, or a mesh without animation, gives the rest pose.
     pub fn pose_bvh_clip(&self, clip: usize, time_secs: f32) -> BuiltBvh {
-        let playable = self.animations.get(clip).is_some_and(|c| c.is_playable());
-        if !playable && !self.rest_bvh.nodes.is_empty() && !self.is_animated() {
-            return self.rest_bvh.clone();
+        if let Some(rest) = self.rest_bvh_ref() {
+            return rest.clone();
         }
         build_bvh(&self.posed_triangles(clip, time_secs))
+    }
+
+    /// The cached rest-pose BVH when this mesh has no playable animation (what
+    /// [`MeshAsset::pose_bvh_clip`] clones in that case); `None` for animated meshes and for a
+    /// mesh whose rest BVH is empty.
+    pub fn rest_bvh_ref(&self) -> Option<&BuiltBvh> {
+        (!self.rest_bvh.nodes.is_empty() && !self.is_animated()).then_some(&self.rest_bvh)
+    }
+
+    /// Key of the pose [`MeshAsset::pose_bvh_clip`] gives for `clip` at `time_secs`: equal keys
+    /// give the same BVH. `(u32::MAX, 0)` for a mesh without animation; `(u32::MAX - 1, 0)` for a
+    /// clip the mesh does not have or cannot play (the rest pose, whatever the time); otherwise
+    /// the clip and the bits of the wrapped time (exact, so no two different poses share a key).
+    pub(crate) fn pose_key(&self, clip: usize, time_secs: f32) -> (u32, u32) {
+        if !self.is_animated() {
+            return (u32::MAX, 0);
+        }
+        match self.animations.get(clip).filter(|c| c.is_playable()) {
+            Some(c) => (clip as u32, c.wrapped_time(time_secs).to_bits()),
+            None => (u32::MAX - 1, 0),
+        }
     }
 
     /// Normalised posed triangles of clip `clip` at `time_secs`, in the mesh's own order (before
@@ -644,8 +671,7 @@ impl MeshAsset {
         if let Some(clip) = clip.and_then(|c| self.animations.get(c))
             && clip.is_playable()
         {
-            let t = time_secs.rem_euclid(clip.duration);
-            let t = if t.is_finite() { t } else { 0.0 };
+            let t = clip.wrapped_time(time_secs);
             for ch in &clip.channels {
                 if ch.node_idx >= self.nodes.len() || !ch.is_well_formed() {
                     continue;

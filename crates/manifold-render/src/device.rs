@@ -118,15 +118,20 @@ pub fn texture_layers_to_request(adapter_layers: u32, env_override: Option<&str>
 }
 
 /// Device limits the renderer should request: `wgpu::Limits::default()` raised to the adapter's
-/// texture resolution and to [`texture_layers_to_request`] texture-array layers (mesh textures and
+/// texture resolution, to [`texture_layers_to_request`] texture-array layers (mesh textures and
 /// custom PBR overrides live in texture arrays; at the 256-layer default only 85 of the 128
-/// material slots can be overridden).
+/// material slots can be overridden), and to the adapter's `max_storage_buffer_binding_size` and
+/// `max_buffer_size` (never below the defaults of 128 and 256 MiB): the per-frame mesh triangles,
+/// BVH nodes and instances each live in one storage buffer, so these bound how many fit in a frame.
 pub fn required_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
     let supported = adapter.limits();
     let mut limits = wgpu::Limits::default().using_resolution(supported.clone());
     let env = std::env::var(TEXTURE_LAYERS_ENV).ok();
     limits.max_texture_array_layers =
         texture_layers_to_request(supported.max_texture_array_layers, env.as_deref());
+    limits.max_storage_buffer_binding_size =
+        supported.max_storage_buffer_binding_size.max(limits.max_storage_buffer_binding_size);
+    limits.max_buffer_size = supported.max_buffer_size.max(limits.max_buffer_size);
     limits
 }
 
@@ -241,6 +246,23 @@ pub fn create_headless_context_with_texture_layers(
     pref: BackendPreference,
     max_texture_layers: u32,
 ) -> Result<GpuContext, String> {
+    create_headless_context_with_caps(pref, max_texture_layers, u64::MAX)
+}
+
+/// `create_headless_context` with `max_storage_buffer_binding_size` capped at `max_storage_binding`
+/// (never below 128 MiB, the wgpu default): for testing how big frames degrade on small devices.
+pub fn create_headless_context_with_storage_limit(
+    pref: BackendPreference,
+    max_storage_binding: u64,
+) -> Result<GpuContext, String> {
+    create_headless_context_with_caps(pref, u32::MAX, max_storage_binding)
+}
+
+fn create_headless_context_with_caps(
+    pref: BackendPreference,
+    max_texture_layers: u32,
+    max_storage_binding: u64,
+) -> Result<GpuContext, String> {
     let backends = pref.to_wgpu_backends();
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends,
@@ -260,6 +282,10 @@ pub fn create_headless_context_with_texture_layers(
         .max_texture_array_layers
         .min(max_texture_layers)
         .max(manifold_assets::BASELINE_TEXTURE_LAYERS as u32);
+    limits.max_storage_buffer_binding_size = limits
+        .max_storage_buffer_binding_size
+        .min(max_storage_binding)
+        .max(wgpu::Limits::default().max_storage_buffer_binding_size);
 
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("manifold-gpu-device"),

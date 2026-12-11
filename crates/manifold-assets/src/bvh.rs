@@ -19,6 +19,10 @@ pub const INST_FLAG_PORTAL_DUP: u32 = 1 << 2;
 /// primary rays in the camera's own cell, out to [`VIEW_MODEL_REACH`] through walls; skipped by
 /// shadow, reflection and GI rays; zero motion vectors. See [`place_view_model_instance`].
 pub const INST_FLAG_VIEWMODEL: u32 = 1 << 3;
+/// The instance casts no shadow (`INST_FLAG_NO_SHADOW` in `march.wgsl`): skipped by the shadow
+/// rays of area lights and the sun, still hit by camera, reflection and GI rays. Set from
+/// `MeshPlacement::casts_shadow`.
+pub const INST_FLAG_NO_SHADOW: u32 = 1 << 4;
 /// How far (cells, along the primary ray from the eye) a view-model instance is drawn
 /// (`VIEW_MODEL_REACH` in `march.wgsl`). Its hits within this distance win over any wall.
 pub const VIEW_MODEL_REACH: f32 = 1.5;
@@ -37,11 +41,19 @@ pub const VIEW_MODEL_REACH: f32 = 1.5;
 /// pitch is unchanged and roll still lowers the mesh's own left side.
 ///
 /// Tilt is visual only: physics colliders (actor and NPC hitboxes) do not rotate.
+///
+/// Angles smaller than [`MESH_TILT_EPSILON`] count as zero: such an instance is placed and
+/// traced exactly as an upright one.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct MeshTilt {
     pub pitch: f32,
     pub roll: f32,
 }
+
+/// Largest pitch or roll (radians, about 0.006 degrees) that still counts as upright in
+/// [`MeshTilt::is_none`], so floating-point noise does not send an upright instance down the
+/// tilted path.
+pub const MESH_TILT_EPSILON: f32 = 1.0e-4;
 
 impl MeshTilt {
     /// No tilt (the default).
@@ -51,9 +63,10 @@ impl MeshTilt {
         Self { pitch, roll }
     }
 
-    /// `true` when both angles are exactly zero (an upright instance).
+    /// `true` when both angles are smaller than [`MESH_TILT_EPSILON`] in magnitude (an upright
+    /// instance, placed exactly as with [`MeshTilt::NONE`]). `false` when either is NaN.
     pub fn is_none(&self) -> bool {
-        self.pitch == 0.0 && self.roll == 0.0
+        self.pitch.abs() < MESH_TILT_EPSILON && self.roll.abs() < MESH_TILT_EPSILON
     }
 }
 
@@ -248,6 +261,54 @@ impl MeshGpuFrame {
             }
         }
         out
+    }
+
+    /// Keep only what fits buffers of `max_nodes` BVH nodes, `max_tris` triangles and
+    /// `max_instances` instances: instances whose BVH (`bvh_root .. bvh_root + node count`) or
+    /// triangle span lies beyond a cap are removed, then `nodes`/`tris` are truncated to the caps and
+    /// `instances` to `max_instances`. Returns how many instances were removed. Instances that stay
+    /// are unchanged (their indices into nodes and triangles stay valid).
+    ///
+    /// Which instances go: over the node or triangle cap, those whose BVH lies latest in the
+    /// frame. [`crate::AssetRegistry::build_gpu_frame_with_clips`] appends each posed BVH where its
+    /// pose first appears in the placement list and lets later placements in that pose share it,
+    /// so these are the placements whose pose first appears latest; a late placement that shares
+    /// an earlier pose stays. Over the instance cap, the last instances go. Put what matters most
+    /// (the player, the kart, view models) first, as for sprites, animated meshes especially (each
+    /// clip and animation time is a pose of its own).
+    ///
+    /// A BVH's triangles end at the larger of its leaves' highest triangle and the instance's
+    /// first triangle (`meta[3]`) plus its leaves' triangle count: leaves store 24-bit triangle
+    /// indices, so past [`MAX_FRAME_TRIS`] only the second is right.
+    pub fn truncate_to_fit(&mut self, max_nodes: usize, max_tris: usize, max_instances: usize) -> usize {
+        let before = self.instances.len();
+        if self.nodes.len() > max_nodes || self.tris.len() > max_tris {
+            // Whether each distinct BVH fits, measured once per BVH.
+            let mut fits = std::collections::HashMap::new();
+            let nodes = &self.nodes;
+            self.instances.retain(|inst| {
+                *fits.entry((inst.bvh_root, inst.meta[3])).or_insert_with(|| {
+                    let (root, count) = (inst.bvh_root as usize, inst.meta[1] as usize);
+                    let node_end = root.saturating_add(count);
+                    if node_end > max_nodes || node_end > nodes.len() {
+                        return false;
+                    }
+                    let (mut leaf_end, mut leaf_tris) = (0usize, 0usize);
+                    for n in &nodes[root..node_end] {
+                        let leaf = (n.leaf_info >> 24) as usize;
+                        if leaf > 0 {
+                            leaf_end = leaf_end.max((n.leaf_info & 0x00FF_FFFF) as usize + leaf);
+                            leaf_tris += leaf;
+                        }
+                    }
+                    leaf_end.max(inst.meta[3] as usize + leaf_tris) <= max_tris
+                })
+            });
+            self.nodes.truncate(max_nodes);
+            self.tris.truncate(max_tris);
+        }
+        self.instances.truncate(max_instances);
+        before - self.instances.len()
     }
 }
 
@@ -490,20 +551,21 @@ pub fn append_bvh_to_frame(frame: &mut MeshGpuFrame, bvh: &BuiltBvh) -> (u32, u3
 /// further than about 16 cells from its pivot is still cut off beyond this.
 pub const MAX_INSTANCE_COPY_STEPS: u32 = 32;
 
-/// Portal steps and cell cap of the flood (`unfold_all`) that copies a mesh instance at
+/// Portal steps and cell cap of the flood (`unfold_all`) that finds the cells a mesh instance at
 /// `(x, y)` in its pivot cell, with horizontal footprint radius `horiz_r` (cells, see
-/// [`footprint_radius_tilted`]), into every cell its footprint square overlaps.
+/// [`footprint_radius_tilted`]), may be copied into: every cell its footprint square overlaps.
+/// The placement then keeps a copy only where the mesh's posed box reaches into the cell.
 ///
 /// On a square grid of cells around the pivot cell, the square `[x - r, x + r] x [y - r, y + r]`
 /// overlaps cells at most `max(east, west) + max(north, south)` steps away, where `east =
 /// floor(x + r)` and `west = floor(r + 1 - x)` (the same inclusive overlap test the placement
 /// uses), likewise north and south. When that is 2 or less (every mesh whose footprint radius is
 /// at most 1 cell, and larger ones placed so that they reach no further), the result is the
-/// historical `(2, 16)`, so such instances are placed exactly as before. Otherwise the depth is
-/// that step count (at most [`MAX_INSTANCE_COPY_STEPS`]) and the cap is the number of grid cells
-/// within it (`2d^2 + 2d + 1`). Portal layouts that are not grid-like can need more steps or
-/// cells than this estimate; a footprint that wraps round a portal loop onto its own cell is
-/// drawn there once per image, as for small meshes.
+/// historical `(2, 16)`. Otherwise the depth is that step count (at most
+/// [`MAX_INSTANCE_COPY_STEPS`]) and the cap is the number of grid cells within it
+/// (`2d^2 + 2d + 1`). Portal layouts that are not grid-like can need more steps or cells than
+/// this estimate; a footprint that wraps round a portal loop onto its own cell is drawn there
+/// once per image, as for small meshes.
 pub fn instance_unfold_limits(x: f32, y: f32, horiz_r: f32) -> (u32, usize) {
     // NaN becomes 0 (`f32::max` ignores NaN); infinity is clamped by the step limit below.
     let r = horiz_r.max(0.0);
@@ -551,10 +613,11 @@ fn posed_box_overlaps_cell(
 
 /// Instantiate a posed [`BuiltBvh`] (appended to `frame` with its first triangle at frame index
 /// `first_tri`, i.e. `frame.tris.len()` before [`append_bvh_to_frame`]) inside `world` at `(pose, z_base, scale)`, automatically
-/// duplicating the instance into neighboring cells if its bounding radius overlaps a portal!
-/// The copies reach as many portal steps as the footprint needs ([`instance_unfold_limits`]):
-/// 2 for meshes up to about 2 cells across, more for larger ones, so a wall-sized mesh is drawn
-/// in every cell it overlaps.
+/// duplicating the instance into every neighbouring cell (across portals too) that its posed
+/// box overlaps, so a flat 2-cell piece lying along a row is copied into 2 neighbours, not the
+/// 8 its footprint radius reaches. The copies reach as many portal steps as the footprint needs
+/// ([`instance_unfold_limits`]): 2 for meshes up to about 2 cells across, more for larger ones,
+/// so a wall-sized mesh is drawn in every cell it overlaps.
 #[allow(clippy::too_many_arguments)]
 pub fn place_bvh_instance_in_world(
     frame: &mut MeshGpuFrame,
@@ -587,10 +650,14 @@ pub fn place_bvh_instance_in_world(
     );
 }
 
-/// [`place_bvh_instance_in_world`] with a pitch and roll (see [`MeshTilt`]). The portal-overlap
-/// test uses [`footprint_radius_tilted`], so a tilted mesh is still copied into every neighbour
-/// its rotated bounds reach. With [`MeshTilt::NONE`] the instances are bit-identical to the
-/// untilted function's.
+/// [`place_bvh_instance_in_world`] with a pitch and roll (see [`MeshTilt`]). Every instance
+/// needs the square of the footprint radius ([`footprint_radius_tilted`]) to reach its cell; the
+/// pivot cell's instance (first) needs nothing more, so a mesh whose box misses its own origin
+/// does not vanish, and every other copy also needs the posed box to overlap its cell. The box
+/// test is exact for an upright mesh and conservative for a tilted one, so a tilted mesh is
+/// still copied into every neighbour its rotated bounds reach. A copy left out could never be
+/// hit there: a ray inside a cell stays inside the cell's square. With a tilt that
+/// [`MeshTilt::is_none`] accepts the instances are bit-identical to the untilted function's.
 #[allow(clippy::too_many_arguments)]
 pub fn place_bvh_instance_in_world_tilted(
     frame: &mut MeshGpuFrame,
@@ -611,6 +678,8 @@ pub fn place_bvh_instance_in_world_tilted(
         return;
     }
     let scale = scale.max(0.05);
+    // A tilt that counts as upright is upright everywhere below, the box test included.
+    let tilt = if tilt.is_none() { MeshTilt::NONE } else { tilt };
     let floor_z = world.cell(pose.cell).floor.at(pose.x, pose.y) + z_base;
 
     // Emit primary cell instance + any portal-overlapping neighbor appearances.
@@ -658,10 +727,9 @@ pub fn place_bvh_instance_in_world_tilted(
             mesh_id,
             flags,
         );
-        // Copies beyond the historical 2 steps also need the mesh's posed box (much tighter than
-        // the radius square) to reach into the cell; nearer copies keep the radius test alone,
-        // so placements within the old reach are unchanged.
-        if u.depth > 2
+        // Every copy but the pivot cell's also needs the mesh's posed box (much tighter than the
+        // radius square, e.g. for a flat piece lying along a row) to reach into the cell.
+        if idx > 0
             && !posed_box_overlaps_cell(
                 [center_xy[0], center_xy[1]],
                 mesh_axes(yaw, tilt, mirrored),
@@ -1367,8 +1435,9 @@ mod tests {
     }
 
     /// `place_bvh_instance_in_world` as it was before tilt existed (and before large footprints
-    /// reached further than 2 portal steps), kept to prove the untilted path still produces
-    /// exactly the same instances wherever 2 steps hold the footprint.
+    /// reached further than 2 portal steps), plus the posed-box test that every copy but the
+    /// pivot cell's now passes, kept to prove the untilted path still produces exactly the same
+    /// instances wherever 2 steps hold the footprint.
     #[allow(clippy::too_many_arguments)]
     fn legacy_place(
         frame: &mut MeshGpuFrame,
@@ -1397,6 +1466,9 @@ mod tests {
                 continue;
             }
             let mirrored = pose.mirror ^ root_to_u.mirror;
+            if idx > 0 && !posed_box_overlaps_cell(c, mesh_axes(root_to_u.yaw(pose.yaw), MeshTilt::NONE, mirrored), scale, lo, hi) {
+                continue;
+            }
             let mut flags = 0u32;
             if mirrored {
                 flags |= INST_FLAG_MIRRORED;
@@ -1646,9 +1718,10 @@ mod tests {
         assert_eq!(inst.cell, cell);
         assert_eq!(inst.meta[2], INST_FLAG_VIEWMODEL | INST_FLAG_MIRRORED);
         assert!(inst.cell_aabb_max[0] > 1.0);
-        // An ordinary placement in the same spot would be copied east and culled by nothing.
+        // An ordinary placement near the same edge, turned so the triangle reaches over it
+        // (x 0.75 .. 1.15), is copied east.
         let mut ordinary = MeshGpuFrame::new();
-        place_bvh_instance_in_world(&mut ordinary, &world, root, count, 0, bvh.aabb_min, bvh.aabb_max, 4, Pose::new(cell, 0.95, 0.5, 0.0), 0.0, 1.0, false);
+        place_bvh_instance_in_world(&mut ordinary, &world, root, count, 0, bvh.aabb_min, bvh.aabb_max, 4, Pose::new(cell, 0.95, 0.5, std::f32::consts::FRAC_PI_2), 0.0, 1.0, false);
         assert!(ordinary.instances.len() >= 2);
 
         let (o, d) = ([0.5, 0.5, 0.7], [1.0, 0.0, 0.0]);

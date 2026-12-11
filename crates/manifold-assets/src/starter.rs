@@ -286,14 +286,23 @@ pub struct AssetRegistry {
 pub struct MeshPlacement<'a> {
     pub mesh_id: &'a str,
     pub pose: Pose,
-    /// Height of the mesh origin above the floor at `(pose.x, pose.y)`; for a view model
-    /// (`view_model: true`) the absolute height in `pose.cell`'s chart instead.
+    /// Height of the mesh origin above the floor at `(pose.x, pose.y)`; with `absolute_z`, and
+    /// for a view model (`view_model: true`), the absolute height in `pose.cell`'s chart instead.
     pub z_offset: f32,
     pub scale: f32,
     pub anim_time: f32,
     pub highlighted: bool,
     /// Pitch and roll after `pose.yaw` (visual only; see [`MeshTilt`]).
     pub tilt: MeshTilt,
+    /// `z_offset` is the absolute height in `pose.cell`'s chart instead of a height above the floor
+    /// at `(pose.x, pose.y)` (default `false`). Ignored for view models (always absolute).
+    pub absolute_z: bool,
+    /// The mesh casts shadows from area lights and the sun (default `true`). With `false` every
+    /// instance of the placement, portal copies included, is flagged
+    /// [`crate::INST_FLAG_NO_SHADOW`]: shadow rays pass through it, while camera, reflection and
+    /// GI rays still see it. For foliage cards and small clutter. Ignored for view models (they
+    /// never cast shadows).
+    pub casts_shadow: bool,
     /// First-person view model: one instance flagged [`crate::INST_FLAG_VIEWMODEL`] at
     /// `(pose.x, pose.y, z_offset)` in `pose.cell` (the camera's cell), which may lie outside
     /// the cell; see [`crate::place_view_model_instance`]. `false` by default.
@@ -310,6 +319,8 @@ impl Default for MeshPlacement<'_> {
             anim_time: 0.0,
             highlighted: false,
             tilt: MeshTilt::NONE,
+            absolute_z: false,
+            casts_shadow: true,
             view_model: false,
         }
     }
@@ -798,6 +809,12 @@ impl AssetRegistry {
     /// Like [`AssetRegistry::build_gpu_frame`], with placement `i` playing animation clip
     /// `clips[i]` (clip 0 when `clips` is shorter; an index the mesh does not have gives its rest
     /// pose). See [`MeshAsset::clip_index`] to look clips up by name.
+    ///
+    /// Placements of one mesh in one pose share one copy of its posed BVH and triangles in the
+    /// frame: a mesh without animation always, an animated one at the same clip and the same
+    /// wrapped animation time (exactly). Each pose is appended where it first appears in
+    /// `placements`. A placement (not a view model) whose cell does not exist is skipped and adds
+    /// nothing to the frame.
     pub fn build_gpu_frame_with_clips(
         &self,
         world: &World,
@@ -805,17 +822,33 @@ impl AssetRegistry {
         clips: &[usize],
     ) -> MeshGpuFrame {
         let mut frame = MeshGpuFrame::new();
+        // (mesh, pose key) -> (BVH root, node count, first triangle, AABB min, AABB max) of the
+        // posed BVH already in the frame. Only looked up, never iterated.
+        let mut posed = HashMap::new();
         for (i, p) in placements.iter().enumerate() {
             let Some(&idx) = self.mesh_lookup.get(p.mesh_id) else {
                 continue;
             };
+            // A world placement in a cell that does not exist is skipped before its posed BVH is
+            // appended, so it adds no nodes or triangles to the frame.
+            if !p.view_model && p.pose.cell as usize >= world.len() {
+                continue;
+            }
             let asset = &self.meshes[idx];
             let clip = clips.get(i).copied().unwrap_or(0);
-            let bvh = asset.pose_bvh_clip(clip, p.anim_time);
-            // Every instance of this posed mesh records where its triangles start in the frame,
-            // so the G-buffer can store triangle indices relative to it.
-            let first_tri = frame.tris.len() as u32;
-            let (root, count) = append_bvh_to_frame(&mut frame, &bvh);
+            let (key_clip, key_time) = asset.pose_key(clip, p.anim_time);
+            let (root, count, first_tri, aabb_min, aabb_max) = *posed.entry((idx, key_clip, key_time)).or_insert_with(|| {
+                // A mesh without animation is appended from its cached rest pose, uncloned.
+                let bvh = match asset.rest_bvh_ref() {
+                    Some(rest) => std::borrow::Cow::Borrowed(rest),
+                    None => std::borrow::Cow::Owned(asset.pose_bvh_clip(clip, p.anim_time)),
+                };
+                // Every instance of this posed mesh records where its triangles start in the
+                // frame, so the G-buffer can store triangle indices relative to it.
+                let first_tri = frame.tris.len() as u32;
+                let (root, count) = append_bvh_to_frame(&mut frame, &bvh);
+                (root, count, first_tri, bvh.aabb_min, bvh.aabb_max)
+            });
             if p.view_model {
                 place_view_model_instance(
                     &mut frame,
@@ -828,27 +861,41 @@ impl AssetRegistry {
                     root,
                     count,
                     first_tri,
-                    bvh.aabb_min,
-                    bvh.aabb_max,
+                    aabb_min,
+                    aabb_max,
                     idx as u16,
                 );
                 continue;
             }
+            // An absolute height becomes the height above the floor at the pose, so the pivot
+            // instance lands at `z_offset` (its portal copies follow it).
+            let z_base = if p.absolute_z {
+                p.z_offset - world.cell(p.pose.cell).floor.at(p.pose.x, p.pose.y)
+            } else {
+                p.z_offset
+            };
+            let first_inst = frame.instances.len();
             place_bvh_instance_in_world_tilted(
                 &mut frame,
                 world,
                 root,
                 count,
                 first_tri,
-                bvh.aabb_min,
-                bvh.aabb_max,
+                aabb_min,
+                aabb_max,
                 idx as u16,
                 p.pose,
-                p.z_offset,
+                z_base,
                 p.scale,
                 p.tilt,
                 p.highlighted,
             );
+            if !p.casts_shadow {
+                // Every instance this placement appended, portal copies included.
+                for inst in &mut frame.instances[first_inst..] {
+                    inst.meta[2] |= crate::INST_FLAG_NO_SHADOW;
+                }
+            }
         }
         frame
     }
