@@ -1467,8 +1467,7 @@ pub struct GameSession {
     pub queued_checkpoint: bool,
     pub status: GameStatus,
     /// The session belongs to a `LevelManager`: the built-in Game Over / Victory subtitles mention
-    /// `[F9]` / `[F6]`; set by `LevelManager` on every session it creates and kept by
-    /// [`GameSession::replace_world`]. Default `false`.
+    /// `[F9]` / `[F6]`; set by `LevelManager` on every session it creates. Default `false`.
     pub has_level_manager: bool,
     pub post: PostEffectsState,
     pub hud: HudState,
@@ -2394,9 +2393,9 @@ impl GameSession {
     /// (not cloned) and the same number of local guests (standing next to the new spawn), then
     /// `world_generation()` + 1. Lighting is baked for the new world; player, actors, NPCs,
     /// physics, HUD (`session.hud`, including its panel switches, `minimal` and the Game Over /
-    /// Victory texts) and every setting are those of `GameSession::new`. `has_level_manager` is
-    /// kept: it says what owns the session, not anything about the world. `extra_meshes` is
-    /// emptied, since its poses name cells of the old world. Call it from
+    /// Victory texts) and every setting are those of `GameSession::new` (`has_level_manager`
+    /// included: it is `false` again). `extra_meshes` is emptied, since its poses name cells of
+    /// the old world. Call it from
     /// `ManifoldGame::before_step` or `on_tick`: the app then
     /// notices the new generation at the end of the frame, calls `on_level_loaded` and re-uploads
     /// everything to the GPU. Called from anywhere else (a window event, a menu callback), the GPU
@@ -2420,7 +2419,6 @@ impl GameSession {
             }
         }
         fresh.world_generation = generation.wrapping_add(1);
-        fresh.has_level_manager = self.has_level_manager;
         *self = fresh;
     }
 
