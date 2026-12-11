@@ -103,6 +103,20 @@ impl QualityPreset {
         }
     }
 
+    /// The preset named `s` (case-insensitive, surrounding spaces ignored): `native` / `dlaa`,
+    /// `quality`, `balanced`, `performance`, `ultra` / `ultra_performance`; `None` for anything
+    /// else.
+    pub fn from_name(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "native" | "dlaa" => Some(Self::NativeAA),
+            "quality" => Some(Self::Quality),
+            "balanced" => Some(Self::Balanced),
+            "performance" => Some(Self::Performance),
+            "ultra" | "ultra_performance" => Some(Self::UltraPerformance),
+            _ => None,
+        }
+    }
+
     /// Recommended Halton(2,3) jitter cycle length (`>= 8 * (output / render)^2`).
     pub fn jitter_phase_count(self) -> u32 {
         match self {

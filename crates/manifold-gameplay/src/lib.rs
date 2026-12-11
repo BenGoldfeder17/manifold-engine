@@ -58,7 +58,7 @@ use manifold_physics::{
     BodyId, CharacterMoveCmd, CharacterPhysics, ColliderShape, DEFAULT_EXPLOSION_DAMAGE,
     DEFAULT_SPLASH_DAMAGE, PhysicsEvent, PhysicsWorld, Projectile, RigidBody, TriggerVolume, step_character_physics_ex,
 };
-use manifold_render::{DynamicLightInput, FlashlightState};
+use manifold_render::{DynamicLightInput, FlashlightState, RenderConfig};
 pub use manifold_ui::{UiAnchor, UiCustomElement};
 use manifold_ui::{
     UiAssetStats, UiInteractPrompt, UiLevelItem, UiMinimapCell, UiMinimapDot, UiMinimapSnapshot,
@@ -68,22 +68,58 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Device-independent per-frame player controls (from Keyboard/Mouse, Gamepad, or Playtest Script).
+///
+/// Buttons come in two kinds. A **press edge** is true only on the frame the button goes down
+/// (`jump`, `fire`, `throw_prop`, `toggle_flashlight`, `interact`, `drop_marker`, `abilities`,
+/// `reload`). A **held** state is true on every frame the button is down (`sprint`, `crouch`,
+/// `fire_held`, `aim_held`, `jump_held`, `interact_held`, `abilities_held`). A press that reaches
+/// the game sets both kinds of its button together (`jump` and `jump_held` on the first frame).
+/// While a menu or dialogue has the input, the window passes `PlayerInput::default()` (all off).
+/// A gamepad press that a menu or dialogue used (pad South closing the pause menu or ending a
+/// conversation, also the default jump button) gives no edge, but the button reads as held from
+/// the next frame the game gets input until it is released: a game that starts something on a
+/// hold ("hold jump to boost") waits for the press edge first.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PlayerInput {
+    /// Walk axis, `-1..1`: positive forward, negative backward (keys and left stick summed and
+    /// clamped).
     pub move_forward: f32,
+    /// Strafe axis, `-1..1`: positive right, negative left.
     pub move_right: f32,
+    /// Turn this frame, in radians: positive turns the view right (to screen right, also in
+    /// mirrored charts, where the session flips the sign it applies to the yaw).
     pub look_yaw_delta: f32,
+    /// Pitch change this frame, in radians: positive looks down, negative up (the window has
+    /// already applied `invert_y`). The pitch is clamped to about ±83°.
     pub look_pitch_delta: f32,
+    /// Held: the sprint button is down.
     pub sprint: bool,
+    /// Held: the crouch button is down.
     pub crouch: bool,
+    /// Press edge: the jump button went down this frame. A game that wants "hold to boost" reads
+    /// [`PlayerInput::jump_held`].
     #[serde(default)]
     pub jump: bool,
+    /// Held: the jump button (Space, pad South by default) is down. The session ignores it; games
+    /// read it in [`ManifoldGame::before_step`].
+    #[serde(default)]
+    pub jump_held: bool,
+    /// Press edge: the fire button went down this frame (semi-automatic and burst weapons fire
+    /// on it); [`PlayerInput::fire_held`] is its held state.
     #[serde(default)]
     pub fire: bool,
+    /// Press edge: throw or drop the carried prop.
     #[serde(default)]
     pub throw_prop: bool,
+    /// Press edge: toggle the flashlight.
     pub toggle_flashlight: bool,
+    /// Press edge: interact with what the player faces (talk, use, pick up).
     pub interact: bool,
+    /// Held: the interact button is down, for hold-to-interact ("hold to pet"). The session
+    /// ignores it; games read it in [`ManifoldGame::before_step`].
+    #[serde(default)]
+    pub interact_held: bool,
+    /// Press edge: drop a marker.
     pub drop_marker: bool,
     /// Camera zoom change this frame (the mouse wheel scaled by 0.15 in the window); the session
     /// adds it to the player's zoom. A game that uses the wheel for something else (weapon
@@ -100,10 +136,23 @@ pub struct PlayerInput {
     /// read in [`ManifoldGame::before_step`] (weapon slots, grenades, a portal gun, ...).
     #[serde(default)]
     pub abilities: [bool; ABILITY_SLOTS],
+    /// Held states of the same ability buttons, slot for slot with
+    /// [`PlayerInput::abilities`]: true on every frame the button is down (a drift or boost
+    /// button). The session ignores them.
+    #[serde(default)]
+    pub abilities_held: [bool; ABILITY_SLOTS],
     /// True on every frame the `aim` action is held (unbound by default). The session ignores
     /// it; a game reads it for aim-down-sights, a scope or a charged shot.
     #[serde(default)]
     pub aim_held: bool,
+    /// Left and right gamepad trigger axes, `0..1` (0 released): the largest over the connected
+    /// pads in a single-player window, the player's own pad in split-screen. A pad that reports
+    /// its triggers only as buttons gives 0 or 1, and keys give 0. The
+    /// session ignores them; a game reads them for analog throttle and brake. The triggers are
+    /// still bound to actions (`primary_fire` on the right one by default) as buttons that hold
+    /// at the trigger threshold.
+    #[serde(default)]
+    pub triggers: [f32; 2],
     /// Press edge of the `reload` action (`R` and the right bumper by default): reloads the
     /// equipped weapon.
     #[serde(default)]
@@ -124,6 +173,15 @@ impl PlayerInput {
     /// `PlayerInput::default().with_ability(2)`.
     pub fn with_ability(mut self, slot: usize) -> Self {
         if let Some(a) = self.abilities.get_mut(slot) {
+            *a = true;
+        }
+        self
+    }
+
+    /// This input with ability button `slot` (0-based) held ([`PlayerInput::abilities_held`];
+    /// the press edge is not set). Slots past [`ABILITY_SLOTS`] are ignored.
+    pub fn with_ability_held(mut self, slot: usize) -> Self {
+        if let Some(a) = self.abilities_held.get_mut(slot) {
             *a = true;
         }
         self
@@ -5247,6 +5305,22 @@ impl GameSession {
     }
 }
 
+/// Frame timing and sizes passed to [`ManifoldGame::adjust_render_config`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FrameStats {
+    /// Size of the window's drawable area (the headless image's size in a headless shot), in
+    /// pixels.
+    pub output_size: (u32, u32),
+    /// Size player 0's view was traced at in the last frame (before upscaling; before the first
+    /// frame, the size it will use), in pixels.
+    pub render_size: (u32, u32),
+    /// Duration of the last frame in seconds (headless: the fixed step,
+    /// `manifold_app::HEADLESS_DT`).
+    pub frame_secs: f32,
+    /// Frames per second, smoothed over the last frames (headless: `1 / frame_secs`).
+    pub fps: f32,
+}
+
 /// Top-level trait implemented by games built on Manifold Engine.
 ///
 /// Each frame `manifold_app::tick_game` calls [`ManifoldGame::before_step_players`] (by
@@ -5278,6 +5352,13 @@ pub trait ManifoldGame {
     /// Called once per frame after [`GameSession::step`] with the events it produced (none
     /// while the game is not `Playing`, but the call still happens).
     fn on_tick(&mut self, _events: &[GameEvent], _dt: f32) {}
+    /// Called every frame after `on_tick` with the renderer settings of player 0's view; change
+    /// `config` to adapt quality, preset, upscaler or `max_render_height` (applied to every view;
+    /// `output_size` is the window's and is ignored). Headless shots call it too. It runs after
+    /// the app's dynamic resolution (`--target-fps`), so a game that sets `max_render_height`
+    /// every frame overrides it. A window without focus skips it in its few redraws a second,
+    /// keeping the last settings. The default changes nothing.
+    fn adjust_render_config(&mut self, _config: &mut RenderConfig, _stats: &FrameStats) {}
     /// Called after [`ManifoldGame::world_generation`] changes: a level was loaded, restored
     /// from a checkpoint or hot-reloaded, and [`ManifoldGame::session`] is now a new session.
     fn on_level_loaded(&mut self) {}

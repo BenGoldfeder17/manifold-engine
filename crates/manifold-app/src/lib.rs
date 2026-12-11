@@ -19,7 +19,7 @@
 use manifold_assets::AtlasImage;
 use manifold_audio::{AudioBus, AudioEngine};
 use manifold_core::view::{GameStatus, MAX_PLAYERS, PostProfile};
-use manifold_gameplay::{ManifoldGame, PlayerInput, SessionStepOut};
+use manifold_gameplay::{FrameStats, ManifoldGame, PlayerInput, SessionStepOut};
 use manifold_input::{GamepadFrame, GamepadPoller, GamepadSnapshot, InputAction, InputMap, InputState};
 use manifold_render::{
     BackendPreference, DebugView, FrameScene, QualityPreset, RayQuality, RenderConfig, Renderer,
@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 use winit::application::ApplicationHandler;
-use winit::dpi::PhysicalSize;
+use winit::dpi::LogicalSize;
 use winit::event::{
     DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent,
 };
@@ -38,7 +38,9 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
-/// Environment variable naming the assets folder (checked after [`AppOptions::assets_dir`]).
+/// Environment variable naming the assets folder (checked after [`AppOptions::assets_dir`]), or
+/// an ordered path list of them (`;`-separated on Windows, `:` elsewhere; see
+/// [`AppOptions::resolved_assets_dirs`]).
 pub const ASSETS_DIR_ENV: &str = "MANIFOLD_ASSETS_DIR";
 
 /// Fixed simulation step used by the headless runners.
@@ -46,14 +48,28 @@ pub const HEADLESS_DT: f32 = 1.0 / 60.0;
 
 #[derive(Clone, Debug)]
 pub struct AppOptions {
+    /// Window size (`--size WxH`; default 1280x720), in logical pixels: the window is created
+    /// at this size times the display's scale factor (1280x720 at 150 % scaling is 1920x1080
+    /// physical pixels), and the renderer then takes its size from the window. A headless shot
+    /// is this many pixels.
     pub initial_size: (u32, u32),
     pub backend: BackendPreference,
     pub render_config: RenderConfig,
     /// Optional headless screenshot path (`--headless-shot <file.png>`).
     pub headless_shot: Option<PathBuf>,
     /// Folder holding the game's assets (`config/controls.toml`, `audio/`, `music/`, ...).
-    /// `None` means search for it; see [`find_assets_dir`].
+    /// `None` means search for it; see [`find_assets_dir`]. The first `--assets`; more folders
+    /// go in [`AppOptions::extra_assets_dirs`].
     pub assets_dir: Option<PathBuf>,
+    /// `--` flags on the command line that the app does not know and the game did not declare
+    /// (see [`AppOptions::from_args_with`]), in the order given. Each was reported on stderr and
+    /// ignored. Empty by default.
+    pub unknown_flags: Vec<String>,
+    /// Assets folders searched after [`AppOptions::assets_dir`], in order (every `--assets`
+    /// after the first). Earlier folders win: a game passes `--assets games/x/assets --assets
+    /// assets` so its own sounds and controls replace the engine's and the engine's fill in the
+    /// rest. See [`AppOptions::resolved_assets_dirs`]. Empty by default.
+    pub extra_assets_dirs: Vec<PathBuf>,
     /// Open the window borderless fullscreen on the current monitor (`--fullscreen`;
     /// `--windowed` turns it off again). `F11` still toggles it at runtime, and the renderer
     /// takes its size from the window, so `initial_size` only matters in a window.
@@ -67,6 +83,18 @@ pub struct AppOptions {
     /// [`SplitDirection::Horizontal`], one view above the other). Three or four players always
     /// get quadrants.
     pub split: SplitDirection,
+    /// Dynamic resolution (`--target-fps N`, N > 0; default `None`, off): in a window, every
+    /// 0.5 s of play the traced height ([`RenderConfig::max_render_height`]) is lowered by 10 %
+    /// when the smoothed frame rate is more than 10 % below `N` and raised by 10 % when it
+    /// reaches `N`, between 360 px and the preset's height (or `--max-render-height`, when
+    /// lower); see [`dynamic_render_height`]. It waits while a menu is open or the game is not
+    /// playing, and does nothing where the cap cannot act ([`Renderer::render_cap_applies`]:
+    /// debug views, `Bilinear`, DLSS). The window presents with vsync, so a target above the
+    /// monitor's refresh rate is lowered to that rate (`--target-fps 144` on a 60 Hz display aims
+    /// at 60); where the platform does not report the rate, the target is used as given. Each
+    /// step resizes the render targets and restarts the temporal history. Headless shots ignore
+    /// it, so they stay deterministic.
+    pub target_fps: Option<f32>,
 }
 
 impl Default for AppOptions {
@@ -77,9 +105,12 @@ impl Default for AppOptions {
             render_config: RenderConfig::default(),
             headless_shot: None,
             assets_dir: None,
+            unknown_flags: Vec::new(),
+            extra_assets_dirs: Vec::new(),
             fullscreen: false,
             local_players: 1,
             split: SplitDirection::Horizontal,
+            target_fps: None,
         }
     }
 }
@@ -140,19 +171,182 @@ pub fn split_screen_rects(players: usize, size: (u32, u32), split: SplitDirectio
     }
 }
 
+/// The next traced height for dynamic resolution ([`AppOptions::target_fps`]), from the
+/// current one and `frame_secs`, the smoothed frame time (`1 / smoothed fps`; vsync keeps it at
+/// or above the display's refresh period): more than 10 % over the target's frame time
+/// (`frame_secs > 1.1 / target_fps`) gives 10 % less; at or under the target with a 5 % margin
+/// (`frame_secs <= 1 / (0.95 * target_fps)`, so a game held at the target by vsync counts as
+/// meeting it) gives 10 % more; in between, or with a frame time or target that is not a
+/// positive number, the height is kept. A step always moves at least one pixel. The result
+/// lies in `min_h..=max_h`, except that `max_h` wins when `min_h > max_h` (a view shorter than
+/// the floor), and is never 0.
+pub fn dynamic_render_height(current: u32, frame_secs: f32, target_fps: f32, min_h: u32, max_h: u32) -> u32 {
+    let timing_ok = frame_secs.is_finite() && frame_secs > 0.0 && target_fps.is_finite() && target_fps > 0.0;
+    let v = if !timing_ok {
+        current
+    } else if frame_secs > 1.1 / target_fps {
+        ((current as f32 * 0.9).round() as u32).min(current.saturating_sub(1))
+    } else if frame_secs <= 1.0 / (0.95 * target_fps) {
+        ((current as f32 * 1.1).round() as u32).max(current.saturating_add(1))
+    } else {
+        current
+    };
+    // Not `clamp`: it panics when `min_h > max_h`.
+    v.min(max_h).max(min_h.min(max_h)).max(1)
+}
+
+/// Seconds of play between two dynamic-resolution steps.
+const DYN_RES_INTERVAL: f32 = 0.5;
+/// Lowest traced height dynamic resolution goes to (unless the view is shorter).
+const DYN_RES_MIN_HEIGHT: u32 = 360;
+
+/// One frame of dynamic resolution ([`AppOptions::target_fps`]) in a window. `timer` and
+/// `height` are the controller's state (`WindowRunner::dyn_timer` and `dyn_height`). The target
+/// is lowered to `refresh_hz`, the monitor's refresh rate, when that is known (vsync). When
+/// `target_fps` is `None` or `can_step` is false (a menu is open, the game is not playing, or
+/// the cap cannot change the traced size) the timer restarts, so the first step comes a full
+/// interval after play resumes. Every [`DYN_RES_INTERVAL`] of play it returns the new
+/// `max_render_height`: [`dynamic_render_height`] from `height` (the first time from the traced
+/// height `traced_h`) with the smoothed frame time `1 / fps_smoothed`, between
+/// [`DYN_RES_MIN_HEIGHT`] and the preset's height for player 0's view (`view.output_size.1 *
+/// view.quality_preset.render_scale()`), lowered to `configured_cap` (the options' own
+/// `--max-render-height`) when that is above 0.
+#[allow(clippy::too_many_arguments)]
+fn dynamic_resolution_step(
+    timer: &mut f32,
+    height: &mut Option<u32>,
+    dt: f32,
+    target_fps: Option<f32>,
+    refresh_hz: Option<f32>,
+    can_step: bool,
+    fps_smoothed: f32,
+    traced_h: u32,
+    view: &RenderConfig,
+    configured_cap: u32,
+) -> Option<u32> {
+    let Some(mut target) = target_fps.filter(|_| can_step) else {
+        *timer = 0.0;
+        return None;
+    };
+    // Vsync: frames never come faster than the display refreshes, so a higher target could only
+    // ever read as slow and walk the height down to the floor.
+    if let Some(hz) = refresh_hz.filter(|hz| hz.is_finite() && *hz > 0.0) {
+        target = target.min(hz);
+    }
+    *timer += dt;
+    if *timer < DYN_RES_INTERVAL {
+        return None;
+    }
+    *timer = 0.0;
+    let mut max_h = (view.output_size.1.max(1) as f32 * view.quality_preset.render_scale()).round() as u32;
+    if configured_cap > 0 {
+        max_h = max_h.min(configured_cap);
+    }
+    let current = height.unwrap_or(traced_h);
+    let next = dynamic_render_height(current, 1.0 / fps_smoothed.max(1.0e-3), target, DYN_RES_MIN_HEIGHT, max_h);
+    *height = Some(next);
+    Some(next)
+}
+
+/// Refresh rate in Hz of the monitor `window` is on, when the platform reports it.
+fn monitor_refresh_hz(window: &Window) -> Option<f32> {
+    let mhz = window.current_monitor()?.refresh_rate_millihertz()?;
+    Some(mhz as f32 / 1000.0)
+}
+
+/// `config` after [`ManifoldGame::adjust_render_config`] has run on a copy of it, with
+/// `config`'s `output_size` kept (the window or view decides that, not the game).
+fn game_render_config<G: ManifoldGame>(game: &mut G, config: RenderConfig, stats: &FrameStats) -> RenderConfig {
+    let mut adjusted = config;
+    game.adjust_render_config(&mut adjusted, stats);
+    adjusted.output_size = config.output_size;
+    adjusted
+}
+
+/// The flags [`AppOptions::from_args`] understands. Every other `--` flag is reported as unknown
+/// unless the game declares it with [`AppOptions::from_args_with`]. A flag added to the parser
+/// must be added here too (a value flag missing from this list is not warned about when its
+/// value is missing).
+pub const APP_FLAGS: &[&str] = &[
+    "--fullscreen", "--windowed", "--headless-shot", "--assets", "--players", "--split", "--size",
+    "--backend", "--quality", "--preset", "--max-render-height", "--target-fps",
+];
+
+/// Whether `flag` is one of [`APP_FLAGS`] (exactly; `--size=800x600` is not).
+pub fn is_known_app_flag(flag: &str) -> bool {
+    APP_FLAGS.contains(&flag)
+}
+
+/// Edit distance (insertions, deletions, substitutions) between two short strings.
+fn levenshtein(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut cur = vec![i + 1; b.len() + 1];
+        for (j, &cb) in b.iter().enumerate() {
+            cur[j + 1] = (prev[j] + usize::from(ca != cb)).min(prev[j + 1] + 1).min(cur[j] + 1);
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
+/// The ` (did you mean ...)` part of an unknown-flag warning: the app or game flag nearest to
+/// `flag` (compared on the part before an `=`) within an edit distance of 2, or nothing.
+fn unknown_flag_hint(flag: &str, game_flags: &[&str]) -> String {
+    let (name, has_value) = match flag.split_once('=') {
+        Some((name, _)) => (name, true),
+        None => (flag, false),
+    };
+    let nearest = APP_FLAGS
+        .iter()
+        .chain(game_flags)
+        .map(|known| (levenshtein(name, known), *known))
+        .filter(|&(d, _)| d <= 2)
+        .min_by_key(|&(d, _)| d);
+    match nearest {
+        Some((_, known)) if has_value && matches!(known, "--fullscreen" | "--windowed") => {
+            format!(" (did you mean '{known}'? it takes no value)")
+        }
+        Some((_, known)) if has_value => {
+            format!(" (did you mean '{known}'? put the value after a space, not '=')")
+        }
+        Some((_, known)) => format!(" (did you mean '{known}'?)"),
+        None => String::new(),
+    }
+}
+
 impl AppOptions {
-    /// Parse `--headless-shot <path>`, `--size WxH`, `--backend vulkan|dx12|metal`, `--quality`,
-    /// `--assets <dir>`, `--players N`, `--split horizontal|vertical` and `--fullscreen` /
+    /// Parse `--headless-shot <path>`, `--size WxH` (logical pixels in a window, pixels
+    /// headless), `--backend vulkan|dx12|metal`, `--quality`,
+    /// `--preset native|quality|balanced|performance|ultra`, `--max-render-height N` (0 = no cap),
+    /// `--target-fps N` (dynamic resolution, window only),
+    /// `--assets <dir>` (repeatable: an ordered search path), `--players N`, `--split horizontal|vertical` and `--fullscreen` /
     /// `--windowed` (the last one given wins) from
     /// `std::env::args()`. Values that cannot be parsed are reported on stderr and the default
-    /// is kept.
+    /// is kept. Any other `--` flag is reported on stderr (with the nearest known flag when it
+    /// looks like a typo), listed in [`AppOptions::unknown_flags`] and ignored; a game that reads
+    /// flags of its own from the same command line declares them with
+    /// [`AppOptions::from_env_args_with`]. A bare `--` ends parsing: nothing after it is read.
     pub fn from_env_args() -> Self {
+        Self::from_env_args_with(&[])
+    }
+
+    /// [`AppOptions::from_env_args`] for a game that reads its own flags from the same command
+    /// line: `game_flags` (e.g. `&["--demo-shot", "--at"]`) are not reported as unknown, and a
+    /// value after one (a token not starting with `--`) is skipped too.
+    pub fn from_env_args_with(game_flags: &[&str]) -> Self {
         let args: Vec<String> = std::env::args().skip(1).collect();
-        Self::from_args(&args)
+        Self::from_args_with(&args, game_flags)
     }
 
     /// Same as [`AppOptions::from_env_args`] for an explicit argument list.
     pub fn from_args(args: &[String]) -> Self {
+        Self::from_args_with(args, &[])
+    }
+
+    /// Same as [`AppOptions::from_env_args_with`] for an explicit argument list.
+    pub fn from_args_with(args: &[String], game_flags: &[&str]) -> Self {
         let mut opts = Self::default();
         let mut i = 0;
         while i < args.len() {
@@ -165,7 +359,13 @@ impl AppOptions {
                     i += 1;
                 }
                 ("--assets", Some(v)) => {
-                    opts.assets_dir = Some(PathBuf::from(v));
+                    // The first `--assets` is the main folder; each further one is searched
+                    // after it, in order.
+                    if opts.assets_dir.is_none() {
+                        opts.assets_dir = Some(PathBuf::from(v));
+                    } else {
+                        opts.extra_assets_dirs.push(PathBuf::from(v));
+                    }
                     i += 1;
                 }
                 ("--players", Some(v)) => {
@@ -219,6 +419,47 @@ impl AppOptions {
                     };
                     i += 1;
                 }
+                ("--preset", Some(v)) => {
+                    match QualityPreset::from_name(v) {
+                        Some(p) => opts.render_config.quality_preset = p,
+                        None => eprintln!(
+                            "manifold-app: ignoring --preset '{v}' (expected native, quality, balanced, performance or ultra)"
+                        ),
+                    }
+                    i += 1;
+                }
+                ("--max-render-height", Some(v)) => {
+                    match v.parse::<u32>() {
+                        Ok(h) => opts.render_config.max_render_height = h,
+                        Err(_) => eprintln!(
+                            "manifold-app: ignoring --max-render-height '{v}' (expected a height in pixels, 0 for no cap)"
+                        ),
+                    }
+                    i += 1;
+                }
+                ("--target-fps", Some(v)) => {
+                    match v.parse::<f32>() {
+                        Ok(fps) if fps.is_finite() && fps > 0.0 => opts.target_fps = Some(fps),
+                        _ => eprintln!("manifold-app: ignoring --target-fps '{v}' (expected a frame rate above 0)"),
+                    }
+                    i += 1;
+                }
+                ("--", _) => break,
+                (flag, None) if is_known_app_flag(flag) => {
+                    eprintln!("manifold-app: {flag} needs a value; it is ignored");
+                }
+                (flag, value) if game_flags.contains(&flag) => {
+                    if value.is_some_and(|v| !v.starts_with("--")) {
+                        i += 1;
+                    }
+                }
+                (flag, _) if flag.starts_with("--") => {
+                    let hint = unknown_flag_hint(flag, game_flags);
+                    eprintln!(
+                        "manifold-app: unknown flag '{flag}'{hint}; it is ignored (games declare their own flags with AppOptions::from_args_with)"
+                    );
+                    opts.unknown_flags.push(flag.to_string());
+                }
                 _ => {}
             }
             i += 1;
@@ -226,14 +467,30 @@ impl AppOptions {
         opts
     }
 
-    /// The assets folder to use: [`AppOptions::assets_dir`], then `$MANIFOLD_ASSETS_DIR`, then
-    /// `./assets`, then an `assets` folder beside the executable or in one of its parent
-    /// folders. Says on stderr which one was picked when it came from the environment variable
-    /// or the executable's location, and when none was found (the game then runs on built-in
-    /// content). A game that loads its own content should resolve once and store the result in
-    /// [`AppOptions::assets_dir`] so the app uses the same folder.
+    /// The assets folder to use: [`AppOptions::assets_dir`], then `$MANIFOLD_ASSETS_DIR` (the
+    /// first entry when it is a path list), then `./assets`, then an `assets` folder beside the
+    /// executable or in one of its parent folders. Says on stderr which one was picked when it
+    /// came from the environment variable or the executable's location, and when none was found
+    /// (the game then runs on built-in content). A game that loads its own content should
+    /// resolve once and store the result in [`AppOptions::assets_dir`] so the app uses the same
+    /// folder. This is the first folder of [`AppOptions::resolved_assets_dirs`].
     pub fn resolved_assets_dir(&self) -> Option<PathBuf> {
-        let env = std::env::var_os(ASSETS_DIR_ENV).map(PathBuf::from);
+        let dir = self.first_assets_dir();
+        if dir.is_none() {
+            if let Some(explicit) = &self.assets_dir {
+                eprintln!(
+                    "manifold-app: --assets folder '{}' does not exist",
+                    explicit.display()
+                );
+            }
+            report_no_assets_dir();
+        }
+        dir
+    }
+
+    /// [`AppOptions::resolved_assets_dir`] without the messages for a folder that is not found.
+    fn first_assets_dir(&self) -> Option<PathBuf> {
+        let env = std::env::var_os(ASSETS_DIR_ENV).and_then(|list| std::env::split_paths(&list).next());
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let exe = std::env::current_exe().ok();
         match find_assets_dir(self.assets_dir.as_deref(), env.as_deref(), &cwd, exe.as_deref()) {
@@ -242,20 +499,69 @@ impl AppOptions {
                 eprintln!("manifold-app: using assets from {} ({})", dir.display(), source.describe());
                 Some(dir)
             }
-            None => {
-                if let Some(explicit) = &self.assets_dir {
-                    eprintln!(
-                        "manifold-app: --assets folder '{}' does not exist",
-                        explicit.display()
-                    );
-                }
-                eprintln!(
-                    "manifold-app: no assets folder found (set {ASSETS_DIR_ENV} or pass --assets <dir>); using built-in content"
-                );
-                None
-            }
+            None => None,
         }
     }
+
+    /// The ordered assets search path the app loads audio and `config/controls.toml` from
+    /// (earlier folders win): [`AppOptions::resolved_assets_dir`] first, then each
+    /// [`AppOptions::extra_assets_dirs`] entry that is a folder (stderr says which are not),
+    /// then the entries of a `MANIFOLD_ASSETS_DIR` path list not used yet. A folder named twice
+    /// (compared by its canonical path) is listed once, as first spelled. Meshes, textures and
+    /// levels are still loaded from the first folder only. When the first folder is not found,
+    /// stderr says it is skipped and names the folder used instead; it says the game runs on
+    /// built-in content only when no folder is found at all.
+    pub fn resolved_assets_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        let mut seen: Vec<PathBuf> = Vec::new();
+        let mut add = |dir: PathBuf| {
+            let key = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+            if !seen.contains(&key) {
+                seen.push(key);
+                dirs.push(dir);
+            }
+        };
+        let first = self.first_assets_dir();
+        let first_found = first.is_some();
+        if let Some(first) = first {
+            add(first);
+        } else if let Some(explicit) = &self.assets_dir {
+            eprintln!("manifold-app: --assets folder '{}' does not exist; it is skipped", explicit.display());
+        }
+        for dir in &self.extra_assets_dirs {
+            if dir.is_dir() {
+                add(dir.clone());
+            } else {
+                eprintln!("manifold-app: --assets folder '{}' does not exist; it is skipped", dir.display());
+            }
+        }
+        if let Some(list) = std::env::var_os(ASSETS_DIR_ENV) {
+            for dir in std::env::split_paths(&list).filter(|d| !d.as_os_str().is_empty()) {
+                if dir.is_dir() {
+                    add(dir);
+                } else {
+                    eprintln!(
+                        "manifold-app: {ASSETS_DIR_ENV} folder '{}' does not exist; it is skipped",
+                        dir.display()
+                    );
+                }
+            }
+        }
+        match dirs.first() {
+            None => report_no_assets_dir(),
+            Some(used) if !first_found => {
+                eprintln!("manifold-app: using assets from {} (the next folder of the search path)", used.display());
+            }
+            Some(_) => {}
+        }
+        dirs
+    }
+}
+
+fn report_no_assets_dir() {
+    eprintln!(
+        "manifold-app: no assets folder found (set {ASSETS_DIR_ENV} or pass --assets <dir>); using built-in content"
+    );
 }
 
 /// Where [`find_assets_dir`] found the assets folder.
@@ -583,6 +889,9 @@ pub fn verify_world(
 
 /// Run a [`ManifoldGame`] either in a live interactive window or headlessly if `--headless-shot` was passed.
 ///
+/// The window draws on every pass while it has focus, every [`THROTTLED_REDRAW_INTERVAL`] while
+/// it does not, and not at all while minimized or hidden ([`redraw_policy`]).
+///
 /// Returns `Err` with a readable message when the window, surface, GPU adapter or device
 /// cannot be created.
 pub fn run_game<G: ManifoldGame + 'static>(mut game: G, opts: AppOptions) -> Result<(), String> {
@@ -706,15 +1015,69 @@ fn frame_scene<'a>(
     }
 }
 
+/// Work done by a scripted shot (see [`run_scripted_shot_with_stats`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ScriptedShotStats {
+    /// Frames simulated and rendered.
+    pub frames: u32,
+    /// CPU HUD overlays drawn (one per view on the last frame).
+    pub hud_draws: u32,
+    /// GPU frames read back to the CPU.
+    pub readbacks: u32,
+    /// Wall time of each frame in seconds: the script, the tick, the uploads, the render and
+    /// the wait for the GPU; the last frame also includes the HUD draw and the read-back.
+    pub frame_secs: Vec<f32>,
+    /// Size the last frame was traced at (player 0's view), before upscaling.
+    pub last_render_size: (u32, u32),
+}
+
+impl ScriptedShotStats {
+    /// `frame_secs` sorted from fastest to slowest.
+    fn sorted_frame_secs(&self) -> Vec<f32> {
+        let mut v = self.frame_secs.clone();
+        v.sort_by(f32::total_cmp);
+        v
+    }
+
+    /// Median of `frame_secs` (the mean of the two middle values for an even count; 0 when
+    /// empty).
+    pub fn median_frame_secs(&self) -> f32 {
+        let v = self.sorted_frame_secs();
+        let n = v.len();
+        match n {
+            0 => 0.0,
+            _ if n % 2 == 1 => v[n / 2],
+            _ => 0.5 * (v[n / 2 - 1] + v[n / 2]),
+        }
+    }
+
+    /// 90th percentile of `frame_secs` (nearest rank: the `ceil(0.9 * n)`-th fastest frame;
+    /// 0 when empty).
+    pub fn p90_frame_secs(&self) -> f32 {
+        let v = self.sorted_frame_secs();
+        if v.is_empty() {
+            return 0.0;
+        }
+        let rank = (v.len() * 9).div_ceil(10).max(1);
+        v[rank - 1]
+    }
+}
+
 /// Drive `game` headlessly for `frames` frames with scripted input and save the last frame to
 /// `path` as a PNG.
 ///
 /// Each frame, `script` gets the game and the frame index and returns that frame's
 /// [`PlayerInput`]; it can also stage the scene (move the player, open a dialogue, change
 /// cells). The game is advanced with [`tick_game`] at [`HEADLESS_DT`], queued audio is drained
-/// into a silent [`AudioEngine`], changed cells are re-uploaded, a level switch re-uploads the
-/// whole session, and every frame is rendered (so temporal effects settle) with the HUD
-/// overlay. `--headless-shot` calls this with 4 frames of empty input.
+/// into a silent [`AudioEngine`], `ManifoldGame::adjust_render_config` adjusts the renderer
+/// (with [`FrameStats`] of the shot's size and the fixed step; [`AppOptions::target_fps`] is
+/// not used, so shots stay deterministic), changed cells are re-uploaded, a level switch
+/// re-uploads the whole session, and every frame is rendered (so temporal effects settle). Only the last
+/// frame, the one saved, gets the HUD overlay (drawn on the CPU) and is read back from the
+/// GPU; the earlier ones are rendered without a HUD into an offscreen target, and each frame
+/// waits for the GPU before the next starts. [`run_scripted_shot_with_stats`] also returns
+/// the work done and the time of each frame. `--headless-shot` calls this with 4 frames of
+/// empty input.
 pub fn run_scripted_shot<G, S>(
     game: &mut G,
     opts: &AppOptions,
@@ -726,6 +1089,23 @@ where
     G: ManifoldGame,
     S: FnMut(&mut G, u32) -> PlayerInput,
 {
+    run_scripted_shot_with_stats(game, opts, frames, script, path).map(|_| ())
+}
+
+/// [`run_scripted_shot`], returning what it did ([`ScriptedShotStats`]: frames, HUD draws,
+/// read-backs and per-frame wall times).
+pub fn run_scripted_shot_with_stats<G, S>(
+    game: &mut G,
+    opts: &AppOptions,
+    frames: u32,
+    script: S,
+    path: &Path,
+) -> Result<ScriptedShotStats, String>
+where
+    G: ManifoldGame,
+    S: FnMut(&mut G, u32) -> PlayerInput,
+{
+    let mut stats = ScriptedShotStats::default();
     let ctx = create_headless_context(opts.backend)?;
     let mut cfg = opts.render_config;
     cfg.output_size = opts.initial_size;
@@ -741,13 +1121,41 @@ where
     let mut mesh_tex_rev = game.session().assets.mesh_textures_revision();
     let audio = AudioEngine::silent();
 
+    // Frames before the last are rendered (temporal effects need them) into this target and
+    // never read back.
+    let early_target = ctx.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("manifold-scripted-shot-early-frames"),
+        size: wgpu::Extent3d {
+            width: cfg.output_size.0.max(1),
+            height: cfg.output_size.1.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let early_view = early_target.create_view(&wgpu::TextureViewDescriptor::default());
+
     let ui = UiController::new();
     let mut rgba = Vec::new();
     let mut out_w = 0;
     let mut out_h = 0;
     let mut render_error: Option<String> = None;
-    drive_scripted_frames(game, frames.max(1), script, |game, frame_i, out, level_changed| {
+    let frames = frames.max(1);
+    let mut frame_start = Instant::now();
+    drive_scripted_frames(game, frames, script, |game, frame_i, out, level_changed| {
         game.sync_audio(&audio);
+        // The game's render settings for this frame (`--target-fps` is not used headless).
+        let frame_stats = FrameStats {
+            output_size: opts.initial_size,
+            render_size: renderer.render_size(),
+            frame_secs: HEADLESS_DT,
+            fps: 1.0 / HEADLESS_DT,
+        };
+        renderer.config = game_render_config(game, renderer.config, &frame_stats);
         let sess = game.session();
         if level_changed {
             upload_session_assets(&mut renderer, &ctx.device, &ctx.queue, sess);
@@ -757,25 +1165,43 @@ where
         sync_mesh_textures(&mut renderer, &ctx.device, &ctx.queue, sess, &mut mesh_tex_rev);
         let (meshes, sprites) = sess.build_visual_entities();
         let dyn_lights = sess.build_dynamic_lights();
-        let ui_ctx = sess.build_ui_context(Vec::new(), UiSettingsSnapshot::default(), None);
-        let ui_rgba = ui.render_rgba(&ui_ctx, cfg.output_size.0, cfg.output_size.1);
-        let overlay = (cfg.debug_view == DebugView::None).then_some(ui_rgba.as_slice());
-        let scene = frame_scene(
-            sess,
-            &meshes,
-            &sprites,
-            &dyn_lights,
-            overlay,
-            frame_i == 0 || level_changed,
-            0,
-        );
-        let res = renderer.render_to_rgba8(&ctx.device, &ctx.queue, &scene);
-        if res.0.is_empty() && render_error.is_none() {
-            render_error = Some("renderer returned an empty frame".into());
+        let reset_history = frame_i == 0 || level_changed;
+        if frame_i + 1 < frames {
+            // Not kept: no HUD (`hud: None` also stops the renderer drawing the built-in HUD
+            // on the CPU) and no read-back.
+            let mut scene = frame_scene(sess, &meshes, &sprites, &dyn_lights, None, reset_history, 0);
+            scene.hud = None;
+            let mut enc = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("manifold-scripted-shot-early-frame"),
+            });
+            renderer.render_frame(&ctx.device, &ctx.queue, &mut enc, &early_view, &scene);
+            ctx.queue.submit([enc.finish()]);
+            // Wait as the read-back did: same pacing, nothing piles up over long shots, and
+            // the frame time includes the GPU's work.
+            if let Err(e) = ctx.device.poll(wgpu::PollType::wait_indefinitely())
+                && render_error.is_none()
+            {
+                render_error = Some(format!("waiting for the GPU failed: {e}"));
+            }
+        } else {
+            let ui_ctx = sess.build_ui_context(Vec::new(), UiSettingsSnapshot::default(), None);
+            let ui_rgba = ui.render_rgba(&ui_ctx, cfg.output_size.0, cfg.output_size.1);
+            stats.hud_draws += 1;
+            let overlay = (renderer.config.debug_view == DebugView::None).then_some(ui_rgba.as_slice());
+            let scene = frame_scene(sess, &meshes, &sprites, &dyn_lights, overlay, reset_history, 0);
+            let res = renderer.render_to_rgba8(&ctx.device, &ctx.queue, &scene);
+            stats.readbacks += 1;
+            if res.0.is_empty() && render_error.is_none() {
+                render_error = Some("renderer returned an empty frame".into());
+            }
+            rgba = res.0;
+            out_w = res.1;
+            out_h = res.2;
         }
-        rgba = res.0;
-        out_w = res.1;
-        out_h = res.2;
+        stats.last_render_size = renderer.render_size();
+        stats.frames += 1;
+        stats.frame_secs.push(frame_start.elapsed().as_secs_f32());
+        frame_start = Instant::now();
     });
     if let Some(e) = render_error {
         return Err(e);
@@ -804,7 +1230,7 @@ where
         renderer.active_upscaler().as_str(),
         path.display()
     );
-    Ok(())
+    Ok(stats)
 }
 
 /// [`run_scripted_shot`] for local multiplayer (split-screen without a window): the session
@@ -813,7 +1239,10 @@ where
 /// [`drive_scripted_frames_players`]), and every view is drawn by its own [`Renderer`] (own
 /// history and render size) into its rectangle of one `initial_size` image, with its own
 /// player's HUD, exactly as the window does ([`split_screen_rects`] with
-/// [`AppOptions::split`]). The last frame is saved to `path` as a PNG. `--headless-shot` with
+/// [`AppOptions::split`]). `ManifoldGame::adjust_render_config` runs once per frame on player
+/// 0's settings and what it returns goes to every view. The last frame is saved to `path` as a PNG; only it draws the HUDs
+/// (one per view) and is read back, and each frame waits for the GPU before the next starts.
+/// [`run_scripted_shot_players_with_stats`] also returns the work done. `--headless-shot` with
 /// `--players N` (N > 1) calls this with 4 frames of empty input.
 pub fn run_scripted_shot_players<G, S>(
     game: &mut G,
@@ -826,6 +1255,22 @@ where
     G: ManifoldGame,
     S: FnMut(&mut G, u32) -> Vec<PlayerInput>,
 {
+    run_scripted_shot_players_with_stats(game, opts, frames, script, path).map(|_| ())
+}
+
+/// [`run_scripted_shot_players`], returning what it did ([`ScriptedShotStats`]).
+pub fn run_scripted_shot_players_with_stats<G, S>(
+    game: &mut G,
+    opts: &AppOptions,
+    frames: u32,
+    script: S,
+    path: &Path,
+) -> Result<ScriptedShotStats, String>
+where
+    G: ManifoldGame,
+    S: FnMut(&mut G, u32) -> Vec<PlayerInput>,
+{
+    let mut stats = ScriptedShotStats::default();
     let players = opts.local_players.clamp(1, MAX_PLAYERS);
     ensure_local_players(game, players);
     let ctx = create_headless_context(opts.backend)?;
@@ -859,10 +1304,26 @@ where
     let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
     let audio = AudioEngine::silent();
     let ui = UiController::new();
-    drive_scripted_frames_players(game, frames.max(1), script, |game, frame_i, out, level_changed| {
+    let frames = frames.max(1);
+    let mut frame_start = Instant::now();
+    let mut wait_error: Option<String> = None;
+    drive_scripted_frames_players(game, frames, script, |game, frame_i, out, level_changed| {
+        let last = frame_i + 1 == frames;
         game.sync_audio(&audio);
         if level_changed {
             ensure_local_players(game, players);
+        }
+        // The game's render settings for this frame, from player 0's view and applied to every
+        // view, each keeping its own output size (`--target-fps` is not used headless).
+        let frame_stats = FrameStats {
+            output_size: opts.initial_size,
+            render_size: views[0].0.render_size(),
+            frame_secs: HEADLESS_DT,
+            fps: 1.0 / HEADLESS_DT,
+        };
+        let adjusted = game_render_config(game, views[0].0.config, &frame_stats);
+        for (renderer, _) in &mut views {
+            renderer.config = RenderConfig { output_size: renderer.config.output_size, ..adjusted };
         }
         let sess = game.session();
         let mut enc = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -881,10 +1342,17 @@ where
             }
             let (meshes, sprites) = sess.build_visual_entities_for_view(i);
             let dyn_lights = sess.build_dynamic_lights();
-            let ui_ctx = sess.build_ui_context_for_player(i, Vec::new(), UiSettingsSnapshot::default(), None);
-            let ui_rgba = ui.render_rgba(&ui_ctx, rect.w, rect.h);
-            let overlay = (renderer.config.debug_view == DebugView::None).then_some(ui_rgba.as_slice());
-            let scene = frame_scene(
+            // Only the last frame is kept: earlier ones draw no HUD (`hud: None` also stops the
+            // renderer drawing the built-in HUD on the CPU).
+            let ui_rgba = last.then(|| {
+                let ui_ctx = sess.build_ui_context_for_player(i, Vec::new(), UiSettingsSnapshot::default(), None);
+                ui.render_rgba(&ui_ctx, rect.w, rect.h)
+            });
+            stats.hud_draws += u32::from(ui_rgba.is_some());
+            let overlay = ui_rgba
+                .as_deref()
+                .filter(|_| renderer.config.debug_view == DebugView::None);
+            let mut scene = frame_scene(
                 sess,
                 &meshes,
                 &sprites,
@@ -893,11 +1361,32 @@ where
                 frame_i == 0 || level_changed,
                 i,
             );
+            if !last {
+                scene.hud = None;
+            }
             renderer.render_frame_in_rect(&ctx.device, &ctx.queue, &mut enc, &target_view, rect.as_array(), &scene);
         }
         ctx.queue.submit([enc.finish()]);
+        stats.frames += 1;
+        if !last {
+            // Wait for the GPU so the frame time includes its work (the last frame waits in
+            // the read-back below).
+            if let Err(e) = ctx.device.poll(wgpu::PollType::wait_indefinitely())
+                && wait_error.is_none()
+            {
+                wait_error = Some(format!("waiting for the GPU failed: {e}"));
+            }
+            stats.frame_secs.push(frame_start.elapsed().as_secs_f32());
+            frame_start = Instant::now();
+        }
     });
+    if let Some(e) = wait_error {
+        return Err(e);
+    }
+    stats.last_render_size = views[0].0.render_size();
     let rgba = read_back_rgba8(&ctx.device, &ctx.queue, &target, out_w, out_h)?;
+    stats.readbacks += 1;
+    stats.frame_secs.push(frame_start.elapsed().as_secs_f32());
 
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -923,7 +1412,7 @@ where
         views[0].0.active_upscaler().as_str(),
         path.display()
     );
-    Ok(())
+    Ok(stats)
 }
 
 /// Clear `view` to black (the parts of a split-screen frame no view covers).
@@ -1080,6 +1569,20 @@ struct WindowRunner<G: ManifoldGame> {
     fps_display: f32,
     fps_display_age: f32,
     last_tick: Instant,
+    /// What sets the redraw rate (`redraw_policy`): the window has focus (true until the first
+    /// focus event), is occluded (`WindowEvent::Occluded`), is minimized (resized to zero).
+    focused: bool,
+    occluded: bool,
+    minimized: bool,
+    /// When `about_to_wait` last asked for a redraw.
+    last_redraw: Instant,
+    /// Dynamic resolution (`--target-fps`): seconds of play since its last step (restarted
+    /// while it waits; see `dynamic_resolution_step`), and the traced height it last chose.
+    dyn_timer: f32,
+    dyn_height: Option<u32>,
+    /// Refresh rate of the window's monitor in Hz (`None`: not known), read when the window is
+    /// created, moved or rescaled: dynamic resolution never aims above it.
+    refresh_hz: Option<f32>,
     /// Split-screen: button state of each guest's pad (player `i` at `i - 1`).
     guest_inputs: Vec<InputState>,
     /// Split-screen: HUD overlay cache of each guest's view (player `i` at `i - 1`).
@@ -1133,6 +1636,100 @@ fn split_pad_gameplay_edges(
         .collect()
 }
 
+/// How often the window redraws (see [`redraw_policy`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RedrawPolicy {
+    /// Every event-loop pass (focused, visible).
+    Continuous,
+    /// A few times a second ([`THROTTLED_REDRAW_INTERVAL`]): visible but not focused.
+    Throttled,
+    /// Not at all: minimized or fully hidden.
+    Paused,
+}
+
+/// Time between two redraws of a window that is visible but not focused (4 a second): the
+/// pause menu stays drawn without keeping the GPU busy.
+pub const THROTTLED_REDRAW_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Pure rule behind the window's redraw rate. A minimized (zero-size) or occluded window is not
+/// drawn at all ([`RedrawPolicy::Paused`]); a visible window without focus is drawn every
+/// [`THROTTLED_REDRAW_INTERVAL`] ([`RedrawPolicy::Throttled`]), and those frames do not run a
+/// game that is still `Playing`; a focused one is drawn on every pass
+/// ([`RedrawPolicy::Continuous`]).
+///
+/// winit 0.30 reports occlusion on macOS, X11 and the web only. On Windows and Wayland a window
+/// covered by others but not minimized counts as visible, so without focus it is throttled, not
+/// paused.
+pub fn redraw_policy(focused: bool, occluded: bool, minimized: bool) -> RedrawPolicy {
+    if minimized || occluded {
+        RedrawPolicy::Paused
+    } else if !focused {
+        RedrawPolicy::Throttled
+    } else {
+        RedrawPolicy::Continuous
+    }
+}
+
+/// What the window loop does before it sleeps under `policy`: whether to ask for a redraw now
+/// (`last_redraw` is when the last one was asked for) and how long it may sleep. Throttled
+/// windows sleep until the next redraw is due; paused ones until an event arrives.
+fn redraw_schedule(policy: RedrawPolicy, last_redraw: Instant, now: Instant) -> (bool, ControlFlow) {
+    match policy {
+        RedrawPolicy::Continuous => (true, ControlFlow::Poll),
+        RedrawPolicy::Throttled => {
+            let due = now.saturating_duration_since(last_redraw) >= THROTTLED_REDRAW_INTERVAL;
+            let from = if due { now } else { last_redraw };
+            (due, ControlFlow::WaitUntil(from + THROTTLED_REDRAW_INTERVAL))
+        }
+        RedrawPolicy::Paused => (false, ControlFlow::Wait),
+    }
+}
+
+/// Whether a frame drawn under `policy` runs the game. A throttled frame runs a paused or
+/// finished session (the pause menu that focus loss opens) but not one that is still `Playing`
+/// (focus was lost while a dialogue kept the menu shut), so the world does not go on in slow
+/// motion in the background. Paused windows draw no frames.
+fn frame_ticks_game(policy: RedrawPolicy, status: GameStatus) -> bool {
+    match policy {
+        RedrawPolicy::Continuous => true,
+        RedrawPolicy::Throttled => status != GameStatus::Playing,
+        RedrawPolicy::Paused => false,
+    }
+}
+
+/// Frame timing of a window frame drawn at `now` under `policy`, with the frame clock last set
+/// at `last_tick` and the smoothed frame rate `fps_smoothed`: this frame's `dt` (capped at
+/// 0.1 s) and the smoothed frame rate after it. Only focused ([`RedrawPolicy::Continuous`])
+/// frames feed the frame rate: background frames are slow on purpose, and the frame rate games
+/// read (`FrameStats::fps`) and the HUD shows must not report them once focus is back.
+fn frame_timing(policy: RedrawPolicy, last_tick: Instant, now: Instant, fps_smoothed: f32) -> (f32, f32) {
+    let dt = now.saturating_duration_since(last_tick).as_secs_f32().min(0.1);
+    let fps = if policy == RedrawPolicy::Continuous && dt > 1.0e-4 {
+        fps_smoothed * 0.90 + (1.0 / dt) * 0.10
+    } else {
+        fps_smoothed
+    };
+    (dt, fps)
+}
+
+/// What a change of the window's redraw rate from `before` to `after` at `now` restarts: the
+/// frame clock (`last_tick`), so the first frame at the new rate does not step the game by the
+/// time spent at the old one (a minimized window draws no frames, background frames are 250 ms
+/// apart), and dynamic resolution's interval (`dyn_timer`), so frames drawn at another rate never
+/// decide a step.
+fn restart_timing_on_policy_change(
+    before: RedrawPolicy,
+    after: RedrawPolicy,
+    now: Instant,
+    last_tick: &mut Instant,
+    dyn_timer: &mut f32,
+) {
+    if after != before {
+        *last_tick = now;
+        *dyn_timer = 0.0;
+    }
+}
+
 /// One player's [`PlayerInput`] from its binding state `st` (keys, mouse buttons and pad
 /// buttons), its pad's sticks `gp`, the mouse movement `mouse` (already zero when the cursor is
 /// not captured) and the wheel `scroll`.
@@ -1166,17 +1763,21 @@ fn player_input(
         sprint: held(InputAction::Sprint),
         crouch: held(InputAction::Crouch),
         jump: pressed(InputAction::Jump),
+        jump_held: held(InputAction::Jump),
         fire: pressed(InputAction::PrimaryFire),
         fire_held: held(InputAction::PrimaryFire),
         throw_prop: pressed(InputAction::SecondaryThrow),
         toggle_flashlight: pressed(InputAction::Flashlight),
         interact: pressed(InputAction::Interact),
+        interact_held: held(InputAction::Interact),
         drop_marker: pressed(InputAction::DropMarker),
         zoom_delta: zoom_d * 0.15,
         abilities: std::array::from_fn(|i| {
             InputAction::ABILITIES.get(i).is_some_and(|&a| pressed(a))
         }),
+        abilities_held: std::array::from_fn(|i| InputAction::ABILITIES.get(i).is_some_and(|&a| held(a))),
         aim_held: held(InputAction::Aim),
+        triggers: gp.triggers,
         reload: pressed(InputAction::Reload),
         scroll: zoom_d,
     }
@@ -1187,12 +1788,13 @@ impl<G: ManifoldGame> WindowRunner<G> {
         if opts.local_players > 1 {
             ensure_local_players(&mut game, opts.local_players);
         }
-        let assets_dir = opts.resolved_assets_dir();
-        let audio = AudioEngine::start_with_assets(assets_dir.as_deref());
+        let assets_dirs = opts.resolved_assets_dirs();
+        let audio = AudioEngine::start_with_asset_dirs(&assets_dirs);
         game.sync_audio(&audio);
         let uploaded_generation = game.world_generation();
-        let input_map = match &assets_dir {
-            Some(dir) => InputMap::load_or_default(&dir.join("config/controls.toml")),
+        // Controls from the first folder of the search path that has them.
+        let input_map = match assets_dirs.iter().map(|d| d.join("config/controls.toml")).find(|p| p.is_file()) {
+            Some(path) => InputMap::load_or_default(&path),
             None => InputMap::default(),
         };
         let mut ui = UiController::new();
@@ -1220,6 +1822,13 @@ impl<G: ManifoldGame> WindowRunner<G> {
             fps_display: 60.0,
             fps_display_age: 0.0,
             last_tick: Instant::now(),
+            focused: true,
+            occluded: false,
+            minimized: false,
+            last_redraw: Instant::now(),
+            dyn_timer: 0.0,
+            dyn_height: None,
+            refresh_hz: None,
             guest_inputs: Vec::new(),
             guest_uis: Vec::new(),
         }
@@ -1789,6 +2398,52 @@ impl<G: ManifoldGame> WindowRunner<G> {
             }
         }
     }
+
+    /// This frame's renderer settings: dynamic resolution (`--target-fps`) writes
+    /// `max_render_height`, then `ManifoldGame::adjust_render_config` sees the result and may
+    /// change it (so a game that sets the cap every frame wins). Guest views copy player 0's
+    /// settings when they are drawn. `dt` is this frame's duration.
+    fn update_render_config(&mut self, dt: f32) {
+        let Some(gpu) = &mut self.gpu else { return };
+        let frame_stats = FrameStats {
+            output_size: (gpu.surface_config.width, gpu.surface_config.height),
+            render_size: gpu.renderer.render_size(),
+            frame_secs: dt,
+            fps: self.fps_smoothed,
+        };
+        let can_step = !self.ui.is_menu_open()
+            && self.game.session().status == GameStatus::Playing
+            && gpu.renderer.render_cap_applies();
+        if let Some(h) = dynamic_resolution_step(
+            &mut self.dyn_timer,
+            &mut self.dyn_height,
+            dt,
+            self.opts.target_fps,
+            self.refresh_hz,
+            can_step,
+            self.fps_smoothed,
+            frame_stats.render_size.1,
+            &gpu.renderer.config,
+            self.opts.render_config.max_render_height,
+        ) {
+            gpu.renderer.config.max_render_height = h;
+        }
+        gpu.renderer.config = game_render_config(&mut self.game, gpu.renderer.config, &frame_stats);
+    }
+
+    /// This window's redraw rate now.
+    fn current_redraw_policy(&self) -> RedrawPolicy {
+        redraw_policy(self.focused, self.occluded, self.minimized)
+    }
+
+    /// Records a focus, occlusion or size change. When it changes the redraw rate, the frame
+    /// clock and dynamic resolution's interval restart (`restart_timing_on_policy_change`).
+    fn set_window_state(&mut self, focused: bool, occluded: bool, minimized: bool) {
+        let before = self.current_redraw_policy();
+        (self.focused, self.occluded, self.minimized) = (focused, occluded, minimized);
+        let after = self.current_redraw_policy();
+        restart_timing_on_policy_change(before, after, Instant::now(), &mut self.last_tick, &mut self.dyn_timer);
+    }
 }
 
 impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
@@ -1798,7 +2453,8 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
         }
         let attrs = Window::default_attributes()
             .with_title(self.game.title())
-            .with_inner_size(PhysicalSize::new(
+            // Logical pixels: the same apparent size on a high-DPI display.
+            .with_inner_size(LogicalSize::new(
                 self.opts.initial_size.0,
                 self.opts.initial_size.1,
             ))
@@ -1807,6 +2463,7 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
             Ok(w) => Arc::new(w),
             Err(e) => return self.fail_startup(event_loop, format!("could not create a window: {e}")),
         };
+        self.refresh_hz = monitor_refresh_hz(&window);
 
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: self.opts.backend.to_wgpu_backends(),
@@ -1904,7 +2561,17 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
     ) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Focused(true) => self.set_window_state(true, self.occluded, self.minimized),
+            WindowEvent::Occluded(occluded) => self.set_window_state(self.focused, occluded, self.minimized),
+            // Possibly another monitor: dynamic resolution aims at most at its refresh rate.
+            WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                if let Some(gpu) = &self.gpu {
+                    self.refresh_hz = monitor_refresh_hz(&gpu.window);
+                }
+            }
             WindowEvent::Focused(false) => {
+                // Redraw a few times a second from now on (`redraw_policy`).
+                self.set_window_state(false, self.occluded, self.minimized);
                 // Forget held keys and pending presses, and pause a running game so nothing
                 // happens to the player while the window is in the background.
                 self.input.clear();
@@ -2003,6 +2670,9 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
                 }
             }
             WindowEvent::Resized(new_size) => {
+                // A zero size is how Windows reports a minimized window: stop drawing.
+                let minimized = new_size.width == 0 || new_size.height == 0;
+                self.set_window_state(self.focused, self.occluded, minimized);
                 if let Some(gpu) = &mut self.gpu
                     && new_size.width > 0
                     && new_size.height > 0
@@ -2014,12 +2684,17 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
                 }
             }
             WindowEvent::RedrawRequested => {
-                let now = Instant::now();
-                let dt = (now - self.last_tick).as_secs_f32().min(0.1);
-                self.last_tick = now;
-                if dt > 1.0e-4 {
-                    self.fps_smoothed = self.fps_smoothed * 0.90 + (1.0 / dt) * 0.10;
+                let policy = self.current_redraw_policy();
+                if policy == RedrawPolicy::Paused {
+                    // Minimized or hidden: draw nothing, and restart the frame clock so the first
+                    // frame back does not count the time away.
+                    self.last_tick = Instant::now();
+                    return;
                 }
+                let now = Instant::now();
+                let dt;
+                (dt, self.fps_smoothed) = frame_timing(policy, self.last_tick, now, self.fps_smoothed);
+                self.last_tick = now;
                 self.fps_display_age += dt;
                 if self.fps_display_age >= 0.25 {
                     self.fps_display_age = 0.0;
@@ -2040,8 +2715,15 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
                     self.handle_gamepad(&gp, event_loop);
                     vec![self.build_input(gp, dt)]
                 };
-                let step_out = tick_game_players(&mut self.game, &inputs, dt);
+                // A background frame only redraws a game that is still playing (`frame_ticks_game`).
+                let step_out = frame_ticks_game(policy, self.game.session().status)
+                    .then(|| tick_game_players(&mut self.game, &inputs, dt));
                 self.game.sync_audio(&self.audio);
+                // Dynamic resolution and the game's settings hook see focused frames only: 4 Hz
+                // background frames would read as slow and shrink the traced height.
+                if policy == RedrawPolicy::Continuous {
+                    self.update_render_config(dt);
+                }
                 if split && self.game.world_generation() != self.uploaded_generation {
                     // A new session (level load, checkpoint): bring the guests back.
                     ensure_local_players(&mut self.game, self.opts.local_players);
@@ -2052,8 +2734,11 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
                 } else {
                     0.045
                 };
-                self.audio
-                    .submit_frame(&step_out.sound_cues, hum, step_out.threat_level);
+                if let Some(step_out) = &step_out {
+                    self.audio
+                        .submit_frame(&step_out.sound_cues, hum, step_out.threat_level);
+                }
+                let dirty_cells = step_out.as_ref().map_or(&[][..], |s| s.dirty_cells.as_slice());
 
                 let ui_ctx = self.build_ui_context();
                 // Split-screen HUDs of the guests (the menus are drawn full-window by view 0).
@@ -2086,10 +2771,10 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
                         &mut gpu.renderer,
                         &gpu.queue,
                         self.game.session(),
-                        &step_out.dirty_cells,
+                        dirty_cells,
                     );
                     for (r, _) in &mut gpu.guest_views {
-                        upload_dirty_cells(r, &gpu.queue, self.game.session(), &step_out.dirty_cells);
+                        upload_dirty_cells(r, &gpu.queue, self.game.session(), dirty_cells);
                     }
                 }
                 sync_mesh_textures(
@@ -2220,10 +2905,16 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
-        if let Some(gpu) = &self.gpu {
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(gpu) = &self.gpu else { return };
+        // Full speed with focus, a few frames a second without, none while minimized or hidden.
+        let now = Instant::now();
+        let (redraw, flow) = redraw_schedule(self.current_redraw_policy(), self.last_redraw, now);
+        if redraw {
             gpu.window.request_redraw();
+            self.last_redraw = now;
         }
+        event_loop.set_control_flow(flow);
     }
 }
 
@@ -2405,5 +3096,261 @@ mod tests {
         assert_eq!(src, AssetsDirSource::Explicit);
         assert!(find_assets_dir(Some(&root.join("nope")), None, &cwd, Some(&exe)).is_none());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Issue 72: the window's dynamic-resolution controller (`dynamic_resolution_step`) steps
+    /// every 0.5 s of play only, waits a full interval after a pause, starts from the traced
+    /// height, and stays between the floor and the preset's (or the configured) height.
+    #[test]
+    fn issue_72_dynamic_resolution_controller() {
+        // A 1920x1080 view at the Quality preset traces 720 rows.
+        let view = RenderConfig { output_size: (1920, 1080), quality_preset: QualityPreset::Quality, ..RenderConfig::default() };
+        let dt = 0.125; // exact in binary: four frames are exactly one interval
+        let (slow, fast) = (30.0, 120.0);
+        let step = |t: &mut f32, h: &mut Option<u32>, target: Option<f32>, can: bool, fps: f32, traced: u32, v: &RenderConfig, cap: u32| {
+            dynamic_resolution_step(t, h, dt, target, None, can, fps, traced, v, cap)
+        };
+
+        // Off without a target: no steps, ever.
+        let (mut t, mut h) = (0.0, None);
+        for _ in 0..40 {
+            assert_eq!(step(&mut t, &mut h, None, true, slow, 720, &view, 0), None);
+        }
+        assert_eq!((t, h), (0.0, None));
+
+        // Slow frames: nothing for three frames, then 10 % less than the traced height.
+        for _ in 0..3 {
+            assert_eq!(step(&mut t, &mut h, Some(60.0), true, slow, 700, &view, 0), None);
+        }
+        assert_eq!(step(&mut t, &mut h, Some(60.0), true, slow, 700, &view, 0), Some(630));
+        // Later steps start from the controller's own height, not the traced one.
+        for _ in 0..3 {
+            assert_eq!(step(&mut t, &mut h, Some(60.0), true, slow, 999, &view, 0), None);
+        }
+        assert_eq!(step(&mut t, &mut h, Some(60.0), true, slow, 999, &view, 0), Some(567));
+
+        // A menu (or a pause, or a view the cap cannot change) restarts the interval: after it,
+        // a full 0.5 s of play passes before the next step.
+        for _ in 0..3 {
+            assert_eq!(step(&mut t, &mut h, Some(60.0), true, slow, 567, &view, 0), None);
+        }
+        assert_eq!(step(&mut t, &mut h, Some(60.0), false, slow, 567, &view, 0), None);
+        assert_eq!(t, 0.0);
+        for _ in 0..3 {
+            assert_eq!(step(&mut t, &mut h, Some(60.0), true, slow, 567, &view, 0), None);
+        }
+        assert_eq!(step(&mut t, &mut h, Some(60.0), true, slow, 567, &view, 0), Some(510));
+
+        // Frames at exactly the target (vsync) grow, up to the preset's height and no further.
+        let mut last = 510;
+        for _ in 0..20 {
+            for _ in 0..3 {
+                step(&mut t, &mut h, Some(60.0), true, 60.0, 0, &view, 0);
+            }
+            let next = step(&mut t, &mut h, Some(60.0), true, 60.0, 0, &view, 0).unwrap();
+            assert!(next >= last && next <= 720, "{last} -> {next}");
+            last = next;
+        }
+        assert_eq!(last, 720);
+
+        // The options' own --max-render-height is the top when it is lower.
+        let (mut t, mut h) = (0.0, None);
+        let mut got = None;
+        for _ in 0..4 {
+            got = step(&mut t, &mut h, Some(60.0), true, fast, 590, &view, 600);
+        }
+        assert_eq!(got, Some(600));
+
+        // Slow frames stop at the 360 px floor.
+        let (mut t, mut h) = (0.0, Some(380));
+        for _ in 0..4 {
+            got = step(&mut t, &mut h, Some(60.0), true, slow, 0, &view, 0);
+        }
+        assert_eq!(got, Some(360));
+
+        // A split-screen view shorter than the floor: the view's preset height wins, no panic.
+        let short = RenderConfig { output_size: (640, 240), ..view };
+        let (mut t, mut h) = (0.0, None);
+        for _ in 0..4 {
+            got = step(&mut t, &mut h, Some(60.0), true, slow, 160, &short, 0);
+        }
+        assert_eq!(got, Some(160));
+    }
+
+    /// Issue 72: `--target-fps` above the display's refresh rate. The window presents with vsync,
+    /// so on a 60 Hz display frames never come faster than 60 a second: the controller aims at
+    /// the refresh rate instead, and a game held there by vsync keeps (or regains) its height
+    /// rather than being walked down to the floor.
+    #[test]
+    fn issue_72_target_above_the_refresh_rate() {
+        // A 1920x1080 view at the Quality preset traces 720 rows.
+        let view = RenderConfig { output_size: (1920, 1080), quality_preset: QualityPreset::Quality, ..RenderConfig::default() };
+        let dt = 0.125;
+        let run = |target: f32, refresh: Option<f32>, fps: f32, start: u32| {
+            let (mut t, mut h) = (0.0, Some(start));
+            for _ in 0..80 {
+                dynamic_resolution_step(&mut t, &mut h, dt, Some(target), refresh, true, fps, 0, &view, 0);
+            }
+            h.unwrap()
+        };
+
+        // 120 or 144 fps asked on a 60 Hz display, vsync holding the game at 60: the height
+        // stays, and a lowered one grows back to the preset's height.
+        assert_eq!(run(120.0, Some(60.0), 60.0, 720), 720);
+        assert_eq!(run(144.0, Some(59.94), 59.94, 720), 720);
+        assert_eq!(run(120.0, Some(60.0), 60.0, 400), 720);
+        // Really slower than the refresh rate: the height still goes down.
+        assert_eq!(run(120.0, Some(60.0), 30.0, 720), 360);
+        // A display fast enough for the target: the target is kept as asked.
+        assert_eq!(run(120.0, Some(144.0), 60.0, 720), 360);
+        // An unknown refresh rate (None, 0 or not a number) leaves the target as asked.
+        for refresh in [None, Some(0.0), Some(f32::NAN)] {
+            assert_eq!(run(60.0, refresh, 60.0, 400), 720, "{refresh:?}");
+            assert_eq!(run(120.0, refresh, 60.0, 720), 360, "{refresh:?}");
+        }
+    }
+
+    /// Issue 66: what the window loop does under each redraw policy (`redraw_schedule` in
+    /// `about_to_wait`, `frame_ticks_game` in `RedrawRequested`); the loop itself needs a window.
+    #[test]
+    fn issue_66_redraw_schedule_and_ticking() {
+        let t0 = Instant::now();
+        let ms = std::time::Duration::from_millis;
+
+        // Focused: redraw on every pass, never sleep.
+        assert_eq!(redraw_schedule(RedrawPolicy::Continuous, t0, t0), (true, ControlFlow::Poll));
+        assert_eq!(redraw_schedule(RedrawPolicy::Continuous, t0, t0 + ms(1)), (true, ControlFlow::Poll));
+
+        // Background: no redraw before the interval has passed since the last one; the loop
+        // sleeps until it is due. Once due, redraw and sleep one more interval from now.
+        let i = THROTTLED_REDRAW_INTERVAL;
+        assert_eq!(redraw_schedule(RedrawPolicy::Throttled, t0, t0 + ms(10)), (false, ControlFlow::WaitUntil(t0 + i)));
+        assert_eq!(redraw_schedule(RedrawPolicy::Throttled, t0, t0 + i), (true, ControlFlow::WaitUntil(t0 + i + i)));
+        let late = t0 + i + ms(40);
+        assert_eq!(redraw_schedule(RedrawPolicy::Throttled, t0, late), (true, ControlFlow::WaitUntil(late + i)));
+        // A last redraw stamped after `now` (clock read earlier) is not due and does not panic.
+        assert_eq!(redraw_schedule(RedrawPolicy::Throttled, t0 + ms(5), t0), (false, ControlFlow::WaitUntil(t0 + ms(5) + i)));
+
+        // Minimized or hidden: no redraw, sleep until an event.
+        assert_eq!(redraw_schedule(RedrawPolicy::Paused, t0, t0 + ms(10_000)), (false, ControlFlow::Wait));
+
+        // Which frames run the game: every focused frame; a background frame only when the
+        // session is not playing (the pause menu that focus loss opens), so a game left playing
+        // (a dialogue kept the menu shut) does not run in slow motion; no frame while paused.
+        for status in [GameStatus::Title, GameStatus::Playing, GameStatus::Paused, GameStatus::GameOver, GameStatus::Victory] {
+            assert!(frame_ticks_game(RedrawPolicy::Continuous, status), "{status:?}");
+            assert_eq!(frame_ticks_game(RedrawPolicy::Throttled, status), status != GameStatus::Playing, "{status:?}");
+            assert!(!frame_ticks_game(RedrawPolicy::Paused, status), "{status:?}");
+        }
+    }
+
+    /// Issue 66: frame timing across a stretch in the background (`frame_timing` in
+    /// `RedrawRequested`, `restart_timing_on_policy_change` in `set_window_state`). The first
+    /// focused frame steps the game by its own duration, not by the time since the last
+    /// background frame, and the frame rate games read (`FrameStats::fps`) and the FPS pill show
+    /// is the focused one, not the 4 Hz of the background frames.
+    #[test]
+    fn issue_66_frame_timing_after_background() {
+        let ms = std::time::Duration::from_millis;
+        let frame = ms(16);
+        let mut now = Instant::now();
+        let (mut last_tick, mut fps, mut dyn_timer) = (now, 60.0f32, 0.0f32);
+
+        // Focused at 62.5 fps for a second.
+        for _ in 0..60 {
+            now += frame;
+            let (dt, f) = frame_timing(RedrawPolicy::Continuous, last_tick, now, fps);
+            assert!((dt - 0.016).abs() < 1.0e-3, "{dt}");
+            (last_tick, fps) = (now, f);
+            dyn_timer += dt;
+        }
+        let focused_fps = fps;
+        assert!((focused_fps - 62.5).abs() < 1.0, "{focused_fps}");
+
+        // Focus is lost 5 ms after the last frame; 4 background frames a second for 2 s.
+        restart_timing_on_policy_change(RedrawPolicy::Continuous, RedrawPolicy::Throttled, now + ms(5), &mut last_tick, &mut dyn_timer);
+        assert_eq!(dyn_timer, 0.0, "dynamic resolution restarts its interval");
+        for _ in 0..8 {
+            now += THROTTLED_REDRAW_INTERVAL;
+            let (dt, f) = frame_timing(RedrawPolicy::Throttled, last_tick, now, fps);
+            assert!(dt <= 0.1, "{dt}");
+            (last_tick, fps) = (now, f);
+        }
+        assert_eq!(fps, focused_fps, "background frames do not feed the frame rate");
+
+        // Focus comes back 200 ms after the last background frame; the first focused frame is
+        // drawn 16 ms later.
+        let back = now + ms(200);
+        restart_timing_on_policy_change(RedrawPolicy::Throttled, RedrawPolicy::Continuous, back, &mut last_tick, &mut dyn_timer);
+        let (dt, f) = frame_timing(RedrawPolicy::Continuous, last_tick, back + frame, fps);
+        assert!((dt - 0.016).abs() < 1.0e-3, "the first focused frame steps by its own duration: {dt}");
+        assert!((f - focused_fps).abs() < 1.0, "the frame rate is the focused one: {f}");
+
+        // No change of rate: the clock runs on.
+        let before = last_tick;
+        restart_timing_on_policy_change(RedrawPolicy::Continuous, RedrawPolicy::Continuous, back + ms(30), &mut last_tick, &mut dyn_timer);
+        assert_eq!(last_tick, before);
+    }
+
+    #[test]
+    fn jump_is_an_edge_and_jump_held_is_held() {
+        let (map, warnings) = InputMap::parse_toml(
+            "[bindings]\njump = [\"Space\"]\ninteract = [\"KeyE\"]\nability_3 = [\"KeyQ\"]\n",
+        )
+        .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let pad = GamepadFrame { triggers: [0.25, 0.75], ..GamepadFrame::default() };
+        let mut st = InputState::new();
+
+        // Frame 1: Space, E and Q go down: press edges and held states are both set.
+        st.press("Space", true);
+        st.press("KeyE", true);
+        st.press("KeyQ", true);
+        let first = player_input(&map, &st, &pad, (0.0, 0.0), 0.0, 1.0 / 60.0);
+        assert!(first.jump && first.jump_held);
+        assert!(first.interact && first.interact_held);
+        assert!(first.abilities[2] && first.abilities_held[2]);
+        assert_eq!(first.abilities_held.iter().filter(|&&b| b).count(), 1);
+        assert_eq!(first.triggers, [0.25, 0.75], "trigger axes come from the pad frame");
+        st.end_frame();
+
+        // Frame 2: still down. The edges are gone, the held states stay.
+        let second = player_input(&map, &st, &pad, (0.0, 0.0), 0.0, 1.0 / 60.0);
+        assert!(!second.jump && second.jump_held);
+        assert!(!second.interact && second.interact_held);
+        assert!(!second.abilities[2] && second.abilities_held[2]);
+        st.end_frame();
+
+        // Frame 3: released. Nothing is held.
+        st.release("Space");
+        st.release("KeyE");
+        st.release("KeyQ");
+        let third = player_input(&map, &st, &GamepadFrame::default(), (0.0, 0.0), 0.0, 1.0 / 60.0);
+        assert!(!third.jump && !third.jump_held && !third.interact_held);
+        assert_eq!(third.abilities_held, [false; manifold_gameplay::ABILITY_SLOTS]);
+        assert_eq!(third.triggers, [0.0, 0.0]);
+    }
+
+    /// Issue 46: a pad press that a menu or dialogue used (`set_gamepad` with `edges` false, as
+    /// `handle_gamepad` does) gives no press edge, but the button reads as held for as long as it
+    /// stays down, as `PlayerInput`'s rustdoc says.
+    #[test]
+    fn a_press_used_by_a_menu_reads_as_held_without_an_edge() {
+        let (map, warnings) = InputMap::parse_toml("[bindings]\njump = [\"GamepadSouth\"]\n").unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let south = 1u32; // bit 0: GamepadSouth
+        let down = GamepadFrame { pressed_mask: south, held_mask: south, ..GamepadFrame::default() };
+        let still_down = GamepadFrame { held_mask: south, ..GamepadFrame::default() };
+        let mut st = InputState::new();
+
+        // South closes the pause menu: its press goes to the menu.
+        st.set_gamepad(&down, false);
+        let first = player_input(&map, &st, &down, (0.0, 0.0), 0.0, 1.0 / 60.0);
+        assert!(!first.jump && first.jump_held, "{first:?}");
+        st.end_frame();
+        // The menu is closed and South is still down: held, and still no edge.
+        st.set_gamepad(&still_down, true);
+        let second = player_input(&map, &st, &still_down, (0.0, 0.0), 0.0, 1.0 / 60.0);
+        assert!(!second.jump && second.jump_held, "{second:?}");
     }
 }

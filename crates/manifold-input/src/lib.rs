@@ -651,6 +651,9 @@ pub struct GamepadFrame {
     pub pressed_mask: u32,
     /// Buttons currently held on any connected pad.
     pub held_mask: u32,
+    /// Left and right trigger axes, `0..1` (0 released). A pad that reports a trigger only as a
+    /// button gives 0 or 1. Merged frames take the largest value over the pads.
+    pub triggers: [f32; 2],
     /// Fixed menu navigation edges: D-pad, South (confirm), East (back).
     pub menu_up: bool,
     pub menu_down: bool,
@@ -681,7 +684,8 @@ impl GamepadFrame {
 }
 
 /// Every connected pad for one frame: `pads` holds `(slot, frame)` for each pad, by slot, and
-/// `merged` is all of them together (sticks summed and clamped, buttons and menu edges combined).
+/// `merged` is all of them together (sticks summed and clamped, buttons and menu edges combined,
+/// trigger axes the largest).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GamepadSnapshot {
     pub merged: GamepadFrame,
@@ -722,8 +726,9 @@ fn trigger_bits() -> [u32; 2] {
 /// or above `trigger_threshold` (their press edge is the frame they cross it, or the frame the
 /// backend reports a press event for a trigger that was not held in the previous frame, so a
 /// pull and release between two polls still presses and one pull never presses twice), other
-/// buttons as the backend reports them. `prev_held` is this pad's `held_mask` from the previous
-/// frame.
+/// buttons as the backend reports them. The trigger axes are the analog values clamped to `0..1`
+/// (0 for a value that is not finite), or 0/1 from the button for a pad without analog triggers.
+/// `prev_held` is this pad's `held_mask` from the previous frame.
 pub fn pad_frame(raw: &RawPadSample, prev_held: u32, deadzone: f32, trigger_threshold: f32) -> GamepadFrame {
     let dz = deadzone.clamp(0.05, 0.50);
     let (lx, ly) = apply_radial_deadzone(raw.left_stick.0, raw.left_stick.1, dz);
@@ -744,6 +749,12 @@ pub fn pad_frame(raw: &RawPadSample, prev_held: u32, deadzone: f32, trigger_thre
     // for it while it was not held in the previous frame (a pull and release between two polls).
     let pressed = (raw.press_events & !trig_all) | ((held | raw.press_events) & !prev_held & trig_all);
     let event = |name: &str| gamepad_bit(name).is_some_and(|b| raw.press_events & b != 0);
+    let triggers = std::array::from_fn(|k| match raw.triggers[k] {
+        Some(v) if v.is_finite() => v.clamp(0.0, 1.0),
+        Some(_) => 0.0,
+        None if raw.buttons_down & trig[k] != 0 => 1.0,
+        None => 0.0,
+    });
     GamepadFrame {
         connected_count: 1,
         move_forward: ly,
@@ -752,6 +763,7 @@ pub fn pad_frame(raw: &RawPadSample, prev_held: u32, deadzone: f32, trigger_thre
         look_pitch_rate: -ry,
         pressed_mask: pressed,
         held_mask: held,
+        triggers,
         menu_up: event("GamepadDPadUp"),
         menu_down: event("GamepadDPadDown"),
         menu_left: event("GamepadDPadLeft"),
@@ -761,7 +773,8 @@ pub fn pad_frame(raw: &RawPadSample, prev_held: u32, deadzone: f32, trigger_thre
     }
 }
 
-/// All pads as one frame, the way a single-player game sees them.
+/// All pads as one frame, the way a single-player game sees them (trigger axes: the largest
+/// value over the pads).
 pub fn merge_pad_frames(pads: &[(usize, GamepadFrame)]) -> GamepadFrame {
     let mut out = GamepadFrame::default();
     for (_, f) in pads {
@@ -772,6 +785,9 @@ pub fn merge_pad_frames(pads: &[(usize, GamepadFrame)]) -> GamepadFrame {
         out.look_pitch_rate += f.look_pitch_rate;
         out.pressed_mask |= f.pressed_mask;
         out.held_mask |= f.held_mask;
+        for (o, v) in out.triggers.iter_mut().zip(f.triggers) {
+            *o = o.max(v);
+        }
         out.menu_up |= f.menu_up;
         out.menu_down |= f.menu_down;
         out.menu_left |= f.menu_left;
