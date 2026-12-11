@@ -473,6 +473,8 @@ fn sync_mesh_textures(
     // revisions it drew).
     renderer.sync_vfx_atlases(device, queue, &sess.assets);
     renderer.sync_placed_decals(device, queue, sess.decals_revision(), sess.placed_decals());
+    // Material overrides set or cleared from game code: only the changed layers are written.
+    renderer.sync_material_overrides(device, queue, &sess.assets);
 }
 
 fn upload_dirty_cells(

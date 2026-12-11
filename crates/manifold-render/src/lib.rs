@@ -279,31 +279,32 @@ struct RenderUniforms {
     view_player: [u32; 4],
 }
 
-/// `struct CustomPbrSlots` in `light.wgsl`: base layer per material slot (`u32::MAX` = procedural),
-/// per-slot emission (rgb linear x strength, `a = 1` when overridden) and per-slot parameters.
+/// `struct CustomPbrSlots` in `light.wgsl`: base layer per material id `0..=255` (`u32::MAX` =
+/// procedural), per-slot emission (rgb linear x strength, `a = 1` when overridden) and per-slot
+/// parameters.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 struct CustomPbrUniform {
-    slots: [u32; 128],
-    emissive: [[f32; 4]; 128],
+    slots: [u32; 256],
+    emissive: [[f32; 4]; 256],
     /// Per slot: `x` = size of one override image in cells (`scale`, `(0, 1]`); `y`, `z`, `w` are
     /// reserved for later per-slot parameters; write 0.
-    params: [[f32; 4]; 128],
+    params: [[f32; 4]; 256],
 }
 
 impl CustomPbrUniform {
-    /// Slots that are disabled (`u32::MAX`) get no emission override either, and scale 1.0.
-    fn new(slots: &[u32; 128], emissive: &[[f32; 4]; 128], scale: &[f32; 128]) -> Self {
-        let mut e = *emissive;
-        let mut params = [[1.0, 0.0, 0.0, 0.0]; 128];
-        for (k, s) in slots.iter().enumerate() {
-            if *s == u32::MAX {
-                e[k] = [0.0; 4];
-            } else {
-                params[k][0] = scale[k];
+    /// The first 256 entries of each table; missing entries and slots that are disabled
+    /// (`u32::MAX`) get no emission override, and scale 1.0.
+    fn new(slots: &[u32], emissive: &[[f32; 4]], scale: &[f32]) -> Self {
+        let mut out = Self { slots: [u32::MAX; 256], emissive: [[0.0; 4]; 256], params: [[1.0, 0.0, 0.0, 0.0]; 256] };
+        for (k, &s) in slots.iter().take(256).enumerate() {
+            if s != u32::MAX {
+                out.slots[k] = s;
+                out.emissive[k] = emissive.get(k).copied().unwrap_or([0.0; 4]);
+                out.params[k][0] = scale.get(k).copied().unwrap_or(1.0);
             }
         }
-        Self { slots: *slots, emissive: e, params }
+        out
     }
 }
 
@@ -620,6 +621,13 @@ pub struct Renderer {
     warned_dyn_light_cap: bool,
     custom_pbr_tex_view: wgpu::TextureView,
     custom_pbr_slots_buf: wgpu::Buffer,
+    /// The material override array (`None` = the placeholder), its layer capacity, the
+    /// `AssetRegistry::custom_pbr_revision` it holds (`u64::MAX` = unknown: the next
+    /// [`Renderer::sync_material_overrides`] rebuilds it) and the stamp of each layer in it.
+    custom_pbr_tex: Option<wgpu::Texture>,
+    custom_pbr_capacity: u32,
+    custom_pbr_uploaded_rev: u64,
+    custom_pbr_uploaded_layer_revs: Vec<u64>,
     sprite_atlas_view: wgpu::TextureView,
     decor_atlas_view: wgpu::TextureView,
     decor_rects_buf: wgpu::Buffer,
@@ -1028,7 +1036,7 @@ impl Renderer {
         queue.write_buffer(
             &custom_pbr_slots_buf,
             0,
-            bytemuck::bytes_of(&CustomPbrUniform::new(&[u32::MAX; 128], &[[0.0; 4]; 128], &[1.0; 128])),
+            bytemuck::bytes_of(&CustomPbrUniform::new(&[], &[], &[])),
         );
 
         let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -1088,6 +1096,10 @@ impl Renderer {
             warned_dyn_light_cap: false,
             custom_pbr_tex_view,
             custom_pbr_slots_buf,
+            custom_pbr_tex: None,
+            custom_pbr_capacity: 1,
+            custom_pbr_uploaded_rev: u64::MAX,
+            custom_pbr_uploaded_layer_revs: Vec::new(),
             sprite_atlas_view,
             decor_atlas_view,
             decor_rects_buf,
@@ -1368,23 +1380,26 @@ impl Renderer {
     }
 
     /// Upload custom image-based PBR surface textures (`256x256` RGBA8 albedo/normal/ORM layers),
-    /// the 128-slot map, and each slot's emission (`AssetRegistry::custom_pbr_emissive`: rgb =
-    /// linear colour times strength, masked per texel by the ORM alpha; `a = 1` when the slot is
-    /// overridden, which replaces the procedural material's emission). Returns how many material
-    /// slots are overridden on this device (slots whose maps do not fit the device's texture-array
-    /// layers keep their procedural look, with a warning).
+    /// the slot map (per material id, up to 256 entries; missing ones are procedural), and each
+    /// slot's emission (`AssetRegistry::custom_pbr_emissive`: rgb = linear colour times strength,
+    /// masked per texel by the ORM alpha; `a = 1` when the slot is overridden, which replaces the
+    /// procedural material's emission). Returns how many material slots are overridden on this
+    /// device (slots whose maps do not fit the device's texture-array layers keep their procedural
+    /// look, with a warning).
     ///
     /// Every image is one per cell (scale 1.0); [`Renderer::upload_material_overrides`] also
     /// uploads each slot's `scale`. Both build the layers' mip chains, so overrides are filtered.
+    /// The next [`Renderer::sync_material_overrides`] replaces what this uploaded with its
+    /// registry's overrides.
     pub fn upload_custom_pbr_materials(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         layers: &[Vec<u8>],
-        slots: &[u32; 128],
-        emissive: &[[f32; 4]; 128],
+        slots: &[u32],
+        emissive: &[[f32; 4]],
     ) -> usize {
-        self.upload_custom_pbr_with_scales(device, queue, layers, slots, emissive, &[1.0; 128])
+        self.upload_custom_pbr_with_scales(device, queue, layers, slots, emissive, &[])
     }
 
     /// Upload the material overrides of `assets` (`custom_pbr_layers`, `custom_pbr_slots`,
@@ -1393,47 +1408,112 @@ impl Renderer {
     /// averages, in linear light for albedo), and primary hits sample them bilinearly up close and
     /// trilinearly far away. A slot's scale outside `(0, 1]` or not finite is used as 1.0, with
     /// one warning per upload. Returns how many material slots are overridden on this device (as
-    /// [`Renderer::upload_custom_pbr_materials`]).
+    /// [`Renderer::upload_custom_pbr_materials`]). Records the registry's revision and layer
+    /// stamps for [`Renderer::sync_material_overrides`].
     pub fn upload_material_overrides(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         assets: &AssetRegistry,
     ) -> usize {
-        self.upload_custom_pbr_with_scales(
+        let overridden = self.upload_custom_pbr_with_scales(
             device,
             queue,
             &assets.custom_pbr_layers,
             &assets.custom_pbr_slots,
             &assets.custom_pbr_emissive,
             &assets.custom_pbr_scale,
-        )
+        );
+        let stamps = assets.custom_pbr_layer_revisions();
+        for (i, r) in self.custom_pbr_uploaded_layer_revs.iter_mut().enumerate() {
+            *r = stamps.get(i).copied().unwrap_or(u64::MAX);
+        }
+        self.custom_pbr_uploaded_rev = assets.custom_pbr_revision();
+        overridden
+    }
+
+    /// Bring the GPU copy of `assets`' material overrides up to date. Returns how many texture
+    /// layers were written (0 when nothing changed, which is the per-frame case).
+    ///
+    /// A change made with `AssetRegistry::set_material_override` / `clear_material_override` is
+    /// uploaded layer by layer: only the layers whose stamp changed are written (three for one
+    /// override; none for a clear), and the array grows by a GPU copy when it needs more layers.
+    /// The whole array is rebuilt only when nothing from this registry was uploaded before, the
+    /// layer list shrank, or a game edited the public `custom_pbr_*` fields directly (direct edits
+    /// without a `set_material_override` are not seen here: they arrive with the next
+    /// [`Renderer::upload_material_overrides`], i.e. the next level load).
+    pub fn sync_material_overrides(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        assets: &AssetRegistry,
+    ) -> usize {
+        let rev = assets.custom_pbr_revision();
+        if rev == self.custom_pbr_uploaded_rev {
+            return 0;
+        }
+        let layers = &assets.custom_pbr_layers;
+        let stamps = assets.custom_pbr_layer_revisions();
+        let keep = custom_pbr_layers_that_fit(device, layers.len());
+        let uploaded = self.custom_pbr_uploaded_layer_revs.len();
+        if self.custom_pbr_tex.is_none()
+            || self.custom_pbr_uploaded_rev == u64::MAX
+            || stamps.len() != layers.len()
+            || keep < uploaded
+            || uploaded == 0
+        {
+            self.upload_material_overrides(device, queue, assets);
+            return keep;
+        }
+        if keep > self.custom_pbr_capacity as usize
+            && let Some(old) = &self.custom_pbr_tex
+        {
+            // Grow: the uploaded layers and their mips are copied on the GPU.
+            let capacity = custom_pbr_capacity_for(keep, device.limits().max_texture_array_layers);
+            let (tex, view) = grown_mesh_layer_array(device, queue, old, uploaded as u32, "manifold-custom-pbr", MESH_TEX_SIZE, capacity);
+            self.custom_pbr_tex_view = view;
+            self.custom_pbr_tex = Some(tex);
+            self.custom_pbr_capacity = capacity;
+        }
+        let slots = custom_pbr_slots_within(&assets.custom_pbr_slots, keep);
+        let kinds = custom_pbr_colour_layers(&slots, keep);
+        let mut written = 0;
+        if let Some(tex) = &self.custom_pbr_tex {
+            for i in 0..keep {
+                if self.custom_pbr_uploaded_layer_revs.get(i) != Some(&stamps[i]) {
+                    write_custom_pbr_layers(queue, tex, &layers[i..i + 1], &kinds[i..i + 1], i as u32, MESH_TEX_SIZE);
+                    written += 1;
+                }
+            }
+        }
+        let scale = checked_custom_pbr_scales(&slots, &assets.custom_pbr_scale);
+        queue.write_buffer(
+            &self.custom_pbr_slots_buf,
+            0,
+            bytemuck::bytes_of(&CustomPbrUniform::new(&slots, &assets.custom_pbr_emissive, &scale)),
+        );
+        self.custom_pbr_uploaded_layer_revs = stamps[..keep].to_vec();
+        self.custom_pbr_uploaded_rev = rev;
+        written
     }
 
     /// Shared body of [`Renderer::upload_custom_pbr_materials`] and
-    /// [`Renderer::upload_material_overrides`].
+    /// [`Renderer::upload_material_overrides`]: a new array (room for a few more overrides, see
+    /// [`custom_pbr_capacity_for`]) with every kept layer, the slot table, and "unknown" stamps.
     fn upload_custom_pbr_with_scales(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         layers: &[Vec<u8>],
-        slots: &[u32; 128],
-        emissive: &[[f32; 4]; 128],
-        scale: &[f32; 128],
+        slots: &[u32],
+        emissive: &[[f32; 4]],
+        scale: &[f32],
     ) -> usize {
-        let max_layers = device.limits().max_texture_array_layers;
-        let keep = clamp_custom_pbr_layer_count(layers.len(), max_layers);
+        let keep = custom_pbr_layers_that_fit(device, layers.len());
         let slots = custom_pbr_slots_within(slots, keep);
-        if keep < layers.len() {
-            eprintln!(
-                "manifold-render: warning: {} custom PBR layers ({} materials) exceed the device limit of \
-                 {max_layers} texture-array layers; materials whose maps do not fit use their procedural look",
-                layers.len(),
-                layers.len() / 3
-            );
-        }
         let scale = checked_custom_pbr_scales(&slots, scale);
-        let (tex, view) = create_mesh_layer_array(device, "manifold-custom-pbr", MESH_TEX_SIZE, keep.max(1) as u32);
+        let capacity = custom_pbr_capacity_for(keep, device.limits().max_texture_array_layers);
+        let (tex, view) = create_mesh_layer_array(device, "manifold-custom-pbr", MESH_TEX_SIZE, capacity);
         if keep == 0 {
             // No slot names it: a white placeholder so the binding is valid.
             let white = vec![255u8; (MESH_TEX_SIZE * MESH_TEX_SIZE * 4) as usize];
@@ -1443,6 +1523,10 @@ impl Renderer {
             write_custom_pbr_layers(queue, &tex, &layers[..keep], &kinds, 0, MESH_TEX_SIZE);
         }
         self.custom_pbr_tex_view = view;
+        self.custom_pbr_tex = Some(tex);
+        self.custom_pbr_capacity = capacity;
+        self.custom_pbr_uploaded_rev = u64::MAX;
+        self.custom_pbr_uploaded_layer_revs = vec![u64::MAX; keep];
         queue.write_buffer(
             &self.custom_pbr_slots_buf,
             0,
@@ -2829,12 +2913,36 @@ fn clamp_custom_pbr_layer_count(requested: usize, max_layers: u32) -> usize {
     }
 }
 
-/// Disable (`u32::MAX`) every custom PBR slot whose three layers are not all below `kept_layers`.
-fn custom_pbr_slots_within(slots: &[u32; 128], kept_layers: usize) -> [u32; 128] {
-    let mut out = *slots;
-    for s in out.iter_mut() {
-        if *s != u32::MAX && (*s as usize).saturating_add(3) > kept_layers {
-            *s = u32::MAX;
+/// How many of `requested` custom PBR layers this device keeps ([`clamp_custom_pbr_layer_count`]),
+/// with a warning when some are dropped.
+fn custom_pbr_layers_that_fit(device: &wgpu::Device, requested: usize) -> usize {
+    let max_layers = device.limits().max_texture_array_layers;
+    let keep = clamp_custom_pbr_layer_count(requested, max_layers);
+    if keep < requested {
+        eprintln!(
+            "manifold-render: warning: {requested} custom PBR layers ({} materials) exceed the device limit of \
+             {max_layers} texture-array layers; materials whose maps do not fit use their procedural look",
+            requested / 3
+        );
+    }
+    keep
+}
+
+/// Layers to allocate for `keep` custom PBR layers: rounded up to a multiple of 24 (eight slots)
+/// so a few more overrides fit without growing the array, at most the device's `max_layers` in
+/// whole triples, never fewer than `keep` (already within the device's limit) or 1.
+fn custom_pbr_capacity_for(keep: usize, max_layers: u32) -> u32 {
+    let whole_triples = (max_layers as usize / 3) * 3;
+    (keep.div_ceil(24) * 24).min(whole_triples).max(keep).max(1) as u32
+}
+
+/// The slot table (first 256 entries; the rest procedural) with every slot disabled
+/// (`u32::MAX`) whose three layers are not all below `kept_layers`.
+fn custom_pbr_slots_within(slots: &[u32], kept_layers: usize) -> [u32; 256] {
+    let mut out = [u32::MAX; 256];
+    for (o, &s) in out.iter_mut().zip(slots) {
+        if s != u32::MAX && (s as usize).saturating_add(3) <= kept_layers {
+            *o = s;
         }
     }
     out
@@ -2855,15 +2963,16 @@ fn custom_pbr_colour_layers(slots: &[u32], layer_count: usize) -> Vec<bool> {
 
 /// Each enabled slot's override scale, checked with
 /// [`manifold_assets::starter::checked_override_scale`]: a value outside `(0, 1]` or not finite
-/// becomes 1.0, and the slots that had one are named in one warning. Disabled slots get 1.0.
-fn checked_custom_pbr_scales(slots: &[u32; 128], scale: &[f32; 128]) -> [f32; 128] {
-    let mut out = [1.0f32; 128];
+/// becomes 1.0, and the slots that had one are named in one warning. Disabled slots, and slots
+/// past the end of `scale`, get 1.0.
+fn checked_custom_pbr_scales(slots: &[u32; 256], scale: &[f32]) -> [f32; 256] {
+    let mut out = [1.0f32; 256];
     let mut bad = Vec::new();
     for (k, &s) in slots.iter().enumerate() {
         if s == u32::MAX {
             continue;
         }
-        match manifold_assets::starter::checked_override_scale(scale[k]) {
+        match manifold_assets::starter::checked_override_scale(scale.get(k).copied().unwrap_or(1.0)) {
             Ok(v) => out[k] = v,
             Err(e) => bad.push(format!("slot {k}: {e}")),
         }
@@ -3267,7 +3376,22 @@ mod tests {
         assert_eq!(kept[9], u32::MAX);
         assert_eq!(kept[127], u32::MAX);
         assert_eq!(kept[1], u32::MAX);
-        assert_eq!(custom_pbr_slots_within(&slots, 384), slots);
+        let kept = custom_pbr_slots_within(&slots, 384);
+        assert_eq!(&kept[..128], &slots[..]);
+        assert!(kept[128..].iter().all(|&s| s == u32::MAX));
+    }
+
+    #[test]
+    fn custom_pbr_array_has_room_for_whole_groups_of_eight_slots() {
+        assert_eq!(custom_pbr_capacity_for(0, 2048), 1);
+        assert_eq!(custom_pbr_capacity_for(3, 2048), 24);
+        assert_eq!(custom_pbr_capacity_for(24, 2048), 24);
+        assert_eq!(custom_pbr_capacity_for(27, 2048), 48);
+        assert_eq!(custom_pbr_capacity_for(384, 2048), 384);
+        // Baseline device: whole triples (255), and never below the kept layers.
+        assert_eq!(custom_pbr_capacity_for(250, 256), 255);
+        assert_eq!(custom_pbr_capacity_for(255, 256), 255);
+        assert_eq!(custom_pbr_capacity_for(256, 256), 256);
     }
 
     #[test]
@@ -3427,21 +3551,28 @@ mod tests {
             .find(|(_, t)| t.name.as_deref() == Some("CustomPbrSlots"))
             .expect("CustomPbrSlots in light.wgsl");
         assert_eq!(layouter[h].size as usize, std::mem::size_of::<CustomPbrUniform>());
-        assert_eq!(std::mem::size_of::<CustomPbrUniform>(), 4608);
+        assert_eq!(std::mem::size_of::<CustomPbrUniform>(), 9216);
         // Disabled slots: no emission, scale 1.0; enabled slots carry their scale, yzw = 0.
-        let mut slots = [u32::MAX; 128];
+        let mut slots = [u32::MAX; 256];
         slots[3] = 0;
-        let mut scale = [0.25f32; 128];
+        slots[200] = 3;
+        let mut scale = [0.25f32; 256];
         scale[3] = 0.5;
-        let u = CustomPbrUniform::new(&slots, &[[1.0; 4]; 128], &scale);
+        let u = CustomPbrUniform::new(&slots, &[[1.0; 4]; 256], &scale);
         assert_eq!((u.params[3], u.params[4]), ([0.5, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]));
         assert_eq!((u.emissive[3], u.emissive[4]), ([1.0; 4], [0.0; 4]));
+        assert_eq!((u.slots[200], u.params[200], u.emissive[200]), (3, [0.25, 0.0, 0.0, 0.0], [1.0; 4]));
+        // Shorter tables (a 128-slot caller): the rest is procedural.
+        let u = CustomPbrUniform::new(&slots[..128], &[[1.0; 4]; 128], &[]);
+        assert_eq!((u.slots[3], u.params[3]), (0, [1.0, 0.0, 0.0, 0.0]));
+        assert!(u.slots[128..].iter().all(|&s| s == u32::MAX));
+        assert!(u.emissive[128..].iter().all(|e| *e == [0.0; 4]));
     }
 
     #[test]
     fn colour_layers_follow_the_slot_table() {
         // Slot 0 at layer 3, slot 7 at layer 0, slot 9 past the kept layers; layers 6..8 unnamed.
-        let mut slots = [u32::MAX; 128];
+        let mut slots = [u32::MAX; 256];
         slots[0] = 3;
         slots[7] = 0;
         slots[9] = 12;
@@ -3449,7 +3580,7 @@ mod tests {
         assert_eq!(kinds, vec![true, false, false, true, false, false, false, false, false]);
         assert!(custom_pbr_colour_layers(&[u32::MAX; 128], 0).is_empty());
         // Scales: enabled slots checked (out of range or NaN -> 1.0), disabled slots 1.0.
-        let mut scale = [0.5f32; 128];
+        let mut scale = [0.5f32; 256];
         scale[0] = 2.0;
         scale[9] = f32::NAN;
         let checked = checked_custom_pbr_scales(&slots, &scale);

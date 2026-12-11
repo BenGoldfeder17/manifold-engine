@@ -71,11 +71,12 @@ struct GpuDynamicLight {
 }
 
 struct CustomPbrSlots {
-  slots: array<vec4<u32>, 32>,
+  // per material id 0..255 (game ids 128..254 included), 4 per vec4
+  slots: array<vec4<u32>, 64>,
   // rgb = linear emissive colour x strength (masked per texel by the ORM alpha), a = 1 when overridden
-  emissive: array<vec4<f32>, 128>,
+  emissive: array<vec4<f32>, 256>,
   // x = image size in cells (scale), yzw reserved (0)
-  params: array<vec4<f32>, 128>,
+  params: array<vec4<f32>, 256>,
 }
 
 @group(0) @binding(0) var<uniform> u: RenderUniforms;
@@ -474,7 +475,7 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
 
     var bump_ts = s.bump;
     // Optional custom image-based PBR texture override (`assets/textures/custom/<slug>_{albedo,normal,orm}.png`)
-    if (min_in.mat < 128u && m_surf != 6u) {
+    if (min_in.mat < 255u && m_surf != 6u) {
       let slot_v = custom_pbr_slots.slots[min_in.mat >> 2u];
       let base_layer = slot_v[min_in.mat & 3u];
       if (base_layer != NO_MESH_TEX) {
@@ -1070,7 +1071,7 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
           // in place of the procedural material's.
           var alb2 = s2.albedo;
           var em2 = s2.emissive * light_lin;
-          if (mat2 < 128u && cur_step.surf != SURF_EXIT_PANEL) {
+          if (mat2 < 255u && cur_step.surf != SURF_EXIT_PANEL) {
             let base2 = custom_pbr_slots.slots[mat2 >> 2u][mat2 & 3u];
             if (base2 != NO_MESH_TEX) {
               let pdim2 = vec2<i32>(textureDimensions(t_custom_pbr));

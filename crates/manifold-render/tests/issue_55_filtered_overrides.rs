@@ -48,7 +48,7 @@ const ORM_PLAIN: [u8; 4] = [255, 200, 0, 0];
 fn override_material(reg: &mut AssetRegistry, slug: &str, albedo: Vec<u8>, orm: Vec<u8>, scale: f32) {
     let slot = reg.materials.iter().find(|m| m.slug == slug).expect("built-in material").id as usize;
     reg.custom_pbr_layers = vec![albedo, layer(|_, _| [128, 128, 255, 255]), orm];
-    reg.custom_pbr_slots = [u32::MAX; 128];
+    reg.custom_pbr_slots = [u32::MAX; 256];
     reg.custom_pbr_slots[slot] = 0;
     reg.custom_pbr_emissive[slot] = [0.0, 0.0, 0.0, 1.0]; // overridden, no emission
     reg.custom_pbr_scale[slot] = scale;
