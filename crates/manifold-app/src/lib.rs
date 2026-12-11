@@ -89,8 +89,11 @@ pub struct AppOptions {
     /// reaches `N`, between 360 px and the preset's height (or `--max-render-height`, when
     /// lower); see [`dynamic_render_height`]. It waits while a menu is open or the game is not
     /// playing, and does nothing where the cap cannot act ([`Renderer::render_cap_applies`]:
-    /// debug views, `Bilinear`, DLSS). Each step resizes the render targets and restarts the
-    /// temporal history. Headless shots ignore it, so they stay deterministic.
+    /// debug views, `Bilinear`, DLSS). The window presents with vsync, so a target above the
+    /// monitor's refresh rate is lowered to that rate (`--target-fps 144` on a 60 Hz display aims
+    /// at 60); where the platform does not report the rate, the target is used as given. Each
+    /// step resizes the render targets and restarts the temporal history. Headless shots ignore
+    /// it, so they stay deterministic.
     pub target_fps: Option<f32>,
 }
 
@@ -198,7 +201,8 @@ const DYN_RES_INTERVAL: f32 = 0.5;
 const DYN_RES_MIN_HEIGHT: u32 = 360;
 
 /// One frame of dynamic resolution ([`AppOptions::target_fps`]) in a window. `timer` and
-/// `height` are the controller's state (`WindowRunner::dyn_timer` and `dyn_height`). When
+/// `height` are the controller's state (`WindowRunner::dyn_timer` and `dyn_height`). The target
+/// is lowered to `refresh_hz`, the monitor's refresh rate, when that is known (vsync). When
 /// `target_fps` is `None` or `can_step` is false (a menu is open, the game is not playing, or
 /// the cap cannot change the traced size) the timer restarts, so the first step comes a full
 /// interval after play resumes. Every [`DYN_RES_INTERVAL`] of play it returns the new
@@ -213,16 +217,22 @@ fn dynamic_resolution_step(
     height: &mut Option<u32>,
     dt: f32,
     target_fps: Option<f32>,
+    refresh_hz: Option<f32>,
     can_step: bool,
     fps_smoothed: f32,
     traced_h: u32,
     view: &RenderConfig,
     configured_cap: u32,
 ) -> Option<u32> {
-    let Some(target) = target_fps.filter(|_| can_step) else {
+    let Some(mut target) = target_fps.filter(|_| can_step) else {
         *timer = 0.0;
         return None;
     };
+    // Vsync: frames never come faster than the display refreshes, so a higher target could only
+    // ever read as slow and walk the height down to the floor.
+    if let Some(hz) = refresh_hz.filter(|hz| hz.is_finite() && *hz > 0.0) {
+        target = target.min(hz);
+    }
     *timer += dt;
     if *timer < DYN_RES_INTERVAL {
         return None;
@@ -236,6 +246,12 @@ fn dynamic_resolution_step(
     let next = dynamic_render_height(current, 1.0 / fps_smoothed.max(1.0e-3), target, DYN_RES_MIN_HEIGHT, max_h);
     *height = Some(next);
     Some(next)
+}
+
+/// Refresh rate in Hz of the monitor `window` is on, when the platform reports it.
+fn monitor_refresh_hz(window: &Window) -> Option<f32> {
+    let mhz = window.current_monitor()?.refresh_rate_millihertz()?;
+    Some(mhz as f32 / 1000.0)
 }
 
 /// `config` after [`ManifoldGame::adjust_render_config`] has run on a copy of it, with
@@ -1384,6 +1400,9 @@ struct WindowRunner<G: ManifoldGame> {
     /// while it waits; see `dynamic_resolution_step`), and the traced height it last chose.
     dyn_timer: f32,
     dyn_height: Option<u32>,
+    /// Refresh rate of the window's monitor in Hz (`None`: not known), read when the window is
+    /// created, moved or rescaled: dynamic resolution never aims above it.
+    refresh_hz: Option<f32>,
     /// Split-screen: button state of each guest's pad (player `i` at `i - 1`).
     guest_inputs: Vec<InputState>,
     /// Split-screen: HUD overlay cache of each guest's view (player `i` at `i - 1`).
@@ -1629,6 +1648,7 @@ impl<G: ManifoldGame> WindowRunner<G> {
             last_redraw: Instant::now(),
             dyn_timer: 0.0,
             dyn_height: None,
+            refresh_hz: None,
             guest_inputs: Vec::new(),
             guest_uis: Vec::new(),
         }
@@ -2222,6 +2242,7 @@ impl<G: ManifoldGame> WindowRunner<G> {
             &mut self.dyn_height,
             dt,
             self.opts.target_fps,
+            self.refresh_hz,
             can_step,
             self.fps_smoothed,
             frame_stats.render_size.1,
@@ -2265,6 +2286,7 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
             Ok(w) => Arc::new(w),
             Err(e) => return self.fail_startup(event_loop, format!("could not create a window: {e}")),
         };
+        self.refresh_hz = monitor_refresh_hz(&window);
 
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: self.opts.backend.to_wgpu_backends(),
@@ -2364,6 +2386,12 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Focused(true) => self.set_window_state(true, self.occluded, self.minimized),
             WindowEvent::Occluded(occluded) => self.set_window_state(self.focused, occluded, self.minimized),
+            // Possibly another monitor: dynamic resolution aims at most at its refresh rate.
+            WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                if let Some(gpu) = &self.gpu {
+                    self.refresh_hz = monitor_refresh_hz(&gpu.window);
+                }
+            }
             WindowEvent::Focused(false) => {
                 // Redraw a few times a second from now on (`redraw_policy`).
                 self.set_window_state(false, self.occluded, self.minimized);
@@ -2892,7 +2920,7 @@ mod tests {
         let dt = 0.125; // exact in binary: four frames are exactly one interval
         let (slow, fast) = (30.0, 120.0);
         let step = |t: &mut f32, h: &mut Option<u32>, target: Option<f32>, can: bool, fps: f32, traced: u32, v: &RenderConfig, cap: u32| {
-            dynamic_resolution_step(t, h, dt, target, can, fps, traced, v, cap)
+            dynamic_resolution_step(t, h, dt, target, None, can, fps, traced, v, cap)
         };
 
         // Off without a target: no steps, ever.
@@ -2959,6 +2987,39 @@ mod tests {
             got = step(&mut t, &mut h, Some(60.0), true, slow, 160, &short, 0);
         }
         assert_eq!(got, Some(160));
+    }
+
+    /// Issue 72: `--target-fps` above the display's refresh rate. The window presents with vsync,
+    /// so on a 60 Hz display frames never come faster than 60 a second: the controller aims at
+    /// the refresh rate instead, and a game held there by vsync keeps (or regains) its height
+    /// rather than being walked down to the floor.
+    #[test]
+    fn issue_72_target_above_the_refresh_rate() {
+        // A 1920x1080 view at the Quality preset traces 720 rows.
+        let view = RenderConfig { output_size: (1920, 1080), quality_preset: QualityPreset::Quality, ..RenderConfig::default() };
+        let dt = 0.125;
+        let run = |target: f32, refresh: Option<f32>, fps: f32, start: u32| {
+            let (mut t, mut h) = (0.0, Some(start));
+            for _ in 0..80 {
+                dynamic_resolution_step(&mut t, &mut h, dt, Some(target), refresh, true, fps, 0, &view, 0);
+            }
+            h.unwrap()
+        };
+
+        // 120 or 144 fps asked on a 60 Hz display, vsync holding the game at 60: the height
+        // stays, and a lowered one grows back to the preset's height.
+        assert_eq!(run(120.0, Some(60.0), 60.0, 720), 720);
+        assert_eq!(run(144.0, Some(59.94), 59.94, 720), 720);
+        assert_eq!(run(120.0, Some(60.0), 60.0, 400), 720);
+        // Really slower than the refresh rate: the height still goes down.
+        assert_eq!(run(120.0, Some(60.0), 30.0, 720), 360);
+        // A display fast enough for the target: the target is kept as asked.
+        assert_eq!(run(120.0, Some(144.0), 60.0, 720), 360);
+        // An unknown refresh rate (None, 0 or not a number) leaves the target as asked.
+        for refresh in [None, Some(0.0), Some(f32::NAN)] {
+            assert_eq!(run(60.0, refresh, 60.0, 400), 720, "{refresh:?}");
+            assert_eq!(run(120.0, refresh, 60.0, 720), 360, "{refresh:?}");
+        }
     }
 
     /// Issue 66: what the window loop does under each redraw policy (`redraw_schedule` in
