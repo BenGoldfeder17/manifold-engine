@@ -666,7 +666,8 @@ impl PortalStyle {
 }
 
 /// A positional sound effect queued by [`GameSession::play_sfx_at`], already resolved relative to
-/// the player through portals (`pan` -1 = left .. 1 = right, `distance` in cells).
+/// the listener ([`GameSession::listener_pose`]: the player, or view 0's game camera when one is
+/// set) through portals (`pan` -1 = left .. 1 = right, `distance` in cells).
 #[derive(Clone, Debug, PartialEq)]
 pub struct PositionalSfx {
     pub slug: String,
@@ -1031,7 +1032,9 @@ pub struct GameSession {
     /// `(view, reason)` of refused game cameras already reported in `setup_warnings`.
     warned_camera_overrides: BTreeSet<(usize, &'static str)>,
     /// Draw a `PLAYER_BODY` billboard for each local player (default `true`). A game that draws
-    /// its own bodies (a kart, a rider) turns it off.
+    /// its own bodies (a kart, a rider) turns it off. Like `camera_overrides` it belongs to this
+    /// session: a new session (level load, hot reload, a respawn that rebuilds the session)
+    /// starts with it `true`, so a game sets it again when a level is loaded.
     pub player_body_sprites: bool,
     /// Player whose controls `step` is simulating (0 outside the per-player part of the step).
     acting_player: usize,

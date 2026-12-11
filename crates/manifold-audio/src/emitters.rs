@@ -1,7 +1,8 @@
 //! Diegetic emitters: looping sources placed in the world (a radio, a machine, a fountain).
 //!
-//! Gameplay owns the positions; every frame it resolves each emitter relative to the player
-//! through portals (`manifold_core::view::hear`) and sends one [`EmitterFrame`] per emitter.
+//! Gameplay owns the positions; every frame it resolves each emitter relative to the listener
+//! (the player, or view 0's game camera when one is set) through portals
+//! (`manifold_core::view::hear`) and sends one [`EmitterFrame`] per emitter.
 //! The Audio Center keeps one looping voice per emitter id, glides its gain and pan toward the
 //! latest values (no zipper noise when the player moves or crosses a portal), and fades out
 //! emitters that are no longer listed. Each emitter keeps its own loop position, so walking out
