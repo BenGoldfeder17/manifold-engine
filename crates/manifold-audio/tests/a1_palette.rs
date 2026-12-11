@@ -93,7 +93,12 @@ fn pitch_gain_gap_and_voice_limit() {
     assert!(ac.play_event("zap", 1.0));
     let mut out = vec![0.0f32; 2 * 1_000];
     ac.render_stereo(&mut out);
-    let audible = out.chunks_exact(2).filter(|f| f[0].abs() > 1e-4).count();
+    let audible = out
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .filter(|f| f[0].abs() > 1e-4)
+        .count();
     assert_eq!(audible, 200, "400 frames at double speed");
     assert!((out[20].atanh() - 0.3 * 0.5 * 0.5f32.sqrt()).abs() < 1e-3, "gain 0.5 applies");
 
