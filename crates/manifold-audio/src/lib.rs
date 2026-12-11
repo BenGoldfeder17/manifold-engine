@@ -827,22 +827,27 @@ impl AudioCenter {
     fn map_cue_to_catalog(&mut self, kind: SoundKind) -> (SoundKind, AudioBus, f32) {
         match kind {
             SoundKind::Footstep(m) => {
-                let slug = match m {
-                    mat::CARPET => "footstep_carpet",
+                // Clips to try in order. Grass falls back to gravel for asset folders baked
+                // before `footstep_grass` existed, then to the soft procedural step.
+                let slugs: &[&str] = match m {
+                    mat::CARPET => &["footstep_carpet"],
                     mat::BRUSHED_STEEL
                     | mat::RUSTED_IRON
                     | mat::DIAMOND_PLATE
                     | mat::COPPER_PATINA
                     | mat::GOLD_LEAF
-                    | mat::SCIFI_HULL => "footstep_metal",
-                    mat::WOOD_PLANKS | mat::PARQUET_WOOD | mat::DARK_WALNUT => "footstep_wood",
-                    mat::GRASS_TURF | mat::DIRT_GRAVEL => "footstep_gravel",
-                    _ => "footstep_concrete",
+                    | mat::SCIFI_HULL => &["footstep_metal"],
+                    mat::WOOD_PLANKS | mat::PARQUET_WOOD | mat::DARK_WALNUT => &["footstep_wood"],
+                    mat::GRASS_TURF => &["footstep_grass", "footstep_gravel"],
+                    mat::DIRT_GRAVEL => &["footstep_gravel"],
+                    _ => &["footstep_concrete"],
                 };
-                if let Some(cid) = self.clip_id(slug)
-                    && self.clips.contains_key(&cid)
-                {
-                    return (SoundKind::AssetClip(cid), AudioBus::Sfx, 0.06);
+                for slug in slugs {
+                    if let Some(cid) = self.clip_id(slug)
+                        && self.clips.contains_key(&cid)
+                    {
+                        return (SoundKind::AssetClip(cid), AudioBus::Sfx, 0.06);
+                    }
                 }
                 (kind, AudioBus::Sfx, 0.05)
             }
@@ -1281,6 +1286,7 @@ fn synth_voice_sample(
         SoundKind::Footstep(m) => {
             let (freq, crisp) = match m {
                 mat::CARPET => (95.0, 0.15),
+                mat::GRASS_TURF => (85.0, 0.12),
                 mat::BRUSHED_STEEL | mat::RUSTED_IRON | mat::DIAMOND_PLATE => (210.0, 0.55),
                 mat::WOOD_PLANKS | mat::PARQUET_WOOD | mat::DARK_WALNUT => (140.0, 0.30),
                 _ => (155.0, 0.42),
@@ -1634,7 +1640,7 @@ mod tests {
     #[test]
     fn audio_center_plays_music_crossfades_and_mixes_buses() {
         let mut ac = AudioCenter::builtin_starter(22_050);
-        assert_eq!(ac.entries().len(), 64);
+        assert_eq!(ac.entries().len(), 65);
         assert!(ac.play_music("track_helios_cyber_pulse", 0.0));
         assert!(ac.set_ambience("ambient_reactor_drone", 0.0));
         ac.trigger(SoundCue {
