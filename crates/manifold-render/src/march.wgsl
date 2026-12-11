@@ -25,6 +25,8 @@ const WALK_MESH_BVH: u32 = 2u;
 
 // `manifold_assets::INST_FLAG_VIEWMODEL`: tested only by primary rays in the camera's cell.
 const INST_FLAG_VIEWMODEL: u32 = 8u;
+// `manifold_assets::INST_FLAG_NO_SHADOW`: skipped by shadow rays (area lights and the sun).
+const INST_FLAG_NO_SHADOW: u32 = 16u;
 // `manifold_assets::VIEW_MODEL_REACH`: view-model hits this close to the eye win over walls.
 const VIEW_MODEL_REACH: f32 = 1.5;
 // `mode_flags.w` bit: the frame has view-model instances.

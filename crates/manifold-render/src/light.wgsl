@@ -896,7 +896,9 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
         inst_cursor = inst_cursor + 1u;
         let limit_t = min(cur_step.best_t, max(r_tmax - r_t, 0.0));
         // View models exist only for the camera's primary rays: no shadow, reflection or GI.
+        // Instances that cast no shadow are skipped by shadow jobs only.
         if ((inst.inst_info.z & INST_FLAG_VIEWMODEL) == 0u
+            && !(is_shadow && (inst.inst_info.z & INST_FLAG_NO_SHADOW) != 0u)
             && ray_aabb_overlap(r_o, r_d, inst.cell_aabb_min, inst.cell_aabb_max, limit_t)) {
           active_inst = idx;
           bvh_node = inst.bvh_root;
