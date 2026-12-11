@@ -1,0 +1,6 @@
+# Commits that only reformat code, skipped by `git blame --ignore-revs-file .git-blame-ignore-revs`
+# (or once per clone: `git config blame.ignoreRevsFile .git-blame-ignore-revs`; GitHub's blame view
+# reads this file by itself).
+
+# cargo fmt --all with rustfmt.toml over every engine crate and template (#81)
+f3ee2fcfd9515f1c448d56a5009797593bd85567
