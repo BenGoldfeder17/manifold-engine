@@ -54,6 +54,10 @@ pub struct AppOptions {
     /// Folder holding the game's assets (`config/controls.toml`, `audio/`, `music/`, ...).
     /// `None` means search for it; see [`find_assets_dir`].
     pub assets_dir: Option<PathBuf>,
+    /// `--` flags on the command line that the app does not know and the game did not declare
+    /// (see [`AppOptions::from_args_with`]), in the order given. Each was reported on stderr and
+    /// ignored. Empty by default.
+    pub unknown_flags: Vec<String>,
     /// Open the window borderless fullscreen on the current monitor (`--fullscreen`;
     /// `--windowed` turns it off again). `F11` still toggles it at runtime, and the renderer
     /// takes its size from the window, so `initial_size` only matters in a window.
@@ -77,6 +81,7 @@ impl Default for AppOptions {
             render_config: RenderConfig::default(),
             headless_shot: None,
             assets_dir: None,
+            unknown_flags: Vec::new(),
             fullscreen: false,
             local_players: 1,
             split: SplitDirection::Horizontal,
@@ -140,19 +145,87 @@ pub fn split_screen_rects(players: usize, size: (u32, u32), split: SplitDirectio
     }
 }
 
+/// The flags [`AppOptions::from_args`] understands. Every other `--` flag is reported as unknown
+/// unless the game declares it with [`AppOptions::from_args_with`]. A flag added to the parser
+/// must be added here too (a value flag missing from this list is not warned about when its
+/// value is missing).
+pub const APP_FLAGS: &[&str] = &[
+    "--fullscreen", "--windowed", "--headless-shot", "--assets", "--players", "--split", "--size",
+    "--backend", "--quality",
+];
+
+/// Whether `flag` is one of [`APP_FLAGS`] (exactly; `--size=800x600` is not).
+pub fn is_known_app_flag(flag: &str) -> bool {
+    APP_FLAGS.contains(&flag)
+}
+
+/// Edit distance (insertions, deletions, substitutions) between two short strings.
+fn levenshtein(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut cur = vec![i + 1; b.len() + 1];
+        for (j, &cb) in b.iter().enumerate() {
+            cur[j + 1] = (prev[j] + usize::from(ca != cb)).min(prev[j + 1] + 1).min(cur[j] + 1);
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
+/// The ` (did you mean ...)` part of an unknown-flag warning: the app or game flag nearest to
+/// `flag` (compared on the part before an `=`) within an edit distance of 2, or nothing.
+fn unknown_flag_hint(flag: &str, game_flags: &[&str]) -> String {
+    let (name, has_value) = match flag.split_once('=') {
+        Some((name, _)) => (name, true),
+        None => (flag, false),
+    };
+    let nearest = APP_FLAGS
+        .iter()
+        .chain(game_flags)
+        .map(|known| (levenshtein(name, known), *known))
+        .filter(|&(d, _)| d <= 2)
+        .min_by_key(|&(d, _)| d);
+    match nearest {
+        Some((_, known)) if has_value && matches!(known, "--fullscreen" | "--windowed") => {
+            format!(" (did you mean '{known}'? it takes no value)")
+        }
+        Some((_, known)) if has_value => {
+            format!(" (did you mean '{known}'? put the value after a space, not '=')")
+        }
+        Some((_, known)) => format!(" (did you mean '{known}'?)"),
+        None => String::new(),
+    }
+}
+
 impl AppOptions {
     /// Parse `--headless-shot <path>`, `--size WxH`, `--backend vulkan|dx12|metal`, `--quality`,
     /// `--assets <dir>`, `--players N`, `--split horizontal|vertical` and `--fullscreen` /
     /// `--windowed` (the last one given wins) from
     /// `std::env::args()`. Values that cannot be parsed are reported on stderr and the default
-    /// is kept.
+    /// is kept. Any other `--` flag is reported on stderr (with the nearest known flag when it
+    /// looks like a typo), listed in [`AppOptions::unknown_flags`] and ignored; a game that reads
+    /// flags of its own from the same command line declares them with
+    /// [`AppOptions::from_env_args_with`]. A bare `--` ends parsing: nothing after it is read.
     pub fn from_env_args() -> Self {
+        Self::from_env_args_with(&[])
+    }
+
+    /// [`AppOptions::from_env_args`] for a game that reads its own flags from the same command
+    /// line: `game_flags` (e.g. `&["--demo-shot", "--at"]`) are not reported as unknown, and a
+    /// value after one (a token not starting with `--`) is skipped too.
+    pub fn from_env_args_with(game_flags: &[&str]) -> Self {
         let args: Vec<String> = std::env::args().skip(1).collect();
-        Self::from_args(&args)
+        Self::from_args_with(&args, game_flags)
     }
 
     /// Same as [`AppOptions::from_env_args`] for an explicit argument list.
     pub fn from_args(args: &[String]) -> Self {
+        Self::from_args_with(args, &[])
+    }
+
+    /// Same as [`AppOptions::from_env_args_with`] for an explicit argument list.
+    pub fn from_args_with(args: &[String], game_flags: &[&str]) -> Self {
         let mut opts = Self::default();
         let mut i = 0;
         while i < args.len() {
@@ -218,6 +291,22 @@ impl AppOptions {
                         }
                     };
                     i += 1;
+                }
+                ("--", _) => break,
+                (flag, None) if is_known_app_flag(flag) => {
+                    eprintln!("manifold-app: {flag} needs a value; it is ignored");
+                }
+                (flag, value) if game_flags.contains(&flag) => {
+                    if value.is_some_and(|v| !v.starts_with("--")) {
+                        i += 1;
+                    }
+                }
+                (flag, _) if flag.starts_with("--") => {
+                    let hint = unknown_flag_hint(flag, game_flags);
+                    eprintln!(
+                        "manifold-app: unknown flag '{flag}'{hint}; it is ignored (games declare their own flags with AppOptions::from_args_with)"
+                    );
+                    opts.unknown_flags.push(flag.to_string());
                 }
                 _ => {}
             }
