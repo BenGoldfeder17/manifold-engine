@@ -50,6 +50,7 @@ impl WorldBuilder {
     }
 
     /// Symmetric portal gluing with optional orientation-reversing `flip` and vertical lift `dz`.
+    #[allow(clippy::too_many_arguments)]
     pub fn link_ex(
         &mut self,
         a: CellId,
