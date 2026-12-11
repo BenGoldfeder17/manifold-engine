@@ -989,6 +989,8 @@ pub struct GameSession {
     /// Problems found while building the session (constraints that could not be bound, entities
     /// placed in cells that do not exist). The session still runs.
     pub setup_warnings: Vec<String>,
+    /// See [`GameSession::world_generation`].
+    world_generation: u64,
     /// `(mesh, clip)` names already reported as unknown.
     warned_anim_clips: BTreeSet<(String, String)>,
     /// Placed decals (what the renderer draws, fades applied) and their bookkeeping, same order.
@@ -1128,6 +1130,7 @@ impl GameSession {
             throw_cooldown: 0.0,
             queued_positional_sfx: Vec::new(),
             setup_warnings: Vec::new(),
+            world_generation: 1,
             warned_anim_clips: BTreeSet::new(),
             placed_decals: Vec::new(),
             placed_decal_meta: Vec::new(),
@@ -1758,6 +1761,35 @@ impl GameSession {
                 self.pending_dirty_cells.push(c);
             }
         }
+    }
+
+    /// Counter that `replace_world` increments (1 for a new session). The default
+    /// `ManifoldGame::world_generation` returns it.
+    pub fn world_generation(&self) -> u64 {
+        self.world_generation
+    }
+
+    /// Replace the world: a new session for `world` with this session's `AssetRegistry` moved in
+    /// (not cloned) and the same number of local guests (standing next to the new spawn), then
+    /// `world_generation()` + 1. Lighting is baked for the new world; player, actors, NPCs,
+    /// physics, HUD (`session.hud`, including its panel switches) and every setting are those of
+    /// `GameSession::new`. Call it from `ManifoldGame::before_step` or `on_tick`: the app then
+    /// notices the new generation at the end of the frame, calls `on_level_loaded` and re-uploads
+    /// everything to the GPU. Called from anywhere else (a window event, a menu callback), the GPU
+    /// re-upload still happens at the next render, but `on_level_loaded` is not called.
+    pub fn replace_world(&mut self, world: World, post_profile: PostProfile) {
+        let assets = std::mem::replace(&mut self.assets, AssetRegistry::empty());
+        let guests = self.guests.len();
+        let generation = self.world_generation;
+        let mut fresh = GameSession::new(world, assets, post_profile);
+        for i in 1..=guests {
+            let spawn = fresh.default_guest_spawn(i);
+            if fresh.add_guest(spawn).is_err() {
+                break;
+            }
+        }
+        fresh.world_generation = generation.wrapping_add(1);
+        *self = fresh;
     }
 
     fn refresh_cells_into(&mut self, cells: &[CellId], dirty_cells: &mut Vec<CellId>) {
@@ -4456,9 +4488,12 @@ pub trait ManifoldGame {
     /// Called after [`ManifoldGame::world_generation`] changes: a level was loaded, restored
     /// from a checkpoint or hot-reloaded, and [`ManifoldGame::session`] is now a new session.
     fn on_level_loaded(&mut self) {}
-    /// Monotonically increasing counter incremented whenever the underlying `World` is replaced or hot-reloaded.
+    /// Changes whenever the session's world is replaced (see [`GameSession::replace_world`]); a
+    /// game that builds new sessions itself returns its own counter (and should add the session's
+    /// if it also calls `replace_world`). The app calls [`ManifoldGame::on_level_loaded`] and
+    /// uploads the whole world to the GPU again when it changes.
     fn world_generation(&self) -> u64 {
-        1
+        self.session().world_generation()
     }
     /// Synchronize level music, ambient beds, queued sounds and the score (music states,
     /// parameters, stingers, game-event sounds, bindings, emitters; see [`session_audio`])
