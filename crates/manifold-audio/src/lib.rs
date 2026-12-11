@@ -655,13 +655,22 @@ impl AudioCenter {
     /// [`AudioCenter::load_from_dirs`]): an entry replaces the one of the same slug; an entry
     /// whose clip id another slug already uses moves to a free id, with a load error naming both
     /// slugs, so neither plays the other's file.
+    ///
+    /// Clashes are judged against the catalog as it is after the merge, so the order of the
+    /// lines does not matter: a slug that `entries` re-declares gives up its old id and owns
+    /// nothing (a catalog may move `a` to another id and give `a`'s old id to `b`, or swap two
+    /// ids).
     fn merge_catalog_entries(&mut self, entries: &[AudioAssetEntry], dir: &Path) {
         let mut clashing = Vec::new();
+        let mut kept = Vec::new();
         for e in entries {
             match self.clip_owner(e.clip_id) {
-                Some(owner) if owner != e.id => clashing.push((e.clone(), owner)),
-                _ => self.replace_entry(e.clone()),
+                Some(owner) if !entries.iter().any(|r| r.id == owner) => clashing.push((e.clone(), owner)),
+                _ => kept.push(e.clone()),
             }
+        }
+        for e in kept {
+            self.replace_entry(e);
         }
         // Free ids are taken after the rest of this catalog is in, so none of its ids is taken.
         for (mut e, owner) in clashing {

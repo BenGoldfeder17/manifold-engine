@@ -107,6 +107,47 @@ fn catalogs_are_merged() {
     assert_eq!(ids.len(), n, "duplicate clip ids");
 }
 
+/// An earlier catalog that moves a slug to another id may give the freed id to another slug:
+/// clashes are judged against the catalog as it is after the merge, whatever the line order.
+#[test]
+fn clip_id_clash_does_not_depend_on_line_order() {
+    for b_first in [true, false] {
+        let root = temp_dir(if b_first { "order_b" } else { "order_a" });
+        let (game, engine) = (root.join("game"), root.join("engine"));
+        write_tone(&engine, "audio/a.wav", 0.4);
+        write_tone(&game, "audio/b.wav", 0.2);
+        write_catalog(&engine, 0.8, vec![entry("a", 300, "audio/a.wav")]);
+        // The game moves a to 302 and gives the freed 300 to its new slug b.
+        let (a, b) = (entry("a", 302, "audio/a.wav"), entry("b", 300, "audio/b.wav"));
+        write_catalog(&game, 0.8, if b_first { vec![b, a] } else { vec![a, b] });
+        let ac = AudioCenter::load_from_dirs(&[game.clone(), engine.clone()], SR);
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!((ac.clip_id("a"), ac.clip_id("b")), (Some(302), Some(300)), "b_first={b_first}");
+        assert!(ac.load_errors().is_empty(), "b_first={b_first}: {:?}", ac.load_errors());
+        assert!((secs(&ac, "a") - 0.4).abs() < 0.01, "b_first={b_first}: a plays its own clip");
+        assert!((secs(&ac, "b") - 0.2).abs() < 0.01, "b_first={b_first}: b plays its own clip");
+    }
+}
+
+/// A game catalog that swaps the ids of two engine slugs is not a clash.
+#[test]
+fn swapped_clip_ids_are_not_a_clash() {
+    let root = temp_dir("swap");
+    let (game, engine) = (root.join("game"), root.join("engine"));
+    write_tone(&engine, "audio/a.wav", 0.4);
+    write_tone(&engine, "audio/b.wav", 0.2);
+    write_catalog(&engine, 0.8, vec![entry("a", 300, "audio/a.wav"), entry("b", 301, "audio/b.wav")]);
+    write_catalog(&game, 0.8, vec![entry("a", 301, "audio/a.wav"), entry("b", 300, "audio/b.wav")]);
+    let ac = AudioCenter::load_from_dirs(&[game.clone(), engine.clone()], SR);
+    let _ = fs::remove_dir_all(&root);
+
+    assert_eq!((ac.clip_id("a"), ac.clip_id("b")), (Some(301), Some(300)));
+    assert!(ac.load_errors().is_empty(), "{:?}", ac.load_errors());
+    assert!((secs(&ac, "a") - 0.4).abs() < 0.01, "a plays its own clip");
+    assert!((secs(&ac, "b") - 0.2).abs() < 0.01, "b plays its own clip");
+}
+
 #[test]
 fn missing_only_when_no_folder_has_it() {
     let root = temp_dir("missing");
