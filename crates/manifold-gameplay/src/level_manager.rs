@@ -519,6 +519,20 @@ impl LevelManager {
         &mut self.session
     }
 
+    /// The registry every new session of this manager is cloned from; material overrides set
+    /// here reach every later level, reload and checkpoint restore; the current session has its
+    /// own copy.
+    pub fn assets(&self) -> &AssetRegistry {
+        &self.assets
+    }
+
+    /// The registry every new session of this manager is cloned from; material overrides set
+    /// here reach every later level, reload and checkpoint restore; the current session has its
+    /// own copy (set an override on both to see it now and keep it).
+    pub fn assets_mut(&mut self) -> &mut AssetRegistry {
+        &mut self.assets
+    }
+
     pub fn world_generation(&self) -> u64 {
         self.world_generation
     }
