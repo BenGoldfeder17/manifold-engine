@@ -75,7 +75,7 @@ jobs:
         shell: bash
         run: |
           cargo run -p manifold-cli -- new ci-game --mode non_euclidean
-          cargo check -p ci-game
+          (cd games/ci-game && cargo check)
 
   website-build:
     name: Build manifoldengine.dev Website
