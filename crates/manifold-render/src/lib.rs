@@ -24,7 +24,8 @@ pub use debug_cpu::{render_cpu_preview_png, render_unfolded_map_png};
 pub use device::{
     BackendPreference, GpuAdapterReport, GpuContext, SOFTWARE_GPU_ENV, SoftwareGpuPolicy,
     TEXTURE_LAYERS_ENV, build_adapter_report, check_adapter_kind, create_headless_context,
-    create_headless_context_with_texture_layers, enumerate_adapters, request_adapter,
+    create_headless_context_with_storage_limit, create_headless_context_with_texture_layers,
+    enumerate_adapters, request_adapter,
     request_adapter_with_policy, required_limits, texture_layers_to_request,
 };
 pub use manifold_upscale::{ActiveUpscaler, GpuVendor, QualityPreset, UpscaleMode};
@@ -595,6 +596,9 @@ pub struct Renderer {
     /// Scratch copy of the frame's instances, sorted by cell before upload.
     mesh_insts_sorted: Vec<GpuMeshInst>,
     warned_mesh_limits: bool,
+    /// Mesh instances left out of the last frame because the frame did not fit the buffers.
+    dropped_mesh_instances: usize,
+    warned_mesh_drop: bool,
     mesh_tex_view: wgpu::TextureView,
     /// The mesh texture array, its layer capacity, and how many layers of the registry's list are
     /// in it (for [`Renderer::append_mesh_textures`]).
@@ -1065,6 +1069,8 @@ impl Renderer {
             mesh_insts_cap: 1,
             mesh_insts_sorted: Vec::new(),
             warned_mesh_limits: false,
+            dropped_mesh_instances: 0,
+            warned_mesh_drop: false,
             mesh_tex_view,
             mesh_tex: None,
             mesh_tex_capacity: 0,
@@ -1113,7 +1119,8 @@ impl Renderer {
 
     /// Upload a level's packed cells. An empty slice clears the level (every ray then misses);
     /// a level above [`MAX_SHADED_CELLS`] is uploaded but triggers a warning, since the G-buffer
-    /// stores 16-bit cell ids and higher cells would shade with another cell's data.
+    /// stores 16-bit cell ids and higher cells would shade with another cell's data. Cells past
+    /// what one storage binding of the device holds are left out with a warning.
     pub fn upload_cells(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, cells: &[GpuCell]) {
         self.prev_camera = None;
         if cells.is_empty() {
@@ -1123,6 +1130,16 @@ impl Renderer {
         if let Some(msg) = cell_count_warning(cells.len()) {
             eprintln!("manifold-render: warning: {msg}");
         }
+        // One storage binding holds the whole level; cells past it are not uploaded.
+        let max_cells = storage_max_elems::<GpuCell>(device);
+        if cells.len() > max_cells {
+            eprintln!(
+                "manifold-render: warning: level has {} cells but this GPU binds at most {max_cells}; \
+                 cells {max_cells}.. are not uploaded",
+                cells.len()
+            );
+        }
+        let cells = &cells[..cells.len().min(max_cells)];
         self.cell_count = cells.len() as u32;
         upload_dynamic_storage(
             device,
@@ -1131,6 +1148,7 @@ impl Renderer {
             &mut self.cells_buf,
             &mut self.cells_cap,
             cells,
+            max_cells,
         );
     }
 
@@ -1421,6 +1439,7 @@ impl Renderer {
             &mut self.decal_rects_buf,
             &mut self.decal_rects_cap,
             &self.decal_records,
+            storage_max_elems::<DecalRecordGpu>(device),
         );
         self.vfx_atlas_revision = Some(assets.vfx_revision());
     }
@@ -1451,6 +1470,7 @@ impl Renderer {
             &mut self.decal_rects_buf,
             &mut self.decal_rects_cap,
             &self.decal_records,
+            storage_max_elems::<DecalRecordGpu>(device),
         );
         dropped
     }
@@ -1488,6 +1508,16 @@ impl Renderer {
     /// (`GameSession::build_visual_entities` lists VFX particles last).
     pub fn dropped_sprites(&self) -> usize {
         self.dropped_sprites
+    }
+
+    /// Mesh instances left out of the last frame: a frame whose triangles, BVH nodes or
+    /// instances do not fit one storage binding of this device (or exceed
+    /// [`manifold_assets::MAX_FRAME_TRIS`] / [`manifold_assets::MAX_FRAME_INSTANCES`]) loses its
+    /// last instances ([`MeshGpuFrame::truncate_to_fit`]), so put the meshes that matter most
+    /// first (`GameSession::build_visual_entities_for_view` places NPCs, then actors in list
+    /// order). Zero when the whole frame fitted.
+    pub fn dropped_mesh_instances(&self) -> usize {
+        self.dropped_mesh_instances
     }
 
     pub fn active_upscaler(&self) -> ActiveUpscaler {
@@ -1564,9 +1594,37 @@ impl Renderer {
         }
 
         let mut has_view_model = false;
-        let mesh_inst_count = if let Some(mf) = scene.meshes
-            && !mf.is_empty()
+        self.dropped_mesh_instances = 0;
+        let mesh_inst_count = if let Some(full) = scene.meshes
+            && !full.is_empty()
         {
+            // A frame that does not fit one storage binding per buffer (or the G-buffer's
+            // instance and triangle limits) loses its last instances; the normal path uses the
+            // frame as it is, without a copy.
+            let cap_n = storage_max_elems::<GpuBvhNode>(device);
+            let cap_t = storage_max_elems::<GpuMeshTri>(device).min(manifold_assets::MAX_FRAME_TRIS);
+            let cap_i = storage_max_elems::<GpuMeshInst>(device).min(manifold_assets::MAX_FRAME_INSTANCES);
+            let trimmed;
+            let mf = if full.nodes.len() > cap_n || full.tris.len() > cap_t || full.instances.len() > cap_i {
+                let mut t = full.clone();
+                let dropped = t.truncate_to_fit(cap_n, cap_t, cap_i);
+                if dropped > 0 && !self.warned_mesh_drop {
+                    self.warned_mesh_drop = true;
+                    eprintln!(
+                        "manifold-render: warning: {dropped} mesh instance(s) dropped this frame: the frame needs \
+                         {} triangles / {} nodes / {} instances but at most {cap_t} / {cap_n} / {cap_i} fit on this GPU \
+                         (warned once)",
+                        full.tris.len(),
+                        full.nodes.len(),
+                        full.instances.len()
+                    );
+                }
+                self.dropped_mesh_instances = dropped;
+                trimmed = t;
+                &trimmed
+            } else {
+                full
+            };
             upload_dynamic_storage(
                 device,
                 queue,
@@ -1574,6 +1632,7 @@ impl Renderer {
                 &mut self.mesh_nodes_buf,
                 &mut self.mesh_nodes_cap,
                 &mf.nodes,
+                cap_n,
             );
             upload_dynamic_storage(
                 device,
@@ -1582,9 +1641,10 @@ impl Renderer {
                 &mut self.mesh_tris_buf,
                 &mut self.mesh_tris_cap,
                 &mf.tris,
+                cap_t,
             );
             if !self.warned_mesh_limits {
-                let problems = mf.limit_warnings();
+                let problems = full.limit_warnings();
                 if !problems.is_empty() {
                     self.warned_mesh_limits = true;
                     for p in problems {
@@ -1602,6 +1662,7 @@ impl Renderer {
                 &mut self.mesh_insts_buf,
                 &mut self.mesh_insts_cap,
                 &self.mesh_insts_sorted,
+                cap_i,
             );
             mf.instances.len() as u32
         } else {
@@ -2681,6 +2742,17 @@ fn mesh_inst_lower_bound(insts: &[GpuMeshInst], cell: u32) -> usize {
     lo
 }
 
+/// Most elements of `T` one storage-buffer binding of `device` can hold (its
+/// `max_storage_buffer_binding_size`, and `max_buffer_size`, over the element size).
+fn storage_max_elems<T>(device: &wgpu::Device) -> usize {
+    let limits = device.limits();
+    let bytes = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
+    usize::try_from(bytes / std::mem::size_of::<T>() as u64).unwrap_or(usize::MAX)
+}
+
+/// Write `data` to the storage buffer `buf` (bound whole), growing it by doubling when it is too
+/// small, but never past `max_elems` elements (from [`storage_max_elems`]): at most the first
+/// `max_elems` elements are uploaded, so a caller that must not be truncated checks first.
 fn upload_dynamic_storage<T: Pod>(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -2688,7 +2760,10 @@ fn upload_dynamic_storage<T: Pod>(
     buf: &mut wgpu::Buffer,
     cap: &mut usize,
     data: &[T],
+    max_elems: usize,
 ) {
+    let max_elems = max_elems.max(1);
+    let data = &data[..data.len().min(max_elems)];
     if data.is_empty() {
         return;
     }
@@ -2697,6 +2772,7 @@ fn upload_dynamic_storage<T: Pod>(
         while new_cap < data.len() {
             new_cap = new_cap.saturating_mul(2);
         }
+        let new_cap = new_cap.min(max_elems);
         *buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label),
             size: (new_cap * std::mem::size_of::<T>()).max(16) as u64,
