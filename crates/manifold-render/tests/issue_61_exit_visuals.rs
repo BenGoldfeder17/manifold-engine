@@ -7,8 +7,8 @@ use manifold_core::consts::EYE;
 use manifold_core::gpu::{LightBake, pack_cells};
 use manifold_core::view::Camera;
 use manifold_render::{
-    BackendPreference, DebugView, FrameScene, GpuContext, RayQuality, RenderConfig, Renderer,
-    UpscaleMode, create_headless_context,
+    BackendPreference, DebugView, FrameScene, GpuContext, RayQuality, RenderConfig, Renderer, UpscaleMode,
+    create_headless_context,
 };
 
 const W: u32 = 320;
@@ -23,9 +23,7 @@ const CAM_LOCAL_X: f32 = 0.2;
 /// `exit` as its extra keys (e.g. `visuals = {..}`). The camera looks east at that wall.
 fn blueprint(wall_mat: &str, exit: Option<&str>) -> String {
     let exit = match exit {
-        Some(extra) => format!(
-            "[[exits]]\nroom = \"r\"\nside = \"east\"\noffset = 1\nexit_sign = false\n{extra}\n"
-        ),
+        Some(extra) => format!("[[exits]]\nroom = \"r\"\nside = \"east\"\noffset = 1\nexit_sign = false\n{extra}\n"),
         None => String::new(),
     };
     format!(
@@ -56,9 +54,7 @@ light_every = 1
 }
 
 fn render(ctx: &GpuContext, debug_view: DebugView, src: &str) -> Vec<u8> {
-    let world = LevelBlueprint::from_toml_str(src)
-        .and_then(|b| b.compile())
-        .expect("test blueprint compiles");
+    let world = LevelBlueprint::from_toml_str(src).and_then(|b| b.compile()).expect("test blueprint compiles");
     let cells = pack_cells(&world, &LightBake::flat(world.len(), 0.35));
     let cfg = RenderConfig {
         // `Low` traces shadows only, so a change can only come from the surface itself.
@@ -68,13 +64,7 @@ fn render(ctx: &GpuContext, debug_view: DebugView, src: &str) -> Vec<u8> {
         debug_view,
         ..RenderConfig::default()
     };
-    let mut r = Renderer::new(
-        &ctx.device,
-        &ctx.queue,
-        &ctx.info,
-        wgpu::TextureFormat::Rgba8Unorm,
-        cfg,
-    );
+    let mut r = Renderer::new(&ctx.device, &ctx.queue, &ctx.info, wgpu::TextureFormat::Rgba8Unorm, cfg);
     r.upload_cells(&ctx.device, &ctx.queue, &cells);
     let sp = world.meta.spawn;
     assert!((sp.x - CAM_LOCAL_X).abs() < 1.0e-4 && (sp.y - 0.5).abs() < 1.0e-4, "spawn {sp:?}");
@@ -86,13 +76,8 @@ fn render(ctx: &GpuContext, debug_view: DebugView, src: &str) -> Vec<u8> {
         fov_y: FOV_Y_DEG.to_radians(),
         ..Camera::default()
     };
-    let scene = FrameScene {
-        world: Some(&world),
-        camera,
-        fog_density: 0.0,
-        reset_history: true,
-        ..FrameScene::default()
-    };
+    let scene =
+        FrameScene { world: Some(&world), camera, fog_density: 0.0, reset_history: true, ..FrameScene::default() };
     r.render_to_rgba8(&ctx.device, &ctx.queue, &scene).0
 }
 
@@ -182,9 +167,6 @@ fn exit_panel_frame_is_a_border() {
     // The panel's interior, from its centre to 0.1 inside each side: unchanged.
     for x in panel_column(o.f1 - 0.1)..=panel_column(o.f0 + 0.1) {
         let (p, q) = (px(&plain, x, y), px(&tinted, x, y));
-        assert!(
-            (0..3).all(|c| p[c].abs_diff(q[c]) <= 3),
-            "panel interior at ({x},{y}) changed: {p:?} -> {q:?}"
-        );
+        assert!((0..3).all(|c| p[c].abs_diff(q[c]) <= 3), "panel interior at ({x},{y}) changed: {p:?} -> {q:?}");
     }
 }

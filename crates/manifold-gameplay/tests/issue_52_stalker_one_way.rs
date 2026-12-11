@@ -13,8 +13,7 @@ const DT: f32 = 1.0 / 60.0;
 
 /// One open-sky 1x1 room (walled on all four sides until linked).
 fn room(b: &mut WorldBuilder) -> CellId {
-    b.euclidean_room(1, 1, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0)
-        .at(0, 0)
+    b.euclidean_room(1, 1, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0).at(0, 0)
 }
 
 /// A session on `world` with the player standing at the centre of `player_cell` facing west, and
@@ -112,8 +111,8 @@ fn stalker_still_walks_ordinary_doors() {
 #[test]
 fn stalker_steps_into_a_prop_cell_to_reach_a_seen_player() {
     use manifold_core::consts::prop;
-    use manifold_core::view::GameStatus;
     use manifold_core::validate::can_walk;
+    use manifold_core::view::GameStatus;
     use manifold_gameplay::AiBehaviorState;
 
     let mut b = WorldBuilder::new();
@@ -165,17 +164,10 @@ fn rack_room(
     b.cell_mut(c).prop_seed = 0;
     let mut world = b.finish(LevelMeta::default());
     assert!(!can_walk(&world, n, 3), "can_walk refuses N -> C");
-    assert!(
-        !clear_line(&world, s_cell, [0.5, 0.5, 0.7], [0.5, 2.5, 0.7]),
-        "the rack hides the player"
-    );
+    assert!(!clear_line(&world, s_cell, [0.5, 0.5, 0.7], [0.5, 2.5, 0.7]), "the rack hides the player");
     world.meta.spawn = Pose::new(s_cell, 0.5, 0.5, std::f32::consts::FRAC_PI_2);
     let mut s = GameSession::new(world, AssetRegistry::builtin_starter(), PostProfile::CleanModern);
-    let mut def = ActorSpawnDef::new(
-        "hunter",
-        "stalker_ai",
-        Pose::new(n, 0.5, 0.5, -std::f32::consts::FRAC_PI_2),
-    );
+    let mut def = ActorSpawnDef::new("hunter", "stalker_ai", Pose::new(n, 0.5, 0.5, -std::f32::consts::FRAC_PI_2));
     def.stalker = tuning;
     let i = s.spawn_actor_from_def(&def);
     if investigate {
@@ -194,25 +186,13 @@ fn rack_room(
 /// A prop cell is entered only when it is the goal: on the way through, the route goes round it.
 #[test]
 fn investigating_stalker_goes_round_a_rack_on_its_route() {
-    let (status, state, pose) =
-        rack_room(manifold_core::world::StalkerTuning::default(), true);
-    assert_eq!(
-        status,
-        manifold_core::view::GameStatus::GameOver,
-        "state {state:?}, pose {pose:?}"
-    );
+    let (status, state, pose) = rack_room(manifold_core::world::StalkerTuning::default(), true);
+    assert_eq!(status, manifold_core::view::GameStatus::GameOver, "state {state:?}, pose {pose:?}");
 }
 
 #[test]
 fn omniscient_stalker_goes_round_a_rack_on_its_route() {
-    let t = manifold_core::world::StalkerTuning {
-        omniscient: true,
-        ..manifold_core::world::StalkerTuning::default()
-    };
+    let t = manifold_core::world::StalkerTuning { omniscient: true, ..manifold_core::world::StalkerTuning::default() };
     let (status, state, pose) = rack_room(t, false);
-    assert_eq!(
-        status,
-        manifold_core::view::GameStatus::GameOver,
-        "state {state:?}, pose {pose:?}"
-    );
+    assert_eq!(status, manifold_core::view::GameStatus::GameOver, "state {state:?}, pose {pose:?}");
 }

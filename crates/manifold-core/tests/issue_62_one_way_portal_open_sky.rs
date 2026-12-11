@@ -28,10 +28,9 @@ fn walled_neighbour_face_of_a_one_way_portal_is_not_sky() {
     // face of the seam.
     for case in 1..=2 {
         let (mut world, yard, house) = yard_and_house();
-        let (to, kind) = if case == 1 { ((house.at(2, 2), 1), EdgeKind::Door) } else { ((house.at(1, 1), 0), EdgeKind::Open) };
-        let h = world
-            .glue_runtime_one_way((house.at(0, 1), 2), to, kind)
-            .expect("glue");
+        let (to, kind) =
+            if case == 1 { ((house.at(2, 2), 1), EdgeKind::Door) } else { ((house.at(1, 1), 0), EdgeKind::Open) };
+        let h = world.glue_runtime_one_way((house.at(0, 1), 2), to, kind).expect("glue");
         assert!(!world.cell(yard.at(3, 1)).edges[0].linked(), "case {case}: the seam's yard face is walled");
         assert!(!open_boundary_edge(world.cell(yard.at(3, 1)), 0), "case {case}: and not the world's edge");
         let hit = march(&world, yard.at(1, 1), [0.5, 0.5, 0.5], EAST, 60.0, 64);
@@ -54,9 +53,8 @@ fn one_way_portal_on_the_open_edge_leads_through_until_closed() {
     let open = march(&world, yard.at(1, 2), [0.5, 0.5, 0.5], EAST, 60.0, 64);
     assert_eq!((open.surf, open.cell, open.index), (Surf::Sky, ring.0, ring.1), "{open:?}");
 
-    let h = world
-        .glue_runtime_one_way(ring, (house.at(2, 2), 1), EdgeKind::Door)
-        .expect("glue on the world's open edge");
+    let h =
+        world.glue_runtime_one_way(ring, (house.at(2, 2), 1), EdgeKind::Door).expect("glue on the world's open edge");
     assert!(!open_boundary_edge(world.cell(ring.0), ring.1), "a linked edge is not the world's edge");
     let hit = march(&world, yard.at(1, 2), [0.5, 0.5, 0.5], EAST, 60.0, 64);
     assert_ne!(hit.surf, Surf::Sky, "the ray goes through the portal: {hit:?}");

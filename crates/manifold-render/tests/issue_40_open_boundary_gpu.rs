@@ -57,7 +57,13 @@ fn sun_toward_south(elevation_deg: f32) -> SkySettings {
 }
 
 fn renderer(ctx: &GpuContext, world: &World, quality: RayQuality, size: (u32, u32)) -> Renderer {
-    let cfg = RenderConfig { quality, upscale_mode: UpscaleMode::Bilinear, output_size: size, debug_view: DebugView::None, ..RenderConfig::default() };
+    let cfg = RenderConfig {
+        quality,
+        upscale_mode: UpscaleMode::Bilinear,
+        output_size: size,
+        debug_view: DebugView::None,
+        ..RenderConfig::default()
+    };
     let mut r = Renderer::new(&ctx.device, &ctx.queue, &ctx.info, wgpu::TextureFormat::Rgba8Unorm, cfg);
     r.upload_cells(&ctx.device, &ctx.queue, &pack_cells(world, &LightBake::flat(world.len(), 0.5)));
     r
@@ -76,7 +82,14 @@ fn save(name: &str, img: &[u8]) {
 }
 
 /// Render one `W x H` frame; returns the RGBA image and the G-buffer.
-fn shoot(ctx: &GpuContext, world: &World, quality: RayQuality, cam: Camera, sky: SkySettings, name: &str) -> (Vec<u8>, GBufferReadback) {
+fn shoot(
+    ctx: &GpuContext,
+    world: &World,
+    quality: RayQuality,
+    cam: Camera,
+    sky: SkySettings,
+    name: &str,
+) -> (Vec<u8>, GBufferReadback) {
     let mut r = renderer(ctx, world, quality, (W, H));
     let rgba = r.render_to_rgba8(&ctx.device, &ctx.queue, &scene(world, cam, sky)).0;
     save(&format!("{name}.png"), &rgba);
@@ -102,7 +115,12 @@ fn floor_px(room: &Patch, a: &GBufferReadback, b: &GBufferReadback, rows: std::o
     for y in 0..H {
         for x in 0..W {
             let (sa, sb) = (a.at(x, y), b.at(x, y));
-            if sa.surf == SURF_FLOOR && sb.surf == SURF_FLOOR && sa.cell == sb.cell && room.contains(sa.cell) && rows.contains(&room.xy(sa.cell).1) {
+            if sa.surf == SURF_FLOOR
+                && sb.surf == SURF_FLOOR
+                && sa.cell == sb.cell
+                && room.contains(sa.cell)
+                && rows.contains(&room.xy(sa.cell).1)
+            {
                 out.push((y * W + x) as usize);
             }
         }
@@ -123,7 +141,10 @@ fn boundary_cameras(room: &Patch) -> [(&'static str, Camera); 4] {
         ("looking at the edge", camera(room.at(6, 15), [0.37, 0.41, EYE], NORTH + 0.07, 0.02)),
         ("looking up past the edge", camera(room.at(6, 18), [0.61, 0.33, EYE], NORTH - 0.05, 0.6)),
         ("along the boundary", camera(room.at(0, 3), [0.03, 0.47, EYE], NORTH + 0.03, -0.05)),
-        ("into the north-west corner", camera(room.at(2, 16), [0.43, 0.58, EYE], 0.75 * std::f32::consts::PI + 0.02, 0.1)),
+        (
+            "into the north-west corner",
+            camera(room.at(2, 16), [0.43, 0.58, EYE], 0.75 * std::f32::consts::PI + 0.02, 0.1),
+        ),
     ]
 }
 
@@ -137,7 +158,10 @@ fn agree_on_a_flagged_world() {
         let edge_px = edge_sky_px(&r.read_gbuffer(&ctx.device, &ctx.queue).expect("G-buffer"));
         eprintln!(
             "{name}: {}/{} pixels agree ({:.2}%), max distance delta {:.5}, {edge_px} boundary-sky pixels",
-            rep.matching_pixels, rep.total_pixels, rep.agreement_ratio * 100.0, rep.max_matched_distance_error
+            rep.matching_pixels,
+            rep.total_pixels,
+            rep.agreement_ratio * 100.0,
+            rep.max_matched_distance_error
         );
         assert!(edge_px > 500, "{name}: the view shows too little of the boundary ({edge_px} px)");
         // A hit exactly on a cell side may be given to either cell (CPU and GPU round differently;
@@ -155,30 +179,56 @@ fn cpu_twin_reports_sky_at_the_edge() {
     for flagged in [true, false] {
         let (world, room) = sky_room(12, 20, flagged);
         for (name, cam) in boundary_cameras(&room) {
-            let (_, g) = shoot(&ctx, &world, RayQuality::High, cam, SkySettings::default(), &format!("twin_{}_{flagged}", name.replace(' ', "_")));
+            let (_, g) = shoot(
+                &ctx,
+                &world,
+                RayQuality::High,
+                cam,
+                SkySettings::default(),
+                &format!("twin_{}_{flagged}", name.replace(' ', "_")),
+            );
             // Every pixel: the same surface at the same distance; the cell too, unless the hit lies
             // exactly on a cell side (then either cell is right).
             let (mut same_cell, mut tie) = (0usize, 0usize);
             for py in 0..H {
                 for px in 0..W {
-                    let cpu = trace_primary_with_meshes(&world, &no_meshes, &[], cam.cell, cam.pos, pixel_ray(&cam, px, py), 60.0);
+                    let cpu = trace_primary_with_meshes(
+                        &world,
+                        &no_meshes,
+                        &[],
+                        cam.cell,
+                        cam.pos,
+                        pixel_ray(&cam, px, py),
+                        60.0,
+                    );
                     let s = g.at(px, py);
                     let on_side = [s.pos[0], 1.0 - s.pos[0], s.pos[1], 1.0 - s.pos[1]].iter().any(|v| v.abs() < 1.0e-3);
                     assert!(
-                        cpu.surf == s.surf && (cpu.surf == 0 || (cpu.t - s.t).abs() < 0.02) && (cpu.cell == s.cell || on_side),
+                        cpu.surf == s.surf
+                            && (cpu.surf == 0 || (cpu.t - s.t).abs() < 0.02)
+                            && (cpu.cell == s.cell || on_side),
                         "flagged {flagged}, {name}, pixel ({px}, {py}): CPU twin surf {} cell {} t {}, G-buffer surf {} cell {} t {}",
-                        cpu.surf, cpu.cell, cpu.t, s.surf, s.cell, s.t
+                        cpu.surf,
+                        cpu.cell,
+                        cpu.t,
+                        s.surf,
+                        s.cell,
+                        s.t
                     );
                     if cpu.cell == s.cell { same_cell += 1 } else { tie += 1 }
                 }
             }
-            eprintln!("flagged {flagged}, {name}: {same_cell}/{} pixels agree with the CPU twin, {tie} cell-side ties", W * H);
+            eprintln!(
+                "flagged {flagged}, {name}: {same_cell}/{} pixels agree with the CPU twin, {tie} cell-side ties",
+                W * H
+            );
         }
 
         // The centre ray looking at the north edge ends there: sky with the flag, wall without.
         let cam = camera(room.at(6, 15), [0.5, 0.5, EYE], NORTH, 0.0);
         let (_, g) = shoot(&ctx, &world, RayQuality::High, cam, SkySettings::default(), "twin_centre");
-        let cpu = trace_primary_with_meshes(&world, &no_meshes, &[], cam.cell, cam.pos, pixel_ray(&cam, W / 2, H / 2), 60.0);
+        let cpu =
+            trace_primary_with_meshes(&world, &no_meshes, &[], cam.cell, cam.pos, pixel_ray(&cam, W / 2, H / 2), 60.0);
         let s = g.at(W / 2, H / 2);
         let want = if flagged { SURF_SKY } else { SURF_WALL };
         assert_eq!((cpu.surf, s.surf), (want, want), "flagged {flagged}");
@@ -234,7 +284,10 @@ fn low_sun_lights_the_ground() {
     let (l_plain, l_flagged) = (mean_lum(&plain_img, &px), mean_lum(&flagged_img, &px));
     eprintln!("{} floor px in rows 2-6: unflagged {l_plain:.1}, flagged {l_flagged:.1}", px.len());
     assert!(px.len() > 5000, "too little floor near the camera: {}", px.len());
-    assert!(l_flagged >= 1.5 * l_plain, "the floor near the sun-side edge is not sunlit: flagged {l_flagged:.1}, unflagged {l_plain:.1}");
+    assert!(
+        l_flagged >= 1.5 * l_plain,
+        "the floor near the sun-side edge is not sunlit: flagged {l_flagged:.1}, unflagged {l_plain:.1}"
+    );
 }
 
 #[test]
@@ -274,7 +327,15 @@ fn portal_back_face_stays_a_wall_on_the_gpu() {
     let (_, g) = shoot(&ctx, &world, RayQuality::High, cam, SkySettings::default(), "portal_back_face");
     let s = g.at(W / 2, H / 2);
     assert_eq!((s.surf, s.cell, s.index), (SURF_WALL, back, 2), "{s:?}");
-    let cpu = trace_primary_with_meshes(&world, &MeshGpuFrame::default(), &[], cam.cell, cam.pos, pixel_ray(&cam, W / 2, H / 2), 60.0);
+    let cpu = trace_primary_with_meshes(
+        &world,
+        &MeshGpuFrame::default(),
+        &[],
+        cam.cell,
+        cam.pos,
+        pixel_ray(&cam, W / 2, H / 2),
+        60.0,
+    );
     assert_eq!((cpu.surf, cpu.cell), (SURF_WALL, back), "{cpu:?}");
     let holes = g.samples.iter().filter(|s| s.surf == SURF_SKY && s.cell == back && s.index == 2).count();
     assert_eq!(holes, 0, "{holes} pixels see sky through the back of the portal wall");
@@ -305,7 +366,11 @@ fn no_seam_darkening_along_the_world_edge() {
                 .flat_map(|y| (0..W).map(move |x| (x, y)))
                 .filter(|&(x, y)| {
                     let s = g.at(x, y);
-                    s.surf == SURF_FLOOR && room.contains(s.cell) && room.xy(s.cell).0 == 0 && s.pos[0] >= lo && s.pos[0] <= hi
+                    s.surf == SURF_FLOOR
+                        && room.contains(s.cell)
+                        && room.xy(s.cell).0 == 0
+                        && s.pos[0] >= lo
+                        && s.pos[0] <= hi
                 })
                 .map(|(x, y)| (y * W + x) as usize)
                 .collect()
@@ -313,7 +378,11 @@ fn no_seam_darkening_along_the_world_edge() {
         // Within 0.14 cell of the edge (beyond the slab's WALL_T) against the middle of the cells.
         let (near, mid) = (band(0.07, 0.14), band(0.4, 0.6));
         let (l_near, l_mid) = (mean_lum(&img, &near), mean_lum(&img, &mid));
-        eprintln!("flagged {flagged}: near the edge {} px at {l_near:.1}, mid-cell {} px at {l_mid:.1}", near.len(), mid.len());
+        eprintln!(
+            "flagged {flagged}: near the edge {} px at {l_near:.1}, mid-cell {} px at {l_mid:.1}",
+            near.len(),
+            mid.len()
+        );
         assert!(near.len() > 300 && mid.len() > 300, "too little floor in view: {} / {}", near.len(), mid.len());
         if flagged {
             assert!(l_near >= 0.95 * l_mid, "the floor is darkened along the world's edge: {l_near:.1} vs {l_mid:.1}");
@@ -333,7 +402,13 @@ fn bench_open_sky_repro() {
     let size = (1920u32, 1080u32);
     for flagged in [false, true] {
         let (world, room) = sky_room(12, 20, flagged);
-        let cfg = RenderConfig { quality: RayQuality::High, upscale_mode: UpscaleMode::Auto, output_size: size, debug_view: DebugView::None, ..RenderConfig::default() };
+        let cfg = RenderConfig {
+            quality: RayQuality::High,
+            upscale_mode: UpscaleMode::Auto,
+            output_size: size,
+            debug_view: DebugView::None,
+            ..RenderConfig::default()
+        };
         let mut r = Renderer::new(&ctx.device, &ctx.queue, &ctx.info, wgpu::TextureFormat::Rgba8Unorm, cfg);
         r.upload_cells(&ctx.device, &ctx.queue, &pack_cells(&world, &LightBake::flat(world.len(), 0.5)));
         let tex = ctx.device.create_texture(&wgpu::TextureDescriptor {
@@ -350,7 +425,8 @@ fn bench_open_sky_repro() {
         let mut frame = |f: u32| {
             let cam = camera(room.at(6, 1), [0.5, 0.5, EYE], NORTH + 0.01 * f as f32, -0.05);
             let sc = FrameScene { reset_history: f == 0, ..scene(&world, cam, sun_toward_south(20.0)) };
-            let mut enc = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("issue-40-bench") });
+            let mut enc =
+                ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("issue-40-bench") });
             r.render_frame(&ctx.device, &ctx.queue, &mut enc, &view, &sc);
             ctx.queue.submit([enc.finish()]);
         };
@@ -364,6 +440,9 @@ fn bench_open_sky_repro() {
         }
         ctx.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         let ms = t0.elapsed().as_secs_f64() * 1000.0 / FRAMES as f64;
-        eprintln!("open-sky repro 1920x1080 High, flagged {flagged}: shader compile {:.1} ms, avg frame {ms:.2} ms", r.shader_compile_ms);
+        eprintln!(
+            "open-sky repro 1920x1080 High, flagged {flagged}: shader compile {:.1} ms, avg frame {ms:.2} ms",
+            r.shader_compile_ms
+        );
     }
 }

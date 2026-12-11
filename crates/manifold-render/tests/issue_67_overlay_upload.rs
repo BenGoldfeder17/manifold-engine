@@ -35,24 +35,13 @@ fn rig() -> Option<Rig> {
     };
     let mut b = WorldBuilder::new();
     let room = b.euclidean_room(3, 3, 0.0, CEIL, mat::WHITE_TILE, mat::BRICK, mat::CEIL_TILE, false, 2);
-    let meta = LevelMeta {
-        spawn: Pose::new(room.at(1, 1), 0.5, 0.5, 0.0),
-        ..LevelMeta::default()
-    };
+    let meta = LevelMeta { spawn: Pose::new(room.at(1, 1), 0.5, 0.5, 0.0), ..LevelMeta::default() };
     let world = b.finish(meta);
     let cells = pack_cells(&world, &LightBake::flat(world.len(), 0.35));
-    let cfg = RenderConfig {
-        upscale_mode: UpscaleMode::Bilinear,
-        output_size: (W, H),
-        ..RenderConfig::default()
-    };
+    let cfg = RenderConfig { upscale_mode: UpscaleMode::Bilinear, output_size: (W, H), ..RenderConfig::default() };
     let mut renderer = Renderer::new(&gpu.device, &gpu.queue, &gpu.info, wgpu::TextureFormat::Rgba8Unorm, cfg);
     renderer.upload_cells(&gpu.device, &gpu.queue, &cells);
-    let camera = Camera {
-        cell: room.at(1, 1),
-        pos: [0.5, 0.5, EYE],
-        ..Camera::default()
-    };
+    let camera = Camera { cell: room.at(1, 1), pos: [0.5, 0.5, EYE], ..Camera::default() };
     Some(Rig { gpu, renderer, world, camera })
 }
 

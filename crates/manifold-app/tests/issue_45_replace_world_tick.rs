@@ -14,10 +14,7 @@ use manifold_gameplay::{GameEvent, GameSession, ManifoldGame, PlayerInput};
 fn room_world(w: u32, d: u32) -> World {
     let mut b = WorldBuilder::new();
     let r = b.euclidean_room(w, d, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0);
-    b.finish(LevelMeta {
-        spawn: Pose::new(r.at(0, 0), 0.5, 0.5, 0.0),
-        ..LevelMeta::default()
-    })
+    b.finish(LevelMeta { spawn: Pose::new(r.at(0, 0), 0.5, 0.5, 0.0), ..LevelMeta::default() })
 }
 
 /// Logs its hooks and replaces the world on one tick; `world_generation` is the default.
@@ -67,7 +64,14 @@ fn standard_game_gets_on_level_loaded_after_replace_world() {
     }
     assert_eq!(
         game.log,
-        ["on_tick 1", "on_tick 2", "on_tick 3", "on_level_loaded", "on_tick 4", "on_tick 5"]
+        [
+            "on_tick 1",
+            "on_tick 2",
+            "on_tick 3",
+            "on_level_loaded",
+            "on_tick 4",
+            "on_tick 5"
+        ]
     );
     assert_eq!(game.world_generation(), 2, "the default world_generation follows the session");
     assert_eq!(game.session.world.len(), 12, "the game plays in the new world");

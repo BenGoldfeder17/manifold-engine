@@ -63,7 +63,10 @@ fn play_sfx_at_pitched_queues_the_pitch() {
     assert!(s.play_sfx_at(cells[1], [0.5, 0.5, 0.0], "engine_rev", 1.0));
     assert_eq!(s.queued_positional_sfx.last().unwrap().pitch, 1.0);
     let n = s.queued_positional_sfx.len();
-    assert!(!s.play_sfx_at_pitched(cells[5], [0.5, 0.5, 0.0], "engine_rev", 0.01, 2.0), "a quiet sound 10 cells away is not heard");
+    assert!(
+        !s.play_sfx_at_pitched(cells[5], [0.5, 0.5, 0.0], "engine_rev", 0.01, 2.0),
+        "a quiet sound 10 cells away is not heard"
+    );
     assert!(!s.play_sfx_at_pitched(10_000, [0.5, 0.5, 0.0], "engine_rev", 1.0, 2.0));
     assert_eq!(s.queued_positional_sfx.len(), n);
 }
@@ -110,7 +113,8 @@ fn synced(queue: impl FnOnce(&mut GameSession, &[u32])) -> Vec<f32> {
             for b in AudioBus::ALL {
                 ac.set_bus_volume(b, 1.0);
             }
-            let sine: Vec<f32> = (0..SR).map(|i| (i as f32 / SR as f32 * 440.0 * std::f32::consts::TAU).sin() * 0.3).collect();
+            let sine: Vec<f32> =
+                (0..SR).map(|i| (i as f32 / SR as f32 * 440.0 * std::f32::consts::TAU).sin() * 0.3).collect();
             ac.register_clip(960, AudioClip::from_mono(sine, SR));
             ac.register_entry(AudioAssetEntry {
                 clip_id: 960,
@@ -154,15 +158,23 @@ fn end_and_freq(x: &[f32]) -> (f32, f32) {
 fn sync_audio_plays_the_pitch() {
     let (end, hz) = end_and_freq(&synced(|s, c| assert!(s.play_sfx_at(c[1], [0.5, 0.5, 0.0], "tone", 1.0))));
     assert!((end - 1.0).abs() < 0.01 && (hz - 440.0).abs() < 10.0, "play_sfx_at: {end} s, {hz} Hz");
-    let (end, hz) = end_and_freq(&synced(|s, c| assert!(s.play_sfx_at_pitched(c[1], [0.5, 0.5, 0.0], "tone", 1.0, 2.0))));
+    let (end, hz) =
+        end_and_freq(&synced(|s, c| assert!(s.play_sfx_at_pitched(c[1], [0.5, 0.5, 0.0], "tone", 1.0, 2.0))));
     assert!((end - 0.5).abs() < 0.01 && (hz - 880.0).abs() < 15.0, "play_sfx_at_pitched: {end} s, {hz} Hz");
     let (end, hz) = end_and_freq(&synced(|s, _| s.play_sound_event_pitched("tone", 1.0, 2.0)));
     assert!((end - 0.5).abs() < 0.01 && (hz - 880.0).abs() < 15.0, "play_sound_event_pitched: {end} s, {hz} Hz");
-    let (end, hz) = end_and_freq(&synced(|s, c| assert!(s.play_sound_event_at_pitched(c[1], [0.5, 0.5, 0.0], "tone", 1.0, 2.0))));
+    let (end, hz) =
+        end_and_freq(&synced(|s, c| assert!(s.play_sound_event_at_pitched(c[1], [0.5, 0.5, 0.0], "tone", 1.0, 2.0))));
     assert!((end - 0.5).abs() < 0.01 && (hz - 880.0).abs() < 15.0, "play_sound_event_at_pitched: {end} s, {hz} Hz");
     // A looping emitter at pitch 0.5 plays on past the render at half the frequency.
     let (end, hz) = end_and_freq(&synced(|s, c| {
-        s.add_audio_emitter(AudioEmitterDef { id: "engine".into(), cell: c[0], sound: "tone".into(), pitch: 0.5, ..AudioEmitterDef::default() })
+        s.add_audio_emitter(AudioEmitterDef {
+            id: "engine".into(),
+            cell: c[0],
+            sound: "tone".into(),
+            pitch: 0.5,
+            ..AudioEmitterDef::default()
+        })
     }));
     assert!(end > 1.49 && (hz - 220.0).abs() < 10.0, "emitter: {end} s, {hz} Hz");
 }

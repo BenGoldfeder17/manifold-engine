@@ -24,18 +24,18 @@ mod emitters;
 pub mod palette;
 pub mod score;
 
+pub use authoring::{AudioValidation, PALETTE_TEMPLATE, RenderStats, SCORE_TEMPLATE, TimelineRender};
 pub use center::{
     AudioAssetEntry, AudioBus, AudioCenterCatalog, MusicTrackSpec, builtin_audio_catalog_entries,
     builtin_music_track_specs, encode_stereo_music_wav_22khz,
 };
-pub use authoring::{AudioValidation, PALETTE_TEMPLATE, RenderStats, SCORE_TEMPLATE, TimelineRender};
 pub use director::{BindingCondition, BindingSignal, MAX_CURVE_POINTS, MAX_FADE_SECS, MAX_PENDING_STINGERS, MAX_STEMS};
 pub use emitters::{EmitterFrame, MAX_EMITTERS};
 pub use palette::{ChooseMode, GAME_EVENT_SOUND_NAMES, PaletteFile, SOUND_CUE_NAMES, SoundDef};
 pub use score::{
-    AutoRuleDef, BUILTIN_PARAMETERS, BindingDef, EntryPoint, LayerDef, LevelScoreDef, MixRouteDef,
-    MixTarget, ParamDef, ScoreFile, ScoreSettings, StateDef, StingerDef, SyncPoint, TimelineCue,
-    TimelineFile, TrackMeta, TransitionDef, stock_score,
+    AutoRuleDef, BUILTIN_PARAMETERS, BindingDef, EntryPoint, LayerDef, LevelScoreDef, MixRouteDef, MixTarget, ParamDef,
+    ScoreFile, ScoreSettings, StateDef, StingerDef, SyncPoint, TimelineCue, TimelineFile, TrackMeta, TransitionDef,
+    stock_score,
 };
 
 use director::{Director, StemDeck};
@@ -65,11 +65,7 @@ pub struct AudioClip {
 impl AudioClip {
     pub fn from_mono(samples_mono: Vec<f32>, sample_rate: u32) -> Self {
         let samples_right = samples_mono.clone();
-        Self {
-            samples_left: samples_mono,
-            samples_right,
-            sample_rate: sample_rate.max(8_000),
-        }
+        Self { samples_left: samples_mono, samples_right, sample_rate: sample_rate.max(8_000) }
     }
 
     pub fn len_frames(&self) -> usize {
@@ -98,11 +94,7 @@ impl AudioClip {
             return [0.0, 0.0];
         }
         let pos = time_secs.max(0.0) * self.sample_rate as f64;
-        let idx_f = if looping {
-            pos.rem_euclid(n as f64)
-        } else {
-            pos.min((n - 1) as f64)
-        };
+        let idx_f = if looping { pos.rem_euclid(n as f64) } else { pos.min((n - 1) as f64) };
         let i0 = (idx_f as usize).min(n - 1);
         let i1 = if looping { (i0 + 1) % n } else { (i0 + 1).min(n - 1) };
         let frac = idx_f.fract() as f32;
@@ -579,7 +571,8 @@ impl AudioCenter {
                     // with the same stem replaces it.
                     match center.load_clip_file(own.clip_id, &file.path) {
                         Ok(()) => {
-                            let dur = center.clips.get(&own.clip_id).map(|c| c.duration_secs()).unwrap_or(own.duration_secs);
+                            let dur =
+                                center.clips.get(&own.clip_id).map(|c| c.duration_secs()).unwrap_or(own.duration_secs);
                             let e = &mut center.entries[idx];
                             e.path = file.rel_path.clone();
                             e.duration_secs = dur;
@@ -595,11 +588,7 @@ impl AudioCenter {
                 if let Err(e) = center.load_clip_file(next_id, &file.path) {
                     center.report_load_error(format!("audio file not loaded: {e}"));
                 } else {
-                    let dur = center
-                        .clips
-                        .get(&next_id)
-                        .map(|c| c.duration_secs())
-                        .unwrap_or(1.0);
+                    let dur = center.clips.get(&next_id).map(|c| c.duration_secs()).unwrap_or(1.0);
                     discovered_from.insert(stem.to_string(), (fi, file.rel_path.clone()));
                     clip_from.insert(stem.to_string(), fi);
                     center.register_entry(AudioAssetEntry {
@@ -618,11 +607,8 @@ impl AudioCenter {
                 }
             }
         }
-        let anywhere = if dirs.len() > 1 {
-            format!(" in any of the {} assets folders", dirs.len())
-        } else {
-            String::new()
-        };
+        let anywhere =
+            if dirs.len() > 1 { format!(" in any of the {} assets folders", dirs.len()) } else { String::new() };
         for id in missing {
             let path = center.entry(&id).map(|e| e.path.clone()).unwrap_or_default();
             center.report_load_error(format!(
@@ -641,11 +627,8 @@ impl AudioCenter {
                 continue;
             };
             let source = path.display().to_string();
-            let res = if is_score {
-                center.load_score_toml(&raw, &source)
-            } else {
-                center.load_palette_toml(&raw, &source)
-            };
+            let res =
+                if is_score { center.load_score_toml(&raw, &source) } else { center.load_palette_toml(&raw, &source) };
             if let Err(errs) = res {
                 for e in errs {
                     center.report_load_error(format!("{rel} not used: {e}"));
@@ -814,11 +797,7 @@ impl AudioCenter {
         }
         let master = self.bus_volumes[AudioBus::Master as usize];
         let b = self.bus_volumes[bus as usize];
-        let duck = if bus == AudioBus::Music {
-            1.0 - self.duck_envelope.clamp(0.0, 0.65)
-        } else {
-            1.0
-        };
+        let duck = if bus == AudioBus::Music { 1.0 - self.duck_envelope.clamp(0.0, 0.65) } else { 1.0 };
         master * b * duck
     }
 
@@ -901,19 +880,10 @@ impl AudioCenter {
     }
 
     pub fn load_clip_file(&mut self, id: u16, path: &Path) -> Result<(), String> {
-        let bytes =
-            fs::read(path).map_err(|e| format!("failed reading '{}': {e}", path.display()))?;
-        let ext = path
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let clip = if ext == "ogg" {
-            decode_ogg(&bytes)
-        } else {
-            decode_wav(&bytes)
-        }
-        .map_err(|e| format!("'{}': {e}", path.display()))?;
+        let bytes = fs::read(path).map_err(|e| format!("failed reading '{}': {e}", path.display()))?;
+        let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+        let clip = if ext == "ogg" { decode_ogg(&bytes) } else { decode_wav(&bytes) }
+            .map_err(|e| format!("'{}': {e}", path.display()))?;
         self.register_clip(id, clip);
         Ok(())
     }
@@ -953,8 +923,7 @@ impl AudioCenter {
         let Some(entry) = self.entry(ambience_slug).cloned() else {
             return false;
         };
-        self.ambience_deck
-            .play(entry.id, entry.clip_id, entry.default_gain, crossfade_secs);
+        self.ambience_deck.play(entry.id, entry.clip_id, entry.default_gain, crossfade_secs);
         true
     }
 
@@ -984,12 +953,7 @@ impl AudioCenter {
             return false;
         };
         self.trigger_with_bus(
-            SoundCue {
-                kind: SoundKind::AssetClip(entry.clip_id),
-                pan,
-                distance,
-                gain: gain * entry.default_gain,
-            },
+            SoundCue { kind: SoundKind::AssetClip(entry.clip_id), pan, distance, gain: gain * entry.default_gain },
             entry.bus,
             entry.pitch_variance,
             pitch,
@@ -1022,21 +986,9 @@ impl AudioCenter {
     }
 
     /// Spatialize and play a named SFX across Euclidean rooms and Non-Euclidean portals from `source` to `listener`.
-    pub fn play_sfx_at(
-        &mut self,
-        world: &World,
-        listener: Pose,
-        source: Pose,
-        slug: &str,
-        gain: f32,
-    ) -> bool {
+    pub fn play_sfx_at(&mut self, world: &World, listener: Pose, source: Pose, slug: &str, gain: f32) -> bool {
         if self.palette_has(slug) {
-            let at = SoundAt {
-                kind: SoundKind::ImpactKnock,
-                cell: source.cell,
-                pos: [source.x, source.y],
-                gain,
-            };
+            let at = SoundAt { kind: SoundKind::ImpactKnock, cell: source.cell, pos: [source.x, source.y], gain };
             if let Some(cue) = hear(world, &listener, &at, 16) {
                 let bus = self.entry(slug).map(|e| e.bus).unwrap_or(AudioBus::Sfx);
                 self.palette_play(slug, bus, cue.pan, cue.distance, gain, true, 1.0);
@@ -1064,15 +1016,7 @@ impl AudioCenter {
             return;
         }
         let (mapped_kind, bus, pitch_var) = self.map_cue_to_catalog(cue.kind);
-        self.trigger_with_bus(
-            SoundCue {
-                kind: mapped_kind,
-                ..cue
-            },
-            bus,
-            pitch_var,
-            1.0,
-        );
+        self.trigger_with_bus(SoundCue { kind: mapped_kind, ..cue }, bus, pitch_var, 1.0);
     }
 
     fn map_cue_to_catalog(&mut self, kind: SoundKind) -> (SoundKind, AudioBus, f32) {
@@ -1152,21 +1096,13 @@ impl AudioCenter {
 
     /// `pitch` is the caller's playback rate (already clamped); it multiplies the jitter.
     fn trigger_with_bus(&mut self, cue: SoundCue, bus: AudioBus, pitch_variance: f32, pitch: f32) {
-        let atten = if bus == AudioBus::Ui {
-            1.0
-        } else {
-            distance_attenuation(cue.distance)
-        };
+        let atten = if bus == AudioBus::Ui { 1.0 } else { distance_attenuation(cue.distance) };
         let eff_gain = (cue.gain * atten).clamp(0.0, 1.5);
         if eff_gain < MIN_AUDIBLE_GAIN {
             return;
         }
-        let jitter = if pitch_variance > 0.0 {
-            1.0 + self.next_white_noise() * pitch_variance
-        } else {
-            1.0
-        }
-        .clamp(0.75, 1.35);
+        let jitter =
+            if pitch_variance > 0.0 { 1.0 + self.next_white_noise() * pitch_variance } else { 1.0 }.clamp(0.75, 1.35);
 
         let base_dur = match cue.kind {
             SoundKind::Footstep(_) => 0.18,
@@ -1180,11 +1116,7 @@ impl AudioCenter {
             SoundKind::MarkerDrop => 0.20,
             SoundKind::ObjectiveComplete | SoundKind::InteractChime => 0.65,
             SoundKind::AmbientWhisper => 0.80,
-            SoundKind::AssetClip(id) => self
-                .clips
-                .get(&id)
-                .map(|c| c.duration_secs_f64())
-                .unwrap_or(0.5),
+            SoundKind::AssetClip(id) => self.clips.get(&id).map(|c| c.duration_secs_f64()).unwrap_or(0.5),
         };
         let rate = jitter * pitch;
         // A pitched clip lasts exactly its length at that rate (a short clip played fast must
@@ -1273,9 +1205,7 @@ impl AudioCenter {
             }
 
             // 1. Music submix deck (the score's states: sample-locked stems, equal-power crossfades)
-            let mut mus = self
-                .music_deck
-                .sample(dt64, &self.clips, &self.director.params, slew);
+            let mut mus = self.music_deck.sample(dt64, &self.clips, &self.director.params, slew);
             if self.director.music_lp_on {
                 let cut = self.director.music_cutoff;
                 mus = self.director.music_lp.process(mus, cut, self.sample_rate);
@@ -1287,8 +1217,7 @@ impl AudioCenter {
             let amb = self.ambience_deck.sample(dt64, &self.clips);
             self.hum_phase = (self.hum_phase + 60.0 * dt).fract();
             let p = self.hum_phase * std::f32::consts::TAU;
-            let hum = ((p.sin() * 0.25) + ((2.0 * p).sin() * 0.50) + ((4.0 * p).sin() * 0.15))
-                * self.ambient_hum_gain;
+            let hum = ((p.sin() * 0.25) + ((2.0 * p).sin() * 0.50) + ((4.0 * p).sin() * 0.15)) * self.ambient_hum_gain;
             left += (amb[0] + hum) * amb_bus;
             right += (amb[1] + hum) * amb_bus;
 
@@ -1304,11 +1233,8 @@ impl AudioCenter {
                     _ => sfx_bus,
                 };
                 // Score cues play at their authored level next to the music deck (no pan law).
-                let (l_pan, r_pan) = if v.music_cue {
-                    (1.0, 1.0)
-                } else {
-                    (((1.0 - v.pan) * 0.5).sqrt(), ((1.0 + v.pan) * 0.5).sqrt())
-                };
+                let (l_pan, r_pan) =
+                    if v.music_cue { (1.0, 1.0) } else { (((1.0 - v.pan) * 0.5).sqrt(), ((1.0 + v.pan) * 0.5).sqrt()) };
                 left += s[0] * v.gain * bus_g * l_pan;
                 right += s[1] * v.gain * bus_g * r_pan;
                 v.age += dt64;
@@ -1375,10 +1301,7 @@ impl AudioCenter {
     /// centred voice. The synthesized luminaire hum is switched off so the file holds only the
     /// asset itself.
     pub fn render_preview_wav(&mut self, slug: &str, duration_secs: f32) -> Result<Vec<u8>, String> {
-        let entry = self
-            .entry(slug)
-            .cloned()
-            .ok_or_else(|| format!("unknown audio asset '{slug}' in Audio Center"))?;
+        let entry = self.entry(slug).cloned().ok_or_else(|| format!("unknown audio asset '{slug}' in Audio Center"))?;
         if !self.clips.contains_key(&entry.clip_id) {
             return Err(format!(
                 "audio asset '{slug}' has no decoded audio (file '{}' missing or unreadable)",
@@ -1467,11 +1390,7 @@ fn discover_audio_files(assets_dir: &Path) -> Vec<DiscoveredAudioFile> {
                 .strip_prefix(&root)
                 .map(|r| r.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect())
                 .unwrap_or_default();
-            let folder = if rel_inner.len() > 1 {
-                Some(rel_inner[0].to_ascii_lowercase())
-            } else {
-                None
-            };
+            let folder = if rel_inner.len() > 1 { Some(rel_inner[0].to_ascii_lowercase()) } else { None };
             let (bus, looping, gain, category) = match (top, folder.as_deref()) {
                 ("music", None) => (AudioBus::Music, true, 0.8, "music".to_string()),
                 ("music", Some(f)) => (AudioBus::Music, true, 0.8, f.to_string()),
@@ -1521,11 +1440,7 @@ pub fn encode_wav_pcm16(interleaved: &[f32], sample_rate: u32, channels: u16) ->
     wav
 }
 
-fn synth_voice_sample(
-    v: &ActiveVoice,
-    clips: &HashMap<u16, Arc<AudioClip>>,
-    noise: f32,
-) -> [f32; 2] {
+fn synth_voice_sample(v: &ActiveVoice, clips: &HashMap<u16, Arc<AudioClip>>, noise: f32) -> [f32; 2] {
     let t64 = v.age * v.pitch as f64;
     let t = t64 as f32;
     match v.kind {
@@ -1652,10 +1567,7 @@ impl AudioEngine {
         {
             eprintln!("manifold-audio: could not start the audio output stream: {e}");
         }
-        Self {
-            center,
-            _stream: stream,
-        }
+        Self { center, _stream: stream }
     }
 
     pub fn start_or_silent() -> Self {
@@ -1674,10 +1586,7 @@ impl AudioEngine {
     /// [`AudioEngine::silent_with_assets`] over an ordered search path of assets folders (see
     /// [`AudioEngine::start_with_asset_dirs`]).
     pub fn silent_with_asset_dirs(dirs: &[PathBuf]) -> Self {
-        Self {
-            center: Arc::new(Mutex::new(Self::load_center(dirs, 44_100))),
-            _stream: None,
-        }
+        Self { center: Arc::new(Mutex::new(Self::load_center(dirs, 44_100))), _stream: None }
     }
 
     /// The Audio Center for `dirs`: [`AudioCenter::load_from_dirs`] over the folders that
@@ -1841,22 +1750,14 @@ pub fn decode_wav(bytes: &[u8]) -> Result<AudioClip, String> {
     let decode: fn(&[u8]) -> f32 = match (format_tag, bits) {
         (WAVE_FORMAT_PCM, 8) => |s| (s[0] as f32 - 128.0) / 128.0,
         (WAVE_FORMAT_PCM, 16) => |s| i16::from_le_bytes([s[0], s[1]]) as f32 / 32_768.0,
-        (WAVE_FORMAT_PCM, 24) => {
-            |s| (i32::from_le_bytes([0, s[0], s[1], s[2]]) >> 8) as f32 / 8_388_608.0
-        }
-        (WAVE_FORMAT_PCM, 32) => {
-            |s| i32::from_le_bytes([s[0], s[1], s[2], s[3]]) as f32 / 2_147_483_648.0
-        }
+        (WAVE_FORMAT_PCM, 24) => |s| (i32::from_le_bytes([0, s[0], s[1], s[2]]) >> 8) as f32 / 8_388_608.0,
+        (WAVE_FORMAT_PCM, 32) => |s| i32::from_le_bytes([s[0], s[1], s[2], s[3]]) as f32 / 2_147_483_648.0,
         (WAVE_FORMAT_IEEE_FLOAT, 32) => |s| f32::from_le_bytes([s[0], s[1], s[2], s[3]]),
-        (WAVE_FORMAT_IEEE_FLOAT, 64) => {
-            |s| f64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]) as f32
-        }
+        (WAVE_FORMAT_IEEE_FLOAT, 64) => |s| f64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]) as f32,
         (WAVE_FORMAT_PCM, b) => return Err(format!("unsupported WAV PCM bit depth {b}")),
         (WAVE_FORMAT_IEEE_FLOAT, b) => return Err(format!("unsupported WAV float bit depth {b}")),
         (tag, _) => {
-            return Err(format!(
-                "unsupported WAV encoding 0x{tag:04X} (only PCM and IEEE float are supported)"
-            ));
+            return Err(format!("unsupported WAV encoding 0x{tag:04X} (only PCM and IEEE float are supported)"));
         }
     };
     let frame_bytes = block_align.max(channels * bytes_per_sample);
@@ -1868,19 +1769,11 @@ pub fn decode_wav(bytes: &[u8]) -> Result<AudioClip, String> {
     let mut samples_right = Vec::with_capacity(num_frames);
     for frame in data.chunks_exact(frame_bytes) {
         let l = decode(&frame[..bytes_per_sample]);
-        let r = if channels >= 2 {
-            decode(&frame[bytes_per_sample..2 * bytes_per_sample])
-        } else {
-            l
-        };
+        let r = if channels >= 2 { decode(&frame[bytes_per_sample..2 * bytes_per_sample]) } else { l };
         samples_left.push(l);
         samples_right.push(r);
     }
-    Ok(AudioClip {
-        samples_left,
-        samples_right,
-        sample_rate,
-    })
+    Ok(AudioClip { samples_left, samples_right, sample_rate })
 }
 
 /// Decode an Ogg Vorbis file to a clip.
@@ -1939,8 +1832,7 @@ pub fn decode_ogg(bytes: &[u8]) -> Result<AudioClip, String> {
         }
         // (c) Keep only the first Vorbis stream of each link when a link holds several.
         if links.iter().any(|l| l.streams.len() > 1) {
-            let serials: Vec<u32> =
-                links.iter().filter_map(|l| l.vorbis.as_ref().map(|v| v.0)).collect();
+            let serials: Vec<u32> = links.iter().filter_map(|l| l.vorbis.as_ref().map(|v| v.0)).collect();
             filtered = Some(vorbis_only(bytes, pages, &serials));
         }
     }
@@ -1951,8 +1843,7 @@ pub fn decode_ogg(bytes: &[u8]) -> Result<AudioClip, String> {
     let first_codec = if walk.is_none() { ogg_first_page_codec(bytes) } else { None };
     let fail = |stage: &str, e: lewton::VorbisError| -> String {
         if !bytes.windows(4).any(|w| w == b"OggS") {
-            return "not an Ogg file (no Ogg page found); only Ogg Vorbis (or WAV) is supported"
-                .to_string();
+            return "not an Ogg file (no Ogg page found); only Ogg Vorbis (or WAV) is supported".to_string();
         }
         if let Some(codec) = first_codec.filter(|c| matches!(*c, "Opus" | "FLAC" | "Speex")) {
             return format!(
@@ -1967,32 +1858,20 @@ pub fn decode_ogg(bytes: &[u8]) -> Result<AudioClip, String> {
         };
         format!("Ogg Vorbis {stage} decode error: {e:?}{format}; if the file plays elsewhere, {OGG_CONVERT_HINT}")
     };
-    let mut reader =
-        OggStreamReader::new(Cursor::new(input)).map_err(|e| fail("header", e))?;
+    let mut reader = OggStreamReader::new(Cursor::new(input)).map_err(|e| fail("header", e))?;
     let channels = reader.ident_hdr.audio_channels.max(1) as usize;
     let sample_rate = reader.ident_hdr.audio_sample_rate;
     let mut samples_left = Vec::new();
     let mut samples_right = Vec::new();
-    while let Some(pkt) = reader
-        .read_dec_packet_itl()
-        .map_err(|e| fail("packet", e))?
-    {
+    while let Some(pkt) = reader.read_dec_packet_itl().map_err(|e| fail("packet", e))? {
         for frame in pkt.chunks_exact(channels) {
             let l = frame[0] as f32 / 32768.0;
-            let r = if channels >= 2 {
-                frame[1] as f32 / 32768.0
-            } else {
-                l
-            };
+            let r = if channels >= 2 { frame[1] as f32 / 32768.0 } else { l };
             samples_left.push(l);
             samples_right.push(r);
         }
     }
-    Ok(AudioClip {
-        samples_left,
-        samples_right,
-        sample_rate,
-    })
+    Ok(AudioClip { samples_left, samples_right, sample_rate })
 }
 
 const OGG_CONVERT_HINT: &str = "convert it, e.g. `ffmpeg -i in.ogg -c:a libvorbis out.ogg`";
@@ -2034,9 +1913,7 @@ fn ogg_pages(bytes: &[u8]) -> Result<Vec<OggPage>, String> {
     let mut links = 0usize;
     let mut at = 0usize;
     while at < bytes.len() {
-        let head = bytes
-            .get(at..at + 27)
-            .ok_or_else(|| format!("truncated Ogg page header at byte {at}"))?;
+        let head = bytes.get(at..at + 27).ok_or_else(|| format!("truncated Ogg page header at byte {at}"))?;
         if &head[0..4] != b"OggS" {
             return Err(format!("no Ogg page at byte {at}"));
         }
@@ -2098,10 +1975,7 @@ fn ogg_links(bytes: &[u8], pages: &[OggPage]) -> Vec<OggLink> {
     let mut links: Vec<OggLink> = Vec::new();
     for page in pages.iter().filter(|p| p.bos()) {
         if links.len() <= page.link {
-            links.push(OggLink {
-                streams: Vec::new(),
-                vorbis: None,
-            });
+            links.push(OggLink { streams: Vec::new(), vorbis: None });
         }
         let link = &mut links[page.link];
         let codec = ogg_codec(&bytes[page.first_packet.clone()]);
@@ -2123,10 +1997,7 @@ fn ogg_codec(first_packet: &[u8]) -> &'static str {
         (b"fishead\0", "Skeleton"),
         (b"\x80theora", "Theora"),
     ];
-    MAGICS
-        .iter()
-        .find(|(magic, _)| first_packet.starts_with(magic))
-        .map_or("unknown", |&(_, codec)| codec)
+    MAGICS.iter().find(|(magic, _)| first_packet.starts_with(magic)).map_or("unknown", |&(_, codec)| codec)
 }
 
 /// How an error names a stream of `codec` (a name from [`ogg_codec`]).
@@ -2164,19 +2035,11 @@ mod tests {
         assert_eq!(ac.entries().len(), 65);
         assert!(ac.play_music("track_helios_cyber_pulse", 0.0));
         assert!(ac.set_ambience("ambient_reactor_drone", 0.0));
-        ac.trigger(SoundCue {
-            kind: SoundKind::InteractChime,
-            pan: -0.3,
-            distance: 1.0,
-            gain: 1.0,
-        });
+        ac.trigger(SoundCue { kind: SoundKind::InteractChime, pan: -0.3, distance: 1.0, gain: 1.0 });
 
         // Crossfade into adaptive chase music under high threat
         ac.update_threat_mix(0.85);
-        assert_eq!(
-            ac.inspect().active_music_track.as_deref(),
-            Some("track_chase_tension_percussion")
-        );
+        assert_eq!(ac.inspect().active_music_track.as_deref(), Some("track_chase_tension_percussion"));
 
         let wav = ac.render_offline_wav(0.30);
         assert_eq!(&wav[0..4], b"RIFF");
@@ -2265,7 +2128,9 @@ mod tests {
             all.extend_from_slice(&out);
         }
         let max_step = all
-            .as_chunks::<2>().0.iter()
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|f| f[0])
             .collect::<Vec<_>>()
             .windows(2)
@@ -2289,9 +2154,7 @@ mod tests {
             "after the blip ends the preview is silent (no luminaire hum)"
         );
         // An asset whose audio is not loaded is an error, not a fallback beep.
-        let err = AudioCenter::builtin_starter(sr)
-            .render_preview_wav("ui_click_confirm", 0.2)
-            .unwrap_err();
+        let err = AudioCenter::builtin_starter(sr).render_preview_wav("ui_click_confirm", 0.2).unwrap_err();
         assert!(err.contains("no decoded audio"), "{err}");
     }
 
@@ -2358,8 +2221,7 @@ mod tests {
             fmt.extend_from_slice(&3u32.to_le_bytes());
             // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
             fmt.extend_from_slice(&[
-                0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00,
-                0x38, 0x9B, 0x71,
+                0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
             ]);
         }
         let mut body = Vec::new();
@@ -2377,18 +2239,8 @@ mod tests {
     fn wav_chunks_are_found_by_id_with_padding_honoured() {
         // 16-bit stereo, an odd-sized LIST chunk (pad byte) and a JUNK chunk between fmt and data,
         // and a trailing chunk after data that must not be read as audio.
-        let data: Vec<u8> = [1000i16, -1000, 16384, -16384]
-            .iter()
-            .flat_map(|s| s.to_le_bytes())
-            .collect();
-        let mut wav = test_wav(
-            WAVE_FORMAT_PCM,
-            2,
-            44_100,
-            16,
-            &[(b"LIST", b"INFOabc"), (b"JUNK", &[0u8; 28])],
-            &data,
-        );
+        let data: Vec<u8> = [1000i16, -1000, 16384, -16384].iter().flat_map(|s| s.to_le_bytes()).collect();
+        let mut wav = test_wav(WAVE_FORMAT_PCM, 2, 44_100, 16, &[(b"LIST", b"INFOabc"), (b"JUNK", &[0u8; 28])], &data);
         wav.extend_from_slice(b"id3 ");
         wav.extend_from_slice(&6u32.to_le_bytes());
         wav.extend_from_slice(&[0x7F; 6]);
@@ -2426,15 +2278,9 @@ mod tests {
         let c = decode_wav(&test_wav(WAVE_FORMAT_PCM, 1, 8_000, 8, &[], &[255, 0, 128])).unwrap();
         assert_eq!(c.samples_left, vec![127.0 / 128.0, -1.0, 0.0]);
         // 24-bit mono: max, min, zero
-        let c = decode_wav(&test_wav(
-            WAVE_FORMAT_PCM,
-            1,
-            8_000,
-            24,
-            &[],
-            &[0xFF, 0xFF, 0x7F, 0x00, 0x00, 0x80, 0, 0, 0],
-        ))
-        .unwrap();
+        let c =
+            decode_wav(&test_wav(WAVE_FORMAT_PCM, 1, 8_000, 24, &[], &[0xFF, 0xFF, 0x7F, 0x00, 0x00, 0x80, 0, 0, 0]))
+                .unwrap();
         assert!((c.samples_left[0] - 1.0).abs() < 1e-6);
         assert_eq!(c.samples_left[1], -1.0);
         assert_eq!(c.samples_left[2], 0.0);

@@ -6,9 +6,7 @@ use manifold_assets::AssetRegistry;
 use manifold_core::builder::{Patch, WorldBuilder};
 use manifold_core::consts::mat;
 use manifold_core::view::{GameStatus, PostProfile};
-use manifold_core::world::{
-    ActorSpawnDef, CellId, EdgeKind, LevelMeta, Pose, StalkerTuning, World,
-};
+use manifold_core::world::{ActorSpawnDef, CellId, EdgeKind, LevelMeta, Pose, StalkerTuning, World};
 use manifold_gameplay::{AiBehaviorState, GameSession, PlayerInput};
 
 const DT: f32 = 1.0 / 60.0;
@@ -110,11 +108,7 @@ fn bent_session(hearing_cells: u32) -> (GameSession, usize) {
 /// One step with the player sprinting forward (into the wall in front, so it stays put but is
 /// loud: noise 1.0 while grounded and pressing a direction). Returns the stalker's state.
 fn sprint_step(s: &mut GameSession, i: usize) -> AiBehaviorState {
-    let sprint = PlayerInput {
-        move_forward: 1.0,
-        sprint: true,
-        ..PlayerInput::default()
-    };
+    let sprint = PlayerInput { move_forward: 1.0, sprint: true, ..PlayerInput::default() };
     s.step(&sprint, DT);
     s.actors[i].ai_state
 }
@@ -137,9 +131,7 @@ fn hearing_range_is_used() {
 /// The player and a stalker 0.6 cells apart in one open cell, in sight of each other.
 fn catch_session(catch_margin: f32) -> GameSession {
     let mut b = WorldBuilder::new();
-    let c: CellId = b
-        .euclidean_room(1, 1, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0)
-        .at(0, 0);
+    let c: CellId = b.euclidean_room(1, 1, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0).at(0, 0);
     let world = b.finish(LevelMeta::default());
     let player = Pose::new(c, 0.8, 0.5, std::f32::consts::PI);
     let stalker = Pose::new(c, 0.2, 0.5, 0.0);
@@ -205,10 +197,7 @@ fn threat_cells_is_used() {
         s.post.threat
     };
     let default = threat(10);
-    assert!(
-        (default - 0.2).abs() < 0.05,
-        "8 walk cells of 10 gives threat 0.2, got {default}"
-    );
+    assert!((default - 0.2).abs() < 0.05, "8 walk cells of 10 gives threat 0.2, got {default}");
     assert!(threat(20) > 0.5, "8 of 20 gives 0.6");
     assert_eq!(threat(0), 0.0, "threat_cells 0 raises no threat");
 }

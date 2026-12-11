@@ -9,8 +9,8 @@ use std::collections::BTreeSet;
 use std::time::Instant;
 
 use manifold_assets::{
-    AnimChannel, AnimationClip, AssetRegistry, ChannelValues, CoordSpace, MeshAsset, MeshGpuFrame,
-    MeshNode, PartBuilder, cpu_ray_mesh_in_cell, starter::MeshPlacement,
+    AnimChannel, AnimationClip, AssetRegistry, ChannelValues, CoordSpace, MeshAsset, MeshGpuFrame, MeshNode,
+    PartBuilder, cpu_ray_mesh_in_cell, starter::MeshPlacement,
 };
 use manifold_core::WorldBuilder;
 use manifold_core::consts::{CEIL, mat};
@@ -81,11 +81,7 @@ fn roots(frame: &MeshGpuFrame) -> BTreeSet<u32> {
 
 /// Highest point of the mesh's rest pose, in its local space.
 fn mesh_top(m: &MeshAsset) -> f32 {
-    m.rest_bvh
-        .tris
-        .iter()
-        .flat_map(|t| [t.v0[2], t.v0[2] + t.e1[2], t.v0[2] + t.e2[2]])
-        .fold(f32::MIN, f32::max)
+    m.rest_bvh.tris.iter().flat_map(|t| [t.v0[2], t.v0[2] + t.e1[2], t.v0[2] + t.e2[2]]).fold(f32::MIN, f32::max)
 }
 
 #[test]
@@ -94,7 +90,10 @@ fn identical_static_props_share_one_bvh() {
     reg.add_mesh(ball("test_crate", 10, 10), false).unwrap();
     let (world, cells) = grid(40, 40);
     let placements: Vec<_> = (0..1000)
-        .map(|k| MeshPlacement { pose: Pose::new(cells[k], 0.5, 0.5, 0.37 * k as f32), ..at("test_crate", cells[k], 0.0) })
+        .map(|k| MeshPlacement {
+            pose: Pose::new(cells[k], 0.5, 0.5, 0.37 * k as f32),
+            ..at("test_crate", cells[k], 0.0)
+        })
         .collect();
     let frame = reg.build_gpu_frame(&world, &placements);
     let rest = &reg.mesh("test_crate").unwrap().rest_bvh;
@@ -139,7 +138,14 @@ fn different_meshes_and_times_do_not_share() {
     let f = build(&[two(0, 0.1), two(2, 0.1)], &[0, 1]);
     assert_eq!(roots(&f).len(), 2, "clip 0 and clip 1 at 0.1");
     // Different static meshes, one repeated.
-    let f = build(&[at("ball_a", cells[0], 0.0), at("ball_b", cells[2], 0.0), at("ball_a", cells[3], 0.0)], &[]);
+    let f = build(
+        &[
+            at("ball_a", cells[0], 0.0),
+            at("ball_b", cells[2], 0.0),
+            at("ball_a", cells[3], 0.0),
+        ],
+        &[],
+    );
     assert_eq!(roots(&f).len(), 2, "two distinct static meshes");
     // An unknown clip is the rest pose at any time: one copy, and it is the rest pose's BVH.
     let f = build(&[two(0, 0.1), two(2, 0.7)], &[7, 7]);
@@ -195,7 +201,11 @@ fn build_time_2300_props() {
     }
     let (world, cells) = grid(48, 48);
     let placements: Vec<_> = (0..2300)
-        .map(|k| MeshPlacement { mesh_id: ids[k % 3], pose: Pose::new(cells[k], 0.5, 0.5, 0.37 * k as f32), ..Default::default() })
+        .map(|k| MeshPlacement {
+            mesh_id: ids[k % 3],
+            pose: Pose::new(cells[k], 0.5, 0.5, 0.37 * k as f32),
+            ..Default::default()
+        })
         .collect();
     let mut frame = MeshGpuFrame::new();
     for _ in 0..3 {

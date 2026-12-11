@@ -82,11 +82,7 @@ pub struct ScoreSettings {
 
 impl Default for ScoreSettings {
     fn default() -> Self {
-        Self {
-            initial_state: None,
-            default_fade: 1.0,
-            default_sync: SyncPoint::Immediate,
-        }
+        Self { initial_state: None, default_fade: 1.0, default_sync: SyncPoint::Immediate }
     }
 }
 
@@ -119,12 +115,7 @@ pub struct ParamDef {
 
 impl Default for ParamDef {
     fn default() -> Self {
-        Self {
-            default: 0.0,
-            min: 0.0,
-            max: 1.0,
-            smoothing: 0.0,
-        }
+        Self { default: 0.0, min: 0.0, max: 1.0, smoothing: 0.0 }
     }
 }
 
@@ -363,22 +354,9 @@ impl ScoreFile {
 /// music in 0.75 s and `threat < 0.20` back in 1.40 s.
 pub fn stock_score() -> ScoreFile {
     let mut states = BTreeMap::new();
-    states.insert(
-        "explore".to_string(),
-        StateDef {
-            track: Some(LEVEL_TRACK.into()),
-            gain: 1.0,
-            ..StateDef::default()
-        },
-    );
-    states.insert(
-        "chase".to_string(),
-        StateDef {
-            track: Some(CHASE_TRACK.into()),
-            gain: 1.0,
-            ..StateDef::default()
-        },
-    );
+    states
+        .insert("explore".to_string(), StateDef { track: Some(LEVEL_TRACK.into()), gain: 1.0, ..StateDef::default() });
+    states.insert("chase".to_string(), StateDef { track: Some(CHASE_TRACK.into()), gain: 1.0, ..StateDef::default() });
     let rule = |from: &str, to: &str, fade: f32| TransitionDef {
         from: from.into(),
         to: to.into(),
@@ -389,10 +367,7 @@ pub fn stock_score() -> ScoreFile {
         bridge: None,
     };
     ScoreFile {
-        score: ScoreSettings {
-            initial_state: Some("explore".into()),
-            ..ScoreSettings::default()
-        },
+        score: ScoreSettings { initial_state: Some("explore".into()), ..ScoreSettings::default() },
         states,
         transitions: vec![rule("*", "chase", 0.75), rule("chase", "*", 1.40)],
         auto: vec![AutoRuleDef {
@@ -508,10 +483,7 @@ pub(crate) fn edit_distance(a: &str, b: &str) -> usize {
 
 /// `" (did you mean 'x'?)"` for the closest candidate within a few edits, else `""`.
 pub(crate) fn did_you_mean<'a>(name: &str, candidates: impl IntoIterator<Item = &'a str>) -> String {
-    let best = candidates
-        .into_iter()
-        .map(|c| (edit_distance(name, c), c))
-        .min_by_key(|&(d, c)| (d, c.len()));
+    let best = candidates.into_iter().map(|c| (edit_distance(name, c), c)).min_by_key(|&(d, c)| (d, c.len()));
     match best {
         Some((d, c)) if d <= (name.len() / 3).max(2) => format!(" (did you mean '{c}'?)"),
         _ => String::new(),

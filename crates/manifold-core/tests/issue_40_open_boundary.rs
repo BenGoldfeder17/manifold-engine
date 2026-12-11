@@ -141,7 +141,11 @@ fn portal_back_faces_in_a_flagged_area_stay_walls() {
         assert!((h.pos[0] - WALL_T).abs() < 1.0e-5, "{what}: the hit is on the slab face: {h:?}");
         assert!(!open_boundary_edge(world.cell(room.at(3, 2)), 2), "{what}");
         assert!(!open_boundary_slab(world.cell(room.at(3, 2)), 2), "{what}");
-        assert_eq!(ray_solid_at(world.cell(room.at(3, 2)), [0.03, 0.5], 0.0, 1.0), Some(Tag::Slab { edge: 2, part: SlabPart::Whole }), "{what}");
+        assert_eq!(
+            ray_solid_at(world.cell(room.at(3, 2)), [0.03, 0.5], 0.0, 1.0),
+            Some(Tag::Slab { edge: 2, part: SlabPart::Whole }),
+            "{what}"
+        );
         let h = march(world, room.at(1, 5), [0.5, 0.9, 0.5], south, 60.0, 64);
         assert_eq!((h.surf, h.cell, h.index), (Surf::Wall, room.at(1, 5), 3), "{what}: {h:?}");
         // The outer ring is still the world's edge (row 3 runs west to the ring).
@@ -175,7 +179,11 @@ fn portal_back_faces_in_a_flagged_area_stay_walls() {
             if !link_first {
                 b.link(room.at(2, 2), 0, room.at(1, 4), 1, EdgeKind::Door);
             }
-            check(&finish(b, &room), &room, &format!("build-time portal, linked first {link_first}, flagged {flagged}"));
+            check(
+                &finish(b, &room),
+                &room,
+                &format!("build-time portal, linked first {link_first}, flagged {flagged}"),
+            );
         }
 
         // Inner edges the game unlinks itself, before and after `open_boundary`.
@@ -192,7 +200,11 @@ fn portal_back_faces_in_a_flagged_area_stay_walls() {
                 b.unlink(room.at(2, 2), 0);
                 b.unlink(room.at(1, 4), 1);
             }
-            check(&finish(b, &room), &room, &format!("unlinked inner edges, unlinked first {unlink_first}, flagged {flagged}"));
+            check(
+                &finish(b, &room),
+                &room,
+                &format!("unlinked inner edges, unlinked first {unlink_first}, flagged {flagged}"),
+            );
         }
     }
 }

@@ -10,8 +10,7 @@
 //! - 6 Nature, Foliage & Outdoor Props (`nature`)
 
 use crate::gltf_mesh::{
-    AnimChannel, AnimationClip, ChannelValues, CoordSpace, Interpolation, MeshAsset, MeshNode,
-    PartBuilder,
+    AnimChannel, AnimationClip, ChannelValues, CoordSpace, Interpolation, MeshAsset, MeshNode, PartBuilder,
 };
 use crate::math::{QUAT_IDENTITY, quat_from_axis_angle};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
@@ -21,15 +20,9 @@ fn spin_z_anim(node_idx: usize, duration: f32) -> AnimationClip {
         name: String::new(),
         duration,
         channels: vec![AnimChannel {
-        interpolation: Interpolation::Linear,
+            interpolation: Interpolation::Linear,
             node_idx,
-            times: vec![
-                0.0,
-                duration * 0.25,
-                duration * 0.5,
-                duration * 0.75,
-                duration,
-            ],
+            times: vec![0.0, duration * 0.25, duration * 0.5, duration * 0.75, duration],
             values: ChannelValues::Rotation(vec![
                 quat_from_axis_angle([0.0, 0.0, 1.0], 0.0),
                 quat_from_axis_angle([0.0, 0.0, 1.0], FRAC_PI_2),
@@ -46,7 +39,7 @@ fn head_look_anim(node_idx: usize, duration: f32, angle: f32) -> AnimationClip {
         name: String::new(),
         duration,
         channels: vec![AnimChannel {
-        interpolation: Interpolation::Linear,
+            interpolation: Interpolation::Linear,
             node_idx,
             times: vec![0.0, duration * 0.3, duration * 0.65, duration],
             values: ChannelValues::Rotation(vec![
@@ -64,38 +57,19 @@ fn bob_z_anim(node_idx: usize, base_z: f32, amp: f32, duration: f32) -> Animatio
         name: String::new(),
         duration,
         channels: vec![AnimChannel {
-        interpolation: Interpolation::Linear,
+            interpolation: Interpolation::Linear,
             node_idx,
             times: vec![0.0, duration * 0.5, duration],
-            values: ChannelValues::Translation(vec![
-                [0.0, 0.0, base_z],
-                [0.0, 0.0, base_z + amp],
-                [0.0, 0.0, base_z],
-            ]),
+            values: ChannelValues::Translation(vec![[0.0, 0.0, base_z], [0.0, 0.0, base_z + amp], [0.0, 0.0, base_z]]),
         }],
     }
 }
 
-fn single_part(
-    id: &str,
-    category: &str,
-    desc: &str,
-    height: f32,
-    build: impl FnOnce(&mut PartBuilder),
-) -> MeshAsset {
+fn single_part(id: &str, category: &str, desc: &str, height: f32, build: impl FnOnce(&mut PartBuilder)) -> MeshAsset {
     let nodes = vec![MeshNode::from_trs("root", None, [0.0; 3], QUAT_IDENTITY, [1.0; 3])];
     let mut pb = PartBuilder::new(0);
     build(&mut pb);
-    MeshAsset::finish_with_meta(
-        id,
-        category,
-        desc,
-        CoordSpace::ManifoldZUp,
-        nodes,
-        vec![pb.finish()],
-        None,
-        height,
-    )
+    MeshAsset::finish_with_meta(id, category, desc, CoordSpace::ManifoldZUp, nodes, vec![pb.finish()], None, height)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -437,7 +411,16 @@ pub fn builtin_plasma_conduit() -> MeshAsset {
     f.add_frustum_z([0.0, 0.0], 1.12, 1.24, 0.18, 0.22, 10, [0.24, 0.27, 0.32, 1.0], 0.35, 0.0);
     let mut r = PartBuilder::new(1);
     r.add_torus_z([0.0, 0.0, 0.0], 0.18, 0.02, 14, 6, [0.85, 0.88, 0.92, 1.0], 0.20, 0.4);
-    MeshAsset::finish_with_meta("plasma_conduit", "scifi", "Animated vertical plasma energy conduit tower", CoordSpace::ManifoldZUp, nodes, vec![f.finish(), r.finish()], Some(bob_z_anim(1, 0.35, 0.50, 2.4)), 1.24)
+    MeshAsset::finish_with_meta(
+        "plasma_conduit",
+        "scifi",
+        "Animated vertical plasma energy conduit tower",
+        CoordSpace::ManifoldZUp,
+        nodes,
+        vec![f.finish(), r.finish()],
+        Some(bob_z_anim(1, 0.35, 0.50, 2.4)),
+        1.24,
+    )
 }
 
 pub fn builtin_teleporter_pad() -> MeshAsset {
@@ -450,7 +433,16 @@ pub fn builtin_teleporter_pad() -> MeshAsset {
     p.add_frustum_z([0.0, 0.0], 0.08, 0.10, 0.32, 0.32, 12, [0.18, 0.86, 1.0, 1.0], 0.10, 2.6);
     let mut r = PartBuilder::new(1);
     r.add_torus_z([0.0, 0.0, 0.0], 0.30, 0.018, 16, 5, [0.64, 0.32, 1.0, 1.0], 0.10, 2.5);
-    MeshAsset::finish_with_meta("teleporter_pad", "scifi", "Animated quantum teleportation disc pad", CoordSpace::ManifoldZUp, nodes, vec![p.finish(), r.finish()], Some(bob_z_anim(1, 0.12, 0.32, 2.2)), 0.48)
+    MeshAsset::finish_with_meta(
+        "teleporter_pad",
+        "scifi",
+        "Animated quantum teleportation disc pad",
+        CoordSpace::ManifoldZUp,
+        nodes,
+        vec![p.finish(), r.finish()],
+        Some(bob_z_anim(1, 0.12, 0.32, 2.2)),
+        0.48,
+    )
 }
 
 pub fn builtin_server_tower() -> MeshAsset {
@@ -475,7 +467,16 @@ pub fn builtin_radar_dish() -> MeshAsset {
     let mut d = PartBuilder::new(1);
     d.add_frustum_z([0.0, 0.0], 0.0, 0.18, 0.06, 0.34, 14, [0.84, 0.88, 0.92, 1.0], 0.26, 0.0);
     d.add_uv_sphere([0.0, 0.0, 0.22], 0.045, 6, 8, [1.0, 0.30, 0.14, 1.0], 0.12, 2.5);
-    MeshAsset::finish_with_meta("radar_dish", "scifi", "Rotating parabolic deep-space telemetry radar dish", CoordSpace::ManifoldZUp, nodes, vec![m.finish(), d.finish()], Some(spin_z_anim(1, 5.0)), 1.18)
+    MeshAsset::finish_with_meta(
+        "radar_dish",
+        "scifi",
+        "Rotating parabolic deep-space telemetry radar dish",
+        CoordSpace::ManifoldZUp,
+        nodes,
+        vec![m.finish(), d.finish()],
+        Some(spin_z_anim(1, 5.0)),
+        1.18,
+    )
 }
 
 pub fn builtin_airlock_console() -> MeshAsset {
@@ -487,12 +488,18 @@ pub fn builtin_airlock_console() -> MeshAsset {
 }
 
 pub fn builtin_vending_machine() -> MeshAsset {
-    single_part("vending_machine", "scifi", "Illuminated cyber-plaza beverage & synth-snack vending kiosk", 1.04, |pb| {
-        pb.add_box([-0.20, -0.24, 0.0], [0.20, 0.24, 1.04], [0.18, 0.22, 0.32, 1.0], 0.36, 0.0);
-        pb.add_box([0.20, -0.19, 0.36], [0.215, 0.12, 0.94], [0.95, 0.34, 0.72, 1.0], 0.12, 1.8);
-        pb.add_box([0.20, 0.14, 0.50], [0.215, 0.20, 0.80], [0.18, 0.88, 1.0, 1.0], 0.12, 1.6);
-        pb.add_box([0.20, -0.16, 0.10], [0.215, 0.16, 0.26], [0.08, 0.10, 0.14, 1.0], 0.50, 0.0);
-    })
+    single_part(
+        "vending_machine",
+        "scifi",
+        "Illuminated cyber-plaza beverage & synth-snack vending kiosk",
+        1.04,
+        |pb| {
+            pb.add_box([-0.20, -0.24, 0.0], [0.20, 0.24, 1.04], [0.18, 0.22, 0.32, 1.0], 0.36, 0.0);
+            pb.add_box([0.20, -0.19, 0.36], [0.215, 0.12, 0.94], [0.95, 0.34, 0.72, 1.0], 0.12, 1.8);
+            pb.add_box([0.20, 0.14, 0.50], [0.215, 0.20, 0.80], [0.18, 0.88, 1.0, 1.0], 0.12, 1.6);
+            pb.add_box([0.20, -0.16, 0.10], [0.215, 0.16, 0.26], [0.08, 0.10, 0.14, 1.0], 0.50, 0.0);
+        },
+    )
 }
 
 pub fn builtin_neon_billboard() -> MeshAsset {
@@ -506,7 +513,16 @@ pub fn builtin_neon_billboard() -> MeshAsset {
     s.add_box([0.04, -0.28, 0.24], [0.055, 0.28, 0.98], [0.96, 0.20, 0.72, 1.0], 0.10, 2.4);
     let mut b = PartBuilder::new(1);
     b.add_box([0.055, -0.26, -0.02], [0.07, 0.26, 0.02], [0.18, 0.92, 1.0, 1.0], 0.08, 3.0);
-    MeshAsset::finish_with_meta("neon_billboard", "scifi", "Animated cyberpunk freestanding neon holo-billboard", CoordSpace::ManifoldZUp, nodes, vec![s.finish(), b.finish()], Some(bob_z_anim(1, 0.32, 0.56, 2.0)), 1.10)
+    MeshAsset::finish_with_meta(
+        "neon_billboard",
+        "scifi",
+        "Animated cyberpunk freestanding neon holo-billboard",
+        CoordSpace::ManifoldZUp,
+        nodes,
+        vec![s.finish(), b.finish()],
+        Some(bob_z_anim(1, 0.32, 0.56, 2.0)),
+        1.10,
+    )
 }
 
 pub fn builtin_hover_bike() -> MeshAsset {
@@ -529,15 +545,30 @@ pub fn builtin_data_core() -> MeshAsset {
     let mut c = PartBuilder::new(1);
     c.add_box([-0.11, -0.11, -0.11], [0.11, 0.11, 0.11], [0.16, 0.92, 0.86, 1.0], 0.10, 2.4);
     c.add_torus_z([0.0, 0.0, 0.0], 0.18, 0.015, 12, 5, [0.95, 0.78, 0.24, 1.0], 0.16, 0.8);
-    MeshAsset::finish_with_meta("data_core", "scifi", "Levitating rotating quantum data cube on plinth", CoordSpace::ManifoldZUp, nodes, vec![b.finish(), c.finish()], Some(spin_z_anim(1, 3.0)), 0.68)
+    MeshAsset::finish_with_meta(
+        "data_core",
+        "scifi",
+        "Levitating rotating quantum data cube on plinth",
+        CoordSpace::ManifoldZUp,
+        nodes,
+        vec![b.finish(), c.finish()],
+        Some(spin_z_anim(1, 3.0)),
+        0.68,
+    )
 }
 
 pub fn builtin_stasis_tube() -> MeshAsset {
-    single_part("stasis_tube", "scifi", "Vertical glass specimen stasis cylinder with glowing bioluminescent core", 1.15, |pb| {
-        pb.add_frustum_z([0.0, 0.0], 0.0, 0.16, 0.24, 0.22, 12, [0.22, 0.25, 0.30, 1.0], 0.36, 0.0);
-        pb.add_frustum_z([0.0, 0.0], 0.16, 0.98, 0.18, 0.18, 12, [0.24, 0.90, 0.56, 1.0], 0.08, 1.6);
-        pb.add_frustum_z([0.0, 0.0], 0.98, 1.15, 0.22, 0.24, 12, [0.22, 0.25, 0.30, 1.0], 0.36, 0.0);
-    })
+    single_part(
+        "stasis_tube",
+        "scifi",
+        "Vertical glass specimen stasis cylinder with glowing bioluminescent core",
+        1.15,
+        |pb| {
+            pb.add_frustum_z([0.0, 0.0], 0.0, 0.16, 0.24, 0.22, 12, [0.22, 0.25, 0.30, 1.0], 0.36, 0.0);
+            pb.add_frustum_z([0.0, 0.0], 0.16, 0.98, 0.18, 0.18, 12, [0.24, 0.90, 0.56, 1.0], 0.08, 1.6);
+            pb.add_frustum_z([0.0, 0.0], 0.98, 1.15, 0.22, 0.24, 12, [0.22, 0.25, 0.30, 1.0], 0.36, 0.0);
+        },
+    )
 }
 
 // ============================================================================
@@ -545,14 +576,20 @@ pub fn builtin_stasis_tube() -> MeshAsset {
 // ============================================================================
 
 pub fn builtin_gothic_pillar() -> MeshAsset {
-    single_part("gothic_pillar", "architectural", "Clustered gothic cathedral stone pier with carved capital", 1.40, |pb| {
-        pb.add_box([-0.24, -0.24, 0.0], [0.24, 0.24, 0.16], [0.48, 0.47, 0.45, 1.0], 0.70, 0.0);
-        pb.add_frustum_z([0.0, 0.0], 0.16, 1.24, 0.17, 0.15, 8, [0.56, 0.55, 0.52, 1.0], 0.65, 0.0);
-        for &(ox, oy) in &[(0.14, 0.0), (-0.14, 0.0), (0.0, 0.14), (0.0, -0.14)] {
-            pb.add_frustum_z([ox, oy], 0.16, 1.24, 0.045, 0.045, 6, [0.62, 0.60, 0.57, 1.0], 0.60, 0.0);
-        }
-        pb.add_box([-0.25, -0.25, 1.24], [0.25, 0.25, 1.40], [0.50, 0.49, 0.46, 1.0], 0.68, 0.0);
-    })
+    single_part(
+        "gothic_pillar",
+        "architectural",
+        "Clustered gothic cathedral stone pier with carved capital",
+        1.40,
+        |pb| {
+            pb.add_box([-0.24, -0.24, 0.0], [0.24, 0.24, 0.16], [0.48, 0.47, 0.45, 1.0], 0.70, 0.0);
+            pb.add_frustum_z([0.0, 0.0], 0.16, 1.24, 0.17, 0.15, 8, [0.56, 0.55, 0.52, 1.0], 0.65, 0.0);
+            for &(ox, oy) in &[(0.14, 0.0), (-0.14, 0.0), (0.0, 0.14), (0.0, -0.14)] {
+                pb.add_frustum_z([ox, oy], 0.16, 1.24, 0.045, 0.045, 6, [0.62, 0.60, 0.57, 1.0], 0.60, 0.0);
+            }
+            pb.add_box([-0.25, -0.25, 1.24], [0.25, 0.25, 1.40], [0.50, 0.49, 0.46, 1.0], 0.68, 0.0);
+        },
+    )
 }
 
 pub fn builtin_iron_railing() -> MeshAsset {
@@ -567,11 +604,17 @@ pub fn builtin_iron_railing() -> MeshAsset {
 }
 
 pub fn builtin_stone_stair_block() -> MeshAsset {
-    single_part("stone_stair_block", "architectural", "Three-tier carved limestone architectural stair block", 0.48, |pb| {
-        pb.add_box([-0.36, -0.36, 0.0], [0.36, 0.36, 0.16], [0.76, 0.73, 0.68, 1.0], 0.72, 0.0);
-        pb.add_box([-0.12, -0.36, 0.16], [0.36, 0.36, 0.32], [0.79, 0.76, 0.71, 1.0], 0.70, 0.0);
-        pb.add_box([0.12, -0.36, 0.32], [0.36, 0.36, 0.48], [0.82, 0.79, 0.74, 1.0], 0.68, 0.0);
-    })
+    single_part(
+        "stone_stair_block",
+        "architectural",
+        "Three-tier carved limestone architectural stair block",
+        0.48,
+        |pb| {
+            pb.add_box([-0.36, -0.36, 0.0], [0.36, 0.36, 0.16], [0.76, 0.73, 0.68, 1.0], 0.72, 0.0);
+            pb.add_box([-0.12, -0.36, 0.16], [0.36, 0.36, 0.32], [0.79, 0.76, 0.71, 1.0], 0.70, 0.0);
+            pb.add_box([0.12, -0.36, 0.32], [0.36, 0.36, 0.48], [0.82, 0.79, 0.74, 1.0], 0.68, 0.0);
+        },
+    )
 }
 
 pub fn builtin_park_bench() -> MeshAsset {
@@ -593,7 +636,16 @@ pub fn builtin_clock_tower_dial() -> MeshAsset {
     f.add_cylinder_x(0.04, 0.055, 0.0, 0.32, 0.26, 16, [0.94, 0.92, 0.86, 1.0], 0.35, 0.4);
     let mut h = PartBuilder::new(1);
     h.add_box([0.0, -0.015, 0.0], [0.018, 0.015, 0.20], [0.14, 0.16, 0.20, 1.0], 0.30, 0.0);
-    MeshAsset::finish_with_meta("clock_tower_dial", "architectural", "Animated brass courtyard clock dial with rotating hand", CoordSpace::ManifoldZUp, nodes, vec![f.finish(), h.finish()], Some(spin_z_anim(1, 6.0)), 0.64)
+    MeshAsset::finish_with_meta(
+        "clock_tower_dial",
+        "architectural",
+        "Animated brass courtyard clock dial with rotating hand",
+        CoordSpace::ManifoldZUp,
+        nodes,
+        vec![f.finish(), h.finish()],
+        Some(spin_z_anim(1, 6.0)),
+        0.64,
+    )
 }
 
 pub fn builtin_gazebo_pavilion() -> MeshAsset {
@@ -601,18 +653,34 @@ pub fn builtin_gazebo_pavilion() -> MeshAsset {
         pb.add_frustum_z([0.0, 0.0], 0.0, 0.10, 0.56, 0.54, 8, [0.76, 0.74, 0.70, 1.0], 0.60, 0.0);
         for i in 0..4 {
             let a = (i as f32 / 4.0) * TAU + 0.4;
-            pb.add_frustum_z([a.cos() * 0.44, a.sin() * 0.44], 0.10, 1.12, 0.045, 0.04, 8, [0.86, 0.85, 0.82, 1.0], 0.40, 0.0);
+            pb.add_frustum_z(
+                [a.cos() * 0.44, a.sin() * 0.44],
+                0.10,
+                1.12,
+                0.045,
+                0.04,
+                8,
+                [0.86, 0.85, 0.82, 1.0],
+                0.40,
+                0.0,
+            );
         }
         pb.add_frustum_z([0.0, 0.0], 1.12, 1.48, 0.60, 0.02, 8, [0.28, 0.56, 0.48, 1.0], 0.42, 0.0);
     })
 }
 
 pub fn builtin_stone_statue() -> MeshAsset {
-    single_part("stone_statue", "architectural", "Classical white marble museum sculpture bust on tiered plinth", 1.16, |pb| {
-        pb.add_box([-0.20, -0.20, 0.0], [0.20, 0.20, 0.46], [0.84, 0.85, 0.88, 1.0], 0.24, 0.0);
-        pb.add_frustum_z([0.0, 0.0], 0.46, 0.92, 0.14, 0.11, 12, [0.90, 0.91, 0.94, 1.0], 0.20, 0.0);
-        pb.add_uv_sphere([0.0, 0.0, 1.04], 0.10, 8, 12, [0.92, 0.93, 0.96, 1.0], 0.18, 0.0);
-    })
+    single_part(
+        "stone_statue",
+        "architectural",
+        "Classical white marble museum sculpture bust on tiered plinth",
+        1.16,
+        |pb| {
+            pb.add_box([-0.20, -0.20, 0.0], [0.20, 0.20, 0.46], [0.84, 0.85, 0.88, 1.0], 0.24, 0.0);
+            pb.add_frustum_z([0.0, 0.0], 0.46, 0.92, 0.14, 0.11, 12, [0.90, 0.91, 0.94, 1.0], 0.20, 0.0);
+            pb.add_uv_sphere([0.0, 0.0, 1.04], 0.10, 8, 12, [0.92, 0.93, 0.96, 1.0], 0.18, 0.0);
+        },
+    )
 }
 
 pub fn builtin_bridge_span() -> MeshAsset {
@@ -646,7 +714,16 @@ pub fn builtin_generator_unit() -> MeshAsset {
     let mut f = PartBuilder::new(1);
     f.add_box([0.0, -0.12, -0.02], [0.02, 0.12, 0.02], [0.18, 0.20, 0.24, 1.0], 0.35, 0.0);
     f.add_box([0.0, -0.02, -0.12], [0.02, 0.02, 0.12], [0.18, 0.20, 0.24, 1.0], 0.35, 0.0);
-    MeshAsset::finish_with_meta("generator_unit", "industrial", "Animated yellow diesel power generator with exhaust stack", CoordSpace::ManifoldZUp, nodes, vec![b.finish(), f.finish()], Some(spin_z_anim(1, 1.2)), 0.78)
+    MeshAsset::finish_with_meta(
+        "generator_unit",
+        "industrial",
+        "Animated yellow diesel power generator with exhaust stack",
+        CoordSpace::ManifoldZUp,
+        nodes,
+        vec![b.finish(), f.finish()],
+        Some(spin_z_anim(1, 1.2)),
+        0.78,
+    )
 }
 
 pub fn builtin_conveyor_roller() -> MeshAsset {
@@ -661,16 +738,31 @@ pub fn builtin_conveyor_roller() -> MeshAsset {
     }
     let mut b = PartBuilder::new(1);
     b.add_box([-0.38, -0.18, 0.0], [0.38, 0.18, 0.03], [0.14, 0.15, 0.18, 1.0], 0.72, 0.0);
-    MeshAsset::finish_with_meta("conveyor_roller", "industrial", "Factory roller conveyor belt section", CoordSpace::ManifoldZUp, nodes, vec![f.finish(), b.finish()], Some(bob_z_anim(1, 0.34, 0.015, 1.0)), 0.38)
+    MeshAsset::finish_with_meta(
+        "conveyor_roller",
+        "industrial",
+        "Factory roller conveyor belt section",
+        CoordSpace::ManifoldZUp,
+        nodes,
+        vec![f.finish(), b.finish()],
+        Some(bob_z_anim(1, 0.34, 0.015, 1.0)),
+        0.38,
+    )
 }
 
 pub fn builtin_welding_tank() -> MeshAsset {
-    single_part("welding_tank", "industrial", "Pressurized twin oxygen-acetylene welding gas cylinder cart", 0.78, |pb| {
-        pb.add_box([-0.14, -0.18, 0.0], [0.14, 0.18, 0.05], [0.24, 0.26, 0.30, 1.0], 0.50, 0.0);
-        pb.add_frustum_z([0.0, -0.09], 0.05, 0.68, 0.075, 0.075, 10, [0.16, 0.56, 0.32, 1.0], 0.32, 0.0);
-        pb.add_frustum_z([0.0, 0.09], 0.05, 0.60, 0.08, 0.08, 10, [0.76, 0.18, 0.16, 1.0], 0.32, 0.0);
-        pb.add_uv_sphere([0.0, -0.09, 0.71], 0.05, 6, 8, [0.85, 0.72, 0.22, 1.0], 0.22, 0.0);
-    })
+    single_part(
+        "welding_tank",
+        "industrial",
+        "Pressurized twin oxygen-acetylene welding gas cylinder cart",
+        0.78,
+        |pb| {
+            pb.add_box([-0.14, -0.18, 0.0], [0.14, 0.18, 0.05], [0.24, 0.26, 0.30, 1.0], 0.50, 0.0);
+            pb.add_frustum_z([0.0, -0.09], 0.05, 0.68, 0.075, 0.075, 10, [0.16, 0.56, 0.32, 1.0], 0.32, 0.0);
+            pb.add_frustum_z([0.0, 0.09], 0.05, 0.60, 0.08, 0.08, 10, [0.76, 0.18, 0.16, 1.0], 0.32, 0.0);
+            pb.add_uv_sphere([0.0, -0.09, 0.71], 0.05, 6, 8, [0.85, 0.72, 0.22, 1.0], 0.22, 0.0);
+        },
+    )
 }
 
 pub fn builtin_toolbox_chest() -> MeshAsset {
@@ -693,7 +785,16 @@ pub fn builtin_warning_beacon() -> MeshAsset {
     s.add_frustum_z([0.0, 0.0], 0.10, 0.62, 0.04, 0.04, 8, [0.92, 0.72, 0.12, 1.0], 0.42, 0.0);
     let mut l = PartBuilder::new(1);
     l.add_uv_sphere([0.0, 0.0, 0.04], 0.08, 8, 10, [1.0, 0.42, 0.08, 1.0], 0.10, 3.2);
-    MeshAsset::finish_with_meta("warning_beacon", "industrial", "Rotating amber industrial hazard strobe beacon", CoordSpace::ManifoldZUp, nodes, vec![s.finish(), l.finish()], Some(spin_z_anim(1, 1.0)), 0.76)
+    MeshAsset::finish_with_meta(
+        "warning_beacon",
+        "industrial",
+        "Rotating amber industrial hazard strobe beacon",
+        CoordSpace::ManifoldZUp,
+        nodes,
+        vec![s.finish(), l.finish()],
+        Some(spin_z_anim(1, 1.0)),
+        0.76,
+    )
 }
 
 pub fn builtin_crane_hoist() -> MeshAsset {
@@ -706,15 +807,31 @@ pub fn builtin_crane_hoist() -> MeshAsset {
 }
 
 pub fn builtin_fuel_silo() -> MeshAsset {
-    single_part("fuel_silo", "industrial", "Cylindrical pressurized chemical storage silo with support struts", 1.28, |pb| {
-        pb.add_frustum_z([0.0, 0.0], 0.20, 1.12, 0.28, 0.28, 14, [0.76, 0.79, 0.82, 1.0], 0.34, 0.0);
-        pb.add_uv_sphere([0.0, 0.0, 1.12], 0.28, 8, 14, [0.76, 0.79, 0.82, 1.0], 0.34, 0.0);
-        pb.add_frustum_z([0.0, 0.0], 0.58, 0.72, 0.285, 0.285, 14, [0.92, 0.52, 0.10, 1.0], 0.40, 0.0);
-        for i in 0..4 {
-            let a = (i as f32 / 4.0) * TAU;
-            pb.add_frustum_z([a.cos() * 0.22, a.sin() * 0.22], 0.0, 0.26, 0.035, 0.035, 6, [0.26, 0.28, 0.32, 1.0], 0.45, 0.0);
-        }
-    })
+    single_part(
+        "fuel_silo",
+        "industrial",
+        "Cylindrical pressurized chemical storage silo with support struts",
+        1.28,
+        |pb| {
+            pb.add_frustum_z([0.0, 0.0], 0.20, 1.12, 0.28, 0.28, 14, [0.76, 0.79, 0.82, 1.0], 0.34, 0.0);
+            pb.add_uv_sphere([0.0, 0.0, 1.12], 0.28, 8, 14, [0.76, 0.79, 0.82, 1.0], 0.34, 0.0);
+            pb.add_frustum_z([0.0, 0.0], 0.58, 0.72, 0.285, 0.285, 14, [0.92, 0.52, 0.10, 1.0], 0.40, 0.0);
+            for i in 0..4 {
+                let a = (i as f32 / 4.0) * TAU;
+                pb.add_frustum_z(
+                    [a.cos() * 0.22, a.sin() * 0.22],
+                    0.0,
+                    0.26,
+                    0.035,
+                    0.035,
+                    6,
+                    [0.26, 0.28, 0.32, 1.0],
+                    0.45,
+                    0.0,
+                );
+            }
+        },
+    )
 }
 
 // ============================================================================
@@ -731,14 +848,25 @@ pub fn builtin_sofa_couch() -> MeshAsset {
 }
 
 pub fn builtin_bookshelf_tall() -> MeshAsset {
-    single_part("bookshelf_tall", "office", "Tall mahogany library bookcase stocked with colorful volumes", 1.18, |pb| {
-        pb.add_box([-0.14, -0.34, 0.0], [0.14, 0.34, 1.18], [0.36, 0.18, 0.11, 1.0], 0.42, 0.0);
-        let cols = [[0.72, 0.18, 0.18, 1.0], [0.18, 0.42, 0.68, 1.0], [0.22, 0.54, 0.34, 1.0], [0.84, 0.66, 0.24, 1.0]];
-        for row in 0..4 {
-            let z = 0.12 + row as f32 * 0.26;
-            pb.add_box([0.02, -0.28, z], [0.145, 0.28, z + 0.18], cols[row % 4], 0.65, 0.0);
-        }
-    })
+    single_part(
+        "bookshelf_tall",
+        "office",
+        "Tall mahogany library bookcase stocked with colorful volumes",
+        1.18,
+        |pb| {
+            pb.add_box([-0.14, -0.34, 0.0], [0.14, 0.34, 1.18], [0.36, 0.18, 0.11, 1.0], 0.42, 0.0);
+            let cols = [
+                [0.72, 0.18, 0.18, 1.0],
+                [0.18, 0.42, 0.68, 1.0],
+                [0.22, 0.54, 0.34, 1.0],
+                [0.84, 0.66, 0.24, 1.0],
+            ];
+            for row in 0..4 {
+                let z = 0.12 + row as f32 * 0.26;
+                pb.add_box([0.02, -0.28, z], [0.145, 0.28, z + 0.18], cols[row % 4], 0.65, 0.0);
+            }
+        },
+    )
 }
 
 pub fn builtin_conference_table() -> MeshAsset {
@@ -758,11 +886,17 @@ pub fn builtin_water_cooler() -> MeshAsset {
 }
 
 pub fn builtin_elevator_panel() -> MeshAsset {
-    single_part("elevator_panel", "office", "Brushed steel elevator call column with illuminated floor display", 0.82, |pb| {
-        pb.add_box([-0.06, -0.10, 0.0], [0.06, 0.10, 0.82], [0.68, 0.71, 0.75, 1.0], 0.25, 0.0);
-        pb.add_box([0.06, -0.06, 0.56], [0.075, 0.06, 0.74], [0.95, 0.30, 0.14, 1.0], 0.12, 2.2);
-        pb.add_uv_sphere([0.065, 0.0, 0.44], 0.025, 6, 8, [0.22, 0.92, 0.52, 1.0], 0.12, 2.0);
-    })
+    single_part(
+        "elevator_panel",
+        "office",
+        "Brushed steel elevator call column with illuminated floor display",
+        0.82,
+        |pb| {
+            pb.add_box([-0.06, -0.10, 0.0], [0.06, 0.10, 0.82], [0.68, 0.71, 0.75, 1.0], 0.25, 0.0);
+            pb.add_box([0.06, -0.06, 0.56], [0.075, 0.06, 0.74], [0.95, 0.30, 0.14, 1.0], 0.12, 2.2);
+            pb.add_uv_sphere([0.065, 0.0, 0.44], 0.025, 6, 8, [0.22, 0.92, 0.52, 1.0], 0.12, 2.0);
+        },
+    )
 }
 
 pub fn builtin_arcade_cabinet() -> MeshAsset {
@@ -776,7 +910,16 @@ pub fn builtin_arcade_cabinet() -> MeshAsset {
     c.add_box([0.22, -0.20, 0.40], [0.32, 0.20, 0.50], [0.24, 0.20, 0.36, 1.0], 0.42, 0.0);
     let mut m = PartBuilder::new(1);
     m.add_box([0.05, -0.20, -0.05], [0.08, 0.20, 0.05], [1.0, 0.26, 0.76, 1.0], 0.10, 2.8);
-    MeshAsset::finish_with_meta("arcade_cabinet", "office", "Retro synthwave arcade cabinet with glowing marquee", CoordSpace::ManifoldZUp, nodes, vec![c.finish(), m.finish()], Some(bob_z_anim(1, 0.94, 0.015, 1.4)), 1.04)
+    MeshAsset::finish_with_meta(
+        "arcade_cabinet",
+        "office",
+        "Retro synthwave arcade cabinet with glowing marquee",
+        CoordSpace::ManifoldZUp,
+        nodes,
+        vec![c.finish(), m.finish()],
+        Some(bob_z_anim(1, 0.94, 0.015, 1.4)),
+        1.04,
+    )
 }
 
 pub fn builtin_grand_piano() -> MeshAsset {
@@ -813,7 +956,16 @@ pub fn builtin_iron_chandelier() -> MeshAsset {
         pb.add_frustum_z([x, y], 0.18, 0.30, 0.022, 0.022, 6, [0.94, 0.90, 0.80, 1.0], 0.60, 0.0);
         pb.add_uv_sphere([x, y, 0.33], 0.032, 6, 8, [1.0, 0.72, 0.18, 1.0], 0.10, 3.2);
     }
-    MeshAsset::finish_with_meta("iron_chandelier", "fantasy", "Rotating wrought-iron cathedral candle chandelier", CoordSpace::ManifoldZUp, nodes, vec![pb.finish()], Some(spin_z_anim(0, 8.0)), 0.44)
+    MeshAsset::finish_with_meta(
+        "iron_chandelier",
+        "fantasy",
+        "Rotating wrought-iron cathedral candle chandelier",
+        CoordSpace::ManifoldZUp,
+        nodes,
+        vec![pb.finish()],
+        Some(spin_z_anim(0, 8.0)),
+        0.44,
+    )
 }
 
 pub fn builtin_cauldron_brew() -> MeshAsset {
@@ -828,16 +980,31 @@ pub fn builtin_cauldron_brew() -> MeshAsset {
     let mut b = PartBuilder::new(1);
     b.add_uv_sphere([0.06, 0.04, 0.05], 0.04, 6, 8, [0.36, 1.0, 0.56, 1.0], 0.10, 2.4);
     b.add_uv_sphere([-0.05, -0.04, 0.11], 0.028, 6, 8, [0.36, 1.0, 0.56, 1.0], 0.10, 2.4);
-    MeshAsset::finish_with_meta("cauldron_brew", "fantasy", "Bubbling emerald alchemist iron cauldron", CoordSpace::ManifoldZUp, nodes, vec![p.finish(), b.finish()], Some(bob_z_anim(1, 0.39, 0.08, 1.6)), 0.54)
+    MeshAsset::finish_with_meta(
+        "cauldron_brew",
+        "fantasy",
+        "Bubbling emerald alchemist iron cauldron",
+        CoordSpace::ManifoldZUp,
+        nodes,
+        vec![p.finish(), b.finish()],
+        Some(bob_z_anim(1, 0.39, 0.08, 1.6)),
+        0.54,
+    )
 }
 
 pub fn builtin_bookshelf_arcane() -> MeshAsset {
-    single_part("bookshelf_arcane", "fantasy", "Carved dark oak arcane library shelves with glowing runes", 1.20, |pb| {
-        pb.add_box([-0.16, -0.36, 0.0], [0.16, 0.36, 1.20], [0.24, 0.14, 0.10, 1.0], 0.55, 0.0);
-        pb.add_box([0.16, -0.28, 0.24], [0.175, 0.28, 0.42], [0.56, 0.22, 0.92, 1.0], 0.25, 1.4);
-        pb.add_box([0.16, -0.28, 0.58], [0.175, 0.28, 0.76], [0.22, 0.74, 0.95, 1.0], 0.25, 1.4);
-        pb.add_box([0.16, -0.28, 0.90], [0.175, 0.28, 1.06], [0.92, 0.70, 0.22, 1.0], 0.25, 1.2);
-    })
+    single_part(
+        "bookshelf_arcane",
+        "fantasy",
+        "Carved dark oak arcane library shelves with glowing runes",
+        1.20,
+        |pb| {
+            pb.add_box([-0.16, -0.36, 0.0], [0.16, 0.36, 1.20], [0.24, 0.14, 0.10, 1.0], 0.55, 0.0);
+            pb.add_box([0.16, -0.28, 0.24], [0.175, 0.28, 0.42], [0.56, 0.22, 0.92, 1.0], 0.25, 1.4);
+            pb.add_box([0.16, -0.28, 0.58], [0.175, 0.28, 0.76], [0.22, 0.74, 0.95, 1.0], 0.25, 1.4);
+            pb.add_box([0.16, -0.28, 0.90], [0.175, 0.28, 1.06], [0.92, 0.70, 0.22, 1.0], 0.25, 1.2);
+        },
+    )
 }
 
 pub fn builtin_weapon_rack() -> MeshAsset {
@@ -885,7 +1052,16 @@ pub fn builtin_portal_mirror() -> MeshAsset {
     f.add_box([-0.06, -0.34, 1.14], [0.06, 0.34, 1.24], [0.84, 0.68, 0.24, 1.0], 0.24, 0.0);
     let mut v = PartBuilder::new(1);
     v.add_box([-0.01, -0.22, -0.46], [0.01, 0.22, 0.46], [0.38, 0.84, 1.0, 1.0], 0.05, 2.2);
-    MeshAsset::finish_with_meta("portal_mirror", "fantasy", "Gilded full-length non-Euclidean portal mirror frame", CoordSpace::ManifoldZUp, nodes, vec![f.finish(), v.finish()], Some(bob_z_anim(1, 0.63, 0.02, 2.0)), 1.24)
+    MeshAsset::finish_with_meta(
+        "portal_mirror",
+        "fantasy",
+        "Gilded full-length non-Euclidean portal mirror frame",
+        CoordSpace::ManifoldZUp,
+        nodes,
+        vec![f.finish(), v.finish()],
+        Some(bob_z_anim(1, 0.63, 0.02, 2.0)),
+        1.24,
+    )
 }
 
 pub fn builtin_anvil_forge() -> MeshAsset {
@@ -914,7 +1090,13 @@ pub fn builtin_palm_tree() -> MeshAsset {
         pb.add_frustum_z([0.0, 0.0], 0.0, 1.24, 0.09, 0.055, 8, [0.54, 0.40, 0.24, 1.0], 0.86, 0.0);
         for i in 0..6 {
             let a = (i as f32 / 6.0) * TAU;
-            pb.add_box([a.cos() * 0.22 - 0.18, a.sin() * 0.22 - 0.08, 1.22], [a.cos() * 0.22 + 0.18, a.sin() * 0.22 + 0.08, 1.32], [0.20, 0.56, 0.22, 1.0], 0.78, 0.0);
+            pb.add_box(
+                [a.cos() * 0.22 - 0.18, a.sin() * 0.22 - 0.08, 1.22],
+                [a.cos() * 0.22 + 0.18, a.sin() * 0.22 + 0.08, 1.32],
+                [0.20, 0.56, 0.22, 1.0],
+                0.78,
+                0.0,
+            );
         }
     })
 }
@@ -929,12 +1111,25 @@ pub fn builtin_crystal_tree() -> MeshAsset {
     let mut c = PartBuilder::new(1);
     c.add_frustum_z([0.0, 0.0], 0.0, 0.42, 0.24, 0.01, 6, [0.28, 0.86, 1.0, 1.0], 0.08, 2.2);
     c.add_torus_z([0.0, 0.0, 0.04], 0.28, 0.018, 12, 5, [0.76, 0.34, 1.0, 1.0], 0.10, 2.4);
-    MeshAsset::finish_with_meta("crystal_tree", "nature", "Animated glowing bioluminescent crystalline sanctuary tree", CoordSpace::ManifoldZUp, nodes, vec![t.finish(), c.finish()], Some(spin_z_anim(1, 5.0)), 1.36)
+    MeshAsset::finish_with_meta(
+        "crystal_tree",
+        "nature",
+        "Animated glowing bioluminescent crystalline sanctuary tree",
+        CoordSpace::ManifoldZUp,
+        nodes,
+        vec![t.finish(), c.finish()],
+        Some(spin_z_anim(1, 5.0)),
+        1.36,
+    )
 }
 
 pub fn builtin_mushroom_cluster() -> MeshAsset {
     single_part("mushroom_cluster", "nature", "Glowing cavern bioluminescent azure mushroom cluster", 0.46, |pb| {
-        for &(x, y, h, r) in &[(0.0f32, 0.0f32, 0.42f32, 0.16f32), (0.14, 0.09, 0.28, 0.11), (-0.12, 0.10, 0.24, 0.09)] {
+        for &(x, y, h, r) in &[
+            (0.0f32, 0.0f32, 0.42f32, 0.16f32),
+            (0.14, 0.09, 0.28, 0.11),
+            (-0.12, 0.10, 0.24, 0.09),
+        ] {
             pb.add_frustum_z([x, y], 0.0, h * 0.72, r * 0.26, r * 0.20, 8, [0.84, 0.82, 0.76, 1.0], 0.75, 0.0);
             pb.add_frustum_z([x, y], h * 0.68, h, r, 0.02, 10, [0.22, 0.82, 1.0, 1.0], 0.18, 2.2);
         }
@@ -955,7 +1150,16 @@ pub fn builtin_campfire_pit() -> MeshAsset {
     let mut fl = PartBuilder::new(1);
     fl.add_frustum_z([0.0, 0.0], 0.0, 0.30, 0.12, 0.01, 8, [1.0, 0.50, 0.08, 1.0], 0.10, 3.4);
     fl.add_frustum_z([0.04, -0.03], 0.0, 0.22, 0.08, 0.01, 6, [1.0, 0.82, 0.20, 1.0], 0.10, 3.6);
-    MeshAsset::finish_with_meta("campfire_pit", "nature", "Animated stone-ringed outdoor campfire with flickering embers", CoordSpace::ManifoldZUp, nodes, vec![s.finish(), fl.finish()], Some(spin_z_anim(1, 1.4)), 0.44)
+    MeshAsset::finish_with_meta(
+        "campfire_pit",
+        "nature",
+        "Animated stone-ringed outdoor campfire with flickering embers",
+        CoordSpace::ManifoldZUp,
+        nodes,
+        vec![s.finish(), fl.finish()],
+        Some(spin_z_anim(1, 1.4)),
+        0.44,
+    )
 }
 
 pub fn builtin_lily_pad_rock() -> MeshAsset {

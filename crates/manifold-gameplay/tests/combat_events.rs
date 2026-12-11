@@ -5,8 +5,8 @@ use manifold_core::builder::WorldBuilder;
 use manifold_core::consts::mat;
 use manifold_core::view::{PostProfile, SoundAt};
 use manifold_core::world::{
-    ActorPhysicsDef, ActorSpawnDef, CellId, LevelMeta, NpcBehavior, NpcDisposition, NpcRole,
-    NpcSpawnDef, NpcTuning, Pose, World,
+    ActorPhysicsDef, ActorSpawnDef, CellId, LevelMeta, NpcBehavior, NpcDisposition, NpcRole, NpcSpawnDef, NpcTuning,
+    Pose, World,
 };
 use manifold_gameplay::{GameEvent, GameSession, PlayerInput, WeaponDef};
 use manifold_physics::{DEFAULT_EXPLOSION_DAMAGE, DEFAULT_SPLASH_DAMAGE, Projectile};
@@ -14,11 +14,7 @@ use manifold_physics::{DEFAULT_EXPLOSION_DAMAGE, DEFAULT_SPLASH_DAMAGE, Projecti
 const DT: f32 = 1.0 / 60.0;
 
 fn session(world: World) -> GameSession {
-    GameSession::new(
-        world,
-        AssetRegistry::builtin_starter(),
-        PostProfile::CleanModern,
-    )
+    GameSession::new(world, AssetRegistry::builtin_starter(), PostProfile::CleanModern)
 }
 
 fn room(b: &mut WorldBuilder, w: u32, h: u32) -> manifold_core::builder::Patch {
@@ -104,12 +100,7 @@ fn run(s: &mut GameSession, input: &PlayerInput, frames: usize) -> Vec<GameEvent
 fn damage(ev: &[GameEvent]) -> Vec<(String, f32, String)> {
     ev.iter()
         .filter_map(|e| match e {
-            GameEvent::NpcDamaged {
-                npc_id,
-                amount,
-                source,
-                ..
-            } => Some((npc_id.clone(), *amount, source.clone())),
+            GameEvent::NpcDamaged { npc_id, amount, source, .. } => Some((npc_id.clone(), *amount, source.clone())),
             _ => None,
         })
         .collect()
@@ -147,29 +138,16 @@ fn a_rocket_blast_hurts_two_npcs_and_reports_both_amounts_as_the_players() {
     let splash = rocket.blast.splash_damage;
     let i = s.give_weapon(rocket);
     s.equip_weapon(i);
-    let mut ev = run(
-        &mut s,
-        &PlayerInput {
-            fire: true,
-            fire_held: true,
-            ..PlayerInput::default()
-        },
-        1,
-    );
+    let mut ev = run(&mut s, &PlayerInput { fire: true, fire_held: true, ..PlayerInput::default() }, 1);
     ev.extend(run(&mut s, &PlayerInput::default(), 120));
     assert_eq!(explosion_owners(&ev), ["player"], "{ev:?}");
     let hits = damage(&ev);
     for id in ["left", "right"] {
-        let (_, amount, source) = hits
-            .iter()
-            .find(|(n, _, _)| n == id)
-            .unwrap_or_else(|| panic!("no NpcDamaged for {id}: {ev:?}"));
+        let (_, amount, source) =
+            hits.iter().find(|(n, _, _)| n == id).unwrap_or_else(|| panic!("no NpcDamaged for {id}: {ev:?}"));
         assert_eq!(source, "player");
         assert!(*amount > 0.0 && *amount <= splash, "{id}: {amount}");
-        assert!(
-            (300.0 - health(&s, id) - amount).abs() < 1e-3,
-            "{id}: the event reports what the NPC lost"
-        );
+        assert!((300.0 - health(&s, id) - amount).abs() < 1e-3, "{id}: the event reports what the NPC lost");
     }
 }
 
@@ -217,13 +195,9 @@ fn a_barrel_chain_set_off_by_the_player_reports_the_player_for_every_blast() {
         ..LevelMeta::default()
     });
     let mut s = session(world);
-    s.physics
-        .spawn_projectile(bolt("player", r.at(1, 0), 0.6, 0.3, [6.0, 0.0, 0.0], 100.0));
+    s.physics.spawn_projectile(bolt("player", r.at(1, 0), 0.6, 0.3, [6.0, 0.0, 0.0], 100.0));
     let ev = run(&mut s, &PlayerInput::default(), 60);
-    let destroyed = ev
-        .iter()
-        .filter(|e| matches!(e, GameEvent::ActorDestroyed { .. }))
-        .count();
+    let destroyed = ev.iter().filter(|e| matches!(e, GameEvent::ActorDestroyed { .. })).count();
     assert_eq!(destroyed, 2, "the second barrel goes off in the first one's blast: {ev:?}");
     assert_eq!(explosion_owners(&ev), ["player", "player"]);
 
@@ -268,10 +242,8 @@ fn only_hostile_npcs_take_splash_and_a_direct_hit_is_reported_before_the_defeat(
     assert_eq!(hits.len(), 1, "{hits:?}");
     assert_eq!((hits[0].0.as_str(), hits[0].2.as_str()), ("weak", "player"));
     let dmg_at = ev.iter().position(|e| matches!(e, GameEvent::NpcDamaged { .. })).unwrap();
-    let dead_at = ev
-        .iter()
-        .position(|e| matches!(e, GameEvent::NpcDefeated { npc_id } if npc_id == "weak"))
-        .expect("defeated");
+    let dead_at =
+        ev.iter().position(|e| matches!(e, GameEvent::NpcDefeated { npc_id } if npc_id == "weak")).expect("defeated");
     assert!(dmg_at < dead_at);
 
     // A direct hit on a hostile NPC: reported with the shooter, the hit point and the amount.
@@ -287,19 +259,14 @@ fn only_hostile_npcs_take_splash_and_a_direct_hit_is_reported_before_the_defeat(
             ..LevelMeta::default()
         })
     });
-    t.physics
-        .spawn_projectile(bolt("player", 0, 0.9, 0.5, [6.0, 0.0, 0.0], 25.0));
+    t.physics.spawn_projectile(bolt("player", 0, 0.9, 0.5, [6.0, 0.0, 0.0], 25.0));
     let ev = run(&mut t, &PlayerInput::default(), 30);
     let hit = ev
         .iter()
         .find_map(|e| match e {
-            GameEvent::NpcDamaged {
-                npc_id,
-                amount,
-                cell,
-                pos,
-                source,
-            } => Some((npc_id.clone(), *amount, *cell, *pos, source.clone())),
+            GameEvent::NpcDamaged { npc_id, amount, cell, pos, source } => {
+                Some((npc_id.clone(), *amount, *cell, *pos, source.clone()))
+            }
             _ => None,
         })
         .expect("NpcDamaged");
@@ -307,8 +274,7 @@ fn only_hostile_npcs_take_splash_and_a_direct_hit_is_reported_before_the_defeat(
     assert!(hit.3[0] < 0.5 && (hit.3[2] - 0.5).abs() < 0.1, "hit point {:?}", hit.3);
     assert_eq!(health(&t, "target"), 275.0);
     // A bolt into a friendly NPC hurts nobody and reports nothing.
-    t.physics
-        .spawn_projectile(bolt("player", 2, 0.1, 0.5, [6.0, 0.0, 0.0], 25.0));
+    t.physics.spawn_projectile(bolt("player", 2, 0.1, 0.5, [6.0, 0.0, 0.0], 25.0));
     let ev = run(&mut t, &PlayerInput::default(), 30);
     assert!(damage(&ev).is_empty(), "{ev:?}");
     assert_eq!(health(&t, "friend"), 300.0);
@@ -329,9 +295,9 @@ fn splash_damage_is_a_per_explosion_value() {
         let (mut ev, mut dirty, mut snd) = (Vec::new(), Vec::new(), Vec::<SoundAt>::new());
         match splash {
             None => s.trigger_explosion(0, [0.5, 0.5, 0.4], 2.0, 0.0, 0.0, &mut ev, &mut dirty, &mut snd),
-            Some(v) => s.trigger_explosion_owned(
-                0, [0.5, 0.5, 0.4], 2.0, 0.0, 0.0, v, "", &mut ev, &mut dirty, &mut snd,
-            ),
+            Some(v) => {
+                s.trigger_explosion_owned(0, [0.5, 0.5, 0.4], 2.0, 0.0, 0.0, v, "", &mut ev, &mut dirty, &mut snd)
+            }
         }
         damage(&ev)[0].1
     };
@@ -339,10 +305,7 @@ fn splash_damage_is_a_per_explosion_value() {
     let ten = blast(&mut make(), Some(10.0));
     assert_eq!(DEFAULT_SPLASH_DAMAGE, 85.0);
     assert!(default_amount > 0.0);
-    assert!(
-        (ten / default_amount - 10.0 / 85.0).abs() < 1e-5,
-        "same falloff, scaled: {ten} vs {default_amount}"
-    );
+    assert!((ten / default_amount - 10.0 / 85.0).abs() < 1e-5, "same falloff, scaled: {ten} vs {default_amount}");
 
     // A projectile carries its own splash damage into its explosion.
     let mut s = make();

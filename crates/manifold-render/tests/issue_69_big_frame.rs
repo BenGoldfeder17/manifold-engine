@@ -13,8 +13,8 @@ use manifold_core::gpu::{LightBake, pack_cells};
 use manifold_core::view::Camera;
 use manifold_core::world::World;
 use manifold_render::{
-    BackendPreference, DebugView, FrameScene, RayQuality, RenderConfig, Renderer, UpscaleMode,
-    create_headless_context, create_headless_context_with_storage_limit, required_limits,
+    BackendPreference, DebugView, FrameScene, RayQuality, RenderConfig, Renderer, UpscaleMode, create_headless_context,
+    create_headless_context_with_storage_limit, required_limits,
 };
 
 const W: u32 = 160;
@@ -100,7 +100,14 @@ fn scene<'a>(world: &'a World, meshes: &'a MeshGpuFrame) -> FrameScene<'a> {
         fov_y: 70.0_f32.to_radians(),
         ..Camera::default()
     };
-    FrameScene { world: Some(world), camera, meshes: Some(meshes), fog_density: 0.0, reset_history: true, ..FrameScene::default() }
+    FrameScene {
+        world: Some(world),
+        camera,
+        meshes: Some(meshes),
+        fog_density: 0.0,
+        reset_history: true,
+        ..FrameScene::default()
+    }
 }
 
 /// Writes the big frame's image to `$MANIFOLD_ISSUE69_OUT/big_frame.png` when that is set.
@@ -146,7 +153,8 @@ fn frame_over_the_binding_limit_renders_with_drops() {
     save(&img);
     let dropped = r.dropped_mesh_instances();
     let g = r.read_gbuffer(&ctx.device, &ctx.queue).expect("G-buffer");
-    let mesh_px = (0..H).flat_map(|y| (0..W).map(move |x| (x, y))).filter(|&(x, y)| g.at(x, y).mesh_hit().is_some()).count();
+    let mesh_px =
+        (0..H).flat_map(|y| (0..W).map(move |x| (x, y))).filter(|&(x, y)| g.at(x, y).mesh_hit().is_some()).count();
     let kept = g.instances.len();
 
     // A frame under the limit, on the same renderer: nothing is dropped.

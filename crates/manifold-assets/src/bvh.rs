@@ -1,8 +1,7 @@
 //! Stackless threaded skip-pointer SAH BVH for GPU ray tracing of 3D meshes across portals.
 
 use crate::math::{
-    cross3, dot3, normalize3, oct_decode_snorm16, sub3, unpack_rgba8, unpack_rough_emit,
-    unpack_tri_material,
+    cross3, dot3, normalize3, oct_decode_snorm16, sub3, unpack_rgba8, unpack_rough_emit, unpack_tri_material,
 };
 use bytemuck::{Pod, Zeroable};
 use manifold_core::topo::{pass_sight, unfold_all};
@@ -150,16 +149,8 @@ impl GpuMeshTri {
 
     #[inline]
     pub fn aabb(&self) -> ([f32; 3], [f32; 3]) {
-        let v1 = [
-            self.v0[0] + self.e1[0],
-            self.v0[1] + self.e1[1],
-            self.v0[2] + self.e1[2],
-        ];
-        let v2 = [
-            self.v0[0] + self.e2[0],
-            self.v0[1] + self.e2[1],
-            self.v0[2] + self.e2[2],
-        ];
+        let v1 = [self.v0[0] + self.e1[0], self.v0[1] + self.e1[1], self.v0[2] + self.e1[2]];
+        let v2 = [self.v0[0] + self.e2[0], self.v0[1] + self.e2[1], self.v0[2] + self.e2[2]];
         (
             [
                 self.v0[0].min(v1[0]).min(v2[0]) - AABB_PAD,
@@ -358,12 +349,7 @@ const EMPTY_HI: [f32; 3] = [f32::NEG_INFINITY; 3];
 /// order always give the same tree.
 pub fn build_bvh(tris: &[GpuMeshTri]) -> BuiltBvh {
     if tris.is_empty() {
-        return BuiltBvh {
-            nodes: Vec::new(),
-            tris: Vec::new(),
-            aabb_min: [0.0; 3],
-            aabb_max: [0.0; 3],
-        };
+        return BuiltBvh { nodes: Vec::new(), tris: Vec::new(), aabb_min: [0.0; 3], aabb_max: [0.0; 3] };
     }
     let boxes: Vec<([f32; 3], [f32; 3])> = tris.iter().map(|t| t.aabb()).collect();
     // Non-finite centroids (degenerate input) are pinned to 0 so they cannot poison the bins.
@@ -447,9 +433,8 @@ pub fn build_bvh(tris: &[GpuMeshTri]) -> BuiltBvh {
                     continue; // a leaf is cheaper
                 }
                 let scale = SAH_BINS as f32 / (c_hi[axis] - c_lo[axis]);
-                let goes_left = |i: u32| {
-                    (((cents[i as usize][axis] - c_lo[axis]) * scale) as usize).min(SAH_BINS - 1) < split
-                };
+                let goes_left =
+                    |i: u32| (((cents[i as usize][axis] - c_lo[axis]) * scale) as usize).min(SAH_BINS - 1) < split;
                 // Stable partition keeps the order deterministic.
                 scratch.clear();
                 scratch.extend(slice.iter().copied().filter(|&i| goes_left(i)));
@@ -511,12 +496,7 @@ pub fn build_bvh(tris: &[GpuMeshTri]) -> BuiltBvh {
         }
     }
 
-    BuiltBvh {
-        nodes: gpu_nodes,
-        tris: ordered_tris,
-        aabb_min: arena[0].lo,
-        aabb_max: arena[0].hi,
-    }
+    BuiltBvh { nodes: gpu_nodes, tris: ordered_tris, aabb_min: arena[0].lo, aabb_max: arena[0].hi }
 }
 
 /// Append a posed [`BuiltBvh`] into a [`MeshGpuFrame`], returning `(bvh_root_idx, node_count)`.
@@ -526,22 +506,10 @@ pub fn append_bvh_to_frame(frame: &mut MeshGpuFrame, bvh: &BuiltBvh) -> (u32, u3
     frame.tris.extend_from_slice(&bvh.tris);
     for n in &bvh.nodes {
         let count = n.leaf_info >> 24;
-        let leaf_info = if count > 0 {
-            (count << 24) | (((n.leaf_info & 0x00FF_FFFF) + tri_base) & 0x00FF_FFFF)
-        } else {
-            0
-        };
-        let miss_skip = if n.miss_skip == BVH_SENTINEL {
-            BVH_SENTINEL
-        } else {
-            n.miss_skip + node_base
-        };
-        frame.nodes.push(GpuBvhNode {
-            aabb_min: n.aabb_min,
-            leaf_info,
-            aabb_max: n.aabb_max,
-            miss_skip,
-        });
+        let leaf_info =
+            if count > 0 { (count << 24) | (((n.leaf_info & 0x00FF_FFFF) + tri_base) & 0x00FF_FFFF) } else { 0 };
+        let miss_skip = if n.miss_skip == BVH_SENTINEL { BVH_SENTINEL } else { n.miss_skip + node_base };
+        frame.nodes.push(GpuBvhNode { aabb_min: n.aabb_min, leaf_info, aabb_max: n.aabb_max, miss_skip });
     }
     (node_base, bvh.nodes.len() as u32)
 }
@@ -602,8 +570,10 @@ fn posed_box_overlaps_cell(
             return false;
         }
         let proj = |p: &[f32; 2]| (p[0] * a[0] + p[1] * a[1]) / len;
-        let (bl, bh) = corners.iter().map(proj).fold((f32::INFINITY, f32::NEG_INFINITY), |(l, h), v| (l.min(v), h.max(v)));
-        let (sl, sh) = square.iter().map(proj).fold((f32::INFINITY, f32::NEG_INFINITY), |(l, h), v| (l.min(v), h.max(v)));
+        let (bl, bh) =
+            corners.iter().map(proj).fold((f32::INFINITY, f32::NEG_INFINITY), |(l, h), v| (l.min(v), h.max(v)));
+        let (sl, sh) =
+            square.iter().map(proj).fold((f32::INFINITY, f32::NEG_INFINITY), |(l, h), v| (l.min(v), h.max(v)));
         bh + pad < sl || bl - pad > sh
     };
     let fwd = [axes[0][0], axes[0][1]];
@@ -823,16 +793,8 @@ pub fn mesh_axes(yaw: f32, tilt: MeshTilt, mirrored: bool) -> [[f32; 3]; 3] {
     let fwd = [cy * cp, sy * cp, sp];
     let up1 = [-cy * sp, -sy * sp, cp];
     let (sr, cr) = tilt.roll.sin_cos();
-    let left = [
-        left0[0] * cr - up1[0] * sr,
-        left0[1] * cr - up1[1] * sr,
-        -up1[2] * sr,
-    ];
-    let up = [
-        up1[0] * cr + left0[0] * sr,
-        up1[1] * cr + left0[1] * sr,
-        up1[2] * cr,
-    ];
+    let left = [left0[0] * cr - up1[0] * sr, left0[1] * cr - up1[1] * sr, -up1[2] * sr];
+    let up = [up1[0] * cr + left0[0] * sr, up1[1] * cr + left0[1] * sr, up1[2] * cr];
     [fwd, left, up]
 }
 
@@ -858,8 +820,7 @@ pub fn make_gpu_mesh_inst_tilted(
 ) -> GpuMeshInst {
     if tilt.is_none() {
         return make_gpu_mesh_inst(
-            cell, pos, yaw, scale, mirrored, bvh_root, node_count, first_tri, local_min,
-            local_max, mesh_id, flags,
+            cell, pos, yaw, scale, mirrored, bvh_root, node_count, first_tri, local_min, local_max, mesh_id, flags,
         );
     }
     let inv_s = 1.0 / scale.max(1.0e-4);
@@ -968,14 +929,26 @@ pub fn tri_alpha_layers(tri: &GpuMeshTri, textures: &[Vec<u8>], large: &[Vec<u8>
 /// (`manifold_render::Renderer::large_mesh_texture_size`: 256 on a baseline-limits device). A
 /// reduced layer's alpha is that of the level-0 texel under each stored texel's centre (see
 /// [`crate::mesh_texture::reduce_large_layer`]), so this agrees with that device's cutouts.
-pub fn tri_alpha_layers_stored(tri: &GpuMeshTri, textures: &[Vec<u8>], large: &[Vec<u8>], large_size: u32, u: f32, v: f32) -> f32 {
+pub fn tri_alpha_layers_stored(
+    tri: &GpuMeshTri,
+    textures: &[Vec<u8>],
+    large: &[Vec<u8>],
+    large_size: u32,
+    u: f32,
+    v: f32,
+) -> f32 {
     if crate::mesh_texture::is_large_layer(tri.tex_layer) && large_size < crate::mesh_texture::LARGE_MESH_TEX_SIZE {
         let Some(layer) = large.get((tri.tex_layer & !crate::mesh_texture::MESH_TEX_LARGE_BIT) as usize) else {
             return unpack_rgba8(tri.rgba)[3];
         };
         let uv = tri.uv_at(u, v);
         let s = large_size.max(1) as f32;
-        let texel = |c: f32| crate::mesh_texture::stored_texel_source(((c - c.floor()) * s).floor().clamp(0.0, s - 1.0) as u32, large_size);
+        let texel = |c: f32| {
+            crate::mesh_texture::stored_texel_source(
+                ((c - c.floor()) * s).floor().clamp(0.0, s - 1.0) as u32,
+                large_size,
+            )
+        };
         let i = (texel(uv[1]) * crate::mesh_texture::LARGE_MESH_TEX_SIZE + texel(uv[0])) as usize * 4 + 3;
         return unpack_rgba8(tri.rgba)[3] * layer.get(i).map_or(1.0, |&a| a as f32 / 255.0);
     }
@@ -1178,13 +1151,7 @@ fn shading_normal_facing(
     if dot3(ns, ng) < 0.0 { neg(ns) } else { ns }
 }
 
-fn ray_aabb_intersects(
-    o: [f32; 3],
-    d: [f32; 3],
-    lo: [f32; 3],
-    hi: [f32; 3],
-    t_max: f32,
-) -> bool {
+fn ray_aabb_intersects(o: [f32; 3], d: [f32; 3], lo: [f32; 3], hi: [f32; 3], t_max: f32) -> bool {
     let mut t0 = RAY_T_MIN;
     let mut t1 = t_max;
     for i in 0..3 {
@@ -1247,11 +1214,7 @@ fn ray_tri_hit_uv(
         return None;
     }
     let t = dot3(e2, qvec) * inv_det;
-    if t >= RAY_T_MIN && t < t_max {
-        Some((t, u, v))
-    } else {
-        None
-    }
+    if t >= RAY_T_MIN && t < t_max { Some((t, u, v)) } else { None }
 }
 
 /// Radius around the instance origin that contains the mesh footprint at every yaw: the
@@ -1267,12 +1230,7 @@ pub fn footprint_radius(local_min: [f32; 3], local_max: [f32; 3], scale: f32) ->
 /// instance origin of any corner of `local_min..local_max` after pitch and roll, in either
 /// chirality (portal images may be mirrored). Yaw does not change it, so it holds for every
 /// image of the instance. Equal to [`footprint_radius`] for [`MeshTilt::NONE`].
-pub fn footprint_radius_tilted(
-    local_min: [f32; 3],
-    local_max: [f32; 3],
-    scale: f32,
-    tilt: MeshTilt,
-) -> f32 {
+pub fn footprint_radius_tilted(local_min: [f32; 3], local_max: [f32; 3], scale: f32, tilt: MeshTilt) -> f32 {
     if tilt.is_none() {
         return footprint_radius(local_min, local_max, scale);
     }
@@ -1314,7 +1272,13 @@ mod tests {
         (0..n)
             .map(|_| {
                 let c = [lcg(&mut s) * 2.0 - 1.0, lcg(&mut s) * 2.0 - 1.0, lcg(&mut s)];
-                let p = |s: &mut u32| [c[0] + (lcg(s) - 0.5) * 0.2, c[1] + (lcg(s) - 0.5) * 0.2, c[2] + (lcg(s) - 0.5) * 0.2];
+                let p = |s: &mut u32| {
+                    [
+                        c[0] + (lcg(s) - 0.5) * 0.2,
+                        c[1] + (lcg(s) - 0.5) * 0.2,
+                        c[2] + (lcg(s) - 0.5) * 0.2,
+                    ]
+                };
                 let (a, b, d) = (p(&mut s), p(&mut s), p(&mut s));
                 tri(a, b, d)
             })
@@ -1376,7 +1340,9 @@ mod tests {
 
         let mut frame = MeshGpuFrame::new();
         let (root, count) = append_bvh_to_frame(&mut frame, &a);
-        frame.instances.push(make_gpu_mesh_inst(0, [0.0; 3], 0.0, 1.0, false, root, count, 0, a.aabb_min, a.aabb_max, 0, 0));
+        frame
+            .instances
+            .push(make_gpu_mesh_inst(0, [0.0; 3], 0.0, 1.0, false, root, count, 0, a.aabb_min, a.aabb_max, 0, 0));
         let mut s = 7u32;
         for _ in 0..300 {
             let o = [lcg(&mut s) * 3.0 - 1.5, lcg(&mut s) * 3.0 - 1.5, 2.0];
@@ -1400,7 +1366,10 @@ mod tests {
         // u < 0.5. Alpha cutoff 0.5.
         let mut a = tri([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0]);
         let mut b = tri([0.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]);
-        for (t, uvs) in [(&mut a, [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]), (&mut b, [[0.0, 0.0], [1.0, 1.0], [0.0, 1.0]])] {
+        for (t, uvs) in [
+            (&mut a, [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]),
+            (&mut b, [[0.0, 0.0], [1.0, 1.0], [0.0, 1.0]]),
+        ] {
             t.tex_layer = 0;
             t.material = crate::math::pack_tri_material(0.0, 0.5);
             t.uv01 = [uvs[0][0], uvs[0][1], uvs[1][0], uvs[1][1]];
@@ -1417,7 +1386,20 @@ mod tests {
         let bvh = build_bvh(&[a, b]);
         let mut frame = MeshGpuFrame::new();
         let (root, count) = append_bvh_to_frame(&mut frame, &bvh);
-        frame.instances.push(make_gpu_mesh_inst(0, [0.0; 3], 0.0, 1.0, false, root, count, 0, bvh.aabb_min, bvh.aabb_max, 0, 0));
+        frame.instances.push(make_gpu_mesh_inst(
+            0,
+            [0.0; 3],
+            0.0,
+            1.0,
+            false,
+            root,
+            count,
+            0,
+            bvh.aabb_min,
+            bvh.aabb_max,
+            0,
+            0,
+        ));
         let textures = vec![layer];
         let down = [0.0, 0.0, -1.0];
         let hit = |x: f32| cpu_ray_mesh_in_cell_textured(&frame, &textures, 0, [x, 0.4, 1.0], down, 10.0);
@@ -1466,7 +1448,15 @@ mod tests {
                 continue;
             }
             let mirrored = pose.mirror ^ root_to_u.mirror;
-            if idx > 0 && !posed_box_overlaps_cell(c, mesh_axes(root_to_u.yaw(pose.yaw), MeshTilt::NONE, mirrored), scale, lo, hi) {
+            if idx > 0
+                && !posed_box_overlaps_cell(
+                    c,
+                    mesh_axes(root_to_u.yaw(pose.yaw), MeshTilt::NONE, mirrored),
+                    scale,
+                    lo,
+                    hi,
+                )
+            {
                 continue;
             }
             let mut flags = 0u32;
@@ -1528,7 +1518,21 @@ mod tests {
             let mut new = MeshGpuFrame::new();
             place_bvh_instance_in_world(&mut new, &world, 7, 9, 3, lo, hi, 5, pose, z, scale, hl);
             let mut tilted = MeshGpuFrame::new();
-            place_bvh_instance_in_world_tilted(&mut tilted, &world, 7, 9, 3, lo, hi, 5, pose, z, scale, MeshTilt::NONE, hl);
+            place_bvh_instance_in_world_tilted(
+                &mut tilted,
+                &world,
+                7,
+                9,
+                3,
+                lo,
+                hi,
+                5,
+                pose,
+                z,
+                scale,
+                MeshTilt::NONE,
+                hl,
+            );
             assert_eq!(bytes(&new), bytes(&tilted), "placement {i}");
             let r = footprint_radius(lo, hi, scale.max(0.05));
             if instance_unfold_limits(pose.x, pose.y, r) == (2, 16) {
@@ -1609,7 +1613,9 @@ mod tests {
             let (lo, hi) = ([-0.4, -0.1, 0.0], [0.2, 0.5, 0.9]);
             let inst = make_gpu_mesh_inst_tilted(3, pos, yaw, tilt, scale, mirror, 0, 1, 0, lo, hi, 0, 0);
             let axes = mesh_axes(yaw, tilt, mirror);
-            let to_cell = |l: [f32; 3]| [0, 1, 2].map(|k| pos[k] + scale * (l[0] * axes[0][k] + l[1] * axes[1][k] + l[2] * axes[2][k]));
+            let to_cell = |l: [f32; 3]| {
+                [0, 1, 2].map(|k| pos[k] + scale * (l[0] * axes[0][k] + l[1] * axes[1][k] + l[2] * axes[2][k]))
+            };
             let row = |r: &[f32; 4], p: [f32; 3]| r[0] * p[0] + r[1] * p[1] + r[2] * p[2] + r[3];
             let (mut tight_lo, mut tight_hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
             for corner in 0..8 {
@@ -1664,7 +1670,14 @@ mod tests {
     }
 
     /// Asymmetric test mesh: an L of two triangles at different heights and sides.
-    fn asym_frame(cell: CellId, pos: [f32; 3], yaw: f32, tilt: MeshTilt, mirror: bool, flags: u32) -> (MeshGpuFrame, BuiltBvh) {
+    fn asym_frame(
+        cell: CellId,
+        pos: [f32; 3],
+        yaw: f32,
+        tilt: MeshTilt,
+        mirror: bool,
+        flags: u32,
+    ) -> (MeshGpuFrame, BuiltBvh) {
         let mut tris = vec![
             tri([0.0, 0.0, 0.0], [0.4, 0.0, 0.0], [0.0, 0.25, 0.0]),
             tri([0.0, 0.0, 0.1], [0.0, -0.1, 0.5], [0.3, 0.0, 0.3]),
@@ -1675,7 +1688,21 @@ mod tests {
         let bvh = build_bvh(&tris);
         let mut frame = MeshGpuFrame::new();
         let (root, count) = append_bvh_to_frame(&mut frame, &bvh);
-        frame.instances.push(make_gpu_mesh_inst_tilted(cell, pos, yaw, tilt, 1.0, mirror, root, count, 0, bvh.aabb_min, bvh.aabb_max, 0, flags));
+        frame.instances.push(make_gpu_mesh_inst_tilted(
+            cell,
+            pos,
+            yaw,
+            tilt,
+            1.0,
+            mirror,
+            root,
+            count,
+            0,
+            bvh.aabb_min,
+            bvh.aabb_max,
+            0,
+            flags,
+        ));
         (frame, bvh)
     }
 
@@ -1683,7 +1710,8 @@ mod tests {
     fn cpu_twin_hits_tilted_triangles_where_the_axes_put_them() {
         let mut s = 21u32;
         for i in 0..100 {
-            let (yaw, tilt, mirror) = (lcg(&mut s) * 6.0, MeshTilt::new(lcg(&mut s) * 2.0 - 1.0, lcg(&mut s) * 2.0 - 1.0), i % 2 == 0);
+            let (yaw, tilt, mirror) =
+                (lcg(&mut s) * 6.0, MeshTilt::new(lcg(&mut s) * 2.0 - 1.0, lcg(&mut s) * 2.0 - 1.0), i % 2 == 0);
             let pos = [0.5, 0.5, 0.3];
             let (frame, bvh) = asym_frame(0, pos, yaw, tilt, mirror, 0);
             let axes = mesh_axes(yaw, tilt, mirror);
@@ -1712,7 +1740,21 @@ mod tests {
         let mut frame = MeshGpuFrame::new();
         let bvh = build_bvh(&[tri([0.0, -0.2, 0.0], [0.0, 0.2, 0.0], [0.0, 0.0, 0.4])]);
         let (root, count) = append_bvh_to_frame(&mut frame, &bvh);
-        place_view_model_instance(&mut frame, cell, [1.1, 0.5, 0.6], 0.0, MeshTilt::NONE, true, 1.0, root, count, 0, bvh.aabb_min, bvh.aabb_max, 4);
+        place_view_model_instance(
+            &mut frame,
+            cell,
+            [1.1, 0.5, 0.6],
+            0.0,
+            MeshTilt::NONE,
+            true,
+            1.0,
+            root,
+            count,
+            0,
+            bvh.aabb_min,
+            bvh.aabb_max,
+            4,
+        );
         assert_eq!(frame.instances.len(), 1);
         let inst = frame.instances[0];
         assert_eq!(inst.cell, cell);
@@ -1721,7 +1763,20 @@ mod tests {
         // An ordinary placement near the same edge, turned so the triangle reaches over it
         // (x 0.75 .. 1.15), is copied east.
         let mut ordinary = MeshGpuFrame::new();
-        place_bvh_instance_in_world(&mut ordinary, &world, root, count, 0, bvh.aabb_min, bvh.aabb_max, 4, Pose::new(cell, 0.95, 0.5, std::f32::consts::FRAC_PI_2), 0.0, 1.0, false);
+        place_bvh_instance_in_world(
+            &mut ordinary,
+            &world,
+            root,
+            count,
+            0,
+            bvh.aabb_min,
+            bvh.aabb_max,
+            4,
+            Pose::new(cell, 0.95, 0.5, std::f32::consts::FRAC_PI_2),
+            0.0,
+            1.0,
+            false,
+        );
         assert!(ordinary.instances.len() >= 2);
 
         let (o, d) = ([0.5, 0.5, 0.7], [1.0, 0.0, 0.0]);
@@ -1740,7 +1795,10 @@ mod tests {
         let cell = world.meta.spawn.cell;
         let mut a = tri([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 1.0, 1.0]);
         let mut b = tri([0.0, 0.0, 0.0], [0.0, 1.0, 1.0], [0.0, 0.0, 1.0]);
-        for (t, uvs) in [(&mut a, [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]), (&mut b, [[0.0, 0.0], [1.0, 1.0], [0.0, 1.0]])] {
+        for (t, uvs) in [
+            (&mut a, [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]),
+            (&mut b, [[0.0, 0.0], [1.0, 1.0], [0.0, 1.0]]),
+        ] {
             t.tex_layer = crate::mesh_texture::MESH_TEX_LARGE_BIT;
             t.material = crate::math::pack_tri_material(0.0, 0.5);
             t.uv01 = [uvs[0][0], uvs[0][1], uvs[1][0], uvs[1][1]];
@@ -1757,15 +1815,35 @@ mod tests {
         let bvh = build_bvh(&[a, b]);
         let mut frame = MeshGpuFrame::new();
         let (root, count) = append_bvh_to_frame(&mut frame, &bvh);
-        place_view_model_instance(&mut frame, cell, [0.9, 0.0, 0.0], 0.0, MeshTilt::NONE, false, 1.0, root, count, 0, bvh.aabb_min, bvh.aabb_max, 4);
+        place_view_model_instance(
+            &mut frame,
+            cell,
+            [0.9, 0.0, 0.0],
+            0.0,
+            MeshTilt::NONE,
+            false,
+            1.0,
+            root,
+            count,
+            0,
+            bvh.aabb_min,
+            bvh.aabb_max,
+            4,
+        );
         let d = [1.0, 0.0, 0.0];
         let at = |y: f32| [0.5, y, 0.5];
         // Without the large array only the base alpha counts: both halves are hit.
         assert!(cpu_ray_view_model(&frame, &[], cell, at(0.25), d).is_some());
         assert!(cpu_ray_view_model(&frame, &[], cell, at(0.75), d).is_some());
         // With it the transparent half is cut out, as on the GPU.
-        assert!(cpu_ray_view_model_layers(&frame, &[], &large, cell, at(0.25), d).is_none(), "transparent large texel was hit");
-        assert!(cpu_ray_view_model_layers(&frame, &[], &large, cell, at(0.75), d).is_some(), "opaque large texel was missed");
+        assert!(
+            cpu_ray_view_model_layers(&frame, &[], &large, cell, at(0.25), d).is_none(),
+            "transparent large texel was hit"
+        );
+        assert!(
+            cpu_ray_view_model_layers(&frame, &[], &large, cell, at(0.75), d).is_some(),
+            "opaque large texel was missed"
+        );
     }
 
     #[test]

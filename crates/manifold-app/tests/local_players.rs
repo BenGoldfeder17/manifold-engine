@@ -4,8 +4,8 @@
 //! camera). The GPU test skips when there is no hardware GPU.
 
 use manifold_app::{
-    AppOptions, SplitDirection, ensure_local_players, run_scripted_shot_players, split_screen_rects,
-    tick_game, tick_game_players,
+    AppOptions, SplitDirection, ensure_local_players, run_scripted_shot_players, split_screen_rects, tick_game,
+    tick_game_players,
 };
 use manifold_assets::{AssetRegistry, MeshGpuFrame, load_rgba_256};
 use manifold_core::builder::WorldBuilder;
@@ -13,9 +13,7 @@ use manifold_core::consts::mat;
 use manifold_core::view::{Camera, PostProfile, SpriteInst};
 use manifold_core::world::{LevelMeta, Pose, World};
 use manifold_gameplay::{GameSession, ManifoldGame, PlayerInput, StandardGame};
-use manifold_render::{
-    DebugView, FrameScene, RenderConfig, Renderer, UpscaleMode, create_headless_context,
-};
+use manifold_render::{DebugView, FrameScene, RenderConfig, Renderer, UpscaleMode, create_headless_context};
 
 const DT: f32 = 1.0 / 60.0;
 
@@ -23,10 +21,7 @@ const DT: f32 = 1.0 / 60.0;
 fn world() -> World {
     let mut b = WorldBuilder::new();
     let r = b.euclidean_room(6, 2, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::CEIL_TILE, false, 0);
-    b.finish(LevelMeta {
-        spawn: Pose::new(r.at(0, 0), 0.5, 0.5, 0.0),
-        ..LevelMeta::default()
-    })
+    b.finish(LevelMeta { spawn: Pose::new(r.at(0, 0), 0.5, 0.5, 0.0), ..LevelMeta::default() })
 }
 
 fn session() -> GameSession {
@@ -34,10 +29,7 @@ fn session() -> GameSession {
 }
 
 fn forward() -> PlayerInput {
-    PlayerInput {
-        move_forward: 1.0,
-        ..PlayerInput::default()
-    }
+    PlayerInput { move_forward: 1.0, ..PlayerInput::default() }
 }
 
 /// A game that only knows the single-player hook: it turns player 0 every frame.

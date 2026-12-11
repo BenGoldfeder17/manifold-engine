@@ -14,8 +14,8 @@ use manifold_core::gpu::{LightBake, pack_cells};
 use manifold_core::view::Camera;
 use manifold_core::world::{FloorBlend, LevelMeta, Pose, World};
 use manifold_render::{
-    BackendPreference, DebugView, FrameScene, GpuContext, RayQuality, RenderConfig, Renderer,
-    UpscaleMode, create_headless_context,
+    BackendPreference, DebugView, FrameScene, GpuContext, RayQuality, RenderConfig, Renderer, UpscaleMode,
+    create_headless_context,
 };
 
 const W: u32 = 320;
@@ -41,7 +41,14 @@ fn one_cell(floor_mat: u8, blend: Option<FloorBlend>) -> World {
 
 /// Above the cell's centre, looking north and almost straight down: east is to the right.
 fn top_camera() -> Camera {
-    Camera { cell: 0, pos: [0.5, 0.5, 1.2], yaw: std::f32::consts::FRAC_PI_2, pitch: -1.45, fov_y: 64.0_f32.to_radians(), ..Camera::default() }
+    Camera {
+        cell: 0,
+        pos: [0.5, 0.5, 1.2],
+        yaw: std::f32::consts::FRAC_PI_2,
+        pitch: -1.45,
+        fov_y: 64.0_f32.to_radians(),
+        ..Camera::default()
+    }
 }
 
 /// The only place this file builds a `FrameScene`.
@@ -142,10 +149,16 @@ fn two_materials_meet_along_the_line() {
         }
         if x + 3 <= mid {
             left += 1;
-            assert!(len(sub(p, c)) <= 6.0, "pixel ({x},{y}) left of the line is {p:?}, concrete there is {c:?}, grass {g:?}");
+            assert!(
+                len(sub(p, c)) <= 6.0,
+                "pixel ({x},{y}) left of the line is {p:?}, concrete there is {c:?}, grass {g:?}"
+            );
         } else if x >= mid + 2 {
             right += 1;
-            assert!(len(sub(p, g)) <= 6.0, "pixel ({x},{y}) right of the line is {p:?}, grass there is {g:?}, concrete {c:?}");
+            assert!(
+                len(sub(p, g)) <= 6.0,
+                "pixel ({x},{y}) right of the line is {p:?}, grass there is {g:?}, concrete {c:?}"
+            );
         }
     }
     assert!(left > 2000 && right > 2000, "judged pixels: left {left}, right {right}");
@@ -171,7 +184,10 @@ fn soft_band_blends() {
         // On the centre line the weight is 0.5: neither colour, but between them.
         if x + 1 == mid || x == mid {
             on_line += 1;
-            assert!(len(sub(v, c)) > 0.2 * span && len(sub(v, g)) > 0.2 * span, "pixel ({x},{y}) on the line is {v:?}: concrete {c:?}, grass {g:?}");
+            assert!(
+                len(sub(v, c)) > 0.2 * span && len(sub(v, g)) > 0.2 * span,
+                "pixel ({x},{y}) on the line is {v:?}: concrete {c:?}, grass {g:?}"
+            );
         }
         // Everywhere the mix follows the blend weight of the pixel's floor point.
         let d = p[0] - 0.5;
@@ -182,7 +198,11 @@ fn soft_band_blends() {
             in_band += 1;
         }
         worst = worst.max((got - want).abs());
-        assert!((got - want).abs() <= 0.15, "pixel ({x},{y}) at floor x {:.3}: mix {got:.3}, blend weight {want:.3}", p[0]);
+        assert!(
+            (got - want).abs() <= 0.15,
+            "pixel ({x},{y}) at floor x {:.3}: mix {got:.3}, blend weight {want:.3}",
+            p[0]
+        );
     }
     assert!(on_line > 60 && in_band > 3000, "on the line {on_line}, in the band {in_band}");
     eprintln!("largest difference between mix and weight: {worst:.3}");
@@ -198,7 +218,14 @@ fn mirror_cell(floor_mat: u8, blend: Option<FloorBlend>) -> World {
 
 /// In the south half of the cell, looking north and down at the north wall.
 fn mirror_camera() -> Camera {
-    Camera { cell: 0, pos: [0.5, 0.2, 0.75], yaw: std::f32::consts::FRAC_PI_2, pitch: -0.5, fov_y: 64.0_f32.to_radians(), ..Camera::default() }
+    Camera {
+        cell: 0,
+        pos: [0.5, 0.2, 0.75],
+        yaw: std::f32::consts::FRAC_PI_2,
+        pitch: -0.5,
+        fov_y: 64.0_f32.to_radians(),
+        ..Camera::default()
+    }
 }
 
 /// For pixel `(x, y)` of the mirror camera: where its ray, after the north wall reflects it,
@@ -227,7 +254,9 @@ fn reflected_floor_point(x: u32, y: u32, margin: f32) -> Option<[f32; 2]> {
 fn reflections_take_the_side_material() {
     let Some(ctx) = gpu() else { return };
     // Reflections run at High quality (`render_sized` uses it for the final image).
-    let shot = |floor: u8, blend: Option<FloorBlend>| render_sized(&ctx, &mirror_cell(floor, blend), mirror_camera(), DebugView::None, (W, H));
+    let shot = |floor: u8, blend: Option<FloorBlend>| {
+        render_sized(&ctx, &mirror_cell(floor, blend), mirror_camera(), DebugView::None, (W, H))
+    };
     let (conc, grass) = (shot(mat::CONCRETE, None), shot(mat::GRASS_TURF, None));
     let blend = FloorBlend { mat: mat::GRASS_TURF, angle: 0.0, offset: 0.0, width: 0.0 };
     let img = shot(mat::CONCRETE, Some(blend));
@@ -258,7 +287,9 @@ fn reflections_take_the_side_material() {
             );
         }
     }
-    eprintln!("judged mirror pixels: west {west}, east {east}; largest difference {worst:.3} of the two floors' contrast");
+    eprintln!(
+        "judged mirror pixels: west {west}, east {east}; largest difference {worst:.3} of the two floors' contrast"
+    );
     assert!(west > 300 && east > 300, "judged mirror pixels: west {west}, east {east}");
 }
 
@@ -327,7 +358,14 @@ fn road_screenshot() {
     std::fs::create_dir_all(&out).unwrap();
     for (blend, name) in [(true, "issue73_road"), (false, "issue73_road_stairs")] {
         let (world, p) = build(blend);
-        let cam = Camera { cell: p.at(4, 2), pos: [0.5, 0.5, 3.2], yaw: 0.9, pitch: -0.72, fov_y: 75.0_f32.to_radians(), ..Camera::default() };
+        let cam = Camera {
+            cell: p.at(4, 2),
+            pos: [0.5, 0.5, 3.2],
+            yaw: 0.9,
+            pitch: -0.72,
+            fov_y: 75.0_f32.to_radians(),
+            ..Camera::default()
+        };
         let img = render_sized(&ctx, &world, cam, DebugView::None, size);
         let png = AtlasImage { width: size.0, height: size.1, rgba: img }.encode_png().unwrap();
         std::fs::write(out.join(format!("{name}.png")), png).unwrap();

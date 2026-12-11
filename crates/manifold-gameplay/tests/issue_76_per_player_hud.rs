@@ -46,10 +46,10 @@ fn each_view_gets_its_own_elements() {
     assert_eq!(custom_of(&s, 1), vec![label("S")]);
     assert_eq!(custom_of(&s, 2), vec![label("S"), label("C")]);
     // `build_ui_context` is player 0's view.
-    assert_eq!(s.build_ui_context(Vec::new(), UiSettingsSnapshot::default(), None).custom, vec![
-        label("S"),
-        label("A")
-    ]);
+    assert_eq!(
+        s.build_ui_context(Vec::new(), UiSettingsSnapshot::default(), None).custom,
+        vec![label("S"), label("A")]
+    );
 }
 
 #[test]

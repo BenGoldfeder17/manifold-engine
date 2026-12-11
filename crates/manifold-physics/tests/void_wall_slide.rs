@@ -15,27 +15,16 @@ fn cliff_world(void: bool, kill_z: Option<f32>) -> (World, u32) {
     if void {
         b.cell_mut(pit.at(0, 0)).flags |= flag::VOID;
     }
-    let w = b.finish(LevelMeta {
-        kill_z,
-        ..LevelMeta::default()
-    });
+    let w = b.finish(LevelMeta { kill_z, ..LevelMeta::default() });
     (w, pit.at(0, 0))
 }
 
 /// Vertical speed after one step of a character falling next to the cliff face, 1 m below the lip.
 fn fall_speed_next_to_cliff(world: &World, pit: u32) -> f32 {
-    let mut phys = CharacterPhysics {
-        z: -1.0,
-        vel: [0.0, 0.0, -3.0],
-        grounded: false,
-        ..CharacterPhysics::default()
-    };
+    let mut phys = CharacterPhysics { z: -1.0, vel: [0.0, 0.0, -3.0], grounded: false, ..CharacterPhysics::default() };
     // x = 0.2: the probe just outside the body reaches into the island cell, whose floor is a cliff.
     let pose = Pose::new(pit, 0.2, 0.5, 0.0);
-    let cmd = CharacterMoveCmd {
-        radius: 0.18,
-        ..CharacterMoveCmd::default()
-    };
+    let cmd = CharacterMoveCmd { radius: 0.18, ..CharacterMoveCmd::default() };
     step_character_physics(world, pose, &mut phys, &cmd, 1.0 / 60.0);
     phys.vel[2]
 }

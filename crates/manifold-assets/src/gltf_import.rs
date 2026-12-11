@@ -29,8 +29,8 @@
 
 use crate::bvh::{MESH_TEX_SIZE, NO_MESH_TEX};
 use crate::gltf_mesh::{
-    AnimChannel, AnimationClip, ChannelValues, CoordSpace, Interpolation, MeshAsset,
-    MeshImportOptions, MeshNode, MeshPart, MeshVertex, StaticTri,
+    AnimChannel, AnimationClip, ChannelValues, CoordSpace, Interpolation, MeshAsset, MeshImportOptions, MeshNode,
+    MeshPart, MeshVertex, StaticTri,
 };
 use crate::math::{linear_to_srgb, pack_rgba_f32, pack_rough_emit};
 use crate::mesh_texture::{LARGE_MESH_TEX_SIZE, MESH_TEX_LARGE_BIT, resample_rgba_box};
@@ -72,11 +72,7 @@ impl Default for ImportLimits {
 
 /// Import a `.glb` / `.gltf` from memory. External file references are not allowed (embed them
 /// or use [`load_gltf_path`]). Texture layers are kept in [`MeshAsset::textures`].
-pub fn load_gltf_bytes(
-    id: impl Into<String>,
-    bytes: &[u8],
-    target_height: f32,
-) -> Result<MeshAsset, String> {
+pub fn load_gltf_bytes(id: impl Into<String>, bytes: &[u8], target_height: f32) -> Result<MeshAsset, String> {
     load_gltf_bytes_with_options(id, bytes, &MeshImportOptions::target_height(target_height))
 }
 
@@ -91,11 +87,7 @@ pub fn load_gltf_bytes_with_options(
 }
 
 /// Import a `.glb` / `.gltf` file; relative buffer and image URIs resolve next to the file.
-pub fn load_gltf_path(
-    id: impl Into<String>,
-    path: &Path,
-    target_height: f32,
-) -> Result<MeshAsset, String> {
+pub fn load_gltf_path(id: impl Into<String>, path: &Path, target_height: f32) -> Result<MeshAsset, String> {
     load_gltf_path_with_options(id, path, &MeshImportOptions::target_height(target_height))
 }
 
@@ -168,9 +160,7 @@ fn import_guarded(
     options: &MeshImportOptions,
     limits: &ImportLimits,
 ) -> Result<MeshAsset, String> {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        import_inner(id, bytes, base, options, limits)
-    })) {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| import_inner(id, bytes, base, options, limits))) {
         Ok(r) => r,
         Err(_) => Err("malformed glTF (the glTF reader rejected the file's data layout)".into()),
     }
@@ -193,13 +183,14 @@ fn check_accessor(
     if acc.sparse().is_some() {
         return Err(format!("{what} accessor #{} uses sparse storage, which is not supported", acc.index()));
     }
-    let view = acc
-        .view()
-        .ok_or_else(|| format!("{what} accessor #{} has no bufferView", acc.index()))?;
+    let view = acc.view().ok_or_else(|| format!("{what} accessor #{} has no bufferView", acc.index()))?;
     let elem = acc.size();
     let stride = view.stride().unwrap_or(elem);
     if elem == 0 || stride < elem {
-        return Err(format!("{what} accessor #{} has byteStride {stride} smaller than its {elem}-byte element", acc.index()));
+        return Err(format!(
+            "{what} accessor #{} has byteStride {stride} smaller than its {elem}-byte element",
+            acc.index()
+        ));
     }
     let bad = || format!("{what} accessor #{} reaches past the end of its bufferView", acc.index());
     let need = stride
@@ -281,19 +272,11 @@ fn image_bytes(
     base: Option<&Path>,
     limits: &ImportLimits,
 ) -> Result<Vec<u8>, String> {
-    let ji = doc
-        .as_json()
-        .images
-        .get(index)
-        .ok_or_else(|| format!("image #{index} does not exist"))?;
+    let ji = doc.as_json().images.get(index).ok_or_else(|| format!("image #{index} does not exist"))?;
     if let Some(bv) = &ji.buffer_view {
-        let view = doc
-            .views()
-            .nth(bv.value())
-            .ok_or_else(|| format!("image #{index} names a missing bufferView"))?;
-        let data = buffers
-            .get(view.buffer().index())
-            .ok_or_else(|| format!("image #{index} names a missing buffer"))?;
+        let view = doc.views().nth(bv.value()).ok_or_else(|| format!("image #{index} names a missing bufferView"))?;
+        let data =
+            buffers.get(view.buffer().index()).ok_or_else(|| format!("image #{index} names a missing buffer"))?;
         let start = view.offset();
         let end = start.checked_add(view.length()).ok_or("image bufferView out of range")?;
         return data
@@ -455,8 +438,8 @@ fn import_inner(
     let mut image_layers: Vec<u32> = Vec::with_capacity(used_images.len());
     for &img in &used_images {
         let raw = image_bytes(&doc, img, &buffers, base, limits)?;
-        let (rgba, is_large) = decode_image(&raw, limits, options.wants_large_textures())
-            .map_err(|e| format!("image #{img}: {e}"))?;
+        let (rgba, is_large) =
+            decode_image(&raw, limits, options.wants_large_textures()).map_err(|e| format!("image #{img}: {e}"))?;
         if is_large {
             image_layers.push(large_textures.len() as u32 | MESH_TEX_LARGE_BIT);
             large_textures.push(rgba);
@@ -510,10 +493,7 @@ fn import_inner(
             }
 
             let reader = prim.reader(|buf| buffers.get(buf.index()).map(|d| &d.0[..]));
-            let positions: Vec<[f32; 3]> = reader
-                .read_positions()
-                .ok_or("POSITION must be float VEC3")?
-                .collect();
+            let positions: Vec<[f32; 3]> = reader.read_positions().ok_or("POSITION must be float VEC3")?.collect();
             let normals: Vec<[f32; 3]> = match prim.get(&gltf::Semantic::Normals) {
                 Some(_) => reader.read_normals().ok_or("NORMAL must be float VEC3")?.collect(),
                 None => vec![[0.0; 3]; positions.len()],
@@ -540,9 +520,8 @@ fn import_inner(
             };
             let ev = material.emissive_factor();
             let emit = ev[0].max(ev[1]).max(ev[2]) * material.emissive_strength().unwrap_or(1.0);
-            let tex_layer = base_tex
-                .and_then(|info| layer_of_image(info.texture().source().index()))
-                .unwrap_or(NO_MESH_TEX);
+            let tex_layer =
+                base_tex.and_then(|info| layer_of_image(info.texture().source().index())).unwrap_or(NO_MESH_TEX);
 
             let vertices: Vec<MeshVertex> = (0..positions.len())
                 .map(|i| MeshVertex {
@@ -782,14 +761,28 @@ mod tests {
     /// A 2 cm tall, 1 cm wide card standing on the authored origin (Y-up, metres).
     fn shell_glb() -> Vec<u8> {
         let (w, h) = (0.005, 0.02);
-        tris_glb(&[[-w, 0.0, 0.0], [w, 0.0, 0.0], [w, h, 0.0], [-w, 0.0, 0.0], [w, h, 0.0], [-w, h, 0.0]])
+        tris_glb(&[
+            [-w, 0.0, 0.0],
+            [w, 0.0, 0.0],
+            [w, h, 0.0],
+            [-w, 0.0, 0.0],
+            [w, h, 0.0],
+            [-w, h, 0.0],
+        ])
     }
 
     /// A unit card off the origin: authored x 2..3, y 0.5..1.5, z = -1 (Y-up). Its first vertex,
     /// (2, 0.5, -1), is the marker.
     const MARKER: [f32; 3] = [2.0, 0.5, -1.0];
     fn offset_card_glb() -> Vec<u8> {
-        tris_glb(&[MARKER, [3.0, 0.5, -1.0], [3.0, 1.5, 0.0], MARKER, [3.0, 1.5, 0.0], [2.0, 1.5, 0.0]])
+        tris_glb(&[
+            MARKER,
+            [3.0, 0.5, -1.0],
+            [3.0, 1.5, 0.0],
+            MARKER,
+            [3.0, 1.5, 0.0],
+            [2.0, 1.5, 0.0],
+        ])
     }
 
     /// Height of the rest pose from its vertices (the BVH bounds are padded by 1e-5).
@@ -861,7 +854,10 @@ mod tests {
         // The model is not grounded: it floats where it was authored.
         assert_eq!(bounds(&m).0[2], 0.25);
         // The mapping is exact for the default import too, and inverts.
-        for opts in [MeshImportOptions::target_height(0.5), MeshImportOptions::scale(3.0).keep_origin()] {
+        for opts in [
+            MeshImportOptions::target_height(0.5),
+            MeshImportOptions::scale(3.0).keep_origin(),
+        ] {
             let m = load_gltf_bytes_with_options("card", &offset_card_glb(), &opts).unwrap();
             let p = m.authored_to_local(MARKER);
             assert!(has_vertex(&m, p), "{opts:?}: {p:?} is not a vertex");
@@ -934,12 +930,15 @@ mod tests {
 
     #[test]
     fn short_animation_output_is_an_error_not_a_panic() {
-        let (doc, bin) = triangle_doc(3, json!({
-            "animations": [{
-                "samplers": [{ "input": 2, "output": 3 }],
-                "channels": [{ "sampler": 0, "target": { "node": 0, "path": "translation" } }]
-            }]
-        }));
+        let (doc, bin) = triangle_doc(
+            3,
+            json!({
+                "animations": [{
+                    "samplers": [{ "input": 2, "output": 3 }],
+                    "channels": [{ "sampler": 0, "target": { "node": 0, "path": "translation" } }]
+                }]
+            }),
+        );
         let err = load_gltf_bytes("bad_anim", &glb(&doc, &bin), 1.0).unwrap_err();
         assert!(err.contains("keyframes"), "{err}");
     }
@@ -966,11 +965,14 @@ mod tests {
 
     #[test]
     fn image_without_source_and_line_only_files_are_errors() {
-        let (doc, bin) = triangle_doc(3, json!({
-            "images": [{}],
-            "textures": [{ "source": 0 }],
-            "materials": [{ "pbrMetallicRoughness": { "baseColorTexture": { "index": 0 } } }]
-        }));
+        let (doc, bin) = triangle_doc(
+            3,
+            json!({
+                "images": [{}],
+                "textures": [{ "source": 0 }],
+                "materials": [{ "pbrMetallicRoughness": { "baseColorTexture": { "index": 0 } } }]
+            }),
+        );
         let mut doc = doc;
         doc["meshes"][0]["primitives"][0]["material"] = json!(0);
         assert!(load_gltf_bytes("noimg", &glb(&doc, &bin), 1.0).is_err());
@@ -993,7 +995,10 @@ mod tests {
 
     #[test]
     fn grey_and_16_bit_png_textures_decode() {
-        for (color, depth) in [(png::ColorType::Grayscale, png::BitDepth::Eight), (png::ColorType::Rgba, png::BitDepth::Sixteen)] {
+        for (color, depth) in [
+            (png::ColorType::Grayscale, png::BitDepth::Eight),
+            (png::ColorType::Rgba, png::BitDepth::Sixteen),
+        ] {
             let mut buf = Vec::new();
             {
                 let mut enc = png::Encoder::new(&mut buf, 4, 4);

@@ -17,11 +17,7 @@ pub struct AtlasImage {
 
 impl AtlasImage {
     pub fn new(width: u32, height: u32) -> Self {
-        Self {
-            width,
-            height,
-            rgba: vec![0u8; (width * height * 4) as usize],
-        }
+        Self { width, height, rgba: vec![0u8; (width * height * 4) as usize] }
     }
 
     pub fn set_px(&mut self, x: i32, y: i32, c: [u8; 4]) {
@@ -46,12 +42,8 @@ impl AtlasImage {
             let mut enc = png::Encoder::new(&mut buf, self.width, self.height);
             enc.set_color(png::ColorType::Rgba);
             enc.set_depth(png::BitDepth::Eight);
-            let mut writer = enc
-                .write_header()
-                .map_err(|e| format!("PNG header error: {e}"))?;
-            writer
-                .write_image_data(&self.rgba)
-                .map_err(|e| format!("PNG write error: {e}"))?;
+            let mut writer = enc.write_header().map_err(|e| format!("PNG header error: {e}"))?;
+            writer.write_image_data(&self.rgba).map_err(|e| format!("PNG write error: {e}"))?;
             writer.finish().map_err(|e| format!("PNG finish error: {e}"))?;
         }
         buf.flush().ok();
@@ -335,7 +327,10 @@ impl DecalLook {
     /// finite number, otherwise `emissive` raised to at least 0 and `wet_tint` clamped to `0..1`.
     pub fn checked(self) -> Result<DecalLook, String> {
         if !self.emissive.is_finite() || !self.wet_tint.is_finite() {
-            return Err(format!("emissive and wet_tint must be finite numbers (emissive = {}, wet_tint = {})", self.emissive, self.wet_tint));
+            return Err(format!(
+                "emissive and wet_tint must be finite numbers (emissive = {}, wet_tint = {})",
+                self.emissive, self.wet_tint
+            ));
         }
         Ok(DecalLook { emissive: self.emissive.max(0.0), wet_tint: self.wet_tint.clamp(0.0, 1.0), ..self })
     }
@@ -555,10 +550,7 @@ pub fn decal_atlas_with(custom: &[CustomDecal]) -> DecalAtlas {
             }
         }
 
-        rects.push(AtlasRect {
-            uv,
-            placement: [0.18, 0.82, 0.18, 0.82],
-        });
+        rects.push(AtlasRect { uv, placement: [0.18, 0.82, 0.18, 0.82] });
     }
     let mut looks: Vec<DecalLook> = (0..decal::COUNT).map(builtin_decal_look).collect();
     for (k, c) in custom.iter().enumerate() {
@@ -612,10 +604,7 @@ impl SpriteAtlas {
     pub fn tile_origin(&self, kind: u8, facing: u32, frame: u32) -> (u32, u32) {
         let k = kind as u32;
         let block = (k / self.kinds_per_block, k % self.kinds_per_block);
-        (
-            (block.0 * SPRITE_COLS + (frame & 3)) * SPRITE_TILE_W,
-            (block.1 * 3 + facing) * SPRITE_TILE_H,
-        )
+        ((block.0 * SPRITE_COLS + (frame & 3)) * SPRITE_TILE_W, (block.1 * 3 + facing) * SPRITE_TILE_H)
     }
 }
 
@@ -687,12 +676,7 @@ fn blit(dst: &mut AtlasImage, src: &AtlasImage, x: u32, y: u32) {
 
 fn check_rgba(img: &AtlasImage) -> Result<(), String> {
     if img.width == 0 || img.height == 0 || img.rgba.len() != (img.width * img.height * 4) as usize {
-        return Err(format!(
-            "image data is {} bytes, not {}x{} RGBA8",
-            img.rgba.len(),
-            img.width,
-            img.height
-        ));
+        return Err(format!("image data is {} bytes, not {}x{} RGBA8", img.rgba.len(), img.width, img.height));
     }
     Ok(())
 }
@@ -703,7 +687,8 @@ fn resize_rgba(img: &AtlasImage, w: u32, h: u32) -> AtlasImage {
         return img.clone();
     }
     let src = image::RgbaImage::from_raw(img.width, img.height, img.rgba.clone()).expect("checked RGBA8 size");
-    let filter = if img.width < w { image::imageops::FilterType::Nearest } else { image::imageops::FilterType::Triangle };
+    let filter =
+        if img.width < w { image::imageops::FilterType::Nearest } else { image::imageops::FilterType::Triangle };
     AtlasImage { width: w, height: h, rgba: image::imageops::resize(&src, w, h, filter).into_raw() }
 }
 
@@ -780,11 +765,7 @@ fn draw_builtin_sprites(mut img: AtlasImage) -> AtlasImage {
                             for dx in -r_out..=r_out {
                                 let d2 = dx * dx + dy * dy;
                                 if d2 <= r_out * r_out && d2 >= r_in * r_in {
-                                    let c = if (dx + dy) % 3 == 0 {
-                                        [180, 95, 255, 225]
-                                    } else {
-                                        [40, 225, 255, 235]
-                                    };
+                                    let c = if (dx + dy) % 3 == 0 { [180, 95, 255, 225] } else { [40, 225, 255, 235] };
                                     img.set_px(ox + 32 + dx, oy + 48 + dy, c);
                                 }
                             }
@@ -910,26 +891,12 @@ pub fn draw_hud_rgba(hud: &HudState, profile: PostProfile, rgba: &mut [u8], w: u
     // The camcorder badge takes the title card's place.
     if profile == PostProfile::RetroCamcorder && panels.title_card {
         draw_disc(&mut img, pad + 5 * scale, pad + 3 * scale, 4 * scale, [240, 45, 40, 235]);
-        draw_text(
-            &mut img,
-            pad + 13 * scale,
-            pad,
-            "REC",
-            scale,
-            [245, 245, 240, 235],
-        );
+        draw_text(&mut img, pad + 13 * scale, pad, "REC", scale, [245, 245, 240, 235]);
         let mins = (hud.elapsed_secs as u32) / 60;
         let secs = (hud.elapsed_secs as u32) % 60;
         let frames = ((hud.elapsed_secs.fract()) * 30.0) as u32;
         let tc = format!("TC 00:{mins:02}:{secs:02}:{frames:02}");
-        draw_text(
-            &mut img,
-            pad,
-            h as i32 - pad - 8 * scale,
-            &tc,
-            scale,
-            [240, 240, 232, 230],
-        );
+        draw_text(&mut img, pad, h as i32 - pad - 8 * scale, &tc, scale, [240, 240, 232, 230]);
     } else if profile != PostProfile::RetroCamcorder {
         if hud.crosshair && hud.status == GameStatus::Playing {
             let cx = (w / 2) as i32;
@@ -940,14 +907,7 @@ pub fn draw_hud_rgba(hud: &HudState, profile: PostProfile, rgba: &mut [u8], w: u
             img.fill_rect(cx, cy + 3 * scale, scale, 3 * scale, [230, 245, 255, 190]);
         }
         if panels.title_card && !hud.title.is_empty() {
-            draw_text(
-                &mut img,
-                pad,
-                pad,
-                &hud.title.to_ascii_uppercase(),
-                scale,
-                [225, 238, 252, 225],
-            );
+            draw_text(&mut img, pad, pad, &hud.title.to_ascii_uppercase(), scale, [225, 238, 252, 225]);
         }
         if panels.title_card && !hud.objective_text.is_empty() {
             draw_text(

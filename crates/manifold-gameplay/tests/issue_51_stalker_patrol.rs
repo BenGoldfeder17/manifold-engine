@@ -215,7 +215,8 @@ fn investigate_unreachable_target_gives_up() {
     let home = open_room(&mut b, 1, 1).at(0, 0);
     let world = b.finish(LevelMeta::default());
     let player = Pose::new(home, 0.5, 0.5, 0.0);
-    let (mut s, i) = session_with(world, player, "stalker", Pose::new(r.at(0, 0), 0.5, 0.5, 0.0), StalkerTuning::default());
+    let (mut s, i) =
+        session_with(world, player, "stalker", Pose::new(r.at(0, 0), 0.5, 0.5, 0.0), StalkerTuning::default());
     // Sanity: T is reachable on foot only through the vent.
     assert!(walk_distance(&s, r.at(0, 0), t) < u32::MAX);
     s.actors[i].ai_state = AiBehaviorState::Investigate;
@@ -243,7 +244,8 @@ fn investigate_a_prop_cell_walks_into_it() {
     let world = b.finish(LevelMeta::default());
     assert!(!manifold_core::validate::can_walk(&world, a, 0), "can_walk refuses A -> T");
     let player = Pose::new(home, 0.5, 0.5, 0.0);
-    let (mut s, i) = session_with(world, player, "stalker", Pose::new(r.at(0, 0), 0.5, 0.5, 0.0), StalkerTuning::default());
+    let (mut s, i) =
+        session_with(world, player, "stalker", Pose::new(r.at(0, 0), 0.5, 0.5, 0.0), StalkerTuning::default());
     s.actors[i].ai_state = AiBehaviorState::Investigate;
     s.actors[i].ai_target_cell = Some(t);
     let mut reached = false;
@@ -304,7 +306,8 @@ fn stuck_patrol_repicks() {
         }
     }
     assert!(most_stuck > 0.5, "the stalker was never stuck against the barricade ({most_stuck:.2} s)");
-    let (_, cell) = left.unwrap_or_else(|| panic!("the stalker did not leave C within 3 s; pose {:?}", s.actors[i].pose));
+    let (_, cell) =
+        left.unwrap_or_else(|| panic!("the stalker did not leave C within 3 s; pose {:?}", s.actors[i].pose));
     assert_eq!(cell, sc, "it left through the south edge");
     assert_ne!(cell, nc);
 }
@@ -319,7 +322,8 @@ fn lost_sight_turns_chase_into_investigate_then_patrol() {
     let world = b.finish(LevelMeta::default());
     let seen_cell = r.at(3, 0);
     let player = Pose::new(seen_cell, 0.5, 0.5, std::f32::consts::PI);
-    let (mut s, i) = session_with(world, player, "stalker", Pose::new(r.at(0, 0), 0.5, 0.5, 0.0), StalkerTuning::default());
+    let (mut s, i) =
+        session_with(world, player, "stalker", Pose::new(r.at(0, 0), 0.5, 0.5, 0.0), StalkerTuning::default());
     step_still(&mut s);
     assert_eq!(s.actors[i].ai_state, AiBehaviorState::Chase, "the stalker must see the player");
     assert_eq!(s.actors[i].ai_target_cell, Some(seen_cell));
@@ -376,8 +380,5 @@ fn new_tuning_defaults_and_validation() {
     def.stalker.lose_sight_secs = -1.0;
     world.meta.actors.push(def);
     let warnings = manifold_core::validate::validate(&world).warnings;
-    assert!(
-        warnings.iter().any(|w| w.contains("'hunter'") && w.contains("lose_sight_secs")),
-        "{warnings:?}"
-    );
+    assert!(warnings.iter().any(|w| w.contains("'hunter'") && w.contains("lose_sight_secs")), "{warnings:?}");
 }

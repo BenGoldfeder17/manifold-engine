@@ -45,11 +45,7 @@ fn upscale_metalfx_warns_and_runs_tsr() {
     let dir = scratch_dir("metalfx");
     let out = shot(&dir, "metalfx");
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        out.status.success(),
-        "`shot --upscale metalfx` failed:\n{}{stderr}",
-        String::from_utf8_lossy(&out.stdout)
-    );
+    assert!(out.status.success(), "`shot --upscale metalfx` failed:\n{}{stderr}", String::from_utf8_lossy(&out.stdout));
     assert!(stderr.contains(WARNING), "stderr has no MetalFX warning:\n{stderr}");
     assert!(dir.join("m.png").is_file(), "no screenshot written");
 

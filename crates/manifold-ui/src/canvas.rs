@@ -38,14 +38,8 @@ struct BlendLut {
 impl BlendLut {
     fn new(sa_u8: u8) -> Self {
         let sa = sa_u8 as f32 / 255.0;
-        let mut lut = Self {
-            sa_u8,
-            sa,
-            da_rem: [0.0; 256],
-            inv_out: [0.0; 256],
-            out_alpha: [0; 256],
-            skip: [false; 256],
-        };
+        let mut lut =
+            Self { sa_u8, sa, da_rem: [0.0; 256], inv_out: [0.0; 256], out_alpha: [0; 256], skip: [false; 256] };
         for d in 0..256usize {
             let da = d as f32 / 255.0;
             let out_a = sa + da * (1.0 - sa);
@@ -282,15 +276,7 @@ impl UiCanvas {
         }
     }
 
-    pub fn fill_vgrad_rect(
-        &mut self,
-        x: i32,
-        y: i32,
-        w: i32,
-        h: i32,
-        top: [u8; 4],
-        bot: [u8; 4],
-    ) {
+    pub fn fill_vgrad_rect(&mut self, x: i32, y: i32, w: i32, h: i32, top: [u8; 4], bot: [u8; 4]) {
         if w <= 0 || h <= 0 {
             return;
         }
@@ -353,16 +339,7 @@ impl UiCanvas {
     }
 
     #[allow(clippy::too_many_arguments, reason = "public positional drawing API, like the other UiCanvas methods")]
-    pub fn fill_vgrad_rounded_rect(
-        &mut self,
-        x: i32,
-        y: i32,
-        w: i32,
-        h: i32,
-        radius: f32,
-        top: [u8; 4],
-        bot: [u8; 4],
-    ) {
+    pub fn fill_vgrad_rounded_rect(&mut self, x: i32, y: i32, w: i32, h: i32, radius: f32, top: [u8; 4], bot: [u8; 4]) {
         if w <= 0 || h <= 0 {
             return;
         }
@@ -409,16 +386,7 @@ impl UiCanvas {
     }
 
     #[allow(clippy::too_many_arguments, reason = "public positional drawing API, like the other UiCanvas methods")]
-    pub fn stroke_rounded_rect(
-        &mut self,
-        x: i32,
-        y: i32,
-        w: i32,
-        h: i32,
-        radius: f32,
-        thickness: f32,
-        col: [u8; 4],
-    ) {
+    pub fn stroke_rounded_rect(&mut self, x: i32, y: i32, w: i32, h: i32, radius: f32, thickness: f32, col: [u8; 4]) {
         if w <= 0 || h <= 0 || col[3] == 0 {
             return;
         }
@@ -469,16 +437,7 @@ impl UiCanvas {
     /// Signature Manifold glassmorphic card: soft drop shadow, vertical dark slate gradient,
     /// top specular glass sheen, accent border, and subtle top highlight strip.
     #[allow(clippy::too_many_arguments, reason = "public positional drawing API, like the other UiCanvas methods")]
-    pub fn draw_glass_panel(
-        &mut self,
-        x: i32,
-        y: i32,
-        w: i32,
-        h: i32,
-        radius: f32,
-        accent: [u8; 3],
-        bg_alpha: u8,
-    ) {
+    pub fn draw_glass_panel(&mut self, x: i32, y: i32, w: i32, h: i32, radius: f32, accent: [u8; 3], bg_alpha: u8) {
         if w <= 4 || h <= 4 {
             return;
         }
@@ -527,13 +486,7 @@ impl UiCanvas {
         // Top specular rim accent line
         let inset = (radius.ceil() as i32).max(2);
         if w > inset * 2 + 4 {
-            self.fill_rect(
-                x + inset,
-                y + 1,
-                w - inset * 2,
-                1,
-                [accent[0], accent[1], accent[2], 145],
-            );
+            self.fill_rect(x + inset, y + 1, w - inset * 2, 1, [accent[0], accent[1], accent[2], 145]);
         }
     }
 
@@ -646,11 +599,7 @@ impl UiCanvas {
     pub fn measure_text(text: &str, scale: i32) -> i32 {
         let s = scale.max(1);
         let chars = text.chars().count() as i32;
-        if chars == 0 {
-            0
-        } else {
-            chars * 6 * s - s
-        }
+        if chars == 0 { 0 } else { chars * 6 * s - s }
     }
 
     /// Line height in pixels for [`Self::draw_text_crisp`] at integer `scale`.
@@ -659,15 +608,7 @@ impl UiCanvas {
     }
 
     /// Draw crisp mixed-case 5x8 bitmap typography with an optional soft drop shadow.
-    pub fn draw_text_crisp(
-        &mut self,
-        x: i32,
-        y: i32,
-        text: &str,
-        scale: i32,
-        col: [u8; 4],
-        shadow: bool,
-    ) {
+    pub fn draw_text_crisp(&mut self, x: i32, y: i32, text: &str, scale: i32, col: [u8; 4], shadow: bool) {
         let s = scale.max(1);
         // Glyphs are 5 x 8 cells of `s` pixels, 6 cells apart; the shadow sits up to `s` to the
         // right and 2 below.
@@ -707,15 +648,7 @@ impl UiCanvas {
     }
 
     /// Draw a centered text string around `cx`.
-    pub fn draw_text_centered(
-        &mut self,
-        cx: i32,
-        y: i32,
-        text: &str,
-        scale: i32,
-        col: [u8; 4],
-        shadow: bool,
-    ) {
+    pub fn draw_text_centered(&mut self, cx: i32, y: i32, text: &str, scale: i32, col: [u8; 4], shadow: bool) {
         let tw = Self::measure_text(text, scale);
         self.draw_text_crisp(cx - tw / 2, y, text, scale, col, shadow);
     }
@@ -792,12 +725,31 @@ impl UiCanvas {
             self.fill_circle_aa(cx, cy, size as f32 * 0.25, [34, 44, 62, 250]);
             self.stroke_circle_aa(cx, cy, size as f32 * 0.25, 2.0, body_trim);
             self.fill_circle_aa(cx, cy, size as f32 * 0.11, [accent[0], accent[1], accent[2], 250]);
-            self.fill_circle_aa(cx - size as f32 * 0.03, cy - size as f32 * 0.03, size as f32 * 0.04, [255, 255, 255, 230]);
+            self.fill_circle_aa(
+                cx - size as f32 * 0.03,
+                cy - size as f32 * 0.03,
+                size as f32 * 0.04,
+                [255, 255, 255, 230],
+            );
             // Side fins
             let fw = (size as f32 * 0.09) as i32;
             let fh = (size as f32 * 0.28) as i32;
-            self.fill_rounded_rect((cx - size as f32 * 0.36) as i32, (cy - fh as f32 * 0.5) as i32, fw, fh, 3.0, body_trim);
-            self.fill_rounded_rect((cx + size as f32 * 0.27) as i32, (cy - fh as f32 * 0.5) as i32, fw, fh, 3.0, body_trim);
+            self.fill_rounded_rect(
+                (cx - size as f32 * 0.36) as i32,
+                (cy - fh as f32 * 0.5) as i32,
+                fw,
+                fh,
+                3.0,
+                body_trim,
+            );
+            self.fill_rounded_rect(
+                (cx + size as f32 * 0.27) as i32,
+                (cy - fh as f32 * 0.5) as i32,
+                fw,
+                fh,
+                3.0,
+                body_trim,
+            );
         } else {
             // Humanoid torso/shoulders
             let sh_w = (size as f32 * 0.68) as i32;
@@ -805,7 +757,15 @@ impl UiCanvas {
             let sh_x = x + (size - sh_w) / 2;
             let sh_y = y + size - sh_h - 3;
             self.fill_rounded_rect(sh_x, sh_y, sh_w, sh_h, (sh_h as f32) * 0.45, body_dark);
-            self.stroke_rounded_rect(sh_x, sh_y, sh_w, sh_h, (sh_h as f32) * 0.45, 1.5, [accent[0], accent[1], accent[2], 180]);
+            self.stroke_rounded_rect(
+                sh_x,
+                sh_y,
+                sh_w,
+                sh_h,
+                (sh_h as f32) * 0.45,
+                1.5,
+                [accent[0], accent[1], accent[2], 180],
+            );
 
             // Neck & collar trim
             let col_w = (size as f32 * 0.26) as i32;
@@ -1021,7 +981,10 @@ mod tests {
             }
         }
 
-        #[allow(clippy::too_many_arguments, reason = "same positional signature as the UiCanvas method it is the reference for")]
+        #[allow(
+            clippy::too_many_arguments,
+            reason = "same positional signature as the UiCanvas method it is the reference for"
+        )]
         pub fn fill_vgrad_rounded_rect(
             c: &mut UiCanvas,
             x: i32,
@@ -1068,9 +1031,13 @@ mod tests {
 
         pub fn stroke_circle_aa(c: &mut UiCanvas, cx: f32, cy: f32, r: f32, t: f32, col: [u8; 4]) {
             let half_t = (t * 0.5).max(0.5);
-            for py in ((cy - r - half_t - 1.5).floor() as i32).max(0)..((cy + r + half_t + 1.5).ceil() as i32).min(c.height as i32) {
+            for py in ((cy - r - half_t - 1.5).floor() as i32).max(0)
+                ..((cy + r + half_t + 1.5).ceil() as i32).min(c.height as i32)
+            {
                 let dy = py as f32 + 0.5 - cy;
-                for px in ((cx - r - half_t - 1.5).floor() as i32).max(0)..((cx + r + half_t + 1.5).ceil() as i32).min(c.width as i32) {
+                for px in ((cx - r - half_t - 1.5).floor() as i32).max(0)
+                    ..((cx + r + half_t + 1.5).ceil() as i32).min(c.width as i32)
+                {
                     let dx = px as f32 + 0.5 - cx;
                     let cov = (0.5 - ((dx.hypot(dy) - r).abs() - half_t)).clamp(0.0, 1.0);
                     if cov > 0.002 {
@@ -1080,8 +1047,20 @@ mod tests {
             }
         }
 
-        #[allow(clippy::too_many_arguments, reason = "same positional signature as the UiCanvas method it is the reference for")]
-        pub fn stroke_rounded_rect(c: &mut UiCanvas, x: i32, y: i32, w: i32, h: i32, radius: f32, t: f32, col: [u8; 4]) {
+        #[allow(
+            clippy::too_many_arguments,
+            reason = "same positional signature as the UiCanvas method it is the reference for"
+        )]
+        pub fn stroke_rounded_rect(
+            c: &mut UiCanvas,
+            x: i32,
+            y: i32,
+            w: i32,
+            h: i32,
+            radius: f32,
+            t: f32,
+            col: [u8; 4],
+        ) {
             let r = radius.min(w as f32 * 0.5).min(h as f32 * 0.5).max(0.0);
             let cx = x as f32 + w as f32 * 0.5;
             let cy = y as f32 + h as f32 * 0.5;

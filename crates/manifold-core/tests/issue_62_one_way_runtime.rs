@@ -11,17 +11,7 @@ use manifold_core::{Body, Surf, march, try_move, validate};
 fn rooms() -> (WorldBuilder, Patch, Patch, Patch) {
     let mut b = WorldBuilder::new();
     let mut room = |w: u32, floor_z: f32| {
-        b.euclidean_room(
-            w,
-            1,
-            floor_z,
-            floor_z + 2.5,
-            mat::CONCRETE,
-            mat::BRICK,
-            mat::SKY,
-            true,
-            0,
-        )
+        b.euclidean_room(w, 1, floor_z, floor_z + 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0)
     };
     let a = room(3, 0.0);
     let bp = room(2, 0.5);
@@ -40,10 +30,7 @@ fn finish(b: WorldBuilder, spawn: CellId) -> World {
 
 /// Walk a body from `(cell, p)` along `dir` for `dist` cells; returns where it ends.
 fn walk(world: &World, cell: CellId, p: [f32; 2], dir: [f32; 2], dist: f32) -> CellId {
-    let body = Body {
-        radius: BODY_R,
-        height: BODY_H,
-    };
+    let body = Body { radius: BODY_R, height: BODY_H };
     let (mut cell, mut p, mut dir) = (cell, p, dir);
     for _ in 0..(dist / 0.05).ceil() as usize {
         let m = try_move(world, cell, p, [dir[0] * 0.05, dir[1] * 0.05], body);
@@ -65,10 +52,7 @@ fn assert_valid(world: &World) {
 }
 
 fn tint(rgb: [f32; 3]) -> EdgeVisuals {
-    EdgeVisuals {
-        wall_mat: None,
-        frame_tint: Some(FrameTint { rgb, strength: 2.0 }),
-    }
+    EdgeVisuals { wall_mat: None, frame_tint: Some(FrameTint { rgb, strength: 2.0 }) }
 }
 
 #[test]
@@ -83,9 +67,7 @@ fn one_way_runtime_portal_matches_link_one_way() {
     let built = finish(built, a.at(1, 0));
 
     let mut world = finish(b, a.at(1, 0));
-    let h = world
-        .glue_runtime_one_way(from, to, EdgeKind::Door)
-        .unwrap();
+    let h = world.glue_runtime_one_way(from, to, EdgeKind::Door).unwrap();
     assert_eq!((h.a(), h.b()), (from, to));
     assert_eq!(h.changed_cells(), &[from.0, to.0]);
     for slot in [from, to] {
@@ -118,9 +100,7 @@ fn unglue_restores_every_edge() {
     let original = finish(b, a.at(1, 0));
     let (from, to) = ((a.at(0, 0), 0u8), (bp.at(0, 0), 2u8));
     let mut world = original.clone();
-    let h = world
-        .glue_runtime_one_way(from, to, EdgeKind::Wide)
-        .unwrap();
+    let h = world.glue_runtime_one_way(from, to, EdgeKind::Wide).unwrap();
     assert_eq!(h.changed_cells(), &[a.at(0, 0), a.at(1, 0), bp.at(0, 0)]);
     let far = edge(&world, (a.at(1, 0), 2));
     assert!(!far.linked() && far.kind == EdgeKind::Wall, "old neighbour face walled: {far:?}");
@@ -131,9 +111,7 @@ fn unglue_restores_every_edge() {
     // With visuals: both mouths get their look while open, and get the old one back.
     let (orange, blue) = (tint([1.0, 0.43, 0.0]), tint([0.0, 0.43, 1.0]));
     let from = (a.at(2, 0), 0u8);
-    let h = world
-        .glue_runtime_one_way_with(from, to, EdgeKind::Door, orange, blue)
-        .unwrap();
+    let h = world.glue_runtime_one_way_with(from, to, EdgeKind::Door, orange, blue).unwrap();
     assert_eq!(edge(&world, from).visuals, orange);
     assert_eq!(edge(&world, to).visuals, blue);
     world.unglue(h).unwrap();
@@ -155,17 +133,12 @@ fn case_two_leaves_the_far_side() {
         assert_eq!(world, original, "a refused request changes nothing");
     }
 
-    let h = world
-        .glue_runtime_one_way(from, to, EdgeKind::Door)
-        .unwrap();
+    let h = world.glue_runtime_one_way(from, to, EdgeKind::Door).unwrap();
     assert_eq!(h.changed_cells(), &[from.0], "only `from`'s cell changes");
     assert_eq!(edge(&world, to), edge(&original, to), "`to` is left unchanged");
     assert_eq!(edge(&world, (c.at(0, 0), 0)), edge(&original, (c.at(0, 0), 0)));
     let e = edge(&world, from);
-    assert_eq!(
-        (e.to, e.to_edge, e.kind, e.no_return, e.flip),
-        (to.0, to.1, EdgeKind::Door, false, false)
-    );
+    assert_eq!((e.to, e.to_edge, e.kind, e.no_return, e.flip), (to.0, to.1, EdgeKind::Door, false, false));
     assert!((e.dz - 0.5).abs() < 1e-6, "{e:?}");
     assert_valid(&world);
     // Walk a -> b; walking back west leads on into c ("the door behind you leads elsewhere").
@@ -181,9 +154,7 @@ fn case_two_leaves_the_far_side() {
     b.link_one_way(bp.at(0, 0), 2, a.at(2, 0), 0, EdgeKind::Door, false, -0.5);
     let original = finish(b, a.at(1, 0));
     let mut world = original.clone();
-    let h = world
-        .glue_runtime_one_way(from, to, EdgeKind::Door)
-        .unwrap();
+    let h = world.glue_runtime_one_way(from, to, EdgeKind::Door).unwrap();
     assert_eq!(h.changed_cells(), &[a.at(2, 0), c.at(0, 0)]);
     assert_eq!(edge(&world, to), edge(&original, to));
     assert!(!edge(&world, (c.at(0, 0), 2)).linked(), "c's old face is walled");
@@ -203,15 +174,11 @@ fn existing_two_way_opening_becomes_one_way() {
         let original = finish(b, a.at(1, 0));
         let mut world = original.clone();
 
-        let err = world
-            .glue_runtime_one_way(from, to, EdgeKind::Wide)
-            .unwrap_err();
+        let err = world.glue_runtime_one_way(from, to, EdgeKind::Wide).unwrap_err();
         assert!(err.contains("match"), "{err}");
         assert_eq!(world, original);
 
-        let h = world
-            .glue_runtime_one_way(from, to, EdgeKind::Door)
-            .unwrap();
+        let h = world.glue_runtime_one_way(from, to, EdgeKind::Door).unwrap();
         assert_eq!(h.changed_cells(), &[from.0, to.0]);
         let mut expected = original.clone();
         expected.cell_mut(to.0).edges[to.1 as usize].no_return = true;
@@ -246,9 +213,7 @@ fn existing_two_way_opening_becomes_one_way() {
     assert!(edge(&original, from).no_return);
     let mut world = original.clone();
     let orange = tint([1.0, 0.43, 0.0]);
-    let h = world
-        .glue_runtime_one_way_with(from, to, EdgeKind::Door, orange, tint([0.0, 0.43, 1.0]))
-        .unwrap();
+    let h = world.glue_runtime_one_way_with(from, to, EdgeKind::Door, orange, tint([0.0, 0.43, 1.0])).unwrap();
     assert!(!edge(&world, from).no_return && edge(&world, to).no_return);
     assert_eq!(edge(&world, from).visuals, orange);
     assert_eq!(edge(&world, to).visuals, edge(&original, to).visuals);
@@ -272,31 +237,24 @@ fn refuses_edges_of_open_portals_and_bad_input() {
     assert!(world.glue_runtime_one_way((a.at(2, 0), 4), to, EdgeKind::Door).is_err());
     assert!(world.glue_runtime_one_way(from, (bp.at(0, 0), 7), EdgeKind::Door).is_err());
     assert!(world.glue_runtime_one_way(from, from, EdgeKind::Door).is_err(), "same edge");
-    let bad = EdgeVisuals {
-        wall_mat: Some(mat::COUNT),
-        frame_tint: None,
-    };
+    let bad = EdgeVisuals { wall_mat: Some(mat::COUNT), frame_tint: None };
     let ok = EdgeVisuals::NONE;
     assert!(world.glue_runtime_one_way_with(from, to, EdgeKind::Door, bad, ok).is_err());
     assert!(world.glue_runtime_one_way_with(from, to, EdgeKind::Door, ok, bad).is_err());
     assert_eq!(world, before, "failed requests must not change the world");
 
     // An open two-way portal a0 <-> c0 (a1's west face walled).
-    let p = world
-        .glue_runtime((a.at(0, 0), 0), (c.at(0, 0), 2), EdgeKind::Door)
-        .unwrap();
+    let p = world.glue_runtime((a.at(0, 0), 0), (c.at(0, 0), 2), EdgeKind::Door).unwrap();
     let with_p = world.clone();
     let free = (bp.at(1, 0), 0u8);
     let used = [
-        ((a.at(0, 0), 0), free),          // `from` is a mouth of the open portal
-        (free, (c.at(0, 0), 2)),          // `to` is a mouth (linked: it would be left unchanged)
-        (free, (a.at(1, 0), 2)),          // `to` is the face the open portal walled
-        ((a.at(1, 0), 2), free),          // `from` is that face
+        ((a.at(0, 0), 0), free), // `from` is a mouth of the open portal
+        (free, (c.at(0, 0), 2)), // `to` is a mouth (linked: it would be left unchanged)
+        (free, (a.at(1, 0), 2)), // `to` is the face the open portal walled
+        ((a.at(1, 0), 2), free), // `from` is that face
     ];
     for (f, t) in used {
-        let err = world
-            .glue_runtime_one_way(f, t, EdgeKind::Door)
-            .unwrap_err();
+        let err = world.glue_runtime_one_way(f, t, EdgeKind::Door).unwrap_err();
         assert!(err.contains("already used"), "{f:?} -> {t:?}: {err}");
     }
     assert_eq!(world, with_p);
@@ -306,12 +264,8 @@ fn refuses_edges_of_open_portals_and_bad_input() {
     // Two one-way portals may arrive at the same unchanged edge (a1's east face, open into a2),
     // but no portal may replace that edge, or wall it, while they are open.
     let arrival = (a.at(1, 0), 0u8);
-    let q1 = world
-        .glue_runtime_one_way(free, arrival, EdgeKind::Open)
-        .unwrap();
-    let q2 = world
-        .glue_runtime_one_way((c.at(0, 0), 0), arrival, EdgeKind::Open)
-        .unwrap();
+    let q1 = world.glue_runtime_one_way(free, arrival, EdgeKind::Open).unwrap();
+    let q2 = world.glue_runtime_one_way((c.at(0, 0), 0), arrival, EdgeKind::Open).unwrap();
     assert_eq!(edge(&world, arrival), edge(&before, arrival));
     let rep = validate(&world);
     assert!(rep.errors.is_empty(), "{:?}", rep.errors);

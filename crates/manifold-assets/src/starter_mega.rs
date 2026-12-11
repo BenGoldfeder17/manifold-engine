@@ -7,16 +7,14 @@
 use crate::starter::EnvironmentPreset;
 use crate::starter_ext::{ExtendedAudioSpec, NpcTemplateAsset};
 use manifold_core::blueprint::{
-    BlueprintActorDef, BlueprintConstraintDef, BlueprintForceFieldDef, BlueprintLightDef,
-    BlueprintNpcDef, BlueprintTriggerDef, CardinalSide, ConnectionBlueprint, ExitBlueprint,
-    LevelBlueprint, RoomBlueprint, RoomDecalDef, RoomPoseBlueprint, RoomPropDef, ShowcaseBlueprint,
-    WallSignBlueprint,
+    BlueprintActorDef, BlueprintConstraintDef, BlueprintForceFieldDef, BlueprintLightDef, BlueprintNpcDef,
+    BlueprintTriggerDef, CardinalSide, ConnectionBlueprint, ExitBlueprint, LevelBlueprint, RoomBlueprint, RoomDecalDef,
+    RoomPoseBlueprint, RoomPropDef, ShowcaseBlueprint, WallSignBlueprint,
 };
 use manifold_core::view::PostProfile;
 use manifold_core::world::{
-    ActorPhysicsDef, ConstraintKind, DialogueChoiceDef, DialogueNodeDef, EdgeKind, EventRuleDef,
-    ForceFieldKind, GeometryMode, NpcBehavior, NpcDisposition, NpcRole, RuleAction, RuleCondition,
-    SkySettings,
+    ActorPhysicsDef, ConstraintKind, DialogueChoiceDef, DialogueNodeDef, EdgeKind, EventRuleDef, ForceFieldKind,
+    GeometryMode, NpcBehavior, NpcDisposition, NpcRole, RuleAction, RuleCondition, SkySettings,
 };
 use std::f32::consts::TAU;
 
@@ -436,18 +434,90 @@ pub fn mega_npc_templates() -> Vec<NpcTemplateAsset> {
 
 pub fn mega_audio_specs() -> [ExtendedAudioSpec; 12] {
     [
-        ExtendedAudioSpec { slug: "jump_pad_boing", category: "physics", description: "Elastic pneumatic jump-pad & trampoline kinetic launch boost", duration_secs: 0.45, sample_fn: synth_jump_pad },
-        ExtendedAudioSpec { slug: "water_splash_big", category: "physics", description: "Full-body buoyant water plunge & hydrodynamic bubble cascade", duration_secs: 0.62, sample_fn: synth_water_splash_big },
-        ExtendedAudioSpec { slug: "water_swim_stroke", category: "physics", description: "Submerged swimming stroke & water displacement swish", duration_secs: 0.36, sample_fn: synth_swim_stroke },
-        ExtendedAudioSpec { slug: "ice_slide_scrape", category: "physics", description: "Crystalline skate-glide friction scrape across frozen glacier ice", duration_secs: 0.42, sample_fn: synth_ice_scrape },
-        ExtendedAudioSpec { slug: "rope_snap_twang", category: "physics", description: "High-tension tether rope or spring constraint snap twang", duration_secs: 0.38, sample_fn: synth_rope_snap },
-        ExtendedAudioSpec { slug: "crate_wood_smash", category: "physics", description: "Splintering wooden cargo crate fracture & tumbling debris burst", duration_secs: 0.52, sample_fn: synth_wood_smash },
-        ExtendedAudioSpec { slug: "glass_shatter_burst", category: "physics", description: "High-frequency crystalline glass pane & vial shatter cascade", duration_secs: 0.55, sample_fn: synth_glass_shatter },
-        ExtendedAudioSpec { slug: "gravity_field_hum", category: "physics", description: "Harmonic low-G & zero-G quantum gravity chamber resonance loop", duration_secs: 1.80, sample_fn: synth_gravity_hum },
-        ExtendedAudioSpec { slug: "wall_jump_kick", category: "physics", description: "Crisp parkour boot kick-off wall-jump & air-boost burst", duration_secs: 0.24, sample_fn: synth_wall_kick },
-        ExtendedAudioSpec { slug: "grapple_fire_zip", category: "physics", description: "Magnetic gravity-grabber tether lock-on & pneumatic reel zip", duration_secs: 0.34, sample_fn: synth_grapple_zip },
-        ExtendedAudioSpec { slug: "wind_tunnel_rush", category: "physics", description: "Pressurized aerodynamic wind tunnel & vertical updraft airflow loop", duration_secs: 1.80, sample_fn: synth_wind_tunnel },
-        ExtendedAudioSpec { slug: "ambient_zen_waterfall", category: "ambience", description: "Tranquil sanctuary koi waterfall cascade & distant bamboo wind chime", duration_secs: 2.00, sample_fn: synth_zen_waterfall },
+        ExtendedAudioSpec {
+            slug: "jump_pad_boing",
+            category: "physics",
+            description: "Elastic pneumatic jump-pad & trampoline kinetic launch boost",
+            duration_secs: 0.45,
+            sample_fn: synth_jump_pad,
+        },
+        ExtendedAudioSpec {
+            slug: "water_splash_big",
+            category: "physics",
+            description: "Full-body buoyant water plunge & hydrodynamic bubble cascade",
+            duration_secs: 0.62,
+            sample_fn: synth_water_splash_big,
+        },
+        ExtendedAudioSpec {
+            slug: "water_swim_stroke",
+            category: "physics",
+            description: "Submerged swimming stroke & water displacement swish",
+            duration_secs: 0.36,
+            sample_fn: synth_swim_stroke,
+        },
+        ExtendedAudioSpec {
+            slug: "ice_slide_scrape",
+            category: "physics",
+            description: "Crystalline skate-glide friction scrape across frozen glacier ice",
+            duration_secs: 0.42,
+            sample_fn: synth_ice_scrape,
+        },
+        ExtendedAudioSpec {
+            slug: "rope_snap_twang",
+            category: "physics",
+            description: "High-tension tether rope or spring constraint snap twang",
+            duration_secs: 0.38,
+            sample_fn: synth_rope_snap,
+        },
+        ExtendedAudioSpec {
+            slug: "crate_wood_smash",
+            category: "physics",
+            description: "Splintering wooden cargo crate fracture & tumbling debris burst",
+            duration_secs: 0.52,
+            sample_fn: synth_wood_smash,
+        },
+        ExtendedAudioSpec {
+            slug: "glass_shatter_burst",
+            category: "physics",
+            description: "High-frequency crystalline glass pane & vial shatter cascade",
+            duration_secs: 0.55,
+            sample_fn: synth_glass_shatter,
+        },
+        ExtendedAudioSpec {
+            slug: "gravity_field_hum",
+            category: "physics",
+            description: "Harmonic low-G & zero-G quantum gravity chamber resonance loop",
+            duration_secs: 1.80,
+            sample_fn: synth_gravity_hum,
+        },
+        ExtendedAudioSpec {
+            slug: "wall_jump_kick",
+            category: "physics",
+            description: "Crisp parkour boot kick-off wall-jump & air-boost burst",
+            duration_secs: 0.24,
+            sample_fn: synth_wall_kick,
+        },
+        ExtendedAudioSpec {
+            slug: "grapple_fire_zip",
+            category: "physics",
+            description: "Magnetic gravity-grabber tether lock-on & pneumatic reel zip",
+            duration_secs: 0.34,
+            sample_fn: synth_grapple_zip,
+        },
+        ExtendedAudioSpec {
+            slug: "wind_tunnel_rush",
+            category: "physics",
+            description: "Pressurized aerodynamic wind tunnel & vertical updraft airflow loop",
+            duration_secs: 1.80,
+            sample_fn: synth_wind_tunnel,
+        },
+        ExtendedAudioSpec {
+            slug: "ambient_zen_waterfall",
+            category: "ambience",
+            description: "Tranquil sanctuary koi waterfall cascade & distant bamboo wind chime",
+            duration_secs: 2.00,
+            sample_fn: synth_zen_waterfall,
+        },
     ]
 }
 

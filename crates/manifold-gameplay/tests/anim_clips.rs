@@ -2,8 +2,7 @@
 //! clip 0 and is reported once in `setup_warnings`.
 
 use manifold_assets::{
-    AnimChannel, AnimationClip, AssetRegistry, ChannelValues, CoordSpace, MeshAsset, MeshNode,
-    PartBuilder,
+    AnimChannel, AnimationClip, AssetRegistry, ChannelValues, CoordSpace, MeshAsset, MeshNode, PartBuilder,
 };
 use manifold_core::LevelBlueprint;
 use manifold_core::view::PostProfile;

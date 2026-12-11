@@ -41,11 +41,8 @@ fn session() -> (GameSession, u32) {
     for y in 0..3 {
         b.cell_mut(r.at(0, y)).wall_mat = mat::MARBLE_WHITE;
     }
-    let world = b.finish(LevelMeta {
-        spawn: Pose::new(r.at(4, 1), 0.5, 0.5, 0.0),
-        fog_density: 0.0,
-        ..LevelMeta::default()
-    });
+    let world =
+        b.finish(LevelMeta { spawn: Pose::new(r.at(4, 1), 0.5, 0.5, 0.0), fog_density: 0.0, ..LevelMeta::default() });
     (GameSession::new(world, AssetRegistry::builtin_starter(), PostProfile::CleanModern), r.at(3, 1))
 }
 

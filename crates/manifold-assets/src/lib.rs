@@ -42,71 +42,61 @@ pub use atlas::{
     decor_atlas, draw_hud_rgba, draw_text, sprite_atlas,
 };
 pub use atlas::{
-    CustomDecal, CustomSpriteKind, DecalAtlas, DecalLook, SPRITE_KINDS_PER_BLOCK, SpriteAtlas,
-    builtin_decal_look, decal_atlas_with, decal_tile_from_image, sprite_atlas_with,
-    sprite_sheet_from_image,
+    CustomDecal, CustomSpriteKind, DecalAtlas, DecalLook, SPRITE_KINDS_PER_BLOCK, SpriteAtlas, builtin_decal_look,
+    decal_atlas_with, decal_tile_from_image, sprite_atlas_with, sprite_sheet_from_image,
 };
 pub use bvh::{
-    BVH_SENTINEL, BuiltBvh, CpuMeshHit, GpuBvhNode, GpuMeshInst, GpuMeshTri,
-    INST_FLAG_HIGHLIGHTED, INST_FLAG_MIRRORED, INST_FLAG_PORTAL_DUP, MAX_FRAME_INSTANCES,
-    MAX_FRAME_TRIS, MAX_LEAF_TRIS, MAX_MESH_TRIS, MESH_TEX_SIZE, MeshGpuFrame, NO_MESH_TEX,
-    append_bvh_to_frame, build_bvh, cpu_ray_mesh_in_cell, cpu_ray_mesh_in_cell_textured,
+    BVH_SENTINEL, BuiltBvh, CpuMeshHit, GpuBvhNode, GpuMeshInst, GpuMeshTri, INST_FLAG_HIGHLIGHTED, INST_FLAG_MIRRORED,
+    INST_FLAG_PORTAL_DUP, MAX_FRAME_INSTANCES, MAX_FRAME_TRIS, MAX_LEAF_TRIS, MAX_MESH_TRIS, MESH_TEX_SIZE,
+    MeshGpuFrame, NO_MESH_TEX, append_bvh_to_frame, build_bvh, cpu_ray_mesh_in_cell, cpu_ray_mesh_in_cell_textured,
     place_bvh_instance_in_world, tri_alpha,
 };
 pub use bvh::{
-    INST_FLAG_VIEWMODEL, INST_FLAG_NO_SHADOW, MESH_TILT_EPSILON, MeshTilt, VIEW_MODEL_REACH, cpu_ray_view_model, footprint_radius_tilted,
-    make_gpu_mesh_inst_tilted, mesh_axes, place_bvh_instance_in_world_tilted,
+    INST_FLAG_NO_SHADOW, INST_FLAG_VIEWMODEL, MESH_TILT_EPSILON, MeshTilt, VIEW_MODEL_REACH, cpu_ray_view_model,
+    footprint_radius_tilted, make_gpu_mesh_inst_tilted, mesh_axes, place_bvh_instance_in_world_tilted,
     place_view_model_instance,
 };
 pub use bvh::{MAX_INSTANCE_COPY_STEPS, instance_unfold_limits};
+pub use bvh::{cpu_ray_mesh_in_cell_layers, cpu_ray_view_model_layers, tri_alpha_layers, tri_alpha_layers_stored};
+pub use forge::import_mesh_file_with_options;
 pub use forge::{
-    BuiltinKind, ForgeBuildSummary, ForgedPbrOutput, MaterialRecipe, MeshNodeRecipe,
-    MeshPartRecipe, MeshRecipe, MusicRecipe, NpcCreateParams, SfxRecipe, UNBOUND_MATERIAL_ID,
-    asset_schema_example, build_material_recipe, build_mesh_recipe, build_music_recipe,
-    build_recipes, build_sfx_recipe, builtin_ids, check_builtin_collision, choose,
-    create_level_asset, create_npc_asset, create_sky_asset, encode_music_recipe_wav,
-    encode_sfx_recipe_wav, import_audio_file, import_image_as_pbr, import_mesh_file,
-    is_builtin_id, is_windows_reserved_name, load_rgba_256, mesh_recipe_from_template,
-    music_recipe_from_mood, parse_color, resolve_override_slot, sanitize_slug,
+    BuiltinKind, ForgeBuildSummary, ForgedPbrOutput, MaterialRecipe, MeshNodeRecipe, MeshPartRecipe, MeshRecipe,
+    MusicRecipe, NpcCreateParams, SfxRecipe, UNBOUND_MATERIAL_ID, asset_schema_example, build_material_recipe,
+    build_mesh_recipe, build_music_recipe, build_recipes, build_sfx_recipe, builtin_ids, check_builtin_collision,
+    choose, create_level_asset, create_npc_asset, create_sky_asset, encode_music_recipe_wav, encode_sfx_recipe_wav,
+    import_audio_file, import_image_as_pbr, import_mesh_file, is_builtin_id, is_windows_reserved_name, load_rgba_256,
+    mesh_recipe_from_template, music_recipe_from_mood, parse_color, resolve_override_slot, sanitize_slug,
     sfx_recipe_from_preset, sobel_normal_from_heights, studio_preview_blueprint,
 };
 pub use gltf_mesh::{
-    AnimChannel, AnimationClip, ChannelValues, CoordSpace, ImportLimits, Interpolation,
-    MESH_TEX_BYTES, MeshAsset, MeshNode, MeshPart, PartBuilder, builtin_cargo_crate,
-    builtin_column_pillar, builtin_mesh_catalog, builtin_obelisk_core, builtin_sentinel_construct,
-    builtin_survey_drone, export_glb, load_gltf_bytes, load_gltf_bytes_with_limits,
-    load_gltf_from_bytes, load_gltf_from_path, load_gltf_path,
-};
-pub use bvh::{
-    cpu_ray_mesh_in_cell_layers, cpu_ray_view_model_layers, tri_alpha_layers, tri_alpha_layers_stored,
-};
-pub use forge::import_mesh_file_with_options;
-pub use starter::LARGE_MESH_TEXTURE_LAYERS;
-pub use mesh_texture::{
-    LARGE_MESH_TEX_BYTES, LARGE_MESH_TEX_SIZE, MESH_TEX_LARGE_BIT, is_large_layer, mip_chain,
-    mip_level_count, resample_rgba_box,
+    AnimChannel, AnimationClip, ChannelValues, CoordSpace, ImportLimits, Interpolation, MESH_TEX_BYTES, MeshAsset,
+    MeshNode, MeshPart, PartBuilder, builtin_cargo_crate, builtin_column_pillar, builtin_mesh_catalog,
+    builtin_obelisk_core, builtin_sentinel_construct, builtin_survey_drone, export_glb, load_gltf_bytes,
+    load_gltf_bytes_with_limits, load_gltf_from_bytes, load_gltf_from_path, load_gltf_path,
 };
 pub use gltf_mesh::{
-    FALLBACK_TARGET_HEIGHT, MeshImportOptions, MeshOrigin, MeshSizing,
-    load_gltf_bytes_with_options, load_gltf_bytes_with_options_and_limits,
-    load_gltf_path_with_options,
+    FALLBACK_TARGET_HEIGHT, MeshImportOptions, MeshOrigin, MeshSizing, load_gltf_bytes_with_options,
+    load_gltf_bytes_with_options_and_limits, load_gltf_path_with_options,
 };
 pub use materials::{
-    MaterialAssetDef, PbrTextureMaps, bake_material_swatch_rgba, bake_pbr_texture_maps,
-    builtin_material_defs, materials_wgsl,
+    MaterialAssetDef, PbrTextureMaps, bake_material_swatch_rgba, bake_pbr_texture_maps, builtin_material_defs,
+    materials_wgsl,
 };
+pub use mesh_texture::{
+    LARGE_MESH_TEX_BYTES, LARGE_MESH_TEX_SIZE, MESH_TEX_LARGE_BIT, is_large_layer, mip_chain, mip_level_count,
+    resample_rgba_box,
+};
+pub use starter::LARGE_MESH_TEXTURE_LAYERS;
 pub use starter::{
-    AssetManifest, AssetRegistry, BakedAssetSummary, CustomSlotMeta, EnvironmentPreset,
-    GAME_MATERIAL_FIRST, MaterialOverride,
-    BASELINE_TEXTURE_LAYERS, MAX_CUSTOM_PBR_LAYERS, MAX_MESH_TEXTURE_LAYERS, MAX_TEXTURE_LAYERS, MeshPlacement, bake_starter_content,
-    builtin_environment_presets, starter_euclidean_blueprint,
+    AssetManifest, AssetRegistry, BASELINE_TEXTURE_LAYERS, BakedAssetSummary, CustomSlotMeta, EnvironmentPreset,
+    GAME_MATERIAL_FIRST, MAX_CUSTOM_PBR_LAYERS, MAX_MESH_TEXTURE_LAYERS, MAX_TEXTURE_LAYERS, MaterialOverride,
+    MeshPlacement, bake_starter_content, builtin_environment_presets, starter_euclidean_blueprint,
     starter_industrial_warehouse_blueprint, starter_level_catalog, starter_marble_museum_blueprint,
-    starter_medieval_sanctum_blueprint, starter_non_euclidean_blueprint,
-    starter_scifi_reactor_blueprint,
+    starter_medieval_sanctum_blueprint, starter_non_euclidean_blueprint, starter_scifi_reactor_blueprint,
 };
 pub use starter_ext::{
-    NpcTemplateAsset, NpcTemplateManifestEntry, builtin_npc_templates,
-    starter_arctic_observatory_blueprint, starter_nexus_citadel_blueprint,
+    NpcTemplateAsset, NpcTemplateManifestEntry, builtin_npc_templates, starter_arctic_observatory_blueprint,
+    starter_nexus_citadel_blueprint,
 };
 pub use starter_mega::{
     mega_environment_presets, mega_npc_templates, starter_physics_proving_grounds_blueprint,
@@ -164,22 +154,13 @@ fn main() {
         assert_eq!(catalog.len(), 200);
         let mut seen = std::collections::HashSet::new();
         for mesh in &catalog {
-            assert!(
-                seen.insert(mesh.id.clone()),
-                "duplicate mesh id '{}'",
-                mesh.id
-            );
-            assert!(
-                !mesh.rest_bvh.tris.is_empty(),
-                "mesh '{}' must have non-empty BVH triangles",
-                mesh.id
-            );
+            assert!(seen.insert(mesh.id.clone()), "duplicate mesh id '{}'", mesh.id);
+            assert!(!mesh.rest_bvh.tris.is_empty(), "mesh '{}' must have non-empty BVH triangles", mesh.id);
             let glb_bytes = mesh.export_glb_bytes();
             assert_eq!(&glb_bytes[0..4], b"glTF");
             let mut tex = Vec::new();
-            let reimported =
-                load_gltf_from_bytes(&mesh.id, &glb_bytes, mesh.target_height, &mut tex)
-                    .unwrap_or_else(|e| panic!("GLB roundtrip failed for '{}': {e}", mesh.id));
+            let reimported = load_gltf_from_bytes(&mesh.id, &glb_bytes, mesh.target_height, &mut tex)
+                .unwrap_or_else(|e| panic!("GLB roundtrip failed for '{}': {e}", mesh.id));
             assert_eq!(reimported.rest_bvh.tris.len(), mesh.rest_bvh.tris.len());
         }
     }
@@ -192,21 +173,12 @@ fn main() {
         assert_eq!(builtin_npc_templates().len() + mega_npc_templates().len(), 20);
         let reg = AssetRegistry::builtin_starter();
         for (slug, _, bp) in levels {
-            let world = bp
-                .compile()
-                .unwrap_or_else(|e| panic!("blueprint '{slug}' failed to compile: {e}"));
+            let world = bp.compile().unwrap_or_else(|e| panic!("blueprint '{slug}' failed to compile: {e}"));
             let rep = validate(&world);
-            assert!(
-                rep.ok(),
-                "blueprint '{slug}' validation errors: {:?}",
-                rep.errors
-            );
+            assert!(rep.ok(), "blueprint '{slug}' validation errors: {:?}", rep.errors);
             for actor in &world.meta.actors {
                 if let Some(mesh_id) = &actor.mesh_asset {
-                    assert!(
-                        reg.mesh(mesh_id).is_some(),
-                        "blueprint '{slug}' references unknown mesh '{mesh_id}'"
-                    );
+                    assert!(reg.mesh(mesh_id).is_some(), "blueprint '{slug}' references unknown mesh '{mesh_id}'");
                 }
             }
             for npc in &world.meta.npcs {
@@ -251,14 +223,12 @@ fn main() {
         // 1. All 8 mesh templates compile, serialize TOML, export GLB, and roundtrip glTF!
         for tpl in ["prop", "npc", "vehicle", "weapon", "tree", "crystal", "pillar", "creature"] {
             let slug = format!("forged_{tpl}");
-            let recipe = mesh_recipe_from_template(&slug, tpl, "#38ccf8", "gold", None, None)
-                .expect("template recipe");
+            let recipe = mesh_recipe_from_template(&slug, tpl, "#38ccf8", "gold", None, None).expect("template recipe");
             let (_, glb_path, asset) = build_mesh_recipe(&tmp, &recipe).expect("build mesh");
             assert!(glb_path.is_file());
             assert!(!asset.rest_bvh.tris.is_empty());
             let mut tex = Vec::new();
-            let loaded = load_gltf_from_path(&slug, &glb_path, asset.target_height, &mut tex)
-                .expect("roundtrip glb");
+            let loaded = load_gltf_from_path(&slug, &glb_path, asset.target_height, &mut tex).expect("roundtrip glb");
             assert_eq!(loaded.rest_bvh.tris.len(), asset.rest_bvh.tris.len());
         }
 
@@ -284,17 +254,8 @@ fn main() {
         assert!(tmp.join("textures/custom/concrete_albedo.png").is_file());
 
         // 3. Single-image auto-PBR importer derives Sobel normal + ORM from any PNG!
-        let imp = import_image_as_pbr(
-            &pbr.albedo_path,
-            &tmp,
-            "photo_stone",
-            Some("brick"),
-            0.65,
-            0.05,
-            2.0,
-            false,
-        )
-        .expect("import image as pbr");
+        let imp = import_image_as_pbr(&pbr.albedo_path, &tmp, "photo_stone", Some("brick"), 0.65, 0.05, 2.0, false)
+            .expect("import image as pbr");
         assert!(imp.normal_path.is_file() && imp.orm_path.is_file());
         assert!(tmp.join("textures/custom/brick_normal.png").is_file());
 
@@ -327,13 +288,12 @@ fn main() {
         .expect("create npc");
         assert!(npc_path.is_file() && npc_glb.expect("auto glb").is_file());
 
-        let sky_path = create_sky_asset(&tmp, "aurora_dusk", "sunset", None, None, Some(2.1), false)
-            .expect("create sky");
+        let sky_path =
+            create_sky_asset(&tmp, "aurora_dusk", "sunset", None, None, Some(2.1), false).expect("create sky");
         assert!(sky_path.is_file());
 
         let (lvl_path, cells, reachable) =
-            create_level_asset(&tmp, "forge_test_arena", "hybrid", "physics", false)
-                .expect("create level");
+            create_level_asset(&tmp, "forge_test_arena", "hybrid", "physics", false).expect("create level");
         assert!(lvl_path.is_file() && cells >= 50 && reachable >= 50);
 
         // 6. Batch recipe rebuild + live AssetRegistry auto-discovery of custom meshes & PBR overrides!

@@ -5,9 +5,7 @@ use manifold_assets::AssetRegistry;
 use manifold_core::blueprint::LevelBlueprint;
 use manifold_core::view::{GameStatus, PostProfile};
 use manifold_core::world::World;
-use manifold_gameplay::{
-    GameEvent, GameSession, LevelDescriptor, LevelManager, LevelSource, PlayerInput,
-};
+use manifold_gameplay::{GameEvent, GameSession, LevelDescriptor, LevelManager, LevelSource, PlayerInput};
 
 const DT: f32 = 1.0 / 60.0;
 
@@ -66,10 +64,7 @@ fn session(w: World) -> GameSession {
 }
 
 fn walk_east() -> PlayerInput {
-    PlayerInput {
-        move_forward: 1.0,
-        ..PlayerInput::default()
-    }
+    PlayerInput { move_forward: 1.0, ..PlayerInput::default() }
 }
 
 fn run_until_dead(s: &mut GameSession, input: &PlayerInput, secs: f32) -> Vec<GameEvent> {
@@ -91,9 +86,7 @@ fn walking_off_the_island_into_a_void_room_kills_the_player() {
     let mut s = session(world(VOID_ROOM, ""));
     let ev = run_until_dead(&mut s, &walk_east(), 8.0);
     assert_eq!(s.status, GameStatus::GameOver, "must die on the abyss floor");
-    assert!(ev.contains(&GameEvent::PlayerCaught {
-        by_actor_id: "void".into()
-    }));
+    assert!(ev.contains(&GameEvent::PlayerCaught { by_actor_id: "void".into() }));
     assert!(s.player.health <= 0.0 || s.status == GameStatus::GameOver);
 }
 
@@ -110,11 +103,7 @@ fn the_kill_plane_kills_before_the_player_reaches_the_floor() {
     let mut s = session(world("[void]\nkill_z = -3.0", ""));
     run_until_dead(&mut s, &walk_east(), 8.0);
     assert_eq!(s.status, GameStatus::GameOver);
-    assert!(
-        s.player.phys.z > -8.0 + 0.5,
-        "died on the plane (z = {}), not on the floor",
-        s.player.phys.z
-    );
+    assert!(s.player.phys.z > -8.0 + 0.5, "died on the plane (z = {}), not on the floor", s.player.phys.z);
 }
 
 #[test]
@@ -151,14 +140,9 @@ fn the_level_manager_respawns_a_player_who_fell() {
         next_level: None,
         source: LevelSource::InlineBlueprint(Box::new(blueprint(VOID_ROOM, ""))),
     };
-    let mut mgr = LevelManager::from_descriptors(
-        "test",
-        AssetRegistry::builtin_starter(),
-        vec![desc],
-        Some("island"),
-        true,
-    )
-    .expect("level compiles");
+    let mut mgr =
+        LevelManager::from_descriptors("test", AssetRegistry::builtin_starter(), vec![desc], Some("island"), true)
+            .expect("level compiles");
     let spawn = mgr.session().player.pose;
     let mut fell = false;
     for _ in 0..(8.0 / DT) as usize {
@@ -202,10 +186,7 @@ sight_range = 8.0
     let mut fell = false;
     for _ in 0..(6.0 / DT) as usize {
         let out = s.step(&PlayerInput::default(), DT);
-        if out
-            .events
-            .contains(&GameEvent::NpcFell { npc_id: "runner".into() })
-        {
+        if out.events.contains(&GameEvent::NpcFell { npc_id: "runner".into() }) {
             fell = true;
             break;
         }
@@ -241,10 +222,7 @@ mass = 20.0
     let mut destroyed = false;
     for _ in 0..(8.0 / DT) as usize {
         let out = s.step(&PlayerInput::default(), DT);
-        if out
-            .events
-            .contains(&GameEvent::ActorDestroyed { actor_id: "crate".into() })
-        {
+        if out.events.contains(&GameEvent::ActorDestroyed { actor_id: "crate".into() }) {
             destroyed = true;
         }
     }
@@ -253,7 +231,6 @@ mass = 20.0
     assert!(s.physics.body(bid).is_none());
     assert!(s.physics.body(loose_id).is_none(), "loose body removed too");
 }
-
 
 #[test]
 fn standing_on_a_platform_body_inside_a_void_room_is_safe() {
@@ -264,10 +241,7 @@ fn standing_on_a_platform_body_inside_a_void_room_is_safe() {
         Some("platform".into()),
         manifold_core::world::Pose::new(12, 0.5, 0.5, 0.0),
         -8.0,
-        manifold_physics::ColliderShape::Cylinder {
-            radius: 0.45,
-            height: 8.0,
-        },
+        manifold_physics::ColliderShape::Cylinder { radius: 0.45, height: 8.0 },
     ));
     // A loose crate resting on the platform must not be removed either.
     let mut crate_body = manifold_physics::RigidBody::dynamic_prop(
@@ -275,9 +249,7 @@ fn standing_on_a_platform_body_inside_a_void_room_is_safe() {
         None,
         manifold_core::world::Pose::new(12, 0.5, 0.5, 0.0),
         0.0,
-        manifold_physics::ColliderShape::Box {
-            half_extents: [0.1, 0.1, 0.1],
-        },
+        manifold_physics::ColliderShape::Box { half_extents: [0.1, 0.1, 0.1] },
         5.0,
         0.1,
     );

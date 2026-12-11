@@ -169,14 +169,7 @@ pub struct UiAssetStats {
 
 impl Default for UiAssetStats {
     fn default() -> Self {
-        Self {
-            meshes: 100,
-            materials: 64,
-            audio_clips: 48,
-            npcs_in_level: 0,
-            active_actors: 0,
-            cells: 0,
-        }
+        Self { meshes: 100, materials: 64, audio_clips: 48, npcs_in_level: 0, active_actors: 0, cells: 0 }
     }
 }
 
@@ -244,28 +237,11 @@ pub enum UiCustomElement {
         scale: f32,
     },
     /// A labelled progress bar, such as a boss health bar. `fraction` is clamped to `0..=1`.
-    Bar {
-        anchor: UiAnchor,
-        offset: [f32; 2],
-        width: f32,
-        label: String,
-        fraction: f32,
-        color: [u8; 3],
-    },
+    Bar { anchor: UiAnchor, offset: [f32; 2], width: f32, label: String, fraction: f32, color: [u8; 3] },
     /// A caption with a value beside it, such as a score or a wave number.
-    Counter {
-        anchor: UiAnchor,
-        offset: [f32; 2],
-        label: String,
-        value: String,
-        color: [u8; 3],
-    },
+    Counter { anchor: UiAnchor, offset: [f32; 2], label: String, value: String, color: [u8; 3] },
     /// A large banner across the upper middle of the screen, with an optional second line.
-    Banner {
-        text: String,
-        subtitle: String,
-        color: [u8; 3],
-    },
+    Banner { text: String, subtitle: String, color: [u8; 3] },
 }
 
 /// Complete gameplay telemetry rendered by [`UiController::render_rgba`].
@@ -386,10 +362,7 @@ struct Rect {
 
 impl Rect {
     fn contains(&self, px: f32, py: f32) -> bool {
-        px >= self.x as f32
-            && py >= self.y as f32
-            && px <= (self.x + self.w) as f32
-            && py <= (self.y + self.h) as f32
+        px >= self.x as f32 && py >= self.y as f32 && px <= (self.x + self.w) as f32 && py <= (self.y + self.h) as f32
     }
 
     /// The bounding rectangle of both, or the one that exists.
@@ -590,11 +563,8 @@ impl UiController {
                 let n = tree.choices.len();
                 match nav {
                     UiNav::Up if n > 0 => {
-                        self.dialogue_selected = if self.dialogue_selected == 0 {
-                            n - 1
-                        } else {
-                            self.dialogue_selected - 1
-                        };
+                        self.dialogue_selected =
+                            if self.dialogue_selected == 0 { n - 1 } else { self.dialogue_selected - 1 };
                         return None;
                     }
                     UiNav::Down if n > 0 => {
@@ -621,11 +591,7 @@ impl UiController {
         let count = self.item_count(ctx).max(1);
         match nav {
             UiNav::Up => {
-                self.selected = if self.selected == 0 {
-                    count - 1
-                } else {
-                    self.selected - 1
-                };
+                self.selected = if self.selected == 0 { count - 1 } else { self.selected - 1 };
                 None
             }
             UiNav::Down => {
@@ -673,11 +639,7 @@ impl UiController {
                     }
                     2 => {
                         self.screen = UiScreen::LevelSelect;
-                        self.selected = ctx
-                            .levels
-                            .iter()
-                            .position(|l| l.is_current)
-                            .unwrap_or(0);
+                        self.selected = ctx.levels.iter().position(|l| l.is_current).unwrap_or(0);
                         None
                     }
                     3 => {
@@ -751,10 +713,7 @@ impl UiController {
         {
             let frac = ((px - track_x as f32) / track_w as f32).clamp(0.0, 1.0);
             let vol = (frac * 1.5).clamp(0.0, 1.5);
-            return Some(UiCommand::SetBusVolume {
-                bus: AudioBus::ALL[row],
-                volume: vol,
-            });
+            return Some(UiCommand::SetBusVolume { bus: AudioBus::ALL[row], volume: vol });
         }
 
         let s = ui_scale(h);
@@ -843,8 +802,7 @@ impl UiController {
                             return Some(UiCommand::SelectDialogueChoice(idx));
                         }
                     }
-                    if layout.close_rect.contains(px, py)
-                        || (tree.choices.is_empty() && layout.panel.contains(px, py))
+                    if layout.close_rect.contains(px, py) || (tree.choices.is_empty() && layout.panel.contains(px, py))
                     {
                         return Some(UiCommand::DismissDialogue);
                     }
@@ -905,8 +863,7 @@ impl UiController {
                             // sets the volume; a click on the row's label or value just selects it.
                             let track = layout.slider_tracks[i];
                             let grab = 6 * s;
-                            let on_track = px >= (track.x - grab) as f32
-                                && px <= (track.x + track.w + grab) as f32;
+                            let on_track = px >= (track.x - grab) as f32 && px <= (track.x + track.w + grab) as f32;
                             if !on_track {
                                 return None;
                             }
@@ -945,12 +902,7 @@ impl UiController {
         }
     }
 
-    fn adjust_setting(
-        &self,
-        row: usize,
-        delta: f32,
-        s: &UiSettingsSnapshot,
-    ) -> Option<UiCommand> {
+    fn adjust_setting(&self, row: usize, delta: f32, s: &UiSettingsSnapshot) -> Option<UiCommand> {
         match row {
             0..=4 => {
                 let bus = AudioBus::ALL[row];
@@ -995,9 +947,7 @@ impl UiController {
         // 2. Contextual Interaction Prompt OR Interactive Branching NPC Dialogue Modal
         if self.screen == UiScreen::InGame {
             if let Some(tree) = &ctx.dialogue_tree {
-                let sel = self
-                    .dialogue_selected
-                    .min(tree.choices.len().saturating_sub(1));
+                let sel = self.dialogue_selected.min(tree.choices.len().saturating_sub(1));
                 draw_branching_dialogue(c, tree, sel, s);
             } else if let Some((speaker, body)) = &ctx.dialogue {
                 draw_simple_dialogue(c, speaker, body, s);
@@ -1034,12 +984,8 @@ impl UiController {
             c.fill_vgrad_rect(0, 0, w as i32, h as i32, [4, 8, 16, 178], [6, 10, 18, 206]);
             match self.screen {
                 UiScreen::PauseMenu => draw_pause_menu(c, ctx, self.selected, s),
-                UiScreen::Codex => {
-                    draw_codex_screen(c, ctx, self.codex_tab, self.selected, self.codex_scroll, s)
-                }
-                UiScreen::LevelSelect => {
-                    draw_level_select(c, ctx, self.selected, self.level_scroll, s)
-                }
+                UiScreen::Codex => draw_codex_screen(c, ctx, self.codex_tab, self.selected, self.codex_scroll, s),
+                UiScreen::LevelSelect => draw_level_select(c, ctx, self.selected, self.level_scroll, s),
                 UiScreen::Settings => draw_settings_menu(c, &ctx.settings, self.selected, s),
                 UiScreen::Controls => draw_controls_inspector(c, ctx, &self.control_rows, s),
                 UiScreen::InGame => {}
@@ -1089,15 +1035,8 @@ impl UiController {
             self.draw_all(&mut c, ctx, ui_scale(h));
         }
         self.overlay_redraws += 1;
-        self.overlay_cache = Some(OverlayCache {
-            ctx: ctx.clone(),
-            ui: self.ui_state(),
-            w,
-            h,
-            rgba: c.rgba,
-            revision,
-            dirty: None,
-        });
+        self.overlay_cache =
+            Some(OverlayCache { ctx: ctx.clone(), ui: self.ui_state(), w, h, rgba: c.rgba, revision, dirty: None });
     }
 
     /// Clear and redraw the rectangles of the regions in `dirty`, each as old rectangle (from the
@@ -1337,10 +1276,19 @@ fn same_custom(a: &UiCustomElement, b: &UiCustomElement) -> bool {
         (
             E::Label { anchor, offset, text, color, scale },
             E::Label { anchor: anchor2, offset: offset2, text: text2, color: color2, scale: scale2 },
-        ) => anchor == anchor2 && same2(offset, offset2) && text == text2 && color == color2 && same_f32(*scale, *scale2),
+        ) => {
+            anchor == anchor2 && same2(offset, offset2) && text == text2 && color == color2 && same_f32(*scale, *scale2)
+        }
         (
             E::Bar { anchor, offset, width, label, fraction, color },
-            E::Bar { anchor: anchor2, offset: offset2, width: width2, label: label2, fraction: fraction2, color: color2 },
+            E::Bar {
+                anchor: anchor2,
+                offset: offset2,
+                width: width2,
+                label: label2,
+                fraction: fraction2,
+                color: color2,
+            },
         ) => {
             anchor == anchor2
                 && same2(offset, offset2)
@@ -1353,10 +1301,9 @@ fn same_custom(a: &UiCustomElement, b: &UiCustomElement) -> bool {
             E::Counter { anchor, offset, label, value, color },
             E::Counter { anchor: anchor2, offset: offset2, label: label2, value: value2, color: color2 },
         ) => anchor == anchor2 && same2(offset, offset2) && label == label2 && value == value2 && color == color2,
-        (
-            E::Banner { text, subtitle, color },
-            E::Banner { text: text2, subtitle: subtitle2, color: color2 },
-        ) => text == text2 && subtitle == subtitle2 && color == color2,
+        (E::Banner { text, subtitle, color }, E::Banner { text: text2, subtitle: subtitle2, color: color2 }) => {
+            text == text2 && subtitle == subtitle2 && color == color2
+        }
         _ => false,
     }
 }
@@ -1447,10 +1394,7 @@ fn overlay_change(old: &UiRenderContext, new: &UiRenderContext, in_game: bool) -
             || *crouched != old.crouched
             || *grounded != old.grounded,
     );
-    mark(
-        HudRegion::Crosshair,
-        *grounded != old.grounded || !same_f32(*hitmarker_alpha, old.hitmarker_alpha),
-    );
+    mark(HudRegion::Crosshair, *grounded != old.grounded || !same_f32(*hitmarker_alpha, old.hitmarker_alpha));
     mark(
         HudRegion::WeaponDock,
         *ammo != old.ammo
@@ -1464,8 +1408,7 @@ fn overlay_change(old: &UiRenderContext, new: &UiRenderContext, in_game: bool) -
     );
     // Drawn only in the camcorder badge (no region without `RetroCamcorder`) and the pause panel.
     mark(HudRegion::Camcorder, !same_f32(*elapsed_secs, old.elapsed_secs));
-    let changed_custom: Vec<usize> =
-        (0..custom.len()).filter(|&i| !same_custom(&custom[i], &old.custom[i])).collect();
+    let changed_custom: Vec<usize> = (0..custom.len()).filter(|&i| !same_custom(&custom[i], &old.custom[i])).collect();
 
     if !in_game {
         // The menus show the health, the elapsed time, the items, the quests and NPCs, the
@@ -1475,9 +1418,7 @@ fn overlay_change(old: &UiRenderContext, new: &UiRenderContext, in_game: bool) -
             || *asset_stats != old.asset_stats
             || !same_npcs(npcs, &old.npcs)
             || !same_settings(settings, &old.settings);
-        let hud_only = HudRegion::ALL
-            .iter()
-            .any(|&r| r != HudRegion::RightColumn && regions[r as usize]);
+        let hud_only = HudRegion::ALL.iter().any(|&r| r != HudRegion::RightColumn && regions[r as usize]);
         if menu_only || hud_only || !changed_custom.is_empty() {
             return OverlayChange::Full;
         }
@@ -1589,12 +1530,7 @@ fn draw_title_card(c: &mut UiCanvas, ctx: &UiRenderContext, s: i32) {
         let rec_w = 68 * s;
         let rec_h = 18 * s;
         c.draw_glass_panel(pad, pad, rec_w, rec_h, 5.0 * s as f32, [235, 58, 52], 180);
-        c.fill_circle_aa(
-            (pad + 10 * s) as f32,
-            (pad + rec_h / 2) as f32,
-            3.5 * s as f32,
-            [248, 52, 46, 250],
-        );
+        c.fill_circle_aa((pad + 10 * s) as f32, (pad + rec_h / 2) as f32, 3.5 * s as f32, [248, 52, 46, 250]);
         c.draw_text_crisp(pad + 18 * s, pad + 5 * s, "REC", s, [252, 248, 240, 245], true);
         let mins = (ctx.elapsed_secs as u32) / 60;
         let secs = (ctx.elapsed_secs as u32) % 60;
@@ -1674,15 +1610,7 @@ fn draw_right_column(c: &mut UiCanvas, ctx: &UiRenderContext, s: i32) {
         let fps_txt = format!("{:.0} FPS · [TAB] CODEX", ctx.fps.clamp(1.0, 999.0));
         let fw = UiCanvas::measure_text(&fps_txt, sub_s) + 12 * sub_s;
         let fx = (w - pad - fw).max(pad);
-        c.draw_pill(
-            fx,
-            right_cursor_y,
-            &fps_txt,
-            sub_s,
-            [10, 16, 26, 170],
-            [68, 96, 128, 140],
-            [185, 208, 228, 220],
-        );
+        c.draw_pill(fx, right_cursor_y, &fps_txt, sub_s, [10, 16, 26, 170], [68, 96, 128, 140], [185, 208, 228, 220]);
     }
 }
 
@@ -1696,11 +1624,7 @@ fn draw_crosshair(c: &mut UiCanvas, ctx: &UiRenderContext, s: i32) {
         let cy = h as f32 * 0.5;
         let gap = (if ctx.grounded { 4.5 } else { 8.0 }) * s as f32;
         let arm = 4.5 * s as f32;
-        let ret_col = if ctx.nearby_prompt.is_some() {
-            [110, 245, 212, 235]
-        } else {
-            [232, 246, 255, 210]
-        };
+        let ret_col = if ctx.nearby_prompt.is_some() { [110, 245, 212, 235] } else { [232, 246, 255, 210] };
         let t = (1.2 * s as f32).max(1.2);
         c.draw_line_aa(cx - gap - arm, cy, cx - gap, cy, t, ret_col);
         c.draw_line_aa(cx + gap, cy, cx + gap + arm, cy, t, ret_col);
@@ -1732,11 +1656,7 @@ fn draw_vitals(c: &mut UiCanvas, ctx: &UiRenderContext, s: i32) {
         let vit_h = 44 * s;
         let vit_y = h - pad - vit_h;
         let hp_frac = (ctx.health / ctx.max_health.max(1.0)).clamp(0.0, 1.0);
-        let hp_accent = if hp_frac > 0.35 {
-            [52, 218, 152]
-        } else {
-            [244, 72, 72]
-        };
+        let hp_accent = if hp_frac > 0.35 { [52, 218, 152] } else { [244, 72, 72] };
         c.draw_glass_panel(pad, vit_y, vit_w, vit_h, 6.0 * s as f32, hp_accent, 188);
 
         // HP Bar
@@ -1778,11 +1698,8 @@ fn draw_vitals(c: &mut UiCanvas, ctx: &UiRenderContext, s: i32) {
         // Status pills along bottom of vitals card
         let mut px_cur = bx;
         let py_pills = vit_y + 30 * s;
-        let light_lbl = if ctx.flashlight_on {
-            format!("LIGHT {:02.0}%", ctx.battery * 100.0)
-        } else {
-            "LIGHT OFF".into()
-        };
+        let light_lbl =
+            if ctx.flashlight_on { format!("LIGHT {:02.0}%", ctx.battery * 100.0) } else { "LIGHT OFF".into() };
         let lw = c.draw_pill(
             px_cur,
             py_pills,
@@ -1844,15 +1761,9 @@ fn draw_weapon_dock(c: &mut UiCanvas, ctx: &UiRenderContext, s: i32) {
 
         // Equipped weapon: name and magazine on the left, reserve (or RELOAD) on the right
         let (ammo_lbl, side_lbl) = weapon_dock_text(ctx);
-        let side_w = side_lbl
-            .as_deref()
-            .map_or(0, |t| UiCanvas::measure_text(t, s) + 6 * s);
+        let side_w = side_lbl.as_deref().map_or(0, |t| UiCanvas::measure_text(t, s) + 6 * s);
         if let Some(t) = &side_lbl {
-            let col = if ctx.reload_progress.is_some() {
-                [255, 196, 92, 250]
-            } else {
-                [128, 190, 220, 235]
-            };
+            let col = if ctx.reload_progress.is_some() { [255, 196, 92, 250] } else { [128, 190, 220, 235] };
             let tx = dock_x + dock_w - 8 * s - UiCanvas::measure_text(t, s);
             c.draw_text_crisp(tx, dock_y + 6 * s, t, s, col, true);
         }
@@ -1873,42 +1784,19 @@ fn draw_weapon_dock(c: &mut UiCanvas, ctx: &UiRenderContext, s: i32) {
         let filled_segs = (fill * segs as f32).ceil() as i32;
         for i in 0..segs {
             let sx = seg_x + i * (one_w + seg_gap);
-            let col = if i < filled_segs {
-                on_col
-            } else {
-                [24, 38, 56, 175]
-            };
+            let col = if i < filled_segs { on_col } else { [24, 38, 56, 175] };
             c.fill_rounded_rect(sx, seg_y, one_w, 5 * s, 1.5 * s as f32, col);
         }
 
         // Active quest / NPC count summary line
         let active_q = ctx.quests.iter().filter(|q| !q.completed).count();
         let done_q = ctx.quests.iter().filter(|q| q.completed).count();
-        let meta_txt = format!(
-            "NPCS {} · QUESTS {}/{}",
-            ctx.npcs.len(),
-            done_q,
-            active_q + done_q
-        );
-        c.draw_text_crisp(
-            dock_x + 8 * s,
-            dock_y + 26 * s,
-            &meta_txt,
-            sub_s,
-            [184, 210, 234, 225],
-            true,
-        );
+        let meta_txt = format!("NPCS {} · QUESTS {}/{}", ctx.npcs.len(), done_q, active_q + done_q);
+        c.draw_text_crisp(dock_x + 8 * s, dock_y + 26 * s, &meta_txt, sub_s, [184, 210, 234, 225], true);
 
         if has_items {
             let inv_str = truncate_text_px(&format!("ITEMS: {}", ctx.items.join(", ")), dock_w - 16 * s, sub_s);
-            c.draw_text_crisp(
-                dock_x + 8 * s,
-                dock_y + 36 * s,
-                &inv_str,
-                sub_s,
-                [252, 218, 108, 245],
-                true,
-            );
+            c.draw_text_crisp(dock_x + 8 * s, dock_y + 36 * s, &inv_str, sub_s, [252, 218, 108, 245], true);
         }
     }
 }
@@ -1928,16 +1816,7 @@ fn draw_toast(c: &mut UiCanvas, ctx: &UiRenderContext, w: i32, pad: i32, s: i32)
 }
 
 #[allow(clippy::too_many_arguments, reason = "positional HUD drawing helper over the UiCanvas calls it wraps")]
-fn draw_compass_strip(
-    c: &mut UiCanvas,
-    cx: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    yaw: f32,
-    mirrored: bool,
-    s: i32,
-) {
+fn draw_compass_strip(c: &mut UiCanvas, cx: i32, y: i32, w: i32, h: i32, yaw: f32, mirrored: bool, s: i32) {
     let x = cx - w / 2;
     let accent = if mirrored { [220, 110, 255] } else { [82, 202, 255] };
     c.draw_glass_panel(x, y, w, h, 5.0 * s as f32, accent, 170);
@@ -1982,14 +1861,7 @@ fn draw_compass_strip(
     c.fill_rect(cx - 1, y + h - 4 * s, 2, 3 * s, [accent[0], accent[1], accent[2], 240]);
 }
 
-fn draw_minimap_radar(
-    c: &mut UiCanvas,
-    x: i32,
-    y: i32,
-    size: i32,
-    mm: &UiMinimapSnapshot,
-    sub_s: i32,
-) {
+fn draw_minimap_radar(c: &mut UiCanvas, x: i32, y: i32, size: i32, mm: &UiMinimapSnapshot, sub_s: i32) {
     let accent = if mm.mirrored { [224, 114, 255] } else { [74, 212, 255] };
     c.draw_glass_panel(x, y, size, size, 8.0, accent, 196);
 
@@ -2140,11 +2012,8 @@ fn dialogue_layout(w: i32, h: i32, s: i32, tree: &UiDialogueView) -> DialogueLay
     let pw = (w * 70 / 100).clamp(290 * s, 430 * s).min(w - 20 * s);
     let choice_h = 18 * s;
     let choice_gap = 4 * s;
-    let choices_block = if tree.choices.is_empty() {
-        16 * s
-    } else {
-        tree.choices.len() as i32 * (choice_h + choice_gap)
-    };
+    let choices_block =
+        if tree.choices.is_empty() { 16 * s } else { tree.choices.len() as i32 * (choice_h + choice_gap) };
     let ph = (78 * s + choices_block).min(h - 30 * s);
     let px = (w - pw) / 2;
     let py = h - ph - 20 * s;
@@ -2154,24 +2023,10 @@ fn dialogue_layout(w: i32, h: i32, s: i32, tree: &UiDialogueView) -> DialogueLay
     let cw = pw - 28 * s;
     let base_cy = py + 62 * s;
     for i in 0..tree.choices.len() {
-        choice_rects.push(Rect {
-            x: cx,
-            y: base_cy + i as i32 * (choice_h + choice_gap),
-            w: cw,
-            h: choice_h,
-        });
+        choice_rects.push(Rect { x: cx, y: base_cy + i as i32 * (choice_h + choice_gap), w: cw, h: choice_h });
     }
-    let close_rect = Rect {
-        x: px + pw - 24 * s,
-        y: py + 8 * s,
-        w: 16 * s,
-        h: 14 * s,
-    };
-    DialogueLayout {
-        panel: Rect { x: px, y: py, w: pw, h: ph },
-        choice_rects,
-        close_rect,
-    }
+    let close_rect = Rect { x: px + pw - 24 * s, y: py + 8 * s, w: 16 * s, h: 14 * s };
+    DialogueLayout { panel: Rect { x: px, y: py, w: pw, h: ph }, choice_rects, close_rect }
 }
 
 fn draw_branching_dialogue(c: &mut UiCanvas, tree: &UiDialogueView, selected: usize, s: i32) {
@@ -2258,7 +2113,14 @@ fn draw_branching_dialogue(c: &mut UiCanvas, tree: &UiDialogueView, selected: us
     }
 
     // Close button `[X]`
-    c.fill_rounded_rect(lay.close_rect.x, lay.close_rect.y, lay.close_rect.w, lay.close_rect.h, 3.0 * s as f32, [28, 36, 52, 210]);
+    c.fill_rounded_rect(
+        lay.close_rect.x,
+        lay.close_rect.y,
+        lay.close_rect.w,
+        lay.close_rect.h,
+        3.0 * s as f32,
+        [28, 36, 52, 210],
+    );
     c.draw_text_centered(
         lay.close_rect.x + lay.close_rect.w / 2,
         lay.close_rect.y + 3 * s,
@@ -2355,11 +2217,7 @@ fn draw_branching_dialogue(c: &mut UiCanvas, tree: &UiDialogueView, selected: us
             );
 
             if let Some(req) = &choice.requirement_hint {
-                let tag = if choice.locked {
-                    format!("LOCKED: {req}")
-                } else {
-                    format!("READY: {req}")
-                };
+                let tag = if choice.locked { format!("LOCKED: {req}") } else { format!("READY: {req}") };
                 let tw = UiCanvas::measure_text(&tag, sub_s) + 12 * sub_s;
                 c.draw_pill(
                     rect.x + rect.w - tw - 4 * s,
@@ -2453,12 +2311,7 @@ fn pause_button_rects(w: i32, h: i32, s: i32) -> [Rect; 8] {
     let bx = mx + 12 * s;
     let mut rects = [Rect { x: 0, y: 0, w: 0, h: 0 }; 8];
     for (i, slot) in rects.iter_mut().enumerate() {
-        *slot = Rect {
-            x: bx,
-            y: my + (32 + i as i32 * 18) * s,
-            w: bw,
-            h: 15 * s,
-        };
+        *slot = Rect { x: bx, y: my + (32 + i as i32 * 18) * s, w: bw, h: 15 * s };
     }
     rects
 }
@@ -2507,16 +2360,8 @@ fn draw_pause_menu(c: &mut UiCanvas, ctx: &UiRenderContext, selected: usize, s: 
     let rects = pause_button_rects(w, h, s);
     for (i, ((label, hint), rect)) in items.iter().zip(&rects).enumerate() {
         let is_sel = i == selected;
-        let bg = if is_sel {
-            [32, 92, 146, 226]
-        } else {
-            [14, 22, 34, 175]
-        };
-        let border = if is_sel {
-            [102, 218, 255, 240]
-        } else {
-            [56, 78, 106, 130]
-        };
+        let bg = if is_sel { [32, 92, 146, 226] } else { [14, 22, 34, 175] };
+        let border = if is_sel { [102, 218, 255, 240] } else { [56, 78, 106, 130] };
         c.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 4.0 * s as f32, bg);
         c.stroke_rounded_rect(rect.x, rect.y, rect.w, rect.h, 4.0 * s as f32, 1.1, border);
         if is_sel {
@@ -2634,14 +2479,7 @@ fn codex_item_rects(w: i32, h: i32, s: i32, tab: usize, count: usize, scroll: us
         .collect()
 }
 
-fn draw_codex_screen(
-    c: &mut UiCanvas,
-    ctx: &UiRenderContext,
-    tab: usize,
-    selected: usize,
-    scroll: usize,
-    s: i32,
-) {
+fn draw_codex_screen(c: &mut UiCanvas, ctx: &UiRenderContext, tab: usize, selected: usize, scroll: usize, s: i32) {
     let w = c.width as i32;
     let h = c.height as i32;
     let sub_s = (s - 1).max(1);
@@ -2722,7 +2560,14 @@ fn draw_codex_screen(
                 let qy = r.y;
                 let accent = if q.completed { [64, 232, 158] } else { [252, 204, 78] };
                 let is_sel = qi == selected && count > 1;
-                c.fill_rounded_rect(body_x, qy, body_w, 30 * s, 5.0 * s as f32, if is_sel { [22, 40, 60, 225] } else { [12, 20, 32, 205] });
+                c.fill_rounded_rect(
+                    body_x,
+                    qy,
+                    body_w,
+                    30 * s,
+                    5.0 * s as f32,
+                    if is_sel { [22, 40, 60, 225] } else { [12, 20, 32, 205] },
+                );
                 c.stroke_rounded_rect(
                     body_x,
                     qy,
@@ -2732,7 +2577,14 @@ fn draw_codex_screen(
                     if is_sel { 2.0 } else { 1.1 },
                     [accent[0], accent[1], accent[2], if is_sel { 255 } else { 190 }],
                 );
-                c.fill_rounded_rect(body_x + 3 * s, qy + 4 * s, 2 * s, 22 * s, s as f32, [accent[0], accent[1], accent[2], 245]);
+                c.fill_rounded_rect(
+                    body_x + 3 * s,
+                    qy + 4 * s,
+                    2 * s,
+                    22 * s,
+                    s as f32,
+                    [accent[0], accent[1], accent[2], 245],
+                );
 
                 c.draw_text_crisp(
                     body_x + 10 * s,
@@ -2768,7 +2620,14 @@ fn draw_codex_screen(
         let inv_y = my + mh - 42 * s;
         c.fill_rounded_rect(body_x, inv_y, body_w, 28 * s, 5.0 * s as f32, [12, 18, 28, 205]);
         c.stroke_rounded_rect(body_x, inv_y, body_w, 28 * s, 5.0 * s as f32, 1.0, [88, 120, 152, 150]);
-        c.draw_text_crisp(body_x + 8 * s, inv_y + 5 * s, "COLLECTED ITEMS & KEYCARDS", sub_s, [252, 218, 108, 240], true);
+        c.draw_text_crisp(
+            body_x + 8 * s,
+            inv_y + 5 * s,
+            "COLLECTED ITEMS & KEYCARDS",
+            sub_s,
+            [252, 218, 108, 240],
+            true,
+        );
         let inv_line = if ctx.items.is_empty() {
             "None collected in this world yet.".to_string()
         } else {
@@ -2785,13 +2644,27 @@ fn draw_codex_screen(
     } else {
         // Tab 1: Live NPC Directory (2-column grid of NPC portrait cards!)
         if ctx.npcs.is_empty() {
-            c.draw_text_crisp(body_x + 8 * s, body_y + 10 * s, "No NPCs present in this world.", sub_s, [190, 210, 230, 225], true);
+            c.draw_text_crisp(
+                body_x + 8 * s,
+                body_y + 10 * s,
+                "No NPCs present in this world.",
+                sub_s,
+                [190, 210, 230, 225],
+                true,
+            );
         } else {
             for &(ni, r) in &rects {
                 let npc = &ctx.npcs[ni];
                 let (cx, cy, card_w, card_h) = (r.x, r.y, r.w, r.h);
                 let is_sel = ni == selected && count > 1;
-                c.fill_rounded_rect(cx, cy, card_w, card_h, 5.0 * s as f32, if is_sel { [22, 38, 58, 228] } else { [12, 20, 32, 212] });
+                c.fill_rounded_rect(
+                    cx,
+                    cy,
+                    card_w,
+                    card_h,
+                    5.0 * s as f32,
+                    if is_sel { [22, 38, 58, 228] } else { [12, 20, 32, 212] },
+                );
                 c.stroke_rounded_rect(
                     cx,
                     cy,
@@ -2799,15 +2672,34 @@ fn draw_codex_screen(
                     card_h,
                     5.0 * s as f32,
                     if is_sel { 2.0 } else { 1.1 },
-                    [npc.portrait_color[0], npc.portrait_color[1], npc.portrait_color[2], if is_sel { 255 } else { 185 }],
+                    [
+                        npc.portrait_color[0],
+                        npc.portrait_color[1],
+                        npc.portrait_color[2],
+                        if is_sel { 255 } else { 185 },
+                    ],
                 );
 
                 let psz = 34 * s;
-                c.draw_npc_portrait(cx + 6 * s, cy + 6 * s, psz, npc.portrait_color, npc.disposition_color, &npc.role_label);
+                c.draw_npc_portrait(
+                    cx + 6 * s,
+                    cy + 6 * s,
+                    psz,
+                    npc.portrait_color,
+                    npc.disposition_color,
+                    &npc.role_label,
+                );
 
                 let tx = cx + 6 * s + psz + 7 * s;
                 let tw = card_w - (tx - cx) - 6 * s;
-                c.draw_text_crisp(tx, cy + 6 * s, &truncate_text_px(&npc.name, tw, sub_s), sub_s, [250, 254, 255, 255], true);
+                c.draw_text_crisp(
+                    tx,
+                    cy + 6 * s,
+                    &truncate_text_px(&npc.name, tw, sub_s),
+                    sub_s,
+                    [250, 254, 255, 255],
+                    true,
+                );
                 c.draw_text_crisp(
                     tx,
                     cy + 16 * s,
@@ -2816,17 +2708,17 @@ fn draw_codex_screen(
                     [npc.portrait_color[0], npc.portrait_color[1], npc.portrait_color[2], 235],
                     true,
                 );
-                let dist_str = npc
-                    .distance_cells
-                    .map(|d| format!("{d:.1}m"))
-                    .unwrap_or_else(|| "remote".into());
-                let status_str = format!(
-                    "{} · {} · {}",
-                    npc.behavior_label,
-                    dist_str,
-                    if npc.talked { "MET" } else { "NEW" }
+                let dist_str = npc.distance_cells.map(|d| format!("{d:.1}m")).unwrap_or_else(|| "remote".into());
+                let status_str =
+                    format!("{} · {} · {}", npc.behavior_label, dist_str, if npc.talked { "MET" } else { "NEW" });
+                c.draw_text_crisp(
+                    tx,
+                    cy + 28 * s,
+                    &truncate_text_px(&status_str, tw, sub_s),
+                    sub_s,
+                    [182, 206, 228, 220],
+                    true,
                 );
-                c.draw_text_crisp(tx, cy + 28 * s, &truncate_text_px(&status_str, tw, sub_s), sub_s, [182, 206, 228, 220], true);
             }
         }
     }
@@ -2851,17 +2743,7 @@ fn level_row_rects(w: i32, h: i32, s: i32, count: usize, scroll: usize) -> Vec<(
     let first = scroll.min(count.saturating_sub(LEVEL_ROWS_VISIBLE));
     (first..count.min(first + LEVEL_ROWS_VISIBLE))
         .enumerate()
-        .map(|(row, i)| {
-            (
-                i,
-                Rect {
-                    x: mx + 12 * s,
-                    y: my + (30 + row as i32 * 18) * s,
-                    w: mw - 24 * s,
-                    h: 15 * s,
-                },
-            )
-        })
+        .map(|(row, i)| (i, Rect { x: mx + 12 * s, y: my + (30 + row as i32 * 18) * s, w: mw - 24 * s, h: 15 * s }))
         .collect()
 }
 
@@ -2871,21 +2753,10 @@ fn level_back_rect(w: i32, h: i32, s: i32, count: usize) -> Rect {
     let mh = (56 + shown as i32 * 18) * s;
     let mx = (w - mw) / 2;
     let my = (h - mh) / 2;
-    Rect {
-        x: mx + 12 * s,
-        y: my + mh - 20 * s,
-        w: 96 * s,
-        h: 14 * s,
-    }
+    Rect { x: mx + 12 * s, y: my + mh - 20 * s, w: 96 * s, h: 14 * s }
 }
 
-fn draw_level_select(
-    c: &mut UiCanvas,
-    ctx: &UiRenderContext,
-    selected: usize,
-    scroll: usize,
-    s: i32,
-) {
+fn draw_level_select(c: &mut UiCanvas, ctx: &UiRenderContext, selected: usize, scroll: usize, s: i32) {
     let w = c.width as i32;
     let h = c.height as i32;
     let sub_s = (s - 1).max(1);
@@ -2910,9 +2781,7 @@ fn draw_level_select(
         // Scroll hints when the playlist is longer than the visible list.
         let more = match (*first > 0, *last + 1 < ctx.levels.len()) {
             (true, true) => Some(format!("{}-{} of {} [UP/DOWN]", first + 1, last + 1, ctx.levels.len())),
-            (true, false) | (false, true) => {
-                Some(format!("{}-{} of {}", first + 1, last + 1, ctx.levels.len()))
-            }
+            (true, false) | (false, true) => Some(format!("{}-{} of {}", first + 1, last + 1, ctx.levels.len())),
             (false, false) => None,
         };
         if let Some(more) = more {
@@ -2973,7 +2842,14 @@ fn draw_level_select(
     }
 
     let back = level_back_rect(w, h, s, ctx.levels.len());
-    c.draw_text_crisp(back.x, back.y + 3 * s, "[ESC] Back   [ENTER / CLICK] Load World", sub_s, [152, 198, 228, 215], false);
+    c.draw_text_crisp(
+        back.x,
+        back.y + 3 * s,
+        "[ESC] Back   [ENTER / CLICK] Load World",
+        sub_s,
+        [152, 198, 228, 215],
+        false,
+    );
 }
 
 struct SettingsLayout {
@@ -2992,28 +2868,14 @@ fn settings_layout(w: i32, h: i32, s: i32) -> SettingsLayout {
     let mut row_rects = Vec::with_capacity(13);
     let mut slider_tracks = [Rect { x: 0, y: 0, w: 0, h: 0 }; 5];
     for i in 0..13 {
-        let r = Rect {
-            x: mx + 12 * s,
-            y: my + 26 * s + i as i32 * row_step,
-            w: mw - 24 * s,
-            h: row_h,
-        };
+        let r = Rect { x: mx + 12 * s, y: my + 26 * s + i as i32 * row_step, w: mw - 24 * s, h: row_h };
         // The first five rows are the sliders.
         if let Some(track) = slider_tracks.get_mut(i) {
-            *track = Rect {
-                x: r.x + r.w - 134 * s,
-                y: r.y + 4 * s,
-                w: 94 * s,
-                h: 6 * s,
-            };
+            *track = Rect { x: r.x + r.w - 134 * s, y: r.y + 4 * s, w: 94 * s, h: 6 * s };
         }
         row_rects.push(r);
     }
-    SettingsLayout {
-        panel: Rect { x: mx, y: my, w: mw, h: mh },
-        row_rects,
-        slider_tracks,
-    }
+    SettingsLayout { panel: Rect { x: mx, y: my, w: mw, h: mh }, row_rects, slider_tracks }
 }
 
 fn draw_settings_menu(c: &mut UiCanvas, st: &UiSettingsSnapshot, selected: usize, s: i32) {
@@ -3024,14 +2886,7 @@ fn draw_settings_menu(c: &mut UiCanvas, st: &UiSettingsSnapshot, selected: usize
     let p = lay.panel;
 
     c.draw_glass_panel(p.x, p.y, p.w, p.h, 9.0 * s as f32, [82, 206, 255], 234);
-    c.draw_text_crisp(
-        p.x + 14 * s,
-        p.y + 9 * s,
-        "AUDIO CENTER & RAY-TRACING SETTINGS",
-        s,
-        [246, 252, 255, 255],
-        true,
-    );
+    c.draw_text_crisp(p.x + 14 * s, p.y + 9 * s, "AUDIO CENTER & RAY-TRACING SETTINGS", s, [246, 252, 255, 255], true);
 
     let slider_names = [
         "Master Bus Volume",
@@ -3127,12 +2982,7 @@ fn draw_settings_menu(c: &mut UiCanvas, st: &UiSettingsSnapshot, selected: usize
     }
 }
 
-fn draw_controls_inspector(
-    c: &mut UiCanvas,
-    ctx: &UiRenderContext,
-    rows: &[(String, String)],
-    s: i32,
-) {
+fn draw_controls_inspector(c: &mut UiCanvas, ctx: &UiRenderContext, rows: &[(String, String)], s: i32) {
     let w = c.width as i32;
     let h = c.height as i32;
     let sub_s = (s - 1).max(1);
@@ -3278,31 +3128,14 @@ fn draw_custom_element(c: &mut UiCanvas, el: &UiCustomElement, s: i32) {
     let sub_s = (s - 1).max(1);
     let unit = h as f32 / 720.0;
     match el {
-        UiCustomElement::Label {
-            anchor,
-            offset,
-            text,
-            color,
-            scale,
-        } => {
-            let ts = if scale.is_finite() {
-                (scale * s as f32).round().clamp(1.0, 16.0) as i32
-            } else {
-                s
-            };
+        UiCustomElement::Label { anchor, offset, text, color, scale } => {
+            let ts = if scale.is_finite() { (scale * s as f32).round().clamp(1.0, 16.0) as i32 } else { s };
             let tw = UiCanvas::measure_text(text, ts);
             let th = UiCanvas::line_height(ts);
             let (x, y) = anchored_box(*anchor, *offset, tw, th, w, h, s);
             c.draw_text_crisp(x, y, text, ts, [color[0], color[1], color[2], 250], true);
         }
-        UiCustomElement::Bar {
-            anchor,
-            offset,
-            width,
-            label,
-            fraction,
-            color,
-        } => {
+        UiCustomElement::Bar { anchor, offset, width, label, fraction, color } => {
             let bw = layout_px(*width, unit).clamp(16 * s, w.max(16 * s));
             let bh = 12 * s;
             let (x, y) = anchored_box(*anchor, *offset, bw, bh, w, h, s);
@@ -3321,13 +3154,7 @@ fn draw_custom_element(c: &mut UiCanvas, el: &UiCustomElement, s: i32) {
                 sub_s,
             );
         }
-        UiCustomElement::Counter {
-            anchor,
-            offset,
-            label,
-            value,
-            color,
-        } => {
+        UiCustomElement::Counter { anchor, offset, label, value, color } => {
             let inner = UiCanvas::measure_text(label, sub_s).max(UiCanvas::measure_text(value, s));
             let bw = (inner + 16 * s).min(w);
             let bh = UiCanvas::line_height(sub_s) + UiCanvas::line_height(s) + 14 * s;
@@ -3346,11 +3173,7 @@ fn draw_custom_element(c: &mut UiCanvas, el: &UiCustomElement, s: i32) {
                 true,
             );
         }
-        UiCustomElement::Banner {
-            text,
-            subtitle,
-            color,
-        } => {
+        UiCustomElement::Banner { text, subtitle, color } => {
             let big = s + 1;
             let inner = UiCanvas::measure_text(text, big).max(UiCanvas::measure_text(subtitle, sub_s));
             let bw = (inner + 40 * s).min(w - 20 * s).max(40 * s);
@@ -3411,14 +3234,20 @@ mod tests {
         time("glass panel 272x88", &mut |c| c.draw_glass_panel(20, 600, 272, 88, 12.0, [68, 198, 255], 188));
         time("compass", &mut |c| draw_compass_strip(c, 640, 20, 260, 32, 0.3, false, 2));
         time("minimap", &mut |c| draw_minimap_radar(c, 1120, 20, 140, &mm, 1));
-        time("text 40 chars s2", &mut |c| c.draw_text_crisp(30, 30, "Aether Euclidean Research Facility HUD.", 2, [244, 250, 255, 250], true));
-        time("text 40 chars s1", &mut |c| c.draw_text_crisp(30, 30, "INTERACT [E] WITH 3D ARTIFACTS OR REACH.", 1, [244, 250, 255, 250], true));
+        time("text 40 chars s2", &mut |c| {
+            c.draw_text_crisp(30, 30, "Aether Euclidean Research Facility HUD.", 2, [244, 250, 255, 250], true)
+        });
+        time("text 40 chars s1", &mut |c| {
+            c.draw_text_crisp(30, 30, "INTERACT [E] WITH 3D ARTIFACTS OR REACH.", 1, [244, 250, 255, 250], true)
+        });
         time("reticle lines", &mut |c| {
             for i in 0..4 {
                 c.draw_line_aa(630.0 + i as f32, 360.0, 640.0, 360.0, 2.4, [232, 246, 255, 210]);
             }
         });
-        time("full hud", &mut |c| draw_ingame_hud(c, &UiRenderContext { minimap: Some(mm.clone()), ..UiRenderContext::default() }, 2));
+        time("full hud", &mut |c| {
+            draw_ingame_hud(c, &UiRenderContext { minimap: Some(mm.clone()), ..UiRenderContext::default() }, 2)
+        });
     }
 
     /// Timing probe for the CPU overlay (run with `--ignored --nocapture`).
@@ -3531,18 +3360,8 @@ mod tests {
                 selected_choice: 0,
             }),
             minimap: Some(UiMinimapSnapshot {
-                cells: vec![UiMinimapCell {
-                    dx: 0.0,
-                    dy: 0.0,
-                    is_exit: false,
-                    is_open_sky: true,
-                }],
-                dots: vec![UiMinimapDot {
-                    dx: 1.0,
-                    dy: 0.5,
-                    color: [255, 212, 74],
-                    is_quest: true,
-                }],
+                cells: vec![UiMinimapCell { dx: 0.0, dy: 0.0, is_exit: false, is_open_sky: true }],
+                dots: vec![UiMinimapDot { dx: 1.0, dy: 0.5, color: [255, 212, 74], is_quest: true }],
                 player_yaw: 0.4,
                 mirrored: false,
             }),
@@ -3577,13 +3396,7 @@ mod tests {
 
         ui.handle_nav(UiNav::Down, &ctx);
         let cmd = ui.handle_nav(UiNav::Right, &ctx);
-        assert!(matches!(
-            cmd,
-            Some(UiCommand::SetBusVolume {
-                bus: AudioBus::Music,
-                ..
-            })
-        ));
+        assert!(matches!(cmd, Some(UiCommand::SetBusVolume { bus: AudioBus::Music, .. })));
         let _ = ui.render_rgba(&ctx, 1280, 720);
     }
 
@@ -3636,10 +3449,7 @@ mod tests {
     fn long_level_lists_scroll_inside_the_panel() {
         let (w, h) = (1280i32, 720i32);
         let s = ui_scale(h as u32);
-        let ctx = UiRenderContext {
-            levels: levels(15),
-            ..UiRenderContext::default()
-        };
+        let ctx = UiRenderContext { levels: levels(15), ..UiRenderContext::default() };
         let mut ui = UiController::new();
         ui.open_pause();
         ui.selected = 2;
@@ -3696,10 +3506,7 @@ mod tests {
         let (w, h) = (1280u32, 720u32);
         let s = ui_scale(h);
         let ui = UiController::new();
-        let base_ctx = UiRenderContext {
-            crosshair: false,
-            ..UiRenderContext::default()
-        };
+        let base_ctx = UiRenderContext { crosshair: false, ..UiRenderContext::default() };
         let base = ui.render_rgba(&base_ctx, w, h);
         let anchors = [
             UiAnchor::TopLeft,
@@ -3719,17 +3526,8 @@ mod tests {
                 UiAnchor::BottomLeft | UiAnchor::BottomCenter | UiAnchor::BottomRight => [0.0, -140.0],
                 _ => [0.0, 40.0],
             };
-            let el = UiCustomElement::Label {
-                anchor,
-                offset,
-                text: "WAVE 3".into(),
-                color: [255, 90, 40],
-                scale: 1.0,
-            };
-            let ctx = UiRenderContext {
-                custom: vec![el],
-                ..base_ctx.clone()
-            };
+            let el = UiCustomElement::Label { anchor, offset, text: "WAVE 3".into(), color: [255, 90, 40], scale: 1.0 };
+            let ctx = UiRenderContext { custom: vec![el], ..base_ctx.clone() };
             let img = ui.render_rgba(&ctx, w, h);
             let tw = UiCanvas::measure_text("WAVE 3", s);
             let th = UiCanvas::line_height(s);
@@ -3767,10 +3565,7 @@ mod tests {
             (counter, (10 * s + 6 * s, h as i32 / 2)),
             (banner, (w as i32 / 2, h as i32 * 22 / 100)),
         ] {
-            let ctx = UiRenderContext {
-                custom: vec![el.clone()],
-                ..base_ctx.clone()
-            };
+            let ctx = UiRenderContext { custom: vec![el.clone()], ..base_ctx.clone() };
             let img = ui.render_rgba(&ctx, w, h);
             let n = changed(&base, &img, w, cx - 8, cy - 4, cx + 8, cy + 4);
             assert!(n > 10, "{el:?}: {n} pixels changed near ({cx}, {cy})");
@@ -3804,10 +3599,7 @@ mod tests {
                 color: [255, 255, 0],
             },
         ];
-        let ctx = UiRenderContext {
-            custom: wild,
-            ..UiRenderContext::default()
-        };
+        let ctx = UiRenderContext { custom: wild, ..UiRenderContext::default() };
         for (w, h) in [(160u32, 120u32), (1280, 720), (333, 1999)] {
             let img = ui_hud.render_rgba(&ctx, w, h);
             assert_eq!(img.len(), (w * h * 4) as usize);
@@ -3838,10 +3630,7 @@ mod tests {
         assert_eq!(ui.render_rgba_cached(&ctx, 640, 360), fresh.as_slice());
         assert_eq!(ui.render_rgba_cached(&ctx, 640, 360), fresh.as_slice());
         assert_eq!(ui.overlay_redraw_count(), 1);
-        let ctx2 = UiRenderContext {
-            health: 40.0,
-            ..UiRenderContext::default()
-        };
+        let ctx2 = UiRenderContext { health: 40.0, ..UiRenderContext::default() };
         let fresh2 = ui.render_rgba(&ctx2, 640, 360);
         assert_eq!(ui.render_rgba_cached(&ctx2, 640, 360), fresh2.as_slice());
         // Only the vitals card changed: a partial redraw.
@@ -3893,10 +3682,7 @@ mod codex_scroll_tests {
     fn quest_journal_scrolls_to_reach_every_quest() {
         let (w, h) = (1280i32, 720i32);
         let s = ui_scale(h as u32);
-        let ctx = UiRenderContext {
-            quests: quests(9),
-            ..UiRenderContext::default()
-        };
+        let ctx = UiRenderContext { quests: quests(9), ..UiRenderContext::default() };
         let mut ui = UiController::new();
         ui.handle_nav(UiNav::ToggleCodex, &ctx);
         assert_eq!((ui.screen, ui.codex_tab), (UiScreen::Codex, 0));
@@ -3928,10 +3714,7 @@ mod codex_scroll_tests {
 
     #[test]
     fn npc_directory_scrolls_by_rows_of_two() {
-        let ctx = UiRenderContext {
-            npcs: npcs(11),
-            ..UiRenderContext::default()
-        };
+        let ctx = UiRenderContext { npcs: npcs(11), ..UiRenderContext::default() };
         let mut ui = UiController::new();
         ui.open_codex();
         ui.handle_nav(UiNav::Right, &ctx);
@@ -3948,10 +3731,7 @@ mod codex_scroll_tests {
         ui.handle_nav(UiNav::Left, &ctx);
         assert_eq!((ui.codex_tab, ui.selected, ui.codex_scroll), (0, 0, 0));
         // Short lists never scroll.
-        let short = UiRenderContext {
-            npcs: npcs(3),
-            ..UiRenderContext::default()
-        };
+        let short = UiRenderContext { npcs: npcs(3), ..UiRenderContext::default() };
         ui.handle_nav(UiNav::Right, &short);
         ui.handle_nav(UiNav::Down, &short);
         ui.handle_nav(UiNav::Down, &short);
@@ -3983,26 +3763,16 @@ mod weapon_dock_tests {
             ..UiRenderContext::default()
         };
         assert_eq!(weapon_dock_text(&smg), ("SMG 07/30".to_string(), Some("+120".to_string())));
-        let endless = UiRenderContext {
-            reserve_ammo: Some(0),
-            reserve_infinite: true,
-            ..smg.clone()
-        };
+        let endless = UiRenderContext { reserve_ammo: Some(0), reserve_infinite: true, ..smg.clone() };
         assert_eq!(weapon_dock_text(&endless).1.as_deref(), Some("+INF"));
-        let reloading = UiRenderContext {
-            reload_progress: Some(0.5),
-            ..smg.clone()
-        };
+        let reloading = UiRenderContext { reload_progress: Some(0.5), ..smg.clone() };
         assert_eq!(weapon_dock_text(&reloading).1.as_deref(), Some("RELOAD"));
 
         let ui = UiController::new();
         let (w, h) = (1280usize, 720usize);
         let draw = |ctx: &UiRenderContext| ui.render_rgba(ctx, w as u32, h as u32);
         let base = draw(&plasma);
-        let renamed = draw(&UiRenderContext {
-            weapon_label: "RAILGUN".into(),
-            ..UiRenderContext::default()
-        });
+        let renamed = draw(&UiRenderContext { weapon_label: "RAILGUN".into(), ..UiRenderContext::default() });
         assert!(dock_diff(&base, &renamed, w, h) > 20, "the label is drawn from the context");
         assert!(dock_diff(&draw(&smg), &draw(&reloading), w, h) > 20, "reloading changes the dock");
     }
@@ -4036,7 +3806,11 @@ mod weapon_dock_tests {
         // the title card, the toast and the game's own counter are unchanged
         assert_eq!(region_diff(&a, &b, w, 0, 500, 0, 100), 0, "title card");
         assert!(drawn(&b, w / 2 - 150, w / 2 + 150, 30, 160) > 0, "toast");
-        assert_eq!(region_diff(&a, &b, w, w as i32 - 360, w as i32, h as i32 / 2 - 60, h as i32 / 2 + 60), 0, "custom counter");
+        assert_eq!(
+            region_diff(&a, &b, w, w as i32 - 360, w as i32, h as i32 / 2 - 60, h as i32 / 2 + 60),
+            0,
+            "custom counter"
+        );
     }
 
     /// Pixels that differ between `a` and `b` (both `w` wide) inside `x0..x1`, `y0..y1`.
@@ -4059,11 +3833,7 @@ mod weapon_dock_tests {
         let (y0, y1) = (dock_y + 4 * s, dock_y + 16 * s);
         let draw = |label: &str, reserve: Option<u32>| {
             ui.render_rgba(
-                &UiRenderContext {
-                    weapon_label: label.into(),
-                    reserve_ammo: reserve,
-                    ..UiRenderContext::default()
-                },
+                &UiRenderContext { weapon_label: label.into(), reserve_ammo: reserve, ..UiRenderContext::default() },
                 w as u32,
                 h as u32,
             )

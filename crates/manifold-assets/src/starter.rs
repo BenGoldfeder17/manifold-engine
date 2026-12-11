@@ -11,40 +11,38 @@
 
 use crate::atlas::{AtlasImage, decal_atlas, decor_atlas, sprite_atlas};
 use crate::atlas::{
-    CustomDecal, CustomSpriteKind, DecalAtlas, DecalLook, SpriteAtlas, decal_atlas_with,
-    decal_tile_from_image, sprite_atlas_with, sprite_sheet_from_image,
+    CustomDecal, CustomSpriteKind, DecalAtlas, DecalLook, SpriteAtlas, decal_atlas_with, decal_tile_from_image,
+    sprite_atlas_with, sprite_sheet_from_image,
 };
-use manifold_core::consts::decal;
-use manifold_core::view::sprite_kind;
 use crate::bvh::{
-    MeshGpuFrame, MeshTilt, append_bvh_to_frame, place_bvh_instance_in_world_tilted,
-    place_view_model_instance,
+    MeshGpuFrame, MeshTilt, append_bvh_to_frame, place_bvh_instance_in_world_tilted, place_view_model_instance,
 };
 use crate::gltf_mesh::{MeshAsset, MeshImportOptions, MeshOrigin, MeshSizing, load_gltf_path_with_options};
+use crate::materials::{MaterialAssetDef, bake_pbr_texture_maps, builtin_material_defs};
+use crate::mesh_catalog::builtin_mesh_catalog;
 use crate::mesh_texture::{
     LARGE_MESH_TEX_BYTES, LARGE_MESH_TEX_SIZE, MESH_TEX_LARGE_BIT, is_large_layer, resample_rgba_box,
 };
-use crate::materials::{MaterialAssetDef, bake_pbr_texture_maps, builtin_material_defs};
-use crate::mesh_catalog::builtin_mesh_catalog;
 use crate::starter_ext::{
-    NpcTemplateManifestEntry, builtin_npc_templates, extended_audio_specs,
-    extended_environment_presets, starter_arctic_observatory_blueprint,
-    starter_nexus_citadel_blueprint,
+    NpcTemplateManifestEntry, builtin_npc_templates, extended_audio_specs, extended_environment_presets,
+    starter_arctic_observatory_blueprint, starter_nexus_citadel_blueprint,
 };
 use crate::starter_mega::{
-    default_physics_proving_playtest_toml, mega_audio_specs, mega_environment_presets,
-    mega_npc_templates, starter_physics_proving_grounds_blueprint, starter_zen_garden_blueprint,
+    default_physics_proving_playtest_toml, mega_audio_specs, mega_environment_presets, mega_npc_templates,
+    starter_physics_proving_grounds_blueprint, starter_zen_garden_blueprint,
 };
 use manifold_core::blueprint::{
-    BlueprintActorDef, BlueprintDoorDef, BlueprintLightDef, BlueprintNpcDef, BlueprintTriggerDef,
-    CardinalSide, ConnectionBlueprint, ExitBlueprint, LevelBlueprint, RoomBlueprint, RoomDecalDef,
-    RoomPoseBlueprint, RoomPropDef, ShowcaseBlueprint, WallSignBlueprint,
+    BlueprintActorDef, BlueprintDoorDef, BlueprintLightDef, BlueprintNpcDef, BlueprintTriggerDef, CardinalSide,
+    ConnectionBlueprint, ExitBlueprint, LevelBlueprint, RoomBlueprint, RoomDecalDef, RoomPoseBlueprint, RoomPropDef,
+    ShowcaseBlueprint, WallSignBlueprint,
 };
 use manifold_core::consts::CEIL;
+use manifold_core::consts::decal;
 use manifold_core::view::PostProfile;
+use manifold_core::view::sprite_kind;
 use manifold_core::world::{
-    ActorPhysicsDef, DialogueChoiceDef, DialogueNodeDef, EdgeKind, EventRuleDef, GeometryMode,
-    NpcBehavior, NpcDisposition, NpcRole, Pose, RuleAction, RuleCondition, SkySettings, World,
+    ActorPhysicsDef, DialogueChoiceDef, DialogueNodeDef, EdgeKind, EventRuleDef, GeometryMode, NpcBehavior,
+    NpcDisposition, NpcRole, Pose, RuleAction, RuleCondition, SkySettings, World,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -477,16 +475,14 @@ impl AssetRegistry {
 
         // Optional `assets/assets.toml` metadata so custom `.glb` models keep their exact
         // sizing / origin options, category and description.
-        let manifest_mesh_meta: HashMap<String, MeshManifestEntry> =
-            match crate::catalog_io::read_manifest(assets_dir) {
-                Ok(m) => m
-                    .map(|m| m.meshes.into_iter().map(|e| (e.id.clone(), e)).collect())
-                    .unwrap_or_default(),
-                Err(e) => {
-                    reg.warn(e);
-                    HashMap::new()
-                }
-            };
+        let manifest_mesh_meta: HashMap<String, MeshManifestEntry> = match crate::catalog_io::read_manifest(assets_dir)
+        {
+            Ok(m) => m.map(|m| m.meshes.into_iter().map(|e| (e.id.clone(), e)).collect()).unwrap_or_default(),
+            Err(e) => {
+                reg.warn(e);
+                HashMap::new()
+            }
+        };
 
         // Mesh recipes are compiled first: `asset build` writes both `meshes/<id>.glb` and
         // `recipes/meshes/<id>.toml`, and the recipe wins, so the `.glb` of an id that a recipe
@@ -504,9 +500,7 @@ impl AssetRegistry {
             for rpath in rpaths {
                 let compiled = fs::read_to_string(&rpath)
                     .map_err(|e| e.to_string())
-                    .and_then(|raw| {
-                        toml::from_str::<crate::forge::MeshRecipe>(&raw).map_err(|e| e.to_string())
-                    })
+                    .and_then(|raw| toml::from_str::<crate::forge::MeshRecipe>(&raw).map_err(|e| e.to_string()))
                     .and_then(|recipe| {
                         let replace = recipe.replace_builtin;
                         recipe.compile_in(assets_dir).map(|m| (m, replace))
@@ -529,16 +523,13 @@ impl AssetRegistry {
                 .filter(|p| {
                     p.extension()
                         .and_then(|s| s.to_str())
-                        .is_some_and(|ext| {
-                            ext.eq_ignore_ascii_case("glb") || ext.eq_ignore_ascii_case("gltf")
-                        })
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("glb") || ext.eq_ignore_ascii_case("gltf"))
                 })
                 .collect();
             paths.sort();
 
             for path in paths {
-                let Some(stem) = path.file_stem().and_then(|s| s.to_str()).map(str::to_string)
-                else {
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()).map(str::to_string) else {
                     continue;
                 };
                 if recipe_ids.contains(&stem) {
@@ -581,9 +572,7 @@ impl AssetRegistry {
             for (rpath, compiled) in compiled_recipes {
                 match compiled {
                     Ok((mesh, replace_builtin)) => {
-                        if !replace_builtin
-                            && crate::forge::is_builtin_id(crate::forge::BuiltinKind::Mesh, &mesh.id)
-                        {
+                        if !replace_builtin && crate::forge::is_builtin_id(crate::forge::BuiltinKind::Mesh, &mesh.id) {
                             reg.warn(format!(
                                 "skipped recipe '{}': '{}' is a built-in mesh (set replace_builtin = true to replace it)",
                                 rpath.display(),
@@ -626,10 +615,9 @@ impl AssetRegistry {
                 };
                 let norm_path = custom_dir.join(format!("{}_normal.png", def.slug));
                 let orm_path = custom_dir.join(format!("{}_orm.png", def.slug));
-                let normal_256 =
-                    load_png_rgba_256(&norm_path).unwrap_or_else(flat_normal_256);
-                let orm_256 = load_png_rgba_256(&orm_path)
-                    .unwrap_or_else(|| default_orm_256(def.roughness, def.metallic));
+                let normal_256 = load_png_rgba_256(&norm_path).unwrap_or_else(flat_normal_256);
+                let orm_256 =
+                    load_png_rgba_256(&orm_path).unwrap_or_else(|| default_orm_256(def.roughness, def.metallic));
                 let meta_path = custom_dir.join(format!("{}.toml", def.slug));
                 let meta = match fs::read_to_string(&meta_path) {
                     Ok(raw) => match toml::from_str::<CustomSlotMeta>(&raw) {
@@ -730,7 +718,11 @@ impl AssetRegistry {
             return Err("the registry holds the maximum of 65535 meshes".into());
         }
         if let Some(bad) = mesh.large_textures.iter().find(|t| t.len() != LARGE_MESH_TEX_BYTES) {
-            return Err(format!("mesh '{}' has a large texture layer of {} bytes (expected 1024x1024 RGBA8)", mesh.id, bad.len()));
+            return Err(format!(
+                "mesh '{}' has a large texture layer of {} bytes (expected 1024x1024 RGBA8)",
+                mesh.id,
+                bad.len()
+            ));
         }
         if mesh.textures.is_empty() && mesh.large_textures.is_empty() {
             self.check_shared_layers(&mesh, false)?;
@@ -749,7 +741,11 @@ impl AssetRegistry {
                 ));
             }
             if let Some(bad) = mesh.textures.iter().find(|t| t.len() != crate::gltf_mesh::MESH_TEX_BYTES) {
-                return Err(format!("mesh '{}' has a texture layer of {} bytes (expected 256x256 RGBA8)", mesh.id, bad.len()));
+                return Err(format!(
+                    "mesh '{}' has a texture layer of {} bytes (expected 256x256 RGBA8)",
+                    mesh.id,
+                    bad.len()
+                ));
             }
             // Only the array(s) the mesh brings layers for are rebased; its triangles of the other
             // kind name shared layers (checked like those of a mesh without layers of its own).
@@ -802,12 +798,12 @@ impl AssetRegistry {
                 false => t.tex_layer as u64 + mesh.tex_base as u64,
             })
             .max();
-        let (have, kind) = if large { (self.large_mesh_textures.len(), "large ") } else { (self.mesh_textures.len(), "") };
+        let (have, kind) =
+            if large { (self.large_mesh_textures.len(), "large ") } else { (self.mesh_textures.len(), "") };
         match used {
-            Some(l) if l >= have as u64 => Err(format!(
-                "mesh '{}' uses {kind}texture layer {l} but only {have} {kind}layers exist",
-                mesh.id
-            )),
+            Some(l) if l >= have as u64 => {
+                Err(format!("mesh '{}' uses {kind}texture layer {l} but only {have} {kind}layers exist", mesh.id))
+            }
             _ => Ok(()),
         }
     }
@@ -1040,7 +1036,12 @@ impl AssetRegistry {
         let moved = mesh.large_textures.split_off(keep);
         let first_small = mesh.textures.len() as u32;
         for rgba in &moved {
-            mesh.textures.push(resample_rgba_box(LARGE_MESH_TEX_SIZE, LARGE_MESH_TEX_SIZE, rgba, crate::bvh::MESH_TEX_SIZE));
+            mesh.textures.push(resample_rgba_box(
+                LARGE_MESH_TEX_SIZE,
+                LARGE_MESH_TEX_SIZE,
+                rgba,
+                crate::bvh::MESH_TEX_SIZE,
+            ));
         }
         for t in mesh.parts.iter_mut().flat_map(|p| p.tris.iter_mut()) {
             if is_large_layer(t.tex_layer) {
@@ -1097,18 +1098,19 @@ impl AssetRegistry {
             let asset = &self.meshes[idx];
             let clip = clips.get(i).copied().unwrap_or(0);
             let (key_clip, key_time) = asset.pose_key(clip, p.anim_time);
-            let (root, count, first_tri, aabb_min, aabb_max) = *posed.entry((idx, key_clip, key_time)).or_insert_with(|| {
-                // A mesh without animation is appended from its cached rest pose, uncloned.
-                let bvh = match asset.rest_bvh_ref() {
-                    Some(rest) => std::borrow::Cow::Borrowed(rest),
-                    None => std::borrow::Cow::Owned(asset.pose_bvh_clip(clip, p.anim_time)),
-                };
-                // Every instance of this posed mesh records where its triangles start in the
-                // frame, so the G-buffer can store triangle indices relative to it.
-                let first_tri = frame.tris.len() as u32;
-                let (root, count) = append_bvh_to_frame(&mut frame, &bvh);
-                (root, count, first_tri, bvh.aabb_min, bvh.aabb_max)
-            });
+            let (root, count, first_tri, aabb_min, aabb_max) =
+                *posed.entry((idx, key_clip, key_time)).or_insert_with(|| {
+                    // A mesh without animation is appended from its cached rest pose, uncloned.
+                    let bvh = match asset.rest_bvh_ref() {
+                        Some(rest) => std::borrow::Cow::Borrowed(rest),
+                        None => std::borrow::Cow::Owned(asset.pose_bvh_clip(clip, p.anim_time)),
+                    };
+                    // Every instance of this posed mesh records where its triangles start in the
+                    // frame, so the G-buffer can store triangle indices relative to it.
+                    let first_tri = frame.tris.len() as u32;
+                    let (root, count) = append_bvh_to_frame(&mut frame, &bvh);
+                    (root, count, first_tri, bvh.aabb_min, bvh.aabb_max)
+                });
             if p.view_model {
                 place_view_model_instance(
                     &mut frame,
@@ -1202,8 +1204,7 @@ pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, Stri
         &config_dir,
         &playtests_dir,
     ] {
-        fs::create_dir_all(dir)
-            .map_err(|e| format!("failed to create '{}': {e}", dir.display()))?;
+        fs::create_dir_all(dir).map_err(|e| format!("failed to create '{}': {e}", dir.display()))?;
     }
 
     // Existing catalogs may hold assets registered by the Asset Forge: read them first (a catalog
@@ -1220,8 +1221,7 @@ pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, Stri
     for m in reg.meshes() {
         let rel = format!("meshes/{}.glb", m.id);
         let glb = m.export_glb_bytes();
-        fs::write(assets_dir.join(&rel), glb)
-            .map_err(|e| format!("failed writing '{rel}': {e}"))?;
+        fs::write(assets_dir.join(&rel), glb).map_err(|e| format!("failed writing '{rel}': {e}"))?;
         files_written += 1;
         mesh_entries.push(MeshManifestEntry {
             id: m.id.clone(),
@@ -1242,10 +1242,8 @@ pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, Stri
     let mut textures_count = 0usize;
     for def in &reg.materials {
         let rel = format!("materials/{}.toml", def.slug);
-        let toml_s = toml::to_string_pretty(def)
-            .map_err(|e| format!("material TOML serialize error: {e}"))?;
-        fs::write(assets_dir.join(&rel), toml_s)
-            .map_err(|e| format!("failed writing '{rel}': {e}"))?;
+        let toml_s = toml::to_string_pretty(def).map_err(|e| format!("material TOML serialize error: {e}"))?;
+        fs::write(assets_dir.join(&rel), toml_s).map_err(|e| format!("failed writing '{rel}': {e}"))?;
         files_written += 1;
 
         let maps = bake_pbr_texture_maps(def, 256);
@@ -1254,11 +1252,7 @@ pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, Stri
             (&def.normal_map, maps.normal_rgba),
             (&def.orm_map, maps.orm_rgba),
         ] {
-            let img = AtlasImage {
-                width: maps.size,
-                height: maps.size,
-                rgba,
-            };
+            let img = AtlasImage { width: maps.size, height: maps.size, rgba };
             fs::write(assets_dir.join(map_rel), img.encode_png()?)
                 .map_err(|e| format!("failed writing '{map_rel}': {e}"))?;
             files_written += 1;
@@ -1286,8 +1280,7 @@ pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, Stri
         ("textures/decal_atlas.png", decal_img),
         ("textures/sprite_atlas.png", sprite_img),
     ] {
-        fs::write(assets_dir.join(name), img.encode_png()?)
-            .map_err(|e| format!("failed writing '{name}': {e}"))?;
+        fs::write(assets_dir.join(name), img.encode_png()?).map_err(|e| format!("failed writing '{name}': {e}"))?;
         files_written += 1;
         textures_count += 1;
         atlas_paths.push(name.to_string());
@@ -1302,8 +1295,7 @@ pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, Stri
     for spec in &audio_specs {
         let rel = format!("audio/{}.wav", spec.slug);
         let wav = encode_mono_wav_22khz(spec.duration_secs, spec.sample_fn);
-        fs::write(assets_dir.join(&rel), wav)
-            .map_err(|e| format!("failed writing '{rel}': {e}"))?;
+        fs::write(assets_dir.join(&rel), wav).map_err(|e| format!("failed writing '{rel}': {e}"))?;
         files_written += 1;
         audio_entries.push(AudioManifestEntry {
             id: spec.slug.into(),
@@ -1316,8 +1308,7 @@ pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, Stri
     for spec in ext_audio_specs.iter().chain(mega_audio.iter()) {
         let rel = format!("audio/{}.wav", spec.slug);
         let wav = encode_mono_wav_22khz(spec.duration_secs, spec.sample_fn);
-        fs::write(assets_dir.join(&rel), wav)
-            .map_err(|e| format!("failed writing '{rel}': {e}"))?;
+        fs::write(assets_dir.join(&rel), wav).map_err(|e| format!("failed writing '{rel}': {e}"))?;
         files_written += 1;
         audio_entries.push(AudioManifestEntry {
             id: spec.slug.into(),
@@ -1334,8 +1325,7 @@ pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, Stri
     for spec in &music_specs {
         let rel = format!("music/{}.wav", spec.slug);
         let wav = manifold_audio::encode_stereo_music_wav_22khz(spec.duration_secs, spec.sample_fn);
-        fs::write(assets_dir.join(&rel), wav)
-            .map_err(|e| format!("failed writing '{rel}': {e}"))?;
+        fs::write(assets_dir.join(&rel), wav).map_err(|e| format!("failed writing '{rel}': {e}"))?;
         files_written += 1;
         music_entries.push(AudioManifestEntry {
             id: spec.slug.into(),
@@ -1355,10 +1345,8 @@ pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, Stri
     let mut env_entries = Vec::with_capacity(env_presets.len());
     for env in &env_presets {
         let rel = format!("environments/{}.toml", env.id);
-        let toml_s = toml::to_string_pretty(env)
-            .map_err(|e| format!("environment TOML serialize error: {e}"))?;
-        fs::write(assets_dir.join(&rel), toml_s)
-            .map_err(|e| format!("failed writing '{rel}': {e}"))?;
+        let toml_s = toml::to_string_pretty(env).map_err(|e| format!("environment TOML serialize error: {e}"))?;
+        fs::write(assets_dir.join(&rel), toml_s).map_err(|e| format!("failed writing '{rel}': {e}"))?;
         files_written += 1;
         env_entries.push(EnvironmentManifestEntry {
             id: env.id.clone(),
@@ -1373,10 +1361,8 @@ pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, Stri
     let mut npc_entries = Vec::with_capacity(npc_templates.len());
     for npc in &npc_templates {
         let rel = format!("npcs/{}.toml", npc.id);
-        let toml_s = toml::to_string_pretty(npc)
-            .map_err(|e| format!("NPC template TOML serialize error: {e}"))?;
-        fs::write(assets_dir.join(&rel), toml_s)
-            .map_err(|e| format!("failed writing '{rel}': {e}"))?;
+        let toml_s = toml::to_string_pretty(npc).map_err(|e| format!("NPC template TOML serialize error: {e}"))?;
+        fs::write(assets_dir.join(&rel), toml_s).map_err(|e| format!("failed writing '{rel}': {e}"))?;
         files_written += 1;
         npc_entries.push(NpcTemplateManifestEntry {
             id: npc.id.clone(),
@@ -1393,8 +1379,7 @@ pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, Stri
     for (id, desc, bp) in &blueprints {
         let rel = format!("levels/{id}.toml");
         let toml_s = bp.to_toml_string()?;
-        fs::write(assets_dir.join(&rel), toml_s)
-            .map_err(|e| format!("failed writing '{rel}': {e}"))?;
+        fs::write(assets_dir.join(&rel), toml_s).map_err(|e| format!("failed writing '{rel}': {e}"))?;
         files_written += 1;
         level_entries.push(LevelManifestEntry {
             id: (*id).into(),
@@ -1413,25 +1398,16 @@ pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, Stri
         .map_err(|e| format!("failed writing config/controls.toml: {e}"))?;
     files_written += 1;
 
-    fs::write(
-        assets_dir.join("playtests/smoke_test.toml"),
-        default_smoke_playtest_toml(),
-    )
-    .map_err(|e| format!("failed writing playtests/smoke_test.toml: {e}"))?;
+    fs::write(assets_dir.join("playtests/smoke_test.toml"), default_smoke_playtest_toml())
+        .map_err(|e| format!("failed writing playtests/smoke_test.toml: {e}"))?;
     files_written += 1;
 
-    fs::write(
-        assets_dir.join("playtests/npc_quest_playtest.toml"),
-        default_npc_quest_playtest_toml(),
-    )
-    .map_err(|e| format!("failed writing playtests/npc_quest_playtest.toml: {e}"))?;
+    fs::write(assets_dir.join("playtests/npc_quest_playtest.toml"), default_npc_quest_playtest_toml())
+        .map_err(|e| format!("failed writing playtests/npc_quest_playtest.toml: {e}"))?;
     files_written += 1;
 
-    fs::write(
-        assets_dir.join("playtests/physics_proving_playtest.toml"),
-        default_physics_proving_playtest_toml(),
-    )
-    .map_err(|e| format!("failed writing playtests/physics_proving_playtest.toml: {e}"))?;
+    fs::write(assets_dir.join("playtests/physics_proving_playtest.toml"), default_physics_proving_playtest_toml())
+        .map_err(|e| format!("failed writing playtests/physics_proving_playtest.toml: {e}"))?;
     files_written += 1;
 
     // 7. Write master `assets/assets.toml` manifest (indexing all Starter Content files)
@@ -1492,9 +1468,7 @@ fn merge_forged_manifest_entries(m: &mut AssetManifest, prev: AssetManifest) {
 
 /// Built-in Audio Center catalog plus every clip a previous catalog registered beyond it; the
 /// previous bus volumes are kept.
-fn merge_audio_center(
-    prev: Option<manifold_audio::AudioCenterCatalog>,
-) -> manifold_audio::AudioCenterCatalog {
+fn merge_audio_center(prev: Option<manifold_audio::AudioCenterCatalog>) -> manifold_audio::AudioCenterCatalog {
     let mut cat = manifold_audio::AudioCenterCatalog::default();
     if let Some(p) = prev {
         cat.master_volume = p.master_volume;
@@ -1861,10 +1835,7 @@ pub fn builtin_environment_presets() -> Vec<EnvironmentPreset> {
             display_name: "Liminal Mono-Yellow Fluorescent".into(),
             description: "Enclosed windowless Backrooms hum with VHS camcorder color grading".into(),
             post_profile: PostProfile::RetroCamcorder,
-            sky: SkySettings {
-                enabled: false,
-                ..SkySettings::default()
-            },
+            sky: SkySettings { enabled: false, ..SkySettings::default() },
             fog_color: [0.05, 0.045, 0.028],
             fog_density: 0.065,
             light_color: [1.0, 0.94, 0.78],
@@ -1874,10 +1845,7 @@ pub fn builtin_environment_presets() -> Vec<EnvironmentPreset> {
             display_name: "Abyssal Torchlit Sanctum".into(),
             description: "Subterranean amber torch & ember atmosphere with heavy distance falloff".into(),
             post_profile: PostProfile::CinematicFilmic,
-            sky: SkySettings {
-                enabled: false,
-                ..SkySettings::default()
-            },
+            sky: SkySettings { enabled: false, ..SkySettings::default() },
             fog_color: [0.06, 0.032, 0.020],
             fog_density: 0.060,
             light_color: [1.0, 0.82, 0.58],
@@ -4891,10 +4859,16 @@ impl AssetRegistry {
             let name = file_stem(&path);
             let toml_path = path.with_extension("toml");
             let look = match fs::read_to_string(&toml_path) {
-                Ok(raw) => match toml::from_str::<DecalLook>(&raw).map_err(|e| e.to_string()).and_then(|l| Ok((l, l.checked()?))) {
+                Ok(raw) => match toml::from_str::<DecalLook>(&raw)
+                    .map_err(|e| e.to_string())
+                    .and_then(|l| Ok((l, l.checked()?)))
+                {
                     Ok((l, checked)) => {
                         if checked != l {
-                            self.warn(format!("'{}': emissive raised to 0 or wet_tint clamped to 0..1", toml_path.display()));
+                            self.warn(format!(
+                                "'{}': emissive raised to 0 or wet_tint clamped to 0..1",
+                                toml_path.display()
+                            ));
                         }
                         checked
                     }
@@ -4919,7 +4893,9 @@ fn sorted_pngs(dir: &Path) -> Vec<PathBuf> {
         .map(|rd| {
             rd.flatten()
                 .map(|e| e.path())
-                .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("png")))
+                .filter(|p| {
+                    p.is_file() && p.extension().and_then(|s| s.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("png"))
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -5015,7 +4991,9 @@ fn default_orm_256(roughness: f32, metallic: f32) -> Vec<u8> {
 #[cfg(test)]
 mod registry_tests {
     use super::*;
-    use crate::forge::{MaterialRecipe, MeshRecipe, build_material_recipe, build_mesh_recipe, mesh_recipe_from_template};
+    use crate::forge::{
+        MaterialRecipe, MeshRecipe, build_material_recipe, build_mesh_recipe, mesh_recipe_from_template,
+    };
     use crate::gltf_mesh::{CoordSpace, MESH_TEX_BYTES, MeshNode, PartBuilder};
     use crate::math::QUAT_IDENTITY;
 
@@ -5076,7 +5054,8 @@ mod registry_tests {
         let img = crate::atlas::AtlasImage { width: 2, height: 2, rgba: [200, 10, 20, 255].repeat(4) };
         fs::create_dir_all(d.join("textures")).unwrap();
         fs::write(d.join("textures/stripe.png"), img.encode_png().unwrap()).unwrap();
-        let mut r: MeshRecipe = mesh_recipe_from_template("tex_crate", "pillar", "#ffffff", "gold", None, None).unwrap();
+        let mut r: MeshRecipe =
+            mesh_recipe_from_template("tex_crate", "pillar", "#ffffff", "gold", None, None).unwrap();
         for p in &mut r.parts {
             p.texture = Some("textures/stripe.png".into());
         }

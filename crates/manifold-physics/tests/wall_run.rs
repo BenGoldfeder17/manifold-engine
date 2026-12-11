@@ -32,11 +32,7 @@ fn jump_along_the_south_wall(world: &World, phys: &mut CharacterPhysics) -> (usi
         };
         pose = step_character_physics(world, pose, phys, &cmd, DT).pose;
         if i % 10 == 0 {
-            samples.push([
-                (pose.cell as f32 + pose.x).to_bits(),
-                pose.y.to_bits(),
-                phys.z.to_bits(),
-            ]);
+            samples.push([(pose.cell as f32 + pose.x).to_bits(), pose.y.to_bits(), phys.z.to_bits()]);
         }
         if phys.grounded && i > 3 {
             break;
@@ -45,7 +41,6 @@ fn jump_along_the_south_wall(world: &World, phys: &mut CharacterPhysics) -> (usi
     }
     (air, pose.cell as f32 + pose.x, samples)
 }
-
 
 /// Trajectory of the scripted jump with the option off, recorded on the engine before wall-running
 /// existed (x travelled = cell + x, y, z as `f32` bits, every 10 frames).
@@ -75,10 +70,7 @@ fn with_the_option_on_a_jump_along_a_wall_travels_clearly_farther() {
     let w = corridor();
     let mut off = CharacterPhysics::default();
     let (air_off, x_off, _) = jump_along_the_south_wall(&w, &mut off);
-    let mut on = CharacterPhysics {
-        wall_run_enabled: true,
-        ..CharacterPhysics::default()
-    };
+    let mut on = CharacterPhysics { wall_run_enabled: true, ..CharacterPhysics::default() };
     let (air_on, x_on, _) = jump_along_the_south_wall(&w, &mut on);
     assert!(air_on > air_off + 30, "airborne {air_on} vs {air_off} frames");
     assert!(x_on > x_off + 1.5, "travelled {x_on} vs {x_off}");
@@ -101,11 +93,7 @@ fn run_frames(world: &World, pose: Pose, phys: &mut CharacterPhysics, wish: [f32
 }
 
 fn runner() -> CharacterPhysics {
-    CharacterPhysics {
-        wall_run_enabled: true,
-        vel: [3.15, 0.0, 0.0],
-        ..CharacterPhysics::default()
-    }
+    CharacterPhysics { wall_run_enabled: true, vel: [3.15, 0.0, 0.0], ..CharacterPhysics::default() }
 }
 
 #[test]
@@ -134,10 +122,7 @@ fn in_a_mirrored_chart_the_screen_side_is_swapped() {
 #[test]
 fn the_run_ends_on_timeout_and_cannot_be_chained_on_the_same_wall() {
     let w = corridor();
-    let mut p = CharacterPhysics {
-        wall_run_max_time: 0.5,
-        ..runner()
-    };
+    let mut p = CharacterPhysics { wall_run_max_time: 0.5, ..runner() };
     let mut pose = Pose::new(0, 0.5, 0.27, 0.0);
     pose = run_frames(&w, pose, &mut p, [3.15, 0.0], 12);
     assert!(p.wall_running);
@@ -195,12 +180,8 @@ fn a_wall_jump_leaves_the_wall_and_ends_the_run() {
     let mut pose = Pose::new(0, 0.5, 0.27, 0.0);
     pose = run_frames(&w, pose, &mut p, [3.15, 0.0], 10);
     assert!(p.wall_running);
-    let cmd = CharacterMoveCmd {
-        wish_vel_xy: [3.15, 0.0],
-        jump_pressed: true,
-        radius: R,
-        ..CharacterMoveCmd::default()
-    };
+    let cmd =
+        CharacterMoveCmd { wish_vel_xy: [3.15, 0.0], jump_pressed: true, radius: R, ..CharacterMoveCmd::default() };
     let r = step_character_physics(&w, pose, &mut p, &cmd, DT);
     assert!(r.wall_jumped);
     assert!(!p.wall_running);
@@ -235,7 +216,6 @@ fn the_run_survives_a_rotated_portal_and_keeps_its_side() {
     let n = p.wall_run_wall.expect("latched wall");
     assert!(n[0].abs() > 0.9 && n[1].abs() < 0.1, "normal turned with the chart: {n:?}");
 }
-
 
 #[test]
 fn turning_the_option_off_during_a_run_ends_it() {

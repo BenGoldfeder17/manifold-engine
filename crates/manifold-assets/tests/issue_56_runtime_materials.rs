@@ -17,7 +17,12 @@ fn gradient(n: u32) -> AtlasImage {
     let rgba = (0..n * n)
         .flat_map(|i| {
             let (x, y) = (i % n, i / n);
-            [(x * 255 / n.max(2)) as u8, (y * 255 / n.max(2)) as u8, ((x * 7 + y * 3) % 256) as u8, 255]
+            [
+                (x * 255 / n.max(2)) as u8,
+                (y * 255 / n.max(2)) as u8,
+                ((x * 7 + y * 3) % 256) as u8,
+                255,
+            ]
         })
         .collect();
     AtlasImage { width: n, height: n, rgba }

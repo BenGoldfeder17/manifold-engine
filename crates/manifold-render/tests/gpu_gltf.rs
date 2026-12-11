@@ -4,19 +4,19 @@
 //!
 //! Set `MANIFOLD_GLTF_OUT=<dir>` to also write the rendered PNGs (lit scene + debug views).
 
-use manifold_assets::{
-    AssetRegistry, CoordSpace, MeshAsset, MeshNode, MeshPart, PartBuilder, export_glb,
-    load_gltf_bytes, starter::MeshPlacement,
-};
-use manifold_assets::gltf_mesh::{MeshVertex, StaticTri, MESH_TEX_BYTES};
+use manifold_assets::gltf_mesh::{MESH_TEX_BYTES, MeshVertex, StaticTri};
 use manifold_assets::math::{pack_rgba_f32, pack_rough_emit};
+use manifold_assets::{
+    AssetRegistry, CoordSpace, MeshAsset, MeshNode, MeshPart, PartBuilder, export_glb, load_gltf_bytes,
+    starter::MeshPlacement,
+};
 use manifold_core::blueprint::LevelBlueprint;
 use manifold_core::gpu::{LightBake, pack_cells};
 use manifold_core::view::Camera;
 use manifold_core::world::{Pose, World};
 use manifold_render::{
-    BackendPreference, DebugView, FrameScene, GpuContext, RayQuality, RenderConfig, Renderer,
-    UpscaleMode, create_headless_context,
+    BackendPreference, DebugView, FrameScene, GpuContext, RayQuality, RenderConfig, Renderer, UpscaleMode,
+    create_headless_context,
 };
 use std::f32::consts::{PI, TAU};
 
@@ -69,7 +69,11 @@ fn sphere(id: &str, smooth: bool) -> MeshAsset {
         let base = part.vertices.len() as u32;
         let face = {
             let (e1, e2) = ([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [c[0] - a[0], c[1] - a[1], c[2] - a[2]]);
-            let n = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
+            let n = [
+                e1[1] * e2[2] - e1[2] * e2[1],
+                e1[2] * e2[0] - e1[0] * e2[2],
+                e1[0] * e2[1] - e1[1] * e2[0],
+            ];
             let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-9);
             [n[0] / l, n[1] / l, n[2] / l]
         };
@@ -198,7 +202,14 @@ struct Scene {
 }
 
 impl Scene {
-    fn render(&self, ctx: &GpuContext, ids: &[(&'static str, f32, f32)], cam: (f32, f32, f32, f32, f32), debug: DebugView, quality: RayQuality) -> Vec<u8> {
+    fn render(
+        &self,
+        ctx: &GpuContext,
+        ids: &[(&'static str, f32, f32)],
+        cam: (f32, f32, f32, f32, f32),
+        debug: DebugView,
+        quality: RayQuality,
+    ) -> Vec<u8> {
         let placements: Vec<_> = ids.iter().map(|&(id, x, y)| place(&self.world, id, x, y)).collect();
         let frame = self.reg.build_gpu_frame(&self.world, &placements);
         let cells = pack_cells(&self.world, &LightBake::flat(self.world.len(), 0.35));
@@ -303,7 +314,8 @@ fn gltf_textures_uvs_cutouts_and_smooth_normals_render_correctly() {
     //    opaque half is the card's magenta.
     let img = s.render(&ctx, &[("cutout_card", 3.5, 2.5)], close, albedo, RayQuality::High);
     save("cutout_card_albedo.png", &img);
-    let is_card = |p: [u8; 3]| p[0].abs_diff(CARD[0]) < 25 && p[1].abs_diff(CARD[1]) < 25 && p[2].abs_diff(CARD[2]) < 25;
+    let is_card =
+        |p: [u8; 3]| p[0].abs_diff(CARD[0]) < 25 && p[1].abs_diff(CARD[1]) < 25 && p[2].abs_diff(CARD[2]) < 25;
     assert!(is_card(px(&img, W / 2 + 25, H / 2)), "opaque half {:?}", px(&img, W / 2 + 25, H / 2));
     assert!(!is_card(px(&img, W / 2 - 25, H / 2)), "transparent half was hit: {:?}", px(&img, W / 2 - 25, H / 2));
     // ...and its shadow is cut out too. The sun shines from -X, so the card's shadow falls on the
@@ -332,10 +344,7 @@ fn gltf_textures_uvs_cutouts_and_smooth_normals_render_correctly() {
         let img = s.render(&ctx, &[(id, 3.3, 2.5)], (2.5, 2.5, 0.3, 0.0, 0.0), DebugView::Normal, RayQuality::High);
         save(&format!("{id}_normals.png"), &img);
         let row: Vec<[u8; 3]> = (W / 2 - 40..W / 2 + 40).map(|x| px(&img, x, H / 2)).collect();
-        row.windows(2)
-            .map(|w| (0..3).map(|c| w[0][c].abs_diff(w[1][c]) as u32).sum::<u32>())
-            .max()
-            .unwrap()
+        row.windows(2).map(|w| (0..3).map(|c| w[0][c].abs_diff(w[1][c]) as u32).sum::<u32>()).max().unwrap()
     };
     let (smooth, faceted) = (max_jump("smooth_ball"), max_jump("faceted_ball"));
     assert!(smooth * 3 < faceted, "smooth sphere max normal step {smooth} vs faceted {faceted}");

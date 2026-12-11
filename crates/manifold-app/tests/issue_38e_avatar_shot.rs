@@ -52,10 +52,24 @@ fn figure() -> MeshAsset {
         MeshNode::from_trs("body", Some(0), [0.0; 3], id, [1.0; 3]),
     ];
     let hold = |name: &str, t: [f32; 3]| {
-        AnimationClip::named(name, 1.0, vec![AnimChannel::linear(1, vec![0.0, 1.0], ChannelValues::Translation(vec![t, t]))])
+        AnimationClip::named(
+            name,
+            1.0,
+            vec![AnimChannel::linear(1, vec![0.0, 1.0], ChannelValues::Translation(vec![t, t]))],
+        )
     };
     let clips = vec![hold("Idle", [0.0; 3]), hold("Armature|Walk", [0.02, 0.0, 0.0])];
-    MeshAsset::finish_full("figure", "test", "test", CoordSpace::ManifoldZUp, nodes, vec![pb.finish()], clips, vec![], 0.9)
+    MeshAsset::finish_full(
+        "figure",
+        "test",
+        "test",
+        CoordSpace::ManifoldZUp,
+        nodes,
+        vec![pb.finish()],
+        clips,
+        vec![],
+        0.9,
+    )
 }
 
 /// Render view `view` of `s` and read its G-buffer.

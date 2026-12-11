@@ -3,12 +3,11 @@
 //! scrambled textures because the frame-global index was cut to 13 bits).
 
 use manifold_assets::{
-    AssetRegistry, CoordSpace, MAX_MESH_TRIS, MeshAsset, MeshNode, PartBuilder,
-    starter::MeshPlacement,
+    AssetRegistry, CoordSpace, MAX_MESH_TRIS, MeshAsset, MeshNode, PartBuilder, starter::MeshPlacement,
 };
+use manifold_core::WorldBuilder;
 use manifold_core::consts::{CEIL, mat};
 use manifold_core::world::{LevelMeta, Pose};
-use manifold_core::WorldBuilder;
 
 fn sphere(id: &str, rings: usize, sectors: usize) -> MeshAsset {
     let mut pb = PartBuilder::new(0);

@@ -21,10 +21,7 @@ fn scratch_assets(tag: &str) -> PathBuf {
 #[test]
 fn a_level_made_by_the_forge_is_loaded_by_the_level_manager() {
     let assets = scratch_assets("playlist");
-    let before = LevelManager::load_from_dir(&assets)
-        .expect("baked playlist loads")
-        .levels()
-        .len();
+    let before = LevelManager::load_from_dir(&assets).expect("baked playlist loads").levels().len();
 
     create_level_asset(&assets, "neon_arena", "hybrid", "physics", false).expect("make level");
     // Making the same level again must update its entry, not add a second one.
@@ -34,8 +31,7 @@ fn a_level_made_by_the_forge_is_loaded_by_the_level_manager() {
         .expect("the playlist written by the forge must parse in the Level Manager");
     assert_eq!(mgr.levels().len(), before + 1);
     assert!(mgr.levels().iter().any(|l| l.id == "neon_arena"));
-    mgr.load_level("neon_arena")
-        .expect("the forged level loads and compiles");
+    mgr.load_level("neon_arena").expect("the forged level loads and compiles");
     assert_eq!(mgr.current_level().id, "neon_arena");
     assert!(!mgr.session().world.is_empty());
 
@@ -63,10 +59,7 @@ fn a_ranged_npc_template_made_by_the_forge_parses_with_the_ranged_behaviour() {
     )
     .expect("make npc with the ranged behaviour");
     let src = std::fs::read_to_string(&path).unwrap();
-    assert!(
-        src.contains("behavior = \"ranged\""),
-        "template should carry the ranged behaviour:\n{src}"
-    );
+    assert!(src.contains("behavior = \"ranged\""), "template should carry the ranged behaviour:\n{src}");
     let _ = std::fs::remove_dir_all(&assets);
 }
 
@@ -84,19 +77,12 @@ fn npc_tuning_in_a_blueprint_reaches_the_live_npc() {
     npc.tuning.hover = 0.6;
     npc.tuning.hitbox_radius = Some(0.45);
     toml_src = bp.to_toml_string().unwrap();
-    assert!(
-        toml_src.contains("[npcs.tuning]"),
-        "a non-default tuning is written as an [npcs.tuning] table"
-    );
+    assert!(toml_src.contains("[npcs.tuning]"), "a non-default tuning is written as an [npcs.tuning] table");
 
     let parsed = LevelBlueprint::from_toml_str(&toml_src).expect("tuning table parses");
     let world = parsed.compile().expect("compiles");
     let session = GameSession::new(world, AssetRegistry::builtin_starter(), PostProfile::CleanModern);
-    let live = session
-        .npcs
-        .iter()
-        .find(|n| n.id == last_id)
-        .expect("the NPC is spawned");
+    let live = session.npcs.iter().find(|n| n.id == last_id).expect("the NPC is spawned");
     assert_eq!(live.behavior, NpcBehavior::Ranged);
     assert_eq!(live.ranged_range, 5.5);
     assert_eq!(live.projectile_damage, 21.0);

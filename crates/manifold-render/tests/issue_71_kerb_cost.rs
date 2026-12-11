@@ -78,7 +78,17 @@ fn registry() -> AssetRegistry {
     pb.add_box([-1.0, -0.15, 0.0], [0.0, 0.15, 0.035], [0.85, 0.1, 0.1, 1.0], 0.7, 0.0);
     pb.add_box([0.0, -0.15, 0.0], [1.0, 0.15, 0.035], [0.95, 0.95, 0.95, 1.0], 0.7, 0.0);
     let nodes = vec![MeshNode::from_trs("root", None, [0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3])];
-    let kerb = MeshAsset::finish_full_with_options("test_kerb", "test", "test", CoordSpace::ManifoldZUp, nodes, vec![pb.finish()], vec![], vec![], MeshImportOptions::scale(1.0));
+    let kerb = MeshAsset::finish_full_with_options(
+        "test_kerb",
+        "test",
+        "test",
+        CoordSpace::ManifoldZUp,
+        nodes,
+        vec![pb.finish()],
+        vec![],
+        vec![],
+        MeshImportOptions::scale(1.0),
+    );
     let mut reg = AssetRegistry::builtin_starter();
     reg.add_mesh(kerb, false).unwrap();
     reg
@@ -91,7 +101,11 @@ fn kerbs(cells: &[Vec<CellId>]) -> Vec<MeshPlacement<'static>> {
         for k in 0..240 {
             let x = 0.125 + 0.25 * k as f32;
             let cx = x.floor() as usize;
-            out.push(MeshPlacement { mesh_id: "test_kerb", pose: Pose::new(cells[row][cx], x - cx as f32, 0.5, 0.0), ..Default::default() });
+            out.push(MeshPlacement {
+                mesh_id: "test_kerb",
+                pose: Pose::new(cells[row][cx], x - cx as f32, 0.5, 0.0),
+                ..Default::default()
+            });
         }
     }
     out
@@ -110,7 +124,13 @@ fn camera(cells: &[Vec<CellId>]) -> Camera {
 }
 
 /// Milliseconds per frame of `TIMED` frames after `WARM_UP`, each submitted and waited for.
-fn time_frames(ctx: &manifold_render::GpuContext, r: &mut Renderer, world: &World, camera: Camera, meshes: Option<&MeshGpuFrame>) -> Vec<f64> {
+fn time_frames(
+    ctx: &manifold_render::GpuContext,
+    r: &mut Renderer,
+    world: &World,
+    camera: Camera,
+    meshes: Option<&MeshGpuFrame>,
+) -> Vec<f64> {
     let target = ctx.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("issue71-target"),
         size: wgpu::Extent3d { width: SIZE.0, height: SIZE.1, depth_or_array_layers: 1 },
@@ -149,7 +169,14 @@ fn time_frames(ctx: &manifold_render::GpuContext, r: &mut Renderer, world: &Worl
 fn summary(ms: &mut [f64]) -> String {
     ms.sort_by(f64::total_cmp);
     let mean = ms.iter().sum::<f64>() / ms.len() as f64;
-    format!("mean {:.2}, median {:.2}, min {:.2}, max {:.2} ms/frame over {} frames", mean, ms[ms.len() / 2], ms[0], ms[ms.len() - 1], ms.len())
+    format!(
+        "mean {:.2}, median {:.2}, min {:.2}, max {:.2} ms/frame over {} frames",
+        mean,
+        ms[ms.len() / 2],
+        ms[0],
+        ms[ms.len() - 1],
+        ms.len()
+    )
 }
 
 #[test]
@@ -171,10 +198,12 @@ fn kerb_scene_frame_time() {
 
     // Instances per cell: the kerb rows themselves and the road rows next to them.
     let per_cell = |row: usize| -> String {
-        let n: usize = (0..LEN as usize).map(|x| frame.instances.iter().filter(|i| i.cell == cells[row][x]).count()).sum();
+        let n: usize =
+            (0..LEN as usize).map(|x| frame.instances.iter().filter(|i| i.cell == cells[row][x]).count()).sum();
         format!("{:.1}", n as f64 / LEN as f64)
     };
-    let busiest = cells.iter().flatten().map(|&c| frame.instances.iter().filter(|i| i.cell == c).count()).max().unwrap_or(0);
+    let busiest =
+        cells.iter().flatten().map(|&c| frame.instances.iter().filter(|i| i.cell == c).count()).max().unwrap_or(0);
 
     let cfg = RenderConfig { output_size: SIZE, ..RenderConfig::default() };
     let mut r = Renderer::new(&ctx.device, &ctx.queue, &ctx.info, wgpu::TextureFormat::Rgba8Unorm, cfg);
@@ -205,7 +234,15 @@ fn kerb_scene_frame_time() {
 
     // `MANIFOLD_ISSUE71_OUT=<dir>`: also write one frame of the kerb scene, to compare builds.
     if let Some(dir) = std::env::var_os("MANIFOLD_ISSUE71_OUT") {
-        let scene = FrameScene { world: Some(&world), camera: cam, meshes: Some(&frame), sky: world.meta.sky, fog_density: 0.0, reset_history: true, ..FrameScene::default() };
+        let scene = FrameScene {
+            world: Some(&world),
+            camera: cam,
+            meshes: Some(&frame),
+            sky: world.meta.sky,
+            fog_density: 0.0,
+            reset_history: true,
+            ..FrameScene::default()
+        };
         let (rgba, w, h) = r.render_to_rgba8(&ctx.device, &ctx.queue, &scene);
         let dir = std::path::PathBuf::from(dir);
         std::fs::create_dir_all(&dir).unwrap();

@@ -89,9 +89,7 @@ enum GlueMode {
 
 /// The rule `validate` applies to two linked edges: the same slab, opening and exit-ness.
 fn openings_match(x: EdgeKind, y: EdgeKind) -> bool {
-    x.has_slab() == y.has_slab()
-        && x.opening() == y.opening()
-        && (x == EdgeKind::Exit) == (y == EdgeKind::Exit)
+    x.has_slab() == y.has_slab() && x.opening() == y.opening() && (x == EdgeKind::Exit) == (y == EdgeKind::Exit)
 }
 
 impl World {
@@ -105,12 +103,7 @@ impl World {
     ///
     /// The two glued faces keep their current [`EdgeVisuals`]; use
     /// [`World::glue_runtime_with`] to give each mouth its own material or frame tint.
-    pub fn glue_runtime(
-        &mut self,
-        a: (CellId, u8),
-        b: (CellId, u8),
-        kind: EdgeKind,
-    ) -> Result<GlueHandle, String> {
+    pub fn glue_runtime(&mut self, a: (CellId, u8), b: (CellId, u8), kind: EdgeKind) -> Result<GlueHandle, String> {
         self.glue_impl(a, b, kind, None, false)
     }
 
@@ -192,11 +185,8 @@ impl World {
         visuals: Option<(EdgeVisuals, EdgeVisuals)>,
         one_way: bool,
     ) -> Result<GlueHandle, String> {
-        let (func, names) = if one_way {
-            ("glue_runtime_one_way", ["from", "to"])
-        } else {
-            ("glue_runtime", ["a", "b"])
-        };
+        let (func, names) =
+            if one_way { ("glue_runtime_one_way", ["from", "to"]) } else { ("glue_runtime", ["a", "b"]) };
         for (name, (c, e)) in names.into_iter().zip([a, b]) {
             if (c as usize) >= self.len() {
                 return Err(format!("{func}: {name} cell {c} is out of range (cells={})", self.len()));
@@ -251,11 +241,7 @@ impl World {
         // arrive at the same edge.
         let kept_b = (mode == GlueMode::FromOnly).then_some(b);
         for p in &self.runtime_portals {
-            let clash = slots
-                .iter()
-                .copied()
-                .find(|&s| p.touches(s) || p.b == s)
-                .or(kept_b.filter(|&s| p.touches(s)));
+            let clash = slots.iter().copied().find(|&s| p.touches(s) || p.b == s).or(kept_b.filter(|&s| p.touches(s)));
             if let Some((c, e)) = clash {
                 return Err(format!(
                     "{func}: edge {e} of cell {c} is already used by the open portal {:?} <-> {:?}",
@@ -264,20 +250,13 @@ impl World {
             }
         }
 
-        let saved: Vec<(CellId, u8, Edge)> = slots
-            .iter()
-            .map(|&(c, e)| (c, e, self.cell(c).edges[e as usize]))
-            .collect();
+        let saved: Vec<(CellId, u8, Edge)> =
+            slots.iter().map(|&(c, e)| (c, e, self.cell(c).edges[e as usize])).collect();
 
         let dz = edge_floor_z(self.cell(b.0), b.1) - edge_floor_z(self.cell(a.0), a.1);
         for &(c, e) in slots.iter().filter(|&&s| s != a && s != b) {
             let far = &mut self.cell_mut(c).edges[e as usize];
-            *far = Edge {
-                decor: far.decor,
-                decor_seed: far.decor_seed,
-                visuals: far.visuals,
-                ..Edge::WALL
-            };
+            *far = Edge { decor: far.decor, decor_seed: far.decor_seed, visuals: far.visuals, ..Edge::WALL };
         }
         let (da, sa, mut va) = {
             let ea = &self.cell(a.0).edges[a.1 as usize];
@@ -335,15 +314,8 @@ impl World {
     /// Returns the cells whose edges changed. Returns `Err` if no such portal is open (for
     /// example a handle that was already used).
     pub fn unglue(&mut self, handle: GlueHandle) -> Result<Vec<CellId>, String> {
-        let Some(idx) = self
-            .runtime_portals
-            .iter()
-            .position(|p| p.a == handle.a && p.b == handle.b)
-        else {
-            return Err(format!(
-                "unglue: no open runtime portal {:?} <-> {:?}",
-                handle.a, handle.b
-            ));
+        let Some(idx) = self.runtime_portals.iter().position(|p| p.a == handle.a && p.b == handle.b) else {
+            return Err(format!("unglue: no open runtime portal {:?} <-> {:?}", handle.a, handle.b));
         };
         let portal = self.runtime_portals.remove(idx);
         for &(c, e, edge) in portal.saved.iter().rev() {
@@ -357,4 +329,3 @@ impl World {
         self.runtime_portals.iter().any(|p| p.touches((cell, edge)))
     }
 }
-

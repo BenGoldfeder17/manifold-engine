@@ -54,16 +54,36 @@ fn cell_east(world: &World, x: u32) -> u32 {
 /// `id` standing at room x = `x` on the row y = 7.5.
 fn placement(world: &World, id: &'static str, x: f32, scale: f32, z_offset: f32) -> MeshPlacement<'static> {
     let cx = x.floor() as u32;
-    MeshPlacement { mesh_id: id, pose: Pose::new(cell_east(world, cx), x - cx as f32, 0.5, 0.0), z_offset, scale, anim_time: 0.0, highlighted: false, ..Default::default() }
+    MeshPlacement {
+        mesh_id: id,
+        pose: Pose::new(cell_east(world, cx), x - cx as f32, 0.5, 0.0),
+        z_offset,
+        scale,
+        anim_time: 0.0,
+        highlighted: false,
+        ..Default::default()
+    }
 }
 
 fn frame_scene<'a>(world: &'a World, frame: &'a MeshGpuFrame, camera: Camera) -> FrameScene<'a> {
-    FrameScene { world: Some(world), camera, meshes: Some(frame), fog_density: 0.0, reset_history: true, ..FrameScene::default() }
+    FrameScene {
+        world: Some(world),
+        camera,
+        meshes: Some(frame),
+        fog_density: 0.0,
+        reset_history: true,
+        ..FrameScene::default()
+    }
 }
 
 /// 1-texel black / white checker of side `n`.
 fn checker(n: usize) -> Vec<u8> {
-    (0..n * n).flat_map(|i| { let v = if (i % n + i / n).is_multiple_of(2) { 0 } else { 255 }; [v, v, v, 255] }).collect()
+    (0..n * n)
+        .flat_map(|i| {
+            let v = if (i % n + i / n).is_multiple_of(2) { 0 } else { 255 };
+            [v, v, v, 255]
+        })
+        .collect()
 }
 
 /// A 1-cell upright square quad facing -X, UVs 0..1 over it, textured with `small` (256 layers)
@@ -84,8 +104,18 @@ fn quad(id: &str, layer: u32, small: Vec<Vec<u8>>, large: Vec<Vec<u8>>, cutoff: 
     );
     let nodes = vec![MeshNode::from_trs("root", None, [0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3])];
     let opts = MeshImportOptions::target_height(1.0).with_texture_size(if large.is_empty() { 256 } else { 1024 });
-    MeshAsset::finish_full_with_options(id, "test", "test", CoordSpace::ManifoldZUp, nodes, vec![pb.finish()], vec![], small, opts)
-        .with_large_textures(large)
+    MeshAsset::finish_full_with_options(
+        id,
+        "test",
+        "test",
+        CoordSpace::ManifoldZUp,
+        nodes,
+        vec![pb.finish()],
+        vec![],
+        small,
+        opts,
+    )
+    .with_large_textures(large)
 }
 
 struct Shot {
@@ -109,7 +139,10 @@ impl Shot {
     /// flips along one of its rows.
     fn centre_stats(&self, half: u32) -> (f32, usize) {
         let (cx, cy) = (self.w / 2, self.h / 2);
-        let v: Vec<f32> = (cy - half..cy + half).flat_map(|y| (cx - half..cx + half).map(move |x| (x, y))).map(|(x, y)| self.luma(x, y)).collect();
+        let v: Vec<f32> = (cy - half..cy + half)
+            .flat_map(|y| (cx - half..cx + half).map(move |x| (x, y)))
+            .map(|(x, y)| self.luma(x, y))
+            .collect();
         let m = v.iter().sum::<f32>() / v.len() as f32;
         let sd = (v.iter().map(|a| (a - m) * (a - m)).sum::<f32>() / v.len() as f32).sqrt();
         let flips = (cy - half..cy + half)
@@ -134,7 +167,14 @@ impl Shot {
 
 /// Albedo view at native resolution `size` of `pl`, seen from room x = `cam_x` at height 0.5
 /// looking +X along the row y = 7.5.
-fn render(ctx: &GpuContext, reg: &AssetRegistry, world: &World, pl: MeshPlacement, cam_x: f32, size: (u32, u32)) -> Shot {
+fn render(
+    ctx: &GpuContext,
+    reg: &AssetRegistry,
+    world: &World,
+    pl: MeshPlacement,
+    cam_x: f32,
+    size: (u32, u32),
+) -> Shot {
     let mut r = renderer(ctx, world, size);
     r.upload_mesh_textures(&ctx.device, &ctx.queue, &reg.mesh_textures);
     r.upload_large_mesh_textures(&ctx.device, &ctx.queue, &reg.large_mesh_textures);
@@ -157,10 +197,25 @@ fn renderer(ctx: &GpuContext, world: &World, size: (u32, u32)) -> Renderer {
 }
 
 /// [`render`] with a renderer whose textures are already uploaded.
-fn shoot(ctx: &GpuContext, r: &mut Renderer, reg: &AssetRegistry, world: &World, pl: MeshPlacement, cam_x: f32, size: (u32, u32)) -> Shot {
+fn shoot(
+    ctx: &GpuContext,
+    r: &mut Renderer,
+    reg: &AssetRegistry,
+    world: &World,
+    pl: MeshPlacement,
+    cam_x: f32,
+    size: (u32, u32),
+) -> Shot {
     let frame = reg.build_gpu_frame(world, &[pl]);
     let cx = cam_x.floor() as u32;
-    let camera = Camera { cell: cell_east(world, cx), pos: [cam_x - cx as f32, 0.5, 0.5], yaw: 0.0, pitch: 0.0, fov_y: 50f32.to_radians(), ..Camera::default() };
+    let camera = Camera {
+        cell: cell_east(world, cx),
+        pos: [cam_x - cx as f32, 0.5, 0.5],
+        yaw: 0.0,
+        pitch: 0.0,
+        fov_y: 50f32.to_radians(),
+        ..Camera::default()
+    };
     let rgba = r.render_to_rgba8(&ctx.device, &ctx.queue, &frame_scene(world, &frame, camera)).0;
     Shot { rgba, w: size.0, h: size.1 }
 }
@@ -187,10 +242,15 @@ fn a_small_textured_mesh_close_up_keeps_its_texels() {
     near.save("checker_scale01_at03.png");
     let (far_sd, far_flips) = far.centre_stats(40);
     let (near_sd, near_flips) = near.centre_stats(40);
-    eprintln!("scale 1 at 3 cells: sd {far_sd:.1}, {far_flips} flips; scale 0.1 at 0.3 cells: sd {near_sd:.1}, {near_flips} flips");
+    eprintln!(
+        "scale 1 at 3 cells: sd {far_sd:.1}, {far_flips} flips; scale 0.1 at 0.3 cells: sd {near_sd:.1}, {near_flips} flips"
+    );
     assert!(far_sd > 30.0 && far_flips > 40, "reference checker not resolved: sd {far_sd:.1}, {far_flips} flips");
     assert!(near_sd > 30.0 && near_flips > 40, "close small checker is blurred: sd {near_sd:.1}, {near_flips} flips");
-    assert!(near_sd > far_sd * 0.6, "close small checker much softer than the same projection far away: sd {near_sd:.1} vs {far_sd:.1}");
+    assert!(
+        near_sd > far_sd * 0.6,
+        "close small checker much softer than the same projection far away: sd {near_sd:.1} vs {far_sd:.1}"
+    );
 }
 
 #[test]
@@ -233,10 +293,15 @@ fn cutout_edges_do_not_take_the_colour_of_transparent_texels() {
     };
     let (n_white, white) = darkest_card_pixel("card_white");
     let (n_black, black) = darkest_card_pixel("card_black");
-    eprintln!("transparent white: {n_white} card px, darkest {white:.0}; transparent black: {n_black} card px, darkest {black:.0}");
+    eprintln!(
+        "transparent white: {n_white} card px, darkest {white:.0}; transparent black: {n_black} card px, darkest {black:.0}"
+    );
     assert!(n_white > 100 && n_black > 100, "card not visible: {n_white} / {n_black} px");
     assert!(white > 225.0, "the card with white transparent texels has dark pixels: {white:.0}");
-    assert!(black > white - 15.0, "cutout edges darken towards the transparent texels' black: darkest {black:.0} vs {white:.0}");
+    assert!(
+        black > white - 15.0,
+        "cutout edges darken towards the transparent texels' black: darkest {black:.0} vs {white:.0}"
+    );
 }
 
 /// Fraction of the pixels in `rect` (x0, x1, y0, y1) that do not show the white card.
@@ -289,7 +354,9 @@ fn large_layer_cutouts_agree_with_the_cpu_twin_on_a_baseline_device() {
                     let (bu, bv) = ((i as f32 + 0.33) / 200.0, (j as f32 + 0.33) / 200.0);
                     let half = (tri.uv_at(bu, bv)[0] >= 0.5) as usize;
                     n[half] += 1.0;
-                    if tri_alpha_layers_stored(tri, &reg.mesh_textures, &reg.large_mesh_textures, stored, bu, bv) < tri.alpha_cutoff() {
+                    if tri_alpha_layers_stored(tri, &reg.mesh_textures, &reg.large_mesh_textures, stored, bu, bv)
+                        < tri.alpha_cutoff()
+                    {
                         cut[half] += 1.0;
                     }
                 }
@@ -305,9 +372,17 @@ fn large_layer_cutouts_agree_with_the_cpu_twin_on_a_baseline_device() {
         shot.save(&format!("blocks_{label}.png"));
         let gpu = [see_through(&shot, left), see_through(&shot, right)];
         let cpu = twin(stored);
-        eprintln!("{label} device: GPU see-through left {:.3} right {:.3}; CPU twin at {stored}: cut left {:.3} right {:.3}", gpu[0], gpu[1], cpu[0], cpu[1]);
+        eprintln!(
+            "{label} device: GPU see-through left {:.3} right {:.3}; CPU twin at {stored}: cut left {:.3} right {:.3}",
+            gpu[0], gpu[1], cpu[0], cpu[1]
+        );
         for h in 0..2 {
-            assert!((gpu[h] - cpu[h]).abs() < 0.08, "{label} device, half {h}: GPU see-through {:.3} vs CPU twin cut {:.3}", gpu[h], cpu[h]);
+            assert!(
+                (gpu[h] - cpu[h]).abs() < 0.08,
+                "{label} device, half {h}: GPU see-through {:.3} vs CPU twin cut {:.3}",
+                gpu[h],
+                cpu[h]
+            );
         }
     }
 }
@@ -390,7 +465,10 @@ fn measure_texture_array_growth() {
         worst = worst.max(t1.elapsed().as_secs_f64() * 1e3);
         grows += (r.large_mesh_texture_layers().1 != cap) as u32;
     }
-    eprintln!("64 single large appends: {:.0} ms total, {grows} growths, worst append {worst:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+    eprintln!(
+        "64 single large appends: {:.0} ms total, {grows} growths, worst append {worst:.1} ms",
+        t.elapsed().as_secs_f64() * 1e3
+    );
     drop(layers);
 
     // The 256 array from 1024 to 2048 layers in steps of 32.
@@ -414,5 +492,8 @@ fn measure_texture_array_growth() {
             other = other.max(dt);
         }
     }
-    eprintln!("256 array 1024 -> {} layers by 32: {grows} growths, worst growing append {worst_grow:.1} ms, worst other append {other:.1} ms", r.mesh_texture_layers().0);
+    eprintln!(
+        "256 array 1024 -> {} layers by 32: {grows} growths, worst growing append {worst_grow:.1} ms, worst other append {other:.1} ms",
+        r.mesh_texture_layers().0
+    );
 }

@@ -19,9 +19,8 @@ fn write_tone(dir: &Path, rel: &str, secs: f32) {
     let path = dir.join(rel);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let n = (secs * SR as f32) as usize;
-    let samples: Vec<f32> = (0..n)
-        .map(|i| (i as f32 / SR as f32 * 440.0 * std::f32::consts::TAU).sin() * 0.5)
-        .collect();
+    let samples: Vec<f32> =
+        (0..n).map(|i| (i as f32 / SR as f32 * 440.0 * std::f32::consts::TAU).sin() * 0.5).collect();
     fs::write(path, encode_wav_pcm16(&samples, SR, 1)).unwrap();
 }
 
@@ -73,7 +72,11 @@ fn catalogs_are_merged() {
     write_catalog(
         &engine,
         0.9,
-        vec![entry("e1", 300, "audio/e1.wav"), entry("e2", 301, "audio/e2.wav"), entry("e3", 302, "audio/e3.wav")],
+        vec![
+            entry("e1", 300, "audio/e1.wav"),
+            entry("e2", 301, "audio/e2.wav"),
+            entry("e3", 302, "audio/e3.wav"),
+        ],
     );
     let mut e1 = entry("e1", 300, "audio/e1.wav");
     e1.bus = AudioBus::Ui;
@@ -222,11 +225,8 @@ fn single_folder_is_unchanged() {
 
     assert_eq!(one.load_errors(), listed.load_errors());
     // With two folders a missing clip's message says no folder has it; nothing else differs.
-    let padded_errors: Vec<String> = padded
-        .load_errors()
-        .iter()
-        .map(|e| e.replace(" in any of the 2 assets folders", ""))
-        .collect();
+    let padded_errors: Vec<String> =
+        padded.load_errors().iter().map(|e| e.replace(" in any of the 2 assets folders", "")).collect();
     assert_eq!(one.load_errors(), &padded_errors[..]);
     for other in [&listed, &padded] {
         assert_eq!(one.entries(), other.entries());

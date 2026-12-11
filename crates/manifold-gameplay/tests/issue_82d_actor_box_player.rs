@@ -46,7 +46,17 @@ fn assets() -> AssetRegistry {
     let mut pb = PartBuilder::new(0);
     pb.add_box([-0.4, -0.15, 0.0], [0.4, 0.15, 0.4], [0.5, 0.4, 0.3, 1.0], 0.6, 0.0);
     let nodes = vec![MeshNode::from_trs("root", None, [0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3])];
-    let bench = MeshAsset::finish_full("test_bench", "test", "test", CoordSpace::ManifoldZUp, nodes, vec![pb.finish()], vec![], vec![], 0.8);
+    let bench = MeshAsset::finish_full(
+        "test_bench",
+        "test",
+        "test",
+        CoordSpace::ManifoldZUp,
+        nodes,
+        vec![pb.finish()],
+        vec![],
+        vec![],
+        0.8,
+    );
     reg.add_mesh(bench, false).unwrap();
     reg
 }

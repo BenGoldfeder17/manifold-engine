@@ -70,10 +70,7 @@ pub(crate) fn knock_down(
 
 /// The player who caused each of the first `len` events of a step (`spans` from
 /// [`GameSession::step_all_player_controls`]; `None` for events the world caused).
-pub(crate) fn event_players(
-    spans: &[(usize, std::ops::Range<usize>)],
-    len: usize,
-) -> Vec<Option<usize>> {
+pub(crate) fn event_players(spans: &[(usize, std::ops::Range<usize>)], len: usize) -> Vec<Option<usize>> {
     let mut out = vec![None; len];
     for (player, range) in spans {
         for slot in out.get_mut(range.clone()).into_iter().flatten() {
@@ -86,11 +83,7 @@ pub(crate) fn event_players(
 /// The local player whose projectile has owner id `owner_id` (`"player"` is 0, `"player:<i>"`
 /// is `i`), when that player exists.
 pub(crate) fn player_of_owner(owner_id: &str, players: usize) -> Option<usize> {
-    let i = if owner_id == "player" {
-        0
-    } else {
-        owner_id.strip_prefix("player:")?.parse().ok()?
-    };
+    let i = if owner_id == "player" { 0 } else { owner_id.strip_prefix("player:")?.parse().ok()? };
     (i < players).then_some(i)
 }
 
@@ -131,14 +124,8 @@ pub(crate) fn threat_targets<'a>(
     guest_maps: &'a GuestMaps,
 ) -> Vec<ThreatTarget<'a>> {
     let noise = |i: usize| noises.get(i).copied().unwrap_or(0.0);
-    let first = ThreatTarget {
-        player: 0,
-        pose: player.pose,
-        z: player.phys.z,
-        noise: noise(0),
-        dist: maps0.0,
-        sight: maps0.1,
-    };
+    let first =
+        ThreatTarget { player: 0, pose: player.pose, z: player.phys.z, noise: noise(0), dist: maps0.0, sight: maps0.1 };
     let mut out = Vec::with_capacity(1 + guests.len());
     let player0_standing = !player.down;
     for (gi, g) in guests.iter().enumerate() {
@@ -146,14 +133,7 @@ pub(crate) fn threat_targets<'a>(
             continue;
         }
         if let Some(Some((dist, sight))) = guest_maps.get(gi) {
-            out.push(ThreatTarget {
-                player: gi + 1,
-                pose: g.pose,
-                z: g.phys.z,
-                noise: noise(gi + 1),
-                dist,
-                sight,
-            });
+            out.push(ThreatTarget { player: gi + 1, pose: g.pose, z: g.phys.z, noise: noise(gi + 1), dist, sight });
         }
     }
     if player0_standing || out.is_empty() {
@@ -211,8 +191,7 @@ pub(crate) fn npc_target<'t, 'a>(
     }
     let wanted = if is_talking {
         Some(dialogue_player)
-    } else if npc.disposition != NpcDisposition::Hostile && npc.behavior == NpcBehavior::FollowPlayer
-    {
+    } else if npc.disposition != NpcDisposition::Hostile && npc.behavior == NpcBehavior::FollowPlayer {
         Some(npc.follow_player)
     } else {
         None
@@ -253,14 +232,13 @@ fn carry_along_line(world: &manifold_core::world::World, cell: CellId, p: [f32; 
             (d[0] < 0.0).then(|| -from[0] / d[0]),
             (d[1] < 0.0).then(|| -from[1] / d[1]),
         ];
-        let (e, t) = heads
-            .iter()
-            .enumerate()
-            .filter_map(|(e, t)| t.map(|t| (e as u8, t.max(0.0))))
-            .fold(None, |best: Option<(u8, f32)>, (e, t)| match best {
+        let (e, t) = heads.iter().enumerate().filter_map(|(e, t)| t.map(|t| (e as u8, t.max(0.0)))).fold(
+            None,
+            |best: Option<(u8, f32)>, (e, t)| match best {
                 Some((_, bt)) if bt <= t => best,
                 _ => Some((e, t)),
-            })?;
+            },
+        )?;
         let edge = &world.cell(out.cell).edges[e as usize];
         if !edge.linked() {
             return None;
@@ -435,16 +413,7 @@ impl GameSession {
             2 => [-right[0] * d, -right[1] * d],
             _ => [-cy * d, -sy * d],
         };
-        let mv = try_move(
-            &self.world,
-            base.cell,
-            [base.x, base.y],
-            delta,
-            Body {
-                radius: BODY_R,
-                height: BODY_H,
-            },
-        );
+        let mv = try_move(&self.world, base.cell, [base.x, base.y], delta, Body { radius: BODY_R, height: BODY_H });
         let mut pose = Pose::new(mv.cell, mv.p[0], mv.p[1], mv.xf.yaw(base.yaw));
         pose.mirror = base.mirror ^ mv.xf.mirror;
         pose
@@ -482,7 +451,8 @@ impl GameSession {
     /// positional sound is heard from view 0's camera ([`GameSession::listener_pose`]).
     pub fn set_camera_override(&mut self, view: usize, camera: Option<Camera>) {
         if view >= self.player_count() {
-            let msg = format!("set_camera_override: view {view} ignored: the session has {} player(s)", self.player_count());
+            let msg =
+                format!("set_camera_override: view {view} ignored: the session has {} player(s)", self.player_count());
             self.warn_camera_override(view, "no such view", msg);
             return;
         }
@@ -490,7 +460,8 @@ impl GameSession {
             None => None,
             Some(c) => {
                 if !camera_is_finite(&c) {
-                    let msg = format!("set_camera_override: view {view}: camera with a non-finite value ignored: {c:?}");
+                    let msg =
+                        format!("set_camera_override: view {view}: camera with a non-finite value ignored: {c:?}");
                     self.warn_camera_override(view, "non-finite", msg);
                     return;
                 }
@@ -612,13 +583,7 @@ impl GameSession {
 
     /// [`GameSession::aim_at_player`] for player `i`: a projectile from `shooter` at that
     /// player's chest, `None` without a clear line of sight or for a player that does not exist.
-    pub fn aim_at_player_index(
-        &self,
-        i: usize,
-        shooter: Pose,
-        muzzle_z: f32,
-        spec: &ShotSpec,
-    ) -> Option<Projectile> {
+    pub fn aim_at_player_index(&self, i: usize, shooter: Pose, muzzle_z: f32, spec: &ShotSpec) -> Option<Projectile> {
         if i >= self.player_count() {
             return None;
         }
@@ -626,32 +591,14 @@ impl GameSession {
         if (target.pose.cell as usize) >= self.world.len() {
             return None;
         }
-        let sight = unfold(
-            &self.world,
-            target.pose.cell,
-            self.sight_depth,
-            self.sight_max_cells.max(1),
-            pass_sight,
-        );
-        aim_projectile_at_player(
-            &self.world,
-            &sight,
-            shooter,
-            muzzle_z,
-            target.pose,
-            target.phys.z + 0.65,
-            spec,
-        )
+        let sight = unfold(&self.world, target.pose.cell, self.sight_depth, self.sight_max_cells.max(1), pass_sight);
+        aim_projectile_at_player(&self.world, &sight, shooter, muzzle_z, target.pose, target.phys.z + 0.65, spec)
     }
 
     /// Owner id of the projectiles of the player whose controls are being simulated:
     /// `"player"` for player 0, `"player:<i>"` for guest `i`.
     pub(crate) fn acting_owner_id(&self) -> String {
-        if self.acting_player == 0 {
-            "player".into()
-        } else {
-            format!("player:{}", self.acting_player)
-        }
+        if self.acting_player == 0 { "player".into() } else { format!("player:{}", self.acting_player) }
     }
 
     /// Run every player's controls in player order. A guest is swapped into the `player` field
@@ -670,11 +617,8 @@ impl GameSession {
         let mut noises = Vec::with_capacity(n);
         let mut spans = Vec::with_capacity(n);
         for i in 0..n {
-            let input = if self.player(i).down {
-                PlayerInput::default()
-            } else {
-                inputs.get(i).copied().unwrap_or_default()
-            };
+            let input =
+                if self.player(i).down { PlayerInput::default() } else { inputs.get(i).copied().unwrap_or_default() };
             let start = events.len();
             let noise = if i == 0 {
                 self.step_player_controls(&input, dt, events, raw_sounds, dirty_cells)
@@ -734,13 +678,7 @@ impl GameSession {
                     return None;
                 }
                 let dist = walk_distances_to(&self.world, &[g.pose.cell]);
-                let sight = unfold(
-                    &self.world,
-                    g.pose.cell,
-                    self.sight_depth,
-                    self.sight_max_cells.max(1),
-                    pass_sight,
-                );
+                let sight = unfold(&self.world, g.pose.cell, self.sight_depth, self.sight_max_cells.max(1), pass_sight);
                 Some((dist, sight))
             })
             .collect()
@@ -775,11 +713,7 @@ impl GameSession {
             }
             InteractTarget::Actor(ai) => {
                 let actor = &self.actors[ai];
-                let verb = if actor.tag.as_deref() == Some("pickup") {
-                    "Collect"
-                } else {
-                    "Interact with"
-                };
+                let verb = if actor.tag.as_deref() == Some("pickup") { "Collect" } else { "Interact with" };
                 let label = match (&actor.interact_prompt, &actor.display_name) {
                     (Some(text), _) => text.clone(),
                     (None, Some(name)) => format!("{verb} {name}"),
@@ -797,22 +731,13 @@ impl GameSession {
 
     /// The guests' share of an explosion (player 0's is in `trigger_explosion_owned`): the same
     /// impulse and `player_damage * falloff` for every standing guest in range.
-    pub(crate) fn blast_guests(
-        &mut self,
-        cell: CellId,
-        pos: [f32; 3],
-        radius: f32,
-        force: f32,
-        player_damage: f32,
-    ) {
+    pub(crate) fn blast_guests(&mut self, cell: CellId, pos: [f32; 3], radius: f32, force: f32, player_damage: f32) {
         for gi in 0..self.guests.len() {
             let g = &self.guests[gi];
             if g.down {
                 continue;
             }
-            let Some(h) = self
-                .physics
-                .player_explosion_hit(&self.world, cell, pos, radius, force, g.pose, g.phys.z)
+            let Some(h) = self.physics.player_explosion_hit(&self.world, cell, pos, radius, force, g.pose, g.phys.z)
             else {
                 continue;
             };

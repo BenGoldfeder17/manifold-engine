@@ -7,9 +7,7 @@
 //! glass panel's shadow (2 px left and right, 7 px below) and the text drop shadow.
 
 use manifold_core::view::{GameStatus, HudPanels, HudState, PostProfile};
-use manifold_ui::{
-    UiController, UiInteractPrompt, UiMinimapCell, UiMinimapDot, UiMinimapSnapshot, UiRenderContext,
-};
+use manifold_ui::{UiController, UiInteractPrompt, UiMinimapCell, UiMinimapDot, UiMinimapSnapshot, UiRenderContext};
 
 const W: usize = 1280;
 const H: usize = 720;
@@ -76,10 +74,7 @@ fn inside(r: Region, x: usize, y: usize) -> bool {
 
 /// Pixels with any alpha inside `r`.
 fn drawn(img: &[u8], r: Region) -> usize {
-    (r.2..r.3)
-        .flat_map(|y| (r.0..r.1).map(move |x| (y * W + x) * 4 + 3))
-        .filter(|&i| img[i] > 0)
-        .count()
+    (r.2..r.3).flat_map(|y| (r.0..r.1).map(move |x| (y * W + x) * 4 + 3)).filter(|&i| img[i] > 0).count()
 }
 
 /// Pixels outside `r` that differ between `a` and `b`.
@@ -206,6 +201,6 @@ fn default_is_unchanged() {
     assert_eq!(HudState::default().panels, HudPanels::ALL);
     assert_eq!(HudState::default().effective_panels(), HudPanels::ALL);
     // Hashes of the same overlays drawn by the engine before panel switches existed.
-    assert_eq!(fnv(&render(&UiRenderContext::default())), 15678590753585423290,"default context");
-    assert_eq!(fnv(&render(&full_context())), 12328565212306007326,"context with every panel");
+    assert_eq!(fnv(&render(&UiRenderContext::default())), 15678590753585423290, "default context");
+    assert_eq!(fnv(&render(&full_context())), 12328565212306007326, "context with every panel");
 }

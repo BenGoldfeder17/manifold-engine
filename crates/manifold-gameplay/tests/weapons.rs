@@ -5,34 +5,20 @@ use manifold_core::builder::WorldBuilder;
 use manifold_core::consts::mat;
 use manifold_core::view::PostProfile;
 use manifold_core::world::{
-    ActorPhysicsDef, ActorSpawnDef, LevelMeta, NpcBehavior, NpcDisposition, NpcRole, NpcSpawnDef,
-    NpcTuning, Pose, World,
+    ActorPhysicsDef, ActorSpawnDef, LevelMeta, NpcBehavior, NpcDisposition, NpcRole, NpcSpawnDef, NpcTuning, Pose,
+    World,
 };
 use manifold_gameplay::{FireMode, GameEvent, GameSession, PlayerInput, WeaponDef};
 
 const DT: f32 = 1.0 / 60.0;
 
 fn session(world: World) -> GameSession {
-    GameSession::new(
-        world,
-        AssetRegistry::builtin_starter(),
-        PostProfile::CleanModern,
-    )
+    GameSession::new(world, AssetRegistry::builtin_starter(), PostProfile::CleanModern)
 }
 
 /// Open-sky rectangular room.
 fn room(b: &mut WorldBuilder, w: u32, h: u32, floor_z: f32) -> manifold_core::builder::Patch {
-    b.euclidean_room(
-        w,
-        h,
-        floor_z,
-        floor_z + 2.5,
-        mat::CONCRETE,
-        mat::BRICK,
-        mat::SKY,
-        true,
-        0,
-    )
+    b.euclidean_room(w, h, floor_z, floor_z + 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0)
 }
 
 fn npc_def(id: &str, pose: Pose, disposition: NpcDisposition, health: f32) -> NpcSpawnDef {
@@ -147,11 +133,9 @@ fn trace_input(i: usize) -> (PlayerInput, f32) {
 /// Events as the old engine reported them (variants added later are left out).
 fn legacy_event(ev: &GameEvent) -> Option<String> {
     match ev {
-        GameEvent::Explosion {
-            cell, pos, radius, ..
-        } => Some(format!(
-            "Explosion {{ cell: {cell:?}, pos: {pos:?}, radius: {radius:?} }}"
-        )),
+        GameEvent::Explosion { cell, pos, radius, .. } => {
+            Some(format!("Explosion {{ cell: {cell:?}, pos: {pos:?}, radius: {radius:?} }}"))
+        }
         GameEvent::NpcDamaged { .. }
         | GameEvent::WeaponFired { .. }
         | GameEvent::WeaponDryFired { .. }
@@ -255,10 +239,8 @@ fn legacy_trace() -> (String, Vec<GameEvent>) {
 
 #[test]
 fn the_default_weapon_reproduces_the_old_plasma_bolt_frame_by_frame() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("data")
-        .join("legacy_plasma_trace.txt");
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("data").join("legacy_plasma_trace.txt");
     let (got, events) = legacy_trace();
     let fired = events.iter().filter(|e| **e == GameEvent::PlayerFired).count();
     let weapon_fired = events
@@ -271,20 +253,10 @@ fn the_default_weapon_reproduces_the_old_plasma_bolt_frame_by_frame() {
         "the plasma bolt never reloads"
     );
     // The scenario must actually exercise hits, kills, explosions and an empty magazine.
-    for needle in [
-        "NpcDefeated",
-        "ActorDestroyed",
-        "Explosion",
-        "PlayerFired",
-        " ammo=0 ",
-    ] {
+    for needle in ["NpcDefeated", "ActorDestroyed", "Explosion", "PlayerFired", " ammo=0 "] {
         assert!(got.contains(needle), "the trace never shows {needle}");
     }
-    let platform = format!(
-        "# recorded on {}-{}",
-        std::env::consts::OS,
-        std::env::consts::ARCH
-    );
+    let platform = format!("# recorded on {}-{}", std::env::consts::OS, std::env::consts::ARCH);
     if std::env::var_os("MANIFOLD_BLESS_WEAPON_TRACE").is_some() {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, format!("{platform}\n{got}")).unwrap();
@@ -305,18 +277,10 @@ fn the_default_weapon_reproduces_the_old_plasma_bolt_frame_by_frame() {
         if exact {
             assert_eq!(w, g, "trace differs at line {} ({frame})", n + 1);
         } else {
-            assert!(
-                lines_match_approx(w, g),
-                "trace differs at line {} ({frame}):\n want {w}\n  got {g}",
-                n + 1
-            );
+            assert!(lines_match_approx(w, g), "trace differs at line {} ({frame}):\n want {w}\n  got {g}", n + 1);
         }
     }
-    assert_eq!(
-        want.lines().count(),
-        got.lines().count(),
-        "trace length differs"
-    );
+    assert_eq!(want.lines().count(), got.lines().count(), "trace length differs");
 }
 
 /// Same words and integers, floats within 1e-3 (relative above 1). A heading of `-pi` equals one
@@ -337,9 +301,7 @@ fn lines_match_approx(a: &str, b: &str) -> bool {
                 return x == y;
             }
             match (x.parse::<f64>(), y.parse::<f64>()) {
-                (Ok(fx), Ok(fy)) => {
-                    (fx - fy).abs() <= 1e-3 * fx.abs().max(1.0) || (half_turn(fx) && half_turn(fy))
-                }
+                (Ok(fx), Ok(fy)) => (fx - fy).abs() <= 1e-3 * fx.abs().max(1.0) || (half_turn(fx) && half_turn(fy)),
                 _ => x == y,
             }
         })
@@ -367,39 +329,23 @@ fn the_approximate_trace_comparison_accepts_only_what_it_should() {
 fn range_session() -> GameSession {
     let mut b = WorldBuilder::new();
     let r = room(&mut b, 8, 1, 0.0);
-    session(b.finish(LevelMeta {
-        spawn: Pose::new(r.at(0, 0), 0.5, 0.5, 0.0),
-        seed: 11,
-        ..LevelMeta::default()
-    }))
+    session(b.finish(LevelMeta { spawn: Pose::new(r.at(0, 0), 0.5, 0.5, 0.0), seed: 11, ..LevelMeta::default() }))
 }
 
 fn press() -> PlayerInput {
-    PlayerInput {
-        fire: true,
-        fire_held: true,
-        ..PlayerInput::default()
-    }
+    PlayerInput { fire: true, fire_held: true, ..PlayerInput::default() }
 }
 
 fn hold() -> PlayerInput {
-    PlayerInput {
-        fire_held: true,
-        ..PlayerInput::default()
-    }
+    PlayerInput { fire_held: true, ..PlayerInput::default() }
 }
 
 fn reload() -> PlayerInput {
-    PlayerInput {
-        reload: true,
-        ..PlayerInput::default()
-    }
+    PlayerInput { reload: true, ..PlayerInput::default() }
 }
 
 fn shots(ev: &[GameEvent]) -> usize {
-    ev.iter()
-        .filter(|e| matches!(e, GameEvent::WeaponFired { .. }))
-        .count()
+    ev.iter().filter(|e| matches!(e, GameEvent::WeaponFired { .. })).count()
 }
 
 fn has(ev: &[GameEvent], f: impl Fn(&GameEvent) -> bool) -> bool {
@@ -444,13 +390,9 @@ fn every_shot_reports_the_weapon_and_its_muzzle_and_still_emits_player_fired() {
     let fired = ev
         .iter()
         .find_map(|e| match e {
-            GameEvent::WeaponFired {
-                weapon_id,
-                pellets,
-                cell,
-                pos,
-                dir,
-            } => Some((weapon_id.clone(), *pellets, *cell, *pos, *dir)),
+            GameEvent::WeaponFired { weapon_id, pellets, cell, pos, dir } => {
+                Some((weapon_id.clone(), *pellets, *cell, *pos, *dir))
+            }
             _ => None,
         })
         .expect("WeaponFired");
@@ -481,11 +423,7 @@ fn a_semi_automatic_weapon_needs_a_press_per_shot_and_a_full_automatic_one_fires
     ev.extend(run_frames(&mut s, &hold(), 59));
     let frames_per_shot = (interval / DT).ceil();
     let want = (60.0 / frames_per_shot).ceil() as usize;
-    assert!(
-        (want - 1..=want).contains(&shots(&ev)),
-        "{} shots in 1 s, expected about {want}",
-        shots(&ev)
-    );
+    assert!((want - 1..=want).contains(&shots(&ev)), "{} shots in 1 s, expected about {want}", shots(&ev));
     // Releasing stops it.
     assert_eq!(shots(&run_frames(&mut s, &PlayerInput::default(), 30)), 0);
 }
@@ -729,10 +667,7 @@ fn an_explosive_weapon_blows_up_where_its_projectile_lands() {
     assert_eq!(s.physics.projectiles[0].explosion_radius, WeaponDef::rocket_launcher().blast.radius);
     let ev2 = run_frames(&mut s, &PlayerInput::default(), 180);
     assert!(shots(&ev) == 1);
-    assert!(
-        has(&ev2, |e| matches!(e, GameEvent::Explosion { .. })),
-        "the rocket must explode on the far wall"
-    );
+    assert!(has(&ev2, |e| matches!(e, GameEvent::Explosion { .. })), "the rocket must explode on the far wall");
 }
 
 const EXAMPLE_TOML: &str = r#"
@@ -823,10 +758,7 @@ fn weapons_load_from_a_folder_in_file_name_order() {
     std::fs::write(dir.join("a_smg.toml"), WeaponDef::smg().to_toml_string()).unwrap();
     std::fs::write(dir.join("notes.txt"), "not a weapon").unwrap();
     let defs = WeaponDef::load_dir(&dir).unwrap();
-    assert_eq!(
-        defs.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
-        ["smg", "nailgun"]
-    );
+    assert_eq!(defs.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), ["smg", "nailgun"]);
     std::fs::write(dir.join("c_bad.toml"), "id = \"x\"\nbogus = 1\n").unwrap();
     let err = WeaponDef::load_dir(&dir).unwrap_err();
     assert!(err.contains("c_bad.toml"), "{err}");
@@ -864,8 +796,7 @@ fn a_weapon_with_a_non_finite_or_out_of_range_number_is_rejected_naming_the_fiel
     ];
     for (table, line, field) in cases {
         let text = format!("id = \"bad\"\n{table}\n{line}\n");
-        let err = WeaponDef::from_toml_str(&text)
-            .expect_err(&format!("{line} in {table:?} must be rejected"));
+        let err = WeaponDef::from_toml_str(&text).expect_err(&format!("{line} in {table:?} must be rejected"));
         assert!(err.contains(field), "error for {line} must name {field}: {err}");
     }
     // Negative gravity (a projectile that rises) is allowed, and every preset validates.
@@ -879,10 +810,7 @@ fn a_weapon_with_a_non_finite_or_out_of_range_number_is_rejected_naming_the_fiel
 fn recoil_recovers_at_the_kicking_weapons_rate_after_switching_weapons() {
     let mut s = range_session();
     let shotgun = WeaponDef::shotgun();
-    let (kick, rate) = (
-        shotgun.recoil.pitch_kick_deg.to_radians(),
-        shotgun.recoil.recovery_deg_per_sec.to_radians(),
-    );
+    let (kick, rate) = (shotgun.recoil.pitch_kick_deg.to_radians(), shotgun.recoil.recovery_deg_per_sec.to_radians());
     equip(&mut s, shotgun);
     s.step(&PlayerInput::default(), DT);
     let pitch0 = s.player.pitch;

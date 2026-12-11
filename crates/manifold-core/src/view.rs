@@ -41,16 +41,8 @@ impl Camera {
         let side = if self.mirror { -1.0 } else { 1.0 };
         let r0 = [r0[0] * side, r0[1] * side, 0.0];
         let (sr, cr) = self.roll.sin_cos();
-        let right = [
-            r0[0] * cr + u0[0] * sr,
-            r0[1] * cr + u0[1] * sr,
-            r0[2] * cr + u0[2] * sr,
-        ];
-        let up = [
-            u0[0] * cr - r0[0] * sr,
-            u0[1] * cr - r0[1] * sr,
-            u0[2] * cr - r0[2] * sr,
-        ];
+        let right = [r0[0] * cr + u0[0] * sr, r0[1] * cr + u0[1] * sr, r0[2] * cr + u0[2] * sr];
+        let up = [u0[0] * cr - r0[0] * sr, u0[1] * cr - r0[1] * sr, u0[2] * cr - r0[2] * sr];
         (fwd, right, up)
     }
 
@@ -68,11 +60,7 @@ impl Camera {
 }
 
 fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
 pub mod sprite_kind {
@@ -278,7 +266,12 @@ impl Default for PlacedDecal {
 /// surface normal `normal`, both in `cell`'s chart, such as a ray or projectile hit. `None` when
 /// the point is not on the cell's floor, ceiling or one of its wall slabs (a prop, a pillar, a
 /// mesh, mid-air, an open edge).
-pub fn decal_surface_at(world: &World, cell: CellId, pos: [f32; 3], normal: [f32; 3]) -> Option<(DecalSurface, [f32; 2])> {
+pub fn decal_surface_at(
+    world: &World,
+    cell: CellId,
+    pos: [f32; 3],
+    normal: [f32; 3],
+) -> Option<(DecalSurface, [f32; 2])> {
     if cell as usize >= world.len() {
         return None;
     }
@@ -293,14 +286,16 @@ pub fn decal_surface_at(world: &World, cell: CellId, pos: [f32; 3], normal: [f32
     }
     // The wall whose inward normal (`-EDGE_N`) the hit normal follows most.
     let e = (0..4u8).max_by(|&a, &b| {
-        let f = |e: u8| -(crate::topo::EDGE_N[e as usize][0] * normal[0] + crate::topo::EDGE_N[e as usize][1] * normal[1]);
+        let f =
+            |e: u8| -(crate::topo::EDGE_N[e as usize][0] * normal[0] + crate::topo::EDGE_N[e as usize][1] * normal[1]);
         f(a).total_cmp(&f(b))
     })?;
     if c.edges[e as usize].kind == crate::world::EdgeKind::Open {
         return None;
     }
     let (depth, along) = crate::topo::edge_coords(e, [x, y]);
-    (-TOL..=crate::consts::WALL_T + TOL).contains(&depth)
+    (-TOL..=crate::consts::WALL_T + TOL)
+        .contains(&depth)
         .then_some((DecalSurface::Wall(e), [along.clamp(0.0, 1.0), (pos[2] - c.floor.at(x, y)).max(0.0)]))
 }
 
@@ -504,7 +499,11 @@ mod hear_within_cost {
         assert!((cue.distance - 5.0).abs() < 1.0e-3, "distance {}", cue.distance);
         // Each of the two floods expands the squares nearer than the sound: about pi * 5.7^2.
         let per_flood = (std::f32::consts::PI * 7.0 * 7.0).ceil() as usize + 50;
-        assert!(expanded <= 2 * per_flood, "{expanded} cells expanded for a sound 5 cells away, bound {}", 2 * per_flood);
+        assert!(
+            expanded <= 2 * per_flood,
+            "{expanded} cells expanded for a sound 5 cells away, bound {}",
+            2 * per_flood
+        );
     }
 }
 
@@ -514,17 +513,8 @@ fn cue_from(listener: &Pose, p: [f32; 2], at: &SoundAt) -> SoundCue {
     let (s, c) = listener.yaw.sin_cos();
     let side = if listener.mirror { -1.0 } else { 1.0 };
     let right = [s * side, -c * side];
-    let pan = if distance < 1.0e-4 {
-        0.0
-    } else {
-        ((v[0] * right[0] + v[1] * right[1]) / distance).clamp(-1.0, 1.0)
-    };
-    SoundCue {
-        kind: at.kind,
-        pan,
-        distance,
-        gain: at.gain,
-    }
+    let pan = if distance < 1.0e-4 { 0.0 } else { ((v[0] * right[0] + v[1] * right[1]) / distance).clamp(-1.0, 1.0) };
+    SoundCue { kind: at.kind, pan, distance, gain: at.gain }
 }
 
 /// Selectable post-processing camera look profile.
@@ -744,10 +734,6 @@ impl HudState {
     /// The panels actually drawn: `panels`, with the `MINIMAL` set switched off when `minimal`
     /// (each bit is `panels.bit && MINIMAL.bit`), else `panels` unchanged.
     pub fn effective_panels(&self) -> HudPanels {
-        if self.minimal {
-            self.panels.and(HudPanels::MINIMAL)
-        } else {
-            self.panels
-        }
+        if self.minimal { self.panels.and(HudPanels::MINIMAL) } else { self.panels }
     }
 }

@@ -227,7 +227,13 @@ fn aim_stops_at_a_body_in_front_of_a_far_wall() {
     assert!(fc.pivot_pos[2] > 0.2 && fc.pivot_pos[2] < 1.2, "pivot height {}", fc.pivot_pos[2]);
     let cell = c.at(axis[0].floor() as u32, 0);
     let pose = Pose::new(cell, axis[0].fract(), axis[1], 0.0);
-    let id = s.physics.add_body(RigidBody::static_hitbox(0, None, pose, 0.0, ColliderShape::Cylinder { radius: 0.12, height: 1.4 }));
+    let id = s.physics.add_body(RigidBody::static_hitbox(
+        0,
+        None,
+        pose,
+        0.0,
+        ColliderShape::Cylinder { radius: 0.12, height: 1.4 },
+    ));
     let hit = s
         .physics
         .cast_ray(&s.world, fc.pivot_cell, fc.pivot_pos, fc.pivot_dir, THIRD_PERSON_AIM_RANGE, None)
@@ -562,7 +568,13 @@ fn degenerate_aim_uses_the_look_direction() {
     let fc = s.player.third_person_camera(&s.world).expect("third-person camera");
     let pivot = global(&c, fc.pivot_cell, fc.pivot_pos);
     let pose = Pose::new(fc.pivot_cell, pivot[0].fract(), pivot[1], 0.0);
-    s.physics.add_body(RigidBody::static_hitbox(0, None, pose, 0.0, ColliderShape::Cylinder { radius: 0.1, height: 1.4 }));
+    s.physics.add_body(RigidBody::static_hitbox(
+        0,
+        None,
+        pose,
+        0.0,
+        ColliderShape::Cylinder { radius: 0.1, height: 1.4 },
+    ));
     let hit = s
         .physics
         .cast_ray(&s.world, fc.pivot_cell, fc.pivot_pos, fc.pivot_dir, THIRD_PERSON_AIM_RANGE, None)

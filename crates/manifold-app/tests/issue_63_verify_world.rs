@@ -116,11 +116,7 @@ fn nan_world_is_not_ok() {
 fn bad_pose_is_reported_not_a_panic() {
     let w = world();
     let dir = out_dir("bad_pose");
-    let poses = [
-        Pose::new(9999, 0.5, 0.5, 0.0),
-        Pose::new(0, f32::NAN, 0.5, 0.0),
-        w.meta.spawn,
-    ];
+    let poses = [Pose::new(9999, 0.5, 0.5, 0.0), Pose::new(0, f32::NAN, 0.5, 0.0), w.meta.spawn];
     let rep = verify_world(&w, &poses, &dir, BackendPreference::Auto).expect("no I/O error");
     assert!(rep.validation.ok());
     let bad: Vec<usize> = rep.bad_poses.iter().map(|(i, _)| *i).collect();

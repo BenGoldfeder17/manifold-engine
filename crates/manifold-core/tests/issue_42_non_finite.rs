@@ -1,11 +1,11 @@
 //! `validate` reports NaN and infinite numbers that shape the world or place something in it, and
 //! `validate::non_finite_values` lists the same messages for game code (issue 42).
 
+use manifold_core::LevelBlueprint;
 use manifold_core::builder::WorldBuilder;
 use manifold_core::consts::mat;
 use manifold_core::validate::{non_finite_values, validate};
 use manifold_core::world::{EdgeKind, LevelMeta, Plane, Pose, World};
-use manifold_core::LevelBlueprint;
 
 /// One room with one actor, one NPC and one light; every number finite.
 const LEVEL: &str = r#"
@@ -106,17 +106,11 @@ kill_z = -6.0
 "#;
 
 fn compile(src: &str) -> World {
-    LevelBlueprint::from_toml_str(src)
-        .expect("parse")
-        .compile()
-        .expect("compile")
+    LevelBlueprint::from_toml_str(src).expect("parse").compile().expect("compile")
 }
 
 fn errors_naming<'a>(errors: &'a [String], parts: &[&str]) -> Vec<&'a String> {
-    errors
-        .iter()
-        .filter(|e| parts.iter().all(|p| e.contains(p)))
-        .collect()
+    errors.iter().filter(|e| parts.iter().all(|p| e.contains(p))).collect()
 }
 
 #[test]
@@ -148,18 +142,10 @@ fn infinite_ceiling_gradient_and_edge_lift_are_errors() {
 
     let r = validate(&w);
     let ceil = format!("cell {}:", p.at(0, 0));
-    assert!(
-        !errors_naming(&r.errors, &[&ceil, "ceiling", "gx=inf"]).is_empty(),
-        "{:?}",
-        r.errors
-    );
+    assert!(!errors_naming(&r.errors, &[&ceil, "ceiling", "gx=inf"]).is_empty(), "{:?}", r.errors);
     for (cell, e) in [(p.at(1, 0), 0), (p.at(2, 0), 2)] {
         let at = format!("cell {cell} edge {e}:");
-        assert!(
-            !errors_naming(&r.errors, &[&at, "dz=inf"]).is_empty(),
-            "{:?}",
-            r.errors
-        );
+        assert!(!errors_naming(&r.errors, &[&at, "dz=inf"]).is_empty(), "{:?}", r.errors);
     }
     // The checks that would compute with the bad numbers stay quiet: no duplicate noise.
     assert!(errors_naming(&r.errors, &["clearance"]).is_empty(), "{:?}", r.errors);
@@ -252,10 +238,7 @@ fn finite_worlds_have_no_messages() {
     b.cell_mut(a.at(1, 0)).floor = Plane::sloped(0.05, 0.1, -0.05);
     b.link_ex(a.at(2, 0), 0, c.at(0, 0), 2, EdgeKind::Open, false, 0.25);
     b.seam(&c, 1, 0, &d, 0, 0, 1, EdgeKind::Open, true, 0.0);
-    let built = b.finish(LevelMeta {
-        spawn: Pose::new(a.at(0, 0), 0.5, 0.5, 0.0),
-        ..LevelMeta::default()
-    });
+    let built = b.finish(LevelMeta { spawn: Pose::new(a.at(0, 0), 0.5, 0.5, 0.0), ..LevelMeta::default() });
     assert!(built.cells.iter().any(|c| c.edges.iter().any(|e| e.dz != 0.0)));
     assert!(built.cells.iter().any(|c| c.edges.iter().any(|e| e.flip)));
 

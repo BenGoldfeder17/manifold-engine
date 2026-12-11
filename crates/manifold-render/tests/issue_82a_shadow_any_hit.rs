@@ -16,8 +16,8 @@ use manifold_core::gpu::{LightBake, pack_cells};
 use manifold_core::view::Camera;
 use manifold_core::world::{Pose, World};
 use manifold_render::{
-    BackendPreference, DebugView, FrameScene, GpuContext, QualityPreset, RayQuality, RenderConfig,
-    Renderer, UpscaleMode, create_headless_context,
+    BackendPreference, DebugView, FrameScene, GpuContext, QualityPreset, RayQuality, RenderConfig, Renderer,
+    UpscaleMode, create_headless_context,
 };
 
 const SIZE: (u32, u32) = (320, 180);
@@ -60,7 +60,17 @@ light_every = 0
 /// A mesh authored in cells (scale 1, centred on X/Y, lowest point at z = 0).
 fn mesh(id: &str, part: PartBuilder, textures: Vec<Vec<u8>>) -> MeshAsset {
     let nodes = vec![MeshNode::from_trs("root", None, [0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3])];
-    MeshAsset::finish_full_with_options(id, "test", "test", CoordSpace::ManifoldZUp, nodes, vec![part.finish()], vec![], textures, MeshImportOptions::scale(1.0))
+    MeshAsset::finish_full_with_options(
+        id,
+        "test",
+        "test",
+        CoordSpace::ManifoldZUp,
+        nodes,
+        vec![part.finish()],
+        vec![],
+        textures,
+        MeshImportOptions::scale(1.0),
+    )
 }
 
 /// A 0.5 x 0.5-cell magenta card in the plane x = 0 facing -X. Its texture is fully transparent
@@ -90,7 +100,13 @@ fn block(id: &str, half: [f32; 2], height: f32) -> MeshAsset {
 /// A 0.36 x `height` panel in the plane y = 0 facing -Y.
 fn panel(id: &str, color: [f32; 4], emit: f32, height: f32) -> MeshAsset {
     let mut pb = PartBuilder::new(0);
-    pb.add_quad([[0.18, 0.0, 0.0], [-0.18, 0.0, 0.0], [-0.18, 0.0, height], [0.18, 0.0, height]], [0.0, -1.0, 0.0], color, 0.9, emit);
+    pb.add_quad(
+        [[0.18, 0.0, 0.0], [-0.18, 0.0, 0.0], [-0.18, 0.0, height], [0.18, 0.0, height]],
+        [0.0, -1.0, 0.0],
+        color,
+        0.9,
+        emit,
+    );
     mesh(id, pb, vec![])
 }
 
@@ -136,7 +152,15 @@ fn aimed(w: &World, from: [f32; 3], at: [f32; 3]) -> Camera {
 }
 
 /// Lit image at native resolution, no fog.
-fn render(ctx: &GpuContext, reg: &AssetRegistry, w: &World, f: &MeshGpuFrame, quality: RayQuality, camera: Camera, name: &str) -> Vec<u8> {
+fn render(
+    ctx: &GpuContext,
+    reg: &AssetRegistry,
+    w: &World,
+    f: &MeshGpuFrame,
+    quality: RayQuality,
+    camera: Camera,
+    name: &str,
+) -> Vec<u8> {
     let cfg = RenderConfig {
         quality,
         upscale_mode: UpscaleMode::Bilinear,
@@ -245,7 +269,10 @@ fn cut_out_parts_cast_no_shadow() {
     let q_card = centre(&render(&ctx, &reg, &w, &card_only, RayQuality::Low, at_q, "q_card"));
     let q_bare = centre(&render(&ctx, &reg, &w, &bare, RayQuality::Low, at_q, "q_bare"));
     eprintln!("Q with the card {q_card:?}, without meshes {q_bare:?}");
-    assert!(luma(q_card) + 40.0 < luma(q_bare), "the card's opaque half casts no shadow on Q: {q_card:?} vs {q_bare:?}");
+    assert!(
+        luma(q_card) + 40.0 < luma(q_bare),
+        "the card's opaque half casts no shadow on Q: {q_card:?} vs {q_bare:?}"
+    );
 }
 
 // Test 3: glossy floor point R = (0.8, 0.3) seen from the south. The low block (x 0.3..0.55,
@@ -276,9 +303,13 @@ fn reflection_in_a_mesh_shadow_still_reflects() {
     assert_eq!(cell_run(&reg, &w, &bright), ["low_block", "backdrop", "bright_panel"]);
     let r_bright = centre(&render(&ctx, &reg, &w, &bright, RayQuality::High, cam, "r_bright_panel"));
     let r_black = centre(&render(&ctx, &reg, &w, &scene("black_panel", true), RayQuality::High, cam, "r_black_panel"));
-    let r_unblocked = centre(&render(&ctx, &reg, &w, &scene("black_panel", false), RayQuality::High, cam, "r_no_block"));
+    let r_unblocked =
+        centre(&render(&ctx, &reg, &w, &scene("black_panel", false), RayQuality::High, cam, "r_no_block"));
     eprintln!("R: bright panel {r_bright:?}, black panel {r_black:?}, black panel without the block {r_unblocked:?}");
-    assert!(luma(r_black) + 30.0 < luma(r_unblocked), "R is not in the block's sun shadow: {r_black:?} vs {r_unblocked:?}");
+    assert!(
+        luma(r_black) + 30.0 < luma(r_unblocked),
+        "R is not in the block's sun shadow: {r_black:?} vs {r_unblocked:?}"
+    );
     let dg = r_bright[1] - r_black[1];
     assert!(
         dg > 25.0 && dg > 2.0 * (r_bright[0] - r_black[0]).abs() && dg > 2.0 * (r_bright[2] - r_black[2]).abs(),

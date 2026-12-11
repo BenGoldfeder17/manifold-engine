@@ -11,11 +11,7 @@ use manifold_gameplay::{GameSession, PlayerInput, PortalStyle};
 const DT: f32 = 1.0 / 60.0;
 
 fn session(world: World) -> GameSession {
-    GameSession::new(
-        world,
-        AssetRegistry::builtin_starter(),
-        PostProfile::CleanModern,
-    )
+    GameSession::new(world, AssetRegistry::builtin_starter(), PostProfile::CleanModern)
 }
 
 fn run(s: &mut GameSession, input: &PlayerInput, secs: f32) {
@@ -29,24 +25,11 @@ fn idle() -> PlayerInput {
 }
 
 fn forward() -> PlayerInput {
-    PlayerInput {
-        move_forward: 1.0,
-        ..PlayerInput::default()
-    }
+    PlayerInput { move_forward: 1.0, ..PlayerInput::default() }
 }
 
 fn room(b: &mut WorldBuilder, w: u32, floor_z: f32) -> Patch {
-    b.euclidean_room(
-        w,
-        1,
-        floor_z,
-        floor_z + 2.5,
-        mat::CONCRETE,
-        mat::BRICK,
-        mat::SKY,
-        true,
-        0,
-    )
+    b.euclidean_room(w, 1, floor_z, floor_z + 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0)
 }
 
 fn meta(spawn: CellId) -> LevelMeta {
@@ -72,26 +55,18 @@ fn player_walks_through_but_not_back() {
     let (world, a, bp) = two_rooms();
     let mut s = session(world);
     run(&mut s, &idle(), 0.5);
-    s.open_one_way_portal((a.at(2, 0), 0), (bp.at(0, 0), 2), EdgeKind::Door)
-        .unwrap();
+    s.open_one_way_portal((a.at(2, 0), 0), (bp.at(0, 0), 2), EdgeKind::Door).unwrap();
     let rep = manifold_core::validate(&s.world);
     assert!(rep.errors.is_empty(), "{:?}", rep.errors);
     assert!(rep.stats.one_way >= 1);
 
     run(&mut s, &forward(), 2.5);
-    assert!(
-        bp.contains(s.player.pose.cell),
-        "the player walks through into room B, is in cell {}",
-        s.player.pose.cell
-    );
+    assert!(bp.contains(s.player.pose.cell), "the player walks through into room B, is in cell {}", s.player.pose.cell);
     assert!((s.player.phys.z - 0.5).abs() < 0.03, "feet on B's floor, z = {}", s.player.phys.z);
 
     // Turn round and walk back west from where the player arrived: the arrival side refuses a
     // body walking with `try_move` (the motion NPCs and AI actors use), so the cell stays in B.
-    let body = Body {
-        radius: BODY_R,
-        height: BODY_H,
-    };
+    let body = Body { radius: BODY_R, height: BODY_H };
     let (mut cell, mut p) = (s.player.pose.cell, [s.player.pose.x, 0.5]);
     for _ in 0..60 {
         let m = try_move(&s.world, cell, p, [-0.05, 0.0], body);
@@ -116,9 +91,7 @@ fn close_portal_closes_a_one_way_portal() {
     run(&mut s, &idle(), 0.5);
     let before = s.world.clone();
 
-    let h = s
-        .open_one_way_portal((a.at(2, 0), 0), (bp.at(0, 0), 2), EdgeKind::Door)
-        .unwrap();
+    let h = s.open_one_way_portal((a.at(2, 0), 0), (bp.at(0, 0), 2), EdgeKind::Door).unwrap();
     let changed = h.changed_cells().to_vec();
     assert_eq!(changed, vec![a.at(2, 0), bp.at(0, 0)]);
     assert!(s.world.cell(bp.at(0, 0)).edges[2].no_return, "the portal is one-way");
@@ -149,26 +122,19 @@ fn refuses_door_and_exit_edges_and_styles_only_a_new_mouth() {
     b.set_kind(west, 0, EdgeKind::Wall);
     b.cell_mut(f).edges[1].kind = EdgeKind::Exit;
     b.link(east, 0, g, 2, EdgeKind::Door);
-    let door: DoorSpawnDef =
-        toml::from_str(&format!("id = \"gate\"\ncell = {west}\nedge = 0")).unwrap();
-    let world = b.finish(LevelMeta {
-        doors: vec![door],
-        exits: vec![(f, 1)],
-        ..meta(f)
-    });
+    let door: DoorSpawnDef = toml::from_str(&format!("id = \"gate\"\ncell = {west}\nedge = 0")).unwrap();
+    let world = b.finish(LevelMeta { doors: vec![door], exits: vec![(f, 1)], ..meta(f) });
     let mut s = session(world);
     let before = s.world.clone();
 
     for (from, to, what) in [
-        ((f, 0), (west, 0), "door"),  // `to` holds the door (left unchanged: still refused)
-        ((f, 0), (east, 2), "door"),  // `to` is the door's other face
-        ((west, 0), (f, 0), "door"),  // `from` holds the door
-        ((f, 2), (f, 1), "exit"),     // `to` is the exit
-        ((f, 1), (g, 1), "exit"),     // `from` is the exit
+        ((f, 0), (west, 0), "door"), // `to` holds the door (left unchanged: still refused)
+        ((f, 0), (east, 2), "door"), // `to` is the door's other face
+        ((west, 0), (f, 0), "door"), // `from` holds the door
+        ((f, 2), (f, 1), "exit"),    // `to` is the exit
+        ((f, 1), (g, 1), "exit"),    // `from` is the exit
     ] {
-        let err = s
-            .open_one_way_portal(from, to, EdgeKind::Door)
-            .unwrap_err();
+        let err = s.open_one_way_portal(from, to, EdgeKind::Door).unwrap_err();
         assert!(err.contains(what), "{from:?} -> {to:?}: {err}");
     }
     assert!(s.open_one_way_portal((99, 0), (f, 0), EdgeKind::Door).is_err());

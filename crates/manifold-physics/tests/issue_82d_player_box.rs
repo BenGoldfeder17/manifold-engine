@@ -10,8 +10,8 @@ use manifold_core::consts::{BODY_R, mat};
 use manifold_core::motion::{Body as MotionBody, try_move};
 use manifold_core::world::{EdgeKind, LevelMeta, Pose, World};
 use manifold_physics::{
-    CharacterMoveCmd, CharacterPhysics, ColliderShape, PhysicsWorld, PlayerProbe, RigidBody,
-    circle_box_contact_xy, step_character_physics_ex,
+    CharacterMoveCmd, CharacterPhysics, ColliderShape, PhysicsWorld, PlayerProbe, RigidBody, circle_box_contact_xy,
+    step_character_physics_ex,
 };
 
 const DT: f32 = 1.0 / 60.0;
@@ -24,10 +24,7 @@ const TOL: f32 = 1e-4;
 fn open_room() -> (World, Patch) {
     let mut b = WorldBuilder::new();
     let patch = b.euclidean_room(5, 5, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0);
-    let world = b.finish(LevelMeta {
-        spawn: Pose::new(patch.at(2, 2), 0.5, 0.5, 0.0),
-        ..LevelMeta::default()
-    });
+    let world = b.finish(LevelMeta { spawn: Pose::new(patch.at(2, 2), 0.5, 0.5, 0.0), ..LevelMeta::default() });
     (world, patch)
 }
 
@@ -103,8 +100,7 @@ fn contact_fn_cases() {
     assert!(close(d, 0.15, 1e-5), "d={d}");
     // Turned 45 degrees: a point on the rotated long axis, beyond the end.
     let (s45, c45) = std::f32::consts::FRAC_PI_4.sin_cos();
-    let (n, d) =
-        circle_box_contact_xy([c45, s45], 0.25, [0.0, 0.0], std::f32::consts::FRAC_PI_4, [0.9, 0.1]).unwrap();
+    let (n, d) = circle_box_contact_xy([c45, s45], 0.25, [0.0, 0.0], std::f32::consts::FRAC_PI_4, [0.9, 0.1]).unwrap();
     assert!(close(n[0], c45, 1e-5) && close(n[1], s45, 1e-5), "n={n:?}");
     assert!(close(d, 0.15, 1e-5), "d={d}");
     // Negative half sizes are taken as their absolute value.
@@ -171,22 +167,13 @@ fn two_rooms(c_edge: u8, flip: bool) -> (World, u32, u32) {
     let a = b.euclidean_room(1, 1, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0);
     let c = b.euclidean_room(1, 1, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0);
     b.link_ex(a.at(0, 0), 0, c.at(0, 0), c_edge, EdgeKind::Open, flip, 0.0);
-    let world = b.finish(LevelMeta {
-        spawn: Pose::new(a.at(0, 0), 0.5, 0.5, 0.0),
-        ..LevelMeta::default()
-    });
+    let world = b.finish(LevelMeta { spawn: Pose::new(a.at(0, 0), 0.5, 0.5, 0.0), ..LevelMeta::default() });
     (world, a.at(0, 0), c.at(0, 0))
 }
 
 fn one_box(cell: u32, x: f32, y: f32, yaw: f32) -> PhysicsWorld {
     let mut pw = PhysicsWorld::new();
-    pw.add_body(RigidBody::static_hitbox(
-        0,
-        None,
-        Pose::new(cell, x, y, yaw),
-        0.0,
-        boxed([0.3, 0.1, 0.5]),
-    ));
+    pw.add_body(RigidBody::static_hitbox(0, None, Pose::new(cell, x, y, yaw), 0.0, boxed([0.3, 0.1, 0.5])));
     pw
 }
 
@@ -216,14 +203,7 @@ fn box_through_a_portal_and_a_mirror() {
             a_yaw: yaw - FRAC_PI_2,
         },
         // Mirrored: A east to C west, flipped; (u, v) is (1 + u, 1 - v), a yaw t is -t.
-        GluingCase {
-            name: "mirrored",
-            c_edge: 2,
-            flip: true,
-            c_pt: [0.25, 0.4],
-            a_pt: [1.25, 0.6],
-            a_yaw: -yaw,
-        },
+        GluingCase { name: "mirrored", c_edge: 2, flip: true, c_pt: [0.25, 0.4], a_pt: [1.25, 0.6], a_yaw: -yaw },
     ];
     for GluingCase { name, c_edge, flip, c_pt, a_pt, a_yaw } in cases {
         let (world, a, c) = two_rooms(c_edge, flip);
@@ -268,10 +248,7 @@ fn support_from_a_box_two_cells_away() {
 fn open_room_7() -> (World, Patch) {
     let mut b = WorldBuilder::new();
     let patch = b.euclidean_room(7, 7, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0);
-    let world = b.finish(LevelMeta {
-        spawn: Pose::new(patch.at(0, 0), 0.5, 0.5, 0.0),
-        ..LevelMeta::default()
-    });
+    let world = b.finish(LevelMeta { spawn: Pose::new(patch.at(0, 0), 0.5, 0.5, 0.0), ..LevelMeta::default() });
     (world, patch)
 }
 
@@ -280,13 +257,7 @@ fn open_room_7() -> (World, Patch) {
 const HEDGE_C: [f32; 2] = [3.5, 3.5];
 
 fn hedge(patch: &Patch, half: [f32; 3]) -> RigidBody {
-    RigidBody::static_hitbox(
-        0,
-        Some("hedge".into()),
-        Pose::new(patch.at(3, 3), 0.5, 0.5, 0.0),
-        0.0,
-        boxed(half),
-    )
+    RigidBody::static_hitbox(0, Some("hedge".into()), Pose::new(patch.at(3, 3), 0.5, 0.5, 0.0), 0.0, boxed(half))
 }
 
 #[test]
@@ -305,15 +276,8 @@ fn long_box_end_blocks_three_cells_away() {
     // Walking west along the hedge's axis into its end: stopped at the end face, never popped
     // sideways.
     let mut pose = Pose::new(patch.at(6, 3), 0.7, 0.5, std::f32::consts::PI);
-    let mut phys = CharacterPhysics {
-        grounded: true,
-        ..CharacterPhysics::default()
-    };
-    let cmd = CharacterMoveCmd {
-        wish_vel_xy: [-2.0, 0.0],
-        radius: R,
-        ..CharacterMoveCmd::default()
-    };
+    let mut phys = CharacterPhysics { grounded: true, ..CharacterPhysics::default() };
+    let cmd = CharacterMoveCmd { wish_vel_xy: [-2.0, 0.0], radius: R, ..CharacterMoveCmd::default() };
     for frame in 0..240 {
         let (env, _) = pw.sample_player_environment(&world, pose, phys.z, R, H, DT);
         pose = step_character_physics_ex(&world, pose, &mut phys, &cmd, &env, DT).pose;
@@ -347,14 +311,7 @@ fn support_and_push_from_a_long_box_three_cells_away() {
         ));
         for _ in 0..30 {
             let probes: Vec<PlayerProbe> = player
-                .map(|pose| PlayerProbe {
-                    pose,
-                    z: 0.0,
-                    vel: [0.0; 3],
-                    radius: R,
-                    height: H,
-                    targetable: true,
-                })
+                .map(|pose| PlayerProbe { pose, z: 0.0, vel: [0.0; 3], radius: R, height: H, targetable: true })
                 .into_iter()
                 .collect();
             pw.step_players(&world, &probes, DT);
@@ -403,16 +360,8 @@ fn walk_past_low_box(y: f32) -> f32 {
     let (world, patch) = open_room();
     let mut pw = static_box(&patch, [0.6, 0.1, 0.1], 0.0);
     let mut pose = Pose::new(patch.at(1, 2), 0.2, y, 0.0);
-    let mut phys = CharacterPhysics {
-        z: 0.0,
-        grounded: true,
-        ..CharacterPhysics::default()
-    };
-    let cmd = CharacterMoveCmd {
-        wish_vel_xy: [2.0, 0.0],
-        radius: R,
-        ..CharacterMoveCmd::default()
-    };
+    let mut phys = CharacterPhysics { z: 0.0, grounded: true, ..CharacterPhysics::default() };
+    let cmd = CharacterMoveCmd { wish_vel_xy: [2.0, 0.0], radius: R, ..CharacterMoveCmd::default() };
     let mut max_z = phys.z;
     let mut frames = 0;
     while global(&patch, pose)[0] < BOX_C[0] + 1.3 {
@@ -452,14 +401,7 @@ fn crate_after(player: Option<Pose>, steps: usize) -> [f32; 2] {
     ));
     for _ in 0..steps {
         let probes: Vec<PlayerProbe> = player
-            .map(|pose| PlayerProbe {
-                pose,
-                z: 0.0,
-                vel: [0.0; 3],
-                radius: R,
-                height: H,
-                targetable: true,
-            })
+            .map(|pose| PlayerProbe { pose, z: 0.0, vel: [0.0; 3], radius: R, height: H, targetable: true })
             .into_iter()
             .collect();
         pw.step_players(&world, &probes, DT);
@@ -500,10 +442,7 @@ fn cylinders_are_unchanged() {
     ));
     let pose = Pose::new(cell, 0.75, 0.6, 0.3);
     let v0 = [-1.0f32, -0.3, 0.0];
-    let mut phys = CharacterPhysics {
-        vel: v0,
-        ..CharacterPhysics::default()
-    };
+    let mut phys = CharacterPhysics { vel: v0, ..CharacterPhysics::default() };
     let out = pw.separate_player_from_bodies(&world, pose, &mut phys, R, H);
 
     // The old circle rule, written out.
@@ -547,10 +486,7 @@ fn four_turn_loop() -> (World, u32, u32, RigidBody) {
     b.link(k, 1, l, 3, EdgeKind::Open);
     b.link(l, 2, m, 0, EdgeKind::Open);
     b.link(m, 3, n, 1, EdgeKind::Open);
-    let world = b.finish(LevelMeta {
-        spawn: Pose::new(a, 0.5, 0.5, 0.0),
-        ..LevelMeta::default()
-    });
+    let world = b.finish(LevelMeta { spawn: Pose::new(a, 0.5, 0.5, 0.0), ..LevelMeta::default() });
     let hedge = RigidBody::static_hitbox(
         2,
         Some("hedge".into()),
@@ -571,13 +507,7 @@ fn a_long_box_elsewhere_does_not_bring_bodies_through_a_loop() {
         0.0,
         ColliderShape::Cylinder { radius: 0.2, height: 1.8 },
     );
-    let crate_n = RigidBody::static_hitbox(
-        1,
-        None,
-        Pose::new(n, 0.5, 0.5, 0.0),
-        0.0,
-        boxed([0.3, 0.3, 0.35]),
-    );
+    let crate_n = RigidBody::static_hitbox(1, None, Pose::new(n, 0.5, 0.5, 0.0), 0.0, boxed([0.3, 0.3, 0.35]));
     let player = Pose::new(a, 0.6, 0.5, 0.0);
     for with_hedge in [false, true] {
         let mut pw = PhysicsWorld::new();
@@ -612,14 +542,7 @@ fn a_long_box_elsewhere_does_not_bring_bodies_through_a_loop() {
         ));
         for _ in 0..30 {
             let probes: Vec<PlayerProbe> = player
-                .map(|pose| PlayerProbe {
-                    pose,
-                    z: 0.0,
-                    vel: [0.0; 3],
-                    radius: BODY_R,
-                    height: H,
-                    targetable: true,
-                })
+                .map(|pose| PlayerProbe { pose, z: 0.0, vel: [0.0; 3], radius: BODY_R, height: H, targetable: true })
                 .into_iter()
                 .collect();
             pw.step_players(&world, &probes, DT);
@@ -646,10 +569,7 @@ fn an_ordinary_crate_elsewhere_does_not_widen_the_search() {
     b.link(a, 1, p, 3, EdgeKind::Open);
     b.link(p, 0, q, 2, EdgeKind::Open);
     b.link(q, 3, r, 1, EdgeKind::Open);
-    let world = b.finish(LevelMeta {
-        spawn: Pose::new(a, 0.5, 0.5, 0.0),
-        ..LevelMeta::default()
-    });
+    let world = b.finish(LevelMeta { spawn: Pose::new(a, 0.5, 0.5, 0.0), ..LevelMeta::default() });
     // An NPC-sized hitbox in R near its west side: in A's chart it is at x 1.2, inside K.
     let npc = RigidBody::static_hitbox(
         0,
@@ -658,13 +578,7 @@ fn an_ordinary_crate_elsewhere_does_not_widen_the_search() {
         0.0,
         ColliderShape::Cylinder { radius: 0.2, height: 1.8 },
     );
-    let crate_far = RigidBody::static_hitbox(
-        1,
-        None,
-        Pose::new(far, 0.5, 0.5, 0.0),
-        0.0,
-        boxed([0.4, 0.4, 0.4]),
-    );
+    let crate_far = RigidBody::static_hitbox(1, None, Pose::new(far, 0.5, 0.5, 0.0), 0.0, boxed([0.4, 0.4, 0.4]));
     let player = Pose::new(a, 0.85, 0.5, 0.0);
     for with_crate in [false, true] {
         let mut pw = PhysicsWorld::new();

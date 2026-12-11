@@ -81,7 +81,13 @@ fn shoot(ctx: &GpuContext, s: &GameSession, sprites: &[SpriteInst], name: &str) 
 }
 
 /// [`shoot`] at `size`.
-fn shoot_sized(ctx: &GpuContext, s: &GameSession, sprites: &[SpriteInst], name: &str, size: (u32, u32)) -> GBufferReadback {
+fn shoot_sized(
+    ctx: &GpuContext,
+    s: &GameSession,
+    sprites: &[SpriteInst],
+    name: &str,
+    size: (u32, u32),
+) -> GBufferReadback {
     let cfg = RenderConfig { upscale_mode: UpscaleMode::Bilinear, output_size: size, ..RenderConfig::default() };
     let mut r = Renderer::new(&ctx.device, &ctx.queue, &ctx.info, wgpu::TextureFormat::Rgba8Unorm, cfg);
     r.upload_cells(&ctx.device, &ctx.queue, &s.gpu_cells);
@@ -162,12 +168,19 @@ fn a_wall_behind_is_never_seen_through() {
     let through = g.samples.iter().filter(|p| p.surf != SURF_MISS && bp.contains(p.cell)).count();
     assert_eq!(through, 0, "samples of room B seen through the closed door");
     let share = sprite_share(&g);
-    let today: Vec<SpriteInst> = sprites
-        .iter()
-        .map(|sp| if sp.kind == sprite_kind::PLAYER_BODY { SpriteInst { owner: 0, near_skip: 0.65, ..*sp } } else { *sp })
-        .collect();
+    let today: Vec<SpriteInst> =
+        sprites
+            .iter()
+            .map(|sp| {
+                if sp.kind == sprite_kind::PLAYER_BODY { SpriteInst { owner: 0, near_skip: 0.65, ..*sp } } else { *sp }
+            })
+            .collect();
     let hidden = sprite_share(&shoot(&ctx, &s, &today, "38b_closed_door_near_today"));
-    eprintln!("closed door 0.6 behind: {:.2} % sprite samples ({:.2} % with today's rule)", share * 100.0, hidden * 100.0);
+    eprintln!(
+        "closed door 0.6 behind: {:.2} % sprite samples ({:.2} % with today's rule)",
+        share * 100.0,
+        hidden * 100.0
+    );
     assert!(share > 0.01, "the body is drawn with the camera pulled in ({:.3} %)", share * 100.0);
     assert!(hidden < share / 4.0, "today's rule would hide most of it ({hidden} vs {share})");
 }
@@ -228,10 +241,8 @@ fn the_body_is_in_frame_with_a_wall_half_a_cell_behind() {
     let sprites = s.build_visual_entities_for_view(0).1;
     let g = shoot_sized(&ctx, &s, &sprites, "38b_corridor_framed", (160, 90));
     let (w, h) = (g.width, g.height);
-    let body: Vec<(u32, u32)> = (0..h)
-        .flat_map(|y| (0..w).map(move |x| (x, y)))
-        .filter(|&(x, y)| g.at(x, y).surf == SURF_SPRITE)
-        .collect();
+    let body: Vec<(u32, u32)> =
+        (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).filter(|&(x, y)| g.at(x, y).surf == SURF_SPRITE).collect();
     let upper = body.iter().filter(|&&(_, y)| y < h / 2).count();
     let right = body.iter().filter(|&&(x, _)| x >= w / 2).count();
     eprintln!("{w}x{h}: {} body samples, {upper} in the upper half, {right} in the right half", body.len());

@@ -25,7 +25,9 @@ fn voices(audio: &AudioEngine) -> usize {
 fn palette_min_gap_follows_game_time_with_a_silent_engine() {
     let audio = AudioEngine::silent();
     audio
-        .with_center(|ac| ac.load_palette_toml("[sounds.zap]\nclips = [\"ui_click_confirm\"]\nmin_gap = 0.1\n", "test").unwrap())
+        .with_center(|ac| {
+            ac.load_palette_toml("[sounds.zap]\nclips = [\"ui_click_confirm\"]\nmin_gap = 0.1\n", "test").unwrap()
+        })
         .unwrap();
     let mut game = StandardGame::new("t", session_with_rules(Vec::new()));
     game.session.play_sound_event("zap", 1.0);

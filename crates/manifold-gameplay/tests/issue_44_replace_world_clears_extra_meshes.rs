@@ -22,7 +22,17 @@ fn registry() -> AssetRegistry {
     let mut pb = PartBuilder::new(0);
     pb.add_box([-0.1, -0.1, 0.0], [0.1, 0.1, 0.2], [0.8, 0.3, 0.2, 1.0], 0.6, 0.0);
     let nodes = vec![MeshNode::from_trs("root", None, [0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3])];
-    let block = MeshAsset::finish_full("test_block", "test", "test", CoordSpace::ManifoldZUp, nodes, vec![pb.finish()], vec![], vec![], 1.0);
+    let block = MeshAsset::finish_full(
+        "test_block",
+        "test",
+        "test",
+        CoordSpace::ManifoldZUp,
+        nodes,
+        vec![pb.finish()],
+        vec![],
+        vec![],
+        1.0,
+    );
     let mut reg = AssetRegistry::builtin_starter();
     reg.add_mesh(block, false).unwrap();
     reg

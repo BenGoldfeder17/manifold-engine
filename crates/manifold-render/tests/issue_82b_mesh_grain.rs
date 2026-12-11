@@ -48,7 +48,12 @@ fn quad(id: &str, textured: bool) -> MeshAsset {
         pb.set_texture(0);
         [1.0; 4]
     } else {
-        [COLOUR[0] as f32 / 255.0, COLOUR[1] as f32 / 255.0, COLOUR[2] as f32 / 255.0, 1.0]
+        [
+            COLOUR[0] as f32 / 255.0,
+            COLOUR[1] as f32 / 255.0,
+            COLOUR[2] as f32 / 255.0,
+            1.0,
+        ]
     };
     pb.add_quad_uv(
         [[0.0, 0.5, 0.0], [0.0, -0.5, 0.0], [0.0, -0.5, 1.0], [0.0, 0.5, 1.0]],
@@ -68,7 +73,17 @@ fn quad(id: &str, textured: bool) -> MeshAsset {
         vec![]
     };
     let nodes = vec![MeshNode::from_trs("root", None, [0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3])];
-    MeshAsset::finish_full(id, "test", "test", CoordSpace::ManifoldZUp, nodes, vec![pb.finish()], vec![], textures, QUAD)
+    MeshAsset::finish_full(
+        id,
+        "test",
+        "test",
+        CoordSpace::ManifoldZUp,
+        nodes,
+        vec![pb.finish()],
+        vec![],
+        textures,
+        QUAD,
+    )
 }
 
 /// Rendered albedo view and the two patches' top-left corners (textured, untextured).

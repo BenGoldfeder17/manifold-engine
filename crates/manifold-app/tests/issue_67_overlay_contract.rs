@@ -92,7 +92,8 @@ fn partial_upload_matches_full_upload() {
         });
         let _ = ui.render_rgba_cached(&c, size.0, size.1);
         let overlay = ui.cached_overlay().expect("overlay after render_rgba_cached").to_vec();
-        let base = FrameScene { world: Some(&world), camera, fog_density: 0.0, reset_history: true, ..FrameScene::default() };
+        let base =
+            FrameScene { world: Some(&world), camera, fog_density: 0.0, reset_history: true, ..FrameScene::default() };
         let scene_partial = if show_ui {
             FrameScene {
                 hud_overlay_rgba: Some(&overlay),
@@ -104,7 +105,8 @@ fn partial_upload_matches_full_upload() {
             base
         };
         let image_partial = partial.render_to_rgba8(&gpu.device, &gpu.queue, &scene_partial).0;
-        let base = FrameScene { world: Some(&world), camera, fog_density: 0.0, reset_history: true, ..FrameScene::default() };
+        let base =
+            FrameScene { world: Some(&world), camera, fog_density: 0.0, reset_history: true, ..FrameScene::default() };
         let scene_full = if show_ui { FrameScene { hud_overlay_rgba: Some(&overlay), ..base } } else { base };
         let image_full = full.render_to_rgba8(&gpu.device, &gpu.queue, &scene_full).0;
         assert_eq!(image_partial.len(), image_full.len(), "frame {i}: image sizes differ");

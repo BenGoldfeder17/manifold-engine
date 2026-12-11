@@ -77,11 +77,7 @@ fn rolling_body_stops_at_the_arrival_side() {
     });
     let b = pw.bodies.iter().find(|b| b.id == id).unwrap();
     assert!(min_x < 0.1, "the body reached the doorway, closest x = {min_x}");
-    assert!(
-        b.vel[0] >= 0.0,
-        "its velocity across the edge turned round or stopped: {:?}",
-        b.vel
-    );
+    assert!(b.vel[0] >= 0.0, "its velocity across the edge turned round or stopped: {:?}", b.vel);
 }
 
 #[test]

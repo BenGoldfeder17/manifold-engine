@@ -2,8 +2,8 @@
 //! per-frame list the session draws but never changes or saves in checkpoints.
 
 use manifold_assets::{
-    AnimChannel, AnimationClip, AssetRegistry, ChannelValues, CoordSpace, INST_FLAG_PORTAL_DUP, MeshAsset, MeshGpuFrame,
-    MeshNode, PartBuilder,
+    AnimChannel, AnimationClip, AssetRegistry, ChannelValues, CoordSpace, INST_FLAG_PORTAL_DUP, MeshAsset,
+    MeshGpuFrame, MeshNode, PartBuilder,
 };
 use manifold_core::builder::WorldBuilder;
 use manifold_core::consts::mat;
@@ -18,7 +18,17 @@ fn registry() -> AssetRegistry {
     let mut pb = PartBuilder::new(0);
     pb.add_box([-0.1, -0.1, 0.0], [0.1, 0.1, 0.2], [0.8, 0.3, 0.2, 1.0], 0.6, 0.0);
     let nodes = vec![MeshNode::from_trs("root", None, [0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3])];
-    let block = MeshAsset::finish_full("test_block", "test", "test", CoordSpace::ManifoldZUp, nodes, vec![pb.finish()], vec![], vec![], 1.0);
+    let block = MeshAsset::finish_full(
+        "test_block",
+        "test",
+        "test",
+        CoordSpace::ManifoldZUp,
+        nodes,
+        vec![pb.finish()],
+        vec![],
+        vec![],
+        1.0,
+    );
     let mut reg = AssetRegistry::builtin_starter();
     reg.add_mesh(block, false).unwrap();
     reg
@@ -132,10 +142,27 @@ fn two_clip_mesh() -> MeshAsset {
         MeshNode::from_trs("body", Some(0), [0.0; 3], id, [1.0; 3]),
     ];
     let clip = |name: &str, a: [f32; 3], b: [f32; 3]| {
-        AnimationClip::named(name, 1.0, vec![AnimChannel::linear(1, vec![0.0, 1.0], ChannelValues::Translation(vec![a, b]))])
+        AnimationClip::named(
+            name,
+            1.0,
+            vec![AnimChannel::linear(1, vec![0.0, 1.0], ChannelValues::Translation(vec![a, b]))],
+        )
     };
-    let clips = vec![clip("lift", [0.0, 0.0, 0.5], [0.0, 0.0, 0.5]), clip("slide", [0.0; 3], [0.6, 0.0, 0.0])];
-    MeshAsset::finish_full("two_clip", "test", "test", CoordSpace::ManifoldZUp, nodes, vec![pb.finish()], clips, vec![], 1.0)
+    let clips = vec![
+        clip("lift", [0.0, 0.0, 0.5], [0.0, 0.0, 0.5]),
+        clip("slide", [0.0; 3], [0.6, 0.0, 0.0]),
+    ];
+    MeshAsset::finish_full(
+        "two_clip",
+        "test",
+        "test",
+        CoordSpace::ManifoldZUp,
+        nodes,
+        vec![pb.finish()],
+        clips,
+        vec![],
+        1.0,
+    )
 }
 
 #[test]

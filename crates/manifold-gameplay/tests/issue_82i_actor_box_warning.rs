@@ -31,40 +31,25 @@ y = 6.0
 half_extents = {half_extents}
 "#
     );
-    let world = LevelBlueprint::from_toml_str(&toml)
-        .expect("the blueprint parses")
-        .compile()
-        .expect("the blueprint compiles");
+    let world =
+        LevelBlueprint::from_toml_str(&toml).expect("the blueprint parses").compile().expect("the blueprint compiles");
     GameSession::new(world, AssetRegistry::empty(), PostProfile::CleanModern)
 }
 
 fn warnings_about<'a>(s: &'a GameSession, id: &str) -> Vec<&'a String> {
-    s.setup_warnings
-        .iter()
-        .filter(|w| w.contains(&format!("actor '{id}'")))
-        .collect()
+    s.setup_warnings.iter().filter(|w| w.contains(&format!("actor '{id}'"))).collect()
 }
 
 fn shape_of(s: &GameSession, id: &str) -> ColliderShape {
     let actor = s.actors.iter().find(|a| a.id == id).expect("actor exists");
-    s.physics
-        .body(actor.body_id.expect("actor has a body"))
-        .expect("body exists")
-        .shape
+    s.physics.body(actor.body_id.expect("actor has a body")).expect("body exists").shape
 }
 
 #[test]
 fn oversize_actor_box_is_warned_once() {
     // Half diagonal 5.0 cells: 5.18 with the player's radius, past the 4.95 limit.
     let mut s = session("[4.0, 3.0, 0.5]");
-    let def = s
-        .world
-        .meta
-        .actors
-        .iter()
-        .find(|d| d.id == "wall")
-        .expect("the level actor's definition")
-        .clone();
+    let def = s.world.meta.actors.iter().find(|d| d.id == "wall").expect("the level actor's definition").clone();
     let mut second = def;
     second.id = "wall_b".into();
     s.spawn_actor_from_def(&second);

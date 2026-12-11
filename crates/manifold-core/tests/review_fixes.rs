@@ -4,17 +4,11 @@ use manifold_core::consts::{BODY_H, BODY_R, EYE};
 use manifold_core::{Body, LevelBlueprint, Surf, World, march, try_move, validate};
 
 fn body() -> Body {
-    Body {
-        radius: BODY_R,
-        height: BODY_H,
-    }
+    Body { radius: BODY_R, height: BODY_H }
 }
 
 fn compile(src: &str) -> World {
-    LevelBlueprint::from_toml_str(src)
-        .expect("parse")
-        .compile()
-        .expect("compile")
+    LevelBlueprint::from_toml_str(src).expect("parse").compile().expect("compile")
 }
 
 /// Walk straight along `dir` (unit, chart of the start cell) in small steps; returns final (cell, p).
@@ -377,9 +371,7 @@ depth = 1
 
 #[test]
 fn door_on_an_unconnected_wall_is_an_error() {
-    let e = compile_err(&format!(
-        "{REF_BASE}\n[[doors]]\nid = \"d1\"\nroom = \"a\"\nside = \"east\"\n"
-    ));
+    let e = compile_err(&format!("{REF_BASE}\n[[doors]]\nid = \"d1\"\nroom = \"a\"\nside = \"east\"\n"));
     assert!(e.contains("d1"), "{e}");
 }
 

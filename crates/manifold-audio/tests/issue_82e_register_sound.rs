@@ -114,7 +114,13 @@ fn refuses_invalid_clips() {
     inf.samples_left[7] = f32::INFINITY;
     let zero_rate = AudioClip { samples_left: vec![0.1; 100], samples_right: vec![0.1; 100], sample_rate: 0 };
     let empty = AudioClip::from_mono(Vec::new(), SR);
-    for (slug, clip) in [("", sine(220.0, 0.1)), ("game_empty", empty), ("game_nan", nan), ("game_inf", inf), ("game_zero_rate", zero_rate)] {
+    for (slug, clip) in [
+        ("", sine(220.0, 0.1)),
+        ("game_empty", empty),
+        ("game_nan", nan),
+        ("game_inf", inf),
+        ("game_zero_rate", zero_rate),
+    ] {
         let mut ac = center();
         let n = ac.entries().len();
         let id = ac.register_sound(slug, clip, AudioBus::Sfx, false);

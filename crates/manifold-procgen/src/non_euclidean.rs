@@ -2,9 +2,7 @@
 //! cylindrical corridors, pocket kiosks (bigger on the inside), asymmetric bypasses,
 //! endless ramps, and order-5 hyperbolic halls.
 
-use manifold_core::builder::{
-    Anchor, AnchorKind, Patch, Piece, PieceFn, PieceParams, Port, WorldBuilder,
-};
+use manifold_core::builder::{Anchor, AnchorKind, Patch, Piece, PieceFn, PieceParams, Port, WorldBuilder};
 use manifold_core::consts::decor;
 use manifold_core::rng::Rng;
 use manifold_core::world::{EdgeKind, Light, Plane, Pose};
@@ -24,11 +22,7 @@ pub fn pieces() -> Vec<(&'static str, PieceFn)> {
 /// Five (or, at high `twist`, six) quadrants meeting around a single central structural pillar
 /// ("Five Right Turns"). Use [`cone_room_sheets`] to choose any count from 3 to 8.
 pub fn cone_room(b: &mut WorldBuilder, rng: &mut Rng, params: &PieceParams) -> Piece {
-    let sheets: usize = if params.twist > 0.75 && rng.chance(0.4) {
-        6
-    } else {
-        5
-    };
+    let sheets: usize = if params.twist > 0.75 && rng.chance(0.4) { 6 } else { 5 };
     cone_room_sheets(b, params, sheets)
 }
 
@@ -73,10 +67,7 @@ pub fn cone_room_sheets(b: &mut WorldBuilder, params: &PieceParams, sheets: usiz
 
     let mut ports = Vec::new();
     for q in quadrants.iter().take(4.min(sheets)) {
-        ports.push(Port {
-            cell: q.at(arm - 1, arm - 1),
-            edge: 0,
-        });
+        ports.push(Port { cell: q.at(arm - 1, arm - 1), edge: 0 });
     }
 
     let anchors = vec![
@@ -92,13 +83,7 @@ pub fn cone_room_sheets(b: &mut WorldBuilder, params: &PieceParams, sheets: usiz
         },
     ];
 
-    Piece {
-        name: "cone_room".into(),
-        first,
-        count: (sheets as u32) * arm * arm,
-        ports,
-        anchors,
-    }
+    Piece { name: "cone_room".into(), first, count: (sheets as u32) * arm * arm, ports, anchors }
 }
 
 /// Orientation-reversing Möbius loop: walk down the hall and return to the start room mirror-flipped!
@@ -125,16 +110,7 @@ pub fn mobius_corridor(b: &mut WorldBuilder, _rng: &mut Rng, params: &PieceParam
         }
     }
 
-    let ports = vec![
-        Port {
-            cell: hub.at(0, 1),
-            edge: 2,
-        },
-        Port {
-            cell: hub.at(1, 0),
-            edge: 3,
-        },
-    ];
+    let ports = vec![Port { cell: hub.at(0, 1), edge: 2 }, Port { cell: hub.at(1, 0), edge: 3 }];
 
     let anchors = vec![
         Anchor {
@@ -149,13 +125,7 @@ pub fn mobius_corridor(b: &mut WorldBuilder, _rng: &mut Rng, params: &PieceParam
         },
     ];
 
-    Piece {
-        name: "mobius_corridor".into(),
-        first,
-        count: 9 + hall_len,
-        ports,
-        anchors,
-    }
+    Piece { name: "mobius_corridor".into(), first, count: 9 + hall_len, ports, anchors }
 }
 
 /// Self-wrapping cylindrical corridor: look straight ahead to see your own back down an infinite hall.
@@ -175,14 +145,8 @@ pub fn loop_corridor(b: &mut WorldBuilder, _rng: &mut Rng, params: &PieceParams)
     }
 
     let ports = vec![
-        Port {
-            cell: hall.at(0, 0),
-            edge: 3,
-        },
-        Port {
-            cell: hall.at(len / 2, 0),
-            edge: 1,
-        },
+        Port { cell: hall.at(0, 0), edge: 3 },
+        Port { cell: hall.at(len / 2, 0), edge: 1 },
     ];
 
     let anchors = vec![
@@ -198,13 +162,7 @@ pub fn loop_corridor(b: &mut WorldBuilder, _rng: &mut Rng, params: &PieceParams)
         },
     ];
 
-    Piece {
-        name: "loop_corridor".into(),
-        first,
-        count: len,
-        ports,
-        anchors,
-    }
+    Piece { name: "loop_corridor".into(), first, count: len, ports, anchors }
 }
 
 /// TARDIS-style 1-cell kiosk standing inside a 5x5 room whose door opens into a 5x3 pocket chamber.
@@ -241,22 +199,10 @@ pub fn pocket_kiosk(b: &mut WorldBuilder, _rng: &mut Rng, params: &PieceParams) 
     }
 
     let ports = vec![
-        Port {
-            cell: outer.at(0, 2),
-            edge: 2,
-        },
-        Port {
-            cell: outer.at(4, 2),
-            edge: 0,
-        },
-        Port {
-            cell: outer.at(2, 4),
-            edge: 1,
-        },
-        Port {
-            cell: outer.at(2, 0),
-            edge: 3,
-        },
+        Port { cell: outer.at(0, 2), edge: 2 },
+        Port { cell: outer.at(4, 2), edge: 0 },
+        Port { cell: outer.at(2, 4), edge: 1 },
+        Port { cell: outer.at(2, 0), edge: 3 },
     ];
 
     let anchors = vec![
@@ -272,13 +218,7 @@ pub fn pocket_kiosk(b: &mut WorldBuilder, _rng: &mut Rng, params: &PieceParams) 
         },
     ];
 
-    Piece {
-        name: "pocket_kiosk".into(),
-        first,
-        count: 25 + 15,
-        ports,
-        anchors,
-    }
+    Piece { name: "pocket_kiosk".into(), first, count: 25 + 15, ports, anchors }
 }
 
 /// Two parallel hallways between the same two foyers: 2 cells along one side, 8+ cells along the other!
@@ -298,13 +238,7 @@ pub fn asymmetric_bypass(b: &mut WorldBuilder, _rng: &mut Rng, params: &PiecePar
 
     // North connection (`y = 2`): `long_len` cells long between the exact same foyers!
     b.link(west_foyer.at(1, 2), 0, long_hall.at(0, 0), 2, EdgeKind::Open);
-    b.link(
-        long_hall.at(long_len - 1, 0),
-        0,
-        east_foyer.at(0, 2),
-        2,
-        EdgeKind::Open,
-    );
+    b.link(long_hall.at(long_len - 1, 0), 0, east_foyer.at(0, 2), 2, EdgeKind::Open);
 
     for cid in first..b.len() {
         if (cid - first).is_multiple_of(2) {
@@ -313,14 +247,8 @@ pub fn asymmetric_bypass(b: &mut WorldBuilder, _rng: &mut Rng, params: &PiecePar
     }
 
     let ports = vec![
-        Port {
-            cell: west_foyer.at(0, 1),
-            edge: 2,
-        },
-        Port {
-            cell: east_foyer.at(1, 1),
-            edge: 0,
-        },
+        Port { cell: west_foyer.at(0, 1), edge: 2 },
+        Port { cell: east_foyer.at(1, 1), edge: 0 },
     ];
 
     let anchors = vec![
@@ -336,13 +264,7 @@ pub fn asymmetric_bypass(b: &mut WorldBuilder, _rng: &mut Rng, params: &PiecePar
         },
     ];
 
-    Piece {
-        name: "asymmetric_bypass".into(),
-        first,
-        count: 6 + 6 + 2 + long_len,
-        ports,
-        anchors,
-    }
+    Piece { name: "asymmetric_bypass".into(), first, count: 6 + 6 + 2 + long_len, ports, anchors }
 }
 
 /// Penrose-style endless descending ramp that continuously slopes downward yet arrives back at its top.
@@ -370,26 +292,12 @@ pub fn endless_ramp(b: &mut WorldBuilder, _rng: &mut Rng, params: &PieceParams) 
         // `run[i]` east (at floor height `3 * drop_per_cell = -0.42`) enters `landings[(i+1)%4]` north (floor height 0)
         // using portal lift `dz = +0.42` so the floor meets flush with zero step!
         let next_landing = &landings[(i + 1) % 4];
-        b.link_ex(
-            run.at(2, 0),
-            0,
-            next_landing.at(1, 1),
-            1,
-            EdgeKind::Open,
-            false,
-            -3.0 * drop_per_cell,
-        );
+        b.link_ex(run.at(2, 0), 0, next_landing.at(1, 1), 1, EdgeKind::Open, false, -3.0 * drop_per_cell);
     }
 
     let ports = vec![
-        Port {
-            cell: landings[0].at(0, 1),
-            edge: 2,
-        },
-        Port {
-            cell: landings[2].at(0, 1),
-            edge: 2,
-        },
+        Port { cell: landings[0].at(0, 1), edge: 2 },
+        Port { cell: landings[2].at(0, 1), edge: 2 },
     ];
 
     let anchors = vec![
@@ -405,13 +313,7 @@ pub fn endless_ramp(b: &mut WorldBuilder, _rng: &mut Rng, params: &PieceParams) 
         },
     ];
 
-    Piece {
-        name: "endless_ramp".into(),
-        first,
-        count: 4 * 4 + 4 * 3,
-        ports,
-        anchors,
-    }
+    Piece { name: "endless_ramp".into(), first, count: 4 * 4 + 4 * 3, ports, anchors }
 }
 
 /// Order-5 hyperbolic hall patch (`{4, 5}` square tiling: 5 rooms meet around every interior vertex!).
@@ -424,7 +326,7 @@ pub fn hyperbolic_hall(b: &mut WorldBuilder, _rng: &mut Rng, params: &PieceParam
     let center = b.add_cell();
     b.cell_mut(center).light = Light::On;
 
-    let cardinals: [ _; 4 ] = std::array::from_fn(|e| {
+    let cardinals: [_; 4] = std::array::from_fn(|e| {
         let c = b.add_cell();
         b.link(center, e as u8, c, ((e + 2) % 4) as u8, EdgeKind::Open);
         c
@@ -445,27 +347,12 @@ pub fn hyperbolic_hall(b: &mut WorldBuilder, _rng: &mut Rng, params: &PieceParam
         // `prev_card` leaves `center` along direction `(k+3)%4`; its CCW side towards corner `k` is edge `k`.
         b.link(prev_card, k as u8, w_a, ((k + 2) % 4) as u8, EdgeKind::Open);
         // `w_a` turns around corner `k` via edge `(k+1)%4` into `w_b` edge `(k+2)%4`.
-        b.link(
-            w_a,
-            ((k + 1) % 4) as u8,
-            w_b,
-            ((k + 2) % 4) as u8,
-            EdgeKind::Open,
-        );
+        b.link(w_a, ((k + 1) % 4) as u8, w_b, ((k + 2) % 4) as u8, EdgeKind::Open);
         // `w_b` closes the 5-cell ring around corner `k` into `next_card` edge `(k+3)%4`!
-        b.link(
-            w_b,
-            ((k + 1) % 4) as u8,
-            next_card,
-            ((k + 3) % 4) as u8,
-            EdgeKind::Open,
-        );
+        b.link(w_b, ((k + 1) % 4) as u8, next_card, ((k + 3) % 4) as u8, EdgeKind::Open);
 
         b.pillar(center, k as u8);
-        outer_ports.push(Port {
-            cell: next_card,
-            edge: k as u8,
-        });
+        outer_ports.push(Port { cell: next_card, edge: k as u8 });
     }
 
     let anchors = vec![
@@ -481,11 +368,5 @@ pub fn hyperbolic_hall(b: &mut WorldBuilder, _rng: &mut Rng, params: &PieceParam
         },
     ];
 
-    Piece {
-        name: "hyperbolic_hall".into(),
-        first,
-        count: 1 + 4 + 8,
-        ports: outer_ports,
-        anchors,
-    }
+    Piece { name: "hyperbolic_hall".into(), first, count: 1 + 4 + 8, ports: outer_ports, anchors }
 }

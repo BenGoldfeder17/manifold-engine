@@ -58,16 +58,16 @@ fn flag_set_on_every_copy() {
         let on = frame(placement(true, highlighted));
         let off = frame(placement(false, highlighted));
         assert!(off.instances.len() >= 2, "the box is copied across the edge: {} instances", off.instances.len());
-        assert!(
-            off.instances.iter().any(|i| i.meta[2] & INST_FLAG_PORTAL_DUP != 0),
-            "one instance is a portal copy"
-        );
+        assert!(off.instances.iter().any(|i| i.meta[2] & INST_FLAG_PORTAL_DUP != 0), "one instance is a portal copy");
         assert!(
             off.instances.iter().all(|i| i.meta[2] & INST_FLAG_NO_SHADOW != 0),
             "every instance of a no-shadow placement is flagged: {:?}",
             off.instances.iter().map(|i| i.meta[2]).collect::<Vec<_>>()
         );
-        assert!(on.instances.iter().all(|i| i.meta[2] & INST_FLAG_NO_SHADOW == 0), "no instance of a shadow caster is flagged");
+        assert!(
+            on.instances.iter().all(|i| i.meta[2] & INST_FLAG_NO_SHADOW == 0),
+            "no instance of a shadow caster is flagged"
+        );
 
         // Otherwise the frames are the same: instances, cells, transforms and the other flags.
         assert_eq!(on.instances.len(), off.instances.len());

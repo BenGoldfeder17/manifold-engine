@@ -56,12 +56,24 @@ fn frame_of(tri_counts: &[usize]) -> MeshGpuFrame {
 fn assert_indices_valid(frame: &MeshGpuFrame) {
     for inst in &frame.instances {
         let (root, count) = (inst.bvh_root as usize, inst.meta[1] as usize);
-        assert!(root + count <= frame.nodes.len(), "mesh {}: nodes {root}..{} of {}", inst.meta[0], root + count, frame.nodes.len());
+        assert!(
+            root + count <= frame.nodes.len(),
+            "mesh {}: nodes {root}..{} of {}",
+            inst.meta[0],
+            root + count,
+            frame.nodes.len()
+        );
         for n in &frame.nodes[root..root + count] {
             let leaf = (n.leaf_info >> 24) as usize;
             if leaf > 0 {
                 let first = (n.leaf_info & 0x00FF_FFFF) as usize;
-                assert!(first + leaf <= frame.tris.len(), "mesh {}: leaf triangles {first}..{} of {}", inst.meta[0], first + leaf, frame.tris.len());
+                assert!(
+                    first + leaf <= frame.tris.len(),
+                    "mesh {}: leaf triangles {first}..{} of {}",
+                    inst.meta[0],
+                    first + leaf,
+                    frame.tris.len()
+                );
             }
         }
         assert!(inst.meta[3] as usize <= frame.tris.len());
@@ -136,7 +148,8 @@ fn shared_poses_stay_with_their_first_placement() {
     let room = b.euclidean_room(3, 1, 0.0, CEIL, mat::WHITE_TILE, mat::PLASTER, mat::CEIL_TILE, true, 0);
     let world = b.finish(LevelMeta::default());
     let cells: Vec<CellId> = (0..3).map(|x| room.at(x, 0)).collect();
-    let at = |id, k: usize| MeshPlacement { mesh_id: id, pose: Pose::new(cells[k], 0.5, 0.5, 0.0), ..Default::default() };
+    let at =
+        |id, k: usize| MeshPlacement { mesh_id: id, pose: Pose::new(cells[k], 0.5, 0.5, 0.0), ..Default::default() };
     // X, Y, X: the third placement shares the first one's posed BVH, which comes first in the frame.
     let full = reg.build_gpu_frame(&world, &[at("x_block", 0), at("y_block", 1), at("x_block", 2)]);
     assert_eq!(full.instances.len(), 3, "the blocks sit in their cells' middle: no portal copies");

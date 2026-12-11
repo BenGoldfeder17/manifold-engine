@@ -12,8 +12,8 @@ use manifold_core::gpu::{LightBake, pack_cells};
 use manifold_core::view::Camera;
 use manifold_core::world::World;
 use manifold_render::{
-    BackendPreference, DebugView, FrameScene, GpuContext, RayQuality, RenderConfig, Renderer,
-    UpscaleMode, create_headless_context,
+    BackendPreference, DebugView, FrameScene, GpuContext, RayQuality, RenderConfig, Renderer, UpscaleMode,
+    create_headless_context,
 };
 
 const W: u32 = 640;
@@ -94,7 +94,14 @@ fn cell_at(world: &World, x: u32, y: u32) -> u32 {
 
 /// Camera in room cell `(cx, cy)` at local `pos`, looking east (`yaw` 0), level.
 fn camera(world: &World, cx: u32, cy: u32, pos: [f32; 3]) -> Camera {
-    Camera { cell: cell_at(world, cx, cy), pos, yaw: 0.0, pitch: 0.0, fov_y: FOV_Y_DEG.to_radians(), ..Camera::default() }
+    Camera {
+        cell: cell_at(world, cx, cy),
+        pos,
+        yaw: 0.0,
+        pitch: 0.0,
+        fov_y: FOV_Y_DEG.to_radians(),
+        ..Camera::default()
+    }
 }
 
 /// Renderer for the albedo view of `world`.
@@ -119,7 +126,14 @@ fn render(ctx: &GpuContext, reg: &AssetRegistry, world: &World, camera: Camera, 
 }
 
 /// One frame of `r` (overrides already uploaded) from `camera`.
-fn frame(ctx: &GpuContext, r: &mut Renderer, reg: &AssetRegistry, world: &World, camera: Camera, name: &str) -> Vec<u8> {
+fn frame(
+    ctx: &GpuContext,
+    r: &mut Renderer,
+    reg: &AssetRegistry,
+    world: &World,
+    camera: Camera,
+    name: &str,
+) -> Vec<u8> {
     let frame = reg.build_gpu_frame(world, &[]);
     let scene = FrameScene {
         world: Some(world),
@@ -163,7 +177,13 @@ fn distant_floor_is_averaged_not_aliased() {
     // 24 cells east-west, 3 north-south; one-texel black / white checker on the floor.
     let w = room(24, 3);
     let mut reg = AssetRegistry::builtin_starter();
-    override_material(&mut reg, FLOOR, layer(|x, y| grey(if (x + y) % 2 == 0 { 0 } else { 255 })), layer(|_, _| ORM_PLAIN), 1.0);
+    override_material(
+        &mut reg,
+        FLOOR,
+        layer(|x, y| grey(if (x + y) % 2 == 0 { 0 } else { 255 })),
+        layer(|_, _| ORM_PLAIN),
+        1.0,
+    );
     // Eye 0.3 cells above the floor in the middle row, looking along the room.
     let (eye, depth) = (0.3f32, 12.0f32);
     let img = render(&ctx, &reg, &w, camera(&w, 0, 1, [0.5, 0.5, eye]), "distant_floor");
@@ -188,7 +208,13 @@ fn close_up_is_bilinear() {
     // 8x8-texel squares; eye 0.1 cells from it.
     let w = room(1, 1);
     let mut reg = AssetRegistry::builtin_starter();
-    override_material(&mut reg, WALL, layer(|x, y| grey(if (x / 8 + y / 8) % 2 == 0 { 0 } else { 255 })), layer(|_, _| ORM_PLAIN), 1.0);
+    override_material(
+        &mut reg,
+        WALL,
+        layer(|x, y| grey(if (x / 8 + y / 8) % 2 == 0 { 0 } else { 255 })),
+        layer(|_, _| ORM_PLAIN),
+        1.0,
+    );
     let img = render(&ctx, &reg, &w, camera(&w, 0, 0, [0.9 - WALL_T, 0.5, 0.6]), "close_up");
     // About 32 texels (4 squares) across the 640-pixel row: every square edge is a ramp of
     // about 20 pixels with filtering, a step without.
@@ -199,7 +225,10 @@ fn close_up_is_bilinear() {
     eprintln!("close-up: range {lo:.0}..{hi:.0}, {edges} edges, {between} pixels between the two colours");
     assert!(hi - lo > 150.0, "the close-up checker lost its contrast: {lo:.0}..{hi:.0}");
     assert!(edges >= 2, "the scanline crosses only {edges} square edges");
-    assert!(between >= 12, "square edges are not filtered: {between} pixels between the two colours over {edges} edges");
+    assert!(
+        between >= 12,
+        "square edges are not filtered: {between} pixels between the two colours over {edges} edges"
+    );
 }
 
 /// Distance from the eye at x = 0.5 of the corridor's first cell to its end wall's face.
@@ -212,7 +241,13 @@ fn stripes_across_a_cell(ctx: &GpuContext, scale: f32, name: &str) -> usize {
     // Corridor 4 cells east, 1 wide.
     let w = room(4, 1);
     let mut reg = AssetRegistry::builtin_starter();
-    override_material(&mut reg, WALL, layer(|x, _| grey(if x < 128 { 0 } else { 255 })), layer(|_, _| ORM_PLAIN), scale);
+    override_material(
+        &mut reg,
+        WALL,
+        layer(|x, _| grey(if x < 128 { 0 } else { 255 })),
+        layer(|_, _| ORM_PLAIN),
+        scale,
+    );
     let img = render(ctx, &reg, &w, camera(&w, 0, 0, [0.5, 0.5, 0.6]), name);
     let (left, right) = (column(0.4, END_WALL), column(-0.4, END_WALL));
     let row: Vec<bool> = (left..=right).map(|x| luma(&img, x, H / 2) > 127.5).collect();
@@ -266,14 +301,24 @@ fn override_frame_time() {
             for slug in [FLOOR, WALL, "ceil_tile"] {
                 let slot = reg.materials.iter().find(|m| m.slug == slug).unwrap().id as usize;
                 reg.custom_pbr_slots[slot] = reg.custom_pbr_layers.len() as u32;
-                reg.custom_pbr_layers.extend([layer(detail), layer(|_, _| [128, 128, 255, 255]), layer(|_, _| ORM_PLAIN)]);
+                reg.custom_pbr_layers.extend([
+                    layer(detail),
+                    layer(|_, _| [128, 128, 255, 255]),
+                    layer(|_, _| ORM_PLAIN),
+                ]);
                 reg.custom_pbr_emissive[slot] = [0.0, 0.0, 0.0, 1.0];
             }
         }
         let cfg = RenderConfig { quality: RayQuality::High, output_size: size, ..RenderConfig::default() };
         let mut r = Renderer::new(&ctx.device, &ctx.queue, &ctx.info, wgpu::TextureFormat::Rgba8Unorm, cfg);
         r.upload_cells(&ctx.device, &ctx.queue, &pack_cells(&w, &LightBake::flat(w.len(), 0.35)));
-        r.upload_custom_pbr_materials(&ctx.device, &ctx.queue, &reg.custom_pbr_layers, &reg.custom_pbr_slots, &reg.custom_pbr_emissive);
+        r.upload_custom_pbr_materials(
+            &ctx.device,
+            &ctx.queue,
+            &reg.custom_pbr_layers,
+            &reg.custom_pbr_slots,
+            &reg.custom_pbr_emissive,
+        );
         let frame = reg.build_gpu_frame(&w, &[]);
         let target = ctx.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("issue55-timing"),
@@ -291,7 +336,14 @@ fn override_frame_time() {
             for f in 0..n {
                 // Turn slowly so every frame sees floor, walls and ceiling from a new angle.
                 let cam = Camera { yaw: f as f32 * 0.01, pitch: -0.2, ..camera(&w, 5, 5, [0.5, 0.5, 0.6]) };
-                let scene = FrameScene { world: Some(&w), camera: cam, meshes: Some(&frame), fog_density: 0.0, reset_history: f == 0, ..FrameScene::default() };
+                let scene = FrameScene {
+                    world: Some(&w),
+                    camera: cam,
+                    meshes: Some(&frame),
+                    fog_density: 0.0,
+                    reset_history: f == 0,
+                    ..FrameScene::default()
+                };
                 let mut enc = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
                 r.render_frame(&ctx.device, &ctx.queue, &mut enc, &view, &scene);
                 ctx.queue.submit([enc.finish()]);
@@ -303,7 +355,12 @@ fn override_frame_time() {
         run(frames)
     };
     for round in 0..3 {
-        let (with, without) = if round % 2 == 0 { (time(true), time(false)) } else { let n = time(false); (time(true), n) };
+        let (with, without) = if round % 2 == 0 {
+            (time(true), time(false))
+        } else {
+            let n = time(false);
+            (time(true), n)
+        };
         eprintln!("round {round}: overridden {with:.2} ms/frame, procedural {without:.2} ms/frame");
     }
 }
@@ -330,7 +387,10 @@ fn an_upload_without_overrides_clears_them() {
     eprintln!("floor with the override {red:?}, after clearing {tile:?}");
     assert!(red[0] > 200 && red[1] < 50 && red[2] < 50, "the override is not on the floor: {red:?}");
     // The procedural white tile is a nearly neutral grey (about [112, 117, 125] here), not red.
-    assert!(tile[0].abs_diff(tile[1]) < 40 && tile[1] > 60 && tile[2] > 60, "the override stayed after clearing: {tile:?}");
+    assert!(
+        tile[0].abs_diff(tile[1]) < 40 && tile[1] > 60 && tile[2] > 60,
+        "the override stayed after clearing: {tile:?}"
+    );
 }
 
 #[test]

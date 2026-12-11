@@ -6,8 +6,7 @@ use manifold_audio::AudioEngine;
 use manifold_core::view::{PostProfile, SoundAt, SoundKind, hear};
 use manifold_core::world::{EdgeKind, EventRuleDef, NpcSpawnDef, Pose, RuleAction};
 use manifold_gameplay::{
-    AudioEmitterDef, GameEvent, GameSession, LevelManager, ManagedGame, ManifoldGame, PlayerInput,
-    StandardGame,
+    AudioEmitterDef, GameEvent, GameSession, LevelManager, ManagedGame, ManifoldGame, PlayerInput, StandardGame,
 };
 
 /// A score over the built-in (synthesized) music tracks, so it works with `AudioEngine::silent()`.
@@ -178,9 +177,7 @@ fn emitters_are_heard_through_portals_and_fade_with_distance() {
     let world = starter_non_euclidean_blueprint().compile().unwrap();
     // A mirror (flip) portal: put the player on one side and the emitter on the other.
     let (from, to) = (0..world.len() as u32)
-        .find_map(|c| {
-            world.cell(c).edges.iter().find(|e| e.flip && e.kind != EdgeKind::Wall).map(|e| (c, e.to))
-        })
+        .find_map(|c| world.cell(c).edges.iter().find(|e| e.flip && e.kind != EdgeKind::Wall).map(|e| (c, e.to)))
         .expect("the non-Euclidean starter has a mirror portal");
     let mut session = GameSession::new(world, AssetRegistry::builtin_starter(), PostProfile::CleanModern);
     session.player.pose = Pose::new(from, 0.5, 0.5, 0.0);

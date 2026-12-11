@@ -9,8 +9,7 @@ mod asset_cmd;
 mod audio_cmd;
 
 use manifold_assets::{
-    AssetRegistry, AtlasImage, bake_starter_content, starter_euclidean_blueprint,
-    starter_non_euclidean_blueprint,
+    AssetRegistry, AtlasImage, bake_starter_content, starter_euclidean_blueprint, starter_non_euclidean_blueprint,
 };
 use manifold_audio::AudioCenter;
 use manifold_core::blueprint::LevelBlueprint;
@@ -20,9 +19,8 @@ use manifold_core::world::World;
 use manifold_gameplay::{GameEvent, GameSession, LevelManager, PlayerInput, ViewMode};
 use manifold_procgen::{ComposeConfig, LevelArchetype, compose_level};
 use manifold_render::{
-    BackendPreference, DebugView, FrameScene, QualityPreset, RayQuality, RenderConfig, Renderer,
-    UpscaleMode, create_headless_context, enumerate_adapters, render_cpu_preview_png,
-    render_unfolded_map_png,
+    BackendPreference, DebugView, FrameScene, QualityPreset, RayQuality, RenderConfig, Renderer, UpscaleMode,
+    create_headless_context, enumerate_adapters, render_cpu_preview_png, render_unfolded_map_png,
 };
 use manifold_ui::{UiController, UiLevelItem, UiScreen, UiSettingsSnapshot};
 use serde::{Deserialize, Serialize};
@@ -151,11 +149,7 @@ fn flag_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
 fn cmd_info() -> Result<(), String> {
     let adapters = enumerate_adapters();
     println!("=== Manifold Engine Hardware RHI Discovery ===");
-    println!(
-        "Host OS / Arch : {} / {}",
-        std::env::consts::OS,
-        std::env::consts::ARCH
-    );
+    println!("Host OS / Arch : {} / {}", std::env::consts::OS, std::env::consts::ARCH);
     println!(
         "DLSS NGX Shim  : {}",
         if manifold_render::GpuAdapterReport::default_ngx_flag() {
@@ -222,7 +216,8 @@ fn cmd_bake_assets(args: &[String]) -> Result<(), String> {
 fn cmd_audio(args: &[String]) -> Result<(), String> {
     let sub = args.first().map(String::as_str).unwrap_or("list");
     let mut dir = PathBuf::from("assets");
-    let mut out_path = PathBuf::from(if sub == "timeline" { "out/audio_timeline.wav" } else { "out/audio_preview.wav" });
+    let mut out_path =
+        PathBuf::from(if sub == "timeline" { "out/audio_timeline.wav" } else { "out/audio_preview.wav" });
     let mut secs = 2.5f32;
     let mut force = false;
     let mut i = 1;
@@ -250,21 +245,17 @@ fn cmd_audio(args: &[String]) -> Result<(), String> {
         "validate" => return audio_cmd::validate(&dir),
         "score" => return audio_cmd::print_score(&dir),
         "timeline" => {
-            let file = args
-                .get(1)
-                .filter(|s| !s.starts_with("--"))
-                .ok_or("usage: manifold audio timeline <timeline.toml> [--out out/audio_timeline.wav] [--dir assets]")?;
+            let file = args.get(1).filter(|s| !s.starts_with("--")).ok_or(
+                "usage: manifold audio timeline <timeline.toml> [--out out/audio_timeline.wav] [--dir assets]",
+            )?;
             return audio_cmd::timeline(&dir, Path::new(file), &out_path);
         }
         "init-score" => return audio_cmd::init_score(&dir, force),
         _ => {}
     }
 
-    let mut center = if dir.is_dir() {
-        AudioCenter::load_from_dir(&dir, 22_050)
-    } else {
-        AudioCenter::builtin_starter(22_050)
-    };
+    let mut center =
+        if dir.is_dir() { AudioCenter::load_from_dir(&dir, 22_050) } else { AudioCenter::builtin_starter(22_050) };
 
     match sub {
         "list" | "status" => {
@@ -295,10 +286,8 @@ fn cmd_audio(args: &[String]) -> Result<(), String> {
                 .get(1)
                 .filter(|s| !s.starts_with("--"))
                 .ok_or("usage: manifold audio preview <slug> [--out out/preview.wav] [--secs 2.5]")?;
-            let entry = center
-                .entry(slug)
-                .cloned()
-                .ok_or_else(|| format!("unknown audio asset '{slug}' in Audio Center"))?;
+            let entry =
+                center.entry(slug).cloned().ok_or_else(|| format!("unknown audio asset '{slug}' in Audio Center"))?;
             let wav = center.render_preview_wav(slug, secs)?;
             if let Some(parent) = out_path.parent()
                 && !parent.as_os_str().is_empty()
@@ -334,19 +323,11 @@ fn cmd_levels(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    let mgr = if dir.is_dir() {
-        LevelManager::load_from_dir(&dir)?
-    } else {
-        LevelManager::builtin_starter()
-    };
+    let mgr = if dir.is_dir() { LevelManager::load_from_dir(&dir)? } else { LevelManager::builtin_starter() };
 
     match sub {
         "list" => {
-            println!(
-                "=== Manifold Level Manager: '{}' ({} levels) ===",
-                mgr.campaign_title,
-                mgr.levels().len()
-            );
+            println!("=== Manifold Level Manager: '{}' ({} levels) ===", mgr.campaign_title, mgr.levels().len());
             for (idx, lvl) in mgr.levels().iter().enumerate() {
                 println!(
                     "  [{}] {:<26} | mode={:<13?} | music={:<28} | ambience={:<24} -> next={}",
@@ -398,9 +379,7 @@ fn cmd_levels(args: &[String]) -> Result<(), String> {
             println!("All {} registered levels in LevelManager passed validation.", results.len());
             Ok(())
         }
-        other => Err(format!(
-            "unknown `manifold levels` action '{other}' (expected `list` or `validate`)"
-        )),
+        other => Err(format!("unknown `manifold levels` action '{other}' (expected `list` or `validate`)")),
     }
 }
 
@@ -434,15 +413,11 @@ fn load_world_from_flags(args: &[String]) -> Result<(World, PostProfile), String
                 i += 1;
             }
             "--seed" if i + 1 < args.len() => {
-                seed = args[i + 1]
-                    .parse()
-                    .map_err(|_| "invalid --seed integer")?;
+                seed = args[i + 1].parse().map_err(|_| "invalid --seed integer")?;
                 i += 1;
             }
             "--tier" if i + 1 < args.len() => {
-                tier = args[i + 1]
-                    .parse()
-                    .map_err(|_| "invalid --tier integer")?;
+                tier = args[i + 1].parse().map_err(|_| "invalid --tier integer")?;
                 i += 1;
             }
             "--post" if i + 1 < args.len() => {
@@ -463,13 +438,8 @@ fn load_world_from_flags(args: &[String]) -> Result<(World, PostProfile), String
     }
 
     if let Some(path) = blueprint_path {
-        let raw =
-            fs::read_to_string(&path).map_err(|e| format!("cannot read '{}': {e}", path.display()))?;
-        let ext = path
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
+        let raw = fs::read_to_string(&path).map_err(|e| format!("cannot read '{}': {e}", path.display()))?;
+        let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
         let bp = if ext == "ron" {
             LevelBlueprint::from_ron_str(&raw)?
         } else if ext == "json" {
@@ -487,35 +457,19 @@ fn load_world_from_flags(args: &[String]) -> Result<(World, PostProfile), String
         LevelArchetype::EuclideanFacility => PostProfile::CleanModern,
         LevelArchetype::HybridShowcase => PostProfile::CinematicFilmic,
     };
-    let world = compose_level(&ComposeConfig {
-        archetype,
-        depth_tier: tier,
-        seed,
-    });
+    let world = compose_level(&ComposeConfig { archetype, depth_tier: tier, seed });
     Ok((world, post_override.unwrap_or(default_profile)))
 }
 
 /// Read a world file written by game code: `.ron` ([`World::from_ron_str`]) or `.json`
 /// ([`World::from_json_str`]); any other extension is an error naming the two.
 fn read_world_file(path: &Path) -> Result<World, String> {
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
     if ext != "ron" && ext != "json" {
-        return Err(format!(
-            "world file '{}' must end in .ron or .json",
-            path.display()
-        ));
+        return Err(format!("world file '{}' must end in .ron or .json", path.display()));
     }
-    let raw =
-        fs::read_to_string(path).map_err(|e| format!("cannot read '{}': {e}", path.display()))?;
-    let parsed = if ext == "ron" {
-        World::from_ron_str(&raw)
-    } else {
-        World::from_json_str(&raw)
-    };
+    let raw = fs::read_to_string(path).map_err(|e| format!("cannot read '{}': {e}", path.display()))?;
+    let parsed = if ext == "ron" { World::from_ron_str(&raw) } else { World::from_json_str(&raw) };
     parsed.map_err(|e| format!("'{}': {e}", path.display()))
 }
 
@@ -528,10 +482,7 @@ fn check_world_runnable(world: &World) -> Result<(), String> {
     }
     let spawn = world.meta.spawn.cell;
     if spawn as usize >= world.len() {
-        return Err(format!(
-            "world '{name}': spawn cell {spawn} is outside the world ({} cells)",
-            world.len()
-        ));
+        return Err(format!("world '{name}': spawn cell {spawn} is outside the world ({} cells)", world.len()));
     }
     Ok(())
 }
@@ -553,18 +504,11 @@ fn cmd_validate(args: &[String]) -> Result<(), String> {
     let json = serde_json::to_string_pretty(&report).unwrap_or_default();
     println!("{json}");
     if !report.ok() {
-        return Err(format!(
-            "world '{}' failed validation with {} error(s)",
-            world.meta.name,
-            report.errors.len()
-        ));
+        return Err(format!("world '{}' failed validation with {} error(s)", world.meta.name, report.errors.len()));
     }
     let n_warn = report.warnings.len() + report.reachability_warnings.len();
     if strict && n_warn > 0 {
-        return Err(format!(
-            "world '{}' has {n_warn} warning(s) and --strict is set",
-            world.meta.name
-        ));
+        return Err(format!("world '{}' has {n_warn} warning(s) and --strict is set", world.meta.name));
     }
     Ok(())
 }
@@ -595,13 +539,8 @@ fn cmd_shot(args: &[String]) -> Result<(), String> {
                 i += 1;
             }
             "--size" if i + 1 < args.len() => {
-                let (a, b) = args[i + 1]
-                    .split_once('x')
-                    .ok_or("expected --size WIDTHxHEIGHT")?;
-                size = (
-                    a.parse().map_err(|_| "bad width")?,
-                    b.parse().map_err(|_| "bad height")?,
-                );
+                let (a, b) = args[i + 1].split_once('x').ok_or("expected --size WIDTHxHEIGHT")?;
+                size = (a.parse().map_err(|_| "bad width")?, b.parse().map_err(|_| "bad height")?);
                 i += 1;
             }
             "--third-person" => {
@@ -657,10 +596,7 @@ fn cmd_shot(args: &[String]) -> Result<(), String> {
                 i += 1;
             }
             "--frames" if i + 1 < args.len() => {
-                warmup_frames = args[i + 1]
-                    .parse::<u32>()
-                    .map_err(|_| "bad --frames")?
-                    .clamp(1, 64);
+                warmup_frames = args[i + 1].parse::<u32>().map_err(|_| "bad --frames")?.clamp(1, 64);
                 i += 1;
             }
             "--no-hud" => {
@@ -735,13 +671,7 @@ fn cmd_shot(args: &[String]) -> Result<(), String> {
         max_render_height: 0,
         debug_view,
     };
-    let mut renderer = Renderer::new(
-        &ctx.device,
-        &ctx.queue,
-        &ctx.info,
-        wgpu::TextureFormat::Rgba8Unorm,
-        cfg,
-    );
+    let mut renderer = Renderer::new(&ctx.device, &ctx.queue, &ctx.info, wgpu::TextureFormat::Rgba8Unorm, cfg);
     renderer.upload_cells(&ctx.device, &ctx.queue, &session.gpu_cells);
     if !session.assets.mesh_textures.is_empty() {
         renderer.upload_mesh_textures(&ctx.device, &ctx.queue, &session.assets.mesh_textures);
@@ -768,10 +698,7 @@ fn cmd_shot(args: &[String]) -> Result<(), String> {
                 ui.screen = UiScreen::InGame;
                 if session.active_npc_dialogue.is_none() {
                     let first_id = session.npcs.iter().find(|n| n.alive).map(|n| n.id.clone()).ok_or_else(|| {
-                        format!(
-                            "--ui-screen dialogue: level '{}' has no NPC to talk to",
-                            session.world.meta.name
-                        )
+                        format!("--ui-screen dialogue: level '{}' has no NPC to talk to", session.world.meta.name)
                     })?;
                     open_shot_dialogue(&mut session, &first_id)?;
                 }
@@ -788,10 +715,7 @@ fn cmd_shot(args: &[String]) -> Result<(), String> {
                     session.quests.push(manifold_gameplay::QuestEntry {
                         id: npc.quest_id.clone().unwrap_or_default(),
                         title: npc.quest_title.clone().unwrap_or_else(|| "Active Contract".into()),
-                        objective: npc
-                            .quest_objective
-                            .clone()
-                            .unwrap_or_else(|| "Complete field mission".into()),
+                        objective: npc.quest_objective.clone().unwrap_or_else(|| "Complete field mission".into()),
                         status: manifold_gameplay::QuestStatus::Active,
                         reward_item: Some("citadel_passkey".into()),
                     });
@@ -847,8 +771,7 @@ fn cmd_shot(args: &[String]) -> Result<(), String> {
         let _ = session.step(&PlayerInput::default(), 1.0 / 60.0);
         let (meshes, sprites) = session.build_visual_entities();
         let dyn_lights = session.build_dynamic_lights();
-        let mut ui_ctx =
-            session.build_ui_context(level_items.clone(), settings_snap.clone(), active_bgm.clone());
+        let mut ui_ctx = session.build_ui_context(level_items.clone(), settings_snap.clone(), active_bgm.clone());
         ui_ctx.fps = 120.0;
         let ui_rgba = ui.render_rgba(&ui_ctx, size.0, size.1);
         let scene = FrameScene {
@@ -864,16 +787,8 @@ fn cmd_shot(args: &[String]) -> Result<(), String> {
             light_color: session.world.meta.light_color,
             time_secs: session.elapsed_secs,
             post: session.post,
-            hud: if show_hud && debug_view == DebugView::None {
-                Some(&session.hud)
-            } else {
-                None
-            },
-            hud_overlay_rgba: if show_hud && debug_view == DebugView::None {
-                Some(&ui_rgba)
-            } else {
-                None
-            },
+            hud: if show_hud && debug_view == DebugView::None { Some(&session.hud) } else { None },
+            hud_overlay_rgba: if show_hud && debug_view == DebugView::None { Some(&ui_rgba) } else { None },
             hud_overlay_revision: None,
             hud_overlay_dirty: None,
             reset_history: f == 0,
@@ -885,11 +800,7 @@ fn cmd_shot(args: &[String]) -> Result<(), String> {
         h = res.2;
     }
 
-    let img = AtlasImage {
-        width: w,
-        height: h,
-        rgba,
-    };
+    let img = AtlasImage { width: w, height: h, rgba };
     fs::write(&out_path, img.encode_png()?).map_err(|e| format!("write error: {e}"))?;
     println!(
         "Rendered '{}' ({w}x{h}, quality={quality:?}, upscaler={}, shader_compile={:.1}ms) on {} [{}] -> {}",
@@ -908,12 +819,7 @@ fn open_shot_dialogue(session: &mut GameSession, npc_id: &str) -> Result<(), Str
     if session.open_npc_dialogue(npc_id, None) {
         return Ok(());
     }
-    let known: Vec<&str> = session
-        .npcs
-        .iter()
-        .filter(|n| n.alive)
-        .map(|n| n.id.as_str())
-        .collect();
+    let known: Vec<&str> = session.npcs.iter().filter(|n| n.alive).map(|n| n.id.as_str()).collect();
     Err(format!(
         "--talk-npc: no NPC '{npc_id}' in level '{}' (NPCs: {})",
         session.world.meta.name,
@@ -952,38 +858,20 @@ fn cmd_map(args: &[String]) -> Result<(), String> {
     }
     let png = render_unfolded_map_png(&world, world.meta.spawn.cell, depth, px)?;
     fs::write(&out_path, png).map_err(|e| format!("write error: {e}"))?;
-    println!(
-        "Wrote unfolded topology map for '{}' ({} cells) -> {}",
-        world.meta.name,
-        world.len(),
-        out_path.display()
-    );
+    println!("Wrote unfolded topology map for '{}' ({} cells) -> {}", world.meta.name, world.len(), out_path.display());
     Ok(())
 }
 
 fn cmd_agree(args: &[String]) -> Result<(), String> {
     let (world, post_profile) = load_world_from_flags(args)?;
     check_world_runnable(&world)?;
-    let backend = flag_value(args, "--backend")
-        .map(parse_backend)
-        .transpose()?
-        .unwrap_or(BackendPreference::Auto);
+    let backend = flag_value(args, "--backend").map(parse_backend).transpose()?.unwrap_or(BackendPreference::Auto);
     let ctx = create_headless_context(backend)?;
     let assets = AssetRegistry::builtin_starter();
     let session = GameSession::new(world, assets, post_profile);
 
-    let cfg = RenderConfig {
-        output_size: (320, 180),
-        upscale_mode: UpscaleMode::Bilinear,
-        ..RenderConfig::default()
-    };
-    let mut renderer = Renderer::new(
-        &ctx.device,
-        &ctx.queue,
-        &ctx.info,
-        wgpu::TextureFormat::Rgba8Unorm,
-        cfg,
-    );
+    let cfg = RenderConfig { output_size: (320, 180), upscale_mode: UpscaleMode::Bilinear, ..RenderConfig::default() };
+    let mut renderer = Renderer::new(&ctx.device, &ctx.queue, &ctx.info, wgpu::TextureFormat::Rgba8Unorm, cfg);
     renderer.upload_cells(&ctx.device, &ctx.queue, &session.gpu_cells);
 
     let cam = session.player.camera(&session.world);
@@ -998,10 +886,7 @@ fn cmd_agree(args: &[String]) -> Result<(), String> {
         rep.max_matched_distance_error
     );
     if rep.agreement_ratio < 0.995 {
-        return Err(format!(
-            "CPU/GPU parity {:.2}% fell below 99.5% threshold",
-            rep.agreement_ratio * 100.0
-        ));
+        return Err(format!("CPU/GPU parity {:.2}% fell below 99.5% threshold", rep.agreement_ratio * 100.0));
     }
     Ok(())
 }
@@ -1040,10 +925,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    let backend = flag_value(args, "--backend")
-        .map(parse_backend)
-        .transpose()?
-        .unwrap_or(BackendPreference::Auto);
+    let backend = flag_value(args, "--backend").map(parse_backend).transpose()?.unwrap_or(BackendPreference::Auto);
     let ctx = create_headless_context(backend)?;
     let assets = AssetRegistry::builtin_starter();
     let mut session = GameSession::new(world, assets, post_profile);
@@ -1057,13 +939,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         max_render_height: 0,
         debug_view: DebugView::None,
     };
-    let mut renderer = Renderer::new(
-        &ctx.device,
-        &ctx.queue,
-        &ctx.info,
-        wgpu::TextureFormat::Rgba8Unorm,
-        cfg,
-    );
+    let mut renderer = Renderer::new(&ctx.device, &ctx.queue, &ctx.info, wgpu::TextureFormat::Rgba8Unorm, cfg);
     renderer.upload_cells(&ctx.device, &ctx.queue, &session.gpu_cells);
     // `--decals N`: N placed decals over every cell's floor, walls and ceiling in turn.
     for k in 0..placed_decals {
@@ -1075,18 +951,17 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             s => DecalSurface::Wall(s as u8 - 2),
         };
         let h = manifold_core::rng::hash2(k as u32, 0xDE);
-        let pos = [0.2 + 0.6 * (h & 0xFF) as f32 / 255.0, 0.2 + 0.6 * ((h >> 8) & 0xFF) as f32 / 255.0];
+        let pos = [
+            0.2 + 0.6 * (h & 0xFF) as f32 / 255.0,
+            0.2 + 0.6 * ((h >> 8) & 0xFF) as f32 / 255.0,
+        ];
         session.place_decal(PlacedDecal { cell, surface, pos, size: [0.3, 0.3], ..PlacedDecal::default() }, None);
     }
     renderer.upload_placed_decals(&ctx.device, &ctx.queue, session.placed_decals());
 
     let out_tex = ctx.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("bench-target"),
-        size: wgpu::Extent3d {
-            width: size.0,
-            height: size.1,
-            depth_or_array_layers: 1,
-        },
+        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -1098,13 +973,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
 
     let t0 = Instant::now();
     for f in 0..frames {
-        let _ = session.step(
-            &PlayerInput {
-                look_yaw_delta: 0.01,
-                ..PlayerInput::default()
-            },
-            1.0 / 60.0,
-        );
+        let _ = session.step(&PlayerInput { look_yaw_delta: 0.01, ..PlayerInput::default() }, 1.0 / 60.0);
         let (meshes, mut sprites) = session.build_visual_entities();
         add_bench_sprites(&session, &mut sprites, extra_sprites, sprites_here);
         let dyn_lights = session.build_dynamic_lights();
@@ -1128,11 +997,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             reset_history: f == 0,
             view_player: 0,
         };
-        let mut enc = ctx
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("bench-enc"),
-            });
+        let mut enc = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("bench-enc") });
         renderer.render_frame(&ctx.device, &ctx.queue, &mut enc, &out_view, &scene);
         ctx.queue.submit([enc.finish()]);
     }
@@ -1166,12 +1031,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
 
 /// `bench --sprites N`: add `N` small spark billboards, one per cell in turn (or all in the
 /// player's cell with `--sprites-here`), at fixed pseudo-random spots, to load the sprite path.
-fn add_bench_sprites(
-    session: &GameSession,
-    sprites: &mut Vec<manifold_core::view::SpriteInst>,
-    n: usize,
-    here: bool,
-) {
+fn add_bench_sprites(session: &GameSession, sprites: &mut Vec<manifold_core::view::SpriteInst>, n: usize, here: bool) {
     let cells = session.world.len().max(1);
     for k in 0..n {
         let cell = if here { session.player.pose.cell } else { (k % cells) as u32 };
@@ -1208,17 +1068,81 @@ const SCAFFOLD_DEPS: [&str; 5] = [
 fn validate_package_name(slug: &str) -> Result<(), String> {
     const RESERVED: &[&str] = &[
         // Rust keywords
-        "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum",
-        "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move",
-        "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super", "trait",
-        "true", "type", "unsafe", "use", "where", "while", "abstract", "become", "box", "do",
-        "final", "macro", "override", "priv", "typeof", "unsized", "virtual", "yield", "try",
+        "as",
+        "async",
+        "await",
+        "break",
+        "const",
+        "continue",
+        "crate",
+        "dyn",
+        "else",
+        "enum",
+        "extern",
+        "false",
+        "fn",
+        "for",
+        "if",
+        "impl",
+        "in",
+        "let",
+        "loop",
+        "match",
+        "mod",
+        "move",
+        "mut",
+        "pub",
+        "ref",
+        "return",
+        "self",
+        "Self",
+        "static",
+        "struct",
+        "super",
+        "trait",
+        "true",
+        "type",
+        "unsafe",
+        "use",
+        "where",
+        "while",
+        "abstract",
+        "become",
+        "box",
+        "do",
+        "final",
+        "macro",
+        "override",
+        "priv",
+        "typeof",
+        "unsized",
+        "virtual",
+        "yield",
+        "try",
         "gen",
         // Names Cargo or the standard library reserve
-        "test", "build", "deps", "examples", "incremental", "std", "core", "alloc", "proc_macro",
+        "test",
+        "build",
+        "deps",
+        "examples",
+        "incremental",
+        "std",
+        "core",
+        "alloc",
+        "proc_macro",
         "proc-macro",
         // Windows device names
-        "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "lpt1", "lpt2", "lpt3",
+        "con",
+        "prn",
+        "aux",
+        "nul",
+        "com1",
+        "com2",
+        "com3",
+        "com4",
+        "lpt1",
+        "lpt2",
+        "lpt3",
     ];
     if slug.is_empty() || slug.len() > 64 {
         return Err(format!("game name '{slug}' must be 1-64 characters"));
@@ -1227,18 +1151,13 @@ fn validate_package_name(slug: &str) -> Result<(), String> {
         return Err(format!("game name '{slug}' must start with a letter"));
     }
     if let Some(bad) = slug.chars().find(|c| !(c.is_ascii_alphanumeric() || *c == '-' || *c == '_')) {
-        return Err(format!(
-            "game name '{slug}' contains '{bad}'; use letters, digits, '-' and '_' only"
-        ));
+        return Err(format!("game name '{slug}' contains '{bad}'; use letters, digits, '-' and '_' only"));
     }
     if RESERVED.contains(&slug.to_ascii_lowercase().as_str()) {
         return Err(format!("'{slug}' is a reserved name and cannot be a package name"));
     }
     let lower = slug.to_ascii_lowercase().replace('_', "-");
-    if lower.starts_with("manifold-")
-        || lower == "euclidean-starter"
-        || lower == "non-euclidean-backrooms"
-    {
+    if lower.starts_with("manifold-") || lower == "euclidean-starter" || lower == "non-euclidean-backrooms" {
         return Err(format!("'{slug}' would clash with an engine or template crate name"));
     }
     Ok(())
@@ -1263,11 +1182,7 @@ fn strip_verbatim(p: PathBuf) -> PathBuf {
 /// Absolute form of `p` (relative to the working directory) without touching the filesystem
 /// beyond resolving what already exists.
 fn absolute(p: &Path) -> PathBuf {
-    let abs = if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        std::env::current_dir().unwrap_or_default().join(p)
-    };
+    let abs = if p.is_absolute() { p.to_path_buf() } else { std::env::current_dir().unwrap_or_default().join(p) };
     // Canonicalize the deepest existing ancestor and re-append the rest.
     let mut existing = abs.clone();
     let mut rest = Vec::new();
@@ -1345,10 +1260,9 @@ fn scaffold_manifest(slug: &str, engine: Option<&Path>) -> String {
     for dep in SCAFFOLD_DEPS {
         match engine {
             None => s.push_str(&format!("{dep} = {{ workspace = true }}\n")),
-            Some(root) => s.push_str(&format!(
-                "{dep} = {{ path = \"{}\" }}\n",
-                toml_path(&root.join("crates").join(dep))
-            )),
+            Some(root) => {
+                s.push_str(&format!("{dep} = {{ path = \"{}\" }}\n", toml_path(&root.join("crates").join(dep))))
+            }
         }
     }
     if engine.is_some() {
@@ -1390,10 +1304,9 @@ fn scaffold_main_rs(slug: &str, non_euclidean: bool, engine_assets: Option<Engin
         )
     };
     let assets_value = match engine_assets {
-        Some(EngineAssets::FromManifestDir(p)) => Some(format!(
-            "concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/{}\")",
-            toml_path(p)
-        )),
+        Some(EngineAssets::FromManifestDir(p)) => {
+            Some(format!("concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/{}\")", toml_path(p)))
+        }
         Some(EngineAssets::Absolute(p)) => Some(format!("\"{}\"", toml_path(p))),
         None => None,
     };
@@ -1455,12 +1368,9 @@ fn main() {{
 /// with the engine's pinned versions (offline too) and reuses the engine crates already built.
 /// Without a `Cargo.lock` in `root` only the config is written.
 fn write_in_root_files(root: &Path, target_dir: &Path) -> Result<(), String> {
-    let engine_target = relative_path(target_dir, root)
-        .unwrap_or_else(|| root.to_path_buf())
-        .join("target");
+    let engine_target = relative_path(target_dir, root).unwrap_or_else(|| root.to_path_buf()).join("target");
     let config_dir = target_dir.join(".cargo");
-    fs::create_dir_all(&config_dir)
-        .map_err(|e| format!("failed creating '{}': {e}", config_dir.display()))?;
+    fs::create_dir_all(&config_dir).map_err(|e| format!("failed creating '{}': {e}", config_dir.display()))?;
     fs::write(
         config_dir.join("config.toml"),
         format!(
@@ -1483,12 +1393,9 @@ fn cmd_new(args: &[String]) -> Result<(), String> {
 
 /// `manifold new` against the engine checkout at `root`.
 fn cmd_new_in(root: &Path, args: &[String]) -> Result<(), String> {
-    let usage = "usage: manifold new <game-slug> [--mode euclidean|non_euclidean] [--dir <folder>] [--member] [--force]";
-    let slug = args
-        .first()
-        .filter(|s| !s.starts_with("--"))
-        .ok_or(usage)?
-        .clone();
+    let usage =
+        "usage: manifold new <game-slug> [--mode euclidean|non_euclidean] [--dir <folder>] [--member] [--force]";
+    let slug = args.first().filter(|s| !s.starts_with("--")).ok_or(usage)?.clone();
     validate_package_name(&slug)?;
     let mut mode = "euclidean".to_string();
     let mut dir_arg: Option<PathBuf> = None;
@@ -1515,9 +1422,7 @@ fn cmd_new_in(root: &Path, args: &[String]) -> Result<(), String> {
         "euclidean" => false,
         "non_euclidean" | "non-euclidean" | "noneuclidean" | "backrooms" => true,
         other => {
-            return Err(format!(
-                "unknown --mode '{other}' (expected euclidean or non_euclidean)"
-            ));
+            return Err(format!("unknown --mode '{other}' (expected euclidean or non_euclidean)"));
         }
     };
 
@@ -1527,10 +1432,7 @@ fn cmd_new_in(root: &Path, args: &[String]) -> Result<(), String> {
         None => games_dir.join(&slug),
     };
     if root.starts_with(&target_dir) {
-        return Err(format!(
-            "refusing to scaffold into '{}': it contains the engine itself",
-            target_dir.display()
-        ));
+        return Err(format!("refusing to scaffold into '{}': it contains the engine itself", target_dir.display()));
     }
     let is_member = member_flag;
     if is_member && target_dir.parent() != Some(games_dir.as_path()) {
@@ -1560,14 +1462,9 @@ fn cmd_new_in(root: &Path, args: &[String]) -> Result<(), String> {
 
     fs::create_dir_all(target_dir.join("src"))
         .map_err(|e| format!("failed creating '{}': {e}", target_dir.display()))?;
-    fs::create_dir_all(target_dir.join("levels"))
-        .map_err(|e| format!("failed creating levels dir: {e}"))?;
+    fs::create_dir_all(target_dir.join("levels")).map_err(|e| format!("failed creating levels dir: {e}"))?;
 
-    let bp = if non_euclidean {
-        starter_non_euclidean_blueprint()
-    } else {
-        starter_euclidean_blueprint()
-    };
+    let bp = if non_euclidean { starter_non_euclidean_blueprint() } else { starter_euclidean_blueprint() };
     fs::write(target_dir.join("levels/main_level.toml"), bp.to_toml_string()?)
         .map_err(|e| format!("failed writing blueprint: {e}"))?;
 
@@ -1580,11 +1477,8 @@ fn cmd_new_in(root: &Path, args: &[String]) -> Result<(), String> {
         (false, true) => Some(EngineAssets::FromManifestDir(&engine_assets_path)),
         (false, false) => Some(EngineAssets::Absolute(&engine_assets_path)),
     };
-    fs::write(
-        target_dir.join("src/main.rs"),
-        scaffold_main_rs(&slug, non_euclidean, engine_assets),
-    )
-    .map_err(|e| format!("failed writing src/main.rs: {e}"))?;
+    fs::write(target_dir.join("src/main.rs"), scaffold_main_rs(&slug, non_euclidean, engine_assets))
+        .map_err(|e| format!("failed writing src/main.rs: {e}"))?;
     if !is_member {
         if in_root {
             write_in_root_files(root, &target_dir)?;
@@ -1893,11 +1787,7 @@ fn resolve_playtest_blueprint(script_path: &Path, bp_ref: &str) -> Result<PathBu
             }
         }
     }
-    Err(format!(
-        "playtest blueprint '{}' not found relative to cwd or '{}'",
-        bp_ref,
-        script_path.display()
-    ))
+    Err(format!("playtest blueprint '{}' not found relative to cwd or '{}'", bp_ref, script_path.display()))
 }
 
 fn parse_playtest_script(raw: &str) -> Result<PlaytestScript, String> {
@@ -1945,19 +1835,13 @@ fn cmd_playtest(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    let script_path = script_path
-        .ok_or("usage: manifold playtest --script <path.toml> [--out-dir out/playtest] (schema: manifold playtest --schema)")?;
+    let script_path = script_path.ok_or(
+        "usage: manifold playtest --script <path.toml> [--out-dir out/playtest] (schema: manifold playtest --schema)",
+    )?;
     let report = run_playtest(&script_path, &out_dir, backend, size)?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&report).unwrap_or_default()
-    );
+    println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
     if !report.passed {
-        return Err(format!(
-            "playtest '{}' failed with {} assertion error(s)",
-            report.name,
-            report.failures.len()
-        ));
+        return Err(format!("playtest '{}' failed with {} assertion error(s)", report.name, report.failures.len()));
     }
     Ok(())
 }
@@ -1980,11 +1864,7 @@ fn run_playtest(
             let bp_path = resolve_playtest_blueprint(script_path, bp_ref)?;
             let bp_raw = fs::read_to_string(&bp_path)
                 .map_err(|e| format!("cannot read blueprint '{}': {e}", bp_path.display()))?;
-            let ext = bp_path
-                .extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
+            let ext = bp_path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
             let bp = if ext == "ron" {
                 LevelBlueprint::from_ron_str(&bp_raw)?
             } else if ext == "json" {
@@ -1997,15 +1877,10 @@ fn run_playtest(
         }
         (None, Some(world_ref)) => {
             let world_path = resolve_playtest_blueprint(script_path, world_ref).map_err(|_| {
-                format!(
-                    "playtest world '{}' not found relative to cwd or '{}'",
-                    world_ref,
-                    script_path.display()
-                )
+                format!("playtest world '{}' not found relative to cwd or '{}'", world_ref, script_path.display())
             })?;
             let world = read_world_file(&world_path)?;
-            check_world_runnable(&world)
-                .map_err(|e| format!("playtest world '{}': {e}", world_path.display()))?;
+            check_world_runnable(&world).map_err(|e| format!("playtest world '{}': {e}", world_path.display()))?;
             (world_path, world, PostProfile::CleanModern)
         }
         (Some(_), Some(_)) => {
@@ -2051,36 +1926,22 @@ fn run_playtest(
         if let Some(actor_id) = &step.teleport_to_actor {
             if let Some(a) = session.actors.iter().find(|a| &a.id == actor_id) {
                 session.player.pose = a.pose;
-                session.player.phys.z = session
-                    .world
-                    .cell(a.pose.cell)
-                    .floor
-                    .at(a.pose.x, a.pose.y);
+                session.player.phys.z = session.world.cell(a.pose.cell).floor.at(a.pose.x, a.pose.y);
                 session.player.phys.vel = [0.0; 3];
                 session.player.phys.grounded = true;
             } else {
-                failures.push(format!(
-                    "step {step_idx} ('{}'): teleport_to_actor '{actor_id}' not found",
-                    step.label
-                ));
+                failures.push(format!("step {step_idx} ('{}'): teleport_to_actor '{actor_id}' not found", step.label));
             }
         }
 
         if let Some(npc_id) = &step.teleport_to_npc {
             if let Some(n) = session.npcs.iter().find(|n| &n.id == npc_id && n.alive) {
                 session.player.pose = n.pose;
-                session.player.phys.z = session
-                    .world
-                    .cell(n.pose.cell)
-                    .floor
-                    .at(n.pose.x, n.pose.y);
+                session.player.phys.z = session.world.cell(n.pose.cell).floor.at(n.pose.x, n.pose.y);
                 session.player.phys.vel = [0.0; 3];
                 session.player.phys.grounded = true;
             } else {
-                failures.push(format!(
-                    "step {step_idx} ('{}'): teleport_to_npc '{npc_id}' not found",
-                    step.label
-                ));
+                failures.push(format!("step {step_idx} ('{}'): teleport_to_npc '{npc_id}' not found", step.label));
             }
         }
         if let Some(field_id) = &step.teleport_to_field {
@@ -2097,10 +1958,7 @@ fn run_playtest(
                 session.player.phys.vel = [0.0; 3];
                 session.player.phys.grounded = true;
             } else {
-                failures.push(format!(
-                    "step {step_idx} ('{}'): teleport_to_field '{field_id}' not found",
-                    step.label
-                ));
+                failures.push(format!("step {step_idx} ('{}'): teleport_to_field '{field_id}' not found", step.label));
             }
         }
         if let Some(choice_idx) = step.select_dialogue_choice {
@@ -2115,19 +1973,14 @@ fn run_playtest(
                     let idx = session.give_weapon(def);
                     session.equip_weapon(idx);
                 }
-                None => failures.push(format!(
-                    "step {step_idx} ('{}'): give_weapon '{id}' is not a built-in weapon",
-                    step.label
-                )),
+                None => failures
+                    .push(format!("step {step_idx} ('{}'): give_weapon '{id}' is not a built-in weapon", step.label)),
             }
         }
         if let Some(id) = &step.equip_weapon
             && !session.equip_weapon_by_id(id)
         {
-            failures.push(format!(
-                "step {step_idx} ('{}'): equip_weapon '{id}' is not carried",
-                step.label
-            ));
+            failures.push(format!("step {step_idx} ('{}'): equip_weapon '{id}' is not carried", step.label));
         }
 
         let frames = step.frames.max(1);
@@ -2172,11 +2025,7 @@ fn run_playtest(
                 for &cid in &out.dirty_cells {
                     let idx = cid as usize;
                     if idx < session.gpu_cells.len() {
-                        renderer.update_cells_subrange(
-                            &ctx.queue,
-                            idx,
-                            &session.gpu_cells[idx..idx + 1],
-                        );
+                        renderer.update_cells_subrange(&ctx.queue, idx, &session.gpu_cells[idx..idx + 1]);
                     }
                 }
             }
@@ -2194,20 +2043,11 @@ fn run_playtest(
                     max_render_height: 0,
                     debug_view: DebugView::None,
                 };
-                let mut renderer = Renderer::new(
-                    &ctx.device,
-                    &ctx.queue,
-                    &ctx.info,
-                    wgpu::TextureFormat::Rgba8Unorm,
-                    cfg,
-                );
+                let mut renderer =
+                    Renderer::new(&ctx.device, &ctx.queue, &ctx.info, wgpu::TextureFormat::Rgba8Unorm, cfg);
                 renderer.upload_cells(&ctx.device, &ctx.queue, &session.gpu_cells);
                 if !session.assets.mesh_textures.is_empty() {
-                    renderer.upload_mesh_textures(
-                        &ctx.device,
-                        &ctx.queue,
-                        &session.assets.mesh_textures,
-                    );
+                    renderer.upload_mesh_textures(&ctx.device, &ctx.queue, &session.assets.mesh_textures);
                 }
                 if !session.assets.large_mesh_textures.is_empty() {
                     renderer.upload_large_mesh_textures(&ctx.device, &ctx.queue, &session.assets.large_mesh_textures);
@@ -2246,14 +2086,9 @@ fn run_playtest(
                 view_player: 0,
             };
             let (rgba, w, h) = renderer.render_to_rgba8(&ctx.device, &ctx.queue, &scene);
-            fs::create_dir_all(out_dir)
-                .map_err(|e| format!("failed creating '{}': {e}", out_dir.display()))?;
+            fs::create_dir_all(out_dir).map_err(|e| format!("failed creating '{}': {e}", out_dir.display()))?;
             let shot_path = out_dir.join(shot_name);
-            let img = AtlasImage {
-                width: w,
-                height: h,
-                rgba,
-            };
+            let img = AtlasImage { width: w, height: h, rgba };
             fs::write(&shot_path, img.encode_png()?)
                 .map_err(|e| format!("failed writing '{}': {e}", shot_path.display()))?;
             captured_shots.push(shot_path.display().to_string());
@@ -2264,24 +2099,14 @@ fn run_playtest(
     if let Some(min_z) = script.expect.min_peak_jump_z
         && peak_jump_z < min_z
     {
-        failures.push(format!(
-            "expected peak jump z >= {min_z:.3}, got {peak_jump_z:.3}"
-        ));
+        failures.push(format!("expected peak jump z >= {min_z:.3}, got {peak_jump_z:.3}"));
     }
     if let Some(min_npcs) = script.expect.min_npcs
         && session.npcs.len() < min_npcs
     {
-        failures.push(format!(
-            "expected at least {min_npcs} NPCs, found {}",
-            session.npcs.len()
-        ));
+        failures.push(format!("expected at least {min_npcs} NPCs, found {}", session.npcs.len()));
     }
-    let talked_npcs: Vec<String> = session
-        .npcs
-        .iter()
-        .filter(|n| n.talked_count > 0)
-        .map(|n| n.id.clone())
-        .collect();
+    let talked_npcs: Vec<String> = session.npcs.iter().filter(|n| n.talked_count > 0).map(|n| n.id.clone()).collect();
     for req_npc in &script.expect.talked_npcs {
         if !talked_npcs.contains(req_npc) {
             failures.push(format!("expected player to talk to NPC '{req_npc}'"));
@@ -2303,49 +2128,32 @@ fn run_playtest(
             failures.push(format!("expected collected item '{req_item}'"));
         }
     }
-    let open_doors: Vec<String> = session
-        .doors
-        .iter()
-        .filter(|d| d.def.open)
-        .map(|d| d.def.id.clone())
-        .collect();
+    let open_doors: Vec<String> = session.doors.iter().filter(|d| d.def.open).map(|d| d.def.id.clone()).collect();
     for req_door in &script.expect.doors_open {
         if !open_doors.contains(req_door) {
             failures.push(format!("expected door '{req_door}' to be open"));
         }
     }
-    let destroyed_actors: Vec<String> = session
-        .actors
-        .iter()
-        .filter(|a| !a.alive)
-        .map(|a| a.id.clone())
-        .collect();
+    let destroyed_actors: Vec<String> = session.actors.iter().filter(|a| !a.alive).map(|a| a.id.clone()).collect();
     for req_dead in &script.expect.destroyed_actors {
         if !destroyed_actors.contains(req_dead) {
             failures.push(format!("expected actor '{req_dead}' to be destroyed"));
         }
     }
     for req_ev in &script.expect.events {
-        if !recorded_events
-            .iter()
-            .any(|e| e == req_ev || e.starts_with(&format!("{req_ev}:")))
-        {
+        if !recorded_events.iter().any(|e| e == req_ev || e.starts_with(&format!("{req_ev}:"))) {
             failures.push(format!("expected event '{req_ev}' was never emitted"));
         }
     }
     if let Some(want_pad) = script.expect.jump_pad_triggered
         && jump_pad_triggered != want_pad
     {
-        failures.push(format!(
-            "expected jump_pad_triggered={want_pad}, got {jump_pad_triggered}"
-        ));
+        failures.push(format!("expected jump_pad_triggered={want_pad}, got {jump_pad_triggered}"));
     }
     if let Some(want_water) = script.expect.water_entered
         && water_entered != want_water
     {
-        failures.push(format!(
-            "expected water_entered={want_water}, got {water_entered}"
-        ));
+        failures.push(format!("expected water_entered={want_water}, got {water_entered}"));
     }
     if let Some(min_con) = script.expect.min_constraints
         && session.physics.constraints.len() < min_con
@@ -2356,8 +2164,7 @@ fn run_playtest(
         ));
     }
     if let Some(want_alive) = script.expect.player_alive {
-        let is_alive = session.player.health > 0.0
-            && session.status != manifold_core::view::GameStatus::GameOver;
+        let is_alive = session.player.health > 0.0 && session.status != manifold_core::view::GameStatus::GameOver;
         if is_alive != want_alive {
             failures.push(format!(
                 "expected player_alive={want_alive}, got {is_alive} (health={:.1}, status={:?})",
@@ -2366,12 +2173,8 @@ fn run_playtest(
         }
     }
 
-    let (final_weapon, final_ammo, final_reserve_ammo) = session
-        .player
-        .equipped_weapon()
-        .map_or((String::new(), 0, 0), |w| {
-            (w.def.id.clone(), w.rounds, w.reserve)
-        });
+    let (final_weapon, final_ammo, final_reserve_ammo) =
+        session.player.equipped_weapon().map_or((String::new(), 0, 0), |w| (w.def.id.clone(), w.rounds, w.reserve));
     if let Some(want) = &script.expect.weapon
         && *want != final_weapon
     {
@@ -2385,9 +2188,7 @@ fn run_playtest(
     if let Some(want) = script.expect.reserve_ammo
         && want != final_reserve_ammo
     {
-        failures.push(format!(
-            "expected reserve_ammo={want}, got {final_reserve_ammo}"
-        ));
+        failures.push(format!("expected reserve_ammo={want}, got {final_reserve_ammo}"));
     }
 
     let report = PlaytestReport {
@@ -2429,8 +2230,7 @@ mod tests {
                 let p = e.path();
                 if p.extension().and_then(|s| s.to_str()) == Some("toml") {
                     let raw = fs::read_to_string(&p).unwrap();
-                    parse_playtest_script(&raw)
-                        .unwrap_or_else(|e| panic!("{} does not parse: {e}", p.display()));
+                    parse_playtest_script(&raw).unwrap_or_else(|e| panic!("{} does not parse: {e}", p.display()));
                     parsed += 1;
                 }
             }
@@ -2466,9 +2266,7 @@ mod tests {
         for key in ["fire_held", "reload", "give_weapon", "equip_weapon", "reserve_ammo"] {
             assert!(PLAYTEST_SCHEMA.contains(key), "schema documents {key}");
         }
-        let tag = format_game_event_tag(&GameEvent::WeaponReloadFinished {
-            weapon_id: "smg".into(),
-        });
+        let tag = format_game_event_tag(&GameEvent::WeaponReloadFinished { weapon_id: "smg".into() });
         assert_eq!(tag, "WeaponReloadFinished:smg");
     }
 
@@ -2484,9 +2282,7 @@ mod tests {
             [[steps]]\nlabel = \"reload\"\nreload = true\nframes = 120\n";
         let run = |name: &str, extra_steps: &str, expect: &str| {
             let path = dir.join(format!("{name}.toml"));
-            let text = format!(
-                "name = \"{name}\"\nblueprint = \"{level}\"\n{steps}{extra_steps}[expect]\n{expect}"
-            );
+            let text = format!("name = \"{name}\"\nblueprint = \"{level}\"\n{steps}{extra_steps}[expect]\n{expect}");
             fs::write(&path, text).unwrap();
             run_playtest(&path, &dir.join("shots"), BackendPreference::Auto, (64, 64)).unwrap()
         };
@@ -2498,10 +2294,7 @@ mod tests {
              events = [\"WeaponFired:smg\", \"WeaponReloadStarted:smg\", \"WeaponReloadFinished:smg\"]\n",
         );
         assert!(ok.passed, "{:?}", ok.failures);
-        assert_eq!(
-            (ok.final_weapon.as_str(), ok.final_ammo, ok.final_reserve_ammo),
-            ("smg", 30, 115)
-        );
+        assert_eq!((ok.final_weapon.as_str(), ok.final_ammo, ok.final_reserve_ammo), ("smg", 30, 115));
         let shots = ok.recorded_events.iter().filter(|e| *e == "WeaponFired:smg").count();
         assert_eq!(shots, 5);
 
@@ -2527,11 +2320,7 @@ mod tests {
             "expected ammo=29, got 30",
             "expected reserve_ammo=0, got 115",
         ] {
-            assert!(
-                bad.failures.iter().any(|f| f.contains(want)),
-                "missing failure '{want}' in {:?}",
-                bad.failures
-            );
+            assert!(bad.failures.iter().any(|f| f.contains(want)), "missing failure '{want}' in {:?}", bad.failures);
         }
         fs::remove_dir_all(&dir).ok();
     }
@@ -2542,7 +2331,15 @@ mod tests {
             validate_package_name(ok).unwrap();
         }
         for bad in [
-            "", "2fast", "my game", "../escape", "my.game", "fn", "test", "con", "manifold-core",
+            "",
+            "2fast",
+            "my game",
+            "../escape",
+            "my.game",
+            "fn",
+            "test",
+            "con",
+            "manifold-core",
             "euclidean_starter",
         ] {
             assert!(validate_package_name(bad).is_err(), "{bad} should be rejected");
@@ -2569,11 +2366,7 @@ mod tests {
         assert!(!main_member.contains("ENGINE_ASSETS"));
         assert!(main_member.contains("resolved_assets_dir"));
         assert!(main_member.contains("cargo run -p my-game"));
-        let main_alone = scaffold_main_rs(
-            "my-game",
-            true,
-            Some(EngineAssets::Absolute(Path::new("C:/engine/assets"))),
-        );
+        let main_alone = scaffold_main_rs("my-game", true, Some(EngineAssets::Absolute(Path::new("C:/engine/assets"))));
         assert!(main_alone.contains("const ENGINE_ASSETS: &str = \"C:/engine/assets\";"));
         assert!(main_alone.contains("track_liminal_tape_drone"));
         assert!(!main_alone.contains("cargo run -p"), "a standalone game runs with plain `cargo run`");
@@ -2622,10 +2415,7 @@ mod tests {
         assert!(!game.join(".gitignore").exists(), "an in-checkout game builds into the engine's target");
 
         let main_rs = fs::read_to_string(game.join("src/main.rs")).unwrap();
-        assert!(
-            main_rs.contains("concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/../../assets\")"),
-            "{main_rs}"
-        );
+        assert!(main_rs.contains("concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/../../assets\")"), "{main_rs}");
         assert!(!main_rs.contains("cargo run -p"), "{main_rs}");
         fs::remove_dir_all(&root).ok();
     }
@@ -2648,7 +2438,11 @@ mod tests {
         let other = root.join("games/other-name");
         new_in(&root, &["t47-m2", "--member", "--dir", &other.to_string_lossy()]).unwrap();
         assert!(other.join("Cargo.toml").is_file());
-        for bad in [root.join("tools/g"), root.join("games/a/b"), std::env::temp_dir().join("elsewhere_t47")] {
+        for bad in [
+            root.join("tools/g"),
+            root.join("games/a/b"),
+            std::env::temp_dir().join("elsewhere_t47"),
+        ] {
             let err = new_in(&root, &["t47-m3", "--member", "--dir", &bad.to_string_lossy()])
                 .expect_err("--member outside games/ is an error");
             assert!(err.contains("--member"), "{err}");
@@ -2688,24 +2482,16 @@ mod tests {
         let dir = root.join("games/locked");
         fs::create_dir_all(&dir).unwrap();
         write_in_root_files(&root, &dir).unwrap();
-        assert_eq!(
-            fs::read(dir.join("Cargo.lock")).unwrap(),
-            fs::read(root.join("Cargo.lock")).unwrap()
-        );
+        assert_eq!(fs::read(dir.join("Cargo.lock")).unwrap(), fs::read(root.join("Cargo.lock")).unwrap());
         fs::remove_dir_all(&root).ok();
     }
 
     #[test]
     fn assets_fallback_uses_the_manifest_dir() {
-        let main_rs = scaffold_main_rs(
-            "my-game",
-            false,
-            Some(EngineAssets::FromManifestDir(Path::new("../../assets"))),
-        );
+        let main_rs =
+            scaffold_main_rs("my-game", false, Some(EngineAssets::FromManifestDir(Path::new("../../assets"))));
         assert!(
-            main_rs.contains(
-                "const ENGINE_ASSETS: &str = concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/../../assets\");"
-            ),
+            main_rs.contains("const ENGINE_ASSETS: &str = concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/../../assets\");"),
             "{main_rs}"
         );
         assert!(main_rs.contains("opts.assets_dir = Some(ENGINE_ASSETS.into());"));
@@ -2717,10 +2503,7 @@ mod tests {
         let base = absolute(&std::env::temp_dir()).join("rel47");
         assert_eq!(relative_path(&base.join("games/g"), &base), Some(PathBuf::from("../..")));
         assert_eq!(relative_path(&base.join("games/a/b"), &base), Some(PathBuf::from("../../..")));
-        assert_eq!(
-            relative_path(&base.join("games/g"), &base.join("target")),
-            Some(PathBuf::from("../../target"))
-        );
+        assert_eq!(relative_path(&base.join("games/g"), &base.join("target")), Some(PathBuf::from("../../target")));
         assert_eq!(relative_path(&base, &base), Some(PathBuf::from(".")));
         #[cfg(windows)]
         assert_eq!(relative_path(Path::new("C:/a/b"), Path::new("D:/a")), None);
@@ -2743,8 +2526,17 @@ mod tests {
     #[test]
     fn every_subcommand_has_usage() {
         for cmd in [
-            "info", "bake-assets", "audio", "levels", "validate", "shot", "playtest", "map", "agree",
-            "bench", "new",
+            "info",
+            "bake-assets",
+            "audio",
+            "levels",
+            "validate",
+            "shot",
+            "playtest",
+            "map",
+            "agree",
+            "bench",
+            "new",
         ] {
             assert!(subcommand_usage(cmd).is_some(), "{cmd}");
         }

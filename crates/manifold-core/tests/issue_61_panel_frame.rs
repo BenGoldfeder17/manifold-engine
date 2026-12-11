@@ -18,10 +18,7 @@ fn panel_band_is_a_ring() {
     let o = EdgeKind::Exit.opening().expect("an exit has an opening");
     for floor in [0.0, 0.3] {
         for e in 0..4u8 {
-            let mut cell = Cell {
-                floor: Plane::flat(floor),
-                ..Cell::default()
-            };
+            let mut cell = Cell { floor: Plane::flat(floor), ..Cell::default() };
             cell.edges[e as usize].kind = EdgeKind::Exit;
             let mid_z = (o.z0 + o.z1) * 0.5;
             let w = |f: f32, zr: f32| panel_frame_weight(&cell, e, panel_point(&cell, e, f, zr));
@@ -38,10 +35,7 @@ fn panel_band_is_a_ring() {
             assert_eq!(w(0.5, 0.02), 0.0, "edge {e} floor {floor}: bottom");
 
             // A plain wall has no opening and so no band.
-            let wall = Cell {
-                floor: Plane::flat(floor),
-                ..Cell::default()
-            };
+            let wall = Cell { floor: Plane::flat(floor), ..Cell::default() };
             assert_eq!(
                 panel_frame_weight(&wall, e, panel_point(&wall, e, o.f0 + 0.02, mid_z)),
                 0.0,

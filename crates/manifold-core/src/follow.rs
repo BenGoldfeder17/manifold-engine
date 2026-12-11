@@ -79,12 +79,7 @@ pub fn walk_segment(
     len: f32,
     clearance: f32,
 ) -> Option<SegmentEnd> {
-    if (cell as usize) >= world.len()
-        || !finite3(pos)
-        || !finite3(dir)
-        || !len.is_finite()
-        || !clearance.is_finite()
-    {
+    if (cell as usize) >= world.len() || !finite3(pos) || !finite3(dir) || !len.is_finite() || !clearance.is_finite() {
         return None;
     }
     // Also refuses a length that overflows (a finite but huge `dir`).
@@ -110,14 +105,7 @@ pub fn walk_segment(
 
     let a = advance(world, cell, pos, d, reach, max_steps);
     let reach = if !blocked && !a.stopped { len } else { a.walked };
-    Some(SegmentEnd {
-        cell: a.cell,
-        pos: a.pos,
-        dir: a.dir,
-        xf: a.xf,
-        reach,
-        blocked,
-    })
+    Some(SegmentEnd { cell: a.cell, pos: a.pos, dir: a.dir, xf: a.xf, reach, blocked })
 }
 
 /// End of [`advance`]: where a surface-free walk of a given length ended.
@@ -170,33 +158,15 @@ fn advance(world: &World, cell: CellId, o: [f32; 3], d: [f32; 3], reach: f32, ma
         // A walk that reaches an edge exactly stays on this side of it.
         if t_total + t_exit >= reach {
             let t = (reach - t_total).max(0.0);
-            return Advanced {
-                cell,
-                pos: end(o, d, t),
-                dir: d,
-                xf,
-                walked: t_total + t,
-                stopped: false,
-            };
+            return Advanced { cell, pos: end(o, d, t), dir: d, xf, walked: t_total + t, stopped: false };
         }
         let edge = &world.cell(cell).edges[e as usize];
         if !edge.linked() || steps >= max_steps {
-            return Advanced {
-                cell,
-                pos: end(o, d, t_exit),
-                dir: d,
-                xf,
-                walked: t_total + t_exit,
-                stopped: true,
-            };
+            return Advanced { cell, pos: end(o, d, t_exit), dir: d, xf, walked: t_total + t_exit, stopped: true };
         }
 
         t_total += t_exit;
-        o = [
-            o[0] + d[0] * t_exit,
-            o[1] + d[1] * t_exit,
-            o[2] + d[2] * t_exit,
-        ];
+        o = [o[0] + d[0] * t_exit, o[1] + d[1] * t_exit, o[2] + d[2] * t_exit];
         let x = xf_of(e, edge);
         let p = x.point([o[0], o[1]]);
         let v = x.dir([d[0], d[1]]);
@@ -321,11 +291,7 @@ pub fn follow_camera(
     let f = [cy * cp, sy * cp, sp];
     let s = if mirror { -1.0 } else { 1.0 };
     let right = [sy * s, -cy * s, 0.0];
-    let mut o = [
-        right[0] * offsets.shoulder,
-        right[1] * offsets.shoulder,
-        offsets.height,
-    ];
+    let mut o = [right[0] * offsets.shoulder, right[1] * offsets.shoulder, offsets.height];
     let mut ol = norm3(o);
     if ol > MAX_FOLLOW_LEG {
         let k = MAX_FOLLOW_LEG / ol;
@@ -340,14 +306,7 @@ pub fn follow_camera(
         let r = p1.reach;
         (p1, [u[0] * r, u[1] * r, u[2] * r])
     } else {
-        let p1 = SegmentEnd {
-            cell: anchor_cell,
-            pos: anchor,
-            dir: f,
-            xf: Xf::IDENTITY,
-            reach: 0.0,
-            blocked: false,
-        };
+        let p1 = SegmentEnd { cell: anchor_cell, pos: anchor, dir: f, xf: Xf::IDENTITY, reach: 0.0, blocked: false };
         (p1, [0.0; 3])
     };
 
@@ -357,24 +316,9 @@ pub fn follow_camera(
     let p2 = walk_segment(world, p1.cell, p1.pos, back, distance, CAMERA_CLEARANCE)?;
 
     let xf = p1.xf.then(&p2.xf);
-    let camera = Camera {
-        cell: p2.cell,
-        pos: p2.pos,
-        yaw: xf.yaw(yaw),
-        pitch,
-        roll: 0.0,
-        mirror: mirror ^ xf.mirror,
-        fov_y,
-    };
-    Some(FollowCamera {
-        camera,
-        xf,
-        pivot_cell: p1.cell,
-        pivot_pos: p1.pos,
-        pivot_dir,
-        pivot_offset,
-        boom: p2.reach,
-    })
+    let camera =
+        Camera { cell: p2.cell, pos: p2.pos, yaw: xf.yaw(yaw), pitch, roll: 0.0, mirror: mirror ^ xf.mirror, fov_y };
+    Some(FollowCamera { camera, xf, pivot_cell: p1.cell, pivot_pos: p1.pos, pivot_dir, pivot_offset, boom: p2.reach })
 }
 
 fn finite3(v: [f32; 3]) -> bool {

@@ -28,19 +28,14 @@ room = "a"
 side = "east"
 offset = 0
 "#;
-    let world = LevelBlueprint::from_toml_str(src)
-        .and_then(|b| b.compile())
-        .expect("the blueprint compiles");
+    let world = LevelBlueprint::from_toml_str(src).and_then(|b| b.compile()).expect("the blueprint compiles");
     let mut s = GameSession::new(world, AssetRegistry::builtin_starter(), PostProfile::CleanModern);
     s.hud.message = None;
     s
 }
 
 fn walk(forward: f32) -> PlayerInput {
-    PlayerInput {
-        move_forward: forward,
-        ..PlayerInput::default()
-    }
+    PlayerInput { move_forward: forward, ..PlayerInput::default() }
 }
 
 /// Step `secs` seconds with `input`; the number of `ExitReached` events.
@@ -48,11 +43,7 @@ fn run(s: &mut GameSession, input: &PlayerInput, secs: f32) -> usize {
     let mut n = 0;
     for _ in 0..(secs / DT).round() as usize {
         let out = s.step(input, DT);
-        n += out
-            .events
-            .iter()
-            .filter(|e| matches!(e, GameEvent::ExitReached { .. }))
-            .count();
+        n += out.events.iter().filter(|e| matches!(e, GameEvent::ExitReached { .. })).count();
     }
     n
 }
@@ -83,10 +74,7 @@ fn exit_can_be_left_to_the_game() {
 
     // Step back from the panel, then press interact facing it: one report, still playing.
     assert_eq!(run(&mut s, &walk(-1.0), 0.1), 0);
-    let press = PlayerInput {
-        interact: true,
-        ..PlayerInput::default()
-    };
+    let press = PlayerInput { interact: true, ..PlayerInput::default() };
     assert_eq!(run(&mut s, &press, DT), 1, "interacting with the panel reports it");
     assert_eq!(s.status, GameStatus::Playing);
     assert_eq!(s.hud.message, None);

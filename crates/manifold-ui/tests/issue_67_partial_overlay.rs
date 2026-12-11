@@ -7,8 +7,8 @@
 use manifold_core::view::{HudPanels, PostProfile};
 use manifold_ui::canvas::UiCanvas;
 use manifold_ui::{
-    UiAnchor, UiController, UiCustomElement, UiMinimapCell, UiMinimapDot, UiMinimapSnapshot, UiNav,
-    UiQuestSummary, UiRenderContext,
+    UiAnchor, UiController, UiCustomElement, UiMinimapCell, UiMinimapDot, UiMinimapSnapshot, UiNav, UiQuestSummary,
+    UiRenderContext,
 };
 
 const W: u32 = 1280;
@@ -180,8 +180,7 @@ fn hidden_panels_cost_nothing() {
     // Compass, vitals and weapon dock are hidden: turning, losing health and firing change
     // nothing on screen, so nothing is redrawn and the revision stays.
     let last = frames.last().unwrap().clone();
-    let (full, partial, rev) =
-        (ui.overlay_redraw_count(), ui.overlay_partial_redraw_count(), ui.overlay_revision());
+    let (full, partial, rev) = (ui.overlay_redraw_count(), ui.overlay_partial_redraw_count(), ui.overlay_revision());
     let mut next = last.clone();
     next.player_yaw += 0.7;
     next.health -= 25.0;
@@ -336,9 +335,7 @@ fn check_dirty_rects_cover(frames: &[UiRenderContext], w: u32, h: u32) {
             for x in 0..w {
                 let k = ((y * w + x) * 4) as usize;
                 if img[k..k + 4] != prev_img[k..k + 4] {
-                    let covered = rects
-                        .iter()
-                        .any(|r| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]);
+                    let covered = rects.iter().any(|r| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]);
                     assert!(covered, "frame {i}: changed pixel ({x}, {y}) outside {rects:?}");
                 }
             }
@@ -378,7 +375,13 @@ fn clip_limits_every_primitive_to_the_rectangle() {
     let (w, h) = (320u32, 200u32);
     let mut full = UiCanvas::new(w, h);
     draw(&mut full);
-    for clip in [[0, 0, 320, 200], [37, 23, 101, 77], [230, 100, 200, 200], [-10, -10, 15, 15], [50, 50, 0, 10]] {
+    for clip in [
+        [0, 0, 320, 200],
+        [37, 23, 101, 77],
+        [230, 100, 200, 200],
+        [-10, -10, 15, 15],
+        [50, 50, 0, 10],
+    ] {
         let mut c = UiCanvas::from_rgba(w, h, vec![0u8; (w * h * 4) as usize]);
         c.set_clip(Some(clip));
         draw(&mut c);

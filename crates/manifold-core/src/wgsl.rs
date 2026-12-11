@@ -46,10 +46,7 @@ pub fn prelude() -> String {
     }
 
     for (slug, v) in mat::ALL_NAMES {
-        s.push_str(&format!(
-            "const MAT_{}: u32 = {v}u;\n",
-            slug.to_ascii_uppercase()
-        ));
+        s.push_str(&format!("const MAT_{}: u32 = {v}u;\n", slug.to_ascii_uppercase()));
     }
     s.push_str(&format!("const MAT_SKY: u32 = {}u;\n", mat::SKY));
 
@@ -210,10 +207,7 @@ pub fn prelude() -> String {
     ] {
         s.push_str(&format!("const SPRITE_{name}: u32 = {v}u;\n"));
     }
-    s.push_str(&format!(
-        "const MAX_DECALS_PER_CELL: u32 = {}u;\n",
-        crate::view::MAX_DECALS_PER_CELL
-    ));
+    s.push_str(&format!("const MAX_DECALS_PER_CELL: u32 = {}u;\n", crate::view::MAX_DECALS_PER_CELL));
     // Sprite atlas frame size; the number of kinds per atlas column comes from the atlas height.
     s.push_str(&format!(
         "const SPRITE_TILE_W: i32 = {};\nconst SPRITE_TILE_H: i32 = {};\n",
@@ -236,10 +230,7 @@ pub fn prelude() -> String {
     }
     s.push_str("    default { return vec4<f32>(1.0, 0.0, 0.0, 0.0); }\n  }\n}\n");
 
-    let max_parts = (0..prop::COUNT)
-        .map(|k| crate::solid::prop_shape(k).len())
-        .max()
-        .unwrap_or(0);
+    let max_parts = (0..prop::COUNT).map(|k| crate::solid::prop_shape(k).len()).max().unwrap_or(0);
     s.push_str(&format!("const PROP_MAX_PARTS: i32 = {max_parts};\n"));
     s.push_str("fn prop_part_count(kind: u32) -> i32 {\n  switch kind {\n");
     for k in 0..prop::COUNT {

@@ -6,7 +6,9 @@ use manifold_assets::AssetRegistry;
 use manifold_audio::{AudioBus, AudioCenter, AudioClip, AudioEngine};
 use manifold_core::blueprint::LevelBlueprint;
 use manifold_core::view::PostProfile;
-use manifold_gameplay::{AudioEmitterDef, GameSession, LevelDescriptor, LevelManager, LevelSource, ManifoldGame, session_audio};
+use manifold_gameplay::{
+    AudioEmitterDef, GameSession, LevelDescriptor, LevelManager, LevelSource, ManifoldGame, session_audio,
+};
 
 const SR: u32 = 22_050;
 
@@ -99,7 +101,12 @@ fn registered_in_the_session_plays_in_the_same_frame() {
     let s = game.session_mut();
     s.register_sound("game_hum", sine(110.0), AudioBus::Ambience, true);
     let cell = s.player.pose.cell;
-    s.add_audio_emitter(AudioEmitterDef { id: "hum".into(), cell, sound: "game_hum".into(), ..AudioEmitterDef::default() });
+    s.add_audio_emitter(AudioEmitterDef {
+        id: "hum".into(),
+        cell,
+        sound: "game_hum".into(),
+        ..AudioEmitterDef::default()
+    });
     game.sync_audio(&engine);
     let (status, warnings) = engine.with_center(|ac| (ac.emitter_status(), ac.runtime_warnings().to_vec())).unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");
@@ -111,7 +118,12 @@ fn registered_in_the_session_plays_in_the_same_frame() {
     s.register_sound("game_chirp", sine(880.0), AudioBus::Sfx, false);
     let cell = s.player.pose.cell;
     assert!(s.play_sound_event_at(cell, [0.8, 0.5, 0.0], "game_chirp", 1.0));
-    s.add_audio_emitter(AudioEmitterDef { id: "chirp".into(), cell, sound: "game_chirp".into(), ..AudioEmitterDef::default() });
+    s.add_audio_emitter(AudioEmitterDef {
+        id: "chirp".into(),
+        cell,
+        sound: "game_chirp".into(),
+        ..AudioEmitterDef::default()
+    });
     let before = ac.inspect().active_voices;
     let inputs = session_audio::audio_frame_inputs_from_center(&s, &ac);
     session_audio::apply_session_score_audio(&mut s, &mut ac, &inputs);

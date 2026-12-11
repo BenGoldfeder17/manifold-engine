@@ -89,7 +89,7 @@ fn real_scale_metres_to_cells() {
     // 2 authored metres = 1 cell; 1 x 0.5 m = 0.5 x 0.25 cells.
     assert!((hi[2] - lo[2] - 1.0).abs() < 1e-5, "height {}", hi[2] - lo[2]);
     assert!(near(lo, [-0.25, -0.125, 0.0], 1e-5), "lo {lo:?}");
-    assert!((m.target_height - 1.0).abs() < 1e-4,"target_height {}", m.target_height);
+    assert!((m.target_height - 1.0).abs() < 1e-4, "target_height {}", m.target_height);
 
     // A target_height next to real_scale does not change the size.
     let both = compile("real_scale = true\ntarget_height = 3.0");
@@ -121,18 +121,16 @@ fn same_meaning_as_assets_toml() {
         for real_scale in [false, true] {
             for keep_origin in [false, true] {
                 for height in [0.5f32, 1.7] {
-                    let mut keys = format!("target_height = {height}\nreal_scale = {real_scale}\nkeep_origin = {keep_origin}\n");
+                    let mut keys =
+                        format!("target_height = {height}\nreal_scale = {real_scale}\nkeep_origin = {keep_origin}\n");
                     if let Some(k) = scale {
                         keys.push_str(&format!("scale = {k}\n"));
                     }
                     let asset = compile(&keys);
                     let entry: MeshManifestEntry =
-                        toml::from_str(&format!("id = \"sizing_box\"\npath = \"meshes/sizing_box.glb\"\n{keys}")).unwrap();
-                    assert_eq!(
-                        asset.import,
-                        entry.import_options(fallback),
-                        "keys:\n{keys}"
-                    );
+                        toml::from_str(&format!("id = \"sizing_box\"\npath = \"meshes/sizing_box.glb\"\n{keys}"))
+                            .unwrap();
+                    assert_eq!(asset.import, entry.import_options(fallback), "keys:\n{keys}");
                 }
             }
         }

@@ -24,8 +24,8 @@ fn open_grid_distances_not_steps() {
     let listener = Pose::new(p.at(mid, mid), 0.5, 0.5, 0.0);
     for k in [4u32, 8, 10, 11, 20] {
         let at = sound(p.at(mid + k, mid), [0.5, 0.5]);
-        let cue = hear_within(&w, &listener, &at, 27.0)
-            .unwrap_or_else(|| panic!("sound {k} cells straight ahead not heard"));
+        let cue =
+            hear_within(&w, &listener, &at, 27.0).unwrap_or_else(|| panic!("sound {k} cells straight ahead not heard"));
         assert!((cue.distance - k as f32).abs() < 1.0e-3, "straight {k}: distance {}", cue.distance);
     }
     for k in [3u32, 6, 10, 15] {
@@ -150,7 +150,12 @@ fn portals_and_mirrors() {
     let new = hear_within(&w, &ml, &at2, 27.0).expect("hear_within from the mirrored side");
     assert!(old.pan.abs() > 0.05, "mirrored test sound should be off-centre (pan {})", old.pan);
     assert!((new.pan - old.pan).abs() < 1.0e-4, "mirrored pan {} vs hear {}", new.pan, old.pan);
-    assert!((new.distance - old.distance).abs() < 1.0e-4, "mirrored distance {} vs hear {}", new.distance, old.distance);
+    assert!(
+        (new.distance - old.distance).abs() < 1.0e-4,
+        "mirrored distance {} vs hear {}",
+        new.distance,
+        old.distance
+    );
 }
 
 #[test]

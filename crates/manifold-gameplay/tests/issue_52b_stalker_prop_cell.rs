@@ -41,11 +41,7 @@ fn follow_into_rack_cell(tuning: StalkerTuning) -> (GameStatus, AiBehaviorState,
     let (mut world, n, c, s_cell) = rack_room();
     world.meta.spawn = Pose::new(c, 0.1, 0.5, std::f32::consts::PI);
     let mut s = GameSession::new(world, AssetRegistry::builtin_starter(), PostProfile::CleanModern);
-    let mut def = ActorSpawnDef::new(
-        "hunter",
-        "stalker_ai",
-        Pose::new(n, 0.5, 0.5, -std::f32::consts::FRAC_PI_2),
-    );
+    let mut def = ActorSpawnDef::new("hunter", "stalker_ai", Pose::new(n, 0.5, 0.5, -std::f32::consts::FRAC_PI_2));
     def.stalker = tuning;
     let i = s.spawn_actor_from_def(&def);
     for _ in 0..(5.0 / DT) as usize {
@@ -66,17 +62,10 @@ fn follow_into_rack_cell(tuning: StalkerTuning) -> (GameStatus, AiBehaviorState,
 /// index and the cells C and S.
 fn investigate_scene() -> (GameSession, usize, CellId, CellId) {
     let (mut world, _n, c, s_cell) = rack_room();
-    assert!(
-        !clear_line(&world, s_cell, [0.5, 0.5, 0.7], [0.5, 1.92, 0.7]),
-        "the rack hides the player"
-    );
+    assert!(!clear_line(&world, s_cell, [0.5, 0.5, 0.7], [0.5, 1.92, 0.7]), "the rack hides the player");
     world.meta.spawn = Pose::new(s_cell, 0.5, 0.5, std::f32::consts::FRAC_PI_2);
     let mut s = GameSession::new(world, AssetRegistry::builtin_starter(), PostProfile::CleanModern);
-    let def = ActorSpawnDef::new(
-        "hunter",
-        "stalker_ai",
-        Pose::new(c, 0.5, 0.92, -std::f32::consts::FRAC_PI_2),
-    );
+    let def = ActorSpawnDef::new("hunter", "stalker_ai", Pose::new(c, 0.5, 0.92, -std::f32::consts::FRAC_PI_2));
     let i = s.spawn_actor_from_def(&def);
     s.actors[i].ai_state = AiBehaviorState::Investigate;
     s.actors[i].ai_target_cell = Some(s_cell);
@@ -172,9 +161,7 @@ fn all_doors_masked_resets() {
     let mut b = WorldBuilder::new();
     let r = b.euclidean_room(3, 1, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0);
     let (w, m) = (r.at(0, 0), r.at(1, 0));
-    let p = b
-        .euclidean_room(1, 1, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0)
-        .at(0, 0);
+    let p = b.euclidean_room(1, 1, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0).at(0, 0);
     let mut world = b.finish(LevelMeta::default());
     world.meta.spawn = Pose::new(p, 0.5, 0.5, 0.0);
     let mut s = GameSession::new(world, AssetRegistry::builtin_starter(), PostProfile::CleanModern);
@@ -197,11 +184,5 @@ fn all_doors_masked_resets() {
 fn investigating_stalker_inside_a_prop_cell_reaches_a_cell_behind_the_prop() {
     let (mut s, i, _c, _s_cell) = investigate_scene();
     run(&mut s, 10.0);
-    assert_eq!(
-        s.status,
-        GameStatus::GameOver,
-        "state {:?}, pose {:?}",
-        s.actors[i].ai_state,
-        s.actors[i].pose
-    );
+    assert_eq!(s.status, GameStatus::GameOver, "state {:?}, pose {:?}", s.actors[i].ai_state, s.actors[i].pose);
 }

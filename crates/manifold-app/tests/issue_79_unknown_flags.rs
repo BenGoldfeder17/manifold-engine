@@ -64,8 +64,14 @@ fn far_typos_get_no_hint_and_equals_syntax_is_explained() {
 
     let err = stderr_of_parse("--zzzzzzzz --size=800x600 --fullscreen=yes");
     assert!(err.contains("unknown flag '--zzzzzzzz'; it is ignored"), "no hint for a far miss: {err}");
-    assert!(err.contains("unknown flag '--size=800x600' (did you mean '--size'? put the value after a space, not '=')"), "stderr: {err}");
-    assert!(err.contains("unknown flag '--fullscreen=yes' (did you mean '--fullscreen'? it takes no value)"), "stderr: {err}");
+    assert!(
+        err.contains("unknown flag '--size=800x600' (did you mean '--size'? put the value after a space, not '=')"),
+        "stderr: {err}"
+    );
+    assert!(
+        err.contains("unknown flag '--fullscreen=yes' (did you mean '--fullscreen'? it takes no value)"),
+        "stderr: {err}"
+    );
     // A typo of a declared game flag is pointed at the game's flag.
     let err = stderr_of_parse("--demo-shto x.png");
     assert!(err.contains("unknown flag '--demo-shto' (did you mean '--demo-shot'?)"), "stderr: {err}");
@@ -109,7 +115,16 @@ fn known_flags_unchanged() {
     assert_eq!((o.initial_size, o.render_config.output_size), ((800, 600), (800, 600)));
     assert!(o.unknown_flags.is_empty());
 
-    let o = parse(&["--players", "2", "--split", "vertical", "--quality", "low", "--headless-shot", "s.png"]);
+    let o = parse(&[
+        "--players",
+        "2",
+        "--split",
+        "vertical",
+        "--quality",
+        "low",
+        "--headless-shot",
+        "s.png",
+    ]);
     assert_eq!((o.local_players, o.split), (2, SplitDirection::Vertical));
     assert_eq!(o.render_config.quality, RayQuality::Low);
     assert_eq!(o.headless_shot.as_deref(), Some(Path::new("s.png")));

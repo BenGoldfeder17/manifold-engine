@@ -15,9 +15,7 @@
 
 use manifold_app::{AppOptions, run_game};
 use manifold_audio::AudioEngine;
-use manifold_gameplay::{
-    GameEvent, GameSession, LevelManager, ManifoldGame, UiAnchor, UiCustomElement,
-};
+use manifold_gameplay::{GameEvent, GameSession, LevelManager, ManifoldGame, UiAnchor, UiCustomElement};
 use std::path::Path;
 
 struct EuclideanCampaignGame {
@@ -37,10 +35,7 @@ impl EuclideanCampaignGame {
             }),
             None => LevelManager::builtin_starter(),
         };
-        let mut game = Self {
-            manager,
-            beacons_calibrated: 0,
-        };
+        let mut game = Self { manager, beacons_calibrated: 0 };
         game.on_level_loaded();
         game
     }
@@ -74,10 +69,8 @@ impl ManifoldGame for EuclideanCampaignGame {
         for ev in events {
             if let GameEvent::ActorInteracted { actor_id, .. } = ev {
                 self.beacons_calibrated += 1;
-                self.manager.session_mut().hud.objective_text = format!(
-                    "ACTIVATED {} ({} TOTAL) - PROCEED TO EXIT",
-                    actor_id, self.beacons_calibrated
-                );
+                self.manager.session_mut().hud.objective_text =
+                    format!("ACTIVATED {} ({} TOTAL) - PROCEED TO EXIT", actor_id, self.beacons_calibrated);
                 self.refresh_hud();
             }
         }

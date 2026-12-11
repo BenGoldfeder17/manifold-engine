@@ -62,7 +62,17 @@ fn registry() -> AssetRegistry {
     pb.add_box([0.05, -0.015, 0.08], [0.15, 0.015, 0.1], [0.9, 0.5, 0.1, 1.0], 0.4, 0.0);
     pb.add_box([0.1, 0.04, 0.02], [0.3, 0.08, 0.06], [0.1, 0.6, 0.9, 1.0], 0.4, 0.0);
     let nodes = vec![MeshNode::from_trs("root", None, [0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3])];
-    let gun = MeshAsset::finish_full("gun", "test", "test", CoordSpace::ManifoldZUp, nodes, vec![pb.finish()], vec![], vec![], 0.06);
+    let gun = MeshAsset::finish_full(
+        "gun",
+        "test",
+        "test",
+        CoordSpace::ManifoldZUp,
+        nodes,
+        vec![pb.finish()],
+        vec![],
+        vec![],
+        0.06,
+    );
     reg.add_mesh(gun, false).unwrap();
     reg
 }
@@ -72,11 +82,26 @@ fn placement(camera: &Camera) -> MeshPlacement<'static> {
     let (f, r, u) = camera.basis();
     let p = [0, 1, 2].map(|k| camera.pos[k] + f[k] * 0.25 + r[k] * 0.1 - u[k] * 0.1);
     let pose = Pose { cell: camera.cell, x: p[0], y: p[1], yaw: camera.yaw, mirror: camera.mirror };
-    MeshPlacement { mesh_id: "gun", pose, z_offset: p[2], tilt: MeshTilt::new(camera.pitch, camera.roll), view_model: true, ..Default::default() }
+    MeshPlacement {
+        mesh_id: "gun",
+        pose,
+        z_offset: p[2],
+        tilt: MeshTilt::new(camera.pitch, camera.roll),
+        view_model: true,
+        ..Default::default()
+    }
 }
 
 fn frame_scene<'a>(world: &'a World, camera: Camera, meshes: Option<&'a MeshGpuFrame>, reset: bool) -> FrameScene<'a> {
-    FrameScene { world: Some(world), camera, meshes, sky: world.meta.sky, fog_density: 0.0, reset_history: reset, ..FrameScene::default() }
+    FrameScene {
+        world: Some(world),
+        camera,
+        meshes,
+        sky: world.meta.sky,
+        fog_density: 0.0,
+        reset_history: reset,
+        ..FrameScene::default()
+    }
 }
 
 fn renderer(ctx: &GpuContext, world: &World, upscale_mode: UpscaleMode) -> Renderer {
@@ -134,7 +159,11 @@ fn run(ctx: &GpuContext, world: &World, mode: UpscaleMode, cams: &[Camera], gun:
         rgba = r.render_to_rgba8(&ctx.device, &ctx.queue, &frame_scene(world, *cam, meshes, k == 0)).0;
     }
     save(&format!("{name}.png"), &rgba);
-    Shot { rgba, g: r.read_gbuffer(&ctx.device, &ctx.queue).unwrap(), res: r.read_resolved(&ctx.device, &ctx.queue).unwrap() }
+    Shot {
+        rgba,
+        g: r.read_gbuffer(&ctx.device, &ctx.queue).unwrap(),
+        res: r.read_resolved(&ctx.device, &ctx.queue).unwrap(),
+    }
 }
 
 /// Chebyshev distance (in pixels, capped at `cap`) from every pixel to the nearest `true` pixel
@@ -148,7 +177,11 @@ fn distance_to(mask: &[bool], cap: i32) -> Vec<i32> {
                     (-r..=r).any(|dy| {
                         (-r..=r).any(|dx| {
                             let (nx, ny) = (x + dx, y + dy);
-                            nx >= 0 && ny >= 0 && nx < W as i32 && ny < H as i32 && mask[(ny as u32 * W + nx as u32) as usize]
+                            nx >= 0
+                                && ny >= 0
+                                && nx < W as i32
+                                && ny < H as i32
+                                && mask[(ny as u32 * W + nx as u32) as usize]
                         })
                     })
                 })
@@ -203,7 +236,11 @@ fn resolve_hands_view_model_pixels_to_the_upscaler_as_nearest_with_zero_motion()
     assert!(far.len() > (W * H) as usize / 2);
     let changed = far
         .iter()
-        .filter(|&&i| res.color[i] != bare.res.color[i] || res.depth[i] != bare.res.depth[i] || res.motion[i] != bare.res.motion[i])
+        .filter(|&&i| {
+            res.color[i] != bare.res.color[i]
+                || res.depth[i] != bare.res.depth[i]
+                || res.motion[i] != bare.res.motion[i]
+        })
         .count();
     assert_eq!(changed, 0, "{changed} of {} pixels far from the view model changed in the resolve pass", far.len());
 }
@@ -217,7 +254,14 @@ fn view_model_edge_is_not_darkened_or_blended_by_a_nearer_wall() {
     let at_wall = room(3, 3);
     let open = room(3, 4);
     let pos = [0.5, 1.0 - WALL_T - 0.025, EYE];
-    let a = run(&ctx, &at_wall, UpscaleMode::Bilinear, &[camera(cell_at(&at_wall, 1, 2), pos, NORTH)], true, "edge_at_wall");
+    let a = run(
+        &ctx,
+        &at_wall,
+        UpscaleMode::Bilinear,
+        &[camera(cell_at(&at_wall, 1, 2), pos, NORTH)],
+        true,
+        "edge_at_wall",
+    );
     let b = run(&ctx, &open, UpscaleMode::Bilinear, &[camera(cell_at(&open, 1, 2), pos, NORTH)], true, "edge_open");
     let vm = a.view_model_mask();
     assert_eq!(vm, b.view_model_mask(), "the view model covers the same pixels");
@@ -241,7 +285,10 @@ fn view_model_edge_is_not_darkened_or_blended_by_a_nearer_wall() {
             edge_dark += (rel > 0.02) as usize;
         }
     }
-    eprintln!("edge {edge} px: {edge_dark} darker by >2% at the wall (worst {:.1}%); inner {inner} px, {inner_diff} differ", worst * 100.0);
+    eprintln!(
+        "edge {edge} px: {edge_dark} darker by >2% at the wall (worst {:.1}%); inner {inner} px, {inner_diff} differ",
+        worst * 100.0
+    );
     assert!(inner > 500 && edge > 300);
     assert_eq!(inner_diff, 0, "premise: the view model's inner pixels are lit the same in both rooms");
     assert_eq!(edge_dark, 0, "{edge_dark} of {edge} view-model edge pixels are darkened by the wall behind them");
@@ -264,10 +311,12 @@ fn tsr_does_not_carry_motion_across_the_view_model_outline_when_the_camera_turns
         let mv = bare.res.motion[i];
         let px = (i as u32 % W) as f32 + 0.5 + mv[0] * W as f32;
         let py = (i as u32 / W) as f32 + 0.5 + mv[1] * H as f32;
-        (-1..=1).any(|dy| (-1..=1).any(|dx| {
-            let (x, y) = (px as i32 + dx, py as i32 + dy);
-            x >= 0 && y >= 0 && x < W as i32 && y < H as i32 && vm[(y as u32 * W + x as u32) as usize]
-        }))
+        (-1..=1).any(|dy| {
+            (-1..=1).any(|dx| {
+                let (x, y) = (px as i32 + dx, py as i32 + dy);
+                x >= 0 && y >= 0 && x < W as i32 && y < H as i32 && vm[(y as u32 * W + x as u32) as usize]
+            })
+        })
     };
     // Measured on this machine: before the fix rim 4.5, trailing 12.5; after it 0.4 and 4.8.
     let (rim, n_rim) = mean_diff(&gun.rgba, &bare.rgba, |i| dist[i] == 1 && !trailing(i));

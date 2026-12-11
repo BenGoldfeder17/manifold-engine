@@ -8,8 +8,8 @@ use manifold_core::gpu::{LightBake, pack_cells};
 use manifold_core::view::Camera;
 use manifold_core::world::{Pose, World};
 use manifold_render::{
-    BackendPreference, DebugView, FrameScene, GpuContext, RayQuality, RenderConfig, Renderer,
-    UpscaleMode, create_headless_context_with_texture_layers,
+    BackendPreference, DebugView, FrameScene, GpuContext, RayQuality, RenderConfig, Renderer, UpscaleMode,
+    create_headless_context_with_texture_layers,
 };
 
 const W: u32 = 640;
@@ -33,7 +33,12 @@ fn wall_of_quads() -> MeshAsset {
         let (y0, z0) = (-(c - 10.0), r);
         pb.set_texture(k as u32);
         pb.add_quad(
-            [[0.0, y0 - 0.05, z0 + 0.05], [0.0, y0 - 0.95, z0 + 0.05], [0.0, y0 - 0.95, z0 + 0.95], [0.0, y0 - 0.05, z0 + 0.95]],
+            [
+                [0.0, y0 - 0.05, z0 + 0.05],
+                [0.0, y0 - 0.95, z0 + 0.05],
+                [0.0, y0 - 0.95, z0 + 0.95],
+                [0.0, y0 - 0.05, z0 + 0.95],
+            ],
             [-1.0, 0.0, 0.0],
             [1.0; 4],
             0.9,
@@ -42,7 +47,17 @@ fn wall_of_quads() -> MeshAsset {
     }
     let nodes = vec![MeshNode::from_trs("root", None, [0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3])];
     let textures = (0..QUADS).map(|k| flat(colour(k))).collect();
-    MeshAsset::finish_full("quad_wall", "test", "test", CoordSpace::ManifoldZUp, nodes, vec![pb.finish()], vec![], textures, 1.3)
+    MeshAsset::finish_full(
+        "quad_wall",
+        "test",
+        "test",
+        CoordSpace::ManifoldZUp,
+        nodes,
+        vec![pb.finish()],
+        vec![],
+        textures,
+        1.3,
+    )
 }
 
 fn world(floor: &str) -> World {
@@ -138,7 +153,11 @@ fn quad_centre(reg: &AssetRegistry, world: &World, cam: &Camera, k: usize) -> (u
     let (c, r) = ((k % COLS) as f32, (k / COLS) as f32);
     let local = [0.0, -(c - 10.0) - 0.5, r + 0.5];
     let s = m.norm_scale;
-    let p = [(local[0] + m.norm_offset[0]) * s, (local[1] + m.norm_offset[1]) * s, (local[2] + m.norm_offset[2]) * s];
+    let p = [
+        (local[0] + m.norm_offset[0]) * s,
+        (local[1] + m.norm_offset[1]) * s,
+        (local[2] + m.norm_offset[2]) * s,
+    ];
     // Instance at room cell (3, 2) local (0.5, 0.5), floor 0, z offset 0.1; camera in cell (0, 2).
     let world_p = [p[0] + 3.5, p[1] + 0.5, p[2] + 0.1];
     let _ = world;
@@ -204,7 +223,14 @@ fn texture_arrays_go_past_256_layers_and_degrade_cleanly_on_a_256_layer_device()
     override_every_slot(&mut reg);
     // Floor material 127 (moss_velvet): only overridable when all 128 slots fit.
     let w = world("moss_velvet");
-    let cam = Camera { cell: w.meta.spawn.cell, pos: [0.3, 0.5, 0.75], yaw: 0.0, pitch: 0.0, fov_y: 50f32.to_radians(), ..Camera::default() };
+    let cam = Camera {
+        cell: w.meta.spawn.cell,
+        pos: [0.3, 0.5, 0.75],
+        yaw: 0.0,
+        pitch: 0.0,
+        fov_y: 50f32.to_radians(),
+        ..Camera::default()
+    };
     let floor_cam = Camera { pitch: -1.2, ..cam };
     let slot127 = [200, 254, 40];
     let floor_px = |img: &[u8]| px(img, W / 2, H * 3 / 4);

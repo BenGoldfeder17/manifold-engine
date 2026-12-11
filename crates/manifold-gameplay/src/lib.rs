@@ -12,62 +12,61 @@
 
 #![forbid(unsafe_code)]
 
+pub mod avatar;
 pub mod level_manager;
 pub mod npc;
 mod players;
-pub mod third_person;
-pub mod avatar;
-pub mod weapon;
 pub mod session_audio;
+pub mod third_person;
+pub mod weapon;
 
+pub use avatar::{AvatarClips, AvatarState, PlayerAvatar};
 pub use level_manager::{
-    CheckpointSnapshot, LevelDescriptor, LevelManager, LevelPlaylistEntry, LevelPlaylistManifest,
-    LevelSource, ManagedGame, PersistentProgress, builtin_level_playlist_entries,
+    CheckpointSnapshot, LevelDescriptor, LevelManager, LevelPlaylistEntry, LevelPlaylistManifest, LevelSource,
+    ManagedGame, PersistentProgress, builtin_level_playlist_entries,
 };
 pub use npc::{
-    ActiveNpcDialogue, NpcEntity, NpcStepContext, NpcStepOutcome, QuestEntry, QuestStatus,
-    ShotSpec, aim_projectile_at_player,
-};
-pub use weapon::{
-    CarriedWeapon, FireMode, MuzzleFlash, WeaponBlast, WeaponDef, WeaponProjectile, WeaponRecoil,
-    WeaponSounds,
+    ActiveNpcDialogue, NpcEntity, NpcStepContext, NpcStepOutcome, QuestEntry, QuestStatus, ShotSpec,
+    aim_projectile_at_player,
 };
 pub use session_audio::{AudioCommand, AudioEmitterDef, SessionAudio};
 pub use third_person::{OWN_BODY_HIDE_DIST, PlayerView, THIRD_PERSON_AIM_RANGE, ThirdPersonRig, ViewMode};
-pub use avatar::{AvatarClips, AvatarState, PlayerAvatar};
+pub use weapon::{
+    CarriedWeapon, FireMode, MuzzleFlash, WeaponBlast, WeaponDef, WeaponProjectile, WeaponRecoil, WeaponSounds,
+};
 
-use manifold_assets::{AssetRegistry, MeshGpuFrame, MeshPlacement};
 pub use manifold_assets::MeshTilt;
+use manifold_assets::{AssetRegistry, MeshGpuFrame, MeshPlacement};
 use manifold_core::consts::{BODY_H, BODY_H_CROUCH, BODY_R, EYE, EYE_CROUCH, decal, flag};
 use manifold_core::follow::walk_segment;
 use manifold_core::gpu::{GpuCell, LightBake, pack_cell, pack_cells};
 use manifold_core::march::{Surf, clear_line, march};
 use manifold_core::motion::{Body, try_move};
 pub use manifold_core::portal::GlueHandle;
-pub use manifold_core::visuals::{EdgeVisuals, FrameTint};
 use manifold_core::rng::{Rng, hash2};
 use manifold_core::topo::{Unfolded, exit_edge, pass_sight, pass_walk, unfold, xf_of};
 use manifold_core::validate::{can_walk, can_walk_past_props, walk_distances_to};
 use manifold_core::view::{
-    Camera, GameStatus, HudState, NO_OWNER, PostEffectsState, PostProfile, SoundAt, SoundCue,
-    SoundKind, SpriteInst, hear, sprite_kind,
+    Camera, GameStatus, HudState, NO_OWNER, PostEffectsState, PostProfile, SoundAt, SoundCue, SoundKind, SpriteInst,
+    hear, sprite_kind,
 };
 use manifold_core::view::{MAX_DECALS_PER_CELL, MAX_PLACED_DECALS, PlacedDecal, decal_surface_at};
-use manifold_physics::PhysicsRayHit;
+pub use manifold_core::visuals::{EdgeVisuals, FrameTint};
 use manifold_core::world::{
-    ActorSpawnDef, CellId, DoorSpawnDef, DynamicLightDef, EdgeKind, EventRuleDef, Light,
-    NpcDisposition, NpcRole, NpcSpawnDef, Pose, RuleAction, RuleCondition, StalkerTuning, World,
+    ActorSpawnDef, CellId, DoorSpawnDef, DynamicLightDef, EdgeKind, EventRuleDef, Light, NpcDisposition, NpcRole,
+    NpcSpawnDef, Pose, RuleAction, RuleCondition, StalkerTuning, World,
 };
 use manifold_light::{BakeConfig, bake, rebake_around};
+use manifold_physics::PhysicsRayHit;
 use manifold_physics::{
-    BodyId, CharacterMoveCmd, CharacterPhysics, ColliderShape, DEFAULT_EXPLOSION_DAMAGE,
-    DEFAULT_SPLASH_DAMAGE, PhysicsEvent, PhysicsWorld, Projectile, RigidBody, TriggerVolume, step_character_physics_ex,
+    BodyId, CharacterMoveCmd, CharacterPhysics, ColliderShape, DEFAULT_EXPLOSION_DAMAGE, DEFAULT_SPLASH_DAMAGE,
+    PhysicsEvent, PhysicsWorld, Projectile, RigidBody, TriggerVolume, step_character_physics_ex,
 };
 use manifold_render::{DynamicLightInput, FlashlightState, RenderConfig};
 pub use manifold_ui::{UiAnchor, UiCustomElement};
 use manifold_ui::{
-    UiAssetStats, UiInteractPrompt, UiLevelItem, UiMinimapCell, UiMinimapDot, UiMinimapSnapshot,
-    UiNpcSummary, UiQuestSummary, UiRenderContext, UiSettingsSnapshot,
+    UiAssetStats, UiInteractPrompt, UiLevelItem, UiMinimapCell, UiMinimapDot, UiMinimapSnapshot, UiNpcSummary,
+    UiQuestSummary, UiRenderContext, UiSettingsSnapshot,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -485,11 +484,7 @@ impl CharacterController {
         if !self.phys.wall_run_enabled && self.wall_lean == 0.0 {
             return;
         }
-        let target = if self.phys.wall_running {
-            self.phys.wall_run_side * Self::WALL_LEAN_MAX
-        } else {
-            0.0
-        };
+        let target = if self.phys.wall_running { self.phys.wall_run_side * Self::WALL_LEAN_MAX } else { 0.0 };
         self.wall_lean += (target - self.wall_lean) * (9.0 * dt).clamp(0.0, 1.0);
         if target == 0.0 && self.wall_lean.abs() < 1.0e-4 {
             self.wall_lean = 0.0;
@@ -497,28 +492,13 @@ impl CharacterController {
     }
 
     pub fn camera(&self, _world: &World) -> Camera {
-        let bob_z = if self.phys.grounded {
-            (self.bob_phase.sin() * 0.016) * self.comfort_bob_scale
-        } else {
-            0.0
-        };
-        let roll = if self.phys.grounded {
-            ((self.bob_phase * 0.5).cos() * 0.008) * self.comfort_bob_scale
-        } else {
-            0.0
-        };
-        let roll = if self.wall_lean == 0.0 {
-            roll
-        } else {
-            roll + self.wall_lean
-        };
+        let bob_z = if self.phys.grounded { (self.bob_phase.sin() * 0.016) * self.comfort_bob_scale } else { 0.0 };
+        let roll =
+            if self.phys.grounded { ((self.bob_phase * 0.5).cos() * 0.008) * self.comfort_bob_scale } else { 0.0 };
+        let roll = if self.wall_lean == 0.0 { roll } else { roll + self.wall_lean };
         Camera {
             cell: self.pose.cell,
-            pos: [
-                self.pose.x,
-                self.pose.y,
-                self.phys.z + self.eye_z_current + bob_z,
-            ],
+            pos: [self.pose.x, self.pose.y, self.phys.z + self.eye_z_current + bob_z],
             yaw: self.pose.yaw,
             pitch: self.pitch,
             roll,
@@ -690,7 +670,8 @@ impl ViewModelMount {
             // Screen left is `-r` (the mirrored right in a mirrored chart), so the composed axes
             // have the chart's handedness and the model is the mirror image there.
             let to_chart = |a: [f32; 3]| [0, 1, 2].map(|k| f[k] * a[0] - r[k] * a[1] + u[k] * a[2]);
-            let [fwd, left, up] = manifold_assets::mesh_axes(self.yaw, MeshTilt::new(self.pitch, self.roll), false).map(to_chart);
+            let [fwd, left, up] =
+                manifold_assets::mesh_axes(self.yaw, MeshTilt::new(self.pitch, self.roll), false).map(to_chart);
             yaw_tilt_of_axes(fwd, left, up)
         };
         let pose = Pose { cell: camera.cell, x: p[0], y: p[1], yaw, mirror: camera.mirror };
@@ -773,11 +754,7 @@ fn yaw_tilt_of_axes(fwd: [f32; 3], left: [f32; 3], up: [f32; 3]) -> (f32, MeshTi
 fn stalker_can_step(world: &World, cell: CellId, e: u8, goal: Option<CellId>) -> bool {
     let edge = &world.cell(cell).edges[e as usize];
     pass_walk(edge)
-        && if goal == Some(edge.to) {
-            can_walk_past_props(world, cell, e)
-        } else {
-            can_walk(world, cell, e)
-        }
+        && if goal == Some(edge.to) { can_walk_past_props(world, cell, e) } else { can_walk(world, cell, e) }
 }
 
 /// Walk distances to `to` over the edges a stalker heading for `to` can take
@@ -840,13 +817,8 @@ fn patrol_door(world: &World, actor: &Actor) -> Option<u8> {
         return None;
     }
     // FNV-1a of the id: a stable per-actor salt.
-    let id_hash = actor
-        .id
-        .bytes()
-        .fold(0x811C_9DC5u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193));
-    let salt = id_hash
-        ^ actor.patrol_steps.wrapping_mul(0x9E37_79B9)
-        ^ actor.patrol_from.unwrap_or(4) as u32;
+    let id_hash = actor.id.bytes().fold(0x811C_9DC5u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193));
+    let salt = id_hash ^ actor.patrol_steps.wrapping_mul(0x9E37_79B9) ^ actor.patrol_from.unwrap_or(4) as u32;
     Some(doors[hash2(here, salt) as usize % n])
 }
 
@@ -857,9 +829,7 @@ impl Actor {
             "turret" | "defense_turret" => ActorArchetype::DefenseTurret,
             "static_prop" | "static" => ActorArchetype::StaticProp,
             _ => {
-                if def.tag.as_deref() == Some("turret")
-                    || def.mesh_asset.as_deref() == Some("defense_turret")
-                {
+                if def.tag.as_deref() == Some("turret") || def.mesh_asset.as_deref() == Some("defense_turret") {
                     ActorArchetype::DefenseTurret
                 } else {
                     ActorArchetype::AnimatedProp
@@ -968,16 +938,8 @@ impl PortalStyle {
     /// Both mouths get a frame glowing in `rgb` (linear, `0..1`) at `strength`
     /// (`0..EDGE_TINT_MAX_STRENGTH`).
     pub fn tinted(rgb_a: [f32; 3], rgb_b: [f32; 3], strength: f32) -> Self {
-        let mouth = |rgb| {
-            Some(EdgeVisuals {
-                wall_mat: None,
-                frame_tint: Some(FrameTint { rgb, strength }),
-            })
-        };
-        Self {
-            mouth_a: mouth(rgb_a),
-            mouth_b: mouth(rgb_b),
-        }
+        let mouth = |rgb| Some(EdgeVisuals { wall_mat: None, frame_tint: Some(FrameTint { rgb, strength }) });
+        Self { mouth_a: mouth(rgb_a), mouth_b: mouth(rgb_b) }
     }
 }
 
@@ -1056,13 +1018,8 @@ pub const INTERACT_GAZE_MAX_ANGLE: f32 = 0.6;
 /// Meshes whose actors are pushable by default (`ActorPhysicsDef::pushable` unset): a dynamic
 /// 15 kg body with restitution 0.28 (unless `mass` / `restitution` are set) that the player can
 /// shove and pick up.
-pub const DEFAULT_PUSHABLE_MESHES: &[&str] = &[
-    "cargo_crate",
-    "oil_drum",
-    "explosive_barrel",
-    "traffic_cone",
-    "wooden_pallet",
-];
+pub const DEFAULT_PUSHABLE_MESHES: &[&str] =
+    &["cargo_crate", "oil_drum", "explosive_barrel", "traffic_cone", "wooden_pallet"];
 
 /// An actor's collider from `def.physics`: a box when `half_extents` is set, else a cylinder
 /// whose `radius` / `height` come from the keys when set and otherwise from the automatic rule
@@ -1082,9 +1039,7 @@ fn actor_collider_shape(def: &ActorSpawnDef, target_h: f32, warnings: &mut Vec<S
                     def.id
                 ));
             }
-            let shape = ColliderShape::Box {
-                half_extents: p.half_extents,
-            };
+            let shape = ColliderShape::Box { half_extents: p.half_extents };
             // The box is still used; the player meets it only near its centre's cell.
             if !manifold_physics::player_body_fully_seen(&shape, BODY_R) {
                 warnings.push(format!(
@@ -1216,10 +1171,7 @@ pub struct BuiltinMessages {
 
 impl Default for BuiltinMessages {
     fn default() -> Self {
-        Self {
-            enabled: true,
-            overrides: BTreeMap::new(),
-        }
+        Self { enabled: true, overrides: BTreeMap::new() }
     }
 }
 
@@ -1228,10 +1180,7 @@ impl BuiltinMessages {
         if BUILTIN_MESSAGE_KEYS.contains(&key) {
             Ok(())
         } else {
-            Err(format!(
-                "unknown built-in message '{key}' (known: {})",
-                BUILTIN_MESSAGE_KEYS.join(", ")
-            ))
+            Err(format!("unknown built-in message '{key}' (known: {})", BUILTIN_MESSAGE_KEYS.join(", ")))
         }
     }
 
@@ -1250,12 +1199,7 @@ impl BuiltinMessages {
     /// The template in use for `key` (override or default); `None` for an unknown key.
     pub fn template(&self, key: &str) -> Option<&str> {
         let i = BUILTIN_MESSAGE_KEYS.iter().position(|k| *k == key)?;
-        Some(
-            self.overrides
-                .get(key)
-                .map(String::as_str)
-                .unwrap_or(BUILTIN_MESSAGE_DEFAULTS[i]),
-        )
+        Some(self.overrides.get(key).map(String::as_str).unwrap_or(BUILTIN_MESSAGE_DEFAULTS[i]))
     }
 }
 
@@ -1269,9 +1213,7 @@ fn fill_message_template(template: &str, vars: &[(&str, &str)]) -> String {
         let after = &rest[open + 1..];
         let value = after.find('}').and_then(|close| {
             let name = &after[..close];
-            vars.iter()
-                .find(|(k, _)| *k == name)
-                .map(|(_, v)| (*v, close))
+            vars.iter().find(|(k, _)| *k == name).map(|(_, v)| (*v, close))
         });
         match value {
             Some((v, close)) => {
@@ -1396,7 +1338,13 @@ impl GameSession {
     /// `cell`'s chart, as in `PhysicsEvent::ProjectileHitWorld`): on the floor, the ceiling or
     /// the wall facing the normal, centred on the hit. `None` when the point is not on a floor,
     /// ceiling or wall of the cell (a prop, a pillar, a mesh, a body).
-    pub fn stamp_decal(&mut self, cell: CellId, pos: [f32; 3], normal: [f32; 3], stamp: &DecalStamp) -> Option<DecalHandle> {
+    pub fn stamp_decal(
+        &mut self,
+        cell: CellId,
+        pos: [f32; 3],
+        normal: [f32; 3],
+        stamp: &DecalStamp,
+    ) -> Option<DecalHandle> {
         let (surface, at) = decal_surface_at(&self.world, cell, pos, normal)?;
         let decal = PlacedDecal {
             cell,
@@ -1631,10 +1579,7 @@ impl GameSession {
 
         let mut player = CharacterController::new(world.meta.spawn);
         if (player.pose.cell as usize) < world.len() {
-            player.phys.z = world
-                .cell(player.pose.cell)
-                .floor
-                .at(player.pose.x, player.pose.y);
+            player.phys.z = world.cell(player.pose.cell).floor.at(player.pose.x, player.pose.y);
         }
 
         let mut physics = PhysicsWorld::new();
@@ -1654,32 +1599,14 @@ impl GameSession {
             physics.add_field_def(ff);
         }
 
-        let doors: Vec<DoorState> = world
-            .meta
-            .doors
-            .iter()
-            .cloned()
-            .map(|def| DoorState { def })
-            .collect();
-        let rules: Vec<RuleState> = world
-            .meta
-            .rules
-            .iter()
-            .cloned()
-            .map(|def| RuleState {
-                def,
-                fired: false,
-                last_state: false,
-            })
-            .collect();
+        let doors: Vec<DoorState> = world.meta.doors.iter().cloned().map(|def| DoorState { def }).collect();
+        let rules: Vec<RuleState> =
+            world.meta.rules.iter().cloned().map(|def| RuleState { def, fired: false, last_state: false }).collect();
         let dynamic_lights = world.meta.lights.clone();
 
         let seed = world.meta.seed;
         let title = world.meta.name.clone();
-        let post = PostEffectsState {
-            profile: post_profile,
-            ..PostEffectsState::default()
-        };
+        let post = PostEffectsState { profile: post_profile, ..PostEffectsState::default() };
         let hud = HudState {
             title,
             status: GameStatus::Playing,
@@ -1807,11 +1734,7 @@ impl GameSession {
             self.actors.push(actor);
             return;
         }
-        let floor_z = self
-            .world
-            .cell(def.pose.cell)
-            .floor
-            .at(def.pose.x, def.pose.y);
+        let floor_z = self.world.cell(def.pose.cell).floor.at(def.pose.x, def.pose.y);
         let mesh_str = def.mesh_asset.as_deref().unwrap_or("");
         // The list gives the default; `physics.pushable` decides only whether the player may
         // shove or pick the body up (a listed mesh keeps its 15 kg body either way).
@@ -1848,23 +1771,9 @@ impl GameSession {
             ));
         }
         let mut body = if mass > 0.0 && actor.archetype != ActorArchetype::StalkerAi {
-            RigidBody::dynamic_prop(
-                0,
-                Some(actor.id.clone()),
-                def.pose,
-                floor_z + def.z_offset,
-                shape,
-                mass,
-                rest,
-            )
+            RigidBody::dynamic_prop(0, Some(actor.id.clone()), def.pose, floor_z + def.z_offset, shape, mass, rest)
         } else {
-            RigidBody::static_hitbox(
-                0,
-                Some(actor.id.clone()),
-                def.pose,
-                floor_z + def.z_offset,
-                shape,
-            )
+            RigidBody::static_hitbox(0, Some(actor.id.clone()), def.pose, floor_z + def.z_offset, shape)
         };
         if def.physics.pushable == Some(false) {
             body.can_be_pushed = false;
@@ -1881,17 +1790,9 @@ impl GameSession {
     pub fn spawn_npc(&mut self, def: &NpcSpawnDef) -> &mut NpcEntity {
         let mut npc = NpcEntity::from_spawn_def(def);
         if (def.pose.cell as usize) < self.world.len() {
-            let shape = ColliderShape::Cylinder {
-                radius: npc.hitbox_radius,
-                height: npc.hitbox_height,
-            };
-            let body = RigidBody::static_hitbox(
-                0,
-                Some(format!("npc:{}", npc.id)),
-                def.pose,
-                npc.feet_z(&self.world),
-                shape,
-            );
+            let shape = ColliderShape::Cylinder { radius: npc.hitbox_radius, height: npc.hitbox_height };
+            let body =
+                RigidBody::static_hitbox(0, Some(format!("npc:{}", npc.id)), def.pose, npc.feet_z(&self.world), shape);
             npc.body_id = Some(self.physics.add_body(body));
         } else {
             self.setup_warnings.push(format!(
@@ -1914,10 +1815,7 @@ impl GameSession {
     pub fn spawn_actor(&mut self, actor: Actor) {
         if actor.body_id.is_none()
             && actor.view_model.is_none()
-            && matches!(
-                actor.archetype,
-                ActorArchetype::StalkerAi | ActorArchetype::DefenseTurret
-            )
+            && matches!(actor.archetype, ActorArchetype::StalkerAi | ActorArchetype::DefenseTurret)
             && self.warned_bodyless.insert(actor.id.clone())
         {
             let msg = format!(
@@ -1993,16 +1891,10 @@ impl GameSession {
         npc.talked_count = npc.talked_count.saturating_add(1);
         npc.highlight_timer = 1.6;
         let start_node = npc.start_node_id(node_id);
-        let voice = npc
-            .voice_sfx
-            .clone()
-            .unwrap_or_else(|| "npc_greet_chime".into());
+        let voice = npc.voice_sfx.clone().unwrap_or_else(|| "npc_greet_chime".into());
         self.active_dialogue = None;
-        self.active_npc_dialogue = Some(ActiveNpcDialogue {
-            npc_id: npc.id.clone(),
-            node_id: start_node,
-            selected_choice: 0,
-        });
+        self.active_npc_dialogue =
+            Some(ActiveNpcDialogue { npc_id: npc.id.clone(), node_id: start_node, selected_choice: 0 });
         self.dialogue_player = self.acting_player;
         self.queued_sfx.push(voice);
         true
@@ -2015,11 +1907,7 @@ impl GameSession {
     pub fn select_dialogue_choice(&mut self, choice_idx: usize) -> Vec<GameEvent> {
         let mut events = Vec::new();
         let mut dirty = Vec::new();
-        let chooser = if self.dialogue_player < self.player_count() {
-            self.dialogue_player
-        } else {
-            0
-        };
+        let chooser = if self.dialogue_player < self.player_count() { self.dialogue_player } else { 0 };
         if self.select_dialogue_choice_inner(chooser, choice_idx, &mut events, &mut dirty) {
             let snap = events.clone();
             let by = vec![Some(chooser); snap.len()];
@@ -2038,9 +1926,7 @@ impl GameSession {
         let npc = self.npcs.iter().find(|n| n.id == active.npc_id)?;
         let node = npc.dialogue_node(&active.node_id)?;
         let open = |c: &manifold_core::world::DialogueChoiceDef| {
-            c.require_item
-                .as_ref()
-                .is_none_or(|r| self.collected_items.contains(r))
+            c.require_item.as_ref().is_none_or(|r| self.collected_items.contains(r))
         };
         if node.choices.get(active.selected_choice).is_some_and(open) {
             return Some(active.selected_choice);
@@ -2076,10 +1962,7 @@ impl GameSession {
         let Some(choice) = node.choices.get(choice_idx).cloned() else {
             return false;
         };
-        let next_exists = choice
-            .next_node
-            .as_deref()
-            .map(|id| npc.dialogue_node(id).is_some());
+        let next_exists = choice.next_node.as_deref().map(|id| npc.dialogue_node(id).is_some());
         if let Some(req) = &choice.require_item
             && !self.collected_items.contains(req)
         {
@@ -2090,20 +1973,14 @@ impl GameSession {
         }
 
         self.queued_sfx.push("ui_click_confirm".into());
-        events.push(GameEvent::NpcDialogueChoice {
-            npc_id: active.npc_id.clone(),
-            choice_label: choice.label.clone(),
-        });
+        events.push(GameEvent::NpcDialogueChoice { npc_id: active.npc_id.clone(), choice_label: choice.label.clone() });
 
         self.execute_rule_actions_for(player, choice.actions, events, dirty);
 
         match (choice.next_node, next_exists) {
             (Some(next_id), Some(true)) => {
-                self.active_npc_dialogue = Some(ActiveNpcDialogue {
-                    npc_id: active.npc_id,
-                    node_id: next_id,
-                    selected_choice: 0,
-                });
+                self.active_npc_dialogue =
+                    Some(ActiveNpcDialogue { npc_id: active.npc_id, node_id: next_id, selected_choice: 0 });
             }
             (Some(next_id), _) => {
                 // A misspelled `next_node` ends the conversation instead of looping to the start.
@@ -2115,11 +1992,7 @@ impl GameSession {
             }
             (None, _) => {
                 // Unless an action opened a different conversation, this one is over.
-                if self
-                    .active_npc_dialogue
-                    .as_ref()
-                    .is_some_and(|d| *d == active)
-                {
+                if self.active_npc_dialogue.as_ref().is_some_and(|d| *d == active) {
                     self.active_npc_dialogue = None;
                 }
             }
@@ -2142,7 +2015,16 @@ impl GameSession {
         glow: f32,
     ) {
         self.spawn_particle_burst_tinted(
-            cell, pos, kind, count, speed, lifetime, gravity_scale, radius, glow, [1.0; 3],
+            cell,
+            pos,
+            kind,
+            count,
+            speed,
+            lifetime,
+            gravity_scale,
+            radius,
+            glow,
+            [1.0; 3],
         );
     }
 
@@ -2175,12 +2057,7 @@ impl GameSession {
             let elev = self.rng.range_f32(-0.2, 0.9);
             let spd = speed * self.rng.range_f32(0.45, 1.15);
             self.particles.push(Particle {
-                pose: Pose::new(
-                    cell,
-                    pos[0].clamp(0.02, 0.98),
-                    pos[1].clamp(0.02, 0.98),
-                    ang,
-                ),
+                pose: Pose::new(cell, pos[0].clamp(0.02, 0.98), pos[1].clamp(0.02, 0.98), ang),
                 z: pos[2],
                 vel: [ang.cos() * spd, ang.sin() * spd, elev * spd],
                 kind,
@@ -2244,19 +2121,9 @@ impl GameSession {
         dirty_cells: &mut Vec<CellId>,
         raw_sounds: &mut Vec<SoundAt>,
     ) {
-        events.push(GameEvent::Explosion {
-            cell,
-            pos,
-            radius,
-            owner_id: owner_id.to_string(),
-        });
+        events.push(GameEvent::Explosion { cell, pos, radius, owner_id: owner_id.to_string() });
         self.queued_sfx.push("explosion_thud".into());
-        raw_sounds.push(SoundAt {
-            kind: SoundKind::ImpactKnock,
-            cell,
-            pos: [pos[0], pos[1]],
-            gain: 1.0,
-        });
+        raw_sounds.push(SoundAt { kind: SoundKind::ImpactKnock, cell, pos: [pos[0], pos[1]], gain: 1.0 });
 
         // Stamp scorch decal onto the blast cell
         if (cell as usize) < self.world.len() {
@@ -2275,42 +2142,11 @@ impl GameSession {
             age: 0.0,
             lifetime: 0.45,
         });
-        self.spawn_particle_burst(
-            cell,
-            pos,
-            sprite_kind::VFX_FIREBALL,
-            6,
-            1.5,
-            0.55,
-            -0.15,
-            0.24,
-            1.8,
-        );
-        self.spawn_particle_burst(
-            cell,
-            pos,
-            sprite_kind::VFX_SMOKE,
-            5,
-            0.9,
-            1.15,
-            -0.25,
-            0.26,
-            0.0,
-        );
-        self.spawn_particle_burst(
-            cell,
-            pos,
-            sprite_kind::VFX_SPARK,
-            8,
-            3.2,
-            0.60,
-            0.8,
-            0.09,
-            2.0,
-        );
+        self.spawn_particle_burst(cell, pos, sprite_kind::VFX_FIREBALL, 6, 1.5, 0.55, -0.15, 0.24, 1.8);
+        self.spawn_particle_burst(cell, pos, sprite_kind::VFX_SMOKE, 5, 0.9, 1.15, -0.25, 0.26, 0.0);
+        self.spawn_particle_burst(cell, pos, sprite_kind::VFX_SPARK, 8, 3.2, 0.60, 0.8, 0.09, 2.0);
         let shard_seed = self.rng.next_u32() as u64;
-        self.physics
-            .spawn_shatter_debris(cell, pos, 6, 3.6, shard_seed);
+        self.physics.spawn_shatter_debris(cell, pos, 6, 3.6, shard_seed);
 
         let hits = self.physics.apply_radial_impulse(
             &self.world,
@@ -2336,15 +2172,13 @@ impl GameSession {
                 self.player.health = (self.player.health - dmg).max(0.0);
             } else if let Some(aid) = &h.actor_id {
                 if let Some(npc_id) = aid.strip_prefix("npc:") {
-                    if let Some(ni) = self.npcs.iter().position(|n| {
-                        n.id == npc_id && n.alive && n.disposition == NpcDisposition::Hostile
-                    }) {
+                    if let Some(ni) = self
+                        .npcs
+                        .iter()
+                        .position(|n| n.id == npc_id && n.alive && n.disposition == NpcDisposition::Hostile)
+                    {
                         let npc = &self.npcs[ni];
-                        let at = [
-                            npc.pose.x,
-                            npc.pose.y,
-                            npc.feet_z(&self.world) + npc.hitbox_height * 0.5,
-                        ];
+                        let at = [npc.pose.x, npc.pose.y, npc.feet_z(&self.world) + npc.hitbox_height * 0.5];
                         let ncell = npc.pose.cell;
                         self.npcs[ni].highlight_timer = 0.45;
                         self.damage_npc(ni, splash_damage * h.falloff, ncell, at, owner_id, events);
@@ -2364,9 +2198,7 @@ impl GameSession {
                         if let Some(bid) = a.body_id.take() {
                             self.physics.remove_body(bid);
                         }
-                        events.push(GameEvent::ActorDestroyed {
-                            actor_id: destroyed_id,
-                        });
+                        events.push(GameEvent::ActorDestroyed { actor_id: destroyed_id });
                         if e_rad > 0.0 {
                             let az = self.actor_blast_z(ap, az_off);
                             chain_explosions.push((ap.cell, [ap.x, ap.y, az], e_rad, e_force));
@@ -2421,9 +2253,7 @@ impl GameSession {
             if let Some(bid) = npc.body_id.take() {
                 self.physics.remove_body(bid);
             }
-            events.push(GameEvent::NpcDefeated {
-                npc_id: defeated_id,
-            });
+            events.push(GameEvent::NpcDefeated { npc_id: defeated_id });
         }
     }
 
@@ -2502,11 +2332,7 @@ impl GameSession {
 
     fn refresh_cells_into(&mut self, cells: &[CellId], dirty_cells: &mut Vec<CellId>) {
         let n = self.world.len();
-        let seeds: Vec<CellId> = cells
-            .iter()
-            .copied()
-            .filter(|&c| (c as usize) < n)
-            .collect();
+        let seeds: Vec<CellId> = cells.iter().copied().filter(|&c| (c as usize) < n).collect();
         if seeds.is_empty() {
             return;
         }
@@ -2561,12 +2387,7 @@ impl GameSession {
 
     /// Open a registered door (`DoorState`), rebaking lighting incrementally so light spills through immediately!
     /// Returns `false` (and emits nothing) for an unknown, already open or misplaced door.
-    pub fn open_door(
-        &mut self,
-        door_id: &str,
-        events: &mut Vec<GameEvent>,
-        dirty_cells: &mut Vec<CellId>,
-    ) -> bool {
+    pub fn open_door(&mut self, door_id: &str, events: &mut Vec<GameEvent>, dirty_cells: &mut Vec<CellId>) -> bool {
         let n = self.world.len();
         let Some(door) = self.doors.iter_mut().find(|d| d.def.id == door_id) else {
             return false;
@@ -2578,9 +2399,7 @@ impl GameSession {
         door.def.open = true;
         let (cid, e, kind) = (door.def.cell, door.def.edge, door.def.open_kind);
         self.set_door_edge(cid, e, kind, dirty_cells);
-        events.push(GameEvent::DoorOpened {
-            door_id: door_id.to_string(),
-        });
+        events.push(GameEvent::DoorOpened { door_id: door_id.to_string() });
         self.queued_sfx.push("door_hydraulic_open".into());
         true
     }
@@ -2589,13 +2408,9 @@ impl GameSession {
     /// or to an exit.
     fn reserved_edge(&self, cell: CellId, edge: u8) -> Option<String> {
         for d in &self.doors {
-            if (d.def.cell, d.def.edge) == (cell, edge)
-                || self.door_twin(d.def.cell, d.def.edge) == Some((cell, edge))
+            if (d.def.cell, d.def.edge) == (cell, edge) || self.door_twin(d.def.cell, d.def.edge) == Some((cell, edge))
             {
-                return Some(format!(
-                    "edge {edge} of cell {cell} holds door '{}'",
-                    d.def.id
-                ));
+                return Some(format!("edge {edge} of cell {cell} holds door '{}'", d.def.id));
             }
         }
         let is_exit = self.world.meta.exits.contains(&(cell, edge))
@@ -2610,12 +2425,7 @@ impl GameSession {
     /// (reported in the next `step`'s `dirty_cells`) and sleeping bodies in and next to them are
     /// woken so they react to the new opening. Refuses edges a declared door or exit sits on, and
     /// edges whose old neighbour face is a door. Close it with [`GameSession::close_portal`].
-    pub fn open_portal(
-        &mut self,
-        a: (CellId, u8),
-        b: (CellId, u8),
-        kind: EdgeKind,
-    ) -> Result<GlueHandle, String> {
+    pub fn open_portal(&mut self, a: (CellId, u8), b: (CellId, u8), kind: EdgeKind) -> Result<GlueHandle, String> {
         self.open_portal_with(a, b, kind, &PortalStyle::default())
     }
 
@@ -2633,9 +2443,7 @@ impl GameSession {
         let current = |w: &World, (c, e): (CellId, u8)| w.cell(c).edges[e as usize].visuals;
         let visuals_a = style.mouth_a.unwrap_or_else(|| current(&self.world, a));
         let visuals_b = style.mouth_b.unwrap_or_else(|| current(&self.world, b));
-        let handle = self
-            .world
-            .glue_runtime_with(a, b, kind, visuals_a, visuals_b)?;
+        let handle = self.world.glue_runtime_with(a, b, kind, visuals_a, visuals_b)?;
         let changed = handle.changed_cells().to_vec();
         self.after_topology_change(&changed);
         Ok(handle)
@@ -2686,9 +2494,7 @@ impl GameSession {
         let current = |w: &World, (c, e): (CellId, u8)| w.cell(c).edges[e as usize].visuals;
         let visuals_from = style.mouth_a.unwrap_or_else(|| current(&self.world, from));
         let visuals_to = style.mouth_b.unwrap_or_else(|| current(&self.world, to));
-        let handle = self
-            .world
-            .glue_runtime_one_way_with(from, to, kind, visuals_from, visuals_to)?;
+        let handle = self.world.glue_runtime_one_way_with(from, to, kind, visuals_from, visuals_to)?;
         let changed = handle.changed_cells().to_vec();
         self.after_topology_change(&changed);
         Ok(handle)
@@ -2730,9 +2536,7 @@ impl GameSession {
         let ok = self.world.cell(cell).edges[edge as usize].kind == EdgeKind::Wall
             && !self.world.is_runtime_portal_edge(cell, edge)
             && self.reserved_edge(cell, edge).is_none()
-            && self
-                .door_twin(cell, edge)
-                .is_none_or(|(tc, te)| self.reserved_edge(tc, te).is_none());
+            && self.door_twin(cell, edge).is_none_or(|(tc, te)| self.reserved_edge(tc, te).is_none());
         ok.then_some((cell, edge))
     }
 
@@ -2814,11 +2618,7 @@ impl GameSession {
 
     /// The rules that match `new_events` (marked fired), in rule order, each with its actions and
     /// the player they act on (see [`GameSession::evaluate_rules_for`]).
-    fn match_rules(
-        &mut self,
-        new_events: &[GameEvent],
-        players: &[Option<usize>],
-    ) -> Vec<(usize, Vec<RuleAction>)> {
+    fn match_rules(&mut self, new_events: &[GameEvent], players: &[Option<usize>]) -> Vec<(usize, Vec<RuleAction>)> {
         let mut actions_to_run = Vec::new();
         // Whether an event matched, and the player of the first event that did.
         let by_event = |k: Option<usize>| match k {
@@ -2829,63 +2629,58 @@ impl GameSession {
             if r.def.once && r.fired {
                 continue;
             }
-            let req_ok = r
-                .def
-                .require_item
-                .as_ref()
-                .is_none_or(|req| self.collected_items.contains(req));
+            let req_ok = r.def.require_item.as_ref().is_none_or(|req| self.collected_items.contains(req));
             let state = match &r.def.when {
-                RuleCondition::OnItemCollected { item } => {
-                    Some(self.collected_items.contains(item))
+                RuleCondition::OnItemCollected { item } => Some(self.collected_items.contains(item)),
+                RuleCondition::OnQuestCompleted { quest_id } => {
+                    Some(self.quests.iter().any(|q| q.id == *quest_id && q.status == QuestStatus::Completed))
                 }
-                RuleCondition::OnQuestCompleted { quest_id } => Some(
-                    self.quests
-                        .iter()
-                        .any(|q| q.id == *quest_id && q.status == QuestStatus::Completed),
-                ),
                 _ => None,
             };
-            let (matched, player) = if let Some(s) = state {
-                let now = s && req_ok;
-                let rising = now && !r.last_state;
-                r.last_state = now;
-                (rising, 0)
-            } else if !req_ok {
-                (false, 0)
-            } else {
-                match &r.def.when {
-                    RuleCondition::OnLevelStart => (!self.rules_started, 0),
-                    RuleCondition::OnActorInteracted { actor_id } => by_event(new_events.iter().position(|ev| {
-                        matches!(ev, GameEvent::ActorInteracted { actor_id: a, .. } if a == actor_id)
-                    })),
-                    RuleCondition::OnActorDestroyed { actor_id } => by_event(new_events.iter().position(|ev| {
-                        matches!(ev, GameEvent::ActorDestroyed { actor_id: a } if a == actor_id)
-                    })),
-                    RuleCondition::OnTriggerEntered { trigger_id } => {
-                        by_event(new_events.iter().position(|ev| {
-                            matches!(ev, GameEvent::TriggerEntered { trigger_id: t, .. } if t == trigger_id)
-                        }))
+            let (matched, player) =
+                if let Some(s) = state {
+                    let now = s && req_ok;
+                    let rising = now && !r.last_state;
+                    r.last_state = now;
+                    (rising, 0)
+                } else if !req_ok {
+                    (false, 0)
+                } else {
+                    match &r.def.when {
+                        RuleCondition::OnLevelStart => (!self.rules_started, 0),
+                        RuleCondition::OnActorInteracted { actor_id } => by_event(new_events.iter().position(
+                            |ev| matches!(ev, GameEvent::ActorInteracted { actor_id: a, .. } if a == actor_id),
+                        )),
+                        RuleCondition::OnActorDestroyed { actor_id } => {
+                            by_event(new_events.iter().position(
+                                |ev| matches!(ev, GameEvent::ActorDestroyed { actor_id: a } if a == actor_id),
+                            ))
+                        }
+                        RuleCondition::OnTriggerEntered { trigger_id } => by_event(new_events.iter().position(
+                            |ev| matches!(ev, GameEvent::TriggerEntered { trigger_id: t, .. } if t == trigger_id),
+                        )),
+                        RuleCondition::OnNpcTalked { npc_id } => by_event(
+                            new_events
+                                .iter()
+                                .position(|ev| matches!(ev, GameEvent::NpcTalked { npc_id: n } if n == npc_id)),
+                        ),
+                        RuleCondition::OnDialogueChoice { npc_id, choice_label } => {
+                            by_event(new_events.iter().position(|ev| {
+                                matches!(
+                                    ev,
+                                    GameEvent::NpcDialogueChoice { npc_id: n, choice_label: l }
+                                    if n == npc_id && l == choice_label
+                                )
+                            }))
+                        }
+                        RuleCondition::OnNpcDefeated { npc_id } => by_event(
+                            new_events
+                                .iter()
+                                .position(|ev| matches!(ev, GameEvent::NpcDefeated { npc_id: n } if n == npc_id)),
+                        ),
+                        RuleCondition::OnItemCollected { .. } | RuleCondition::OnQuestCompleted { .. } => (false, 0),
                     }
-                    RuleCondition::OnNpcTalked { npc_id } => by_event(new_events.iter().position(|ev| {
-                        matches!(ev, GameEvent::NpcTalked { npc_id: n } if n == npc_id)
-                    })),
-                    RuleCondition::OnDialogueChoice {
-                        npc_id,
-                        choice_label,
-                    } => by_event(new_events.iter().position(|ev| {
-                        matches!(
-                            ev,
-                            GameEvent::NpcDialogueChoice { npc_id: n, choice_label: l }
-                            if n == npc_id && l == choice_label
-                        )
-                    })),
-                    RuleCondition::OnNpcDefeated { npc_id } => by_event(new_events.iter().position(|ev| {
-                        matches!(ev, GameEvent::NpcDefeated { npc_id: n } if n == npc_id)
-                    })),
-                    RuleCondition::OnItemCollected { .. }
-                    | RuleCondition::OnQuestCompleted { .. } => (false, 0),
-                }
-            };
+                };
             if matched {
                 r.fired = true;
                 actions_to_run.push((player, r.def.actions.clone()));
@@ -2934,11 +2729,7 @@ impl GameSession {
                     let (pose, z) = (p.pose, p.phys.z);
                     self.spawn_particle_burst(
                         pose.cell,
-                        [
-                            pose.x,
-                            pose.y,
-                            z + 0.45,
-                        ],
+                        [pose.x, pose.y, z + 0.45],
                         sprite_kind::VFX_HEAL_RING,
                         4,
                         0.6,
@@ -2969,11 +2760,7 @@ impl GameSession {
                 RuleAction::SetAmbience { track } => self.queued_ambience = Some(track),
                 RuleAction::LoadLevel { level_id } => self.queued_load_level = Some(level_id),
                 RuleAction::SaveCheckpoint => self.queued_checkpoint = true,
-                RuleAction::StartQuest {
-                    quest_id,
-                    title,
-                    objective,
-                } => {
+                RuleAction::StartQuest { quest_id, title, objective } => {
                     if let Some(q) = self.quests.iter_mut().find(|q| q.id == quest_id) {
                         q.title = title.clone();
                         q.objective = objective.clone();
@@ -2991,10 +2778,7 @@ impl GameSession {
                     self.builtin_message("quest_started", &[("title", &title)], 3.4);
                     events_out.push(GameEvent::QuestStarted { quest_id });
                 }
-                RuleAction::CompleteQuest {
-                    quest_id,
-                    reward_item,
-                } => {
+                RuleAction::CompleteQuest { quest_id, reward_item } => {
                     if let Some(q) = self.quests.iter_mut().find(|q| q.id == quest_id) {
                         q.status = QuestStatus::Completed;
                         q.reward_item = reward_item.clone();
@@ -3019,10 +2803,7 @@ impl GameSession {
                         npc.behavior = behavior;
                     }
                 }
-                RuleAction::SetNpcDisposition {
-                    npc_id,
-                    disposition,
-                } => {
+                RuleAction::SetNpcDisposition { npc_id, disposition } => {
                     if let Some(npc) = self.npcs.iter_mut().find(|n| n.id == npc_id) {
                         npc.disposition = disposition;
                     }
@@ -3047,11 +2828,12 @@ impl GameSession {
     pub fn actor_is_interactable(&self, actor: &Actor) -> bool {
         actor.view_model.is_none()
             && (matches!(
-            actor.tag.as_deref(),
-            Some("pickup" | "interactable" | "relic" | "loot" | "objective_beacon" | "keycard")
-        ) || self.rules.iter().any(|r| {
-            matches!(&r.def.when, RuleCondition::OnActorInteracted { actor_id } if *actor_id == actor.id)
-        }))
+                actor.tag.as_deref(),
+                Some("pickup" | "interactable" | "relic" | "loot" | "objective_beacon" | "keycard")
+            ) || self
+                .rules
+                .iter()
+                .any(|r| matches!(&r.def.when, RuleCondition::OnActorInteracted { actor_id } if *actor_id == actor.id)))
     }
 
     /// Removes the physics body of every view-model actor. Called first in [`Self::step`], so an
@@ -3091,12 +2873,7 @@ impl GameSession {
     /// player's chest, using the session's sight neighbourhood. `None` without a clear line of
     /// sight. Spawn the result with `session.physics.spawn_projectile(..)`.
     /// See [`aim_projectile_at_player`].
-    pub fn aim_at_player(
-        &self,
-        shooter: Pose,
-        muzzle_z: f32,
-        spec: &ShotSpec,
-    ) -> Option<Projectile> {
+    pub fn aim_at_player(&self, shooter: Pose, muzzle_z: f32, spec: &ShotSpec) -> Option<Projectile> {
         self.aim_at_player_index(0, shooter, muzzle_z, spec)
     }
 
@@ -3125,12 +2902,7 @@ impl GameSession {
         if (cell as usize) >= self.world.len() {
             return false;
         }
-        let at = SoundAt {
-            kind: SoundKind::ImpactKnock,
-            cell,
-            pos: [pos[0], pos[1]],
-            gain,
-        };
+        let at = SoundAt { kind: SoundKind::ImpactKnock, cell, pos: [pos[0], pos[1]], gain };
         let Some(cue) = manifold_core::view::hear_within(&self.world, &self.listener_pose(), &at, max_dist) else {
             return false;
         };
@@ -3269,21 +3041,12 @@ impl GameSession {
     /// `a.interact_radius` (straight line in the player's chart) and with a clear line from the
     /// eye to the actor (aimed at 0.25 above its base, or, if blocked, 0.6 above it). Returns the
     /// squared distance and the point (in the player's chart) the clear line reached.
-    fn actor_in_reach(
-        &self,
-        pose: Pose,
-        feet_z: f32,
-        eye_z: f32,
-        a: &Actor,
-        u: &Unfolded,
-    ) -> Option<(f32, [f32; 3])> {
+    fn actor_in_reach(&self, pose: Pose, feet_z: f32, eye_z: f32, a: &Actor, u: &Unfolded) -> Option<(f32, [f32; 3])> {
         let ap = u.to_root.point([a.pose.x, a.pose.y]);
         let d2 = (ap[0] - pose.x).powi(2) + (ap[1] - pose.y).powi(2);
         // Written so that a NaN distance or radius is out of reach.
         (d2 <= a.interact_radius * a.interact_radius).then_some(())?;
-        let base = self.world.cell(a.pose.cell).floor.at(a.pose.x, a.pose.y)
-            + u.to_root.dz
-            + a.z_offset;
+        let base = self.world.cell(a.pose.cell).floor.at(a.pose.x, a.pose.y) + u.to_root.dz + a.z_offset;
         let eye = [pose.x, pose.y, feet_z + eye_z];
         [0.25, 0.6]
             .into_iter()
@@ -3370,20 +3133,10 @@ impl GameSession {
     /// Interact with the friendly NPC or interactable actor [`Self::interact_target`] picks for
     /// the acting player (only actors when `talk` is false: another player's conversation is
     /// open).
-    fn interact_nearby(
-        &mut self,
-        events: &mut Vec<GameEvent>,
-        raw_sounds: &mut Vec<SoundAt>,
-        talk: bool,
-    ) {
+    fn interact_nearby(&mut self, events: &mut Vec<GameEvent>, raw_sounds: &mut Vec<SoundAt>, talk: bool) {
         // The same neighbourhood the prompt uses, so the prompt and the press agree.
-        let unfolded = unfold(
-            &self.world,
-            self.player.pose.cell,
-            self.sight_depth,
-            self.sight_max_cells.max(1),
-            pass_sight,
-        );
+        let unfolded =
+            unfold(&self.world, self.player.pose.cell, self.sight_depth, self.sight_max_cells.max(1), pass_sight);
         let target = self.interact_target(
             self.player.pose,
             self.player.phys.z,
@@ -3409,10 +3162,7 @@ impl GameSession {
                     self.physics.remove_body(bid);
                 }
             }
-            events.push(GameEvent::ActorInteracted {
-                actor_id: actor.id.clone(),
-                tag: actor.tag.clone(),
-            });
+            events.push(GameEvent::ActorInteracted { actor_id: actor.id.clone(), tag: actor.tag.clone() });
             raw_sounds.push(SoundAt {
                 kind: SoundKind::InteractChime,
                 cell: actor.pose.cell,
@@ -3436,9 +3186,7 @@ impl GameSession {
             .iter()
             .filter_map(|a| Some((a.mesh_asset.as_deref()?, a.anim_clip.as_deref()?, a.id.as_str())))
             .chain(
-                self.npcs
-                    .iter()
-                    .filter_map(|n| Some((n.mesh_asset.as_str(), n.anim_clip.as_deref()?, n.id.as_str()))),
+                self.npcs.iter().filter_map(|n| Some((n.mesh_asset.as_str(), n.anim_clip.as_deref()?, n.id.as_str()))),
             );
         let mut new = Vec::new();
         for (mesh, clip, who) in named {
@@ -3465,9 +3213,7 @@ impl GameSession {
     /// ([`GameEvent::ActorDestroyed`]) and loose physics bodies are removed. Does nothing in a
     /// level without void cells and without a kill plane.
     fn apply_void(&mut self, events: &mut Vec<GameEvent>) {
-        if self.world.meta.kill_z.is_none()
-            && !self.world.cells.iter().any(|c| c.flags & flag::VOID != 0)
-        {
+        if self.world.meta.kill_z.is_none() && !self.world.cells.iter().any(|c| c.flags & flag::VOID != 0) {
             return;
         }
         let len = self.world.len();
@@ -3475,19 +3221,9 @@ impl GameSession {
             let pl = self.player(i);
             if self.status == GameStatus::Playing && !pl.down && (pl.pose.cell as usize) < len {
                 let p = pl.pose;
-                if self
-                    .world
-                    .lost_to_void(p.cell, [p.x, p.y], pl.phys.z)
-                {
+                if self.world.lost_to_void(p.cell, [p.x, p.y], pl.phys.z) {
                     self.player_mut(i).health = 0.0;
-                    players::knock_down(
-                        &mut self.player,
-                        &mut self.guests,
-                        &mut self.status,
-                        i,
-                        "void".into(),
-                        events,
-                    );
+                    players::knock_down(&mut self.player, &mut self.guests, &mut self.status, i, "void".into(), events);
                 }
             }
         }
@@ -3500,17 +3236,14 @@ impl GameSession {
             let lost = if npc.hover > 0.0 {
                 self.world.below_kill_plane(z)
             } else {
-                self.world
-                    .lost_to_void(npc.pose.cell, [npc.pose.x, npc.pose.y], z)
+                self.world.lost_to_void(npc.pose.cell, [npc.pose.x, npc.pose.y], z)
             };
             if lost {
                 npc.alive = false;
                 if let Some(bid) = npc.body_id.take() {
                     self.physics.remove_body(bid);
                 }
-                events.push(GameEvent::NpcFell {
-                    npc_id: npc.id.clone(),
-                });
+                events.push(GameEvent::NpcFell { npc_id: npc.id.clone() });
             }
         }
         for actor in &mut self.actors {
@@ -3521,14 +3254,11 @@ impl GameSession {
             // without by its pose, standing on the floor of its cell.
             let lost = match actor.body_id.and_then(|b| self.physics.body(b)) {
                 Some(b) if (b.pose.cell as usize) < len => {
-                    self.world
-                        .lost_to_void(b.pose.cell, [b.pose.x, b.pose.y], b.z)
+                    self.world.lost_to_void(b.pose.cell, [b.pose.x, b.pose.y], b.z)
                 }
                 _ => {
-                    let z = self.world.cell(actor.pose.cell).floor.at(actor.pose.x, actor.pose.y)
-                        + actor.z_offset;
-                    self.world
-                        .lost_to_void(actor.pose.cell, [actor.pose.x, actor.pose.y], z)
+                    let z = self.world.cell(actor.pose.cell).floor.at(actor.pose.x, actor.pose.y) + actor.z_offset;
+                    self.world.lost_to_void(actor.pose.cell, [actor.pose.x, actor.pose.y], z)
                 }
             };
             if lost {
@@ -3536,9 +3266,7 @@ impl GameSession {
                 if let Some(bid) = actor.body_id.take() {
                     self.physics.remove_body(bid);
                 }
-                events.push(GameEvent::ActorDestroyed {
-                    actor_id: actor.id.clone(),
-                });
+                events.push(GameEvent::ActorDestroyed { actor_id: actor.id.clone() });
             }
         }
         // Loose bodies (thrown orbs, debris, bodies without an actor).
@@ -3549,9 +3277,7 @@ impl GameSession {
             .filter(|b| {
                 b.actor_id.is_none()
                     && (b.pose.cell as usize) < len
-                    && self
-                        .world
-                        .lost_to_void(b.pose.cell, [b.pose.x, b.pose.y], b.z)
+                    && self.world.lost_to_void(b.pose.cell, [b.pose.x, b.pose.y], b.z)
             })
             .map(|b| b.id)
             .collect();
@@ -3595,8 +3321,7 @@ impl GameSession {
         for g in &mut self.guests {
             g.hitmarker_timer = (g.hitmarker_timer - dt).max(0.0);
         }
-        let (noises, spans) =
-            self.step_all_player_controls(inputs, dt, &mut events, &mut raw_sounds, &mut dirty_cells);
+        let (noises, spans) = self.step_all_player_controls(inputs, dt, &mut events, &mut raw_sounds, &mut dirty_cells);
         self.step_world(dt, &noises, &spans, events, raw_sounds, dirty_cells)
     }
 
@@ -3646,13 +3371,8 @@ impl GameSession {
 
         // 2. Full 3D Portal-Aware Character Physics (Jump, Gravity, Crouch, Sprint, Ledge/Prop Stepping!)
         self.player.crouched = input.crouch;
-        let target_eye = if self.player.crouched {
-            EYE_CROUCH
-        } else {
-            EYE
-        };
-        self.player.eye_z_current +=
-            (target_eye - self.player.eye_z_current) * (12.0 * dt).min(1.0);
+        let target_eye = if self.player.crouched { EYE_CROUCH } else { EYE };
+        self.player.eye_z_current += (target_eye - self.player.eye_z_current) * (12.0 * dt).min(1.0);
 
         let sprinting = input.sprint && !self.player.crouched && self.player.stamina > 0.05;
         let speed = if self.player.crouched {
@@ -3677,11 +3397,7 @@ impl GameSession {
             wish[1] /= wish_len;
         }
 
-        let player_h_pre = if self.player.crouched {
-            BODY_H_CROUCH
-        } else {
-            BODY_H
-        };
+        let player_h_pre = if self.player.crouched { BODY_H_CROUCH } else { BODY_H };
         let was_in_water = self.player.phys.in_water;
         let (char_env, fired_pad_id) = self.physics.sample_player_environment(
             &self.world,
@@ -3716,11 +3432,7 @@ impl GameSession {
                 self.queued_sfx.push("wall_jump_kick".into());
                 self.spawn_particle_burst(
                     self.player.pose.cell,
-                    [
-                        self.player.pose.x,
-                        self.player.pose.y,
-                        self.player.phys.z + 0.15,
-                    ],
+                    [self.player.pose.x, self.player.pose.y, self.player.phys.z + 0.15],
                     sprite_kind::VFX_DUST_PUFF,
                     3,
                     1.1,
@@ -3739,17 +3451,12 @@ impl GameSession {
             }
         }
         if move_res.jump_pad_boosted {
-            events.push(GameEvent::JumpPadLaunched {
-                field_id: fired_pad_id.unwrap_or_else(|| "trampoline_pad".into()),
-            });
+            events
+                .push(GameEvent::JumpPadLaunched { field_id: fired_pad_id.unwrap_or_else(|| "trampoline_pad".into()) });
             self.queued_sfx.push("jump_pad_boing".into());
             self.spawn_particle_burst(
                 self.player.pose.cell,
-                [
-                    self.player.pose.x,
-                    self.player.pose.y,
-                    self.player.phys.z + 0.10,
-                ],
+                [self.player.pose.x, self.player.pose.y, self.player.phys.z + 0.10],
                 sprite_kind::VFX_SPARK,
                 6,
                 2.2,
@@ -3764,11 +3471,7 @@ impl GameSession {
             self.queued_sfx.push("water_splash_big".into());
             self.spawn_particle_burst(
                 self.player.pose.cell,
-                [
-                    self.player.pose.x,
-                    self.player.pose.y,
-                    self.player.phys.z + 0.30,
-                ],
+                [self.player.pose.x, self.player.pose.y, self.player.phys.z + 0.30],
                 sprite_kind::VFX_WATER_SPLASH,
                 5,
                 1.4,
@@ -3803,16 +3506,10 @@ impl GameSession {
         }
 
         if move_res.crossed_mirror {
-            events.push(GameEvent::PortalMirrored {
-                mirrored: self.player.pose.mirror,
-            });
+            events.push(GameEvent::PortalMirrored { mirrored: self.player.pose.mirror });
             self.spawn_particle_burst(
                 self.player.pose.cell,
-                [
-                    self.player.pose.x,
-                    self.player.pose.y,
-                    self.player.phys.z + 0.55,
-                ],
+                [self.player.pose.x, self.player.pose.y, self.player.phys.z + 0.55],
                 sprite_kind::VFX_PORTAL_RING,
                 4,
                 0.7,
@@ -3828,12 +3525,7 @@ impl GameSession {
             if let Some((ec, ee)) = move_res.touched_exit {
                 self.status = GameStatus::Victory;
                 events.push(GameEvent::ExitReached { cell: ec, edge: ee });
-                raw_sounds.push(SoundAt {
-                    kind: SoundKind::ObjectiveComplete,
-                    cell: ec,
-                    pos: [0.5, 0.5],
-                    gain: 0.95,
-                });
+                raw_sounds.push(SoundAt { kind: SoundKind::ObjectiveComplete, cell: ec, pos: [0.5, 0.5], gain: 0.95 });
                 self.builtin_message("exit_reached", &[], 5.0);
             }
         } else {
@@ -3842,12 +3534,7 @@ impl GameSession {
                 && self.player.touching_exit != move_res.touched_exit
             {
                 events.push(GameEvent::ExitReached { cell: ec, edge: ee });
-                raw_sounds.push(SoundAt {
-                    kind: SoundKind::ObjectiveComplete,
-                    cell: ec,
-                    pos: [0.5, 0.5],
-                    gain: 0.95,
-                });
+                raw_sounds.push(SoundAt { kind: SoundKind::ObjectiveComplete, cell: ec, pos: [0.5, 0.5], gain: 0.95 });
             }
             if move_res.touched_exit.is_some() {
                 self.player.touching_exit = move_res.touched_exit;
@@ -3904,16 +3591,11 @@ impl GameSession {
             let cam = self.acting_aim_camera();
             let fwd3 = cam.basis().0;
             // Launch a bouncy portal-crossing physics impulse orb OR kick nearest physics prop!
-            if let Some(hit) =
-                self.physics
-                    .cast_ray(&self.world, cam.cell, cam.pos, fwd3, 2.2, Some("player"))
+            if let Some(hit) = self.physics.cast_ray(&self.world, cam.cell, cam.pos, fwd3, 2.2, Some("player"))
                 && let Some(bid) = hit.body_id
                 && self.physics.body(bid).is_some_and(|b| b.inv_mass() > 0.0)
             {
-                self.physics.apply_impulse(
-                    bid,
-                    [fwd3[0] * 48.0, fwd3[1] * 48.0, (fwd3[2] + 0.35) * 42.0],
-                );
+                self.physics.apply_impulse(bid, [fwd3[0] * 48.0, fwd3[1] * 48.0, (fwd3[2] + 0.35) * 42.0]);
                 self.builtin_message("prop_launched", &[], 1.5);
             } else {
                 let mut orb = RigidBody::dynamic_prop(
@@ -4017,8 +3699,7 @@ impl GameSession {
                 .find(|d| {
                     !d.def.open
                         && ((d.def.cell == hit.cell && d.def.edge == hit.index)
-                            || self.door_twin(d.def.cell, d.def.edge)
-                                == Some((hit.cell, hit.index)))
+                            || self.door_twin(d.def.cell, d.def.edge) == Some((hit.cell, hit.index)))
                 })
                 .map(|d| (d.def.id.clone(), d.def.locked, d.def.required_item.clone()))
         } else {
@@ -4028,15 +3709,10 @@ impl GameSession {
             if self.exit_ends_level {
                 self.status = GameStatus::Victory;
             }
-            events.push(GameEvent::ExitReached {
-                cell: hit.cell,
-                edge: hit.index,
-            });
+            events.push(GameEvent::ExitReached { cell: hit.cell, edge: hit.index });
         } else if let Some((did, locked, req)) = door_match {
             // A locked door opens only with its key; one with no key is opened by rules.
-            let has_key = req
-                .as_ref()
-                .is_some_and(|k| self.collected_items.contains(k));
+            let has_key = req.as_ref().is_some_and(|k| self.collected_items.contains(k));
             if !locked || has_key {
                 self.open_door(&did, events, dirty_cells);
                 self.builtin_message("door_opened", &[("door", &did)], 2.5);
@@ -4063,11 +3739,7 @@ impl GameSession {
         mut dirty_cells: Vec<CellId>,
     ) -> SessionStepOut {
         // 6. Step Portal-Aware 3D Physics World (Rigid Bodies, Bounces, Pushing, Projectiles, Triggers!)
-        let player_h = if self.player.crouched {
-            BODY_H_CROUCH
-        } else {
-            BODY_H
-        };
+        let player_h = if self.player.crouched { BODY_H_CROUCH } else { BODY_H };
         let phys_events = self.physics.step_players(&self.world, &self.player_probes(), dt);
         // Whatever the push step could not move out of the way blocks the player.
         self.player.pose = self.physics.separate_player_from_bodies(
@@ -4079,20 +3751,13 @@ impl GameSession {
         );
         for g in &mut self.guests {
             let h = if g.crouched { BODY_H_CROUCH } else { BODY_H };
-            g.pose = self
-                .physics
-                .separate_player_from_bodies(&self.world, g.pose, &mut g.phys, BODY_R, h);
+            g.pose = self.physics.separate_player_from_bodies(&self.world, g.pose, &mut g.phys, BODY_R, h);
         }
 
         let mut pending_explosions = Vec::new();
         for pev in phys_events {
             match pev {
-                PhysicsEvent::BodyImpact {
-                    impact_speed,
-                    cell,
-                    pos,
-                    ..
-                } => {
+                PhysicsEvent::BodyImpact { impact_speed, cell, pos, .. } => {
                     raw_sounds.push(SoundAt {
                         kind: SoundKind::ImpactKnock,
                         cell,
@@ -4105,17 +3770,7 @@ impl GameSession {
                 }
                 PhysicsEvent::BodyEnteredWater { cell, pos, .. } => {
                     self.queued_sfx.push("water_splash_big".into());
-                    self.spawn_particle_burst(
-                        cell,
-                        pos,
-                        sprite_kind::VFX_WATER_SPLASH,
-                        4,
-                        1.3,
-                        0.45,
-                        0.6,
-                        0.12,
-                        0.7,
-                    );
+                    self.spawn_particle_burst(cell, pos, sprite_kind::VFX_WATER_SPLASH, 4, 1.3, 0.45, 0.6, 0.12, 0.7);
                 }
                 PhysicsEvent::BodyWoke { .. } => {}
                 PhysicsEvent::JumpPadLaunched { field_id, .. } => {
@@ -4127,17 +3782,7 @@ impl GameSession {
                     events.push(GameEvent::ConstraintBroken { name });
                 }
                 PhysicsEvent::ProjectileBounced { cell, pos, .. } => {
-                    self.spawn_particle_burst(
-                        cell,
-                        pos,
-                        sprite_kind::VFX_SPARK,
-                        3,
-                        1.8,
-                        0.30,
-                        0.5,
-                        0.08,
-                        1.8,
-                    );
+                    self.spawn_particle_burst(cell, pos, sprite_kind::VFX_SPARK, 3, 1.8, 0.30, 0.5, 0.08, 1.8);
                 }
                 PhysicsEvent::ProjectileHitWorld {
                     owner_id,
@@ -4149,17 +3794,7 @@ impl GameSession {
                     explosion_splash_damage,
                     ..
                 } => {
-                    self.spawn_particle_burst(
-                        cell,
-                        pos,
-                        sprite_kind::VFX_SPARK,
-                        4,
-                        2.2,
-                        0.35,
-                        0.6,
-                        0.08,
-                        1.8,
-                    );
+                    self.spawn_particle_burst(cell, pos, sprite_kind::VFX_SPARK, 4, 2.2, 0.35, 0.6, 0.08, 1.8);
                     if explosion_radius > 0.0 {
                         pending_explosions.push((
                             cell,
@@ -4184,17 +3819,7 @@ impl GameSession {
                     explosion_splash_damage,
                     ..
                 } => {
-                    self.spawn_particle_burst(
-                        cell,
-                        pos,
-                        sprite_kind::VFX_SPARK,
-                        5,
-                        2.4,
-                        0.40,
-                        0.6,
-                        0.09,
-                        2.0,
-                    );
+                    self.spawn_particle_burst(cell, pos, sprite_kind::VFX_SPARK, 5, 2.4, 0.40, 0.6, 0.09, 2.0);
                     // The hit marker of the guest who fired; player 0's for everything else.
                     let marker = match players::player_of_owner(&owner_id, self.player_count()) {
                         Some(g) if g > 0 => &mut self.guests[g - 1].hitmarker_timer,
@@ -4202,9 +3827,7 @@ impl GameSession {
                     };
                     if let Some(aid) = actor_id {
                         if let Some(npc_id) = aid.strip_prefix("npc:") {
-                            if let Some(ni) =
-                                self.npcs.iter().position(|n| n.id == npc_id && n.alive)
-                            {
+                            if let Some(ni) = self.npcs.iter().position(|n| n.id == npc_id && n.alive) {
                                 let npc = &mut self.npcs[ni];
                                 npc.highlight_timer = 0.45;
                                 *marker = 0.22;
@@ -4213,8 +3836,7 @@ impl GameSession {
                                     self.damage_npc(ni, damage, cell, pos, &owner_id, &mut events);
                                 } else {
                                     let name = npc.name.to_ascii_uppercase();
-                                    let disposition =
-                                        npc.disposition.as_str().to_ascii_uppercase();
+                                    let disposition = npc.disposition.as_str().to_ascii_uppercase();
                                     self.builtin_message(
                                         "hold_fire",
                                         &[("name", &name), ("disposition", &disposition)],
@@ -4222,9 +3844,7 @@ impl GameSession {
                                     );
                                 }
                             }
-                        } else if let Some(actor) =
-                            self.actors.iter_mut().find(|a| a.id == aid && a.alive)
-                        {
+                        } else if let Some(actor) = self.actors.iter_mut().find(|a| a.id == aid && a.alive) {
                             actor.highlight_timer = 0.5;
                             *marker = 0.22;
                             self.queued_sfx.push("hitmarker_ping".into());
@@ -4255,13 +3875,7 @@ impl GameSession {
                                     } else {
                                         self.queued_sfx.push("crate_wood_smash".into());
                                         let seed = self.rng.next_u32() as u64;
-                                        self.physics.spawn_shatter_debris(
-                                            ap.cell,
-                                            [ap.x, ap.y, az],
-                                            5,
-                                            2.8,
-                                            seed,
-                                        );
+                                        self.physics.spawn_shatter_debris(ap.cell, [ap.x, ap.y, az], 5, 2.8, seed);
                                     }
                                 }
                             }
@@ -4279,12 +3893,7 @@ impl GameSession {
                         ));
                     }
                 }
-                PhysicsEvent::ProjectileHitPlayer {
-                    damage,
-                    owner_id,
-                    player,
-                    ..
-                } => {
+                PhysicsEvent::ProjectileHitPlayer { damage, owner_id, player, .. } => {
                     if player >= self.player_count() {
                         continue;
                     }
@@ -4300,11 +3909,7 @@ impl GameSession {
                         1.6,
                     );
                     if dead {
-                        let by = if owner_id.is_empty() {
-                            "turret".into()
-                        } else {
-                            owner_id
-                        };
+                        let by = if owner_id.is_empty() { "turret".into() } else { owner_id };
                         players::knock_down(
                             &mut self.player,
                             &mut self.guests,
@@ -4315,15 +3920,8 @@ impl GameSession {
                         );
                     }
                 }
-                PhysicsEvent::TriggerEntered {
-                    trigger_id,
-                    event_tag,
-                    ..
-                } => {
-                    events.push(GameEvent::TriggerEntered {
-                        trigger_id,
-                        event_tag,
-                    });
+                PhysicsEvent::TriggerEntered { trigger_id, event_tag, .. } => {
+                    events.push(GameEvent::TriggerEntered { trigger_id, event_tag });
                 }
                 PhysicsEvent::TriggerExited { .. } => {}
             }
@@ -4371,13 +3969,8 @@ impl GameSession {
         let dist_to_player = walk_distances_to(&self.world, &[player_pose.cell]);
         // Fields the stalkers descend, one per target cell this frame (see `stalker_distances_to`).
         let mut stalker_fields: Vec<(CellId, Vec<u32>)> = Vec::new();
-        let sight_from_player = unfold(
-            &self.world,
-            player_pose.cell,
-            self.sight_depth,
-            self.sight_max_cells.max(1),
-            pass_sight,
-        );
+        let sight_from_player =
+            unfold(&self.world, player_pose.cell, self.sight_depth, self.sight_max_cells.max(1), pass_sight);
         // Local multiplayer: threats go for the nearest standing player (see `players.rs`).
         let guest_maps = self.guest_threat_maps();
         let targets = players::threat_targets(
@@ -4392,9 +3985,7 @@ impl GameSession {
         let world_len = self.world.len();
 
         for actor in &mut self.actors {
-            if !actor.alive
-                || (actor.view_model.is_none() && (actor.pose.cell as usize) >= world_len)
-            {
+            if !actor.alive || (actor.view_model.is_none() && (actor.pose.cell as usize) >= world_len) {
                 continue;
             }
             let t = players::nearest_target(&targets, actor.pose.cell, [actor.pose.x, actor.pose.y]);
@@ -4421,12 +4012,7 @@ impl GameSession {
                     let dy = player_pose.y - ap[1];
                     let d2 = dx * dx + dy * dy;
                     if d2 > 0.3 * 0.3 && d2 < 5.5 * 5.5 {
-                        let a_z = self
-                            .world
-                            .cell(actor.pose.cell)
-                            .floor
-                            .at(actor.pose.x, actor.pose.y)
-                            + 0.55;
+                        let a_z = self.world.cell(actor.pose.cell).floor.at(actor.pose.x, actor.pose.y) + 0.55;
                         let spec = ShotSpec {
                             owner_id: actor.id.clone(),
                             speed: 6.5,
@@ -4458,10 +4044,7 @@ impl GameSession {
                 continue;
             }
 
-            let graph_d = dist_to_player
-                .get(actor.pose.cell as usize)
-                .copied()
-                .unwrap_or(u32::MAX);
+            let graph_d = dist_to_player.get(actor.pose.cell as usize).copied().unwrap_or(u32::MAX);
             let threat_cells = actor.stalker.threat_cells;
             if threat_cells > 0 && graph_d < threat_cells {
                 let t = 1.0 - (graph_d as f32 / threat_cells as f32);
@@ -4472,19 +4055,8 @@ impl GameSession {
             if let Some(u) = sight_from_player.iter().find(|u| u.cell == actor.pose.cell) {
                 let ap = u.to_root.point([actor.pose.x, actor.pose.y]);
                 let p_z = player_z + 0.7;
-                let a_z = self
-                    .world
-                    .cell(actor.pose.cell)
-                    .floor
-                    .at(actor.pose.x, actor.pose.y)
-                    + u.to_root.dz
-                    + 0.7;
-                if clear_line(
-                    &self.world,
-                    player_pose.cell,
-                    [player_pose.x, player_pose.y, p_z],
-                    [ap[0], ap[1], a_z],
-                ) {
+                let a_z = self.world.cell(actor.pose.cell).floor.at(actor.pose.x, actor.pose.y) + u.to_root.dz + 0.7;
+                if clear_line(&self.world, player_pose.cell, [player_pose.x, player_pose.y, p_z], [ap[0], ap[1], a_z]) {
                     sees_player = true;
                 }
             }
@@ -4502,9 +4074,7 @@ impl GameSession {
                 actor.ai_target_cell = Some(player_pose.cell);
                 actor.lost_sight_secs = 0.0;
                 max_threat = max_threat.max(0.85);
-            } else if player_noise > actor.stalker.hearing_noise
-                && graph_d <= actor.stalker.hearing_cells
-            {
+            } else if player_noise > actor.stalker.hearing_noise && graph_d <= actor.stalker.hearing_cells {
                 // A chasing stalker that hears the player keeps chasing (it hears where they are)
                 // and gains no lost-sight time; any other goes to look.
                 if actor.ai_state != AiBehaviorState::Chase {
@@ -4513,9 +4083,7 @@ impl GameSession {
                 actor.ai_target_cell = Some(player_pose.cell);
             } else if actor.ai_state == AiBehaviorState::Chase {
                 actor.lost_sight_secs += dt;
-                if !actor.stalker.omniscient
-                    && actor.lost_sight_secs >= non_negative(actor.stalker.lose_sight_secs)
-                {
+                if !actor.stalker.omniscient && actor.lost_sight_secs >= non_negative(actor.stalker.lose_sight_secs) {
                     // `ai_target_cell` stays the cell where it last saw (or heard) the player.
                     actor.ai_state = AiBehaviorState::Investigate;
                 }
@@ -4523,11 +4091,8 @@ impl GameSession {
             let omniscient = actor.stalker.omniscient;
 
             // The player is pushed out of the stalker's hitbox, so "caught" means touching it.
-            let stalker_r = self
-                .physics
-                .body(actor.body_id.unwrap_or(BodyId::MAX))
-                .map(|b| b.shape.radius_xy())
-                .unwrap_or(0.16);
+            let stalker_r =
+                self.physics.body(actor.body_id.unwrap_or(BodyId::MAX)).map(|b| b.shape.radius_xy()).unwrap_or(0.16);
             let catch_r = BODY_R + stalker_r + non_negative(actor.stalker.catch_margin);
 
             let here = actor.pose.cell;
@@ -4622,9 +4187,7 @@ impl GameSession {
                 match chosen_edge {
                     Some(e) => target_xy = Some(door_point(e)),
                     // An investigated cell it cannot walk to (void, one-way, vent only).
-                    None if !omniscient && actor.ai_state == AiBehaviorState::Investigate => {
-                        give_up = true
-                    }
+                    None if !omniscient && actor.ai_state == AiBehaviorState::Investigate => give_up = true,
                     // Chasing a player it cannot walk to: wait in the middle of the cell.
                     None => target_xy = Some([0.5, 0.5]),
                 }
@@ -4652,10 +4215,7 @@ impl GameSession {
             if vlen > 1.0e-3 {
                 let old = actor.pose;
                 actor.pose.yaw = vy.atan2(vx);
-                let ai_body = Body {
-                    radius: BODY_R * 0.9,
-                    height: BODY_H,
-                };
+                let ai_body = Body { radius: BODY_R * 0.9, height: BODY_H };
                 let mv = try_move(
                     &self.world,
                     actor.pose.cell,
@@ -4672,11 +4232,7 @@ impl GameSession {
                     && let Some(b) = self.physics.body_mut(bid)
                 {
                     b.pose = actor.pose;
-                    b.z = self
-                        .world
-                        .cell(actor.pose.cell)
-                        .floor
-                        .at(actor.pose.x, actor.pose.y);
+                    b.z = self.world.cell(actor.pose.cell).floor.at(actor.pose.x, actor.pose.y);
                 }
                 if mv.cell != old.cell {
                     // The edge it came in by: the far side of the door it chose, else any edge
@@ -4685,17 +4241,12 @@ impl GameSession {
                         .map(|e| self.world.cell(old.cell).edges[e as usize])
                         .filter(|edge| edge.to == mv.cell)
                         .map(|edge| edge.to_edge)
-                        .or_else(|| {
-                            (0..4u8).find(|&e| self.world.cell(mv.cell).edges[e as usize].to == old.cell)
-                        });
-                    actor.patrol_from =
-                        if actor.ai_state == AiBehaviorState::Patrol { came_by } else { None };
+                        .or_else(|| (0..4u8).find(|&e| self.world.cell(mv.cell).edges[e as usize].to == old.cell));
+                    actor.patrol_from = if actor.ai_state == AiBehaviorState::Patrol { came_by } else { None };
                     actor.patrol_steps = actor.patrol_steps.wrapping_add(1);
                     actor.stuck_secs = 0.0;
                     actor.blocked_doors = 0;
-                } else if ai_speed > 0.0
-                    && (mv.p[0] - old.x).hypot(mv.p[1] - old.y) < 1.0e-4
-                {
+                } else if ai_speed > 0.0 && (mv.p[0] - old.x).hypot(mv.p[1] - old.y) < 1.0e-4 {
                     actor.stuck_secs += dt;
                     if actor.stuck_secs >= 1.0 {
                         // Re-pick. Heading for a goal (Chase, Investigate, omniscient): give up
@@ -4872,20 +4423,12 @@ impl GameSession {
                 let cur = self.world.cell(pick).light;
                 if cur == Light::On {
                     self.world.cell_mut(pick).light = Light::Flicker;
-                    let rebaked = rebake_around(
-                        &self.world,
-                        &mut self.light_bake,
-                        &[pick],
-                        &self.bake_config,
-                    );
+                    let rebaked = rebake_around(&self.world, &mut self.light_bake, &[pick], &self.bake_config);
                     for &cid in &rebaked {
-                        self.gpu_cells[cid as usize] =
-                            pack_cell(&self.world, &self.light_bake, cid);
+                        self.gpu_cells[cid as usize] = pack_cell(&self.world, &self.light_bake, cid);
                     }
                     if !rebaked.is_empty() {
-                        events.push(GameEvent::LightsChanged {
-                            count: rebaked.len(),
-                        });
+                        events.push(GameEvent::LightsChanged { count: rebaked.len() });
                         dirty_cells.extend(rebaked);
                     }
                 }
@@ -4900,18 +4443,11 @@ impl GameSession {
             }
         }
         self.post.time = self.elapsed_secs;
-        let max_threat = max_threat.max(if self.extra_threat.is_finite() { self.extra_threat.clamp(0.0, 1.0) } else { 0.0 });
+        let max_threat =
+            max_threat.max(if self.extra_threat.is_finite() { self.extra_threat.clamp(0.0, 1.0) } else { 0.0 });
         self.post.threat = max_threat;
-        self.post.glitch = if self.post.profile == PostProfile::RetroCamcorder {
-            max_threat * 0.45
-        } else {
-            0.0
-        };
-        self.post.snow = if self.status == GameStatus::GameOver {
-            0.85
-        } else {
-            0.0
-        };
+        self.post.glitch = if self.post.profile == PostProfile::RetroCamcorder { max_threat * 0.45 } else { 0.0 };
+        self.post.snow = if self.status == GameStatus::GameOver { 0.85 } else { 0.0 };
 
         self.hud.status = self.status;
         self.hud.elapsed_secs = self.elapsed_secs;
@@ -4927,22 +4463,13 @@ impl GameSession {
         };
 
         let listener = self.listener_pose();
-        let sound_cues: Vec<SoundCue> = raw_sounds
-            .iter()
-            .filter_map(|s| hear(&self.world, &listener, s, 10))
-            .collect();
+        let sound_cues: Vec<SoundCue> = raw_sounds.iter().filter_map(|s| hear(&self.world, &listener, s, 10)).collect();
 
         // Audio only (reads the frame, changes nothing the simulation uses).
         self.note_audio_frame(&events, dt);
 
         let event_players = players::event_players(spans, events.len());
-        SessionStepOut {
-            events,
-            sound_cues,
-            dirty_cells,
-            threat_level: max_threat,
-            event_players,
-        }
+        SessionStepOut { events, sound_cues, dirty_cells, threat_level: max_threat, event_players }
     }
 
     /// Build the dynamic 3D mesh BVH frame and billboard sprites (NPCs, actors, projectiles, physics orbs, and VFX particles).
@@ -4964,9 +4491,8 @@ impl GameSession {
         let mut placements = Vec::with_capacity(self.actors.len() + self.npcs.len());
         // Animation clip of each placement (0 when unnamed or unknown).
         let mut clips: Vec<usize> = Vec::with_capacity(self.actors.len() + self.npcs.len());
-        let clip_of = |mesh: &str, clip: Option<&str>| {
-            clip.and_then(|c| self.assets.mesh(mesh)?.clip_index(c)).unwrap_or(0)
-        };
+        let clip_of =
+            |mesh: &str, clip: Option<&str>| clip.and_then(|c| self.assets.mesh(mesh)?.clip_index(c)).unwrap_or(0);
         let mut sprites = Vec::new();
 
         // Render all alive articulated 3D NPCs + floating world-space quest/talk badges
@@ -4988,18 +4514,12 @@ impl GameSession {
                 });
             }
             if (npc.pose.cell as usize) < self.world.len() {
-                let nf = self
-                    .world
-                    .cell(npc.pose.cell)
-                    .floor
-                    .at(npc.pose.x, npc.pose.y);
+                let nf = self.world.cell(npc.pose.cell).floor.at(npc.pose.x, npc.pose.y);
                 let bob = (self.elapsed_secs * 3.0).sin() * 0.03;
-                let has_open_quest = npc.quest_id.as_ref().is_some_and(|qid| {
-                    !self
-                        .quests
-                        .iter()
-                        .any(|q| q.id == *qid && q.status == QuestStatus::Completed)
-                });
+                let has_open_quest = npc
+                    .quest_id
+                    .as_ref()
+                    .is_some_and(|qid| !self.quests.iter().any(|q| q.id == *qid && q.status == QuestStatus::Completed));
                 if has_open_quest || npc.role == NpcRole::QuestGiver {
                     sprites.push(SpriteInst {
                         cell: npc.pose.cell,
@@ -5051,38 +4571,48 @@ impl GameSession {
             }
         }
         if body_sprite[0] {
-            third_person::push_body_sprite(&self.world, &mut sprites, SpriteInst {
-                cell: self.player.pose.cell,
-                pos: [self.player.pose.x, self.player.pose.y, self.player.phys.z],
-                half_width: 0.20,
-                height: if self.player.crouched { 0.50 } else { 0.90 },
-                kind: sprite_kind::PLAYER_BODY,
-                frame: ((self.elapsed_secs * 4.0) as u8) & 3,
-                owner: 0,
-                yaw: self.player.pose.yaw,
-                glow: if self.player.flashlight_on { 0.4 } else { 0.0 },
-                alpha: 1.0,
-                // With guests, the renderer's owner rule hides each body from its own camera, so
-                // the others can see it up close.
-                near_skip: if self.guests.is_empty() { 0.65 } else { 0.05 },
-                ..SpriteInst::default()
-            }, own_third_person == Some(0));
+            third_person::push_body_sprite(
+                &self.world,
+                &mut sprites,
+                SpriteInst {
+                    cell: self.player.pose.cell,
+                    pos: [self.player.pose.x, self.player.pose.y, self.player.phys.z],
+                    half_width: 0.20,
+                    height: if self.player.crouched { 0.50 } else { 0.90 },
+                    kind: sprite_kind::PLAYER_BODY,
+                    frame: ((self.elapsed_secs * 4.0) as u8) & 3,
+                    owner: 0,
+                    yaw: self.player.pose.yaw,
+                    glow: if self.player.flashlight_on { 0.4 } else { 0.0 },
+                    alpha: 1.0,
+                    // With guests, the renderer's owner rule hides each body from its own camera, so
+                    // the others can see it up close.
+                    near_skip: if self.guests.is_empty() { 0.65 } else { 0.05 },
+                    ..SpriteInst::default()
+                },
+                own_third_person == Some(0),
+            );
         }
         for (gi, g) in self.guests.iter().enumerate().filter(|(gi, _)| body_sprite[gi + 1]) {
-            third_person::push_body_sprite(&self.world, &mut sprites, SpriteInst {
-                cell: g.pose.cell,
-                pos: [g.pose.x, g.pose.y, g.phys.z],
-                half_width: 0.20,
-                height: if g.crouched || g.down { 0.50 } else { 0.90 },
-                kind: sprite_kind::PLAYER_BODY,
-                frame: ((self.elapsed_secs * 4.0) as u8) & 3,
-                owner: (gi + 1) as u8,
-                yaw: g.pose.yaw,
-                glow: if g.flashlight_on { 0.4 } else { 0.0 },
-                alpha: 1.0,
-                near_skip: 0.05,
-                ..SpriteInst::default()
-            }, own_third_person == Some(gi + 1));
+            third_person::push_body_sprite(
+                &self.world,
+                &mut sprites,
+                SpriteInst {
+                    cell: g.pose.cell,
+                    pos: [g.pose.x, g.pose.y, g.phys.z],
+                    half_width: 0.20,
+                    height: if g.crouched || g.down { 0.50 } else { 0.90 },
+                    kind: sprite_kind::PLAYER_BODY,
+                    frame: ((self.elapsed_secs * 4.0) as u8) & 3,
+                    owner: (gi + 1) as u8,
+                    yaw: g.pose.yaw,
+                    glow: if g.flashlight_on { 0.4 } else { 0.0 },
+                    alpha: 1.0,
+                    near_skip: 0.05,
+                    ..SpriteInst::default()
+                },
+                own_third_person == Some(gi + 1),
+            );
         }
 
         // View models are held in front of the camera of this very frame (no lag, and the right
@@ -5129,9 +4659,7 @@ impl GameSession {
                     tilt: a.tilt,
                     ..Default::default()
                 });
-            } else if a.archetype == ActorArchetype::StalkerAi
-                && (a.pose.cell as usize) < self.world.len()
-            {
+            } else if a.archetype == ActorArchetype::StalkerAi && (a.pose.cell as usize) < self.world.len() {
                 let af = self.world.cell(a.pose.cell).floor.at(a.pose.x, a.pose.y);
                 sprites.push(SpriteInst {
                     cell: a.pose.cell,
@@ -5200,11 +4728,7 @@ impl GameSession {
             {
                 sprites.push(SpriteInst {
                     cell: con.anchor_cell,
-                    pos: [
-                        con.anchor_pos[0],
-                        con.anchor_pos[1],
-                        (con.anchor_pos[2] - 0.12).max(0.02),
-                    ],
+                    pos: [con.anchor_pos[0], con.anchor_pos[1], (con.anchor_pos[2] - 0.12).max(0.02)],
                     half_width: 0.11,
                     height: 0.22,
                     kind: sprite_kind::VFX_GRAPPLE_NODE,
@@ -5221,11 +4745,7 @@ impl GameSession {
 
         // Render airborne portal-crossing projectiles
         for proj in &self.physics.projectiles {
-            let kind = if proj.color[0] > 0.7 {
-                sprite_kind::VFX_FIREBALL
-            } else {
-                sprite_kind::VFX_SPARK
-            };
+            let kind = if proj.color[0] > 0.7 { sprite_kind::VFX_FIREBALL } else { sprite_kind::VFX_SPARK };
             sprites.push(SpriteInst {
                 cell: proj.pose.cell,
                 pos: [proj.pose.x, proj.pose.y, (proj.z - proj.radius).max(0.0)],
@@ -5436,13 +4956,7 @@ impl GameSession {
             self.npcs
                 .iter()
                 .find(|n| n.id == active.npc_id && n.alive)
-                .map(|npc| {
-                    npc.build_dialogue_view(
-                        &active.node_id,
-                        active.selected_choice,
-                        &self.collected_items,
-                    )
-                })
+                .map(|npc| npc.build_dialogue_view(&active.node_id, active.selected_choice, &self.collected_items))
         });
 
         let unfolded_mm = unfold(&self.world, me.pose.cell, 4, 48, pass_sight);
@@ -5468,26 +4982,19 @@ impl GameSession {
             if !npc.alive {
                 continue;
             }
-            let dist = unfolded_mm
-                .iter()
-                .find(|u| u.cell == npc.pose.cell)
-                .map(|u| {
-                    let np = u.to_root.point([npc.pose.x, npc.pose.y]);
-                    let dx = np[0] - px;
-                    let dy = np[1] - py;
-                    let has_q = npc.quest_id.is_some();
-                    mm_dots.push(UiMinimapDot {
-                        dx,
-                        dy,
-                        color: if has_q {
-                            [255, 212, 74]
-                        } else {
-                            npc.disposition_color()
-                        },
-                        is_quest: has_q,
-                    });
-                    dx.hypot(dy)
+            let dist = unfolded_mm.iter().find(|u| u.cell == npc.pose.cell).map(|u| {
+                let np = u.to_root.point([npc.pose.x, npc.pose.y]);
+                let dx = np[0] - px;
+                let dy = np[1] - py;
+                let has_q = npc.quest_id.is_some();
+                mm_dots.push(UiMinimapDot {
+                    dx,
+                    dy,
+                    color: if has_q { [255, 212, 74] } else { npc.disposition_color() },
+                    is_quest: has_q,
                 });
+                dx.hypot(dy)
+            });
             npc_summaries.push(UiNpcSummary {
                 id: npc.id.clone(),
                 name: npc.name.clone(),
@@ -5544,16 +5051,12 @@ impl GameSession {
             battery: me.battery,
             ammo: me.hud_ammo().0,
             max_ammo: me.hud_ammo().1,
-            weapon_label: me
-                .equipped_weapon()
-                .map_or_else(|| "UNARMED".into(), |w| w.def.name.clone()),
+            weapon_label: me.equipped_weapon().map_or_else(|| "UNARMED".into(), |w| w.def.name.clone()),
             reserve_ammo: me
                 .equipped_weapon()
                 .filter(|w| w.def.reserve > 0 || w.reserve > 0 || w.def.infinite_reserve)
                 .map(|w| w.reserve),
-            reserve_infinite: me
-                .equipped_weapon()
-                .is_some_and(|w| w.def.infinite_reserve),
+            reserve_infinite: me.equipped_weapon().is_some_and(|w| w.def.infinite_reserve),
             reload_progress: me
                 .equipped_weapon()
                 .filter(|w| w.reloading)
@@ -5708,10 +5211,7 @@ pub struct StandardGame {
 
 impl StandardGame {
     pub fn new(title: impl Into<String>, session: GameSession) -> Self {
-        Self {
-            title: title.into(),
-            session,
-        }
+        Self { title: title.into(), session }
     }
 }
 
@@ -5770,42 +5270,18 @@ mod tests {
         let mut session = GameSession::new(world, assets, PostProfile::HighContrastSciFi);
 
         // Initially the medbay bulkhead door is locked & closed!
-        assert!(
-            session
-                .doors
-                .iter()
-                .any(|d| d.def.id == "medbay_bulkhead" && d.def.locked && !d.def.open)
-        );
+        assert!(session.doors.iter().any(|d| d.def.id == "medbay_bulkhead" && d.def.locked && !d.def.open));
 
         // Move player right next to `clearance_card` and press Interact (`E`)
-        let card_pose = session
-            .actors
-            .iter()
-            .find(|a| a.id == "clearance_card")
-            .unwrap()
-            .pose;
+        let card_pose = session.actors.iter().find(|a| a.id == "clearance_card").unwrap().pose;
         session.player.pose = card_pose;
-        let out = session.step(
-            &PlayerInput {
-                interact: true,
-                ..PlayerInput::default()
-            },
-            0.02,
-        );
+        let out = session.step(&PlayerInput { interact: true, ..PlayerInput::default() }, 0.02);
         assert!(session.collected_items.contains("clearance_card"));
+        assert!(session.doors.iter().any(|d| d.def.id == "medbay_bulkhead" && !d.def.locked && d.def.open));
         assert!(
-            session
-                .doors
-                .iter()
-                .any(|d| d.def.id == "medbay_bulkhead" && !d.def.locked && d.def.open)
+            out.events.iter().any(|e| matches!(e, GameEvent::DoorOpened { door_id } if door_id == "medbay_bulkhead"))
         );
-        assert!(out.events.iter().any(
-            |e| matches!(e, GameEvent::DoorOpened { door_id } if door_id == "medbay_bulkhead")
-        ));
-        assert!(
-            !out.dirty_cells.is_empty(),
-            "opening door must rebake and dirty GPU cells!"
-        );
+        assert!(!out.dirty_cells.is_empty(), "opening door must rebake and dirty GPU cells!");
     }
 
     #[test]
@@ -5818,10 +5294,7 @@ mod tests {
         let gen0 = mgr.world_generation();
 
         mgr.flush_audio_center(&mut ac);
-        assert_eq!(
-            ac.inspect().active_music_track.as_deref(),
-            Some("track_aether_ambient_synth")
-        );
+        assert_eq!(ac.inspect().active_music_track.as_deref(), Some("track_aether_ambient_synth"));
 
         mgr.session_mut().player.pose.x = 0.82;
         mgr.save_checkpoint();
@@ -5831,14 +5304,8 @@ mod tests {
         assert!(mgr.world_generation() > gen0);
 
         mgr.flush_audio_center(&mut ac);
-        assert_eq!(
-            ac.inspect().active_music_track.as_deref(),
-            Some("track_helios_cyber_pulse")
-        );
-        assert_eq!(
-            ac.inspect().active_ambience_track.as_deref(),
-            Some("ambient_reactor_drone")
-        );
+        assert_eq!(ac.inspect().active_music_track.as_deref(), Some("track_helios_cyber_pulse"));
+        assert_eq!(ac.inspect().active_ambience_track.as_deref(), Some("ambient_reactor_drone"));
 
         assert!(mgr.restore_checkpoint().expect("restore checkpoint"));
         assert_eq!(mgr.current_level().id, "euclidean_facility");
@@ -5855,75 +5322,39 @@ mod tests {
         assert_eq!(session.npcs.len(), 6);
 
         // Talk to Dr. Elena Vance and accept the Folded Archive quest
-        let vance_pose = session
-            .npcs
-            .iter()
-            .find(|n| n.id == "npc_dr_vance")
-            .unwrap()
-            .pose;
+        let vance_pose = session.npcs.iter().find(|n| n.id == "npc_dr_vance").unwrap().pose;
         session.player.pose = vance_pose;
-        let out = session.step(
-            &PlayerInput {
-                interact: true,
-                ..PlayerInput::default()
-            },
-            0.02,
-        );
-        assert!(
-            out.events
-                .iter()
-                .any(|e| matches!(e, GameEvent::NpcTalked { npc_id } if npc_id == "npc_dr_vance"))
-        );
+        let out = session.step(&PlayerInput { interact: true, ..PlayerInput::default() }, 0.02);
+        assert!(out.events.iter().any(|e| matches!(e, GameEvent::NpcTalked { npc_id } if npc_id == "npc_dr_vance")));
         assert!(session.active_npc_dialogue.is_some());
 
         // Select choice 0 ("Accept Quest: Retrieve the Quantum Data Core")
         let choice_evs = session.select_dialogue_choice(0);
-        assert!(choice_evs.iter().any(
-            |e| matches!(e, GameEvent::QuestStarted { quest_id } if quest_id == "citadel_data_core")
-        ));
         assert!(
-            session
-                .quests
+            choice_evs
                 .iter()
-                .any(|q| q.id == "citadel_data_core" && q.status == QuestStatus::Active)
+                .any(|e| matches!(e, GameEvent::QuestStarted { quest_id } if quest_id == "citadel_data_core"))
         );
+        assert!(session.quests.iter().any(|q| q.id == "citadel_data_core" && q.status == QuestStatus::Active));
 
         // Collect archive_data_core inside the chirality-reversing Folded Archive
-        let core_pose = session
-            .actors
-            .iter()
-            .find(|a| a.id == "archive_data_core")
-            .unwrap()
-            .pose;
+        let core_pose = session.actors.iter().find(|a| a.id == "archive_data_core").unwrap().pose;
         session.active_npc_dialogue = None;
         session.player.pose = core_pose;
-        let _ = session.step(
-            &PlayerInput {
-                interact: true,
-                ..PlayerInput::default()
-            },
-            0.02,
-        );
+        let _ = session.step(&PlayerInput { interact: true, ..PlayerInput::default() }, 0.02);
         assert!(session.collected_items.contains("archive_data_core"));
 
         // Return to Dr. Vance and select choice 1 ("Deliver Quantum Data Core") -> completes quest + opens bazaar_gate!
         session.player.pose = vance_pose;
-        let _ = session.step(
-            &PlayerInput {
-                interact: true,
-                ..PlayerInput::default()
-            },
-            0.02,
-        );
+        let _ = session.step(&PlayerInput { interact: true, ..PlayerInput::default() }, 0.02);
         let comp_evs = session.select_dialogue_choice(1);
-        assert!(comp_evs.iter().any(|e| matches!(e, GameEvent::QuestCompleted { quest_id } if quest_id == "citadel_data_core")));
-        assert!(session.collected_items.contains("citadel_passkey"));
         assert!(
-            session
-                .doors
+            comp_evs
                 .iter()
-                .any(|d| d.def.id == "bazaar_gate" && d.def.open)
+                .any(|e| matches!(e, GameEvent::QuestCompleted { quest_id } if quest_id == "citadel_data_core"))
         );
+        assert!(session.collected_items.contains("citadel_passkey"));
+        assert!(session.doors.iter().any(|d| d.def.id == "bazaar_gate" && d.def.open));
 
         // Verify UI context builds cleanly with NPCs, Quests, Minimap, and Dialogue!
         let ui_ctx = session.build_ui_context(Vec::new(), UiSettingsSnapshot::default(), None);

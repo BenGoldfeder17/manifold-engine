@@ -10,8 +10,8 @@ use manifold_core::gpu::{LightBake, pack_cells};
 use manifold_core::view::{Camera, SpriteInst};
 use manifold_core::world::{CellId, LevelMeta, Pose, World};
 use manifold_render::{
-    BackendPreference, DebugView, FrameScene, GpuContext, RayQuality, RenderConfig, Renderer,
-    UpscaleMode, create_headless_context,
+    BackendPreference, DebugView, FrameScene, GpuContext, RayQuality, RenderConfig, Renderer, UpscaleMode,
+    create_headless_context,
 };
 
 const W: u32 = 192;
@@ -104,7 +104,14 @@ fn render(
 
 /// Indices of pixels where `a` and `b` differ.
 fn changed(a: &[u8], b: &[u8]) -> Vec<usize> {
-    a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0.iter()).enumerate().filter(|(_, (p, q))| p[..3] != q[..3]).map(|(i, _)| i).collect()
+    a.as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<4>().0.iter())
+        .enumerate()
+        .filter(|(_, (p, q))| p[..3] != q[..3])
+        .map(|(i, _)| i)
+        .collect()
 }
 
 fn mean_rgb(img: &[u8], px: &[usize]) -> [f32; 3] {
@@ -197,10 +204,33 @@ light_every = 1
 fn built_in_decals_look_the_same_when_custom_decals_extend_the_atlas() {
     let Some(ctx) = gpu() else { return };
     let names = [
-        "marker", "stain", "puddle", "hazard_box", "floor_arrow", "manhole_cover", "oil_slick", "rune_circle",
-        "crosswalk_stripe", "scorch_mark", "moss_patch", "footprints", "grate_cover", "cable_bundle", "summon_sigil",
-        "helipad_h", "cracked_tile", "petal_scatter", "energy_scorch", "ice_patch", "acid_pool", "water_drain",
-        "tire_tracks", "snow_drift", "ash_scatter", "jump_chevron", "magic_array",
+        "marker",
+        "stain",
+        "puddle",
+        "hazard_box",
+        "floor_arrow",
+        "manhole_cover",
+        "oil_slick",
+        "rune_circle",
+        "crosswalk_stripe",
+        "scorch_mark",
+        "moss_patch",
+        "footprints",
+        "grate_cover",
+        "cable_bundle",
+        "summon_sigil",
+        "helipad_h",
+        "cracked_tile",
+        "petal_scatter",
+        "energy_scorch",
+        "ice_patch",
+        "acid_pool",
+        "water_drain",
+        "tire_tracks",
+        "snow_drift",
+        "ash_scatter",
+        "jump_chevron",
+        "magic_array",
     ];
     let mut src = GALLERY.to_string();
     for (i, n) in names.iter().enumerate() {
@@ -210,9 +240,14 @@ fn built_in_decals_look_the_same_when_custom_decals_extend_the_atlas() {
     let world = LevelBlueprint::from_toml_str(&src).and_then(|b| b.compile()).expect("gallery compiles");
     let mut reg = AssetRegistry::builtin_starter();
     for k in 0..37 {
-        reg.add_decal(&format!("extra_{k}"), &solid(16, 16, [k as u8 * 6, 90, 200, 255]), DecalLook::default()).unwrap();
+        reg.add_decal(&format!("extra_{k}"), &solid(16, 16, [k as u8 * 6, 90, 200, 255]), DecalLook::default())
+            .unwrap();
     }
-    for (view, quality) in [(DebugView::None, RayQuality::Low), (DebugView::Albedo, RayQuality::Off), (DebugView::SpecularEmissive, RayQuality::Off)] {
+    for (view, quality) in [
+        (DebugView::None, RayQuality::Low),
+        (DebugView::Albedo, RayQuality::Off),
+        (DebugView::SpecularEmissive, RayQuality::Off),
+    ] {
         let builtin = render(&ctx, &world, None, view, quality, &[], -0.25);
         let extended = render(&ctx, &world, Some(&reg), view, quality, &[], -0.25);
         assert_eq!(changed(&builtin, &extended).len(), 0, "{view:?}: built-in decals changed when the atlas grew");

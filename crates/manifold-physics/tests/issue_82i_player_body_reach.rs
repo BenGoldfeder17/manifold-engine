@@ -8,8 +8,8 @@ use manifold_core::builder::WorldBuilder;
 use manifold_core::consts::{BODY_R, mat};
 use manifold_core::world::{EdgeKind, LevelMeta, Pose, World};
 use manifold_physics::{
-    CharacterPhysics, ColliderShape, MAX_PLAYER_BODY_REACH, MAX_PLAYER_BODY_STEPS, PhysicsWorld,
-    RigidBody, player_body_fully_seen,
+    CharacterPhysics, ColliderShape, MAX_PLAYER_BODY_REACH, MAX_PLAYER_BODY_STEPS, PhysicsWorld, RigidBody,
+    player_body_fully_seen,
 };
 
 const H: f32 = 0.92;
@@ -64,10 +64,7 @@ fn ordinary_crate_three_steps_away_is_not_a_phantom() {
 fn large_circle_three_steps_away_blocks() {
     let mut b = WorldBuilder::new();
     let patch = b.euclidean_room(4, 3, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0);
-    let world = b.finish(LevelMeta {
-        spawn: Pose::new(patch.at(0, 0), 0.5, 0.5, 0.0),
-        ..LevelMeta::default()
-    });
+    let world = b.finish(LevelMeta { spawn: Pose::new(patch.at(0, 0), 0.5, 0.5, 0.0), ..LevelMeta::default() });
     let mut pw = PhysicsWorld::new();
     pw.add_body(RigidBody::static_hitbox(
         0,
@@ -118,8 +115,5 @@ fn max_reach_matches_the_steps() {
     assert!(!player_body_fully_seen(&circle(MAX_PLAYER_BODY_REACH - BODY_R + 1e-3), BODY_R));
     assert!(!player_body_fully_seen(&circle(f32::NAN), BODY_R));
     assert!(!player_body_fully_seen(&circle(f32::INFINITY), BODY_R));
-    assert!(!player_body_fully_seen(
-        &ColliderShape::Box { half_extents: [f32::INFINITY, 0.1, 0.1] },
-        BODY_R
-    ));
+    assert!(!player_body_fully_seen(&ColliderShape::Box { half_extents: [f32::INFINITY, 0.1, 0.1] }, BODY_R));
 }

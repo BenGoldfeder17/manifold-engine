@@ -8,8 +8,8 @@ use manifold_core::consts::mat;
 use manifold_core::gpu::{LightBake, pack_cells};
 use manifold_core::world::{LevelMeta, Pose, World};
 use manifold_render::{
-    BackendPreference, DebugView, FrameScene, GpuContext, QualityPreset, RenderConfig, Renderer,
-    UpscaleMode, cap_render_size, create_headless_context,
+    BackendPreference, DebugView, FrameScene, GpuContext, QualityPreset, RenderConfig, Renderer, UpscaleMode,
+    cap_render_size, create_headless_context,
 };
 
 #[test]
@@ -30,7 +30,16 @@ fn zero_or_a_higher_cap_leaves_the_size_alone() {
 
 #[test]
 fn cap_is_never_larger_than_the_input_and_never_zero() {
-    let sizes = [(1, 1), (1, 4000), (4000, 1), (7, 3), (853, 480), (1920, 1080), (3840, 2160), (2560, 1080)];
+    let sizes = [
+        (1, 1),
+        (1, 4000),
+        (4000, 1),
+        (7, 3),
+        (853, 480),
+        (1920, 1080),
+        (3840, 2160),
+        (2560, 1080),
+    ];
     for size in sizes {
         for cap in [0, 1, 2, 3, 90, 359, 360, 720, 1079, 1080, 4321, u32::MAX] {
             let (w, h) = cap_render_size(size, cap);
@@ -59,10 +68,7 @@ fn gpu() -> Option<GpuContext> {
 fn world() -> World {
     let mut b = WorldBuilder::new();
     let r = b.euclidean_room(3, 3, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::CEIL_TILE, false, 0);
-    b.finish(LevelMeta {
-        spawn: Pose::new(r.at(0, 1), 0.5, 0.5, 0.0),
-        ..LevelMeta::default()
-    })
+    b.finish(LevelMeta { spawn: Pose::new(r.at(0, 1), 0.5, 0.5, 0.0), ..LevelMeta::default() })
 }
 
 /// Render one frame with `cfg` and return the renderer's traced size before and after it.
@@ -70,12 +76,7 @@ fn traced(ctx: &GpuContext, w: &World, cfg: RenderConfig) -> ((u32, u32), (u32, 
     let mut r = Renderer::new(&ctx.device, &ctx.queue, &ctx.info, wgpu::TextureFormat::Rgba8Unorm, cfg);
     r.upload_cells(&ctx.device, &ctx.queue, &pack_cells(w, &LightBake::flat(w.len(), 0.5)));
     let before = r.render_size();
-    let scene = FrameScene {
-        world: Some(w),
-        sky: w.meta.sky,
-        reset_history: true,
-        ..FrameScene::default()
-    };
+    let scene = FrameScene { world: Some(w), sky: w.meta.sky, reset_history: true, ..FrameScene::default() };
     let (rgba, ow, oh) = r.render_to_rgba8(&ctx.device, &ctx.queue, &scene);
     assert_eq!((ow, oh), cfg.output_size, "the output keeps the window's size");
     assert_eq!(rgba.len(), (ow * oh * 4) as usize);

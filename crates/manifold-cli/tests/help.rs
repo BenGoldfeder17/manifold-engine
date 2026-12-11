@@ -57,11 +57,7 @@ fn run_help(cwd: &Path, args: &[&str]) -> (bool, String) {
         .env_remove("MANIFOLD_ASSETS_DIR")
         .output()
         .expect("run the manifold binary");
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     (out.status.success(), text)
 }
 
@@ -80,11 +76,7 @@ fn every_subcommand_prints_help_and_writes_nothing() {
                 args.join(" ")
             );
             let written = files_under(&dir);
-            assert!(
-                written.is_empty(),
-                "`manifold {}` wrote {written:?}",
-                args.join(" ")
-            );
+            assert!(written.is_empty(), "`manifold {}` wrote {written:?}", args.join(" "));
         }
     }
     let _ = std::fs::remove_dir_all(&dir);

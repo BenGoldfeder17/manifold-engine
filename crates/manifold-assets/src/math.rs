@@ -29,39 +29,23 @@ pub fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
 
 #[inline]
 pub fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
 #[inline]
 pub fn normalize3(v: [f32; 3]) -> [f32; 3] {
     let l = dot3(v, v).sqrt();
-    if l > 1.0e-12 {
-        [v[0] / l, v[1] / l, v[2] / l]
-    } else {
-        [0.0, 0.0, 1.0]
-    }
+    if l > 1.0e-12 { [v[0] / l, v[1] / l, v[2] / l] } else { [0.0, 0.0, 1.0] }
 }
 
 #[inline]
 pub fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
-    [
-        a[0] + (b[0] - a[0]) * t,
-        a[1] + (b[1] - a[1]) * t,
-        a[2] + (b[2] - a[2]) * t,
-    ]
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
 }
 
 pub fn quat_normalize(q: Quat) -> Quat {
     let l = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
-    if l > 1.0e-12 {
-        [q[0] / l, q[1] / l, q[2] / l, q[3] / l]
-    } else {
-        QUAT_IDENTITY
-    }
+    if l > 1.0e-12 { [q[0] / l, q[1] / l, q[2] / l, q[3] / l] } else { QUAT_IDENTITY }
 }
 
 pub fn quat_from_axis_angle(axis: [f32; 3], angle_rad: f32) -> Quat {
@@ -100,24 +84,9 @@ pub fn mat4_from_trs(t: [f32; 3], q: Quat, s: [f32; 3]) -> Mat4 {
     let (wx, wy, wz) = (w * x2, w * y2, w * z2);
 
     [
-        [
-            (1.0 - (yy + zz)) * s[0],
-            (xy + wz) * s[0],
-            (xz - wy) * s[0],
-            0.0,
-        ],
-        [
-            (xy - wz) * s[1],
-            (1.0 - (xx + zz)) * s[1],
-            (yz + wx) * s[1],
-            0.0,
-        ],
-        [
-            (xz + wy) * s[2],
-            (yz - wx) * s[2],
-            (1.0 - (xx + yy)) * s[2],
-            0.0,
-        ],
+        [(1.0 - (yy + zz)) * s[0], (xy + wz) * s[0], (xz - wy) * s[0], 0.0],
+        [(xy - wz) * s[1], (1.0 - (xx + zz)) * s[1], (yz + wx) * s[1], 0.0],
+        [(xz + wy) * s[2], (yz - wx) * s[2], (1.0 - (xx + yy)) * s[2], 0.0],
         [t[0], t[1], t[2], 1.0],
     ]
 }
@@ -127,10 +96,8 @@ pub fn mat4_mul(a: &Mat4, b: &Mat4) -> Mat4 {
     let mut out = [[0.0f32; 4]; 4];
     for col in 0..4 {
         for row in 0..4 {
-            out[col][row] = a[0][row] * b[col][0]
-                + a[1][row] * b[col][1]
-                + a[2][row] * b[col][2]
-                + a[3][row] * b[col][3];
+            out[col][row] =
+                a[0][row] * b[col][0] + a[1][row] * b[col][1] + a[2][row] * b[col][2] + a[3][row] * b[col][3];
         }
     }
     out
@@ -213,10 +180,7 @@ pub fn pack_uv_u16x2(uv: [f32; 2]) -> u32 {
 }
 
 pub fn unpack_uv_u16x2(p: u32) -> [f32; 2] {
-    [
-        (p & 0xFFFF) as f32 / 65535.0,
-        ((p >> 16) & 0xFFFF) as f32 / 65535.0,
-    ]
+    [(p & 0xFFFF) as f32 / 65535.0, ((p >> 16) & 0xFFFF) as f32 / 65535.0]
 }
 
 pub fn oct_encode_snorm16(n: [f32; 3]) -> u32 {
@@ -239,10 +203,7 @@ pub fn oct_decode_snorm16(p: u32) -> [f32; 3] {
     let sy = ((p >> 16) & 0xFFFF) as u16 as i16 as f32 / 32767.0;
     let sz = 1.0 - sx.abs() - sy.abs();
     let (ox, oy) = if sz < 0.0 {
-        (
-            (1.0 - sy.abs()) * if sx >= 0.0 { 1.0 } else { -1.0 },
-            (1.0 - sx.abs()) * if sy >= 0.0 { 1.0 } else { -1.0 },
-        )
+        ((1.0 - sy.abs()) * if sx >= 0.0 { 1.0 } else { -1.0 }, (1.0 - sx.abs()) * if sy >= 0.0 { 1.0 } else { -1.0 })
     } else {
         (sx, sy)
     };

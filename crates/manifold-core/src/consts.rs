@@ -411,10 +411,7 @@ pub mod mat {
         if id == SKY {
             return "sky";
         }
-        ALL_NAMES
-            .get(id as usize)
-            .map(|&(n, _)| n)
-            .unwrap_or("concrete")
+        ALL_NAMES.get(id as usize).map(|&(n, _)| n).unwrap_or("concrete")
     }
 }
 

@@ -116,11 +116,7 @@ pub fn sample_pbr_point_ext(
 ) -> ([f32; 3], f32, f32, f32, f32) {
     let mix3 = |a: [f32; 3], b: [f32; 3], t: f32| -> [f32; 3] {
         let t = t.clamp(0.0, 1.0);
-        [
-            a[0] + (b[0] - a[0]) * t,
-            a[1] + (b[1] - a[1]) * t,
-            a[2] + (b[2] - a[2]) * t,
-        ]
+        [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
     };
     let mut col;
     let height;
@@ -144,20 +140,14 @@ pub fn sample_pbr_point_ext(
                 mat::SIDEWALK_PAVER | mat::PORCELAIN_IVORY => 2.0,
                 _ => 4.0,
             };
-            let cols = if def.id == mat::SIDEWALK_PAVER || def.id == mat::PORCELAIN_IVORY {
-                2.0
-            } else {
-                3.0
-            };
+            let cols = if def.id == mat::SIDEWALK_PAVER || def.id == mat::PORCELAIN_IVORY { 2.0 } else { 3.0 };
             let row = (v * rows).floor();
-            let offset = if def.id == mat::LIMESTONE_ASHLAR
-                || def.id == mat::RED_SLATE
-                || def.id == mat::EGYPTIAN_SANDSTONE
-            {
-                0.5 * (row % 2.0)
-            } else {
-                0.0
-            };
+            let offset =
+                if def.id == mat::LIMESTONE_ASHLAR || def.id == mat::RED_SLATE || def.id == mat::EGYPTIAN_SANDSTONE {
+                    0.5 * (row % 2.0)
+                } else {
+                    0.0
+                };
             let fu = (u * cols + offset).fract();
             let fv = (v * rows).fract();
             if fu < 0.045 || fv < 0.055 {
@@ -166,12 +156,8 @@ pub fn sample_pbr_point_ext(
                 ao = 0.52;
                 rough = (def.roughness + 0.35).clamp(0.2, 0.95);
             } else {
-                let relief = if def.id == mat::LIMESTONE_CARVED || def.id == mat::EGYPTIAN_SANDSTONE
-                {
-                    ((u * 12.0 * std::f32::consts::TAU).sin()
-                        * (v * 8.0 * std::f32::consts::TAU).cos()
-                        * 0.5
-                        + 0.5)
+                let relief = if def.id == mat::LIMESTONE_CARVED || def.id == mat::EGYPTIAN_SANDSTONE {
+                    ((u * 12.0 * std::f32::consts::TAU).sin() * (v * 8.0 * std::f32::consts::TAU).cos() * 0.5 + 0.5)
                         * 0.25
                 } else {
                     (n8 - 0.5) * 0.22
@@ -184,11 +170,8 @@ pub fn sample_pbr_point_ext(
             let gx = (u * 6.0).floor() as i32;
             let gy = (v * 6.0).floor() as i32;
             let flip = ((gx + gy) & 1) == 1;
-            let (su, sv) = if flip {
-                ((v * 6.0).fract(), (u * 6.0).fract())
-            } else {
-                ((u * 6.0).fract(), (v * 6.0).fract())
-            };
+            let (su, sv) =
+                if flip { ((v * 6.0).fract(), (u * 6.0).fract()) } else { ((u * 6.0).fract(), (v * 6.0).fract()) };
             let mortar = su < 0.07 || (sv * 2.0).fract() < 0.09;
             if mortar {
                 col = def.secondary_color;
@@ -358,9 +341,7 @@ pub fn sample_pbr_point_ext(
             height = if stripe { 0.74 } else { 0.62 };
         }
         mat::GOLD_FILIGREE => {
-            let scroll = ((u * 8.0 * std::f32::consts::TAU).sin()
-                * (v * 8.0 * std::f32::consts::TAU).cos()
-                * 0.5
+            let scroll = ((u * 8.0 * std::f32::consts::TAU).sin() * (v * 8.0 * std::f32::consts::TAU).cos() * 0.5
                 + 0.5)
                 .powf(0.8);
             col = mix3(def.secondary_color, def.base_color, scroll);
@@ -392,20 +373,13 @@ pub fn sample_pbr_point_ext(
             let d = (u - 0.5).hypot(v - 0.5);
             let ring = (d > 0.22 && d < 0.30) || (d > 0.38 && d < 0.44);
             let chev = ((u - 0.5).abs() + (v - 0.5).abs()) < 0.18;
-            col = if ring || chev {
-                def.base_color
-            } else {
-                def.secondary_color
-            };
+            col = if ring || chev { def.base_color } else { def.secondary_color };
             height = if ring || chev { 0.90 } else { 0.45 };
         }
         // Biomes: deep water, frozen pond, wet mud, autumn leaves, pine needles, coral, volcanic ash, velvet moss
         mat::DEEP_WATER | mat::FROZEN_POND => {
-            let rip = ((u * 8.0 * std::f32::consts::TAU).sin()
-                * (v * 8.0 * std::f32::consts::TAU).cos()
-                * 0.5
-                + 0.5)
-                * 0.65;
+            let rip =
+                ((u * 8.0 * std::f32::consts::TAU).sin() * (v * 8.0 * std::f32::consts::TAU).cos() * 0.5 + 0.5) * 0.65;
             col = mix3(def.base_color, def.secondary_color, rip);
             height = 0.55 + rip * 0.25;
             rough = def.roughness;

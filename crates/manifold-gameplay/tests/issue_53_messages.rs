@@ -8,8 +8,8 @@ use manifold_core::consts::mat;
 use manifold_core::view::PostProfile;
 use manifold_core::world::{EdgeKind, GeometryMode, LevelMeta, Pose};
 use manifold_gameplay::{
-    BUILTIN_MESSAGE_KEYS, BuiltinMessages, GameEvent, GameSession, LevelDescriptor, LevelManager,
-    LevelSource, PlayerInput,
+    BUILTIN_MESSAGE_KEYS, BuiltinMessages, GameEvent, GameSession, LevelDescriptor, LevelManager, LevelSource,
+    PlayerInput,
 };
 
 const DT: f32 = 1.0 / 60.0;
@@ -64,13 +64,7 @@ fn prompt(s: &mut GameSession) -> Option<String> {
 
 /// Press interact once; the ids interacted with and the HUD message after the frame.
 fn interact(s: &mut GameSession) -> (Vec<String>, Option<String>) {
-    let out = s.step(
-        &PlayerInput {
-            interact: true,
-            ..PlayerInput::default()
-        },
-        DT,
-    );
+    let out = s.step(&PlayerInput { interact: true, ..PlayerInput::default() }, DT);
     let ids = out
         .events
         .iter()
@@ -86,30 +80,16 @@ fn interact(s: &mut GameSession) -> (Vec<String>, Option<String>) {
 /// east. Returns the HUD message of the frame the player crosses the mirror seam.
 fn cross_mirror(messages: BuiltinMessages) -> Option<String> {
     let mut b = WorldBuilder::new();
-    let a = b
-        .euclidean_room(1, 1, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0)
-        .at(0, 0);
-    let c = b
-        .euclidean_room(1, 1, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0)
-        .at(0, 0);
+    let a = b.euclidean_room(1, 1, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0).at(0, 0);
+    let c = b.euclidean_room(1, 1, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0).at(0, 0);
     b.link_ex(a, 0, c, 2, EdgeKind::Open, true, 0.0);
-    let world = b.finish(LevelMeta {
-        spawn: Pose::new(a, 0.5, 0.5, 0.0),
-        ..LevelMeta::default()
-    });
+    let world = b.finish(LevelMeta { spawn: Pose::new(a, 0.5, 0.5, 0.0), ..LevelMeta::default() });
     let mut s = GameSession::new(world, AssetRegistry::builtin_starter(), PostProfile::CleanModern);
     s.messages = messages;
-    let walk = PlayerInput {
-        move_forward: 1.0,
-        ..PlayerInput::default()
-    };
+    let walk = PlayerInput { move_forward: 1.0, ..PlayerInput::default() };
     for _ in 0..240 {
         let out = s.step(&walk, DT);
-        if out
-            .events
-            .iter()
-            .any(|e| matches!(e, GameEvent::PortalMirrored { .. }))
-        {
+        if out.events.iter().any(|e| matches!(e, GameEvent::PortalMirrored { .. })) {
             return s.hud.message.clone();
         }
     }
@@ -127,9 +107,8 @@ fn defaults_are_unchanged() {
     assert_eq!(msg.as_deref(), Some("COLLECTED lantern_barn"));
 
     // A non-pickup actor is activated.
-    let mut s = session_of(&blueprint(
-        &pickup_toml("console_a", "").replace("tag = \"pickup\"", "tag = \"interactable\""),
-    ));
+    let mut s =
+        session_of(&blueprint(&pickup_toml("console_a", "").replace("tag = \"pickup\"", "tag = \"interactable\"")));
     assert_eq!(prompt(&mut s).as_deref(), Some("Interact with console a"));
     assert_eq!(interact(&mut s).1.as_deref(), Some("ACTIVATED console_a"));
 
@@ -158,9 +137,8 @@ fn display_name_is_used_in_prompt_and_message() {
 
 #[test]
 fn display_name_names_the_shooter() {
-    let mut s = session_of(&blueprint(
-        &pickup_toml("turret_7", "display_name = \"Old Gun\"").replace("tag = \"pickup\"", ""),
-    ));
+    let mut s =
+        session_of(&blueprint(&pickup_toml("turret_7", "display_name = \"Old Gun\"").replace("tag = \"pickup\"", "")));
     assert_eq!(s.shooter_name("turret_7"), "OLD GUN");
     s.actors[0].display_name = None;
     assert_eq!(s.shooter_name("turret_7"), "TURRET 7");
@@ -180,10 +158,7 @@ fn override_and_hide() {
     assert_eq!(cross_mirror(hidden), None, "a hidden message is not shown");
 
     // All built-in messages off: neither the pickup nor the mirror says anything ...
-    let off = BuiltinMessages {
-        enabled: false,
-        ..BuiltinMessages::default()
-    };
+    let off = BuiltinMessages { enabled: false, ..BuiltinMessages::default() };
     assert_eq!(cross_mirror(off.clone()), None);
     let mut s = session_of(&blueprint(&pickup_toml("lantern_barn", "")));
     s.messages = off.clone();
@@ -284,10 +259,7 @@ fn level_manager_messages_follow_the_table() {
     // Default: the load is announced as before.
     let mut mgr = manager();
     assert!(mgr.load_next_level().unwrap());
-    assert_eq!(
-        mgr.session().hud.message.as_deref(),
-        Some("LOADED [2/2] Second Room")
-    );
+    assert_eq!(mgr.session().hud.message.as_deref(), Some("LOADED [2/2] Second Room"));
 
     let mut table = BuiltinMessages::default();
     table.hide("level_loaded").unwrap();
@@ -316,10 +288,8 @@ fn level_manager_messages_follow_the_table() {
 
 #[test]
 fn custom_prompt_text() {
-    let mut s = session_of(&blueprint(&pickup_toml(
-        "cat",
-        "display_name = \"Tabby\"\ninteract_prompt = \"Hold to pet\"",
-    )));
+    let mut s =
+        session_of(&blueprint(&pickup_toml("cat", "display_name = \"Tabby\"\ninteract_prompt = \"Hold to pet\"")));
     assert_eq!(s.actors[0].interact_prompt.as_deref(), Some("Hold to pet"));
     assert_eq!(prompt(&mut s).as_deref(), Some("Hold to pet"));
     // The messages keep the display name.

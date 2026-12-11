@@ -23,7 +23,8 @@ fn args(list: &[&str]) -> Vec<String> {
 
 #[test]
 fn preset_and_cap_flags_parse() {
-    let o = AppOptions::from_args(&args(&["--preset", "performance", "--max-render-height", "720", "--target-fps", "60"]));
+    let o =
+        AppOptions::from_args(&args(&["--preset", "performance", "--max-render-height", "720", "--target-fps", "60"]));
     assert_eq!(o.render_config.quality_preset, QualityPreset::Performance);
     assert_eq!(o.render_config.max_render_height, 720);
     assert_eq!(o.target_fps, Some(60.0));
@@ -50,7 +51,14 @@ fn preset_and_cap_flags_parse() {
     // Bad values are reported and the default is kept; the flags are still known, and the flags
     // after them still parse.
     let o = AppOptions::from_args(&args(&[
-        "--preset", "fastest", "--max-render-height", "tall", "--target-fps", "0", "--quality", "low",
+        "--preset",
+        "fastest",
+        "--max-render-height",
+        "tall",
+        "--target-fps",
+        "0",
+        "--quality",
+        "low",
     ]));
     assert_eq!(o.render_config.quality_preset, QualityPreset::Quality);
     assert_eq!(o.render_config.max_render_height, 0);
@@ -132,10 +140,7 @@ fn dynamic_height_steps_and_clamps() {
 fn world() -> World {
     let mut b = WorldBuilder::new();
     let r = b.euclidean_room(4, 3, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::CEIL_TILE, false, 0);
-    b.finish(LevelMeta {
-        spawn: Pose::new(r.at(0, 1), 0.5, 0.5, 0.0),
-        ..LevelMeta::default()
-    })
+    b.finish(LevelMeta { spawn: Pose::new(r.at(0, 1), 0.5, 0.5, 0.0), ..LevelMeta::default() })
 }
 
 /// A game whose hook caps the traced height, turns secondary rays off, and tries to change the
@@ -174,10 +179,7 @@ impl ManifoldGame for CapGame {
 }
 
 fn opts(w: u32, h: u32) -> AppOptions {
-    let mut o = AppOptions {
-        initial_size: (w, h),
-        ..AppOptions::default()
-    };
+    let mut o = AppOptions { initial_size: (w, h), ..AppOptions::default() };
     o.render_config.quality_preset = QualityPreset::Quality;
     // Not `Auto`: with DLSS available the cap does not act on `Auto` (DLSS keys its feature on
     // exact sizes), and this test must mean the same on every machine.
@@ -267,7 +269,8 @@ fn timing_4k_render_cap() {
         let stats = run_scripted_shot_with_stats(&mut g, &o, 120, |_, _| PlayerInput::default(), &dir.join("t.png"))
             .expect("shot");
         // The first frames build pipelines and targets: leave them out.
-        let steady = manifold_app::ScriptedShotStats { frame_secs: stats.frame_secs[20..119].to_vec(), ..stats.clone() };
+        let steady =
+            manifold_app::ScriptedShotStats { frame_secs: stats.frame_secs[20..119].to_vec(), ..stats.clone() };
         println!(
             "cap {cap:>4}: traced {}x{}, median {:.2} ms, p90 {:.2} ms",
             stats.last_render_size.0,

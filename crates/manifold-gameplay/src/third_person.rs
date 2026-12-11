@@ -215,11 +215,7 @@ fn fix(v: f32, default: f32, (lo, hi): (f32, f32)) -> f32 {
 impl ThirdPersonRig {
     /// The rig's `distance`, `height` and `shoulder` as `follow_camera` offsets.
     pub fn offsets(&self) -> FollowOffsets {
-        FollowOffsets {
-            distance: self.distance,
-            height: self.height,
-            shoulder: self.shoulder,
-        }
+        FollowOffsets { distance: self.distance, height: self.height, shoulder: self.shoulder }
     }
 
     /// `Err` naming every field that is not finite or outside its range, and pitch limits out of
@@ -303,12 +299,7 @@ pub(crate) struct ViewEase {
 
 impl Default for ViewEase {
     fn default() -> Self {
-        Self {
-            mode: ViewMode::FirstPerson,
-            fresh: true,
-            pivot: 0.0,
-            boom: 0.0,
-        }
+        Self { mode: ViewMode::FirstPerson, fresh: true, pivot: 0.0, boom: 0.0 }
     }
 }
 
@@ -381,12 +372,7 @@ impl CharacterController {
     /// random numbers, no allocation.
     pub(crate) fn update_view(&mut self, world: &World, dt: f32) {
         if self.view.mode != ViewMode::ThirdPerson {
-            self.view_ease = ViewEase {
-                mode: ViewMode::FirstPerson,
-                fresh: false,
-                pivot: 0.0,
-                boom: 0.0,
-            };
+            self.view_ease = ViewEase { mode: ViewMode::FirstPerson, fresh: false, pivot: 0.0, boom: 0.0 };
             return;
         }
         let rig = self.view.third_person.sanitized();
@@ -436,12 +422,17 @@ impl CharacterController {
         if h >= full {
             return Some(first);
         }
-        let offsets = FollowOffsets {
-            distance: boom.min(rig.distance),
-            height: h,
-            shoulder: rig.shoulder * pivot,
-        };
-        let framed = follow_camera(world, self.pose.cell, self.eye_pos(), self.pose.yaw, self.pitch, self.pose.mirror, offsets, fov);
+        let offsets = FollowOffsets { distance: boom.min(rig.distance), height: h, shoulder: rig.shoulder * pivot };
+        let framed = follow_camera(
+            world,
+            self.pose.cell,
+            self.eye_pos(),
+            self.pose.yaw,
+            self.pitch,
+            self.pose.mirror,
+            offsets,
+            fov,
+        );
         Some(framed.unwrap_or(first))
     }
 
@@ -513,11 +504,8 @@ impl CharacterController {
         let toward = len >= 1.0e-4 && (a[0] * f[0] + a[1] * f[1] + a[2] * f[2]) >= AIM_MIN_COS * len;
         // A chart's yaw is the angle of the forward vector in either handedness (`mirror` only
         // flips the right vector), so the aim's yaw and pitch come straight from `a`.
-        let (yaw, pitch) = if toward {
-            (a[1].atan2(a[0]), a[2].atan2(a[0].hypot(a[1])))
-        } else {
-            (self.pose.yaw, self.pitch)
-        };
+        let (yaw, pitch) =
+            if toward { (a[1].atan2(a[0]), a[2].atan2(a[0].hypot(a[1]))) } else { (self.pose.yaw, self.pitch) };
         Camera {
             cell: self.pose.cell,
             pos: self.eye_pos(),
@@ -539,11 +527,7 @@ impl GameSession {
     /// `i >= player_count()`, like `view_camera`.
     pub fn aim_camera(&self, i: usize) -> Camera {
         let p = self.player(i);
-        if self.camera_override(i).is_some() {
-            p.camera(&self.world)
-        } else {
-            p.aim_camera(&self.world, &self.physics)
-        }
+        if self.camera_override(i).is_some() { p.camera(&self.world) } else { p.aim_camera(&self.world, &self.physics) }
     }
 
     /// [`GameSession::aim_camera`] of the player whose controls are being simulated (inside the
@@ -597,7 +581,12 @@ impl GameSession {
 
     /// Whether any field of `bad` (`(field, message)` problems of player `player`'s `setting`) is
     /// reported for the first time; marks them all as reported.
-    pub(crate) fn first_report(&mut self, player: usize, setting: &'static str, bad: &[(&'static str, String)]) -> bool {
+    pub(crate) fn first_report(
+        &mut self,
+        player: usize,
+        setting: &'static str,
+        bad: &[(&'static str, String)],
+    ) -> bool {
         let mut first = false;
         for (field, _) in bad {
             first |= self.warned_player_values.insert((player, setting, field));
@@ -620,11 +609,7 @@ pub(crate) fn push_body_sprite(world: &World, out: &mut Vec<SpriteInst>, s: Spri
         out.push(s);
         return;
     }
-    let s = SpriteInst {
-        owner: NO_OWNER,
-        near_skip: OWN_BODY_HIDE_DIST,
-        ..s
-    };
+    let s = SpriteInst { owner: NO_OWNER, near_skip: OWN_BODY_HIDE_DIST, ..s };
     out.push(s);
     push_neighbour_copies(world, &s, out);
 }
@@ -665,12 +650,7 @@ pub(crate) fn push_neighbour_copies(world: &World, s: &SpriteInst, out: &mut Vec
         }
         if take(edge.to) {
             let x = xf_of(e as u8, edge);
-            let copy = SpriteInst {
-                cell: edge.to,
-                pos: x.point3(s.pos),
-                yaw: x.yaw(s.yaw),
-                ..*s
-            };
+            let copy = SpriteInst { cell: edge.to, pos: x.point3(s.pos), yaw: x.yaw(s.yaw), ..*s };
             out.push(copy);
             direct[e] = Some((copy, edge.to_edge));
         }
@@ -683,12 +663,7 @@ pub(crate) fn push_neighbour_copies(world: &World, s: &SpriteInst, out: &mut Vec
             }
             if take(edge.to) {
                 let x = xf_of(e as u8, edge);
-                out.push(SpriteInst {
-                    cell: edge.to,
-                    pos: x.point3(copy.pos),
-                    yaw: x.yaw(copy.yaw),
-                    ..copy
-                });
+                out.push(SpriteInst { cell: edge.to, pos: x.point3(copy.pos), yaw: x.yaw(copy.yaw), ..copy });
             }
         }
     }

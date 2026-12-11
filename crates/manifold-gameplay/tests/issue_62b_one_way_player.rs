@@ -28,10 +28,7 @@ fn idle() -> PlayerInput {
 }
 
 fn forward() -> PlayerInput {
-    PlayerInput {
-        move_forward: 1.0,
-        ..PlayerInput::default()
-    }
+    PlayerInput { move_forward: 1.0, ..PlayerInput::default() }
 }
 
 fn room(b: &mut WorldBuilder, w: u32, h: u32) -> Patch {
@@ -60,11 +57,7 @@ fn two_rooms() -> (World, Patch, Patch) {
 /// stays in B, pressed against the arrival edge.
 fn walk_in_and_try_back(s: &mut GameSession, a: &Patch, bp: &Patch) {
     run(s, &forward(), 2.5);
-    assert!(
-        bp.contains(s.player.pose.cell),
-        "the player walks through into B, is in cell {}",
-        s.player.pose.cell
-    );
+    assert!(bp.contains(s.player.pose.cell), "the player walks through into B, is in cell {}", s.player.pose.cell);
     s.player.pose.yaw = PI;
     run(s, &forward(), 3.0);
     let p = s.player.pose;
@@ -83,8 +76,7 @@ fn player_cannot_walk_back_through_a_runtime_one_way_portal() {
     let (world, a, bp) = two_rooms();
     let mut s = session(world);
     run(&mut s, &idle(), 0.5);
-    s.open_one_way_portal((a.at(2, 0), 0), (bp.at(0, 0), 2), EdgeKind::Door)
-        .unwrap();
+    s.open_one_way_portal((a.at(2, 0), 0), (bp.at(0, 0), 2), EdgeKind::Door).unwrap();
     assert!(s.world.cell(bp.at(0, 0)).edges[2].no_return);
     walk_in_and_try_back(&mut s, &a, &bp);
 }
@@ -114,11 +106,7 @@ fn guest_cannot_walk_back() {
     for _ in 0..(2.5 / DT).round() as usize {
         s.step_players(&walk, DT);
     }
-    assert!(
-        bp.contains(s.player(g).pose.cell),
-        "the guest walks through into B, is in cell {}",
-        s.player(g).pose.cell
-    );
+    assert!(bp.contains(s.player(g).pose.cell), "the guest walks through into B, is in cell {}", s.player(g).pose.cell);
     s.player_mut(g).pose.yaw = PI;
     for _ in 0..(3.0 / DT).round() as usize {
         s.step_players(&walk, DT);
@@ -163,10 +151,7 @@ fn player_slides_along_the_arrival_side() {
     let p = s.player.pose;
     // Position along the edge, in B's middle row's chart (one row up adds 1).
     let along = if p.cell == bp.at(0, 2) { p.y + 1.0 } else { p.y };
-    assert!(
-        along > y_touch + 0.2,
-        "the player slid along the edge from y = {y_touch} to {along}: {p:?}"
-    );
+    assert!(along > y_touch + 0.2, "the player slid along the edge from y = {y_touch} to {along}: {p:?}");
 }
 
 #[test]
@@ -194,9 +179,7 @@ fn a_two_way_opening_made_one_way_and_closed_again_is_walkable() {
     b.link(a.at(2, 0), 0, bp.at(0, 0), 2, EdgeKind::Door);
     let mut s = session(b.finish(meta(a.at(1, 0))));
     run(&mut s, &idle(), 0.5);
-    let h = s
-        .open_one_way_portal((a.at(2, 0), 0), (bp.at(0, 0), 2), EdgeKind::Door)
-        .unwrap();
+    let h = s.open_one_way_portal((a.at(2, 0), 0), (bp.at(0, 0), 2), EdgeKind::Door).unwrap();
     walk_in_and_try_back(&mut s, &a, &bp);
 
     s.close_portal(h).unwrap();

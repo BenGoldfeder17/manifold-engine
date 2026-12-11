@@ -52,25 +52,21 @@ impl Boxes {
     }
 }
 
-#[allow(clippy::too_many_arguments, reason = "positional box helper; the edge-slab decomposition calls it with literal spans")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "positional box helper; the edge-slab decomposition calls it with literal spans"
+)]
 fn edge_box(e: u8, d0: f32, d1: f32, f0: f32, f1: f32, z0: f32, z1: f32, tag: Tag) -> SolidBox {
     let p = edge_point(e, d0, f0);
     let q = edge_point(e, d1, f1);
-    SolidBox {
-        lo: [p[0].min(q[0]), p[1].min(q[1]), z0],
-        hi: [p[0].max(q[0]), p[1].max(q[1]), z1],
-        tag,
-    }
+    SolidBox { lo: [p[0].min(q[0]), p[1].min(q[1]), z0], hi: [p[0].max(q[0]), p[1].max(q[1]), z1], tag }
 }
 
 /// Built-in architectural prop box decomposition: `(half_w, half_d, z0, z1, ox, oy)` before rotation.
 pub fn prop_shape(kind: u8) -> &'static [[f32; 6]] {
     match kind {
         prop::CABINET => &[[0.14, 0.11, 0.0, 0.68, 0.0, 0.0]],
-        prop::CRATES => &[
-            [0.19, 0.19, 0.0, 0.36, 0.0, 0.0],
-            [0.13, 0.13, 0.36, 0.60, 0.03, -0.02],
-        ],
+        prop::CRATES => &[[0.19, 0.19, 0.0, 0.36, 0.0, 0.0], [0.13, 0.13, 0.36, 0.60, 0.03, -0.02]],
         prop::DESK => &[
             [0.36, 0.18, 0.35, 0.39, 0.0, 0.0],
             [0.02, 0.17, 0.0, 0.35, -0.33, 0.0],
@@ -78,14 +74,8 @@ pub fn prop_shape(kind: u8) -> &'static [[f32; 6]] {
         ],
         prop::COLUMN => &[[0.12, 0.12, 0.0, Z_FAR, 0.0, 0.0]],
         prop::SHELF => &[[0.34, 0.10, 0.0, 0.95, 0.0, 0.0]],
-        prop::TERMINAL => &[
-            [0.16, 0.14, 0.0, 0.48, 0.0, 0.0],
-            [0.14, 0.06, 0.48, 0.72, 0.0, -0.04],
-        ],
-        prop::PEDESTAL => &[
-            [0.18, 0.18, 0.0, 0.10, 0.0, 0.0],
-            [0.12, 0.12, 0.10, 0.46, 0.0, 0.0],
-        ],
+        prop::TERMINAL => &[[0.16, 0.14, 0.0, 0.48, 0.0, 0.0], [0.14, 0.06, 0.48, 0.72, 0.0, -0.04]],
+        prop::PEDESTAL => &[[0.18, 0.18, 0.0, 0.10, 0.0, 0.0], [0.12, 0.12, 0.10, 0.46, 0.0, 0.0]],
         prop::BARREL_CLUSTER => &[
             [0.11, 0.11, 0.0, 0.44, -0.10, -0.06],
             [0.11, 0.11, 0.0, 0.44, 0.12, -0.04],
@@ -96,86 +86,36 @@ pub fn prop_shape(kind: u8) -> &'static [[f32; 6]] {
             [0.03, 0.10, 0.0, 0.20, -0.28, 0.0],
             [0.03, 0.10, 0.0, 0.20, 0.28, 0.0],
         ],
-        prop::WORKBENCH => &[
-            [0.38, 0.18, 0.38, 0.43, 0.0, 0.0],
-            [0.35, 0.15, 0.0, 0.38, 0.0, 0.0],
-        ],
+        prop::WORKBENCH => &[[0.38, 0.18, 0.38, 0.43, 0.0, 0.0], [0.35, 0.15, 0.0, 0.38, 0.0, 0.0]],
         prop::SERVER_RACK => &[[0.18, 0.22, 0.0, 1.05, 0.0, 0.0]],
-        prop::ALTAR_BLOCK => &[
-            [0.30, 0.18, 0.0, 0.12, 0.0, 0.0],
-            [0.24, 0.14, 0.12, 0.48, 0.0, 0.0],
-        ],
-        prop::PLANTER_BOX => &[
-            [0.24, 0.24, 0.0, 0.26, 0.0, 0.0],
-            [0.16, 0.16, 0.26, 0.56, 0.0, 0.0],
-        ],
+        prop::ALTAR_BLOCK => &[[0.30, 0.18, 0.0, 0.12, 0.0, 0.0], [0.24, 0.14, 0.12, 0.48, 0.0, 0.0]],
+        prop::PLANTER_BOX => &[[0.24, 0.24, 0.0, 0.26, 0.0, 0.0], [0.16, 0.16, 0.26, 0.56, 0.0, 0.0]],
         prop::BARRICADE => &[[0.40, 0.08, 0.0, 0.46, 0.0, 0.0]],
         prop::LOCKER_BANK => &[[0.36, 0.13, 0.0, 0.98, 0.0, 0.0]],
-        prop::COUNTER => &[
-            [0.42, 0.16, 0.0, 0.46, 0.0, 0.0],
-            [0.44, 0.18, 0.46, 0.50, 0.0, 0.0],
-        ],
-        prop::DISPLAY_CASE => &[
-            [0.24, 0.24, 0.0, 0.36, 0.0, 0.0],
-            [0.20, 0.20, 0.36, 0.84, 0.0, 0.0],
-        ],
+        prop::COUNTER => &[[0.42, 0.16, 0.0, 0.46, 0.0, 0.0], [0.44, 0.18, 0.46, 0.50, 0.0, 0.0]],
+        prop::DISPLAY_CASE => &[[0.24, 0.24, 0.0, 0.36, 0.0, 0.0], [0.20, 0.20, 0.36, 0.84, 0.0, 0.0]],
         prop::CONVEYOR => &[
             [0.44, 0.20, 0.26, 0.34, 0.0, 0.0],
             [0.05, 0.18, 0.0, 0.26, -0.34, 0.0],
             [0.05, 0.18, 0.0, 0.26, 0.34, 0.0],
         ],
-        prop::STORAGE_TANK => &[
-            [0.24, 0.24, 0.0, 0.12, 0.0, 0.0],
-            [0.21, 0.21, 0.12, 1.04, 0.0, 0.0],
-        ],
-        prop::BOOKCASE => &[
-            [0.38, 0.12, 0.0, 1.06, 0.0, 0.0],
-        ],
-        prop::PILLAR_BASE => &[
-            [0.26, 0.26, 0.0, 0.16, 0.0, 0.0],
-            [0.20, 0.20, 0.16, 0.30, 0.0, 0.0],
-        ],
-        prop::STAIR_STEP => &[
-            [0.42, 0.22, 0.0, 0.16, 0.0, -0.18],
-            [0.42, 0.22, 0.0, 0.32, 0.0, 0.18],
-        ],
-        prop::KIOSK_BOOTH => &[
-            [0.32, 0.22, 0.0, 0.46, 0.0, 0.0],
-            [0.32, 0.06, 0.46, 1.08, 0.0, -0.16],
-        ],
-        prop::FOUNTAIN_BLOCK => &[
-            [0.36, 0.36, 0.0, 0.24, 0.0, 0.0],
-            [0.14, 0.14, 0.24, 0.62, 0.0, 0.0],
-        ],
-        prop::WELL_HEAD => &[
-            [0.26, 0.26, 0.0, 0.36, 0.0, 0.0],
-            [0.28, 0.28, 0.88, 0.98, 0.0, 0.0],
-        ],
+        prop::STORAGE_TANK => &[[0.24, 0.24, 0.0, 0.12, 0.0, 0.0], [0.21, 0.21, 0.12, 1.04, 0.0, 0.0]],
+        prop::BOOKCASE => &[[0.38, 0.12, 0.0, 1.06, 0.0, 0.0]],
+        prop::PILLAR_BASE => &[[0.26, 0.26, 0.0, 0.16, 0.0, 0.0], [0.20, 0.20, 0.16, 0.30, 0.0, 0.0]],
+        prop::STAIR_STEP => &[[0.42, 0.22, 0.0, 0.16, 0.0, -0.18], [0.42, 0.22, 0.0, 0.32, 0.0, 0.18]],
+        prop::KIOSK_BOOTH => &[[0.32, 0.22, 0.0, 0.46, 0.0, 0.0], [0.32, 0.06, 0.46, 1.08, 0.0, -0.16]],
+        prop::FOUNTAIN_BLOCK => &[[0.36, 0.36, 0.0, 0.24, 0.0, 0.0], [0.14, 0.14, 0.24, 0.62, 0.0, 0.0]],
+        prop::WELL_HEAD => &[[0.26, 0.26, 0.0, 0.36, 0.0, 0.0], [0.28, 0.28, 0.88, 0.98, 0.0, 0.0]],
         prop::BRIDGE_ARCH => &[
             [0.44, 0.32, 0.0, 0.14, 0.0, 0.0],
             [0.44, 0.05, 0.14, 0.44, 0.0, -0.27],
             [0.44, 0.05, 0.14, 0.44, 0.0, 0.27],
         ],
-        prop::CONTROL_DESK => &[
-            [0.42, 0.20, 0.0, 0.42, 0.0, 0.0],
-            [0.38, 0.08, 0.42, 0.66, 0.0, -0.10],
-        ],
-        prop::BOILER_UNIT => &[
-            [0.28, 0.24, 0.0, 0.96, 0.0, 0.0],
-            [0.12, 0.12, 0.96, 1.24, 0.08, 0.0],
-        ],
-        prop::CAULDRON_STAND => &[
-            [0.22, 0.22, 0.0, 0.14, 0.0, 0.0],
-            [0.19, 0.19, 0.14, 0.48, 0.0, 0.0],
-        ],
-        prop::ANVIL_BLOCK => &[
-            [0.20, 0.20, 0.0, 0.28, 0.0, 0.0],
-            [0.28, 0.12, 0.28, 0.44, 0.0, 0.0],
-        ],
-        prop::TELEPORT_DAIS => &[
-            [0.40, 0.40, 0.0, 0.08, 0.0, 0.0],
-            [0.28, 0.28, 0.08, 0.14, 0.0, 0.0],
-        ],
+        prop::CONTROL_DESK => &[[0.42, 0.20, 0.0, 0.42, 0.0, 0.0], [0.38, 0.08, 0.42, 0.66, 0.0, -0.10]],
+        prop::BOILER_UNIT => &[[0.28, 0.24, 0.0, 0.96, 0.0, 0.0], [0.12, 0.12, 0.96, 1.24, 0.08, 0.0]],
+        prop::CAULDRON_STAND => &[[0.22, 0.22, 0.0, 0.14, 0.0, 0.0], [0.19, 0.19, 0.14, 0.48, 0.0, 0.0]],
+        prop::ANVIL_BLOCK => &[[0.20, 0.20, 0.0, 0.28, 0.0, 0.0], [0.28, 0.12, 0.28, 0.44, 0.0, 0.0]],
+        prop::TELEPORT_DAIS => &[[0.40, 0.40, 0.0, 0.08, 0.0, 0.0], [0.28, 0.28, 0.08, 0.14, 0.0, 0.0]],
         _ => &[],
     }
 }
@@ -192,15 +132,8 @@ pub fn edge_floor_z(cell: &Cell, e: u8) -> f32 {
 
 /// Enumerate all solid AABBs inside `cell` (wall slabs, jambs, sills, lintels, exit doors, pillars, props).
 pub fn cell_boxes(cell: &Cell) -> Boxes {
-    let dummy = SolidBox {
-        lo: [0.0; 3],
-        hi: [0.0; 3],
-        tag: Tag::Prop { part: 0 },
-    };
-    let mut out = Boxes {
-        n: 0,
-        b: [dummy; Boxes::CAP],
-    };
+    let dummy = SolidBox { lo: [0.0; 3], hi: [0.0; 3], tag: Tag::Prop { part: 0 } };
+    let mut out = Boxes { n: 0, b: [dummy; Boxes::CAP] };
     let fz = cell.floor.z;
     for e in 0..4u8 {
         let kind = cell.edges[e as usize].kind;
@@ -217,10 +150,7 @@ pub fn cell_boxes(cell: &Cell) -> Boxes {
                 1.0,
                 -Z_FAR,
                 Z_FAR,
-                Tag::Slab {
-                    edge: e,
-                    part: SlabPart::Whole,
-                },
+                Tag::Slab { edge: e, part: SlabPart::Whole },
             )),
             Some(o) => {
                 out.push(edge_box(
@@ -231,10 +161,7 @@ pub fn cell_boxes(cell: &Cell) -> Boxes {
                     o.f0,
                     -Z_FAR,
                     Z_FAR,
-                    Tag::Slab {
-                        edge: e,
-                        part: SlabPart::JambA,
-                    },
+                    Tag::Slab { edge: e, part: SlabPart::JambA },
                 ));
                 out.push(edge_box(
                     e,
@@ -244,10 +171,7 @@ pub fn cell_boxes(cell: &Cell) -> Boxes {
                     1.0,
                     -Z_FAR,
                     Z_FAR,
-                    Tag::Slab {
-                        edge: e,
-                        part: SlabPart::JambB,
-                    },
+                    Tag::Slab { edge: e, part: SlabPart::JambB },
                 ));
                 if o.z0 > 0.0 {
                     out.push(edge_box(
@@ -258,10 +182,7 @@ pub fn cell_boxes(cell: &Cell) -> Boxes {
                         o.f1,
                         -Z_FAR,
                         efz + o.z0,
-                        Tag::Slab {
-                            edge: e,
-                            part: SlabPart::Sill,
-                        },
+                        Tag::Slab { edge: e, part: SlabPart::Sill },
                     ));
                 }
                 out.push(edge_box(
@@ -272,10 +193,7 @@ pub fn cell_boxes(cell: &Cell) -> Boxes {
                     o.f1,
                     efz + o.z1,
                     Z_FAR,
-                    Tag::Slab {
-                        edge: e,
-                        part: SlabPart::Lintel,
-                    },
+                    Tag::Slab { edge: e, part: SlabPart::Lintel },
                 ));
                 if kind == EdgeKind::Exit {
                     out.push(edge_box(
@@ -322,12 +240,7 @@ pub fn cell_boxes(cell: &Cell) -> Boxes {
 pub fn solid_at(cell: &Cell, p: V2, zlo: f32, zhi: f32) -> Option<Tag> {
     let boxes = cell_boxes(cell);
     for b in boxes.as_slice() {
-        if p[0] >= b.lo[0]
-            && p[0] <= b.hi[0]
-            && p[1] >= b.lo[1]
-            && p[1] <= b.hi[1]
-            && zlo <= b.hi[2]
-            && zhi >= b.lo[2]
+        if p[0] >= b.lo[0] && p[0] <= b.hi[0] && p[1] >= b.lo[1] && p[1] <= b.hi[1] && zlo <= b.hi[2] && zhi >= b.lo[2]
         {
             return Some(b.tag);
         }
@@ -360,12 +273,7 @@ pub fn ray_solid_at(cell: &Cell, p: V2, zlo: f32, zhi: f32) -> Option<Tag> {
         {
             continue;
         }
-        if p[0] >= b.lo[0]
-            && p[0] <= b.hi[0]
-            && p[1] >= b.lo[1]
-            && p[1] <= b.hi[1]
-            && zlo <= b.hi[2]
-            && zhi >= b.lo[2]
+        if p[0] >= b.lo[0] && p[0] <= b.hi[0] && p[1] >= b.lo[1] && p[1] <= b.hi[1] && zlo <= b.hi[2] && zhi >= b.lo[2]
         {
             return Some(b.tag);
         }

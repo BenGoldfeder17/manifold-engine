@@ -26,7 +26,17 @@ fn assets() -> AssetRegistry {
     pb.add_box([-0.1, -0.04, 0.0], [0.6, 0.04, 0.08], [0.3, 0.3, 0.3, 1.0], 0.4, 0.0);
     pb.add_box([0.1, 0.04, 0.02], [0.3, 0.1, 0.06], [0.1, 0.6, 0.9, 1.0], 0.4, 0.0);
     let nodes = vec![MeshNode::from_trs("root", None, [0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3])];
-    let gun = MeshAsset::finish_full("test_gun", "test", "test", CoordSpace::ManifoldZUp, nodes, vec![pb.finish()], vec![], vec![], 0.06);
+    let gun = MeshAsset::finish_full(
+        "test_gun",
+        "test",
+        "test",
+        CoordSpace::ManifoldZUp,
+        nodes,
+        vec![pb.finish()],
+        vec![],
+        vec![],
+        0.06,
+    );
     reg.add_mesh(gun, false).unwrap();
     reg
 }
@@ -133,7 +143,9 @@ fn sounds_are_heard_from_the_camera() {
 
     assert!(s.play_sound_event_at(cam.cell, cam.pos, "knock", 1.0));
     match s.audio.commands.last() {
-        Some(AudioCommand::Sound { distance, .. }) => assert!(*distance < 0.1, "palette sound heard {distance} cells away"),
+        Some(AudioCommand::Sound { distance, .. }) => {
+            assert!(*distance < 0.1, "palette sound heard {distance} cells away")
+        }
         other => panic!("no sound queued: {other:?}"),
     }
 
@@ -184,7 +196,8 @@ mesh_asset = "test_gun"
     a.view_model = Some(ViewModelMount::default());
     s.spawn_actor(a);
 
-    let cam = Camera { cell: cam_cell, pos: [0.3, 0.6, 1.1], yaw: 2.4, pitch: -0.3, roll: 0.0, mirror: false, fov_y: 1.4 };
+    let cam =
+        Camera { cell: cam_cell, pos: [0.3, 0.6, 1.1], yaw: 2.4, pitch: -0.3, roll: 0.0, mirror: false, fov_y: 1.4 };
     s.set_camera_override(0, Some(cam));
     let frame = s.build_visual_entities().0;
     let vm = view_models(&frame);
@@ -240,7 +253,15 @@ fn a_camera_outside_its_cell_is_carried_into_the_cell_it_is_in() {
     let world = b.finish(LevelMeta { spawn: Pose::new(r.at(4, 0), 0.5, 0.5, 0.0), ..LevelMeta::default() });
     let mut s = session(world);
     // A chase camera three cells behind a kart in column 4, written in the kart's cell.
-    let cam = Camera { cell: r.at(4, 0), pos: [-2.5, 0.5, 0.8], yaw: 0.3, pitch: -0.1, roll: 0.05, mirror: false, fov_y: 1.2 };
+    let cam = Camera {
+        cell: r.at(4, 0),
+        pos: [-2.5, 0.5, 0.8],
+        yaw: 0.3,
+        pitch: -0.1,
+        roll: 0.05,
+        mirror: false,
+        fov_y: 1.2,
+    };
     s.set_camera_override(0, Some(cam));
     assert!(s.setup_warnings.is_empty(), "{:?}", s.setup_warnings);
     let v = s.view_camera(0);

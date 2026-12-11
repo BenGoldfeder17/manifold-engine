@@ -59,7 +59,15 @@ pub struct AudioEmitterDef {
 impl Default for AudioEmitterDef {
     /// Empty id and sound in cell 0 at `[0.5, 0.5, 0.0]`, gain 1, pitch 1, radius 8 cells.
     fn default() -> Self {
-        AudioEmitterDef { id: String::new(), cell: 0, pos: [0.5, 0.5, 0.0], sound: String::new(), gain: 1.0, pitch: 1.0, radius: 8.0 }
+        AudioEmitterDef {
+            id: String::new(),
+            cell: 0,
+            pos: [0.5, 0.5, 0.0],
+            sound: String::new(),
+            gain: 1.0,
+            pitch: 1.0,
+            radius: 8.0,
+        }
     }
 }
 
@@ -116,11 +124,7 @@ impl SessionAudio {
     /// The part of the session's audio a checkpoint keeps: runtime emitters and the combat
     /// timer (no queued work, events or parameter mirror).
     pub(crate) fn checkpoint(&self) -> SessionAudio {
-        SessionAudio {
-            emitters: self.emitters.clone(),
-            combat_secs: self.combat_secs,
-            ..SessionAudio::default()
-        }
+        SessionAudio { emitters: self.emitters.clone(), combat_secs: self.combat_secs, ..SessionAudio::default() }
     }
 }
 
@@ -288,7 +292,14 @@ impl GameSession {
 
     /// [`GameSession::play_sound_event_at`] at playback rate `pitch` (as for
     /// [`GameSession::play_sound_event_pitched`]); heard within the same range.
-    pub fn play_sound_event_at_pitched(&mut self, cell: CellId, pos: [f32; 3], name: &str, gain: f32, pitch: f32) -> bool {
+    pub fn play_sound_event_at_pitched(
+        &mut self,
+        cell: CellId,
+        pos: [f32; 3],
+        name: &str,
+        gain: f32,
+        pitch: f32,
+    ) -> bool {
         if (cell as usize) >= self.world.len() {
             return false;
         }
@@ -398,7 +409,13 @@ impl GameSession {
 
     fn mirror_builtin_audio_params(&mut self) {
         let [health, speed, in_water, combat, level_time] = self.builtin_audio_params();
-        for (k, v) in [("health", health), ("speed", speed), ("in_water", in_water), ("combat", combat), ("level_time", level_time)] {
+        for (k, v) in [
+            ("health", health),
+            ("speed", speed),
+            ("in_water", in_water),
+            ("combat", combat),
+            ("level_time", level_time),
+        ] {
             self.audio.params.insert(k.to_string(), v);
         }
     }
@@ -428,7 +445,8 @@ impl GameSession {
             if let Some((name, id)) = game_event_sound_name(ev) {
                 let (cue, positional) = match ev {
                     GameEvent::Explosion { cell, pos, .. } => {
-                        let at = SoundAt { kind: SoundKind::ImpactKnock, cell: *cell, pos: [pos[0], pos[1]], gain: 1.0 };
+                        let at =
+                            SoundAt { kind: SoundKind::ImpactKnock, cell: *cell, pos: [pos[0], pos[1]], gain: 1.0 };
                         let cue = ((*cell as usize) < self.world.len())
                             .then(|| hear(&self.world, &self.listener_pose(), &at, AUDIO_REACH_STEPS))
                             .flatten()
@@ -480,16 +498,15 @@ impl GameSession {
 
     /// Evaluate the score's zone / proximity bindings against this session.
     pub fn audio_binding_signals(&self, conds: &[BindingCondition]) -> Vec<BindingSignal> {
-        let needs_unfold = conds.iter().any(|c| !matches!(c, BindingCondition::Zone(_) | BindingCondition::Event { .. }));
+        let needs_unfold =
+            conds.iter().any(|c| !matches!(c, BindingCondition::Zone(_) | BindingCondition::Event { .. }));
         let unfolded = if needs_unfold && (self.player.pose.cell as usize) < self.world.len() {
             unfold(&self.world, self.player.pose.cell, AUDIO_REACH_STEPS, 1024, pass_sight)
         } else {
             Vec::new()
         };
         let near = |targets: &mut dyn Iterator<Item = (CellId, [f32; 2])>, radius: f32| -> BindingSignal {
-            let best = targets
-                .filter_map(|(c, p)| self.path_distance(&unfolded, c, p))
-                .min_by(|a, b| a.total_cmp(b));
+            let best = targets.filter_map(|(c, p)| self.path_distance(&unfolded, c, p)).min_by(|a, b| a.total_cmp(b));
             match best {
                 Some(d) if d <= radius => BindingSignal { active: true, proximity: (1.0 - d / radius).clamp(0.0, 1.0) },
                 _ => BindingSignal::default(),
@@ -505,10 +522,9 @@ impl GameSession {
                         && self.world.cell(self.player.pose.cell).zone == *z,
                     proximity: 0.0,
                 },
-                BindingCondition::NearNpc { id, radius } => near(
-                    &mut npcs().filter(|n| &n.id == id).map(|n| (n.pose.cell, [n.pose.x, n.pose.y])),
-                    *radius,
-                ),
+                BindingCondition::NearNpc { id, radius } => {
+                    near(&mut npcs().filter(|n| &n.id == id).map(|n| (n.pose.cell, [n.pose.x, n.pose.y])), *radius)
+                }
                 BindingCondition::NearNpcRole { role, radius } => near(
                     &mut npcs().filter(|n| n.role.as_str() == role).map(|n| (n.pose.cell, [n.pose.x, n.pose.y])),
                     *radius,
@@ -517,10 +533,9 @@ impl GameSession {
                     &mut npcs().filter(|n| &n.faction == faction).map(|n| (n.pose.cell, [n.pose.x, n.pose.y])),
                     *radius,
                 ),
-                BindingCondition::NearActor { id, radius } => near(
-                    &mut actors().filter(|a| &a.id == id).map(|a| (a.pose.cell, [a.pose.x, a.pose.y])),
-                    *radius,
-                ),
+                BindingCondition::NearActor { id, radius } => {
+                    near(&mut actors().filter(|a| &a.id == id).map(|a| (a.pose.cell, [a.pose.x, a.pose.y])), *radius)
+                }
                 BindingCondition::NearActorTag { tag, radius } => near(
                     &mut actors()
                         .filter(|a| a.tag.as_deref() == Some(tag.as_str()))
@@ -538,13 +553,8 @@ impl GameSession {
         let mut defs: Vec<AudioEmitterDef> = self.audio.emitters.clone();
         if actor_emitters {
             for a in self.actors.iter().filter(|a| a.alive) {
-                let Some(sound) = self
-                    .world
-                    .meta
-                    .actors
-                    .iter()
-                    .find(|d| d.id == a.id)
-                    .and_then(|d| d.audio_asset.clone())
+                let Some(sound) =
+                    self.world.meta.actors.iter().find(|d| d.id == a.id).and_then(|d| d.audio_asset.clone())
                 else {
                     continue;
                 };
@@ -562,7 +572,8 @@ impl GameSession {
         let listener = self.listener_pose();
         defs.iter()
             .map(|e| {
-                let at = SoundAt { kind: SoundKind::ImpactKnock, cell: e.cell, pos: [e.pos[0], e.pos[1]], gain: e.gain };
+                let at =
+                    SoundAt { kind: SoundKind::ImpactKnock, cell: e.cell, pos: [e.pos[0], e.pos[1]], gain: e.gain };
                 let cue = if (e.cell as usize) < self.world.len() {
                     hear(&self.world, &listener, &at, AUDIO_REACH_STEPS)
                 } else {
@@ -603,7 +614,12 @@ pub fn audio_frame_inputs(sess: &GameSession, audio: &AudioEngine) -> AudioFrame
     audio_frame_inputs_for(sess, &conds, actor_emitters, &looping_clips)
 }
 
-fn audio_frame_inputs_for(sess: &GameSession, conds: &[BindingCondition], actor_emitters: bool, looping_clips: &[String]) -> AudioFrameInputs {
+fn audio_frame_inputs_for(
+    sess: &GameSession,
+    conds: &[BindingCondition],
+    actor_emitters: bool,
+    looping_clips: &[String],
+) -> AudioFrameInputs {
     let signals = if conds.is_empty() { Vec::new() } else { sess.audio_binding_signals(conds) };
     let emitters = if sess.audio.emitters.is_empty() && !actor_emitters {
         Vec::new()
@@ -616,11 +632,8 @@ fn audio_frame_inputs_for(sess: &GameSession, conds: &[BindingCondition], actor_
 /// Compute the frame inputs directly from an [`AudioCenter`] (when the caller already holds it).
 pub fn audio_frame_inputs_from_center(sess: &GameSession, ac: &AudioCenter) -> AudioFrameInputs {
     let actor = ac.palette_file().is_some_and(|p| p.actor_emitters);
-    let looping: Vec<String> = if actor {
-        ac.entries().iter().filter(|e| e.looping).map(|e| e.id.clone()).collect()
-    } else {
-        Vec::new()
-    };
+    let looping: Vec<String> =
+        if actor { ac.entries().iter().filter(|e| e.looping).map(|e| e.id.clone()).collect() } else { Vec::new() };
     audio_frame_inputs_for(sess, &ac.binding_conditions(), actor, &looping)
 }
 

@@ -14,19 +14,14 @@ const DT: f32 = 1.0 / 60.0;
 fn corridor(w: u32) -> (GameSession, Patch) {
     let mut b = WorldBuilder::new();
     let r = b.euclidean_room(w, 1, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0);
-    let world = b.finish(LevelMeta {
-        spawn: Pose::new(r.at(0, 0), 0.3, 0.5, 0.0),
-        ..LevelMeta::default()
-    });
+    let world = b.finish(LevelMeta { spawn: Pose::new(r.at(0, 0), 0.3, 0.5, 0.0), ..LevelMeta::default() });
     let s = GameSession::new(world, AssetRegistry::builtin_starter(), PostProfile::CleanModern);
     (s, r)
 }
 
 /// Position along the corridor, in cells from its west end.
 fn along(r: &Patch, w: u32, pose: &Pose) -> f32 {
-    let col = (0..w)
-        .find(|&c| r.at(c, 0) == pose.cell)
-        .expect("pose inside the corridor");
+    let col = (0..w).find(|&c| r.at(c, 0) == pose.cell).expect("pose inside the corridor");
     col as f32 + pose.x
 }
 
@@ -40,10 +35,7 @@ fn warnings_about(s: &GameSession, id: &str) -> usize {
 /// Walks the player east for 60 frames (1.85 cells); returns the smallest and the last centre distance to
 /// the prop placed at `prop_at` (cells along the corridor).
 fn walk_towards(s: &mut GameSession, r: &Patch, w: u32, prop_at: f32) -> (f32, f32) {
-    let forward = PlayerInput {
-        move_forward: 1.0,
-        ..PlayerInput::default()
-    };
+    let forward = PlayerInput { move_forward: 1.0, ..PlayerInput::default() };
     let mut min_d = f32::MAX;
     let mut last = f32::MAX;
     for _ in 0..60 {
@@ -82,12 +74,7 @@ fn spawned_stalker_has_a_body() {
     let def = ActorSpawnDef::new("stalker", "stalker_ai", Pose::new(r.at(3, 0), 0.5, 0.5, 0.0));
     let i = s.spawn_actor_from_def(&def);
     let body_id = s.actors[i].body_id.expect("a stalker spawned from a def has a body");
-    let body = s
-        .physics
-        .bodies
-        .iter()
-        .find(|b| b.id == body_id)
-        .expect("the body is in the physics world");
+    let body = s.physics.bodies.iter().find(|b| b.id == body_id).expect("the body is in the physics world");
     assert_eq!(body.actor_id.as_deref(), Some("stalker"));
     assert_eq!(warnings_about(&s, "stalker"), 0);
 }
@@ -102,23 +89,12 @@ fn spawned_crate_can_be_shot() {
     // the bolt's line crosses it (0.2..0.85).
     def.z_offset = 0.2;
     s.spawn_actor_from_def(&def);
-    let mut events = s
-        .step(
-            &PlayerInput {
-                fire: true,
-                fire_held: true,
-                ..PlayerInput::default()
-            },
-            DT,
-        )
-        .events;
+    let mut events = s.step(&PlayerInput { fire: true, fire_held: true, ..PlayerInput::default() }, DT).events;
     for _ in 0..90 {
         events.extend(s.step(&PlayerInput::default(), DT).events);
     }
     assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, GameEvent::ActorDestroyed { actor_id } if actor_id == "crate")),
+        events.iter().any(|e| matches!(e, GameEvent::ActorDestroyed { actor_id } if actor_id == "crate")),
         "the spawned crate was not destroyed: {events:?}"
     );
 }
@@ -132,9 +108,7 @@ fn spawn_in_missing_cell_is_reported_not_panicking() {
     assert!(!s.actors[i].alive);
     assert!(s.actors[i].body_id.is_none());
     assert!(
-        s.setup_warnings
-            .iter()
-            .any(|w| w.contains("actor 'lost'") && w.contains("cell 999")),
+        s.setup_warnings.iter().any(|w| w.contains("actor 'lost'") && w.contains("cell 999")),
         "{:?}",
         s.setup_warnings
     );
@@ -163,12 +137,7 @@ fn default_def_round_trips() {
     let pose = Pose::new(3, 0.25, 0.75, 1.0);
     assert_eq!(
         ActorSpawnDef::new("a", "turret", pose),
-        ActorSpawnDef {
-            id: "a".into(),
-            archetype: "turret".into(),
-            pose,
-            ..ActorSpawnDef::default()
-        }
+        ActorSpawnDef { id: "a".into(), archetype: "turret".into(), pose, ..ActorSpawnDef::default() }
     );
     let d = ActorSpawnDef::default();
     assert_eq!(d.scale, 1.0);

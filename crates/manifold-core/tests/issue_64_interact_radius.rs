@@ -20,9 +20,7 @@ depth = 1
 {actors}
 "#
     );
-    LevelBlueprint::from_toml_str(&src)
-        .and_then(|bp| bp.compile())
-        .expect("the blueprint compiles")
+    LevelBlueprint::from_toml_str(&src).and_then(|bp| bp.compile()).expect("the blueprint compiles")
 }
 
 fn actor(id: &str, x: f32, radius: &str) -> String {
@@ -32,11 +30,7 @@ fn actor(id: &str, x: f32, radius: &str) -> String {
 }
 
 fn radius_warnings(world: &manifold_core::world::World) -> Vec<String> {
-    validate(world)
-        .warnings
-        .into_iter()
-        .filter(|w| w.contains("interact_radius"))
-        .collect()
+    validate(world).warnings.into_iter().filter(|w| w.contains("interact_radius")).collect()
 }
 
 #[test]

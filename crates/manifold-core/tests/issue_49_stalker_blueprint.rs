@@ -79,11 +79,7 @@ fn default_tuning_is_not_written_back() {
 fn bad_tuning_is_a_validation_warning() {
     let good = compile(TUNED).expect("compiles");
     let r = validate(&good);
-    assert!(
-        !r.warnings.iter().any(|w| w.contains("stalker")),
-        "no stalker warning for good tuning: {:?}",
-        r.warnings
-    );
+    assert!(!r.warnings.iter().any(|w| w.contains("stalker")), "no stalker warning for good tuning: {:?}", r.warnings);
 
     let mut bad = good.clone();
     bad.meta.actors[0].stalker.chase_speed = -1.0;
@@ -93,9 +89,5 @@ fn bad_tuning_is_a_validation_warning() {
     assert_eq!(stalker.len(), 2, "{stalker:?}");
     assert!(stalker[0].contains("'tuned'") && stalker[0].contains("chase_speed"), "{}", stalker[0]);
     assert!(stalker[1].contains("'plain'") && stalker[1].contains("catch_margin"), "{}", stalker[1]);
-    assert!(
-        !r.errors.iter().any(|e| e.contains("stalker")),
-        "bad tuning is a warning, not an error: {:?}",
-        r.errors
-    );
+    assert!(!r.errors.iter().any(|e| e.contains("stalker")), "bad tuning is a warning, not an error: {:?}", r.errors);
 }

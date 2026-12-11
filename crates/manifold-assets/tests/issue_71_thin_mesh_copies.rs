@@ -4,10 +4,10 @@
 
 use bytemuck::bytes_of;
 use manifold_assets::{
-    AssetRegistry, BuiltBvh, CoordSpace, GpuMeshInst, INST_FLAG_MIRRORED, INST_FLAG_PORTAL_DUP,
-    MESH_TILT_EPSILON, MeshAsset, MeshGpuFrame, MeshImportOptions, MeshNode, MeshTilt, PartBuilder, append_bvh_to_frame,
-    cpu_ray_mesh_in_cell, footprint_radius_tilted, instance_unfold_limits, make_gpu_mesh_inst_tilted,
-    mesh_axes, place_bvh_instance_in_world_tilted, starter::MeshPlacement,
+    AssetRegistry, BuiltBvh, CoordSpace, GpuMeshInst, INST_FLAG_MIRRORED, INST_FLAG_PORTAL_DUP, MESH_TILT_EPSILON,
+    MeshAsset, MeshGpuFrame, MeshImportOptions, MeshNode, MeshTilt, PartBuilder, append_bvh_to_frame,
+    cpu_ray_mesh_in_cell, footprint_radius_tilted, instance_unfold_limits, make_gpu_mesh_inst_tilted, mesh_axes,
+    place_bvh_instance_in_world_tilted, starter::MeshPlacement,
 };
 use manifold_core::consts::{CEIL, mat};
 use manifold_core::topo::{pass_sight, unfold_all};
@@ -38,7 +38,17 @@ fn registry() -> AssetRegistry {
     let mut pb = PartBuilder::new(0);
     pb.add_box([-1.0, -0.15, 0.0], [1.0, 0.15, 0.035], [0.9, 0.9, 0.9, 1.0], 0.7, 0.0);
     let nodes = vec![MeshNode::from_trs("root", None, [0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3])];
-    let kerb = MeshAsset::finish_full_with_options("test_kerb", "test", "test", CoordSpace::ManifoldZUp, nodes, vec![pb.finish()], vec![], vec![], MeshImportOptions::scale(1.0));
+    let kerb = MeshAsset::finish_full_with_options(
+        "test_kerb",
+        "test",
+        "test",
+        CoordSpace::ManifoldZUp,
+        nodes,
+        vec![pb.finish()],
+        vec![],
+        vec![],
+        MeshImportOptions::scale(1.0),
+    );
     let mut reg = AssetRegistry::builtin_starter();
     reg.add_mesh(kerb, false).unwrap();
     reg
@@ -47,7 +57,12 @@ fn registry() -> AssetRegistry {
 fn kerb_bvh(reg: &AssetRegistry) -> &BuiltBvh {
     let bvh = &reg.mesh("test_kerb").unwrap().rest_bvh;
     let close = |a: [f32; 3], b: [f32; 3]| (0..3).all(|k| (a[k] - b[k]).abs() < 1e-4);
-    assert!(close(bvh.aabb_min, [-1.0, -0.15, 0.0]) && close(bvh.aabb_max, [1.0, 0.15, 0.035]), "{:?} {:?}", bvh.aabb_min, bvh.aabb_max);
+    assert!(
+        close(bvh.aabb_min, [-1.0, -0.15, 0.0]) && close(bvh.aabb_max, [1.0, 0.15, 0.035]),
+        "{:?} {:?}",
+        bvh.aabb_min,
+        bvh.aabb_max
+    );
     bvh
 }
 
@@ -83,7 +98,8 @@ fn flat_two_cell_piece_is_copied_only_where_it_lies() {
     };
     let (world, cells) = grid(7);
     let at = |yaw: f32| {
-        let p = MeshPlacement { mesh_id: "test_kerb", pose: Pose::new(cells[3][3], 0.5, 0.5, yaw), ..Default::default() };
+        let p =
+            MeshPlacement { mesh_id: "test_kerb", pose: Pose::new(cells[3][3], 0.5, 0.5, yaw), ..Default::default() };
         reg.build_gpu_frame(&world, &[p])
     };
 
@@ -126,11 +142,15 @@ fn tiny_tilt_is_untilted() {
     // untilted ones.
     let (lo, hi) = ([-1.0, -0.15, 0.0], [1.0, 0.15, 0.035]);
     for (yaw, mirrored) in [(0.0, false), (0.7, true), (-2.9, false)] {
-        let inst = |tilt| make_gpu_mesh_inst_tilted(4, [0.3, 0.6, 0.1], yaw, tilt, 1.3, mirrored, 2, 7, 5, lo, hi, 3, 0);
+        let inst =
+            |tilt| make_gpu_mesh_inst_tilted(4, [0.3, 0.6, 0.1], yaw, tilt, 1.3, mirrored, 2, 7, 5, lo, hi, 3, 0);
         let (a, b) = (inst(tiny), inst(MeshTilt::NONE));
         assert_eq!(bytes_of(&a), bytes_of(&b), "yaw {yaw}");
     }
-    assert_eq!(footprint_radius_tilted(lo, hi, 1.3, tiny).to_bits(), footprint_radius_tilted(lo, hi, 1.3, MeshTilt::NONE).to_bits());
+    assert_eq!(
+        footprint_radius_tilted(lo, hi, 1.3, tiny).to_bits(),
+        footprint_radius_tilted(lo, hi, 1.3, MeshTilt::NONE).to_bits()
+    );
     let (world, cells) = grid(5);
     let mut rng = Rng::new(71);
     for _ in 0..50 {
@@ -142,7 +162,10 @@ fn tiny_tilt_is_untilted() {
             f
         };
         let (a, b) = (place(tiny), place(MeshTilt::NONE));
-        assert_eq!(bytemuck::cast_slice::<GpuMeshInst, u8>(&a.instances), bytemuck::cast_slice::<GpuMeshInst, u8>(&b.instances));
+        assert_eq!(
+            bytemuck::cast_slice::<GpuMeshInst, u8>(&a.instances),
+            bytemuck::cast_slice::<GpuMeshInst, u8>(&b.instances)
+        );
     }
 }
 
@@ -150,7 +173,14 @@ fn tiny_tilt_is_untilted() {
 /// whose square the footprint radius reaches (no box test at any depth, so a superset of what
 /// the old rule kept beyond 2 steps), with each copy's position, yaw and mirror flag.
 #[allow(clippy::type_complexity)]
-fn radius_copies(world: &World, bvh: &BuiltBvh, pose: Pose, z_base: f32, scale: f32, tilt: MeshTilt) -> Vec<(GpuMeshInst, [f32; 3], f32, bool)> {
+fn radius_copies(
+    world: &World,
+    bvh: &BuiltBvh,
+    pose: Pose,
+    z_base: f32,
+    scale: f32,
+    tilt: MeshTilt,
+) -> Vec<(GpuMeshInst, [f32; 3], f32, bool)> {
     let (lo, hi) = (bvh.aabb_min, bvh.aabb_max);
     let scale = scale.max(0.05);
     let floor_z = world.cell(pose.cell).floor.at(pose.x, pose.y) + z_base;
@@ -170,7 +200,12 @@ fn radius_copies(world: &World, bvh: &BuiltBvh, pose: Pose, z_base: f32, scale: 
             flags |= INST_FLAG_PORTAL_DUP;
         }
         let pos = [c[0], c[1], floor_z + to_u.dz];
-        out.push((make_gpu_mesh_inst_tilted(u.cell, pos, yaw, tilt, scale, mirrored, 0, count, 0, lo, hi, 0, flags), pos, yaw, mirrored));
+        out.push((
+            make_gpu_mesh_inst_tilted(u.cell, pos, yaw, tilt, scale, mirrored, 0, count, 0, lo, hi, 0, flags),
+            pos,
+            yaw,
+            mirrored,
+        ));
     }
     out
 }
@@ -202,17 +237,34 @@ fn copies_never_lose_a_hit() {
     let (root, count) = append_bvh_to_frame(&mut base, &bvh);
     assert_eq!((root, count as usize), (0, bvh.nodes.len()));
     let mut rng = Rng::new(0x71);
-    let (mut rays, mut hits, mut trimmed, mut tested_cells, mut toward_left_out) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    let (mut rays, mut hits, mut trimmed, mut tested_cells, mut toward_left_out) =
+        (0usize, 0usize, 0usize, 0usize, 0usize);
     for i in 0..200 {
-        let mut pose = Pose::new(cells[3][3], rng.f32(), rng.f32(), rng.range_f32(-std::f32::consts::PI, std::f32::consts::PI));
+        let mut pose =
+            Pose::new(cells[3][3], rng.f32(), rng.f32(), rng.range_f32(-std::f32::consts::PI, std::f32::consts::PI));
         pose.mirror = rng.chance(0.3);
         let scale = rng.range_f32(0.5, 1.6);
         // A quarter of the poses tilted (the box test is conservative for them).
-        let tilt = if i % 4 == 3 { MeshTilt::new(rng.range_f32(-0.6, 0.6), rng.range_f32(-0.6, 0.6)) } else { MeshTilt::NONE };
+        let tilt =
+            if i % 4 == 3 { MeshTilt::new(rng.range_f32(-0.6, 0.6), rng.range_f32(-0.6, 0.6)) } else { MeshTilt::NONE };
         let z_base = rng.range_f32(0.0, 0.1);
 
         let mut new = base.clone();
-        place_bvh_instance_in_world_tilted(&mut new, &world, root, count, 0, bvh.aabb_min, bvh.aabb_max, 0, pose, z_base, scale, tilt, false);
+        place_bvh_instance_in_world_tilted(
+            &mut new,
+            &world,
+            root,
+            count,
+            0,
+            bvh.aabb_min,
+            bvh.aabb_max,
+            0,
+            pose,
+            z_base,
+            scale,
+            tilt,
+            false,
+        );
         let old_list = radius_copies(&world, &bvh, pose, z_base, scale, tilt);
         let mut old = base.clone();
         old.instances = old_list.iter().map(|c| c.0).collect();
@@ -235,7 +287,8 @@ fn copies_never_lose_a_hit() {
                 let d = if k % 2 == 0 {
                     // Aimed at a random point of the piece's box, wherever it lies.
                     let l = [0, 1, 2].map(|a| rng.range_f32(bvh.aabb_min[a], bvh.aabb_max[a]));
-                    let p = [0, 1, 2].map(|a| pos[a] + scale * (l[0] * axes[0][a] + l[1] * axes[1][a] + l[2] * axes[2][a]));
+                    let p =
+                        [0, 1, 2].map(|a| pos[a] + scale * (l[0] * axes[0][a] + l[1] * axes[1][a] + l[2] * axes[2][a]));
                     normalize([p[0] - o[0], p[1] - o[1], p[2] - o[2]])
                 } else {
                     normalize([rng.range_f32(-1.0, 1.0), rng.range_f32(-1.0, 1.0), rng.range_f32(-1.0, 0.2)])
@@ -252,7 +305,9 @@ fn copies_never_lose_a_hit() {
             }
         }
     }
-    eprintln!("{rays} rays in {tested_cells} cells, {hits} hits; {trimmed} copies left out, {toward_left_out} rays aimed past them");
+    eprintln!(
+        "{rays} rays in {tested_cells} cells, {hits} hits; {trimmed} copies left out, {toward_left_out} rays aimed past them"
+    );
     assert!(trimmed >= 400, "too few copies left out to test ({trimmed})");
     assert!(hits >= 2000, "too few rays hit the piece ({hits})");
     assert!(toward_left_out >= 1000, "too few rays towards a left-out copy ({toward_left_out})");

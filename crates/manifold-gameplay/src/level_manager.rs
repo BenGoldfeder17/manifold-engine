@@ -8,9 +8,9 @@
 //!   instant [`CheckpointSnapshot`] save/restore, save-file serialization, and live blueprint hot-reload.
 
 use crate::session_audio::{
-    AudioCommand, HeardEvent, apply_audio_live, apply_audio_queue, audio_frame_inputs,
-    audio_frame_inputs_from_center, AudioFrameInputs, PendingSound, apply_pending_sounds,
-    queue_pending_sound, register_pending_sounds,
+    AudioCommand, AudioFrameInputs, HeardEvent, PendingSound, apply_audio_live, apply_audio_queue,
+    apply_pending_sounds, audio_frame_inputs, audio_frame_inputs_from_center, queue_pending_sound,
+    register_pending_sounds,
 };
 use crate::{BuiltinMessages, GameEvent, GameSession, ManifoldGame, PositionalSfx, SessionState};
 use manifold_assets::{AssetRegistry, starter_level_catalog};
@@ -196,13 +196,9 @@ impl LevelSource {
     pub fn compile(&self) -> Result<(World, PostProfile), String> {
         match self {
             Self::BlueprintFile(path) => {
-                let raw = fs::read_to_string(path)
-                    .map_err(|e| format!("failed reading level '{}': {e}", path.display()))?;
-                let ext = path
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
+                let raw =
+                    fs::read_to_string(path).map_err(|e| format!("failed reading level '{}': {e}", path.display()))?;
+                let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
                 let bp = if ext == "ron" {
                     LevelBlueprint::from_ron_str(&raw)?
                 } else if ext == "json" {
@@ -219,28 +215,16 @@ impl LevelSource {
                 let world = bp.compile()?;
                 Ok((world, profile))
             }
-            Self::Procedural {
-                archetype,
-                depth_tier,
-                seed,
-                post_profile,
-            } => {
-                let world = compose_level(&ComposeConfig {
-                    archetype: *archetype,
-                    depth_tier: *depth_tier,
-                    seed: *seed,
-                });
+            Self::Procedural { archetype, depth_tier, seed, post_profile } => {
+                let world =
+                    compose_level(&ComposeConfig { archetype: *archetype, depth_tier: *depth_tier, seed: *seed });
                 Ok((world, *post_profile))
             }
             Self::World(world, post_profile) => {
                 check_rust_world(world, "LevelSource::World")?;
                 Ok(((**world).clone(), *post_profile))
             }
-            Self::Generator {
-                build,
-                seed,
-                post_profile,
-            } => {
+            Self::Generator { build, seed, post_profile } => {
                 let world = build(*seed);
                 check_rust_world(&world, &format!("LevelSource::Generator (seed {seed})"))?;
                 Ok((world, *post_profile))
@@ -321,11 +305,7 @@ impl LevelDescriptor {
             music_track: None,
             ambience_track: None,
             next_level: None,
-            source: LevelSource::Generator {
-                build,
-                seed,
-                post_profile,
-            },
+            source: LevelSource::Generator { build, seed, post_profile },
         }
     }
 }
@@ -407,10 +387,8 @@ impl LevelManager {
     pub fn builtin_starter() -> Self {
         let assets = AssetRegistry::builtin_starter();
         let playlist = LevelPlaylistManifest::default();
-        let mut blueprint_map: HashMap<String, LevelBlueprint> = starter_level_catalog()
-            .into_iter()
-            .map(|(id, _, bp)| (id.to_string(), bp))
-            .collect();
+        let mut blueprint_map: HashMap<String, LevelBlueprint> =
+            starter_level_catalog().into_iter().map(|(id, _, bp)| (id.to_string(), bp)).collect();
 
         let mut descriptors = Vec::with_capacity(playlist.levels.len());
         for entry in &playlist.levels {
@@ -449,10 +427,8 @@ impl LevelManager {
             LevelPlaylistManifest::default()
         };
 
-        let builtins: HashMap<String, LevelBlueprint> = starter_level_catalog()
-            .into_iter()
-            .map(|(id, _, bp)| (id.to_string(), bp))
-            .collect();
+        let builtins: HashMap<String, LevelBlueprint> =
+            starter_level_catalog().into_iter().map(|(id, _, bp)| (id.to_string(), bp)).collect();
 
         let mut descriptors = Vec::new();
         let mut seen_ids = BTreeSet::new();
@@ -545,9 +521,7 @@ impl LevelManager {
         for (i, d) in levels.iter().enumerate() {
             id_to_index.insert(d.id.clone(), i);
         }
-        let start_idx = start_id
-            .and_then(|id| id_to_index.get(id).copied())
-            .unwrap_or(0);
+        let start_idx = start_id.and_then(|id| id_to_index.get(id).copied()).unwrap_or(0);
 
         let (world, profile) = levels[start_idx].source.compile()?;
         let mut session = GameSession::new(world, assets.clone(), profile);
@@ -564,10 +538,7 @@ impl LevelManager {
         }
         pending_audio.level_loaded = Some((levels[start_idx].id.clone(), true));
 
-        let progress = PersistentProgress {
-            current_level_id: start_level_id,
-            ..PersistentProgress::default()
-        };
+        let progress = PersistentProgress { current_level_id: start_level_id, ..PersistentProgress::default() };
 
         let mut mgr = Self {
             campaign_title: campaign_title.into(),
@@ -659,20 +630,13 @@ impl LevelManager {
 
     /// Load a registered level by its slug ID, updating GPU generation, checkpoint, and soundtrack directives.
     pub fn load_level(&mut self, id: &str) -> Result<(), String> {
-        let &idx = self
-            .id_to_index
-            .get(id)
-            .ok_or_else(|| format!("unknown level id '{id}' in LevelManager"))?;
+        let &idx = self.id_to_index.get(id).ok_or_else(|| format!("unknown level id '{id}' in LevelManager"))?;
         self.load_index(idx)
     }
 
     /// Load a registered level by its playlist index (`0..levels.len()`).
     pub fn load_index(&mut self, idx: usize) -> Result<(), String> {
-        let desc = self
-            .levels
-            .get(idx)
-            .ok_or_else(|| format!("level index {idx} out of bounds"))?
-            .clone();
+        let desc = self.levels.get(idx).ok_or_else(|| format!("level index {idx} out of bounds"))?.clone();
         let (world, profile) = desc.source.compile()?;
         // Keep what the player gathered in the level being left.
         self.sync_progress_from_session();
@@ -680,10 +644,7 @@ impl LevelManager {
         carry_local_players(&self.session, &mut session);
         session.hud.level = (idx + 1) as u32;
         session.has_level_manager = true;
-        session.seed_progress(
-            &self.progress.collected_items,
-            &self.progress.completed_quests,
-        );
+        session.seed_progress(&self.progress.collected_items, &self.progress.completed_quests);
         session.messages = self.messages.clone();
         session.builtin_message(
             "level_loaded",
@@ -737,11 +698,7 @@ impl LevelManager {
 
     /// Load the previous level in the playlist (wrapping around).
     pub fn load_prev_level(&mut self) -> Result<(), String> {
-        let prev = if self.current_index == 0 {
-            self.levels.len() - 1
-        } else {
-            self.current_index - 1
-        };
+        let prev = if self.current_index == 0 { self.levels.len() - 1 } else { self.current_index - 1 };
         self.load_index(prev)
     }
 
@@ -759,10 +716,7 @@ impl LevelManager {
         let mut session = GameSession::new(world, self.assets.clone(), profile);
         session.hud.level = (self.current_index + 1) as u32;
         session.has_level_manager = true;
-        session.seed_progress(
-            &self.progress.collected_items,
-            &self.progress.completed_quests,
-        );
+        session.seed_progress(&self.progress.collected_items, &self.progress.completed_quests);
         session.collected_items.extend(saved_items);
         for q in saved_quests {
             if !session.quests.iter().any(|e| e.id == q.id) {
@@ -773,11 +727,7 @@ impl LevelManager {
             session.player.pose = saved_pose;
             session.player.pitch = saved_pitch;
             session.player.flashlight_on = saved_flash;
-            session.player.phys.z = session
-                .world
-                .cell(saved_pose.cell)
-                .floor
-                .at(saved_pose.x, saved_pose.y);
+            session.player.phys.z = session.world.cell(saved_pose.cell).floor.at(saved_pose.x, saved_pose.y);
         }
         carry_local_players(&self.session, &mut session);
         session.messages = self.messages.clone();
@@ -819,11 +769,7 @@ impl LevelManager {
     /// Restore the most recent user checkpoint (`F9`, which may be in another level), or the
     /// current level's entry checkpoint when no user checkpoint exists.
     pub fn restore_checkpoint(&mut self) -> Result<bool, String> {
-        let Some(cp) = self
-            .manual_checkpoint
-            .clone()
-            .or_else(|| self.entry_checkpoint.clone())
-        else {
+        let Some(cp) = self.manual_checkpoint.clone().or_else(|| self.entry_checkpoint.clone()) else {
             return Ok(false);
         };
         self.apply_checkpoint(cp)
@@ -867,8 +813,7 @@ impl LevelManager {
         if let Some(state) = &cp.session {
             self.session.restore_state(state);
         } else {
-            self.session
-                .seed_progress(&cp.progress.collected_items, &cp.progress.completed_quests);
+            self.session.seed_progress(&cp.progress.collected_items, &cp.progress.completed_quests);
         }
         if (cp.pose.cell as usize) < self.session.world.len() {
             self.session.player.pose = cp.pose;
@@ -892,9 +837,7 @@ impl LevelManager {
 
     /// Progress mirrors the session: everything the player holds and every completed quest.
     fn sync_progress_from_session(&mut self) {
-        self.progress
-            .collected_items
-            .extend(self.session.collected_items.iter().cloned());
+        self.progress.collected_items.extend(self.session.collected_items.iter().cloned());
         for q in &self.session.quests {
             if q.status == crate::QuestStatus::Completed {
                 self.progress.completed_quests.insert(q.id.clone());
@@ -909,17 +852,14 @@ impl LevelManager {
         {
             fs::create_dir_all(parent).map_err(|e| format!("failed creating save dir: {e}"))?;
         }
-        let s = toml::to_string_pretty(&self.progress)
-            .map_err(|e| format!("progress serialize error: {e}"))?;
+        let s = toml::to_string_pretty(&self.progress).map_err(|e| format!("progress serialize error: {e}"))?;
         fs::write(path, s).map_err(|e| format!("failed writing '{}': {e}", path.display()))
     }
 
     /// Load campaign progress & jump directly to the saved `current_level_id`.
     pub fn load_progress_from_file(&mut self, path: &Path) -> Result<(), String> {
-        let raw = fs::read_to_string(path)
-            .map_err(|e| format!("failed reading '{}': {e}", path.display()))?;
-        let loaded: PersistentProgress =
-            toml::from_str(&raw).map_err(|e| format!("progress parse error: {e}"))?;
+        let raw = fs::read_to_string(path).map_err(|e| format!("failed reading '{}': {e}", path.display()))?;
+        let loaded: PersistentProgress = toml::from_str(&raw).map_err(|e| format!("progress parse error: {e}"))?;
         let target = loaded.current_level_id.clone();
         self.progress = loaded;
         if self.id_to_index.contains_key(&target) {
@@ -958,15 +898,9 @@ impl LevelManager {
         for sfx in self.session.queued_sfx.drain(..) {
             self.pending_audio.ui_sfx.push(sfx);
         }
-        self.pending_audio
-            .positional_sfx
-            .append(&mut self.session.queued_positional_sfx);
-        self.pending_audio
-            .score_commands
-            .append(&mut self.session.audio.commands);
-        self.pending_audio
-            .score_events
-            .append(&mut self.session.audio.events);
+        self.pending_audio.positional_sfx.append(&mut self.session.queued_positional_sfx);
+        self.pending_audio.score_commands.append(&mut self.session.audio.commands);
+        self.pending_audio.score_events.append(&mut self.session.audio.events);
         for sound in self.session.audio.take_pending_sounds() {
             queue_pending_sound(&mut self.pending_audio.sounds, sound);
         }
@@ -983,12 +917,9 @@ impl LevelManager {
                 GameEvent::ActorInteracted { actor_id, tag } => {
                     self.progress.interacted_actors.insert(actor_id.clone());
                     if self.session.collected_items.contains(actor_id)
-                        || tag.as_deref().is_some_and(|t| {
-                            matches!(
-                                t,
-                                "pickup" | "loot" | "relic" | "keycard" | "objective_beacon"
-                            )
-                        })
+                        || tag
+                            .as_deref()
+                            .is_some_and(|t| matches!(t, "pickup" | "loot" | "relic" | "keycard" | "objective_beacon"))
                     {
                         self.pending_audio.ui_sfx.push("powerup_collect".into());
                     }
@@ -1000,9 +931,7 @@ impl LevelManager {
                     self.progress.completed_quests.insert(quest_id.clone());
                 }
                 GameEvent::PortalMirrored { .. } => {
-                    self.pending_audio
-                        .ui_sfx
-                        .push("mirror_chirality_flip".into());
+                    self.pending_audio.ui_sfx.push("mirror_chirality_flip".into());
                 }
                 GameEvent::ExitReached { .. } => reached_exit = true,
                 GameEvent::PlayerCaught { .. } => player_caught = true,
@@ -1091,8 +1020,7 @@ impl ManagedGame {
 
     pub fn from_assets_or_builtin(assets_dir: &Path) -> Self {
         let manager = if assets_dir.is_dir() {
-            LevelManager::load_from_dir(assets_dir)
-                .unwrap_or_else(|_| LevelManager::builtin_starter())
+            LevelManager::load_from_dir(assets_dir).unwrap_or_else(|_| LevelManager::builtin_starter())
         } else {
             LevelManager::builtin_starter()
         };
@@ -1176,8 +1104,9 @@ mod pending_sound_queue {
             next_level: None,
             source: LevelSource::InlineBlueprint(Box::new(bp)),
         };
-        let mut mgr = LevelManager::from_descriptors("test", AssetRegistry::builtin_starter(), vec![desc], Some("a"), true)
-            .expect("the level compiles");
+        let mut mgr =
+            LevelManager::from_descriptors("test", AssetRegistry::builtin_starter(), vec![desc], Some("a"), true)
+                .expect("the level compiles");
         let clip = |v: f32| AudioClip::from_mono(vec![v; 64], 22_050);
         for frame in 0..10 {
             mgr.session_mut().register_sound("engine_note", clip(0.1 + frame as f32 * 0.01), AudioBus::Sfx, true);

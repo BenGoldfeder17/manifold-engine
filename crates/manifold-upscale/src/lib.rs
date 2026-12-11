@@ -192,11 +192,7 @@ impl ViewHistory {
         let mk = |label| {
             let tex = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
-                size: wgpu::Extent3d {
-                    width: size.0.max(1),
-                    height: size.1.max(1),
-                    depth_or_array_layers: 1,
-                },
+                size: wgpu::Extent3d { width: size.0.max(1), height: size.1.max(1), depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
@@ -241,18 +237,9 @@ pub struct Upscaler {
 }
 
 impl Upscaler {
-    pub fn new(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        vendor_id: u32,
-        backend: wgpu::Backend,
-    ) -> Self {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, vendor_id: u32, backend: wgpu::Backend) -> Self {
         let vendor = GpuVendor::from_id(vendor_id, backend);
-        let dlss = if backend == wgpu::Backend::Dx12 {
-            DlssBackend::try_new(device, queue, vendor_id)
-        } else {
-            None
-        };
+        let dlss = if backend == wgpu::Backend::Dx12 { DlssBackend::try_new(device, queue, vendor_id) } else { None };
 
         let sm = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("manifold-tsr-rcas"),
@@ -375,12 +362,7 @@ impl Upscaler {
     }
 
     /// Compute optimal internal render resolution for `output_size`, `mode`, and `preset`.
-    pub fn compute_render_size(
-        &self,
-        output_size: (u32, u32),
-        mode: UpscaleMode,
-        preset: QualityPreset,
-    ) -> (u32, u32) {
+    pub fn compute_render_size(&self, output_size: (u32, u32), mode: UpscaleMode, preset: QualityPreset) -> (u32, u32) {
         let ow = output_size.0.max(1);
         let oh = output_size.1.max(1);
         if matches!(mode, UpscaleMode::Auto | UpscaleMode::Dlss)
@@ -390,10 +372,7 @@ impl Upscaler {
             return sz;
         }
         let s = preset.render_scale();
-        (
-            ((ow as f32 * s).round() as u32).max(1),
-            ((oh as f32 * s).round() as u32).max(1),
-        )
+        (((ow as f32 * s).round() as u32).max(1), ((oh as f32 * s).round() as u32).max(1))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -420,9 +399,7 @@ impl Upscaler {
         if self.views.len() <= view_slot {
             self.views.resize_with(view_slot + 1, || None);
         }
-        let needs_alloc = self.views[view_slot]
-            .as_ref()
-            .is_none_or(|v| v.output_size != output_size);
+        let needs_alloc = self.views[view_slot].as_ref().is_none_or(|v| v.output_size != output_size);
         if needs_alloc {
             self.views[view_slot] = Some(ViewHistory::new(device, output_size));
         }
@@ -456,30 +433,12 @@ impl Upscaler {
                 label: Some("manifold-dlss-passthrough-bg"),
                 layout: &self.bgl,
                 entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.uniform_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&dlss_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(depth_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(motion_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::TextureView(&dlss_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: wgpu::BindingResource::Sampler(&self.sampler),
-                    },
+                    wgpu::BindGroupEntry { binding: 0, resource: self.uniform_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&dlss_view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(depth_view) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(motion_view) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&dlss_view) },
+                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&self.sampler) },
                 ],
             });
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -524,30 +483,12 @@ impl Upscaler {
                 label: Some("manifold-bilinear-bg"),
                 layout: &self.bgl,
                 entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.uniform_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(color_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(depth_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(motion_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::TextureView(&vh.hist_a_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: wgpu::BindingResource::Sampler(&self.sampler),
-                    },
+                    wgpu::BindGroupEntry { binding: 0, resource: self.uniform_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(color_view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(depth_view) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(motion_view) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&vh.hist_a_view) },
+                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&self.sampler) },
                 ],
             });
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -580,11 +521,7 @@ impl Upscaler {
             ActiveUpscaler::FsrTsrRcas
         };
 
-        let hist_valid = if vh.has_valid_history && !reset_history {
-            1.0
-        } else {
-            0.0
-        };
+        let hist_valid = if vh.has_valid_history && !reset_history { 1.0 } else { 0.0 };
         let u = UpscaleUniforms {
             sizes: [
                 output_size.0 as f32,
@@ -602,41 +539,20 @@ impl Upscaler {
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&u));
 
-        let (prev_hist_view, next_hist_view) = if vh.ping {
-            (&vh.hist_b_view, &vh.hist_a_view)
-        } else {
-            (&vh.hist_a_view, &vh.hist_b_view)
-        };
+        let (prev_hist_view, next_hist_view) =
+            if vh.ping { (&vh.hist_b_view, &vh.hist_a_view) } else { (&vh.hist_a_view, &vh.hist_b_view) };
 
         // Pass A: TSR temporal accumulation -> `next_hist_view`
         let bg_tsr = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("manifold-tsr-bg"),
             layout: &self.bgl,
             entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(color_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(depth_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(motion_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(prev_hist_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
+                wgpu::BindGroupEntry { binding: 0, resource: self.uniform_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(color_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(depth_view) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(motion_view) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(prev_hist_view) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&self.sampler) },
             ],
         });
         {
@@ -666,30 +582,12 @@ impl Upscaler {
             label: Some("manifold-rcas-bg"),
             layout: &self.bgl,
             entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(color_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(depth_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(motion_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(next_hist_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
+                wgpu::BindGroupEntry { binding: 0, resource: self.uniform_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(color_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(depth_view) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(motion_view) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(next_hist_view) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&self.sampler) },
             ],
         });
         {
@@ -763,12 +661,9 @@ mod tests {
     fn tsr_rcas_shader_validates_with_naga() {
         let module = naga::front::wgsl::parse_str(include_str!("tsr_rcas.wgsl"))
             .unwrap_or_else(|e| panic!("WGSL parse error in tsr_rcas:\n{e}"));
-        naga::valid::Validator::new(
-            naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::empty(),
-        )
-        .validate(&module)
-        .unwrap_or_else(|e| panic!("Naga validation error in tsr_rcas:\n{e:?}"));
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("Naga validation error in tsr_rcas:\n{e:?}"));
     }
 
     #[test]
@@ -781,10 +676,7 @@ mod tests {
             .iter()
             .find(|(_, t)| t.name.as_deref() == Some("UpscaleUniforms"))
             .expect("UpscaleUniforms in WGSL");
-        assert_eq!(
-            layouter[handle].size as usize,
-            std::mem::size_of::<UpscaleUniforms>()
-        );
+        assert_eq!(layouter[handle].size as usize, std::mem::size_of::<UpscaleUniforms>());
     }
 
     #[test]

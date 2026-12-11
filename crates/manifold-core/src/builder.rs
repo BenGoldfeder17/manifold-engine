@@ -53,48 +53,18 @@ impl WorldBuilder {
     /// Both edges stop being the world's edge of an open-sky area (their
     /// `flag::OPEN_BOUNDARY_EDGE0 << e` record from [`WorldBuilder::open_boundary`] is cleared).
     #[allow(clippy::too_many_arguments, reason = "established public positional API that games call")]
-    pub fn link_ex(
-        &mut self,
-        a: CellId,
-        ea: u8,
-        b: CellId,
-        eb: u8,
-        kind: EdgeKind,
-        flip: bool,
-        dz: f32,
-    ) {
-        assert!(
-            !(a == b && ea == eb && dz != 0.0),
-            "cannot glue an edge to itself with nonzero lift dz={dz}"
-        );
+    pub fn link_ex(&mut self, a: CellId, ea: u8, b: CellId, eb: u8, kind: EdgeKind, flip: bool, dz: f32) {
+        assert!(!(a == b && ea == eb && dz != 0.0), "cannot glue an edge to itself with nonzero lift dz={dz}");
         self.unlink(a, ea);
         self.unlink(b, eb);
         let (da, sa) = (self.edge(a, ea).decor, self.edge(a, ea).decor_seed);
         let va = self.edge(a, ea).visuals;
         let (db, sb) = (self.edge(b, eb).decor, self.edge(b, eb).decor_seed);
         let vb = self.edge(b, eb).visuals;
-        self.cells[a as usize].edges[ea as usize] = Edge {
-            to: b,
-            to_edge: eb,
-            flip,
-            kind,
-            dz,
-            decor: da,
-            decor_seed: sa,
-            visuals: va,
-            no_return: false,
-        };
-        self.cells[b as usize].edges[eb as usize] = Edge {
-            to: a,
-            to_edge: ea,
-            flip,
-            kind,
-            dz: -dz,
-            decor: db,
-            decor_seed: sb,
-            visuals: vb,
-            no_return: false,
-        };
+        self.cells[a as usize].edges[ea as usize] =
+            Edge { to: b, to_edge: eb, flip, kind, dz, decor: da, decor_seed: sa, visuals: va, no_return: false };
+        self.cells[b as usize].edges[eb as usize] =
+            Edge { to: a, to_edge: ea, flip, kind, dz: -dz, decor: db, decor_seed: sb, visuals: vb, no_return: false };
         let rec = crate::consts::flag::OPEN_BOUNDARY_EDGE0;
         self.cells[a as usize].flags &= !(rec << ea);
         self.cells[b as usize].flags &= !(rec << eb);
@@ -111,16 +81,7 @@ impl WorldBuilder {
     /// Like [`WorldBuilder::link_ex`], it clears the open-sky world-edge record of each edge it
     /// links.
     #[allow(clippy::too_many_arguments)]
-    pub fn link_one_way(
-        &mut self,
-        a: CellId,
-        ea: u8,
-        b: CellId,
-        eb: u8,
-        kind: EdgeKind,
-        flip: bool,
-        dz: f32,
-    ) {
+    pub fn link_one_way(&mut self, a: CellId, ea: u8, b: CellId, eb: u8, kind: EdgeKind, flip: bool, dz: f32) {
         if !self.edge(b, eb).linked() && !(a == b && ea == eb) {
             self.link_ex(a, ea, b, eb, kind, flip, dz);
             self.cells[b as usize].edges[eb as usize].no_return = true;
@@ -132,17 +93,8 @@ impl WorldBuilder {
         }
         let (da, sa) = (self.edge(a, ea).decor, self.edge(a, ea).decor_seed);
         let va = self.edge(a, ea).visuals;
-        self.cells[a as usize].edges[ea as usize] = Edge {
-            to: b,
-            to_edge: eb,
-            flip,
-            kind,
-            dz,
-            decor: da,
-            decor_seed: sa,
-            visuals: va,
-            no_return: false,
-        };
+        self.cells[a as usize].edges[ea as usize] =
+            Edge { to: b, to_edge: eb, flip, kind, dz, decor: da, decor_seed: sa, visuals: va, no_return: false };
         self.cells[a as usize].flags &= !(crate::consts::flag::OPEN_BOUNDARY_EDGE0 << ea);
     }
 
@@ -388,11 +340,8 @@ impl WorldBuilder {
         fn closest_on_seg(p: V2, a: V2, b: V2) -> V2 {
             let ab = [b[0] - a[0], b[1] - a[1]];
             let len2 = ab[0] * ab[0] + ab[1] * ab[1];
-            let t = if len2 > 0.0 {
-                (((p[0] - a[0]) * ab[0] + (p[1] - a[1]) * ab[1]) / len2).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
+            let t =
+                if len2 > 0.0 { (((p[0] - a[0]) * ab[0] + (p[1] - a[1]) * ab[1]) / len2).clamp(0.0, 1.0) } else { 0.0 };
             [a[0] + ab[0] * t, a[1] + ab[1] * t]
         }
         fn dist(p: V2, q: V2) -> f32 {
@@ -434,11 +383,8 @@ impl WorldBuilder {
         {
             return 0;
         }
-        let segs: Vec<(V2, V2)> = if line.len() == 1 {
-            vec![(line[0], line[0])]
-        } else {
-            line.windows(2).map(|s| (s[0], s[1])).collect()
-        };
+        let segs: Vec<(V2, V2)> =
+            if line.len() == 1 { vec![(line[0], line[0])] } else { line.windows(2).map(|s| (s[0], s[1])).collect() };
         // The segments that may reach each cell: within `half_width` of some point of its square,
         // so within `half_width` + half a diagonal of its centre.
         let reach = half_width + 0.75;
@@ -463,19 +409,12 @@ impl WorldBuilder {
         let mut changed = 0;
         for (i, ks) in near {
             let (x, y) = ((i % w) as f32, (i / w) as f32);
-            let band_dist = |p: V2| {
-                ks.iter()
-                    .map(|&k| dist(p, closest_on_seg(p, segs[k].0, segs[k].1)))
-                    .fold(f32::MAX, f32::min)
-            };
-            let wholly_inside = (0..17 * 17).all(|s| {
-                band_dist([x + (s % 17) as f32 / 16.0, y + (s / 17) as f32 / 16.0]) <= half_width
-            });
-            let reached = ks
-                .iter()
-                .map(|&k| seg_square_dist(segs[k].0, segs[k].1, [x, y]))
-                .fold(f32::MAX, f32::min)
-                < half_width;
+            let band_dist =
+                |p: V2| ks.iter().map(|&k| dist(p, closest_on_seg(p, segs[k].0, segs[k].1))).fold(f32::MAX, f32::min);
+            let wholly_inside =
+                (0..17 * 17).all(|s| band_dist([x + (s % 17) as f32 / 16.0, y + (s / 17) as f32 / 16.0]) <= half_width);
+            let reached =
+                ks.iter().map(|&k| seg_square_dist(segs[k].0, segs[k].1, [x, y])).fold(f32::MAX, f32::min) < half_width;
             let id = patch.at(i as u32 % patch.w, i as u32 / patch.w) as usize;
             let c = &mut self.cells[id];
             let before = (c.floor_mat, c.floor_blend);
@@ -532,30 +471,18 @@ impl WorldBuilder {
     ) {
         for i in 0..len {
             let a = pa.side_cell(side_a, start_a + i);
-            let j = if flip {
-                start_b + i
-            } else {
-                start_b + len - 1 - i
-            };
+            let j = if flip { start_b + i } else { start_b + len - 1 - i };
             let b = pb.side_cell(side_b, j);
             self.link_ex(a, side_a, b, side_b, kind, flip, dz);
         }
     }
 
     pub fn finish(self, meta: LevelMeta) -> World {
-        World {
-            cells: self.cells,
-            meta,
-            runtime_portals: Vec::new(),
-        }
+        World { cells: self.cells, meta, runtime_portals: Vec::new() }
     }
 
     pub fn snapshot(&self) -> World {
-        World {
-            cells: self.cells.clone(),
-            meta: LevelMeta::default(),
-            runtime_portals: Vec::new(),
-        }
+        World { cells: self.cells.clone(), meta: LevelMeta::default(), runtime_portals: Vec::new() }
     }
 }
 

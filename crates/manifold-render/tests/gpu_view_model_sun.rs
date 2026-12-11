@@ -57,7 +57,17 @@ fn registry() -> AssetRegistry {
     pb.add_box([0.05, -0.015, 0.08], [0.15, 0.015, 0.1], [0.9, 0.5, 0.1, 1.0], 0.6, 0.0);
     pb.add_box([0.1, 0.04, 0.02], [0.3, 0.08, 0.06], [0.1, 0.6, 0.9, 1.0], 0.6, 0.0);
     let nodes = vec![MeshNode::from_trs("root", None, [0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3])];
-    let gun = MeshAsset::finish_full("gun", "test", "test", CoordSpace::ManifoldZUp, nodes, vec![pb.finish()], vec![], vec![], 0.06);
+    let gun = MeshAsset::finish_full(
+        "gun",
+        "test",
+        "test",
+        CoordSpace::ManifoldZUp,
+        nodes,
+        vec![pb.finish()],
+        vec![],
+        vec![],
+        0.06,
+    );
     reg.add_mesh(gun, false).unwrap();
     reg
 }
@@ -68,15 +78,36 @@ fn placement(world: &World, camera: &Camera, view_model: bool) -> MeshPlacement<
     let p = [0, 1, 2].map(|k| camera.pos[k] + f[k] * 0.25 + r[k] * 0.1 - u[k] * 0.1);
     let pose = Pose { cell: camera.cell, x: p[0], y: p[1], yaw: camera.yaw, mirror: camera.mirror };
     let z = if view_model { p[2] } else { p[2] - world.cell(camera.cell).floor.at(p[0], p[1]) };
-    MeshPlacement { mesh_id: "gun", pose, z_offset: z, tilt: MeshTilt::new(camera.pitch, camera.roll), view_model, ..Default::default() }
+    MeshPlacement {
+        mesh_id: "gun",
+        pose,
+        z_offset: z,
+        tilt: MeshTilt::new(camera.pitch, camera.roll),
+        view_model,
+        ..Default::default()
+    }
 }
 
 fn frame_scene<'a>(world: &'a World, camera: Camera, meshes: Option<&'a MeshGpuFrame>) -> FrameScene<'a> {
-    FrameScene { world: Some(world), camera, meshes, sky: world.meta.sky, fog_density: 0.0, reset_history: true, ..FrameScene::default() }
+    FrameScene {
+        world: Some(world),
+        camera,
+        meshes,
+        sky: world.meta.sky,
+        fog_density: 0.0,
+        reset_history: true,
+        ..FrameScene::default()
+    }
 }
 
 fn renderer(ctx: &GpuContext, world: &World, quality: RayQuality) -> Renderer {
-    let cfg = RenderConfig { quality, upscale_mode: UpscaleMode::Bilinear, output_size: (W, H), debug_view: DebugView::None, ..RenderConfig::default() };
+    let cfg = RenderConfig {
+        quality,
+        upscale_mode: UpscaleMode::Bilinear,
+        output_size: (W, H),
+        debug_view: DebugView::None,
+        ..RenderConfig::default()
+    };
     let mut r = Renderer::new(&ctx.device, &ctx.queue, &ctx.info, wgpu::TextureFormat::Rgba8Unorm, cfg);
     r.upload_cells(&ctx.device, &ctx.queue, &pack_cells(world, &LightBake::flat(world.len(), 0.5)));
     r
@@ -96,7 +127,15 @@ struct Shot {
 }
 
 /// Render `world` from `cam` with the gun held as a view model or placed as world geometry.
-fn shoot(ctx: &GpuContext, world: &World, reg: &AssetRegistry, quality: RayQuality, cam: Camera, view_model: bool, name: &str) -> Shot {
+fn shoot(
+    ctx: &GpuContext,
+    world: &World,
+    reg: &AssetRegistry,
+    quality: RayQuality,
+    cam: Camera,
+    view_model: bool,
+    name: &str,
+) -> Shot {
     let frame = reg.build_gpu_frame(world, &[placement(world, &cam, view_model)]);
     let mut r = renderer(ctx, world, quality);
     let rgba = r.render_to_rgba8(&ctx.device, &ctx.queue, &frame_scene(world, cam, Some(&frame))).0;
@@ -137,15 +176,25 @@ fn mean_lum(img: &[u8], px: &[usize]) -> f64 {
 fn common_gun_px(vm: &Shot, world: &Shot) -> Vec<usize> {
     let a = gun_interior(vm);
     assert!(a.iter().all(|&(_, is_vm)| is_vm), "the view-model shot must show only the view model");
-    let b: std::collections::BTreeSet<usize> = gun_interior(world).into_iter().map(|(i, is_vm)| {
-        assert!(!is_vm, "the control shot must show a world mesh");
-        i
-    }).collect();
+    let b: std::collections::BTreeSet<usize> = gun_interior(world)
+        .into_iter()
+        .map(|(i, is_vm)| {
+            assert!(!is_vm, "the control shot must show a world mesh");
+            i
+        })
+        .collect();
     a.into_iter().map(|(i, _)| i).filter(|i| b.contains(i)).collect()
 }
 
 fn camera(world: &World) -> Camera {
-    Camera { cell: centre_cell(world), pos: [0.5, 0.3, EYE], yaw: NORTH, pitch: -0.6, fov_y: 60.0_f32.to_radians(), ..Camera::default() }
+    Camera {
+        cell: centre_cell(world),
+        pos: [0.5, 0.3, EYE],
+        yaw: NORTH,
+        pitch: -0.6,
+        fov_y: 60.0_f32.to_radians(),
+        ..Camera::default()
+    }
 }
 
 #[test]
@@ -180,7 +229,10 @@ fn only_view_models_get_the_sun_at_quality_off() {
     eprintln!("open sky, Off: {} gun px, view model {l_vm:.1}, world gun {l_ctl:.1}", px.len());
     assert!(px.len() > 1000);
     // A world mesh at quality Off has no sun term (no secondary rays); the view model does.
-    assert!(l_vm >= 1.3 * l_ctl, "the view model ({l_vm:.1}) should be sunlit next to the unlit world gun ({l_ctl:.1})");
+    assert!(
+        l_vm >= 1.3 * l_ctl,
+        "the view model ({l_vm:.1}) should be sunlit next to the unlit world gun ({l_ctl:.1})"
+    );
 }
 
 #[test]
@@ -195,5 +247,8 @@ fn view_model_in_a_roofed_cell_gets_no_sun() {
     let (l_vm, l_ctl) = (mean_lum(&vm.rgba, &px), mean_lum(&ctl.rgba, &px));
     eprintln!("roofed, High: {} gun px, view model {l_vm:.1}, world gun {l_ctl:.1}", px.len());
     assert!(px.len() > 1000);
-    assert!(l_vm <= 1.25 * l_ctl + 6.0, "the view model ({l_vm:.1}) is lit by a sun the roof hides from the world gun ({l_ctl:.1})");
+    assert!(
+        l_vm <= 1.25 * l_ctl + 6.0,
+        "the view model ({l_vm:.1}) is lit by a sun the roof hides from the world gun ({l_ctl:.1})"
+    );
 }

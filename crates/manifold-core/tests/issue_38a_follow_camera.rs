@@ -16,11 +16,7 @@ use manifold_core::topo::{Xf, edge_xf};
 use manifold_core::world::{CellId, EdgeKind, LevelMeta, Plane, World};
 
 const FOV: f32 = 1.1;
-const RIG: FollowOffsets = FollowOffsets {
-    distance: 1.4,
-    height: 0.2,
-    shoulder: 0.3,
-};
+const RIG: FollowOffsets = FollowOffsets { distance: 1.4, height: 0.2, shoulder: 0.3 };
 
 fn room(b: &mut WorldBuilder, w: u32, h: u32, ceil: f32) -> Patch {
     b.euclidean_room(w, h, 0.0, ceil, mat::CONCRETE, mat::BRICK, mat::CEIL_TILE, false, 0)
@@ -54,17 +50,7 @@ fn two_rooms(seam: Seam) -> (World, Patch, Patch) {
     let mut b = WorldBuilder::new();
     let a = room(&mut b, 3, 3, 2.0);
     let bp = match seam {
-        Seam::Height(dz) => b.euclidean_room(
-            3,
-            3,
-            dz,
-            2.0 + dz,
-            mat::CONCRETE,
-            mat::BRICK,
-            mat::CEIL_TILE,
-            false,
-            0,
-        ),
+        Seam::Height(dz) => b.euclidean_room(3, 3, dz, 2.0 + dz, mat::CONCRETE, mat::BRICK, mat::CEIL_TILE, false, 0),
         _ => room(&mut b, 3, 3, 2.0),
     };
     let (west, open) = (a.at(0, 1), EdgeKind::Open);
@@ -101,7 +87,15 @@ fn angle_diff(a: f32, b: f32) -> f32 {
     (a - b + PI).rem_euclid(TAU) - PI
 }
 
-fn place(world: &World, cell: CellId, anchor: [f32; 3], yaw: f32, pitch: f32, mirror: bool, o: FollowOffsets) -> FollowCamera {
+fn place(
+    world: &World,
+    cell: CellId,
+    anchor: [f32; 3],
+    yaw: f32,
+    pitch: f32,
+    mirror: bool,
+    o: FollowOffsets,
+) -> FollowCamera {
     follow_camera(world, cell, anchor, yaw, pitch, mirror, o, FOV)
         .unwrap_or_else(|| panic!("no camera for cell {cell} anchor {anchor:?} yaw {yaw} pitch {pitch}"))
 }
@@ -167,12 +161,7 @@ fn unblocked_walks_return_the_full_length() {
     let n = norm(dir);
     let u = [dir[0] / n, dir[1] / n, dir[2] / n];
     near3(s.dir, u, 1.0e-6, "walk dir");
-    near3(
-        s.pos,
-        [0.5 + u[0] * len - 2.0, 0.5 + u[1] * len, EYE + u[2] * len],
-        1.0e-4,
-        "walk end",
-    );
+    near3(s.pos, [0.5 + u[0] * len - 2.0, 0.5 + u[1] * len, EYE + u[2] * len], 1.0e-4, "walk end");
     assert!(s.xf.is_pure_translation() && s.xf.dz == 0.0);
     near(s.xf.t[0], -2.0, 1.0e-6, "two cells east: -2 in x");
 
@@ -183,8 +172,7 @@ fn unblocked_walks_return_the_full_length() {
         for j in 0..16 {
             let a = j as f32 * TAU / 16.0 + 0.1;
             let dir = [a.cos(), a.sin(), 0.02 * (j as f32 - 8.0)];
-            let s = walk_segment(&w, r.at(2, 2), [0.47, 0.53, EYE], dir, len, CAMERA_CLEARANCE)
-                .expect("walk");
+            let s = walk_segment(&w, r.at(2, 2), [0.47, 0.53, EYE], dir, len, CAMERA_CLEARANCE).expect("walk");
             assert!(!s.blocked, "len {len} heading {a}: {s:?}");
             assert_eq!(s.reach, len, "len {len} heading {a}: an unblocked walk reports exactly len");
         }
@@ -209,12 +197,7 @@ fn unblocked_walks_return_the_full_length() {
         near(s.xf.t[i], xf.t[i], 1.0e-5, "walk xf t");
     }
     near3(s.dir, xf.dir3(u), 1.0e-6, "walk dir carried");
-    near3(
-        s.pos,
-        xf.point3([0.5 + u[0] * len, 0.5 + u[1] * len, EYE]),
-        1.0e-4,
-        "walk end carried",
-    );
+    near3(s.pos, xf.point3([0.5 + u[0] * len, 0.5 + u[1] * len, EYE]), 1.0e-4, "walk end carried");
     assert!(s.dir[1] < -0.99, "heading south in B: {:?}", s.dir);
 }
 

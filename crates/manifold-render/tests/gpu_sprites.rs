@@ -8,8 +8,8 @@ use manifold_core::gpu::{LightBake, pack_cells};
 use manifold_core::view::{Camera, MAX_SPRITES, NO_OWNER, SpriteInst, sprite_kind};
 use manifold_core::world::{CellId, LevelMeta, Pose, World};
 use manifold_render::{
-    BackendPreference, DebugView, FrameScene, GpuContext, RayQuality, RenderConfig, Renderer,
-    UpscaleMode, create_headless_context,
+    BackendPreference, DebugView, FrameScene, GpuContext, RayQuality, RenderConfig, Renderer, UpscaleMode,
+    create_headless_context,
 };
 
 const W: u32 = 192;
@@ -189,7 +189,12 @@ fn many_sprites_in_one_visible_cell_all_render() {
     let cell = st.corridor[1];
     let mut row: Vec<SpriteInst> = (0..300)
         .map(|k| {
-            let mut s = sprite(cell, 0.1 + 0.8 * (k % 30) as f32 / 29.0, 0.2 + 0.6 * (k / 30) as f32 / 9.0, sprite_kind::VFX_FIREBALL);
+            let mut s = sprite(
+                cell,
+                0.1 + 0.8 * (k % 30) as f32 / 29.0,
+                0.2 + 0.6 * (k / 30) as f32 / 9.0,
+                sprite_kind::VFX_FIREBALL,
+            );
             s.half_width = 0.02;
             s
         })
@@ -216,7 +221,9 @@ fn many_sprites_in_one_visible_cell_all_render() {
 
 /// Pixels where the sprite covers the view: `img` differs from the empty frame.
 fn covered(img: &[u8], empty: &[u8]) -> Vec<usize> {
-    img.as_chunks::<4>().0.iter()
+    img.as_chunks::<4>()
+        .0
+        .iter()
         .zip(empty.as_chunks::<4>().0.iter())
         .enumerate()
         .filter(|(_, (p, q))| p[..3] != q[..3])

@@ -127,8 +127,7 @@ pub fn required_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
     let supported = adapter.limits();
     let mut limits = wgpu::Limits::default().using_resolution(supported.clone());
     let env = std::env::var(TEXTURE_LAYERS_ENV).ok();
-    limits.max_texture_array_layers =
-        texture_layers_to_request(supported.max_texture_array_layers, env.as_deref());
+    limits.max_texture_array_layers = texture_layers_to_request(supported.max_texture_array_layers, env.as_deref());
     limits.max_storage_buffer_binding_size =
         supported.max_storage_buffer_binding_size.max(limits.max_storage_buffer_binding_size);
     limits.max_buffer_size = supported.max_buffer_size.max(limits.max_buffer_size);
@@ -171,11 +170,7 @@ impl SoftwareGpuPolicy {
 
 /// Whether the engine may render on an adapter of `device_type` named `name`: `Err` with a
 /// readable message for a software (CPU) adapter under [`SoftwareGpuPolicy::Refuse`].
-pub fn check_adapter_kind(
-    name: &str,
-    device_type: wgpu::DeviceType,
-    policy: SoftwareGpuPolicy,
-) -> Result<(), String> {
+pub fn check_adapter_kind(name: &str, device_type: wgpu::DeviceType, policy: SoftwareGpuPolicy) -> Result<(), String> {
     if device_type == wgpu::DeviceType::Cpu && policy == SoftwareGpuPolicy::Refuse {
         return Err(format!(
             "no hardware GPU: the only adapter is the software renderer '{name}', which needs \
@@ -210,17 +205,14 @@ pub fn request_adapter_with_policy(
             apply_limit_buckets: false,
         }))
     };
-    let software = || {
-        request(wgpu::PowerPreference::LowPower, true)
-            .map_err(|e| format!("no software GPU adapter found: {e}"))
-    };
+    let software =
+        || request(wgpu::PowerPreference::LowPower, true).map_err(|e| format!("no software GPU adapter found: {e}"));
     let adapter = match policy {
         SoftwareGpuPolicy::Force => software()?,
-        SoftwareGpuPolicy::Allow => {
-            request(wgpu::PowerPreference::HighPerformance, false).or_else(|_| software())?
+        SoftwareGpuPolicy::Allow => request(wgpu::PowerPreference::HighPerformance, false).or_else(|_| software())?,
+        SoftwareGpuPolicy::Refuse => {
+            request(wgpu::PowerPreference::HighPerformance, false).map_err(|e| format!("no GPU adapter found: {e}"))?
         }
-        SoftwareGpuPolicy::Refuse => request(wgpu::PowerPreference::HighPerformance, false)
-            .map_err(|e| format!("no GPU adapter found: {e}"))?,
     };
     let info = adapter.get_info();
     check_adapter_kind(&info.name, info.device_type, policy)?;
@@ -272,16 +264,14 @@ fn create_headless_context_with_caps(
         display: None,
     });
 
-    let adapter = request_adapter(&instance, None)
-        .map_err(|e| format!("no usable GPU adapter for backend {pref:?}: {e}"))?;
+    let adapter =
+        request_adapter(&instance, None).map_err(|e| format!("no usable GPU adapter for backend {pref:?}: {e}"))?;
 
     let info = adapter.get_info();
     let report = build_adapter_report(&adapter);
     let mut limits = required_limits(&adapter);
-    limits.max_texture_array_layers = limits
-        .max_texture_array_layers
-        .min(max_texture_layers)
-        .max(manifold_assets::BASELINE_TEXTURE_LAYERS as u32);
+    limits.max_texture_array_layers =
+        limits.max_texture_array_layers.min(max_texture_layers).max(manifold_assets::BASELINE_TEXTURE_LAYERS as u32);
     limits.max_storage_buffer_binding_size = limits
         .max_storage_buffer_binding_size
         .min(max_storage_binding)
@@ -297,14 +287,7 @@ fn create_headless_context_with_caps(
     }))
     .map_err(|e| format!("failed to request GPU device '{}': {e}", info.name))?;
 
-    Ok(GpuContext {
-        instance,
-        adapter,
-        device,
-        queue,
-        info,
-        report,
-    })
+    Ok(GpuContext { instance, adapter, device, queue, info, report })
 }
 
 #[cfg(test)]

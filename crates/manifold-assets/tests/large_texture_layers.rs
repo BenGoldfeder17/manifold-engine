@@ -4,10 +4,9 @@
 //! cutout test reading both arrays.
 
 use manifold_assets::{
-    AssetRegistry, CoordSpace, LARGE_MESH_TEX_BYTES, LARGE_MESH_TEXTURE_LAYERS, MESH_TEX_BYTES,
-    MESH_TEX_LARGE_BIT, MeshAsset, MeshImportOptions, MeshNode, MeshRecipe, NO_MESH_TEX,
-    PartBuilder, build_mesh_recipe, export_glb, is_large_layer, resample_rgba_box,
-    tri_alpha_layers,
+    AssetRegistry, CoordSpace, LARGE_MESH_TEX_BYTES, LARGE_MESH_TEXTURE_LAYERS, MESH_TEX_BYTES, MESH_TEX_LARGE_BIT,
+    MeshAsset, MeshImportOptions, MeshNode, MeshRecipe, NO_MESH_TEX, PartBuilder, build_mesh_recipe, export_glb,
+    is_large_layer, resample_rgba_box, tri_alpha_layers,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -21,7 +20,12 @@ fn scratch(name: &str) -> PathBuf {
 
 /// A `1024x1024` picture whose left half is `a` and right half `b` (opaque).
 fn picture(a: [u8; 3], b: [u8; 3]) -> Vec<u8> {
-    (0..1024 * 1024).flat_map(|i| { let c = if i % 1024 < 512 { a } else { b }; [c[0], c[1], c[2], 255] }).collect()
+    (0..1024 * 1024)
+        .flat_map(|i| {
+            let c = if i % 1024 < 512 { a } else { b };
+            [c[0], c[1], c[2], 255]
+        })
+        .collect()
 }
 
 /// `n` quads side by side, quad `k` textured with `layers[k]` (a value for `set_texture`).
@@ -39,8 +43,18 @@ fn quads(id: &str, layers: &[u32], large: Vec<Vec<u8>>, small: Vec<Vec<u8>>, opt
         );
     }
     let nodes = vec![MeshNode::from_trs("root", None, [0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3])];
-    MeshAsset::finish_full_with_options(id, "test", "test", CoordSpace::ManifoldZUp, nodes, vec![pb.finish()], vec![], small, options)
-        .with_large_textures(large)
+    MeshAsset::finish_full_with_options(
+        id,
+        "test",
+        "test",
+        CoordSpace::ManifoldZUp,
+        nodes,
+        vec![pb.finish()],
+        vec![],
+        small,
+        options,
+    )
+    .with_large_textures(large)
 }
 
 #[test]
@@ -123,8 +137,13 @@ fn write_png(path: &Path, w: u32, h: u32, rgba: &[u8]) {
 fn texture_size_1024_is_opt_in_per_mesh_in_the_manifest_and_in_recipes() {
     let d = scratch("large-textures-opt-in");
     // An exported mesh carrying one large layer, loaded twice: with and without the key.
-    let mesh = quads("poster", &[MESH_TEX_LARGE_BIT], vec![picture([250, 10, 10], [10, 10, 250])], vec![],
-        MeshImportOptions::target_height(1.0).with_texture_size(1024));
+    let mesh = quads(
+        "poster",
+        &[MESH_TEX_LARGE_BIT],
+        vec![picture([250, 10, 10], [10, 10, 250])],
+        vec![],
+        MeshImportOptions::target_height(1.0).with_texture_size(1024),
+    );
     fs::write(d.join("meshes/poster_big.glb"), export_glb(&mesh)).unwrap();
     fs::write(d.join("meshes/poster_small.glb"), export_glb(&mesh)).unwrap();
     fs::write(

@@ -15,8 +15,8 @@ use manifold_core::gpu::{LightBake, pack_cells};
 use manifold_core::view::Camera;
 use manifold_core::world::{Pose, World};
 use manifold_render::{
-    BackendPreference, DebugView, FrameScene, GBufferReadback, GBufferSample, GpuContext, RayQuality,
-    RenderConfig, Renderer, UpscaleMode, create_headless_context, trace_primary_with_meshes,
+    BackendPreference, DebugView, FrameScene, GBufferReadback, GBufferSample, GpuContext, RayQuality, RenderConfig,
+    Renderer, UpscaleMode, create_headless_context, trace_primary_with_meshes,
 };
 
 const W: u32 = 640;
@@ -72,7 +72,17 @@ fn registry() -> AssetRegistry {
     let mut pb = PartBuilder::new(0);
     pb.add_box([-0.3, -0.3, 0.0], [0.3, 0.3, 1.0], [0.8, 0.3, 0.2, 1.0], 0.6, 0.0);
     let nodes = vec![MeshNode::from_trs("root", None, [0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3])];
-    let peg = MeshAsset::finish_full("peg", "test", "test", CoordSpace::ManifoldZUp, nodes, vec![pb.finish()], vec![], vec![], 0.1);
+    let peg = MeshAsset::finish_full(
+        "peg",
+        "test",
+        "test",
+        CoordSpace::ManifoldZUp,
+        nodes,
+        vec![pb.finish()],
+        vec![],
+        vec![],
+        0.1,
+    );
     reg.add_mesh(peg, false).unwrap();
     reg
 }
@@ -185,7 +195,15 @@ fn check(ctx: &GpuContext, name: &str, world: &World, placements: &[MeshPlacemen
             if let Some(k) = gpu_owner {
                 visible[k] += 1;
             }
-            let cpu = trace_primary_with_meshes(world, &frame, &[], camera.cell, camera.pos, camera.ray(nx, ny, aspect), 60.0);
+            let cpu = trace_primary_with_meshes(
+                world,
+                &frame,
+                &[],
+                camera.cell,
+                camera.pos,
+                camera.ray(nx, ny, aspect),
+                60.0,
+            );
             let cpu_owner = cpu.mesh.map(|m| owners[m.inst_idx as usize]);
             total += 1;
             if cpu.surf == s.surf && cpu_owner == gpu_owner && (cpu.surf == 0 || (cpu.t - s.t).abs() < 0.02) {
@@ -266,9 +284,8 @@ fn forty_instances_in_one_cell_are_all_drawn_and_all_cast_shadows() {
     let cell = cell_at(&world, 2, 2);
     // 8 columns x 5 rows, all inside the middle cell; row spacing leaves room for the shadows
     // (the sun is to the south, so each shadow falls 0.075 cells north of its peg).
-    let placements: Vec<_> = (0..40)
-        .map(|k| placement(cell, 0.08 + 0.12 * (k % 8) as f32, 0.1 + 0.2 * (k / 8) as f32))
-        .collect();
+    let placements: Vec<_> =
+        (0..40).map(|k| placement(cell, 0.08 + 0.12 * (k % 8) as f32, 0.1 + 0.2 * (k / 8) as f32)).collect();
     check(&ctx, "one_cell", &world, &placements, camera_above(&world, 2.5, 2.5, 1.4));
 }
 
@@ -278,11 +295,20 @@ fn forty_instances_listed_out_of_cell_order_are_all_drawn_and_all_cast_shadows()
     let world = world();
     // Four cells around the yard's centre, listed round-robin so consecutive placements are in
     // different cells; the pegs nearest the shared edges overlap them and are copied across.
-    let cells = [cell_at(&world, 2, 2), cell_at(&world, 3, 2), cell_at(&world, 2, 3), cell_at(&world, 3, 3)];
+    let cells = [
+        cell_at(&world, 2, 2),
+        cell_at(&world, 3, 2),
+        cell_at(&world, 2, 3),
+        cell_at(&world, 3, 3),
+    ];
     let placements: Vec<_> = (0..40)
         .map(|k| {
             let i = k / 4;
-            placement(cells[k % 4], 0.1 + 0.2 * (i % 5) as f32 - 0.08 * (k % 2) as f32 + 0.07, 0.3 + 0.4 * (i / 5) as f32)
+            placement(
+                cells[k % 4],
+                0.1 + 0.2 * (i % 5) as f32 - 0.08 * (k % 2) as f32 + 0.07,
+                0.3 + 0.4 * (i / 5) as f32,
+            )
         })
         .collect();
     let frame = registry().build_gpu_frame(&world, &placements);

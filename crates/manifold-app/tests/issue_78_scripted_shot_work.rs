@@ -4,8 +4,8 @@
 //! hardware GPU.
 
 use manifold_app::{
-    AppOptions, ScriptedShotStats, drive_scripted_frames, run_scripted_shot,
-    run_scripted_shot_players_with_stats, run_scripted_shot_with_stats,
+    AppOptions, ScriptedShotStats, drive_scripted_frames, run_scripted_shot, run_scripted_shot_players_with_stats,
+    run_scripted_shot_with_stats,
 };
 use manifold_assets::{AssetRegistry, AtlasImage};
 use manifold_audio::AudioEngine;
@@ -23,10 +23,7 @@ use std::path::{Path, PathBuf};
 fn world() -> World {
     let mut b = WorldBuilder::new();
     let r = b.euclidean_room(4, 3, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::CEIL_TILE, false, 0);
-    b.finish(LevelMeta {
-        spawn: Pose::new(r.at(0, 1), 0.5, 0.5, 0.0),
-        ..LevelMeta::default()
-    })
+    b.finish(LevelMeta { spawn: Pose::new(r.at(0, 1), 0.5, 0.5, 0.0), ..LevelMeta::default() })
 }
 
 fn game() -> StandardGame {
@@ -35,10 +32,7 @@ fn game() -> StandardGame {
 }
 
 fn opts(w: u32, h: u32) -> AppOptions {
-    AppOptions {
-        initial_size: (w, h),
-        ..AppOptions::default()
-    }
+    AppOptions { initial_size: (w, h), ..AppOptions::default() }
 }
 
 /// True (and a message) when this machine has no GPU to run the test on.
@@ -59,10 +53,7 @@ fn scratch_dir(name: &str) -> PathBuf {
 }
 
 fn walk_forward(_: &mut StandardGame, frame: u32) -> PlayerInput {
-    PlayerInput {
-        move_forward: if frame.is_multiple_of(2) { 1.0 } else { 0.0 },
-        ..PlayerInput::default()
-    }
+    PlayerInput { move_forward: if frame.is_multiple_of(2) { 1.0 } else { 0.0 }, ..PlayerInput::default() }
 }
 
 #[test]
@@ -203,10 +194,7 @@ fn frame_times_are_recorded() {
 
 #[test]
 fn median_and_p90_of_known_lists() {
-    let stats = |v: &[f32]| ScriptedShotStats {
-        frame_secs: v.to_vec(),
-        ..ScriptedShotStats::default()
-    };
+    let stats = |v: &[f32]| ScriptedShotStats { frame_secs: v.to_vec(), ..ScriptedShotStats::default() };
     let empty = stats(&[]);
     assert_eq!(empty.median_frame_secs(), 0.0);
     assert_eq!(empty.p90_frame_secs(), 0.0);

@@ -47,11 +47,7 @@ fn probe(world: &World, cell: CellId, q: V2, feet: f32, body: Body) -> Stop {
         let c = world.cell(cell);
         let Some(e) = exit_edge(q) else {
             let floor = c.floor.at(q[0], q[1]);
-            let ceil_room = if c.ceil_mat == mat::SKY {
-                1.0e3
-            } else {
-                c.ceil.at(q[0], q[1]) - floor.max(feet)
-            };
+            let ceil_room = if c.ceil_mat == mat::SKY { 1.0e3 } else { c.ceil.at(q[0], q[1]) - floor.max(feet) };
             if floor - feet > STEP_MAX || feet - floor > DROP_MAX || ceil_room < body.height {
                 return Stop::Solid;
             }
@@ -87,13 +83,7 @@ fn body_stop(world: &World, cell: CellId, p: V2, body: Body) -> Stop {
         s => return s,
     }
     for r in RIM {
-        match probe(
-            world,
-            cell,
-            [p[0] + r[0] * body.radius, p[1] + r[1] * body.radius],
-            feet,
-            body,
-        ) {
+        match probe(world, cell, [p[0] + r[0] * body.radius, p[1] + r[1] * body.radius], feet, body) {
             Stop::Clear => {}
             Stop::Exit(c, e) => worst = Stop::Exit(c, e),
             Stop::Solid => {
@@ -142,13 +132,7 @@ pub fn can_stand(world: &World, cell: CellId, p: V2, body: Body) -> bool {
 
 /// Move `body` from `(cell, p)` by `delta` with sliding wall response and seamless portal traversal.
 pub fn try_move(world: &World, cell: CellId, p: V2, delta: V2, body: Body) -> Moved {
-    let mut out = Moved {
-        cell,
-        p,
-        xf: Xf::IDENTITY,
-        blocked: false,
-        touched_exit: None,
-    };
+    let mut out = Moved { cell, p, xf: Xf::IDENTITY, blocked: false, touched_exit: None };
     let len = (delta[0] * delta[0] + delta[1] * delta[1]).sqrt();
     if len < 1.0e-9 || (cell as usize) >= world.len() {
         return out;

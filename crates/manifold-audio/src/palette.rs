@@ -173,12 +173,7 @@ pub struct PaletteFile {
 
 impl Default for PaletteFile {
     fn default() -> Self {
-        Self {
-            seed: default_seed(),
-            actor_emitters: false,
-            events: BTreeMap::new(),
-            sounds: BTreeMap::new(),
-        }
+        Self { seed: default_seed(), actor_emitters: false, events: BTreeMap::new(), sounds: BTreeMap::new() }
     }
 }
 
@@ -270,9 +265,17 @@ fn resolve_palette(file: &PaletteFile, ac: &AudioCenter) -> Result<Palette, Vec<
                     )),
                 }
             }
-            let finite = [def.gain, def.gain_variance, def.pitch, def.pitch_variance, def.min_gap, def.max_distance, def.duck]
-                .iter()
-                .all(|v| v.is_finite());
+            let finite = [
+                def.gain,
+                def.gain_variance,
+                def.pitch,
+                def.pitch_variance,
+                def.min_gap,
+                def.max_distance,
+                def.duck,
+            ]
+            .iter()
+            .all(|v| v.is_finite());
             if !finite
                 || def.gain < 0.0
                 || !(0.0..=1.0).contains(&def.gain_variance)
@@ -288,13 +291,7 @@ fn resolve_palette(file: &PaletteFile, ac: &AudioCenter) -> Result<Palette, Vec<
                 ));
             }
             index.insert(name.clone(), entries.len() as u16);
-            entries.push(PEntry {
-                clips: ids,
-                def: def.clone(),
-                rr: 0,
-                last_pick: None,
-                last_time: None,
-            });
+            entries.push(PEntry { clips: ids, def: def.clone(), rr: 0, last_pick: None, last_time: None });
         }
     }
     if !errs.is_empty() {
@@ -382,8 +379,9 @@ impl AudioCenter {
             _ => 0,
         };
         let gain_mul = if def.gain_variance > 0.0 { 1.0 + pal.next_signed() * def.gain_variance } else { 1.0 };
-        let pitch = (def.pitch * if def.pitch_variance > 0.0 { 1.0 + pal.next_signed() * def.pitch_variance } else { 1.0 })
-            .clamp(0.25, 4.0)
+        let pitch = (def.pitch
+            * if def.pitch_variance > 0.0 { 1.0 + pal.next_signed() * def.pitch_variance } else { 1.0 })
+        .clamp(0.25, 4.0)
             * pitch_mul;
         // A clock that went back (a new level, a restored checkpoint) does not drop anything.
         if let Some(last) = pal.entries[idx as usize].last_time
@@ -423,17 +421,9 @@ impl AudioCenter {
         e.last_time = Some(now);
         let clip_id = e.clips[pick];
         let bus = def.bus.unwrap_or(default_bus);
-        let atten = if spatial {
-            1.0 / (1.0 + def.rolloff.unwrap_or(0.35) * distance * distance)
-        } else {
-            1.0
-        };
-        let catalog_gain = self
-            .id_to_entry
-            .get(&clip_id)
-            .and_then(|&i| self.entries.get(i))
-            .map(|e| e.default_gain)
-            .unwrap_or(1.0);
+        let atten = if spatial { 1.0 / (1.0 + def.rolloff.unwrap_or(0.35) * distance * distance) } else { 1.0 };
+        let catalog_gain =
+            self.id_to_entry.get(&clip_id).and_then(|&i| self.entries.get(i)).map(|e| e.default_gain).unwrap_or(1.0);
         let eff = (gain * def.gain * gain_mul * catalog_gain * atten).clamp(0.0, 1.5);
         if eff < 0.004 {
             return Some(false);
@@ -513,7 +503,15 @@ impl AudioCenter {
     /// [`AudioCenter::play_event`] at playback rate `pitch` (`2.0` = an octave up and twice as
     /// fast; clamped to `0.25..=4.0`, NaN -> 1). A palette entry's own `pitch` is multiplied.
     pub fn play_event_pitched(&mut self, name: &str, gain: f32, pitch: f32) -> bool {
-        if let Some(r) = self.palette_play(name, self.entry(name).map(|e| e.bus).unwrap_or(AudioBus::Sfx), 0.0, 0.0, gain, false, pitch) {
+        if let Some(r) = self.palette_play(
+            name,
+            self.entry(name).map(|e| e.bus).unwrap_or(AudioBus::Sfx),
+            0.0,
+            0.0,
+            gain,
+            false,
+            pitch,
+        ) {
             return r || self.palette_has(name);
         }
         self.play_sfx_pitched(name, 0.0, 0.0, gain, pitch)
@@ -528,7 +526,15 @@ impl AudioCenter {
     /// [`AudioCenter::play_event_at`] at playback rate `pitch` (as for
     /// [`AudioCenter::play_event_pitched`]).
     pub fn play_event_at_pitched(&mut self, name: &str, pan: f32, distance: f32, gain: f32, pitch: f32) -> bool {
-        if let Some(r) = self.palette_play(name, self.entry(name).map(|e| e.bus).unwrap_or(AudioBus::Sfx), pan, distance, gain, true, pitch) {
+        if let Some(r) = self.palette_play(
+            name,
+            self.entry(name).map(|e| e.bus).unwrap_or(AudioBus::Sfx),
+            pan,
+            distance,
+            gain,
+            true,
+            pitch,
+        ) {
             return r || self.palette_has(name);
         }
         self.play_sfx_pitched(name, pan, distance, gain, pitch)

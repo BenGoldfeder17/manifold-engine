@@ -18,11 +18,8 @@ mod tests {
 
     #[test]
     fn euclidean_facility_is_strictly_euclidean_and_valid() {
-        let world = compose_level(&ComposeConfig {
-            archetype: LevelArchetype::EuclideanFacility,
-            depth_tier: 1,
-            seed: 42,
-        });
+        let world =
+            compose_level(&ComposeConfig { archetype: LevelArchetype::EuclideanFacility, depth_tier: 1, seed: 42 });
         let rep = validate(&world);
         assert!(rep.ok(), "errors: {:?}", rep.errors);
         assert!(rep.stats.is_strictly_euclidean);
@@ -31,22 +28,11 @@ mod tests {
 
     #[test]
     fn liminal_backrooms_and_hybrid_showcase_validate_across_seeds() {
-        for archetype in [
-            LevelArchetype::LiminalBackrooms,
-            LevelArchetype::HybridShowcase,
-        ] {
+        for archetype in [LevelArchetype::LiminalBackrooms, LevelArchetype::HybridShowcase] {
             for seed in [1u64, 7, 99] {
-                let world = compose_level(&ComposeConfig {
-                    archetype,
-                    depth_tier: 2,
-                    seed,
-                });
+                let world = compose_level(&ComposeConfig { archetype, depth_tier: 2, seed });
                 let rep = validate(&world);
-                assert!(
-                    rep.ok(),
-                    "{archetype:?} seed {seed} failed validation: {:?}",
-                    rep.errors
-                );
+                assert!(rep.ok(), "{archetype:?} seed {seed} failed validation: {:?}", rep.errors);
                 assert!(!rep.stats.is_strictly_euclidean);
             }
         }

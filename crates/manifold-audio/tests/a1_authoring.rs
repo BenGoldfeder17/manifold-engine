@@ -1,8 +1,7 @@
 //! Parts 8-9: templates, content validation and the deterministic offline timeline render.
 
 use manifold_audio::{
-    AudioAssetEntry, AudioBus, AudioCenter, AudioClip, PALETTE_TEMPLATE, RenderStats, SCORE_TEMPLATE,
-    TimelineFile,
+    AudioAssetEntry, AudioBus, AudioCenter, AudioClip, PALETTE_TEMPLATE, RenderStats, SCORE_TEMPLATE, TimelineFile,
 };
 use std::path::{Path, PathBuf};
 
@@ -25,7 +24,13 @@ fn the_templates_install_and_validate_against_the_starter_pack() {
     assert!(v.errors.is_empty(), "{:?}", v.errors);
     assert!(v.warnings.is_empty(), "{:?}", v.warnings);
     let text = ac.describe_score();
-    for needle in ["combat:", "intensity: 0.3->0, 0.6->1", "explore -> combat: sync immediate", "threat > 0.48 -> combat", "event quest_completed"] {
+    for needle in [
+        "combat:",
+        "intensity: 0.3->0, 0.6->1",
+        "explore -> combat: sync immediate",
+        "threat > 0.48 -> combat",
+        "event quest_completed",
+    ] {
         assert!(text.contains(needle), "missing '{needle}' in:\n{text}");
     }
 }
@@ -139,7 +144,12 @@ fn a_scripted_timeline_renders_deterministically_and_the_music_follows_it() {
     std::fs::write(dir.join("template_timeline.wav"), a.to_wav()).unwrap();
     eprintln!(
         "template timeline: peak {:.3}, rms {:.3}, rms/s {:?}, max step {:.4} at frame {}, clicks {}",
-        s.peak, s.rms, s.rms_per_second.iter().map(|x| (x * 1000.0).round() / 1000.0).collect::<Vec<_>>(), s.max_step, s.max_step_frame, s.clicks
+        s.peak,
+        s.rms,
+        s.rms_per_second.iter().map(|x| (x * 1000.0).round() / 1000.0).collect::<Vec<_>>(),
+        s.max_step,
+        s.max_step_frame,
+        s.clicks
     );
     assert!(s.peak < 1.0 && s.peak > 0.05);
     let fin = a.final_state.as_ref().unwrap();
@@ -154,7 +164,11 @@ fn timeline_errors_name_the_problem() {
     let tl = TimelineFile::from_toml_str("seconds = 2.0\n[[cue]]\nat = 1.0\nstate = \"combt\"\n").unwrap();
     let e = ac.render_timeline(&tl).unwrap_err();
     assert!(e.contains("cue 1") && e.contains("did you mean 'combat'"), "{e}");
-    assert!(TimelineFile::from_toml_str("seconds = 2.0\n[[cue]]\nat = 1.0\nstat = \"x\"\n").unwrap_err().contains("unknown field `stat`"));
+    assert!(
+        TimelineFile::from_toml_str("seconds = 2.0\n[[cue]]\nat = 1.0\nstat = \"x\"\n")
+            .unwrap_err()
+            .contains("unknown field `stat`")
+    );
     assert!(TimelineFile::from_toml_str("seconds = 2.0\n[[cue]]\nat = 3.0\n").unwrap_err().contains("outside"));
     let wrong_rate = TimelineFile::from_toml_str("seconds = 1.0\nsample_rate = 44100\n").unwrap();
     assert!(ac.render_timeline(&wrong_rate).unwrap_err().contains("sample_rate"));

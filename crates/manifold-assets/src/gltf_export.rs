@@ -171,11 +171,8 @@ pub fn export_glb(asset: &MeshAsset) -> Vec<u8> {
         "matrix": flatten(&root_matrix),
         "children": asset.roots.iter().filter(|&&r| r < node_count).map(|r| r + 1).collect::<Vec<_>>(),
     }));
-    let mut node_children: Vec<Vec<usize>> = asset
-        .nodes
-        .iter()
-        .map(|n| n.children.iter().filter(|&&c| c < node_count).map(|c| c + 1).collect())
-        .collect();
+    let mut node_children: Vec<Vec<usize>> =
+        asset.nodes.iter().map(|n| n.children.iter().filter(|&&c| c < node_count).map(|c| c + 1).collect()).collect();
     let first_part_node = 1 + node_count;
     for (pi, part) in asset.parts.iter().enumerate() {
         if part.node_idx < node_count {
@@ -335,11 +332,7 @@ pub fn export_glb(asset: &MeshAsset) -> Vec<u8> {
         let mut channels = Vec::new();
         // glTF has no explicit clip length: keep a duration longer than the last key by holding
         // the last value of the first linear/step channel until the end.
-        let last_key = clip
-            .channels
-            .iter()
-            .filter_map(|c| c.times.last().copied())
-            .fold(0.0f32, f32::max);
+        let last_key = clip.channels.iter().filter_map(|c| c.times.last().copied()).fold(0.0f32, f32::max);
         let mut pad_done = clip.duration.is_nan() || clip.duration <= last_key + 1.0e-6;
         for ch in &clip.channels {
             if ch.node_idx >= node_count || !ch.is_well_formed() {
@@ -432,8 +425,8 @@ pub fn export_glb(asset: &MeshAsset) -> Vec<u8> {
 mod tests {
     use crate::bvh::{GpuMeshTri, NO_MESH_TEX};
     use crate::gltf_mesh::*;
-    use crate::mesh_texture::{LARGE_MESH_TEX_BYTES, MESH_TEX_LARGE_BIT, is_large_layer};
     use crate::math::{QUAT_IDENTITY, oct_decode_snorm16, quat_from_axis_angle};
+    use crate::mesh_texture::{LARGE_MESH_TEX_BYTES, MESH_TEX_LARGE_BIT, is_large_layer};
 
     fn assert_same_pose(a: &MeshAsset, b: &MeshAsset, clip: usize, t: f32) {
         let ta: Vec<GpuMeshTri> = a.posed_triangles(clip, t);
@@ -445,7 +438,13 @@ mod tests {
             assert!(
                 close(x.v0, y.v0) && close(x.e1, y.e1) && close(x.e2, y.e2),
                 "{} clip {clip} t={t} tri {i}: {:?}/{:?}/{:?} vs {:?}/{:?}/{:?}",
-                a.id, x.v0, x.e1, x.e2, y.v0, y.e1, y.e2
+                a.id,
+                x.v0,
+                x.e1,
+                x.e2,
+                y.v0,
+                y.e1,
+                y.e2
             );
             assert_eq!(x.rgba, y.rgba, "{} tri {i} colour", a.id);
             assert_eq!(x.rough_emit, y.rough_emit, "{} tri {i} roughness/emission", a.id);
@@ -556,8 +555,12 @@ mod tests {
                 node_idx: 1,
                 times: vec![0.0, 1.0],
                 values: ChannelValues::Scale(vec![
-                    [0.0; 3], [1.0; 3], [2.0, 0.0, 0.0],
-                    [0.0, 3.0, 0.0], [1.5, 1.0, 1.0], [0.0; 3],
+                    [0.0; 3],
+                    [1.0; 3],
+                    [2.0, 0.0, 0.0],
+                    [0.0, 3.0, 0.0],
+                    [1.5, 1.0, 1.0],
+                    [0.0; 3],
                 ]),
                 interpolation: Interpolation::CubicSpline,
             }],
@@ -594,8 +597,15 @@ mod tests {
     fn showcase_with(options: MeshImportOptions) -> MeshAsset {
         let m = showcase_mesh();
         MeshAsset::finish_full_with_options(
-            m.id, m.category, m.description, m.coord_space, m.nodes, m.parts, m.animations,
-            m.textures, options,
+            m.id,
+            m.category,
+            m.description,
+            m.coord_space,
+            m.nodes,
+            m.parts,
+            m.animations,
+            m.textures,
+            options,
         )
     }
 
@@ -618,7 +628,10 @@ mod tests {
                 let yup = if a.import.is_default_sizing() { b.local_to_authored(want) } else { yup };
                 for m in checked {
                     let got = m.authored_to_local(yup);
-                    assert!((0..3).all(|k| (got[k] - want[k]).abs() < 1e-4), "{sizing:?} {origin:?}: {got:?} vs {want:?}");
+                    assert!(
+                        (0..3).all(|k| (got[k] - want[k]).abs() < 1e-4),
+                        "{sizing:?} {origin:?}: {got:?} vs {want:?}"
+                    );
                     let back = m.local_to_authored(got);
                     assert!((0..3).all(|k| (back[k] - yup[k]).abs() < 1e-4), "{back:?} vs {yup:?}");
                 }
@@ -638,8 +651,15 @@ mod tests {
             t.tex_layer = layer;
         }
         let a = MeshAsset::finish_full_with_options(
-            m.id, m.category, m.description, m.coord_space, m.nodes, m.parts, m.animations,
-            m.textures, MeshImportOptions::target_height(0.9).with_texture_size(1024),
+            m.id,
+            m.category,
+            m.description,
+            m.coord_space,
+            m.nodes,
+            m.parts,
+            m.animations,
+            m.textures,
+            MeshImportOptions::target_height(0.9).with_texture_size(1024),
         )
         .with_large_textures(vec![large]);
         assert!(a.rest_bvh.tris.iter().any(|t| is_large_layer(t.tex_layer)));

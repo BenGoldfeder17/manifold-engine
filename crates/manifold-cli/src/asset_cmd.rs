@@ -1,28 +1,24 @@
 //! `manifold asset` / `manifold make` — Universal 1-Command Asset Studio & TOML Recipe Compiler.
 
 use manifold_assets::{
-    AssetRegistry, AtlasImage, MaterialRecipe, NpcCreateParams, asset_schema_example,
-    build_material_recipe, build_mesh_recipe, build_music_recipe, build_recipes, build_sfx_recipe,
+    AssetRegistry, AtlasImage, BuiltinKind, MaterialRecipe, MeshImportOptions, NpcCreateParams, asset_schema_example,
+    build_material_recipe, build_mesh_recipe, build_music_recipe, build_recipes, build_sfx_recipe, choose,
     create_level_asset, create_npc_asset, create_sky_asset, import_audio_file, import_image_as_pbr,
-    import_mesh_file_with_options, load_rgba_256, mesh_recipe_from_template, music_recipe_from_mood,
-    MeshImportOptions,
-    sanitize_slug, sfx_recipe_from_preset, studio_preview_blueprint, BuiltinKind, is_builtin_id,
-    choose,
+    import_mesh_file_with_options, is_builtin_id, load_rgba_256, mesh_recipe_from_template, music_recipe_from_mood,
+    sanitize_slug, sfx_recipe_from_preset, studio_preview_blueprint,
 };
 use manifold_audio::AudioCenter;
 use manifold_core::view::PostProfile;
 use manifold_gameplay::{GameSession, PlayerInput};
 use manifold_render::{
-    BackendPreference, DebugView, FrameScene, QualityPreset, RayQuality, RenderConfig, Renderer,
-    UpscaleMode, create_headless_context,
+    BackendPreference, DebugView, FrameScene, QualityPreset, RayQuality, RenderConfig, Renderer, UpscaleMode,
+    create_headless_context,
 };
 use std::fs;
 use std::path::PathBuf;
 
 pub fn cmd_asset(args: &[String]) -> Result<(), String> {
-    if args.is_empty()
-        || matches!(args[0].as_str(), "--help" | "-h" | "help")
-    {
+    if args.is_empty() || matches!(args[0].as_str(), "--help" | "-h" | "help") {
         print_asset_help();
         return Ok(());
     }
@@ -39,11 +35,9 @@ pub fn cmd_asset(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         // Shorthand: `manifold make mesh plasma_orb ...` works directly without typing `new`!
-        "mesh" | "model" | "material" | "texture" | "pbr" | "sfx" | "audio" | "sound" | "music"
-        | "track" | "npc" | "sky" | "environment" | "level" | "world" => cmd_asset_new(args),
-        other => Err(format!(
-            "unknown `asset` subcommand '{other}'. Run `manifold asset --help`."
-        )),
+        "mesh" | "model" | "material" | "texture" | "pbr" | "sfx" | "audio" | "sound" | "music" | "track" | "npc"
+        | "sky" | "environment" | "level" | "world" => cmd_asset_new(args),
+        other => Err(format!("unknown `asset` subcommand '{other}'. Run `manifold asset --help`.")),
     }
 }
 
@@ -149,10 +143,9 @@ impl<'a> Opts<'a> {
     fn u32(&self, name: &str) -> Result<Option<u32>, String> {
         match self.str(name) {
             None => Ok(None),
-            Some(s) => s
-                .parse::<u32>()
-                .map(Some)
-                .map_err(|_| format!("option {name} expects a whole number, got '{s}'")),
+            Some(s) => {
+                s.parse::<u32>().map(Some).map_err(|_| format!("option {name} expects a whole number, got '{s}'"))
+            }
         }
     }
 
@@ -177,9 +170,7 @@ fn flag_str<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
 }
 
 fn assets_dir_from(args: &[String]) -> PathBuf {
-    flag_str(args, "--dir")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("assets"))
+    flag_str(args, "--dir").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("assets"))
 }
 
 fn cmd_asset_new(args: &[String]) -> Result<(), String> {
@@ -231,8 +222,18 @@ fn cmd_asset_new(args: &[String]) -> Result<(), String> {
             let o = Opts::parse(
                 rest,
                 &[
-                    "--pattern", "--color", "--color2", "--roughness", "--metallic", "--normal-strength",
-                    "--scale", "--emissive", "--override", "--category", "--name", "--seed",
+                    "--pattern",
+                    "--color",
+                    "--color2",
+                    "--roughness",
+                    "--metallic",
+                    "--normal-strength",
+                    "--scale",
+                    "--emissive",
+                    "--override",
+                    "--category",
+                    "--name",
+                    "--seed",
                 ],
                 &["--force"],
             )?;
@@ -269,17 +270,19 @@ fn cmd_asset_new(args: &[String]) -> Result<(), String> {
                 out.slug, pattern, roughness, metallic
             );
             println!("  Recipe   : {}", out.recipe_path.display());
-            println!("  Maps     : {}, {}, {}", out.albedo_path.display(), out.normal_path.display(), out.orm_path.display());
+            println!(
+                "  Maps     : {}, {}, {}",
+                out.albedo_path.display(),
+                out.normal_path.display(),
+                out.orm_path.display()
+            );
             match &out.custom_override_slot {
                 Some(slot) => println!("  GPU Slot : installed live override into assets/textures/custom/{slot}_*.png"),
                 None => println!(
                     "  GPU Slot : none (pass --override <builtin_mat_slug> to render it on the GPU in place of a built-in material)"
                 ),
             }
-            println!(
-                "  Next     : preview on GPU with `manifold asset preview {} --kind material`",
-                out.slug
-            );
+            println!("  Next     : preview on GPU with `manifold asset preview {} --kind material`", out.slug);
             Ok(())
         }
         "sfx" | "audio" | "sound" => {
@@ -315,7 +318,17 @@ fn cmd_asset_new(args: &[String]) -> Result<(), String> {
         "npc" | "character" => {
             let o = Opts::parse(
                 rest,
-                &["--name", "--title", "--faction", "--role", "--behavior", "--mesh", "--color", "--accent", "--greeting"],
+                &[
+                    "--name",
+                    "--title",
+                    "--faction",
+                    "--role",
+                    "--behavior",
+                    "--mesh",
+                    "--color",
+                    "--accent",
+                    "--greeting",
+                ],
                 &["--force"],
             )?;
             let dir = o.dir();
@@ -335,11 +348,7 @@ fn cmd_asset_new(args: &[String]) -> Result<(), String> {
             let (npc_path, glb) = create_npc_asset(&dir, &params)?;
             println!("Created declarative NPC template '{}' -> {}", slug, npc_path.display());
             if let Some(glb_path) = glb {
-                println!(
-                    "  Auto-Mesh : {} (preview with `manifold asset preview npc_{}`)",
-                    glb_path.display(),
-                    slug
-                );
+                println!("  Auto-Mesh : {} (preview with `manifold asset preview npc_{}`)", glb_path.display(), slug);
             }
             Ok(())
         }
@@ -373,25 +382,17 @@ fn cmd_asset_new(args: &[String]) -> Result<(), String> {
             println!("  Next      : `manifold shot --blueprint {} --out out/{}.png`", path.display(), slug);
             Ok(())
         }
-        other => Err(format!(
-            "unknown asset kind '{other}' (expected mesh, material, sfx, music, npc, sky, or level)"
-        )),
+        other => Err(format!("unknown asset kind '{other}' (expected mesh, material, sfx, music, npc, sky, or level)")),
     }
 }
 
 fn cmd_asset_build(args: &[String]) -> Result<(), String> {
-    let single = args
-        .first()
-        .filter(|s| !s.starts_with("--"))
-        .map(PathBuf::from);
+    let single = args.first().filter(|s| !s.starts_with("--")).map(PathBuf::from);
     let rest = if single.is_some() { &args[1..] } else { args };
     let o = Opts::parse(rest, &[], &[])?;
     let dir = o.dir();
     let sum = build_recipes(&dir, single.as_deref())?;
-    let total = sum.meshes_built.len()
-        + sum.materials_built.len()
-        + sum.sfx_built.len()
-        + sum.music_built.len();
+    let total = sum.meshes_built.len() + sum.materials_built.len() + sum.sfx_built.len() + sum.music_built.len();
     println!(
         "Asset Forge built {total} recipe(s): {} meshes, {} materials, {} SFX, {} music tracks",
         sum.meshes_built.len(),
@@ -425,26 +426,30 @@ fn cmd_asset_import(args: &[String]) -> Result<(), String> {
     }
     let o = Opts::parse(
         &args[1..],
-        &["--as", "--override", "--height", "--scale", "--texture-size", "--roughness", "--metallic", "--normal-strength"],
+        &[
+            "--as",
+            "--override",
+            "--height",
+            "--scale",
+            "--texture-size",
+            "--roughness",
+            "--metallic",
+            "--normal-strength",
+        ],
         &["--music", "--force", "--real-scale", "--keep-origin"],
     )?;
     let dir = o.dir();
-    let default_stem = src
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("custom_asset");
+    let default_stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("custom_asset");
     let slug = sanitize_slug(o.str("--as").unwrap_or(default_stem))?;
-    let ext = src
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
+    let ext = src.extension().and_then(|s| s.to_str()).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
     let force = o.flag("--force");
 
     match ext.as_str() {
         "glb" | "gltf" => {
             if o.str("--height").is_some() && (o.str("--scale").is_some() || o.flag("--real-scale")) {
-                return Err("--height sizes the model to a height; it cannot be combined with --scale or --real-scale".into());
+                return Err(
+                    "--height sizes the model to a height; it cannot be combined with --scale or --real-scale".into()
+                );
             }
             let mut options = match (o.f32("--scale")?, o.flag("--real-scale")) {
                 (Some(_), true) => return Err("give either --scale or --real-scale, not both".into()),
@@ -523,31 +528,30 @@ fn cmd_asset_preview(args: &[String]) -> Result<(), String> {
     let rest = &args[1..];
     let dir = assets_dir_from(rest);
     Opts::parse(rest, &["--kind", "--out", "--size", "--quality"], &[])?;
-    let kind = choose("preview kind", flag_str(rest, "--kind").unwrap_or("auto"), &["auto", "mesh", "model", "glb", "material", "pbr", "texture"])?;
-    let out_path = flag_str(rest, "--out")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(format!("out/preview_{slug}.png")));
+    let kind = choose(
+        "preview kind",
+        flag_str(rest, "--kind").unwrap_or("auto"),
+        &["auto", "mesh", "model", "glb", "material", "pbr", "texture"],
+    )?;
+    let out_path =
+        flag_str(rest, "--out").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(format!("out/preview_{slug}.png")));
     let size = if let Some(sz) = flag_str(rest, "--size") {
         let (a, b) = sz.split_once('x').ok_or("expected --size WIDTHxHEIGHT")?;
-        (
-            a.parse::<u32>().map_err(|_| "bad width")?,
-            b.parse::<u32>().map_err(|_| "bad height")?,
-        )
+        (a.parse::<u32>().map_err(|_| "bad width")?, b.parse::<u32>().map_err(|_| "bad height")?)
     } else {
         (960u32, 540u32)
     };
-    let quality = match choose("quality", flag_str(rest, "--quality").unwrap_or("ultra"), &["off", "low", "high", "ultra"])?.as_str() {
-        "off" => RayQuality::Off,
-        "low" => RayQuality::Low,
-        "high" => RayQuality::High,
-        _ => RayQuality::Ultra,
-    };
+    let quality =
+        match choose("quality", flag_str(rest, "--quality").unwrap_or("ultra"), &["off", "low", "high", "ultra"])?
+            .as_str()
+        {
+            "off" => RayQuality::Off,
+            "low" => RayQuality::Low,
+            "high" => RayQuality::High,
+            _ => RayQuality::Ultra,
+        };
 
-    let mut assets = if dir.is_dir() {
-        AssetRegistry::load_from_dir(&dir)
-    } else {
-        AssetRegistry::builtin_starter()
-    };
+    let mut assets = if dir.is_dir() { AssetRegistry::load_from_dir(&dir) } else { AssetRegistry::builtin_starter() };
 
     let is_material = match kind.to_ascii_lowercase().as_str() {
         "material" | "pbr" | "texture" => true,
@@ -564,10 +568,7 @@ fn cmd_asset_preview(args: &[String]) -> Result<(), String> {
             // Dynamically mount the standalone custom PBR maps onto slot 0 (`concrete`) for the studio render!
             let alb_p = dir.join(format!("textures/{slug}_albedo.png"));
             if !alb_p.is_file() {
-                return Err(format!(
-                    "could not find mesh '{slug}' or material textures '{}'",
-                    alb_p.display()
-                ));
+                return Err(format!("could not find mesh '{slug}' or material textures '{}'", alb_p.display()));
             }
             let norm_p = dir.join(format!("textures/{slug}_normal.png"));
             let orm_p = dir.join(format!("textures/{slug}_orm.png"));
@@ -616,13 +617,7 @@ fn cmd_asset_preview(args: &[String]) -> Result<(), String> {
         max_render_height: 0,
         debug_view: DebugView::None,
     };
-    let mut renderer = Renderer::new(
-        &ctx.device,
-        &ctx.queue,
-        &ctx.info,
-        wgpu::TextureFormat::Rgba8Unorm,
-        cfg,
-    );
+    let mut renderer = Renderer::new(&ctx.device, &ctx.queue, &ctx.info, wgpu::TextureFormat::Rgba8Unorm, cfg);
     renderer.upload_cells(&ctx.device, &ctx.queue, &session.gpu_cells);
     if !session.assets.mesh_textures.is_empty() {
         renderer.upload_mesh_textures(&ctx.device, &ctx.queue, &session.assets.mesh_textures);
@@ -666,11 +661,7 @@ fn cmd_asset_preview(args: &[String]) -> Result<(), String> {
         w = res.1;
         h = res.2;
     }
-    let img = AtlasImage {
-        width: w,
-        height: h,
-        rgba,
-    };
+    let img = AtlasImage { width: w, height: h, rgba };
     fs::write(&out_path, img.encode_png()?).map_err(|e| e.to_string())?;
     println!(
         "Rendered Asset Studio Preview [{}] '{}' ({w}x{h}, Ultra RT, shader_compile={:.1}ms) -> {}",
@@ -690,16 +681,9 @@ fn cmd_asset_list(args: &[String]) -> Result<(), String> {
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_else(|| "summary".into());
 
-    let reg = if dir.is_dir() {
-        AssetRegistry::load_from_dir(&dir)
-    } else {
-        AssetRegistry::builtin_starter()
-    };
-    let audio = if dir.is_dir() {
-        AudioCenter::load_from_dir(&dir, 22_050)
-    } else {
-        AudioCenter::builtin_starter(22_050)
-    };
+    let reg = if dir.is_dir() { AssetRegistry::load_from_dir(&dir) } else { AssetRegistry::builtin_starter() };
+    let audio =
+        if dir.is_dir() { AudioCenter::load_from_dir(&dir, 22_050) } else { AudioCenter::builtin_starter(22_050) };
 
     match filter.as_str() {
         "mesh" | "meshes" | "model" | "models" => {
@@ -781,21 +765,25 @@ fn cmd_asset_list(args: &[String]) -> Result<(), String> {
             let count_toml = |sub: &str| -> usize {
                 fs::read_dir(dir.join(sub))
                     .map(|rd| {
-                        rd.flatten()
-                            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("toml"))
-                            .count()
+                        rd.flatten().filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("toml")).count()
                     })
                     .unwrap_or(0)
             };
             println!("=== Manifold Engine Asset Library (`{}`) ===", dir.display());
             println!("  3D Meshes (.glb)    : {}", reg.meshes().len());
-            println!("  PBR Materials       : {} built-in slots (+ {} custom recipes)", reg.materials.len(), count_toml("recipes/materials"));
+            println!(
+                "  PBR Materials       : {} built-in slots (+ {} custom recipes)",
+                reg.materials.len(),
+                count_toml("recipes/materials")
+            );
             println!("  Audio Clips (.wav)  : {}", audio.entries().len());
             println!("  NPC Templates       : {}", count_toml("npcs"));
             println!("  Sky Presets         : {}", count_toml("environments"));
             println!("  Level Blueprints    : {}", count_toml("levels").saturating_sub(1));
             println!("  Custom Mesh Recipes : {}", count_toml("recipes/meshes"));
-            println!("\nRun `manifold asset list <mesh|material|audio|music|npc|sky|level>` or `manifold asset --help`.");
+            println!(
+                "\nRun `manifold asset list <mesh|material|audio|music|npc|sky|level>` or `manifold asset --help`."
+            );
         }
         other => {
             return Err(format!(
@@ -824,7 +812,10 @@ mod tests {
             args.extend(["--dir".to_string(), dir.join("assets").to_string_lossy().into_owned()]);
             cmd_asset_import(&args)
         };
-        for flags in [&["--height", "0.5", "--real-scale"][..], &["--height", "0.5", "--scale", "2"][..]] {
+        for flags in [
+            &["--height", "0.5", "--real-scale"][..],
+            &["--height", "0.5", "--scale", "2"][..],
+        ] {
             let e = run(flags).unwrap_err();
             assert!(e.contains("--height"), "{flags:?}: {e}");
         }

@@ -15,10 +15,7 @@ const DT: f32 = 1.0 / 60.0;
 fn room_world() -> World {
     let mut b = WorldBuilder::new();
     let r = b.euclidean_room(6, 6, 0.0, 2.0, mat::CONCRETE, mat::BRICK, mat::CEIL_TILE, false, 0);
-    b.finish(LevelMeta {
-        spawn: Pose::new(r.at(3, 3), 0.5, 0.5, 0.0),
-        ..LevelMeta::default()
-    })
+    b.finish(LevelMeta { spawn: Pose::new(r.at(3, 3), 0.5, 0.5, 0.0), ..LevelMeta::default() })
 }
 
 fn session() -> GameSession {
@@ -87,11 +84,7 @@ fn the_field_is_an_edge_with_a_serde_default() {
     assert!(!d.toggle_view);
     let full = toml::to_string(&d).expect("serialize PlayerInput");
     assert!(full.lines().any(|l| l.starts_with("toggle_view =")), "{full}");
-    let old: String = full
-        .lines()
-        .filter(|l| !l.starts_with("toggle_view ="))
-        .map(|l| format!("{l}\n"))
-        .collect();
+    let old: String = full.lines().filter(|l| !l.starts_with("toggle_view =")).map(|l| format!("{l}\n")).collect();
     let parsed: PlayerInput = toml::from_str(&old).expect("parse an input without toggle_view");
     assert!(!parsed.toggle_view);
     assert_eq!(parsed, d);

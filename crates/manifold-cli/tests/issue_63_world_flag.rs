@@ -135,9 +135,8 @@ fn world_with_no_cells_or_spawn_outside_is_not_run() {
     write_unhostable_worlds(&dir.join("levels"));
 
     for (file, expect) in [("empty.ron", "no cells"), ("spawn_oob.ron", "outside the world")] {
-        let script = format!(
-            "name = \"bad world\"\nworld = \"levels/{file}\"\n[[steps]]\nframes = 5\nmove_forward = 0.5\n"
-        );
+        let script =
+            format!("name = \"bad world\"\nworld = \"levels/{file}\"\n[[steps]]\nframes = 5\nmove_forward = 0.5\n");
         std::fs::write(dir.join("playtests/bad.toml"), script).unwrap();
         let (ok, stdout, stderr) = run(&dir, &["playtest", "--script", "playtests/bad.toml"]);
         assert!(!ok, "a playtest on {file} must fail:\n{stdout}\n{stderr}");

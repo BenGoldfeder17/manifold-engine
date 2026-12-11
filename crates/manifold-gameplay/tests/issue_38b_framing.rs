@@ -179,9 +179,10 @@ fn the_rig_height_is_kept_in_open_space() {
     let p = &s.player;
     let rig = p.view.third_person.sanitized();
     let fov = p.camera(&s.world).fov_y;
-    let want = follow_camera(&s.world, p.pose.cell, p.eye_pos(), p.pose.yaw, p.pitch, p.pose.mirror, rig.offsets(), fov)
-        .expect("placed")
-        .camera;
+    let want =
+        follow_camera(&s.world, p.pose.cell, p.eye_pos(), p.pose.yaw, p.pitch, p.pose.mirror, rig.offsets(), fov)
+            .expect("placed")
+            .camera;
     let got = s.view_camera(0);
     assert_eq!(got.cell, want.cell);
     assert_eq!(got.mirror, want.mirror);

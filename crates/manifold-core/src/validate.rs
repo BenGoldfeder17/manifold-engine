@@ -72,14 +72,7 @@ fn walk_edge(world: &World, cell: CellId, e: u8, props: bool) -> bool {
     if props && prop_blocks(n.prop) {
         // A prop only blocks the cell if a body cannot stand just inside the entry edge
         // (low props such as a dais can be stepped onto; a desk in a corridor cannot).
-        let body = Body {
-            radius: BODY_R,
-            height: if edge.kind == EdgeKind::Vent {
-                BODY_H_CROUCH
-            } else {
-                BODY_H
-            },
-        };
+        let body = Body { radius: BODY_R, height: if edge.kind == EdgeKind::Vent { BODY_H_CROUCH } else { BODY_H } };
         let entry = edge_point(edge.to_edge, WALL_T + BODY_R + 0.02, 0.5);
         if !can_stand(world, edge.to, entry, body) {
             return false;
@@ -93,11 +86,7 @@ fn walk_edge(world: &World, cell: CellId, e: u8, props: bool) -> bool {
     if rise > STEP_MAX || -rise > DROP_MAX {
         return false;
     }
-    let body_h = if edge.kind == EdgeKind::Vent {
-        BODY_H_CROUCH
-    } else {
-        BODY_H
-    };
+    let body_h = if edge.kind == EdgeKind::Vent { BODY_H_CROUCH } else { BODY_H };
     let top = fa.max(fb) + body_h;
     if (c.ceil_mat != mat::SKY && c.ceil.at(a[0], a[1]) < top)
         || (n.ceil_mat != mat::SKY && n.ceil.at(b[0], b[1]) < top + edge.dz)
@@ -220,18 +209,12 @@ pub fn non_finite_values(world: &World) -> Vec<String> {
     for (ci, c) in world.cells.iter().enumerate() {
         for (what, p) in [("floor", &c.floor), ("ceiling", &c.ceil)] {
             if !plane_is_finite(p) {
-                push(format!(
-                    "cell {ci}: {what} plane has a non-finite value (z={}, gx={}, gy={})",
-                    p.z, p.gx, p.gy
-                ));
+                push(format!("cell {ci}: {what} plane has a non-finite value (z={}, gx={}, gy={})", p.z, p.gx, p.gy));
             }
         }
         for (e, edge) in c.edges.iter().enumerate() {
             if !edge.dz.is_finite() {
-                push(format!(
-                    "cell {ci} edge {e}: lift has a non-finite value (dz={})",
-                    edge.dz
-                ));
+                push(format!("cell {ci} edge {e}: lift has a non-finite value (dz={})", edge.dz));
             }
         }
         if let Some(blend) = &c.floor_blend
@@ -243,17 +226,11 @@ pub fn non_finite_values(world: &World) -> Vec<String> {
 
     let m = &world.meta;
     if !pose_is_finite(&m.spawn) {
-        push(format!(
-            "spawn pose has a non-finite value ({})",
-            pose_text(&m.spawn)
-        ));
+        push(format!("spawn pose has a non-finite value ({})", pose_text(&m.spawn)));
     }
     for (name, p) in &m.showcases {
         if !pose_is_finite(p) {
-            push(format!(
-                "showcase '{name}': pose has a non-finite value ({})",
-                pose_text(p)
-            ));
+            push(format!("showcase '{name}': pose has a non-finite value ({})", pose_text(p)));
         }
     }
     for a in &m.actors {
@@ -280,11 +257,7 @@ pub fn non_finite_values(world: &World) -> Vec<String> {
         }
         for (i, wp) in npc.waypoints.iter().enumerate() {
             if !pose_is_finite(wp) {
-                push(format!(
-                    "npc '{}' waypoint {i}: pose has a non-finite value ({})",
-                    npc.id,
-                    pose_text(wp)
-                ));
+                push(format!("npc '{}' waypoint {i}: pose has a non-finite value ({})", npc.id, pose_text(wp)));
             }
         }
     }
@@ -343,13 +316,8 @@ pub fn non_finite_values(world: &World) -> Vec<String> {
         push(format!("kill plane has a non-finite value (kill_z={kz})"));
     }
     let s = &m.sky;
-    let sky = s
-        .zenith_color
-        .into_iter()
-        .chain(s.horizon_color)
-        .chain(s.sun_dir)
-        .chain(s.sun_color)
-        .chain([s.sun_intensity]);
+    let sky =
+        s.zenith_color.into_iter().chain(s.horizon_color).chain(s.sun_dir).chain(s.sun_color).chain([s.sun_intensity]);
     if !all_finite(sky) {
         push(format!(
             "sky: a setting has a non-finite value (zenith_color={}, horizon_color={}, sun_dir={}, sun_color={}, sun_intensity={})",
@@ -404,10 +372,7 @@ pub fn validate(world: &World) -> Report {
                 if !matches!(edge.kind, EdgeKind::Wall | EdgeKind::Exit) {
                     push_err(
                         &mut r,
-                        format!(
-                            "cell {ci} edge {e}: {:?} is unlinked (only Wall or Exit may be unlinked)",
-                            edge.kind
-                        ),
+                        format!("cell {ci} edge {e}: {:?} is unlinked (only Wall or Exit may be unlinked)", edge.kind),
                     );
                 }
                 continue;
@@ -415,10 +380,7 @@ pub fn validate(world: &World) -> Report {
             if edge.to as usize >= n || edge.to_edge > 3 {
                 push_err(
                     &mut r,
-                    format!(
-                        "cell {ci} edge {e}: linked to invalid target cell {} edge {}",
-                        edge.to, edge.to_edge
-                    ),
+                    format!("cell {ci} edge {e}: linked to invalid target cell {} edge {}", edge.to, edge.to_edge),
                 );
                 continue;
             }
@@ -442,30 +404,20 @@ pub fn validate(world: &World) -> Report {
                     ),
                 );
             }
-            let back =
-                far.to as usize == ci && far.to_edge as usize == e && far.flip == edge.flip;
+            let back = far.to as usize == ci && far.to_edge as usize == e && far.flip == edge.flip;
             if !back || edge.no_return {
                 r.stats.one_way += 1;
-            } else if edge.dz.is_finite()
-                && far.dz.is_finite()
-                && (far.dz + edge.dz).abs() > 1.0e-4
-            {
+            } else if edge.dz.is_finite() && far.dz.is_finite() && (far.dz + edge.dz).abs() > 1.0e-4 {
                 push_err(
                     &mut r,
-                    format!(
-                        "cell {ci} edge {e}: asymmetric lift dz={} forward vs dz={} backward",
-                        edge.dz, far.dz
-                    ),
+                    format!("cell {ci} edge {e}: asymmetric lift dz={} forward vs dz={} backward", edge.dz, far.dz),
                 );
             }
         }
         if c.ceil_mat != mat::SKY && plane_is_finite(&c.floor) && plane_is_finite(&c.ceil) {
             for (x, y) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0), (0.5, 0.5)] {
                 if c.ceil.at(x, y) - c.floor.at(x, y) < 0.3 {
-                    push_err(
-                        &mut r,
-                        format!("cell {ci}: ceiling clearance below 0.3 cell units"),
-                    );
+                    push_err(&mut r, format!("cell {ci}: ceiling clearance below 0.3 cell units"));
                     break;
                 }
             }
@@ -483,10 +435,7 @@ pub fn validate(world: &World) -> Report {
             if ring.iter().min() != Some(&(ci, corner)) {
                 continue;
             }
-            let pillars = ring
-                .iter()
-                .filter(|(c, k)| world.cell(*c).pillars & (1 << k) != 0)
-                .count();
+            let pillars = ring.iter().filter(|(c, k)| world.cell(*c).pillars & (1 << k) != 0).count();
             if pillars != 0 && pillars != ring.len() {
                 r.warnings.push(format!(
                     "corner {corner} of cell {ci}: partial pillar ({pillars}/{} cells in ring)",
@@ -495,11 +444,16 @@ pub fn validate(world: &World) -> Report {
             }
             if closed && ring.len() != 4 {
                 let k = ring.len();
-                r.stats.odd_corners[if k < 4 { 0 } else if k == 5 { 1 } else { 2 }] += 1;
+                r.stats.odd_corners[if k < 4 {
+                    0
+                } else if k == 5 {
+                    1
+                } else {
+                    2
+                }] += 1;
                 let walled = ring.iter().any(|(c, k)| {
                     let cell = world.cell(*c);
-                    cell.edges[*k as usize].kind.has_slab()
-                        || cell.edges[((*k + 3) % 4) as usize].kind.has_slab()
+                    cell.edges[*k as usize].kind.has_slab() || cell.edges[((*k + 3) % 4) as usize].kind.has_slab()
                 });
                 if pillars == 0 && !walled {
                     bare += 1;
@@ -508,9 +462,7 @@ pub fn validate(world: &World) -> Report {
         }
     }
     if bare > 0 {
-        r.warnings.push(format!(
-            "{bare} non-Euclidean corner(s) lack a pillar or wall end (will expose an open seam)"
-        ));
+        r.warnings.push(format!("{bare} non-Euclidean corner(s) lack a pillar or wall end (will expose an open seam)"));
     }
 
     // Stalker tuning: a negative or non-finite value is a mistake (speeds, the catch margin and
@@ -526,35 +478,27 @@ pub fn validate(world: &World) -> Report {
             ("lose_sight_secs", t.lose_sight_secs),
         ] {
             if !v.is_finite() || v < 0.0 {
-                r.warnings.push(format!(
-                    "actor '{}': stalker {key} = {v} must be a finite number >= 0",
-                    a.id
-                ));
+                r.warnings.push(format!("actor '{}': stalker {key} = {v} must be a finite number >= 0", a.id));
             }
         }
         // A bad interaction reach falls back to the default (1.65).
         if let Some(v) = a.interact_radius
             && (!v.is_finite() || v <= 0.0)
         {
-            r.warnings.push(format!(
-                "actor '{}': interact_radius = {v} must be a finite number > 0 (using 1.65)",
-                a.id
-            ));
+            r.warnings
+                .push(format!("actor '{}': interact_radius = {v} must be a finite number > 0 (using 1.65)", a.id));
         }
     }
 
     let s = world.meta.spawn;
     if s.cell as usize >= n {
-        r.errors
-            .push(format!("spawn cell {} is out of bounds (cells={n})", s.cell));
+        r.errors.push(format!("spawn cell {} is out of bounds (cells={n})", s.cell));
         return r;
     }
 
     let emb = EuclideanEmbedding::from_world(world, s.cell);
-    r.stats.is_strictly_euclidean = emb.is_strictly_euclidean
-        && r.stats.one_way == 0
-        && r.stats.flips == 0
-        && r.stats.odd_corners == [0, 0, 0];
+    r.stats.is_strictly_euclidean =
+        emb.is_strictly_euclidean && r.stats.one_way == 0 && r.stats.flips == 0 && r.stats.odd_corners == [0, 0, 0];
 
     if world.meta.geometry_mode == GeometryMode::Euclidean && !r.stats.is_strictly_euclidean {
         r.errors.push(
@@ -563,15 +507,9 @@ pub fn validate(world: &World) -> Report {
         );
     }
 
-    let body = Body {
-        radius: BODY_R,
-        height: BODY_H,
-    };
+    let body = Body { radius: BODY_R, height: BODY_H };
     if !can_stand(world, s.cell, [s.x, s.y], body) {
-        r.errors.push(format!(
-            "spawn ({:.2}, {:.2}) in cell {} intersects solid geometry",
-            s.x, s.y, s.cell
-        ));
+        r.errors.push(format!("spawn ({:.2}, {:.2}) in cell {} intersects solid geometry", s.x, s.y, s.cell));
     }
 
     let unlocked_world: Option<World> = if world.meta.doors.is_empty() {
@@ -600,16 +538,13 @@ pub fn validate(world: &World) -> Report {
     r.stats.exit_steps = u32::MAX;
     for &(c, e) in &world.meta.exits {
         if c as usize >= n || e > 3 || world.cell(c).edges[e as usize].kind != EdgeKind::Exit {
-            r.errors.push(format!(
-                "listed exit (cell {c}, edge {e}) does not have EdgeKind::Exit"
-            ));
+            r.errors.push(format!("listed exit (cell {c}, edge {e}) does not have EdgeKind::Exit"));
             continue;
         }
         r.stats.exit_steps = r.stats.exit_steps.min(dist[c as usize]);
     }
     if !world.meta.exits.is_empty() && r.stats.exit_steps == u32::MAX {
-        r.errors
-            .push("no exit is reachable on foot from spawn".into());
+        r.errors.push("no exit is reachable on foot from spawn".into());
     }
 
     if world.is_void_cell(s.cell) {
@@ -620,9 +555,7 @@ pub fn validate(world: &World) -> Report {
     let linked = distances(world, s.cell, pass_link);
     let disconnected = linked.iter().filter(|&&d| d == u32::MAX).count();
     if disconnected > 0 {
-        r.warnings.push(format!(
-            "{disconnected} cell(s) are topologically disconnected from spawn"
-        ));
+        r.warnings.push(format!("{disconnected} cell(s) are topologically disconnected from spawn"));
     }
     r
 }
@@ -652,9 +585,11 @@ pub fn reachability_warnings(world: &World, from_spawn: &[u32]) -> Vec<String> {
         let interactable = matches!(
             a.tag.as_deref(),
             Some("pickup" | "interactable" | "relic" | "loot" | "objective_beacon" | "keycard")
-        ) || world.meta.rules.iter().any(|r| {
-            matches!(&r.when, RuleCondition::OnActorInteracted { actor_id } if *actor_id == a.id)
-        });
+        ) || world
+            .meta
+            .rules
+            .iter()
+            .any(|r| matches!(&r.when, RuleCondition::OnActorInteracted { actor_id } if *actor_id == a.id));
         if interactable && unreachable(a.pose.cell) {
             w.push(format!(
                 "actor '{}' (interactable or pickup) sits in cell {}, which the player spawn cannot reach on foot",
@@ -664,18 +599,12 @@ pub fn reachability_warnings(world: &World, from_spawn: &[u32]) -> Vec<String> {
     }
     for (name, pose) in &world.meta.showcases {
         if unreachable(pose.cell) {
-            w.push(format!(
-                "showcase '{name}' is in cell {}, which the player spawn cannot reach on foot",
-                pose.cell
-            ));
+            w.push(format!("showcase '{name}' is in cell {}, which the player spawn cannot reach on foot", pose.cell));
         }
     }
     for t in &world.meta.triggers {
         if unreachable(t.cell) {
-            w.push(format!(
-                "trigger '{}' is in cell {}, which the player spawn cannot reach on foot",
-                t.id, t.cell
-            ));
+            w.push(format!("trigger '{}' is in cell {}, which the player spawn cannot reach on foot", t.id, t.cell));
         }
     }
     // Hostile and follower NPCs must be able to walk to the player's spawn cell.
@@ -686,10 +615,7 @@ pub fn reachability_warnings(world: &World, from_spawn: &[u32]) -> Vec<String> {
             let hunts = npc.disposition == NpcDisposition::Hostile
                 && matches!(npc.behavior, NpcBehavior::ChaseHostile | NpcBehavior::Ranged);
             let follows = npc.behavior == NpcBehavior::FollowPlayer;
-            if (hunts || follows)
-                && (npc.pose.cell as usize) < n
-                && to_spawn[npc.pose.cell as usize] == u32::MAX
-            {
+            if (hunts || follows) && (npc.pose.cell as usize) < n && to_spawn[npc.pose.cell as usize] == u32::MAX {
                 w.push(format!(
                     "npc '{}' ({}) in cell {} cannot walk to the player spawn",
                     npc.id,

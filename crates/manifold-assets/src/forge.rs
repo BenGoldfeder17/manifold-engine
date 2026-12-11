@@ -27,28 +27,27 @@
 
 use crate::catalog_io;
 use crate::gltf_mesh::{
-    AnimChannel, AnimationClip, ChannelValues, CoordSpace, MeshAsset, MeshNode, PartBuilder,
-    MeshImportOptions, load_gltf_path_with_options,
+    AnimChannel, AnimationClip, ChannelValues, CoordSpace, MeshAsset, MeshImportOptions, MeshNode, PartBuilder,
+    load_gltf_path_with_options,
 };
 use crate::materials::{MaterialAssetDef, builtin_material_defs};
 use crate::math::{QUAT_IDENTITY, normalize3, quat_from_axis_angle};
 use crate::starter::{
-    AssetManifest, AudioManifestEntry, EnvironmentManifestEntry, EnvironmentPreset,
-    LevelManifestEntry, MaterialManifestEntry, MeshManifestEntry,
+    AssetManifest, AudioManifestEntry, EnvironmentManifestEntry, EnvironmentPreset, LevelManifestEntry,
+    MaterialManifestEntry, MeshManifestEntry,
 };
 use crate::starter_ext::{NpcTemplateAsset, NpcTemplateManifestEntry};
 use manifold_audio::{AudioAssetEntry, AudioBus, AudioCenterCatalog, encode_stereo_music_wav_22khz};
 use manifold_core::blueprint::{
-    BlueprintActorDef, BlueprintConstraintDef, BlueprintForceFieldDef, BlueprintLightDef,
-    BlueprintNpcDef, CardinalSide, ConnectionBlueprint, ExitBlueprint, LevelBlueprint,
-    RoomBlueprint, RoomPoseBlueprint, ShowcaseBlueprint,
+    BlueprintActorDef, BlueprintConstraintDef, BlueprintForceFieldDef, BlueprintLightDef, BlueprintNpcDef,
+    CardinalSide, ConnectionBlueprint, ExitBlueprint, LevelBlueprint, RoomBlueprint, RoomPoseBlueprint,
+    ShowcaseBlueprint,
 };
 use manifold_core::validate::validate;
 use manifold_core::view::PostProfile;
 use manifold_core::world::{
-    ActorPhysicsDef, ConstraintKind, DialogueChoiceDef, DialogueNodeDef, EdgeKind, EventRuleDef,
-    ForceFieldKind, GeometryMode, NpcBehavior, NpcDisposition, NpcRole, RuleAction, RuleCondition,
-    SkySettings,
+    ActorPhysicsDef, ConstraintKind, DialogueChoiceDef, DialogueNodeDef, EdgeKind, EventRuleDef, ForceFieldKind,
+    GeometryMode, NpcBehavior, NpcDisposition, NpcRole, RuleAction, RuleCondition, SkySettings,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -93,9 +92,7 @@ pub fn is_windows_reserved_name(stem: &str) -> bool {
     if matches!(s.as_str(), "con" | "prn" | "aux" | "nul") {
         return true;
     }
-    (s.len() == 4)
-        && (s.starts_with("com") || s.starts_with("lpt"))
-        && s.as_bytes()[3].is_ascii_digit()
+    (s.len() == 4) && (s.starts_with("com") || s.starts_with("lpt")) && s.as_bytes()[3].is_ascii_digit()
 }
 
 // ============================================================================
@@ -104,20 +101,67 @@ pub fn is_windows_reserved_name(stem: &str) -> bool {
 
 /// Accepted `--template` names for [`mesh_recipe_from_template`] (aliases included).
 pub const MESH_TEMPLATES: &[&str] = &[
-    "prop", "device", "npc", "character", "humanoid", "vehicle", "craft", "ship", "weapon",
-    "blade", "gear", "tree", "plant", "flora", "crystal", "gem", "artifact", "pillar", "column",
-    "arch", "creature", "pet", "beast",
+    "prop",
+    "device",
+    "npc",
+    "character",
+    "humanoid",
+    "vehicle",
+    "craft",
+    "ship",
+    "weapon",
+    "blade",
+    "gear",
+    "tree",
+    "plant",
+    "flora",
+    "crystal",
+    "gem",
+    "artifact",
+    "pillar",
+    "column",
+    "arch",
+    "creature",
+    "pet",
+    "beast",
 ];
 /// Accepted material `pattern` names (aliases included).
 pub const MATERIAL_PATTERNS: &[&str] = &[
-    "hex", "brick", "marble", "wood", "planks", "metal", "neon", "circuit", "checker", "tiles",
-    "weave", "water", "organic", "stone",
+    "hex", "brick", "marble", "wood", "planks", "metal", "neon", "circuit", "checker", "tiles", "weave", "water",
+    "organic", "stone",
 ];
 /// Accepted SFX `--preset` names (aliases included).
 pub const SFX_PRESETS: &[&str] = &[
-    "laser", "plasma", "zap", "explosion", "boom", "blast", "jump", "boing", "bounce", "chime",
-    "ui", "pickup", "footstep", "step", "portal", "warp", "magic", "impact", "hit", "smash",
-    "whoosh", "wind", "swipe", "voice", "npc", "talk", "ambient", "drone", "loop", "custom",
+    "laser",
+    "plasma",
+    "zap",
+    "explosion",
+    "boom",
+    "blast",
+    "jump",
+    "boing",
+    "bounce",
+    "chime",
+    "ui",
+    "pickup",
+    "footstep",
+    "step",
+    "portal",
+    "warp",
+    "magic",
+    "impact",
+    "hit",
+    "smash",
+    "whoosh",
+    "wind",
+    "swipe",
+    "voice",
+    "npc",
+    "talk",
+    "ambient",
+    "drone",
+    "loop",
+    "custom",
 ];
 /// Accepted SFX recipe `waveform` names.
 pub const SFX_WAVEFORMS: &[&str] = &["sine", "square", "saw", "triangle", "noise", "bell"];
@@ -125,33 +169,96 @@ pub const SFX_WAVEFORMS: &[&str] = &["sine", "square", "saw", "triangle", "noise
 pub const SFX_BUSES: &[&str] = &["sfx", "ui", "ambience", "music"];
 /// Accepted music `--mood` names (aliases included).
 pub const MUSIC_MOODS: &[&str] = &[
-    "synthwave", "retrowave", "ambient", "space", "zen", "sakura", "garden", "dungeon", "dark",
-    "fantasy", "boss", "action", "combat", "classical", "museum", "cyber", "neon", "ocean",
+    "synthwave",
+    "retrowave",
+    "ambient",
+    "space",
+    "zen",
+    "sakura",
+    "garden",
+    "dungeon",
+    "dark",
+    "fantasy",
+    "boss",
+    "action",
+    "combat",
+    "classical",
+    "museum",
+    "cyber",
+    "neon",
+    "ocean",
     "desert",
 ];
 /// Accepted music recipe `scale` names.
 pub const MUSIC_SCALES: &[&str] = &["minor", "major", "pentatonic", "phrygian", "dorian", "hijaz"];
 /// Accepted sky `--mood` names (aliases included).
 pub const SKY_MOODS: &[&str] = &[
-    "sunset", "golden", "cyberpunk", "neon", "arctic", "polar", "zen", "sakura", "volcanic",
-    "lava", "space", "nebula", "noir", "retro", "tropical", "noon",
+    "sunset",
+    "golden",
+    "cyberpunk",
+    "neon",
+    "arctic",
+    "polar",
+    "zen",
+    "sakura",
+    "volcanic",
+    "lava",
+    "space",
+    "nebula",
+    "noir",
+    "retro",
+    "tropical",
+    "noon",
 ];
 /// Accepted level `--mode` names (aliases included).
 pub const LEVEL_MODES: &[&str] = &["euclidean", "hybrid", "non_euclidean", "noneuclidean", "mobius"];
 /// Accepted level `--theme` names (aliases included).
 pub const LEVEL_THEMES: &[&str] = &[
-    "scifi", "reactor", "zen", "garden", "dungeon", "fantasy", "physics", "lab", "marble",
-    "museum", "arctic", "ice", "backrooms", "liminal",
+    "scifi",
+    "reactor",
+    "zen",
+    "garden",
+    "dungeon",
+    "fantasy",
+    "physics",
+    "lab",
+    "marble",
+    "museum",
+    "arctic",
+    "ice",
+    "backrooms",
+    "liminal",
 ];
 /// Accepted NPC `--role` names (aliases included).
 pub const NPC_ROLES: &[&str] = &[
-    "quest_giver", "questgiver", "merchant", "vendor", "guard", "knight", "companion", "ally",
-    "scholar", "scientist", "villager", "patrol", "hostile", "enemy",
+    "quest_giver",
+    "questgiver",
+    "merchant",
+    "vendor",
+    "guard",
+    "knight",
+    "companion",
+    "ally",
+    "scholar",
+    "scientist",
+    "villager",
+    "patrol",
+    "hostile",
+    "enemy",
 ];
 /// Accepted NPC `--behavior` names (aliases included).
 pub const NPC_BEHAVIORS: &[&str] = &[
-    "idle", "follow", "follow_player", "patrol", "wander", "guard", "guard_post", "flee", "chase",
-    "chase_hostile", "ranged",
+    "idle",
+    "follow",
+    "follow_player",
+    "patrol",
+    "wander",
+    "guard",
+    "guard_post",
+    "flee",
+    "chase",
+    "chase_hostile",
+    "ranged",
 ];
 
 /// Normalise `value` (trimmed, lowercase) and require it to be one of `valid`; the error lists
@@ -203,27 +310,24 @@ pub fn builtin_ids(kind: BuiltinKind) -> &'static [String] {
         v
     };
     match kind {
-        BuiltinKind::Mesh => MESH.get_or_init(|| {
-            sorted(crate::mesh_catalog::builtin_mesh_catalog().into_iter().map(|m| m.id).collect())
-        }),
-        BuiltinKind::Material => MAT.get_or_init(|| {
-            sorted(manifold_core::consts::mat::ALL_NAMES.iter().map(|(s, _)| s.to_string()).collect())
-        }),
-        BuiltinKind::Audio => AUDIO.get_or_init(|| {
-            sorted(AudioCenterCatalog::default().entries.into_iter().map(|e| e.id).collect())
-        }),
-        BuiltinKind::Environment => ENV.get_or_init(|| {
-            sorted(crate::starter::builtin_environment_presets().into_iter().map(|e| e.id).collect())
-        }),
+        BuiltinKind::Mesh => {
+            MESH.get_or_init(|| sorted(crate::mesh_catalog::builtin_mesh_catalog().into_iter().map(|m| m.id).collect()))
+        }
+        BuiltinKind::Material => MAT
+            .get_or_init(|| sorted(manifold_core::consts::mat::ALL_NAMES.iter().map(|(s, _)| s.to_string()).collect())),
+        BuiltinKind::Audio => {
+            AUDIO.get_or_init(|| sorted(AudioCenterCatalog::default().entries.into_iter().map(|e| e.id).collect()))
+        }
+        BuiltinKind::Environment => ENV
+            .get_or_init(|| sorted(crate::starter::builtin_environment_presets().into_iter().map(|e| e.id).collect())),
         BuiltinKind::NpcTemplate => NPC.get_or_init(|| {
-            let mut v: Vec<String> =
-                crate::starter_ext::builtin_npc_templates().into_iter().map(|n| n.id).collect();
+            let mut v: Vec<String> = crate::starter_ext::builtin_npc_templates().into_iter().map(|n| n.id).collect();
             v.extend(crate::starter_mega::mega_npc_templates().into_iter().map(|n| n.id));
             sorted(v)
         }),
-        BuiltinKind::Level => LEVEL.get_or_init(|| {
-            sorted(catalog_io::PlaylistFile::builtin().levels.into_iter().map(|l| l.id).collect())
-        }),
+        BuiltinKind::Level => {
+            LEVEL.get_or_init(|| sorted(catalog_io::PlaylistFile::builtin().levels.into_iter().map(|l| l.id).collect()))
+        }
     }
 }
 
@@ -327,7 +431,9 @@ pub fn parse_color(spec: &str) -> Result<[f32; 4], String> {
 }
 
 fn bad_color(spec: &str) -> String {
-    format!("invalid color '{spec}' (use #RRGGBB, #RGB, r,g,b, or a name like cyan/gold/crimson/emerald/steel/obsidian)")
+    format!(
+        "invalid color '{spec}' (use #RRGGBB, #RGB, r,g,b, or a name like cyan/gold/crimson/emerald/steel/obsidian)"
+    )
 }
 
 fn rgb_u8(c: [f32; 4]) -> [u8; 3] {
@@ -358,13 +464,38 @@ fn title_case(slug: &str) -> String {
 
 /// Accepted node `anim` names in mesh recipes (aliases included).
 pub const MESH_ANIMS: &[&str] = &[
-    "none", "spin", "spin_z", "spin_x", "spin_y", "bob", "bob_z", "look", "head_look", "sway",
+    "none",
+    "spin",
+    "spin_z",
+    "spin_x",
+    "spin_y",
+    "bob",
+    "bob_z",
+    "look",
+    "head_look",
+    "sway",
     "sway_x",
 ];
 /// Accepted part `shape` names in mesh recipes (aliases included).
 pub const MESH_SHAPES: &[&str] = &[
-    "box", "cube", "cylinder", "cyl", "cone", "frustum", "taper", "sphere", "orb", "torus", "ring",
-    "crystal", "diamond", "octahedron", "pyramid", "capsule", "beam", "pipe",
+    "box",
+    "cube",
+    "cylinder",
+    "cyl",
+    "cone",
+    "frustum",
+    "taper",
+    "sphere",
+    "orb",
+    "torus",
+    "ring",
+    "crystal",
+    "diamond",
+    "octahedron",
+    "pyramid",
+    "capsule",
+    "beam",
+    "pipe",
 ];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -601,13 +732,7 @@ impl MeshRecipe {
         }
 
         // Build node table (`root` is always index 0).
-        let mut nodes = vec![MeshNode::from_trs(
-            "root",
-            None,
-            [0.0; 3],
-            QUAT_IDENTITY,
-            [1.0; 3],
-        )];
+        let mut nodes = vec![MeshNode::from_trs("root", None, [0.0; 3], QUAT_IDENTITY, [1.0; 3])];
         let mut name_to_idx: HashMap<String, usize> = HashMap::new();
         name_to_idx.insert("root".into(), 0);
 
@@ -633,13 +758,7 @@ impl MeshRecipe {
                 })?,
             };
             let idx = nodes.len();
-            nodes.push(MeshNode::from_trs(
-                &n.name,
-                Some(parent_idx),
-                n.position,
-                QUAT_IDENTITY,
-                [1.0; 3],
-            ));
+            nodes.push(MeshNode::from_trs(&n.name, Some(parent_idx), n.position, QUAT_IDENTITY, [1.0; 3]));
             name_to_idx.insert(n.name.clone(), idx);
 
             let anim = choose(&format!("animation on node '{}'", n.name), &n.anim, MESH_ANIMS)?;
@@ -723,11 +842,7 @@ impl MeshRecipe {
                 format!(
                     "part #{pi} references unknown node '{}' (declared nodes: root, {})",
                     part.node,
-                    self.nodes
-                        .iter()
-                        .map(|n| n.name.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                    self.nodes.iter().map(|n| n.name.as_str()).collect::<Vec<_>>().join(", ")
                 )
             })?;
             let color = parse_color(&part.color)?;
@@ -781,27 +896,17 @@ impl MeshRecipe {
                     } else {
                         let wx = if part.size[0] > 0.0 { part.size[0] } else { 0.3 };
                         let wy = if part.size[1] > 0.0 { part.size[1] } else { wx };
-                        let hz = part
-                            .height
-                            .unwrap_or_else(|| if part.size[2] > 0.0 { part.size[2] } else { wx });
+                        let hz = part.height.unwrap_or_else(|| if part.size[2] > 0.0 { part.size[2] } else { wx });
                         (
                             [part.pos[0] - wx * 0.5, part.pos[1] - wy * 0.5, part.pos[2]],
-                            [
-                                part.pos[0] + wx * 0.5,
-                                part.pos[1] + wy * 0.5,
-                                part.pos[2] + hz,
-                            ],
+                            [part.pos[0] + wx * 0.5, part.pos[1] + wy * 0.5, part.pos[2] + hz],
                         )
                     };
                     pb.add_box(lo, hi, color, rough, emit);
                 }
                 "cylinder" | "cyl" => {
-                    let r = part
-                        .radius
-                        .unwrap_or_else(|| if part.size[0] > 0.0 { part.size[0] } else { 0.18 });
-                    let h = part
-                        .height
-                        .unwrap_or_else(|| if part.size[2] > 0.0 { part.size[2] } else { 0.5 });
+                    let r = part.radius.unwrap_or_else(|| if part.size[0] > 0.0 { part.size[0] } else { 0.18 });
+                    let h = part.height.unwrap_or_else(|| if part.size[2] > 0.0 { part.size[2] } else { 0.5 });
                     if axis == "x" {
                         pb.add_cylinder_x(
                             part.pos[0] - h * 0.5,
@@ -842,12 +947,8 @@ impl MeshRecipe {
                     }
                 }
                 "cone" => {
-                    let r0 = part
-                        .radius
-                        .unwrap_or_else(|| if part.size[0] > 0.0 { part.size[0] } else { 0.22 });
-                    let h = part
-                        .height
-                        .unwrap_or_else(|| if part.size[2] > 0.0 { part.size[2] } else { 0.5 });
+                    let r0 = part.radius.unwrap_or_else(|| if part.size[0] > 0.0 { part.size[0] } else { 0.22 });
+                    let h = part.height.unwrap_or_else(|| if part.size[2] > 0.0 { part.size[2] } else { 0.5 });
                     pb.add_frustum_z(
                         [part.pos[0], part.pos[1]],
                         part.pos[2],
@@ -861,15 +962,10 @@ impl MeshRecipe {
                     );
                 }
                 "frustum" | "taper" => {
-                    let r0 = part
-                        .radius
-                        .unwrap_or_else(|| if part.size[0] > 0.0 { part.size[0] } else { 0.24 });
-                    let r1 = part
-                        .radius_top
-                        .unwrap_or_else(|| if part.size[1] > 0.0 { part.size[1] } else { r0 * 0.6 });
-                    let h = part
-                        .height
-                        .unwrap_or_else(|| if part.size[2] > 0.0 { part.size[2] } else { 0.45 });
+                    let r0 = part.radius.unwrap_or_else(|| if part.size[0] > 0.0 { part.size[0] } else { 0.24 });
+                    let r1 =
+                        part.radius_top.unwrap_or_else(|| if part.size[1] > 0.0 { part.size[1] } else { r0 * 0.6 });
+                    let h = part.height.unwrap_or_else(|| if part.size[2] > 0.0 { part.size[2] } else { 0.45 });
                     pb.add_frustum_z(
                         [part.pos[0], part.pos[1]],
                         part.pos[2],
@@ -883,19 +979,14 @@ impl MeshRecipe {
                     );
                 }
                 "sphere" | "orb" => {
-                    let r = part
-                        .radius
-                        .unwrap_or_else(|| if part.size[0] > 0.0 { part.size[0] } else { 0.20 });
+                    let r = part.radius.unwrap_or_else(|| if part.size[0] > 0.0 { part.size[0] } else { 0.20 });
                     let segs = sides(12).max(8);
                     pb.add_uv_sphere(part.pos, r, (segs / 2).max(6), segs, color, rough, emit);
                 }
                 "torus" | "ring" => {
-                    let major = part
-                        .radius
-                        .unwrap_or_else(|| if part.size[0] > 0.0 { part.size[0] } else { 0.26 });
-                    let minor = part
-                        .radius_top
-                        .unwrap_or_else(|| if part.size[1] > 0.0 { part.size[1] } else { major * 0.18 });
+                    let major = part.radius.unwrap_or_else(|| if part.size[0] > 0.0 { part.size[0] } else { 0.26 });
+                    let minor =
+                        part.radius_top.unwrap_or_else(|| if part.size[1] > 0.0 { part.size[1] } else { major * 0.18 });
                     pb.add_torus_z(
                         part.pos,
                         major,
@@ -908,12 +999,8 @@ impl MeshRecipe {
                     );
                 }
                 "crystal" | "diamond" | "octahedron" => {
-                    let r = part
-                        .radius
-                        .unwrap_or_else(|| if part.size[0] > 0.0 { part.size[0] } else { 0.16 });
-                    let h = part
-                        .height
-                        .unwrap_or_else(|| if part.size[2] > 0.0 { part.size[2] } else { 0.42 });
+                    let r = part.radius.unwrap_or_else(|| if part.size[0] > 0.0 { part.size[0] } else { 0.16 });
+                    let h = part.height.unwrap_or_else(|| if part.size[2] > 0.0 { part.size[2] } else { 0.42 });
                     let mid = part.pos[2] + h * 0.5;
                     let facets = sides(6).clamp(3, 64);
                     pb.add_frustum_z(
@@ -940,9 +1027,7 @@ impl MeshRecipe {
                     );
                 }
                 "pyramid" => {
-                    let h = part
-                        .height
-                        .unwrap_or_else(|| if part.size[2] > 0.0 { part.size[2] } else { 0.45 });
+                    let h = part.height.unwrap_or_else(|| if part.size[2] > 0.0 { part.size[2] } else { 0.45 });
                     let n = sides(4);
                     if n == 4 {
                         // Rectangular base `size[0] x size[1]` (or a square of diagonal 2 * radius).
@@ -954,17 +1039,24 @@ impl MeshRecipe {
                         let wy = if part.size[1] > 0.0 { part.size[1] } else { wx };
                         add_rect_pyramid(pb, part.pos, wx, wy, h, color, rough, emit);
                     } else {
-                        let r = part
-                            .radius
-                            .unwrap_or_else(|| if part.size[0] > 0.0 { part.size[0] * 0.5 } else { 0.28 });
-                        pb.add_frustum_z([part.pos[0], part.pos[1]], part.pos[2], part.pos[2] + h, r, 0.0, n, color, rough, emit);
+                        let r =
+                            part.radius.unwrap_or_else(|| if part.size[0] > 0.0 { part.size[0] * 0.5 } else { 0.28 });
+                        pb.add_frustum_z(
+                            [part.pos[0], part.pos[1]],
+                            part.pos[2],
+                            part.pos[2] + h,
+                            r,
+                            0.0,
+                            n,
+                            color,
+                            rough,
+                            emit,
+                        );
                     }
                 }
                 _ => {
                     // "capsule" | "beam" | "pipe"
-                    let r = part
-                        .radius
-                        .unwrap_or_else(|| if part.size[0] > 0.0 { part.size[0] } else { 0.05 });
+                    let r = part.radius.unwrap_or_else(|| if part.size[0] > 0.0 { part.size[0] } else { 0.05 });
                     let p0 = part.pos;
                     let p1 = part.pos2.unwrap_or([
                         p0[0],
@@ -977,11 +1069,7 @@ impl MeshRecipe {
             pb.set_texture(crate::bvh::NO_MESH_TEX);
         }
 
-        let parts = builders
-            .into_iter()
-            .map(PartBuilder::finish)
-            .filter(|p| !p.tris.is_empty())
-            .collect::<Vec<_>>();
+        let parts = builders.into_iter().map(PartBuilder::finish).filter(|p| !p.tris.is_empty()).collect::<Vec<_>>();
         if parts.is_empty() {
             return Err(format!("mesh recipe '{slug}' produced zero triangles"));
         }
@@ -1103,8 +1191,22 @@ fn add_cylinder_y(
             rough,
             emit,
         );
-        pb.add_tri_uv([[cx, y1, cz], p11, p01], [[0.5, 0.5], cap(c1, s1), cap(c0, s0)], [0.0, 1.0, 0.0], color, rough, emit);
-        pb.add_tri_uv([[cx, y0, cz], p00, p10], [[0.5, 0.5], cap(c0, s0), cap(c1, s1)], [0.0, -1.0, 0.0], color, rough, emit);
+        pb.add_tri_uv(
+            [[cx, y1, cz], p11, p01],
+            [[0.5, 0.5], cap(c1, s1), cap(c0, s0)],
+            [0.0, 1.0, 0.0],
+            color,
+            rough,
+            emit,
+        );
+        pb.add_tri_uv(
+            [[cx, y0, cz], p00, p10],
+            [[0.5, 0.5], cap(c0, s0), cap(c1, s1)],
+            [0.0, -1.0, 0.0],
+            color,
+            rough,
+            emit,
+        );
     }
 }
 
@@ -1151,14 +1253,7 @@ fn add_capsule_segment(
         let q10 = [p0[0] + dir1[0] * radius, p0[1] + dir1[1] * radius, p0[2] + dir1[2] * radius];
         let q11 = [p1[0] + dir1[0] * radius, p1[1] + dir1[1] * radius, p1[2] + dir1[2] * radius];
         let q01 = [p1[0] + dir0[0] * radius, p1[1] + dir0[1] * radius, p1[2] + dir0[2] * radius];
-        pb.add_quad_uv(
-            [q00, q10, q11, q01],
-            [[t0, 0.0], [t1, 0.0], [t1, 1.0], [t0, 1.0]],
-            n,
-            color,
-            rough,
-            emit,
-        );
+        pb.add_quad_uv([q00, q10, q11, q01], [[t0, 0.0], [t1, 0.0], [t1, 1.0], [t0, 1.0]], n, color, rough, emit);
     }
     pb.add_uv_sphere(p0, radius, 5, n_sides, color, rough, emit);
     pb.add_uv_sphere(p1, radius, 5, n_sides, color, rough, emit);
@@ -1269,13 +1364,7 @@ pub fn mesh_recipe_from_template(
             visor.size = [0.04, 0.11, 0.045];
             p.push(visor);
 
-            (
-                "npcs",
-                0.92,
-                format!("Custom articulated animated NPC '{title}'"),
-                nodes,
-                p,
-            )
+            ("npcs", 0.92, format!("Custom articulated animated NPC '{title}'"), nodes, p)
         }
         "vehicle" | "craft" | "ship" => {
             let nodes = vec![MeshNodeRecipe {
@@ -1323,13 +1412,7 @@ pub fn mesh_recipe_from_template(
                 glow.radius = Some(0.07);
                 p.push(glow);
             }
-            (
-                "vehicles",
-                0.78,
-                format!("Custom hovering craft vehicle '{title}'"),
-                nodes,
-                p,
-            )
+            ("vehicles", 0.78, format!("Custom hovering craft vehicle '{title}'"), nodes, p)
         }
         "weapon" | "blade" | "gear" => {
             let nodes = vec![MeshNodeRecipe {
@@ -1367,13 +1450,7 @@ pub fn mesh_recipe_from_template(
             blade.sides = Some(4);
             p.push(blade);
 
-            (
-                "weapons",
-                0.82,
-                format!("Custom energy weapon / relic '{title}'"),
-                nodes,
-                p,
-            )
+            ("weapons", 0.82, format!("Custom energy weapon / relic '{title}'"), nodes, p)
         }
         "tree" | "plant" | "flora" => {
             let mut p = Vec::new();
@@ -1397,13 +1474,7 @@ pub fn mesh_recipe_from_template(
                 tier.sides = Some(9);
                 p.push(tier);
             }
-            (
-                "nature",
-                1.42,
-                format!("Custom botanical tree '{title}'"),
-                Vec::new(),
-                p,
-            )
+            ("nature", 1.42, format!("Custom botanical tree '{title}'"), Vec::new(), p)
         }
         "crystal" | "gem" | "artifact" => {
             let nodes = vec![MeshNodeRecipe {
@@ -1445,13 +1516,7 @@ pub fn mesh_recipe_from_template(
             ring.radius_top = Some(0.024);
             p.push(ring);
 
-            (
-                "fantasy",
-                0.92,
-                format!("Custom luminescent crystal artifact '{title}'"),
-                nodes,
-                p,
-            )
+            ("fantasy", 0.92, format!("Custom luminescent crystal artifact '{title}'"), nodes, p)
         }
         "pillar" | "column" | "arch" => {
             let mut p = Vec::new();
@@ -1485,13 +1550,7 @@ pub fn mesh_recipe_from_template(
             cap.size = [0.54, 0.54, 0.14];
             p.push(cap);
 
-            (
-                "architectural",
-                1.36,
-                format!("Custom classical architectural column '{title}'"),
-                Vec::new(),
-                p,
-            )
+            ("architectural", 1.36, format!("Custom classical architectural column '{title}'"), Vec::new(), p)
         }
         "creature" | "pet" | "beast" => {
             let nodes = vec![MeshNodeRecipe {
@@ -1533,13 +1592,7 @@ pub fn mesh_recipe_from_template(
             visor.size = [0.03, 0.11, 0.05];
             p.push(visor);
 
-            (
-                "npcs",
-                0.62,
-                format!("Custom articulated companion creature '{title}'"),
-                nodes,
-                p,
-            )
+            ("npcs", 0.62, format!("Custom articulated companion creature '{title}'"), nodes, p)
         }
         _ => {
             // Default `"prop"` — versatile glowing kinetic pedestal / device
@@ -1578,13 +1631,7 @@ pub fn mesh_recipe_from_template(
             ring.radius_top = Some(0.022);
             p.push(ring);
 
-            (
-                "custom",
-                0.86,
-                format!("Custom interactive 3D prop '{title}'"),
-                nodes,
-                p,
-            )
+            ("custom", 0.86, format!("Custom interactive 3D prop '{title}'"), nodes, p)
         }
     };
 
@@ -1661,27 +1708,18 @@ pub const UNBOUND_MATERIAL_ID: u8 = 254;
 /// Resolve an `--override` slot name: it must be one of the built-in material slugs.
 pub fn resolve_override_slot(slot: &str) -> Result<(String, u8), String> {
     let s = sanitize_slug(slot)?;
-    builtin_material_defs()
-        .into_iter()
-        .find(|m| m.slug == s)
-        .map(|m| (m.slug, m.id))
-        .ok_or_else(|| {
-            format!(
-                "unknown material slot '{slot}' for --override (valid: {})",
-                builtin_ids(BuiltinKind::Material).join(", ")
-            )
-        })
+    builtin_material_defs().into_iter().find(|m| m.slug == s).map(|m| (m.slug, m.id)).ok_or_else(|| {
+        format!(
+            "unknown material slot '{slot}' for --override (valid: {})",
+            builtin_ids(BuiltinKind::Material).join(", ")
+        )
+    })
 }
 
 /// Write `textures/custom/<slot>.toml` (source and emissive of a GPU slot override). Starts from
 /// the existing file when it parses, so fields set by hand there (`scale`) are kept; keys that
 /// are not fields of [`crate::starter::CustomSlotMeta`], and comments, are not.
-fn write_custom_slot_meta(
-    custom_dir: &Path,
-    slot: &str,
-    source: &str,
-    emissive: [f32; 3],
-) -> Result<(), String> {
+fn write_custom_slot_meta(custom_dir: &Path, slot: &str, source: &str, emissive: [f32; 3]) -> Result<(), String> {
     let path = custom_dir.join(format!("{slot}.toml"));
     let mut meta = fs::read_to_string(&path)
         .ok()
@@ -1849,9 +1887,7 @@ fn recipe_texel(pat: &str, scale: f32, period: i32, seed: u32, u: f32, v: f32) -
             let w = ((r1 + r2) * 0.25 + 0.5).clamp(0.0, 1.0);
             (w, 0.45 + w * 0.35, 0.96, -0.05, 0.0, w * 0.15)
         }
-        "organic" | "stone" => {
-            (fbm, 0.30 + fbm * 0.62, 0.72 + fbm * 0.28, (fbm - 0.5) * 0.18, 0.0, 0.0)
-        }
+        "organic" | "stone" => (fbm, 0.30 + fbm * 0.62, 0.72 + fbm * 0.28, (fbm - 0.5) * 0.18, 0.0, 0.0),
         _ => (fbm, 0.40 + fbm * 0.45, 0.85 + fbm * 0.15, 0.0, 0.0, 0.0),
     }
 }
@@ -1960,12 +1996,8 @@ fn write_png_rgba(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(
     let mut enc = png::Encoder::new(file, width, height);
     enc.set_color(png::ColorType::Rgba);
     enc.set_depth(png::BitDepth::Eight);
-    let mut writer = enc
-        .write_header()
-        .map_err(|e| format!("png header '{}': {e}", path.display()))?;
-    writer
-        .write_image_data(rgba)
-        .map_err(|e| format!("png data '{}': {e}", path.display()))
+    let mut writer = enc.write_header().map_err(|e| format!("png header '{}': {e}", path.display()))?;
+    writer.write_image_data(rgba).map_err(|e| format!("png data '{}': {e}", path.display()))
 }
 
 /// Which GPU slot a forged material overrides: the explicit `override_slot`, or its own slug when
@@ -1993,10 +2025,7 @@ fn material_override_target(
 /// material, a slug that is a built-in material without `replace_builtin`, or an unreadable
 /// catalog. When overriding, the maps and `textures/custom/<slot>.toml` (with the recipe's
 /// emissive colour; the ORM alpha holds the emission mask) are written for the GPU.
-pub fn build_material_recipe(
-    assets_dir: &Path,
-    recipe: &MaterialRecipe,
-) -> Result<ForgedPbrOutput, String> {
+pub fn build_material_recipe(assets_dir: &Path, recipe: &MaterialRecipe) -> Result<ForgedPbrOutput, String> {
     let slug = sanitize_slug(&recipe.slug)?;
     let target = material_override_target(&slug, recipe.override_slot.as_deref(), recipe.replace_builtin)?;
     ensure_catalogs_readable(assets_dir)?;
@@ -2046,11 +2075,8 @@ pub fn build_material_recipe(
         orm_map: format!("textures/{slug}_orm.png"),
     };
     let material_toml_path = mats_dir.join(format!("{slug}.toml"));
-    fs::write(
-        &material_toml_path,
-        toml::to_string_pretty(&def).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
+    fs::write(&material_toml_path, toml::to_string_pretty(&def).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
 
     // If overriding a GPU material slot (0..127), write into `assets/textures/custom/<slot>_*.png`!
     if let Some((slot, _)) = &target {
@@ -2102,11 +2128,8 @@ pub fn import_image_as_pbr(
     let clean_slug = sanitize_slug(slug)?;
     let target = material_override_target(&clean_slug, override_slot, force)?;
     ensure_catalogs_readable(assets_dir)?;
-    let img = image::open(image_path)
-        .map_err(|e| format!("failed to open image '{}': {e}", image_path.display()))?;
-    let resized = img
-        .resize_exact(256, 256, image::imageops::FilterType::Triangle)
-        .to_rgba8();
+    let img = image::open(image_path).map_err(|e| format!("failed to open image '{}': {e}", image_path.display()))?;
+    let resized = img.resize_exact(256, 256, image::imageops::FilterType::Triangle).to_rgba8();
     let mut albedo = resized.into_raw();
     for px in albedo.as_chunks_mut::<4>().0 {
         px[0] = srgb8_to_linear8(px[0]);
@@ -2170,11 +2193,8 @@ pub fn import_image_as_pbr(
         orm_map: format!("textures/{clean_slug}_orm.png"),
     };
     let material_toml_path = mats_dir.join(format!("{clean_slug}.toml"));
-    fs::write(
-        &material_toml_path,
-        toml::to_string_pretty(&def).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
+    fs::write(&material_toml_path, toml::to_string_pretty(&def).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
     upsert_material_in_manifest(assets_dir, &def)?;
 
     Ok(ForgedPbrOutput {
@@ -2235,16 +2255,36 @@ pub struct SfxRecipe {
     pub replace_builtin: bool,
 }
 
-fn default_bus_sfx() -> String { "sfx".into() }
-fn default_sfx_dur() -> f32 { 0.45 }
-fn default_wave_sine() -> String { "sine".into() }
-fn default_freq_start() -> f32 { 440.0 }
-fn default_freq_end() -> f32 { 220.0 }
-fn default_h2() -> f32 { 0.25 }
-fn default_h3() -> f32 { 0.10 }
-fn default_attack() -> f32 { 0.01 }
-fn default_decay() -> f32 { 5.5 }
-fn default_gain() -> f32 { 0.72 }
+fn default_bus_sfx() -> String {
+    "sfx".into()
+}
+fn default_sfx_dur() -> f32 {
+    0.45
+}
+fn default_wave_sine() -> String {
+    "sine".into()
+}
+fn default_freq_start() -> f32 {
+    440.0
+}
+fn default_freq_end() -> f32 {
+    220.0
+}
+fn default_h2() -> f32 {
+    0.25
+}
+fn default_h3() -> f32 {
+    0.10
+}
+fn default_attack() -> f32 {
+    0.01
+}
+fn default_decay() -> f32 {
+    5.5
+}
+fn default_gain() -> f32 {
+    0.72
+}
 
 /// Generate a curated [`SfxRecipe`] from 10 instant presets:
 /// `"laser"`, `"explosion"`, `"jump"`, `"chime"`, `"footstep"`, `"portal"`, `"impact"`, `"whoosh"`, `"voice"`, `"ambient"`.
@@ -2259,92 +2299,235 @@ pub fn sfx_recipe_from_preset(
     let preset = choose("SFX preset", preset, SFX_PRESETS)?;
     let mut r = match preset.as_str() {
         "laser" | "plasma" | "zap" => SfxRecipe {
-            id: id.clone(), bus: "sfx".into(), category: "combat".into(),
+            id: id.clone(),
+            bus: "sfx".into(),
+            category: "combat".into(),
             description: format!("High-energy laser bolt '{title}'"),
-            duration_secs: 0.34, looping: false, waveform: "saw".into(),
-            freq_start: 1180.0, freq_end: 170.0, harmonic2: 0.35, harmonic3: 0.18,
-            noise_mix: 0.12, attack_secs: 0.005, decay_rate: 8.5, vibrato_hz: 24.0,
-            vibrato_depth: 0.04, gain: 0.75, seed: 101, replace_builtin: false,
+            duration_secs: 0.34,
+            looping: false,
+            waveform: "saw".into(),
+            freq_start: 1180.0,
+            freq_end: 170.0,
+            harmonic2: 0.35,
+            harmonic3: 0.18,
+            noise_mix: 0.12,
+            attack_secs: 0.005,
+            decay_rate: 8.5,
+            vibrato_hz: 24.0,
+            vibrato_depth: 0.04,
+            gain: 0.75,
+            seed: 101,
+            replace_builtin: false,
         },
         "explosion" | "boom" | "blast" => SfxRecipe {
-            id: id.clone(), bus: "sfx".into(), category: "combat".into(),
+            id: id.clone(),
+            bus: "sfx".into(),
+            category: "combat".into(),
             description: format!("Sub-bass explosion shockwave '{title}'"),
-            duration_secs: 0.95, looping: false, waveform: "noise".into(),
-            freq_start: 120.0, freq_end: 34.0, harmonic2: 0.45, harmonic3: 0.20,
-            noise_mix: 0.78, attack_secs: 0.008, decay_rate: 3.4, vibrato_hz: 8.0,
-            vibrato_depth: 0.08, gain: 0.85, seed: 202, replace_builtin: false,
+            duration_secs: 0.95,
+            looping: false,
+            waveform: "noise".into(),
+            freq_start: 120.0,
+            freq_end: 34.0,
+            harmonic2: 0.45,
+            harmonic3: 0.20,
+            noise_mix: 0.78,
+            attack_secs: 0.008,
+            decay_rate: 3.4,
+            vibrato_hz: 8.0,
+            vibrato_depth: 0.08,
+            gain: 0.85,
+            seed: 202,
+            replace_builtin: false,
         },
         "jump" | "boing" | "bounce" => SfxRecipe {
-            id: id.clone(), bus: "sfx".into(), category: "physics".into(),
+            id: id.clone(),
+            bus: "sfx".into(),
+            category: "physics".into(),
             description: format!("Kinetic upward jump boost '{title}'"),
-            duration_secs: 0.38, looping: false, waveform: "triangle".into(),
-            freq_start: 180.0, freq_end: 660.0, harmonic2: 0.30, harmonic3: 0.12,
-            noise_mix: 0.06, attack_secs: 0.01, decay_rate: 5.5, vibrato_hz: 16.0,
-            vibrato_depth: 0.05, gain: 0.72, seed: 303, replace_builtin: false,
+            duration_secs: 0.38,
+            looping: false,
+            waveform: "triangle".into(),
+            freq_start: 180.0,
+            freq_end: 660.0,
+            harmonic2: 0.30,
+            harmonic3: 0.12,
+            noise_mix: 0.06,
+            attack_secs: 0.01,
+            decay_rate: 5.5,
+            vibrato_hz: 16.0,
+            vibrato_depth: 0.05,
+            gain: 0.72,
+            seed: 303,
+            replace_builtin: false,
         },
         "chime" | "ui" | "pickup" => SfxRecipe {
-            id: id.clone(), bus: "ui".into(), category: "ui".into(),
+            id: id.clone(),
+            bus: "ui".into(),
+            category: "ui".into(),
             description: format!("Crystalline harmonic pickup chime '{title}'"),
-            duration_secs: 0.58, looping: false, waveform: "bell".into(),
-            freq_start: 660.0, freq_end: 990.0, harmonic2: 0.42, harmonic3: 0.26,
-            noise_mix: 0.0, attack_secs: 0.008, decay_rate: 4.8, vibrato_hz: 5.5,
-            vibrato_depth: 0.015, gain: 0.68, seed: 404, replace_builtin: false,
+            duration_secs: 0.58,
+            looping: false,
+            waveform: "bell".into(),
+            freq_start: 660.0,
+            freq_end: 990.0,
+            harmonic2: 0.42,
+            harmonic3: 0.26,
+            noise_mix: 0.0,
+            attack_secs: 0.008,
+            decay_rate: 4.8,
+            vibrato_hz: 5.5,
+            vibrato_depth: 0.015,
+            gain: 0.68,
+            seed: 404,
+            replace_builtin: false,
         },
         "footstep" | "step" => SfxRecipe {
-            id: id.clone(), bus: "sfx".into(), category: "footstep".into(),
+            id: id.clone(),
+            bus: "sfx".into(),
+            category: "footstep".into(),
             description: format!("Crisp surface footstep impact '{title}'"),
-            duration_secs: 0.20, looping: false, waveform: "noise".into(),
-            freq_start: 185.0, freq_end: 72.0, harmonic2: 0.20, harmonic3: 0.08,
-            noise_mix: 0.62, attack_secs: 0.004, decay_rate: 16.0, vibrato_hz: 0.0,
-            vibrato_depth: 0.0, gain: 0.65, seed: 505, replace_builtin: false,
+            duration_secs: 0.20,
+            looping: false,
+            waveform: "noise".into(),
+            freq_start: 185.0,
+            freq_end: 72.0,
+            harmonic2: 0.20,
+            harmonic3: 0.08,
+            noise_mix: 0.62,
+            attack_secs: 0.004,
+            decay_rate: 16.0,
+            vibrato_hz: 0.0,
+            vibrato_depth: 0.0,
+            gain: 0.65,
+            seed: 505,
+            replace_builtin: false,
         },
         "portal" | "warp" | "magic" => SfxRecipe {
-            id: id.clone(), bus: "sfx".into(), category: "portal".into(),
+            id: id.clone(),
+            bus: "sfx".into(),
+            category: "portal".into(),
             description: format!("Shimmering dimensional portal warp '{title}'"),
-            duration_secs: 0.85, looping: false, waveform: "bell".into(),
-            freq_start: 260.0, freq_end: 780.0, harmonic2: 0.52, harmonic3: 0.34,
-            noise_mix: 0.14, attack_secs: 0.05, decay_rate: 2.6, vibrato_hz: 9.0,
-            vibrato_depth: 0.09, gain: 0.72, seed: 606, replace_builtin: false,
+            duration_secs: 0.85,
+            looping: false,
+            waveform: "bell".into(),
+            freq_start: 260.0,
+            freq_end: 780.0,
+            harmonic2: 0.52,
+            harmonic3: 0.34,
+            noise_mix: 0.14,
+            attack_secs: 0.05,
+            decay_rate: 2.6,
+            vibrato_hz: 9.0,
+            vibrato_depth: 0.09,
+            gain: 0.72,
+            seed: 606,
+            replace_builtin: false,
         },
         "impact" | "hit" | "smash" => SfxRecipe {
-            id: id.clone(), bus: "sfx".into(), category: "physics".into(),
+            id: id.clone(),
+            bus: "sfx".into(),
+            category: "physics".into(),
             description: format!("Solid rigid-body collision thud '{title}'"),
-            duration_secs: 0.32, looping: false, waveform: "triangle".into(),
-            freq_start: 210.0, freq_end: 65.0, harmonic2: 0.32, harmonic3: 0.15,
-            noise_mix: 0.48, attack_secs: 0.004, decay_rate: 10.5, vibrato_hz: 0.0,
-            vibrato_depth: 0.0, gain: 0.78, seed: 707, replace_builtin: false,
+            duration_secs: 0.32,
+            looping: false,
+            waveform: "triangle".into(),
+            freq_start: 210.0,
+            freq_end: 65.0,
+            harmonic2: 0.32,
+            harmonic3: 0.15,
+            noise_mix: 0.48,
+            attack_secs: 0.004,
+            decay_rate: 10.5,
+            vibrato_hz: 0.0,
+            vibrato_depth: 0.0,
+            gain: 0.78,
+            seed: 707,
+            replace_builtin: false,
         },
         "whoosh" | "wind" | "swipe" => SfxRecipe {
-            id: id.clone(), bus: "sfx".into(), category: "physics".into(),
+            id: id.clone(),
+            bus: "sfx".into(),
+            category: "physics".into(),
             description: format!("Aerodynamic motion whoosh '{title}'"),
-            duration_secs: 0.48, looping: false, waveform: "noise".into(),
-            freq_start: 280.0, freq_end: 540.0, harmonic2: 0.15, harmonic3: 0.05,
-            noise_mix: 0.82, attack_secs: 0.12, decay_rate: 4.5, vibrato_hz: 4.0,
-            vibrato_depth: 0.10, gain: 0.68, seed: 808, replace_builtin: false,
+            duration_secs: 0.48,
+            looping: false,
+            waveform: "noise".into(),
+            freq_start: 280.0,
+            freq_end: 540.0,
+            harmonic2: 0.15,
+            harmonic3: 0.05,
+            noise_mix: 0.82,
+            attack_secs: 0.12,
+            decay_rate: 4.5,
+            vibrato_hz: 4.0,
+            vibrato_depth: 0.10,
+            gain: 0.68,
+            seed: 808,
+            replace_builtin: false,
         },
         "voice" | "npc" | "talk" => SfxRecipe {
-            id: id.clone(), bus: "sfx".into(), category: "npc".into(),
+            id: id.clone(),
+            bus: "sfx".into(),
+            category: "npc".into(),
             description: format!("Synthesized expressive NPC voice '{title}'"),
-            duration_secs: 0.36, looping: false, waveform: "triangle".into(),
-            freq_start: 310.0, freq_end: 390.0, harmonic2: 0.48, harmonic3: 0.25,
-            noise_mix: 0.05, attack_secs: 0.02, decay_rate: 4.2, vibrato_hz: 11.0,
-            vibrato_depth: 0.07, gain: 0.66, seed: 909, replace_builtin: false,
+            duration_secs: 0.36,
+            looping: false,
+            waveform: "triangle".into(),
+            freq_start: 310.0,
+            freq_end: 390.0,
+            harmonic2: 0.48,
+            harmonic3: 0.25,
+            noise_mix: 0.05,
+            attack_secs: 0.02,
+            decay_rate: 4.2,
+            vibrato_hz: 11.0,
+            vibrato_depth: 0.07,
+            gain: 0.66,
+            seed: 909,
+            replace_builtin: false,
         },
         "ambient" | "drone" | "loop" => SfxRecipe {
-            id: id.clone(), bus: "ambience".into(), category: "environment".into(),
+            id: id.clone(),
+            bus: "ambience".into(),
+            category: "environment".into(),
             description: format!("Seamless looping ambient bed '{title}'"),
-            duration_secs: 2.0, looping: true, waveform: "sine".into(),
-            freq_start: 110.0, freq_end: 110.0, harmonic2: 0.35, harmonic3: 0.22,
-            noise_mix: 0.22, attack_secs: 0.05, decay_rate: 0.0, vibrato_hz: 0.5,
-            vibrato_depth: 0.04, gain: 0.48, seed: 1010, replace_builtin: false,
+            duration_secs: 2.0,
+            looping: true,
+            waveform: "sine".into(),
+            freq_start: 110.0,
+            freq_end: 110.0,
+            harmonic2: 0.35,
+            harmonic3: 0.22,
+            noise_mix: 0.22,
+            attack_secs: 0.05,
+            decay_rate: 0.0,
+            vibrato_hz: 0.5,
+            vibrato_depth: 0.04,
+            gain: 0.48,
+            seed: 1010,
+            replace_builtin: false,
         },
         _ => SfxRecipe {
-            id: id.clone(), bus: "sfx".into(), category: "custom".into(),
+            id: id.clone(),
+            bus: "sfx".into(),
+            category: "custom".into(),
             description: format!("Custom synthesized SFX '{title}'"),
-            duration_secs: 0.45, looping: false, waveform: "sine".into(),
-            freq_start: 520.0, freq_end: 260.0, harmonic2: 0.28, harmonic3: 0.12,
-            noise_mix: 0.10, attack_secs: 0.01, decay_rate: 6.0, vibrato_hz: 6.0,
-            vibrato_depth: 0.02, gain: 0.72, seed: 42, replace_builtin: false,
+            duration_secs: 0.45,
+            looping: false,
+            waveform: "sine".into(),
+            freq_start: 520.0,
+            freq_end: 260.0,
+            harmonic2: 0.28,
+            harmonic3: 0.12,
+            noise_mix: 0.10,
+            attack_secs: 0.01,
+            decay_rate: 6.0,
+            vibrato_hz: 6.0,
+            vibrato_depth: 0.02,
+            gain: 0.72,
+            seed: 42,
+            replace_builtin: false,
         },
     };
     if let Some(f) = freq_override {
@@ -2361,7 +2544,13 @@ pub fn sfx_recipe_from_preset(
 fn synth_osc(wave: &str, phase: f32) -> f32 {
     let p = phase.rem_euclid(TAU);
     match wave {
-        "square" => if p < PI { 1.0 } else { -1.0 },
+        "square" => {
+            if p < PI {
+                1.0
+            } else {
+                -1.0
+            }
+        }
         "saw" => (p / PI) - 1.0,
         "triangle" => 1.0 - 4.0 * ((p / TAU) - 0.5).abs(),
         "bell" => p.sin() * 0.65 + (p * 2.756).sin() * 0.25 + (p * 5.404).sin() * 0.10,
@@ -2461,11 +2650,7 @@ pub fn build_sfx_recipe(assets_dir: &Path, recipe: &SfxRecipe) -> Result<(PathBu
     fs::create_dir_all(&audio_dir).map_err(|e| e.to_string())?;
 
     let recipe_path = recipe_dir.join(format!("{id}.toml"));
-    fs::write(
-        &recipe_path,
-        toml::to_string_pretty(recipe).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
+    fs::write(&recipe_path, toml::to_string_pretty(recipe).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
 
     let wav_path = audio_dir.join(format!("{id}.wav"));
     let wav = encode_sfx_recipe_wav(recipe);
@@ -2477,11 +2662,7 @@ pub fn build_sfx_recipe(assets_dir: &Path, recipe: &SfxRecipe) -> Result<(PathBu
         "music" => AudioBus::Music,
         _ => AudioBus::Sfx,
     };
-    let desc = if recipe.description.trim().is_empty() {
-        title_case(&id)
-    } else {
-        recipe.description.clone()
-    };
+    let desc = if recipe.description.trim().is_empty() { title_case(&id) } else { recipe.description.clone() };
     upsert_audio_entry(
         assets_dir,
         &id,
@@ -2539,16 +2720,36 @@ pub struct MusicRecipe {
     pub replace_builtin: bool,
 }
 
-fn default_bpm() -> f32 { 116.0 }
-fn default_music_dur() -> f32 { 6.0 }
-fn default_root_midi() -> i32 { 50 }
-fn default_scale() -> String { "minor".into() }
-fn default_prog() -> Vec<i32> { vec![0, 5, 3, 4] }
-fn default_arp() -> Vec<i32> { vec![0, 2, 4, 7, 4, 2, 5, 4] }
-fn default_pad_lvl() -> f32 { 0.28 }
-fn default_bass_lvl() -> f32 { 0.30 }
-fn default_lead_lvl() -> f32 { 0.24 }
-fn default_drum_lvl() -> f32 { 0.24 }
+fn default_bpm() -> f32 {
+    116.0
+}
+fn default_music_dur() -> f32 {
+    6.0
+}
+fn default_root_midi() -> i32 {
+    50
+}
+fn default_scale() -> String {
+    "minor".into()
+}
+fn default_prog() -> Vec<i32> {
+    vec![0, 5, 3, 4]
+}
+fn default_arp() -> Vec<i32> {
+    vec![0, 2, 4, 7, 4, 2, 5, 4]
+}
+fn default_pad_lvl() -> f32 {
+    0.28
+}
+fn default_bass_lvl() -> f32 {
+    0.30
+}
+fn default_lead_lvl() -> f32 {
+    0.24
+}
+fn default_drum_lvl() -> f32 {
+    0.24
+}
 
 /// Generate a curated [`MusicRecipe`] from 8 genre moods:
 /// `"synthwave"`, `"ambient"`, `"zen"`, `"dungeon"`, `"boss"`, `"classical"`, `"cyber"`, `"ocean"`.
@@ -2564,60 +2765,140 @@ pub fn music_recipe_from_mood(
     let mood = choose("music mood", mood, MUSIC_MOODS)?;
     let mut r = match mood.as_str() {
         "ambient" | "space" => MusicRecipe {
-            id: id.clone(), category: "ambient".into(),
+            id: id.clone(),
+            category: "ambient".into(),
             description: format!("Atmospheric cosmic pad track '{title}'"),
-            bpm: 84.0, duration_secs: 6.0, root_midi: 48, scale: "dorian".into(),
-            progression: vec![0, 3, 4, 0], arp_pattern: vec![0, 4, 7, 9],
-            pad_level: 0.40, bass_level: 0.20, lead_level: 0.16, drums_level: 0.0, seed: 11, replace_builtin: false,
+            bpm: 84.0,
+            duration_secs: 6.0,
+            root_midi: 48,
+            scale: "dorian".into(),
+            progression: vec![0, 3, 4, 0],
+            arp_pattern: vec![0, 4, 7, 9],
+            pad_level: 0.40,
+            bass_level: 0.20,
+            lead_level: 0.16,
+            drums_level: 0.0,
+            seed: 11,
+            replace_builtin: false,
         },
         "zen" | "sakura" | "garden" => MusicRecipe {
-            id: id.clone(), category: "zen".into(),
+            id: id.clone(),
+            category: "zen".into(),
             description: format!("Tranquil pentatonic flute & koto track '{title}'"),
-            bpm: 80.0, duration_secs: 6.0, root_midi: 57, scale: "pentatonic".into(),
-            progression: vec![0, 2, 3, 1], arp_pattern: vec![0, 2, 4, 5, 7, 4, 2, 0],
-            pad_level: 0.32, bass_level: 0.14, lead_level: 0.30, drums_level: 0.04, seed: 22, replace_builtin: false,
+            bpm: 80.0,
+            duration_secs: 6.0,
+            root_midi: 57,
+            scale: "pentatonic".into(),
+            progression: vec![0, 2, 3, 1],
+            arp_pattern: vec![0, 2, 4, 5, 7, 4, 2, 0],
+            pad_level: 0.32,
+            bass_level: 0.14,
+            lead_level: 0.30,
+            drums_level: 0.04,
+            seed: 22,
+            replace_builtin: false,
         },
         "dungeon" | "dark" | "fantasy" => MusicRecipe {
-            id: id.clone(), category: "fantasy".into(),
+            id: id.clone(),
+            category: "fantasy".into(),
             description: format!("Modal cathedral & dungeon score '{title}'"),
-            bpm: 92.0, duration_secs: 6.0, root_midi: 45, scale: "phrygian".into(),
-            progression: vec![0, 1, 4, 0], arp_pattern: vec![0, 1, 4, 7, 4, 1],
-            pad_level: 0.38, bass_level: 0.28, lead_level: 0.22, drums_level: 0.16, seed: 33, replace_builtin: false,
+            bpm: 92.0,
+            duration_secs: 6.0,
+            root_midi: 45,
+            scale: "phrygian".into(),
+            progression: vec![0, 1, 4, 0],
+            arp_pattern: vec![0, 1, 4, 7, 4, 1],
+            pad_level: 0.38,
+            bass_level: 0.28,
+            lead_level: 0.22,
+            drums_level: 0.16,
+            seed: 33,
+            replace_builtin: false,
         },
         "boss" | "action" | "combat" => MusicRecipe {
-            id: id.clone(), category: "combat".into(),
+            id: id.clone(),
+            category: "combat".into(),
             description: format!("High-tempo boss combat overdrive '{title}'"),
-            bpm: 144.0, duration_secs: 4.8, root_midi: 46, scale: "phrygian".into(),
-            progression: vec![0, 1, 3, 4], arp_pattern: vec![0, 4, 1, 7, 0, 5, 4, 1],
-            pad_level: 0.20, bass_level: 0.38, lead_level: 0.30, drums_level: 0.42, seed: 44, replace_builtin: false,
+            bpm: 144.0,
+            duration_secs: 4.8,
+            root_midi: 46,
+            scale: "phrygian".into(),
+            progression: vec![0, 1, 3, 4],
+            arp_pattern: vec![0, 4, 1, 7, 0, 5, 4, 1],
+            pad_level: 0.20,
+            bass_level: 0.38,
+            lead_level: 0.30,
+            drums_level: 0.42,
+            seed: 44,
+            replace_builtin: false,
         },
         "classical" | "museum" => MusicRecipe {
-            id: id.clone(), category: "classical".into(),
+            id: id.clone(),
+            category: "classical".into(),
             description: format!("Baroque harpsichord arpeggio suite '{title}'"),
-            bpm: 108.0, duration_secs: 6.0, root_midi: 53, scale: "major".into(),
-            progression: vec![0, 3, 4, 0], arp_pattern: vec![0, 2, 4, 7, 9, 7, 4, 2],
-            pad_level: 0.22, bass_level: 0.22, lead_level: 0.36, drums_level: 0.0, seed: 55, replace_builtin: false,
+            bpm: 108.0,
+            duration_secs: 6.0,
+            root_midi: 53,
+            scale: "major".into(),
+            progression: vec![0, 3, 4, 0],
+            arp_pattern: vec![0, 2, 4, 7, 9, 7, 4, 2],
+            pad_level: 0.22,
+            bass_level: 0.22,
+            lead_level: 0.36,
+            drums_level: 0.0,
+            seed: 55,
+            replace_builtin: false,
         },
         "cyber" | "neon" => MusicRecipe {
-            id: id.clone(), category: "cyberpunk".into(),
+            id: id.clone(),
+            category: "cyberpunk".into(),
             description: format!("Neon-drenched cyberpunk bass groove '{title}'"),
-            bpm: 124.0, duration_secs: 6.0, root_midi: 48, scale: "minor".into(),
-            progression: vec![0, 5, 2, 6], arp_pattern: vec![0, 0, 4, 7, 2, 4, 5, 7],
-            pad_level: 0.24, bass_level: 0.36, lead_level: 0.28, drums_level: 0.34, seed: 66, replace_builtin: false,
+            bpm: 124.0,
+            duration_secs: 6.0,
+            root_midi: 48,
+            scale: "minor".into(),
+            progression: vec![0, 5, 2, 6],
+            arp_pattern: vec![0, 0, 4, 7, 2, 4, 5, 7],
+            pad_level: 0.24,
+            bass_level: 0.36,
+            lead_level: 0.28,
+            drums_level: 0.34,
+            seed: 66,
+            replace_builtin: false,
         },
         "ocean" | "desert" => MusicRecipe {
-            id: id.clone(), category: "biome".into(),
+            id: id.clone(),
+            category: "biome".into(),
             description: format!("Exotic modal world exploration theme '{title}'"),
-            bpm: 96.0, duration_secs: 6.0, root_midi: 50, scale: "hijaz".into(),
-            progression: vec![0, 1, 3, 0], arp_pattern: vec![0, 1, 3, 4, 7, 4, 3, 1],
-            pad_level: 0.34, bass_level: 0.22, lead_level: 0.28, drums_level: 0.14, seed: 77, replace_builtin: false,
+            bpm: 96.0,
+            duration_secs: 6.0,
+            root_midi: 50,
+            scale: "hijaz".into(),
+            progression: vec![0, 1, 3, 0],
+            arp_pattern: vec![0, 1, 3, 4, 7, 4, 3, 1],
+            pad_level: 0.34,
+            bass_level: 0.22,
+            lead_level: 0.28,
+            drums_level: 0.14,
+            seed: 77,
+            replace_builtin: false,
         },
         _ => MusicRecipe {
-            id: id.clone(), category: "synthwave".into(),
+            id: id.clone(),
+            category: "synthwave".into(),
             description: format!("Driving kinetic synthwave soundtrack '{title}'"),
-            bpm: 118.0, duration_secs: 6.0, root_midi: 50, scale: "minor".into(),
-            progression: vec![0, 5, 3, 4], arp_pattern: vec![0, 2, 4, 7, 4, 2, 5, 4],
-            pad_level: 0.28, bass_level: 0.32, lead_level: 0.26, drums_level: 0.28, seed: 88, replace_builtin: false,
+            bpm: 118.0,
+            duration_secs: 6.0,
+            root_midi: 50,
+            scale: "minor".into(),
+            progression: vec![0, 5, 3, 4],
+            arp_pattern: vec![0, 2, 4, 7, 4, 2, 5, 4],
+            pad_level: 0.28,
+            bass_level: 0.32,
+            lead_level: 0.26,
+            drums_level: 0.28,
+            seed: 88,
+            replace_builtin: false,
         },
     };
     if let Some(bpm) = bpm_override {
@@ -2700,24 +2981,20 @@ pub fn encode_music_recipe_wav(recipe: &MusicRecipe) -> Vec<u8> {
         // Pulsing octave bass
         let bass_hz = root_hz * 0.5;
         let bass_env = (-step_frac * 5.2).exp();
-        let bass = ((t * bass_hz * TAU).sin() * 0.75 + (t * bass_hz * 2.0 * TAU).sin() * 0.25)
-            * bass_env
-            * recipe.bass_level;
+        let bass =
+            ((t * bass_hz * TAU).sin() * 0.75 + (t * bass_hz * 2.0 * TAU).sin() * 0.25) * bass_env * recipe.bass_level;
 
         // Melodic arpeggio with stereo ping-pong
         let arp_deg = chord_deg + arp[step_i % arp.len()];
         let lead_hz = degree_to_hz(recipe.root_midi + 12, scale, arp_deg);
         let lead_env = (-step_frac * 7.5).exp();
-        let lead_sig = ((t * lead_hz * TAU).sin() * 0.7 + (t * lead_hz * 2.0 * TAU).sin() * 0.3)
-            * lead_env
-            * recipe.lead_level;
+        let lead_sig =
+            ((t * lead_hz * TAU).sin() * 0.7 + (t * lead_hz * 2.0 * TAU).sin() * 0.3) * lead_env * recipe.lead_level;
         let pan = if step_i.is_multiple_of(2) { 0.32 } else { 0.68 };
 
         // Crisp synthesized kick + hi-hat percussion
         let beat_frac = (t / beat_secs).fract();
-        let kick = (t * (130.0 * (-beat_frac * 18.0).exp() + 42.0) * TAU).sin()
-            * (-beat_frac * 12.0).exp()
-            * 0.85;
+        let kick = (t * (130.0 * (-beat_frac * 18.0).exp() + 42.0) * TAU).sin() * (-beat_frac * 12.0).exp() * 0.85;
         let hat = pseudo_noise(i as u32, recipe.seed) * (-step_frac * 28.0).exp() * 0.28;
         let drums = (kick + hat) * recipe.drums_level;
 
@@ -2746,21 +3023,13 @@ pub fn build_music_recipe(assets_dir: &Path, recipe: &MusicRecipe) -> Result<(Pa
     fs::create_dir_all(&music_dir).map_err(|e| e.to_string())?;
 
     let recipe_path = recipe_dir.join(format!("{id}.toml"));
-    fs::write(
-        &recipe_path,
-        toml::to_string_pretty(recipe).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
+    fs::write(&recipe_path, toml::to_string_pretty(recipe).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
 
     let wav_path = music_dir.join(format!("{id}.wav"));
     let wav = encode_music_recipe_wav(recipe);
     fs::write(&wav_path, wav).map_err(|e| e.to_string())?;
 
-    let desc = if recipe.description.trim().is_empty() {
-        title_case(&id)
-    } else {
-        recipe.description.clone()
-    };
+    let desc = if recipe.description.trim().is_empty() { title_case(&id) } else { recipe.description.clone() };
     upsert_audio_entry(
         assets_dir,
         &id,
@@ -2798,11 +3067,7 @@ pub fn build_mesh_recipe(assets_dir: &Path, recipe: &MeshRecipe) -> Result<(Path
     fs::create_dir_all(&meshes_dir).map_err(|e| e.to_string())?;
 
     let recipe_path = recipe_dir.join(format!("{id}.toml"));
-    fs::write(
-        &recipe_path,
-        toml::to_string_pretty(recipe).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
+    fs::write(&recipe_path, toml::to_string_pretty(recipe).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
 
     let glb_path = meshes_dir.join(format!("{id}.glb"));
     fs::write(&glb_path, &glb_bytes).map_err(|e| e.to_string())?;
@@ -2824,13 +3089,7 @@ pub fn import_mesh_file(
     target_height: f32,
     force: bool,
 ) -> Result<(PathBuf, MeshAsset), String> {
-    import_mesh_file_with_options(
-        mesh_path,
-        assets_dir,
-        slug,
-        &MeshImportOptions::target_height(target_height),
-        force,
-    )
+    import_mesh_file_with_options(mesh_path, assets_dir, slug, &MeshImportOptions::target_height(target_height), force)
 }
 
 /// Like [`import_mesh_file`], with explicit sizing and origin options. They are recorded in the
@@ -2869,23 +3128,16 @@ pub fn import_audio_file(
 ) -> Result<PathBuf, String> {
     let id = sanitize_slug(slug)?;
     check_builtin_collision(BuiltinKind::Audio, &id, force)?;
-    let ext = audio_path
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_else(|| "wav".into());
+    let ext =
+        audio_path.extension().and_then(|s| s.to_str()).map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "wav".into());
     if ext != "wav" && ext != "ogg" {
         return Err(format!("unsupported audio extension '.{ext}' (expected .wav or .ogg)"));
     }
     ensure_catalogs_readable(assets_dir)?;
     // Decode once: rejects files that are not playable and gives the real duration.
     let bytes = fs::read(audio_path).map_err(|e| format!("read '{}': {e}", audio_path.display()))?;
-    let clip = if ext == "wav" {
-        manifold_audio::decode_wav(&bytes)
-    } else {
-        manifold_audio::decode_ogg(&bytes)
-    }
-    .map_err(|e| format!("'{}' is not a playable .{ext} file: {e}", audio_path.display()))?;
+    let clip = if ext == "wav" { manifold_audio::decode_wav(&bytes) } else { manifold_audio::decode_ogg(&bytes) }
+        .map_err(|e| format!("'{}' is not a playable .{ext} file: {e}", audio_path.display()))?;
     let duration_secs = clip.duration_secs();
     let subdir = if is_music { "music" } else { "audio" };
     let target_dir = assets_dir.join(subdir);
@@ -2930,10 +3182,7 @@ pub struct NpcCreateParams {
 /// Errors: unknown `role` ([`NPC_ROLES`]) or `behavior` ([`NPC_BEHAVIORS`]); a `mesh_asset` that
 /// is neither a built-in mesh nor a `.glb`/recipe in `assets_dir`; a slug that is a built-in NPC
 /// template, or an auto rig id `npc_<slug>` that is a built-in mesh, without `force`.
-pub fn create_npc_asset(
-    assets_dir: &Path,
-    params: &NpcCreateParams,
-) -> Result<(PathBuf, Option<PathBuf>), String> {
+pub fn create_npc_asset(assets_dir: &Path, params: &NpcCreateParams) -> Result<(PathBuf, Option<PathBuf>), String> {
     let id = sanitize_slug(&params.slug)?;
     check_builtin_collision(BuiltinKind::NpcTemplate, &id, params.force)?;
     choose("NPC role", &params.role, NPC_ROLES)?;
@@ -2959,18 +3208,9 @@ pub fn create_npc_asset(
     ensure_catalogs_readable(assets_dir)?;
     let primary = parse_color(&params.primary_color)?;
     let accent = parse_color(&params.accent_color)?;
-    let name = params
-        .display_name
-        .clone()
-        .unwrap_or_else(|| title_case(&id));
-    let title = params
-        .title
-        .clone()
-        .unwrap_or_else(|| format!("{} Specialist", title_case(&params.role)));
-    let faction = params
-        .faction
-        .clone()
-        .unwrap_or_else(|| "Manifold Guild".into());
+    let name = params.display_name.clone().unwrap_or_else(|| title_case(&id));
+    let title = params.title.clone().unwrap_or_else(|| format!("{} Specialist", title_case(&params.role)));
+    let faction = params.faction.clone().unwrap_or_else(|| "Manifold Guild".into());
 
     let role = match params.role.to_ascii_lowercase().as_str() {
         "merchant" | "vendor" => NpcRole::Merchant,
@@ -2992,11 +3232,7 @@ pub fn create_npc_asset(
         "ranged" => NpcBehavior::Ranged,
         _ => NpcBehavior::Idle,
     };
-    let disposition = if matches!(role, NpcRole::Hostile) {
-        NpcDisposition::Hostile
-    } else {
-        NpcDisposition::Friendly
-    };
+    let disposition = if matches!(role, NpcRole::Hostile) { NpcDisposition::Hostile } else { NpcDisposition::Friendly };
 
     let (mesh_id, created_glb) = if let Some(m) = params.mesh_asset.as_deref()
         && !m.is_empty()
@@ -3018,9 +3254,10 @@ pub fn create_npc_asset(
         (auto_mesh, Some(glb_path))
     };
 
-    let greeting = params.greeting.clone().unwrap_or_else(|| {
-        format!("Greetings, traveler! I am {name}. Ready for your next objective?")
-    });
+    let greeting = params
+        .greeting
+        .clone()
+        .unwrap_or_else(|| format!("Greetings, traveler! I am {name}. Ready for your next objective?"));
     let quest_id = format!("quest_{id}");
 
     let template = NpcTemplateAsset {
@@ -3051,9 +3288,7 @@ pub fn create_npc_asset(
                             title: format!("{}'s Request", name),
                             objective: format!("Assist {} and explore the manifold", name),
                         },
-                        RuleAction::PlaySfx {
-                            slug: "npc_quest_accepted".into(),
-                        },
+                        RuleAction::PlaySfx { slug: "npc_quest_accepted".into() },
                     ],
                 },
                 DialogueChoiceDef {
@@ -3070,11 +3305,7 @@ pub fn create_npc_asset(
     let npcs_dir = assets_dir.join("npcs");
     fs::create_dir_all(&npcs_dir).map_err(|e| e.to_string())?;
     let npc_path = npcs_dir.join(format!("{id}.toml"));
-    fs::write(
-        &npc_path,
-        toml::to_string_pretty(&template).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
+    fs::write(&npc_path, toml::to_string_pretty(&template).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
 
     upsert_npc_in_manifest(
         assets_dir,
@@ -3108,98 +3339,97 @@ pub fn create_sky_asset(
     ensure_catalogs_readable(assets_dir)?;
     let name = title_case(&id);
 
-    let (post, mut zc, mut hc, sdir, scol, mut sint, fog_c, fog_d, lc) =
-        match mood {
-            "cyberpunk" | "neon" => (
-                PostProfile::HighContrastSciFi,
-                [0.03, 0.03, 0.12],
-                [0.24, 0.08, 0.36],
-                [0.35, 0.50, 0.79],
-                [0.52, 0.90, 1.0],
-                1.55,
-                [0.04, 0.03, 0.09],
-                0.034,
-                [0.82, 0.94, 1.0],
-            ),
-            "arctic" | "polar" => (
-                PostProfile::CinematicFilmic,
-                [0.08, 0.18, 0.38],
-                [0.56, 0.78, 0.92],
-                [0.55, 0.45, 0.70],
-                [0.92, 0.96, 1.0],
-                1.75,
-                [0.09, 0.13, 0.18],
-                0.024,
-                [0.90, 0.96, 1.0],
-            ),
-            "zen" | "sakura" => (
-                PostProfile::CleanModern,
-                [0.22, 0.36, 0.64],
-                [0.96, 0.78, 0.80],
-                [0.62, 0.44, 0.65],
-                [1.0, 0.92, 0.86],
-                1.80,
-                [0.11, 0.08, 0.09],
-                0.020,
-                [1.0, 0.95, 0.90],
-            ),
-            "volcanic" | "lava" => (
-                PostProfile::CinematicFilmic,
-                [0.14, 0.07, 0.07],
-                [0.78, 0.28, 0.10],
-                [0.68, -0.32, 0.66],
-                [1.0, 0.60, 0.30],
-                2.10,
-                [0.14, 0.06, 0.04],
-                0.045,
-                [1.0, 0.82, 0.64],
-            ),
-            "space" | "nebula" => (
-                PostProfile::HighContrastSciFi,
-                [0.01, 0.02, 0.07],
-                [0.14, 0.10, 0.34],
-                [0.35, 0.45, 0.82],
-                [0.78, 0.92, 1.0],
-                1.85,
-                [0.02, 0.03, 0.08],
-                0.018,
-                [0.88, 0.96, 1.0],
-            ),
-            "noir" | "retro" => (
-                PostProfile::RetroCamcorder,
-                [0.06, 0.07, 0.09],
-                [0.22, 0.24, 0.26],
-                [0.50, 0.50, 0.707],
-                [0.90, 0.92, 0.84],
-                1.40,
-                [0.05, 0.05, 0.05],
-                0.040,
-                [0.92, 0.94, 0.86],
-            ),
-            "tropical" | "noon" => (
-                PostProfile::CleanModern,
-                [0.07, 0.38, 0.74],
-                [0.54, 0.88, 0.94],
-                [0.30, 0.25, 0.92],
-                [1.0, 0.98, 0.90],
-                2.20,
-                [0.06, 0.11, 0.13],
-                0.014,
-                [1.0, 0.99, 0.94],
-            ),
-            _ => (
-                // Golden Sunset
-                PostProfile::CinematicFilmic,
-                [0.14, 0.20, 0.44],
-                [0.98, 0.58, 0.34],
-                [0.78, 0.32, 0.54],
-                [1.0, 0.80, 0.58],
-                2.05,
-                [0.14, 0.09, 0.08],
-                0.022,
-                [1.0, 0.88, 0.76],
-            ),
-        };
+    let (post, mut zc, mut hc, sdir, scol, mut sint, fog_c, fog_d, lc) = match mood {
+        "cyberpunk" | "neon" => (
+            PostProfile::HighContrastSciFi,
+            [0.03, 0.03, 0.12],
+            [0.24, 0.08, 0.36],
+            [0.35, 0.50, 0.79],
+            [0.52, 0.90, 1.0],
+            1.55,
+            [0.04, 0.03, 0.09],
+            0.034,
+            [0.82, 0.94, 1.0],
+        ),
+        "arctic" | "polar" => (
+            PostProfile::CinematicFilmic,
+            [0.08, 0.18, 0.38],
+            [0.56, 0.78, 0.92],
+            [0.55, 0.45, 0.70],
+            [0.92, 0.96, 1.0],
+            1.75,
+            [0.09, 0.13, 0.18],
+            0.024,
+            [0.90, 0.96, 1.0],
+        ),
+        "zen" | "sakura" => (
+            PostProfile::CleanModern,
+            [0.22, 0.36, 0.64],
+            [0.96, 0.78, 0.80],
+            [0.62, 0.44, 0.65],
+            [1.0, 0.92, 0.86],
+            1.80,
+            [0.11, 0.08, 0.09],
+            0.020,
+            [1.0, 0.95, 0.90],
+        ),
+        "volcanic" | "lava" => (
+            PostProfile::CinematicFilmic,
+            [0.14, 0.07, 0.07],
+            [0.78, 0.28, 0.10],
+            [0.68, -0.32, 0.66],
+            [1.0, 0.60, 0.30],
+            2.10,
+            [0.14, 0.06, 0.04],
+            0.045,
+            [1.0, 0.82, 0.64],
+        ),
+        "space" | "nebula" => (
+            PostProfile::HighContrastSciFi,
+            [0.01, 0.02, 0.07],
+            [0.14, 0.10, 0.34],
+            [0.35, 0.45, 0.82],
+            [0.78, 0.92, 1.0],
+            1.85,
+            [0.02, 0.03, 0.08],
+            0.018,
+            [0.88, 0.96, 1.0],
+        ),
+        "noir" | "retro" => (
+            PostProfile::RetroCamcorder,
+            [0.06, 0.07, 0.09],
+            [0.22, 0.24, 0.26],
+            [0.50, 0.50, 0.707],
+            [0.90, 0.92, 0.84],
+            1.40,
+            [0.05, 0.05, 0.05],
+            0.040,
+            [0.92, 0.94, 0.86],
+        ),
+        "tropical" | "noon" => (
+            PostProfile::CleanModern,
+            [0.07, 0.38, 0.74],
+            [0.54, 0.88, 0.94],
+            [0.30, 0.25, 0.92],
+            [1.0, 0.98, 0.90],
+            2.20,
+            [0.06, 0.11, 0.13],
+            0.014,
+            [1.0, 0.99, 0.94],
+        ),
+        _ => (
+            // Golden Sunset
+            PostProfile::CinematicFilmic,
+            [0.14, 0.20, 0.44],
+            [0.98, 0.58, 0.34],
+            [0.78, 0.32, 0.54],
+            [1.0, 0.80, 0.58],
+            2.05,
+            [0.14, 0.09, 0.08],
+            0.022,
+            [1.0, 0.88, 0.76],
+        ),
+    };
 
     if let Some(z) = zenith_override {
         let c = parse_color(z)?;
@@ -3234,8 +3464,7 @@ pub fn create_sky_asset(
     let env_dir = assets_dir.join("environments");
     fs::create_dir_all(&env_dir).map_err(|e| e.to_string())?;
     let path = env_dir.join(format!("{id}.toml"));
-    fs::write(&path, toml::to_string_pretty(&preset).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
+    fs::write(&path, toml::to_string_pretty(&preset).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
 
     upsert_env_in_manifest(
         assets_dir,
@@ -3274,45 +3503,86 @@ pub fn create_level_asset(
         _ => GeometryMode::Euclidean,
     };
 
-    let (floor_a, wall_a, floor_b, wall_b, prop_a, prop_b, post, music_track, amb_track) =
-        match theme {
-            "zen" | "garden" => (
-                "moss_velvet", "limestone_ashlar", "tatami_mat", "cherry_wood",
-                "marble_fountain_grand", "pagoda_lantern", PostProfile::CleanModern,
-                "track_zen_bamboo_flute", "ambient_zen_waterfall",
-            ),
-            "dungeon" | "fantasy" => (
-                "cobblestone", "sandstone", "basalt_rough", "rune_stone",
-                "ancient_altar", "crystal_cluster", PostProfile::CinematicFilmic,
-                "track_arcane_cathedral_choir", "ambient_dungeon_rumble",
-            ),
-            "physics" | "lab" => (
-                "titanium_hex", "scifi_hull", "quantum_lattice", "neon_violet",
-                "cargo_crate", "mech_walker", PostProfile::HighContrastSciFi,
-                "track_proving_grounds_pulse", "gravity_field_hum",
-            ),
-            "marble" | "museum" => (
-                "marble_white", "travertine", "marble_black", "gold_filigree",
-                "stone_statue", "spiral_pedestal", PostProfile::CinematicFilmic,
-                "track_marble_classical_arp", "ambient_wind_courtyard",
-            ),
-            "arctic" | "ice" => (
-                "snow_pack", "glacier_ice", "frozen_pond", "chrome_mirror_hex",
-                "campfire_pit", "ice_spire", PostProfile::CinematicFilmic,
-                "track_frozen_observatory", "ambient_arctic_wind",
-            ),
-            "backrooms" | "liminal" => (
-                "carpet", "wallpaper", "carpet", "wallpaper",
-                "crt_television", "wet_floor_sign", PostProfile::RetroCamcorder,
-                "track_liminal_tape_drone", "ambient_fluorescent_hum",
-            ),
-            _ => (
-                // "scifi" | "reactor"
-                "concrete", "scifi_hull", "diamond_plate", "neon_trim",
-                "holo_terminal", "survey_drone", PostProfile::HighContrastSciFi,
-                "track_helios_cyber_pulse", "ambient_reactor_drone",
-            ),
-        };
+    let (floor_a, wall_a, floor_b, wall_b, prop_a, prop_b, post, music_track, amb_track) = match theme {
+        "zen" | "garden" => (
+            "moss_velvet",
+            "limestone_ashlar",
+            "tatami_mat",
+            "cherry_wood",
+            "marble_fountain_grand",
+            "pagoda_lantern",
+            PostProfile::CleanModern,
+            "track_zen_bamboo_flute",
+            "ambient_zen_waterfall",
+        ),
+        "dungeon" | "fantasy" => (
+            "cobblestone",
+            "sandstone",
+            "basalt_rough",
+            "rune_stone",
+            "ancient_altar",
+            "crystal_cluster",
+            PostProfile::CinematicFilmic,
+            "track_arcane_cathedral_choir",
+            "ambient_dungeon_rumble",
+        ),
+        "physics" | "lab" => (
+            "titanium_hex",
+            "scifi_hull",
+            "quantum_lattice",
+            "neon_violet",
+            "cargo_crate",
+            "mech_walker",
+            PostProfile::HighContrastSciFi,
+            "track_proving_grounds_pulse",
+            "gravity_field_hum",
+        ),
+        "marble" | "museum" => (
+            "marble_white",
+            "travertine",
+            "marble_black",
+            "gold_filigree",
+            "stone_statue",
+            "spiral_pedestal",
+            PostProfile::CinematicFilmic,
+            "track_marble_classical_arp",
+            "ambient_wind_courtyard",
+        ),
+        "arctic" | "ice" => (
+            "snow_pack",
+            "glacier_ice",
+            "frozen_pond",
+            "chrome_mirror_hex",
+            "campfire_pit",
+            "ice_spire",
+            PostProfile::CinematicFilmic,
+            "track_frozen_observatory",
+            "ambient_arctic_wind",
+        ),
+        "backrooms" | "liminal" => (
+            "carpet",
+            "wallpaper",
+            "carpet",
+            "wallpaper",
+            "crt_television",
+            "wet_floor_sign",
+            PostProfile::RetroCamcorder,
+            "track_liminal_tape_drone",
+            "ambient_fluorescent_hum",
+        ),
+        _ => (
+            // "scifi" | "reactor"
+            "concrete",
+            "scifi_hull",
+            "diamond_plate",
+            "neon_trim",
+            "holo_terminal",
+            "survey_drone",
+            PostProfile::HighContrastSciFi,
+            "track_helios_cyber_pulse",
+            "ambient_reactor_drone",
+        ),
+    };
     let physics_theme = matches!(theme, "physics" | "lab");
 
     let open_sky = !matches!(theme, "backrooms" | "liminal");
@@ -3365,12 +3635,7 @@ pub fn create_level_asset(
         fog_color: [0.05, 0.07, 0.10],
         fog_density: 0.020,
         light_color: [0.95, 0.97, 1.0],
-        spawn: RoomPoseBlueprint {
-            room: "main_hall".into(),
-            x: 1.5,
-            y: 1.5,
-            yaw_deg: 35.0,
-        },
+        spawn: RoomPoseBlueprint { room: "main_hall".into(), x: 1.5, y: 1.5, yaw_deg: 35.0 },
         rooms: vec![
             RoomBlueprint {
                 id: "main_hall".into(),
@@ -3416,12 +3681,7 @@ pub fn create_level_asset(
         signs: vec![],
         showcases: vec![ShowcaseBlueprint {
             name: "hero".into(),
-            pose: RoomPoseBlueprint {
-                room: "main_hall".into(),
-                x: 1.3,
-                y: 1.3,
-                yaw_deg: 35.0,
-            },
+            pose: RoomPoseBlueprint { room: "main_hall".into(), x: 1.3, y: 1.3, yaw_deg: 35.0 },
         }],
         actors: vec![
             BlueprintActorDef {
@@ -3481,7 +3741,9 @@ pub fn create_level_asset(
             greeting: format!("Welcome to {title}! Edit assets/levels/{id}.toml and press F8 to hot-reload live."),
             dialogue: vec![DialogueNodeDef {
                 id: "root".into(),
-                text: format!("Explore the eastern vault chamber or customize rooms, [[force_fields]], [[constraints]], and [[npcs]] in assets/levels/{id}.toml."),
+                text: format!(
+                    "Explore the eastern vault chamber or customize rooms, [[force_fields]], [[constraints]], and [[npcs]] in assets/levels/{id}.toml."
+                ),
                 choices: vec![DialogueChoiceDef {
                     label: "Got it — let's build!".into(),
                     next_node: None,
@@ -3594,16 +3856,14 @@ pub struct ForgeBuildSummary {
 pub fn build_recipes(assets_dir: &Path, single_path: Option<&Path>) -> Result<ForgeBuildSummary, String> {
     let mut sum = ForgeBuildSummary::default();
     if let Some(path) = single_path {
-        let raw = fs::read_to_string(path)
-            .map_err(|e| format!("read recipe '{}': {e}", path.display()))?;
+        let raw = fs::read_to_string(path).map_err(|e| format!("read recipe '{}': {e}", path.display()))?;
         let path_str = path.to_string_lossy().to_ascii_lowercase();
         if path_str.contains("mesh") || raw.contains("[[parts]]") {
             let r: MeshRecipe = toml::from_str(&raw).map_err(|e| format!("mesh recipe: {e}"))?;
             let (_, _, asset) = build_mesh_recipe(assets_dir, &r)?;
             sum.meshes_built.push(asset.id);
         } else if path_str.contains("material") || raw.contains("base_color") {
-            let r: MaterialRecipe =
-                toml::from_str(&raw).map_err(|e| format!("material recipe: {e}"))?;
+            let r: MaterialRecipe = toml::from_str(&raw).map_err(|e| format!("material recipe: {e}"))?;
             let out = build_material_recipe(assets_dir, &r)?;
             sum.materials_built.push(out.slug);
         } else if path_str.contains("music") || raw.contains("progression") {
@@ -3626,37 +3886,33 @@ pub fn build_recipes(assets_dir: &Path, single_path: Option<&Path>) -> Result<Fo
     ] {
         let dir = assets_dir.join(subdir);
         let Ok(rd) = fs::read_dir(&dir) else { continue };
-        let mut files: Vec<PathBuf> = rd
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("toml"))
-            .collect();
+        let mut files: Vec<PathBuf> =
+            rd.flatten().map(|e| e.path()).filter(|p| p.extension().and_then(|s| s.to_str()) == Some("toml")).collect();
         files.sort();
         for p in files {
-            let raw = fs::read_to_string(&p)
-                .map_err(|e| format!("read '{}': {e}", p.display()))?;
+            let raw = fs::read_to_string(&p).map_err(|e| format!("read '{}': {e}", p.display()))?;
             match kind {
                 "mesh" => {
-                    let r: MeshRecipe = toml::from_str(&raw)
-                        .map_err(|e| format!("parse mesh recipe '{}': {e}", p.display()))?;
+                    let r: MeshRecipe =
+                        toml::from_str(&raw).map_err(|e| format!("parse mesh recipe '{}': {e}", p.display()))?;
                     let (_, _, asset) = build_mesh_recipe(assets_dir, &r)?;
                     sum.meshes_built.push(asset.id);
                 }
                 "material" => {
-                    let r: MaterialRecipe = toml::from_str(&raw)
-                        .map_err(|e| format!("parse material recipe '{}': {e}", p.display()))?;
+                    let r: MaterialRecipe =
+                        toml::from_str(&raw).map_err(|e| format!("parse material recipe '{}': {e}", p.display()))?;
                     let out = build_material_recipe(assets_dir, &r)?;
                     sum.materials_built.push(out.slug);
                 }
                 "sfx" => {
-                    let r: SfxRecipe = toml::from_str(&raw)
-                        .map_err(|e| format!("parse sfx recipe '{}': {e}", p.display()))?;
+                    let r: SfxRecipe =
+                        toml::from_str(&raw).map_err(|e| format!("parse sfx recipe '{}': {e}", p.display()))?;
                     let _ = build_sfx_recipe(assets_dir, &r)?;
                     sum.sfx_built.push(r.id);
                 }
                 "music" => {
-                    let r: MusicRecipe = toml::from_str(&raw)
-                        .map_err(|e| format!("parse music recipe '{}': {e}", p.display()))?;
+                    let r: MusicRecipe =
+                        toml::from_str(&raw).map_err(|e| format!("parse music recipe '{}': {e}", p.display()))?;
                     let _ = build_music_recipe(assets_dir, &r)?;
                     sum.music_built.push(r.id);
                 }
@@ -3713,10 +3969,7 @@ pub fn studio_preview_blueprint(mesh_id: Option<&str>, material_slug: Option<&st
     }
 
     LevelBlueprint {
-        name: format!(
-            "Manifold Asset Studio Preview — {}",
-            mesh_id.or(material_slug).unwrap_or("Asset")
-        ),
+        name: format!("Manifold Asset Studio Preview — {}", mesh_id.or(material_slug).unwrap_or("Asset")),
         geometry_mode: GeometryMode::Euclidean,
         seed: 777,
         unit_meters: 2.0,
@@ -3732,12 +3985,7 @@ pub fn studio_preview_blueprint(mesh_id: Option<&str>, material_slug: Option<&st
         fog_color: [0.03, 0.05, 0.08],
         fog_density: 0.010,
         light_color: [0.95, 0.97, 1.0],
-        spawn: RoomPoseBlueprint {
-            room: "studio".into(),
-            x: 1.15,
-            y: 1.15,
-            yaw_deg: 45.0,
-        },
+        spawn: RoomPoseBlueprint { room: "studio".into(), x: 1.15, y: 1.15, yaw_deg: 45.0 },
         rooms: vec![RoomBlueprint {
             id: "studio".into(),
             width: 5,
@@ -4056,20 +4304,8 @@ fn upsert_audio_entry(
     let mut catalog = catalog_io::read_audio_center(assets_dir)?.unwrap_or_default();
     let mut m = load_or_default_manifest(assets_dir)?;
 
-    let next_id = catalog
-        .entries
-        .iter()
-        .map(|e| e.clip_id)
-        .max()
-        .unwrap_or(200)
-        .saturating_add(1)
-        .max(200);
-    let existing_id = catalog
-        .entries
-        .iter()
-        .find(|e| e.id == id)
-        .map(|e| e.clip_id)
-        .unwrap_or(next_id);
+    let next_id = catalog.entries.iter().map(|e| e.clip_id).max().unwrap_or(200).saturating_add(1).max(200);
+    let existing_id = catalog.entries.iter().find(|e| e.id == id).map(|e| e.clip_id).unwrap_or(next_id);
 
     let entry = AudioAssetEntry {
         clip_id: existing_id,
@@ -4098,11 +4334,7 @@ fn upsert_audio_entry(
         duration_secs,
         description: description.into(),
     };
-    let list = if matches!(bus, AudioBus::Music) {
-        &mut m.music
-    } else {
-        &mut m.audio
-    };
+    let list = if matches!(bus, AudioBus::Music) { &mut m.music } else { &mut m.audio };
     if let Some(slot) = list.iter_mut().find(|e| e.id == id) {
         *slot = me;
     } else {
@@ -4114,12 +4346,8 @@ fn upsert_audio_entry(
 /// Insert or replace (by id) a level in `levels/level_playlist.toml`. A missing playlist is
 /// seeded with the built-in campaign (what the Level Manager uses when the file is absent); an
 /// existing playlist that does not parse is an error and is left untouched.
-fn upsert_level_in_playlist(
-    assets_dir: &Path,
-    entry: catalog_io::PlaylistLevelEntry,
-) -> Result<(), String> {
-    let mut playlist =
-        catalog_io::read_playlist(assets_dir)?.unwrap_or_else(catalog_io::PlaylistFile::builtin);
+fn upsert_level_in_playlist(assets_dir: &Path, entry: catalog_io::PlaylistLevelEntry) -> Result<(), String> {
+    let mut playlist = catalog_io::read_playlist(assets_dir)?.unwrap_or_else(catalog_io::PlaylistFile::builtin);
     playlist.upsert(entry);
     catalog_io::write_playlist(assets_dir, &playlist)
 }
@@ -4272,7 +4500,10 @@ mod tests {
                     let u = ((i * 7919) % 997) as f32 / 997.0;
                     let v = ((i * 104_729) % 991) as f32 / 991.0;
                     let a = recipe_texel(pattern, scale, period, 9, u, v);
-                    for b in [recipe_texel(pattern, scale, period, 9, u + 1.0, v), recipe_texel(pattern, scale, period, 9, u, v + 1.0)] {
+                    for b in [
+                        recipe_texel(pattern, scale, period, 9, u + 1.0, v),
+                        recipe_texel(pattern, scale, period, 9, u, v + 1.0),
+                    ] {
                         let d = [(a.0 - b.0), (a.1 - b.1), (a.2 - b.2), (a.3 - b.3), (a.4 - b.4), (a.5 - b.5)]
                             .iter()
                             .fold(0.0f32, |m, x| m.max(x.abs()));
@@ -4282,7 +4513,10 @@ mod tests {
                     }
                 }
                 // A couple of samples may sit exactly on a hard edge and flip by rounding.
-                assert!(bad <= 4, "pattern '{pattern}' at scale {tile_scale} is not periodic ({bad}/800 samples differ)");
+                assert!(
+                    bad <= 4,
+                    "pattern '{pattern}' at scale {tile_scale} is not periodic ({bad}/800 samples differ)"
+                );
             }
         }
     }

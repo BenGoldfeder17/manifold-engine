@@ -22,10 +22,7 @@ fn args(v: &[&str]) -> Vec<String> {
 fn room_world(n: u32) -> World {
     let mut b = WorldBuilder::new();
     let r = b.euclidean_room(n, n, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::CEIL_TILE, false, 0);
-    b.finish(LevelMeta {
-        spawn: Pose::new(r.at(n / 2, n / 2), 0.5, 0.5, 0.0),
-        ..LevelMeta::default()
-    })
+    b.finish(LevelMeta { spawn: Pose::new(r.at(n / 2, n / 2), 0.5, 0.5, 0.0), ..LevelMeta::default() })
 }
 
 fn session(n: u32) -> GameSession {

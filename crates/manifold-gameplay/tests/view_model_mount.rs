@@ -43,11 +43,11 @@ fn mount_angles_stay_fixed_relative_to_the_view_at_any_camera_pitch_roll_and_mir
     ];
     let cameras = [
         camera(0.0, 0.0, 0.0, false),
-        camera(0.7, 1.2, 0.0, false),  // looking steeply up
+        camera(0.7, 1.2, 0.0, false),   // looking steeply up
         camera(-2.1, -1.3, 0.0, false), // looking steeply down
-        camera(1.1, 0.0, 0.3, false),  // wall-run lean
+        camera(1.1, 0.0, 0.3, false),   // wall-run lean
         camera(2.4, 0.9, -0.3, false),
-        camera(0.7, 1.2, 0.0, true),   // the same in a mirrored chart
+        camera(0.7, 1.2, 0.0, true), // the same in a mirrored chart
         camera(-0.4, -0.8, 0.3, true),
         camera(3.0, 1.45, 0.25, true),
     ];
@@ -65,7 +65,11 @@ fn mount_angles_stay_fixed_relative_to_the_view_at_any_camera_pitch_roll_and_mir
 #[test]
 fn a_mount_without_angles_copies_the_camera_angles_exactly() {
     let m = ViewModelMount::default();
-    for cam in [camera(0.7, 1.2, 0.3, false), camera(-2.0, -0.4, -0.2, true), camera(7.5, 0.1, 0.0, false)] {
+    for cam in [
+        camera(0.7, 1.2, 0.3, false),
+        camera(-2.0, -0.4, -0.2, true),
+        camera(7.5, 0.1, 0.0, false),
+    ] {
         let (pose, _, tilt) = m.place(&cam);
         assert_eq!((pose.yaw, tilt), (cam.yaw, MeshTilt::new(cam.pitch, cam.roll)));
     }

@@ -35,11 +35,7 @@ pub struct LightRef {
 }
 
 impl LightRef {
-    pub const NONE: LightRef = LightRef {
-        pos: [0.0; 3],
-        strength: 0.0,
-        src: NO_CELL,
-    };
+    pub const NONE: LightRef = LightRef { pos: [0.0; 3], strength: 0.0, src: NO_CELL };
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -50,10 +46,7 @@ pub struct LightBake {
 
 impl LightBake {
     pub fn flat(cells: usize, ambient: f32) -> Self {
-        Self {
-            lights: vec![[LightRef::NONE; LIGHTS_PER_CELL]; cells],
-            ambient: vec![[ambient; 4]; cells],
-        }
+        Self { lights: vec![[LightRef::NONE; LIGHTS_PER_CELL]; cells], ambient: vec![[ambient; 4]; cells] }
     }
 }
 
@@ -81,27 +74,14 @@ pub fn pack_cell(world: &World, bake: &LightBake, id: CellId) -> GpuCell {
     g.floor = [c.floor.z, c.floor.gx, c.floor.gy, floor_w];
     g.ceil = [c.ceil.z, c.ceil.gx, c.ceil.gy, ceil_w];
     g.info = [
-        (c.floor_mat as u32)
-            | ((c.ceil_mat as u32) << 8)
-            | ((c.wall_mat as u32) << 16)
-            | ((c.zone as u32) << 24),
-        (c.pillars as u32)
-            | ((c.light as u32) << 8)
-            | ((c.prop as u32) << 16)
-            | ((c.prop_seed as u32) << 24),
+        (c.floor_mat as u32) | ((c.ceil_mat as u32) << 8) | ((c.wall_mat as u32) << 16) | ((c.zone as u32) << 24),
+        (c.pillars as u32) | ((c.light as u32) << 8) | ((c.prop as u32) << 16) | ((c.prop_seed as u32) << 24),
         (c.decal as u32) | ((c.decal_seed as u32) << 8) | ((c.flags as u32) << 16),
-        hash2(
-            id,
-            (world.meta.seed as u32) ^ ((world.meta.seed >> 32) as u32),
-        ),
+        hash2(id, (world.meta.seed as u32) ^ ((world.meta.seed >> 32) as u32)),
     ];
     let i = id as usize;
     g.ambient = bake.ambient.get(i).copied().unwrap_or([0.15; 4]);
-    let lights = bake
-        .lights
-        .get(i)
-        .copied()
-        .unwrap_or([LightRef::NONE; LIGHTS_PER_CELL]);
+    let lights = bake.lights.get(i).copied().unwrap_or([LightRef::NONE; LIGHTS_PER_CELL]);
     for (k, l) in lights.iter().enumerate() {
         g.lights[k] = [l.pos[0], l.pos[1], l.pos[2], l.strength];
         g.light_src[k] = l.src;
@@ -155,7 +135,5 @@ pub fn unpack_floor_blend_t(g: &GpuCell, p: [f32; 2]) -> f32 {
 }
 
 pub fn pack_cells(world: &World, bake: &LightBake) -> Vec<GpuCell> {
-    (0..world.len() as CellId)
-        .map(|id| pack_cell(world, bake, id))
-        .collect()
+    (0..world.len() as CellId).map(|id| pack_cell(world, bake, id)).collect()
 }

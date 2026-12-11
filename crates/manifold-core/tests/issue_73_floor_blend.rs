@@ -56,7 +56,13 @@ fn pack_matches_definition() {
                     if d.abs() > 1.0e-3 {
                         assert_eq!(t > 0.5, d > 0.0, "{blend:?} at {p:?}: side (d = {d}, t = {t})");
                     }
-                    let want = if width > 0.0 { smoothstep(-0.5 * width, 0.5 * width, d) } else if d > 0.0 { 1.0 } else { 0.0 };
+                    let want = if width > 0.0 {
+                        smoothstep(-0.5 * width, 0.5 * width, d)
+                    } else if d > 0.0 {
+                        1.0
+                    } else {
+                        0.0
+                    };
                     if width > 0.0 || d.abs() > 1.0e-3 {
                         assert!((t - want).abs() <= 0.01, "{blend:?} at {p:?}: t = {t}, definition {want}");
                     }
@@ -233,7 +239,11 @@ fn paint_floor_band_follows_a_curve() {
                 // The blend material is on the band's side.
                 let inside_centre = arc_dist(centre) < HW;
                 if (arc_dist(centre) - HW).abs() > 0.06 {
-                    assert_eq!(signed_d(&fb, [0.5, 0.5]) > 0.0, inside_centre, "cell {at:?}: blend on the wrong side ({fb:?})");
+                    assert_eq!(
+                        signed_d(&fb, [0.5, 0.5]) > 0.0,
+                        inside_centre,
+                        "cell {at:?}: blend on the wrong side ({fb:?})"
+                    );
                 }
             }
         }

@@ -19,13 +19,7 @@ pub enum AudioBus {
 }
 
 impl AudioBus {
-    pub const ALL: [Self; 5] = [
-        Self::Master,
-        Self::Music,
-        Self::Ambience,
-        Self::Sfx,
-        Self::Ui,
-    ];
+    pub const ALL: [Self; 5] = [Self::Master, Self::Music, Self::Ambience, Self::Sfx, Self::Ui];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -311,10 +305,7 @@ pub fn builtin_audio_catalog_entries() -> Vec<AudioAssetEntry> {
 }
 
 /// Encode a stereo 22,050 Hz 16-bit PCM `.wav` file with seamless loop boundary cross-smoothing.
-pub fn encode_stereo_music_wav_22khz(
-    duration_secs: f32,
-    sample_fn: fn(f32, f32) -> [f32; 2],
-) -> Vec<u8> {
+pub fn encode_stereo_music_wav_22khz(duration_secs: f32, sample_fn: fn(f32, f32) -> [f32; 2]) -> Vec<u8> {
     let sample_rate = 22_050u32;
     let frames = ((duration_secs * sample_rate as f32) as usize).max(1);
     let data_bytes = (frames * 4) as u32;
@@ -430,11 +421,7 @@ fn synth_track_helios(t: f32, dur: f32) -> [f32; 2] {
 
 fn synth_track_arcane(t: f32, dur: f32) -> [f32; 2] {
     // E Phrygian cathedral organ/choir (E2, B2, F3, G3, B3) -> (F2, C3, A3, C4)
-    let chord = if t < dur * 0.5 {
-        [82.41, 123.47, 164.81, 246.94]
-    } else {
-        [87.31, 130.81, 174.61, 261.63]
-    };
+    let chord = if t < dur * 0.5 { [82.41, 123.47, 164.81, 246.94] } else { [87.31, 130.81, 174.61, 261.63] };
     let mut organ = soft_pad(t, &chord, 0.44);
     // Cathedral bell strike at t = 0.0 and t = 3.0
     let bell_t = t % 3.0;
@@ -495,10 +482,7 @@ fn synth_track_chase(t: f32, dur: f32) -> [f32; 2] {
     let stacc = ((t * f * TAU).sin() + (t * f * 2.01 * TAU).sin() * 0.5).tanh() * env * 0.34;
     let pan = if step.is_multiple_of(2) { -0.25 } else { 0.25 };
     let e = loop_edge_env(t, dur);
-    [
-        (pulse_kick + stacc * (0.8 - pan)) * e,
-        (pulse_kick + stacc * (0.8 + pan)) * e,
-    ]
+    [(pulse_kick + stacc * (0.8 - pan)) * e, (pulse_kick + stacc * (0.8 + pan)) * e]
 }
 
 fn synth_track_victory(t: f32, dur: f32) -> [f32; 2] {
@@ -555,11 +539,7 @@ fn synth_track_cyber_market(t: f32, dur: f32) -> [f32; 2] {
 
 fn synth_track_frozen_observatory(t: f32, dur: f32) -> [f32; 2] {
     // Ethereal F# minor / A major aurora pad + glacial crystal bells
-    let chord = if t < dur * 0.5 {
-        [185.00, 220.00, 277.18, 369.99]
-    } else {
-        [164.81, 246.94, 329.63, 415.30]
-    };
+    let chord = if t < dur * 0.5 { [185.00, 220.00, 277.18, 369.99] } else { [164.81, 246.94, 329.63, 415.30] };
     let shimmer = 0.75 + 0.25 * (t * 0.8 * TAU).sin();
     let pad = soft_pad(t, &chord, 0.38 * shimmer);
     let gt = t % 1.0;
@@ -595,7 +575,10 @@ fn synth_track_proving_grounds(t: f32, dur: f32) -> [f32; 2] {
     let pad = soft_pad(t, &[164.81, 246.94, 329.63, 392.00], 0.28);
     let pan = if step.is_multiple_of(2) { -0.22 } else { 0.22 };
     let e = loop_edge_env(t, dur);
-    [(pad[0] + kick + arp * (0.85 - pan)) * e, (pad[1] + kick + arp * (0.85 + pan)) * e]
+    [
+        (pad[0] + kick + arp * (0.85 - pan)) * e,
+        (pad[1] + kick + arp * (0.85 + pan)) * e,
+    ]
 }
 
 fn synth_track_zen_bamboo(t: f32, dur: f32) -> [f32; 2] {
@@ -612,7 +595,10 @@ fn synth_track_zen_bamboo(t: f32, dur: f32) -> [f32; 2] {
     let flute_env = (t * (TAU / 3.0)).sin().max(0.0);
     let flute = (t * f_freq * vib * TAU).sin() * flute_env * 0.16;
     let e = loop_edge_env(t, dur);
-    [(drone[0] + koto * 0.85 + flute * 1.05) * e, (drone[1] + koto * 1.05 + flute * 0.85) * e]
+    [
+        (drone[0] + koto * 0.85 + flute * 1.05) * e,
+        (drone[1] + koto * 1.05 + flute * 0.85) * e,
+    ]
 }
 
 fn synth_track_deep_ocean(t: f32, dur: f32) -> [f32; 2] {

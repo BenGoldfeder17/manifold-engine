@@ -81,8 +81,8 @@ fn jump_chevron_is_pale_and_has_three_chevrons() {
     let first_y = (y0..y0 + size).find(|&y| px(&img, cx, y)[3] >= OPAQUE).unwrap();
     let side = size / 5;
     assert!(px(&img, cx - side, first_y)[3] < OPAQUE && px(&img, cx + side, first_y)[3] < OPAQUE);
-    let arms_y = (first_y..y0 + size)
-        .find(|&y| px(&img, cx - side, y)[3] >= OPAQUE && px(&img, cx + side, y)[3] >= OPAQUE);
+    let arms_y =
+        (first_y..y0 + size).find(|&y| px(&img, cx - side, y)[3] >= OPAQUE && px(&img, cx + side, y)[3] >= OPAQUE);
     assert!(arms_y.is_some_and(|y| y > first_y), "the arms run down from the tip");
 }
 

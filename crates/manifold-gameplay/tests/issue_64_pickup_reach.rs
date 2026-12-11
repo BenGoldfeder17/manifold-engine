@@ -8,8 +8,7 @@ use manifold_core::consts::mat;
 use manifold_core::view::PostProfile;
 use manifold_core::world::{ActorSpawnDef, CellId, EdgeKind, LevelMeta, Pose};
 use manifold_gameplay::{
-    Actor, DEFAULT_ACTOR_INTERACT_RADIUS, GameEvent, GameSession, INTERACT_GAZE_MAX_ANGLE,
-    PlayerInput,
+    Actor, DEFAULT_ACTOR_INTERACT_RADIUS, GameEvent, GameSession, INTERACT_GAZE_MAX_ANGLE, PlayerInput,
 };
 
 const DT: f32 = 1.0 / 60.0;
@@ -23,10 +22,7 @@ fn session(world: manifold_core::world::World) -> GameSession {
 fn open_room(w: u32, h: u32, x: f32, y: f32, yaw: f32) -> (GameSession, Patch) {
     let mut b = WorldBuilder::new();
     let r = b.euclidean_room(w, h, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0);
-    let world = b.finish(LevelMeta {
-        spawn: global_pose(&r, x, y, yaw),
-        ..LevelMeta::default()
-    });
+    let world = b.finish(LevelMeta { spawn: global_pose(&r, x, y, yaw), ..LevelMeta::default() });
     (session(world), r)
 }
 
@@ -37,13 +33,7 @@ fn global_pose(r: &Patch, x: f32, y: f32, yaw: f32) -> Pose {
 }
 
 /// A body-less pickup (so nothing pushes the player and the distances stay exact).
-fn pickup(
-    s: &mut GameSession,
-    id: &str,
-    pose: Pose,
-    z_offset: f32,
-    radius: Option<f32>,
-) {
+fn pickup(s: &mut GameSession, id: &str, pose: Pose, z_offset: f32, radius: Option<f32>) {
     let mut def = ActorSpawnDef::new(id, "static_prop", pose);
     def.tag = Some("pickup".into());
     def.z_offset = z_offset;
@@ -59,13 +49,7 @@ fn prompt(s: &mut GameSession) -> Option<String> {
 
 /// Press interact once; the ids of the actors it interacted with.
 fn interact(s: &mut GameSession) -> Vec<String> {
-    let out = s.step(
-        &PlayerInput {
-            interact: true,
-            ..PlayerInput::default()
-        },
-        DT,
-    );
+    let out = s.step(&PlayerInput { interact: true, ..PlayerInput::default() }, DT);
     out.events
         .iter()
         .filter_map(|e| match e {
@@ -83,19 +67,14 @@ fn names(label: &Option<String>, id: &str) -> bool {
 /// two steps from A (through N). Returns the session (player in A at `player`) and A, B.
 fn l_layout(player: [f32; 2]) -> (GameSession, CellId, CellId) {
     let mut b = WorldBuilder::new();
-    let room = |b: &mut WorldBuilder| {
-        b.euclidean_room(1, 1, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0)
-            .at(0, 0)
-    };
+    let room =
+        |b: &mut WorldBuilder| b.euclidean_room(1, 1, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0).at(0, 0);
     let a = room(&mut b);
     let n = room(&mut b);
     let bb = room(&mut b);
     b.link(a, 1, n, 3, EdgeKind::Open);
     b.link(n, 0, bb, 2, EdgeKind::Open);
-    let world = b.finish(LevelMeta {
-        spawn: Pose::new(a, player[0], player[1], 0.0),
-        ..LevelMeta::default()
-    });
+    let world = b.finish(LevelMeta { spawn: Pose::new(a, player[0], player[1], 0.0), ..LevelMeta::default() });
     (session(world), a, bb)
 }
 
@@ -175,10 +154,7 @@ fn gaze_picks_the_target_looked_at() {
     assert!(names(&p0, "nearer"), "player 0's prompt: {p0:?}");
     assert!(names(&p1, "gazed"), "the guest's prompt: {p1:?}");
     // The guest's press takes what the guest looks at.
-    let press = PlayerInput {
-        interact: true,
-        ..PlayerInput::default()
-    };
+    let press = PlayerInput { interact: true, ..PlayerInput::default() };
     let out = s.step_players(&[PlayerInput::default(), press], DT);
     let got: Vec<(&str, Option<usize>)> = out
         .events
@@ -271,19 +247,12 @@ fn pickup_across_a_mirrored_lifted_seam_is_reached() {
     // 0.7-0.75 cells from the player, in plain view through the seam.
     let build = |glued: bool| {
         let mut b = WorldBuilder::new();
-        let a = b
-            .euclidean_room(1, 1, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0)
-            .at(0, 0);
-        let c = b
-            .euclidean_room(1, 1, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0)
-            .at(0, 0);
+        let a = b.euclidean_room(1, 1, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0).at(0, 0);
+        let c = b.euclidean_room(1, 1, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0).at(0, 0);
         if glued {
             b.link_ex(a, 0, c, 2, EdgeKind::Open, true, 0.3);
         }
-        let world = b.finish(LevelMeta {
-            spawn: Pose::new(a, 0.6, 0.5, 0.0),
-            ..LevelMeta::default()
-        });
+        let world = b.finish(LevelMeta { spawn: Pose::new(a, 0.6, 0.5, 0.0), ..LevelMeta::default() });
         let mut s = session(world);
         pickup(&mut s, "beyond", Pose::new(c, 0.3, 0.3, 0.0), 0.0, None);
         s

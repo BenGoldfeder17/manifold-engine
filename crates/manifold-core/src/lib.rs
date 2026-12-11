@@ -34,27 +34,27 @@ pub mod wgsl;
 pub mod world;
 
 pub use blueprint::{
-    BlueprintConstraintDef, BlueprintForceFieldDef, BlueprintNpcDef, CardinalSide, EdgeVisualsBlueprint,
-    ConnectionBlueprint, LevelBlueprint, RoomBlueprint,
+    BlueprintConstraintDef, BlueprintForceFieldDef, BlueprintNpcDef, CardinalSide, ConnectionBlueprint,
+    EdgeVisualsBlueprint, LevelBlueprint, RoomBlueprint,
 };
 pub use builder::{Anchor, AnchorKind, Patch, Piece, PieceFn, PieceParams, Port, WorldBuilder};
 pub use gpu::{GpuCell, LIGHTS_PER_CELL, LightBake, LightRef, pack_cell, pack_cells};
 pub use march::{Hit, Surf, clear_line, march};
 pub use motion::{Body, Moved, can_stand, try_move};
 pub use portal::{GlueHandle, RuntimePortal};
-pub use visuals::{EdgeVisuals, FrameTint};
 pub use rng::Rng;
 pub use topo::{
-    EDGE_A, EDGE_N, EDGE_T, EuclideanEmbedding, Unfolded, V2, Xf, edge_xf, find_relative_xf,
-    locate, unfold, unfold_all, vertex_ring,
+    EDGE_A, EDGE_N, EDGE_T, EuclideanEmbedding, Unfolded, V2, Xf, edge_xf, find_relative_xf, locate, unfold,
+    unfold_all, vertex_ring,
 };
 pub use validate::{Report, Stats, can_walk, validate, walk_distances, walk_distances_to};
 pub use view::{
     Camera, GameStatus, GpuSprite, HudPanels, HudState, MAX_PLAYERS, MAX_SPRITES, NO_OWNER, PostEffectsState,
     PostProfile, SoundAt, SoundCue, SoundKind, SpriteInst, StatusText, hear,
 };
+pub use visuals::{EdgeVisuals, FrameTint};
 pub use world::{
-    ActorSpawnDef, Cell, CellId, ConstraintDef, ConstraintKind, DialogueChoiceDef, DialogueNodeDef,
-    Edge, EdgeKind, ForceFieldDef, ForceFieldKind, GeometryMode, LevelMeta, Light, NO_CELL,
-    NpcBehavior, NpcDisposition, NpcRole, NpcSpawnDef, Plane, Pose, SkySettings, World,
+    ActorSpawnDef, Cell, CellId, ConstraintDef, ConstraintKind, DialogueChoiceDef, DialogueNodeDef, Edge, EdgeKind,
+    ForceFieldDef, ForceFieldKind, GeometryMode, LevelMeta, Light, NO_CELL, NpcBehavior, NpcDisposition, NpcRole,
+    NpcSpawnDef, Plane, Pose, SkySettings, World,
 };

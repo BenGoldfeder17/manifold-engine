@@ -192,9 +192,18 @@ fn third_person_view_is_the_follow_camera() {
     assert_eq!(p.eye_pos(), [p.pose.x, p.pose.y, p.phys.z + p.eye_z_current]);
     let rig = p.view.third_person;
     assert_eq!(rig, ThirdPersonRig::default());
-    let want = follow_camera(&s.world, p.pose.cell, p.eye_pos(), p.pose.yaw, p.pitch, p.pose.mirror, rig.offsets(), p.camera(&s.world).fov_y)
-        .expect("placed")
-        .camera;
+    let want = follow_camera(
+        &s.world,
+        p.pose.cell,
+        p.eye_pos(),
+        p.pose.yaw,
+        p.pitch,
+        p.pose.mirror,
+        rig.offsets(),
+        p.camera(&s.world).fov_y,
+    )
+    .expect("placed")
+    .camera;
     same_camera(s.view_camera(0), want, "view_camera(0)");
     assert_eq!(tpc(&s, 0).camera, s.view_camera(0));
     assert_eq!(tpc(&s, 0).boom, 1.4, "an open room: the full distance");
@@ -407,7 +416,17 @@ fn gun_assets() -> AssetRegistry {
     pb.add_box([-0.1, -0.04, 0.0], [0.6, 0.04, 0.08], [0.3, 0.3, 0.3, 1.0], 0.4, 0.0);
     pb.add_box([0.1, 0.04, 0.02], [0.3, 0.1, 0.06], [0.1, 0.6, 0.9, 1.0], 0.4, 0.0);
     let nodes = vec![MeshNode::from_trs("root", None, [0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3])];
-    let gun = MeshAsset::finish_full("test_gun", "test", "test", CoordSpace::ManifoldZUp, nodes, vec![pb.finish()], vec![], vec![], 0.06);
+    let gun = MeshAsset::finish_full(
+        "test_gun",
+        "test",
+        "test",
+        CoordSpace::ManifoldZUp,
+        nodes,
+        vec![pb.finish()],
+        vec![],
+        vec![],
+        0.06,
+    );
     reg.add_mesh(gun, false).unwrap();
     reg
 }
@@ -540,8 +559,14 @@ fn the_view_survives_checkpoints_level_loads_and_new_guests() {
 
     // LevelManager level loads carry every player's view; the new session starts fully out.
     let level = |id: &str| LevelDescriptor::from_world(id, id, w.clone(), PostProfile::CleanModern);
-    let mut m = LevelManager::from_descriptors("38b", AssetRegistry::builtin_starter(), vec![level("a"), level("b")], None, false)
-        .expect("manager");
+    let mut m = LevelManager::from_descriptors(
+        "38b",
+        AssetRegistry::builtin_starter(),
+        vec![level("a"), level("b")],
+        None,
+        false,
+    )
+    .expect("manager");
     let guest_view = PlayerView {
         mode: ViewMode::ThirdPerson,
         third_person: ThirdPersonRig { shoulder: -0.3, ..ThirdPersonRig::default() },
@@ -626,8 +651,17 @@ fn bad_rig_values_warn_once() {
     let fc = tpc(&s, 0);
     let p = &s.player;
     assert_eq!(p.pitch, 1.1);
-    let want = follow_camera(&s.world, p.pose.cell, p.eye_pos(), p.pose.yaw, p.pitch, p.pose.mirror, ThirdPersonRig::default().offsets(), p.camera(&s.world).fov_y)
-        .unwrap();
+    let want = follow_camera(
+        &s.world,
+        p.pose.cell,
+        p.eye_pos(),
+        p.pose.yaw,
+        p.pitch,
+        p.pose.mirror,
+        ThirdPersonRig::default().offsets(),
+        p.camera(&s.world).fov_y,
+    )
+    .unwrap();
     near(fc.boom, want.boom, 1.0e-5, "placed with the default distance");
     same_camera(fc.camera, want.camera, "default distance");
     let down = PlayerInput { look_pitch_delta: 0.5, ..PlayerInput::default() };
@@ -640,15 +674,20 @@ fn bad_rig_values_warn_once() {
     }
     let warnings: Vec<&String> = s.setup_warnings.iter().filter(|w| w.contains("third-person rig")).collect();
     assert_eq!(warnings.len(), 1, "{:?}", s.setup_warnings);
-    assert!(warnings[0].contains("player 0") && warnings[0].contains("distance") && warnings[0].contains("pitch_min"), "{}", warnings[0]);
+    assert!(
+        warnings[0].contains("player 0") && warnings[0].contains("distance") && warnings[0].contains("pitch_min"),
+        "{}",
+        warnings[0]
+    );
 }
 
 /// A game that changes a bad value every frame (a zoom lerped past the range) gets one warning
 /// per player and field, not one per value.
 #[test]
 fn a_changing_bad_rig_value_is_reported_once() {
-    let rig_warnings =
-        |s: &GameSession| s.setup_warnings.iter().filter(|w| w.contains("third-person rig")).cloned().collect::<Vec<_>>();
+    let rig_warnings = |s: &GameSession| {
+        s.setup_warnings.iter().filter(|w| w.contains("third-person rig")).cloned().collect::<Vec<_>>()
+    };
     let (w, r) = one_room(5, 5, 2.0);
     let mut s = session(w);
     place(&mut s, 0, Pose::new(r.at(2, 2), 0.5, 0.5, 0.0));

@@ -7,9 +7,7 @@ use manifold_core::consts::mat;
 use manifold_core::validate::validate;
 use manifold_core::view::{GameStatus, PostProfile};
 use manifold_core::world::{CellId, EdgeKind, GeometryMode, LevelMeta, Plane, Pose, World};
-use manifold_gameplay::{
-    LevelDescriptor, LevelManager, LevelSource, ManagedGame, ManifoldGame, PlayerInput,
-};
+use manifold_gameplay::{LevelDescriptor, LevelManager, LevelSource, ManagedGame, ManifoldGame, PlayerInput};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const DT: f32 = 1.0 / 60.0;
@@ -70,20 +68,12 @@ fn no_cells(_seed: u64) -> World {
 fn world_source_loads_and_respawns() {
     let (world, pit_cell) = island_world();
     let spawn = world.meta.spawn;
-    let desc = LevelDescriptor::from_world(
-        "island",
-        "Rust Island",
-        world.clone(),
-        PostProfile::CinematicFilmic,
-    );
+    let desc = LevelDescriptor::from_world("island", "Rust Island", world.clone(), PostProfile::CinematicFilmic);
     assert_eq!(desc.id, "island");
     assert_eq!(desc.title, "Rust Island");
     assert_eq!(desc.description, "Built in Rust");
     assert_eq!(desc.geometry_mode, world.meta.geometry_mode);
-    assert_eq!(
-        (&desc.music_track, &desc.ambience_track, &desc.next_level),
-        (&None, &None, &None)
-    );
+    assert_eq!((&desc.music_track, &desc.ambience_track, &desc.next_level), (&None, &None, &None));
     assert!(matches!(desc.source, LevelSource::World(_, PostProfile::CinematicFilmic)));
 
     // Hosted the way a game runs it: `ManagedGame`, ticked through the `ManifoldGame` trait.
@@ -132,25 +122,13 @@ fn world_source_loads_and_respawns() {
 
 #[test]
 fn generator_source_rebuilds_from_the_seed() {
-    let desc = LevelDescriptor::generated(
-        "maze",
-        "Seeded Maze",
-        counted_room,
-        7,
-        PostProfile::RetroCamcorder,
-    );
+    let desc = LevelDescriptor::generated("maze", "Seeded Maze", counted_room, 7, PostProfile::RetroCamcorder);
     assert_eq!(COUNTED_BUILDS.load(Ordering::SeqCst), 1, "generated builds once, for the mode");
     assert_eq!(desc.title, "Seeded Maze");
     assert_eq!(desc.description, "Built in Rust");
     assert_eq!(desc.geometry_mode, GeometryMode::NonEuclidean, "the mode comes from the world");
-    assert_eq!(
-        (&desc.music_track, &desc.ambience_track, &desc.next_level),
-        (&None, &None, &None)
-    );
-    assert!(matches!(
-        desc.source,
-        LevelSource::Generator { seed: 7, post_profile: PostProfile::RetroCamcorder, .. }
-    ));
+    assert_eq!((&desc.music_track, &desc.ambience_track, &desc.next_level), (&None, &None, &None));
+    assert!(matches!(desc.source, LevelSource::Generator { seed: 7, post_profile: PostProfile::RetroCamcorder, .. }));
 
     let expected = seeded_room(7);
     assert_eq!(expected.len(), 12, "seed 7 gives a 4x3 room");
@@ -226,12 +204,7 @@ fn invalid_world_is_an_error_not_a_panic() {
         PostProfile::CleanModern,
     )])
     .expect("a good world loads");
-    mgr.register_level(LevelDescriptor::from_world(
-        "lost",
-        "Lost spawn",
-        lost,
-        PostProfile::CleanModern,
-    ));
+    mgr.register_level(LevelDescriptor::from_world("lost", "Lost spawn", lost, PostProfile::CleanModern));
     let generation = mgr.world_generation();
     assert!(mgr.load_level("lost").is_err());
     assert_eq!(mgr.current_level().id, "ok");

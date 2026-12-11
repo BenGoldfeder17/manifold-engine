@@ -159,10 +159,7 @@ impl Default for PlayerAvatar {
 impl PlayerAvatar {
     /// Mesh `mesh` with the default values.
     pub fn new(mesh: impl Into<String>) -> Self {
-        Self {
-            mesh: mesh.into(),
-            ..Self::default()
-        }
+        Self { mesh: mesh.into(), ..Self::default() }
     }
 
     /// `Err` naming every non-finite or out-of-range field in one message (`"scale is NaN;
@@ -340,8 +337,11 @@ impl GameSession {
         let (sp, cp) = p.pitch.sin_cos();
         let f = [cy * cp, sy * cp, sp];
         let o = fc.pivot_offset;
-        dist([eye[0] + o[0] - f[0] * fc.boom, eye[1] + o[1] - f[1] * fc.boom, eye[2] + o[2] - f[2] * fc.boom])
-            >= OWN_BODY_HIDE_DIST
+        dist([
+            eye[0] + o[0] - f[0] * fc.boom,
+            eye[1] + o[1] - f[1] * fc.boom,
+            eye[2] + o[2] - f[2] * fc.boom,
+        ]) >= OWN_BODY_HIDE_DIST
     }
 
     /// How player `p`'s body appears in view `view` (see the module docs).
@@ -394,7 +394,8 @@ impl GameSession {
             }
             let av = self.player(i).avatar.as_ref().expect("checked above");
             let Some(mesh) = self.assets.mesh(&av.mesh) else {
-                let msg = format!("player {i}: avatar mesh '{}' is not in the registry; drawing the body sprite", av.mesh);
+                let msg =
+                    format!("player {i}: avatar mesh '{}' is not in the registry; drawing the body sprite", av.mesh);
                 self.warn_avatar(msg);
                 continue;
             };

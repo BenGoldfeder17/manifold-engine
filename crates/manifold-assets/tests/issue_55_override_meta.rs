@@ -49,7 +49,13 @@ fn scale_is_read_and_checked() {
     // Out of range or not a number: a warning naming the file, and one image per cell.
     // Below the smallest scale the renderer draws (0.001) is out of range too: 1/s of 0.0005 is
     // a whole number, so without the bound it would be used silently and drawn at 0.001.
-    let out_of_range = [("two", "2.0"), ("negative", "-1.0"), ("zero", "0.0"), ("nan", "nan"), ("inf", "inf")];
+    let out_of_range = [
+        ("two", "2.0"),
+        ("negative", "-1.0"),
+        ("zero", "0.0"),
+        ("nan", "nan"),
+        ("inf", "inf"),
+    ];
     let tiny = [("tiny", "0.0005"), ("tinier", "1e-6")];
     for (name, raw) in out_of_range.into_iter().chain(tiny) {
         let (s, w) = load_with_meta(name, Some(&format!("scale = {raw}\n")));
@@ -80,7 +86,8 @@ fn scale_is_read_and_checked() {
 fn forge_keeps_hand_set_scale() {
     let d = scratch("forge");
     let meta_path = d.join("textures/custom/concrete.toml");
-    fs::write(&meta_path, "source = \"old\"\nemissive = [0.5, 0.0, 0.0]\nemissive_strength = 3.0\nscale = 0.5\n").unwrap();
+    fs::write(&meta_path, "source = \"old\"\nemissive = [0.5, 0.0, 0.0]\nemissive_strength = 3.0\nscale = 0.5\n")
+        .unwrap();
     let src = d.join("photo.png");
     write_png(&src, 8, [128, 128, 128, 255]);
     import_image_as_pbr(&src, &d, "photo55", Some("concrete"), 0.5, 0.0, 1.0, false).expect("import");
@@ -102,7 +109,10 @@ fn forge_keeps_hand_set_scale() {
 #[test]
 fn meta_without_scale_writes_no_scale_key() {
     let default = CustomSlotMeta::default();
-    assert_eq!((default.source.as_str(), default.emissive, default.emissive_strength, default.scale), ("", [0.0; 3], 1.0, 1.0));
+    assert_eq!(
+        (default.source.as_str(), default.emissive, default.emissive_strength, default.scale),
+        ("", [0.0; 3], 1.0, 1.0)
+    );
     let text = toml::to_string_pretty(&default).unwrap();
     assert!(!text.contains("scale"), "{text}");
     // The text a file without the key always had: it reads back to the same value.
@@ -118,7 +128,12 @@ fn unweighted_mips() {
     for y in 0..4u32 {
         for x in 0..4u32 {
             let k = y * 4 + x;
-            l.extend_from_slice(&[(k * 16) as u8, (255 - k * 9) as u8, ((k * 37) % 251) as u8, if x < 2 { 0 } else { 255 }]);
+            l.extend_from_slice(&[
+                (k * 16) as u8,
+                (255 - k * 9) as u8,
+                ((k * 37) % 251) as u8,
+                if x < 2 { 0 } else { 255 },
+            ]);
         }
     }
     let levels = mip_chain_unweighted(&l, 4, false);
@@ -128,7 +143,10 @@ fn unweighted_mips() {
     for by in 0..2u32 {
         for bx in 0..2u32 {
             for c in 0..4 {
-                let sum: u32 = [(0, 0), (1, 0), (0, 1), (1, 1)].iter().map(|&(dx, dy)| texel(2 * bx + dx, 2 * by + dy)[c] as u32).sum();
+                let sum: u32 = [(0, 0), (1, 0), (0, 1), (1, 1)]
+                    .iter()
+                    .map(|&(dx, dy)| texel(2 * bx + dx, 2 * by + dy)[c] as u32)
+                    .sum();
                 let want = (sum as f32 / 4.0).round() as u8;
                 assert_eq!(levels[0][((by * 2 + bx) * 4) as usize + c], want, "block ({bx}, {by}) channel {c}");
             }

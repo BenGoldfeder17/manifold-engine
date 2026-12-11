@@ -15,10 +15,7 @@ fn draw(hud: &HudState, profile: PostProfile) -> Vec<u8> {
 
 /// Pixels with any alpha in rows `y0..y1`.
 fn drawn_rows(img: &[u8], y0: u32, y1: u32) -> usize {
-    (y0..y1)
-        .flat_map(|y| (0..W).map(move |x| ((y * W + x) * 4 + 3) as usize))
-        .filter(|&i| img[i] > 0)
-        .count()
+    (y0..y1).flat_map(|y| (0..W).map(move |x| ((y * W + x) * 4 + 3) as usize)).filter(|&i| img[i] > 0).count()
 }
 
 fn full_hud() -> HudState {

@@ -49,7 +49,9 @@ fn which(ac: &mut AudioCenter) -> usize {
 }
 
 fn palette(choose: &str, seed: u64) -> String {
-    format!("seed = {seed}\n[events.explosion_thud]\nclips = [\"boom_a\", \"boom_b\", \"boom_c\"]\nchoose = \"{choose}\"\n")
+    format!(
+        "seed = {seed}\n[events.explosion_thud]\nclips = [\"boom_a\", \"boom_b\", \"boom_c\"]\nchoose = \"{choose}\"\n"
+    )
 }
 
 #[test]
@@ -77,11 +79,21 @@ fn an_engine_sound_is_reskinned_with_a_reproducible_random_choice() {
 fn round_robin_cycles_and_shuffle_never_repeats() {
     let mut ac = center();
     ac.load_palette_toml(&palette("round_robin", 1), "test").unwrap();
-    let rr: Vec<usize> = (0..7).map(|_| { ac.play_ui("explosion_thud", 1.0); which(&mut ac) }).collect();
+    let rr: Vec<usize> = (0..7)
+        .map(|_| {
+            ac.play_ui("explosion_thud", 1.0);
+            which(&mut ac)
+        })
+        .collect();
     assert_eq!(rr, vec![0, 1, 2, 0, 1, 2, 0]);
     let mut ac = center();
     ac.load_palette_toml(&palette("shuffle", 3), "test").unwrap();
-    let sh: Vec<usize> = (0..40).map(|_| { ac.play_ui("explosion_thud", 1.0); which(&mut ac) }).collect();
+    let sh: Vec<usize> = (0..40)
+        .map(|_| {
+            ac.play_ui("explosion_thud", 1.0);
+            which(&mut ac)
+        })
+        .collect();
     assert!(sh.windows(2).all(|w| w[0] != w[1]), "no immediate repeat: {sh:?}");
 }
 
@@ -178,5 +190,9 @@ fn palette_errors_are_strict() {
     assert!(e.contains("only one table"), "{e}");
     // Game events and catalog slugs are valid [events] keys.
     let mut ac = ac0.clone();
-    ac.load_palette_toml("[events.npc_defeated]\nclips = [\"boom_a\"]\n[events.door_hydraulic_open]\nclips = [\"boom_b\"]\n", "test").unwrap();
+    ac.load_palette_toml(
+        "[events.npc_defeated]\nclips = [\"boom_a\"]\n[events.door_hydraulic_open]\nclips = [\"boom_b\"]\n",
+        "test",
+    )
+    .unwrap();
 }

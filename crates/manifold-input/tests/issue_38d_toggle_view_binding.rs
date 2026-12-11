@@ -19,10 +19,7 @@ fn toggle_view_has_v_and_r3_by_default() {
     let at = InputAction::ALL.iter().position(|&a| a == InputAction::ToggleView).unwrap();
     assert_eq!(InputAction::ALL[at - 1], InputAction::DropMarker);
     let rows = map.control_rows();
-    assert!(
-        rows.contains(&("V / Pad R3".to_string(), "Third-person view".to_string())),
-        "{rows:?}"
-    );
+    assert!(rows.contains(&("V / Pad R3".to_string(), "Third-person view".to_string())), "{rows:?}");
     // No other default action uses either name.
     for a in InputAction::ALL {
         if a != InputAction::ToggleView {

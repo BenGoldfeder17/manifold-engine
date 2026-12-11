@@ -15,10 +15,7 @@ use manifold_light::{BakeConfig, bake};
 fn room_world(w: u32, d: u32) -> World {
     let mut b = WorldBuilder::new();
     let r = b.euclidean_room(w, d, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0);
-    b.finish(LevelMeta {
-        spawn: Pose::new(r.at(0, 0), 0.5, 0.5, 0.0),
-        ..LevelMeta::default()
-    })
+    b.finish(LevelMeta { spawn: Pose::new(r.at(0, 0), 0.5, 0.5, 0.0), ..LevelMeta::default() })
 }
 
 /// A small box with one texture layer of its own.
@@ -28,7 +25,17 @@ fn textured_box(id: &str) -> MeshAsset {
     pb.add_box([-0.5, -0.5, 0.0], [0.5, 0.5, 1.0], [1.0; 4], 0.6, 0.0);
     let nodes = vec![MeshNode::from_trs("root", None, [0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3])];
     let green: Vec<u8> = (0..256 * 256).flat_map(|_| [20u8, 200, 40, 255]).collect();
-    MeshAsset::finish_full(id, "test", "test", CoordSpace::ManifoldZUp, nodes, vec![pb.finish()], vec![], vec![green], 1.0)
+    MeshAsset::finish_full(
+        id,
+        "test",
+        "test",
+        CoordSpace::ManifoldZUp,
+        nodes,
+        vec![pb.finish()],
+        vec![],
+        vec![green],
+        1.0,
+    )
 }
 
 fn session(world: World) -> GameSession {

@@ -4,21 +4,18 @@
 //! makes it, like every other setting.
 
 use manifold_assets::AssetRegistry;
+use manifold_core::StatusText;
 use manifold_core::builder::WorldBuilder;
 use manifold_core::consts::mat;
 use manifold_core::view::{HudPanels, PostProfile};
 use manifold_core::world::{LevelMeta, Pose, World};
-use manifold_core::StatusText;
 use manifold_gameplay::GameSession;
 use manifold_ui::UiSettingsSnapshot;
 
 fn room_world(w: u32, d: u32) -> World {
     let mut b = WorldBuilder::new();
     let r = b.euclidean_room(w, d, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0);
-    b.finish(LevelMeta {
-        spawn: Pose::new(r.at(0, 0), 0.5, 0.5, 0.0),
-        ..LevelMeta::default()
-    })
+    b.finish(LevelMeta { spawn: Pose::new(r.at(0, 0), 0.5, 0.5, 0.0), ..LevelMeta::default() })
 }
 
 #[test]

@@ -7,9 +7,8 @@
 
 use crate::bvh::{BuiltBvh, GpuMeshTri, MESH_TEX_SIZE, NO_MESH_TEX, build_bvh};
 use crate::math::{
-    MAT4_IDENTITY, Mat4, QUAT_IDENTITY, Quat, cross3, lerp3, mat4_from_trs, mat4_mul,
-    mat4_transform_point, normalize3, oct_encode_snorm16, pack_rgba_f32, pack_rough_emit,
-    pack_tri_material, quat_normalize, quat_slerp, sub3,
+    MAT4_IDENTITY, Mat4, QUAT_IDENTITY, Quat, cross3, lerp3, mat4_from_trs, mat4_mul, mat4_transform_point, normalize3,
+    oct_encode_snorm16, pack_rgba_f32, pack_rough_emit, pack_tri_material, quat_normalize, quat_slerp, sub3,
 };
 use crate::mesh_texture::{LARGE_MESH_TEX_BYTES, MESH_TEX_LARGE_BIT, is_large_layer};
 use std::f32::consts::{PI, TAU};
@@ -17,8 +16,8 @@ use std::f32::consts::{PI, TAU};
 pub use crate::gltf_export::export_glb;
 pub use crate::gltf_import::{
     ImportLimits, load_gltf_bytes, load_gltf_bytes_with_limits, load_gltf_bytes_with_options,
-    load_gltf_bytes_with_options_and_limits, load_gltf_from_bytes, load_gltf_from_path,
-    load_gltf_path, load_gltf_path_with_options,
+    load_gltf_bytes_with_options_and_limits, load_gltf_from_bytes, load_gltf_from_path, load_gltf_path,
+    load_gltf_path_with_options,
 };
 
 /// Size in bytes of one `256x256` RGBA8 mesh texture layer.
@@ -244,15 +243,7 @@ impl MeshNode {
         rotation: Quat,
         scale: [f32; 3],
     ) -> Self {
-        Self {
-            name: name.into(),
-            parent,
-            children: Vec::new(),
-            base_matrix: None,
-            translation,
-            rotation,
-            scale,
-        }
+        Self { name: name.into(), parent, children: Vec::new(), base_matrix: None, translation, rotation, scale }
     }
 }
 
@@ -352,16 +343,7 @@ impl MeshAsset {
         animation: Option<AnimationClip>,
         target_height: f32,
     ) -> Self {
-        Self::finish_with_meta(
-            id,
-            "general",
-            "3D Mesh Asset",
-            coord_space,
-            nodes,
-            parts,
-            animation,
-            target_height,
-        )
+        Self::finish_with_meta(id, "general", "3D Mesh Asset", coord_space, nodes, parts, animation, target_height)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -481,12 +463,7 @@ impl MeshAsset {
                 _ => 0.0,
             },
             import: options,
-            rest_bvh: BuiltBvh {
-                nodes: Vec::new(),
-                tris: Vec::new(),
-                aabb_min: [0.0; 3],
-                aabb_max: [0.0; 3],
-            },
+            rest_bvh: BuiltBvh { nodes: Vec::new(), tris: Vec::new(), aabb_min: [0.0; 3], aabb_max: [0.0; 3] },
         };
 
         if let Some((lo, hi)) = tmp.raw_bounds_over_animation() {
@@ -505,7 +482,11 @@ impl MeshAsset {
                 }
                 MeshSizing::RealScale => 1.0 / manifold_core::consts::CELL_METERS,
                 MeshSizing::Scale(k) => {
-                    if k.is_finite() && k > 0.0 { k } else { 1.0 }
+                    if k.is_finite() && k > 0.0 {
+                        k
+                    } else {
+                        1.0
+                    }
                 }
             };
             tmp.norm_offset = match options.origin {
@@ -710,8 +691,7 @@ impl MeshAsset {
 
         let mut world = vec![MAT4_IDENTITY; self.nodes.len()];
         // Iterative depth-first walk (hostile files can nest nodes very deeply).
-        let mut stack: Vec<(usize, Mat4)> =
-            self.roots.iter().rev().map(|&r| (r, MAT4_IDENTITY)).collect();
+        let mut stack: Vec<(usize, Mat4)> = self.roots.iter().rev().map(|&r| (r, MAT4_IDENTITY)).collect();
         let mut visited = vec![false; self.nodes.len()];
         while let Some((idx, parent)) = stack.pop() {
             if idx >= self.nodes.len() || visited[idx] {
@@ -838,9 +818,7 @@ impl MeshAsset {
 /// Times used to size a model over clip `clip`: every keyframe time plus uniform samples.
 fn clip_sample_times(clip: &AnimationClip) -> Vec<f32> {
     let d = clip.duration;
-    let mut ts: Vec<f32> = (0..=BOUNDS_UNIFORM_SAMPLES)
-        .map(|i| d * i as f32 / BOUNDS_UNIFORM_SAMPLES as f32)
-        .collect();
+    let mut ts: Vec<f32> = (0..=BOUNDS_UNIFORM_SAMPLES).map(|i| d * i as f32 / BOUNDS_UNIFORM_SAMPLES as f32).collect();
     for ch in &clip.channels {
         ts.extend(ch.times.iter().copied().filter(|t| t.is_finite() && *t >= 0.0 && *t <= d));
     }
@@ -896,14 +874,7 @@ fn key_cursor(times: &[f32], t: f32) -> (usize, usize, f32, f32) {
     (k0, k1, ((t - times[k0]) / dt).clamp(0.0, 1.0), dt)
 }
 
-fn hermite<const N: usize>(
-    p0: [f32; N],
-    m0: [f32; N],
-    p1: [f32; N],
-    m1: [f32; N],
-    s: f32,
-    dt: f32,
-) -> [f32; N] {
+fn hermite<const N: usize>(p0: [f32; N], m0: [f32; N], p1: [f32; N], m1: [f32; N], s: f32, dt: f32) -> [f32; N] {
     let s2 = s * s;
     let s3 = s2 * s;
     let h00 = 2.0 * s3 - 3.0 * s2 + 1.0;
@@ -1000,7 +971,15 @@ impl PartBuilder {
         self.tris.len()
     }
 
-    fn push_tri(&mut self, pts: [[f32; 3]; 3], uvs: [[f32; 2]; 3], normal: [f32; 3], color: [f32; 4], rough: f32, emit: f32) {
+    fn push_tri(
+        &mut self,
+        pts: [[f32; 3]; 3],
+        uvs: [[f32; 2]; 3],
+        normal: [f32; 3],
+        color: [f32; 4],
+        rough: f32,
+        emit: f32,
+    ) {
         let base = self.vertices.len() as u32;
         for i in 0..3 {
             self.vertices.push(MeshVertex { pos: pts[i], normal, uv: uvs[i], color });
@@ -1030,14 +1009,7 @@ impl PartBuilder {
         self.push_tri([quad[0], quad[2], quad[3]], [uvs[0], uvs[2], uvs[3]], normal, color, rough, emit);
     }
 
-    pub fn add_quad(
-        &mut self,
-        quad: [[f32; 3]; 4],
-        normal: [f32; 3],
-        color: [f32; 4],
-        rough: f32,
-        emit: f32,
-    ) {
+    pub fn add_quad(&mut self, quad: [[f32; 3]; 4], normal: [f32; 3], color: [f32; 4], rough: f32, emit: f32) {
         self.add_quad_uv(quad, [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], normal, color, rough, emit);
     }
 
@@ -1054,14 +1026,7 @@ impl PartBuilder {
         self.push_tri(pts, uvs, normal, color, rough, emit);
     }
 
-    pub fn add_tri(
-        &mut self,
-        pts: [[f32; 3]; 3],
-        normal: [f32; 3],
-        color: [f32; 4],
-        rough: f32,
-        emit: f32,
-    ) {
+    pub fn add_tri(&mut self, pts: [[f32; 3]; 3], normal: [f32; 3], color: [f32; 4], rough: f32, emit: f32) {
         self.push_tri(pts, [[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]], normal, color, rough, emit);
     }
 
@@ -1234,8 +1199,22 @@ impl PartBuilder {
                 rough,
                 emit,
             );
-            self.add_tri_uv([[x1, cy, cz], p01, p11], [[0.5, 0.5], cap(c0, s0), cap(c1, s1)], [1.0, 0.0, 0.0], color, rough, emit);
-            self.add_tri_uv([[x0, cy, cz], p10, p00], [[0.5, 0.5], cap(c1, s1), cap(c0, s0)], [-1.0, 0.0, 0.0], color, rough, emit);
+            self.add_tri_uv(
+                [[x1, cy, cz], p01, p11],
+                [[0.5, 0.5], cap(c0, s0), cap(c1, s1)],
+                [1.0, 0.0, 0.0],
+                color,
+                rough,
+                emit,
+            );
+            self.add_tri_uv(
+                [[x0, cy, cz], p10, p00],
+                [[0.5, 0.5], cap(c1, s1), cap(c0, s0)],
+                [-1.0, 0.0, 0.0],
+                color,
+                rough,
+                emit,
+            );
         }
     }
 
@@ -1267,14 +1246,7 @@ impl PartBuilder {
 
                 let pt = |sv: f32, cv: f32, su: f32, cu: f32| -> ([f32; 3], [f32; 3]) {
                     let n = [sv * cu, sv * su, cv];
-                    (
-                        [
-                            center[0] + radius * n[0],
-                            center[1] + radius * n[1],
-                            center[2] + radius * n[2],
-                        ],
-                        n,
-                    )
+                    ([center[0] + radius * n[0], center[1] + radius * n[1], center[2] + radius * n[2]], n)
                 };
                 let (p00, n00) = pt(sv0, cv0, su0, cu0);
                 let (p10, _) = pt(sv0, cv0, su1, cu1);
@@ -1320,10 +1292,7 @@ impl PartBuilder {
                 let pt = |sa: f32, ca: f32, b: f32| -> ([f32; 3], [f32; 3]) {
                     let (sb, cb) = b.sin_cos();
                     let rad = major_r + minor_r * cb;
-                    (
-                        [center[0] + rad * ca, center[1] + rad * sa, center[2] + minor_r * sb],
-                        [cb * ca, cb * sa, sb],
-                    )
+                    ([center[0] + rad * ca, center[1] + rad * sa, center[2] + minor_r * sb], [cb * ca, cb * sa, sb])
                 };
                 let (p00, n00) = pt(sa0, ca0, b0);
                 let (p10, _) = pt(sa1, ca1, b0);
@@ -1343,11 +1312,7 @@ impl PartBuilder {
     }
 
     pub fn finish(self) -> MeshPart {
-        MeshPart {
-            node_idx: self.node_idx,
-            vertices: self.vertices,
-            tris: self.tris,
-        }
+        MeshPart { node_idx: self.node_idx, vertices: self.vertices, tris: self.tris }
     }
 }
 
@@ -1355,8 +1320,8 @@ impl PartBuilder {
 pub const IDENTITY_ROTATION: Quat = QUAT_IDENTITY;
 
 pub use crate::mesh_catalog::{
-    builtin_cargo_crate, builtin_column_pillar, builtin_mesh_catalog, builtin_obelisk_core,
-    builtin_sentinel_construct, builtin_survey_drone,
+    builtin_cargo_crate, builtin_column_pillar, builtin_mesh_catalog, builtin_obelisk_core, builtin_sentinel_construct,
+    builtin_survey_drone,
 };
 
 #[cfg(test)]
@@ -1377,8 +1342,12 @@ mod tests {
         // Two keys: (in, value, out) triples. Zero tangents => smoothstep between the values.
         let times = [0.0, 1.0];
         let v = [
-            [9.0, 9.0, 9.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [9.0, 9.0, 9.0],
+            [9.0, 9.0, 9.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [4.0, 0.0, 0.0],
+            [9.0, 9.0, 9.0],
         ];
         let at0 = sample_vec3(&times, &v, Interpolation::CubicSpline, 0.0);
         let mid = sample_vec3(&times, &v, Interpolation::CubicSpline, 0.5);
@@ -1495,7 +1464,13 @@ mod tests {
         let n = 200_000;
         let mut nodes = Vec::with_capacity(n);
         for i in 0..n {
-            nodes.push(MeshNode::from_trs("n", if i == 0 { None } else { Some(i - 1) }, [0.0; 3], QUAT_IDENTITY, [1.0; 3]));
+            nodes.push(MeshNode::from_trs(
+                "n",
+                if i == 0 { None } else { Some(i - 1) },
+                [0.0; 3],
+                QUAT_IDENTITY,
+                [1.0; 3],
+            ));
         }
         let mut pb = PartBuilder::new(n - 1);
         pb.add_box([0.0; 3], [1.0; 3], [1.0; 4], 0.5, 0.0);

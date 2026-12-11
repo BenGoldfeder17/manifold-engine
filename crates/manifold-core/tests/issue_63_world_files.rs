@@ -58,7 +58,10 @@ fn non_finite_values_do_not_come_back_as_a_valid_world() {
     w.cells[1].floor.z = f32::NAN;
     // Either writing fails, or what was written does not read back as a world that validates.
     for (to, from) in [
-        (World::to_ron_string as fn(&World) -> Result<String, String>, World::from_ron_str as fn(&str) -> Result<World, String>),
+        (
+            World::to_ron_string as fn(&World) -> Result<String, String>,
+            World::from_ron_str as fn(&str) -> Result<World, String>,
+        ),
         (World::to_json_string, World::from_json_str),
     ] {
         match to(&w) {

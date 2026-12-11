@@ -52,18 +52,13 @@ fn blueprint(actors: &str) -> Result<LevelBlueprint, String> {
 }
 
 fn session(actors: &str) -> GameSession {
-    let world = blueprint(actors)
-        .expect("the blueprint parses")
-        .compile()
-        .expect("the blueprint compiles");
+    let world = blueprint(actors).expect("the blueprint parses").compile().expect("the blueprint compiles");
     GameSession::new(world, assets(), PostProfile::CleanModern)
 }
 
 fn body<'a>(s: &'a GameSession, id: &str) -> &'a RigidBody {
     let actor = s.actors.iter().find(|a| a.id == id).expect("actor exists");
-    s.physics
-        .body(actor.body_id.expect("actor has a body"))
-        .expect("body exists")
+    s.physics.body(actor.body_id.expect("actor has a body")).expect("body exists")
 }
 
 fn body_id(s: &GameSession, id: &str) -> manifold_physics::rigid::BodyId {
@@ -71,18 +66,12 @@ fn body_id(s: &GameSession, id: &str) -> manifold_physics::rigid::BodyId {
 }
 
 fn warnings_about<'a>(s: &'a GameSession, id: &str) -> Vec<&'a String> {
-    s.setup_warnings
-        .iter()
-        .filter(|w| w.contains(&format!("actor '{id}'")))
-        .collect()
+    s.setup_warnings.iter().filter(|w| w.contains(&format!("actor '{id}'"))).collect()
 }
 
 /// The collider rule before `[actors.physics]` had shape keys.
 fn old_shape(target_h: f32, scale: f32) -> ColliderShape {
-    ColliderShape::Cylinder {
-        radius: (0.20 * scale).clamp(0.10, 0.34),
-        height: target_h.clamp(0.24, 1.35),
-    }
+    ColliderShape::Cylinder { radius: (0.20 * scale).clamp(0.10, 0.34), height: target_h.clamp(0.24, 1.35) }
 }
 
 fn cylinder(shape: ColliderShape) -> (f32, f32) {
@@ -122,10 +111,7 @@ scale = 2.0
 "#,
     );
     assert!(s.setup_warnings.is_empty(), "{:?}", s.setup_warnings);
-    let crate_h = AssetRegistry::builtin_starter()
-        .mesh("cargo_crate")
-        .expect("cargo_crate exists")
-        .target_height;
+    let crate_h = AssetRegistry::builtin_starter().mesh("cargo_crate").expect("cargo_crate exists").target_height;
 
     let c = body(&s, "crate");
     assert_eq!(c.shape, old_shape(crate_h * 1.3, 1.3));
@@ -191,10 +177,7 @@ height = 2.0
         );
     }
     // Unset radius keeps the automatic one; a set height is not clamped to 1.35.
-    assert_eq!(
-        body(&s, "only_height").shape,
-        ColliderShape::Cylinder { radius: 0.20, height: 2.0 }
-    );
+    assert_eq!(body(&s, "only_height").shape, ColliderShape::Cylinder { radius: 0.20, height: 2.0 });
 }
 
 #[test]
@@ -346,10 +329,7 @@ pushable = true
     let w = warnings_about(&s, "box_and_radius");
     assert_eq!(w.len(), 1, "{:?}", s.setup_warnings);
     assert!(w[0].contains("ignored") && w[0].contains("physics.radius"), "{}", w[0]);
-    assert_eq!(
-        body(&s, "box_and_radius").shape,
-        ColliderShape::Box { half_extents: [0.5, 0.5, 0.5] }
-    );
+    assert_eq!(body(&s, "box_and_radius").shape, ColliderShape::Box { half_extents: [0.5, 0.5, 0.5] });
 
     let w = warnings_about(&s, "stalker");
     assert_eq!(w.len(), 1, "{:?}", s.setup_warnings);

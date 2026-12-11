@@ -290,10 +290,7 @@ impl FloorBlend {
             ));
         }
         if !(0.0..=0.5).contains(&self.width) {
-            return Err(format!(
-                "floor blend: width {} is outside 0..=0.5 cells",
-                self.width
-            ));
+            return Err(format!("floor blend: width {} is outside 0..=0.5 cells", self.width));
         }
         Ok(())
     }
@@ -314,13 +311,7 @@ pub struct Pose {
 
 impl Pose {
     pub const fn new(cell: CellId, x: f32, y: f32, yaw: f32) -> Self {
-        Self {
-            cell,
-            x,
-            y,
-            yaw,
-            mirror: false,
-        }
+        Self { cell, x, y, yaw, mirror: false }
     }
 }
 
@@ -496,12 +487,7 @@ impl ActorSpawnDef {
     /// [`ActorSpawnDef::default`] with `id`, `archetype` (as in blueprints: `"stalker_ai"`,
     /// `"turret"`, `"static_prop"`, ...) and `pose`.
     pub fn new(id: impl Into<String>, archetype: impl Into<String>, pose: Pose) -> Self {
-        Self {
-            id: id.into(),
-            archetype: archetype.into(),
-            pose,
-            ..Self::default()
-        }
+        Self { id: id.into(), archetype: archetype.into(), pose, ..Self::default() }
     }
 }
 
@@ -861,21 +847,54 @@ pub enum RuleCondition {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RuleAction {
-    ShowMessage { text: String, duration: f32 },
-    SetObjective { text: String },
-    ShowDialogue { speaker: String, text: String },
-    GiveItem { item: String },
-    HealPlayer { amount: f32 },
-    DamagePlayer { amount: f32 },
-    UnlockDoor { door_id: String },
-    OpenDoor { door_id: String },
-    PlaySfx { slug: String },
-    PlayMusic { track: String },
-    SetAmbience { track: String },
-    LoadLevel { level_id: String },
+    ShowMessage {
+        text: String,
+        duration: f32,
+    },
+    SetObjective {
+        text: String,
+    },
+    ShowDialogue {
+        speaker: String,
+        text: String,
+    },
+    GiveItem {
+        item: String,
+    },
+    HealPlayer {
+        amount: f32,
+    },
+    DamagePlayer {
+        amount: f32,
+    },
+    UnlockDoor {
+        door_id: String,
+    },
+    OpenDoor {
+        door_id: String,
+    },
+    PlaySfx {
+        slug: String,
+    },
+    PlayMusic {
+        track: String,
+    },
+    SetAmbience {
+        track: String,
+    },
+    LoadLevel {
+        level_id: String,
+    },
     SaveCheckpoint,
-    StartQuest { quest_id: String, title: String, objective: String },
-    CompleteQuest { quest_id: String, reward_item: Option<String> },
+    StartQuest {
+        quest_id: String,
+        title: String,
+        objective: String,
+    },
+    CompleteQuest {
+        quest_id: String,
+        reward_item: Option<String>,
+    },
     SetNpcBehavior {
         npc_id: String,
         #[serde(serialize_with = "serialize_unit_enum_as_str")]
@@ -886,16 +905,28 @@ pub enum RuleAction {
         #[serde(serialize_with = "serialize_unit_enum_as_str")]
         disposition: NpcDisposition,
     },
-    OpenNpcDialogue { npc_id: String, node_id: Option<String> },
+    OpenNpcDialogue {
+        npc_id: String,
+        node_id: Option<String>,
+    },
     /// Close a door again (its edge becomes the door's `closed_kind`).
-    CloseDoor { door_id: String },
+    CloseDoor {
+        door_id: String,
+    },
     /// Ask the Audio Center's score for music state `state`; it switches on the score's sync
     /// point (beat, bar, loop end or now). `manifold audio validate` checks the name.
-    SetMusicState { state: String },
+    SetMusicState {
+        state: String,
+    },
     /// Fire the score's stinger `stinger` over the music.
-    PlayStinger { stinger: String },
+    PlayStinger {
+        stinger: String,
+    },
     /// Set audio parameter `param` (a score parameter or a built-in such as `combat`).
-    SetAudioParam { param: String, value: f32 },
+    SetAudioParam {
+        param: String,
+        value: f32,
+    },
 }
 
 /// Serialize a unit-only enum value as its serde name in a plain string.
@@ -903,10 +934,7 @@ pub enum RuleAction {
 /// TOML and JSON already write unit variants as strings, so their output is unchanged. RON would
 /// otherwise write a bare identifier, which cannot be read back from inside an internally tagged
 /// enum such as [`RuleAction`] (serde buffers it as a unit value and loses the name).
-fn serialize_unit_enum_as_str<T: Serialize, S: serde::Serializer>(
-    value: &T,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
+fn serialize_unit_enum_as_str<T: Serialize, S: serde::Serializer>(value: &T, serializer: S) -> Result<S::Ok, S::Error> {
     match serde_json::to_value(value) {
         Ok(serde_json::Value::String(s)) => serializer.serialize_str(&s),
         _ => value.serialize(serializer),
@@ -1106,13 +1134,7 @@ impl World {
     /// cell middle) and an [`EdgeKind::Open`] edge, which has no wall surface. Doorways and windows
     /// are accepted; the pose may then lie in the opening, so keep `along` clear of
     /// [`EdgeKind::opening`] unless the object is meant to hang above or below it.
-    pub fn wall_mount_pose(
-        &self,
-        cell: CellId,
-        edge: u8,
-        along: f32,
-        standoff: f32,
-    ) -> Result<Pose, String> {
+    pub fn wall_mount_pose(&self, cell: CellId, edge: u8, along: f32, standoff: f32) -> Result<Pose, String> {
         if (cell as usize) >= self.len() {
             return Err(format!("wall mount: unknown cell {cell}"));
         }
@@ -1122,10 +1144,7 @@ impl World {
         if !along.is_finite() || !(0.0..=1.0).contains(&along) {
             return Err(format!("wall mount: along {along} is not in 0..=1"));
         }
-        if !standoff.is_finite()
-            || standoff < 0.0
-            || crate::consts::WALL_T + standoff > 0.5
-        {
+        if !standoff.is_finite() || standoff < 0.0 || crate::consts::WALL_T + standoff > 0.5 {
             return Err(format!("wall mount: standoff {standoff} is not in 0..=0.44"));
         }
         if self.cell(cell).edges[edge as usize].kind == EdgeKind::Open {

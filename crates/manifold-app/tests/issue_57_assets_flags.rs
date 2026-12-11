@@ -123,7 +123,8 @@ fn missing_first_folder_is_reported_as_skipped() {
 fn skip_child() {
     let Some(root) = std::env::var_os(SKIP_CHILD_ROOT).map(PathBuf::from) else { return };
     let (game, engine) = (root.join("game"), root.join("engine"));
-    let opts = AppOptions::from_args(&args(&["--assets", game.to_str().unwrap(), "--assets", engine.to_str().unwrap()]));
+    let opts =
+        AppOptions::from_args(&args(&["--assets", game.to_str().unwrap(), "--assets", engine.to_str().unwrap()]));
     let dirs = opts.resolved_assets_dirs();
     if engine.is_dir() {
         assert_eq!(dirs, vec![engine]);

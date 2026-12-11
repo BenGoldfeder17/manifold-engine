@@ -138,15 +138,11 @@ mod imp {
 
             unsafe {
                 // Create every D3D12 object before NGX so no failure path below leaves NGX initialised.
-                let a0: ID3D12CommandAllocator =
-                    d3d.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
-                let a1: ID3D12CommandAllocator =
-                    d3d.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
-                let a2: ID3D12CommandAllocator =
-                    d3d.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
-                let list: ID3D12GraphicsCommandList = d3d
-                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a0, None)
-                    .ok()?;
+                let a0: ID3D12CommandAllocator = d3d.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
+                let a1: ID3D12CommandAllocator = d3d.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
+                let a2: ID3D12CommandAllocator = d3d.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
+                let list: ID3D12GraphicsCommandList =
+                    d3d.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a0, None).ok()?;
                 list.Close().ok()?;
                 let fence: ID3D12Fence = d3d.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
 
@@ -155,21 +151,13 @@ mod imp {
                 let _ = std::fs::create_dir_all(&log_dir);
                 let log_w = wide_nul(&log_dir);
 
-                let dll_dir = std::env::var("DLSS_DLL_DIR")
-                    .ok()
-                    .map(std::path::PathBuf::from);
+                let dll_dir = std::env::var("DLSS_DLL_DIR").ok().map(std::path::PathBuf::from);
                 let dll_w = dll_dir.as_deref().map(wide_nul);
                 let dll_ptr = dll_w.as_ref().map(|v| v.as_ptr()).unwrap_or(std::ptr::null());
 
                 let pid = CString::new(PROJECT_GUID).ok()?;
                 let ver = CString::new(env!("CARGO_PKG_VERSION")).ok()?;
-                let r = manifold_ngx_init(
-                    pid.as_ptr(),
-                    ver.as_ptr(),
-                    log_w.as_ptr(),
-                    dll_ptr,
-                    d3d.as_raw(),
-                );
+                let r = manifold_ngx_init(pid.as_ptr(), ver.as_ptr(), log_w.as_ptr(), dll_ptr, d3d.as_raw());
                 if r != NGX_SUCCESS {
                     return None;
                 }
@@ -251,11 +239,7 @@ mod imp {
             ok
         }
 
-        fn create_feature(
-            &mut self,
-            device: &wgpu::Device,
-            key: ((u32, u32), (u32, u32), QualityPreset),
-        ) -> bool {
+        fn create_feature(&mut self, device: &wgpu::Device, key: ((u32, u32), (u32, u32), QualityPreset)) -> bool {
             let (render_size, output_size, preset) = key;
             unsafe {
                 self.fence_val += 1;
@@ -269,10 +253,7 @@ mod imp {
                 }
 
                 // Allocate raw UAV output texture so wgpu never zero-clears NGX output.
-                let heap = D3D12_HEAP_PROPERTIES {
-                    Type: D3D12_HEAP_TYPE_DEFAULT,
-                    ..Default::default()
-                };
+                let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
                 let desc = D3D12_RESOURCE_DESC {
                     Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
                     Alignment: 0,
@@ -281,10 +262,7 @@ mod imp {
                     DepthOrArraySize: 1,
                     MipLevels: 1,
                     Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
-                    SampleDesc: DXGI_SAMPLE_DESC {
-                        Count: 1,
-                        Quality: 0,
-                    },
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                     Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
                     Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                 };
@@ -307,11 +285,7 @@ mod imp {
                     Some(t) => t,
                     None => return false,
                 };
-                let size = wgpu::Extent3d {
-                    width: output_size.0,
-                    height: output_size.1,
-                    depth_or_array_layers: 1,
-                };
+                let size = wgpu::Extent3d { width: output_size.0, height: output_size.1, depth_or_array_layers: 1 };
                 let hal_tex = wgpu::hal::dx12::Device::texture_from_raw(
                     raw_tex.clone(),
                     wgpu::TextureFormat::Rgba16Float,
@@ -329,14 +303,12 @@ mod imp {
                         sample_count: 1,
                         dimension: wgpu::TextureDimension::D2,
                         format: wgpu::TextureFormat::Rgba16Float,
-                        usage: wgpu::TextureUsages::TEXTURE_BINDING
-                            | wgpu::TextureUsages::STORAGE_BINDING,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
                         view_formats: &[],
                     },
                 );
 
-                if self.allocs[0].Reset().is_err() || self.list.Reset(&self.allocs[0], None).is_err()
-                {
+                if self.allocs[0].Reset().is_err() || self.list.Reset(&self.allocs[0], None).is_err() {
                     return false;
                 }
                 let flags = FLAG_IS_HDR | FLAG_MV_LOW_RES | FLAG_AUTO_EXPOSURE;
@@ -397,9 +369,7 @@ mod imp {
             unsafe {
                 let slot = (self.frame_no % 3) as usize;
                 self.wait_fence(self.slot_fence[slot]);
-                if self.allocs[slot].Reset().is_err()
-                    || self.list.Reset(&self.allocs[slot], None).is_err()
-                {
+                if self.allocs[slot].Reset().is_err() || self.list.Reset(&self.allocs[slot], None).is_err() {
                     return false;
                 }
 
@@ -468,12 +438,7 @@ impl DlssBackend {
         None
     }
 
-    pub fn optimal_render_size(
-        &self,
-        _out_w: u32,
-        _out_h: u32,
-        _preset: QualityPreset,
-    ) -> Option<(u32, u32)> {
+    pub fn optimal_render_size(&self, _out_w: u32, _out_h: u32, _preset: QualityPreset) -> Option<(u32, u32)> {
         None
     }
 

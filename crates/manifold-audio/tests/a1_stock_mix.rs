@@ -158,10 +158,7 @@ fn compare_with_baseline(name: &str, samples: &[f32]) {
         );
         return;
     };
-    let before: Vec<f32> = raw
-        .as_chunks::<4>().0.iter()
-        .map(|b| f32::from_le_bytes(*b))
-        .collect();
+    let before: Vec<f32> = raw.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
     assert_eq!(before.len(), samples.len(), "{name}: length differs from the baseline");
     let mut differing = 0usize;
     let mut max_diff = 0.0f32;

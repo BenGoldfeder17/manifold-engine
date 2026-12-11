@@ -68,7 +68,11 @@ fn figure(id: &str, nose: bool, extra_clip: Option<&str>) -> MeshAsset {
         MeshNode::from_trs("body", Some(0), [0.0; 3], id_q, [1.0; 3]),
     ];
     let hold = |name: &str, t: [f32; 3]| {
-        AnimationClip::named(name, 1.0, vec![AnimChannel::linear(1, vec![0.0, 1.0], ChannelValues::Translation(vec![t, t]))])
+        AnimationClip::named(
+            name,
+            1.0,
+            vec![AnimChannel::linear(1, vec![0.0, 1.0], ChannelValues::Translation(vec![t, t]))],
+        )
     };
     // "Idle" is not clip 0, so a fallback to it is not the clip-0 default.
     let mut clips = vec![
@@ -329,7 +333,11 @@ fn named_clips_win_and_unknown_names_are_reported_once() {
     step_all(&mut s, idle(), 10);
     let warnings = avatar_warnings(&s);
     assert_eq!(warnings.len(), 1, "{:?}", s.setup_warnings);
-    assert!(warnings[0].contains("'Wave'") && warnings[0].contains("using the automatic choice for 'idle'"), "{}", warnings[0]);
+    assert!(
+        warnings[0].contains("'Wave'") && warnings[0].contains("using the automatic choice for 'idle'"),
+        "{}",
+        warnings[0]
+    );
     assert!(warnings[0].contains("player 0 avatar") && warnings[0].contains("'figure'"), "{}", warnings[0]);
     assert_eq!(clip(&s, 0), "Idle", "the automatic choice");
     step_all(&mut s, forward(), 20);
@@ -546,7 +554,8 @@ fn the_avatar_survives_checkpoints_level_loads_and_new_guests() {
     assert_eq!(s.player(1).avatar, Some(av.clone()), "a new guest copies player 0's");
 
     let level = |id: &str| LevelDescriptor::from_world(id, id, w.clone(), PostProfile::CleanModern);
-    let mut m = LevelManager::from_descriptors("38e", assets(), vec![level("a"), level("b")], None, false).expect("manager");
+    let mut m =
+        LevelManager::from_descriptors("38e", assets(), vec![level("a"), level("b")], None, false).expect("manager");
     let guest_av = PlayerAvatar::new("figure_nose");
     {
         let s = m.session_mut();

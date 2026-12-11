@@ -10,8 +10,8 @@ use manifold_core::gpu::{LightBake, pack_cells};
 use manifold_core::view::Camera;
 use manifold_core::world::World;
 use manifold_render::{
-    BackendPreference, DebugView, FrameScene, GpuContext, RayQuality, RenderConfig, Renderer,
-    UpscaleMode, create_headless_context,
+    BackendPreference, DebugView, FrameScene, GpuContext, RayQuality, RenderConfig, Renderer, UpscaleMode,
+    create_headless_context,
 };
 
 const W: u32 = 640;
@@ -172,7 +172,10 @@ fn game_material_renders_and_updates_layer_by_layer() {
     r.upload_cells(&ctx.device, &ctx.queue, &pack_cells(&world, &LightBake::flat(world.len(), 0.35)));
     let c_127 = floor_colour(&frame(&ctx, &mut r, &reg, &world, "mat127"), FAR);
     eprintln!("the same floor as material 127: {c_127:?}");
-    assert!(same(c_far_plain, c_127, 10.0), "material 208 without an override: {c_far_plain:?}, material 127: {c_127:?}");
+    assert!(
+        same(c_far_plain, c_127, 10.0),
+        "material 208 without an override: {c_far_plain:?}, material 127: {c_127:?}"
+    );
     world.cell_mut(far).floor_mat = 208;
     r.upload_cells(&ctx.device, &ctx.queue, &pack_cells(&world, &LightBake::flat(world.len(), 0.35)));
 
@@ -198,5 +201,8 @@ fn game_material_renders_and_updates_layer_by_layer() {
     assert!(reg.clear_material_override(208));
     assert_eq!(r.sync_material_overrides(&ctx.device, &ctx.queue, &reg), 0);
     let c_far = floor_colour(&frame(&ctx, &mut r, &reg, &world, "cleared"), FAR);
-    assert!(same(c_far, c_far_plain, 1.0), "material 208 after its override was cleared: {c_far:?}, before it was set: {c_far_plain:?}");
+    assert!(
+        same(c_far, c_far_plain, 1.0),
+        "material 208 after its override was cleared: {c_far:?}, before it was set: {c_far_plain:?}"
+    );
 }
