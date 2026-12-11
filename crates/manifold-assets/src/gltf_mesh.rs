@@ -95,6 +95,22 @@ impl MeshImportOptions {
         self
     }
 
+    /// Options from the `assets.toml` / recipe keys: `scale` wins, then `real_scale`, otherwise
+    /// `TargetHeight(height)`; `keep_origin` keeps the authored origin. `height` must already be
+    /// resolved (each caller keeps its own fallback: the manifest uses `fallback_height`, recipes
+    /// clamp to 4 cells). A `scale` that is not a finite positive number is ignored here; recipes
+    /// reject it before calling. The texture size is the default; callers set theirs with
+    /// [`MeshImportOptions::with_texture_size`].
+    pub fn from_keys(scale: Option<f32>, real_scale: bool, height: f32, keep_origin: bool) -> Self {
+        let sizing = match scale {
+            Some(k) if k.is_finite() && k > 0.0 => MeshSizing::Scale(k),
+            _ if real_scale => MeshSizing::RealScale,
+            _ => MeshSizing::TargetHeight(height),
+        };
+        let origin = if keep_origin { MeshOrigin::Authored } else { MeshOrigin::Grounded };
+        Self { sizing, origin, texture_size: MESH_TEX_SIZE }
+    }
+
     /// The same options with base-colour images kept at `size` (`256` or `1024`).
     pub fn with_texture_size(mut self, size: u32) -> Self {
         self.texture_size = size;

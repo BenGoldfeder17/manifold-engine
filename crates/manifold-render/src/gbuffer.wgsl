@@ -292,7 +292,8 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
     let c = cells[cell];
     let to_cell = c.e_to[e];
     if (to_cell == NO_CELL) {
-      hit_surf = SURF_VOID;
+      // The world's edge: sky on an open world boundary, the void otherwise.
+      hit_surf = select(SURF_VOID, SURF_SKY, edge_open_sky(c, e));
       hit_cell = cell;
       hit_pos = o;
       let en = edge_n(e);

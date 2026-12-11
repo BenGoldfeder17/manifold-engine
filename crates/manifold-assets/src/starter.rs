@@ -94,19 +94,13 @@ impl MeshManifestEntry {
     /// is missing or not a positive number. A `scale` that is not a positive number is ignored
     /// (see [`MeshManifestEntry::import_warnings`]).
     pub fn import_options(&self, fallback_height: f32) -> MeshImportOptions {
-        let sizing = match self.scale {
-            Some(k) if k.is_finite() && k > 0.0 => MeshSizing::Scale(k),
-            _ if self.real_scale => MeshSizing::RealScale,
-            _ => MeshSizing::TargetHeight(
-                if self.target_height.is_finite() && self.target_height > 0.0 {
-                    self.target_height
-                } else {
-                    fallback_height
-                },
-            ),
+        let height = if self.target_height.is_finite() && self.target_height > 0.0 {
+            self.target_height
+        } else {
+            fallback_height
         };
-        let origin = if self.keep_origin { MeshOrigin::Authored } else { MeshOrigin::Grounded };
-        MeshImportOptions { sizing, origin, texture_size: self.texture_size.unwrap_or(crate::bvh::MESH_TEX_SIZE) }
+        MeshImportOptions::from_keys(self.scale, self.real_scale, height, self.keep_origin)
+            .with_texture_size(self.texture_size.unwrap_or(crate::bvh::MESH_TEX_SIZE))
     }
 
     /// Problems with this entry's import keys (the manifest is read leniently, so they are

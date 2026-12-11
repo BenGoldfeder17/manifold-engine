@@ -691,10 +691,11 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
   } else if (hit_surf == SURF_FLOOR) {
     // Darken gently right against closed room walls for grounded architectural seams
     var wall_near = 1.0;
-    if (c.e_to[0] == NO_CELL) { wall_near = min(wall_near, 1.0 - hit_pos.x); }
-    if (c.e_to[1] == NO_CELL) { wall_near = min(wall_near, 1.0 - hit_pos.y); }
-    if (c.e_to[2] == NO_CELL) { wall_near = min(wall_near, hit_pos.x); }
-    if (c.e_to[3] == NO_CELL) { wall_near = min(wall_near, hit_pos.y); }
+    // (An open world boundary has no wall there.)
+    if (c.e_to[0] == NO_CELL && !edge_open_slab(c, 0u)) { wall_near = min(wall_near, 1.0 - hit_pos.x); }
+    if (c.e_to[1] == NO_CELL && !edge_open_slab(c, 1u)) { wall_near = min(wall_near, 1.0 - hit_pos.y); }
+    if (c.e_to[2] == NO_CELL && !edge_open_slab(c, 2u)) { wall_near = min(wall_near, hit_pos.x); }
+    if (c.e_to[3] == NO_CELL && !edge_open_slab(c, 3u)) { wall_near = min(wall_near, hit_pos.y); }
     arch_ao = smoothstep(0.0, 0.24, wall_near) * 0.38 + 0.62;
   }
 
@@ -1026,6 +1027,13 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
     }
 
     // Resolve step result for `active_job`
+    if (!cur_step.hit_inside && edge_open_sky(cells[r_cell], cur_step.exit_edge)) {
+      // Open world boundary: leaving through this edge reaches the sky.
+      cur_step.hit_inside = true;
+      cur_step.surf = SURF_SKY;
+      cur_step.best_t = cur_step.t_exit;
+      cur_step.index = cur_step.exit_edge;
+    }
     if (is_shadow) {
       if (active_job == 4u && cur_step.hit_inside && cur_step.surf == SURF_SKY) {
         // Sun shadow ray reached open sky ceiling -> unoccluded sunlight (Cook-Torrance GGX!)
@@ -1041,8 +1049,9 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
         continue;
       }
       if ((r_t + cur_step.t_exit) >= r_tmax) {
-        // Reached light target unoccluded!
-        if (active_job < 4u) {
+        // Reached light target unoccluded! A sun ray (job 4) that runs out of range unblocked
+        // counts as lit only in an open-sky area (`flag::OPEN_BOUNDARY`).
+        if (active_job < 4u || (cell_flags(cells[r_cell]) & FLAG_OPEN_BOUNDARY) != 0u) {
           let ndl = max(dot(shade_n, job_ldir), 0.0);
           diff_irrad = diff_irrad + job_weight * (ndl * diff_energy);
           spec_accum = spec_accum + job_weight * ggx_specular(shade_n, view_dir, job_ldir, f0, rough);

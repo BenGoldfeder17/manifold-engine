@@ -50,6 +50,8 @@ impl WorldBuilder {
     }
 
     /// Symmetric portal gluing with optional orientation-reversing `flip` and vertical lift `dz`.
+    /// Both edges stop being the world's edge of an open-sky area (their
+    /// `flag::OPEN_BOUNDARY_EDGE0 << e` record from [`WorldBuilder::open_boundary`] is cleared).
     pub fn link_ex(
         &mut self,
         a: CellId,
@@ -92,6 +94,9 @@ impl WorldBuilder {
             visuals: vb,
             no_return: false,
         };
+        let rec = crate::consts::flag::OPEN_BOUNDARY_EDGE0;
+        self.cells[a as usize].flags &= !(rec << ea);
+        self.cells[b as usize].flags &= !(rec << eb);
     }
 
     /// Directed one-way portal: a body may walk from `a`'s edge `ea` into `b`'s edge `eb`, but not back.
@@ -101,6 +106,9 @@ impl WorldBuilder {
     ///   back is refused.
     /// - If `b`'s edge already leads somewhere else, it is left unchanged ("the door behind you
     ///   leads elsewhere"). Its kind must then match `kind`, or `validate` reports a mismatch.
+    ///
+    /// Like [`WorldBuilder::link_ex`], it clears the open-sky world-edge record of each edge it
+    /// links.
     #[allow(clippy::too_many_arguments)]
     pub fn link_one_way(
         &mut self,
@@ -134,6 +142,7 @@ impl WorldBuilder {
             visuals: va,
             no_return: false,
         };
+        self.cells[a as usize].flags &= !(crate::consts::flag::OPEN_BOUNDARY_EDGE0 << ea);
     }
 
     pub fn is_symmetric(&self, a: CellId, ea: u8) -> bool {
@@ -231,6 +240,44 @@ impl WorldBuilder {
         }
         self.template = saved;
         patch
+    }
+
+    /// Mark `patch` as an open-sky area whose outer edges are the world's edge: on every cell of the
+    /// patch whose ceiling is `mat::SKY`, set `flag::OPEN_BOUNDARY` and record as the world's edge
+    /// (`flag::OPEN_BOUNDARY_EDGE0 << e`) exactly those edges on the patch's outer ring that are
+    /// unlinked now. See the flag for what changes (rays only; bodies are still stopped). Unlinked
+    /// inner edges stay walls, and so do edges unlinked later (the faces portals and links leave
+    /// behind); linking an edge later (`link`, `link_ex`, `link_one_way`, `seam`) clears its
+    /// record, so rooms may be joined to the area before or after this call. Call it before
+    /// gluing portals on the seams between the area and other rooms: a later call records the ring
+    /// as it is then, including the faces that portals left behind. Ray casts through `march`
+    /// (physics, aiming) end on a boundary edge's plane as `Surf::Sky`, so a portal cannot be aimed
+    /// at it.
+    /// Ids of `patch` outside this builder are skipped. Returns how many cells were flagged (the
+    /// patch's open-sky cells, including any that already had the flag).
+    pub fn open_boundary(&mut self, patch: &Patch) -> usize {
+        use crate::consts::flag::{OPEN_BOUNDARY, OPEN_BOUNDARY_EDGE0};
+        let len = self.cells.len() as u64;
+        let start = (patch.base as u64).min(len) as usize;
+        let end = (patch.base as u64 + patch.w as u64 * patch.h as u64).min(len) as usize;
+        let mut flagged = 0;
+        for (i, c) in self.cells[start..end].iter_mut().enumerate() {
+            if c.ceil_mat == mat::SKY {
+                // Position in the patch (the range is empty unless it starts at `patch.base`).
+                let (k, w) = (i as u64, patch.w as u64);
+                let (x, y) = (k % w, k / w);
+                let ring = [x + 1 == w, y + 1 == patch.h as u64, x == 0, y == 0];
+                let mut flags = (c.flags & !(OPEN_BOUNDARY_EDGE0 * 0xF)) | OPEN_BOUNDARY;
+                for (e, (&outer, edge)) in ring.iter().zip(&c.edges).enumerate() {
+                    if outer && !edge.linked() {
+                        flags |= OPEN_BOUNDARY_EDGE0 << e;
+                    }
+                }
+                c.flags = flags;
+                flagged += 1;
+            }
+        }
+        flagged
     }
 
     /// Place a structural corner pillar on `(cell, corner)` and propagate across the entire vertex ring.
