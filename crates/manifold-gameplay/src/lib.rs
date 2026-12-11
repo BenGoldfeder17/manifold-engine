@@ -1543,14 +1543,16 @@ pub struct GameSession {
     /// Game-supplied camera of each local player's view (`camera_overrides[i]` for player `i`;
     /// missing or `None` = that player's eye). Set with [`GameSession::set_camera_override`].
     /// Not saved in checkpoints (`restore_state` keeps the live ones); a new session (level
-    /// load) starts without overrides.
+    /// load) starts without overrides. [`GameSession::replace_world`] clears them too (their
+    /// cells name the old world): set them again in `on_level_loaded`.
     pub camera_overrides: Vec<Option<Camera>>,
     /// `(view, reason)` of refused game cameras already reported in `setup_warnings`.
     warned_camera_overrides: BTreeSet<(usize, &'static str)>,
     /// Draw a `PLAYER_BODY` billboard for each local player (default `true`). A game that draws
     /// its own bodies (a kart, a rider) turns it off. Like `camera_overrides` it belongs to this
-    /// session: a new session (level load, hot reload, a respawn that rebuilds the session)
-    /// starts with it `true`, so a game sets it again when a level is loaded.
+    /// session: a new session (level load, hot reload, a respawn that rebuilds the session,
+    /// [`GameSession::replace_world`]) starts with it `true`, so a game sets it again in
+    /// `on_level_loaded`.
     pub player_body_sprites: bool,
     /// Player whose controls `step` is simulating (0 outside the per-player part of the step).
     acting_player: usize,
@@ -2394,10 +2396,10 @@ impl GameSession {
     /// `world_generation()` + 1. Lighting is baked for the new world; player, actors, NPCs,
     /// physics, HUD (`session.hud`, including its panel switches, `minimal` and the Game Over /
     /// Victory texts) and every setting are those of `GameSession::new` (`has_level_manager`
-    /// included: it is `false` again). `extra_meshes` is emptied, since its poses name cells of
-    /// the old world. Sounds queued by [`GameSession::register_sound`] that no audio sync has
-    /// registered yet are carried into the new session (the Audio Center keeps registered sounds
-    /// across worlds). Call it from
+    /// included: it is `false` again). `extra_meshes` and `camera_overrides` are emptied, since
+    /// their poses and cameras name cells of the old world. Sounds queued by
+    /// [`GameSession::register_sound`] that no audio sync has registered yet are carried into
+    /// the new session (the Audio Center keeps registered sounds across worlds). Call it from
     /// `ManifoldGame::before_step` or `on_tick`: the app then
     /// notices the new generation at the end of the frame, calls `on_level_loaded` and re-uploads
     /// everything to the GPU. Called from anywhere else (a window event, a menu callback), the GPU
