@@ -11,7 +11,7 @@
 use crate::{CharacterController, GameEvent, GameSession, InteractTarget, PlayerInput, ViewVisibility};
 use manifold_core::consts::{BODY_H, BODY_H_CROUCH, BODY_R};
 use manifold_core::motion::{Body, try_move};
-use manifold_core::topo::{Located, Unfolded, Xf, pass_sight, unfold, xf_of};
+use manifold_core::topo::{Located, Unfolded, Xf, pass_link, pass_sight, unfold, unfold_within, xf_of};
 use manifold_core::validate::walk_distances_to;
 use manifold_core::view::{Camera, GameStatus, MAX_PLAYERS};
 use manifold_core::world::{CellId, NpcBehavior, NpcDisposition, Pose};
@@ -274,6 +274,36 @@ fn carry_along_line(world: &manifold_core::world::World, cell: CellId, p: [f32; 
     None
 }
 
+/// Most cells [`locate_camera_point`] lists when the straight line is refused.
+const CAMERA_FLOOD_CELLS: usize = 4096;
+
+/// The cell holding the point `p` of `cell`'s chart: carried along the straight line from the
+/// cell's centre (`carry_along_line`); where that line meets an edge with no cell behind it, the
+/// first image (fewest portal steps first, `unfold_within` order) of a cell reachable within
+/// `|p - centre| + 1` cells whose square holds `p`. `None` when neither finds one or `p` is not
+/// finite. The search lists at most `CAMERA_FLOOD_CELLS` images (fewest portal steps kept), so
+/// it stays bounded for a far camera, and a camera written tens of cells from its cell, past
+/// that many images, is refused even where a cell holds it.
+fn locate_camera_point(world: &manifold_core::world::World, cell: CellId, p: [f32; 2]) -> Option<Located> {
+    if let Some(l) = carry_along_line(world, cell, p) {
+        return Some(l);
+    }
+    if !p[0].is_finite() || !p[1].is_finite() {
+        return None;
+    }
+    let reach = camera_reach(p);
+    unfold_within(world, cell, [0.5, 0.5], reach, CAMERA_FLOOD_CELLS, pass_link).iter().find_map(|u| {
+        let xf = u.to_root.inverse();
+        let q = xf.point(p);
+        ((0.0..=1.0).contains(&q[0]) && (0.0..=1.0).contains(&q[1])).then_some(Located { cell: u.cell, p: q, xf })
+    })
+}
+
+/// How far from its cell's centre [`locate_camera_point`] searches for the cell holding `p`.
+fn camera_reach(p: [f32; 2]) -> f32 {
+    (p[0] - 0.5).hypot(p[1] - 0.5) + 1.0
+}
+
 impl GameSession {
     /// Number of local players: 1 + the number of guests.
     pub fn player_count(&self) -> usize {
@@ -432,14 +462,17 @@ impl GameSession {
     /// in the chart of `camera.cell` (cell-local position; in a mirrored chart its `mirror` must
     /// match), and its own `fov_y` is used, clamped to 0.05..3.0 rad. A position outside the
     /// cell's `[0, 1]^2` square (a chase camera written as the kart's position minus three cells
-    /// of its heading, in the kart's cell) is carried along the straight line from the cell's
-    /// centre to it, through the open edges that line crosses, into the cell it lies in, with
-    /// its height, yaw and mirror state, as a body crossing them would be; `view_camera` returns
-    /// the carried camera.
+    /// of its heading, in the kart's cell) is placed in the cell that holds it: carried along the
+    /// straight line from the cell's centre through the edges that line crosses into another
+    /// cell (closed doors included), or, where that line meets an edge with no cell behind it
+    /// (an outer wall, a pillar or a missing cell), in the first cell (fewest portal steps first)
+    /// reachable within the point's distance from the centre plus one cell whose square holds
+    /// it. Its height, yaw and mirror state are carried as a body crossing those edges would be;
+    /// `view_camera` returns the placed camera. This is placement, not occlusion: a camera
+    /// behind a wall or a closed door is placed where it is.
     ///
     /// A camera with a non-finite value (any of `pos`, `yaw`, `pitch`, `roll`, `fov_y`), a cell
-    /// outside the world, a position the straight line from its cell's centre reaches only
-    /// through a wall (it cannot be carried), or a
+    /// outside the world, a position no cell reachable that way holds, or a
     /// `view` at or above [`GameSession::player_count`] is ignored and the view keeps the camera
     /// it had. Each kind of refusal is reported once per view in `setup_warnings` (this is a
     /// per-frame call). Aiming, interaction, the compass and the minimap stay with the player;
@@ -471,7 +504,7 @@ impl GameSession {
                 let c = if inside {
                     c
                 } else {
-                    match carry_along_line(&self.world, c.cell, [c.pos[0], c.pos[1]]) {
+                    match locate_camera_point(&self.world, c.cell, [c.pos[0], c.pos[1]]) {
                         Some(l) => Camera {
                             cell: l.cell,
                             pos: [l.p[0], l.p[1], c.pos[2] + l.xf.dz],
@@ -481,9 +514,12 @@ impl GameSession {
                         },
                         None => {
                             let msg = format!(
-                                "set_camera_override: view {view}: camera at {:?} in cell {} ignored: the straight line from \
-                                 the cell's centre to it meets a wall (give the cell the camera is in)",
-                                c.pos, c.cell
+                                "set_camera_override: view {view}: camera at {:?} in cell {} ignored: no cell within {:.1} \
+                                 cells of the cell's centre holds that point (it is past an outer wall or a pillar, or the \
+                                 cell holding it is farther by portal steps: give the cell the camera is in)",
+                                c.pos,
+                                c.cell,
+                                camera_reach([c.pos[0], c.pos[1]])
                             );
                             self.warn_camera_override(view, "beyond a wall", msg);
                             return;
