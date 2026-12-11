@@ -1,12 +1,14 @@
 //! `GameSession::replace_world`: a new world in the same session, with the asset registry moved
-//! (not cloned), lighting baked for the new world, guests carried and the generation bumped.
+//! (not cloned), lighting baked for the new world, guests carried, queued audio requests carried
+//! and the generation bumped.
 
 use manifold_assets::{AssetRegistry, CoordSpace, MeshAsset, MeshNode, PartBuilder};
+use manifold_audio::AudioEngine;
 use manifold_core::builder::WorldBuilder;
 use manifold_core::consts::mat;
 use manifold_core::view::PostProfile;
 use manifold_core::world::{LevelMeta, Pose, World};
-use manifold_gameplay::GameSession;
+use manifold_gameplay::{AudioEmitterDef, GameEvent, GameSession, ManifoldGame, PlayerInput, StandardGame};
 use manifold_light::{BakeConfig, bake};
 
 /// One room of `w` x `d` cells with a light, the player at its first cell.
@@ -104,4 +106,89 @@ fn guests_are_carried() {
     let mut solo = session(room_world(3, 1));
     solo.replace_world(room_world(2, 2), PostProfile::CleanModern);
     assert_eq!(solo.player_count(), 1);
+}
+
+/// A score over the built-in (synthesized) clips, so it works with `AudioEngine::silent()`.
+const SCORE: &str = r#"
+[parameters.mood]
+[parameters.intensity]
+
+[states.play]
+track = "track_arcane_cathedral_choir"
+[states.done]
+track = "track_chase_tension_percussion"
+
+[stingers.level_complete]
+clip = "track_victory_horizon_theme"
+
+[[bindings]]
+event = "player_fired"
+set_param = "intensity"
+value = 0.9
+
+[score]
+initial_state = "play"
+"#;
+
+#[test]
+fn queued_audio_is_carried_across_replace_world() {
+    let mut game = StandardGame::new("t", session(room_world(3, 1)));
+    let audio = AudioEngine::silent();
+    audio.with_center(|ac| ac.load_score_toml(SCORE, "t").unwrap()).unwrap();
+    game.sync_audio(&audio);
+
+    // Requests of every kind queued in the frame that swaps the world.
+    let out = game.session.step(&PlayerInput { fire: true, ..PlayerInput::default() }, 0.05);
+    assert!(out.events.contains(&GameEvent::PlayerFired), "{:?}", out.events);
+    let s = &mut game.session;
+    s.set_music_state_now("done", 0.0);
+    s.set_audio_param("mood", 0.25);
+    s.fire_stinger("level_complete");
+    s.play_sound_event("track_victory_horizon_theme", 0.5);
+    let cell = s.player.pose.cell;
+    let east = [s.player.pose.x + 0.3, s.player.pose.y, s.player.phys.z];
+    assert!(s.play_sound_event_at(cell, east, "door_hydraulic_open", 0.8));
+    assert!(s.play_sfx_at(cell, east, "door_hydraulic_open", 0.8));
+    s.queued_sfx.push("ui_click_confirm".into());
+    s.queued_music = Some("track_aether_ambient_synth".into());
+    s.queued_ambience = Some("ambient_fluorescent_hum".into());
+    s.add_audio_emitter(AudioEmitterDef {
+        id: "radio".into(),
+        cell,
+        pos: east,
+        sound: "ambient_reactor_drone".into(),
+        ..AudioEmitterDef::default()
+    });
+    let commands = s.audio.commands.clone();
+    let sfx = s.queued_sfx.clone();
+    let positional = s.queued_positional_sfx.clone();
+    let music = s.queued_music.clone();
+    let ambience = s.queued_ambience.clone();
+    assert_eq!(commands.len(), 5, "{commands:?}");
+    assert_eq!(positional.len(), 1, "{positional:?}");
+
+    s.replace_world(room_world(4, 3), PostProfile::CleanModern);
+    assert_eq!(s.world.len(), 12, "the world was replaced");
+    assert_eq!(s.audio.commands, commands);
+    assert_eq!(s.queued_sfx, sfx);
+    assert_eq!(s.queued_positional_sfx, positional);
+    assert_eq!(s.queued_music, music);
+    assert_eq!(s.queued_ambience, ambience);
+    assert!(s.audio_emitters().is_empty(), "runtime emitters are session state of the old world");
+    assert_eq!(s.audio_param("mood"), None, "the parameter mirror is the new session's");
+
+    // As `on_level_loaded` would: a request made after the swap applies after the carried ones.
+    s.set_audio_param("mood", 0.5);
+    game.sync_audio(&audio);
+    let st = audio.with_center(|ac| ac.inspect()).unwrap();
+    assert_eq!(st.music_state.as_deref(), Some("done"));
+    let param = |name: &str| audio.with_center(|ac| ac.param(name)).unwrap();
+    assert!(param("mood").is_some_and(|v| (v - 0.5).abs() < 1e-6), "mood {:?}", param("mood"));
+    assert!(
+        param("intensity").is_some_and(|v| (v - 0.9).abs() < 1e-6),
+        "the carried player_fired event reached the score's binding: {:?}",
+        param("intensity")
+    );
+    let warnings = audio.with_center(|ac| ac.runtime_warnings().to_vec()).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
 }

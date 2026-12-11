@@ -2463,9 +2463,14 @@ impl GameSession {
     /// physics, HUD (`session.hud`, including its panel switches, `minimal` and the Game Over /
     /// Victory texts) and every setting are those of `GameSession::new` (`has_level_manager`
     /// included: it is `false` again). `extra_meshes` and `camera_overrides` are emptied, since
-    /// their poses and cameras name cells of the old world. Sounds queued by
-    /// [`GameSession::register_sound`] that no audio sync has registered yet are carried into
-    /// the new session (the Audio Center keeps registered sounds across worlds). Call it from
+    /// their poses and cameras name cells of the old world. Audio requests queued and not yet
+    /// synced (music and ambience requests, `queued_sfx`, `queued_positional_sfx`,
+    /// `audio.commands`, the frame's game events for palette sounds and score bindings, and
+    /// sounds queued by [`GameSession::register_sound`]) are carried into the new session ahead
+    /// of anything queued after the swap, as a `LevelManager` level change does: the Audio Center
+    /// outlives sessions, and a positional sound was resolved to pan and distance when it was
+    /// queued. Runtime emitters are not carried (the next sync fades them out), and `audio_param`
+    /// answers for the new session only. Call it from
     /// `ManifoldGame::before_step` or `on_tick`: the app then
     /// notices the new generation at the end of the frame, gives each player whose new view is
     /// still the default its previous [`PlayerView`] back, calls `on_level_loaded` (which may set
@@ -2482,7 +2487,7 @@ impl GameSession {
         let assets = std::mem::replace(&mut self.assets, AssetRegistry::empty());
         let guests = self.guests.len();
         let generation = self.world_generation;
-        let sounds = self.audio.take_pending_sounds();
+        let outbox = self.take_audio_outbox();
         let mut fresh = GameSession::new(world, assets, post_profile);
         for i in 1..=guests {
             let spawn = fresh.default_guest_spawn(i);
@@ -2491,7 +2496,7 @@ impl GameSession {
             }
         }
         fresh.world_generation = generation.wrapping_add(1);
-        fresh.audio.queue_pending_sounds(sounds);
+        fresh.put_audio_outbox(outbox);
         *self = fresh;
     }
 

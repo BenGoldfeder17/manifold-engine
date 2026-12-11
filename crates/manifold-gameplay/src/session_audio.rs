@@ -8,7 +8,7 @@
 //! headlessly with `AudioEngine::silent()`. Nothing here feeds back into the simulation: no RNG
 //! is consumed and no simulation state is changed.
 
-use crate::{GameEvent, GameSession};
+use crate::{GameEvent, GameSession, PositionalSfx};
 use manifold_audio::{AudioBus, AudioCenter, AudioClip, AudioEngine, BindingCondition, BindingSignal, EmitterFrame};
 use manifold_core::topo::{pass_sight, unfold};
 use manifold_core::view::{SoundAt, SoundKind, hear};
@@ -121,6 +121,59 @@ impl SessionAudio {
             combat_secs: self.combat_secs,
             ..SessionAudio::default()
         }
+    }
+}
+
+/// Audio requests a session has queued and no sync has applied yet
+/// (`GameSession::replace_world` carries them into the new session).
+pub(crate) struct AudioOutbox {
+    music: Option<String>,
+    ambience: Option<String>,
+    sfx: Vec<String>,
+    positional_sfx: Vec<PositionalSfx>,
+    commands: Vec<AudioCommand>,
+    events: Vec<HeardEvent>,
+    sounds: Vec<PendingSound>,
+}
+
+impl GameSession {
+    /// Take every queued audio request: `queued_music`, `queued_ambience`, `queued_sfx`,
+    /// `queued_positional_sfx`, `audio.commands`, `audio.events` and the sounds queued by
+    /// `register_sound` (each left empty / `None`).
+    pub(crate) fn take_audio_outbox(&mut self) -> AudioOutbox {
+        AudioOutbox {
+            music: self.queued_music.take(),
+            ambience: self.queued_ambience.take(),
+            sfx: std::mem::take(&mut self.queued_sfx),
+            positional_sfx: std::mem::take(&mut self.queued_positional_sfx),
+            commands: std::mem::take(&mut self.audio.commands),
+            events: std::mem::take(&mut self.audio.events),
+            sounds: self.audio.take_pending_sounds(),
+        }
+    }
+
+    /// Put requests taken with `take_audio_outbox` in front of this session's own: each list
+    /// becomes the outbox's entries followed by the session's (so a request made after the
+    /// swap, for example in `on_level_loaded`, is applied after them); `queued_music` and
+    /// `queued_ambience` keep the session's value when it has one, else take the outbox's;
+    /// the sounds go through `queue_pending_sounds` before the session's own (one per slug,
+    /// the session's replacing a carried one of the same slug).
+    pub(crate) fn put_audio_outbox(&mut self, outbox: AudioOutbox) {
+        /// `own` becomes `carried` followed by `own`'s entries (no allocation when `own` is empty).
+        fn put_in_front<T>(own: &mut Vec<T>, mut carried: Vec<T>) {
+            carried.append(own);
+            *own = carried;
+        }
+        let AudioOutbox { music, ambience, sfx, positional_sfx, commands, events, sounds } = outbox;
+        self.queued_music = self.queued_music.take().or(music);
+        self.queued_ambience = self.queued_ambience.take().or(ambience);
+        put_in_front(&mut self.queued_sfx, sfx);
+        put_in_front(&mut self.queued_positional_sfx, positional_sfx);
+        put_in_front(&mut self.audio.commands, commands);
+        put_in_front(&mut self.audio.events, events);
+        let own = self.audio.take_pending_sounds();
+        self.audio.queue_pending_sounds(sounds);
+        self.audio.queue_pending_sounds(own);
     }
 }
 
