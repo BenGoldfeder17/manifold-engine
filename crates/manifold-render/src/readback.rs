@@ -37,7 +37,7 @@ impl GBufferSample {
     /// For a mesh hit: the instance (an index into [`GBufferReadback::instances`]) and the
     /// triangle, counted from the instance's first triangle (`instances[i].meta[3]`).
     pub fn mesh_hit(&self) -> Option<(u32, u32)> {
-        (self.surf == Self::SURF_MESH).then(|| {
+        (self.surf == Self::SURF_MESH).then_some({
             (
                 self.index | ((self.extra & 0xFF) << 8),
                 self.part | (((self.extra >> 8) & 0x7FF) << 8),
