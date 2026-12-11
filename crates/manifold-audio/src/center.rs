@@ -205,7 +205,8 @@ pub fn builtin_music_track_specs() -> [MusicTrackSpec; 16] {
     ]
 }
 
-/// Complete default catalog covering all 48 SFX/ambience clips (`0..47`) and 16 music tracks (`100..115`).
+/// Complete default catalog covering all 49 SFX/ambience clips (`0..47` and `116`, the grass
+/// footstep added after the music ids) and 16 music tracks (`100..115`).
 pub fn builtin_audio_catalog_entries() -> Vec<AudioAssetEntry> {
     let mk_sfx = |clip_id: u16,
                   id: &str,
@@ -235,12 +236,13 @@ pub fn builtin_audio_catalog_entries() -> Vec<AudioAssetEntry> {
         mk_sfx(1, "ambient_wind_courtyard", AudioBus::Ambience, "ambience", 0.65, true, 0.0, 1.80, "Open-sky breezy courtyard wind swell loop"),
         mk_sfx(2, "ambient_reactor_drone", AudioBus::Ambience, "ambience", 0.65, true, 0.0, 1.60, "Deep sci-fi magnetic containment fusion core harmonic drone"),
         mk_sfx(3, "ambient_dungeon_rumble", AudioBus::Ambience, "ambience", 0.60, true, 0.0, 1.80, "Subterranean stone cavern low-frequency resonance loop"),
-        // Surface footsteps (4..9)
+        // Surface footsteps (4..9, 116)
         mk_sfx(4, "footstep_concrete", AudioBus::Sfx, "footsteps", 0.70, false, 0.06, 0.24, "Crisp architectural concrete & ceramic tile footstep"),
         mk_sfx(5, "footstep_carpet", AudioBus::Sfx, "footsteps", 0.58, false, 0.05, 0.22, "Damped soft loop-pile Backrooms carpet footstep"),
         mk_sfx(6, "footstep_metal", AudioBus::Sfx, "footsteps", 0.75, false, 0.06, 0.28, "Resonant industrial diamond-plate & catwalk metallic boot clank"),
         mk_sfx(7, "footstep_wood", AudioBus::Sfx, "footsteps", 0.68, false, 0.05, 0.25, "Hollow hardwood parquet & oak plank footstep"),
         mk_sfx(8, "footstep_gravel", AudioBus::Sfx, "footsteps", 0.72, false, 0.07, 0.26, "Crunchy exterior gravel & dirt courtyard step"),
+        mk_sfx(116, "footstep_grass", AudioBus::Sfx, "footsteps", 0.60, false, 0.06, 0.22, "Soft lawn and turf footstep"),
         mk_sfx(9, "footstep_water_splash", AudioBus::Sfx, "footsteps", 0.76, false, 0.08, 0.34, "Shallow puddle & courtyard fountain water splash"),
         // Interactions & UI (10..13)
         mk_sfx(10, "terminal_chime", AudioBus::Ui, "interaction", 0.78, false, 0.0, 0.65, "Dual-tone sci-fi holographic console confirmation chime"),

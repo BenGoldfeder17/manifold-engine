@@ -1074,22 +1074,27 @@ impl AudioCenter {
     fn map_cue_to_catalog(&mut self, kind: SoundKind) -> (SoundKind, AudioBus, f32) {
         match kind {
             SoundKind::Footstep(m) => {
-                let slug = match m {
-                    mat::CARPET => "footstep_carpet",
+                // Clips to try in order. Grass falls back to gravel for asset folders baked
+                // before `footstep_grass` existed, then to the soft procedural step.
+                let slugs: &[&str] = match m {
+                    mat::CARPET => &["footstep_carpet"],
                     mat::BRUSHED_STEEL
                     | mat::RUSTED_IRON
                     | mat::DIAMOND_PLATE
                     | mat::COPPER_PATINA
                     | mat::GOLD_LEAF
-                    | mat::SCIFI_HULL => "footstep_metal",
-                    mat::WOOD_PLANKS | mat::PARQUET_WOOD | mat::DARK_WALNUT => "footstep_wood",
-                    mat::GRASS_TURF | mat::DIRT_GRAVEL => "footstep_gravel",
-                    _ => "footstep_concrete",
+                    | mat::SCIFI_HULL => &["footstep_metal"],
+                    mat::WOOD_PLANKS | mat::PARQUET_WOOD | mat::DARK_WALNUT => &["footstep_wood"],
+                    mat::GRASS_TURF => &["footstep_grass", "footstep_gravel"],
+                    mat::DIRT_GRAVEL => &["footstep_gravel"],
+                    _ => &["footstep_concrete"],
                 };
-                if let Some(cid) = self.clip_id(slug)
-                    && self.clips.contains_key(&cid)
-                {
-                    return (SoundKind::AssetClip(cid), AudioBus::Sfx, 0.06);
+                for slug in slugs {
+                    if let Some(cid) = self.clip_id(slug)
+                        && self.clips.contains_key(&cid)
+                    {
+                        return (SoundKind::AssetClip(cid), AudioBus::Sfx, 0.06);
+                    }
                 }
                 (kind, AudioBus::Sfx, 0.05)
             }
@@ -1533,6 +1538,7 @@ fn synth_voice_sample(
         SoundKind::Footstep(m) => {
             let (freq, crisp) = match m {
                 mat::CARPET => (95.0, 0.15),
+                mat::GRASS_TURF => (85.0, 0.12),
                 mat::BRUSHED_STEEL | mat::RUSTED_IRON | mat::DIAMOND_PLATE => (210.0, 0.55),
                 mat::WOOD_PLANKS | mat::PARQUET_WOOD | mat::DARK_WALNUT => (140.0, 0.30),
                 _ => (155.0, 0.42),
@@ -1873,16 +1879,99 @@ pub fn decode_wav(bytes: &[u8]) -> Result<AudioClip, String> {
     })
 }
 
+/// Decode an Ogg Vorbis file to a clip.
+///
+/// Only Vorbis is decoded. A file whose Ogg pages hold no Vorbis stream (Opus, FLAC, Speex, ...)
+/// fails with an error naming what it holds and how to convert it (an Opus, FLAC or Speex file
+/// is named from its first page even when bytes after the pages, such as a tag, stop the full
+/// page walk). In a file with several
+/// streams per link (a Skeleton index, metadata or video next to the audio) the first Vorbis
+/// stream of each link is decoded and the others are dropped. A chained file whose links differ
+/// in channel count or sample rate is refused (one clip has one format). When the pages cannot
+/// be walked (junk before or between them), the bytes go to the decoder unchanged.
 pub fn decode_ogg(bytes: &[u8]) -> Result<AudioClip, String> {
-    let mut reader = OggStreamReader::new(Cursor::new(bytes))
-        .map_err(|e| format!("OGG header decode error: {e}"))?;
+    // The page walk is advisory: when it fails, the original bytes are decoded as they are.
+    let walk = ogg_pages(bytes).ok();
+    let mut first_vorbis_ident = None;
+    let mut filtered = None;
+    if let Some(pages) = &walk {
+        let links = ogg_links(bytes, pages);
+        // (a) A link without a Vorbis stream cannot be played.
+        for (i, link) in links.iter().enumerate() {
+            if link.vorbis.is_none() {
+                let held: Vec<&str> = link.streams.iter().map(|s| ogg_codec_desc(s.1)).collect();
+                let which = if links.len() > 1 {
+                    format!("link {} of {} of the chained Ogg file", i + 1, links.len())
+                } else {
+                    "Ogg file".to_string()
+                };
+                return Err(format!(
+                    "{which} holds {}; only Ogg Vorbis (or WAV) is supported: {OGG_CONVERT_HINT}",
+                    held.join(" and ")
+                ));
+            }
+        }
+        // (b) Links whose Vorbis streams differ in channels or rate would be misread.
+        let formats: Vec<(usize, u8, u32)> = links
+            .iter()
+            .enumerate()
+            .filter_map(|(i, link)| {
+                let (_, packet) = link.vorbis.clone()?;
+                let id = lewton::header::read_header_ident(&bytes[packet]).ok()?;
+                Some((i, id.audio_channels, id.audio_sample_rate))
+            })
+            .collect();
+        first_vorbis_ident = formats.first().filter(|f| f.0 == 0).map(|f| (f.1, f.2));
+        if let Some(&(i0, ch0, rate0)) = formats.first()
+            && let Some(&(i, ch, rate)) = formats.iter().find(|f| (f.1, f.2) != (ch0, rate0))
+        {
+            return Err(format!(
+                "chained Ogg file has Vorbis links in different formats ({ch0} ch {rate0} Hz \
+                 in link {}, {ch} ch {rate} Hz in link {}); one clip plays one format: \
+                 convert it to a single stream, e.g. `ffmpeg -i in.ogg -c:a libvorbis out.ogg`",
+                i0 + 1,
+                i + 1
+            ));
+        }
+        // (c) Keep only the first Vorbis stream of each link when a link holds several.
+        if links.iter().any(|l| l.streams.len() > 1) {
+            let serials: Vec<u32> =
+                links.iter().filter_map(|l| l.vorbis.as_ref().map(|v| v.0)).collect();
+            filtered = Some(vorbis_only(bytes, pages, &serials));
+        }
+    }
+    // (d) Decode with lewton.
+    let input = filtered.as_deref().unwrap_or(bytes);
+    // When the walk failed (e.g. a tag after the last page), a whole first page still names
+    // the codec of a file that is not Vorbis.
+    let first_codec = if walk.is_none() { ogg_first_page_codec(bytes) } else { None };
+    let fail = |stage: &str, e: lewton::VorbisError| -> String {
+        if !bytes.windows(4).any(|w| w == b"OggS") {
+            return "not an Ogg file (no Ogg page found); only Ogg Vorbis (or WAV) is supported"
+                .to_string();
+        }
+        if let Some(codec) = first_codec.filter(|c| matches!(*c, "Opus" | "FLAC" | "Speex")) {
+            return format!(
+                "Ogg file holds {} (its first stream; the rest of the file is not a run of \
+                 Ogg pages); only Ogg Vorbis (or WAV) is supported: {OGG_CONVERT_HINT}",
+                ogg_codec_desc(codec)
+            );
+        }
+        let format = match first_vorbis_ident {
+            Some((ch, rate)) => format!(" (Vorbis stream: {ch} ch {rate} Hz)"),
+            None => String::new(),
+        };
+        format!("Ogg Vorbis {stage} decode error: {e:?}{format}; if the file plays elsewhere, {OGG_CONVERT_HINT}")
+    };
+    let mut reader =
+        OggStreamReader::new(Cursor::new(input)).map_err(|e| fail("header", e))?;
     let channels = reader.ident_hdr.audio_channels.max(1) as usize;
     let sample_rate = reader.ident_hdr.audio_sample_rate;
     let mut samples_left = Vec::new();
     let mut samples_right = Vec::new();
     while let Some(pkt) = reader
         .read_dec_packet_itl()
-        .map_err(|e| format!("OGG packet decode error: {e}"))?
+        .map_err(|e| fail("packet", e))?
     {
         for frame in pkt.chunks_exact(channels) {
             let l = frame[0] as f32 / 32768.0;
@@ -1902,6 +1991,165 @@ pub fn decode_ogg(bytes: &[u8]) -> Result<AudioClip, String> {
     })
 }
 
+const OGG_CONVERT_HINT: &str = "convert it, e.g. `ffmpeg -i in.ogg -c:a libvorbis out.ogg`";
+
+/// One Ogg page as found by [`ogg_pages`]: byte ranges into the file and the header fields
+/// the stream filter needs.
+struct OggPage {
+    /// The whole page (header, segment table and body).
+    range: std::ops::Range<usize>,
+    /// Header type flags (0x02 = first page of a logical stream).
+    header_type: u8,
+    serial: u32,
+    /// Index of the link (chain element) the page belongs to.
+    link: usize,
+    /// The bytes of the page's first packet that lie on this page.
+    first_packet: std::ops::Range<usize>,
+}
+
+impl OggPage {
+    fn bos(&self) -> bool {
+        self.header_type & 0x02 != 0
+    }
+}
+
+/// The logical streams of one link, from its beginning-of-stream pages.
+struct OggLink {
+    /// (serial, codec) of each stream, in page order.
+    streams: Vec<(u32, &'static str)>,
+    /// Serial and identification-packet bytes of the link's first Vorbis stream.
+    vorbis: Option<(u32, std::ops::Range<usize>)>,
+}
+
+/// Walk the Ogg pages of `bytes` back to back from offset 0, without checking CRCs (the
+/// decoder does). Fails on anything that is not a page where one should start, a bad version,
+/// a truncated page, or a first page that does not begin a stream. A link is a run of
+/// beginning-of-stream pages and the pages after it up to the next beginning-of-stream page.
+fn ogg_pages(bytes: &[u8]) -> Result<Vec<OggPage>, String> {
+    let mut pages: Vec<OggPage> = Vec::new();
+    let mut links = 0usize;
+    let mut at = 0usize;
+    while at < bytes.len() {
+        let head = bytes
+            .get(at..at + 27)
+            .ok_or_else(|| format!("truncated Ogg page header at byte {at}"))?;
+        if &head[0..4] != b"OggS" {
+            return Err(format!("no Ogg page at byte {at}"));
+        }
+        if head[4] != 0 {
+            return Err(format!("Ogg page version {} at byte {at}", head[4]));
+        }
+        let header_type = head[5];
+        let serial = u32::from_le_bytes([head[14], head[15], head[16], head[17]]);
+        let segments = head[26] as usize;
+        let lacing = bytes
+            .get(at + 27..at + 27 + segments)
+            .ok_or_else(|| format!("truncated Ogg segment table at byte {at}"))?;
+        let body_start = at + 27 + segments;
+        let body_len: usize = lacing.iter().map(|&l| l as usize).sum();
+        let end = body_start + body_len;
+        if end > bytes.len() {
+            return Err(format!("truncated Ogg page at byte {at}"));
+        }
+        let first_len: usize = match lacing.iter().position(|&l| l < 255) {
+            Some(last) => lacing[..=last].iter().map(|&l| l as usize).sum(),
+            None => body_len,
+        };
+        let bos = header_type & 0x02 != 0;
+        let link = match pages.last() {
+            None if !bos => return Err("the first Ogg page does not begin a stream".into()),
+            Some(prev) if !bos || prev.bos() => prev.link,
+            _ => {
+                links += 1;
+                links - 1
+            }
+        };
+        pages.push(OggPage {
+            range: at..end,
+            header_type,
+            serial,
+            link,
+            first_packet: body_start..body_start + first_len,
+        });
+        at = end;
+    }
+    if pages.is_empty() {
+        return Err("no Ogg page".into());
+    }
+    Ok(pages)
+}
+
+/// The codec of the stream begun by a whole Ogg page at offset 0, whatever follows it (only
+/// used to word an error when [`ogg_pages`] fails on the whole file).
+fn ogg_first_page_codec(bytes: &[u8]) -> Option<&'static str> {
+    let segments = *bytes.get(26)? as usize;
+    let body_len: usize = bytes.get(27..27 + segments)?.iter().map(|&l| l as usize).sum();
+    let first = bytes.get(..27 + segments + body_len)?;
+    let pages = ogg_pages(first).ok()?;
+    Some(ogg_codec(&first[pages.first()?.first_packet.clone()]))
+}
+
+/// Group the beginning-of-stream pages of a successful walk into links.
+fn ogg_links(bytes: &[u8], pages: &[OggPage]) -> Vec<OggLink> {
+    let mut links: Vec<OggLink> = Vec::new();
+    for page in pages.iter().filter(|p| p.bos()) {
+        if links.len() <= page.link {
+            links.push(OggLink {
+                streams: Vec::new(),
+                vorbis: None,
+            });
+        }
+        let link = &mut links[page.link];
+        let codec = ogg_codec(&bytes[page.first_packet.clone()]);
+        link.streams.push((page.serial, codec));
+        if codec == "Vorbis" && link.vorbis.is_none() {
+            link.vorbis = Some((page.serial, page.first_packet.clone()));
+        }
+    }
+    links
+}
+
+/// The codec of a logical stream, from the magic at the start of its first packet.
+fn ogg_codec(first_packet: &[u8]) -> &'static str {
+    const MAGICS: [(&[u8], &str); 6] = [
+        (b"\x01vorbis", "Vorbis"),
+        (b"OpusHead", "Opus"),
+        (b"\x7fFLAC", "FLAC"),
+        (b"Speex   ", "Speex"),
+        (b"fishead\0", "Skeleton"),
+        (b"\x80theora", "Theora"),
+    ];
+    MAGICS
+        .iter()
+        .find(|(magic, _)| first_packet.starts_with(magic))
+        .map_or("unknown", |&(_, codec)| codec)
+}
+
+/// How an error names a stream of `codec` (a name from [`ogg_codec`]).
+fn ogg_codec_desc(codec: &str) -> &'static str {
+    match codec {
+        "Vorbis" => "Vorbis audio",
+        "Opus" => "Opus audio",
+        "FLAC" => "FLAC audio",
+        "Speex" => "Speex audio",
+        "Skeleton" => "a Skeleton index",
+        "Theora" => "Theora video",
+        _ => "a stream of unknown codec",
+    }
+}
+
+/// The pages of `bytes` that belong to stream `serials[link]` of their link, unchanged and in
+/// order (their CRCs stay valid).
+fn vorbis_only(bytes: &[u8], pages: &[OggPage], serials: &[u32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    for page in pages {
+        if serials.get(page.link) == Some(&page.serial) {
+            out.extend_from_slice(&bytes[page.range.clone()]);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1909,7 +2157,7 @@ mod tests {
     #[test]
     fn audio_center_plays_music_crossfades_and_mixes_buses() {
         let mut ac = AudioCenter::builtin_starter(22_050);
-        assert_eq!(ac.entries().len(), 64);
+        assert_eq!(ac.entries().len(), 65);
         assert!(ac.play_music("track_helios_cyber_pulse", 0.0));
         assert!(ac.set_ambience("ambient_reactor_drone", 0.0));
         ac.trigger(SoundCue {
@@ -2220,5 +2468,59 @@ mod tests {
         let n = stream.len();
         stream[n - 8..n - 4].copy_from_slice(&u32::MAX.to_le_bytes());
         assert_eq!(decode_wav(&stream).unwrap().samples_left, vec![0.5, -0.5]);
+    }
+
+    /// One Ogg page with whole packets and a valid CRC.
+    fn ogg_test_page(header_type: u8, serial: u32, sequence: u32, packets: &[&[u8]]) -> Vec<u8> {
+        let mut lacing = Vec::new();
+        let mut body = Vec::new();
+        for p in packets {
+            lacing.extend(std::iter::repeat_n(255u8, p.len() / 255));
+            lacing.push((p.len() % 255) as u8);
+            body.extend_from_slice(p);
+        }
+        let mut out = b"OggS\0".to_vec();
+        out.push(header_type);
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&serial.to_le_bytes());
+        out.extend_from_slice(&sequence.to_le_bytes());
+        out.extend_from_slice(&[0; 4]);
+        out.push(lacing.len() as u8);
+        out.extend_from_slice(&lacing);
+        out.extend_from_slice(&body);
+        let mut crc = 0u32;
+        for &b in &out {
+            crc ^= (b as u32) << 24;
+            for _ in 0..8 {
+                crc = if crc & 0x8000_0000 != 0 { (crc << 1) ^ 0x04C1_1DB7 } else { crc << 1 };
+            }
+        }
+        out[22..26].copy_from_slice(&crc.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn skeleton_is_filtered_out() {
+        let ident = [b"\x01vorbis".as_slice(), &[0u8; 23]].concat();
+        let long_audio = vec![0x42u8; 600]; // spans several lacing values
+        let skel_bos = ogg_test_page(0x02, 1, 0, &[b"fishead\0\x03\0\0\0"]);
+        let vorbis_bos = ogg_test_page(0x02, 2, 0, &[&ident]);
+        let skel_bone = ogg_test_page(0, 1, 1, &[b"fisbone\0\x01\x02"]);
+        let vorbis_hdrs = ogg_test_page(0, 2, 1, &[b"\x03vorbis\0\0\0\0\0\0\0\0\x01", b"\x05vorbis"]);
+        let skel_eos = ogg_test_page(0x04, 1, 2, &[]);
+        let vorbis_audio = ogg_test_page(0x04, 2, 2, &[&long_audio, b"\x00\x01"]);
+        let parts = [&skel_bos, &vorbis_bos, &skel_bone, &vorbis_hdrs, &skel_eos, &vorbis_audio];
+        let bytes: Vec<u8> = parts.iter().flat_map(|p| p.iter().copied()).collect();
+
+        let pages = ogg_pages(&bytes).expect("walk");
+        assert_eq!(pages.len(), 6);
+        assert!(pages.iter().all(|p| p.link == 0));
+        let links = ogg_links(&bytes, &pages);
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].streams, vec![(1, "Skeleton"), (2, "Vorbis")]);
+        assert_eq!(links[0].vorbis.as_ref().map(|v| v.0), Some(2));
+
+        let expected = [vorbis_bos, vorbis_hdrs, vorbis_audio].concat();
+        assert_eq!(vorbis_only(&bytes, &pages, &[2]), expected);
     }
 }

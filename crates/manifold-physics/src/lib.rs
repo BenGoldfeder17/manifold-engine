@@ -31,7 +31,7 @@ pub use fields::{FieldSample, ForceField, sample_fields_at};
 pub use materials::{PhysicsMaterial, surface_physics};
 pub use rigid::{
     BodyId, ColliderShape, DEFAULT_EXPLOSION_DAMAGE, ExplosionHit, PhysicsEvent, PhysicsRayHit,
-    PhysicsWorld, Projectile, ProjectileId, RigidBody, TriggerVolume,
+    PhysicsWorld, Projectile, ProjectileId, RigidBody, TriggerVolume, circle_box_contact_xy,
 };
 pub use rigid::DEFAULT_SPLASH_DAMAGE;
 pub use rigid::{PlayerProbe, is_player_owner};

@@ -1292,7 +1292,7 @@ pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, Stri
         atlas_paths.push(name.to_string());
     }
 
-    // 4. Synthesize all 48 Starter Content 16-bit PCM `.wav` spatial audio, physics foley & ambience clips
+    // 4. Synthesize all 49 Starter Content 16-bit PCM `.wav` spatial audio, physics foley & ambience clips
     let audio_specs = builtin_audio_specs();
     let ext_audio_specs = extended_audio_specs();
     let mega_audio = mega_audio_specs();
@@ -4427,7 +4427,7 @@ pub fn starter_industrial_warehouse_blueprint() -> LevelBlueprint {
 }
 
 // ============================================================================
-// 20 Procedural DSP 16-bit PCM `.wav` Spatial Audio & Ambience Synthesizers
+// 21 Procedural DSP 16-bit PCM `.wav` Spatial Audio & Ambience Synthesizers
 // ============================================================================
 
 struct AudioClipSpec {
@@ -4438,7 +4438,7 @@ struct AudioClipSpec {
     sample_fn: fn(f32) -> f32,
 }
 
-fn builtin_audio_specs() -> [AudioClipSpec; 20] {
+fn builtin_audio_specs() -> [AudioClipSpec; 21] {
     [
         // Ambience (4)
         AudioClipSpec {
@@ -4469,7 +4469,7 @@ fn builtin_audio_specs() -> [AudioClipSpec; 20] {
             duration_secs: 1.80,
             sample_fn: synth_dungeon_rumble_sample,
         },
-        // Footsteps (6)
+        // Footsteps (7)
         AudioClipSpec {
             slug: "footstep_concrete",
             category: "footsteps",
@@ -4504,6 +4504,13 @@ fn builtin_audio_specs() -> [AudioClipSpec; 20] {
             description: "Crunchy exterior gravel & dirt courtyard step",
             duration_secs: 0.26,
             sample_fn: synth_step_gravel,
+        },
+        AudioClipSpec {
+            slug: "footstep_grass",
+            category: "footsteps",
+            description: "Soft lawn and turf footstep",
+            duration_secs: 0.22,
+            sample_fn: synth_step_grass,
         },
         AudioClipSpec {
             slug: "footstep_water_splash",
@@ -4658,6 +4665,14 @@ fn synth_step_gravel(t: f32) -> f32 {
     let env = (t / 0.03).min(1.0) * (-t * 16.0).exp();
     let gate = ((t * 190.0).sin() * (t * 430.0).cos()).abs();
     hash_noise(t * 0.75, 131) * gate * env * 0.75
+}
+
+/// Soft lawn step: a damped low heel thud with a short, quiet high rustle of blades on top.
+fn synth_step_grass(t: f32) -> f32 {
+    let env = (t / 0.012).min(1.0) * (-t * 22.0).exp();
+    let thud = (t * 82.0 * TAU).sin() * 0.62;
+    let rustle = hash_noise(t, 137) * (-t * 70.0).exp() * 0.30;
+    (thud + rustle) * env * 0.42
 }
 
 fn synth_step_water(t: f32) -> f32 {
@@ -5097,5 +5112,22 @@ mod registry_tests {
         assert_eq!(reg.custom_pbr_emissive[1][3], 0.0);
         assert!(reg.warnings.iter().any(|w| w.contains("bogus")));
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn grass_step_is_soft() {
+        let specs = builtin_audio_specs();
+        let spec = |slug: &str| specs.iter().find(|s| s.slug == slug).unwrap_or_else(|| panic!("no spec '{slug}'"));
+        let peak = |s: &AudioClipSpec| -> f32 {
+            let n = (s.duration_secs * 22_050.0) as usize;
+            (0..n).map(|i| (s.sample_fn)(i as f32 / 22_050.0).abs()).fold(0.0, f32::max)
+        };
+        let grass = spec("footstep_grass");
+        let gravel = spec("footstep_gravel");
+        assert_eq!(grass.category, "footsteps");
+        assert!(grass.duration_secs < 1.0, "grass step lasts {} s", grass.duration_secs);
+        let (pg, pv) = (peak(grass), peak(gravel));
+        assert!(pg > 0.01, "grass step is silent (peak {pg})");
+        assert!(pg < pv, "grass peak {pg} is not below gravel's {pv}");
     }
 }

@@ -1,5 +1,5 @@
 engine_version = "0.1.0"
-total_files = 836
+total_files = 837
 audio_center_manifest = "audio/audio_center.toml"
 level_playlist_manifest = "levels/level_playlist.toml"
 atlases = [
@@ -2822,6 +2822,13 @@ category = "footsteps"
 path = "audio/footstep_gravel.wav"
 duration_secs = 0.26
 description = "Crunchy exterior gravel & dirt courtyard step"
+
+[[audio]]
+id = "footstep_grass"
+category = "footsteps"
+path = "audio/footstep_grass.wav"
+duration_secs = 0.22
+description = "Soft lawn and turf footstep"
 
 [[audio]]
 id = "footstep_water_splash"

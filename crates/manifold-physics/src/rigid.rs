@@ -11,7 +11,7 @@ use manifold_core::march::{Surf, march, snap_to_edge};
 use manifold_core::motion::{Body as MotionBody, try_move};
 use manifold_core::rng::Rng;
 use manifold_core::solid::{cell_boxes, edge_blocks};
-use manifold_core::topo::{V2, Xf, edge_coords, exit_edge, pass_sight, unfold, xf_of};
+use manifold_core::topo::{Unfolded, V2, Xf, edge_coords, exit_edge, pass_sight, unfold, xf_of};
 use manifold_core::world::{CellId, ConstraintDef, ConstraintKind, ForceFieldDef, Pose, World};
 use serde::{Deserialize, Serialize};
 
@@ -47,6 +47,112 @@ impl ColliderShape {
             Self::Box { half_extents } => half_extents[2] * 2.0,
         }
     }
+}
+
+/// Contact of a circle (centre `p`, `radius`) with a box footprint (centre `c`, half sizes
+/// `half` along and across `yaw`) in one chart: `Some((normal, depth))` when they overlap, with
+/// `normal` pointing from the box to the circle (unit) and `depth` the distance to move the
+/// circle along it to separate them. A centre inside the box leaves along the face of least
+/// penetration. Non-finite input gives `None`; negative half sizes are taken as their absolute
+/// value.
+pub fn circle_box_contact_xy(
+    p: [f32; 2],
+    radius: f32,
+    c: [f32; 2],
+    yaw: f32,
+    half: [f32; 2],
+) -> Option<([f32; 2], f32)> {
+    let inputs = [p[0], p[1], radius, c[0], c[1], yaw, half[0], half[1]];
+    if inputs.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let (s, co) = yaw.sin_cos();
+    let d = [p[0] - c[0], p[1] - c[1]];
+    // Into the box frame (turn by -yaw).
+    let local = [d[0] * co + d[1] * s, -d[0] * s + d[1] * co];
+    let h = [half[0].abs(), half[1].abs()];
+    // Not `f32::clamp`: it panics on bad bounds, and the shape comes from user data.
+    let q = [local[0].max(-h[0]).min(h[0]), local[1].max(-h[1]).min(h[1])];
+    let off = [local[0] - q[0], local[1] - q[1]];
+    let dist = (off[0] * off[0] + off[1] * off[1]).sqrt();
+    let (n_local, depth) = if dist <= 1e-6 {
+        let gap = [h[0] - local[0].abs(), h[1] - local[1].abs()];
+        let i = usize::from(gap[1] < gap[0]);
+        let mut n = [0.0f32; 2];
+        n[i] = if local[i] < 0.0 { -1.0 } else { 1.0 };
+        (n, gap[i] + radius)
+    } else {
+        ([off[0] / dist, off[1] / dist], radius - dist)
+    };
+    if depth <= 0.0 {
+        return None;
+    }
+    // Back by +yaw.
+    let n = [n_local[0] * co - n_local[1] * s, n_local[0] * s + n_local[1] * co];
+    Some((n, depth))
+}
+
+/// Most portal steps around the player that the player-vs-body tests look through for a long
+/// box (a box whose half diagonal plus the player's radius is above about 4.9 cells is seen only
+/// within these steps of its centre's cell).
+const MAX_PLAYER_BODY_STEPS: u32 = 8;
+
+/// Portal steps from the player's cell within which `shape` can touch a player of `radius`: two
+/// for spheres, cylinders and boxes whose half diagonal plus `radius` (`reach`) is at most one
+/// cell, more for longer boxes. A point within `reach` of a centre is `|dx| + |dy| <= reach *
+/// sqrt(2)` away, which is at most `min(2 * ceil(reach), floor(reach * sqrt(2)) + 2)` cell steps;
+/// capped at [`MAX_PLAYER_BODY_STEPS`]. NaN sizes never touch (the contact test gives `None`)
+/// and keep two steps; infinite ones hit the cap.
+fn player_body_steps(shape: &ColliderShape, radius: f32) -> u32 {
+    let ColliderShape::Box { half_extents } = *shape else {
+        return 2;
+    };
+    let radius = if radius.is_finite() { radius.abs() } else { 0.0 };
+    let reach = half_extents[0].hypot(half_extents[1]) + radius;
+    if reach.is_nan() || reach <= 1.0 {
+        return 2;
+    }
+    let steps = (2.0 * reach.ceil()).min((reach * std::f32::consts::SQRT_2).floor() + 2.0);
+    steps.min(MAX_PLAYER_BODY_STEPS as f32) as u32
+}
+
+/// Cells around `root` where a body can touch a player of `radius`: as many portal steps as the
+/// furthest-reaching non-debris body needs ([`player_body_steps`]; two when there is no long
+/// box). Each caller skips a body found deeper than its own [`player_body_steps`], so a long box
+/// somewhere does not bring every other body in from far away (in a portal level a cell several
+/// steps out can unfold onto the player's own spot while being another place). Beyond two steps
+/// the flood stops at the cell count of a flat grid's diamond of that depth.
+fn unfold_player_bodies(
+    world: &World,
+    root: CellId,
+    bodies: &[RigidBody],
+    radius: f32,
+) -> Vec<Unfolded> {
+    let depth = bodies
+        .iter()
+        .filter(|b| !b.is_debris)
+        .map(|b| player_body_steps(&b.shape, radius))
+        .max()
+        .unwrap_or(2);
+    if depth > 2 {
+        let d = depth as usize;
+        unfold(world, root, depth, 2 * d * (d + 1) + 1, pass_sight)
+    } else {
+        unfold(world, root, 2, 16, pass_sight)
+    }
+}
+
+/// The unfolded appearance of `body`'s cell around the player, if it is within the steps that
+/// body can reach the player from.
+fn player_body_cell<'a>(
+    unfolded: &'a [Unfolded],
+    body: &RigidBody,
+    radius: f32,
+) -> Option<&'a Unfolded> {
+    unfolded
+        .iter()
+        .find(|u| u.cell == body.pose.cell)
+        .filter(|u| u.depth <= player_body_steps(&body.shape, radius))
 }
 
 /// Portal-aware 3D rigid body (stackable crates, buoyant barrels, bouncing orbs, shatter debris, actor hitboxes).
@@ -720,6 +826,12 @@ impl PhysicsWorld {
     }
 
     /// Compute highest walkable top surface `z` from dynamic rigid bodies beneath the player (for standing on crates!).
+    ///
+    /// A body counts when its top is within `step_up` above `player_z` (and at most 0.18 below)
+    /// and the player's centre, widened to `0.65 * player_radius`, overlaps the body's footprint:
+    /// a box's turned rectangle ([`circle_box_contact_xy`]), a sphere's or cylinder's circle.
+    /// Bodies within two portal steps of the player's cell are looked at, and further when a
+    /// box body's footprint reaches that far (up to eight steps).
     pub fn player_support_z(
         &self,
         world: &World,
@@ -731,21 +843,35 @@ impl PhysicsWorld {
         if (player_pose.cell as usize) >= world.len() || self.bodies.is_empty() {
             return None;
         }
-        let unfolded = unfold(world, player_pose.cell, 1, 12, pass_sight);
+        let unfolded = unfold_player_bodies(world, player_pose.cell, &self.bodies, player_radius);
         let mut best: Option<f32> = None;
         for b in &self.bodies {
             if b.is_debris || Some(b.id) == self.carried_body {
                 continue;
             }
-            let Some(u) = unfolded.iter().find(|u| u.cell == b.pose.cell) else {
+            let Some(u) = player_body_cell(&unfolded, b, player_radius) else {
                 continue;
             };
             let b_xy = u.to_root.point([b.pose.x, b.pose.y]);
             let b_top = b.z + b.shape.height() + u.to_root.dz;
-            let dx = player_pose.x - b_xy[0];
-            let dy = player_pose.y - b_xy[1];
-            let reach = b.shape.radius_xy() + player_radius * 0.65;
-            if dx * dx + dy * dy <= reach * reach
+            let within = match b.shape {
+                // A box carries the player over its turned footprint only.
+                ColliderShape::Box { half_extents } => circle_box_contact_xy(
+                    [player_pose.x, player_pose.y],
+                    player_radius * 0.65,
+                    b_xy,
+                    u.to_root.yaw(b.pose.yaw),
+                    [half_extents[0], half_extents[1]],
+                )
+                .is_some(),
+                _ => {
+                    let dx = player_pose.x - b_xy[0];
+                    let dy = player_pose.y - b_xy[1];
+                    let reach = b.shape.radius_xy() + player_radius * 0.65;
+                    dx * dx + dy * dy <= reach * reach
+                }
+            };
+            if within
                 && b_top <= player_z + step_up
                 && b_top >= player_z - 0.18
             {
@@ -758,6 +884,9 @@ impl PhysicsWorld {
     /// Push the player's cylinder out of every rigid body it still overlaps (static hitboxes such as
     /// NPCs and turrets, and crates that could not be pushed any further), sliding along walls and
     /// through portals with [`try_move`]. The player's velocity into each body is removed.
+    /// A box blocks its footprint turned with the body ([`circle_box_contact_xy`]); spheres and
+    /// cylinders block a circle. Bodies within two portal steps of the player's cell are looked at,
+    /// and further when a box body's footprint reaches that far (up to eight steps).
     ///
     /// Bodies the player stands on or can step onto (top within `STEP_MAX`), debris, the carried
     /// body and bodies with `blocks_player == false` are ignored. Returns the corrected pose; when
@@ -773,13 +902,13 @@ impl PhysicsWorld {
         if (pose.cell as usize) >= world.len() || self.bodies.is_empty() {
             return pose;
         }
-        let unfolded = unfold(world, pose.cell, 1, 12, pass_sight);
+        let unfolded = unfold_player_bodies(world, pose.cell, &self.bodies, radius);
         let mut push = [0.0f32; 2];
         for b in &self.bodies {
             if b.is_debris || !b.blocks_player || Some(b.id) == self.carried_body {
                 continue;
             }
-            let Some(u) = unfolded.iter().find(|u| u.cell == b.pose.cell) else {
+            let Some(u) = player_body_cell(&unfolded, b, radius) else {
                 continue;
             };
             let bh = b.shape.height();
@@ -790,20 +919,34 @@ impl PhysicsWorld {
             if bh <= STEP_MAX || phys.z >= top - 0.14 || phys.z + height <= b_z {
                 continue;
             }
-            let dx = pose.x - b_xy[0];
-            let dy = pose.y - b_xy[1];
-            let min_d = radius + b.shape.radius_xy();
-            let d2 = dx * dx + dy * dy;
-            if d2 >= min_d * min_d {
-                continue;
-            }
-            let dist = d2.sqrt();
-            let n = if dist > 1e-4 {
-                [dx / dist, dy / dist]
+            let (n, pen) = if let ColliderShape::Box { half_extents } = b.shape {
+                // A box blocks its turned footprint, not a disc of its larger half size.
+                let Some(contact) = circle_box_contact_xy(
+                    [pose.x, pose.y],
+                    radius,
+                    b_xy,
+                    u.to_root.yaw(b.pose.yaw),
+                    [half_extents[0], half_extents[1]],
+                ) else {
+                    continue;
+                };
+                contact
             } else {
-                [-pose.yaw.cos(), -pose.yaw.sin()]
+                let dx = pose.x - b_xy[0];
+                let dy = pose.y - b_xy[1];
+                let min_d = radius + b.shape.radius_xy();
+                let d2 = dx * dx + dy * dy;
+                if d2 >= min_d * min_d {
+                    continue;
+                }
+                let dist = d2.sqrt();
+                let n = if dist > 1e-4 {
+                    [dx / dist, dy / dist]
+                } else {
+                    [-pose.yaw.cos(), -pose.yaw.sin()]
+                };
+                (n, min_d - dist)
             };
-            let pen = min_d - dist;
             push[0] += n[0] * pen;
             push[1] += n[1] * pen;
             let vn = phys.vel[0] * n[0] + phys.vel[1] * n[1];
@@ -1210,7 +1353,8 @@ impl PhysicsWorld {
             if !p.targetable || (player_pose.cell as usize) >= world.len() {
                 continue;
             }
-            let unfolded = unfold(world, player_pose.cell, 2, 16, pass_sight);
+            let unfolded =
+                unfold_player_bodies(world, player_pose.cell, &self.bodies, player_radius);
             for body in &mut self.bodies {
                 if !body.can_be_pushed
                     || body.inv_mass() == 0.0
@@ -1218,7 +1362,7 @@ impl PhysicsWorld {
                 {
                     continue;
                 }
-                let Some(u) = unfolded.iter().find(|u| u.cell == body.pose.cell) else {
+                let Some(u) = player_body_cell(&unfolded, body, player_radius) else {
                     continue;
                 };
                 let b_root_xy = u.to_root.point([body.pose.x, body.pose.y]);
@@ -1228,15 +1372,27 @@ impl PhysicsWorld {
                 if player_z >= b_root_z + bh - 0.14 || player_z + player_height < b_root_z {
                     continue;
                 }
-                let dx = b_root_xy[0] - player_pose.x;
-                let dy = b_root_xy[1] - player_pose.y;
-                let min_d = player_radius + body.shape.radius_xy();
-                let d2 = dx * dx + dy * dy;
-                if d2 < min_d * min_d {
-                    let dist = d2.sqrt().max(1e-4);
-                    let nx = dx / dist;
-                    let ny = dy / dist;
-                    let pen = min_d - dist;
+                // Direction from the player to the body and how far they overlap.
+                let contact = if let ColliderShape::Box { half_extents } = body.shape {
+                    circle_box_contact_xy(
+                        [player_pose.x, player_pose.y],
+                        player_radius,
+                        b_root_xy,
+                        u.to_root.yaw(body.pose.yaw),
+                        [half_extents[0], half_extents[1]],
+                    )
+                    .map(|(n, depth)| (-n[0], -n[1], depth))
+                } else {
+                    let dx = b_root_xy[0] - player_pose.x;
+                    let dy = b_root_xy[1] - player_pose.y;
+                    let min_d = player_radius + body.shape.radius_xy();
+                    let d2 = dx * dx + dy * dy;
+                    (d2 < min_d * min_d).then(|| {
+                        let dist = d2.sqrt().max(1e-4);
+                        (dx / dist, dy / dist, min_d - dist)
+                    })
+                };
+                if let Some((nx, ny, pen)) = contact {
                     let from_root = u.to_root.inverse();
                     let ldir = from_root.dir([nx, ny]);
                     if body.sleeping {
