@@ -188,7 +188,7 @@ A game is a crate that implements `manifold_gameplay::ManifoldGame` (or wraps a 
   | `door_locked_key` | `LOCKED — REQUIRES '{item}'` | `item`: key item id |
   | `door_locked` | `LOCKED` | |
   | `hold_fire` | `HOLD FIRE — {name} IS {disposition}` | upper-cased NPC name and disposition |
-  | `hit_by` | `{player}HIT BY {shooter} (-{damage} HP)` | `player`: `""` or `"P2 "`...; `shooter`: the NPC's name, or the actor's display name or id, upper-cased (`session.shooter_name(owner_id)`); `damage`: whole number |
+  | `hit_by` | `{player}HIT BY {shooter} (-{damage} HP)` | `player`: `""` or `"P2 "`...; `shooter`: the NPC's name, the actor's display name or id (upper-cased), or `TURRET` (`session.shooter_name(owner_id)`); `damage`: whole number |
   | `level_loaded` | `LOADED [{index}/{count}] {title}` | level number, level count, level title |
   | `level_reloaded` | `HOT-RELOADED '{level}'` | level id |
   | `checkpoint_restored` | `CHECKPOINT RESTORED` | |
