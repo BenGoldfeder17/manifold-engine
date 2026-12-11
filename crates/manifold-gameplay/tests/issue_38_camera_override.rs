@@ -392,3 +392,41 @@ fn step_sounds_and_explosions_are_heard_from_the_camera() {
     assert_eq!(explode(false), 0, "the player hears nothing from the closed room");
     assert_eq!(explode(true), 1, "the camera in the closed room hears the explosion");
 }
+
+#[test]
+fn a_camera_in_clear_sight_past_a_room_corner_is_carried_along_the_straight_line() {
+    // An L-shaped room: row 0 has columns 0..3, row 1 has columns 1..3 (no cell at (0, 1)).
+    let mut b = WorldBuilder::new();
+    let mut at = std::collections::HashMap::new();
+    for (x, y) in [(0, 0), (1, 0), (2, 0), (3, 0), (1, 1), (2, 1), (3, 1)] {
+        at.insert((x, y), b.add_cell());
+    }
+    for (x, y) in [(0, 0), (1, 0), (2, 0), (3, 0), (1, 1), (2, 1), (3, 1)] {
+        let c = at[&(x, y)];
+        if let Some(&e) = at.get(&(x + 1, y)) {
+            b.link(c, 0, e, 2, EdgeKind::Open);
+        }
+        if let Some(&n) = at.get(&(x, y + 1)) {
+            b.link(c, 1, n, 3, EdgeKind::Open);
+        }
+    }
+    let kart = at[&(3, 1)];
+    let world = b.finish(LevelMeta { spawn: Pose::new(kart, 0.5, 0.5, 0.0), ..LevelMeta::default() });
+    let mut s = session(world);
+    // A chase camera in cell (0, 0), written in the kart's cell as an offset of (-3, -1): the
+    // straight line from the kart's cell to it is clear; an axis-first walk meets the corner.
+    let cam = Camera { cell: kart, pos: [-2.5, -0.5, 0.8], yaw: 0.3, ..Camera::default() };
+    s.set_camera_override(0, Some(cam));
+    assert!(s.setup_warnings.is_empty(), "{:?}", s.setup_warnings);
+    let v = s.view_camera(0);
+    assert_eq!(v.cell, at[&(0, 0)], "{v:?}");
+    assert!(close(v.pos, [0.5, 0.5, 0.8]), "{:?}", v.pos);
+    assert!((v.yaw - 0.3).abs() < 1e-5 && !v.mirror, "{v:?}");
+
+    // The straight line itself meeting the corner is still refused: from (3, 1) to the missing
+    // (0, 1) (the point is past the wall of (1, 1)).
+    s.set_camera_override(0, Some(Camera { pos: [-2.5, 0.5, 0.8], ..cam }));
+    assert_eq!(s.view_camera(0), v, "the view keeps its camera");
+    assert_eq!(s.setup_warnings.len(), 1, "{:?}", s.setup_warnings);
+    assert!(s.setup_warnings[0].contains("wall"), "{:?}", s.setup_warnings);
+}

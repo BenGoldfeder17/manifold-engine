@@ -11,7 +11,7 @@
 use crate::{CharacterController, GameEvent, GameSession, PlayerInput, ViewVisibility};
 use manifold_core::consts::{BODY_H, BODY_H_CROUCH, BODY_R};
 use manifold_core::motion::{Body, try_move};
-use manifold_core::topo::{Unfolded, pass_sight, unfold};
+use manifold_core::topo::{Located, Unfolded, Xf, pass_sight, unfold, xf_of};
 use manifold_core::validate::walk_distances_to;
 use manifold_core::view::{Camera, GameStatus, MAX_PLAYERS};
 use manifold_core::world::{CellId, NpcBehavior, NpcDisposition, Pose};
@@ -230,6 +230,50 @@ fn camera_is_finite(c: &Camera) -> bool {
     c.pos.iter().chain([&c.yaw, &c.pitch, &c.roll, &c.fov_y]).all(|v| v.is_finite())
 }
 
+/// Carry the point `p` of `cell`'s chart along the straight line from the cell's centre
+/// `[0.5, 0.5]` to it, crossing at each step the edge where the line leaves the current square
+/// (on an exact corner, either of the two), until the point is inside a cell's `[0, 1]^2`
+/// square. `None` when the line meets an edge that is not linked (a wall) or `p` is not finite.
+fn carry_along_line(world: &manifold_core::world::World, cell: CellId, p: [f32; 2]) -> Option<Located> {
+    if !p[0].is_finite() || !p[1].is_finite() || (cell as usize) >= world.len() {
+        return None;
+    }
+    let max_steps = ((p[0].abs() + p[1].abs()).ceil() as usize).saturating_add(16).min(4096);
+    let mut out = Located { cell, p, xf: Xf::IDENTITY };
+    let mut from = [0.5f32, 0.5];
+    for _ in 0..max_steps {
+        if (0.0..=1.0).contains(&out.p[0]) && (0.0..=1.0).contains(&out.p[1]) {
+            return Some(out);
+        }
+        let d = [out.p[0] - from[0], out.p[1] - from[1]];
+        // Parametric distance to each edge the line heads toward (0 = E, 1 = N, 2 = W, 3 = S).
+        let heads = [
+            (d[0] > 0.0).then(|| (1.0 - from[0]) / d[0]),
+            (d[1] > 0.0).then(|| (1.0 - from[1]) / d[1]),
+            (d[0] < 0.0).then(|| -from[0] / d[0]),
+            (d[1] < 0.0).then(|| -from[1] / d[1]),
+        ];
+        let (e, t) = heads
+            .iter()
+            .enumerate()
+            .filter_map(|(e, t)| t.map(|t| (e as u8, t.max(0.0))))
+            .fold(None, |best: Option<(u8, f32)>, (e, t)| match best {
+                Some((_, bt)) if bt <= t => best,
+                _ => Some((e, t)),
+            })?;
+        let edge = &world.cell(out.cell).edges[e as usize];
+        if !edge.linked() {
+            return None;
+        }
+        let x = xf_of(e, edge);
+        from = x.point([from[0] + d[0] * t, from[1] + d[1] * t]);
+        out.p = x.point(out.p);
+        out.xf = out.xf.then(&x);
+        out.cell = edge.to;
+    }
+    None
+}
+
 impl GameSession {
     /// Number of local players: 1 + the number of guests.
     pub fn player_count(&self) -> usize {
@@ -383,12 +427,14 @@ impl GameSession {
     /// in the chart of `camera.cell` (cell-local position; in a mirrored chart its `mirror` must
     /// match), and its own `fov_y` is used, clamped to 0.05..3.0 rad. A position outside the
     /// cell's `[0, 1]^2` square (a chase camera written as the kart's position minus three cells
-    /// of its heading, in the kart's cell) is carried through the cell's open edges into the
-    /// cell it lies in, with its height, yaw and mirror state, as a body crossing them would be
-    /// ([`manifold_core::topo::locate`]); `view_camera` returns the carried camera.
+    /// of its heading, in the kart's cell) is carried along the straight line from the cell's
+    /// centre to it, through the open edges that line crosses, into the cell it lies in, with
+    /// its height, yaw and mirror state, as a body crossing them would be; `view_camera` returns
+    /// the carried camera.
     ///
     /// A camera with a non-finite value (any of `pos`, `yaw`, `pitch`, `roll`, `fov_y`), a cell
-    /// outside the world, a position beyond a wall of its cell (it cannot be carried), or a
+    /// outside the world, a position the straight line from its cell's centre reaches only
+    /// through a wall (it cannot be carried), or a
     /// `view` at or above [`GameSession::player_count`] is ignored and the view keeps the camera
     /// it had. Each kind of refusal is reported once per view in `setup_warnings` (this is a
     /// per-frame call). Aiming, interaction, the compass and the minimap stay with the player;
@@ -420,7 +466,7 @@ impl GameSession {
                 let c = if inside {
                     c
                 } else {
-                    match manifold_core::topo::locate(&self.world, c.cell, [c.pos[0], c.pos[1]]) {
+                    match carry_along_line(&self.world, c.cell, [c.pos[0], c.pos[1]]) {
                         Some(l) => Camera {
                             cell: l.cell,
                             pos: [l.p[0], l.p[1], c.pos[2] + l.xf.dz],
@@ -430,8 +476,8 @@ impl GameSession {
                         },
                         None => {
                             let msg = format!(
-                                "set_camera_override: view {view}: camera at {:?} in cell {} ignored: a wall of the cell is between \
-                                 it and the cell's square (give the cell the camera is in)",
+                                "set_camera_override: view {view}: camera at {:?} in cell {} ignored: the straight line from \
+                                 the cell's centre to it meets a wall (give the cell the camera is in)",
                                 c.pos, c.cell
                             );
                             self.warn_camera_override(view, "beyond a wall", msg);
