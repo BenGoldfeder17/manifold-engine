@@ -520,8 +520,10 @@ mod tests {
                 height: 0.95,
             },
         ));
-        let mut phys = CharacterPhysics::default();
-        phys.vel = [1.5, 0.0, 0.0];
+        let mut phys = CharacterPhysics {
+            vel: [1.5, 0.0, 0.0],
+            ..Default::default()
+        };
         let pose = Pose::new(cell, 0.40, 0.5, 0.0);
         let out = pw.separate_player_from_bodies(&world, pose, &mut phys, 0.18, 0.92);
         let d = ((out.x - 0.5).powi(2) + (out.y - 0.5).powi(2)).sqrt();
