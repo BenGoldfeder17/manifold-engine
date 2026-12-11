@@ -1,11 +1,11 @@
-//! Asset Registry & Unreal-Style 836-File Starter Content Pack Baker.
+//! Asset Registry & Unreal-Style 837-File Starter Content Pack Baker.
 //!
 //! Manages 3D `.glb` meshes (200 built-in models across 9 categories), PBR `.toml` materials
 //! (128), tileable `256x256` `_albedo.png` / `_normal.png` / `_orm.png` texture maps (384) plus 3
-//! atlases, 16-bit PCM `.wav` audio (48 SFX + 16 music tracks), sky & atmosphere `.toml` presets
+//! atlases, 16-bit PCM `.wav` audio (49 SFX + 16 music tracks), sky & atmosphere `.toml` presets
 //! (20), NPC templates (20) and playable `.toml` level blueprints (10).
 //!
-//! Calling [`bake_starter_content`] materializes the complete, self-contained 836-file `assets/`
+//! Calling [`bake_starter_content`] materializes the complete, self-contained 837-file `assets/`
 //! directory on disk ready for LLMs or human developers to inspect, remix, and extend; assets
 //! registered by the Asset Forge in an existing directory are kept.
 
@@ -1173,7 +1173,7 @@ pub struct BakedAssetSummary {
     pub blueprints: usize,
 }
 
-/// Materialize the complete 836-file Unreal-style Starter Content directory onto disk under `assets_dir`.
+/// Materialize the complete 837-file Unreal-style Starter Content directory onto disk under `assets_dir`.
 pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, String> {
     let meshes_dir = assets_dir.join("meshes");
     let materials_dir = assets_dir.join("materials");

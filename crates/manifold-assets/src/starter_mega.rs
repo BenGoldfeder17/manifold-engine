@@ -1,5 +1,5 @@
 //! Mega-Pack Starter Content Generators:
-//! - 12 New Physics Foley & Biome `.wav` Synthesizers (total 48 SFX/ambience + 16 music = 64 audio files!)
+//! - 12 New Physics Foley & Biome `.wav` Synthesizers (total 49 SFX/ambience + 16 music = 65 audio files!)
 //! - 6 New Sky & Atmosphere `.toml` Environment Presets (total 20 presets!)
 //! - 8 New Reusable Declarative NPC Blueprint Templates (total 20 NPC templates!)
 //! - 2 Brand-New Flagship Playable Level Blueprints (`physics_proving_grounds`, `zen_garden_sanctuary`, total 10 worlds!)

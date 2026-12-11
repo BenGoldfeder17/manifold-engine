@@ -1,6 +1,6 @@
 //! # Manifold Assets (`manifold-assets`)
 //!
-//! Unreal-style code-and-data asset pipeline and 836-file Starter Content Pack for **Manifold Engine**:
+//! Unreal-style code-and-data asset pipeline and 837-file Starter Content Pack for **Manifold Engine**:
 //! - glTF 2.0 / `.glb` 3D mesh & animation importer (`gltf_import`: every clip, LINEAR / STEP /
 //!   CUBICSPLINE, hardened against malformed files) and a binary `.glb` exporter that round-trips
 //!   nodes, materials, textures and animation (`gltf_export`), around the mesh model in `gltf_mesh`.
