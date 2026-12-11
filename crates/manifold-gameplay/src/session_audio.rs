@@ -105,6 +105,14 @@ impl SessionAudio {
         std::mem::take(&mut self.pending_sounds)
     }
 
+    /// Queue sounds taken with [`SessionAudio::take_pending_sounds`] here, one entry per slug
+    /// (`GameSession::replace_world` carries the old session's queue into the new one).
+    pub(crate) fn queue_pending_sounds(&mut self, sounds: Vec<PendingSound>) {
+        for s in sounds {
+            queue_pending_sound(&mut self.pending_sounds, s);
+        }
+    }
+
     /// The part of the session's audio a checkpoint keeps: runtime emitters and the combat
     /// timer (no queued work, events or parameter mirror).
     pub(crate) fn checkpoint(&self) -> SessionAudio {
@@ -284,8 +292,9 @@ impl GameSession {
     /// [`ManifoldGame::sync_audio`](crate::ManifoldGame::sync_audio),
     /// [`apply_session_score_audio`] and the [`LevelManager`](crate::LevelManager) flush), so a
     /// sound registered and played in the same frame plays. The Audio Center outlives sessions:
-    /// a registered sound stays across level loads, and registering the same slug again (for
-    /// example in `on_level_loaded`) replaces it without a new id; until the sync, registering
+    /// a registered sound stays across level loads and [`GameSession::replace_world`] (which
+    /// carries the sounds still queued into the new session), and registering the same slug
+    /// again (for example in `on_level_loaded`) replaces it without a new id; until the sync, registering
     /// a slug again replaces the queued one. With a `LevelManager`, a level change made through
     /// `process_events` keeps sounds registered that frame; one requested by calling
     /// `load_level` / `load_next_level` / `load_prev_level` / `reload_current_level` /

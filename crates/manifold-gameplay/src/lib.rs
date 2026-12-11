@@ -2395,7 +2395,9 @@ impl GameSession {
     /// physics, HUD (`session.hud`, including its panel switches, `minimal` and the Game Over /
     /// Victory texts) and every setting are those of `GameSession::new` (`has_level_manager`
     /// included: it is `false` again). `extra_meshes` is emptied, since its poses name cells of
-    /// the old world. Call it from
+    /// the old world. Sounds queued by [`GameSession::register_sound`] that no audio sync has
+    /// registered yet are carried into the new session (the Audio Center keeps registered sounds
+    /// across worlds). Call it from
     /// `ManifoldGame::before_step` or `on_tick`: the app then
     /// notices the new generation at the end of the frame, calls `on_level_loaded` and re-uploads
     /// everything to the GPU. Called from anywhere else (a window event, a menu callback), the GPU
@@ -2411,6 +2413,7 @@ impl GameSession {
         let assets = std::mem::replace(&mut self.assets, AssetRegistry::empty());
         let guests = self.guests.len();
         let generation = self.world_generation;
+        let sounds = self.audio.take_pending_sounds();
         let mut fresh = GameSession::new(world, assets, post_profile);
         for i in 1..=guests {
             let spawn = fresh.default_guest_spawn(i);
@@ -2419,6 +2422,7 @@ impl GameSession {
             }
         }
         fresh.world_generation = generation.wrapping_add(1);
+        fresh.audio.queue_pending_sounds(sounds);
         *self = fresh;
     }
 
