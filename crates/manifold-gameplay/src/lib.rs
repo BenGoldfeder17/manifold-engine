@@ -1029,7 +1029,9 @@ pub const DEFAULT_PUSHABLE_MESHES: &[&str] = &[
 /// An actor's collider from `def.physics`: a box when `half_extents` is set, else a cylinder
 /// whose `radius` / `height` come from the keys when set and otherwise from the automatic rule
 /// (`0.20 * scale` clamped to `0.10..=0.34`; `target_h`, the mesh height times scale, clamped to
-/// `0.24..=1.35`). Bad values and keys the box makes moot are reported in `warnings`.
+/// `0.24..=1.35`). Bad values, keys the box makes moot and a box the player meets only near its
+/// centre (not [`manifold_physics::player_body_fully_seen`]; the box is still used) are reported
+/// in `warnings`.
 fn actor_collider_shape(def: &ActorSpawnDef, target_h: f32, warnings: &mut Vec<String>) -> ColliderShape {
     let p = &def.physics;
     let positive = |v: f32| v.is_finite() && v > 0.0;
@@ -1042,9 +1044,24 @@ fn actor_collider_shape(def: &ActorSpawnDef, target_h: f32, warnings: &mut Vec<S
                     def.id
                 ));
             }
-            return ColliderShape::Box {
+            let shape = ColliderShape::Box {
                 half_extents: p.half_extents,
             };
+            // The box is still used; the player meets it only near its centre's cell.
+            if !manifold_physics::player_body_fully_seen(&shape, BODY_R) {
+                warnings.push(format!(
+                    "actor '{}': physics.half_extents {:?} has a half diagonal of {:.2} cells; \
+                     the player meets it only within {} portal steps of its centre's cell (a \
+                     half diagonal up to {:.2} cells is seen in full): split it into several \
+                     actors",
+                    def.id,
+                    p.half_extents,
+                    p.half_extents[0].hypot(p.half_extents[1]),
+                    manifold_physics::MAX_PLAYER_BODY_STEPS,
+                    manifold_physics::MAX_PLAYER_BODY_REACH - BODY_R
+                ));
+            }
+            return shape;
         }
         warnings.push(format!(
             "actor '{}': physics.half_extents {:?} needs three positive numbers; using the \
