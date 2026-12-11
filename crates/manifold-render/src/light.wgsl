@@ -917,6 +917,7 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
     } else {
       let inst = mesh_insts[active_inst];
       let limit_t = min(cur_step.best_t, max(r_tmax - r_t, 0.0));
+      var shadow_blocked = false;
       for (var bi: u32 = 0u; bi < 8u; bi = bi + 1u) {
         if (bvh_node == BVH_SENTINEL) {
           w_state = WALK_SCAN_INST;
@@ -946,7 +947,19 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
             cur_step.index = active_inst;
             cur_step.extra = tri_idx;
             cur_step.n = mesh_shading_normal(inst, tri, th.y, th.z, r_d);
+            // A shadow ray only needs to know that something blocks it (any hit nearer than
+            // the cell's own surfaces): stop this mesh and the rest of the cell's instances.
+            if (is_shadow) {
+              shadow_blocked = true;
+              break;
+            }
           }
+        }
+        if (shadow_blocked) {
+          bvh_node = BVH_SENTINEL;
+          inst_cursor = inst_count;
+          w_state = WALK_SCAN_INST;
+          break;
         }
         bvh_node = node.miss_skip;
       }
