@@ -547,6 +547,9 @@ pub struct ExtraMesh {
     /// Height above the floor at the pose, or (with `absolute_z`) absolute in the pose's chart.
     pub z: f32,
     pub absolute_z: bool,
+    /// Casts shadows from area lights and the sun (default `true`). `false` lets shadow rays pass
+    /// through it (foliage cards, small clutter); camera, reflection and GI rays still see it.
+    pub casts_shadow: bool,
     /// Uniform scale (default 1.0).
     pub scale: f32,
     /// Pitch and roll after `pose.yaw` (visual only; see [`MeshTilt`]).
@@ -567,6 +570,7 @@ impl Default for ExtraMesh {
             pose: Pose::new(0, 0.5, 0.5, 0.0),
             z: 0.0,
             absolute_z: false,
+            casts_shadow: true,
             scale: 1.0,
             tilt: MeshTilt::NONE,
             anim_time: 0.0,
@@ -4186,6 +4190,7 @@ impl GameSession {
                 pose: e.pose,
                 z_offset: e.z,
                 absolute_z: e.absolute_z,
+                casts_shadow: e.casts_shadow,
                 scale: e.scale,
                 tilt: e.tilt,
                 anim_time: e.anim_time,

@@ -19,6 +19,10 @@ pub const INST_FLAG_PORTAL_DUP: u32 = 1 << 2;
 /// primary rays in the camera's own cell, out to [`VIEW_MODEL_REACH`] through walls; skipped by
 /// shadow, reflection and GI rays; zero motion vectors. See [`place_view_model_instance`].
 pub const INST_FLAG_VIEWMODEL: u32 = 1 << 3;
+/// The instance casts no shadow (`INST_FLAG_NO_SHADOW` in `march.wgsl`): skipped by the shadow
+/// rays of area lights and the sun, still hit by camera, reflection and GI rays. Set from
+/// `MeshPlacement::casts_shadow`.
+pub const INST_FLAG_NO_SHADOW: u32 = 1 << 4;
 /// How far (cells, along the primary ray from the eye) a view-model instance is drawn
 /// (`VIEW_MODEL_REACH` in `march.wgsl`). Its hits within this distance win over any wall.
 pub const VIEW_MODEL_REACH: f32 = 1.5;

@@ -297,6 +297,12 @@ pub struct MeshPlacement<'a> {
     /// `z_offset` is the absolute height in `pose.cell`'s chart instead of a height above the floor
     /// at `(pose.x, pose.y)` (default `false`). Ignored for view models (always absolute).
     pub absolute_z: bool,
+    /// The mesh casts shadows from area lights and the sun (default `true`). With `false` every
+    /// instance of the placement, portal copies included, is flagged
+    /// [`crate::INST_FLAG_NO_SHADOW`]: shadow rays pass through it, while camera, reflection and
+    /// GI rays still see it. For foliage cards and small clutter. Ignored for view models (they
+    /// never cast shadows).
+    pub casts_shadow: bool,
     /// First-person view model: one instance flagged [`crate::INST_FLAG_VIEWMODEL`] at
     /// `(pose.x, pose.y, z_offset)` in `pose.cell` (the camera's cell), which may lie outside
     /// the cell; see [`crate::place_view_model_instance`]. `false` by default.
@@ -314,6 +320,7 @@ impl Default for MeshPlacement<'_> {
             highlighted: false,
             tilt: MeshTilt::NONE,
             absolute_z: false,
+            casts_shadow: true,
             view_model: false,
         }
     }
@@ -841,6 +848,7 @@ impl AssetRegistry {
             } else {
                 p.z_offset
             };
+            let first_inst = frame.instances.len();
             place_bvh_instance_in_world_tilted(
                 &mut frame,
                 world,
@@ -856,6 +864,12 @@ impl AssetRegistry {
                 p.tilt,
                 p.highlighted,
             );
+            if !p.casts_shadow {
+                // Every instance this placement appended, portal copies included.
+                for inst in &mut frame.instances[first_inst..] {
+                    inst.meta[2] |= crate::INST_FLAG_NO_SHADOW;
+                }
+            }
         }
         frame
     }

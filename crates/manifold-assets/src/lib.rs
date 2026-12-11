@@ -54,7 +54,7 @@ pub use bvh::{
     place_bvh_instance_in_world, tri_alpha,
 };
 pub use bvh::{
-    INST_FLAG_VIEWMODEL, MESH_TILT_EPSILON, MeshTilt, VIEW_MODEL_REACH, cpu_ray_view_model, footprint_radius_tilted,
+    INST_FLAG_VIEWMODEL, INST_FLAG_NO_SHADOW, MESH_TILT_EPSILON, MeshTilt, VIEW_MODEL_REACH, cpu_ray_view_model, footprint_radius_tilted,
     make_gpu_mesh_inst_tilted, mesh_axes, place_bvh_instance_in_world_tilted,
     place_view_model_instance,
 };
