@@ -38,7 +38,9 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
-/// Environment variable naming the assets folder (checked after [`AppOptions::assets_dir`]).
+/// Environment variable naming the assets folder (checked after [`AppOptions::assets_dir`]), or
+/// an ordered path list of them (`;`-separated on Windows, `:` elsewhere; see
+/// [`AppOptions::resolved_assets_dirs`]).
 pub const ASSETS_DIR_ENV: &str = "MANIFOLD_ASSETS_DIR";
 
 /// Fixed simulation step used by the headless runners.
@@ -52,12 +54,18 @@ pub struct AppOptions {
     /// Optional headless screenshot path (`--headless-shot <file.png>`).
     pub headless_shot: Option<PathBuf>,
     /// Folder holding the game's assets (`config/controls.toml`, `audio/`, `music/`, ...).
-    /// `None` means search for it; see [`find_assets_dir`].
+    /// `None` means search for it; see [`find_assets_dir`]. The first `--assets`; more folders
+    /// go in [`AppOptions::extra_assets_dirs`].
     pub assets_dir: Option<PathBuf>,
     /// `--` flags on the command line that the app does not know and the game did not declare
     /// (see [`AppOptions::from_args_with`]), in the order given. Each was reported on stderr and
     /// ignored. Empty by default.
     pub unknown_flags: Vec<String>,
+    /// Assets folders searched after [`AppOptions::assets_dir`], in order (every `--assets`
+    /// after the first). Earlier folders win: a game passes `--assets games/x/assets --assets
+    /// assets` so its own sounds and controls replace the engine's and the engine's fill in the
+    /// rest. See [`AppOptions::resolved_assets_dirs`]. Empty by default.
+    pub extra_assets_dirs: Vec<PathBuf>,
     /// Open the window borderless fullscreen on the current monitor (`--fullscreen`;
     /// `--windowed` turns it off again). `F11` still toggles it at runtime, and the renderer
     /// takes its size from the window, so `initial_size` only matters in a window.
@@ -82,6 +90,7 @@ impl Default for AppOptions {
             headless_shot: None,
             assets_dir: None,
             unknown_flags: Vec::new(),
+            extra_assets_dirs: Vec::new(),
             fullscreen: false,
             local_players: 1,
             split: SplitDirection::Horizontal,
@@ -200,7 +209,7 @@ fn unknown_flag_hint(flag: &str, game_flags: &[&str]) -> String {
 
 impl AppOptions {
     /// Parse `--headless-shot <path>`, `--size WxH`, `--backend vulkan|dx12|metal`, `--quality`,
-    /// `--assets <dir>`, `--players N`, `--split horizontal|vertical` and `--fullscreen` /
+    /// `--assets <dir>` (repeatable: an ordered search path), `--players N`, `--split horizontal|vertical` and `--fullscreen` /
     /// `--windowed` (the last one given wins) from
     /// `std::env::args()`. Values that cannot be parsed are reported on stderr and the default
     /// is kept. Any other `--` flag is reported on stderr (with the nearest known flag when it
@@ -238,7 +247,13 @@ impl AppOptions {
                     i += 1;
                 }
                 ("--assets", Some(v)) => {
-                    opts.assets_dir = Some(PathBuf::from(v));
+                    // The first `--assets` is the main folder; each further one is searched
+                    // after it, in order.
+                    if opts.assets_dir.is_none() {
+                        opts.assets_dir = Some(PathBuf::from(v));
+                    } else {
+                        opts.extra_assets_dirs.push(PathBuf::from(v));
+                    }
                     i += 1;
                 }
                 ("--players", Some(v)) => {
@@ -315,14 +330,15 @@ impl AppOptions {
         opts
     }
 
-    /// The assets folder to use: [`AppOptions::assets_dir`], then `$MANIFOLD_ASSETS_DIR`, then
-    /// `./assets`, then an `assets` folder beside the executable or in one of its parent
-    /// folders. Says on stderr which one was picked when it came from the environment variable
-    /// or the executable's location, and when none was found (the game then runs on built-in
-    /// content). A game that loads its own content should resolve once and store the result in
-    /// [`AppOptions::assets_dir`] so the app uses the same folder.
+    /// The assets folder to use: [`AppOptions::assets_dir`], then `$MANIFOLD_ASSETS_DIR` (the
+    /// first entry when it is a path list), then `./assets`, then an `assets` folder beside the
+    /// executable or in one of its parent folders. Says on stderr which one was picked when it
+    /// came from the environment variable or the executable's location, and when none was found
+    /// (the game then runs on built-in content). A game that loads its own content should
+    /// resolve once and store the result in [`AppOptions::assets_dir`] so the app uses the same
+    /// folder. This is the first folder of [`AppOptions::resolved_assets_dirs`].
     pub fn resolved_assets_dir(&self) -> Option<PathBuf> {
-        let env = std::env::var_os(ASSETS_DIR_ENV).map(PathBuf::from);
+        let env = std::env::var_os(ASSETS_DIR_ENV).and_then(|list| std::env::split_paths(&list).next());
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let exe = std::env::current_exe().ok();
         match find_assets_dir(self.assets_dir.as_deref(), env.as_deref(), &cwd, exe.as_deref()) {
@@ -344,6 +360,47 @@ impl AppOptions {
                 None
             }
         }
+    }
+
+    /// The ordered assets search path the app loads audio and `config/controls.toml` from
+    /// (earlier folders win): [`AppOptions::resolved_assets_dir`] first, then each
+    /// [`AppOptions::extra_assets_dirs`] entry that is a folder (stderr says which are not),
+    /// then the entries of a `MANIFOLD_ASSETS_DIR` path list not used yet. A folder named twice
+    /// (compared by its canonical path) is listed once, as first spelled. Meshes, textures and
+    /// levels are still loaded from the first folder only.
+    pub fn resolved_assets_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        let mut seen: Vec<PathBuf> = Vec::new();
+        let mut add = |dir: PathBuf| {
+            let key = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+            if !seen.contains(&key) {
+                seen.push(key);
+                dirs.push(dir);
+            }
+        };
+        if let Some(first) = self.resolved_assets_dir() {
+            add(first);
+        }
+        for dir in &self.extra_assets_dirs {
+            if dir.is_dir() {
+                add(dir.clone());
+            } else {
+                eprintln!("manifold-app: --assets folder '{}' does not exist; it is skipped", dir.display());
+            }
+        }
+        if let Some(list) = std::env::var_os(ASSETS_DIR_ENV) {
+            for dir in std::env::split_paths(&list).filter(|d| !d.as_os_str().is_empty()) {
+                if dir.is_dir() {
+                    add(dir);
+                } else {
+                    eprintln!(
+                        "manifold-app: {ASSETS_DIR_ENV} folder '{}' does not exist; it is skipped",
+                        dir.display()
+                    );
+                }
+            }
+        }
+        dirs
     }
 }
 
@@ -1096,12 +1153,13 @@ impl<G: ManifoldGame> WindowRunner<G> {
         if opts.local_players > 1 {
             ensure_local_players(&mut game, opts.local_players);
         }
-        let assets_dir = opts.resolved_assets_dir();
-        let audio = AudioEngine::start_with_assets(assets_dir.as_deref());
+        let assets_dirs = opts.resolved_assets_dirs();
+        let audio = AudioEngine::start_with_asset_dirs(&assets_dirs);
         game.sync_audio(&audio);
         let uploaded_generation = game.world_generation();
-        let input_map = match &assets_dir {
-            Some(dir) => InputMap::load_or_default(&dir.join("config/controls.toml")),
+        // Controls from the first folder of the search path that has them.
+        let input_map = match assets_dirs.iter().map(|d| d.join("config/controls.toml")).find(|p| p.is_file()) {
+            Some(path) => InputMap::load_or_default(&path),
             None => InputMap::default(),
         };
         let mut ui = UiController::new();

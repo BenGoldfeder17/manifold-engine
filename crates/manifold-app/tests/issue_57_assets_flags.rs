@@ -1,0 +1,96 @@
+//! Issue 57: `--assets` may be repeated to give an ordered search path of assets folders (a
+//! game's own folder before the engine's).
+
+use manifold_app::AppOptions;
+use std::path::PathBuf;
+
+fn args(list: &[&str]) -> Vec<String> {
+    list.iter().map(|s| s.to_string()).collect()
+}
+
+#[test]
+fn repeated_assets_flag_builds_the_search_path() {
+    let opts = AppOptions::from_args(&args(&["--assets", "a", "--assets", "b"]));
+    assert_eq!(opts.assets_dir, Some(PathBuf::from("a")));
+    assert_eq!(opts.extra_assets_dirs, vec![PathBuf::from("b")]);
+    assert!(opts.unknown_flags.is_empty(), "{:?}", opts.unknown_flags);
+
+    let opts = AppOptions::from_args(&args(&["--assets", "a", "--players", "2", "--assets", "b", "--assets", "c"]));
+    assert_eq!(opts.assets_dir, Some(PathBuf::from("a")));
+    assert_eq!(opts.extra_assets_dirs, vec![PathBuf::from("b"), PathBuf::from("c")]);
+    assert_eq!(opts.local_players, 2);
+
+    let opts = AppOptions::from_args(&args(&["--assets", "a"]));
+    assert!(opts.extra_assets_dirs.is_empty());
+    assert!(AppOptions::default().extra_assets_dirs.is_empty());
+}
+
+#[test]
+fn resolved_dirs_skip_missing_folders() {
+    let root = std::env::temp_dir().join(format!("manifold_issue57_app_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (game, engine, missing) = (root.join("game"), root.join("engine"), root.join("missing"));
+    std::fs::create_dir_all(&game).unwrap();
+    std::fs::create_dir_all(&engine).unwrap();
+
+    let opts = AppOptions {
+        assets_dir: Some(game.clone()),
+        // The game folder again under another spelling: listed once.
+        extra_assets_dirs: vec![missing.clone(), engine.clone(), engine.join("..").join("game")],
+        ..AppOptions::default()
+    };
+    let dirs = opts.resolved_assets_dirs();
+    let first = opts.resolved_assets_dir();
+    let _ = std::fs::remove_dir_all(&root);
+
+    assert_eq!(dirs.first(), Some(&game), "the first folder comes first, as given: {dirs:?}");
+    assert!(dirs.contains(&engine), "{dirs:?}");
+    assert!(!dirs.contains(&missing), "a folder that does not exist is skipped: {dirs:?}");
+    assert!(!dirs.contains(&engine.join("..").join("game")), "duplicates are removed: {dirs:?}");
+    let game_pos = dirs.iter().position(|d| d == &game).unwrap();
+    let engine_pos = dirs.iter().position(|d| d == &engine).unwrap();
+    assert!(game_pos < engine_pos, "{dirs:?}");
+    assert_eq!(first, Some(game), "resolved_assets_dir is still the first folder");
+}
+
+/// Set on the child process only: the folders `game`, `engine` and `explicit` live under it.
+const CHILD_ROOT: &str = "MANIFOLD_ISSUE_57_CHILD_ROOT";
+
+#[test]
+fn env_path_list_is_searched_in_order() {
+    let root = std::env::temp_dir().join(format!("manifold_issue57_env_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for d in ["game", "engine", "explicit"] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+    }
+    let list = std::env::join_paths([root.join("game"), root.join("missing"), root.join("engine")]).unwrap();
+    // The variable is set on a child run of this test binary, never in this process.
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "env_child", "--nocapture", "--test-threads=1"])
+        .env(CHILD_ROOT, &root)
+        .env(manifold_app::ASSETS_DIR_ENV, list)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "child failed:\n{stdout}\n{stderr}");
+    assert!(stdout.contains("1 passed"), "the child test ran:\n{stdout}");
+    assert!(stderr.contains("missing"), "the missing list entry is reported:\n{stderr}");
+}
+
+/// Runs only as the child of `env_path_list_is_searched_in_order`.
+#[test]
+fn env_child() {
+    let Some(root) = std::env::var_os(CHILD_ROOT).map(PathBuf::from) else { return };
+    let (game, engine, explicit) = (root.join("game"), root.join("engine"), root.join("explicit"));
+
+    // Without --assets the list's first folder is the main one; the rest follow in order.
+    let opts = AppOptions::default();
+    assert_eq!(opts.resolved_assets_dir(), Some(game.clone()));
+    assert_eq!(opts.resolved_assets_dirs(), vec![game.clone(), engine.clone()]);
+
+    // With --assets the whole list comes after the explicit folders.
+    let opts = AppOptions::from_args(&args(&["--assets", explicit.to_str().unwrap()]));
+    assert_eq!(opts.resolved_assets_dirs(), vec![explicit, game, engine]);
+}

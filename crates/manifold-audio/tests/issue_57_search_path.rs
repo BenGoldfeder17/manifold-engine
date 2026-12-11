@@ -37,9 +37,7 @@ fn entry(slug: &str, clip_id: u16, path: &str) -> AudioAssetEntry {
 }
 
 fn write_catalog(dir: &Path, master: f32, entries: Vec<AudioAssetEntry>) {
-    let mut cat = AudioCenterCatalog::default();
-    cat.master_volume = master;
-    cat.entries = entries;
+    let cat = AudioCenterCatalog { master_volume: master, entries, ..Default::default() };
     fs::create_dir_all(dir.join("audio")).unwrap();
     fs::write(dir.join("audio/audio_center.toml"), toml::to_string(&cat).unwrap()).unwrap();
 }
@@ -175,7 +173,7 @@ fn single_folder_is_unchanged() {
     write_tone(&dir, "music/stems/track_aether_ambient_synth.wav", 1.5);
 
     let one = AudioCenter::load_from_dir(&dir, SR);
-    let listed = AudioCenter::load_from_dirs(&[dir.clone()], SR);
+    let listed = AudioCenter::load_from_dirs(std::slice::from_ref(&dir), SR);
     // Missing and empty folders after it change nothing either.
     fs::create_dir_all(root.join("empty")).unwrap();
     let padded = AudioCenter::load_from_dirs(&[dir.clone(), root.join("empty"), root.join("nope")], SR);
