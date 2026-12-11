@@ -249,6 +249,48 @@ impl MeshGpuFrame {
         }
         out
     }
+
+    /// Keep only what fits buffers of `max_nodes` BVH nodes, `max_tris` triangles and
+    /// `max_instances` instances: instances whose BVH (`bvh_root .. bvh_root + node count`) or
+    /// triangle span lies beyond a cap are removed, then `nodes`/`tris` are truncated to the caps and
+    /// `instances` to `max_instances`. Returns how many instances were removed. Instances that stay
+    /// are unchanged (their indices into nodes and triangles stay valid). Frames are built in
+    /// placement order, so the **last** placements are dropped first: put what matters most (the
+    /// player, the kart, view models) first, as for sprites.
+    ///
+    /// A BVH's triangles end at the larger of its leaves' highest triangle and the instance's
+    /// first triangle (`meta[3]`) plus its leaves' triangle count: leaves store 24-bit triangle
+    /// indices, so past [`MAX_FRAME_TRIS`] only the second is right.
+    pub fn truncate_to_fit(&mut self, max_nodes: usize, max_tris: usize, max_instances: usize) -> usize {
+        let before = self.instances.len();
+        if self.nodes.len() > max_nodes || self.tris.len() > max_tris {
+            // Whether each distinct BVH fits, measured once per BVH.
+            let mut fits = std::collections::HashMap::new();
+            let nodes = &self.nodes;
+            self.instances.retain(|inst| {
+                *fits.entry((inst.bvh_root, inst.meta[3])).or_insert_with(|| {
+                    let (root, count) = (inst.bvh_root as usize, inst.meta[1] as usize);
+                    let node_end = root.saturating_add(count);
+                    if node_end > max_nodes || node_end > nodes.len() {
+                        return false;
+                    }
+                    let (mut leaf_end, mut leaf_tris) = (0usize, 0usize);
+                    for n in &nodes[root..node_end] {
+                        let leaf = (n.leaf_info >> 24) as usize;
+                        if leaf > 0 {
+                            leaf_end = leaf_end.max((n.leaf_info & 0x00FF_FFFF) as usize + leaf);
+                            leaf_tris += leaf;
+                        }
+                    }
+                    leaf_end.max(inst.meta[3] as usize + leaf_tris) <= max_tris
+                })
+            });
+            self.nodes.truncate(max_nodes);
+            self.tris.truncate(max_tris);
+        }
+        self.instances.truncate(max_instances);
+        before - self.instances.len()
+    }
 }
 
 #[derive(Clone, Debug)]
