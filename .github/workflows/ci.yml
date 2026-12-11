@@ -28,9 +28,14 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
 
       - name: Cache Cargo registry & target
         uses: Swatinem/rust-cache@v2
+
+      - name: Clippy (deny warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       # GPU tests skip on runners without a hardware GPU (a software adapter does not count).
       - name: Run full workspace unit & integration tests
