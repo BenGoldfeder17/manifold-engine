@@ -143,7 +143,7 @@ fn slots_set_before_the_layer_list_was_emptied_are_disabled() {
     red.scale = 0.5;
     reg.set_material_override(200, red).unwrap();
     assert_eq!(reg.custom_pbr_slots[200], 0);
-    // A game drops every override layer (as it may before refilling the list itself) ...
+    // A game drops every override layer ...
     reg.custom_pbr_layers.clear();
     // ... and then sets an unrelated slot from code, which takes layers 0..3.
     reg.set_material_override(5, MaterialOverride::new(solid(4, [0, 0, 255, 255]))).unwrap();
@@ -152,6 +152,83 @@ fn slots_set_before_the_layer_list_was_emptied_are_disabled() {
     assert_eq!(reg.custom_pbr_emissive[200], [0.0; 4]);
     assert_eq!(reg.custom_pbr_scale[200], 1.0);
     assert!(!reg.clear_material_override(200), "slot 200 has no override any more");
+}
+
+/// What a game does that fills the layer list itself: empty it, push one layer per byte value
+/// (a solid 256x256 layer of that value) and point its own slots at the bases given.
+fn game_refill(reg: &mut AssetRegistry, layer_bytes: &[u8], slots: &[(usize, u32)]) {
+    reg.custom_pbr_layers.clear();
+    for &v in layer_bytes {
+        reg.custom_pbr_layers.push(vec![v; LAYER_BYTES]);
+    }
+    for &(slot, base) in slots {
+        reg.custom_pbr_slots[slot] = base;
+    }
+}
+
+/// First byte of every layer (each test layer is solid).
+fn layer_bytes(reg: &AssetRegistry) -> Vec<u8> {
+    reg.custom_pbr_layers.iter().map(|l| l[0]).collect()
+}
+
+#[test]
+fn layers_a_game_slot_points_at_are_not_handed_out() {
+    let red = || MaterialOverride::new(solid(4, [255, 0, 0, 255]));
+    let blue = || MaterialOverride::new(solid(4, [0, 0, 255, 255]));
+
+    // A cleared slot keeps its layers for the next set, but the game refilled the list (same
+    // length, so nothing else tells) and its slot 10 now draws those layers.
+    let mut reg = AssetRegistry::builtin_starter();
+    reg.set_material_override(200, red()).unwrap();
+    assert!(reg.clear_material_override(200));
+    game_refill(&mut reg, &[10, 11, 12], &[(10, 0)]);
+    reg.set_material_override(7, blue()).unwrap();
+    assert_eq!(reg.custom_pbr_slots[10], 0);
+    assert_eq!(reg.custom_pbr_slots[7], 3, "slot 7 takes new layers");
+    assert_eq!(&layer_bytes(&reg)[..3], &[10, 11, 12], "the game's slot-10 layers were overwritten");
+    assert_eq!(reg.custom_pbr_layer_revisions().len(), 6);
+
+    // The slot set again itself: its old layers belong to the game's slot 10 now, whether the
+    // slot was cleared through the API or its entry was reset by the game.
+    for cleared_by_api in [true, false] {
+        let mut reg = AssetRegistry::builtin_starter();
+        reg.set_material_override(200, red()).unwrap();
+        if cleared_by_api {
+            assert!(reg.clear_material_override(200));
+        }
+        game_refill(&mut reg, &[10, 11, 12], &[(10, 0), (200, u32::MAX)]);
+        reg.set_material_override(200, blue()).unwrap();
+        assert_eq!(reg.custom_pbr_slots[200], 3, "cleared by the API: {cleared_by_api}");
+        assert_eq!(reg.custom_pbr_slots[10], 0);
+        assert_eq!(&layer_bytes(&reg)[..3], &[10, 11, 12], "cleared by the API: {cleared_by_api}");
+        assert_eq!(&reg.custom_pbr_layers[3][..4], &[0, 0, 255, 255]);
+    }
+
+    // Through the API alone nothing changes: a cleared slot's layers go to the next slot.
+    let mut reg = AssetRegistry::builtin_starter();
+    reg.set_material_override(200, red()).unwrap();
+    reg.set_material_override(201, red()).unwrap();
+    assert!(reg.clear_material_override(200));
+    reg.set_material_override(7, blue()).unwrap();
+    assert_eq!(reg.custom_pbr_slots[7], 0);
+    assert_eq!(reg.custom_pbr_layers.len(), 6);
+}
+
+/// A game that refills the list itself and resets the entries of the slots it set from code
+/// before (as the docs ask) keeps every layer it pushed when it later sets a slot from code.
+#[test]
+fn a_game_that_refills_the_list_keeps_its_layers() {
+    let mut reg = AssetRegistry::builtin_starter();
+    reg.set_material_override(200, MaterialOverride::new(solid(4, [255, 0, 0, 255]))).unwrap();
+    assert_eq!(reg.custom_pbr_slots[200], 0);
+    game_refill(&mut reg, &[10, 11, 12, 20, 21, 22], &[(10, 0), (11, 3), (200, u32::MAX)]);
+    reg.set_material_override(5, MaterialOverride::new(solid(4, [0, 0, 255, 255]))).unwrap();
+    assert_eq!(reg.custom_pbr_slots[5], 6, "slot 5 takes new layers");
+    assert_eq!((reg.custom_pbr_slots[10], reg.custom_pbr_slots[11]), (0, 3));
+    assert_eq!(reg.custom_pbr_slots[200], u32::MAX);
+    assert_eq!(&layer_bytes(&reg)[..6], &[10, 11, 12, 20, 21, 22], "the game's layers were overwritten");
+    assert_eq!(reg.custom_pbr_layers.len(), 9);
+    assert_eq!(reg.custom_pbr_layer_revisions().len(), 9);
 }
 
 #[test]

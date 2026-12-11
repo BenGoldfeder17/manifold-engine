@@ -325,6 +325,9 @@ pub struct AssetRegistry {
     pub mesh_textures: Vec<Vec<u8>>,
     pub materials: Vec<MaterialAssetDef>,
     /// Packed `256x256` RGBA8 layers (`3` layers per custom material: albedo, normal, ORM).
+    /// A game that empties and refills this list itself must also set to `u32::MAX` the
+    /// `custom_pbr_slots` entries of the slots it set before with
+    /// [`AssetRegistry::set_material_override`], or those slots draw its new layers.
     pub custom_pbr_layers: Vec<Vec<u8>>,
     /// Per material id `0..=254` (built-in `0..128`, game ids from [`GAME_MATERIAL_FIRST`]):
     /// `0xFFFF_FFFF` = procedural WGSL material, else base layer index in `custom_pbr_layers`.
@@ -868,7 +871,8 @@ impl AssetRegistry {
 
     /// Back to the procedural material; `false` when the slot had no override. Its layers stay
     /// allocated: the next `set_material_override` of that slot, or of any slot without layers,
-    /// reuses them.
+    /// reuses them (unless the game has since pointed another slot's `custom_pbr_slots` entry at
+    /// them).
     pub fn clear_material_override(&mut self, slot: u8) -> bool {
         let s = slot as usize;
         if self.custom_pbr_slots[s] == u32::MAX {
@@ -897,8 +901,9 @@ impl AssetRegistry {
 
     /// Store one override's three `256x256` layers for `slot` (shared by the file loader and
     /// [`AssetRegistry::set_material_override`]): the slot's own layers when it has some, else
-    /// those of a cleared slot, else three new ones. Stamps the registry and the three layers with
-    /// one new revision. On an error (no free layers) nothing changes.
+    /// those of a cleared slot, else three new ones; layers that another slot's
+    /// `custom_pbr_slots` entry points at are never reused. Stamps the registry and the three
+    /// layers with one new revision. On an error (no free layers) nothing changes.
     fn put_override_layers(
         &mut self,
         slot: u8,
@@ -912,11 +917,22 @@ impl AssetRegistry {
         let len = self.custom_pbr_layers.len();
         // An allocation past the end (a game emptied the public layer list) counts as none.
         let fits = |base: u32| base != u32::MAX && (base as usize).saturating_add(3) <= len;
-        let own = fits(self.custom_pbr_alloc[s]).then_some(self.custom_pbr_alloc[s] as usize);
+        // Layers another enabled slot draws from: a game that refilled the list itself may have
+        // pointed its own slots at layers an allocation still names, so such a triple is not
+        // reused (the next choice is taken instead, in the end three new layers).
+        let mut claimed = vec![false; len];
+        for (k, &b) in self.custom_pbr_slots.iter().enumerate() {
+            if k != s && b != u32::MAX {
+                let b = b as usize;
+                claimed[b.min(len)..b.saturating_add(3).min(len)].fill(true);
+            }
+        }
+        let usable = |base: u32| fits(base) && !claimed[base as usize..base as usize + 3].contains(&true);
+        let own = usable(self.custom_pbr_alloc[s]).then_some(self.custom_pbr_alloc[s] as usize);
         let freed = match own {
             Some(_) => None,
             None => (0..self.custom_pbr_alloc.len())
-                .find(|&k| fits(self.custom_pbr_alloc[k]) && self.custom_pbr_slots[k] == u32::MAX),
+                .find(|&k| usable(self.custom_pbr_alloc[k]) && self.custom_pbr_slots[k] == u32::MAX),
         };
         if own.is_none() && freed.is_none() && len + 3 > MAX_CUSTOM_PBR_LAYERS {
             return Err(format!(
