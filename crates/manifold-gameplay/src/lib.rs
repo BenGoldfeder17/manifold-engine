@@ -1887,20 +1887,8 @@ impl GameSession {
         kind: EdgeKind,
         style: &PortalStyle,
     ) -> Result<GlueHandle, String> {
-        for (c, e) in [a, b] {
-            if (c as usize) >= self.world.len() || e > 3 {
-                return Err(format!("open_portal: edge {e} of cell {c} does not exist"));
-            }
-            // The glue also walls off the old neighbour's face, so that face must be free too.
-            let mut slots = vec![(c, e)];
-            if let Some(twin) = self.door_twin(c, e) {
-                slots.push(twin);
-            }
-            for (sc, se) in slots {
-                if let Some(why) = self.reserved_edge(sc, se) {
-                    return Err(format!("open_portal: {why}"));
-                }
-            }
+        for slot in [a, b] {
+            self.check_portal_edge("open_portal", slot)?;
         }
         let current = |w: &World, (c, e): (CellId, u8)| w.cell(c).edges[e as usize].visuals;
         let visuals_a = style.mouth_a.unwrap_or_else(|| current(&self.world, a));
@@ -1913,12 +1901,76 @@ impl GameSession {
         Ok(handle)
     }
 
-    /// Close a portal opened with [`GameSession::open_portal`], restoring every edge it replaced
-    /// exactly, refreshing the changed cells and waking bodies next to them. `Err` for a handle
-    /// whose portal is no longer open.
+    /// Close a portal opened with [`GameSession::open_portal`] or
+    /// [`GameSession::open_one_way_portal`], restoring every edge it replaced exactly, refreshing
+    /// the changed cells and waking bodies next to them. `Err` for a handle whose portal is no
+    /// longer open.
     pub fn close_portal(&mut self, handle: GlueHandle) -> Result<(), String> {
         let changed = self.world.unglue(handle)?;
         self.after_topology_change(&changed);
+        Ok(())
+    }
+
+    /// [`GameSession::open_portal`] for a one-way portal (see [`World::glue_runtime_one_way`]):
+    /// `from` leads to `to`; when `to` was a plain wall it leads back to `from` as the arrival
+    /// side (`no_return`), so rays, light and sound see through both ways. NPCs and AI actors,
+    /// which move with `try_move`, may walk from `from` into `to` but not back. The player
+    /// controller and physics bodies do not check `no_return` and can cross back.
+    ///
+    /// Refuses edges a declared door or exit sits on (`to` too when it already leads elsewhere
+    /// and is left unchanged) and edges whose old neighbour face is a door; refreshes lighting
+    /// and GPU cells of the changed cells (reported in the next `step`'s `dirty_cells`) and wakes
+    /// nearby bodies. Close it with [`GameSession::close_portal`].
+    pub fn open_one_way_portal(
+        &mut self,
+        from: (CellId, u8),
+        to: (CellId, u8),
+        kind: EdgeKind,
+    ) -> Result<GlueHandle, String> {
+        self.open_one_way_portal_with(from, to, kind, &PortalStyle::default())
+    }
+
+    /// [`GameSession::open_one_way_portal`] with an explicit [`PortalStyle`]: `mouth_a` is the
+    /// look of `from`, `mouth_b` the look of `to`, used only when `to` was a plain wall (an edge
+    /// that already leads somewhere keeps its look).
+    pub fn open_one_way_portal_with(
+        &mut self,
+        from: (CellId, u8),
+        to: (CellId, u8),
+        kind: EdgeKind,
+        style: &PortalStyle,
+    ) -> Result<GlueHandle, String> {
+        for slot in [from, to] {
+            self.check_portal_edge("open_one_way_portal", slot)?;
+        }
+        let current = |w: &World, (c, e): (CellId, u8)| w.cell(c).edges[e as usize].visuals;
+        let visuals_from = style.mouth_a.unwrap_or_else(|| current(&self.world, from));
+        let visuals_to = style.mouth_b.unwrap_or_else(|| current(&self.world, to));
+        let handle = self
+            .world
+            .glue_runtime_one_way_with(from, to, kind, visuals_from, visuals_to)?;
+        let changed = handle.changed_cells().to_vec();
+        self.after_topology_change(&changed);
+        Ok(handle)
+    }
+
+    /// `Err` (prefixed with `what`) if the edge `(c, e)` does not exist, or if it or the old
+    /// neighbour face behind it holds a declared door or exit: a portal there would replace the
+    /// door or wall off its other face.
+    fn check_portal_edge(&self, what: &str, (c, e): (CellId, u8)) -> Result<(), String> {
+        if (c as usize) >= self.world.len() || e > 3 {
+            return Err(format!("{what}: edge {e} of cell {c} does not exist"));
+        }
+        // The glue also walls off the old neighbour's face, so that face must be free too.
+        let mut slots = vec![(c, e)];
+        if let Some(twin) = self.door_twin(c, e) {
+            slots.push(twin);
+        }
+        for (sc, se) in slots {
+            if let Some(why) = self.reserved_edge(sc, se) {
+                return Err(format!("{what}: {why}"));
+            }
+        }
         Ok(())
     }
 
