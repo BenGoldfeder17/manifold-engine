@@ -28,6 +28,12 @@ fn default_buoyancy() -> f32 {
 pub enum ColliderShape {
     Sphere { radius: f32 },
     Cylinder { radius: f32, height: f32 },
+    /// A box turned with the body's yaw. The player meets a box whose half diagonal plus the
+    /// player's radius reaches [`MAX_PLAYER_BODY_REACH`] or more only within
+    /// [`MAX_PLAYER_BODY_STEPS`] portal steps of its centre's cell ([`player_body_fully_seen`]):
+    /// split longer walls into several boxes. Only actor boxes the engine builds from
+    /// `[actors.physics] half_extents` are warned about; a box added with
+    /// [`PhysicsWorld::add_body`] is not checked.
     Box { half_extents: [f32; 3] },
 }
 
@@ -92,23 +98,45 @@ pub fn circle_box_contact_xy(
     Some((n, depth))
 }
 
-/// Most portal steps around the player that the player-vs-body tests look through for a long
-/// box (a box whose half diagonal plus the player's radius is above about 4.9 cells is seen only
-/// within these steps of its centre's cell).
-const MAX_PLAYER_BODY_STEPS: u32 = 8;
+/// Most portal steps around the player that the player-vs-body tests look through for a body
+/// that reaches far (a body whose reach is [`MAX_PLAYER_BODY_REACH`] or more is seen only within
+/// these steps of its centre's cell).
+pub const MAX_PLAYER_BODY_STEPS: u32 = 8;
+
+/// Footprint reach (half diagonal of a box, radius of a sphere or cylinder, plus the player's
+/// radius) below which the player-vs-body tests see a body in full; from this reach on, a body
+/// is looked for only within [`MAX_PLAYER_BODY_STEPS`] portal steps of its centre's cell.
+// The uncapped bound `min(2 * ceil(r), floor(r * sqrt 2) + 2)` of `player_body_steps` is at most
+// 8 exactly when `r <= 4` or `floor(r * sqrt 2) <= 6`, i.e. when `r < 7 / sqrt 2`; at
+// `r = 7 / sqrt 2` it is 9.
+pub const MAX_PLAYER_BODY_REACH: f32 = 7.0 / std::f32::consts::SQRT_2;
+
+/// Whether the player-vs-body tests see every part of `shape` that a player of `radius` can
+/// touch: its reach is below [`MAX_PLAYER_BODY_REACH`]. False for a NaN or infinite size.
+pub fn player_body_fully_seen(shape: &ColliderShape, radius: f32) -> bool {
+    player_body_reach(shape, radius) < MAX_PLAYER_BODY_REACH
+}
+
+/// How far from a body's centre a player of `radius` can touch it: the half diagonal of a box or
+/// the radius of a sphere or cylinder, plus `radius` (a non-finite `radius` counts as 0).
+fn player_body_reach(shape: &ColliderShape, radius: f32) -> f32 {
+    let radius = if radius.is_finite() { radius.abs() } else { 0.0 };
+    let footprint = match *shape {
+        ColliderShape::Box { half_extents } => half_extents[0].hypot(half_extents[1]),
+        _ => shape.radius_xy(),
+    };
+    footprint + radius
+}
 
 /// Portal steps from the player's cell within which `shape` can touch a player of `radius`: two
-/// for spheres, cylinders and boxes whose half diagonal plus `radius` (`reach`) is at most one
-/// cell, more for longer boxes. A point within `reach` of a centre is `|dx| + |dy| <= reach *
-/// sqrt(2)` away, which is at most `min(2 * ceil(reach), floor(reach * sqrt(2)) + 2)` cell steps;
-/// capped at [`MAX_PLAYER_BODY_STEPS`]. NaN sizes never touch (the contact test gives `None`)
-/// and keep two steps; infinite ones hit the cap.
+/// for every body whose footprint plus `radius` (`reach`, [`player_body_reach`]) reaches at most
+/// one cell from its centre (stock crates, actor cylinders up to 0.34 and NPC hitboxes up to 0.82
+/// all do); more for longer boxes and larger circles. A point within `reach` of a centre is
+/// `|dx| + |dy| <= reach * sqrt(2)` away, which is at most `min(2 * ceil(reach), floor(reach *
+/// sqrt(2)) + 2)` cell steps; capped at [`MAX_PLAYER_BODY_STEPS`]. NaN sizes never touch (the
+/// contact tests fail) and keep two steps; infinite ones hit the cap.
 fn player_body_steps(shape: &ColliderShape, radius: f32) -> u32 {
-    let ColliderShape::Box { half_extents } = *shape else {
-        return 2;
-    };
-    let radius = if radius.is_finite() { radius.abs() } else { 0.0 };
-    let reach = half_extents[0].hypot(half_extents[1]) + radius;
+    let reach = player_body_reach(shape, radius);
     if reach.is_nan() || reach <= 1.0 {
         return 2;
     }
@@ -117,11 +145,12 @@ fn player_body_steps(shape: &ColliderShape, radius: f32) -> u32 {
 }
 
 /// Cells around `root` where a body can touch a player of `radius`: as many portal steps as the
-/// furthest-reaching non-debris body needs ([`player_body_steps`]; two when there is no long
-/// box). Each caller skips a body found deeper than its own [`player_body_steps`], so a long box
-/// somewhere does not bring every other body in from far away (in a portal level a cell several
-/// steps out can unfold onto the player's own spot while being another place). Beyond two steps
-/// the flood stops at the cell count of a flat grid's diamond of that depth.
+/// furthest-reaching non-debris body needs ([`player_body_steps`]; two when no body reaches
+/// beyond one cell). Each caller skips a body found deeper than its own [`player_body_steps`], so
+/// a far-reaching body somewhere does not bring every other body in from far away (in a portal
+/// level a cell several steps out can unfold onto the player's own spot while being another
+/// place). Beyond two steps the flood stops at the cell count of a flat grid's diamond of that
+/// depth.
 fn unfold_player_bodies(
     world: &World,
     root: CellId,
@@ -138,7 +167,8 @@ fn unfold_player_bodies(
         let d = depth as usize;
         unfold(world, root, depth, 2 * d * (d + 1) + 1, pass_sight)
     } else {
-        unfold(world, root, 2, 16, pass_sight)
+        // 1 + 4 + 12: every distinct cell two portal steps can reach.
+        unfold(world, root, 2, 17, pass_sight)
     }
 }
 
@@ -2281,4 +2311,42 @@ fn sweep_projectile_vs_player(
     let hit_root = [o[0] + step_vec[0] * t, o[1] + step_vec[1] * t];
     let local = u.to_root.inverse().point(hit_root);
     Some((t, [local[0], local[1], z - u.to_root.dz]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use manifold_core::builder::WorldBuilder;
+    use manifold_core::consts::BODY_R;
+    use manifold_core::world::{EdgeKind, LevelMeta};
+
+    /// A root cell whose four neighbours each lead on through their three other edges to three
+    /// cells of their own: 1 + 4 + 12 = 17 distinct cells within two portal steps.
+    #[test]
+    fn plain_branch_lists_all_seventeen_cells() {
+        let mut b = WorldBuilder::new();
+        let room =
+            |b: &mut WorldBuilder| b.euclidean_room(1, 1, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0).at(0, 0);
+        let root = room(&mut b);
+        for e in 0..4u8 {
+            let n = room(&mut b);
+            b.link(root, e, n, (e + 2) % 4, EdgeKind::Open);
+            for f in (0..4u8).filter(|&f| f != (e + 2) % 4) {
+                let leaf = room(&mut b);
+                b.link(n, f, leaf, (f + 2) % 4, EdgeKind::Open);
+            }
+        }
+        let world = b.finish(LevelMeta { spawn: Pose::new(root, 0.5, 0.5, 0.0), ..LevelMeta::default() });
+        assert_eq!(world.len(), 17);
+        let small = RigidBody::static_hitbox(
+            0,
+            None,
+            Pose::new(root, 0.5, 0.5, 0.0),
+            0.0,
+            ColliderShape::Cylinder { radius: 0.34, height: 1.0 },
+        );
+        let unfolded = unfold_player_bodies(&world, root, &[small], BODY_R);
+        assert!(unfolded.iter().all(|u| u.depth <= 2));
+        assert_eq!(unfolded.len(), 17, "every cell two portal steps can reach");
+    }
 }

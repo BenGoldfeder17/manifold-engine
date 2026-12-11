@@ -32,6 +32,7 @@ pub use materials::{PhysicsMaterial, surface_physics};
 pub use rigid::{
     BodyId, ColliderShape, DEFAULT_EXPLOSION_DAMAGE, ExplosionHit, PhysicsEvent, PhysicsRayHit,
     PhysicsWorld, Projectile, ProjectileId, RigidBody, TriggerVolume, circle_box_contact_xy,
+    MAX_PLAYER_BODY_REACH, MAX_PLAYER_BODY_STEPS, player_body_fully_seen,
 };
 pub use rigid::DEFAULT_SPLASH_DAMAGE;
 pub use rigid::{PlayerProbe, is_player_owner};
