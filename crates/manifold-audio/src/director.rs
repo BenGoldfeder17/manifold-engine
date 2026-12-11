@@ -348,7 +348,7 @@ impl StemDeck {
             if t.base_gain != t.base_target {
                 let d = t.base_target - t.base_gain;
                 let step = t.base_rate * dt32;
-                if d.abs() <= step || !(step > 0.0) {
+                if d.abs() <= step || step <= 0.0 || step.is_nan() {
                     t.base_gain = t.base_target;
                 } else {
                     t.base_gain += step * d.signum();
@@ -406,12 +406,12 @@ impl Lowpass2 {
         } else {
             1.0 - (-std::f32::consts::TAU * cutoff_hz.max(10.0) / sample_rate).exp()
         };
-        let mut y = [0.0; 2];
         for c in 0..2 {
             self.s1[c] += a * (x[c] - self.s1[c]);
             self.s2[c] += a * (self.s1[c] - self.s2[c]);
-            y[c] = self.s2[c];
         }
+        let mut y = [0.0; 2];
+        y.copy_from_slice(&self.s2);
         y
     }
 }
@@ -722,7 +722,17 @@ fn resolve_score(
             errs.push("parameters: empty parameter name".into());
             continue;
         }
-        if !(def.min <= def.max) || !def.default.is_finite() || !(def.smoothing >= 0.0) {
+        // `partial_cmp` keeps the NaN behaviour explicit: a NaN bound or smoothing
+        // fails validation instead of silently passing a flipped comparison.
+        let range_ok = matches!(
+            def.min.partial_cmp(&def.max),
+            Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+        );
+        let smooth_ok = matches!(
+            def.smoothing.partial_cmp(&0.0),
+            Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
+        );
+        if !range_ok || !def.default.is_finite() || !smooth_ok {
             errs.push(format!(
                 "parameter '{name}': needs min <= max, a finite default and smoothing >= 0 (got min {}, max {}, default {}, smoothing {})",
                 def.min, def.max, def.default, def.smoothing
@@ -936,7 +946,10 @@ fn resolve_score(
         let p = param(&a.param, &ctx, &mut errs);
         let s = state(&a.state, &ctx, &mut errs);
         let below = a.below.unwrap_or(a.above);
-        if !(below <= a.above) {
+        if matches!(
+            below.partial_cmp(&a.above),
+            None | Some(std::cmp::Ordering::Greater)
+        ) {
             errs.push(format!("{ctx}: below ({below}) must not be above `above` ({})", a.above));
         }
         let from: Vec<u16> = a.from.iter().filter_map(|f| state(f, &ctx, &mut errs)).collect();
@@ -1408,9 +1421,7 @@ impl AudioCenter {
             None if keep_carried_state && requested => d.base,
             None => d.score.initial,
         };
-        for a in &mut d.binding_active {
-            *a = false;
-        }
+        d.binding_active.fill(false);
         self.release_auto_if_not_applicable();
         self.retarget(None, false);
     }
