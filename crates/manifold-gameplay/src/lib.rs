@@ -15,6 +15,7 @@
 pub mod level_manager;
 pub mod npc;
 mod players;
+pub mod third_person;
 pub mod weapon;
 pub mod session_audio;
 
@@ -31,6 +32,7 @@ pub use weapon::{
     WeaponSounds,
 };
 pub use session_audio::{AudioCommand, AudioEmitterDef, SessionAudio};
+pub use third_person::{OWN_BODY_HIDE_DIST, PlayerView, ThirdPersonRig, ViewMode};
 
 use manifold_assets::{AssetRegistry, MeshGpuFrame, MeshPlacement};
 pub use manifold_assets::MeshTilt;
@@ -90,7 +92,8 @@ pub struct PlayerInput {
     /// mirrored charts, where the session flips the sign it applies to the yaw).
     pub look_yaw_delta: f32,
     /// Pitch change this frame, in radians: positive looks down, negative up (the window has
-    /// already applied `invert_y`). The pitch is clamped to about ±83°.
+    /// already applied `invert_y`). The pitch is clamped to about ±83° in first person, to the
+    /// rig's limits in third person ([`CharacterController::pitch_limits`]).
     pub look_pitch_delta: f32,
     /// Held: the sprint button is down.
     pub sprint: bool,
@@ -334,6 +337,12 @@ pub struct CharacterController {
     /// positive rolls the view so the right of the screen rises (leaning left, away from a wall on
     /// the right). Always `0.0` unless `phys.wall_run_enabled`.
     pub wall_lean: f32,
+    /// First or third person, and the third-person camera ([`PlayerView`]). A player setting, not
+    /// simulated state: checkpoint restores keep the current one, `LevelManager` level loads carry
+    /// it, a new guest copies player 0's. See [`GameSession::set_view_mode`] and the
+    /// [`third_person`] module.
+    pub view: PlayerView,
+    view_ease: third_person::ViewEase,
     bob_phase: f32,
     step_accum: f32,
     /// Carried weapons (default: [`WeaponDef::plasma_bolt`] alone). Give, equip, reload and
@@ -423,6 +432,8 @@ impl CharacterController {
             crouch_speed: 0.95,
             comfort_bob_scale: 0.65,
             wall_lean: 0.0,
+            view: PlayerView::default(),
+            view_ease: Default::default(),
             bob_phase: 0.0,
             step_accum: 0.0,
             weapons: vec![CarriedWeapon::new(WeaponDef::plasma_bolt())],
@@ -479,8 +490,6 @@ impl CharacterController {
         } else {
             roll + self.wall_lean
         };
-        let base_fov = 64.0_f32.to_radians();
-        let zoomed_fov = (base_fov / self.zoom.clamp(1.0, 3.0)).clamp(0.30, 1.45);
         Camera {
             cell: self.pose.cell,
             pos: [
@@ -492,8 +501,15 @@ impl CharacterController {
             pitch: self.pitch,
             roll,
             mirror: self.pose.mirror,
-            fov_y: zoomed_fov,
+            fov_y: self.eye_fov(),
         }
+    }
+
+    /// Vertical field of view of the eye: 64 degrees divided by the zoom (1..=3), kept within
+    /// 0.30..=1.45 rad.
+    fn eye_fov(&self) -> f32 {
+        let base_fov = 64.0_f32.to_radians();
+        (base_fov / self.zoom.clamp(1.0, 3.0)).clamp(0.30, 1.45)
     }
 }
 
@@ -3142,9 +3158,13 @@ impl GameSession {
     /// health), and every cell is queued as dirty so the GPU copy is refreshed.
     /// Local guests come back as they were saved, but the number of guests stays what it is
     /// now: a guest who joined after the snapshot stands up fresh next to player 0, a saved
-    /// guest who has since left is not brought back.
+    /// guest who has since left is not brought back. Every player keeps its current view
+    /// ([`CharacterController::view`], a player setting) and the camera's eased reach.
     pub fn restore_state(&mut self, state: &SessionState) {
         let s = state.clone();
+        let live_views: Vec<_> = (0..self.player_count())
+            .map(|i| (self.player(i).view, self.player(i).view_ease))
+            .collect();
         self.world = s.world;
         self.light_bake = s.light_bake;
         self.gpu_cells = s.gpu_cells;
@@ -3167,6 +3187,11 @@ impl GameSession {
         self.next_decal_id = s.next_decal_id;
         self.decals_revision += 1;
         self.restore_guests(s.guests);
+        for (i, (view, ease)) in live_views.into_iter().enumerate().take(self.player_count()) {
+            let p = self.player_mut(i);
+            p.view = view;
+            p.view_ease = ease;
+        }
         self.stand_all_players();
         self.restore_audio(&s.audio);
         self.particles.clear();
@@ -3505,6 +3530,7 @@ impl GameSession {
     /// actors, NPCs, rules) once.
     pub fn step_players(&mut self, inputs: &[PlayerInput], dt: f32) -> SessionStepOut {
         self.check_anim_clips();
+        self.check_view_rigs();
         self.check_extra_meshes();
         self.remove_view_model_bodies();
         let dt = dt.clamp(0.0, 0.1);
@@ -3548,7 +3574,8 @@ impl GameSession {
         // 1. Camera look (preserving screen-right turning even after Möbius mirror portal flips!)
         let turn_sign = if self.player.pose.mirror { 1.0 } else { -1.0 };
         self.player.pose.yaw += input.look_yaw_delta * turn_sign;
-        self.player.pitch = (self.player.pitch - input.look_pitch_delta).clamp(-1.45, 1.45);
+        let (lo, hi) = self.player.pitch_limits();
+        self.player.pitch = (self.player.pitch - input.look_pitch_delta).clamp(lo, hi);
         self.player.zoom = (self.player.zoom + input.zoom_delta).clamp(1.0, 3.0);
 
         if input.toggle_flashlight {
@@ -3630,6 +3657,7 @@ impl GameSession {
         self.player.pose = move_res.pose;
 
         self.player.update_wall_lean(dt);
+        self.player.update_view(&self.world, dt);
 
         if move_res.jumped || move_res.wall_jumped || move_res.double_jumped {
             events.push(GameEvent::PlayerJumped);
@@ -4875,7 +4903,10 @@ impl GameSession {
     /// [`GameSession::build_visual_entities`] for player `view`'s view (split-screen): actors
     /// whose [`Actor::view_visibility`] hides them in this view are left out. Every player's
     /// body is a sprite owned by its player index, so the renderer skips a body right in front
-    /// of its own camera (`FrameScene::view_player`).
+    /// of its own camera (`FrameScene::view_player`); in a built-in third-person view
+    /// ([`GameSession::third_person_active`]) the viewing player's own body is instead drawn from
+    /// [`OWN_BODY_HIDE_DIST`] of the camera on, with copies in the neighbour cells it reaches into
+    /// (see the [`third_person`] module), and view models are not drawn.
     pub fn build_visual_entities_for_view(&self, view: usize) -> (MeshGpuFrame, Vec<SpriteInst>) {
         let mut placements = Vec::with_capacity(self.actors.len() + self.npcs.len());
         // Animation clip of each placement (0 when unnamed or unknown).
@@ -4950,10 +4981,12 @@ impl GameSession {
             }
         }
 
-        // A game that draws its own bodies turns the billboards off (`player_body_sprites`).
+        // A game that draws its own bodies turns the billboards off (`player_body_sprites`). In a
+        // built-in third-person view the viewing player's own body is drawn whole and up close.
         let body_sprites = self.player_body_sprites;
+        let own_third_person = self.third_person_active(view).then_some(view);
         if body_sprites {
-            sprites.push(SpriteInst {
+            third_person::push_body_sprite(&self.world, &mut sprites, SpriteInst {
                 cell: self.player.pose.cell,
                 pos: [self.player.pose.x, self.player.pose.y, self.player.phys.z],
                 half_width: 0.20,
@@ -4968,10 +5001,10 @@ impl GameSession {
                 // the others can see it up close.
                 near_skip: if self.guests.is_empty() { 0.65 } else { 0.05 },
                 ..SpriteInst::default()
-            });
+            }, own_third_person == Some(0));
         }
         for (gi, g) in self.guests.iter().enumerate().filter(|_| body_sprites) {
-            sprites.push(SpriteInst {
+            third_person::push_body_sprite(&self.world, &mut sprites, SpriteInst {
                 cell: g.pose.cell,
                 pos: [g.pose.x, g.pose.y, g.phys.z],
                 half_width: 0.20,
@@ -4984,13 +5017,14 @@ impl GameSession {
                 alpha: 1.0,
                 near_skip: 0.05,
                 ..SpriteInst::default()
-            });
+            }, own_third_person == Some(gi + 1));
         }
 
         // View models are held in front of the camera of this very frame (no lag, and the right
         // cell and mirror state right after a portal crossing). Each one is drawn only in the
-        // view of the player holding it, placed from that player's camera.
-        let view_camera = (view < self.player_count()).then(|| self.view_camera(view));
+        // view of the player holding it, placed from that player's camera; not in the built-in
+        // third-person view (a game camera still holds them).
+        let view_camera = (view < self.player_count() && own_third_person.is_none()).then(|| self.view_camera(view));
         for a in &self.actors {
             if !a.alive || !a.view_visibility.visible_in(view) {
                 continue;

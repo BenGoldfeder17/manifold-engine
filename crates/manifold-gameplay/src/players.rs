@@ -322,8 +322,10 @@ impl GameSession {
     }
 
     /// Add a local guest standing at `spawn` (feet on the floor there). It gets the default
-    /// loadout, full health, and player 0's movement tuning (speeds, jump, gravity, air control,
-    /// wall-running, maximum health). Returns the new player's index; refuses past
+    /// loadout, full health, player 0's movement tuning (speeds, jump, gravity, air control,
+    /// wall-running, maximum health) and player 0's view settings
+    /// ([`CharacterController::view`]; a third-person camera starts fully out). Returns the new
+    /// player's index; refuses past
     /// [`MAX_PLAYERS`] players and a spawn cell that does not exist.
     pub fn add_guest(&mut self, spawn: Pose) -> Result<usize, String> {
         if self.player_count() >= MAX_PLAYERS {
@@ -450,11 +452,12 @@ impl GameSession {
 
     /// Camera of player `i`'s view (split-screen): the game's camera set with
     /// [`GameSession::set_camera_override`] while its cell is in the world, else the player's
-    /// eye. Panics when `i >= player_count()`.
+    /// own view ([`CharacterController::view_camera`]: the eye, or the built-in third-person
+    /// camera in [`ViewMode::ThirdPerson`](crate::ViewMode)). Panics when `i >= player_count()`.
     pub fn view_camera(&self, i: usize) -> Camera {
         match self.camera_override(i) {
             Some(cam) => cam,
-            None => self.player(i).camera(&self.world),
+            None => self.player(i).view_camera(&self.world),
         }
     }
 
@@ -868,6 +871,7 @@ impl GameSession {
         g.phys.wall_run_min_speed = p0.phys.wall_run_min_speed;
         g.phys.wall_run_gravity_scale = p0.phys.wall_run_gravity_scale;
         g.phys.wall_run_max_time = p0.phys.wall_run_max_time;
+        g.view = p0.view;
         if (spawn.cell as usize) < self.world.len() {
             g.phys.z = self.world.cell(spawn.cell).floor.at(spawn.x, spawn.y);
         }
