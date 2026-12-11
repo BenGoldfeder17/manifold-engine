@@ -4358,6 +4358,7 @@ impl GameSession {
                 cells: self.world.len(),
             },
             custom: self.hud_custom.clone(),
+            hud_minimal: self.hud.minimal,
         }
     }
 
