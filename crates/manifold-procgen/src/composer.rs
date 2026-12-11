@@ -64,6 +64,9 @@ const COMPOSE_ATTEMPTS: u64 = 8;
 
 /// Generate a complete procedural [`World`] from `cfg`, retrying with derived seeds until it
 /// passes [`validate`]. Returns `Err` (with the first attempt and its report) if none does.
+// The `Err` variant intentionally carries the failed `World` so callers can inspect or
+// render it; boxing it would churn every caller for a path that only runs on failure.
+#[allow(clippy::result_large_err)]
 pub fn try_compose_level(cfg: &ComposeConfig) -> Result<World, ComposeError> {
     let mut first = None;
     for attempt in 0..COMPOSE_ATTEMPTS {
