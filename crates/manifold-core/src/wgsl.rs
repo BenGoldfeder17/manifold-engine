@@ -175,6 +175,7 @@ pub fn prelude() -> String {
         ("SHOWCASE", flag::SHOWCASE),
         ("MAIN_PATH", flag::MAIN_PATH),
         ("TRIGGER_ZONE", flag::TRIGGER_ZONE),
+        ("OPEN_BOUNDARY", flag::OPEN_BOUNDARY),
     ] {
         s.push_str(&format!("const FLAG_{name}: u32 = {v}u;\n"));
     }

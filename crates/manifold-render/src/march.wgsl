@@ -377,6 +377,17 @@ fn edge_box_hi(e: u32, d0: f32, d1: f32, f0: f32, f1: f32, z1: f32) -> vec3<f32>
   return vec3<f32>(max(p.x, q.x), max(p.y, q.y), z1);
 }
 
+// Open world boundary (`flag::OPEN_BOUNDARY`; CPU twins `open_boundary_edge` / `open_boundary_slab`
+// in `manifold_core::solid`): a ray leaving the cell through an unlinked edge ends in sky...
+fn edge_open_sky(c: Cell, e: u32) -> bool {
+  return (cell_flags(c) & FLAG_OPEN_BOUNDARY) != 0u && c.e_to[e] == NO_CELL;
+}
+
+// ...and an unlinked `Wall` edge has no slab for rays (openings keep their jambs and lintels).
+fn edge_open_slab(c: Cell, e: u32) -> bool {
+  return edge_open_sky(c, e) && edge_kind(c.e_info[e]) == KIND_WALL;
+}
+
 fn test_solid_box(
   o: vec3<f32>,
   d: vec3<f32>,
@@ -514,6 +525,10 @@ fn march_cell_step(
     let info = c.e_info[e];
     let kind = edge_kind(info);
     if (kind == KIND_OPEN) {
+      continue;
+    }
+    // No slab on an open world boundary: neither the box test nor the entry test sees it.
+    if (edge_open_slab(c, e)) {
       continue;
     }
     let efz = edge_floor_z(c, e);

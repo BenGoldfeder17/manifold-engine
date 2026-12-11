@@ -233,6 +233,28 @@ impl WorldBuilder {
         patch
     }
 
+    /// Mark `patch` as an open-sky area whose unlinked edges are the world's edge: set
+    /// `flag::OPEN_BOUNDARY` on every cell of the patch whose ceiling is `mat::SKY`. See the flag for
+    /// what changes (rays only; bodies are still stopped). Inner edges of the patch must stay linked
+    /// (use kind `Wall` for inner walls): an unlinked inner edge of a flagged cell opens to sky too.
+    /// Ray casts through `march` (physics, aiming) end on a boundary edge's plane as `Surf::Sky`, so
+    /// a portal cannot be aimed at it.
+    /// Ids of `patch` outside this builder are skipped. Returns how many cells were flagged (the
+    /// patch's open-sky cells, including any that already had the flag).
+    pub fn open_boundary(&mut self, patch: &Patch) -> usize {
+        let len = self.cells.len() as u64;
+        let start = (patch.base as u64).min(len) as usize;
+        let end = (patch.base as u64 + patch.w as u64 * patch.h as u64).min(len) as usize;
+        let mut flagged = 0;
+        for c in &mut self.cells[start..end] {
+            if c.ceil_mat == mat::SKY {
+                c.flags |= crate::consts::flag::OPEN_BOUNDARY;
+                flagged += 1;
+            }
+        }
+        flagged
+    }
+
     /// Place a structural corner pillar on `(cell, corner)` and propagate across the entire vertex ring.
     pub fn pillar(&mut self, cell: CellId, corner: u8) {
         let (ring, _) = {

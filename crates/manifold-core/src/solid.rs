@@ -334,6 +334,41 @@ pub fn solid_at(cell: &Cell, p: V2, zlo: f32, zhi: f32) -> Option<Tag> {
     None
 }
 
+/// True when a ray leaving `cell` through edge `e` ends in open sky: the cell has
+/// `flag::OPEN_BOUNDARY` and the edge is unlinked.
+pub fn open_boundary_edge(cell: &Cell, e: u8) -> bool {
+    cell.flags & crate::consts::flag::OPEN_BOUNDARY != 0
+        && cell.edges.get(e as usize).is_some_and(|edge| !edge.linked())
+}
+
+/// True when edge `e`'s wall slab is left out for rays: `open_boundary_edge` and kind `Wall`.
+pub fn open_boundary_slab(cell: &Cell, e: u8) -> bool {
+    open_boundary_edge(cell, e) && cell.edges[e as usize].kind == EdgeKind::Wall
+}
+
+/// `solid_at` for rays: the same test, ignoring the slabs `open_boundary_slab` removes.
+/// Bodies keep using `solid_at`.
+pub fn ray_solid_at(cell: &Cell, p: V2, zlo: f32, zhi: f32) -> Option<Tag> {
+    let boxes = cell_boxes(cell);
+    for b in boxes.as_slice() {
+        if let Tag::Slab { edge, .. } = b.tag
+            && open_boundary_slab(cell, edge)
+        {
+            continue;
+        }
+        if p[0] >= b.lo[0]
+            && p[0] <= b.hi[0]
+            && p[1] >= b.lo[1]
+            && p[1] <= b.hi[1]
+            && zlo <= b.hi[2]
+            && zhi >= b.lo[2]
+        {
+            return Some(b.tag);
+        }
+    }
+    None
+}
+
 pub fn edge_blocks(cell: &Cell, e: u8, f: f32, zlo: f32, zhi: f32) -> bool {
     let kind = cell.edges[e as usize].kind;
     if !kind.has_slab() {

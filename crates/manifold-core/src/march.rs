@@ -4,7 +4,9 @@
 //! line-of-sight across portals, interactive raycast picking, and `manifold agree` parity verification.
 
 use crate::consts::{EPS, mat};
-use crate::solid::{SlabPart, Tag, cell_boxes, ray_box, solid_at};
+use crate::solid::{
+    SlabPart, Tag, cell_boxes, open_boundary_edge, open_boundary_slab, ray_box, ray_solid_at,
+};
 use crate::topo::{EDGE_N, exit_edge, xf_of};
 use crate::world::{CellId, World};
 
@@ -21,7 +23,8 @@ pub enum Surf {
     Soffit,
     ExitPanel,
     Prop,
-    /// Open outdoor sky dome (`ceil_mat == mat::SKY`).
+    /// Open outdoor sky dome (`ceil_mat == mat::SKY`), or the world's edge: an unlinked edge of a
+    /// cell with `flag::OPEN_BOUNDARY` (hit on the edge plane, `index` = the edge).
     Sky,
 }
 
@@ -150,6 +153,12 @@ pub fn march(
 
         let boxes = cell_boxes(c);
         for b in boxes.as_slice() {
+            // Open world boundary: the edge's slab is not there for rays.
+            if let Tag::Slab { edge, .. } = b.tag
+                && open_boundary_slab(c, edge)
+            {
+                continue;
+            }
             if let Some((t, n)) = ray_box(o, d, b)
                 && t < best_t
             {
@@ -217,8 +226,14 @@ pub fn march(
         ];
         let edge = &c.edges[e as usize];
         if !edge.linked() {
+            // Leaving an open-sky area through the world's edge reaches the sky.
+            let surf = if open_boundary_edge(c, e) {
+                Surf::Sky
+            } else {
+                Surf::Void
+            };
             return mk_hit(
-                Surf::Void,
+                surf,
                 cell,
                 o,
                 [-EDGE_N[e as usize][0], -EDGE_N[e as usize][1], 0.0],
@@ -272,7 +287,7 @@ pub fn march(
             );
         }
         let inside = [o[0] - back[0] * EPS, o[1] - back[1] * EPS];
-        if let Some(tag) = solid_at(nc, inside, o[2], o[2]) {
+        if let Some(tag) = ray_solid_at(nc, inside, o[2], o[2]) {
             let (surf, index, part) = tag_hit(tag);
             return mk_hit(
                 surf,

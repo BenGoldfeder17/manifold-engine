@@ -8,7 +8,7 @@ use manifold_assets::{
 };
 use manifold_core::consts::EPS;
 use manifold_core::march::{Surf, march, snap_to_edge};
-use manifold_core::solid::{Tag, solid_at};
+use manifold_core::solid::{Tag, open_boundary_edge, ray_solid_at};
 use manifold_core::topo::{EDGE_A, EDGE_N, EDGE_T, pass_link, unfold_all, xf_of};
 use manifold_core::view::Camera;
 use manifold_core::world::{CellId, EdgeKind, World};
@@ -175,7 +175,9 @@ pub struct CpuPrimaryHit {
 /// cell ([`cpu_ray_view_model`]: within `VIEW_MODEL_REACH`, through walls), then the cell walk
 /// of [`march`] with every cell's other mesh instances tested against its nearest surface
 /// ([`cpu_ray_mesh_in_cell_textured`]). `textures` is the mesh texture array (for alpha
-/// cutouts; `&[]` tests base alpha only).
+/// cutouts; `&[]` tests base alpha only). Open world boundaries (`flag::OPEN_BOUNDARY`) follow
+/// `march`: no slab on an unlinked `Wall` edge, sky (`12`) where the ray leaves through an
+/// unlinked edge.
 pub fn trace_primary_with_meshes(
     world: &World,
     frame: &MeshGpuFrame,
@@ -221,7 +223,9 @@ pub fn trace_primary_with_meshes(
         o = [o[0] + d[0] * t_exit, o[1] + d[1] * t_exit, o[2] + d[2] * t_exit];
         let edge = &world.cell(cell).edges[e as usize];
         if !edge.linked() {
-            return CpuPrimaryHit { surf: 1, cell, t: t_total, portal_steps: steps, mesh: None, view_model: false };
+            // The world's edge: sky (12) on an open world boundary, the void (1) otherwise.
+            let surf = if open_boundary_edge(world.cell(cell), e) { 12 } else { 1 };
+            return CpuPrimaryHit { surf, cell, t: t_total, portal_steps: steps, mesh: None, view_model: false };
         }
         let x = xf_of(e, edge);
         let p = snap_to_edge(x.point([o[0], o[1]]), edge.to_edge);
@@ -238,7 +242,7 @@ pub fn trace_primary_with_meshes(
         } else if nc.ceil_mat != manifold_core::consts::mat::SKY && o[2] > nc.ceil.at(o[0], o[1]) + EPS {
             Some(Surf::Soffit)
         } else {
-            solid_at(nc, [o[0] - back[0] * EPS, o[1] - back[1] * EPS], o[2], o[2]).map(|tag| match tag {
+            ray_solid_at(nc, [o[0] - back[0] * EPS, o[1] - back[1] * EPS], o[2], o[2]).map(|tag| match tag {
                 Tag::Slab { .. } => Surf::Wall,
                 Tag::Pillar { .. } => Surf::Pillar,
                 Tag::ExitPanel { .. } => Surf::ExitPanel,

@@ -650,4 +650,9 @@ pub mod flag {
     /// removed) and it counts as unreachable ground. Set from the blueprint `[void] rooms`.
     /// CPU-only meaning: the bit reaches the GPU cell record but no shader reads it.
     pub const VOID: u16 = 1 << 5;
+    /// Open-sky area whose unlinked edges are the world's edge (set by `WorldBuilder::open_boundary`).
+    /// For rays only: an unlinked `Wall` edge has no slab, a ray leaving through an unlinked edge ends
+    /// in sky, and a sun shadow ray that runs out of range in this cell is lit. Bodies are still stopped
+    /// at the edge; physics ray casts hit the edge plane as `Surf::Sky`.
+    pub const OPEN_BOUNDARY: u16 = 1 << 6;
 }
