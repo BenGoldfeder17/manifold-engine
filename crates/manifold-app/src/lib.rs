@@ -672,6 +672,52 @@ fn frame_scene<'a>(
     }
 }
 
+/// Work done by a scripted shot (see [`run_scripted_shot_with_stats`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ScriptedShotStats {
+    /// Frames simulated and rendered.
+    pub frames: u32,
+    /// CPU HUD overlays drawn (one per view on the last frame).
+    pub hud_draws: u32,
+    /// GPU frames read back to the CPU.
+    pub readbacks: u32,
+    /// Wall time of each frame in seconds: the script, the tick, the uploads, the render and
+    /// the wait for the GPU; the last frame also includes the HUD draw and the read-back.
+    pub frame_secs: Vec<f32>,
+}
+
+impl ScriptedShotStats {
+    /// `frame_secs` sorted from fastest to slowest.
+    fn sorted_frame_secs(&self) -> Vec<f32> {
+        let mut v = self.frame_secs.clone();
+        v.sort_by(f32::total_cmp);
+        v
+    }
+
+    /// Median of `frame_secs` (the mean of the two middle values for an even count; 0 when
+    /// empty).
+    pub fn median_frame_secs(&self) -> f32 {
+        let v = self.sorted_frame_secs();
+        let n = v.len();
+        match n {
+            0 => 0.0,
+            _ if n % 2 == 1 => v[n / 2],
+            _ => 0.5 * (v[n / 2 - 1] + v[n / 2]),
+        }
+    }
+
+    /// 90th percentile of `frame_secs` (nearest rank: the `ceil(0.9 * n)`-th fastest frame;
+    /// 0 when empty).
+    pub fn p90_frame_secs(&self) -> f32 {
+        let v = self.sorted_frame_secs();
+        if v.is_empty() {
+            return 0.0;
+        }
+        let rank = (v.len() * 9).div_ceil(10).max(1);
+        v[rank - 1]
+    }
+}
+
 /// Drive `game` headlessly for `frames` frames with scripted input and save the last frame to
 /// `path` as a PNG.
 ///
@@ -679,8 +725,12 @@ fn frame_scene<'a>(
 /// [`PlayerInput`]; it can also stage the scene (move the player, open a dialogue, change
 /// cells). The game is advanced with [`tick_game`] at [`HEADLESS_DT`], queued audio is drained
 /// into a silent [`AudioEngine`], changed cells are re-uploaded, a level switch re-uploads the
-/// whole session, and every frame is rendered (so temporal effects settle) with the HUD
-/// overlay. `--headless-shot` calls this with 4 frames of empty input.
+/// whole session, and every frame is rendered (so temporal effects settle). Only the last
+/// frame, the one saved, gets the HUD overlay (drawn on the CPU) and is read back from the
+/// GPU; the earlier ones are rendered without a HUD into an offscreen target, and each frame
+/// waits for the GPU before the next starts. [`run_scripted_shot_with_stats`] also returns
+/// the work done and the time of each frame. `--headless-shot` calls this with 4 frames of
+/// empty input.
 pub fn run_scripted_shot<G, S>(
     game: &mut G,
     opts: &AppOptions,
@@ -692,6 +742,23 @@ where
     G: ManifoldGame,
     S: FnMut(&mut G, u32) -> PlayerInput,
 {
+    run_scripted_shot_with_stats(game, opts, frames, script, path).map(|_| ())
+}
+
+/// [`run_scripted_shot`], returning what it did ([`ScriptedShotStats`]: frames, HUD draws,
+/// read-backs and per-frame wall times).
+pub fn run_scripted_shot_with_stats<G, S>(
+    game: &mut G,
+    opts: &AppOptions,
+    frames: u32,
+    script: S,
+    path: &Path,
+) -> Result<ScriptedShotStats, String>
+where
+    G: ManifoldGame,
+    S: FnMut(&mut G, u32) -> PlayerInput,
+{
+    let mut stats = ScriptedShotStats::default();
     let ctx = create_headless_context(opts.backend)?;
     let mut cfg = opts.render_config;
     cfg.output_size = opts.initial_size;
@@ -707,12 +774,32 @@ where
     let mut mesh_tex_rev = game.session().assets.mesh_textures_revision();
     let audio = AudioEngine::silent();
 
+    // Frames before the last are rendered (temporal effects need them) into this target and
+    // never read back.
+    let early_target = ctx.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("manifold-scripted-shot-early-frames"),
+        size: wgpu::Extent3d {
+            width: cfg.output_size.0.max(1),
+            height: cfg.output_size.1.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let early_view = early_target.create_view(&wgpu::TextureViewDescriptor::default());
+
     let ui = UiController::new();
     let mut rgba = Vec::new();
     let mut out_w = 0;
     let mut out_h = 0;
     let mut render_error: Option<String> = None;
-    drive_scripted_frames(game, frames.max(1), script, |game, frame_i, out, level_changed| {
+    let frames = frames.max(1);
+    let mut frame_start = Instant::now();
+    drive_scripted_frames(game, frames, script, |game, frame_i, out, level_changed| {
         game.sync_audio(&audio);
         let sess = game.session();
         if level_changed {
@@ -723,25 +810,42 @@ where
         sync_mesh_textures(&mut renderer, &ctx.device, &ctx.queue, sess, &mut mesh_tex_rev);
         let (meshes, sprites) = sess.build_visual_entities();
         let dyn_lights = sess.build_dynamic_lights();
-        let ui_ctx = sess.build_ui_context(Vec::new(), UiSettingsSnapshot::default(), None);
-        let ui_rgba = ui.render_rgba(&ui_ctx, cfg.output_size.0, cfg.output_size.1);
-        let overlay = (cfg.debug_view == DebugView::None).then_some(ui_rgba.as_slice());
-        let scene = frame_scene(
-            sess,
-            &meshes,
-            &sprites,
-            &dyn_lights,
-            overlay,
-            frame_i == 0 || level_changed,
-            0,
-        );
-        let res = renderer.render_to_rgba8(&ctx.device, &ctx.queue, &scene);
-        if res.0.is_empty() && render_error.is_none() {
-            render_error = Some("renderer returned an empty frame".into());
+        let reset_history = frame_i == 0 || level_changed;
+        if frame_i + 1 < frames {
+            // Not kept: no HUD (`hud: None` also stops the renderer drawing the built-in HUD
+            // on the CPU) and no read-back.
+            let mut scene = frame_scene(sess, &meshes, &sprites, &dyn_lights, None, reset_history, 0);
+            scene.hud = None;
+            let mut enc = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("manifold-scripted-shot-early-frame"),
+            });
+            renderer.render_frame(&ctx.device, &ctx.queue, &mut enc, &early_view, &scene);
+            ctx.queue.submit([enc.finish()]);
+            // Wait as the read-back did: same pacing, nothing piles up over long shots, and
+            // the frame time includes the GPU's work.
+            if let Err(e) = ctx.device.poll(wgpu::PollType::wait_indefinitely())
+                && render_error.is_none()
+            {
+                render_error = Some(format!("waiting for the GPU failed: {e}"));
+            }
+        } else {
+            let ui_ctx = sess.build_ui_context(Vec::new(), UiSettingsSnapshot::default(), None);
+            let ui_rgba = ui.render_rgba(&ui_ctx, cfg.output_size.0, cfg.output_size.1);
+            stats.hud_draws += 1;
+            let overlay = (cfg.debug_view == DebugView::None).then_some(ui_rgba.as_slice());
+            let scene = frame_scene(sess, &meshes, &sprites, &dyn_lights, overlay, reset_history, 0);
+            let res = renderer.render_to_rgba8(&ctx.device, &ctx.queue, &scene);
+            stats.readbacks += 1;
+            if res.0.is_empty() && render_error.is_none() {
+                render_error = Some("renderer returned an empty frame".into());
+            }
+            rgba = res.0;
+            out_w = res.1;
+            out_h = res.2;
         }
-        rgba = res.0;
-        out_w = res.1;
-        out_h = res.2;
+        stats.frames += 1;
+        stats.frame_secs.push(frame_start.elapsed().as_secs_f32());
+        frame_start = Instant::now();
     });
     if let Some(e) = render_error {
         return Err(e);
@@ -770,7 +874,7 @@ where
         renderer.active_upscaler().as_str(),
         path.display()
     );
-    Ok(())
+    Ok(stats)
 }
 
 /// [`run_scripted_shot`] for local multiplayer (split-screen without a window): the session
@@ -779,7 +883,9 @@ where
 /// [`drive_scripted_frames_players`]), and every view is drawn by its own [`Renderer`] (own
 /// history and render size) into its rectangle of one `initial_size` image, with its own
 /// player's HUD, exactly as the window does ([`split_screen_rects`] with
-/// [`AppOptions::split`]). The last frame is saved to `path` as a PNG. `--headless-shot` with
+/// [`AppOptions::split`]). The last frame is saved to `path` as a PNG; only it draws the HUDs
+/// (one per view) and is read back, and each frame waits for the GPU before the next starts.
+/// [`run_scripted_shot_players_with_stats`] also returns the work done. `--headless-shot` with
 /// `--players N` (N > 1) calls this with 4 frames of empty input.
 pub fn run_scripted_shot_players<G, S>(
     game: &mut G,
@@ -792,6 +898,22 @@ where
     G: ManifoldGame,
     S: FnMut(&mut G, u32) -> Vec<PlayerInput>,
 {
+    run_scripted_shot_players_with_stats(game, opts, frames, script, path).map(|_| ())
+}
+
+/// [`run_scripted_shot_players`], returning what it did ([`ScriptedShotStats`]).
+pub fn run_scripted_shot_players_with_stats<G, S>(
+    game: &mut G,
+    opts: &AppOptions,
+    frames: u32,
+    script: S,
+    path: &Path,
+) -> Result<ScriptedShotStats, String>
+where
+    G: ManifoldGame,
+    S: FnMut(&mut G, u32) -> Vec<PlayerInput>,
+{
+    let mut stats = ScriptedShotStats::default();
     let players = opts.local_players.clamp(1, MAX_PLAYERS);
     ensure_local_players(game, players);
     let ctx = create_headless_context(opts.backend)?;
@@ -825,7 +947,11 @@ where
     let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
     let audio = AudioEngine::silent();
     let ui = UiController::new();
-    drive_scripted_frames_players(game, frames.max(1), script, |game, frame_i, out, level_changed| {
+    let frames = frames.max(1);
+    let mut frame_start = Instant::now();
+    let mut wait_error: Option<String> = None;
+    drive_scripted_frames_players(game, frames, script, |game, frame_i, out, level_changed| {
+        let last = frame_i + 1 == frames;
         game.sync_audio(&audio);
         if level_changed {
             ensure_local_players(game, players);
@@ -847,10 +973,17 @@ where
             }
             let (meshes, sprites) = sess.build_visual_entities_for_view(i);
             let dyn_lights = sess.build_dynamic_lights();
-            let ui_ctx = sess.build_ui_context_for_player(i, Vec::new(), UiSettingsSnapshot::default(), None);
-            let ui_rgba = ui.render_rgba(&ui_ctx, rect.w, rect.h);
-            let overlay = (renderer.config.debug_view == DebugView::None).then_some(ui_rgba.as_slice());
-            let scene = frame_scene(
+            // Only the last frame is kept: earlier ones draw no HUD (`hud: None` also stops the
+            // renderer drawing the built-in HUD on the CPU).
+            let ui_rgba = last.then(|| {
+                let ui_ctx = sess.build_ui_context_for_player(i, Vec::new(), UiSettingsSnapshot::default(), None);
+                ui.render_rgba(&ui_ctx, rect.w, rect.h)
+            });
+            stats.hud_draws += u32::from(ui_rgba.is_some());
+            let overlay = ui_rgba
+                .as_deref()
+                .filter(|_| renderer.config.debug_view == DebugView::None);
+            let mut scene = frame_scene(
                 sess,
                 &meshes,
                 &sprites,
@@ -859,11 +992,31 @@ where
                 frame_i == 0 || level_changed,
                 i,
             );
+            if !last {
+                scene.hud = None;
+            }
             renderer.render_frame_in_rect(&ctx.device, &ctx.queue, &mut enc, &target_view, rect.as_array(), &scene);
         }
         ctx.queue.submit([enc.finish()]);
+        stats.frames += 1;
+        if !last {
+            // Wait for the GPU so the frame time includes its work (the last frame waits in
+            // the read-back below).
+            if let Err(e) = ctx.device.poll(wgpu::PollType::wait_indefinitely())
+                && wait_error.is_none()
+            {
+                wait_error = Some(format!("waiting for the GPU failed: {e}"));
+            }
+            stats.frame_secs.push(frame_start.elapsed().as_secs_f32());
+            frame_start = Instant::now();
+        }
     });
+    if let Some(e) = wait_error {
+        return Err(e);
+    }
     let rgba = read_back_rgba8(&ctx.device, &ctx.queue, &target, out_w, out_h)?;
+    stats.readbacks += 1;
+    stats.frame_secs.push(frame_start.elapsed().as_secs_f32());
 
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -889,7 +1042,7 @@ where
         views[0].0.active_upscaler().as_str(),
         path.display()
     );
-    Ok(())
+    Ok(stats)
 }
 
 /// Clear `view` to black (the parts of a split-screen frame no view covers).
