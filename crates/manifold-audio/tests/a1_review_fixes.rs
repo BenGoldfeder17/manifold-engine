@@ -55,7 +55,7 @@ fn center() -> AudioCenter {
 fn render(ac: &mut AudioCenter, frames: usize) -> Vec<f32> {
     let mut out = vec![0.0f32; frames * 2];
     ac.render_stereo(&mut out);
-    out.chunks_exact(2).map(|f| f[0]).collect()
+    out.as_chunks::<2>().0.iter().map(|f| f[0]).collect()
 }
 
 // ---------------------------------------------------------------------------------------------

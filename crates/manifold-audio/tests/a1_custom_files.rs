@@ -5,7 +5,7 @@
 
 use manifold_audio::{AudioBus, AudioCenter, decode_wav, encode_wav_pcm16};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn tone(secs: f32, sr: u32, hz: f32, amp: f32) -> Vec<f32> {
     let n = (secs * sr as f32) as usize;
@@ -21,7 +21,7 @@ fn temp_assets(tag: &str) -> PathBuf {
     dir
 }
 
-fn write_mono(dir: &PathBuf, rel: &str, secs: f32, hz: f32) {
+fn write_mono(dir: &Path, rel: &str, secs: f32, hz: f32) {
     let path = dir.join(rel);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, encode_wav_pcm16(&tone(secs, 22_050, hz, 0.5), 22_050, 1)).unwrap();

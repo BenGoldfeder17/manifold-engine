@@ -92,6 +92,7 @@ fn single_part(
     )
 }
 
+#[allow(clippy::too_many_arguments, reason = "positional catalog helper, called like single_part with the spin parts added")]
 fn animated_spin(
     id: &str,
     category: &str,

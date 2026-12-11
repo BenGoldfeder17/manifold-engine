@@ -401,7 +401,7 @@ pub fn build_bvh(tris: &[GpuMeshTri]) -> BuiltBvh {
         let mut best: Option<(f32, usize, usize)> = None;
         for axis in 0..3 {
             let ext = c_hi[axis] - c_lo[axis];
-            if !(ext > 1.0e-12) {
+            if ext.is_nan() || ext <= 1.0e-12 {
                 continue;
             }
             let scale = SAH_BINS as f32 / ext;

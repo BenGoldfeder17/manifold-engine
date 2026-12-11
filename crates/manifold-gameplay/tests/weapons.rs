@@ -108,11 +108,13 @@ fn trace_world() -> World {
 
 /// The scripted input and frame time of frame `i` of the trace.
 fn trace_input(i: usize) -> (PlayerInput, f32) {
-    let mut inp = PlayerInput::default();
     // Hold the trigger every frame (cooldown-limited), then every third frame (empties the
     // magazine), then every frame again with an empty magazine (regenerated rounds go at once).
-    inp.fire = i < 120 || ((120..400).contains(&i) && i % 3 == 0) || (400..520).contains(&i);
-    inp.fire |= (900..960).contains(&i) && i % 2 == 0;
+    let mut inp = PlayerInput {
+        fire: i < 120 || ((120..400).contains(&i) && i.is_multiple_of(3)) || (400..520).contains(&i),
+        ..PlayerInput::default()
+    };
+    inp.fire |= (900..960).contains(&i) && i.is_multiple_of(2);
     inp.fire |= (966..976).contains(&i) || (1000..1100).contains(&i);
     inp.fire_held = inp.fire;
     if (200..230).contains(&i) {

@@ -2246,7 +2246,7 @@ fn run_playtest(
                 view_player: 0,
             };
             let (rgba, w, h) = renderer.render_to_rgba8(&ctx.device, &ctx.queue, &scene);
-            fs::create_dir_all(&out_dir)
+            fs::create_dir_all(out_dir)
                 .map_err(|e| format!("failed creating '{}': {e}", out_dir.display()))?;
             let shot_path = out_dir.join(shot_name);
             let img = AtlasImage {

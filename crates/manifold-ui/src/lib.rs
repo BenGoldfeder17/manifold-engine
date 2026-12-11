@@ -865,8 +865,8 @@ impl UiController {
             }
             UiScreen::Codex => {
                 let tabs = codex_tab_rects(w as i32, h as i32, s);
-                for tab in 0..2 {
-                    if tabs[tab].contains(px, py) {
+                for (tab, rect) in tabs.iter().enumerate().take(2) {
+                    if rect.contains(px, py) {
                         if self.codex_tab != tab {
                             self.codex_tab = tab;
                             self.selected = 0;
@@ -1927,6 +1927,7 @@ fn draw_toast(c: &mut UiCanvas, ctx: &UiRenderContext, w: i32, pad: i32, s: i32)
     }
 }
 
+#[allow(clippy::too_many_arguments, reason = "positional HUD drawing helper over the UiCanvas calls it wraps")]
 fn draw_compass_strip(
     c: &mut UiCanvas,
     cx: i32,
@@ -2053,6 +2054,7 @@ fn draw_minimap_radar(
     );
 }
 
+#[allow(clippy::too_many_arguments, reason = "positional HUD drawing helper over the UiCanvas calls it wraps")]
 fn draw_glass_bar(
     c: &mut UiCanvas,
     x: i32,
@@ -2996,8 +2998,9 @@ fn settings_layout(w: i32, h: i32, s: i32) -> SettingsLayout {
             w: mw - 24 * s,
             h: row_h,
         };
-        if i < 5 {
-            slider_tracks[i] = Rect {
+        // The first five rows are the sliders.
+        if let Some(track) = slider_tracks.get_mut(i) {
+            *track = Rect {
                 x: r.x + r.w - 134 * s,
                 y: r.y + 4 * s,
                 w: 94 * s,

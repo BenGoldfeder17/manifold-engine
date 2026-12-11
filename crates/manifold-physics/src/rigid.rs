@@ -1079,6 +1079,7 @@ impl PhysicsWorld {
     }
 
     /// Unfold a radial explosion across Euclidean doorways & Non-Euclidean portals, pushing all bodies & player!
+    #[allow(clippy::too_many_arguments, reason = "established public positional API that games call")]
     pub fn apply_radial_impulse(
         &mut self,
         world: &World,
@@ -1291,6 +1292,7 @@ impl PhysicsWorld {
 
     /// Advance all dynamic rigid bodies, force fields, 3D stacking & cross-portal collisions,
     /// constraints, swept projectiles, debris expiry, and trigger volumes by `dt`.
+    #[allow(clippy::too_many_arguments, reason = "established public positional API that games call")]
     pub fn step(
         &mut self,
         world: &World,

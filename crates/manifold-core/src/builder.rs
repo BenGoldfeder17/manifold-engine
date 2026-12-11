@@ -52,6 +52,7 @@ impl WorldBuilder {
     /// Symmetric portal gluing with optional orientation-reversing `flip` and vertical lift `dz`.
     /// Both edges stop being the world's edge of an open-sky area (their
     /// `flag::OPEN_BOUNDARY_EDGE0 << e` record from [`WorldBuilder::open_boundary`] is cleared).
+    #[allow(clippy::too_many_arguments, reason = "established public positional API that games call")]
     pub fn link_ex(
         &mut self,
         a: CellId,
