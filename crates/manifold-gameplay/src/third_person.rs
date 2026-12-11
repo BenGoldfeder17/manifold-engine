@@ -26,7 +26,8 @@
 //! - **Framing in tight spaces.** While the camera stands close behind the pivot (a wall less than
 //!   about one cell behind the player: a spawn with its back to a wall, a one-cell corridor), the
 //!   pivot comes down, never up, just enough that the bottom of the view reaches the middle of the
-//!   body, but never so far that the top of the head leaves the view: with a wall half a cell
+//!   body, but never so far that the top of the body sprite's head leaves the view (a mesh
+//!   avatar's: see the end of this item): with a wall half a cell
 //!   behind (the camera pulled in to 0.36 cells) the head, shoulders and chest show at the left,
 //!   the head near the top of the view; with a wall 0.3 cells behind (0.16) only the inner 0.08
 //!   cells of the body's 0.4-cell width are in view, at the left edge, since a body 0.3 cells
@@ -37,7 +38,12 @@
 //!   follows the camera's distance (it drops in the frame a wall pulls the camera in and rises as
 //!   the camera eases out), and with the default rig and field of view the rig's
 //!   [`ThirdPersonRig::height`] is used as set from 1.08 cells back (0.91 at level pitch) and
-//!   whenever the player looks down more than about 58 degrees.
+//!   whenever the player looks down more than about 58 degrees. The rule frames the built-in body
+//!   sprite, whose top is 0.08 cells above the eye, whatever the player's avatar: a mesh avatar
+//!   about `BODY_H` (0.92 cells) tall reaches 0.10 above the standing eye, where the frame's upper
+//!   edge meets the body's centre line when the head rule decides, and its head is nearer the
+//!   camera than that line, so with the camera pulled in to under about 0.4 cells (a wall about
+//!   half a cell behind) the top of its head can leave the view.
 //! - **What the view shows.** The player's own body sprite is seen: in its own third-person view
 //!   it is hidden only within [`OWN_BODY_HIDE_DIST`] of the camera, and it is drawn whole where it
 //!   reaches over a cell edge (copies go into the neighbour cells it reaches into, since the

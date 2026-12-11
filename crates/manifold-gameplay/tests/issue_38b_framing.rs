@@ -218,3 +218,46 @@ fn framing_follows_the_pitch() {
     assert!((fc.pivot_offset[2] - 0.2 * fraction).abs() <= 1.0e-5, "the rig's height at fraction {fraction}: {fc:?}");
     assert!(framed_height(0.2 * fraction, fc.boom, -1.1, fc.camera.fov_y, EYE) >= 0.2 * fraction, "the rule keeps it");
 }
+
+/// Height above the eye where the frame's upper edge crosses the vertical through the eye, for
+/// player 0 and camera `fc` (one chart).
+fn upper_edge_at_the_body(s: &GameSession, fc: &FollowCamera) -> f32 {
+    let p = &s.player;
+    let c = fc.xf.inverse().point3(fc.camera.pos);
+    let eye = p.eye_pos();
+    let (sy, cy) = p.pose.yaw.sin_cos();
+    let (sp, cp) = p.pitch.sin_cos();
+    let f = [cy * cp, sy * cp, sp];
+    let u = [-cy * sp, -sy * sp, cp];
+    let tv = (fc.camera.fov_y * 0.5).tan();
+    let d = [eye[0] - c[0], eye[1] - c[1], eye[2] - c[2]];
+    (tv * dot(d, f) - dot(d, u)) / (u[2] - tv * f[2])
+}
+
+#[test]
+fn a_mesh_avatar_is_framed_as_the_body_sprite() {
+    // The rule frames the body sprite (top 0.08 above the eye) whatever the player's avatar: with a
+    // wall half a cell behind, the frame's upper edge meets the body's centre line 0.10 above the
+    // eye, the top of a mesh avatar of the documented size (0.92 tall, PlayerAvatar::mesh), so the
+    // near side of such a mesh's head is above the frame.
+    let (w, r) = corridor();
+    let plain = third_person_at(w, r.at(3, 0), 0.5, 0.5, 0.0);
+    let (w, r) = corridor();
+    let mut s = third_person_at(w, r.at(3, 0), 0.5, 0.5, 0.0);
+    assert!(s.set_player_avatar(0, Some(manifold_gameplay::PlayerAvatar::new("figure"))));
+    let fc = tpc(&s);
+    assert_eq!(fc, tpc(&plain), "the avatar does not change the camera");
+    assert!((fc.boom - 0.36).abs() <= 0.005, "{fc:?}");
+    let top = upper_edge_at_the_body(&s, &fc);
+    let mesh_top = 0.92 - EYE;
+    assert!((top - (HEAD_TOP + 0.02)).abs() <= 1.0e-3, "the head rule decides: upper edge {top}");
+    assert!((top - mesh_top).abs() <= 1.0e-3, "a 0.92-tall mesh reaches the upper edge: {top}");
+    // 0.1 nearer the camera than the centre line, at the mesh's top: outside the frame.
+    let p = &s.player;
+    let c = fc.xf.inverse().point3(fc.camera.pos);
+    let e = p.eye_pos();
+    let back = [-(p.pose.yaw.cos()), -(p.pose.yaw.sin())];
+    let near = [e[0] + 0.1 * back[0] - c[0], e[1] + 0.1 * back[1] - c[1], e[2] + mesh_top - c[2]];
+    let (x, y) = (near[0] * p.pose.yaw.cos() + near[1] * p.pose.yaw.sin(), near[2]);
+    assert!(y / x > (fc.camera.fov_y * 0.5).tan(), "the near side of the head is cut: {}", y / x);
+}
