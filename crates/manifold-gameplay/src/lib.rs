@@ -304,12 +304,42 @@ pub struct CharacterController {
     /// Local multiplayer: seconds left of a guest's hit marker (player 0's is
     /// [`GameSession::hitmarker_timer`]).
     hitmarker_timer: f32,
-    /// The exit edge this player walked into last frame (only kept while
+    /// The exit edge this player is touching (only kept while
     /// [`GameSession::exit_ends_level`] is `false`), so a touch reports
-    /// [`GameEvent::ExitReached`] once and not on every frame of pushing against the panel. A
-    /// session snapshot restores it with the player: a player restored while touching an exit
-    /// reports it again only after leaving it.
+    /// [`GameEvent::ExitReached`] once and not on every frame of pushing against the panel or
+    /// of drifting into it after letting go. It is cleared only once the player has left the
+    /// exit (see [`EXIT_RELEASE_DIST`]). A session snapshot restores it with the player: a player
+    /// restored while touching an exit reports it again only after leaving it.
     touching_exit: Option<(CellId, u8)>,
+}
+
+/// How far (cells) the edge of a player's body may be from the panel of the exit it touched
+/// and still count as touching it. A player stopped against the panel stands `EXIT_PANEL_T`
+/// plus the body radius from the edge, and as the velocity decays after the key is let go the
+/// body drifts the last few hundredths of a cell into the panel, touching it on some frames and
+/// not on others; this margin keeps that one touch.
+const EXIT_RELEASE_DIST: f32 = 0.1;
+
+/// Whether a player at `pose` is still at the exit `(ec, ee)`: within `BODY_R + EXIT_PANEL_T +
+/// EXIT_RELEASE_DIST` of edge `ee` of cell `ec`, either in that cell or in a linked neighbour
+/// through a door it stands next to (the probe can reach an exit across a cell boundary).
+fn still_at_exit(world: &World, pose: &Pose, (ec, ee): (CellId, u8)) -> bool {
+    use manifold_core::consts::EXIT_PANEL_T;
+    use manifold_core::topo::edge_coords;
+    let reach = BODY_R + EXIT_PANEL_T + EXIT_RELEASE_DIST;
+    let p = [pose.x, pose.y];
+    if pose.cell == ec {
+        return edge_coords(ee, p).0 <= reach;
+    }
+    if (pose.cell as usize) >= world.len() {
+        return false;
+    }
+    world.cell(pose.cell).edges.iter().enumerate().any(|(e, edge)| {
+        edge.linked()
+            && edge.to == ec
+            && edge_coords(e as u8, p).0 <= reach
+            && edge_coords(ee, xf_of(e as u8, edge).point(p)).0 <= reach
+    })
 }
 
 impl CharacterController {
@@ -3407,7 +3437,13 @@ impl GameSession {
                     gain: 0.95,
                 });
             }
-            self.player.touching_exit = move_res.touched_exit;
+            if move_res.touched_exit.is_some() {
+                self.player.touching_exit = move_res.touched_exit;
+            } else if let Some(t) = self.player.touching_exit
+                && !still_at_exit(&self.world, &self.player.pose, t)
+            {
+                self.player.touching_exit = None;
+            }
         }
 
         let move_dist = wish_len.min(1.0) * speed * dt;

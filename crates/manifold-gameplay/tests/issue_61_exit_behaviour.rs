@@ -91,3 +91,20 @@ fn exit_can_be_left_to_the_game() {
     assert_eq!(s.status, GameStatus::Playing);
     assert_eq!(s.hud.message, None);
 }
+
+/// Letting go of the key while against the exit is not a new touch: the player drifts the last
+/// few hundredths of a cell towards the panel as the velocity decays, touching it on some frames
+/// and not on others, but never leaves it. Pushing again is not a new touch either; walking
+/// away and back is.
+#[test]
+fn standing_against_the_exit_reports_once() {
+    let mut s = session();
+    s.exit_ends_level = false;
+    let a = run(&mut s, &walk(1.0), 1.0);
+    let b = run(&mut s, &walk(0.0), 2.0);
+    let c = run(&mut s, &walk(1.0), 0.5);
+    assert_eq!((a, b, c), (1, 0, 0), "push, stand still, push again: one report in all");
+    assert_eq!(run(&mut s, &walk(-1.0), 0.4), 0);
+    assert_eq!(run(&mut s, &walk(1.0), 1.0), 1, "walking away and back reports again");
+    assert_eq!(s.status, GameStatus::Playing);
+}
