@@ -6,7 +6,7 @@ use bytemuck::{Pod, Zeroable};
 
 pub const LIGHTS_PER_CELL: usize = 4;
 
-/// 192-byte GPU cell record matching `struct Cell` in [`crate::wgsl::prelude`].
+/// 208-byte GPU cell record matching `struct Cell` in [`crate::wgsl::prelude`].
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct GpuCell {
@@ -19,6 +19,12 @@ pub struct GpuCell {
     pub ambient: [f32; 4],
     pub lights: [[f32; 4]; LIGHTS_PER_CELL],
     pub light_src: [u32; 4],
+    /// The cell's [`crate::world::FloorBlend`], all zero without one (or with one that fails
+    /// its check): `x` bits 0-7 material, bit 8 enabled, bits 16-23 width as
+    /// `round(width / 0.5 * 255)`; `y` the line normal `(cos angle, sin angle)` as two snorm16
+    /// values (low 16 bits x); `z` the offset's `f32` bits. `w` and bits 9-15 and 24-31 of `x` are
+    /// reserved for later per-cell floor data and written 0.
+    pub floor_blend: [u32; 4],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -100,6 +106,16 @@ pub fn pack_cell(world: &World, bake: &LightBake, id: CellId) -> GpuCell {
         g.lights[k] = [l.pos[0], l.pos[1], l.pos[2], l.strength];
         g.light_src[k] = l.src;
     }
+    if let Some(b) = c.floor_blend.filter(|b| b.check().is_ok()) {
+        let snorm = |v: f32| (v * 32767.0).round() as i16 as u16 as u32;
+        let width = (b.width.clamp(0.0, 0.5) / 0.5 * 255.0).round() as u32;
+        g.floor_blend = [
+            b.mat as u32 | 0x100 | (width << 16),
+            snorm(b.angle.cos()) | (snorm(b.angle.sin()) << 16),
+            b.offset.to_bits(),
+            0,
+        ];
+    }
     g
 }
 
@@ -114,6 +130,28 @@ pub fn unpack_edge_visuals(g: &GpuCell, e: usize) -> crate::visuals::EdgeVisuals
         (info >> 4) & 0xF,
         (crate::visuals::unpack_word(g.ceil[3]) >> shift) & 0x7F,
     )
+}
+
+/// Weight of a packed cell's second floor material at cell-local floor point `p`: 0 = the
+/// cell's `floor_mat`, 1 = the blend's material (the CPU twin of the WGSL `cell_floor_blend_t`,
+/// computed from the packed words). 0 everywhere for a cell without a blend.
+pub fn unpack_floor_blend_t(g: &GpuCell, p: [f32; 2]) -> f32 {
+    let [x, y, z, _] = g.floor_blend;
+    if x & 0x100 == 0 {
+        return 0.0;
+    }
+    let snorm = |v: u32| (v as u16 as i16 as f32 / 32767.0).max(-1.0);
+    let n = [snorm(y & 0xFFFF), snorm(y >> 16)];
+    let w = ((x >> 16) & 0xFF) as f32 / 255.0 * 0.5;
+    let d = (p[0] - 0.5) * n[0] + (p[1] - 0.5) * n[1] - f32::from_bits(z);
+    if w > 0.0 {
+        let t = ((d + 0.5 * w) / w).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    } else if d > 0.0 {
+        1.0
+    } else {
+        0.0
+    }
 }
 
 pub fn pack_cells(world: &World, bake: &LightBake) -> Vec<GpuCell> {

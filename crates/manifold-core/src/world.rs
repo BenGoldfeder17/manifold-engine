@@ -221,6 +221,10 @@ pub struct Cell {
     pub floor: Plane,
     pub ceil: Plane,
     pub floor_mat: u8,
+    /// Optional second floor material on one side of a straight line through the cell (drawn
+    /// only: physics and footsteps use `floor_mat`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floor_blend: Option<FloorBlend>,
     pub ceil_mat: u8,
     pub wall_mat: u8,
     /// Bitmask for corners `0=SE, 1=NE, 2=NW, 3=SW`.
@@ -241,6 +245,7 @@ impl Default for Cell {
             floor: Plane::flat(0.0),
             ceil: Plane::flat(CEIL),
             floor_mat: mat::CONCRETE,
+            floor_blend: None,
             ceil_mat: mat::CEIL_TILE,
             wall_mat: mat::PLASTER,
             pillars: 0,
@@ -252,6 +257,43 @@ impl Default for Cell {
             decal_seed: 0,
             flags: 0,
         }
+    }
+}
+
+/// Second floor material of a cell on one side of a straight line (`Cell::floor_blend`).
+/// With `n = (cos angle, sin angle)` and `d = dot(p - (0.5, 0.5), n) - offset` for a cell-local
+/// floor point `p`, the floor uses `mat` where `d > 0` and the cell's `floor_mat` elsewhere,
+/// blending over a band `width` cells wide centred on the line (`0` = sharp edge, at most
+/// `0.5`). Values that fail [`FloorBlend::check`] are drawn without a blend.
+///
+/// Primary rays blend the two materials across the band; reflections and bounce light see the
+/// material of the side they hit, without blending. On the GPU the direction is stored as two
+/// 16-bit values and the width in 1/510-cell steps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct FloorBlend {
+    pub mat: u8,
+    pub angle: f32,
+    pub offset: f32,
+    #[serde(default)]
+    pub width: f32,
+}
+
+impl FloorBlend {
+    /// `Err` for a non-finite angle, offset or width, or a width outside `0..=0.5`.
+    pub fn check(&self) -> Result<(), String> {
+        if !self.angle.is_finite() || !self.offset.is_finite() || !self.width.is_finite() {
+            return Err(format!(
+                "floor blend: angle {}, offset {} and width {} must be finite",
+                self.angle, self.offset, self.width
+            ));
+        }
+        if !(0.0..=0.5).contains(&self.width) {
+            return Err(format!(
+                "floor blend: width {} is outside 0..=0.5 cells",
+                self.width
+            ));
+        }
+        Ok(())
     }
 }
 

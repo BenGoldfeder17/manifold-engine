@@ -7,7 +7,7 @@
 //!   AND impossible non-Euclidean manifolds (cone pillars, Möbius mirror corridors, pocket spaces,
 //!   hyperbolic tilings, endless ramps).
 //! - **CPU/GPU Mathematical Twin (`march`, `solid`, `gpu`, `wgsl`)**: Exact CPU ray marcher,
-//!   192-byte `GpuCell` layout, and generated WGSL shader prelude so CPU gameplay and GPU ray
+//!   208-byte `GpuCell` layout, and generated WGSL shader prelude so CPU gameplay and GPU ray
 //!   tracing agree pixel-for-pixel.
 //! - **Portal-Aware Collision (`motion`)**: Sliding cylinder movement that seamlessly transports
 //!   headings, velocities, and handedness across portals.

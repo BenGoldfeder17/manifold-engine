@@ -45,9 +45,12 @@ fn worlds_without_edge_visuals_pack_to_the_same_bytes_as_before() {
     for (name, want) in PACKED_HASHES {
         let w = level(name);
         let cells = pack_cells(&w, &LightBake::flat(w.len(), 0.15));
-        let got = fnv(bytemuck::cast_slice(&cells));
+        // The hashes cover the first 192 bytes of each record, its size when they were taken;
+        // the floor-blend words added after them are zero without a blend.
+        let old: Vec<u8> = cells.iter().flat_map(|c| bytemuck::bytes_of(c)[..192].to_vec()).collect();
+        let got = fnv(&old);
         assert_eq!(got, want, "{name}: packed bytes changed (0x{got:016x})");
-        assert!(cells.iter().all(|c| c.floor[3] == 0.0 && c.ceil[3] == 0.0));
+        assert!(cells.iter().all(|c| c.floor[3] == 0.0 && c.ceil[3] == 0.0 && c.floor_blend == [0; 4]));
     }
 }
 
