@@ -152,3 +152,27 @@ fn portals_and_mirrors() {
     assert!((new.pan - old.pan).abs() < 1.0e-4, "mirrored pan {} vs hear {}", new.pan, old.pan);
     assert!((new.distance - old.distance).abs() < 1.0e-4, "mirrored distance {} vs hear {}", new.distance, old.distance);
 }
+
+#[test]
+fn where_a_cell_appears_twice_the_appearance_found_first_is_used() {
+    // Two 5 x 5 rooms joined by their top row, plus a portal from the south side of a(3, 0) to
+    // the south side of c(0, 0). In the unfolded chart of a listener in a(4, 0), facing east,
+    // c(0, 0) appears twice: 1 cell straight ahead (room c laid out east of room a, reached
+    // round through the top row) and sqrt(2) cells behind-right (through the portal).
+    let mut b = WorldBuilder::new();
+    let a = b.grid(5, 5);
+    let c = b.grid(5, 5);
+    b.link(a.at(4, 4), 0, c.at(0, 4), 2, EdgeKind::Open);
+    b.link(a.at(3, 0), 3, c.at(0, 0), 3, EdgeKind::Open);
+    let w = b.finish(LevelMeta::default());
+    let listener = Pose::new(a.at(4, 0), 0.5, 0.5, 0.0);
+    let at = sound(c.at(0, 0), [0.5, 0.5]);
+    let h = hear(&w, &listener, &at, 10).expect("hear finds the sound");
+    assert!((h.distance - 1.0).abs() < 1.0e-3 && h.pan.abs() < 1.0e-3, "hear: {} pan {}", h.distance, h.pan);
+    // The nearest-square-first search stops at the first image it reaches: the portal one,
+    // sqrt(2) cells away to the right, not the nearer appearance `hear` picks. Pinned so a
+    // change to the search is seen.
+    let cue = hear_within(&w, &listener, &at, 27.0).expect("hear_within finds the sound");
+    assert!((cue.distance - 2f32.sqrt()).abs() < 1.0e-3, "hear_within distance {}", cue.distance);
+    assert!((cue.pan - 0.707).abs() < 1.0e-2, "hear_within pan {}", cue.pan);
+}

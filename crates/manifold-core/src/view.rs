@@ -380,7 +380,8 @@ const HEAR_WITHIN_MAX_CELLS: usize = 16384;
 /// grows with the sound's distance (about `pi * d^2` cells for a sound `d` cells away in the
 /// open), not with `max_dist`; a sound that is not heard costs the whole area within `max_dist`.
 /// Where a cell appears more than once (portals, wrap-around), an appearance nearer than the one
-/// found is looked for only through squares nearer than the one found.
+/// found is looked for only through squares nearer than the one found, so the appearance used
+/// can be farther than the nearest one, which `hear` can pick.
 pub fn hear_within(world: &World, listener: &Pose, at: &SoundAt, max_dist: f32) -> Option<SoundCue> {
     hear_within_counted(world, listener, at, max_dist).0
 }
