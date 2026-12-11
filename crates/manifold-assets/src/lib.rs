@@ -38,7 +38,7 @@ pub mod starter_ext;
 pub mod starter_mega;
 
 pub use atlas::{
-    AtlasImage, AtlasRect, SPRITE_COLS, SPRITE_ROWS, SPRITE_TILE_H, SPRITE_TILE_W, decal_atlas,
+    AtlasImage, AtlasRect, DECAL_TILE, SPRITE_COLS, SPRITE_ROWS, SPRITE_TILE_H, SPRITE_TILE_W, decal_atlas,
     decor_atlas, draw_hud_rgba, draw_text, sprite_atlas,
 };
 pub use atlas::{

@@ -541,8 +541,11 @@ pub fn decal_atlas_with(custom: &[CustomDecal]) -> DecalAtlas {
                 draw_disc(&mut img, ox + 52, oy + 72, 26, [44, 42, 46, 200]);
             }
             decal::JUMP_CHEVRON => {
-                draw_ring(&mut img, ox + 64, oy + 64, 44, 52, [36, 238, 182, 245]);
-                draw_text(&mut img, ox + 28, oy + 52, "^^^", 2, [120, 255, 222, 255]);
+                // Three chevrons pointing up the tile (toward smaller y), nearly white so a
+                // decal tint gives the tint's colour.
+                for tip_y in [30, 52, 74] {
+                    draw_chevron(&mut img, ox + 64, oy + tip_y, 30, 9, [235, 250, 245, 245]);
+                }
             }
             _ => {
                 // MAGIC_ARRAY
@@ -851,6 +854,27 @@ fn draw_ring(img: &mut AtlasImage, cx: i32, cy: i32, r_in: i32, r_out: i32, c: [
         for dx in -r_out..=r_out {
             let d2 = dx * dx + dy * dy;
             if d2 >= r_in2 && d2 <= r_out2 {
+                img.set_px(cx + dx, cy + dy, c);
+            }
+        }
+    }
+}
+
+/// A filled chevron pointing up (toward smaller y): two straight strokes `thickness` pixels wide
+/// meet at the tip `(cx, cy)` and run down at 45 degrees to `(cx -/+ half_width, cy + half_width)`.
+fn draw_chevron(img: &mut AtlasImage, cx: i32, cy: i32, half_width: i32, thickness: i32, c: [u8; 4]) {
+    let r = thickness as f32 * 0.5;
+    let pad = thickness / 2 + 1;
+    // Distance from (px, py) to the stroke from the tip to (cx + side * half_width, cy + half_width).
+    let stroke_dist = |px: f32, py: f32, side: f32| {
+        let (ex, ey) = (side * half_width as f32, half_width as f32);
+        let t = ((px * ex + py * ey) / (ex * ex + ey * ey)).clamp(0.0, 1.0);
+        ((px - t * ex).powi(2) + (py - t * ey).powi(2)).sqrt()
+    };
+    for dy in -pad..=half_width + pad {
+        for dx in -half_width - pad..=half_width + pad {
+            let (px, py) = (dx as f32, dy as f32);
+            if stroke_dist(px, py, -1.0).min(stroke_dist(px, py, 1.0)) <= r {
                 img.set_px(cx + dx, cy + dy, c);
             }
         }
