@@ -1512,10 +1512,13 @@ impl Renderer {
 
     /// Mesh instances left out of the last frame: a frame whose triangles, BVH nodes or
     /// instances do not fit one storage binding of this device (or exceed
-    /// [`manifold_assets::MAX_FRAME_TRIS`] / [`manifold_assets::MAX_FRAME_INSTANCES`]) loses its
-    /// last instances ([`MeshGpuFrame::truncate_to_fit`]), so put the meshes that matter most
-    /// first (`GameSession::build_visual_entities_for_view` places NPCs, then actors in list
-    /// order). Zero when the whole frame fitted.
+    /// [`manifold_assets::MAX_FRAME_TRIS`] / [`manifold_assets::MAX_FRAME_INSTANCES`]) loses
+    /// whole instances ([`MeshGpuFrame::truncate_to_fit`]): over the instance limit the last ones,
+    /// over the triangle or node limit those whose posed mesh first appears latest in the
+    /// placement list (a later placement that shares an earlier one's pose stays). So put the
+    /// meshes that matter most first, animated ones especially
+    /// (`GameSession::build_visual_entities_for_view` places NPCs, then actors in list order, then
+    /// `extra_meshes`). Zero when the whole frame fitted.
     pub fn dropped_mesh_instances(&self) -> usize {
         self.dropped_mesh_instances
     }
@@ -1599,8 +1602,8 @@ impl Renderer {
             && !full.is_empty()
         {
             // A frame that does not fit one storage binding per buffer (or the G-buffer's
-            // instance and triangle limits) loses its last instances; the normal path uses the
-            // frame as it is, without a copy.
+            // instance and triangle limits) loses whole instances (see `truncate_to_fit`); the
+            // normal path uses the frame as it is, without a copy.
             let cap_n = storage_max_elems::<GpuBvhNode>(device);
             let cap_t = storage_max_elems::<GpuMeshTri>(device).min(manifold_assets::MAX_FRAME_TRIS);
             let cap_i = storage_max_elems::<GpuMeshInst>(device).min(manifold_assets::MAX_FRAME_INSTANCES);

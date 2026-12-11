@@ -267,9 +267,15 @@ impl MeshGpuFrame {
     /// `max_instances` instances: instances whose BVH (`bvh_root .. bvh_root + node count`) or
     /// triangle span lies beyond a cap are removed, then `nodes`/`tris` are truncated to the caps and
     /// `instances` to `max_instances`. Returns how many instances were removed. Instances that stay
-    /// are unchanged (their indices into nodes and triangles stay valid). Frames are built in
-    /// placement order, so the **last** placements are dropped first: put what matters most (the
-    /// player, the kart, view models) first, as for sprites.
+    /// are unchanged (their indices into nodes and triangles stay valid).
+    ///
+    /// Which instances go: over the node or triangle cap, those whose BVH lies latest in the
+    /// frame. [`crate::AssetRegistry::build_gpu_frame_with_clips`] appends each posed BVH where its
+    /// pose first appears in the placement list and lets later placements in that pose share it,
+    /// so these are the placements whose pose first appears latest; a late placement that shares
+    /// an earlier pose stays. Over the instance cap, the last instances go. Put what matters most
+    /// (the player, the kart, view models) first, as for sprites, animated meshes especially (each
+    /// clip and animation time is a pose of its own).
     ///
     /// A BVH's triangles end at the larger of its leaves' highest triangle and the instance's
     /// first triangle (`meta[3]`) plus its leaves' triangle count: leaves store 24-bit triangle

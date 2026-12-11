@@ -1,10 +1,17 @@
 //! Issue 69: a mesh frame that does not fit the GPU's buffers is trimmed, never left to overflow.
-//! `MeshGpuFrame::truncate_to_fit` drops whole instances (the last placements first) and keeps
-//! every index of the instances that stay valid.
+//! `MeshGpuFrame::truncate_to_fit` drops whole instances (over the node or triangle cap those whose
+//! BVH lies latest in the frame, over the instance cap the last ones) and keeps every index of the
+//! instances that stay valid.
 
 use bytemuck::Zeroable;
 use manifold_assets::bvh::make_gpu_mesh_inst;
-use manifold_assets::{GpuMeshTri, MeshGpuFrame, NO_MESH_TEX, append_bvh_to_frame, build_bvh};
+use manifold_assets::{
+    AssetRegistry, CoordSpace, GpuMeshTri, MeshAsset, MeshGpuFrame, MeshNode, NO_MESH_TEX, PartBuilder,
+    append_bvh_to_frame, build_bvh, starter::MeshPlacement,
+};
+use manifold_core::WorldBuilder;
+use manifold_core::consts::{CEIL, mat};
+use manifold_core::world::{CellId, LevelMeta, Pose};
 
 /// `n` small triangles in a row along x (each 0.01 wide), so the BVH has many leaves.
 fn strip(n: usize) -> Vec<GpuMeshTri> {
@@ -109,6 +116,47 @@ fn truncate_keeps_whole_instances() {
     let mut f = shared.clone();
     assert_eq!(f.truncate_to_fit(usize::MAX, 300, usize::MAX), 2);
     assert_eq!(f.instances, vec![shared.instances[0], shared.instances[1], shared.instances[0]]);
+    assert_indices_valid(&f);
+}
+
+/// A static 0.2-cell block (12 triangles).
+fn block(id: &str) -> MeshAsset {
+    let mut pb = PartBuilder::new(0);
+    pb.add_box([-0.1, -0.1, 0.0], [0.1, 0.1, 0.2], [0.8, 0.3, 0.2, 1.0], 0.6, 0.0);
+    let nodes = vec![MeshNode::from_trs("root", None, [0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3])];
+    MeshAsset::finish_full(id, "test", "test", CoordSpace::ManifoldZUp, nodes, vec![pb.finish()], vec![], vec![], 1.0)
+}
+
+#[test]
+fn shared_poses_stay_with_their_first_placement() {
+    let mut reg = AssetRegistry::builtin_starter();
+    reg.add_mesh(block("x_block"), false).unwrap();
+    reg.add_mesh(block("y_block"), false).unwrap();
+    let mut b = WorldBuilder::new();
+    let room = b.euclidean_room(3, 1, 0.0, CEIL, mat::WHITE_TILE, mat::PLASTER, mat::CEIL_TILE, true, 0);
+    let world = b.finish(LevelMeta::default());
+    let cells: Vec<CellId> = (0..3).map(|x| room.at(x, 0)).collect();
+    let at = |id, k: usize| MeshPlacement { mesh_id: id, pose: Pose::new(cells[k], 0.5, 0.5, 0.0), ..Default::default() };
+    // X, Y, X: the third placement shares the first one's posed BVH, which comes first in the frame.
+    let full = reg.build_gpu_frame(&world, &[at("x_block", 0), at("y_block", 1), at("x_block", 2)]);
+    assert_eq!(full.instances.len(), 3, "the blocks sit in their cells' middle: no portal copies");
+    assert_eq!(full.instances[2].bvh_root, full.instances[0].bvh_root);
+    let kept = |f: &MeshGpuFrame| f.instances.iter().map(|i| i.cell).collect::<Vec<_>>();
+
+    // A triangle cap that holds only X's triangles drops Y, the middle placement; the last stays.
+    let mut f = full.clone();
+    assert_eq!(f.truncate_to_fit(usize::MAX, full.tris.len() / 2, usize::MAX), 1);
+    assert_eq!(kept(&f), vec![cells[0], cells[2]]);
+    assert_indices_valid(&f);
+    // The same with a node cap.
+    let mut f = full.clone();
+    assert_eq!(f.truncate_to_fit(full.nodes.len() / 2, usize::MAX, usize::MAX), 1);
+    assert_eq!(kept(&f), vec![cells[0], cells[2]]);
+    assert_indices_valid(&f);
+    // An instance cap drops the last placement.
+    let mut f = full.clone();
+    assert_eq!(f.truncate_to_fit(usize::MAX, usize::MAX, 2), 1);
+    assert_eq!(kept(&f), vec![cells[0], cells[1]]);
     assert_indices_valid(&f);
 }
 
