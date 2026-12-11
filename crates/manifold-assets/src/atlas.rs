@@ -881,8 +881,10 @@ pub fn draw_hud_rgba(hud: &HudState, profile: PostProfile, rgba: &mut [u8], w: u
     let mut img = AtlasImage::new(w, h);
     let scale = ((h / 360).max(1)).min(3) as i32;
     let pad = 14 * scale;
+    let panels = hud.effective_panels();
 
-    if profile == PostProfile::RetroCamcorder {
+    // The camcorder badge takes the title card's place.
+    if profile == PostProfile::RetroCamcorder && panels.title_card {
         draw_disc(&mut img, pad + 5 * scale, pad + 3 * scale, 4 * scale, [240, 45, 40, 235]);
         draw_text(
             &mut img,
@@ -904,7 +906,7 @@ pub fn draw_hud_rgba(hud: &HudState, profile: PostProfile, rgba: &mut [u8], w: u
             scale,
             [240, 240, 232, 230],
         );
-    } else {
+    } else if profile != PostProfile::RetroCamcorder {
         if hud.crosshair && hud.status == GameStatus::Playing {
             let cx = (w / 2) as i32;
             let cy = (h / 2) as i32;
@@ -913,7 +915,7 @@ pub fn draw_hud_rgba(hud: &HudState, profile: PostProfile, rgba: &mut [u8], w: u
             img.fill_rect(cx, cy - 5 * scale, scale, 3 * scale, [230, 245, 255, 190]);
             img.fill_rect(cx, cy + 3 * scale, scale, 3 * scale, [230, 245, 255, 190]);
         }
-        if !hud.title.is_empty() {
+        if panels.title_card && !hud.title.is_empty() {
             draw_text(
                 &mut img,
                 pad,
@@ -923,7 +925,7 @@ pub fn draw_hud_rgba(hud: &HudState, profile: PostProfile, rgba: &mut [u8], w: u
                 [225, 238, 252, 225],
             );
         }
-        if !hud.objective_text.is_empty() {
+        if panels.title_card && !hud.objective_text.is_empty() {
             draw_text(
                 &mut img,
                 pad,
@@ -935,7 +937,9 @@ pub fn draw_hud_rgba(hud: &HudState, profile: PostProfile, rgba: &mut [u8], w: u
         }
     }
 
-    if !hud.status_line.is_empty() {
+    // The status line (`CELL .. HP .. AMMO ..`) is the combat readout of the vitals card and the
+    // weapon dock: shown while either is on.
+    if (panels.vitals || panels.weapon_dock) && !hud.status_line.is_empty() {
         draw_text(
             &mut img,
             pad,
@@ -946,7 +950,9 @@ pub fn draw_hud_rgba(hud: &HudState, profile: PostProfile, rgba: &mut [u8], w: u
         );
     }
 
-    if let Some(msg) = &hud.message {
+    if let Some(msg) = &hud.message
+        && panels.messages
+    {
         let up = msg.to_ascii_uppercase();
         let tw = (up.len() as i32) * 6 * scale;
         let mx = ((w as i32 - tw) / 2).max(pad);

@@ -49,7 +49,7 @@ pub use topo::{
 };
 pub use validate::{Report, Stats, can_walk, validate, walk_distances, walk_distances_to};
 pub use view::{
-    Camera, GameStatus, GpuSprite, HudState, MAX_PLAYERS, MAX_SPRITES, NO_OWNER, PostEffectsState,
+    Camera, GameStatus, GpuSprite, HudPanels, HudState, MAX_PLAYERS, MAX_SPRITES, NO_OWNER, PostEffectsState,
     PostProfile, SoundAt, SoundCue, SoundKind, SpriteInst, hear,
 };
 pub use world::{

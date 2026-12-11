@@ -4347,6 +4347,7 @@ impl GameSession {
             active_music,
             elapsed_secs: self.elapsed_secs,
             crosshair: self.hud.crosshair,
+            panels: self.hud.effective_panels(),
             levels,
             settings,
             asset_stats: UiAssetStats {
@@ -4358,7 +4359,6 @@ impl GameSession {
                 cells: self.world.len(),
             },
             custom: self.hud_custom.clone(),
-            hud_minimal: self.hud.minimal,
         }
     }
 

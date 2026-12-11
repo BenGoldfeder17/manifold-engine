@@ -448,12 +448,19 @@ pub struct HudState {
     pub crouched: bool,
     pub mirrored: bool,
     pub crosshair: bool,
+    /// Which built-in HUD panels are drawn. All on by default. A level load builds a new session,
+    /// so a game sets these again in `on_level_loaded`.
+    #[serde(default)]
+    pub panels: HudPanels,
     pub objective_text: String,
     pub status_line: String,
     pub message: Option<String>,
-    /// Hide the built-in combat panels (compass, radar, FPS / music pill, vitals card and weapon
-    /// dock) and keep only the title / objective card, the crosshair, toasts and the game's own
-    /// HUD elements. For games that are not about fighting. Default `false`.
+    /// Hide the built-in combat panels: the same as switching off compass, minimap, telemetry,
+    /// vitals and weapon dock in `panels` (`HudPanels::MINIMAL`, ANDed with `panels`). The vitals
+    /// card also carries stamina, flashlight battery and crouch state, and the weapon dock the
+    /// item list and the NPC / quest counter, so those go too. The title / objective card, the
+    /// crosshair, toasts, the interaction prompt, dialogue, the Game Over / Victory panel and the
+    /// game's own HUD elements stay. For games that are not about fighting. Default `false`.
     #[serde(default)]
     pub minimal: bool,
 }
@@ -473,10 +480,108 @@ impl Default for HudState {
             crouched: false,
             mirrored: false,
             crosshair: true,
+            panels: HudPanels::default(),
             objective_text: String::new(),
             status_line: String::new(),
             message: None,
             minimal: false,
+        }
+    }
+}
+
+/// Which built-in HUD panels are drawn (`HudState::panels`). All on by default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HudPanels {
+    /// Top-left title / objective card (or the camcorder REC badge in its place).
+    pub title_card: bool,
+    /// Top-centre compass strip.
+    pub compass: bool,
+    /// Top-right radar. Drawn only when the player's Minimap setting is on as well.
+    pub minimap: bool,
+    /// BGM / FPS pills. Drawn only when the player's Telemetry setting is on as well.
+    pub telemetry: bool,
+    /// Bottom-left HP / STAMINA / LIGHT / GROUNDED card.
+    pub vitals: bool,
+    /// Bottom-right weapon, magazine, NPCS / QUESTS and ITEMS dock.
+    pub weapon_dock: bool,
+    /// Centre-top message toast (`HudState::message`).
+    pub messages: bool,
+    /// The "E Collect ..." interaction prompt.
+    pub interact_prompt: bool,
+    /// The Game Over / Victory panel.
+    pub status_modal: bool,
+}
+
+impl Default for HudPanels {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
+impl HudPanels {
+    /// Every panel on (the default).
+    pub const ALL: Self = Self {
+        title_card: true,
+        compass: true,
+        minimap: true,
+        telemetry: true,
+        vitals: true,
+        weapon_dock: true,
+        messages: true,
+        interact_prompt: true,
+        status_modal: true,
+    };
+    /// Every panel off.
+    pub const NONE: Self = Self {
+        title_card: false,
+        compass: false,
+        minimap: false,
+        telemetry: false,
+        vitals: false,
+        weapon_dock: false,
+        messages: false,
+        interact_prompt: false,
+        status_modal: false,
+    };
+    /// What `HudState::minimal` shows: `ALL` without compass, minimap, telemetry, vitals and
+    /// weapon dock (title card, crosshair, toasts, prompt, status panel and `hud_custom` stay).
+    pub const MINIMAL: Self = Self {
+        title_card: true,
+        compass: false,
+        minimap: false,
+        telemetry: false,
+        vitals: false,
+        weapon_dock: false,
+        messages: true,
+        interact_prompt: true,
+        status_modal: true,
+    };
+
+    /// Each bit of `self` AND the same bit of `other`.
+    fn and(self, other: Self) -> Self {
+        Self {
+            title_card: self.title_card && other.title_card,
+            compass: self.compass && other.compass,
+            minimap: self.minimap && other.minimap,
+            telemetry: self.telemetry && other.telemetry,
+            vitals: self.vitals && other.vitals,
+            weapon_dock: self.weapon_dock && other.weapon_dock,
+            messages: self.messages && other.messages,
+            interact_prompt: self.interact_prompt && other.interact_prompt,
+            status_modal: self.status_modal && other.status_modal,
+        }
+    }
+}
+
+impl HudState {
+    /// The panels actually drawn: `panels`, with the `MINIMAL` set switched off when `minimal`
+    /// (each bit is `panels.bit && MINIMAL.bit`), else `panels` unchanged.
+    pub fn effective_panels(&self) -> HudPanels {
+        if self.minimal {
+            self.panels.and(HudPanels::MINIMAL)
+        } else {
+            self.panels
         }
     }
 }

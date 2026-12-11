@@ -12,7 +12,7 @@ pub mod canvas;
 
 use crate::canvas::{UiCanvas, truncate_text_px, wrap_text_px};
 use manifold_audio::AudioBus;
-use manifold_core::view::{GameStatus, PostProfile};
+use manifold_core::view::{GameStatus, HudPanels, PostProfile};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -310,13 +310,13 @@ pub struct UiRenderContext {
     pub active_music: Option<String>,
     pub elapsed_secs: f32,
     pub crosshair: bool,
+    /// Which built-in HUD panels are drawn (`HudState::effective_panels`). All on by default.
+    pub panels: HudPanels,
     pub levels: Vec<UiLevelItem>,
     pub settings: UiSettingsSnapshot,
     pub asset_stats: UiAssetStats,
     /// Game-defined HUD elements (`GameSession::hud_custom`), drawn over the built-in HUD.
     pub custom: Vec<UiCustomElement>,
-    /// `HudState::minimal`: skip the compass, radar, telemetry pill, vitals card and weapon dock.
-    pub hud_minimal: bool,
 }
 
 impl Default for UiRenderContext {
@@ -355,11 +355,11 @@ impl Default for UiRenderContext {
             active_music: None,
             elapsed_secs: 0.0,
             crosshair: true,
+            panels: HudPanels::ALL,
             levels: Vec::new(),
             settings: UiSettingsSnapshot::default(),
             asset_stats: UiAssetStats::default(),
             custom: Vec::new(),
-            hud_minimal: false,
         }
     }
 }
@@ -950,14 +950,16 @@ impl UiController {
                 draw_branching_dialogue(&mut c, tree, sel, s);
             } else if let Some((speaker, body)) = &ctx.dialogue {
                 draw_simple_dialogue(&mut c, speaker, body, s);
-            } else if let Some(prompt) = &ctx.nearby_prompt {
+            } else if let Some(prompt) = &ctx.nearby_prompt
+                && ctx.panels.interact_prompt
+            {
                 draw_interact_prompt(&mut c, prompt, s);
             }
 
             // Victory or GameOver full-screen glass banner
-            if ctx.game_status == GameStatus::Victory {
+            if ctx.panels.status_modal && ctx.game_status == GameStatus::Victory {
                 draw_status_modal(&mut c, "SECTOR CLEARED", "EXIT PORTAL REACHED · PRESS [F6] FOR NEXT WORLD OR [ESC] FOR MENU", [52, 224, 156], s);
-            } else if ctx.game_status == GameStatus::GameOver {
+            } else if ctx.panels.status_modal && ctx.game_status == GameStatus::GameOver {
                 draw_status_modal(&mut c, "SIGNAL LOST", "OPERATOR INCAPACITATED · PRESS [F9] RESTORE CHECKPOINT OR [ESC] FOR MENU", [242, 74, 86], s);
             }
         }
@@ -1053,8 +1055,8 @@ fn draw_ingame_hud(c: &mut UiCanvas, ctx: &UiRenderContext, s: i32) {
     let pad = 10 * s;
     let sub_s = (s - 1).max(1);
 
-    // Retro VHS camcorder badge if in RetroCamcorder profile
-    if ctx.profile == PostProfile::RetroCamcorder {
+    // Retro VHS camcorder badge if in RetroCamcorder profile (in the title card's place)
+    if ctx.panels.title_card && ctx.profile == PostProfile::RetroCamcorder {
         let rec_w = 68 * s;
         let rec_h = 18 * s;
         c.draw_glass_panel(pad, pad, rec_w, rec_h, 5.0 * s as f32, [235, 58, 52], 180);
@@ -1070,7 +1072,7 @@ fn draw_ingame_hud(c: &mut UiCanvas, ctx: &UiRenderContext, s: i32) {
         let frames = (ctx.elapsed_secs.fract() * 30.0) as u32;
         let tc = format!("TC 00:{mins:02}:{secs:02}:{frames:02}");
         c.draw_text_crisp(pad + rec_w + 8 * s, pad + 5 * s, &tc, s, [242, 238, 224, 225], true);
-    } else {
+    } else if ctx.panels.title_card {
         // Top-Left World & Active Objective Glass Card
         let card_w = (w * 36 / 100).clamp(185 * s, 260 * s);
         let card_h = 30 * s;
@@ -1094,14 +1096,14 @@ fn draw_ingame_hud(c: &mut UiCanvas, ctx: &UiRenderContext, s: i32) {
     }
 
     // Top-Center Smooth Cardinal Compass Strip (only when screen is wide enough)
-    if w >= 560 && !ctx.hud_minimal {
+    if w >= 560 && ctx.panels.compass {
         draw_compass_strip(c, w / 2, pad, (130 * s).min(w / 4), 16 * s, ctx.player_yaw, ctx.mirrored, s);
     }
 
     // Top-Right Portal-Aware Minimap Radar & BGM / Telemetry Chips
     let mut right_cursor_y = pad;
-    if ctx.settings.show_minimap
-        && !ctx.hud_minimal
+    if ctx.panels.minimap
+        && ctx.settings.show_minimap
         && let Some(mm) = &ctx.minimap
     {
         let map_sz = (70 * s).min(h / 4);
@@ -1111,7 +1113,7 @@ fn draw_ingame_hud(c: &mut UiCanvas, ctx: &UiRenderContext, s: i32) {
     }
 
     // Compact Audio Center BGM & Telemetry pill under minimap
-    if ctx.settings.show_telemetry && !ctx.hud_minimal {
+    if ctx.panels.telemetry && ctx.settings.show_telemetry {
         if let Some(tr) = &ctx.active_music {
             let clean = tr.replace("track_", "").replace('_', " ");
             let badge = format!("BGM {}", truncate_text_px(&clean, 100 * s, sub_s));
@@ -1178,187 +1180,189 @@ fn draw_ingame_hud(c: &mut UiCanvas, ctx: &UiRenderContext, s: i32) {
     if in_dialogue {
         return;
     }
-    if ctx.hud_minimal {
-        draw_toast(c, ctx, w, pad, s);
-        return;
-    }
 
-    // Bottom-Left Vitals & Telemetry Glass Card
-    let vit_w = 136 * s;
-    let vit_h = 44 * s;
-    let vit_y = h - pad - vit_h;
-    let hp_frac = (ctx.health / ctx.max_health.max(1.0)).clamp(0.0, 1.0);
-    let hp_accent = if hp_frac > 0.35 {
-        [52, 218, 152]
-    } else {
-        [244, 72, 72]
-    };
-    c.draw_glass_panel(pad, vit_y, vit_w, vit_h, 6.0 * s as f32, hp_accent, 188);
-
-    // HP Bar
-    let bx = pad + 8 * s;
-    let bw = vit_w - 16 * s;
-    let bh = 10 * s;
-    draw_glass_bar(
-        c,
-        bx,
-        vit_y + 6 * s,
-        bw,
-        bh,
-        hp_frac,
-        [hp_accent[0], hp_accent[1], hp_accent[2], 235],
-        [
-            hp_accent[0].saturating_add(36),
-            hp_accent[1].saturating_add(24),
-            hp_accent[2].saturating_add(24),
-            245,
-        ],
-        &format!("HP {:3.0}/{:.0}", ctx.health.max(0.0), ctx.max_health),
-        sub_s,
-    );
-
-    // Stamina Bar
-    draw_glass_bar(
-        c,
-        bx,
-        vit_y + 19 * s,
-        bw,
-        8 * s,
-        ctx.stamina.clamp(0.0, 1.0),
-        [44, 156, 238, 225],
-        [98, 214, 255, 240],
-        &format!("STAMINA {:3.0}%", ctx.stamina * 100.0),
-        sub_s,
-    );
-
-    // Status pills along bottom of vitals card
-    let mut px_cur = bx;
-    let py_pills = vit_y + 30 * s;
-    let light_lbl = if ctx.flashlight_on {
-        format!("LIGHT {:02.0}%", ctx.battery * 100.0)
-    } else {
-        "LIGHT OFF".into()
-    };
-    let lw = c.draw_pill(
-        px_cur,
-        py_pills,
-        &light_lbl,
-        sub_s,
-        if ctx.flashlight_on { [24, 52, 70, 210] } else { [18, 24, 34, 190] },
-        if ctx.flashlight_on { [110, 224, 255, 200] } else { [76, 92, 114, 140] },
-        if ctx.flashlight_on { [224, 248, 255, 245] } else { [162, 178, 198, 215] },
-    );
-    px_cur += lw + 4 * s;
-    if ctx.mirrored {
-        c.draw_pill(
-            px_cur,
-            py_pills,
-            "MIRRORED",
-            sub_s,
-            [64, 24, 72, 220],
-            [236, 108, 255, 220],
-            [252, 210, 255, 250],
-        );
-    } else if ctx.crouched {
-        c.draw_pill(
-            px_cur,
-            py_pills,
-            "CROUCH",
-            sub_s,
-            [30, 42, 60, 200],
-            [128, 172, 220, 180],
-            [220, 236, 250, 235],
-        );
-    } else {
-        c.draw_pill(
-            px_cur,
-            py_pills,
-            if ctx.grounded { "GROUNDED" } else { "AIRBORNE" },
-            sub_s,
-            [18, 28, 42, 195],
-            [74, 114, 152, 155],
-            [180, 210, 235, 225],
-        );
-    }
-
-    // Bottom-Right Plasma Charge, Quest Counter & Inventory Dock
-    let dock_w = 142 * s;
-    let has_items = !ctx.items.is_empty();
-    let dock_h = if has_items { 48 * s } else { 36 * s };
-    let dock_x = w - pad - dock_w;
-    let dock_y = h - pad - dock_h;
-    c.draw_glass_panel(dock_x, dock_y, dock_w, dock_h, 6.0 * s as f32, [74, 196, 255], 188);
-
-    // Equipped weapon: name and magazine on the left, reserve (or RELOAD) on the right
-    let (ammo_lbl, side_lbl) = weapon_dock_text(ctx);
-    let side_w = side_lbl
-        .as_deref()
-        .map_or(0, |t| UiCanvas::measure_text(t, s) + 6 * s);
-    if let Some(t) = &side_lbl {
-        let col = if ctx.reload_progress.is_some() {
-            [255, 196, 92, 250]
+    if ctx.panels.vitals {
+        // Bottom-Left Vitals & Telemetry Glass Card
+        let vit_w = 136 * s;
+        let vit_h = 44 * s;
+        let vit_y = h - pad - vit_h;
+        let hp_frac = (ctx.health / ctx.max_health.max(1.0)).clamp(0.0, 1.0);
+        let hp_accent = if hp_frac > 0.35 {
+            [52, 218, 152]
         } else {
-            [128, 190, 220, 235]
+            [244, 72, 72]
         };
-        let tx = dock_x + dock_w - 8 * s - UiCanvas::measure_text(t, s);
-        c.draw_text_crisp(tx, dock_y + 6 * s, t, s, col, true);
-    }
-    let ammo_lbl = truncate_text_px(&ammo_lbl, dock_w - 16 * s - side_w, s);
-    c.draw_text_crisp(dock_x + 8 * s, dock_y + 6 * s, &ammo_lbl, s, [172, 238, 255, 250], true);
+        c.draw_glass_panel(pad, vit_y, vit_w, vit_h, 6.0 * s as f32, hp_accent, 188);
 
-    // Segmented magazine bar (amber reload progress while reloading)
-    let seg_x = dock_x + 8 * s;
-    let seg_y = dock_y + 18 * s;
-    let seg_w = dock_w - 16 * s;
-    let segs = 12i32;
-    let seg_gap = 2 * s;
-    let one_w = ((seg_w - seg_gap * (segs - 1)) / segs).max(2);
-    let (fill, on_col) = match ctx.reload_progress {
-        Some(p) => (p.clamp(0.0, 1.0), [255, 184, 72, 235]),
-        None => (ctx.ammo as f32 / ctx.max_ammo.max(1) as f32, [68, 214, 255, 235]),
-    };
-    let filled_segs = (fill * segs as f32).ceil() as i32;
-    for i in 0..segs {
-        let sx = seg_x + i * (one_w + seg_gap);
-        let col = if i < filled_segs {
-            on_col
+        // HP Bar
+        let bx = pad + 8 * s;
+        let bw = vit_w - 16 * s;
+        let bh = 10 * s;
+        draw_glass_bar(
+            c,
+            bx,
+            vit_y + 6 * s,
+            bw,
+            bh,
+            hp_frac,
+            [hp_accent[0], hp_accent[1], hp_accent[2], 235],
+            [
+                hp_accent[0].saturating_add(36),
+                hp_accent[1].saturating_add(24),
+                hp_accent[2].saturating_add(24),
+                245,
+            ],
+            &format!("HP {:3.0}/{:.0}", ctx.health.max(0.0), ctx.max_health),
+            sub_s,
+        );
+
+        // Stamina Bar
+        draw_glass_bar(
+            c,
+            bx,
+            vit_y + 19 * s,
+            bw,
+            8 * s,
+            ctx.stamina.clamp(0.0, 1.0),
+            [44, 156, 238, 225],
+            [98, 214, 255, 240],
+            &format!("STAMINA {:3.0}%", ctx.stamina * 100.0),
+            sub_s,
+        );
+
+        // Status pills along bottom of vitals card
+        let mut px_cur = bx;
+        let py_pills = vit_y + 30 * s;
+        let light_lbl = if ctx.flashlight_on {
+            format!("LIGHT {:02.0}%", ctx.battery * 100.0)
         } else {
-            [24, 38, 56, 175]
+            "LIGHT OFF".into()
         };
-        c.fill_rounded_rect(sx, seg_y, one_w, 5 * s, 1.5 * s as f32, col);
+        let lw = c.draw_pill(
+            px_cur,
+            py_pills,
+            &light_lbl,
+            sub_s,
+            if ctx.flashlight_on { [24, 52, 70, 210] } else { [18, 24, 34, 190] },
+            if ctx.flashlight_on { [110, 224, 255, 200] } else { [76, 92, 114, 140] },
+            if ctx.flashlight_on { [224, 248, 255, 245] } else { [162, 178, 198, 215] },
+        );
+        px_cur += lw + 4 * s;
+        if ctx.mirrored {
+            c.draw_pill(
+                px_cur,
+                py_pills,
+                "MIRRORED",
+                sub_s,
+                [64, 24, 72, 220],
+                [236, 108, 255, 220],
+                [252, 210, 255, 250],
+            );
+        } else if ctx.crouched {
+            c.draw_pill(
+                px_cur,
+                py_pills,
+                "CROUCH",
+                sub_s,
+                [30, 42, 60, 200],
+                [128, 172, 220, 180],
+                [220, 236, 250, 235],
+            );
+        } else {
+            c.draw_pill(
+                px_cur,
+                py_pills,
+                if ctx.grounded { "GROUNDED" } else { "AIRBORNE" },
+                sub_s,
+                [18, 28, 42, 195],
+                [74, 114, 152, 155],
+                [180, 210, 235, 225],
+            );
+        }
     }
 
-    // Active quest / NPC count summary line
-    let active_q = ctx.quests.iter().filter(|q| !q.completed).count();
-    let done_q = ctx.quests.iter().filter(|q| q.completed).count();
-    let meta_txt = format!(
-        "NPCS {} · QUESTS {}/{}",
-        ctx.npcs.len(),
-        done_q,
-        active_q + done_q
-    );
-    c.draw_text_crisp(
-        dock_x + 8 * s,
-        dock_y + 26 * s,
-        &meta_txt,
-        sub_s,
-        [184, 210, 234, 225],
-        true,
-    );
+    if ctx.panels.weapon_dock {
+        // Bottom-Right Plasma Charge, Quest Counter & Inventory Dock
+        let dock_w = 142 * s;
+        let has_items = !ctx.items.is_empty();
+        let dock_h = if has_items { 48 * s } else { 36 * s };
+        let dock_x = w - pad - dock_w;
+        let dock_y = h - pad - dock_h;
+        c.draw_glass_panel(dock_x, dock_y, dock_w, dock_h, 6.0 * s as f32, [74, 196, 255], 188);
 
-    if has_items {
-        let inv_str = truncate_text_px(&format!("ITEMS: {}", ctx.items.join(", ")), dock_w - 16 * s, sub_s);
+        // Equipped weapon: name and magazine on the left, reserve (or RELOAD) on the right
+        let (ammo_lbl, side_lbl) = weapon_dock_text(ctx);
+        let side_w = side_lbl
+            .as_deref()
+            .map_or(0, |t| UiCanvas::measure_text(t, s) + 6 * s);
+        if let Some(t) = &side_lbl {
+            let col = if ctx.reload_progress.is_some() {
+                [255, 196, 92, 250]
+            } else {
+                [128, 190, 220, 235]
+            };
+            let tx = dock_x + dock_w - 8 * s - UiCanvas::measure_text(t, s);
+            c.draw_text_crisp(tx, dock_y + 6 * s, t, s, col, true);
+        }
+        let ammo_lbl = truncate_text_px(&ammo_lbl, dock_w - 16 * s - side_w, s);
+        c.draw_text_crisp(dock_x + 8 * s, dock_y + 6 * s, &ammo_lbl, s, [172, 238, 255, 250], true);
+
+        // Segmented magazine bar (amber reload progress while reloading)
+        let seg_x = dock_x + 8 * s;
+        let seg_y = dock_y + 18 * s;
+        let seg_w = dock_w - 16 * s;
+        let segs = 12i32;
+        let seg_gap = 2 * s;
+        let one_w = ((seg_w - seg_gap * (segs - 1)) / segs).max(2);
+        let (fill, on_col) = match ctx.reload_progress {
+            Some(p) => (p.clamp(0.0, 1.0), [255, 184, 72, 235]),
+            None => (ctx.ammo as f32 / ctx.max_ammo.max(1) as f32, [68, 214, 255, 235]),
+        };
+        let filled_segs = (fill * segs as f32).ceil() as i32;
+        for i in 0..segs {
+            let sx = seg_x + i * (one_w + seg_gap);
+            let col = if i < filled_segs {
+                on_col
+            } else {
+                [24, 38, 56, 175]
+            };
+            c.fill_rounded_rect(sx, seg_y, one_w, 5 * s, 1.5 * s as f32, col);
+        }
+
+        // Active quest / NPC count summary line
+        let active_q = ctx.quests.iter().filter(|q| !q.completed).count();
+        let done_q = ctx.quests.iter().filter(|q| q.completed).count();
+        let meta_txt = format!(
+            "NPCS {} · QUESTS {}/{}",
+            ctx.npcs.len(),
+            done_q,
+            active_q + done_q
+        );
         c.draw_text_crisp(
             dock_x + 8 * s,
-            dock_y + 36 * s,
-            &inv_str,
+            dock_y + 26 * s,
+            &meta_txt,
             sub_s,
-            [252, 218, 108, 245],
+            [184, 210, 234, 225],
             true,
         );
+
+        if has_items {
+            let inv_str = truncate_text_px(&format!("ITEMS: {}", ctx.items.join(", ")), dock_w - 16 * s, sub_s);
+            c.draw_text_crisp(
+                dock_x + 8 * s,
+                dock_y + 36 * s,
+                &inv_str,
+                sub_s,
+                [252, 218, 108, 245],
+                true,
+            );
+        }
     }
 
-    draw_toast(c, ctx, w, pad, s);
+    if ctx.panels.messages {
+        draw_toast(c, ctx, w, pad, s);
+    }
 }
 
 /// Center-top toast notification banner (`HudState::message`).
@@ -3441,7 +3445,7 @@ mod weapon_dock_tests {
             }],
             ..UiRenderContext::default()
         };
-        let minimal = UiRenderContext { hud_minimal: true, ..full.clone() };
+        let minimal = UiRenderContext { panels: HudPanels::MINIMAL, ..full.clone() };
         let a = ui.render_rgba(&full, w as u32, h as u32);
         let b = ui.render_rgba(&minimal, w as u32, h as u32);
         let drawn = |img: &[u8], x0: usize, x1: usize, y0: usize, y1: usize| {
