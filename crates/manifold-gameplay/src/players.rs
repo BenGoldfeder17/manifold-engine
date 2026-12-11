@@ -11,7 +11,7 @@
 use crate::{CharacterController, GameEvent, GameSession, InteractTarget, PlayerInput, ViewVisibility};
 use manifold_core::consts::{BODY_H, BODY_H_CROUCH, BODY_R};
 use manifold_core::motion::{Body, try_move};
-use manifold_core::topo::{Unfolded, pass_sight, unfold};
+use manifold_core::topo::{Located, Unfolded, Xf, pass_sight, unfold, xf_of};
 use manifold_core::validate::walk_distances_to;
 use manifold_core::view::{Camera, GameStatus, MAX_PLAYERS};
 use manifold_core::world::{CellId, NpcBehavior, NpcDisposition, Pose};
@@ -225,6 +225,55 @@ pub(crate) fn npc_target<'t, 'a>(
     nearest_target(targets, npc.pose.cell, [npc.pose.x, npc.pose.y])
 }
 
+/// Every value of a game camera (`pos`, `yaw`, `pitch`, `roll`, `fov_y`) is finite.
+fn camera_is_finite(c: &Camera) -> bool {
+    c.pos.iter().chain([&c.yaw, &c.pitch, &c.roll, &c.fov_y]).all(|v| v.is_finite())
+}
+
+/// Carry the point `p` of `cell`'s chart along the straight line from the cell's centre
+/// `[0.5, 0.5]` to it, crossing at each step the edge where the line leaves the current square
+/// (on an exact corner, either of the two), until the point is inside a cell's `[0, 1]^2`
+/// square. `None` when the line meets an edge that is not linked (a wall) or `p` is not finite.
+fn carry_along_line(world: &manifold_core::world::World, cell: CellId, p: [f32; 2]) -> Option<Located> {
+    if !p[0].is_finite() || !p[1].is_finite() || (cell as usize) >= world.len() {
+        return None;
+    }
+    let max_steps = ((p[0].abs() + p[1].abs()).ceil() as usize).saturating_add(16).min(4096);
+    let mut out = Located { cell, p, xf: Xf::IDENTITY };
+    let mut from = [0.5f32, 0.5];
+    for _ in 0..max_steps {
+        if (0.0..=1.0).contains(&out.p[0]) && (0.0..=1.0).contains(&out.p[1]) {
+            return Some(out);
+        }
+        let d = [out.p[0] - from[0], out.p[1] - from[1]];
+        // Parametric distance to each edge the line heads toward (0 = E, 1 = N, 2 = W, 3 = S).
+        let heads = [
+            (d[0] > 0.0).then(|| (1.0 - from[0]) / d[0]),
+            (d[1] > 0.0).then(|| (1.0 - from[1]) / d[1]),
+            (d[0] < 0.0).then(|| -from[0] / d[0]),
+            (d[1] < 0.0).then(|| -from[1] / d[1]),
+        ];
+        let (e, t) = heads
+            .iter()
+            .enumerate()
+            .filter_map(|(e, t)| t.map(|t| (e as u8, t.max(0.0))))
+            .fold(None, |best: Option<(u8, f32)>, (e, t)| match best {
+                Some((_, bt)) if bt <= t => best,
+                _ => Some((e, t)),
+            })?;
+        let edge = &world.cell(out.cell).edges[e as usize];
+        if !edge.linked() {
+            return None;
+        }
+        let x = xf_of(e, edge);
+        from = x.point([from[0] + d[0] * t, from[1] + d[1] * t]);
+        out.p = x.point(out.p);
+        out.xf = out.xf.then(&x);
+        out.cell = edge.to;
+    }
+    None
+}
+
 impl GameSession {
     /// Number of local players: 1 + the number of guests.
     pub fn player_count(&self) -> usize {
@@ -259,6 +308,11 @@ impl GameSession {
         }
         let g = self.new_guest(spawn);
         self.guests.push(g);
+        // A camera left at this index (by a game that removed a guest from `guests` directly)
+        // is not the new guest's.
+        if let Some(stale) = self.camera_overrides.get_mut(self.guests.len()) {
+            *stale = None;
+        }
         Ok(self.guests.len())
     }
 
@@ -267,7 +321,8 @@ impl GameSession {
     /// guest owned is closed, its view-model actors
     /// ([`ViewModelMount::player`](crate::ViewModelMount::player)) are removed,
     /// actors shown only in or hidden only from its view become visible in every view
-    /// ([`ViewVisibility::All`]), and NPCs that followed it follow player 0.
+    /// ([`ViewVisibility::All`]), NPCs that followed it follow player 0, and its game camera
+    /// ([`GameSession::set_camera_override`]) is dropped.
     pub fn remove_guest(&mut self, i: usize) -> Option<CharacterController> {
         if i == 0 || i > self.guests.len() {
             return None;
@@ -319,6 +374,9 @@ impl GameSession {
                 npc.follow_player -= 1;
             }
         }
+        if i < self.camera_overrides.len() {
+            self.camera_overrides.remove(i);
+        }
         Some(g)
     }
 
@@ -355,9 +413,120 @@ impl GameSession {
         pose
     }
 
-    /// Camera of player `i`'s view (split-screen). Panics when `i >= player_count()`.
+    /// Camera of player `i`'s view (split-screen): the game's camera set with
+    /// [`GameSession::set_camera_override`] while its cell is in the world, else the player's
+    /// eye. Panics when `i >= player_count()`.
     pub fn view_camera(&self, i: usize) -> Camera {
-        self.player(i).camera(&self.world)
+        match self.camera_override(i) {
+            Some(cam) => cam,
+            None => self.player(i).camera(&self.world),
+        }
+    }
+
+    /// Use `camera` for player `view`'s view (`None`: back to the player's eye). The camera is
+    /// in the chart of `camera.cell` (cell-local position; in a mirrored chart its `mirror` must
+    /// match), and its own `fov_y` is used, clamped to 0.05..3.0 rad. A position outside the
+    /// cell's `[0, 1]^2` square (a chase camera written as the kart's position minus three cells
+    /// of its heading, in the kart's cell) is carried along the straight line from the cell's
+    /// centre to it, through the open edges that line crosses, into the cell it lies in, with
+    /// its height, yaw and mirror state, as a body crossing them would be; `view_camera` returns
+    /// the carried camera.
+    ///
+    /// A camera with a non-finite value (any of `pos`, `yaw`, `pitch`, `roll`, `fov_y`), a cell
+    /// outside the world, a position the straight line from its cell's centre reaches only
+    /// through a wall (it cannot be carried), or a
+    /// `view` at or above [`GameSession::player_count`] is ignored and the view keeps the camera
+    /// it had. Each kind of refusal is reported once per view in `setup_warnings` (this is a
+    /// per-frame call). Aiming, interaction, the compass and the minimap stay with the player;
+    /// positional sound is heard from view 0's camera ([`GameSession::listener_pose`]).
+    pub fn set_camera_override(&mut self, view: usize, camera: Option<Camera>) {
+        if view >= self.player_count() {
+            let msg = format!("set_camera_override: view {view} ignored: the session has {} player(s)", self.player_count());
+            self.warn_camera_override(view, "no such view", msg);
+            return;
+        }
+        let camera = match camera {
+            None => None,
+            Some(c) => {
+                if !camera_is_finite(&c) {
+                    let msg = format!("set_camera_override: view {view}: camera with a non-finite value ignored: {c:?}");
+                    self.warn_camera_override(view, "non-finite", msg);
+                    return;
+                }
+                if (c.cell as usize) >= self.world.len() {
+                    let msg = format!(
+                        "set_camera_override: view {view}: camera in cell {} ignored: the world has {} cells",
+                        c.cell,
+                        self.world.len()
+                    );
+                    self.warn_camera_override(view, "no such cell", msg);
+                    return;
+                }
+                let inside = (0.0..=1.0).contains(&c.pos[0]) && (0.0..=1.0).contains(&c.pos[1]);
+                let c = if inside {
+                    c
+                } else {
+                    match carry_along_line(&self.world, c.cell, [c.pos[0], c.pos[1]]) {
+                        Some(l) => Camera {
+                            cell: l.cell,
+                            pos: [l.p[0], l.p[1], c.pos[2] + l.xf.dz],
+                            yaw: l.xf.yaw(c.yaw),
+                            mirror: c.mirror ^ l.xf.mirror,
+                            ..c
+                        },
+                        None => {
+                            let msg = format!(
+                                "set_camera_override: view {view}: camera at {:?} in cell {} ignored: the straight line from \
+                                 the cell's centre to it meets a wall (give the cell the camera is in)",
+                                c.pos, c.cell
+                            );
+                            self.warn_camera_override(view, "beyond a wall", msg);
+                            return;
+                        }
+                    }
+                };
+                Some(Camera { fov_y: c.fov_y.clamp(0.05, 3.0), ..c })
+            }
+        };
+        if self.camera_overrides.len() <= view {
+            if camera.is_none() {
+                return;
+            }
+            self.camera_overrides.resize(view + 1, None);
+        }
+        self.camera_overrides[view] = camera;
+    }
+
+    /// Push `msg` to `setup_warnings` unless a refusal of this `reason` was already reported
+    /// for `view`.
+    fn warn_camera_override(&mut self, view: usize, reason: &'static str, msg: String) {
+        if self.warned_camera_overrides.insert((view, reason)) {
+            self.setup_warnings.push(msg);
+        }
+    }
+
+    /// The game camera of player `view`'s view, when one is set, its values are finite and its
+    /// cell is still in the world (the world can be replaced under it, and `camera_overrides`
+    /// can be written directly); `None` when the view shows the player's eye or there is no
+    /// player `view`.
+    pub fn camera_override(&self, view: usize) -> Option<Camera> {
+        if view >= self.player_count() {
+            return None;
+        }
+        self.camera_overrides
+            .get(view)
+            .copied()
+            .flatten()
+            .filter(|c| (c.cell as usize) < self.world.len() && camera_is_finite(c))
+    }
+
+    /// Where positional sounds are heard from: view 0's game camera (cell, x, y, yaw, mirror)
+    /// when set, else player 0's pose.
+    pub fn listener_pose(&self) -> Pose {
+        match self.camera_override(0) {
+            Some(c) => Pose { cell: c.cell, x: c.pos[0], y: c.pos[1], yaw: c.yaw, mirror: c.mirror },
+            None => self.player.pose,
+        }
     }
 
     /// Flashlight of player `i`'s view.

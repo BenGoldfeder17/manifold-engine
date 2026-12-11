@@ -1,11 +1,13 @@
 //! Diegetic emitters: looping sources placed in the world (a radio, a machine, a fountain).
 //!
-//! Gameplay owns the positions; every frame it resolves each emitter relative to the player
-//! through portals (`manifold_core::view::hear`) and sends one [`EmitterFrame`] per emitter.
+//! Gameplay owns the positions; every frame it resolves each emitter relative to the listener
+//! (the player, or view 0's game camera when one is set) through portals
+//! (`manifold_core::view::hear`) and sends one [`EmitterFrame`] per emitter.
 //! The Audio Center keeps one looping voice per emitter id, glides its gain and pan toward the
 //! latest values (no zipper noise when the player moves or crosses a portal), and fades out
 //! emitters that are no longer listed. Each emitter keeps its own loop position, so walking out
-//! of earshot and back does not restart the loop.
+//! of earshot and back does not restart the loop. Its loop position advances at the frame's
+//! `pitch` (playback rate), which takes effect at the next frame without a glide.
 //!
 //! At most [`MAX_EMITTERS`] play at once. An emitter that is out of earshot (listed with gain
 //! `0`) gives up its slot once it has faded to silence; its loop position is remembered (on the
@@ -34,6 +36,16 @@ pub struct EmitterFrame {
     pub gain: f32,
     /// `-1` left .. `1` right.
     pub pan: f32,
+    /// Playback rate: `1` as recorded, `2` an octave up and twice as fast. Clamped to
+    /// `0.25..=4.0`; NaN plays at `1`. Changing it on a playing emitter retunes it in place.
+    pub pitch: f32,
+}
+
+impl Default for EmitterFrame {
+    /// Empty id and sound, gain `0`, centred, pitch `1`.
+    fn default() -> Self {
+        EmitterFrame { id: String::new(), sound: String::new(), gain: 0.0, pan: 0.0, pitch: 1.0 }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -46,6 +58,8 @@ pub(crate) struct Emitter {
     gain_target: f32,
     pan: f32,
     pan_target: f32,
+    /// Playback rate (clamped), set from the frame each update.
+    pitch: f32,
     listed: bool,
 }
 
@@ -56,6 +70,8 @@ pub(crate) struct ParkedEmitter {
     clip_id: u16,
     cursor: f64,
     clock: u64,
+    /// Playback rate when it was parked: the loop moves on at this rate while parked.
+    pitch: f32,
     listed: bool,
 }
 
@@ -85,6 +101,7 @@ impl AudioCenter {
                 e.listed = true;
                 e.gain_target = target;
                 e.pan_target = f.pan.clamp(-1.0, 1.0);
+                e.pitch = crate::clamp_pitch(f.pitch);
                 continue;
             }
             if let Some(p) = self.parked_emitters.iter_mut().find(|p| p.id == f.id && p.clip_id == entry.clip_id) {
@@ -113,6 +130,7 @@ impl AudioCenter {
                         clip_id: e.clip_id,
                         cursor: e.cursor,
                         clock,
+                        pitch: e.pitch,
                         listed: true,
                     });
                 }
@@ -156,17 +174,19 @@ impl AudioCenter {
                         clip_id: old.clip_id,
                         cursor: old.cursor,
                         clock,
+                        pitch: old.pitch,
                         listed: true,
                     });
                 }
             }
             let f = &frames[fi];
-            // Back in earshot: continue the loop where it would be now.
+            // Back in earshot: continue the loop where it would be now (at the rate it was
+            // playing at when it was parked).
             let mut cursor = 0.0;
             if let Some(k) = self.parked_emitters.iter().position(|p| p.id == f.id && p.clip_id == clip_id) {
                 let p = self.parked_emitters.remove(k);
                 let dur = self.clips.get(&clip_id).map(|c| c.duration_secs_f64()).unwrap_or(0.0);
-                let pos = p.cursor + clock.saturating_sub(p.clock) as f64 / self.sample_rate as f64;
+                let pos = p.cursor + clock.saturating_sub(p.clock) as f64 / self.sample_rate as f64 * p.pitch as f64;
                 cursor = if dur > 0.0 { pos.rem_euclid(dur) } else { 0.0 };
             }
             self.emitters.push(Emitter {
@@ -178,6 +198,7 @@ impl AudioCenter {
                 gain_target: target,
                 pan: f.pan.clamp(-1.0, 1.0),
                 pan_target: f.pan.clamp(-1.0, 1.0),
+                pitch: crate::clamp_pitch(f.pitch),
                 listed: true,
             });
         }
@@ -210,7 +231,7 @@ impl AudioCenter {
             let Some(clip) = self.clips.get(&e.clip_id) else { continue };
             let s = clip.sample_stereo_at(e.cursor, true);
             let dur = clip.duration_secs_f64();
-            e.cursor += dt;
+            e.cursor += dt * e.pitch as f64;
             if dur > 0.0 && e.cursor >= dur {
                 e.cursor = e.cursor.rem_euclid(dur);
             }

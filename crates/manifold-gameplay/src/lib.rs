@@ -832,13 +832,17 @@ impl PortalStyle {
 }
 
 /// A positional sound effect queued by [`GameSession::play_sfx_at`], already resolved relative to
-/// the player through portals (`pan` -1 = left .. 1 = right, `distance` in cells).
+/// the listener ([`GameSession::listener_pose`]: the player, or view 0's game camera when one is
+/// set) through portals (`pan` -1 = left .. 1 = right, `distance` in cells).
 #[derive(Clone, Debug, PartialEq)]
 pub struct PositionalSfx {
     pub slug: String,
     pub pan: f32,
     pub distance: f32,
     pub gain: f32,
+    /// Playback rate: `1` as recorded, `2` an octave up and twice as fast (clamped to
+    /// `0.25..=4.0` when played).
+    pub pitch: f32,
 }
 
 /// Restorable copy of everything a [`GameSession`] simulates (world edits, lighting, player,
@@ -1144,6 +1148,10 @@ impl Default for DecalStamp {
 /// Seconds over which a placed decal with a lifetime fades out before it is removed.
 pub const DECAL_FADE_SECS: f32 = 1.0;
 
+/// Longest hearing range (cells) of [`GameSession::play_sfx_at`] and
+/// [`GameSession::play_sound_event_at`], whatever the gain.
+pub const MAX_SFX_RANGE: f32 = 64.0;
+
 /// Bookkeeping of one placed decal (same index as `GameSession::placed_decals`).
 #[derive(Clone, Debug)]
 struct PlacedDecalMeta {
@@ -1355,6 +1363,12 @@ pub struct GameSession {
     pub rng: Rng,
     pub elapsed_secs: f32,
     pub director_flicker_enabled: bool,
+    /// Threat (`0..1`) the game adds this frame (its own enemies): the step's `threat_level` (the
+    /// score's `threat` parameter) and `post.threat` are the larger of this and the stalkers' threat.
+    /// The session never changes it. While the game is not `Playing` the step reports `threat_level`
+    /// 0 (`post.threat` keeps its last value then). Values above 1 count as 1; NaN, infinities and
+    /// values below 0 add nothing. Default 0.
+    pub extra_threat: f32,
     director_timer: f32,
     message_timer: f32,
     /// Maximum live VFX particles; the oldest are dropped beyond it (default
@@ -1405,6 +1419,18 @@ pub struct GameSession {
     /// Interaction prompt of each guest (`guest_prompts[i - 1]` for player `i`), the guests'
     /// counterpart of `nearby_prompt`.
     pub guest_prompts: Vec<Option<UiInteractPrompt>>,
+    /// Game-supplied camera of each local player's view (`camera_overrides[i]` for player `i`;
+    /// missing or `None` = that player's eye). Set with [`GameSession::set_camera_override`].
+    /// Not saved in checkpoints (`restore_state` keeps the live ones); a new session (level
+    /// load) starts without overrides.
+    pub camera_overrides: Vec<Option<Camera>>,
+    /// `(view, reason)` of refused game cameras already reported in `setup_warnings`.
+    warned_camera_overrides: BTreeSet<(usize, &'static str)>,
+    /// Draw a `PLAYER_BODY` billboard for each local player (default `true`). A game that draws
+    /// its own bodies (a kart, a rider) turns it off. Like `camera_overrides` it belongs to this
+    /// session: a new session (level load, hot reload, a respawn that rebuilds the session)
+    /// starts with it `true`, so a game sets it again when a level is loaded.
+    pub player_body_sprites: bool,
     /// Player whose controls `step` is simulating (0 outside the per-player part of the step).
     acting_player: usize,
 }
@@ -1515,6 +1541,7 @@ impl GameSession {
             rng: Rng::new(seed ^ 0xA5A5_5A5A),
             elapsed_secs: 0.0,
             director_flicker_enabled: post_profile == PostProfile::RetroCamcorder,
+            extra_threat: 0.0,
             director_timer: 4.0,
             message_timer: 0.0,
             particle_budget: DEFAULT_PARTICLE_BUDGET,
@@ -1537,6 +1564,9 @@ impl GameSession {
             guests: Vec::new(),
             dialogue_player: 0,
             guest_prompts: Vec::new(),
+            camera_overrides: Vec::new(),
+            warned_camera_overrides: BTreeSet::new(),
+            player_body_sprites: true,
             acting_player: 0,
         };
 
@@ -2864,10 +2894,27 @@ impl GameSession {
     }
 
     /// Queue sound effect `slug` emitted at `pos` in `cell`, panned and attenuated relative to the
-    /// player through portals (the same unfolding the built-in sounds use). Nothing is queued when
-    /// the player cannot hear the spot (no open path within 10 portal steps). Returns whether it
-    /// was queued; [`ManifoldGame::sync_audio`] plays the queue.
+    /// listener ([`GameSession::listener_pose`]: view 0's game camera, else the player) through
+    /// portals. The sound is heard as far as it is audible: within
+    /// `manifold_audio::audible_distance(gain)` cells (about 27 at gain 1, 53 at gain 4), at most
+    /// [`MAX_SFX_RANGE`], measured as straight-line distance through sight-passable portals, not
+    /// as a count of cell crossings. That range is the mixer's cut-off for the default rolloff
+    /// and a catalog entry gain of 1; a palette sound with a smaller `rolloff` or a larger entry
+    /// gain can be cut early, so give it an explicit range with
+    /// [`GameSession::play_sfx_at_range`]. Nothing is queued when the listener cannot hear the
+    /// spot. Returns whether it was queued; [`ManifoldGame::sync_audio`] plays the queue.
     pub fn play_sfx_at(&mut self, cell: CellId, pos: [f32; 3], slug: &str, gain: f32) -> bool {
+        let range = manifold_audio::audible_distance(gain).min(MAX_SFX_RANGE);
+        self.play_sfx_at_range(cell, pos, slug, gain, range)
+    }
+
+    /// [`GameSession::play_sfx_at`] with an explicit hearing range: queued only when the
+    /// listener ([`GameSession::listener_pose`]) is within `max_dist` cells of the spot, measured
+    /// as straight-line distance through sight-passable portals (see
+    /// [`manifold_core::view::hear_within`]). Use it for a palette sound whose `rolloff` or entry
+    /// gain makes it carry farther than its gain alone says. A non-finite or negative `max_dist`
+    /// queues nothing. Returns whether it was queued.
+    pub fn play_sfx_at_range(&mut self, cell: CellId, pos: [f32; 3], slug: &str, gain: f32, max_dist: f32) -> bool {
         if (cell as usize) >= self.world.len() {
             return false;
         }
@@ -2877,7 +2924,7 @@ impl GameSession {
             pos: [pos[0], pos[1]],
             gain,
         };
-        let Some(cue) = hear(&self.world, &self.player.pose, &at, 10) else {
+        let Some(cue) = manifold_core::view::hear_within(&self.world, &self.listener_pose(), &at, max_dist) else {
             return false;
         };
         self.queued_positional_sfx.push(PositionalSfx {
@@ -2885,7 +2932,21 @@ impl GameSession {
             pan: cue.pan,
             distance: cue.distance,
             gain,
+            pitch: 1.0,
         });
+        true
+    }
+
+    /// [`GameSession::play_sfx_at`] at playback rate `pitch`: `2` plays an octave up and twice
+    /// as fast, `0.5` an octave down (an engine rev, a pitched impact). Clamped to `0.25..=4.0`
+    /// when played; NaN plays as recorded. Heard within the same range as `play_sfx_at`.
+    pub fn play_sfx_at_pitched(&mut self, cell: CellId, pos: [f32; 3], slug: &str, gain: f32, pitch: f32) -> bool {
+        if !self.play_sfx_at(cell, pos, slug, gain) {
+            return false;
+        }
+        if let Some(p) = self.queued_positional_sfx.last_mut() {
+            p.pitch = pitch;
+        }
         true
     }
 
@@ -4578,6 +4639,7 @@ impl GameSession {
             }
         }
         self.post.time = self.elapsed_secs;
+        let max_threat = max_threat.max(if self.extra_threat.is_finite() { self.extra_threat.clamp(0.0, 1.0) } else { 0.0 });
         self.post.threat = max_threat;
         self.post.glitch = if self.post.profile == PostProfile::RetroCamcorder {
             max_threat * 0.45
@@ -4603,9 +4665,10 @@ impl GameSession {
             None => players::status_line(&self.player),
         };
 
+        let listener = self.listener_pose();
         let sound_cues: Vec<SoundCue> = raw_sounds
             .iter()
-            .filter_map(|s| hear(&self.world, &self.player.pose, s, 10))
+            .filter_map(|s| hear(&self.world, &listener, s, 10))
             .collect();
 
         // Audio only (reads the frame, changes nothing the simulation uses).
@@ -4705,23 +4768,27 @@ impl GameSession {
             }
         }
 
-        sprites.push(SpriteInst {
-            cell: self.player.pose.cell,
-            pos: [self.player.pose.x, self.player.pose.y, self.player.phys.z],
-            half_width: 0.20,
-            height: if self.player.crouched { 0.50 } else { 0.90 },
-            kind: sprite_kind::PLAYER_BODY,
-            frame: ((self.elapsed_secs * 4.0) as u8) & 3,
-            owner: 0,
-            yaw: self.player.pose.yaw,
-            glow: if self.player.flashlight_on { 0.4 } else { 0.0 },
-            alpha: 1.0,
-            // With guests, the renderer's owner rule hides each body from its own camera, so
-            // the others can see it up close.
-            near_skip: if self.guests.is_empty() { 0.65 } else { 0.05 },
-            ..SpriteInst::default()
-        });
-        for (gi, g) in self.guests.iter().enumerate() {
+        // A game that draws its own bodies turns the billboards off (`player_body_sprites`).
+        let body_sprites = self.player_body_sprites;
+        if body_sprites {
+            sprites.push(SpriteInst {
+                cell: self.player.pose.cell,
+                pos: [self.player.pose.x, self.player.pose.y, self.player.phys.z],
+                half_width: 0.20,
+                height: if self.player.crouched { 0.50 } else { 0.90 },
+                kind: sprite_kind::PLAYER_BODY,
+                frame: ((self.elapsed_secs * 4.0) as u8) & 3,
+                owner: 0,
+                yaw: self.player.pose.yaw,
+                glow: if self.player.flashlight_on { 0.4 } else { 0.0 },
+                alpha: 1.0,
+                // With guests, the renderer's owner rule hides each body from its own camera, so
+                // the others can see it up close.
+                near_skip: if self.guests.is_empty() { 0.65 } else { 0.05 },
+                ..SpriteInst::default()
+            });
+        }
+        for (gi, g) in self.guests.iter().enumerate().filter(|_| body_sprites) {
             sprites.push(SpriteInst {
                 cell: g.pose.cell,
                 pos: [g.pose.x, g.pose.y, g.phys.z],
@@ -5205,6 +5272,7 @@ pub trait ManifoldGame {
     /// with the live [`manifold_audio::AudioEngine`].
     fn sync_audio(&mut self, audio: &manifold_audio::AudioEngine) {
         let sess = self.session_mut();
+        audio.with_center(|ac| session_audio::apply_pending_sounds(sess, ac));
         if let Some(m) = sess.queued_music.take() {
             audio.play_music(&m, 1.0);
         }
@@ -5215,7 +5283,7 @@ pub trait ManifoldGame {
             audio.play_ui(&sfx, 1.0);
         }
         for p in sess.queued_positional_sfx.drain(..) {
-            audio.play_sfx(&p.slug, p.pan, p.distance, p.gain);
+            audio.play_sfx_pitched(&p.slug, p.pan, p.distance, p.gain, p.pitch);
         }
         let inputs = session_audio::audio_frame_inputs(sess, audio);
         audio.with_center(|ac| session_audio::apply_session_score_audio(sess, ac, &inputs));

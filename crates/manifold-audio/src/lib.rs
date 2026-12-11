@@ -112,6 +112,35 @@ impl AudioClip {
     }
 }
 
+/// Voices quieter than this after distance attenuation are not played.
+pub const MIN_AUDIBLE_GAIN: f32 = 0.004;
+
+/// Distance attenuation of built-in cues: `1 / (1 + 0.35 d^2)` (`d` in cells).
+const ROLLOFF: f32 = 0.35;
+
+fn distance_attenuation(d: f32) -> f32 {
+    1.0 / (1.0 + ROLLOFF * d * d)
+}
+
+/// Distance (cells) beyond which a sound of `gain` is inaudible:
+/// `sqrt(max(gain / MIN_AUDIBLE_GAIN - 1, 0) / 0.35)`; 0 for `gain <= MIN_AUDIBLE_GAIN` or NaN.
+///
+/// This is the mixer's cut-off for the default rolloff (0.35) and a catalog entry gain of 1
+/// (gain 1 reaches about 27 cells, gain 4 about 53). A palette sound with a smaller `rolloff`
+/// or a larger entry gain stays audible farther than this, so a range derived from it can cut
+/// such a sound early: give those sounds an explicit range (`GameSession::play_sfx_at_range`).
+pub fn audible_distance(gain: f32) -> f32 {
+    if gain.is_nan() || gain <= MIN_AUDIBLE_GAIN {
+        return 0.0;
+    }
+    ((gain / MIN_AUDIBLE_GAIN - 1.0) / ROLLOFF).sqrt()
+}
+
+/// A playback-rate multiplier as the mixer uses it: clamped to `0.25..=4.0`, NaN -> `1.0`.
+pub(crate) fn clamp_pitch(pitch: f32) -> f32 {
+    if pitch.is_nan() { 1.0 } else { pitch.clamp(0.25, 4.0) }
+}
+
 #[derive(Clone, Debug)]
 struct ActiveVoice {
     kind: SoundKind,
@@ -661,6 +690,80 @@ impl AudioCenter {
         self.clips.insert(id, Arc::new(clip));
     }
 
+    /// Register, or replace, a sound made in memory under `slug`, playable like any clip
+    /// (`play_sfx`, positional sounds, emitters, `play_event` by slug). A new slug gets the id one
+    /// above the highest clip id in use (or, when that would be `u16::MAX`, the first free id at
+    /// or above 500); an existing slug keeps its id and gets the new clip, bus and `looping`
+    /// (this also replaces a built-in or file clip of that slug). The entry plays at gain 1 with
+    /// no pitch variation, category `"game"`. Returns the clip id, or `u16::MAX` when nothing was
+    /// registered: an empty slug, a clip with no samples, a sample rate of 0, a non-finite sample,
+    /// or no free id; a runtime warning ([`AudioCenter::runtime_warnings`]) names the slug.
+    ///
+    /// The game's own `register_clip`, `register_entry` or `load_clip_file` on that id or slug
+    /// replace the sound, and `apply_catalog` drops every registered sound (register again after
+    /// it). A palette or score file is checked when it is loaded (at engine start), so it cannot
+    /// name a sound registered later; to use one, call `AudioCenter::load_palette_toml`
+    /// (palette) or `AudioCenter::load_score_toml` (score) through `AudioEngine::with_center`
+    /// after the sound is registered.
+    pub fn register_sound(&mut self, slug: &str, clip: AudioClip, bus: AudioBus, looping: bool) -> u16 {
+        if let Some(why) = Self::unplayable_sound(slug, &clip) {
+            self.report_runtime_warning(format!("sound '{slug}' not registered: {why}"));
+            return u16::MAX;
+        }
+        let id = match self.clip_id(slug) {
+            Some(id) => id,
+            None => {
+                // Highest id over entries and over clips registered by id alone (a maximum over
+                // map keys does not depend on iteration order).
+                let max = self.id_to_entry.keys().chain(self.clips.keys()).copied().max().unwrap_or(0);
+                let id = max.checked_add(1).filter(|&id| id < u16::MAX).unwrap_or_else(|| self.next_free_clip_id());
+                if self.id_to_entry.contains_key(&id) || self.clips.contains_key(&id) {
+                    self.report_runtime_warning(format!("sound '{slug}' not registered: no free clip id"));
+                    return u16::MAX;
+                }
+                id
+            }
+        };
+        // `u16::MAX` is the "no clip" id (and what `next_free_clip_id` returns when 500..65534
+        // are all taken): never handed out.
+        if id == u16::MAX {
+            self.report_runtime_warning(format!("sound '{slug}' not registered: no free clip id"));
+            return u16::MAX;
+        }
+        let duration_secs = clip.duration_secs();
+        self.clips.insert(id, Arc::new(clip));
+        self.register_entry(AudioAssetEntry {
+            clip_id: id,
+            id: slug.to_string(),
+            bus,
+            category: "game".to_string(),
+            path: String::new(),
+            default_gain: 1.0,
+            looping,
+            pitch_variance: 0.0,
+            ref_distance: 2.5,
+            duration_secs,
+            description: format!("Sound '{slug}' registered from memory"),
+        });
+        id
+    }
+
+    /// Why `register_sound` refuses `clip` under `slug`, if it does. A zero rate gives a
+    /// meaningless duration and a non-finite sample turns the whole mix into NaN.
+    fn unplayable_sound(slug: &str, clip: &AudioClip) -> Option<&'static str> {
+        if slug.is_empty() {
+            Some("the slug is empty")
+        } else if clip.is_empty() {
+            Some("the clip has no samples")
+        } else if clip.sample_rate == 0 {
+            Some("the clip's sample rate is 0")
+        } else if !clip.samples_left.iter().chain(&clip.samples_right).all(|s| s.is_finite()) {
+            Some("the clip has a non-finite sample")
+        } else {
+            None
+        }
+    }
+
     pub fn load_clip_file(&mut self, id: u16, path: &Path) -> Result<(), String> {
         let bytes =
             fs::read(path).map_err(|e| format!("failed reading '{}': {e}", path.display()))?;
@@ -726,9 +829,18 @@ impl AudioCenter {
     /// Play a named SFX or UI asset by slug with explicit pan (`-1..1`), distance, and gain
     /// multiplier. A palette entry with that name plays instead when there is one.
     pub fn play_sfx(&mut self, slug: &str, pan: f32, distance: f32, gain: f32) -> bool {
+        self.play_sfx_pitched(slug, pan, distance, gain, 1.0)
+    }
+
+    /// [`AudioCenter::play_sfx`] at playback rate `pitch`: `2.0` plays an octave up and twice
+    /// as fast, `0.5` an octave down and twice as long. Clamped to `0.25..=4.0`; NaN plays as
+    /// recorded. It multiplies the entry's own random pitch variation (and a palette entry's
+    /// `pitch`).
+    pub fn play_sfx_pitched(&mut self, slug: &str, pan: f32, distance: f32, gain: f32, pitch: f32) -> bool {
+        let pitch = clamp_pitch(pitch);
         if self.palette.is_some() {
             let bus = self.entry(slug).map(|e| e.bus).unwrap_or(AudioBus::Sfx);
-            if self.palette_play(slug, bus, pan, distance, gain, true).is_some() {
+            if self.palette_play(slug, bus, pan, distance, gain, true, pitch).is_some() {
                 return true;
             }
         }
@@ -744,6 +856,7 @@ impl AudioCenter {
             },
             entry.bus,
             entry.pitch_variance,
+            pitch,
         );
         true
     }
@@ -751,7 +864,7 @@ impl AudioCenter {
     /// Play a non-spatialized centered 2D UI sound effect by slug (gently ducking music). A
     /// palette entry with that name plays instead when there is one (its `duck` applies).
     pub fn play_ui(&mut self, slug: &str, gain: f32) -> bool {
-        if self.palette.is_some() && self.palette_play(slug, AudioBus::Ui, 0.0, 0.0, gain, false).is_some() {
+        if self.palette.is_some() && self.palette_play(slug, AudioBus::Ui, 0.0, 0.0, gain, false, 1.0).is_some() {
             return true;
         }
         let Some(entry) = self.entry(slug).cloned() else {
@@ -767,6 +880,7 @@ impl AudioCenter {
             },
             AudioBus::Ui,
             0.0,
+            1.0,
         );
         true
     }
@@ -789,7 +903,7 @@ impl AudioCenter {
             };
             if let Some(cue) = hear(world, &listener, &at, 16) {
                 let bus = self.entry(slug).map(|e| e.bus).unwrap_or(AudioBus::Sfx);
-                self.palette_play(slug, bus, cue.pan, cue.distance, gain, true);
+                self.palette_play(slug, bus, cue.pan, cue.distance, gain, true, 1.0);
             }
             return true;
         }
@@ -803,7 +917,7 @@ impl AudioCenter {
             gain: gain * entry.default_gain,
         };
         if let Some(cue) = hear(world, &listener, &raw, 16) {
-            self.trigger_with_bus(cue, entry.bus, entry.pitch_variance);
+            self.trigger_with_bus(cue, entry.bus, entry.pitch_variance, 1.0);
         }
         true
     }
@@ -821,6 +935,7 @@ impl AudioCenter {
             },
             bus,
             pitch_var,
+            1.0,
         );
     }
 
@@ -894,14 +1009,15 @@ impl AudioCenter {
         }
     }
 
-    fn trigger_with_bus(&mut self, cue: SoundCue, bus: AudioBus, pitch_variance: f32) {
+    /// `pitch` is the caller's playback rate (already clamped); it multiplies the jitter.
+    fn trigger_with_bus(&mut self, cue: SoundCue, bus: AudioBus, pitch_variance: f32, pitch: f32) {
         let atten = if bus == AudioBus::Ui {
             1.0
         } else {
-            1.0 / (1.0 + 0.35 * cue.distance * cue.distance)
+            distance_attenuation(cue.distance)
         };
         let eff_gain = (cue.gain * atten).clamp(0.0, 1.5);
-        if eff_gain < 0.004 {
+        if eff_gain < MIN_AUDIBLE_GAIN {
             return;
         }
         let jitter = if pitch_variance > 0.0 {
@@ -929,14 +1045,18 @@ impl AudioCenter {
                 .map(|c| c.duration_secs_f64())
                 .unwrap_or(0.5),
         };
+        let rate = jitter * pitch;
+        // A pitched clip lasts exactly its length at that rate (a short clip played fast must
+        // not hold its last sample); unpitched voices keep their 50 ms minimum.
+        let min_dur = if pitch == 1.0 { 0.05 } else { 1.0e-3 };
         self.push_voice(ActiveVoice {
             kind: cue.kind,
             bus,
             pan: cue.pan.clamp(-1.0, 1.0),
             gain: eff_gain,
-            pitch: jitter,
+            pitch: rate,
             age: 0.0,
-            duration: (base_dur / jitter as f64).max(0.05),
+            duration: (base_dur / rate as f64).max(min_dur),
             tag: NO_TAG,
             music_cue: false,
         });
@@ -1436,6 +1556,13 @@ impl AudioEngine {
     pub fn play_sfx(&self, slug: &str, pan: f32, distance: f32, gain: f32) {
         self.with_center(|ac| {
             ac.play_sfx(slug, pan, distance, gain);
+        });
+    }
+
+    /// [`AudioCenter::play_sfx_pitched`] on the live center.
+    pub fn play_sfx_pitched(&self, slug: &str, pan: f32, distance: f32, gain: f32, pitch: f32) {
+        self.with_center(|ac| {
+            ac.play_sfx_pitched(slug, pan, distance, gain, pitch);
         });
     }
 

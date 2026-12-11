@@ -147,6 +147,7 @@ fn a_checkpoint_restore_puts_back_the_session_audio() {
         sound: "track_marble_classical_arp".into(),
         gain: 1.0,
         radius: 4.0,
+        ..AudioEmitterDef::default()
     });
     s.player.health = 100.0;
     s.step(&input, 0.016);
