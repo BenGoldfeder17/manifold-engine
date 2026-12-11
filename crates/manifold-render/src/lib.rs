@@ -61,6 +61,20 @@ pub fn cell_count_warning(cells: usize) -> Option<String> {
     })
 }
 
+/// `size` with its height limited to `max_height` (0 = no limit) and its width scaled to keep
+/// the aspect (rounded to the nearest pixel). The result is never larger than `size` and never
+/// smaller than 1x1; a 0 in `size` counts as 1. `cap_render_size((2560, 1440), 1080)` is
+/// `(1920, 1080)`. See [`RenderConfig::max_render_height`].
+pub fn cap_render_size(size: (u32, u32), max_height: u32) -> (u32, u32) {
+    let (w, h) = (size.0.max(1), size.1.max(1));
+    if max_height == 0 || h <= max_height {
+        return (w, h);
+    }
+    // Round to nearest: w * max_height / h, in 64 bits so 4K sizes cannot overflow.
+    let scaled = (u64::from(w) * u64::from(max_height) + u64::from(h) / 2) / u64::from(h);
+    ((scaled as u32).clamp(1, w), max_height)
+}
+
 /// Total G-buffer MRT bytes/sample (`Rgba32Float` 16B + `Rg32Uint` 8B + `Rgba16Float` 8B = 32B).
 pub const GBUFFER_BYTES_PER_SAMPLE: u32 = 32;
 
@@ -147,6 +161,15 @@ pub struct RenderConfig {
     pub quality_preset: QualityPreset,
     pub rcas_sharpness: f32,
     pub output_size: (u32, u32),
+    /// Largest height, in pixels, the frame is traced at (0, the default, means no cap). When
+    /// the preset's internal size is taller, it is scaled down to this height keeping its aspect
+    /// (see [`cap_render_size`]) and the upscaler brings it to `output_size` as usual. It does
+    /// not apply to the debug views or [`UpscaleMode::Bilinear`] (they trace at the output
+    /// size), nor when DLSS is available and the mode is `Auto` or `Dlss` (DLSS picks its own
+    /// internal size); [`Renderer::render_cap_applies`] says whether it acts. Changing it
+    /// resizes the render targets and restarts the temporal history.
+    #[serde(default)]
+    pub max_render_height: u32,
     pub debug_view: DebugView,
 }
 
@@ -158,6 +181,7 @@ impl Default for RenderConfig {
             quality_preset: QualityPreset::Quality,
             rcas_sharpness: 0.45,
             output_size: (1280, 720),
+            max_render_height: 0,
             debug_view: DebugView::None,
         }
     }
@@ -1460,6 +1484,42 @@ impl Renderer {
         self.dropped_placed_decals
     }
 
+    /// The size the frame is traced at (before upscaling): that of the last rendered frame, or
+    /// before the first frame the size the next one will use.
+    pub fn render_size(&self) -> (u32, u32) {
+        match &self.targets {
+            Some(t) => t.render_size,
+            None => self.planned_render_size((self.config.output_size.0.max(1), self.config.output_size.1.max(1))),
+        }
+    }
+
+    /// Whether [`RenderConfig::max_render_height`] can change the traced size with the current
+    /// settings: no debug view, not [`UpscaleMode::Bilinear`], and not DLSS (available, with the
+    /// mode `Auto` or `Dlss`), which picks its own internal size.
+    pub fn render_cap_applies(&self) -> bool {
+        self.config.debug_view == DebugView::None
+            && self.config.upscale_mode != UpscaleMode::Bilinear
+            && !(self.upscaler.dlss_available()
+                && matches!(self.config.upscale_mode, UpscaleMode::Auto | UpscaleMode::Dlss))
+    }
+
+    /// The traced size for an output of `out_sz` with the current settings: the output size for
+    /// the debug views and `Bilinear`, else the upscaler's size for the preset, capped at
+    /// [`RenderConfig::max_render_height`] where [`Renderer::render_cap_applies`].
+    fn planned_render_size(&self, out_sz: (u32, u32)) -> (u32, u32) {
+        if self.config.debug_view != DebugView::None || self.config.upscale_mode == UpscaleMode::Bilinear {
+            return out_sz;
+        }
+        let sz = self
+            .upscaler
+            .compute_render_size(out_sz, self.config.upscale_mode, self.config.quality_preset);
+        if self.render_cap_applies() {
+            cap_render_size(sz, self.config.max_render_height)
+        } else {
+            sz
+        }
+    }
+
     /// [`Renderer::upload_placed_decals`] unless `revision` (`GameSession::decals_revision`) is
     /// the one this method uploaded last (cheap to call every frame).
     pub fn sync_placed_decals(
@@ -1527,17 +1587,8 @@ impl Renderer {
             self.config.output_size.0.max(1),
             self.config.output_size.1.max(1),
         );
-        let render_sz = if self.config.debug_view != DebugView::None
-            || self.config.upscale_mode == UpscaleMode::Bilinear
-        {
-            out_sz
-        } else {
-            self.upscaler.compute_render_size(
-                out_sz,
-                self.config.upscale_mode,
-                self.config.quality_preset,
-            )
-        };
+        // The preset's size, capped at `max_render_height` (see `planned_render_size`).
+        let render_sz = self.planned_render_size(out_sz);
 
         let need_targets = self
             .targets

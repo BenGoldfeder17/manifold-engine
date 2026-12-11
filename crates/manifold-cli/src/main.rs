@@ -663,6 +663,7 @@ fn cmd_shot(args: &[String]) -> Result<(), String> {
         quality_preset: preset,
         rcas_sharpness: 0.45,
         output_size: size,
+        max_render_height: 0,
         debug_view,
     };
     let mut renderer = Renderer::new(
@@ -986,6 +987,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         quality_preset: QualityPreset::Quality,
         rcas_sharpness: 0.45,
         output_size: size,
+        max_render_height: 0,
         debug_view: DebugView::None,
     };
     let mut renderer = Renderer::new(
@@ -1941,6 +1943,7 @@ fn run_playtest(
                     quality_preset: QualityPreset::Quality,
                     rcas_sharpness: 0.45,
                     output_size: size,
+                    max_render_height: 0,
                     debug_view: DebugView::None,
                 };
                 let mut renderer = Renderer::new(

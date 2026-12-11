@@ -611,6 +611,7 @@ fn cmd_asset_preview(args: &[String]) -> Result<(), String> {
         quality_preset: QualityPreset::Quality,
         rcas_sharpness: 0.45,
         output_size: size,
+        max_render_height: 0,
         debug_view: DebugView::None,
     };
     let mut renderer = Renderer::new(

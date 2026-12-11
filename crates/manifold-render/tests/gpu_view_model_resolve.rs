@@ -86,6 +86,7 @@ fn renderer(ctx: &GpuContext, world: &World, upscale_mode: UpscaleMode) -> Rende
         quality_preset: QualityPreset::NativeAA,
         rcas_sharpness: 0.0,
         output_size: (W, H),
+        max_render_height: 0,
         debug_view: DebugView::None,
     };
     let mut r = Renderer::new(&ctx.device, &ctx.queue, &ctx.info, wgpu::TextureFormat::Rgba8Unorm, cfg);
