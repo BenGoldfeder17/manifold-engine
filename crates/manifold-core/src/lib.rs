@@ -19,6 +19,7 @@
 pub mod blueprint;
 pub mod builder;
 pub mod consts;
+pub mod follow;
 pub mod gpu;
 pub mod march;
 pub mod motion;
