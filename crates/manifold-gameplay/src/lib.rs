@@ -1010,6 +1010,13 @@ pub struct GameSession {
     /// Interaction prompt of each guest (`guest_prompts[i - 1]` for player `i`), the guests'
     /// counterpart of `nearby_prompt`.
     pub guest_prompts: Vec<Option<UiInteractPrompt>>,
+    /// Game-supplied camera of each local player's view (`camera_overrides[i]` for player `i`;
+    /// missing or `None` = that player's eye). Set with [`GameSession::set_camera_override`].
+    /// Not saved in checkpoints; a new session (level load) starts without overrides.
+    pub camera_overrides: Vec<Option<Camera>>,
+    /// Draw a `PLAYER_BODY` billboard for each local player (default `true`). A game that draws
+    /// its own bodies (a kart, a rider) turns it off.
+    pub player_body_sprites: bool,
     /// Player whose controls `step` is simulating (0 outside the per-player part of the step).
     acting_player: usize,
 }
@@ -1137,6 +1144,8 @@ impl GameSession {
             guests: Vec::new(),
             dialogue_player: 0,
             guest_prompts: Vec::new(),
+            camera_overrides: Vec::new(),
+            player_body_sprites: true,
             acting_player: 0,
         };
 
@@ -2306,8 +2315,9 @@ impl GameSession {
     }
 
     /// Queue sound effect `slug` emitted at `pos` in `cell`, panned and attenuated relative to the
-    /// player through portals (the same unfolding the built-in sounds use). Nothing is queued when
-    /// the player cannot hear the spot (no open path within 10 portal steps). Returns whether it
+    /// listener ([`GameSession::listener_pose`]: view 0's game camera, else the player) through
+    /// portals (the same unfolding the built-in sounds use). Nothing is queued when the listener
+    /// cannot hear the spot (no open path within 10 portal steps). Returns whether it
     /// was queued; [`ManifoldGame::sync_audio`] plays the queue.
     pub fn play_sfx_at(&mut self, cell: CellId, pos: [f32; 3], slug: &str, gain: f32) -> bool {
         if (cell as usize) >= self.world.len() {
@@ -2319,7 +2329,7 @@ impl GameSession {
             pos: [pos[0], pos[1]],
             gain,
         };
-        let Some(cue) = hear(&self.world, &self.player.pose, &at, 10) else {
+        let Some(cue) = hear(&self.world, &self.listener_pose(), &at, 10) else {
             return false;
         };
         self.queued_positional_sfx.push(PositionalSfx {
@@ -3817,9 +3827,10 @@ impl GameSession {
             None => players::status_line(&self.player),
         };
 
+        let listener = self.listener_pose();
         let sound_cues: Vec<SoundCue> = raw_sounds
             .iter()
-            .filter_map(|s| hear(&self.world, &self.player.pose, s, 10))
+            .filter_map(|s| hear(&self.world, &listener, s, 10))
             .collect();
 
         // Audio only (reads the frame, changes nothing the simulation uses).
@@ -3919,23 +3930,27 @@ impl GameSession {
             }
         }
 
-        sprites.push(SpriteInst {
-            cell: self.player.pose.cell,
-            pos: [self.player.pose.x, self.player.pose.y, self.player.phys.z],
-            half_width: 0.20,
-            height: if self.player.crouched { 0.50 } else { 0.90 },
-            kind: sprite_kind::PLAYER_BODY,
-            frame: ((self.elapsed_secs * 4.0) as u8) & 3,
-            owner: 0,
-            yaw: self.player.pose.yaw,
-            glow: if self.player.flashlight_on { 0.4 } else { 0.0 },
-            alpha: 1.0,
-            // With guests, the renderer's owner rule hides each body from its own camera, so
-            // the others can see it up close.
-            near_skip: if self.guests.is_empty() { 0.65 } else { 0.05 },
-            ..SpriteInst::default()
-        });
-        for (gi, g) in self.guests.iter().enumerate() {
+        // A game that draws its own bodies turns the billboards off (`player_body_sprites`).
+        let body_sprites = self.player_body_sprites;
+        if body_sprites {
+            sprites.push(SpriteInst {
+                cell: self.player.pose.cell,
+                pos: [self.player.pose.x, self.player.pose.y, self.player.phys.z],
+                half_width: 0.20,
+                height: if self.player.crouched { 0.50 } else { 0.90 },
+                kind: sprite_kind::PLAYER_BODY,
+                frame: ((self.elapsed_secs * 4.0) as u8) & 3,
+                owner: 0,
+                yaw: self.player.pose.yaw,
+                glow: if self.player.flashlight_on { 0.4 } else { 0.0 },
+                alpha: 1.0,
+                // With guests, the renderer's owner rule hides each body from its own camera, so
+                // the others can see it up close.
+                near_skip: if self.guests.is_empty() { 0.65 } else { 0.05 },
+                ..SpriteInst::default()
+            });
+        }
+        for (gi, g) in self.guests.iter().enumerate().filter(|_| body_sprites) {
             sprites.push(SpriteInst {
                 cell: g.pose.cell,
                 pos: [g.pose.x, g.pose.y, g.phys.z],

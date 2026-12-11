@@ -267,7 +267,8 @@ impl GameSession {
     /// guest owned is closed, its view-model actors
     /// ([`ViewModelMount::player`](crate::ViewModelMount::player)) are removed,
     /// actors shown only in or hidden only from its view become visible in every view
-    /// ([`ViewVisibility::All`]), and NPCs that followed it follow player 0.
+    /// ([`ViewVisibility::All`]), NPCs that followed it follow player 0, and its game camera
+    /// ([`GameSession::set_camera_override`]) is dropped.
     pub fn remove_guest(&mut self, i: usize) -> Option<CharacterController> {
         if i == 0 || i > self.guests.len() {
             return None;
@@ -319,6 +320,9 @@ impl GameSession {
                 npc.follow_player -= 1;
             }
         }
+        if i < self.camera_overrides.len() {
+            self.camera_overrides.remove(i);
+        }
         Some(g)
     }
 
@@ -355,9 +359,81 @@ impl GameSession {
         pose
     }
 
-    /// Camera of player `i`'s view (split-screen). Panics when `i >= player_count()`.
+    /// Camera of player `i`'s view (split-screen): the game's camera set with
+    /// [`GameSession::set_camera_override`] while its cell is in the world, else the player's
+    /// eye. Panics when `i >= player_count()`.
     pub fn view_camera(&self, i: usize) -> Camera {
-        self.player(i).camera(&self.world)
+        match self.camera_override(i) {
+            Some(cam) => cam,
+            None => self.player(i).camera(&self.world),
+        }
+    }
+
+    /// Use `camera` for player `view`'s view (`None`: back to the player's eye). The camera is
+    /// in the chart of `camera.cell` (cell-local position; in a mirrored chart its `mirror` must
+    /// match), and its own `fov_y` is used, clamped to 0.05..3.0 rad. A camera with a
+    /// non-finite value (any of `pos`, `yaw`, `pitch`, `roll`, `fov_y`), a cell outside the
+    /// world, or a `view` at or above [`GameSession::player_count`] is ignored with one
+    /// `setup_warnings` entry. Aiming, interaction, the compass and the minimap stay with the
+    /// player; positional sound is heard from view 0's camera ([`GameSession::listener_pose`]).
+    pub fn set_camera_override(&mut self, view: usize, camera: Option<Camera>) {
+        if view >= self.player_count() {
+            self.setup_warnings.push(format!(
+                "set_camera_override: view {view} ignored: the session has {} player(s)",
+                self.player_count()
+            ));
+            return;
+        }
+        let camera = match camera {
+            None => None,
+            Some(c) => {
+                let finite = c.pos.iter().chain([&c.yaw, &c.pitch, &c.roll, &c.fov_y]).all(|v| v.is_finite());
+                if !finite {
+                    self.setup_warnings
+                        .push(format!("set_camera_override: view {view}: camera with a non-finite value ignored: {c:?}"));
+                    return;
+                }
+                if (c.cell as usize) >= self.world.len() {
+                    self.setup_warnings.push(format!(
+                        "set_camera_override: view {view}: camera in cell {} ignored: the world has {} cells",
+                        c.cell,
+                        self.world.len()
+                    ));
+                    return;
+                }
+                Some(Camera { fov_y: c.fov_y.clamp(0.05, 3.0), ..c })
+            }
+        };
+        if self.camera_overrides.len() <= view {
+            if camera.is_none() {
+                return;
+            }
+            self.camera_overrides.resize(view + 1, None);
+        }
+        self.camera_overrides[view] = camera;
+    }
+
+    /// The game camera of player `view`'s view, when one is set and its cell is still in the
+    /// world (the world can be replaced under it); `None` when the view shows the player's eye
+    /// or there is no player `view`.
+    pub fn camera_override(&self, view: usize) -> Option<Camera> {
+        if view >= self.player_count() {
+            return None;
+        }
+        self.camera_overrides
+            .get(view)
+            .copied()
+            .flatten()
+            .filter(|c| (c.cell as usize) < self.world.len())
+    }
+
+    /// Where positional sounds are heard from: view 0's game camera (cell, x, y, yaw, mirror)
+    /// when set, else player 0's pose.
+    pub fn listener_pose(&self) -> Pose {
+        match self.camera_override(0) {
+            Some(c) => Pose { cell: c.cell, x: c.pos[0], y: c.pos[1], yaw: c.yaw, mirror: c.mirror },
+            None => self.player.pose,
+        }
     }
 
     /// Flashlight of player `i`'s view.

@@ -31,7 +31,8 @@ pub enum AudioCommand {
     SetParam(String, f32),
     /// Fire a stinger.
     Stinger(String),
-    /// Play a palette sound (or a clip by slug), already resolved relative to the player.
+    /// Play a palette sound (or a clip by slug), already resolved relative to the listener
+    /// ([`GameSession::listener_pose`]).
     Sound { name: String, pan: f32, distance: f32, gain: f32, spatial: bool },
 }
 
@@ -179,14 +180,15 @@ impl GameSession {
     }
 
     /// Play sound `name` (a palette entry or a clip slug) at `pos` in `cell`, panned and
-    /// attenuated relative to the player through portals. Returns false (and queues nothing)
-    /// when the player cannot hear the spot.
+    /// attenuated relative to the listener ([`GameSession::listener_pose`]: view 0's game
+    /// camera, else the player) through portals. Returns false (and queues nothing) when the
+    /// listener cannot hear the spot.
     pub fn play_sound_event_at(&mut self, cell: CellId, pos: [f32; 3], name: &str, gain: f32) -> bool {
         if (cell as usize) >= self.world.len() {
             return false;
         }
         let at = SoundAt { kind: SoundKind::ImpactKnock, cell, pos: [pos[0], pos[1]], gain };
-        let Some(cue) = hear(&self.world, &self.player.pose, &at, AUDIO_REACH_STEPS) else {
+        let Some(cue) = hear(&self.world, &self.listener_pose(), &at, AUDIO_REACH_STEPS) else {
             return false;
         };
         self.audio.commands.push(AudioCommand::Sound {
@@ -266,7 +268,7 @@ impl GameSession {
                     GameEvent::Explosion { cell, pos, .. } => {
                         let at = SoundAt { kind: SoundKind::ImpactKnock, cell: *cell, pos: [pos[0], pos[1]], gain: 1.0 };
                         let cue = ((*cell as usize) < self.world.len())
-                            .then(|| hear(&self.world, &self.player.pose, &at, AUDIO_REACH_STEPS))
+                            .then(|| hear(&self.world, &self.listener_pose(), &at, AUDIO_REACH_STEPS))
                             .flatten()
                             .map(|c| (c.pan, c.distance));
                         (cue, true)
@@ -396,11 +398,12 @@ impl GameSession {
                 }
             }
         }
+        let listener = self.listener_pose();
         defs.iter()
             .map(|e| {
                 let at = SoundAt { kind: SoundKind::ImpactKnock, cell: e.cell, pos: [e.pos[0], e.pos[1]], gain: e.gain };
                 let cue = if (e.cell as usize) < self.world.len() {
-                    hear(&self.world, &self.player.pose, &at, AUDIO_REACH_STEPS)
+                    hear(&self.world, &listener, &at, AUDIO_REACH_STEPS)
                 } else {
                     None
                 };
