@@ -459,6 +459,21 @@ impl AppOptions {
     /// resolve once and store the result in [`AppOptions::assets_dir`] so the app uses the same
     /// folder. This is the first folder of [`AppOptions::resolved_assets_dirs`].
     pub fn resolved_assets_dir(&self) -> Option<PathBuf> {
+        let dir = self.first_assets_dir();
+        if dir.is_none() {
+            if let Some(explicit) = &self.assets_dir {
+                eprintln!(
+                    "manifold-app: --assets folder '{}' does not exist",
+                    explicit.display()
+                );
+            }
+            report_no_assets_dir();
+        }
+        dir
+    }
+
+    /// [`AppOptions::resolved_assets_dir`] without the messages for a folder that is not found.
+    fn first_assets_dir(&self) -> Option<PathBuf> {
         let env = std::env::var_os(ASSETS_DIR_ENV).and_then(|list| std::env::split_paths(&list).next());
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let exe = std::env::current_exe().ok();
@@ -468,18 +483,7 @@ impl AppOptions {
                 eprintln!("manifold-app: using assets from {} ({})", dir.display(), source.describe());
                 Some(dir)
             }
-            None => {
-                if let Some(explicit) = &self.assets_dir {
-                    eprintln!(
-                        "manifold-app: --assets folder '{}' does not exist",
-                        explicit.display()
-                    );
-                }
-                eprintln!(
-                    "manifold-app: no assets folder found (set {ASSETS_DIR_ENV} or pass --assets <dir>); using built-in content"
-                );
-                None
-            }
+            None => None,
         }
     }
 
@@ -488,7 +492,9 @@ impl AppOptions {
     /// [`AppOptions::extra_assets_dirs`] entry that is a folder (stderr says which are not),
     /// then the entries of a `MANIFOLD_ASSETS_DIR` path list not used yet. A folder named twice
     /// (compared by its canonical path) is listed once, as first spelled. Meshes, textures and
-    /// levels are still loaded from the first folder only.
+    /// levels are still loaded from the first folder only. When the first folder is not found,
+    /// stderr says it is skipped and names the folder used instead; it says the game runs on
+    /// built-in content only when no folder is found at all.
     pub fn resolved_assets_dirs(&self) -> Vec<PathBuf> {
         let mut dirs: Vec<PathBuf> = Vec::new();
         let mut seen: Vec<PathBuf> = Vec::new();
@@ -499,8 +505,12 @@ impl AppOptions {
                 dirs.push(dir);
             }
         };
-        if let Some(first) = self.resolved_assets_dir() {
+        let first = self.first_assets_dir();
+        let first_found = first.is_some();
+        if let Some(first) = first {
             add(first);
+        } else if let Some(explicit) = &self.assets_dir {
+            eprintln!("manifold-app: --assets folder '{}' does not exist; it is skipped", explicit.display());
         }
         for dir in &self.extra_assets_dirs {
             if dir.is_dir() {
@@ -521,8 +531,21 @@ impl AppOptions {
                 }
             }
         }
+        match dirs.first() {
+            None => report_no_assets_dir(),
+            Some(used) if !first_found => {
+                eprintln!("manifold-app: using assets from {} (the next folder of the search path)", used.display());
+            }
+            Some(_) => {}
+        }
         dirs
     }
+}
+
+fn report_no_assets_dir() {
+    eprintln!(
+        "manifold-app: no assets folder found (set {ASSETS_DIR_ENV} or pass --assets <dir>); using built-in content"
+    );
 }
 
 /// Where [`find_assets_dir`] found the assets folder.

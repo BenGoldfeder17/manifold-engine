@@ -79,6 +79,59 @@ fn env_path_list_is_searched_in_order() {
     assert!(stderr.contains("missing"), "the missing list entry is reported:\n{stderr}");
 }
 
+/// Set on the child process only: `game` (never created) and `engine` live under it.
+const SKIP_CHILD_ROOT: &str = "MANIFOLD_ISSUE_57_SKIP_CHILD_ROOT";
+
+/// Stderr of `skip_child` run with `--assets <root>/game --assets <root>/engine`, where the game
+/// folder does not exist and the engine folder exists when `engine_exists`.
+fn skip_child_stderr(tag: &str, engine_exists: bool) -> String {
+    let root = std::env::temp_dir().join(format!("manifold_issue57_{tag}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    if engine_exists {
+        std::fs::create_dir_all(root.join("engine")).unwrap();
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "skip_child", "--nocapture", "--test-threads=1"])
+        .env(SKIP_CHILD_ROOT, &root)
+        .env_remove(manifold_app::ASSETS_DIR_ENV)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "child failed:\n{stdout}\n{stderr}");
+    assert!(stdout.contains("1 passed"), "the child test ran:\n{stdout}");
+    stderr
+}
+
+/// A missing first `--assets` folder is skipped and stderr names the folder used instead; "no
+/// assets folder found" is said only when no folder of the search path exists.
+#[test]
+fn missing_first_folder_is_reported_as_skipped() {
+    let stderr = skip_child_stderr("skip", true);
+    assert!(stderr.contains("does not exist; it is skipped"), "{stderr}");
+    assert!(stderr.contains("using assets from") && stderr.contains("engine"), "the folder used is named:\n{stderr}");
+    assert!(!stderr.contains("no assets folder found"), "a later folder is used:\n{stderr}");
+
+    let stderr = skip_child_stderr("skip_none", false);
+    assert!(stderr.contains("no assets folder found"), "no folder of the search path exists:\n{stderr}");
+}
+
+/// Runs only as the child of `missing_first_folder_is_reported_as_skipped`.
+#[test]
+fn skip_child() {
+    let Some(root) = std::env::var_os(SKIP_CHILD_ROOT).map(PathBuf::from) else { return };
+    let (game, engine) = (root.join("game"), root.join("engine"));
+    let opts = AppOptions::from_args(&args(&["--assets", game.to_str().unwrap(), "--assets", engine.to_str().unwrap()]));
+    let dirs = opts.resolved_assets_dirs();
+    if engine.is_dir() {
+        assert_eq!(dirs, vec![engine]);
+    } else {
+        assert!(dirs.is_empty(), "{dirs:?}");
+    }
+}
+
 /// Runs only as the child of `env_path_list_is_searched_in_order`.
 #[test]
 fn env_child() {
