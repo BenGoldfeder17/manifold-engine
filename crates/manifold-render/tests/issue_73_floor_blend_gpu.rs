@@ -1,6 +1,10 @@
 //! Floor blends on the GPU (issue #73): a cell's second floor material shows on its side of the
-//! blend line, and a soft band mixes the two materials by the blend weight. Skips without a
-//! hardware GPU.
+//! blend line, a soft band mixes the two materials by the blend weight, and what rays hit is
+//! unchanged (CPU/GPU parity). Skips without a hardware GPU.
+//!
+//! The ignored `road_screenshot` renders a curved road on a hill built with
+//! `WorldBuilder::set_floor_heights` and `paint_floor_band` to `out/issue73_road.png` (and the
+//! same road without blends, one material per cell, to `out/issue73_road_stairs.png`).
 
 use manifold_assets::AtlasImage;
 use manifold_core::builder::WorldBuilder;
@@ -181,4 +185,76 @@ fn soft_band_blends() {
     }
     assert!(on_line > 60 && in_band > 3000, "on the line {on_line}, in the band {in_band}");
     eprintln!("largest difference between mix and weight: {worst:.3}");
+}
+
+#[test]
+fn agree_is_unchanged() {
+    let Some(ctx) = gpu() else { return };
+    // A sloped 6x6 yard with a band painted across it, seen from one corner.
+    let mut b = WorldBuilder::new();
+    let p = b.euclidean_room(6, 6, 0.0, 2.0, mat::GRASS_TURF, mat::PLASTER, mat::CEIL_TILE, true, 0);
+    let heights: Vec<f32> = (0..49).map(|k| 0.04 * ((k % 7) as f32) + 0.02 * ((k / 7) as f32)).collect();
+    b.set_floor_heights(&p, &heights).unwrap();
+    let line = [[0.0, 1.0], [3.0, 2.5], [6.0, 5.2]];
+    assert!(b.paint_floor_band(&p, &line, 1.1, mat::ASPHALT) > 6);
+    assert!(b.cells.iter().any(|c| c.floor_blend.is_some()));
+    let world = b.finish(LevelMeta { spawn: Pose::new(p.at(0, 0), 0.5, 0.5, 0.0), ..LevelMeta::default() });
+    let cfg = RenderConfig { output_size: (W, H), upscale_mode: UpscaleMode::Bilinear, ..RenderConfig::default() };
+    let mut r = Renderer::new(&ctx.device, &ctx.queue, &ctx.info, wgpu::TextureFormat::Rgba8Unorm, cfg);
+    r.upload_cells(&ctx.device, &ctx.queue, &pack_cells(&world, &LightBake::flat(world.len(), 0.35)));
+    let cam = Camera { cell: p.at(0, 0), pos: [0.3, 0.3, 0.9], yaw: 0.78, pitch: -0.35, ..Camera::default() };
+    let rep = r.check_cpu_gpu_parity(&ctx.device, &ctx.queue, &world, cam);
+    assert_eq!(rep.matching_pixels, rep.total_pixels, "{rep:?}");
+}
+
+/// A curved road on a hill, built with the helpers, written to `out/issue73_road.png` (the
+/// blended road) and `out/issue73_road_stairs.png` (the same road with one material per cell).
+#[test]
+#[ignore = "writes screenshots for a visual check"]
+fn road_screenshot() {
+    let Some(ctx) = gpu() else { return };
+    let build = |blend: bool| {
+        let mut b = WorldBuilder::new();
+        let n = 20u32;
+        let p = b.euclidean_room(n, n, 0.0, 4.0, mat::GRASS_TURF, mat::PLASTER, mat::CEIL_TILE, true, 0);
+        let heights: Vec<f32> = (0..(n + 1) * (n + 1))
+            .map(|k| {
+                let (i, j) = ((k % (n + 1)) as f32, (k / (n + 1)) as f32);
+                0.35 * (i * 0.25).sin() * (j * 0.2).cos() + 0.02 * i
+            })
+            .collect();
+        b.set_floor_heights(&p, &heights).unwrap();
+        // An S-curve across the yard.
+        let line: Vec<[f32; 2]> = (0..=80)
+            .map(|k| {
+                let s = k as f32 / 80.0;
+                [1.0 + 18.0 * s, 10.0 + 6.0 * (s * std::f32::consts::TAU).sin()]
+            })
+            .collect();
+        let changed = b.paint_floor_band(&p, &line, 1.3, mat::ASPHALT);
+        assert!(changed > 40, "{changed} cells painted");
+        if !blend {
+            // One material per cell: every cell the band reaches past its middle becomes road.
+            for c in b.cells.iter_mut() {
+                if let Some(fb) = c.floor_blend.take()
+                    && fb.offset < 0.0
+                {
+                    c.floor_mat = fb.mat;
+                }
+            }
+        }
+        let world = b.finish(LevelMeta { spawn: Pose::new(p.at(0, 0), 0.5, 0.5, 0.0), ..LevelMeta::default() });
+        assert!(manifold_core::validate(&world).ok());
+        (world, p)
+    };
+    let size = (960, 540);
+    let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out");
+    std::fs::create_dir_all(&out).unwrap();
+    for (blend, name) in [(true, "issue73_road"), (false, "issue73_road_stairs")] {
+        let (world, p) = build(blend);
+        let cam = Camera { cell: p.at(4, 2), pos: [0.5, 0.5, 3.2], yaw: 0.9, pitch: -0.72, fov_y: 75.0_f32.to_radians(), ..Camera::default() };
+        let img = render_sized(&ctx, &world, cam, DebugView::None, size);
+        let png = AtlasImage { width: size.0, height: size.1, rgba: img }.encode_png().unwrap();
+        std::fs::write(out.join(format!("{name}.png")), png).unwrap();
+    }
 }
