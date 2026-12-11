@@ -221,6 +221,68 @@ fn scale_halves_the_pattern() {
     assert_eq!(stripes_across_a_cell(&ctx, f32::NAN, "scale_nan"), one);
 }
 
+/// Frame time (High quality, 1280x720, 240 frames) of a 12 x 12 room whose floor, walls and
+/// ceiling are all overridden, and of the same room without overrides. Timing only; run with
+/// `cargo test -p manifold-render --test issue_55_filtered_overrides -- --ignored --nocapture`.
+/// Uses `upload_custom_pbr_materials` (scale 1.0), which every renderer version has, so the
+/// numbers can be compared across versions.
+#[test]
+#[ignore]
+fn override_frame_time() {
+    let Some(ctx) = gpu() else { return };
+    let w = room(12, 12);
+    let size = (1280u32, 720u32);
+    let frames = 240u32;
+    let time = |overrides: bool| -> f64 {
+        let mut reg = AssetRegistry::builtin_starter();
+        if overrides {
+            let detail = |x: u32, y: u32| grey(((x * 7 + y * 13) % 256) as u8);
+            reg.custom_pbr_layers.clear();
+            for slug in [FLOOR, WALL, "ceil_tile"] {
+                let slot = reg.materials.iter().find(|m| m.slug == slug).unwrap().id as usize;
+                reg.custom_pbr_slots[slot] = reg.custom_pbr_layers.len() as u32;
+                reg.custom_pbr_layers.extend([layer(detail), layer(|_, _| [128, 128, 255, 255]), layer(|_, _| ORM_PLAIN)]);
+                reg.custom_pbr_emissive[slot] = [0.0, 0.0, 0.0, 1.0];
+            }
+        }
+        let cfg = RenderConfig { quality: RayQuality::High, output_size: size, ..RenderConfig::default() };
+        let mut r = Renderer::new(&ctx.device, &ctx.queue, &ctx.info, wgpu::TextureFormat::Rgba8Unorm, cfg);
+        r.upload_cells(&ctx.device, &ctx.queue, &pack_cells(&w, &LightBake::flat(w.len(), 0.35)));
+        r.upload_custom_pbr_materials(&ctx.device, &ctx.queue, &reg.custom_pbr_layers, &reg.custom_pbr_slots, &reg.custom_pbr_emissive);
+        let frame = reg.build_gpu_frame(&w, &[]);
+        let target = ctx.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("issue55-timing"),
+            size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut run = |n: u32| {
+            let t0 = std::time::Instant::now();
+            for f in 0..n {
+                // Turn slowly so every frame sees floor, walls and ceiling from a new angle.
+                let cam = Camera { yaw: f as f32 * 0.01, pitch: -0.2, ..camera(&w, 5, 5, [0.5, 0.5, 0.6]) };
+                let scene = FrameScene { world: Some(&w), camera: cam, meshes: Some(&frame), fog_density: 0.0, reset_history: f == 0, ..FrameScene::default() };
+                let mut enc = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+                r.render_frame(&ctx.device, &ctx.queue, &mut enc, &view, &scene);
+                ctx.queue.submit([enc.finish()]);
+            }
+            ctx.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            t0.elapsed().as_secs_f64() * 1000.0 / n as f64
+        };
+        run(16); // warm-up
+        run(frames)
+    };
+    for round in 0..3 {
+        let (with, without) = if round % 2 == 0 { (time(true), time(false)) } else { let n = time(false); (time(true), n) };
+        eprintln!("round {round}: overridden {with:.2} ms/frame, procedural {without:.2} ms/frame");
+    }
+}
+
 #[test]
 fn orm_mask_does_not_rewrite_occlusion() {
     let Some(ctx) = gpu() else { return };
