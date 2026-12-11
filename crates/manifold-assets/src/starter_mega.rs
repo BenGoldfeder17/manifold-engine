@@ -770,6 +770,7 @@ pub fn starter_physics_proving_grounds_blueprint() -> LevelBlueprint {
                     destructible: true,
                     explosive_radius: 0.0,
                     explosive_force: 0.0,
+                    ..ActorPhysicsDef::default()
                 },
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
@@ -794,6 +795,7 @@ pub fn starter_physics_proving_grounds_blueprint() -> LevelBlueprint {
                     destructible: true,
                     explosive_radius: 0.0,
                     explosive_force: 0.0,
+                    ..ActorPhysicsDef::default()
                 },
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
@@ -819,6 +821,7 @@ pub fn starter_physics_proving_grounds_blueprint() -> LevelBlueprint {
                     destructible: false,
                     explosive_radius: 0.0,
                     explosive_force: 0.0,
+                    ..ActorPhysicsDef::default()
                 },
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
@@ -844,6 +847,7 @@ pub fn starter_physics_proving_grounds_blueprint() -> LevelBlueprint {
                     destructible: true,
                     explosive_radius: 3.2,
                     explosive_force: 22.0,
+                    ..ActorPhysicsDef::default()
                 },
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
@@ -921,6 +925,7 @@ pub fn starter_physics_proving_grounds_blueprint() -> LevelBlueprint {
                     destructible: false,
                     explosive_radius: 0.0,
                     explosive_force: 0.0,
+                    ..ActorPhysicsDef::default()
                 },
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
@@ -980,6 +985,7 @@ pub fn starter_physics_proving_grounds_blueprint() -> LevelBlueprint {
                     destructible: false,
                     explosive_radius: 0.0,
                     explosive_force: 0.0,
+                    ..ActorPhysicsDef::default()
                 },
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
@@ -1022,6 +1028,7 @@ pub fn starter_physics_proving_grounds_blueprint() -> LevelBlueprint {
                     destructible: false,
                     explosive_radius: 0.0,
                     explosive_force: 0.0,
+                    ..ActorPhysicsDef::default()
                 },
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
@@ -1493,7 +1500,7 @@ pub fn starter_zen_garden_blueprint() -> LevelBlueprint {
             // Koi Pond Cloister
             BlueprintActorDef { id: "koi_lotus_1".into(), archetype: "prop".into(), room: "koi_pond_cloister".into(), x: 1.5, y: 3.2, yaw_deg: 0.0, z_offset: 0.0, scale: 1.1, mesh_asset: Some("lily_pad_rock".into()), audio_asset: None, tag: None, physics: ActorPhysicsDef::default(), pitch_deg: 0.0, roll_deg: 0.0, ..BlueprintActorDef::default() },
             BlueprintActorDef { id: "koi_bamboo".into(), archetype: "prop".into(), room: "koi_pond_cloister".into(), x: 3.8, y: 3.8, yaw_deg: 30.0, z_offset: 0.0, scale: 1.15, mesh_asset: Some("bamboo_grove".into()), audio_asset: None, tag: None, physics: ActorPhysicsDef::default(), pitch_deg: 0.0, roll_deg: 0.0, ..BlueprintActorDef::default() },
-            BlueprintActorDef { id: "koi_boat".into(), archetype: "prop".into(), room: "koi_pond_cloister".into(), x: 3.4, y: 1.8, yaw_deg: 140.0, z_offset: 0.15, scale: 0.85, mesh_asset: Some("sail_boat".into()), audio_asset: None, tag: None, physics: ActorPhysicsDef { mass: 8.0, restitution: 0.2, health: 0.0, destructible: false, explosive_radius: 0.0, explosive_force: 0.0 }, pitch_deg: 0.0, roll_deg: 0.0, ..BlueprintActorDef::default() },
+            BlueprintActorDef { id: "koi_boat".into(), archetype: "prop".into(), room: "koi_pond_cloister".into(), x: 3.4, y: 1.8, yaw_deg: 140.0, z_offset: 0.15, scale: 0.85, mesh_asset: Some("sail_boat".into()), audio_asset: None, tag: None, physics: ActorPhysicsDef { mass: 8.0, restitution: 0.2, health: 0.0, destructible: false, explosive_radius: 0.0, explosive_force: 0.0, ..ActorPhysicsDef::default() }, pitch_deg: 0.0, roll_deg: 0.0, ..BlueprintActorDef::default() },
         ],
         npcs: vec![
             BlueprintNpcDef {

@@ -2290,6 +2290,7 @@ pub fn starter_non_euclidean_blueprint() -> LevelBlueprint {
                     destructible: true,
                     explosive_radius: 0.0,
                     explosive_force: 0.0,
+                    ..ActorPhysicsDef::default()
                 },
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
@@ -2555,6 +2556,7 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                     destructible: true,
                     explosive_radius: 0.0,
                     explosive_force: 0.0,
+                    ..ActorPhysicsDef::default()
                 },
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
@@ -2613,6 +2615,7 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                     destructible: true,
                     explosive_radius: 2.0,
                     explosive_force: 10.0,
+                    ..ActorPhysicsDef::default()
                 },
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
@@ -2637,6 +2640,7 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                     destructible: true,
                     explosive_radius: 2.0,
                     explosive_force: 10.0,
+                    ..ActorPhysicsDef::default()
                 },
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
@@ -3882,6 +3886,7 @@ pub fn starter_industrial_warehouse_blueprint() -> LevelBlueprint {
                     destructible: true,
                     explosive_radius: 3.2,
                     explosive_force: 18.0,
+                    ..ActorPhysicsDef::default()
                 },
                 pitch_deg: 0.0,
                 roll_deg: 0.0,

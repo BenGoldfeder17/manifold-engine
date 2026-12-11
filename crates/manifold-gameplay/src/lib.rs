@@ -850,6 +850,62 @@ pub const DEFAULT_ACTOR_INTERACT_RADIUS: f32 = 1.65;
 /// direction and the direction from the eye to an NPC or actor for it to be the target.
 pub const INTERACT_GAZE_MAX_ANGLE: f32 = 0.6;
 
+/// Meshes whose actors are pushable by default (`ActorPhysicsDef::pushable` unset): a dynamic
+/// 15 kg body with restitution 0.28 (unless `mass` / `restitution` are set) that the player can
+/// shove and pick up.
+pub const DEFAULT_PUSHABLE_MESHES: &[&str] = &[
+    "cargo_crate",
+    "oil_drum",
+    "explosive_barrel",
+    "traffic_cone",
+    "wooden_pallet",
+];
+
+/// An actor's collider from `def.physics`: a box when `half_extents` is set, else a cylinder
+/// whose `radius` / `height` come from the keys when set and otherwise from the automatic rule
+/// (`0.20 * scale` clamped to `0.10..=0.34`; `target_h`, the mesh height times scale, clamped to
+/// `0.24..=1.35`). Bad values and keys the box makes moot are reported in `warnings`.
+fn actor_collider_shape(def: &ActorSpawnDef, target_h: f32, warnings: &mut Vec<String>) -> ColliderShape {
+    let p = &def.physics;
+    let positive = |v: f32| v.is_finite() && v > 0.0;
+    if p.half_extents != [0.0; 3] {
+        if p.half_extents.iter().all(|&v| positive(v)) {
+            if p.radius != 0.0 || p.height != 0.0 {
+                warnings.push(format!(
+                    "actor '{}': physics.radius and physics.height are ignored because \
+                     physics.half_extents is set",
+                    def.id
+                ));
+            }
+            return ColliderShape::Box {
+                half_extents: p.half_extents,
+            };
+        }
+        warnings.push(format!(
+            "actor '{}': physics.half_extents {:?} needs three positive numbers; using the \
+             automatic collider",
+            def.id, p.half_extents
+        ));
+    }
+    let mut key = |name: &str, v: f32, auto: f32| {
+        if v == 0.0 {
+            auto
+        } else if positive(v) {
+            v
+        } else {
+            warnings.push(format!(
+                "actor '{}': physics.{name} {v} is not a positive number; using the automatic \
+                 collider",
+                def.id
+            ));
+            auto
+        }
+    };
+    let radius = key("radius", p.radius, (0.20 * def.scale).clamp(0.10, 0.34));
+    let height = key("height", p.height, target_h.clamp(0.24, 1.35));
+    ColliderShape::Cylinder { radius, height }
+}
+
 /// What an interact press reaches: `GameSession::npcs[i]` or `GameSession::actors[i]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum InteractTarget {
@@ -1482,13 +1538,13 @@ impl GameSession {
             .floor
             .at(def.pose.x, def.pose.y);
         let mesh_str = def.mesh_asset.as_deref().unwrap_or("");
-        let is_pushable_mesh = matches!(
-            mesh_str,
-            "cargo_crate" | "oil_drum" | "explosive_barrel" | "traffic_cone" | "wooden_pallet"
-        );
+        // The list gives the default; `physics.pushable` decides only whether the player may
+        // shove or pick the body up (a listed mesh keeps its 15 kg body either way).
+        let listed = DEFAULT_PUSHABLE_MESHES.contains(&mesh_str);
+        let pushable = def.physics.pushable.unwrap_or(listed);
         let mass = if def.physics.mass > 0.0 {
             def.physics.mass
-        } else if is_pushable_mesh {
+        } else if listed || pushable {
             15.0
         } else if needs_dynamic_body {
             5.0
@@ -1497,7 +1553,7 @@ impl GameSession {
         };
         let rest = if def.physics.restitution > 0.0 {
             def.physics.restitution
-        } else if is_pushable_mesh {
+        } else if listed || pushable {
             0.28
         } else {
             0.15
@@ -1508,10 +1564,14 @@ impl GameSession {
             .and_then(|id| self.assets.mesh(id))
             .map(|m| m.target_height * def.scale)
             .unwrap_or(0.65);
-        let shape = ColliderShape::Cylinder {
-            radius: (0.20 * def.scale).clamp(0.10, 0.34),
-            height: target_h.clamp(0.24, 1.35),
-        };
+        let shape = actor_collider_shape(def, target_h, &mut self.setup_warnings);
+        if def.physics.pushable == Some(true) && actor.archetype == ActorArchetype::StalkerAi {
+            self.setup_warnings.push(format!(
+                "actor '{}': physics.pushable = true is ignored: a stalker always gets a static \
+                 hitbox",
+                def.id
+            ));
+        }
         let mut body = if mass > 0.0 && actor.archetype != ActorArchetype::StalkerAi {
             RigidBody::dynamic_prop(
                 0,
@@ -1531,6 +1591,9 @@ impl GameSession {
                 shape,
             )
         };
+        if def.physics.pushable == Some(false) {
+            body.can_be_pushed = false;
+        }
         // Pickups are walked over and collected, not bumped into.
         body.blocks_player = actor.tag.as_deref() != Some("pickup");
         actor.body_id = Some(self.physics.add_body(body));
@@ -1596,8 +1659,9 @@ impl GameSession {
 
     /// Spawn an actor from a spawn definition with everything a level actor gets: its physics body
     /// (collider that blocks the player unless tagged `pickup`, projectile hits, explosions; a
-    /// stalker's catch radius comes from it), dynamic for pushable meshes or a positive
-    /// `physics.mass`. (A level constraint naming its id makes the body dynamic, but constraints are
+    /// stalker's catch radius comes from it), dynamic for pushable meshes
+    /// ([`DEFAULT_PUSHABLE_MESHES`] or `physics.pushable = true`) or a positive `physics.mass`,
+    /// shaped by the `physics` collider keys (`radius`, `half_extents`, `height`). (A level constraint naming its id makes the body dynamic, but constraints are
     /// bound only when the session is built: none is created here.) Returns its index in `actors`.
     /// A def placed in a cell that does not exist adds a dead actor and a `setup_warnings` entry,
     /// as for level actors. The def is not added to `world.meta.actors`.

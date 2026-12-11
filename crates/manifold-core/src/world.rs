@@ -306,7 +306,18 @@ impl Default for SkySettings {
 }
 
 /// Optional declarative physics & combat parameters attached to an actor.
+///
+/// The collider keys (`radius`, `half_extents`, `height`, `pushable`) are opt-in: left at their
+/// defaults, the collider follows the automatic rule. Bad values (not finite, negative, a box with
+/// a zero side) are reported in the session's `setup_warnings` when the body is built, and the
+/// automatic value is used. Colliders are meant to fit within about one cell of the actor's
+/// cell: the player is tested against bodies up to one portal step away, a dynamic body only
+/// against the walls of its own cell, and rays and projectiles hit a body only inside its own
+/// cell. Interaction reach is measured from the actor's centre, not from its collider.
+///
+/// Unknown keys are an error when a blueprint or level is parsed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ActorPhysicsDef {
     /// Dynamic rigid-body mass in kg (`0.0` = static / kinematic collider or auto-inferred by mesh).
     #[serde(default)]
@@ -324,6 +335,30 @@ pub struct ActorPhysicsDef {
     pub explosive_radius: f32,
     #[serde(default)]
     pub explosive_force: f32,
+    /// Collider radius in cells (cylinder). `0.0` = automatic (`0.20 * scale`, clamped to
+    /// `0.10..=0.34`). Not multiplied by `scale`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub radius: f32,
+    /// Box collider half sizes in cells: `[along the actor's facing (yaw), across it, half height]`.
+    /// All zero = no box (the cylinder is used). When set, the box replaces the cylinder: the
+    /// player is pushed out of (and stands on) the box's footprint turned with the actor's yaw;
+    /// body-to-body contacts, the stalker catch and a dynamic body's contacts with walls use a circle
+    /// of the larger half size, and ray and projectile hits an axis-aligned square of it. Not
+    /// multiplied by `scale`.
+    #[serde(default, skip_serializing_if = "is_zero3")]
+    pub half_extents: [f32; 3],
+    /// Collider height in cells for the cylinder. `0.0` = automatic (mesh height x scale, clamped to
+    /// `0.24..=1.35`). Not multiplied by `scale`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub height: f32,
+    /// Whether the player can shove or pick up (gravity grabber) the body. `None` = automatic (the
+    /// meshes in `manifold_gameplay::DEFAULT_PUSHABLE_MESHES`); `Some(true)` = like those (a dynamic
+    /// 15 kg body, restitution 0.28, unless `mass` / `restitution` are set); `Some(false)` = never
+    /// shoved or picked up; a listed mesh keeps its 15 kg dynamic body (it falls, blasts move it).
+    /// Ignored for stalker actors (archetype `stalker_ai`, `hostile` or `enemy`), which always get a
+    /// static hitbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pushable: Option<bool>,
 }
 
 /// Declarative actor placement stored in level metadata / blueprints for gameplay instantiation.
@@ -380,6 +415,10 @@ pub struct ActorSpawnDef {
 
 fn is_zero(v: &f32) -> bool {
     *v == 0.0
+}
+
+fn is_zero3(v: &[f32; 3]) -> bool {
+    v.iter().all(|c| *c == 0.0)
 }
 
 fn default_scale() -> f32 {
