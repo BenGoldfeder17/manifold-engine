@@ -561,6 +561,10 @@ pub struct Actor {
     pub patrol_steps: u32,
     /// Seconds the stalker has not moved while trying to (AI state).
     pub stuck_secs: f32,
+    /// Doors of the current cell (bit `e` for edge `e`) a stalker heading for a goal got stuck
+    /// trying to reach for 1 s (AI state): the door choice skips them while another door leads
+    /// toward the goal. Cleared when it changes cell, and when every such door is in it.
+    pub blocked_doors: u8,
     /// Pitch and roll of the mesh after `pose.yaw` (from `ActorSpawnDef::pitch` / `roll`).
     /// Visual only: the physics body does not tilt.
     pub tilt: MeshTilt,
@@ -724,8 +728,10 @@ fn yaw_tilt_of_axes(fwd: [f32; 3], left: [f32; 3], up: [f32; 3]) -> (f32, MeshTi
 /// door). Into the goal cell itself `can_walk_past_props` is used instead, so a player standing
 /// beside a desk or rack, or an investigated cell holding one, is still reached (the stalker moves
 /// with `try_move`, which decides whether it fits past the prop). On its way through, the route
-/// goes round prop cells: it steers straight at the next door and does not walk round a prop
-/// inside a cell. `goal = None` (patrol) never enters such a cell.
+/// goes round prop cells: it steers straight at the next door; inside a prop cell, a door it
+/// cannot reach past the prop is given up after 1 s for the next best one
+/// ([`Actor::blocked_doors`]), and it does not walk round a prop to reach a player in the same
+/// cell. `goal = None` (patrol) never enters such a cell.
 fn stalker_can_step(world: &World, cell: CellId, e: u8, goal: Option<CellId>) -> bool {
     let edge = &world.cell(cell).edges[e as usize];
     pass_walk(edge)
@@ -877,6 +883,7 @@ impl Actor {
             patrol_from: None,
             patrol_steps: 0,
             stuck_secs: 0.0,
+            blocked_doors: 0,
             anim_clip: None,
             tilt: MeshTilt::new(def.pitch, def.roll),
             view_model: None,
@@ -4492,7 +4499,11 @@ impl GameSession {
                         &stalker_fields[stalker_fields.len() - 1].1
                     }
                 };
+                // The best door, preferring one not given up (`blocked_doors`); ties go to the
+                // lowest edge, so with an empty mask the choice is the plain best door.
                 let mut best_d = u32::MAX;
+                let mut best_free = u32::MAX;
+                let mut free_edge = None;
                 for e in 0..4u8 {
                     let edge = &self.world.cell(here).edges[e as usize];
                     if stalker_can_step(&self.world, here, e, Some(goal)) {
@@ -4501,7 +4512,16 @@ impl GameSession {
                             best_d = nd;
                             chosen_edge = Some(e);
                         }
+                        if actor.blocked_doors & (1 << e) == 0 && nd < best_free {
+                            best_free = nd;
+                            free_edge = Some(e);
+                        }
                     }
+                }
+                if free_edge.is_some() {
+                    chosen_edge = free_edge;
+                } else if best_d != u32::MAX {
+                    actor.blocked_doors = 0; // every way on is masked: try them again in turn
                 }
                 match chosen_edge {
                     Some(e) => target_xy = Some(door_point(e)),
@@ -4576,13 +4596,23 @@ impl GameSession {
                         if actor.ai_state == AiBehaviorState::Patrol { came_by } else { None };
                     actor.patrol_steps = actor.patrol_steps.wrapping_add(1);
                     actor.stuck_secs = 0.0;
+                    actor.blocked_doors = 0;
                 } else if ai_speed > 0.0
                     && (mv.p[0] - old.x).hypot(mv.p[1] - old.y) < 1.0e-4
                 {
                     actor.stuck_secs += dt;
                     if actor.stuck_secs >= 1.0 {
-                        // Re-pick: a patroller takes the next hash that names another door, if
-                        // its cell has one (a fixed number of tries; deterministic).
+                        // Re-pick. Heading for a goal (Chase, Investigate, omniscient): give up
+                        // the door it was steering at (a prop in this cell stands between them)
+                        // and take the next best one. A patroller takes the next hash that names
+                        // another door, if its cell has one (a fixed number of tries;
+                        // deterministic).
+                        if (actor.ai_state != AiBehaviorState::Patrol || omniscient)
+                            && goal_cell.is_some()
+                            && let Some(e) = chosen_edge
+                        {
+                            actor.blocked_doors |= 1 << e;
+                        }
                         actor.patrol_steps = actor.patrol_steps.wrapping_add(1);
                         if actor.ai_state == AiBehaviorState::Patrol && !omniscient {
                             for _ in 0..16 {
