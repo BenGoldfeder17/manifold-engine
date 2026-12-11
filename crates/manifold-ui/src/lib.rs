@@ -269,7 +269,7 @@ pub enum UiCustomElement {
 }
 
 /// Complete gameplay telemetry rendered by [`UiController::render_rgba`].
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct UiRenderContext {
     pub profile: PostProfile,
     pub game_status: GameStatus,
@@ -389,6 +389,18 @@ impl Rect {
             && px <= (self.x + self.w) as f32
             && py <= (self.y + self.h) as f32
     }
+
+    /// The bounding rectangle of both, or the one that exists.
+    fn union_of(a: Option<Rect>, b: Option<Rect>) -> Option<Rect> {
+        match (a, b) {
+            (Some(a), Some(b)) => {
+                let (x0, y0) = (a.x.min(b.x), a.y.min(b.y));
+                let (x1, y1) = ((a.x + a.w).max(b.x + b.w), (a.y + a.h).max(b.y + b.h));
+                Some(Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
+            }
+            (a, b) => a.or(b),
+        }
+    }
 }
 
 /// Interactive keyboard/gamepad/mouse UI state machine and RGBA8 glassmorphic overlay painter.
@@ -410,15 +422,34 @@ pub struct UiController {
     dragging_slider: Option<(usize, i32, i32)>,
     overlay_cache: Option<OverlayCache>,
     overlay_redraws: u64,
+    overlay_partial_redraws: u64,
 }
 
-/// Last overlay drawn by [`UiController::render_rgba_cached`] and what it was drawn from.
+/// Last overlay drawn by [`UiController::render_rgba_cached`] and what it was drawn from. The
+/// rectangles of its regions are measured again from `ctx` when needed.
 #[derive(Clone, Debug)]
 struct OverlayCache {
-    key: u64,
+    ctx: UiRenderContext,
+    ui: OverlayUiState,
     w: u32,
     h: u32,
     rgba: Vec<u8>,
+    /// Number of changes so far ([`UiController::overlay_revision`]).
+    revision: u64,
+    /// Rectangles changed by the last change, `None` = everything.
+    dirty: Option<Vec<[u32; 4]>>,
+}
+
+/// The [`UiController`] state the overlay is drawn from, besides the context and the size.
+#[derive(Clone, Debug)]
+struct OverlayUiState {
+    screen: UiScreen,
+    selected: usize,
+    codex_tab: usize,
+    codex_scroll: usize,
+    dialogue_selected: usize,
+    level_scroll: usize,
+    control_rows: Vec<(String, String)>,
 }
 
 /// Rows of the Level Manager list visible at once; longer playlists scroll.
@@ -941,14 +972,22 @@ impl UiController {
         if w < 160 || h < 120 {
             return c.rgba;
         }
-        let s = ui_scale(h);
+        self.draw_all(&mut c, ctx, ui_scale(h));
+        c.rgba
+    }
+
+    /// The whole overlay drawing sequence of [`UiController::render_rgba`]: HUD, game elements,
+    /// prompt or dialogue, status panel, menu veil and menu. Under a clip it redraws exactly the
+    /// clipped pixels of a full render.
+    fn draw_all(&self, c: &mut UiCanvas, ctx: &UiRenderContext, s: i32) {
+        let (w, h) = (c.width, c.height);
 
         // 1. In-Game Glassmorphic HUD (Compass, Objective Card, Live Minimap, Reticle, Vitals, Plasma/Quest Dock)
-        draw_ingame_hud(&mut c, ctx, s);
+        draw_ingame_hud(c, ctx, s);
 
         // 1b. Game-defined HUD elements, over the built-in HUD and under dialogue and menus.
         for el in &ctx.custom {
-            draw_custom_element(&mut c, el, s);
+            draw_custom_element(c, el, s);
         }
 
         // 2. Contextual Interaction Prompt OR Interactive Branching NPC Dialogue Modal
@@ -957,13 +996,13 @@ impl UiController {
                 let sel = self
                     .dialogue_selected
                     .min(tree.choices.len().saturating_sub(1));
-                draw_branching_dialogue(&mut c, tree, sel, s);
+                draw_branching_dialogue(c, tree, sel, s);
             } else if let Some((speaker, body)) = &ctx.dialogue {
-                draw_simple_dialogue(&mut c, speaker, body, s);
+                draw_simple_dialogue(c, speaker, body, s);
             } else if let Some(prompt) = &ctx.nearby_prompt
                 && ctx.panels.interact_prompt
             {
-                draw_interact_prompt(&mut c, prompt, s);
+                draw_interact_prompt(c, prompt, s);
             }
 
             // Victory or GameOver full-screen glass banner: the game's text, else the built-in one,
@@ -975,7 +1014,7 @@ impl UiController {
                     "EXIT PORTAL REACHED · PRESS [ESC] FOR MENU"
                 };
                 let (heading, sub) = status_modal_text(&ctx.victory_text, "SECTOR CLEARED", sub);
-                draw_status_modal(&mut c, heading, sub, [52, 224, 156], s);
+                draw_status_modal(c, heading, sub, [52, 224, 156], s);
             } else if ctx.panels.status_modal && ctx.game_status == GameStatus::GameOver {
                 let sub = if ctx.has_level_manager {
                     "OPERATOR INCAPACITATED · PRESS [F9] RESTORE CHECKPOINT OR [ESC] FOR MENU"
@@ -983,7 +1022,7 @@ impl UiController {
                     "OPERATOR INCAPACITATED · PRESS [ESC] FOR MENU"
                 };
                 let (heading, sub) = status_modal_text(&ctx.game_over_text, "SIGNAL LOST", sub);
-                draw_status_modal(&mut c, heading, sub, [242, 74, 86], s);
+                draw_status_modal(c, heading, sub, [242, 74, 86], s);
             }
         }
 
@@ -992,55 +1031,459 @@ impl UiController {
             // Soft obsidian gradient veil letting ray-traced lighting breathe behind the UI
             c.fill_vgrad_rect(0, 0, w as i32, h as i32, [4, 8, 16, 178], [6, 10, 18, 206]);
             match self.screen {
-                UiScreen::PauseMenu => draw_pause_menu(&mut c, ctx, self.selected, s),
+                UiScreen::PauseMenu => draw_pause_menu(c, ctx, self.selected, s),
                 UiScreen::Codex => {
-                    draw_codex_screen(&mut c, ctx, self.codex_tab, self.selected, self.codex_scroll, s)
+                    draw_codex_screen(c, ctx, self.codex_tab, self.selected, self.codex_scroll, s)
                 }
                 UiScreen::LevelSelect => {
-                    draw_level_select(&mut c, ctx, self.selected, self.level_scroll, s)
+                    draw_level_select(c, ctx, self.selected, self.level_scroll, s)
                 }
-                UiScreen::Settings => draw_settings_menu(&mut c, &ctx.settings, self.selected, s),
-                UiScreen::Controls => draw_controls_inspector(&mut c, ctx, &self.control_rows, s),
+                UiScreen::Settings => draw_settings_menu(c, &ctx.settings, self.selected, s),
+                UiScreen::Controls => draw_controls_inspector(c, ctx, &self.control_rows, s),
                 UiScreen::InGame => {}
             }
         }
-
-        c.rgba
     }
 
-    /// Like [`UiController::render_rgba`], but returns the previous overlay when nothing that
-    /// affects it (the context, the screen, the selection, the size) has changed since the
-    /// last call. A paused menu or an idle HUD then costs a hash instead of a redraw.
+    /// Like [`UiController::render_rgba`], but keeps the overlay between calls and redraws only
+    /// what changed since the last call (the result is always byte-identical to
+    /// [`UiController::render_rgba`]):
+    ///
+    /// - nothing, when nothing that is drawn changed: `status_line` is never drawn, the menus'
+    ///   lists and settings are not drawn in game, and panels that are switched off draw nothing;
+    /// - only the changed rectangles, when only fast-changing HUD values changed: the heading,
+    ///   the radar, the FPS and BGM pills, the crosshair and hitmarker, the vitals card, the
+    ///   weapon dock, the camcorder timecode, or a game element (the number of elements
+    ///   unchanged). With a menu open only the radar and the pills count as fast, since the menus
+    ///   show the rest. Each rectangle is cleared and the whole drawing sequence (HUD, game
+    ///   elements, dialogue, panels, menu) is drawn again clipped to it;
+    /// - everything, for any other change: messages, prompts, dialogue, titles, quests, panel
+    ///   switches, the open screen and its selection, the size.
+    ///
+    /// [`UiController::overlay_revision`] and [`UiController::overlay_dirty_rects`] describe the
+    /// last change, so a renderer can upload only that (`FrameScene::hud_overlay_revision`).
     pub fn render_rgba_cached(&mut self, ctx: &UiRenderContext, w: u32, h: u32) -> &[u8] {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        format!("{ctx:?}").hash(&mut hasher);
-        (
-            self.screen as u8,
-            self.selected,
-            self.codex_tab,
-            self.dialogue_selected,
-            self.level_scroll,
-            &self.control_rows,
-        )
-            .hash(&mut hasher);
-        let key = hasher.finish();
-        let hit = self
-            .overlay_cache
-            .as_ref()
-            .is_some_and(|c| c.key == key && c.w == w && c.h == h);
-        if !hit {
-            let rgba = self.render_rgba(ctx, w, h);
-            self.overlay_redraws += 1;
-            self.overlay_cache = Some(OverlayCache { key, w, h, rgba });
+        let change = match &self.overlay_cache {
+            Some(cache) if cache.w == w && cache.h == h && self.ui_state_is(&cache.ui) => {
+                overlay_change(&cache.ctx, ctx, self.screen == UiScreen::InGame)
+            }
+            _ => OverlayChange::Full,
+        };
+        match change {
+            OverlayChange::None => {}
+            // Below this size `render_rgba` draws nothing.
+            OverlayChange::Partial(dirty) if w >= 160 && h >= 120 => self.redraw_partial(ctx, &dirty),
+            _ => self.redraw_full(ctx, w, h),
         }
         &self.overlay_cache.as_ref().expect("overlay cache was just filled").rgba
     }
 
-    /// How many times [`UiController::render_rgba_cached`] actually redrew the overlay.
+    fn redraw_full(&mut self, ctx: &UiRenderContext, w: u32, h: u32) {
+        let revision = self.overlay_revision() + 1;
+        let mut buf = self.overlay_cache.take().map(|c| c.rgba).unwrap_or_default();
+        buf.clear();
+        let mut c = UiCanvas::from_rgba(w, h, buf);
+        if w >= 160 && h >= 120 {
+            self.draw_all(&mut c, ctx, ui_scale(h));
+        }
+        self.overlay_redraws += 1;
+        self.overlay_cache = Some(OverlayCache {
+            ctx: ctx.clone(),
+            ui: self.ui_state(),
+            w,
+            h,
+            rgba: c.rgba,
+            revision,
+            dirty: None,
+        });
+    }
+
+    /// Clear and redraw the rectangles of the regions in `dirty`, each as old rectangle (from the
+    /// cached context) united with new rectangle. Regions that draw nothing in either context
+    /// (hidden panels) cost nothing: no redraw, no new revision.
+    fn redraw_partial(&mut self, ctx: &UiRenderContext, dirty: &DirtyRegions) {
+        let Some(mut cache) = self.overlay_cache.take() else {
+            return;
+        };
+        let (w, h, s) = (cache.w as i32, cache.h as i32, ui_scale(cache.h));
+        let mut rects: Vec<Rect> = Vec::new();
+        for region in HudRegion::ALL {
+            if dirty.regions[region as usize]
+                && let Some(r) = Rect::union_of(region.rect(&cache.ctx, w, h, s), region.rect(ctx, w, h, s))
+            {
+                rects.push(r);
+            }
+        }
+        for &i in &dirty.custom {
+            let old = custom_element_rect(&cache.ctx.custom[i], w, h, s);
+            if let Some(r) = Rect::union_of(old, custom_element_rect(&ctx.custom[i], w, h, s)) {
+                rects.push(r);
+            }
+        }
+        if rects.is_empty() {
+            self.overlay_cache = Some(cache);
+            return;
+        }
+        let mut c = UiCanvas::from_rgba(cache.w, cache.h, std::mem::take(&mut cache.rgba));
+        for r in &rects {
+            for y in r.y..r.y + r.h {
+                let start = ((y * w + r.x) * 4) as usize;
+                c.rgba[start..start + (r.w * 4) as usize].fill(0);
+            }
+            c.set_clip(Some([r.x, r.y, r.w, r.h]));
+            self.draw_all(&mut c, ctx, s);
+        }
+        cache.rgba = c.rgba;
+        cache.ctx = ctx.clone();
+        cache.revision += 1;
+        cache.dirty = Some(rects.iter().map(|r| [r.x as u32, r.y as u32, r.w as u32, r.h as u32]).collect());
+        self.overlay_partial_redraws += 1;
+        self.overlay_cache = Some(cache);
+    }
+
+    fn ui_state(&self) -> OverlayUiState {
+        OverlayUiState {
+            screen: self.screen,
+            selected: self.selected,
+            codex_tab: self.codex_tab,
+            codex_scroll: self.codex_scroll,
+            dialogue_selected: self.dialogue_selected,
+            level_scroll: self.level_scroll,
+            control_rows: self.control_rows.clone(),
+        }
+    }
+
+    fn ui_state_is(&self, st: &OverlayUiState) -> bool {
+        st.screen == self.screen
+            && st.selected == self.selected
+            && st.codex_tab == self.codex_tab
+            && st.codex_scroll == self.codex_scroll
+            && st.dialogue_selected == self.dialogue_selected
+            && st.level_scroll == self.level_scroll
+            && st.control_rows == self.control_rows
+    }
+
+    /// How many times [`UiController::render_rgba_cached`] redrew the whole overlay (partial
+    /// redraws are counted by [`UiController::overlay_partial_redraw_count`]).
     pub fn overlay_redraw_count(&self) -> u64 {
         self.overlay_redraws
     }
+
+    /// How many times [`UiController::render_rgba_cached`] redrew only changed rectangles.
+    pub fn overlay_partial_redraw_count(&self) -> u64 {
+        self.overlay_partial_redraws
+    }
+
+    /// Number of times the cached overlay changed (full or partial redraw); `0` before the
+    /// first [`UiController::render_rgba_cached`]. A renderer that remembers the revision it
+    /// uploaded last can skip an unchanged overlay (`FrameScene::hud_overlay_revision`).
+    pub fn overlay_revision(&self) -> u64 {
+        self.overlay_cache.as_ref().map_or(0, |c| c.revision)
+    }
+
+    /// Rectangles `[x, y, w, h]` (inside the overlay) changed by the last change, from revision
+    /// `overlay_revision() - 1` to `overlay_revision()`: `None` = the whole overlay.
+    pub fn overlay_dirty_rects(&self) -> Option<&[[u32; 4]]> {
+        self.overlay_cache.as_ref().and_then(|c| c.dirty.as_deref())
+    }
+
+    /// The overlay from the last [`UiController::render_rgba_cached`] call.
+    pub fn cached_overlay(&self) -> Option<&[u8]> {
+        self.overlay_cache.as_ref().map(|c| c.rgba.as_slice())
+    }
+}
+
+/// What [`UiController::render_rgba_cached`] must redraw for a new context.
+enum OverlayChange {
+    /// Nothing that is drawn changed.
+    None,
+    /// Only these regions' fast fields changed.
+    Partial(DirtyRegions),
+    Full,
+}
+
+/// Regions whose fast fields changed: `regions[HudRegion as usize]`, and the indices of the
+/// changed game elements.
+struct DirtyRegions {
+    regions: [bool; HudRegion::ALL.len()],
+    custom: Vec<usize>,
+}
+
+/// HUD parts whose values change from frame to frame and that are redrawn on their own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HudRegion {
+    Camcorder,
+    Compass,
+    RightColumn,
+    Crosshair,
+    Vitals,
+    WeaponDock,
+}
+
+impl HudRegion {
+    const ALL: [HudRegion; 6] = [
+        HudRegion::Camcorder,
+        HudRegion::Compass,
+        HudRegion::RightColumn,
+        HudRegion::Crosshair,
+        HudRegion::Vitals,
+        HudRegion::WeaponDock,
+    ];
+
+    /// The region's rectangle on a `w x h` overlay, `None` when it draws nothing.
+    fn rect(self, ctx: &UiRenderContext, w: i32, h: i32, s: i32) -> Option<Rect> {
+        match self {
+            HudRegion::Camcorder => camcorder_rect(ctx, w, h, s),
+            HudRegion::Compass => compass_rect(ctx, w, h, s),
+            HudRegion::RightColumn => right_column_rect(ctx, w, h, s),
+            HudRegion::Crosshair => crosshair_rect(ctx, w, h, s),
+            HudRegion::Vitals => vitals_rect(ctx, w, h, s),
+            HudRegion::WeaponDock => weapon_dock_rect(ctx, w, h, s),
+        }
+    }
+}
+
+/// Floats are compared bit for bit: a NaN from a game still hits the cache, and `-0.0` (which
+/// can print as `-0`) is a change.
+fn same_f32(a: f32, b: f32) -> bool {
+    a.to_bits() == b.to_bits()
+}
+
+fn same_opt_f32(a: Option<f32>, b: Option<f32>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => same_f32(a, b),
+        (a, b) => a.is_none() && b.is_none(),
+    }
+}
+
+fn same_minimap(a: &Option<UiMinimapSnapshot>, b: &Option<UiMinimapSnapshot>) -> bool {
+    let (Some(a), Some(b)) = (a, b) else {
+        return a.is_none() && b.is_none();
+    };
+    let UiMinimapSnapshot { cells, dots, player_yaw, mirrored } = a;
+    same_f32(*player_yaw, b.player_yaw)
+        && *mirrored == b.mirrored
+        && cells.len() == b.cells.len()
+        && dots.len() == b.dots.len()
+        && cells.iter().zip(&b.cells).all(|(p, q)| {
+            let UiMinimapCell { dx, dy, is_exit, is_open_sky } = p;
+            same_f32(*dx, q.dx) && same_f32(*dy, q.dy) && *is_exit == q.is_exit && *is_open_sky == q.is_open_sky
+        })
+        && dots.iter().zip(&b.dots).all(|(p, q)| {
+            let UiMinimapDot { dx, dy, color, is_quest } = p;
+            same_f32(*dx, q.dx) && same_f32(*dy, q.dy) && *color == q.color && *is_quest == q.is_quest
+        })
+}
+
+fn same_npcs(a: &[UiNpcSummary], b: &[UiNpcSummary]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(p, q)| {
+            let UiNpcSummary {
+                id,
+                name,
+                title,
+                faction,
+                role_label,
+                disposition_label,
+                disposition_color,
+                portrait_color,
+                behavior_label,
+                distance_cells,
+                talked,
+                has_quest,
+            } = p;
+            *id == q.id
+                && *name == q.name
+                && *title == q.title
+                && *faction == q.faction
+                && *role_label == q.role_label
+                && *disposition_label == q.disposition_label
+                && *disposition_color == q.disposition_color
+                && *portrait_color == q.portrait_color
+                && *behavior_label == q.behavior_label
+                && same_opt_f32(*distance_cells, q.distance_cells)
+                && *talked == q.talked
+                && *has_quest == q.has_quest
+        })
+}
+
+fn same_settings(a: &UiSettingsSnapshot, b: &UiSettingsSnapshot) -> bool {
+    let UiSettingsSnapshot {
+        bus_volumes,
+        ray_quality_label,
+        upscaler_label,
+        preset_label,
+        debug_view_label,
+        post_profile_label,
+        show_minimap,
+        show_telemetry,
+    } = a;
+    bus_volumes.iter().zip(&b.bus_volumes).all(|(x, y)| same_f32(*x, *y))
+        && *ray_quality_label == b.ray_quality_label
+        && *upscaler_label == b.upscaler_label
+        && *preset_label == b.preset_label
+        && *debug_view_label == b.debug_view_label
+        && *post_profile_label == b.post_profile_label
+        && *show_minimap == b.show_minimap
+        && *show_telemetry == b.show_telemetry
+}
+
+fn same_custom(a: &UiCustomElement, b: &UiCustomElement) -> bool {
+    use UiCustomElement as E;
+    let same2 = |p: &[f32; 2], q: &[f32; 2]| same_f32(p[0], q[0]) && same_f32(p[1], q[1]);
+    match (a, b) {
+        (
+            E::Label { anchor, offset, text, color, scale },
+            E::Label { anchor: anchor2, offset: offset2, text: text2, color: color2, scale: scale2 },
+        ) => anchor == anchor2 && same2(offset, offset2) && text == text2 && color == color2 && same_f32(*scale, *scale2),
+        (
+            E::Bar { anchor, offset, width, label, fraction, color },
+            E::Bar { anchor: anchor2, offset: offset2, width: width2, label: label2, fraction: fraction2, color: color2 },
+        ) => {
+            anchor == anchor2
+                && same2(offset, offset2)
+                && same_f32(*width, *width2)
+                && label == label2
+                && same_f32(*fraction, *fraction2)
+                && color == color2
+        }
+        (
+            E::Counter { anchor, offset, label, value, color },
+            E::Counter { anchor: anchor2, offset: offset2, label: label2, value: value2, color: color2 },
+        ) => anchor == anchor2 && same2(offset, offset2) && label == label2 && value == value2 && color == color2,
+        (
+            E::Banner { text, subtitle, color },
+            E::Banner { text: text2, subtitle: subtitle2, color: color2 },
+        ) => text == text2 && subtitle == subtitle2 && color == color2,
+        _ => false,
+    }
+}
+
+/// Classify the change from `old` to `new` (same size and UI state) for
+/// [`UiController::render_rgba_cached`]. `in_game`: no menu is open.
+fn overlay_change(old: &UiRenderContext, new: &UiRenderContext, in_game: bool) -> OverlayChange {
+    // Every field is named, so that a new one cannot be left out of this classification.
+    let UiRenderContext {
+        profile,
+        game_status,
+        title,
+        objective,
+        status_line: _, // never drawn
+        message,
+        dialogue,
+        dialogue_tree,
+        nearby_prompt,
+        npcs,
+        quests,
+        minimap,
+        health,
+        max_health,
+        stamina,
+        battery,
+        ammo,
+        max_ammo,
+        weapon_label,
+        reserve_ammo,
+        reserve_infinite,
+        reload_progress,
+        grounded,
+        crouched,
+        mirrored,
+        flashlight_on,
+        player_yaw,
+        hitmarker_alpha,
+        fps,
+        items,
+        active_music,
+        elapsed_secs,
+        crosshair,
+        panels,
+        game_over_text,
+        victory_text,
+        has_level_manager,
+        levels,
+        settings,
+        asset_stats,
+        custom,
+    } = new;
+    let slow = *profile != old.profile
+        || *game_status != old.game_status
+        || *title != old.title
+        || *objective != old.objective
+        || *message != old.message
+        || *dialogue != old.dialogue
+        || *dialogue_tree != old.dialogue_tree
+        || *nearby_prompt != old.nearby_prompt
+        || *quests != old.quests
+        || *mirrored != old.mirrored
+        || *crosshair != old.crosshair
+        || *panels != old.panels
+        || *game_over_text != old.game_over_text
+        || *victory_text != old.victory_text
+        || *has_level_manager != old.has_level_manager
+        || settings.show_minimap != old.settings.show_minimap
+        || settings.show_telemetry != old.settings.show_telemetry
+        || custom.len() != old.custom.len();
+    if slow {
+        return OverlayChange::Full;
+    }
+
+    let mut regions = [false; HudRegion::ALL.len()];
+    let mut mark = |region: HudRegion, changed: bool| regions[region as usize] |= changed;
+    mark(HudRegion::Compass, !same_f32(*player_yaw, old.player_yaw));
+    mark(
+        HudRegion::RightColumn,
+        !same_minimap(minimap, &old.minimap) || !same_f32(*fps, old.fps) || *active_music != old.active_music,
+    );
+    mark(
+        HudRegion::Vitals,
+        !same_f32(*health, old.health)
+            || !same_f32(*max_health, old.max_health)
+            || !same_f32(*stamina, old.stamina)
+            || !same_f32(*battery, old.battery)
+            || *flashlight_on != old.flashlight_on
+            || *crouched != old.crouched
+            || *grounded != old.grounded,
+    );
+    mark(
+        HudRegion::Crosshair,
+        *grounded != old.grounded || !same_f32(*hitmarker_alpha, old.hitmarker_alpha),
+    );
+    mark(
+        HudRegion::WeaponDock,
+        *ammo != old.ammo
+            || *max_ammo != old.max_ammo
+            || *weapon_label != old.weapon_label
+            || *reserve_ammo != old.reserve_ammo
+            || *reserve_infinite != old.reserve_infinite
+            || !same_opt_f32(*reload_progress, old.reload_progress)
+            || *items != old.items
+            || npcs.len() != old.npcs.len(),
+    );
+    // Drawn only in the camcorder badge (no region without `RetroCamcorder`) and the pause panel.
+    mark(HudRegion::Camcorder, !same_f32(*elapsed_secs, old.elapsed_secs));
+    let changed_custom: Vec<usize> =
+        (0..custom.len()).filter(|&i| !same_custom(&custom[i], &old.custom[i])).collect();
+
+    if !in_game {
+        // The menus show the health, the elapsed time, the items, the quests and NPCs, the
+        // levels, the settings and the asset statistics; under a menu only the radar and the
+        // pills, which no menu shows, are redrawn on their own.
+        let menu_only = *levels != old.levels
+            || *asset_stats != old.asset_stats
+            || !same_npcs(npcs, &old.npcs)
+            || !same_settings(settings, &old.settings);
+        let hud_only = HudRegion::ALL
+            .iter()
+            .any(|&r| r != HudRegion::RightColumn && regions[r as usize]);
+        if menu_only || hud_only || !changed_custom.is_empty() {
+            return OverlayChange::Full;
+        }
+    }
+    if changed_custom.is_empty() && !regions.contains(&true) {
+        return OverlayChange::None;
+    }
+    OverlayChange::Partial(DirtyRegions { regions, custom: changed_custom })
 }
 
 #[inline]
@@ -1072,9 +1515,70 @@ fn weapon_dock_text(ctx: &UiRenderContext) -> (String, Option<String>) {
     (main, side)
 }
 
+/// The built-in HUD, one panel after the other. Each panel function checks on its own whether
+/// it is drawn, so that its `*_rect` (the bounds it paints, for partial redraws) agrees with it.
 fn draw_ingame_hud(c: &mut UiCanvas, ctx: &UiRenderContext, s: i32) {
+    draw_title_card(c, ctx, s);
+    draw_compass(c, ctx, s);
+    draw_right_column(c, ctx, s);
+    draw_crosshair(c, ctx, s);
+    draw_vitals(c, ctx, s);
+    draw_weapon_dock(c, ctx, s);
+    if ctx.panels.messages && !hud_in_dialogue(ctx) {
+        let w = c.width as i32;
+        draw_toast(c, ctx, w, 10 * s, s);
+    }
+}
+
+/// Bottom combat docks and the centre toast are hidden while a dialogue is open, so the
+/// dialogue card frames the NPC cleanly with zero overlap.
+fn hud_in_dialogue(ctx: &UiRenderContext) -> bool {
+    ctx.dialogue_tree.is_some() || ctx.dialogue.is_some()
+}
+
+/// Bounds of everything `draw` paints on a `w x h` overlay (clamped to it), `None` when it
+/// paints nothing. Measured by running the drawing code on a recording canvas, so the bounds
+/// cannot drift from what is drawn.
+fn painted_rect(w: i32, h: i32, draw: impl FnOnce(&mut UiCanvas)) -> Option<Rect> {
+    let mut c = UiCanvas::recorder(w.max(0) as u32, h.max(0) as u32);
+    draw(&mut c);
+    c.recorded().map(|[x0, y0, x1, y1]| Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
+}
+
+/// The camcorder badge with its timecode (`RetroCamcorder` only; the title card is not a fast
+/// region).
+fn camcorder_rect(ctx: &UiRenderContext, w: i32, h: i32, s: i32) -> Option<Rect> {
+    if ctx.profile != PostProfile::RetroCamcorder {
+        return None;
+    }
+    painted_rect(w, h, |c| draw_title_card(c, ctx, s))
+}
+
+fn compass_rect(ctx: &UiRenderContext, w: i32, h: i32, s: i32) -> Option<Rect> {
+    painted_rect(w, h, |c| draw_compass(c, ctx, s))
+}
+
+/// Radar and the BGM / FPS pills under it.
+fn right_column_rect(ctx: &UiRenderContext, w: i32, h: i32, s: i32) -> Option<Rect> {
+    painted_rect(w, h, |c| draw_right_column(c, ctx, s))
+}
+
+/// Reticle and hitmarker arms.
+fn crosshair_rect(ctx: &UiRenderContext, w: i32, h: i32, s: i32) -> Option<Rect> {
+    painted_rect(w, h, |c| draw_crosshair(c, ctx, s))
+}
+
+fn vitals_rect(ctx: &UiRenderContext, w: i32, h: i32, s: i32) -> Option<Rect> {
+    painted_rect(w, h, |c| draw_vitals(c, ctx, s))
+}
+
+fn weapon_dock_rect(ctx: &UiRenderContext, w: i32, h: i32, s: i32) -> Option<Rect> {
+    painted_rect(w, h, |c| draw_weapon_dock(c, ctx, s))
+}
+
+/// Title / objective card, or the camcorder badge in its place.
+fn draw_title_card(c: &mut UiCanvas, ctx: &UiRenderContext, s: i32) {
     let w = c.width as i32;
-    let h = c.height as i32;
     let pad = 10 * s;
     let sub_s = (s - 1).max(1);
 
@@ -1117,11 +1621,23 @@ fn draw_ingame_hud(c: &mut UiCanvas, ctx: &UiRenderContext, s: i32) {
             c.draw_text_crisp(pad + 10 * s, pad + 17 * s, &obj_t, sub_s, [132, 224, 255, 235], true);
         }
     }
+}
+
+fn draw_compass(c: &mut UiCanvas, ctx: &UiRenderContext, s: i32) {
+    let w = c.width as i32;
+    let pad = 10 * s;
 
     // Top-Center Smooth Cardinal Compass Strip (only when screen is wide enough)
     if w >= 560 && ctx.panels.compass {
         draw_compass_strip(c, w / 2, pad, (130 * s).min(w / 4), 16 * s, ctx.player_yaw, ctx.mirrored, s);
     }
+}
+
+fn draw_right_column(c: &mut UiCanvas, ctx: &UiRenderContext, s: i32) {
+    let w = c.width as i32;
+    let h = c.height as i32;
+    let pad = 10 * s;
+    let sub_s = (s - 1).max(1);
 
     // Top-Right Portal-Aware Minimap Radar & BGM / Telemetry Chips
     let mut right_cursor_y = pad;
@@ -1166,6 +1682,11 @@ fn draw_ingame_hud(c: &mut UiCanvas, ctx: &UiRenderContext, s: i32) {
             [185, 208, 228, 220],
         );
     }
+}
+
+fn draw_crosshair(c: &mut UiCanvas, ctx: &UiRenderContext, s: i32) {
+    let w = c.width as i32;
+    let h = c.height as i32;
 
     // Center Dynamic Reticle + Hitmarker
     if ctx.crosshair && ctx.dialogue_tree.is_none() {
@@ -1196,15 +1717,14 @@ fn draw_ingame_hud(c: &mut UiCanvas, ctx: &UiRenderContext, s: i32) {
             c.draw_line_aa(cx + d0, cy + d0, cx + d1, cy + d1, t * 1.15, hc);
         }
     }
+}
 
-    // Suppress bottom combat docks & center toast while an interactive branching dialogue is open
-    // so the dialogue card frames the NPC cleanly with zero overlap.
-    let in_dialogue = ctx.dialogue_tree.is_some() || ctx.dialogue.is_some();
-    if in_dialogue {
-        return;
-    }
+fn draw_vitals(c: &mut UiCanvas, ctx: &UiRenderContext, s: i32) {
+    let h = c.height as i32;
+    let pad = 10 * s;
+    let sub_s = (s - 1).max(1);
 
-    if ctx.panels.vitals {
+    if ctx.panels.vitals && !hud_in_dialogue(ctx) {
         // Bottom-Left Vitals & Telemetry Glass Card
         let vit_w = 136 * s;
         let vit_h = 44 * s;
@@ -1303,8 +1823,15 @@ fn draw_ingame_hud(c: &mut UiCanvas, ctx: &UiRenderContext, s: i32) {
             );
         }
     }
+}
 
-    if ctx.panels.weapon_dock {
+fn draw_weapon_dock(c: &mut UiCanvas, ctx: &UiRenderContext, s: i32) {
+    let w = c.width as i32;
+    let h = c.height as i32;
+    let pad = 10 * s;
+    let sub_s = (s - 1).max(1);
+
+    if ctx.panels.weapon_dock && !hud_in_dialogue(ctx) {
         // Bottom-Right Plasma Charge, Quest Counter & Inventory Dock
         let dock_w = 142 * s;
         let has_items = !ctx.items.is_empty();
@@ -1381,10 +1908,6 @@ fn draw_ingame_hud(c: &mut UiCanvas, ctx: &UiRenderContext, s: i32) {
                 true,
             );
         }
-    }
-
-    if ctx.panels.messages {
-        draw_toast(c, ctx, w, pad, s);
     }
 }
 
@@ -2738,6 +3261,12 @@ fn lighten(c: [u8; 3], amount: u8) -> [u8; 3] {
     ]
 }
 
+/// Bounds of a game element on a `w x h` overlay (measured with [`draw_custom_element`]'s own
+/// layout), `None` when it draws nothing there.
+fn custom_element_rect(el: &UiCustomElement, w: i32, h: i32, s: i32) -> Option<Rect> {
+    painted_rect(w, h, |c| draw_custom_element(c, el, s))
+}
+
 fn draw_custom_element(c: &mut UiCanvas, el: &UiCustomElement, s: i32) {
     let w = c.width as i32;
     let h = c.height as i32;
@@ -3310,11 +3839,13 @@ mod tests {
         };
         let fresh2 = ui.render_rgba(&ctx2, 640, 360);
         assert_eq!(ui.render_rgba_cached(&ctx2, 640, 360), fresh2.as_slice());
-        assert_eq!(ui.overlay_redraw_count(), 2);
+        // Only the vitals card changed: a partial redraw.
+        assert_eq!(ui.overlay_redraw_count(), 1);
+        assert_eq!(ui.overlay_partial_redraw_count(), 1);
         ui.open_pause();
         let _ = ui.render_rgba_cached(&ctx2, 640, 360);
         let _ = ui.render_rgba_cached(&ctx2, 800, 450);
-        assert_eq!(ui.overlay_redraw_count(), 4);
+        assert_eq!(ui.overlay_redraw_count(), 3);
     }
 }
 

@@ -13,6 +13,13 @@ pub struct UiCanvas {
     /// because text and its shadow alternate between two alphas.
     luts: Vec<BlendLut>,
     next_lut: usize,
+    /// Pixels that may be drawn, `[x0, y0, x1, y1)`: the canvas, or its part inside
+    /// [`UiCanvas::set_clip`]'s rectangle.
+    area: [i32; 4],
+    /// A recording canvas (see [`UiCanvas::recorder`]) has no pixels: each primitive adds the
+    /// bounds of what it would draw to `recorded` instead.
+    recording: bool,
+    recorded: Option<[i32; 4]>,
 }
 
 /// The per-destination-alpha terms of [`UiCanvas::blend_px`] for one source alpha, computed
@@ -72,13 +79,86 @@ fn rounded_rect_dist(dx: f32, dy: f32, r: f32) -> f32 {
 
 impl UiCanvas {
     pub fn new(width: u32, height: u32) -> Self {
+        Self::from_rgba(width, height, Vec::new())
+    }
+
+    /// A canvas over an existing buffer (to draw over a previous overlay without allocating).
+    /// The buffer is resized to `width * height * 4` bytes if it has another length.
+    pub fn from_rgba(width: u32, height: u32, mut rgba: Vec<u8>) -> Self {
+        rgba.resize((width as usize) * (height as usize) * 4, 0);
         Self {
             width,
             height,
-            rgba: vec![0u8; (width as usize) * (height as usize) * 4],
+            rgba,
             luts: Vec::with_capacity(LUT_SLOTS),
             next_lut: 0,
+            area: Self::full_area(width, height),
+            recording: false,
+            recorded: None,
         }
+    }
+
+    /// A canvas that draws nothing and remembers the bounds of what it was asked to draw
+    /// ([`UiCanvas::recorded`]), clamped to `width x height`.
+    pub(crate) fn recorder(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            rgba: Vec::new(),
+            luts: Vec::new(),
+            next_lut: 0,
+            area: Self::full_area(width, height),
+            recording: true,
+            recorded: None,
+        }
+    }
+
+    /// `[x0, y0, x1, y1)` of everything a [`UiCanvas::recorder`] was asked to draw.
+    pub(crate) fn recorded(&self) -> Option<[i32; 4]> {
+        self.recorded
+    }
+
+    fn full_area(width: u32, height: u32) -> [i32; 4] {
+        [0, 0, width.min(i32::MAX as u32) as i32, height.min(i32::MAX as u32) as i32]
+    }
+
+    /// Draw only inside `clip = [x, y, w, h]` (`None`: the whole canvas). Every primitive
+    /// leaves the pixels outside it untouched and draws the pixels inside it exactly as it
+    /// would without a clip, so a rectangle cleared and redrawn with the full drawing sequence
+    /// under a clip ends up as a full redraw would leave it.
+    pub fn set_clip(&mut self, clip: Option<[i32; 4]>) {
+        let full = Self::full_area(self.width, self.height);
+        self.area = match clip {
+            None => full,
+            Some([x, y, w, h]) => [
+                x.max(full[0]),
+                y.max(full[1]),
+                x.saturating_add(w.max(0)).min(full[2]),
+                y.saturating_add(h.max(0)).min(full[3]),
+            ],
+        };
+    }
+
+    /// The part of `[x0, x1) x [y0, y1)` that may be drawn, or `None` when there is none. A
+    /// recording canvas adds that part to its bounds and returns `None`.
+    fn drawable(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) -> Option<[i32; 4]> {
+        let a = [
+            x0.max(self.area[0]),
+            y0.max(self.area[1]),
+            x1.min(self.area[2]),
+            y1.min(self.area[3]),
+        ];
+        if a[0] >= a[2] || a[1] >= a[3] {
+            return None;
+        }
+        if self.recording {
+            self.recorded = Some(match self.recorded {
+                None => a,
+                Some(b) => [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])],
+            });
+            return None;
+        }
+        Some(a)
     }
 
     fn lut_index(&mut self, sa: u8) -> usize {
@@ -95,17 +175,15 @@ impl UiCanvas {
         i
     }
 
-    /// Blend a solid colour over pixels `x0..x1` of row `y` (clipped to the canvas). Same
-    /// result as calling [`UiCanvas::blend_px`] on each pixel.
+    /// Blend a solid colour over pixels `x0..x1` of row `y` (clipped to the canvas and the
+    /// clip). Same result as calling [`UiCanvas::blend_px`] on each pixel.
     pub fn blend_span(&mut self, y: i32, x0: i32, x1: i32, col: [u8; 4]) {
-        if col[3] == 0 || y < 0 || y >= self.height as i32 {
+        if col[3] == 0 {
             return;
         }
-        let x0 = x0.max(0);
-        let x1 = x1.min(self.width as i32);
-        if x0 >= x1 {
+        let Some([x0, _, x1, _]) = self.drawable(x0, y, x1, y.saturating_add(1)) else {
             return;
-        }
+        };
         let row = (y as usize) * (self.width as usize);
         let start = (row + x0 as usize) * 4;
         let end = (row + x1 as usize) * 4;
@@ -151,7 +229,11 @@ impl UiCanvas {
 
     #[inline]
     pub fn blend_px(&mut self, x: i32, y: i32, col: [u8; 4]) {
-        if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 || col[3] == 0 {
+        if x < self.area[0] || y < self.area[1] || x >= self.area[2] || y >= self.area[3] || col[3] == 0 {
+            return;
+        }
+        if self.recording {
+            self.drawable(x, y, x + 1, y + 1);
             return;
         }
         let idx = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
@@ -192,10 +274,9 @@ impl UiCanvas {
         if w <= 0 || h <= 0 || col[3] == 0 {
             return;
         }
-        let x0 = x.max(0);
-        let y0 = y.max(0);
-        let x1 = (x + w).min(self.width as i32);
-        let y1 = (y + h).min(self.height as i32);
+        let Some([x0, y0, x1, y1]) = self.drawable(x, y, x.saturating_add(w), y.saturating_add(h)) else {
+            return;
+        };
         for py in y0..y1 {
             self.blend_span(py, x0, x1, col);
         }
@@ -213,10 +294,9 @@ impl UiCanvas {
         if w <= 0 || h <= 0 {
             return;
         }
-        let x0 = x.max(0);
-        let y0 = y.max(0);
-        let x1 = (x + w).min(self.width as i32);
-        let y1 = (y + h).min(self.height as i32);
+        let Some([x0, y0, x1, y1]) = self.drawable(x, y, x.saturating_add(w), y.saturating_add(h)) else {
+            return;
+        };
         let denom = (h - 1).max(1) as f32;
         for py in y0..y1 {
             let t = ((py - y) as f32 / denom).clamp(0.0, 1.0);
@@ -243,10 +323,14 @@ impl UiCanvas {
         let cy = y as f32 + h as f32 * 0.5;
         let hx = w as f32 * 0.5 - r;
         let hy = h as f32 * 0.5 - r;
-        let x0 = (x - 1).max(0);
-        let y0 = (y - 1).max(0);
-        let x1 = (x + w + 1).min(self.width as i32);
-        let y1 = (y + h + 1).min(self.height as i32);
+        let Some([x0, y0, x1, y1]) = self.drawable(
+            x.saturating_sub(1),
+            y.saturating_sub(1),
+            x.saturating_add(w).saturating_add(1),
+            y.saturating_add(h).saturating_add(1),
+        ) else {
+            return;
+        };
         let w_denom = (w - 1).max(1) as f32;
 
         for py in y0..y1 {
@@ -285,10 +369,14 @@ impl UiCanvas {
         let cy = y as f32 + h as f32 * 0.5;
         let hx = w as f32 * 0.5 - r;
         let hy = h as f32 * 0.5 - r;
-        let x0 = (x - 1).max(0);
-        let y0 = (y - 1).max(0);
-        let x1 = (x + w + 1).min(self.width as i32);
-        let y1 = (y + h + 1).min(self.height as i32);
+        let Some([x0, y0, x1, y1]) = self.drawable(
+            x.saturating_sub(1),
+            y.saturating_sub(1),
+            x.saturating_add(w).saturating_add(1),
+            y.saturating_add(h).saturating_add(1),
+        ) else {
+            return;
+        };
         let h_denom = (h - 1).max(1) as f32;
 
         for py in y0..y1 {
@@ -336,11 +424,15 @@ impl UiCanvas {
         let cy = y as f32 + h as f32 * 0.5;
         let hx = w as f32 * 0.5 - r;
         let hy = h as f32 * 0.5 - r;
-        let pad = thickness.ceil() as i32 + 1;
-        let x0 = (x - pad).max(0);
-        let y0 = (y - pad).max(0);
-        let x1 = (x + w + pad).min(self.width as i32);
-        let y1 = (y + h + pad).min(self.height as i32);
+        let pad = (thickness.ceil() as i32).saturating_add(1);
+        let Some([x0, y0, x1, y1]) = self.drawable(
+            x.saturating_sub(pad),
+            y.saturating_sub(pad),
+            x.saturating_add(w).saturating_add(pad),
+            y.saturating_add(h).saturating_add(pad),
+        ) else {
+            return;
+        };
 
         // Pixels deeper inside than this (in both axes) are never touched by the stroke.
         let skip = r + thickness + 1.0;
@@ -445,10 +537,14 @@ impl UiCanvas {
         if r <= 0.1 || col[3] == 0 {
             return;
         }
-        let x0 = ((cx - r - 1.5).floor() as i32).max(0);
-        let y0 = ((cy - r - 1.5).floor() as i32).max(0);
-        let x1 = ((cx + r + 1.5).ceil() as i32).min(self.width as i32);
-        let y1 = ((cy + r + 1.5).ceil() as i32).min(self.height as i32);
+        let Some([x0, y0, x1, y1]) = self.drawable(
+            (cx - r - 1.5).floor() as i32,
+            (cy - r - 1.5).floor() as i32,
+            (cx + r + 1.5).ceil() as i32,
+            (cy + r + 1.5).ceil() as i32,
+        ) else {
+            return;
+        };
         // Pixels this far inside are certainly fully covered (`hypot - r <= -0.5`); the small
         // margin keeps rounding from ever changing the result.
         let safe = (r - 0.51).max(0.0);
@@ -482,10 +578,14 @@ impl UiCanvas {
             return;
         }
         let half_t = (thickness * 0.5).max(0.5);
-        let x0 = ((cx - r - half_t - 1.5).floor() as i32).max(0);
-        let y0 = ((cy - r - half_t - 1.5).floor() as i32).max(0);
-        let x1 = ((cx + r + half_t + 1.5).ceil() as i32).min(self.width as i32);
-        let y1 = ((cy + r + half_t + 1.5).ceil() as i32).min(self.height as i32);
+        let Some([x0, y0, x1, y1]) = self.drawable(
+            (cx - r - half_t - 1.5).floor() as i32,
+            (cy - r - half_t - 1.5).floor() as i32,
+            (cx + r + half_t + 1.5).ceil() as i32,
+            (cy + r + half_t + 1.5).ceil() as i32,
+        ) else {
+            return;
+        };
         // Pixels well inside the ring are never touched (their coverage is below zero).
         let hole = (r - half_t - 1.5).max(0.0);
         let hole2 = hole * hole;
@@ -510,10 +610,14 @@ impl UiCanvas {
             return;
         }
         let half_t = (thickness * 0.5).max(0.5);
-        let min_x = (x0.min(x1) - half_t - 1.5).floor().max(0.0) as i32;
-        let min_y = (y0.min(y1) - half_t - 1.5).floor().max(0.0) as i32;
-        let max_x = ((x0.max(x1) + half_t + 1.5).ceil() as i32).min(self.width as i32);
-        let max_y = ((y0.max(y1) + half_t + 1.5).ceil() as i32).min(self.height as i32);
+        let Some([min_x, min_y, max_x, max_y]) = self.drawable(
+            (x0.min(x1) - half_t - 1.5).floor() as i32,
+            (y0.min(y1) - half_t - 1.5).floor() as i32,
+            (x0.max(x1) + half_t + 1.5).ceil() as i32,
+            (y0.max(y1) + half_t + 1.5).ceil() as i32,
+        ) else {
+            return;
+        };
         let vx = x1 - x0;
         let vy = y1 - y0;
         let len2 = (vx * vx + vy * vy).max(1e-6);
@@ -561,6 +665,20 @@ impl UiCanvas {
         shadow: bool,
     ) {
         let s = scale.max(1);
+        // Glyphs are 5 x 8 cells of `s` pixels, 6 cells apart; the shadow sits up to `s` to the
+        // right and 2 below.
+        let chars = i32::try_from(text.chars().count()).unwrap_or(i32::MAX);
+        if self
+            .drawable(
+                x,
+                y,
+                x.saturating_add(chars.saturating_mul(s.saturating_mul(6))),
+                y.saturating_add(s.saturating_mul(8)).saturating_add(2),
+            )
+            .is_none()
+        {
+            return;
+        }
         let shadow_col = [2, 4, 8, ((col[3] as u16 * 190) / 255) as u8];
         let mut cx = x;
         for ch in text.chars() {
