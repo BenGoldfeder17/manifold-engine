@@ -1498,6 +1498,39 @@ fn frame_ticks_game(policy: RedrawPolicy, status: GameStatus) -> bool {
     }
 }
 
+/// Frame timing of a window frame drawn at `now` under `policy`, with the frame clock last set
+/// at `last_tick` and the smoothed frame rate `fps_smoothed`: this frame's `dt` (capped at
+/// 0.1 s) and the smoothed frame rate after it. Only focused ([`RedrawPolicy::Continuous`])
+/// frames feed the frame rate: background frames are slow on purpose, and the frame rate games
+/// read (`FrameStats::fps`) and the HUD shows must not report them once focus is back.
+fn frame_timing(policy: RedrawPolicy, last_tick: Instant, now: Instant, fps_smoothed: f32) -> (f32, f32) {
+    let dt = now.saturating_duration_since(last_tick).as_secs_f32().min(0.1);
+    let fps = if policy == RedrawPolicy::Continuous && dt > 1.0e-4 {
+        fps_smoothed * 0.90 + (1.0 / dt) * 0.10
+    } else {
+        fps_smoothed
+    };
+    (dt, fps)
+}
+
+/// What a change of the window's redraw rate from `before` to `after` at `now` restarts: the
+/// frame clock (`last_tick`), so the first frame at the new rate does not step the game by the
+/// time spent at the old one (a minimized window draws no frames, background frames are 250 ms
+/// apart), and dynamic resolution's interval (`dyn_timer`), so frames drawn at another rate never
+/// decide a step.
+fn restart_timing_on_policy_change(
+    before: RedrawPolicy,
+    after: RedrawPolicy,
+    now: Instant,
+    last_tick: &mut Instant,
+    dyn_timer: &mut f32,
+) {
+    if after != before {
+        *last_tick = now;
+        *dyn_timer = 0.0;
+    }
+}
+
 /// One player's [`PlayerInput`] from its binding state `st` (keys, mouse buttons and pad
 /// buttons), its pad's sticks `gp`, the mouse movement `mouse` (already zero when the cursor is
 /// not captured) and the wheel `scroll`.
@@ -2205,14 +2238,13 @@ impl<G: ManifoldGame> WindowRunner<G> {
         redraw_policy(self.focused, self.occluded, self.minimized)
     }
 
-    /// Records a focus, occlusion or size change. When it changes the redraw rate, dynamic
-    /// resolution restarts its interval, so frames drawn at another rate never decide a step.
+    /// Records a focus, occlusion or size change. When it changes the redraw rate, the frame
+    /// clock and dynamic resolution's interval restart (`restart_timing_on_policy_change`).
     fn set_window_state(&mut self, focused: bool, occluded: bool, minimized: bool) {
         let before = self.current_redraw_policy();
         (self.focused, self.occluded, self.minimized) = (focused, occluded, minimized);
-        if self.current_redraw_policy() != before {
-            self.dyn_timer = 0.0;
-        }
+        let after = self.current_redraw_policy();
+        restart_timing_on_policy_change(before, after, Instant::now(), &mut self.last_tick, &mut self.dyn_timer);
     }
 }
 
@@ -2455,11 +2487,9 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
                     return;
                 }
                 let now = Instant::now();
-                let dt = (now - self.last_tick).as_secs_f32().min(0.1);
+                let dt;
+                (dt, self.fps_smoothed) = frame_timing(policy, self.last_tick, now, self.fps_smoothed);
                 self.last_tick = now;
-                if dt > 1.0e-4 {
-                    self.fps_smoothed = self.fps_smoothed * 0.90 + (1.0 / dt) * 0.10;
-                }
                 self.fps_display_age += dt;
                 if self.fps_display_age >= 0.25 {
                     self.fps_display_age = 0.0;
@@ -2963,6 +2993,54 @@ mod tests {
             assert_eq!(frame_ticks_game(RedrawPolicy::Throttled, status), status != GameStatus::Playing, "{status:?}");
             assert!(!frame_ticks_game(RedrawPolicy::Paused, status), "{status:?}");
         }
+    }
+
+    /// Issue 66: frame timing across a stretch in the background (`frame_timing` in
+    /// `RedrawRequested`, `restart_timing_on_policy_change` in `set_window_state`). The first
+    /// focused frame steps the game by its own duration, not by the time since the last
+    /// background frame, and the frame rate games read (`FrameStats::fps`) and the FPS pill show
+    /// is the focused one, not the 4 Hz of the background frames.
+    #[test]
+    fn issue_66_frame_timing_after_background() {
+        let ms = std::time::Duration::from_millis;
+        let frame = ms(16);
+        let mut now = Instant::now();
+        let (mut last_tick, mut fps, mut dyn_timer) = (now, 60.0f32, 0.0f32);
+
+        // Focused at 62.5 fps for a second.
+        for _ in 0..60 {
+            now += frame;
+            let (dt, f) = frame_timing(RedrawPolicy::Continuous, last_tick, now, fps);
+            assert!((dt - 0.016).abs() < 1.0e-3, "{dt}");
+            (last_tick, fps) = (now, f);
+            dyn_timer += dt;
+        }
+        let focused_fps = fps;
+        assert!((focused_fps - 62.5).abs() < 1.0, "{focused_fps}");
+
+        // Focus is lost 5 ms after the last frame; 4 background frames a second for 2 s.
+        restart_timing_on_policy_change(RedrawPolicy::Continuous, RedrawPolicy::Throttled, now + ms(5), &mut last_tick, &mut dyn_timer);
+        assert_eq!(dyn_timer, 0.0, "dynamic resolution restarts its interval");
+        for _ in 0..8 {
+            now += THROTTLED_REDRAW_INTERVAL;
+            let (dt, f) = frame_timing(RedrawPolicy::Throttled, last_tick, now, fps);
+            assert!(dt <= 0.1, "{dt}");
+            (last_tick, fps) = (now, f);
+        }
+        assert_eq!(fps, focused_fps, "background frames do not feed the frame rate");
+
+        // Focus comes back 200 ms after the last background frame; the first focused frame is
+        // drawn 16 ms later.
+        let back = now + ms(200);
+        restart_timing_on_policy_change(RedrawPolicy::Throttled, RedrawPolicy::Continuous, back, &mut last_tick, &mut dyn_timer);
+        let (dt, f) = frame_timing(RedrawPolicy::Continuous, last_tick, back + frame, fps);
+        assert!((dt - 0.016).abs() < 1.0e-3, "the first focused frame steps by its own duration: {dt}");
+        assert!((f - focused_fps).abs() < 1.0, "the frame rate is the focused one: {f}");
+
+        // No change of rate: the clock runs on.
+        let before = last_tick;
+        restart_timing_on_policy_change(RedrawPolicy::Continuous, RedrawPolicy::Continuous, back + ms(30), &mut last_tick, &mut dyn_timer);
+        assert_eq!(last_tick, before);
     }
 
     #[test]
