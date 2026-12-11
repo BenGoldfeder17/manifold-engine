@@ -367,6 +367,38 @@ fn default_scale() -> f32 {
     1.0
 }
 
+impl Default for ActorSpawnDef {
+    /// A static prop called `""` in the middle of cell 0, scale 1, no mesh, no physics.
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            archetype: "static_prop".into(),
+            pose: Pose::new(0, 0.5, 0.5, 0.0),
+            z_offset: 0.0,
+            scale: 1.0,
+            mesh_asset: None,
+            audio_asset: None,
+            tag: None,
+            physics: ActorPhysicsDef::default(),
+            pitch: 0.0,
+            roll: 0.0,
+        }
+    }
+}
+
+impl ActorSpawnDef {
+    /// [`ActorSpawnDef::default`] with `id`, `archetype` (as in blueprints: `"stalker_ai"`,
+    /// `"turret"`, `"static_prop"`, ...) and `pose`.
+    pub fn new(id: impl Into<String>, archetype: impl Into<String>, pose: Pose) -> Self {
+        Self {
+            id: id.into(),
+            archetype: archetype.into(),
+            pose,
+            ..Self::default()
+        }
+    }
+}
+
 /// Dynamic colored point or spotlight placed in a cell chart.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DynamicLightDef {

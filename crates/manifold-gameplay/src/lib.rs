@@ -996,6 +996,8 @@ pub struct GameSession {
     placed_decal_meta: Vec<PlacedDecalMeta>,
     next_decal_id: u64,
     decals_revision: u64,
+    /// Ids of actors already reported as spawned without a physics body by `spawn_actor`.
+    warned_bodyless: BTreeSet<String>,
     /// Score and sound-palette requests for the Audio Center (music states, parameters,
     /// stingers, sounds, emitters), applied by `sync_audio`; see [`session_audio`].
     pub audio: SessionAudio,
@@ -1133,6 +1135,7 @@ impl GameSession {
             placed_decal_meta: Vec::new(),
             next_decal_id: 1,
             decals_revision: 0,
+            warned_bodyless: BTreeSet::new(),
             audio: SessionAudio::default(),
             guests: Vec::new(),
             dialogue_player: 0,
@@ -1276,8 +1279,48 @@ impl GameSession {
         self.npcs.last_mut().expect("just pushed")
     }
 
+    /// Add an already built [`Actor`] as it is: no physics body is created, so the player walks
+    /// through it and projectiles pass it. Meant for view models and decoration; to spawn a
+    /// stalker, turret or solid prop with the body a level actor gets, use
+    /// [`GameSession::spawn_actor_from_def`]. A body-less stalker or turret (without a view
+    /// model) is reported once per id in [`GameSession::setup_warnings`].
     pub fn spawn_actor(&mut self, actor: Actor) {
+        if actor.body_id.is_none()
+            && actor.view_model.is_none()
+            && matches!(
+                actor.archetype,
+                ActorArchetype::StalkerAi | ActorArchetype::DefenseTurret
+            )
+            && self.warned_bodyless.insert(actor.id.clone())
+        {
+            let msg = format!(
+                "actor '{}' was spawned without a physics body: the player walks through it and it \
+                 cannot be shot (its catch reach uses a 0.16 default radius); use \
+                 GameSession::spawn_actor_from_def",
+                actor.id
+            );
+            eprintln!("manifold-gameplay: warning: {msg}");
+            self.setup_warnings.push(msg);
+        }
         self.actors.push(actor);
+    }
+
+    /// Spawn an actor from a spawn definition with everything a level actor gets: its physics body
+    /// (collider that blocks the player unless tagged `pickup`, projectile hits, explosions; a
+    /// stalker's catch radius comes from it), dynamic for pushable meshes or a positive
+    /// `physics.mass`. (A level constraint naming its id makes the body dynamic, but constraints are
+    /// bound only when the session is built: none is created here.) Returns its index in `actors`.
+    /// A def placed in a cell that does not exist adds a dead actor and a `setup_warnings` entry,
+    /// as for level actors. The def is not added to `world.meta.actors`.
+    pub fn spawn_actor_from_def(&mut self, def: &ActorSpawnDef) -> usize {
+        let constrained = self
+            .world
+            .meta
+            .constraints
+            .iter()
+            .any(|c| c.actor_a == def.id || c.actor_b.as_deref() == Some(def.id.as_str()));
+        self.add_actor_from_def(def, constrained);
+        self.actors.len() - 1
     }
 
     pub fn show_message(&mut self, text: impl Into<String>, duration_secs: f32) {

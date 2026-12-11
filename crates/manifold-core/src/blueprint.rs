@@ -271,6 +271,28 @@ fn is_zero_f32(v: &f32) -> bool {
     *v == 0.0
 }
 
+impl Default for BlueprintActorDef {
+    /// A static prop called `""` in the middle of room `""`, scale 1, no mesh, no physics.
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            archetype: "static_prop".into(),
+            room: String::new(),
+            x: 0.5,
+            y: 0.5,
+            z_offset: 0.0,
+            yaw_deg: 0.0,
+            scale: 1.0,
+            mesh_asset: None,
+            audio_asset: None,
+            tag: None,
+            physics: ActorPhysicsDef::default(),
+            pitch_deg: 0.0,
+            roll_deg: 0.0,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BlueprintLightDef {
