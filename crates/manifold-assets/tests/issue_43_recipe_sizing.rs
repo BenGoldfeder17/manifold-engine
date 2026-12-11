@@ -55,6 +55,19 @@ fn default_is_unchanged() {
     assert_eq!(d.import, MeshImportOptions::target_height(MeshRecipe::default().target_height));
 }
 
+/// `target_height` is clamped to 4 cells; a value that is not a positive number gives 0.9.
+#[test]
+fn target_height_is_clamped_to_4_cells() {
+    let m = compile("target_height = 6.0");
+    assert_eq!(m.import, MeshImportOptions::target_height(4.0));
+    let (lo, hi) = bounds(&m);
+    assert!((hi[2] - lo[2] - 4.0).abs() < 1e-4, "height {}", hi[2] - lo[2]);
+    for bad in ["0.0", "-1.0", "nan", "inf"] {
+        let m = compile(&format!("target_height = {bad}"));
+        assert_eq!(m.import, MeshImportOptions::target_height(0.9), "target_height = {bad}");
+    }
+}
+
 #[test]
 fn keep_origin_keeps_the_pivot() {
     let m = compile("target_height = 0.9\nkeep_origin = true");

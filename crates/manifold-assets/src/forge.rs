@@ -489,8 +489,8 @@ pub struct MeshRecipe {
     pub category: String,
     #[serde(default)]
     pub description: String,
-    /// Height in cells the model is scaled to (any positive value up to 4; others give the
-    /// default 0.9). Ignored when `scale` or `real_scale` is set.
+    /// Height in cells the model is scaled to (clamped to 4 cells; a value that is not a positive
+    /// number gives the default 0.9). Ignored when `scale` or `real_scale` is set.
     #[serde(default = "default_target_height")]
     pub target_height: f32,
     /// Authored metres become cells (1 cell = 2 m) instead of scaling to `target_height`.
