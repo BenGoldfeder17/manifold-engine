@@ -672,6 +672,9 @@ where
 
 /// Run a [`ManifoldGame`] either in a live interactive window or headlessly if `--headless-shot` was passed.
 ///
+/// The window draws on every pass while it has focus, every [`THROTTLED_REDRAW_INTERVAL`] while
+/// it does not, and not at all while minimized or hidden ([`redraw_policy`]).
+///
 /// Returns `Err` with a readable message when the window, surface, GPU adapter or device
 /// cannot be created.
 pub fn run_game<G: ManifoldGame + 'static>(mut game: G, opts: AppOptions) -> Result<(), String> {
@@ -1347,6 +1350,13 @@ struct WindowRunner<G: ManifoldGame> {
     fps_display: f32,
     fps_display_age: f32,
     last_tick: Instant,
+    /// What sets the redraw rate (`redraw_policy`): the window has focus (true until the first
+    /// focus event), is occluded (`WindowEvent::Occluded`), is minimized (resized to zero).
+    focused: bool,
+    occluded: bool,
+    minimized: bool,
+    /// When `about_to_wait` last asked for a redraw.
+    last_redraw: Instant,
     /// Dynamic resolution (`--target-fps`): seconds of play since its last step (restarted
     /// while it waits; see `dynamic_resolution_step`), and the traced height it last chose.
     dyn_timer: f32,
@@ -1402,6 +1412,67 @@ fn split_pad_gameplay_edges(
     (0..players)
         .map(|i| !pause && gamepad_route(menu_open, dialogue_owner == Some(i)) == GamepadRoute::Gameplay)
         .collect()
+}
+
+/// How often the window redraws (see [`redraw_policy`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RedrawPolicy {
+    /// Every event-loop pass (focused, visible).
+    Continuous,
+    /// A few times a second ([`THROTTLED_REDRAW_INTERVAL`]): visible but not focused.
+    Throttled,
+    /// Not at all: minimized or fully hidden.
+    Paused,
+}
+
+/// Time between two redraws of a window that is visible but not focused (4 a second): the
+/// pause menu stays drawn without keeping the GPU busy.
+pub const THROTTLED_REDRAW_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Pure rule behind the window's redraw rate. A minimized (zero-size) or occluded window is not
+/// drawn at all ([`RedrawPolicy::Paused`]); a visible window without focus is drawn every
+/// [`THROTTLED_REDRAW_INTERVAL`] ([`RedrawPolicy::Throttled`]), and those frames do not run a
+/// game that is still `Playing`; a focused one is drawn on every pass
+/// ([`RedrawPolicy::Continuous`]).
+///
+/// winit 0.30 reports occlusion on macOS, X11 and the web only. On Windows and Wayland a window
+/// covered by others but not minimized counts as visible, so without focus it is throttled, not
+/// paused.
+pub fn redraw_policy(focused: bool, occluded: bool, minimized: bool) -> RedrawPolicy {
+    if minimized || occluded {
+        RedrawPolicy::Paused
+    } else if !focused {
+        RedrawPolicy::Throttled
+    } else {
+        RedrawPolicy::Continuous
+    }
+}
+
+/// What the window loop does before it sleeps under `policy`: whether to ask for a redraw now
+/// (`last_redraw` is when the last one was asked for) and how long it may sleep. Throttled
+/// windows sleep until the next redraw is due; paused ones until an event arrives.
+fn redraw_schedule(policy: RedrawPolicy, last_redraw: Instant, now: Instant) -> (bool, ControlFlow) {
+    match policy {
+        RedrawPolicy::Continuous => (true, ControlFlow::Poll),
+        RedrawPolicy::Throttled => {
+            let due = now.saturating_duration_since(last_redraw) >= THROTTLED_REDRAW_INTERVAL;
+            let from = if due { now } else { last_redraw };
+            (due, ControlFlow::WaitUntil(from + THROTTLED_REDRAW_INTERVAL))
+        }
+        RedrawPolicy::Paused => (false, ControlFlow::Wait),
+    }
+}
+
+/// Whether a frame drawn under `policy` runs the game. A throttled frame runs a paused or
+/// finished session (the pause menu that focus loss opens) but not one that is still `Playing`
+/// (focus was lost while a dialogue kept the menu shut), so the world does not go on in slow
+/// motion in the background. Paused windows draw no frames.
+fn frame_ticks_game(policy: RedrawPolicy, status: GameStatus) -> bool {
+    match policy {
+        RedrawPolicy::Continuous => true,
+        RedrawPolicy::Throttled => status != GameStatus::Playing,
+        RedrawPolicy::Paused => false,
+    }
 }
 
 /// One player's [`PlayerInput`] from its binding state `st` (keys, mouse buttons and pad
@@ -1492,6 +1563,10 @@ impl<G: ManifoldGame> WindowRunner<G> {
             fps_display: 60.0,
             fps_display_age: 0.0,
             last_tick: Instant::now(),
+            focused: true,
+            occluded: false,
+            minimized: false,
+            last_redraw: Instant::now(),
             dyn_timer: 0.0,
             dyn_height: None,
             guest_inputs: Vec::new(),
@@ -2097,6 +2172,21 @@ impl<G: ManifoldGame> WindowRunner<G> {
         }
         gpu.renderer.config = game_render_config(&mut self.game, gpu.renderer.config, &frame_stats);
     }
+
+    /// This window's redraw rate now.
+    fn current_redraw_policy(&self) -> RedrawPolicy {
+        redraw_policy(self.focused, self.occluded, self.minimized)
+    }
+
+    /// Records a focus, occlusion or size change. When it changes the redraw rate, dynamic
+    /// resolution restarts its interval, so frames drawn at another rate never decide a step.
+    fn set_window_state(&mut self, focused: bool, occluded: bool, minimized: bool) {
+        let before = self.current_redraw_policy();
+        (self.focused, self.occluded, self.minimized) = (focused, occluded, minimized);
+        if self.current_redraw_policy() != before {
+            self.dyn_timer = 0.0;
+        }
+    }
 }
 
 impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
@@ -2213,7 +2303,11 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
     ) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Focused(true) => self.set_window_state(true, self.occluded, self.minimized),
+            WindowEvent::Occluded(occluded) => self.set_window_state(self.focused, occluded, self.minimized),
             WindowEvent::Focused(false) => {
+                // Redraw a few times a second from now on (`redraw_policy`).
+                self.set_window_state(false, self.occluded, self.minimized);
                 // Forget held keys and pending presses, and pause a running game so nothing
                 // happens to the player while the window is in the background.
                 self.input.clear();
@@ -2312,6 +2406,9 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
                 }
             }
             WindowEvent::Resized(new_size) => {
+                // A zero size is how Windows reports a minimized window: stop drawing.
+                let minimized = new_size.width == 0 || new_size.height == 0;
+                self.set_window_state(self.focused, self.occluded, minimized);
                 if let Some(gpu) = &mut self.gpu
                     && new_size.width > 0
                     && new_size.height > 0
@@ -2323,6 +2420,13 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
                 }
             }
             WindowEvent::RedrawRequested => {
+                let policy = self.current_redraw_policy();
+                if policy == RedrawPolicy::Paused {
+                    // Minimized or hidden: draw nothing, and restart the frame clock so the first
+                    // frame back does not count the time away.
+                    self.last_tick = Instant::now();
+                    return;
+                }
                 let now = Instant::now();
                 let dt = (now - self.last_tick).as_secs_f32().min(0.1);
                 self.last_tick = now;
@@ -2349,9 +2453,15 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
                     self.handle_gamepad(&gp, event_loop);
                     vec![self.build_input(gp, dt)]
                 };
-                let step_out = tick_game_players(&mut self.game, &inputs, dt);
+                // A background frame only redraws a game that is still playing (`frame_ticks_game`).
+                let step_out = frame_ticks_game(policy, self.game.session().status)
+                    .then(|| tick_game_players(&mut self.game, &inputs, dt));
                 self.game.sync_audio(&self.audio);
-                self.update_render_config(dt);
+                // Dynamic resolution and the game's settings hook see focused frames only: 4 Hz
+                // background frames would read as slow and shrink the traced height.
+                if policy == RedrawPolicy::Continuous {
+                    self.update_render_config(dt);
+                }
                 if split && self.game.world_generation() != self.uploaded_generation {
                     // A new session (level load, checkpoint): bring the guests back.
                     ensure_local_players(&mut self.game, self.opts.local_players);
@@ -2362,8 +2472,11 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
                 } else {
                     0.045
                 };
-                self.audio
-                    .submit_frame(&step_out.sound_cues, hum, step_out.threat_level);
+                if let Some(step_out) = &step_out {
+                    self.audio
+                        .submit_frame(&step_out.sound_cues, hum, step_out.threat_level);
+                }
+                let dirty_cells = step_out.as_ref().map_or(&[][..], |s| s.dirty_cells.as_slice());
 
                 let ui_ctx = self.build_ui_context();
                 // Split-screen HUDs of the guests (the menus are drawn full-window by view 0).
@@ -2396,10 +2509,10 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
                         &mut gpu.renderer,
                         &gpu.queue,
                         self.game.session(),
-                        &step_out.dirty_cells,
+                        dirty_cells,
                     );
                     for (r, _) in &mut gpu.guest_views {
-                        upload_dirty_cells(r, &gpu.queue, self.game.session(), &step_out.dirty_cells);
+                        upload_dirty_cells(r, &gpu.queue, self.game.session(), dirty_cells);
                     }
                 }
                 sync_mesh_textures(
@@ -2519,10 +2632,16 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
-        if let Some(gpu) = &self.gpu {
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(gpu) = &self.gpu else { return };
+        // Full speed with focus, a few frames a second without, none while minimized or hidden.
+        let now = Instant::now();
+        let (redraw, flow) = redraw_schedule(self.current_redraw_policy(), self.last_redraw, now);
+        if redraw {
             gpu.window.request_redraw();
+            self.last_redraw = now;
         }
+        event_loop.set_control_flow(flow);
     }
 }
 
@@ -2783,5 +2902,39 @@ mod tests {
             got = step(&mut t, &mut h, Some(60.0), true, slow, 160, &short, 0);
         }
         assert_eq!(got, Some(160));
+    }
+
+    /// Issue 66: what the window loop does under each redraw policy (`redraw_schedule` in
+    /// `about_to_wait`, `frame_ticks_game` in `RedrawRequested`); the loop itself needs a window.
+    #[test]
+    fn issue_66_redraw_schedule_and_ticking() {
+        let t0 = Instant::now();
+        let ms = std::time::Duration::from_millis;
+
+        // Focused: redraw on every pass, never sleep.
+        assert_eq!(redraw_schedule(RedrawPolicy::Continuous, t0, t0), (true, ControlFlow::Poll));
+        assert_eq!(redraw_schedule(RedrawPolicy::Continuous, t0, t0 + ms(1)), (true, ControlFlow::Poll));
+
+        // Background: no redraw before the interval has passed since the last one; the loop
+        // sleeps until it is due. Once due, redraw and sleep one more interval from now.
+        let i = THROTTLED_REDRAW_INTERVAL;
+        assert_eq!(redraw_schedule(RedrawPolicy::Throttled, t0, t0 + ms(10)), (false, ControlFlow::WaitUntil(t0 + i)));
+        assert_eq!(redraw_schedule(RedrawPolicy::Throttled, t0, t0 + i), (true, ControlFlow::WaitUntil(t0 + i + i)));
+        let late = t0 + i + ms(40);
+        assert_eq!(redraw_schedule(RedrawPolicy::Throttled, t0, late), (true, ControlFlow::WaitUntil(late + i)));
+        // A last redraw stamped after `now` (clock read earlier) is not due and does not panic.
+        assert_eq!(redraw_schedule(RedrawPolicy::Throttled, t0 + ms(5), t0), (false, ControlFlow::WaitUntil(t0 + ms(5) + i)));
+
+        // Minimized or hidden: no redraw, sleep until an event.
+        assert_eq!(redraw_schedule(RedrawPolicy::Paused, t0, t0 + ms(10_000)), (false, ControlFlow::Wait));
+
+        // Which frames run the game: every focused frame; a background frame only when the
+        // session is not playing (the pause menu that focus loss opens), so a game left playing
+        // (a dialogue kept the menu shut) does not run in slow motion; no frame while paused.
+        for status in [GameStatus::Title, GameStatus::Playing, GameStatus::Paused, GameStatus::GameOver, GameStatus::Victory] {
+            assert!(frame_ticks_game(RedrawPolicy::Continuous, status), "{status:?}");
+            assert_eq!(frame_ticks_game(RedrawPolicy::Throttled, status), status != GameStatus::Playing, "{status:?}");
+            assert!(!frame_ticks_game(RedrawPolicy::Paused, status), "{status:?}");
+        }
     }
 }

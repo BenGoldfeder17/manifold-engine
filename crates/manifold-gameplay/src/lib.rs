@@ -4421,7 +4421,8 @@ pub trait ManifoldGame {
     /// `config` to adapt quality, preset, upscaler or `max_render_height` (applied to every view;
     /// `output_size` is the window's and is ignored). Headless shots call it too. It runs after
     /// the app's dynamic resolution (`--target-fps`), so a game that sets `max_render_height`
-    /// every frame overrides it. The default changes nothing.
+    /// every frame overrides it. A window without focus skips it in its few redraws a second,
+    /// keeping the last settings. The default changes nothing.
     fn adjust_render_config(&mut self, _config: &mut RenderConfig, _stats: &FrameStats) {}
     /// Called after [`ManifoldGame::world_generation`] changes: a level was loaded, restored
     /// from a checkpoint or hot-reloaded, and [`ManifoldGame::session`] is now a new session.
