@@ -304,6 +304,12 @@ pub struct CharacterController {
     /// Local multiplayer: seconds left of a guest's hit marker (player 0's is
     /// [`GameSession::hitmarker_timer`]).
     hitmarker_timer: f32,
+    /// The exit edge this player walked into last frame (only kept while
+    /// [`GameSession::exit_ends_level`] is `false`), so a touch reports
+    /// [`GameEvent::ExitReached`] once and not on every frame of pushing against the panel. A
+    /// session snapshot restores it with the player: a player restored while touching an exit
+    /// reports it again only after leaving it.
+    touching_exit: Option<(CellId, u8)>,
 }
 
 impl CharacterController {
@@ -342,6 +348,7 @@ impl CharacterController {
             throw_cooldown: 0.0,
             pad_cooldowns: Vec::new(),
             hitmarker_timer: 0.0,
+            touching_exit: None,
         };
         c.sync_ammo_out();
         c
@@ -1214,6 +1221,14 @@ pub struct GameSession {
     /// angle between the eye's view direction and the direction to it, if below
     /// [`INTERACT_GAZE_MAX_ANGLE`]; nothing otherwise).
     pub interact_by_gaze: bool,
+    /// What reaching an exit does. `true` (default): walking into an exit edge or using its panel
+    /// ends the level (status [`GameStatus::Victory`], [`GameEvent::ExitReached`], the objective
+    /// chime and the built-in `exit_reached` message). `false`: it only emits
+    /// [`GameEvent::ExitReached`] (once per touch and player while walking into it, and on every
+    /// press at the panel) and, for a touch, the objective chime; the status stays `Playing`, no
+    /// message is shown, and the game decides what happens. A [`LevelManager`] still loads the
+    /// next level on that event while its `auto_advance_on_exit` is on.
+    pub exit_ends_level: bool,
     /// Seconds left of player 0's hit marker (set when a projectile that is not a guest's hits
     /// an NPC or actor; each guest has its own).
     pub hitmarker_timer: f32,
@@ -1377,6 +1392,7 @@ impl GameSession {
             active_npc_dialogue: None,
             nearby_prompt: None,
             interact_by_gaze: false,
+            exit_ends_level: true,
             hitmarker_timer: 0.0,
             pending_dirty_cells: Vec::new(),
             queued_sfx: Vec::new(),
@@ -3302,16 +3318,32 @@ impl GameSession {
             self.builtin_message("mirror_crossed", &[], 2.8);
         }
 
-        if let Some((ec, ee)) = move_res.touched_exit {
-            self.status = GameStatus::Victory;
-            events.push(GameEvent::ExitReached { cell: ec, edge: ee });
-            raw_sounds.push(SoundAt {
-                kind: SoundKind::ObjectiveComplete,
-                cell: ec,
-                pos: [0.5, 0.5],
-                gain: 0.95,
-            });
-            self.builtin_message("exit_reached", &[], 5.0);
+        if self.exit_ends_level {
+            if let Some((ec, ee)) = move_res.touched_exit {
+                self.status = GameStatus::Victory;
+                events.push(GameEvent::ExitReached { cell: ec, edge: ee });
+                raw_sounds.push(SoundAt {
+                    kind: SoundKind::ObjectiveComplete,
+                    cell: ec,
+                    pos: [0.5, 0.5],
+                    gain: 0.95,
+                });
+                self.builtin_message("exit_reached", &[], 5.0);
+            }
+        } else {
+            // The game decides what an exit does: report each new touch once, keep playing.
+            if let Some((ec, ee)) = move_res.touched_exit
+                && self.player.touching_exit != move_res.touched_exit
+            {
+                events.push(GameEvent::ExitReached { cell: ec, edge: ee });
+                raw_sounds.push(SoundAt {
+                    kind: SoundKind::ObjectiveComplete,
+                    cell: ec,
+                    pos: [0.5, 0.5],
+                    gain: 0.95,
+                });
+            }
+            self.player.touching_exit = move_res.touched_exit;
         }
 
         let move_dist = wish_len.min(1.0) * speed * dt;
@@ -3481,7 +3513,9 @@ impl GameSession {
             None
         };
         if hit.surf == Surf::ExitPanel {
-            self.status = GameStatus::Victory;
+            if self.exit_ends_level {
+                self.status = GameStatus::Victory;
+            }
             events.push(GameEvent::ExitReached {
                 cell: hit.cell,
                 edge: hit.index,
