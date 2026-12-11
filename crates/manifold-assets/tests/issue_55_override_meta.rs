@@ -47,7 +47,11 @@ fn scale_is_read_and_checked() {
     assert!(w.is_empty(), "{w:?}");
 
     // Out of range or not a number: a warning naming the file, and one image per cell.
-    for (name, raw) in [("two", "2.0"), ("negative", "-1.0"), ("zero", "0.0"), ("nan", "nan"), ("inf", "inf")] {
+    // Below the smallest scale the renderer draws (0.001) is out of range too: 1/s of 0.0005 is
+    // a whole number, so without the bound it would be used silently and drawn at 0.001.
+    let out_of_range = [("two", "2.0"), ("negative", "-1.0"), ("zero", "0.0"), ("nan", "nan"), ("inf", "inf")];
+    let tiny = [("tiny", "0.0005"), ("tinier", "1e-6")];
+    for (name, raw) in out_of_range.into_iter().chain(tiny) {
         let (s, w) = load_with_meta(name, Some(&format!("scale = {raw}\n")));
         assert_eq!(s, 1.0, "scale = {raw}");
         assert_eq!(w.len(), 1, "scale = {raw}: {w:?}");

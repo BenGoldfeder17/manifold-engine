@@ -181,7 +181,7 @@ fn bad_input_is_an_error() {
     let mut o = ok();
     o.emissive_strength = f32::NAN;
     cases.push(("NaN strength", 200, o));
-    for scale in [0.0, 1.5, -0.5, f32::NAN] {
+    for scale in [0.0, 1.5, -0.5, f32::NAN, 0.0005] {
         let mut o = ok();
         o.scale = scale;
         cases.push(("bad scale", 200, o));

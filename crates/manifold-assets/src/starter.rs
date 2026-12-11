@@ -244,7 +244,7 @@ pub struct CustomSlotMeta {
     /// Scalar applied to `emissive`.
     #[serde(default = "default_emissive_strength")]
     pub emissive_strength: f32,
-    /// Size of one image in cells, `(0, 1]` (1.0 = one image per cell face).
+    /// Size of one image in cells, `[0.001, 1]` (1.0 = one image per cell face).
     #[serde(default = "default_override_scale", skip_serializing_if = "is_default_override_scale")]
     pub scale: f32,
 }
@@ -261,14 +261,19 @@ fn is_default_override_scale(v: &f32) -> bool {
     *v == 1.0
 }
 
+/// Smallest material override image size in cells (1/1000 of a cell): the renderer's shader
+/// clamps the scale it reads to this value, so smaller ones are refused.
+pub const MIN_OVERRIDE_SCALE: f32 = 1.0e-3;
+
 /// `raw` as a material override's image size in cells ([`CustomSlotMeta::scale`],
 /// [`AssetRegistry::custom_pbr_scale`]): an error for a value that is not finite or not in
-/// `(0, 1]` (cells have independent charts, so one image cannot span several cells).
+/// `[MIN_OVERRIDE_SCALE, 1]` (cells have independent charts, so one image cannot span several
+/// cells).
 pub fn checked_override_scale(raw: f32) -> Result<f32, String> {
     if !raw.is_finite() {
         Err(format!("scale {raw} is not a finite number"))
-    } else if raw <= 0.0 || raw > 1.0 {
-        Err(format!("scale {raw} is outside (0, 1]"))
+    } else if !(MIN_OVERRIDE_SCALE..=1.0).contains(&raw) {
+        Err(format!("scale {raw} is outside [{MIN_OVERRIDE_SCALE}, 1]"))
     } else {
         Ok(raw)
     }
@@ -298,7 +303,7 @@ pub struct MaterialOverride {
     /// Linear emissive colour (default black), times `emissive_strength` (default 1.0).
     pub emissive: [f32; 3],
     pub emissive_strength: f32,
-    /// Image size in cells, `(0, 1]` (see [`CustomSlotMeta::scale`]; default 1.0).
+    /// Image size in cells, `[0.001, 1]` (see [`CustomSlotMeta::scale`]; default 1.0).
     pub scale: f32,
 }
 
@@ -329,7 +334,7 @@ pub struct AssetRegistry {
     /// `1.0` when the slot is overridden (the procedural emission of the slot must then be dropped),
     /// `0.0` otherwise.
     pub custom_pbr_emissive: [[f32; 4]; 256],
-    /// Per material id `0..=254`: size of one override image in cells, `(0, 1]` (1.0 = one
+    /// Per material id `0..=254`: size of one override image in cells, `[0.001, 1]` (1.0 = one
     /// image per cell face; 0.5 = the image repeats twice across a cell). Read from the `scale`
     /// key of `textures/custom/<slug>.toml`; the renderer treats a value outside the range as 1.0.
     pub custom_pbr_scale: [f32; 256],
@@ -821,7 +826,7 @@ impl AssetRegistry {
     /// `LevelManager::assets_mut()` to keep them across level loads. Errors: slot 255; no free
     /// layers (`MAX_CUSTOM_PBR_LAYERS`); an image with zero size or whose `rgba` length is not
     /// `width * height * 4`; non-finite `emissive`, a negative or non-finite `emissive_strength`; a
-    /// `scale` outside `(0, 1]`. On an error the registry is unchanged.
+    /// `scale` outside `[0.001, 1]`. On an error the registry is unchanged.
     ///
     /// Game ids (`GAME_MATERIAL_FIRST..=254`) can be any cell's `floor_mat`, `wall_mat` or
     /// `ceil_mat` (not a per-edge `EdgeVisuals::wall_mat`, which takes built-in ids only);

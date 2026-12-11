@@ -227,9 +227,23 @@ fn scale_halves_the_pattern() {
     eprintln!("stripes across one cell: scale 1.0 -> {one}, scale 0.5 -> {half}");
     assert_eq!(one, 2, "scale 1.0: one image (a black and a white stripe) per cell");
     assert_eq!(half, 2 * one, "scale 0.5: the image repeats twice across the cell");
-    // A scale written straight into the registry outside (0, 1] is used as 1.0.
+    // A scale written straight into the registry outside [0.001, 1] is used as 1.0.
     assert_eq!(stripes_across_a_cell(&ctx, 7.0, "scale_7"), one);
     assert_eq!(stripes_across_a_cell(&ctx, f32::NAN, "scale_nan"), one);
+    assert_eq!(stripes_across_a_cell(&ctx, 0.0005, "scale_0_0005"), one);
+}
+
+/// The smallest scale the loaders accept is the one the shader clamps to, so no accepted scale
+/// is drawn larger than asked.
+#[test]
+fn smallest_scale_is_the_shaders() {
+    use manifold_assets::starter::{MIN_OVERRIDE_SCALE, checked_override_scale};
+    let src = manifold_render::light_shader_source();
+    let line = src.lines().find(|l| l.contains("fn custom_pbr_scale(")).expect("custom_pbr_scale in light.wgsl");
+    let lit = line.split("params[m].x,").nth(1).and_then(|r| r.split(')').next()).expect("max(params[m].x, <min>)");
+    assert_eq!(lit.trim().parse::<f32>().unwrap(), MIN_OVERRIDE_SCALE, "{line}");
+    assert_eq!(checked_override_scale(MIN_OVERRIDE_SCALE), Ok(MIN_OVERRIDE_SCALE));
+    assert!(checked_override_scale(MIN_OVERRIDE_SCALE * 0.99).is_err());
 }
 
 /// Frame time (High quality, 1280x720, 240 frames) of a 12 x 12 room whose floor, walls and

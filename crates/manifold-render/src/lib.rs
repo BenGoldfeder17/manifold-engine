@@ -287,7 +287,7 @@ struct RenderUniforms {
 struct CustomPbrUniform {
     slots: [u32; 256],
     emissive: [[f32; 4]; 256],
-    /// Per slot: `x` = size of one override image in cells (`scale`, `(0, 1]`); `y`, `z`, `w` are
+    /// Per slot: `x` = size of one override image in cells (`scale`, `[0.001, 1]`); `y`, `z`, `w` are
     /// reserved for later per-slot parameters; write 0.
     params: [[f32; 4]; 256],
 }
@@ -1406,7 +1406,7 @@ impl Renderer {
     /// `custom_pbr_emissive`, `custom_pbr_scale`), replacing whatever was uploaded before: a
     /// registry without overrides clears them. The layers get a full mip chain (plain box
     /// averages, in linear light for albedo), and primary hits sample them bilinearly up close and
-    /// trilinearly far away. A slot's scale outside `(0, 1]` or not finite is used as 1.0, with
+    /// trilinearly far away. A slot's scale outside `[0.001, 1]` or not finite is used as 1.0, with
     /// one warning per upload. Returns how many material slots are overridden on this device (as
     /// [`Renderer::upload_custom_pbr_materials`]). Records the registry's revision and layer
     /// stamps for [`Renderer::sync_material_overrides`].
@@ -2962,7 +2962,7 @@ fn custom_pbr_colour_layers(slots: &[u32], layer_count: usize) -> Vec<bool> {
 }
 
 /// Each enabled slot's override scale, checked with
-/// [`manifold_assets::starter::checked_override_scale`]: a value outside `(0, 1]` or not finite
+/// [`manifold_assets::starter::checked_override_scale`]: a value outside `[0.001, 1]` or not finite
 /// becomes 1.0, and the slots that had one are named in one warning. Disabled slots, and slots
 /// past the end of `scale`, get 1.0.
 fn checked_custom_pbr_scales(slots: &[u32; 256], scale: &[f32]) -> [f32; 256] {
@@ -2979,7 +2979,7 @@ fn checked_custom_pbr_scales(slots: &[u32; 256], scale: &[f32]) -> [f32; 256] {
     }
     if !bad.is_empty() {
         eprintln!(
-            "manifold-render: warning: material override scale must be in (0, 1]; using 1.0 for {}",
+            "manifold-render: warning: material override scale must be in [0.001, 1]; using 1.0 for {}",
             bad.join(", ")
         );
     }
