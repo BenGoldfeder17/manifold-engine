@@ -110,7 +110,7 @@ impl UiCanvas {
         let start = (row + x0 as usize) * 4;
         let end = (row + x1 as usize) * 4;
         if col[3] == 255 {
-            for px in self.rgba[start..end].chunks_exact_mut(4) {
+            for px in self.rgba[start..end].as_chunks_mut::<4>().0 {
                 px.copy_from_slice(&col);
             }
             return;
@@ -123,7 +123,7 @@ impl UiCanvas {
         // so the last result is reused.
         let mut last_in: Option<[u8; 4]> = None;
         let mut last_out = [0u8; 4];
-        for px in self.rgba[start..end].chunks_exact_mut(4) {
+        for px in self.rgba[start..end].as_chunks_mut::<4>().0 {
             let d = px[3] as usize;
             if d == 0 {
                 px.copy_from_slice(&col);
@@ -225,6 +225,7 @@ impl UiCanvas {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn fill_hgrad_rounded_rect(
         &mut self,
         x: i32,
@@ -267,6 +268,7 @@ impl UiCanvas {
         self.fill_vgrad_rounded_rect(x, y, w, h, radius, col, col);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn fill_vgrad_rounded_rect(
         &mut self,
         x: i32,
@@ -318,6 +320,7 @@ impl UiCanvas {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn stroke_rounded_rect(
         &mut self,
         x: i32,
@@ -373,6 +376,7 @@ impl UiCanvas {
 
     /// Signature Manifold glassmorphic card: soft drop shadow, vertical dark slate gradient,
     /// top specular glass sheen, accent border, and subtle top highlight strip.
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_glass_panel(
         &mut self,
         x: i32,
@@ -599,6 +603,7 @@ impl UiCanvas {
     }
 
     /// Draw a rounded pill badge with text inside and return its total width in pixels.
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_pill(
         &mut self,
         x: i32,
@@ -898,6 +903,7 @@ mod tests {
             }
         }
 
+        #[allow(clippy::too_many_arguments)]
         pub fn fill_vgrad_rounded_rect(
             c: &mut UiCanvas,
             x: i32,
@@ -956,6 +962,7 @@ mod tests {
             }
         }
 
+        #[allow(clippy::too_many_arguments)]
         pub fn stroke_rounded_rect(c: &mut UiCanvas, x: i32, y: i32, w: i32, h: i32, radius: f32, t: f32, col: [u8; 4]) {
             let r = radius.min(w as f32 * 0.5).min(h as f32 * 0.5).max(0.0);
             let cx = x as f32 + w as f32 * 0.5;
