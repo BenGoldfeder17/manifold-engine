@@ -322,7 +322,9 @@ pub struct UiRenderContext {
     pub levels: Vec<UiLevelItem>,
     pub settings: UiSettingsSnapshot,
     pub asset_stats: UiAssetStats,
-    /// Game-defined HUD elements (`GameSession::hud_custom`), drawn over the built-in HUD.
+    /// Game-defined HUD elements: `GameSession::hud_custom` followed by
+    /// `hud_custom_per_player[player]` (see `build_ui_context_for_player`), drawn over the built-in
+    /// HUD.
     pub custom: Vec<UiCustomElement>,
 }
 
