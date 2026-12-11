@@ -3797,6 +3797,8 @@ id = "plasma_lantern"
 category = "custom"
 description = "Hovering crystalline plasma lantern"
 target_height = 0.90
+# Sizing as in assets.toml: scale = 0.5 (units x 0.5 = cells; wins), real_scale = true (metres,
+# 1 cell = 2 m), keep_origin = true (the authored origin stays the pivot: wheels, limbs).
 
 [[nodes]]
 name = "core"

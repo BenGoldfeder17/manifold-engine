@@ -150,6 +150,13 @@ fn toml_round_trip() {
         );
     }
 
+    // `manifold asset schema mesh` names the keys and still parses.
+    let schema = manifold_assets::asset_schema_example("mesh");
+    for key in ["keep_origin", "real_scale", "scale"] {
+        assert!(schema.contains(&format!("{key} = ")), "schema does not mention `{key}`");
+    }
+    toml::from_str::<MeshRecipe>(schema).expect("schema example parses as a recipe");
+
     // A code-built recipe from the default plus field updates compiles.
     let mut code = box_recipe("");
     let parts = std::mem::take(&mut code.parts);
