@@ -108,3 +108,27 @@ fn absolute_z_lands_exactly() {
         assert!(frame.instances.is_empty(), "absolute_z = {absolute_z}");
     }
 }
+
+#[test]
+fn a_placement_in_a_missing_cell_adds_nothing() {
+    let (world, mid) = world();
+    let reg = registry();
+    let rest = &reg.mesh("test_block").unwrap().rest_bvh;
+    let at = |cell: CellId, absolute_z| MeshPlacement {
+        mesh_id: "test_block",
+        pose: Pose::new(cell, 0.5, 0.5, 0.0),
+        absolute_z,
+        ..Default::default()
+    };
+    let missing = world.len() as CellId + 3;
+    for absolute_z in [false, true] {
+        // Alone: no instance, and no triangles or nodes uploaded for it either.
+        let frame = reg.build_gpu_frame(&world, &[at(missing, absolute_z)]);
+        assert!(frame.instances.is_empty(), "absolute_z = {absolute_z}");
+        assert_eq!((frame.tris.len(), frame.nodes.len()), (0, 0), "absolute_z = {absolute_z}: BVH appended for nothing");
+        // Before a real placement: the frame is exactly the real placement's.
+        let frame = reg.build_gpu_frame(&world, &[at(missing, absolute_z), at(mid, absolute_z)]);
+        assert_eq!(frame, reg.build_gpu_frame(&world, &[at(mid, absolute_z)]), "absolute_z = {absolute_z}");
+        assert_eq!(frame.tris, rest.tris);
+    }
+}

@@ -790,7 +790,8 @@ impl AssetRegistry {
     /// Placements of one mesh in one pose share one copy of its posed BVH and triangles in the
     /// frame: a mesh without animation always, an animated one at the same clip and the same
     /// wrapped animation time (exactly). Each pose is appended where it first appears in
-    /// `placements`.
+    /// `placements`. A placement (not a view model) whose cell does not exist is skipped and adds
+    /// nothing to the frame.
     pub fn build_gpu_frame_with_clips(
         &self,
         world: &World,
@@ -805,6 +806,11 @@ impl AssetRegistry {
             let Some(&idx) = self.mesh_lookup.get(p.mesh_id) else {
                 continue;
             };
+            // A world placement in a cell that does not exist is skipped before its posed BVH is
+            // appended, so it adds no nodes or triangles to the frame.
+            if !p.view_model && p.pose.cell as usize >= world.len() {
+                continue;
+            }
             let asset = &self.meshes[idx];
             let clip = clips.get(i).copied().unwrap_or(0);
             let (key_clip, key_time) = asset.pose_key(clip, p.anim_time);
@@ -841,10 +847,7 @@ impl AssetRegistry {
             // An absolute height becomes the height above the floor at the pose, so the pivot
             // instance lands at `z_offset` (its portal copies follow it).
             let z_base = if p.absolute_z {
-                let Some(cell) = world.cells.get(p.pose.cell as usize) else {
-                    continue;
-                };
-                p.z_offset - cell.floor.at(p.pose.x, p.pose.y)
+                p.z_offset - world.cell(p.pose.cell).floor.at(p.pose.x, p.pose.y)
             } else {
                 p.z_offset
             };
