@@ -256,6 +256,9 @@ pub struct BlueprintActorDef {
     pub audio_asset: Option<String>,
     #[serde(default)]
     pub tag: Option<String>,
+    /// Interaction reach in cells (default 1.65); the player also needs a clear line to the actor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interact_radius: Option<f32>,
     #[serde(default)]
     pub physics: ActorPhysicsDef,
     /// `[actors.stalker]`: speeds, hearing, catch margin and threat range of a `stalker_ai` actor
@@ -290,6 +293,7 @@ impl Default for BlueprintActorDef {
             mesh_asset: None,
             audio_asset: None,
             tag: None,
+            interact_radius: None,
             physics: ActorPhysicsDef::default(),
             stalker: StalkerTuning::default(),
             pitch_deg: 0.0,
@@ -926,6 +930,7 @@ impl LevelBlueprint {
                 mesh_asset: a.mesh_asset.clone(),
                 audio_asset: a.audio_asset.clone(),
                 tag: a.tag.clone(),
+                interact_radius: a.interact_radius,
                 physics: a.physics,
                 stalker: a.stalker.clone(),
                 pitch: a.pitch_deg.to_radians(),

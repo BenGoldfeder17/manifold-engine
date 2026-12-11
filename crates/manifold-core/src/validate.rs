@@ -308,6 +308,15 @@ pub fn validate(world: &World) -> Report {
                 ));
             }
         }
+        // A bad interaction reach falls back to the default (1.65).
+        if let Some(v) = a.interact_radius
+            && (!v.is_finite() || v <= 0.0)
+        {
+            r.warnings.push(format!(
+                "actor '{}': interact_radius = {v} must be a finite number > 0 (using 1.65)",
+                a.id
+            ));
+        }
     }
 
     let s = world.meta.spawn;

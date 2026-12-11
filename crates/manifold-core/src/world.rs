@@ -347,6 +347,12 @@ pub struct ActorSpawnDef {
     pub audio_asset: Option<String>,
     #[serde(default)]
     pub tag: Option<String>,
+    /// How near (in cells, a straight line in the player's view) the player must be to interact
+    /// with this actor or see its prompt; a clear line from the player's eye is needed as well.
+    /// `None`, or a value that is not a finite number > 0, means 1.65
+    /// (`manifold_gameplay::DEFAULT_ACTOR_INTERACT_RADIUS`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interact_radius: Option<f32>,
     #[serde(default)]
     pub physics: ActorPhysicsDef,
     /// Speeds, hearing, catch margin and threat range of a `stalker_ai` actor (ignored by other
@@ -383,6 +389,7 @@ impl Default for ActorSpawnDef {
             mesh_asset: None,
             audio_asset: None,
             tag: None,
+            interact_radius: None,
             physics: ActorPhysicsDef::default(),
             stalker: StalkerTuning::default(),
             pitch: 0.0,

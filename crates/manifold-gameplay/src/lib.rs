@@ -41,7 +41,7 @@ use manifold_core::motion::{Body, try_move};
 pub use manifold_core::portal::GlueHandle;
 pub use manifold_core::visuals::{EdgeVisuals, FrameTint};
 use manifold_core::rng::{Rng, hash2};
-use manifold_core::topo::{exit_edge, pass_sight, pass_walk, unfold, xf_of};
+use manifold_core::topo::{Unfolded, exit_edge, pass_sight, pass_walk, unfold, xf_of};
 use manifold_core::validate::{can_walk, walk_distances_to};
 use manifold_core::view::{
     Camera, GameStatus, HudState, NO_OWNER, PostEffectsState, PostProfile, SoundAt, SoundCue,
@@ -426,6 +426,11 @@ pub struct Actor {
     pub scale: f32,
     pub mesh_asset: Option<String>,
     pub tag: Option<String>,
+    /// How near (cells, straight line in the player's view) the player must be to interact with
+    /// this actor or be offered its prompt; a clear line from the player's eye to the actor is
+    /// needed as well. From `ActorSpawnDef::interact_radius` (default
+    /// [`DEFAULT_ACTOR_INTERACT_RADIUS`]); a game may change it at run time.
+    pub interact_radius: f32,
     pub anim_time: f32,
     /// Animation clip of `mesh_asset` to play, by name (`None` = clip 0). An unknown name plays
     /// clip 0 and is reported once in [`GameSession::setup_warnings`].
@@ -682,6 +687,10 @@ impl Actor {
             scale: def.scale,
             mesh_asset: def.mesh_asset.clone(),
             tag: def.tag.clone(),
+            interact_radius: def
+                .interact_radius
+                .filter(|r| r.is_finite() && *r > 0.0)
+                .unwrap_or(DEFAULT_ACTOR_INTERACT_RADIUS),
             anim_time: 0.0,
             highlight_timer: 0.0,
             alive: true,
@@ -812,6 +821,21 @@ impl SessionState {
 /// [`MAX_SPRITES`](manifold_core::view::MAX_SPRITES), leaving the rest for characters,
 /// projectiles, debris and markers.
 pub const DEFAULT_PARTICLE_BUDGET: usize = manifold_core::view::MAX_SPRITES * 3 / 4;
+
+/// Default [`Actor::interact_radius`]: how near, in cells, the player must be to interact with
+/// an actor whose `ActorSpawnDef::interact_radius` is not set.
+pub const DEFAULT_ACTOR_INTERACT_RADIUS: f32 = 1.65;
+
+/// With [`GameSession::interact_by_gaze`], the largest angle in radians between a player's view
+/// direction and the direction from the eye to an NPC or actor for it to be the target.
+pub const INTERACT_GAZE_MAX_ANGLE: f32 = 0.6;
+
+/// What an interact press reaches: `GameSession::npcs[i]` or `GameSession::actors[i]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InteractTarget {
+    Npc(usize),
+    Actor(usize),
+}
 
 /// Portal-aware 3D VFX particle rendered via GPU billboard sprites.
 #[derive(Clone, Debug)]
@@ -1034,6 +1058,11 @@ pub struct GameSession {
     pub active_dialogue: Option<(String, String)>,
     pub active_npc_dialogue: Option<ActiveNpcDialogue>,
     pub nearby_prompt: Option<UiInteractPrompt>,
+    /// How the interact key and the prompt choose among the NPCs and actors in reach: `false`
+    /// (default) the nearest; `true` the one closest to where the player looks (the smallest
+    /// angle between the eye's view direction and the direction to it, if below
+    /// [`INTERACT_GAZE_MAX_ANGLE`]; nothing otherwise).
+    pub interact_by_gaze: bool,
     /// Seconds left of player 0's hit marker (set when a projectile that is not a guest's hits
     /// an NPC or actor; each guest has its own).
     pub hitmarker_timer: f32,
@@ -1193,6 +1222,7 @@ impl GameSession {
             active_dialogue: None,
             active_npc_dialogue: None,
             nearby_prompt: None,
+            interact_by_gaze: false,
             hitmarker_timer: 0.0,
             pending_dirty_cells: Vec::new(),
             queued_sfx: Vec::new(),
@@ -2554,59 +2584,138 @@ impl GameSession {
         }
     }
 
-    /// Interact with the closest friendly NPC or interactable actor near the player (only
-    /// actors when `talk` is false: another player's conversation is open).
+    /// Whether the player at `pose` (feet at `feet_z`, eye `eye_z` above them) can reach actor
+    /// `a`, seen through `u` (the actor's cell in the player's sight unfolding): within
+    /// `a.interact_radius` (straight line in the player's chart) and with a clear line from the
+    /// eye to the actor (aimed at 0.25 above its base, or, if blocked, 0.6 above it). Returns the
+    /// squared distance and the point (in the player's chart) the clear line reached.
+    fn actor_in_reach(
+        &self,
+        pose: Pose,
+        feet_z: f32,
+        eye_z: f32,
+        a: &Actor,
+        u: &Unfolded,
+    ) -> Option<(f32, [f32; 3])> {
+        let ap = u.to_root.point([a.pose.x, a.pose.y]);
+        let d2 = (ap[0] - pose.x).powi(2) + (ap[1] - pose.y).powi(2);
+        // Written so that a NaN distance or radius is out of reach.
+        (d2 <= a.interact_radius * a.interact_radius).then_some(())?;
+        let base = self.world.cell(a.pose.cell).floor.at(a.pose.x, a.pose.y)
+            + u.to_root.dz
+            + a.z_offset;
+        let eye = [pose.x, pose.y, feet_z + eye_z];
+        [0.25, 0.6]
+            .into_iter()
+            .map(|h| [ap[0], ap[1], base + h])
+            .find(|&target| clear_line(&self.world, pose.cell, eye, target))
+            .map(|target| (d2, target))
+    }
+
+    /// What an interact press by the player at `pose` (feet at `feet_z`, eye `eye_z` above them,
+    /// looking along `view_dir`) reaches, among the cells of its sight unfolding `sight`:
+    /// friendly NPCs within their `interact_radius + npc_slack` (none when `npc_slack` is
+    /// `None`) and interactable actors that pass [`Self::actor_in_reach`]. The nearest wins
+    /// (an NPC wins a tie), or with [`Self::interact_by_gaze`] the one at the smallest angle
+    /// from `view_dir`, if below [`INTERACT_GAZE_MAX_ANGLE`]. The prompt and the press use this
+    /// one rule, so they always agree.
+    pub(crate) fn interact_target(
+        &self,
+        pose: Pose,
+        feet_z: f32,
+        eye_z: f32,
+        view_dir: [f32; 3],
+        sight: &[Unfolded],
+        npc_slack: Option<f32>,
+    ) -> Option<InteractTarget> {
+        let eye = [pose.x, pose.y, feet_z + eye_z];
+        // Nearest-first scores by distance, gaze by angle; `None` = not a candidate.
+        let score = |d2: f32, target: [f32; 3]| -> Option<f32> {
+            if !self.interact_by_gaze {
+                return Some(d2);
+            }
+            let v = [0, 1, 2].map(|k| target[k] - eye[k]);
+            let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            let angle = if len < 1.0e-6 {
+                0.0
+            } else {
+                let dot = v[0] * view_dir[0] + v[1] * view_dir[1] + v[2] * view_dir[2];
+                (dot / len).clamp(-1.0, 1.0).acos()
+            };
+            (angle < INTERACT_GAZE_MAX_ANGLE).then_some(angle)
+        };
+        let mut best: Option<(f32, InteractTarget)> = None;
+        if let Some(slack) = npc_slack {
+            for (ni, npc) in self.npcs.iter().enumerate() {
+                if !npc.alive || npc.disposition == NpcDisposition::Hostile {
+                    continue;
+                }
+                let Some(u) = sight.iter().find(|u| u.cell == npc.pose.cell) else {
+                    continue;
+                };
+                let np = u.to_root.point([npc.pose.x, npc.pose.y]);
+                let d2 = (np[0] - pose.x).powi(2) + (np[1] - pose.y).powi(2);
+                let reach = npc.interact_radius + slack;
+                if d2 > reach * reach {
+                    continue;
+                }
+                let target = [np[0], np[1], npc.feet_z(&self.world) + u.to_root.dz + 0.6];
+                if let Some(s) = score(d2, target)
+                    && best.as_ref().is_none_or(|(b, _)| s < *b)
+                {
+                    best = Some((s, InteractTarget::Npc(ni)));
+                }
+            }
+        }
+        for (ai, actor) in self.actors.iter().enumerate() {
+            if !actor.alive || !self.actor_is_interactable(actor) {
+                continue;
+            }
+            let Some(u) = sight.iter().find(|u| u.cell == actor.pose.cell) else {
+                continue;
+            };
+            if let Some((d2, target)) = self.actor_in_reach(pose, feet_z, eye_z, actor, u)
+                && let Some(s) = score(d2, target)
+                && best.as_ref().is_none_or(|(b, _)| s < *b)
+            {
+                best = Some((s, InteractTarget::Actor(ai)));
+            }
+        }
+        best.map(|(_, t)| t)
+    }
+
+    /// Interact with the friendly NPC or interactable actor [`Self::interact_target`] picks for
+    /// the acting player (only actors when `talk` is false: another player's conversation is
+    /// open).
     fn interact_nearby(
         &mut self,
         events: &mut Vec<GameEvent>,
         raw_sounds: &mut Vec<SoundAt>,
         talk: bool,
     ) {
-        let unfolded = unfold(&self.world, self.player.pose.cell, 2, 16, pass_sight);
+        // The same neighbourhood the prompt uses, so the prompt and the press agree.
+        let unfolded = unfold(
+            &self.world,
+            self.player.pose.cell,
+            self.sight_depth,
+            self.sight_max_cells.max(1),
+            pass_sight,
+        );
+        let target = self.interact_target(
+            self.player.pose,
+            self.player.phys.z,
+            self.player.eye_z_current,
+            self.player.camera(&self.world).basis().0,
+            &unfolded,
+            talk.then_some(0.0),
+        );
 
-        let mut closest_npc: Option<(String, f32)> = None;
-        for npc in &self.npcs {
-            if !talk || !npc.alive || npc.disposition == NpcDisposition::Hostile {
-                continue;
-            }
-            if let Some(u) = unfolded.iter().find(|u| u.cell == npc.pose.cell) {
-                let np = u.to_root.point([npc.pose.x, npc.pose.y]);
-                let d2 =
-                    (np[0] - self.player.pose.x).powi(2) + (np[1] - self.player.pose.y).powi(2);
-                if d2 <= npc.interact_radius * npc.interact_radius
-                    && closest_npc.as_ref().is_none_or(|(_, best)| d2 < *best)
-                {
-                    closest_npc = Some((npc.id.clone(), d2));
-                }
-            }
-        }
-
-        let mut closest_actor: Option<(usize, f32)> = None;
-        for (ai, actor) in self.actors.iter().enumerate() {
-            if !actor.alive || !self.actor_is_interactable(actor) {
-                continue;
-            }
-            if let Some(u) = unfolded.iter().find(|u| u.cell == actor.pose.cell) {
-                let ap = u.to_root.point([actor.pose.x, actor.pose.y]);
-                let d2 =
-                    (ap[0] - self.player.pose.x).powi(2) + (ap[1] - self.player.pose.y).powi(2);
-                if d2 <= 1.65 * 1.65 && closest_actor.as_ref().is_none_or(|(_, best)| d2 < *best) {
-                    closest_actor = Some((ai, d2));
-                }
-            }
-        }
-
-        let pick_npc = match (&closest_npc, &closest_actor) {
-            (Some((_, nd2)), Some((_, ad2))) => *nd2 <= *ad2,
-            (Some(_), None) => true,
-            _ => false,
-        };
-
-        if pick_npc && let Some((npc_id, _)) = closest_npc {
+        if let Some(InteractTarget::Npc(ni)) = target {
+            let npc_id = self.npcs[ni].id.clone();
             if self.open_npc_dialogue(&npc_id, None) {
                 events.push(GameEvent::NpcTalked { npc_id });
             }
-        } else if let Some((ai, _)) = closest_actor {
+        } else if let Some(InteractTarget::Actor(ai)) = target {
             let actor = &mut self.actors[ai];
             actor.highlight_timer = 2.0;
             let is_pickup = actor.tag.as_deref() == Some("pickup");
@@ -3931,12 +4040,19 @@ impl GameSession {
             });
             self.physics.spawn_projectile(shot);
         }
-        self.nearby_prompt = self.interact_prompt_for(player_pose, &sight_from_player);
+        self.nearby_prompt = self.interact_prompt_for(
+            player_pose,
+            self.player.phys.z,
+            self.player.eye_z_current,
+            self.player.camera(&self.world).basis().0,
+            &sight_from_player,
+        );
         self.guest_prompts = (0..self.guests.len())
             .map(|gi| {
                 let g = &self.guests[gi];
                 let (_, sight) = guest_maps.get(gi)?.as_ref()?;
-                self.interact_prompt_for(g.pose, sight)
+                let view_dir = g.camera(&self.world).basis().0;
+                self.interact_prompt_for(g.pose, g.phys.z, g.eye_z_current, view_dir, sight)
             })
             .collect();
 
