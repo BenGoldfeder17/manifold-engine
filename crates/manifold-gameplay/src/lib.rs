@@ -42,7 +42,7 @@ pub use manifold_core::portal::GlueHandle;
 pub use manifold_core::visuals::{EdgeVisuals, FrameTint};
 use manifold_core::rng::{Rng, hash2};
 use manifold_core::topo::{Unfolded, exit_edge, pass_sight, pass_walk, unfold, xf_of};
-use manifold_core::validate::{can_walk, walk_distances_to};
+use manifold_core::validate::{can_walk_past_props, walk_distances_to};
 use manifold_core::view::{
     Camera, GameStatus, HudState, NO_OWNER, PostEffectsState, PostProfile, SoundAt, SoundCue,
     SoundKind, SpriteInst, hear, sprite_kind,
@@ -613,14 +613,23 @@ fn yaw_tilt_of_axes(fwd: [f32; 3], left: [f32; 3], up: [f32; 3]) -> (f32, MeshTi
     }
 }
 
-/// Walk distances to `to` over the edges a stalker can take (`pass_walk && can_walk`: no vents,
+/// Whether a stalker in `cell` may head through door `e`: a walkable kind (`pass_walk`: no vents)
+/// and `can_walk_past_props` (not the arrival side of a one-way door, not into a void cell, no
+/// step, drop or ceiling it cannot pass). A prop in the next cell does not refuse the door: the
+/// stalker moves with `try_move`, which decides whether it fits past the prop, and a player
+/// standing beside a desk or rack must still be reachable.
+fn stalker_can_step(world: &World, cell: CellId, e: u8) -> bool {
+    pass_walk(&world.cell(cell).edges[e as usize]) && can_walk_past_props(world, cell, e)
+}
+
+/// Walk distances to `to` over the edges a stalker can take ([`stalker_can_step`]: no vents,
 /// not the arrival side of a one-way door). `u32::MAX` = unreachable.
 fn stalker_distances_to(world: &World, to: CellId) -> Vec<u32> {
     let mut back: Vec<Vec<CellId>> = vec![Vec::new(); world.len()];
     for c in 0..world.len() as CellId {
         for e in 0..4u8 {
             let edge = &world.cell(c).edges[e as usize];
-            if pass_walk(edge) && can_walk(world, c, e) {
+            if stalker_can_step(world, c, e) {
                 back[edge.to as usize].push(c);
             }
         }
@@ -648,7 +657,7 @@ fn non_negative(v: f32) -> f32 {
 }
 
 /// The door a patrolling stalker heads for in its cell: one it can walk through
-/// (`pass_walk && can_walk`), not the one it came in by (`patrol_from`) unless that is the only
+/// ([`stalker_can_step`]), not the one it came in by (`patrol_from`) unless that is the only
 /// one. The pick is a hash of the cell, the actor id, `patrol_steps` and `patrol_from` (no `Rng`):
 /// the same every frame in this cell, new after each crossing and each stuck re-pick. `None` =
 /// no door (it stands still).
@@ -657,7 +666,7 @@ fn patrol_door(world: &World, actor: &Actor) -> Option<u8> {
     let mut doors = [0u8; 4];
     let mut n = 0;
     for e in 0..4u8 {
-        if pass_walk(&world.cell(here).edges[e as usize]) && can_walk(world, here, e) {
+        if stalker_can_step(world, here, e) {
             doors[n] = e;
             n += 1;
         }
@@ -4186,7 +4195,7 @@ impl GameSession {
                 let mut best_d = u32::MAX;
                 for e in 0..4u8 {
                     let edge = &self.world.cell(here).edges[e as usize];
-                    if pass_walk(edge) && can_walk(&self.world, here, e) {
+                    if stalker_can_step(&self.world, here, e) {
                         let nd = field.get(edge.to as usize).copied().unwrap_or(u32::MAX);
                         if nd < best_d {
                             best_d = nd;

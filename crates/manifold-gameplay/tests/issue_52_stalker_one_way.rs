@@ -104,3 +104,42 @@ fn stalker_still_walks_ordinary_doors() {
         s.actors[i].pose
     );
 }
+
+/// A 3x1 open room; cell 2 holds a server rack (x 0.32..0.68, y 0.28..0.72), which fails
+/// `can_walk`'s prop-entry test for the door from cell 1. The player stands in cell 2 at
+/// (0.1, 0.5), in plain view west of the rack; a stalker in cell 1 sees them. The stalker walks
+/// through that door (only `try_move` decides whether the prop lets it in) and catches them.
+#[test]
+fn stalker_steps_into_a_prop_cell_to_reach_a_seen_player() {
+    use manifold_core::consts::prop;
+    use manifold_core::view::GameStatus;
+    use manifold_core::validate::can_walk;
+    use manifold_gameplay::AiBehaviorState;
+
+    let mut b = WorldBuilder::new();
+    let r = b.euclidean_room(3, 1, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0);
+    let (c1, c2) = (r.at(1, 0), r.at(2, 0));
+    b.cell_mut(c2).prop = prop::SERVER_RACK;
+    b.cell_mut(c2).prop_seed = 0;
+    let mut world = b.finish(LevelMeta::default());
+    assert!(!can_walk(&world, c1, 0), "can_walk refuses the edge into the rack cell");
+    world.meta.spawn = Pose::new(c2, 0.1, 0.5, std::f32::consts::PI);
+    let mut s = GameSession::new(world, AssetRegistry::builtin_starter(), PostProfile::CleanModern);
+    let def = ActorSpawnDef::new("hunter", "stalker_ai", Pose::new(c1, 0.5, 0.5, 0.0));
+    let i = s.spawn_actor_from_def(&def);
+    let mut chased = false;
+    for _ in 0..(6.0 / DT) as usize {
+        s.step(&PlayerInput::default(), DT);
+        chased |= s.actors[i].ai_state == AiBehaviorState::Chase;
+        if s.status != GameStatus::Playing {
+            break;
+        }
+    }
+    assert!(chased, "the stalker sees the player");
+    assert_eq!(
+        s.status,
+        GameStatus::GameOver,
+        "the stalker never caught the seen player; last pose {:?}",
+        s.actors[i].pose
+    );
+}
