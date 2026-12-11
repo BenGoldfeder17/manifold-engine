@@ -63,7 +63,16 @@ fn frame_scene<'a>(world: &'a World, frame: &'a MeshGpuFrame, camera: Camera) ->
 
 /// 1-texel black / white checker of side `n`.
 fn checker(n: usize) -> Vec<u8> {
-    (0..n * n).flat_map(|i| { let v = if (i % n + i / n) % 2 == 0 { 0 } else { 255 }; [v, v, v, 255] }).collect()
+    (0..n * n)
+        .flat_map(|i| {
+            let v = if (i % n + i / n).is_multiple_of(2) {
+                0
+            } else {
+                255
+            };
+            [v, v, v, 255]
+        })
+        .collect()
 }
 
 /// A 1-cell upright square quad facing -X, UVs 0..1 over it, textured with `small` (256 layers)
