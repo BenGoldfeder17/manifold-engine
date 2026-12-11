@@ -2914,7 +2914,10 @@ impl GameSession {
     /// `None`) and interactable actors that pass [`Self::actor_in_reach`]. The nearest wins
     /// (an NPC wins a tie), or with [`Self::interact_by_gaze`] the one at the smallest angle
     /// from `view_dir`, if below [`INTERACT_GAZE_MAX_ANGLE`]. The prompt and the press use this
-    /// one rule, so they always agree.
+    /// one rule, so they agree on every actor; they differ only for a friendly NPC between its
+    /// `interact_radius` and 0.35 beyond it, which the prompt offers (`npc_slack` 0.35) and the
+    /// press does not reach (`npc_slack` 0): there the prompt can name the NPC while a press acts
+    /// on another target or on nothing.
     pub(crate) fn interact_target(
         &self,
         pose: Pose,
