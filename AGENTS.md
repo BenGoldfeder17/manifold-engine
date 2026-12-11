@@ -87,6 +87,7 @@ Never guess whether your level, custom `.glb` placement, lighting, or shader cha
    ```bash
    cargo test -p <crate>
    ```
+   A change to the engine crates or templates must also leave `cargo clippy --workspace --all-targets -- -D warnings` passing, which CI runs before the tests: fix a lint, or allow a deliberate one on its item with `#[allow(clippy::<lint>, reason = "...")]` rather than for a whole crate.
 2. **Topological & Walkability Lint**:
    ```bash
    cargo run -p manifold-cli -- validate --blueprint <your_level.toml>
