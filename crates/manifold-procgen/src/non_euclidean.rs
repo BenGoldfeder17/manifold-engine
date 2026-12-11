@@ -120,7 +120,7 @@ pub fn mobius_corridor(b: &mut WorldBuilder, _rng: &mut Rng, params: &PieceParam
     b.set_decor(hub.at(0, 1), 2, decor::ARROW_RIGHT, 0);
 
     for cid in hub.cells().chain(hall.cells()) {
-        if (cid - first) % 2 == 0 {
+        if (cid - first).is_multiple_of(2) {
             b.cell_mut(cid).light = Light::On;
         }
     }
@@ -307,7 +307,7 @@ pub fn asymmetric_bypass(b: &mut WorldBuilder, _rng: &mut Rng, params: &PiecePar
     );
 
     for cid in first..b.len() {
-        if (cid - first) % 2 == 0 {
+        if (cid - first).is_multiple_of(2) {
             b.cell_mut(cid).light = Light::On;
         }
     }
