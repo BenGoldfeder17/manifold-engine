@@ -349,6 +349,10 @@ pub struct ActorSpawnDef {
     pub tag: Option<String>,
     #[serde(default)]
     pub physics: ActorPhysicsDef,
+    /// Speeds, hearing, catch margin and threat range of a `stalker_ai` actor (ignored by other
+    /// archetypes). Copied to `Actor::stalker` at spawn, where a game may change it at run time.
+    #[serde(default, skip_serializing_if = "StalkerTuning::is_default")]
+    pub stalker: StalkerTuning,
     /// Pitch of the mesh in radians after `pose.yaw` (positive raises its forward axis, like
     /// `Camera::pitch`). Visual only: the physics collider does not tilt.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -380,6 +384,7 @@ impl Default for ActorSpawnDef {
             audio_asset: None,
             tag: None,
             physics: ActorPhysicsDef::default(),
+            stalker: StalkerTuning::default(),
             pitch: 0.0,
             roll: 0.0,
         }
@@ -633,6 +638,50 @@ impl Default for NpcTuning {
             hover: 0.0,
             hitbox_radius: None,
             hitbox_height: None,
+        }
+    }
+}
+
+/// Per-actor tuning of a `stalker_ai` actor ([`ActorSpawnDef::stalker`], blueprint
+/// `[actors.stalker]`). Every field has a serde default equal to the engine's built-in value.
+/// Other archetypes ignore it. Negative or NaN speeds and margins act as 0.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StalkerTuning {
+    /// Cells per second while chasing (seen the player).
+    pub chase_speed: f32,
+    /// Cells per second while investigating a heard noise.
+    pub investigate_speed: f32,
+    /// Cells per second while patrolling.
+    pub patrol_speed: f32,
+    /// Walk distance (cells, through doors) within which a loud enough player is heard.
+    pub hearing_cells: u32,
+    /// Player noise above which it is heard (crouch-walk 0.15, walk 0.45, sprint 1.0).
+    pub hearing_noise: f32,
+    /// Extra reach beyond touching (cells) at which the player is caught.
+    pub catch_margin: f32,
+    /// Walk distance (cells) within which the stalker raises `threat` (1 at 0 cells, 0 at this
+    /// distance). `0` = this stalker raises no threat.
+    pub threat_cells: u32,
+}
+
+impl StalkerTuning {
+    /// True when every field still has the engine's built-in value.
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl Default for StalkerTuning {
+    fn default() -> Self {
+        Self {
+            chase_speed: 2.15,
+            investigate_speed: 1.35,
+            patrol_speed: 0.85,
+            hearing_cells: 12,
+            hearing_noise: 0.4,
+            catch_margin: 0.06,
+            threat_cells: 10,
         }
     }
 }

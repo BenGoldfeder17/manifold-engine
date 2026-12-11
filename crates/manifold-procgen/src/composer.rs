@@ -328,6 +328,7 @@ fn try_compose(cfg: &ComposeConfig, seed: u64) -> World {
             physics: Default::default(),
             pitch: 0.0,
             roll: 0.0,
+            ..ActorSpawnDef::default()
         });
     }
     if cfg.archetype == LevelArchetype::LiminalBackrooms
@@ -345,6 +346,7 @@ fn try_compose(cfg: &ComposeConfig, seed: u64) -> World {
             physics: Default::default(),
             pitch: 0.0,
             roll: 0.0,
+            ..ActorSpawnDef::default()
         });
     }
 
@@ -488,6 +490,7 @@ fn build_strict_euclidean_facility(
             physics: Default::default(),
             pitch: 0.0,
             roll: 0.0,
+            ..ActorSpawnDef::default()
         },
         ActorSpawnDef {
             id: "hall_artifact".into(),
@@ -501,6 +504,7 @@ fn build_strict_euclidean_facility(
             physics: Default::default(),
             pitch: 0.0,
             roll: 0.0,
+            ..ActorSpawnDef::default()
         },
         ActorSpawnDef {
             id: format!("lab_crate_t{tier}"),
@@ -514,6 +518,7 @@ fn build_strict_euclidean_facility(
             physics: Default::default(),
             pitch: 0.0,
             roll: 0.0,
+            ..ActorSpawnDef::default()
         },
     ];
 

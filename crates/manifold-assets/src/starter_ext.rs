@@ -637,6 +637,7 @@ pub fn starter_nexus_citadel_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "plaza_oak".into(),
@@ -653,6 +654,7 @@ pub fn starter_nexus_citadel_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "plaza_bench".into(),
@@ -669,6 +671,7 @@ pub fn starter_nexus_citadel_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "plaza_hoverbike".into(),
@@ -685,6 +688,7 @@ pub fn starter_nexus_citadel_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "bazaar_vending".into(),
@@ -701,6 +705,7 @@ pub fn starter_nexus_citadel_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "bazaar_arcade".into(),
@@ -717,6 +722,7 @@ pub fn starter_nexus_citadel_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "bazaar_billboard".into(),
@@ -733,6 +739,7 @@ pub fn starter_nexus_citadel_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "archive_data_core".into(),
@@ -749,6 +756,7 @@ pub fn starter_nexus_citadel_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
         ],
         npcs: vec![
@@ -1285,6 +1293,7 @@ pub fn starter_arctic_observatory_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "glacier_radar".into(),
@@ -1301,6 +1310,7 @@ pub fn starter_arctic_observatory_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "arctic_pine".into(),
@@ -1317,6 +1327,7 @@ pub fn starter_arctic_observatory_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "dome_crystal_tree".into(),
@@ -1333,6 +1344,7 @@ pub fn starter_arctic_observatory_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "dome_teleporter".into(),
@@ -1349,6 +1361,7 @@ pub fn starter_arctic_observatory_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
         ],
         npcs: vec![

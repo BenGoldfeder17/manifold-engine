@@ -51,7 +51,7 @@ use manifold_core::view::{MAX_DECALS_PER_CELL, MAX_PLACED_DECALS, PlacedDecal, d
 use manifold_physics::PhysicsRayHit;
 use manifold_core::world::{
     ActorSpawnDef, CellId, DoorSpawnDef, DynamicLightDef, EdgeKind, EventRuleDef, Light,
-    NpcDisposition, NpcRole, NpcSpawnDef, Pose, RuleAction, RuleCondition, World,
+    NpcDisposition, NpcRole, NpcSpawnDef, Pose, RuleAction, RuleCondition, StalkerTuning, World,
 };
 use manifold_light::{BakeConfig, bake, rebake_around};
 use manifold_physics::{
@@ -441,6 +441,11 @@ pub struct Actor {
     pub ai_state: AiBehaviorState,
     pub ai_target_cell: Option<CellId>,
     pub ai_cooldown: f32,
+    /// Speeds, hearing, catch margin and threat range of a [`ActorArchetype::StalkerAi`] (from
+    /// `ActorSpawnDef::stalker`); other archetypes ignore it. Read every step, so a game may change
+    /// it at run time (`actor.stalker.chase_speed += 0.2`). Negative or non-finite speeds and catch
+    /// margins act as 0.
+    pub stalker: StalkerTuning,
     /// Pitch and roll of the mesh after `pose.yaw` (from `ActorSpawnDef::pitch` / `roll`).
     /// Visual only: the physics body stays an upright cylinder.
     pub tilt: MeshTilt,
@@ -580,6 +585,11 @@ fn stalker_distances_to(world: &World, to: CellId) -> Vec<u32> {
     dist
 }
 
+/// A game-set stalker speed or margin as used: negative and non-finite values act as 0.
+fn non_negative(v: f32) -> f32 {
+    if v.is_finite() { v.max(0.0) } else { 0.0 }
+}
+
 impl Actor {
     pub fn from_spawn_def(def: &ActorSpawnDef) -> Self {
         let archetype = match def.archetype.as_str() {
@@ -640,6 +650,7 @@ impl Actor {
             ai_state: AiBehaviorState::Patrol,
             ai_target_cell: None,
             ai_cooldown: 1.0,
+            stalker: def.stalker.clone(),
             anim_clip: None,
             tilt: MeshTilt::new(def.pitch, def.roll),
             view_model: None,
@@ -3567,8 +3578,9 @@ impl GameSession {
                 .get(actor.pose.cell as usize)
                 .copied()
                 .unwrap_or(u32::MAX);
-            if graph_d < 10 {
-                let t = 1.0 - (graph_d as f32 / 10.0);
+            let threat_cells = actor.stalker.threat_cells;
+            if threat_cells > 0 && graph_d < threat_cells {
+                let t = 1.0 - (graph_d as f32 / threat_cells as f32);
                 max_threat = max_threat.max(t);
             }
 
@@ -3605,16 +3617,18 @@ impl GameSession {
                 actor.ai_state = AiBehaviorState::Chase;
                 actor.ai_target_cell = Some(player_pose.cell);
                 max_threat = max_threat.max(0.85);
-            } else if player_noise > 0.4 && graph_d <= 12 {
+            } else if player_noise > actor.stalker.hearing_noise
+                && graph_d <= actor.stalker.hearing_cells
+            {
                 actor.ai_state = AiBehaviorState::Investigate;
                 actor.ai_target_cell = Some(player_pose.cell);
             }
 
-            let ai_speed = match actor.ai_state {
-                AiBehaviorState::Chase => 2.15,
-                AiBehaviorState::Investigate => 1.35,
-                AiBehaviorState::Patrol => 0.85,
-            };
+            let ai_speed = non_negative(match actor.ai_state {
+                AiBehaviorState::Chase => actor.stalker.chase_speed,
+                AiBehaviorState::Investigate => actor.stalker.investigate_speed,
+                AiBehaviorState::Patrol => actor.stalker.patrol_speed,
+            });
 
             // The player is pushed out of the stalker's hitbox, so "caught" means touching it.
             let stalker_r = self
@@ -3622,7 +3636,7 @@ impl GameSession {
                 .body(actor.body_id.unwrap_or(BodyId::MAX))
                 .map(|b| b.shape.radius_xy())
                 .unwrap_or(0.16);
-            let catch_r = BODY_R + stalker_r + 0.06;
+            let catch_r = BODY_R + stalker_r + non_negative(actor.stalker.catch_margin);
 
             let mut target_xy = [0.5f32, 0.5f32];
             if actor.pose.cell == player_pose.cell && actor.ai_state == AiBehaviorState::Chase {

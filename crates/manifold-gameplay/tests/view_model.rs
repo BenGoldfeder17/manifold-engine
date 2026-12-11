@@ -33,6 +33,7 @@ fn actor_def(id: &str, pose: Pose, mesh: &str, tag: Option<&str>) -> ActorSpawnD
         physics: ActorPhysicsDef::default(),
         pitch: 0.0,
         roll: 0.0,
+        ..ActorSpawnDef::default()
     }
 }
 

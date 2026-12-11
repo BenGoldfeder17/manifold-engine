@@ -66,6 +66,7 @@ fn barrel(id: &str, pose: Pose) -> ActorSpawnDef {
         physics: ActorPhysicsDef::default(),
         pitch: 0.0,
         roll: 0.0,
+        ..ActorSpawnDef::default()
     }
 }
 

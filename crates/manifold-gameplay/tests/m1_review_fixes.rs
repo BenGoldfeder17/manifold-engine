@@ -80,6 +80,7 @@ fn actor_def(id: &str, pose: Pose, tag: Option<&str>) -> ActorSpawnDef {
         physics: ActorPhysicsDef::default(),
         pitch: 0.0,
         roll: 0.0,
+        ..ActorSpawnDef::default()
     }
 }
 

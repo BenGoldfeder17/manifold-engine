@@ -11,7 +11,7 @@ use crate::world::{
     ActorPhysicsDef, ActorSpawnDef, ConstraintDef, ConstraintKind, DialogueNodeDef, DoorSpawnDef,
     DynamicLightDef, EdgeKind, EventRuleDef, ForceFieldDef, ForceFieldKind, GeometryMode,
     LevelMeta, Light, NpcBehavior, NpcDisposition, NpcRole, NpcSpawnDef, NpcTuning, Pose,
-    SkySettings, TriggerSpawnDef, World,
+    SkySettings, StalkerTuning, TriggerSpawnDef, World,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -258,6 +258,10 @@ pub struct BlueprintActorDef {
     pub tag: Option<String>,
     #[serde(default)]
     pub physics: ActorPhysicsDef,
+    /// `[actors.stalker]`: speeds, hearing, catch margin and threat range of a `stalker_ai` actor
+    /// (ignored by other archetypes). Omitted keys keep the engine's built-in values.
+    #[serde(default, skip_serializing_if = "StalkerTuning::is_default")]
+    pub stalker: StalkerTuning,
     /// Mesh pitch in degrees after `yaw_deg` (positive tips the front up). Visual only.
     #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub pitch_deg: f32,
@@ -287,6 +291,7 @@ impl Default for BlueprintActorDef {
             audio_asset: None,
             tag: None,
             physics: ActorPhysicsDef::default(),
+            stalker: StalkerTuning::default(),
             pitch_deg: 0.0,
             roll_deg: 0.0,
         }
@@ -922,6 +927,7 @@ impl LevelBlueprint {
                 audio_asset: a.audio_asset.clone(),
                 tag: a.tag.clone(),
                 physics: a.physics,
+                stalker: a.stalker.clone(),
                 pitch: a.pitch_deg.to_radians(),
                 roll: a.roll_deg.to_radians(),
             });
