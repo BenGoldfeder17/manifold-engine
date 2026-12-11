@@ -446,15 +446,8 @@ fn upload_session_assets(
     if !sess.assets.large_mesh_textures.is_empty() {
         renderer.upload_large_mesh_textures(device, queue, &sess.assets.large_mesh_textures);
     }
-    if !sess.assets.custom_pbr_layers.is_empty() {
-        renderer.upload_custom_pbr_materials(
-            device,
-            queue,
-            &sess.assets.custom_pbr_layers,
-            &sess.assets.custom_pbr_slots,
-            &sess.assets.custom_pbr_emissive,
-        );
-    }
+    // Always: a level without material overrides clears the previous level's.
+    renderer.upload_material_overrides(device, queue, &sess.assets);
     renderer.upload_vfx_atlases(device, queue, &sess.assets);
     renderer.upload_placed_decals(device, queue, sess.placed_decals());
 }

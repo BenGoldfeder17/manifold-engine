@@ -279,25 +279,31 @@ struct RenderUniforms {
     view_player: [u32; 4],
 }
 
-/// `struct CustomPbrSlots` in `light.wgsl`: base layer per material slot (`u32::MAX` = procedural)
-/// and per-slot emission (rgb linear x strength, `a = 1` when overridden).
+/// `struct CustomPbrSlots` in `light.wgsl`: base layer per material slot (`u32::MAX` = procedural),
+/// per-slot emission (rgb linear x strength, `a = 1` when overridden) and per-slot parameters.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 struct CustomPbrUniform {
     slots: [u32; 128],
     emissive: [[f32; 4]; 128],
+    /// Per slot: `x` = size of one override image in cells (`scale`, `(0, 1]`); `y`, `z`, `w` are
+    /// reserved for later per-slot parameters; write 0.
+    params: [[f32; 4]; 128],
 }
 
 impl CustomPbrUniform {
-    /// Slots that are disabled (`u32::MAX`) get no emission override either.
-    fn new(slots: &[u32; 128], emissive: &[[f32; 4]; 128]) -> Self {
+    /// Slots that are disabled (`u32::MAX`) get no emission override either, and scale 1.0.
+    fn new(slots: &[u32; 128], emissive: &[[f32; 4]; 128], scale: &[f32; 128]) -> Self {
         let mut e = *emissive;
+        let mut params = [[1.0, 0.0, 0.0, 0.0]; 128];
         for (k, s) in slots.iter().enumerate() {
             if *s == u32::MAX {
                 e[k] = [0.0; 4];
+            } else {
+                params[k][0] = scale[k];
             }
         }
-        Self { slots: *slots, emissive: e }
+        Self { slots: *slots, emissive: e, params }
     }
 }
 
@@ -777,7 +783,9 @@ impl Renderer {
                     binding: 16,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        // Filterable: material overrides are sampled trilinearly on primary hits
+                        // (binding 18).
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
                         view_dimension: wgpu::TextureViewDimension::D2Array,
                         multisampled: false,
                     },
@@ -1020,7 +1028,7 @@ impl Renderer {
         queue.write_buffer(
             &custom_pbr_slots_buf,
             0,
-            bytemuck::bytes_of(&CustomPbrUniform::new(&[u32::MAX; 128], &[[0.0; 4]; 128])),
+            bytemuck::bytes_of(&CustomPbrUniform::new(&[u32::MAX; 128], &[[0.0; 4]; 128], &[1.0; 128])),
         );
 
         let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -1365,6 +1373,9 @@ impl Renderer {
     /// overridden, which replaces the procedural material's emission). Returns how many material
     /// slots are overridden on this device (slots whose maps do not fit the device's texture-array
     /// layers keep their procedural look, with a warning).
+    ///
+    /// Every image is one per cell (scale 1.0); [`Renderer::upload_material_overrides`] also
+    /// uploads each slot's `scale`. Both build the layers' mip chains, so overrides are filtered.
     pub fn upload_custom_pbr_materials(
         &mut self,
         device: &wgpu::Device,
@@ -1372,6 +1383,43 @@ impl Renderer {
         layers: &[Vec<u8>],
         slots: &[u32; 128],
         emissive: &[[f32; 4]; 128],
+    ) -> usize {
+        self.upload_custom_pbr_with_scales(device, queue, layers, slots, emissive, &[1.0; 128])
+    }
+
+    /// Upload the material overrides of `assets` (`custom_pbr_layers`, `custom_pbr_slots`,
+    /// `custom_pbr_emissive`, `custom_pbr_scale`), replacing whatever was uploaded before: a
+    /// registry without overrides clears them. The layers get a full mip chain (plain box
+    /// averages, in linear light for albedo), and primary hits sample them bilinearly up close and
+    /// trilinearly far away. A slot's scale outside `(0, 1]` or not finite is used as 1.0, with
+    /// one warning per upload. Returns how many material slots are overridden on this device (as
+    /// [`Renderer::upload_custom_pbr_materials`]).
+    pub fn upload_material_overrides(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        assets: &AssetRegistry,
+    ) -> usize {
+        self.upload_custom_pbr_with_scales(
+            device,
+            queue,
+            &assets.custom_pbr_layers,
+            &assets.custom_pbr_slots,
+            &assets.custom_pbr_emissive,
+            &assets.custom_pbr_scale,
+        )
+    }
+
+    /// Shared body of [`Renderer::upload_custom_pbr_materials`] and
+    /// [`Renderer::upload_material_overrides`].
+    fn upload_custom_pbr_with_scales(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layers: &[Vec<u8>],
+        slots: &[u32; 128],
+        emissive: &[[f32; 4]; 128],
+        scale: &[f32; 128],
     ) -> usize {
         let max_layers = device.limits().max_texture_array_layers;
         let keep = clamp_custom_pbr_layer_count(layers.len(), max_layers);
@@ -1384,11 +1432,21 @@ impl Renderer {
                 layers.len() / 3
             );
         }
-        self.custom_pbr_tex_view = create_mesh_tex_array(device, queue, &layers[..keep]);
+        let scale = checked_custom_pbr_scales(&slots, scale);
+        let (tex, view) = create_mesh_layer_array(device, "manifold-custom-pbr", MESH_TEX_SIZE, keep.max(1) as u32);
+        if keep == 0 {
+            // No slot names it: a white placeholder so the binding is valid.
+            let white = vec![255u8; (MESH_TEX_SIZE * MESH_TEX_SIZE * 4) as usize];
+            write_custom_pbr_layers(queue, &tex, &[white], &[false], 0, MESH_TEX_SIZE);
+        } else {
+            let kinds = custom_pbr_colour_layers(&slots, keep);
+            write_custom_pbr_layers(queue, &tex, &layers[..keep], &kinds, 0, MESH_TEX_SIZE);
+        }
+        self.custom_pbr_tex_view = view;
         queue.write_buffer(
             &self.custom_pbr_slots_buf,
             0,
-            bytemuck::bytes_of(&CustomPbrUniform::new(&slots, emissive)),
+            bytemuck::bytes_of(&CustomPbrUniform::new(&slots, emissive, &scale)),
         );
         slots.iter().filter(|&&s| s != u32::MAX).count()
     }
@@ -2782,6 +2840,43 @@ fn custom_pbr_slots_within(slots: &[u32; 128], kept_layers: usize) -> [u32; 128]
     out
 }
 
+/// Which of the first `layer_count` custom PBR layers hold colour (`true`: an enabled slot's
+/// base layer, its albedo) rather than data (the normal and ORM layers after it, and layers no
+/// slot names). Read from the slot table, since games may fill the layers in any order.
+fn custom_pbr_colour_layers(slots: &[u32], layer_count: usize) -> Vec<bool> {
+    let mut colour = vec![false; layer_count];
+    for &s in slots.iter().filter(|&&s| s != u32::MAX) {
+        if let Some(c) = colour.get_mut(s as usize) {
+            *c = true;
+        }
+    }
+    colour
+}
+
+/// Each enabled slot's override scale, checked with
+/// [`manifold_assets::starter::checked_override_scale`]: a value outside `(0, 1]` or not finite
+/// becomes 1.0, and the slots that had one are named in one warning. Disabled slots get 1.0.
+fn checked_custom_pbr_scales(slots: &[u32; 128], scale: &[f32; 128]) -> [f32; 128] {
+    let mut out = [1.0f32; 128];
+    let mut bad = Vec::new();
+    for (k, &s) in slots.iter().enumerate() {
+        if s == u32::MAX {
+            continue;
+        }
+        match manifold_assets::starter::checked_override_scale(scale[k]) {
+            Ok(v) => out[k] = v,
+            Err(e) => bad.push(format!("slot {k}: {e}")),
+        }
+    }
+    if !bad.is_empty() {
+        eprintln!(
+            "manifold-render: warning: material override scale must be in (0, 1]; using 1.0 for {}",
+            bad.join(", ")
+        );
+    }
+    out
+}
+
 /// Build a `MESH_TEX_SIZE`² RGBA8 texture array from `layers` (one white layer when empty).
 /// The caller must already have clamped `layers` to the device's array-layer limit. A layer with
 /// the wrong byte size is left white instead of failing validation.
@@ -2891,31 +2986,62 @@ fn write_mipped_layers(queue: &wgpu::Queue, tex: &wgpu::Texture, layers: &[Vec<u
             );
             &white
         };
-        let write = |level: u32, side: u32, bytes: &[u8]| {
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: tex,
-                    mip_level: level,
-                    origin: wgpu::Origin3d { x: 0, y: 0, z },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                bytes,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(side * 4),
-                    rows_per_image: Some(side),
-                },
-                wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
-            );
-        };
         // Fully transparent texels take their visible neighbours' colour on the GPU copy only
         // (filtering would blend their hidden colour into cutout edges); the mips are built from
         // that copy. The registry's layer, which the CPU twin and the exporter read, is unchanged.
         let bled = manifold_assets::mesh_texture::bleed_transparent_texels(data, size);
         let data = bled.as_deref().unwrap_or(data);
-        write(0, size, data);
+        write_layer_level(queue, tex, z, 0, size, data);
         for (k, level) in manifold_assets::mip_chain(data, size).iter().enumerate() {
-            write(k as u32 + 1, (size >> (k + 1)).max(1), level);
+            write_layer_level(queue, tex, z, k as u32 + 1, (size >> (k + 1)).max(1), level);
+        }
+    }
+}
+
+/// Write mip `level` (side `side`, RGBA8 `bytes`) of array layer `z` of `tex`.
+fn write_layer_level(queue: &wgpu::Queue, tex: &wgpu::Texture, z: u32, level: u32, side: u32, bytes: &[u8]) {
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: tex,
+            mip_level: level,
+            origin: wgpu::Origin3d { x: 0, y: 0, z },
+            aspect: wgpu::TextureAspect::All,
+        },
+        bytes,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(side * 4),
+            rows_per_image: Some(side),
+        },
+        wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+    );
+}
+
+/// Write custom PBR override `layers` (each `size`² RGBA8) with their full mip chain into `tex`
+/// (created with every mip level of `size`), `layers[i]` at array layer `first + i`. Level 0 is
+/// the bytes as given; levels 1.. are plain 2x2 averages
+/// ([`manifold_assets::mesh_texture::mip_chain_unweighted`]): in linear light for a colour
+/// (albedo) layer (`kinds[i] == true`), byte by byte for data layers (normal, ORM), so neither
+/// alpha (the ORM map's alpha is the emission mask) nor transparent texels change other channels.
+/// A layer whose byte size is not `size`² RGBA8 is written white instead of failing validation.
+fn write_custom_pbr_layers(queue: &wgpu::Queue, tex: &wgpu::Texture, layers: &[Vec<u8>], kinds: &[bool], first: u32, size: u32) {
+    let layer_bytes = (size * size * 4) as usize;
+    let white = vec![255u8; layer_bytes];
+    for (i, layer) in layers.iter().enumerate() {
+        let z = first + i as u32;
+        let data: &[u8] = if layer.len() == layer_bytes {
+            layer
+        } else {
+            eprintln!(
+                "manifold-render: warning: custom PBR texture layer {z} has {} bytes, expected {layer_bytes} ({size}x{size}); using white",
+                layer.len()
+            );
+            &white
+        };
+        write_layer_level(queue, tex, z, 0, size, data);
+        let colour = kinds.get(i).copied().unwrap_or(false);
+        for (k, level) in manifold_assets::mesh_texture::mip_chain_unweighted(data, size, colour).iter().enumerate() {
+            write_layer_level(queue, tex, z, k as u32 + 1, (size >> (k + 1)).max(1), level);
         }
     }
 }
@@ -3288,6 +3414,46 @@ mod tests {
             })
             .expect("MAX_LEAF_TRIS in march.wgsl");
         assert_eq!(leaf, manifold_assets::MAX_LEAF_TRIS);
+    }
+
+    #[test]
+    fn custom_pbr_uniform_matches_wgsl() {
+        let module = naga::front::wgsl::parse_str(&light_shader_source()).unwrap();
+        let mut layouter = naga::proc::Layouter::default();
+        layouter.update(module.to_ctx()).unwrap();
+        let (h, _) = module
+            .types
+            .iter()
+            .find(|(_, t)| t.name.as_deref() == Some("CustomPbrSlots"))
+            .expect("CustomPbrSlots in light.wgsl");
+        assert_eq!(layouter[h].size as usize, std::mem::size_of::<CustomPbrUniform>());
+        assert_eq!(std::mem::size_of::<CustomPbrUniform>(), 4608);
+        // Disabled slots: no emission, scale 1.0; enabled slots carry their scale, yzw = 0.
+        let mut slots = [u32::MAX; 128];
+        slots[3] = 0;
+        let mut scale = [0.25f32; 128];
+        scale[3] = 0.5;
+        let u = CustomPbrUniform::new(&slots, &[[1.0; 4]; 128], &scale);
+        assert_eq!((u.params[3], u.params[4]), ([0.5, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]));
+        assert_eq!((u.emissive[3], u.emissive[4]), ([1.0; 4], [0.0; 4]));
+    }
+
+    #[test]
+    fn colour_layers_follow_the_slot_table() {
+        // Slot 0 at layer 3, slot 7 at layer 0, slot 9 past the kept layers; layers 6..8 unnamed.
+        let mut slots = [u32::MAX; 128];
+        slots[0] = 3;
+        slots[7] = 0;
+        slots[9] = 12;
+        let kinds = custom_pbr_colour_layers(&slots, 9);
+        assert_eq!(kinds, vec![true, false, false, true, false, false, false, false, false]);
+        assert!(custom_pbr_colour_layers(&[u32::MAX; 128], 0).is_empty());
+        // Scales: enabled slots checked (out of range or NaN -> 1.0), disabled slots 1.0.
+        let mut scale = [0.5f32; 128];
+        scale[0] = 2.0;
+        scale[9] = f32::NAN;
+        let checked = checked_custom_pbr_scales(&slots, &scale);
+        assert_eq!((checked[0], checked[7], checked[9], checked[1]), (1.0, 0.5, 1.0, 1.0));
     }
 
     #[test]

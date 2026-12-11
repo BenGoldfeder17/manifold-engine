@@ -680,13 +680,7 @@ fn cmd_shot(args: &[String]) -> Result<(), String> {
         renderer.upload_large_mesh_textures(&ctx.device, &ctx.queue, &session.assets.large_mesh_textures);
     }
     if !session.assets.custom_pbr_layers.is_empty() {
-        renderer.upload_custom_pbr_materials(
-            &ctx.device,
-            &ctx.queue,
-            &session.assets.custom_pbr_layers,
-            &session.assets.custom_pbr_slots,
-            &session.assets.custom_pbr_emissive,
-        );
+        renderer.upload_material_overrides(&ctx.device, &ctx.queue, &session.assets);
     }
     renderer.upload_vfx_atlases(&ctx.device, &ctx.queue, &session.assets);
     renderer.upload_placed_decals(&ctx.device, &ctx.queue, session.placed_decals());
@@ -1962,13 +1956,7 @@ fn run_playtest(
                     renderer.upload_large_mesh_textures(&ctx.device, &ctx.queue, &session.assets.large_mesh_textures);
                 }
                 if !session.assets.custom_pbr_layers.is_empty() {
-                    renderer.upload_custom_pbr_materials(
-                        &ctx.device,
-                        &ctx.queue,
-                        &session.assets.custom_pbr_layers,
-                        &session.assets.custom_pbr_slots,
-                        &session.assets.custom_pbr_emissive,
-                    );
+                    renderer.upload_material_overrides(&ctx.device, &ctx.queue, &session.assets);
                 }
                 renderer.upload_vfx_atlases(&ctx.device, &ctx.queue, &session.assets);
                 gpu_ctx_renderer = Some((ctx, renderer));

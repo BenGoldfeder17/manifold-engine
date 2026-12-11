@@ -74,6 +74,8 @@ struct CustomPbrSlots {
   slots: array<vec4<u32>, 32>,
   // rgb = linear emissive colour x strength (masked per texel by the ORM alpha), a = 1 when overridden
   emissive: array<vec4<f32>, 128>,
+  // x = image size in cells (scale), yzw reserved (0)
+  params: array<vec4<f32>, 128>,
 }
 
 @group(0) @binding(0) var<uniform> u: RenderUniforms;
@@ -190,6 +192,16 @@ fn mesh_base_texel(inst: GpuMeshInst, tri: GpuMeshTri, uv: vec2<f32>, footprint:
   let tdim = f32(textureDimensions(t_mesh_tex).x);
   let lod = mesh_tex_lod(inst, tri, tdim, footprint, cos_view);
   return textureSampleLevel(t_mesh_tex, s_mesh_tex, uv, mesh_tri_layer(tri), lod);
+}
+
+fn custom_pbr_scale(m: u32) -> f32 { return max(custom_pbr_slots.params[m].x, 1.0e-3); }
+
+// Mip level of a custom PBR override at a primary hit: texels per cell (array side / scale)
+// times the true pixel footprint in cells, stretched by the view angle, plus MESH_TEX_LOD_BIAS.
+fn custom_pbr_lod(sc: f32, tex_footprint: f32, cos_view: f32) -> f32 {
+  let tdim = f32(textureDimensions(t_custom_pbr).x);
+  let texels_per_px = tdim / sc * tex_footprint / sqrt(clamp(cos_view, 0.02, 1.0));
+  return log2(max(texels_per_px, 1.0e-6)) + MESH_TEX_LOD_BIAS;
 }
 
 fn sky_noise2(p: vec2<f32>) -> f32 {
@@ -466,11 +478,16 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
       let slot_v = custom_pbr_slots.slots[min_in.mat >> 2u];
       let base_layer = slot_v[min_in.mat & 3u];
       if (base_layer != NO_MESH_TEX) {
-        let pdim = vec2<i32>(textureDimensions(t_custom_pbr));
-        let pp = clamp(vec2<i32>(fract(min_in.uv) * vec2<f32>(pdim)), vec2<i32>(0), pdim - vec2<i32>(1));
-        let c_alb = textureLoad(t_custom_pbr, pp, i32(base_layer), 0).rgb;
-        let c_nrm = textureLoad(t_custom_pbr, pp, i32(base_layer + 1u), 0).rgb * 2.0 - vec3<f32>(1.0);
-        let c_orm4 = textureLoad(t_custom_pbr, pp, i32(base_layer + 2u), 0);
+        // Filtered (bilinear up close, trilinear mips far away) at the level the true pixel
+        // footprint and the view angle in the hit chart ask for; the repeat sampler tiles `uvs`.
+        let sc = custom_pbr_scale(min_in.mat);
+        let uvs = min_in.uv / sc;
+        let d_hit = dir_in_hit_chart(primary_dir, (ids.x >> 22u) & 3u, hit_mirrored != ((u.mode_flags.w & 1u) != 0u));
+        let cos_view_o = abs(dot(geom_n, normalize(d_hit)));
+        let lod = custom_pbr_lod(sc, hit_t * u.cam_pos_tan.w * 2.0 / rh, cos_view_o);
+        let c_alb = textureSampleLevel(t_custom_pbr, s_mesh_tex, uvs, i32(base_layer), lod).rgb;
+        let c_nrm = textureSampleLevel(t_custom_pbr, s_mesh_tex, uvs, i32(base_layer + 1u), lod).rgb * 2.0 - vec3<f32>(1.0);
+        let c_orm4 = textureSampleLevel(t_custom_pbr, s_mesh_tex, uvs, i32(base_layer + 2u), lod);
         let c_orm = c_orm4.rgb;
         albedo = clamp(c_alb * mix(0.60, 1.0, c_orm.r), vec3<f32>(0.02), vec3<f32>(0.98));
         rough = clamp(c_orm.g, 0.04, 1.0);
@@ -1057,7 +1074,7 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
             let base2 = custom_pbr_slots.slots[mat2 >> 2u][mat2 & 3u];
             if (base2 != NO_MESH_TEX) {
               let pdim2 = vec2<i32>(textureDimensions(t_custom_pbr));
-              let pp2 = clamp(vec2<i32>(fract(uvm2.xy) * vec2<f32>(pdim2)), vec2<i32>(0), pdim2 - vec2<i32>(1));
+              let pp2 = clamp(vec2<i32>(fract(uvm2.xy / custom_pbr_scale(mat2)) * vec2<f32>(pdim2)), vec2<i32>(0), pdim2 - vec2<i32>(1));
               let orm2 = textureLoad(t_custom_pbr, pp2, i32(base2 + 2u), 0);
               alb2 = clamp(textureLoad(t_custom_pbr, pp2, i32(base2), 0).rgb * mix(0.60, 1.0, orm2.r), vec3<f32>(0.02), vec3<f32>(0.98));
               let ce2 = custom_pbr_slots.emissive[mat2];
