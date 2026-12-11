@@ -974,6 +974,12 @@ pub struct GameSession {
     pub rng: Rng,
     pub elapsed_secs: f32,
     pub director_flicker_enabled: bool,
+    /// Threat (`0..1`) the game adds this frame (its own enemies): the step's `threat_level` (the
+    /// score's `threat` parameter) and `post.threat` are the larger of this and the stalkers' threat.
+    /// The session never changes it. While the game is not `Playing` the step reports `threat_level`
+    /// 0 (`post.threat` keeps its last value then). Values above 1 count as 1; NaN, infinities and
+    /// values below 0 add nothing. Default 0.
+    pub extra_threat: f32,
     director_timer: f32,
     message_timer: f32,
     /// Maximum live VFX particles; the oldest are dropped beyond it (default
@@ -1133,6 +1139,7 @@ impl GameSession {
             rng: Rng::new(seed ^ 0xA5A5_5A5A),
             elapsed_secs: 0.0,
             director_flicker_enabled: post_profile == PostProfile::RetroCamcorder,
+            extra_threat: 0.0,
             director_timer: 4.0,
             message_timer: 0.0,
             particle_budget: DEFAULT_PARTICLE_BUDGET,
@@ -3840,6 +3847,7 @@ impl GameSession {
             }
         }
         self.post.time = self.elapsed_secs;
+        let max_threat = max_threat.max(if self.extra_threat.is_finite() { self.extra_threat.clamp(0.0, 1.0) } else { 0.0 });
         self.post.threat = max_threat;
         self.post.glitch = if self.post.profile == PostProfile::RetroCamcorder {
             max_threat * 0.45
