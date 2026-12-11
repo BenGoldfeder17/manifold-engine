@@ -234,12 +234,12 @@ fn open_boundary_records_the_unlinked_outer_ring() {
     let h = march(&world, er.at(0, 0), [0.5, 0.5, 0.5], [1.0, 0.0, 0.0], 60.0, 64);
     assert_eq!((h.surf, h.cell, h.index), (Surf::Sky, er.at(2, 0), 0), "{h:?}");
 
-    // Linked after the call, the seam keeps its record until `open_boundary` runs again.
+    // Linked after the call, the seam loses its record, and a second call does not bring it back.
     let (mut b, room) = builder_room(3, 3, true);
     let other = b.euclidean_room(3, 3, 0.0, CEIL_Z, mat::WHITE_TILE, mat::PLASTER, mat::CEIL_TILE, true, 0);
     b.open_boundary(&room);
     b.link(room.at(2, 1), 0, other.at(0, 1), 2, EdgeKind::Open);
-    assert_ne!(b.cell(room.at(2, 1)).flags & bit(0), 0);
+    assert_eq!(b.cell(room.at(2, 1)).flags & bit(0), 0, "linking clears the record");
     assert!(!open_boundary_edge(b.cell(room.at(2, 1)), 0), "a linked edge never opens to the sky");
     b.open_boundary(&room);
     assert_eq!(b.cell(room.at(2, 1)).flags & bit(0), 0);
@@ -251,6 +251,75 @@ fn open_boundary_records_the_unlinked_outer_ring() {
     b.cell_mut(room.at(0, 1)).flags &= !flag::OPEN_BOUNDARY;
     assert!(!open_boundary_edge(b.cell(room.at(0, 1)), 2));
     assert!(open_boundary_edge(b.cell(room.at(0, 0)), 2));
+}
+
+/// A courtyard flagged right after it is made, then joined to a building through a linked `Wall`
+/// seam (`link`, or `link_one_way` either way round): linking clears the seam's record, so a
+/// portal opened later on the building's side of that wall (the portal gun) leaves a wall on the
+/// courtyard's side, not a strip of sky.
+#[test]
+fn a_seam_linked_after_open_boundary_is_not_the_worlds_edge() {
+    let east = [1.0, 0.0, 0.0];
+    let rec = flag::OPEN_BOUNDARY_EDGE0; // edge 0
+    // 0: `link`; 1: `link_one_way` onto an unlinked face (linked back with `no_return`);
+    // 2: `link_one_way` onto a face that already leads elsewhere (only the courtyard side changes).
+    for how in 0..3 {
+        let mut b = WorldBuilder::new();
+        let yard = b.euclidean_room(4, 4, 0.0, CEIL_Z, mat::WHITE_TILE, mat::PLASTER, mat::CEIL_TILE, true, 0);
+        assert_eq!(b.open_boundary(&yard), 16);
+        assert!(open_boundary_edge(b.cell(yard.at(3, 1)), 0));
+        let house = b.euclidean_room(3, 3, 0.0, 1.5, mat::WHITE_TILE, mat::PLASTER, mat::CEIL_TILE, false, 0);
+        match how {
+            0 => b.link(yard.at(3, 1), 0, house.at(0, 1), 2, EdgeKind::Wall),
+            1 => b.link_one_way(yard.at(3, 1), 0, house.at(0, 1), 2, EdgeKind::Wall, false, 0.0),
+            _ => {
+                b.link(house.at(0, 1), 2, house.at(2, 1), 0, EdgeKind::Open);
+                b.link_one_way(yard.at(3, 1), 0, house.at(0, 1), 2, EdgeKind::Wall, false, 0.0);
+            }
+        }
+        assert_eq!(b.cell(yard.at(3, 1)).flags & rec, 0, "how {how}: linking clears the record of edge 0");
+        assert_ne!(b.cell(yard.at(3, 2)).flags & rec, 0, "how {how}: the rest of the ring is kept");
+        if how == 2 {
+            // The one-way face is not glued back, so a portal on the house side cannot unlink it;
+            // the game removing it can.
+            b.unlink(yard.at(3, 1), 0);
+        }
+        let mut world = finish(b, &yard);
+        if how < 2 {
+            world.glue_runtime((house.at(0, 1), 2), (house.at(2, 2), 1), EdgeKind::Door).expect("glue");
+        }
+        assert!(!world.cell(yard.at(3, 1)).edges[0].linked(), "how {how}");
+        let h = march(&world, yard.at(1, 1), [0.5, 0.5, 0.5], east, 60.0, 64);
+        assert_eq!((h.surf, h.cell, h.index), (Surf::Wall, yard.at(3, 1), 0), "how {how}: {h:?}");
+        assert!((h.pos[0] - (1.0 - WALL_T)).abs() < 1.0e-5, "how {how}: the hit is on the slab face: {h:?}");
+        let h = march(&world, yard.at(1, 2), [0.5, 0.5, 0.5], east, 60.0, 64);
+        assert_eq!((h.surf, h.cell, h.index), (Surf::Sky, yard.at(3, 2), 0), "how {how}: {h:?}");
+    }
+}
+
+/// `flag::OPEN_BOUNDARY` set by hand records no edge, so it opens none; `open_boundary` on a 1x1
+/// patch (or the edge bits set by hand) opens every unlinked edge of a single cell.
+#[test]
+fn a_flag_set_by_hand_opens_no_edge() {
+    let mut b = WorldBuilder::new();
+    let cells: Vec<_> = (0..3).map(|_| b.add_cell()).collect();
+    for &c in &cells {
+        b.cell_mut(c).ceil_mat = mat::SKY;
+        b.cell_mut(c).ceil = manifold_core::world::Plane::flat(10.0);
+    }
+    b.cell_mut(cells[0]).flags |= flag::OPEN_BOUNDARY;
+    assert_eq!(b.open_boundary(&Patch { base: cells[1], w: 1, h: 1 }), 1);
+    b.cell_mut(cells[2]).flags |= flag::OPEN_BOUNDARY | (flag::OPEN_BOUNDARY_EDGE0 * 0xF);
+    let world = b.finish(LevelMeta { spawn: Pose::new(cells[0], 0.5, 0.5, 0.0), ..LevelMeta::default() });
+    for (i, &c) in cells.iter().enumerate() {
+        for e in 0..4u8 {
+            assert_eq!(open_boundary_edge(world.cell(c), e), i > 0, "cell {i} edge {e}");
+        }
+        // A low ray toward the west, as a sun shadow ray at about 20 degrees.
+        let h = march(&world, c, [0.95, 0.5, 0.05], [-0.94, 0.0, 0.342], 60.0, 64);
+        let want = if i > 0 { Surf::Sky } else { Surf::Wall };
+        assert_eq!(h.surf, want, "cell {i}: {h:?}");
+    }
 }
 
 #[test]
