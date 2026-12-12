@@ -30,8 +30,8 @@ const TEAM: ReadonlyArray<Member> = [
     role: 'Co-Founder / Math Whiz',
     initials: 'PG',
     bio: [
-      'Phil co-founded Manifold Engine and is its resident mathematician. The engine’s hardest problems are geometric: rays that enter a portal and leave somewhere else in the world, rooms that are larger inside than out, and corridors that loop back on themselves while the camera, physics and sound all stay consistent.',
-      'Phil works on the mathematics underneath that, from the transforms that carry a ray, a player or a sound through a portal to the checks that keep the CPU and GPU tracers in agreement, and helps steer where the company goes next.',
+      'Phil co-founded Manifold Engine and is its resident mathematician. He spent twelve years as a professor of applied mathematics at Northwestern University.',
+      'The engine’s hardest problems are mathematical ones: rays that enter a portal and leave somewhere else in the world, rooms that are larger inside than out, and corridors that loop back on themselves while the camera, physics and sound all stay consistent. Phil brings an applied mathematician’s rigor to that geometry and helps steer where the company goes next.',
     ],
   },
 ];
