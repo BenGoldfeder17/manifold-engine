@@ -1,0 +1,33 @@
+import type { ComponentType } from 'react';
+import App from './App';
+import { About } from './about/About';
+import { Terms } from './legal/Terms';
+import { Privacy } from './legal/Privacy';
+import { License } from './legal/License';
+import type { PageName } from './components/ui';
+
+/** Every page the site serves. /about, /terms, /privacy and /license are prerendered to their own files and
+ *  otherwise served index.html by the SPA fallback; route.ts picks the page from the path either way. */
+export const PAGES: Record<PageName, ComponentType> = { home: App, about: About, terms: Terms, privacy: Privacy, license: License };
+
+/** Title, description and canonical path per page, written into each prerendered file. */
+export const HEADS: Record<PageName, { title: string; description: string; path: string }> = {
+  home: {
+    title: 'Manifold Engine: a ray-traced game engine for LLMs and developers',
+    description:
+      'Open-source Rust 3D engine that ray-traces Euclidean and non-Euclidean worlds on the GPU. Games are written in code and TOML and checked from the command line, with no editor.',
+    path: '/',
+  },
+  about: {
+    title: 'About · Manifold Engine',
+    description: 'Who makes Manifold Engine: Ben Goldfeder, founder and lead developer, and Phil Goldfeder, co-founder.',
+    path: '/about',
+  },
+  terms: { title: 'Terms of Use · Manifold Engine', description: 'The terms of use for manifoldengine.dev.', path: '/terms' },
+  privacy: { title: 'Privacy Policy · Manifold Engine', description: 'What happens to information when you visit manifoldengine.dev.', path: '/privacy' },
+  license: {
+    title: 'License · Manifold Engine',
+    description: 'Manifold Engine is free and open source under MIT or Apache-2.0, at your choice.',
+    path: '/license',
+  },
+};

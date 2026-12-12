@@ -1,37 +1,65 @@
 <!doctype html>
-<html lang="en">
-  <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="color-scheme" content="dark" />
-    <meta name="theme-color" content="#0c0d0f" />
-    <title>Manifold Engine: a ray-traced Rust 3D engine for Euclidean and non-Euclidean worlds</title>
-    <meta
-      name="description"
-      content="Manifold Engine is an open-source, GPU ray-traced 3D game engine in Rust for Euclidean and non-Euclidean (portal) worlds. Games are built from Rust code and TOML files instead of an editor, by LLM agents and people, and checked headlessly from the command line."
-    />
-    <link rel="canonical" href="https://manifoldengine.dev/" />
-    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-
-    <meta property="og:type" content="website" />
-    <meta property="og:url" content="https://manifoldengine.dev/" />
-    <meta property="og:title" content="Manifold Engine" />
-    <meta
-      property="og:description"
-      content="A ray-traced Rust 3D engine for Euclidean and non-Euclidean worlds, built to be driven from code and TOML and verified headlessly."
-    />
-    <meta property="og:image" content="https://manifoldengine.dev/renders/release/zen_garden_sanctuary.jpg" />
-    <meta name="twitter:card" content="summary_large_image" />
-
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400&display=swap"
-      rel="stylesheet"
-    />
-  </head>
-  <body>
-    <div id="root"></div>
-    <script type="module" src="/src/main.tsx"></script>
-  </body>
+<!-- type: software (an open-source developer tool). Built on the taste-skill kit (MIT, public/assets/LICENSE-taste-skill):
+     the kit's files are loaded from /assets as plain files (vite-ignore keeps Vite's hands off them); the React app is
+     prerendered into <body> at build time (prerender.mjs) and hydrated there, then loads the kit's scripts. -->
+<html lang="en" data-type="software" data-radius="sharp" data-ground="sky" data-buttons="arrow" data-motion>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Manifold Engine: a ray-traced game engine for LLMs and developers</title>
+<meta name="description" content="Open-source Rust 3D engine that ray-traces Euclidean and non-Euclidean worlds on the GPU. Games are written in code and TOML and checked from the command line, with no editor.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://manifoldengine.dev/">
+<meta property="og:title" content="Manifold Engine: a ray-traced game engine for LLMs and developers">
+<meta property="og:description" content="A GPU ray-traced Rust engine for Euclidean and non-Euclidean worlds, driven from code and TOML and checked headlessly.">
+<meta property="og:image" content="https://manifoldengine.dev/share.jpg">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="/mark.svg" type="image/svg+xml">
+<meta name="theme-color" content="#eef0f3">
+<link rel="canonical" href="https://manifoldengine.dev/">
+<meta name="site-kind" content="software">
+<meta name="page-type" content="software">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Outfit:wght@400..700&family=DM+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/assets/system.css" vite-ignore>
+<link rel="stylesheet" href="/assets/ui/cards.css" vite-ignore>
+<link rel="stylesheet" href="/assets/motion/motion.css" vite-ignore>
+<link rel="stylesheet" href="/assets/backgrounds/backgrounds.css" vite-ignore>
+<link rel="stylesheet" href="/assets/layout/layout.css" vite-ignore>
+<link rel="stylesheet" href="/assets/icons/icon.css" vite-ignore>
+<!-- <html lang="en" data-radius="sharp">; keep this <style> after the links: layout.css resets --ly-scale -->
+<style>
+:root {
+  --p-bg: #eef0f3; --p-surface: #e2e5ea; --p-ink: #0b0c0e; --p-muted: #5d6470;
+  --p-accent: #1f2de6; --p-accent-ink: #ffffff; --p-action: #1f2de6; --p-action-ink: #ffffff;
+  --p-inv-bg: #0b0c0e; --p-inv-surface: #17181a; --p-inv-ink: #eef0f3; --p-inv-muted: #8e8f92;
+  --p-inv-accent: #eef0f3; --p-inv-accent-ink: #0b0c0e; --p-inv-action: #eef0f3; --p-inv-action-ink: #0b0c0e;
+  --font-display: "Outfit", system-ui, sans-serif;
+  --font-text: "Outfit", system-ui, sans-serif;
+  --font-mono: "DM Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  --display-weight: 400;
+  --display-tracking: -0.03em;
+  --display-tracking-xl: -0.04em;
+}
+</style>
+<!-- the UI fragments' own CSS, linked so a fragment is drawn with scripts off or before they run -->
+<link rel="stylesheet" href="/assets/ui/base.css" vite-ignore>
+<link rel="stylesheet" href="/assets/ui/window/fragment.css" vite-ignore>
+<link rel="stylesheet" href="/assets/ui/terminal-run/fragment.css" vite-ignore>
+<!-- the hero's entrance (motion.md) -->
+<script>document.documentElement.classList.add('m-enter');setTimeout(()=>document.documentElement.classList.add('m-enter-done'),700)</script>
+<!-- the grounds' page tokens before the first paint -->
+<script src="/assets/backgrounds/backgrounds.js" vite-ignore></script>
+<!-- moments: pinned-chapters (#build) and counter-rolls (#content); system.js mounts them -->
+<script>document.documentElement.classList.add('mo-js');setTimeout(()=>document.documentElement.classList.add('mo-safe'),2500)</script>
+<link rel="modulepreload" href="/assets/moments/moments.js" vite-ignore>
+<link rel="modulepreload" href="/assets/moments/lib.js" vite-ignore>
+<link rel="modulepreload" href="/assets/moments/pinned-chapters/moment.js" vite-ignore>
+<link rel="modulepreload" href="/assets/moments/counter-rolls/moment.js" vite-ignore>
+<!-- page CSS: only what sits inside a visual and the kit lacks, the card group's --p-h, the legal and team pages -->
+<link rel="stylesheet" href="/site.css" vite-ignore>
+<script type="module" src="/src/main.tsx"></script>
+</head>
+<body></body>
 </html>

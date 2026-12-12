@@ -1,6 +1,6 @@
 import { useEffect, type ReactNode } from 'react';
-import { Footer, Header } from '../components/SiteChrome';
-import { ButtonLink, GITHUB_URL, TextLink } from '../components/ui';
+import { Header, SubFooter } from '../components/SiteChrome';
+import { GITHUB_URL } from '../components/ui';
 
 type Member = {
   name: string;
@@ -37,39 +37,32 @@ const TEAM: ReadonlyArray<Member> = [
   },
 ];
 
-function Avatar({ initials }: { initials: string }) {
-  return (
-    <div
-      aria-hidden="true"
-      className="flex h-16 w-16 shrink-0 items-center justify-center rounded-full border border-line bg-bg text-lead font-semibold text-accent"
-    >
-      {initials}
-    </div>
-  );
-}
-
 function MemberCard({ m }: { m: Member }) {
   return (
-    <article aria-labelledby={`member-${m.initials}`} className="flex flex-col gap-6 rounded-ui border border-line bg-surface p-6 sm:p-8">
-      <header className="flex items-center gap-4">
-        <Avatar initials={m.initials} />
-        <div>
-          <h2 id={`member-${m.initials}`} className="text-lead font-semibold text-fg">
+    <article aria-labelledby={`member-${m.initials}`} className="card team__card span-6 m-nolift">
+      <div className="person team__person">
+        <span className="avatar team__avatar" aria-hidden="true">
+          {m.initials}
+        </span>
+        <span>
+          <h2 id={`member-${m.initials}`} className="person__name team__name">
             {m.name}
           </h2>
-          <p className="text-small text-accent">{m.role}</p>
-        </div>
-      </header>
-      <div className="space-y-4 text-body text-muted">
+          <span className="person__role team__role">{m.role}</span>
+        </span>
+      </div>
+      <div className="team__bio">
         {m.bio.map((p, i) => (
           <p key={i}>{p}</p>
         ))}
       </div>
       {m.links && (
-        <ul className="mt-auto flex flex-wrap gap-x-6 gap-y-2 text-small">
+        <ul className="team__links">
           {m.links.map((l) => (
             <li key={l.href}>
-              <TextLink href={l.href}>{l.label}</TextLink>
+              <a className="link" href={l.href}>
+                {l.label}
+              </a>
             </li>
           ))}
         </ul>
@@ -78,43 +71,43 @@ function MemberCard({ m }: { m: Member }) {
   );
 }
 
-/** /about: who makes Manifold Engine. */
+/** /about: who makes Manifold Engine. The team's words are kept exactly as written; only the styling is the site's. */
 export function About() {
   useEffect(() => {
     document.title = 'About · Manifold Engine';
   }, []);
 
   return (
-    <div className="min-h-screen">
-      <Header sections={false} />
-      <main id="main">
-        <div className="mx-auto max-w-6xl px-5 pb-24 pt-12 sm:px-6 lg:pt-20">
-          <header className="max-w-[62ch] space-y-4">
-            <h1 className="text-h1 font-semibold text-fg lg:text-h1-lg">About</h1>
-            <p className="text-body text-muted">
+    <>
+      <Header page="about" />
+      <main id="top" className="page">
+        <div className="wrap page__wrap">
+          <div className="page__head">
+            <h1>About</h1>
+            <p className="t-lead">
               Manifold Engine is an open-source, ray-traced 3D game engine in Rust for Euclidean and non-Euclidean worlds. It
               is made by a small team that cares about two things: worlds that can bend in ways ordinary engines cannot, and
               an engine that people and LLM agents can drive entirely from code and check from the command line.
             </p>
-          </header>
+          </div>
 
-          <section aria-label="Team" className="mt-12 grid gap-6 lg:mt-16 lg:grid-cols-2">
+          <div aria-label="Team" role="group" className="grid team">
             {TEAM.map((m) => (
               <MemberCard key={m.name} m={m} />
             ))}
-          </section>
+          </div>
 
-          <div className="mt-12 flex flex-wrap gap-3 lg:mt-16">
-            <ButtonLink href="/" variant="primary">
+          <div className="btn-row page__actions">
+            <a className="btn btn--primary" href="/">
               See the engine
-            </ButtonLink>
-            <ButtonLink href={GITHUB_URL} external>
+            </a>
+            <a className="btn btn--secondary" href={GITHUB_URL}>
               Source on GitHub
-            </ButtonLink>
+            </a>
           </div>
         </div>
       </main>
-      <Footer />
-    </div>
+      <SubFooter page="about" />
+    </>
   );
 }

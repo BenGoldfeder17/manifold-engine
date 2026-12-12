@@ -1,6 +1,6 @@
-import { useState, type ReactNode } from 'react';
+import { useId, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { MATERIALS } from '../data/catalog';
-import { CodeBlock, Tabs } from './ui';
+import { CodeWindow } from './ui';
 
 /** Builds a real `manifold make` / `asset import` command. Option lists match the CLI's usage text
  *  (crates/manifold-cli/src/asset_cmd.rs) and AGENTS.md. */
@@ -8,14 +8,24 @@ type Kind = 'mesh' | 'material' | 'sfx' | 'music' | 'npc' | 'sky' | 'level' | 'i
 
 const KINDS: ReadonlyArray<{ id: Kind; label: string; slug: string; result: string }> = [
   { id: 'mesh', label: 'Mesh', slug: 'plasma_lantern', result: 'Writes an editable recipe in assets/recipes/meshes/ and compiles a .glb with materials and animation clips.' },
-  { id: 'material', label: 'Material', slug: 'aether_hex', result: 'Bakes seamless 256x256 albedo, normal and ORM maps. It is drawn in the world when it overrides one of the 128 built-in slots.' },
+  { id: 'material', label: 'Material', slug: 'aether_hex', result: 'Bakes tileable 256x256 albedo, normal and ORM maps. It is drawn in the world when it overrides one of the 128 built-in slots.' },
   { id: 'sfx', label: 'Sound', slug: 'gravity_ping', result: 'Writes a TOML recipe and a .wav, and registers the clip in audio_center.toml.' },
   { id: 'music', label: 'Music', slug: 'neon_lab', result: 'Writes a TOML recipe and a stereo .wav track, and registers it in audio_center.toml.' },
   { id: 'npc', label: 'NPC', slug: 'dr_nova', result: 'Writes an NPC template. Without --mesh it also generates an animated .glb rig.' },
   { id: 'sky', label: 'Sky', slug: 'aurora_dusk', result: 'Writes a sky and atmosphere preset.' },
   { id: 'level', label: 'Level', slug: 'neon_arena', result: 'Scaffolds a level, validates it and adds it to level_playlist.toml, so the Level Manager lists it.' },
-  { id: 'import', label: 'Import', slug: 'rust_wall', result: 'Turns one PNG or JPG into seamless albedo, normal and ORM maps. .glb, .gltf, .wav and .ogg files import too.' },
+  { id: 'import', label: 'Import', slug: 'rust_wall', result: 'Turns one PNG or JPG into tileable albedo, normal and ORM maps. .glb, .gltf, .wav and .ogg files import too.' },
 ];
+
+/* README.md, the quick start's asset commands: lines copied as written */
+const README_MAKE = `# more from the README
+cargo run -p manifold-cli -- make material aether_hex --pattern hex --color "#101b2e" --color2 gold --emissive cyan --override concrete
+cargo run -p manifold-cli -- make npc dr_nova --role quest_giver --color "#1e3a5f" --accent cyan
+cargo run -p manifold-cli -- make sfx gravity_ping --preset portal
+cargo run -p manifold-cli -- make music neon_lab --mood synthwave --bpm 122
+cargo run -p manifold-cli -- make level neon_arena --mode hybrid --theme physics
+cargo run -p manifold-cli -- asset import my_texture.jpg --as rust_wall --override brick
+cargo run -p manifold-cli -- asset preview plasma_lantern --out out/preview_lantern.png`;
 
 const OPTIONS = {
   template: ['prop', 'npc', 'vehicle', 'weapon', 'tree', 'crystal', 'pillar', 'creature'],
@@ -29,21 +39,20 @@ const OPTIONS = {
   theme: ['scifi', 'zen', 'dungeon', 'physics', 'marble', 'arctic', 'backrooms'],
 };
 
-function Field({ label, children }: { label: string; children: ReactNode }) {
+/** The kit's field: a label you can see above its control (system.md, Forms). */
+function Field({ label, children }: { label: string; children: (id: string) => ReactNode }) {
+  const id = useId();
   return (
-    <label className="flex flex-col gap-2">
-      <span className="text-caption text-muted">{label}</span>
-      {children}
-    </label>
+    <div className="field forge__field">
+      <label htmlFor={id}>{label}</label>
+      {children(id)}
+    </div>
   );
 }
 
-const inputCls =
-  'min-h-11 w-full rounded-ui border border-line bg-bg px-3 font-mono text-caption text-fg hover:border-muted';
-
-function Select({ value, onChange, options }: { value: string; onChange: (v: string) => void; options: string[] }) {
+function Select({ id, value, onChange, options }: { id: string; value: string; onChange: (v: string) => void; options: string[] }) {
   return (
-    <select value={value} onChange={(e) => onChange(e.target.value)} className={`${inputCls} cursor-pointer`}>
+    <select id={id} value={value} onChange={(e) => onChange(e.target.value)}>
       {options.map((o) => (
         <option key={o} value={o}>
           {o || 'none'}
@@ -53,21 +62,16 @@ function Select({ value, onChange, options }: { value: string; onChange: (v: str
   );
 }
 
-function Color({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+function Color({ id, value, onChange }: { id: string; value: string; onChange: (v: string) => void }) {
   return (
-    <span className="flex min-h-11 items-center gap-3 rounded-ui border border-line bg-bg px-2">
-      <input
-        type="color"
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        className="h-8 w-10 cursor-pointer rounded border-0 bg-transparent"
-      />
-      <span className="font-mono text-caption text-fg">{value}</span>
+    <span className="forge__color">
+      <input id={id} type="color" value={value} onChange={(e) => onChange(e.target.value)} />
+      <span className="mono">{value}</span>
     </span>
   );
 }
 
-export function ForgeCommand() {
+export function ForgeCommand({ head }: { head: ReactNode }) {
   const [kind, setKind] = useState<Kind>('mesh');
   const [slugs, setSlugs] = useState<Record<Kind, string>>(
     Object.fromEntries(KINDS.map((k) => [k.id, k.slug])) as Record<Kind, string>
@@ -106,56 +110,73 @@ export function ForgeCommand() {
   const colors = kind === 'mesh' || kind === 'material' || kind === 'npc' || kind === 'sky';
   const colorLabels = kind === 'sky' ? ['Zenith', 'Horizon'] : kind === 'material' ? ['Colour', 'Second colour'] : ['Colour', 'Accent'];
 
+  /* system.js wires role=tablist (selection and arrow keys); React follows the same keys, so the fields change too */
+  const onTabKey = (e: KeyboardEvent<HTMLButtonElement>, i: number) => {
+    const d = e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 1 : e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? -1 : 0;
+    if (d) setKind(KINDS[(i + d + KINDS.length) % KINDS.length].id);
+  };
+
   return (
-    <div>
-      <Tabs label="Asset kind" items={KINDS} value={kind} onChange={setKind} />
-      <div className="mt-6 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+    <div className="grid grid--top fill forge">
+      <div className="span-5 forge__left">
+      {head}
+      <div className="tabs" role="tablist" aria-label="Asset kind">
+        {KINDS.map((k, i) => (
+          <button
+            key={k.id}
+            className="tab"
+            type="button"
+            role="tab"
+            aria-selected={k.id === kind}
+            tabIndex={k.id === kind ? 0 : -1}
+            onClick={() => setKind(k.id)}
+            onKeyDown={(e) => onTabKey(e, i)}
+          >
+            {k.label}
+          </button>
+        ))}
+      </div>
+      <div className="forge__fields">
         <Field label="Name">
-          <input
-            value={slugs[kind]}
-            onChange={(e) => setSlugs((p) => ({ ...p, [kind]: e.target.value }))}
-            spellCheck={false}
-            className={inputCls}
-          />
+          {(id) => <input id={id} value={slugs[kind]} onChange={(e) => setSlugs((p) => ({ ...p, [kind]: e.target.value }))} spellCheck={false} autoComplete="off" />}
         </Field>
-        {kind === 'mesh' && <Field label="Template"><Select value={o.template} onChange={set('template')} options={OPTIONS.template} /></Field>}
-        {kind === 'material' && <Field label="Pattern"><Select value={o.pattern} onChange={set('pattern')} options={OPTIONS.pattern} /></Field>}
+        {kind === 'mesh' && <Field label="Template">{(id) => <Select id={id} value={o.template} onChange={set('template')} options={OPTIONS.template} />}</Field>}
+        {kind === 'material' && <Field label="Pattern">{(id) => <Select id={id} value={o.pattern} onChange={set('pattern')} options={OPTIONS.pattern} />}</Field>}
         {(kind === 'material' || kind === 'import') && (
-          <Field label="Overrides built-in slot">
-            <Select value={o.override} onChange={set('override')} options={['', ...MATERIALS]} />
-          </Field>
+          <Field label="Overrides built-in slot">{(id) => <Select id={id} value={o.override} onChange={set('override')} options={['', ...MATERIALS]} />}</Field>
         )}
-        {kind === 'sfx' && <Field label="Preset"><Select value={o.preset} onChange={set('preset')} options={OPTIONS.preset} /></Field>}
+        {kind === 'sfx' && <Field label="Preset">{(id) => <Select id={id} value={o.preset} onChange={set('preset')} options={OPTIONS.preset} />}</Field>}
         {kind === 'music' && (
           <>
-            <Field label="Mood"><Select value={o.mood} onChange={set('mood')} options={OPTIONS.mood} /></Field>
+            <Field label="Mood">{(id) => <Select id={id} value={o.mood} onChange={set('mood')} options={OPTIONS.mood} />}</Field>
             <Field label={`Tempo: ${o.bpm} bpm`}>
-              <input type="range" min={60} max={180} value={o.bpm} onChange={(e) => set('bpm')(Number(e.target.value))} className="h-11 w-full cursor-pointer" />
+              {(id) => <input id={id} type="range" min={60} max={180} value={o.bpm} onChange={(e) => set('bpm')(Number(e.target.value))} />}
             </Field>
           </>
         )}
         {kind === 'npc' && (
           <>
-            <Field label="Role"><Select value={o.role} onChange={set('role')} options={OPTIONS.role} /></Field>
-            <Field label="Behaviour"><Select value={o.behavior} onChange={set('behavior')} options={OPTIONS.behavior} /></Field>
+            <Field label="Role">{(id) => <Select id={id} value={o.role} onChange={set('role')} options={OPTIONS.role} />}</Field>
+            <Field label="Behaviour">{(id) => <Select id={id} value={o.behavior} onChange={set('behavior')} options={OPTIONS.behavior} />}</Field>
           </>
         )}
-        {kind === 'sky' && <Field label="Mood"><Select value={o.skyMood} onChange={set('skyMood')} options={OPTIONS.skyMood} /></Field>}
+        {kind === 'sky' && <Field label="Mood">{(id) => <Select id={id} value={o.skyMood} onChange={set('skyMood')} options={OPTIONS.skyMood} />}</Field>}
         {kind === 'level' && (
           <>
-            <Field label="Geometry"><Select value={o.levelMode} onChange={set('levelMode')} options={OPTIONS.levelMode} /></Field>
-            <Field label="Theme"><Select value={o.theme} onChange={set('theme')} options={OPTIONS.theme} /></Field>
+            <Field label="Geometry">{(id) => <Select id={id} value={o.levelMode} onChange={set('levelMode')} options={OPTIONS.levelMode} />}</Field>
+            <Field label="Theme">{(id) => <Select id={id} value={o.theme} onChange={set('theme')} options={OPTIONS.theme} />}</Field>
           </>
         )}
         {colors && (
           <>
-            <Field label={colorLabels[0]}><Color value={o.color} onChange={set('color')} /></Field>
-            <Field label={colorLabels[1]}><Color value={o.color2} onChange={set('color2')} /></Field>
+            <Field label={colorLabels[0]}>{(id) => <Color id={id} value={o.color} onChange={set('color')} />}</Field>
+            <Field label={colorLabels[1]}>{(id) => <Color id={id} value={o.color2} onChange={set('color2')} />}</Field>
           </>
         )}
       </div>
-      <CodeBlock className="mt-6" title="Command" code={cmd} />
-      <p className="mt-3 text-small text-muted">{meta.result}</p>
+      </div>
+      {/* the command, and what it writes as a shell comment (AGENTS.md); the copy button copies the command alone */}
+      <CodeWindow className="span-6 start-7 forge__cmd" title="Command" meta={meta.label} code={`${cmd}\n\n# ${meta.result}`} copyText={cmd} copyLabel="Copy command" extra={README_MAKE} />
     </div>
   );
 }

@@ -1,52 +1,54 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react';
-import { H3, Tabs } from './ui';
 
 type Mode = 'mobius' | 'cone5' | 'pocket' | 'euclidean';
 
+/* Tab labels are a verb and an object (tabs-tour); each panel says what the engine builds, from AGENTS.md. */
 const MODES: ReadonlyArray<{ id: Mode; label: string; caption: string }> = [
   {
     id: 'mobius',
-    label: 'Mirror portal',
+    label: 'Mirror the player',
     caption:
       'A portal with flip = true mirrors left and right. Drag the player across the seam: its handedness flips, and so do the rays and bolts that cross.',
   },
   {
     id: 'cone5',
-    label: 'Five-fold cone',
+    label: 'Turn 450 degrees',
     caption:
-      'Five quadrants stitched around one corner, so a full turn around the pillar is 450 degrees instead of 360. cone_room builds 5 or 6 sheets; cone_room_sheets any count from 3 to 8.',
+      'Five quadrants stitched around one corner, so a full turn around the pillar is 450 degrees. cone_room builds 5 or 6 sheets; cone_room_sheets any count from 3 to 8.',
   },
   {
     id: 'pocket',
-    label: 'Pocket room',
-    caption: 'A one-cell doorway that opens into a larger hall: bigger on the inside. The stock pocket_kiosk builds a 5x3 hall.',
+    label: 'Enter a pocket room',
+    caption: 'A one-cell doorway that opens into a larger hall, bigger on the inside. The stock pocket_kiosk builds a 5x3 hall.',
   },
   {
     id: 'euclidean',
-    label: 'Euclidean',
+    label: 'Walk flat space',
     caption:
       'Ordinary space. EuclideanEmbedding gives global (X, Y, Z) coordinates in metres, and validation checks that every cell fits.',
   },
 ];
 
 const W = 560;
-const H = 350;
-const ACCENT = '108, 198, 232';
-const FG = '236, 236, 238';
+const H = 560;
+/* The page's ink and accent (the palette's --p-ink and --p-accent), drawn on the white UI surface. */
+const ACCENT = '31, 45, 230';
+const FG = '11, 12, 14';
+const SURFACE = '#ffffff';
 
 type Bolt = { x: number; y: number; vx: number; vy: number; life: number; mirrored: boolean; trail: Array<{ x: number; y: number }> };
 type Crate = { x: number; y: number; vx: number; vy: number; r: number };
 
 const freshSim = () => ({
   px: 155,
-  py: 185,
+  py: 280,
   yaw: 0.08,
   mirrored: false,
   dragging: false,
   bolts: [] as Bolt[],
   crates: [
-    { x: 355, y: 125, vx: 0, vy: 0, r: 15 },
-    { x: 385, y: 235, vx: 0, vy: 0, r: 15 },
+    { x: 355, y: 215, vx: 0, vy: 0, r: 15 },
+    { x: 385, y: 345, vx: 0, vy: 0, r: 15 },
   ] as Crate[],
 });
 
@@ -83,10 +85,10 @@ export function PortalLab() {
     const cx = W / 2;
     const cy = H / 2;
 
-    ctx.fillStyle = '#15171a';
+    ctx.fillStyle = SURFACE;
     ctx.fillRect(0, 0, W, H);
 
-    ctx.fillStyle = 'rgba(255,255,255,0.07)';
+    ctx.fillStyle = `rgba(${FG}, 0.12)`;
     for (let gx = 32; gx < W - 20; gx += 36) for (let gy = 32; gy < H - 20; gy += 36) ctx.fillRect(gx, gy, 1.5, 1.5);
 
     ctx.lineWidth = 1.5;
@@ -99,10 +101,10 @@ export function PortalLab() {
       ctx.stroke();
       ctx.setLineDash([]);
       ctx.fillStyle = `rgba(${FG}, 0.55)`;
-      ctx.font = '12px Inter, sans-serif';
+      ctx.font = '13px Outfit, sans-serif';
       ctx.fillText('mirror seam', cx + 8, 34);
     } else if (m === 'cone5') {
-      ctx.strokeStyle = 'rgba(255,255,255,0.14)';
+      ctx.strokeStyle = `rgba(${FG}, 0.16)`;
       ctx.lineWidth = 1;
       for (let k = 0; k < 5; k++) {
         const a = (k * Math.PI * 2) / 5 - Math.PI / 2;
@@ -111,7 +113,7 @@ export function PortalLab() {
         ctx.lineTo(cx + Math.cos(a) * 280, cy + Math.sin(a) * 280);
         ctx.stroke();
       }
-      ctx.fillStyle = '#0c0d0f';
+      ctx.fillStyle = SURFACE;
       ctx.strokeStyle = `rgba(${FG}, 0.6)`;
       ctx.lineWidth = 1.5;
       ctx.beginPath();
@@ -157,28 +159,34 @@ export function PortalLab() {
         const t = (cx - s.px) / dx;
         const sy = s.py + dy * t;
         const rem = Math.max(0, len - t);
-        ctx.strokeStyle = `rgba(${ACCENT}, 0.22)`;
+        // rays in ink: solid on the player's side, dashed once they cross the seam (mirrored); a pale tint of the
+        // cobalt accent would read lavender, so the accent stays on the player and the bolts at full strength
+        ctx.strokeStyle = `rgba(${FG}, 0.24)`;
+        ctx.setLineDash(s.mirrored ? [4, 4] : []);
         ctx.beginPath();
         ctx.moveTo(s.px, s.py);
         ctx.lineTo(cx, sy);
         ctx.stroke();
-        ctx.strokeStyle = `rgba(${FG}, 0.22)`;
+        ctx.setLineDash(s.mirrored ? [] : [4, 4]);
         ctx.beginPath();
         ctx.moveTo(cx, sy);
         ctx.lineTo(cx + dx * rem, sy - dy * rem);
         ctx.stroke();
+        ctx.setLineDash([]);
       } else {
-        ctx.strokeStyle = s.mirrored ? `rgba(${FG}, 0.22)` : `rgba(${ACCENT}, 0.22)`;
+        ctx.strokeStyle = `rgba(${FG}, 0.24)`;
+        ctx.setLineDash(s.mirrored ? [4, 4] : []);
         ctx.beginPath();
         ctx.moveTo(s.px, s.py);
         ctx.lineTo(ex, ey);
         ctx.stroke();
+        ctx.setLineDash([]);
       }
     }
 
     for (const c of s.crates) {
-      ctx.fillStyle = 'rgba(255,255,255,0.05)';
-      ctx.strokeStyle = 'rgba(255,255,255,0.45)';
+      ctx.fillStyle = `rgba(${FG}, 0.04)`;
+      ctx.strokeStyle = `rgba(${FG}, 0.55)`;
       ctx.lineWidth = 1.5;
       ctx.fillRect(c.x - c.r, c.y - c.r, c.r * 2, c.r * 2);
       ctx.strokeRect(c.x - c.r, c.y - c.r, c.r * 2, c.r * 2);
@@ -193,18 +201,18 @@ export function PortalLab() {
         for (const pt of b.trail) ctx.lineTo(pt.x, pt.y);
         ctx.stroke();
       }
-      ctx.fillStyle = '#ffffff';
+      ctx.fillStyle = `rgb(${FG})`;
       ctx.beginPath();
       ctx.arc(b.x, b.y, 3.5, 0, Math.PI * 2);
       ctx.fill();
     }
 
-    // The player: accent when normal, white when mirrored, with a facing tick.
+    // The player: accent when normal, ink when mirrored, with a facing tick.
     ctx.fillStyle = s.mirrored ? `rgb(${FG})` : `rgb(${ACCENT})`;
     ctx.beginPath();
     ctx.arc(s.px, s.py, 9, 0, Math.PI * 2);
     ctx.fill();
-    ctx.strokeStyle = '#0c0d0f';
+    ctx.strokeStyle = SURFACE;
     ctx.lineWidth = 2;
     ctx.beginPath();
     ctx.moveTo(s.px, s.py);
@@ -348,18 +356,63 @@ export function PortalLab() {
 
   const active = MODES.find((m) => m.id === mode)!;
 
+  /* Tabs: system.js shows each tab's own panel (aria-controls) and moves the focus with the arrow keys;
+     React follows the same keys so the plan's mode changes with them. Panels keep their first `hidden`
+     value in the markup, so React never fights system.js over it. */
+  const onTabKey = (e: KeyboardEvent<HTMLButtonElement>, i: number) => {
+    const d = e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 1 : e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? -1 : 0;
+    if (d) choose(MODES[(i + d + MODES.length) % MODES.length].id);
+  };
+
   return (
-    <div>
-      <Tabs label="Portal kind" items={MODES} value={mode} onChange={choose} />
-      <div className="mt-6 grid grid-cols-1 gap-6 lg:grid-cols-[minmax(0,7fr)_minmax(0,5fr)] lg:gap-12">
-      <div className="overflow-hidden rounded-ui border border-line bg-surface">
+    <div className="grid grid--top fill portals">
+      <div className="span-5 portals__text">
+        <div className="section-head">
+          <h2 id="portals-h">The engine's portals glue any wall to any other</h2>
+          <p>
+            Rays, players, NPCs and projectiles follow. Mirror portals, cone singularities, pocket rooms, endless ramps and
+            hyperbolic halls are built this way.
+          </p>
+        </div>
+        <div className="tabs" role="tablist" aria-label="Portal kind">
+          {MODES.map((m, i) => (
+            <button
+              key={m.id}
+              id={`portal-tab-${m.id}`}
+              className="tab"
+              type="button"
+              role="tab"
+              aria-selected={m.id === mode}
+              aria-controls={`portal-panel-${m.id}`}
+              tabIndex={m.id === mode ? 0 : -1}
+              onClick={() => choose(m.id)}
+              onKeyDown={(e) => onTabKey(e, i)}
+            >
+              {m.label}
+            </button>
+          ))}
+        </div>
+        {MODES.map((m, i) => (
+          <div key={m.id} id={`portal-panel-${m.id}`} className="portals__panel" role="tabpanel" aria-labelledby={`portal-tab-${m.id}`} hidden={i !== 0}>
+            <p>{m.caption}</p>
+          </div>
+        ))}
+        <p className="portals__hint">Drag the dot across the 2D plan to move it, or click elsewhere to fire. Keyboard: arrow keys and Space.</p>
+      </div>
+      <figure className="span-6 start-7 ui ui-panel portal-win">
+        <div className="code-win__bar">
+          <span className="ui-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+          <span className="code-win__title">Portal plan</span>
+          <span className="code-win__sp"></span>
+          <span className="code-win__meta" aria-live="polite">{status}</span>
+        </div>
         <canvas
           ref={canvasRef}
           width={W}
           height={H}
           tabIndex={0}
           role="application"
-          aria-label={`Portal illustration: ${active.label}. Arrow keys move the player, Space fires.`}
+          aria-label={`2D portal plan: ${active.label.toLowerCase()}. Arrow keys move the player, Space fires.`}
           onKeyDown={onKey}
           onPointerDown={(e) => {
             const { x, y } = toCanvas(e);
@@ -384,22 +437,9 @@ export function PortalLab() {
           }}
           onPointerUp={() => { sim.current.dragging = false; }}
           onPointerCancel={() => { sim.current.dragging = false; }}
-          className="block h-auto w-full cursor-crosshair touch-none focus-visible:outline-offset-[-3px]"
+          className="portal-win__canvas"
         />
-        <div className="flex flex-col gap-1 border-t border-line px-4 py-3 text-caption text-muted sm:flex-row sm:justify-between">
-          <span>Drag the dot to move, click elsewhere to fire. Keyboard: arrows and Space.</span>
-          <span className="shrink-0 text-fg" aria-live="polite">{status}</span>
-        </div>
-      </div>
-      <div>
-        <H3>{active.label}</H3>
-        <p className="mt-3 text-small text-muted">{active.caption}</p>
-        <p className="mt-6 border-t border-line pt-6 text-caption text-muted">
-          A 2D sketch of the idea; the engine traces these spaces in 3D. Portals sit on vertical walls at floor level,
-          so there are no floor or ceiling portals.
-        </p>
-      </div>
-      </div>
+      </figure>
     </div>
   );
 }

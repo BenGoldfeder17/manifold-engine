@@ -27,6 +27,9 @@ export const LEVELS: LevelInfo[] = [
 ];
 
 export const levelImage = (id: string, small = false) => `/renders/release/${id}${small ? '-480' : ''}.jpg`;
+/** srcset for a level's frame (480 and 1280 wide) and for its picker thumbnail (160 and 480 wide). */
+export const levelSrcSet = (id: string) => `/renders/release/${id}-480.jpg 480w, /renders/release/${id}.jpg 1280w`;
+export const thumbSrcSet = (id: string) => `/renders/release/${id}-160.jpg 160w, /renders/release/${id}-480.jpg 480w`;
 export const levelBlueprint = (id: string) => `/starter/levels/${id}.toml`;
 
 /** The 128 built-in PBR material slots, in slot order (`assets/materials/*.toml`). */

@@ -9,67 +9,39 @@ const MAPS = [
 
 const tex = (slug: string, suffix: string) => `/starter/textures/${slug}_${suffix}.png`;
 
-/** The 128 built-in PBR materials: pick one to see its three 256x256 maps. */
+/** The 128 built-in PBR materials: pick one to see its three 256x256 maps. 24 swatches sit on the page and a
+ *  select reaches all 128, so the section keeps its height. Class names never change on a click. */
 export function MaterialInspector() {
   const [selected, setSelected] = useState('herringbone_brick');
-  const [showAll, setShowAll] = useState(false);
-  const shown = showAll ? MATERIALS : MATERIALS.slice(0, 32);
 
   return (
-    <div className="grid grid-cols-1 gap-8 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)] lg:gap-12">
-      <div>
-        <div className="grid grid-cols-3 gap-3">
-          {MAPS.map((m) => (
-            <figure key={m.suffix}>
-              <img
-                src={tex(selected, m.suffix)}
-                alt={`${selected}, ${m.label} map`}
-                width={256}
-                height={256}
-                className="block aspect-square w-full rounded-ui border border-line object-cover"
-              />
-              <figcaption className="mt-2 text-caption text-muted">{m.label}</figcaption>
-            </figure>
+    <div className="mat">
+      <div className="mat__maps">
+        {MAPS.map((m) => (
+          <div key={m.suffix} className="mat__map">
+            <span className="mat__label">{m.label}</span>
+            <img src={tex(selected, m.suffix)} alt={`${selected}, ${m.label} map`} width={256} height={256} loading="lazy" />
+          </div>
+        ))}
+      </div>
+      <div className="mat__pick">
+        <div className="field mat__field">
+          <label htmlFor="mat-all">All 128 materials</label>
+          <select id="mat-all" value={selected} onChange={(e) => setSelected(e.target.value)}>
+            {MATERIALS.map((slug) => (
+              <option key={slug} value={slug}>
+                {slug}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div className="mat__swatches" role="group" aria-label="Choose a material">
+          {MATERIALS.slice(0, 24).map((slug) => (
+            <button key={slug} type="button" className="mat__swatch" aria-pressed={slug === selected} aria-label={slug} title={slug} onClick={() => setSelected(slug)}>
+              <img src={tex(slug, 'albedo')} alt="" width={256} height={256} loading="lazy" />
+            </button>
           ))}
         </div>
-        <p className="mt-4 font-mono text-small text-fg" aria-live="polite">
-          {selected}
-        </p>
-        <p className="mt-1 text-caption text-muted">
-          Seamless 256x256 maps. ORM packs ambient occlusion, roughness and metalness.
-        </p>
-      </div>
-
-      <div>
-        <div role="group" aria-label="Choose a material" className="grid grid-cols-6 gap-2 sm:grid-cols-8">
-          {shown.map((slug) => {
-            const on = slug === selected;
-            return (
-              <button
-                key={slug}
-                type="button"
-                aria-pressed={on}
-                aria-label={slug}
-                title={slug}
-                onClick={() => setSelected(slug)}
-                className={`aspect-square min-h-11 cursor-pointer overflow-hidden rounded-ui border-2 transition-colors ${
-                  on ? 'border-accent' : 'border-transparent hover:border-muted'
-                }`}
-              >
-                <img src={tex(slug, 'albedo')} alt="" width={256} height={256} loading="lazy" className="block h-full w-full object-cover" />
-              </button>
-            );
-          })}
-        </div>
-        {!showAll && (
-          <button
-            type="button"
-            onClick={() => setShowAll(true)}
-            className="mt-4 min-h-11 cursor-pointer rounded-ui border border-line px-5 text-small text-fg hover:border-muted"
-          >
-            Show all 128 materials
-          </button>
-        )}
       </div>
     </div>
   );

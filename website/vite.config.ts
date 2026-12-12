@@ -1,11 +1,13 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
-import tailwindcss from '@tailwindcss/vite';
 
+// The page's design system is the taste-skill kit in public/assets/, loaded from index.html as plain
+// files. Vite's own bundles go to _app/ so they never sit among the kit's files.
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  plugins: [react()],
   build: {
     outDir: 'dist',
+    assetsDir: '_app',
     sourcemap: false,
   },
 });

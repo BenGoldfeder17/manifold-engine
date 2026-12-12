@@ -1,135 +1,204 @@
-import { useState } from 'react';
-import { GITHUB_URL } from './ui';
+import { GITHUB_URL, type PageName } from './ui';
 
-const NAV = [
-  { href: '#levels', label: 'Levels' },
-  { href: '#engine', label: 'Engine' },
-  { href: '#portals', label: 'Portals' },
-  { href: '#audio', label: 'Audio' },
-  { href: '#assets', label: 'Assets' },
-  { href: '#start', label: 'Get started' },
-];
+/* The header (dealt: nav-centre) and the footer (dealt: close-word over footer-dark). Both are static markup:
+   system.js wires the phone sheet, the menu and Escape, motion.js the hover layer, so nothing here re-renders. */
 
-/** Links to pages of their own, listed after the section links. */
-const PAGE_LINKS = [{ href: '/about', label: 'About' }];
+const MAIN_ACTION = 'Get the source';
 
-const LEGAL = [
-  { href: '/about', label: 'About' },
-  { href: '/terms', label: 'Terms' },
-  { href: '/privacy', label: 'Privacy' },
-  { href: '/license', label: 'License' },
-];
+const Chev = () => (
+  <svg className="chev" viewBox="0 0 12 12" aria-hidden="true">
+    <path d="M3 4.5l3 3 3-3" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+  </svg>
+);
 
-function Wordmark({ href }: { href: string }) {
+const Arrow = () => (
+  <svg className="m-arrow" viewBox="0 0 12 12" aria-hidden="true">
+    <path className="m-arrow__stem" d="M1 6h8" />
+    <path className="m-arrow__head" d="M4.5 2.5 8 6l-3.5 3.5" />
+  </svg>
+);
+
+/** The main action, word for word wherever it appears (the nav, the hero and the close). */
+export function MainAction({ xl = false }: { xl?: boolean }) {
   return (
-    <a href={href} className="flex min-h-11 items-center gap-3 text-small font-semibold text-fg">
-      <img src="/favicon.svg" alt="" width={24} height={24} className="h-6 w-6" />
-      Manifold Engine
+    <a className={`btn btn--primary${xl ? ' btn--xl' : ''}`} href={GITHUB_URL}>
+      {MAIN_ACTION}
+      <Arrow />
     </a>
   );
 }
 
-function GitHubButton() {
+function Logo({ href }: { href: string }) {
   return (
-    <a
-      href={GITHUB_URL}
-      target="_blank"
-      rel="noreferrer"
-      className="inline-flex min-h-11 items-center rounded-ui bg-accent px-4 text-small font-medium text-bg transition-colors hover:bg-fg"
-    >
-      GitHub
+    <a className="nav__logo" href={href}>
+      <span className="mark" data-mark="arc" aria-hidden="true"></span>Manifold Engine
     </a>
   );
 }
 
-/** Sticky header: wordmark, section links (home page only) and one primary action. */
-export function Header({ sections = true }: { sections?: boolean }) {
-  const [open, setOpen] = useState(false);
-  const base = sections ? '' : '/';
-  const links = [...NAV.map((n) => ({ href: base + n.href, label: n.label })), ...PAGE_LINKS];
-  const here = typeof location === 'undefined' ? '' : location.pathname.replace(/\/+$/, '');
+export function Header({ page }: { page: PageName }) {
+  const home = page === 'home';
+  const at = (id: string) => (home ? `#${id}` : `/#${id}`);
   return (
-    <header className="sticky top-0 z-50 border-b border-line bg-bg">
-      <a
-        href="#main"
-        className="sr-only focus:not-sr-only focus:absolute focus:left-4 focus:top-3 focus:z-10 focus:rounded-ui focus:bg-surface focus:px-4 focus:py-2"
-      >
-        Skip to content
-      </a>
-      <div className="mx-auto flex h-16 max-w-6xl items-center justify-between gap-6 px-5 sm:px-6">
-        <Wordmark href={sections ? '#top' : '/'} />
-        <nav aria-label="Sections" className="hidden lg:block">
-          <ul className="flex items-center gap-7">
-            {links.map((n) => (
-              <li key={n.href}>
-                <a
-                  href={n.href}
-                  aria-current={n.href === here ? 'page' : undefined}
-                  className="text-small text-muted transition-colors hover:text-fg aria-[current=page]:text-fg"
-                >
-                  {n.label}
-                </a>
-              </li>
-            ))}
-          </ul>
+    <header className="nav nav--centre">
+      <div className="wrap nav__bar">
+        <a className="skip-link" href="#top">
+          Skip to content
+        </a>
+        <Logo href={home ? '#top' : '/'} />
+        <nav className="nav__links" aria-label="Main">
+          <div className="nav__item">
+            <a className="nav__link" href={at('engine')}>
+              Engine <Chev />
+            </a>
+            <div className="nav__menu">
+              <div className="wrap grid">
+                <div className="menu-col span-3">
+                  <p className="t-label">Build</p>
+                  <a href={at('checks')}>
+                    Checks<span>Tests that need no window</span>
+                  </a>
+                  <a href={at('start')}>
+                    Quick start<span>Clone, bake and play</span>
+                  </a>
+                  <a href={at('build')}>
+                    Level loop<span>Blueprint, playtest, render</span>
+                  </a>
+                </div>
+                <div className="menu-col span-3">
+                  <p className="t-label">Inside</p>
+                  <a href={at('engine')}>
+                    Subsystems<span>Rendering, co-op, physics</span>
+                  </a>
+                  <a href={at('audio')}>
+                    Audio<span>Scores written in TOML</span>
+                  </a>
+                  <a href={at('forge')}>
+                    Forge<span>New assets in one command</span>
+                  </a>
+                  <a href={at('questions')}>
+                    Limits<span>What is not finished</span>
+                  </a>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div className="nav__item">
+            <a className="nav__link" href={at('levels')}>
+              Levels
+            </a>
+          </div>
+          <div className="nav__item">
+            <a className="nav__link" href={at('portals')}>
+              Portals
+            </a>
+          </div>
+          <div className="nav__item">
+            <a className="nav__link" href={at('content')}>
+              Assets
+            </a>
+          </div>
+          <div className="nav__item">
+            <a className="nav__link" href="/about" aria-current={page === 'about' ? 'page' : undefined}>
+              About
+            </a>
+          </div>
         </nav>
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            aria-expanded={open}
-            aria-controls="mobile-nav"
-            onClick={() => setOpen((v) => !v)}
-            className="min-h-11 cursor-pointer rounded-ui px-3 text-small text-muted hover:text-fg lg:hidden"
-          >
-            {open ? 'Close' : 'Menu'}
-          </button>
-          <GitHubButton />
+        <div className="nav__actions">
+          <MainAction />
         </div>
+        <button className="nav__toggle" type="button" aria-expanded="false" aria-label="Menu">
+          <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true">
+            <path d="M2 5h14M2 13h14" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+          </svg>
+        </button>
       </div>
-      {open && (
-        <nav id="mobile-nav" aria-label="Sections" className="border-t border-line lg:hidden">
-          <ul className="mx-auto max-w-6xl px-5 py-2 sm:px-6">
-            {links.map((n) => (
-              <li key={n.href}>
-                <a
-                  href={n.href}
-                  aria-current={n.href === here ? 'page' : undefined}
-                  onClick={() => setOpen(false)}
-                  className="flex min-h-11 items-center text-body text-fg"
-                >
-                  {n.label}
-                </a>
-              </li>
-            ))}
-          </ul>
-        </nav>
-      )}
     </header>
   );
 }
 
-/** The site's footer, shared by the home page and the legal pages. */
-export function Footer() {
+/** Row 2 of the footer: the company line, the link columns and the legal row. */
+function FooterLinks({ page }: { page: PageName }) {
+  const home = page === 'home';
+  const at = (id: string) => (home ? `#${id}` : `/#${id}`);
   return (
-    <footer className="border-t border-line">
-      <div className="mx-auto flex max-w-6xl flex-col gap-6 px-5 py-10 text-small text-muted sm:flex-row sm:items-center sm:justify-between sm:px-6">
-        <p>Manifold Engine. Open source under MIT or Apache-2.0.</p>
-        <nav aria-label="Legal and source">
-          <ul className="flex flex-wrap gap-x-6">
-            {LEGAL.map((l) => (
-              <li key={l.href}>
-                <a href={l.href} className="flex min-h-11 items-center hover:text-fg">
-                  {l.label}
-                </a>
-              </li>
-            ))}
-            <li>
-              <a href={GITHUB_URL} target="_blank" rel="noreferrer" className="flex min-h-11 items-center hover:text-fg">
-                Source on GitHub
-              </a>
-            </li>
+    <div className="closing__links">
+      <div className="grid">
+        <div className="span-4 stack-4">
+          <Logo href={home ? '#top' : '/'} />
+          <p className="footer__lede">A ray-traced Rust engine for Euclidean and non-Euclidean worlds.</p>
+        </div>
+        <div className="span-2 footer__col">
+          <h3>Engine</h3>
+          <ul>
+            <li><a href={at('checks')}>Checks</a></li>
+            <li><a href={at('levels')}>Levels</a></li>
+            <li><a href={at('portals')}>Portals</a></li>
+            <li><a href={at('start')}>Quick start</a></li>
           </ul>
-        </nav>
+        </div>
+        <div className="span-2 footer__col">
+          <h3>Assets</h3>
+          <ul>
+            <li><a href={at('content')}>Starter content</a></li>
+            <li><a href={at('audio')}>Audio</a></li>
+            <li><a href={at('forge')}>Forge</a></li>
+            <li><a href={at('questions')}>Limits</a></li>
+          </ul>
+        </div>
+        <div className="span-2 footer__col">
+          <h3>Company</h3>
+          <ul>
+            <li><a href="/about">About</a></li>
+            <li><a href={`${GITHUB_URL}/issues`}>GitHub issues</a></li>
+          </ul>
+        </div>
+        <div className="span-2 footer__col">
+          <h3>Legal</h3>
+          <ul>
+            <li><a href="/terms">Terms</a></li>
+            <li><a href="/privacy">Privacy</a></li>
+            <li><a href="/license">License</a></li>
+          </ul>
+        </div>
+      </div>
+      <div className="footer__legal">
+        <span>© 2026 The Manifold Engine Authors · MIT or Apache-2.0</span>
+        <div className="socials"></div>
+      </div>
+    </div>
+  );
+}
+
+/** The home page's last screen: the close (close-word) over the footer (footer-dark). */
+export function Closing() {
+  return (
+    <footer className="footer closing footer--dark ground-inverse" id="contact" aria-labelledby="close-h">
+      <div className="wrap">
+        <div className="closing__cta close--word">
+          <div className="section-head--split">
+            <div>
+              <h2 id="close-h">Clone the engine and play all 10 levels</h2>
+              <p className="t-lead">Free and open source under MIT or Apache-2.0. You need a Rust toolchain and a GPU.</p>
+            </div>
+            <MainAction />
+          </div>
+          <p className="close__word" aria-hidden="true">
+            Manifold Engine
+          </p>
+        </div>
+        <FooterLinks page="home" />
+      </div>
+    </footer>
+  );
+}
+
+/** The footer of the About and legal pages: the same links and legal row, without the close. */
+export function SubFooter({ page }: { page: PageName }) {
+  return (
+    <footer className="footer footer--dark ground-inverse sub-footer">
+      <div className="wrap">
+        <FooterLinks page={page} />
       </div>
     </footer>
   );

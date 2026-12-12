@@ -79,51 +79,33 @@ export function AudioPlayer() {
     setPlaying(id);
   };
 
+  /* Class names stay the same on every render (the kit's motion layer adds its own); the state shows through
+     aria-pressed and the words. */
   return (
-    <div className="rounded-ui border border-line bg-surface">
-      <div className="flex min-h-11 flex-wrap items-center justify-between gap-x-6 gap-y-2 border-b border-line px-4 py-2">
-        <span className="text-small text-fg">Stock music, 16 tracks</span>
-        <label className="flex items-center gap-3 text-caption text-muted">
+    <div className="ui ui-panel player">
+      <div className="player__bar">
+        <span className="player__title">Stock music from assets/music/, 16 tracks</span>
+        <label className="player__vol">
           Volume
-          <input
-            type="range"
-            min={0}
-            max={1}
-            step={0.05}
-            value={volume}
-            onChange={(e) => setVolume(Number(e.target.value))}
-            className="h-11 w-28 cursor-pointer"
-          />
+          <input type="range" min={0} max={1} step={0.05} value={volume} onChange={(e) => setVolume(Number(e.target.value))} />
         </label>
       </div>
-      <ul className="grid grid-cols-1 sm:grid-cols-2">
+      <ul className="player__list">
         {MUSIC_TRACKS.map((id) => {
           const on = playing === id;
           return (
-            <li key={id} className="border-b border-line sm:odd:border-r">
-              <button
-                type="button"
-                aria-pressed={on}
-                onClick={() => void toggle(id)}
-                className={`flex min-h-12 w-full cursor-pointer items-center justify-between gap-4 px-4 text-left text-small transition-colors ${
-                  on ? 'text-fg' : 'text-muted hover:text-fg'
-                }`}
-              >
-                <span className="flex items-center gap-3">
-                  <span aria-hidden="true" className={`inline-block w-4 text-center ${on ? 'text-accent' : ''}`}>
-                    {on ? '■' : '▶'}
-                  </span>
-                  {trackName(id)}
+            <li key={id}>
+              <button type="button" className="player__track" aria-pressed={on} onClick={() => void toggle(id)}>
+                <span className="player__glyph" aria-hidden="true">
+                  {on ? '■' : '▶'}
                 </span>
-                <span className="text-caption text-muted">{loading === id ? 'Loading' : on ? 'Playing' : ''}</span>
+                <span className="player__name">{trackName(id)}</span>
+                <span className="player__state">{loading === id ? 'Loading' : on ? 'Playing' : ''}</span>
               </button>
             </li>
           );
         })}
       </ul>
-      <p className="px-4 py-3 text-caption text-muted">
-        Files from <code className="font-mono">assets/music/</code>, played here by your browser.
-      </p>
     </div>
   );
 }

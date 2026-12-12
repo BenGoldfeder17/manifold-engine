@@ -1,0 +1,260 @@
+/* manifoldengine.dev page CSS. The system is the taste-skill kit in /assets (system.css, cards.css, layout.css,
+   motion.css); this file holds only what the kit leaves to the page: what sits inside a visual (the hero window,
+   the app frame, code windows, the level viewer, the portal plan, the player, the material inspector, the forge),
+   the card group's panel height, and the About and legal pages. Every value is a kit token where one exists. */
+
+/* ---------------------------------------------------------------- drawn windows: one surface for all of them */
+.hero-win, .app.ui, .code-win, .portal-win, .player {
+  --fx-bg: #ffffff; --fx-surface: var(--surface); --fx-ink: var(--ink); --fx-muted: var(--muted);
+  --fx-accent: var(--accent); --fx-accent-ink: var(--accent-ink);
+  --ui-font: var(--font-text); --ui-mono: var(--font-mono); --ui-radius: var(--r-md);
+}
+
+/* ---------------------------------------------------------------- hero (centred): the mark in the line, the window */
+.hero--centred h1 .mark { width: .8em; height: .8em; vertical-align: -.06em; margin-right: .04em; background: var(--ink); }
+.hero--centred .hero__window > .ly-piece.hero-win { top: var(--s-5); }
+/* the lead is text people read: the ink at 7:1 (the centred hero greys it) */
+.hero--centred .hero__lead { color: var(--ink); }
+.hero-win { border: 1px solid var(--u-border); border-radius: var(--u-r); background: var(--u-bg); box-shadow: var(--u-shadow); overflow: hidden; }
+.hero-win__bar { display: flex; align-items: center; gap: 10px; height: 36px; padding: 0 14px; border-bottom: 1px solid var(--u-line); background: var(--u-fill); color: var(--u-muted); font-size: 13px; white-space: nowrap; }
+.hero-win__title { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.hero-win__title b { font-weight: 500; color: var(--u-ink); }
+.hero-win__sp { flex: 1; }
+.hero-win__body { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: var(--s-4); padding: var(--s-4); }
+.hero-win__term { display: grid; gap: var(--s-2); align-content: start; font: 13px/20px var(--font-mono); color: var(--u-text-2); overflow-wrap: anywhere; }
+.hero-win__cmd { color: var(--u-ink); font-weight: 500; }
+.hero-win__sig, .hero-win__path { color: var(--u-muted); }
+.hero-win__shot { border-radius: var(--r-sm); overflow: hidden; align-self: start; background: var(--u-fill-2); }
+.hero-win__shot img { width: 100%; aspect-ratio: 16 / 9; object-fit: cover; }
+@media (max-width: 639px) {
+  .hero-win__bar > span:last-child { display: none; }
+  .hero-win__body { grid-template-columns: minmax(0, 1fr); gap: var(--s-2); padding: var(--s-3); }
+  .hero-win__term > :not(.hero-win__path) { display: none; }
+}
+
+/* ---------------------------------------------------------------- app frame (sections-library.md, app-frame) */
+.app.ui { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); margin-top: var(--s-7); background: var(--u-bg); border: 1px solid var(--u-border); border-radius: var(--u-r); box-shadow: var(--u-shadow); }
+.app > .app__pane { position: relative; min-width: 0; min-height: 0; overflow: hidden; }
+.app > .app__pane + .app__pane { border-left: 1px solid var(--u-line); }
+.app > .app__pane > .ui-panel { width: 100%; border: 0; border-radius: 0; box-shadow: none; }
+.app > .app__pane::after { content: ""; position: absolute; inset: auto 0 0 0; height: 64px; background: linear-gradient(transparent, var(--u-bg)); pointer-events: none; }
+@media (min-width: 1024px) and (max-width: 1279px) { .app.ui { grid-template-columns: minmax(0, 4fr) minmax(0, 8fr); } }
+@media (max-width: 1023px) {
+  .app.ui { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .app > .app__pane--list { max-height: 252px; }
+  .app > .app__pane--list::after { display: none; }
+  .app .ui-win__side { display: none; }
+  .app .ui-win__body { grid-template-columns: minmax(0, 1fr); }
+  .app > .app__pane + .app__pane { border-left: 0; border-top: 1px solid var(--u-line); }
+}
+@media (max-width: 639px) {
+  .app.ui { grid-template-rows: minmax(0, 1fr); }
+  .app > .app__pane--list { display: none; }
+  .app > .app__pane + .app__pane { border-top: 0; }
+}
+
+/* ---------------------------------------------------------------- code and file windows */
+.code-win { display: flex; flex-direction: column; min-width: 0; border: 1px solid var(--u-border); border-radius: var(--u-r); background: var(--u-bg); box-shadow: var(--u-shadow-sm); overflow: hidden; }
+.code-win__bar { display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 0 6px 0 14px; border-bottom: 1px solid var(--u-line); background: var(--u-fill); font-size: 13px; white-space: nowrap; }
+.code-win__title { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-weight: 500; color: var(--u-ink); }
+.code-win__meta { color: var(--u-muted); }
+.code-win__sp { flex: 1; }
+.code-win__copy { height: 44px; padding: 0 var(--s-3); border: 0; border-radius: var(--r-sm); background: none; color: var(--u-muted); font: 500 13px/1 var(--font-text); cursor: pointer; }
+.code-win__copy:hover { color: var(--u-ink); background: var(--u-fill-2); }
+.code-win__pre { margin: 0; padding: 14px 16px; font: 13px/20px var(--font-mono); color: var(--u-text-2); white-space: pre-wrap; overflow-wrap: anywhere; overflow: hidden; tab-size: 2; }
+/* the quick start fills its column down to the section's foot */
+@media (min-width: 1024px) { .start-grid { grid-template-rows: minmax(0, 1fr); } .start-grid > .start-win { align-self: stretch; } }
+.start-grid .split-col > .link { align-self: start; }
+/* a window in a pinned step sits on the lit ground and is cut by the frame, its last lines fading */
+.mo-pc__visual--lit > .code-win { width: 100%; max-height: 100%; }
+#build.is-live .mo-pc__visual--lit { aspect-ratio: auto; }
+.code-win__extra { padding-top: 0; }
+@media (max-width: 639px) { .code-win__extra { display: none; } }
+.panel--code .to-edge > .code-win { height: 100%; }
+.section-head > .link { justify-self: start; }
+@media (max-width: 639px) { #build .mo-pc__visual--lit { aspect-ratio: auto; padding: var(--s-3); } }
+
+/* ---------------------------------------------------------------- the pinned steps (#build), live from 1024px: the stage's
+   frame takes the screen's content height, so the section's words and frame fill it from the top line like every
+   other section (layout-v4: never centred vertically); each step's picture stands on the lit ground */
+main > section#build[data-moment].is-live > .mo-pc__grid { align-content: start; padding-top: var(--padt); }
+#build.is-live .mo-pc__visuals { aspect-ratio: auto; height: min(708px, calc(100svh - var(--padt) - var(--padb))); max-height: none; }
+#build .mo-pc__visual--lit > img { width: 100%; height: auto; aspect-ratio: 16 / 9; object-fit: cover; border-radius: var(--r-md); }
+
+/* ---------------------------------------------------------------- levels (split-text-left): the words, then the frame and its picker */
+.lv__text { display: grid; gap: var(--s-4); align-content: start; justify-items: start; }
+main .lv__text > .section-head { margin-bottom: var(--s-4); }
+.lv__open { display: grid; gap: var(--s-1); }
+.lv__visual { display: grid; gap: var(--s-4); align-content: start; }
+.lv__frame { --ratio: 56.25%; }
+/* on a desktop the frame and the picker take the screen's height: a 4:3 crop of the 16:9 frames (the centre, the HUD's corners trimmed) */
+@media (min-width: 1024px) { .lv__frame { --ratio: 82%; } .lv__thumb img { aspect-ratio: 4 / 3; } }
+.lv__meta { color: var(--muted); }
+.lv__thumbs { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: var(--s-2); width: 100%; }
+.lv__thumb { display: block; padding: 0; min-height: 44px; border: 2px solid transparent; border-radius: var(--r-sm); overflow: hidden; background: var(--surface); cursor: pointer; transition: border-color var(--dur) var(--ease); }
+.lv__thumb img { width: 100%; aspect-ratio: 16 / 9; object-fit: cover; }
+.lv__thumb:hover { border-color: var(--line-strong); }
+.lv__thumb[aria-pressed="true"] { border-color: var(--action); }
+
+/* ---------------------------------------------------------------- portals: the band's two neighbour tones
+   The kit derives them from the sky ground's hue; that ground is near-grey, its hue resolves as none, and the
+   neighbour lands on a peach pink. Set to what the kit's comment means: cyan beside sky, and a deeper sky. */
+#portals.bg-band { --t-b: oklch(0.879 0.045 215); --t-c: oklch(0.847 0.035 245); }
+
+/* ---------------------------------------------------------------- portals: the text and tabs, the plan */
+.portals__text { display: grid; gap: var(--s-5); align-content: start; }
+.portals__text > .section-head { margin-bottom: 0; }
+.portals__panel p, .portals__hint { max-width: 46ch; }
+@media (min-width: 1024px) { .portals.fill { grid-template-rows: minmax(0, 1fr); } .portals > .portal-win { align-self: stretch; } }
+.portal-win { display: flex; flex-direction: column; border: 1px solid var(--u-border); border-radius: var(--u-r); background: var(--u-bg); box-shadow: var(--u-shadow-sm); overflow: hidden; }
+.portal-win .code-win__bar { padding-right: 14px; }
+.portal-win__canvas { display: block; width: 100%; height: auto; margin-block: auto; cursor: crosshair; touch-action: none; }
+.portal-win__canvas:focus-visible { outline-offset: -3px; }
+
+/* ---------------------------------------------------------------- engine: one panel height for the card group */
+#engine .panel { --p-h: 300px; }
+@media (max-width: 639px) { #engine .panel { --p-h: 104px; } #engine .section-head { margin-bottom: var(--s-5); } }
+
+/* ---------------------------------------------------------------- a phone: the nav's button drops its arrow so the
+   name, the button and the menu button stay inside 342px; the audio section takes two screens */
+@media (max-width: 639px) {
+  .nav__actions .btn .m-arrow { display: none; }
+}
+/* a 320px phone: the name and the menu button; the main action is in the sheet (system.css shows the actions there) */
+@media (max-width: 359px) { .nav:not(.is-open) .nav__actions { display: none; } .nav:not(.is-open) .nav__toggle { margin-left: auto; } }
+
+/* ---------------------------------------------------------------- stacked (under 1024): a split's grid holds its content
+   instead of taking what the screen leaves (.fill), so a stacked window is never cut by its own box */
+@media (max-width: 1023px) { :is(.start-grid, .portals, .forge).fill { flex: 0 0 auto; } }
+
+/* ---------------------------------------------------------------- the tablet held upright (640 to 1023: 768x1024, 820x1180):
+   each section one or two whole screens there too. The pinned steps stand stacked, each with a 16:9 picture, over two
+   screens; the audio section takes two, its score window the second screen's height; the starter counts go four across
+   and the maps narrow, so that section stays one; the portal plan's mouse hint goes (a tablet has no mouse) */
+@media (min-width: 640px) and (max-width: 1023px) {
+  #build, #audio { --h: 2; }
+  main > section#build[data-moment] { min-height: calc(2 * 100vh); min-height: calc(2 * 100svh); }
+  #build:not(.is-live) .mo-pc__step { grid-template-columns: minmax(0, 1fr); }
+  #build:not(.is-live) .mo-pc__step .mo-pc__visual { grid-column: 1; grid-row: auto; margin-top: var(--s-3); aspect-ratio: 16 / 9; }
+  #build:not(.is-live) .mo-pc__visual > img { max-height: none; aspect-ratio: 16 / 9; }
+  .score-win { min-height: 600px; }
+  .content-stats > .span-3 { grid-column: auto / span 3; }
+  .mat__maps { width: 75%; }
+  .portals__hint { display: none; }
+  /* the stacked portal plan at its own height, the square plan at most 420px wide in its window */
+  main > section > .wrap > .portals.fill { flex: 0 0 auto; }
+  .portal-win__canvas { max-width: 420px; margin-inline: auto; }
+  #questions .faq > .faq__item { padding-block: var(--s-4); }
+}
+/* a short laptop screen (1024x768, 1280x800): the hero's window keeps a lower frame, the two longest one-screen sections
+   take two screens, and the close's name steps down with the screen's height so the close stays one screen */
+@media (min-width: 1024px) and (max-height: 860px) {
+  .hero--centred .hero__window { min-height: 150px; }
+  #audio, #questions { --h: 2; }
+  .close__word { font-size: min(calc((min(100vw, 1440px) - 2 * var(--gut)) / 7.6), 10svh); }
+}
+
+/* ---------------------------------------------------------------- a phone: each section one or two whole screens.
+   Sections whose stacked content passes one screen (700px under the header) take two (--hm: 2); the windows that
+   would leave the second screen half empty take its height (a terminal, a code window) */
+@media (max-width: 639px) {
+  #checks, #start, #portals, #audio, #content, #questions, #forge, footer.closing { --hm: 2; }
+  /* the app frame at its own height: the wrapped terminal stands whole, with no fade over its last rows */
+  #checks .app.fill { flex: 1 0 auto; }
+  .app > .app__pane::after { display: none; }
+  /* the open questions breathe, so the list fills its two screens */
+  #questions .faq > .faq__item { padding-block: var(--s-8); }
+  #questions .faq > .faq__item:first-child { padding-top: var(--s-5); }
+  #questions .faq > .faq__item:last-child { padding-bottom: 0; }
+  main > section#build[data-moment] { min-height: calc(2 * 100vh); min-height: calc(2 * 100lvh); }
+  .start-grid > .start-win { min-height: 560px; }
+  .forge > .forge__cmd { min-height: 480px; }
+  .lv__thumb img { aspect-ratio: auto; height: 44px; }
+  /* the terminal wraps its rows on a phone (its loop holds still there, so no row grid to keep) */
+  .app .ui-term__ln { height: auto; min-height: 20px; white-space: normal; flex-wrap: wrap; }
+  .app .ui-term__ln > * { flex: 0 1 auto; white-space: normal; overflow-wrap: anywhere; overflow: visible; }
+  #build .mo-pc__visual--lit > .code-win { min-height: 360px; }
+  .lv__thumbs { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+}
+
+/* ---------------------------------------------------------------- audio: the words and the player in one column */
+.audio-col { display: grid; gap: var(--s-5); align-content: start; justify-items: start; }
+.audio-col > .player { justify-self: stretch; margin-top: var(--s-2); }
+.player { border: 1px solid var(--u-border); border-radius: var(--u-r); background: var(--u-bg); overflow: hidden; }
+.player__bar { display: flex; align-items: center; justify-content: space-between; gap: var(--s-3); min-height: 44px; padding: 0 var(--s-4); border-bottom: 1px solid var(--u-line); background: var(--u-fill); }
+.player__title { font: 500 13px/1.3 var(--font-text); color: var(--u-ink); }
+.player__vol { display: flex; align-items: center; gap: var(--s-2); font: 500 13px/1 var(--font-text); color: var(--u-muted); }
+.player__vol input { width: 96px; height: 44px; accent-color: var(--accent); cursor: pointer; }
+.player__list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.player__list > li + li { box-shadow: inset 0 1px 0 var(--u-line); }
+.player__list > li:nth-child(2) { box-shadow: none; }
+.player__list > li:nth-child(odd) { border-right: 1px solid var(--u-line); }
+.player__track { display: flex; align-items: center; gap: var(--s-3); width: 100%; min-height: 44px; padding: 0 var(--s-3); border: 0; background: none; text-align: left; cursor: pointer; font: 400 15px/1.3 var(--font-text); color: var(--u-text-2); transition: background-color var(--dur) var(--ease), color var(--dur) var(--ease); }
+.player__track:hover { background: var(--u-fill); color: var(--u-ink); }
+.player__track[aria-pressed="true"] { color: var(--u-ink); font-weight: 500; }
+.player__glyph { flex: none; width: 14px; font-size: 12px; text-align: center; }
+.player__track[aria-pressed="true"] .player__glyph { color: var(--accent); }
+.player__name { flex: 1; min-width: 0; }
+.player__state { font-size: 13px; color: var(--u-muted); }
+
+/* ---------------------------------------------------------------- starter content: the material inspector, the counts */
+.content-head { margin-bottom: 0; }
+.mat { display: grid; gap: var(--s-4); }
+/* the maps share the swatch grid's lines (twelve columns, 4px apart: a map is four of them) */
+.mat__maps { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--s-1); }
+.mat__map { display: grid; gap: var(--s-2); }
+.mat__label { font: 500 var(--t-label)/1.4 var(--font-text); color: var(--muted); }
+.mat__map img { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: var(--r-sm); background: var(--surface); }
+.mat__pick { display: grid; gap: var(--s-4); }
+.mat__field { max-width: 320px; }
+.mat__swatches { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: var(--s-1); }
+.mat__swatch { display: block; padding: 0; min-height: 44px; aspect-ratio: 1; border: 2px solid transparent; border-radius: var(--r-sm); overflow: hidden; background: var(--surface); cursor: pointer; transition: border-color var(--dur) var(--ease); }
+.mat__swatch img { width: 100%; height: 100%; object-fit: cover; }
+.mat__swatch:hover { border-color: var(--line-strong); }
+.mat__swatch[aria-pressed="true"] { border-color: var(--action); }
+@media (max-width: 639px) { .mat__swatches { grid-template-columns: repeat(6, minmax(0, 1fr)); } }
+.content-stats { margin-top: var(--s-7); row-gap: var(--s-5); }
+.content-stats .t-small { margin-top: var(--s-2); max-width: 26ch; }
+@media (max-width: 1023px) { .content-stats > .span-3 { grid-column: auto / span 6; } }
+
+/* ---------------------------------------------------------------- forge */
+.forge__left { display: grid; gap: var(--s-5); align-content: start; }
+main .forge__left > .section-head { margin-bottom: var(--s-3); }
+.forge__fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--s-4) var(--gutter); align-items: end; }
+@media (min-width: 1024px) { .forge.fill { grid-template-rows: minmax(0, 1fr); } .forge > .forge__cmd { align-self: stretch; } }
+.forge__field input[type="range"] { padding: 0; accent-color: var(--accent); }
+.forge__color { display: flex; align-items: center; gap: var(--s-3); height: 48px; padding: 0 var(--s-3); border: 1px solid var(--line-strong); border-radius: var(--r-sm); background: #ffffff; font-size: var(--t-body); font-weight: 400; }
+.forge__color input[type="color"] { width: 40px; height: 32px; padding: 0; border: 0; background: none; cursor: pointer; }
+@media (max-width: 639px) { .forge__fields { grid-template-columns: minmax(0, 1fr); } }
+
+/* ---------------------------------------------------------------- the close (close-word): the name, hand-set to the .wrap
+   "Manifold Engine" is fifteen letters, not the eight the kit's size fills 1280 with: it is sized from the .wrap's own
+   width at every breakpoint, and may shrink inside the footer's grid instead of widening it */
+.close__word { min-width: 0; font-size: calc((min(100vw, 1440px) - 2 * var(--gut)) / 7.6); line-height: 1.12; }
+
+/* ---------------------------------------------------------------- the About and legal pages (reading pages, not screens) */
+main.page { padding: calc(var(--nav) + var(--s-9)) 0 var(--s-9); }
+.page__head { display: grid; gap: var(--s-5); max-width: 62ch; }
+.team { margin-top: var(--s-8); }
+.team__card { gap: var(--s-5); padding: var(--s-6); }
+.team__person { display: flex; align-items: center; gap: var(--s-4); }
+.team__avatar { width: 64px; height: 64px; font: 500 var(--t-lead)/1 var(--font-display); color: var(--accent); background: var(--bg); border: 1px solid var(--line); }
+.team__person > span:last-child { display: grid; gap: var(--s-1); }
+.card > .team__person h2.team__name, .team__name { font: 500 var(--t-lead)/1.3 var(--font-text); letter-spacing: -0.01em; }
+.team__role { font-size: var(--t-small); color: var(--muted); }
+.team__bio { display: grid; gap: var(--s-4); }
+.team__bio p { max-width: 62ch; }
+.team__links { display: flex; flex-wrap: wrap; gap: var(--s-2) var(--s-6); margin-top: auto; }
+.page__actions { margin-top: var(--s-8); }
+.legal { display: grid; gap: var(--s-7); max-width: 68ch; }
+.legal__head { display: grid; gap: var(--s-4); }
+.legal__date { font-size: var(--t-small); color: var(--muted); }
+.legal__short { gap: var(--s-3); padding: var(--s-6); }
+.legal__short h2, .legal__section h2 { font: 500 var(--t-lead)/1.3 var(--font-text); letter-spacing: -0.01em; }
+.legal__short ul, .legal__list { display: grid; gap: var(--s-2); padding-left: 1.25em; list-style: disc; }
+.legal__section { display: grid; gap: var(--s-3); }
+.legal__body { display: grid; gap: var(--s-3); }
+.legal__a { color: var(--action); text-decoration: underline; text-underline-offset: 4px; text-decoration-color: color-mix(in oklab, var(--action) 40%, transparent); }
+.legal__a:hover { text-decoration-color: currentColor; }
+.legal__strong, .legal__term { font-weight: 500; }
+.sub-footer .closing__links { padding-top: var(--s-2); }
