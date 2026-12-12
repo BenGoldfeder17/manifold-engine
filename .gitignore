@@ -7,3 +7,7 @@ website/.wrangler/
 *.tsbuildinfo
 *.pdb
 .DS_Store
+
+# taste-skill check output (gate state, screenshots)
+website/.taste-skill/
+website/shots/
