@@ -30,9 +30,10 @@ const TEAM: ReadonlyArray<Member> = [
     role: 'Co-Founder / Math Whiz',
     initials: 'PG',
     bio: [
-      'Phil co-founded Manifold Engine and is its resident mathematician. He spent twelve years as a professor of applied mathematics at Northwestern University.',
+      'Phil co-founded Manifold Engine and is its resident mathematician. He spent fifteen years as a professor of applied mathematics at Northwestern University.',
       'The engine’s hardest problems are mathematical ones: rays that enter a portal and leave somewhere else in the world, rooms that are larger inside than out, and corridors that loop back on themselves while the camera, physics and sound all stay consistent. Phil brings an applied mathematician’s rigor to that geometry and helps steer where the company goes next.',
     ],
+    links: [{ href: 'https://www.linkedin.com/in/philip-goldfeder-352958/', label: 'LinkedIn' }],
   },
 ];
 
