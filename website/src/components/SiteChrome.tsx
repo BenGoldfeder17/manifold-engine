@@ -31,7 +31,7 @@ export function MainAction({ xl = false }: { xl?: boolean }) {
 function Logo({ href }: { href: string }) {
   return (
     <a className="nav__logo" href={href}>
-      <img src="/favicon.svg" alt="" width={24} height={24} />Manifold Engine
+      <span className="mark" data-mark="arc" aria-hidden="true"></span>Manifold Engine
     </a>
   );
 }
