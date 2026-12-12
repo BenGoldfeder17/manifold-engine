@@ -337,7 +337,7 @@ export function App() {
                   <p>The shot command writes the frame to a PNG without a window, and agree checks that the CPU and GPU tracers match.</p>
                   <figure className="mo-pc__visual mo-pc__visual--lit">
                     <img
-                      src="/renders/release/physics_proving_grounds.jpg" srcSet="/renders/release/physics_proving_grounds-480.jpg 480w, /renders/release/physics_proving_grounds-800.jpg 800w, /renders/release/physics_proving_grounds.jpg 1280w" sizes="(max-width: 639px) 318px, 548px"
+                      src="/renders/release/physics_proving_grounds.jpg" srcSet="/renders/release/physics_proving_grounds-480.jpg 480w, /renders/release/physics_proving_grounds-800.jpg 800w, /renders/release/physics_proving_grounds.jpg 1280w" sizes="(max-width: 639px) 318px, (max-width: 1023px) 700px, 548px"
                       alt="The Kinetic Physics Proving Grounds rendered by the engine: a tiled atrium lit in teal, with crates, a pillar and NPCs, under the in-game HUD"
                       width={1280}
                       height={720}
@@ -366,7 +366,7 @@ export function App() {
                   <div className="panel">
                     <img
                       className="frame__img"
-                      src="/renders/release/scifi_reactor_station.jpg" srcSet="/renders/release/scifi_reactor_station-480.jpg 480w, /renders/release/scifi_reactor_station.jpg 1280w" sizes="(max-width: 639px) 342px, 628px"
+                      src="/renders/release/scifi_reactor_station.jpg" srcSet="/renders/release/scifi_reactor_station-480.jpg 480w, /renders/release/scifi_reactor_station.jpg 1280w" sizes="(max-width: 639px) 342px, 820px"
                       alt="The Helios orbital reactor station rendered by the engine: a tiled corridor, a lit reactor chamber through the doorway and an NPC in a yellow suit"
                       width={1280}
                       height={720}
@@ -380,7 +380,7 @@ export function App() {
                   <div className="panel">
                     <img
                       className="frame__img"
-                      src="/renders/release/split_screen_2p.jpg" srcSet="/renders/release/split_screen_2p-480.jpg 480w, /renders/release/split_screen_2p.jpg 1280w" sizes="(max-width: 639px) 342px, 628px"
+                      src="/renders/release/split_screen_2p.jpg" srcSet="/renders/release/split_screen_2p-480.jpg 480w, /renders/release/split_screen_2p.jpg 1280w" sizes="(max-width: 639px) 342px, 820px"
                       alt="The research facility level split into two views, top and bottom, one per local player, each with its own HUD"
                       width={1280}
                       height={720}
@@ -408,7 +408,7 @@ export function App() {
                 <div className="panel">
                   <img
                     className="frame__img"
-                    src="/renders/release/arctic_anomaly_observatory.jpg" srcSet="/renders/release/arctic_anomaly_observatory-480.jpg 480w, /renders/release/arctic_anomaly_observatory.jpg 1280w" sizes="(max-width: 639px) 342px, 628px"
+                    src="/renders/release/arctic_anomaly_observatory.jpg" srcSet="/renders/release/arctic_anomaly_observatory-480.jpg 480w, /renders/release/arctic_anomaly_observatory.jpg 1280w" sizes="(max-width: 639px) 342px, 1080px"
                     alt="The Borealis arctic observatory rendered by the engine: frosted blue walls, an NPC in a yellow suit and a lit doorway"
                     width={1280}
                     height={720}
