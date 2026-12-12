@@ -10,7 +10,11 @@ const NAV = [
   { href: '#start', label: 'Get started' },
 ];
 
+/** Links to pages of their own, listed after the section links. */
+const PAGE_LINKS = [{ href: '/about', label: 'About' }];
+
 const LEGAL = [
+  { href: '/about', label: 'About' },
   { href: '/terms', label: 'Terms' },
   { href: '/privacy', label: 'Privacy' },
   { href: '/license', label: 'License' },
@@ -42,6 +46,8 @@ function GitHubButton() {
 export function Header({ sections = true }: { sections?: boolean }) {
   const [open, setOpen] = useState(false);
   const base = sections ? '' : '/';
+  const links = [...NAV.map((n) => ({ href: base + n.href, label: n.label })), ...PAGE_LINKS];
+  const here = typeof location === 'undefined' ? '' : location.pathname.replace(/\/+$/, '');
   return (
     <header className="sticky top-0 z-50 border-b border-line bg-bg">
       <a
@@ -54,9 +60,13 @@ export function Header({ sections = true }: { sections?: boolean }) {
         <Wordmark href={sections ? '#top' : '/'} />
         <nav aria-label="Sections" className="hidden lg:block">
           <ul className="flex items-center gap-7">
-            {NAV.map((n) => (
+            {links.map((n) => (
               <li key={n.href}>
-                <a href={base + n.href} className="text-small text-muted transition-colors hover:text-fg">
+                <a
+                  href={n.href}
+                  aria-current={n.href === here ? 'page' : undefined}
+                  className="text-small text-muted transition-colors hover:text-fg aria-[current=page]:text-fg"
+                >
                   {n.label}
                 </a>
               </li>
@@ -79,10 +89,11 @@ export function Header({ sections = true }: { sections?: boolean }) {
       {open && (
         <nav id="mobile-nav" aria-label="Sections" className="border-t border-line lg:hidden">
           <ul className="mx-auto max-w-6xl px-5 py-2 sm:px-6">
-            {NAV.map((n) => (
+            {links.map((n) => (
               <li key={n.href}>
                 <a
-                  href={base + n.href}
+                  href={n.href}
+                  aria-current={n.href === here ? 'page' : undefined}
                   onClick={() => setOpen(false)}
                   className="flex min-h-11 items-center text-body text-fg"
                 >
