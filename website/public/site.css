@@ -10,8 +10,7 @@
   --ui-font: var(--font-text); --ui-mono: var(--font-mono); --ui-radius: var(--r-md);
 }
 
-/* ---------------------------------------------------------------- hero (centred): the mark in the line, the window */
-.hero--centred h1 .mark { width: .8em; height: .8em; vertical-align: -.06em; margin-right: .04em; background: var(--ink); }
+/* ---------------------------------------------------------------- hero (centred): the window */
 .hero--centred .hero__window > .ly-piece.hero-win { top: var(--s-5); }
 /* the lead is text people read: the ink at 7:1 (the centred hero greys it) */
 .hero--centred .hero__lead { color: var(--ink); }

@@ -216,9 +216,7 @@ export function App() {
                   <span>New: local co-op for up to 4 players</span>
                   <span className="muted">See the new features</span>
                 </a>
-                <h1 id="hero-h" aria-label="Game engine for LLMs and developers">
-                  <span className="mark" data-mark="arc" aria-hidden="true"></span> Game engine for LLMs and developers
-                </h1>
+                <h1 id="hero-h">Game engine for LLMs and developers</h1>
                 <p className="hero__lead">
                   Manifold Engine ray-traces every pixel on the GPU, in Euclidean and non-Euclidean worlds. You write games in
                   Rust and TOML and check them from the command line.
