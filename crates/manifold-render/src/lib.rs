@@ -3258,7 +3258,7 @@ mod tests {
         let uniq: std::collections::HashSet<&str> = names.iter().copied().collect();
         assert_eq!(uniq.len(), names.len(), "duplicate file in light_files(Stylised)");
 
-        let mut expected_src = String::from("const PHYSICAL: bool = false;");
+        let mut expected_src = String::from("const PHYSICAL: bool = false;\nconst WALK_COST: bool = false;");
         expected_src.push('\n');
         expected_src.push_str(&manifold_core::wgsl::prelude());
         expected_src.push('\n');
