@@ -60,8 +60,7 @@ fn two_clip_mesh() -> MeshAsset {
 fn lowest_tri_z_and_x(s: &GameSession) -> (f32, f32) {
     let (frame, _) = s.build_visual_entities();
     let inst = frame.instances.iter().find(|i| i.meta[2] & 4 == 0).expect("primary instance");
-    let first = inst.meta[3] as usize;
-    let t = &frame.tris[first];
+    let t = frame.tri(inst.meta[3]).expect("instance first triangle");
     // Local-space vertex 0: compare clips by their posed geometry.
     (t.v0[2], t.v0[0])
 }

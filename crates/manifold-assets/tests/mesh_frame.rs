@@ -42,7 +42,7 @@ fn instances_record_their_first_triangle_and_relative_indices_fit() {
         });
     }
     let frame = reg.build_gpu_frame(&world, &placements);
-    assert!(frame.tris.len() > 8192, "frame has only {} triangles", frame.tris.len());
+    assert!(frame.tri_count() > 8192, "frame has only {} triangles", frame.tri_count());
     assert!(frame.instances.len() >= 24);
     assert!(frame.limit_warnings().is_empty());
 
@@ -51,18 +51,18 @@ fn instances_record_their_first_triangle_and_relative_indices_fit() {
         roots.insert(inst.bvh_root);
         let mesh = &reg.meshes()[inst.meta[0] as usize];
         let posed = &mesh.rest_bvh.tris;
-        let first = inst.meta[3] as usize;
+        let first = inst.meta[3];
         // The instance's triangles start at meta[3] and are exactly its posed mesh's triangles.
-        assert_eq!(&frame.tris[first..first + posed.len()], &posed[..], "instance of {}", mesh.id);
+        assert_eq!(frame.tri_slice(first, posed.len() as u32), Some(&posed[..]), "instance of {}", mesh.id);
         // Every leaf of its BVH addresses triangles inside that range: relative index < tri count.
-        let (root, count) = (inst.bvh_root as usize, inst.meta[1] as usize);
-        for node in &frame.nodes[root..root + count] {
+        let (root, count) = (inst.bvh_root, inst.meta[1]);
+        for node in frame.node_slice(root, count).expect("instance BVH slice") {
             let n = node.leaf_info >> 24;
             if n == 0 {
                 continue;
             }
             let global = (node.leaf_info & 0x00FF_FFFF) as usize;
-            let rel = global - first;
+            let rel = global - first as usize;
             assert!(rel + n as usize <= posed.len(), "{}: leaf {rel}+{n} past {}", mesh.id, posed.len());
             assert!(rel < MAX_MESH_TRIS);
         }

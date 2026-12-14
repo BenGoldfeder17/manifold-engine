@@ -122,17 +122,18 @@ fn a_placement_in_a_missing_cell_adds_nothing() {
     };
     let missing = world.len() as CellId + 3;
     for absolute_z in [false, true] {
+        let reg = registry();
         // Alone: no instance, and no triangles or nodes uploaded for it either.
         let frame = reg.build_gpu_frame(&world, &[at(missing, absolute_z)]);
         assert!(frame.instances.is_empty(), "absolute_z = {absolute_z}");
         assert_eq!(
-            (frame.tris.len(), frame.nodes.len()),
+            (frame.tri_count(), frame.node_count()),
             (0, 0),
             "absolute_z = {absolute_z}: BVH appended for nothing"
         );
         // Before a real placement: the frame is exactly the real placement's.
         let frame = reg.build_gpu_frame(&world, &[at(missing, absolute_z), at(mid, absolute_z)]);
         assert_eq!(frame, reg.build_gpu_frame(&world, &[at(mid, absolute_z)]), "absolute_z = {absolute_z}");
-        assert_eq!(frame.tris, rest.tris);
+        assert_eq!(frame.to_flat().tris, rest.tris);
     }
 }

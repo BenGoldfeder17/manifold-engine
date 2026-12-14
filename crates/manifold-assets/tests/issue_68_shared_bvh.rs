@@ -99,9 +99,9 @@ fn identical_static_props_share_one_bvh() {
     let rest = &reg.mesh("test_crate").unwrap().rest_bvh;
     assert_eq!(rest.tris.len(), 200);
     assert!(frame.instances.len() >= 1000, "{} instances", frame.instances.len());
-    assert_eq!(frame.tris.len(), rest.tris.len(), "one copy of the triangles");
-    assert_eq!(frame.nodes.len(), rest.nodes.len(), "one copy of the BVH");
-    assert_eq!(frame.tris, rest.tris);
+    assert_eq!(frame.tri_count(), rest.tris.len(), "one copy of the triangles");
+    assert_eq!(frame.node_count(), rest.nodes.len(), "one copy of the BVH");
+    assert_eq!(frame.tri_slice(0, rest.tris.len() as u32), Some(&rest.tris[..]));
     let first = frame.instances[0];
     assert_eq!(roots(&frame).len(), 1);
     for inst in &frame.instances {
@@ -151,9 +151,9 @@ fn different_meshes_and_times_do_not_share() {
     let f = build(&[two(0, 0.1), two(2, 0.7)], &[7, 7]);
     assert_eq!(roots(&f).len(), 1, "unknown clip 7 at 0.1 and 0.7");
     let rest = mesh.pose_bvh_clip(7, 0.0);
-    let first = f.instances[0].meta[3] as usize;
+    let first = f.instances[0].meta[3];
     assert_eq!(f.tris.len(), rest.tris.len());
-    assert_eq!(&f.tris[first..first + rest.tris.len()], &rest.tris[..]);
+    assert_eq!(f.tri_slice(first, rest.tris.len() as u32), Some(&rest.tris[..]));
     // The rest pose is not clip 0's pose (clip 0 lifts the box), so it is a pose of its own.
     let f = build(&[two(0, 0.1), two(2, 0.1)], &[0, 7]);
     assert_eq!(roots(&f).len(), 2, "clip 0 and the rest pose");
@@ -223,8 +223,8 @@ fn build_time_2300_props() {
     eprintln!(
         "build_gpu_frame_with_clips, 2,300 static props of 3 meshes: {} triangles, {} nodes, {} instances; \
          ms per frame over {} runs: min {:.2}, median {:.2}, mean {:.2}, max {:.2}",
-        frame.tris.len(),
-        frame.nodes.len(),
+        frame.tri_count(),
+        frame.node_count(),
         frame.instances.len(),
         ms.len(),
         ms[0],

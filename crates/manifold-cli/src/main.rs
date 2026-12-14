@@ -1518,7 +1518,7 @@ fn print_agree_mesh_report(
         ctx.report.name,
         ctx.report.backend,
         frame.instances.len(),
-        frame.tris.len(),
+        frame.tri_count(),
         rep.matching_pixels,
         rep.total_pixels,
         rep.agreement_ratio * 100.0,

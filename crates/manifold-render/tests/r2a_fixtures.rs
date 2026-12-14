@@ -51,9 +51,11 @@ fn fixtures_are_valid_and_built_deterministically() {
             "{}: gpu_cells not deterministic",
             id.name()
         );
+        let flat_a = a.meshes.to_flat();
+        let flat_b = b.meshes.to_flat();
         assert_eq!(
-            bytemuck::cast_slice::<_, u8>(&a.meshes.tris),
-            bytemuck::cast_slice::<_, u8>(&b.meshes.tris),
+            bytemuck::cast_slice::<_, u8>(&flat_a.tris),
+            bytemuck::cast_slice::<_, u8>(&flat_b.tris),
             "{}: meshes.tris not deterministic",
             id.name()
         );

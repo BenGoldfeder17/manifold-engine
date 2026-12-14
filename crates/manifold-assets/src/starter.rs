@@ -353,6 +353,8 @@ pub struct AssetRegistry {
     /// Decals added from data, ids `decal::COUNT..` in this order.
     custom_decals: Vec<CustomDecal>,
     vfx_revision: u64,
+    /// Persistent static-mesh geometry pool and per-registry frame builder state.
+    frame_state: crate::frame_cache::FrameStateCell,
 }
 
 /// One mesh to draw this frame. Build it with `..Default::default()` so new fields keep working.
@@ -429,6 +431,7 @@ impl AssetRegistry {
             custom_sprite_kinds: Vec::new(),
             custom_decals: Vec::new(),
             vfx_revision: 0,
+            frame_state: crate::frame_cache::FrameStateCell::default(),
         }
     }
 
@@ -456,6 +459,7 @@ impl AssetRegistry {
             custom_sprite_kinds: Vec::new(),
             custom_decals: Vec::new(),
             vfx_revision: 0,
+            frame_state: crate::frame_cache::FrameStateCell::default(),
         }
     }
 
@@ -681,6 +685,11 @@ impl AssetRegistry {
         self.mesh_lookup.get(id).map(|&i| i as u16)
     }
 
+    /// All registered meshes indexed by mesh index.
+    ///
+    /// Code inside `manifold-assets` that modifies a registered mesh's triangles or rest BVH
+    /// outside [`AssetRegistry::add_mesh`] must call `invalidate_mesh_geometry` so the persistent
+    /// static geometry pool drops the stale entry.
     pub fn meshes(&self) -> &[MeshAsset] {
         &self.meshes
     }
@@ -690,6 +699,27 @@ impl AssetRegistry {
     /// [`AssetRegistry::add_texture_layer`].
     pub fn mesh_textures_revision(&self) -> u64 {
         self.mesh_textures_revision
+    }
+
+    /// Mark registry mesh `mesh`'s static pool entry dead so the next frame build appends its
+    /// updated rest BVH. Must be called whenever a registered mesh's triangles or rest BVH change
+    /// outside [`AssetRegistry::add_mesh`].
+    pub(crate) fn invalidate_mesh_geometry(&self, mesh: usize) {
+        let mut state = self.frame_state.lock();
+        if state.pool.entry(mesh).is_some() {
+            std::sync::Arc::make_mut(&mut state.pool).invalidate(mesh);
+        }
+    }
+
+    /// Counted work performed by the most recent [`AssetRegistry::build_gpu_frame`] /
+    /// [`AssetRegistry::build_gpu_frame_with_clips`] call.
+    pub fn frame_build_stats(&self) -> crate::FrameBuildStats {
+        self.frame_state.lock().stats
+    }
+
+    /// Current persistent static geometry pool shared by frames built from this registry.
+    pub fn mesh_pool(&self) -> std::sync::Arc<crate::MeshPool> {
+        self.frame_state.lock().pool.clone()
     }
 
     /// Add (or, with `replace`, replace) a mesh at runtime without going through files. The mesh's
@@ -772,6 +802,7 @@ impl AssetRegistry {
         }
         let idx = match existing {
             Some(i) => {
+                self.invalidate_mesh_geometry(i);
                 self.meshes[i] = mesh;
                 i
             }
@@ -1071,46 +1102,112 @@ impl AssetRegistry {
     /// `clips[i]` (clip 0 when `clips` is shorter; an index the mesh does not have gives its rest
     /// pose). See [`MeshAsset::clip_index`] to look clips up by name.
     ///
-    /// Placements of one mesh in one pose share one copy of its posed BVH and triangles in the
-    /// frame: a mesh without animation always, an animated one at the same clip and the same
-    /// wrapped animation time (exactly). Each pose is appended where it first appears in
-    /// `placements`. A placement (not a view model) whose cell does not exist is skipped and adds
-    /// nothing to the frame.
+    /// Static meshes (those with a cached rest BVH) are stored once in this registry's persistent
+    /// [`crate::MeshPool`] and shared by `Arc` across frames, so [`MeshGpuFrame::nodes`] and
+    /// [`MeshGpuFrame::tris`] hold only the dynamic tail (animated meshes, plus any static mesh
+    /// whose rest BVH could not enter the pool). Drop frames you no longer need before building the
+    /// next: a still-live frame forces copy-on-write cloning of the pool when the next build
+    /// appends a new static mesh or compacts dead space.
+    ///
+    /// Animated placements of one mesh in one pose share one copy in the dynamic tail (same clip
+    /// and wrapped animation time, appended where the pose first appears in `placements`). A
+    /// placement (not a view model) whose cell does not exist is skipped and adds nothing to the
+    /// pool or the frame.
     pub fn build_gpu_frame_with_clips(
         &self,
         world: &World,
         placements: &[MeshPlacement<'_>],
         clips: &[usize],
     ) -> MeshGpuFrame {
-        let mut frame = MeshGpuFrame::new();
-        // (mesh, pose key) -> (BVH root, node count, first triangle, AABB min, AABB max) of the
-        // posed BVH already in the frame. Only looked up, never iterated.
+        let mut state = self.frame_state.lock();
+        state.builds += 1;
+        let build_num = state.builds;
+        let mut stats = crate::FrameBuildStats { placements: placements.len(), ..Default::default() };
+
+        // 1. Pool pass (placement order): collect missing static meshes and mark every used
+        //    static mesh with the current build number.
+        let mut to_insert: Vec<usize> = Vec::new();
+        let mut insert_seen: Vec<bool> = Vec::new();
+        let mut used_static: Vec<usize> = Vec::new();
+        for p in placements {
+            let Some(&idx) = self.mesh_lookup.get(p.mesh_id) else {
+                continue;
+            };
+            if !p.view_model && p.pose.cell as usize >= world.len() {
+                continue;
+            }
+            if self.meshes[idx].rest_bvh_ref().is_none() {
+                continue;
+            }
+            used_static.push(idx);
+            if state.pool.entry(idx).is_none() {
+                if insert_seen.len() <= idx {
+                    insert_seen.resize(idx + 1, false);
+                }
+                if !insert_seen[idx] {
+                    insert_seen[idx] = true;
+                    to_insert.push(idx);
+                }
+            }
+        }
+
+        let need_compact = state.pool.dead_tris() >= crate::POOL_COMPACT_MIN_DEAD_TRIS
+            && state.pool.dead_tris() > state.pool.live_tris();
+        if !to_insert.is_empty() || need_compact {
+            let pool = std::sync::Arc::make_mut(&mut state.pool);
+            if need_compact {
+                pool.compact(|_| true);
+                stats.pool_compactions += 1;
+            }
+            for idx in to_insert {
+                if let Some(bvh) = self.meshes[idx].rest_bvh_ref()
+                    && pool.insert(idx, bvh).is_some()
+                {
+                    stats.pool_appends += 1;
+                }
+            }
+        }
+        for idx in used_static {
+            if state.pool_last_used.len() <= idx {
+                state.pool_last_used.resize(idx + 1, 0);
+            }
+            state.pool_last_used[idx] = build_num;
+        }
+
+        let mut frame = MeshGpuFrame { pool: Some(state.pool.clone()), ..MeshGpuFrame::new() };
+
+        // 2. Placement pass: static meshes read directly from the pool; animated meshes (and any
+        //    static mesh whose pool insert was refused) pose into the dynamic tail.
+        //    (mesh, pose key) -> (BVH root, node count, first triangle, AABB min, AABB max).
+        //    Only looked up, never iterated.
         let mut posed = HashMap::new();
         for (i, p) in placements.iter().enumerate() {
             let Some(&idx) = self.mesh_lookup.get(p.mesh_id) else {
                 continue;
             };
-            // A world placement in a cell that does not exist is skipped before its posed BVH is
-            // appended, so it adds no nodes or triangles to the frame.
             if !p.view_model && p.pose.cell as usize >= world.len() {
                 continue;
             }
             let asset = &self.meshes[idx];
-            let clip = clips.get(i).copied().unwrap_or(0);
-            let (key_clip, key_time) = asset.pose_key(clip, p.anim_time);
-            let (root, count, first_tri, aabb_min, aabb_max) =
+            let (root, count, first_tri, aabb_min, aabb_max) = if asset.rest_bvh_ref().is_some()
+                && let Some(entry) = state.pool.entry(idx)
+            {
+                (entry.root, entry.node_count, entry.first_tri, entry.aabb_min, entry.aabb_max)
+            } else {
+                let clip = clips.get(i).copied().unwrap_or(0);
+                let (key_clip, key_time) = asset.pose_key(clip, p.anim_time);
                 *posed.entry((idx, key_clip, key_time)).or_insert_with(|| {
-                    // A mesh without animation is appended from its cached rest pose, uncloned.
                     let bvh = match asset.rest_bvh_ref() {
                         Some(rest) => std::borrow::Cow::Borrowed(rest),
                         None => std::borrow::Cow::Owned(asset.pose_bvh_clip(clip, p.anim_time)),
                     };
-                    // Every instance of this posed mesh records where its triangles start in the
-                    // frame, so the G-buffer can store triangle indices relative to it.
-                    let first_tri = frame.tris.len() as u32;
+                    let first_tri = frame.tri_count() as u32;
                     let (root, count) = append_bvh_to_frame(&mut frame, &bvh);
+                    stats.tail_bvhs += 1;
+                    stats.tail_tris += bvh.tris.len();
                     (root, count, first_tri, bvh.aabb_min, bvh.aabb_max)
-                });
+                })
+            };
             if p.view_model {
                 place_view_model_instance(
                     &mut frame,
@@ -1129,8 +1226,6 @@ impl AssetRegistry {
                 );
                 continue;
             }
-            // An absolute height becomes the height above the floor at the pose, so the pivot
-            // instance lands at `z_offset` (its portal copies follow it).
             let z_base = if p.absolute_z {
                 p.z_offset - world.cell(p.pose.cell).floor.at(p.pose.x, p.pose.y)
             } else {
@@ -1153,12 +1248,12 @@ impl AssetRegistry {
                 p.highlighted,
             );
             if !p.casts_shadow {
-                // Every instance this placement appended, portal copies included.
                 for inst in &mut frame.instances[first_inst..] {
                     inst.meta[2] |= crate::INST_FLAG_NO_SHADOW;
                 }
             }
         }
+        state.stats = stats;
         frame
     }
 }

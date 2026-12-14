@@ -526,7 +526,7 @@ fn card_trees_shadow_cost() {
             ctx.report.name,
             ctx.report.backend,
             on.instances.len(),
-            on.tris.len()
+            on.tri_count()
         );
         eprintln!("  casts_shadow true : {}", summary(&mut t_on));
         eprintln!("  casts_shadow false: {}", summary(&mut t_off));

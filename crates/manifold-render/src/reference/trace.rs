@@ -321,8 +321,10 @@ fn trace_meshes_in_cell(
         };
 
         let mut node_idx = inst.bvh_root;
-        while node_idx != BVH_SENTINEL && (node_idx as usize) < meshes.nodes.len() {
-            let node = &meshes.nodes[node_idx as usize];
+        while node_idx != BVH_SENTINEL && (node_idx as usize) < meshes.node_count() {
+            let Some(node) = meshes.node(node_idx) else {
+                break;
+            };
             if !ray_aabb_intersects(lo, ld, node.aabb_min, node.aabb_max, best_t) {
                 node_idx = node.miss_skip;
                 continue;
@@ -335,7 +337,7 @@ fn trace_meshes_in_cell(
             let first_tri = node.leaf_info & 0x00FF_FFFF;
             for ti in 0..tri_count {
                 let tri_idx = first_tri + ti;
-                let Some(tri) = meshes.tris.get(tri_idx as usize) else {
+                let Some(tri) = meshes.tri(tri_idx) else {
                     continue;
                 };
                 let Some((t_hit, u, v)) = ray_tri_hit_uv(lo, ld, tri.v0, tri.e1, tri.e2, best_t) else {

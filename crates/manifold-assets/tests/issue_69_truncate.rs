@@ -57,26 +57,26 @@ fn assert_indices_valid(frame: &MeshGpuFrame) {
     for inst in &frame.instances {
         let (root, count) = (inst.bvh_root as usize, inst.meta[1] as usize);
         assert!(
-            root + count <= frame.nodes.len(),
+            root + count <= frame.node_count(),
             "mesh {}: nodes {root}..{} of {}",
             inst.meta[0],
             root + count,
-            frame.nodes.len()
+            frame.node_count()
         );
-        for n in &frame.nodes[root..root + count] {
+        for n in frame.node_slice(inst.bvh_root, inst.meta[1]).expect("instance node slice") {
             let leaf = (n.leaf_info >> 24) as usize;
             if leaf > 0 {
                 let first = (n.leaf_info & 0x00FF_FFFF) as usize;
                 assert!(
-                    first + leaf <= frame.tris.len(),
+                    first + leaf <= frame.tri_count(),
                     "mesh {}: leaf triangles {first}..{} of {}",
                     inst.meta[0],
                     first + leaf,
-                    frame.tris.len()
+                    frame.tri_count()
                 );
             }
         }
-        assert!(inst.meta[3] as usize <= frame.tris.len());
+        assert!(inst.meta[3] as usize <= frame.tri_count());
     }
 }
 
@@ -158,12 +158,12 @@ fn shared_poses_stay_with_their_first_placement() {
 
     // A triangle cap that holds only X's triangles drops Y, the middle placement; the last stays.
     let mut f = full.clone();
-    assert_eq!(f.truncate_to_fit(usize::MAX, full.tris.len() / 2, usize::MAX), 1);
+    assert_eq!(f.truncate_to_fit(usize::MAX, full.tri_count() / 2, usize::MAX), 1);
     assert_eq!(kept(&f), vec![cells[0], cells[2]]);
     assert_indices_valid(&f);
     // The same with a node cap.
     let mut f = full.clone();
-    assert_eq!(f.truncate_to_fit(full.nodes.len() / 2, usize::MAX, usize::MAX), 1);
+    assert_eq!(f.truncate_to_fit(full.node_count() / 2, usize::MAX, usize::MAX), 1);
     assert_eq!(kept(&f), vec![cells[0], cells[2]]);
     assert_indices_valid(&f);
     // An instance cap drops the last placement.

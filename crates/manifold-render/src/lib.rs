@@ -28,6 +28,7 @@ mod instances;
 mod light_profiles;
 mod memory;
 mod mesh_materials;
+mod mesh_upload;
 mod passes;
 mod probes;
 mod readback;
@@ -41,6 +42,7 @@ mod walk_cost;
 
 pub use debug_cpu::{CpuPrimaryHit, trace_primary_with_meshes};
 pub use debug_cpu::{PARITY_MAX_STEPS, PARITY_RANGE, trace_primary_with_mesh_layers};
+pub use mesh_upload::MeshUploadStats;
 pub use readback::{GBufferReadback, GBufferSample, ResolvedReadback};
 pub use timing::{
     GpuTimer, MsStats, PassId, PassSpan, PassSummary, PassTimings, TIMER_QUERY_COUNT, summarize_pass_timings,
@@ -700,6 +702,7 @@ pub struct Renderer {
     /// Mesh instances left out of the last frame because the frame did not fit the buffers.
     dropped_mesh_instances: usize,
     warned_mesh_drop: bool,
+    mesh_upload: mesh_upload::MeshUploadState,
     mesh_tex_view: wgpu::TextureView,
     /// The mesh texture array, its layer capacity, and how many layers of the registry's list are
     /// in it (for [`Renderer::append_mesh_textures`]).
@@ -1049,6 +1052,7 @@ impl Renderer {
             warned_mesh_limits: false,
             dropped_mesh_instances: 0,
             warned_mesh_drop: false,
+            mesh_upload: Default::default(),
             mesh_tex_view,
             mesh_tex: None,
             mesh_tex_capacity: 0,
@@ -1745,6 +1749,12 @@ impl Renderer {
     /// `extra_meshes`). Zero when the whole frame fitted.
     pub fn dropped_mesh_instances(&self) -> usize {
         self.dropped_mesh_instances
+    }
+
+    /// Counted mesh-buffer pool and dynamic-tail uploads since this renderer was created.
+    #[doc(hidden)]
+    pub fn mesh_upload_stats(&self) -> MeshUploadStats {
+        self.mesh_upload.stats()
     }
 
     pub fn active_upscaler(&self) -> ActiveUpscaler {

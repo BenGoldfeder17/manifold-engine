@@ -633,21 +633,60 @@ impl RefLight {
 
 /// Borrowed mesh BVH arrays traced by the reference.
 ///
-/// Instances reference `nodes` and `tris` using the same absolute indices as on the GPU.
+/// Instances reference frame-global indices spanning `pool_nodes` / `pool_tris` followed by
+/// `nodes` / `tris`, matching the GPU buffer layout.
 #[derive(Clone, Copy, Debug)]
 pub struct RefMeshes<'a> {
-    /// Stackless BVH nodes.
+    /// Shared static pool BVH nodes occupying frame-global indices `0..pool_nodes.len()`.
+    pub pool_nodes: &'a [GpuBvhNode],
+    /// Shared static pool triangles occupying frame-global indices `0..pool_tris.len()`.
+    pub pool_tris: &'a [GpuMeshTri],
+    /// Dynamic-tail (or flat) stackless BVH nodes starting at `pool_nodes.len()`.
     pub nodes: &'a [GpuBvhNode],
-    /// Packed GPU mesh triangles.
+    /// Dynamic-tail (or flat) packed GPU mesh triangles starting at `pool_tris.len()`.
     pub tris: &'a [GpuMeshTri],
     /// Placed mesh instances (including portal duplicates and view models).
     pub instances: &'a [GpuMeshInst],
 }
 
 impl<'a> RefMeshes<'a> {
-    /// Borrow all mesh arrays from a built [`MeshGpuFrame`].
+    /// Borrow all mesh arrays (both shared static pool and dynamic tail) from a built [`MeshGpuFrame`].
     pub fn from_frame(frame: &'a MeshGpuFrame) -> Self {
-        Self { nodes: &frame.nodes, tris: &frame.tris, instances: &frame.instances }
+        Self {
+            pool_nodes: frame.pool_nodes(),
+            pool_tris: frame.pool_tris(),
+            nodes: &frame.nodes,
+            tris: &frame.tris,
+            instances: &frame.instances,
+        }
+    }
+
+    /// Total BVH node count across the shared static pool and dynamic tail.
+    #[inline]
+    pub fn node_count(&self) -> usize {
+        self.pool_nodes.len() + self.nodes.len()
+    }
+
+    /// Total triangle count across the shared static pool and dynamic tail.
+    #[inline]
+    pub fn tri_count(&self) -> usize {
+        self.pool_tris.len() + self.tris.len()
+    }
+
+    /// Fetch a BVH node by frame-global index.
+    #[inline]
+    pub fn node(&self, i: u32) -> Option<&'a GpuBvhNode> {
+        let idx = i as usize;
+        let pn = self.pool_nodes.len();
+        if idx < pn { self.pool_nodes.get(idx) } else { self.nodes.get(idx - pn) }
+    }
+
+    /// Fetch a triangle by frame-global index.
+    #[inline]
+    pub fn tri(&self, i: u32) -> Option<&'a GpuMeshTri> {
+        let idx = i as usize;
+        let pt = self.pool_tris.len();
+        if idx < pt { self.pool_tris.get(idx) } else { self.tris.get(idx - pt) }
     }
 }
 

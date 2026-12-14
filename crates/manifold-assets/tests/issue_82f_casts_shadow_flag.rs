@@ -78,8 +78,8 @@ fn flag_set_on_every_copy() {
             assert_eq!([a.meta[0], a.meta[1], a.meta[3]], [b.meta[0], b.meta[1], b.meta[3]]);
             assert_eq!([a.c2l_row0, a.c2l_row1, a.c2l_row2], [b.c2l_row0, b.c2l_row1, b.c2l_row2]);
         }
-        assert_eq!(on.nodes.len(), off.nodes.len());
-        assert_eq!(on.tris.len(), off.tris.len());
+        assert_eq!(on.node_count(), off.node_count());
+        assert_eq!(on.tri_count(), off.tri_count());
     }
 
     // Mixed placements of one mesh share its BVH, and each keeps its own flag.
@@ -87,7 +87,7 @@ fn flag_set_on_every_copy() {
     let one = frame(placement(true, false));
     let n = one.instances.len();
     assert_eq!(mixed.instances.len(), 2 * n);
-    assert_eq!(mixed.tris.len(), one.tris.len(), "one shared BVH");
+    assert_eq!(mixed.tri_count(), one.tri_count(), "one shared BVH");
     assert!(mixed.instances[..n].iter().all(|i| i.meta[2] & INST_FLAG_NO_SHADOW == 0));
     assert!(mixed.instances[n..].iter().all(|i| i.meta[2] & INST_FLAG_NO_SHADOW != 0));
 }

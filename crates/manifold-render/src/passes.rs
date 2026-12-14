@@ -323,7 +323,7 @@ impl Renderer {
         let cap_n = storage_max_elems::<GpuBvhNode>(device);
         let cap_t = storage_max_elems::<GpuMeshTri>(device).min(manifold_assets::MAX_FRAME_TRIS);
         let cap_i = storage_max_elems::<GpuMeshInst>(device).min(manifold_assets::MAX_FRAME_INSTANCES);
-        let mf = if full.nodes.len() > cap_n || full.tris.len() > cap_t || full.instances.len() > cap_i {
+        let mf = if full.node_count() > cap_n || full.tri_count() > cap_t || full.instances.len() > cap_i {
             let mut t = full.clone();
             let dropped = t.truncate_to_fit(cap_n, cap_t, cap_i);
             if dropped > 0 && !self.warned_mesh_drop {
@@ -332,8 +332,8 @@ impl Renderer {
                     "manifold-render: warning: {dropped} mesh instance(s) dropped this frame: the frame needs \
                      {} triangles / {} nodes / {} instances but at most {cap_t} / {cap_n} / {cap_i} fit on this GPU \
                      (warned once)",
-                    full.tris.len(),
-                    full.nodes.len(),
+                    full.tri_count(),
+                    full.node_count(),
                     full.instances.len()
                 );
             }
@@ -342,22 +342,15 @@ impl Renderer {
         } else {
             Cow::Borrowed(full)
         };
-        upload_dynamic_storage(
+        self.mesh_upload.upload_frame_geometry(
             device,
             queue,
-            "manifold-mesh-nodes",
             &mut self.mesh_nodes_buf,
             &mut self.mesh_nodes_cap,
-            &mf.nodes,
-            cap_n,
-        );
-        upload_dynamic_storage(
-            device,
-            queue,
-            "manifold-mesh-tris",
             &mut self.mesh_tris_buf,
             &mut self.mesh_tris_cap,
-            &mf.tris,
+            &mf,
+            cap_n,
             cap_t,
         );
         if !self.warned_mesh_limits {

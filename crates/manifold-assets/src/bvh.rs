@@ -210,11 +210,25 @@ pub struct GpuMeshInst {
 }
 
 /// Per-frame GPU upload bundle containing all active BVH nodes, triangles, and cell-local instances.
+///
+/// Frames produced by [`crate::AssetRegistry::build_gpu_frame_with_clips`] store static meshes once
+/// in a shared [`MeshPool`] (`pool: Some(..)`) at global indices `0..dynamic_base()`, while `nodes`
+/// and `tris` hold only this frame's dynamic tail (posed, animated meshes) starting at
+/// [`MeshGpuFrame::dynamic_base`]. Hand-built frames (`pool: None`) store everything in `nodes` and
+/// `tris`. Use [`MeshGpuFrame::node`], [`MeshGpuFrame::tri`], [`MeshGpuFrame::node_count`],
+/// [`MeshGpuFrame::tri_count`], [`MeshGpuFrame::node_slice`], and [`MeshGpuFrame::tri_slice`] to
+/// read frame-global indices uniformly.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MeshGpuFrame {
     pub nodes: Vec<GpuBvhNode>,
     pub tris: Vec<GpuMeshTri>,
     pub instances: Vec<GpuMeshInst>,
+    /// Static geometry this frame shares with other frames (`AssetRegistry` frames always have
+    /// one). `None` (hand-built frames): `nodes` / `tris` hold everything, as before. With a pool,
+    /// `nodes` / `tris` are this frame's own part (posed meshes) and start at
+    /// [`MeshGpuFrame::dynamic_base`]; read frame-global indices with [`MeshGpuFrame::node`] /
+    /// [`MeshGpuFrame::tri`].
+    pub pool: Option<std::sync::Arc<MeshPool>>,
 }
 
 impl MeshGpuFrame {
@@ -224,6 +238,114 @@ impl MeshGpuFrame {
 
     pub fn is_empty(&self) -> bool {
         self.instances.is_empty()
+    }
+
+    /// Global `(node_base, tri_base)` where this frame's own dynamic tail (`nodes`, `tris`) begins.
+    /// `(0, 0)` when `pool` is `None`.
+    #[inline]
+    pub fn dynamic_base(&self) -> (u32, u32) {
+        match &self.pool {
+            Some(p) => (p.nodes().len() as u32, p.tris().len() as u32),
+            None => (0, 0),
+        }
+    }
+
+    /// Total frame-global BVH node count (shared pool plus dynamic tail).
+    #[inline]
+    pub fn node_count(&self) -> usize {
+        self.pool_nodes().len() + self.nodes.len()
+    }
+
+    /// Total frame-global triangle count (shared pool plus dynamic tail).
+    #[inline]
+    pub fn tri_count(&self) -> usize {
+        self.pool_tris().len() + self.tris.len()
+    }
+
+    /// Borrow BVH node at frame-global index `i`.
+    #[inline]
+    pub fn node(&self, i: u32) -> Option<&GpuBvhNode> {
+        let idx = i as usize;
+        let pn = self.pool_nodes();
+        if idx < pn.len() { pn.get(idx) } else { self.nodes.get(idx - pn.len()) }
+    }
+
+    /// Borrow triangle at frame-global index `i`.
+    #[inline]
+    pub fn tri(&self, i: u32) -> Option<&GpuMeshTri> {
+        let idx = i as usize;
+        let pt = self.pool_tris();
+        if idx < pt.len() { pt.get(idx) } else { self.tris.get(idx - pt.len()) }
+    }
+
+    /// Borrow a contiguous slice of BVH nodes starting at frame-global index `first` when the range
+    /// lies entirely inside the pool or entirely inside the dynamic tail; `None` if out of bounds
+    /// or straddling the boundary.
+    #[inline]
+    pub fn node_slice(&self, first: u32, count: u32) -> Option<&[GpuBvhNode]> {
+        let start = first as usize;
+        let end = start.checked_add(count as usize)?;
+        let pn = self.pool_nodes();
+        if end <= pn.len() {
+            Some(&pn[start..end])
+        } else if start >= pn.len() {
+            let rel_s = start - pn.len();
+            let rel_e = end - pn.len();
+            self.nodes.get(rel_s..rel_e)
+        } else {
+            None
+        }
+    }
+
+    /// Borrow a contiguous slice of triangles starting at frame-global index `first` when the range
+    /// lies entirely inside the pool or entirely inside the dynamic tail; `None` if out of bounds
+    /// or straddling the boundary.
+    #[inline]
+    pub fn tri_slice(&self, first: u32, count: u32) -> Option<&[GpuMeshTri]> {
+        let start = first as usize;
+        let end = start.checked_add(count as usize)?;
+        let pt = self.pool_tris();
+        if end <= pt.len() {
+            Some(&pt[start..end])
+        } else if start >= pt.len() {
+            let rel_s = start - pt.len();
+            let rel_e = end - pt.len();
+            self.tris.get(rel_s..rel_e)
+        } else {
+            None
+        }
+    }
+
+    /// Shared static pool BVH nodes (empty when `pool` is `None`).
+    #[inline]
+    pub fn pool_nodes(&self) -> &[GpuBvhNode] {
+        self.pool.as_deref().map_or(&[], MeshPool::nodes)
+    }
+
+    /// Shared static pool triangles (empty when `pool` is `None`).
+    #[inline]
+    pub fn pool_tris(&self) -> &[GpuMeshTri] {
+        self.pool.as_deref().map_or(&[], MeshPool::tris)
+    }
+
+    /// Identity key of the attached static pool, if any.
+    #[inline]
+    pub fn pool_key(&self) -> Option<PoolKey> {
+        self.pool.as_deref().map(MeshPool::key)
+    }
+
+    /// Materialise a flat pool-less copy (`pool: None`) with pool arrays followed by dynamic tail
+    /// arrays and identical instances and frame-global indices. For tests and tools.
+    pub fn to_flat(&self) -> MeshGpuFrame {
+        let pn = self.pool_nodes();
+        let pt = self.pool_tris();
+        let mut nodes = Vec::with_capacity(pn.len() + self.nodes.len());
+        nodes.extend_from_slice(pn);
+        nodes.extend_from_slice(&self.nodes);
+        let mut tris = Vec::with_capacity(pt.len() + self.tris.len());
+        tris.extend_from_slice(pt);
+        tris.extend_from_slice(&self.tris);
+        MeshGpuFrame { nodes, tris, instances: self.instances.clone(), pool: None }
     }
 
     /// Problems that make this frame render incorrectly: more than [`MAX_FRAME_INSTANCES`]
@@ -237,23 +359,19 @@ impl MeshGpuFrame {
                 self.instances.len()
             ));
         }
-        if self.tris.len() > MAX_FRAME_TRIS {
-            out.push(format!(
-                "{} mesh triangles in one frame; BVH leaves address at most {MAX_FRAME_TRIS}",
-                self.tris.len()
-            ));
+        let total_tris = self.tri_count();
+        if total_tris > MAX_FRAME_TRIS {
+            out.push(format!("{total_tris} mesh triangles in one frame; BVH leaves address at most {MAX_FRAME_TRIS}"));
         }
-        if self.tris.len() > MAX_MESH_TRIS {
+        if total_tris > MAX_MESH_TRIS {
             // Only then can a single mesh be too large: measure each distinct BVH's triangle span.
             let mut seen = std::collections::HashSet::new();
             for inst in &self.instances {
                 if !seen.insert(inst.bvh_root) {
                     continue;
                 }
-                let (root, count) = (inst.bvh_root as usize, inst.meta[1] as usize);
                 let end_tri = self
-                    .nodes
-                    .get(root..root.saturating_add(count).min(self.nodes.len()))
+                    .node_slice(inst.bvh_root, inst.meta[1])
                     .unwrap_or(&[])
                     .iter()
                     .filter(|n| n.leaf_info >> 24 > 0)
@@ -274,9 +392,11 @@ impl MeshGpuFrame {
 
     /// Keep only what fits buffers of `max_nodes` BVH nodes, `max_tris` triangles and
     /// `max_instances` instances: instances whose BVH (`bvh_root .. bvh_root + node count`) or
-    /// triangle span lies beyond a cap are removed, then `nodes`/`tris` are truncated to the caps and
-    /// `instances` to `max_instances`. Returns how many instances were removed. Instances that stay
-    /// are unchanged (their indices into nodes and triangles stay valid).
+    /// triangle span lies beyond a cap are removed, then this frame's own `nodes`/`tris` (the
+    /// dynamic tail) are truncated to the remaining room above `dynamic_base()` and `instances` to
+    /// `max_instances`. The shared `pool` `Arc` is never mutated or truncated (the renderer uploads
+    /// at most the cap of it). Returns how many instances were removed. Instances that stay are
+    /// unchanged (their indices into nodes and triangles stay valid).
     ///
     /// Which instances go: over the node or triangle cap, those whose BVH lies latest in the
     /// frame. [`crate::AssetRegistry::build_gpu_frame_with_clips`] appends each posed BVH where its
@@ -291,19 +411,37 @@ impl MeshGpuFrame {
     /// indices, so past [`MAX_FRAME_TRIS`] only the second is right.
     pub fn truncate_to_fit(&mut self, max_nodes: usize, max_tris: usize, max_instances: usize) -> usize {
         let before = self.instances.len();
-        if self.nodes.len() > max_nodes || self.tris.len() > max_tris {
+        let (base_n, base_t) = self.dynamic_base();
+        let total_n = self.node_count();
+        let total_t = self.tri_count();
+        if total_n > max_nodes || total_t > max_tris {
             // Whether each distinct BVH fits, measured once per BVH.
             let mut fits = std::collections::HashMap::new();
-            let nodes = &self.nodes;
+            let pool_nodes = self.pool.as_deref().map_or(&[][..], MeshPool::nodes);
+            let own_nodes = &self.nodes;
+            let node_slice = |first: u32, count: u32| -> Option<&[GpuBvhNode]> {
+                let s = first as usize;
+                let e = s.checked_add(count as usize)?;
+                if e <= pool_nodes.len() {
+                    Some(&pool_nodes[s..e])
+                } else if s >= pool_nodes.len() {
+                    own_nodes.get(s - pool_nodes.len()..e - pool_nodes.len())
+                } else {
+                    None
+                }
+            };
             self.instances.retain(|inst| {
                 *fits.entry((inst.bvh_root, inst.meta[3])).or_insert_with(|| {
                     let (root, count) = (inst.bvh_root as usize, inst.meta[1] as usize);
                     let node_end = root.saturating_add(count);
-                    if node_end > max_nodes || node_end > nodes.len() {
+                    if node_end > max_nodes || node_end > total_n {
                         return false;
                     }
+                    let Some(slice) = node_slice(inst.bvh_root, inst.meta[1]) else {
+                        return false;
+                    };
                     let (mut leaf_end, mut leaf_tris) = (0usize, 0usize);
-                    for n in &nodes[root..node_end] {
+                    for n in slice {
                         let leaf = (n.leaf_info >> 24) as usize;
                         if leaf > 0 {
                             leaf_end = leaf_end.max((n.leaf_info & 0x00FF_FFFF) as usize + leaf);
@@ -313,8 +451,8 @@ impl MeshGpuFrame {
                     leaf_end.max(inst.meta[3] as usize + leaf_tris) <= max_tris
                 })
             });
-            self.nodes.truncate(max_nodes);
-            self.tris.truncate(max_tris);
+            self.nodes.truncate(max_nodes.saturating_sub(base_n as usize));
+            self.tris.truncate(max_tris.saturating_sub(base_t as usize));
         }
         self.instances.truncate(max_instances);
         before - self.instances.len()
@@ -517,19 +655,289 @@ pub fn build_bvh(tris: &[GpuMeshTri]) -> BuiltBvh {
     BuiltBvh { nodes: gpu_nodes, tris: ordered_tris, aabb_min: arena[0].lo, aabb_max: arena[0].hi }
 }
 
-/// Append a posed [`BuiltBvh`] into a [`MeshGpuFrame`], returning `(bvh_root_idx, node_count)`.
-pub fn append_bvh_to_frame(frame: &mut MeshGpuFrame, bvh: &BuiltBvh) -> (u32, u32) {
-    let node_base = frame.nodes.len() as u32;
-    let tri_base = frame.tris.len() as u32;
-    frame.tris.extend_from_slice(&bvh.tris);
+/// Append `bvh` onto `nodes` / `tris`, rebasing node skip pointers by `node_base` and leaf triangle
+/// indices by `tri_base`.
+fn append_rebased(
+    nodes: &mut Vec<GpuBvhNode>,
+    tris: &mut Vec<GpuMeshTri>,
+    node_base: u32,
+    tri_base: u32,
+    bvh: &BuiltBvh,
+) {
+    tris.extend_from_slice(&bvh.tris);
     for n in &bvh.nodes {
         let count = n.leaf_info >> 24;
         let leaf_info =
             if count > 0 { (count << 24) | (((n.leaf_info & 0x00FF_FFFF) + tri_base) & 0x00FF_FFFF) } else { 0 };
         let miss_skip = if n.miss_skip == BVH_SENTINEL { BVH_SENTINEL } else { n.miss_skip + node_base };
-        frame.nodes.push(GpuBvhNode { aabb_min: n.aabb_min, leaf_info, aabb_max: n.aabb_max, miss_skip });
+        nodes.push(GpuBvhNode { aabb_min: n.aabb_min, leaf_info, aabb_max: n.aabb_max, miss_skip });
     }
+}
+
+/// Append a posed [`BuiltBvh`] into a [`MeshGpuFrame`]'s dynamic tail, returning
+/// `(bvh_root_idx, node_count)` at frame-global indices (after any attached [`MeshPool`]).
+pub fn append_bvh_to_frame(frame: &mut MeshGpuFrame, bvh: &BuiltBvh) -> (u32, u32) {
+    let node_base = frame.node_count() as u32;
+    let tri_base = frame.tri_count() as u32;
+    append_rebased(&mut frame.nodes, &mut frame.tris, node_base, tri_base, bvh);
     (node_base, bvh.nodes.len() as u32)
+}
+
+/// Dead triangle threshold above which [`MeshPool`] compaction runs when `dead_tris > live_tris`.
+pub const POOL_COMPACT_MIN_DEAD_TRIS: usize = 65_536;
+
+static NEXT_POOL_UID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_pool_uid() -> u64 {
+    NEXT_POOL_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Where one static mesh's rest BVH sits in a [`MeshPool`] (frame-global indices).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PoolEntry {
+    pub root: u32,
+    pub node_count: u32,
+    pub first_tri: u32,
+    pub tri_count: u32,
+    pub aabb_min: [f32; 3],
+    pub aabb_max: [f32; 3],
+}
+
+/// Identity of a [`MeshPool`]'s contents for GPU uploaders: `uid` names one pool value (clones and
+/// copy-on-write copies receive a fresh `uid`), `generation` increments when existing entries move
+/// (compaction), and `revision` increments on every insert or compaction. Within one
+/// `(uid, generation)` the arrays only grow, so an uploader holding the first `n` elements needs
+/// only `n..len`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PoolKey {
+    pub uid: u64,
+    pub generation: u64,
+    pub revision: u64,
+}
+
+/// Persistent static geometry shared by every frame one [`crate::AssetRegistry`] builds: each
+/// static mesh's rest BVH, appended once at frame-global indices (`miss_skip` and leaf triangle
+/// indices already offset, as [`append_bvh_to_frame`] writes them). Frames reference it through
+/// [`MeshGpuFrame::pool`].
+pub struct MeshPool {
+    nodes: Vec<GpuBvhNode>,
+    tris: Vec<GpuMeshTri>,
+    entries: Vec<Option<PoolEntry>>,
+    live_tris: usize,
+    dead_tris: usize,
+    revision: u64,
+    generation: u64,
+    uid: u64,
+}
+
+impl Default for MeshPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Clone for MeshPool {
+    fn clone(&self) -> Self {
+        Self {
+            nodes: self.nodes.clone(),
+            tris: self.tris.clone(),
+            entries: self.entries.clone(),
+            live_tris: self.live_tris,
+            dead_tris: self.dead_tris,
+            revision: self.revision,
+            generation: self.generation,
+            uid: next_pool_uid(),
+        }
+    }
+}
+
+impl PartialEq for MeshPool {
+    fn eq(&self, other: &Self) -> bool {
+        self.nodes == other.nodes && self.tris == other.tris && self.entries == other.entries
+    }
+}
+
+impl std::fmt::Debug for MeshPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "MeshPool {{ nodes: {}, tris: {}, entries: {}, live_tris: {}, dead_tris: {}, key: {:?} }}",
+            self.nodes.len(),
+            self.tris.len(),
+            self.entries.iter().filter(|e| e.is_some()).count(),
+            self.live_tris,
+            self.dead_tris,
+            self.key()
+        )
+    }
+}
+
+impl MeshPool {
+    /// Create an empty pool with a fresh uploader `uid`.
+    pub fn new() -> Self {
+        Self {
+            nodes: Vec::new(),
+            tris: Vec::new(),
+            entries: Vec::new(),
+            live_tris: 0,
+            dead_tris: 0,
+            revision: 0,
+            generation: 0,
+            uid: next_pool_uid(),
+        }
+    }
+
+    /// All BVH nodes currently stored in the pool (frame-global indices `0..nodes().len()`).
+    #[inline]
+    pub fn nodes(&self) -> &[GpuBvhNode] {
+        &self.nodes
+    }
+
+    /// All triangles currently stored in the pool (frame-global indices `0..tris().len()`).
+    #[inline]
+    pub fn tris(&self) -> &[GpuMeshTri] {
+        &self.tris
+    }
+
+    /// Live pool entry for registry mesh index `mesh`, if present.
+    #[inline]
+    pub fn entry(&self, mesh: usize) -> Option<PoolEntry> {
+        self.entries.get(mesh).copied().flatten()
+    }
+
+    /// Identity key tracking pool allocation, compaction generation, and append revision.
+    #[inline]
+    pub fn key(&self) -> PoolKey {
+        PoolKey { uid: self.uid, generation: self.generation, revision: self.revision }
+    }
+
+    /// Triangles belonging to live entries.
+    #[inline]
+    pub fn live_tris(&self) -> usize {
+        self.live_tris
+    }
+
+    /// Triangles left behind by invalidated entries awaiting compaction.
+    #[inline]
+    pub fn dead_tris(&self) -> usize {
+        self.dead_tris
+    }
+
+    /// Append `bvh` for registry mesh `mesh` and return its [`PoolEntry`].
+    ///
+    /// Invalidates any previous entry for `mesh` first. Returns `None` when `bvh.nodes` is empty
+    /// or appending would exceed [`MAX_FRAME_TRIS`] triangles.
+    pub fn insert(&mut self, mesh: usize, bvh: &BuiltBvh) -> Option<PoolEntry> {
+        if bvh.nodes.is_empty() || self.tris.len().saturating_add(bvh.tris.len()) > MAX_FRAME_TRIS {
+            return None;
+        }
+        if self.entry(mesh).is_some() {
+            self.invalidate(mesh);
+        }
+        let node_base = self.nodes.len() as u32;
+        let tri_base = self.tris.len() as u32;
+        append_rebased(&mut self.nodes, &mut self.tris, node_base, tri_base, bvh);
+        let entry = PoolEntry {
+            root: node_base,
+            node_count: bvh.nodes.len() as u32,
+            first_tri: tri_base,
+            tri_count: bvh.tris.len() as u32,
+            aabb_min: bvh.aabb_min,
+            aabb_max: bvh.aabb_max,
+        };
+        if mesh >= self.entries.len() {
+            self.entries.resize(mesh + 1, None);
+        }
+        self.entries[mesh] = Some(entry);
+        self.live_tris += bvh.tris.len();
+        self.revision += 1;
+        Some(entry)
+    }
+
+    /// Mark registry mesh `mesh`'s entry dead without moving existing data (no revision bump).
+    /// Returns `true` if a live entry was removed.
+    pub fn invalidate(&mut self, mesh: usize) -> bool {
+        let Some(slot) = self.entries.get_mut(mesh) else {
+            return false;
+        };
+        let Some(entry) = slot.take() else {
+            return false;
+        };
+        let n = entry.tri_count as usize;
+        self.live_tris = self.live_tris.saturating_sub(n);
+        self.dead_tris += n;
+        true
+    }
+
+    /// Rebuild `nodes` and `tris` keeping only live entries for which `keep(mesh)` returns `true`,
+    /// ordered by ascending old `root` (deterministic), rebasing every subtree's skip pointers and
+    /// leaf triangle indices. Bumps `generation` and `revision` and returns the number of triangles
+    /// freed.
+    pub fn compact(&mut self, keep: impl Fn(usize) -> bool) -> usize {
+        let old_tri_len = self.tris.len();
+        let mut kept: Vec<(usize, PoolEntry)> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(m, e)| e.filter(|_| keep(m)).map(|entry| (m, entry)))
+            .collect();
+        kept.sort_unstable_by_key(|(_, e)| e.root);
+
+        let total_nodes: usize = kept.iter().map(|(_, e)| e.node_count as usize).sum();
+        let total_tris: usize = kept.iter().map(|(_, e)| e.tri_count as usize).sum();
+        let mut new_nodes = Vec::with_capacity(total_nodes);
+        let mut new_tris = Vec::with_capacity(total_tris);
+        let mut new_entries = vec![None; self.entries.len()];
+
+        for (mesh, old) in kept {
+            let new_root = new_nodes.len() as u32;
+            let new_first_tri = new_tris.len() as u32;
+            let t_start = old.first_tri as usize;
+            let t_end = t_start + old.tri_count as usize;
+            new_tris.extend_from_slice(&self.tris[t_start..t_end]);
+
+            let n_start = old.root as usize;
+            let n_end = n_start + old.node_count as usize;
+            for n in &self.nodes[n_start..n_end] {
+                let count = n.leaf_info >> 24;
+                let leaf_info = if count > 0 {
+                    let old_leaf_first = n.leaf_info & 0x00FF_FFFF;
+                    let rel = old_leaf_first.saturating_sub(old.first_tri);
+                    (count << 24) | ((new_first_tri + rel) & 0x00FF_FFFF)
+                } else {
+                    0
+                };
+                let miss_skip = if n.miss_skip == BVH_SENTINEL {
+                    BVH_SENTINEL
+                } else {
+                    new_root + n.miss_skip.saturating_sub(old.root)
+                };
+                new_nodes.push(GpuBvhNode { aabb_min: n.aabb_min, leaf_info, aabb_max: n.aabb_max, miss_skip });
+            }
+
+            new_entries[mesh] = Some(PoolEntry {
+                root: new_root,
+                node_count: old.node_count,
+                first_tri: new_first_tri,
+                tri_count: old.tri_count,
+                aabb_min: old.aabb_min,
+                aabb_max: old.aabb_max,
+            });
+        }
+
+        while new_entries.last().is_some_and(Option::is_none) {
+            new_entries.pop();
+        }
+        let freed = old_tri_len.saturating_sub(new_tris.len());
+        self.nodes = new_nodes;
+        self.tris = new_tris;
+        self.entries = new_entries;
+        self.live_tris = self.tris.len();
+        self.dead_tris = 0;
+        self.generation += 1;
+        self.revision += 1;
+        freed
+    }
 }
 
 /// Most portal steps [`place_bvh_instance_in_world`] walks from a mesh's pivot cell to copy it
@@ -599,8 +1007,8 @@ fn posed_box_overlaps_cell(
     ![[1.0, 0.0], [0.0, 1.0], fwd, left].into_iter().any(separated)
 }
 
-/// Instantiate a posed [`BuiltBvh`] (appended to `frame` with its first triangle at frame index
-/// `first_tri`, i.e. `frame.tris.len()` before [`append_bvh_to_frame`]) inside `world` at `(pose, z_base, scale)`, automatically
+/// Instantiate a posed [`BuiltBvh`] (appended to `frame` with its first triangle at frame-global
+/// index `first_tri`, i.e. `frame.tri_count()` before [`append_bvh_to_frame`]) inside `world` at `(pose, z_base, scale)`, automatically
 /// duplicating the instance into every neighbouring cell (across portals too) that its posed
 /// box overlaps, so a flat 2-cell piece lying along a row is copied into 2 neighbours, not the
 /// 8 its footprint radius reaches. The copies reach as many portal steps as the footprint needs
@@ -1102,8 +1510,10 @@ fn cpu_ray_instances(
         };
 
         let mut node_idx = inst.bvh_root;
-        while node_idx != BVH_SENTINEL && (node_idx as usize) < frame.nodes.len() {
-            let node = &frame.nodes[node_idx as usize];
+        while node_idx != BVH_SENTINEL && (node_idx as usize) < frame.node_count() {
+            let Some(node) = frame.node(node_idx) else {
+                break;
+            };
             if !ray_aabb_intersects(lo, ld, node.aabb_min, node.aabb_max, best_t) {
                 node_idx = node.miss_skip;
                 continue;
@@ -1116,7 +1526,7 @@ fn cpu_ray_instances(
             let first_tri = node.leaf_info & 0x00FF_FFFF;
             for ti in 0..tri_count {
                 let tri_idx = first_tri + ti;
-                let Some(tri) = frame.tris.get(tri_idx as usize) else {
+                let Some(tri) = frame.tri(tri_idx) else {
                     continue;
                 };
                 let Some((t_hit, u, v)) = ray_tri_hit_uv(lo, ld, tri.v0, tri.e1, tri.e2, best_t) else {

@@ -207,8 +207,7 @@ fn animation_reaches_the_frame() {
     }];
     let (frame, _) = s.build_visual_entities();
     let inst = frame.instances.first().expect("an instance");
-    let first = inst.meta[3] as usize;
-    let got = frame.tris.get(first..first + want.len());
+    let got = frame.tri_slice(inst.meta[3], want.len() as u32);
     assert!(got == Some(&want[..]), "the frame's triangles are not clip 'slide' at {t} s");
 }
 

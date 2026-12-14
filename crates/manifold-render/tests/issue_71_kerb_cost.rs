@@ -227,7 +227,7 @@ fn kerb_scene_frame_time() {
         per_cell(12),
         per_cell(14),
         busiest,
-        frame.tris.len()
+        frame.tri_count()
     );
     eprintln!("  with kerbs   : {}", summary(&mut with));
     eprintln!("  without meshes: {}", summary(&mut without));

@@ -357,7 +357,7 @@ pub(crate) fn build_surface_point(p: &Prepared<'_>, hit: &TraceHit, view_dir: [f
         HitKind::Mesh { inst: inst_idx, tri: tri_idx, bary } => {
             let meshes = scene.meshes.expect("mesh hit requires meshes");
             let inst = &meshes.instances[inst_idx as usize];
-            let tri = &meshes.tris[tri_idx as usize];
+            let tri = meshes.tri(tri_idx).expect("mesh hit triangle in range");
             let uv = tri.uv_at(bary[0], bary[1]);
             let mat_id = ((tri.material >> TRI_MATERIAL_SHIFT) & TRI_MATERIAL_MASK) as usize;
             let mut missing_layers = 0u32;
@@ -564,7 +564,7 @@ fn trace_shadow_transmittance(
             }
             (_, HitKind::Mesh { tri: tri_idx, bary, .. }) => {
                 let meshes = scene.meshes?;
-                let tri = &meshes.tris[tri_idx as usize];
+                let tri = meshes.tri(tri_idx)?;
                 let mat_id = ((tri.material >> TRI_MATERIAL_SHIFT) & TRI_MATERIAL_MASK) as usize;
                 if mat_id == 0 || mat_id >= scene.mesh_materials.len() {
                     return None;
