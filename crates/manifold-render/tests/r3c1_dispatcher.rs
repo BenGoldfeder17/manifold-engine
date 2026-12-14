@@ -479,9 +479,8 @@ fn one_pick_matches_four_luminaires_on_average() {
     let err_high = (phys_high - styl_high).abs() / styl_high;
     assert!(err_high <= 0.10, "High pick mismatch: phys={phys_high} styl={styl_high} err={err_high:.4}");
 
-    // At R3c1 physical slot B adds nothing (shade_secondary returns 0), so compare physical Ultra
-    // (2 picks of half weight) against stylised High; R3c2 switches this to stylised Ultra.
+    let styl_ultra = mean_floor_diff(RayQuality::Ultra, ShadingModel::Stylised);
     let phys_ultra = mean_floor_diff(RayQuality::Ultra, ShadingModel::Physical);
-    let err_ultra = (phys_ultra - styl_high).abs() / styl_high;
-    assert!(err_ultra <= 0.10, "Ultra pick mismatch: phys={phys_ultra} styl_high={styl_high} err={err_ultra:.4}");
+    let err_ultra = (phys_ultra - styl_ultra).abs() / styl_ultra;
+    assert!(err_ultra <= 0.10, "Ultra pick mismatch: phys={phys_ultra} styl_ultra={styl_ultra} err={err_ultra:.4}");
 }

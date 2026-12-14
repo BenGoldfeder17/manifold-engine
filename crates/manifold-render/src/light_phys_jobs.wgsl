@@ -462,7 +462,8 @@ fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
     if (k == 0u) {
       slot = (*pp).slot_a;
     }
-    if (slot.state == SLOT_HIT || slot.state == SLOT_ESCAPED) {
+    let want = slot.state == SLOT_HIT || (slot.state == SLOT_ESCAPED && (k == 0u || slot.surf == SURF_SKY));
+    if (want) {
       let rad = shade_secondary(slot, no_light, 1.0, false);
       if (k == 0u) {
         (*pp).spec = (*pp).spec + rad * slot.throughput;

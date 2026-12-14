@@ -130,6 +130,7 @@ pub fn light_files(m: ShadingModel) -> &'static [(&'static str, &'static str)] {
             ("phys_fog.wgsl", include_str!("phys_fog.wgsl")),
             ("light_phys_probe.wgsl", include_str!("light_phys_probe.wgsl")),
             ("light_phys_lights.wgsl", include_str!("light_phys_lights.wgsl")),
+            ("cell_sample_light.wgsl", include_str!("cell_sample_light.wgsl")),
             ("light_phys_secondary.wgsl", include_str!("light_phys_secondary.wgsl")),
             ("light_phys_jobs.wgsl", include_str!("light_phys_jobs.wgsl")),
             ("light.wgsl", include_str!("light.wgsl")),
@@ -149,6 +150,9 @@ pub fn resolve_files(m: ShadingModel) -> &'static [(&'static str, &'static str)]
             ("shade_common.wgsl", include_str!("shade_common.wgsl")),
             ("env.wgsl", include_str!("env.wgsl")),
             ("resolve_phys_decl.wgsl", include_str!("resolve_phys_decl.wgsl")),
+            ("light_sky.wgsl", include_str!("light_sky.wgsl")),
+            ("light_phys_sky.wgsl", include_str!("light_phys_sky.wgsl")),
+            ("phys_fog.wgsl", include_str!("phys_fog.wgsl")),
             ("resolve_phys.wgsl", include_str!("resolve_phys.wgsl")),
             ("resolve.wgsl", include_str!("resolve.wgsl")),
         ],
@@ -205,6 +209,13 @@ pub fn probe_shader_source() -> String {
         include_str!("light_sky.wgsl"),
         include_str!("light_surface.wgsl"),
         include_str!("light_mesh.wgsl"),
+        include_str!("light_phys_brdf.wgsl"),
+        include_str!("light_phys_sky.wgsl"),
+        include_str!("phys_fog.wgsl"),
+        include_str!("light_phys_probe.wgsl"),
+        include_str!("light_phys_lights.wgsl"),
+        include_str!("cell_sample_probe.wgsl"),
+        include_str!("light_phys_secondary.wgsl"),
         include_str!("probe.wgsl"),
     ] {
         s.push('\n');
@@ -508,6 +519,18 @@ pub fn chart_basis(code: u32, flip: bool) -> [f32; 2] {
         _ => [1.0, 0.0],
     };
     if flip { [-r[0], -r[1]] } else { r }
+}
+
+/// Rust twin of `pending_chart` in `light_phys.wgsl` returning `(mirrored_bit, rot_code)`.
+#[doc(hidden)]
+pub fn pending_chart(mirrored: u32) -> (u32, u32) {
+    (mirrored & 1, (mirrored >> 1) & 3)
+}
+
+/// Rust twin of `pack_pending_chart` in `light_phys.wgsl`.
+#[doc(hidden)]
+pub fn pack_pending_chart(mirrored: bool, code: u32) -> u32 {
+    u32::from(mirrored) | ((code & 3) << 1)
 }
 
 /// The physical pipeline set (compiled on demand by [`crate::Renderer::prepare_physical`]).
