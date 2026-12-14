@@ -19,7 +19,7 @@ struct RenderUniforms {
   res_info: vec4<f32>,
   // x = start_cell, y = cell_count, z = sprite_count, w = mesh_inst_count
   counts: vec4<u32>,
-  // x = quality (0..3), y = debug_view (0..9, 0 = lit), z = frame_index,
+  // x = quality (0..3), y = debug_view (0..10, 0 = lit), z = frame_index,
   // w = view_flags (bit0 = mirror, bit1 = sky_enabled, bit2 = flashlight_on, bits 8..23 = dynamic light count)
   mode_flags: vec4<u32>,
   // rgb = fog_color, w = fog_density
@@ -204,9 +204,17 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
   var vm_phase = (u.mode_flags.w & VIEW_FLAG_VIEWMODEL) != 0u && inst_count > 0u;
   var hit_vm = false;
 
+  var walk_cost_iters = 0u;
+  var walk_cost_mesh = 0u;
   for (var iter: i32 = 0; iter < 384; iter = iter + 1) {
     if (cell >= cell_count) {
       break;
+    }
+    if (WALK_COST) {
+      walk_cost_iters = walk_cost_iters + 1u;
+      if (state != WALK_CELL) {
+        walk_cost_mesh = walk_cost_mesh + 1u;
+      }
     }
 
     if (state == WALK_CELL) {
@@ -406,5 +414,8 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
   out.pos_t = vec4<f32>(hit_pos, hit_t);
   out.ids = vec2<u32>(packed_x, packed_y);
   out.norm_mot = vec4<f32>(oct_n.x, oct_n.y, mv.x, mv.y);
+  if (WALK_COST) {
+    out.norm_mot = vec4<f32>(out.norm_mot.xy, f32(min(walk_cost_iters, 2047u)), f32(min(walk_cost_mesh, 2047u)));
+  }
   return out;
 }

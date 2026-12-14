@@ -8,7 +8,7 @@
 //! - **Unified Euclidean & Non-Euclidean Ray Tracing**: Traces primary rays, soft area-light shadows,
 //!   outdoor directional sun shadows, multi-bounce mirror/glossy reflections, and 1-bounce diffuse GI
 //!   across cell portals AND stackless skip-pointer 3D `.glb` mesh BVHs.
-//! - **Headless & Verification Ready**: Offscreen PNG rendering, 9 diagnostic G-buffer/lighting debug
+//! - **Headless & Verification Ready**: Offscreen PNG rendering, 10 diagnostic G-buffer/lighting debug
 //!   views, CPU unfolded map rendering, and pixel-by-pixel CPU-vs-GPU ray-tracer parity verification.
 
 #![forbid(unsafe_code)]
@@ -36,6 +36,7 @@ mod surface_params;
 #[doc(hidden)]
 pub mod test_support;
 mod timing;
+mod walk_cost;
 
 pub use debug_cpu::{CpuPrimaryHit, trace_primary_with_meshes};
 pub use debug_cpu::{PARITY_MAX_STEPS, PARITY_RANGE, trace_primary_with_mesh_layers};
@@ -60,11 +61,18 @@ pub use manifold_upscale::UpscaleTimestamps;
 pub use manifold_upscale::{ActiveUpscaler, GpuVendor, QualityPreset, UpscaleMode};
 pub use memory::{MemoryEntry, MemoryReport, texture_bytes, texture_footprint};
 pub use shading::{
-    CompileTimes, ShadingModel, denoise_shader_source, gbuffer_shader_source_for, light_shader_source_for,
-    physical_mode_support, physical_mode_support_for_flags, probe_shader_source, resolve_shader_source_for,
+    CompileTimes, ShadingModel, denoise_shader_source, gbuffer_shader_source_for, gbuffer_shader_source_with,
+    light_shader_source_for, light_shader_source_with, physical_mode_support, physical_mode_support_for_flags,
+    probe_shader_source, resolve_shader_source_for,
 };
 #[doc(hidden)]
 pub use shading::{pack_aux_alpha, pack_diff_alpha, unpack_aux_alpha, unpack_diff_alpha};
+#[doc(hidden)]
+pub use walk_cost::decode_walk_cost_pixel;
+pub use walk_cost::{
+    GBUFFER_LOOP_BOUND, PHYSICAL_LIGHT_LOOP_BOUND, STYLISED_LIGHT_LOOP_BOUND, WALK_COST_JOBS, WalkCostPixel,
+    WalkCostPixels, WalkCostReport, walk_cost_job_name,
+};
 
 use bytemuck::{Pod, Zeroable};
 use manifold_assets::INST_FLAG_VIEWMODEL;
@@ -152,6 +160,9 @@ pub enum DebugView {
     SpecularEmissive,
     MotionVectors,
     Depth,
+    /// Walk-loop iterations per pixel (r: light loop, g: G-buffer loop, b: a job cut short); see
+    /// [`Renderer::read_walk_cost`].
+    WalkCost,
 }
 
 impl DebugView {
@@ -167,6 +178,7 @@ impl DebugView {
             Self::SpecularEmissive => 7,
             Self::MotionVectors => 8,
             Self::Depth => 9,
+            Self::WalkCost => 10,
         }
     }
 
@@ -182,6 +194,7 @@ impl DebugView {
             "spec" | "specular" | "emissive" => Some(Self::SpecularEmissive),
             "motion" | "mv" => Some(Self::MotionVectors),
             "depth" => Some(Self::Depth),
+            "walk_cost" | "walkcost" | "cost" => Some(Self::WalkCost),
             _ => None,
         }
     }
@@ -662,6 +675,7 @@ pub struct Renderer {
     pub config: RenderConfig,
     pub shader_compile_ms: f64,
     timer: timing::GpuTimer,
+    walk_cost: walk_cost::WalkCostState,
     target_format: wgpu::TextureFormat,
     uniform_buf: wgpu::Buffer,
     post_uniform_buf: wgpu::Buffer,
@@ -823,11 +837,7 @@ impl Renderer {
             device,
             &light_pl,
             &light_sm,
-            &[
-                Some(color_target(wgpu::TextureFormat::Rgba16Float)),
-                Some(color_target(wgpu::TextureFormat::Rgba16Float)),
-                Some(color_target(wgpu::TextureFormat::Rgba8Unorm)),
-            ],
+            &shading::light_color_targets(ShadingModel::Stylised),
             "manifold-light-pipe",
         );
 
@@ -1017,6 +1027,7 @@ impl Renderer {
             config,
             shader_compile_ms,
             timer: timing::GpuTimer::new(device, queue),
+            walk_cost: walk_cost::WalkCostState::new(),
             target_format,
             uniform_buf,
             post_uniform_buf,
@@ -1790,12 +1801,7 @@ impl Renderer {
             device,
             &light_pl,
             &light_sm,
-            &[
-                Some(color_target(wgpu::TextureFormat::Rgba16Float)),
-                Some(color_target(wgpu::TextureFormat::Rgba16Float)),
-                Some(color_target(wgpu::TextureFormat::Rgba8Unorm)),
-                Some(color_target(wgpu::TextureFormat::Rgba16Float)),
-            ],
+            &shading::light_color_targets(ShadingModel::Physical),
             "manifold-light-phys-pipe",
         );
 
@@ -3468,9 +3474,13 @@ mod tests {
         for m in [ShadingModel::Stylised, ShadingModel::Physical] {
             let tag = m.name();
             cases.push((format!("gbuffer:{tag}"), gbuffer_shader_source_for(m)));
+            cases.push((format!("gbuffer:{tag}:walk_cost"), gbuffer_shader_source_with(m, true)));
             cases.push((format!("light:{tag}"), light_shader_source_for(m)));
+            cases.push((format!("light:{tag}:walk_cost"), light_shader_source_with(m, true)));
             cases.push((format!("resolve:{tag}"), resolve_shader_source_for(m)));
         }
+        cases.push(("probe".to_string(), probe_shader_source()));
+        cases.push(("denoise".to_string(), denoise_shader_source()));
         cases.push(("post".to_string(), post_shader_source()));
         for (name, src) in cases {
             let module =

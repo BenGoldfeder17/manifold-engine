@@ -14,6 +14,8 @@ fn vs_light(@builtin(vertex_index) vi: u32) -> VsOut {
   return o;
 }
 
+var<private> walk_cost_counts: WalkCostCounts;
+
 @fragment
 fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
   let ip = vec2<i32>(frag.xy);
@@ -43,22 +45,28 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
 
   var out: LightOut;
   if (hit_surf == SURF_MISS || hit_surf == SURF_VOID || hit_cell >= u.counts.y) {
-    if (PHYSICAL) { return phys_miss_pixel(ip, hit_surf, hit_t, primary_dir); }
+    if (PHYSICAL) {
+      if (WALK_COST) { return walk_cost_light_out(walk_cost_counts); }
+      return phys_miss_pixel(ip, hit_surf, hit_t, primary_dir);
+    }
     let bg = select(vec3<f32>(0.0), srgb_to_lin(u.fog_info.rgb), hit_surf == SURF_MISS);
     out.diff_irrad = vec4<f32>(0.0, 0.0, 0.0, hit_t);
     out.spec_emissive = vec4<f32>(bg, 1.0);
     out.albedo_rough = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    if (WALK_COST) { return walk_cost_light_out(walk_cost_counts); }
     return out;
   }
 
   if (hit_surf == SURF_SKY) {
     if (PHYSICAL) {
+      if (WALK_COST) { return walk_cost_light_out(walk_cost_counts); }
       return phys_sky_pixel(ip, primary_dir, (ids.x >> 22u) & 3u, hit_mirrored != ((u.mode_flags.w & 1u) != 0u));
     }
     let sky_col = eval_sky_radiance(primary_dir);
     out.diff_irrad = vec4<f32>(0.0, 0.0, 0.0, hit_t);
     out.spec_emissive = vec4<f32>(sky_col, 1.0);
     out.albedo_rough = vec4<f32>(clamp(sky_col, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+    if (WALK_COST) { return walk_cost_light_out(walk_cost_counts); }
     return out;
   }
 
@@ -197,6 +205,7 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
     out.diff_irrad = vec4<f32>(a.diff, hit_t);
     out.spec_emissive = vec4<f32>(a.spec + emissive, 1.0);
     out.albedo_rough = vec4<f32>(albedo, rough);
+    if (WALK_COST) { return walk_cost_light_out(walk_cost_counts); }
     return out;
   }
 
@@ -235,11 +244,18 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
   let cell_count = u.counts.y;
 
   for (var loop_i: i32 = 0; loop_i < select(420, PHYS_LOOP_BOUND, PHYSICAL); loop_i = loop_i + 1) {
+    if (WALK_COST) { walk_cost_counts.total = walk_cost_counts.total + 1u; }
     if (!ray_active) {
       if (PHYSICAL) {
-        if (!phys_start_job(&pp, &r_cell, &r_o, &r_d, &r_tmax, &r_mirrored)) { break; }
+        if (!phys_start_job(&pp, &r_cell, &r_o, &r_d, &r_tmax, &r_mirrored)) {
+          if (WALK_COST) { walk_cost_counts.done = 1u; }
+          break;
+        }
       } else {
-        if (job > 6u) { break; }
+        if (job > 6u) {
+          if (WALK_COST) { walk_cost_counts.done = 1u; }
+          break;
+        }
         let jid = job;
         job = job + 1u;
         var js: JobStart;
@@ -285,6 +301,10 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
 
     let active_job = select(job - 1u, phys_active_job(&pp), PHYSICAL);
     let is_shadow = select(active_job <= 4u, phys_job_is_shadow(active_job), PHYSICAL);
+    if (WALK_COST && active_job < 10u) {
+      walk_cost_counts.job[active_job] = walk_cost_counts.job[active_job] + 1u;
+      walk_cost_counts.last_job = active_job;
+    }
 
     if (w_state == WALK_CELL) {
       cur_step = march_cell_step(
@@ -477,7 +497,15 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
     w_state = WALK_CELL;
   }
 
+  if (WALK_COST && walk_cost_counts.total >= u32(select(420, PHYS_LOOP_BOUND, PHYSICAL)) && walk_cost_counts.done == 0u) {
+    walk_cost_counts.exhausted = 1u;
+    if (ray_active) {
+      walk_cost_counts.cut = walk_cost_counts.cut | (1u << walk_cost_counts.last_job);
+    }
+  }
+
   if (PHYSICAL) {
+    if (WALK_COST) { return walk_cost_light_out(walk_cost_counts); }
     return phys_finish_pixel(&pp);
   }
 
@@ -489,5 +517,6 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
   out.diff_irrad = vec4<f32>(max(diff_irrad, vec3<f32>(0.0)), hit_t);
   out.spec_emissive = vec4<f32>(max(spec_accum + emissive, vec3<f32>(0.0)), 1.0);
   out.albedo_rough = vec4<f32>(albedo, rough);
+  if (WALK_COST) { return walk_cost_light_out(walk_cost_counts); }
   return out;
 }

@@ -69,6 +69,10 @@ fn physical_const_line(m: ShadingModel) -> &'static str {
     }
 }
 
+fn walk_cost_const_line(walk_cost: bool) -> &'static str {
+    if walk_cost { "const WALK_COST: bool = true;" } else { "const WALK_COST: bool = false;" }
+}
+
 /// Ordered G-buffer WGSL files after `PHYSICAL` and the prelude.
 #[doc(hidden)]
 pub fn gbuffer_files(m: ShadingModel) -> &'static [(&'static str, &'static str)] {
@@ -159,8 +163,12 @@ pub fn resolve_files(m: ShadingModel) -> &'static [(&'static str, &'static str)]
     }
 }
 
-pub fn gbuffer_shader_source_for(m: ShadingModel) -> String {
+/// The G-buffer assembly of `m`, with `const WALK_COST: bool = <walk_cost>;` as the line after
+/// `const PHYSICAL ..;`. [`gbuffer_shader_source_for`] calls this with `false`.
+pub fn gbuffer_shader_source_with(m: ShadingModel, walk_cost: bool) -> String {
     let mut s = String::from(physical_const_line(m));
+    s.push('\n');
+    s.push_str(walk_cost_const_line(walk_cost));
     s.push('\n');
     s.push_str(&manifold_core::wgsl::prelude());
     for &(_, part) in gbuffer_files(m) {
@@ -170,8 +178,12 @@ pub fn gbuffer_shader_source_for(m: ShadingModel) -> String {
     s
 }
 
-pub fn light_shader_source_for(m: ShadingModel) -> String {
+/// The light assembly of `m`, with `const WALK_COST: bool = <walk_cost>;` as the line after
+/// `const PHYSICAL ..;`. [`light_shader_source_for`] calls this with `false`.
+pub fn light_shader_source_with(m: ShadingModel, walk_cost: bool) -> String {
     let mut s = String::from(physical_const_line(m));
+    s.push('\n');
+    s.push_str(walk_cost_const_line(walk_cost));
     s.push('\n');
     s.push_str(&manifold_core::wgsl::prelude());
     s.push('\n');
@@ -181,6 +193,14 @@ pub fn light_shader_source_for(m: ShadingModel) -> String {
         s.push_str(part);
     }
     s
+}
+
+pub fn gbuffer_shader_source_for(m: ShadingModel) -> String {
+    gbuffer_shader_source_with(m, false)
+}
+
+pub fn light_shader_source_for(m: ShadingModel) -> String {
+    light_shader_source_with(m, false)
 }
 
 pub fn resolve_shader_source_for(m: ShadingModel) -> String {
@@ -590,6 +610,18 @@ pub(crate) fn gbuffer_pipeline(
         multiview_mask: None,
         cache: None,
     })
+}
+
+pub(crate) fn light_color_targets(m: ShadingModel) -> Vec<Option<wgpu::ColorTargetState>> {
+    let mut targets = vec![
+        Some(color_target(wgpu::TextureFormat::Rgba16Float)),
+        Some(color_target(wgpu::TextureFormat::Rgba16Float)),
+        Some(color_target(wgpu::TextureFormat::Rgba8Unorm)),
+    ];
+    if m == ShadingModel::Physical {
+        targets.push(Some(color_target(wgpu::TextureFormat::Rgba16Float)));
+    }
+    targets
 }
 
 pub(crate) fn light_pipeline(

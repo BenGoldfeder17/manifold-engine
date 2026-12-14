@@ -116,6 +116,14 @@ impl Renderer {
             );
         }
         let shading = if phys { ShadingModel::Physical } else { ShadingModel::Stylised };
+        if self.config.debug_view == DebugView::WalkCost {
+            let light_bgl = match shading {
+                ShadingModel::Physical => &self.physical.as_ref().unwrap().light_bgl,
+                ShadingModel::Stylised => &self.light_bgl,
+            };
+            let light_targets = crate::shading::light_color_targets(shading);
+            self.walk_cost.ensure(device, shading, &self.gbuf_bgl, light_bgl, &light_targets);
+        }
 
         // 1. Sizes and render targets.
         let out_sz = (self.config.output_size.0.max(1), self.config.output_size.1.max(1));
@@ -284,6 +292,7 @@ impl Renderer {
 
         // 18. Frame bookkeeping.
         let _ = &targets.g_norm_mot;
+        self.walk_cost.last_frame = (self.config.debug_view == DebugView::WalkCost).then_some((shading, render_sz));
         self.prev_camera = Some(scene.camera);
         self.frame_index = self.frame_index.wrapping_add(1);
     }
@@ -626,9 +635,13 @@ impl Renderer {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        let pipe = match ctx.shading {
-            ShadingModel::Physical => &self.physical.as_ref().unwrap().gbuf_pipe,
-            ShadingModel::Stylised => &self.gbuf_pipe,
+        let pipe = if ctx.config.debug_view == DebugView::WalkCost {
+            &self.walk_cost.pipelines(ctx.shading).expect("walk-cost pipelines are created before the pass").gbuffer
+        } else {
+            match ctx.shading {
+                ShadingModel::Physical => &self.physical.as_ref().unwrap().gbuf_pipe,
+                ShadingModel::Stylised => &self.gbuf_pipe,
+            }
         };
         pass.set_pipeline(pipe);
         pass.set_bind_group(0, &gbuf_bg, &[]);
@@ -726,7 +739,12 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&p.light_pipe);
+            let pipe = if ctx.config.debug_view == DebugView::WalkCost {
+                &self.walk_cost.pipelines(ctx.shading).expect("walk-cost pipelines are created before the pass").light
+            } else {
+                &p.light_pipe
+            };
+            pass.set_pipeline(pipe);
             pass.set_bind_group(0, &light_bg, &[]);
             pass.draw(0..3, 0..1);
         } else {
@@ -756,7 +774,12 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.light_pipe);
+            let pipe = if ctx.config.debug_view == DebugView::WalkCost {
+                &self.walk_cost.pipelines(ctx.shading).expect("walk-cost pipelines are created before the pass").light
+            } else {
+                &self.light_pipe
+            };
+            pass.set_pipeline(pipe);
             pass.set_bind_group(0, &light_bg, &[]);
             pass.draw(0..3, 0..1);
         }

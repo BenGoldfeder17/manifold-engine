@@ -321,6 +321,7 @@ fn phys_active_job(pp: ptr<function, PhysPixel>) -> u32 {
 fn phys_tick(pp: ptr<function, PhysPixel>) -> bool {
   (*pp).iters = (*pp).iters + 1u;
   if ((*pp).iters >= phys_job_cap((*pp).job)) {
+    if (WALK_COST) { walk_cost_counts.cut = walk_cost_counts.cut | (1u << (*pp).job); }
     end_job(pp, PHYS_OUTCOME_CUT);
     return false;
   }

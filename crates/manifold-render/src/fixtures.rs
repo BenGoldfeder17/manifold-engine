@@ -285,6 +285,7 @@ fn view_snake(v: DebugView) -> &'static str {
         DebugView::SpecularEmissive => "specular_emissive",
         DebugView::MotionVectors => "motion_vectors",
         DebugView::Depth => "depth",
+        DebugView::WalkCost => "walk_cost",
     }
 }
 

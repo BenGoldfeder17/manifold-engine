@@ -71,6 +71,20 @@ fn palette_id(v: u32) -> vec3<f32> {
   );
 }
 
+// Walk-cost view: r = light-loop iterations (sqrt, 512 = 1), g = G-buffer iterations (sqrt,
+// 384 = 1), b = 1 where a job was cut short or the light loop ran out. Inputs are raw in both
+// models: binding 3 is the G-buffer's norm_mot, binding 6 the light pass's albedo_rough.
+fn walk_cost_heat(nm: vec4<f32>, alb: vec4<f32>) -> vec3<f32> {
+  let b = vec4<u32>(round(clamp(alb, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0));
+  let light_iters = f32(b.z | (b.w << 8u));
+  let cut = (b.x | (b.y & 3u)) != 0u || (b.y & 4u) != 0u;
+  return vec3<f32>(
+    sqrt(clamp(light_iters / 512.0, 0.0, 1.0)),
+    sqrt(clamp(nm.z / 384.0, 0.0, 1.0)),
+    select(0.0, 1.0, cut),
+  );
+}
+
 @fragment
 fn fs_resolve(@builtin(position) frag: vec4<f32>) -> ResolveOut {
   let dim = vec2<i32>(textureDimensions(t_diff_irrad));
@@ -203,6 +217,8 @@ fn fs_resolve(@builtin(position) frag: vec4<f32>) -> ResolveOut {
       case 6u { dbg = denoised_diff; }
       case 7u { dbg = spec_em0 + frame_tint; }
       case 8u { dbg = vec3<f32>(abs(mv_out.x) * 25.0, abs(mv_out.y) * 25.0, 0.25); }
+      case 10u { dbg = walk_cost_heat(nm, alb_r0); }
+      case 11u { dbg = diff0; }
       default { dbg = vec3<f32>(1.0 - depth_out); }
     }
     out.hdr_color = vec4<f32>(dbg, 1.0);

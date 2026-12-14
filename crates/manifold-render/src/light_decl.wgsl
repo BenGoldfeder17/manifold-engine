@@ -261,3 +261,21 @@ fn cosine_hemisphere(n: vec3<f32>, r1: f32, r2: f32) -> vec3<f32> {
   let b = cross(n, t);
   return normalize(t * (cos(phi) * sin_theta) + b * (sin(phi) * sin_theta) + n * cos_theta);
 }
+
+// Walk-cost view: the light loop's per-pixel iteration and cut-short counters (`DebugView::WalkCost`).
+struct WalkCostCounts {
+  total: u32,              // loop iterations started
+  last_job: u32,           // the job of the last walking iteration
+  cut: u32,                // bit j: job j cut short (cap or loop bound)
+  exhausted: u32,          // 1: the loop used all its iterations without running out of jobs
+  done: u32,               // 1: the loop left through "no job left" (so `total == bound` is not exhaustion)
+  job: array<u32, 10>,     // iterations per job
+}
+
+fn walk_cost_half(n: u32) -> f32 {
+  return f32(min(n, 2047u));
+}
+
+fn walk_cost_byte(n: u32) -> f32 {
+  return f32(n & 255u) / 255.0;
+}
