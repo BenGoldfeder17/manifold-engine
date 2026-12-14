@@ -23,6 +23,13 @@ const WALK_CELL: u32 = 0u;
 const WALK_SCAN_INST: u32 = 1u;
 const WALK_MESH_BVH: u32 = 2u;
 
+// What a walk is tracing, for the shared instance and triangle rules below: the G-buffer's primary
+// rays, shadow rays (light jobs that only ask "is anything in the way"), and every other secondary
+// ray (reflections, GI and the like).
+const JOB_KIND_PRIMARY: u32 = 0u;
+const JOB_KIND_SHADOW: u32 = 1u;
+const JOB_KIND_SECONDARY: u32 = 2u;
+
 // `manifold_assets::INST_FLAG_VIEWMODEL`: tested only by primary rays in the camera's cell.
 const INST_FLAG_VIEWMODEL: u32 = 8u;
 // `manifold_assets::INST_FLAG_NO_SHADOW`: skipped by shadow rays (area lights and the sun).
@@ -339,6 +346,27 @@ fn mesh_tri_cut_out(tri: GpuMeshTri, u: f32, v: f32) -> bool {
     }
   }
   return a < cut;
+}
+
+// Whether a ray of `job_kind` tests instance `inst` at all (checked before its bounds, so a skipped
+// instance's BVH is never entered). Primary rays test every instance (the G-buffer decides the
+// view-model phase itself); other rays never see view models, and shadow rays skip instances
+// flagged INST_FLAG_NO_SHADOW.
+fn inst_passes_filter(inst: GpuMeshInst, job_kind: u32) -> bool {
+  if (job_kind == JOB_KIND_PRIMARY) {
+    return true;
+  }
+  let flags = inst.inst_info.z;
+  if ((flags & INST_FLAG_VIEWMODEL) != 0u) {
+    return false;
+  }
+  return job_kind != JOB_KIND_SHADOW || (flags & INST_FLAG_NO_SHADOW) == 0u;
+}
+
+// Whether a ray of `job_kind` that reaches triangle `tri` at barycentrics `bary` (weights of
+// vertices 1 and 2) stops there. Every job kind treats alpha cut-outs alike.
+fn leaf_accept(tri: GpuMeshTri, bary: vec2<f32>, job_kind: u32) -> bool {
+  return !mesh_tri_cut_out(tri, bary.x, bary.y);
 }
 
 fn mesh_local_to_cell_n(inst: GpuMeshInst, n: vec3<f32>) -> vec3<f32> {

@@ -20,8 +20,9 @@ use manifold_core::world::World;
 use manifold_gameplay::{GameEvent, GameSession, LevelManager, PlayerInput, ViewMode};
 use manifold_procgen::{ComposeConfig, LevelArchetype, compose_level};
 use manifold_render::{
-    BackendPreference, DebugView, FrameScene, QualityPreset, RayQuality, RenderConfig, Renderer, ShadingModel,
-    UpscaleMode, create_headless_context, enumerate_adapters, render_cpu_preview_png, render_unfolded_map_png,
+    BackendPreference, DebugView, FrameScene, MsStats, PARITY_RANGE, ParityMeshes, QualityPreset, RayQuality,
+    RenderConfig, Renderer, ShadingModel, UpscaleMode, create_headless_context, enumerate_adapters,
+    render_cpu_preview_png, render_unfolded_map_png, summarize_pass_timings,
 };
 use manifold_ui::{UiController, UiLevelItem, UiScreen, UiSettingsSnapshot};
 use serde::{Deserialize, Serialize};
@@ -127,8 +128,12 @@ fn subcommand_usage(cmd: &str) -> Option<String> {
         "shot" => format!("manifold shot [WORLD SOURCE] [OPTIONS]\n  Render a screenshot PNG.\nOPTIONS:\n  --out <file.png>  (default out/shot.png)   --size WxH (default 1280x720)\n  --quality off|low|high|ultra   --shading stylised|physical\n  --upscale auto|dlss|tsr|bilinear (metalfx = tsr)\n  --preset native|quality|balanced|performance|ultra   --debug <view>\n  --backend auto|vulkan|dx12|metal   --frames <1-64> (default 4)\n  --showcase <index|name>   --no-hud   --cpu (CPU ray-cast preview, no GPU)\n  --third-person  (player 0's built-in third-person view, snapped fully out)\n  --ui-screen hud|dialogue|pause|codex|codex-npcs|levels|settings|controls\n  --talk-npc <npc_id>   (error if the NPC does not exist)\n{WORLD_FLAGS}"),
         "playtest" => "manifold playtest --script <file.toml> [--out-dir out/playtest] [--size WxH] [--backend ...]\n  Run a scripted playtest; prints a JSON report and exits 1 if an assertion fails.\n  Unknown keys in the script are errors. See the schema in `manifold playtest --schema`.".to_string(),
         "map" => format!("manifold map [WORLD SOURCE] [--out out/map.png] [--size <px>] [--depth <n>]\n  Render the unfolded topology map.\n{WORLD_FLAGS}"),
-        "agree" => format!("manifold agree [WORLD SOURCE] [--backend auto|vulkan|dx12|metal]\n  CPU vs GPU primary-ray parity; exit 1 below 99.5%.\n{WORLD_FLAGS}"),
-        "bench" => format!("manifold bench [WORLD SOURCE] [--size WxH] [--frames N] [--sprites N [--sprites-here]] [--decals N] [--backend auto|vulkan|dx12|metal]\n  Time shader compilation and frames; --sprites adds N spark billboards (spread over every cell, or all in the player's cell), --decals places N decals over the cells' floors, walls and ceilings.\n{WORLD_FLAGS}"),
+        "agree" => format!(
+            "manifold agree [WORLD SOURCE] [--meshes] [--backend auto|vulkan|dx12|metal]\n  CPU vs GPU primary-ray parity; exit 1 below 99.5%.\n  --meshes  also trace the level's placed meshes on both sides (instances and triangles must agree)\n{WORLD_FLAGS}"
+        ),
+        "bench" => format!(
+            "manifold bench [WORLD SOURCE] [--size WxH] [--frames N] [--passes] [--preset P] [--quality Q] [--warmup W] [--sprites N [--sprites-here]] [--decals N] [--backend auto|vulkan|dx12|metal]\n  Time shader compilation and frames; --sprites adds N spark billboards (spread over every cell, or all in the player's cell), --decals places N decals over the cells' floors, walls and ceilings.\n  --passes  per-frame wall, CPU and per-pass GPU times (median, p90); waits for the GPU every frame\n  --warmup W  frames rendered before measuring (default 0; 16 with --passes)\n{WORLD_FLAGS}"
+        ),
         "new" => "manifold new <slug> [--mode euclidean|non_euclidean] [--dir <folder>] [--member] [--force]\n  Scaffold a game crate with its own [workspace] and Cargo.lock, so building it never changes\n  the engine's Cargo.lock. Default folder: games/<slug>; run it with `cd games/<slug>` then\n  `cargo run`. Inside this checkout it depends on the engine crates by relative path, starts\n  from a copy of the engine's Cargo.lock and shares the engine's target/ (.cargo/config.toml).\n  With --dir outside this checkout it depends on the engine by absolute path and has its own\n  target/. --member scaffolds the old layout instead: a member of this workspace (folder\n  directly under games/) that you add to `members` in the root Cargo.toml by hand, which\n  changes the engine's Cargo.lock. Refuses a non-empty folder unless --force.".to_string(),
         "look-hashes" => "manifold look-hashes [--fixture NAME] [--shading stylised|physical] [--out FILE] [--backend auto|vulkan|dx12|metal]\n  Render the six built-in fixture scenes (room_lights, courtyard_sun, portals, meshes, materials, dynamic) at every case and print `<case> rgba=<hash> resolved=<hash>` lines; compare two runs with diff.".to_string(),
         "compile-times" => "manifold compile-times [--shading stylised|physical] [--backend auto|vulkan|dx12|metal]\n  Create one renderer (256x144), prepare physical pipelines when asked, and print naga vs pipeline compile milliseconds.".to_string(),
@@ -897,6 +902,7 @@ fn cmd_map(args: &[String]) -> Result<(), String> {
 fn cmd_agree(args: &[String]) -> Result<(), String> {
     let (world, post_profile) = load_world_from_flags(args)?;
     check_world_runnable(&world)?;
+    let with_meshes = args.iter().any(|a| a == "--meshes");
     let backend = flag_value(args, "--backend").map(parse_backend).transpose()?.unwrap_or(BackendPreference::Auto);
     let ctx = create_headless_context(backend)?;
     let assets = AssetRegistry::builtin_starter();
@@ -907,16 +913,84 @@ fn cmd_agree(args: &[String]) -> Result<(), String> {
     renderer.upload_cells(&ctx.device, &ctx.queue, &session.gpu_cells);
 
     let cam = session.player.camera(&session.world);
-    let rep = renderer.check_cpu_gpu_parity(&ctx.device, &ctx.queue, &session.world, cam);
-    println!(
-        "CPU/GPU Primary Ray Parity on '{}' [{}]: {}/{} pixels matched ({:.2}%), max matched distance delta = {:.5} cells",
-        ctx.report.name,
-        ctx.report.backend,
-        rep.matching_pixels,
-        rep.total_pixels,
-        rep.agreement_ratio * 100.0,
-        rep.max_matched_distance_error
-    );
+    let rep = if with_meshes {
+        renderer.upload_mesh_textures(&ctx.device, &ctx.queue, &session.assets.mesh_textures);
+        let _ = renderer.upload_large_mesh_textures(&ctx.device, &ctx.queue, &session.assets.large_mesh_textures);
+        let (frame, _sprites) = session.build_visual_entities();
+        let meshes = ParityMeshes {
+            frame: &frame,
+            textures: &session.assets.mesh_textures,
+            large_textures: &session.assets.large_mesh_textures,
+        };
+        let rep = renderer.check_cpu_gpu_parity_with_meshes(
+            &ctx.device,
+            &ctx.queue,
+            &session.world,
+            cam,
+            &meshes,
+            PARITY_RANGE,
+        );
+        if renderer.dropped_mesh_instances() > 0 {
+            println!(
+                "note: {} mesh instance(s) were trimmed to fit device buffers and will disagree with CPU parity",
+                renderer.dropped_mesh_instances()
+            );
+        }
+        if !session.assets.large_mesh_textures.is_empty()
+            && renderer.large_mesh_texture_size() < manifold_assets::LARGE_MESH_TEX_SIZE
+        {
+            println!(
+                "note: large mesh texture layers are stored at {}x{} (CPU twin samples {}x{}); cut-out edges may differ",
+                renderer.large_mesh_texture_size(),
+                renderer.large_mesh_texture_size(),
+                manifold_assets::LARGE_MESH_TEX_SIZE,
+                manifold_assets::LARGE_MESH_TEX_SIZE
+            );
+        }
+        if renderer.mesh_texture_layers().0 < session.assets.mesh_textures.len() {
+            println!(
+                "note: mesh texture array uploaded {}/{} layers; cut-outs on dropped layers will differ",
+                renderer.mesh_texture_layers().0,
+                session.assets.mesh_textures.len()
+            );
+        }
+        println!(
+            "CPU/GPU Primary Ray Parity with meshes on '{}' [{}]: {} instances, {} triangles; {}/{} pixels matched ({:.2}%), max matched distance delta = {:.5} cells",
+            ctx.report.name,
+            ctx.report.backend,
+            frame.instances.len(),
+            frame.tris.len(),
+            rep.matching_pixels,
+            rep.total_pixels,
+            rep.agreement_ratio * 100.0,
+            rep.max_matched_distance_error
+        );
+        let m = rep.mismatches;
+        println!(
+            "  mismatches: surface {} (GPU miss {}), cell {}, distance {}, instance {}, triangle {}",
+            m.surface, m.gpu_miss, m.cell, m.distance, m.instance, m.triangle
+        );
+        rep
+    } else {
+        let rep = renderer.check_cpu_gpu_parity(&ctx.device, &ctx.queue, &session.world, cam);
+        println!(
+            "CPU/GPU Primary Ray Parity on '{}' [{}]: {}/{} pixels matched ({:.2}%), max matched distance delta = {:.5} cells",
+            ctx.report.name,
+            ctx.report.backend,
+            rep.matching_pixels,
+            rep.total_pixels,
+            rep.agreement_ratio * 100.0,
+            rep.max_matched_distance_error
+        );
+        let m = rep.mismatches;
+        if m.total() > 0 {
+            println!(
+                "  mismatches: surface {} (GPU miss {}), cell {}, distance {}",
+                m.surface, m.gpu_miss, m.cell, m.distance
+            );
+        }
+        rep
+    };
     if rep.agreement_ratio < 0.995 {
         return Err(format!("CPU/GPU parity {:.2}% fell below 99.5% threshold", rep.agreement_ratio * 100.0));
     }
@@ -924,16 +998,37 @@ fn cmd_agree(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_bench(args: &[String]) -> Result<(), String> {
-    let (world, post_profile) = load_world_from_flags(args)?;
-    check_world_runnable(&world)?;
     let mut frames = 24u32;
     let mut size = (1920u32, 1080u32);
     let mut extra_sprites = 0usize;
     let mut placed_decals = 0usize;
+    let mut passes_mode = false;
+    let mut preset = QualityPreset::Quality;
+    let mut quality = RayQuality::High;
+    let mut warmup_opt: Option<u32> = None;
     let sprites_here = args.iter().any(|a| a == "--sprites-here");
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--passes" => passes_mode = true,
+            "--preset" => {
+                let val = args.get(i + 1).ok_or("missing value for --preset")?;
+                let norm = val.replace('-', "_");
+                preset = QualityPreset::from_name(&norm).ok_or_else(|| {
+                    format!("unknown --preset '{val}' (expected native|quality|balanced|performance|ultra)")
+                })?;
+                i += 1;
+            }
+            "--quality" => {
+                let val = args.get(i + 1).ok_or("missing value for --quality")?;
+                quality = parse_bench_quality(val)?;
+                i += 1;
+            }
+            "--warmup" => {
+                let val = args.get(i + 1).ok_or("missing value for --warmup")?;
+                warmup_opt = Some(val.parse::<u32>().map_err(|_| format!("bad --warmup '{val}'"))?);
+                i += 1;
+            }
             "--sprites" if i + 1 < args.len() => {
                 extra_sprites = args[i + 1].parse::<usize>().map_err(|_| "bad --sprites")?;
                 i += 1;
@@ -956,19 +1051,22 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
-
+    let warmup = warmup_opt.unwrap_or(if passes_mode { 16 } else { 0 });
     let backend = flag_value(args, "--backend").map(parse_backend).transpose()?.unwrap_or(BackendPreference::Auto);
+
+    let (world, post_profile) = load_world_from_flags(args)?;
+    check_world_runnable(&world)?;
+
     let ctx = create_headless_context(backend)?;
     let assets = AssetRegistry::builtin_starter();
     let mut session = GameSession::new(world, assets, post_profile);
 
     let cfg = RenderConfig {
-        quality: RayQuality::High,
+        quality,
         upscale_mode: UpscaleMode::Auto,
-        quality_preset: QualityPreset::Quality,
+        quality_preset: preset,
         rcas_sharpness: 0.45,
         output_size: size,
-        max_render_height: 0,
         debug_view: DebugView::None,
         ..RenderConfig::default()
     };
@@ -1004,11 +1102,175 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     });
     let out_view = out_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
-    let t0 = Instant::now();
-    for f in 0..frames {
+    if passes_mode {
+        run_bench_passes(
+            &ctx,
+            &mut renderer,
+            &mut session,
+            &out_view,
+            size,
+            preset,
+            quality,
+            warmup,
+            frames,
+            extra_sprites,
+            sprites_here,
+        )?;
+    } else {
+        for w in 0..warmup {
+            encode_bench_step(&ctx, &mut renderer, &mut session, &out_view, extra_sprites, sprites_here, w == 0);
+        }
+        if warmup > 0 {
+            ctx.device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .map_err(|e| format!("GPU did not finish the warm-up frames: {e}"))?;
+        }
+        let t0 = Instant::now();
+        for f in 0..frames {
+            let reset = warmup == 0 && f == 0;
+            encode_bench_step(&ctx, &mut renderer, &mut session, &out_view, extra_sprites, sprites_here, reset);
+        }
+        ctx.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| format!("GPU did not finish the benchmark frames: {e}"))?;
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let avg_ms = elapsed_ms / frames as f64;
+        let traced = renderer.render_size();
+        println!(
+            "Benchmark ({}x{}, {} RT + {}, {frames} frames) on {} [{}]:\n  Preset/quality : {} / {}, traced {}x{}\n  Shader compile : {:.1} ms\n  Avg frame time : {:.2} ms ({:.1} FPS)",
+            size.0,
+            size.1,
+            quality_title(quality),
+            renderer.active_upscaler().as_str(),
+            ctx.report.name,
+            ctx.report.backend,
+            preset_slug(preset),
+            quality_slug(quality),
+            traced.0,
+            traced.1,
+            renderer.shader_compile_ms,
+            avg_ms,
+            1000.0 / avg_ms.max(0.001)
+        );
+    }
+    if extra_sprites > 0 {
+        println!(
+            "  Extra sprites  : {extra_sprites} ({})",
+            if sprites_here { "all in the camera's cell" } else { "spread over every cell" }
+        );
+    }
+    if placed_decals > 0 {
+        println!("  Placed decals  : {} drawn", session.placed_decals().len() - renderer.dropped_placed_decals());
+    }
+    Ok(())
+}
+
+fn parse_bench_quality(v: &str) -> Result<RayQuality, String> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "off" => Ok(RayQuality::Off),
+        "low" => Ok(RayQuality::Low),
+        "high" => Ok(RayQuality::High),
+        "ultra" => Ok(RayQuality::Ultra),
+        other => Err(format!("unknown --quality '{other}' (expected off|low|high|ultra)")),
+    }
+}
+
+fn quality_title(q: RayQuality) -> &'static str {
+    match q {
+        RayQuality::Off => "Off",
+        RayQuality::Low => "Low",
+        RayQuality::High => "High",
+        RayQuality::Ultra => "Ultra",
+    }
+}
+
+fn quality_slug(q: RayQuality) -> &'static str {
+    match q {
+        RayQuality::Off => "off",
+        RayQuality::Low => "low",
+        RayQuality::High => "high",
+        RayQuality::Ultra => "ultra",
+    }
+}
+
+fn preset_slug(p: QualityPreset) -> &'static str {
+    match p {
+        QualityPreset::NativeAA => "native",
+        QualityPreset::Quality => "quality",
+        QualityPreset::Balanced => "balanced",
+        QualityPreset::Performance => "performance",
+        QualityPreset::UltraPerformance => "ultra-performance",
+    }
+}
+
+fn encode_bench_step(
+    ctx: &manifold_render::GpuContext,
+    renderer: &mut Renderer,
+    session: &mut GameSession,
+    out_view: &wgpu::TextureView,
+    extra_sprites: usize,
+    sprites_here: bool,
+    reset_history: bool,
+) {
+    let _ = session.step(&PlayerInput { look_yaw_delta: 0.01, ..PlayerInput::default() }, 1.0 / 60.0);
+    let (meshes, mut sprites) = session.build_visual_entities();
+    add_bench_sprites(session, &mut sprites, extra_sprites, sprites_here);
+    let dyn_lights = session.build_dynamic_lights();
+    let scene = FrameScene {
+        world: Some(&session.world),
+        camera: session.player.camera(&session.world),
+        flashlight: session.flashlight_state(),
+        sprites: &sprites,
+        meshes: Some(&meshes),
+        dynamic_lights: &dyn_lights,
+        sky: session.world.meta.sky,
+        fog_color: session.world.meta.fog_color,
+        fog_density: session.world.meta.fog_density,
+        light_color: session.world.meta.light_color,
+        time_secs: session.elapsed_secs,
+        post: session.post,
+        hud: Some(&session.hud),
+        hud_overlay_rgba: None,
+        hud_overlay_revision: None,
+        hud_overlay_dirty: None,
+        reset_history,
+        view_player: 0,
+    };
+    let mut enc = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("bench-enc") });
+    renderer.render_frame(&ctx.device, &ctx.queue, &mut enc, out_view, &scene);
+    ctx.queue.submit([enc.finish()]);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_bench_passes(
+    ctx: &manifold_render::GpuContext,
+    renderer: &mut Renderer,
+    session: &mut GameSession,
+    out_view: &wgpu::TextureView,
+    size: (u32, u32),
+    preset: QualityPreset,
+    quality: RayQuality,
+    warmup: u32,
+    frames: u32,
+    extra_sprites: usize,
+    sprites_here: bool,
+) -> Result<(), String> {
+    renderer.set_gpu_timing(true);
+    let mut wall_ms = Vec::with_capacity(frames as usize);
+    let mut build_ms = Vec::with_capacity(frames as usize);
+    let mut encode_ms = Vec::with_capacity(frames as usize);
+    let mut pass_samples = Vec::with_capacity(frames as usize);
+    let mut last_gpu_frame: Option<u64> = None;
+
+    let measured_end = warmup + frames;
+    let max_total = measured_end + 4;
+    let target_last_frame = u64::from(measured_end - 1);
+
+    for k in 0..max_total {
+        let t0 = Instant::now();
         let _ = session.step(&PlayerInput { look_yaw_delta: 0.01, ..PlayerInput::default() }, 1.0 / 60.0);
         let (meshes, mut sprites) = session.build_visual_entities();
-        add_bench_sprites(&session, &mut sprites, extra_sprites, sprites_here);
+        add_bench_sprites(session, &mut sprites, extra_sprites, sprites_here);
         let dyn_lights = session.build_dynamic_lights();
         let scene = FrameScene {
             world: Some(&session.world),
@@ -1027,37 +1289,79 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             hud_overlay_rgba: None,
             hud_overlay_revision: None,
             hud_overlay_dirty: None,
-            reset_history: f == 0,
+            reset_history: k == 0,
             view_player: 0,
         };
+        let t1 = Instant::now();
         let mut enc = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("bench-enc") });
-        renderer.render_frame(&ctx.device, &ctx.queue, &mut enc, &out_view, &scene);
+        renderer.render_frame(&ctx.device, &ctx.queue, &mut enc, out_view, &scene);
+        let t2 = Instant::now();
         ctx.queue.submit([enc.finish()]);
+        ctx.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| format!("GPU did not finish benchmark frame {k}: {e}"))?;
+        let t3 = Instant::now();
+
+        if k >= warmup && k < measured_end {
+            build_ms.push((t1 - t0).as_secs_f64() * 1000.0);
+            encode_ms.push((t2 - t1).as_secs_f64() * 1000.0);
+            wall_ms.push((t3 - t0).as_secs_f64() * 1000.0);
+        }
+        if let Some(p) = renderer.gpu_pass_ms()
+            && last_gpu_frame != Some(p.frame)
+        {
+            last_gpu_frame = Some(p.frame);
+            if p.frame >= u64::from(warmup) && p.frame < u64::from(measured_end) {
+                pass_samples.push(p);
+            }
+        }
+        if k + 1 >= measured_end && last_gpu_frame.is_some_and(|f| f >= target_last_frame) {
+            break;
+        }
     }
-    ctx.device
-        .poll(wgpu::PollType::wait_indefinitely())
-        .map_err(|e| format!("GPU did not finish the benchmark frames: {e}"))?;
-    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let avg_ms = elapsed_ms / frames as f64;
+
+    let traced = renderer.render_size();
+    let wall = MsStats::of(&wall_ms);
+    let build = MsStats::of(&build_ms);
+    let encode = MsStats::of(&encode_ms);
     println!(
-        "Benchmark ({}x{}, High RT + {}, {frames} frames) on {} [{}]:\n  Shader compile : {:.1} ms\n  Avg frame time : {:.2} ms ({:.1} FPS)",
-        size.0,
-        size.1,
-        renderer.active_upscaler().as_str(),
+        "Benchmark --passes on {} [{}]: output {}x{}, traced {}x{}, quality {}, preset {}, upscaler {}, {} frames after {} warm-up",
         ctx.report.name,
         ctx.report.backend,
-        renderer.shader_compile_ms,
-        avg_ms,
-        1000.0 / avg_ms.max(0.001)
+        size.0,
+        size.1,
+        traced.0,
+        traced.1,
+        quality_slug(quality),
+        preset_slug(preset),
+        renderer.active_upscaler().as_str(),
+        frames,
+        warmup
     );
-    if extra_sprites > 0 {
+    println!("  Shader compile : {:.1} ms", renderer.shader_compile_ms);
+    println!(
+        "  Wall frame     : median {:.2} ms  p90 {:.2} ms  (CPU + GPU, one frame at a time)",
+        wall.median, wall.p90
+    );
+    println!(
+        "  CPU build      : median {:.3} ms  p90 {:.3} ms  (simulation step, visual entities, lights)",
+        build.median, build.p90
+    );
+    println!("  CPU encode     : median {:.3} ms  p90 {:.3} ms  (render_frame)", encode.median, encode.p90);
+    if !pass_samples.is_empty() {
+        let sum = summarize_pass_timings(&pass_samples);
+        println!("  GPU passes     : {} of {} frames sampled", sum.frames, frames);
+        for (id, st) in &sum.passes {
+            println!("    {:<12} : median {:.3} ms  p90 {:.3} ms", id.name(), st.median, st.p90);
+        }
+        println!("    traced total : median {:.3} ms  p90 {:.3} ms", sum.traced.median, sum.traced.p90);
+        println!("    output total : median {:.3} ms  p90 {:.3} ms", sum.output.median, sum.output.p90);
+    } else if !renderer.gpu_timing_supported() {
+        println!("  GPU passes     : not measured (the adapter has no TIMESTAMP_QUERY)");
+    } else {
         println!(
-            "  Extra sprites  : {extra_sprites} ({})",
-            if sprites_here { "all in the camera's cell" } else { "spread over every cell" }
+            "  GPU passes     : not measured (no pass reported a timestamp; the wall time above includes all of them)"
         );
-    }
-    if placed_decals > 0 {
-        println!("  Placed decals  : {} drawn", session.placed_decals().len() - renderer.dropped_placed_decals());
     }
     Ok(())
 }

@@ -3,13 +3,20 @@
 //! Enables LLMs to inspect world topology, impossible overlaps, portals, lights, spawn, and exits
 //! even on zero-GPU headless CI machines!
 
-use manifold_assets::{AtlasImage, CpuMeshHit, MeshGpuFrame, cpu_ray_mesh_in_cell_textured, cpu_ray_view_model};
+use manifold_assets::{AtlasImage, CpuMeshHit, MeshGpuFrame, cpu_ray_mesh_in_cell_layers, cpu_ray_view_model_layers};
 use manifold_core::consts::EPS;
 use manifold_core::march::{Surf, march, snap_to_edge};
 use manifold_core::solid::{Tag, open_boundary_edge, ray_solid_at};
 use manifold_core::topo::{EDGE_A, EDGE_N, EDGE_T, pass_link, unfold_all, xf_of};
 use manifold_core::view::Camera;
 use manifold_core::world::{CellId, EdgeKind, World};
+
+/// Primary-ray range of the G-buffer pass in cells (`t_max` in `gbuffer.wgsl`), used by every
+/// CPU/GPU parity check.
+pub const PARITY_RANGE: f32 = 60.0;
+/// Portal crossings a primary ray may make (`MAX_RAY_STEPS` in `march.wgsl`), shared by the GPU walk,
+/// [`trace_primary_with_meshes`] and the parity checks.
+pub const PARITY_MAX_STEPS: u32 = 192;
 
 /// Render a top-down unfolded architectural map PNG centered on `root`.
 /// Non-Euclidean overlapping sheets render translucently so impossible loops and cone rooms are clearly visible!
@@ -150,17 +157,16 @@ pub struct CpuPrimaryHit {
     pub view_model: bool,
 }
 
-/// CPU twin of the G-buffer pass with mesh instances: first the view-model test in the camera's
-/// cell ([`cpu_ray_view_model`]: within `VIEW_MODEL_REACH`, through walls), then the cell walk
-/// of [`march`] with every cell's other mesh instances tested against its nearest surface
-/// ([`cpu_ray_mesh_in_cell_textured`]). `textures` is the mesh texture array (for alpha
-/// cutouts; `&[]` tests base alpha only). Open world boundaries (`flag::OPEN_BOUNDARY`) follow
-/// `march`: no slab on an unlinked `Wall` edge on the world's edge, sky (`12`) where the ray
-/// leaves through one (`open_boundary_edge`).
-pub fn trace_primary_with_meshes(
+/// [`trace_primary_with_meshes`] with the large texture array too (`large`: the registry's
+/// `large_mesh_textures`, indexed by the bits under `MESH_TEX_LARGE_BIT`), for alpha cut-outs on
+/// large-textured triangles. Layers are taken at full size: on a device that stores large layers
+/// reduced (`Renderer::large_mesh_texture_size() < LARGE_MESH_TEX_SIZE`) cut-out edges may differ.
+#[allow(clippy::too_many_arguments)]
+pub fn trace_primary_with_mesh_layers(
     world: &World,
     frame: &MeshGpuFrame,
     textures: &[Vec<u8>],
+    large: &[Vec<u8>],
     cell: CellId,
     o: [f32; 3],
     d: [f32; 3],
@@ -171,7 +177,7 @@ pub fn trace_primary_with_meshes(
     if (cell as usize) >= world.len() {
         return miss(cell, 0.0, 0);
     }
-    if let Some(h) = cpu_ray_view_model(frame, textures, cell, o, d) {
+    if let Some(h) = cpu_ray_view_model_layers(frame, textures, large, cell, o, d) {
         return CpuPrimaryHit { surf: SURF_MESH, cell, t: h.t, portal_steps: 0, mesh: Some(h), view_model: true };
     }
     let (mut cell, mut o, mut d) = (cell, o, d);
@@ -197,7 +203,7 @@ pub fn trace_primary_with_meshes(
         };
         let surface_t = (in_cell.surf != Surf::Miss).then_some(in_cell.t);
         let limit = surface_t.unwrap_or(t_exit).min(remaining.max(0.0));
-        if let Some(m) = cpu_ray_mesh_in_cell_textured(frame, textures, cell, o, d, limit) {
+        if let Some(m) = cpu_ray_mesh_in_cell_layers(frame, textures, large, cell, o, d, limit) {
             return CpuPrimaryHit {
                 surf: SURF_MESH,
                 cell,
@@ -217,7 +223,7 @@ pub fn trace_primary_with_meshes(
                 view_model: false,
             };
         }
-        if !t_exit.is_finite() || t_total + t_exit > t_max || steps >= 192 {
+        if !t_exit.is_finite() || t_total + t_exit > t_max || steps >= PARITY_MAX_STEPS {
             return miss(cell, t_max, steps);
         }
         t_total += t_exit;
@@ -261,6 +267,25 @@ pub fn trace_primary_with_meshes(
             };
         }
     }
+}
+
+/// CPU twin of the G-buffer pass with mesh instances: first the view-model test in the camera's
+/// cell ([`manifold_assets::cpu_ray_view_model`]: within `VIEW_MODEL_REACH`, through walls), then
+/// the cell walk of [`march`] with every cell's other mesh instances tested against its nearest
+/// surface ([`manifold_assets::cpu_ray_mesh_in_cell_textured`]). `textures` is the mesh texture
+/// array (for alpha cutouts; `&[]` tests base alpha only). Open world boundaries
+/// (`flag::OPEN_BOUNDARY`) follow `march`: no slab on an unlinked `Wall` edge on the world's edge,
+/// sky (`12`) where the ray leaves through one (`open_boundary_edge`).
+pub fn trace_primary_with_meshes(
+    world: &World,
+    frame: &MeshGpuFrame,
+    textures: &[Vec<u8>],
+    cell: CellId,
+    o: [f32; 3],
+    d: [f32; 3],
+    t_max: f32,
+) -> CpuPrimaryHit {
+    trace_primary_with_mesh_layers(world, frame, textures, &[], cell, o, d, t_max)
 }
 
 fn draw_line(img: &mut AtlasImage, mut x0: i32, mut y0: i32, x1: i32, y1: i32, col: [u8; 4]) {

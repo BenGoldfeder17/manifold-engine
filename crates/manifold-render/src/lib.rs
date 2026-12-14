@@ -34,9 +34,14 @@ pub mod shading;
 mod surface_params;
 #[doc(hidden)]
 pub mod test_support;
+mod timing;
 
 pub use debug_cpu::{CpuPrimaryHit, trace_primary_with_meshes};
+pub use debug_cpu::{PARITY_MAX_STEPS, PARITY_RANGE, trace_primary_with_mesh_layers};
 pub use readback::{GBufferReadback, GBufferSample, ResolvedReadback};
+pub use timing::{
+    GpuTimer, MsStats, PassId, PassSpan, PassSummary, PassTimings, TIMER_QUERY_COUNT, summarize_pass_timings,
+};
 
 pub use debug_cpu::{render_cpu_preview_png, render_unfolded_map_png};
 pub use device::{
@@ -45,10 +50,12 @@ pub use device::{
     create_headless_context_with_texture_layers, enumerate_adapters, request_adapter, request_adapter_with_policy,
     required_limits, texture_layers_to_request,
 };
+pub use device::{GPU_TIMESTAMPS_ENV, OPTIONAL_FEATURES, features_to_request, required_features};
 pub use env::{
     DEFAULT_PHYSICAL_EV100, EV100_UNITY, EnvUniforms, STYL_TO_NITS, ev100_to_exposure, gradient_sky_sh,
     sun_disc_radiance,
 };
+pub use manifold_upscale::UpscaleTimestamps;
 pub use manifold_upscale::{ActiveUpscaler, GpuVendor, QualityPreset, UpscaleMode};
 pub use shading::{
     CompileTimes, ShadingModel, denoise_shader_source, gbuffer_shader_source_for, light_shader_source_for,
@@ -652,6 +659,7 @@ pub fn post_shader_source() -> String {
 pub struct Renderer {
     pub config: RenderConfig,
     pub shader_compile_ms: f64,
+    timer: timing::GpuTimer,
     target_format: wgpu::TextureFormat,
     uniform_buf: wgpu::Buffer,
     post_uniform_buf: wgpu::Buffer,
@@ -1006,6 +1014,7 @@ impl Renderer {
         Self {
             config,
             shader_compile_ms,
+            timer: timing::GpuTimer::new(device, queue),
             target_format,
             uniform_buf,
             post_uniform_buf,
@@ -2022,6 +2031,7 @@ impl Renderer {
         let mut total = 0usize;
         let mut exact_matches = 0usize;
         let mut max_dist_diff = 0.0f32;
+        let mut mismatches = ParityMismatches::default();
 
         for py in 0..rh {
             let ny = 1.0 - ((py as f32 + 0.5) / rh as f32) * 2.0;
@@ -2030,7 +2040,7 @@ impl Renderer {
             for px in 0..rw {
                 let nx = ((px as f32 + 0.5) / rw as f32) * 2.0 - 1.0;
                 let dir = camera.ray(nx, ny, aspect);
-                let cpu_hit = march(world, camera.cell, camera.pos, dir, 60.0, 192);
+                let cpu_hit = march(world, camera.cell, camera.pos, dir, PARITY_RANGE, PARITY_MAX_STEPS);
 
                 let p_off = (px * 16) as usize;
                 let gpu_t = f32::from_le_bytes(p_row[p_off + 12..p_off + 16].try_into().unwrap());
@@ -2043,9 +2053,18 @@ impl Renderer {
                 let cpu_surf = surf_to_gpu_id(cpu_hit.surf);
                 total += 1;
                 let dt = (gpu_t - cpu_hit.t).abs();
-                if gpu_surf == cpu_surf && gpu_cell == cpu_hit.cell && dt < 0.02 {
+                if gpu_surf == cpu_surf && gpu_cell == cpu_hit.cell && dt < PARITY_DISTANCE_TOLERANCE {
                     exact_matches += 1;
                     max_dist_diff = max_dist_diff.max(dt);
+                } else {
+                    let kind = if gpu_surf != cpu_surf {
+                        ParityMismatchKind::Surface
+                    } else if gpu_cell != cpu_hit.cell {
+                        ParityMismatchKind::Cell
+                    } else {
+                        ParityMismatchKind::Distance
+                    };
+                    mismatches.add(kind, gpu_surf == GBufferSample::SURF_MISS);
                 }
             }
         }
@@ -2062,6 +2081,88 @@ impl Renderer {
             matching_pixels: exact_matches,
             agreement_ratio: if total > 0 { exact_matches as f64 / total as f64 } else { 1.0 },
             max_matched_distance_error: max_dist_diff,
+            mismatches,
+        }
+    }
+
+    /// Like [`Renderer::check_cpu_gpu_parity`] with the frame's meshes: renders `world` with
+    /// `meshes.frame` (unjittered: `UpscaleMode::Bilinear` and `DebugView::CellId` for the frame,
+    /// then restored), reads the G-buffer back and compares every pixel with
+    /// [`trace_primary_with_mesh_layers`] at `range` (use [`PARITY_RANGE`]; the G-buffer traces
+    /// 60 cells) and [`PARITY_MAX_STEPS`], by [`mesh_parity_mismatch`]. The caller uploads the
+    /// same texture layers to this renderer first. A frame larger than the device's buffers is
+    /// trimmed by the renderer (`dropped_mesh_instances() > 0`) and then disagrees on the dropped
+    /// instances: check that count.
+    pub fn check_cpu_gpu_parity_with_meshes(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        world: &World,
+        camera: Camera,
+        meshes: &ParityMeshes<'_>,
+        range: f32,
+    ) -> ParityReport {
+        let saved_mode = self.config.upscale_mode;
+        let saved_dbg = self.config.debug_view;
+        self.config.upscale_mode = UpscaleMode::Bilinear;
+        self.config.debug_view = DebugView::CellId;
+
+        let scene = FrameScene {
+            world: Some(world),
+            camera,
+            meshes: Some(meshes.frame),
+            reset_history: true,
+            ..FrameScene::default()
+        };
+        let _ = self.render_to_rgba8(device, queue, &scene);
+        self.config.upscale_mode = saved_mode;
+        self.config.debug_view = saved_dbg;
+
+        let g = self.read_gbuffer(device, queue).expect("targets allocated");
+        let (rw, rh) = (g.width, g.height);
+        let aspect = rw as f32 / rh as f32;
+        let mut total = 0usize;
+        let mut exact_matches = 0usize;
+        let mut max_dist_diff = 0.0f32;
+        let mut mismatches = ParityMismatches::default();
+
+        for py in 0..rh {
+            let ny = 1.0 - ((py as f32 + 0.5) / rh as f32) * 2.0;
+            for px in 0..rw {
+                let nx = ((px as f32 + 0.5) / rw as f32) * 2.0 - 1.0;
+                let dir = camera.ray(nx, ny, aspect);
+                let cpu = trace_primary_with_mesh_layers(
+                    world,
+                    meshes.frame,
+                    meshes.textures,
+                    meshes.large_textures,
+                    camera.cell,
+                    camera.pos,
+                    dir,
+                    range,
+                );
+                let gpu = g.at(px, py);
+                total += 1;
+                match mesh_parity_mismatch(&cpu, gpu, &g.instances, meshes.frame) {
+                    None => {
+                        exact_matches += 1;
+                        if cpu.surf != GBufferSample::SURF_MISS {
+                            max_dist_diff = max_dist_diff.max((cpu.t - gpu.t).abs());
+                        }
+                    }
+                    Some(kind) => mismatches.add(kind, gpu.surf == GBufferSample::SURF_MISS),
+                }
+            }
+        }
+
+        ParityReport {
+            width: rw,
+            height: rh,
+            total_pixels: total,
+            matching_pixels: exact_matches,
+            agreement_ratio: if total > 0 { exact_matches as f64 / total as f64 } else { 1.0 },
+            max_matched_distance_error: max_dist_diff,
+            mismatches,
         }
     }
 }
@@ -2074,6 +2175,113 @@ pub struct ParityReport {
     pub matching_pixels: usize,
     pub agreement_ratio: f64,
     pub max_matched_distance_error: f32,
+    #[serde(default)]
+    pub mismatches: ParityMismatches,
+}
+
+/// A mesh frame and the texture layers its triangles index, for
+/// [`Renderer::check_cpu_gpu_parity_with_meshes`].
+#[derive(Clone, Copy, Debug)]
+pub struct ParityMeshes<'a> {
+    pub frame: &'a MeshGpuFrame,
+    /// `AssetRegistry::mesh_textures` (also uploaded with `upload_mesh_textures`).
+    pub textures: &'a [Vec<u8>],
+    /// `AssetRegistry::large_mesh_textures` (also uploaded with `upload_large_mesh_textures`).
+    pub large_textures: &'a [Vec<u8>],
+}
+
+/// Why one pixel of a parity check disagrees: the first check, in this order, that fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParityMismatchKind {
+    Surface,
+    Cell,
+    Distance,
+    Instance,
+    Triangle,
+}
+
+/// Disagreeing pixels by kind (each counted once; the sum is `total_pixels - matching_pixels`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParityMismatches {
+    pub surface: usize,
+    /// Of `surface`: the GPU saw nothing (`SURF_MISS`) where the CPU hit a surface. Typical
+    /// cause: the G-buffer loop's iteration budget (384) ran out before the step limit or range
+    /// did.
+    pub gpu_miss: usize,
+    pub cell: usize,
+    pub distance: usize,
+    pub instance: usize,
+    pub triangle: usize,
+}
+
+impl ParityMismatches {
+    pub fn total(&self) -> usize {
+        self.surface + self.cell + self.distance + self.instance + self.triangle
+    }
+
+    pub fn add(&mut self, kind: ParityMismatchKind, gpu_missed: bool) {
+        match kind {
+            ParityMismatchKind::Surface => {
+                self.surface += 1;
+                if gpu_missed {
+                    self.gpu_miss += 1;
+                }
+            }
+            ParityMismatchKind::Cell => self.cell += 1,
+            ParityMismatchKind::Distance => self.distance += 1,
+            ParityMismatchKind::Instance => self.instance += 1,
+            ParityMismatchKind::Triangle => self.triangle += 1,
+        }
+    }
+}
+
+/// Distance tolerance of every parity check, in cells.
+pub const PARITY_DISTANCE_TOLERANCE: f32 = 0.02;
+
+/// Compare one pixel of the mesh-aware check. `cpu` from [`trace_primary_with_mesh_layers`];
+/// `gpu` from [`Renderer::read_gbuffer`]; `gpu_insts` = that readback's `instances` (the uploaded,
+/// cell-sorted list the G-buffer's instance ids index); `frame` = the frame `cpu` traced
+/// (`cpu.mesh.inst_idx` indexes its unsorted `instances`). `None` = the pixel agrees.
+pub fn mesh_parity_mismatch(
+    cpu: &CpuPrimaryHit,
+    gpu: &GBufferSample,
+    gpu_insts: &[GpuMeshInst],
+    frame: &MeshGpuFrame,
+) -> Option<ParityMismatchKind> {
+    if cpu.surf != gpu.surf {
+        return Some(ParityMismatchKind::Surface);
+    }
+    if cpu.surf == GBufferSample::SURF_MISS {
+        return None;
+    }
+    if (cpu.cell & 0xFFFF) != gpu.cell {
+        return Some(ParityMismatchKind::Cell);
+    }
+    if !cpu.t.is_finite() || !gpu.t.is_finite() || (cpu.t - gpu.t).abs() >= PARITY_DISTANCE_TOLERANCE {
+        return Some(ParityMismatchKind::Distance);
+    }
+    if cpu.surf == GBufferSample::SURF_MESH {
+        let Some((gi, rel_tri)) = gpu.mesh_hit() else {
+            return Some(ParityMismatchKind::Instance);
+        };
+        let Some(gpu_inst) = gpu_insts.get(gi as usize) else {
+            return Some(ParityMismatchKind::Instance);
+        };
+        let Some(cpu_mesh) = cpu.mesh.as_ref() else {
+            return Some(ParityMismatchKind::Instance);
+        };
+        let Some(cpu_inst) = frame.instances.get(cpu_mesh.inst_idx as usize) else {
+            return Some(ParityMismatchKind::Instance);
+        };
+        if bytemuck::bytes_of(gpu_inst) != bytemuck::bytes_of(cpu_inst) {
+            return Some(ParityMismatchKind::Instance);
+        }
+        if u64::from(rel_tri) + u64::from(gpu_inst.meta[3]) != u64::from(cpu_mesh.tri_idx) {
+            return Some(ParityMismatchKind::Triangle);
+        }
+    }
+    None
 }
 
 fn surf_to_gpu_id(s: Surf) -> u32 {

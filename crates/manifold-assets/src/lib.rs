@@ -34,9 +34,11 @@ pub mod mesh_catalog_ext;
 pub mod mesh_catalog_mega;
 pub mod mesh_material;
 pub mod mesh_texture;
+pub mod opacity_micromap;
 pub mod starter;
 pub mod starter_ext;
 pub mod starter_mega;
+pub mod tri_material_bits;
 
 pub use atlas::{
     AtlasImage, AtlasRect, DECAL_TILE, SPRITE_COLS, SPRITE_ROWS, SPRITE_TILE_H, SPRITE_TILE_W, decal_atlas,
@@ -71,6 +73,7 @@ pub use forge::{
     mesh_recipe_from_template, music_recipe_from_mood, parse_color, resolve_override_slot, sanitize_slug,
     sfx_recipe_from_preset, sobel_normal_from_heights, studio_preview_blueprint,
 };
+pub use gltf_mesh::PartSurface;
 pub use gltf_mesh::{
     AnimChannel, AnimationClip, ChannelValues, CoordSpace, ImportLimits, Interpolation, MESH_TEX_BYTES, MeshAsset,
     MeshNode, MeshPart, PartBuilder, builtin_cargo_crate, builtin_column_pillar, builtin_mesh_catalog,
@@ -96,6 +99,7 @@ pub use mesh_texture::{
     MESH_TEX_INDEX_MASK, MESH_TEX_LARGE_BIT, is_large_layer, layer_mip_chain, mip_chain, mip_level_count,
     resample_rgba_box,
 };
+pub use opacity_micromap::pack_opacity_micromap;
 pub use starter::LARGE_MESH_TEXTURE_LAYERS;
 pub use starter::{
     AssetManifest, AssetRegistry, BASELINE_TEXTURE_LAYERS, BakedAssetSummary, CustomSlotMeta, EnvironmentPreset,
@@ -112,6 +116,7 @@ pub use starter_mega::{
     mega_environment_presets, mega_npc_templates, starter_physics_proving_grounds_blueprint,
     starter_zen_garden_blueprint,
 };
+pub use tri_material_bits::pack_material_bits;
 
 #[cfg(test)]
 mod tests {

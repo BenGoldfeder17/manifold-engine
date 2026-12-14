@@ -99,6 +99,52 @@ fn encode_oct_normal(n: vec3<f32>) -> vec2<f32> {
   return p;
 }
 
+// A primary hit as the G-buffer stores it, for `hit_motion`.
+struct MotionHit {
+  surf: u32,        // SURF_* (SURF_MISS when nothing was hit within range)
+  view_model: bool, // a view-model hit: it moves with the camera
+  t: f32,           // distance along the portal-unfolded primary ray
+  cell: u32,        // hit cell
+  pos: vec3<f32>,   // hit position in the hit cell's chart
+  inst: u32,        // SURF_MESH: index into mesh_insts; otherwise 0
+  tri: u32,         // SURF_MESH: triangle counted from the instance's first; otherwise 0
+  chart_e1: vec2<f32>, // the camera chart's x axis in the hit cell's chart (`basis_e1`)
+  chart_flip: bool,    // the hit chart is mirrored relative to the camera's (`mirrored != start_mirrored`)
+}
+
+// Motion vector `prev_uv - cur_uv` (UV units) of a primary hit, measured from the jittered sample
+// `sample_px` of a `rw` x `rh` target: VIEW_MODEL_MOTION on a view model, 16 when the point was
+// behind the previous camera, 0 without a previous camera. Every other surface (cell surfaces,
+// meshes, sky, misses) is reprojected as a static point of the camera's unfolded chart.
+// `chart_e1` and `chart_flip` let a dynamic-mesh branch turn a displacement from the hit cell's
+// chart into the camera chart without changing the call site.
+fn hit_motion(h: MotionHit, primary_dir: vec3<f32>, sample_px: vec2<f32>, rw: f32, rh: f32) -> vec2<f32> {
+  // Portal-unfolded reprojection motion vector (`prev_uv - cur_uv` in UV [0..1] units):
+  // In unfolded start-cell Euclidean chart, the hit lies directly at `cam_pos + primary_dir * h.t`!
+  // A view model moves with the camera: it has no motion. It is written as VIEW_MODEL_MOTION,
+  // which the resolve pass recognises and hands to the upscaler as zero motion at depth 0.
+  var mv = select(vec2<f32>(0.0, 0.0), vec2<f32>(VIEW_MODEL_MOTION), h.view_model);
+  if (u.prev_up_valid.w > 0.5 && !h.view_model) {
+    let unfolded_hit = u.cam_pos_tan.xyz + primary_dir * h.t;
+    let rel = unfolded_hit - u.prev_pos_tan.xyz;
+    let pz = dot(rel, u.prev_fwd_aspect.xyz);
+    if (pz > 1.0e-3) {
+      let ptan = max(u.prev_pos_tan.w, 1.0e-4);
+      let pasp = max(u.prev_fwd_aspect.w, 1.0e-4);
+      let p_ndc_x = dot(rel, u.prev_right.xyz) / (pz * ptan * pasp);
+      let p_ndc_y = dot(rel, u.prev_up_valid.xyz) / (pz * ptan);
+      let prev_uv = vec2<f32>(0.5 * (p_ndc_x + 1.0), 0.5 * (1.0 - p_ndc_y));
+      // Measure from the jittered sample position so the vector carries no jitter
+      // (a static camera gives exactly zero motion).
+      let cur_uv = sample_px / vec2<f32>(rw, rh);
+      mv = prev_uv - cur_uv;
+    } else {
+      mv = vec2<f32>(16.0, 16.0);
+    }
+  }
+  return mv;
+}
+
 @fragment
 fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
   let rw = max(u.res_info.x, 1.0);
@@ -201,7 +247,7 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
         let is_vm = (inst.inst_info.z & INST_FLAG_VIEWMODEL) != 0u;
         if (inst.cell != cell || (vm_phase && !is_vm)) { scan_done = true; break; }
         inst_cursor = inst_cursor + 1u;
-        if (is_vm == vm_phase && ray_aabb_overlap(o, d, inst.cell_aabb_min, inst.cell_aabb_max, cur_step.best_t)) {
+        if (is_vm == vm_phase && inst_passes_filter(inst, JOB_KIND_PRIMARY) && ray_aabb_overlap(o, d, inst.cell_aabb_min, inst.cell_aabb_max, cur_step.best_t)) {
           active_inst = idx;
           bvh_node = inst.bvh_root;
           local_o = vec3<f32>(
@@ -255,7 +301,7 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
           let tri_idx = first_tri + ti;
           let tri = mesh_tris[tri_idx];
           let th = ray_tri_hit(local_o, local_d, tri.v0, tri.e1, tri.e2, cur_step.best_t);
-          if (th.x > 0.0 && !mesh_tri_cut_out(tri, th.y, th.z)) {
+          if (th.x > 0.0 && leaf_accept(tri, th.yz, JOB_KIND_PRIMARY)) {
             cur_step.best_t = th.x;
             cur_step.hit_inside = true;
             cur_step.surf = SURF_MESH;
@@ -326,29 +372,17 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
     state = WALK_CELL;
   }
 
-  // Portal-unfolded reprojection motion vector (`prev_uv - cur_uv` in UV [0..1] units):
-  // In unfolded start-cell Euclidean chart, the hit lies directly at `cam_pos + primary_dir * hit_t`!
-  // A view model moves with the camera: it has no motion. It is written as VIEW_MODEL_MOTION,
-  // which the resolve pass recognises and hands to the upscaler as zero motion at depth 0.
-  var mv = select(vec2<f32>(0.0, 0.0), vec2<f32>(VIEW_MODEL_MOTION), hit_vm);
-  if (u.prev_up_valid.w > 0.5 && !hit_vm) {
-    let unfolded_hit = u.cam_pos_tan.xyz + primary_dir * hit_t;
-    let rel = unfolded_hit - u.prev_pos_tan.xyz;
-    let pz = dot(rel, u.prev_fwd_aspect.xyz);
-    if (pz > 1.0e-3) {
-      let ptan = max(u.prev_pos_tan.w, 1.0e-4);
-      let pasp = max(u.prev_fwd_aspect.w, 1.0e-4);
-      let p_ndc_x = dot(rel, u.prev_right.xyz) / (pz * ptan * pasp);
-      let p_ndc_y = dot(rel, u.prev_up_valid.xyz) / (pz * ptan);
-      let prev_uv = vec2<f32>(0.5 * (p_ndc_x + 1.0), 0.5 * (1.0 - p_ndc_y));
-      // Measure from the jittered sample position so the vector carries no jitter
-      // (a static camera gives exactly zero motion).
-      let cur_uv = sample_px / vec2<f32>(rw, rh);
-      mv = prev_uv - cur_uv;
-    } else {
-      mv = vec2<f32>(16.0, 16.0);
-    }
-  }
+  // Motion of the hit (see hit_motion).
+  let mesh_hit = hit_surf == SURF_MESH;
+  let mv = hit_motion(
+    MotionHit(
+      hit_surf, hit_vm, hit_t, hit_cell, hit_pos,
+      select(0u, hit_index | ((hit_extra & 0xFFu) << 8u), mesh_hit),
+      select(0u, hit_part | (((hit_extra >> 8u) & 0x7FFu) << 8u), mesh_hit),
+      basis_e1, mirrored != start_mirrored,
+    ),
+    primary_dir, sample_px, rw, rh,
+  );
 
   let rot_vec = select(basis_e1, -basis_e1, mirrored != start_mirrored);
   var rot_code: u32 = 0u;

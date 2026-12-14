@@ -134,6 +134,33 @@ pub fn required_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
     limits
 }
 
+/// Environment variable that turns optional GPU features off for testing the fallbacks:
+/// `MANIFOLD_GPU_TIMESTAMPS=off` stops [`required_features`] asking for `TIMESTAMP_QUERY`.
+pub const GPU_TIMESTAMPS_ENV: &str = "MANIFOLD_GPU_TIMESTAMPS";
+
+/// Optional features the engine uses when an adapter offers them. None of them is ever required.
+pub const OPTIONAL_FEATURES: wgpu::Features = wgpu::Features::TIMESTAMP_QUERY;
+
+/// Features to request from an adapter offering `adapter_features`: the [`OPTIONAL_FEATURES`] it
+/// has, minus `TIMESTAMP_QUERY` when `timestamps_env` (the value of [`GPU_TIMESTAMPS_ENV`]) is
+/// `off`, `0` or `false` (case-insensitive, trimmed). Pure, for tests.
+pub fn features_to_request(adapter_features: wgpu::Features, timestamps_env: Option<&str>) -> wgpu::Features {
+    let mut features = adapter_features & OPTIONAL_FEATURES;
+    if let Some(val) = timestamps_env
+        && matches!(val.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false")
+    {
+        features.remove(wgpu::Features::TIMESTAMP_QUERY);
+    }
+    features
+}
+
+/// Features the renderer requests on `adapter` (every device-request site uses this):
+/// `features_to_request(adapter.features(), env)`.
+pub fn required_features(adapter: &wgpu::Adapter) -> wgpu::Features {
+    let env = std::env::var(GPU_TIMESTAMPS_ENV).ok();
+    features_to_request(adapter.features(), env.as_deref())
+}
+
 /// Environment variable that chooses the [`SoftwareGpuPolicy`]: `allow` or `force`.
 pub const SOFTWARE_GPU_ENV: &str = "MANIFOLD_SOFTWARE_GPU";
 
@@ -279,7 +306,7 @@ fn create_headless_context_with_caps(
 
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("manifold-gpu-device"),
-        required_features: wgpu::Features::empty(),
+        required_features: required_features(&adapter),
         required_limits: limits,
         experimental_features: wgpu::ExperimentalFeatures::disabled(),
         memory_hints: wgpu::MemoryHints::Performance,
@@ -319,5 +346,16 @@ mod tests {
         ] {
             assert!(check_adapter_kind("gpu", kind, SoftwareGpuPolicy::Refuse).is_ok());
         }
+    }
+
+    #[test]
+    fn features_to_request_respects_adapter_and_env() {
+        let offered = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::SHADER_F16;
+        assert_eq!(features_to_request(offered, None), wgpu::Features::TIMESTAMP_QUERY);
+        assert_eq!(features_to_request(wgpu::Features::empty(), None), wgpu::Features::empty());
+        for off in [" OFF ", "0", "false", "False"] {
+            assert_eq!(features_to_request(offered, Some(off)), wgpu::Features::empty());
+        }
+        assert_eq!(features_to_request(offered, Some("on")), wgpu::Features::TIMESTAMP_QUERY);
     }
 }
