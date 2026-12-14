@@ -29,13 +29,16 @@ pub mod calibration;
 pub mod cover;
 pub mod geom;
 pub mod gltf_writer;
+pub mod layouts;
 pub mod manifest;
 pub mod maps;
 pub mod noise;
 pub mod rock;
+pub mod scale;
 pub mod spheres;
 pub mod surfaces;
 pub mod trees;
+pub mod variants;
 
 use manifest::KitManifest;
 use manifold_core::Rng;
@@ -65,11 +68,21 @@ pub enum KitGroup {
     Surfaces,
     Trees,
     Cover,
+    Scale,
+    Variants,
 }
 
 impl KitGroup {
     /// Every group in generation order.
-    pub const ALL: &'static [KitGroup] = &[Self::Calibration, Self::Rock, Self::Surfaces, Self::Trees, Self::Cover];
+    pub const ALL: &'static [KitGroup] = &[
+        Self::Calibration,
+        Self::Rock,
+        Self::Surfaces,
+        Self::Trees,
+        Self::Cover,
+        Self::Scale,
+        Self::Variants,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -78,6 +91,8 @@ impl KitGroup {
             Self::Surfaces => "surfaces",
             Self::Trees => "trees",
             Self::Cover => "cover",
+            Self::Scale => "scale",
+            Self::Variants => "variants",
         }
     }
 
@@ -88,6 +103,8 @@ impl KitGroup {
             "surfaces" => Some(Self::Surfaces),
             "trees" => Some(Self::Trees),
             "cover" => Some(Self::Cover),
+            "scale" => Some(Self::Scale),
+            "variants" => Some(Self::Variants),
             _ => None,
         }
     }
@@ -100,6 +117,8 @@ impl KitGroup {
             Self::Surfaces => 0x5E75,
             Self::Trees => 0x7EE5,
             Self::Cover => 0xC0FE,
+            Self::Scale => 0x5CA1,
+            Self::Variants => 0x7A21,
         }
     }
 }
@@ -206,6 +225,7 @@ pub fn generate_into(opts: &KitOptions, sink: &mut dyn KitSink) -> Result<KitMan
         generator: format!("manifold-engine realism kit {}", env!("CARGO_PKG_VERSION")),
         meshes: Vec::new(),
         surfaces: Vec::new(),
+        layouts: Vec::new(),
         references: Vec::new(),
     };
 
@@ -234,6 +254,15 @@ pub fn generate_into(opts: &KitOptions, sink: &mut dyn KitSink) -> Result<KitMan
             KitGroup::Cover => {
                 let meshes = cover::generate_cover(opts, sink)?;
                 manifest.meshes.extend(meshes);
+            }
+            KitGroup::Scale => {
+                let (meshes, layouts) = scale::generate_scale(opts, sink)?;
+                manifest.meshes.extend(meshes);
+                manifest.layouts.extend(layouts);
+            }
+            KitGroup::Variants => {
+                let variants = variants::generate_variants(opts, sink)?;
+                manifest.surfaces.extend(variants);
             }
         }
     }

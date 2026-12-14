@@ -99,6 +99,41 @@ impl RockParams {
         }
     }
 
+    /// Large rock (`1,200,500` triangles in Full, above `MAX_MESH_TRIS` for split testing):
+    /// Full = 245 subdivisions / 2048 maps; Quick = 24 / 128; radius 1.5, squash (1.5, 1.1, 0.75).
+    pub fn rock_large(profile: KitProfile, seed: u32) -> Self {
+        let (subdivisions, map_size) = match profile {
+            KitProfile::Full => (245, 2048),
+            KitProfile::Quick => (24, 128),
+        };
+        Self {
+            name: "kit_rock_large",
+            subdivisions,
+            radius_m: 1.5,
+            squash: [1.5, 1.1, 0.75],
+            map_size,
+            amplitude: 0.16,
+            gain: 0.5,
+            f0: 1.6,
+            seed,
+        }
+    }
+
+    /// Additional 300k-class rock variants `'b'`, `'c'`, `'d'`.
+    pub fn rock_variant(profile: KitProfile, which: char, seed: u32) -> Self {
+        let (subdivisions, map_size) = match profile {
+            KitProfile::Full => (122, 2048),
+            KitProfile::Quick => (12, 128),
+        };
+        let (name, radius_m, squash, amplitude) = match which {
+            'b' | 'B' => ("kit_rock_b", 0.5_f32, [1.2_f32, 1.0, 0.8], 0.18_f32),
+            'c' | 'C' => ("kit_rock_c", 0.9, [1.6, 0.9, 0.6], 0.14),
+            'd' | 'D' => ("kit_rock_d", 1.1, [1.1, 1.1, 0.9], 0.20),
+            _ => ("kit_rock_b", 0.5, [1.2, 1.0, 0.8], 0.18),
+        };
+        Self { name, subdivisions, radius_m, squash, map_size, amplitude, gain: 0.5, f0: 1.6, seed }
+    }
+
     /// Exact triangle count: `20 * subdivisions^2`.
     pub fn triangle_count(&self) -> u64 {
         let n = u64::from(self.subdivisions);

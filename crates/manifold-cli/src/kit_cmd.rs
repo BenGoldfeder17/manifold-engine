@@ -84,8 +84,18 @@ pub fn cmd_realism_kit(args: &[String]) -> Result<(), String> {
     for m in &manifest.meshes {
         println!("  {:<32} {:>8} tris  {}", m.name, m.triangles, m.file);
     }
+    for l in &manifest.layouts {
+        println!("  {:<32} {:>8} inst  {} ({} unique tris)", l.name, l.placements, l.file, l.unique_triangles);
+    }
     for r in &manifest.references {
         println!("  {:<32} {:>13}  {}", r.name, "reference", r.file);
+    }
+    let variants: Vec<_> = manifest.surfaces.iter().filter(|s| s.variant_of.is_some()).collect();
+    if !variants.is_empty() {
+        let px = variants[0].size_px;
+        let gpu_bytes: u64 = variants.iter().map(|s| 3u64 * u64::from(s.size_px) * u64::from(s.size_px) * 4).sum();
+        let gib = gpu_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        println!("  {} variants x 3 maps at {} = {:.1} GiB of RGBA8 on the GPU before mips", variants.len(), px, gib);
     }
     println!(
         "wrote {} files, {:.1} MB, in {:.2} s into {}",

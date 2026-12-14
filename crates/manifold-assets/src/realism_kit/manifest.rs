@@ -16,6 +16,8 @@ pub struct KitManifest {
     #[serde(default)]
     pub surfaces: Vec<KitSurfaceEntry>,
     #[serde(default)]
+    pub layouts: Vec<KitLayoutEntry>,
+    #[serde(default)]
     pub references: Vec<KitFileEntry>,
 }
 
@@ -38,6 +40,10 @@ impl KitManifest {
 
     pub fn surface(&self, name: &str) -> Option<&KitSurfaceEntry> {
         self.surfaces.iter().find(|s| s.name == name)
+    }
+
+    pub fn layout(&self, name: &str) -> Option<&KitLayoutEntry> {
+        self.layouts.iter().find(|l| l.name == name)
     }
 }
 
@@ -98,6 +104,22 @@ pub struct KitSurfaceEntry {
     pub tags: Vec<String>,
     #[serde(default)]
     pub facts: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub notes: String,
+}
+
+/// Manifest entry describing one generated TOML placement layout.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct KitLayoutEntry {
+    pub name: String,
+    pub group: String,
+    pub file: String,
+    pub placements: u64,
+    pub trees: u64,
+    pub cover: u64,
+    pub meshes: Vec<String>,
+    pub unique_triangles: u64,
+    pub instanced_triangles: u64,
     #[serde(default)]
     pub notes: String,
 }
