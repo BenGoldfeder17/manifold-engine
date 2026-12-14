@@ -135,7 +135,7 @@ fn fs_resolve(@builtin(position) frag: vec4<f32>) -> ResolveOut {
   var denoised_diff = diff0;
   var denoised_spec = spec_em0;
   var ss_ao = 1.0;
-  if (hit_surf >= 2u && hit_surf != 12u && u.mode_flags.x > 0u) {
+  if (!PHYSICAL && hit_surf >= 2u && hit_surf != 12u && u.mode_flags.x > 0u) {
     var sum_d = diff0;
     var sum_w = 1.0;
     var sum_s = spec_em0;
@@ -206,6 +206,11 @@ fn fs_resolve(@builtin(position) frag: vec4<f32>) -> ResolveOut {
       default { dbg = vec3<f32>(1.0 - depth_out); }
     }
     out.hdr_color = vec4<f32>(dbg, 1.0);
+    return out;
+  }
+
+  if (PHYSICAL) {
+    out.hdr_color = resolve_phys_color(ip, ray_dir, ids, hit_t);
     return out;
   }
 

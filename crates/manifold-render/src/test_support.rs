@@ -75,8 +75,67 @@ pub fn read_resolved_linear(ctx: &GpuContext, renderer: &Renderer) -> Vec<[f32; 
     let Some((raw, _, _)) = read_resolved_raw(renderer, &ctx.device, &ctx.queue) else {
         return Vec::new();
     };
+    decode_rgba16f(&raw)
+}
+
+fn decode_rgba16f(raw: &[u8]) -> Vec<[f32; 4]> {
     let f16_at = |b: &[u8], o: usize| readback::f16_to_f32(u16::from_le_bytes(b[o..o + 2].try_into().unwrap()));
     raw.as_chunks::<8>().0.iter().map(|px| [f16_at(px, 0), f16_at(px, 2), f16_at(px, 4), f16_at(px, 6)]).collect()
+}
+
+fn decode_rgba8_unorm(raw: &[u8]) -> Vec<[f32; 4]> {
+    raw.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|px| {
+            [
+                px[0] as f32 / 255.0,
+                px[1] as f32 / 255.0,
+                px[2] as f32 / 255.0,
+                px[3] as f32 / 255.0,
+            ]
+        })
+        .collect()
+}
+
+/// The light pass's raw targets of the last frame, traced size, row-major, as `f32` RGBA
+/// (`albedo_rough` as unorm `/ 255`). `aux` and `sun_term` are `None` in stylised mode.
+pub struct LightTargets {
+    pub width: u32,
+    pub height: u32,
+    pub diff: Vec<[f32; 4]>,
+    pub spec: Vec<[f32; 4]>,
+    pub albedo_rough: Vec<[f32; 4]>,
+    pub aux: Option<Vec<[f32; 4]>>,
+    pub sun_term: Option<Vec<[f32; 4]>>,
+}
+
+/// Read back the light pass's raw targets of the last rendered frame (empty before the first frame).
+pub fn read_light_targets(ctx: &GpuContext, renderer: &Renderer) -> LightTargets {
+    let Some(targets) = renderer.targets.as_ref() else {
+        return LightTargets {
+            width: 0,
+            height: 0,
+            diff: Vec::new(),
+            spec: Vec::new(),
+            albedo_rough: Vec::new(),
+            aux: None,
+            sun_term: None,
+        };
+    };
+    let (w, h) = targets.render_size;
+    let diff = decode_rgba16f(&readback::read_texture(&ctx.device, &ctx.queue, &targets.diff_irrad, w, h, 8));
+    let spec = decode_rgba16f(&readback::read_texture(&ctx.device, &ctx.queue, &targets.spec_em, w, h, 8));
+    let albedo_rough =
+        decode_rgba8_unorm(&readback::read_texture(&ctx.device, &ctx.queue, &targets.albedo_rough, w, h, 4));
+    let (aux, sun_term) = match &targets.physical {
+        Some(pt) => (
+            Some(decode_rgba16f(&readback::read_texture(&ctx.device, &ctx.queue, &pt.aux, w, h, 8))),
+            Some(decode_rgba16f(&readback::read_texture(&ctx.device, &ctx.queue, &pt.sun_term, w, h, 8))),
+        ),
+        None => (None, None),
+    };
+    LightTargets { width: w, height: h, diff, spec, albedo_rough, aux, sun_term }
 }
 
 /// Mean of `0.2126 r + 0.7152 g + 0.0722 b` over `px` (`0.0` for an empty slice; non-finite

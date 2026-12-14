@@ -50,6 +50,8 @@ pub use shading::{
     CompileTimes, ShadingModel, denoise_shader_source, gbuffer_shader_source_for, light_shader_source_for,
     physical_mode_support, physical_mode_support_for_flags, probe_shader_source, resolve_shader_source_for,
 };
+#[doc(hidden)]
+pub use shading::{pack_aux_alpha, pack_diff_alpha, unpack_aux_alpha, unpack_diff_alpha};
 
 use bytemuck::{Pod, Zeroable};
 use manifold_assets::INST_FLAG_VIEWMODEL;
@@ -477,9 +479,13 @@ struct RenderTargets {
     g_ids_view: wgpu::TextureView,
     g_norm_mot: wgpu::Texture,
     g_norm_mot_view: wgpu::TextureView,
+    diff_irrad: wgpu::Texture,
     diff_irrad_view: wgpu::TextureView,
+    spec_em: wgpu::Texture,
     spec_em_view: wgpu::TextureView,
+    albedo_rough: wgpu::Texture,
     albedo_rough_view: wgpu::TextureView,
+    physical: Option<shading::PhysicalTargets>,
     resolved_hdr: wgpu::Texture,
     resolved_hdr_view: wgpu::TextureView,
     dlss_depth: wgpu::Texture,
@@ -496,7 +502,7 @@ struct RenderTargets {
 }
 
 impl RenderTargets {
-    fn new(device: &wgpu::Device, render_size: (u32, u32), output_size: (u32, u32)) -> Self {
+    fn new(device: &wgpu::Device, render_size: (u32, u32), output_size: (u32, u32), physical: bool) -> Self {
         let rw = render_size.0.max(1);
         let rh = render_size.1.max(1);
         let ow = output_size.0.max(1);
@@ -528,12 +534,13 @@ impl RenderTargets {
             wgpu::TextureFormat::Rgba16Float,
             wgpu::TextureUsages::COPY_SRC, // `Renderer::read_gbuffer`
         );
-        let (_diff_tex, diff_irrad_view) =
-            mk("manifold-diff-irrad", rw, rh, wgpu::TextureFormat::Rgba16Float, wgpu::TextureUsages::empty());
-        let (_spec_tex, spec_em_view) =
-            mk("manifold-spec-em", rw, rh, wgpu::TextureFormat::Rgba16Float, wgpu::TextureUsages::empty());
-        let (_alb_tex, albedo_rough_view) =
-            mk("manifold-albedo-rough", rw, rh, wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureUsages::empty());
+        let (diff_irrad, diff_irrad_view) =
+            mk("manifold-diff-irrad", rw, rh, wgpu::TextureFormat::Rgba16Float, wgpu::TextureUsages::COPY_SRC);
+        let (spec_em, spec_em_view) =
+            mk("manifold-spec-em", rw, rh, wgpu::TextureFormat::Rgba16Float, wgpu::TextureUsages::COPY_SRC);
+        let (albedo_rough, albedo_rough_view) =
+            mk("manifold-albedo-rough", rw, rh, wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureUsages::COPY_SRC);
+        let physical = physical.then(|| shading::PhysicalTargets::new(device, (rw, rh)));
         let (resolved_hdr, resolved_hdr_view) =
             mk("manifold-resolved-hdr", rw, rh, wgpu::TextureFormat::Rgba16Float, wgpu::TextureUsages::COPY_SRC);
         let (dlss_depth, dlss_depth_view) = mk(
@@ -579,9 +586,13 @@ impl RenderTargets {
             g_ids_view,
             g_norm_mot,
             g_norm_mot_view,
+            diff_irrad,
             diff_irrad_view,
+            spec_em,
             spec_em_view,
+            albedo_rough,
             albedo_rough_view,
+            physical,
             resolved_hdr,
             resolved_hdr_view,
             dlss_depth,
@@ -808,16 +819,7 @@ impl Renderer {
 
         let resolve_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("manifold-resolve-bgl"),
-            entries: &[
-                uniform_entry(0),
-                tex_float_entry(1, false),
-                tex_uint_entry(2),
-                tex_float_entry(3, false),
-                tex_float_entry(4, false),
-                tex_float_entry(5, false),
-                tex_float_entry(6, false),
-                storage_ro_entry(7),
-            ],
+            entries: &shading::resolve_layout_entries(ShadingModel::Stylised),
         });
         let resolve_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("manifold-resolve-pl"),
@@ -1776,13 +1778,18 @@ impl Renderer {
                 Some(color_target(wgpu::TextureFormat::Rgba16Float)),
                 Some(color_target(wgpu::TextureFormat::Rgba16Float)),
                 Some(color_target(wgpu::TextureFormat::Rgba8Unorm)),
+                Some(color_target(wgpu::TextureFormat::Rgba16Float)),
             ],
             "manifold-light-phys-pipe",
         );
 
+        let resolve_bgl_phys = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("manifold-resolve-phys-bgl"),
+            entries: &shading::resolve_layout_entries(ShadingModel::Physical),
+        });
         let resolve_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("manifold-resolve-phys-pl"),
-            bind_group_layouts: &[Some(&self.resolve_bgl)],
+            bind_group_layouts: &[Some(&resolve_bgl_phys)],
             immediate_size: 0,
         });
         let resolve_pipe = shading::resolve_pipeline(device, &resolve_pl, &resolve_sm, "manifold-resolve-phys-pipe");
@@ -1803,8 +1810,13 @@ impl Renderer {
         }
         let total_ms = physical_naga_ms + physical_pipeline_ms;
 
-        self.physical =
-            Some(shading::PhysicalPipelines { gbuf_pipe, light_bgl: light_bgl_phys, light_pipe, resolve_pipe });
+        self.physical = Some(shading::PhysicalPipelines {
+            gbuf_pipe,
+            light_bgl: light_bgl_phys,
+            light_pipe,
+            resolve_bgl: resolve_bgl_phys,
+            resolve_pipe,
+        });
         self.compile_times.physical_naga_ms = Some(physical_naga_ms);
         self.compile_times.physical_pipeline_ms = Some(physical_pipeline_ms);
         Ok(total_ms)

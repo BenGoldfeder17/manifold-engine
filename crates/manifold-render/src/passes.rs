@@ -98,8 +98,12 @@ impl Renderer {
         // 1. Sizes and render targets.
         let out_sz = (self.config.output_size.0.max(1), self.config.output_size.1.max(1));
         let render_sz = self.planned_render_size(out_sz);
-        if self.targets.as_ref().is_none_or(|t| t.render_size != render_sz || t.output_size != out_sz) {
-            self.targets = Some(RenderTargets::new(device, render_sz, out_sz));
+        if self
+            .targets
+            .as_ref()
+            .is_none_or(|t| t.render_size != render_sz || t.output_size != out_sz || t.physical.is_some() != phys)
+        {
+            self.targets = Some(RenderTargets::new(device, render_sz, out_sz, phys));
             self.prev_camera = None;
         }
 
@@ -614,118 +618,181 @@ impl Renderer {
             wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::Sampler(&self.mesh_sampler) },
             wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::TextureView(&self.large_tex_view) },
         ];
-        let (layout, pipe) = match ctx.shading {
-            ShadingModel::Physical => {
-                let p = self.physical.as_ref().unwrap();
-                entries.extend([
-                    wgpu::BindGroupEntry { binding: 20, resource: ctx.env.buffer().as_entire_binding() },
-                    wgpu::BindGroupEntry {
-                        binding: 21,
-                        resource: wgpu::BindingResource::TextureView(self.blue_noise.view()),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 22,
-                        resource: wgpu::BindingResource::TextureView(&self.huge_tex_view),
-                    },
-                    wgpu::BindGroupEntry { binding: 23, resource: self.mesh_materials.buffer().as_entire_binding() },
-                    wgpu::BindGroupEntry {
-                        binding: 24,
-                        resource: wgpu::BindingResource::TextureView(self.environment.view()),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 25,
-                        resource: wgpu::BindingResource::Sampler(self.environment.sampler()),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 26,
-                        resource: wgpu::BindingResource::TextureView(self.probes.atlas_view()),
-                    },
-                    wgpu::BindGroupEntry { binding: 27, resource: self.light_profiles.buffer().as_entire_binding() },
-                    wgpu::BindGroupEntry {
-                        binding: 28,
-                        resource: wgpu::BindingResource::Sampler(&self.default_filtering_sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 29,
-                        resource: wgpu::BindingResource::TextureView(self.cell_runs.view()),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 30,
-                        resource: wgpu::BindingResource::TextureView(&self.default_texture_view),
-                    },
-                ]);
-                (&p.light_bgl, &p.light_pipe)
-            }
-            ShadingModel::Stylised => {
-                entries.extend([
-                    wgpu::BindGroupEntry {
-                        binding: 22,
-                        resource: wgpu::BindingResource::TextureView(&self.huge_tex_view),
-                    },
-                    wgpu::BindGroupEntry { binding: 23, resource: self.mesh_materials.buffer().as_entire_binding() },
-                    wgpu::BindGroupEntry {
-                        binding: 29,
-                        resource: wgpu::BindingResource::TextureView(self.cell_runs.view()),
-                    },
-                ]);
-                (&self.light_bgl, &self.light_pipe)
-            }
-        };
-        let light_bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("manifold-light-bg"),
-            layout,
-            entries: &entries,
-        });
-        let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("manifold-pass-light"),
-            color_attachments: &[
-                Some(clear_att(&ctx.targets.diff_irrad_view)),
-                Some(clear_att(&ctx.targets.spec_em_view)),
-                Some(clear_att(&ctx.targets.albedo_rough_view)),
-            ],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_pipeline(pipe);
-        pass.set_bind_group(0, &light_bg, &[]);
-        pass.draw(0..3, 0..1);
+        if let (ShadingModel::Physical, Some(pt)) = (ctx.shading, ctx.targets.physical.as_ref()) {
+            let p = self.physical.as_ref().unwrap();
+            entries.extend([
+                wgpu::BindGroupEntry { binding: 20, resource: ctx.env.buffer().as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 21,
+                    resource: wgpu::BindingResource::TextureView(self.blue_noise.view()),
+                },
+                wgpu::BindGroupEntry { binding: 22, resource: wgpu::BindingResource::TextureView(&self.huge_tex_view) },
+                wgpu::BindGroupEntry { binding: 23, resource: self.mesh_materials.buffer().as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 24,
+                    resource: wgpu::BindingResource::TextureView(self.environment.view()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 25,
+                    resource: wgpu::BindingResource::Sampler(self.environment.sampler()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 26,
+                    resource: wgpu::BindingResource::TextureView(self.probes.atlas_view()),
+                },
+                wgpu::BindGroupEntry { binding: 27, resource: self.light_profiles.buffer().as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 28,
+                    resource: wgpu::BindingResource::Sampler(&self.default_filtering_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 29,
+                    resource: wgpu::BindingResource::TextureView(self.cell_runs.view()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 30,
+                    resource: wgpu::BindingResource::TextureView(&self.default_texture_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 31,
+                    resource: wgpu::BindingResource::TextureView(&pt.sun_term_storage),
+                },
+            ]);
+            let light_bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("manifold-light-phys-bg"),
+                layout: &p.light_bgl,
+                entries: &entries,
+            });
+            let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("manifold-pass-light"),
+                color_attachments: &[
+                    Some(clear_att(&ctx.targets.diff_irrad_view)),
+                    Some(clear_att(&ctx.targets.spec_em_view)),
+                    Some(clear_att(&ctx.targets.albedo_rough_view)),
+                    Some(clear_att(&pt.aux_view)),
+                ],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&p.light_pipe);
+            pass.set_bind_group(0, &light_bg, &[]);
+            pass.draw(0..3, 0..1);
+        } else {
+            entries.extend([
+                wgpu::BindGroupEntry { binding: 22, resource: wgpu::BindingResource::TextureView(&self.huge_tex_view) },
+                wgpu::BindGroupEntry { binding: 23, resource: self.mesh_materials.buffer().as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 29,
+                    resource: wgpu::BindingResource::TextureView(self.cell_runs.view()),
+                },
+            ]);
+            let light_bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("manifold-light-bg"),
+                layout: &self.light_bgl,
+                entries: &entries,
+            });
+            let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("manifold-pass-light"),
+                color_attachments: &[
+                    Some(clear_att(&ctx.targets.diff_irrad_view)),
+                    Some(clear_att(&ctx.targets.spec_em_view)),
+                    Some(clear_att(&ctx.targets.albedo_rough_view)),
+                ],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.light_pipe);
+            pass.set_bind_group(0, &light_bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
     }
 
     pub(crate) fn encode_resolve(&self, ctx: &mut PassCtx<'_>) {
-        let resolve_bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("manifold-resolve-bg"),
-            layout: &self.resolve_bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: ctx.uniforms.as_entire_binding() },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&ctx.targets.g_pos_t_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&ctx.targets.g_ids_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&ctx.targets.g_norm_mot_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(&ctx.targets.diff_irrad_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(&ctx.targets.spec_em_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::TextureView(&ctx.targets.albedo_rough_view),
-                },
-                wgpu::BindGroupEntry { binding: 7, resource: self.cells_buf.as_entire_binding() },
-            ],
-        });
+        let (resolve_bg, pipe) =
+            if let (ShadingModel::Physical, Some(pt)) = (ctx.shading, ctx.targets.physical.as_ref()) {
+                let p = self.physical.as_ref().unwrap();
+                let dv = self.denoise.resolve_inputs(ctx.targets, pt);
+                let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("manifold-resolve-phys-bg"),
+                    layout: &p.resolve_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: ctx.uniforms.as_entire_binding() },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&ctx.targets.g_pos_t_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(&ctx.targets.g_ids_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::TextureView(&ctx.targets.g_norm_mot_view),
+                        },
+                        wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(dv.diffuse) },
+                        wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(dv.specular) },
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: wgpu::BindingResource::TextureView(&ctx.targets.albedo_rough_view),
+                        },
+                        wgpu::BindGroupEntry { binding: 7, resource: self.cells_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 8, resource: ctx.env.buffer().as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&pt.aux_view) },
+                        wgpu::BindGroupEntry {
+                            binding: 10,
+                            resource: wgpu::BindingResource::TextureView(&pt.sun_term_view),
+                        },
+                        wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(dv.sun_vis) },
+                        wgpu::BindGroupEntry {
+                            binding: 12,
+                            resource: wgpu::BindingResource::TextureView(self.environment.view()),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 13,
+                            resource: wgpu::BindingResource::Sampler(self.environment.sampler()),
+                        },
+                    ],
+                });
+                (bg, &p.resolve_pipe)
+            } else {
+                let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("manifold-resolve-bg"),
+                    layout: &self.resolve_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: ctx.uniforms.as_entire_binding() },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&ctx.targets.g_pos_t_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(&ctx.targets.g_ids_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::TextureView(&ctx.targets.g_norm_mot_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: wgpu::BindingResource::TextureView(&ctx.targets.diff_irrad_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: wgpu::BindingResource::TextureView(&ctx.targets.spec_em_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: wgpu::BindingResource::TextureView(&ctx.targets.albedo_rough_view),
+                        },
+                        wgpu::BindGroupEntry { binding: 7, resource: self.cells_buf.as_entire_binding() },
+                    ],
+                });
+                (bg, &self.resolve_pipe)
+            };
         let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("manifold-pass-resolve"),
             color_attachments: &[
@@ -738,10 +805,6 @@ impl Renderer {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        let pipe = match ctx.shading {
-            ShadingModel::Physical => &self.physical.as_ref().unwrap().resolve_pipe,
-            ShadingModel::Stylised => &self.resolve_pipe,
-        };
         pass.set_pipeline(pipe);
         pass.set_bind_group(0, &resolve_bg, &[]);
         pass.draw(0..3, 0..1);

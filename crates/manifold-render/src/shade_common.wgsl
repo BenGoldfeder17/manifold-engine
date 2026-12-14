@@ -5,6 +5,15 @@ fn srgb_to_lin(c: vec3<f32>) -> vec3<f32> {
   return pow(max(c, vec3<f32>(0.0)), vec3<f32>(2.2));
 }
 
+// Exact sRGB EOTF per channel, input clamped at 0:
+// c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055)^2.4.
+fn srgb_eotf(c: vec3<f32>) -> vec3<f32> {
+  let x = max(c, vec3<f32>(0.0));
+  let lo = x / 12.92;
+  let hi = pow((x + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4));
+  return select(hi, lo, x <= vec3<f32>(0.04045));
+}
+
 fn sky_noise2(p: vec2<f32>) -> f32 {
   let i = floor(p);
   let f = fract(p);
