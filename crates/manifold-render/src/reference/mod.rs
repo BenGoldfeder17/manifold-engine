@@ -1,0 +1,24 @@
+//! Deterministic CPU path-traced reference renderer for physical-unit verification.
+//!
+//! Traces rectangular crops of any cell-and-portal world with optional mesh instances to linear
+//! radiance in cd/m^2 (scene unit 1 = 1 cd/m^2) using one `manifold_core::Rng` stream per pixel,
+//! independent of thread count and without a GPU.
+
+pub mod brdf;
+mod camera;
+mod integrator;
+mod render;
+mod sampling;
+mod scene;
+mod trace;
+
+pub use camera::{PixelFilter, RefCamera, RefCrop};
+pub use render::{
+    AOV_MISS, AOV_NONFINITE, AOV_SUN, AOV_UNSUPPORTED, AOV_VIEW_MODEL, RefAov, RefConfig, RefImage, RefStats,
+    render_reference,
+};
+pub use scene::{
+    BsdfModel, REF_ARRIVAL_TOLERANCE, REF_DEFAULT_LIGHT_REACH, REF_LIGHT_UNFOLD_MAX_CELLS, REF_LUMA,
+    REF_MAX_LIGHT_IMAGES_PER_VERTEX, REF_RAY_OFFSET, RefConstMaterial, RefEnvironment, RefEquirect, RefLight,
+    RefMeshes, RefScene, RefSky, RefSun, RefTextures, luminance,
+};

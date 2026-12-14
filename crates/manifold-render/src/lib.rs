@@ -31,6 +31,7 @@ mod mesh_materials;
 mod passes;
 mod probes;
 mod readback;
+pub mod reference;
 pub mod shading;
 mod surface_params;
 #[doc(hidden)]
