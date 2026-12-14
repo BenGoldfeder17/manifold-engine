@@ -48,6 +48,8 @@ pub struct RefConfig {
     pub miss_radiance: [f32; 3],
     /// Optional diagnostic luminance clamp applied to contributions after the first vertex (`None` = unbiased).
     pub clamp: Option<f32>,
+    /// Apply material occlusion maps to indirect lighting (default `true`; `false` ignores occlusion maps).
+    pub material_occlusion: bool,
 }
 
 impl Default for RefConfig {
@@ -64,6 +66,7 @@ impl Default for RefConfig {
             pixel_filter: PixelFilter::Box,
             miss_radiance: [0.0; 3],
             clamp: None,
+            material_occlusion: true,
         }
     }
 }
@@ -129,8 +132,12 @@ pub struct RefStats {
     pub nonfinite_samples: u64,
     /// Non-camera rays that reached `max_distance`, `max_portal_steps`, or an invalid offset.
     pub out_of_range: u64,
-    /// Path vertices shaded with the fallback material or an unsupported mesh feature.
+    /// Path vertices shaded with the fallback material or an unsupported feature.
     pub unsupported_hits: u64,
+    /// Mesh hits whose material id exceeded `RefScene::mesh_materials.len()` and fell back.
+    pub material_fallbacks: u64,
+    /// Texture lookups whose `tex_layer` handle named a missing or invalid layer.
+    pub missing_layers: u64,
     /// Total portal-unfolded light images built across all cells.
     pub light_images: u64,
     /// Lights whose portal unfold reached [`crate::reference::REF_LIGHT_UNFOLD_MAX_CELLS`].
@@ -147,6 +154,8 @@ impl RefStats {
         self.nonfinite_samples += other.nonfinite_samples;
         self.out_of_range += other.out_of_range;
         self.unsupported_hits += other.unsupported_hits;
+        self.material_fallbacks += other.material_fallbacks;
+        self.missing_layers += other.missing_layers;
     }
 }
 

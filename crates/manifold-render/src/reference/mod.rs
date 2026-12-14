@@ -10,6 +10,7 @@ mod integrator;
 mod render;
 mod sampling;
 mod scene;
+mod textures;
 mod trace;
 
 pub use camera::{PixelFilter, RefCamera, RefCrop};
@@ -19,6 +20,6 @@ pub use render::{
 };
 pub use scene::{
     BsdfModel, REF_ARRIVAL_TOLERANCE, REF_DEFAULT_LIGHT_REACH, REF_LIGHT_UNFOLD_MAX_CELLS, REF_LUMA,
-    REF_MAX_LIGHT_IMAGES_PER_VERTEX, REF_RAY_OFFSET, RefConstMaterial, RefEnvironment, RefEquirect, RefLight,
-    RefMeshes, RefScene, RefSky, RefSun, RefTextures, luminance,
+    REF_MAX_LIGHT_IMAGES_PER_VERTEX, REF_MESH_EMISSIVE_NITS, REF_RAY_OFFSET, RefCellOverride, RefConstMaterial,
+    RefEnvironment, RefEquirect, RefLight, RefMeshes, RefScene, RefSky, RefSun, RefTextures, luminance,
 };

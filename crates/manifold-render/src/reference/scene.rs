@@ -1,9 +1,6 @@
 //! Scene description, lighting, and texture references for the CPU path-traced reference.
 
-use manifold_assets::{
-    GpuBvhNode, GpuMeshInst, GpuMeshTri, MESH_TEX_CLASS_MASK, MESH_TEX_HUGE_BITS, MESH_TEX_INDEX_MASK,
-    MESH_TEX_LARGE_BIT, MeshGpuFrame, NO_MESH_TEX,
-};
+use manifold_assets::{GpuBvhNode, GpuMeshInst, GpuMeshMaterial, GpuMeshTri, MeshGpuFrame};
 use manifold_core::world::{CellId, World};
 use std::f32::consts::{PI, TAU};
 use std::fmt;
@@ -26,6 +23,9 @@ pub const REF_MAX_LIGHT_IMAGES_PER_VERTEX: usize = 64;
 
 /// Surface normal offset (cells) applied to spawned secondary and shadow rays.
 pub const REF_RAY_OFFSET: f32 = 2.0e-4;
+
+/// Default radiance in cd/m^2 per unit of glTF material emissive factor (`STYL_TO_NITS = 614.4`).
+pub const REF_MESH_EMISSIVE_NITS: f32 = 614.4;
 
 /// Rec. 709 luminance of a linear RGB colour or radiance.
 #[inline]
@@ -90,6 +90,57 @@ impl RefConstMaterial {
     }
 }
 
+/// One cell material's override texture set (albedo, normal, ORM layers).
+#[derive(Clone, Copy, Debug)]
+pub struct RefCellOverride<'a> {
+    /// Square RGBA8 albedo map (`side * side * 4` bytes, sRGB-encoded RGB).
+    pub albedo: &'a [u8],
+    /// Square RGBA8 tangent-space normal map (`side * side * 4` bytes, linear).
+    pub normal: &'a [u8],
+    /// Square RGBA8 ORM map (`side * side * 4` bytes, linear: R occlusion, G roughness, B metallic, A emission mask).
+    pub orm: &'a [u8],
+    /// Side length in texels (power of two `>= 1`).
+    pub side: u32,
+    /// Texture tile size in cells, in `(0, 1]` (`uv = fract(uv / scale)`).
+    pub scale: f32,
+    /// Emitted radiance in cd/m^2 where ORM alpha is `1.0` (linear RGB, non-negative).
+    pub emission: [f32; 3],
+    /// True for DirectX (`+Y` image-down) normal maps, false for OpenGL (`+Y` image-up).
+    pub normal_y_down: bool,
+    /// True when the texture's vertical coordinate is flipped upright (`v = 1 - v`).
+    pub upright: bool,
+}
+
+impl RefCellOverride<'_> {
+    pub(crate) fn validate(&self, label: &str) -> Result<(), String> {
+        if self.side == 0 || !self.side.is_power_of_two() {
+            return Err(format!("{label}.side must be a power of two >= 1, got {}", self.side));
+        }
+        let expected = (self.side as usize)
+            .checked_mul(self.side as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| format!("{label}.side {} overflows byte count", self.side))?;
+        if self.albedo.len() != expected {
+            return Err(format!("{label}.albedo length {} != {expected}", self.albedo.len()));
+        }
+        if self.normal.len() != expected {
+            return Err(format!("{label}.normal length {} != {expected}", self.normal.len()));
+        }
+        if self.orm.len() != expected {
+            return Err(format!("{label}.orm length {} != {expected}", self.orm.len()));
+        }
+        if !self.scale.is_finite() || self.scale <= 0.0 || self.scale > 1.0 {
+            return Err(format!("{label}.scale must be finite in (0, 1], got {}", self.scale));
+        }
+        for (c, &v) in self.emission.iter().enumerate() {
+            if !v.is_finite() || v < 0.0 {
+                return Err(format!("{label}.emission[{c}] must be finite and >= 0, got {v}"));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Texture layers read by the reference, grouped by `tex_layer` class (256, 1024, and 2048 classes).
 ///
 /// Each layer is square RGBA8 (`side = sqrt(len / 4)`). Empty vectors mean no textures in that class.
@@ -101,36 +152,6 @@ pub struct RefTextures<'a> {
     pub large: Vec<&'a [u8]>,
     /// Class `MESH_TEX_HUGE_BITS` (2048x2048) RGBA8 layers.
     pub huge: Vec<&'a [u8]>,
-}
-
-impl<'a> RefTextures<'a> {
-    /// Look up `(rgba_bytes, side)` for a packed `tex_layer` handle, returning `None` for
-    /// `NO_MESH_TEX`, reserved class bits, out-of-range indices, or non-square byte slices.
-    pub(crate) fn lookup_layer(&self, tex_layer: u32) -> Option<(&'a [u8], u32)> {
-        if tex_layer == NO_MESH_TEX {
-            return None;
-        }
-        let class = tex_layer & MESH_TEX_CLASS_MASK;
-        let index = (tex_layer & MESH_TEX_INDEX_MASK) as usize;
-        let bytes = if class == 0 {
-            self.small.get(index).copied()?
-        } else if class == MESH_TEX_LARGE_BIT {
-            self.large.get(index).copied()?
-        } else if class == MESH_TEX_HUGE_BITS {
-            self.huge.get(index).copied()?
-        } else {
-            return None;
-        };
-        if bytes.len() < 4 || !bytes.len().is_multiple_of(4) {
-            return None;
-        }
-        let pixels = bytes.len() / 4;
-        let side = (pixels as f64).sqrt().round() as usize;
-        if side == 0 || side.checked_mul(side) != Some(pixels) {
-            return None;
-        }
-        Some((bytes, side as u32))
-    }
 }
 
 /// Uniform solar disc of angular radius `angular_radius` centred at `dir_root`.
@@ -438,11 +459,15 @@ pub struct RefScene<'a> {
     pub world: &'a World,
     /// Optional mesh geometry and instances.
     pub meshes: Option<RefMeshes<'a>>,
-    /// Texture layers read for alpha cut-outs (and material maps in later items).
+    /// Texture layers read for alpha cut-outs and mesh material maps.
     pub textures: RefTextures<'a>,
+    /// Mesh material table (entry 0 = no material). Empty falls back to the no-material path.
+    pub mesh_materials: &'a [GpuMeshMaterial],
     /// Constant material per cell material id (`0..=255`); `None` falls back to `fallback_material`.
     pub cell_materials: Vec<Option<RefConstMaterial>>,
-    /// Material used when a hit cell surface has no entry in `cell_materials`.
+    /// Override texture sets per cell material id (`0..=255`); an override wins over `cell_materials`.
+    pub cell_overrides: Vec<Option<RefCellOverride<'a>>>,
+    /// Material used when a hit cell surface has no entry in `cell_materials` or `cell_overrides`.
     pub fallback_material: RefConstMaterial,
     /// Sun and environment lighting.
     pub sky: RefSky,
@@ -451,21 +476,27 @@ pub struct RefScene<'a> {
     /// Factor converting legacy triangle emission (`rough_emit` high half, `0..4`) times linear
     /// base colour into emitted radiance in cd/m^2 (`0.0` ignores legacy emission).
     pub legacy_mesh_emission_nits: f32,
+    /// cd/m^2 per unit of a mesh material's emissive factor times emissive texel (default `REF_MESH_EMISSIVE_NITS`).
+    pub mesh_emission_nits: f32,
 }
 
 impl<'a> RefScene<'a> {
-    /// Build a scene around `world` with no meshes, no textures, all cell materials `None`,
-    /// black sky, no lights, fallback `Lambert(0.18)`, and `legacy_mesh_emission_nits = 0.0`.
+    /// Build a scene around `world` with no meshes, no textures, empty material table, all cell
+    /// materials and overrides `None`, black sky, no lights, fallback `Lambert(0.18)`,
+    /// `legacy_mesh_emission_nits = 0.0`, and `mesh_emission_nits = REF_MESH_EMISSIVE_NITS`.
     pub fn new(world: &'a World) -> Self {
         Self {
             world,
             meshes: None,
             textures: RefTextures::default(),
+            mesh_materials: &[],
             cell_materials: vec![None; 256],
+            cell_overrides: vec![None; 256],
             fallback_material: RefConstMaterial::lambert(0.18),
             sky: RefSky::default(),
             lights: Vec::new(),
             legacy_mesh_emission_nits: 0.0,
+            mesh_emission_nits: REF_MESH_EMISSIVE_NITS,
         }
     }
 
@@ -483,10 +514,30 @@ impl<'a> RefScene<'a> {
         if self.cell_materials.len() != 256 {
             return Err(format!("cell_materials must have 256 entries, got {}", self.cell_materials.len()));
         }
+        if self.cell_overrides.len() != 256 {
+            return Err(format!("cell_overrides must have 256 entries, got {}", self.cell_overrides.len()));
+        }
         self.fallback_material.validate("fallback_material")?;
         for (i, mat) in self.cell_materials.iter().enumerate() {
             if let Some(m) = mat {
                 m.validate(&format!("cell_materials[{i}]"))?;
+            }
+        }
+        for (i, ov) in self.cell_overrides.iter().enumerate() {
+            if let Some(o) = ov {
+                o.validate(&format!("cell_overrides[{i}]"))?;
+            }
+        }
+        for (i, m) in self.mesh_materials.iter().enumerate() {
+            for (c, &v) in m.emissive.iter().enumerate() {
+                if !v.is_finite() {
+                    return Err(format!("mesh_materials[{i}].emissive[{c}] must be finite, got {v}"));
+                }
+            }
+            for (c, &v) in m.params.iter().enumerate() {
+                if !v.is_finite() {
+                    return Err(format!("mesh_materials[{i}].params[{c}] must be finite, got {v}"));
+                }
             }
         }
         if !self.legacy_mesh_emission_nits.is_finite() || self.legacy_mesh_emission_nits < 0.0 {
@@ -494,6 +545,9 @@ impl<'a> RefScene<'a> {
                 "legacy_mesh_emission_nits must be finite and >= 0, got {}",
                 self.legacy_mesh_emission_nits
             ));
+        }
+        if !self.mesh_emission_nits.is_finite() || self.mesh_emission_nits < 0.0 {
+            return Err(format!("mesh_emission_nits must be finite and >= 0, got {}", self.mesh_emission_nits));
         }
         if let Some(sun) = &self.sky.sun {
             sun.validate()?;

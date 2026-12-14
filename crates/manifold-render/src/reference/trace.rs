@@ -6,6 +6,7 @@
 
 use super::sampling::{cross3, dot3, normalize3};
 use super::scene::{REF_LIGHT_UNFOLD_MAX_CELLS, RefLight, RefScene, RefTextures};
+use super::textures;
 use manifold_assets::math::{oct_decode_snorm16, sub3, unpack_rgba8};
 use manifold_assets::{
     BVH_SENTINEL, GpuMeshInst, GpuMeshTri, INST_FLAG_NO_SECONDARY, INST_FLAG_NO_SHADOW, INST_FLAG_SHADOW_ONLY,
@@ -172,7 +173,7 @@ fn inst_passes_kind(inst: &GpuMeshInst, kind: RayKind) -> bool {
 /// Level-0 alpha cut-out test matching `manifold_assets::bvh::tri_alpha_layers`.
 fn alpha_at(tri: &GpuMeshTri, textures: &RefTextures<'_>, u: f32, v: f32) -> f32 {
     let base = unpack_rgba8(tri.rgba)[3];
-    let Some((layer, size)) = textures.lookup_layer(tri.tex_layer) else {
+    let Some((layer, size)) = textures::layer(textures, tri.tex_layer) else {
         return base;
     };
     let uv = tri.uv_at(u, v);
