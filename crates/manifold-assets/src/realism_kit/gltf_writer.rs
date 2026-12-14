@@ -13,6 +13,8 @@ pub struct KitScene {
     pub meshes: Vec<KitMesh>,
     pub materials: Vec<KitMaterial>,
     pub images: Vec<KitImage>,
+    pub skins: Vec<KitSkin>,
+    pub animations: Vec<KitAnimation>,
 }
 
 impl KitScene {
@@ -24,6 +26,8 @@ impl KitScene {
             meshes: Vec::new(),
             materials: Vec::new(),
             images: Vec::new(),
+            skins: Vec::new(),
+            animations: Vec::new(),
         }
     }
 
@@ -46,6 +50,7 @@ pub struct KitNode {
     pub scale: [f32; 3],
     pub children: Vec<usize>,
     pub mesh: Option<usize>,
+    pub skin: Option<usize>,
 }
 
 impl KitNode {
@@ -57,6 +62,7 @@ impl KitNode {
             scale: [1.0, 1.0, 1.0],
             children: Vec::new(),
             mesh: None,
+            skin: None,
         }
     }
 }
@@ -74,6 +80,10 @@ pub struct KitPrimitive {
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
     pub tangents: Option<Vec<[f32; 4]>>,
+    /// Indices into the skin's `joints` list (`JOINTS_0`).
+    pub joints: Option<Vec<[u16; 4]>>,
+    /// Per-vertex linear-blend skinning weights (`WEIGHTS_0`).
+    pub weights: Option<Vec<[f32; 4]>>,
     pub uvs: Vec<[f32; 2]>,
     pub indices: Vec<u32>,
     pub material: usize,
@@ -85,6 +95,8 @@ impl KitPrimitive {
             positions: Vec::new(),
             normals: Vec::new(),
             tangents: None,
+            joints: None,
+            weights: None,
             uvs: Vec::new(),
             indices: Vec::new(),
             material,
@@ -152,6 +164,29 @@ impl KitPrimitive {
         for (i, uv) in self.uvs.iter().enumerate() {
             if !uv.iter().all(|v| v.is_finite()) {
                 return Err(format!("primitive uv[{i}] contains non-finite value {uv:?}"));
+            }
+        }
+        match (&self.joints, &self.weights) {
+            (None, None) => {}
+            (Some(_), None) | (None, Some(_)) => {
+                return Err("primitive must provide both joints and weights or neither".to_string());
+            }
+            (Some(joints), Some(weights)) => {
+                if joints.len() != n {
+                    return Err(format!("primitive joints length {} != positions length {n}", joints.len()));
+                }
+                if weights.len() != n {
+                    return Err(format!("primitive weights length {} != positions length {n}", weights.len()));
+                }
+                for (i, w) in weights.iter().enumerate() {
+                    if !w.iter().all(|v| v.is_finite() && *v >= 0.0) {
+                        return Err(format!("primitive weight[{i}] contains non-finite or negative value {w:?}"));
+                    }
+                    let sum: f32 = w.iter().sum();
+                    if (sum - 1.0).abs() > 1.0e-3 {
+                        return Err(format!("primitive weight[{i}] sum {sum} not within 1e-3 of 1.0 ({w:?})"));
+                    }
+                }
             }
         }
         Ok(())
@@ -228,6 +263,42 @@ pub struct KitImage {
     pub rgba: Vec<u8>,
 }
 
+/// Skeletal skin binding a mesh primitive's `JOINTS_0` to scene joint nodes.
+#[derive(Clone, Debug)]
+pub struct KitSkin {
+    pub name: String,
+    /// Indices into [`KitScene::nodes`].
+    pub joints: Vec<usize>,
+    /// Column-major 4×4 inverse bind matrices in the kit frame (one per joint).
+    pub inverse_bind: Vec<[[f32; 4]; 4]>,
+    pub skeleton: Option<usize>,
+}
+
+/// Animated TRS property targeted by a [`KitChannel`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KitPath {
+    Translation,
+    Rotation,
+    Scale,
+}
+
+/// One `LINEAR` keyframe channel targeting a node property in the kit frame.
+#[derive(Clone, Debug)]
+pub struct KitChannel {
+    pub node: usize,
+    pub path: KitPath,
+    pub times: Vec<f32>,
+    /// Translation/scale (`xyz`, `w` unused) or unit rotation quaternion (`xyzw`) in the kit frame.
+    pub values: Vec<[f32; 4]>,
+}
+
+/// One glTF animation clip (`LINEAR` interpolation).
+#[derive(Clone, Debug)]
+pub struct KitAnimation {
+    pub name: String,
+    pub channels: Vec<KitChannel>,
+}
+
 /// Kit frame (Z-up, +x front) to glTF frame (Y-up, +z front): `(x, y, z) -> (y, z, x)`.
 #[inline]
 fn kit_to_yup(v: [f32; 3]) -> [f32; 3] {
@@ -242,6 +313,19 @@ fn kit_quat_to_yup(q: [f32; 4]) -> [f32; 4] {
 #[inline]
 fn kit_tangent_to_yup(t: [f32; 4]) -> [f32; 4] {
     [t[1], t[2], t[0], t[3]]
+}
+
+/// Similarity transform `P M P^-1` converting a column-major kit-frame 4×4 matrix to glTF Y-up.
+#[inline]
+fn kit_mat4_to_yup(m: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
+    const PERM: [usize; 4] = [1, 2, 0, 3];
+    let mut out = [[0.0f32; 4]; 4];
+    for c in 0..4 {
+        for r in 0..4 {
+            out[c][r] = m[PERM[c]][PERM[r]];
+        }
+    }
+    out
 }
 
 fn validate_scene(scene: &KitScene) -> Result<(), String> {
@@ -389,6 +473,151 @@ fn validate_scene(scene: &KitScene) -> Result<(), String> {
             visit(ni, &scene.nodes, &mut state)?;
         }
     }
+
+    // Validate skins.
+    for (si, skin) in scene.skins.iter().enumerate() {
+        if skin.joints.is_empty() {
+            return Err(format!("skin[{si}] '{}' has no joints", skin.name));
+        }
+        if skin.inverse_bind.len() != skin.joints.len() {
+            return Err(format!(
+                "skin[{si}] '{}' inverse_bind length {} != joints length {}",
+                skin.name,
+                skin.inverse_bind.len(),
+                skin.joints.len()
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        for &jn in &skin.joints {
+            if jn >= node_count {
+                return Err(format!("skin[{si}] '{}' joint node {jn} out of range (nodes {node_count})", skin.name));
+            }
+            if !seen.insert(jn) {
+                return Err(format!("skin[{si}] '{}' repeats joint node {jn}", skin.name));
+            }
+        }
+        if let Some(sk) = skin.skeleton
+            && sk >= node_count
+        {
+            return Err(format!("skin[{si}] '{}' skeleton node {sk} out of range (nodes {node_count})", skin.name));
+        }
+        for (ji, mat) in skin.inverse_bind.iter().enumerate() {
+            if !mat.iter().flatten().all(|v| v.is_finite()) {
+                return Err(format!("skin[{si}] '{}' inverse_bind[{ji}] contains non-finite value", skin.name));
+            }
+        }
+    }
+
+    // Validate node skin references, skinned-node TRS/root rule, and primitive joint indices.
+    for (ni, node) in scene.nodes.iter().enumerate() {
+        if let Some(si) = node.skin {
+            if si >= scene.skins.len() {
+                return Err(format!("node[{ni}] '{}' skin {si} out of range (skins {})", node.name, scene.skins.len()));
+            }
+            if node.mesh.is_none() {
+                return Err(format!("node[{ni}] '{}' has skin {si} without a mesh", node.name));
+            }
+            let is_identity = node.translation == [0.0, 0.0, 0.0]
+                && node.rotation == [0.0, 0.0, 0.0, 1.0]
+                && node.scale == [1.0, 1.0, 1.0];
+            if !is_identity {
+                return Err(format!("skinned mesh node[{ni}] '{}' must have identity TRS", node.name));
+            }
+            if !root_seen.contains(&ni) {
+                return Err(format!("skinned mesh node[{ni}] '{}' must be a scene root", node.name));
+            }
+            let joint_count = scene.skins[si].joints.len();
+            let mi = node.mesh.unwrap();
+            for (pi, prim) in scene.meshes[mi].primitives.iter().enumerate() {
+                if let Some(joints) = &prim.joints {
+                    for (vi, js) in joints.iter().enumerate() {
+                        for &j in js {
+                            if j as usize >= joint_count {
+                                return Err(format!(
+                                    "mesh[{mi}] primitive[{pi}] vertex[{vi}] joint index {j} >= skin[{si}] joints {joint_count}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        } else if let Some(mi) = node.mesh {
+            for (pi, prim) in scene.meshes[mi].primitives.iter().enumerate() {
+                if prim.joints.is_some() {
+                    return Err(format!(
+                        "node[{ni}] '{}' references skinned mesh[{mi}] primitive[{pi}] without a skin",
+                        node.name
+                    ));
+                }
+            }
+        }
+    }
+
+    // Validate animations and channels.
+    for (ai, anim) in scene.animations.iter().enumerate() {
+        for (ci, ch) in anim.channels.iter().enumerate() {
+            if ch.node >= node_count {
+                return Err(format!(
+                    "animation[{ai}] '{}' channel[{ci}] node {} out of range (nodes {node_count})",
+                    anim.name, ch.node
+                ));
+            }
+            if ch.times.is_empty() {
+                return Err(format!("animation[{ai}] '{}' channel[{ci}] has empty times", anim.name));
+            }
+            if ch.values.len() != ch.times.len() {
+                return Err(format!(
+                    "animation[{ai}] '{}' channel[{ci}] values length {} != times length {}",
+                    anim.name,
+                    ch.values.len(),
+                    ch.times.len()
+                ));
+            }
+            for (ki, &t) in ch.times.iter().enumerate() {
+                if !t.is_finite() || t < 0.0 {
+                    return Err(format!(
+                        "animation[{ai}] '{}' channel[{ci}] time[{ki}] = {t} must be finite and >= 0",
+                        anim.name
+                    ));
+                }
+                if ki > 0 && t <= ch.times[ki - 1] {
+                    return Err(format!(
+                        "animation[{ai}] '{}' channel[{ci}] times not strictly increasing at [{ki}]: {} <= {}",
+                        anim.name,
+                        t,
+                        ch.times[ki - 1]
+                    ));
+                }
+            }
+            for (ki, v) in ch.values.iter().enumerate() {
+                match ch.path {
+                    KitPath::Translation | KitPath::Scale => {
+                        if !v[0..3].iter().all(|x| x.is_finite()) {
+                            return Err(format!(
+                                "animation[{ai}] '{}' channel[{ci}] value[{ki}] contains non-finite component",
+                                anim.name
+                            ));
+                        }
+                    }
+                    KitPath::Rotation => {
+                        if !v.iter().all(|x| x.is_finite()) {
+                            return Err(format!(
+                                "animation[{ai}] '{}' channel[{ci}] rotation[{ki}] contains non-finite component",
+                                anim.name
+                            ));
+                        }
+                        let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3]).sqrt();
+                        if (len - 1.0).abs() > 1.0e-3 {
+                            return Err(format!(
+                                "animation[{ai}] '{}' channel[{ci}] rotation[{ki}] length {len} is not unit",
+                                anim.name
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -444,6 +673,23 @@ impl BinBuilder {
             acc["max"] = json!(hi);
         }
         self.accessors.push(acc);
+        self.accessors.len() - 1
+    }
+
+    fn push_u16_vec4(&mut self, data: &[[u16; 4]]) -> usize {
+        let mut bytes = Vec::with_capacity(data.len() * 8);
+        for &j in data {
+            for c in j {
+                bytes.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let view = self.push_view(&bytes);
+        self.accessors.push(json!({
+            "bufferView": view,
+            "componentType": 5123,
+            "count": data.len(),
+            "type": "VEC4",
+        }));
         self.accessors.len() - 1
     }
 
@@ -506,6 +752,16 @@ pub fn write_glb(scene: &KitScene) -> Result<Vec<u8>, String> {
                 }
                 let tan_acc = b.push_vec_f32(&tan_f32, 4, "VEC4", false);
                 attrs["TANGENT"] = json!(tan_acc);
+            }
+            if let (Some(joints), Some(weights)) = (&prim.joints, &prim.weights) {
+                let jnt_acc = b.push_u16_vec4(joints);
+                let mut wgt_f32 = Vec::with_capacity(n * 4);
+                for &w in weights {
+                    wgt_f32.extend_from_slice(&w);
+                }
+                let wgt_acc = b.push_vec_f32(&wgt_f32, 4, "VEC4", false);
+                attrs["JOINTS_0"] = json!(jnt_acc);
+                attrs["WEIGHTS_0"] = json!(wgt_acc);
             }
             let idx_acc = b.push_indices(&prim.indices, n);
             prims_json.push(json!({
@@ -646,7 +902,83 @@ pub fn write_glb(scene: &KitScene) -> Result<Vec<u8>, String> {
         if let Some(mi) = node.mesh {
             nj["mesh"] = json!(mi);
         }
+        if let Some(si) = node.skin {
+            nj["skin"] = json!(si);
+        }
         nodes_json.push(nj);
+    }
+
+    // Skins.
+    let mut skins_json = Vec::with_capacity(scene.skins.len());
+    for skin in &scene.skins {
+        let mut flat = Vec::with_capacity(skin.inverse_bind.len() * 16);
+        for &m in &skin.inverse_bind {
+            let ym = kit_mat4_to_yup(m);
+            for col in &ym {
+                flat.extend_from_slice(col);
+            }
+        }
+        let ibm_acc = b.push_vec_f32(&flat, 16, "MAT4", false);
+        let mut sj = json!({
+            "name": skin.name,
+            "joints": skin.joints,
+            "inverseBindMatrices": ibm_acc,
+        });
+        if let Some(sk) = skin.skeleton {
+            sj["skeleton"] = json!(sk);
+        }
+        skins_json.push(sj);
+    }
+
+    // Animations (LINEAR).
+    let mut animations_json = Vec::with_capacity(scene.animations.len());
+    for anim in &scene.animations {
+        let mut samplers_json = Vec::with_capacity(anim.channels.len());
+        let mut channels_json = Vec::with_capacity(anim.channels.len());
+        for ch in &anim.channels {
+            let input_acc = b.push_vec_f32(&ch.times, 1, "SCALAR", true);
+            let (path_str, output_acc) = match ch.path {
+                KitPath::Translation => {
+                    let mut flat = Vec::with_capacity(ch.values.len() * 3);
+                    for &v in &ch.values {
+                        flat.extend_from_slice(&kit_to_yup([v[0], v[1], v[2]]));
+                    }
+                    ("translation", b.push_vec_f32(&flat, 3, "VEC3", false))
+                }
+                KitPath::Scale => {
+                    let mut flat = Vec::with_capacity(ch.values.len() * 3);
+                    for &v in &ch.values {
+                        flat.extend_from_slice(&kit_to_yup([v[0], v[1], v[2]]));
+                    }
+                    ("scale", b.push_vec_f32(&flat, 3, "VEC3", false))
+                }
+                KitPath::Rotation => {
+                    let mut flat = Vec::with_capacity(ch.values.len() * 4);
+                    for &v in &ch.values {
+                        flat.extend_from_slice(&kit_quat_to_yup(v));
+                    }
+                    ("rotation", b.push_vec_f32(&flat, 4, "VEC4", false))
+                }
+            };
+            let sampler_idx = samplers_json.len();
+            samplers_json.push(json!({
+                "input": input_acc,
+                "output": output_acc,
+                "interpolation": "LINEAR",
+            }));
+            channels_json.push(json!({
+                "sampler": sampler_idx,
+                "target": {
+                    "node": ch.node,
+                    "path": path_str,
+                },
+            }));
+        }
+        animations_json.push(json!({
+            "name": anim.name,
+            "samplers": samplers_json,
+            "channels": channels_json,
+        }));
     }
 
     b.align4();
@@ -669,6 +1001,12 @@ pub fn write_glb(scene: &KitScene) -> Result<Vec<u8>, String> {
     });
     if !images_json.is_empty() {
         root["images"] = Value::Array(images_json);
+    }
+    if !skins_json.is_empty() {
+        root["skins"] = Value::Array(skins_json);
+    }
+    if !animations_json.is_empty() {
+        root["animations"] = Value::Array(animations_json);
     }
     if !textures_json.is_empty() {
         root["textures"] = Value::Array(textures_json);

@@ -27,6 +27,7 @@
 pub mod bake;
 pub mod calibration;
 pub mod cover;
+pub mod creature;
 pub mod geom;
 pub mod gltf_writer;
 pub mod layouts;
@@ -70,6 +71,7 @@ pub enum KitGroup {
     Cover,
     Scale,
     Variants,
+    Creature,
 }
 
 impl KitGroup {
@@ -82,6 +84,7 @@ impl KitGroup {
         Self::Cover,
         Self::Scale,
         Self::Variants,
+        Self::Creature,
     ];
 
     pub fn name(self) -> &'static str {
@@ -93,6 +96,7 @@ impl KitGroup {
             Self::Cover => "cover",
             Self::Scale => "scale",
             Self::Variants => "variants",
+            Self::Creature => "creature",
         }
     }
 
@@ -105,6 +109,7 @@ impl KitGroup {
             "cover" => Some(Self::Cover),
             "scale" => Some(Self::Scale),
             "variants" => Some(Self::Variants),
+            "creature" => Some(Self::Creature),
             _ => None,
         }
     }
@@ -119,6 +124,7 @@ impl KitGroup {
             Self::Cover => 0xC0FE,
             Self::Scale => 0x5CA1,
             Self::Variants => 0x7A21,
+            Self::Creature => 0xC7EA,
         }
     }
 }
@@ -263,6 +269,10 @@ pub fn generate_into(opts: &KitOptions, sink: &mut dyn KitSink) -> Result<KitMan
             KitGroup::Variants => {
                 let variants = variants::generate_variants(opts, sink)?;
                 manifest.surfaces.extend(variants);
+            }
+            KitGroup::Creature => {
+                let meshes = creature::generate_creatures(opts, sink)?;
+                manifest.meshes.extend(meshes);
             }
         }
     }

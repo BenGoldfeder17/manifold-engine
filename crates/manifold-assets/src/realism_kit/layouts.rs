@@ -3,6 +3,7 @@
 
 use super::calibration::generate_calibration;
 use super::cover::{cover_variant_count, grass_clump, pebble_clump};
+use super::creature::creature_triangle_count;
 use super::rock::RockParams;
 use super::spheres::{decimated_sphere, smooth_sphere};
 use super::trees::{TreeParams, grow_tree, proxy_scene, tree_triangle_count, tree_variant_count};
@@ -344,6 +345,11 @@ pub fn mesh_triangle_count(name: &str, opts: &KitOptions) -> Result<u64, String>
                 return Ok(pebble_clump(opts.profile, idx, seed)?.triangle_count());
             }
         }
+    }
+
+    if let Some(idx_str) = name.strip_prefix("kit_creature_") {
+        let _: u32 = idx_str.parse().map_err(|_| format!("invalid creature index in '{name}'"))?;
+        return Ok(creature_triangle_count(opts.profile));
     }
 
     // Fallback: calibration group meshes.
