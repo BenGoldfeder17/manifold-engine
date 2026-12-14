@@ -717,6 +717,22 @@ impl AssetRegistry {
         self.frame_state.lock().stats
     }
 
+    /// Most triangles the static-mesh pool keeps (default [`crate::DEFAULT_MESH_POOL_BUDGET_TRIS`]).
+    /// Above it, frames drop pool entries no build has used in the last
+    /// [`crate::CACHE_KEEP_BUILDS`] builds; entries in use are kept (with a warning). Set it to
+    /// what your GPU binds, e.g. `manifold_render::mesh_buffer_capacity`, minus room for posed
+    /// meshes. A value of `0` is clamped to `1`.
+    pub fn set_mesh_pool_budget(&mut self, triangles: usize) {
+        let st = self.frame_state.get_mut();
+        st.pool_budget_tris = triangles.max(1);
+        st.warned_pool_budget = false;
+    }
+
+    /// Current static-mesh pool triangle budget (see [`AssetRegistry::set_mesh_pool_budget`]).
+    pub fn mesh_pool_budget(&self) -> usize {
+        self.frame_state.lock().pool_budget_tris
+    }
+
     /// Current persistent static geometry pool shared by frames built from this registry.
     pub fn mesh_pool(&self) -> std::sync::Arc<crate::MeshPool> {
         self.frame_state.lock().pool.clone()
@@ -1122,10 +1138,11 @@ impl AssetRegistry {
         let mut state = self.frame_state.lock();
         state.builds += 1;
         let build_num = state.builds;
+        state.instance_cache.begin(world.len());
         let mut stats = crate::FrameBuildStats { placements: placements.len(), ..Default::default() };
 
         // 1. Pool pass (placement order): collect missing static meshes and mark every used
-        //    static mesh with the current build number.
+        //    static mesh with the current build number before checking pool budget eviction.
         let mut to_insert: Vec<usize> = Vec::new();
         let mut insert_seen: Vec<bool> = Vec::new();
         let mut used_static: Vec<usize> = Vec::new();
@@ -1150,13 +1167,45 @@ impl AssetRegistry {
                 }
             }
         }
+        for &idx in &used_static {
+            if state.pool_last_used.len() <= idx {
+                state.pool_last_used.resize(idx + 1, 0);
+            }
+            state.pool_last_used[idx] = build_num;
+        }
 
-        let need_compact = state.pool.dead_tris() >= crate::POOL_COMPACT_MIN_DEAD_TRIS
+        let new_tris: usize =
+            to_insert.iter().filter_map(|&idx| self.meshes[idx].rest_bvh_ref()).map(|bvh| bvh.tris.len()).sum();
+        let need_tris = state.pool.live_tris() + state.pool.dead_tris() + new_tris;
+        let over_budget = need_tris > state.pool_budget_tris;
+        let evict_count = if over_budget {
+            (0..self.meshes.len())
+                .filter(|&m| {
+                    state.pool.entry(m).is_some()
+                        && build_num.saturating_sub(state.pool_last_used.get(m).copied().unwrap_or(0))
+                            >= crate::CACHE_KEEP_BUILDS
+                })
+                .count()
+        } else {
+            0
+        };
+        let need_dead_compact = state.pool.dead_tris() >= crate::POOL_COMPACT_MIN_DEAD_TRIS
             && state.pool.dead_tris() > state.pool.live_tris();
+        let need_budget_compact = over_budget && (evict_count > 0 || state.pool.dead_tris() > 0);
+        let need_compact = need_dead_compact || need_budget_compact;
         if !to_insert.is_empty() || need_compact {
-            let pool = std::sync::Arc::make_mut(&mut state.pool);
+            let st = &mut *state;
+            let last_used = &st.pool_last_used;
+            let pool = std::sync::Arc::make_mut(&mut st.pool);
             if need_compact {
-                pool.compact(|_| true);
+                if need_budget_compact {
+                    pool.compact(|m| {
+                        build_num.saturating_sub(last_used.get(m).copied().unwrap_or(0)) < crate::CACHE_KEEP_BUILDS
+                    });
+                    stats.pool_evictions += evict_count;
+                } else {
+                    pool.compact(|_| true);
+                }
                 stats.pool_compactions += 1;
             }
             for idx in to_insert {
@@ -1167,20 +1216,25 @@ impl AssetRegistry {
                 }
             }
         }
-        for idx in used_static {
-            if state.pool_last_used.len() <= idx {
-                state.pool_last_used.resize(idx + 1, 0);
-            }
-            state.pool_last_used[idx] = build_num;
+        if state.pool.tris().len() > state.pool_budget_tris && !state.warned_pool_budget {
+            state.warned_pool_budget = true;
+            eprintln!(
+                "manifold-assets: warning: the visible static meshes need {} pool triangles, more than the mesh pool \
+                 budget of {}; raise it with AssetRegistry::set_mesh_pool_budget (warned once)",
+                state.pool.tris().len(),
+                state.pool_budget_tris
+            );
         }
 
         let mut frame = MeshGpuFrame { pool: Some(state.pool.clone()), ..MeshGpuFrame::new() };
 
-        // 2. Placement pass: static meshes read directly from the pool; animated meshes (and any
-        //    static mesh whose pool insert was refused) pose into the dynamic tail.
+        // 2. Placement pass: static meshes read from the pool and reuse cached instances when
+        //    unchanged; animated meshes (and any static mesh whose pool insert was refused) pose
+        //    into the dynamic tail.
         //    (mesh, pose key) -> (BVH root, node count, first triangle, AABB min, AABB max).
         //    Only looked up, never iterated.
         let mut posed = HashMap::new();
+        let mut visited: Vec<manifold_core::world::CellId> = Vec::new();
         for (i, p) in placements.iter().enumerate() {
             let Some(&idx) = self.mesh_lookup.get(p.mesh_id) else {
                 continue;
@@ -1189,24 +1243,26 @@ impl AssetRegistry {
                 continue;
             }
             let asset = &self.meshes[idx];
-            let (root, count, first_tri, aabb_min, aabb_max) = if asset.rest_bvh_ref().is_some()
-                && let Some(entry) = state.pool.entry(idx)
-            {
-                (entry.root, entry.node_count, entry.first_tri, entry.aabb_min, entry.aabb_max)
-            } else {
-                let clip = clips.get(i).copied().unwrap_or(0);
-                let (key_clip, key_time) = asset.pose_key(clip, p.anim_time);
-                *posed.entry((idx, key_clip, key_time)).or_insert_with(|| {
-                    let bvh = match asset.rest_bvh_ref() {
-                        Some(rest) => std::borrow::Cow::Borrowed(rest),
-                        None => std::borrow::Cow::Owned(asset.pose_bvh_clip(clip, p.anim_time)),
-                    };
-                    let first_tri = frame.tri_count() as u32;
-                    let (root, count) = append_bvh_to_frame(&mut frame, &bvh);
-                    stats.tail_bvhs += 1;
-                    stats.tail_tris += bvh.tris.len();
-                    (root, count, first_tri, bvh.aabb_min, bvh.aabb_max)
-                })
+            let pool_entry = if asset.rest_bvh_ref().is_some() { state.pool.entry(idx) } else { None };
+            let (from_pool, root, count, first_tri, aabb_min, aabb_max) = match pool_entry {
+                Some(entry) => (true, entry.root, entry.node_count, entry.first_tri, entry.aabb_min, entry.aabb_max),
+                None => {
+                    let clip = clips.get(i).copied().unwrap_or(0);
+                    let (key_clip, key_time) = asset.pose_key(clip, p.anim_time);
+                    let (root, count, first_tri, aabb_min, aabb_max) =
+                        *posed.entry((idx, key_clip, key_time)).or_insert_with(|| {
+                            let bvh = match asset.rest_bvh_ref() {
+                                Some(rest) => std::borrow::Cow::Borrowed(rest),
+                                None => std::borrow::Cow::Owned(asset.pose_bvh_clip(clip, p.anim_time)),
+                            };
+                            let first_tri = frame.tri_count() as u32;
+                            let (root, count) = append_bvh_to_frame(&mut frame, &bvh);
+                            stats.tail_bvhs += 1;
+                            stats.tail_tris += bvh.tris.len();
+                            (root, count, first_tri, bvh.aabb_min, bvh.aabb_max)
+                        });
+                    (false, root, count, first_tri, aabb_min, aabb_max)
+                }
             };
             if p.view_model {
                 place_view_model_instance(
@@ -1226,33 +1282,82 @@ impl AssetRegistry {
                 );
                 continue;
             }
-            let z_base = if p.absolute_z {
-                p.z_offset - world.cell(p.pose.cell).floor.at(p.pose.x, p.pose.y)
-            } else {
-                p.z_offset
-            };
+            let floor_z = world.cell(p.pose.cell).floor.at(p.pose.x, p.pose.y);
+            let z_base = if p.absolute_z { p.z_offset - floor_z } else { p.z_offset };
             let first_inst = frame.instances.len();
-            place_bvh_instance_in_world_tilted(
-                &mut frame,
-                world,
-                root,
-                count,
-                first_tri,
-                aabb_min,
-                aabb_max,
-                idx as u16,
-                p.pose,
-                z_base,
-                p.scale,
-                p.tilt,
-                p.highlighted,
-            );
+            if from_pool {
+                let key = crate::frame_cache::PlacementKey {
+                    mesh_id: idx as u16,
+                    bvh_root: root,
+                    node_count: count,
+                    first_tri,
+                    aabb: [
+                        aabb_min[0].to_bits(),
+                        aabb_min[1].to_bits(),
+                        aabb_min[2].to_bits(),
+                        aabb_max[0].to_bits(),
+                        aabb_max[1].to_bits(),
+                        aabb_max[2].to_bits(),
+                    ],
+                    cell: p.pose.cell,
+                    x: p.pose.x.to_bits(),
+                    y: p.pose.y.to_bits(),
+                    yaw: p.pose.yaw.to_bits(),
+                    mirror: p.pose.mirror,
+                    z_base: z_base.to_bits(),
+                    floor_z: floor_z.to_bits(),
+                    scale: p.scale.to_bits(),
+                    pitch: p.tilt.pitch.to_bits(),
+                    roll: p.tilt.roll.to_bits(),
+                    highlighted: p.highlighted,
+                };
+                if let Some(cached) = state.instance_cache.lookup(key, world, build_num) {
+                    frame.instances.extend_from_slice(cached);
+                    stats.instances_reused += 1;
+                } else {
+                    crate::bvh::place_bvh_instance_in_world_tilted_visited(
+                        &mut frame,
+                        world,
+                        root,
+                        count,
+                        first_tri,
+                        aabb_min,
+                        aabb_max,
+                        idx as u16,
+                        p.pose,
+                        z_base,
+                        p.scale,
+                        p.tilt,
+                        p.highlighted,
+                        &mut visited,
+                    );
+                    state.instance_cache.store(key, &frame.instances[first_inst..], &visited, world, build_num);
+                    stats.instances_rebuilt += 1;
+                }
+            } else {
+                place_bvh_instance_in_world_tilted(
+                    &mut frame,
+                    world,
+                    root,
+                    count,
+                    first_tri,
+                    aabb_min,
+                    aabb_max,
+                    idx as u16,
+                    p.pose,
+                    z_base,
+                    p.scale,
+                    p.tilt,
+                    p.highlighted,
+                );
+            }
             if !p.casts_shadow {
                 for inst in &mut frame.instances[first_inst..] {
                     inst.meta[2] |= crate::INST_FLAG_NO_SHADOW;
                 }
             }
         }
+        state.instance_cache.end(build_num);
         state.stats = stats;
         frame
     }

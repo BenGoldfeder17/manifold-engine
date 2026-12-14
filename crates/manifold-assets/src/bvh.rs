@@ -1070,6 +1070,46 @@ pub fn place_bvh_instance_in_world_tilted(
     tilt: MeshTilt,
     highlighted: bool,
 ) {
+    let mut visited = Vec::new();
+    place_bvh_instance_in_world_tilted_visited(
+        frame,
+        world,
+        bvh_root,
+        node_count,
+        first_tri,
+        bvh_aabb_min,
+        bvh_aabb_max,
+        mesh_id,
+        pose,
+        z_base,
+        scale,
+        tilt,
+        highlighted,
+        &mut visited,
+    );
+}
+
+/// Like [`place_bvh_instance_in_world_tilted`], also recording every cell `unfold_all` visited
+/// (including the pivot cell and cells whose copy was rejected) into `visited` for instance-cache
+/// invalidation.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn place_bvh_instance_in_world_tilted_visited(
+    frame: &mut MeshGpuFrame,
+    world: &World,
+    bvh_root: u32,
+    node_count: u32,
+    first_tri: u32,
+    bvh_aabb_min: [f32; 3],
+    bvh_aabb_max: [f32; 3],
+    mesh_id: u16,
+    pose: Pose,
+    z_base: f32,
+    scale: f32,
+    tilt: MeshTilt,
+    highlighted: bool,
+    visited: &mut Vec<CellId>,
+) {
+    visited.clear();
     if node_count == 0 || (pose.cell as usize) >= world.len() {
         return;
     }
@@ -1083,6 +1123,10 @@ pub fn place_bvh_instance_in_world_tilted(
 
     let (steps, max_cells) = instance_unfold_limits(pose.x, pose.y, horiz_r);
     let unfolded = unfold_all(world, pose.cell, steps, max_cells, pass_sight);
+    visited.reserve(unfolded.len());
+    for u in &unfolded {
+        visited.push(u.cell);
+    }
     for (idx, u) in unfolded.iter().enumerate() {
         // Transform `pose` (in `pose.cell` == `root`) into `u.cell`'s frame using `u.to_root.inverse()`.
         let root_to_u = u.to_root.inverse();

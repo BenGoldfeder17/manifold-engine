@@ -9,7 +9,7 @@ use crate::{
     ShadingModel, UpscaleMode, clear_att, pack_dynamic_lights, pack_sprites, sort_instances_by_cell, storage_max_elems,
     upload_dynamic_storage,
 };
-use manifold_assets::{GpuBvhNode, GpuMeshInst, GpuMeshTri, MeshGpuFrame, draw_hud_rgba};
+use manifold_assets::{GpuMeshInst, MeshGpuFrame, draw_hud_rgba};
 use manifold_core::topo::find_relative_xf;
 use manifold_core::view::{Camera, MAX_SPRITES, PostProfile};
 use manifold_core::world::SkySettings;
@@ -320,8 +320,7 @@ impl Renderer {
         queue: &wgpu::Queue,
         full: &'f MeshGpuFrame,
     ) -> Cow<'f, MeshGpuFrame> {
-        let cap_n = storage_max_elems::<GpuBvhNode>(device);
-        let cap_t = storage_max_elems::<GpuMeshTri>(device).min(manifold_assets::MAX_FRAME_TRIS);
+        let (cap_n, cap_t) = crate::mesh_buffer_capacity(device);
         let cap_i = storage_max_elems::<GpuMeshInst>(device).min(manifold_assets::MAX_FRAME_INSTANCES);
         let mf = if full.node_count() > cap_n || full.tri_count() > cap_t || full.instances.len() > cap_i {
             let mut t = full.clone();

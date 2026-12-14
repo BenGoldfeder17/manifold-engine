@@ -42,7 +42,7 @@ mod walk_cost;
 
 pub use debug_cpu::{CpuPrimaryHit, trace_primary_with_meshes};
 pub use debug_cpu::{PARITY_MAX_STEPS, PARITY_RANGE, trace_primary_with_mesh_layers};
-pub use mesh_upload::MeshUploadStats;
+pub use mesh_upload::{MeshUploadStats, mesh_buffer_capacity};
 pub use readback::{GBufferReadback, GBufferSample, ResolvedReadback};
 pub use timing::{
     GpuTimer, MsStats, PassId, PassSpan, PassSummary, PassTimings, TIMER_QUERY_COUNT, summarize_pass_timings,

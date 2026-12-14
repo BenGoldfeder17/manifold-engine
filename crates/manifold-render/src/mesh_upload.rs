@@ -128,6 +128,16 @@ impl MeshUploadState {
     }
 }
 
+/// BVH nodes and triangles one storage binding of `device` holds (bindings 4 and 5), capped at
+/// [`manifold_assets::MAX_FRAME_TRIS`] triangles: what to pass to
+/// [`manifold_assets::AssetRegistry::set_mesh_pool_budget`], minus the room a game wants for
+/// posed meshes.
+pub fn mesh_buffer_capacity(device: &wgpu::Device) -> (usize, usize) {
+    let cap_n = crate::storage_max_elems::<GpuBvhNode>(device);
+    let cap_t = crate::storage_max_elems::<GpuMeshTri>(device).min(manifold_assets::MAX_FRAME_TRIS);
+    (cap_n, cap_t)
+}
+
 /// Grow `buf` (doubling from `cap`, at most `max_elems` elements, at least 16 bytes) so it holds
 /// `needed` elements of `elem_size` bytes; returns `true` when a new (empty) buffer was created.
 pub(crate) fn ensure_storage(
