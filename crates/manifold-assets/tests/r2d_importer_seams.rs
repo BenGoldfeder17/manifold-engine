@@ -28,8 +28,8 @@
 use std::path::{Path, PathBuf};
 
 use manifold_assets::{
-    AtlasImage, CoordSpace, MeshAsset, MeshImportOptions, MeshNode, PartBuilder, load_gltf_bytes_with_options,
-    load_gltf_path,
+    AtlasImage, CoordSpace, MeshAsset, MeshImportOptions, MeshNode, PartBuilder, PartSurface,
+    load_gltf_bytes_with_options, load_gltf_path, pack_material_bits, pack_opacity_micromap,
 };
 use serde_json::{Value, json};
 
@@ -581,6 +581,35 @@ fn imports_are_unchanged() {
         }
     }
     assert!(mismatches.is_empty(), "digest mismatches:\n{}", mismatches.join("\n"));
+}
+
+#[test]
+fn hooks_change_nothing_and_packing_is_unchanged() {
+    for (name, asset) in [("case1", case1().unwrap()), ("case7", case7_procedural().unwrap())] {
+        for (p, part) in asset.parts.iter().enumerate() {
+            for t in 0..part.tris.len() {
+                assert_eq!(pack_material_bits(&asset, p, t), 0, "{name}: part {p} tri {t}");
+            }
+        }
+        let mut tris = asset.posed_triangles(0, 0.0);
+        let copy = bytemuck::cast_slice::<_, u8>(&tris).to_vec();
+        pack_opacity_micromap(&mut tris, &asset);
+        assert_eq!(bytemuck::cast_slice::<_, u8>(&tris), copy.as_slice(), "{name}: pack_opacity_micromap mutated tris");
+        for (i, tri) in tris.iter().chain(asset.rest_bvh.tris.iter()).enumerate() {
+            assert_eq!(tri.material >> 16, 0, "{name}: tri {i} has upper material bits set");
+            assert_eq!(tri.uv2[2].to_bits(), 0, "{name}: tri {i} has non-zero uv2[2]");
+        }
+    }
+}
+
+#[test]
+fn parts_carry_an_empty_surface_record() {
+    for (name, asset) in [("case2", case2().unwrap()), ("case7", case7_procedural().unwrap())] {
+        assert!(!asset.parts.is_empty(), "{name}: expected at least one part");
+        for (p, part) in asset.parts.iter().enumerate() {
+            assert_eq!(part.surface, PartSurface::default(), "{name}: part {p} surface not default");
+        }
+    }
 }
 
 fn collect_glbs(dir: &Path, out: &mut Vec<PathBuf>) {

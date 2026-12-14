@@ -11,6 +11,8 @@ use crate::math::{
     oct_encode_snorm16, pack_rgba_f32, pack_rough_emit, pack_tri_material, quat_normalize, quat_slerp, sub3,
 };
 use crate::mesh_texture::{LARGE_MESH_TEX_BYTES, MESH_TEX_LARGE_BIT, is_large_layer};
+use crate::opacity_micromap::pack_opacity_micromap;
+use crate::tri_material_bits::pack_material_bits;
 use std::f32::consts::{PI, TAU};
 
 pub use crate::gltf_export::export_glb;
@@ -278,7 +280,14 @@ pub struct MeshPart {
     pub node_idx: usize,
     pub vertices: Vec<MeshVertex>,
     pub tris: Vec<StaticTri>,
+    /// See [`PartSurface`].
+    pub surface: PartSurface,
 }
+
+/// Per-part surface data beyond the base attributes (tangents, a second texture-coordinate set,
+/// the part's material): filled by the importer's `read_surface_attributes`. Empty for now.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PartSurface {}
 
 /// Complete 3D model (imported from `.glb`/`.gltf` or procedurally constructed) with TRS animation.
 #[derive(Clone, Debug)]
@@ -544,7 +553,9 @@ impl MeshAsset {
         if self.is_animated() {
             self.pose_bvh_clip(0, 0.0)
         } else {
-            build_bvh(&self.normalized(self.evaluate_raw_tris(None, 0.0)))
+            let mut tris = self.normalized(self.evaluate_raw_tris(None, 0.0));
+            pack_opacity_micromap(&mut tris, self);
+            build_bvh(&tris)
         }
     }
 
@@ -723,10 +734,10 @@ impl MeshAsset {
         };
 
         let mut out = Vec::with_capacity(self.parts.iter().map(|p| p.tris.len()).sum());
-        for part in &self.parts {
+        for (part_idx, part) in self.parts.iter().enumerate() {
             let m = world_mats.get(part.node_idx).copied().unwrap_or(MAT4_IDENTITY);
             let nmat = normal_matrix(&m);
-            for st in &part.tris {
+            for (tri_idx, st) in part.tris.iter().enumerate() {
                 let (Some(va), Some(vb), Some(vc)) = (
                     part.vertices.get(st.indices[0] as usize),
                     part.vertices.get(st.indices[1] as usize),
@@ -766,7 +777,8 @@ impl MeshAsset {
                     e2,
                     rough_emit: st.rough_emit,
                     normals: [vn(va), vn(vb), vn(vc)],
-                    material: pack_tri_material(st.metallic, st.alpha_cutoff),
+                    material: pack_tri_material(st.metallic, st.alpha_cutoff)
+                        | pack_material_bits(self, part_idx, tri_idx),
                     uv01: [va.uv[0], va.uv[1], vb.uv[0], vb.uv[1]],
                     uv2: [vc.uv[0], vc.uv[1], 0.0, 0.0],
                 });
@@ -1312,7 +1324,7 @@ impl PartBuilder {
     }
 
     pub fn finish(self) -> MeshPart {
-        MeshPart { node_idx: self.node_idx, vertices: self.vertices, tris: self.tris }
+        MeshPart { node_idx: self.node_idx, vertices: self.vertices, tris: self.tris, surface: PartSurface::default() }
     }
 }
 

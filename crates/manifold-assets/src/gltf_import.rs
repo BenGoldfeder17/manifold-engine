@@ -26,11 +26,14 @@
 //! Not imported: skins (skinned meshes come in their bind pose and joint animation does not move
 //! them), morph targets, cameras, lights, normal / occlusion / metallic-roughness textures,
 //! `KHR_texture_transform`.
+//!
+//! The importer is a sequence of readers (`read_nodes`, `read_materials`, ...) over one `ImportCx`;
+//! see `import_inner`.
 
 use crate::bvh::{MESH_TEX_SIZE, NO_MESH_TEX};
 use crate::gltf_mesh::{
     AnimChannel, AnimationClip, ChannelValues, CoordSpace, Interpolation, MeshAsset, MeshImportOptions, MeshNode,
-    MeshPart, MeshVertex, StaticTri,
+    MeshPart, MeshVertex, PartSurface, StaticTri,
 };
 use crate::math::{linear_to_srgb, pack_rgba_f32, pack_rough_emit};
 use crate::mesh_texture::{LARGE_MESH_TEX_SIZE, MESH_TEX_LARGE_BIT, resample_rgba_box};
@@ -354,6 +357,160 @@ pub fn resample_rgba_256(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
     out
 }
 
+/// What every reader of one import shares. Readers take `&mut ImportCx` so a later reader can
+/// record things without changing any signature.
+struct ImportCx<'a> {
+    doc: &'a gltf::Document,
+    buffers: &'a [gltf::buffer::Data],
+    base: Option<&'a Path>,
+    options: &'a MeshImportOptions,
+    limits: &'a ImportLimits,
+    /// Node `i` is reachable from the displayed scene (all nodes when the file has no scene).
+    in_scene: Vec<bool>,
+    /// Triangles of the primitives read so far, against `limits.max_triangles`.
+    tri_total: usize,
+    // Reserved for the import report field.
+}
+
+impl<'a> ImportCx<'a> {
+    fn new(
+        doc: &'a gltf::Document,
+        buffers: &'a [gltf::buffer::Data],
+        base: Option<&'a Path>,
+        options: &'a MeshImportOptions,
+        limits: &'a ImportLimits,
+    ) -> Self {
+        let node_total = doc.nodes().len();
+        let scene = doc.default_scene().or_else(|| doc.scenes().next());
+        let mut in_scene = vec![scene.is_none(); node_total];
+        if let Some(sc) = scene {
+            let mut stack: Vec<usize> = sc.nodes().map(|n| n.index()).collect();
+            while let Some(i) = stack.pop() {
+                if i >= node_total || in_scene[i] {
+                    continue;
+                }
+                in_scene[i] = true;
+                if let Some(n) = doc.nodes().nth(i) {
+                    stack.extend(n.children().map(|c| c.index()));
+                }
+            }
+        }
+        Self {
+            doc,
+            buffers,
+            base,
+            options,
+            limits,
+            in_scene,
+            tri_total: 0,
+            // Reserved for the import report initialiser.
+        }
+    }
+}
+
+/// Skin import state threaded through the readers separately from [`ImportCx`] (empty until
+/// skinning support populates it).
+#[derive(Debug, Default)]
+struct SkinImport {}
+
+/// One glTF material as the importer uses it.
+#[derive(Clone, Debug, PartialEq)]
+struct ImportedMaterial {
+    base_color_factor: [f32; 4],
+    roughness: f32,
+    metallic: f32,
+    /// 0 = opaque; `MASK`: `alphaCutoff` (0.5 when absent); `BLEND`: 0.5.
+    alpha_cutoff: f32,
+    /// Largest component of `emissiveFactor` x `KHR_materials_emissive_strength` (1 when absent).
+    emit: f32,
+    /// Base-colour texture: (glTF image index, texture-coordinate set).
+    base_color: Option<(usize, u32)>,
+}
+
+impl ImportedMaterial {
+    fn from_gltf(material: &gltf::Material<'_>) -> Self {
+        let pbr = material.pbr_metallic_roughness();
+        let alpha_cutoff = match material.alpha_mode() {
+            gltf::material::AlphaMode::Opaque => 0.0,
+            gltf::material::AlphaMode::Mask => material.alpha_cutoff().unwrap_or(0.5),
+            gltf::material::AlphaMode::Blend => 0.5,
+        };
+        let ev = material.emissive_factor();
+        let emit = ev[0].max(ev[1]).max(ev[2]) * material.emissive_strength().unwrap_or(1.0);
+        let base_color = pbr.base_color_texture().map(|info| (info.texture().source().index(), info.tex_coord()));
+        Self {
+            base_color_factor: pbr.base_color_factor(),
+            roughness: pbr.roughness_factor(),
+            metallic: pbr.metallic_factor(),
+            alpha_cutoff,
+            emit,
+            base_color,
+        }
+    }
+
+    /// glTF's default material (factors 1, roughness 1, metallic 1, opaque, no emission, no
+    /// texture): `gltf::Material::default` is crate-private, so the values are written out and
+    /// checked by unit test against `from_gltf(&prim.material())`.
+    fn gltf_default() -> Self {
+        Self {
+            base_color_factor: [1.0, 1.0, 1.0, 1.0],
+            roughness: 1.0,
+            metallic: 1.0,
+            alpha_cutoff: 0.0,
+            emit: 0.0,
+            base_color: None,
+        }
+    }
+}
+
+/// Every document material (index = glTF material index) and the glTF default material.
+struct ImportedMaterials {
+    list: Vec<ImportedMaterial>,
+    default: ImportedMaterial,
+}
+
+impl ImportedMaterials {
+    /// The material of `prim`: `list[i]` for material index `i` (indexing so an impossible index
+    /// panics into `import_guarded`'s error, as `Primitive::material` does), else `default`.
+    fn of(&self, prim: &gltf::Primitive<'_>) -> &ImportedMaterial {
+        match prim.material().index() {
+            Some(i) => &self.list[i],
+            None => &self.default,
+        }
+    }
+}
+
+/// Decoded texture layers and where each used glTF image went.
+struct ImportedImages {
+    textures: Vec<Vec<u8>>,
+    large_textures: Vec<Vec<u8>>,
+    /// Sorted, deduplicated glTF image indices that were decoded.
+    used: Vec<usize>,
+    /// Their layer values (a `textures` index, or a `large_textures` index | `MESH_TEX_LARGE_BIT`).
+    layers: Vec<u32>,
+}
+
+impl ImportedImages {
+    fn layer_of_image(&self, img: usize) -> Option<u32> {
+        self.used.binary_search(&img).ok().map(|i| self.layers[i])
+    }
+}
+
+/// What `read_primitive` made of one primitive.
+enum PrimitiveRead {
+    Part(MeshPart),
+    NoTriangles,
+    SkippedMode(&'static str),
+}
+
+/// `POSITION`, `NORMAL`, the base texture's `TEXCOORD` set and `COLOR_0`, read and length-checked.
+struct BaseAttributes {
+    positions: Vec<[f32; 3]>,
+    normals: Vec<[f32; 3]>,
+    uvs: Vec<[f32; 2]>,
+    colors: Vec<[f32; 4]>,
+}
+
 fn import_inner(
     id: String,
     bytes: &[u8],
@@ -362,6 +519,34 @@ fn import_inner(
     limits: &ImportLimits,
 ) -> Result<MeshAsset, String> {
     let gltf::Gltf { document: doc, blob } = gltf::Gltf::from_slice(bytes).map_err(|e| e.to_string())?;
+    check_document_limits(&doc, limits)?;
+    let buffers = gltf::import_buffers(&doc, base, blob).map_err(|e| e.to_string())?;
+    let mut cx = ImportCx::new(&doc, &buffers, base, options, limits);
+    let nodes = read_nodes(&mut cx);
+    let mut skins = read_skins(&mut cx)?;
+    let mut materials = read_materials(&mut cx);
+    let mut images = read_base_color_images(&mut cx, &materials)?;
+    read_material_maps(&mut cx, &mut materials, &mut images)?;
+    let parts = read_primitives(&mut cx, &materials, &images, &mut skins)?;
+    let clips = read_animations(&mut cx)?;
+    let mut asset = MeshAsset::finish_full_with_options(
+        id,
+        "general",
+        "3D Mesh Asset",
+        CoordSpace::GltfYUp,
+        nodes,
+        parts,
+        clips,
+        images.textures,
+        *options,
+    )
+    .with_large_textures(images.large_textures);
+    finish_materials(&mut cx, &materials, &mut asset)?;
+    let asset = finish_skins(&mut cx, skins, asset)?;
+    Ok(asset)
+}
+
+fn check_document_limits(doc: &gltf::Document, limits: &ImportLimits) -> Result<(), String> {
     let node_total = doc.nodes().len();
     if node_total > limits.max_nodes {
         return Err(format!("{node_total} nodes (limit {})", limits.max_nodes));
@@ -369,10 +554,12 @@ fn import_inner(
     if doc.animations().len() > limits.max_animations {
         return Err(format!("{} animations (limit {})", doc.animations().len(), limits.max_animations));
     }
-    let buffers = gltf::import_buffers(&doc, base, blob).map_err(|e| e.to_string())?;
+    Ok(())
+}
 
-    // --- Nodes ---
-    let mut nodes: Vec<MeshNode> = doc
+fn read_nodes(cx: &mut ImportCx<'_>) -> Vec<MeshNode> {
+    let mut nodes: Vec<MeshNode> = cx
+        .doc
         .nodes()
         .map(|n| {
             let (t, r, s) = n.transform().decomposed();
@@ -391,204 +578,95 @@ fn import_inner(
             }
         })
         .collect();
-    for n in doc.nodes() {
+    for n in cx.doc.nodes() {
         for ch in n.children() {
             if ch.index() < nodes.len() && ch.index() != n.index() {
                 nodes[ch.index()].parent = Some(n.index());
             }
         }
     }
+    nodes
+}
 
-    // Nodes reachable from the scene that is displayed.
-    let scene = doc.default_scene().or_else(|| doc.scenes().next());
-    let mut in_scene = vec![scene.is_none(); node_total];
-    if let Some(sc) = scene {
-        let mut stack: Vec<usize> = sc.nodes().map(|n| n.index()).collect();
-        while let Some(i) = stack.pop() {
-            if i >= node_total || in_scene[i] {
-                continue;
-            }
-            in_scene[i] = true;
-            if let Some(n) = doc.nodes().nth(i) {
-                stack.extend(n.children().map(|c| c.index()));
-            }
-        }
-    }
+/// The skins of in-scene nodes (joint nodes, inverse bind matrices), read before the primitives so
+/// their `JOINTS_0` / `WEIGHTS_0` can be checked against them (not read yet: skinned meshes import
+/// in their bind pose).
+fn read_skins(_cx: &mut ImportCx<'_>) -> Result<SkinImport, String> {
+    Ok(SkinImport::default())
+}
 
-    // --- Base-colour images actually used, decoded in image order ---
-    let mut used_images: Vec<usize> = Vec::new();
-    for node in doc.nodes().filter(|n| in_scene[n.index()]) {
+fn read_materials(cx: &mut ImportCx<'_>) -> ImportedMaterials {
+    let list = cx.doc.materials().map(|m| ImportedMaterial::from_gltf(&m)).collect();
+    ImportedMaterials { list, default: ImportedMaterial::gltf_default() }
+}
+
+fn read_base_color_images(cx: &mut ImportCx<'_>, materials: &ImportedMaterials) -> Result<ImportedImages, String> {
+    let mut used: Vec<usize> = Vec::new();
+    for node in cx.doc.nodes().filter(|n| cx.in_scene[n.index()]) {
         if let Some(mesh) = node.mesh() {
             for prim in mesh.primitives() {
-                if let Some(info) = prim.material().pbr_metallic_roughness().base_color_texture() {
-                    used_images.push(info.texture().source().index());
+                if let Some((img, _)) = materials.of(&prim).base_color {
+                    used.push(img);
                 }
             }
         }
     }
-    used_images.sort_unstable();
-    used_images.dedup();
-    if used_images.len() > limits.max_images {
-        return Err(format!("{} textures (limit {})", used_images.len(), limits.max_images));
+    used.sort_unstable();
+    used.dedup();
+    if used.len() > cx.limits.max_images {
+        return Err(format!("{} textures (limit {})", used.len(), cx.limits.max_images));
     }
-    let mut textures: Vec<Vec<u8>> = Vec::with_capacity(used_images.len());
+    let mut textures: Vec<Vec<u8>> = Vec::with_capacity(used.len());
     let mut large_textures: Vec<Vec<u8>> = Vec::new();
     // Layer value of each used image: an index into `textures`, or into `large_textures` with
     // MESH_TEX_LARGE_BIT set.
-    let mut image_layers: Vec<u32> = Vec::with_capacity(used_images.len());
-    for &img in &used_images {
-        let raw = image_bytes(&doc, img, &buffers, base, limits)?;
-        let (rgba, is_large) =
-            decode_image(&raw, limits, options.wants_large_textures()).map_err(|e| format!("image #{img}: {e}"))?;
+    let mut layers: Vec<u32> = Vec::with_capacity(used.len());
+    for &img in &used {
+        let raw = image_bytes(cx.doc, img, cx.buffers, cx.base, cx.limits)?;
+        let (rgba, is_large) = decode_image(&raw, cx.limits, cx.options.wants_large_textures())
+            .map_err(|e| format!("image #{img}: {e}"))?;
         if is_large {
-            image_layers.push(large_textures.len() as u32 | MESH_TEX_LARGE_BIT);
+            layers.push(large_textures.len() as u32 | MESH_TEX_LARGE_BIT);
             large_textures.push(rgba);
         } else {
-            image_layers.push(textures.len() as u32);
+            layers.push(textures.len() as u32);
             textures.push(rgba);
         }
     }
-    let layer_of_image = |img: usize| used_images.binary_search(&img).ok().map(|i| image_layers[i]);
+    Ok(ImportedImages { textures, large_textures, used, layers })
+}
 
-    // --- Primitives ---
+/// Normal, occlusion, metallic-roughness and emissive maps and their transforms (not read yet).
+fn read_material_maps(
+    _cx: &mut ImportCx<'_>,
+    _materials: &mut ImportedMaterials,
+    _images: &mut ImportedImages,
+) -> Result<(), String> {
+    Ok(())
+}
+
+fn read_primitives(
+    cx: &mut ImportCx<'_>,
+    materials: &ImportedMaterials,
+    images: &ImportedImages,
+    skins: &mut SkinImport,
+) -> Result<Vec<MeshPart>, String> {
     let mut parts = Vec::new();
-    let mut tri_total = 0usize;
     let mut skipped_modes: Vec<&'static str> = Vec::new();
-    for node in doc.nodes() {
-        if !in_scene[node.index()] {
+    for node in cx.doc.nodes() {
+        if !cx.in_scene[node.index()] {
             continue;
         }
         let Some(mesh) = node.mesh() else { continue };
         for prim in mesh.primitives() {
-            let mode = prim.mode();
-            if !matches!(mode, Mode::Triangles | Mode::TriangleStrip | Mode::TriangleFan) {
-                skipped_modes.push(match mode {
-                    Mode::Points => "POINTS",
-                    Mode::Lines => "LINES",
-                    Mode::LineLoop => "LINE_LOOP",
-                    _ => "LINE_STRIP",
-                });
-                continue;
-            }
-            let pos_acc = prim
-                .get(&gltf::Semantic::Positions)
-                .ok_or_else(|| format!("mesh '{}' has a primitive without POSITION", mesh.name().unwrap_or("?")))?;
-            let vcount = check_accessor(&pos_acc, &buffers, limits.max_accessor_elements, "POSITION")?;
-
-            let material = prim.material();
-            let pbr = material.pbr_metallic_roughness();
-            let base_tex = pbr.base_color_texture();
-            let tc_set = base_tex.as_ref().map(|t| t.tex_coord()).unwrap_or(0);
-            for (sem, what) in [
-                (gltf::Semantic::Normals, "NORMAL"),
-                (gltf::Semantic::TexCoords(tc_set), "TEXCOORD"),
-                (gltf::Semantic::Colors(0), "COLOR_0"),
-            ] {
-                if let Some(acc) = prim.get(&sem) {
-                    let n = check_accessor(&acc, &buffers, limits.max_accessor_elements, what)?;
-                    if n != vcount {
-                        return Err(format!("{what} has {n} elements but POSITION has {vcount}"));
-                    }
-                }
-            }
-
-            let reader = prim.reader(|buf| buffers.get(buf.index()).map(|d| &d.0[..]));
-            let positions: Vec<[f32; 3]> = reader.read_positions().ok_or("POSITION must be float VEC3")?.collect();
-            let normals: Vec<[f32; 3]> = match prim.get(&gltf::Semantic::Normals) {
-                Some(_) => reader.read_normals().ok_or("NORMAL must be float VEC3")?.collect(),
-                None => vec![[0.0; 3]; positions.len()],
-            };
-            let uvs: Vec<[f32; 2]> = match prim.get(&gltf::Semantic::TexCoords(tc_set)) {
-                Some(_) => reader.read_tex_coords(tc_set).ok_or("unsupported TEXCOORD type")?.into_f32().collect(),
-                None => vec![[0.0; 2]; positions.len()],
-            };
-            let colors: Vec<[f32; 4]> = match prim.get(&gltf::Semantic::Colors(0)) {
-                Some(_) => reader.read_colors(0).ok_or("unsupported COLOR_0 type")?.into_rgba_f32().collect(),
-                None => vec![[1.0; 4]; positions.len()],
-            };
-            if normals.len() != positions.len() || uvs.len() != positions.len() || colors.len() != positions.len() {
-                return Err("vertex attribute arrays have different lengths".into());
-            }
-
-            let factor = pbr.base_color_factor();
-            let rough = pbr.roughness_factor();
-            let metallic = pbr.metallic_factor();
-            let alpha_cutoff = match material.alpha_mode() {
-                gltf::material::AlphaMode::Opaque => 0.0,
-                gltf::material::AlphaMode::Mask => material.alpha_cutoff().unwrap_or(0.5),
-                gltf::material::AlphaMode::Blend => 0.5,
-            };
-            let ev = material.emissive_factor();
-            let emit = ev[0].max(ev[1]).max(ev[2]) * material.emissive_strength().unwrap_or(1.0);
-            let tex_layer =
-                base_tex.and_then(|info| layer_of_image(info.texture().source().index())).unwrap_or(NO_MESH_TEX);
-
-            let vertices: Vec<MeshVertex> = (0..positions.len())
-                .map(|i| MeshVertex {
-                    pos: positions[i],
-                    normal: normals[i],
-                    uv: uvs[i],
-                    color: [
-                        colors[i][0] * factor[0],
-                        colors[i][1] * factor[1],
-                        colors[i][2] * factor[2],
-                        colors[i][3] * factor[3],
-                    ],
-                })
-                .collect();
-
-            let raw_indices: Vec<u32> = match prim.indices() {
-                Some(acc) => {
-                    check_accessor(&acc, &buffers, limits.max_accessor_elements, "indices")?;
-                    reader.read_indices().ok_or("unsupported index type")?.into_u32().collect()
-                }
-                None => (0..positions.len() as u32).collect(),
-            };
-            let tri_indices: Vec<[u32; 3]> = match mode {
-                Mode::TriangleStrip => (0..raw_indices.len().saturating_sub(2))
-                    .map(|i| {
-                        if i % 2 == 0 {
-                            [raw_indices[i], raw_indices[i + 1], raw_indices[i + 2]]
-                        } else {
-                            [raw_indices[i + 1], raw_indices[i], raw_indices[i + 2]]
-                        }
-                    })
-                    .collect(),
-                Mode::TriangleFan => (1..raw_indices.len().saturating_sub(1))
-                    .map(|i| [raw_indices[0], raw_indices[i], raw_indices[i + 1]])
-                    .collect(),
-                _ => raw_indices.as_chunks::<3>().0.to_vec(),
-            };
-            tri_total += tri_indices.len();
-            if tri_total > limits.max_triangles {
-                return Err(format!("more than {} triangles", limits.max_triangles));
-            }
-
-            let mut tris = Vec::with_capacity(tri_indices.len());
-            for idx in tri_indices {
-                let [i0, i1, i2] = idx.map(|i| i as usize);
-                if i0 >= vertices.len() || i1 >= vertices.len() || i2 >= vertices.len() {
-                    continue;
-                }
-                let avg = |c: usize| (vertices[i0].color[c] + vertices[i1].color[c] + vertices[i2].color[c]) / 3.0;
-                // glTF colours are linear; the engine stores albedo sRGB-encoded (decoded once
-                // in the resolve pass, like textures and procedural materials).
-                let enc = |c: usize| linear_to_srgb(avg(c));
-                tris.push(StaticTri {
-                    indices: idx,
-                    tex_layer,
-                    rgba: pack_rgba_f32([enc(0), enc(1), enc(2), avg(3)]),
-                    rough_emit: pack_rough_emit(rough, emit),
-                    metallic,
-                    alpha_cutoff,
-                });
-            }
-            if !tris.is_empty() {
-                parts.push(MeshPart { node_idx: node.index(), vertices, tris });
+            let material = materials.of(&prim);
+            match read_primitive(cx, &node, &mesh, &prim, material, images, skins)? {
+                PrimitiveRead::Part(part) => parts.push(part),
+                PrimitiveRead::NoTriangles => {}
+                PrimitiveRead::SkippedMode(name) => skipped_modes.push(name),
             }
         }
     }
-
     if parts.is_empty() {
         return Err(if skipped_modes.is_empty() {
             "glTF contained zero triangle primitives".into()
@@ -599,17 +677,187 @@ fn import_inner(
             )
         });
     }
+    Ok(parts)
+}
 
-    // --- Animation clips ---
+fn read_primitive(
+    cx: &mut ImportCx<'_>,
+    node: &gltf::Node<'_>,
+    mesh: &gltf::Mesh<'_>,
+    prim: &gltf::Primitive<'_>,
+    material: &ImportedMaterial,
+    images: &ImportedImages,
+    skins: &mut SkinImport,
+) -> Result<PrimitiveRead, String> {
+    let mode = prim.mode();
+    if !matches!(mode, Mode::Triangles | Mode::TriangleStrip | Mode::TriangleFan) {
+        return Ok(PrimitiveRead::SkippedMode(match mode {
+            Mode::Points => "POINTS",
+            Mode::Lines => "LINES",
+            Mode::LineLoop => "LINE_LOOP",
+            _ => "LINE_STRIP",
+        }));
+    }
+    let pos_acc = prim
+        .get(&gltf::Semantic::Positions)
+        .ok_or_else(|| format!("mesh '{}' has a primitive without POSITION", mesh.name().unwrap_or("?")))?;
+    let vcount = check_accessor(&pos_acc, cx.buffers, cx.limits.max_accessor_elements, "POSITION")?;
+
+    let tc_set = material.base_color.map(|(_, tc)| tc).unwrap_or(0);
+    let attrs = read_base_attributes(cx, prim, tc_set, vcount)?;
+
+    let factor = material.base_color_factor;
+    let rough = material.roughness;
+    let metallic = material.metallic;
+    let alpha_cutoff = material.alpha_cutoff;
+    let emit = material.emit;
+    let tex_layer = material.base_color.and_then(|(img, _)| images.layer_of_image(img)).unwrap_or(NO_MESH_TEX);
+
+    let vertices: Vec<MeshVertex> = (0..attrs.positions.len())
+        .map(|i| MeshVertex {
+            pos: attrs.positions[i],
+            normal: attrs.normals[i],
+            uv: attrs.uvs[i],
+            color: [
+                attrs.colors[i][0] * factor[0],
+                attrs.colors[i][1] * factor[1],
+                attrs.colors[i][2] * factor[2],
+                attrs.colors[i][3] * factor[3],
+            ],
+        })
+        .collect();
+
+    let raw_indices: Vec<u32> = match prim.indices() {
+        Some(acc) => {
+            check_accessor(&acc, cx.buffers, cx.limits.max_accessor_elements, "indices")?;
+            let reader = prim.reader(|buf| cx.buffers.get(buf.index()).map(|d| &d.0[..]));
+            reader.read_indices().ok_or("unsupported index type")?.into_u32().collect()
+        }
+        None => (0..attrs.positions.len() as u32).collect(),
+    };
+    let tri_indices: Vec<[u32; 3]> = match mode {
+        Mode::TriangleStrip => (0..raw_indices.len().saturating_sub(2))
+            .map(|i| {
+                if i % 2 == 0 {
+                    [raw_indices[i], raw_indices[i + 1], raw_indices[i + 2]]
+                } else {
+                    [raw_indices[i + 1], raw_indices[i], raw_indices[i + 2]]
+                }
+            })
+            .collect(),
+        Mode::TriangleFan => (1..raw_indices.len().saturating_sub(1))
+            .map(|i| [raw_indices[0], raw_indices[i], raw_indices[i + 1]])
+            .collect(),
+        _ => raw_indices.as_chunks::<3>().0.to_vec(),
+    };
+    cx.tri_total += tri_indices.len();
+    if cx.tri_total > cx.limits.max_triangles {
+        return Err(format!("more than {} triangles", cx.limits.max_triangles));
+    }
+
+    let mut tris = Vec::with_capacity(tri_indices.len());
+    for idx in tri_indices {
+        let [i0, i1, i2] = idx.map(|i| i as usize);
+        if i0 >= vertices.len() || i1 >= vertices.len() || i2 >= vertices.len() {
+            continue;
+        }
+        let avg = |c: usize| (vertices[i0].color[c] + vertices[i1].color[c] + vertices[i2].color[c]) / 3.0;
+        // glTF colours are linear; the engine stores albedo sRGB-encoded (decoded once
+        // in the resolve pass, like textures and procedural materials).
+        let enc = |c: usize| linear_to_srgb(avg(c));
+        tris.push(StaticTri {
+            indices: idx,
+            tex_layer,
+            rgba: pack_rgba_f32([enc(0), enc(1), enc(2), avg(3)]),
+            rough_emit: pack_rough_emit(rough, emit),
+            metallic,
+            alpha_cutoff,
+        });
+    }
+    if tris.is_empty() {
+        return Ok(PrimitiveRead::NoTriangles);
+    }
+    let mut part = MeshPart { node_idx: node.index(), vertices, tris, surface: PartSurface::default() };
+    read_surface_attributes(cx, node, prim, material, &mut part)?;
+    read_skin_attributes(cx, node, prim, &part, skins)?;
+    Ok(PrimitiveRead::Part(part))
+}
+
+fn read_base_attributes(
+    cx: &mut ImportCx<'_>,
+    prim: &gltf::Primitive<'_>,
+    tc_set: u32,
+    vcount: usize,
+) -> Result<BaseAttributes, String> {
+    for (sem, what) in [
+        (gltf::Semantic::Normals, "NORMAL"),
+        (gltf::Semantic::TexCoords(tc_set), "TEXCOORD"),
+        (gltf::Semantic::Colors(0), "COLOR_0"),
+    ] {
+        if let Some(acc) = prim.get(&sem) {
+            let n = check_accessor(&acc, cx.buffers, cx.limits.max_accessor_elements, what)?;
+            if n != vcount {
+                return Err(format!("{what} has {n} elements but POSITION has {vcount}"));
+            }
+        }
+    }
+
+    let reader = prim.reader(|buf| cx.buffers.get(buf.index()).map(|d| &d.0[..]));
+    let positions: Vec<[f32; 3]> = reader.read_positions().ok_or("POSITION must be float VEC3")?.collect();
+    let normals: Vec<[f32; 3]> = match prim.get(&gltf::Semantic::Normals) {
+        Some(_) => reader.read_normals().ok_or("NORMAL must be float VEC3")?.collect(),
+        None => vec![[0.0; 3]; positions.len()],
+    };
+    let uvs: Vec<[f32; 2]> = match prim.get(&gltf::Semantic::TexCoords(tc_set)) {
+        Some(_) => reader.read_tex_coords(tc_set).ok_or("unsupported TEXCOORD type")?.into_f32().collect(),
+        None => vec![[0.0; 2]; positions.len()],
+    };
+    let colors: Vec<[f32; 4]> = match prim.get(&gltf::Semantic::Colors(0)) {
+        Some(_) => reader.read_colors(0).ok_or("unsupported COLOR_0 type")?.into_rgba_f32().collect(),
+        None => vec![[1.0; 4]; positions.len()],
+    };
+    if normals.len() != positions.len() || uvs.len() != positions.len() || colors.len() != positions.len() {
+        return Err("vertex attribute arrays have different lengths".into());
+    }
+    Ok(BaseAttributes { positions, normals, uvs, colors })
+}
+
+/// Tangents, the second texture-coordinate set and texture transforms, into `part.surface` (not
+/// read yet: a primitive keeps its base attributes only).
+fn read_surface_attributes(
+    _cx: &mut ImportCx<'_>,
+    _node: &gltf::Node<'_>,
+    _prim: &gltf::Primitive<'_>,
+    _material: &ImportedMaterial,
+    _part: &mut MeshPart,
+) -> Result<(), String> {
+    Ok(())
+}
+
+/// `JOINTS_0` and `WEIGHTS_0` of the part's primitive, recorded in `skins` (one entry per call, so
+/// entries stay in part order; not read yet: every part is rigid).
+fn read_skin_attributes(
+    _cx: &mut ImportCx<'_>,
+    _node: &gltf::Node<'_>,
+    _prim: &gltf::Primitive<'_>,
+    _part: &MeshPart,
+    _skins: &mut SkinImport,
+) -> Result<(), String> {
+    Ok(())
+}
+
+fn read_animations(cx: &mut ImportCx<'_>) -> Result<Vec<AnimationClip>, String> {
     let mut clips = Vec::new();
-    for anim in doc.animations() {
+    for anim in cx.doc.animations() {
         let mut duration = 0.0f32;
         let mut channels = Vec::new();
         for ch in anim.channels() {
             let node_idx = ch.target().node().index();
             let sampler = ch.sampler();
-            let n_in = check_accessor(&sampler.input(), &buffers, limits.max_accessor_elements, "animation input")?;
-            let n_out = check_accessor(&sampler.output(), &buffers, limits.max_accessor_elements, "animation output")?;
+            let n_in =
+                check_accessor(&sampler.input(), cx.buffers, cx.limits.max_accessor_elements, "animation input")?;
+            let n_out =
+                check_accessor(&sampler.output(), cx.buffers, cx.limits.max_accessor_elements, "animation output")?;
             let interpolation = match sampler.interpolation() {
                 gltf::animation::Interpolation::Linear => Interpolation::Linear,
                 gltf::animation::Interpolation::Step => Interpolation::Step,
@@ -627,7 +875,7 @@ fn import_inner(
                     interpolation.as_gltf_str()
                 ));
             }
-            let reader = ch.reader(|buf| buffers.get(buf.index()).map(|d| &d.0[..]));
+            let reader = ch.reader(|buf| cx.buffers.get(buf.index()).map(|d| &d.0[..]));
             let times: Vec<f32> = reader.read_inputs().ok_or("animation input must be float")?.collect();
             if times.iter().any(|t| !t.is_finite() || *t < 0.0) || times.windows(2).any(|w| w[1] < w[0]) {
                 return Err(format!("animation '{}' has invalid keyframe times", anim.name().unwrap_or("")));
@@ -649,19 +897,22 @@ fn import_inner(
         }
         clips.push(AnimationClip::named(anim.name().unwrap_or(""), duration, channels));
     }
+    Ok(clips)
+}
 
-    Ok(MeshAsset::finish_full_with_options(
-        id,
-        "general",
-        "3D Mesh Asset",
-        CoordSpace::GltfYUp,
-        nodes,
-        parts,
-        clips,
-        textures,
-        *options,
-    )
-    .with_large_textures(large_textures))
+/// Builds the mesh's material table from `materials` (not yet: materials live in per-triangle
+/// values).
+fn finish_materials(
+    _cx: &mut ImportCx<'_>,
+    _materials: &ImportedMaterials,
+    _asset: &mut MeshAsset,
+) -> Result<(), String> {
+    Ok(())
+}
+
+/// Attaches the skins and per-part skin data to the finished mesh (not yet).
+fn finish_skins(_cx: &mut ImportCx<'_>, _skins: SkinImport, asset: MeshAsset) -> Result<MeshAsset, String> {
+    Ok(asset)
 }
 
 #[cfg(test)]
@@ -1011,5 +1262,15 @@ mod tests {
             assert_eq!(rgba.len(), 256 * 256 * 4);
             assert_eq!(rgba[0], 100);
         }
+    }
+
+    #[test]
+    fn default_material_matches_the_gltf_crate() {
+        let (doc, bin) = triangle_doc(3, json!({}));
+        let bytes = glb(&doc, &bin);
+        let gltf::Gltf { document, .. } = gltf::Gltf::from_slice(&bytes).unwrap();
+        let prim = document.meshes().next().unwrap().primitives().next().unwrap();
+        assert_eq!(prim.material().index(), None);
+        assert_eq!(ImportedMaterial::from_gltf(&prim.material()), ImportedMaterial::gltf_default());
     }
 }
