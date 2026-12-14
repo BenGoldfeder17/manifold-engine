@@ -294,6 +294,8 @@ pub struct PartSurface {
     /// Per-vertex `TANGENT` attributes in glTF space before the node transform (`w` = bitangent
     /// sign); empty, or exactly `MeshPart::vertices.len()` entries.
     pub tangents: Vec<[f32; 4]>,
+    /// `true` when the imported primitive had no `TEXCOORD` accessor for its material's UV set.
+    pub uvs_missing: bool,
 }
 
 /// Most joint influences per vertex (glTF `JOINTS_0` / `WEIGHTS_0`).

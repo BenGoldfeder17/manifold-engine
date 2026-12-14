@@ -42,6 +42,7 @@ pub mod starter;
 pub mod starter_ext;
 pub mod starter_mega;
 pub mod tri_material_bits;
+mod vertex_colour_bake;
 
 pub use atlas::{
     AtlasImage, AtlasRect, DECAL_TILE, SPRITE_COLS, SPRITE_ROWS, SPRITE_TILE_H, SPRITE_TILE_W, decal_atlas,

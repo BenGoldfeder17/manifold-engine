@@ -12,8 +12,12 @@
 //! What is imported: the nodes of the default scene (or of the first scene; all nodes when the file
 //! has no scene) with their hierarchy and TRS / matrix transforms; triangle, triangle-strip and
 //! triangle-fan primitives (point and line primitives are skipped; a file with only those is an
-//! error); per-vertex colour times `baseColorFactor` (both linear in glTF; averaged per triangle
-//! and stored sRGB-encoded like every albedo in the engine, alpha kept); per-vertex normals
+//! error); per-vertex colour times `baseColorFactor` (both linear in glTF; when colours vary
+//! inside a triangle and the material's UVs lie in `0..1` without overlapping differently coloured
+//! triangles, baked into a copy of the base-colour texture layer with linear-light multiplication
+//! and clamped gutter dilation, leaving the triangle tint white; otherwise averaged per triangle
+//! and stored sRGB-encoded like every albedo in the engine, alpha kept, with the reason recorded
+//! in the import report); per-vertex normals
 //! (smooth shading; a primitive without normals is flat-shaded), texture coordinates (not wrapped,
 //! so tiling survives, with one `KHR_texture_transform` per material baked into the vertex UVs)
 //! and vertex tangents (`TANGENT`, kept where a material keeps a normal map without a rotating or
@@ -46,6 +50,7 @@ use crate::mesh_material::MeshMaterial;
 use crate::mesh_texture::{
     LARGE_MESH_TEX_SIZE, MESH_TEX_LARGE_BIT, is_large_layer, resample_data_box, resample_normal_box, resample_rgba_box,
 };
+use crate::vertex_colour_bake::{BakeRefusal, bake_vertex_colours};
 use gltf::mesh::Mode;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -1557,8 +1562,10 @@ fn read_surface_attributes(
     let mesh_name = node.mesh().and_then(|m| m.name()).unwrap_or("?");
     let prim_idx = prim.index();
 
+    let uvs_missing = prim.get(&gltf::Semantic::TexCoords(material.uv.set)).is_none();
+    part.surface.uvs_missing = uvs_missing;
     let needs_uvs = material.mesh_material.base_layer != NO_MESH_TEX || material.mesh_material.has_maps();
-    if needs_uvs && prim.get(&gltf::Semantic::TexCoords(material.uv.set)).is_none() {
+    if needs_uvs && uvs_missing {
         cx.report.dropped.push(format!(
             "mesh '{mesh_name}' primitive {prim_idx}: no TEXCOORD_{} for material '{}'",
             material.uv.set, material.name
@@ -1774,12 +1781,10 @@ fn read_animations(cx: &mut ImportCx<'_>) -> Result<Vec<AnimationClip>, String> 
     Ok(clips)
 }
 
-/// Stores the used glTF materials on the finished mesh in `local` (1-based) order.
-fn finish_materials(
-    _cx: &mut ImportCx<'_>,
-    materials: &ImportedMaterials,
-    asset: &mut MeshAsset,
-) -> Result<(), String> {
+/// Stores the used glTF materials on the finished mesh in `local` (1-based) order, and bakes any
+/// primitive whose vertex colours vary inside a triangle into a base-colour texture layer over
+/// its UVs.
+fn finish_materials(cx: &mut ImportCx<'_>, materials: &ImportedMaterials, asset: &mut MeshAsset) -> Result<(), String> {
     let mut mats = Vec::new();
     for m in &materials.list {
         if m.local != 0 {
@@ -1788,6 +1793,94 @@ fn finish_materials(
         }
     }
     asset.materials = mats;
+
+    const VARY_EPS: f32 = 0.5 / 255.0;
+    let white_rgba = pack_rgba_f32([1.0, 1.0, 1.0, 1.0]);
+    let mut baked_layers = 0usize;
+    let mut any_baked = false;
+    let asset_id = asset.id.clone();
+
+    for (part_idx, part) in asset.parts.iter_mut().enumerate() {
+        let varies = part.tris.iter().any(|st| {
+            let [i0, i1, i2] = st.indices.map(|i| i as usize);
+            let (Some(v0), Some(v1), Some(v2)) = (part.vertices.get(i0), part.vertices.get(i1), part.vertices.get(i2))
+            else {
+                return false;
+            };
+            (0..4).any(|c| {
+                (v0.color[c] - v1.color[c]).abs() > VARY_EPS
+                    || (v0.color[c] - v2.color[c]).abs() > VARY_EPS
+                    || (v1.color[c] - v2.color[c]).abs() > VARY_EPS
+            })
+        });
+        if !varies {
+            continue;
+        }
+        let node_name = asset.nodes.get(part.node_idx).map(|n| n.name.as_str()).unwrap_or("?");
+        if part.surface.uvs_missing {
+            cx.report.dropped.push(format!(
+                "mesh '{asset_id}' part {part_idx} (node '{node_name}'): vertex colours averaged per triangle ({})",
+                BakeRefusal::NoUvs.reason()
+            ));
+            continue;
+        }
+        if baked_layers >= cx.limits.max_images {
+            cx.report.dropped.push(format!(
+                "mesh '{asset_id}' part {part_idx} (node '{node_name}'): vertex colours averaged per triangle (the model already has {} baked layers)",
+                cx.limits.max_images
+            ));
+            continue;
+        }
+
+        let base_word = part.tris.first().map_or(NO_MESH_TEX, |t| t.tex_layer);
+        let (is_large, base_slice): (bool, Option<&[u8]>) = if base_word == NO_MESH_TEX {
+            (cx.options.wants_large_textures(), None)
+        } else if is_large_layer(base_word) {
+            let idx = (base_word & !MESH_TEX_LARGE_BIT) as usize;
+            (true, asset.large_textures.get(idx).map(Vec::as_slice))
+        } else {
+            let idx = base_word as usize;
+            (false, asset.textures.get(idx).map(Vec::as_slice))
+        };
+        let side = if is_large { LARGE_MESH_TEX_SIZE } else { MESH_TEX_SIZE };
+
+        let tri_indices: Vec<[u32; 3]> = part.tris.iter().map(|t| t.indices).collect();
+        let uvs: Vec<[f32; 2]> = part.vertices.iter().map(|v| v.uv).collect();
+        let colours: Vec<[f32; 4]> = part.vertices.iter().map(|v| v.color).collect();
+
+        match bake_vertex_colours(&tri_indices, &uvs, &colours, base_slice, side) {
+            Ok(layer_data) => {
+                let new_word = if is_large {
+                    let idx = asset.large_textures.len() as u32 | MESH_TEX_LARGE_BIT;
+                    asset.large_textures.push(layer_data);
+                    idx
+                } else {
+                    let idx = asset.textures.len() as u32;
+                    asset.textures.push(layer_data);
+                    idx
+                };
+                for st in &mut part.tris {
+                    st.tex_layer = new_word;
+                    st.rgba = white_rgba;
+                }
+                baked_layers += 1;
+                any_baked = true;
+                cx.report.kept.push(format!(
+                    "mesh '{asset_id}' part {part_idx} (node '{node_name}'): vertex colours baked into a {side}x{side} layer"
+                ));
+            }
+            Err(refusal) => {
+                cx.report.dropped.push(format!(
+                    "mesh '{asset_id}' part {part_idx} (node '{node_name}'): vertex colours averaged per triangle ({})",
+                    refusal.reason()
+                ));
+            }
+        }
+    }
+
+    if any_baked {
+        asset.rest_bvh = asset.compute_rest_bvh();
+    }
     Ok(())
 }
 

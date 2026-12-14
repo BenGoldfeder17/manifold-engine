@@ -52,7 +52,7 @@ pub fn mip_level_count(size: u32) -> u32 {
     32 - size.max(1).leading_zeros()
 }
 
-fn decode_lut() -> &'static [f32; 256] {
+pub(crate) fn decode_lut() -> &'static [f32; 256] {
     static LUT: OnceLock<[f32; 256]> = OnceLock::new();
     LUT.get_or_init(|| std::array::from_fn(|i| srgb_to_linear(i as f32 / 255.0)))
 }
@@ -64,7 +64,7 @@ fn encode_thresholds() -> &'static [f32; 255] {
 }
 
 /// Linear `0..1` to the nearest sRGB-encoded byte (same as rounding `linear_to_srgb(v) * 255`).
-fn encode_srgb(v: f32) -> u8 {
+pub(crate) fn encode_srgb(v: f32) -> u8 {
     encode_thresholds().partition_point(|&t| t <= v) as u8
 }
 
