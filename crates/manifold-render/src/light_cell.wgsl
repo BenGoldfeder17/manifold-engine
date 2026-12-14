@@ -1,0 +1,240 @@
+// Primary shading of cell surfaces and custom PBR override helpers (uses MESH_TEX_LOD_BIAS from light_mesh.wgsl).
+// Stage A: world fills this file.
+
+fn custom_pbr_scale(m: u32) -> f32 { return max(custom_pbr_slots.params[m].x, 1.0e-3); }
+
+// Mip level of a custom PBR override at a primary hit: texels per cell (array side / scale)
+// times the true pixel footprint in cells, stretched by the view angle, plus MESH_TEX_LOD_BIAS
+// (defined in light_mesh.wgsl).
+fn custom_pbr_lod(sc: f32, tex_footprint: f32, cos_view: f32) -> f32 {
+  let tdim = f32(textureDimensions(t_custom_pbr).x);
+  let texels_per_px = tdim / sc * tex_footprint / sqrt(clamp(cos_view, 0.02, 1.0));
+  return log2(max(texels_per_px, 1.0e-6)) + MESH_TEX_LOD_BIAS;
+}
+
+struct CellSurfMat {
+  albedo: vec3<f32>,
+  rough: f32,
+  gloss: f32,
+  metallic: f32,
+  emissive: vec3<f32>,
+  bump: vec3<f32>,
+}
+
+// Procedural material plus the optional image override of one cell surface (primary hits).
+// `tex_footprint` is the true pixel footprint in cells and `cos_view` the view cosine in the
+// hit chart, both for the override's mip level. The only place primary hits on cell surfaces
+// evaluate a material (shade_cell_primary calls it once, or twice inside a floor blend's band).
+fn eval_cell_surface(mi: MatIn, m_surf: u32, tex_footprint: f32, cos_view: f32) -> CellSurfMat {
+  var o: CellSurfMat;
+  let s = evaluate_material(mi);
+  o.albedo = s.albedo;
+  o.rough = s.rough;
+  o.gloss = s.gloss;
+  o.metallic = clamp((s.gloss - 0.45) * 1.9, 0.0, 0.94);
+  o.emissive = s.emissive * srgb_to_lin(u.light_time.rgb);
+  o.bump = s.bump;
+  // Optional custom image-based PBR texture override (`assets/textures/custom/<slug>_{albedo,normal,orm}.png`)
+  if (mi.mat < 255u && m_surf != 6u) {
+    let slot_v = custom_pbr_slots.slots[mi.mat >> 2u];
+    let base_layer = slot_v[mi.mat & 3u];
+    if (base_layer != NO_MESH_TEX) {
+      // Filtered (bilinear up close, trilinear mips far away) at the level the true pixel
+      // footprint and the view angle in the hit chart ask for; the repeat sampler tiles `uvs`.
+      let sc = custom_pbr_scale(mi.mat);
+      let uvs = mi.uv / sc;
+      let lod = custom_pbr_lod(sc, tex_footprint, cos_view);
+      let c_alb = textureSampleLevel(t_custom_pbr, s_mesh_tex, uvs, i32(base_layer), lod).rgb;
+      let c_nrm = textureSampleLevel(t_custom_pbr, s_mesh_tex, uvs, i32(base_layer + 1u), lod).rgb * 2.0 - vec3<f32>(1.0);
+      let c_orm4 = textureSampleLevel(t_custom_pbr, s_mesh_tex, uvs, i32(base_layer + 2u), lod);
+      let c_orm = c_orm4.rgb;
+      o.albedo = clamp(c_alb * mix(0.60, 1.0, c_orm.r), vec3<f32>(0.02), vec3<f32>(0.98));
+      o.rough = clamp(c_orm.g, 0.04, 1.0);
+      o.metallic = clamp(c_orm.b, 0.0, 0.98);
+      o.gloss = clamp(mix((1.0 - o.rough) * 0.48, 0.94, o.metallic), 0.02, 0.96);
+      o.bump = normalize(vec3<f32>(c_nrm.x, c_nrm.y, max(c_nrm.z, 0.25)));
+      // The override's own emission replaces the procedural material's (a neon slot overridden
+      // by a photo no longer glows); the ORM alpha masks it per texel.
+      let ce = custom_pbr_slots.emissive[mi.mat];
+      if (ce.a > 0.5) {
+        o.emissive = ce.rgb * c_orm4.a * srgb_to_lin(u.light_time.rgb);
+      }
+    }
+  }
+  return o;
+}
+
+fn shade_cell_primary(h: PrimaryHit, c: Cell) -> PrimarySurface {
+  var ps = primary_surface_default(h.geom_n);
+  let time = u.light_time.w;
+  let uvm = surface_uv_and_mat(c, h.surf, h.pos, h.geom_n, h.index);
+  let lk = cell_light(c);
+  let ll = light_flicker_level(lk, h.cell, time);
+  var m_surf = 2u;
+  if (h.surf == SURF_FLOOR) { m_surf = 0u; }
+  else if (h.surf == SURF_CEIL) { m_surf = 1u; }
+  else if (h.surf == SURF_PILLAR) { m_surf = 4u; }
+  else if (h.surf == SURF_PROP) { m_surf = 5u; }
+  else if (h.surf == SURF_EXIT_PANEL) { m_surf = select(6u, 2u, edge_has_wall_mat(c.e_info[min(h.index, 3u)])); }
+  else if (h.surf == SURF_RISER || h.surf == SURF_SOFFIT) { m_surf = 7u; }
+
+  var min_in: MatIn;
+  min_in.mat = u32(uvm.z);
+  min_in.surf = m_surf;
+  min_in.uv = uvm.xy;
+  min_in.cell_hash = cell_hash(c);
+  min_in.zone = cell_zone(c);
+  min_in.footprint = h.footprint;
+  min_in.light_level = ll;
+  min_in.light_kind = lk;
+  min_in.time = time;
+
+  // View cosine in the hit chart and the true pixel footprint (`footprint` is floored for the
+  // procedural grain), for the mip level of image overrides.
+  let d_hit = dir_in_hit_chart(h.primary_dir, h.rot_code, h.view_flip);
+  let cos_view_o = abs(dot(h.geom_n, normalize(d_hit)));
+  let tex_fp = h.tex_footprint;
+  // Inside a floor blend's band (`Cell::floor_blend`) the two floor materials are evaluated and
+  // mixed by weight; everywhere else this runs once with `min_in` as it is.
+  let bt = select(0.0, cell_floor_blend_t(c, h.pos.xy), h.surf == SURF_FLOOR);
+  let two = bt > 0.0 && bt < 1.0;
+  var acc: CellSurfMat;
+  for (var k = 0u; k < select(1u, 2u, two); k = k + 1u) {
+    var mi = min_in;
+    var wk = 1.0;
+    if (two) {
+      mi.mat = select(cell_floor_mat(c), cell_floor_blend_mat(c), k == 1u);
+      wk = select(1.0 - bt, bt, k == 1u);
+    }
+    let sm = eval_cell_surface(mi, m_surf, tex_fp, cos_view_o);
+    acc.albedo = acc.albedo + sm.albedo * wk;
+    acc.rough = acc.rough + sm.rough * wk;
+    acc.gloss = acc.gloss + sm.gloss * wk;
+    acc.metallic = acc.metallic + sm.metallic * wk;
+    acc.emissive = acc.emissive + sm.emissive * wk;
+    acc.bump = acc.bump + sm.bump * wk;
+  }
+  var albedo = acc.albedo;
+  var rough = acc.rough;
+  var gloss = acc.gloss;
+  let metallic = acc.metallic;
+  var emissive = acc.emissive;
+  let bump_ts = acc.bump;
+
+  // Perturb shading normal gently from procedural or image-based tangent-space normal map
+  let up_ref = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(h.geom_n.z) < 0.9);
+  let tang = normalize(cross(up_ref, h.geom_n));
+  let bitang = cross(h.geom_n, tang);
+  var shade_n = normalize(tang * bump_ts.x * 0.42 + bitang * bump_ts.y * 0.42 + h.geom_n * bump_ts.z);
+
+  // Wall signage / decor overlay (32 built-in decors)
+  if (h.surf == SURF_WALL && h.index < 4u) {
+    let dec_id = edge_decor(c.e_info[h.index]);
+    if (dec_id > 0u && dec_id < 32u) {
+      let dr = decor_rects[dec_id];
+      let pl = dr.placement;
+      if (uvm.x >= pl.x && uvm.x <= pl.y && uvm.y >= pl.z && uvm.y <= pl.w) {
+        let lu = (uvm.x - pl.x) / max(pl.y - pl.x, 1.0e-4);
+        let lv = 1.0 - (uvm.y - pl.z) / max(pl.w - pl.z, 1.0e-4);
+        let auv = vec2<f32>(mix(dr.uv.x, dr.uv.z, lu), mix(dr.uv.y, dr.uv.w, lv));
+        let ddim = vec2<i32>(textureDimensions(t_decor_atlas));
+        let dp = clamp(vec2<i32>(auv * vec2<f32>(ddim)), vec2<i32>(0), ddim - vec2<i32>(1));
+        let dtex = textureLoad(t_decor_atlas, dp, 0);
+        albedo = mix(albedo, dtex.rgb, dtex.a);
+        if (dec_id == DECOR_EXIT_SIGN || dec_id == DECOR_FIRE_ALARM || dec_id == DECOR_NEON_SIGN || dec_id == DECOR_MEDBAY_CROSS || dec_id == DECOR_STAINED_ROSE || dec_id == DECOR_AIRLOCK_STATUS) {
+          emissive = emissive + srgb_to_lin(dtex.rgb) * dtex.a * 2.2;
+        }
+      }
+    }
+  }
+
+  // Floor decal of the cell (`Cell::decal`): reflective puddle, ice patch, oil slick, jump chevron,
+  // glowing rune and any decal added from data. Wet and glow come from the decal table.
+  if (h.surf == SURF_FLOOR) {
+    let dcl = cell_decal(c);
+    if (dcl > 0u && dcl < u.vfx_counts.x) {
+      let dr = decal_rects[dcl];
+      let pl = dr.c;
+      if (uvm.x >= pl.x && uvm.x <= pl.y && uvm.y >= pl.z && uvm.y <= pl.w) {
+        let lu = (uvm.x - pl.x) / max(pl.y - pl.x, 1.0e-4);
+        let lv = (uvm.y - pl.z) / max(pl.w - pl.z, 1.0e-4);
+        let auv = vec2<f32>(mix(dr.b.x, dr.b.z, lu), mix(dr.b.y, dr.b.w, lv));
+        let ddim = vec2<i32>(textureDimensions(t_decal_atlas));
+        let dp = clamp(vec2<i32>(auv * vec2<f32>(ddim)), vec2<i32>(0), ddim - vec2<i32>(1));
+        let dtex = textureLoad(t_decal_atlas, dp, 0);
+        let look = vec3<f32>(dr.d.x, f32(dr.ids.x), dr.d.y);
+        if (look.y > 0.5 && dtex.a > 0.1) {
+          let wet = dtex.a;
+          albedo = mix(albedo * 0.72, dtex.rgb * 0.65, look.z * wet);
+          rough = mix(rough, 0.03, wet);
+          gloss = mix(gloss, 0.85, wet);
+          shade_n = normalize(mix(shade_n, vec3<f32>(0.0, 0.0, 1.0), wet * 0.92));
+        } else {
+          albedo = mix(albedo, dtex.rgb, dtex.a * 0.88);
+          if (look.x > 0.0) {
+            emissive = emissive + srgb_to_lin(dtex.rgb) * dtex.a * look.x;
+          }
+        }
+      }
+    }
+  }
+
+  // Placed decals (bullet holes, blood, scorch marks) on this cell's floor, ceiling or walls:
+  // binary-search the cell's run of the sorted list and blend every decal covering the hit.
+  let placed_count = u.vfx_counts.y;
+  // Only the wall's face toward the cell: the slab pieces' other faces (door and window jambs,
+  // sill tops, lintel undersides) report the same wall but would show the decal stretched.
+  let on_wall = h.surf == SURF_WALL && h.index < 4u && dot(h.geom_n.xy, edge_n(h.index)) < -0.9;
+  if (placed_count > 0u && (h.surf == SURF_FLOOR || h.surf == SURF_CEIL || on_wall)) {
+    var code = 0u;
+    if (h.surf == SURF_CEIL) { code = 1u; } else if (on_wall) { code = 2u + h.index; }
+    let kinds = u.vfx_counts.x;
+    let end = kinds + placed_count;
+    let first = placed_decal_lower_bound(h.cell, kinds, placed_count);
+    let ddim = vec2<i32>(textureDimensions(t_decal_atlas));
+    for (var k: u32 = 0u; k < MAX_DECALS_PER_CELL; k = k + 1u) {
+      let idx = first + k;
+      if (idx >= end) { break; }
+      let pd = decal_rects[idx];
+      if (pd.ids.x != h.cell) { break; }
+      let did = pd.ids.y >> 8u;
+      if ((pd.ids.y & 0xFFu) != code || did == 0u || did >= kinds) { continue; }
+      // Offset from the centre as seen from inside the cell (walls and ceilings are seen from
+      // the side that runs their first coordinate the other way), turned by -rotation.
+      var dlt = uvm.xy - pd.b.xy;
+      if (code != 0u) { dlt.x = -dlt.x; }
+      let lx = (pd.c.x * dlt.x + pd.c.y * dlt.y) / pd.b.z;
+      let ly = (pd.c.x * dlt.y - pd.c.y * dlt.x) / pd.b.w;
+      if (abs(lx) > 1.0 || abs(ly) > 1.0) { continue; }
+      let kd = decal_rects[did];
+      let auv = vec2<f32>(mix(kd.b.x, kd.b.z, 0.5 + 0.5 * lx), mix(kd.b.y, kd.b.w, 0.5 - 0.5 * ly));
+      let dp = clamp(vec2<i32>(auv * vec2<f32>(ddim)), vec2<i32>(0), ddim - vec2<i32>(1));
+      let dtex = textureLoad(t_decal_atlas, dp, 0);
+      let col = dtex.rgb * pd.d.rgb;
+      let a = dtex.a * pd.d.w;
+      if (kd.ids.x != 0u) {
+        // Wet decal: smooth and glossy where it covers, keeping a share of its colour.
+        if (a > 0.1) {
+          albedo = mix(albedo * 0.72, col * 0.65, kd.d.y * a);
+          rough = mix(rough, 0.03, a);
+          gloss = mix(gloss, 0.85, a);
+          shade_n = normalize(mix(shade_n, h.geom_n, a * 0.92));
+        }
+      } else {
+        albedo = mix(albedo, col, a);
+        if (kd.d.x > 0.0) {
+          emissive = emissive + srgb_to_lin(col) * a * kd.d.x;
+        }
+      }
+    }
+  }
+
+  ps.albedo = albedo;
+  ps.rough = rough;
+  ps.gloss = gloss;
+  ps.metallic = metallic;
+  ps.emissive = emissive;
+  ps.shade_n = shade_n;
+  ps.material = min_in.mat;
+  return ps;
+}

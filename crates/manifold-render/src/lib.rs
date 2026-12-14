@@ -567,14 +567,32 @@ pub fn gbuffer_shader_source() -> String {
     s
 }
 
+/// The light module's own files after prelude and materials, in assembly order (each once).
+pub(crate) const LIGHT_FILES: [(&str, &str); 14] = [
+    ("march.wgsl", include_str!("march.wgsl")),
+    ("shade_common.wgsl", include_str!("shade_common.wgsl")),
+    ("light_decl.wgsl", include_str!("light_decl.wgsl")),
+    ("light_brdf.wgsl", include_str!("light_brdf.wgsl")),
+    ("light_sky.wgsl", include_str!("light_sky.wgsl")),
+    ("light_surface.wgsl", include_str!("light_surface.wgsl")),
+    ("light_mesh.wgsl", include_str!("light_mesh.wgsl")),
+    ("light_mesh_styl.wgsl", include_str!("light_mesh_styl.wgsl")),
+    ("light_cell.wgsl", include_str!("light_cell.wgsl")),
+    ("light_cell_styl.wgsl", include_str!("light_cell_styl.wgsl")),
+    ("light_lights.wgsl", include_str!("light_lights.wgsl")),
+    ("light_jobs.wgsl", include_str!("light_jobs.wgsl")),
+    ("light_secondary.wgsl", include_str!("light_secondary.wgsl")),
+    ("light.wgsl", include_str!("light.wgsl")),
+];
+
 pub fn light_shader_source() -> String {
     let mut s = manifold_core::wgsl::prelude();
     s.push('\n');
     s.push_str(materials_wgsl());
-    s.push('\n');
-    s.push_str(include_str!("march.wgsl"));
-    s.push('\n');
-    s.push_str(include_str!("light.wgsl"));
+    for (_, part) in LIGHT_FILES {
+        s.push('\n');
+        s.push_str(part);
+    }
     s
 }
 
@@ -3427,42 +3445,172 @@ mod tests {
         }
     }
 
-    /// Names of all functions called anywhere in `module`.
-    fn called_functions(module: &naga::Module) -> std::collections::HashSet<String> {
-        fn walk(block: &naga::Block, module: &naga::Module, out: &mut std::collections::HashSet<String>) {
-            for stmt in block.iter() {
-                match stmt {
-                    naga::Statement::Call { function, .. } => {
-                        if let Some(n) = &module.functions[*function].name {
-                            out.insert(n.clone());
-                        }
+    /// Names of all functions called directly inside `block` (recursing into nested control flow).
+    fn walk_called_functions(block: &naga::Block, module: &naga::Module, out: &mut std::collections::HashSet<String>) {
+        for stmt in block.iter() {
+            match stmt {
+                naga::Statement::Call { function, .. } => {
+                    if let Some(n) = &module.functions[*function].name {
+                        out.insert(n.clone());
                     }
-                    naga::Statement::Block(b) => walk(b, module, out),
-                    naga::Statement::If { accept, reject, .. } => {
-                        walk(accept, module, out);
-                        walk(reject, module, out);
-                    }
-                    naga::Statement::Loop { body, continuing, .. } => {
-                        walk(body, module, out);
-                        walk(continuing, module, out);
-                    }
-                    naga::Statement::Switch { cases, .. } => {
-                        for c in cases {
-                            walk(&c.body, module, out);
-                        }
-                    }
-                    _ => {}
                 }
+                naga::Statement::Block(b) => walk_called_functions(b, module, out),
+                naga::Statement::If { accept, reject, .. } => {
+                    walk_called_functions(accept, module, out);
+                    walk_called_functions(reject, module, out);
+                }
+                naga::Statement::Loop { body, continuing, .. } => {
+                    walk_called_functions(body, module, out);
+                    walk_called_functions(continuing, module, out);
+                }
+                naga::Statement::Switch { cases, .. } => {
+                    for c in cases {
+                        walk_called_functions(&c.body, module, out);
+                    }
+                }
+                _ => {}
             }
         }
+    }
+
+    /// Names of all functions called anywhere in `module`.
+    fn called_functions(module: &naga::Module) -> std::collections::HashSet<String> {
         let mut out = std::collections::HashSet::new();
         for (_, f) in module.functions.iter() {
-            walk(&f.body, module, &mut out);
+            walk_called_functions(&f.body, module, &mut out);
         }
         for ep in &module.entry_points {
-            walk(&ep.function.body, module, &mut out);
+            walk_called_functions(&ep.function.body, module, &mut out);
         }
         out
+    }
+
+    #[test]
+    fn light_module_is_the_ordered_concatenation_of_its_files() {
+        let names: Vec<&str> = LIGHT_FILES.iter().map(|(n, _)| *n).collect();
+        let expected = [
+            "march.wgsl",
+            "shade_common.wgsl",
+            "light_decl.wgsl",
+            "light_brdf.wgsl",
+            "light_sky.wgsl",
+            "light_surface.wgsl",
+            "light_mesh.wgsl",
+            "light_mesh_styl.wgsl",
+            "light_cell.wgsl",
+            "light_cell_styl.wgsl",
+            "light_lights.wgsl",
+            "light_jobs.wgsl",
+            "light_secondary.wgsl",
+            "light.wgsl",
+        ];
+        assert_eq!(names, expected);
+        let uniq: std::collections::HashSet<&str> = names.iter().copied().collect();
+        assert_eq!(uniq.len(), names.len(), "duplicate file in LIGHT_FILES");
+
+        let mut expected_src = manifold_core::wgsl::prelude();
+        expected_src.push('\n');
+        expected_src.push_str(materials_wgsl());
+        for (_, part) in LIGHT_FILES {
+            expected_src.push('\n');
+            expected_src.push_str(part);
+        }
+        assert_eq!(light_shader_source(), expected_src);
+    }
+
+    #[test]
+    fn light_declarations_need_no_materials_library() {
+        let mut src = manifold_core::wgsl::prelude();
+        for part in [
+            include_str!("march.wgsl"),
+            include_str!("shade_common.wgsl"),
+            include_str!("light_decl.wgsl"),
+            include_str!("light_surface.wgsl"),
+            include_str!("light_mesh.wgsl"),
+            include_str!("light_brdf.wgsl"),
+            include_str!("light_sky.wgsl"),
+        ] {
+            src.push('\n');
+            src.push_str(part);
+        }
+        let module = naga::front::wgsl::parse_str(&src)
+            .unwrap_or_else(|e| panic!("WGSL parse error in materials-free light subset:\n{e}"));
+        let mut validator =
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty());
+        validator
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("Naga validation error in materials-free light subset:\n{e:?}"));
+    }
+
+    #[test]
+    fn primary_shading_functions_exist_with_their_signatures() {
+        let module = naga::front::wgsl::parse_str(&light_shader_source()).unwrap();
+        let find_fn = |name: &str| {
+            module
+                .functions
+                .iter()
+                .find_map(|(_, f)| (f.name.as_deref() == Some(name)).then_some(f))
+                .unwrap_or_else(|| panic!("function `{name}` missing from light module"))
+        };
+        let mesh_fn = find_fn("shade_mesh_primary");
+        assert_eq!(mesh_fn.arguments.len(), 1);
+        let ret_ty = mesh_fn.result.as_ref().expect("shade_mesh_primary return type").ty;
+        assert_eq!(module.types[ret_ty].name.as_deref(), Some("PrimarySurface"));
+
+        let cell_fn = find_fn("shade_cell_primary");
+        assert_eq!(cell_fn.arguments.len(), 2);
+        let cell_ret_ty = cell_fn.result.as_ref().expect("shade_cell_primary return type").ty;
+        assert_eq!(module.types[cell_ret_ty].name.as_deref(), Some("PrimarySurface"));
+
+        for name in [
+            "start_light_job_styl",
+            "start_job_styl",
+            "dynamic_lights_styl",
+            "quality_off_styl",
+            "secondary_radiance_styl",
+        ] {
+            let _ = find_fn(name);
+        }
+
+        let ep = module.entry_points.iter().find(|e| e.name == "fs_light").expect("fs_light entry point");
+        let mut fs_calls = std::collections::HashSet::new();
+        walk_called_functions(&ep.function.body, &module, &mut fs_calls);
+        assert!(fs_calls.contains("shade_mesh_primary"), "fs_light does not call shade_mesh_primary");
+        assert!(fs_calls.contains("shade_cell_primary"), "fs_light does not call shade_cell_primary");
+    }
+
+    #[test]
+    fn primary_surface_has_the_contract_layout() {
+        let module = naga::front::wgsl::parse_str(&light_shader_source()).unwrap();
+        let (_, ty) = module
+            .types
+            .iter()
+            .find(|(_, t)| t.name.as_deref() == Some("PrimarySurface"))
+            .expect("PrimarySurface missing");
+        let naga::TypeInner::Struct { members, .. } = &ty.inner else {
+            panic!("PrimarySurface is not a struct");
+        };
+        let got: Vec<(&str, &naga::TypeInner)> =
+            members.iter().map(|m| (m.name.as_deref().unwrap_or(""), &module.types[m.ty].inner)).collect();
+        let f32_s = naga::Scalar::F32;
+        let u32_s = naga::Scalar::U32;
+        let expected = [
+            ("albedo", naga::TypeInner::Vector { size: naga::VectorSize::Tri, scalar: f32_s }),
+            ("rough", naga::TypeInner::Scalar(f32_s)),
+            ("emissive", naga::TypeInner::Vector { size: naga::VectorSize::Tri, scalar: f32_s }),
+            ("gloss", naga::TypeInner::Scalar(f32_s)),
+            ("shade_n", naga::TypeInner::Vector { size: naga::VectorSize::Tri, scalar: f32_s }),
+            ("metallic", naga::TypeInner::Scalar(f32_s)),
+            ("emission", naga::TypeInner::Vector { size: naga::VectorSize::Quad, scalar: f32_s }),
+            ("occlusion", naga::TypeInner::Scalar(f32_s)),
+            ("flags", naga::TypeInner::Scalar(u32_s)),
+            ("material", naga::TypeInner::Scalar(u32_s)),
+        ];
+        assert_eq!(got.len(), expected.len());
+        for ((gn, gt), (en, et)) in got.into_iter().zip(expected.iter()) {
+            assert_eq!(gn, *en);
+            assert_eq!(gt, et, "PrimarySurface.{gn} type mismatch");
+        }
     }
 
     #[test]
