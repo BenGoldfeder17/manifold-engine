@@ -370,6 +370,9 @@ pub struct MeshAsset {
     pub large_tex_base: u32,
     /// Resolved glTF materials of this mesh, indexed 1-based by [`PartSurface::material`].
     pub materials: Vec<crate::mesh_material::MeshMaterial>,
+    /// Global [`crate::AssetRegistry::mesh_materials`] table id per local material (`0` = no
+    /// entry); populated by `AssetRegistry::add_mesh`.
+    pub material_ids: Vec<u16>,
     /// Offset added to an authored point, after the axis change, before [`MeshAsset::norm_scale`].
     ///
     /// The full chain from the file's coordinate space (glTF Y-up scene space after the node
@@ -527,6 +530,7 @@ impl MeshAsset {
             large_textures: Vec::new(),
             large_tex_base: 0,
             materials: Vec::new(),
+            material_ids: Vec::new(),
             norm_offset: [0.0; 3],
             norm_scale: 1.0,
             target_height: match options.sizing {
@@ -1156,6 +1160,38 @@ impl MeshAsset {
             mark(m.normal_layer, MeshLayerKind::Normal);
         }
         (small, large)
+    }
+
+    /// Global material table id of part `part`'s material (`parts[part].surface.material`, through
+    /// [`MeshAsset::material_ids`]) and whether it is transmissive; `(0, false)` for a part
+    /// without a material, a material without a table entry, or a mesh not yet in a registry.
+    pub fn part_material(&self, part: usize) -> (u16, bool) {
+        let Some(p) = self.parts.get(part) else {
+            return (0, false);
+        };
+        let local = p.surface.material;
+        if local == 0 {
+            return (0, false);
+        }
+        let idx = (local - 1) as usize;
+        let id = self.material_ids.get(idx).copied().unwrap_or(0);
+        let transmissive =
+            id != 0 && self.materials.get(idx).is_some_and(|m| m.transmission.is_finite() && m.transmission > 0.0);
+        (id, transmissive)
+    }
+
+    /// Convert a local texture layer word of this mesh to an absolute registry layer word
+    /// (`tex_base` / `large_tex_base` added, matching triangle packing). [`NO_MESH_TEX`] stays
+    /// [`NO_MESH_TEX`].
+    pub fn absolute_layer(&self, word: u32) -> u32 {
+        if word == NO_MESH_TEX {
+            NO_MESH_TEX
+        } else if is_large_layer(word) {
+            let local = word & !MESH_TEX_LARGE_BIT;
+            local.saturating_add(self.large_tex_base).min(!MESH_TEX_LARGE_BIT - 1) | MESH_TEX_LARGE_BIT
+        } else {
+            word.saturating_add(self.tex_base)
+        }
     }
 }
 

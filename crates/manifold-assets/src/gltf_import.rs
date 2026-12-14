@@ -1305,6 +1305,7 @@ fn read_material_maps(
             occlusion_strength,
             alpha_cutoff: mat.alpha_cutoff,
             double_sided: mat.double_sided,
+            ..MeshMaterial::default()
         };
 
         let mut kept_parts: Vec<String> = Vec::new();

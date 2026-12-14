@@ -2,6 +2,7 @@
 
 use crate::bvh::NO_MESH_TEX;
 use bytemuck::{Pod, Zeroable};
+use serde::{Deserialize, Serialize};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
@@ -69,6 +70,48 @@ pub struct MeshMaterial {
     /// As [`crate::gltf_mesh::StaticTri::alpha_cutoff`]: `0` opaque, `MASK` its cutoff, `BLEND` `0.5`.
     pub alpha_cutoff: f32,
     pub double_sided: bool,
+    /// Opt-in flag for full authored PBR shading in physical mode.
+    pub authored: bool,
+    /// Procedural micro-grain override on this material.
+    pub grain: GrainMode,
+    /// Thin-walled transmission factor in `0..=1`.
+    pub transmission: f32,
+    /// Subsurface scattering class.
+    pub subsurface: SubsurfaceClass,
+    /// Green-channel convention of this material's normal map.
+    pub normal_convention: MeshNormalConvention,
+}
+
+/// Procedural micro-grain policy on a mesh material (`assets.toml` key `grain`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GrainMode {
+    /// Engine default (no grain on textured surfaces).
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+/// Green-channel convention of a mesh material's normal map (`assets.toml` key `normal_convention`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MeshNormalConvention {
+    #[default]
+    #[serde(rename = "gl", alias = "opengl")]
+    OpenGl,
+    #[serde(rename = "dx", alias = "directx")]
+    DirectX,
+}
+
+/// Subsurface scattering class (`assets.toml` key `subsurface`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubsurfaceClass {
+    #[default]
+    None,
+    Skin,
+    Wax,
+    Marble,
 }
 
 impl Default for MeshMaterial {
@@ -86,6 +129,11 @@ impl Default for MeshMaterial {
             occlusion_strength: 1.0,
             alpha_cutoff: 0.0,
             double_sided: false,
+            authored: false,
+            grain: GrainMode::Auto,
+            transmission: 0.0,
+            subsurface: SubsurfaceClass::None,
+            normal_convention: MeshNormalConvention::OpenGl,
         }
     }
 }
@@ -94,5 +142,63 @@ impl MeshMaterial {
     /// `true` when this material carries a normal, ORM, or emissive map.
     pub fn has_maps(&self) -> bool {
         self.normal_layer != NO_MESH_TEX || self.orm_layer != NO_MESH_TEX || self.emissive_layer != NO_MESH_TEX
+    }
+
+    /// `true` when this material needs an entry in the registry-wide GPU mesh material table
+    /// (maps, non-zero emission, `doubleSided`, or any per-material manifest key set).
+    pub fn needs_table_entry(&self) -> bool {
+        self.has_maps()
+            || self.emissive != [0.0; 3]
+            || self.double_sided
+            || self.authored
+            || self.grain != GrainMode::Auto
+            || (self.transmission.is_finite() && self.transmission > 0.0)
+            || self.subsurface != SubsurfaceClass::None
+            || self.normal_convention != MeshNormalConvention::OpenGl
+    }
+
+    /// Pack into the 64-byte [`GpuMeshMaterial`] uniform record; `absolute` converts local layer
+    /// words to registry-global words (leaving [`NO_MESH_TEX`] untouched).
+    pub fn to_gpu(&self, absolute: impl Fn(u32) -> u32) -> GpuMeshMaterial {
+        let fin = |v: f32| if v.is_finite() { v } else { 0.0 };
+        let unorm8 = |x: f32| (fin(x).clamp(0.0, 1.0) * 255.0).round() as u32;
+        let transmission = fin(self.transmission).clamp(0.0, 1.0);
+        let mut f0 = 0u32;
+        if self.authored {
+            f0 |= MESH_MAT_AUTHORED;
+        }
+        if transmission > 0.0 {
+            f0 |= MESH_MAT_THIN | MESH_MAT_TRANSMISSIVE;
+        }
+        if self.double_sided {
+            f0 |= MESH_MAT_DOUBLE_SIDED;
+        }
+        match self.grain {
+            GrainMode::Auto => {}
+            GrainMode::Off => f0 |= MESH_MAT_GRAIN_OFF,
+            GrainMode::On => f0 |= MESH_MAT_GRAIN_ON,
+        }
+        if self.normal_convention == MeshNormalConvention::DirectX {
+            f0 |= MESH_MAT_NORMAL_GREEN_DOWN;
+        }
+        f0 |= ((self.subsurface as u32) & 0x7) << MESH_MAT_SUBSURFACE_SHIFT;
+        let f1 = (unorm8(transmission) << MESH_MAT_TRANSMISSION_SHIFT)
+            | (unorm8(self.alpha_cutoff) << MESH_MAT_ALPHA_CUTOFF_SHIFT);
+        GpuMeshMaterial {
+            layers: [
+                absolute(self.base_layer),
+                absolute(self.normal_layer),
+                absolute(self.orm_layer),
+                absolute(self.emissive_layer),
+            ],
+            emissive: [
+                fin(self.emissive[0]),
+                fin(self.emissive[1]),
+                fin(self.emissive[2]),
+                fin(self.normal_scale),
+            ],
+            params: [fin(self.roughness), fin(self.metallic), fin(self.occlusion_strength), 1.5],
+            flags: [f0, f1, 0, 0],
+        }
     }
 }

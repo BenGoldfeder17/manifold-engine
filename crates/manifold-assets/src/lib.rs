@@ -102,6 +102,7 @@ pub use mesh_material::{
     MESH_MAT_TRANSLUCENCY_SHIFT, MESH_MAT_TRANSLUCENT_FOLIAGE, MESH_MAT_TRANSMISSION_SHIFT, MESH_MAT_TRANSMISSIVE,
     MESH_MATERIAL_COUNT, MeshMaterial, NO_MESH_MATERIAL,
 };
+pub use mesh_material::{GrainMode, MeshNormalConvention, SubsurfaceClass};
 pub use mesh_texture::{
     COVERAGE_REFERENCE_CUTOFF, LARGE_MESH_TEX_BYTES, LARGE_MESH_TEX_SIZE, MESH_TEX_CLASS_MASK, MESH_TEX_HUGE_BITS,
     MESH_TEX_INDEX_MASK, MESH_TEX_LARGE_BIT, MeshLayerKind, is_large_layer, layer_mip_chain, mip_chain,
@@ -116,6 +117,7 @@ pub use starter::{
     starter_industrial_warehouse_blueprint, starter_level_catalog, starter_marble_museum_blueprint,
     starter_medieval_sanctum_blueprint, starter_non_euclidean_blueprint, starter_scifi_reactor_blueprint,
 };
+pub use starter::{MeshMaterialKeys, apply_material_keys};
 pub use starter_ext::{
     NpcTemplateAsset, NpcTemplateManifestEntry, builtin_npc_templates, starter_arctic_observatory_blueprint,
     starter_nexus_citadel_blueprint,

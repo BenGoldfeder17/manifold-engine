@@ -1012,8 +1012,10 @@ fn sync_mesh_textures(
     sess: &manifold_gameplay::GameSession,
     uploaded: &mut u64,
 ) {
-    // Both counters only grow, so their sum changes whenever either array does.
-    let rev = sess.assets.mesh_textures_revision() + sess.assets.large_mesh_textures_revision();
+    // All three counters only grow, so their sum changes whenever any array or the material table does.
+    let rev = sess.assets.mesh_textures_revision()
+        + sess.assets.large_mesh_textures_revision()
+        + sess.assets.mesh_materials_revision();
     if rev != *uploaded {
         *uploaded = rev;
         // The registry only appends layers: upload just the new ones.

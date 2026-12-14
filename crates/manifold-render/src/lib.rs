@@ -1184,15 +1184,17 @@ impl Renderer {
         self.realloc_mesh_textures(device, queue, &layers[..keep], kinds_slice(kinds, 0, keep), keep);
     }
 
-    /// Upload every mesh texture array from `assets` with each layer's [`manifold_assets::MeshLayerKind`].
-    /// Arrays whose registry list is empty keep their placeholder. Returns the large-array warning,
-    /// if any.
+    /// Upload every mesh texture array from `assets` with each layer's [`manifold_assets::MeshLayerKind`],
+    /// and rewrite the GPU mesh material table from `assets.mesh_materials`. Arrays whose registry
+    /// list is empty keep their placeholder. Returns the large-array warning, if any.
     pub fn upload_mesh_assets(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         assets: &manifold_assets::AssetRegistry,
     ) -> Option<String> {
+        self.mesh_materials.forget_revision();
+        self.mesh_materials.write(queue, &assets.mesh_materials, assets.mesh_materials_revision());
         if !assets.mesh_textures.is_empty() {
             self.upload_mesh_textures_with_kinds(device, queue, &assets.mesh_textures, &assets.mesh_texture_kinds);
         }
@@ -1209,13 +1211,15 @@ impl Renderer {
     }
 
     /// Like [`Renderer::upload_mesh_assets`], uploading only layers added since the last upload
-    /// (append paths; existing layers copied on the GPU if the array grows).
+    /// (append paths; existing layers copied on the GPU if the array grows) and updating the mesh
+    /// material table when its revision changed.
     pub fn append_mesh_assets(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         assets: &manifold_assets::AssetRegistry,
     ) -> Option<String> {
+        self.mesh_materials.write(queue, &assets.mesh_materials, assets.mesh_materials_revision());
         if !assets.mesh_textures.is_empty() {
             self.append_mesh_textures_with_kinds(device, queue, &assets.mesh_textures, &assets.mesh_texture_kinds);
         }
@@ -1229,6 +1233,12 @@ impl Renderer {
         } else {
             None
         }
+    }
+
+    /// CPU copy of the last written GPU mesh material table (1,024 entries; test support).
+    #[doc(hidden)]
+    pub fn mesh_material_table(&self) -> &[manifold_assets::GpuMeshMaterial] {
+        self.mesh_materials.entries()
     }
 
     /// Read back tightly packed RGBA8 bytes of mip `level` of the mesh texture layer named by

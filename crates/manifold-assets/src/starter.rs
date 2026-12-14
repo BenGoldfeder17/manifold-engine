@@ -64,7 +64,78 @@ use std::path::{Path, PathBuf};
 /// Optional `texture_size = 1024`: base-colour images larger than 256 on a side stay at
 /// `1024x1024` in the large texture array (see [`LARGE_MESH_TEXTURE_LAYERS`]); without it every
 /// image is reduced to `256x256`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// Per-material settings of one mesh in `assets/assets.toml`:
+/// ```toml
+/// [[meshes.materials]]
+/// name = "Leather"              # glTF material name; "*" = every material of the mesh
+/// authored = true
+/// grain = "off"                 # "auto" | "on" | "off"
+/// transmission = 0.0            # 0..1
+/// subsurface = "none"           # "none" | "skin" | "wax" | "marble"
+/// normal_convention = "opengl"  # "gl" | "opengl" | "dx" | "directx"
+/// ```
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MeshMaterialKeys {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authored: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grain: Option<crate::mesh_material::GrainMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transmission: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subsurface: Option<crate::mesh_material::SubsurfaceClass>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal_convention: Option<crate::mesh_material::MeshNormalConvention>,
+    /// Keys this engine does not know (kept on round-trip, warned about).
+    #[serde(flatten)]
+    pub unknown: std::collections::BTreeMap<String, toml::Value>,
+}
+
+/// Apply manifest per-material keys to `mesh.materials` in file order: `"*"` matches every
+/// material of the mesh, any other name matches all materials with that exact glTF name. Returns a
+/// warning for each specific name that matches no material.
+pub fn apply_material_keys(mesh: &mut MeshAsset, keys: &[MeshMaterialKeys]) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let apply_one = |m: &mut crate::mesh_material::MeshMaterial, mk: &MeshMaterialKeys| {
+        if let Some(v) = mk.authored {
+            m.authored = v;
+        }
+        if let Some(v) = mk.grain {
+            m.grain = v;
+        }
+        if let Some(v) = mk.transmission {
+            m.transmission = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        }
+        if let Some(v) = mk.subsurface {
+            m.subsurface = v;
+        }
+        if let Some(v) = mk.normal_convention {
+            m.normal_convention = v;
+        }
+    };
+    for mk in keys {
+        if mk.name == "*" {
+            for m in &mut mesh.materials {
+                apply_one(m, mk);
+            }
+        } else {
+            let mut matched = false;
+            for m in &mut mesh.materials {
+                if m.name == mk.name {
+                    apply_one(m, mk);
+                    matched = true;
+                }
+            }
+            if !matched {
+                warnings.push(format!("mesh '{}': material '{}' not found in mesh", mesh.id, mk.name));
+            }
+        }
+    }
+    warnings
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MeshManifestEntry {
     pub id: String,
     #[serde(default)]
@@ -85,6 +156,8 @@ pub struct MeshManifestEntry {
     pub keep_origin: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub texture_size: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub materials: Vec<MeshMaterialKeys>,
 }
 
 impl MeshManifestEntry {
@@ -117,6 +190,19 @@ impl MeshManifestEntry {
         {
             let used = if s >= LARGE_MESH_TEX_SIZE { LARGE_MESH_TEX_SIZE } else { crate::bvh::MESH_TEX_SIZE };
             w.push(format!("mesh '{}': texture_size = {s} is not 256 or 1024; using {used}", self.id));
+        }
+        for mk in &self.materials {
+            for k in mk.unknown.keys() {
+                w.push(format!("mesh '{}' material '{}': unknown key '{k}' ignored", self.id, mk.name));
+            }
+            if let Some(tr) = mk.transmission
+                && !(tr.is_finite() && (0.0..=1.0).contains(&tr))
+            {
+                w.push(format!(
+                    "mesh '{}' material '{}': transmission = {tr} is outside [0, 1] and will be clamped",
+                    self.id, mk.name
+                ));
+            }
         }
         w
     }
@@ -354,6 +440,10 @@ pub struct AssetRegistry {
     /// Kind of each layer of [`AssetRegistry::large_mesh_textures`]; may be shorter than the list
     /// (games push layers directly): a missing entry is [`crate::MeshLayerKind::Colour`].
     pub large_mesh_texture_kinds: Vec<crate::MeshLayerKind>,
+    /// Registry-wide GPU mesh material table (entry `0` = no material, at most
+    /// [`crate::MESH_MATERIAL_COUNT`] entries). Entries of replaced meshes stay unused.
+    pub mesh_materials: Vec<crate::GpuMeshMaterial>,
+    mesh_materials_revision: u64,
     /// Sprite kinds added from data, ids `sprite_kind::COUNT..` in this order.
     custom_sprite_kinds: Vec<CustomSpriteKind>,
     /// Decals added from data, ids `decal::COUNT..` in this order.
@@ -436,6 +526,8 @@ impl AssetRegistry {
             large_texture_capacity: LARGE_MESH_TEXTURE_LAYERS,
             mesh_texture_kinds: Vec::new(),
             large_mesh_texture_kinds: Vec::new(),
+            mesh_materials: vec![bytemuck::Zeroable::zeroed()],
+            mesh_materials_revision: 0,
             custom_sprite_kinds: Vec::new(),
             custom_decals: Vec::new(),
             vfx_revision: 0,
@@ -466,6 +558,8 @@ impl AssetRegistry {
             large_texture_capacity: LARGE_MESH_TEXTURE_LAYERS,
             mesh_texture_kinds: Vec::new(),
             large_mesh_texture_kinds: Vec::new(),
+            mesh_materials: vec![bytemuck::Zeroable::zeroed()],
+            mesh_materials_revision: 0,
             custom_sprite_kinds: Vec::new(),
             custom_decals: Vec::new(),
             vfx_revision: 0,
@@ -570,6 +664,13 @@ impl AssetRegistry {
                     Ok(mut loaded) => {
                         loaded.category = cat;
                         loaded.description = desc;
+                        if let Some(entry) = manifest_mesh_meta.get(&stem)
+                            && !entry.materials.is_empty()
+                        {
+                            for w in apply_material_keys(&mut loaded, &entry.materials) {
+                                reg.warn(format!("assets.toml: {w}"));
+                            }
+                        }
                         if let Err(e) = reg.add_mesh(loaded, true) {
                             reg.warn(format!("mesh '{}': {e}", path.display()));
                         }
@@ -794,7 +895,8 @@ impl AssetRegistry {
                 bad.len()
             ));
         }
-        if mesh.textures.is_empty() && mesh.large_textures.is_empty() {
+        let has_own_layers = !mesh.textures.is_empty() || !mesh.large_textures.is_empty();
+        if !has_own_layers {
             self.check_shared_layers(&mesh, false)?;
             self.check_shared_layers(&mesh, true)?;
         } else {
@@ -829,8 +931,6 @@ impl AssetRegistry {
             } else {
                 mesh.large_tex_base = self.large_mesh_textures.len() as u32;
             }
-            // The cached rest pose holds absolute layers: rebuild it for the new bases.
-            mesh.rest_bvh = mesh.compute_rest_bvh();
             let (small_kinds, large_kinds) = mesh.texture_kinds();
             if !mesh.textures.is_empty() {
                 self.mesh_texture_kinds.resize(self.mesh_textures.len(), crate::MeshLayerKind::Colour);
@@ -844,6 +944,43 @@ impl AssetRegistry {
                 self.large_mesh_textures.extend(mesh.large_textures.iter().cloned());
                 self.large_mesh_textures_revision += 1;
             }
+        }
+        // Assign registry-wide GPU mesh material table entries (entry 0 = none).
+        let mut assigned_ids = false;
+        let mut pushed_materials = false;
+        let mut mat_ids = Vec::with_capacity(mesh.materials.len());
+        let mut overflow_warnings: Vec<String> = Vec::new();
+        for mat in &mesh.materials {
+            if mat.needs_table_entry() {
+                if self.mesh_materials.len() < crate::MESH_MATERIAL_COUNT {
+                    let id = self.mesh_materials.len() as u16;
+                    self.mesh_materials.push(mat.to_gpu(|w| mesh.absolute_layer(w)));
+                    mat_ids.push(id);
+                    assigned_ids = true;
+                    pushed_materials = true;
+                } else {
+                    overflow_warnings.push(format!(
+                        "mesh '{}': material '{}' did not fit the mesh material table ({} entries); it renders without its maps",
+                        mesh.id,
+                        mat.name,
+                        crate::MESH_MATERIAL_COUNT - 1
+                    ));
+                    mat_ids.push(0);
+                }
+            } else {
+                mat_ids.push(0);
+            }
+        }
+        for w in overflow_warnings {
+            self.warn(w);
+        }
+        mesh.material_ids = mat_ids;
+        if pushed_materials {
+            self.mesh_materials_revision += 1;
+        }
+        if has_own_layers || assigned_ids {
+            // The cached rest pose holds absolute layers and material ids: rebuild it.
+            mesh.rest_bvh = mesh.compute_rest_bvh();
         }
         let idx = match existing {
             Some(i) => {
@@ -1092,6 +1229,11 @@ impl AssetRegistry {
     /// [`AssetRegistry::mesh_textures_revision`]).
     pub fn large_mesh_textures_revision(&self) -> u64 {
         self.large_mesh_textures_revision
+    }
+
+    /// Counter bumped whenever [`AssetRegistry::mesh_materials`] gains entries.
+    pub fn mesh_materials_revision(&self) -> u64 {
+        self.mesh_materials_revision
     }
 
     /// Most layers the large mesh texture array may hold ([`LARGE_MESH_TEXTURE_LAYERS`] unless
@@ -1628,10 +1770,7 @@ pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, Stri
             target_height: m.target_height,
             animated: m.is_animated(),
             description: m.description.clone(),
-            real_scale: false,
-            scale: None,
-            keep_origin: false,
-            texture_size: None,
+            ..Default::default()
         });
     }
 

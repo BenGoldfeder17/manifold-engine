@@ -142,10 +142,7 @@ fn default_entries_serialise_without_the_new_keys() {
         target_height: 0.8,
         animated: false,
         description: "A crate".into(),
-        real_scale: false,
-        scale: None,
-        keep_origin: false,
-        texture_size: None,
+        ..Default::default()
     };
     let s = toml::to_string(&e).unwrap();
     for key in ["real_scale", "scale", "keep_origin", "texture_size"] {

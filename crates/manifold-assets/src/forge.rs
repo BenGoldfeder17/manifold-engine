@@ -4229,13 +4229,11 @@ fn upsert_mesh_in_manifest(assets_dir: &Path, asset: &MeshAsset) -> Result<(), S
         target_height: asset.target_height,
         animated: asset.is_animated(),
         description: asset.description.clone(),
-        real_scale: false,
-        scale: None,
-        keep_origin: false,
-        texture_size: None,
+        ..Default::default()
     };
     entry.set_import_options(&asset.import);
     if let Some(slot) = m.meshes.iter_mut().find(|e| e.id == entry.id) {
+        entry.materials = std::mem::take(&mut slot.materials);
         *slot = entry;
     } else {
         m.meshes.push(entry);
