@@ -1,4 +1,4 @@
-// Physical declarations (bindings 20, 21, 24-28, 30, 31; PendingHit, job constants: R3b1b, R3b2, R3c1, R4).
+// Physical declarations (bindings 20, 21, 24-28, 30, 31; PendingHit, job constants, chart helpers).
 // Frozen after stage 0.
 
 struct LightProfiles {
@@ -78,4 +78,142 @@ fn pack_aux_alpha(direct_valid: bool, surf_class: u32) -> f32 {
 fn unpack_aux_alpha(a: f32) -> AuxAlpha {
   let b = select(u32(clamp(round(a), 0.0, 2047.0)), 0u, a != a);
   return AuxAlpha((b & 1u) != 0u, (b >> 1u) & 7u);
+}
+
+// Physical light-pass job ids, iteration caps, and loop bound.
+const JOB_LIGHT0: u32 = 0u;
+const JOB_LIGHT1: u32 = 1u;
+const JOB_SUN: u32 = 4u;
+const JOB_REFLECT: u32 = 5u;
+const JOB_SLOT_B: u32 = 6u;
+const JOB_SUN_A: u32 = 7u;
+const JOB_TRANSMIT: u32 = 8u;
+const JOB_SUN_B: u32 = 9u;
+const JOB_NONE: u32 = 0xFFFFFFFFu;
+
+const CAP_SUN: u32 = 360u;
+const CAP_LIGHT: u32 = 64u;
+const CAP_REFL: u32 = 128u;
+const CAP_SLOT_B: u32 = 96u;
+const CAP_SLOT_SUN: u32 = 160u;
+const PHYS_LOOP_BOUND: i32 = 1032; // 360 + 2*64 + 128 + 96 + 2*160
+const PHYS_ORDER_LEN: u32 = 7u;    // 4, 0, 1, 5, 6|8, 7, 9
+
+const EMITTER_SPEC_SPLIT: f32 = 0.2;
+const REFLECT_MAX_ROUGHNESS: f32 = 0.6;
+const PROBE_SCALE: f32 = 0.015625;
+
+fn phys_job_is_shadow(job: u32) -> bool {
+  return job == JOB_LIGHT0 || job == JOB_LIGHT1 || job == JOB_SUN || job == JOB_SUN_A || job == JOB_SUN_B;
+}
+
+fn phys_job_cap(job: u32) -> u32 {
+  switch job {
+    case 0u, 1u { return CAP_LIGHT; }
+    case 4u { return CAP_SUN; }
+    case 5u { return CAP_REFL; }
+    case 6u, 8u { return CAP_SLOT_B; }
+    case 7u, 9u { return CAP_SLOT_SUN; }
+    default { return 0u; }
+  }
+}
+
+fn phys_order(i: u32) -> u32 {
+  switch i {
+    case 0u { return JOB_SUN; }
+    case 1u { return JOB_LIGHT0; }
+    case 2u { return JOB_LIGHT1; }
+    case 3u { return JOB_REFLECT; }
+    case 4u { return JOB_SLOT_B; }
+    case 5u { return JOB_SUN_A; }
+    case 6u { return JOB_SUN_B; }
+    default { return JOB_NONE; }
+  }
+}
+
+const SLOT_EMPTY: u32 = 0u;
+const SLOT_HIT: u32 = 1u;
+const SLOT_ESCAPED: u32 = 2u;
+const SLOT_UNKNOWN: u32 = 3u;
+
+struct PendingHit {
+  pos: vec3<f32>,
+  t: f32,
+  n: vec3<f32>,
+  cell: u32,
+  dir: vec3<f32>,
+  surf: u32,
+  throughput: vec3<f32>,
+  index: u32,
+  extra: u32,
+  state: u32,    // bits 0-15 SLOT_*; bits 16-31 ray-cone width (f16), 0 here
+  mirrored: u32, // bit 0 mirrored, bits 1-2 quarter-turn code relative to camera chart
+  sun_vis: f32,  // -1 unknown, else 0..1
+}
+
+// cell = luminaire source cell (emitter with visible geometry) or NO_CELL (no geometry).
+struct LocalLightSample {
+  pos: vec3<f32>,
+  cell: u32,
+  weight: vec3<f32>,
+  valid: bool,
+}
+
+struct SurfaceSample {
+  albedo: vec3<f32>,
+  rough: f32,
+  emission: vec3<f32>,
+  metallic: f32,
+}
+
+fn empty_pending_hit() -> PendingHit {
+  var h: PendingHit;
+  h.state = SLOT_EMPTY;
+  h.sun_vis = -1.0;
+  return h;
+}
+
+fn is_sampled_emitter(flags: u32) -> bool {
+  return (flags & PS_FLAG_SAMPLED_EMITTER) != 0u;
+}
+
+fn pending_chart(hit: PendingHit) -> vec2<u32> {
+  return vec2<u32>(hit.mirrored & 1u, (hit.mirrored >> 1u) & 3u);
+}
+
+fn pack_pending_chart(mirrored: bool, code: u32) -> u32 {
+  return select(0u, 1u, mirrored) | ((code & 3u) << 1u);
+}
+
+// Same quarter-turn code convention as `gbuffer.wgsl`.
+fn chart_code(basis_e1: vec2<f32>, mirrored: bool, start_mirrored: bool) -> u32 {
+  let rot_vec = select(basis_e1, -basis_e1, mirrored != start_mirrored);
+  var rot_code: u32 = 0u;
+  if (rot_vec.y > 0.5) { rot_code = 1u; }
+  else if (rot_vec.x < -0.5) { rot_code = 2u; }
+  else if (rot_vec.y < -0.5) { rot_code = 3u; }
+  return rot_code;
+}
+
+fn chart_basis(code: u32, flip: bool) -> vec2<f32> {
+  var r = vec2<f32>(1.0, 0.0);
+  if (code == 1u) { r = vec2<f32>(0.0, 1.0); }
+  else if (code == 2u) { r = vec2<f32>(-1.0, 0.0); }
+  else if (code == 3u) { r = vec2<f32>(0.0, -1.0); }
+  return select(r, -r, flip);
+}
+
+// Inverse of `dir_in_hit_chart`, then camera-mirror undo to the root frame of SkySettings.
+fn dir_hit_to_root(d: vec3<f32>, rot_code: u32, flip_x: bool) -> vec3<f32> {
+  var xy = d.xy;
+  if (rot_code == 1u) {
+    xy = vec2<f32>(xy.y, -xy.x);
+  } else if (rot_code == 2u) {
+    xy = -xy;
+  } else if (rot_code == 3u) {
+    xy = vec2<f32>(-xy.y, xy.x);
+  }
+  if (flip_x) { xy.x = -xy.x; }
+  if ((u.mode_flags.w & 1u) != 0u) { xy.x = -xy.x; }
+  return vec3<f32>(xy, d.z);
 }

@@ -125,6 +125,13 @@ pub fn light_files(m: ShadingModel) -> &'static [(&'static str, &'static str)] {
             ("light_lights.wgsl", include_str!("light_lights.wgsl")),
             ("light_jobs.wgsl", include_str!("light_jobs.wgsl")),
             ("light_secondary.wgsl", include_str!("light_secondary.wgsl")),
+            ("light_phys_brdf.wgsl", include_str!("light_phys_brdf.wgsl")),
+            ("light_phys_sky.wgsl", include_str!("light_phys_sky.wgsl")),
+            ("phys_fog.wgsl", include_str!("phys_fog.wgsl")),
+            ("light_phys_probe.wgsl", include_str!("light_phys_probe.wgsl")),
+            ("light_phys_lights.wgsl", include_str!("light_phys_lights.wgsl")),
+            ("light_phys_secondary.wgsl", include_str!("light_phys_secondary.wgsl")),
+            ("light_phys_jobs.wgsl", include_str!("light_phys_jobs.wgsl")),
             ("light.wgsl", include_str!("light.wgsl")),
         ],
     }
@@ -443,6 +450,64 @@ pub fn pack_aux_alpha(direct_valid: bool, class: u32) -> f32 {
 pub fn unpack_aux_alpha(a: f32) -> (bool, u32) {
     let b = unpack_bits_11(a);
     ((b & 1) != 0, (b >> 1) & 7)
+}
+
+/// Rust twin of `dir_in_hit_chart` in `light_decl.wgsl`.
+#[doc(hidden)]
+pub fn dir_in_hit_chart(d: [f32; 3], rot_code: u32, flip_x: bool) -> [f32; 3] {
+    let mut xy = [if flip_x { -d[0] } else { d[0] }, d[1]];
+    xy = match rot_code & 3 {
+        1 => [-xy[1], xy[0]],
+        2 => [-xy[0], -xy[1]],
+        3 => [xy[1], -xy[0]],
+        _ => xy,
+    };
+    [xy[0], xy[1], d[2]]
+}
+
+/// Rust twin of `dir_hit_to_root` in `light_phys.wgsl` (with explicit `camera_mirrored`).
+#[doc(hidden)]
+pub fn dir_hit_to_root(d: [f32; 3], rot_code: u32, flip_x: bool, camera_mirrored: bool) -> [f32; 3] {
+    let mut xy = match rot_code & 3 {
+        1 => [d[1], -d[0]],
+        2 => [-d[0], -d[1]],
+        3 => [-d[1], d[0]],
+        _ => [d[0], d[1]],
+    };
+    if flip_x {
+        xy[0] = -xy[0];
+    }
+    if camera_mirrored {
+        xy[0] = -xy[0];
+    }
+    [xy[0], xy[1], d[2]]
+}
+
+/// Rust twin of `chart_code` in `light_phys.wgsl` (`gbuffer.wgsl`'s quarter-turn code).
+#[doc(hidden)]
+pub fn chart_code(basis_e1: [f32; 2], mirrored: bool, start_mirrored: bool) -> u32 {
+    let rot_vec = if mirrored != start_mirrored { [-basis_e1[0], -basis_e1[1]] } else { basis_e1 };
+    if rot_vec[1] > 0.5 {
+        1
+    } else if rot_vec[0] < -0.5 {
+        2
+    } else if rot_vec[1] < -0.5 {
+        3
+    } else {
+        0
+    }
+}
+
+/// Rust twin of `chart_basis` in `light_phys.wgsl` (inverse of `chart_code`).
+#[doc(hidden)]
+pub fn chart_basis(code: u32, flip: bool) -> [f32; 2] {
+    let r = match code & 3 {
+        1 => [0.0, 1.0],
+        2 => [-1.0, 0.0],
+        3 => [0.0, -1.0],
+        _ => [1.0, 0.0],
+    };
+    if flip { [-r[0], -r[1]] } else { r }
 }
 
 /// The physical pipeline set (compiled on demand by [`crate::Renderer::prepare_physical`]).

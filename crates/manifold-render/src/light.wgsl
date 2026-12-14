@@ -43,6 +43,7 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
 
   var out: LightOut;
   if (hit_surf == SURF_MISS || hit_surf == SURF_VOID || hit_cell >= u.counts.y) {
+    if (PHYSICAL) { return phys_miss_pixel(ip, hit_surf, hit_t, primary_dir); }
     let bg = select(vec3<f32>(0.0), srgb_to_lin(u.fog_info.rgb), hit_surf == SURF_MISS);
     out.diff_irrad = vec4<f32>(0.0, 0.0, 0.0, hit_t);
     out.spec_emissive = vec4<f32>(bg, 1.0);
@@ -51,6 +52,9 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
   }
 
   if (hit_surf == SURF_SKY) {
+    if (PHYSICAL) {
+      return phys_sky_pixel(ip, primary_dir, (ids.x >> 22u) & 3u, hit_mirrored != ((u.mode_flags.w & 1u) != 0u));
+    }
     let sky_col = eval_sky_radiance(primary_dir);
     out.diff_irrad = vec4<f32>(0.0, 0.0, 0.0, hit_t);
     out.spec_emissive = vec4<f32>(sky_col, 1.0);
@@ -157,7 +161,7 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
   var spec_accum = vec3<f32>(0.0);
 
   // Camera spotlight / flashlight (Cook-Torrance GGX)
-  if ((u.mode_flags.w & 4u) != 0u) {
+  if (!PHYSICAL && (u.mode_flags.w & 4u) != 0u) {
     let spot_cos = dot(primary_dir, u.cam_fwd_aspect.xyz);
     let cone = smoothstep(u.sun_dir.w, min(u.sun_dir.w + 0.10, 0.999), spot_cos);
     if (cone > 0.0) {
@@ -172,7 +176,7 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
   // Dynamic colored point & spotlights unfolded into `hit_cell`'s exact local chart (works across portals!)
   let dyn_count = (u.mode_flags.w >> 8u) & 0xFFFFu;
   var acc = LightAcc(diff_irrad, spec_accum);
-  if (dyn_count > 0u) {
+  if (!PHYSICAL && dyn_count > 0u) {
     acc = dynamic_lights_styl(acc, hit_cell, hit_pos, shade_n, view_dir, f0, rough, diff_energy);
   }
   diff_irrad = acc.diff;
@@ -180,11 +184,12 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
 
   let quality = u.mode_flags.x;
   let pixel_seed = hash_u32(u32(ip.x) + u32(ip.y) * 4099u, u.mode_flags.z * 7919u + 17u);
+  var pp = phys_begin_pixel(ps, h, ip, pixel_seed);
 
   // If quality == 0 (Off), evaluate analytical unshadowed ceiling lights without secondary rays.
   // View models always take this path (plus the flashlight and dynamic lights above, and an
   // unshadowed sun term under open sky).
-  if (quality == 0u || hit_view_model) {
+  if (!PHYSICAL && (quality == 0u || hit_view_model)) {
     let a = quality_off_styl(
       LightAcc(diff_irrad, spec_accum),
       c, hit_pos, shade_n, view_dir, f0, rough, diff_energy, time, light_lin, sky_on, hit_view_model
@@ -229,35 +234,39 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
   let inst_count = u.counts.w;
   let cell_count = u.counts.y;
 
-  for (var loop_i: i32 = 0; loop_i < 420; loop_i = loop_i + 1) {
+  for (var loop_i: i32 = 0; loop_i < select(420, PHYS_LOOP_BOUND, PHYSICAL); loop_i = loop_i + 1) {
     if (!ray_active) {
-      if (job > 6u) { break; }
-      let jid = job;
-      job = job + 1u;
-      var js: JobStart;
-      if (jid < 4u) {
-        js = start_light_job_styl(jid, c, hit_pos, geom_n, shade_n, pixel_seed, time, light_lin, cell_count);
+      if (PHYSICAL) {
+        if (!phys_start_job(&pp, &r_cell, &r_o, &r_d, &r_tmax, &r_mirrored)) { break; }
       } else {
-        js = start_job_styl(
-          jid, hit_pos, geom_n, shade_n, inc_dir, view_dir, f0, rough, gloss, metallic,
-          pixel_seed, quality, sky_on
-        );
+        if (job > 6u) { break; }
+        let jid = job;
+        job = job + 1u;
+        var js: JobStart;
+        if (jid < 4u) {
+          js = start_light_job_styl(jid, c, hit_pos, geom_n, shade_n, pixel_seed, time, light_lin, cell_count);
+        } else {
+          js = start_job_styl(
+            jid, hit_pos, geom_n, shade_n, inc_dir, view_dir, f0, rough, gloss, metallic,
+            pixel_seed, quality, sky_on
+          );
+        }
+        if (!js.ok) { continue; }
+        if (jid <= 4u) {
+          job_ldir = js.ldir;
+          job_weight = js.weight;
+        }
+        if (jid == 5u) {
+          refl_throughput = js.throughput;
+          refl_bounces = 0u;
+        }
+        r_cell = hit_cell;
+        r_o = js.o;
+        r_d = js.d;
+        r_tmax = js.tmax;
+        r_mirrored = hit_mirrored;
       }
-      if (!js.ok) { continue; }
-      if (jid <= 4u) {
-        job_ldir = js.ldir;
-        job_weight = js.weight;
-      }
-      if (jid == 5u) {
-        refl_throughput = js.throughput;
-        refl_bounces = 0u;
-      }
-      r_cell = hit_cell;
-      r_o = js.o;
-      r_d = js.d;
-      r_tmax = js.tmax;
       r_t = 0.0;
-      r_mirrored = hit_mirrored;
       r_crossed = false;
       r_steps = 0u;
       w_state = WALK_CELL;
@@ -265,12 +274,17 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
     }
 
     if (r_cell >= cell_count) {
+      if (PHYSICAL) { phys_abort_job(&pp); }
+      ray_active = false;
+      continue;
+    }
+    if (PHYSICAL && !phys_tick(&pp)) {
       ray_active = false;
       continue;
     }
 
-    let active_job = job - 1u;
-    let is_shadow = active_job <= 4u;
+    let active_job = select(job - 1u, phys_active_job(&pp), PHYSICAL);
+    let is_shadow = select(active_job <= 4u, phys_job_is_shadow(active_job), PHYSICAL);
 
     if (w_state == WALK_CELL) {
       cur_step = march_cell_step(
@@ -369,7 +383,11 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
       cur_step.best_t = cur_step.t_exit;
       cur_step.index = cur_step.exit_edge;
     }
-    if (is_shadow) {
+    if (PHYSICAL) {
+      let act = phys_resolve_step(&pp, cur_step, r_cell, &r_o, &r_d, &r_t, r_tmax, r_steps, &r_crossed, &w_state);
+      if (act == PHYS_STEP_DONE) { ray_active = false; continue; }
+      if (act == PHYS_STEP_CONTINUE) { continue; }
+    } else if (is_shadow) {
       if (active_job == 4u && cur_step.hit_inside && cur_step.surf == SURF_SKY) {
         // Sun shadow ray reached open sky ceiling -> unoccluded sunlight (Cook-Torrance GGX!)
         let ndl = max(dot(shade_n, job_ldir), 0.0);
@@ -459,6 +477,10 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
     let pbn = edge_n(pe2);
     r_back_n = vec3<f32>(pbn.x, pbn.y, 0.0);
     w_state = WALK_CELL;
+  }
+
+  if (PHYSICAL) {
+    return phys_finish_pixel(&pp);
   }
 
   // Mirror surfaces replace diffuse base with pure reflection

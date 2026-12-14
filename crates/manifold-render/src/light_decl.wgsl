@@ -130,6 +130,11 @@ const SURFACE_CLASS_WATER: u32 = 3u;
 const SURFACE_CLASS_FOLIAGE: u32 = 4u;
 const SURFACE_CLASS_SUBSURFACE: u32 = 5u;
 
+// Return codes for `phys_resolve_step` (shared by `light.wgsl` and `light_styl.wgsl` / `light_phys_jobs.wgsl`).
+const PHYS_STEP_ADVANCE: u32 = 0u;
+const PHYS_STEP_DONE: u32 = 1u;
+const PHYS_STEP_CONTINUE: u32 = 2u;
+
 // The decoded G-buffer hit a primary-shading function reads (built once in fs_light).
 struct PrimaryHit {
   pos: vec3<f32>,          // hit_pos (hit chart)
