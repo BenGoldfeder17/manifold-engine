@@ -105,3 +105,87 @@ pub fn tangent_basis(d: [f32; 3]) -> ([f32; 3], [f32; 3]) {
     let t2 = cross3(d, t1);
     (t1, t2)
 }
+
+#[inline]
+fn lattice2_periodic_xy(xi: i32, yi: i32, period_u: i32, period_v: i32, seed: u32) -> f32 {
+    let x = xi.rem_euclid(period_u) as u32;
+    let y = yi.rem_euclid(period_v) as u32;
+    let tag = (period_u as u32) ^ (period_v as u32).rotate_left(16);
+    let h = hash2(hash3(x, y, tag), seed);
+    (h >> 8) as f32 / 16_777_216.0
+}
+
+/// Tileable 2-D value noise with separate lattice periods along `u` and `v`, in `[0, 1)`.
+pub fn value_noise2_periodic_xy(u: f32, v: f32, period_u: u32, period_v: u32, seed: u32) -> f32 {
+    let pu_i = period_u.max(1) as i32;
+    let pv_i = period_v.max(1) as i32;
+    let pu = u.rem_euclid(1.0) * pu_i as f32;
+    let pv = v.rem_euclid(1.0) * pv_i as f32;
+    let x0 = pu.floor() as i32;
+    let y0 = pv.floor() as i32;
+    let fx = fade(pu - x0 as f32);
+    let fy = fade(pv - y0 as f32);
+
+    let c00 = lattice2_periodic_xy(x0, y0, pu_i, pv_i, seed);
+    let c10 = lattice2_periodic_xy(x0 + 1, y0, pu_i, pv_i, seed);
+    let c01 = lattice2_periodic_xy(x0, y0 + 1, pu_i, pv_i, seed);
+    let c11 = lattice2_periodic_xy(x0 + 1, y0 + 1, pu_i, pv_i, seed);
+
+    lerp(lerp(c00, c10, fx), lerp(c01, c11, fx), fy)
+}
+
+/// Separable wrap-around box blur of radius `r` (window `2 * r + 1`), applied `passes` times to a
+/// `size x size` row-major buffer.
+pub fn box_blur_wrap(values: &mut [f32], size: u32, r: u32, passes: u32) {
+    let n = size as usize;
+    assert_eq!(values.len(), n * n, "box_blur_wrap length mismatch");
+    if n == 0 || r == 0 || passes == 0 {
+        return;
+    }
+    let n_i = n as isize;
+    let ri = r as isize;
+    let inv_w = 1.0 / (2 * r as usize + 1) as f64;
+    let mut tmp = vec![0.0f32; n * n];
+    let mut col_sums = vec![0.0f64; n];
+
+    for _ in 0..passes {
+        // Horizontal wrap-around sliding window: values -> tmp.
+        for y in 0..n {
+            let row = y * n;
+            let mut sum = 0.0f64;
+            for d in -ri..=ri {
+                let x = d.rem_euclid(n_i) as usize;
+                sum += f64::from(values[row + x]);
+            }
+            tmp[row] = (sum * inv_w) as f32;
+            for x in 1..n {
+                let old_x = (x as isize - 1 - ri).rem_euclid(n_i) as usize;
+                let new_x = (x as isize + ri).rem_euclid(n_i) as usize;
+                sum += f64::from(values[row + new_x]) - f64::from(values[row + old_x]);
+                tmp[row + x] = (sum * inv_w) as f32;
+            }
+        }
+
+        // Vertical wrap-around sliding window (row-major traversal for cache locality): tmp -> values.
+        col_sums.fill(0.0);
+        for d in -ri..=ri {
+            let y = d.rem_euclid(n_i) as usize;
+            let row = y * n;
+            for x in 0..n {
+                col_sums[x] += f64::from(tmp[row + x]);
+            }
+        }
+        for x in 0..n {
+            values[x] = (col_sums[x] * inv_w) as f32;
+        }
+        for y in 1..n {
+            let old_row = (y as isize - 1 - ri).rem_euclid(n_i) as usize * n;
+            let new_row = (y as isize + ri).rem_euclid(n_i) as usize * n;
+            let dst_row = y * n;
+            for x in 0..n {
+                col_sums[x] += f64::from(tmp[new_row + x]) - f64::from(tmp[old_row + x]);
+                values[dst_row + x] = (col_sums[x] * inv_w) as f32;
+            }
+        }
+    }
+}

@@ -33,6 +33,7 @@ pub mod maps;
 pub mod noise;
 pub mod rock;
 pub mod spheres;
+pub mod surfaces;
 
 use manifest::KitManifest;
 use manifold_core::Rng;
@@ -59,16 +60,18 @@ pub enum KitProfile {
 pub enum KitGroup {
     Calibration,
     Rock,
+    Surfaces,
 }
 
 impl KitGroup {
     /// Every group in generation order.
-    pub const ALL: &'static [KitGroup] = &[Self::Calibration, Self::Rock];
+    pub const ALL: &'static [KitGroup] = &[Self::Calibration, Self::Rock, Self::Surfaces];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::Calibration => "calibration",
             Self::Rock => "rock",
+            Self::Surfaces => "surfaces",
         }
     }
 
@@ -76,6 +79,7 @@ impl KitGroup {
         match s.trim().to_ascii_lowercase().as_str() {
             "calibration" => Some(Self::Calibration),
             "rock" => Some(Self::Rock),
+            "surfaces" => Some(Self::Surfaces),
             _ => None,
         }
     }
@@ -85,6 +89,7 @@ impl KitGroup {
         match self {
             Self::Calibration => 0xCA1B,
             Self::Rock => 0x0C0C,
+            Self::Surfaces => 0x5E75,
         }
     }
 }
@@ -190,6 +195,7 @@ pub fn generate_into(opts: &KitOptions, sink: &mut dyn KitSink) -> Result<KitMan
         profile: opts.profile,
         generator: format!("manifold-engine realism kit {}", env!("CARGO_PKG_VERSION")),
         meshes: Vec::new(),
+        surfaces: Vec::new(),
         references: Vec::new(),
     };
 
@@ -206,6 +212,10 @@ pub fn generate_into(opts: &KitOptions, sink: &mut dyn KitSink) -> Result<KitMan
             KitGroup::Rock => {
                 let meshes = rock::generate_rock(opts, sink)?;
                 manifest.meshes.extend(meshes);
+            }
+            KitGroup::Surfaces => {
+                let surfaces = surfaces::generate_surfaces(opts, sink)?;
+                manifest.surfaces.extend(surfaces);
             }
         }
     }

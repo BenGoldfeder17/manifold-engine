@@ -14,6 +14,8 @@ pub struct KitManifest {
     #[serde(default)]
     pub meshes: Vec<KitMeshEntry>,
     #[serde(default)]
+    pub surfaces: Vec<KitSurfaceEntry>,
+    #[serde(default)]
     pub references: Vec<KitFileEntry>,
 }
 
@@ -32,6 +34,10 @@ impl KitManifest {
 
     pub fn mesh(&self, name: &str) -> Option<&KitMeshEntry> {
         self.meshes.iter().find(|m| m.name == name)
+    }
+
+    pub fn surface(&self, name: &str) -> Option<&KitSurfaceEntry> {
+        self.surfaces.iter().find(|s| s.name == name)
     }
 }
 
@@ -68,6 +74,32 @@ pub struct KitImportHints {
     pub keep_origin: bool,
     /// Largest image side carried by the file (256 when it has no image).
     pub texture_size: u32,
+}
+
+/// Manifest entry describing one tileable PBR surface material set.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct KitSurfaceEntry {
+    pub name: String,
+    pub group: String,
+    pub base_material: String,
+    pub size_px: u32,
+    pub tile_m: f64,
+    pub height_range_m: f64,
+    pub albedo: String,
+    pub normal: String,
+    pub orm: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<String>,
+    pub normal_convention: String,
+    pub upright: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant_of: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub facts: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub notes: String,
 }
 
 /// Manifest entry for a non-mesh file (such as a reference PNG image).
