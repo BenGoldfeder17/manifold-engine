@@ -77,7 +77,6 @@ pub use forge::{
     sfx_recipe_from_preset, sobel_normal_from_heights, studio_preview_blueprint,
 };
 pub use frame_cache::{CACHE_KEEP_BUILDS, DEFAULT_MESH_POOL_BUDGET_TRIS, FrameBuildStats};
-pub use gltf_mesh::PartSurface;
 pub use gltf_mesh::{
     AnimChannel, AnimationClip, ChannelValues, CoordSpace, ImportLimits, Interpolation, MESH_TEX_BYTES, MeshAsset,
     MeshNode, MeshPart, PartBuilder, builtin_cargo_crate, builtin_column_pillar, builtin_mesh_catalog,
@@ -88,6 +87,7 @@ pub use gltf_mesh::{
     FALLBACK_TARGET_HEIGHT, MeshImportOptions, MeshOrigin, MeshSizing, load_gltf_bytes_with_options,
     load_gltf_bytes_with_options_and_limits, load_gltf_path_with_options,
 };
+pub use gltf_mesh::{MAX_SKIN_INFLUENCES, MeshSkin, PartSkin, PartSurface, Skin};
 pub use materials::{
     MaterialAssetDef, PbrTextureMaps, bake_material_swatch_rgba, bake_pbr_texture_maps, builtin_material_defs,
     materials_wgsl,

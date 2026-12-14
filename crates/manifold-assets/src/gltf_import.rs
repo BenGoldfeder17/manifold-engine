@@ -21,10 +21,12 @@
 //! texture-coordinate set it names) as a `256x256` RGBA8 layer, or with
 //! [`MeshImportOptions::texture_size`] 1024 and an image larger than 256 on a side as a
 //! `1024x1024` large layer (larger images are reduced with an area filter, smaller ones enlarged
-//! nearest-neighbour); and every animation clip with its name and interpolation mode.
+//! nearest-neighbour); skins (4 influences per vertex via `JOINTS_0` / `WEIGHTS_0`, up to
+//! [`ImportLimits::max_joints`] joints per skin, node transform of a skinned mesh ignored as glTF
+//! requires, repairs and ignored influence sets listed in [`crate::MeshSkin::notes`]); and every
+//! animation clip with its name and interpolation mode.
 //!
-//! Not imported: skins (skinned meshes come in their bind pose and joint animation does not move
-//! them), morph targets, cameras, lights, normal / occlusion / metallic-roughness textures,
+//! Not imported: morph targets, cameras, lights, normal / occlusion / metallic-roughness textures,
 //! `KHR_texture_transform`.
 //!
 //! The importer is a sequence of readers (`read_nodes`, `read_materials`, ...) over one `ImportCx`;
@@ -32,10 +34,10 @@
 
 use crate::bvh::{MESH_TEX_SIZE, NO_MESH_TEX};
 use crate::gltf_mesh::{
-    AnimChannel, AnimationClip, ChannelValues, CoordSpace, Interpolation, MeshAsset, MeshImportOptions, MeshNode,
-    MeshPart, MeshVertex, PartSurface, StaticTri,
+    AnimChannel, AnimationClip, ChannelValues, CoordSpace, Interpolation, MAX_SKIN_INFLUENCES, MeshAsset,
+    MeshImportOptions, MeshNode, MeshPart, MeshSkin, MeshVertex, PartSkin, PartSurface, Skin, StaticTri,
 };
-use crate::math::{linear_to_srgb, pack_rgba_f32, pack_rough_emit};
+use crate::math::{MAT4_IDENTITY, Mat4, linear_to_srgb, pack_rgba_f32, pack_rough_emit};
 use crate::mesh_texture::{LARGE_MESH_TEX_SIZE, MESH_TEX_LARGE_BIT, resample_rgba_box};
 use gltf::mesh::Mode;
 use std::path::Path;
@@ -57,6 +59,8 @@ pub struct ImportLimits {
     pub max_image_alloc: u64,
     /// Maximum animation clips.
     pub max_animations: usize,
+    /// Maximum joints in one skin.
+    pub max_joints: usize,
 }
 
 impl Default for ImportLimits {
@@ -69,6 +73,7 @@ impl Default for ImportLimits {
             max_image_dimension: 8192,
             max_image_alloc: 256 << 20,
             max_animations: 256,
+            max_joints: 256,
         }
     }
 }
@@ -408,10 +413,17 @@ impl<'a> ImportCx<'a> {
     }
 }
 
-/// Skin import state threaded through the readers separately from [`ImportCx`] (empty until
-/// skinning support populates it).
+/// Skin import state threaded through the readers separately from [`ImportCx`].
 #[derive(Debug, Default)]
-struct SkinImport {}
+struct SkinImport {
+    skins: Vec<Skin>,
+    /// Map from glTF skin index to local index in `skins`.
+    by_gltf_index: Vec<Option<usize>>,
+    /// One entry per pushed `MeshPart`, in part order.
+    part_skins: Vec<Option<PartSkin>>,
+    /// Repairs and ignored attributes, one line per event in file order.
+    notes: Vec<String>,
+}
 
 /// One glTF material as the importer uses it.
 #[derive(Clone, Debug, PartialEq)]
@@ -589,10 +601,80 @@ fn read_nodes(cx: &mut ImportCx<'_>) -> Vec<MeshNode> {
 }
 
 /// The skins of in-scene nodes (joint nodes, inverse bind matrices), read before the primitives so
-/// their `JOINTS_0` / `WEIGHTS_0` can be checked against them (not read yet: skinned meshes import
-/// in their bind pose).
-fn read_skins(_cx: &mut ImportCx<'_>) -> Result<SkinImport, String> {
-    Ok(SkinImport::default())
+/// their `JOINTS_0` / `WEIGHTS_0` can be checked against them.
+fn read_skins(cx: &mut ImportCx<'_>) -> Result<SkinImport, String> {
+    let mut used: Vec<usize> = Vec::new();
+    for node in cx.doc.nodes() {
+        if !cx.in_scene[node.index()] || node.mesh().is_none() {
+            continue;
+        }
+        if let Some(skin) = node.skin() {
+            used.push(skin.index());
+        }
+    }
+    used.sort_unstable();
+    used.dedup();
+    let mut out = SkinImport {
+        skins: Vec::with_capacity(used.len()),
+        by_gltf_index: vec![None; cx.doc.skins().len()],
+        part_skins: Vec::new(),
+        notes: Vec::new(),
+    };
+    let node_total = cx.doc.nodes().len();
+    for &gltf_idx in &used {
+        let gskin = cx.doc.skins().nth(gltf_idx).ok_or_else(|| format!("skin #{gltf_idx} does not exist"))?;
+        let name = gskin.name().map(str::to_string).unwrap_or_else(|| format!("skin{gltf_idx}"));
+        let joints: Vec<usize> = gskin.joints().map(|n| n.index()).collect();
+        if joints.is_empty() {
+            return Err(format!("skin '{name}' has no joints"));
+        }
+        if joints.len() > cx.limits.max_joints {
+            return Err(format!("skin '{name}' has {} joints (limit {})", joints.len(), cx.limits.max_joints));
+        }
+        for &jn in &joints {
+            if jn >= node_total {
+                return Err(format!("skin '{name}' references out-of-range joint node {jn}"));
+            }
+        }
+        let inverse_bind: Vec<Mat4> = match gskin.inverse_bind_matrices() {
+            Some(acc) => {
+                let count = check_accessor(&acc, cx.buffers, cx.limits.max_accessor_elements, "inverseBindMatrices")?;
+                if acc.data_type() != gltf::accessor::DataType::F32
+                    || acc.dimensions() != gltf::accessor::Dimensions::Mat4
+                {
+                    return Err(format!("skin '{name}': inverseBindMatrices must be float MAT4"));
+                }
+                if count < joints.len() {
+                    return Err(format!(
+                        "skin '{name}': inverseBindMatrices has {count} matrices but skin has {} joints",
+                        joints.len()
+                    ));
+                }
+                let reader = gskin.reader(|buf| cx.buffers.get(buf.index()).map(|d| &d.0[..]));
+                let mats: Vec<Mat4> = reader
+                    .read_inverse_bind_matrices()
+                    .ok_or_else(|| format!("skin '{name}': failed to read inverseBindMatrices"))?
+                    .take(joints.len())
+                    .collect();
+                if mats.len() != joints.len() {
+                    return Err(format!(
+                        "skin '{name}': inverseBindMatrices yielded {} matrices for {} joints",
+                        mats.len(),
+                        joints.len()
+                    ));
+                }
+                if mats.iter().any(|m| !m.iter().flatten().all(|v| v.is_finite())) {
+                    return Err(format!("skin '{name}': inverseBindMatrices contains a non-finite value"));
+                }
+                mats
+            }
+            None => vec![MAT4_IDENTITY; joints.len()],
+        };
+        let local_idx = out.skins.len();
+        out.skins.push(Skin { name, joints, inverse_bind });
+        out.by_gltf_index[gltf_idx] = Some(local_idx);
+    }
+    Ok(out)
 }
 
 fn read_materials(cx: &mut ImportCx<'_>) -> ImportedMaterials {
@@ -835,14 +917,121 @@ fn read_surface_attributes(
 }
 
 /// `JOINTS_0` and `WEIGHTS_0` of the part's primitive, recorded in `skins` (one entry per call, so
-/// entries stay in part order; not read yet: every part is rigid).
+/// entries stay in part order).
 fn read_skin_attributes(
-    _cx: &mut ImportCx<'_>,
-    _node: &gltf::Node<'_>,
-    _prim: &gltf::Primitive<'_>,
-    _part: &MeshPart,
-    _skins: &mut SkinImport,
+    cx: &mut ImportCx<'_>,
+    node: &gltf::Node<'_>,
+    prim: &gltf::Primitive<'_>,
+    part: &MeshPart,
+    skins: &mut SkinImport,
 ) -> Result<(), String> {
+    let mesh_name = node.mesh().and_then(|m| m.name()).unwrap_or("?");
+    let prim_idx = prim.index();
+    let local_skin = node.skin().and_then(|s| skins.by_gltf_index.get(s.index()).copied().flatten());
+    let joints0_acc = prim.get(&gltf::Semantic::Joints(0));
+    let weights0_acc = prim.get(&gltf::Semantic::Weights(0));
+
+    let Some(skin_idx) = local_skin else {
+        if joints0_acc.is_some() || weights0_acc.is_some() {
+            skins.notes.push(format!(
+                "mesh '{mesh_name}' primitive {prim_idx}: JOINTS_0/WEIGHTS_0 on a node without a skin: drawn rigid"
+            ));
+        }
+        skins.part_skins.push(None);
+        return Ok(());
+    };
+    let (Some(j_acc), Some(w_acc)) = (joints0_acc, weights0_acc) else {
+        skins.notes.push(format!(
+            "mesh '{mesh_name}' primitive {prim_idx}: has a skin but no JOINTS_0/WEIGHTS_0: drawn rigid"
+        ));
+        skins.part_skins.push(None);
+        return Ok(());
+    };
+
+    let vcount = part.vertices.len();
+    let nj = check_accessor(&j_acc, cx.buffers, cx.limits.max_accessor_elements, "JOINTS_0")?;
+    if nj != vcount {
+        return Err(format!("JOINTS_0 has {nj} elements but POSITION has {vcount}"));
+    }
+    let nw = check_accessor(&w_acc, cx.buffers, cx.limits.max_accessor_elements, "WEIGHTS_0")?;
+    if nw != vcount {
+        return Err(format!("WEIGHTS_0 has {nw} elements but POSITION has {vcount}"));
+    }
+
+    if !matches!(j_acc.data_type(), gltf::accessor::DataType::U8 | gltf::accessor::DataType::U16)
+        || j_acc.dimensions() != gltf::accessor::Dimensions::Vec4
+    {
+        return Err(format!("mesh '{mesh_name}' primitive {prim_idx}: JOINTS_0 must be unsigned byte or short VEC4"));
+    }
+    let w_type_ok = w_acc.dimensions() == gltf::accessor::Dimensions::Vec4
+        && (w_acc.data_type() == gltf::accessor::DataType::F32
+            || (matches!(w_acc.data_type(), gltf::accessor::DataType::U8 | gltf::accessor::DataType::U16)
+                && w_acc.normalized()));
+    if !w_type_ok {
+        return Err(format!(
+            "mesh '{mesh_name}' primitive {prim_idx}: WEIGHTS_0 must be float VEC4 or normalized unsigned byte/short VEC4"
+        ));
+    }
+
+    let reader = prim.reader(|buf| cx.buffers.get(buf.index()).map(|d| &d.0[..]));
+    let mut joints: Vec<[u16; 4]> = reader.read_joints(0).ok_or("unsupported JOINTS_0 type")?.into_u16().collect();
+    let mut weights: Vec<[f32; 4]> = reader.read_weights(0).ok_or("unsupported WEIGHTS_0 type")?.into_f32().collect();
+    if joints.len() != vcount || weights.len() != vcount {
+        return Err("JOINTS_0/WEIGHTS_0 lengths do not match POSITION".into());
+    }
+
+    let skin_name = skins.skins[skin_idx].name.clone();
+    let njoints = skins.skins[skin_idx].joints.len();
+    let mut zero_sum_count = 0usize;
+    let mut renorm_count = 0usize;
+    for (js, ws) in joints.iter_mut().zip(weights.iter_mut()) {
+        for w in ws.iter_mut() {
+            if !w.is_finite() || *w < 0.0 {
+                *w = 0.0;
+            }
+        }
+        let s = ws[0] + ws[1] + ws[2] + ws[3];
+        if s <= 1.0e-6 {
+            *ws = [1.0, 0.0, 0.0, 0.0];
+            zero_sum_count += 1;
+        } else if (s - 1.0).abs() > 1.0e-5 {
+            let inv = 1.0 / s;
+            for w in ws.iter_mut() {
+                *w *= inv;
+            }
+            renorm_count += 1;
+        }
+        for k in 0..MAX_SKIN_INFLUENCES {
+            if ws[k] != 0.0 {
+                if (js[k] as usize) >= njoints {
+                    return Err(format!(
+                        "mesh '{mesh_name}': JOINTS_0 names joint {} but skin '{skin_name}' has {njoints} joints",
+                        js[k]
+                    ));
+                }
+            } else {
+                js[k] = 0;
+            }
+        }
+    }
+
+    if prim.get(&gltf::Semantic::Joints(1)).is_some() || prim.get(&gltf::Semantic::Weights(1)).is_some() {
+        skins.notes.push(format!(
+            "mesh '{mesh_name}' primitive {prim_idx}: more than 4 influences: JOINTS_1/WEIGHTS_1 ignored"
+        ));
+    }
+    if zero_sum_count > 0 {
+        skins.notes.push(format!(
+            "mesh '{mesh_name}' primitive {prim_idx}: {zero_sum_count} vertices had weights summing to 0 and follow their first joint"
+        ));
+    }
+    if renorm_count > 0 {
+        skins
+            .notes
+            .push(format!("mesh '{mesh_name}' primitive {prim_idx}: {renorm_count} vertices had weights renormalised"));
+    }
+
+    skins.part_skins.push(Some(PartSkin { skin: skin_idx, joints, weights }));
     Ok(())
 }
 
@@ -910,9 +1099,13 @@ fn finish_materials(
     Ok(())
 }
 
-/// Attaches the skins and per-part skin data to the finished mesh (not yet).
-fn finish_skins(_cx: &mut ImportCx<'_>, _skins: SkinImport, asset: MeshAsset) -> Result<MeshAsset, String> {
-    Ok(asset)
+/// Attaches the skins and per-part skin data to the finished mesh.
+fn finish_skins(_cx: &mut ImportCx<'_>, skins: SkinImport, asset: MeshAsset) -> Result<MeshAsset, String> {
+    if skins.part_skins.iter().any(Option::is_some) || !skins.notes.is_empty() {
+        asset.with_skin(MeshSkin { skins: skins.skins, parts: skins.part_skins, notes: skins.notes })
+    } else {
+        Ok(asset)
+    }
 }
 
 #[cfg(test)]

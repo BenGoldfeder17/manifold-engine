@@ -289,6 +289,46 @@ pub struct MeshPart {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PartSurface {}
 
+/// Most joint influences per vertex (glTF `JOINTS_0` / `WEIGHTS_0`).
+pub const MAX_SKIN_INFLUENCES: usize = 4;
+
+/// One glTF skin: its joints (indices into [`MeshAsset::nodes`]) and their inverse bind matrices.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Skin {
+    pub name: String,
+    pub joints: Vec<usize>,
+    /// One per joint, column-major, in the file's space (glTF Y-up for imported meshes); the
+    /// identity for every joint when the file gives none.
+    pub inverse_bind: Vec<Mat4>,
+}
+
+/// Skinning of one [`MeshPart`]: one entry per vertex of the part.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PartSkin {
+    /// Index into [`MeshSkin::skins`].
+    pub skin: usize,
+    /// Indices into that skin's `joints` (not node indices).
+    pub joints: Vec<[u16; 4]>,
+    /// Finite, non-negative, summing to 1 (normalised at import / checked by [`MeshAsset::with_skin`]).
+    pub weights: Vec<[f32; 4]>,
+}
+
+/// Skinning data of a mesh ([`MeshAsset::skin`]).
+///
+/// Invariant: `parts.len() == MeshAsset::parts.len()` and `parts[i]` corresponds to
+/// `MeshAsset::parts[i]`. Any code that adds, removes, splits, or reorders `MeshAsset::parts`
+/// must keep `MeshSkin::parts` aligned.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MeshSkin {
+    pub skins: Vec<Skin>,
+    /// One entry per [`MeshAsset::parts`] entry, in the same order; `None` = rigid part (posed by
+    /// its node, as before).
+    pub parts: Vec<Option<PartSkin>>,
+    /// What the importer repaired or ignored, one line each, in file order (for example,
+    /// `"mesh 'body' primitive 2: 14 vertices had weights summing to 0 and follow their first joint"`).
+    pub notes: Vec<String>,
+}
+
 /// Complete 3D model (imported from `.glb`/`.gltf` or procedurally constructed) with TRS animation.
 #[derive(Clone, Debug)]
 pub struct MeshAsset {
@@ -335,6 +375,10 @@ pub struct MeshAsset {
     /// identically with them).
     pub import: MeshImportOptions,
     pub rest_bvh: BuiltBvh,
+    /// Optional linear-blend skinning data (per-skin joints/IBMs and per-part vertex influences).
+    /// When `Some`, `skin.parts.len() == self.parts.len()` and each skinned part ignores its node's
+    /// own transform (glTF 2.0 rule).
+    pub skin: Option<MeshSkin>,
 }
 
 /// How many uniform time samples (besides every keyframe time) are used per clip when sizing a
@@ -473,12 +517,26 @@ impl MeshAsset {
             },
             import: options,
             rest_bvh: BuiltBvh { nodes: Vec::new(), tris: Vec::new(), aabb_min: [0.0; 3], aabb_max: [0.0; 3] },
+            skin: None,
         };
 
-        if let Some((lo, hi)) = tmp.raw_bounds_over_animation() {
+        tmp.normalize();
+        tmp
+    }
+
+    /// Recompute [`MeshAsset::norm_offset`], [`MeshAsset::norm_scale`], [`MeshAsset::target_height`]
+    /// and [`MeshAsset::rest_bvh`] over the mesh's animation (with skinning applied if present).
+    fn normalize(&mut self) {
+        self.norm_offset = [0.0; 3];
+        self.norm_scale = 1.0;
+        self.target_height = match self.import.sizing {
+            MeshSizing::TargetHeight(h) => h,
+            _ => 0.0,
+        };
+        if let Some((lo, hi)) = self.raw_bounds_over_animation() {
             let ext = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
             let ext_max = ext[0].max(ext[1]).max(ext[2]);
-            tmp.norm_scale = match options.sizing {
+            self.norm_scale = match self.import.sizing {
                 MeshSizing::TargetHeight(h) => {
                     let target = valid_target_height(h);
                     if ext_max <= 1.0e-9 || !ext_max.is_finite() {
@@ -498,19 +556,18 @@ impl MeshAsset {
                     }
                 }
             };
-            tmp.norm_offset = match options.origin {
+            self.norm_offset = match self.import.origin {
                 MeshOrigin::Grounded => [-(lo[0] + hi[0]) * 0.5, -(lo[1] + hi[1]) * 0.5, -lo[2]],
                 MeshOrigin::Authored => [0.0; 3],
             };
-            if !matches!(options.sizing, MeshSizing::TargetHeight(_)) {
+            if !matches!(self.import.sizing, MeshSizing::TargetHeight(_)) {
                 // The height it came out at; a flat mesh uses its largest extent, as
                 // target-height sizing does (gameplay multiplies by this).
-                let h = if ext[2] < ext_max * 1.0e-3 { ext_max } else { ext[2] } * tmp.norm_scale;
-                tmp.target_height = if h.is_finite() && h > 0.0 { h } else { FALLBACK_TARGET_HEIGHT };
+                let h = if ext[2] < ext_max * 1.0e-3 { ext_max } else { ext[2] } * self.norm_scale;
+                self.target_height = if h.is_finite() && h > 0.0 { h } else { FALLBACK_TARGET_HEIGHT };
             }
         }
-        tmp.rest_bvh = tmp.compute_rest_bvh();
-        tmp
+        self.rest_bvh = self.compute_rest_bvh();
     }
 
     /// Map a point from the file's coordinate space (glTF Y-up scene space, after the node
@@ -557,6 +614,103 @@ impl MeshAsset {
             pack_opacity_micromap(&mut tris, self);
             build_bvh(&tris)
         }
+    }
+
+    /// Attach skinning data (from the importer, or built in code) and size the mesh again over its
+    /// animation, skinning applied. Call after every other `with_*` that changes triangles or
+    /// textures, as this recomputes [`MeshAsset::rest_bvh`].
+    ///
+    /// Errors (without leaving the mesh half-modified) when `skin.parts.len() != self.parts.len()`;
+    /// a part skin's `joints` / `weights` do not have one entry per vertex of its part; a `skin`
+    /// index, a joint index (with a non-zero weight), or a joint node is out of range;
+    /// `inverse_bind.len() != joints.len()`; or any matrix entry or weight is non-finite or a
+    /// weight is negative. Weights are not renormalised here (the importer does it).
+    pub fn with_skin(mut self, skin: MeshSkin) -> Result<Self, String> {
+        if skin.parts.len() != self.parts.len() {
+            return Err(format!(
+                "mesh '{}': skin.parts has {} entries but mesh has {} parts",
+                self.id,
+                skin.parts.len(),
+                self.parts.len()
+            ));
+        }
+        for (si, s) in skin.skins.iter().enumerate() {
+            if s.inverse_bind.len() != s.joints.len() {
+                return Err(format!(
+                    "mesh '{}': skin #{si} ('{}') has {} inverse bind matrices for {} joints",
+                    self.id,
+                    s.name,
+                    s.inverse_bind.len(),
+                    s.joints.len()
+                ));
+            }
+            for (ji, &node_idx) in s.joints.iter().enumerate() {
+                if node_idx >= self.nodes.len() {
+                    return Err(format!(
+                        "mesh '{}': skin #{si} ('{}') joint {ji} names node {node_idx} (mesh has {} nodes)",
+                        self.id,
+                        s.name,
+                        self.nodes.len()
+                    ));
+                }
+            }
+            for (ji, ibm) in s.inverse_bind.iter().enumerate() {
+                if !ibm.iter().flatten().all(|v| v.is_finite()) {
+                    return Err(format!(
+                        "mesh '{}': skin #{si} ('{}') inverse bind matrix {ji} contains a non-finite value",
+                        self.id, s.name
+                    ));
+                }
+            }
+        }
+        for (pi, opt_ps) in skin.parts.iter().enumerate() {
+            let Some(ps) = opt_ps else {
+                continue;
+            };
+            let Some(s) = skin.skins.get(ps.skin) else {
+                return Err(format!(
+                    "mesh '{}': part {pi} references skin {} (only {} skins)",
+                    self.id,
+                    ps.skin,
+                    skin.skins.len()
+                ));
+            };
+            let vcount = self.parts[pi].vertices.len();
+            if ps.joints.len() != vcount || ps.weights.len() != vcount {
+                return Err(format!(
+                    "mesh '{}': part {pi} has {vcount} vertices but skin has {} joints and {} weights",
+                    self.id,
+                    ps.joints.len(),
+                    ps.weights.len()
+                ));
+            }
+            let njoints = s.joints.len();
+            for (vi, (js, ws)) in ps.joints.iter().zip(&ps.weights).enumerate() {
+                for k in 0..MAX_SKIN_INFLUENCES {
+                    let w = ws[k];
+                    if !w.is_finite() || w < 0.0 {
+                        return Err(format!(
+                            "mesh '{}': part {pi} vertex {vi} influence {k} has invalid weight {w}",
+                            self.id
+                        ));
+                    }
+                    if w != 0.0 && (js[k] as usize) >= njoints {
+                        return Err(format!(
+                            "mesh '{}': part {pi} vertex {vi} names joint {} but skin '{}' has {njoints} joints",
+                            self.id, js[k], s.name
+                        ));
+                    }
+                }
+            }
+        }
+        self.skin = Some(skin);
+        self.normalize();
+        Ok(self)
+    }
+
+    /// `true` when at least one part of this mesh is skinned.
+    pub fn is_skinned(&self) -> bool {
+        self.skin.as_ref().is_some_and(|s| s.parts.iter().any(Option::is_some))
     }
 
     /// Union of the raw (un-normalised) triangle bounds over the animation, or the rest pose.
@@ -733,8 +887,96 @@ impl MeshAsset {
             }
         };
 
+        let joint_mats: Vec<Vec<Mat4>> = match &self.skin {
+            Some(mesh_skin) => mesh_skin
+                .skins
+                .iter()
+                .map(|s| {
+                    s.joints
+                        .iter()
+                        .zip(&s.inverse_bind)
+                        .map(|(&jn, ibm)| {
+                            let gw = world_mats.get(jn).copied().unwrap_or(MAT4_IDENTITY);
+                            mat4_mul(&gw, ibm)
+                        })
+                        .collect()
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+
         let mut out = Vec::with_capacity(self.parts.iter().map(|p| p.tris.len()).sum());
         for (part_idx, part) in self.parts.iter().enumerate() {
+            let part_skin = self.skin.as_ref().and_then(|s| s.parts.get(part_idx)).and_then(Option::as_ref);
+            if let Some(ps) = part_skin
+                && let Some(jm) = joint_mats.get(ps.skin)
+            {
+                let mut posed_pos: Vec<[f32; 3]> = Vec::with_capacity(part.vertices.len());
+                let mut posed_nrm: Vec<[f32; 3]> = Vec::with_capacity(part.vertices.len());
+                for (vi, v) in part.vertices.iter().enumerate() {
+                    let js = ps.joints[vi];
+                    let ws = ps.weights[vi];
+                    let mut m: Mat4 = [[0.0; 4]; 4];
+                    for k in 0..MAX_SKIN_INFLUENCES {
+                        let w = ws[k];
+                        if w == 0.0 {
+                            continue;
+                        }
+                        let g = &jm[js[k] as usize];
+                        for c in 0..4 {
+                            for r in 0..4 {
+                                m[c][r] += w * g[c][r];
+                            }
+                        }
+                    }
+                    let nmat = normal_matrix(&m);
+                    posed_pos.push(map_p(mat4_transform_point(&m, v.pos)));
+                    posed_nrm.push(map_p(mat3_mul_vec(&nmat, v.normal)));
+                }
+                for (tri_idx, st) in part.tris.iter().enumerate() {
+                    let [i0, i1, i2] = st.indices.map(|i| i as usize);
+                    let (Some(va), Some(vb), Some(vc)) =
+                        (part.vertices.get(i0), part.vertices.get(i1), part.vertices.get(i2))
+                    else {
+                        continue;
+                    };
+                    let p0 = posed_pos[i0];
+                    let p1 = posed_pos[i1];
+                    let p2 = posed_pos[i2];
+                    let e1 = sub3(p1, p0);
+                    let e2 = sub3(p2, p0);
+                    let face_n = normalize3(cross3(e1, e2));
+                    let vn = |n_raw: [f32; 3]| {
+                        if (n_raw[0] * n_raw[0] + n_raw[1] * n_raw[1] + n_raw[2] * n_raw[2]) > 1e-12 {
+                            oct_encode_snorm16(normalize3(n_raw))
+                        } else {
+                            oct_encode_snorm16(face_n)
+                        }
+                    };
+                    let tex_layer = if st.tex_layer == NO_MESH_TEX {
+                        NO_MESH_TEX
+                    } else if is_large_layer(st.tex_layer) {
+                        let local = st.tex_layer & !MESH_TEX_LARGE_BIT;
+                        local.saturating_add(self.large_tex_base).min(!MESH_TEX_LARGE_BIT - 1) | MESH_TEX_LARGE_BIT
+                    } else {
+                        st.tex_layer.saturating_add(self.tex_base)
+                    };
+                    out.push(GpuMeshTri {
+                        v0: p0,
+                        tex_layer,
+                        e1,
+                        rgba: st.rgba,
+                        e2,
+                        rough_emit: st.rough_emit,
+                        normals: [vn(posed_nrm[i0]), vn(posed_nrm[i1]), vn(posed_nrm[i2])],
+                        material: pack_tri_material(st.metallic, st.alpha_cutoff)
+                            | pack_material_bits(self, part_idx, tri_idx),
+                        uv01: [va.uv[0], va.uv[1], vb.uv[0], vb.uv[1]],
+                        uv2: [vc.uv[0], vc.uv[1], 0.0, 0.0],
+                    });
+                }
+                continue;
+            }
             let m = world_mats.get(part.node_idx).copied().unwrap_or(MAT4_IDENTITY);
             let nmat = normal_matrix(&m);
             for (tri_idx, st) in part.tris.iter().enumerate() {
