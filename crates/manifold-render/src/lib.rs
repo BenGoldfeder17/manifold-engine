@@ -16,9 +16,13 @@
 pub mod debug_cpu;
 pub mod device;
 mod readback;
+mod timing;
 
 pub use debug_cpu::{CpuPrimaryHit, trace_primary_with_meshes};
 pub use readback::{GBufferReadback, GBufferSample, ResolvedReadback};
+pub use timing::{
+    GpuTimer, MsStats, PassId, PassSpan, PassSummary, PassTimings, TIMER_QUERY_COUNT, summarize_pass_timings,
+};
 
 pub use debug_cpu::{render_cpu_preview_png, render_unfolded_map_png};
 pub use device::{
@@ -27,6 +31,8 @@ pub use device::{
     create_headless_context_with_texture_layers, enumerate_adapters, request_adapter, request_adapter_with_policy,
     required_limits, texture_layers_to_request,
 };
+pub use device::{GPU_TIMESTAMPS_ENV, OPTIONAL_FEATURES, features_to_request, required_features};
+pub use manifold_upscale::UpscaleTimestamps;
 pub use manifold_upscale::{ActiveUpscaler, GpuVendor, QualityPreset, UpscaleMode};
 
 use bytemuck::{Pod, Zeroable};
@@ -589,6 +595,7 @@ pub fn post_shader_source() -> &'static str {
 pub struct Renderer {
     pub config: RenderConfig,
     pub shader_compile_ms: f64,
+    timer: timing::GpuTimer,
     target_format: wgpu::TextureFormat,
     uniform_buf: wgpu::Buffer,
     post_uniform_buf: wgpu::Buffer,
@@ -1052,6 +1059,7 @@ impl Renderer {
         Self {
             config,
             shader_compile_ms,
+            timer: timing::GpuTimer::new(device, queue),
             target_format,
             uniform_buf,
             post_uniform_buf,

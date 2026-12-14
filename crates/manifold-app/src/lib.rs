@@ -2468,7 +2468,7 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
         let limits = manifold_render::required_limits(&adapter);
         let (device, queue) = match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("manifold-window-device"),
-            required_features: wgpu::Features::empty(),
+            required_features: manifold_render::required_features(&adapter),
             required_limits: limits,
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
             memory_hints: wgpu::MemoryHints::Performance,

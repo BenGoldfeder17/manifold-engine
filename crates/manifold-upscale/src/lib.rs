@@ -222,6 +222,24 @@ impl ViewHistory {
     }
 }
 
+/// Timestamp queries for the passes the next `Upscaler::upscale_view` records: its first pass
+/// writes `first_index` at its beginning, its last pass `first_index + 1` at its end. The query set
+/// must have room for both (the caller's responsibility; wgpu reports an overrun as a validation error).
+#[derive(Clone, Debug)]
+pub struct UpscaleTimestamps {
+    pub query_set: wgpu::QuerySet,
+    pub first_index: u32,
+}
+
+fn pass_writes(ts: &Option<UpscaleTimestamps>, begin: bool, end: bool) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
+    let ts = ts.as_ref()?;
+    Some(wgpu::RenderPassTimestampWrites {
+        query_set: &ts.query_set,
+        beginning_of_pass_write_index: begin.then_some(ts.first_index),
+        end_of_pass_write_index: end.then_some(ts.first_index + 1),
+    })
+}
+
 /// Multi-view upscaler managing NVIDIA DLSS + cross-vendor WGSL TSR & FidelityFX RCAS pipelines.
 pub struct Upscaler {
     vendor: GpuVendor,
@@ -234,6 +252,7 @@ pub struct Upscaler {
     dlss: Option<DlssBackend>,
     views: Vec<Option<ViewHistory>>,
     last_active: ActiveUpscaler,
+    timestamps: Option<UpscaleTimestamps>,
 }
 
 impl Upscaler {
@@ -346,6 +365,7 @@ impl Upscaler {
             dlss,
             views: Vec::new(),
             last_active: default_active,
+            timestamps: None,
         }
     }
 
@@ -359,6 +379,11 @@ impl Upscaler {
 
     pub fn active_upscaler(&self) -> ActiveUpscaler {
         self.last_active
+    }
+
+    /// Timestamp writes for the next `upscale_view` call only (it takes them); `None` clears.
+    pub fn set_timestamp_writes(&mut self, writes: Option<UpscaleTimestamps>) {
+        self.timestamps = writes;
     }
 
     /// Compute optimal internal render resolution for `output_size`, `mode`, and `preset`.
@@ -396,6 +421,7 @@ impl Upscaler {
         motion_tex: &wgpu::Texture,
         motion_view: &wgpu::TextureView,
     ) -> &'a wgpu::TextureView {
+        let ts = self.timestamps.take();
         if self.views.len() <= view_slot {
             self.views.resize_with(view_slot + 1, || None);
         }
@@ -453,7 +479,7 @@ impl Upscaler {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: pass_writes(&ts, true, true),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -503,7 +529,7 @@ impl Upscaler {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: pass_writes(&ts, true, true),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -568,7 +594,7 @@ impl Upscaler {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: pass_writes(&ts, true, false),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -603,7 +629,7 @@ impl Upscaler {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: pass_writes(&ts, false, true),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
