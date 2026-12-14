@@ -17,7 +17,7 @@ use crate::atlas::{
 use crate::bvh::{
     MeshGpuFrame, MeshTilt, append_bvh_to_frame, place_bvh_instance_in_world_tilted, place_view_model_instance,
 };
-use crate::gltf_mesh::{MeshAsset, MeshImportOptions, MeshOrigin, MeshSizing, load_gltf_path_with_options};
+use crate::gltf_mesh::{MeshAsset, MeshImportOptions, MeshOrigin, MeshSizing, load_gltf_path_with_report};
 use crate::materials::{MaterialAssetDef, bake_pbr_texture_maps, builtin_material_defs};
 use crate::mesh_catalog::builtin_mesh_catalog;
 use crate::mesh_texture::{
@@ -158,6 +158,10 @@ pub struct MeshManifestEntry {
     pub texture_size: Option<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub materials: Vec<MeshMaterialKeys>,
+    /// Path, relative to the assets directory, of the file the mesh was imported from
+    /// (`assets/source/<slug>/..`); kept for re-imports, never loaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 impl MeshManifestEntry {
@@ -660,8 +664,8 @@ impl AssetRegistry {
                     ),
                     None => (MeshImportOptions::target_height(fallback.0), fallback.1, fallback.2),
                 };
-                match load_gltf_path_with_options(&stem, &path, &options) {
-                    Ok(mut loaded) => {
+                match load_gltf_path_with_report(&stem, &path, &options) {
+                    Ok((mut loaded, report)) => {
                         loaded.category = cat;
                         loaded.description = desc;
                         if let Some(entry) = manifest_mesh_meta.get(&stem)
@@ -670,6 +674,9 @@ impl AssetRegistry {
                             for w in apply_material_keys(&mut loaded, &entry.materials) {
                                 reg.warn(format!("assets.toml: {w}"));
                             }
+                        }
+                        for line in report.problems() {
+                            reg.warn(format!("mesh '{}': {line}", path.display()));
                         }
                         if let Err(e) = reg.add_mesh(loaded, true) {
                             reg.warn(format!("mesh '{}': {e}", path.display()));

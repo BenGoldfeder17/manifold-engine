@@ -4,7 +4,7 @@ use manifold_assets::{
     AssetRegistry, AtlasImage, BuiltinKind, MaterialRecipe, MeshImportOptions, NpcCreateParams, asset_schema_example,
     build_material_recipe, build_mesh_recipe, build_music_recipe, build_recipes, build_sfx_recipe, choose,
     create_level_asset, create_npc_asset, create_sky_asset, import_audio_file, import_image_as_pbr,
-    import_mesh_file_with_options, is_builtin_id, load_rgba_256, mesh_recipe_from_template, music_recipe_from_mood,
+    import_mesh_file_with_report, is_builtin_id, load_rgba_256, mesh_recipe_from_template, music_recipe_from_mood,
     sanitize_slug, sfx_recipe_from_preset, studio_preview_blueprint,
 };
 use manifold_audio::AudioCenter;
@@ -71,10 +71,10 @@ COMMANDS:
   asset new level <slug>     [--mode euclidean|non_euclidean|hybrid]
                              [--theme scifi|zen|dungeon|physics|marble|arctic|backrooms] [--force]
 
-  asset import <file>        Import ANY .glb/.gltf, .png/.jpg/.webp (auto-generates Normal + ORM!), or .wav/.ogg
+  asset import <file>        Import .glb/.gltf, .png/.jpg/.jpeg (auto-generates Normal + ORM!), or .wav/.ogg
                              [--as <slug>] [--override <mat_slot>] [--music]
                              [--height 1.0 | --real-scale (metres -> cells) | --scale <cells per unit>] [--keep-origin] [--texture-size 256|1024]
-                             [--roughness 0.45] [--metallic 0.0] [--normal-strength 2.0] [--force]
+                             [--no-source] [--roughness 0.45] [--metallic 0.0] [--normal-strength 2.0] [--force]
   asset build [recipe.toml]  Compile custom .toml recipes in assets/recipes/ into .glb, .png, or .wav binaries
   asset preview <slug>       Render an instant headless Ultra RT studio preview PNG of any mesh or PBR material
                              [--kind auto|mesh|material] [--out out/preview.png] [--size 960x540]
@@ -419,7 +419,7 @@ fn cmd_asset_import(args: &[String]) -> Result<(), String> {
     let file_arg = args
         .first()
         .filter(|s| !s.starts_with("--"))
-        .ok_or("usage: manifold asset import <file.glb|file.png|file.jpg|file.wav|file.ogg> [--as <slug>] [--override <mat_slot>]")?;
+        .ok_or("usage: manifold asset import <file.glb|file.gltf|file.png|file.jpg|file.jpeg|file.wav|file.ogg> [--as <slug>] [--override <mat_slot>]")?;
     let src = PathBuf::from(file_arg);
     if !src.is_file() {
         return Err(format!("file not found: '{}'", src.display()));
@@ -436,7 +436,7 @@ fn cmd_asset_import(args: &[String]) -> Result<(), String> {
             "--metallic",
             "--normal-strength",
         ],
-        &["--music", "--force", "--real-scale", "--keep-origin"],
+        &["--music", "--force", "--real-scale", "--keep-origin", "--no-source"],
     )?;
     let dir = o.dir();
     let default_stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("custom_asset");
@@ -468,7 +468,8 @@ fn cmd_asset_import(args: &[String]) -> Result<(), String> {
             if o.flag("--keep-origin") {
                 options = options.keep_origin();
             }
-            let (dest, asset) = import_mesh_file_with_options(&src, &dir, &slug, &options, force)?;
+            let res = import_mesh_file_with_report(&src, &dir, &slug, &options, force, !o.flag("--no-source"))?;
+            let asset = &res.asset;
             println!(
                 "Imported 3D model '{}' ({} tris, {} clips, {} textures + {} large, height={:.2} cells) -> {}",
                 asset.id,
@@ -477,12 +478,21 @@ fn cmd_asset_import(args: &[String]) -> Result<(), String> {
                 asset.textures.len(),
                 asset.large_textures.len(),
                 asset.target_height,
-                dest.display()
+                res.dest.display()
             );
+            for line in res.report.lines() {
+                println!("  {line}");
+            }
+            if res.report.problems().is_empty() {
+                println!("  Nothing was reduced or dropped.");
+            }
+            if let Some(src_path) = &res.source {
+                println!("  Source  : {}", src_path.display());
+            }
             println!("  Preview : `manifold asset preview {}`", asset.id);
             Ok(())
         }
-        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tga" => {
+        "png" | "jpg" | "jpeg" => {
             let override_slot = o.str("--override");
             let rough = o.f32("--roughness")?.unwrap_or(0.45);
             let metal = o.f32("--metallic")?.unwrap_or(0.0);
@@ -513,9 +523,12 @@ fn cmd_asset_import(args: &[String]) -> Result<(), String> {
             );
             Ok(())
         }
-        _ => Err(format!(
-            "unsupported file extension '.{ext}' (supported: .glb, .gltf, .png, .jpg, .webp, .bmp, .tga, .wav, .ogg)"
-        )),
+        "webp" | "bmp" | "tga" => {
+            Err(format!(".{ext} images cannot be read by this build (it reads PNG and JPEG); convert the image first"))
+        }
+        _ => {
+            Err(format!("unsupported file extension '.{ext}' (supported: .glb, .gltf, .png, .jpg, .jpeg, .wav, .ogg)"))
+        }
     }
 }
 

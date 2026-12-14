@@ -100,6 +100,31 @@ impl ImportReport {
     pub fn is_empty(&self) -> bool {
         self.kept.is_empty() && self.reduced.is_empty() && self.split.is_empty() && self.dropped.is_empty()
     }
+
+    /// `reduced`, `split` and `dropped` lines, each prefixed with its category, in that order.
+    pub fn problems(&self) -> Vec<String> {
+        let mut out = Vec::with_capacity(self.reduced.len() + self.split.len() + self.dropped.len());
+        for l in &self.reduced {
+            out.push(format!("reduced: {l}"));
+        }
+        for l in &self.split {
+            out.push(format!("split: {l}"));
+        }
+        for l in &self.dropped {
+            out.push(format!("dropped: {l}"));
+        }
+        out
+    }
+
+    /// Every report line (`kept: ` first, then [`ImportReport::problems`]), for printing.
+    pub fn lines(&self) -> Vec<String> {
+        let mut out = Vec::with_capacity(self.kept.len() + self.reduced.len() + self.split.len() + self.dropped.len());
+        for l in &self.kept {
+            out.push(format!("kept: {l}"));
+        }
+        out.extend(self.problems());
+        out
+    }
 }
 
 /// Import a `.glb` / `.gltf` from memory. External file references are not allowed (embed them
@@ -138,10 +163,18 @@ pub fn load_gltf_path_with_options(
     path: &Path,
     options: &MeshImportOptions,
 ) -> Result<MeshAsset, String> {
+    load_gltf_path_with_report(id, path, options).map(|(asset, _)| asset)
+}
+
+/// Like [`load_gltf_path_with_options`], also returning what was kept, reduced and dropped.
+pub fn load_gltf_path_with_report(
+    id: impl Into<String>,
+    path: &Path,
+    options: &MeshImportOptions,
+) -> Result<(MeshAsset, ImportReport), String> {
     let bytes = std::fs::read(path).map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
     let base = path.parent().unwrap_or_else(|| Path::new("."));
     import_guarded(id.into(), &bytes, Some(base), options, &ImportLimits::default())
-        .map(|(asset, _)| asset)
         .map_err(|e| format!("failed to import glTF '{}': {e}", path.display()))
 }
 
@@ -288,7 +321,7 @@ fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn percent_decode(s: &str) -> String {
+pub(crate) fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -1758,8 +1791,10 @@ fn finish_materials(
     Ok(())
 }
 
-/// Attaches the skins and per-part skin data to the finished mesh.
-fn finish_skins(_cx: &mut ImportCx<'_>, skins: SkinImport, asset: MeshAsset) -> Result<MeshAsset, String> {
+/// Attaches the skins and per-part skin data to the finished mesh, copying any skin notes into
+/// the import report.
+fn finish_skins(cx: &mut ImportCx<'_>, skins: SkinImport, asset: MeshAsset) -> Result<MeshAsset, String> {
+    cx.report.dropped.extend(skins.notes.iter().cloned());
     if skins.part_skins.iter().any(Option::is_some) || !skins.notes.is_empty() {
         asset.with_skin(MeshSkin { skins: skins.skins, parts: skins.part_skins, notes: skins.notes })
     } else {

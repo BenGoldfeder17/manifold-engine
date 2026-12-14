@@ -152,7 +152,14 @@ fn texture_size_1024_is_opt_in_per_mesh_in_the_manifest_and_in_recipes() {
     )
     .unwrap();
     let reg = AssetRegistry::load_from_dir(&d);
-    assert!(reg.warnings.is_empty(), "{:?}", reg.warnings);
+    assert_eq!(reg.warnings.len(), 1, "{:?}", reg.warnings);
+    assert!(
+        reg.warnings[0].contains("poster_small")
+            && reg.warnings[0].contains("reduced:")
+            && reg.warnings[0].contains("1024x1024 stored at 256x256"),
+        "expected only poster_small reduction warning, got {:?}",
+        reg.warnings
+    );
     let big = reg.mesh("poster_big").unwrap();
     assert_eq!((big.textures.len(), big.large_textures.len()), (0, 1));
     assert_eq!(big.import.texture_size, 1024);

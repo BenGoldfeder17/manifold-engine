@@ -28,7 +28,6 @@
 use crate::catalog_io;
 use crate::gltf_mesh::{
     AnimChannel, AnimationClip, ChannelValues, CoordSpace, MeshAsset, MeshImportOptions, MeshNode, PartBuilder,
-    load_gltf_path_with_options,
 };
 use crate::materials::{MaterialAssetDef, builtin_material_defs};
 use crate::math::{QUAT_IDENTITY, normalize3, quat_from_axis_angle};
@@ -3072,7 +3071,7 @@ pub fn build_mesh_recipe(assets_dir: &Path, recipe: &MeshRecipe) -> Result<(Path
     let glb_path = meshes_dir.join(format!("{id}.glb"));
     fs::write(&glb_path, &glb_bytes).map_err(|e| e.to_string())?;
 
-    upsert_mesh_in_manifest(assets_dir, &asset)?;
+    upsert_mesh_in_manifest(assets_dir, &asset, None)?;
     Ok((recipe_path, glb_path, asset))
 }
 
@@ -3092,6 +3091,18 @@ pub fn import_mesh_file(
     import_mesh_file_with_options(mesh_path, assets_dir, slug, &MeshImportOptions::target_height(target_height), force)
 }
 
+/// Outcome of [`import_mesh_file_with_report`].
+#[derive(Clone, Debug)]
+pub struct MeshImportResult {
+    /// Exported engine `.glb` written to `assets/meshes/<slug>.glb`.
+    pub dest: PathBuf,
+    pub asset: MeshAsset,
+    pub report: crate::gltf_import::ImportReport,
+    /// Path of the kept source file (`assets/source/<slug>/<file name>`), or `None` when
+    /// `keep_source == false`.
+    pub source: Option<PathBuf>,
+}
+
 /// Like [`import_mesh_file`], with explicit sizing and origin options. They are recorded in the
 /// mesh's `assets/assets.toml` entry (`real_scale`, `scale`, `keep_origin`) so the registry
 /// loads the written file the same way; the file keeps the authored coordinates.
@@ -3102,19 +3113,151 @@ pub fn import_mesh_file_with_options(
     options: &MeshImportOptions,
     force: bool,
 ) -> Result<(PathBuf, MeshAsset), String> {
+    import_mesh_file_with_report(mesh_path, assets_dir, slug, options, force, false).map(|r| (r.dest, r.asset))
+}
+
+/// Like [`import_mesh_file_with_options`], returning the [`crate::ImportReport`] and optionally
+/// copying the source `.glb`/`.gltf` and its external buffer/image files into
+/// `assets/source/<slug>/` (recording `source = "source/<slug>/<file name>"` in `assets.toml`).
+pub fn import_mesh_file_with_report(
+    mesh_path: &Path,
+    assets_dir: &Path,
+    slug: &str,
+    options: &MeshImportOptions,
+    force: bool,
+    keep_source: bool,
+) -> Result<MeshImportResult, String> {
     let id = sanitize_slug(slug)?;
     check_builtin_collision(BuiltinKind::Mesh, &id, force)?;
     ensure_catalogs_readable(assets_dir)?;
-    let mut loaded = load_gltf_path_with_options(&id, mesh_path, options)?;
+    let source_dir = assets_dir.join("source").join(&id);
+    if keep_source && source_dir.exists() && !force {
+        return Err(format!("assets/source/{id} already exists; use --force to replace it"));
+    }
+
+    let (mut loaded, mut report) = crate::gltf_import::load_gltf_path_with_report(&id, mesh_path, options)?;
     loaded.category = "imported".into();
     loaded.description = format!("Imported glTF 2.0 3D model '{}'", title_case(&id));
+
+    let (source, source_rel) = if keep_source {
+        let kept = keep_mesh_source(mesh_path, assets_dir, &id, force, &mut report)?;
+        let fname = kept.file_name().and_then(|s| s.to_str()).unwrap_or("source.glb");
+        (Some(kept.clone()), Some(format!("source/{id}/{fname}")))
+    } else {
+        (None, None)
+    };
 
     let meshes_dir = assets_dir.join("meshes");
     fs::create_dir_all(&meshes_dir).map_err(|e| e.to_string())?;
     let dest = meshes_dir.join(format!("{id}.glb"));
     fs::write(&dest, loaded.export_glb_bytes()).map_err(|e| e.to_string())?;
-    upsert_mesh_in_manifest(assets_dir, &loaded)?;
-    Ok((dest, loaded))
+    upsert_mesh_in_manifest(assets_dir, &loaded, source_rel.as_deref())?;
+    Ok(MeshImportResult { dest, asset: loaded, report, source })
+}
+
+/// Normalise a glTF external URI into a strictly in-folder relative path, returning `None` if it
+/// has a scheme, is absolute, or climbs above the model's folder via `..`.
+fn safe_relative_uri(uri: &str) -> Option<PathBuf> {
+    let decoded = crate::gltf_import::percent_decode(uri);
+    if decoded.contains("://") {
+        return None;
+    }
+    let raw_path = Path::new(&decoded);
+    if raw_path.is_absolute() || raw_path.has_root() {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in decoded.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            parts.pop()?;
+        } else {
+            parts.push(seg);
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let mut out = PathBuf::new();
+    for seg in parts {
+        out.push(seg);
+    }
+    Some(out)
+}
+
+fn keep_mesh_source(
+    mesh_path: &Path,
+    assets_dir: &Path,
+    id: &str,
+    force: bool,
+    report: &mut crate::gltf_import::ImportReport,
+) -> Result<PathBuf, String> {
+    let dir = assets_dir.join("source").join(id);
+    let fname =
+        mesh_path.file_name().ok_or_else(|| format!("source path '{}' has no file name", mesh_path.display()))?;
+    let dest_file = dir.join(fname);
+
+    // If re-importing from the already-kept source file itself, leave it in place.
+    let same_file = dir.exists()
+        && fs::canonicalize(mesh_path).ok().zip(fs::canonicalize(&dest_file).ok()).is_some_and(|(a, b)| a == b);
+    if same_file {
+        return Ok(dest_file);
+    }
+
+    if dir.exists() {
+        if !force {
+            return Err(format!("assets/source/{id} already exists; use --force to replace it"));
+        }
+        fs::remove_dir_all(&dir).map_err(|e| format!("remove '{}': {e}", dir.display()))?;
+    }
+    fs::create_dir_all(&dir).map_err(|e| format!("create '{}': {e}", dir.display()))?;
+
+    let bytes = fs::read(mesh_path).map_err(|e| format!("read '{}': {e}", mesh_path.display()))?;
+    fs::write(&dest_file, &bytes).map_err(|e| format!("write '{}': {e}", dest_file.display()))?;
+
+    let src_base = mesh_path.parent().unwrap_or_else(|| Path::new("."));
+    if let Ok(gltf::Gltf { document, .. }) = gltf::Gltf::from_slice(&bytes) {
+        let json = document.as_json();
+        let mut uris: Vec<&str> = Vec::new();
+        for buf in &json.buffers {
+            if let Some(u) = buf.uri.as_deref() {
+                uris.push(u);
+            }
+        }
+        for img in &json.images {
+            if let Some(u) = img.uri.as_deref() {
+                uris.push(u);
+            }
+        }
+        let mut copied: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
+        for uri in uris {
+            if uri.starts_with("data:") {
+                continue;
+            }
+            let Some(rel) = safe_relative_uri(uri) else {
+                report.dropped.push(format!(
+                    "source: external file '{uri}' was not copied (outside the model's folder); the kept source is incomplete"
+                ));
+                continue;
+            };
+            if !copied.insert(rel.clone()) {
+                continue;
+            }
+            let src_ext = src_base.join(&rel);
+            let dst_ext = dir.join(&rel);
+            if src_ext.is_file() {
+                if let Some(parent) = dst_ext.parent() {
+                    fs::create_dir_all(parent).map_err(|e| format!("create '{}': {e}", parent.display()))?;
+                }
+                fs::copy(&src_ext, &dst_ext)
+                    .map_err(|e| format!("copy '{}' -> '{}': {e}", src_ext.display(), dst_ext.display()))?;
+            }
+        }
+    }
+
+    Ok(dest_file)
 }
 
 /// Import an external `.wav` or `.ogg` audio file into `assets/audio/` or `assets/music/` and
@@ -4220,7 +4363,7 @@ fn ensure_catalogs_readable(assets_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn upsert_mesh_in_manifest(assets_dir: &Path, asset: &MeshAsset) -> Result<(), String> {
+fn upsert_mesh_in_manifest(assets_dir: &Path, asset: &MeshAsset, source: Option<&str>) -> Result<(), String> {
     let mut m = load_or_default_manifest(assets_dir)?;
     let mut entry = MeshManifestEntry {
         id: asset.id.clone(),
@@ -4229,11 +4372,15 @@ fn upsert_mesh_in_manifest(assets_dir: &Path, asset: &MeshAsset) -> Result<(), S
         target_height: asset.target_height,
         animated: asset.is_animated(),
         description: asset.description.clone(),
+        source: source.map(str::to_string),
         ..Default::default()
     };
     entry.set_import_options(&asset.import);
     if let Some(slot) = m.meshes.iter_mut().find(|e| e.id == entry.id) {
         entry.materials = std::mem::take(&mut slot.materials);
+        if entry.source.is_none() {
+            entry.source = std::mem::take(&mut slot.source);
+        }
         *slot = entry;
     } else {
         m.meshes.push(entry);

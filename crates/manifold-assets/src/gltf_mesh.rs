@@ -19,7 +19,7 @@ pub use crate::gltf_export::export_glb;
 pub use crate::gltf_import::{
     ImportLimits, ImportReport, load_gltf_bytes, load_gltf_bytes_with_limits, load_gltf_bytes_with_options,
     load_gltf_bytes_with_options_and_limits, load_gltf_bytes_with_report, load_gltf_from_bytes, load_gltf_from_path,
-    load_gltf_path, load_gltf_path_with_options,
+    load_gltf_path, load_gltf_path_with_options, load_gltf_path_with_report,
 };
 
 /// Size in bytes of one `256x256` RGBA8 mesh texture layer.

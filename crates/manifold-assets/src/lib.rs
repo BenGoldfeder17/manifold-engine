@@ -67,7 +67,6 @@ pub use bvh::{
 };
 pub use bvh::{MAX_INSTANCE_COPY_STEPS, instance_unfold_limits};
 pub use bvh::{cpu_ray_mesh_in_cell_layers, cpu_ray_view_model_layers, tri_alpha_layers, tri_alpha_layers_stored};
-pub use forge::import_mesh_file_with_options;
 pub use forge::{
     BuiltinKind, ForgeBuildSummary, ForgedPbrOutput, MaterialRecipe, MeshNodeRecipe, MeshPartRecipe, MeshRecipe,
     MusicRecipe, NpcCreateParams, SfxRecipe, UNBOUND_MATERIAL_ID, asset_schema_example, build_material_recipe,
@@ -77,6 +76,7 @@ pub use forge::{
     mesh_recipe_from_template, music_recipe_from_mood, parse_color, resolve_override_slot, sanitize_slug,
     sfx_recipe_from_preset, sobel_normal_from_heights, studio_preview_blueprint,
 };
+pub use forge::{MeshImportResult, import_mesh_file_with_options, import_mesh_file_with_report};
 pub use frame_cache::{
     CACHE_KEEP_BUILDS, DEFAULT_MESH_POOL_BUDGET_TRIS, FrameBuildStats, MAX_POSE_THREADS, POSE_PARALLEL_MIN_TRIS,
     TOPOLOGY_MAX_AGE_BUILDS,
@@ -90,6 +90,7 @@ pub use gltf_mesh::{
 pub use gltf_mesh::{
     FALLBACK_TARGET_HEIGHT, ImportReport, MeshImportOptions, MeshOrigin, MeshSizing, load_gltf_bytes_with_options,
     load_gltf_bytes_with_options_and_limits, load_gltf_bytes_with_report, load_gltf_path_with_options,
+    load_gltf_path_with_report,
 };
 pub use gltf_mesh::{MAX_SKIN_INFLUENCES, MeshSkin, PartSkin, PartSurface, Skin};
 pub use materials::{
