@@ -27,6 +27,7 @@ pub fn cmd_asset(args: &[String]) -> Result<(), String> {
         "new" | "create" | "make" => cmd_asset_new(&args[1..]),
         "build" | "compile" => cmd_asset_build(&args[1..]),
         "import" | "add" => cmd_asset_import(&args[1..]),
+        "import-material" => cmd_asset_import_material(&args[1..]),
         "preview" | "render" => cmd_asset_preview(&args[1..]),
         "list" | "ls" => cmd_asset_list(&args[1..]),
         "schema" | "example" => {
@@ -81,6 +82,10 @@ COMMANDS:
                              [--quality off|low|high|ultra]
   asset list [kind]          Browse all built-in + custom meshes, materials, audio, NPCs, skies & levels
   asset schema [kind]        Print copy-pasteable TOML recipe syntax (mesh|material|sfx|music|npc|sky|level)
+  asset import-material <slot> --albedo a.png [--normal n.png --normal-convention gl|dx]
+                             [--orm orm.png | --ao a.png --roughness-map r.png --metallic-map m.png]
+                             [--roughness 0.8] [--metallic 0] [--emissive #hex --emission-mask m.png]
+                             [--size auto|256|512|1024|2048] [--scale 1] [--upright] [--force]
 
 Every command also takes [--dir <assets_dir>] (default: assets).
 TIP: Shorthand `manifold make <kind> <slug> ...` skips `new`!"
@@ -536,6 +541,96 @@ fn cmd_asset_import(args: &[String]) -> Result<(), String> {
     }
 }
 
+fn cmd_asset_import_material(args: &[String]) -> Result<(), String> {
+    let slot = args.first().filter(|s| !s.starts_with("--")).ok_or(
+        "usage: manifold asset import-material <slot> --albedo a.png [--normal n.png --normal-convention gl|dx] [..]",
+    )?;
+    let rest = &args[1..];
+    let dir = assets_dir_from(rest);
+    let o = Opts::parse(
+        rest,
+        &[
+            "--albedo",
+            "--normal",
+            "--normal-convention",
+            "--orm",
+            "--ao",
+            "--roughness-map",
+            "--metallic-map",
+            "--roughness",
+            "--metallic",
+            "--emissive",
+            "--emission-mask",
+            "--size",
+            "--scale",
+        ],
+        &["--upright", "--force"],
+    )?;
+    let albedo = o
+        .str("--albedo")
+        .ok_or("missing required --albedo <file> (usage: manifold asset import-material <slot> --albedo a.png [..])")?;
+    let normal_conv_help = "gl: green up, glTF / Blender / most libraries' _gl maps; dx: green down, Unreal / _dx maps";
+    let normal = match (o.str("--normal"), o.str("--normal-convention")) {
+        (Some(n), Some(conv_str)) => {
+            let conv = match conv_str.to_ascii_lowercase().as_str() {
+                "gl" | "opengl" => manifold_assets::NormalConvention::OpenGl,
+                "dx" | "directx" => manifold_assets::NormalConvention::DirectX,
+                other => return Err(format!("unknown --normal-convention '{other}' ({normal_conv_help})")),
+            };
+            Some((PathBuf::from(n), conv))
+        }
+        (Some(_), None) => {
+            return Err(format!("--normal requires --normal-convention gl|dx ({normal_conv_help})"));
+        }
+        (None, Some(_)) => {
+            return Err("--normal-convention requires --normal <file>".into());
+        }
+        (None, None) => None,
+    };
+    let size = match o.str("--size") {
+        None => None,
+        Some(s) if s.eq_ignore_ascii_case("auto") => None,
+        Some(s) => {
+            Some(s.parse::<u32>().map_err(|_| format!("--size must be auto, 256, 512, 1024, or 2048 (got '{s}')"))?)
+        }
+    };
+    let emissive = match o.str("--emissive") {
+        None => [0.0; 3],
+        Some(raw) => {
+            let c = manifold_assets::parse_color(raw).map_err(|e| format!("--emissive: {e}"))?;
+            [c[0], c[1], c[2]]
+        }
+    };
+
+    let mut req = manifold_assets::forge::MaterialImport::new(slot, PathBuf::from(albedo));
+    req.normal = normal;
+    req.orm = o.str("--orm").map(PathBuf::from);
+    req.ao = o.str("--ao").map(PathBuf::from);
+    req.roughness_map = o.str("--roughness-map").map(PathBuf::from);
+    req.metallic_map = o.str("--metallic-map").map(PathBuf::from);
+    req.roughness = o.f32("--roughness")?;
+    req.metallic = o.f32("--metallic")?;
+    req.emissive = emissive;
+    req.emission_mask = o.str("--emission-mask").map(PathBuf::from);
+    req.size = size;
+    if let Some(sc) = o.f32("--scale")? {
+        req.scale = sc;
+    }
+    req.image_upright = o.flag("--upright");
+    req.force = o.flag("--force");
+
+    let rep = manifold_assets::forge::import_material_maps(&dir, &req)?;
+    println!("Imported material override '{}' ({}x{}):", rep.slot, rep.size, rep.size);
+    for p in &rep.written {
+        println!("  Wrote: {}", p.display());
+    }
+    for n in &rep.notes {
+        println!("  Note : {n}");
+    }
+    println!("Preview: manifold asset preview {} --kind material", rep.slot);
+    Ok(())
+}
+
 fn cmd_asset_preview(args: &[String]) -> Result<(), String> {
     let raw_slug = args
         .first()
@@ -835,6 +930,34 @@ mod tests {
         // Without the conflict the import gets as far as reading the (invalid) file.
         let e = run(&["--height", "0.5"]).unwrap_err();
         assert!(!e.contains("--height"), "{e}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_material_needs_a_convention_with_a_normal() {
+        let dir = std::env::temp_dir().join(format!("manifold-cli-impmat-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let alb = dir.join("alb.png");
+        let nrm = dir.join("nrm.png");
+        let png = manifold_assets::AtlasImage { width: 4, height: 4, rgba: [128, 128, 128, 255].repeat(16) }
+            .encode_png()
+            .unwrap();
+        fs::write(&alb, &png).unwrap();
+        fs::write(&nrm, &png).unwrap();
+
+        let args = vec![
+            "concrete".to_string(),
+            "--albedo".to_string(),
+            alb.to_string_lossy().into_owned(),
+            "--normal".to_string(),
+            nrm.to_string_lossy().into_owned(),
+            "--dir".to_string(),
+            dir.join("assets").to_string_lossy().into_owned(),
+        ];
+        let err = cmd_asset_import_material(&args).unwrap_err();
+        assert!(err.contains("gl") && err.contains("dx"), "error must explain both choices: {err}");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

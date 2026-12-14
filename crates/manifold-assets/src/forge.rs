@@ -1740,15 +1740,21 @@ pub fn resolve_override_slot(slot: &str) -> Result<(String, u8), String> {
     })
 }
 
-/// Write `textures/custom/<slot>.toml` (source and emissive of a GPU slot override). Starts from
-/// the existing file when it parses, so fields set by hand there (`scale`) are kept; keys that
-/// are not fields of [`crate::starter::CustomSlotMeta`], and comments, are not.
-fn write_custom_slot_meta(custom_dir: &Path, slot: &str, source: &str, emissive: [f32; 3]) -> Result<(), String> {
+fn read_custom_slot_meta(custom_dir: &Path, slot: &str) -> crate::starter::CustomSlotMeta {
     let path = custom_dir.join(format!("{slot}.toml"));
-    let mut meta = fs::read_to_string(&path)
+    fs::read_to_string(&path)
         .ok()
         .and_then(|raw| toml::from_str::<crate::starter::CustomSlotMeta>(&raw).ok())
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+/// Write `textures/custom/<slot>.toml` (source and emissive of a GPU slot override). Starts from
+/// the existing file when it parses, so fields set by hand there (`scale`, `normal_convention`,
+/// `image_upright`) are kept; keys that are not fields of [`crate::starter::CustomSlotMeta`], and
+/// comments, are not.
+fn write_custom_slot_meta(custom_dir: &Path, slot: &str, source: &str, emissive: [f32; 3]) -> Result<(), String> {
+    let path = custom_dir.join(format!("{slot}.toml"));
+    let mut meta = read_custom_slot_meta(custom_dir, slot);
     meta.source = source.into();
     meta.emissive = emissive;
     meta.emissive_strength = 1.0;
@@ -2135,9 +2141,9 @@ fn srgb8_to_linear8(c: u8) -> u8 {
 /// Import ANY single image file (`.png`, `.jpg`, `.jpeg`, `.webp`, `.bmp`, `.tga`), resample to
 /// `256x256` RGBA8, and automatically synthesize tangent-space `_normal.png` + `_orm.png`!
 ///
-/// The photo is taken as sRGB and stored linear (the convention of every map in `textures/`, which
-/// the GPU samples without conversion). `override_slot` must be a built-in material; a slug that
-/// is itself a built-in material is refused unless `force`.
+/// The photo's sRGB bytes are stored as given (the renderer decodes albedo once); the height field
+/// for the generated normal and ORM maps is taken from its linear luminance. `override_slot` must
+/// be a built-in material; a slug that is itself a built-in material is refused unless `force`.
 #[allow(clippy::too_many_arguments)]
 pub fn import_image_as_pbr(
     image_path: &Path,
@@ -2154,20 +2160,21 @@ pub fn import_image_as_pbr(
     ensure_catalogs_readable(assets_dir)?;
     let img = image::open(image_path).map_err(|e| format!("failed to open image '{}': {e}", image_path.display()))?;
     let resized = img.resize_exact(256, 256, image::imageops::FilterType::Triangle).to_rgba8();
-    let mut albedo = resized.into_raw();
-    for px in albedo.as_chunks_mut::<4>().0 {
+    let albedo_srgb = resized.into_raw();
+    let mut lin = albedo_srgb.clone();
+    for px in lin.as_chunks_mut::<4>().0 {
         px[0] = srgb8_to_linear8(px[0]);
         px[1] = srgb8_to_linear8(px[1]);
         px[2] = srgb8_to_linear8(px[2]);
     }
 
-    // Compute luminance heightfield & crevice AO + micro-roughness variation.
+    // Compute luminance heightfield & crevice AO + micro-roughness variation from linearised bytes.
     let mut heights = vec![0.5f32; 256 * 256];
     let mut orm = vec![255u8; 256 * 256 * 4];
     for i in 0..(256 * 256) {
-        let r = albedo[i * 4] as f32 / 255.0;
-        let g = albedo[i * 4 + 1] as f32 / 255.0;
-        let b = albedo[i * 4 + 2] as f32 / 255.0;
+        let r = lin[i * 4] as f32 / 255.0;
+        let g = lin[i * 4 + 1] as f32 / 255.0;
+        let b = lin[i * 4 + 2] as f32 / 255.0;
         let lum = (0.2126 * r + 0.7152 * g + 0.0722 * b).clamp(0.0, 1.0).sqrt();
         heights[i] = lum;
         let ao = (0.68 + lum * 0.32).clamp(0.0, 1.0);
@@ -2188,14 +2195,14 @@ pub fn import_image_as_pbr(
     let albedo_path = tex_dir.join(format!("{clean_slug}_albedo.png"));
     let normal_path = tex_dir.join(format!("{clean_slug}_normal.png"));
     let orm_path = tex_dir.join(format!("{clean_slug}_orm.png"));
-    write_png_rgba(&albedo_path, 256, 256, &albedo)?;
+    write_png_rgba(&albedo_path, 256, 256, &albedo_srgb)?;
     write_png_rgba(&normal_path, 256, 256, &normal)?;
     write_png_rgba(&orm_path, 256, 256, &orm)?;
 
     if let Some((ov, _)) = &target {
         let custom_dir = assets_dir.join("textures/custom");
         fs::create_dir_all(&custom_dir).map_err(|e| e.to_string())?;
-        write_png_rgba(&custom_dir.join(format!("{ov}_albedo.png")), 256, 256, &albedo)?;
+        write_png_rgba(&custom_dir.join(format!("{ov}_albedo.png")), 256, 256, &albedo_srgb)?;
         write_png_rgba(&custom_dir.join(format!("{ov}_normal.png")), 256, 256, &normal)?;
         write_png_rgba(&custom_dir.join(format!("{ov}_orm.png")), 256, 256, &orm)?;
         write_custom_slot_meta(&custom_dir, ov, &clean_slug, [0.0; 3])?;
@@ -2230,6 +2237,354 @@ pub fn import_image_as_pbr(
         orm_path,
         custom_override_slot: target.map(|t| t.0),
     })
+}
+
+/// Maps of a scanned or library material for [`import_material_maps`]. Build with
+/// [`MaterialImport::new`] and set fields.
+#[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct MaterialImport {
+    /// Built-in material slug (or numeric id `0..128`) whose look the maps override.
+    pub slot: String,
+    /// Base colour, sRGB-encoded (alpha kept).
+    pub albedo: PathBuf,
+    /// Tangent-space normal map and its convention (required together).
+    pub normal: Option<(PathBuf, crate::starter::NormalConvention)>,
+    /// Packed occlusion (r), roughness (g), metallic (b); excludes `ao`, `roughness_map`, `metallic_map`.
+    pub orm: Option<PathBuf>,
+    pub ao: Option<PathBuf>,
+    pub roughness_map: Option<PathBuf>,
+    pub metallic_map: Option<PathBuf>,
+    /// Constant roughness / metallic where no map is given (default: the slot's built-in values).
+    pub roughness: Option<f32>,
+    pub metallic: Option<f32>,
+    /// Linear emissive colour (default black) and its per-texel mask (luminance of the image,
+    /// default: everywhere when the colour is not black).
+    pub emissive: [f32; 3],
+    pub emission_mask: Option<PathBuf>,
+    /// Stored side: `None` = the albedo's larger side rounded down to a power of two, clamped to
+    /// `256..=2048`; else one of `256`, `512`, `1024`, `2048`.
+    pub size: Option<u32>,
+    /// Image size in cells, `[0.001, 1]` (default `1.0`).
+    pub scale: f32,
+    pub image_upright: bool,
+    /// Replace existing `textures/custom/<slot>_*` files.
+    pub force: bool,
+}
+
+impl MaterialImport {
+    pub fn new(slot: &str, albedo: impl Into<PathBuf>) -> Self {
+        Self { slot: slot.to_string(), albedo: albedo.into(), scale: 1.0, ..Self::default() }
+    }
+}
+
+/// What [`import_material_maps`] did: the slot slug, the stored side, every file written, and one
+/// line per input saying what was taken from it (channel, size before and after) or defaulted.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MaterialImportReport {
+    pub slot: String,
+    pub size: u32,
+    pub written: Vec<PathBuf>,
+    pub notes: Vec<String>,
+}
+
+fn resolve_material_import_slot(slot: &str) -> Result<MaterialAssetDef, String> {
+    let trimmed = slot.trim();
+    if let Ok(id) = trimmed.parse::<u8>()
+        && id < 128
+        && let Some(def) = builtin_material_defs().into_iter().find(|m| m.id == id)
+    {
+        return Ok(def);
+    }
+    let (slug, _) = resolve_override_slot(slot)?;
+    builtin_material_defs()
+        .into_iter()
+        .find(|m| m.slug == slug)
+        .ok_or_else(|| format!("unknown material slot '{slot}'"))
+}
+
+fn open_material_map(role: &str, path: &Path, notes: &mut Vec<String>) -> Result<image::RgbaImage, String> {
+    let dyn_img = image::open(path).map_err(|e| format!("{role} map '{}': {e}", path.display()))?;
+    let ct = dyn_img.color();
+    if matches!(
+        ct,
+        image::ColorType::L16
+            | image::ColorType::La16
+            | image::ColorType::Rgb16
+            | image::ColorType::Rgba16
+            | image::ColorType::Rgb32F
+            | image::ColorType::Rgba32F
+    ) {
+        notes.push(format!("{role} '{}': 16-bit input reduced to 8 bits", path.display()));
+    }
+    Ok(dyn_img.to_rgba8())
+}
+
+fn resize_material_map(
+    role: &str,
+    path: &Path,
+    img: &image::RgbaImage,
+    size: u32,
+    detail: &str,
+    notes: &mut Vec<String>,
+) -> image::RgbaImage {
+    let (w, h) = img.dimensions();
+    let stretched = if w != h { ", stretched to square" } else { "" };
+    if w != size || h != size {
+        notes.push(format!("{role} '{}': {detail}, resized {w}x{h} -> {size}x{size}{stretched}", path.display()));
+        image::imageops::resize(img, size, size, image::imageops::FilterType::Triangle)
+    } else {
+        notes.push(format!("{role} '{}': {detail}, kept at {w}x{h}", path.display()));
+        img.clone()
+    }
+}
+
+/// Pack `req`'s maps into `<assets_dir>/textures/custom/<slot>_{albedo,normal,orm}.png` and
+/// `<slot>.toml` (side-car with `source`, `emissive`, `scale`, `normal_convention`,
+/// `image_upright`). Errors (nothing is written): unknown slot; a missing or undecodable file;
+/// `orm` together with `ao`, `roughness_map` or `metallic_map`; a size not in `[256, 512, 1024,
+/// 2048]`; a non-finite or out-of-range `roughness`, `metallic` (`0..=1`), `emissive` (finite,
+/// `>= 0`) or `scale` (`checked_override_scale`); existing custom files for the slot without
+/// `force`.
+pub fn import_material_maps(assets_dir: &Path, req: &MaterialImport) -> Result<MaterialImportReport, String> {
+    let def = resolve_material_import_slot(&req.slot)?;
+    let slug = def.slug.clone();
+
+    if req.orm.is_some() && (req.ao.is_some() || req.roughness_map.is_some() || req.metallic_map.is_some()) {
+        return Err("cannot combine orm with ao, roughness_map, or metallic_map".into());
+    }
+    if let Some(s) = req.size
+        && !matches!(s, 256 | 512 | 1024 | 2048)
+    {
+        return Err(format!("size must be one of 256, 512, 1024, 2048 (got {s})"));
+    }
+    if let Some(r) = req.roughness
+        && !(r.is_finite() && (0.0..=1.0).contains(&r))
+    {
+        return Err(format!("roughness {r} must be finite and in [0, 1]"));
+    }
+    if let Some(m) = req.metallic
+        && !(m.is_finite() && (0.0..=1.0).contains(&m))
+    {
+        return Err(format!("metallic {m} must be finite and in [0, 1]"));
+    }
+    if !req.emissive.iter().all(|c| c.is_finite() && *c >= 0.0) {
+        return Err(format!("emissive {:?} must be finite and >= 0", req.emissive));
+    }
+    let scale = crate::starter::checked_override_scale(req.scale)?;
+
+    let custom_dir = assets_dir.join("textures/custom");
+    let dst_albedo = custom_dir.join(format!("{slug}_albedo.png"));
+    let dst_normal = custom_dir.join(format!("{slug}_normal.png"));
+    let dst_orm = custom_dir.join(format!("{slug}_orm.png"));
+    let dst_meta = custom_dir.join(format!("{slug}.toml"));
+    if !req.force && [&dst_albedo, &dst_normal, &dst_orm, &dst_meta].iter().any(|p| p.exists()) {
+        return Err(format!(
+            "override files for material slot '{slug}' already exist in '{}' (pass --force to replace)",
+            custom_dir.display()
+        ));
+    }
+
+    let mut notes = Vec::new();
+
+    // 1. Albedo (sRGB, alpha kept).
+    let alb_src = open_material_map("albedo", &req.albedo, &mut notes)?;
+    let (aw, ah) = alb_src.dimensions();
+    let size = match req.size {
+        Some(s) => s,
+        None => {
+            let largest = aw.max(ah).max(1);
+            let pow2 = 1u32 << (31 - largest.leading_zeros());
+            pow2.clamp(256, 2048)
+        }
+    };
+    let alb_resized = resize_material_map("albedo", &req.albedo, &alb_src, size, "sRGB RGBA", &mut notes);
+    let albedo_bytes = alb_resized.into_raw();
+
+    // 2. Normal (resized, per-texel re-normalised, kept in the file's declared convention).
+    let pixel_count = (size as usize) * (size as usize);
+    let normal_bytes = if let Some((norm_path, conv)) = &req.normal {
+        let conv_name = match conv {
+            crate::starter::NormalConvention::OpenGl => "OpenGL (+Y)",
+            crate::starter::NormalConvention::DirectX => "DirectX (-Y)",
+        };
+        let nsrc = open_material_map("normal", norm_path, &mut notes)?;
+        let nres = resize_material_map(
+            "normal",
+            norm_path,
+            &nsrc,
+            size,
+            &format!("normal {conv_name}, renormalised"),
+            &mut notes,
+        );
+        let mut raw = nres.into_raw();
+        for px in raw.as_chunks_mut::<4>().0 {
+            let x = px[0] as f32 / 255.0 * 2.0 - 1.0;
+            let y = px[1] as f32 / 255.0 * 2.0 - 1.0;
+            let z = px[2] as f32 / 255.0 * 2.0 - 1.0;
+            let len = (x * x + y * y + z * z).sqrt();
+            let (nx, ny, nz) = if len < 1.0e-3 { (0.0, 0.0, 1.0) } else { (x / len, y / len, z / len) };
+            px[0] = ((nx * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8;
+            px[1] = ((ny * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8;
+            px[2] = ((nz * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8;
+            px[3] = 255;
+        }
+        raw
+    } else {
+        notes.push(format!("normal: defaulted to flat ({size}x{size})"));
+        let mut flat = vec![0u8; pixel_count * 4];
+        for px in flat.as_chunks_mut::<4>().0 {
+            *px = [128, 128, 255, 255];
+        }
+        flat
+    };
+
+    // 3. ORM (R = occlusion, G = roughness, B = metallic, A = emission mask).
+    let mut orm_bytes = vec![0u8; pixel_count * 4];
+    if let Some(orm_path) = &req.orm {
+        let osrc = open_material_map("orm", orm_path, &mut notes)?;
+        let ores = resize_material_map("orm", orm_path, &osrc, size, "packed ORM (R/G/B)", &mut notes);
+        let raw = ores.into_raw();
+        for (dst, src) in orm_bytes.as_chunks_mut::<4>().0.iter_mut().zip(raw.as_chunks::<4>().0) {
+            dst[0] = src[0];
+            dst[1] = src[1];
+            dst[2] = src[2];
+        }
+    } else {
+        if let Some(ao_path) = &req.ao {
+            let src = open_material_map("ao", ao_path, &mut notes)?;
+            let res = resize_material_map("ao", ao_path, &src, size, "red channel -> ORM.r", &mut notes);
+            for (dst, px) in orm_bytes.as_chunks_mut::<4>().0.iter_mut().zip(res.as_raw().as_chunks::<4>().0) {
+                dst[0] = px[0];
+            }
+        } else {
+            notes.push("ao: defaulted to 1.0 (255)".into());
+            for dst in orm_bytes.as_chunks_mut::<4>().0 {
+                dst[0] = 255;
+            }
+        }
+        if let Some(r_path) = &req.roughness_map {
+            let src = open_material_map("roughness", r_path, &mut notes)?;
+            let res = resize_material_map("roughness", r_path, &src, size, "red channel -> ORM.g", &mut notes);
+            for (dst, px) in orm_bytes.as_chunks_mut::<4>().0.iter_mut().zip(res.as_raw().as_chunks::<4>().0) {
+                dst[1] = px[0];
+            }
+        } else {
+            let r_val = req.roughness.unwrap_or(def.roughness).clamp(0.0, 1.0);
+            let r_byte = (r_val * 255.0).round() as u8;
+            let origin = if req.roughness.is_some() { "constant" } else { "slot default" };
+            notes.push(format!("roughness: {origin} {r_val:.3} ({r_byte})"));
+            for dst in orm_bytes.as_chunks_mut::<4>().0 {
+                dst[1] = r_byte;
+            }
+        }
+        if let Some(m_path) = &req.metallic_map {
+            let src = open_material_map("metallic", m_path, &mut notes)?;
+            let res = resize_material_map("metallic", m_path, &src, size, "red channel -> ORM.b", &mut notes);
+            for (dst, px) in orm_bytes.as_chunks_mut::<4>().0.iter_mut().zip(res.as_raw().as_chunks::<4>().0) {
+                dst[2] = px[0];
+            }
+        } else {
+            let m_val = req.metallic.unwrap_or(def.metallic).clamp(0.0, 1.0);
+            let m_byte = (m_val * 255.0).round() as u8;
+            let origin = if req.metallic.is_some() { "constant" } else { "slot default" };
+            notes.push(format!("metallic: {origin} {m_val:.3} ({m_byte})"));
+            for dst in orm_bytes.as_chunks_mut::<4>().0 {
+                dst[2] = m_byte;
+            }
+        }
+    }
+
+    // Emission mask -> ORM alpha.
+    let has_emissive = req.emissive.iter().any(|&c| c > 0.0);
+    if let Some(em_path) = &req.emission_mask {
+        let src = open_material_map("emission_mask", em_path, &mut notes)?;
+        let res = resize_material_map("emission_mask", em_path, &src, size, "Rec.709 luminance -> ORM.a", &mut notes);
+        for (dst, px) in orm_bytes.as_chunks_mut::<4>().0.iter_mut().zip(res.as_raw().as_chunks::<4>().0) {
+            let lum = 0.2126 * px[0] as f32 + 0.7152 * px[1] as f32 + 0.0722 * px[2] as f32;
+            dst[3] = lum.round().clamp(0.0, 255.0) as u8;
+        }
+    } else if has_emissive {
+        notes.push("emission_mask: defaulted to full (255, uniform emissive)".into());
+        for dst in orm_bytes.as_chunks_mut::<4>().0 {
+            dst[3] = 255;
+        }
+    }
+
+    // 4. Side-car metadata.
+    let mut source_parts = vec![format!("albedo={}", req.albedo.display())];
+    if let Some((p, _)) = &req.normal {
+        source_parts.push(format!("normal={}", p.display()));
+    }
+    if let Some(p) = &req.orm {
+        source_parts.push(format!("orm={}", p.display()));
+    } else {
+        if let Some(p) = &req.ao {
+            source_parts.push(format!("ao={}", p.display()));
+        }
+        if let Some(p) = &req.roughness_map {
+            source_parts.push(format!("roughness={}", p.display()));
+        }
+        if let Some(p) = &req.metallic_map {
+            source_parts.push(format!("metallic={}", p.display()));
+        }
+    }
+    if let Some(p) = &req.emission_mask {
+        source_parts.push(format!("emission_mask={}", p.display()));
+    }
+
+    let mut meta = read_custom_slot_meta(&custom_dir, &slug);
+    meta.source = format!("import-material: {}", source_parts.join("; "));
+    meta.emissive = req.emissive;
+    meta.emissive_strength = 1.0;
+    meta.scale = scale;
+    if let Some((_, conv)) = &req.normal {
+        meta.normal_convention = *conv;
+    }
+    meta.image_upright = req.image_upright;
+    let meta_toml = toml::to_string_pretty(&meta).map_err(|e| e.to_string())?;
+
+    // 5. Stage all four files in `custom_dir`, then rename into place once every write succeeds.
+    fs::create_dir_all(&custom_dir).map_err(|e| format!("create '{}': {e}", custom_dir.display()))?;
+    static STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tag = format!(".tmp_{}_{}", std::process::id(), STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let tmp_albedo = custom_dir.join(format!("{tag}_{slug}_albedo.png"));
+    let tmp_normal = custom_dir.join(format!("{tag}_{slug}_normal.png"));
+    let tmp_orm = custom_dir.join(format!("{tag}_{slug}_orm.png"));
+    let tmp_meta = custom_dir.join(format!("{tag}_{slug}.toml"));
+    let cleanup = || {
+        let _ = fs::remove_file(&tmp_albedo);
+        let _ = fs::remove_file(&tmp_normal);
+        let _ = fs::remove_file(&tmp_orm);
+        let _ = fs::remove_file(&tmp_meta);
+    };
+    if let Err(e) = write_png_rgba(&tmp_albedo, size, size, &albedo_bytes)
+        .and_then(|()| write_png_rgba(&tmp_normal, size, size, &normal_bytes))
+        .and_then(|()| write_png_rgba(&tmp_orm, size, size, &orm_bytes))
+        .and_then(|()| fs::write(&tmp_meta, meta_toml).map_err(|e| format!("write '{}': {e}", tmp_meta.display())))
+    {
+        cleanup();
+        return Err(e);
+    }
+    for (src, dst) in [
+        (&tmp_albedo, &dst_albedo),
+        (&tmp_normal, &dst_normal),
+        (&tmp_orm, &dst_orm),
+        (&tmp_meta, &dst_meta),
+    ] {
+        if let Err(e) = fs::rename(src, dst) {
+            cleanup();
+            return Err(format!("rename '{}' -> '{}': {e}", src.display(), dst.display()));
+        }
+    }
+
+    if size > 256 {
+        notes.push(format!(
+            "Stored at {size}x{size}; cell-material overrides are rendered at 256x256 until larger cell textures land (the loader resamples)."
+        ));
+    }
+
+    Ok(MaterialImportReport { slot: slug, size, written: vec![dst_albedo, dst_normal, dst_orm, dst_meta], notes })
 }
 
 // ============================================================================
@@ -4695,15 +5050,65 @@ mod tests {
     }
 
     #[test]
-    fn imported_photos_are_stored_linear() {
+    fn imported_photos_keep_srgb_albedo() {
         let d = tmp("manifold_forge_srgb_test");
         let img = crate::atlas::AtlasImage { width: 4, height: 4, rgba: [128, 128, 128, 255].repeat(16) };
         let src = d.join("grey.png");
         fs::write(&src, img.encode_png().unwrap()).unwrap();
         let out = import_image_as_pbr(&src, &d, "grey_photo", None, 0.5, 0.0, 1.0, false).unwrap();
         let albedo = load_rgba_256(&out.albedo_path).unwrap();
-        // sRGB 128 is linear 0.216 (55/255), not 128.
-        assert!((albedo[0] as i32 - 55).abs() <= 1, "{}", albedo[0]);
+        // Albedo keeps its sRGB byte 128 (the renderer decodes albedo once).
+        assert!((albedo[0] as i32 - 128).abs() <= 1, "{}", albedo[0]);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn photo_import_normal_and_orm_unchanged() {
+        let d = tmp("manifold_forge_grad_test");
+        let mut rgba = vec![0u8; 16 * 16 * 4];
+        for y in 0..16usize {
+            for x in 0..16usize {
+                let o = (y * 16 + x) * 4;
+                rgba[o] = (x * 16 + 8) as u8;
+                rgba[o + 1] = (y * 16 + 8) as u8;
+                rgba[o + 2] = ((x + y) * 8) as u8;
+                rgba[o + 3] = 255;
+            }
+        }
+        let src = d.join("grad.png");
+        fs::write(&src, crate::atlas::AtlasImage { width: 16, height: 16, rgba }.encode_png().unwrap()).unwrap();
+        let roughness = 0.55f32;
+        let metallic = 0.15f32;
+        let normal_strength = 1.8f32;
+        let out =
+            import_image_as_pbr(&src, &d, "grad_photo", None, roughness, metallic, normal_strength, false).unwrap();
+
+        // Compute expected normal & ORM from the resized photo's linearised luminance (legacy formula).
+        let resized = image::open(&src)
+            .unwrap()
+            .resize_exact(256, 256, image::imageops::FilterType::Triangle)
+            .to_rgba8()
+            .into_raw();
+        let mut heights = vec![0.5f32; 256 * 256];
+        let mut exp_orm = vec![255u8; 256 * 256 * 4];
+        for i in 0..(256 * 256) {
+            let r = srgb8_to_linear8(resized[i * 4]) as f32 / 255.0;
+            let g = srgb8_to_linear8(resized[i * 4 + 1]) as f32 / 255.0;
+            let b = srgb8_to_linear8(resized[i * 4 + 2]) as f32 / 255.0;
+            let lum = (0.2126 * r + 0.7152 * g + 0.0722 * b).clamp(0.0, 1.0).sqrt();
+            heights[i] = lum;
+            let ao = (0.68 + lum * 0.32).clamp(0.0, 1.0);
+            let rough = (roughness + (0.5 - lum) * 0.18).clamp(0.04, 0.98);
+            exp_orm[i * 4] = (ao * 255.0).round() as u8;
+            exp_orm[i * 4 + 1] = (rough * 255.0).round() as u8;
+            exp_orm[i * 4 + 2] = (metallic.clamp(0.0, 1.0) * 255.0).round() as u8;
+            exp_orm[i * 4 + 3] = 0;
+        }
+        let exp_normal = sobel_normal_from_heights(&heights, 256, normal_strength.clamp(0.3, 6.0));
+        let got_normal = load_rgba_256(&out.normal_path).unwrap();
+        let got_orm = load_rgba_256(&out.orm_path).unwrap();
+        assert_eq!(got_normal, exp_normal, "generated normal PNG changed");
+        assert_eq!(got_orm, exp_orm, "generated ORM PNG changed");
         let _ = fs::remove_dir_all(&d);
     }
 
