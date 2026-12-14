@@ -485,7 +485,7 @@ impl AppOptions {
     }
 
     /// The assets folder to use: [`AppOptions::assets_dir`], then `$MANIFOLD_ASSETS_DIR` (the
-    /// first entry when it is a path list), then `./assets`, then an `assets` folder beside the
+    /// first existing entry when it is a path list), then `./assets`, then an `assets` folder beside the
     /// executable or in one of its parent folders. Says on stderr which one was picked when it
     /// came from the environment variable or the executable's location, and when none was found
     /// (the game then runs on built-in content). A game that loads its own content should
