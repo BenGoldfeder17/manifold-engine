@@ -5,13 +5,11 @@
 
 use manifold_audio::{AudioBus, AudioCenter, decode_wav, encode_wav_pcm16};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn tone(secs: f32, sr: u32, hz: f32, amp: f32) -> Vec<f32> {
     let n = (secs * sr as f32) as usize;
-    (0..n)
-        .map(|i| (i as f32 / sr as f32 * hz * std::f32::consts::TAU).sin() * amp)
-        .collect()
+    (0..n).map(|i| (i as f32 / sr as f32 * hz * std::f32::consts::TAU).sin() * amp).collect()
 }
 
 fn temp_assets(tag: &str) -> PathBuf {
@@ -21,7 +19,7 @@ fn temp_assets(tag: &str) -> PathBuf {
     dir
 }
 
-fn write_mono(dir: &PathBuf, rel: &str, secs: f32, hz: f32) {
+fn write_mono(dir: &Path, rel: &str, secs: f32, hz: f32) {
     let path = dir.join(rel);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, encode_wav_pcm16(&tone(secs, 22_050, hz, 0.5), 22_050, 1)).unwrap();
@@ -61,11 +59,7 @@ fn dropped_files_are_found_by_stem_with_folder_defaults() {
     assert!((zap.duration_secs - 0.3).abs() < 0.01);
     assert!((theme.duration_secs - 2.0).abs() < 0.01);
     assert_eq!(theme.path, "music/my_theme.wav");
-    assert_eq!(
-        ac.entry("boss_drums").unwrap().path,
-        "music/stems/boss_drums.wav",
-        "sub-folder paths are kept"
-    );
+    assert_eq!(ac.entry("boss_drums").unwrap().path, "music/stems/boss_drums.wav", "sub-folder paths are kept");
     // Clip ids are unique across the catalog and the discovered files.
     let mut ids: Vec<u16> = ac.entries().iter().map(|e| e.clip_id).collect();
     ids.sort_unstable();

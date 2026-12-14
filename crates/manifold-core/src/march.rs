@@ -4,7 +4,7 @@
 //! line-of-sight across portals, interactive raycast picking, and `manifold agree` parity verification.
 
 use crate::consts::{EPS, mat};
-use crate::solid::{SlabPart, Tag, cell_boxes, ray_box, solid_at};
+use crate::solid::{SlabPart, Tag, cell_boxes, open_boundary_edge, open_boundary_slab, ray_box, ray_solid_at};
 use crate::topo::{EDGE_N, exit_edge, xf_of};
 use crate::world::{CellId, World};
 
@@ -21,7 +21,8 @@ pub enum Surf {
     Soffit,
     ExitPanel,
     Prop,
-    /// Open outdoor sky dome (`ceil_mat == mat::SKY`).
+    /// Open outdoor sky dome (`ceil_mat == mat::SKY`), or the world's edge of an open-sky area
+    /// (`solid::open_boundary_edge`; hit on the edge plane, `index` = the edge).
     Sky,
 }
 
@@ -49,14 +50,7 @@ fn tag_hit(tag: Tag) -> (Surf, u8, SlabPart) {
 }
 
 /// Trace a unit-length ray `(o, d)` starting in `cell` for up to `t_max` distance and `max_steps` portals.
-pub fn march(
-    world: &World,
-    cell: CellId,
-    o: [f32; 3],
-    d: [f32; 3],
-    t_max: f32,
-    max_steps: u32,
-) -> Hit {
+pub fn march(world: &World, cell: CellId, o: [f32; 3], d: [f32; 3], t_max: f32, max_steps: u32) -> Hit {
     let (mut cell, mut o, mut d) = (cell, o, d);
     let mut t_total = 0.0f32;
     let mut mirrored = false;
@@ -75,18 +69,7 @@ pub fn march(
     };
 
     if (cell as usize) >= world.len() {
-        return mk_hit(
-            Surf::Miss,
-            cell,
-            o,
-            [0.0; 3],
-            d,
-            0.0,
-            0,
-            255,
-            SlabPart::Whole,
-            false,
-        );
+        return mk_hit(Surf::Miss, cell, o, [0.0; 3], d, 0.0, 0, 255, SlabPart::Whole, false);
     }
 
     loop {
@@ -120,12 +103,7 @@ pub fn march(
             let t = ((c.floor.at(o[0], o[1]) - o[2]) / f_den).max(0.0);
             if t < best_t {
                 best_t = t;
-                best = Some((
-                    Surf::Floor,
-                    plane_normal(c.floor.gx, c.floor.gy, 1.0),
-                    255,
-                    SlabPart::Whole,
-                ));
+                best = Some((Surf::Floor, plane_normal(c.floor.gx, c.floor.gy, 1.0), 255, SlabPart::Whole));
             }
         }
 
@@ -134,22 +112,19 @@ pub fn march(
             let t = ((c.ceil.at(o[0], o[1]) - o[2]) / c_den).max(0.0);
             if t < best_t {
                 best_t = t;
-                let ceil_surf = if c.ceil_mat == mat::SKY {
-                    Surf::Sky
-                } else {
-                    Surf::Ceil
-                };
-                best = Some((
-                    ceil_surf,
-                    plane_normal(c.ceil.gx, c.ceil.gy, -1.0),
-                    255,
-                    SlabPart::Whole,
-                ));
+                let ceil_surf = if c.ceil_mat == mat::SKY { Surf::Sky } else { Surf::Ceil };
+                best = Some((ceil_surf, plane_normal(c.ceil.gx, c.ceil.gy, -1.0), 255, SlabPart::Whole));
             }
         }
 
         let boxes = cell_boxes(c);
         for b in boxes.as_slice() {
+            // Open world boundary: the edge's slab is not there for rays.
+            if let Tag::Slab { edge, .. } = b.tag
+                && open_boundary_slab(c, edge)
+            {
+                continue;
+            }
             if let Some((t, n)) = ray_box(o, d, b)
                 && t < best_t
             {
@@ -161,64 +136,25 @@ pub fn march(
 
         if let Some((surf, n, index, part)) = best {
             if t_total + best_t > t_max {
-                return mk_hit(
-                    Surf::Miss,
-                    cell,
-                    o,
-                    [0.0; 3],
-                    d,
-                    t_max,
-                    steps,
-                    255,
-                    SlabPart::Whole,
-                    mirrored,
-                );
+                return mk_hit(Surf::Miss, cell, o, [0.0; 3], d, t_max, steps, 255, SlabPart::Whole, mirrored);
             }
-            let pos = [
-                o[0] + d[0] * best_t,
-                o[1] + d[1] * best_t,
-                o[2] + d[2] * best_t,
-            ];
-            return mk_hit(
-                surf,
-                cell,
-                pos,
-                n,
-                d,
-                t_total + best_t,
-                steps,
-                index,
-                part,
-                mirrored,
-            );
+            let pos = [o[0] + d[0] * best_t, o[1] + d[1] * best_t, o[2] + d[2] * best_t];
+            return mk_hit(surf, cell, pos, n, d, t_total + best_t, steps, index, part, mirrored);
         }
 
         if !t_exit.is_finite() || t_total + t_exit > t_max || steps >= max_steps {
             let clamped = t_max.min(t_total + if t_exit.is_finite() { t_exit } else { 0.0 });
-            return mk_hit(
-                Surf::Miss,
-                cell,
-                o,
-                [0.0; 3],
-                d,
-                clamped,
-                steps,
-                255,
-                SlabPart::Whole,
-                mirrored,
-            );
+            return mk_hit(Surf::Miss, cell, o, [0.0; 3], d, clamped, steps, 255, SlabPart::Whole, mirrored);
         }
 
         t_total += t_exit;
-        o = [
-            o[0] + d[0] * t_exit,
-            o[1] + d[1] * t_exit,
-            o[2] + d[2] * t_exit,
-        ];
+        o = [o[0] + d[0] * t_exit, o[1] + d[1] * t_exit, o[2] + d[2] * t_exit];
         let edge = &c.edges[e as usize];
         if !edge.linked() {
+            // Leaving an open-sky area through the world's edge reaches the sky.
+            let surf = if open_boundary_edge(c, e) { Surf::Sky } else { Surf::Void };
             return mk_hit(
-                Surf::Void,
+                surf,
                 cell,
                 o,
                 [-EDGE_N[e as usize][0], -EDGE_N[e as usize][1], 0.0],
@@ -244,48 +180,15 @@ pub fn march(
         let nc = world.cell(cell);
         let back = [EDGE_N[e2 as usize][0], EDGE_N[e2 as usize][1], 0.0];
         if o[2] < nc.floor.at(o[0], o[1]) - EPS {
-            return mk_hit(
-                Surf::Riser,
-                cell,
-                o,
-                back,
-                d,
-                t_total,
-                steps,
-                e2,
-                SlabPart::Whole,
-                mirrored,
-            );
+            return mk_hit(Surf::Riser, cell, o, back, d, t_total, steps, e2, SlabPart::Whole, mirrored);
         }
         if nc.ceil_mat != mat::SKY && o[2] > nc.ceil.at(o[0], o[1]) + EPS {
-            return mk_hit(
-                Surf::Soffit,
-                cell,
-                o,
-                back,
-                d,
-                t_total,
-                steps,
-                e2,
-                SlabPart::Whole,
-                mirrored,
-            );
+            return mk_hit(Surf::Soffit, cell, o, back, d, t_total, steps, e2, SlabPart::Whole, mirrored);
         }
         let inside = [o[0] - back[0] * EPS, o[1] - back[1] * EPS];
-        if let Some(tag) = solid_at(nc, inside, o[2], o[2]) {
+        if let Some(tag) = ray_solid_at(nc, inside, o[2], o[2]) {
             let (surf, index, part) = tag_hit(tag);
-            return mk_hit(
-                surf,
-                cell,
-                o,
-                back,
-                d,
-                t_total,
-                steps,
-                index,
-                part,
-                mirrored,
-            );
+            return mk_hit(surf, cell, o, back, d, t_total, steps, index, part, mirrored);
         }
     }
 }

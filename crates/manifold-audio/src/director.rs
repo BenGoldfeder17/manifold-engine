@@ -9,8 +9,8 @@
 //! prebuilt values.
 
 use crate::score::{
-    BUILTIN_PARAMETERS, CHASE_TRACK, EntryPoint, LEVEL_TRACK, MixTarget, ScoreFile, SyncPoint,
-    did_you_mean, name_list, stock_score,
+    BUILTIN_PARAMETERS, CHASE_TRACK, EntryPoint, LEVEL_TRACK, MixTarget, ScoreFile, SyncPoint, did_you_mean, name_list,
+    stock_score,
 };
 use crate::{ActiveVoice, AudioBus, AudioCenter, AudioClip};
 use manifold_core::view::SoundKind;
@@ -50,10 +50,7 @@ pub(crate) struct Curve {
 }
 
 impl Curve {
-    pub(crate) const IDENTITY: Self = Self {
-        pts: [(0.0, 0.0); MAX_CURVE_POINTS],
-        n: 0,
-    };
+    pub(crate) const IDENTITY: Self = Self { pts: [(0.0, 0.0); MAX_CURVE_POINTS], n: 0 };
 
     pub(crate) fn from_points(points: &[[f32; 2]]) -> Result<Self, String> {
         if points.len() > MAX_CURVE_POINTS {
@@ -118,19 +115,9 @@ pub(crate) struct ParamSlot {
 
 impl ParamSlot {
     fn new(default: f32, min: f32, max: f32, smoothing_secs: f32, sample_rate: f32) -> Self {
-        let coeff = if smoothing_secs > 0.0 {
-            1.0 - (-1.0 / (smoothing_secs * sample_rate)).exp()
-        } else {
-            1.0
-        };
+        let coeff = if smoothing_secs > 0.0 { 1.0 - (-1.0 / (smoothing_secs * sample_rate)).exp() } else { 1.0 };
         let v = default.clamp(min, max);
-        Self {
-            target: v,
-            value: v,
-            coeff,
-            min,
-            max,
-        }
+        Self { target: v, value: v, coeff, min, max }
     }
 
     fn set(&mut self, v: f32) {
@@ -171,14 +158,8 @@ pub(crate) struct Stem {
 }
 
 impl Stem {
-    const EMPTY: Self = Self {
-        clip_id: u16::MAX,
-        static_gain: 0.0,
-        param: NO_PARAM,
-        curve: Curve::IDENTITY,
-        gain: 0.0,
-        rate: 0.0,
-    };
+    const EMPTY: Self =
+        Self { clip_id: u16::MAX, static_gain: 0.0, param: NO_PARAM, curve: Curve::IDENTITY, gain: 0.0, rate: 0.0 };
 
     #[inline]
     fn target_gain(&self, params: &[ParamSlot]) -> f32 {
@@ -255,10 +236,7 @@ pub(crate) struct StemDeck {
 
 impl StemDeck {
     pub(crate) fn with_capacity() -> Self {
-        Self {
-            tracks: Vec::with_capacity(MAX_DECK_TRACKS + 1),
-            current: None,
-        }
+        Self { tracks: Vec::with_capacity(MAX_DECK_TRACKS + 1), current: None }
     }
 
     pub(crate) fn current_track(&self) -> Option<&StemTrack> {
@@ -348,7 +326,7 @@ impl StemDeck {
             if t.base_gain != t.base_target {
                 let d = t.base_target - t.base_gain;
                 let step = t.base_rate * dt32;
-                if d.abs() <= step || !(step > 0.0) {
+                if d.abs() <= step || step.is_nan() || step <= 0.0 {
                     t.base_gain = t.base_target;
                 } else {
                     t.base_gain += step * d.signum();
@@ -406,13 +384,11 @@ impl Lowpass2 {
         } else {
             1.0 - (-std::f32::consts::TAU * cutoff_hz.max(10.0) / sample_rate).exp()
         };
-        let mut y = [0.0; 2];
         for c in 0..2 {
             self.s1[c] += a * (x[c] - self.s1[c]);
             self.s2[c] += a * (self.s1[c] - self.s2[c]);
-            y[c] = self.s2[c];
         }
-        y
+        self.s2
     }
 }
 
@@ -667,22 +643,18 @@ impl Director {
     }
 
     fn auto_applies(&self, rule: &RAuto, from: Option<u16>) -> bool {
-        if rule.from.is_empty() {
-            from != Some(rule.state)
-        } else {
-            from.is_some_and(|f| rule.from.contains(&f))
-        }
+        if rule.from.is_empty() { from != Some(rule.state) } else { from.is_some_and(|f| rule.from.contains(&f)) }
     }
 }
 
 fn builtin_params(sample_rate: f32) -> (Vec<ParamSlot>, Vec<String>) {
     let slots = vec![
-        ParamSlot::new(0.0, 0.0, 1.0, 0.0, sample_rate),        // threat
-        ParamSlot::new(1.0, 0.0, 1.0, 0.0, sample_rate),        // health
-        ParamSlot::new(0.0, 0.0, 1000.0, 0.0, sample_rate),     // speed
-        ParamSlot::new(0.0, 0.0, 1.0, 0.0, sample_rate),        // in_water
-        ParamSlot::new(0.0, 0.0, 1.0, 0.0, sample_rate),        // combat
-        ParamSlot::new(0.0, 0.0, 1.0e9, 0.0, sample_rate),      // level_time
+        ParamSlot::new(0.0, 0.0, 1.0, 0.0, sample_rate),    // threat
+        ParamSlot::new(1.0, 0.0, 1.0, 0.0, sample_rate),    // health
+        ParamSlot::new(0.0, 0.0, 1000.0, 0.0, sample_rate), // speed
+        ParamSlot::new(0.0, 0.0, 1.0, 0.0, sample_rate),    // in_water
+        ParamSlot::new(0.0, 0.0, 1.0, 0.0, sample_rate),    // combat
+        ParamSlot::new(0.0, 0.0, 1.0e9, 0.0, sample_rate),  // level_time
     ];
     (slots, BUILTIN_PARAMETERS.iter().map(|s| s.to_string()).collect())
 }
@@ -722,7 +694,13 @@ fn resolve_score(
             errs.push("parameters: empty parameter name".into());
             continue;
         }
-        if !(def.min <= def.max) || !def.default.is_finite() || !(def.smoothing >= 0.0) {
+        if def.min.is_nan()
+            || def.max.is_nan()
+            || def.min > def.max
+            || !def.default.is_finite()
+            || def.smoothing.is_nan()
+            || def.smoothing < 0.0
+        {
             errs.push(format!(
                 "parameter '{name}': needs min <= max, a finite default and smoothing >= 0 (got min {}, max {}, default {}, smoothing {})",
                 def.min, def.max, def.default, def.smoothing
@@ -936,7 +914,7 @@ fn resolve_score(
         let p = param(&a.param, &ctx, &mut errs);
         let s = state(&a.state, &ctx, &mut errs);
         let below = a.below.unwrap_or(a.above);
-        if !(below <= a.above) {
+        if below.is_nan() || a.above.is_nan() || below > a.above {
             errs.push(format!("{ctx}: below ({below}) must not be above `above` ({})", a.above));
         }
         let from: Vec<u16> = a.from.iter().filter_map(|f| state(f, &ctx, &mut errs)).collect();
@@ -1024,7 +1002,12 @@ fn resolve_score(
         if b.exit_stinger.is_some() && is_event {
             errs.push(format!("{ctx}: an event has no exit; `exit_stinger` needs a zone or near_* condition"));
         }
-        if b.state.is_none() && b.stinger.is_none() && b.exit_stinger.is_none() && b.set_param.is_none() && b.proximity_param.is_none() {
+        if b.state.is_none()
+            && b.stinger.is_none()
+            && b.exit_stinger.is_none()
+            && b.set_param.is_none()
+            && b.proximity_param.is_none()
+        {
             errs.push(format!("{ctx}: has no effect (state, stinger, exit_stinger, set_param or proximity_param)"));
         }
         let rb = RBinding {
@@ -1049,8 +1032,7 @@ fn resolve_score(
             errs.push(format!("{ctx}: {e}"));
             Curve::IDENTITY
         });
-        if matches!(m.target, MixTarget::MusicLowpass | MixTarget::MasterLowpass)
-            && m.curve.iter().any(|p| p[1] < 10.0)
+        if matches!(m.target, MixTarget::MusicLowpass | MixTarget::MasterLowpass) && m.curve.iter().any(|p| p[1] < 10.0)
         {
             errs.push(format!("{ctx}: low-pass cutoffs are in Hz and must be >= 10"));
         }
@@ -1071,11 +1053,7 @@ fn resolve_score(
         None => out.state_index.get("explore").copied(),
     };
 
-    if errs.is_empty() {
-        Ok((out, params, names))
-    } else {
-        Err(errs)
-    }
+    if errs.is_empty() { Ok((out, params, names)) } else { Err(errs) }
 }
 
 /// Names `near_npc_role` accepts (`NpcRole::as_str` of every role).
@@ -1408,9 +1386,7 @@ impl AudioCenter {
             None if keep_carried_state && requested => d.base,
             None => d.score.initial,
         };
-        for a in &mut d.binding_active {
-            *a = false;
-        }
+        d.binding_active.fill(false);
         self.release_auto_if_not_applicable();
         self.retarget(None, false);
     }
@@ -1566,10 +1542,7 @@ impl AudioCenter {
     fn state_playable(&self, state: u16) -> bool {
         let st = &self.director.score.states[state as usize];
         !st.layers.is_empty()
-            && st
-                .layers
-                .iter()
-                .all(|l| self.resolve_layer_slug(&l.clip).is_some_and(|s| self.entry(&s).is_some()))
+            && st.layers.iter().all(|l| self.resolve_layer_slug(&l.clip).is_some_and(|s| self.entry(&s).is_some()))
     }
 
     /// Deck track of `state` (`None` when none of its layers resolves to a clip: silence).
@@ -1619,21 +1592,15 @@ impl AudioCenter {
 
     fn rule_for(&self, from: Option<u16>, to: u16) -> RuleChoice {
         let s = &self.director.score;
-        let pick = |f: Option<u16>, t: Option<u16>| {
-            s.transitions.iter().find(|r| r.from == f && r.to == t)
-        };
+        let pick = |f: Option<u16>, t: Option<u16>| s.transitions.iter().find(|r| r.from == f && r.to == t);
         let found = from
             .and_then(|f| pick(Some(f), Some(to)).or_else(|| pick(Some(f), None)))
             .or_else(|| pick(None, Some(to)))
             .or_else(|| pick(None, None));
         match found {
-            Some(r) => RuleChoice {
-                sync: r.sync,
-                fade: r.fade,
-                entry: r.entry,
-                stinger: r.stinger,
-                bridge: r.bridge.clone(),
-            },
+            Some(r) => {
+                RuleChoice { sync: r.sync, fade: r.fade, entry: r.entry, stinger: r.stinger, bridge: r.bridge.clone() }
+            }
             None => RuleChoice {
                 sync: s.default_sync,
                 fade: s.default_fade,
@@ -1701,10 +1668,8 @@ impl AudioCenter {
         let fade = fade_override.unwrap_or(rule.fade);
         let sync = if immediate { SyncPoint::Immediate } else { rule.sync };
         let track = self.state_track(desired, rule.entry);
-        let lead_secs = track
-            .and_then(|t| self.clips.get(&t.lead_clip()))
-            .map(|c| c.duration_secs_f64())
-            .unwrap_or(0.0);
+        let lead_secs =
+            track.and_then(|t| self.clips.get(&t.lead_clip())).map(|c| c.duration_secs_f64()).unwrap_or(0.0);
         let at = self.next_sync_frame(sync).unwrap_or(self.clock);
         let stinger = rule.stinger.and_then(|i| {
             let s = &self.director.score.stingers[i as usize];
@@ -1750,10 +1715,8 @@ impl AudioCenter {
         let Some(mut p) = self.director.pending.take() else { return };
         if let Some((bridge, frames)) = p.bridge.take() {
             // Music time keeps running through the bridge (for `entry = "same_position"`).
-            p.bridge_end_pos = self
-                .music_deck
-                .current_track()
-                .map(|t| t.cursor_secs + frames as f64 / self.sample_rate as f64);
+            p.bridge_end_pos =
+                self.music_deck.current_track().map(|t| t.cursor_secs + frames as f64 / self.sample_rate as f64);
             self.music_deck.stop(p.fade);
             self.start_due_voice(bridge);
             if let Some(s) = p.stinger.take() {
@@ -1852,12 +1815,7 @@ impl AudioCenter {
 
     /// Smoothed values of every parameter.
     pub fn parameters(&self) -> BTreeMap<String, f32> {
-        self.director
-            .param_names
-            .iter()
-            .zip(&self.director.params)
-            .map(|(n, p)| (n.clone(), p.value))
-            .collect()
+        self.director.param_names.iter().zip(&self.director.params).map(|(n, p)| (n.clone(), p.value)).collect()
     }
 
     /// Set the level track (`@level`) as `play_music` does; see `AudioCenter::play_music`.
@@ -1872,10 +1830,8 @@ impl AudioCenter {
                 // Rebuild the waiting switch with the new level track.
                 let entry = self.rule_for(d.current, desired).entry;
                 let track = self.state_track(desired, entry);
-                let lead_secs = track
-                    .and_then(|t| self.clips.get(&t.lead_clip()))
-                    .map(|c| c.duration_secs_f64())
-                    .unwrap_or(0.0);
+                let lead_secs =
+                    track.and_then(|t| self.clips.get(&t.lead_clip())).map(|c| c.duration_secs_f64()).unwrap_or(0.0);
                 if let Some(pp) = self.director.pending.as_mut() {
                     pp.track = track;
                     pp.lead_secs = lead_secs;
@@ -1996,12 +1952,8 @@ mod tests {
         ac.register_entry(entry(902, "chaser", 0.9));
         ac.register_entry(entry(903, "chaser_2", 0.8));
         ac.set_adaptive_chase_track(Some("chaser"));
-        let old = Legacy {
-            deck: CrossfadeDeck::default(),
-            exploration: None,
-            chase: Some("chaser".into()),
-            in_chase: false,
-        };
+        let old =
+            Legacy { deck: CrossfadeDeck::default(), exploration: None, chase: Some("chaser".into()), in_chase: false };
         (ac, old)
     }
 

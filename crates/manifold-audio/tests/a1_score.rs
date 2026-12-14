@@ -58,7 +58,7 @@ fn center() -> AudioCenter {
 fn render(ac: &mut AudioCenter, frames: usize) -> Vec<f32> {
     let mut out = vec![0.0f32; frames * 2];
     ac.render_stereo(&mut out);
-    out.chunks_exact(2).map(|f| f[0]).collect()
+    out.as_chunks::<2>().0.iter().map(|f| f[0]).collect()
 }
 
 fn rms(x: &[f32]) -> f32 {
@@ -133,7 +133,9 @@ fn beat_and_loop_end_sync_points() {
     ac.load_score_toml(DC_SCORE, "test").unwrap();
     render(&mut ac, 5_000);
     // `c` uses the same file defaults; a beat-synced rule from a to c:
-    let score = format!("{DC_SCORE}\n[[transitions]]\nfrom = \"a\"\nto = \"c\"\nsync = \"beat\"\n[[transitions]]\nfrom = \"a\"\nto = \"b\"\nsync = \"loop_end\"\n");
+    let score = format!(
+        "{DC_SCORE}\n[[transitions]]\nfrom = \"a\"\nto = \"c\"\nsync = \"beat\"\n[[transitions]]\nfrom = \"a\"\nto = \"b\"\nsync = \"loop_end\"\n"
+    );
     let mut ac = center();
     ac.load_score_toml(&score, "test").unwrap();
     render(&mut ac, 5_000);
@@ -316,7 +318,9 @@ fn stingers_wait_for_their_beat_and_duck_the_music() {
 fn a_bridge_plays_between_the_states() {
     let mut ac = center();
     ac.load_score_toml(
-        &format!("{DC_SCORE}\n[[transitions]]\nfrom = \"a\"\nto = \"b\"\nsync = \"bar\"\nfade = 0.0\nbridge = \"bridge\"\n"),
+        &format!(
+            "{DC_SCORE}\n[[transitions]]\nfrom = \"a\"\nto = \"b\"\nsync = \"bar\"\nfade = 0.0\nbridge = \"bridge\"\n"
+        ),
         "test",
     )
     .unwrap();
@@ -435,7 +439,12 @@ fn score_errors_are_strict_and_list_the_valid_names() {
     let e = errs("[states.a]\ntrack = \"dc_pos\"\n[[transitions]]\nto = \"a\"\nfdae = 1.0\n");
     assert!(e.contains("unknown field `fdae`") && e.contains("fade"), "{e}");
     let e = errs("[states.combat]\ntrack = \"dc_pos\"\n[[transitions]]\nto = \"combt\"\n");
-    assert!(e.contains("unknown state 'combt'") && e.contains("did you mean 'combat'") && e.contains("states: combat, silence"), "{e}");
+    assert!(
+        e.contains("unknown state 'combt'")
+            && e.contains("did you mean 'combat'")
+            && e.contains("states: combat, silence"),
+        "{e}"
+    );
     let e = errs("[states.a]\ntrack = \"dc_poz\"\n");
     assert!(e.contains("unknown clip 'dc_poz'") && e.contains("did you mean 'dc_pos'"), "{e}");
     let e = errs("[states.a]\nlayers = [{ clip = \"dc_pos\", param = \"intensty\" }]\n");
@@ -447,7 +456,8 @@ fn score_errors_are_strict_and_list_the_valid_names() {
     assert!(e.contains("unknown stinger 'nope'"), "{e}");
     let e = errs("[states.a]\ntrack = \"dc_pos\"\nbpm = 999.0\n");
     assert!(e.contains("bpm must be 20..400"), "{e}");
-    let e = errs("[states.a]\ntrack = \"dc_pos\"\n[states.b]\ntrack = \"dc_neg\"\n[[transitions]]\nsync = \"downbeat\"\n");
+    let e =
+        errs("[states.a]\ntrack = \"dc_pos\"\n[states.b]\ntrack = \"dc_neg\"\n[[transitions]]\nsync = \"downbeat\"\n");
     assert!(e.contains("unknown variant `downbeat`") && e.contains("bar"), "{e}");
     // A failed install changes nothing.
     let mut ac = ac0.clone();

@@ -5,7 +5,10 @@
 //!
 //! Set `MANIFOLD_LARGE_MESH_OUT=<dir>` to also write the rendered PNG.
 
-use manifold_assets::{AssetRegistry, CoordSpace, MeshAsset, MeshGpuFrame, MeshImportOptions, MeshNode, PartBuilder, starter::MeshPlacement};
+use manifold_assets::{
+    AssetRegistry, CoordSpace, MeshAsset, MeshGpuFrame, MeshImportOptions, MeshNode, PartBuilder,
+    starter::MeshPlacement,
+};
 use manifold_core::blueprint::LevelBlueprint;
 use manifold_core::gpu::{LightBake, pack_cells};
 use manifold_core::view::Camera;
@@ -65,7 +68,17 @@ fn registry() -> AssetRegistry {
     let mut pb = PartBuilder::new(0);
     pb.add_box([-6.3, -0.1, 0.0], [6.3, 0.1, 0.9], [0.9, 0.3, 0.2, 1.0], 0.6, 0.0);
     let nodes = vec![MeshNode::from_trs("root", None, [0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3])];
-    let bar = MeshAsset::finish_full_with_options("long_bar", "test", "test", CoordSpace::ManifoldZUp, nodes, vec![pb.finish()], vec![], vec![], MeshImportOptions::scale(1.0));
+    let bar = MeshAsset::finish_full_with_options(
+        "long_bar",
+        "test",
+        "test",
+        CoordSpace::ManifoldZUp,
+        nodes,
+        vec![pb.finish()],
+        vec![],
+        vec![],
+        MeshImportOptions::scale(1.0),
+    );
     let mut reg = AssetRegistry::builtin_starter();
     reg.add_mesh(bar, false).unwrap();
     reg
@@ -76,7 +89,14 @@ fn placement(pose: Pose) -> MeshPlacement<'static> {
 }
 
 fn frame_scene<'a>(world: &'a World, camera: Camera, meshes: &'a MeshGpuFrame) -> FrameScene<'a> {
-    FrameScene { world: Some(world), camera, meshes: Some(meshes), fog_density: 0.0, reset_history: true, ..FrameScene::default() }
+    FrameScene {
+        world: Some(world),
+        camera,
+        meshes: Some(meshes),
+        fog_density: 0.0,
+        reset_history: true,
+        ..FrameScene::default()
+    }
 }
 
 fn save(img: &[u8]) {
@@ -110,7 +130,13 @@ fn a_bar_twelve_cells_long_is_drawn_along_its_whole_length() {
         fov_y: 60.0_f32.to_radians(),
         ..Camera::default()
     };
-    let cfg = RenderConfig { quality: RayQuality::High, upscale_mode: UpscaleMode::Bilinear, output_size: (W, H), debug_view: DebugView::None, ..RenderConfig::default() };
+    let cfg = RenderConfig {
+        quality: RayQuality::High,
+        upscale_mode: UpscaleMode::Bilinear,
+        output_size: (W, H),
+        debug_view: DebugView::None,
+        ..RenderConfig::default()
+    };
     let mut r = Renderer::new(&ctx.device, &ctx.queue, &ctx.info, wgpu::TextureFormat::Rgba8Unorm, cfg);
     r.upload_cells(&ctx.device, &ctx.queue, &pack_cells(&world, &LightBake::flat(world.len(), 0.5)));
     let img = r.render_to_rgba8(&ctx.device, &ctx.queue, &frame_scene(&world, camera, &frame)).0;
@@ -125,7 +151,15 @@ fn a_bar_twelve_cells_long_is_drawn_along_its_whole_length() {
         for px in 0..W {
             let nx = ((px as f32 + 0.5) / W as f32) * 2.0 - 1.0;
             let s = g.at(px, py);
-            let cpu = trace_primary_with_meshes(&world, &frame, &[], camera.cell, camera.pos, camera.ray(nx, ny, aspect), 60.0);
+            let cpu = trace_primary_with_meshes(
+                &world,
+                &frame,
+                &[],
+                camera.cell,
+                camera.pos,
+                camera.ray(nx, ny, aspect),
+                60.0,
+            );
             let gpu_tri = s.mesh_hit().map(|(i, t)| g.instances[i as usize].meta[3] + t);
             if gpu_tri.is_some() {
                 mesh_px += 1;
@@ -133,7 +167,10 @@ fn a_bar_twelve_cells_long_is_drawn_along_its_whole_length() {
                 assert_eq!(y, 3, "bar pixel in row {y}");
                 per_column[x as usize] += 1;
             }
-            if cpu.surf == s.surf && gpu_tri == cpu.mesh.map(|m| m.tri_idx) && (cpu.surf == 0 || (cpu.t - s.t).abs() < 0.01) {
+            if cpu.surf == s.surf
+                && gpu_tri == cpu.mesh.map(|m| m.tri_idx)
+                && (cpu.surf == 0 || (cpu.t - s.t).abs() < 0.01)
+            {
                 agree += 1;
             }
         }

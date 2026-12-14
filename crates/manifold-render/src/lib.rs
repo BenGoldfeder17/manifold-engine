@@ -22,27 +22,25 @@ pub use readback::{GBufferReadback, GBufferSample, ResolvedReadback};
 
 pub use debug_cpu::{render_cpu_preview_png, render_unfolded_map_png};
 pub use device::{
-    BackendPreference, GpuAdapterReport, GpuContext, SOFTWARE_GPU_ENV, SoftwareGpuPolicy,
-    TEXTURE_LAYERS_ENV, build_adapter_report, check_adapter_kind, create_headless_context,
-    create_headless_context_with_texture_layers, enumerate_adapters, request_adapter,
-    request_adapter_with_policy, required_limits, texture_layers_to_request,
+    BackendPreference, GpuAdapterReport, GpuContext, SOFTWARE_GPU_ENV, SoftwareGpuPolicy, TEXTURE_LAYERS_ENV,
+    build_adapter_report, check_adapter_kind, create_headless_context, create_headless_context_with_storage_limit,
+    create_headless_context_with_texture_layers, enumerate_adapters, request_adapter, request_adapter_with_policy,
+    required_limits, texture_layers_to_request,
 };
 pub use manifold_upscale::{ActiveUpscaler, GpuVendor, QualityPreset, UpscaleMode};
 
 use bytemuck::{Pod, Zeroable};
-use manifold_assets::{
-    AtlasRect, GpuBvhNode, GpuMeshInst, GpuMeshTri, MESH_TEX_SIZE, MeshGpuFrame, decal_atlas,
-    decor_atlas, draw_hud_rgba, materials_wgsl, sprite_atlas,
-};
 use manifold_assets::INST_FLAG_VIEWMODEL;
 use manifold_assets::{AssetRegistry, DecalLook, builtin_decal_look};
-use manifold_core::view::{MAX_DECALS_PER_CELL, MAX_PLACED_DECALS, PlacedDecal};
+use manifold_assets::{
+    AtlasRect, GpuBvhNode, GpuMeshInst, GpuMeshTri, MESH_TEX_SIZE, MeshGpuFrame, decal_atlas, decor_atlas,
+    draw_hud_rgba, materials_wgsl, sprite_atlas,
+};
 use manifold_core::gpu::GpuCell;
 use manifold_core::march::{Surf, march};
 use manifold_core::topo::find_relative_xf;
-use manifold_core::view::{
-    Camera, GpuSprite, HudState, MAX_SPRITES, PostEffectsState, PostProfile, SpriteInst,
-};
+use manifold_core::view::{Camera, GpuSprite, HudState, MAX_SPRITES, PostEffectsState, PostProfile, SpriteInst};
+use manifold_core::view::{MAX_DECALS_PER_CELL, MAX_PLACED_DECALS, PlacedDecal};
 use manifold_core::world::{SkySettings, World};
 use manifold_upscale::{Upscaler, halton_jitter};
 use serde::{Deserialize, Serialize};
@@ -59,6 +57,20 @@ pub fn cell_count_warning(cells: usize) -> Option<String> {
              will shade with the materials and lights of cell (id % {MAX_SHADED_CELLS})"
         )
     })
+}
+
+/// `size` with its height limited to `max_height` (0 = no limit) and its width scaled to keep
+/// the aspect (rounded to the nearest pixel). The result is never larger than `size` and never
+/// smaller than 1x1; a 0 in `size` counts as 1. `cap_render_size((2560, 1440), 1080)` is
+/// `(1920, 1080)`. See [`RenderConfig::max_render_height`].
+pub fn cap_render_size(size: (u32, u32), max_height: u32) -> (u32, u32) {
+    let (w, h) = (size.0.max(1), size.1.max(1));
+    if max_height == 0 || h <= max_height {
+        return (w, h);
+    }
+    // Round to nearest: w * max_height / h, in 64 bits so 4K sizes cannot overflow.
+    let scaled = (u64::from(w) * u64::from(max_height) + u64::from(h) / 2) / u64::from(h);
+    ((scaled as u32).clamp(1, w), max_height)
 }
 
 /// Total G-buffer MRT bytes/sample (`Rgba32Float` 16B + `Rg32Uint` 8B + `Rgba16Float` 8B = 32B).
@@ -147,6 +159,15 @@ pub struct RenderConfig {
     pub quality_preset: QualityPreset,
     pub rcas_sharpness: f32,
     pub output_size: (u32, u32),
+    /// Largest height, in pixels, the frame is traced at (0, the default, means no cap). When
+    /// the preset's internal size is taller, it is scaled down to this height keeping its aspect
+    /// (see [`cap_render_size`]) and the upscaler brings it to `output_size` as usual. It does
+    /// not apply to the debug views or [`UpscaleMode::Bilinear`] (they trace at the output
+    /// size), nor when DLSS is available and the mode is `Auto` or `Dlss` (DLSS picks its own
+    /// internal size); [`Renderer::render_cap_applies`] says whether it acts. Changing it
+    /// resizes the render targets and restarts the temporal history.
+    #[serde(default)]
+    pub max_render_height: u32,
     pub debug_view: DebugView,
 }
 
@@ -158,6 +179,7 @@ impl Default for RenderConfig {
             quality_preset: QualityPreset::Quality,
             rcas_sharpness: 0.45,
             output_size: (1280, 720),
+            max_render_height: 0,
             debug_view: DebugView::None,
         }
     }
@@ -173,12 +195,7 @@ pub struct FlashlightState {
 
 impl Default for FlashlightState {
     fn default() -> Self {
-        Self {
-            enabled: false,
-            intensity: 2.2,
-            range: 12.0,
-            spot_cos: 0.86,
-        }
+        Self { enabled: false, intensity: 2.2, range: 12.0, spot_cos: 0.86 }
     }
 }
 
@@ -215,6 +232,13 @@ pub struct FrameScene<'a> {
     /// Optional pre-rendered `output_w x output_h x 4` RGBA8 UI overlay (from `manifold-ui`).
     /// When set, composites directly instead of calling `draw_hud_rgba`.
     pub hud_overlay_rgba: Option<&'a [u8]>,
+    /// Revision of `hud_overlay_rgba` (e.g. `UiController::overlay_revision`): the renderer
+    /// skips the upload when its overlay texture already holds this revision, and uploads only
+    /// `hud_overlay_dirty` when it holds the one before. `None` uploads the overlay every frame.
+    pub hud_overlay_revision: Option<u64>,
+    /// Rectangles `[x, y, w, h]` of `hud_overlay_rgba` changed since revision - 1 (e.g.
+    /// `UiController::overlay_dirty_rects`); `None` = all of it.
+    pub hud_overlay_dirty: Option<&'a [[u32; 4]]>,
     pub reset_history: bool,
     /// Local player whose view this is (split-screen; 0 otherwise): sprites owned by this
     /// player (`SpriteInst::owner`, e.g. its own body) are skipped right in front of the
@@ -239,6 +263,8 @@ impl Default for FrameScene<'_> {
             post: PostEffectsState::default(),
             hud: None,
             hud_overlay_rgba: None,
+            hud_overlay_revision: None,
+            hud_overlay_dirty: None,
             reset_history: false,
             view_player: 0,
         }
@@ -279,25 +305,32 @@ struct RenderUniforms {
     view_player: [u32; 4],
 }
 
-/// `struct CustomPbrSlots` in `light.wgsl`: base layer per material slot (`u32::MAX` = procedural)
-/// and per-slot emission (rgb linear x strength, `a = 1` when overridden).
+/// `struct CustomPbrSlots` in `light.wgsl`: base layer per material id `0..=255` (`u32::MAX` =
+/// procedural), per-slot emission (rgb linear x strength, `a = 1` when overridden) and per-slot
+/// parameters.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 struct CustomPbrUniform {
-    slots: [u32; 128],
-    emissive: [[f32; 4]; 128],
+    slots: [u32; 256],
+    emissive: [[f32; 4]; 256],
+    /// Per slot: `x` = size of one override image in cells (`scale`, `[0.001, 1]`); `y`, `z`, `w` are
+    /// reserved for later per-slot parameters; write 0.
+    params: [[f32; 4]; 256],
 }
 
 impl CustomPbrUniform {
-    /// Slots that are disabled (`u32::MAX`) get no emission override either.
-    fn new(slots: &[u32; 128], emissive: &[[f32; 4]; 128]) -> Self {
-        let mut e = *emissive;
-        for (k, s) in slots.iter().enumerate() {
-            if *s == u32::MAX {
-                e[k] = [0.0; 4];
+    /// The first 256 entries of each table; missing entries and slots that are disabled
+    /// (`u32::MAX`) get no emission override, and scale 1.0.
+    fn new(slots: &[u32], emissive: &[[f32; 4]], scale: &[f32]) -> Self {
+        let mut out = Self { slots: [u32::MAX; 256], emissive: [[0.0; 4]; 256], params: [[1.0, 0.0, 0.0, 0.0]; 256] };
+        for (k, &s) in slots.iter().take(256).enumerate() {
+            if s != u32::MAX {
+                out.slots[k] = s;
+                out.emissive[k] = emissive.get(k).copied().unwrap_or([0.0; 4]);
+                out.params[k][0] = scale.get(k).copied().unwrap_or(1.0);
             }
         }
-        Self { slots: *slots, emissive: e }
+        out
     }
 }
 
@@ -318,10 +351,7 @@ struct AtlasRectGpu {
 
 impl From<&AtlasRect> for AtlasRectGpu {
     fn from(r: &AtlasRect) -> Self {
-        Self {
-            uv: r.uv,
-            placement: r.placement,
-        }
+        Self { uv: r.uv, placement: r.placement }
     }
 }
 
@@ -397,6 +427,9 @@ struct RenderTargets {
     hud_tex: wgpu::Texture,
     hud_tex_view: wgpu::TextureView,
     hud_cpu_buf: Vec<u8>,
+    /// `FrameScene::hud_overlay_revision` of the overlay `hud_tex` holds (`None`: unknown, or
+    /// drawn by the renderer itself).
+    hud_revision: Option<u64>,
 }
 
 impl RenderTargets {
@@ -409,38 +442,22 @@ impl RenderTargets {
         let mk = |label, w, h, format, extra_usage| {
             let tex = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
-                size: wgpu::Extent3d {
-                    width: w,
-                    height: h,
-                    depth_or_array_layers: 1,
-                },
+                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING
-                    | extra_usage,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | extra_usage,
                 view_formats: &[],
             });
             let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
             (tex, view)
         };
 
-        let (g_pos_t, g_pos_t_view) = mk(
-            "manifold-g-pos-t",
-            rw,
-            rh,
-            wgpu::TextureFormat::Rgba32Float,
-            wgpu::TextureUsages::COPY_SRC,
-        );
-        let (g_ids, g_ids_view) = mk(
-            "manifold-g-ids",
-            rw,
-            rh,
-            wgpu::TextureFormat::Rg32Uint,
-            wgpu::TextureUsages::COPY_SRC,
-        );
+        let (g_pos_t, g_pos_t_view) =
+            mk("manifold-g-pos-t", rw, rh, wgpu::TextureFormat::Rgba32Float, wgpu::TextureUsages::COPY_SRC);
+        let (g_ids, g_ids_view) =
+            mk("manifold-g-ids", rw, rh, wgpu::TextureFormat::Rg32Uint, wgpu::TextureUsages::COPY_SRC);
         let (g_norm_mot, g_norm_mot_view) = mk(
             "manifold-g-norm-mot",
             rw,
@@ -448,34 +465,14 @@ impl RenderTargets {
             wgpu::TextureFormat::Rgba16Float,
             wgpu::TextureUsages::COPY_SRC, // `Renderer::read_gbuffer`
         );
-        let (_diff_tex, diff_irrad_view) = mk(
-            "manifold-diff-irrad",
-            rw,
-            rh,
-            wgpu::TextureFormat::Rgba16Float,
-            wgpu::TextureUsages::empty(),
-        );
-        let (_spec_tex, spec_em_view) = mk(
-            "manifold-spec-em",
-            rw,
-            rh,
-            wgpu::TextureFormat::Rgba16Float,
-            wgpu::TextureUsages::empty(),
-        );
-        let (_alb_tex, albedo_rough_view) = mk(
-            "manifold-albedo-rough",
-            rw,
-            rh,
-            wgpu::TextureFormat::Rgba8Unorm,
-            wgpu::TextureUsages::empty(),
-        );
-        let (resolved_hdr, resolved_hdr_view) = mk(
-            "manifold-resolved-hdr",
-            rw,
-            rh,
-            wgpu::TextureFormat::Rgba16Float,
-            wgpu::TextureUsages::COPY_SRC,
-        );
+        let (_diff_tex, diff_irrad_view) =
+            mk("manifold-diff-irrad", rw, rh, wgpu::TextureFormat::Rgba16Float, wgpu::TextureUsages::empty());
+        let (_spec_tex, spec_em_view) =
+            mk("manifold-spec-em", rw, rh, wgpu::TextureFormat::Rgba16Float, wgpu::TextureUsages::empty());
+        let (_alb_tex, albedo_rough_view) =
+            mk("manifold-albedo-rough", rw, rh, wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureUsages::empty());
+        let (resolved_hdr, resolved_hdr_view) =
+            mk("manifold-resolved-hdr", rw, rh, wgpu::TextureFormat::Rgba16Float, wgpu::TextureUsages::COPY_SRC);
         let (dlss_depth, dlss_depth_view) = mk(
             "manifold-upscale-depth",
             rw,
@@ -500,11 +497,7 @@ impl RenderTargets {
 
         let hud_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("manifold-hud-overlay"),
-            size: wgpu::Extent3d {
-                width: ow,
-                height: oh,
-                depth_or_array_layers: 1,
-            },
+            size: wgpu::Extent3d { width: ow, height: oh, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -536,7 +529,28 @@ impl RenderTargets {
             hud_tex,
             hud_tex_view,
             hud_cpu_buf: vec![0u8; (ow * oh * 4) as usize],
+            hud_revision: None,
         }
+    }
+
+    /// Upload the rectangle `[x, y, w, h]` (inside the overlay) of `hud_cpu_buf` to `hud_tex`.
+    fn write_hud_rect(&self, queue: &wgpu::Queue, [x, y, w, h]: [u32; 4]) {
+        let row_px = self.output_size.0 as u64;
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.hud_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x, y, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            &self.hud_cpu_buf,
+            wgpu::TexelCopyBufferLayout {
+                offset: (y as u64 * row_px + x as u64) * 4,
+                bytes_per_row: Some(self.output_size.0 * 4),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
     }
 }
 
@@ -595,6 +609,9 @@ pub struct Renderer {
     /// Scratch copy of the frame's instances, sorted by cell before upload.
     mesh_insts_sorted: Vec<GpuMeshInst>,
     warned_mesh_limits: bool,
+    /// Mesh instances left out of the last frame because the frame did not fit the buffers.
+    dropped_mesh_instances: usize,
+    warned_mesh_drop: bool,
     mesh_tex_view: wgpu::TextureView,
     /// The mesh texture array, its layer capacity, and how many layers of the registry's list are
     /// in it (for [`Renderer::append_mesh_textures`]).
@@ -614,6 +631,13 @@ pub struct Renderer {
     warned_dyn_light_cap: bool,
     custom_pbr_tex_view: wgpu::TextureView,
     custom_pbr_slots_buf: wgpu::Buffer,
+    /// The material override array (`None` = the placeholder), its layer capacity, the
+    /// `AssetRegistry::custom_pbr_revision` it holds (`u64::MAX` = unknown: the next
+    /// [`Renderer::sync_material_overrides`] rebuilds it) and the stamp of each layer in it.
+    custom_pbr_tex: Option<wgpu::Texture>,
+    custom_pbr_capacity: u32,
+    custom_pbr_uploaded_rev: u64,
+    custom_pbr_uploaded_layer_revs: Vec<u64>,
     sprite_atlas_view: wgpu::TextureView,
     decor_atlas_view: wgpu::TextureView,
     decor_rects_buf: wgpu::Buffer,
@@ -651,6 +675,8 @@ pub struct Renderer {
     /// `[x, y, w, h]` of the target the present pass draws into while
     /// [`Renderer::render_frame_in_rect`] runs (`None`: the whole target, cleared first).
     present_rect: Option<[u32; 4]>,
+    /// HUD overlay uploads so far: full, partial, skipped ([`Renderer::hud_overlay_uploads`]).
+    hud_overlay_uploads: (u64, u64, u64),
 }
 
 impl Renderer {
@@ -777,7 +803,9 @@ impl Renderer {
                     binding: 16,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        // Filterable: material overrides are sampled trilinearly on primary hits
+                        // (binding 18).
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
                         view_dimension: wgpu::TextureViewDimension::D2Array,
                         multisampled: false,
                     },
@@ -960,43 +988,28 @@ impl Renderer {
         let dummy_cell = GpuCell::zeroed();
         let cells_buf = create_storage_buf(device, "manifold-cells-buf", bytemuck::bytes_of(&dummy_cell));
         let dummy_sprites = vec![GpuSprite::zeroed(); MAX_SPRITES];
-        let sprites_buf = create_storage_buf(
-            device,
-            "manifold-sprites-buf",
-            bytemuck::cast_slice(&dummy_sprites),
-        );
+        let sprites_buf = create_storage_buf(device, "manifold-sprites-buf", bytemuck::cast_slice(&dummy_sprites));
 
         let dummy_node = GpuBvhNode::zeroed();
-        let mesh_nodes_buf =
-            create_storage_buf(device, "manifold-mesh-nodes", bytemuck::bytes_of(&dummy_node));
+        let mesh_nodes_buf = create_storage_buf(device, "manifold-mesh-nodes", bytemuck::bytes_of(&dummy_node));
         let dummy_tri = GpuMeshTri::zeroed();
-        let mesh_tris_buf =
-            create_storage_buf(device, "manifold-mesh-tris", bytemuck::bytes_of(&dummy_tri));
+        let mesh_tris_buf = create_storage_buf(device, "manifold-mesh-tris", bytemuck::bytes_of(&dummy_tri));
         let dummy_inst = GpuMeshInst::zeroed();
-        let mesh_insts_buf =
-            create_storage_buf(device, "manifold-mesh-insts", bytemuck::bytes_of(&dummy_inst));
+        let mesh_insts_buf = create_storage_buf(device, "manifold-mesh-insts", bytemuck::bytes_of(&dummy_inst));
 
         // Procedural atlases uploaded once at initialization
         let (decor_img, decor_rects) = decor_atlas();
         let decor_atlas_view =
             upload_rgba_tex(device, queue, "manifold-decor-atlas", decor_img.width, decor_img.height, &decor_img.rgba);
         let decor_gpu: Vec<AtlasRectGpu> = decor_rects.iter().map(AtlasRectGpu::from).collect();
-        let decor_rects_buf = create_storage_buf(
-            device,
-            "manifold-decor-rects",
-            bytemuck::cast_slice(&decor_gpu),
-        );
+        let decor_rects_buf = create_storage_buf(device, "manifold-decor-rects", bytemuck::cast_slice(&decor_gpu));
 
         let (decal_img, decal_rects) = decal_atlas();
         let decal_atlas_view =
             upload_rgba_tex(device, queue, "manifold-decal-atlas", decal_img.width, decal_img.height, &decal_img.rgba);
         let decal_looks: Vec<DecalLook> = (0..decal_rects.len() as u8).map(builtin_decal_look).collect();
         let decal_gpu = decal_table_records(&decal_rects, &decal_looks);
-        let decal_rects_buf = create_storage_buf(
-            device,
-            "manifold-decal-rects",
-            bytemuck::cast_slice(&decal_gpu),
-        );
+        let decal_rects_buf = create_storage_buf(device, "manifold-decal-rects", bytemuck::cast_slice(&decal_gpu));
 
         let sp_img = sprite_atlas();
         let sprite_atlas_view =
@@ -1005,11 +1018,7 @@ impl Renderer {
         let mesh_tex_view = create_mesh_tex_array(device, queue, &[]);
         let large_tex_view = empty_large_tex_array(device, queue);
         let dummy_dyn_lights = [GpuDynamicLight::zeroed(); MAX_GPU_DYN_LIGHTS];
-        let dyn_lights_buf = create_storage_buf(
-            device,
-            "manifold-dyn-lights",
-            bytemuck::cast_slice(&dummy_dyn_lights),
-        );
+        let dyn_lights_buf = create_storage_buf(device, "manifold-dyn-lights", bytemuck::cast_slice(&dummy_dyn_lights));
         let custom_pbr_tex_view = create_mesh_tex_array(device, queue, &[]);
         let custom_pbr_slots_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("manifold-custom-pbr-slots"),
@@ -1017,11 +1026,7 @@ impl Renderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        queue.write_buffer(
-            &custom_pbr_slots_buf,
-            0,
-            bytemuck::bytes_of(&CustomPbrUniform::new(&[u32::MAX; 128], &[[0.0; 4]; 128])),
-        );
+        queue.write_buffer(&custom_pbr_slots_buf, 0, bytemuck::bytes_of(&CustomPbrUniform::new(&[], &[], &[])));
 
         let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("manifold-post-linear"),
@@ -1065,6 +1070,8 @@ impl Renderer {
             mesh_insts_cap: 1,
             mesh_insts_sorted: Vec::new(),
             warned_mesh_limits: false,
+            dropped_mesh_instances: 0,
+            warned_mesh_drop: false,
             mesh_tex_view,
             mesh_tex: None,
             mesh_tex_capacity: 0,
@@ -1080,6 +1087,10 @@ impl Renderer {
             warned_dyn_light_cap: false,
             custom_pbr_tex_view,
             custom_pbr_slots_buf,
+            custom_pbr_tex: None,
+            custom_pbr_capacity: 1,
+            custom_pbr_uploaded_rev: u64::MAX,
+            custom_pbr_uploaded_layer_revs: Vec::new(),
             sprite_atlas_view,
             decor_atlas_view,
             decor_rects_buf,
@@ -1108,12 +1119,14 @@ impl Renderer {
             frame_index: 0,
             prev_camera: None,
             present_rect: None,
+            hud_overlay_uploads: (0, 0, 0),
         }
     }
 
     /// Upload a level's packed cells. An empty slice clears the level (every ray then misses);
     /// a level above [`MAX_SHADED_CELLS`] is uploaded but triggers a warning, since the G-buffer
-    /// stores 16-bit cell ids and higher cells would shade with another cell's data.
+    /// stores 16-bit cell ids and higher cells would shade with another cell's data. Cells past
+    /// what one storage binding of the device holds are left out with a warning.
     pub fn upload_cells(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, cells: &[GpuCell]) {
         self.prev_camera = None;
         if cells.is_empty() {
@@ -1123,6 +1136,16 @@ impl Renderer {
         if let Some(msg) = cell_count_warning(cells.len()) {
             eprintln!("manifold-render: warning: {msg}");
         }
+        // One storage binding holds the whole level; cells past it are not uploaded.
+        let max_cells = storage_max_elems::<GpuCell>(device);
+        if cells.len() > max_cells {
+            eprintln!(
+                "manifold-render: warning: level has {} cells but this GPU binds at most {max_cells}; \
+                 cells {max_cells}.. are not uploaded",
+                cells.len()
+            );
+        }
+        let cells = &cells[..cells.len().min(max_cells)];
         self.cell_count = cells.len() as u32;
         upload_dynamic_storage(
             device,
@@ -1131,6 +1154,7 @@ impl Renderer {
             &mut self.cells_buf,
             &mut self.cells_cap,
             cells,
+            max_cells,
         );
     }
 
@@ -1145,12 +1169,7 @@ impl Renderer {
     /// Replace the mesh texture array with `layers` (an array sized for exactly these layers).
     /// Layers past the device's `max_texture_array_layers` are dropped with a warning; triangles
     /// using them render untextured.
-    pub fn upload_mesh_textures(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        layers: &[Vec<u8>],
-    ) {
+    pub fn upload_mesh_textures(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, layers: &[Vec<u8>]) {
         let keep = self.mesh_layers_that_fit(device, layers.len());
         self.realloc_mesh_textures(device, queue, &layers[..keep], keep);
     }
@@ -1161,12 +1180,7 @@ impl Renderer {
     /// device limit): the layers already uploaded are copied on the GPU with their mips and only
     /// the new layers are built on the CPU, so they are not read again from `layers`. Use
     /// [`Renderer::upload_mesh_textures`] for an unrelated set.
-    pub fn append_mesh_textures(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        layers: &[Vec<u8>],
-    ) {
+    pub fn append_mesh_textures(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, layers: &[Vec<u8>]) {
         let keep = self.mesh_layers_that_fit(device, layers.len());
         if self.mesh_tex.is_none() || keep < self.mesh_tex_uploaded {
             self.upload_mesh_textures(device, queue, layers);
@@ -1178,7 +1192,13 @@ impl Renderer {
         if keep <= self.mesh_tex_capacity
             && let Some(tex) = &self.mesh_tex
         {
-            write_mipped_layers(queue, tex, &layers[self.mesh_tex_uploaded..keep], self.mesh_tex_uploaded as u32, MESH_TEX_SIZE);
+            write_mipped_layers(
+                queue,
+                tex,
+                &layers[self.mesh_tex_uploaded..keep],
+                self.mesh_tex_uploaded as u32,
+                MESH_TEX_SIZE,
+            );
             self.mesh_tex_uploaded = keep;
             return;
         }
@@ -1189,8 +1209,22 @@ impl Renderer {
         {
             // Grow: the uploaded layers and their mips are copied on the GPU; only the new
             // layers are built on the CPU.
-            let (tex, view) = grown_mesh_layer_array(device, queue, old, self.mesh_tex_uploaded as u32, "manifold-mesh-tex-array", MESH_TEX_SIZE, capacity as u32);
-            write_mipped_layers(queue, &tex, &layers[self.mesh_tex_uploaded..keep], self.mesh_tex_uploaded as u32, MESH_TEX_SIZE);
+            let (tex, view) = grown_mesh_layer_array(
+                device,
+                queue,
+                old,
+                self.mesh_tex_uploaded as u32,
+                "manifold-mesh-tex-array",
+                MESH_TEX_SIZE,
+                capacity as u32,
+            );
+            write_mipped_layers(
+                queue,
+                &tex,
+                &layers[self.mesh_tex_uploaded..keep],
+                self.mesh_tex_uploaded as u32,
+                MESH_TEX_SIZE,
+            );
             self.mesh_tex_view = view;
             self.mesh_tex = Some(tex);
             self.mesh_tex_capacity = capacity;
@@ -1219,9 +1253,16 @@ impl Renderer {
         layers: &[Vec<u8>],
         capacity: usize,
     ) {
-        let (tex, view) = create_mesh_layer_array(device, "manifold-mesh-tex-array", MESH_TEX_SIZE, capacity.max(1) as u32);
+        let (tex, view) =
+            create_mesh_layer_array(device, "manifold-mesh-tex-array", MESH_TEX_SIZE, capacity.max(1) as u32);
         if layers.is_empty() {
-            write_mipped_layers(queue, &tex, &[vec![255u8; (MESH_TEX_SIZE * MESH_TEX_SIZE * 4) as usize]], 0, MESH_TEX_SIZE);
+            write_mipped_layers(
+                queue,
+                &tex,
+                &[vec![255u8; (MESH_TEX_SIZE * MESH_TEX_SIZE * 4) as usize]],
+                0,
+                MESH_TEX_SIZE,
+            );
         } else {
             write_mipped_layers(queue, &tex, layers, 0, MESH_TEX_SIZE);
         }
@@ -1285,7 +1326,15 @@ impl Renderer {
             {
                 // Grow as `append_mesh_textures` does: old layers copied on the GPU.
                 let size = self.large_tex_size;
-                let (tex, view) = grown_mesh_layer_array(device, queue, old, self.large_tex_uploaded as u32, "manifold-mesh-tex-large-array", size, capacity as u32);
+                let (tex, view) = grown_mesh_layer_array(
+                    device,
+                    queue,
+                    old,
+                    self.large_tex_uploaded as u32,
+                    "manifold-mesh-tex-large-array",
+                    size,
+                    capacity as u32,
+                );
                 let stored = stored_large_layers(&layers[self.large_tex_uploaded..keep], size);
                 write_mipped_layers(queue, &tex, &stored, self.large_tex_uploaded as u32, size);
                 self.large_tex_view = view;
@@ -1311,12 +1360,16 @@ impl Renderer {
     }
 
     fn large_layers_that_fit(&self, device: &wgpu::Device, requested: usize) -> usize {
-        requested
-            .min(manifold_assets::LARGE_MESH_TEXTURE_LAYERS)
-            .min(device.limits().max_texture_array_layers as usize)
+        requested.min(manifold_assets::LARGE_MESH_TEXTURE_LAYERS).min(device.limits().max_texture_array_layers as usize)
     }
 
-    fn realloc_large_textures(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, layers: &[Vec<u8>], capacity: usize) {
+    fn realloc_large_textures(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layers: &[Vec<u8>],
+        capacity: usize,
+    ) {
         self.large_tex_size = large_mesh_texture_size_for(&device.limits());
         if layers.is_empty() {
             self.large_tex_view = empty_large_tex_array(device, queue);
@@ -1325,8 +1378,12 @@ impl Renderer {
             self.large_tex_uploaded = 0;
             return;
         }
-        let (tex, view) =
-            create_mesh_layer_array(device, "manifold-mesh-tex-large-array", self.large_tex_size, capacity.max(1) as u32);
+        let (tex, view) = create_mesh_layer_array(
+            device,
+            "manifold-mesh-tex-large-array",
+            self.large_tex_size,
+            capacity.max(1) as u32,
+        );
         write_mipped_layers(queue, &tex, &stored_large_layers(layers, self.large_tex_size), 0, self.large_tex_size);
         self.large_tex_view = view;
         self.large_tex = Some(tex);
@@ -1360,35 +1417,165 @@ impl Renderer {
     }
 
     /// Upload custom image-based PBR surface textures (`256x256` RGBA8 albedo/normal/ORM layers),
-    /// the 128-slot map, and each slot's emission (`AssetRegistry::custom_pbr_emissive`: rgb =
-    /// linear colour times strength, masked per texel by the ORM alpha; `a = 1` when the slot is
-    /// overridden, which replaces the procedural material's emission). Returns how many material
-    /// slots are overridden on this device (slots whose maps do not fit the device's texture-array
-    /// layers keep their procedural look, with a warning).
+    /// the slot map (per material id, up to 256 entries; missing ones are procedural), and each
+    /// slot's emission (`AssetRegistry::custom_pbr_emissive`: rgb = linear colour times strength,
+    /// masked per texel by the ORM alpha; `a = 1` when the slot is overridden, which replaces the
+    /// procedural material's emission). Returns how many material slots are overridden on this
+    /// device (slots whose maps do not fit the device's texture-array layers keep their procedural
+    /// look, with a warning).
+    ///
+    /// Every image is one per cell (scale 1.0); [`Renderer::upload_material_overrides`] also
+    /// uploads each slot's `scale`. Both build the layers' mip chains, so overrides are filtered.
+    /// The next [`Renderer::sync_material_overrides`] replaces what this uploaded with its
+    /// registry's overrides.
     pub fn upload_custom_pbr_materials(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         layers: &[Vec<u8>],
-        slots: &[u32; 128],
-        emissive: &[[f32; 4]; 128],
+        slots: &[u32],
+        emissive: &[[f32; 4]],
     ) -> usize {
-        let max_layers = device.limits().max_texture_array_layers;
-        let keep = clamp_custom_pbr_layer_count(layers.len(), max_layers);
-        let slots = custom_pbr_slots_within(slots, keep);
-        if keep < layers.len() {
-            eprintln!(
-                "manifold-render: warning: {} custom PBR layers ({} materials) exceed the device limit of \
-                 {max_layers} texture-array layers; materials whose maps do not fit use their procedural look",
-                layers.len(),
-                layers.len() / 3
-            );
+        self.upload_custom_pbr_with_scales(device, queue, layers, slots, emissive, &[])
+    }
+
+    /// Upload the material overrides of `assets` (`custom_pbr_layers`, `custom_pbr_slots`,
+    /// `custom_pbr_emissive`, `custom_pbr_scale`), replacing whatever was uploaded before: a
+    /// registry without overrides clears them. The layers get a full mip chain (plain box
+    /// averages, in linear light for albedo), and primary hits sample them bilinearly up close and
+    /// trilinearly far away. A slot's scale outside `[0.001, 1]` or not finite is used as 1.0, with
+    /// one warning per upload. Returns how many material slots are overridden on this device (as
+    /// [`Renderer::upload_custom_pbr_materials`]). Records the registry's revision and layer
+    /// stamps for [`Renderer::sync_material_overrides`].
+    pub fn upload_material_overrides(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        assets: &AssetRegistry,
+    ) -> usize {
+        let overridden = self.upload_custom_pbr_with_scales(
+            device,
+            queue,
+            &assets.custom_pbr_layers,
+            &assets.custom_pbr_slots,
+            &assets.custom_pbr_emissive,
+            &assets.custom_pbr_scale,
+        );
+        let stamps = assets.custom_pbr_layer_revisions();
+        for (i, r) in self.custom_pbr_uploaded_layer_revs.iter_mut().enumerate() {
+            *r = stamps.get(i).copied().unwrap_or(u64::MAX);
         }
-        self.custom_pbr_tex_view = create_mesh_tex_array(device, queue, &layers[..keep]);
+        self.custom_pbr_uploaded_rev = assets.custom_pbr_revision();
+        overridden
+    }
+
+    /// Bring the GPU copy of `assets`' material overrides up to date. Returns how many texture
+    /// layers were written (0 when nothing changed, which is the per-frame case).
+    ///
+    /// A change made with `AssetRegistry::set_material_override` / `clear_material_override` is
+    /// uploaded layer by layer: only the layers whose stamp changed are written (three for one
+    /// override; none for a clear), and the array grows by a GPU copy when it needs more layers.
+    /// The whole array is rebuilt only when nothing from this registry was uploaded before, the
+    /// layer list shrank, or a game edited the public `custom_pbr_*` fields directly (direct edits
+    /// without a `set_material_override` are not seen here: they arrive with the next
+    /// [`Renderer::upload_material_overrides`], i.e. the next level load).
+    pub fn sync_material_overrides(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        assets: &AssetRegistry,
+    ) -> usize {
+        let rev = assets.custom_pbr_revision();
+        if rev == self.custom_pbr_uploaded_rev {
+            return 0;
+        }
+        let layers = &assets.custom_pbr_layers;
+        let stamps = assets.custom_pbr_layer_revisions();
+        let keep = custom_pbr_layers_that_fit(device, layers.len());
+        let uploaded = self.custom_pbr_uploaded_layer_revs.len();
+        if self.custom_pbr_tex.is_none()
+            || self.custom_pbr_uploaded_rev == u64::MAX
+            || stamps.len() != layers.len()
+            || keep < uploaded
+            || uploaded == 0
+        {
+            self.upload_material_overrides(device, queue, assets);
+            return keep;
+        }
+        if keep > self.custom_pbr_capacity as usize
+            && let Some(old) = &self.custom_pbr_tex
+        {
+            // Grow: the uploaded layers and their mips are copied on the GPU.
+            let capacity = custom_pbr_capacity_for(keep, device.limits().max_texture_array_layers);
+            let (tex, view) = grown_mesh_layer_array(
+                device,
+                queue,
+                old,
+                uploaded as u32,
+                "manifold-custom-pbr",
+                MESH_TEX_SIZE,
+                capacity,
+            );
+            self.custom_pbr_tex_view = view;
+            self.custom_pbr_tex = Some(tex);
+            self.custom_pbr_capacity = capacity;
+        }
+        let slots = custom_pbr_slots_within(&assets.custom_pbr_slots, keep);
+        let kinds = custom_pbr_colour_layers(&slots, keep);
+        let mut written = 0;
+        if let Some(tex) = &self.custom_pbr_tex {
+            for i in 0..keep {
+                if self.custom_pbr_uploaded_layer_revs.get(i) != Some(&stamps[i]) {
+                    write_custom_pbr_layers(queue, tex, &layers[i..i + 1], &kinds[i..i + 1], i as u32, MESH_TEX_SIZE);
+                    written += 1;
+                }
+            }
+        }
+        let scale = checked_custom_pbr_scales(&slots, &assets.custom_pbr_scale);
         queue.write_buffer(
             &self.custom_pbr_slots_buf,
             0,
-            bytemuck::bytes_of(&CustomPbrUniform::new(&slots, emissive)),
+            bytemuck::bytes_of(&CustomPbrUniform::new(&slots, &assets.custom_pbr_emissive, &scale)),
+        );
+        self.custom_pbr_uploaded_layer_revs = stamps[..keep].to_vec();
+        self.custom_pbr_uploaded_rev = rev;
+        written
+    }
+
+    /// Shared body of [`Renderer::upload_custom_pbr_materials`] and
+    /// [`Renderer::upload_material_overrides`]: a new array (room for a few more overrides, see
+    /// [`custom_pbr_capacity_for`]) with every kept layer, the slot table, and "unknown" stamps.
+    fn upload_custom_pbr_with_scales(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layers: &[Vec<u8>],
+        slots: &[u32],
+        emissive: &[[f32; 4]],
+        scale: &[f32],
+    ) -> usize {
+        let keep = custom_pbr_layers_that_fit(device, layers.len());
+        let slots = custom_pbr_slots_within(slots, keep);
+        let scale = checked_custom_pbr_scales(&slots, scale);
+        let capacity = custom_pbr_capacity_for(keep, device.limits().max_texture_array_layers);
+        let (tex, view) = create_mesh_layer_array(device, "manifold-custom-pbr", MESH_TEX_SIZE, capacity);
+        if keep == 0 {
+            // No slot names it: a white placeholder so the binding is valid.
+            let white = vec![255u8; (MESH_TEX_SIZE * MESH_TEX_SIZE * 4) as usize];
+            write_custom_pbr_layers(queue, &tex, &[white], &[false], 0, MESH_TEX_SIZE);
+        } else {
+            let kinds = custom_pbr_colour_layers(&slots, keep);
+            write_custom_pbr_layers(queue, &tex, &layers[..keep], &kinds, 0, MESH_TEX_SIZE);
+        }
+        self.custom_pbr_tex_view = view;
+        self.custom_pbr_tex = Some(tex);
+        self.custom_pbr_capacity = capacity;
+        self.custom_pbr_uploaded_rev = u64::MAX;
+        self.custom_pbr_uploaded_layer_revs = vec![u64::MAX; keep];
+        queue.write_buffer(
+            &self.custom_pbr_slots_buf,
+            0,
+            bytemuck::bytes_of(&CustomPbrUniform::new(&slots, emissive, &scale)),
         );
         slots.iter().filter(|&&s| s != u32::MAX).count()
     }
@@ -1421,6 +1608,7 @@ impl Renderer {
             &mut self.decal_rects_buf,
             &mut self.decal_rects_cap,
             &self.decal_records,
+            storage_max_elems::<DecalRecordGpu>(device),
         );
         self.vfx_atlas_revision = Some(assets.vfx_revision());
     }
@@ -1431,7 +1619,12 @@ impl Renderer {
     /// [`MAX_DECALS_PER_CELL`] per cell and [`MAX_PLACED_DECALS`] in all are drawn, and decals
     /// with an id outside the table are skipped. Returns how many were left out (also
     /// [`Renderer::dropped_placed_decals`]).
-    pub fn upload_placed_decals(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, decals: &[PlacedDecal]) -> usize {
+    pub fn upload_placed_decals(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        decals: &[PlacedDecal],
+    ) -> usize {
         let (records, dropped) = placed_decal_records(decals, self.decal_kind_count);
         if dropped > 0 && !self.warned_placed_decal_cap {
             self.warned_placed_decal_cap = true;
@@ -1451,6 +1644,7 @@ impl Renderer {
             &mut self.decal_rects_buf,
             &mut self.decal_rects_cap,
             &self.decal_records,
+            storage_max_elems::<DecalRecordGpu>(device),
         );
         dropped
     }
@@ -1458,6 +1652,36 @@ impl Renderer {
     /// Placed decals left out by the last [`Renderer::upload_placed_decals`].
     pub fn dropped_placed_decals(&self) -> usize {
         self.dropped_placed_decals
+    }
+
+    /// The size the frame is traced at (before upscaling): that of the last rendered frame, or
+    /// before the first frame the size the next one will use.
+    pub fn render_size(&self) -> (u32, u32) {
+        match &self.targets {
+            Some(t) => t.render_size,
+            None => self.planned_render_size((self.config.output_size.0.max(1), self.config.output_size.1.max(1))),
+        }
+    }
+
+    /// Whether [`RenderConfig::max_render_height`] can change the traced size with the current
+    /// settings: no debug view, not [`UpscaleMode::Bilinear`], and not DLSS (available, with the
+    /// mode `Auto` or `Dlss`), which picks its own internal size.
+    pub fn render_cap_applies(&self) -> bool {
+        self.config.debug_view == DebugView::None
+            && self.config.upscale_mode != UpscaleMode::Bilinear
+            && !(self.upscaler.dlss_available()
+                && matches!(self.config.upscale_mode, UpscaleMode::Auto | UpscaleMode::Dlss))
+    }
+
+    /// The traced size for an output of `out_sz` with the current settings: the output size for
+    /// the debug views and `Bilinear`, else the upscaler's size for the preset, capped at
+    /// [`RenderConfig::max_render_height`] where [`Renderer::render_cap_applies`].
+    fn planned_render_size(&self, out_sz: (u32, u32)) -> (u32, u32) {
+        if self.config.debug_view != DebugView::None || self.config.upscale_mode == UpscaleMode::Bilinear {
+            return out_sz;
+        }
+        let sz = self.upscaler.compute_render_size(out_sz, self.config.upscale_mode, self.config.quality_preset);
+        if self.render_cap_applies() { cap_render_size(sz, self.config.max_render_height) } else { sz }
     }
 
     /// [`Renderer::upload_placed_decals`] unless `revision` (`GameSession::decals_revision`) is
@@ -1490,8 +1714,30 @@ impl Renderer {
         self.dropped_sprites
     }
 
+    /// Mesh instances left out of the last frame: a frame whose triangles, BVH nodes or
+    /// instances do not fit one storage binding of this device (or exceed
+    /// [`manifold_assets::MAX_FRAME_TRIS`] / [`manifold_assets::MAX_FRAME_INSTANCES`]) loses
+    /// whole instances ([`MeshGpuFrame::truncate_to_fit`]): over the instance limit the last ones,
+    /// over the triangle or node limit those whose posed mesh first appears latest in the
+    /// placement list (a later placement that shares an earlier one's pose stays). So put the
+    /// meshes that matter most first, animated ones especially
+    /// (`GameSession::build_visual_entities_for_view` places NPCs, then actors in list order, then
+    /// `extra_meshes`). Zero when the whole frame fitted.
+    pub fn dropped_mesh_instances(&self) -> usize {
+        self.dropped_mesh_instances
+    }
+
     pub fn active_upscaler(&self) -> ActiveUpscaler {
         self.upscaler.active_upscaler()
+    }
+
+    /// HUD overlay texture uploads so far, as `(full, partial, skipped)`: an overlay with a
+    /// [`FrameScene::hud_overlay_revision`] is skipped when the texture already holds that
+    /// revision, and uploaded only in its [`FrameScene::hud_overlay_dirty`] rectangles when the
+    /// texture holds the revision before; everything else (including the built-in HUD) is a
+    /// full upload.
+    pub fn hud_overlay_uploads(&self) -> (u64, u64, u64) {
+        self.hud_overlay_uploads
     }
 
     /// [`Renderer::render_frame`] into the rectangle `rect = [x, y, width, height]` of
@@ -1523,26 +1769,11 @@ impl Renderer {
         target_view: &wgpu::TextureView,
         scene: &FrameScene<'_>,
     ) {
-        let out_sz = (
-            self.config.output_size.0.max(1),
-            self.config.output_size.1.max(1),
-        );
-        let render_sz = if self.config.debug_view != DebugView::None
-            || self.config.upscale_mode == UpscaleMode::Bilinear
-        {
-            out_sz
-        } else {
-            self.upscaler.compute_render_size(
-                out_sz,
-                self.config.upscale_mode,
-                self.config.quality_preset,
-            )
-        };
+        let out_sz = (self.config.output_size.0.max(1), self.config.output_size.1.max(1));
+        // The preset's size, capped at `max_render_height` (see `planned_render_size`).
+        let render_sz = self.planned_render_size(out_sz);
 
-        let need_targets = self
-            .targets
-            .as_ref()
-            .is_none_or(|t| t.render_size != render_sz || t.output_size != out_sz);
+        let need_targets = self.targets.as_ref().is_none_or(|t| t.render_size != render_sz || t.output_size != out_sz);
         if need_targets {
             self.targets = Some(RenderTargets::new(device, render_sz, out_sz));
             self.prev_camera = None;
@@ -1564,9 +1795,37 @@ impl Renderer {
         }
 
         let mut has_view_model = false;
-        let mesh_inst_count = if let Some(mf) = scene.meshes
-            && !mf.is_empty()
+        self.dropped_mesh_instances = 0;
+        let mesh_inst_count = if let Some(full) = scene.meshes
+            && !full.is_empty()
         {
+            // A frame that does not fit one storage binding per buffer (or the G-buffer's
+            // instance and triangle limits) loses whole instances (see `truncate_to_fit`); the
+            // normal path uses the frame as it is, without a copy.
+            let cap_n = storage_max_elems::<GpuBvhNode>(device);
+            let cap_t = storage_max_elems::<GpuMeshTri>(device).min(manifold_assets::MAX_FRAME_TRIS);
+            let cap_i = storage_max_elems::<GpuMeshInst>(device).min(manifold_assets::MAX_FRAME_INSTANCES);
+            let trimmed;
+            let mf = if full.nodes.len() > cap_n || full.tris.len() > cap_t || full.instances.len() > cap_i {
+                let mut t = full.clone();
+                let dropped = t.truncate_to_fit(cap_n, cap_t, cap_i);
+                if dropped > 0 && !self.warned_mesh_drop {
+                    self.warned_mesh_drop = true;
+                    eprintln!(
+                        "manifold-render: warning: {dropped} mesh instance(s) dropped this frame: the frame needs \
+                         {} triangles / {} nodes / {} instances but at most {cap_t} / {cap_n} / {cap_i} fit on this GPU \
+                         (warned once)",
+                        full.tris.len(),
+                        full.nodes.len(),
+                        full.instances.len()
+                    );
+                }
+                self.dropped_mesh_instances = dropped;
+                trimmed = t;
+                &trimmed
+            } else {
+                full
+            };
             upload_dynamic_storage(
                 device,
                 queue,
@@ -1574,6 +1833,7 @@ impl Renderer {
                 &mut self.mesh_nodes_buf,
                 &mut self.mesh_nodes_cap,
                 &mf.nodes,
+                cap_n,
             );
             upload_dynamic_storage(
                 device,
@@ -1582,9 +1842,10 @@ impl Renderer {
                 &mut self.mesh_tris_buf,
                 &mut self.mesh_tris_cap,
                 &mf.tris,
+                cap_t,
             );
             if !self.warned_mesh_limits {
-                let problems = mf.limit_warnings();
+                let problems = full.limit_warnings();
                 if !problems.is_empty() {
                     self.warned_mesh_limits = true;
                     for p in problems {
@@ -1602,6 +1863,7 @@ impl Renderer {
                 &mut self.mesh_insts_buf,
                 &mut self.mesh_insts_cap,
                 &self.mesh_insts_sorted,
+                cap_i,
             );
             mf.instances.len() as u32
         } else {
@@ -1609,13 +1871,9 @@ impl Renderer {
             0
         };
 
-        let use_jitter = self.config.debug_view == DebugView::None
-            && self.config.upscale_mode != UpscaleMode::Bilinear;
+        let use_jitter = self.config.debug_view == DebugView::None && self.config.upscale_mode != UpscaleMode::Bilinear;
         let jitter = if use_jitter {
-            halton_jitter(
-                self.frame_index,
-                self.config.quality_preset.jitter_phase_count(),
-            )
+            halton_jitter(self.frame_index, self.config.quality_preset.jitter_phase_count())
         } else {
             [0.0, 0.0]
         };
@@ -1689,12 +1947,7 @@ impl Renderer {
         view_flags |= (dyn_light_count & 0xFFFF) << 8;
 
         let uniforms = RenderUniforms {
-            cam_pos_tan: [
-                scene.camera.pos[0],
-                scene.camera.pos[1],
-                scene.camera.pos[2],
-                tan_half,
-            ],
+            cam_pos_tan: [scene.camera.pos[0], scene.camera.pos[1], scene.camera.pos[2], tan_half],
             cam_fwd_aspect: [fwd[0], fwd[1], fwd[2], aspect],
             cam_right_jx: [right[0], right[1], right[2], jitter[0]],
             cam_up_jy: [up[0], up[1], up[2], jitter[1]],
@@ -1702,30 +1955,15 @@ impl Renderer {
             prev_fwd_aspect,
             prev_right,
             prev_up_valid,
-            res_info: [
-                render_sz.0 as f32,
-                render_sz.1 as f32,
-                out_sz.0 as f32,
-                out_sz.1 as f32,
-            ],
-            counts: [
-                scene.camera.cell,
-                self.cell_count,
-                sprite_count as u32,
-                mesh_inst_count,
-            ],
+            res_info: [render_sz.0 as f32, render_sz.1 as f32, out_sz.0 as f32, out_sz.1 as f32],
+            counts: [scene.camera.cell, self.cell_count, sprite_count as u32, mesh_inst_count],
             mode_flags: [
                 self.config.quality.as_u32(),
                 self.config.debug_view.as_u32(),
                 self.frame_index,
                 view_flags,
             ],
-            fog_info: [
-                scene.fog_color[0],
-                scene.fog_color[1],
-                scene.fog_color[2],
-                scene.fog_density,
-            ],
+            fog_info: [scene.fog_color[0], scene.fog_color[1], scene.fog_color[2], scene.fog_density],
             light_time: [
                 scene.light_color[0],
                 scene.light_color[1],
@@ -1768,83 +2006,70 @@ impl Renderer {
 
         let targets = self.targets.as_mut().unwrap();
 
-        // Update HUD overlay RGBA8 texture (`manifold-ui` pre-rendered buffer or built-in `draw_hud_rgba`)
+        // Update HUD overlay RGBA8 texture (`manifold-ui` pre-rendered buffer or built-in `draw_hud_rgba`).
+        // An overlay with a revision is not uploaded again while the texture holds that revision,
+        // and only its changed rectangles are uploaded when the texture holds the one before.
+        let full_rect = [0, 0, out_sz.0, out_sz.1];
         if let Some(overlay) = scene.hud_overlay_rgba
             && overlay.len() == targets.hud_cpu_buf.len()
         {
-            targets.hud_cpu_buf.copy_from_slice(overlay);
-        } else if let Some(hud) = scene.hud {
-            draw_hud_rgba(
-                hud,
-                scene.post.profile,
-                &mut targets.hud_cpu_buf,
-                out_sz.0,
-                out_sz.1,
-            );
+            let revision = scene.hud_overlay_revision;
+            let previous = revision.and_then(|r| r.checked_sub(1));
+            if revision.is_some() && revision == targets.hud_revision {
+                self.hud_overlay_uploads.2 += 1;
+            } else if let Some(rects) = scene.hud_overlay_dirty
+                && previous.is_some()
+                && previous == targets.hud_revision
+            {
+                for &[x, y, w, h] in rects {
+                    // Clamped to the overlay; empty rectangles upload nothing.
+                    let (x0, y0) = (x.min(out_sz.0), y.min(out_sz.1));
+                    let (x1, y1) = (x.saturating_add(w).min(out_sz.0), y.saturating_add(h).min(out_sz.1));
+                    if x0 >= x1 || y0 >= y1 {
+                        continue;
+                    }
+                    for row in y0 as usize..y1 as usize {
+                        let a = (row * out_sz.0 as usize + x0 as usize) * 4;
+                        let b = (row * out_sz.0 as usize + x1 as usize) * 4;
+                        targets.hud_cpu_buf[a..b].copy_from_slice(&overlay[a..b]);
+                    }
+                    targets.write_hud_rect(queue, [x0, y0, x1 - x0, y1 - y0]);
+                }
+                self.hud_overlay_uploads.1 += 1;
+            } else {
+                targets.hud_cpu_buf.copy_from_slice(overlay);
+                targets.write_hud_rect(queue, full_rect);
+                self.hud_overlay_uploads.0 += 1;
+            }
+            targets.hud_revision = revision;
         } else {
-            targets.hud_cpu_buf.fill(0);
+            if let Some(hud) = scene.hud {
+                draw_hud_rgba(hud, scene.post.profile, &mut targets.hud_cpu_buf, out_sz.0, out_sz.1);
+            } else {
+                targets.hud_cpu_buf.fill(0);
+            }
+            targets.write_hud_rect(queue, full_rect);
+            self.hud_overlay_uploads.0 += 1;
+            targets.hud_revision = None;
         }
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &targets.hud_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &targets.hud_cpu_buf,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(out_sz.0 * 4),
-                rows_per_image: Some(out_sz.1),
-            },
-            wgpu::Extent3d {
-                width: out_sz.0,
-                height: out_sz.1,
-                depth_or_array_layers: 1,
-            },
-        );
 
         // Pass 1: G-Buffer Primary Ray Trace
         let gbuf_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("manifold-gbuf-bg"),
             layout: &self.gbuf_bgl,
             entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: self.cells_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: self.sprites_buf.as_entire_binding(),
-                },
+                wgpu::BindGroupEntry { binding: 0, resource: self.uniform_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: self.cells_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: self.sprites_buf.as_entire_binding() },
                 wgpu::BindGroupEntry {
                     binding: 3,
                     resource: wgpu::BindingResource::TextureView(&self.sprite_atlas_view),
                 },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: self.mesh_nodes_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: self.mesh_tris_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: self.mesh_insts_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: wgpu::BindingResource::TextureView(&self.mesh_tex_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: wgpu::BindingResource::TextureView(&self.large_tex_view),
-                },
+                wgpu::BindGroupEntry { binding: 4, resource: self.mesh_nodes_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: self.mesh_tris_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: self.mesh_insts_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&self.mesh_tex_view) },
+                wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&self.large_tex_view) },
             ],
         });
         {
@@ -1870,82 +2095,43 @@ impl Renderer {
             label: Some("manifold-light-bg"),
             layout: &self.light_bgl,
             entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: self.cells_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: self.sprites_buf.as_entire_binding(),
-                },
+                wgpu::BindGroupEntry { binding: 0, resource: self.uniform_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: self.cells_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: self.sprites_buf.as_entire_binding() },
                 wgpu::BindGroupEntry {
                     binding: 3,
                     resource: wgpu::BindingResource::TextureView(&self.sprite_atlas_view),
                 },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: self.mesh_nodes_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: self.mesh_tris_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: self.mesh_insts_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: wgpu::BindingResource::TextureView(&self.mesh_tex_view),
-                },
+                wgpu::BindGroupEntry { binding: 4, resource: self.mesh_nodes_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: self.mesh_tris_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: self.mesh_insts_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&self.mesh_tex_view) },
                 wgpu::BindGroupEntry {
                     binding: 8,
                     resource: wgpu::BindingResource::TextureView(&self.decor_atlas_view),
                 },
-                wgpu::BindGroupEntry {
-                    binding: 9,
-                    resource: self.decor_rects_buf.as_entire_binding(),
-                },
+                wgpu::BindGroupEntry { binding: 9, resource: self.decor_rects_buf.as_entire_binding() },
                 wgpu::BindGroupEntry {
                     binding: 10,
                     resource: wgpu::BindingResource::TextureView(&self.decal_atlas_view),
                 },
-                wgpu::BindGroupEntry {
-                    binding: 11,
-                    resource: self.decal_rects_buf.as_entire_binding(),
-                },
+                wgpu::BindGroupEntry { binding: 11, resource: self.decal_rects_buf.as_entire_binding() },
                 wgpu::BindGroupEntry {
                     binding: 12,
                     resource: wgpu::BindingResource::TextureView(&targets.g_pos_t_view),
                 },
-                wgpu::BindGroupEntry {
-                    binding: 13,
-                    resource: wgpu::BindingResource::TextureView(&targets.g_ids_view),
-                },
+                wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(&targets.g_ids_view) },
                 wgpu::BindGroupEntry {
                     binding: 14,
                     resource: wgpu::BindingResource::TextureView(&targets.g_norm_mot_view),
                 },
-                wgpu::BindGroupEntry {
-                    binding: 15,
-                    resource: self.dyn_lights_buf.as_entire_binding(),
-                },
+                wgpu::BindGroupEntry { binding: 15, resource: self.dyn_lights_buf.as_entire_binding() },
                 wgpu::BindGroupEntry {
                     binding: 16,
                     resource: wgpu::BindingResource::TextureView(&self.custom_pbr_tex_view),
                 },
-                wgpu::BindGroupEntry {
-                    binding: 17,
-                    resource: self.custom_pbr_slots_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 18,
-                    resource: wgpu::BindingResource::Sampler(&self.mesh_sampler),
-                },
+                wgpu::BindGroupEntry { binding: 17, resource: self.custom_pbr_slots_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::Sampler(&self.mesh_sampler) },
                 wgpu::BindGroupEntry {
                     binding: 19,
                     resource: wgpu::BindingResource::TextureView(&self.large_tex_view),
@@ -1975,18 +2161,12 @@ impl Renderer {
             label: Some("manifold-resolve-bg"),
             layout: &self.resolve_bgl,
             entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.uniform_buf.as_entire_binding(),
-                },
+                wgpu::BindGroupEntry { binding: 0, resource: self.uniform_buf.as_entire_binding() },
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: wgpu::BindingResource::TextureView(&targets.g_pos_t_view),
                 },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&targets.g_ids_view),
-                },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&targets.g_ids_view) },
                 wgpu::BindGroupEntry {
                     binding: 3,
                     resource: wgpu::BindingResource::TextureView(&targets.g_norm_mot_view),
@@ -2003,10 +2183,7 @@ impl Renderer {
                     binding: 6,
                     resource: wgpu::BindingResource::TextureView(&targets.albedo_rough_view),
                 },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: self.cells_buf.as_entire_binding(),
-                },
+                wgpu::BindGroupEntry { binding: 7, resource: self.cells_buf.as_entire_binding() },
             ],
         });
         {
@@ -2028,11 +2205,8 @@ impl Renderer {
         }
 
         // Pass 4: Multi-Vendor Upscaler (NVIDIA DLSS / Apple Metal TSR / AMD FSR-TSR + RCAS)
-        let eff_upscale_mode = if self.config.debug_view != DebugView::None {
-            UpscaleMode::Bilinear
-        } else {
-            self.config.upscale_mode
-        };
+        let eff_upscale_mode =
+            if self.config.debug_view != DebugView::None { UpscaleMode::Bilinear } else { self.config.upscale_mode };
         let upscaled_hdr_view = self.upscaler.upscale_view(
             device,
             queue,
@@ -2060,45 +2234,20 @@ impl Renderer {
             PostProfile::RetroCamcorder => 2.0,
             PostProfile::HighContrastSciFi => 3.0,
         };
-        let is_srgb_surface = if self.target_format.is_srgb() {
-            1.0
-        } else {
-            0.0
-        };
+        let is_srgb_surface = if self.target_format.is_srgb() { 1.0 } else { 0.0 };
         let post_u = PostUniforms {
-            size_time_exp: [
-                out_sz.0 as f32,
-                out_sz.1 as f32,
-                scene.post.time,
-                scene.post.exposure,
-            ],
+            size_time_exp: [out_sz.0 as f32, out_sz.1 as f32, scene.post.time, scene.post.exposure],
             effects: [
-                if self.config.debug_view == DebugView::None {
-                    scene.post.bloom_intensity
-                } else {
-                    0.0
-                },
+                if self.config.debug_view == DebugView::None { scene.post.bloom_intensity } else { 0.0 },
                 scene.post.glitch,
                 scene.post.threat,
                 scene.post.snow,
             ],
             flags: [
-                if self.config.debug_view == DebugView::None {
-                    profile_code
-                } else {
-                    0.0
-                },
+                if self.config.debug_view == DebugView::None { profile_code } else { 0.0 },
                 is_srgb_surface,
-                if self.config.debug_view == DebugView::None {
-                    scene.post.vignette
-                } else {
-                    0.0
-                },
-                if self.config.debug_view != DebugView::None {
-                    1.0
-                } else {
-                    0.0
-                },
+                if self.config.debug_view == DebugView::None { scene.post.vignette } else { 0.0 },
+                if self.config.debug_view != DebugView::None { 1.0 } else { 0.0 },
             ],
         };
         queue.write_buffer(&self.post_uniform_buf, 0, bytemuck::bytes_of(&post_u));
@@ -2107,26 +2256,14 @@ impl Renderer {
             label: Some("manifold-bloom-bg"),
             layout: &self.post_bgl,
             entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.post_uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(upscaled_hdr_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(upscaled_hdr_view),
-                },
+                wgpu::BindGroupEntry { binding: 0, resource: self.post_uniform_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(upscaled_hdr_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(upscaled_hdr_view) },
                 wgpu::BindGroupEntry {
                     binding: 3,
                     resource: wgpu::BindingResource::TextureView(&targets.hud_tex_view),
                 },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
-                },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.linear_sampler) },
             ],
         });
         {
@@ -2147,14 +2284,8 @@ impl Renderer {
             label: Some("manifold-present-bg"),
             layout: &self.post_bgl,
             entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.post_uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(upscaled_hdr_view),
-                },
+                wgpu::BindGroupEntry { binding: 0, resource: self.post_uniform_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(upscaled_hdr_view) },
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: wgpu::BindingResource::TextureView(&targets.bloom_tex_view),
@@ -2163,10 +2294,7 @@ impl Renderer {
                     binding: 3,
                     resource: wgpu::BindingResource::TextureView(&targets.hud_tex_view),
                 },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
-                },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.linear_sampler) },
             ],
         });
         {
@@ -2209,11 +2337,7 @@ impl Renderer {
 
         let out_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("manifold-headless-rgba8"),
-            size: wgpu::Extent3d {
-                width: out_w,
-                height: out_h,
-                depth_or_array_layers: 1,
-            },
+            size: wgpu::Extent3d { width: out_w, height: out_h, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -2231,9 +2355,8 @@ impl Renderer {
             mapped_at_creation: false,
         });
 
-        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("manifold-headless-enc"),
-        });
+        let mut enc =
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("manifold-headless-enc") });
         self.render_frame(device, queue, &mut enc, &out_view, scene);
         enc.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
@@ -2250,19 +2373,13 @@ impl Renderer {
                     rows_per_image: Some(out_h),
                 },
             },
-            wgpu::Extent3d {
-                width: out_w,
-                height: out_h,
-                depth_or_array_layers: 1,
-            },
+            wgpu::Extent3d { width: out_w, height: out_h, depth_or_array_layers: 1 },
         );
         queue.submit([enc.finish()]);
 
         let slice = stage.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
-        device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .expect("poll headless GPU render");
+        device.poll(wgpu::PollType::wait_indefinitely()).expect("poll headless GPU render");
         let mapped = slice.get_mapped_range().expect(READBACK_FAILED);
         let mut rgba = Vec::with_capacity((out_w * out_h * 4) as usize);
         for py in 0..out_h {
@@ -2287,12 +2404,7 @@ impl Renderer {
         self.config.upscale_mode = UpscaleMode::Bilinear;
         self.config.debug_view = DebugView::CellId;
 
-        let scene = FrameScene {
-            world: Some(world),
-            camera,
-            reset_history: true,
-            ..FrameScene::default()
-        };
+        let scene = FrameScene { world: Some(world), camera, reset_history: true, ..FrameScene::default() };
         let _ = self.render_to_rgba8(device, queue, &scene);
         self.config.upscale_mode = saved_mode;
         self.config.debug_view = saved_dbg;
@@ -2316,9 +2428,7 @@ impl Renderer {
             mapped_at_creation: false,
         });
 
-        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("parity-copy"),
-        });
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("parity-copy") });
         enc.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &targets.g_pos_t,
@@ -2334,11 +2444,7 @@ impl Renderer {
                     rows_per_image: Some(rh),
                 },
             },
-            wgpu::Extent3d {
-                width: rw,
-                height: rh,
-                depth_or_array_layers: 1,
-            },
+            wgpu::Extent3d { width: rw, height: rh, depth_or_array_layers: 1 },
         );
         enc.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
@@ -2355,19 +2461,13 @@ impl Renderer {
                     rows_per_image: Some(rh),
                 },
             },
-            wgpu::Extent3d {
-                width: rw,
-                height: rh,
-                depth_or_array_layers: 1,
-            },
+            wgpu::Extent3d { width: rw, height: rh, depth_or_array_layers: 1 },
         );
         queue.submit([enc.finish()]);
 
         pos_stage.slice(..).map_async(wgpu::MapMode::Read, |_| {});
         ids_stage.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-        device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .expect("poll parity");
+        device.poll(wgpu::PollType::wait_indefinitely()).expect("poll parity");
 
         let pos_map = pos_stage.slice(..).get_mapped_range().expect(READBACK_FAILED);
         let ids_map = ids_stage.slice(..).get_mapped_range().expect(READBACK_FAILED);
@@ -2414,11 +2514,7 @@ impl Renderer {
             height: rh,
             total_pixels: total,
             matching_pixels: exact_matches,
-            agreement_ratio: if total > 0 {
-                exact_matches as f64 / total as f64
-            } else {
-                1.0
-            },
+            agreement_ratio: if total > 0 { exact_matches as f64 / total as f64 } else { 1.0 },
             max_matched_distance_error: max_dist_diff,
         }
     }
@@ -2503,11 +2599,7 @@ fn tex_uint_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
 }
 
 fn color_target(format: wgpu::TextureFormat) -> wgpu::ColorTargetState {
-    wgpu::ColorTargetState {
-        format,
-        blend: None,
-        write_mask: wgpu::ColorWrites::ALL,
-    }
+    wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL }
 }
 
 fn clear_att(view: &wgpu::TextureView) -> wgpu::RenderPassColorAttachment<'_> {
@@ -2515,10 +2607,7 @@ fn clear_att(view: &wgpu::TextureView) -> wgpu::RenderPassColorAttachment<'_> {
         view,
         depth_slice: None,
         resolve_target: None,
-        ops: wgpu::Operations {
-            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-            store: wgpu::StoreOp::Store,
-        },
+        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
     }
 }
 
@@ -2531,10 +2620,7 @@ fn create_storage_buf(device: &wgpu::Device, label: &str, bytes: &[u8]) -> wgpu:
         mapped_at_creation: true,
     });
     {
-        let mut view = buf
-            .slice(..bytes.len() as u64)
-            .get_mapped_range_mut()
-            .expect("map storage buffer");
+        let mut view = buf.slice(..bytes.len() as u64).get_mapped_range_mut().expect("map storage buffer");
         view.copy_from_slice(bytes);
     }
     buf.unmap();
@@ -2616,8 +2702,7 @@ fn pack_dynamic_lights_in_order(
             && (dl.cell as usize) < w.len()
         {
             let depth = (dl.radius.ceil() as u32).clamp(1, 3);
-            let unfolded =
-                manifold_core::topo::unfold(w, dl.cell, depth, 24, manifold_core::topo::pass_sight);
+            let unfolded = manifold_core::topo::unfold(w, dl.cell, depth, 24, manifold_core::topo::pass_sight);
             for u in unfolded {
                 let inv = u.to_root.inverse();
                 let lp = inv.point([dl.pos[0], dl.pos[1]]);
@@ -2681,6 +2766,17 @@ fn mesh_inst_lower_bound(insts: &[GpuMeshInst], cell: u32) -> usize {
     lo
 }
 
+/// Most elements of `T` one storage-buffer binding of `device` can hold (its
+/// `max_storage_buffer_binding_size`, and `max_buffer_size`, over the element size).
+fn storage_max_elems<T>(device: &wgpu::Device) -> usize {
+    let limits = device.limits();
+    let bytes = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
+    usize::try_from(bytes / std::mem::size_of::<T>() as u64).unwrap_or(usize::MAX)
+}
+
+/// Write `data` to the storage buffer `buf` (bound whole), growing it by doubling when it is too
+/// small, but never past `max_elems` elements (from [`storage_max_elems`]): at most the first
+/// `max_elems` elements are uploaded, so a caller that must not be truncated checks first.
 fn upload_dynamic_storage<T: Pod>(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -2688,7 +2784,10 @@ fn upload_dynamic_storage<T: Pod>(
     buf: &mut wgpu::Buffer,
     cap: &mut usize,
     data: &[T],
+    max_elems: usize,
 ) {
+    let max_elems = max_elems.max(1);
+    let data = &data[..data.len().min(max_elems)];
     if data.is_empty() {
         return;
     }
@@ -2697,6 +2796,7 @@ fn upload_dynamic_storage<T: Pod>(
         while new_cap < data.len() {
             new_cap = new_cap.saturating_mul(2);
         }
+        let new_cap = new_cap.min(max_elems);
         *buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label),
             size: (new_cap * std::mem::size_of::<T>()).max(16) as u64,
@@ -2718,11 +2818,7 @@ fn upload_rgba_tex(
 ) -> wgpu::TextureView {
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
-        size: wgpu::Extent3d {
-            width: w,
-            height: h,
-            depth_or_array_layers: 1,
-        },
+        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -2738,16 +2834,8 @@ fn upload_rgba_tex(
             aspect: wgpu::TextureAspect::All,
         },
         rgba,
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(w * 4),
-            rows_per_image: Some(h),
-        },
-        wgpu::Extent3d {
-            width: w,
-            height: h,
-            depth_or_array_layers: 1,
-        },
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) },
+        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
     );
     tex.create_view(&wgpu::TextureViewDescriptor::default())
 }
@@ -2764,20 +2852,78 @@ fn clamp_layer_count(requested: usize, max_layers: u32) -> usize {
 
 /// Like [`clamp_layer_count`] but keeps whole albedo/normal/ORM triples.
 fn clamp_custom_pbr_layer_count(requested: usize, max_layers: u32) -> usize {
-    if requested <= max_layers as usize {
-        requested
-    } else {
-        (max_layers as usize / 3) * 3
-    }
+    if requested <= max_layers as usize { requested } else { (max_layers as usize / 3) * 3 }
 }
 
-/// Disable (`u32::MAX`) every custom PBR slot whose three layers are not all below `kept_layers`.
-fn custom_pbr_slots_within(slots: &[u32; 128], kept_layers: usize) -> [u32; 128] {
-    let mut out = *slots;
-    for s in out.iter_mut() {
-        if *s != u32::MAX && (*s as usize).saturating_add(3) > kept_layers {
-            *s = u32::MAX;
+/// How many of `requested` custom PBR layers this device keeps ([`clamp_custom_pbr_layer_count`]),
+/// with a warning when some are dropped.
+fn custom_pbr_layers_that_fit(device: &wgpu::Device, requested: usize) -> usize {
+    let max_layers = device.limits().max_texture_array_layers;
+    let keep = clamp_custom_pbr_layer_count(requested, max_layers);
+    if keep < requested {
+        eprintln!(
+            "manifold-render: warning: {requested} custom PBR layers ({} materials) exceed the device limit of \
+             {max_layers} texture-array layers; materials whose maps do not fit use their procedural look",
+            requested / 3
+        );
+    }
+    keep
+}
+
+/// Layers to allocate for `keep` custom PBR layers: rounded up to a multiple of 24 (eight slots)
+/// so a few more overrides fit without growing the array, at most the device's `max_layers` in
+/// whole triples, never fewer than `keep` (already within the device's limit) or 1.
+fn custom_pbr_capacity_for(keep: usize, max_layers: u32) -> u32 {
+    let whole_triples = (max_layers as usize / 3) * 3;
+    (keep.div_ceil(24) * 24).min(whole_triples).max(keep).max(1) as u32
+}
+
+/// The slot table (first 256 entries; the rest procedural) with every slot disabled
+/// (`u32::MAX`) whose three layers are not all below `kept_layers`.
+fn custom_pbr_slots_within(slots: &[u32], kept_layers: usize) -> [u32; 256] {
+    let mut out = [u32::MAX; 256];
+    for (o, &s) in out.iter_mut().zip(slots) {
+        if s != u32::MAX && (s as usize).saturating_add(3) <= kept_layers {
+            *o = s;
         }
+    }
+    out
+}
+
+/// Which of the first `layer_count` custom PBR layers hold colour (`true`: an enabled slot's
+/// base layer, its albedo) rather than data (the normal and ORM layers after it, and layers no
+/// slot names). Read from the slot table, since games may fill the layers in any order.
+fn custom_pbr_colour_layers(slots: &[u32], layer_count: usize) -> Vec<bool> {
+    let mut colour = vec![false; layer_count];
+    for &s in slots.iter().filter(|&&s| s != u32::MAX) {
+        if let Some(c) = colour.get_mut(s as usize) {
+            *c = true;
+        }
+    }
+    colour
+}
+
+/// Each enabled slot's override scale, checked with
+/// [`manifold_assets::starter::checked_override_scale`]: a value outside `[0.001, 1]` or not finite
+/// becomes 1.0, and the slots that had one are named in one warning. Disabled slots, and slots
+/// past the end of `scale`, get 1.0.
+fn checked_custom_pbr_scales(slots: &[u32; 256], scale: &[f32]) -> [f32; 256] {
+    let mut out = [1.0f32; 256];
+    let mut bad = Vec::new();
+    for (k, &s) in slots.iter().enumerate() {
+        if s == u32::MAX {
+            continue;
+        }
+        match manifold_assets::starter::checked_override_scale(scale.get(k).copied().unwrap_or(1.0)) {
+            Ok(v) => out[k] = v,
+            Err(e) => bad.push(format!("slot {k}: {e}")),
+        }
+    }
+    if !bad.is_empty() {
+        eprintln!(
+            "manifold-render: warning: material override scale must be in [0.001, 1]; using 1.0 for {}",
+            bad.join(", ")
+        );
     }
     out
 }
@@ -2785,11 +2931,7 @@ fn custom_pbr_slots_within(slots: &[u32; 128], kept_layers: usize) -> [u32; 128]
 /// Build a `MESH_TEX_SIZE`² RGBA8 texture array from `layers` (one white layer when empty).
 /// The caller must already have clamped `layers` to the device's array-layer limit. A layer with
 /// the wrong byte size is left white instead of failing validation.
-fn create_mesh_tex_array(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    layers: &[Vec<u8>],
-) -> wgpu::TextureView {
+fn create_mesh_tex_array(device: &wgpu::Device, queue: &wgpu::Queue, layers: &[Vec<u8>]) -> wgpu::TextureView {
     let (tex, view) = create_layer_array(device, layers.len().max(1) as u32);
     if layers.is_empty() {
         write_layers(queue, &tex, &[vec![255u8; (MESH_TEX_SIZE * MESH_TEX_SIZE * 4) as usize]], 0);
@@ -2814,11 +2956,7 @@ fn create_sized_layer_array(
 ) -> (wgpu::Texture, wgpu::TextureView) {
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
-        size: wgpu::Extent3d {
-            width: size,
-            height: size,
-            depth_or_array_layers: capacity.max(1),
-        },
+        size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: capacity.max(1) },
         mip_level_count: mips.max(1),
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -2863,11 +3001,7 @@ fn write_layers(queue: &wgpu::Queue, tex: &wgpu::Texture, layers: &[Vec<u8>], fi
                 bytes_per_row: Some(MESH_TEX_SIZE * 4),
                 rows_per_image: Some(MESH_TEX_SIZE),
             },
-            wgpu::Extent3d {
-                width: MESH_TEX_SIZE,
-                height: MESH_TEX_SIZE,
-                depth_or_array_layers: 1,
-            },
+            wgpu::Extent3d { width: MESH_TEX_SIZE, height: MESH_TEX_SIZE, depth_or_array_layers: 1 },
         );
     }
 }
@@ -2891,31 +3025,65 @@ fn write_mipped_layers(queue: &wgpu::Queue, tex: &wgpu::Texture, layers: &[Vec<u
             );
             &white
         };
-        let write = |level: u32, side: u32, bytes: &[u8]| {
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: tex,
-                    mip_level: level,
-                    origin: wgpu::Origin3d { x: 0, y: 0, z },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                bytes,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(side * 4),
-                    rows_per_image: Some(side),
-                },
-                wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
-            );
-        };
         // Fully transparent texels take their visible neighbours' colour on the GPU copy only
         // (filtering would blend their hidden colour into cutout edges); the mips are built from
         // that copy. The registry's layer, which the CPU twin and the exporter read, is unchanged.
         let bled = manifold_assets::mesh_texture::bleed_transparent_texels(data, size);
         let data = bled.as_deref().unwrap_or(data);
-        write(0, size, data);
+        write_layer_level(queue, tex, z, 0, size, data);
         for (k, level) in manifold_assets::mip_chain(data, size).iter().enumerate() {
-            write(k as u32 + 1, (size >> (k + 1)).max(1), level);
+            write_layer_level(queue, tex, z, k as u32 + 1, (size >> (k + 1)).max(1), level);
+        }
+    }
+}
+
+/// Write mip `level` (side `side`, RGBA8 `bytes`) of array layer `z` of `tex`.
+fn write_layer_level(queue: &wgpu::Queue, tex: &wgpu::Texture, z: u32, level: u32, side: u32, bytes: &[u8]) {
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: tex,
+            mip_level: level,
+            origin: wgpu::Origin3d { x: 0, y: 0, z },
+            aspect: wgpu::TextureAspect::All,
+        },
+        bytes,
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(side * 4), rows_per_image: Some(side) },
+        wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+    );
+}
+
+/// Write custom PBR override `layers` (each `size`² RGBA8) with their full mip chain into `tex`
+/// (created with every mip level of `size`), `layers[i]` at array layer `first + i`. Level 0 is
+/// the bytes as given; levels 1.. are plain 2x2 averages
+/// ([`manifold_assets::mesh_texture::mip_chain_unweighted`]): in linear light for a colour
+/// (albedo) layer (`kinds[i] == true`), byte by byte for data layers (normal, ORM), so neither
+/// alpha (the ORM map's alpha is the emission mask) nor transparent texels change other channels.
+/// A layer whose byte size is not `size`² RGBA8 is written white instead of failing validation.
+fn write_custom_pbr_layers(
+    queue: &wgpu::Queue,
+    tex: &wgpu::Texture,
+    layers: &[Vec<u8>],
+    kinds: &[bool],
+    first: u32,
+    size: u32,
+) {
+    let layer_bytes = (size * size * 4) as usize;
+    let white = vec![255u8; layer_bytes];
+    for (i, layer) in layers.iter().enumerate() {
+        let z = first + i as u32;
+        let data: &[u8] = if layer.len() == layer_bytes {
+            layer
+        } else {
+            eprintln!(
+                "manifold-render: warning: custom PBR texture layer {z} has {} bytes, expected {layer_bytes} ({size}x{size}); using white",
+                layer.len()
+            );
+            &white
+        };
+        write_layer_level(queue, tex, z, 0, size, data);
+        let colour = kinds.get(i).copied().unwrap_or(false);
+        for (k, level) in manifold_assets::mesh_texture::mip_chain_unweighted(data, size, colour).iter().enumerate() {
+            write_layer_level(queue, tex, z, k as u32 + 1, (size >> (k + 1)).max(1), level);
         }
     }
 }
@@ -2967,7 +3135,12 @@ fn empty_large_tex_array(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::Te
 }
 
 /// An empty mipmapped `size`² mesh texture array for `capacity` layers.
-fn create_mesh_layer_array(device: &wgpu::Device, label: &str, size: u32, capacity: u32) -> (wgpu::Texture, wgpu::TextureView) {
+fn create_mesh_layer_array(
+    device: &wgpu::Device,
+    label: &str,
+    size: u32,
+    capacity: u32,
+) -> (wgpu::Texture, wgpu::TextureView) {
     create_sized_layer_array(device, label, size, capacity, manifold_assets::mip_level_count(size))
 }
 
@@ -2983,11 +3156,21 @@ fn grown_mesh_layer_array(
     capacity: u32,
 ) -> (wgpu::Texture, wgpu::TextureView) {
     let (tex, view) = create_mesh_layer_array(device, label, size, capacity.max(count));
-    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("manifold-mesh-tex-grow") });
+    let mut enc =
+        device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("manifold-mesh-tex-grow") });
     for level in 0..manifold_assets::mip_level_count(size).min(old.mip_level_count()) {
         let side = (size >> level).max(1);
-        let at = |texture| wgpu::TexelCopyTextureInfo { texture, mip_level: level, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All };
-        enc.copy_texture_to_texture(at(old), at(&tex), wgpu::Extent3d { width: side, height: side, depth_or_array_layers: count });
+        let at = |texture| wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: level,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        };
+        enc.copy_texture_to_texture(
+            at(old),
+            at(&tex),
+            wgpu::Extent3d { width: side, height: side, depth_or_array_layers: count },
+        );
     }
     queue.submit([enc.finish()]);
     (tex, view)
@@ -3026,9 +3209,7 @@ mod tests {
     #[test]
     fn dynamic_lights_are_packed_whole_or_not_at_all() {
         let (world, room) = grid_world(8, 8);
-        let lights: Vec<DynamicLightInput> = (0..40)
-            .map(|k| light_at(room.at(k % 8, (k / 8) % 8), 2.5))
-            .collect();
+        let lights: Vec<DynamicLightInput> = (0..40).map(|k| light_at(room.at(k % 8, (k / 8) % 8), 2.5)).collect();
         let mut out = Vec::new();
         let dropped = pack_dynamic_lights(Some(&world), None, &lights, &mut out);
         assert!(out.len() <= MAX_GPU_DYN_LIGHTS);
@@ -3061,16 +3242,12 @@ mod tests {
         // `intensity` tags each light with its cell's x so the kept set can be read back.
         let lights: Vec<DynamicLightInput> = (0..80u32)
             .rev()
-            .map(|k| DynamicLightInput {
-                intensity: 1.0 + (k / 2) as f32,
-                ..light_at(room.at(k / 2, 0), 2.4)
-            })
+            .map(|k| DynamicLightInput { intensity: 1.0 + (k / 2) as f32, ..light_at(room.at(k / 2, 0), 2.4) })
             .collect();
         let mut out = Vec::new();
         let dropped = pack_dynamic_lights(Some(&world), Some(room.at(0, 0)), &lights, &mut out);
         assert!(dropped > 0);
-        let kept_x: std::collections::BTreeSet<u32> =
-            out.iter().map(|g| (g.color_intensity[3] - 1.0) as u32).collect();
+        let kept_x: std::collections::BTreeSet<u32> = out.iter().map(|g| (g.color_intensity[3] - 1.0) as u32).collect();
         let max_kept = *kept_x.last().unwrap();
         // Kept lights are exactly the nearest ones: x = 0..=max_kept with no gaps, far ones dropped.
         assert_eq!(kept_x, (0..=max_kept).collect());
@@ -3141,7 +3318,22 @@ mod tests {
         assert_eq!(kept[9], u32::MAX);
         assert_eq!(kept[127], u32::MAX);
         assert_eq!(kept[1], u32::MAX);
-        assert_eq!(custom_pbr_slots_within(&slots, 384), slots);
+        let kept = custom_pbr_slots_within(&slots, 384);
+        assert_eq!(&kept[..128], &slots[..]);
+        assert!(kept[128..].iter().all(|&s| s == u32::MAX));
+    }
+
+    #[test]
+    fn custom_pbr_array_has_room_for_whole_groups_of_eight_slots() {
+        assert_eq!(custom_pbr_capacity_for(0, 2048), 1);
+        assert_eq!(custom_pbr_capacity_for(3, 2048), 24);
+        assert_eq!(custom_pbr_capacity_for(24, 2048), 24);
+        assert_eq!(custom_pbr_capacity_for(27, 2048), 48);
+        assert_eq!(custom_pbr_capacity_for(384, 2048), 384);
+        // Baseline device: whole triples (255), and never below the kept layers.
+        assert_eq!(custom_pbr_capacity_for(250, 256), 255);
+        assert_eq!(custom_pbr_capacity_for(255, 256), 255);
+        assert_eq!(custom_pbr_capacity_for(256, 256), 256);
     }
 
     #[test]
@@ -3154,11 +3346,7 @@ mod tests {
         assert!(sorted.windows(2).all(|w| w[0].cell <= w[1].cell));
         for cell in 0..11u32 {
             let lo = mesh_inst_lower_bound(&sorted, cell);
-            let run: Vec<u32> = sorted[lo..]
-                .iter()
-                .take_while(|i| i.cell == cell)
-                .map(|i| i.meta[3])
-                .collect();
+            let run: Vec<u32> = sorted[lo..].iter().take_while(|i| i.cell == cell).map(|i| i.meta[3]).collect();
             let expect: Vec<u32> = src.iter().filter(|i| i.cell == cell).map(|i| i.meta[3]).collect();
             // Every instance of the cell is found, in original (stable) order.
             assert_eq!(run, expect, "cell {cell}");
@@ -3179,16 +3367,41 @@ mod tests {
             ..GpuMeshTri::zeroed()
         }]);
         let (root, count) = manifold_assets::append_bvh_to_frame(&mut frame, &bvh);
-        let mut tag = 0u16;
-        for k in 0..24u32 {
+        for (k, tag) in (0..24u32).zip(0u16..) {
             let cell = room.at(k % 4, (k / 4) % 2);
             let pose = manifold_core::world::Pose::new(cell, if k % 5 == 0 { 0.97 } else { 0.5 }, 0.5, 0.0);
             if k % 7 == 3 {
-                manifold_assets::place_view_model_instance(&mut frame, cell, [0.5, 0.5, 0.8], 0.0, manifold_assets::MeshTilt::NONE, false, 1.0, root, count, 0, bvh.aabb_min, bvh.aabb_max, tag);
+                manifold_assets::place_view_model_instance(
+                    &mut frame,
+                    cell,
+                    [0.5, 0.5, 0.8],
+                    0.0,
+                    manifold_assets::MeshTilt::NONE,
+                    false,
+                    1.0,
+                    root,
+                    count,
+                    0,
+                    bvh.aabb_min,
+                    bvh.aabb_max,
+                    tag,
+                );
             } else {
-                manifold_assets::place_bvh_instance_in_world(&mut frame, &world, root, count, 0, bvh.aabb_min, bvh.aabb_max, tag, pose, 0.0, 1.0, false);
+                manifold_assets::place_bvh_instance_in_world(
+                    &mut frame,
+                    &world,
+                    root,
+                    count,
+                    0,
+                    bvh.aabb_min,
+                    bvh.aabb_max,
+                    tag,
+                    pose,
+                    0.0,
+                    1.0,
+                    false,
+                );
             }
-            tag += 1;
         }
         assert!(frame.instances.windows(2).any(|w| w[0].cell > w[1].cell), "test input must be unsorted");
         let mut uploaded = Vec::new();
@@ -3202,7 +3415,9 @@ mod tests {
         // Same instances, same relative order within each (cell, kind) group.
         for cell in 0..world.len() as u32 {
             for want_vm in [true, false] {
-                let pick = |v: &[GpuMeshInst]| v.iter().filter(|i| i.cell == cell && vm(i) == want_vm).map(|i| i.meta[0]).collect::<Vec<_>>();
+                let pick = |v: &[GpuMeshInst]| {
+                    v.iter().filter(|i| i.cell == cell && vm(i) == want_vm).map(|i| i.meta[0]).collect::<Vec<_>>()
+                };
                 assert_eq!(pick(&uploaded), pick(&frame.instances));
             }
         }
@@ -3291,6 +3506,53 @@ mod tests {
     }
 
     #[test]
+    fn custom_pbr_uniform_matches_wgsl() {
+        let module = naga::front::wgsl::parse_str(&light_shader_source()).unwrap();
+        let mut layouter = naga::proc::Layouter::default();
+        layouter.update(module.to_ctx()).unwrap();
+        let (h, _) = module
+            .types
+            .iter()
+            .find(|(_, t)| t.name.as_deref() == Some("CustomPbrSlots"))
+            .expect("CustomPbrSlots in light.wgsl");
+        assert_eq!(layouter[h].size as usize, std::mem::size_of::<CustomPbrUniform>());
+        assert_eq!(std::mem::size_of::<CustomPbrUniform>(), 9216);
+        // Disabled slots: no emission, scale 1.0; enabled slots carry their scale, yzw = 0.
+        let mut slots = [u32::MAX; 256];
+        slots[3] = 0;
+        slots[200] = 3;
+        let mut scale = [0.25f32; 256];
+        scale[3] = 0.5;
+        let u = CustomPbrUniform::new(&slots, &[[1.0; 4]; 256], &scale);
+        assert_eq!((u.params[3], u.params[4]), ([0.5, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]));
+        assert_eq!((u.emissive[3], u.emissive[4]), ([1.0; 4], [0.0; 4]));
+        assert_eq!((u.slots[200], u.params[200], u.emissive[200]), (3, [0.25, 0.0, 0.0, 0.0], [1.0; 4]));
+        // Shorter tables (a 128-slot caller): the rest is procedural.
+        let u = CustomPbrUniform::new(&slots[..128], &[[1.0; 4]; 128], &[]);
+        assert_eq!((u.slots[3], u.params[3]), (0, [1.0, 0.0, 0.0, 0.0]));
+        assert!(u.slots[128..].iter().all(|&s| s == u32::MAX));
+        assert!(u.emissive[128..].iter().all(|e| *e == [0.0; 4]));
+    }
+
+    #[test]
+    fn colour_layers_follow_the_slot_table() {
+        // Slot 0 at layer 3, slot 7 at layer 0, slot 9 past the kept layers; layers 6..8 unnamed.
+        let mut slots = [u32::MAX; 256];
+        slots[0] = 3;
+        slots[7] = 0;
+        slots[9] = 12;
+        let kinds = custom_pbr_colour_layers(&slots, 9);
+        assert_eq!(kinds, vec![true, false, false, true, false, false, false, false, false]);
+        assert!(custom_pbr_colour_layers(&[u32::MAX; 128], 0).is_empty());
+        // Scales: enabled slots checked (out of range or NaN -> 1.0), disabled slots 1.0.
+        let mut scale = [0.5f32; 256];
+        scale[0] = 2.0;
+        scale[9] = f32::NAN;
+        let checked = checked_custom_pbr_scales(&slots, &scale);
+        assert_eq!((checked[0], checked[7], checked[9], checked[1]), (1.0, 0.5, 1.0, 1.0));
+    }
+
+    #[test]
     fn all_render_shaders_validate_with_naga() {
         for (name, src) in [
             ("gbuffer", gbuffer_shader_source()),
@@ -3298,15 +3560,11 @@ mod tests {
             ("resolve", resolve_shader_source()),
             ("post", post_shader_source().to_string()),
         ] {
-            let module = naga::front::wgsl::parse_str(&src)
-                .unwrap_or_else(|e| panic!("WGSL parse error in {name}:\n{e}"));
-            let mut validator = naga::valid::Validator::new(
-                naga::valid::ValidationFlags::all(),
-                naga::valid::Capabilities::empty(),
-            );
-            validator
-                .validate(&module)
-                .unwrap_or_else(|e| panic!("Naga validation error in {name}:\n{e:?}"));
+            let module =
+                naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("WGSL parse error in {name}:\n{e}"));
+            let mut validator =
+                naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty());
+            validator.validate(&module).unwrap_or_else(|e| panic!("Naga validation error in {name}:\n{e:?}"));
         }
     }
 

@@ -14,10 +14,7 @@ fn world() -> (World, Vec<CellId>) {
     let mut b = WorldBuilder::new();
     let r = b.euclidean_room(3, 3, 0.0, CEIL, mat::CONCRETE, mat::PLASTER, mat::CEIL_TILE, false, 1);
     let cells = (0..3).flat_map(|y| (0..3).map(move |x| (x, y))).map(|(x, y)| r.at(x, y)).collect();
-    let w = b.finish(LevelMeta {
-        spawn: Pose::new(r.at(0, 0), 0.5, 0.5, 0.0),
-        ..LevelMeta::default()
-    });
+    let w = b.finish(LevelMeta { spawn: Pose::new(r.at(0, 0), 0.5, 0.5, 0.0), ..LevelMeta::default() });
     (w, cells)
 }
 
@@ -52,7 +49,11 @@ fn the_default_particle_budget_fits_the_sprite_cap_and_particles_are_listed_last
     let n = s.particles.len();
     let others = sprites.len() - n;
     for (sp, p) in sprites[others..].iter().zip(&s.particles) {
-        assert_eq!((sp.cell, sp.pos[0], sp.pos[1]), (p.pose.cell, p.pose.x, p.pose.y), "particles must be the tail of the list");
+        assert_eq!(
+            (sp.cell, sp.pos[0], sp.pos[1]),
+            (p.pose.cell, p.pose.x, p.pose.y),
+            "particles must be the tail of the list"
+        );
     }
     assert!(others < MAX_SPRITES, "player and projectile sprites must fit before the cap");
     assert!(sprites[..others].iter().any(|sp| sp.owner == 0), "the player sprite is listed before the particles");
@@ -64,7 +65,18 @@ fn tinted_bursts_draw_the_same_random_numbers_and_carry_their_tint_to_the_sprite
     let mut plain = session(w.clone());
     let mut red = session(w);
     plain.spawn_particle_burst(cells[4], [0.5, 0.5, 0.6], sprite_kind::VFX_SPARK, 12, 1.5, 0.8, 0.5, 0.08, 1.6);
-    red.spawn_particle_burst_tinted(cells[4], [0.5, 0.5, 0.6], sprite_kind::VFX_SPARK, 12, 1.5, 0.8, 0.5, 0.08, 1.6, [0.9, 0.05, 0.05]);
+    red.spawn_particle_burst_tinted(
+        cells[4],
+        [0.5, 0.5, 0.6],
+        sprite_kind::VFX_SPARK,
+        12,
+        1.5,
+        0.8,
+        0.5,
+        0.08,
+        1.6,
+        [0.9, 0.05, 0.05],
+    );
     assert_eq!(plain.particles.len(), 12);
     for (a, b) in plain.particles.iter().zip(&red.particles) {
         assert_eq!((a.pose, a.z, a.vel, a.lifetime), (b.pose, b.z, b.vel, b.lifetime));
@@ -108,7 +120,10 @@ fn placed_decals_are_added_removed_cleared_and_bump_the_revision() {
     assert!(s.remove_decal(b));
     assert!(!s.remove_decal(b), "already removed");
     assert!(s.decals_revision() > r1);
-    assert_eq!(s.placed_decals().iter().map(|d| d.surface).collect::<Vec<_>>(), [DecalSurface::Floor, DecalSurface::Ceiling]);
+    assert_eq!(
+        s.placed_decals().iter().map(|d| d.surface).collect::<Vec<_>>(),
+        [DecalSurface::Floor, DecalSurface::Ceiling]
+    );
     // Nothing moves on a step, so the revision stays and the renderer does not re-upload.
     let r2 = s.decals_revision();
     s.step(&PlayerInput::default(), DT);
@@ -209,7 +224,11 @@ fn stamping_at_a_ray_hit_picks_the_floor_ceiling_or_the_right_wall_and_its_coord
                 [along, p[2] - s.world.cell(hit.cell).floor.at(p[0], p[1])]
             }
         };
-        assert!((d.pos[0] - expect[0]).abs() < 1e-4 && (d.pos[1] - expect[1]).abs() < 1e-4, "{want:?}: {:?} vs {expect:?}", d.pos);
+        assert!(
+            (d.pos[0] - expect[0]).abs() < 1e-4 && (d.pos[1] - expect[1]).abs() < 1e-4,
+            "{want:?}: {:?} vs {expect:?}",
+            d.pos
+        );
     }
     // The same through the projectile event's position and normal.
     assert!(s.stamp_decal(start, [0.5, 0.5, 0.0], [0.0, 0.0, 1.0], &stamp).is_some());

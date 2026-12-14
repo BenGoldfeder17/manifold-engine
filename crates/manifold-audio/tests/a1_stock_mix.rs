@@ -61,7 +61,7 @@ fn run_stock_scenario(ac: &mut AudioCenter, secs: f32) -> Vec<f32> {
         let t = frame as f32 / sr as f32;
         ac.ambient_hum_gain = if t < 7.5 { 0.012 } else { 0.045 };
         ac.update_threat_mix(threat_at(t));
-        if game_frame % 24 == 0 {
+        if game_frame.is_multiple_of(24) {
             ac.trigger(SoundCue {
                 kind: SoundKind::Footstep(if t < 6.0 { mat::CONCRETE } else { mat::CARPET }),
                 pan: 0.0,
@@ -158,10 +158,7 @@ fn compare_with_baseline(name: &str, samples: &[f32]) {
         );
         return;
     };
-    let before: Vec<f32> = raw
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        .collect();
+    let before: Vec<f32> = raw.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
     assert_eq!(before.len(), samples.len(), "{name}: length differs from the baseline");
     let mut differing = 0usize;
     let mut max_diff = 0.0f32;

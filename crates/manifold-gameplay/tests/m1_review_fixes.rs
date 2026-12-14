@@ -7,22 +7,21 @@
 use std::collections::BTreeSet;
 
 use manifold_assets::AssetRegistry;
+use manifold_core::blueprint::LevelBlueprint;
 use manifold_core::builder::WorldBuilder;
 use manifold_core::consts::mat;
-use manifold_core::blueprint::LevelBlueprint;
 use manifold_core::view::{GameStatus, PostProfile};
 use manifold_core::world::{
-    ActorPhysicsDef, ActorSpawnDef, DialogueChoiceDef, DialogueNodeDef, EventRuleDef,
-    ForceFieldDef, ForceFieldKind, LevelMeta,
-    NpcBehavior, NpcDisposition, NpcRole, NpcSpawnDef, NpcTuning, Pose, RuleAction,
-    RuleCondition, TriggerSpawnDef, World,
+    ActorPhysicsDef, ActorSpawnDef, DialogueChoiceDef, DialogueNodeDef, EventRuleDef, ForceFieldDef, ForceFieldKind,
+    LevelMeta, NpcBehavior, NpcDisposition, NpcRole, NpcSpawnDef, NpcTuning, Pose, RuleAction, RuleCondition,
+    TriggerSpawnDef, World,
+};
+use manifold_gameplay::{
+    Actor, GameEvent, GameSession, LevelDescriptor, LevelManager, LevelSource, PlayerInput, ViewModelMount,
+    ViewVisibility,
 };
 use manifold_physics::{DEFAULT_EXPLOSION_DAMAGE, DEFAULT_SPLASH_DAMAGE, Projectile};
 use manifold_ui::UiSettingsSnapshot;
-use manifold_gameplay::{
-    Actor, GameEvent, GameSession, LevelDescriptor, LevelManager, LevelSource, PlayerInput,
-    ViewModelMount, ViewVisibility,
-};
 
 const DT: f32 = 1.0 / 60.0;
 
@@ -80,6 +79,7 @@ fn actor_def(id: &str, pose: Pose, tag: Option<&str>) -> ActorSpawnDef {
         physics: ActorPhysicsDef::default(),
         pitch: 0.0,
         roll: 0.0,
+        ..ActorSpawnDef::default()
     }
 }
 
@@ -97,10 +97,7 @@ fn idle() -> PlayerInput {
 }
 
 fn talk() -> PlayerInput {
-    PlayerInput {
-        interact: true,
-        ..PlayerInput::default()
-    }
+    PlayerInput { interact: true, ..PlayerInput::default() }
 }
 
 /// Put player `i` down (0 HP, one step).
@@ -114,11 +111,15 @@ fn knock_down(s: &mut GameSession, i: usize) {
 /// A 4 x 3 room: a friendly NPC in cell 0, a medkit pickup in cell 11 (the far corner), player 0
 /// next to the medkit and the guest (player 1) next to the NPC.
 fn npc_and_medkit() -> GameSession {
-    let (world, r) = open_room(4, 3, LevelMeta {
-        npcs: vec![npc_def("guide", Pose::new(0, 0.5, 0.5, 0.0), Vec::new())],
-        actors: vec![actor_def("medkit", Pose::new(11, 0.6, 0.5, 0.0), Some("pickup"))],
-        ..LevelMeta::default()
-    });
+    let (world, r) = open_room(
+        4,
+        3,
+        LevelMeta {
+            npcs: vec![npc_def("guide", Pose::new(0, 0.5, 0.5, 0.0), Vec::new())],
+            actors: vec![actor_def("medkit", Pose::new(11, 0.6, 0.5, 0.0), Some("pickup"))],
+            ..LevelMeta::default()
+        },
+    );
     assert_eq!(r.at(3, 2), 11);
     let mut s = session(world);
     place(&mut s, 0, Pose::new(r.at(3, 2), 0.2, 0.5, 0.0));
@@ -185,9 +186,7 @@ fn hall_manager() -> LevelManager {
         music_track: None,
         ambience_track: None,
         next_level: None,
-        source: LevelSource::InlineBlueprint(Box::new(
-            LevelBlueprint::from_toml_str(HALL).expect("hall blueprint"),
-        )),
+        source: LevelSource::InlineBlueprint(Box::new(LevelBlueprint::from_toml_str(HALL).expect("hall blueprint"))),
     };
     let mut mgr = LevelManager::from_descriptors("Test", AssetRegistry::builtin_starter(), vec![desc], None, false)
         .expect("manager");
@@ -291,29 +290,27 @@ fn a_single_player_snapshot_taken_at_0_hp_restores_at_full_health() {
 // ---- Finding 3: rule actions act on the player who triggered them --------------------------------
 
 fn rule(id: &str, when: RuleCondition, actions: Vec<RuleAction>) -> EventRuleDef {
-    EventRuleDef {
-        id: id.into(),
-        once: false,
-        when,
-        require_item: None,
-        actions,
-    }
+    EventRuleDef { id: id.into(), once: false, when, require_item: None, actions }
 }
 
 #[test]
 fn a_shrine_used_by_a_guest_heals_the_guest_and_shows_the_guest_the_text() {
-    let (world, r) = open_room(4, 3, LevelMeta {
-        actors: vec![actor_def("shrine", Pose::new(0, 0.6, 0.5, 0.0), None)],
-        rules: vec![rule(
-            "bless",
-            RuleCondition::OnActorInteracted { actor_id: "shrine".into() },
-            vec![
-                RuleAction::HealPlayer { amount: 40.0 },
-                RuleAction::ShowDialogue { speaker: "Shrine".into(), text: "Rest.".into() },
-            ],
-        )],
-        ..LevelMeta::default()
-    });
+    let (world, r) = open_room(
+        4,
+        3,
+        LevelMeta {
+            actors: vec![actor_def("shrine", Pose::new(0, 0.6, 0.5, 0.0), None)],
+            rules: vec![rule(
+                "bless",
+                RuleCondition::OnActorInteracted { actor_id: "shrine".into() },
+                vec![
+                    RuleAction::HealPlayer { amount: 40.0 },
+                    RuleAction::ShowDialogue { speaker: "Shrine".into(), text: "Rest.".into() },
+                ],
+            )],
+            ..LevelMeta::default()
+        },
+    );
     let mut s = session(world);
     place(&mut s, 0, Pose::new(r.at(3, 2), 0.5, 0.5, 0.0));
     s.add_guest(Pose::new(r.at(0, 0), 0.2, 0.5, 0.0)).unwrap();
@@ -342,15 +339,19 @@ fn sage_session() -> GameSession {
             ],
         }],
     };
-    let (world, r) = open_room(4, 3, LevelMeta {
-        npcs: vec![npc_def("sage", Pose::new(0, 0.5, 0.5, 0.0), vec![node])],
-        rules: vec![rule(
-            "toll",
-            RuleCondition::OnDialogueChoice { npc_id: "sage".into(), choice_label: "Bless me".into() },
-            vec![RuleAction::DamagePlayer { amount: 5.0 }],
-        )],
-        ..LevelMeta::default()
-    });
+    let (world, r) = open_room(
+        4,
+        3,
+        LevelMeta {
+            npcs: vec![npc_def("sage", Pose::new(0, 0.5, 0.5, 0.0), vec![node])],
+            rules: vec![rule(
+                "toll",
+                RuleCondition::OnDialogueChoice { npc_id: "sage".into(), choice_label: "Bless me".into() },
+                vec![RuleAction::DamagePlayer { amount: 5.0 }],
+            )],
+            ..LevelMeta::default()
+        },
+    );
     let mut s = session(world);
     place(&mut s, 0, Pose::new(r.at(3, 2), 0.5, 0.5, 0.0));
     s.add_guest(Pose::new(r.at(0, 0), 0.9, 0.5, 0.0)).unwrap();
@@ -426,19 +427,23 @@ fn two_players_throwing_on_the_same_frame_throw_two_orbs() {
 
 #[test]
 fn two_players_on_one_jump_pad_are_both_launched() {
-    let (world, _) = open_room(3, 3, LevelMeta {
-        force_fields: vec![ForceFieldDef {
-            id: "pad".into(),
-            kind: ForceFieldKind::JumpPad,
-            cell: 0,
-            pos: [0.5, 0.5, 0.0],
-            radius: 0.5,
-            height: 0.3,
-            strength: 8.0,
-            direction: [0.0, 0.0, 1.0],
-        }],
-        ..LevelMeta::default()
-    });
+    let (world, _) = open_room(
+        3,
+        3,
+        LevelMeta {
+            force_fields: vec![ForceFieldDef {
+                id: "pad".into(),
+                kind: ForceFieldKind::JumpPad,
+                cell: 0,
+                pos: [0.5, 0.5, 0.0],
+                radius: 0.5,
+                height: 0.3,
+                strength: 8.0,
+                direction: [0.0, 0.0, 1.0],
+            }],
+            ..LevelMeta::default()
+        },
+    );
     let mut s = session(world);
     place(&mut s, 0, Pose::new(0, 0.4, 0.5, 0.0));
     s.add_guest(Pose::new(0, 0.6, 0.5, 0.0)).unwrap();
@@ -462,15 +467,19 @@ fn removing_a_guest_renumbers_view_models_visibility_and_followers() {
         behavior: NpcBehavior::FollowPlayer,
         ..npc_def(id, Pose::new(cell, 0.5, 0.5, 0.0), Vec::new())
     };
-    let (world, r) = open_room(4, 3, LevelMeta {
-        actors: vec![
-            actor_def("only_p2", Pose::new(5, 0.5, 0.5, 0.0), None),
-            actor_def("hidden_from_p1", Pose::new(6, 0.5, 0.5, 0.0), None),
-            actor_def("hidden_from_p2", Pose::new(7, 0.5, 0.5, 0.0), None),
-        ],
-        npcs: vec![follower("follows_p1", 8), follower("follows_p2", 9)],
-        ..LevelMeta::default()
-    });
+    let (world, r) = open_room(
+        4,
+        3,
+        LevelMeta {
+            actors: vec![
+                actor_def("only_p2", Pose::new(5, 0.5, 0.5, 0.0), None),
+                actor_def("hidden_from_p1", Pose::new(6, 0.5, 0.5, 0.0), None),
+                actor_def("hidden_from_p2", Pose::new(7, 0.5, 0.5, 0.0), None),
+            ],
+            npcs: vec![follower("follows_p1", 8), follower("follows_p2", 9)],
+            ..LevelMeta::default()
+        },
+    );
     let mut s = session(world);
     s.add_guest(Pose::new(r.at(1, 0), 0.5, 0.5, 0.0)).unwrap();
     s.add_guest(Pose::new(r.at(2, 0), 0.5, 0.5, 0.0)).unwrap();
@@ -548,10 +557,14 @@ fn hitmarkers(s: &mut GameSession, frames: usize) -> [f32; 2] {
 
 #[test]
 fn a_guests_hit_flashes_only_the_guests_hit_marker() {
-    let (world, r) = open_room(6, 3, LevelMeta {
-        actors: vec![actor_def("target", Pose::new(r_at(6, 4, 1), 0.5, 0.5, 0.0), None)],
-        ..LevelMeta::default()
-    });
+    let (world, r) = open_room(
+        6,
+        3,
+        LevelMeta {
+            actors: vec![actor_def("target", Pose::new(r_at(6, 4, 1), 0.5, 0.5, 0.0), None)],
+            ..LevelMeta::default()
+        },
+    );
     let mut s = session(world);
     place(&mut s, 0, Pose::new(r.at(0, 2), 0.5, 0.5, 0.0));
     s.add_guest(Pose::new(r.at(0, 0), 0.5, 0.5, 0.0)).unwrap();
@@ -573,17 +586,21 @@ fn r_at(w: u32, x: u32, y: u32) -> u32 {
 
 #[test]
 fn a_down_player_does_not_count_inside_a_trigger() {
-    let (world, r) = open_room(4, 3, LevelMeta {
-        triggers: vec![TriggerSpawnDef {
-            id: "plate".into(),
-            cell: r_at(4, 2, 1),
-            pos: [0.5, 0.5],
-            radius: 0.4,
-            once: false,
-            event_tag: String::new(),
-        }],
-        ..LevelMeta::default()
-    });
+    let (world, r) = open_room(
+        4,
+        3,
+        LevelMeta {
+            triggers: vec![TriggerSpawnDef {
+                id: "plate".into(),
+                cell: r_at(4, 2, 1),
+                pos: [0.5, 0.5],
+                radius: 0.4,
+                once: false,
+                event_tag: String::new(),
+            }],
+            ..LevelMeta::default()
+        },
+    );
     let mut s = session(world);
     s.add_guest(Pose::new(r.at(0, 2), 0.5, 0.5, 0.0)).unwrap();
     knock_down(&mut s, 1);
@@ -598,10 +615,14 @@ fn a_down_player_does_not_count_inside_a_trigger() {
 
 #[test]
 fn a_down_player_does_not_push_props() {
-    let (world, r) = open_room(4, 3, LevelMeta {
-        actors: vec![actor_def("crate", Pose::new(r_at(4, 2, 1), 0.5, 0.5, 0.0), None)],
-        ..LevelMeta::default()
-    });
+    let (world, r) = open_room(
+        4,
+        3,
+        LevelMeta {
+            actors: vec![actor_def("crate", Pose::new(r_at(4, 2, 1), 0.5, 0.5, 0.0), None)],
+            ..LevelMeta::default()
+        },
+    );
     let mut s = session(world);
     s.add_guest(Pose::new(r.at(0, 2), 0.5, 0.5, 0.0)).unwrap();
     knock_down(&mut s, 1);

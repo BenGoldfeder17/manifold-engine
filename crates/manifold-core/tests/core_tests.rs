@@ -1,16 +1,15 @@
 use manifold_core::blueprint::{
-    CardinalSide, ConnectionBlueprint, ExitBlueprint, LevelBlueprint, RoomBlueprint,
-    RoomPoseBlueprint,
+    CardinalSide, ConnectionBlueprint, ExitBlueprint, LevelBlueprint, RoomBlueprint, RoomPoseBlueprint,
 };
 use manifold_core::consts::{BODY_H, BODY_R, CEIL, mat};
 use manifold_core::{
-    Body, EdgeKind, EuclideanEmbedding, GeometryMode, GpuCell, LevelMeta, Pose, Surf, WorldBuilder,
-    march, try_move, validate, vertex_ring,
+    Body, EdgeKind, EuclideanEmbedding, GeometryMode, GpuCell, LevelMeta, Pose, Surf, WorldBuilder, march, try_move,
+    validate, vertex_ring,
 };
 
 #[test]
-fn gpu_cell_layout_is_192_bytes() {
-    assert_eq!(std::mem::size_of::<GpuCell>(), 192);
+fn gpu_cell_layout_is_208_bytes() {
+    assert_eq!(std::mem::size_of::<GpuCell>(), 208);
 }
 
 #[test]
@@ -34,17 +33,7 @@ fn main() {
 #[test]
 fn euclidean_grid_validates_and_maps_world_meters() {
     let mut b = WorldBuilder::new();
-    let room = b.euclidean_room(
-        4,
-        3,
-        0.0,
-        CEIL,
-        mat::WHITE_TILE,
-        mat::PLASTER,
-        mat::SKY,
-        true,
-        0,
-    );
+    let room = b.euclidean_room(4, 3, 0.0, CEIL, mat::WHITE_TILE, mat::PLASTER, mat::SKY, true, 0);
     b.set_kind(room.at(3, 2), 0, EdgeKind::Exit);
     let meta = LevelMeta {
         name: "Euclidean Courtyard".into(),
@@ -61,9 +50,7 @@ fn euclidean_grid_validates_and_maps_world_meters() {
 
     let emb = EuclideanEmbedding::from_world(&world, room.at(0, 0));
     assert!(emb.is_strictly_euclidean);
-    let p_m = emb
-        .pose_to_meters(&Pose::new(room.at(2, 1), 0.5, 0.5, 0.0), 0.0)
-        .unwrap();
+    let p_m = emb.pose_to_meters(&Pose::new(room.at(2, 1), 0.5, 0.5, 0.0), 0.0).unwrap();
     assert!((p_m[0] - 5.0).abs() < 1e-3 && (p_m[1] - 3.0).abs() < 1e-3);
 
     let roundtrip = emb.meters_to_pose(&world, p_m, 0.0).unwrap();
@@ -109,10 +96,7 @@ fn five_right_turns_cone_pillar_is_non_euclidean_and_walkable() {
 
     // Walk around the central pillar making 5 explicit 90-degree right turns:
     // 4 right turns land in cell 4; the 5th right turn returns to cell 0!
-    let body = Body {
-        radius: BODY_R,
-        height: BODY_H,
-    };
+    let body = Body { radius: BODY_R, height: BODY_H };
     let mut cell = cells[0];
     let mut pos = [0.55f32, 0.55f32];
     let mut dir = [0.0f32, -1.0f32]; // start facing South toward edge 3
@@ -147,12 +131,7 @@ fn mobius_mirror_blueprint_compiles_and_flips_handedness() {
         fog_color: [0.03, 0.03, 0.04],
         fog_density: 0.04,
         light_color: [1.0, 0.95, 0.85],
-        spawn: RoomPoseBlueprint {
-            room: "hall".into(),
-            x: 1.5,
-            y: 0.5,
-            yaw_deg: 0.0,
-        },
+        spawn: RoomPoseBlueprint { room: "hall".into(), x: 1.5, y: 0.5, yaw_deg: 0.0 },
         rooms: vec![RoomBlueprint {
             id: "hall".into(),
             width: 3,

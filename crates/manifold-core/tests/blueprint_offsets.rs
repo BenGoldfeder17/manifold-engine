@@ -78,10 +78,7 @@ fn north_and_south_offsets_run_in_opposite_directions_and_flip_pairs_in_the_same
     // east. Paired in opposite order, a column 1 meets b offset 0 + 2 - 1 - 0 = 1.
     let plain = "from_room = \"a\"\nfrom_side = \"north\"\nto_room = \"b\"\nto_side = \"south\"\nlength = 2";
     let w = level(plain);
-    assert_eq!(
-        (w.cell(a(1, 3)).edges[NORTH].to, w.cell(a(1, 3)).edges[NORTH].to_edge),
-        (b(1, 0), SOUTH)
-    );
+    assert_eq!((w.cell(a(1, 3)).edges[NORTH].to, w.cell(a(1, 3)).edges[NORTH].to_edge), (b(1, 0), SOUTH));
     assert_eq!(w.cell(a(0, 3)).edges[NORTH].to, b(0, 0));
     // With `flip` the pairs run in the same order: a column 1 meets b offset 0.
     let w = level(&format!("{plain}\nflip = true"));

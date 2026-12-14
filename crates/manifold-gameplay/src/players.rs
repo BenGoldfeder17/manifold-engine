@@ -8,10 +8,10 @@
 //! every player. A player at 0 HP is *down* ([`GameEvent::PlayerDown`]); the game is over only
 //! when every player is down. With no guests nothing here changes what a session does.
 
-use crate::{CharacterController, GameEvent, GameSession, PlayerInput, ViewVisibility};
+use crate::{CharacterController, GameEvent, GameSession, InteractTarget, PlayerInput, ViewVisibility};
 use manifold_core::consts::{BODY_H, BODY_H_CROUCH, BODY_R};
 use manifold_core::motion::{Body, try_move};
-use manifold_core::topo::{Unfolded, pass_sight, unfold};
+use manifold_core::topo::{Located, Unfolded, Xf, pass_link, pass_sight, unfold, unfold_within, xf_of};
 use manifold_core::validate::walk_distances_to;
 use manifold_core::view::{Camera, GameStatus, MAX_PLAYERS};
 use manifold_core::world::{CellId, NpcBehavior, NpcDisposition, Pose};
@@ -70,10 +70,7 @@ pub(crate) fn knock_down(
 
 /// The player who caused each of the first `len` events of a step (`spans` from
 /// [`GameSession::step_all_player_controls`]; `None` for events the world caused).
-pub(crate) fn event_players(
-    spans: &[(usize, std::ops::Range<usize>)],
-    len: usize,
-) -> Vec<Option<usize>> {
+pub(crate) fn event_players(spans: &[(usize, std::ops::Range<usize>)], len: usize) -> Vec<Option<usize>> {
     let mut out = vec![None; len];
     for (player, range) in spans {
         for slot in out.get_mut(range.clone()).into_iter().flatten() {
@@ -86,11 +83,7 @@ pub(crate) fn event_players(
 /// The local player whose projectile has owner id `owner_id` (`"player"` is 0, `"player:<i>"`
 /// is `i`), when that player exists.
 pub(crate) fn player_of_owner(owner_id: &str, players: usize) -> Option<usize> {
-    let i = if owner_id == "player" {
-        0
-    } else {
-        owner_id.strip_prefix("player:")?.parse().ok()?
-    };
+    let i = if owner_id == "player" { 0 } else { owner_id.strip_prefix("player:")?.parse().ok()? };
     (i < players).then_some(i)
 }
 
@@ -131,14 +124,8 @@ pub(crate) fn threat_targets<'a>(
     guest_maps: &'a GuestMaps,
 ) -> Vec<ThreatTarget<'a>> {
     let noise = |i: usize| noises.get(i).copied().unwrap_or(0.0);
-    let first = ThreatTarget {
-        player: 0,
-        pose: player.pose,
-        z: player.phys.z,
-        noise: noise(0),
-        dist: maps0.0,
-        sight: maps0.1,
-    };
+    let first =
+        ThreatTarget { player: 0, pose: player.pose, z: player.phys.z, noise: noise(0), dist: maps0.0, sight: maps0.1 };
     let mut out = Vec::with_capacity(1 + guests.len());
     let player0_standing = !player.down;
     for (gi, g) in guests.iter().enumerate() {
@@ -146,14 +133,7 @@ pub(crate) fn threat_targets<'a>(
             continue;
         }
         if let Some(Some((dist, sight))) = guest_maps.get(gi) {
-            out.push(ThreatTarget {
-                player: gi + 1,
-                pose: g.pose,
-                z: g.phys.z,
-                noise: noise(gi + 1),
-                dist,
-                sight,
-            });
+            out.push(ThreatTarget { player: gi + 1, pose: g.pose, z: g.phys.z, noise: noise(gi + 1), dist, sight });
         }
     }
     if player0_standing || out.is_empty() {
@@ -211,8 +191,7 @@ pub(crate) fn npc_target<'t, 'a>(
     }
     let wanted = if is_talking {
         Some(dialogue_player)
-    } else if npc.disposition != NpcDisposition::Hostile && npc.behavior == NpcBehavior::FollowPlayer
-    {
+    } else if npc.disposition != NpcDisposition::Hostile && npc.behavior == NpcBehavior::FollowPlayer {
         Some(npc.follow_player)
     } else {
         None
@@ -223,6 +202,84 @@ pub(crate) fn npc_target<'t, 'a>(
         return t;
     }
     nearest_target(targets, npc.pose.cell, [npc.pose.x, npc.pose.y])
+}
+
+/// Every value of a game camera (`pos`, `yaw`, `pitch`, `roll`, `fov_y`) is finite.
+fn camera_is_finite(c: &Camera) -> bool {
+    c.pos.iter().chain([&c.yaw, &c.pitch, &c.roll, &c.fov_y]).all(|v| v.is_finite())
+}
+
+/// Carry the point `p` of `cell`'s chart along the straight line from the cell's centre
+/// `[0.5, 0.5]` to it, crossing at each step the edge where the line leaves the current square
+/// (on an exact corner, either of the two), until the point is inside a cell's `[0, 1]^2`
+/// square. `None` when the line meets an edge that is not linked (a wall) or `p` is not finite.
+fn carry_along_line(world: &manifold_core::world::World, cell: CellId, p: [f32; 2]) -> Option<Located> {
+    if !p[0].is_finite() || !p[1].is_finite() || (cell as usize) >= world.len() {
+        return None;
+    }
+    let max_steps = ((p[0].abs() + p[1].abs()).ceil() as usize).saturating_add(16).min(4096);
+    let mut out = Located { cell, p, xf: Xf::IDENTITY };
+    let mut from = [0.5f32, 0.5];
+    for _ in 0..max_steps {
+        if (0.0..=1.0).contains(&out.p[0]) && (0.0..=1.0).contains(&out.p[1]) {
+            return Some(out);
+        }
+        let d = [out.p[0] - from[0], out.p[1] - from[1]];
+        // Parametric distance to each edge the line heads toward (0 = E, 1 = N, 2 = W, 3 = S).
+        let heads = [
+            (d[0] > 0.0).then(|| (1.0 - from[0]) / d[0]),
+            (d[1] > 0.0).then(|| (1.0 - from[1]) / d[1]),
+            (d[0] < 0.0).then(|| -from[0] / d[0]),
+            (d[1] < 0.0).then(|| -from[1] / d[1]),
+        ];
+        let (e, t) = heads.iter().enumerate().filter_map(|(e, t)| t.map(|t| (e as u8, t.max(0.0)))).fold(
+            None,
+            |best: Option<(u8, f32)>, (e, t)| match best {
+                Some((_, bt)) if bt <= t => best,
+                _ => Some((e, t)),
+            },
+        )?;
+        let edge = &world.cell(out.cell).edges[e as usize];
+        if !edge.linked() {
+            return None;
+        }
+        let x = xf_of(e, edge);
+        from = x.point([from[0] + d[0] * t, from[1] + d[1] * t]);
+        out.p = x.point(out.p);
+        out.xf = out.xf.then(&x);
+        out.cell = edge.to;
+    }
+    None
+}
+
+/// Most cells [`locate_camera_point`] lists when the straight line is refused.
+const CAMERA_FLOOD_CELLS: usize = 4096;
+
+/// The cell holding the point `p` of `cell`'s chart: carried along the straight line from the
+/// cell's centre (`carry_along_line`); where that line meets an edge with no cell behind it, the
+/// first image (fewest portal steps first, `unfold_within` order) of a cell reachable within
+/// `|p - centre| + 1` cells whose square holds `p`. `None` when neither finds one or `p` is not
+/// finite. The search lists at most `CAMERA_FLOOD_CELLS` images (fewest portal steps kept), so
+/// it stays bounded for a far camera, and a camera written tens of cells from its cell, past
+/// that many images, is refused even where a cell holds it.
+fn locate_camera_point(world: &manifold_core::world::World, cell: CellId, p: [f32; 2]) -> Option<Located> {
+    if let Some(l) = carry_along_line(world, cell, p) {
+        return Some(l);
+    }
+    if !p[0].is_finite() || !p[1].is_finite() {
+        return None;
+    }
+    let reach = camera_reach(p);
+    unfold_within(world, cell, [0.5, 0.5], reach, CAMERA_FLOOD_CELLS, pass_link).iter().find_map(|u| {
+        let xf = u.to_root.inverse();
+        let q = xf.point(p);
+        ((0.0..=1.0).contains(&q[0]) && (0.0..=1.0).contains(&q[1])).then_some(Located { cell: u.cell, p: q, xf })
+    })
+}
+
+/// How far from its cell's centre [`locate_camera_point`] searches for the cell holding `p`.
+fn camera_reach(p: [f32; 2]) -> f32 {
+    (p[0] - 0.5).hypot(p[1] - 0.5) + 1.0
 }
 
 impl GameSession {
@@ -243,8 +300,10 @@ impl GameSession {
     }
 
     /// Add a local guest standing at `spawn` (feet on the floor there). It gets the default
-    /// loadout, full health, and player 0's movement tuning (speeds, jump, gravity, air control,
-    /// wall-running, maximum health). Returns the new player's index; refuses past
+    /// loadout, full health, player 0's movement tuning (speeds, jump, gravity, air control,
+    /// wall-running, maximum health) and player 0's view settings
+    /// ([`CharacterController::view`]; a third-person camera starts fully out). Returns the new
+    /// player's index; refuses past
     /// [`MAX_PLAYERS`] players and a spawn cell that does not exist.
     pub fn add_guest(&mut self, spawn: Pose) -> Result<usize, String> {
         if self.player_count() >= MAX_PLAYERS {
@@ -259,6 +318,11 @@ impl GameSession {
         }
         let g = self.new_guest(spawn);
         self.guests.push(g);
+        // A camera left at this index (by a game that removed a guest from `guests` directly)
+        // is not the new guest's.
+        if let Some(stale) = self.camera_overrides.get_mut(self.guests.len()) {
+            *stale = None;
+        }
         Ok(self.guests.len())
     }
 
@@ -266,8 +330,11 @@ impl GameSession {
     /// down one index, and so does every player index the session holds: a conversation the
     /// guest owned is closed, its view-model actors
     /// ([`ViewModelMount::player`](crate::ViewModelMount::player)) are removed,
-    /// actors shown only in or hidden only from its view become visible in every view
-    /// ([`ViewVisibility::All`]), and NPCs that followed it follow player 0.
+    /// actors and extra meshes shown only in or hidden only from its view become visible in every
+    /// view ([`ViewVisibility::All`]), NPCs that followed it follow player 0, its game camera
+    /// ([`GameSession::set_camera_override`]) is dropped, and its
+    /// [`hud_custom_per_player`](GameSession::hud_custom_per_player) entry is removed (later
+    /// entries move down).
     pub fn remove_guest(&mut self, i: usize) -> Option<CharacterController> {
         if i == 0 || i > self.guests.len() {
             return None;
@@ -275,6 +342,9 @@ impl GameSession {
         let g = self.guests.remove(i - 1);
         if i - 1 < self.guest_prompts.len() {
             self.guest_prompts.remove(i - 1);
+        }
+        if i < self.hud_custom_per_player.len() {
+            self.hud_custom_per_player.remove(i);
         }
         if self.dialogue_player == i {
             self.dismiss_dialogue();
@@ -300,17 +370,21 @@ impl GameSession {
                 std::cmp::Ordering::Greater => Some(p - 1),
             }
         };
+        let shift_vis = |v: ViewVisibility| match v {
+            ViewVisibility::OnlyIn(p) => shift(p).map_or(ViewVisibility::All, ViewVisibility::OnlyIn),
+            ViewVisibility::HiddenIn(p) => shift(p).map_or(ViewVisibility::All, ViewVisibility::HiddenIn),
+            ViewVisibility::All => ViewVisibility::All,
+        };
         for a in &mut self.actors {
             if let Some(m) = a.view_model.as_mut()
                 && m.player > i
             {
                 m.player -= 1;
             }
-            a.view_visibility = match a.view_visibility {
-                ViewVisibility::OnlyIn(p) => shift(p).map_or(ViewVisibility::All, ViewVisibility::OnlyIn),
-                ViewVisibility::HiddenIn(p) => shift(p).map_or(ViewVisibility::All, ViewVisibility::HiddenIn),
-                ViewVisibility::All => ViewVisibility::All,
-            };
+            a.view_visibility = shift_vis(a.view_visibility);
+        }
+        for m in &mut self.extra_meshes {
+            m.view_visibility = shift_vis(m.view_visibility);
         }
         for npc in &mut self.npcs {
             if npc.follow_player == i {
@@ -319,6 +393,18 @@ impl GameSession {
                 npc.follow_player -= 1;
             }
         }
+        if i < self.camera_overrides.len() {
+            self.camera_overrides.remove(i);
+        }
+        let shift_idx = |p: usize| match p.cmp(&i) {
+            std::cmp::Ordering::Less => Some(p),
+            std::cmp::Ordering::Equal => None,
+            std::cmp::Ordering::Greater => Some(p - 1),
+        };
+        self.warned_camera_overrides =
+            self.warned_camera_overrides.iter().filter_map(|&(p, r)| shift_idx(p).map(|p| (p, r))).collect();
+        self.warned_player_values =
+            self.warned_player_values.iter().filter_map(|&(p, s, f)| shift_idx(p).map(|p| (p, s, f))).collect();
         Some(g)
     }
 
@@ -340,30 +426,143 @@ impl GameSession {
             2 => [-right[0] * d, -right[1] * d],
             _ => [-cy * d, -sy * d],
         };
-        let mv = try_move(
-            &self.world,
-            base.cell,
-            [base.x, base.y],
-            delta,
-            Body {
-                radius: BODY_R,
-                height: BODY_H,
-            },
-        );
+        let mv = try_move(&self.world, base.cell, [base.x, base.y], delta, Body { radius: BODY_R, height: BODY_H });
         let mut pose = Pose::new(mv.cell, mv.p[0], mv.p[1], mv.xf.yaw(base.yaw));
         pose.mirror = base.mirror ^ mv.xf.mirror;
         pose
     }
 
-    /// Camera of player `i`'s view (split-screen). Panics when `i >= player_count()`.
+    /// Camera of player `i`'s view (split-screen): the game's camera set with
+    /// [`GameSession::set_camera_override`] while its cell is in the world, else the player's
+    /// own view ([`CharacterController::view_camera`]: the eye, or the built-in third-person
+    /// camera in [`ViewMode::ThirdPerson`](crate::ViewMode)). Panics when `i >= player_count()`.
     pub fn view_camera(&self, i: usize) -> Camera {
-        self.player(i).camera(&self.world)
+        match self.camera_override(i) {
+            Some(cam) => cam,
+            None => self.player(i).view_camera(&self.world),
+        }
     }
 
-    /// Flashlight of player `i`'s view.
+    /// Use `camera` for player `view`'s view (`None`: back to the player's eye). The camera is
+    /// in the chart of `camera.cell` (cell-local position; in a mirrored chart its `mirror` must
+    /// match), and its own `fov_y` is used, clamped to 0.05..3.0 rad. A position outside the
+    /// cell's `[0, 1]^2` square (a chase camera written as the kart's position minus three cells
+    /// of its heading, in the kart's cell) is placed in the cell that holds it: carried along the
+    /// straight line from the cell's centre through the edges that line crosses into another
+    /// cell (closed doors included), or, where that line meets an edge with no cell behind it
+    /// (an outer wall, a pillar or a missing cell), in the first cell (fewest portal steps first)
+    /// reachable within the point's distance from the centre plus one cell whose square holds
+    /// it. Its height, yaw and mirror state are carried as a body crossing those edges would be;
+    /// `view_camera` returns the placed camera. This is placement, not occlusion: a camera
+    /// behind a wall or a closed door is placed where it is.
+    ///
+    /// A camera with a non-finite value (any of `pos`, `yaw`, `pitch`, `roll`, `fov_y`), a cell
+    /// outside the world, a position no cell reachable that way holds, or a
+    /// `view` at or above [`GameSession::player_count`] is ignored and the view keeps the camera
+    /// it had. Each kind of refusal is reported once per view in `setup_warnings` (this is a
+    /// per-frame call). Aiming, interaction, the compass and the minimap stay with the player;
+    /// positional sound is heard from view 0's camera ([`GameSession::listener_pose`]).
+    pub fn set_camera_override(&mut self, view: usize, camera: Option<Camera>) {
+        if view >= self.player_count() {
+            let msg =
+                format!("set_camera_override: view {view} ignored: the session has {} player(s)", self.player_count());
+            self.warn_camera_override(view, "no such view", msg);
+            return;
+        }
+        let camera = match camera {
+            None => None,
+            Some(c) => {
+                if !camera_is_finite(&c) {
+                    let msg =
+                        format!("set_camera_override: view {view}: camera with a non-finite value ignored: {c:?}");
+                    self.warn_camera_override(view, "non-finite", msg);
+                    return;
+                }
+                if (c.cell as usize) >= self.world.len() {
+                    let msg = format!(
+                        "set_camera_override: view {view}: camera in cell {} ignored: the world has {} cells",
+                        c.cell,
+                        self.world.len()
+                    );
+                    self.warn_camera_override(view, "no such cell", msg);
+                    return;
+                }
+                let inside = (0.0..=1.0).contains(&c.pos[0]) && (0.0..=1.0).contains(&c.pos[1]);
+                let c = if inside {
+                    c
+                } else {
+                    match locate_camera_point(&self.world, c.cell, [c.pos[0], c.pos[1]]) {
+                        Some(l) => Camera {
+                            cell: l.cell,
+                            pos: [l.p[0], l.p[1], c.pos[2] + l.xf.dz],
+                            yaw: l.xf.yaw(c.yaw),
+                            mirror: c.mirror ^ l.xf.mirror,
+                            ..c
+                        },
+                        None => {
+                            let msg = format!(
+                                "set_camera_override: view {view}: camera at {:?} in cell {} ignored: no cell within {:.1} \
+                                 cells of the cell's centre holds that point (it is past an outer wall or a pillar, or the \
+                                 cell holding it is farther by portal steps: give the cell the camera is in)",
+                                c.pos,
+                                c.cell,
+                                camera_reach([c.pos[0], c.pos[1]])
+                            );
+                            self.warn_camera_override(view, "beyond a wall", msg);
+                            return;
+                        }
+                    }
+                };
+                Some(Camera { fov_y: c.fov_y.clamp(0.05, 3.0), ..c })
+            }
+        };
+        if self.camera_overrides.len() <= view {
+            if camera.is_none() {
+                return;
+            }
+            self.camera_overrides.resize(view + 1, None);
+        }
+        self.camera_overrides[view] = camera;
+    }
+
+    /// Push `msg` to `setup_warnings` unless a refusal of this `reason` was already reported
+    /// for `view`.
+    fn warn_camera_override(&mut self, view: usize, reason: &'static str, msg: String) {
+        if self.warned_camera_overrides.insert((view, reason)) {
+            self.setup_warnings.push(msg);
+        }
+    }
+
+    /// The game camera of player `view`'s view, when one is set, its values are finite and its
+    /// cell is still in the world (the world can be replaced under it, and `camera_overrides`
+    /// can be written directly); `None` when the view shows the player's eye or there is no
+    /// player `view`.
+    pub fn camera_override(&self, view: usize) -> Option<Camera> {
+        if view >= self.player_count() {
+            return None;
+        }
+        self.camera_overrides
+            .get(view)
+            .copied()
+            .flatten()
+            .filter(|c| (c.cell as usize) < self.world.len() && camera_is_finite(c))
+    }
+
+    /// Where positional sounds are heard from: view 0's game camera (cell, x, y, yaw, mirror)
+    /// when set, else player 0's pose.
+    pub fn listener_pose(&self) -> Pose {
+        match self.camera_override(0) {
+            Some(c) => Pose { cell: c.cell, x: c.pos[0], y: c.pos[1], yaw: c.yaw, mirror: c.mirror },
+            None => self.player.pose,
+        }
+    }
+
+    /// The camera headlamp of player `i`'s view: on with the player's flashlight, except in a
+    /// built-in third-person view ([`GameSession::third_person_active`]), where the flashlight is
+    /// a spot light at the character instead ([`GameSession::build_dynamic_lights`]).
     pub fn flashlight_state_for(&self, i: usize) -> FlashlightState {
         FlashlightState {
-            enabled: self.player(i).flashlight_on,
+            enabled: self.player(i).flashlight_on && !self.third_person_active(i),
             ..FlashlightState::default()
         }
     }
@@ -397,13 +596,7 @@ impl GameSession {
 
     /// [`GameSession::aim_at_player`] for player `i`: a projectile from `shooter` at that
     /// player's chest, `None` without a clear line of sight or for a player that does not exist.
-    pub fn aim_at_player_index(
-        &self,
-        i: usize,
-        shooter: Pose,
-        muzzle_z: f32,
-        spec: &ShotSpec,
-    ) -> Option<Projectile> {
+    pub fn aim_at_player_index(&self, i: usize, shooter: Pose, muzzle_z: f32, spec: &ShotSpec) -> Option<Projectile> {
         if i >= self.player_count() {
             return None;
         }
@@ -411,32 +604,14 @@ impl GameSession {
         if (target.pose.cell as usize) >= self.world.len() {
             return None;
         }
-        let sight = unfold(
-            &self.world,
-            target.pose.cell,
-            self.sight_depth,
-            self.sight_max_cells.max(1),
-            pass_sight,
-        );
-        aim_projectile_at_player(
-            &self.world,
-            &sight,
-            shooter,
-            muzzle_z,
-            target.pose,
-            target.phys.z + 0.65,
-            spec,
-        )
+        let sight = unfold(&self.world, target.pose.cell, self.sight_depth, self.sight_max_cells.max(1), pass_sight);
+        aim_projectile_at_player(&self.world, &sight, shooter, muzzle_z, target.pose, target.phys.z + 0.65, spec)
     }
 
     /// Owner id of the projectiles of the player whose controls are being simulated:
     /// `"player"` for player 0, `"player:<i>"` for guest `i`.
     pub(crate) fn acting_owner_id(&self) -> String {
-        if self.acting_player == 0 {
-            "player".into()
-        } else {
-            format!("player:{}", self.acting_player)
-        }
+        if self.acting_player == 0 { "player".into() } else { format!("player:{}", self.acting_player) }
     }
 
     /// Run every player's controls in player order. A guest is swapped into the `player` field
@@ -455,11 +630,8 @@ impl GameSession {
         let mut noises = Vec::with_capacity(n);
         let mut spans = Vec::with_capacity(n);
         for i in 0..n {
-            let input = if self.player(i).down {
-                PlayerInput::default()
-            } else {
-                inputs.get(i).copied().unwrap_or_default()
-            };
+            let input =
+                if self.player(i).down { PlayerInput::default() } else { inputs.get(i).copied().unwrap_or_default() };
             let start = events.len();
             let noise = if i == 0 {
                 self.step_player_controls(&input, dt, events, raw_sounds, dirty_cells)
@@ -519,102 +691,66 @@ impl GameSession {
                     return None;
                 }
                 let dist = walk_distances_to(&self.world, &[g.pose.cell]);
-                let sight = unfold(
-                    &self.world,
-                    g.pose.cell,
-                    self.sight_depth,
-                    self.sight_max_cells.max(1),
-                    pass_sight,
-                );
+                let sight = unfold(&self.world, g.pose.cell, self.sight_depth, self.sight_max_cells.max(1), pass_sight);
                 Some((dist, sight))
             })
             .collect()
     }
 
-    /// The interaction prompt for a player standing at `pose` with sight neighbourhood
-    /// `sight`: the nearest friendly (non-hostile) NPC within its interact radius (+0.35) or
-    /// interactable actor within 1.65 cells; an NPC wins a tie with an actor.
+    /// The interaction prompt for a player standing at `pose` (feet at `feet_z`, eye `eye_z`
+    /// above them, looking along `view_dir`) with sight neighbourhood `sight`: what
+    /// [`GameSession::interact_target`] picks, with friendly NPCs offered up to 0.35 beyond
+    /// their interact radius; interactable actors need their `interact_radius` and a clear line
+    /// from the eye.
     pub(crate) fn interact_prompt_for(
         &self,
         pose: Pose,
+        feet_z: f32,
+        eye_z: f32,
+        view_dir: [f32; 3],
         sight: &[Unfolded],
     ) -> Option<UiInteractPrompt> {
-        let world_len = self.world.len();
-        let mut best_prompt: Option<(f32, UiInteractPrompt)> = None;
-        for npc in &self.npcs {
-            if !npc.alive || (npc.pose.cell as usize) >= world_len {
-                continue;
-            }
-            if npc.disposition != NpcDisposition::Hostile
-                && let Some(u) = sight.iter().find(|u| u.cell == npc.pose.cell)
-            {
-                let np = u.to_root.point([npc.pose.x, npc.pose.y]);
-                let d = (np[0] - pose.x).hypot(np[1] - pose.y);
-                if d <= npc.interact_radius + 0.35
-                    && best_prompt.as_ref().is_none_or(|(bd, _)| d < *bd)
-                {
-                    best_prompt = Some((
-                        d,
-                        UiInteractPrompt {
-                            key_hint: "E".into(),
-                            label: format!("Talk to {}", npc.name),
-                            subtitle: if npc.title.is_empty() {
-                                npc.role_display().into()
-                            } else {
-                                format!("{} · {}", npc.title, npc.faction)
-                            },
-                            accent: npc.portrait_color,
-                        },
-                    ));
-                }
-            }
-        }
-        for actor in &self.actors {
-            if !actor.alive || !self.actor_is_interactable(actor) {
-                continue;
-            }
-            if let Some(u) = sight.iter().find(|u| u.cell == actor.pose.cell) {
-                let ap = u.to_root.point([actor.pose.x, actor.pose.y]);
-                let d = (ap[0] - pose.x).hypot(ap[1] - pose.y);
-                if d <= 1.65 && best_prompt.as_ref().is_none_or(|(bd, _)| d < *bd) {
-                    let verb = if actor.tag.as_deref() == Some("pickup") {
-                        "Collect"
+        match self.interact_target(pose, feet_z, eye_z, view_dir, sight, Some(0.35))? {
+            InteractTarget::Npc(ni) => {
+                let npc = &self.npcs[ni];
+                Some(UiInteractPrompt {
+                    key_hint: "E".into(),
+                    label: format!("Talk to {}", npc.name),
+                    subtitle: if npc.title.is_empty() {
+                        npc.role_display().into()
                     } else {
-                        "Interact with"
-                    };
-                    best_prompt = Some((
-                        d,
-                        UiInteractPrompt {
-                            key_hint: "E".into(),
-                            label: format!("{verb} {}", actor.id.replace('_', " ")),
-                            subtitle: actor.tag.clone().unwrap_or_default().to_ascii_uppercase(),
-                            accent: [252, 212, 92],
-                        },
-                    ));
-                }
+                        format!("{} · {}", npc.title, npc.faction)
+                    },
+                    accent: npc.portrait_color,
+                })
+            }
+            InteractTarget::Actor(ai) => {
+                let actor = &self.actors[ai];
+                let verb = if actor.tag.as_deref() == Some("pickup") { "Collect" } else { "Interact with" };
+                let label = match (&actor.interact_prompt, &actor.display_name) {
+                    (Some(text), _) => text.clone(),
+                    (None, Some(name)) => format!("{verb} {name}"),
+                    (None, None) => format!("{verb} {}", actor.id.replace('_', " ")),
+                };
+                Some(UiInteractPrompt {
+                    key_hint: "E".into(),
+                    label,
+                    subtitle: actor.tag.clone().unwrap_or_default().to_ascii_uppercase(),
+                    accent: [252, 212, 92],
+                })
             }
         }
-        best_prompt.map(|(_, p)| p)
     }
 
     /// The guests' share of an explosion (player 0's is in `trigger_explosion_owned`): the same
     /// impulse and `player_damage * falloff` for every standing guest in range.
-    pub(crate) fn blast_guests(
-        &mut self,
-        cell: CellId,
-        pos: [f32; 3],
-        radius: f32,
-        force: f32,
-        player_damage: f32,
-    ) {
+    pub(crate) fn blast_guests(&mut self, cell: CellId, pos: [f32; 3], radius: f32, force: f32, player_damage: f32) {
         for gi in 0..self.guests.len() {
             let g = &self.guests[gi];
             if g.down {
                 continue;
             }
-            let Some(h) = self
-                .physics
-                .player_explosion_hit(&self.world, cell, pos, radius, force, g.pose, g.phys.z)
+            let Some(h) = self.physics.player_explosion_hit(&self.world, cell, pos, radius, force, g.pose, g.phys.z)
             else {
                 continue;
             };
@@ -675,6 +811,8 @@ impl GameSession {
         g.phys.wall_run_min_speed = p0.phys.wall_run_min_speed;
         g.phys.wall_run_gravity_scale = p0.phys.wall_run_gravity_scale;
         g.phys.wall_run_max_time = p0.phys.wall_run_max_time;
+        g.view = p0.view;
+        g.avatar = p0.avatar.clone();
         if (spawn.cell as usize) < self.world.len() {
             g.phys.z = self.world.cell(spawn.cell).floor.at(spawn.x, spawn.y);
         }

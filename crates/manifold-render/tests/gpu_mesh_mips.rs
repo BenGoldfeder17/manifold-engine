@@ -4,14 +4,16 @@
 //!
 //! Set `MANIFOLD_MIPS_OUT=<dir>` to also write the rendered PNGs.
 
-use manifold_assets::{AssetRegistry, CoordSpace, MeshAsset, MeshGpuFrame, MeshNode, PartBuilder, starter::MeshPlacement};
+use manifold_assets::{
+    AssetRegistry, CoordSpace, MeshAsset, MeshGpuFrame, MeshNode, PartBuilder, starter::MeshPlacement,
+};
 use manifold_core::blueprint::LevelBlueprint;
 use manifold_core::gpu::{LightBake, pack_cells};
 use manifold_core::view::Camera;
 use manifold_core::world::{Pose, World};
 use manifold_render::{
-    BackendPreference, DebugView, FrameScene, GpuContext, RayQuality, RenderConfig,
-    Renderer, UpscaleMode, create_headless_context,
+    BackendPreference, DebugView, FrameScene, GpuContext, RayQuality, RenderConfig, Renderer, UpscaleMode,
+    create_headless_context,
 };
 
 const W: u32 = 320;
@@ -42,7 +44,17 @@ fn checker_quad() -> MeshAsset {
         0.0,
     );
     let nodes = vec![MeshNode::from_trs("root", None, [0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3])];
-    MeshAsset::finish_full("checker_quad", "test", "test", CoordSpace::ManifoldZUp, nodes, vec![pb.finish()], vec![], vec![checker()], 1.2)
+    MeshAsset::finish_full(
+        "checker_quad",
+        "test",
+        "test",
+        CoordSpace::ManifoldZUp,
+        nodes,
+        vec![pb.finish()],
+        vec![],
+        vec![checker()],
+        1.2,
+    )
 }
 
 fn world() -> World {

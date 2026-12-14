@@ -50,48 +50,24 @@ impl WorldBuilder {
     }
 
     /// Symmetric portal gluing with optional orientation-reversing `flip` and vertical lift `dz`.
-    pub fn link_ex(
-        &mut self,
-        a: CellId,
-        ea: u8,
-        b: CellId,
-        eb: u8,
-        kind: EdgeKind,
-        flip: bool,
-        dz: f32,
-    ) {
-        assert!(
-            !(a == b && ea == eb && dz != 0.0),
-            "cannot glue an edge to itself with nonzero lift dz={dz}"
-        );
+    /// Both edges stop being the world's edge of an open-sky area (their
+    /// `flag::OPEN_BOUNDARY_EDGE0 << e` record from [`WorldBuilder::open_boundary`] is cleared).
+    #[allow(clippy::too_many_arguments, reason = "established public positional API that games call")]
+    pub fn link_ex(&mut self, a: CellId, ea: u8, b: CellId, eb: u8, kind: EdgeKind, flip: bool, dz: f32) {
+        assert!(!(a == b && ea == eb && dz != 0.0), "cannot glue an edge to itself with nonzero lift dz={dz}");
         self.unlink(a, ea);
         self.unlink(b, eb);
         let (da, sa) = (self.edge(a, ea).decor, self.edge(a, ea).decor_seed);
         let va = self.edge(a, ea).visuals;
         let (db, sb) = (self.edge(b, eb).decor, self.edge(b, eb).decor_seed);
         let vb = self.edge(b, eb).visuals;
-        self.cells[a as usize].edges[ea as usize] = Edge {
-            to: b,
-            to_edge: eb,
-            flip,
-            kind,
-            dz,
-            decor: da,
-            decor_seed: sa,
-            visuals: va,
-            no_return: false,
-        };
-        self.cells[b as usize].edges[eb as usize] = Edge {
-            to: a,
-            to_edge: ea,
-            flip,
-            kind,
-            dz: -dz,
-            decor: db,
-            decor_seed: sb,
-            visuals: vb,
-            no_return: false,
-        };
+        self.cells[a as usize].edges[ea as usize] =
+            Edge { to: b, to_edge: eb, flip, kind, dz, decor: da, decor_seed: sa, visuals: va, no_return: false };
+        self.cells[b as usize].edges[eb as usize] =
+            Edge { to: a, to_edge: ea, flip, kind, dz: -dz, decor: db, decor_seed: sb, visuals: vb, no_return: false };
+        let rec = crate::consts::flag::OPEN_BOUNDARY_EDGE0;
+        self.cells[a as usize].flags &= !(rec << ea);
+        self.cells[b as usize].flags &= !(rec << eb);
     }
 
     /// Directed one-way portal: a body may walk from `a`'s edge `ea` into `b`'s edge `eb`, but not back.
@@ -101,17 +77,11 @@ impl WorldBuilder {
     ///   back is refused.
     /// - If `b`'s edge already leads somewhere else, it is left unchanged ("the door behind you
     ///   leads elsewhere"). Its kind must then match `kind`, or `validate` reports a mismatch.
+    ///
+    /// Like [`WorldBuilder::link_ex`], it clears the open-sky world-edge record of each edge it
+    /// links.
     #[allow(clippy::too_many_arguments)]
-    pub fn link_one_way(
-        &mut self,
-        a: CellId,
-        ea: u8,
-        b: CellId,
-        eb: u8,
-        kind: EdgeKind,
-        flip: bool,
-        dz: f32,
-    ) {
+    pub fn link_one_way(&mut self, a: CellId, ea: u8, b: CellId, eb: u8, kind: EdgeKind, flip: bool, dz: f32) {
         if !self.edge(b, eb).linked() && !(a == b && ea == eb) {
             self.link_ex(a, ea, b, eb, kind, flip, dz);
             self.cells[b as usize].edges[eb as usize].no_return = true;
@@ -123,17 +93,9 @@ impl WorldBuilder {
         }
         let (da, sa) = (self.edge(a, ea).decor, self.edge(a, ea).decor_seed);
         let va = self.edge(a, ea).visuals;
-        self.cells[a as usize].edges[ea as usize] = Edge {
-            to: b,
-            to_edge: eb,
-            flip,
-            kind,
-            dz,
-            decor: da,
-            decor_seed: sa,
-            visuals: va,
-            no_return: false,
-        };
+        self.cells[a as usize].edges[ea as usize] =
+            Edge { to: b, to_edge: eb, flip, kind, dz, decor: da, decor_seed: sa, visuals: va, no_return: false };
+        self.cells[a as usize].flags &= !(crate::consts::flag::OPEN_BOUNDARY_EDGE0 << ea);
     }
 
     pub fn is_symmetric(&self, a: CellId, ea: u8) -> bool {
@@ -233,6 +195,44 @@ impl WorldBuilder {
         patch
     }
 
+    /// Mark `patch` as an open-sky area whose outer edges are the world's edge: on every cell of the
+    /// patch whose ceiling is `mat::SKY`, set `flag::OPEN_BOUNDARY` and record as the world's edge
+    /// (`flag::OPEN_BOUNDARY_EDGE0 << e`) exactly those edges on the patch's outer ring that are
+    /// unlinked now. See the flag for what changes (rays only; bodies are still stopped). Unlinked
+    /// inner edges stay walls, and so do edges unlinked later (the faces portals and links leave
+    /// behind); linking an edge later (`link`, `link_ex`, `link_one_way`, `seam`) clears its
+    /// record, so rooms may be joined to the area before or after this call. Call it before
+    /// gluing portals on the seams between the area and other rooms: a later call records the ring
+    /// as it is then, including the faces that portals left behind. Ray casts through `march`
+    /// (physics, aiming) end on a boundary edge's plane as `Surf::Sky`, so a portal cannot be aimed
+    /// at it.
+    /// Ids of `patch` outside this builder are skipped. Returns how many cells were flagged (the
+    /// patch's open-sky cells, including any that already had the flag).
+    pub fn open_boundary(&mut self, patch: &Patch) -> usize {
+        use crate::consts::flag::{OPEN_BOUNDARY, OPEN_BOUNDARY_EDGE0};
+        let len = self.cells.len() as u64;
+        let start = (patch.base as u64).min(len) as usize;
+        let end = (patch.base as u64 + patch.w as u64 * patch.h as u64).min(len) as usize;
+        let mut flagged = 0;
+        for (i, c) in self.cells[start..end].iter_mut().enumerate() {
+            if c.ceil_mat == mat::SKY {
+                // Position in the patch (the range is empty unless it starts at `patch.base`).
+                let (k, w) = (i as u64, patch.w as u64);
+                let (x, y) = (k % w, k / w);
+                let ring = [x + 1 == w, y + 1 == patch.h as u64, x == 0, y == 0];
+                let mut flags = (c.flags & !(OPEN_BOUNDARY_EDGE0 * 0xF)) | OPEN_BOUNDARY;
+                for (e, (&outer, edge)) in ring.iter().zip(&c.edges).enumerate() {
+                    if outer && !edge.linked() {
+                        flags |= OPEN_BOUNDARY_EDGE0 << e;
+                    }
+                }
+                c.flags = flags;
+                flagged += 1;
+            }
+        }
+        flagged
+    }
+
     /// Place a structural corner pillar on `(cell, corner)` and propagate across the entire vertex ring.
     pub fn pillar(&mut self, cell: CellId, corner: u8) {
         let (ring, _) = {
@@ -248,6 +248,210 @@ impl WorldBuilder {
         for (c, k) in ring {
             self.cells[c as usize].pillars |= 1 << k;
         }
+    }
+
+    /// Fit every cell's floor plane of `patch` from corner heights: `heights` has
+    /// `(patch.w + 1) * (patch.h + 1)` values, row-major from the south-west corner (corner `(i, j)`
+    /// at patch x = i, y = j). Each cell gets the plane through the mean of its four corners with the
+    /// mean slopes (exact for planar quads; twisted quads are approximated, so neighbours may differ
+    /// by the twist at shared edges; edge midpoints, which `can_walk` checks, always agree). Checks
+    /// every cell before changing any (all or nothing). Error for a wrong length, a non-finite height,
+    /// or a non-sky cell whose ceiling would end up less than 0.3 cells above the floor.
+    ///
+    /// Heights are in cells (1 cell = 2 m). For a Euclidean patch laid out by [`Self::grid`] /
+    /// [`Self::euclidean_room`]; the ceilings are not moved.
+    pub fn set_floor_heights(&mut self, patch: &Patch, heights: &[f32]) -> Result<(), String> {
+        let (w, h) = (patch.w as usize, patch.h as usize);
+        let want = (w + 1) * (h + 1);
+        if heights.len() != want {
+            return Err(format!(
+                "set_floor_heights: {} heights for a {}x{} patch, which needs (w + 1) * (h + 1) = {want}",
+                heights.len(),
+                patch.w,
+                patch.h
+            ));
+        }
+        if let Some(k) = heights.iter().position(|v| !v.is_finite()) {
+            return Err(format!(
+                "set_floor_heights: the height of corner ({}, {}) is {}",
+                k % (w + 1),
+                k / (w + 1),
+                heights[k]
+            ));
+        }
+        if patch.base as usize + w * h > self.cells.len() {
+            return Err(format!(
+                "set_floor_heights: the {}x{} patch from cell {} reaches past the builder's {} cells",
+                patch.w,
+                patch.h,
+                patch.base,
+                self.cells.len()
+            ));
+        }
+        let corner = |i: usize, j: usize| heights[j * (w + 1) + i];
+        let mut planes = Vec::with_capacity(w * h);
+        for y in 0..h {
+            for x in 0..w {
+                let (sw, se) = (corner(x, y), corner(x + 1, y));
+                let (nw, ne) = (corner(x, y + 1), corner(x + 1, y + 1));
+                let plane = Plane::sloped(
+                    (sw + se + nw + ne) * 0.25,
+                    ((se - sw) + (ne - nw)) * 0.5,
+                    ((nw - sw) + (ne - se)) * 0.5,
+                );
+                let id = patch.at(x as u32, y as u32);
+                let c = &self.cells[id as usize];
+                if c.ceil_mat != mat::SKY {
+                    // The clearance `validate` requires, at the corners and the centre.
+                    for (px, py) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0), (0.5, 0.5)] {
+                        let gap = c.ceil.at(px, py) - plane.at(px, py);
+                        if gap < 0.3 {
+                            return Err(format!(
+                                "set_floor_heights: cell {id} (patch ({x}, {y})) would have {gap:.3} cells under its ceiling at ({px}, {py}); at least 0.3 are needed"
+                            ));
+                        }
+                    }
+                }
+                planes.push((id, plane));
+            }
+        }
+        for (id, plane) in planes {
+            self.cells[id as usize].floor = plane;
+        }
+        Ok(())
+    }
+
+    /// Paint a band `half_width` cells either side of the polyline `line` (patch coordinates) with
+    /// floor material `mat`: cells whose floor lies wholly inside get `floor_mat = mat` and no blend;
+    /// cells the band's edge crosses get a `FloorBlend` along the edge nearest their centre (`width`
+    /// 0.05); others are untouched. Returns the number of cells changed. Euclidean patches only.
+    /// Returns 0 and changes nothing for an empty polyline, a non-finite point, or a `half_width`
+    /// that is not finite and positive.
+    ///
+    /// Patch coordinates put cell `(x, y)` of the patch at `x..x + 1`, `y..y + 1`. The band has
+    /// round ends; a single point paints a disc. "Wholly inside" is judged on a 17 x 17 grid of
+    /// points per cell (to 1/16 of a cell). A cell holds one straight blend line: where two band
+    /// edges cross one cell (a band narrower than a cell, a sharp bend, two roads) only the edge
+    /// nearest the centre is drawn, and a later call replaces an earlier call's blend. An edge cell
+    /// that is already wholly `mat` is left as it is. Only the look changes: physics and
+    /// footsteps use each cell's `floor_mat`.
+    pub fn paint_floor_band(&mut self, patch: &Patch, line: &[[f32; 2]], half_width: f32, mat: u8) -> usize {
+        type V2 = [f32; 2];
+        fn closest_on_seg(p: V2, a: V2, b: V2) -> V2 {
+            let ab = [b[0] - a[0], b[1] - a[1]];
+            let len2 = ab[0] * ab[0] + ab[1] * ab[1];
+            let t =
+                if len2 > 0.0 { (((p[0] - a[0]) * ab[0] + (p[1] - a[1]) * ab[1]) / len2).clamp(0.0, 1.0) } else { 0.0 };
+            [a[0] + ab[0] * t, a[1] + ab[1] * t]
+        }
+        fn dist(p: V2, q: V2) -> f32 {
+            ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2)).sqrt()
+        }
+        // Distance from segment `ab` to the square `lo..lo + 1` (0 where they meet).
+        fn seg_square_dist(a: V2, b: V2, lo: V2) -> f32 {
+            let hi = [lo[0] + 1.0, lo[1] + 1.0];
+            let (mut t0, mut t1, mut meets) = (0.0f32, 1.0f32, true);
+            for k in 0..2 {
+                let d = b[k] - a[k];
+                if d == 0.0 {
+                    meets &= a[k] >= lo[k] && a[k] <= hi[k];
+                } else {
+                    let (ta, tb) = ((lo[k] - a[k]) / d, (hi[k] - a[k]) / d);
+                    t0 = t0.max(ta.min(tb));
+                    t1 = t1.min(ta.max(tb));
+                }
+            }
+            if meets && t0 <= t1 {
+                return 0.0;
+            }
+            let in_square = |p: V2| [p[0].clamp(lo[0], hi[0]), p[1].clamp(lo[1], hi[1])];
+            let corners = [lo, [hi[0], lo[1]], [lo[0], hi[1]], hi];
+            corners
+                .iter()
+                .map(|&c| dist(c, closest_on_seg(c, a, b)))
+                .chain([dist(a, in_square(a)), dist(b, in_square(b))])
+                .fold(f32::MAX, f32::min)
+        }
+
+        let finite = line.iter().all(|p| p[0].is_finite() && p[1].is_finite());
+        let (w, h) = (patch.w as usize, patch.h as usize);
+        if line.is_empty()
+            || !finite
+            || !half_width.is_finite()
+            || half_width <= 0.0
+            || patch.base as usize + w * h > self.cells.len()
+        {
+            return 0;
+        }
+        let segs: Vec<(V2, V2)> =
+            if line.len() == 1 { vec![(line[0], line[0])] } else { line.windows(2).map(|s| (s[0], s[1])).collect() };
+        // The segments that may reach each cell: within `half_width` of some point of its square,
+        // so within `half_width` + half a diagonal of its centre.
+        let reach = half_width + 0.75;
+        let mut near: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
+        for (k, &(a, b)) in segs.iter().enumerate() {
+            let span = |i: usize| {
+                let lo = (a[i].min(b[i]) - reach).floor().max(0.0);
+                let hi = (a[i].max(b[i]) + reach).ceil().min([w, h][i] as f32);
+                (lo as usize, (hi as usize).max(lo as usize))
+            };
+            let ((x0, x1), (y0, y1)) = (span(0), span(1));
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let centre = [x as f32 + 0.5, y as f32 + 0.5];
+                    if dist(centre, closest_on_seg(centre, a, b)) < reach {
+                        near.entry(y * w + x).or_default().push(k);
+                    }
+                }
+            }
+        }
+
+        let mut changed = 0;
+        for (i, ks) in near {
+            let (x, y) = ((i % w) as f32, (i / w) as f32);
+            let band_dist =
+                |p: V2| ks.iter().map(|&k| dist(p, closest_on_seg(p, segs[k].0, segs[k].1))).fold(f32::MAX, f32::min);
+            let wholly_inside =
+                (0..17 * 17).all(|s| band_dist([x + (s % 17) as f32 / 16.0, y + (s / 17) as f32 / 16.0]) <= half_width);
+            let reached =
+                ks.iter().map(|&k| seg_square_dist(segs[k].0, segs[k].1, [x, y])).fold(f32::MAX, f32::min) < half_width;
+            let id = patch.at(i as u32 % patch.w, i as u32 / patch.w) as usize;
+            let c = &mut self.cells[id];
+            let before = (c.floor_mat, c.floor_blend);
+            if wholly_inside {
+                c.floor_mat = mat;
+                c.floor_blend = None;
+            } else if reached && !(c.floor_mat == mat && c.floor_blend.is_none()) {
+                // The band edge nearest the centre: `half_width` from the closest point `q` of the
+                // line, on the centre's side; the blend line is its tangent there.
+                let centre = [x + 0.5, y + 0.5];
+                let (mut q, mut seg, mut r) = ([0.0; 2], segs[ks[0]], f32::MAX);
+                for &k in &ks {
+                    let qk = closest_on_seg(centre, segs[k].0, segs[k].1);
+                    if dist(centre, qk) < r {
+                        (q, seg, r) = (qk, segs[k], dist(centre, qk));
+                    }
+                }
+                // `u` points from the line towards the centre (across the line, for a centre on it).
+                let u = if r > 1.0e-6 {
+                    [(centre[0] - q[0]) / r, (centre[1] - q[1]) / r]
+                } else {
+                    let t = [seg.1[0] - seg.0[0], seg.1[1] - seg.0[1]];
+                    let len = (t[0] * t[0] + t[1] * t[1]).sqrt();
+                    if len > 0.0 { [-t[1] / len, t[0] / len] } else { [1.0, 0.0] }
+                };
+                c.floor_blend = Some(crate::world::FloorBlend {
+                    mat,
+                    angle: (-u[1]).atan2(-u[0]),
+                    offset: r - half_width,
+                    width: 0.05,
+                });
+            }
+            if (c.floor_mat, c.floor_blend) != before {
+                changed += 1;
+            }
+        }
+        changed
     }
 
     /// Stitch `len` boundary cells of `pa` (`side_a`) to `pb` (`side_b`).
@@ -267,30 +471,18 @@ impl WorldBuilder {
     ) {
         for i in 0..len {
             let a = pa.side_cell(side_a, start_a + i);
-            let j = if flip {
-                start_b + i
-            } else {
-                start_b + len - 1 - i
-            };
+            let j = if flip { start_b + i } else { start_b + len - 1 - i };
             let b = pb.side_cell(side_b, j);
             self.link_ex(a, side_a, b, side_b, kind, flip, dz);
         }
     }
 
     pub fn finish(self, meta: LevelMeta) -> World {
-        World {
-            cells: self.cells,
-            meta,
-            runtime_portals: Vec::new(),
-        }
+        World { cells: self.cells, meta, runtime_portals: Vec::new() }
     }
 
     pub fn snapshot(&self) -> World {
-        World {
-            cells: self.cells.clone(),
-            meta: LevelMeta::default(),
-            runtime_portals: Vec::new(),
-        }
+        World { cells: self.cells.clone(), meta: LevelMeta::default(), runtime_portals: Vec::new() }
     }
 }
 

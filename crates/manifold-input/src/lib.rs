@@ -13,6 +13,9 @@
 //! Every field is optional; anything missing keeps its default. A `[bindings]` table replaces
 //! only the actions it lists (`action = ["Name", ...]`, an empty list unbinds the action), so a
 //! file containing just `jump = ["KeyJ"]` rebinds jump and leaves everything else alone.
+//! One exception keeps older files working: when a file does not list `toggle_view` (added after
+//! games wrote their files), its default names (`KeyV`, `GamepadRightThumb`) that the file binds
+//! to another action are left out of `toggle_view`, with a warning naming both.
 //! Unknown action names, unknown binding names and unknown top-level keys are reported as
 //! warnings (on stderr by [`InputMap::load_or_default`]) and ignored; a file that is not valid
 //! TOML is reported and the defaults are used.
@@ -36,7 +39,7 @@
 
 use gilrs::{Axis, Button, EventType, Gilrs};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -103,10 +106,13 @@ pub enum InputAction {
     Aim,
     /// Reload the equipped weapon (`PlayerInput::reload`). `R` and the right bumper by default.
     Reload,
+    /// Switch this player between first- and third-person view (`PlayerInput::toggle_view`).
+    /// `V` and the right-stick click by default.
+    ToggleView,
 }
 
 impl InputAction {
-    pub const ALL: [Self; 37] = [
+    pub const ALL: [Self; 38] = [
         Self::MoveForward,
         Self::MoveBackward,
         Self::MoveLeft,
@@ -121,6 +127,7 @@ impl InputAction {
         Self::Interact,
         Self::Flashlight,
         Self::DropMarker,
+        Self::ToggleView,
         Self::Pause,
         Self::QuickSave,
         Self::QuickLoad,
@@ -206,6 +213,7 @@ impl InputAction {
             Self::Ability16 => "ability_16",
             Self::Aim => "aim",
             Self::Reload => "reload",
+            Self::ToggleView => "toggle_view",
         }
     }
 
@@ -254,18 +262,13 @@ impl InputAction {
             Self::Ability16 => "Ability 16",
             Self::Aim => "Aim (hold)",
             Self::Reload => "Reload",
+            Self::ToggleView => "Third-person view",
         }
     }
 }
 
 /// Mouse button binding names.
-pub const MOUSE_BUTTONS: [&str; 5] = [
-    "MouseLeft",
-    "MouseRight",
-    "MouseMiddle",
-    "MouseBack",
-    "MouseForward",
-];
+pub const MOUSE_BUTTONS: [&str; 5] = ["MouseLeft", "MouseRight", "MouseMiddle", "MouseBack", "MouseForward"];
 
 /// Gamepad button binding names and the `gilrs` buttons they stand for. Bit `i` of
 /// [`GamepadFrame::pressed_mask`] / [`GamepadFrame::held_mask`] is entry `i`.
@@ -290,20 +293,59 @@ pub const GAMEPAD_BUTTONS: [(&str, Button); 17] = [
 ];
 
 fn gamepad_bit(name: &str) -> Option<u32> {
-    GAMEPAD_BUTTONS
-        .iter()
-        .position(|(n, _)| *n == name)
-        .map(|i| 1u32 << i)
+    GAMEPAD_BUTTONS.iter().position(|(n, _)| *n == name).map(|i| 1u32 << i)
 }
 
 const NAMED_KEYS: &[&str] = &[
-    "Space", "Enter", "Escape", "Tab", "Backspace", "ShiftLeft", "ShiftRight", "ControlLeft",
-    "ControlRight", "AltLeft", "AltRight", "SuperLeft", "SuperRight", "ArrowUp", "ArrowDown",
-    "ArrowLeft", "ArrowRight", "PageUp", "PageDown", "Home", "End", "Insert", "Delete",
-    "CapsLock", "Backquote", "Minus", "Equal", "BracketLeft", "BracketRight", "Backslash",
-    "Semicolon", "Quote", "Comma", "Period", "Slash", "IntlBackslash", "NumpadAdd",
-    "NumpadSubtract", "NumpadMultiply", "NumpadDivide", "NumpadDecimal", "NumpadEnter",
-    "NumpadEqual", "NumpadComma", "NumLock", "ScrollLock", "PrintScreen", "Pause", "ContextMenu",
+    "Space",
+    "Enter",
+    "Escape",
+    "Tab",
+    "Backspace",
+    "ShiftLeft",
+    "ShiftRight",
+    "ControlLeft",
+    "ControlRight",
+    "AltLeft",
+    "AltRight",
+    "SuperLeft",
+    "SuperRight",
+    "ArrowUp",
+    "ArrowDown",
+    "ArrowLeft",
+    "ArrowRight",
+    "PageUp",
+    "PageDown",
+    "Home",
+    "End",
+    "Insert",
+    "Delete",
+    "CapsLock",
+    "Backquote",
+    "Minus",
+    "Equal",
+    "BracketLeft",
+    "BracketRight",
+    "Backslash",
+    "Semicolon",
+    "Quote",
+    "Comma",
+    "Period",
+    "Slash",
+    "IntlBackslash",
+    "NumpadAdd",
+    "NumpadSubtract",
+    "NumpadMultiply",
+    "NumpadDivide",
+    "NumpadDecimal",
+    "NumpadEnter",
+    "NumpadEqual",
+    "NumpadComma",
+    "NumLock",
+    "ScrollLock",
+    "PrintScreen",
+    "Pause",
+    "ContextMenu",
 ];
 
 /// True if `name` is a binding name this crate understands (keyboard, mouse or gamepad).
@@ -370,11 +412,7 @@ pub fn display_name(name: &str) -> String {
         if let Some(rest) = name.strip_prefix(prefix)
             && !rest.is_empty()
         {
-            return if prefix == "GamepadDPad" {
-                format!("Pad {rest}")
-            } else {
-                rest.to_string()
-            };
+            return if prefix == "GamepadDPad" { format!("Pad {rest}") } else { rest.to_string() };
         }
     }
     name.to_string()
@@ -412,6 +450,7 @@ impl Default for InputMap {
         bind(InputAction::Interact, &["KeyE", "GamepadWest"]);
         bind(InputAction::Flashlight, &["KeyF", "GamepadNorth"]);
         bind(InputAction::DropMarker, &["KeyQ", "GamepadDPadDown"]);
+        bind(InputAction::ToggleView, &["KeyV", "GamepadRightThumb"]);
         bind(InputAction::Pause, &["Escape", "GamepadStart"]);
         bind(InputAction::QuickSave, &["F5"]);
         bind(InputAction::QuickLoad, &["F9"]);
@@ -439,6 +478,11 @@ impl Default for InputMap {
 /// How far (`0..1`) an analog trigger must be pulled to count as held, unless `controls.toml`
 /// sets `gamepad_trigger_threshold`.
 pub const DEFAULT_TRIGGER_THRESHOLD: f32 = 0.5;
+
+/// Actions added after games wrote their `controls.toml` files: when a file does not list one of
+/// these, its default names that the file binds to another action are left out (with a
+/// warning), so a game that already used `V` for an ability does not also switch views on it.
+const GIVE_WAY: &[InputAction] = &[InputAction::ToggleView];
 
 /// `controls.toml` as written by a user: every field optional, action names as plain strings
 /// so unknown ones can be reported instead of failing the whole file.
@@ -470,10 +514,7 @@ impl InputMap {
                 map
             }
             Err(e) => {
-                eprintln!(
-                    "manifold-input: {} could not be read, using default controls: {e}",
-                    path.display()
-                );
+                eprintln!("manifold-input: {} could not be read, using default controls: {e}", path.display());
                 Self::default()
             }
         }
@@ -510,22 +551,43 @@ impl InputMap {
         for key in parsed.unknown.keys() {
             warnings.push(format!("unknown setting '{key}' ignored"));
         }
+        let mut listed = BTreeSet::new();
         for (action_name, names) in parsed.bindings.unwrap_or_default() {
             let Some(action) = InputAction::from_config_name(&action_name) else {
                 warnings.push(format!("unknown action '{action_name}' in [bindings] ignored"));
                 continue;
             };
+            listed.insert(action);
             let mut kept = Vec::with_capacity(names.len());
             for n in names {
                 if is_known_binding_name(&n) {
                     kept.push(n);
                 } else {
-                    warnings.push(format!(
-                        "unknown key or button name '{n}' for '{action_name}' ignored"
-                    ));
+                    warnings.push(format!("unknown key or button name '{n}' for '{action_name}' ignored"));
                 }
             }
             map.bindings.insert(action, kept);
+        }
+        // Defaults of actions added after games wrote their files give way to the file's own
+        // use of those names.
+        for &give in GIVE_WAY {
+            if listed.contains(&give) {
+                continue;
+            }
+            let defaults = map.bindings.get(&give).cloned().unwrap_or_default();
+            let mut kept = Vec::with_capacity(defaults.len());
+            for name in defaults {
+                let other = listed.iter().copied().find(|&a| a != give && map.bound_names(a).contains(&name));
+                match other {
+                    Some(other) => warnings.push(format!(
+                        "default binding '{name}' of '{}' left out: this file binds it to '{}'",
+                        give.config_name(),
+                        other.config_name()
+                    )),
+                    None => kept.push(name),
+                }
+            }
+            map.bindings.insert(give, kept);
         }
         Ok((map, warnings))
     }
@@ -536,9 +598,7 @@ impl InputMap {
 
     /// True if any key/button name bound to `action` satisfies `pred`.
     pub fn matches(&self, action: InputAction, mut pred: impl FnMut(&str) -> bool) -> bool {
-        self.bindings
-            .get(&action)
-            .is_some_and(|list| list.iter().any(|k| pred(k)))
+        self.bindings.get(&action).is_some_and(|list| list.iter().any(|k| pred(k)))
     }
 
     /// The names bound to `action` (empty if unbound).
@@ -626,8 +686,7 @@ impl InputState {
     }
 
     pub fn was_pressed(&self, name: &str) -> bool {
-        self.pressed.contains(name)
-            || gamepad_bit(name).is_some_and(|b| self.gamepad_pressed & b != 0)
+        self.pressed.contains(name) || gamepad_bit(name).is_some_and(|b| self.gamepad_pressed & b != 0)
     }
 
     pub fn action_held(&self, map: &InputMap, action: InputAction) -> bool {
@@ -651,6 +710,9 @@ pub struct GamepadFrame {
     pub pressed_mask: u32,
     /// Buttons currently held on any connected pad.
     pub held_mask: u32,
+    /// Left and right trigger axes, `0..1` (0 released). A pad that reports a trigger only as a
+    /// button gives 0 or 1. Merged frames take the largest value over the pads.
+    pub triggers: [f32; 2],
     /// Fixed menu navigation edges: D-pad, South (confirm), East (back).
     pub menu_up: bool,
     pub menu_down: bool,
@@ -671,17 +733,13 @@ impl GamepadFrame {
 
     /// True if any menu navigation edge is set.
     pub fn any_menu_nav(&self) -> bool {
-        self.menu_up
-            || self.menu_down
-            || self.menu_left
-            || self.menu_right
-            || self.menu_confirm
-            || self.menu_back
+        self.menu_up || self.menu_down || self.menu_left || self.menu_right || self.menu_confirm || self.menu_back
     }
 }
 
 /// Every connected pad for one frame: `pads` holds `(slot, frame)` for each pad, by slot, and
-/// `merged` is all of them together (sticks summed and clamped, buttons and menu edges combined).
+/// `merged` is all of them together (sticks summed and clamped, buttons and menu edges combined,
+/// trigger axes the largest).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GamepadSnapshot {
     pub merged: GamepadFrame,
@@ -722,8 +780,9 @@ fn trigger_bits() -> [u32; 2] {
 /// or above `trigger_threshold` (their press edge is the frame they cross it, or the frame the
 /// backend reports a press event for a trigger that was not held in the previous frame, so a
 /// pull and release between two polls still presses and one pull never presses twice), other
-/// buttons as the backend reports them. `prev_held` is this pad's `held_mask` from the previous
-/// frame.
+/// buttons as the backend reports them. The trigger axes are the analog values clamped to `0..1`
+/// (0 for a value that is not finite), or 0/1 from the button for a pad without analog triggers.
+/// `prev_held` is this pad's `held_mask` from the previous frame.
 pub fn pad_frame(raw: &RawPadSample, prev_held: u32, deadzone: f32, trigger_threshold: f32) -> GamepadFrame {
     let dz = deadzone.clamp(0.05, 0.50);
     let (lx, ly) = apply_radial_deadzone(raw.left_stick.0, raw.left_stick.1, dz);
@@ -744,6 +803,12 @@ pub fn pad_frame(raw: &RawPadSample, prev_held: u32, deadzone: f32, trigger_thre
     // for it while it was not held in the previous frame (a pull and release between two polls).
     let pressed = (raw.press_events & !trig_all) | ((held | raw.press_events) & !prev_held & trig_all);
     let event = |name: &str| gamepad_bit(name).is_some_and(|b| raw.press_events & b != 0);
+    let triggers = std::array::from_fn(|k| match raw.triggers[k] {
+        Some(v) if v.is_finite() => v.clamp(0.0, 1.0),
+        Some(_) => 0.0,
+        None if raw.buttons_down & trig[k] != 0 => 1.0,
+        None => 0.0,
+    });
     GamepadFrame {
         connected_count: 1,
         move_forward: ly,
@@ -752,6 +817,7 @@ pub fn pad_frame(raw: &RawPadSample, prev_held: u32, deadzone: f32, trigger_thre
         look_pitch_rate: -ry,
         pressed_mask: pressed,
         held_mask: held,
+        triggers,
         menu_up: event("GamepadDPadUp"),
         menu_down: event("GamepadDPadDown"),
         menu_left: event("GamepadDPadLeft"),
@@ -761,7 +827,8 @@ pub fn pad_frame(raw: &RawPadSample, prev_held: u32, deadzone: f32, trigger_thre
     }
 }
 
-/// All pads as one frame, the way a single-player game sees them.
+/// All pads as one frame, the way a single-player game sees them (trigger axes: the largest
+/// value over the pads).
 pub fn merge_pad_frames(pads: &[(usize, GamepadFrame)]) -> GamepadFrame {
     let mut out = GamepadFrame::default();
     for (_, f) in pads {
@@ -772,6 +839,9 @@ pub fn merge_pad_frames(pads: &[(usize, GamepadFrame)]) -> GamepadFrame {
         out.look_pitch_rate += f.look_pitch_rate;
         out.pressed_mask |= f.pressed_mask;
         out.held_mask |= f.held_mask;
+        for (o, v) in out.triggers.iter_mut().zip(f.triggers) {
+            *o = o.max(v);
+        }
         out.menu_up |= f.menu_up;
         out.menu_down |= f.menu_down;
         out.menu_left |= f.menu_left;
@@ -807,11 +877,7 @@ impl PadSlots {
                 None => self.slots.push(Some(id)),
             }
         }
-        self.slots
-            .iter()
-            .enumerate()
-            .filter_map(|(slot, s)| s.map(|id| (slot, id)))
-            .collect()
+        self.slots.iter().enumerate().filter_map(|(slot, s)| s.map(|id| (slot, id))).collect()
     }
 }
 
@@ -831,11 +897,7 @@ impl Default for GamepadPoller {
 
 impl GamepadPoller {
     pub fn new() -> Self {
-        Self {
-            gilrs: Gilrs::new().ok(),
-            slots: PadSlots::default(),
-            prev_held: Vec::new(),
-        }
+        Self { gilrs: Gilrs::new().ok(), slots: PadSlots::default(), prev_held: Vec::new() }
     }
 
     /// All connected pads merged into one frame, triggers at [`DEFAULT_TRIGGER_THRESHOLD`].
@@ -870,8 +932,7 @@ impl GamepadPoller {
             let mut s = RawPadSample {
                 left_stick: (gp.value(Axis::LeftStickX), gp.value(Axis::LeftStickY)),
                 right_stick: (gp.value(Axis::RightStickX), gp.value(Axis::RightStickY)),
-                triggers: [Button::LeftTrigger2, Button::RightTrigger2]
-                    .map(|b| gp.button_data(b).map(|d| d.value())),
+                triggers: [Button::LeftTrigger2, Button::RightTrigger2].map(|b| gp.button_data(b).map(|d| d.value())),
                 press_events: events.iter().find(|(e, _)| *e == id).map_or(0, |e| e.1),
                 ..RawPadSample::default()
             };
@@ -964,10 +1025,7 @@ mod tests {
         assert_eq!(map.bound_names(InputAction::Jump), ["KeyJ".to_string()]);
         let defaults = InputMap::default();
         assert_eq!(map.bound_names(InputAction::Pause), defaults.bound_names(InputAction::Pause));
-        assert_eq!(
-            map.bound_names(InputAction::MoveForward),
-            defaults.bound_names(InputAction::MoveForward)
-        );
+        assert_eq!(map.bound_names(InputAction::MoveForward), defaults.bound_names(InputAction::MoveForward));
         assert_eq!(map.mouse_sensitivity, defaults.mouse_sensitivity);
 
         // Scalars only, no [bindings] table.
@@ -1051,7 +1109,9 @@ mod tests {
 
     #[test]
     fn control_rows_follow_the_loaded_map() {
-        let (map, _) = InputMap::parse_toml("[bindings]\njump = [\"KeyJ\", \"GamepadSouth\"]\nability_2 = [\"MouseMiddle\"]\n").unwrap();
+        let (map, _) =
+            InputMap::parse_toml("[bindings]\njump = [\"KeyJ\", \"GamepadSouth\"]\nability_2 = [\"MouseMiddle\"]\n")
+                .unwrap();
         let rows = map.control_rows();
         assert!(rows.contains(&("J / Pad A".to_string(), "Jump".to_string())), "{rows:?}");
         assert!(rows.contains(&("MMB".to_string(), "Ability 2".to_string())));
@@ -1154,7 +1214,12 @@ mod tests {
         assert_eq!(slots.update(&[]), []);
 
         let a = pad_frame(
-            &RawPadSample { left_stick: (0.0, 0.8), press_events: bit("GamepadSouth"), buttons_down: bit("GamepadSouth"), ..RawPadSample::default() },
+            &RawPadSample {
+                left_stick: (0.0, 0.8),
+                press_events: bit("GamepadSouth"),
+                buttons_down: bit("GamepadSouth"),
+                ..RawPadSample::default()
+            },
             0,
             0.16,
             0.5,

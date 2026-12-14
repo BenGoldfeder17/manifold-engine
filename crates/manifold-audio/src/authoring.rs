@@ -129,7 +129,11 @@ impl AudioCenter {
         let _ = writeln!(o, "Parameters:");
         for (i, n) in d.param_names.iter().enumerate() {
             let p = d.params[i];
-            let smoothing = if p.coeff >= 1.0 { "none".to_string() } else { format!("{:.3} s", -1.0 / ((1.0 - p.coeff).ln() * self.sample_rate)) };
+            let smoothing = if p.coeff >= 1.0 {
+                "none".to_string()
+            } else {
+                format!("{:.3} s", -1.0 / ((1.0 - p.coeff).ln() * self.sample_rate))
+            };
             let _ = writeln!(o, "  {n}: range {}..{}, smoothing {smoothing}, now {:.3}", p.min, p.max, p.value);
         }
         let _ = writeln!(o, "States:");
@@ -196,7 +200,15 @@ impl AudioCenter {
         if !s.stingers.is_empty() {
             let _ = writeln!(o, "Stingers:");
             for st in &s.stingers {
-                let _ = writeln!(o, "  {}: {} (sync {}, gain {}, duck {})", st.name, st.clip, st.sync.as_str(), st.gain, st.duck);
+                let _ = writeln!(
+                    o,
+                    "  {}: {} (sync {}, gain {}, duck {})",
+                    st.name,
+                    st.clip,
+                    st.sync.as_str(),
+                    st.gain,
+                    st.duck
+                );
             }
         }
         if !s.bindings.is_empty() {
@@ -206,9 +218,13 @@ impl AudioCenter {
                     BindingCondition::Zone(z) => format!("player in zone {z}"),
                     BindingCondition::NearNpc { id, radius } => format!("NPC '{id}' within {radius} cells"),
                     BindingCondition::NearNpcRole { role, radius } => format!("a {role} NPC within {radius} cells"),
-                    BindingCondition::NearNpcFaction { faction, radius } => format!("a '{faction}' NPC within {radius} cells"),
+                    BindingCondition::NearNpcFaction { faction, radius } => {
+                        format!("a '{faction}' NPC within {radius} cells")
+                    }
                     BindingCondition::NearActor { id, radius } => format!("actor '{id}' within {radius} cells"),
-                    BindingCondition::NearActorTag { tag, radius } => format!("an actor tagged '{tag}' within {radius} cells"),
+                    BindingCondition::NearActorTag { tag, radius } => {
+                        format!("an actor tagged '{tag}' within {radius} cells")
+                    }
                     BindingCondition::Event { name, id } => match id {
                         Some(id) => format!("event {name} ({id})"),
                         None => format!("event {name}"),
@@ -231,7 +247,14 @@ impl AudioCenter {
                     fx.push(format!("closeness -> {}", d.param_names[p as usize]));
                 }
                 let active = d.binding_active.get(i).copied().unwrap_or(false);
-                let _ = writeln!(o, "  {}: {cond} => {} (priority {}{})", i + 1, fx.join(", "), b.priority, if active { ", holding" } else { "" });
+                let _ = writeln!(
+                    o,
+                    "  {}: {cond} => {} (priority {}{})",
+                    i + 1,
+                    fx.join(", "),
+                    b.priority,
+                    if active { ", holding" } else { "" }
+                );
             }
         }
         if !s.mix.is_empty() {
@@ -320,7 +343,9 @@ impl AudioCenter {
             }
             let sources: Vec<&RState> = match t.from {
                 Some(f) => vec![&s.states[f as usize]],
-                None => s.states.iter().filter(|st| Some(st.name.as_str()) != t.to.map(|i| self.state_name(i))).collect(),
+                None => {
+                    s.states.iter().filter(|st| Some(st.name.as_str()) != t.to.map(|i| self.state_name(i))).collect()
+                }
             };
             let untimed: Vec<&str> = sources
                 .iter()
@@ -385,12 +410,8 @@ impl AudioCenter {
             return Err(format!("timeline ambience: unknown clip '{a}'"));
         }
         let total = ((tl.seconds as f64) * sr as f64).round() as usize;
-        let mut cues: Vec<(usize, usize)> = tl
-            .cue
-            .iter()
-            .enumerate()
-            .map(|(i, c)| (((c.at as f64) * sr as f64).round() as usize, i))
-            .collect();
+        let mut cues: Vec<(usize, usize)> =
+            tl.cue.iter().enumerate().map(|(i, c)| (((c.at as f64) * sr as f64).round() as usize, i)).collect();
         cues.sort();
         let mut out = vec![0.0f32; total * 2];
         let mut frame = 0usize;

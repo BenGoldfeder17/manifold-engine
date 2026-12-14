@@ -41,16 +41,8 @@ impl Camera {
         let side = if self.mirror { -1.0 } else { 1.0 };
         let r0 = [r0[0] * side, r0[1] * side, 0.0];
         let (sr, cr) = self.roll.sin_cos();
-        let right = [
-            r0[0] * cr + u0[0] * sr,
-            r0[1] * cr + u0[1] * sr,
-            r0[2] * cr + u0[2] * sr,
-        ];
-        let up = [
-            u0[0] * cr - r0[0] * sr,
-            u0[1] * cr - r0[1] * sr,
-            u0[2] * cr - r0[2] * sr,
-        ];
+        let right = [r0[0] * cr + u0[0] * sr, r0[1] * cr + u0[1] * sr, r0[2] * cr + u0[2] * sr];
+        let up = [u0[0] * cr - r0[0] * sr, u0[1] * cr - r0[1] * sr, u0[2] * cr - r0[2] * sr];
         (fwd, right, up)
     }
 
@@ -68,11 +60,7 @@ impl Camera {
 }
 
 fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
 pub mod sprite_kind {
@@ -278,7 +266,12 @@ impl Default for PlacedDecal {
 /// surface normal `normal`, both in `cell`'s chart, such as a ray or projectile hit. `None` when
 /// the point is not on the cell's floor, ceiling or one of its wall slabs (a prop, a pillar, a
 /// mesh, mid-air, an open edge).
-pub fn decal_surface_at(world: &World, cell: CellId, pos: [f32; 3], normal: [f32; 3]) -> Option<(DecalSurface, [f32; 2])> {
+pub fn decal_surface_at(
+    world: &World,
+    cell: CellId,
+    pos: [f32; 3],
+    normal: [f32; 3],
+) -> Option<(DecalSurface, [f32; 2])> {
     if cell as usize >= world.len() {
         return None;
     }
@@ -293,14 +286,16 @@ pub fn decal_surface_at(world: &World, cell: CellId, pos: [f32; 3], normal: [f32
     }
     // The wall whose inward normal (`-EDGE_N`) the hit normal follows most.
     let e = (0..4u8).max_by(|&a, &b| {
-        let f = |e: u8| -(crate::topo::EDGE_N[e as usize][0] * normal[0] + crate::topo::EDGE_N[e as usize][1] * normal[1]);
+        let f =
+            |e: u8| -(crate::topo::EDGE_N[e as usize][0] * normal[0] + crate::topo::EDGE_N[e as usize][1] * normal[1]);
         f(a).total_cmp(&f(b))
     })?;
     if c.edges[e as usize].kind == crate::world::EdgeKind::Open {
         return None;
     }
     let (depth, along) = crate::topo::edge_coords(e, [x, y]);
-    (depth <= crate::consts::WALL_T + TOL && depth >= -TOL)
+    (-TOL..=crate::consts::WALL_T + TOL)
+        .contains(&depth)
         .then_some((DecalSurface::Wall(e), [along.clamp(0.0, 1.0), (pos[2] - c.floor.at(x, y)).max(0.0)]))
 }
 
@@ -363,23 +358,163 @@ pub fn hear(world: &World, listener: &Pose, at: &SoundAt, max_steps: u32) -> Opt
     best
 }
 
+/// Cells each flood of [`hear_within`] may unfold. A 64-cell range in a fully open world holds
+/// about 12,900 cells; beyond the cap the farthest squares are left out.
+const HEAR_WITHIN_MAX_CELLS: usize = 16384;
+
+/// `hear` bounded by straight-line distance `max_dist` (cells) instead of portal steps: the
+/// nearest image of the sound within `max_dist` of the listener, searched from both ends as
+/// `hear` does. `None` beyond `max_dist` or without a sight path.
+///
+/// Distance is measured in the listener's unfolded chart, so in an open area the range is a
+/// circle, not a diamond of cell crossings. A sound in the listener's own cell is measured
+/// directly (as in `hear`) and is not heard when farther than `max_dist`. A non-finite or
+/// negative `max_dist` hears nothing.
+///
+/// Each flood expands cells nearest first and stops at the nearest image found, so the cost
+/// grows with the sound's distance (about `pi * d^2` cells for a sound `d` cells away in the
+/// open), not with `max_dist`; a sound that is not heard costs the whole area within `max_dist`.
+/// Where a cell appears more than once (portals, wrap-around), an appearance nearer than the one
+/// found is looked for only through squares nearer than the one found, so the appearance used
+/// can be farther than the nearest one, which `hear` can pick.
+pub fn hear_within(world: &World, listener: &Pose, at: &SoundAt, max_dist: f32) -> Option<SoundCue> {
+    hear_within_counted(world, listener, at, max_dist).0
+}
+
+/// [`hear_within`] plus the number of cells its floods expanded.
+fn hear_within_counted(world: &World, listener: &Pose, at: &SoundAt, max_dist: f32) -> (Option<SoundCue>, usize) {
+    if !max_dist.is_finite() || max_dist < 0.0 {
+        return (None, 0);
+    }
+    if at.cell == listener.cell {
+        let cue = cue_from(listener, at.pos, at);
+        return ((cue.distance <= max_dist).then_some(cue), 0);
+    }
+    let from = [listener.x, listener.y];
+    let (fwd, fwd_expanded) = nearest_image(world, listener.cell, from, at.cell, at.pos, max_dist);
+    let mut best = fwd.map(|(_, x)| cue_from(listener, x.point(at.pos), at));
+    // The reverse flood only has to beat the image already found.
+    let reach = fwd.map_or(max_dist, |(d, _)| d);
+    let (rev, rev_expanded) = nearest_image(world, at.cell, at.pos, listener.cell, from, reach);
+    if let Some((_, x)) = rev {
+        let cue = cue_from(listener, x.inverse().point(at.pos), at);
+        if cue.distance <= max_dist && best.is_none_or(|b| cue.distance < b.distance) {
+            best = Some(cue);
+        }
+    }
+    (best, fwd_expanded + rev_expanded)
+}
+
+/// Best-first flood from `root` through sight-passable edges for the nearest appearance of
+/// `target`: the transform placing `target` in `root`'s chart whose image of `target_pos` is
+/// nearest `from` and within `max_dist`, with that distance; plus the number of cells expanded.
+///
+/// Cells are expanded nearest square first (distance from `from` to the cell's square in
+/// `root`'s chart), and the search stops once the nearest unexpanded square is no nearer than
+/// the best image found, so its cost grows with the distance of the sound, not with `max_dist`.
+/// Until an image is found it covers every square within `max_dist` reachable through squares
+/// within `max_dist`, as [`crate::topo::unfold_within`] does, so in a world where each cell has
+/// one appearance the answer is the same as a full flood. At most [`HEAR_WITHIN_MAX_CELLS`]
+/// cells are listed; the farthest squares are the ones left out.
+fn nearest_image(
+    world: &World,
+    root: CellId,
+    from: [f32; 2],
+    target: CellId,
+    target_pos: [f32; 2],
+    max_dist: f32,
+) -> (Option<(f32, crate::topo::Xf)>, usize) {
+    use crate::topo::{Xf, image_key, square_distance, xf_of};
+    use std::cmp::Reverse;
+    if (root as usize) >= world.len() || !from[0].is_finite() || !from[1].is_finite() || max_dist.is_nan() {
+        return (None, 0);
+    }
+    let image_dist = |x: &Xf| {
+        let p = x.point(target_pos);
+        ((p[0] - from[0]).powi(2) + (p[1] - from[1]).powi(2)).sqrt()
+    };
+    let mut best: Option<(f32, Xf)> = None;
+    let consider = |best: &mut Option<(f32, Xf)>, cell: CellId, x: &Xf| {
+        if cell == target {
+            let d = image_dist(x);
+            if d <= max_dist && best.is_none_or(|(b, _)| d < b) {
+                *best = Some((d, *x));
+            }
+        }
+    };
+    let root_dist = square_distance(&Xf::IDENTITY, from);
+    if root_dist > max_dist {
+        return (None, 0);
+    }
+    consider(&mut best, root, &Xf::IDENTITY);
+    // Square distances are finite and non-negative, so their bit patterns order like the values;
+    // the push index breaks ties, so the order is deterministic.
+    let mut nodes = vec![(root, Xf::IDENTITY)];
+    let mut heap = std::collections::BinaryHeap::new();
+    heap.push(Reverse((root_dist.to_bits(), 0u32)));
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(image_key(root, &Xf::IDENTITY));
+    let mut expanded = 0;
+    'flood: while let Some(Reverse((dist_bits, i))) = heap.pop() {
+        if best.is_some_and(|(b, _)| f32::from_bits(dist_bits) >= b) {
+            break;
+        }
+        expanded += 1;
+        let (cell, to_root) = nodes[i as usize];
+        for e in 0..4u8 {
+            let edge = &world.cell(cell).edges[e as usize];
+            if !pass_sight(edge) {
+                continue;
+            }
+            let next = xf_of(e, edge).inverse().then(&to_root);
+            let d = square_distance(&next, from);
+            if d > max_dist || !seen.insert(image_key(edge.to, &next)) {
+                continue;
+            }
+            consider(&mut best, edge.to, &next);
+            if nodes.len() >= HEAR_WITHIN_MAX_CELLS {
+                break 'flood;
+            }
+            heap.push(Reverse((d.to_bits(), nodes.len() as u32)));
+            nodes.push((edge.to, next));
+        }
+    }
+    (best, expanded)
+}
+
+#[cfg(test)]
+mod hear_within_cost {
+    use super::*;
+
+    /// The work of `hear_within` grows with how far the sound is, not with `max_dist` (#74).
+    #[test]
+    fn a_near_sound_expands_only_the_cells_around_it() {
+        let mut b = crate::builder::WorldBuilder::new();
+        let p = b.grid(80, 80);
+        let w = b.finish(crate::world::LevelMeta::default());
+        let listener = Pose::new(p.at(40, 40), 0.5, 0.5, 0.0);
+        let at = SoundAt { kind: SoundKind::ImpactKnock, cell: p.at(45, 40), pos: [0.5, 0.5], gain: 1.0 };
+        let (cue, expanded) = hear_within_counted(&w, &listener, &at, 64.0);
+        let cue = cue.expect("a sound 5 cells away is heard");
+        assert!((cue.distance - 5.0).abs() < 1.0e-3, "distance {}", cue.distance);
+        // Each of the two floods expands the squares nearer than the sound: about pi * 5.7^2.
+        let per_flood = (std::f32::consts::PI * 7.0 * 7.0).ceil() as usize + 50;
+        assert!(
+            expanded <= 2 * per_flood,
+            "{expanded} cells expanded for a sound 5 cells away, bound {}",
+            2 * per_flood
+        );
+    }
+}
+
 fn cue_from(listener: &Pose, p: [f32; 2], at: &SoundAt) -> SoundCue {
     let v = [p[0] - listener.x, p[1] - listener.y];
     let distance = (v[0] * v[0] + v[1] * v[1]).sqrt();
     let (s, c) = listener.yaw.sin_cos();
     let side = if listener.mirror { -1.0 } else { 1.0 };
     let right = [s * side, -c * side];
-    let pan = if distance < 1.0e-4 {
-        0.0
-    } else {
-        ((v[0] * right[0] + v[1] * right[1]) / distance).clamp(-1.0, 1.0)
-    };
-    SoundCue {
-        kind: at.kind,
-        pan,
-        distance,
-        gain: at.gain,
-    }
+    let pan = if distance < 1.0e-4 { 0.0 } else { ((v[0] * right[0] + v[1] * right[1]) / distance).clamp(-1.0, 1.0) };
+    SoundCue { kind: at.kind, pan, distance, gain: at.gain }
 }
 
 /// Selectable post-processing camera look profile.
@@ -448,9 +583,33 @@ pub struct HudState {
     pub crouched: bool,
     pub mirrored: bool,
     pub crosshair: bool,
+    /// Which built-in HUD panels are drawn. All on by default. A level load builds a new session,
+    /// so a game sets these again in `on_level_loaded`.
+    #[serde(default)]
+    pub panels: HudPanels,
+    /// Title and subtitle of the Game Over panel. `None` (the default) draws the built-in
+    /// "SIGNAL LOST" panel, whose subtitle mentions `[F9]` only when the session belongs to a
+    /// `LevelManager`. An empty subtitle draws the title alone. Hide the panel with
+    /// `panels.status_modal = false`.
+    #[serde(default)]
+    pub game_over_text: Option<StatusText>,
+    /// Title and subtitle of the Victory panel. `None` (the default) draws the built-in
+    /// "SECTOR CLEARED" panel, whose subtitle mentions `[F6]` only when the session belongs to a
+    /// `LevelManager`. An empty subtitle draws the title alone. Hide the panel with
+    /// `panels.status_modal = false`.
+    #[serde(default)]
+    pub victory_text: Option<StatusText>,
     pub objective_text: String,
     pub status_line: String,
     pub message: Option<String>,
+    /// Hide the built-in combat panels: the same as switching off compass, minimap, telemetry,
+    /// vitals and weapon dock in `panels` (`HudPanels::MINIMAL`, ANDed with `panels`). The vitals
+    /// card also carries stamina, flashlight battery and crouch state, and the weapon dock the
+    /// item list and the NPC / quest counter, so those go too. The title / objective card, the
+    /// crosshair, toasts, the interaction prompt, dialogue, the Game Over / Victory panel and the
+    /// game's own HUD elements stay. For games that are not about fighting. Default `false`.
+    #[serde(default)]
+    pub minimal: bool,
 }
 
 impl Default for HudState {
@@ -468,9 +627,113 @@ impl Default for HudState {
             crouched: false,
             mirrored: false,
             crosshair: true,
+            panels: HudPanels::default(),
+            game_over_text: None,
+            victory_text: None,
             objective_text: String::new(),
             status_line: String::new(),
             message: None,
+            minimal: false,
         }
+    }
+}
+
+/// Which built-in HUD panels are drawn (`HudState::panels`). All on by default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HudPanels {
+    /// Top-left title / objective card (or the camcorder REC badge in its place).
+    pub title_card: bool,
+    /// Top-centre compass strip.
+    pub compass: bool,
+    /// Top-right radar. Drawn only when the player's Minimap setting is on as well.
+    pub minimap: bool,
+    /// BGM / FPS pills. Drawn only when the player's Telemetry setting is on as well.
+    pub telemetry: bool,
+    /// Bottom-left HP / STAMINA / LIGHT / GROUNDED card.
+    pub vitals: bool,
+    /// Bottom-right weapon, magazine, NPCS / QUESTS and ITEMS dock.
+    pub weapon_dock: bool,
+    /// Centre-top message toast (`HudState::message`).
+    pub messages: bool,
+    /// The "E Collect ..." interaction prompt.
+    pub interact_prompt: bool,
+    /// The Game Over / Victory panel.
+    pub status_modal: bool,
+}
+
+impl Default for HudPanels {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
+impl HudPanels {
+    /// Every panel on (the default).
+    pub const ALL: Self = Self {
+        title_card: true,
+        compass: true,
+        minimap: true,
+        telemetry: true,
+        vitals: true,
+        weapon_dock: true,
+        messages: true,
+        interact_prompt: true,
+        status_modal: true,
+    };
+    /// Every panel off.
+    pub const NONE: Self = Self {
+        title_card: false,
+        compass: false,
+        minimap: false,
+        telemetry: false,
+        vitals: false,
+        weapon_dock: false,
+        messages: false,
+        interact_prompt: false,
+        status_modal: false,
+    };
+    /// What `HudState::minimal` shows: `ALL` without compass, minimap, telemetry, vitals and
+    /// weapon dock (title card, crosshair, toasts, prompt, status panel and `hud_custom` stay).
+    pub const MINIMAL: Self = Self {
+        title_card: true,
+        compass: false,
+        minimap: false,
+        telemetry: false,
+        vitals: false,
+        weapon_dock: false,
+        messages: true,
+        interact_prompt: true,
+        status_modal: true,
+    };
+
+    /// Each bit of `self` AND the same bit of `other`.
+    fn and(self, other: Self) -> Self {
+        Self {
+            title_card: self.title_card && other.title_card,
+            compass: self.compass && other.compass,
+            minimap: self.minimap && other.minimap,
+            telemetry: self.telemetry && other.telemetry,
+            vitals: self.vitals && other.vitals,
+            weapon_dock: self.weapon_dock && other.weapon_dock,
+            messages: self.messages && other.messages,
+            interact_prompt: self.interact_prompt && other.interact_prompt,
+            status_modal: self.status_modal && other.status_modal,
+        }
+    }
+}
+
+/// Title and subtitle of the Game Over or Victory panel (`HudState::game_over_text` / `victory_text`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct StatusText {
+    pub title: String,
+    pub subtitle: String,
+}
+
+impl HudState {
+    /// The panels actually drawn: `panels`, with the `MINIMAL` set switched off when `minimal`
+    /// (each bit is `panels.bit && MINIMAL.bit`), else `panels` unchanged.
+    pub fn effective_panels(&self) -> HudPanels {
+        if self.minimal { self.panels.and(HudPanels::MINIMAL) } else { self.panels }
     }
 }

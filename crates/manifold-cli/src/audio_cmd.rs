@@ -9,11 +9,7 @@ use std::fs;
 use std::path::Path;
 
 fn load_center(dir: &Path, sample_rate: u32) -> AudioCenter {
-    if dir.is_dir() {
-        AudioCenter::load_from_dir(dir, sample_rate)
-    } else {
-        AudioCenter::builtin_starter(sample_rate)
-    }
+    if dir.is_dir() { AudioCenter::load_from_dir(dir, sample_rate) } else { AudioCenter::builtin_starter(sample_rate) }
 }
 
 /// Check every level's audio references (music / ambience tracks, audio rule actions) and the
@@ -48,7 +44,8 @@ fn check_levels(ac: &AudioCenter, mgr: &LevelManager, v: &mut AudioValidation) {
         let world = match d.source.compile() {
             Ok((w, _)) => w,
             Err(e) => {
-                v.warnings.push(format!("{ctx}: not checked, it does not compile ({e}); run `manifold levels validate`"));
+                v.warnings
+                    .push(format!("{ctx}: not checked, it does not compile ({e}); run `manifold levels validate`"));
                 continue;
             }
         };
@@ -64,9 +61,9 @@ fn check_levels(ac: &AudioCenter, mgr: &LevelManager, v: &mut AudioValidation) {
         let actions = world.meta.rules.iter().map(|r| (format!("rule '{}'", r.id), &r.actions)).chain(
             world.meta.npcs.iter().flat_map(|n| {
                 n.dialogue.iter().flat_map(move |node| {
-                    node.choices
-                        .iter()
-                        .map(move |c| (format!("npc '{}' dialogue '{}' choice '{}'", n.id, node.id, c.label), &c.actions))
+                    node.choices.iter().map(move |c| {
+                        (format!("npc '{}' dialogue '{}' choice '{}'", n.id, node.id, c.label), &c.actions)
+                    })
                 })
             }),
         );
@@ -86,8 +83,12 @@ fn check_levels(ac: &AudioCenter, mgr: &LevelManager, v: &mut AudioValidation) {
                     RuleAction::PlaySfx { slug } if !clip(slug) && !ac.palette_has(slug) => {
                         Some(format!("PlaySfx: '{slug}' is neither a clip nor a palette sound"))
                     }
-                    RuleAction::PlayMusic { track } if !clip(track) => Some(format!("PlayMusic: '{track}' is not a clip")),
-                    RuleAction::SetAmbience { track } if !clip(track) => Some(format!("SetAmbience: '{track}' is not a clip")),
+                    RuleAction::PlayMusic { track } if !clip(track) => {
+                        Some(format!("PlayMusic: '{track}' is not a clip"))
+                    }
+                    RuleAction::SetAmbience { track } if !clip(track) => {
+                        Some(format!("SetAmbience: '{track}' is not a clip"))
+                    }
                     _ => None,
                 };
                 if let Some(b) = bad {
@@ -99,7 +100,9 @@ fn check_levels(ac: &AudioCenter, mgr: &LevelManager, v: &mut AudioValidation) {
     // Proximity bindings whose target no level contains (a warning: the game may spawn it).
     for (i, c) in ac.binding_conditions().iter().enumerate() {
         let missing = match c {
-            BindingCondition::NearNpc { id, .. } if !npc_ids.contains(id) => Some(format!("near_npc '{id}': no level has an NPC with this id")),
+            BindingCondition::NearNpc { id, .. } if !npc_ids.contains(id) => {
+                Some(format!("near_npc '{id}': no level has an NPC with this id"))
+            }
             BindingCondition::NearNpcRole { role, .. } if !roles.contains(role) => {
                 Some(format!("near_npc_role '{role}': no level has an NPC with this role"))
             }
@@ -115,7 +118,8 @@ fn check_levels(ac: &AudioCenter, mgr: &LevelManager, v: &mut AudioValidation) {
             _ => None,
         };
         if let Some(m) = missing {
-            v.warnings.push(format!("score.toml binding {}: {m}; it holds only for one the game spawns at run time", i + 1));
+            v.warnings
+                .push(format!("score.toml binding {}: {m}; it holds only for one the game spawns at run time", i + 1));
         }
     }
 }
@@ -123,11 +127,7 @@ fn check_levels(ac: &AudioCenter, mgr: &LevelManager, v: &mut AudioValidation) {
 pub fn validate(dir: &Path) -> Result<(), String> {
     let ac = load_center(dir, 22_050);
     let mut v = ac.validate_content();
-    let mgr = if dir.is_dir() {
-        LevelManager::load_from_dir(dir)
-    } else {
-        Ok(LevelManager::builtin_starter())
-    };
+    let mgr = if dir.is_dir() { LevelManager::load_from_dir(dir) } else { Ok(LevelManager::builtin_starter()) };
     match mgr {
         Ok(m) => check_levels(&ac, &m, &mut v),
         Err(e) => v.errors.push(format!("level playlist: {e}")),
@@ -150,11 +150,7 @@ pub fn validate(dir: &Path) -> Result<(), String> {
         println!("  [WARN]  {w}");
     }
     println!("{} error(s), {} warning(s)", v.errors.len(), v.warnings.len());
-    if v.errors.is_empty() {
-        Ok(())
-    } else {
-        Err(format!("audio validation failed with {} error(s)", v.errors.len()))
-    }
+    if v.errors.is_empty() { Ok(()) } else { Err(format!("audio validation failed with {} error(s)", v.errors.len())) }
 }
 
 pub fn print_score(dir: &Path) -> Result<(), String> {
@@ -202,11 +198,11 @@ pub fn timeline(dir: &Path, file: &Path, out: &Path) -> Result<(), String> {
     fs::write(out, r.to_wav()).map_err(|e| format!("write error: {e}"))?;
     let s = &r.stats;
     println!("Rendered {} s at {} Hz -> {}", tl.seconds, tl.sample_rate, out.display());
-    println!("peak {:.4}  rms {:.4}  max_step {:.4} (frame {})  clicks(>0.25) {}", s.peak, s.rms, s.max_step, s.max_step_frame, s.clicks);
     println!(
-        "rms per second: {}",
-        s.rms_per_second.iter().map(|x| format!("{x:.3}")).collect::<Vec<_>>().join(" ")
+        "peak {:.4}  rms {:.4}  max_step {:.4} (frame {})  clicks(>0.25) {}",
+        s.peak, s.rms, s.max_step, s.max_step_frame, s.clicks
     );
+    println!("rms per second: {}", s.rms_per_second.iter().map(|x| format!("{x:.3}")).collect::<Vec<_>>().join(" "));
     for (secs, frame, state) in &r.transitions {
         println!("transition: {state} at {secs:.4} s (frame {frame})");
     }
@@ -227,10 +223,17 @@ pub fn init_score(dir: &Path, force: bool) -> Result<(), String> {
     let files = [("score.toml", SCORE_TEMPLATE), ("palette.toml", PALETTE_TEMPLATE)];
     // Check both before writing either: a refusal leaves the folder as it was.
     if !force {
-        let existing: Vec<String> =
-            files.iter().map(|(n, _)| audio.join(n)).filter(|p| p.exists()).map(|p| format!("'{}'", p.display())).collect();
+        let existing: Vec<String> = files
+            .iter()
+            .map(|(n, _)| audio.join(n))
+            .filter(|p| p.exists())
+            .map(|p| format!("'{}'", p.display()))
+            .collect();
         if !existing.is_empty() {
-            return Err(format!("{} already exist(s); nothing written (use --force to overwrite)", existing.join(" and ")));
+            return Err(format!(
+                "{} already exist(s); nothing written (use --force to overwrite)",
+                existing.join(" and ")
+            ));
         }
     }
     for (name, text) in files {
@@ -238,7 +241,11 @@ pub fn init_score(dir: &Path, force: bool) -> Result<(), String> {
         fs::write(&path, text).map_err(|e| format!("failed writing '{}': {e}", path.display()))?;
         println!("Wrote {}", path.display());
     }
-    println!("Next: edit them, then `manifold audio validate --dir {}` and `manifold audio score --dir {}`.", dir.display(), dir.display());
+    println!(
+        "Next: edit them, then `manifold audio validate --dir {}` and `manifold audio score --dir {}`.",
+        dir.display(),
+        dir.display()
+    );
     Ok(())
 }
 

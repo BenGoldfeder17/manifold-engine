@@ -46,10 +46,7 @@ pub fn prelude() -> String {
     }
 
     for (slug, v) in mat::ALL_NAMES {
-        s.push_str(&format!(
-            "const MAT_{}: u32 = {v}u;\n",
-            slug.to_ascii_uppercase()
-        ));
+        s.push_str(&format!("const MAT_{}: u32 = {v}u;\n", slug.to_ascii_uppercase()));
     }
     s.push_str(&format!("const MAT_SKY: u32 = {}u;\n", mat::SKY));
 
@@ -175,6 +172,8 @@ pub fn prelude() -> String {
         ("SHOWCASE", flag::SHOWCASE),
         ("MAIN_PATH", flag::MAIN_PATH),
         ("TRIGGER_ZONE", flag::TRIGGER_ZONE),
+        ("OPEN_BOUNDARY", flag::OPEN_BOUNDARY),
+        ("OPEN_BOUNDARY_EDGE0", flag::OPEN_BOUNDARY_EDGE0),
     ] {
         s.push_str(&format!("const FLAG_{name}: u32 = {v}u;\n"));
     }
@@ -208,10 +207,7 @@ pub fn prelude() -> String {
     ] {
         s.push_str(&format!("const SPRITE_{name}: u32 = {v}u;\n"));
     }
-    s.push_str(&format!(
-        "const MAX_DECALS_PER_CELL: u32 = {}u;\n",
-        crate::view::MAX_DECALS_PER_CELL
-    ));
+    s.push_str(&format!("const MAX_DECALS_PER_CELL: u32 = {}u;\n", crate::view::MAX_DECALS_PER_CELL));
     // Sprite atlas frame size; the number of kinds per atlas column comes from the atlas height.
     s.push_str(&format!(
         "const SPRITE_TILE_W: i32 = {};\nconst SPRITE_TILE_H: i32 = {};\n",
@@ -234,10 +230,7 @@ pub fn prelude() -> String {
     }
     s.push_str("    default { return vec4<f32>(1.0, 0.0, 0.0, 0.0); }\n  }\n}\n");
 
-    let max_parts = (0..prop::COUNT)
-        .map(|k| crate::solid::prop_shape(k).len())
-        .max()
-        .unwrap_or(0);
+    let max_parts = (0..prop::COUNT).map(|k| crate::solid::prop_shape(k).len()).max().unwrap_or(0);
     s.push_str(&format!("const PROP_MAX_PARTS: i32 = {max_parts};\n"));
     s.push_str("fn prop_part_count(kind: u32) -> i32 {\n  switch kind {\n");
     for k in 0..prop::COUNT {
@@ -289,6 +282,7 @@ struct Cell {
   ambient: vec4<f32>,
   lights: array<vec4<f32>, 4>,
   light_src: vec4<u32>,
+  floor_blend: vec4<u32>,
 }
 
 struct Sprite {
@@ -321,6 +315,21 @@ fn sprite_tint(s: Sprite) -> vec3<f32> {
   return vec3<f32>(f32((s.ids.z >> 8u) & 0xFFu), f32((s.ids.z >> 16u) & 0xFFu), f32(s.ids.z >> 24u)) / 255.0;
 }
 fn plane_at(pl: vec4<f32>, p: vec2<f32>) -> f32 { return pl.x + pl.y * (p.x - 0.5) + pl.z * (p.y - 0.5); }
+fn cell_floor_blend_on(c: Cell) -> bool { return (c.floor_blend.x & 0x100u) != 0u; }
+fn cell_floor_blend_mat(c: Cell) -> u32 { return c.floor_blend.x & 0xFFu; }
+// Blend weight of the second floor material at cell-local p: 0 = floor_mat, 1 = blend mat.
+fn cell_floor_blend_t(c: Cell, p: vec2<f32>) -> f32 {
+  if (!cell_floor_blend_on(c)) { return 0.0; }
+  let n = unpack2x16snorm(c.floor_blend.y);
+  let w = f32((c.floor_blend.x >> 16u) & 0xFFu) / 255.0 * 0.5;
+  let d = dot(p - vec2<f32>(0.5), n) - bitcast<f32>(c.floor_blend.z);
+  // smoothstep is undefined for a zero-width band: take the hard side there (d > 0, as below).
+  return select(select(0.0, 1.0, d > 0.0), smoothstep(-0.5 * w, 0.5 * w, d), w > 0.0);
+}
+// Floor material at p without blending (secondary rays): the side t > 0.5 is on.
+fn cell_floor_mat_at(c: Cell, p: vec2<f32>) -> u32 {
+  return select(cell_floor_mat(c), cell_floor_blend_mat(c), cell_floor_blend_t(c, p) > 0.5);
+}
 "#;
 
 const TOPO_FNS: &str = r#"
@@ -405,5 +414,18 @@ fn edge_frame_weight(c: Cell, e: u32, p: vec3<f32>) -> f32 {
   let in_f = ec.y >= op.x - FRAME_BAND && ec.y <= op.y + FRAME_BAND;
   let in_z = zr >= op.z - FRAME_BAND && zr <= op.w + FRAME_BAND;
   return select(0.0, 1.0, in_f && in_z && ec.x <= WALL_T + 1.0e-3);
+}
+// Frame band on an exit panel, which fills its edge's opening: 1 within FRAME_BAND of the
+// opening's sides and top (and of its bottom when the opening starts above the floor), 0 in the
+// panel's interior and for edges without an opening.
+fn edge_panel_frame_weight(c: Cell, e: u32, p: vec3<f32>) -> f32 {
+  let op = kind_opening(edge_kind(c.e_info[e]));
+  if (op.x > op.y) { return 0.0; }
+  let ec = edge_coords(e, p.xy);
+  let zr = p.z - edge_floor_z(c, e);
+  let near_side = ec.y < op.x + FRAME_BAND || ec.y > op.y - FRAME_BAND;
+  let near_top = zr > op.w - FRAME_BAND;
+  let near_bottom = op.z > 0.0 && zr < op.z + FRAME_BAND;
+  return select(0.0, 1.0, near_side || near_top || near_bottom);
 }
 "#;

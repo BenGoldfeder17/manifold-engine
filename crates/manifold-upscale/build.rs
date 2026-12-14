@@ -15,9 +15,8 @@ fn main() {
     }
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    let sdk_dir = env::var("DLSS_SDK")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| manifest_dir.join("../../third_party/dlss-sdk"));
+    let sdk_dir =
+        env::var("DLSS_SDK").map(PathBuf::from).unwrap_or_else(|_| manifest_dir.join("../../third_party/dlss-sdk"));
 
     // Re-run when the SDK appears, disappears or changes, so installing it after a first
     // `--features dlss` build is picked up without `cargo clean`. (While the directory is
@@ -28,19 +27,12 @@ fn main() {
     // (`lib/Windows_x86_64/x64/`); older or repackaged layouts put them directly in it.
     let lib_candidates: &[&str] = match target_arch.as_str() {
         "aarch64" => &["lib/Windows_aarch64/arm64", "lib/Windows_aarch64"],
-        "x86_64" => &[
-            "lib/Windows_x86_64/x64",
-            "lib/Windows_x86_64/x86_64",
-            "lib/Windows_x86_64",
-        ],
+        "x86_64" => &["lib/Windows_x86_64/x64", "lib/Windows_x86_64/x86_64", "lib/Windows_x86_64"],
         _ => return,
     };
 
     let header_path = sdk_dir.join("include/nvsdk_ngx.h");
-    let lib_dir = lib_candidates
-        .iter()
-        .map(|sub| sdk_dir.join(sub))
-        .find(|dir| dir.join("nvsdk_ngx_d.lib").is_file());
+    let lib_dir = lib_candidates.iter().map(|sub| sdk_dir.join(sub)).find(|dir| dir.join("nvsdk_ngx_d.lib").is_file());
 
     let Some(lib_dir) = lib_dir.filter(|_| Path::new(&header_path).is_file()) else {
         println!(

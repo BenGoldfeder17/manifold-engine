@@ -3,24 +3,17 @@
 //! Enables LLMs to inspect world topology, impossible overlaps, portals, lights, spawn, and exits
 //! even on zero-GPU headless CI machines!
 
-use manifold_assets::{
-    AtlasImage, CpuMeshHit, MeshGpuFrame, cpu_ray_mesh_in_cell_textured, cpu_ray_view_model,
-};
+use manifold_assets::{AtlasImage, CpuMeshHit, MeshGpuFrame, cpu_ray_mesh_in_cell_textured, cpu_ray_view_model};
 use manifold_core::consts::EPS;
 use manifold_core::march::{Surf, march, snap_to_edge};
-use manifold_core::solid::{Tag, solid_at};
+use manifold_core::solid::{Tag, open_boundary_edge, ray_solid_at};
 use manifold_core::topo::{EDGE_A, EDGE_N, EDGE_T, pass_link, unfold_all, xf_of};
 use manifold_core::view::Camera;
 use manifold_core::world::{CellId, EdgeKind, World};
 
 /// Render a top-down unfolded architectural map PNG centered on `root`.
 /// Non-Euclidean overlapping sheets render translucently so impossible loops and cone rooms are clearly visible!
-pub fn render_unfolded_map_png(
-    world: &World,
-    root: CellId,
-    max_depth: u32,
-    px_size: u32,
-) -> Result<Vec<u8>, String> {
+pub fn render_unfolded_map_png(world: &World, root: CellId, max_depth: u32, px_size: u32) -> Result<Vec<u8>, String> {
     let size = px_size.max(256);
     let mut img = AtlasImage::new(size, size);
     img.fill_rect(0, 0, size as i32, size as i32, [16, 20, 26, 255]);
@@ -36,10 +29,7 @@ pub fn render_unfolded_map_png(
     let cy = size as f32 * 0.5;
 
     let to_px = |p: [f32; 2]| -> (i32, i32) {
-        (
-            (cx + (p[0] - 0.5) * scale).round() as i32,
-            (cy - (p[1] - 0.5) * scale).round() as i32,
-        )
+        ((cx + (p[0] - 0.5) * scale).round() as i32, (cy - (p[1] - 0.5) * scale).round() as i32)
     };
 
     for u in &unfolded {
@@ -66,10 +56,8 @@ pub fn render_unfolded_map_png(
             for px in lx.max(0)..=rx.min(size as i32 - 1) {
                 let idx = ((py as u32 * size + px as u32) * 4) as usize;
                 img.rgba[idx] = ((img.rgba[idx] as u16 * 3 + base_col[0] as u16 * 2) / 5) as u8;
-                img.rgba[idx + 1] =
-                    ((img.rgba[idx + 1] as u16 * 3 + base_col[1] as u16 * 2) / 5) as u8;
-                img.rgba[idx + 2] =
-                    ((img.rgba[idx + 2] as u16 * 3 + base_col[2] as u16 * 2) / 5) as u8;
+                img.rgba[idx + 1] = ((img.rgba[idx + 1] as u16 * 3 + base_col[1] as u16 * 2) / 5) as u8;
+                img.rgba[idx + 2] = ((img.rgba[idx + 2] as u16 * 3 + base_col[2] as u16 * 2) / 5) as u8;
             }
         }
 
@@ -106,12 +94,7 @@ pub fn render_unfolded_map_png(
 }
 
 /// Pure-CPU first-person ray-cast preview PNG using `manifold_core::march` (zero GPU required).
-pub fn render_cpu_preview_png(
-    world: &World,
-    camera: &Camera,
-    width: u32,
-    height: u32,
-) -> Result<Vec<u8>, String> {
+pub fn render_cpu_preview_png(world: &World, camera: &Camera, width: u32, height: u32) -> Result<Vec<u8>, String> {
     let w = width.max(32);
     let h = height.max(32);
     let mut img = AtlasImage::new(w, h);
@@ -136,11 +119,7 @@ pub fn render_cpu_preview_png(
                 Surf::Miss | Surf::Void => [18.0, 20.0, 26.0],
             };
             let n_bias = 0.75 + 0.25 * hit.n[2].abs();
-            let s = if hit.surf == Surf::Sky {
-                1.0
-            } else {
-                shade * n_bias
-            };
+            let s = if hit.surf == Surf::Sky { 1.0 } else { shade * n_bias };
             img.set_px(
                 px as i32,
                 py as i32,
@@ -175,7 +154,9 @@ pub struct CpuPrimaryHit {
 /// cell ([`cpu_ray_view_model`]: within `VIEW_MODEL_REACH`, through walls), then the cell walk
 /// of [`march`] with every cell's other mesh instances tested against its nearest surface
 /// ([`cpu_ray_mesh_in_cell_textured`]). `textures` is the mesh texture array (for alpha
-/// cutouts; `&[]` tests base alpha only).
+/// cutouts; `&[]` tests base alpha only). Open world boundaries (`flag::OPEN_BOUNDARY`) follow
+/// `march`: no slab on an unlinked `Wall` edge on the world's edge, sky (`12`) where the ray
+/// leaves through one (`open_boundary_edge`).
 pub fn trace_primary_with_meshes(
     world: &World,
     frame: &MeshGpuFrame,
@@ -199,7 +180,15 @@ pub fn trace_primary_with_meshes(
         let remaining = t_max - t_total;
         // This cell only (`max_steps = 0`): its nearest surface, or a miss at its exit.
         let in_cell = march(world, cell, o, d, remaining, 0);
-        let t_axis = |p: f32, v: f32| if v > 0.0 { (1.0 - p) / v } else if v < 0.0 { -p / v } else { f32::INFINITY };
+        let t_axis = |p: f32, v: f32| {
+            if v > 0.0 {
+                (1.0 - p) / v
+            } else if v < 0.0 {
+                -p / v
+            } else {
+                f32::INFINITY
+            }
+        };
         let (tx, ty) = (t_axis(o[0], d[0]), t_axis(o[1], d[1]));
         let (t_exit, e) = if tx < ty {
             (tx.max(0.0), if d[0] > 0.0 { 0u8 } else { 2 })
@@ -209,10 +198,24 @@ pub fn trace_primary_with_meshes(
         let surface_t = (in_cell.surf != Surf::Miss).then_some(in_cell.t);
         let limit = surface_t.unwrap_or(t_exit).min(remaining.max(0.0));
         if let Some(m) = cpu_ray_mesh_in_cell_textured(frame, textures, cell, o, d, limit) {
-            return CpuPrimaryHit { surf: SURF_MESH, cell, t: t_total + m.t, portal_steps: steps, mesh: Some(m), view_model: false };
+            return CpuPrimaryHit {
+                surf: SURF_MESH,
+                cell,
+                t: t_total + m.t,
+                portal_steps: steps,
+                mesh: Some(m),
+                view_model: false,
+            };
         }
         if let Some(st) = surface_t {
-            return CpuPrimaryHit { surf: crate::surf_to_gpu_id(in_cell.surf), cell, t: t_total + st, portal_steps: steps, mesh: None, view_model: false };
+            return CpuPrimaryHit {
+                surf: crate::surf_to_gpu_id(in_cell.surf),
+                cell,
+                t: t_total + st,
+                portal_steps: steps,
+                mesh: None,
+                view_model: false,
+            };
         }
         if !t_exit.is_finite() || t_total + t_exit > t_max || steps >= 192 {
             return miss(cell, t_max, steps);
@@ -221,7 +224,9 @@ pub fn trace_primary_with_meshes(
         o = [o[0] + d[0] * t_exit, o[1] + d[1] * t_exit, o[2] + d[2] * t_exit];
         let edge = &world.cell(cell).edges[e as usize];
         if !edge.linked() {
-            return CpuPrimaryHit { surf: 1, cell, t: t_total, portal_steps: steps, mesh: None, view_model: false };
+            // The world's edge: sky (12) on an open world boundary, the void (1) otherwise.
+            let surf = if open_boundary_edge(world.cell(cell), e) { 12 } else { 1 };
+            return CpuPrimaryHit { surf, cell, t: t_total, portal_steps: steps, mesh: None, view_model: false };
         }
         let x = xf_of(e, edge);
         let p = snap_to_edge(x.point([o[0], o[1]]), edge.to_edge);
@@ -238,7 +243,7 @@ pub fn trace_primary_with_meshes(
         } else if nc.ceil_mat != manifold_core::consts::mat::SKY && o[2] > nc.ceil.at(o[0], o[1]) + EPS {
             Some(Surf::Soffit)
         } else {
-            solid_at(nc, [o[0] - back[0] * EPS, o[1] - back[1] * EPS], o[2], o[2]).map(|tag| match tag {
+            ray_solid_at(nc, [o[0] - back[0] * EPS, o[1] - back[1] * EPS], o[2], o[2]).map(|tag| match tag {
                 Tag::Slab { .. } => Surf::Wall,
                 Tag::Pillar { .. } => Surf::Pillar,
                 Tag::ExitPanel { .. } => Surf::ExitPanel,
@@ -246,7 +251,14 @@ pub fn trace_primary_with_meshes(
             })
         };
         if let Some(s) = entry {
-            return CpuPrimaryHit { surf: crate::surf_to_gpu_id(s), cell, t: t_total, portal_steps: steps, mesh: None, view_model: false };
+            return CpuPrimaryHit {
+                surf: crate::surf_to_gpu_id(s),
+                cell,
+                t: t_total,
+                portal_steps: steps,
+                mesh: None,
+                view_model: false,
+            };
         }
     }
 }

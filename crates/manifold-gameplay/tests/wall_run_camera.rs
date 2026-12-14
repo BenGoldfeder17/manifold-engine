@@ -16,10 +16,7 @@ fn session(y: f32, mirror: bool, wall_run: bool) -> GameSession {
     b.euclidean_room(12, 1, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0);
     let mut spawn = Pose::new(0, 0.5, y, 0.0);
     spawn.mirror = mirror;
-    let w = b.finish(LevelMeta {
-        spawn,
-        ..LevelMeta::default()
-    });
+    let w = b.finish(LevelMeta { spawn, ..LevelMeta::default() });
     let mut s = GameSession::new(w, AssetRegistry::builtin_starter(), PostProfile::CleanModern);
     s.player.phys.wall_run_enabled = wall_run;
     s.player.phys.vel = [3.15, 0.0, 0.0];
@@ -28,12 +25,7 @@ fn session(y: f32, mirror: bool, wall_run: bool) -> GameSession {
 
 fn run(s: &mut GameSession, frames: usize) {
     for i in 0..frames {
-        let input = PlayerInput {
-            move_forward: 1.0,
-            sprint: true,
-            jump: i == 0,
-            ..PlayerInput::default()
-        };
+        let input = PlayerInput { move_forward: 1.0, sprint: true, jump: i == 0, ..PlayerInput::default() };
         s.step(&input, DT);
     }
 }

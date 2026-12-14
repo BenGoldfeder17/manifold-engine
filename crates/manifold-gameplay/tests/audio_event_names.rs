@@ -60,7 +60,19 @@ fn every_game_event_has_a_listed_sound_name_and_every_name_an_event() {
 #[test]
 fn new_events_carry_their_subject_id() {
     let id = |ev: GameEvent| game_event_sound_name(&ev).and_then(|(_, id)| id);
-    assert_eq!(id(GameEvent::WeaponFired { weapon_id: s("shotgun"), pellets: 8, cell: 0, pos: [0.5; 3], dir: [1.0, 0.0, 0.0] }), Some(s("shotgun")));
-    assert_eq!(id(GameEvent::NpcDamaged { npc_id: s("guard"), amount: 5.0, cell: 0, pos: [0.5; 3], source: s("player") }), Some(s("guard")));
+    assert_eq!(
+        id(GameEvent::WeaponFired {
+            weapon_id: s("shotgun"),
+            pellets: 8,
+            cell: 0,
+            pos: [0.5; 3],
+            dir: [1.0, 0.0, 0.0]
+        }),
+        Some(s("shotgun"))
+    );
+    assert_eq!(
+        id(GameEvent::NpcDamaged { npc_id: s("guard"), amount: 5.0, cell: 0, pos: [0.5; 3], source: s("player") }),
+        Some(s("guard"))
+    );
     assert_eq!(id(GameEvent::NpcFell { npc_id: s("drone") }), Some(s("drone")));
 }

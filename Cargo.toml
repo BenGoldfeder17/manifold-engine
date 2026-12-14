@@ -16,8 +16,10 @@ members = [
     "crates/manifold-cli",
     "templates/euclidean-starter",
     "templates/non-euclidean-backrooms",
-    "games/*",
 ]
+# Games scaffolded by `manifold new` are workspaces of their own, so building one never edits
+# this workspace's Cargo.lock (`manifold new --member` scaffolds one to add to `members` by hand).
+exclude = ["games"]
 
 [workspace.package]
 version = "0.1.0"

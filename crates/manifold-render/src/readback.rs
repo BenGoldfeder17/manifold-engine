@@ -37,12 +37,8 @@ impl GBufferSample {
     /// For a mesh hit: the instance (an index into [`GBufferReadback::instances`]) and the
     /// triangle, counted from the instance's first triangle (`instances[i].meta[3]`).
     pub fn mesh_hit(&self) -> Option<(u32, u32)> {
-        (self.surf == Self::SURF_MESH).then(|| {
-            (
-                self.index | ((self.extra & 0xFF) << 8),
-                self.part | (((self.extra >> 8) & 0x7FF) << 8),
-            )
-        })
+        (self.surf == Self::SURF_MESH)
+            .then_some((self.index | ((self.extra & 0xFF) << 8), self.part | (((self.extra >> 8) & 0x7FF) << 8)))
     }
 }
 
@@ -135,7 +131,14 @@ pub struct ResolvedReadback {
 }
 
 /// Tightly packed copy of a 2D texture (`px_bytes` per texel).
-fn read_texture(device: &wgpu::Device, queue: &wgpu::Queue, tex: &wgpu::Texture, w: u32, h: u32, px_bytes: u32) -> Vec<u8> {
+fn read_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    tex: &wgpu::Texture,
+    w: u32,
+    h: u32,
+    px_bytes: u32,
+) -> Vec<u8> {
     let row = (w * px_bytes).div_ceil(256) * 256;
     let stage = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("manifold-gbuffer-readback"),
@@ -143,9 +146,15 @@ fn read_texture(device: &wgpu::Device, queue: &wgpu::Queue, tex: &wgpu::Texture,
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
-    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("manifold-gbuffer-readback") });
+    let mut enc =
+        device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("manifold-gbuffer-readback") });
     enc.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        wgpu::TexelCopyTextureInfo {
+            texture: tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
         wgpu::TexelCopyBufferInfo {
             buffer: &stage,
             layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) },

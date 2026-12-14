@@ -6,14 +6,14 @@
 
 use crate::starter::EnvironmentPreset;
 use manifold_core::blueprint::{
-    BlueprintActorDef, BlueprintDoorDef, BlueprintLightDef, BlueprintNpcDef, BlueprintTriggerDef,
-    CardinalSide, ConnectionBlueprint, ExitBlueprint, LevelBlueprint, RoomBlueprint, RoomDecalDef,
-    RoomPoseBlueprint, RoomPropDef, ShowcaseBlueprint, WallSignBlueprint,
+    BlueprintActorDef, BlueprintDoorDef, BlueprintLightDef, BlueprintNpcDef, BlueprintTriggerDef, CardinalSide,
+    ConnectionBlueprint, ExitBlueprint, LevelBlueprint, RoomBlueprint, RoomDecalDef, RoomPoseBlueprint, RoomPropDef,
+    ShowcaseBlueprint, WallSignBlueprint,
 };
 use manifold_core::view::PostProfile;
 use manifold_core::world::{
-    ActorPhysicsDef, DialogueChoiceDef, DialogueNodeDef, EdgeKind, EventRuleDef, GeometryMode,
-    NpcBehavior, NpcDisposition, NpcRole, RuleAction, RuleCondition, SkySettings,
+    ActorPhysicsDef, DialogueChoiceDef, DialogueNodeDef, EdgeKind, EventRuleDef, GeometryMode, NpcBehavior,
+    NpcDisposition, NpcRole, RuleAction, RuleCondition, SkySettings,
 };
 use serde::{Deserialize, Serialize};
 use std::f32::consts::TAU;
@@ -462,10 +462,7 @@ pub fn extended_environment_presets() -> Vec<EnvironmentPreset> {
             display_name: "Warm Sanctuary Hearth".into(),
             description: "Cozy candlelit mahogany and stone hall atmosphere".into(),
             post_profile: PostProfile::CinematicFilmic,
-            sky: SkySettings {
-                enabled: false,
-                ..SkySettings::default()
-            },
+            sky: SkySettings { enabled: false, ..SkySettings::default() },
             fog_color: [0.06, 0.04, 0.025],
             fog_density: 0.045,
             light_color: [1.0, 0.86, 0.64],
@@ -637,6 +634,7 @@ pub fn starter_nexus_citadel_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "plaza_oak".into(),
@@ -653,6 +651,7 @@ pub fn starter_nexus_citadel_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "plaza_bench".into(),
@@ -669,6 +668,7 @@ pub fn starter_nexus_citadel_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "plaza_hoverbike".into(),
@@ -685,6 +685,7 @@ pub fn starter_nexus_citadel_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "bazaar_vending".into(),
@@ -701,6 +702,7 @@ pub fn starter_nexus_citadel_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "bazaar_arcade".into(),
@@ -717,6 +719,7 @@ pub fn starter_nexus_citadel_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "bazaar_billboard".into(),
@@ -733,6 +736,7 @@ pub fn starter_nexus_citadel_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "archive_data_core".into(),
@@ -749,6 +753,7 @@ pub fn starter_nexus_citadel_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
         ],
         npcs: vec![
@@ -1285,6 +1290,7 @@ pub fn starter_arctic_observatory_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "glacier_radar".into(),
@@ -1301,6 +1307,7 @@ pub fn starter_arctic_observatory_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "arctic_pine".into(),
@@ -1317,6 +1324,7 @@ pub fn starter_arctic_observatory_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "dome_crystal_tree".into(),
@@ -1333,6 +1341,7 @@ pub fn starter_arctic_observatory_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "dome_teleporter".into(),
@@ -1349,6 +1358,7 @@ pub fn starter_arctic_observatory_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
         ],
         npcs: vec![
@@ -1502,22 +1512,118 @@ pub struct ExtendedAudioSpec {
 
 pub fn extended_audio_specs() -> [ExtendedAudioSpec; 16] {
     [
-        ExtendedAudioSpec { slug: "npc_greet_chime", category: "npc", description: "Warm friendly two-note NPC conversation greeting chime", duration_secs: 0.42, sample_fn: synth_npc_greet },
-        ExtendedAudioSpec { slug: "npc_voice_synth_friendly", category: "npc", description: "Melodic synthesized speech cadence for friendly NPCs", duration_secs: 0.35, sample_fn: synth_npc_friendly },
-        ExtendedAudioSpec { slug: "npc_voice_synth_merchant", category: "npc", description: "Upbeat trade-booth merchant vocal synth greeting", duration_secs: 0.40, sample_fn: synth_npc_merchant },
-        ExtendedAudioSpec { slug: "npc_voice_synth_scholar", category: "npc", description: "Resonant crystalline archivist vocal tone", duration_secs: 0.46, sample_fn: synth_npc_scholar },
-        ExtendedAudioSpec { slug: "npc_quest_accepted", category: "quest", description: "Heroic rising fifth quest-accepted journal fanfare", duration_secs: 0.78, sample_fn: synth_quest_accept },
-        ExtendedAudioSpec { slug: "npc_quest_complete", category: "quest", description: "Triumphant four-note harmonic quest completion chord", duration_secs: 1.05, sample_fn: synth_quest_complete },
-        ExtendedAudioSpec { slug: "ui_hover_tick", category: "ui", description: "Crisp glassmorphic UI menu hover micro-tick", duration_secs: 0.09, sample_fn: synth_ui_hover },
-        ExtendedAudioSpec { slug: "ui_click_confirm", category: "ui", description: "Tactile UI button confirm glass click", duration_secs: 0.16, sample_fn: synth_ui_click },
-        ExtendedAudioSpec { slug: "ui_back_whoosh", category: "ui", description: "Soft downward menu dismiss sweep", duration_secs: 0.22, sample_fn: synth_ui_back },
-        ExtendedAudioSpec { slug: "hitmarker_ping", category: "combat", description: "Clean high-precision projectile hitmarker confirmation tick", duration_secs: 0.14, sample_fn: synth_hitmarker },
-        ExtendedAudioSpec { slug: "ambient_cyber_city_rain", category: "ambience", description: "Atmospheric cyber-plaza rainfall and distant neon city hum", duration_secs: 2.00, sample_fn: synth_cyber_rain },
-        ExtendedAudioSpec { slug: "ambient_tavern_hearth", category: "ambience", description: "Warm crackling stone hearth embers and quiet hall resonance", duration_secs: 1.80, sample_fn: synth_hearth },
-        ExtendedAudioSpec { slug: "ambient_arctic_wind", category: "ambience", description: "High-altitude polar howling gale across frozen glacial ridges", duration_secs: 2.00, sample_fn: synth_arctic_wind },
-        ExtendedAudioSpec { slug: "ambient_spaceship_bridge", category: "ambience", description: "Subtle starship command bridge ventilation & telemetry hum", duration_secs: 1.80, sample_fn: synth_bridge_hum },
-        ExtendedAudioSpec { slug: "heal_chime", category: "interaction", description: "Restorative harmonic medical regeneration shimmer", duration_secs: 0.62, sample_fn: synth_heal_chime },
-        ExtendedAudioSpec { slug: "shield_recharge", category: "combat", description: "Rising electromagnetic plasma capacitor recharge whine", duration_secs: 0.75, sample_fn: synth_shield_recharge },
+        ExtendedAudioSpec {
+            slug: "npc_greet_chime",
+            category: "npc",
+            description: "Warm friendly two-note NPC conversation greeting chime",
+            duration_secs: 0.42,
+            sample_fn: synth_npc_greet,
+        },
+        ExtendedAudioSpec {
+            slug: "npc_voice_synth_friendly",
+            category: "npc",
+            description: "Melodic synthesized speech cadence for friendly NPCs",
+            duration_secs: 0.35,
+            sample_fn: synth_npc_friendly,
+        },
+        ExtendedAudioSpec {
+            slug: "npc_voice_synth_merchant",
+            category: "npc",
+            description: "Upbeat trade-booth merchant vocal synth greeting",
+            duration_secs: 0.40,
+            sample_fn: synth_npc_merchant,
+        },
+        ExtendedAudioSpec {
+            slug: "npc_voice_synth_scholar",
+            category: "npc",
+            description: "Resonant crystalline archivist vocal tone",
+            duration_secs: 0.46,
+            sample_fn: synth_npc_scholar,
+        },
+        ExtendedAudioSpec {
+            slug: "npc_quest_accepted",
+            category: "quest",
+            description: "Heroic rising fifth quest-accepted journal fanfare",
+            duration_secs: 0.78,
+            sample_fn: synth_quest_accept,
+        },
+        ExtendedAudioSpec {
+            slug: "npc_quest_complete",
+            category: "quest",
+            description: "Triumphant four-note harmonic quest completion chord",
+            duration_secs: 1.05,
+            sample_fn: synth_quest_complete,
+        },
+        ExtendedAudioSpec {
+            slug: "ui_hover_tick",
+            category: "ui",
+            description: "Crisp glassmorphic UI menu hover micro-tick",
+            duration_secs: 0.09,
+            sample_fn: synth_ui_hover,
+        },
+        ExtendedAudioSpec {
+            slug: "ui_click_confirm",
+            category: "ui",
+            description: "Tactile UI button confirm glass click",
+            duration_secs: 0.16,
+            sample_fn: synth_ui_click,
+        },
+        ExtendedAudioSpec {
+            slug: "ui_back_whoosh",
+            category: "ui",
+            description: "Soft downward menu dismiss sweep",
+            duration_secs: 0.22,
+            sample_fn: synth_ui_back,
+        },
+        ExtendedAudioSpec {
+            slug: "hitmarker_ping",
+            category: "combat",
+            description: "Clean high-precision projectile hitmarker confirmation tick",
+            duration_secs: 0.14,
+            sample_fn: synth_hitmarker,
+        },
+        ExtendedAudioSpec {
+            slug: "ambient_cyber_city_rain",
+            category: "ambience",
+            description: "Atmospheric cyber-plaza rainfall and distant neon city hum",
+            duration_secs: 2.00,
+            sample_fn: synth_cyber_rain,
+        },
+        ExtendedAudioSpec {
+            slug: "ambient_tavern_hearth",
+            category: "ambience",
+            description: "Warm crackling stone hearth embers and quiet hall resonance",
+            duration_secs: 1.80,
+            sample_fn: synth_hearth,
+        },
+        ExtendedAudioSpec {
+            slug: "ambient_arctic_wind",
+            category: "ambience",
+            description: "High-altitude polar howling gale across frozen glacial ridges",
+            duration_secs: 2.00,
+            sample_fn: synth_arctic_wind,
+        },
+        ExtendedAudioSpec {
+            slug: "ambient_spaceship_bridge",
+            category: "ambience",
+            description: "Subtle starship command bridge ventilation & telemetry hum",
+            duration_secs: 1.80,
+            sample_fn: synth_bridge_hum,
+        },
+        ExtendedAudioSpec {
+            slug: "heal_chime",
+            category: "interaction",
+            description: "Restorative harmonic medical regeneration shimmer",
+            duration_secs: 0.62,
+            sample_fn: synth_heal_chime,
+        },
+        ExtendedAudioSpec {
+            slug: "shield_recharge",
+            category: "combat",
+            description: "Rising electromagnetic plasma capacitor recharge whine",
+            duration_secs: 0.75,
+            sample_fn: synth_shield_recharge,
+        },
     ]
 }
 
@@ -1541,7 +1647,13 @@ fn synth_npc_friendly(t: f32) -> f32 {
     ((t * f * TAU).sin() * 0.6 + (t * f * 2.0 * TAU).sin() * 0.3) * syll * (-t * 4.5).exp() * 0.45
 }
 fn synth_npc_merchant(t: f32) -> f32 {
-    let f = if t < 0.14 { 330.0 } else if t < 0.26 { 392.0 } else { 493.88 };
+    let f = if t < 0.14 {
+        330.0
+    } else if t < 0.26 {
+        392.0
+    } else {
+        493.88
+    };
     let env = (t / 0.01).min(1.0) * (-t * 5.0).exp();
     ((t * f * TAU).sin() * 0.65 + (t * f * 1.5 * TAU).sin() * 0.35) * env * 0.48
 }
@@ -1553,12 +1665,26 @@ fn synth_npc_scholar(t: f32) -> f32 {
     (a * 0.45 + b * 0.35 + c * 0.20) * env * 0.46
 }
 fn synth_quest_accept(t: f32) -> f32 {
-    let f = if t < 0.20 { 392.0 } else if t < 0.42 { 587.33 } else { 783.99 };
+    let f = if t < 0.20 {
+        392.0
+    } else if t < 0.42 {
+        587.33
+    } else {
+        783.99
+    };
     let env = (t / 0.02).min(1.0) * (-t * 2.8).exp();
     ((t * f * TAU).sin() * 0.65 + (t * f * 2.0 * TAU).sin() * 0.35) * env * 0.52
 }
 fn synth_quest_complete(t: f32) -> f32 {
-    let f = if t < 0.18 { 523.25 } else if t < 0.36 { 659.25 } else if t < 0.54 { 783.99 } else { 1046.50 };
+    let f = if t < 0.18 {
+        523.25
+    } else if t < 0.36 {
+        659.25
+    } else if t < 0.54 {
+        783.99
+    } else {
+        1046.50
+    };
     let env = (t / 0.015).min(1.0) * (-t * 2.2).exp();
     let chord = (t * 523.25 * TAU).sin() * 0.25 + (t * 783.99 * TAU).sin() * 0.20;
     ((t * f * TAU).sin() * 0.55 + chord) * env * 0.54

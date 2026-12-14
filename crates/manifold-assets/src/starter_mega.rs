@@ -1,5 +1,5 @@
 //! Mega-Pack Starter Content Generators:
-//! - 12 New Physics Foley & Biome `.wav` Synthesizers (total 48 SFX/ambience + 16 music = 64 audio files!)
+//! - 12 New Physics Foley & Biome `.wav` Synthesizers (total 49 SFX/ambience + 16 music = 65 audio files!)
 //! - 6 New Sky & Atmosphere `.toml` Environment Presets (total 20 presets!)
 //! - 8 New Reusable Declarative NPC Blueprint Templates (total 20 NPC templates!)
 //! - 2 Brand-New Flagship Playable Level Blueprints (`physics_proving_grounds`, `zen_garden_sanctuary`, total 10 worlds!)
@@ -7,16 +7,14 @@
 use crate::starter::EnvironmentPreset;
 use crate::starter_ext::{ExtendedAudioSpec, NpcTemplateAsset};
 use manifold_core::blueprint::{
-    BlueprintActorDef, BlueprintConstraintDef, BlueprintForceFieldDef, BlueprintLightDef,
-    BlueprintNpcDef, BlueprintTriggerDef, CardinalSide, ConnectionBlueprint, ExitBlueprint,
-    LevelBlueprint, RoomBlueprint, RoomDecalDef, RoomPoseBlueprint, RoomPropDef, ShowcaseBlueprint,
-    WallSignBlueprint,
+    BlueprintActorDef, BlueprintConstraintDef, BlueprintForceFieldDef, BlueprintLightDef, BlueprintNpcDef,
+    BlueprintTriggerDef, CardinalSide, ConnectionBlueprint, ExitBlueprint, LevelBlueprint, RoomBlueprint, RoomDecalDef,
+    RoomPoseBlueprint, RoomPropDef, ShowcaseBlueprint, WallSignBlueprint,
 };
 use manifold_core::view::PostProfile;
 use manifold_core::world::{
-    ActorPhysicsDef, ConstraintKind, DialogueChoiceDef, DialogueNodeDef, EdgeKind, EventRuleDef,
-    ForceFieldKind, GeometryMode, NpcBehavior, NpcDisposition, NpcRole, RuleAction, RuleCondition,
-    SkySettings,
+    ActorPhysicsDef, ConstraintKind, DialogueChoiceDef, DialogueNodeDef, EdgeKind, EventRuleDef, ForceFieldKind,
+    GeometryMode, NpcBehavior, NpcDisposition, NpcRole, RuleAction, RuleCondition, SkySettings,
 };
 use std::f32::consts::TAU;
 
@@ -431,23 +429,95 @@ pub fn mega_npc_templates() -> Vec<NpcTemplateAsset> {
 }
 
 // ============================================================================
-// 3. 12 NEW PHYSICS FOLEY & BIOME .WAV SYNTHESIZERS (total 48 SFX + 16 music = 64)
+// 3. 12 NEW PHYSICS FOLEY & BIOME .WAV SYNTHESIZERS (total 49 SFX + 16 music = 65)
 // ============================================================================
 
 pub fn mega_audio_specs() -> [ExtendedAudioSpec; 12] {
     [
-        ExtendedAudioSpec { slug: "jump_pad_boing", category: "physics", description: "Elastic pneumatic jump-pad & trampoline kinetic launch boost", duration_secs: 0.45, sample_fn: synth_jump_pad },
-        ExtendedAudioSpec { slug: "water_splash_big", category: "physics", description: "Full-body buoyant water plunge & hydrodynamic bubble cascade", duration_secs: 0.62, sample_fn: synth_water_splash_big },
-        ExtendedAudioSpec { slug: "water_swim_stroke", category: "physics", description: "Submerged swimming stroke & water displacement swish", duration_secs: 0.36, sample_fn: synth_swim_stroke },
-        ExtendedAudioSpec { slug: "ice_slide_scrape", category: "physics", description: "Crystalline skate-glide friction scrape across frozen glacier ice", duration_secs: 0.42, sample_fn: synth_ice_scrape },
-        ExtendedAudioSpec { slug: "rope_snap_twang", category: "physics", description: "High-tension tether rope or spring constraint snap twang", duration_secs: 0.38, sample_fn: synth_rope_snap },
-        ExtendedAudioSpec { slug: "crate_wood_smash", category: "physics", description: "Splintering wooden cargo crate fracture & tumbling debris burst", duration_secs: 0.52, sample_fn: synth_wood_smash },
-        ExtendedAudioSpec { slug: "glass_shatter_burst", category: "physics", description: "High-frequency crystalline glass pane & vial shatter cascade", duration_secs: 0.55, sample_fn: synth_glass_shatter },
-        ExtendedAudioSpec { slug: "gravity_field_hum", category: "physics", description: "Harmonic low-G & zero-G quantum gravity chamber resonance loop", duration_secs: 1.80, sample_fn: synth_gravity_hum },
-        ExtendedAudioSpec { slug: "wall_jump_kick", category: "physics", description: "Crisp parkour boot kick-off wall-jump & air-boost burst", duration_secs: 0.24, sample_fn: synth_wall_kick },
-        ExtendedAudioSpec { slug: "grapple_fire_zip", category: "physics", description: "Magnetic gravity-grabber tether lock-on & pneumatic reel zip", duration_secs: 0.34, sample_fn: synth_grapple_zip },
-        ExtendedAudioSpec { slug: "wind_tunnel_rush", category: "physics", description: "Pressurized aerodynamic wind tunnel & vertical updraft airflow loop", duration_secs: 1.80, sample_fn: synth_wind_tunnel },
-        ExtendedAudioSpec { slug: "ambient_zen_waterfall", category: "ambience", description: "Tranquil sanctuary koi waterfall cascade & distant bamboo wind chime", duration_secs: 2.00, sample_fn: synth_zen_waterfall },
+        ExtendedAudioSpec {
+            slug: "jump_pad_boing",
+            category: "physics",
+            description: "Elastic pneumatic jump-pad & trampoline kinetic launch boost",
+            duration_secs: 0.45,
+            sample_fn: synth_jump_pad,
+        },
+        ExtendedAudioSpec {
+            slug: "water_splash_big",
+            category: "physics",
+            description: "Full-body buoyant water plunge & hydrodynamic bubble cascade",
+            duration_secs: 0.62,
+            sample_fn: synth_water_splash_big,
+        },
+        ExtendedAudioSpec {
+            slug: "water_swim_stroke",
+            category: "physics",
+            description: "Submerged swimming stroke & water displacement swish",
+            duration_secs: 0.36,
+            sample_fn: synth_swim_stroke,
+        },
+        ExtendedAudioSpec {
+            slug: "ice_slide_scrape",
+            category: "physics",
+            description: "Crystalline skate-glide friction scrape across frozen glacier ice",
+            duration_secs: 0.42,
+            sample_fn: synth_ice_scrape,
+        },
+        ExtendedAudioSpec {
+            slug: "rope_snap_twang",
+            category: "physics",
+            description: "High-tension tether rope or spring constraint snap twang",
+            duration_secs: 0.38,
+            sample_fn: synth_rope_snap,
+        },
+        ExtendedAudioSpec {
+            slug: "crate_wood_smash",
+            category: "physics",
+            description: "Splintering wooden cargo crate fracture & tumbling debris burst",
+            duration_secs: 0.52,
+            sample_fn: synth_wood_smash,
+        },
+        ExtendedAudioSpec {
+            slug: "glass_shatter_burst",
+            category: "physics",
+            description: "High-frequency crystalline glass pane & vial shatter cascade",
+            duration_secs: 0.55,
+            sample_fn: synth_glass_shatter,
+        },
+        ExtendedAudioSpec {
+            slug: "gravity_field_hum",
+            category: "physics",
+            description: "Harmonic low-G & zero-G quantum gravity chamber resonance loop",
+            duration_secs: 1.80,
+            sample_fn: synth_gravity_hum,
+        },
+        ExtendedAudioSpec {
+            slug: "wall_jump_kick",
+            category: "physics",
+            description: "Crisp parkour boot kick-off wall-jump & air-boost burst",
+            duration_secs: 0.24,
+            sample_fn: synth_wall_kick,
+        },
+        ExtendedAudioSpec {
+            slug: "grapple_fire_zip",
+            category: "physics",
+            description: "Magnetic gravity-grabber tether lock-on & pneumatic reel zip",
+            duration_secs: 0.34,
+            sample_fn: synth_grapple_zip,
+        },
+        ExtendedAudioSpec {
+            slug: "wind_tunnel_rush",
+            category: "physics",
+            description: "Pressurized aerodynamic wind tunnel & vertical updraft airflow loop",
+            duration_secs: 1.80,
+            sample_fn: synth_wind_tunnel,
+        },
+        ExtendedAudioSpec {
+            slug: "ambient_zen_waterfall",
+            category: "ambience",
+            description: "Tranquil sanctuary koi waterfall cascade & distant bamboo wind chime",
+            duration_secs: 2.00,
+            sample_fn: synth_zen_waterfall,
+        },
     ]
 }
 
@@ -770,9 +840,11 @@ pub fn starter_physics_proving_grounds_blueprint() -> LevelBlueprint {
                     destructible: true,
                     explosive_radius: 0.0,
                     explosive_force: 0.0,
+                    ..ActorPhysicsDef::default()
                 },
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "stack_crate_2".into(),
@@ -793,9 +865,11 @@ pub fn starter_physics_proving_grounds_blueprint() -> LevelBlueprint {
                     destructible: true,
                     explosive_radius: 0.0,
                     explosive_force: 0.0,
+                    ..ActorPhysicsDef::default()
                 },
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             // Tethered Pendulum Physics Orb (`DistanceRope` constraint!)
             BlueprintActorDef {
@@ -817,9 +891,11 @@ pub fn starter_physics_proving_grounds_blueprint() -> LevelBlueprint {
                     destructible: false,
                     explosive_radius: 0.0,
                     explosive_force: 0.0,
+                    ..ActorPhysicsDef::default()
                 },
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             // Explosive Test Barrel
             BlueprintActorDef {
@@ -841,9 +917,11 @@ pub fn starter_physics_proving_grounds_blueprint() -> LevelBlueprint {
                     destructible: true,
                     explosive_radius: 3.2,
                     explosive_force: 22.0,
+                    ..ActorPhysicsDef::default()
                 },
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             // Showcase Mega-Pack Vehicles & Gear
             BlueprintActorDef {
@@ -861,6 +939,7 @@ pub fn starter_physics_proving_grounds_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "shuttle_dock".into(),
@@ -877,6 +956,7 @@ pub fn starter_physics_proving_grounds_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "grapple_pickup".into(),
@@ -893,6 +973,7 @@ pub fn starter_physics_proving_grounds_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             // Low-G Dome Props (Spring-mounted crate, Rover, Tesla Transformer)
             BlueprintActorDef {
@@ -914,9 +995,11 @@ pub fn starter_physics_proving_grounds_blueprint() -> LevelBlueprint {
                     destructible: false,
                     explosive_radius: 0.0,
                     explosive_force: 0.0,
+                    ..ActorPhysicsDef::default()
                 },
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "dome_rover".into(),
@@ -933,6 +1016,7 @@ pub fn starter_physics_proving_grounds_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "dome_tesla".into(),
@@ -949,6 +1033,7 @@ pub fn starter_physics_proving_grounds_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             // Buoyancy Pool Floating Barrels & Submersible!
             BlueprintActorDef {
@@ -970,9 +1055,11 @@ pub fn starter_physics_proving_grounds_blueprint() -> LevelBlueprint {
                     destructible: false,
                     explosive_radius: 0.0,
                     explosive_force: 0.0,
+                    ..ActorPhysicsDef::default()
                 },
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "pool_sub".into(),
@@ -989,6 +1076,7 @@ pub fn starter_physics_proving_grounds_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             // Ice Slide Lane Props
             BlueprintActorDef {
@@ -1010,9 +1098,11 @@ pub fn starter_physics_proving_grounds_blueprint() -> LevelBlueprint {
                     destructible: false,
                     explosive_radius: 0.0,
                     explosive_force: 0.0,
+                    ..ActorPhysicsDef::default()
                 },
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "ice_spire_prop".into(),
@@ -1029,6 +1119,7 @@ pub fn starter_physics_proving_grounds_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
         ],
         npcs: vec![
@@ -1464,22 +1555,22 @@ pub fn starter_zen_garden_blueprint() -> LevelBlueprint {
             },
         ],
         actors: vec![
-            BlueprintActorDef { id: "zen_fountain".into(), archetype: "prop".into(), room: "lotus_courtyard".into(), x: 3.5, y: 3.0, yaw_deg: 0.0, z_offset: 0.0, scale: 1.15, mesh_asset: Some("marble_fountain_grand".into()), audio_asset: None, tag: None, physics: ActorPhysicsDef::default(), pitch_deg: 0.0, roll_deg: 0.0 },
-            BlueprintActorDef { id: "lantern_sw".into(), archetype: "prop".into(), room: "lotus_courtyard".into(), x: 1.8, y: 3.4, yaw_deg: 0.0, z_offset: 0.0, scale: 1.0, mesh_asset: Some("pagoda_lantern".into()), audio_asset: None, tag: None, physics: ActorPhysicsDef::default(), pitch_deg: 0.0, roll_deg: 0.0 },
-            BlueprintActorDef { id: "lantern_ne".into(), archetype: "prop".into(), room: "lotus_courtyard".into(), x: 4.8, y: 4.2, yaw_deg: 45.0, z_offset: 0.0, scale: 1.0, mesh_asset: Some("pagoda_lantern".into()), audio_asset: None, tag: None, physics: ActorPhysicsDef::default(), pitch_deg: 0.0, roll_deg: 0.0 },
-            BlueprintActorDef { id: "bamboo_nw".into(), archetype: "prop".into(), room: "lotus_courtyard".into(), x: 1.2, y: 4.8, yaw_deg: 15.0, z_offset: 0.0, scale: 1.15, mesh_asset: Some("bamboo_grove".into()), audio_asset: None, tag: None, physics: ActorPhysicsDef::default(), pitch_deg: 0.0, roll_deg: 0.0 },
-            BlueprintActorDef { id: "willow_se".into(), archetype: "prop".into(), room: "lotus_courtyard".into(), x: 5.8, y: 1.3, yaw_deg: 0.0, z_offset: 0.0, scale: 1.15, mesh_asset: Some("willow_tree".into()), audio_asset: None, tag: None, physics: ActorPhysicsDef::default(), pitch_deg: 0.0, roll_deg: 0.0 },
-            BlueprintActorDef { id: "sanctuary_bell".into(), archetype: "prop".into(), room: "lotus_courtyard".into(), x: 5.5, y: 4.8, yaw_deg: 215.0, z_offset: 0.0, scale: 1.1, mesh_asset: Some("bell_tower".into()), audio_asset: None, tag: None, physics: ActorPhysicsDef::default(), pitch_deg: 0.0, roll_deg: 0.0 },
-            BlueprintActorDef { id: "flower_plot".into(), archetype: "prop".into(), room: "lotus_courtyard".into(), x: 2.8, y: 1.2, yaw_deg: 0.0, z_offset: 0.0, scale: 1.0, mesh_asset: Some("flower_bed".into()), audio_asset: None, tag: None, physics: ActorPhysicsDef::default(), pitch_deg: 0.0, roll_deg: 0.0 },
+            BlueprintActorDef { id: "zen_fountain".into(), archetype: "prop".into(), room: "lotus_courtyard".into(), x: 3.5, y: 3.0, yaw_deg: 0.0, z_offset: 0.0, scale: 1.15, mesh_asset: Some("marble_fountain_grand".into()), audio_asset: None, tag: None, physics: ActorPhysicsDef::default(), pitch_deg: 0.0, roll_deg: 0.0, ..BlueprintActorDef::default() },
+            BlueprintActorDef { id: "lantern_sw".into(), archetype: "prop".into(), room: "lotus_courtyard".into(), x: 1.8, y: 3.4, yaw_deg: 0.0, z_offset: 0.0, scale: 1.0, mesh_asset: Some("pagoda_lantern".into()), audio_asset: None, tag: None, physics: ActorPhysicsDef::default(), pitch_deg: 0.0, roll_deg: 0.0, ..BlueprintActorDef::default() },
+            BlueprintActorDef { id: "lantern_ne".into(), archetype: "prop".into(), room: "lotus_courtyard".into(), x: 4.8, y: 4.2, yaw_deg: 45.0, z_offset: 0.0, scale: 1.0, mesh_asset: Some("pagoda_lantern".into()), audio_asset: None, tag: None, physics: ActorPhysicsDef::default(), pitch_deg: 0.0, roll_deg: 0.0, ..BlueprintActorDef::default() },
+            BlueprintActorDef { id: "bamboo_nw".into(), archetype: "prop".into(), room: "lotus_courtyard".into(), x: 1.2, y: 4.8, yaw_deg: 15.0, z_offset: 0.0, scale: 1.15, mesh_asset: Some("bamboo_grove".into()), audio_asset: None, tag: None, physics: ActorPhysicsDef::default(), pitch_deg: 0.0, roll_deg: 0.0, ..BlueprintActorDef::default() },
+            BlueprintActorDef { id: "willow_se".into(), archetype: "prop".into(), room: "lotus_courtyard".into(), x: 5.8, y: 1.3, yaw_deg: 0.0, z_offset: 0.0, scale: 1.15, mesh_asset: Some("willow_tree".into()), audio_asset: None, tag: None, physics: ActorPhysicsDef::default(), pitch_deg: 0.0, roll_deg: 0.0, ..BlueprintActorDef::default() },
+            BlueprintActorDef { id: "sanctuary_bell".into(), archetype: "prop".into(), room: "lotus_courtyard".into(), x: 5.5, y: 4.8, yaw_deg: 215.0, z_offset: 0.0, scale: 1.1, mesh_asset: Some("bell_tower".into()), audio_asset: None, tag: None, physics: ActorPhysicsDef::default(), pitch_deg: 0.0, roll_deg: 0.0, ..BlueprintActorDef::default() },
+            BlueprintActorDef { id: "flower_plot".into(), archetype: "prop".into(), room: "lotus_courtyard".into(), x: 2.8, y: 1.2, yaw_deg: 0.0, z_offset: 0.0, scale: 1.0, mesh_asset: Some("flower_bed".into()), audio_asset: None, tag: None, physics: ActorPhysicsDef::default(), pitch_deg: 0.0, roll_deg: 0.0, ..BlueprintActorDef::default() },
             // Jade Tea Pavilion Interiors
-            BlueprintActorDef { id: "tea_table".into(), archetype: "prop".into(), room: "jade_tea_pavilion".into(), x: 2.5, y: 2.0, yaw_deg: 0.0, z_offset: 0.0, scale: 1.0, mesh_asset: Some("dining_table".into()), audio_asset: None, tag: None, physics: ActorPhysicsDef::default(), pitch_deg: 0.0, roll_deg: 0.0 },
-            BlueprintActorDef { id: "sakura_bonsai".into(), archetype: "prop".into(), room: "jade_tea_pavilion".into(), x: 3.8, y: 1.2, yaw_deg: 0.0, z_offset: 0.0, scale: 1.0, mesh_asset: Some("bonsai_tree".into()), audio_asset: None, tag: None, physics: ActorPhysicsDef::default(), pitch_deg: 0.0, roll_deg: 0.0 },
-            BlueprintActorDef { id: "pavilion_hearth".into(), archetype: "prop".into(), room: "jade_tea_pavilion".into(), x: 2.5, y: 0.6, yaw_deg: 90.0, z_offset: 0.0, scale: 1.0, mesh_asset: Some("fireplace_hearth".into()), audio_asset: None, tag: None, physics: ActorPhysicsDef::default(), pitch_deg: 0.0, roll_deg: 0.0 },
-            BlueprintActorDef { id: "golden_chalice".into(), archetype: "pickup".into(), room: "jade_tea_pavilion".into(), x: 3.5, y: 2.8, yaw_deg: 0.0, z_offset: 0.0, scale: 1.0, mesh_asset: Some("relic_chalice".into()), audio_asset: Some("powerup_collect".into()), tag: Some("pickup".into()), physics: ActorPhysicsDef::default(), pitch_deg: 0.0, roll_deg: 0.0 },
+            BlueprintActorDef { id: "tea_table".into(), archetype: "prop".into(), room: "jade_tea_pavilion".into(), x: 2.5, y: 2.0, yaw_deg: 0.0, z_offset: 0.0, scale: 1.0, mesh_asset: Some("dining_table".into()), audio_asset: None, tag: None, physics: ActorPhysicsDef::default(), pitch_deg: 0.0, roll_deg: 0.0, ..BlueprintActorDef::default() },
+            BlueprintActorDef { id: "sakura_bonsai".into(), archetype: "prop".into(), room: "jade_tea_pavilion".into(), x: 3.8, y: 1.2, yaw_deg: 0.0, z_offset: 0.0, scale: 1.0, mesh_asset: Some("bonsai_tree".into()), audio_asset: None, tag: None, physics: ActorPhysicsDef::default(), pitch_deg: 0.0, roll_deg: 0.0, ..BlueprintActorDef::default() },
+            BlueprintActorDef { id: "pavilion_hearth".into(), archetype: "prop".into(), room: "jade_tea_pavilion".into(), x: 2.5, y: 0.6, yaw_deg: 90.0, z_offset: 0.0, scale: 1.0, mesh_asset: Some("fireplace_hearth".into()), audio_asset: None, tag: None, physics: ActorPhysicsDef::default(), pitch_deg: 0.0, roll_deg: 0.0, ..BlueprintActorDef::default() },
+            BlueprintActorDef { id: "golden_chalice".into(), archetype: "pickup".into(), room: "jade_tea_pavilion".into(), x: 3.5, y: 2.8, yaw_deg: 0.0, z_offset: 0.0, scale: 1.0, mesh_asset: Some("relic_chalice".into()), audio_asset: Some("powerup_collect".into()), tag: Some("pickup".into()), physics: ActorPhysicsDef::default(), pitch_deg: 0.0, roll_deg: 0.0, ..BlueprintActorDef::default() },
             // Koi Pond Cloister
-            BlueprintActorDef { id: "koi_lotus_1".into(), archetype: "prop".into(), room: "koi_pond_cloister".into(), x: 1.5, y: 3.2, yaw_deg: 0.0, z_offset: 0.0, scale: 1.1, mesh_asset: Some("lily_pad_rock".into()), audio_asset: None, tag: None, physics: ActorPhysicsDef::default(), pitch_deg: 0.0, roll_deg: 0.0 },
-            BlueprintActorDef { id: "koi_bamboo".into(), archetype: "prop".into(), room: "koi_pond_cloister".into(), x: 3.8, y: 3.8, yaw_deg: 30.0, z_offset: 0.0, scale: 1.15, mesh_asset: Some("bamboo_grove".into()), audio_asset: None, tag: None, physics: ActorPhysicsDef::default(), pitch_deg: 0.0, roll_deg: 0.0 },
-            BlueprintActorDef { id: "koi_boat".into(), archetype: "prop".into(), room: "koi_pond_cloister".into(), x: 3.4, y: 1.8, yaw_deg: 140.0, z_offset: 0.15, scale: 0.85, mesh_asset: Some("sail_boat".into()), audio_asset: None, tag: None, physics: ActorPhysicsDef { mass: 8.0, restitution: 0.2, health: 0.0, destructible: false, explosive_radius: 0.0, explosive_force: 0.0 }, pitch_deg: 0.0, roll_deg: 0.0 },
+            BlueprintActorDef { id: "koi_lotus_1".into(), archetype: "prop".into(), room: "koi_pond_cloister".into(), x: 1.5, y: 3.2, yaw_deg: 0.0, z_offset: 0.0, scale: 1.1, mesh_asset: Some("lily_pad_rock".into()), audio_asset: None, tag: None, physics: ActorPhysicsDef::default(), pitch_deg: 0.0, roll_deg: 0.0, ..BlueprintActorDef::default() },
+            BlueprintActorDef { id: "koi_bamboo".into(), archetype: "prop".into(), room: "koi_pond_cloister".into(), x: 3.8, y: 3.8, yaw_deg: 30.0, z_offset: 0.0, scale: 1.15, mesh_asset: Some("bamboo_grove".into()), audio_asset: None, tag: None, physics: ActorPhysicsDef::default(), pitch_deg: 0.0, roll_deg: 0.0, ..BlueprintActorDef::default() },
+            BlueprintActorDef { id: "koi_boat".into(), archetype: "prop".into(), room: "koi_pond_cloister".into(), x: 3.4, y: 1.8, yaw_deg: 140.0, z_offset: 0.15, scale: 0.85, mesh_asset: Some("sail_boat".into()), audio_asset: None, tag: None, physics: ActorPhysicsDef { mass: 8.0, restitution: 0.2, health: 0.0, destructible: false, explosive_radius: 0.0, explosive_force: 0.0, ..ActorPhysicsDef::default() }, pitch_deg: 0.0, roll_deg: 0.0, ..BlueprintActorDef::default() },
         ],
         npcs: vec![
             BlueprintNpcDef {

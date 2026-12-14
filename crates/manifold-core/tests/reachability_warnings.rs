@@ -5,8 +5,8 @@ use manifold_core::builder::{Patch, WorldBuilder};
 use manifold_core::consts::{flag, mat};
 use manifold_core::validate::validate;
 use manifold_core::world::{
-    ActorPhysicsDef, ActorSpawnDef, EdgeKind, LevelMeta, NpcBehavior, NpcDisposition, NpcRole,
-    NpcSpawnDef, NpcTuning, Pose, TriggerSpawnDef, World,
+    ActorPhysicsDef, ActorSpawnDef, EdgeKind, LevelMeta, NpcBehavior, NpcDisposition, NpcRole, NpcSpawnDef, NpcTuning,
+    Pose, TriggerSpawnDef, World,
 };
 
 fn room(b: &mut WorldBuilder, w: u32, h: u32) -> Patch {
@@ -54,18 +54,12 @@ fn pickup(id: &str, cell: u32) -> ActorSpawnDef {
         physics: ActorPhysicsDef::default(),
         pitch: 0.0,
         roll: 0.0,
+        ..ActorSpawnDef::default()
     }
 }
 
 fn trigger(id: &str, cell: u32) -> TriggerSpawnDef {
-    TriggerSpawnDef {
-        id: id.into(),
-        cell,
-        pos: [0.5, 0.5],
-        radius: 0.5,
-        once: true,
-        event_tag: String::new(),
-    }
+    TriggerSpawnDef { id: id.into(), cell, pos: [0.5, 0.5], radius: 0.5, once: true, event_tag: String::new() }
 }
 
 /// Room `a` (3x1, spawn in its west cell, exit on its north wall) and room `b` (2x1) with stuff in
@@ -114,7 +108,7 @@ fn unreachable_exit_npcs_pickup_and_trigger_are_warnings_not_errors() {
     assert!(w.contains("actor 'key'"), "{w}");
     assert!(w.contains("trigger 'plate'"), "{w}");
     assert!(w.contains("npc 'brute' (hostile)") && w.contains("cannot walk to the player spawn"), "{w}");
-    assert!(!w.contains("npc 'friend' (") , "an idle friendly NPC need not path to the player: {w}");
+    assert!(!w.contains("npc 'friend' ("), "an idle friendly NPC need not path to the player: {w}");
 }
 
 #[test]

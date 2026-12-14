@@ -54,23 +54,14 @@ pub fn bake(world: &World, cfg: &BakeConfig) -> LightBake {
     if n == 0 {
         return LightBake::flat(0, cfg.ambient_base);
     }
-    let lights = (0..n as CellId)
-        .map(|c| bake_cell_lights(world, c, cfg))
-        .collect();
+    let lights = (0..n as CellId).map(|c| bake_cell_lights(world, c, cfg)).collect();
     let cell_amb = compute_cell_ambients(world, cfg);
-    let ambient = (0..n as CellId)
-        .map(|c| bake_cell_ambient(world, c, &cell_amb, cfg))
-        .collect();
+    let ambient = (0..n as CellId).map(|c| bake_cell_ambient(world, c, &cell_amb, cfg)).collect();
     LightBake { lights, ambient }
 }
 
 /// Incrementally rebake cells affected by dynamic light state changes in `changed`, returning dirty `CellId`s.
-pub fn rebake_around(
-    world: &World,
-    bake: &mut LightBake,
-    changed: &[CellId],
-    cfg: &BakeConfig,
-) -> Vec<CellId> {
+pub fn rebake_around(world: &World, bake: &mut LightBake, changed: &[CellId], cfg: &BakeConfig) -> Vec<CellId> {
     let n = world.len();
     if n == 0 {
         bake.lights.clear();
@@ -84,11 +75,7 @@ pub fn rebake_around(
         bake.ambient.resize(n, [cfg.ambient_base; 4]);
     }
 
-    let valid_changed: Vec<CellId> = changed
-        .iter()
-        .copied()
-        .filter(|&c| (c as usize) < n)
-        .collect();
+    let valid_changed: Vec<CellId> = changed.iter().copied().filter(|&c| (c as usize) < n).collect();
     if valid_changed.is_empty() {
         return Vec::new();
     }
@@ -113,19 +100,11 @@ pub fn rebake_around(
         }
     }
 
-    let mut union: Vec<CellId> = light_affected
-        .iter()
-        .chain(ambient_affected.iter())
-        .copied()
-        .collect();
+    let mut union: Vec<CellId> = light_affected.iter().chain(ambient_affected.iter()).copied().collect();
     union.sort_unstable();
     union.dedup();
 
-    let cell_amb = if ambient_affected.is_empty() {
-        Vec::new()
-    } else {
-        compute_cell_ambients(world, cfg)
-    };
+    let cell_amb = if ambient_affected.is_empty() { Vec::new() } else { compute_cell_ambients(world, cfg) };
 
     let mut dirty = Vec::new();
     for c in union {
@@ -165,11 +144,7 @@ fn source_intensity(world: &World, cid: CellId, is_self: bool, cfg: &BakeConfig)
         Light::Flicker => cfg.intensity_flicker,
         Light::None | Light::Dead => {
             // Open-sky cells spill daylight into neighboring indoor cells!
-            if c.ceil_mat == mat::SKY && !is_self {
-                cfg.intensity_sky_portal
-            } else {
-                0.0
-            }
+            if c.ceil_mat == mat::SKY && !is_self { cfg.intensity_sky_portal } else { 0.0 }
         }
     }
 }
@@ -230,14 +205,7 @@ fn bake_cell_lights(world: &World, c: CellId, cfg: &BakeConfig) -> [LightRef; LI
         if strength <= 0.0 {
             continue;
         }
-        candidates.push(Candidate {
-            light: LightRef {
-                pos,
-                strength,
-                src: u.cell,
-            },
-            depth: u.depth,
-        });
+        candidates.push(Candidate { light: LightRef { pos, strength, src: u.cell }, depth: u.depth });
     }
 
     if candidates.is_empty() {
@@ -260,16 +228,12 @@ fn bake_cell_lights(world: &World, c: CellId, cfg: &BakeConfig) -> [LightRef; LI
 
     let mut count = 0usize;
     for cand in candidates {
-        let already_kept = out[..count]
-            .iter()
-            .any(|k| k.src == cand.light.src && dist_sq(k.pos, cand.light.pos) <= 1.0e-4);
+        let already_kept =
+            out[..count].iter().any(|k| k.src == cand.light.src && dist_sq(k.pos, cand.light.pos) <= 1.0e-4);
         if already_kept {
             continue;
         }
-        if samples
-            .iter()
-            .any(|&s| clear_line(world, c, s, cand.light.pos))
-        {
+        if samples.iter().any(|&s| clear_line(world, c, s, cand.light.pos)) {
             out[count] = cand.light;
             count += 1;
             if count == LIGHTS_PER_CELL {
@@ -281,9 +245,7 @@ fn bake_cell_lights(world: &World, c: CellId, cfg: &BakeConfig) -> [LightRef; LI
 }
 
 fn compare_pos(a: [f32; 3], b: [f32; 3]) -> Ordering {
-    a[0].total_cmp(&b[0])
-        .then_with(|| a[1].total_cmp(&b[1]))
-        .then_with(|| a[2].total_cmp(&b[2]))
+    a[0].total_cmp(&b[0]).then_with(|| a[1].total_cmp(&b[1])).then_with(|| a[2].total_cmp(&b[2]))
 }
 
 fn dist_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -298,11 +260,7 @@ fn cell_sample_points(world: &World, c: CellId) -> Vec<[f32; 3]> {
     let mut out = Vec::with_capacity(5);
     for (x, y) in [(0.5, 0.5), (0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)] {
         let fz = cell.floor.at(x, y);
-        let cz = if cell.ceil_mat == mat::SKY {
-            fz + 3.0
-        } else {
-            cell.ceil.at(x, y)
-        };
+        let cz = if cell.ceil_mat == mat::SKY { fz + 3.0 } else { cell.ceil.at(x, y) };
         let z = (fz + EYE).min(cz - 0.08).max(fz + 0.08);
         if solid_at(cell, [x, y], z - EPS, z + EPS).is_none() {
             out.push([x, y, z]);
@@ -331,11 +289,7 @@ fn compute_cell_ambients(world: &World, cfg: &BakeConfig) -> Vec<f32> {
         let src_amb = if cell.ceil_mat == mat::SKY {
             Some(cfg.ambient_sky)
         } else if cell.light.lit() {
-            let scale = if cell.light == Light::Flicker {
-                0.85
-            } else {
-                1.0
-            };
+            let scale = if cell.light == Light::Flicker { 0.85 } else { 1.0 };
             Some(cfg.ambient_base + (cfg.ambient_lit - cfg.ambient_base) * scale)
         } else {
             None
@@ -382,10 +336,8 @@ fn bake_cell_ambient(world: &World, c: CellId, cell_amb: &[f32], cfg: &BakeConfi
         if ring.is_empty() {
             *slot = cell_amb.get(c as usize).copied().unwrap_or(cfg.ambient_base);
         } else {
-            let sum: f32 = ring
-                .iter()
-                .map(|&(rc, _)| cell_amb.get(rc as usize).copied().unwrap_or(cfg.ambient_base))
-                .sum();
+            let sum: f32 =
+                ring.iter().map(|&(rc, _)| cell_amb.get(rc as usize).copied().unwrap_or(cfg.ambient_base)).sum();
             *slot = sum / (ring.len() as f32);
         }
     }

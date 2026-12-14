@@ -60,6 +60,7 @@ pub fn builtin_material_defs() -> Vec<MaterialAssetDef> {
         orm_map: format!("textures/{slug}_orm.png"),
     };
 
+    #[rustfmt::skip]
     let base = vec![
         mk(mat::CONCRETE, "concrete", "architectural", "Architectural Cast Concrete", [0.46, 0.47, 0.48], [0.34, 0.35, 0.37], 0.82, 0.0, 1.4, [0.0; 3]),
         mk(mat::CARPET, "carpet", "interior", "Commercial Loop-Pile Carpet", [0.50, 0.44, 0.25], [0.38, 0.33, 0.18], 0.95, 0.0, 1.8, [0.0; 3]),
@@ -147,9 +148,7 @@ fn tile_noise(u: f32, v: f32, period: u32, seed: u32) -> f32 {
     let fv = sv.fract();
     let uu = fu * fu * (3.0 - 2.0 * fu);
     let vv = fv * fv * (3.0 - 2.0 * fv);
-    let h = |x: u32, y: u32| -> f32 {
-        (manifold_core::rng::hash3(x, y, seed) >> 8) as f32 / 16_777_216.0
-    };
+    let h = |x: u32, y: u32| -> f32 { (manifold_core::rng::hash3(x, y, seed) >> 8) as f32 / 16_777_216.0 };
     let a = h(x0, y0);
     let b = h(x1, y0);
     let c = h(x0, y1);
@@ -174,11 +173,7 @@ fn sample_pbr_point(def: &MaterialAssetDef, u: f32, v: f32) -> ([f32; 3], f32, f
 
     let mix3 = |a: [f32; 3], b: [f32; 3], t: f32| -> [f32; 3] {
         let t = t.clamp(0.0, 1.0);
-        [
-            a[0] + (b[0] - a[0]) * t,
-            a[1] + (b[1] - a[1]) * t,
-            a[2] + (b[2] - a[2]) * t,
-        ]
+        [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
     };
 
     match def.id {
@@ -470,7 +465,9 @@ fn sample_pbr_point(def: &MaterialAssetDef, u: f32, v: f32) -> ([f32; 3], f32, f
             }
         }
         mat::DESERT_SAND | mat::WATER_RIPPLE => {
-            let ripple = ((u * 8.0 + (v * std::f32::consts::TAU + n8 * 1.4).sin() * 0.6) * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+            let ripple = ((u * 8.0 + (v * std::f32::consts::TAU + n8 * 1.4).sin() * 0.6) * std::f32::consts::TAU).sin()
+                * 0.5
+                + 0.5;
             col = mix3(def.secondary_color, def.base_color, 0.30 + 0.70 * ripple);
             height = 0.35 + ripple * 0.45;
         }
@@ -496,11 +493,7 @@ fn sample_pbr_point(def: &MaterialAssetDef, u: f32, v: f32) -> ([f32; 3], f32, f
         }
     }
     (
-        [
-            col[0].clamp(0.01, 0.99),
-            col[1].clamp(0.01, 0.99),
-            col[2].clamp(0.01, 0.99),
-        ],
+        [col[0].clamp(0.01, 0.99), col[1].clamp(0.01, 0.99), col[2].clamp(0.01, 0.99)],
         height.clamp(0.0, 1.0),
         ao.clamp(0.0, 1.0),
         rough.clamp(0.01, 1.0),
@@ -563,12 +556,7 @@ pub fn bake_pbr_texture_maps(def: &MaterialAssetDef, size: u32) -> PbrTextureMap
         }
     }
 
-    PbrTextureMaps {
-        size,
-        albedo_rgba,
-        normal_rgba,
-        orm_rgba,
-    }
+    PbrTextureMaps { size, albedo_rgba, normal_rgba, orm_rgba }
 }
 
 pub fn bake_material_swatch_rgba(def: &MaterialAssetDef, size: u32) -> Vec<u8> {
@@ -578,9 +566,7 @@ pub fn bake_material_swatch_rgba(def: &MaterialAssetDef, size: u32) -> Vec<u8> {
 /// WGSL procedural PBR surface library (`fn evaluate_material(m: MatIn) -> Surface`) covering all 128 materials!
 pub fn materials_wgsl() -> &'static str {
     static COMBINED: OnceLock<String> = OnceLock::new();
-    COMBINED
-        .get_or_init(|| format!("{}{}", materials_wgsl_base_header(), materials_wgsl_ext_and_eval()))
-        .as_str()
+    COMBINED.get_or_init(|| format!("{}{}", materials_wgsl_base_header(), materials_wgsl_ext_and_eval())).as_str()
 }
 
 fn materials_wgsl_ext_and_eval() -> String {

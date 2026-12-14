@@ -8,10 +8,9 @@ use crate::builder::{Patch, WorldBuilder};
 use crate::consts::{CEIL, CELL_METERS, decal, decor, mat, prop};
 use crate::view::PostProfile;
 use crate::world::{
-    ActorPhysicsDef, ActorSpawnDef, ConstraintDef, ConstraintKind, DialogueNodeDef, DoorSpawnDef,
-    DynamicLightDef, EdgeKind, EventRuleDef, ForceFieldDef, ForceFieldKind, GeometryMode,
-    LevelMeta, Light, NpcBehavior, NpcDisposition, NpcRole, NpcSpawnDef, NpcTuning, Pose,
-    SkySettings, TriggerSpawnDef, World,
+    ActorPhysicsDef, ActorSpawnDef, ConstraintDef, ConstraintKind, DialogueNodeDef, DoorSpawnDef, DynamicLightDef,
+    EdgeKind, EventRuleDef, ForceFieldDef, ForceFieldKind, GeometryMode, LevelMeta, Light, NpcBehavior, NpcDisposition,
+    NpcRole, NpcSpawnDef, NpcTuning, Pose, SkySettings, StalkerTuning, TriggerSpawnDef, World,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -188,10 +187,7 @@ impl EdgeVisualsBlueprint {
         } else {
             None
         };
-        let v = crate::visuals::EdgeVisuals {
-            wall_mat,
-            frame_tint,
-        };
+        let v = crate::visuals::EdgeVisuals { wall_mat, frame_tint };
         v.check()?;
         Ok(v)
     }
@@ -256,8 +252,23 @@ pub struct BlueprintActorDef {
     pub audio_asset: Option<String>,
     #[serde(default)]
     pub tag: Option<String>,
+    /// Name shown in the interaction prompt and the `collected` / `activated` messages (default:
+    /// the id).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    /// Whole label of the interaction prompt, e.g. `"Hold to pet"` (default `Collect <name>` /
+    /// `Interact with <name>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interact_prompt: Option<String>,
+    /// Interaction reach in cells (default 1.65); the player also needs a clear line to the actor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interact_radius: Option<f32>,
     #[serde(default)]
     pub physics: ActorPhysicsDef,
+    /// `[actors.stalker]`: speeds, hearing, catch margin and threat range of a `stalker_ai` actor
+    /// (ignored by other archetypes). Omitted keys keep the engine's built-in values.
+    #[serde(default, skip_serializing_if = "StalkerTuning::is_default")]
+    pub stalker: StalkerTuning,
     /// Mesh pitch in degrees after `yaw_deg` (positive tips the front up). Visual only.
     #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub pitch_deg: f32,
@@ -269,6 +280,32 @@ pub struct BlueprintActorDef {
 
 fn is_zero_f32(v: &f32) -> bool {
     *v == 0.0
+}
+
+impl Default for BlueprintActorDef {
+    /// A static prop called `""` in the middle of room `""`, scale 1, no mesh, no physics.
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            archetype: "static_prop".into(),
+            room: String::new(),
+            x: 0.5,
+            y: 0.5,
+            z_offset: 0.0,
+            yaw_deg: 0.0,
+            scale: 1.0,
+            mesh_asset: None,
+            audio_asset: None,
+            tag: None,
+            display_name: None,
+            interact_prompt: None,
+            interact_radius: None,
+            physics: ActorPhysicsDef::default(),
+            stalker: StalkerTuning::default(),
+            pitch_deg: 0.0,
+            roll_deg: 0.0,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -658,12 +695,9 @@ impl LevelBlueprint {
             for cid in patch.cells() {
                 builder.cell_mut(cid).zone = room.zone;
             }
-            for p in &room. props {
+            for p in &room.props {
                 if p.x >= room.width || p.y >= room.depth {
-                    return Err(format!(
-                        "prop at ({}, {}) out of bounds for room '{}'",
-                        p.x, p.y, room.id
-                    ));
+                    return Err(format!("prop at ({}, {}) out of bounds for room '{}'", p.x, p.y, room.id));
                 }
                 let pk = prop::from_name(&p.kind)
                     .ok_or_else(|| format!("unknown prop '{}' in room '{}'", p.kind, room.id))?;
@@ -676,10 +710,7 @@ impl LevelBlueprint {
             }
             for d in &room.decals {
                 if d.x >= room.width || d.y >= room.depth {
-                    return Err(format!(
-                        "decal at ({}, {}) out of bounds for room '{}'",
-                        d.x, d.y, room.id
-                    ));
+                    return Err(format!("decal at ({}, {}) out of bounds for room '{}'", d.x, d.y, room.id));
                 }
                 let dk = decal::from_name(&d.kind)
                     .ok_or_else(|| format!("unknown decal '{}' in room '{}'", d.kind, room.id))?;
@@ -721,10 +752,7 @@ impl LevelBlueprint {
                 .map(EdgeVisualsBlueprint::resolve)
                 .transpose()
                 .map_err(|e| format!("connection '{}' -> '{}': {e}", conn.from_room, conn.to_room))?;
-            let fits = |off: u32, side_len: u32| {
-                off.checked_add(conn.length)
-                    .is_some_and(|end| end <= side_len)
-            };
+            let fits = |off: u32, side_len: u32| off.checked_add(conn.length).is_some_and(|end| end <= side_len);
             if !fits(conn.from_offset, pa.side_len(sa)) {
                 return Err(format!(
                     "connection on '{}' {:?} exceeds side length {}",
@@ -742,18 +770,11 @@ impl LevelBlueprint {
                 ));
             }
             if !conn.dz.is_finite() {
-                return Err(format!(
-                    "connection '{}' -> '{}' has a non-finite dz",
-                    conn.from_room, conn.to_room
-                ));
+                return Err(format!("connection '{}' -> '{}' has a non-finite dz", conn.from_room, conn.to_room));
             }
             for i in 0..conn.length {
                 let a = pa.side_cell(sa, conn.from_offset + i);
-                let j = if conn.flip {
-                    conn.to_offset + i
-                } else {
-                    conn.to_offset + conn.length - 1 - i
-                };
+                let j = if conn.flip { conn.to_offset + i } else { conn.to_offset + conn.length - 1 - i };
                 let b = pb.side_cell(sb, j);
                 if a == b && sa == sb && conn.dz != 0.0 {
                     return Err(format!(
@@ -802,10 +823,7 @@ impl LevelBlueprint {
             let patch = patches[room.id.as_str()];
             for &[gx, gy] in &room.pillars {
                 if gx > room.width || gy > room.depth {
-                    return Err(format!(
-                        "pillar vertex ({gx}, {gy}) out of bounds for room '{}'",
-                        room.id
-                    ));
+                    return Err(format!("pillar vertex ({gx}, {gy}) out of bounds for room '{}'", room.id));
                 }
                 let cx = gx.min(room.width - 1);
                 let cy = gy.min(room.depth - 1);
@@ -822,22 +840,18 @@ impl LevelBlueprint {
         }
 
         for sign in &self.signs {
-            let p = patches
-                .get(sign.room.as_str())
-                .ok_or_else(|| format!("sign unknown room '{}'", sign.room))?;
+            let p = patches.get(sign.room.as_str()).ok_or_else(|| format!("sign unknown room '{}'", sign.room))?;
             let s = sign.side.index();
             if sign.offset >= p.side_len(s) {
                 return Err(format!("sign offset {} out of range in '{}'", sign.offset, sign.room));
             }
-            let dk = decor::from_name(&sign.decor)
-                .ok_or_else(|| format!("unknown decor '{}' in sign", sign.decor))?;
+            let dk = decor::from_name(&sign.decor).ok_or_else(|| format!("unknown decor '{}' in sign", sign.decor))?;
             builder.set_decor(p.side_cell(s, sign.offset), s, dk, sign.seed);
         }
 
         let resolve_pose = |rp: &RoomPoseBlueprint| -> Result<Pose, String> {
-            let p = patches
-                .get(rp.room.as_str())
-                .ok_or_else(|| format!("pose references unknown room '{}'", rp.room))?;
+            let p =
+                patches.get(rp.room.as_str()).ok_or_else(|| format!("pose references unknown room '{}'", rp.room))?;
             let gx = (rp.x.floor() as i32).clamp(0, p.w as i32 - 1) as u32;
             let gy = (rp.y.floor() as i32).clamp(0, p.h as i32 - 1) as u32;
             let lx = (rp.x - gx as f32).clamp(0.05, 0.95);
@@ -851,9 +865,8 @@ impl LevelBlueprint {
 
         let mut exits = Vec::new();
         for ex in &self.exits {
-            let p = patches
-                .get(ex.room.as_str())
-                .ok_or_else(|| format!("exit references unknown room '{}'", ex.room))?;
+            let p =
+                patches.get(ex.room.as_str()).ok_or_else(|| format!("exit references unknown room '{}'", ex.room))?;
             let s = ex.side.index();
             if ex.offset >= p.side_len(s) {
                 return Err(format!("exit offset {} out of range in '{}'", ex.offset, ex.room));
@@ -870,9 +883,8 @@ impl LevelBlueprint {
                 builder.set_decor(cid, s, decor::EXIT_SIGN, 0);
             }
             if let Some(v) = &ex.visuals {
-                builder.cell_mut(cid).edges[s as usize].visuals = v
-                    .resolve()
-                    .map_err(|e| format!("exit in room '{}': {e}", ex.room))?;
+                builder.cell_mut(cid).edges[s as usize].visuals =
+                    v.resolve().map_err(|e| format!("exit in room '{}': {e}", ex.room))?;
             }
             exits.push((cid, s));
         }
@@ -884,12 +896,7 @@ impl LevelBlueprint {
 
         let mut actors = Vec::new();
         for a in &self.actors {
-            let pose = resolve_pose(&RoomPoseBlueprint {
-                room: a.room.clone(),
-                x: a.x,
-                y: a.y,
-                yaw_deg: a.yaw_deg,
-            })?;
+            let pose = resolve_pose(&RoomPoseBlueprint { room: a.room.clone(), x: a.x, y: a.y, yaw_deg: a.yaw_deg })?;
             actors.push(ActorSpawnDef {
                 id: a.id.clone(),
                 archetype: a.archetype.clone(),
@@ -899,7 +906,11 @@ impl LevelBlueprint {
                 mesh_asset: a.mesh_asset.clone(),
                 audio_asset: a.audio_asset.clone(),
                 tag: a.tag.clone(),
+                display_name: a.display_name.clone(),
+                interact_prompt: a.interact_prompt.clone(),
+                interact_radius: a.interact_radius,
                 physics: a.physics,
+                stalker: a.stalker.clone(),
                 pitch: a.pitch_deg.to_radians(),
                 roll: a.roll_deg.to_radians(),
             });
@@ -907,12 +918,7 @@ impl LevelBlueprint {
 
         let mut npcs = Vec::new();
         for n in &self.npcs {
-            let pose = resolve_pose(&RoomPoseBlueprint {
-                room: n.room.clone(),
-                x: n.x,
-                y: n.y,
-                yaw_deg: n.yaw_deg,
-            })?;
+            let pose = resolve_pose(&RoomPoseBlueprint { room: n.room.clone(), x: n.x, y: n.y, yaw_deg: n.yaw_deg })?;
             let mut waypoints = Vec::with_capacity(n.waypoints.len());
             for wp in &n.waypoints {
                 waypoints.push(resolve_pose(wp)?);
@@ -946,12 +952,7 @@ impl LevelBlueprint {
 
         let mut lights = Vec::new();
         for l in &self.lights {
-            let pose = resolve_pose(&RoomPoseBlueprint {
-                room: l.room.clone(),
-                x: l.x,
-                y: l.y,
-                yaw_deg: 0.0,
-            })?;
+            let pose = resolve_pose(&RoomPoseBlueprint { room: l.room.clone(), x: l.x, y: l.y, yaw_deg: 0.0 })?;
             lights.push(DynamicLightDef {
                 id: l.id.clone(),
                 cell: pose.cell,
@@ -967,12 +968,7 @@ impl LevelBlueprint {
 
         let mut triggers = Vec::new();
         for tr in &self.triggers {
-            let pose = resolve_pose(&RoomPoseBlueprint {
-                room: tr.room.clone(),
-                x: tr.x,
-                y: tr.y,
-                yaw_deg: 0.0,
-            })?;
+            let pose = resolve_pose(&RoomPoseBlueprint { room: tr.room.clone(), x: tr.x, y: tr.y, yaw_deg: 0.0 })?;
             triggers.push(TriggerSpawnDef {
                 id: tr.id.clone(),
                 cell: pose.cell,
@@ -1015,12 +1011,7 @@ impl LevelBlueprint {
 
         let mut force_fields = Vec::new();
         for ff in &self.force_fields {
-            let pose = resolve_pose(&RoomPoseBlueprint {
-                room: ff.room.clone(),
-                x: ff.x,
-                y: ff.y,
-                yaw_deg: 0.0,
-            })?;
+            let pose = resolve_pose(&RoomPoseBlueprint { room: ff.room.clone(), x: ff.x, y: ff.y, yaw_deg: 0.0 })?;
             force_fields.push(ForceFieldDef {
                 id: ff.id.clone(),
                 kind: ff.kind,
@@ -1128,17 +1119,13 @@ impl LevelBlueprint {
 
         // Quests are declared by an NPC's quest_id or by a StartQuest action anywhere.
         let mut quests: HashSet<&str> = self.npcs.iter().filter_map(|n| n.quest_id.as_deref()).collect();
-        let all_actions = self
-            .rules
-            .iter()
-            .flat_map(|r| r.actions.iter())
-            .chain(
-                self.npcs
-                    .iter()
-                    .flat_map(|n| n.dialogue.iter())
-                    .flat_map(|d| d.choices.iter())
-                    .flat_map(|c| c.actions.iter()),
-            );
+        let all_actions = self.rules.iter().flat_map(|r| r.actions.iter()).chain(
+            self.npcs
+                .iter()
+                .flat_map(|n| n.dialogue.iter())
+                .flat_map(|d| d.choices.iter())
+                .flat_map(|c| c.actions.iter()),
+        );
         for a in all_actions.clone() {
             if let RuleAction::StartQuest { quest_id, .. } = a {
                 quests.insert(quest_id.as_str());
@@ -1178,8 +1165,7 @@ impl LevelBlueprint {
         for r in &self.rules {
             let ctx = format!("rule '{}'", r.id);
             match &r.when {
-                RuleCondition::OnActorInteracted { actor_id }
-                | RuleCondition::OnActorDestroyed { actor_id } => {
+                RuleCondition::OnActorInteracted { actor_id } | RuleCondition::OnActorDestroyed { actor_id } => {
                     if !actors.contains(actor_id) {
                         errs.push(format!("{ctx}: unknown actor '{actor_id}'"));
                     }
@@ -1229,10 +1215,6 @@ impl LevelBlueprint {
             }
         }
 
-        if errs.is_empty() {
-            Ok(())
-        } else {
-            Err(errs.join("; "))
-        }
+        if errs.is_empty() { Ok(()) } else { Err(errs.join("; ")) }
     }
 }

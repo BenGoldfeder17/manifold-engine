@@ -28,9 +28,17 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
 
       - name: Cache Cargo registry & target
         uses: Swatinem/rust-cache@v2
+
+      - name: Format check
+        run: cargo fmt --all --check
+
+      - name: Clippy (deny warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       # GPU tests skip on runners without a hardware GPU (a software adapter does not count).
       - name: Run full workspace unit & integration tests
@@ -75,7 +83,8 @@ jobs:
         shell: bash
         run: |
           cargo run -p manifold-cli -- new ci-game --mode non_euclidean
-          cargo check -p ci-game
+          (cd games/ci-game && cargo check)
+          (cd games/ci-game && cargo fmt --check)
 
   website-build:
     name: Build manifoldengine.dev Website

@@ -55,7 +55,7 @@ fn center() -> AudioCenter {
 fn render(ac: &mut AudioCenter, frames: usize) -> Vec<f32> {
     let mut out = vec![0.0f32; frames * 2];
     ac.render_stereo(&mut out);
-    out.chunks_exact(2).map(|f| f[0]).collect()
+    out.as_chunks::<2>().0.iter().map(|f| f[0]).collect()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -246,7 +246,14 @@ fn a_non_finite_fade_switches_at_once_and_the_reported_state_is_heard() {
 #[test]
 fn timeline_fades_must_be_finite_and_in_range() {
     use manifold_audio::TimelineFile;
-    for bad in ["fade = inf", "fade = nan", "fade = -1.0", "fade = 61.0", "stop_music = inf", "stop_music = -0.5"] {
+    for bad in [
+        "fade = inf",
+        "fade = nan",
+        "fade = -1.0",
+        "fade = 61.0",
+        "stop_music = inf",
+        "stop_music = -0.5",
+    ] {
         let raw = format!("seconds = 1.0\n[[cue]]\nat = 0.0\nstate_now = \"a\"\n{bad}\n");
         let e = TimelineFile::from_toml_str(&raw).expect_err(bad);
         assert!(e.contains("0..60"), "{bad}: {e}");
@@ -266,8 +273,11 @@ fn installing_a_score_starts_a_new_transition_log() {
     ac.set_music_state_now("b", 0.0).unwrap();
     render(&mut ac, 1_000);
     // In the second score `x` sorts first: an old entry for index 0 would be named `x`.
-    ac.load_score_toml("[states.x]\ntrack = \"dc\"\n[states.y]\ntrack = \"dc_other\"\n[score]\ninitial_state = \"y\"\n", "second")
-        .unwrap();
+    ac.load_score_toml(
+        "[states.x]\ntrack = \"dc\"\n[states.y]\ntrack = \"dc_other\"\n[score]\ninitial_state = \"y\"\n",
+        "second",
+    )
+    .unwrap();
     let log = ac.music_transition_log();
     assert!(!log.iter().any(|(_, s)| s == "x" || s == "a"), "entries of the old score remain: {log:?}");
     assert_eq!(log.last().map(|(_, s)| s.as_str()), Some("y"));
@@ -310,7 +320,7 @@ fn stop_music_and_a_level_load_drop_waiting_stingers() {
 use manifold_audio::{EmitterFrame, MAX_EMITTERS};
 
 fn em(id: &str, sound: &str, gain: f32) -> EmitterFrame {
-    EmitterFrame { id: id.into(), sound: sound.into(), gain, pan: 0.0 }
+    EmitterFrame { id: id.into(), sound: sound.into(), gain, pan: 0.0, ..EmitterFrame::default() }
 }
 
 /// One game frame: update the emitters, then render 1/60 s.
@@ -464,7 +474,8 @@ fn min_gap_retriggers_play_on_a_center_that_never_renders() {
 
 #[test]
 fn binding_targets_that_can_never_match_are_rejected() {
-    let bind = |cond: &str| format!("[stingers.s]\nclip = \"blip_a\"\n[[bindings]]\n{cond}\nradius = 3.0\nstinger = \"s\"\n");
+    let bind =
+        |cond: &str| format!("[stingers.s]\nclip = \"blip_a\"\n[[bindings]]\n{cond}\nradius = 3.0\nstinger = \"s\"\n");
     let mut ac = center();
     let e = ac.load_score_toml(&bind("near_npc_role = \"hostle\""), "test").unwrap_err().join("\n");
     assert!(e.contains("unknown NPC role 'hostle'") && e.contains("did you mean 'hostile'"), "{e}");
@@ -474,7 +485,10 @@ fn binding_targets_that_can_never_match_are_rejected() {
         assert!(e.contains(&format!("`{key}` is empty")), "{key}: {e}");
     }
     let e = ac
-        .load_score_toml("[stingers.s]\nclip = \"blip_a\"\n[[bindings]]\nevent = \"quest_started\"\nid = \"\"\nstinger = \"s\"\n", "test")
+        .load_score_toml(
+            "[stingers.s]\nclip = \"blip_a\"\n[[bindings]]\nevent = \"quest_started\"\nid = \"\"\nstinger = \"s\"\n",
+            "test",
+        )
         .unwrap_err()
         .join("\n");
     assert!(e.contains("`id` is empty"), "{e}");

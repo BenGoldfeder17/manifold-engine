@@ -11,9 +11,7 @@ pub struct Rng {
 
 impl Rng {
     pub const fn new(seed: u64) -> Self {
-        Self {
-            state: seed ^ 0x9E37_79B9_7F4A_7C15,
-        }
+        Self { state: seed ^ 0x9E37_79B9_7F4A_7C15 }
     }
 
     /// Fork an independent child stream mixed with `salt`.

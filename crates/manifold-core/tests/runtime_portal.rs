@@ -33,10 +33,7 @@ const B0: u32 = 3;
 const B1: u32 = 4;
 
 fn walk(world: &World, cell: u32, p: [f32; 2], dir: [f32; 2], dist: f32) -> (u32, [f32; 2]) {
-    let body = Body {
-        radius: BODY_R,
-        height: BODY_H,
-    };
+    let body = Body { radius: BODY_R, height: BODY_H };
     let (mut cell, mut p, mut dir) = (cell, p, dir);
     for _ in 0..(dist / 0.05).ceil() as usize {
         let m = try_move(world, cell, p, [dir[0] * 0.05, dir[1] * 0.05], body);

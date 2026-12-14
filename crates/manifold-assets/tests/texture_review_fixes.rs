@@ -3,8 +3,8 @@
 //! the other; invalid import keys are reported; flat meshes at real or explicit scale get a height.
 
 use manifold_assets::{
-    AssetRegistry, CoordSpace, LARGE_MESH_TEX_BYTES, MESH_TEX_BYTES, MESH_TEX_LARGE_BIT, MeshAsset, MeshImportOptions, MeshNode,
-    MeshRecipe, MeshSizing, NO_MESH_TEX, PartBuilder, build_mesh_recipe, export_glb,
+    AssetRegistry, CoordSpace, LARGE_MESH_TEX_BYTES, MESH_TEX_BYTES, MESH_TEX_LARGE_BIT, MeshAsset, MeshImportOptions,
+    MeshNode, MeshRecipe, MeshSizing, NO_MESH_TEX, PartBuilder, build_mesh_recipe, export_glb,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -80,12 +80,28 @@ fn quads(id: &str, layers: &[u32], small: Vec<Vec<u8>>, large: Vec<Vec<u8>>) -> 
     for (k, &layer) in layers.iter().enumerate() {
         let y = k as f32;
         pb.set_texture(layer);
-        pb.add_quad([[0.0, y, 0.0], [0.0, y + 0.9, 0.0], [0.0, y + 0.9, 1.0], [0.0, y, 1.0]], [-1.0, 0.0, 0.0], [1.0; 4], 0.5, 0.0);
+        pb.add_quad(
+            [[0.0, y, 0.0], [0.0, y + 0.9, 0.0], [0.0, y + 0.9, 1.0], [0.0, y, 1.0]],
+            [-1.0, 0.0, 0.0],
+            [1.0; 4],
+            0.5,
+            0.0,
+        );
     }
     let nodes = vec![MeshNode::from_trs("root", None, [0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3])];
     let opts = MeshImportOptions::target_height(1.0).with_texture_size(if large.is_empty() { 256 } else { 1024 });
-    MeshAsset::finish_full_with_options(id, "test", "test", CoordSpace::ManifoldZUp, nodes, vec![pb.finish()], vec![], small, opts)
-        .with_large_textures(large)
+    MeshAsset::finish_full_with_options(
+        id,
+        "test",
+        "test",
+        CoordSpace::ManifoldZUp,
+        nodes,
+        vec![pb.finish()],
+        vec![],
+        small,
+        opts,
+    )
+    .with_large_textures(large)
 }
 
 fn used_layers(reg: &AssetRegistry, id: &str) -> Vec<u32> {
@@ -169,7 +185,10 @@ texture_size = 1024
 
     // Recipes are strict: a texture_size other than 256 or 1024 is an error.
     for (size, ok) in [(256, true), (1024, true), (512, false), (4096, false)] {
-        let recipe: MeshRecipe = toml::from_str(&format!("id = \"sized\"\ntexture_size = {size}\n[[parts]]\nshape = \"box\"\nsize = [1.0, 1.0, 1.0]\n")).unwrap();
+        let recipe: MeshRecipe = toml::from_str(&format!(
+            "id = \"sized\"\ntexture_size = {size}\n[[parts]]\nshape = \"box\"\nsize = [1.0, 1.0, 1.0]\n"
+        ))
+        .unwrap();
         let r = recipe.compile();
         assert_eq!(r.is_ok(), ok, "texture_size {size}: {:?}", r.err());
         if let Err(e) = r {
@@ -184,9 +203,25 @@ fn a_flat_mesh_at_real_or_explicit_scale_gets_its_largest_extent_as_height() {
     // A 2 x 1 rug lying flat (z = 0) in authored units.
     let rug = |opts: MeshImportOptions| {
         let mut pb = PartBuilder::new(0);
-        pb.add_quad([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0, 1.0, 0.0], [0.0, 1.0, 0.0]], [0.0, 0.0, 1.0], [1.0; 4], 0.5, 0.0);
+        pb.add_quad(
+            [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0, 1.0, 0.0], [0.0, 1.0, 0.0]],
+            [0.0, 0.0, 1.0],
+            [1.0; 4],
+            0.5,
+            0.0,
+        );
         let nodes = vec![MeshNode::from_trs("root", None, [0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3])];
-        MeshAsset::finish_full_with_options("rug", "test", "test", CoordSpace::ManifoldZUp, nodes, vec![pb.finish()], vec![], vec![], opts)
+        MeshAsset::finish_full_with_options(
+            "rug",
+            "test",
+            "test",
+            CoordSpace::ManifoldZUp,
+            nodes,
+            vec![pb.finish()],
+            vec![],
+            vec![],
+            opts,
+        )
     };
     // Target-height sizing already uses the largest extent for a flat mesh.
     assert!((rug(MeshImportOptions::target_height(0.7)).target_height - 0.7).abs() < 1e-6);
@@ -196,8 +231,24 @@ fn a_flat_mesh_at_real_or_explicit_scale_gets_its_largest_extent_as_height() {
     assert!((real.target_height - 1.0).abs() < 1e-4, "real scale: target_height {}", real.target_height);
     // An upright mesh still reports its height.
     let mut pb = PartBuilder::new(0);
-    pb.add_quad([[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [4.0, 0.0, 1.0], [0.0, 0.0, 1.0]], [0.0, -1.0, 0.0], [1.0; 4], 0.5, 0.0);
+    pb.add_quad(
+        [[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [4.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+        [0.0, -1.0, 0.0],
+        [1.0; 4],
+        0.5,
+        0.0,
+    );
     let nodes = vec![MeshNode::from_trs("root", None, [0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3])];
-    let wall = MeshAsset::finish_full_with_options("wall", "test", "test", CoordSpace::ManifoldZUp, nodes, vec![pb.finish()], vec![], vec![], MeshImportOptions::scale(0.5));
+    let wall = MeshAsset::finish_full_with_options(
+        "wall",
+        "test",
+        "test",
+        CoordSpace::ManifoldZUp,
+        nodes,
+        vec![pb.finish()],
+        vec![],
+        vec![],
+        MeshImportOptions::scale(0.5),
+    );
     assert!((wall.target_height - 0.5).abs() < 1e-4, "{}", wall.target_height);
 }

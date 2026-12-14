@@ -122,6 +122,19 @@ duration_secs = 0.26
 description = "Crunchy exterior gravel & dirt courtyard step"
 
 [[entries]]
+clip_id = 116
+id = "footstep_grass"
+bus = "sfx"
+category = "footsteps"
+path = "audio/footstep_grass.wav"
+default_gain = 0.6
+looping = false
+pitch_variance = 0.06
+ref_distance = 2.5
+duration_secs = 0.22
+description = "Soft lawn and turf footstep"
+
+[[entries]]
 clip_id = 9
 id = "footstep_water_splash"
 bus = "sfx"

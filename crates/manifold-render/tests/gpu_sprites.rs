@@ -8,8 +8,8 @@ use manifold_core::gpu::{LightBake, pack_cells};
 use manifold_core::view::{Camera, MAX_SPRITES, NO_OWNER, SpriteInst, sprite_kind};
 use manifold_core::world::{CellId, LevelMeta, Pose, World};
 use manifold_render::{
-    BackendPreference, DebugView, FrameScene, GpuContext, RayQuality, RenderConfig, Renderer,
-    UpscaleMode, create_headless_context,
+    BackendPreference, DebugView, FrameScene, GpuContext, RayQuality, RenderConfig, Renderer, UpscaleMode,
+    create_headless_context,
 };
 
 const W: u32 = 192;
@@ -109,7 +109,7 @@ fn save(name: &str, img: &[u8]) {
 }
 
 fn diff_count(a: &[u8], b: &[u8]) -> usize {
-    a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(p, q)| p[..3] != q[..3]).count()
+    a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0.iter()).filter(|(p, q)| p[..3] != q[..3]).count()
 }
 
 fn gpu() -> Option<GpuContext> {
@@ -163,7 +163,7 @@ fn a_sprite_far_down_a_long_list_still_renders_with_its_own_atlas_tile() {
 fn sprites_past_the_cap_are_dropped_from_the_end_and_counted() {
     let Some(ctx) = gpu() else { return };
     let st = stage();
-    assert!(MAX_SPRITES >= 1024, "cap is {MAX_SPRITES}");
+    const { assert!(MAX_SPRITES >= 1024, "the sprite cap is below 1024") };
     let target = sprite(st.corridor[1], 0.5, 0.5, sprite_kind::VFX_FROST_SHARD);
     let (empty, _) = albedo(&ctx, &st, &[]);
     let (alone, _) = albedo(&ctx, &st, &[target]);
@@ -189,7 +189,12 @@ fn many_sprites_in_one_visible_cell_all_render() {
     let cell = st.corridor[1];
     let mut row: Vec<SpriteInst> = (0..300)
         .map(|k| {
-            let mut s = sprite(cell, 0.1 + 0.8 * (k % 30) as f32 / 29.0, 0.2 + 0.6 * (k / 30) as f32 / 9.0, sprite_kind::VFX_FIREBALL);
+            let mut s = sprite(
+                cell,
+                0.1 + 0.8 * (k % 30) as f32 / 29.0,
+                0.2 + 0.6 * (k / 30) as f32 / 9.0,
+                sprite_kind::VFX_FIREBALL,
+            );
             s.half_width = 0.02;
             s
         })
@@ -204,7 +209,7 @@ fn many_sprites_in_one_visible_cell_all_render() {
     // The frost sprite is in front of every fireball: wherever it covers the view, the crowded
     // frame shows it unchanged; the fireballs show around it.
     let mut covered = 0;
-    for (i, (a, e)) in alone.chunks_exact(4).zip(empty.chunks_exact(4)).enumerate() {
+    for (i, (a, e)) in alone.as_chunks::<4>().0.iter().zip(empty.as_chunks::<4>().0.iter()).enumerate() {
         if a[..3] != e[..3] {
             covered += 1;
             assert_eq!(img[i * 4..i * 4 + 3], a[..3], "front sprite covered at pixel {i}");
@@ -216,8 +221,10 @@ fn many_sprites_in_one_visible_cell_all_render() {
 
 /// Pixels where the sprite covers the view: `img` differs from the empty frame.
 fn covered(img: &[u8], empty: &[u8]) -> Vec<usize> {
-    img.chunks_exact(4)
-        .zip(empty.chunks_exact(4))
+    img.as_chunks::<4>()
+        .0
+        .iter()
+        .zip(empty.as_chunks::<4>().0.iter())
         .enumerate()
         .filter(|(_, (p, q))| p[..3] != q[..3])
         .map(|(i, _)| i)

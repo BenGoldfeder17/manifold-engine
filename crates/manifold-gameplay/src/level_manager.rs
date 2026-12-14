@@ -8,10 +8,11 @@
 //!   instant [`CheckpointSnapshot`] save/restore, save-file serialization, and live blueprint hot-reload.
 
 use crate::session_audio::{
-    AudioCommand, HeardEvent, apply_audio_live, apply_audio_queue, audio_frame_inputs,
-    audio_frame_inputs_from_center, AudioFrameInputs,
+    AudioCommand, AudioFrameInputs, HeardEvent, PendingSound, apply_audio_live, apply_audio_queue,
+    apply_pending_sounds, audio_frame_inputs, audio_frame_inputs_from_center, queue_pending_sound,
+    register_pending_sounds,
 };
-use crate::{GameEvent, GameSession, ManifoldGame, PositionalSfx, SessionState};
+use crate::{BuiltinMessages, GameEvent, GameSession, ManifoldGame, PositionalSfx, SessionState};
 use manifold_assets::{AssetRegistry, starter_level_catalog};
 use manifold_audio::{AudioCenter, AudioEngine};
 use manifold_core::blueprint::LevelBlueprint;
@@ -174,19 +175,30 @@ pub enum LevelSource {
         seed: u64,
         post_profile: PostProfile,
     },
+    /// A world built in Rust (`WorldBuilder::finish`); each load uses a clone of it, so loading
+    /// or hot-reloading the level again starts from this world.
+    World(Box<World>, PostProfile),
+    /// A world built by `build(seed)` each time the level is loaded or hot-reloaded: the same
+    /// seed gives the same level again. A plain function pointer, so the descriptor stays
+    /// `Clone`.
+    Generator {
+        build: fn(u64) -> World,
+        seed: u64,
+        post_profile: PostProfile,
+    },
 }
 
 impl LevelSource {
+    /// The level's world and post profile. A world built in Rust ([`LevelSource::World`],
+    /// [`LevelSource::Generator`]) is refused when it has no cells or its spawn cell is outside
+    /// it; nothing else is checked here (hosts call [`validate`], e.g.
+    /// [`LevelManager::validate_all_levels`]).
     pub fn compile(&self) -> Result<(World, PostProfile), String> {
         match self {
             Self::BlueprintFile(path) => {
-                let raw = fs::read_to_string(path)
-                    .map_err(|e| format!("failed reading level '{}': {e}", path.display()))?;
-                let ext = path
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
+                let raw =
+                    fs::read_to_string(path).map_err(|e| format!("failed reading level '{}': {e}", path.display()))?;
+                let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
                 let bp = if ext == "ron" {
                     LevelBlueprint::from_ron_str(&raw)?
                 } else if ext == "json" {
@@ -203,21 +215,39 @@ impl LevelSource {
                 let world = bp.compile()?;
                 Ok((world, profile))
             }
-            Self::Procedural {
-                archetype,
-                depth_tier,
-                seed,
-                post_profile,
-            } => {
-                let world = compose_level(&ComposeConfig {
-                    archetype: *archetype,
-                    depth_tier: *depth_tier,
-                    seed: *seed,
-                });
+            Self::Procedural { archetype, depth_tier, seed, post_profile } => {
+                let world =
+                    compose_level(&ComposeConfig { archetype: *archetype, depth_tier: *depth_tier, seed: *seed });
+                Ok((world, *post_profile))
+            }
+            Self::World(world, post_profile) => {
+                check_rust_world(world, "LevelSource::World")?;
+                Ok(((**world).clone(), *post_profile))
+            }
+            Self::Generator { build, seed, post_profile } => {
+                let world = build(*seed);
+                check_rust_world(&world, &format!("LevelSource::Generator (seed {seed})"))?;
                 Ok((world, *post_profile))
             }
         }
     }
+}
+
+/// The checks a world built in Rust gets before it is hosted. [`GameSession::new`] accepts a world
+/// with no cells or with the spawn cell outside it, and the player would then stand in no cell.
+fn check_rust_world(world: &World, source: &str) -> Result<(), String> {
+    let name = &world.meta.name;
+    if world.is_empty() {
+        return Err(format!("{source}: level '{name}' has no cells"));
+    }
+    let spawn = world.meta.spawn.cell;
+    if spawn as usize >= world.len() {
+        return Err(format!(
+            "{source}: level '{name}': spawn cell {spawn} is outside the world ({} cells)",
+            world.len()
+        ));
+    }
+    Ok(())
 }
 
 /// Complete registration record for a playable level inside [`LevelManager`].
@@ -231,6 +261,53 @@ pub struct LevelDescriptor {
     pub ambience_track: Option<String>,
     pub next_level: Option<String>,
     pub source: LevelSource,
+}
+
+impl LevelDescriptor {
+    /// A level from a world built in Rust ([`LevelSource::World`]): title `title`, description
+    /// "Built in Rust", geometry mode from `world.meta.geometry_mode`, no music or ambience, no
+    /// next level. Host it with [`LevelManager::from_descriptors`] and [`ManagedGame::new`] to
+    /// get checkpoints, the respawn after Game Over, hot reload, progress and next-level loading.
+    pub fn from_world(
+        id: impl Into<String>,
+        title: impl Into<String>,
+        world: World,
+        post_profile: PostProfile,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            title: title.into(),
+            description: "Built in Rust".into(),
+            geometry_mode: world.meta.geometry_mode,
+            music_track: None,
+            ambience_track: None,
+            next_level: None,
+            source: LevelSource::World(Box::new(world), post_profile),
+        }
+    }
+
+    /// A level built by `build(seed)` on every load ([`LevelSource::Generator`]), with the same
+    /// defaults as [`LevelDescriptor::from_world`]. The geometry mode comes from one call of
+    /// `build(seed)` made here; an empty world is not caught here but by
+    /// [`LevelSource::compile`], as `Err`, when the level loads.
+    pub fn generated(
+        id: impl Into<String>,
+        title: impl Into<String>,
+        build: fn(u64) -> World,
+        seed: u64,
+        post_profile: PostProfile,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            title: title.into(),
+            description: "Built in Rust".into(),
+            geometry_mode: build(seed).meta.geometry_mode,
+            music_track: None,
+            ambience_track: None,
+            next_level: None,
+            source: LevelSource::Generator { build, seed, post_profile },
+        }
+    }
 }
 
 /// Persistent cross-level player progress, inventory tags, and campaign stats (TOML-serializable).
@@ -279,6 +356,8 @@ struct PendingAudioDirectives {
     /// Score requests and game events taken from the session before it could be replaced.
     score_commands: Vec<AudioCommand>,
     score_events: Vec<HeardEvent>,
+    /// Sounds made in memory taken from the session before it could be replaced.
+    sounds: Vec<PendingSound>,
 }
 
 /// Centralized Level Manager coordinating level loading, playlists, checkpoints, hot-reloading, and audio transitions.
@@ -299,6 +378,8 @@ pub struct LevelManager {
     manual_checkpoint: Option<CheckpointSnapshot>,
     world_generation: u64,
     pending_audio: PendingAudioDirectives,
+    /// Built-in message table copied into every session this manager creates.
+    messages: BuiltinMessages,
 }
 
 impl LevelManager {
@@ -306,10 +387,8 @@ impl LevelManager {
     pub fn builtin_starter() -> Self {
         let assets = AssetRegistry::builtin_starter();
         let playlist = LevelPlaylistManifest::default();
-        let mut blueprint_map: HashMap<String, LevelBlueprint> = starter_level_catalog()
-            .into_iter()
-            .map(|(id, _, bp)| (id.to_string(), bp))
-            .collect();
+        let mut blueprint_map: HashMap<String, LevelBlueprint> =
+            starter_level_catalog().into_iter().map(|(id, _, bp)| (id.to_string(), bp)).collect();
 
         let mut descriptors = Vec::with_capacity(playlist.levels.len());
         for entry in &playlist.levels {
@@ -348,10 +427,8 @@ impl LevelManager {
             LevelPlaylistManifest::default()
         };
 
-        let builtins: HashMap<String, LevelBlueprint> = starter_level_catalog()
-            .into_iter()
-            .map(|(id, _, bp)| (id.to_string(), bp))
-            .collect();
+        let builtins: HashMap<String, LevelBlueprint> =
+            starter_level_catalog().into_iter().map(|(id, _, bp)| (id.to_string(), bp)).collect();
 
         let mut descriptors = Vec::new();
         let mut seen_ids = BTreeSet::new();
@@ -444,13 +521,12 @@ impl LevelManager {
         for (i, d) in levels.iter().enumerate() {
             id_to_index.insert(d.id.clone(), i);
         }
-        let start_idx = start_id
-            .and_then(|id| id_to_index.get(id).copied())
-            .unwrap_or(0);
+        let start_idx = start_id.and_then(|id| id_to_index.get(id).copied()).unwrap_or(0);
 
         let (world, profile) = levels[start_idx].source.compile()?;
         let mut session = GameSession::new(world, assets.clone(), profile);
         session.hud.level = (start_idx + 1) as u32;
+        session.has_level_manager = true;
 
         let start_level_id = levels[start_idx].id.clone();
         let mut pending_audio = PendingAudioDirectives::default();
@@ -462,10 +538,7 @@ impl LevelManager {
         }
         pending_audio.level_loaded = Some((levels[start_idx].id.clone(), true));
 
-        let progress = PersistentProgress {
-            current_level_id: start_level_id,
-            ..PersistentProgress::default()
-        };
+        let progress = PersistentProgress { current_level_id: start_level_id, ..PersistentProgress::default() };
 
         let mut mgr = Self {
             campaign_title: campaign_title.into(),
@@ -483,6 +556,7 @@ impl LevelManager {
             manual_checkpoint: None,
             world_generation: 1,
             pending_audio,
+            messages: BuiltinMessages::default(),
         };
         mgr.entry_checkpoint = Some(mgr.capture_snapshot());
         Ok(mgr)
@@ -503,6 +577,20 @@ impl LevelManager {
         &self.levels
     }
 
+    /// Set the built-in message table (see [`BuiltinMessages`]) of the current session and of
+    /// every session the manager creates from now on (level loads, hot reloads, checkpoint
+    /// restores), including the messages the manager itself shows (`level_loaded`,
+    /// `level_reloaded`, `checkpoint_restored`).
+    pub fn set_messages(&mut self, messages: BuiltinMessages) {
+        self.session.messages = messages.clone();
+        self.messages = messages;
+    }
+
+    /// The built-in message table given to each new session (see [`LevelManager::set_messages`]).
+    pub fn messages(&self) -> &BuiltinMessages {
+        &self.messages
+    }
+
     pub fn current_index(&self) -> usize {
         self.current_index
     }
@@ -519,38 +607,52 @@ impl LevelManager {
         &mut self.session
     }
 
+    /// The registry every new session of this manager is cloned from: at a level load, a reload
+    /// or hot reload ([`LevelManager::reload_current_level`]) and a checkpoint restore in another
+    /// level. Material overrides set here reach every such later session. The current session
+    /// has its own copy, which respawns and checkpoint restores within the current level keep.
+    pub fn assets(&self) -> &AssetRegistry {
+        &self.assets
+    }
+
+    /// The registry every new session of this manager is cloned from: at a level load, a reload
+    /// or hot reload ([`LevelManager::reload_current_level`]) and a checkpoint restore in another
+    /// level. Material overrides set here reach every such later session. The current session
+    /// has its own copy, which respawns and checkpoint restores within the current level keep
+    /// (set an override on both to see it now and keep it).
+    pub fn assets_mut(&mut self) -> &mut AssetRegistry {
+        &mut self.assets
+    }
+
     pub fn world_generation(&self) -> u64 {
         self.world_generation
     }
 
     /// Load a registered level by its slug ID, updating GPU generation, checkpoint, and soundtrack directives.
     pub fn load_level(&mut self, id: &str) -> Result<(), String> {
-        let &idx = self
-            .id_to_index
-            .get(id)
-            .ok_or_else(|| format!("unknown level id '{id}' in LevelManager"))?;
+        let &idx = self.id_to_index.get(id).ok_or_else(|| format!("unknown level id '{id}' in LevelManager"))?;
         self.load_index(idx)
     }
 
     /// Load a registered level by its playlist index (`0..levels.len()`).
     pub fn load_index(&mut self, idx: usize) -> Result<(), String> {
-        let desc = self
-            .levels
-            .get(idx)
-            .ok_or_else(|| format!("level index {idx} out of bounds"))?
-            .clone();
+        let desc = self.levels.get(idx).ok_or_else(|| format!("level index {idx} out of bounds"))?.clone();
         let (world, profile) = desc.source.compile()?;
         // Keep what the player gathered in the level being left.
         self.sync_progress_from_session();
         let mut session = GameSession::new(world, self.assets.clone(), profile);
         carry_local_players(&self.session, &mut session);
         session.hud.level = (idx + 1) as u32;
-        session.seed_progress(
-            &self.progress.collected_items,
-            &self.progress.completed_quests,
-        );
-        session.show_message(
-            format!("LOADED [{}/{}] {}", idx + 1, self.levels.len(), desc.title),
+        session.has_level_manager = true;
+        session.seed_progress(&self.progress.collected_items, &self.progress.completed_quests);
+        session.messages = self.messages.clone();
+        session.builtin_message(
+            "level_loaded",
+            &[
+                ("index", &(idx + 1).to_string()),
+                ("count", &self.levels.len().to_string()),
+                ("title", &desc.title),
+            ],
             3.2,
         );
 
@@ -596,11 +698,7 @@ impl LevelManager {
 
     /// Load the previous level in the playlist (wrapping around).
     pub fn load_prev_level(&mut self) -> Result<(), String> {
-        let prev = if self.current_index == 0 {
-            self.levels.len() - 1
-        } else {
-            self.current_index - 1
-        };
+        let prev = if self.current_index == 0 { self.levels.len() - 1 } else { self.current_index - 1 };
         self.load_index(prev)
     }
 
@@ -617,10 +715,8 @@ impl LevelManager {
         let (world, profile) = desc.source.compile()?;
         let mut session = GameSession::new(world, self.assets.clone(), profile);
         session.hud.level = (self.current_index + 1) as u32;
-        session.seed_progress(
-            &self.progress.collected_items,
-            &self.progress.completed_quests,
-        );
+        session.has_level_manager = true;
+        session.seed_progress(&self.progress.collected_items, &self.progress.completed_quests);
         session.collected_items.extend(saved_items);
         for q in saved_quests {
             if !session.quests.iter().any(|e| e.id == q.id) {
@@ -631,14 +727,11 @@ impl LevelManager {
             session.player.pose = saved_pose;
             session.player.pitch = saved_pitch;
             session.player.flashlight_on = saved_flash;
-            session.player.phys.z = session
-                .world
-                .cell(saved_pose.cell)
-                .floor
-                .at(saved_pose.x, saved_pose.y);
+            session.player.phys.z = session.world.cell(saved_pose.cell).floor.at(saved_pose.x, saved_pose.y);
         }
         carry_local_players(&self.session, &mut session);
-        session.show_message(format!("HOT-RELOADED '{}'", desc.id), 2.5);
+        session.messages = self.messages.clone();
+        session.builtin_message("level_reloaded", &[("level", &desc.id)], 2.5);
         self.session = session;
         self.respawn_timer = None;
         self.world_generation = self.world_generation.wrapping_add(1);
@@ -676,11 +769,7 @@ impl LevelManager {
     /// Restore the most recent user checkpoint (`F9`, which may be in another level), or the
     /// current level's entry checkpoint when no user checkpoint exists.
     pub fn restore_checkpoint(&mut self) -> Result<bool, String> {
-        let Some(cp) = self
-            .manual_checkpoint
-            .clone()
-            .or_else(|| self.entry_checkpoint.clone())
-        else {
+        let Some(cp) = self.manual_checkpoint.clone().or_else(|| self.entry_checkpoint.clone()) else {
             return Ok(false);
         };
         self.apply_checkpoint(cp)
@@ -717,14 +806,14 @@ impl LevelManager {
             let mut session = GameSession::new(world, self.assets.clone(), profile);
             carry_local_players(&self.session, &mut session);
             session.hud.level = (self.current_index + 1) as u32;
+            session.has_level_manager = true;
             self.session = session;
         }
         self.respawn_timer = None;
         if let Some(state) = &cp.session {
             self.session.restore_state(state);
         } else {
-            self.session
-                .seed_progress(&cp.progress.collected_items, &cp.progress.completed_quests);
+            self.session.seed_progress(&cp.progress.collected_items, &cp.progress.completed_quests);
         }
         if (cp.pose.cell as usize) < self.session.world.len() {
             self.session.player.pose = cp.pose;
@@ -740,16 +829,15 @@ impl LevelManager {
         self.world_generation = self.world_generation.wrapping_add(1);
         // The score re-enters the level's start state, also for a restore in the same level.
         self.pending_audio.level_loaded = Some((self.current_level().id.clone(), false));
-        self.session.show_message("CHECKPOINT RESTORED", 2.5);
+        self.session.messages = self.messages.clone();
+        self.session.builtin_message("checkpoint_restored", &[], 2.5);
         self.pending_audio.ui_sfx.push("portal_transition".into());
         Ok(true)
     }
 
     /// Progress mirrors the session: everything the player holds and every completed quest.
     fn sync_progress_from_session(&mut self) {
-        self.progress
-            .collected_items
-            .extend(self.session.collected_items.iter().cloned());
+        self.progress.collected_items.extend(self.session.collected_items.iter().cloned());
         for q in &self.session.quests {
             if q.status == crate::QuestStatus::Completed {
                 self.progress.completed_quests.insert(q.id.clone());
@@ -764,17 +852,14 @@ impl LevelManager {
         {
             fs::create_dir_all(parent).map_err(|e| format!("failed creating save dir: {e}"))?;
         }
-        let s = toml::to_string_pretty(&self.progress)
-            .map_err(|e| format!("progress serialize error: {e}"))?;
+        let s = toml::to_string_pretty(&self.progress).map_err(|e| format!("progress serialize error: {e}"))?;
         fs::write(path, s).map_err(|e| format!("failed writing '{}': {e}", path.display()))
     }
 
     /// Load campaign progress & jump directly to the saved `current_level_id`.
     pub fn load_progress_from_file(&mut self, path: &Path) -> Result<(), String> {
-        let raw = fs::read_to_string(path)
-            .map_err(|e| format!("failed reading '{}': {e}", path.display()))?;
-        let loaded: PersistentProgress =
-            toml::from_str(&raw).map_err(|e| format!("progress parse error: {e}"))?;
+        let raw = fs::read_to_string(path).map_err(|e| format!("failed reading '{}': {e}", path.display()))?;
+        let loaded: PersistentProgress = toml::from_str(&raw).map_err(|e| format!("progress parse error: {e}"))?;
         let target = loaded.current_level_id.clone();
         self.progress = loaded;
         if self.id_to_index.contains_key(&target) {
@@ -813,15 +898,12 @@ impl LevelManager {
         for sfx in self.session.queued_sfx.drain(..) {
             self.pending_audio.ui_sfx.push(sfx);
         }
-        self.pending_audio
-            .positional_sfx
-            .append(&mut self.session.queued_positional_sfx);
-        self.pending_audio
-            .score_commands
-            .append(&mut self.session.audio.commands);
-        self.pending_audio
-            .score_events
-            .append(&mut self.session.audio.events);
+        self.pending_audio.positional_sfx.append(&mut self.session.queued_positional_sfx);
+        self.pending_audio.score_commands.append(&mut self.session.audio.commands);
+        self.pending_audio.score_events.append(&mut self.session.audio.events);
+        for sound in self.session.audio.take_pending_sounds() {
+            queue_pending_sound(&mut self.pending_audio.sounds, sound);
+        }
         // One inventory rule: progress records exactly what the session says the player holds.
         self.sync_progress_from_session();
         if self.session.queued_checkpoint {
@@ -835,12 +917,9 @@ impl LevelManager {
                 GameEvent::ActorInteracted { actor_id, tag } => {
                     self.progress.interacted_actors.insert(actor_id.clone());
                     if self.session.collected_items.contains(actor_id)
-                        || tag.as_deref().is_some_and(|t| {
-                            matches!(
-                                t,
-                                "pickup" | "loot" | "relic" | "keycard" | "objective_beacon"
-                            )
-                        })
+                        || tag
+                            .as_deref()
+                            .is_some_and(|t| matches!(t, "pickup" | "loot" | "relic" | "keycard" | "objective_beacon"))
                     {
                         self.pending_audio.ui_sfx.push("powerup_collect".into());
                     }
@@ -852,9 +931,7 @@ impl LevelManager {
                     self.progress.completed_quests.insert(quest_id.clone());
                 }
                 GameEvent::PortalMirrored { .. } => {
-                    self.pending_audio
-                        .ui_sfx
-                        .push("mirror_chirality_flip".into());
+                    self.pending_audio.ui_sfx.push("mirror_chirality_flip".into());
                 }
                 GameEvent::ExitReached { .. } => reached_exit = true,
                 GameEvent::PlayerCaught { .. } => player_caught = true,
@@ -889,6 +966,10 @@ impl LevelManager {
     fn flush_audio_center_with(&mut self, audio_center: &mut AudioCenter, inputs: &AudioFrameInputs) {
         // Score work taken from the session before a level change: applied before the new
         // level's start state, which wins when the level configures one.
+        // Sounds made in memory (taken earlier, then this frame's) are registered before
+        // anything plays.
+        register_pending_sounds(audio_center, std::mem::take(&mut self.pending_audio.sounds));
+        apply_pending_sounds(&mut self.session, audio_center);
         let mut commands = std::mem::take(&mut self.pending_audio.score_commands);
         let mut events = std::mem::take(&mut self.pending_audio.score_events);
         if let Some((level, keep_carried_state)) = self.pending_audio.level_loaded.take() {
@@ -908,7 +989,7 @@ impl LevelManager {
             audio_center.play_ui(&sfx, 1.0);
         }
         for p in self.pending_audio.positional_sfx.drain(..) {
-            audio_center.play_sfx(&p.slug, p.pan, p.distance, p.gain);
+            audio_center.play_sfx_pitched(&p.slug, p.pan, p.distance, p.gain, p.pitch);
         }
         // Score work of this frame (and, without a level change, what was taken earlier).
         commands.append(&mut self.session.audio.commands);
@@ -939,8 +1020,7 @@ impl ManagedGame {
 
     pub fn from_assets_or_builtin(assets_dir: &Path) -> Self {
         let manager = if assets_dir.is_dir() {
-            LevelManager::load_from_dir(assets_dir)
-                .unwrap_or_else(|_| LevelManager::builtin_starter())
+            LevelManager::load_from_dir(assets_dir).unwrap_or_else(|_| LevelManager::builtin_starter())
         } else {
             LevelManager::builtin_starter()
         };
@@ -983,12 +1063,60 @@ impl ManifoldGame for ManagedGame {
 }
 
 /// Local multiplayer: a new session for a level starts with as many guests as the session it
-/// replaces, standing next to its player 0 (fresh, with the default loadout, like player 0).
+/// replaces, standing next to its player 0 (fresh, with the default loadout, like player 0),
+/// and every player's view settings ([`CharacterController::view`](crate::CharacterController::view);
+/// a third-person camera starts fully out) and avatar
+/// ([`CharacterController::avatar`](crate::CharacterController::avatar)).
 fn carry_local_players(old: &GameSession, new: &mut GameSession) {
     for i in 1..=old.guests.len() {
         let spawn = new.default_guest_spawn(i);
         if new.add_guest(spawn).is_err() {
             break;
         }
+    }
+    for i in 0..old.player_count().min(new.player_count()) {
+        new.player_mut(i).view = old.player(i).view;
+        new.player_mut(i).avatar = old.player(i).avatar.clone();
+    }
+}
+
+#[cfg(test)]
+mod pending_sound_queue {
+    use super::*;
+    use manifold_audio::{AudioBus, AudioClip};
+
+    /// A level manager driven by `process_events` without an audio flush (a headless loop) keeps
+    /// one queued registration per slug, as the session does (#82).
+    #[test]
+    fn re_registering_a_slug_every_frame_does_not_grow_the_queue() {
+        let bp = LevelBlueprint::from_toml_str(
+            "name = \"a\"\ngeometry_mode = \"euclidean\"\n[spawn]\nroom = \"r\"\nx = 0.5\ny = 0.5\n\
+             [[rooms]]\nid = \"r\"\nwidth = 3\ndepth = 1\n",
+        )
+        .unwrap();
+        let desc = LevelDescriptor {
+            id: "a".into(),
+            title: "a".into(),
+            description: String::new(),
+            geometry_mode: GeometryMode::Euclidean,
+            music_track: None,
+            ambience_track: None,
+            next_level: None,
+            source: LevelSource::InlineBlueprint(Box::new(bp)),
+        };
+        let mut mgr =
+            LevelManager::from_descriptors("test", AssetRegistry::builtin_starter(), vec![desc], Some("a"), true)
+                .expect("the level compiles");
+        let clip = |v: f32| AudioClip::from_mono(vec![v; 64], 22_050);
+        for frame in 0..10 {
+            mgr.session_mut().register_sound("engine_note", clip(0.1 + frame as f32 * 0.01), AudioBus::Sfx, true);
+            mgr.session_mut().register_sound("horn", clip(0.2), AudioBus::Sfx, false);
+            mgr.process_events(&[], 1.0 / 60.0);
+        }
+        let queued = &mgr.pending_audio.sounds;
+        assert_eq!(queued.len(), 2, "{} queued registrations", queued.len());
+        let first = format!("{:?}", queued[0]);
+        assert!(first.contains("\"engine_note\"") && first.contains("0.19"), "the newest engine note is kept: {first}");
+        assert!(format!("{:?}", queued[1]).contains("\"horn\""));
     }
 }

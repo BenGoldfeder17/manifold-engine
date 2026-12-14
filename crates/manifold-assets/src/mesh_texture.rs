@@ -117,14 +117,20 @@ pub fn bleed_transparent_texels(rgba: &[u8], size: u32) -> Option<Vec<u8>> {
     if rgba.len() < n * 4 {
         return None;
     }
-    let visible = rgba.chunks_exact(4).take(n).filter(|p| p[3] > 0).count();
+    let visible = rgba.as_chunks::<4>().0.iter().take(n).filter(|p| p[3] > 0).count();
     if visible == 0 || visible == n {
         return None;
     }
     let lut = decode_lut();
     // Linear colour and "known" flag per texel; known = visible or filled.
-    let mut col: Vec<[f32; 3]> = rgba.chunks_exact(4).take(n).map(|p| [lut[p[0] as usize], lut[p[1] as usize], lut[p[2] as usize]]).collect();
-    let mut known: Vec<bool> = rgba.chunks_exact(4).take(n).map(|p| p[3] > 0).collect();
+    let mut col: Vec<[f32; 3]> = rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .take(n)
+        .map(|p| [lut[p[0] as usize], lut[p[1] as usize], lut[p[2] as usize]])
+        .collect();
+    let mut known: Vec<bool> = rgba.as_chunks::<4>().0.iter().take(n).map(|p| p[3] > 0).collect();
     for _ in 0..2 {
         let mut filled = Vec::new();
         for y in 0..s {
@@ -133,7 +139,16 @@ pub fn bleed_transparent_texels(rgba: &[u8], size: u32) -> Option<Vec<u8>> {
                     continue;
                 }
                 let (mut sum, mut k) = ([0f32; 3], 0f32);
-                for (dx, dy) in [(1, 0), (s - 1, 0), (0, 1), (0, s - 1), (1, 1), (s - 1, 1), (1, s - 1), (s - 1, s - 1)] {
+                for (dx, dy) in [
+                    (1, 0),
+                    (s - 1, 0),
+                    (0, 1),
+                    (0, s - 1),
+                    (1, 1),
+                    (s - 1, 1),
+                    (1, s - 1),
+                    (s - 1, s - 1),
+                ] {
                     let j = ((y + dy) % s) * s + (x + dx) % s;
                     if known[j] {
                         for c in 0..3 {
@@ -196,7 +211,7 @@ pub fn bleed_transparent_texels(rgba: &[u8], size: u32) -> Option<Vec<u8>> {
         col = levels.swap_remove(0).1;
     }
     let mut out = rgba[..n * 4].to_vec();
-    for (i, p) in out.chunks_exact_mut(4).enumerate() {
+    for (i, p) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         if p[3] == 0 {
             for c in 0..3 {
                 p[c] = encode_srgb(col[i][c]);
@@ -219,6 +234,52 @@ pub fn mip_chain(rgba: &[u8], size: u32) -> Vec<Vec<u8>> {
         cur = Some(next);
     }
     levels
+}
+
+/// Mip levels 1.. of a square RGBA8 layer of side `size`, each texel the plain average of its
+/// 2x2 block (no alpha weighting, no bleeding). `srgb_colour = true`: rgb is averaged in linear
+/// light and re-encoded as sRGB (colour maps); `false`: every channel is averaged as stored
+/// (normal, ORM and other data maps). Alpha is always a plain average.
+pub fn mip_chain_unweighted(data: &[u8], size: u32, srgb_colour: bool) -> Vec<Vec<u8>> {
+    let mut levels: Vec<Vec<u8>> = Vec::new();
+    let mut side = size.max(1);
+    while side > 1 {
+        let next = downsample_half_unweighted(levels.last().map_or(data, Vec::as_slice), side, srgb_colour);
+        side /= 2;
+        levels.push(next);
+    }
+    levels
+}
+
+/// One level of [`mip_chain_unweighted`]: half the side (at least 1), each texel the plain
+/// average of a 2x2 block. A buffer too short for `size`² RGBA8 gives zeros (as
+/// [`downsample_half`]).
+fn downsample_half_unweighted(rgba: &[u8], size: u32, srgb_colour: bool) -> Vec<u8> {
+    let s = size.max(1) as usize;
+    let d = (size / 2).max(1) as usize;
+    let mut out = vec![0u8; d * d * 4];
+    if rgba.len() < s * s * 4 {
+        return out;
+    }
+    let lut = decode_lut();
+    for y in 0..d {
+        for x in 0..d {
+            let block =
+                [(2 * x, 2 * y), (2 * x + 1, 2 * y), (2 * x, 2 * y + 1), (2 * x + 1, 2 * y + 1)].map(|(sx, sy)| {
+                    let i = (sy.min(s - 1) * s + sx.min(s - 1)) * 4;
+                    &rgba[i..i + 4]
+                });
+            let o = (y * d + x) * 4;
+            for c in 0..4 {
+                out[o + c] = if srgb_colour && c < 3 {
+                    encode_srgb(block.iter().map(|p| lut[p[c] as usize]).sum::<f32>() * 0.25)
+                } else {
+                    ((block.iter().map(|p| p[c] as u32).sum::<u32>() + 2) / 4) as u8
+                };
+            }
+        }
+    }
+    out
 }
 
 /// Resample an RGBA8 image (`w x h`) to a square `dst x dst` layer. An image no larger than the
@@ -251,9 +312,7 @@ pub fn resample_rgba_box(w: u32, h: u32, rgba: &[u8], dst: u32) -> Vec<u8> {
                 let b = (k + 1) as f64 * n as f64 / d as f64;
                 let first = a.floor() as usize;
                 let last = ((b.ceil() as usize).max(first + 1)).min(n);
-                let ws = (first..last)
-                    .map(|i| ((b.min(i as f64 + 1.0) - a.max(i as f64)).max(0.0)) as f32)
-                    .collect();
+                let ws = (first..last).map(|i| ((b.min(i as f64 + 1.0) - a.max(i as f64)).max(0.0)) as f32).collect();
                 (first, ws)
             })
             .collect()
@@ -319,7 +378,7 @@ mod tests {
     fn checker(size: usize) -> Vec<u8> {
         (0..size * size)
             .flat_map(|i| {
-                let v = if (i % size + i / size) % 2 == 0 { 0 } else { 255 };
+                let v = if (i % size + i / size).is_multiple_of(2) { 0 } else { 255 };
                 [v, v, v, 255]
             })
             .collect()
@@ -387,7 +446,11 @@ mod tests {
             assert_eq!(&px(4, y)[..3], &[20, 20, 200]);
             assert_eq!(&px(6, y)[..3], &[20, 20, 200]);
             // Nothing stays black.
-            assert!((0..s).all(|x| px(x, y)[..3].iter().any(|&c| c >= 20)), "row {y}: {:?}", &b[y * s * 4..(y + 1) * s * 4]);
+            assert!(
+                (0..s).all(|x| px(x, y)[..3].iter().any(|&c| c >= 20)),
+                "row {y}: {:?}",
+                &b[y * s * 4..(y + 1) * s * 4]
+            );
         }
         // Far from any visible texel (pull-push): a 64x64 layer with one opaque green texel.
         let mut g = vec![0u8; 64 * 64 * 4];
@@ -405,7 +468,11 @@ mod tests {
         assert_eq!((stored_texel_source(0, 1024), stored_texel_source(1023, 1024)), (0, 1023));
         // Two-texel alpha stripes over one-texel black / white colour stripes.
         let l: Vec<u8> = (0..1024 * 1024)
-            .flat_map(|i| { let x = i % 1024; let v = if x % 2 == 0 { 0 } else { 255 }; [v, v, v, if (x / 2) % 2 == 1 { 255 } else { 0 }] })
+            .flat_map(|i| {
+                let x = i % 1024;
+                let v = if x % 2 == 0 { 0 } else { 255 };
+                [v, v, v, if (x / 2) % 2 == 1 { 255 } else { 0 }]
+            })
             .collect();
         let r = reduce_large_layer(&l, 256);
         assert_eq!(r.len(), 256 * 256 * 4);

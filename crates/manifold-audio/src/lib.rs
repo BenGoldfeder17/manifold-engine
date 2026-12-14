@@ -24,18 +24,18 @@ mod emitters;
 pub mod palette;
 pub mod score;
 
+pub use authoring::{AudioValidation, PALETTE_TEMPLATE, RenderStats, SCORE_TEMPLATE, TimelineRender};
 pub use center::{
     AudioAssetEntry, AudioBus, AudioCenterCatalog, MusicTrackSpec, builtin_audio_catalog_entries,
     builtin_music_track_specs, encode_stereo_music_wav_22khz,
 };
-pub use authoring::{AudioValidation, PALETTE_TEMPLATE, RenderStats, SCORE_TEMPLATE, TimelineRender};
 pub use director::{BindingCondition, BindingSignal, MAX_CURVE_POINTS, MAX_FADE_SECS, MAX_PENDING_STINGERS, MAX_STEMS};
 pub use emitters::{EmitterFrame, MAX_EMITTERS};
 pub use palette::{ChooseMode, GAME_EVENT_SOUND_NAMES, PaletteFile, SOUND_CUE_NAMES, SoundDef};
 pub use score::{
-    AutoRuleDef, BUILTIN_PARAMETERS, BindingDef, EntryPoint, LayerDef, LevelScoreDef, MixRouteDef,
-    MixTarget, ParamDef, ScoreFile, ScoreSettings, StateDef, StingerDef, SyncPoint, TimelineCue,
-    TimelineFile, TrackMeta, TransitionDef, stock_score,
+    AutoRuleDef, BUILTIN_PARAMETERS, BindingDef, EntryPoint, LayerDef, LevelScoreDef, MixRouteDef, MixTarget, ParamDef,
+    ScoreFile, ScoreSettings, StateDef, StingerDef, SyncPoint, TimelineCue, TimelineFile, TrackMeta, TransitionDef,
+    stock_score,
 };
 
 use director::{Director, StemDeck};
@@ -51,7 +51,7 @@ use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_2;
 use std::fs;
 use std::io::Cursor;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// Decoded PCM audio clip supporting both mono SFX and stereo music tracks.
@@ -65,11 +65,7 @@ pub struct AudioClip {
 impl AudioClip {
     pub fn from_mono(samples_mono: Vec<f32>, sample_rate: u32) -> Self {
         let samples_right = samples_mono.clone();
-        Self {
-            samples_left: samples_mono,
-            samples_right,
-            sample_rate: sample_rate.max(8_000),
-        }
+        Self { samples_left: samples_mono, samples_right, sample_rate: sample_rate.max(8_000) }
     }
 
     pub fn len_frames(&self) -> usize {
@@ -98,11 +94,7 @@ impl AudioClip {
             return [0.0, 0.0];
         }
         let pos = time_secs.max(0.0) * self.sample_rate as f64;
-        let idx_f = if looping {
-            pos.rem_euclid(n as f64)
-        } else {
-            pos.min((n - 1) as f64)
-        };
+        let idx_f = if looping { pos.rem_euclid(n as f64) } else { pos.min((n - 1) as f64) };
         let i0 = (idx_f as usize).min(n - 1);
         let i1 = if looping { (i0 + 1) % n } else { (i0 + 1).min(n - 1) };
         let frac = idx_f.fract() as f32;
@@ -110,6 +102,35 @@ impl AudioClip {
         let r = self.samples_right[i0] + (self.samples_right[i1] - self.samples_right[i0]) * frac;
         [l, r]
     }
+}
+
+/// Voices quieter than this after distance attenuation are not played.
+pub const MIN_AUDIBLE_GAIN: f32 = 0.004;
+
+/// Distance attenuation of built-in cues: `1 / (1 + 0.35 d^2)` (`d` in cells).
+const ROLLOFF: f32 = 0.35;
+
+fn distance_attenuation(d: f32) -> f32 {
+    1.0 / (1.0 + ROLLOFF * d * d)
+}
+
+/// Distance (cells) beyond which a sound of `gain` is inaudible:
+/// `sqrt(max(gain / MIN_AUDIBLE_GAIN - 1, 0) / 0.35)`; 0 for `gain <= MIN_AUDIBLE_GAIN` or NaN.
+///
+/// This is the mixer's cut-off for the default rolloff (0.35) and a catalog entry gain of 1
+/// (gain 1 reaches about 27 cells, gain 4 about 53). A palette sound with a smaller `rolloff`
+/// or a larger entry gain stays audible farther than this, so a range derived from it can cut
+/// such a sound early: give those sounds an explicit range (`GameSession::play_sfx_at_range`).
+pub fn audible_distance(gain: f32) -> f32 {
+    if gain.is_nan() || gain <= MIN_AUDIBLE_GAIN {
+        return 0.0;
+    }
+    ((gain / MIN_AUDIBLE_GAIN - 1.0) / ROLLOFF).sqrt()
+}
+
+/// A playback-rate multiplier as the mixer uses it: clamped to `0.25..=4.0`, NaN -> `1.0`.
+pub(crate) fn clamp_pitch(pitch: f32) -> f32 {
+    if pitch.is_nan() { 1.0 } else { pitch.clamp(0.25, 4.0) }
 }
 
 #[derive(Clone, Debug)]
@@ -419,7 +440,11 @@ impl AudioCenter {
         self.voices.push(v);
     }
 
-    /// Zero-IO Audio Center pre-populated with all 8 synthesized music tracks & catalog metadata in memory.
+    /// Zero-IO Audio Center with all 16 built-in music tracks ([`builtin_music_track_specs`], clip
+    /// ids 100..115) synthesized in memory, plus the built-in catalog metadata. Sound effects and
+    /// any music files come from `assets/` through [`AudioCenter::load_from_dir`] (or
+    /// [`AudioCenter::load_from_dirs`]), which starts from this and replaces clips with the files
+    /// it finds.
     pub fn builtin_starter(sample_rate: u32) -> Self {
         let mut center = Self::new(sample_rate);
         for spec in builtin_music_track_specs() {
@@ -432,29 +457,87 @@ impl AudioCenter {
     }
 
     /// Load Audio Center from `assets_dir` (`assets/audio/audio_center.toml`, `assets/audio/*`, `assets/music/*`).
+    /// The same as [`AudioCenter::load_from_dirs`] with one folder.
     pub fn load_from_dir(assets_dir: &Path, sample_rate: u32) -> Self {
-        let mut center = Self::builtin_starter(sample_rate);
+        Self::load_from_dirs(&[assets_dir.to_path_buf()], sample_rate)
+    }
 
-        let catalog_path = assets_dir.join("audio/audio_center.toml");
-        if let Ok(raw) = fs::read_to_string(&catalog_path) {
-            match toml::from_str::<AudioCenterCatalog>(&raw) {
-                Ok(cat) => center.apply_catalog(&cat),
-                Err(e) => center.report_load_error(format!(
-                    "'{}' is not a valid audio catalog, using the built-in catalog: {e}",
-                    catalog_path.display()
-                )),
+    /// [`AudioCenter::load_from_dir`] over an ordered search path of assets folders (a game's
+    /// own folder before the engine's), earlier folders winning. Folders that do not exist are
+    /// skipped.
+    /// - Catalogs (`audio/audio_center.toml`) are merged: the last folder's catalog is applied
+    ///   first, then each earlier folder's entries over it (an earlier folder wins by entry id).
+    ///   An earlier folder's entry whose `clip_id` another slug of the merged catalog already
+    ///   uses gets a free clip id instead (reported in [`AudioCenter::load_errors`]), so each
+    ///   slug plays its own sound. Bus volumes come from the first folder that has a catalog.
+    /// - Each entry's file is looked up in the folders in order, starting with the folder whose
+    ///   catalog declared it. A clip is reported missing only if no folder has it.
+    /// - Dropped `.wav` / `.ogg` files are discovered in every folder. Precedence is by folder,
+    ///   not by path: a file of an entry's stem in an earlier folder than the one its clip came
+    ///   from replaces that clip (`audio/sfx/footstep_wood.wav` in the game folder overrides the
+    ///   engine's `audio/footstep_wood.wav`); a later folder's file of the same stem is skipped.
+    ///   Two files of one stem inside one folder are still an error.
+    /// - `audio/score.toml` and `audio/palette.toml` come from the first folder that has them.
+    ///
+    /// Entry paths stay relative to the folder their file came from.
+    pub fn load_from_dirs(dirs: &[PathBuf], sample_rate: u32) -> Self {
+        let mut center = Self::builtin_starter(sample_rate);
+        let dirs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).filter(|d| d.is_dir()).collect();
+
+        let mut catalog_present = false;
+        let mut catalogs: Vec<(usize, AudioCenterCatalog)> = Vec::new();
+        for (fi, dir) in dirs.iter().enumerate() {
+            let catalog_path = dir.join("audio/audio_center.toml");
+            catalog_present |= catalog_path.is_file();
+            if let Ok(raw) = fs::read_to_string(&catalog_path) {
+                match toml::from_str::<AudioCenterCatalog>(&raw) {
+                    Ok(cat) => catalogs.push((fi, cat)),
+                    Err(e) => center.report_load_error(format!(
+                        "'{}' is not a valid audio catalog, using the built-in catalog: {e}",
+                        catalog_path.display()
+                    )),
+                }
             }
         }
+        // The folder whose catalog declared each entry (none: the built-in catalog).
+        let mut declared_in: HashMap<String, usize> = HashMap::new();
+        if let Some((last_fi, last)) = catalogs.last() {
+            center.apply_catalog(last);
+            for e in &last.entries {
+                declared_in.insert(e.id.clone(), *last_fi);
+            }
+            for (fi, cat) in catalogs.iter().rev().skip(1) {
+                center.merge_catalog_entries(&cat.entries, dirs[*fi]);
+                for e in &cat.entries {
+                    declared_in.insert(e.id.clone(), *fi);
+                }
+            }
+            let first = &catalogs[0].1;
+            center.bus_volumes = [
+                first.master_volume,
+                first.music_volume,
+                first.ambience_volume,
+                first.sfx_volume,
+                first.ui_volume,
+            ];
+        }
 
-        // Load all cataloged WAV/OGG files from `assets_dir`. A catalog entry whose file is
-        // missing and that has no synthesized audio is reported (after discovery, which may
-        // supply a dropped replacement), so it never plays as the fallback beep.
-        let catalog_present = catalog_path.is_file();
+        // Load all cataloged WAV/OGG files. A catalog entry whose file is missing and that has
+        // no synthesized audio is reported (after discovery, which may supply a dropped
+        // replacement), so it never plays as the fallback beep.
         let entries_snapshot = center.entries.clone();
         let mut missing: Vec<String> = Vec::new();
+        // The folder each entry's file was found in (by slug).
+        let mut clip_from: HashMap<String, usize> = HashMap::new();
         for entry in &entries_snapshot {
-            let full = assets_dir.join(&entry.path);
-            if full.is_file() {
+            let declared = declared_in.get(&entry.id).copied();
+            let found = declared
+                .into_iter()
+                .chain((0..dirs.len()).filter(|&fi| Some(fi) != declared))
+                .map(|fi| (fi, dirs[fi].join(&entry.path)))
+                .find(|(_, full)| full.is_file());
+            if let Some((fi, full)) = found {
+                clip_from.insert(entry.id.clone(), fi);
                 if let Err(e) = center.load_clip_file(entry.clip_id, &full) {
                     center.report_load_error(format!("audio clip '{}' not loaded: {e}", entry.id));
                 }
@@ -463,80 +546,89 @@ impl AudioCenter {
             }
         }
 
-        // Auto-discover user-dropped `.wav` / `.ogg` files anywhere under `assets/audio/` and
-        // `assets/music/`, addressed by file stem (see `discover_audio_files` for the defaults).
-        let mut discovered_from: HashMap<String, String> = HashMap::new();
-        for file in discover_audio_files(assets_dir) {
-            let stem = file.stem.as_str();
-            if let Some(&idx) = center.slug_to_entry.get(stem) {
-                let own = center.entries[idx].clone();
-                if let Some(first) = discovered_from.get(stem) {
-                    center.report_load_error(format!(
-                        "audio file '{}' not loaded: '{}' already provides the clip '{stem}' (clip names are file stems and must be unique)",
-                        file.rel_path, first
-                    ));
+        // Auto-discover user-dropped `.wav` / `.ogg` files anywhere under `audio/` and `music/`
+        // of every folder, addressed by file stem (see `discover_audio_files` for the defaults).
+        // Value: the folder and relative path of the dropped file that provides the stem.
+        let mut discovered_from: HashMap<String, (usize, String)> = HashMap::new();
+        for (fi, dir) in dirs.iter().enumerate() {
+            for file in discover_audio_files(dir) {
+                let stem = file.stem.as_str();
+                if let Some(&idx) = center.slug_to_entry.get(stem) {
+                    let own = center.entries[idx].clone();
+                    if let Some((first_fi, first)) = discovered_from.get(stem) {
+                        if *first_fi == fi {
+                            center.report_load_error(format!(
+                                "audio file '{}' not loaded: '{}' already provides the clip '{stem}' (clip names are file stems and must be unique)",
+                                file.rel_path, first
+                            ));
+                        }
+                        continue; // otherwise an earlier folder's file of this stem wins
+                    }
+                    if clip_from.get(stem).is_some_and(|&from| from <= fi) {
+                        continue; // the catalog entry's own file (this or an earlier folder) wins
+                    }
+                    // The catalog's file is gone, or only a later folder has it: the dropped file
+                    // with the same stem replaces it.
+                    match center.load_clip_file(own.clip_id, &file.path) {
+                        Ok(()) => {
+                            let dur =
+                                center.clips.get(&own.clip_id).map(|c| c.duration_secs()).unwrap_or(own.duration_secs);
+                            let e = &mut center.entries[idx];
+                            e.path = file.rel_path.clone();
+                            e.duration_secs = dur;
+                            missing.retain(|m| m != stem);
+                            discovered_from.insert(stem.to_string(), (fi, file.rel_path.clone()));
+                            clip_from.insert(stem.to_string(), fi);
+                        }
+                        Err(e) => center.report_load_error(format!("audio file not loaded: {e}")),
+                    }
                     continue;
                 }
-                if assets_dir.join(&own.path).is_file() {
-                    continue; // the catalog entry's own file wins
+                let next_id = center.next_free_clip_id();
+                if let Err(e) = center.load_clip_file(next_id, &file.path) {
+                    center.report_load_error(format!("audio file not loaded: {e}"));
+                } else {
+                    let dur = center.clips.get(&next_id).map(|c| c.duration_secs()).unwrap_or(1.0);
+                    discovered_from.insert(stem.to_string(), (fi, file.rel_path.clone()));
+                    clip_from.insert(stem.to_string(), fi);
+                    center.register_entry(AudioAssetEntry {
+                        clip_id: next_id,
+                        id: stem.to_string(),
+                        bus: file.bus,
+                        category: file.category.clone(),
+                        path: file.rel_path.clone(),
+                        default_gain: file.gain,
+                        looping: file.looping,
+                        pitch_variance: 0.0,
+                        ref_distance: 2.5,
+                        duration_secs: dur,
+                        description: format!("Custom discovered {} asset '{stem}'", file.category),
+                    });
                 }
-                // The catalog's file is gone: the dropped file with the same stem replaces it.
-                match center.load_clip_file(own.clip_id, &file.path) {
-                    Ok(()) => {
-                        let dur = center.clips.get(&own.clip_id).map(|c| c.duration_secs()).unwrap_or(own.duration_secs);
-                        let e = &mut center.entries[idx];
-                        e.path = file.rel_path.clone();
-                        e.duration_secs = dur;
-                        missing.retain(|m| m != stem);
-                        discovered_from.insert(stem.to_string(), file.rel_path.clone());
-                    }
-                    Err(e) => center.report_load_error(format!("audio file not loaded: {e}")),
-                }
-                continue;
-            }
-            let next_id = center.next_free_clip_id();
-            if let Err(e) = center.load_clip_file(next_id, &file.path) {
-                center.report_load_error(format!("audio file not loaded: {e}"));
-            } else {
-                let dur = center
-                    .clips
-                    .get(&next_id)
-                    .map(|c| c.duration_secs())
-                    .unwrap_or(1.0);
-                discovered_from.insert(stem.to_string(), file.rel_path.clone());
-                center.register_entry(AudioAssetEntry {
-                    clip_id: next_id,
-                    id: stem.to_string(),
-                    bus: file.bus,
-                    category: file.category.clone(),
-                    path: file.rel_path.clone(),
-                    default_gain: file.gain,
-                    looping: file.looping,
-                    pitch_variance: 0.0,
-                    ref_distance: 2.5,
-                    duration_secs: dur,
-                    description: format!("Custom discovered {} asset '{stem}'", file.category),
-                });
             }
         }
+        let anywhere =
+            if dirs.len() > 1 { format!(" in any of the {} assets folders", dirs.len()) } else { String::new() };
         for id in missing {
             let path = center.entry(&id).map(|e| e.path.clone()).unwrap_or_default();
             center.report_load_error(format!(
-                "audio clip '{id}' is listed in audio_center.toml but its file '{path}' does not exist (and no file named '{id}.wav' / '{id}.ogg' was found under audio/ or music/)"
+                "audio clip '{id}' is listed in audio_center.toml but its file '{path}' does not exist{anywhere} (and no file named '{id}.wav' / '{id}.ogg' was found under audio/ or music/)"
             ));
         }
 
-        // The game's score and sound palette (both optional). A file with errors is reported
-        // and not used; the engine's defaults stay in place.
+        // The game's score and sound palette (both optional), each from the first folder that
+        // has it. A file with errors is reported and not used; the engine's defaults stay in
+        // place.
         for (rel, is_score) in [("audio/score.toml", true), ("audio/palette.toml", false)] {
-            let path = assets_dir.join(rel);
-            let Ok(raw) = fs::read_to_string(&path) else { continue };
-            let source = path.display().to_string();
-            let res = if is_score {
-                center.load_score_toml(&raw, &source)
-            } else {
-                center.load_palette_toml(&raw, &source)
+            let Some((path, raw)) = dirs.iter().find_map(|dir| {
+                let path = dir.join(rel);
+                fs::read_to_string(&path).ok().map(|raw| (path, raw))
+            }) else {
+                continue;
             };
+            let source = path.display().to_string();
+            let res =
+                if is_score { center.load_score_toml(&raw, &source) } else { center.load_palette_toml(&raw, &source) };
             if let Err(errs) = res {
                 for e in errs {
                     center.report_load_error(format!("{rel} not used: {e}"));
@@ -554,6 +646,85 @@ impl AudioCenter {
             id += 1;
         }
         id
+    }
+
+    /// [`AudioCenter::register_entry`] that also forgets the clip id an entry of the same slug
+    /// had before, so the old id no longer leads to this entry.
+    fn replace_entry(&mut self, entry: AudioAssetEntry) {
+        if let Some(&idx) = self.slug_to_entry.get(&entry.id) {
+            let old = self.entries[idx].clip_id;
+            if old != entry.clip_id && self.id_to_entry.get(&old) == Some(&idx) {
+                self.id_to_entry.remove(&old);
+            }
+        }
+        self.register_entry(entry);
+    }
+
+    /// Register an earlier assets folder's catalog `entries` over the merged catalog (see
+    /// [`AudioCenter::load_from_dirs`]): an entry replaces the one of the same slug; an entry
+    /// whose clip id another slug already uses moves to a free id, with a load error naming both
+    /// slugs, so neither plays the other's file.
+    ///
+    /// Clashes are judged against the catalog as it is after the merge, so the order of the
+    /// lines does not matter: a slug that `entries` re-declares with a new id gives up its old id
+    /// (a catalog may move `a` to another id and give `a`'s old id to `b`, or swap two ids),
+    /// while a slug that keeps its old id or two slugs in `entries` claiming the same id still
+    /// clash cleanly without overwriting either clip.
+    fn merge_catalog_entries(&mut self, entries: &[AudioAssetEntry], dir: &Path) {
+        // If `entries` repeats a slug, only the last declaration takes effect.
+        let mut last_idx: HashMap<&str, usize> = HashMap::new();
+        for (i, e) in entries.iter().enumerate() {
+            last_idx.insert(e.id.as_str(), i);
+        }
+        let unique: Vec<&AudioAssetEntry> = entries
+            .iter()
+            .enumerate()
+            .filter(|(i, e)| last_idx.get(e.id.as_str()) == Some(i))
+            .map(|(_, e)| e)
+            .collect();
+
+        // Clip ids owned after the merge: base entries not re-declared keep theirs, and a
+        // re-declared slug that keeps its previous clip_id retains ownership of it so a new slug
+        // sharing that id is the one moved to a free id.
+        let mut claimed: HashMap<u16, String> = self
+            .entries
+            .iter()
+            .filter(|b| !last_idx.contains_key(b.id.as_str()))
+            .map(|b| (b.clip_id, b.id.clone()))
+            .collect();
+        for e in &unique {
+            if self.entry(&e.id).is_some_and(|old| old.clip_id == e.clip_id) {
+                claimed.entry(e.clip_id).or_insert_with(|| e.id.clone());
+            }
+        }
+
+        let mut clashing = Vec::new();
+        let mut kept = Vec::new();
+        for e in unique {
+            match claimed.get(&e.clip_id) {
+                Some(owner) if owner != &e.id => clashing.push((e.clone(), owner.clone())),
+                _ => {
+                    claimed.insert(e.clip_id, e.id.clone());
+                    kept.push(e.clone());
+                }
+            }
+        }
+        for e in kept {
+            self.replace_entry(e);
+        }
+        // Free ids are taken after the rest of this catalog is in, so none of its ids is taken.
+        for (mut e, owner) in clashing {
+            let free = self.next_free_clip_id();
+            self.report_load_error(format!(
+                "audio clip '{}' in '{}' has the clip_id {} that '{owner}' already uses; '{}' gets clip_id {free} instead (sounds are played by name)",
+                e.id,
+                dir.join("audio/audio_center.toml").display(),
+                e.clip_id,
+                e.id
+            ));
+            e.clip_id = free;
+            self.replace_entry(e);
+        }
     }
 
     /// True when the clip `slug` is registered and has decoded (or synthesized) audio.
@@ -580,7 +751,8 @@ impl AudioCenter {
         self.load_errors.push(msg);
     }
 
-    /// Clips or catalog files that failed to load in [`AudioCenter::load_from_dir`].
+    /// Clips or catalog files that failed to load in [`AudioCenter::load_from_dir`] /
+    /// [`AudioCenter::load_from_dirs`] (and catalog entries that had to move to a free clip id).
     pub fn load_errors(&self) -> &[String] {
         &self.load_errors
     }
@@ -649,11 +821,7 @@ impl AudioCenter {
         }
         let master = self.bus_volumes[AudioBus::Master as usize];
         let b = self.bus_volumes[bus as usize];
-        let duck = if bus == AudioBus::Music {
-            1.0 - self.duck_envelope.clamp(0.0, 0.65)
-        } else {
-            1.0
-        };
+        let duck = if bus == AudioBus::Music { 1.0 - self.duck_envelope.clamp(0.0, 0.65) } else { 1.0 };
         master * b * duck
     }
 
@@ -661,20 +829,85 @@ impl AudioCenter {
         self.clips.insert(id, Arc::new(clip));
     }
 
-    pub fn load_clip_file(&mut self, id: u16, path: &Path) -> Result<(), String> {
-        let bytes =
-            fs::read(path).map_err(|e| format!("failed reading '{}': {e}", path.display()))?;
-        let ext = path
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let clip = if ext == "ogg" {
-            decode_ogg(&bytes)
-        } else {
-            decode_wav(&bytes)
+    /// Register, or replace, a sound made in memory under `slug`, playable like any clip
+    /// (`play_sfx`, positional sounds, emitters, `play_event` by slug). A new slug gets the id one
+    /// above the highest clip id in use (or, when that would be `u16::MAX`, the first free id at
+    /// or above 500); an existing slug keeps its id and gets the new clip, bus and `looping`
+    /// (this also replaces a built-in or file clip of that slug). The entry plays at gain 1 with
+    /// no pitch variation, category `"game"`. Returns the clip id, or `u16::MAX` when nothing was
+    /// registered: an empty slug, a clip with no samples, a sample rate of 0, a non-finite sample,
+    /// or no free id; a runtime warning ([`AudioCenter::runtime_warnings`]) names the slug.
+    ///
+    /// The game's own `register_clip`, `register_entry` or `load_clip_file` on that id or slug
+    /// replace the sound, and `apply_catalog` drops every registered sound (register again after
+    /// it). A palette or score file is checked when it is loaded (at engine start), so it cannot
+    /// name a sound registered later; to use one, call `AudioCenter::load_palette_toml`
+    /// (palette) or `AudioCenter::load_score_toml` (score) through `AudioEngine::with_center`
+    /// after the sound is registered.
+    pub fn register_sound(&mut self, slug: &str, clip: AudioClip, bus: AudioBus, looping: bool) -> u16 {
+        if let Some(why) = Self::unplayable_sound(slug, &clip) {
+            self.report_runtime_warning(format!("sound '{slug}' not registered: {why}"));
+            return u16::MAX;
         }
-        .map_err(|e| format!("'{}': {e}", path.display()))?;
+        let id = match self.clip_id(slug) {
+            Some(id) => id,
+            None => {
+                // Highest id over entries and over clips registered by id alone (a maximum over
+                // map keys does not depend on iteration order).
+                let max = self.id_to_entry.keys().chain(self.clips.keys()).copied().max().unwrap_or(0);
+                let id = max.checked_add(1).filter(|&id| id < u16::MAX).unwrap_or_else(|| self.next_free_clip_id());
+                if self.id_to_entry.contains_key(&id) || self.clips.contains_key(&id) {
+                    self.report_runtime_warning(format!("sound '{slug}' not registered: no free clip id"));
+                    return u16::MAX;
+                }
+                id
+            }
+        };
+        // `u16::MAX` is the "no clip" id (and what `next_free_clip_id` returns when 500..65534
+        // are all taken): never handed out.
+        if id == u16::MAX {
+            self.report_runtime_warning(format!("sound '{slug}' not registered: no free clip id"));
+            return u16::MAX;
+        }
+        let duration_secs = clip.duration_secs();
+        self.clips.insert(id, Arc::new(clip));
+        self.register_entry(AudioAssetEntry {
+            clip_id: id,
+            id: slug.to_string(),
+            bus,
+            category: "game".to_string(),
+            path: String::new(),
+            default_gain: 1.0,
+            looping,
+            pitch_variance: 0.0,
+            ref_distance: 2.5,
+            duration_secs,
+            description: format!("Sound '{slug}' registered from memory"),
+        });
+        id
+    }
+
+    /// Why `register_sound` refuses `clip` under `slug`, if it does. A zero rate gives a
+    /// meaningless duration and a non-finite sample turns the whole mix into NaN.
+    fn unplayable_sound(slug: &str, clip: &AudioClip) -> Option<&'static str> {
+        if slug.is_empty() {
+            Some("the slug is empty")
+        } else if clip.is_empty() {
+            Some("the clip has no samples")
+        } else if clip.sample_rate == 0 {
+            Some("the clip's sample rate is 0")
+        } else if !clip.samples_left.iter().chain(&clip.samples_right).all(|s| s.is_finite()) {
+            Some("the clip has a non-finite sample")
+        } else {
+            None
+        }
+    }
+
+    pub fn load_clip_file(&mut self, id: u16, path: &Path) -> Result<(), String> {
+        let bytes = fs::read(path).map_err(|e| format!("failed reading '{}': {e}", path.display()))?;
+        let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+        let clip = if ext == "ogg" { decode_ogg(&bytes) } else { decode_wav(&bytes) }
+            .map_err(|e| format!("'{}': {e}", path.display()))?;
         self.register_clip(id, clip);
         Ok(())
     }
@@ -714,8 +947,7 @@ impl AudioCenter {
         let Some(entry) = self.entry(ambience_slug).cloned() else {
             return false;
         };
-        self.ambience_deck
-            .play(entry.id, entry.clip_id, entry.default_gain, crossfade_secs);
+        self.ambience_deck.play(entry.id, entry.clip_id, entry.default_gain, crossfade_secs);
         true
     }
 
@@ -726,9 +958,18 @@ impl AudioCenter {
     /// Play a named SFX or UI asset by slug with explicit pan (`-1..1`), distance, and gain
     /// multiplier. A palette entry with that name plays instead when there is one.
     pub fn play_sfx(&mut self, slug: &str, pan: f32, distance: f32, gain: f32) -> bool {
+        self.play_sfx_pitched(slug, pan, distance, gain, 1.0)
+    }
+
+    /// [`AudioCenter::play_sfx`] at playback rate `pitch`: `2.0` plays an octave up and twice
+    /// as fast, `0.5` an octave down and twice as long. Clamped to `0.25..=4.0`; NaN plays as
+    /// recorded. It multiplies the entry's own random pitch variation (and a palette entry's
+    /// `pitch`).
+    pub fn play_sfx_pitched(&mut self, slug: &str, pan: f32, distance: f32, gain: f32, pitch: f32) -> bool {
+        let pitch = clamp_pitch(pitch);
         if self.palette.is_some() {
             let bus = self.entry(slug).map(|e| e.bus).unwrap_or(AudioBus::Sfx);
-            if self.palette_play(slug, bus, pan, distance, gain, true).is_some() {
+            if self.palette_play(slug, bus, pan, distance, gain, true, pitch).is_some() {
                 return true;
             }
         }
@@ -736,14 +977,10 @@ impl AudioCenter {
             return false;
         };
         self.trigger_with_bus(
-            SoundCue {
-                kind: SoundKind::AssetClip(entry.clip_id),
-                pan,
-                distance,
-                gain: gain * entry.default_gain,
-            },
+            SoundCue { kind: SoundKind::AssetClip(entry.clip_id), pan, distance, gain: gain * entry.default_gain },
             entry.bus,
             entry.pitch_variance,
+            pitch,
         );
         true
     }
@@ -751,7 +988,7 @@ impl AudioCenter {
     /// Play a non-spatialized centered 2D UI sound effect by slug (gently ducking music). A
     /// palette entry with that name plays instead when there is one (its `duck` applies).
     pub fn play_ui(&mut self, slug: &str, gain: f32) -> bool {
-        if self.palette.is_some() && self.palette_play(slug, AudioBus::Ui, 0.0, 0.0, gain, false).is_some() {
+        if self.palette.is_some() && self.palette_play(slug, AudioBus::Ui, 0.0, 0.0, gain, false, 1.0).is_some() {
             return true;
         }
         let Some(entry) = self.entry(slug).cloned() else {
@@ -767,29 +1004,18 @@ impl AudioCenter {
             },
             AudioBus::Ui,
             0.0,
+            1.0,
         );
         true
     }
 
     /// Spatialize and play a named SFX across Euclidean rooms and Non-Euclidean portals from `source` to `listener`.
-    pub fn play_sfx_at(
-        &mut self,
-        world: &World,
-        listener: Pose,
-        source: Pose,
-        slug: &str,
-        gain: f32,
-    ) -> bool {
+    pub fn play_sfx_at(&mut self, world: &World, listener: Pose, source: Pose, slug: &str, gain: f32) -> bool {
         if self.palette_has(slug) {
-            let at = SoundAt {
-                kind: SoundKind::ImpactKnock,
-                cell: source.cell,
-                pos: [source.x, source.y],
-                gain,
-            };
+            let at = SoundAt { kind: SoundKind::ImpactKnock, cell: source.cell, pos: [source.x, source.y], gain };
             if let Some(cue) = hear(world, &listener, &at, 16) {
                 let bus = self.entry(slug).map(|e| e.bus).unwrap_or(AudioBus::Sfx);
-                self.palette_play(slug, bus, cue.pan, cue.distance, gain, true);
+                self.palette_play(slug, bus, cue.pan, cue.distance, gain, true, 1.0);
             }
             return true;
         }
@@ -803,7 +1029,7 @@ impl AudioCenter {
             gain: gain * entry.default_gain,
         };
         if let Some(cue) = hear(world, &listener, &raw, 16) {
-            self.trigger_with_bus(cue, entry.bus, entry.pitch_variance);
+            self.trigger_with_bus(cue, entry.bus, entry.pitch_variance, 1.0);
         }
         true
     }
@@ -814,35 +1040,33 @@ impl AudioCenter {
             return;
         }
         let (mapped_kind, bus, pitch_var) = self.map_cue_to_catalog(cue.kind);
-        self.trigger_with_bus(
-            SoundCue {
-                kind: mapped_kind,
-                ..cue
-            },
-            bus,
-            pitch_var,
-        );
+        self.trigger_with_bus(SoundCue { kind: mapped_kind, ..cue }, bus, pitch_var, 1.0);
     }
 
     fn map_cue_to_catalog(&mut self, kind: SoundKind) -> (SoundKind, AudioBus, f32) {
         match kind {
             SoundKind::Footstep(m) => {
-                let slug = match m {
-                    mat::CARPET => "footstep_carpet",
+                // Clips to try in order. Grass falls back to gravel for asset folders baked
+                // before `footstep_grass` existed, then to the soft procedural step.
+                let slugs: &[&str] = match m {
+                    mat::CARPET => &["footstep_carpet"],
                     mat::BRUSHED_STEEL
                     | mat::RUSTED_IRON
                     | mat::DIAMOND_PLATE
                     | mat::COPPER_PATINA
                     | mat::GOLD_LEAF
-                    | mat::SCIFI_HULL => "footstep_metal",
-                    mat::WOOD_PLANKS | mat::PARQUET_WOOD | mat::DARK_WALNUT => "footstep_wood",
-                    mat::GRASS_TURF | mat::DIRT_GRAVEL => "footstep_gravel",
-                    _ => "footstep_concrete",
+                    | mat::SCIFI_HULL => &["footstep_metal"],
+                    mat::WOOD_PLANKS | mat::PARQUET_WOOD | mat::DARK_WALNUT => &["footstep_wood"],
+                    mat::GRASS_TURF => &["footstep_grass", "footstep_gravel"],
+                    mat::DIRT_GRAVEL => &["footstep_gravel"],
+                    _ => &["footstep_concrete"],
                 };
-                if let Some(cid) = self.clip_id(slug)
-                    && self.clips.contains_key(&cid)
-                {
-                    return (SoundKind::AssetClip(cid), AudioBus::Sfx, 0.06);
+                for slug in slugs {
+                    if let Some(cid) = self.clip_id(slug)
+                        && self.clips.contains_key(&cid)
+                    {
+                        return (SoundKind::AssetClip(cid), AudioBus::Sfx, 0.06);
+                    }
                 }
                 (kind, AudioBus::Sfx, 0.05)
             }
@@ -894,22 +1118,15 @@ impl AudioCenter {
         }
     }
 
-    fn trigger_with_bus(&mut self, cue: SoundCue, bus: AudioBus, pitch_variance: f32) {
-        let atten = if bus == AudioBus::Ui {
-            1.0
-        } else {
-            1.0 / (1.0 + 0.35 * cue.distance * cue.distance)
-        };
+    /// `pitch` is the caller's playback rate (already clamped); it multiplies the jitter.
+    fn trigger_with_bus(&mut self, cue: SoundCue, bus: AudioBus, pitch_variance: f32, pitch: f32) {
+        let atten = if bus == AudioBus::Ui { 1.0 } else { distance_attenuation(cue.distance) };
         let eff_gain = (cue.gain * atten).clamp(0.0, 1.5);
-        if eff_gain < 0.004 {
+        if eff_gain < MIN_AUDIBLE_GAIN {
             return;
         }
-        let jitter = if pitch_variance > 0.0 {
-            1.0 + self.next_white_noise() * pitch_variance
-        } else {
-            1.0
-        }
-        .clamp(0.75, 1.35);
+        let jitter =
+            if pitch_variance > 0.0 { 1.0 + self.next_white_noise() * pitch_variance } else { 1.0 }.clamp(0.75, 1.35);
 
         let base_dur = match cue.kind {
             SoundKind::Footstep(_) => 0.18,
@@ -923,20 +1140,20 @@ impl AudioCenter {
             SoundKind::MarkerDrop => 0.20,
             SoundKind::ObjectiveComplete | SoundKind::InteractChime => 0.65,
             SoundKind::AmbientWhisper => 0.80,
-            SoundKind::AssetClip(id) => self
-                .clips
-                .get(&id)
-                .map(|c| c.duration_secs_f64())
-                .unwrap_or(0.5),
+            SoundKind::AssetClip(id) => self.clips.get(&id).map(|c| c.duration_secs_f64()).unwrap_or(0.5),
         };
+        let rate = jitter * pitch;
+        // A pitched clip lasts exactly its length at that rate (a short clip played fast must
+        // not hold its last sample); unpitched voices keep their 50 ms minimum.
+        let min_dur = if pitch == 1.0 { 0.05 } else { 1.0e-3 };
         self.push_voice(ActiveVoice {
             kind: cue.kind,
             bus,
             pan: cue.pan.clamp(-1.0, 1.0),
             gain: eff_gain,
-            pitch: jitter,
+            pitch: rate,
             age: 0.0,
-            duration: (base_dur / jitter as f64).max(0.05),
+            duration: (base_dur / rate as f64).max(min_dur),
             tag: NO_TAG,
             music_cue: false,
         });
@@ -988,7 +1205,7 @@ impl AudioCenter {
         let dt = 1.0 / self.sample_rate;
         let dt64 = 1.0 / self.sample_rate as f64;
         let slew = dt / director::STEM_SLEW_SECS;
-        for frame in out.chunks_exact_mut(2) {
+        for frame in out.as_chunks_mut::<2>().0 {
             // Score: due transitions / stingers on this exact frame, parameter smoothing, mix routes.
             self.director_tick();
             if self.duck_envelope > 0.0 {
@@ -1012,9 +1229,7 @@ impl AudioCenter {
             }
 
             // 1. Music submix deck (the score's states: sample-locked stems, equal-power crossfades)
-            let mut mus = self
-                .music_deck
-                .sample(dt64, &self.clips, &self.director.params, slew);
+            let mut mus = self.music_deck.sample(dt64, &self.clips, &self.director.params, slew);
             if self.director.music_lp_on {
                 let cut = self.director.music_cutoff;
                 mus = self.director.music_lp.process(mus, cut, self.sample_rate);
@@ -1026,8 +1241,7 @@ impl AudioCenter {
             let amb = self.ambience_deck.sample(dt64, &self.clips);
             self.hum_phase = (self.hum_phase + 60.0 * dt).fract();
             let p = self.hum_phase * std::f32::consts::TAU;
-            let hum = ((p.sin() * 0.25) + ((2.0 * p).sin() * 0.50) + ((4.0 * p).sin() * 0.15))
-                * self.ambient_hum_gain;
+            let hum = ((p.sin() * 0.25) + ((2.0 * p).sin() * 0.50) + ((4.0 * p).sin() * 0.15)) * self.ambient_hum_gain;
             left += (amb[0] + hum) * amb_bus;
             right += (amb[1] + hum) * amb_bus;
 
@@ -1043,11 +1257,8 @@ impl AudioCenter {
                     _ => sfx_bus,
                 };
                 // Score cues play at their authored level next to the music deck (no pan law).
-                let (l_pan, r_pan) = if v.music_cue {
-                    (1.0, 1.0)
-                } else {
-                    (((1.0 - v.pan) * 0.5).sqrt(), ((1.0 + v.pan) * 0.5).sqrt())
-                };
+                let (l_pan, r_pan) =
+                    if v.music_cue { (1.0, 1.0) } else { (((1.0 - v.pan) * 0.5).sqrt(), ((1.0 + v.pan) * 0.5).sqrt()) };
                 left += s[0] * v.gain * bus_g * l_pan;
                 right += s[1] * v.gain * bus_g * r_pan;
                 v.age += dt64;
@@ -1114,10 +1325,7 @@ impl AudioCenter {
     /// centred voice. The synthesized luminaire hum is switched off so the file holds only the
     /// asset itself.
     pub fn render_preview_wav(&mut self, slug: &str, duration_secs: f32) -> Result<Vec<u8>, String> {
-        let entry = self
-            .entry(slug)
-            .cloned()
-            .ok_or_else(|| format!("unknown audio asset '{slug}' in Audio Center"))?;
+        let entry = self.entry(slug).cloned().ok_or_else(|| format!("unknown audio asset '{slug}' in Audio Center"))?;
         if !self.clips.contains_key(&entry.clip_id) {
             return Err(format!(
                 "audio asset '{slug}' has no decoded audio (file '{}' missing or unreadable)",
@@ -1206,11 +1414,7 @@ fn discover_audio_files(assets_dir: &Path) -> Vec<DiscoveredAudioFile> {
                 .strip_prefix(&root)
                 .map(|r| r.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect())
                 .unwrap_or_default();
-            let folder = if rel_inner.len() > 1 {
-                Some(rel_inner[0].to_ascii_lowercase())
-            } else {
-                None
-            };
+            let folder = if rel_inner.len() > 1 { Some(rel_inner[0].to_ascii_lowercase()) } else { None };
             let (bus, looping, gain, category) = match (top, folder.as_deref()) {
                 ("music", None) => (AudioBus::Music, true, 0.8, "music".to_string()),
                 ("music", Some(f)) => (AudioBus::Music, true, 0.8, f.to_string()),
@@ -1260,11 +1464,7 @@ pub fn encode_wav_pcm16(interleaved: &[f32], sample_rate: u32, channels: u16) ->
     wav
 }
 
-fn synth_voice_sample(
-    v: &ActiveVoice,
-    clips: &HashMap<u16, Arc<AudioClip>>,
-    noise: f32,
-) -> [f32; 2] {
+fn synth_voice_sample(v: &ActiveVoice, clips: &HashMap<u16, Arc<AudioClip>>, noise: f32) -> [f32; 2] {
     let t64 = v.age * v.pitch as f64;
     let t = t64 as f32;
     match v.kind {
@@ -1281,6 +1481,7 @@ fn synth_voice_sample(
         SoundKind::Footstep(m) => {
             let (freq, crisp) = match m {
                 mat::CARPET => (95.0, 0.15),
+                mat::GRASS_TURF => (85.0, 0.12),
                 mat::BRUSHED_STEEL | mat::RUSTED_IRON | mat::DIAMOND_PLATE => (210.0, 0.55),
                 mat::WOOD_PLANKS | mat::PARQUET_WOOD | mat::DARK_WALNUT => (140.0, 0.30),
                 _ => (155.0, 0.42),
@@ -1329,19 +1530,23 @@ pub struct AudioEngine {
 impl AudioEngine {
     /// Start live system audio output loaded from `assets_dir` (or zero-IO built-in fallback) if an audio device exists.
     pub fn start_with_assets(assets_dir: Option<&Path>) -> Self {
+        Self::start_with_asset_dirs(&assets_dir.map(Path::to_path_buf).into_iter().collect::<Vec<_>>())
+    }
+
+    /// [`AudioEngine::start_with_assets`] over an ordered search path of assets folders, loaded
+    /// with [`AudioCenter::load_from_dirs`] (earlier folders win). With no existing folder the
+    /// built-in starter content is used.
+    pub fn start_with_asset_dirs(dirs: &[PathBuf]) -> Self {
         let host = cpal::default_host();
         let Some(device) = host.default_output_device() else {
-            return Self::silent_with_assets(assets_dir);
+            return Self::silent_with_asset_dirs(dirs);
         };
         let Ok(config) = device.default_output_config() else {
-            return Self::silent_with_assets(assets_dir);
+            return Self::silent_with_asset_dirs(dirs);
         };
         let sr = config.sample_rate();
         let channels = config.channels() as usize;
-        let inner = match assets_dir {
-            Some(dir) if dir.is_dir() => AudioCenter::load_from_dir(dir, sr),
-            _ => AudioCenter::builtin_starter(sr),
-        };
+        let inner = Self::load_center(dirs, sr);
         let center = Arc::new(Mutex::new(inner));
         let center_cb = Arc::clone(&center);
 
@@ -1386,10 +1591,7 @@ impl AudioEngine {
         {
             eprintln!("manifold-audio: could not start the audio output stream: {e}");
         }
-        Self {
-            center,
-            _stream: stream,
-        }
+        Self { center, _stream: stream }
     }
 
     pub fn start_or_silent() -> Self {
@@ -1402,13 +1604,22 @@ impl AudioEngine {
     }
 
     pub fn silent_with_assets(assets_dir: Option<&Path>) -> Self {
-        let inner = match assets_dir {
-            Some(dir) if dir.is_dir() => AudioCenter::load_from_dir(dir, 44_100),
-            _ => AudioCenter::builtin_starter(44_100),
-        };
-        Self {
-            center: Arc::new(Mutex::new(inner)),
-            _stream: None,
+        Self::silent_with_asset_dirs(&assets_dir.map(Path::to_path_buf).into_iter().collect::<Vec<_>>())
+    }
+
+    /// [`AudioEngine::silent_with_assets`] over an ordered search path of assets folders (see
+    /// [`AudioEngine::start_with_asset_dirs`]).
+    pub fn silent_with_asset_dirs(dirs: &[PathBuf]) -> Self {
+        Self { center: Arc::new(Mutex::new(Self::load_center(dirs, 44_100))), _stream: None }
+    }
+
+    /// The Audio Center for `dirs`: [`AudioCenter::load_from_dirs`] over the folders that
+    /// exist, or the built-in starter content when none does.
+    fn load_center(dirs: &[PathBuf], sample_rate: u32) -> AudioCenter {
+        if dirs.iter().any(|d| d.is_dir()) {
+            AudioCenter::load_from_dirs(dirs, sample_rate)
+        } else {
+            AudioCenter::builtin_starter(sample_rate)
         }
     }
 
@@ -1436,6 +1647,13 @@ impl AudioEngine {
     pub fn play_sfx(&self, slug: &str, pan: f32, distance: f32, gain: f32) {
         self.with_center(|ac| {
             ac.play_sfx(slug, pan, distance, gain);
+        });
+    }
+
+    /// [`AudioCenter::play_sfx_pitched`] on the live center.
+    pub fn play_sfx_pitched(&self, slug: &str, pan: f32, distance: f32, gain: f32, pitch: f32) {
+        self.with_center(|ac| {
+            ac.play_sfx_pitched(slug, pan, distance, gain, pitch);
         });
     }
 
@@ -1556,22 +1774,14 @@ pub fn decode_wav(bytes: &[u8]) -> Result<AudioClip, String> {
     let decode: fn(&[u8]) -> f32 = match (format_tag, bits) {
         (WAVE_FORMAT_PCM, 8) => |s| (s[0] as f32 - 128.0) / 128.0,
         (WAVE_FORMAT_PCM, 16) => |s| i16::from_le_bytes([s[0], s[1]]) as f32 / 32_768.0,
-        (WAVE_FORMAT_PCM, 24) => {
-            |s| (i32::from_le_bytes([0, s[0], s[1], s[2]]) >> 8) as f32 / 8_388_608.0
-        }
-        (WAVE_FORMAT_PCM, 32) => {
-            |s| i32::from_le_bytes([s[0], s[1], s[2], s[3]]) as f32 / 2_147_483_648.0
-        }
+        (WAVE_FORMAT_PCM, 24) => |s| (i32::from_le_bytes([0, s[0], s[1], s[2]]) >> 8) as f32 / 8_388_608.0,
+        (WAVE_FORMAT_PCM, 32) => |s| i32::from_le_bytes([s[0], s[1], s[2], s[3]]) as f32 / 2_147_483_648.0,
         (WAVE_FORMAT_IEEE_FLOAT, 32) => |s| f32::from_le_bytes([s[0], s[1], s[2], s[3]]),
-        (WAVE_FORMAT_IEEE_FLOAT, 64) => {
-            |s| f64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]) as f32
-        }
+        (WAVE_FORMAT_IEEE_FLOAT, 64) => |s| f64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]) as f32,
         (WAVE_FORMAT_PCM, b) => return Err(format!("unsupported WAV PCM bit depth {b}")),
         (WAVE_FORMAT_IEEE_FLOAT, b) => return Err(format!("unsupported WAV float bit depth {b}")),
         (tag, _) => {
-            return Err(format!(
-                "unsupported WAV encoding 0x{tag:04X} (only PCM and IEEE float are supported)"
-            ));
+            return Err(format!("unsupported WAV encoding 0x{tag:04X} (only PCM and IEEE float are supported)"));
         }
     };
     let frame_bytes = block_align.max(channels * bytes_per_sample);
@@ -1583,48 +1793,260 @@ pub fn decode_wav(bytes: &[u8]) -> Result<AudioClip, String> {
     let mut samples_right = Vec::with_capacity(num_frames);
     for frame in data.chunks_exact(frame_bytes) {
         let l = decode(&frame[..bytes_per_sample]);
-        let r = if channels >= 2 {
-            decode(&frame[bytes_per_sample..2 * bytes_per_sample])
-        } else {
-            l
-        };
+        let r = if channels >= 2 { decode(&frame[bytes_per_sample..2 * bytes_per_sample]) } else { l };
         samples_left.push(l);
         samples_right.push(r);
     }
-    Ok(AudioClip {
-        samples_left,
-        samples_right,
-        sample_rate,
-    })
+    Ok(AudioClip { samples_left, samples_right, sample_rate })
 }
 
+/// Decode an Ogg Vorbis file to a clip.
+///
+/// Only Vorbis is decoded. A file whose Ogg pages hold no Vorbis stream (Opus, FLAC, Speex, ...)
+/// fails with an error naming what it holds and how to convert it (an Opus, FLAC or Speex file
+/// is named from its first page even when bytes after the pages, such as a tag, stop the full
+/// page walk). In a file with several
+/// streams per link (a Skeleton index, metadata or video next to the audio) the first Vorbis
+/// stream of each link is decoded and the others are dropped. A chained file whose links differ
+/// in channel count or sample rate is refused (one clip has one format). When the pages cannot
+/// be walked (junk before or between them), the bytes go to the decoder unchanged.
 pub fn decode_ogg(bytes: &[u8]) -> Result<AudioClip, String> {
-    let mut reader = OggStreamReader::new(Cursor::new(bytes))
-        .map_err(|e| format!("OGG header decode error: {e}"))?;
+    // The page walk is advisory: when it fails, the original bytes are decoded as they are.
+    let walk = ogg_pages(bytes).ok();
+    let mut first_vorbis_ident = None;
+    let mut filtered = None;
+    if let Some(pages) = &walk {
+        let links = ogg_links(bytes, pages);
+        // (a) A link without a Vorbis stream cannot be played.
+        for (i, link) in links.iter().enumerate() {
+            if link.vorbis.is_none() {
+                let held: Vec<&str> = link.streams.iter().map(|s| ogg_codec_desc(s.1)).collect();
+                let which = if links.len() > 1 {
+                    format!("link {} of {} of the chained Ogg file", i + 1, links.len())
+                } else {
+                    "Ogg file".to_string()
+                };
+                return Err(format!(
+                    "{which} holds {}; only Ogg Vorbis (or WAV) is supported: {OGG_CONVERT_HINT}",
+                    held.join(" and ")
+                ));
+            }
+        }
+        // (b) Links whose Vorbis streams differ in channels or rate would be misread.
+        let formats: Vec<(usize, u8, u32)> = links
+            .iter()
+            .enumerate()
+            .filter_map(|(i, link)| {
+                let (_, packet) = link.vorbis.clone()?;
+                let id = lewton::header::read_header_ident(&bytes[packet]).ok()?;
+                Some((i, id.audio_channels, id.audio_sample_rate))
+            })
+            .collect();
+        first_vorbis_ident = formats.first().filter(|f| f.0 == 0).map(|f| (f.1, f.2));
+        if let Some(&(i0, ch0, rate0)) = formats.first()
+            && let Some(&(i, ch, rate)) = formats.iter().find(|f| (f.1, f.2) != (ch0, rate0))
+        {
+            return Err(format!(
+                "chained Ogg file has Vorbis links in different formats ({ch0} ch {rate0} Hz \
+                 in link {}, {ch} ch {rate} Hz in link {}); one clip plays one format: \
+                 convert it to a single stream, e.g. `ffmpeg -i in.ogg -c:a libvorbis out.ogg`",
+                i0 + 1,
+                i + 1
+            ));
+        }
+        // (c) Keep only the first Vorbis stream of each link when a link holds several.
+        if links.iter().any(|l| l.streams.len() > 1) {
+            let serials: Vec<u32> = links.iter().filter_map(|l| l.vorbis.as_ref().map(|v| v.0)).collect();
+            filtered = Some(vorbis_only(bytes, pages, &serials));
+        }
+    }
+    // (d) Decode with lewton.
+    let input = filtered.as_deref().unwrap_or(bytes);
+    // When the walk failed (e.g. a tag after the last page), a whole first page still names
+    // the codec of a file that is not Vorbis.
+    let first_codec = if walk.is_none() { ogg_first_page_codec(bytes) } else { None };
+    let fail = |stage: &str, e: lewton::VorbisError| -> String {
+        if !bytes.windows(4).any(|w| w == b"OggS") {
+            return "not an Ogg file (no Ogg page found); only Ogg Vorbis (or WAV) is supported".to_string();
+        }
+        if let Some(codec) = first_codec.filter(|c| matches!(*c, "Opus" | "FLAC" | "Speex")) {
+            return format!(
+                "Ogg file holds {} (its first stream; the rest of the file is not a run of \
+                 Ogg pages); only Ogg Vorbis (or WAV) is supported: {OGG_CONVERT_HINT}",
+                ogg_codec_desc(codec)
+            );
+        }
+        let format = match first_vorbis_ident {
+            Some((ch, rate)) => format!(" (Vorbis stream: {ch} ch {rate} Hz)"),
+            None => String::new(),
+        };
+        format!("Ogg Vorbis {stage} decode error: {e:?}{format}; if the file plays elsewhere, {OGG_CONVERT_HINT}")
+    };
+    let mut reader = OggStreamReader::new(Cursor::new(input)).map_err(|e| fail("header", e))?;
     let channels = reader.ident_hdr.audio_channels.max(1) as usize;
     let sample_rate = reader.ident_hdr.audio_sample_rate;
     let mut samples_left = Vec::new();
     let mut samples_right = Vec::new();
-    while let Some(pkt) = reader
-        .read_dec_packet_itl()
-        .map_err(|e| format!("OGG packet decode error: {e}"))?
-    {
+    while let Some(pkt) = reader.read_dec_packet_itl().map_err(|e| fail("packet", e))? {
         for frame in pkt.chunks_exact(channels) {
             let l = frame[0] as f32 / 32768.0;
-            let r = if channels >= 2 {
-                frame[1] as f32 / 32768.0
-            } else {
-                l
-            };
+            let r = if channels >= 2 { frame[1] as f32 / 32768.0 } else { l };
             samples_left.push(l);
             samples_right.push(r);
         }
     }
-    Ok(AudioClip {
-        samples_left,
-        samples_right,
-        sample_rate,
-    })
+    Ok(AudioClip { samples_left, samples_right, sample_rate })
+}
+
+const OGG_CONVERT_HINT: &str = "convert it, e.g. `ffmpeg -i in.ogg -c:a libvorbis out.ogg`";
+
+/// One Ogg page as found by [`ogg_pages`]: byte ranges into the file and the header fields
+/// the stream filter needs.
+struct OggPage {
+    /// The whole page (header, segment table and body).
+    range: std::ops::Range<usize>,
+    /// Header type flags (0x02 = first page of a logical stream).
+    header_type: u8,
+    serial: u32,
+    /// Index of the link (chain element) the page belongs to.
+    link: usize,
+    /// The bytes of the page's first packet that lie on this page.
+    first_packet: std::ops::Range<usize>,
+}
+
+impl OggPage {
+    fn bos(&self) -> bool {
+        self.header_type & 0x02 != 0
+    }
+}
+
+/// The logical streams of one link, from its beginning-of-stream pages.
+struct OggLink {
+    /// (serial, codec) of each stream, in page order.
+    streams: Vec<(u32, &'static str)>,
+    /// Serial and identification-packet bytes of the link's first Vorbis stream.
+    vorbis: Option<(u32, std::ops::Range<usize>)>,
+}
+
+/// Walk the Ogg pages of `bytes` back to back from offset 0, without checking CRCs (the
+/// decoder does). Fails on anything that is not a page where one should start, a bad version,
+/// a truncated page, or a first page that does not begin a stream. A link is a run of
+/// beginning-of-stream pages and the pages after it up to the next beginning-of-stream page.
+fn ogg_pages(bytes: &[u8]) -> Result<Vec<OggPage>, String> {
+    let mut pages: Vec<OggPage> = Vec::new();
+    let mut links = 0usize;
+    let mut at = 0usize;
+    while at < bytes.len() {
+        let head = bytes.get(at..at + 27).ok_or_else(|| format!("truncated Ogg page header at byte {at}"))?;
+        if &head[0..4] != b"OggS" {
+            return Err(format!("no Ogg page at byte {at}"));
+        }
+        if head[4] != 0 {
+            return Err(format!("Ogg page version {} at byte {at}", head[4]));
+        }
+        let header_type = head[5];
+        let serial = u32::from_le_bytes([head[14], head[15], head[16], head[17]]);
+        let segments = head[26] as usize;
+        let lacing = bytes
+            .get(at + 27..at + 27 + segments)
+            .ok_or_else(|| format!("truncated Ogg segment table at byte {at}"))?;
+        let body_start = at + 27 + segments;
+        let body_len: usize = lacing.iter().map(|&l| l as usize).sum();
+        let end = body_start + body_len;
+        if end > bytes.len() {
+            return Err(format!("truncated Ogg page at byte {at}"));
+        }
+        let first_len: usize = match lacing.iter().position(|&l| l < 255) {
+            Some(last) => lacing[..=last].iter().map(|&l| l as usize).sum(),
+            None => body_len,
+        };
+        let bos = header_type & 0x02 != 0;
+        let link = match pages.last() {
+            None if !bos => return Err("the first Ogg page does not begin a stream".into()),
+            Some(prev) if !bos || prev.bos() => prev.link,
+            _ => {
+                links += 1;
+                links - 1
+            }
+        };
+        pages.push(OggPage {
+            range: at..end,
+            header_type,
+            serial,
+            link,
+            first_packet: body_start..body_start + first_len,
+        });
+        at = end;
+    }
+    if pages.is_empty() {
+        return Err("no Ogg page".into());
+    }
+    Ok(pages)
+}
+
+/// The codec of the stream begun by a whole Ogg page at offset 0, whatever follows it (only
+/// used to word an error when [`ogg_pages`] fails on the whole file).
+fn ogg_first_page_codec(bytes: &[u8]) -> Option<&'static str> {
+    let segments = *bytes.get(26)? as usize;
+    let body_len: usize = bytes.get(27..27 + segments)?.iter().map(|&l| l as usize).sum();
+    let first = bytes.get(..27 + segments + body_len)?;
+    let pages = ogg_pages(first).ok()?;
+    Some(ogg_codec(&first[pages.first()?.first_packet.clone()]))
+}
+
+/// Group the beginning-of-stream pages of a successful walk into links.
+fn ogg_links(bytes: &[u8], pages: &[OggPage]) -> Vec<OggLink> {
+    let mut links: Vec<OggLink> = Vec::new();
+    for page in pages.iter().filter(|p| p.bos()) {
+        if links.len() <= page.link {
+            links.push(OggLink { streams: Vec::new(), vorbis: None });
+        }
+        let link = &mut links[page.link];
+        let codec = ogg_codec(&bytes[page.first_packet.clone()]);
+        link.streams.push((page.serial, codec));
+        if codec == "Vorbis" && link.vorbis.is_none() {
+            link.vorbis = Some((page.serial, page.first_packet.clone()));
+        }
+    }
+    links
+}
+
+/// The codec of a logical stream, from the magic at the start of its first packet.
+fn ogg_codec(first_packet: &[u8]) -> &'static str {
+    const MAGICS: [(&[u8], &str); 6] = [
+        (b"\x01vorbis", "Vorbis"),
+        (b"OpusHead", "Opus"),
+        (b"\x7fFLAC", "FLAC"),
+        (b"Speex   ", "Speex"),
+        (b"fishead\0", "Skeleton"),
+        (b"\x80theora", "Theora"),
+    ];
+    MAGICS.iter().find(|(magic, _)| first_packet.starts_with(magic)).map_or("unknown", |&(_, codec)| codec)
+}
+
+/// How an error names a stream of `codec` (a name from [`ogg_codec`]).
+fn ogg_codec_desc(codec: &str) -> &'static str {
+    match codec {
+        "Vorbis" => "Vorbis audio",
+        "Opus" => "Opus audio",
+        "FLAC" => "FLAC audio",
+        "Speex" => "Speex audio",
+        "Skeleton" => "a Skeleton index",
+        "Theora" => "Theora video",
+        _ => "a stream of unknown codec",
+    }
+}
+
+/// The pages of `bytes` that belong to stream `serials[link]` of their link, unchanged and in
+/// order (their CRCs stay valid).
+fn vorbis_only(bytes: &[u8], pages: &[OggPage], serials: &[u32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    for page in pages {
+        if serials.get(page.link) == Some(&page.serial) {
+            out.extend_from_slice(&bytes[page.range.clone()]);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1634,22 +2056,14 @@ mod tests {
     #[test]
     fn audio_center_plays_music_crossfades_and_mixes_buses() {
         let mut ac = AudioCenter::builtin_starter(22_050);
-        assert_eq!(ac.entries().len(), 64);
+        assert_eq!(ac.entries().len(), 65);
         assert!(ac.play_music("track_helios_cyber_pulse", 0.0));
         assert!(ac.set_ambience("ambient_reactor_drone", 0.0));
-        ac.trigger(SoundCue {
-            kind: SoundKind::InteractChime,
-            pan: -0.3,
-            distance: 1.0,
-            gain: 1.0,
-        });
+        ac.trigger(SoundCue { kind: SoundKind::InteractChime, pan: -0.3, distance: 1.0, gain: 1.0 });
 
         // Crossfade into adaptive chase music under high threat
         ac.update_threat_mix(0.85);
-        assert_eq!(
-            ac.inspect().active_music_track.as_deref(),
-            Some("track_chase_tension_percussion")
-        );
+        assert_eq!(ac.inspect().active_music_track.as_deref(), Some("track_chase_tension_percussion"));
 
         let wav = ac.render_offline_wav(0.30);
         assert_eq!(&wav[0..4], b"RIFF");
@@ -1738,7 +2152,9 @@ mod tests {
             all.extend_from_slice(&out);
         }
         let max_step = all
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|f| f[0])
             .collect::<Vec<_>>()
             .windows(2)
@@ -1762,9 +2178,7 @@ mod tests {
             "after the blip ends the preview is silent (no luminaire hum)"
         );
         // An asset whose audio is not loaded is an error, not a fallback beep.
-        let err = AudioCenter::builtin_starter(sr)
-            .render_preview_wav("ui_click_confirm", 0.2)
-            .unwrap_err();
+        let err = AudioCenter::builtin_starter(sr).render_preview_wav("ui_click_confirm", 0.2).unwrap_err();
         assert!(err.contains("no decoded audio"), "{err}");
     }
 
@@ -1831,8 +2245,7 @@ mod tests {
             fmt.extend_from_slice(&3u32.to_le_bytes());
             // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
             fmt.extend_from_slice(&[
-                0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00,
-                0x38, 0x9B, 0x71,
+                0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
             ]);
         }
         let mut body = Vec::new();
@@ -1850,18 +2263,8 @@ mod tests {
     fn wav_chunks_are_found_by_id_with_padding_honoured() {
         // 16-bit stereo, an odd-sized LIST chunk (pad byte) and a JUNK chunk between fmt and data,
         // and a trailing chunk after data that must not be read as audio.
-        let data: Vec<u8> = [1000i16, -1000, 16384, -16384]
-            .iter()
-            .flat_map(|s| s.to_le_bytes())
-            .collect();
-        let mut wav = test_wav(
-            WAVE_FORMAT_PCM,
-            2,
-            44_100,
-            16,
-            &[(b"LIST", b"INFOabc"), (b"JUNK", &[0u8; 28])],
-            &data,
-        );
+        let data: Vec<u8> = [1000i16, -1000, 16384, -16384].iter().flat_map(|s| s.to_le_bytes()).collect();
+        let mut wav = test_wav(WAVE_FORMAT_PCM, 2, 44_100, 16, &[(b"LIST", b"INFOabc"), (b"JUNK", &[0u8; 28])], &data);
         wav.extend_from_slice(b"id3 ");
         wav.extend_from_slice(&6u32.to_le_bytes());
         wav.extend_from_slice(&[0x7F; 6]);
@@ -1899,15 +2302,9 @@ mod tests {
         let c = decode_wav(&test_wav(WAVE_FORMAT_PCM, 1, 8_000, 8, &[], &[255, 0, 128])).unwrap();
         assert_eq!(c.samples_left, vec![127.0 / 128.0, -1.0, 0.0]);
         // 24-bit mono: max, min, zero
-        let c = decode_wav(&test_wav(
-            WAVE_FORMAT_PCM,
-            1,
-            8_000,
-            24,
-            &[],
-            &[0xFF, 0xFF, 0x7F, 0x00, 0x00, 0x80, 0, 0, 0],
-        ))
-        .unwrap();
+        let c =
+            decode_wav(&test_wav(WAVE_FORMAT_PCM, 1, 8_000, 24, &[], &[0xFF, 0xFF, 0x7F, 0x00, 0x00, 0x80, 0, 0, 0]))
+                .unwrap();
         assert!((c.samples_left[0] - 1.0).abs() < 1e-6);
         assert_eq!(c.samples_left[1], -1.0);
         assert_eq!(c.samples_left[2], 0.0);
@@ -1945,5 +2342,59 @@ mod tests {
         let n = stream.len();
         stream[n - 8..n - 4].copy_from_slice(&u32::MAX.to_le_bytes());
         assert_eq!(decode_wav(&stream).unwrap().samples_left, vec![0.5, -0.5]);
+    }
+
+    /// One Ogg page with whole packets and a valid CRC.
+    fn ogg_test_page(header_type: u8, serial: u32, sequence: u32, packets: &[&[u8]]) -> Vec<u8> {
+        let mut lacing = Vec::new();
+        let mut body = Vec::new();
+        for p in packets {
+            lacing.extend(std::iter::repeat_n(255u8, p.len() / 255));
+            lacing.push((p.len() % 255) as u8);
+            body.extend_from_slice(p);
+        }
+        let mut out = b"OggS\0".to_vec();
+        out.push(header_type);
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&serial.to_le_bytes());
+        out.extend_from_slice(&sequence.to_le_bytes());
+        out.extend_from_slice(&[0; 4]);
+        out.push(lacing.len() as u8);
+        out.extend_from_slice(&lacing);
+        out.extend_from_slice(&body);
+        let mut crc = 0u32;
+        for &b in &out {
+            crc ^= (b as u32) << 24;
+            for _ in 0..8 {
+                crc = if crc & 0x8000_0000 != 0 { (crc << 1) ^ 0x04C1_1DB7 } else { crc << 1 };
+            }
+        }
+        out[22..26].copy_from_slice(&crc.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn skeleton_is_filtered_out() {
+        let ident = [b"\x01vorbis".as_slice(), &[0u8; 23]].concat();
+        let long_audio = vec![0x42u8; 600]; // spans several lacing values
+        let skel_bos = ogg_test_page(0x02, 1, 0, &[b"fishead\0\x03\0\0\0"]);
+        let vorbis_bos = ogg_test_page(0x02, 2, 0, &[&ident]);
+        let skel_bone = ogg_test_page(0, 1, 1, &[b"fisbone\0\x01\x02"]);
+        let vorbis_hdrs = ogg_test_page(0, 2, 1, &[b"\x03vorbis\0\0\0\0\0\0\0\0\x01", b"\x05vorbis"]);
+        let skel_eos = ogg_test_page(0x04, 1, 2, &[]);
+        let vorbis_audio = ogg_test_page(0x04, 2, 2, &[&long_audio, b"\x00\x01"]);
+        let parts = [&skel_bos, &vorbis_bos, &skel_bone, &vorbis_hdrs, &skel_eos, &vorbis_audio];
+        let bytes: Vec<u8> = parts.iter().flat_map(|p| p.iter().copied()).collect();
+
+        let pages = ogg_pages(&bytes).expect("walk");
+        assert_eq!(pages.len(), 6);
+        assert!(pages.iter().all(|p| p.link == 0));
+        let links = ogg_links(&bytes, &pages);
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].streams, vec![(1, "Skeleton"), (2, "Vorbis")]);
+        assert_eq!(links[0].vorbis.as_ref().map(|v| v.0), Some(2));
+
+        let expected = [vorbis_bos, vorbis_hdrs, vorbis_audio].concat();
+        assert_eq!(vorbis_only(&bytes, &pages, &[2]), expected);
     }
 }

@@ -1,50 +1,48 @@
-//! Asset Registry & Unreal-Style 836-File Starter Content Pack Baker.
+//! Asset Registry & Unreal-Style 837-File Starter Content Pack Baker.
 //!
 //! Manages 3D `.glb` meshes (200 built-in models across 9 categories), PBR `.toml` materials
 //! (128), tileable `256x256` `_albedo.png` / `_normal.png` / `_orm.png` texture maps (384) plus 3
-//! atlases, 16-bit PCM `.wav` audio (48 SFX + 16 music tracks), sky & atmosphere `.toml` presets
+//! atlases, 16-bit PCM `.wav` audio (49 SFX + 16 music tracks), sky & atmosphere `.toml` presets
 //! (20), NPC templates (20) and playable `.toml` level blueprints (10).
 //!
-//! Calling [`bake_starter_content`] materializes the complete, self-contained 836-file `assets/`
+//! Calling [`bake_starter_content`] materializes the complete, self-contained 837-file `assets/`
 //! directory on disk ready for LLMs or human developers to inspect, remix, and extend; assets
 //! registered by the Asset Forge in an existing directory are kept.
 
 use crate::atlas::{AtlasImage, decal_atlas, decor_atlas, sprite_atlas};
 use crate::atlas::{
-    CustomDecal, CustomSpriteKind, DecalAtlas, DecalLook, SpriteAtlas, decal_atlas_with,
-    decal_tile_from_image, sprite_atlas_with, sprite_sheet_from_image,
+    CustomDecal, CustomSpriteKind, DecalAtlas, DecalLook, SpriteAtlas, decal_atlas_with, decal_tile_from_image,
+    sprite_atlas_with, sprite_sheet_from_image,
 };
-use manifold_core::consts::decal;
-use manifold_core::view::sprite_kind;
 use crate::bvh::{
-    MeshGpuFrame, MeshTilt, append_bvh_to_frame, place_bvh_instance_in_world_tilted,
-    place_view_model_instance,
+    MeshGpuFrame, MeshTilt, append_bvh_to_frame, place_bvh_instance_in_world_tilted, place_view_model_instance,
 };
 use crate::gltf_mesh::{MeshAsset, MeshImportOptions, MeshOrigin, MeshSizing, load_gltf_path_with_options};
+use crate::materials::{MaterialAssetDef, bake_pbr_texture_maps, builtin_material_defs};
+use crate::mesh_catalog::builtin_mesh_catalog;
 use crate::mesh_texture::{
     LARGE_MESH_TEX_BYTES, LARGE_MESH_TEX_SIZE, MESH_TEX_LARGE_BIT, is_large_layer, resample_rgba_box,
 };
-use crate::materials::{MaterialAssetDef, bake_pbr_texture_maps, builtin_material_defs};
-use crate::mesh_catalog::builtin_mesh_catalog;
 use crate::starter_ext::{
-    NpcTemplateManifestEntry, builtin_npc_templates, extended_audio_specs,
-    extended_environment_presets, starter_arctic_observatory_blueprint,
-    starter_nexus_citadel_blueprint,
+    NpcTemplateManifestEntry, builtin_npc_templates, extended_audio_specs, extended_environment_presets,
+    starter_arctic_observatory_blueprint, starter_nexus_citadel_blueprint,
 };
 use crate::starter_mega::{
-    default_physics_proving_playtest_toml, mega_audio_specs, mega_environment_presets,
-    mega_npc_templates, starter_physics_proving_grounds_blueprint, starter_zen_garden_blueprint,
+    default_physics_proving_playtest_toml, mega_audio_specs, mega_environment_presets, mega_npc_templates,
+    starter_physics_proving_grounds_blueprint, starter_zen_garden_blueprint,
 };
 use manifold_core::blueprint::{
-    BlueprintActorDef, BlueprintDoorDef, BlueprintLightDef, BlueprintNpcDef, BlueprintTriggerDef,
-    CardinalSide, ConnectionBlueprint, ExitBlueprint, LevelBlueprint, RoomBlueprint, RoomDecalDef,
-    RoomPoseBlueprint, RoomPropDef, ShowcaseBlueprint, WallSignBlueprint,
+    BlueprintActorDef, BlueprintDoorDef, BlueprintLightDef, BlueprintNpcDef, BlueprintTriggerDef, CardinalSide,
+    ConnectionBlueprint, ExitBlueprint, LevelBlueprint, RoomBlueprint, RoomDecalDef, RoomPoseBlueprint, RoomPropDef,
+    ShowcaseBlueprint, WallSignBlueprint,
 };
 use manifold_core::consts::CEIL;
+use manifold_core::consts::decal;
 use manifold_core::view::PostProfile;
+use manifold_core::view::sprite_kind;
 use manifold_core::world::{
-    ActorPhysicsDef, DialogueChoiceDef, DialogueNodeDef, EdgeKind, EventRuleDef, GeometryMode,
-    NpcBehavior, NpcDisposition, NpcRole, Pose, RuleAction, RuleCondition, SkySettings, World,
+    ActorPhysicsDef, DialogueChoiceDef, DialogueNodeDef, EdgeKind, EventRuleDef, GeometryMode, NpcBehavior,
+    NpcDisposition, NpcRole, Pose, RuleAction, RuleCondition, SkySettings, World,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -94,19 +92,13 @@ impl MeshManifestEntry {
     /// is missing or not a positive number. A `scale` that is not a positive number is ignored
     /// (see [`MeshManifestEntry::import_warnings`]).
     pub fn import_options(&self, fallback_height: f32) -> MeshImportOptions {
-        let sizing = match self.scale {
-            Some(k) if k.is_finite() && k > 0.0 => MeshSizing::Scale(k),
-            _ if self.real_scale => MeshSizing::RealScale,
-            _ => MeshSizing::TargetHeight(
-                if self.target_height.is_finite() && self.target_height > 0.0 {
-                    self.target_height
-                } else {
-                    fallback_height
-                },
-            ),
+        let height = if self.target_height.is_finite() && self.target_height > 0.0 {
+            self.target_height
+        } else {
+            fallback_height
         };
-        let origin = if self.keep_origin { MeshOrigin::Authored } else { MeshOrigin::Grounded };
-        MeshImportOptions { sizing, origin, texture_size: self.texture_size.unwrap_or(crate::bvh::MESH_TEX_SIZE) }
+        MeshImportOptions::from_keys(self.scale, self.real_scale, height, self.keep_origin)
+            .with_texture_size(self.texture_size.unwrap_or(crate::bvh::MESH_TEX_SIZE))
     }
 
     /// Problems with this entry's import keys (the manifest is read leniently, so they are
@@ -218,10 +210,13 @@ pub const BASELINE_TEXTURE_LAYERS: usize = 256;
 pub const MAX_TEXTURE_LAYERS: usize = 2048;
 /// Maximum mesh texture layers the registry hands to the GPU mesh texture array.
 pub const MAX_MESH_TEXTURE_LAYERS: usize = MAX_TEXTURE_LAYERS;
-/// Maximum custom PBR override layers: albedo, normal and ORM for each of the 128 material slots.
-/// Above [`BASELINE_TEXTURE_LAYERS`] this needs a GPU with more texture-array layers; on a
-/// 256-layer device the renderer keeps the first 85 slots and warns.
+/// Maximum custom PBR override layers: albedo, normal and ORM for at most 128 overridden material
+/// slots at once, built-in or game ids. Above [`BASELINE_TEXTURE_LAYERS`] this needs a GPU with
+/// more texture-array layers; on a 256-layer device the renderer keeps the first 85 slots and
+/// warns.
 pub const MAX_CUSTOM_PBR_LAYERS: usize = 3 * 128;
+/// First material id a game may define itself (`128..=254`; 255 is `mat::SKY`).
+pub const GAME_MATERIAL_FIRST: u8 = 128;
 /// Most `1024x1024` layers the large mesh texture array holds (the registry's default
 /// [`AssetRegistry::large_texture_capacity`]). The GPU array grows with use: each layer takes
 /// 4 MiB, about 5.3 MiB with its mips, so a full array is about 341 MiB. Layers beyond the
@@ -241,10 +236,74 @@ pub struct CustomSlotMeta {
     /// Scalar applied to `emissive`.
     #[serde(default = "default_emissive_strength")]
     pub emissive_strength: f32,
+    /// Size of one image in cells, `[0.001, 1]` (1.0 = one image per cell face).
+    #[serde(default = "default_override_scale", skip_serializing_if = "is_default_override_scale")]
+    pub scale: f32,
 }
 
 fn default_emissive_strength() -> f32 {
     1.0
+}
+
+fn default_override_scale() -> f32 {
+    1.0
+}
+
+fn is_default_override_scale(v: &f32) -> bool {
+    *v == 1.0
+}
+
+/// Smallest material override image size in cells (1/1000 of a cell): the renderer's shader
+/// clamps the scale it reads to this value, so smaller ones are refused.
+pub const MIN_OVERRIDE_SCALE: f32 = 1.0e-3;
+
+/// `raw` as a material override's image size in cells ([`CustomSlotMeta::scale`],
+/// [`AssetRegistry::custom_pbr_scale`]): an error for a value that is not finite or not in
+/// `[MIN_OVERRIDE_SCALE, 1]` (cells have independent charts, so one image cannot span several
+/// cells).
+pub fn checked_override_scale(raw: f32) -> Result<f32, String> {
+    if !raw.is_finite() {
+        Err(format!("scale {raw} is not a finite number"))
+    } else if !(MIN_OVERRIDE_SCALE..=1.0).contains(&raw) {
+        Err(format!("scale {raw} is outside [{MIN_OVERRIDE_SCALE}, 1]"))
+    } else {
+        Ok(raw)
+    }
+}
+
+impl Default for CustomSlotMeta {
+    fn default() -> Self {
+        Self { source: String::new(), emissive: [0.0; 3], emissive_strength: 1.0, scale: 1.0 }
+    }
+}
+
+/// An image-based material for [`AssetRegistry::set_material_override`]. Build it with
+/// [`MaterialOverride::new`] and set fields; it is `#[non_exhaustive]` so later fields (more maps)
+/// do not break games.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct MaterialOverride {
+    /// Base colour, sRGB (any size; resized to 256x256 with the same triangle filter as files in
+    /// `textures/custom/`).
+    pub albedo: AtlasImage,
+    /// Tangent-space normal map (`None` = flat).
+    pub normal: Option<AtlasImage>,
+    /// Per-texel occlusion (r), roughness (g), metallic (b); alpha masks the emission.
+    /// `None` = uniform: for a built-in slot (< 128) that material's own roughness and metallic
+    /// (as for files), for a game id roughness 0.8, metallic 0.
+    pub orm: Option<AtlasImage>,
+    /// Linear emissive colour (default black), times `emissive_strength` (default 1.0).
+    pub emissive: [f32; 3],
+    pub emissive_strength: f32,
+    /// Image size in cells, `[0.001, 1]` (see [`CustomSlotMeta::scale`]; default 1.0).
+    pub scale: f32,
+}
+
+impl MaterialOverride {
+    /// `albedo` alone: flat normal, uniform ORM, no emission, one image per cell face.
+    pub fn new(albedo: AtlasImage) -> Self {
+        Self { albedo, normal: None, orm: None, emissive: [0.0; 3], emissive_strength: 1.0, scale: 1.0 }
+    }
 }
 
 /// Runtime asset registry holding loaded 3D meshes, `256x256` RGBA8 mesh texture layers,
@@ -258,14 +317,29 @@ pub struct AssetRegistry {
     pub mesh_textures: Vec<Vec<u8>>,
     pub materials: Vec<MaterialAssetDef>,
     /// Packed `256x256` RGBA8 layers (`3` layers per custom material: albedo, normal, ORM).
+    /// A game that empties and refills this list itself must also set to `u32::MAX` the
+    /// `custom_pbr_slots` entries of the slots it set before with
+    /// [`AssetRegistry::set_material_override`], or those slots draw its new layers.
     pub custom_pbr_layers: Vec<Vec<u8>>,
-    /// Per-material slot (`0..128`): `0xFFFF_FFFF` = procedural WGSL material, else base layer index in `custom_pbr_layers`.
-    pub custom_pbr_slots: [u32; 128],
-    /// Per-material slot (`0..128`): `rgb` = linear emissive colour of the custom override
+    /// Per material id `0..=254` (built-in `0..128`, game ids from [`GAME_MATERIAL_FIRST`]):
+    /// `0xFFFF_FFFF` = procedural WGSL material, else base layer index in `custom_pbr_layers`.
+    pub custom_pbr_slots: [u32; 256],
+    /// Per material id `0..=254`: `rgb` = linear emissive colour of the custom override
     /// (already multiplied by its strength; the shader multiplies it by the ORM map's alpha), `a` =
     /// `1.0` when the slot is overridden (the procedural emission of the slot must then be dropped),
     /// `0.0` otherwise.
-    pub custom_pbr_emissive: [[f32; 4]; 128],
+    pub custom_pbr_emissive: [[f32; 4]; 256],
+    /// Per material id `0..=254`: size of one override image in cells, `[0.001, 1]` (1.0 = one
+    /// image per cell face; 0.5 = the image repeats twice across a cell). Read from the `scale`
+    /// key of `textures/custom/<slug>.toml`; the renderer treats a value outside the range as 1.0.
+    pub custom_pbr_scale: [f32; 256],
+    /// Per material id: base layer of the three layers [`AssetRegistry::set_material_override`]
+    /// gave the slot, kept after a clear so the layers are reused (`u32::MAX` = none).
+    custom_pbr_alloc: [u32; 256],
+    /// Revision of the last override change (see [`AssetRegistry::custom_pbr_revision`]).
+    custom_pbr_revision: u64,
+    /// Per `custom_pbr_layers` layer: the revision at which it was last written.
+    custom_pbr_layer_revs: Vec<u64>,
     /// Problems found while loading (files skipped, limits reached); each is also printed once.
     pub warnings: Vec<String>,
     mesh_textures_revision: u64,
@@ -286,14 +360,23 @@ pub struct AssetRegistry {
 pub struct MeshPlacement<'a> {
     pub mesh_id: &'a str,
     pub pose: Pose,
-    /// Height of the mesh origin above the floor at `(pose.x, pose.y)`; for a view model
-    /// (`view_model: true`) the absolute height in `pose.cell`'s chart instead.
+    /// Height of the mesh origin above the floor at `(pose.x, pose.y)`; with `absolute_z`, and
+    /// for a view model (`view_model: true`), the absolute height in `pose.cell`'s chart instead.
     pub z_offset: f32,
     pub scale: f32,
     pub anim_time: f32,
     pub highlighted: bool,
     /// Pitch and roll after `pose.yaw` (visual only; see [`MeshTilt`]).
     pub tilt: MeshTilt,
+    /// `z_offset` is the absolute height in `pose.cell`'s chart instead of a height above the floor
+    /// at `(pose.x, pose.y)` (default `false`). Ignored for view models (always absolute).
+    pub absolute_z: bool,
+    /// The mesh casts shadows from area lights and the sun (default `true`). With `false` every
+    /// instance of the placement, portal copies included, is flagged
+    /// [`crate::INST_FLAG_NO_SHADOW`]: shadow rays pass through it, while camera, reflection and
+    /// GI rays still see it. For foliage cards and small clutter. Ignored for view models (they
+    /// never cast shadows).
+    pub casts_shadow: bool,
     /// First-person view model: one instance flagged [`crate::INST_FLAG_VIEWMODEL`] at
     /// `(pose.x, pose.y, z_offset)` in `pose.cell` (the camera's cell), which may lie outside
     /// the cell; see [`crate::place_view_model_instance`]. `false` by default.
@@ -310,6 +393,8 @@ impl Default for MeshPlacement<'_> {
             anim_time: 0.0,
             highlighted: false,
             tilt: MeshTilt::NONE,
+            absolute_z: false,
+            casts_shadow: true,
             view_model: false,
         }
     }
@@ -330,8 +415,39 @@ impl AssetRegistry {
             mesh_textures: Vec::new(),
             materials: builtin_material_defs(),
             custom_pbr_layers: Vec::new(),
-            custom_pbr_slots: [u32::MAX; 128],
-            custom_pbr_emissive: [[0.0; 4]; 128],
+            custom_pbr_slots: [u32::MAX; 256],
+            custom_pbr_emissive: [[0.0; 4]; 256],
+            custom_pbr_scale: [1.0; 256],
+            custom_pbr_alloc: [u32::MAX; 256],
+            custom_pbr_revision: 0,
+            custom_pbr_layer_revs: Vec::new(),
+            warnings: Vec::new(),
+            mesh_textures_revision: 0,
+            large_mesh_textures: Vec::new(),
+            large_mesh_textures_revision: 0,
+            large_texture_capacity: LARGE_MESH_TEXTURE_LAYERS,
+            custom_sprite_kinds: Vec::new(),
+            custom_decals: Vec::new(),
+            vfx_revision: 0,
+        }
+    }
+
+    /// A registry with nothing in it, not even the built-in meshes and materials: a placeholder for
+    /// moving a registry out of a struct (`std::mem::replace`). Not meant for rendering.
+    pub fn empty() -> Self {
+        Self {
+            root_dir: None,
+            meshes: Vec::new(),
+            mesh_lookup: HashMap::new(),
+            mesh_textures: Vec::new(),
+            materials: Vec::new(),
+            custom_pbr_layers: Vec::new(),
+            custom_pbr_slots: [u32::MAX; 256],
+            custom_pbr_emissive: [[0.0; 4]; 256],
+            custom_pbr_scale: [1.0; 256],
+            custom_pbr_alloc: [u32::MAX; 256],
+            custom_pbr_revision: 0,
+            custom_pbr_layer_revs: Vec::new(),
             warnings: Vec::new(),
             mesh_textures_revision: 0,
             large_mesh_textures: Vec::new(),
@@ -359,21 +475,20 @@ impl AssetRegistry {
 
         // Optional `assets/assets.toml` metadata so custom `.glb` models keep their exact
         // sizing / origin options, category and description.
-        let manifest_mesh_meta: HashMap<String, MeshManifestEntry> =
-            match crate::catalog_io::read_manifest(assets_dir) {
-                Ok(m) => m
-                    .map(|m| m.meshes.into_iter().map(|e| (e.id.clone(), e)).collect())
-                    .unwrap_or_default(),
-                Err(e) => {
-                    reg.warn(e);
-                    HashMap::new()
-                }
-            };
+        let manifest_mesh_meta: HashMap<String, MeshManifestEntry> = match crate::catalog_io::read_manifest(assets_dir)
+        {
+            Ok(m) => m.map(|m| m.meshes.into_iter().map(|e| (e.id.clone(), e)).collect()).unwrap_or_default(),
+            Err(e) => {
+                reg.warn(e);
+                HashMap::new()
+            }
+        };
 
         // Mesh recipes are compiled first: `asset build` writes both `meshes/<id>.glb` and
         // `recipes/meshes/<id>.toml`, and the recipe wins, so the `.glb` of an id that a recipe
         // provides is not loaded (its texture layers would stay in the arrays unused). A recipe
         // that fails to compile or is skipped leaves its `.glb` in place.
+        #[allow(clippy::type_complexity, reason = "used once, here; an alias would only move the type")]
         let mut compiled_recipes: Vec<(PathBuf, Result<(MeshAsset, bool), String>)> = Vec::new();
         if let Ok(entries) = fs::read_dir(assets_dir.join("recipes/meshes")) {
             let mut rpaths: Vec<PathBuf> = entries
@@ -385,9 +500,7 @@ impl AssetRegistry {
             for rpath in rpaths {
                 let compiled = fs::read_to_string(&rpath)
                     .map_err(|e| e.to_string())
-                    .and_then(|raw| {
-                        toml::from_str::<crate::forge::MeshRecipe>(&raw).map_err(|e| e.to_string())
-                    })
+                    .and_then(|raw| toml::from_str::<crate::forge::MeshRecipe>(&raw).map_err(|e| e.to_string()))
                     .and_then(|recipe| {
                         let replace = recipe.replace_builtin;
                         recipe.compile_in(assets_dir).map(|m| (m, replace))
@@ -410,16 +523,13 @@ impl AssetRegistry {
                 .filter(|p| {
                     p.extension()
                         .and_then(|s| s.to_str())
-                        .is_some_and(|ext| {
-                            ext.eq_ignore_ascii_case("glb") || ext.eq_ignore_ascii_case("gltf")
-                        })
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("glb") || ext.eq_ignore_ascii_case("gltf"))
                 })
                 .collect();
             paths.sort();
 
             for path in paths {
-                let Some(stem) = path.file_stem().and_then(|s| s.to_str()).map(str::to_string)
-                else {
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()).map(str::to_string) else {
                     continue;
                 };
                 if recipe_ids.contains(&stem) {
@@ -462,9 +572,7 @@ impl AssetRegistry {
             for (rpath, compiled) in compiled_recipes {
                 match compiled {
                     Ok((mesh, replace_builtin)) => {
-                        if !replace_builtin
-                            && crate::forge::is_builtin_id(crate::forge::BuiltinKind::Mesh, &mesh.id)
-                        {
+                        if !replace_builtin && crate::forge::is_builtin_id(crate::forge::BuiltinKind::Mesh, &mesh.id) {
                             reg.warn(format!(
                                 "skipped recipe '{}': '{}' is a built-in mesh (set replace_builtin = true to replace it)",
                                 rpath.display(),
@@ -507,10 +615,9 @@ impl AssetRegistry {
                 };
                 let norm_path = custom_dir.join(format!("{}_normal.png", def.slug));
                 let orm_path = custom_dir.join(format!("{}_orm.png", def.slug));
-                let normal_256 =
-                    load_png_rgba_256(&norm_path).unwrap_or_else(flat_normal_256);
-                let orm_256 = load_png_rgba_256(&orm_path)
-                    .unwrap_or_else(|| default_orm_256(def.roughness, def.metallic));
+                let normal_256 = load_png_rgba_256(&norm_path).unwrap_or_else(flat_normal_256);
+                let orm_256 =
+                    load_png_rgba_256(&orm_path).unwrap_or_else(|| default_orm_256(def.roughness, def.metallic));
                 let meta_path = custom_dir.join(format!("{}.toml", def.slug));
                 let meta = match fs::read_to_string(&meta_path) {
                     Ok(raw) => match toml::from_str::<CustomSlotMeta>(&raw) {
@@ -522,13 +629,28 @@ impl AssetRegistry {
                     },
                     Err(_) => None,
                 };
-                let base_layer = reg.custom_pbr_layers.len() as u32;
-                reg.custom_pbr_layers.push(albedo_256);
-                reg.custom_pbr_layers.push(normal_256);
-                reg.custom_pbr_layers.push(orm_256);
-                reg.custom_pbr_slots[def.id as usize] = base_layer;
+                let scale = match meta.as_ref().map(|m| checked_override_scale(m.scale)) {
+                    None => 1.0,
+                    Some(Ok(s)) => {
+                        if ((1.0 / s) - (1.0 / s).round()).abs() > 1.0e-3 {
+                            reg.warn(format!(
+                                "'{}': scale {s} does not divide a cell evenly (1 / scale is not a whole number), \
+                                 so the image shows a seam at cell edges",
+                                meta_path.display()
+                            ));
+                        }
+                        s
+                    }
+                    Some(Err(e)) => {
+                        reg.warn(format!("'{}': {e}; using 1.0 (one image per cell)", meta_path.display()));
+                        1.0
+                    }
+                };
                 let (e, s) = meta.map(|m| (m.emissive, m.emissive_strength)).unwrap_or(([0.0; 3], 1.0));
-                reg.custom_pbr_emissive[def.id as usize] = [e[0] * s, e[1] * s, e[2] * s, 1.0];
+                let emissive = [e[0] * s, e[1] * s, e[2] * s, 1.0];
+                if let Err(e) = reg.put_override_layers(def.id, albedo_256, normal_256, orm_256, emissive, scale) {
+                    reg.warn(format!("skipped custom PBR override '{}': {e}", def.slug));
+                }
             }
             // Maps whose name matches no material slot are never used: say so.
             if let Ok(rd) = fs::read_dir(&custom_dir) {
@@ -596,7 +718,11 @@ impl AssetRegistry {
             return Err("the registry holds the maximum of 65535 meshes".into());
         }
         if let Some(bad) = mesh.large_textures.iter().find(|t| t.len() != LARGE_MESH_TEX_BYTES) {
-            return Err(format!("mesh '{}' has a large texture layer of {} bytes (expected 1024x1024 RGBA8)", mesh.id, bad.len()));
+            return Err(format!(
+                "mesh '{}' has a large texture layer of {} bytes (expected 1024x1024 RGBA8)",
+                mesh.id,
+                bad.len()
+            ));
         }
         if mesh.textures.is_empty() && mesh.large_textures.is_empty() {
             self.check_shared_layers(&mesh, false)?;
@@ -615,7 +741,11 @@ impl AssetRegistry {
                 ));
             }
             if let Some(bad) = mesh.textures.iter().find(|t| t.len() != crate::gltf_mesh::MESH_TEX_BYTES) {
-                return Err(format!("mesh '{}' has a texture layer of {} bytes (expected 256x256 RGBA8)", mesh.id, bad.len()));
+                return Err(format!(
+                    "mesh '{}' has a texture layer of {} bytes (expected 256x256 RGBA8)",
+                    mesh.id,
+                    bad.len()
+                ));
             }
             // Only the array(s) the mesh brings layers for are rebased; its triangles of the other
             // kind name shared layers (checked like those of a mesh without layers of its own).
@@ -668,12 +798,12 @@ impl AssetRegistry {
                 false => t.tex_layer as u64 + mesh.tex_base as u64,
             })
             .max();
-        let (have, kind) = if large { (self.large_mesh_textures.len(), "large ") } else { (self.mesh_textures.len(), "") };
+        let (have, kind) =
+            if large { (self.large_mesh_textures.len(), "large ") } else { (self.mesh_textures.len(), "") };
         match used {
-            Some(l) if l >= have as u64 => Err(format!(
-                "mesh '{}' uses {kind}texture layer {l} but only {have} {kind}layers exist",
-                mesh.id
-            )),
+            Some(l) if l >= have as u64 => {
+                Err(format!("mesh '{}' uses {kind}texture layer {l} but only {have} {kind}layers exist", mesh.id))
+            }
             _ => Ok(()),
         }
     }
@@ -722,6 +852,166 @@ impl AssetRegistry {
         Ok(layer)
     }
 
+    /// Override material `slot` (`0..=254`) with images, in this registry only (a built-in slot
+    /// changes for this registry, not for other games or registries). Re-setting a slot reuses its
+    /// layers. Overrides set on `GameSession::assets` last for that session; set them on
+    /// `LevelManager::assets_mut()` to keep them across level loads. Errors: slot 255; no free
+    /// layers (`MAX_CUSTOM_PBR_LAYERS`); an image with zero size or whose `rgba` length is not
+    /// `width * height * 4`; non-finite `emissive`, a negative or non-finite `emissive_strength`; a
+    /// `scale` outside `[0.001, 1]`. On an error the registry is unchanged.
+    ///
+    /// Game ids (`GAME_MATERIAL_FIRST..=254`) can be any cell's `floor_mat`, `wall_mat` or
+    /// `ceil_mat` (not a per-edge `EdgeVisuals::wall_mat`, which takes built-in ids only);
+    /// without an override they render with built-in material 127's look. The renderer picks a
+    /// change up on the app's next frame (`Renderer::sync_material_overrides`), writing only this
+    /// slot's three layers.
+    pub fn set_material_override(&mut self, slot: u8, o: MaterialOverride) -> Result<(), String> {
+        if slot == manifold_core::consts::mat::SKY {
+            return Err(format!("material slot {slot} is the sky and cannot be overridden"));
+        }
+        check_override_image("albedo", &o.albedo)?;
+        if let Some(n) = &o.normal {
+            check_override_image("normal", n)?;
+        }
+        if let Some(orm) = &o.orm {
+            check_override_image("ORM", orm)?;
+        }
+        if !o.emissive.iter().all(|e| e.is_finite()) {
+            return Err(format!("emissive {:?} is not finite", o.emissive));
+        }
+        if !o.emissive_strength.is_finite() || o.emissive_strength < 0.0 {
+            return Err(format!("emissive_strength {} is negative or not finite", o.emissive_strength));
+        }
+        let scale = checked_override_scale(o.scale)?;
+        let albedo = override_image_256(&o.albedo);
+        let normal = o.normal.as_ref().map(override_image_256).unwrap_or_else(flat_normal_256);
+        let orm = match &o.orm {
+            Some(orm) => override_image_256(orm),
+            None => {
+                let own = self.materials.iter().find(|d| d.id == slot && slot < GAME_MATERIAL_FIRST);
+                let (r, m) = own.map(|d| (d.roughness, d.metallic)).unwrap_or((0.8, 0.0));
+                default_orm_256(r, m)
+            }
+        };
+        let (e, s) = (o.emissive, o.emissive_strength);
+        self.put_override_layers(slot, albedo, normal, orm, [e[0] * s, e[1] * s, e[2] * s, 1.0], scale)
+            .map_err(|e| format!("material slot {slot}: {e}"))
+    }
+
+    /// Back to the procedural material; `false` when the slot had no override. Its layers stay
+    /// allocated: the next `set_material_override` of that slot, or of any slot without layers,
+    /// reuses them (unless the game has since pointed another slot's `custom_pbr_slots` entry at
+    /// them).
+    pub fn clear_material_override(&mut self, slot: u8) -> bool {
+        let s = slot as usize;
+        if self.custom_pbr_slots[s] == u32::MAX {
+            return false;
+        }
+        self.custom_pbr_slots[s] = u32::MAX;
+        self.custom_pbr_emissive[s] = [0.0; 4];
+        self.custom_pbr_scale[s] = 1.0;
+        self.custom_pbr_revision = next_custom_pbr_revision();
+        true
+    }
+
+    /// Changes whenever overrides change (load, set, clear). Values come from one process-wide
+    /// counter, so two registries that differ never report the same value. Direct edits of the
+    /// public `custom_pbr_*` fields do not change it.
+    pub fn custom_pbr_revision(&self) -> u64 {
+        self.custom_pbr_revision
+    }
+
+    /// One entry per `custom_pbr_layers` layer: the revision at which it was last written (the
+    /// list is shorter or longer than the layers when a game edited them directly; the next
+    /// `set_material_override` stamps them all again).
+    pub fn custom_pbr_layer_revisions(&self) -> &[u64] {
+        &self.custom_pbr_layer_revs
+    }
+
+    /// Store one override's three `256x256` layers for `slot` (shared by the file loader and
+    /// [`AssetRegistry::set_material_override`]): the slot's own layers when it has some, else
+    /// those of a cleared slot, else three new ones; layers that another slot's
+    /// `custom_pbr_slots` entry points at are never reused. Stamps the registry and the three
+    /// layers with one new revision. On an error (no free layers) nothing changes.
+    fn put_override_layers(
+        &mut self,
+        slot: u8,
+        albedo: Vec<u8>,
+        normal: Vec<u8>,
+        orm: Vec<u8>,
+        emissive: [f32; 4],
+        scale: f32,
+    ) -> Result<(), String> {
+        let s = slot as usize;
+        let len = self.custom_pbr_layers.len();
+        // An allocation past the end (a game emptied the public layer list) counts as none.
+        let fits = |base: u32| base != u32::MAX && (base as usize).saturating_add(3) <= len;
+        // Layers another enabled slot draws from: a game that refilled the list itself may have
+        // pointed its own slots at layers an allocation still names, so such a triple is not
+        // reused (the next choice is taken instead, in the end three new layers).
+        let mut claimed = vec![false; len];
+        for (k, &b) in self.custom_pbr_slots.iter().enumerate() {
+            if k != s && b != u32::MAX {
+                let b = b as usize;
+                claimed[b.min(len)..b.saturating_add(3).min(len)].fill(true);
+            }
+        }
+        let usable = |base: u32| fits(base) && !claimed[base as usize..base as usize + 3].contains(&true);
+        let own = usable(self.custom_pbr_alloc[s]).then_some(self.custom_pbr_alloc[s] as usize);
+        let freed = match own {
+            Some(_) => None,
+            None => (0..self.custom_pbr_alloc.len())
+                .find(|&k| usable(self.custom_pbr_alloc[k]) && self.custom_pbr_slots[k] == u32::MAX),
+        };
+        if own.is_none() && freed.is_none() && len + 3 > MAX_CUSTOM_PBR_LAYERS {
+            return Err(format!(
+                "at most {} overridden material slots fit the GPU texture array",
+                MAX_CUSTOM_PBR_LAYERS / 3
+            ));
+        }
+        let rev = next_custom_pbr_revision();
+        if self.custom_pbr_layer_revs.len() != len {
+            // Layers were added or removed directly: allocations and slots past the end are
+            // dropped (they would alias layers appended later; the renderer already drew those
+            // slots procedurally) and every layer counts as changed.
+            for a in self.custom_pbr_alloc.iter_mut() {
+                if !fits(*a) {
+                    *a = u32::MAX;
+                }
+            }
+            let tables = self.custom_pbr_emissive.iter_mut().zip(self.custom_pbr_scale.iter_mut());
+            for (b, (e, sc)) in self.custom_pbr_slots.iter_mut().zip(tables) {
+                if *b != u32::MAX && !fits(*b) {
+                    (*b, *e, *sc) = (u32::MAX, [0.0; 4], 1.0);
+                }
+            }
+            self.custom_pbr_layer_revs = vec![rev; len];
+        }
+        let base = match (own, freed) {
+            (Some(b), _) => b,
+            (None, Some(k)) => {
+                let b = self.custom_pbr_alloc[k] as usize;
+                self.custom_pbr_alloc[k] = u32::MAX;
+                b
+            }
+            (None, None) => {
+                self.custom_pbr_layers.resize(len + 3, Vec::new());
+                self.custom_pbr_layer_revs.resize(len + 3, rev);
+                len
+            }
+        };
+        self.custom_pbr_layers[base] = albedo;
+        self.custom_pbr_layers[base + 1] = normal;
+        self.custom_pbr_layers[base + 2] = orm;
+        self.custom_pbr_layer_revs[base..base + 3].fill(rev);
+        self.custom_pbr_alloc[s] = base as u32;
+        self.custom_pbr_slots[s] = base as u32;
+        self.custom_pbr_emissive[s] = emissive;
+        self.custom_pbr_scale[s] = scale;
+        self.custom_pbr_revision = rev;
+        Ok(())
+    }
+
     /// Counter bumped whenever [`AssetRegistry::large_mesh_textures`] changes (see
     /// [`AssetRegistry::mesh_textures_revision`]).
     pub fn large_mesh_textures_revision(&self) -> u64 {
@@ -746,7 +1036,12 @@ impl AssetRegistry {
         let moved = mesh.large_textures.split_off(keep);
         let first_small = mesh.textures.len() as u32;
         for rgba in &moved {
-            mesh.textures.push(resample_rgba_box(LARGE_MESH_TEX_SIZE, LARGE_MESH_TEX_SIZE, rgba, crate::bvh::MESH_TEX_SIZE));
+            mesh.textures.push(resample_rgba_box(
+                LARGE_MESH_TEX_SIZE,
+                LARGE_MESH_TEX_SIZE,
+                rgba,
+                crate::bvh::MESH_TEX_SIZE,
+            ));
         }
         for t in mesh.parts.iter_mut().flat_map(|p| p.tris.iter_mut()) {
             if is_large_layer(t.tex_layer) {
@@ -775,6 +1070,12 @@ impl AssetRegistry {
     /// Like [`AssetRegistry::build_gpu_frame`], with placement `i` playing animation clip
     /// `clips[i]` (clip 0 when `clips` is shorter; an index the mesh does not have gives its rest
     /// pose). See [`MeshAsset::clip_index`] to look clips up by name.
+    ///
+    /// Placements of one mesh in one pose share one copy of its posed BVH and triangles in the
+    /// frame: a mesh without animation always, an animated one at the same clip and the same
+    /// wrapped animation time (exactly). Each pose is appended where it first appears in
+    /// `placements`. A placement (not a view model) whose cell does not exist is skipped and adds
+    /// nothing to the frame.
     pub fn build_gpu_frame_with_clips(
         &self,
         world: &World,
@@ -782,17 +1083,34 @@ impl AssetRegistry {
         clips: &[usize],
     ) -> MeshGpuFrame {
         let mut frame = MeshGpuFrame::new();
+        // (mesh, pose key) -> (BVH root, node count, first triangle, AABB min, AABB max) of the
+        // posed BVH already in the frame. Only looked up, never iterated.
+        let mut posed = HashMap::new();
         for (i, p) in placements.iter().enumerate() {
             let Some(&idx) = self.mesh_lookup.get(p.mesh_id) else {
                 continue;
             };
+            // A world placement in a cell that does not exist is skipped before its posed BVH is
+            // appended, so it adds no nodes or triangles to the frame.
+            if !p.view_model && p.pose.cell as usize >= world.len() {
+                continue;
+            }
             let asset = &self.meshes[idx];
             let clip = clips.get(i).copied().unwrap_or(0);
-            let bvh = asset.pose_bvh_clip(clip, p.anim_time);
-            // Every instance of this posed mesh records where its triangles start in the frame,
-            // so the G-buffer can store triangle indices relative to it.
-            let first_tri = frame.tris.len() as u32;
-            let (root, count) = append_bvh_to_frame(&mut frame, &bvh);
+            let (key_clip, key_time) = asset.pose_key(clip, p.anim_time);
+            let (root, count, first_tri, aabb_min, aabb_max) =
+                *posed.entry((idx, key_clip, key_time)).or_insert_with(|| {
+                    // A mesh without animation is appended from its cached rest pose, uncloned.
+                    let bvh = match asset.rest_bvh_ref() {
+                        Some(rest) => std::borrow::Cow::Borrowed(rest),
+                        None => std::borrow::Cow::Owned(asset.pose_bvh_clip(clip, p.anim_time)),
+                    };
+                    // Every instance of this posed mesh records where its triangles start in the
+                    // frame, so the G-buffer can store triangle indices relative to it.
+                    let first_tri = frame.tris.len() as u32;
+                    let (root, count) = append_bvh_to_frame(&mut frame, &bvh);
+                    (root, count, first_tri, bvh.aabb_min, bvh.aabb_max)
+                });
             if p.view_model {
                 place_view_model_instance(
                     &mut frame,
@@ -805,27 +1123,41 @@ impl AssetRegistry {
                     root,
                     count,
                     first_tri,
-                    bvh.aabb_min,
-                    bvh.aabb_max,
+                    aabb_min,
+                    aabb_max,
                     idx as u16,
                 );
                 continue;
             }
+            // An absolute height becomes the height above the floor at the pose, so the pivot
+            // instance lands at `z_offset` (its portal copies follow it).
+            let z_base = if p.absolute_z {
+                p.z_offset - world.cell(p.pose.cell).floor.at(p.pose.x, p.pose.y)
+            } else {
+                p.z_offset
+            };
+            let first_inst = frame.instances.len();
             place_bvh_instance_in_world_tilted(
                 &mut frame,
                 world,
                 root,
                 count,
                 first_tri,
-                bvh.aabb_min,
-                bvh.aabb_max,
+                aabb_min,
+                aabb_max,
                 idx as u16,
                 p.pose,
-                p.z_offset,
+                z_base,
                 p.scale,
                 p.tilt,
                 p.highlighted,
             );
+            if !p.casts_shadow {
+                // Every instance this placement appended, portal copies included.
+                for inst in &mut frame.instances[first_inst..] {
+                    inst.meta[2] |= crate::INST_FLAG_NO_SHADOW;
+                }
+            }
         }
         frame
     }
@@ -844,7 +1176,7 @@ pub struct BakedAssetSummary {
     pub blueprints: usize,
 }
 
-/// Materialize the complete 836-file Unreal-style Starter Content directory onto disk under `assets_dir`.
+/// Materialize the complete 837-file Unreal-style Starter Content directory onto disk under `assets_dir`.
 pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, String> {
     let meshes_dir = assets_dir.join("meshes");
     let materials_dir = assets_dir.join("materials");
@@ -872,8 +1204,7 @@ pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, Stri
         &config_dir,
         &playtests_dir,
     ] {
-        fs::create_dir_all(dir)
-            .map_err(|e| format!("failed to create '{}': {e}", dir.display()))?;
+        fs::create_dir_all(dir).map_err(|e| format!("failed to create '{}': {e}", dir.display()))?;
     }
 
     // Existing catalogs may hold assets registered by the Asset Forge: read them first (a catalog
@@ -890,8 +1221,7 @@ pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, Stri
     for m in reg.meshes() {
         let rel = format!("meshes/{}.glb", m.id);
         let glb = m.export_glb_bytes();
-        fs::write(assets_dir.join(&rel), glb)
-            .map_err(|e| format!("failed writing '{rel}': {e}"))?;
+        fs::write(assets_dir.join(&rel), glb).map_err(|e| format!("failed writing '{rel}': {e}"))?;
         files_written += 1;
         mesh_entries.push(MeshManifestEntry {
             id: m.id.clone(),
@@ -912,10 +1242,8 @@ pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, Stri
     let mut textures_count = 0usize;
     for def in &reg.materials {
         let rel = format!("materials/{}.toml", def.slug);
-        let toml_s = toml::to_string_pretty(def)
-            .map_err(|e| format!("material TOML serialize error: {e}"))?;
-        fs::write(assets_dir.join(&rel), toml_s)
-            .map_err(|e| format!("failed writing '{rel}': {e}"))?;
+        let toml_s = toml::to_string_pretty(def).map_err(|e| format!("material TOML serialize error: {e}"))?;
+        fs::write(assets_dir.join(&rel), toml_s).map_err(|e| format!("failed writing '{rel}': {e}"))?;
         files_written += 1;
 
         let maps = bake_pbr_texture_maps(def, 256);
@@ -924,11 +1252,7 @@ pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, Stri
             (&def.normal_map, maps.normal_rgba),
             (&def.orm_map, maps.orm_rgba),
         ] {
-            let img = AtlasImage {
-                width: maps.size,
-                height: maps.size,
-                rgba,
-            };
+            let img = AtlasImage { width: maps.size, height: maps.size, rgba };
             fs::write(assets_dir.join(map_rel), img.encode_png()?)
                 .map_err(|e| format!("failed writing '{map_rel}': {e}"))?;
             files_written += 1;
@@ -956,14 +1280,13 @@ pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, Stri
         ("textures/decal_atlas.png", decal_img),
         ("textures/sprite_atlas.png", sprite_img),
     ] {
-        fs::write(assets_dir.join(name), img.encode_png()?)
-            .map_err(|e| format!("failed writing '{name}': {e}"))?;
+        fs::write(assets_dir.join(name), img.encode_png()?).map_err(|e| format!("failed writing '{name}': {e}"))?;
         files_written += 1;
         textures_count += 1;
         atlas_paths.push(name.to_string());
     }
 
-    // 4. Synthesize all 48 Starter Content 16-bit PCM `.wav` spatial audio, physics foley & ambience clips
+    // 4. Synthesize all 49 Starter Content 16-bit PCM `.wav` spatial audio, physics foley & ambience clips
     let audio_specs = builtin_audio_specs();
     let ext_audio_specs = extended_audio_specs();
     let mega_audio = mega_audio_specs();
@@ -972,8 +1295,7 @@ pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, Stri
     for spec in &audio_specs {
         let rel = format!("audio/{}.wav", spec.slug);
         let wav = encode_mono_wav_22khz(spec.duration_secs, spec.sample_fn);
-        fs::write(assets_dir.join(&rel), wav)
-            .map_err(|e| format!("failed writing '{rel}': {e}"))?;
+        fs::write(assets_dir.join(&rel), wav).map_err(|e| format!("failed writing '{rel}': {e}"))?;
         files_written += 1;
         audio_entries.push(AudioManifestEntry {
             id: spec.slug.into(),
@@ -986,8 +1308,7 @@ pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, Stri
     for spec in ext_audio_specs.iter().chain(mega_audio.iter()) {
         let rel = format!("audio/{}.wav", spec.slug);
         let wav = encode_mono_wav_22khz(spec.duration_secs, spec.sample_fn);
-        fs::write(assets_dir.join(&rel), wav)
-            .map_err(|e| format!("failed writing '{rel}': {e}"))?;
+        fs::write(assets_dir.join(&rel), wav).map_err(|e| format!("failed writing '{rel}': {e}"))?;
         files_written += 1;
         audio_entries.push(AudioManifestEntry {
             id: spec.slug.into(),
@@ -1004,8 +1325,7 @@ pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, Stri
     for spec in &music_specs {
         let rel = format!("music/{}.wav", spec.slug);
         let wav = manifold_audio::encode_stereo_music_wav_22khz(spec.duration_secs, spec.sample_fn);
-        fs::write(assets_dir.join(&rel), wav)
-            .map_err(|e| format!("failed writing '{rel}': {e}"))?;
+        fs::write(assets_dir.join(&rel), wav).map_err(|e| format!("failed writing '{rel}': {e}"))?;
         files_written += 1;
         music_entries.push(AudioManifestEntry {
             id: spec.slug.into(),
@@ -1025,10 +1345,8 @@ pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, Stri
     let mut env_entries = Vec::with_capacity(env_presets.len());
     for env in &env_presets {
         let rel = format!("environments/{}.toml", env.id);
-        let toml_s = toml::to_string_pretty(env)
-            .map_err(|e| format!("environment TOML serialize error: {e}"))?;
-        fs::write(assets_dir.join(&rel), toml_s)
-            .map_err(|e| format!("failed writing '{rel}': {e}"))?;
+        let toml_s = toml::to_string_pretty(env).map_err(|e| format!("environment TOML serialize error: {e}"))?;
+        fs::write(assets_dir.join(&rel), toml_s).map_err(|e| format!("failed writing '{rel}': {e}"))?;
         files_written += 1;
         env_entries.push(EnvironmentManifestEntry {
             id: env.id.clone(),
@@ -1043,10 +1361,8 @@ pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, Stri
     let mut npc_entries = Vec::with_capacity(npc_templates.len());
     for npc in &npc_templates {
         let rel = format!("npcs/{}.toml", npc.id);
-        let toml_s = toml::to_string_pretty(npc)
-            .map_err(|e| format!("NPC template TOML serialize error: {e}"))?;
-        fs::write(assets_dir.join(&rel), toml_s)
-            .map_err(|e| format!("failed writing '{rel}': {e}"))?;
+        let toml_s = toml::to_string_pretty(npc).map_err(|e| format!("NPC template TOML serialize error: {e}"))?;
+        fs::write(assets_dir.join(&rel), toml_s).map_err(|e| format!("failed writing '{rel}': {e}"))?;
         files_written += 1;
         npc_entries.push(NpcTemplateManifestEntry {
             id: npc.id.clone(),
@@ -1063,8 +1379,7 @@ pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, Stri
     for (id, desc, bp) in &blueprints {
         let rel = format!("levels/{id}.toml");
         let toml_s = bp.to_toml_string()?;
-        fs::write(assets_dir.join(&rel), toml_s)
-            .map_err(|e| format!("failed writing '{rel}': {e}"))?;
+        fs::write(assets_dir.join(&rel), toml_s).map_err(|e| format!("failed writing '{rel}': {e}"))?;
         files_written += 1;
         level_entries.push(LevelManifestEntry {
             id: (*id).into(),
@@ -1083,25 +1398,16 @@ pub fn bake_starter_content(assets_dir: &Path) -> Result<BakedAssetSummary, Stri
         .map_err(|e| format!("failed writing config/controls.toml: {e}"))?;
     files_written += 1;
 
-    fs::write(
-        assets_dir.join("playtests/smoke_test.toml"),
-        default_smoke_playtest_toml(),
-    )
-    .map_err(|e| format!("failed writing playtests/smoke_test.toml: {e}"))?;
+    fs::write(assets_dir.join("playtests/smoke_test.toml"), default_smoke_playtest_toml())
+        .map_err(|e| format!("failed writing playtests/smoke_test.toml: {e}"))?;
     files_written += 1;
 
-    fs::write(
-        assets_dir.join("playtests/npc_quest_playtest.toml"),
-        default_npc_quest_playtest_toml(),
-    )
-    .map_err(|e| format!("failed writing playtests/npc_quest_playtest.toml: {e}"))?;
+    fs::write(assets_dir.join("playtests/npc_quest_playtest.toml"), default_npc_quest_playtest_toml())
+        .map_err(|e| format!("failed writing playtests/npc_quest_playtest.toml: {e}"))?;
     files_written += 1;
 
-    fs::write(
-        assets_dir.join("playtests/physics_proving_playtest.toml"),
-        default_physics_proving_playtest_toml(),
-    )
-    .map_err(|e| format!("failed writing playtests/physics_proving_playtest.toml: {e}"))?;
+    fs::write(assets_dir.join("playtests/physics_proving_playtest.toml"), default_physics_proving_playtest_toml())
+        .map_err(|e| format!("failed writing playtests/physics_proving_playtest.toml: {e}"))?;
     files_written += 1;
 
     // 7. Write master `assets/assets.toml` manifest (indexing all Starter Content files)
@@ -1162,9 +1468,7 @@ fn merge_forged_manifest_entries(m: &mut AssetManifest, prev: AssetManifest) {
 
 /// Built-in Audio Center catalog plus every clip a previous catalog registered beyond it; the
 /// previous bus volumes are kept.
-fn merge_audio_center(
-    prev: Option<manifold_audio::AudioCenterCatalog>,
-) -> manifold_audio::AudioCenterCatalog {
+fn merge_audio_center(prev: Option<manifold_audio::AudioCenterCatalog>) -> manifold_audio::AudioCenterCatalog {
     let mut cat = manifold_audio::AudioCenterCatalog::default();
     if let Some(p) = prev {
         cat.master_volume = p.master_volume;
@@ -1213,6 +1517,7 @@ secondary_throw = ["MouseRight", "KeyG", "GamepadLeftTrigger"]
 interact = ["KeyE", "GamepadWest"]
 flashlight = ["KeyF", "GamepadNorth"]
 drop_marker = ["KeyQ", "GamepadDPadDown"]
+toggle_view = ["KeyV", "GamepadRightThumb"]
 pause = ["Escape", "GamepadStart"]
 quick_save = ["F5"]
 quick_load = ["F9"]
@@ -1500,7 +1805,7 @@ pub fn builtin_environment_presets() -> Vec<EnvironmentPreset> {
                 enabled: true,
                 zenith_color: [0.36, 0.16, 0.10],
                 horizon_color: [0.82, 0.46, 0.26],
-                sun_dir: [0.6401844, -0.3841106, 0.6652580],
+                sun_dir: [0.6401844, -0.3841106, 0.665258],
                 sun_color: [1.0, 0.86, 0.72],
                 sun_intensity: 2.35,
             },
@@ -1530,10 +1835,7 @@ pub fn builtin_environment_presets() -> Vec<EnvironmentPreset> {
             display_name: "Liminal Mono-Yellow Fluorescent".into(),
             description: "Enclosed windowless Backrooms hum with VHS camcorder color grading".into(),
             post_profile: PostProfile::RetroCamcorder,
-            sky: SkySettings {
-                enabled: false,
-                ..SkySettings::default()
-            },
+            sky: SkySettings { enabled: false, ..SkySettings::default() },
             fog_color: [0.05, 0.045, 0.028],
             fog_density: 0.065,
             light_color: [1.0, 0.94, 0.78],
@@ -1543,10 +1845,7 @@ pub fn builtin_environment_presets() -> Vec<EnvironmentPreset> {
             display_name: "Abyssal Torchlit Sanctum".into(),
             description: "Subterranean amber torch & ember atmosphere with heavy distance falloff".into(),
             post_profile: PostProfile::CinematicFilmic,
-            sky: SkySettings {
-                enabled: false,
-                ..SkySettings::default()
-            },
+            sky: SkySettings { enabled: false, ..SkySettings::default() },
             fog_color: [0.06, 0.032, 0.020],
             fog_density: 0.060,
             light_color: [1.0, 0.82, 0.58],
@@ -1809,6 +2108,7 @@ pub fn starter_euclidean_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "lobby_plant".into(),
@@ -1825,6 +2125,7 @@ pub fn starter_euclidean_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "courtyard_drone".into(),
@@ -1841,6 +2142,7 @@ pub fn starter_euclidean_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "courtyard_pine".into(),
@@ -1857,6 +2159,7 @@ pub fn starter_euclidean_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "courtyard_lamp".into(),
@@ -1873,6 +2176,7 @@ pub fn starter_euclidean_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "lab_obelisk".into(),
@@ -1889,6 +2193,7 @@ pub fn starter_euclidean_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "lab_holo".into(),
@@ -1905,6 +2210,7 @@ pub fn starter_euclidean_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
         ],
         npcs: vec![
@@ -2228,6 +2534,7 @@ pub fn starter_non_euclidean_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "dropped_camcorder".into(),
@@ -2244,6 +2551,7 @@ pub fn starter_non_euclidean_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "sanctum_crt".into(),
@@ -2260,6 +2568,7 @@ pub fn starter_non_euclidean_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "sanctum_sentinel".into(),
@@ -2280,9 +2589,11 @@ pub fn starter_non_euclidean_blueprint() -> LevelBlueprint {
                     destructible: true,
                     explosive_radius: 0.0,
                     explosive_force: 0.0,
+                    ..ActorPhysicsDef::default()
                 },
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
         ],
         npcs: vec![
@@ -2544,9 +2855,11 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                     destructible: true,
                     explosive_radius: 0.0,
                     explosive_force: 0.0,
+                    ..ActorPhysicsDef::default()
                 },
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "clearance_card".into(),
@@ -2563,6 +2876,7 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "fusion_reactor".into(),
@@ -2579,6 +2893,7 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "sentry_south".into(),
@@ -2599,9 +2914,11 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                     destructible: true,
                     explosive_radius: 2.0,
                     explosive_force: 10.0,
+                    ..ActorPhysicsDef::default()
                 },
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "sentry_north".into(),
@@ -2622,9 +2939,11 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                     destructible: true,
                     explosive_radius: 2.0,
                     explosive_force: 10.0,
+                    ..ActorPhysicsDef::default()
                 },
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "spare_battery".into(),
@@ -2641,6 +2960,7 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "cryo_alpha".into(),
@@ -2657,6 +2977,7 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "cryo_beta".into(),
@@ -2673,6 +2994,7 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "medbay_holo".into(),
@@ -2689,6 +3011,7 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "medbay_kit".into(),
@@ -2705,6 +3028,7 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
         ],
         npcs: vec![
@@ -3040,6 +3364,7 @@ pub fn starter_medieval_sanctum_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "nave_torch".into(),
@@ -3056,6 +3381,7 @@ pub fn starter_medieval_sanctum_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "vault_altar".into(),
@@ -3072,6 +3398,7 @@ pub fn starter_medieval_sanctum_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "excalibur_stone".into(),
@@ -3088,6 +3415,7 @@ pub fn starter_medieval_sanctum_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "chest_south".into(),
@@ -3104,6 +3432,7 @@ pub fn starter_medieval_sanctum_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "chest_north".into(),
@@ -3120,6 +3449,7 @@ pub fn starter_medieval_sanctum_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "reliquary_obelisk".into(),
@@ -3136,6 +3466,7 @@ pub fn starter_medieval_sanctum_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
         ],
         npcs: vec![
@@ -3439,6 +3770,7 @@ pub fn starter_marble_museum_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "rotunda_pedestal_north".into(),
@@ -3455,6 +3787,7 @@ pub fn starter_marble_museum_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "rotunda_statue".into(),
@@ -3471,6 +3804,7 @@ pub fn starter_marble_museum_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "garden_fountain".into(),
@@ -3487,6 +3821,7 @@ pub fn starter_marble_museum_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "garden_pine_sw".into(),
@@ -3503,6 +3838,7 @@ pub fn starter_marble_museum_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "garden_pine_ne".into(),
@@ -3519,6 +3855,7 @@ pub fn starter_marble_museum_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "garden_boulder".into(),
@@ -3535,6 +3872,7 @@ pub fn starter_marble_museum_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "noir_obelisk".into(),
@@ -3551,6 +3889,7 @@ pub fn starter_marble_museum_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
         ],
         npcs: vec![
@@ -3808,6 +4147,7 @@ pub fn starter_industrial_warehouse_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "bay_crate".into(),
@@ -3824,6 +4164,7 @@ pub fn starter_industrial_warehouse_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "bay_red_barrel".into(),
@@ -3844,9 +4185,11 @@ pub fn starter_industrial_warehouse_blueprint() -> LevelBlueprint {
                     destructible: true,
                     explosive_radius: 3.2,
                     explosive_force: 18.0,
+                    ..ActorPhysicsDef::default()
                 },
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "bay_standpipe".into(),
@@ -3863,6 +4206,7 @@ pub fn starter_industrial_warehouse_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "yard_pallet".into(),
@@ -3879,6 +4223,7 @@ pub fn starter_industrial_warehouse_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "yard_drum".into(),
@@ -3895,6 +4240,7 @@ pub fn starter_industrial_warehouse_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "yard_cone_a".into(),
@@ -3911,6 +4257,7 @@ pub fn starter_industrial_warehouse_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "yard_cone_b".into(),
@@ -3927,6 +4274,7 @@ pub fn starter_industrial_warehouse_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
             BlueprintActorDef {
                 id: "yard_lamp".into(),
@@ -3943,6 +4291,7 @@ pub fn starter_industrial_warehouse_blueprint() -> LevelBlueprint {
                 physics: ActorPhysicsDef::default(),
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
+                ..BlueprintActorDef::default()
             },
         ],
         npcs: vec![
@@ -4048,7 +4397,7 @@ pub fn starter_industrial_warehouse_blueprint() -> LevelBlueprint {
 }
 
 // ============================================================================
-// 20 Procedural DSP 16-bit PCM `.wav` Spatial Audio & Ambience Synthesizers
+// 21 Procedural DSP 16-bit PCM `.wav` Spatial Audio & Ambience Synthesizers
 // ============================================================================
 
 struct AudioClipSpec {
@@ -4059,7 +4408,7 @@ struct AudioClipSpec {
     sample_fn: fn(f32) -> f32,
 }
 
-fn builtin_audio_specs() -> [AudioClipSpec; 20] {
+fn builtin_audio_specs() -> [AudioClipSpec; 21] {
     [
         // Ambience (4)
         AudioClipSpec {
@@ -4090,7 +4439,7 @@ fn builtin_audio_specs() -> [AudioClipSpec; 20] {
             duration_secs: 1.80,
             sample_fn: synth_dungeon_rumble_sample,
         },
-        // Footsteps (6)
+        // Footsteps (7)
         AudioClipSpec {
             slug: "footstep_concrete",
             category: "footsteps",
@@ -4125,6 +4474,13 @@ fn builtin_audio_specs() -> [AudioClipSpec; 20] {
             description: "Crunchy exterior gravel & dirt courtyard step",
             duration_secs: 0.26,
             sample_fn: synth_step_gravel,
+        },
+        AudioClipSpec {
+            slug: "footstep_grass",
+            category: "footsteps",
+            description: "Soft lawn and turf footstep",
+            duration_secs: 0.22,
+            sample_fn: synth_step_grass,
         },
         AudioClipSpec {
             slug: "footstep_water_splash",
@@ -4279,6 +4635,14 @@ fn synth_step_gravel(t: f32) -> f32 {
     let env = (t / 0.03).min(1.0) * (-t * 16.0).exp();
     let gate = ((t * 190.0).sin() * (t * 430.0).cos()).abs();
     hash_noise(t * 0.75, 131) * gate * env * 0.75
+}
+
+/// Soft lawn step: a damped low heel thud with a short, quiet high rustle of blades on top.
+fn synth_step_grass(t: f32) -> f32 {
+    let env = (t / 0.012).min(1.0) * (-t * 22.0).exp();
+    let thud = (t * 82.0 * TAU).sin() * 0.62;
+    let rustle = hash_noise(t, 137) * (-t * 70.0).exp() * 0.30;
+    (thud + rustle) * env * 0.42
 }
 
 fn synth_step_water(t: f32) -> f32 {
@@ -4495,10 +4859,16 @@ impl AssetRegistry {
             let name = file_stem(&path);
             let toml_path = path.with_extension("toml");
             let look = match fs::read_to_string(&toml_path) {
-                Ok(raw) => match toml::from_str::<DecalLook>(&raw).map_err(|e| e.to_string()).and_then(|l| Ok((l, l.checked()?))) {
+                Ok(raw) => match toml::from_str::<DecalLook>(&raw)
+                    .map_err(|e| e.to_string())
+                    .and_then(|l| Ok((l, l.checked()?)))
+                {
                     Ok((l, checked)) => {
                         if checked != l {
-                            self.warn(format!("'{}': emissive raised to 0 or wet_tint clamped to 0..1", toml_path.display()));
+                            self.warn(format!(
+                                "'{}': emissive raised to 0 or wet_tint clamped to 0..1",
+                                toml_path.display()
+                            ));
                         }
                         checked
                     }
@@ -4523,7 +4893,9 @@ fn sorted_pngs(dir: &Path) -> Vec<PathBuf> {
         .map(|rd| {
             rd.flatten()
                 .map(|e| e.path())
-                .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("png")))
+                .filter(|p| {
+                    p.is_file() && p.extension().and_then(|s| s.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("png"))
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -4545,17 +4917,56 @@ fn load_png_rgba_256(path: &Path) -> Option<Vec<u8>> {
         return None;
     }
     let img = image::open(path).ok()?.to_rgba8();
+    Some(rgba_256(img))
+}
+
+/// `img` as a `256x256` RGBA8 override layer: kept as is at that size, else resized with the
+/// triangle filter (for files and [`AssetRegistry::set_material_override`] alike).
+fn rgba_256(img: image::RgbaImage) -> Vec<u8> {
     let resized = if img.width() == 256 && img.height() == 256 {
         img
     } else {
         image::imageops::resize(&img, 256, 256, image::imageops::FilterType::Triangle)
     };
-    Some(resized.into_raw())
+    resized.into_raw()
+}
+
+/// `img` (checked by `check_override_image`) as a `256x256` override layer.
+fn override_image_256(img: &AtlasImage) -> Vec<u8> {
+    match image::RgbaImage::from_raw(img.width, img.height, img.rgba.clone()) {
+        Some(raw) => rgba_256(raw),
+        None => vec![255; 256 * 256 * 4], // unreachable after `check_override_image`
+    }
+}
+
+/// An error for an image with zero size or whose `rgba` length is not `width * height * 4`.
+fn check_override_image(name: &str, img: &AtlasImage) -> Result<(), String> {
+    if img.width == 0 || img.height == 0 {
+        return Err(format!("{name} image is {}x{}: it needs at least one texel", img.width, img.height));
+    }
+    let want = img.width as u64 * img.height as u64 * 4;
+    if img.rgba.len() as u64 != want {
+        return Err(format!(
+            "{name} image is {}x{} but has {} bytes of RGBA8 ({want} expected)",
+            img.width,
+            img.height,
+            img.rgba.len()
+        ));
+    }
+    Ok(())
+}
+
+/// Process-wide source of [`AssetRegistry::custom_pbr_revision`] values, so two registries that
+/// differ never report the same revision. Rendering bookkeeping only (never read by simulation).
+static NEXT_CUSTOM_PBR_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_custom_pbr_revision() -> u64 {
+    NEXT_CUSTOM_PBR_REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 fn flat_normal_256() -> Vec<u8> {
     let mut out = vec![0u8; 256 * 256 * 4];
-    for px in out.chunks_exact_mut(4) {
+    for px in out.as_chunks_mut::<4>().0 {
         px[0] = 128;
         px[1] = 128;
         px[2] = 255;
@@ -4568,7 +4979,7 @@ fn default_orm_256(roughness: f32, metallic: f32) -> Vec<u8> {
     let r = (roughness.clamp(0.02, 1.0) * 255.0).round() as u8;
     let m = (metallic.clamp(0.0, 1.0) * 255.0).round() as u8;
     let mut out = vec![0u8; 256 * 256 * 4];
-    for px in out.chunks_exact_mut(4) {
+    for px in out.as_chunks_mut::<4>().0 {
         px[0] = 255;
         px[1] = r;
         px[2] = m;
@@ -4580,7 +4991,9 @@ fn default_orm_256(roughness: f32, metallic: f32) -> Vec<u8> {
 #[cfg(test)]
 mod registry_tests {
     use super::*;
-    use crate::forge::{MaterialRecipe, MeshRecipe, build_material_recipe, build_mesh_recipe, mesh_recipe_from_template};
+    use crate::forge::{
+        MaterialRecipe, MeshRecipe, build_material_recipe, build_mesh_recipe, mesh_recipe_from_template,
+    };
     use crate::gltf_mesh::{CoordSpace, MESH_TEX_BYTES, MeshNode, PartBuilder};
     use crate::math::QUAT_IDENTITY;
 
@@ -4638,10 +5051,11 @@ mod registry_tests {
     fn textured_recipe_loads_with_its_texture_and_override_carries_emission() {
         let d = tmp("manifold_registry_texture_test");
         // A 2x2 PNG used as a part texture (resampled to 256x256).
-        let img = crate::atlas::AtlasImage { width: 2, height: 2, rgba: vec![200, 10, 20, 255].repeat(4) };
+        let img = crate::atlas::AtlasImage { width: 2, height: 2, rgba: [200, 10, 20, 255].repeat(4) };
         fs::create_dir_all(d.join("textures")).unwrap();
         fs::write(d.join("textures/stripe.png"), img.encode_png().unwrap()).unwrap();
-        let mut r: MeshRecipe = mesh_recipe_from_template("tex_crate", "pillar", "#ffffff", "gold", None, None).unwrap();
+        let mut r: MeshRecipe =
+            mesh_recipe_from_template("tex_crate", "pillar", "#ffffff", "gold", None, None).unwrap();
         for p in &mut r.parts {
             p.texture = Some("textures/stripe.png".into());
         }
@@ -4679,5 +5093,22 @@ mod registry_tests {
         assert_eq!(reg.custom_pbr_emissive[1][3], 0.0);
         assert!(reg.warnings.iter().any(|w| w.contains("bogus")));
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn grass_step_is_soft() {
+        let specs = builtin_audio_specs();
+        let spec = |slug: &str| specs.iter().find(|s| s.slug == slug).unwrap_or_else(|| panic!("no spec '{slug}'"));
+        let peak = |s: &AudioClipSpec| -> f32 {
+            let n = (s.duration_secs * 22_050.0) as usize;
+            (0..n).map(|i| (s.sample_fn)(i as f32 / 22_050.0).abs()).fold(0.0, f32::max)
+        };
+        let grass = spec("footstep_grass");
+        let gravel = spec("footstep_gravel");
+        assert_eq!(grass.category, "footsteps");
+        assert!(grass.duration_secs < 1.0, "grass step lasts {} s", grass.duration_secs);
+        let (pg, pv) = (peak(grass), peak(gravel));
+        assert!(pg > 0.01, "grass step is silent (peak {pg})");
+        assert!(pg < pv, "grass peak {pg} is not below gravel's {pv}");
     }
 }

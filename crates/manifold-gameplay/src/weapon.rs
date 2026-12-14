@@ -110,12 +110,7 @@ pub struct WeaponBlast {
 
 impl Default for WeaponBlast {
     fn default() -> Self {
-        Self {
-            radius: 0.0,
-            force: 0.0,
-            player_damage: DEFAULT_EXPLOSION_DAMAGE,
-            splash_damage: DEFAULT_SPLASH_DAMAGE,
-        }
+        Self { radius: 0.0, force: 0.0, player_damage: DEFAULT_EXPLOSION_DAMAGE, splash_damage: DEFAULT_SPLASH_DAMAGE }
     }
 }
 
@@ -146,12 +141,7 @@ pub struct MuzzleFlash {
 
 impl Default for MuzzleFlash {
     fn default() -> Self {
-        Self {
-            color: [0.22, 0.90, 1.0],
-            intensity: 3.4,
-            radius: 3.0,
-            lifetime: 0.10,
-        }
+        Self { color: [0.22, 0.90, 1.0], intensity: 3.4, radius: 3.0, lifetime: 0.10 }
     }
 }
 
@@ -261,11 +251,7 @@ impl WeaponDef {
             reload_secs: 1.6,
             regen_secs: 0.0,
             spread_deg: 2.0,
-            recoil: WeaponRecoil {
-                pitch_kick_deg: 0.5,
-                yaw_jitter_deg: 0.3,
-                recovery_deg_per_sec: 10.0,
-            },
+            recoil: WeaponRecoil { pitch_kick_deg: 0.5, yaw_jitter_deg: 0.3, recovery_deg_per_sec: 10.0 },
             projectile: WeaponProjectile {
                 speed: 20.0,
                 damage: 11.0,
@@ -277,12 +263,7 @@ impl WeaponDef {
                 color: [1.0, 0.85, 0.35],
                 tag: "smg_round".into(),
             },
-            muzzle_flash: MuzzleFlash {
-                color: [1.0, 0.8, 0.4],
-                intensity: 2.4,
-                radius: 2.2,
-                lifetime: 0.05,
-            },
+            muzzle_flash: MuzzleFlash { color: [1.0, 0.8, 0.4], intensity: 2.4, radius: 2.2, lifetime: 0.05 },
             sounds: Self::magazine_sounds("laser_turret_pulse"),
             ..Self::default()
         }
@@ -301,11 +282,7 @@ impl WeaponDef {
             reload_secs: 1.8,
             regen_secs: 0.0,
             spread_deg: 0.8,
-            recoil: WeaponRecoil {
-                pitch_kick_deg: 0.7,
-                yaw_jitter_deg: 0.2,
-                recovery_deg_per_sec: 9.0,
-            },
+            recoil: WeaponRecoil { pitch_kick_deg: 0.7, yaw_jitter_deg: 0.2, recovery_deg_per_sec: 9.0 },
             projectile: WeaponProjectile {
                 speed: 24.0,
                 damage: 16.0,
@@ -317,12 +294,7 @@ impl WeaponDef {
                 color: [0.55, 1.0, 0.45],
                 tag: "rifle_round".into(),
             },
-            muzzle_flash: MuzzleFlash {
-                color: [0.7, 1.0, 0.5],
-                intensity: 2.6,
-                radius: 2.4,
-                lifetime: 0.05,
-            },
+            muzzle_flash: MuzzleFlash { color: [0.7, 1.0, 0.5], intensity: 2.6, radius: 2.4, lifetime: 0.05 },
             sounds: Self::magazine_sounds("laser_turret_pulse"),
             ..Self::default()
         }
@@ -341,11 +313,7 @@ impl WeaponDef {
             regen_secs: 0.0,
             pellets: 8,
             spread_deg: 6.0,
-            recoil: WeaponRecoil {
-                pitch_kick_deg: 4.0,
-                yaw_jitter_deg: 0.8,
-                recovery_deg_per_sec: 14.0,
-            },
+            recoil: WeaponRecoil { pitch_kick_deg: 4.0, yaw_jitter_deg: 0.8, recovery_deg_per_sec: 14.0 },
             projectile: WeaponProjectile {
                 speed: 16.0,
                 damage: 9.0,
@@ -357,12 +325,7 @@ impl WeaponDef {
                 color: [1.0, 0.6, 0.25],
                 tag: "buckshot".into(),
             },
-            muzzle_flash: MuzzleFlash {
-                color: [1.0, 0.65, 0.3],
-                intensity: 4.5,
-                radius: 3.2,
-                lifetime: 0.08,
-            },
+            muzzle_flash: MuzzleFlash { color: [1.0, 0.65, 0.3], intensity: 4.5, radius: 3.2, lifetime: 0.08 },
             sounds: Self::magazine_sounds("wall_jump_kick"),
             ..Self::default()
         }
@@ -379,11 +342,7 @@ impl WeaponDef {
             reserve: 8,
             reload_secs: 1.8,
             regen_secs: 0.0,
-            recoil: WeaponRecoil {
-                pitch_kick_deg: 3.0,
-                yaw_jitter_deg: 0.0,
-                recovery_deg_per_sec: 6.0,
-            },
+            recoil: WeaponRecoil { pitch_kick_deg: 3.0, yaw_jitter_deg: 0.0, recovery_deg_per_sec: 6.0 },
             projectile: WeaponProjectile {
                 speed: 7.5,
                 damage: 40.0,
@@ -401,12 +360,7 @@ impl WeaponDef {
                 player_damage: DEFAULT_EXPLOSION_DAMAGE,
                 splash_damage: 110.0,
             },
-            muzzle_flash: MuzzleFlash {
-                color: [1.0, 0.55, 0.2],
-                intensity: 5.0,
-                radius: 3.5,
-                lifetime: 0.12,
-            },
+            muzzle_flash: MuzzleFlash { color: [1.0, 0.55, 0.2], intensity: 5.0, radius: 3.5, lifetime: 0.12 },
             sounds: Self::magazine_sounds("grapple_fire_zip"),
             ..Self::default()
         }
@@ -460,12 +414,7 @@ impl WeaponDef {
         if self.pellets == 0 {
             return Err(format!("weapon '{id}': pellets must be at least 1"));
         }
-        let (p, b, r, f) = (
-            &self.projectile,
-            &self.blast,
-            &self.recoil,
-            &self.muzzle_flash,
-        );
+        let (p, b, r, f) = (&self.projectile, &self.blast, &self.recoil, &self.muzzle_flash);
         let non_negative = [
             ("fire_interval", self.fire_interval),
             ("reload_secs", self.reload_secs),
@@ -510,16 +459,11 @@ impl WeaponDef {
             }
         }
         if !p.restitution.is_finite() || p.restitution < 0.0 {
-            return Err(format!(
-                "weapon '{id}': projectile.restitution must be in 0..=1, got {}",
-                p.restitution
-            ));
+            return Err(format!("weapon '{id}': projectile.restitution must be in 0..=1, got {}", p.restitution));
         }
         for (key, rgb) in [("projectile.color", p.color), ("muzzle_flash.color", f.color)] {
             if rgb.iter().any(|c| !c.is_finite() || !(0.0..=1.0).contains(c)) {
-                return Err(format!(
-                    "weapon '{id}': {key} must be linear RGB with each channel in 0..=1, got {rgb:?}"
-                ));
+                return Err(format!("weapon '{id}': {key} must be linear RGB with each channel in 0..=1, got {rgb:?}"));
             }
         }
         Ok(())
@@ -540,19 +484,14 @@ impl WeaponDef {
     /// Load every `*.toml` file in `dir`, in file-name order. The first file that does not
     /// parse or validate is an error naming it.
     pub fn load_dir(dir: &Path) -> Result<Vec<WeaponDef>, String> {
-        let rd = std::fs::read_dir(dir)
-            .map_err(|e| format!("cannot read weapon folder '{}': {e}", dir.display()))?;
-        let mut paths: Vec<_> = rd
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("toml"))
-            .collect();
+        let rd = std::fs::read_dir(dir).map_err(|e| format!("cannot read weapon folder '{}': {e}", dir.display()))?;
+        let mut paths: Vec<_> =
+            rd.flatten().map(|e| e.path()).filter(|p| p.extension().and_then(|s| s.to_str()) == Some("toml")).collect();
         paths.sort();
         paths
             .iter()
             .map(|p| {
-                let text = std::fs::read_to_string(p)
-                    .map_err(|e| format!("cannot read '{}': {e}", p.display()))?;
+                let text = std::fs::read_to_string(p).map_err(|e| format!("cannot read '{}': {e}", p.display()))?;
                 WeaponDef::from_toml_str(&text).map_err(|e| format!("'{}': {e}", p.display()))
             })
             .collect()
@@ -597,9 +536,7 @@ impl CarriedWeapon {
 
     /// Whether a reload would put anything in: the magazine is not full and there is reserve.
     pub fn can_reload(&self) -> bool {
-        !self.reloading
-            && self.rounds < self.def.magazine
-            && (self.def.infinite_reserve || self.reserve > 0)
+        !self.reloading && self.rounds < self.def.magazine && (self.def.infinite_reserve || self.reserve > 0)
     }
 
     fn cancel_reload(&mut self) {
@@ -658,8 +595,7 @@ impl CharacterController {
         if unarmed {
             self.equipped = idx;
             let id = self.weapons[idx].def.id.clone();
-            self.weapon_events
-                .push(GameEvent::WeaponEquipped { weapon_id: id });
+            self.weapon_events.push(GameEvent::WeaponEquipped { weapon_id: id });
         }
         self.sync_ammo_out();
         idx
@@ -669,16 +605,10 @@ impl CharacterController {
     /// a value a game wrote to `ammo` / `max_ammo` since the last refresh wins.
     pub(crate) fn hud_ammo(&self) -> (u32, u32) {
         let m = self.ammo_mirror;
-        let (rounds, magazine) = self
-            .equipped_weapon()
-            .map_or((0, 0), |w| (w.rounds, w.def.magazine));
+        let (rounds, magazine) = self.equipped_weapon().map_or((0, 0), |w| (w.rounds, w.def.magazine));
         (
             if self.ammo != m.ammo { self.ammo } else { rounds },
-            if self.max_ammo != m.max_ammo {
-                self.max_ammo
-            } else {
-                magazine
-            },
+            if self.max_ammo != m.max_ammo { self.max_ammo } else { magazine },
         )
     }
 
@@ -694,8 +624,7 @@ impl CharacterController {
         if was_equipped {
             self.equipped = 0;
             if let Some(id) = self.weapons.first().map(|w| w.def.id.clone()) {
-                self.weapon_events
-                    .push(GameEvent::WeaponEquipped { weapon_id: id });
+                self.weapon_events.push(GameEvent::WeaponEquipped { weapon_id: id });
             }
         } else if index < self.equipped {
             self.equipped -= 1;
@@ -719,8 +648,7 @@ impl CharacterController {
         }
         self.equipped = index;
         let id = self.weapons[index].def.id.clone();
-        self.weapon_events
-            .push(GameEvent::WeaponEquipped { weapon_id: id });
+        self.weapon_events.push(GameEvent::WeaponEquipped { weapon_id: id });
         self.sync_ammo_out();
         true
     }
@@ -761,8 +689,7 @@ impl CharacterController {
         w.reload_timer = w.def.reload_secs.max(0.0);
         w.burst_left = 0;
         let (id, sfx) = (w.def.id.clone(), w.def.sounds.reload_start.clone());
-        self.weapon_events
-            .push(GameEvent::WeaponReloadStarted { weapon_id: id });
+        self.weapon_events.push(GameEvent::WeaponReloadStarted { weapon_id: id });
         if !sfx.is_empty() {
             self.weapon_sfx.push(sfx);
         }
@@ -777,11 +704,7 @@ impl CharacterController {
             return;
         };
         let missing = w.def.magazine.saturating_sub(w.rounds);
-        let taken = if w.def.infinite_reserve {
-            missing
-        } else {
-            missing.min(w.reserve)
-        };
+        let taken = if w.def.infinite_reserve { missing } else { missing.min(w.reserve) };
         if !w.def.infinite_reserve {
             w.reserve -= taken;
         }
@@ -789,8 +712,7 @@ impl CharacterController {
         w.reloading = false;
         w.reload_timer = 0.0;
         let (id, sfx) = (w.def.id.clone(), w.def.sounds.reload_end.clone());
-        self.weapon_events
-            .push(GameEvent::WeaponReloadFinished { weapon_id: id });
+        self.weapon_events.push(GameEvent::WeaponReloadFinished { weapon_id: id });
         if !sfx.is_empty() {
             self.weapon_sfx.push(sfx);
         }
@@ -800,12 +722,7 @@ impl CharacterController {
     /// since they were last refreshed to the equipped weapon.
     pub(crate) fn sync_ammo_in(&mut self) {
         let m = self.ammo_mirror;
-        let (ammo, max_ammo, cd, regen) = (
-            self.ammo,
-            self.max_ammo,
-            self.fire_cooldown,
-            self.ammo_regen_accum,
-        );
+        let (ammo, max_ammo, cd, regen) = (self.ammo, self.max_ammo, self.fire_cooldown, self.ammo_regen_accum);
         let Some(w) = self.weapons.get_mut(self.equipped) else {
             return;
         };
@@ -833,12 +750,7 @@ impl CharacterController {
         self.max_ammo = max_ammo;
         self.fire_cooldown = cd;
         self.ammo_regen_accum = regen;
-        self.ammo_mirror = AmmoMirror {
-            ammo,
-            max_ammo,
-            fire_cooldown: cd,
-            regen_accum: regen,
-        };
+        self.ammo_mirror = AmmoMirror { ammo, max_ammo, fire_cooldown: cd, regen_accum: regen };
     }
 
     /// Advance every carried weapon's timers by `dt`: cooldowns, regeneration, the equipped
@@ -866,7 +778,8 @@ impl CharacterController {
         if self.recoil_pitch > 0.0 {
             let back = (self.recoil_recovery * dt).min(self.recoil_pitch);
             if back > 0.0 {
-                self.pitch = (self.pitch - back).clamp(-1.45, 1.45);
+                let (lo, hi) = self.pitch_limits();
+                self.pitch = (self.pitch - back).clamp(lo, hi);
                 self.recoil_pitch -= back;
             }
         }
@@ -923,11 +836,7 @@ impl GameSession {
             if wants && w.cooldown <= 0.0 && w.rounds > 0 && !w.reloading {
                 w.cooldown = w.def.fire_interval;
                 w.rounds -= 1;
-                w.burst_left = if w.rounds == 0 {
-                    0
-                } else {
-                    w.burst_left.saturating_sub(1)
-                };
+                w.burst_left = if w.rounds == 0 { 0 } else { w.burst_left.saturating_sub(1) };
                 let def = w.def.clone();
                 let empty = w.rounds == 0;
                 self.fire_weapon_shot(&def);
@@ -938,9 +847,7 @@ impl GameSession {
                 w.burst_left = 0;
                 let (id, sfx) = (w.def.id.clone(), w.def.sounds.dry_fire.clone());
                 let auto_reload = w.def.auto_reload;
-                self.player
-                    .weapon_events
-                    .push(GameEvent::WeaponDryFired { weapon_id: id });
+                self.player.weapon_events.push(GameEvent::WeaponDryFired { weapon_id: id });
                 if !sfx.is_empty() {
                     self.player.weapon_sfx.push(sfx);
                 }
@@ -954,10 +861,12 @@ impl GameSession {
         self.player.sync_ammo_out();
     }
 
-    /// Spawn one shot of `def` from the player's eye: projectiles, muzzle flash, recoil, and the
-    /// shot events and sound (queued on the player).
+    /// Spawn one shot of `def` from the muzzle by the player's eye toward the aim
+    /// ([`GameSession::aim_camera`]: the crosshair's target in third person; the bolt flies 0.06
+    /// below the eye-to-target line, as in first person): projectiles, muzzle flash, recoil, and
+    /// the shot events and sound (queued on the player).
     fn fire_weapon_shot(&mut self, def: &WeaponDef) {
-        let cam = self.player.camera(&self.world);
+        let cam = self.acting_aim_camera();
         let (fwd3, right, up) = cam.basis();
         let spawn_p = [
             (cam.pos[0] + fwd3[0] * 0.18).clamp(0.02, 0.98),
@@ -1017,7 +926,8 @@ impl GameSession {
         let rec = &def.recoil;
         if rec.pitch_kick_deg > 0.0 {
             let before = self.player.pitch;
-            self.player.pitch = (before + rec.pitch_kick_deg.to_radians()).clamp(-1.45, 1.45);
+            let (lo, hi) = self.player.pitch_limits();
+            self.player.pitch = (before + rec.pitch_kick_deg.to_radians()).clamp(lo, hi);
             self.player.recoil_pitch += (self.player.pitch - before).max(0.0);
             // All unrecovered kick now returns at this weapon's rate, even after a switch.
             self.player.recoil_recovery = rec.recovery_deg_per_sec.to_radians();

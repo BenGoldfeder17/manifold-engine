@@ -15,7 +15,17 @@ fn registry_with_bar(len: f32) -> AssetRegistry {
     let mut pb = PartBuilder::new(0);
     pb.add_box([-len / 2.0, -0.1, 0.0], [len / 2.0, 0.1, 0.4], [0.9, 0.3, 0.2, 1.0], 0.6, 0.0);
     let nodes = vec![MeshNode::from_trs("root", None, [0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3])];
-    let bar = MeshAsset::finish_full_with_options("bar", "test", "test", CoordSpace::ManifoldZUp, nodes, vec![pb.finish()], vec![], vec![], MeshImportOptions::scale(1.0));
+    let bar = MeshAsset::finish_full_with_options(
+        "bar",
+        "test",
+        "test",
+        CoordSpace::ManifoldZUp,
+        nodes,
+        vec![pb.finish()],
+        vec![],
+        vec![],
+        MeshImportOptions::scale(1.0),
+    );
     let mut reg = AssetRegistry::builtin_starter();
     reg.add_mesh(bar, false).unwrap();
     reg
@@ -90,8 +100,10 @@ fn a_diagonal_bar_is_copied_only_where_it_lies_beyond_two_steps() {
     // Pivot in the middle of cell (6, 6), turned 45 degrees: the bar runs along the diagonal
     // through cells (2, 2) .. (10, 10). Its axis-aligned box covers the whole 9x9 block, the bar
     // itself only a band along the diagonal.
-    let frame = reg.build_gpu_frame(&world, &[placement(Pose::new(room.at(6, 6), 0.5, 0.5, std::f32::consts::FRAC_PI_4))]);
-    let samples = |cell| (0..400).filter(|k| bar_below(&frame, cell, (k % 20) as f32 / 19.0, (k / 20) as f32 / 19.0)).count();
+    let frame =
+        reg.build_gpu_frame(&world, &[placement(Pose::new(room.at(6, 6), 0.5, 0.5, std::f32::consts::FRAC_PI_4))]);
+    let samples =
+        |cell| (0..400).filter(|k| bar_below(&frame, cell, (k % 20) as f32 / 19.0, (k / 20) as f32 / 19.0)).count();
     for k in 2..=10u32 {
         let cell = room.at(k, k);
         assert!(frame.instances.iter().any(|i| i.cell == cell), "no copy on the diagonal at ({k}, {k})");

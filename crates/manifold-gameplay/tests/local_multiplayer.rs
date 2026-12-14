@@ -8,12 +8,12 @@ use manifold_core::builder::WorldBuilder;
 use manifold_core::consts::mat;
 use manifold_core::view::{GameStatus, MAX_PLAYERS, PostProfile, sprite_kind};
 use manifold_core::world::{
-    ActorPhysicsDef, ActorSpawnDef, CellId, EdgeKind, LevelMeta, NpcBehavior, NpcDisposition,
-    NpcRole, NpcSpawnDef, NpcTuning, Pose, World,
+    ActorPhysicsDef, ActorSpawnDef, CellId, EdgeKind, LevelMeta, NpcBehavior, NpcDisposition, NpcRole, NpcSpawnDef,
+    NpcTuning, Pose, World,
 };
 use manifold_gameplay::{
-    Actor, GameEvent, GameSession, LevelDescriptor, LevelManager, LevelSource, PlayerInput,
-    ViewModelMount, ViewVisibility,
+    Actor, GameEvent, GameSession, LevelDescriptor, LevelManager, LevelSource, PlayerInput, ViewModelMount,
+    ViewVisibility,
 };
 use manifold_physics::{DEFAULT_EXPLOSION_DAMAGE, DEFAULT_SPLASH_DAMAGE, Projectile};
 use manifold_ui::UiSettingsSnapshot;
@@ -61,11 +61,7 @@ fn npc_def(id: &str, pose: Pose, behavior: NpcBehavior, disposition: NpcDisposit
         quest_objective: None,
         voice_sfx: None,
         portrait_color: [200, 200, 200],
-        tuning: NpcTuning {
-            chase_cells: 30,
-            melee_damage: 5.0,
-            ..NpcTuning::default()
-        },
+        tuning: NpcTuning { chase_cells: 30, melee_damage: 5.0, ..NpcTuning::default() },
     }
 }
 
@@ -82,6 +78,7 @@ fn crate_actor(id: &str, pose: Pose) -> ActorSpawnDef {
         physics: ActorPhysicsDef::default(),
         pitch: 0.0,
         roll: 0.0,
+        ..ActorSpawnDef::default()
     }
 }
 
@@ -108,10 +105,7 @@ fn bolt(owner: &str, cell: CellId, x: f32, y: f32, z: f32, vel: [f32; 3]) -> Pro
 }
 
 fn forward() -> PlayerInput {
-    PlayerInput {
-        move_forward: 1.0,
-        ..PlayerInput::default()
-    }
+    PlayerInput { move_forward: 1.0, ..PlayerInput::default() }
 }
 
 fn idle() -> PlayerInput {
@@ -181,11 +175,7 @@ fn two_players_move_independently_with_their_own_inputs() {
     // Player 1 alone, walking and jumping: player 0 stays put this time.
     run(&mut s, &[idle()], 30); // let player 0 come to rest
     let p0 = s.player(0).pose;
-    let walk_and_jump = PlayerInput {
-        move_forward: 1.0,
-        jump: true,
-        ..PlayerInput::default()
-    };
+    let walk_and_jump = PlayerInput { move_forward: 1.0, jump: true, ..PlayerInput::default() };
     let mut ev = run(&mut s, &[idle(), walk_and_jump], 1);
     ev.extend(run(&mut s, &[idle(), forward()], 40));
     let p0_now = s.player(0).pose;
@@ -214,17 +204,10 @@ fn two_players_move_independently_with_their_own_inputs() {
 fn corridor_with_chaser() -> (GameSession, manifold_core::builder::Patch) {
     let mut b = WorldBuilder::new();
     let r = room(&mut b, 7, 1);
-    let npc = npc_def(
-        "brute",
-        Pose::new(r.at(3, 0), 0.5, 0.5, 0.0),
-        NpcBehavior::ChaseHostile,
-        NpcDisposition::Hostile,
-    );
-    let world = b.finish(LevelMeta {
-        spawn: Pose::new(r.at(0, 0), 0.5, 0.5, 0.0),
-        npcs: vec![npc],
-        ..LevelMeta::default()
-    });
+    let npc =
+        npc_def("brute", Pose::new(r.at(3, 0), 0.5, 0.5, 0.0), NpcBehavior::ChaseHostile, NpcDisposition::Hostile);
+    let world =
+        b.finish(LevelMeta { spawn: Pose::new(r.at(0, 0), 0.5, 0.5, 0.0), npcs: vec![npc], ..LevelMeta::default() });
     let mut s = session(world);
     s.add_guest(Pose::new(r.at(5, 0), 0.5, 0.5, 0.0)).unwrap();
     s.player_mut(0).health = 10_000.0;
@@ -275,8 +258,7 @@ fn an_enemy_shot_hits_player_1_not_player_0_and_players_do_not_shoot_each_other(
     place(&mut s, 0, Pose::new(r.at(3, 2), 0.5, 0.5, 0.0));
     s.add_guest(Pose::new(r.at(3, 0), 0.5, 0.5, 0.0)).unwrap();
     let z = s.player(1).phys.z + 0.6;
-    s.physics
-        .spawn_projectile(bolt("npc:sniper", r.at(0, 0), 0.5, 0.5, z, [6.0, 0.0, 0.0]));
+    s.physics.spawn_projectile(bolt("npc:sniper", r.at(0, 0), 0.5, 0.5, z, [6.0, 0.0, 0.0]));
     run(&mut s, &[idle(), idle()], 90);
     assert_eq!(s.player(1).health, s.player(1).max_health - 15.0);
     assert_eq!(s.player(0).health, s.player(0).max_health);
@@ -284,16 +266,13 @@ fn an_enemy_shot_hits_player_1_not_player_0_and_players_do_not_shoot_each_other(
     // A guest's bolt flies through player 0.
     place(&mut s, 0, Pose::new(r.at(3, 0), 0.5, 0.5, 0.0));
     place(&mut s, 1, Pose::new(r.at(0, 2), 0.5, 0.5, 0.0));
-    s.physics
-        .spawn_projectile(bolt("player:1", r.at(0, 0), 0.5, 0.5, z, [6.0, 0.0, 0.0]));
+    s.physics.spawn_projectile(bolt("player:1", r.at(0, 0), 0.5, 0.5, z, [6.0, 0.0, 0.0]));
     run(&mut s, &[idle(), idle()], 90);
     assert_eq!(s.player(0).health, s.player(0).max_health, "no friendly fire");
 
     // The aiming helper aims at the requested player.
     let shooter = Pose::new(r.at(5, 1), 0.5, 0.5, 0.0);
-    let shot = s
-        .aim_at_player_index(1, shooter, 0.6, &Default::default())
-        .expect("clear line to player 1");
+    let shot = s.aim_at_player_index(1, shooter, 0.6, &Default::default()).expect("clear line to player 1");
     assert!(shot.vel[0] < 0.0 && shot.vel[1] > 0.0, "aims west-north at the guest");
     assert!(s.aim_at_player_index(7, shooter, 0.6, &Default::default()).is_none());
 }
@@ -346,9 +325,7 @@ fn one_player_down_is_not_game_over_both_down_is() {
         vec![
             GameEvent::PlayerDown { player: 0 },
             GameEvent::PlayerDown { player: 1 },
-            GameEvent::PlayerCaught {
-                by_actor_id: "environment".into()
-            },
+            GameEvent::PlayerCaught { by_actor_id: "environment".into() },
         ]
     );
     assert_eq!(s.status, GameStatus::GameOver);
@@ -360,12 +337,7 @@ fn a_single_player_session_never_reports_player_down() {
     let mut s = session(world);
     s.player.health = 0.0;
     let out = s.step(&idle(), DT);
-    assert_eq!(
-        out.events,
-        vec![GameEvent::PlayerCaught {
-            by_actor_id: "environment".into()
-        }]
-    );
+    assert_eq!(out.events, vec![GameEvent::PlayerCaught { by_actor_id: "environment".into() }]);
     assert!(!s.player.down);
 }
 
@@ -403,10 +375,7 @@ fn a_guest_crossing_a_mirrored_portal_keeps_its_own_mirror_state() {
     let c = room(&mut b, 2, 1);
     // a's east edge glued mirrored to c's west edge.
     b.link_ex(a.at(1, 0), 0, c.at(0, 0), 2, EdgeKind::Open, true, 0.0);
-    let world = b.finish(LevelMeta {
-        spawn: Pose::new(a.at(0, 0), 0.5, 0.3, 0.0),
-        ..LevelMeta::default()
-    });
+    let world = b.finish(LevelMeta { spawn: Pose::new(a.at(0, 0), 0.5, 0.3, 0.0), ..LevelMeta::default() });
     let mut s = session(world);
     s.add_guest(Pose::new(a.at(0, 0), 0.5, 0.7, 0.0)).unwrap();
     let mut mirrored_by = Vec::new();
@@ -489,9 +458,7 @@ fn void_kills_a_guest_and_the_last_player_ends_the_game() {
     }
     assert_eq!(s.status, GameStatus::GameOver);
     assert!(ev.contains(&GameEvent::PlayerDown { player: 0 }));
-    assert!(ev.contains(&GameEvent::PlayerCaught {
-        by_actor_id: "void".into()
-    }));
+    assert!(ev.contains(&GameEvent::PlayerCaught { by_actor_id: "void".into() }));
 }
 
 #[test]
@@ -506,14 +473,8 @@ fn the_level_manager_respawn_restores_every_player_and_level_loads_keep_the_gues
         next_level: None,
         source: LevelSource::InlineBlueprint(Box::new(island_blueprint())),
     };
-    let mut mgr = LevelManager::from_descriptors(
-        "Test",
-        AssetRegistry::builtin_starter(),
-        vec![desc],
-        None,
-        false,
-    )
-    .expect("manager");
+    let mut mgr = LevelManager::from_descriptors("Test", AssetRegistry::builtin_starter(), vec![desc], None, false)
+        .expect("manager");
     mgr.respawn_delay_secs = 0.0;
     // The guest joins after the level's entry checkpoint was taken.
     let spawn = mgr.session().default_guest_spawn(1);
@@ -545,15 +506,19 @@ fn the_level_manager_respawn_restores_every_player_and_level_loads_keep_the_gues
 
 #[test]
 fn the_conversation_belongs_to_the_player_who_started_it() {
-    let (world, r) = open_room(4, 3, LevelMeta {
-        npcs: vec![npc_def(
-            "guide",
-            Pose::new(0, 0.5, 0.5, 0.0),
-            NpcBehavior::Idle,
-            NpcDisposition::Friendly,
-        )],
-        ..LevelMeta::default()
-    });
+    let (world, r) = open_room(
+        4,
+        3,
+        LevelMeta {
+            npcs: vec![npc_def(
+                "guide",
+                Pose::new(0, 0.5, 0.5, 0.0),
+                NpcBehavior::Idle,
+                NpcDisposition::Friendly,
+            )],
+            ..LevelMeta::default()
+        },
+    );
     let mut s = session(world);
     // The NPC is in cell (0, 0) (cell 0); player 0 far away, the guest next to it.
     place(&mut s, 0, Pose::new(r.at(3, 2), 0.5, 0.5, 0.0));
@@ -564,14 +529,9 @@ fn the_conversation_belongs_to_the_player_who_started_it() {
     let ui1 = s.build_ui_context_for_player(1, Vec::new(), UiSettingsSnapshot::default(), None);
     assert!(ui1.nearby_prompt.is_some());
 
-    let talk = PlayerInput {
-        interact: true,
-        ..PlayerInput::default()
-    };
+    let talk = PlayerInput { interact: true, ..PlayerInput::default() };
     let out = s.step_players(&[idle(), talk], DT);
-    assert!(out.events.contains(&GameEvent::NpcTalked {
-        npc_id: "guide".into()
-    }));
+    assert!(out.events.contains(&GameEvent::NpcTalked { npc_id: "guide".into() }));
     assert_eq!(s.dialogue_player, 1);
     assert!(s.has_open_dialogue());
     let ui0 = s.build_ui_context_for_player(0, Vec::new(), UiSettingsSnapshot::default(), None);
@@ -588,14 +548,18 @@ fn the_conversation_belongs_to_the_player_who_started_it() {
 
 #[test]
 fn each_view_gets_its_own_bodies_actors_and_hud() {
-    let (world, r) = open_room(4, 3, LevelMeta {
-        actors: vec![
-            crate_actor("everyone", Pose::new(0, 0.5, 0.5, 0.0)),
-            crate_actor("only_p2", Pose::new(1, 0.5, 0.5, 0.0)),
-            crate_actor("not_p1", Pose::new(2, 0.5, 0.5, 0.0)),
-        ],
-        ..LevelMeta::default()
-    });
+    let (world, r) = open_room(
+        4,
+        3,
+        LevelMeta {
+            actors: vec![
+                crate_actor("everyone", Pose::new(0, 0.5, 0.5, 0.0)),
+                crate_actor("only_p2", Pose::new(1, 0.5, 0.5, 0.0)),
+                crate_actor("not_p1", Pose::new(2, 0.5, 0.5, 0.0)),
+            ],
+            ..LevelMeta::default()
+        },
+    );
     let mut s = session(world);
     s.add_guest(Pose::new(r.at(1, 2), 0.5, 0.5, 0.0)).unwrap();
     s.actors[1].view_visibility = ViewVisibility::OnlyIn(1);
@@ -607,11 +571,8 @@ fn each_view_gets_its_own_bodies_actors_and_hud() {
     assert_eq!(m1.instances.len(), 3, "view 1: all three");
     assert_eq!(s.build_visual_entities().0.instances.len(), 1, "the old call is view 0");
     for sprites in [&sp0, &sp1] {
-        let mut owners: Vec<u8> = sprites
-            .iter()
-            .filter(|sp| sp.kind == sprite_kind::PLAYER_BODY)
-            .map(|sp| sp.owner)
-            .collect();
+        let mut owners: Vec<u8> =
+            sprites.iter().filter(|sp| sp.kind == sprite_kind::PLAYER_BODY).map(|sp| sp.owner).collect();
         owners.sort_unstable();
         assert_eq!(owners, vec![0, 1], "one body per player, owned by its index");
     }

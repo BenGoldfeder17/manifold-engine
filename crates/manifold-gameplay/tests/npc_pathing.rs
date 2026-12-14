@@ -13,11 +13,7 @@ use manifold_gameplay::{GameSession, PlayerInput};
 const DT: f32 = 1.0 / 60.0;
 
 fn session(world: World) -> GameSession {
-    GameSession::new(
-        world,
-        AssetRegistry::builtin_starter(),
-        PostProfile::CleanModern,
-    )
+    GameSession::new(world, AssetRegistry::builtin_starter(), PostProfile::CleanModern)
 }
 
 fn room(b: &mut WorldBuilder, w: u32, h: u32) -> manifold_core::builder::Patch {
@@ -63,11 +59,8 @@ fn barricade_room(behavior: NpcBehavior, tuning: NpcTuning) -> (GameSession, [u3
     let r = room(&mut b, 3, 3);
     b.cell_mut(r.at(1, 1)).prop = prop::BARRICADE;
     let npc = npc_def("brute", Pose::new(r.at(0, 1), 0.5, 0.5, 0.0), behavior, tuning);
-    let world = b.finish(LevelMeta {
-        spawn: Pose::new(r.at(2, 1), 0.5, 0.5, 0.0),
-        npcs: vec![npc],
-        ..LevelMeta::default()
-    });
+    let world =
+        b.finish(LevelMeta { spawn: Pose::new(r.at(2, 1), 0.5, 0.5, 0.0), npcs: vec![npc], ..LevelMeta::default() });
     let mut s = session(world);
     s.player.health = 10_000.0;
     (s, [r.at(0, 1), r.at(2, 1)])
@@ -93,10 +86,7 @@ fn a_chasing_hostile_walks_round_a_low_prop_to_melee_range() {
 
 #[test]
 fn a_ranged_hostile_closes_to_its_range_round_a_low_prop() {
-    let tuning = NpcTuning {
-        ranged_range: 1.2,
-        ..NpcTuning::default()
-    };
+    let tuning = NpcTuning { ranged_range: 1.2, ..NpcTuning::default() };
     let (mut s, cells) = barricade_room(NpcBehavior::Ranged, tuning);
     let mut close = false;
     for _ in 0..(10.0 / DT) as usize {
@@ -126,17 +116,9 @@ fn portal_world(flip: bool) -> GameSession {
     b.cell_mut(qr.at(1, 1)).prop = prop::BARRICADE;
     // a's east edge glued to q's south edge: a quarter turn.
     b.link_ex(a, 0, q, 3, EdgeKind::Open, flip, 0.0);
-    let npc = npc_def(
-        "brute",
-        Pose::new(a, 0.4, 0.5, 0.0),
-        NpcBehavior::ChaseHostile,
-        NpcTuning::default(),
-    );
-    let world = b.finish(LevelMeta {
-        spawn: Pose::new(qr.at(1, 2), 0.5, 0.5, 0.0),
-        npcs: vec![npc],
-        ..LevelMeta::default()
-    });
+    let npc = npc_def("brute", Pose::new(a, 0.4, 0.5, 0.0), NpcBehavior::ChaseHostile, NpcTuning::default());
+    let world =
+        b.finish(LevelMeta { spawn: Pose::new(qr.at(1, 2), 0.5, 0.5, 0.0), npcs: vec![npc], ..LevelMeta::default() });
     let mut s = session(world);
     s.player.health = 10_000.0;
     s
@@ -162,7 +144,6 @@ fn a_hostile_follows_the_path_through_a_rotated_portal_round_a_prop() {
     }
 }
 
-
 /// 3x3 room, a tall prop (blocks sight) in the middle cell, optionally also a void cell.
 fn tall_prop_room(void: bool) -> GameSession {
     let mut b = WorldBuilder::new();
@@ -171,17 +152,9 @@ fn tall_prop_room(void: bool) -> GameSession {
     if void {
         b.cell_mut(r.at(1, 1)).flags |= manifold_core::consts::flag::VOID;
     }
-    let npc = npc_def(
-        "brute",
-        Pose::new(r.at(0, 1), 0.5, 0.5, 0.0),
-        NpcBehavior::ChaseHostile,
-        NpcTuning::default(),
-    );
-    let world = b.finish(LevelMeta {
-        spawn: Pose::new(r.at(2, 1), 0.5, 0.5, 0.0),
-        npcs: vec![npc],
-        ..LevelMeta::default()
-    });
+    let npc = npc_def("brute", Pose::new(r.at(0, 1), 0.5, 0.5, 0.0), NpcBehavior::ChaseHostile, NpcTuning::default());
+    let world =
+        b.finish(LevelMeta { spawn: Pose::new(r.at(2, 1), 0.5, 0.5, 0.0), npcs: vec![npc], ..LevelMeta::default() });
     let mut s = session(world);
     s.player.health = 10_000.0;
     s
@@ -202,7 +175,10 @@ fn a_hunting_npc_without_sight_goes_round_a_blocking_or_void_cell() {
         assert!(
             hit && s.npcs[0].alive,
             "void={void}: alive={} stuck in cell {} at ({:.2},{:.2})",
-            s.npcs[0].alive, s.npcs[0].pose.cell, s.npcs[0].pose.x, s.npcs[0].pose.y
+            s.npcs[0].alive,
+            s.npcs[0].pose.cell,
+            s.npcs[0].pose.x,
+            s.npcs[0].pose.y
         );
     }
 }

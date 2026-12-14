@@ -20,7 +20,17 @@ fn assets() -> AssetRegistry {
     let mut pb = PartBuilder::new(0);
     pb.add_box([-0.1, -0.04, 0.0], [0.6, 0.04, 0.08], [0.3, 0.3, 0.3, 1.0], 0.4, 0.0);
     let nodes = vec![MeshNode::from_trs("root", None, [0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3])];
-    let gun = MeshAsset::finish_full("test_gun", "test", "test", CoordSpace::ManifoldZUp, nodes, vec![pb.finish()], vec![], vec![], 0.06);
+    let gun = MeshAsset::finish_full(
+        "test_gun",
+        "test",
+        "test",
+        CoordSpace::ManifoldZUp,
+        nodes,
+        vec![pb.finish()],
+        vec![],
+        vec![],
+        0.06,
+    );
     reg.add_mesh(gun, false).unwrap();
     reg
 }
@@ -39,6 +49,7 @@ fn pickup_about_to_be_shot() -> (GameSession, usize) {
         physics: ActorPhysicsDef { health: 5.0, destructible: true, ..ActorPhysicsDef::default() },
         pitch: 0.0,
         roll: 0.0,
+        ..ActorSpawnDef::default()
     };
     let mut s = GameSession::new(world_with(vec![def]), assets(), PostProfile::CleanModern);
     let i = s.actors.iter().position(|a| a.id == "pickup").unwrap();
@@ -79,7 +90,10 @@ fn an_actor_turned_into_a_view_model_is_not_shot_on_that_step() {
     // Control: left on the floor, the pickup is destroyed by the bolt within a few steps.
     let (mut s, i) = pickup_about_to_be_shot();
     let ev = run(&mut s, 4);
-    assert!(ev.contains(&GameEvent::ActorDestroyed { actor_id: "pickup".into() }), "control: the bolt must hit, events {ev:?}");
+    assert!(
+        ev.contains(&GameEvent::ActorDestroyed { actor_id: "pickup".into() }),
+        "control: the bolt must hit, events {ev:?}"
+    );
     assert!(!s.actors[i].alive);
 
     // Picked up (made a view model) right before the step the bolt arrives in: never hit.

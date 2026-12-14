@@ -32,11 +32,7 @@ pub fn courtyard_arena(b: &mut WorldBuilder, _rng: &mut Rng, params: &PieceParam
                 c.light = Light::None;
             } else {
                 let c = b.cell_mut(cid);
-                c.light = if (x + y) % 2 == 0 {
-                    Light::On
-                } else {
-                    Light::None
-                };
+                c.light = if (x + y) % 2 == 0 { Light::On } else { Light::None };
             }
         }
     }
@@ -53,22 +49,10 @@ pub fn courtyard_arena(b: &mut WorldBuilder, _rng: &mut Rng, params: &PieceParam
 
     let mid = side / 2;
     let ports = vec![
-        Port {
-            cell: patch.at(side - 1, mid),
-            edge: 0,
-        },
-        Port {
-            cell: patch.at(mid, side - 1),
-            edge: 1,
-        },
-        Port {
-            cell: patch.at(0, mid),
-            edge: 2,
-        },
-        Port {
-            cell: patch.at(mid, 0),
-            edge: 3,
-        },
+        Port { cell: patch.at(side - 1, mid), edge: 0 },
+        Port { cell: patch.at(mid, side - 1), edge: 1 },
+        Port { cell: patch.at(0, mid), edge: 2 },
+        Port { cell: patch.at(mid, 0), edge: 3 },
     ];
 
     let anchors = vec![
@@ -84,13 +68,7 @@ pub fn courtyard_arena(b: &mut WorldBuilder, _rng: &mut Rng, params: &PieceParam
         },
     ];
 
-    Piece {
-        name: "courtyard_arena".into(),
-        first,
-        count: side * side,
-        ports,
-        anchors,
-    }
+    Piece { name: "courtyard_arena".into(), first, count: side * side, ports, anchors }
 }
 
 /// Clean Euclidean facility hall with structural columns and side bays.
@@ -121,22 +99,10 @@ pub fn facility_hall(b: &mut WorldBuilder, rng: &mut Rng, params: &PieceParams) 
     let mid_y = h / 2;
     let mid_x = w / 2;
     let ports = vec![
-        Port {
-            cell: patch.at(0, mid_y),
-            edge: 2,
-        },
-        Port {
-            cell: patch.at(w - 1, mid_y),
-            edge: 0,
-        },
-        Port {
-            cell: patch.at(mid_x, h - 1),
-            edge: 1,
-        },
-        Port {
-            cell: patch.at(1, 0),
-            edge: 3,
-        },
+        Port { cell: patch.at(0, mid_y), edge: 2 },
+        Port { cell: patch.at(w - 1, mid_y), edge: 0 },
+        Port { cell: patch.at(mid_x, h - 1), edge: 1 },
+        Port { cell: patch.at(1, 0), edge: 3 },
     ];
 
     let anchors = vec![
@@ -152,13 +118,7 @@ pub fn facility_hall(b: &mut WorldBuilder, rng: &mut Rng, params: &PieceParams) 
         },
     ];
 
-    Piece {
-        name: "facility_hall".into(),
-        first,
-        count: w * h,
-        ports,
-        anchors,
-    }
+    Piece { name: "facility_hall".into(), first, count: w * h, ports, anchors }
 }
 
 /// Classic segmented open office with random partition walls and pillars.
@@ -176,11 +136,7 @@ pub fn open_office(b: &mut WorldBuilder, rng: &mut Rng, params: &PieceParams) ->
             // Add partial interior partition walls while keeping the perimeter ring open & walkable.
             if x > 0 && x + 1 < side && y > 0 && y + 1 < side {
                 if rng.chance(0.28) {
-                    let kind = if rng.chance(0.35) {
-                        EdgeKind::Window
-                    } else {
-                        EdgeKind::Wall
-                    };
+                    let kind = if rng.chance(0.35) { EdgeKind::Window } else { EdgeKind::Wall };
                     b.set_kind(patch.at(x, y), 0, kind);
                 }
                 if rng.chance(0.28) {
@@ -195,22 +151,10 @@ pub fn open_office(b: &mut WorldBuilder, rng: &mut Rng, params: &PieceParams) ->
 
     let mid = side / 2;
     let ports = vec![
-        Port {
-            cell: patch.at(0, mid),
-            edge: 2,
-        },
-        Port {
-            cell: patch.at(side - 1, mid),
-            edge: 0,
-        },
-        Port {
-            cell: patch.at(mid, side - 1),
-            edge: 1,
-        },
-        Port {
-            cell: patch.at(mid, 0),
-            edge: 3,
-        },
+        Port { cell: patch.at(0, mid), edge: 2 },
+        Port { cell: patch.at(side - 1, mid), edge: 0 },
+        Port { cell: patch.at(mid, side - 1), edge: 1 },
+        Port { cell: patch.at(mid, 0), edge: 3 },
     ];
 
     let anchors = vec![
@@ -226,13 +170,7 @@ pub fn open_office(b: &mut WorldBuilder, rng: &mut Rng, params: &PieceParams) ->
         },
     ];
 
-    Piece {
-        name: "open_office".into(),
-        first,
-        count: side * side,
-        ports,
-        anchors,
-    }
+    Piece { name: "open_office".into(), first, count: side * side, ports, anchors }
 }
 
 /// Depth-first carved Euclidean corridor maze.
@@ -264,11 +202,7 @@ pub fn corridor_maze(b: &mut WorldBuilder, rng: &mut Rng, params: &PieceParams) 
             let idx = (ny * side + nx) as usize;
             if !visited[idx] {
                 visited[idx] = true;
-                let kind = if rng.chance(0.2) {
-                    EdgeKind::Arch
-                } else {
-                    EdgeKind::Open
-                };
+                let kind = if rng.chance(0.2) { EdgeKind::Arch } else { EdgeKind::Open };
                 b.link(at(cx, cy), d, at(nx, ny), opp, kind);
                 stack.push((nx, ny));
                 stepped = true;
@@ -298,30 +232,14 @@ pub fn corridor_maze(b: &mut WorldBuilder, rng: &mut Rng, params: &PieceParams) 
     }
 
     let ports = vec![
-        Port {
-            cell: at(0, 0),
-            edge: 2,
-        },
-        Port {
-            cell: at(side - 1, side - 1),
-            edge: 0,
-        },
-        Port {
-            cell: at(0, side - 1),
-            edge: 1,
-        },
-        Port {
-            cell: at(side - 1, 0),
-            edge: 3,
-        },
+        Port { cell: at(0, 0), edge: 2 },
+        Port { cell: at(side - 1, side - 1), edge: 0 },
+        Port { cell: at(0, side - 1), edge: 1 },
+        Port { cell: at(side - 1, 0), edge: 3 },
     ];
 
     let anchors = vec![
-        Anchor {
-            kind: AnchorKind::Spawn,
-            pose: Pose::new(at(0, 0), 0.5, 0.5, 0.0),
-            note: "Maze entry".into(),
-        },
+        Anchor { kind: AnchorKind::Spawn, pose: Pose::new(at(0, 0), 0.5, 0.5, 0.0), note: "Maze entry".into() },
         Anchor {
             kind: AnchorKind::Lair,
             pose: Pose::new(at(side / 2, side / 2), 0.5, 0.5, 0.0),
@@ -329,11 +247,5 @@ pub fn corridor_maze(b: &mut WorldBuilder, rng: &mut Rng, params: &PieceParams) 
         },
     ];
 
-    Piece {
-        name: "corridor_maze".into(),
-        first,
-        count: side * side,
-        ports,
-        anchors,
-    }
+    Piece { name: "corridor_maze".into(), first, count: side * side, ports, anchors }
 }

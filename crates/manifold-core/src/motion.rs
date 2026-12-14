@@ -47,11 +47,7 @@ fn probe(world: &World, cell: CellId, q: V2, feet: f32, body: Body) -> Stop {
         let c = world.cell(cell);
         let Some(e) = exit_edge(q) else {
             let floor = c.floor.at(q[0], q[1]);
-            let ceil_room = if c.ceil_mat == mat::SKY {
-                1.0e3
-            } else {
-                c.ceil.at(q[0], q[1]) - floor.max(feet)
-            };
+            let ceil_room = if c.ceil_mat == mat::SKY { 1.0e3 } else { c.ceil.at(q[0], q[1]) - floor.max(feet) };
             if floor - feet > STEP_MAX || feet - floor > DROP_MAX || ceil_room < body.height {
                 return Stop::Solid;
             }
@@ -87,13 +83,7 @@ fn body_stop(world: &World, cell: CellId, p: V2, body: Body) -> Stop {
         s => return s,
     }
     for r in RIM {
-        match probe(
-            world,
-            cell,
-            [p[0] + r[0] * body.radius, p[1] + r[1] * body.radius],
-            feet,
-            body,
-        ) {
+        match probe(world, cell, [p[0] + r[0] * body.radius, p[1] + r[1] * body.radius], feet, body) {
             Stop::Clear => {}
             Stop::Exit(c, e) => worst = Stop::Exit(c, e),
             Stop::Solid => {
@@ -106,14 +96,23 @@ fn body_stop(world: &World, cell: CellId, p: V2, body: Body) -> Stop {
     worst
 }
 
-/// True if moving the body centre to `q` (in `cell`'s chart) would cross an edge whose
-/// [`crate::world::Edge::no_return`] is set (the arrival side of a one-way portal).
-fn centre_crosses_no_return(world: &World, cell: CellId, q: V2) -> bool {
+/// True if moving a body's centre from `cell`'s chart to the point `q` of that chart (at most a
+/// few cells away; four crossings are followed) would cross an edge whose
+/// [`crate::world::Edge::no_return`] is set: the arrival side of a one-way portal, which rays,
+/// light and sound cross but a walking body's centre may not. Used by [`try_move`], the character
+/// controller and rigid bodies (`manifold-physics`).
+///
+/// A crossing of an unlinked edge (a wall) is not a no-return crossing and gives `false`, as does
+/// a `cell` outside the world.
+pub fn centre_crosses_no_return(world: &World, cell: CellId, q: V2) -> bool {
     let (mut cell, mut q) = (cell, q);
     for _ in 0..4 {
         let Some(e) = exit_edge(q) else {
             return false;
         };
+        if (cell as usize) >= world.len() {
+            return false;
+        }
         let edge = &world.cell(cell).edges[e as usize];
         if !edge.linked() {
             return false;
@@ -133,13 +132,7 @@ pub fn can_stand(world: &World, cell: CellId, p: V2, body: Body) -> bool {
 
 /// Move `body` from `(cell, p)` by `delta` with sliding wall response and seamless portal traversal.
 pub fn try_move(world: &World, cell: CellId, p: V2, delta: V2, body: Body) -> Moved {
-    let mut out = Moved {
-        cell,
-        p,
-        xf: Xf::IDENTITY,
-        blocked: false,
-        touched_exit: None,
-    };
+    let mut out = Moved { cell, p, xf: Xf::IDENTITY, blocked: false, touched_exit: None };
     let len = (delta[0] * delta[0] + delta[1] * delta[1]).sqrt();
     if len < 1.0e-9 || (cell as usize) >= world.len() {
         return out;

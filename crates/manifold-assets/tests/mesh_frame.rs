@@ -3,12 +3,11 @@
 //! scrambled textures because the frame-global index was cut to 13 bits).
 
 use manifold_assets::{
-    AssetRegistry, CoordSpace, MAX_MESH_TRIS, MeshAsset, MeshNode, PartBuilder,
-    starter::MeshPlacement,
+    AssetRegistry, CoordSpace, MAX_MESH_TRIS, MeshAsset, MeshNode, PartBuilder, starter::MeshPlacement,
 };
+use manifold_core::WorldBuilder;
 use manifold_core::consts::{CEIL, mat};
 use manifold_core::world::{LevelMeta, Pose};
-use manifold_core::WorldBuilder;
 
 fn sphere(id: &str, rings: usize, sectors: usize) -> MeshAsset {
     let mut pb = PartBuilder::new(0);
@@ -20,8 +19,12 @@ fn sphere(id: &str, rings: usize, sectors: usize) -> MeshAsset {
 #[test]
 fn instances_record_their_first_triangle_and_relative_indices_fit() {
     let mut reg = AssetRegistry::builtin_starter();
-    reg.add_mesh(sphere("ball_a", 16, 24), false).unwrap(); // 768 triangles
-    reg.add_mesh(sphere("ball_b", 10, 12), false).unwrap(); // 240 triangles
+    // 12 distinct meshes of 768 triangles each (9,216 in all): placements of one mesh share its
+    // posed copy (issue 68), so the frame passes 8,192 triangles only with distinct meshes.
+    let ids: Vec<String> = (0..12).map(|k| format!("ball_{k}")).collect();
+    for id in &ids {
+        reg.add_mesh(sphere(id, 16, 24), false).unwrap();
+    }
     let mut b = WorldBuilder::new();
     let room = b.euclidean_room(6, 4, 0.0, CEIL, mat::WHITE_TILE, mat::PLASTER, mat::CEIL_TILE, false, 0);
     let world = b.finish(LevelMeta::default());
@@ -29,7 +32,7 @@ fn instances_record_their_first_triangle_and_relative_indices_fit() {
     let mut placements = Vec::new();
     for k in 0..24u32 {
         placements.push(MeshPlacement {
-            mesh_id: if k % 3 == 2 { "ball_b" } else { "ball_a" },
+            mesh_id: &ids[(k % 12) as usize],
             pose: Pose::new(room.at(k % 6, k / 6), 0.5, 0.5, 0.0),
             z_offset: 0.0,
             scale: 1.0,
@@ -64,6 +67,6 @@ fn instances_record_their_first_triangle_and_relative_indices_fit() {
             assert!(rel < MAX_MESH_TRIS);
         }
     }
-    // Each placement has its own posed copy.
-    assert_eq!(roots.len(), 24);
+    // One posed copy per distinct mesh, shared by its two placements.
+    assert_eq!(roots.len(), 12);
 }

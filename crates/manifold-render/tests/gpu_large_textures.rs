@@ -7,16 +7,16 @@
 //! Set `MANIFOLD_LARGE_TEX_OUT=<dir>` to also write the rendered PNGs.
 
 use manifold_assets::{
-    AssetRegistry, CoordSpace, MESH_TEX_LARGE_BIT, MeshAsset, MeshGpuFrame, MeshImportOptions,
-    MeshNode, PartBuilder, export_glb, load_gltf_bytes_with_options, starter::MeshPlacement,
+    AssetRegistry, CoordSpace, MESH_TEX_LARGE_BIT, MeshAsset, MeshGpuFrame, MeshImportOptions, MeshNode, PartBuilder,
+    export_glb, load_gltf_bytes_with_options, starter::MeshPlacement,
 };
 use manifold_core::blueprint::LevelBlueprint;
 use manifold_core::gpu::{LightBake, pack_cells};
 use manifold_core::view::Camera;
 use manifold_core::world::{Pose, World};
 use manifold_render::{
-    BackendPreference, DebugView, FrameScene, GpuContext, QualityPreset, RayQuality, RenderConfig,
-    Renderer, UpscaleMode, create_headless_context, create_headless_context_with_texture_layers,
+    BackendPreference, DebugView, FrameScene, GpuContext, QualityPreset, RayQuality, RenderConfig, Renderer,
+    UpscaleMode, create_headless_context, create_headless_context_with_texture_layers,
 };
 
 fn world() -> World {
@@ -106,7 +106,16 @@ impl Shot {
 /// Albedo view at native resolution of `id` placed at room x = `mesh_x`, seen from `cam_x`
 /// (camera height `cam_z`, looking +X along the row y = 7.5).
 #[allow(clippy::too_many_arguments)]
-fn render(ctx: &GpuContext, reg: &AssetRegistry, world: &World, id: &'static str, mesh_x: f32, cam_x: f32, cam_z: f32, size: (u32, u32)) -> Shot {
+fn render(
+    ctx: &GpuContext,
+    reg: &AssetRegistry,
+    world: &World,
+    id: &'static str,
+    mesh_x: f32,
+    cam_x: f32,
+    cam_z: f32,
+    size: (u32, u32),
+) -> Shot {
     let frame = reg.build_gpu_frame(world, &[placement(world, id, mesh_x)]);
     let cfg = RenderConfig {
         quality: RayQuality::Low,
@@ -136,7 +145,12 @@ fn render(ctx: &GpuContext, reg: &AssetRegistry, world: &World, id: &'static str
 /// `1024x1024` picture of one-texel vertical black / white stripes: a 256 layer can only hold
 /// its average (mid-grey).
 fn stripes_1024() -> Vec<u8> {
-    (0..1024 * 1024).flat_map(|i| { let v = if i % 2 == 0 { 0 } else { 255 }; [v, v, v, 255] }).collect()
+    (0..1024 * 1024)
+        .flat_map(|i| {
+            let v = if i % 2 == 0 { 0 } else { 255 };
+            [v, v, v, 255]
+        })
+        .collect()
 }
 
 /// A 1.6-cell square poster facing -X with `stripes_1024`, imported through a real `.glb` with
@@ -154,8 +168,18 @@ fn poster(id: &str, large: bool) -> MeshAsset {
     );
     let nodes = vec![MeshNode::from_trs("root", None, [0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3])];
     let opts = MeshImportOptions::target_height(1.6).with_texture_size(1024);
-    let authored = MeshAsset::finish_full_with_options(id, "test", "test", CoordSpace::ManifoldZUp, nodes, vec![pb.finish()], vec![], vec![], opts)
-        .with_large_textures(vec![stripes_1024()]);
+    let authored = MeshAsset::finish_full_with_options(
+        id,
+        "test",
+        "test",
+        CoordSpace::ManifoldZUp,
+        nodes,
+        vec![pb.finish()],
+        vec![],
+        vec![],
+        opts,
+    )
+    .with_large_textures(vec![stripes_1024()]);
     let import = if large { opts } else { MeshImportOptions::target_height(1.6) };
     load_gltf_bytes_with_options(id, &export_glb(&authored), &import).expect("poster round trip")
 }
@@ -172,7 +196,8 @@ fn stripe_stats(s: &Shot, h: u32) -> (usize, f32, f32) {
         })
         .max()
         .unwrap();
-    let mid: Vec<f32> = (h / 2 - 20..h / 2 + 20).flat_map(|y| (w / 2 - 20..w / 2 + 20).map(move |x| s.luma(x, y))).collect();
+    let mid: Vec<f32> =
+        (h / 2 - 20..h / 2 + 20).flat_map(|y| (w / 2 - 20..w / 2 + 20).map(move |x| s.luma(x, y))).collect();
     let mean = mid.iter().sum::<f32>() / mid.len() as f32;
     let sd = (mid.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / mid.len() as f32).sqrt();
     (flips, mean, sd)
@@ -207,7 +232,10 @@ fn a_1024_picture_keeps_detail_the_256_path_loses_and_a_baseline_device_degrades
     small.save("poster_small.png");
     let (flips, mean, sd) = stripe_stats(&small, sh);
     eprintln!("256: {flips} flips, mean {mean:.1}, sd {sd:.1}");
-    assert!(sd < 15.0 && (mean - 188.0).abs() < 25.0, "256 layer should hold only the average grey: mean {mean:.1}, sd {sd:.1}");
+    assert!(
+        sd < 15.0 && (mean - 188.0).abs() < 25.0,
+        "256 layer should hold only the average grey: mean {mean:.1}, sd {sd:.1}"
+    );
 
     // A device limited to the 256-layer baseline keeps large layers at 256x256: still textured
     // (the average grey, not white or missing), with a warning.
@@ -233,7 +261,12 @@ fn one_large_triangle_shows_far_more_than_64_texels_along_an_edge() {
     };
     // 256-texel ramp along u: red rises as green falls (R = x, G = 255 - x). The albedo's micro
     // grain scales both channels alike, so the texel position x = 255 R / (R + G) survives it.
-    let ramp: Vec<u8> = (0..256 * 256).flat_map(|i| { let x = (i % 256) as u8; [x, 255 - x, 0, 255] }).collect();
+    let ramp: Vec<u8> = (0..256 * 256)
+        .flat_map(|i| {
+            let x = (i % 256) as u8;
+            [x, 255 - x, 0, 255]
+        })
+        .collect();
     // One triangle in the plane x = 0 facing -X: a 4.5-cell bottom edge (u 0 -> 1, left to right
     // as seen from -X) and a 2-cell height, authored in cells.
     let mut part = PartBuilder::new(0);
@@ -247,7 +280,17 @@ fn one_large_triangle_shows_far_more_than_64_texels_along_an_edge() {
         0.0,
     );
     let nodes = vec![MeshNode::from_trs("root", None, [0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3])];
-    let tri = MeshAsset::finish_full_with_options("big_tri", "test", "test", CoordSpace::ManifoldZUp, nodes, vec![part.finish()], vec![], vec![ramp], MeshImportOptions::scale(1.0));
+    let tri = MeshAsset::finish_full_with_options(
+        "big_tri",
+        "test",
+        "test",
+        CoordSpace::ManifoldZUp,
+        nodes,
+        vec![part.finish()],
+        vec![],
+        vec![ramp],
+        MeshImportOptions::scale(1.0),
+    );
     assert_eq!(tri.rest_bvh.tris.len(), 1);
     let mut reg = AssetRegistry::builtin_starter();
     reg.add_mesh(tri, false).unwrap();
@@ -259,10 +302,8 @@ fn one_large_triangle_shows_far_more_than_64_texels_along_an_edge() {
     shot.save("big_triangle.png");
     let on_tri = |p: [u8; 3]| p[2] < 20 && p[0] as u32 + p[1] as u32 > 150;
     // The row with the most triangle pixels is just above the bottom edge.
-    let (row, count) = (hh / 2..hh)
-        .map(|y| (y, (0..ww).filter(|&x| on_tri(shot.px(x, y))).count()))
-        .max_by_key(|&(_, n)| n)
-        .unwrap();
+    let (row, count) =
+        (hh / 2..hh).map(|y| (y, (0..ww).filter(|&x| on_tri(shot.px(x, y))).count())).max_by_key(|&(_, n)| n).unwrap();
     // Texel positions along that row, away from the clamped ends of the ramp.
     let xs: Vec<f32> = (0..ww)
         .map(|x| shot.px(x, row))
@@ -272,9 +313,17 @@ fn one_large_triangle_shows_far_more_than_64_texels_along_an_edge() {
     let increasing = xs.windows(2).filter(|p| p[1] >= p[0] - 0.75).count();
     let mut distinct: Vec<i32> = xs.iter().map(|x| x.round() as i32).collect();
     distinct.dedup();
-    eprintln!("row {row}: {count} triangle pixels, {} usable, {} distinct texel positions, {increasing} non-decreasing steps", xs.len(), distinct.len());
+    eprintln!(
+        "row {row}: {count} triangle pixels, {} usable, {} distinct texel positions, {increasing} non-decreasing steps",
+        xs.len(),
+        distinct.len()
+    );
     assert!(xs.len() > 150, "the triangle covers only {} usable pixels of row {row}", xs.len());
-    assert!(distinct.len() > 150, "only {} distinct texel positions along the edge (6-bit barycentrics gave at most 64)", distinct.len());
+    assert!(
+        distinct.len() > 150,
+        "only {} distinct texel positions along the edge (6-bit barycentrics gave at most 64)",
+        distinct.len()
+    );
     assert!(increasing * 20 >= (xs.len() - 1) * 19, "the ramp is not monotonic along the edge");
 }
 
@@ -326,8 +375,17 @@ fn large_card(id: &str, cutoff: f32) -> MeshAsset {
         0.0,
     );
     let nodes = vec![MeshNode::from_trs("root", None, [0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3])];
-    MeshAsset::finish_full_with_options(id, "test", "test", CoordSpace::ManifoldZUp, nodes, vec![pb.finish()], vec![], vec![],
-        MeshImportOptions::target_height(0.8).with_texture_size(1024))
+    MeshAsset::finish_full_with_options(
+        id,
+        "test",
+        "test",
+        CoordSpace::ManifoldZUp,
+        nodes,
+        vec![pb.finish()],
+        vec![],
+        vec![],
+        MeshImportOptions::target_height(0.8).with_texture_size(1024),
+    )
     .with_large_textures(vec![tex])
 }
 
@@ -348,7 +406,13 @@ fn large_layer_cutouts_hold_in_the_gbuffer_and_in_shadows() {
     let shot = |id: &'static str, cam: Camera, debug: DebugView| -> Vec<u8> {
         let placements: Vec<MeshPlacement> = if id.is_empty() { vec![] } else { vec![placement(&w, id, 3.5)] };
         let frame = reg.build_gpu_frame(&w, &placements);
-        let cfg = RenderConfig { quality: RayQuality::High, upscale_mode: UpscaleMode::Bilinear, output_size: size, debug_view: debug, ..RenderConfig::default() };
+        let cfg = RenderConfig {
+            quality: RayQuality::High,
+            upscale_mode: UpscaleMode::Bilinear,
+            output_size: size,
+            debug_view: debug,
+            ..RenderConfig::default()
+        };
         let mut r = Renderer::new(&ctx.device, &ctx.queue, &ctx.info, wgpu::TextureFormat::Rgba8Unorm, cfg);
         r.upload_cells(&ctx.device, &ctx.queue, &pack_cells(&w, &LightBake::flat(w.len(), 0.35)));
         r.upload_mesh_textures(&ctx.device, &ctx.queue, &reg.mesh_textures);
@@ -358,9 +422,19 @@ fn large_layer_cutouts_hold_in_the_gbuffer_and_in_shadows() {
     };
     let cam_at = |x: f32, z: f32, pitch: f32, yaw: f32| {
         let cx = x.floor() as u32;
-        Camera { cell: cell_east(&w, cx), pos: [x - cx as f32, 0.5, z], yaw, pitch, fov_y: 50f32.to_radians(), ..Camera::default() }
+        Camera {
+            cell: cell_east(&w, cx),
+            pos: [x - cx as f32, 0.5, z],
+            yaw,
+            pitch,
+            fov_y: 50f32.to_radians(),
+            ..Camera::default()
+        }
     };
-    let px = |img: &[u8], x: u32, y: u32| { let i = ((y * size.0 + x) * 4) as usize; [img[i], img[i + 1], img[i + 2]] };
+    let px = |img: &[u8], x: u32, y: u32| {
+        let i = ((y * size.0 + x) * 4) as usize;
+        [img[i], img[i + 1], img[i + 2]]
+    };
     let is_card = |p: [u8; 3]| p[0].abs_diff(230) < 25 && p[1].abs_diff(40) < 25 && p[2].abs_diff(200) < 25;
 
     // G-buffer: the transparent half is not hit, the opaque half is.
@@ -419,11 +493,26 @@ fn large_layers_added_at_runtime_are_appended() {
     let orange: Vec<u8> = (0..1024 * 1024).flat_map(|_| [240, 140, 20, 255]).collect();
     let mut pb = PartBuilder::new(0);
     pb.set_texture(MESH_TEX_LARGE_BIT);
-    pb.add_quad([[0.0, 0.5, 0.0], [0.0, -0.5, 0.0], [0.0, -0.5, 1.0], [0.0, 0.5, 1.0]], [-1.0, 0.0, 0.0], [1.0; 4], 0.6, 0.0);
+    pb.add_quad(
+        [[0.0, 0.5, 0.0], [0.0, -0.5, 0.0], [0.0, -0.5, 1.0], [0.0, 0.5, 1.0]],
+        [-1.0, 0.0, 0.0],
+        [1.0; 4],
+        0.6,
+        0.0,
+    );
     let nodes = vec![MeshNode::from_trs("root", None, [0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3])];
-    let sign = MeshAsset::finish_full_with_options("orange_sign", "test", "test", CoordSpace::ManifoldZUp, nodes, vec![pb.finish()], vec![], vec![],
-        MeshImportOptions::target_height(1.0).with_texture_size(1024))
-        .with_large_textures(vec![orange]);
+    let sign = MeshAsset::finish_full_with_options(
+        "orange_sign",
+        "test",
+        "test",
+        CoordSpace::ManifoldZUp,
+        nodes,
+        vec![pb.finish()],
+        vec![],
+        vec![],
+        MeshImportOptions::target_height(1.0).with_texture_size(1024),
+    )
+    .with_large_textures(vec![orange]);
     reg.add_mesh(sign, false).unwrap();
     assert!(r.append_large_mesh_textures(&ctx.device, &ctx.queue, &reg.large_mesh_textures).is_none());
     let (uploaded, capacity) = r.large_mesh_texture_layers();
@@ -432,7 +521,8 @@ fn large_layers_added_at_runtime_are_appended() {
 
     let frame = reg.build_gpu_frame(&w, &[placement(&w, "orange_sign", 2.5)]);
     let cx = 1u32;
-    let camera = Camera { cell: cell_east(&w, cx), pos: [0.9, 0.5, 0.5], fov_y: 50f32.to_radians(), ..Camera::default() };
+    let camera =
+        Camera { cell: cell_east(&w, cx), pos: [0.9, 0.5, 0.5], fov_y: 50f32.to_radians(), ..Camera::default() };
     let img = r.render_to_rgba8(&ctx.device, &ctx.queue, &frame_scene(&w, &frame, camera)).0;
     let i = ((90 * 320 + 160) * 4) as usize;
     let p = [img[i], img[i + 1], img[i + 2]];

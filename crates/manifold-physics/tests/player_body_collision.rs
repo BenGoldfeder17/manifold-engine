@@ -6,8 +6,7 @@ use manifold_core::builder::WorldBuilder;
 use manifold_core::consts::mat;
 use manifold_core::world::{LevelMeta, Pose, World};
 use manifold_physics::{
-    CharacterMoveCmd, CharacterPhysics, ColliderShape, PhysicsWorld, RigidBody,
-    step_character_physics_ex,
+    CharacterMoveCmd, CharacterPhysics, ColliderShape, PhysicsWorld, RigidBody, step_character_physics_ex,
 };
 
 const DT: f32 = 1.0 / 60.0;
@@ -29,16 +28,8 @@ fn cylinder(radius: f32, height: f32) -> ColliderShape {
 /// `GameSession::step` does; returns the final pose and character state.
 fn walk_east(pw: &mut PhysicsWorld, world: &World, x0: f32, z0: f32, secs: f32) -> (Pose, CharacterPhysics) {
     let mut pose = Pose::new(0, x0, 0.5, 0.0);
-    let mut phys = CharacterPhysics {
-        z: z0,
-        grounded: z0 == 0.0,
-        ..CharacterPhysics::default()
-    };
-    let cmd = CharacterMoveCmd {
-        wish_vel_xy: [2.0, 0.0],
-        radius: R,
-        ..CharacterMoveCmd::default()
-    };
+    let mut phys = CharacterPhysics { z: z0, grounded: z0 == 0.0, ..CharacterPhysics::default() };
+    let cmd = CharacterMoveCmd { wish_vel_xy: [2.0, 0.0], radius: R, ..CharacterMoveCmd::default() };
     for _ in 0..(secs / DT) as usize {
         let (env, _) = pw.sample_player_environment(world, pose, phys.z, R, H, DT);
         pose = step_character_physics_ex(world, pose, &mut phys, &cmd, &env, DT).pose;
@@ -59,11 +50,7 @@ fn the_player_cannot_walk_through_a_static_body() {
         cylinder(0.1, 1.2),
     ));
     let (pose, _) = walk_east(&mut pw, &world, 0.3, 0.0, 3.0);
-    assert!(
-        pose.x <= 0.7 - 0.1 - R + 0.01,
-        "stopped in front of the body, ended at x={}",
-        pose.x
-    );
+    assert!(pose.x <= 0.7 - 0.1 - R + 0.01, "stopped in front of the body, ended at x={}", pose.x);
     // Control: without the body the player walks on past x = 1.
     let (free, _) = walk_east(&mut PhysicsWorld::new(), &world, 0.3, 0.0, 3.0);
     assert!(free.x > 0.7, "control walked to x={}", free.x);
@@ -104,11 +91,7 @@ fn the_player_is_not_blocked_above_the_top_of_a_body() {
         cylinder(0.12, 0.6),
     ));
     // Feet above the top (0.6): not pushed even when the cylinders overlap in plan.
-    let mut phys = CharacterPhysics {
-        z: 0.7,
-        grounded: false,
-        ..CharacterPhysics::default()
-    };
+    let mut phys = CharacterPhysics { z: 0.7, grounded: false, ..CharacterPhysics::default() };
     let pose = Pose::new(0, 0.6, 0.5, 0.0);
     assert_eq!(pw.separate_player_from_bodies(&world, pose, &mut phys, R, H), pose);
 }
@@ -125,15 +108,8 @@ fn the_player_can_land_and_stand_on_a_body() {
         cylinder(0.12, 0.6),
     ));
     let mut pose = Pose::new(0, 0.6, 0.5, 0.0);
-    let mut phys = CharacterPhysics {
-        z: 1.2,
-        grounded: false,
-        ..CharacterPhysics::default()
-    };
-    let cmd = CharacterMoveCmd {
-        radius: R,
-        ..CharacterMoveCmd::default()
-    };
+    let mut phys = CharacterPhysics { z: 1.2, grounded: false, ..CharacterPhysics::default() };
+    let cmd = CharacterMoveCmd { radius: R, ..CharacterMoveCmd::default() };
     for _ in 0..120 {
         let (env, _) = pw.sample_player_environment(&world, pose, phys.z, R, H, DT);
         pose = step_character_physics_ex(&world, pose, &mut phys, &cmd, &env, DT).pose;

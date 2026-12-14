@@ -6,14 +6,17 @@
 //!
 //! Set `MANIFOLD_R1_OUT=<dir>` to also write the rendered PNGs.
 
-use manifold_assets::{AssetRegistry, CoordSpace, MeshAsset, MeshGpuFrame, MeshNode, PartBuilder, starter::MeshPlacement};
+use manifold_assets::{
+    AssetRegistry, CoordSpace, GpuMeshInst, INST_FLAG_PORTAL_DUP, MeshAsset, MeshGpuFrame, MeshNode, PartBuilder,
+    starter::MeshPlacement,
+};
 use manifold_core::blueprint::LevelBlueprint;
 use manifold_core::gpu::{LightBake, pack_cells};
 use manifold_core::view::Camera;
 use manifold_core::world::{Pose, World};
 use manifold_render::{
-    BackendPreference, DebugView, FrameScene, GBufferReadback, GBufferSample, GpuContext, RayQuality,
-    RenderConfig, Renderer, UpscaleMode, create_headless_context, trace_primary_with_meshes,
+    BackendPreference, DebugView, FrameScene, GBufferReadback, GBufferSample, GpuContext, RayQuality, RenderConfig,
+    Renderer, UpscaleMode, create_headless_context, trace_primary_with_meshes,
 };
 
 const W: u32 = 640;
@@ -69,7 +72,17 @@ fn registry() -> AssetRegistry {
     let mut pb = PartBuilder::new(0);
     pb.add_box([-0.3, -0.3, 0.0], [0.3, 0.3, 1.0], [0.8, 0.3, 0.2, 1.0], 0.6, 0.0);
     let nodes = vec![MeshNode::from_trs("root", None, [0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3])];
-    let peg = MeshAsset::finish_full("peg", "test", "test", CoordSpace::ManifoldZUp, nodes, vec![pb.finish()], vec![], vec![], 0.1);
+    let peg = MeshAsset::finish_full(
+        "peg",
+        "test",
+        "test",
+        CoordSpace::ManifoldZUp,
+        nodes,
+        vec![pb.finish()],
+        vec![],
+        vec![],
+        0.1,
+    );
     reg.add_mesh(peg, false).unwrap();
     reg
 }
@@ -115,12 +128,32 @@ fn brightness(img: &[u8], i: usize) -> i32 {
     img[i * 4] as i32 + img[i * 4 + 1] as i32 + img[i * 4 + 2] as i32
 }
 
-/// Placement index of every instance's first triangle: each placement poses its own copy of the
-/// mesh, so `meta[3]` identifies it (its portal copies share it).
-fn placement_index(frame: &MeshGpuFrame) -> std::collections::BTreeMap<u32, usize> {
-    let mut firsts: Vec<u32> = frame.instances.iter().map(|i| i.meta[3]).collect();
-    firsts.dedup();
-    firsts.into_iter().enumerate().map(|(k, f)| (f, k)).collect()
+/// Placement index of every instance of `frame`, in frame order. All pegs share one posed BVH
+/// (issue 68), so the BVH or first triangle does not tell placements apart; the frame lists each
+/// placement's instance in its own cell first, then its portal copies (`INST_FLAG_PORTAL_DUP`).
+fn placement_index(frame: &MeshGpuFrame) -> Vec<usize> {
+    let mut placed = 0;
+    frame
+        .instances
+        .iter()
+        .map(|i| {
+            placed += usize::from(i.meta[2] & INST_FLAG_PORTAL_DUP == 0);
+            placed - 1
+        })
+        .collect()
+}
+
+/// Index in `frame.instances` of every uploaded instance (the renderer sorts them by cell).
+fn frame_index(frame: &MeshGpuFrame, uploaded: &[GpuMeshInst]) -> Vec<usize> {
+    uploaded
+        .iter()
+        .map(|u| {
+            let mut same = frame.instances.iter().enumerate().filter(|(_, f)| *f == u).map(|(j, _)| j);
+            let j = same.next().expect("uploaded instance not in the frame");
+            assert!(same.next().is_none(), "two identical instances in the frame");
+            j
+        })
+        .collect()
 }
 
 /// Render `placements` seen from `camera` and check every placement: visible in the G-buffer,
@@ -129,9 +162,9 @@ fn check(ctx: &GpuContext, name: &str, world: &World, placements: &[MeshPlacemen
     let reg = registry();
     let frame = reg.build_gpu_frame(world, placements);
     let n = placements.len();
+    assert!(frame.instances.iter().all(|i| i.bvh_root == frame.instances[0].bvh_root), "pegs do not share one BVH");
     let owners = placement_index(&frame);
-    assert_eq!(owners.len(), n);
-    let placement_of = |_: &MeshGpuFrame, first_tri: u32| owners[&first_tri];
+    assert_eq!(owners.last().map(|k| k + 1), Some(n));
     let mut r = renderer(ctx, world);
     let bare = r.render_to_rgba8(&ctx.device, &ctx.queue, &frame_scene(world, camera, None)).0;
     let lit = r.render_to_rgba8(&ctx.device, &ctx.queue, &frame_scene(world, camera, Some(&frame))).0;
@@ -142,6 +175,7 @@ fn check(ctx: &GpuContext, name: &str, world: &World, placements: &[MeshPlacemen
     // What reached the GPU is sorted by cell.
     assert!(g.instances.windows(2).all(|w| w[0].cell <= w[1].cell), "instances uploaded unsorted");
     assert_eq!(g.instances.len(), frame.instances.len());
+    let uploaded = frame_index(&frame, &g.instances);
 
     let aspect = W as f32 / H as f32;
     let sun = {
@@ -157,12 +191,20 @@ fn check(ctx: &GpuContext, name: &str, world: &World, placements: &[MeshPlacemen
         for px in 0..W {
             let nx = ((px as f32 + 0.5) / W as f32) * 2.0 - 1.0;
             let s: &GBufferSample = g.at(px, py);
-            let gpu_owner = s.mesh_hit().map(|(inst, _)| placement_of(&frame, g.instances[inst as usize].meta[3]));
+            let gpu_owner = s.mesh_hit().map(|(inst, _)| owners[uploaded[inst as usize]]);
             if let Some(k) = gpu_owner {
                 visible[k] += 1;
             }
-            let cpu = trace_primary_with_meshes(world, &frame, &[], camera.cell, camera.pos, camera.ray(nx, ny, aspect), 60.0);
-            let cpu_owner = cpu.mesh.map(|m| placement_of(&frame, frame.instances[m.inst_idx as usize].meta[3]));
+            let cpu = trace_primary_with_meshes(
+                world,
+                &frame,
+                &[],
+                camera.cell,
+                camera.pos,
+                camera.ray(nx, ny, aspect),
+                60.0,
+            );
+            let cpu_owner = cpu.mesh.map(|m| owners[m.inst_idx as usize]);
             total += 1;
             if cpu.surf == s.surf && cpu_owner == gpu_owner && (cpu.surf == 0 || (cpu.t - s.t).abs() < 0.02) {
                 agree += 1;
@@ -179,7 +221,7 @@ fn check(ctx: &GpuContext, name: &str, world: &World, placements: &[MeshPlacemen
                     let d = d.map(|v| v / l);
                     let sky = trace_primary_with_meshes(world, &MeshGpuFrame::new(), &[], s.cell, o, d, 24.0);
                     let h = trace_primary_with_meshes(world, &frame, &[], s.cell, o, d, 24.0);
-                    let who = h.mesh.map(|m| placement_of(&frame, frame.instances[m.inst_idx as usize].meta[3]));
+                    let who = h.mesh.map(|m| owners[m.inst_idx as usize]);
                     if owner.is_none() && who.is_some() {
                         owner = who;
                     }
@@ -242,9 +284,8 @@ fn forty_instances_in_one_cell_are_all_drawn_and_all_cast_shadows() {
     let cell = cell_at(&world, 2, 2);
     // 8 columns x 5 rows, all inside the middle cell; row spacing leaves room for the shadows
     // (the sun is to the south, so each shadow falls 0.075 cells north of its peg).
-    let placements: Vec<_> = (0..40)
-        .map(|k| placement(cell, 0.08 + 0.12 * (k % 8) as f32, 0.1 + 0.2 * (k / 8) as f32))
-        .collect();
+    let placements: Vec<_> =
+        (0..40).map(|k| placement(cell, 0.08 + 0.12 * (k % 8) as f32, 0.1 + 0.2 * (k / 8) as f32)).collect();
     check(&ctx, "one_cell", &world, &placements, camera_above(&world, 2.5, 2.5, 1.4));
 }
 
@@ -254,11 +295,20 @@ fn forty_instances_listed_out_of_cell_order_are_all_drawn_and_all_cast_shadows()
     let world = world();
     // Four cells around the yard's centre, listed round-robin so consecutive placements are in
     // different cells; the pegs nearest the shared edges overlap them and are copied across.
-    let cells = [cell_at(&world, 2, 2), cell_at(&world, 3, 2), cell_at(&world, 2, 3), cell_at(&world, 3, 3)];
+    let cells = [
+        cell_at(&world, 2, 2),
+        cell_at(&world, 3, 2),
+        cell_at(&world, 2, 3),
+        cell_at(&world, 3, 3),
+    ];
     let placements: Vec<_> = (0..40)
         .map(|k| {
             let i = k / 4;
-            placement(cells[k % 4], 0.1 + 0.2 * (i % 5) as f32 - 0.08 * (k % 2) as f32 + 0.07, 0.3 + 0.4 * (i / 5) as f32)
+            placement(
+                cells[k % 4],
+                0.1 + 0.2 * (i % 5) as f32 - 0.08 * (k % 2) as f32 + 0.07,
+                0.3 + 0.4 * (i / 5) as f32,
+            )
         })
         .collect();
     let frame = registry().build_gpu_frame(&world, &placements);

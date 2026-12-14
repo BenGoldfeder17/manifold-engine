@@ -8,8 +8,7 @@ use manifold_core::gpu::{LightBake, pack_cells};
 use manifold_core::view::{Camera, SpriteInst, sprite_kind};
 use manifold_core::world::{LevelMeta, Pose, World};
 use manifold_render::{
-    BackendPreference, DebugView, FrameScene, RenderConfig, Renderer, UpscaleMode,
-    create_headless_context,
+    BackendPreference, DebugView, FrameScene, RenderConfig, Renderer, UpscaleMode, create_headless_context,
 };
 
 const W: u32 = 96;
@@ -59,10 +58,7 @@ fn render(with_body: bool, view_player: u8) -> Option<Vec<u8>> {
     };
     let mut b = WorldBuilder::new();
     let room = b.euclidean_room(3, 1, 0.0, CEIL, mat::WHITE_TILE, mat::BRICK, mat::CEIL_TILE, false, 2);
-    let world = b.finish(LevelMeta {
-        spawn: Pose::new(room.at(0, 0), 0.3, 0.5, 0.0),
-        ..LevelMeta::default()
-    });
+    let world = b.finish(LevelMeta { spawn: Pose::new(room.at(0, 0), 0.3, 0.5, 0.0), ..LevelMeta::default() });
     let cells = pack_cells(&world, &LightBake::flat(world.len(), 0.35));
     let cfg = RenderConfig {
         upscale_mode: UpscaleMode::Bilinear,
@@ -73,13 +69,7 @@ fn render(with_body: bool, view_player: u8) -> Option<Vec<u8>> {
     let mut r = Renderer::new(&ctx.device, &ctx.queue, &ctx.info, wgpu::TextureFormat::Rgba8Unorm, cfg);
     r.upload_cells(&ctx.device, &ctx.queue, &cells);
     // Player 1's eye; its own body stands 0.3 cells ahead (inside the near-skip distance).
-    let camera = Camera {
-        cell: room.at(0, 0),
-        pos: [0.3, 0.5, EYE * 0.6],
-        yaw: 0.0,
-        pitch: -0.1,
-        ..Camera::default()
-    };
+    let camera = Camera { cell: room.at(0, 0), pos: [0.3, 0.5, EYE * 0.6], yaw: 0.0, pitch: -0.1, ..Camera::default() };
     let sprites = if with_body { vec![body_sprite(room.at(0, 0), 0.6, 1)] } else { Vec::new() };
     let s = scene(&world, camera, &sprites, view_player);
     Some(r.render_to_rgba8(&ctx.device, &ctx.queue, &s).0)

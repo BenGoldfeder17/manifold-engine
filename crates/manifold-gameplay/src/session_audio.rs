@@ -8,8 +8,8 @@
 //! headlessly with `AudioEngine::silent()`. Nothing here feeds back into the simulation: no RNG
 //! is consumed and no simulation state is changed.
 
-use crate::{GameEvent, GameSession};
-use manifold_audio::{AudioCenter, AudioEngine, BindingCondition, BindingSignal, EmitterFrame};
+use crate::{GameEvent, GameSession, PositionalSfx};
+use manifold_audio::{AudioBus, AudioCenter, AudioClip, AudioEngine, BindingCondition, BindingSignal, EmitterFrame};
 use manifold_core::topo::{pass_sight, unfold};
 use manifold_core::view::{SoundAt, SoundKind, hear};
 use manifold_core::world::CellId;
@@ -31,8 +31,10 @@ pub enum AudioCommand {
     SetParam(String, f32),
     /// Fire a stinger.
     Stinger(String),
-    /// Play a palette sound (or a clip by slug), already resolved relative to the player.
-    Sound { name: String, pan: f32, distance: f32, gain: f32, spatial: bool },
+    /// Play a palette sound (or a clip by slug), already resolved relative to the listener
+    /// ([`GameSession::listener_pose`]). `pitch` is the playback rate (`1` as recorded, `2` an
+    /// octave up and twice as fast; the Audio Center clamps it to `0.25..=4.0`).
+    Sound { name: String, pan: f32, distance: f32, gain: f32, spatial: bool, pitch: f32 },
 }
 
 /// A looping sound placed in the world (a radio, a machine), heard through portals.
@@ -47,8 +49,26 @@ pub struct AudioEmitterDef {
     /// Looping clip slug.
     pub sound: String,
     pub gain: f32,
+    /// Playback rate: `1` as recorded, `2` an octave up and twice as fast (an engine note
+    /// following RPM). Clamped by the Audio Center to `0.25..=4.0`; NaN plays at `1`.
+    pub pitch: f32,
     /// Not heard beyond this many cells (path distance through portals).
     pub radius: f32,
+}
+
+impl Default for AudioEmitterDef {
+    /// Empty id and sound in cell 0 at `[0.5, 0.5, 0.0]`, gain 1, pitch 1, radius 8 cells.
+    fn default() -> Self {
+        AudioEmitterDef {
+            id: String::new(),
+            cell: 0,
+            pos: [0.5, 0.5, 0.0],
+            sound: String::new(),
+            gain: 1.0,
+            pitch: 1.0,
+            radius: 8.0,
+        }
+    }
 }
 
 /// A game event seen this frame, for palette sounds and score bindings.
@@ -62,6 +82,15 @@ pub(crate) struct HeardEvent {
     positional: bool,
 }
 
+/// A sound made in memory waiting to be registered ([`GameSession::register_sound`]).
+#[derive(Clone, Debug)]
+pub(crate) struct PendingSound {
+    slug: String,
+    clip: AudioClip,
+    bus: AudioBus,
+    looping: bool,
+}
+
 /// Audio state the session keeps for the Audio Center ([`GameSession::audio`]).
 #[derive(Clone, Debug, Default)]
 pub struct SessionAudio {
@@ -73,17 +102,82 @@ pub struct SessionAudio {
     combat_secs: f32,
     last_health: Option<f32>,
     emitters: Vec<AudioEmitterDef>,
+    /// Sounds made in memory for the next sync to register (one per slug; not checkpointed).
+    pending_sounds: Vec<PendingSound>,
 }
 
 impl SessionAudio {
+    /// Take the sounds waiting to be registered (the level manager keeps them across a level
+    /// change).
+    pub(crate) fn take_pending_sounds(&mut self) -> Vec<PendingSound> {
+        std::mem::take(&mut self.pending_sounds)
+    }
+
+    /// Queue sounds taken with [`SessionAudio::take_pending_sounds`] here, one entry per slug
+    /// (`GameSession::replace_world` carries the old session's queue into the new one).
+    pub(crate) fn queue_pending_sounds(&mut self, sounds: Vec<PendingSound>) {
+        for s in sounds {
+            queue_pending_sound(&mut self.pending_sounds, s);
+        }
+    }
+
     /// The part of the session's audio a checkpoint keeps: runtime emitters and the combat
     /// timer (no queued work, events or parameter mirror).
     pub(crate) fn checkpoint(&self) -> SessionAudio {
-        SessionAudio {
-            emitters: self.emitters.clone(),
-            combat_secs: self.combat_secs,
-            ..SessionAudio::default()
+        SessionAudio { emitters: self.emitters.clone(), combat_secs: self.combat_secs, ..SessionAudio::default() }
+    }
+}
+
+/// Audio requests a session has queued and no sync has applied yet
+/// (`GameSession::replace_world` carries them into the new session).
+pub(crate) struct AudioOutbox {
+    music: Option<String>,
+    ambience: Option<String>,
+    sfx: Vec<String>,
+    positional_sfx: Vec<PositionalSfx>,
+    commands: Vec<AudioCommand>,
+    events: Vec<HeardEvent>,
+    sounds: Vec<PendingSound>,
+}
+
+impl GameSession {
+    /// Take every queued audio request: `queued_music`, `queued_ambience`, `queued_sfx`,
+    /// `queued_positional_sfx`, `audio.commands`, `audio.events` and the sounds queued by
+    /// `register_sound` (each left empty / `None`).
+    pub(crate) fn take_audio_outbox(&mut self) -> AudioOutbox {
+        AudioOutbox {
+            music: self.queued_music.take(),
+            ambience: self.queued_ambience.take(),
+            sfx: std::mem::take(&mut self.queued_sfx),
+            positional_sfx: std::mem::take(&mut self.queued_positional_sfx),
+            commands: std::mem::take(&mut self.audio.commands),
+            events: std::mem::take(&mut self.audio.events),
+            sounds: self.audio.take_pending_sounds(),
         }
+    }
+
+    /// Put requests taken with `take_audio_outbox` in front of this session's own: each list
+    /// becomes the outbox's entries followed by the session's (so a request made after the
+    /// swap, for example in `on_level_loaded`, is applied after them); `queued_music` and
+    /// `queued_ambience` keep the session's value when it has one, else take the outbox's;
+    /// the sounds go through `queue_pending_sounds` before the session's own (one per slug,
+    /// the session's replacing a carried one of the same slug).
+    pub(crate) fn put_audio_outbox(&mut self, outbox: AudioOutbox) {
+        /// `own` becomes `carried` followed by `own`'s entries (no allocation when `own` is empty).
+        fn put_in_front<T>(own: &mut Vec<T>, mut carried: Vec<T>) {
+            carried.append(own);
+            *own = carried;
+        }
+        let AudioOutbox { music, ambience, sfx, positional_sfx, commands, events, sounds } = outbox;
+        self.queued_music = self.queued_music.take().or(music);
+        self.queued_ambience = self.queued_ambience.take().or(ambience);
+        put_in_front(&mut self.queued_sfx, sfx);
+        put_in_front(&mut self.queued_positional_sfx, positional_sfx);
+        put_in_front(&mut self.audio.commands, commands);
+        put_in_front(&mut self.audio.events, events);
+        let own = self.audio.take_pending_sounds();
+        self.audio.queue_pending_sounds(sounds);
+        self.audio.queue_pending_sounds(own);
     }
 }
 
@@ -169,24 +263,49 @@ impl GameSession {
 
     /// Play sound `name` (a palette entry or a clip slug) centred.
     pub fn play_sound_event(&mut self, name: &str, gain: f32) {
+        self.play_sound_event_pitched(name, gain, 1.0);
+    }
+
+    /// [`GameSession::play_sound_event`] at playback rate `pitch` (`2` = an octave up and twice
+    /// as fast; clamped to `0.25..=4.0` when played): a centred sound such as an engine note
+    /// heard from inside the vehicle.
+    pub fn play_sound_event_pitched(&mut self, name: &str, gain: f32, pitch: f32) {
         self.audio.commands.push(AudioCommand::Sound {
             name: name.to_string(),
             pan: 0.0,
             distance: 0.0,
             gain,
             spatial: false,
+            pitch,
         });
     }
 
     /// Play sound `name` (a palette entry or a clip slug) at `pos` in `cell`, panned and
-    /// attenuated relative to the player through portals. Returns false (and queues nothing)
-    /// when the player cannot hear the spot.
+    /// attenuated relative to the listener ([`GameSession::listener_pose`]: view 0's game
+    /// camera, else the player) through portals. Heard as far as it is audible, as for
+    /// [`GameSession::play_sfx_at`]: within `manifold_audio::audible_distance(gain)` cells, at
+    /// most [`crate::MAX_SFX_RANGE`], in straight-line distance. Returns false (and queues
+    /// nothing) when the listener cannot hear the spot.
     pub fn play_sound_event_at(&mut self, cell: CellId, pos: [f32; 3], name: &str, gain: f32) -> bool {
+        self.play_sound_event_at_pitched(cell, pos, name, gain, 1.0)
+    }
+
+    /// [`GameSession::play_sound_event_at`] at playback rate `pitch` (as for
+    /// [`GameSession::play_sound_event_pitched`]); heard within the same range.
+    pub fn play_sound_event_at_pitched(
+        &mut self,
+        cell: CellId,
+        pos: [f32; 3],
+        name: &str,
+        gain: f32,
+        pitch: f32,
+    ) -> bool {
         if (cell as usize) >= self.world.len() {
             return false;
         }
         let at = SoundAt { kind: SoundKind::ImpactKnock, cell, pos: [pos[0], pos[1]], gain };
-        let Some(cue) = hear(&self.world, &self.player.pose, &at, AUDIO_REACH_STEPS) else {
+        let range = manifold_audio::audible_distance(gain).min(crate::MAX_SFX_RANGE);
+        let Some(cue) = manifold_core::view::hear_within(&self.world, &self.listener_pose(), &at, range) else {
             return false;
         };
         self.audio.commands.push(AudioCommand::Sound {
@@ -195,6 +314,7 @@ impl GameSession {
             distance: cue.distance,
             gain,
             spatial: true,
+            pitch,
         });
         true
     }
@@ -212,9 +332,64 @@ impl GameSession {
         self.audio.emitters.len() != n
     }
 
+    /// The emitter with id `id`, to move it or change its gain, pitch or radius in place (it
+    /// keeps its loop and glides to the new gain and pan); `None` when there is no such emitter.
+    /// Changing `sound` restarts it as re-adding would; to change `id`, remove it and add it
+    /// again. Actor emitters are not listed here.
+    pub fn audio_emitter_mut(&mut self, id: &str) -> Option<&mut AudioEmitterDef> {
+        self.audio.emitters.iter_mut().find(|e| e.id == id)
+    }
+
     /// Emitters added at runtime.
     pub fn audio_emitters(&self) -> &[AudioEmitterDef] {
         &self.audio.emitters
+    }
+
+    /// Make a sound made in memory (synthesised or embedded) playable by `slug`, like any clip:
+    /// [`GameSession::play_sfx_at`], [`GameSession::play_sound_event`] and its variants,
+    /// emitters ([`AudioEmitterDef::sound`]). It plays on `bus` at gain 1 with no pitch
+    /// variation, looping when `looping` (for emitters and ambience). The Audio Center gives it
+    /// a clip id (`AudioCenter::register_sound`): one above the highest in use for a new slug;
+    /// an existing slug, built-in or file clips included, keeps its id and gets the new clip.
+    ///
+    /// Applied by the next audio sync before that sync's other requests (the default
+    /// [`ManifoldGame::sync_audio`](crate::ManifoldGame::sync_audio),
+    /// [`apply_session_score_audio`] and the [`LevelManager`](crate::LevelManager) flush), so a
+    /// sound registered and played in the same frame plays. The Audio Center outlives sessions:
+    /// a registered sound stays across level loads and [`GameSession::replace_world`] (which
+    /// carries the sounds still queued into the new session), and registering the same slug
+    /// again (for example in `on_level_loaded`) replaces it without a new id; until the sync, registering
+    /// a slug again replaces the queued one. With a `LevelManager`, a level change made through
+    /// `process_events` keeps sounds registered that frame; one requested by calling
+    /// `load_level` / `load_next_level` / `load_prev_level` / `reload_current_level` /
+    /// `restore_checkpoint` / `respawn` directly in the same frame drops them, so register in
+    /// `on_level_loaded`. When the
+    /// audio lock is poisoned (`AudioEngine::with_center` returns `None`) the registration is
+    /// dropped like every other request of that sync.
+    ///
+    /// An empty slug, a clip with no samples, a sample rate of 0 or a non-finite sample is not
+    /// queued; a warning naming the slug goes to `setup_warnings`. A palette or score file is
+    /// checked when the engine starts, so it cannot name a sound registered later unless the
+    /// game reloads it afterwards (`AudioCenter::load_palette_toml` / `load_score_toml` through
+    /// `AudioEngine::with_center`).
+    pub fn register_sound(&mut self, slug: &str, clip: AudioClip, bus: AudioBus, looping: bool) {
+        let why = if slug.is_empty() {
+            Some("the slug is empty")
+        } else if clip.is_empty() {
+            Some("the clip has no samples")
+        } else if clip.sample_rate == 0 {
+            Some("the clip's sample rate is 0")
+        } else if !clip.samples_left.iter().chain(&clip.samples_right).all(|s| s.is_finite()) {
+            Some("the clip has a non-finite sample")
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            self.setup_warnings.push(format!("sound '{slug}' not registered: {why}"));
+            return;
+        }
+        let sound = PendingSound { slug: slug.to_string(), clip, bus, looping };
+        queue_pending_sound(&mut self.audio.pending_sounds, sound);
     }
 
     /// Record the frame's game events for the audio and update the built-in parameters.
@@ -234,7 +409,13 @@ impl GameSession {
 
     fn mirror_builtin_audio_params(&mut self) {
         let [health, speed, in_water, combat, level_time] = self.builtin_audio_params();
-        for (k, v) in [("health", health), ("speed", speed), ("in_water", in_water), ("combat", combat), ("level_time", level_time)] {
+        for (k, v) in [
+            ("health", health),
+            ("speed", speed),
+            ("in_water", in_water),
+            ("combat", combat),
+            ("level_time", level_time),
+        ] {
             self.audio.params.insert(k.to_string(), v);
         }
     }
@@ -264,9 +445,10 @@ impl GameSession {
             if let Some((name, id)) = game_event_sound_name(ev) {
                 let (cue, positional) = match ev {
                     GameEvent::Explosion { cell, pos, .. } => {
-                        let at = SoundAt { kind: SoundKind::ImpactKnock, cell: *cell, pos: [pos[0], pos[1]], gain: 1.0 };
+                        let at =
+                            SoundAt { kind: SoundKind::ImpactKnock, cell: *cell, pos: [pos[0], pos[1]], gain: 1.0 };
                         let cue = ((*cell as usize) < self.world.len())
-                            .then(|| hear(&self.world, &self.player.pose, &at, AUDIO_REACH_STEPS))
+                            .then(|| hear(&self.world, &self.listener_pose(), &at, AUDIO_REACH_STEPS))
                             .flatten()
                             .map(|c| (c.pan, c.distance));
                         (cue, true)
@@ -316,16 +498,15 @@ impl GameSession {
 
     /// Evaluate the score's zone / proximity bindings against this session.
     pub fn audio_binding_signals(&self, conds: &[BindingCondition]) -> Vec<BindingSignal> {
-        let needs_unfold = conds.iter().any(|c| !matches!(c, BindingCondition::Zone(_) | BindingCondition::Event { .. }));
+        let needs_unfold =
+            conds.iter().any(|c| !matches!(c, BindingCondition::Zone(_) | BindingCondition::Event { .. }));
         let unfolded = if needs_unfold && (self.player.pose.cell as usize) < self.world.len() {
             unfold(&self.world, self.player.pose.cell, AUDIO_REACH_STEPS, 1024, pass_sight)
         } else {
             Vec::new()
         };
         let near = |targets: &mut dyn Iterator<Item = (CellId, [f32; 2])>, radius: f32| -> BindingSignal {
-            let best = targets
-                .filter_map(|(c, p)| self.path_distance(&unfolded, c, p))
-                .min_by(|a, b| a.total_cmp(b));
+            let best = targets.filter_map(|(c, p)| self.path_distance(&unfolded, c, p)).min_by(|a, b| a.total_cmp(b));
             match best {
                 Some(d) if d <= radius => BindingSignal { active: true, proximity: (1.0 - d / radius).clamp(0.0, 1.0) },
                 _ => BindingSignal::default(),
@@ -341,10 +522,9 @@ impl GameSession {
                         && self.world.cell(self.player.pose.cell).zone == *z,
                     proximity: 0.0,
                 },
-                BindingCondition::NearNpc { id, radius } => near(
-                    &mut npcs().filter(|n| &n.id == id).map(|n| (n.pose.cell, [n.pose.x, n.pose.y])),
-                    *radius,
-                ),
+                BindingCondition::NearNpc { id, radius } => {
+                    near(&mut npcs().filter(|n| &n.id == id).map(|n| (n.pose.cell, [n.pose.x, n.pose.y])), *radius)
+                }
                 BindingCondition::NearNpcRole { role, radius } => near(
                     &mut npcs().filter(|n| n.role.as_str() == role).map(|n| (n.pose.cell, [n.pose.x, n.pose.y])),
                     *radius,
@@ -353,10 +533,9 @@ impl GameSession {
                     &mut npcs().filter(|n| &n.faction == faction).map(|n| (n.pose.cell, [n.pose.x, n.pose.y])),
                     *radius,
                 ),
-                BindingCondition::NearActor { id, radius } => near(
-                    &mut actors().filter(|a| &a.id == id).map(|a| (a.pose.cell, [a.pose.x, a.pose.y])),
-                    *radius,
-                ),
+                BindingCondition::NearActor { id, radius } => {
+                    near(&mut actors().filter(|a| &a.id == id).map(|a| (a.pose.cell, [a.pose.x, a.pose.y])), *radius)
+                }
                 BindingCondition::NearActorTag { tag, radius } => near(
                     &mut actors()
                         .filter(|a| a.tag.as_deref() == Some(tag.as_str()))
@@ -374,13 +553,8 @@ impl GameSession {
         let mut defs: Vec<AudioEmitterDef> = self.audio.emitters.clone();
         if actor_emitters {
             for a in self.actors.iter().filter(|a| a.alive) {
-                let Some(sound) = self
-                    .world
-                    .meta
-                    .actors
-                    .iter()
-                    .find(|d| d.id == a.id)
-                    .and_then(|d| d.audio_asset.clone())
+                let Some(sound) =
+                    self.world.meta.actors.iter().find(|d| d.id == a.id).and_then(|d| d.audio_asset.clone())
                 else {
                     continue;
                 };
@@ -390,17 +564,18 @@ impl GameSession {
                         cell: a.pose.cell,
                         pos: [a.pose.x, a.pose.y, a.z_offset],
                         sound,
-                        gain: 1.0,
-                        radius: 8.0,
+                        ..AudioEmitterDef::default()
                     });
                 }
             }
         }
+        let listener = self.listener_pose();
         defs.iter()
             .map(|e| {
-                let at = SoundAt { kind: SoundKind::ImpactKnock, cell: e.cell, pos: [e.pos[0], e.pos[1]], gain: e.gain };
+                let at =
+                    SoundAt { kind: SoundKind::ImpactKnock, cell: e.cell, pos: [e.pos[0], e.pos[1]], gain: e.gain };
                 let cue = if (e.cell as usize) < self.world.len() {
-                    hear(&self.world, &self.player.pose, &at, AUDIO_REACH_STEPS)
+                    hear(&self.world, &listener, &at, AUDIO_REACH_STEPS)
                 } else {
                     None
                 };
@@ -409,7 +584,7 @@ impl GameSession {
                     Some(c) => (0.0, c.pan),
                     None => (0.0, 0.0),
                 };
-                EmitterFrame { id: e.id.clone(), sound: e.sound.clone(), gain, pan }
+                EmitterFrame { id: e.id.clone(), sound: e.sound.clone(), gain, pan, pitch: e.pitch }
             })
             .collect()
     }
@@ -439,7 +614,12 @@ pub fn audio_frame_inputs(sess: &GameSession, audio: &AudioEngine) -> AudioFrame
     audio_frame_inputs_for(sess, &conds, actor_emitters, &looping_clips)
 }
 
-fn audio_frame_inputs_for(sess: &GameSession, conds: &[BindingCondition], actor_emitters: bool, looping_clips: &[String]) -> AudioFrameInputs {
+fn audio_frame_inputs_for(
+    sess: &GameSession,
+    conds: &[BindingCondition],
+    actor_emitters: bool,
+    looping_clips: &[String],
+) -> AudioFrameInputs {
     let signals = if conds.is_empty() { Vec::new() } else { sess.audio_binding_signals(conds) };
     let emitters = if sess.audio.emitters.is_empty() && !actor_emitters {
         Vec::new()
@@ -452,11 +632,8 @@ fn audio_frame_inputs_for(sess: &GameSession, conds: &[BindingCondition], actor_
 /// Compute the frame inputs directly from an [`AudioCenter`] (when the caller already holds it).
 pub fn audio_frame_inputs_from_center(sess: &GameSession, ac: &AudioCenter) -> AudioFrameInputs {
     let actor = ac.palette_file().is_some_and(|p| p.actor_emitters);
-    let looping: Vec<String> = if actor {
-        ac.entries().iter().filter(|e| e.looping).map(|e| e.id.clone()).collect()
-    } else {
-        Vec::new()
-    };
+    let looping: Vec<String> =
+        if actor { ac.entries().iter().filter(|e| e.looping).map(|e| e.id.clone()).collect() } else { Vec::new() };
     audio_frame_inputs_for(sess, &ac.binding_conditions(), actor, &looping)
 }
 
@@ -467,11 +644,11 @@ pub fn apply_audio_command(ac: &mut AudioCenter, cmd: &AudioCommand) {
         AudioCommand::SetStateNow(s, f) => ac.set_music_state_now(s, *f),
         AudioCommand::SetParam(p, v) => ac.set_param(p, *v),
         AudioCommand::Stinger(s) => ac.fire_stinger(s),
-        AudioCommand::Sound { name, pan, distance, gain, spatial } => {
+        AudioCommand::Sound { name, pan, distance, gain, spatial, pitch } => {
             let known = if *spatial {
-                ac.play_event_at(name, *pan, *distance, *gain)
+                ac.play_event_at_pitched(name, *pan, *distance, *gain, *pitch)
             } else {
-                ac.play_event(name, *gain)
+                ac.play_event_pitched(name, *gain, *pitch)
             };
             if known { Ok(()) } else { Err(format!("unknown sound '{name}' (not in the palette and not a clip)")) }
         }
@@ -517,10 +694,38 @@ pub(crate) fn apply_audio_live(sess: &GameSession, ac: &mut AudioCenter, inputs:
 
 /// Apply this frame's score work for `sess` to `ac`: built-in parameters, queued commands,
 /// the frame's game events (palette sounds, score event bindings), bindings and emitters.
-/// The legacy queues (`queued_music`, `queued_sfx`, ...) are not touched here.
+/// The legacy queues (`queued_music`, `queued_sfx`, ...) are not touched here. Sounds queued by
+/// [`GameSession::register_sound`] are registered first ([`apply_pending_sounds`]).
 pub fn apply_session_score_audio(sess: &mut GameSession, ac: &mut AudioCenter, inputs: &AudioFrameInputs) {
+    apply_pending_sounds(sess, ac);
     let commands = std::mem::take(&mut sess.audio.commands);
     let events = std::mem::take(&mut sess.audio.events);
     apply_audio_live(sess, ac, inputs);
     apply_audio_queue(ac, &commands, &events);
+}
+
+/// Queue `sound` for registration, replacing a queued sound of the same slug in place, so a
+/// queue holds one entry per slug however often a game registers it before a sync.
+pub(crate) fn queue_pending_sound(queue: &mut Vec<PendingSound>, sound: PendingSound) {
+    match queue.iter_mut().find(|p| p.slug == sound.slug) {
+        Some(queued) => *queued = sound,
+        None => queue.push(sound),
+    }
+}
+
+/// Register `sounds` with `ac` in the order they were queued (refusals become runtime warnings
+/// of the Audio Center).
+pub(crate) fn register_pending_sounds(ac: &mut AudioCenter, sounds: Vec<PendingSound>) {
+    for s in sounds {
+        ac.register_sound(&s.slug, s.clip, s.bus, s.looping);
+    }
+}
+
+/// Register every sound queued by [`GameSession::register_sound`] with `ac` (and empty the
+/// queue). Called first by [`apply_session_score_audio`] and by the default
+/// [`ManifoldGame::sync_audio`](crate::ManifoldGame::sync_audio) before it plays the queued
+/// sounds; a game with its own `sync_audio` that plays sounds before calling
+/// `apply_session_score_audio` calls this first.
+pub fn apply_pending_sounds(sess: &mut GameSession, ac: &mut AudioCenter) {
+    register_pending_sounds(ac, sess.audio.take_pending_sounds());
 }

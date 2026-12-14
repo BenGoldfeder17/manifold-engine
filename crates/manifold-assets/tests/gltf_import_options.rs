@@ -4,8 +4,8 @@
 
 use manifold_assets::starter::MeshManifestEntry;
 use manifold_assets::{
-    AssetRegistry, CoordSpace, MeshAsset, MeshImportOptions, MeshNode, MeshOrigin, MeshSizing,
-    PartBuilder, catalog_io, export_glb, import_mesh_file_with_options,
+    AssetRegistry, CoordSpace, MeshAsset, MeshImportOptions, MeshNode, MeshOrigin, MeshSizing, PartBuilder, catalog_io,
+    export_glb, import_mesh_file_with_options,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -28,7 +28,14 @@ fn shell_glb() -> Vec<u8> {
     pb.add_box(lo, [lo[0] + 0.01, lo[1] + 0.01, lo[2] + 0.02], [0.8, 0.7, 0.2, 1.0], 0.4, 0.0);
     let nodes = vec![MeshNode::from_trs("root", None, [0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3])];
     let m = MeshAsset::finish_full_with_options(
-        "shell", "test", "test", CoordSpace::ManifoldZUp, nodes, vec![pb.finish()], vec![], vec![],
+        "shell",
+        "test",
+        "test",
+        CoordSpace::ManifoldZUp,
+        nodes,
+        vec![pb.finish()],
+        vec![],
+        vec![],
         MeshImportOptions::real_scale().keep_origin(),
     );
     export_glb(&m)
@@ -43,7 +50,11 @@ fn vertex_bounds(m: &MeshAsset) -> ([f32; 3], [f32; 3]) {
     let mut lo = [f32::MAX; 3];
     let mut hi = [f32::MIN; 3];
     for t in &m.rest_bvh.tris {
-        for v in [t.v0, std::array::from_fn(|k| t.v0[k] + t.e1[k]), std::array::from_fn(|k| t.v0[k] + t.e2[k])] {
+        for v in [
+            t.v0,
+            std::array::from_fn(|k| t.v0[k] + t.e1[k]),
+            std::array::from_fn(|k| t.v0[k] + t.e2[k]),
+        ] {
             for k in 0..3 {
                 lo[k] = lo[k].min(v[k]);
                 hi[k] = hi[k].max(v[k]);

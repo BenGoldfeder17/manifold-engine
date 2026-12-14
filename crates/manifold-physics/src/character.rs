@@ -6,6 +6,7 @@
 use crate::materials::surface_physics;
 use manifold_core::consts::{BODY_H, BODY_H_CROUCH, BODY_R, CELL_METERS, STEP_MAX, mat};
 use manifold_core::march::snap_to_edge;
+use manifold_core::motion::centre_crosses_no_return;
 use manifold_core::solid::{Tag, cell_boxes, edge_blocks};
 use manifold_core::topo::{V2, Xf, edge_coords, exit_edge, xf_of};
 use manifold_core::world::{CellId, EdgeKind, Pose, World};
@@ -242,11 +243,7 @@ pub fn ceiling_limit_at(world: &World, cell: CellId, p: V2, feet: f32) -> f32 {
         return 1.0e3;
     }
     let c = world.cell(cell);
-    let mut top = if c.ceil_mat == mat::SKY {
-        1.0e3
-    } else {
-        c.ceil.at(p[0], p[1])
-    };
+    let mut top = if c.ceil_mat == mat::SKY { 1.0e3 } else { c.ceil.at(p[0], p[1]) };
     let boxes = cell_boxes(c);
     for b in boxes.as_slice() {
         if p[0] >= b.lo[0]
@@ -262,14 +259,7 @@ pub fn ceiling_limit_at(world: &World, cell: CellId, p: V2, feet: f32) -> f32 {
     top
 }
 
-fn probe_3d(
-    world: &World,
-    cell: CellId,
-    q: V2,
-    feet: f32,
-    height: f32,
-    step_allow: f32,
-) -> ProbeHit {
+fn probe_3d(world: &World, cell: CellId, q: V2, feet: f32, height: f32, step_allow: f32) -> ProbeHit {
     let (mut cell, mut q, mut feet) = (cell, q, feet);
     for _ in 0..4 {
         let c = world.cell(cell);
@@ -329,14 +319,7 @@ fn cylinder_probe_3d(
         return worst;
     }
     for r in RIM_8 {
-        match probe_3d(
-            world,
-            cell,
-            [p[0] + r[0] * radius, p[1] + r[1] * radius],
-            feet,
-            height,
-            step_allow,
-        ) {
+        match probe_3d(world, cell, [p[0] + r[0] * radius, p[1] + r[1] * radius], feet, height, step_allow) {
             ProbeHit::Clear => {}
             ProbeHit::Exit(c, e) => worst = ProbeHit::Exit(c, e),
             ProbeHit::Solid => {
@@ -445,6 +428,10 @@ pub fn step_character_physics(
 
 /// Full 3D portal-aware character movement with surface material friction, ice sliding, trampoline bounce pads,
 /// wall-jumping, air double-jumping, crouch power-sliding, water buoyancy/swimming, low-G zones, and crate standing.
+///
+/// The character's centre never crosses the arrival side of a one-way portal
+/// ([`manifold_core::world::Edge::no_return`]): it stops and slides along that edge as along a
+/// wall (and can wall-jump off it), while its rim may reach through the opening.
 pub fn step_character_physics_ex(
     world: &World,
     mut pose: Pose,
@@ -454,11 +441,7 @@ pub fn step_character_physics_ex(
     dt: f32,
 ) -> CharacterStepResult {
     let dt = dt.clamp(0.0, 0.1);
-    let radius = if cmd.radius > 0.01 {
-        cmd.radius
-    } else {
-        BODY_R
-    };
+    let radius = if cmd.radius > 0.01 { cmd.radius } else { BODY_R };
     let height = if cmd.crouched { BODY_H_CROUCH } else { BODY_H };
 
     if (pose.cell as usize) >= world.len() {
@@ -504,9 +487,7 @@ pub fn step_character_physics_ex(
             phys.wall_normal = None;
         }
         // Refresh wall contact while airborne next to a solid wall
-        if let Some(wn) =
-            detect_nearby_wall_normal(world, pose.cell, [pose.x, pose.y], phys.z, radius, height)
-        {
+        if let Some(wn) = detect_nearby_wall_normal(world, pose.cell, [pose.x, pose.y], phys.z, radius, height) {
             phys.wall_normal = Some(wn);
             phys.wall_contact_timer = 0.16;
             fresh_wall = Some(wn);
@@ -636,6 +617,12 @@ pub fn step_character_physics_ex(
                 continue;
             }
             let q = [pose.x + t[0], pose.y + t[1]];
+            // The centre may not cross the arrival side of a one-way portal (as in `try_move`):
+            // the move is refused and the axis-split tries slide along the edge as along a wall.
+            if centre_crosses_no_return(world, pose.cell, q) {
+                blocked_xy = true;
+                continue;
+            }
             match cylinder_probe_3d(world, pose.cell, q, phys.z, radius, height, step_allow) {
                 ProbeHit::Clear => {
                     pose.x = q[0];
@@ -762,8 +749,7 @@ pub fn step_character_physics_ex(
             }
             phys.z = floor_z;
             if post_mat.is_bouncy && !cmd.crouched {
-                let bounce_v =
-                    (landed_impact_speed * post_mat.restitution).max(post_mat.bounce_boost);
+                let bounce_v = (landed_impact_speed * post_mat.restitution).max(post_mat.bounce_boost);
                 phys.vel[2] = bounce_v;
                 phys.grounded = false;
                 phys.double_jump_available = true;

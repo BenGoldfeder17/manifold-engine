@@ -4,8 +4,7 @@
 //! mesh instances.
 
 use manifold_assets::{
-    AssetRegistry, CoordSpace, INST_FLAG_MIRRORED, INST_FLAG_VIEWMODEL, MeshAsset, MeshGpuFrame, MeshNode,
-    PartBuilder,
+    AssetRegistry, CoordSpace, INST_FLAG_MIRRORED, INST_FLAG_VIEWMODEL, MeshAsset, MeshGpuFrame, MeshNode, PartBuilder,
 };
 use manifold_core::blueprint::LevelBlueprint;
 use manifold_core::builder::WorldBuilder;
@@ -33,6 +32,7 @@ fn actor_def(id: &str, pose: Pose, mesh: &str, tag: Option<&str>) -> ActorSpawnD
         physics: ActorPhysicsDef::default(),
         pitch: 0.0,
         roll: 0.0,
+        ..ActorSpawnDef::default()
     }
 }
 
@@ -43,7 +43,17 @@ fn assets() -> AssetRegistry {
     pb.add_box([-0.1, -0.04, 0.0], [0.6, 0.04, 0.08], [0.3, 0.3, 0.3, 1.0], 0.4, 0.0);
     pb.add_box([0.1, 0.04, 0.02], [0.3, 0.1, 0.06], [0.1, 0.6, 0.9, 1.0], 0.4, 0.0);
     let nodes = vec![MeshNode::from_trs("root", None, [0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3])];
-    let gun = MeshAsset::finish_full("test_gun", "test", "test", CoordSpace::ManifoldZUp, nodes, vec![pb.finish()], vec![], vec![], 0.06);
+    let gun = MeshAsset::finish_full(
+        "test_gun",
+        "test",
+        "test",
+        CoordSpace::ManifoldZUp,
+        nodes,
+        vec![pb.finish()],
+        vec![],
+        vec![],
+        0.06,
+    );
     reg.add_mesh(gun, false).unwrap();
     reg
 }
@@ -120,7 +130,15 @@ fn view_model_in_a_mirrored_chart_looks_the_same_on_screen() {
             for x in 0..160 {
                 let nx = ((x as f32 + 0.5) / 160.0) * 2.0 - 1.0;
                 let ny = 1.0 - ((py as f32 + 0.5) / 90.0) * 2.0;
-                let h = manifold_render::trace_primary_with_meshes(&world, &frame, &[], cam.cell, cam.pos, cam.ray(nx, ny, 16.0 / 9.0), 60.0);
+                let h = manifold_render::trace_primary_with_meshes(
+                    &world,
+                    &frame,
+                    &[],
+                    cam.cell,
+                    cam.pos,
+                    cam.ray(nx, ny, 16.0 / 9.0),
+                    60.0,
+                );
                 if let Some(m) = h.mesh.filter(|_| h.view_model) {
                     px.push((x, py, m.tri_idx - frame.instances[m.inst_idx as usize].meta[3]));
                 }
@@ -132,7 +150,8 @@ fn view_model_in_a_mirrored_chart_looks_the_same_on_screen() {
     let mirrored = shot(true);
     assert!(plain.len() > 200, "gun covers {} px", plain.len());
     // Same pixels showing the same triangles (allowing a handful of edge pixels for rounding).
-    let differ = plain.iter().filter(|p| !mirrored.contains(p)).count() + mirrored.iter().filter(|p| !plain.contains(p)).count();
+    let differ =
+        plain.iter().filter(|p| !mirrored.contains(p)).count() + mirrored.iter().filter(|p| !plain.contains(p)).count();
     assert!(differ * 100 <= plain.len(), "{differ} of {} pixels differ with a mirrored camera", plain.len());
 }
 
@@ -162,7 +181,8 @@ fn view_model_has_no_body_no_interaction_and_no_behaviour() {
 
 #[test]
 fn actor_pitch_and_roll_reach_the_mesh_instance() {
-    let tilted = ActorSpawnDef { pitch: 0.4, roll: -0.3, ..actor_def("crate", Pose::new(4, 0.5, 0.5, 0.0), "test_gun", None) };
+    let tilted =
+        ActorSpawnDef { pitch: 0.4, roll: -0.3, ..actor_def("crate", Pose::new(4, 0.5, 0.5, 0.0), "test_gun", None) };
     let upright = actor_def("crate", Pose::new(4, 0.5, 0.5, 0.0), "test_gun", None);
     let frame_of = |def: ActorSpawnDef| session(world_with(vec![def])).build_visual_entities().0;
     let (a, b) = (frame_of(tilted.clone()), frame_of(upright));

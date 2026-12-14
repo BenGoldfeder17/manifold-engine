@@ -54,8 +54,7 @@ pub struct PlaylistFile {
 impl PlaylistFile {
     /// The built-in 10-level showcase campaign written by `bake-assets`.
     pub fn builtin() -> Self {
-        toml::from_str(crate::starter::default_level_playlist_toml())
-            .expect("built-in level playlist must parse")
+        toml::from_str(crate::starter::default_level_playlist_toml()).expect("built-in level playlist must parse")
     }
 
     /// Insert `entry`, or replace the entry that has the same id (keeping its position).
@@ -221,8 +220,7 @@ mod tests {
         crate::forge::create_level_asset(&tmp, "first_arena", "hybrid", "physics", false).unwrap();
         // 2. Second level, then the first one again (must upsert, not duplicate).
         crate::forge::create_level_asset(&tmp, "second_arena", "euclidean", "zen", false).unwrap();
-        crate::forge::create_level_asset(&tmp, "first_arena", "non_euclidean", "arctic", false)
-            .unwrap();
+        crate::forge::create_level_asset(&tmp, "first_arena", "non_euclidean", "arctic", false).unwrap();
 
         let raw = fs::read_to_string(tmp.join(PLAYLIST_REL)).unwrap();
         let parsed: GameplayLevelPlaylistManifest =
@@ -255,10 +253,7 @@ mod tests {
         assert_eq!(fs::read_to_string(tmp.join(MANIFEST_REL)).unwrap(), "this is = = not toml");
         assert_eq!(fs::read_to_string(tmp.join(AUDIO_CENTER_REL)).unwrap(), "entries = 3");
         assert!(crate::forge::create_level_asset(&tmp, "lvl", "hybrid", "scifi", false).is_err());
-        assert_eq!(
-            fs::read_to_string(tmp.join(PLAYLIST_REL)).unwrap(),
-            "[[levels]]\nid = \"x\"\n"
-        );
+        assert_eq!(fs::read_to_string(tmp.join(PLAYLIST_REL)).unwrap(), "[[levels]]\nid = \"x\"\n");
         let _ = fs::remove_dir_all(&tmp);
     }
 }

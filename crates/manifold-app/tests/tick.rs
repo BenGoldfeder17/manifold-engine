@@ -75,11 +75,7 @@ impl ManifoldGame for Recorder {
 fn before_step_rewrites_the_input_the_session_sees() {
     let mut game = Recorder::new();
     let yaw0 = game.session.player.pose.yaw;
-    let input = PlayerInput {
-        look_yaw_delta: 0.0,
-        ..PlayerInput::default()
-    }
-    .with_ability(0);
+    let input = PlayerInput { look_yaw_delta: 0.0, ..PlayerInput::default() }.with_ability(0);
     assert!(!PlayerInput::default().with_ability(99).abilities.contains(&true), "slots past the last are ignored");
     tick_game(&mut game, input, 1.0 / 60.0);
     let turned = (game.session.player.pose.yaw - yaw0).abs();
@@ -125,10 +121,7 @@ fn scripted_frames_get_the_frame_index_and_see_level_switches() {
             scripted.push(frame);
             // Stage the scene: the script can edit the session directly.
             g.session.hud.objective_text = format!("frame {frame}");
-            PlayerInput {
-                jump: frame == 0,
-                ..PlayerInput::default()
-            }
+            PlayerInput { jump: frame == 0, ..PlayerInput::default() }
         },
         |g, frame, _out, level_changed| {
             assert_eq!(g.session.hud.objective_text, format!("frame {frame}"));

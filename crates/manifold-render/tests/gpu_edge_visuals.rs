@@ -6,8 +6,7 @@ use manifold_core::consts::EYE;
 use manifold_core::gpu::{LightBake, pack_cells};
 use manifold_core::view::Camera;
 use manifold_render::{
-    BackendPreference, FrameScene, GpuContext, RayQuality, RenderConfig, Renderer, UpscaleMode,
-    create_headless_context,
+    BackendPreference, FrameScene, GpuContext, RayQuality, RenderConfig, Renderer, UpscaleMode, create_headless_context,
 };
 
 const W: u32 = 320;
@@ -70,23 +69,11 @@ kind = "wall"
 }
 
 fn render(ctx: &GpuContext, quality: RayQuality, src: &str) -> Vec<u8> {
-    let world = LevelBlueprint::from_toml_str(src)
-        .and_then(|b| b.compile())
-        .expect("test blueprint compiles");
+    let world = LevelBlueprint::from_toml_str(src).and_then(|b| b.compile()).expect("test blueprint compiles");
     let cells = pack_cells(&world, &LightBake::flat(world.len(), 0.35));
-    let cfg = RenderConfig {
-        quality,
-        upscale_mode: UpscaleMode::Bilinear,
-        output_size: (W, H),
-        ..RenderConfig::default()
-    };
-    let mut r = Renderer::new(
-        &ctx.device,
-        &ctx.queue,
-        &ctx.info,
-        wgpu::TextureFormat::Rgba8Unorm,
-        cfg,
-    );
+    let cfg =
+        RenderConfig { quality, upscale_mode: UpscaleMode::Bilinear, output_size: (W, H), ..RenderConfig::default() };
+    let mut r = Renderer::new(&ctx.device, &ctx.queue, &ctx.info, wgpu::TextureFormat::Rgba8Unorm, cfg);
     r.upload_cells(&ctx.device, &ctx.queue, &cells);
     let sp = world.meta.spawn;
     let camera = Camera {
@@ -97,13 +84,8 @@ fn render(ctx: &GpuContext, quality: RayQuality, src: &str) -> Vec<u8> {
         fov_y: 64.0_f32.to_radians(),
         ..Camera::default()
     };
-    let scene = FrameScene {
-        world: Some(&world),
-        camera,
-        fog_density: 0.0,
-        reset_history: true,
-        ..FrameScene::default()
-    };
+    let scene =
+        FrameScene { world: Some(&world), camera, fog_density: 0.0, reset_history: true, ..FrameScene::default() };
     r.render_to_rgba8(&ctx.device, &ctx.queue, &scene).0
 }
 
@@ -147,10 +129,7 @@ fn frame_tint_and_wall_material_change_only_their_edge() {
     let tint_px = changed(&plain, &tinted, 24);
     assert!(tint_px.len() > 100, "frame band should be visible ({} px changed)", tint_px.len());
     for &(x, y) in &tint_px {
-        assert!(
-            (W * 2 / 5..=W * 3 / 5).contains(&x),
-            "tint changed a pixel outside the doorway at ({x},{y})"
-        );
+        assert!((W * 2 / 5..=W * 3 / 5).contains(&x), "tint changed a pixel outside the doorway at ({x},{y})");
         let (p, q) = (px(&plain, x, y), px(&tinted, x, y));
         let dr = q[0] as i32 - p[0] as i32;
         let db = q[2] as i32 - p[2] as i32;
@@ -165,10 +144,7 @@ fn frame_tint_and_wall_material_change_only_their_edge() {
     // side wall) changes; the left part of the view is identical.
     let mat_px = changed(&plain, &brick, 24);
     assert!(mat_px.len() > 500, "brick wall should be visible ({} px changed)", mat_px.len());
-    assert!(
-        mat_px.iter().all(|&(x, _)| x > W / 2),
-        "wall material leaked to the left half of the view"
-    );
+    assert!(mat_px.iter().all(|&(x, _)| x > W / 2), "wall material leaked to the left half of the view");
     assert_eq!(px(&plain, W / 10, H / 2), px(&brick, W / 10, H / 2));
 
     // With reflections (`High`) the glowing frame also shows up in the glossy side walls,
@@ -176,9 +152,7 @@ fn frame_tint_and_wall_material_change_only_their_edge() {
     let high = RayQuality::High;
     let plain_h = render(&ctx, high, &blueprint("", ""));
     let tinted_h = render(&ctx, high, &blueprint(tint, ""));
-    let reflected = changed(&plain_h, &tinted_h, 12)
-        .into_iter()
-        .filter(|&(x, _)| !(W / 4..=W * 3 / 4).contains(&x))
-        .count();
+    let reflected =
+        changed(&plain_h, &tinted_h, 12).into_iter().filter(|&(x, _)| !(W / 4..=W * 3 / 4).contains(&x)).count();
     assert!(reflected > 20, "tint not visible in reflections ({reflected} px)");
 }

@@ -55,12 +55,7 @@ pub struct Xf {
 }
 
 impl Xf {
-    pub const IDENTITY: Xf = Xf {
-        m: [[1.0, 0.0], [0.0, 1.0]],
-        t: [0.0, 0.0],
-        dz: 0.0,
-        mirror: false,
-    };
+    pub const IDENTITY: Xf = Xf { m: [[1.0, 0.0], [0.0, 1.0]], t: [0.0, 0.0], dz: 0.0, mirror: false };
 
     pub fn point(&self, p: V2) -> V2 {
         [
@@ -95,22 +90,11 @@ impl Xf {
     pub fn then(&self, next: &Xf) -> Xf {
         let (a, b) = (&self.m, &next.m);
         let m = [
-            [
-                b[0][0] * a[0][0] + b[0][1] * a[1][0],
-                b[0][0] * a[0][1] + b[0][1] * a[1][1],
-            ],
-            [
-                b[1][0] * a[0][0] + b[1][1] * a[1][0],
-                b[1][0] * a[0][1] + b[1][1] * a[1][1],
-            ],
+            [b[0][0] * a[0][0] + b[0][1] * a[1][0], b[0][0] * a[0][1] + b[0][1] * a[1][1]],
+            [b[1][0] * a[0][0] + b[1][1] * a[1][0], b[1][0] * a[0][1] + b[1][1] * a[1][1]],
         ];
         let t = next.point(self.t);
-        Xf {
-            m,
-            t,
-            dz: self.dz + next.dz,
-            mirror: self.mirror ^ next.mirror,
-        }
+        Xf { m, t, dz: self.dz + next.dz, mirror: self.mirror ^ next.mirror }
     }
 
     /// Exact inverse transform (`m` is orthogonal so `m^-1 == m^T`).
@@ -120,12 +104,7 @@ impl Xf {
             -(m[0][0] * self.t[0] + m[0][1] * self.t[1]),
             -(m[1][0] * self.t[0] + m[1][1] * self.t[1]),
         ];
-        Xf {
-            m,
-            t,
-            dz: -self.dz,
-            mirror: self.mirror,
-        }
+        Xf { m, t, dz: -self.dz, mirror: self.mirror }
     }
 
     /// True if the linear matrix is the identity (pure Euclidean translation, no rotation or reflection).
@@ -141,37 +120,15 @@ impl Xf {
 /// Frame transition when crossing edge `e` of a source cell into `to_edge` of the target cell.
 pub fn edge_xf(e: u8, to_edge: u8, flip: bool, dz: f32) -> Xf {
     let (n, t, a) = (EDGE_N[e as usize], EDGE_T[e as usize], EDGE_A[e as usize]);
-    let (n2, t2, a2) = (
-        EDGE_N[to_edge as usize],
-        EDGE_T[to_edge as usize],
-        EDGE_A[to_edge as usize],
-    );
+    let (n2, t2, a2) = (EDGE_N[to_edge as usize], EDGE_T[to_edge as usize], EDGE_A[to_edge as usize]);
     let s = if flip { 1.0 } else { -1.0 };
     let m = [
-        [
-            -n2[0] * n[0] + s * t2[0] * t[0],
-            -n2[0] * n[1] + s * t2[0] * t[1],
-        ],
-        [
-            -n2[1] * n[0] + s * t2[1] * t[0],
-            -n2[1] * n[1] + s * t2[1] * t[1],
-        ],
+        [-n2[0] * n[0] + s * t2[0] * t[0], -n2[0] * n[1] + s * t2[0] * t[1]],
+        [-n2[1] * n[0] + s * t2[1] * t[0], -n2[1] * n[1] + s * t2[1] * t[1]],
     ];
-    let c = if flip {
-        a2
-    } else {
-        [a2[0] + t2[0], a2[1] + t2[1]]
-    };
-    let la = [
-        m[0][0] * a[0] + m[0][1] * a[1],
-        m[1][0] * a[0] + m[1][1] * a[1],
-    ];
-    Xf {
-        m,
-        t: [c[0] - la[0], c[1] - la[1]],
-        dz,
-        mirror: flip,
-    }
+    let c = if flip { a2 } else { [a2[0] + t2[0], a2[1] + t2[1]] };
+    let la = [m[0][0] * a[0] + m[0][1] * a[1], m[1][0] * a[0] + m[1][1] * a[1]];
+    Xf { m, t: [c[0] - la[0], c[1] - la[1]], dz, mirror: flip }
 }
 
 pub fn xf_of(e: u8, edge: &Edge) -> Xf {
@@ -204,14 +161,8 @@ pub fn locate(world: &World, cell: CellId, p: V2) -> Option<Located> {
     if !p[0].is_finite() || !p[1].is_finite() || (cell as usize) >= world.len() {
         return None;
     }
-    let max_steps = ((p[0].abs() + p[1].abs()).ceil() as usize)
-        .saturating_add(16)
-        .min(4096);
-    let mut out = Located {
-        cell,
-        p,
-        xf: Xf::IDENTITY,
-    };
+    let max_steps = ((p[0].abs() + p[1].abs()).ceil() as usize).saturating_add(16).min(4096);
+    let mut out = Located { cell, p, xf: Xf::IDENTITY };
     for _ in 0..max_steps {
         let Some(e) = exit_edge(out.p) else {
             return Some(out);
@@ -265,13 +216,7 @@ pub fn unfold(
     if (root as usize) >= world.len() || max_cells == 0 {
         return Vec::new();
     }
-    let mut out = vec![Unfolded {
-        cell: root,
-        to_root: Xf::IDENTITY,
-        depth: 0,
-        parent: u32::MAX,
-        via_edge: 0,
-    }];
+    let mut out = vec![Unfolded { cell: root, to_root: Xf::IDENTITY, depth: 0, parent: u32::MAX, via_edge: 0 }];
     let mut seen = HashSet::new();
     seen.insert(root);
     let mut head = 0;
@@ -287,13 +232,7 @@ pub fn unfold(
                 continue;
             }
             let to_root = xf_of(e, edge).inverse().then(&cur.to_root);
-            out.push(Unfolded {
-                cell: edge.to,
-                to_root,
-                depth: cur.depth + 1,
-                parent: head as u32 - 1,
-                via_edge: e,
-            });
+            out.push(Unfolded { cell: edge.to, to_root, depth: cur.depth + 1, parent: head as u32 - 1, via_edge: e });
             if out.len() >= max_cells {
                 break;
             }
@@ -326,13 +265,7 @@ pub fn unfold_all(
             x.mirror,
         )
     };
-    let mut out = vec![Unfolded {
-        cell: root,
-        to_root: Xf::IDENTITY,
-        depth: 0,
-        parent: u32::MAX,
-        via_edge: 0,
-    }];
+    let mut out = vec![Unfolded { cell: root, to_root: Xf::IDENTITY, depth: 0, parent: u32::MAX, via_edge: 0 }];
     let mut seen = HashSet::new();
     seen.insert(key(root, &Xf::IDENTITY));
     let mut head = 0;
@@ -351,19 +284,88 @@ pub fn unfold_all(
             if !seen.insert(key(edge.to, &to_root)) {
                 continue;
             }
-            out.push(Unfolded {
-                cell: edge.to,
-                to_root,
-                depth: cur.depth + 1,
-                parent: head as u32 - 1,
-                via_edge: e,
-            });
+            out.push(Unfolded { cell: edge.to, to_root, depth: cur.depth + 1, parent: head as u32 - 1, via_edge: e });
             if out.len() >= max_cells {
                 break;
             }
         }
     }
     out
+}
+
+/// Like [`unfold_all`], but a cell is expanded only while the closest point of its unit square,
+/// in `root`'s chart, lies within `max_dist` of `from` (a point in `root`). At most `max_cells`
+/// entries. Cost grows with the area within `max_dist`, not with portal steps.
+///
+/// Breadth-first by portal steps, so when `max_cells` truncates the flood the cells most steps
+/// away are the ones left out. Empty when `root` is not a cell, `max_cells` is 0, `from` is not
+/// finite, or `root`'s own square is farther than `max_dist` (a NaN or negative `max_dist`).
+pub fn unfold_within(
+    world: &World,
+    root: CellId,
+    from: [f32; 2],
+    max_dist: f32,
+    max_cells: usize,
+    pass: impl Fn(&Edge) -> bool,
+) -> Vec<Unfolded> {
+    let square_dist = |x: &Xf| square_distance(x, from);
+    if (root as usize) >= world.len()
+        || max_cells == 0
+        || !from[0].is_finite()
+        || !from[1].is_finite()
+        || max_dist.is_nan()
+        || square_dist(&Xf::IDENTITY) > max_dist
+    {
+        return Vec::new();
+    }
+    let mut out = vec![Unfolded { cell: root, to_root: Xf::IDENTITY, depth: 0, parent: u32::MAX, via_edge: 0 }];
+    let mut seen = HashSet::new();
+    seen.insert(image_key(root, &Xf::IDENTITY));
+    let mut head = 0;
+    while head < out.len() && out.len() < max_cells {
+        let cur = out[head];
+        head += 1;
+        for e in 0..4u8 {
+            let edge = &world.cell(cur.cell).edges[e as usize];
+            if !pass(edge) {
+                continue;
+            }
+            let to_root = xf_of(e, edge).inverse().then(&cur.to_root);
+            if square_dist(&to_root) > max_dist || !seen.insert(image_key(edge.to, &to_root)) {
+                continue;
+            }
+            out.push(Unfolded { cell: edge.to, to_root, depth: cur.depth + 1, parent: head as u32 - 1, via_edge: e });
+            if out.len() >= max_cells {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Distance from `from` to the cell square `[0, 1]^2` placed in a root chart by `x`. `x` is
+/// rigid, so this is the distance from `from`, taken into the cell's own chart, to `[0, 1]^2`.
+pub(crate) fn square_distance(x: &Xf, from: V2) -> f32 {
+    let q = x.inverse().point(from);
+    let dx = (-q[0]).max(q[0] - 1.0).max(0.0);
+    let dy = (-q[1]).max(q[1] - 1.0).max(0.0);
+    (dx * dx + dy * dy).sqrt()
+}
+
+/// Dedupe key of one appearance of `cell` placed in a root chart by `x` (the same key as
+/// [`unfold_all`]'s): the cell, its centre to 0.01 cells, its height shift, its orientation.
+pub(crate) fn image_key(cell: CellId, x: &Xf) -> (CellId, i64, i64, i64, i8, i8, bool) {
+    let c = x.point([0.5, 0.5]);
+    let u = x.dir([1.0, 0.0]);
+    (
+        cell,
+        (c[0] * 100.0).round() as i64,
+        (c[1] * 100.0).round() as i64,
+        (x.dz * 100.0).round() as i64,
+        (u[0] * 2.0).round() as i8,
+        (u[1] * 2.0).round() as i8,
+        x.mirror,
+    )
 }
 
 /// Graph step distance from `root` to every cell (`u32::MAX` if unreachable).
@@ -536,24 +538,14 @@ impl EuclideanEmbedding {
             }
         }
 
-        Self {
-            root,
-            unit_meters: world.meta.unit_meters.max(0.01),
-            cell_to_root,
-            columns,
-            is_strictly_euclidean,
-        }
+        Self { root, unit_meters: world.meta.unit_meters.max(0.01), cell_to_root, columns, is_strictly_euclidean }
     }
 
     /// Convert a [`Pose`] + local height `z` into global Euclidean meters `[X, Y, Z]`.
     pub fn pose_to_meters(&self, pose: &Pose, local_z: f32) -> Option<[f32; 3]> {
         let xf = (*self.cell_to_root.get(pose.cell as usize)?)?;
         let p = xf.point3([pose.x, pose.y, local_z]);
-        Some([
-            p[0] * self.unit_meters,
-            p[1] * self.unit_meters,
-            p[2] * self.unit_meters,
-        ])
+        Some([p[0] * self.unit_meters, p[1] * self.unit_meters, p[2] * self.unit_meters])
     }
 
     /// Convert global Euclidean meters `[X, Y, Z]` + heading `yaw` into a Manifold [`Pose`].
@@ -597,13 +589,7 @@ impl EuclideanEmbedding {
             });
         }
         let loc = locate(world, self.root, [cx, cy])?;
-        Some(Pose {
-            cell: loc.cell,
-            x: loc.p[0],
-            y: loc.p[1],
-            yaw: loc.xf.yaw(yaw),
-            mirror: loc.xf.mirror,
-        })
+        Some(Pose { cell: loc.cell, x: loc.p[0], y: loc.p[1], yaw: loc.xf.yaw(yaw), mirror: loc.xf.mirror })
     }
 
     pub fn cell_transform_to_root(&self, cell: CellId) -> Option<Xf> {
@@ -632,8 +618,5 @@ pub fn find_relative_xf(world: &World, from_cell: CellId, to_cell: CellId, max_d
         return Some(Xf::IDENTITY);
     }
     let unfolded = unfold(world, to_cell, max_depth, 512, pass_sight);
-    unfolded
-        .into_iter()
-        .find(|u| u.cell == from_cell)
-        .map(|u| u.to_root)
+    unfolded.into_iter().find(|u| u.cell == from_cell).map(|u| u.to_root)
 }

@@ -7,9 +7,8 @@
 
 use crate::bvh::{BuiltBvh, GpuMeshTri, MESH_TEX_SIZE, NO_MESH_TEX, build_bvh};
 use crate::math::{
-    MAT4_IDENTITY, Mat4, QUAT_IDENTITY, Quat, cross3, lerp3, mat4_from_trs, mat4_mul,
-    mat4_transform_point, normalize3, oct_encode_snorm16, pack_rgba_f32, pack_rough_emit,
-    pack_tri_material, quat_normalize, quat_slerp, sub3,
+    MAT4_IDENTITY, Mat4, QUAT_IDENTITY, Quat, cross3, lerp3, mat4_from_trs, mat4_mul, mat4_transform_point, normalize3,
+    oct_encode_snorm16, pack_rgba_f32, pack_rough_emit, pack_tri_material, quat_normalize, quat_slerp, sub3,
 };
 use crate::mesh_texture::{LARGE_MESH_TEX_BYTES, MESH_TEX_LARGE_BIT, is_large_layer};
 use std::f32::consts::{PI, TAU};
@@ -17,8 +16,8 @@ use std::f32::consts::{PI, TAU};
 pub use crate::gltf_export::export_glb;
 pub use crate::gltf_import::{
     ImportLimits, load_gltf_bytes, load_gltf_bytes_with_limits, load_gltf_bytes_with_options,
-    load_gltf_bytes_with_options_and_limits, load_gltf_from_bytes, load_gltf_from_path,
-    load_gltf_path, load_gltf_path_with_options,
+    load_gltf_bytes_with_options_and_limits, load_gltf_from_bytes, load_gltf_from_path, load_gltf_path,
+    load_gltf_path_with_options,
 };
 
 /// Size in bytes of one `256x256` RGBA8 mesh texture layer.
@@ -93,6 +92,22 @@ impl MeshImportOptions {
     pub fn keep_origin(mut self) -> Self {
         self.origin = MeshOrigin::Authored;
         self
+    }
+
+    /// Options from the `assets.toml` / recipe keys: `scale` wins, then `real_scale`, otherwise
+    /// `TargetHeight(height)`; `keep_origin` keeps the authored origin. `height` must already be
+    /// resolved (each caller keeps its own fallback: the manifest uses `fallback_height`, recipes
+    /// clamp to 4 cells). A `scale` that is not a finite positive number is ignored here; recipes
+    /// reject it before calling. The texture size is the default; callers set theirs with
+    /// [`MeshImportOptions::with_texture_size`].
+    pub fn from_keys(scale: Option<f32>, real_scale: bool, height: f32, keep_origin: bool) -> Self {
+        let sizing = match scale {
+            Some(k) if k.is_finite() && k > 0.0 => MeshSizing::Scale(k),
+            _ if real_scale => MeshSizing::RealScale,
+            _ => MeshSizing::TargetHeight(height),
+        };
+        let origin = if keep_origin { MeshOrigin::Authored } else { MeshOrigin::Grounded };
+        Self { sizing, origin, texture_size: MESH_TEX_SIZE }
     }
 
     /// The same options with base-colour images kept at `size` (`256` or `1024`).
@@ -200,6 +215,13 @@ impl AnimationClip {
     fn is_playable(&self) -> bool {
         !self.channels.is_empty() && self.duration > 1.0e-5
     }
+
+    /// `time_secs` wrapped to the clip's duration (0 when that is not finite): the time a pose of
+    /// this clip is sampled at.
+    fn wrapped_time(&self, time_secs: f32) -> f32 {
+        let t = time_secs.rem_euclid(self.duration);
+        if t.is_finite() { t } else { 0.0 }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -221,15 +243,7 @@ impl MeshNode {
         rotation: Quat,
         scale: [f32; 3],
     ) -> Self {
-        Self {
-            name: name.into(),
-            parent,
-            children: Vec::new(),
-            base_matrix: None,
-            translation,
-            rotation,
-            scale,
-        }
+        Self { name: name.into(), parent, children: Vec::new(), base_matrix: None, translation, rotation, scale }
     }
 }
 
@@ -329,16 +343,7 @@ impl MeshAsset {
         animation: Option<AnimationClip>,
         target_height: f32,
     ) -> Self {
-        Self::finish_with_meta(
-            id,
-            "general",
-            "3D Mesh Asset",
-            coord_space,
-            nodes,
-            parts,
-            animation,
-            target_height,
-        )
+        Self::finish_with_meta(id, "general", "3D Mesh Asset", coord_space, nodes, parts, animation, target_height)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -458,12 +463,7 @@ impl MeshAsset {
                 _ => 0.0,
             },
             import: options,
-            rest_bvh: BuiltBvh {
-                nodes: Vec::new(),
-                tris: Vec::new(),
-                aabb_min: [0.0; 3],
-                aabb_max: [0.0; 3],
-            },
+            rest_bvh: BuiltBvh { nodes: Vec::new(), tris: Vec::new(), aabb_min: [0.0; 3], aabb_max: [0.0; 3] },
         };
 
         if let Some((lo, hi)) = tmp.raw_bounds_over_animation() {
@@ -472,7 +472,7 @@ impl MeshAsset {
             tmp.norm_scale = match options.sizing {
                 MeshSizing::TargetHeight(h) => {
                     let target = valid_target_height(h);
-                    if !(ext_max > 1.0e-9) || !ext_max.is_finite() {
+                    if ext_max <= 1.0e-9 || !ext_max.is_finite() {
                         1.0
                     } else if ext[2] < ext_max * 1.0e-3 {
                         target / ext_max
@@ -482,7 +482,11 @@ impl MeshAsset {
                 }
                 MeshSizing::RealScale => 1.0 / manifold_core::consts::CELL_METERS,
                 MeshSizing::Scale(k) => {
-                    if k.is_finite() && k > 0.0 { k } else { 1.0 }
+                    if k.is_finite() && k > 0.0 {
+                        k
+                    } else {
+                        1.0
+                    }
                 }
             };
             tmp.norm_offset = match options.origin {
@@ -609,11 +613,31 @@ impl MeshAsset {
     /// Posed BVH of clip `clip` at `time_secs` (wrapped to the clip duration). A clip index that
     /// does not exist, or a mesh without animation, gives the rest pose.
     pub fn pose_bvh_clip(&self, clip: usize, time_secs: f32) -> BuiltBvh {
-        let playable = self.animations.get(clip).is_some_and(|c| c.is_playable());
-        if !playable && !self.rest_bvh.nodes.is_empty() && !self.is_animated() {
-            return self.rest_bvh.clone();
+        if let Some(rest) = self.rest_bvh_ref() {
+            return rest.clone();
         }
         build_bvh(&self.posed_triangles(clip, time_secs))
+    }
+
+    /// The cached rest-pose BVH when this mesh has no playable animation (what
+    /// [`MeshAsset::pose_bvh_clip`] clones in that case); `None` for animated meshes and for a
+    /// mesh whose rest BVH is empty.
+    pub fn rest_bvh_ref(&self) -> Option<&BuiltBvh> {
+        (!self.rest_bvh.nodes.is_empty() && !self.is_animated()).then_some(&self.rest_bvh)
+    }
+
+    /// Key of the pose [`MeshAsset::pose_bvh_clip`] gives for `clip` at `time_secs`: equal keys
+    /// give the same BVH. `(u32::MAX, 0)` for a mesh without animation; `(u32::MAX - 1, 0)` for a
+    /// clip the mesh does not have or cannot play (the rest pose, whatever the time); otherwise
+    /// the clip and the bits of the wrapped time (exact, so no two different poses share a key).
+    pub(crate) fn pose_key(&self, clip: usize, time_secs: f32) -> (u32, u32) {
+        if !self.is_animated() {
+            return (u32::MAX, 0);
+        }
+        match self.animations.get(clip).filter(|c| c.is_playable()) {
+            Some(c) => (clip as u32, c.wrapped_time(time_secs).to_bits()),
+            None => (u32::MAX - 1, 0),
+        }
     }
 
     /// Normalised posed triangles of clip `clip` at `time_secs`, in the mesh's own order (before
@@ -644,8 +668,7 @@ impl MeshAsset {
         if let Some(clip) = clip.and_then(|c| self.animations.get(c))
             && clip.is_playable()
         {
-            let t = time_secs.rem_euclid(clip.duration);
-            let t = if t.is_finite() { t } else { 0.0 };
+            let t = clip.wrapped_time(time_secs);
             for ch in &clip.channels {
                 if ch.node_idx >= self.nodes.len() || !ch.is_well_formed() {
                     continue;
@@ -668,8 +691,7 @@ impl MeshAsset {
 
         let mut world = vec![MAT4_IDENTITY; self.nodes.len()];
         // Iterative depth-first walk (hostile files can nest nodes very deeply).
-        let mut stack: Vec<(usize, Mat4)> =
-            self.roots.iter().rev().map(|&r| (r, MAT4_IDENTITY)).collect();
+        let mut stack: Vec<(usize, Mat4)> = self.roots.iter().rev().map(|&r| (r, MAT4_IDENTITY)).collect();
         let mut visited = vec![false; self.nodes.len()];
         while let Some((idx, parent)) = stack.pop() {
             if idx >= self.nodes.len() || visited[idx] {
@@ -796,9 +818,7 @@ impl MeshAsset {
 /// Times used to size a model over clip `clip`: every keyframe time plus uniform samples.
 fn clip_sample_times(clip: &AnimationClip) -> Vec<f32> {
     let d = clip.duration;
-    let mut ts: Vec<f32> = (0..=BOUNDS_UNIFORM_SAMPLES)
-        .map(|i| d * i as f32 / BOUNDS_UNIFORM_SAMPLES as f32)
-        .collect();
+    let mut ts: Vec<f32> = (0..=BOUNDS_UNIFORM_SAMPLES).map(|i| d * i as f32 / BOUNDS_UNIFORM_SAMPLES as f32).collect();
     for ch in &clip.channels {
         ts.extend(ch.times.iter().copied().filter(|t| t.is_finite() && *t >= 0.0 && *t <= d));
     }
@@ -818,11 +838,11 @@ fn normal_matrix(m: &Mat4) -> [[f32; 3]; 3] {
     // a[r][c] = element at row r, column c.
     let a = |r: usize, c: usize| m[c][r];
     let mut out = [[0.0f32; 3]; 3];
-    for r in 0..3 {
-        for c in 0..3 {
+    for (r, row) in out.iter_mut().enumerate() {
+        for (c, v) in row.iter_mut().enumerate() {
             let (r1, r2) = ((r + 1) % 3, (r + 2) % 3);
             let (c1, c2) = ((c + 1) % 3, (c + 2) % 3);
-            out[r][c] = a(r1, c1) * a(r2, c2) - a(r1, c2) * a(r2, c1);
+            *v = a(r1, c1) * a(r2, c2) - a(r1, c2) * a(r2, c1);
         }
     }
     out
@@ -848,20 +868,13 @@ fn key_cursor(times: &[f32], t: f32) -> (usize, usize, f32, f32) {
     let k0 = times.partition_point(|&kt| kt <= t).saturating_sub(1).min(last);
     let k1 = (k0 + 1).min(last);
     let dt = times[k1] - times[k0];
-    if !(dt > 1.0e-9) {
+    if dt.is_nan() || dt <= 1.0e-9 {
         return (k1, k1, 0.0, 0.0);
     }
     (k0, k1, ((t - times[k0]) / dt).clamp(0.0, 1.0), dt)
 }
 
-fn hermite<const N: usize>(
-    p0: [f32; N],
-    m0: [f32; N],
-    p1: [f32; N],
-    m1: [f32; N],
-    s: f32,
-    dt: f32,
-) -> [f32; N] {
+fn hermite<const N: usize>(p0: [f32; N], m0: [f32; N], p1: [f32; N], m1: [f32; N], s: f32, dt: f32) -> [f32; N] {
     let s2 = s * s;
     let s3 = s2 * s;
     let h00 = 2.0 * s3 - 3.0 * s2 + 1.0;
@@ -958,7 +971,15 @@ impl PartBuilder {
         self.tris.len()
     }
 
-    fn push_tri(&mut self, pts: [[f32; 3]; 3], uvs: [[f32; 2]; 3], normal: [f32; 3], color: [f32; 4], rough: f32, emit: f32) {
+    fn push_tri(
+        &mut self,
+        pts: [[f32; 3]; 3],
+        uvs: [[f32; 2]; 3],
+        normal: [f32; 3],
+        color: [f32; 4],
+        rough: f32,
+        emit: f32,
+    ) {
         let base = self.vertices.len() as u32;
         for i in 0..3 {
             self.vertices.push(MeshVertex { pos: pts[i], normal, uv: uvs[i], color });
@@ -988,14 +1009,7 @@ impl PartBuilder {
         self.push_tri([quad[0], quad[2], quad[3]], [uvs[0], uvs[2], uvs[3]], normal, color, rough, emit);
     }
 
-    pub fn add_quad(
-        &mut self,
-        quad: [[f32; 3]; 4],
-        normal: [f32; 3],
-        color: [f32; 4],
-        rough: f32,
-        emit: f32,
-    ) {
+    pub fn add_quad(&mut self, quad: [[f32; 3]; 4], normal: [f32; 3], color: [f32; 4], rough: f32, emit: f32) {
         self.add_quad_uv(quad, [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], normal, color, rough, emit);
     }
 
@@ -1012,14 +1026,7 @@ impl PartBuilder {
         self.push_tri(pts, uvs, normal, color, rough, emit);
     }
 
-    pub fn add_tri(
-        &mut self,
-        pts: [[f32; 3]; 3],
-        normal: [f32; 3],
-        color: [f32; 4],
-        rough: f32,
-        emit: f32,
-    ) {
+    pub fn add_tri(&mut self, pts: [[f32; 3]; 3], normal: [f32; 3], color: [f32; 4], rough: f32, emit: f32) {
         self.push_tri(pts, [[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]], normal, color, rough, emit);
     }
 
@@ -1192,8 +1199,22 @@ impl PartBuilder {
                 rough,
                 emit,
             );
-            self.add_tri_uv([[x1, cy, cz], p01, p11], [[0.5, 0.5], cap(c0, s0), cap(c1, s1)], [1.0, 0.0, 0.0], color, rough, emit);
-            self.add_tri_uv([[x0, cy, cz], p10, p00], [[0.5, 0.5], cap(c1, s1), cap(c0, s0)], [-1.0, 0.0, 0.0], color, rough, emit);
+            self.add_tri_uv(
+                [[x1, cy, cz], p01, p11],
+                [[0.5, 0.5], cap(c0, s0), cap(c1, s1)],
+                [1.0, 0.0, 0.0],
+                color,
+                rough,
+                emit,
+            );
+            self.add_tri_uv(
+                [[x0, cy, cz], p10, p00],
+                [[0.5, 0.5], cap(c1, s1), cap(c0, s0)],
+                [-1.0, 0.0, 0.0],
+                color,
+                rough,
+                emit,
+            );
         }
     }
 
@@ -1225,14 +1246,7 @@ impl PartBuilder {
 
                 let pt = |sv: f32, cv: f32, su: f32, cu: f32| -> ([f32; 3], [f32; 3]) {
                     let n = [sv * cu, sv * su, cv];
-                    (
-                        [
-                            center[0] + radius * n[0],
-                            center[1] + radius * n[1],
-                            center[2] + radius * n[2],
-                        ],
-                        n,
-                    )
+                    ([center[0] + radius * n[0], center[1] + radius * n[1], center[2] + radius * n[2]], n)
                 };
                 let (p00, n00) = pt(sv0, cv0, su0, cu0);
                 let (p10, _) = pt(sv0, cv0, su1, cu1);
@@ -1278,10 +1292,7 @@ impl PartBuilder {
                 let pt = |sa: f32, ca: f32, b: f32| -> ([f32; 3], [f32; 3]) {
                     let (sb, cb) = b.sin_cos();
                     let rad = major_r + minor_r * cb;
-                    (
-                        [center[0] + rad * ca, center[1] + rad * sa, center[2] + minor_r * sb],
-                        [cb * ca, cb * sa, sb],
-                    )
+                    ([center[0] + rad * ca, center[1] + rad * sa, center[2] + minor_r * sb], [cb * ca, cb * sa, sb])
                 };
                 let (p00, n00) = pt(sa0, ca0, b0);
                 let (p10, _) = pt(sa1, ca1, b0);
@@ -1301,11 +1312,7 @@ impl PartBuilder {
     }
 
     pub fn finish(self) -> MeshPart {
-        MeshPart {
-            node_idx: self.node_idx,
-            vertices: self.vertices,
-            tris: self.tris,
-        }
+        MeshPart { node_idx: self.node_idx, vertices: self.vertices, tris: self.tris }
     }
 }
 
@@ -1313,8 +1320,8 @@ impl PartBuilder {
 pub const IDENTITY_ROTATION: Quat = QUAT_IDENTITY;
 
 pub use crate::mesh_catalog::{
-    builtin_cargo_crate, builtin_column_pillar, builtin_mesh_catalog, builtin_obelisk_core,
-    builtin_sentinel_construct, builtin_survey_drone,
+    builtin_cargo_crate, builtin_column_pillar, builtin_mesh_catalog, builtin_obelisk_core, builtin_sentinel_construct,
+    builtin_survey_drone,
 };
 
 #[cfg(test)]
@@ -1335,8 +1342,12 @@ mod tests {
         // Two keys: (in, value, out) triples. Zero tangents => smoothstep between the values.
         let times = [0.0, 1.0];
         let v = [
-            [9.0, 9.0, 9.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [9.0, 9.0, 9.0],
+            [9.0, 9.0, 9.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [4.0, 0.0, 0.0],
+            [9.0, 9.0, 9.0],
         ];
         let at0 = sample_vec3(&times, &v, Interpolation::CubicSpline, 0.0);
         let mid = sample_vec3(&times, &v, Interpolation::CubicSpline, 0.5);
@@ -1453,7 +1464,13 @@ mod tests {
         let n = 200_000;
         let mut nodes = Vec::with_capacity(n);
         for i in 0..n {
-            nodes.push(MeshNode::from_trs("n", if i == 0 { None } else { Some(i - 1) }, [0.0; 3], QUAT_IDENTITY, [1.0; 3]));
+            nodes.push(MeshNode::from_trs(
+                "n",
+                if i == 0 { None } else { Some(i - 1) },
+                [0.0; 3],
+                QUAT_IDENTITY,
+                [1.0; 3],
+            ));
         }
         let mut pb = PartBuilder::new(n - 1);
         pb.add_box([0.0; 3], [1.0; 3], [1.0; 4], 0.5, 0.0);

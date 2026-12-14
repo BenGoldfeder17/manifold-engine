@@ -77,7 +77,17 @@ fn registry() -> AssetRegistry {
     pb.add_box([0.05, -0.015, 0.08], [0.15, 0.015, 0.1], [0.9, 0.5, 0.1, 1.0], 0.4, 0.0);
     pb.add_box([0.1, 0.04, 0.02], [0.3, 0.08, 0.06], [0.1, 0.6, 0.9, 1.0], 0.4, 0.0);
     let nodes = vec![MeshNode::from_trs("root", None, [0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3])];
-    let gun = MeshAsset::finish_full("gun", "test", "test", CoordSpace::ManifoldZUp, nodes, vec![pb.finish()], vec![], vec![], 0.06);
+    let gun = MeshAsset::finish_full(
+        "gun",
+        "test",
+        "test",
+        CoordSpace::ManifoldZUp,
+        nodes,
+        vec![pb.finish()],
+        vec![],
+        vec![],
+        0.06,
+    );
     reg.add_mesh(gun, false).unwrap();
     reg
 }
@@ -89,15 +99,36 @@ fn placement(world: &World, camera: &Camera, view_model: bool) -> MeshPlacement<
     let p = [0, 1, 2].map(|k| camera.pos[k] + f[k] * 0.25 + r[k] * 0.1 - u[k] * 0.1);
     let pose = Pose { cell: camera.cell, x: p[0], y: p[1], yaw: camera.yaw, mirror: camera.mirror };
     let z = if view_model { p[2] } else { p[2] - world.cell(camera.cell).floor.at(p[0], p[1]) };
-    MeshPlacement { mesh_id: "gun", pose, z_offset: z, tilt: MeshTilt::new(camera.pitch, camera.roll), view_model, ..Default::default() }
+    MeshPlacement {
+        mesh_id: "gun",
+        pose,
+        z_offset: z,
+        tilt: MeshTilt::new(camera.pitch, camera.roll),
+        view_model,
+        ..Default::default()
+    }
 }
 
 fn frame_scene<'a>(world: &'a World, camera: Camera, meshes: Option<&'a MeshGpuFrame>, reset: bool) -> FrameScene<'a> {
-    FrameScene { world: Some(world), camera, meshes, sky: world.meta.sky, fog_density: 0.0, reset_history: reset, ..FrameScene::default() }
+    FrameScene {
+        world: Some(world),
+        camera,
+        meshes,
+        sky: world.meta.sky,
+        fog_density: 0.0,
+        reset_history: reset,
+        ..FrameScene::default()
+    }
 }
 
 fn renderer(ctx: &GpuContext, world: &World, quality: RayQuality) -> Renderer {
-    let cfg = RenderConfig { quality, upscale_mode: UpscaleMode::Bilinear, output_size: (W, H), debug_view: DebugView::None, ..RenderConfig::default() };
+    let cfg = RenderConfig {
+        quality,
+        upscale_mode: UpscaleMode::Bilinear,
+        output_size: (W, H),
+        debug_view: DebugView::None,
+        ..RenderConfig::default()
+    };
     let mut r = Renderer::new(&ctx.device, &ctx.queue, &ctx.info, wgpu::TextureFormat::Rgba8Unorm, cfg);
     r.upload_cells(&ctx.device, &ctx.queue, &pack_cells(world, &LightBake::flat(world.len(), 0.5)));
     r
@@ -137,7 +168,14 @@ impl Shot {
     }
 }
 
-fn shoot(ctx: &GpuContext, r: &mut Renderer, world: &World, cam: Camera, frame: Option<&MeshGpuFrame>, name: &str) -> Shot {
+fn shoot(
+    ctx: &GpuContext,
+    r: &mut Renderer,
+    world: &World,
+    cam: Camera,
+    frame: Option<&MeshGpuFrame>,
+    name: &str,
+) -> Shot {
     let rgba = r.render_to_rgba8(&ctx.device, &ctx.queue, &frame_scene(world, cam, frame, true)).0;
     save(&format!("{name}.png"), &rgba);
     Shot { rgba, g: r.read_gbuffer(&ctx.device, &ctx.queue).unwrap() }
@@ -148,17 +186,26 @@ fn shoot(ctx: &GpuContext, r: &mut Renderer, world: &World, cam: Camera, frame: 
 fn changed_outside(a: &[u8], b: &[u8], mask: &[bool]) -> usize {
     let near_mask = |i: usize| {
         let (x, y) = ((i as u32 % W) as i32, (i as u32 / W) as i32);
-        (-3..=3).any(|dy| (-3..=3).any(|dx| {
-            let (nx, ny) = (x + dx, y + dy);
-            nx >= 0 && ny >= 0 && nx < W as i32 && ny < H as i32 && mask[(ny as u32 * W + nx as u32) as usize]
-        }))
+        (-3..=3).any(|dy| {
+            (-3..=3).any(|dx| {
+                let (nx, ny) = (x + dx, y + dy);
+                nx >= 0 && ny >= 0 && nx < W as i32 && ny < H as i32 && mask[(ny as u32 * W + nx as u32) as usize]
+            })
+        })
     };
     let lum = |img: &[u8], i: usize| img[i * 4] as i32 + img[i * 4 + 1] as i32 + img[i * 4 + 2] as i32;
-    let changed: Vec<bool> = (0..(W * H) as usize).map(|i| (lum(a, i) - lum(b, i)).abs() > 40 && !near_mask(i)).collect();
+    let changed: Vec<bool> =
+        (0..(W * H) as usize).map(|i| (lum(a, i) - lum(b, i)).abs() > 40 && !near_mask(i)).collect();
     // Diff image for the eye: changed pixels red, the mask grey.
     let mut diff = vec![0u8; (W * H * 4) as usize];
     for i in 0..(W * H) as usize {
-        let c = if changed[i] { [255, 0, 0] } else if mask[i] { [90, 90, 90] } else { [0, 0, 0] };
+        let c = if changed[i] {
+            [255, 0, 0]
+        } else if mask[i] {
+            [90, 90, 90]
+        } else {
+            [0, 0, 0]
+        };
         diff[i * 4..i * 4 + 4].copy_from_slice(&[c[0], c[1], c[2], 255]);
     }
     save(&format!("diff_{}.png", DIFF_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)), &diff);
@@ -178,7 +225,10 @@ fn cpu_agreement(world: &World, frame: &MeshGpuFrame, cam: &Camera, shot: &Shot)
             let s = shot.g.at(px, py);
             let cpu = trace_primary_with_meshes(world, frame, &[], cam.cell, cam.pos, cam.ray(nx, ny, aspect), 60.0);
             let gpu_tri = s.mesh_hit().map(|(i, t)| shot.g.instances[i as usize].meta[3] + t);
-            if cpu.surf == s.surf && gpu_tri == cpu.mesh.map(|m| m.tri_idx) && (cpu.surf == 0 || (cpu.t - s.t).abs() < 0.01) {
+            if cpu.surf == s.surf
+                && gpu_tri == cpu.mesh.map(|m| m.tri_idx)
+                && (cpu.surf == 0 || (cpu.t - s.t).abs() < 0.01)
+            {
                 agree += 1;
             }
         }
@@ -221,9 +271,11 @@ fn view_model_casts_no_shadow() {
     let cam = camera(cell_at(&world, 1, 1), [0.5, 0.3, EYE], NORTH, -0.6);
     let bare = shoot(&ctx, &mut renderer(&ctx, &world, RayQuality::High), &world, cam, None, "shadow_bare");
     let vm_frame = reg.build_gpu_frame(&world, &[placement(&world, &cam, true)]);
-    let vm = shoot(&ctx, &mut renderer(&ctx, &world, RayQuality::High), &world, cam, Some(&vm_frame), "shadow_view_model");
+    let vm =
+        shoot(&ctx, &mut renderer(&ctx, &world, RayQuality::High), &world, cam, Some(&vm_frame), "shadow_view_model");
     let world_frame = reg.build_gpu_frame(&world, &[placement(&world, &cam, false)]);
-    let ctl = shoot(&ctx, &mut renderer(&ctx, &world, RayQuality::High), &world, cam, Some(&world_frame), "shadow_world_gun");
+    let ctl =
+        shoot(&ctx, &mut renderer(&ctx, &world, RayQuality::High), &world, cam, Some(&world_frame), "shadow_world_gun");
     let vm_changed = changed_outside(&vm.rgba, &bare.rgba, &vm.mesh_mask());
     let ctl_changed = changed_outside(&ctl.rgba, &bare.rgba, &ctl.mesh_mask());
     eprintln!("pixels changed outside the gun: view model {vm_changed}, world mesh {ctl_changed}");
@@ -241,9 +293,11 @@ fn view_model_is_not_in_a_mirror() {
     let cam = camera(cell_at(&world, 1, 2), [0.5, 1.0 - WALL_T - 0.8, EYE], NORTH, -0.08);
     let bare = shoot(&ctx, &mut renderer(&ctx, &world, RayQuality::High), &world, cam, None, "mirror_bare");
     let vm_frame = reg.build_gpu_frame(&world, &[placement(&world, &cam, true)]);
-    let vm = shoot(&ctx, &mut renderer(&ctx, &world, RayQuality::High), &world, cam, Some(&vm_frame), "mirror_view_model");
+    let vm =
+        shoot(&ctx, &mut renderer(&ctx, &world, RayQuality::High), &world, cam, Some(&vm_frame), "mirror_view_model");
     let world_frame = reg.build_gpu_frame(&world, &[placement(&world, &cam, false)]);
-    let ctl = shoot(&ctx, &mut renderer(&ctx, &world, RayQuality::High), &world, cam, Some(&world_frame), "mirror_world_gun");
+    let ctl =
+        shoot(&ctx, &mut renderer(&ctx, &world, RayQuality::High), &world, cam, Some(&world_frame), "mirror_world_gun");
     let vm_changed = changed_outside(&vm.rgba, &bare.rgba, &vm.mesh_mask());
     let ctl_changed = changed_outside(&ctl.rgba, &bare.rgba, &ctl.mesh_mask());
     eprintln!("pixels changed outside the gun: view model {vm_changed}, world mesh {ctl_changed}");

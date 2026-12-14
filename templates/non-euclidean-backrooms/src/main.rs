@@ -18,9 +18,7 @@ use manifold_assets::{AssetRegistry, starter_non_euclidean_blueprint};
 use manifold_audio::AudioEngine;
 use manifold_core::view::PostProfile;
 use manifold_core::world::GeometryMode;
-use manifold_gameplay::{
-    GameEvent, GameSession, LevelDescriptor, LevelManager, LevelSource, ManifoldGame,
-};
+use manifold_gameplay::{GameEvent, GameSession, LevelDescriptor, LevelManager, LevelSource, ManifoldGame};
 use manifold_procgen::LevelArchetype;
 use std::path::Path;
 
@@ -38,11 +36,7 @@ impl LiminalBackroomsGame {
         let mut levels = Vec::with_capacity(9);
         for tier in 1..=8u32 {
             let id = format!("tape_{tier:02}");
-            let next = if tier < 8 {
-                Some(format!("tape_{:02}", tier + 1))
-            } else {
-                Some("mobius_threshold".into())
-            };
+            let next = if tier < 8 { Some(format!("tape_{:02}", tier + 1)) } else { Some("mobius_threshold".into()) };
             levels.push(LevelDescriptor {
                 id,
                 title: format!("Liminal Backrooms — Tape {tier:02} (Non-Euclidean)"),
@@ -72,18 +66,11 @@ impl LiminalBackroomsGame {
             source: LevelSource::InlineBlueprint(Box::new(starter_non_euclidean_blueprint())),
         });
 
-        let mut manager = LevelManager::from_descriptors(
-            "Liminal Backrooms Tape Archive",
-            assets,
-            levels,
-            Some("tape_01"),
-            true,
-        )
-        .expect("Backrooms tape playlist must compile");
+        let mut manager =
+            LevelManager::from_descriptors("Liminal Backrooms Tape Archive", assets, levels, Some("tape_01"), true)
+                .expect("Backrooms tape playlist must compile");
         manager.session_mut().player.flashlight_on = true;
-        manager
-            .session_mut()
-            .show_message("TAPE 01 - SPACE IS NON-EUCLIDEAN [F FLASHLIGHT]", 3.5);
+        manager.session_mut().show_message("TAPE 01 - SPACE IS NON-EUCLIDEAN [F FLASHLIGHT]", 3.5);
         Self { manager }
     }
 }

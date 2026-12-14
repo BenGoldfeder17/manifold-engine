@@ -10,9 +10,7 @@ fn repo_root() -> PathBuf {
 }
 
 fn check(name: &str, bp: &LevelBlueprint) {
-    let world = bp
-        .compile()
-        .unwrap_or_else(|e| panic!("{name}: compile failed: {e}"));
+    let world = bp.compile().unwrap_or_else(|e| panic!("{name}: compile failed: {e}"));
     let rep = validate(&world);
     assert!(rep.ok(), "{name}: validation errors {:?}", rep.errors);
 
@@ -52,8 +50,7 @@ fn shipped_level_files_parse_strictly_and_compile() {
                 continue;
             }
             let src = std::fs::read_to_string(&path).unwrap();
-            let bp = LevelBlueprint::from_toml_str(&src)
-                .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            let bp = LevelBlueprint::from_toml_str(&src).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
             check(&path.display().to_string(), &bp);
             count += 1;
         }
@@ -69,8 +66,8 @@ fn forge_generated_levels_parse_strictly_and_compile() {
     for mode in ["euclidean", "hybrid", "non_euclidean"] {
         for theme in ["scifi", "zen", "dungeon", "physics", "marble", "arctic", "backrooms"] {
             let slug = format!("gen_{mode}_{theme}");
-            let (path, _, _) = create_level_asset(&dir, &slug, mode, theme, false)
-                .unwrap_or_else(|e| panic!("{slug}: {e}"));
+            let (path, _, _) =
+                create_level_asset(&dir, &slug, mode, theme, false).unwrap_or_else(|e| panic!("{slug}: {e}"));
             let src = std::fs::read_to_string(&path).unwrap();
             let bp = LevelBlueprint::from_toml_str(&src).unwrap_or_else(|e| panic!("{slug}: {e}"));
             check(&slug, &bp);

@@ -37,7 +37,17 @@ fn red_box() -> MeshAsset {
     pb.add_box([-0.5, -0.5, 0.0], [0.5, 0.5, 1.0], [1.0; 4], 0.6, 0.0);
     let nodes = vec![MeshNode::from_trs("root", None, [0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3])];
     let red: Vec<u8> = (0..256 * 256).flat_map(|_| [220u8, 20, 20, 255]).collect();
-    MeshAsset::finish_full("late_box", "test", "test", CoordSpace::ManifoldZUp, nodes, vec![pb.finish()], vec![], vec![red], 1.2)
+    MeshAsset::finish_full(
+        "late_box",
+        "test",
+        "test",
+        CoordSpace::ManifoldZUp,
+        nodes,
+        vec![pb.finish()],
+        vec![],
+        vec![red],
+        1.2,
+    )
 }
 
 #[test]

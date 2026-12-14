@@ -2,9 +2,7 @@
 
 use manifold_core::gpu::unpack_edge_visuals;
 use manifold_core::visuals::{frame_weight, pack_word, unpack_word};
-use manifold_core::{
-    EdgeKind, EdgeVisuals, FrameTint, LevelBlueprint, LightBake, World, pack_cell, pack_cells,
-};
+use manifold_core::{EdgeKind, EdgeVisuals, FrameTint, LevelBlueprint, LightBake, World, pack_cell, pack_cells};
 
 fn fnv(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
@@ -31,13 +29,9 @@ const PACKED_HASHES: [(&str, u64); 10] = [
 ];
 
 fn level(name: &str) -> World {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../assets/levels")
-        .join(format!("{name}.toml"));
-    LevelBlueprint::from_toml_str(&std::fs::read_to_string(path).unwrap())
-        .unwrap()
-        .compile()
-        .unwrap()
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/levels").join(format!("{name}.toml"));
+    LevelBlueprint::from_toml_str(&std::fs::read_to_string(path).unwrap()).unwrap().compile().unwrap()
 }
 
 #[test]
@@ -45,9 +39,12 @@ fn worlds_without_edge_visuals_pack_to_the_same_bytes_as_before() {
     for (name, want) in PACKED_HASHES {
         let w = level(name);
         let cells = pack_cells(&w, &LightBake::flat(w.len(), 0.15));
-        let got = fnv(bytemuck::cast_slice(&cells));
+        // The hashes cover the first 192 bytes of each record, its size when they were taken;
+        // the floor-blend words added after them are zero without a blend.
+        let old: Vec<u8> = cells.iter().flat_map(|c| bytemuck::bytes_of(c)[..192].to_vec()).collect();
+        let got = fnv(&old);
         assert_eq!(got, want, "{name}: packed bytes changed (0x{got:016x})");
-        assert!(cells.iter().all(|c| c.floor[3] == 0.0 && c.ceil[3] == 0.0));
+        assert!(cells.iter().all(|c| c.floor[3] == 0.0 && c.ceil[3] == 0.0 && c.floor_blend == [0; 4]));
     }
 }
 
@@ -71,25 +68,10 @@ fn packed_words_are_always_finite_normal_or_zero() {
 
 fn sample_visuals() -> [EdgeVisuals; 4] {
     [
-        EdgeVisuals {
-            wall_mat: Some(127),
-            frame_tint: Some(FrameTint {
-                rgb: [1.0, 3.0 / 7.0, 0.0],
-                strength: 4.0,
-            }),
-        },
-        EdgeVisuals {
-            wall_mat: Some(0),
-            frame_tint: None,
-        },
+        EdgeVisuals { wall_mat: Some(127), frame_tint: Some(FrameTint { rgb: [1.0, 3.0 / 7.0, 0.0], strength: 4.0 }) },
+        EdgeVisuals { wall_mat: Some(0), frame_tint: None },
         EdgeVisuals::NONE,
-        EdgeVisuals {
-            wall_mat: None,
-            frame_tint: Some(FrameTint {
-                rgb: [0.0, 0.4, 1.0],
-                strength: 1.3,
-            }),
-        },
+        EdgeVisuals { wall_mat: None, frame_tint: Some(FrameTint { rgb: [0.0, 0.4, 1.0], strength: 1.3 }) },
     ]
 }
 
@@ -124,18 +106,9 @@ fn set_pack_unpack_round_trip() {
 fn invalid_edge_visuals_are_errors() {
     let mut w = level("non_euclidean_backrooms");
     let before = w.clone();
-    let bad_mat = EdgeVisuals {
-        wall_mat: Some(200),
-        frame_tint: None,
-    };
+    let bad_mat = EdgeVisuals { wall_mat: Some(200), frame_tint: None };
     assert!(w.set_edge_visuals(0, 0, bad_mat, false).is_err());
-    let nan = EdgeVisuals {
-        wall_mat: None,
-        frame_tint: Some(FrameTint {
-            rgb: [f32::NAN, 0.0, 0.0],
-            strength: 1.0,
-        }),
-    };
+    let nan = EdgeVisuals { wall_mat: None, frame_tint: Some(FrameTint { rgb: [f32::NAN, 0.0, 0.0], strength: 1.0 }) };
     assert!(w.set_edge_visuals(0, 0, nan, false).is_err());
     assert!(w.set_edge_visuals(99_999, 0, EdgeVisuals::NONE, false).is_err());
     assert!(w.set_edge_visuals(0, 4, EdgeVisuals::NONE, false).is_err());
@@ -251,9 +224,7 @@ visuals = { wall_mat = "brick" }
     .unwrap();
     let mut w = original.clone();
     let [orange, _, _, blue] = sample_visuals();
-    let h = w
-        .glue_runtime_with((2, 0), (4, 0), EdgeKind::Wide, orange, blue)
-        .unwrap();
+    let h = w.glue_runtime_with((2, 0), (4, 0), EdgeKind::Wide, orange, blue).unwrap();
     assert_eq!(w.cells[2].edges[0].visuals, orange);
     assert_eq!(w.cells[4].edges[0].visuals, blue);
     let bake = LightBake::flat(w.len(), 0.15);
@@ -286,11 +257,7 @@ fn frame_weight_marks_the_band_around_the_opening() {
     assert_eq!(at(0.5, o.z1 + 0.02), 1.0, "lintel face above the opening");
     assert_eq!(at(0.05, 0.5), 0.0, "far end of the jamb");
     assert_eq!(at(0.5, o.z1 + 0.3), 0.0, "high above the lintel");
-    let wall = w.cells[cell as usize]
-        .edges
-        .iter()
-        .position(|x| x.kind == EdgeKind::Wall)
-        .map(|k| k as u8);
+    let wall = w.cells[cell as usize].edges.iter().position(|x| x.kind == EdgeKind::Wall).map(|k| k as u8);
     if let Some(k) = wall {
         let p = manifold_core::topo::edge_point(k, manifold_core::consts::WALL_T, 0.5);
         assert_eq!(frame_weight(c, k, [p[0], p[1], fz + 0.5]), 0.0, "plain walls have no frame");
@@ -314,9 +281,6 @@ fn main() {
 "#,
     );
     let module = naga::front::wgsl::parse_str(&src).expect("prelude with edge visual helpers must parse");
-    let mut v = naga::valid::Validator::new(
-        naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::all(),
-    );
+    let mut v = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all());
     v.validate(&module).expect("prelude must validate");
 }

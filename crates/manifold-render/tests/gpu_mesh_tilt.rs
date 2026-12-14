@@ -5,7 +5,9 @@
 //!
 //! Set `MANIFOLD_R1_OUT=<dir>` to also write the rendered PNGs.
 
-use manifold_assets::{AssetRegistry, CoordSpace, MeshAsset, MeshGpuFrame, MeshNode, MeshTilt, PartBuilder, starter::MeshPlacement};
+use manifold_assets::{
+    AssetRegistry, CoordSpace, MeshAsset, MeshGpuFrame, MeshNode, MeshTilt, PartBuilder, starter::MeshPlacement,
+};
 use manifold_core::blueprint::LevelBlueprint;
 use manifold_core::gpu::{LightBake, pack_cells};
 use manifold_core::view::Camera;
@@ -64,7 +66,17 @@ fn registry() -> AssetRegistry {
     pb.add_box([-0.05, 0.15, 0.2], [0.05, 0.6, 0.3], [0.2, 0.8, 0.3, 1.0], 0.6, 0.0);
     pb.add_box([0.3, -0.05, 0.3], [0.7, 0.05, 0.4], [0.9, 0.2, 0.2, 1.0], 0.6, 0.0);
     let nodes = vec![MeshNode::from_trs("root", None, [0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3])];
-    let m = MeshAsset::finish_full("lopsided", "test", "test", CoordSpace::ManifoldZUp, nodes, vec![pb.finish()], vec![], vec![], 0.22);
+    let m = MeshAsset::finish_full(
+        "lopsided",
+        "test",
+        "test",
+        CoordSpace::ManifoldZUp,
+        nodes,
+        vec![pb.finish()],
+        vec![],
+        vec![],
+        0.22,
+    );
     reg.add_mesh(m, false).unwrap();
     reg
 }
@@ -74,7 +86,14 @@ fn placement(pose: Pose, z: f32, tilt: MeshTilt) -> MeshPlacement<'static> {
 }
 
 fn frame_scene<'a>(world: &'a World, camera: Camera, meshes: &'a MeshGpuFrame) -> FrameScene<'a> {
-    FrameScene { world: Some(world), camera, meshes: Some(meshes), fog_density: 0.0, reset_history: true, ..FrameScene::default() }
+    FrameScene {
+        world: Some(world),
+        camera,
+        meshes: Some(meshes),
+        fog_density: 0.0,
+        reset_history: true,
+        ..FrameScene::default()
+    }
 }
 
 fn save(name: &str, img: &[u8]) {
@@ -87,9 +106,22 @@ fn save(name: &str, img: &[u8]) {
 
 /// Render one placement and compare every pixel with the CPU tracer. Returns the number of
 /// mesh pixels.
-fn compare(ctx: &GpuContext, name: &str, world: &World, reg: &AssetRegistry, p: MeshPlacement, camera: Camera) -> usize {
+fn compare(
+    ctx: &GpuContext,
+    name: &str,
+    world: &World,
+    reg: &AssetRegistry,
+    p: MeshPlacement,
+    camera: Camera,
+) -> usize {
     let frame = reg.build_gpu_frame(world, &[p]);
-    let cfg = RenderConfig { quality: RayQuality::High, upscale_mode: UpscaleMode::Bilinear, output_size: (W, H), debug_view: DebugView::None, ..RenderConfig::default() };
+    let cfg = RenderConfig {
+        quality: RayQuality::High,
+        upscale_mode: UpscaleMode::Bilinear,
+        output_size: (W, H),
+        debug_view: DebugView::None,
+        ..RenderConfig::default()
+    };
     let mut r = Renderer::new(&ctx.device, &ctx.queue, &ctx.info, wgpu::TextureFormat::Rgba8Unorm, cfg);
     r.upload_cells(&ctx.device, &ctx.queue, &pack_cells(world, &LightBake::flat(world.len(), 0.5)));
     let img = r.render_to_rgba8(&ctx.device, &ctx.queue, &frame_scene(world, camera, &frame)).0;
@@ -102,7 +134,15 @@ fn compare(ctx: &GpuContext, name: &str, world: &World, reg: &AssetRegistry, p: 
         for px in 0..W {
             let nx = ((px as f32 + 0.5) / W as f32) * 2.0 - 1.0;
             let s = g.at(px, py);
-            let cpu = trace_primary_with_meshes(world, &frame, &[], camera.cell, camera.pos, camera.ray(nx, ny, aspect), 60.0);
+            let cpu = trace_primary_with_meshes(
+                world,
+                &frame,
+                &[],
+                camera.cell,
+                camera.pos,
+                camera.ray(nx, ny, aspect),
+                60.0,
+            );
             // GPU (instance, triangle relative to it) against the CPU hit, compared by the
             // instance's first triangle so the upload order does not matter.
             let gpu_tri = s.mesh_hit().map(|(i, t)| g.instances[i as usize].meta[3] + t);
@@ -138,11 +178,26 @@ fn tilted_asymmetric_mesh_matches_the_cpu_tracer_in_plain_and_mirrored_charts() 
     let world = world();
     let reg = registry();
     let cell = cell_at(&world, 1, 1);
-    let camera = Camera { cell: cell_at(&world, 1, 0), pos: [0.5, 0.35, 0.6], yaw: std::f32::consts::FRAC_PI_2, pitch: -0.1, fov_y: 55.0_f32.to_radians(), ..Camera::default() };
+    let camera = Camera {
+        cell: cell_at(&world, 1, 0),
+        pos: [0.5, 0.35, 0.6],
+        yaw: std::f32::consts::FRAC_PI_2,
+        pitch: -0.1,
+        fov_y: 55.0_f32.to_radians(),
+        ..Camera::default()
+    };
     let tilt = MeshTilt::new(0.5, -0.6);
     let yaw = 0.7;
-    let upright = compare(&ctx, "tilt_upright", &world, &reg, placement(Pose::new(cell, 0.5, 0.5, yaw), 0.35, MeshTilt::NONE), camera);
-    let tilted = compare(&ctx, "tilt_plain", &world, &reg, placement(Pose::new(cell, 0.5, 0.5, yaw), 0.35, tilt), camera);
+    let upright = compare(
+        &ctx,
+        "tilt_upright",
+        &world,
+        &reg,
+        placement(Pose::new(cell, 0.5, 0.5, yaw), 0.35, MeshTilt::NONE),
+        camera,
+    );
+    let tilted =
+        compare(&ctx, "tilt_plain", &world, &reg, placement(Pose::new(cell, 0.5, 0.5, yaw), 0.35, tilt), camera);
     let mirrored = compare(
         &ctx,
         "tilt_mirrored",
@@ -155,6 +210,13 @@ fn tilted_asymmetric_mesh_matches_the_cpu_tracer_in_plain_and_mirrored_charts() 
         assert!(n > 1500, "the mesh covers only {n} pixels");
     }
     // Near the cell edge, a tilted mesh is copied into the neighbour and drawn from both cells.
-    let edge = compare(&ctx, "tilt_edge", &world, &reg, placement(Pose::new(cell, 0.9, 0.5, 0.0), 0.3, MeshTilt::new(-1.2, 0.3)), camera);
+    let edge = compare(
+        &ctx,
+        "tilt_edge",
+        &world,
+        &reg,
+        placement(Pose::new(cell, 0.9, 0.5, 0.0), 0.3, MeshTilt::new(-1.2, 0.3)),
+        camera,
+    );
     assert!(edge > 800);
 }
