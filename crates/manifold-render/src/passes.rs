@@ -3,6 +3,7 @@
 use crate::bloom::PostInputs;
 use crate::env::EnvState;
 use crate::instances::InstanceCtx;
+use crate::timing::{GpuTimer, PassId, PassSpan};
 use crate::{
     DebugView, FrameScene, MAX_GPU_DYN_LIGHTS, PostUniforms, RenderConfig, RenderTargets, RenderUniforms, Renderer,
     ShadingModel, UpscaleMode, clear_att, pack_dynamic_lights, pack_sprites, sort_instances_by_cell, storage_max_elems,
@@ -36,6 +37,25 @@ pub(crate) struct PassCtx<'a> {
     pub sky: SkySettings,
     pub fog: [f32; 4],
     pub time_secs: f32,
+    /// The renderer's pass timer: `timer.render_writes(..)` for a pass's `timestamp_writes`.
+    pub timer: &'a GpuTimer,
+}
+
+/// Label of the empty compute passes that time the hooks.
+const TIME_MARK_LABEL: &str = "manifold-time-mark";
+
+/// Writes one timestamp of a hook (`First` before the hook's call, `Last` after it) with an empty
+/// compute pass: no pipeline, no dispatch. GPU timestamps are written once the work encoded before
+/// them has finished, so the pair spans whatever passes, copies or clears the hook encoded.
+/// Encodes nothing when this frame is not timed.
+fn time_mark(ctx: &mut PassCtx<'_>, id: PassId, span: PassSpan) {
+    let timer = ctx.timer;
+    if let Some(writes) = timer.compute_writes(id, span) {
+        let _pass = ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some(TIME_MARK_LABEL),
+            timestamp_writes: Some(writes),
+        });
+    }
 }
 
 /// Shared GPU resources that stage-A hooks may bind at the light pass's binding indices.
@@ -84,6 +104,8 @@ impl Renderer {
         target_view: &wgpu::TextureView,
         scene: &FrameScene<'_>,
     ) {
+        self.timer.begin_frame(device);
+
         // 0. Effective shading model (warn once when physical is requested but unprepared).
         let phys = self.config.shading == ShadingModel::Physical && self.physical.is_some();
         if self.config.shading == ShadingModel::Physical && !phys && !self.warned_physical_unprepared {
@@ -158,6 +180,7 @@ impl Renderer {
             sky: scene.sky,
             fog: [scene.fog_color[0], scene.fog_color[1], scene.fog_color[2], scene.fog_density],
             time_secs: scene.time_secs,
+            timer: &self.timer,
         };
         self.environment.encode_upload(&mut ctx);
         self.encode_gbuffer(&mut ctx);
@@ -189,12 +212,31 @@ impl Renderer {
                 cell_runs: self.cell_runs.view(),
                 splat: &self.default_texture_view,
             };
+            if ctx.shading == ShadingModel::Physical {
+                time_mark(&mut ctx, PassId::Probe, PassSpan::First);
+            }
             self.probes.encode(&mut ctx, &shared);
+            if ctx.shading == ShadingModel::Physical {
+                time_mark(&mut ctx, PassId::Probe, PassSpan::Last);
+            }
         }
         self.encode_light(&mut ctx);
+        if ctx.shading == ShadingModel::Physical {
+            time_mark(&mut ctx, PassId::Denoise, PassSpan::First);
+        }
         self.denoise.encode(&mut ctx);
+        if ctx.shading == ShadingModel::Physical {
+            time_mark(&mut ctx, PassId::Denoise, PassSpan::Last);
+        }
         self.encode_resolve(&mut ctx);
+        if ctx.shading == ShadingModel::Physical {
+            time_mark(&mut ctx, PassId::Exposure, PassSpan::First);
+        }
         self.exposure.encode(&mut ctx);
+        if ctx.shading == ShadingModel::Physical {
+            time_mark(&mut ctx, PassId::Exposure, PassSpan::Last);
+        }
+        self.upscaler.set_timestamp_writes(ctx.timer.upscale_writes());
         let upscaled = Self::encode_upscale(&mut self.upscaler, &mut ctx, umeta.jitter);
 
         // 15. Post uniforms write (between upscale and bloom).
@@ -233,8 +275,12 @@ impl Renderer {
             env: self.env.buffer(),
             target: &targets.bloom_tex_view,
         };
+        time_mark(&mut ctx, PassId::Bloom, PassSpan::First);
         self.bloom.encode(&mut ctx, &post_inputs);
+        time_mark(&mut ctx, PassId::Bloom, PassSpan::Last);
         self.encode_post(&mut ctx, &upscaled, target_view);
+
+        self.timer.end_frame(encoder);
 
         // 18. Frame bookkeeping.
         let _ = &targets.g_norm_mot;
@@ -567,6 +613,7 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 11, resource: ctx.env.buffer().as_entire_binding() },
             ],
         });
+        let timer = ctx.timer;
         let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("manifold-pass-gbuffer"),
             color_attachments: &[
@@ -575,7 +622,7 @@ impl Renderer {
                 Some(clear_att(&ctx.targets.g_norm_mot_view)),
             ],
             depth_stencil_attachment: None,
-            timestamp_writes: None,
+            timestamp_writes: timer.render_writes(PassId::Gbuffer, PassSpan::Whole),
             occlusion_query_set: None,
             multiview_mask: None,
         });
@@ -665,6 +712,7 @@ impl Renderer {
                 layout: &p.light_bgl,
                 entries: &entries,
             });
+            let timer = ctx.timer;
             let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("manifold-pass-light"),
                 color_attachments: &[
@@ -674,7 +722,7 @@ impl Renderer {
                     Some(clear_att(&pt.aux_view)),
                 ],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: timer.render_writes(PassId::Light, PassSpan::Whole),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -695,6 +743,7 @@ impl Renderer {
                 layout: &self.light_bgl,
                 entries: &entries,
             });
+            let timer = ctx.timer;
             let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("manifold-pass-light"),
                 color_attachments: &[
@@ -703,7 +752,7 @@ impl Renderer {
                     Some(clear_att(&ctx.targets.albedo_rough_view)),
                 ],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: timer.render_writes(PassId::Light, PassSpan::Whole),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -795,6 +844,7 @@ impl Renderer {
                 });
                 (bg, &self.resolve_pipe)
             };
+        let timer = ctx.timer;
         let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("manifold-pass-resolve"),
             color_attachments: &[
@@ -803,7 +853,7 @@ impl Renderer {
                 Some(clear_att(&ctx.targets.dlss_motion_view)),
             ],
             depth_stencil_attachment: None,
-            timestamp_writes: None,
+            timestamp_writes: timer.render_writes(PassId::Resolve, PassSpan::Whole),
             occlusion_query_set: None,
             multiview_mask: None,
         });
@@ -871,11 +921,12 @@ impl Renderer {
             // Split-screen: keep what the other views drew.
             att.ops.load = wgpu::LoadOp::Load;
         }
+        let timer = ctx.timer;
         let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("manifold-pass-present"),
             color_attachments: &[Some(att)],
             depth_stencil_attachment: None,
-            timestamp_writes: None,
+            timestamp_writes: timer.render_writes(PassId::Post, PassSpan::Whole),
             occlusion_query_set: None,
             multiview_mask: None,
         });

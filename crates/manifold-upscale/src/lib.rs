@@ -386,6 +386,32 @@ impl Upscaler {
         self.timestamps = writes;
     }
 
+    /// Every texture this upscaler created, for `Renderer::memory_report`: the history targets of
+    /// each view slot as `manifold-tsr-hist-a#<slot>`, `manifold-tsr-hist-b#<slot>`,
+    /// `manifold-upscale-out-hdr#<slot>`, and DLSS's wrapped output as `manifold-dlss-out` when it
+    /// exists. NGX's own allocations are invisible to wgpu and not listed.
+    pub fn gpu_textures(&self) -> Vec<(String, &wgpu::Texture)> {
+        let mut out = Vec::new();
+        for (slot, view) in self.views.iter().enumerate() {
+            if let Some(v) = view {
+                out.push((format!("manifold-tsr-hist-a#{slot}"), &v.hist_a));
+                out.push((format!("manifold-tsr-hist-b#{slot}"), &v.hist_b));
+                out.push((format!("manifold-upscale-out-hdr#{slot}"), &v.out_hdr));
+            }
+        }
+        if let Some(dlss) = &self.dlss
+            && let Some(tex) = &dlss.wrapped_out
+        {
+            out.push(("manifold-dlss-out".to_string(), tex));
+        }
+        out
+    }
+
+    /// Every buffer this upscaler created: `manifold-upscale-uniforms`.
+    pub fn gpu_buffers(&self) -> Vec<(String, &wgpu::Buffer)> {
+        vec![("manifold-upscale-uniforms".to_string(), &self.uniform_buf)]
+    }
+
     /// Compute optimal internal render resolution for `output_size`, `mode`, and `preset`.
     pub fn compute_render_size(&self, output_size: (u32, u32), mode: UpscaleMode, preset: QualityPreset) -> (u32, u32) {
         let ow = output_size.0.max(1);

@@ -530,8 +530,9 @@ impl EnvState {
         self.prev_exposure = Some(env.exposure[0]);
     }
 
-    #[allow(dead_code)] // stage-0 hook called by Renderer::memory_report in R1b
+    /// List every texture and buffer this module creates, with `memory::texture_bytes` /
+    /// `Buffer::size()`; `Renderer::memory_report` collects them.
     pub(crate) fn memory_entries(&self) -> Vec<(&'static str, u64)> {
-        vec![("manifold-env-uniforms", std::mem::size_of::<EnvUniforms>() as u64)]
+        vec![("manifold-env-uniforms", self.buf.size())]
     }
 }

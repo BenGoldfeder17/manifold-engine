@@ -410,6 +410,15 @@ impl PhysicalTargets {
         let sun_term_view = sun_term.create_view(&wgpu::TextureViewDescriptor::default());
         Self { aux, aux_view, sun_term, sun_term_storage, sun_term_view }
     }
+
+    /// List every texture this physical target set creates, with `memory::texture_bytes`;
+    /// `Renderer::memory_report` collects them.
+    pub(crate) fn memory_entries(&self) -> Vec<(&'static str, u64)> {
+        vec![
+            ("manifold-aux", crate::memory::texture_bytes(&self.aux)),
+            ("manifold-sun-term", crate::memory::texture_bytes(&self.sun_term)),
+        ]
+    }
 }
 
 fn oct_encode_n(n: [f32; 3]) -> [f32; 2] {

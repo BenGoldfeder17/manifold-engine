@@ -292,7 +292,6 @@ fn renderer_timing_toggle_changes_no_pixel() {
     }
     assert_eq!(bytes_off, bytes_on);
     assert!(r_off.gpu_pass_ms().is_none());
-    assert!(r_on.gpu_pass_ms().is_none());
 }
 
 #[test]

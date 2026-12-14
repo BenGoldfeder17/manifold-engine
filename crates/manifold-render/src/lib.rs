@@ -26,6 +26,7 @@ mod exposure;
 pub mod fixtures;
 mod instances;
 mod light_profiles;
+mod memory;
 mod mesh_materials;
 mod passes;
 mod probes;
@@ -57,6 +58,7 @@ pub use env::{
 };
 pub use manifold_upscale::UpscaleTimestamps;
 pub use manifold_upscale::{ActiveUpscaler, GpuVendor, QualityPreset, UpscaleMode};
+pub use memory::{MemoryEntry, MemoryReport, texture_bytes, texture_footprint};
 pub use shading::{
     CompileTimes, ShadingModel, denoise_shader_source, gbuffer_shader_source_for, light_shader_source_for,
     physical_mode_support, physical_mode_support_for_flags, probe_shader_source, resolve_shader_source_for,
