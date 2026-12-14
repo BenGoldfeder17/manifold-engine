@@ -20,14 +20,15 @@ import { LEVELS } from './data/catalog';
 const QUICK_START = `git clone https://github.com/BenGoldfeder17/manifold-engine.git
 cd manifold-engine
 
-cargo run -p manifold-cli -- bake-assets   # write the 836 starter files into assets/
+cargo run -p manifold-cli -- bake-assets   # write the 837 starter files into assets/
 cargo run -p manifold-cli -- info          # list GPUs, backends and upscalers
 cargo run -p euclidean-starter             # play the 10-level campaign
 cargo run -p non-euclidean-backrooms       # play the non-Euclidean starter
 
 cargo run -p manifold-cli -- new my-game --mode euclidean   # scaffold your own game in games/
-cargo run -p my-game -- --headless-shot out/my-game.png     # check that it renders
-cargo run -p my-game`;
+cd games/my-game
+cargo run -- --headless-shot out/my-game.png                # check that it renders
+cargo run`;
 
 /* README.md, the headless workflow: lines copied as written */
 const QUICK_START_CHECKS = `# check a change without a window
@@ -284,7 +285,7 @@ export function App() {
               <div className="span-5 split-col">
                 <h2 id="start-h">From a clone to the 10-level campaign</h2>
                 <p className="t-lead">
-                  You need a Rust toolchain and a hardware GPU. Clone the repository, write the 836 starter files into{' '}
+                  You need a Rust toolchain and a hardware GPU. Clone the repository, write the 837 starter files into{' '}
                   <C>assets/</C>, and play.
                 </p>
                 <a className="link" href={README_URL}>
@@ -441,7 +442,7 @@ export function App() {
           <div className="wrap">
             <div className="grid grid--top">
               <div className="span-5 section-head content-head">
-                <h2 id="content-h">836 starter files from one command</h2>
+                <h2 id="content-h">837 starter files from one command</h2>
                 <p>
                   <C>bake-assets</C> writes them into <C>assets/</C>. Games use them as they are, replace them, or make new ones
                   with the forge.
@@ -461,8 +462,8 @@ export function App() {
                 <p className="t-small muted">PBR materials, each with three tileable 256x256 maps</p>
               </div>
               <div className="span-3">
-                <p className="t-stat">64</p>
-                <p className="t-small muted">audio clips: 48 sounds and 16 music tracks</p>
+                <p className="t-stat">65</p>
+                <p className="t-small muted">audio clips: 49 sounds and 16 music tracks</p>
               </div>
               <div className="span-3">
                 <p className="t-stat">20</p>
