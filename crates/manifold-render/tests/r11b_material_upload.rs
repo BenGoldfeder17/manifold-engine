@@ -44,7 +44,9 @@ fn emissive_quad_mesh(id: &str) -> MeshAsset {
         base_layer: 0,
         emissive: [2.0, 1.0, 0.5],
         roughness: 0.35,
-        authored: true,
+        // Non-authored: still gets a material-table entry (via emissive), while stylised mode
+        // ignores non-authored material entries (R14).
+        authored: false,
         ..MeshMaterial::default()
     }])
 }

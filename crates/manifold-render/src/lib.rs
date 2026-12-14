@@ -3752,26 +3752,30 @@ mod tests {
 
     #[test]
     fn light_declarations_need_no_materials_library() {
-        let mut src = manifold_core::wgsl::prelude();
-        for part in [
-            include_str!("march.wgsl"),
-            include_str!("shade_common.wgsl"),
-            include_str!("light_decl.wgsl"),
-            include_str!("light_surface.wgsl"),
-            include_str!("light_mesh.wgsl"),
-            include_str!("light_brdf.wgsl"),
-            include_str!("light_sky.wgsl"),
-        ] {
-            src.push('\n');
-            src.push_str(part);
+        for physical in [false, true] {
+            let mut src = format!("const PHYSICAL: bool = {physical};\n");
+            src.push_str(&manifold_core::wgsl::prelude());
+            for part in [
+                include_str!("march.wgsl"),
+                include_str!("shade_common.wgsl"),
+                include_str!("light_decl.wgsl"),
+                include_str!("light_surface.wgsl"),
+                include_str!("light_mesh.wgsl"),
+                include_str!("light_brdf.wgsl"),
+                include_str!("light_sky.wgsl"),
+            ] {
+                src.push('\n');
+                src.push_str(part);
+            }
+            let module = naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| {
+                panic!("WGSL parse error in materials-free light subset (physical={physical}):\n{e}")
+            });
+            let mut validator =
+                naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty());
+            validator.validate(&module).unwrap_or_else(|e| {
+                panic!("Naga validation error in materials-free light subset (physical={physical}):\n{e:?}")
+            });
         }
-        let module = naga::front::wgsl::parse_str(&src)
-            .unwrap_or_else(|e| panic!("WGSL parse error in materials-free light subset:\n{e}"));
-        let mut validator =
-            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty());
-        validator
-            .validate(&module)
-            .unwrap_or_else(|e| panic!("Naga validation error in materials-free light subset:\n{e:?}"));
     }
 
     #[test]

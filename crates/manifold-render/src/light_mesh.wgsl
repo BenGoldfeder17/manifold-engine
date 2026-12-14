@@ -24,6 +24,11 @@ fn mesh_tex_lod(inst: GpuMeshInst, tri: GpuMeshTri, tdim: f32, footprint: f32, c
 
 // Filtered base-colour texel (sRGB-encoded rgb, alpha) of a textured mesh triangle at `uv`.
 fn mesh_base_texel(inst: GpuMeshInst, tri: GpuMeshTri, uv: vec2<f32>, footprint: f32, cos_view: f32) -> vec4<f32> {
+  if (mesh_word_class(tri.tex_layer) == 3u) {
+    let tdim = mesh_word_dim(tri.tex_layer);
+    let lod = mesh_tex_lod(inst, tri, tdim, footprint, cos_view);
+    return textureSampleLevel(t_mesh_tex_huge, s_mesh_tex, uv, i32(tri.tex_layer & MESH_TEX_INDEX_MASK), lod);
+  }
   if (mesh_tri_is_large(tri)) {
     let tdim = f32(textureDimensions(t_mesh_tex_large).x);
     let lod = mesh_tex_lod(inst, tri, tdim, footprint, cos_view);
@@ -32,6 +37,235 @@ fn mesh_base_texel(inst: GpuMeshInst, tri: GpuMeshTri, uv: vec2<f32>, footprint:
   let tdim = f32(textureDimensions(t_mesh_tex).x);
   let lod = mesh_tex_lod(inst, tri, tdim, footprint, cos_view);
   return textureSampleLevel(t_mesh_tex, s_mesh_tex, uv, mesh_tri_layer(tri), lod);
+}
+
+// Layer words: bits 31-30 class (00 = 256, 10 = 1024, 11 = 2048, 01 reserved), bits 0-29 index.
+fn mesh_word_class(w: u32) -> u32 {
+  return w >> 30u;
+}
+
+// Class-aware presence check matching `mesh_tri_has_texture` for classes 00 and 10 and extending to class 11.
+fn mesh_word_present(w: u32) -> bool {
+  if (w == NO_MESH_TEX) { return false; }
+  let cls = mesh_word_class(w);
+  let idx = w & MESH_TEX_INDEX_MASK;
+  if (cls == 0u) {
+    return w < textureNumLayers(t_mesh_tex);
+  }
+  if (cls == 2u) {
+    return idx < textureNumLayers(t_mesh_tex_large);
+  }
+  if (cls == 3u) {
+    return idx < textureNumLayers(t_mesh_tex_huge);
+  }
+  return false;
+}
+
+// Side length (texels) of the array addressed by `w` (call only when `mesh_word_present(w)`).
+fn mesh_word_dim(w: u32) -> f32 {
+  let cls = mesh_word_class(w);
+  if (cls == 3u) {
+    return f32(textureDimensions(t_mesh_tex_huge).x);
+  }
+  if (cls == 2u) {
+    return f32(textureDimensions(t_mesh_tex_large).x);
+  }
+  return f32(textureDimensions(t_mesh_tex).x);
+}
+
+// Filtered sample of the mesh texture array addressed by `w` at explicit `lod`.
+fn mesh_word_sample(w: u32, uv: vec2<f32>, lod: f32) -> vec4<f32> {
+  let cls = mesh_word_class(w);
+  let idx = i32(w & MESH_TEX_INDEX_MASK);
+  if (cls == 3u) {
+    return textureSampleLevel(t_mesh_tex_huge, s_mesh_tex, uv, idx, lod);
+  }
+  if (cls == 2u) {
+    return textureSampleLevel(t_mesh_tex_large, s_mesh_tex, uv, idx, lod);
+  }
+  return textureSampleLevel(t_mesh_tex, s_mesh_tex, uv, idx, lod);
+}
+
+// Unit tangent and bitangent (hit chart) of a textured triangle for normal mapping; `ok = false`
+// when UVs are degenerate. `n` is the interpolated, possibly back-face-flipped normal (`h.geom_n`).
+struct MeshTangentFrame {
+  t: vec3<f32>,
+  b: vec3<f32>,
+  ok: bool,
+}
+
+fn mesh_tangent_frame(inst: GpuMeshInst, tri: GpuMeshTri, n: vec3<f32>) -> MeshTangentFrame {
+  let duv1 = tri.uv01.zw - tri.uv01.xy;
+  let duv2 = tri.uv2.xy - tri.uv01.xy;
+  let det = duv1.x * duv2.y - duv1.y * duv2.x;
+  if (abs(det) <= 1.0e-12) {
+    return MeshTangentFrame(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), false);
+  }
+  let inv_det = 1.0 / det;
+  let dpdu = (tri.e1 * duv2.y - tri.e2 * duv1.y) * inv_det;
+  let dpdv = (tri.e2 * duv1.x - tri.e1 * duv2.x) * inv_det;
+  let dpdu_c = inst.c2l_row0.xyz * dpdu.x + inst.c2l_row1.xyz * dpdu.y + inst.c2l_row2.xyz * dpdu.z;
+  let dpdv_c = inst.c2l_row0.xyz * dpdv.x + inst.c2l_row1.xyz * dpdv.y + inst.c2l_row2.xyz * dpdv.z;
+  let t_ortho = dpdu_c - n * dot(n, dpdu_c);
+  let t_len = length(t_ortho);
+  if (t_len <= 1.0e-6) {
+    return MeshTangentFrame(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), false);
+  }
+  let t = t_ortho / t_len;
+  let c = cross(n, t);
+  // Bitangent points against dpdv (glTF +Y is image up, v increases downward), invariant to UV
+  // handedness, instance mirrors, portal mirrors, and back-face flips.
+  let b = c * select(1.0, -1.0, dot(c, dpdv_c) > 0.0);
+  return MeshTangentFrame(t, b, true);
+}
+
+// Primary PBR shading path for physical mode (always) and stylised mode when `MESH_MAT_AUTHORED`
+// is set. `id` is the 12-bit mesh material index (0 = none), `m` its table entry.
+fn shade_mesh_pbr(
+  h: PrimaryHit,
+  inst: GpuMeshInst,
+  tri: GpuMeshTri,
+  bary: vec2<f32>,
+  id: u32,
+  m: GpuMeshMaterial,
+) -> PrimarySurface {
+  var ps = primary_surface_default(h.geom_n);
+
+  // 1. UV, view angle, and 1-texel base LOD with upscaling bias (`render_h / output_h`).
+  let uv = mesh_tri_uv(tri, bary.x, bary.y);
+  let d_hit = dir_in_hit_chart(h.primary_dir, h.rot_code, h.view_flip);
+  let cos_view = abs(dot(h.geom_n, normalize(d_hit)));
+  let lod1 = mesh_tex_lod(inst, tri, 1.0, h.tex_footprint, cos_view)
+    + log2(max(u.res_info.y, 1.0) / max(u.res_info.w, 1.0));
+
+  // 2. Base colour (sRGB-encoded; decoded once in resolve).
+  var col = unpack_rgba8_wgsl(tri.rgba).rgb;
+  let has_base = mesh_word_present(tri.tex_layer);
+  if (has_base) {
+    let lod = lod1 + log2(mesh_word_dim(tri.tex_layer));
+    col = col * mesh_word_sample(tri.tex_layer, uv, lod).rgb;
+  }
+  var albedo = clamp(col, vec3<f32>(0.0), vec3<f32>(1.0));
+
+  // 3. Roughness and metallic factors.
+  var rough = f32(tri.rough_emit & 0xFFFFu) / 65535.0;
+  var metal = mesh_tri_metallic(tri);
+  if (id != 0u) {
+    rough = m.params.x;
+    metal = m.params.y;
+  }
+
+  // 4. ORM map (r = occlusion, g = roughness, b = metallic).
+  if (id != 0u && mesh_word_present(m.layers.z)) {
+    let lod = lod1 + log2(mesh_word_dim(m.layers.z));
+    let orm = mesh_word_sample(m.layers.z, uv, lod);
+    rough = rough * orm.g;
+    metal = metal * orm.b;
+    ps.occlusion = mix(1.0, orm.r, m.params.z);
+  }
+
+  // 5. Normal map and Toksvig mip-variance roughness widening.
+  var shade_n = h.geom_n;
+  if (id != 0u && mesh_word_present(m.layers.y)) {
+    let frame = mesh_tangent_frame(inst, tri, h.geom_n);
+    if (frame.ok) {
+      let lod = lod1 + log2(mesh_word_dim(m.layers.y));
+      let s = mesh_word_sample(m.layers.y, uv, lod);
+      var xy = (s.xy * 2.0 - vec2<f32>(1.0)) * m.emissive.w;
+      if ((m.flags.x & MESH_MAT_NORMAL_GREEN_DOWN) != 0u) {
+        xy.y = -xy.y;
+      }
+      let z = max(s.z * 2.0 - 1.0, 0.0);
+      let n_raw = frame.t * xy.x + frame.b * xy.y + h.geom_n * z;
+      let n_len = length(n_raw);
+      if (n_len > 1.0e-6) {
+        shade_n = n_raw / n_len;
+      }
+      // Mean-normal length in alpha widens GGX alpha^2 = rough^4 by 2 / kappa = 2(1 - r^2)/(3r - r^3).
+      let r = clamp(s.a, 0.001, 1.0);
+      let inv_kappa = (1.0 - r * r) / (3.0 * r - r * r * r);
+      let r2 = rough * rough;
+      let a2 = min(r2 * r2 + 2.0 * inv_kappa, 1.0);
+      rough = sqrt(sqrt(a2));
+    }
+  }
+
+  // 6. Clamped surface roughness, metallic, and stylised gloss marker.
+  rough = clamp(rough, 0.05, 1.0);
+  metal = clamp(metal, 0.0, 1.0);
+
+  // 8. Procedural micro-grain: never in physical mode; stylised authored follows `grain` flags.
+  if (!PHYSICAL) {
+    let want_grain = select(
+      !has_base,
+      (m.flags.x & MESH_MAT_GRAIN_ON) != 0u,
+      (m.flags.x & (MESH_MAT_GRAIN_OFF | MESH_MAT_GRAIN_ON)) != 0u,
+    );
+    if (want_grain) {
+      let band = clamp(1.0 - h.footprint * 22.0, 0.0, 1.0);
+      let micro = triplanar_micro(h.pos * 1.4, h.geom_n);
+      let grain_amp = mix(0.035, 0.09, rough) * band;
+      albedo = clamp(albedo * (1.0 + micro.x * grain_amp), vec3<f32>(0.0), vec3<f32>(1.0));
+      rough = clamp(rough + micro.y * 0.06 * band, 0.05, 1.0);
+      let up_m = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(shade_n.z) < 0.9);
+      let tm = normalize(cross(up_m, shade_n));
+      let bm = cross(shade_n, tm);
+      shade_n = normalize(shade_n + (tm * micro.x + bm * micro.y) * (0.09 * band));
+    }
+  }
+  let gloss = clamp(mix((1.0 - rough) * 0.45, 0.88, metal), 0.04, 0.90);
+
+  // 7. Emission (cd/m2 via STYL_TO_NITS for physical id != 0; stylised units otherwise) & highlight.
+  let highlighted = (inst.inst_info.z & 2u) != 0u;
+  let hi_col = vec3<f32>(0.12, 0.55, 0.95);
+  if (id != 0u) {
+    var e = m.emissive.rgb;
+    if (mesh_word_present(m.layers.w)) {
+      let lod = lod1 + log2(mesh_word_dim(m.layers.w));
+      e = e * srgb_to_lin(mesh_word_sample(m.layers.w, uv, lod).rgb);
+    }
+    if (PHYSICAL) {
+      var emit_nits = e * STYL_TO_NITS;
+      if (highlighted) {
+        emit_nits = emit_nits + hi_col * STYL_TO_NITS;
+      }
+      ps.emission = vec4<f32>(emit_nits, 1.0);
+      // Mirror cd/m2 into `emissive` so pre-R5 physical dispatch reads the same nits while R5
+      // reads `emission` directly when `emission.a > 0.5`.
+      ps.emissive = emit_nits;
+    } else {
+      var emissive = e * 1.35;
+      if (highlighted) {
+        emissive = emissive + hi_col;
+      }
+      ps.emissive = emissive;
+    }
+  } else {
+    let emit_s = (f32((tri.rough_emit >> 16u) & 0xFFFFu) / 65535.0) * 4.0;
+    var emissive = srgb_to_lin(albedo) * emit_s * 1.35;
+    if (highlighted) {
+      emissive = emissive + hi_col;
+    }
+    ps.emissive = emissive;
+  }
+
+  // 9. Surface fields and flags (class bits stay 0 = opaque).
+  ps.albedo = albedo;
+  ps.rough = rough;
+  ps.gloss = gloss;
+  ps.metallic = metal;
+  ps.shade_n = shade_n;
+  ps.material = id;
+  if (id != 0u && (PHYSICAL || (m.flags.x & MESH_MAT_AUTHORED) != 0u)) {
+    ps.flags = ps.flags | PS_FLAG_AUTHORED;
+  }
+  if (id != 0u && (m.flags.x & MESH_MAT_DOUBLE_SIDED) != 0u) {
+    ps.flags = ps.flags | PS_FLAG_TWO_SIDED;
+  }
+  if ((inst.inst_info.z & INST_FLAG_VIEWMODEL) != 0u) {
+    ps.flags = ps.flags | PS_FLAG_VIEW_MODEL;
+  }
+  return ps;
 }
 
 fn shade_mesh_primary(h: PrimaryHit) -> PrimarySurface {
@@ -48,9 +282,14 @@ fn shade_mesh_primary(h: PrimaryHit) -> PrimarySurface {
     dot(inst.c2l_row2.xyz, h.pos) + inst.c2l_row2.w,
   );
   let bary = mesh_tri_bary(tri, p_local);
+  let id = (tri.material >> TRI_MATERIAL_SHIFT) & TRI_MATERIAL_MASK;
+  let m = mesh_materials.m[min(id, MESH_MATERIAL_COUNT - 1u)];
+  if (PHYSICAL || (id != 0u && (m.flags.x & MESH_MAT_AUTHORED) != 0u)) {
+    return shade_mesh_pbr(h, inst, tri, bary, id, m);
+  }
   // Base colour and texture are both sRGB-encoded albedo (decoded once, in the resolve pass).
   var col = unpack_rgba8_wgsl(tri.rgba).rgb;
-  if (mesh_tri_has_texture(tri)) {
+  if (mesh_word_present(tri.tex_layer)) {
     let d_hit = dir_in_hit_chart(h.primary_dir, h.rot_code, h.view_flip);
     let cos_view = abs(dot(h.geom_n, normalize(d_hit)));
     // The true pixel footprint: `footprint` is floored for the micro-grain band, which would
@@ -64,7 +303,7 @@ fn shade_mesh_primary(h: PrimaryHit) -> PrimarySurface {
   let micro = triplanar_micro(h.pos * 1.4, h.geom_n);
   // Textured triangles carry their own detail: the procedural grain is only for flat-coloured
   // props, and on textured surfaces it shimmers as noise under the jittered upscaler.
-  let band = select(clamp(1.0 - h.footprint * 22.0, 0.0, 1.0), 0.0, mesh_tri_has_texture(tri));
+  let band = select(clamp(1.0 - h.footprint * 22.0, 0.0, 1.0), 0.0, mesh_word_present(tri.tex_layer));
   let grain_amp = mix(0.035, 0.09, rough) * band;
   let albedo = clamp(col * (1.0 + micro.x * grain_amp), vec3<f32>(0.02), vec3<f32>(0.96));
   rough = clamp(rough + micro.y * 0.06 * band, 0.05, 0.98);
