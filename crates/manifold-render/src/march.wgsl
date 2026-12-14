@@ -105,7 +105,8 @@ struct CellStepOut {
 }
 
 // First index in `mesh_insts[0..count]` whose cell is >= `cell`. The renderer uploads instances
-// sorted by cell, so a cell's instances are the contiguous run starting here.
+// sorted by cell, so a cell's instances are the contiguous run starting here. Used by the probe
+// walk and by `cell_inst_run`'s fallback.
 fn mesh_inst_lower_bound(cell: u32, count: u32) -> u32 {
   var lo = 0u;
   var hi = count;
@@ -119,6 +120,30 @@ fn mesh_inst_lower_bound(cell: u32, count: u32) -> u32 {
     }
   }
   return lo;
+}
+
+// `manifold_render::cell_runs::CELL_RUN_NO_TOP` and the margin a ray must clear above it.
+const CELL_RUN_NO_TOP: u32 = 0xFF800000u;
+const CELL_RUN_TOP_EPS: f32 = 1.0e-3;
+
+// Cell-run table texel of `cell` (light binding 29, G-buffer binding 10): x = first instance in the
+// sorted list, y = count, z = bitcast of the highest instance top (cell chart), w = dynamic-light
+// run (reserved). A cell past the table's rows falls back to the binary search with no height skip.
+fn cell_inst_run(cell: u32) -> vec4<u32> {
+  let row = cell >> 8u;
+  let dims = textureDimensions(t_cell_runs);
+  if (row >= dims.y || dims.x < 256u) {
+    let first = mesh_inst_lower_bound(cell, u.counts.w);
+    return vec4<u32>(first, u.counts.w - first, 0x7F800000u, 0u);
+  }
+  return textureLoad(t_cell_runs, vec2<i32>(i32(cell & 255u), i32(row)), 0);
+}
+
+// True when the ray `o + d * t`, t in [0, seg_t], stays above `top` (plus a margin) in this cell,
+// so no instance AABB of the cell can overlap it.
+fn ray_above_run(o: vec3<f32>, d: vec3<f32>, seg_t: f32, top_bits: u32) -> bool {
+  let z_min = min(o.z, o.z + d.z * max(seg_t, 0.0));
+  return z_min > bitcast<f32>(top_bits) + CELL_RUN_TOP_EPS;
 }
 
 // First index in `sprites[0..count]` whose cell is >= `cell`. The renderer uploads sprites sorted

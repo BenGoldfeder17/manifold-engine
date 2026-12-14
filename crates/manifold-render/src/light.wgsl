@@ -315,9 +315,12 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
         cur_step.best_t = 0.0;
         cur_step.hit_inside = true;
       } else if (inst_count > 0u) {
-        inst_cursor = mesh_inst_lower_bound(r_cell, inst_count);
-        w_state = WALK_SCAN_INST;
-        continue;
+        let run = cell_inst_run(r_cell);
+        if (run.y > 0u && !ray_above_run(r_o, r_d, min(cur_step.best_t, max(r_tmax - r_t, 0.0)), run.z)) {
+          inst_cursor = run.x;
+          w_state = WALK_SCAN_INST;
+          continue;
+        }
       }
     } else if (w_state == WALK_SCAN_INST) {
       // Test this cell's contiguous run of instances, at most 16 per outer iteration.

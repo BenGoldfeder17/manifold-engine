@@ -240,9 +240,12 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
         break;
       }
       if (inst_count > 0u) {
-        inst_cursor = mesh_inst_lower_bound(cell, inst_count);
-        state = WALK_SCAN_INST;
-        continue;
+        let run = cell_inst_run(cell);
+        if (vm_phase || (run.y > 0u && !ray_above_run(o, d, cur_step.best_t, run.z))) {
+          inst_cursor = run.x;
+          state = WALK_SCAN_INST;
+          continue;
+        }
       }
     } else if (state == WALK_SCAN_INST) {
       // Test this cell's contiguous run of instances, at most 16 per outer iteration.
