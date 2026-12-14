@@ -27,6 +27,21 @@ const WALK_MESH_BVH: u32 = 2u;
 const INST_FLAG_VIEWMODEL: u32 = 8u;
 // `manifold_assets::INST_FLAG_NO_SHADOW`: skipped by shadow rays (area lights and the sun).
 const INST_FLAG_NO_SHADOW: u32 = 16u;
+// `manifold_assets::INST_FLAG_SHADOW_ONLY`: tested by shadow rays only.
+const INST_FLAG_SHADOW_ONLY: u32 = 32u;
+// `manifold_assets::INST_FLAG_NO_SECONDARY`: skipped by secondary reflection and GI rays.
+const INST_FLAG_NO_SECONDARY: u32 = 64u;
+// `manifold_assets::INST_FLAG_SAMPLED_EMITTER`: carries a sampled emitter material.
+const INST_FLAG_SAMPLED_EMITTER: u32 = 128u;
+// `manifold_assets::INST_CUTOUT_LEVEL_SHIFT` / `_MASK`: 4-bit cutout mip level in meta.z (bits 8..11; 12..31 free).
+const INST_CUTOUT_LEVEL_SHIFT: u32 = 8u;
+const INST_CUTOUT_LEVEL_MASK: u32 = 15u;
+// `manifold_assets::TRI_MATERIAL_SHIFT` / `_MASK`: 12-bit mesh material index in tri.material (bits 16..27).
+const TRI_MATERIAL_SHIFT: u32 = 16u;
+const TRI_MATERIAL_MASK: u32 = 4095u;
+// `manifold_assets::TRI_FLAG_TRANSMISSIVE` / `TRI_FLAG_HASHED_ALPHA` (bits 28..29; 30..31 reserved).
+const TRI_FLAG_TRANSMISSIVE: u32 = 268435456u;
+const TRI_FLAG_HASHED_ALPHA: u32 = 536870912u;
 // `manifold_assets::VIEW_MODEL_REACH`: view-model hits this close to the eye win over walls.
 const VIEW_MODEL_REACH: f32 = 1.5;
 // `mode_flags.w` bit: the frame has view-model instances.
@@ -283,6 +298,10 @@ fn mesh_texel_in(uv: vec2<f32>, tdim: vec2<i32>) -> vec2<i32> {
 // `tex_layer` bit selecting the large (1024x1024) array `t_mesh_tex_large`
 // (`manifold_assets::MESH_TEX_LARGE_BIT`); NO_MESH_TEX (all bits) still means untextured.
 const MESH_TEX_LARGE_BIT: u32 = 0x80000000u;
+// Texture-class bits in `tex_layer` (`manifold_assets::MESH_TEX_*`); test NO_MESH_TEX first.
+const MESH_TEX_CLASS_MASK: u32 = 0xC0000000u;
+const MESH_TEX_HUGE_BITS: u32 = 0xC0000000u;
+const MESH_TEX_INDEX_MASK: u32 = 0x3FFFFFFFu;
 
 fn mesh_tri_is_large(tri: GpuMeshTri) -> bool {
   return (tri.tex_layer & MESH_TEX_LARGE_BIT) != 0u;

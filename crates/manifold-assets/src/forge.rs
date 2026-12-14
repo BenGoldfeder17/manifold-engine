@@ -3455,6 +3455,7 @@ pub fn create_sky_asset(
             sun_dir: sdir,
             sun_color: scol,
             sun_intensity: sint,
+            ..SkySettings::default()
         },
         fog_color: fog_c,
         fog_density: fog_d,
@@ -3631,6 +3632,7 @@ pub fn create_level_asset(
             sun_dir: [0.52, 0.40, 0.75],
             sun_color: [1.0, 0.95, 0.88],
             sun_intensity: 1.95,
+            ..SkySettings::default()
         },
         fog_color: [0.05, 0.07, 0.10],
         fog_density: 0.020,
@@ -3981,6 +3983,7 @@ pub fn studio_preview_blueprint(mesh_id: Option<&str>, material_slug: Option<&st
             sun_dir: [0.45, -0.55, 0.70],
             sun_color: [1.0, 0.95, 0.88],
             sun_intensity: 1.35,
+            ..SkySettings::default()
         },
         fog_color: [0.03, 0.05, 0.08],
         fog_density: 0.010,

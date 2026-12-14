@@ -7,6 +7,7 @@
 
 mod asset_cmd;
 mod audio_cmd;
+mod look_cmd;
 
 use manifold_assets::{
     AssetRegistry, AtlasImage, bake_starter_content, starter_euclidean_blueprint, starter_non_euclidean_blueprint,
@@ -19,8 +20,8 @@ use manifold_core::world::World;
 use manifold_gameplay::{GameEvent, GameSession, LevelManager, PlayerInput, ViewMode};
 use manifold_procgen::{ComposeConfig, LevelArchetype, compose_level};
 use manifold_render::{
-    BackendPreference, DebugView, FrameScene, QualityPreset, RayQuality, RenderConfig, Renderer, UpscaleMode,
-    create_headless_context, enumerate_adapters, render_cpu_preview_png, render_unfolded_map_png,
+    BackendPreference, DebugView, FrameScene, QualityPreset, RayQuality, RenderConfig, Renderer, ShadingModel,
+    UpscaleMode, create_headless_context, enumerate_adapters, render_cpu_preview_png, render_unfolded_map_png,
 };
 use manifold_ui::{UiController, UiLevelItem, UiScreen, UiSettingsSnapshot};
 use serde::{Deserialize, Serialize};
@@ -65,6 +66,8 @@ fn main() {
         "map" => cmd_map(&args[1..]),
         "agree" => cmd_agree(&args[1..]),
         "bench" => cmd_bench(&args[1..]),
+        "look-hashes" => look_cmd::cmd_look_hashes(&args[1..]),
+        "compile-times" => look_cmd::cmd_compile_times(&args[1..]),
         "new" => cmd_new(&args[1..]),
         other => Err(format!("unknown subcommand '{other}'. Run `manifold --help`.")),
     };
@@ -96,6 +99,8 @@ SUBCOMMANDS:
   agree       Verify pixel-by-pixel CPU vs GPU primary ray-tracer parity
   bench       Benchmark shader compilation and GPU ray-tracing + upscaling throughput
   new         Scaffold a new standalone game project wired to LevelManager, AudioCenter & Manifold Engine
+  look-hashes Render the built-in fixture scenes and print one FNV-1a hash pair per case (stylised/physical look regression)
+  compile-times Time shader module parsing and pipeline creation (stylised, and optionally physical)
 
 Run `manifold <SUBCOMMAND> --help` for a subcommand's options.
 ",
@@ -119,12 +124,14 @@ fn subcommand_usage(cmd: &str) -> Option<String> {
         "audio" => "manifold audio list [--dir assets]\n  List the Audio Center catalog and report clips that failed to load.\nmanifold audio preview <slug> [--out out/audio_preview.wav] [--secs 2.5] [--dir assets]\n  Render one asset alone (no ambience hum) to a 16-bit stereo WAV (0.1-30 s).\nmanifold audio validate [--dir assets]\n  Check audio/score.toml, audio/palette.toml, every clip they use (exists and decodes), stem\n  lengths, tempo data, and the audio rule actions and music tracks of every level; exit 1 on errors.\nmanifold audio score [--dir assets]\n  Print the resolved score: parameters, states and layers, transitions, auto rules, stingers,\n  bindings, mix routes, per-level states (and the palette's entries).\nmanifold audio timeline <timeline.toml> [--out out/audio_timeline.wav] [--dir assets]\n  Render a scripted timeline offline (deterministic) and print peak, RMS, clicks and transitions.\n  Keys: seconds, sample_rate, hum, ambience, [[cue]] at, state, state_now, fade, params, stinger,\n  event, music, stop_music, level.\nmanifold audio init-score [--dir assets] [--force]\n  Write commented audio/score.toml and audio/palette.toml templates to start from.".to_string(),
         "levels" => "manifold levels list [--dir assets]\nmanifold levels validate [--dir assets] [--strict]\n  List or validate every level in level_playlist.toml (exit 1 if any fails; warnings are printed, and --strict also fails on any warning).".to_string(),
         "validate" => format!("manifold validate [WORLD SOURCE]\n  Print the validation report as JSON (errors, warnings, reachability_warnings); exit 1 if the world has errors.\n  --strict  also exit 1 if there are any warnings.\n{WORLD_FLAGS}"),
-        "shot" => format!("manifold shot [WORLD SOURCE] [OPTIONS]\n  Render a screenshot PNG.\nOPTIONS:\n  --out <file.png>  (default out/shot.png)   --size WxH (default 1280x720)\n  --quality off|low|high|ultra   --upscale auto|dlss|tsr|bilinear (metalfx = tsr)\n  --preset native|quality|balanced|performance|ultra   --debug <view>\n  --backend auto|vulkan|dx12|metal   --frames <1-64> (default 4)\n  --showcase <index|name>   --no-hud   --cpu (CPU ray-cast preview, no GPU)\n  --third-person  (player 0's built-in third-person view, snapped fully out)\n  --ui-screen hud|dialogue|pause|codex|codex-npcs|levels|settings|controls\n  --talk-npc <npc_id>   (error if the NPC does not exist)\n{WORLD_FLAGS}"),
+        "shot" => format!("manifold shot [WORLD SOURCE] [OPTIONS]\n  Render a screenshot PNG.\nOPTIONS:\n  --out <file.png>  (default out/shot.png)   --size WxH (default 1280x720)\n  --quality off|low|high|ultra   --shading stylised|physical\n  --upscale auto|dlss|tsr|bilinear (metalfx = tsr)\n  --preset native|quality|balanced|performance|ultra   --debug <view>\n  --backend auto|vulkan|dx12|metal   --frames <1-64> (default 4)\n  --showcase <index|name>   --no-hud   --cpu (CPU ray-cast preview, no GPU)\n  --third-person  (player 0's built-in third-person view, snapped fully out)\n  --ui-screen hud|dialogue|pause|codex|codex-npcs|levels|settings|controls\n  --talk-npc <npc_id>   (error if the NPC does not exist)\n{WORLD_FLAGS}"),
         "playtest" => "manifold playtest --script <file.toml> [--out-dir out/playtest] [--size WxH] [--backend ...]\n  Run a scripted playtest; prints a JSON report and exits 1 if an assertion fails.\n  Unknown keys in the script are errors. See the schema in `manifold playtest --schema`.".to_string(),
         "map" => format!("manifold map [WORLD SOURCE] [--out out/map.png] [--size <px>] [--depth <n>]\n  Render the unfolded topology map.\n{WORLD_FLAGS}"),
         "agree" => format!("manifold agree [WORLD SOURCE] [--backend auto|vulkan|dx12|metal]\n  CPU vs GPU primary-ray parity; exit 1 below 99.5%.\n{WORLD_FLAGS}"),
         "bench" => format!("manifold bench [WORLD SOURCE] [--size WxH] [--frames N] [--sprites N [--sprites-here]] [--decals N] [--backend auto|vulkan|dx12|metal]\n  Time shader compilation and frames; --sprites adds N spark billboards (spread over every cell, or all in the player's cell), --decals places N decals over the cells' floors, walls and ceilings.\n{WORLD_FLAGS}"),
         "new" => "manifold new <slug> [--mode euclidean|non_euclidean] [--dir <folder>] [--member] [--force]\n  Scaffold a game crate with its own [workspace] and Cargo.lock, so building it never changes\n  the engine's Cargo.lock. Default folder: games/<slug>; run it with `cd games/<slug>` then\n  `cargo run`. Inside this checkout it depends on the engine crates by relative path, starts\n  from a copy of the engine's Cargo.lock and shares the engine's target/ (.cargo/config.toml).\n  With --dir outside this checkout it depends on the engine by absolute path and has its own\n  target/. --member scaffolds the old layout instead: a member of this workspace (folder\n  directly under games/) that you add to `members` in the root Cargo.toml by hand, which\n  changes the engine's Cargo.lock. Refuses a non-empty folder unless --force.".to_string(),
+        "look-hashes" => "manifold look-hashes [--fixture NAME] [--shading stylised|physical] [--out FILE] [--backend auto|vulkan|dx12|metal]\n  Render the six built-in fixture scenes (room_lights, courtyard_sun, portals, meshes, materials, dynamic) at every case and print `<case> rgba=<hash> resolved=<hash>` lines; compare two runs with diff.".to_string(),
+        "compile-times" => "manifold compile-times [--shading stylised|physical] [--backend auto|vulkan|dx12|metal]\n  Create one renderer (256x144), prepare physical pipelines when asked, and print naga vs pipeline compile milliseconds.".to_string(),
         _ => return None,
     };
     Some(text)
@@ -530,6 +537,7 @@ fn cmd_shot(args: &[String]) -> Result<(), String> {
     let mut ui_screen_arg: Option<String> = None;
     let mut talk_npc_arg: Option<String> = None;
     let mut third_person = false;
+    let mut shading = ShadingModel::Stylised;
 
     let mut i = 0;
     while i < args.len() {
@@ -554,6 +562,11 @@ fn cmd_shot(args: &[String]) -> Result<(), String> {
                     "ultra" => RayQuality::Ultra,
                     other => return Err(format!("unknown --quality '{other}'")),
                 };
+                i += 1;
+            }
+            "--shading" if i + 1 < args.len() => {
+                shading = ShadingModel::from_name(&args[i + 1])
+                    .ok_or_else(|| format!("unknown --shading '{}' (expected stylised|physical)", args[i + 1]))?;
                 i += 1;
             }
             "--upscale" if i + 1 < args.len() => {
@@ -654,12 +667,15 @@ fn cmd_shot(args: &[String]) -> Result<(), String> {
         quality,
         upscale_mode: upscale,
         quality_preset: preset,
-        rcas_sharpness: 0.45,
         output_size: size,
-        max_render_height: 0,
         debug_view,
+        shading,
+        ..RenderConfig::default()
     };
     let mut renderer = Renderer::new(&ctx.device, &ctx.queue, &ctx.info, wgpu::TextureFormat::Rgba8Unorm, cfg);
+    if shading == ShadingModel::Physical {
+        renderer.prepare_physical(&ctx.device, ctx.adapter.get_downlevel_capabilities().flags)?;
+    }
     renderer.upload_cells(&ctx.device, &ctx.queue, &session.gpu_cells);
     if !session.assets.mesh_textures.is_empty() {
         renderer.upload_mesh_textures(&ctx.device, &ctx.queue, &session.assets.mesh_textures);
@@ -790,10 +806,13 @@ fn cmd_shot(args: &[String]) -> Result<(), String> {
 
     let img = AtlasImage { width: w, height: h, rgba };
     fs::write(&out_path, img.encode_png()?).map_err(|e| format!("write error: {e}"))?;
+    let phys_str =
+        renderer.physical_compile_ms().map_or_else(String::new, |ms| format!(", physical_compile={ms:.1}ms"));
     println!(
-        "Rendered '{}' ({w}x{h}, quality={quality:?}, upscaler={}, shader_compile={:.1}ms) on {} [{}] -> {}",
+        "Rendered '{}' ({w}x{h}, quality={quality:?}, upscaler={}, shading={}, shader_compile={:.1}ms{phys_str}) on {} [{}] -> {}",
         session.world.meta.name,
         renderer.active_upscaler().as_str(),
+        shading.name(),
         renderer.shader_compile_ms,
         ctx.report.name,
         ctx.report.backend,
@@ -951,6 +970,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         output_size: size,
         max_render_height: 0,
         debug_view: DebugView::None,
+        ..RenderConfig::default()
     };
     let mut renderer = Renderer::new(&ctx.device, &ctx.queue, &ctx.info, wgpu::TextureFormat::Rgba8Unorm, cfg);
     renderer.upload_cells(&ctx.device, &ctx.queue, &session.gpu_cells);
@@ -2055,6 +2075,7 @@ fn run_playtest(
                     output_size: size,
                     max_render_height: 0,
                     debug_view: DebugView::None,
+                    ..RenderConfig::default()
                 };
                 let mut renderer =
                     Renderer::new(&ctx.device, &ctx.queue, &ctx.info, wgpu::TextureFormat::Rgba8Unorm, cfg);
@@ -2550,6 +2571,8 @@ mod tests {
             "agree",
             "bench",
             "new",
+            "look-hashes",
+            "compile-times",
         ] {
             assert!(subcommand_usage(cmd).is_some(), "{cmd}");
         }

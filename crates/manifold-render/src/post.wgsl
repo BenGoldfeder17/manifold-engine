@@ -16,6 +16,7 @@ struct PostUniforms {
 @group(0) @binding(2) var t_bloom: texture_2d<f32>;
 @group(0) @binding(3) var t_hud: texture_2d<f32>;
 @group(0) @binding(4) var s_linear: sampler;
+@group(0) @binding(5) var<uniform> env: EnvUniforms;
 
 struct VsOut {
   @builtin(position) pos: vec4<f32>,
@@ -76,7 +77,10 @@ fn post_hash(p: vec2<f32>, t: f32) -> f32 {
 fn fs_post_present(in: VsOut) -> @location(0) vec4<f32> {
   let profile = u32(u.flags.x + 0.5);
   let time = u.size_time_exp.z;
-  let exp_scale = max(u.size_time_exp.w, 0.05);
+  var exp_scale = max(u.size_time_exp.w, 0.05);
+  if ((env.flags.y & 1u) != 0u) {
+    exp_scale = u.size_time_exp.w / max(env.exposure.x, 1.0e-12);
+  }
   let bloom_amt = u.effects.x;
   let glitch = u.effects.y;
   let threat = u.effects.z;

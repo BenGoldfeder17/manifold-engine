@@ -18,6 +18,17 @@ pub const LARGE_MESH_TEX_BYTES: usize = (LARGE_MESH_TEX_SIZE * LARGE_MESH_TEX_SI
 /// remaining bits index the large (`1024x1024`) array instead of the `256x256` one.
 /// [`crate::bvh::NO_MESH_TEX`] (all bits set) still means untextured.
 pub const MESH_TEX_LARGE_BIT: u32 = 0x8000_0000;
+/// Top two class bits of a `tex_layer` word (`00` = 256, `10` = 1024, `11` = 2048).
+/// Test [`crate::bvh::NO_MESH_TEX`] (`0xFFFF_FFFF`, which also has class bits `11`) before reading the class.
+pub const MESH_TEX_CLASS_MASK: u32 = 0xC000_0000;
+/// Class bits selecting the huge (`2048x2048`) mesh texture array.
+/// Test [`crate::bvh::NO_MESH_TEX`] (`0xFFFF_FFFF`) before checking class bits.
+pub const MESH_TEX_HUGE_BITS: u32 = 0xC000_0000;
+/// Layer index mask within a `tex_layer` word after clearing the class bits.
+/// Test [`crate::bvh::NO_MESH_TEX`] (`0xFFFF_FFFF`) before masking.
+pub const MESH_TEX_INDEX_MASK: u32 = 0x3FFF_FFFF;
+/// Reference alpha-cutout threshold (0.5 in unorm8) for coverage-preserving mip generation.
+pub const COVERAGE_REFERENCE_CUTOFF: u8 = 128;
 
 /// `true` when `tex_layer` names a layer of the large array (and is not `NO_MESH_TEX`).
 pub fn is_large_layer(tex_layer: u32) -> bool {
@@ -233,6 +244,20 @@ pub fn mip_chain(rgba: &[u8], size: u32) -> Vec<Vec<u8>> {
         levels.push(next.clone());
         cur = Some(next);
     }
+    levels
+}
+
+/// Level 0 and every mip of one RGBA8 colour layer as the GPU stores it: level 0 is
+/// `bleed_transparent_texels(data, size)` (or `data` when nothing bleeds), then [`mip_chain`] of
+/// that level. `physical` selects the physical variant (push-pull fill and coverage-preserving
+/// alpha mips at [`COVERAGE_REFERENCE_CUTOFF`] once enabled); at stage 0 both produce the same bytes.
+/// The CPU twin of cut-out tests reads the same function.
+pub fn layer_mip_chain(data: &[u8], size: u32, _physical: bool) -> Vec<Vec<u8>> {
+    let level0 = bleed_transparent_texels(data, size).unwrap_or_else(|| data.to_vec());
+    let mut levels = Vec::with_capacity(mip_level_count(size) as usize);
+    let mips = mip_chain(&level0, size);
+    levels.push(level0);
+    levels.extend(mips);
     levels
 }
 

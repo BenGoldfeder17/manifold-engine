@@ -315,6 +315,22 @@ impl Pose {
     }
 }
 
+fn default_sun_illuminance_lux() -> f32 {
+    100_000.0
+}
+
+fn default_sun_angular_radius() -> f32 {
+    0.00465
+}
+
+fn is_default_sun_illuminance_lux(v: &f32) -> bool {
+    *v == default_sun_illuminance_lux()
+}
+
+fn is_default_sun_angular_radius(v: &f32) -> bool {
+    *v == default_sun_angular_radius()
+}
+
 /// Outdoor directional sun and sky dome lighting configuration (active when any cell uses `mat::SKY`).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SkySettings {
@@ -324,7 +340,14 @@ pub struct SkySettings {
     /// Normalized direction *towards* the sun in root frame.
     pub sun_dir: [f32; 3],
     pub sun_color: [f32; 3],
+    /// Stylised multiplier; physical shading uses `sun_illuminance_lux`.
     pub sun_intensity: f32,
+    /// Sun illuminance at normal incidence in lux (physical shading only; default 100,000).
+    #[serde(default = "default_sun_illuminance_lux", skip_serializing_if = "is_default_sun_illuminance_lux")]
+    pub sun_illuminance_lux: f32,
+    /// Angular radius of the sun disc in radians (physical shading only; default 0.00465, the real sun).
+    #[serde(default = "default_sun_angular_radius", skip_serializing_if = "is_default_sun_angular_radius")]
+    pub sun_angular_radius: f32,
 }
 
 impl Default for SkySettings {
@@ -336,6 +359,8 @@ impl Default for SkySettings {
             sun_dir: [0.4472136, 0.35777086, 0.8198916],
             sun_color: [1.0, 0.96, 0.88],
             sun_intensity: 2.6,
+            sun_illuminance_lux: default_sun_illuminance_lux(),
+            sun_angular_radius: default_sun_angular_radius(),
         }
     }
 }

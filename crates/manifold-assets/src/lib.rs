@@ -32,6 +32,7 @@ pub mod math;
 pub mod mesh_catalog;
 pub mod mesh_catalog_ext;
 pub mod mesh_catalog_mega;
+pub mod mesh_material;
 pub mod mesh_texture;
 pub mod starter;
 pub mod starter_ext;
@@ -52,9 +53,11 @@ pub use bvh::{
     place_bvh_instance_in_world, tri_alpha,
 };
 pub use bvh::{
-    INST_FLAG_NO_SHADOW, INST_FLAG_VIEWMODEL, MESH_TILT_EPSILON, MeshTilt, VIEW_MODEL_REACH, cpu_ray_view_model,
-    footprint_radius_tilted, make_gpu_mesh_inst_tilted, mesh_axes, place_bvh_instance_in_world_tilted,
-    place_view_model_instance,
+    INST_CUTOUT_LEVEL_MASK, INST_CUTOUT_LEVEL_SHIFT, INST_FLAG_NO_SECONDARY, INST_FLAG_NO_SHADOW,
+    INST_FLAG_SAMPLED_EMITTER, INST_FLAG_SHADOW_ONLY, INST_FLAG_VIEWMODEL, MESH_TILT_EPSILON, MeshTilt,
+    TRI_FLAG_HASHED_ALPHA, TRI_FLAG_TRANSMISSIVE, TRI_MATERIAL_MASK, TRI_MATERIAL_SHIFT, VIEW_MODEL_REACH,
+    cpu_ray_view_model, footprint_radius_tilted, make_gpu_mesh_inst_tilted, mesh_axes,
+    place_bvh_instance_in_world_tilted, place_view_model_instance,
 };
 pub use bvh::{MAX_INSTANCE_COPY_STEPS, instance_unfold_limits};
 pub use bvh::{cpu_ray_mesh_in_cell_layers, cpu_ray_view_model_layers, tri_alpha_layers, tri_alpha_layers_stored};
@@ -82,8 +85,15 @@ pub use materials::{
     MaterialAssetDef, PbrTextureMaps, bake_material_swatch_rgba, bake_pbr_texture_maps, builtin_material_defs,
     materials_wgsl,
 };
+pub use mesh_material::{
+    GpuMeshMaterial, MESH_MAT_ALPHA_CUTOFF_SHIFT, MESH_MAT_AUTHORED, MESH_MAT_DOUBLE_SIDED, MESH_MAT_GRAIN_OFF,
+    MESH_MAT_GRAIN_ON, MESH_MAT_NORMAL_GREEN_DOWN, MESH_MAT_SAMPLED_EMITTER, MESH_MAT_SUBSURFACE_SHIFT, MESH_MAT_THIN,
+    MESH_MAT_TRANSLUCENCY_SHIFT, MESH_MAT_TRANSLUCENT_FOLIAGE, MESH_MAT_TRANSMISSION_SHIFT, MESH_MAT_TRANSMISSIVE,
+    MESH_MATERIAL_COUNT, NO_MESH_MATERIAL,
+};
 pub use mesh_texture::{
-    LARGE_MESH_TEX_BYTES, LARGE_MESH_TEX_SIZE, MESH_TEX_LARGE_BIT, is_large_layer, mip_chain, mip_level_count,
+    COVERAGE_REFERENCE_CUTOFF, LARGE_MESH_TEX_BYTES, LARGE_MESH_TEX_SIZE, MESH_TEX_CLASS_MASK, MESH_TEX_HUGE_BITS,
+    MESH_TEX_INDEX_MASK, MESH_TEX_LARGE_BIT, is_large_layer, layer_mip_chain, mip_chain, mip_level_count,
     resample_rgba_box,
 };
 pub use starter::LARGE_MESH_TEXTURE_LAYERS;
