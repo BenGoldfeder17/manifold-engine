@@ -429,7 +429,7 @@ pub fn mega_npc_templates() -> Vec<NpcTemplateAsset> {
 }
 
 // ============================================================================
-// 3. 12 NEW PHYSICS FOLEY & BIOME .WAV SYNTHESIZERS (total 48 SFX + 16 music = 64)
+// 3. 12 NEW PHYSICS FOLEY & BIOME .WAV SYNTHESIZERS (total 49 SFX + 16 music = 65)
 // ============================================================================
 
 pub fn mega_audio_specs() -> [ExtendedAudioSpec; 12] {

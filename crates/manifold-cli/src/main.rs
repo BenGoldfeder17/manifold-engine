@@ -86,7 +86,7 @@ USAGE:
 SUBCOMMANDS:
   info        Enumerate GPUs (NVIDIA, AMD, Apple Silicon, Intel), backends (DX12/Vulkan/Metal) & upscalers
   asset|make  Universal Asset Forge: create ANY new 3D mesh, PBR material, SFX, music, NPC, sky, or level in 1 command, import files, compile TOML recipes, or GPU-preview (`asset --help`)
-  bake-assets Materialize 836+ file Starter Content pack (200 .glb models, 128 PBR .toml/.png, 64 .wav SFX & music, 20 skies, 20 NPC templates, 10 levels)
+  bake-assets Materialize the 837-file Starter Content pack (200 .glb models, 128 PBR .toml/.png, 65 .wav SFX & music, 20 skies, 20 NPC templates, 10 levels)
   audio       Audio Center: `list`, `preview <slug>`, `validate`, `score`, `timeline <file>`, `init-score` (`audio --help`)
   levels      Inspect the Level Manager playlist (`levels list`) or validate all campaign levels (`levels validate`)
   validate    Compile & lint topological, Euclidean-embedding, collision, and reachability invariants
