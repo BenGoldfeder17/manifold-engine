@@ -2,7 +2,7 @@
 
 use crate::{
     DebugView, DynamicLightInput, FlashlightState, FrameScene, GpuContext, QualityPreset, RayQuality, RenderConfig,
-    Renderer, UpscaleMode, test_support,
+    Renderer, ShadingModel, UpscaleMode, test_support,
 };
 use manifold_assets::starter::MeshPlacement;
 use manifold_assets::{
@@ -245,17 +245,23 @@ pub fn look_cases(only: Option<FixtureId>) -> Vec<LookCase> {
     out
 }
 
-/// The [`RenderConfig`] of a [`LookCase`]: `quality`, `upscale_mode`, `debug_view`,
-/// `output_size: LOOK_SIZE`, `quality_preset: QualityPreset::Quality`, `..RenderConfig::default()`.
-pub fn look_config(case: &LookCase) -> RenderConfig {
+/// The [`RenderConfig`] of a [`LookCase`] with explicit [`ShadingModel`].
+pub fn look_config_for(case: &LookCase, shading: ShadingModel) -> RenderConfig {
     RenderConfig {
         quality: case.quality,
         upscale_mode: case.upscale,
         quality_preset: QualityPreset::Quality,
         output_size: LOOK_SIZE,
         debug_view: case.view,
+        shading,
         ..RenderConfig::default()
     }
+}
+
+/// The [`RenderConfig`] of a [`LookCase`]: `quality`, `upscale_mode`, `debug_view`,
+/// `output_size: LOOK_SIZE`, `quality_preset: QualityPreset::Quality`, `..RenderConfig::default()`.
+pub fn look_config(case: &LookCase) -> RenderConfig {
+    look_config_for(case, ShadingModel::Stylised)
 }
 
 fn quality_snake(q: RayQuality) -> &'static str {
@@ -292,11 +298,12 @@ fn upscale_snake(u: UpscaleMode) -> &'static str {
     }
 }
 
-/// `"<fixture> stylised <quality> <view> <upscale> <frames> rgba=<16 hex> resolved=<16 hex>"`.
-pub fn look_hash_line(case: &LookCase, frame: &FixtureFrame) -> String {
+/// `"<fixture> <shading> <quality> <view> <upscale> <frames> rgba=<16 hex> resolved=<16 hex>"`.
+pub fn look_hash_line_for(case: &LookCase, shading: ShadingModel, frame: &FixtureFrame) -> String {
     format!(
-        "{} stylised {} {} {} {} rgba={:016x} resolved={:016x}",
+        "{} {} {} {} {} {} rgba={:016x} resolved={:016x}",
         case.fixture.name(),
+        shading.name(),
         quality_snake(case.quality),
         view_snake(case.view),
         upscale_snake(case.upscale),
@@ -306,25 +313,38 @@ pub fn look_hash_line(case: &LookCase, frame: &FixtureFrame) -> String {
     )
 }
 
-/// Render every case of [`look_cases`]: one renderer per fixture (created once, reused for its
-/// 13 cases with `renderer.config = look_config(case)` before each), lines in case order.
-pub fn run_look_hashes(ctx: &GpuContext, only: Option<FixtureId>) -> Vec<String> {
+/// `"<fixture> stylised <quality> <view> <upscale> <frames> rgba=<16 hex> resolved=<16 hex>"`.
+pub fn look_hash_line(case: &LookCase, frame: &FixtureFrame) -> String {
+    look_hash_line_for(case, ShadingModel::Stylised, frame)
+}
+
+/// Render every case of [`look_cases`] under `shading`: one renderer per fixture (created once,
+/// physical pipelines prepared once when `shading == ShadingModel::Physical`, reused for its 13
+/// cases), lines in case order.
+pub fn run_look_hashes_for(ctx: &GpuContext, only: Option<FixtureId>, shading: ShadingModel) -> Vec<String> {
     let cases = look_cases(only);
     let mut lines = Vec::with_capacity(cases.len());
     let mut current: Option<(FixtureId, Fixture, Renderer)> = None;
     for case in cases {
         if current.as_ref().is_none_or(|(id, _, _)| *id != case.fixture) {
             let f = fixture(case.fixture);
-            let mut r = test_support::renderer_for(ctx, look_config(&case));
+            let mut r = test_support::renderer_for(ctx, look_config_for(&case, shading));
             upload_fixture(ctx, &mut r, &f);
             current = Some((case.fixture, f, r));
         }
         let (_, f, r) = current.as_mut().unwrap();
-        r.config = look_config(&case);
+        r.config = look_config_for(&case, shading);
         let frame = render_fixture_with(ctx, r, f, case.frames);
-        lines.push(look_hash_line(&case, &frame));
+        lines.push(look_hash_line_for(&case, shading, &frame));
     }
     lines
+}
+
+/// Render every case of [`look_cases`] in [`ShadingModel::Stylised`]: one renderer per fixture
+/// (created once, reused for its 13 cases with `renderer.config = look_config(case)` before
+/// each), lines in case order.
+pub fn run_look_hashes(ctx: &GpuContext, only: Option<FixtureId>) -> Vec<String> {
+    run_look_hashes_for(ctx, only, ShadingModel::Stylised)
 }
 
 fn default_light_color() -> [f32; 3] {

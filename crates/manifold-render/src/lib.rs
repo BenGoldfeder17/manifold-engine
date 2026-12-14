@@ -18,6 +18,7 @@ pub mod device;
 #[doc(hidden)]
 pub mod fixtures;
 mod readback;
+pub mod shading;
 #[doc(hidden)]
 pub mod test_support;
 
@@ -32,13 +33,17 @@ pub use device::{
     required_limits, texture_layers_to_request,
 };
 pub use manifold_upscale::{ActiveUpscaler, GpuVendor, QualityPreset, UpscaleMode};
+pub use shading::{
+    CompileTimes, ShadingModel, gbuffer_shader_source_for, light_shader_source_for, physical_mode_support,
+    physical_mode_support_for_flags, resolve_shader_source_for,
+};
 
 use bytemuck::{Pod, Zeroable};
 use manifold_assets::INST_FLAG_VIEWMODEL;
 use manifold_assets::{AssetRegistry, DecalLook, builtin_decal_look};
 use manifold_assets::{
     AtlasRect, GpuBvhNode, GpuMeshInst, GpuMeshTri, MESH_TEX_SIZE, MeshGpuFrame, decal_atlas, decor_atlas,
-    draw_hud_rgba, materials_wgsl, sprite_atlas,
+    draw_hud_rgba, sprite_atlas,
 };
 use manifold_core::gpu::GpuCell;
 use manifold_core::march::{Surf, march};
@@ -173,6 +178,11 @@ pub struct RenderConfig {
     #[serde(default)]
     pub max_render_height: u32,
     pub debug_view: DebugView,
+    /// Stylised (default) or physical shading. Physical needs [`Renderer::prepare_physical`] (the
+    /// app and `manifold shot --shading physical` call it); without it frames are stylised, warned
+    /// once.
+    #[serde(default)]
+    pub shading: ShadingModel,
 }
 
 impl Default for RenderConfig {
@@ -185,6 +195,7 @@ impl Default for RenderConfig {
             output_size: (1280, 720),
             max_render_height: 0,
             debug_view: DebugView::None,
+            shading: ShadingModel::Stylised,
         }
     }
 }
@@ -559,48 +570,15 @@ impl RenderTargets {
 }
 
 pub fn gbuffer_shader_source() -> String {
-    let mut s = manifold_core::wgsl::prelude();
-    s.push('\n');
-    s.push_str(include_str!("march.wgsl"));
-    s.push('\n');
-    s.push_str(include_str!("gbuffer.wgsl"));
-    s
+    gbuffer_shader_source_for(ShadingModel::Stylised)
 }
 
-/// The light module's own files after prelude and materials, in assembly order (each once).
-pub(crate) const LIGHT_FILES: [(&str, &str); 14] = [
-    ("march.wgsl", include_str!("march.wgsl")),
-    ("shade_common.wgsl", include_str!("shade_common.wgsl")),
-    ("light_decl.wgsl", include_str!("light_decl.wgsl")),
-    ("light_brdf.wgsl", include_str!("light_brdf.wgsl")),
-    ("light_sky.wgsl", include_str!("light_sky.wgsl")),
-    ("light_surface.wgsl", include_str!("light_surface.wgsl")),
-    ("light_mesh.wgsl", include_str!("light_mesh.wgsl")),
-    ("light_mesh_styl.wgsl", include_str!("light_mesh_styl.wgsl")),
-    ("light_cell.wgsl", include_str!("light_cell.wgsl")),
-    ("light_cell_styl.wgsl", include_str!("light_cell_styl.wgsl")),
-    ("light_lights.wgsl", include_str!("light_lights.wgsl")),
-    ("light_jobs.wgsl", include_str!("light_jobs.wgsl")),
-    ("light_secondary.wgsl", include_str!("light_secondary.wgsl")),
-    ("light.wgsl", include_str!("light.wgsl")),
-];
-
 pub fn light_shader_source() -> String {
-    let mut s = manifold_core::wgsl::prelude();
-    s.push('\n');
-    s.push_str(materials_wgsl());
-    for (_, part) in LIGHT_FILES {
-        s.push('\n');
-        s.push_str(part);
-    }
-    s
+    light_shader_source_for(ShadingModel::Stylised)
 }
 
 pub fn resolve_shader_source() -> String {
-    let mut s = manifold_core::wgsl::prelude();
-    s.push('\n');
-    s.push_str(include_str!("resolve.wgsl"));
-    s
+    resolve_shader_source_for(ShadingModel::Stylised)
 }
 
 pub fn post_shader_source() -> &'static str {
@@ -689,6 +667,10 @@ pub struct Renderer {
     post_bgl: wgpu::BindGroupLayout,
     bloom_pipe: wgpu::RenderPipeline,
     present_pipe: wgpu::RenderPipeline,
+    physical: Option<shading::PhysicalPipelines>,
+    compile_times: CompileTimes,
+    physical_refusal: Option<String>,
+    warned_physical_unprepared: bool,
 
     upscaler: Upscaler,
     targets: Option<RenderTargets>,
@@ -727,6 +709,8 @@ impl Renderer {
             label: Some("manifold-post-sm"),
             source: wgpu::ShaderSource::Wgsl(post_shader_source().into()),
         });
+        let t_naga_end = Instant::now();
+        let stylised_naga_ms = (t_naga_end - t0).as_secs_f64() * 1000.0;
 
         let gbuf_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("manifold-gbuf-bgl"),
@@ -766,31 +750,7 @@ impl Renderer {
             bind_group_layouts: &[Some(&gbuf_bgl)],
             immediate_size: 0,
         });
-        let gbuf_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("manifold-gbuf-pipe"),
-            layout: Some(&gbuf_pl),
-            vertex: wgpu::VertexState {
-                module: &gbuf_sm,
-                entry_point: Some("vs_gbuffer"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &gbuf_sm,
-                entry_point: Some("fs_gbuffer"),
-                compilation_options: Default::default(),
-                targets: &[
-                    Some(color_target(wgpu::TextureFormat::Rgba32Float)),
-                    Some(color_target(wgpu::TextureFormat::Rg32Uint)),
-                    Some(color_target(wgpu::TextureFormat::Rgba16Float)),
-                ],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+        let gbuf_pipe = shading::gbuffer_pipeline(device, &gbuf_pl, &gbuf_sm, "manifold-gbuf-pipe");
 
         let light_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("manifold-light-bgl"),
@@ -859,31 +819,17 @@ impl Renderer {
             bind_group_layouts: &[Some(&light_bgl)],
             immediate_size: 0,
         });
-        let light_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("manifold-light-pipe"),
-            layout: Some(&light_pl),
-            vertex: wgpu::VertexState {
-                module: &light_sm,
-                entry_point: Some("vs_light"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &light_sm,
-                entry_point: Some("fs_light"),
-                compilation_options: Default::default(),
-                targets: &[
-                    Some(color_target(wgpu::TextureFormat::Rgba16Float)),
-                    Some(color_target(wgpu::TextureFormat::Rgba16Float)),
-                    Some(color_target(wgpu::TextureFormat::Rgba8Unorm)),
-                ],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+        let light_pipe = shading::light_pipeline(
+            device,
+            &light_pl,
+            &light_sm,
+            &[
+                Some(color_target(wgpu::TextureFormat::Rgba16Float)),
+                Some(color_target(wgpu::TextureFormat::Rgba16Float)),
+                Some(color_target(wgpu::TextureFormat::Rgba8Unorm)),
+            ],
+            "manifold-light-pipe",
+        );
 
         let resolve_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("manifold-resolve-bgl"),
@@ -903,31 +849,7 @@ impl Renderer {
             bind_group_layouts: &[Some(&resolve_bgl)],
             immediate_size: 0,
         });
-        let resolve_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("manifold-resolve-pipe"),
-            layout: Some(&resolve_pl),
-            vertex: wgpu::VertexState {
-                module: &resolve_sm,
-                entry_point: Some("vs_resolve"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &resolve_sm,
-                entry_point: Some("fs_resolve"),
-                compilation_options: Default::default(),
-                targets: &[
-                    Some(color_target(wgpu::TextureFormat::Rgba16Float)),
-                    Some(color_target(wgpu::TextureFormat::R32Float)),
-                    Some(color_target(wgpu::TextureFormat::Rg16Float)),
-                ],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+        let resolve_pipe = shading::resolve_pipeline(device, &resolve_pl, &resolve_sm, "manifold-resolve-pipe");
 
         let post_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("manifold-post-bgl"),
@@ -992,7 +914,11 @@ impl Renderer {
             cache: None,
         });
 
-        let shader_compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let t_pipe_end = Instant::now();
+        let stylised_pipeline_ms = (t_pipe_end - t_naga_end).as_secs_f64() * 1000.0;
+        let shader_compile_ms = (t_pipe_end - t0).as_secs_f64() * 1000.0;
+        let compile_times =
+            CompileTimes { stylised_naga_ms, stylised_pipeline_ms, physical_naga_ms: None, physical_pipeline_ms: None };
 
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("manifold-render-uniforms"),
@@ -1136,6 +1062,10 @@ impl Renderer {
             post_bgl,
             bloom_pipe,
             present_pipe,
+            physical: None,
+            compile_times,
+            physical_refusal: None,
+            warned_physical_unprepared: false,
             upscaler,
             targets: None,
             frame_index: 0,
@@ -1753,6 +1683,93 @@ impl Renderer {
         self.upscaler.active_upscaler()
     }
 
+    /// Compile the physical pipeline set (once; later calls return `Ok(0.0)` immediately). Returns
+    /// the milliseconds this call spent. `Err`, without compiling anything, when `downlevel` lacks
+    /// `FRAGMENT_WRITABLE_STORAGE` (the refusal is remembered and returned again).
+    pub fn prepare_physical(&mut self, device: &wgpu::Device, downlevel: wgpu::DownlevelFlags) -> Result<f64, String> {
+        if self.physical.is_some() {
+            return Ok(0.0);
+        }
+        if let Some(refusal) = &self.physical_refusal {
+            return Err(refusal.clone());
+        }
+        if let Err(err) = physical_mode_support_for_flags(downlevel) {
+            self.physical_refusal = Some(err.clone());
+            return Err(err);
+        }
+
+        let t0 = Instant::now();
+        let gbuf_sm = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("manifold-gbuffer-phys-sm"),
+            source: wgpu::ShaderSource::Wgsl(gbuffer_shader_source_for(ShadingModel::Physical).into()),
+        });
+        let light_sm = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("manifold-light-phys-sm"),
+            source: wgpu::ShaderSource::Wgsl(light_shader_source_for(ShadingModel::Physical).into()),
+        });
+        let resolve_sm = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("manifold-resolve-phys-sm"),
+            source: wgpu::ShaderSource::Wgsl(resolve_shader_source_for(ShadingModel::Physical).into()),
+        });
+        let t_naga_end = Instant::now();
+        let physical_naga_ms = (t_naga_end - t0).as_secs_f64() * 1000.0;
+
+        let gbuf_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("manifold-gbuf-phys-pl"),
+            bind_group_layouts: &[Some(&self.gbuf_bgl)],
+            immediate_size: 0,
+        });
+        let gbuf_pipe = shading::gbuffer_pipeline(device, &gbuf_pl, &gbuf_sm, "manifold-gbuf-phys-pipe");
+
+        let light_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("manifold-light-phys-pl"),
+            bind_group_layouts: &[Some(&self.light_bgl)],
+            immediate_size: 0,
+        });
+        let light_pipe = shading::light_pipeline(
+            device,
+            &light_pl,
+            &light_sm,
+            &[
+                Some(color_target(wgpu::TextureFormat::Rgba16Float)),
+                Some(color_target(wgpu::TextureFormat::Rgba16Float)),
+                Some(color_target(wgpu::TextureFormat::Rgba8Unorm)),
+            ],
+            "manifold-light-phys-pipe",
+        );
+
+        let resolve_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("manifold-resolve-phys-pl"),
+            bind_group_layouts: &[Some(&self.resolve_bgl)],
+            immediate_size: 0,
+        });
+        let resolve_pipe = shading::resolve_pipeline(device, &resolve_pl, &resolve_sm, "manifold-resolve-phys-pipe");
+
+        let t_pipe_end = Instant::now();
+        let physical_pipeline_ms = (t_pipe_end - t_naga_end).as_secs_f64() * 1000.0;
+        let total_ms = (t_pipe_end - t0).as_secs_f64() * 1000.0;
+
+        self.physical = Some(shading::PhysicalPipelines { gbuf_pipe, light_pipe, resolve_pipe });
+        self.compile_times.physical_naga_ms = Some(physical_naga_ms);
+        self.compile_times.physical_pipeline_ms = Some(physical_pipeline_ms);
+        Ok(total_ms)
+    }
+
+    /// Whether [`Renderer::prepare_physical`] succeeded.
+    pub fn physical_ready(&self) -> bool {
+        self.physical.is_some()
+    }
+
+    pub fn compile_times(&self) -> CompileTimes {
+        self.compile_times
+    }
+
+    /// Physical naga + pipeline compile time in milliseconds, `None` before
+    /// [`Renderer::prepare_physical`] succeeded.
+    pub fn physical_compile_ms(&self) -> Option<f64> {
+        Some(self.compile_times.physical_naga_ms? + self.compile_times.physical_pipeline_ms?)
+    }
+
     /// HUD overlay texture uploads so far, as `(full, partial, skipped)`: an overlay with a
     /// [`FrameScene::hud_overlay_revision`] is skipped when the texture already holds that
     /// revision, and uploaded only in its [`FrameScene::hud_overlay_dirty`] rectangles when the
@@ -1791,6 +1808,15 @@ impl Renderer {
         target_view: &wgpu::TextureView,
         scene: &FrameScene<'_>,
     ) {
+        let phys = self.config.shading == ShadingModel::Physical && self.physical.is_some();
+        if self.config.shading == ShadingModel::Physical && !phys && !self.warned_physical_unprepared {
+            self.warned_physical_unprepared = true;
+            let reason = self.physical_refusal.as_deref().unwrap_or("call Renderer::prepare_physical");
+            eprintln!(
+                "manifold-render: warning: physical shading is not prepared ({reason}); rendering stylised (warned once)"
+            );
+        }
+
         let out_sz = (self.config.output_size.0.max(1), self.config.output_size.1.max(1));
         // The preset's size, capped at `max_render_height` (see `planned_render_size`).
         let render_sz = self.planned_render_size(out_sz);
@@ -2107,7 +2133,7 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.gbuf_pipe);
+            pass.set_pipeline(if phys { &self.physical.as_ref().unwrap().gbuf_pipe } else { &self.gbuf_pipe });
             pass.set_bind_group(0, &gbuf_bg, &[]);
             pass.draw(0..3, 0..1);
         }
@@ -2173,7 +2199,7 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.light_pipe);
+            pass.set_pipeline(if phys { &self.physical.as_ref().unwrap().light_pipe } else { &self.light_pipe });
             pass.set_bind_group(0, &light_bg, &[]);
             pass.draw(0..3, 0..1);
         }
@@ -2221,7 +2247,7 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.resolve_pipe);
+            pass.set_pipeline(if phys { &self.physical.as_ref().unwrap().resolve_pipe } else { &self.resolve_pipe });
             pass.set_bind_group(0, &resolve_bg, &[]);
             pass.draw(0..3, 0..1);
         }
@@ -3487,11 +3513,13 @@ mod tests {
 
     #[test]
     fn light_module_is_the_ordered_concatenation_of_its_files() {
-        let names: Vec<&str> = LIGHT_FILES.iter().map(|(n, _)| *n).collect();
+        let files = shading::light_files(ShadingModel::Stylised);
+        let names: Vec<&str> = files.iter().map(|(n, _)| *n).collect();
         let expected = [
             "march.wgsl",
             "shade_common.wgsl",
             "light_decl.wgsl",
+            "light_styl.wgsl",
             "light_brdf.wgsl",
             "light_sky.wgsl",
             "light_surface.wgsl",
@@ -3506,12 +3534,14 @@ mod tests {
         ];
         assert_eq!(names, expected);
         let uniq: std::collections::HashSet<&str> = names.iter().copied().collect();
-        assert_eq!(uniq.len(), names.len(), "duplicate file in LIGHT_FILES");
+        assert_eq!(uniq.len(), names.len(), "duplicate file in light_files(Stylised)");
 
-        let mut expected_src = manifold_core::wgsl::prelude();
+        let mut expected_src = String::from("const PHYSICAL: bool = false;");
         expected_src.push('\n');
-        expected_src.push_str(materials_wgsl());
-        for (_, part) in LIGHT_FILES {
+        expected_src.push_str(&manifold_core::wgsl::prelude());
+        expected_src.push('\n');
+        expected_src.push_str(manifold_assets::materials_wgsl());
+        for (_, part) in files {
             expected_src.push('\n');
             expected_src.push_str(part);
         }
@@ -3706,12 +3736,15 @@ mod tests {
 
     #[test]
     fn all_render_shaders_validate_with_naga() {
-        for (name, src) in [
-            ("gbuffer", gbuffer_shader_source()),
-            ("light", light_shader_source()),
-            ("resolve", resolve_shader_source()),
-            ("post", post_shader_source().to_string()),
-        ] {
+        let mut cases = Vec::new();
+        for m in [ShadingModel::Stylised, ShadingModel::Physical] {
+            let tag = m.name();
+            cases.push((format!("gbuffer:{tag}"), gbuffer_shader_source_for(m)));
+            cases.push((format!("light:{tag}"), light_shader_source_for(m)));
+            cases.push((format!("resolve:{tag}"), resolve_shader_source_for(m)));
+        }
+        cases.push(("post".to_string(), post_shader_source().to_string()));
+        for (name, src) in cases {
             let module =
                 naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("WGSL parse error in {name}:\n{e}"));
             let mut validator =

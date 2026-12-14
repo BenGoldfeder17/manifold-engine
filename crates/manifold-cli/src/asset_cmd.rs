@@ -616,6 +616,7 @@ fn cmd_asset_preview(args: &[String]) -> Result<(), String> {
         output_size: size,
         max_render_height: 0,
         debug_view: DebugView::None,
+        ..RenderConfig::default()
     };
     let mut renderer = Renderer::new(&ctx.device, &ctx.queue, &ctx.info, wgpu::TextureFormat::Rgba8Unorm, cfg);
     renderer.upload_cells(&ctx.device, &ctx.queue, &session.gpu_cells);

@@ -22,8 +22,8 @@ use manifold_core::view::{GameStatus, MAX_PLAYERS, PostProfile};
 use manifold_gameplay::{FrameStats, ManifoldGame, PlayerInput, PlayerView, SessionStepOut, ViewMode};
 use manifold_input::{GamepadFrame, GamepadPoller, GamepadSnapshot, InputAction, InputMap, InputState};
 use manifold_render::{
-    BackendPreference, DebugView, FrameScene, QualityPreset, RayQuality, RenderConfig, Renderer, UpscaleMode,
-    create_headless_context,
+    BackendPreference, DebugView, FrameScene, QualityPreset, RayQuality, RenderConfig, Renderer, ShadingModel,
+    UpscaleMode, create_headless_context,
 };
 use manifold_ui::{UiCommand, UiController, UiLevelItem, UiNav, UiRenderContext, UiSettingsSnapshot};
 use std::path::{Path, PathBuf};
@@ -277,6 +277,7 @@ pub const APP_FLAGS: &[&str] = &[
     "--size",
     "--backend",
     "--quality",
+    "--shading",
     "--preset",
     "--max-render-height",
     "--target-fps",
@@ -332,7 +333,7 @@ fn unknown_flag_hint(flag: &str, game_flags: &[&str]) -> String {
 
 impl AppOptions {
     /// Parse `--headless-shot <path>`, `--size WxH` (logical pixels in a window, pixels
-    /// headless), `--backend vulkan|dx12|metal`, `--quality`,
+    /// headless), `--backend vulkan|dx12|metal`, `--quality`, `--shading stylised|physical`,
     /// `--preset native|quality|balanced|performance|ultra`, `--max-render-height N` (0 = no cap),
     /// `--target-fps N` (dynamic resolution, window only),
     /// `--assets <dir>` (repeatable: an ordered search path), `--players N`, `--split horizontal|vertical`,
@@ -434,6 +435,13 @@ impl AppOptions {
                             RayQuality::High
                         }
                     };
+                    i += 1;
+                }
+                ("--shading", Some(v)) => {
+                    match ShadingModel::from_name(v) {
+                        Some(m) => opts.render_config.shading = m,
+                        None => eprintln!("manifold-app: ignoring --shading '{v}' (expected stylised or physical)"),
+                    }
                     i += 1;
                 }
                 ("--preset", Some(v)) => {
@@ -971,6 +979,16 @@ pub fn run_game<G: ManifoldGame + 'static>(mut game: G, opts: AppOptions) -> Res
     }
 }
 
+/// Prepare the physical pipelines when `renderer.config.shading` asks for them and they are not
+/// ready. Prints nothing and changes no setting: on refusal `prepare_physical` remembers the
+/// error and returns it again at once, and `render_frame`'s warned-once message (which carries
+/// the refusal text) is the only message. The renderer then renders stylised.
+pub fn ensure_shading_ready(renderer: &mut Renderer, device: &wgpu::Device, downlevel: wgpu::DownlevelFlags) {
+    if renderer.config.shading == ShadingModel::Physical && !renderer.physical_ready() {
+        let _ = renderer.prepare_physical(device, downlevel);
+    }
+}
+
 fn upload_session_assets(
     renderer: &mut Renderer,
     device: &wgpu::Device,
@@ -1157,7 +1175,9 @@ where
     let mut cfg = opts.render_config;
     cfg.output_size = opts.initial_size;
 
+    let downlevel = ctx.adapter.get_downlevel_capabilities().flags;
     let mut renderer = Renderer::new(&ctx.device, &ctx.queue, &ctx.info, wgpu::TextureFormat::Rgba8Unorm, cfg);
+    ensure_shading_ready(&mut renderer, &ctx.device, downlevel);
     upload_session_assets(&mut renderer, &ctx.device, &ctx.queue, game.session());
     let mut mesh_tex_rev = game.session().assets.mesh_textures_revision();
     let audio = AudioEngine::silent();
@@ -1200,6 +1220,7 @@ where
             fps: 1.0 / HEADLESS_DT,
         };
         renderer.config = game_render_config(game, renderer.config, &frame_stats);
+        ensure_shading_ready(&mut renderer, &ctx.device, downlevel);
         let sess = game.session();
         if level_changed {
             upload_session_assets(&mut renderer, &ctx.device, &ctx.queue, sess);
@@ -1315,12 +1336,14 @@ where
     let (out_w, out_h) = (opts.initial_size.0.max(1), opts.initial_size.1.max(1));
     let rects = split_screen_rects(players, (out_w, out_h), opts.split);
     let format = wgpu::TextureFormat::Rgba8Unorm;
+    let downlevel = ctx.adapter.get_downlevel_capabilities().flags;
     let mut views: Vec<(Renderer, u64)> = rects
         .iter()
         .map(|rect| {
             let mut cfg = opts.render_config;
             cfg.output_size = (rect.w, rect.h);
             let mut r = Renderer::new(&ctx.device, &ctx.queue, &ctx.info, format, cfg);
+            ensure_shading_ready(&mut r, &ctx.device, downlevel);
             upload_session_assets(&mut r, &ctx.device, &ctx.queue, game.session());
             (r, game.session().assets.mesh_textures_revision())
         })
@@ -1358,6 +1381,7 @@ where
         let adjusted = game_render_config(game, views[0].0.config, &frame_stats);
         for (renderer, _) in &mut views {
             renderer.config = RenderConfig { output_size: renderer.config.output_size, ..adjusted };
+            ensure_shading_ready(renderer, &ctx.device, downlevel);
         }
         let sess = game.session();
         let mut enc = ctx
@@ -1541,6 +1565,7 @@ struct GpuWindowState {
     surface_config: wgpu::SurfaceConfiguration,
     device: wgpu::Device,
     queue: wgpu::Queue,
+    downlevel: wgpu::DownlevelFlags,
     renderer: Renderer,
     /// Split-screen: the renderer of each guest's view (player `i` at `i - 1`) and the mesh
     /// texture revision it has uploaded. Empty with one local player.
@@ -2404,6 +2429,7 @@ impl<G: ManifoldGame> WindowRunner<G> {
             gpu.renderer.config.max_render_height = h;
         }
         gpu.renderer.config = game_render_config(&mut self.game, gpu.renderer.config, &frame_stats);
+        ensure_shading_ready(&mut gpu.renderer, &gpu.device, gpu.downlevel);
     }
 
     /// This window's redraw rate now.
@@ -2495,9 +2521,11 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
         surface_config.present_mode = wgpu::PresentMode::AutoVsync;
         surface.configure(&device, &surface_config);
 
+        let downlevel = adapter.get_downlevel_capabilities().flags;
         let mut rcfg = self.opts.render_config;
         rcfg.output_size = (w, h);
         let mut renderer = Renderer::new(&device, &queue, &info, surface_config.format, rcfg);
+        ensure_shading_ready(&mut renderer, &device, downlevel);
         upload_session_assets(&mut renderer, &device, &queue, self.game.session());
         self.uploaded_generation = self.game.world_generation();
         self.uploaded_mesh_tex_rev = self.game.session().assets.mesh_textures_revision();
@@ -2506,12 +2534,14 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
         let guest_views = (1..self.opts.local_players.clamp(1, MAX_PLAYERS))
             .map(|_| {
                 let mut r = Renderer::new(&device, &queue, &info, surface_config.format, rcfg);
+                ensure_shading_ready(&mut r, &device, downlevel);
                 upload_session_assets(&mut r, &device, &queue, self.game.session());
                 (r, self.uploaded_mesh_tex_rev)
             })
             .collect();
 
-        self.gpu = Some(GpuWindowState { window, surface, surface_config, device, queue, renderer, guest_views });
+        self.gpu =
+            Some(GpuWindowState { window, surface, surface_config, device, queue, downlevel, renderer, guest_views });
         self.set_cursor_capture(true);
         self.last_tick = Instant::now();
     }
@@ -2752,6 +2782,7 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
                             let Some(ctx) = guest_ctxs.get(i - 1) else { continue };
                             // Guests follow the settings menu (quality, upscaler, debug view).
                             r.config = base_cfg;
+                            ensure_shading_ready(r, &gpu.device, gpu.downlevel);
                             let gui = &mut self.guest_uis[i - 1];
                             gui.dialogue_selected = self.ui.dialogue_selected;
                             let _ = gui.render_rgba_cached(ctx, rect.w, rect.h);

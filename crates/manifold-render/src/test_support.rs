@@ -1,6 +1,9 @@
 //! Helpers shared by GPU tests (not part of the engine's API; frozen after stage 0).
 
-use crate::{BackendPreference, FrameScene, GpuContext, RenderConfig, Renderer, create_headless_context, readback};
+use crate::{
+    BackendPreference, FrameScene, GpuContext, RenderConfig, Renderer, ShadingModel, create_headless_context,
+    physical_mode_support, readback,
+};
 
 /// [`create_headless_context`] with [`BackendPreference::Auto`]; on error prints
 /// `"skipping {name}: {error}"` to stderr and returns `None`.
@@ -14,9 +17,26 @@ pub fn gpu_context_or_skip(name: &str) -> Option<GpuContext> {
     }
 }
 
-/// Create a headless RGBA8 [`Renderer`] for `config`.
+/// [`gpu_context_or_skip`], then [`physical_mode_support`]; on error prints
+/// `"skipping {name}: {err}"` to stderr and returns `None`.
+pub fn physical_context_or_skip(name: &str) -> Option<GpuContext> {
+    let ctx = gpu_context_or_skip(name)?;
+    if let Err(err) = physical_mode_support(&ctx.adapter) {
+        eprintln!("skipping {name}: {err}");
+        return None;
+    }
+    Some(ctx)
+}
+
+/// Create a headless RGBA8 [`Renderer`] for `config`, preparing physical pipelines when
+/// `config.shading == ShadingModel::Physical`.
 pub fn renderer_for(ctx: &GpuContext, config: RenderConfig) -> Renderer {
-    Renderer::new(&ctx.device, &ctx.queue, &ctx.info, wgpu::TextureFormat::Rgba8Unorm, config)
+    let mut r = Renderer::new(&ctx.device, &ctx.queue, &ctx.info, wgpu::TextureFormat::Rgba8Unorm, config);
+    if config.shading == ShadingModel::Physical {
+        r.prepare_physical(&ctx.device, ctx.adapter.get_downlevel_capabilities().flags)
+            .unwrap_or_else(|e| panic!("prepare_physical failed: {e}"));
+    }
+    r
 }
 
 /// Render `frames.max(1)` frames with [`Renderer::render_to_rgba8`]; `scene(true)` for the first

@@ -113,6 +113,7 @@ fn renderer(ctx: &GpuContext, world: &World, upscale_mode: UpscaleMode) -> Rende
         output_size: (W, H),
         max_render_height: 0,
         debug_view: DebugView::None,
+        ..RenderConfig::default()
     };
     let mut r = Renderer::new(&ctx.device, &ctx.queue, &ctx.info, wgpu::TextureFormat::Rgba8Unorm, cfg);
     r.upload_cells(&ctx.device, &ctx.queue, &pack_cells(world, &LightBake::flat(world.len(), 0.5)));
