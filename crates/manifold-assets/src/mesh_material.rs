@@ -1,5 +1,6 @@
 //! The mesh material record (one per glTF material of a resident mesh; filled by R11b).
 
+use crate::bvh::NO_MESH_TEX;
 use bytemuck::{Pod, Zeroable};
 
 #[repr(C)]
@@ -39,3 +40,59 @@ pub const MESH_MAT_TRANSLUCENCY_SHIFT: u32 = 8;
 pub const MESH_MAT_ALPHA_CUTOFF_SHIFT: u32 = 16;
 
 const _: () = assert!(std::mem::size_of::<GpuMeshMaterial>() == 64);
+
+/// One glTF material of an imported mesh, as the importer resolved it. [`crate::PartSurface::material`]
+/// names it (1-based; `0` = none).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeshMaterial {
+    /// glTF material name, or `material<i>` (`i` = glTF material index) when unnamed.
+    pub name: String,
+    /// Local layer word, as [`crate::gltf_mesh::StaticTri::tex_layer`] (an index into
+    /// [`crate::MeshAsset::textures`], or with [`crate::MESH_TEX_LARGE_BIT`] into
+    /// [`crate::MeshAsset::large_textures`]); [`NO_MESH_TEX`] = no map.
+    pub base_layer: u32,
+    pub normal_layer: u32,
+    /// `r` occlusion, `g` roughness, `b` metallic, `a` 255 (linear data).
+    pub orm_layer: u32,
+    /// sRGB colour, `a` 255.
+    pub emissive_layer: u32,
+    /// Linear `emissiveFactor` x `KHR_materials_emissive_strength` (HDR, not clamped).
+    pub emissive: [f32; 3],
+    /// `normalTexture.scale` (`1.0` when absent).
+    pub normal_scale: f32,
+    /// `roughnessFactor` as authored (not quantised).
+    pub roughness: f32,
+    /// `metallicFactor` as authored (not quantised).
+    pub metallic: f32,
+    /// `occlusionTexture.strength` (`1.0` when absent).
+    pub occlusion_strength: f32,
+    /// As [`crate::gltf_mesh::StaticTri::alpha_cutoff`]: `0` opaque, `MASK` its cutoff, `BLEND` `0.5`.
+    pub alpha_cutoff: f32,
+    pub double_sided: bool,
+}
+
+impl Default for MeshMaterial {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            base_layer: NO_MESH_TEX,
+            normal_layer: NO_MESH_TEX,
+            orm_layer: NO_MESH_TEX,
+            emissive_layer: NO_MESH_TEX,
+            emissive: [0.0; 3],
+            normal_scale: 1.0,
+            roughness: 1.0,
+            metallic: 1.0,
+            occlusion_strength: 1.0,
+            alpha_cutoff: 0.0,
+            double_sided: false,
+        }
+    }
+}
+
+impl MeshMaterial {
+    /// `true` when this material carries a normal, ORM, or emissive map.
+    pub fn has_maps(&self) -> bool {
+        self.normal_layer != NO_MESH_TEX || self.orm_layer != NO_MESH_TEX || self.emissive_layer != NO_MESH_TEX
+    }
+}

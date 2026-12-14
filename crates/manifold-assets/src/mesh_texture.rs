@@ -307,6 +307,21 @@ fn downsample_half_unweighted(rgba: &[u8], size: u32, srgb_colour: bool) -> Vec<
     out
 }
 
+/// Source span `[k * src / dst, (k + 1) * src / dst)` of each destination texel `k`, as
+/// `(first_src_index, per_texel_overlap_weights)`.
+fn box_spans(src: usize, dst: usize) -> Vec<(usize, Vec<f32>)> {
+    (0..dst)
+        .map(|k| {
+            let a = k as f64 * src as f64 / dst as f64;
+            let b = (k + 1) as f64 * src as f64 / dst as f64;
+            let first = a.floor() as usize;
+            let last = ((b.ceil() as usize).max(first + 1)).min(src);
+            let ws = (first..last).map(|i| ((b.min(i as f64 + 1.0) - a.max(i as f64)).max(0.0)) as f32).collect();
+            (first, ws)
+        })
+        .collect()
+}
+
 /// Resample an RGBA8 image (`w x h`) to a square `dst x dst` layer. An image no larger than the
 /// layer on either side is copied (when it is exactly `dst x dst`) or enlarged nearest-neighbour;
 /// otherwise each layer texel is the area-weighted (box) average of the source texels it covers,
@@ -329,20 +344,7 @@ pub fn resample_rgba_box(w: u32, h: u32, rgba: &[u8], dst: u32) -> Vec<u8> {
         }
         return out;
     }
-    // Source span [k * n / d, (k + 1) * n / d) of destination texel k, as (first, last, weights).
-    let spans = |n: usize| -> Vec<(usize, Vec<f32>)> {
-        (0..d)
-            .map(|k| {
-                let a = k as f64 * n as f64 / d as f64;
-                let b = (k + 1) as f64 * n as f64 / d as f64;
-                let first = a.floor() as usize;
-                let last = ((b.ceil() as usize).max(first + 1)).min(n);
-                let ws = (first..last).map(|i| ((b.min(i as f64 + 1.0) - a.max(i as f64)).max(0.0)) as f32).collect();
-                (first, ws)
-            })
-            .collect()
-    };
-    let (xs, ys) = (spans(sw), spans(sh));
+    let (xs, ys) = (box_spans(sw, d), box_spans(sh, d));
     for (y, (fy, wy)) in ys.iter().enumerate() {
         for (x, (fx, wx)) in xs.iter().enumerate() {
             let mut acc = Acc::default();
@@ -356,6 +358,129 @@ pub fn resample_rgba_box(w: u32, h: u32, rgba: &[u8], dst: u32) -> Vec<u8> {
             }
             let di = (y * d + x) * 4;
             acc.write(&mut out[di..di + 4]);
+        }
+    }
+    out
+}
+
+/// Resample a linear data RGBA8 image (`w x h`, e.g. ORM) to a square `dst x dst` layer: plain
+/// area-weighted byte average per channel (no sRGB transfer, no alpha weighting), with nearest-
+/// neighbour enlargement when `w <= dst && h <= dst`. A buffer too short for `w x h` gives an
+/// all-255 layer.
+pub fn resample_data_box(w: u32, h: u32, data: &[u8], dst: u32) -> Vec<u8> {
+    let d = dst.max(1) as usize;
+    let (sw, sh) = (w.max(1) as usize, h.max(1) as usize);
+    let mut out = vec![255u8; d * d * 4];
+    if data.len() < sw * sh * 4 {
+        return out;
+    }
+    if sw <= d && sh <= d {
+        for y in 0..d {
+            let sy = (y * sh / d).min(sh - 1);
+            for x in 0..d {
+                let sx = (x * sw / d).min(sw - 1);
+                let (si, di) = ((sy * sw + sx) * 4, (y * d + x) * 4);
+                out[di..di + 4].copy_from_slice(&data[si..si + 4]);
+            }
+        }
+        return out;
+    }
+    let (xs, ys) = (box_spans(sw, d), box_spans(sh, d));
+    for (y, (fy, wy)) in ys.iter().enumerate() {
+        for (x, (fx, wx)) in xs.iter().enumerate() {
+            let mut sum = [0.0f32; 4];
+            let mut w_sum = 0.0f32;
+            for (j, &ky) in wy.iter().enumerate() {
+                for (i, &kx) in wx.iter().enumerate() {
+                    let wt = ky * kx;
+                    if wt > 0.0 {
+                        let si = ((fy + j) * sw + fx + i) * 4;
+                        for c in 0..4 {
+                            sum[c] += data[si + c] as f32 * wt;
+                        }
+                        w_sum += wt;
+                    }
+                }
+            }
+            let inv = 1.0 / w_sum.max(1.0e-12);
+            let di = (y * d + x) * 4;
+            for c in 0..4 {
+                out[di + c] = (sum[c] * inv).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    out
+}
+
+#[inline]
+fn decode_unit_normal(px: &[u8]) -> [f32; 3] {
+    let x = 2.0 * (px[0] as f32 / 255.0) - 1.0;
+    let y = 2.0 * (px[1] as f32 / 255.0) - 1.0;
+    let z = 2.0 * (px[2] as f32 / 255.0) - 1.0;
+    let len = (x * x + y * y + z * z).sqrt();
+    if len < 1.0e-6 { [0.0, 0.0, 1.0] } else { [x / len, y / len, z / len] }
+}
+
+#[inline]
+fn encode_normal_mean(m: [f32; 3]) -> [u8; 4] {
+    let len = (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).sqrt();
+    let u = if len < 1.0e-6 { [0.0, 0.0, 1.0] } else { [m[0] / len, m[1] / len, m[2] / len] };
+    let enc = |v: f32| ((v + 1.0) * 127.5).round().clamp(0.0, 255.0) as u8;
+    let a = (len.clamp(0.0, 1.0) * 255.0).round() as u8;
+    [enc(u[0]), enc(u[1]), enc(u[2]), a]
+}
+
+/// Resample a tangent-space normal RGBA8 image (`w x h`) to a square `dst x dst` layer. Each source
+/// texel is decoded as `normalize(2 * rgb / 255 - 1) * (a / 255)` (degenerate vectors become
+/// `(0, 0, 1)`). Reduction computes the area-weighted mean `m`, storing `normalize(m)` in `rgb` and
+/// `|m|` (Toksvig mean length) in `a`. Enlargement and equal size copy the normalised texel with
+/// alpha `255`. A buffer too short for `w x h` gives an all-`(128, 128, 255, 255)` layer.
+pub fn resample_normal_box(w: u32, h: u32, data: &[u8], dst: u32) -> Vec<u8> {
+    let d = dst.max(1) as usize;
+    let (sw, sh) = (w.max(1) as usize, h.max(1) as usize);
+    let mut out = vec![0u8; d * d * 4];
+    if data.len() < sw * sh * 4 {
+        for px in out.as_chunks_mut::<4>().0 {
+            *px = [128, 128, 255, 255];
+        }
+        return out;
+    }
+    if sw <= d && sh <= d {
+        for y in 0..d {
+            let sy = (y * sh / d).min(sh - 1);
+            for x in 0..d {
+                let sx = (x * sw / d).min(sw - 1);
+                let (si, di) = ((sy * sw + sx) * 4, (y * d + x) * 4);
+                let u = decode_unit_normal(&data[si..si + 4]);
+                out[di..di + 4].copy_from_slice(&encode_normal_mean(u));
+            }
+        }
+        return out;
+    }
+    let (xs, ys) = (box_spans(sw, d), box_spans(sh, d));
+    for (y, (fy, wy)) in ys.iter().enumerate() {
+        for (x, (fx, wx)) in xs.iter().enumerate() {
+            let mut sum = [0.0f32; 3];
+            let mut w_sum = 0.0f32;
+            for (j, &ky) in wy.iter().enumerate() {
+                for (i, &kx) in wx.iter().enumerate() {
+                    let wt = ky * kx;
+                    if wt > 0.0 {
+                        let si = ((fy + j) * sw + fx + i) * 4;
+                        let u = decode_unit_normal(&data[si..si + 4]);
+                        let a = data[si + 3] as f32 / 255.0;
+                        let wa = wt * a;
+                        sum[0] += u[0] * wa;
+                        sum[1] += u[1] * wa;
+                        sum[2] += u[2] * wa;
+                        w_sum += wt;
+                    }
+                }
+            }
+            let inv = 1.0 / w_sum.max(1.0e-12);
+            let m = [sum[0] * inv, sum[1] * inv, sum[2] * inv];
+            let di = (y * d + x) * 4;
+            out[di..di + 4].copy_from_slice(&encode_normal_mean(m));
         }
     }
     out
@@ -527,5 +652,37 @@ mod tests {
         let big = resample_rgba_box(2, 2, &small, 256);
         assert_eq!(&big[..4], &[0, 0, 0, 255]);
         assert_eq!(&big[128 * 4..128 * 4 + 4], &[255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn data_resampling_averages_bytes_without_srgb_or_alpha() {
+        let src = [0u8, 0, 0, 0, 255, 255, 255, 255];
+        let data_avg = resample_data_box(2, 1, &src, 1);
+        assert_eq!(data_avg, vec![128, 128, 128, 128]);
+        let col_avg = resample_rgba_box(2, 1, &src, 1);
+        assert_ne!(col_avg, data_avg);
+        // Short buffer gives all-255.
+        assert_eq!(resample_data_box(4, 4, &[0u8; 4], 2), vec![255u8; 16]);
+    }
+
+    #[test]
+    fn normals_are_renormalised_after_reduction() {
+        // 2x2 image: left column +x (255, 128, 128, 255), right column +y (128, 255, 128, 255).
+        let mut src = Vec::with_capacity(16);
+        for _ in 0..2 {
+            src.extend_from_slice(&[255, 128, 128, 255, 128, 255, 128, 255]);
+        }
+        let out = resample_normal_box(2, 2, &src, 1);
+        assert_eq!(out.len(), 4);
+        let nx = 2.0 * (out[0] as f32 / 255.0) - 1.0;
+        let ny = 2.0 * (out[1] as f32 / 255.0) - 1.0;
+        let nz = 2.0 * (out[2] as f32 / 255.0) - 1.0;
+        let len = (nx * nx + ny * ny + nz * nz).sqrt();
+        assert!((len - 1.0).abs() < 0.02, "expected unit normal, got ({nx}, {ny}, {nz}) len={len}");
+        let ang_deg = ny.atan2(nx).to_degrees();
+        assert!((ang_deg - 45.0).abs() < 1.0, "expected 45 deg, got {ang_deg:.3} deg");
+        assert!(out[3].abs_diff(180) <= 1, "expected alpha ~180 (255 * 0.7071), got {}", out[3]);
+        // Short buffer gives flat +z (128, 128, 255, 255).
+        assert_eq!(resample_normal_box(4, 4, &[0u8; 4], 1), vec![128, 128, 255, 255]);
     }
 }

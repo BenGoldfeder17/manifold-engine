@@ -88,8 +88,8 @@ pub use gltf_mesh::{
     load_gltf_bytes_with_limits, load_gltf_from_bytes, load_gltf_from_path, load_gltf_path,
 };
 pub use gltf_mesh::{
-    FALLBACK_TARGET_HEIGHT, MeshImportOptions, MeshOrigin, MeshSizing, load_gltf_bytes_with_options,
-    load_gltf_bytes_with_options_and_limits, load_gltf_path_with_options,
+    FALLBACK_TARGET_HEIGHT, ImportReport, MeshImportOptions, MeshOrigin, MeshSizing, load_gltf_bytes_with_options,
+    load_gltf_bytes_with_options_and_limits, load_gltf_bytes_with_report, load_gltf_path_with_options,
 };
 pub use gltf_mesh::{MAX_SKIN_INFLUENCES, MeshSkin, PartSkin, PartSurface, Skin};
 pub use materials::{
@@ -100,7 +100,7 @@ pub use mesh_material::{
     GpuMeshMaterial, MESH_MAT_ALPHA_CUTOFF_SHIFT, MESH_MAT_AUTHORED, MESH_MAT_DOUBLE_SIDED, MESH_MAT_GRAIN_OFF,
     MESH_MAT_GRAIN_ON, MESH_MAT_NORMAL_GREEN_DOWN, MESH_MAT_SAMPLED_EMITTER, MESH_MAT_SUBSURFACE_SHIFT, MESH_MAT_THIN,
     MESH_MAT_TRANSLUCENCY_SHIFT, MESH_MAT_TRANSLUCENT_FOLIAGE, MESH_MAT_TRANSMISSION_SHIFT, MESH_MAT_TRANSMISSIVE,
-    MESH_MATERIAL_COUNT, NO_MESH_MATERIAL,
+    MESH_MATERIAL_COUNT, MeshMaterial, NO_MESH_MATERIAL,
 };
 pub use mesh_texture::{
     COVERAGE_REFERENCE_CUTOFF, LARGE_MESH_TEX_BYTES, LARGE_MESH_TEX_SIZE, MESH_TEX_CLASS_MASK, MESH_TEX_HUGE_BITS,

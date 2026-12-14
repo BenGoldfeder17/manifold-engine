@@ -11,15 +11,17 @@
 //!   second kind [`MeshAsset::authored_to_local`] keeps mapping the original authored points;
 //! - every mesh part as its own node (child of the part's node, in part order), split into
 //!   primitives by material;
-//! - one material per distinct (roughness, metallic, emission, texture) with
-//!   `KHR_materials_emissive_strength` when the emission exceeds 1;
-//! - per-triangle colour (`COLOR_0`), the vertex normals and the triangle texture coordinates;
+//! - one material per distinct (roughness, metallic, emission, texture, mesh material) with
+//!   `KHR_materials_emissive_strength` when the emission exceeds 1, plus any imported normal,
+//!   ORM (`occlusionTexture` + `metallicRoughnessTexture`), emissive map and `doubleSided` flag;
+//! - per-triangle colour (`COLOR_0`), the vertex normals, triangle texture coordinates and any
+//!   kept vertex tangents (`TANGENT`);
 //! - the mesh's texture layers as embedded PNG images;
 //! - skins of skinned parts (`JOINTS_0`, `WEIGHTS_0`, inverse bind matrices);
 //! - every animation clip, by name, with its interpolation mode.
 
 use crate::bvh::NO_MESH_TEX;
-use crate::gltf_mesh::{ChannelValues, CoordSpace, Interpolation, MeshAsset, StaticTri};
+use crate::gltf_mesh::{ChannelValues, CoordSpace, Interpolation, MeshAsset, MeshPart, StaticTri};
 use crate::math::{MAT4_IDENTITY, Mat4, mat4_mul, normalize3, srgb_to_linear, unpack_rgba8, unpack_rough_emit};
 use crate::mesh_texture::{LARGE_MESH_TEX_BYTES, LARGE_MESH_TEX_SIZE, MESH_TEX_LARGE_BIT, is_large_layer};
 use serde_json::{Value, json};
@@ -119,14 +121,16 @@ struct MatKey {
     metallic_bits: u32,
     tex_layer: u32,
     alpha_cutoff_bits: u32,
+    material: u16,
 }
 
-fn mat_key(st: &StaticTri) -> MatKey {
+fn mat_key(part: &MeshPart, st: &StaticTri) -> MatKey {
     MatKey {
         rough_emit: st.rough_emit,
         metallic_bits: st.metallic.to_bits(),
         tex_layer: st.tex_layer,
         alpha_cutoff_bits: st.alpha_cutoff.to_bits(),
+        material: part.surface.material,
     }
 }
 
@@ -239,20 +243,46 @@ pub fn export_glb(asset: &MeshAsset) -> Vec<u8> {
             image_for_large[layer] = Some(textures.len() - 1);
         }
     }
+    let tex_for_layer = |layer: u32| -> Option<usize> {
+        if layer == NO_MESH_TEX {
+            return None;
+        }
+        if is_large_layer(layer) {
+            image_for_large.get((layer & !MESH_TEX_LARGE_BIT) as usize).copied().flatten()
+        } else {
+            image_for_layer.get(layer as usize).copied().flatten()
+        }
+    };
     let mut material_index = |key: MatKey, b_mats: &mut Vec<Value>, uses: &mut bool| -> usize {
         if let Some(i) = mat_keys.iter().position(|k| *k == key) {
             return i;
         }
+        let mm = (key.material != 0).then(|| asset.materials.get((key.material - 1) as usize)).flatten();
         let (rough, emit) = unpack_rough_emit(key.rough_emit);
+        let mm_non_grey = mm.is_some_and(|m| m.emissive[0] != m.emissive[1] || m.emissive[1] != m.emissive[2]);
+        let mm_hdr_over_4 = mm.is_some_and(|m| m.emissive[0].max(m.emissive[1]).max(m.emissive[2]) > 4.0);
+        let mm_rich = mm.is_some_and(|m| m.has_maps() || m.double_sided || mm_non_grey || mm_hdr_over_4);
         let mut m = json!({
             "name": format!("{}_mat{}", asset.id, b_mats.len()),
             "pbrMetallicRoughness": {
                 "baseColorFactor": [1.0, 1.0, 1.0, 1.0],
-                "metallicFactor": f32::from_bits(key.metallic_bits),
-                "roughnessFactor": rough,
+                "metallicFactor": if mm_rich { mm.unwrap().metallic } else { f32::from_bits(key.metallic_bits) },
+                "roughnessFactor": if mm_rich { mm.unwrap().roughness } else { rough },
             },
         });
-        if emit > 0.0 {
+        if let Some(mesh_mat) = mm.filter(|_| mm_rich) {
+            let e = mesh_mat.emissive;
+            let max_e = e[0].max(e[1]).max(e[2]);
+            if max_e > 0.0 {
+                if max_e <= 1.0 {
+                    m["emissiveFactor"] = json!(e);
+                } else {
+                    m["emissiveFactor"] = json!([e[0] / max_e, e[1] / max_e, e[2] / max_e]);
+                    m["extensions"] = json!({ "KHR_materials_emissive_strength": { "emissiveStrength": max_e } });
+                    *uses = true;
+                }
+            }
+        } else if emit > 0.0 {
             if emit <= 1.0 {
                 m["emissiveFactor"] = json!([emit, emit, emit]);
             } else {
@@ -266,15 +296,31 @@ pub fn export_glb(asset: &MeshAsset) -> Vec<u8> {
             m["alphaMode"] = json!("MASK");
             m["alphaCutoff"] = json!(cutoff);
         }
-        let image = if is_large_layer(key.tex_layer) {
-            image_for_large.get((key.tex_layer & !MESH_TEX_LARGE_BIT) as usize)
-        } else {
-            image_for_layer.get(key.tex_layer as usize)
-        };
-        if key.tex_layer != NO_MESH_TEX
-            && let Some(Some(tex)) = image
-        {
+        if let Some(tex) = tex_for_layer(key.tex_layer) {
             m["pbrMetallicRoughness"]["baseColorTexture"] = json!({ "index": tex });
+        }
+        if let Some(mesh_mat) = mm {
+            if let Some(tex) = tex_for_layer(mesh_mat.normal_layer) {
+                let mut nt = json!({ "index": tex });
+                if mesh_mat.normal_scale != 1.0 {
+                    nt["scale"] = json!(mesh_mat.normal_scale);
+                }
+                m["normalTexture"] = nt;
+            }
+            if let Some(tex) = tex_for_layer(mesh_mat.orm_layer) {
+                let mut ot = json!({ "index": tex });
+                if mesh_mat.occlusion_strength != 1.0 {
+                    ot["strength"] = json!(mesh_mat.occlusion_strength);
+                }
+                m["occlusionTexture"] = ot;
+                m["pbrMetallicRoughness"]["metallicRoughnessTexture"] = json!({ "index": tex });
+            }
+            if let Some(tex) = tex_for_layer(mesh_mat.emissive_layer) {
+                m["emissiveTexture"] = json!({ "index": tex });
+            }
+            if mesh_mat.double_sided {
+                m["doubleSided"] = json!(true);
+            }
         }
         mat_keys.push(key);
         b_mats.push(m);
@@ -285,16 +331,18 @@ pub fn export_glb(asset: &MeshAsset) -> Vec<u8> {
     let mut meshes: Vec<Value> = Vec::new();
     for (pi, part) in asset.parts.iter().enumerate() {
         let part_skin = asset.skin.as_ref().and_then(|s| s.parts.get(pi)).and_then(Option::as_ref);
+        let has_tangents = !part.surface.tangents.is_empty() && part.surface.tangents.len() == part.vertices.len();
         let mut primitives = Vec::new();
         let mut start = 0usize;
         while start < part.tris.len() {
-            let key = mat_key(&part.tris[start]);
+            let key = mat_key(part, &part.tris[start]);
             let mut end = start + 1;
-            while end < part.tris.len() && mat_key(&part.tris[end]) == key {
+            while end < part.tris.len() && mat_key(part, &part.tris[end]) == key {
                 end += 1;
             }
             let mut pos = Vec::new();
             let mut nrm = Vec::new();
+            let mut tan = Vec::new();
             let mut uvs = Vec::new();
             let mut col = Vec::new();
             let mut jnt: Vec<u16> = Vec::new();
@@ -323,6 +371,11 @@ pub fn export_glb(asset: &MeshAsset) -> Vec<u8> {
                     uvs.extend_from_slice(&v.uv);
                     col.extend_from_slice(&rgba);
                 }
+                if has_tangents {
+                    for idx in st.indices {
+                        tan.extend_from_slice(&part.surface.tangents[idx as usize]);
+                    }
+                }
                 if let Some(ps) = part_skin {
                     for idx in st.indices {
                         jnt.extend_from_slice(&ps.joints[idx as usize]);
@@ -336,19 +389,22 @@ pub fn export_glb(asset: &MeshAsset) -> Vec<u8> {
                 let a_nrm = b.float_accessor(&nrm, 3, "VEC3", false);
                 let a_uv = b.float_accessor(&uvs, 2, "VEC2", false);
                 let a_col = b.float_accessor(&col, 4, "VEC4", false);
-                primitives.push(json!({
-                    "attributes": { "POSITION": a_pos, "NORMAL": a_nrm, "TEXCOORD_0": a_uv, "COLOR_0": a_col },
-                    "material": mat,
-                    "mode": 4,
-                }));
+                let mut attrs = json!({ "POSITION": a_pos, "NORMAL": a_nrm, "TEXCOORD_0": a_uv, "COLOR_0": a_col });
+                if has_tangents {
+                    let a_tan = b.float_accessor(&tan, 4, "VEC4", false);
+                    attrs["TANGENT"] = json!(a_tan);
+                }
                 if part_skin.is_some() {
                     let a_jnt = b.u16_accessor(&jnt, 4, "VEC4");
                     let a_wgt = b.float_accessor(&wgt, 4, "VEC4", false);
-                    if let Some(attrs) = primitives.last_mut().and_then(|p| p.get_mut("attributes")) {
-                        attrs["JOINTS_0"] = json!(a_jnt);
-                        attrs["WEIGHTS_0"] = json!(a_wgt);
-                    }
+                    attrs["JOINTS_0"] = json!(a_jnt);
+                    attrs["WEIGHTS_0"] = json!(a_wgt);
                 }
+                primitives.push(json!({
+                    "attributes": attrs,
+                    "material": mat,
+                    "mode": 4,
+                }));
             }
             start = end;
         }

@@ -17,9 +17,9 @@ use std::f32::consts::{PI, TAU};
 
 pub use crate::gltf_export::export_glb;
 pub use crate::gltf_import::{
-    ImportLimits, load_gltf_bytes, load_gltf_bytes_with_limits, load_gltf_bytes_with_options,
-    load_gltf_bytes_with_options_and_limits, load_gltf_from_bytes, load_gltf_from_path, load_gltf_path,
-    load_gltf_path_with_options,
+    ImportLimits, ImportReport, load_gltf_bytes, load_gltf_bytes_with_limits, load_gltf_bytes_with_options,
+    load_gltf_bytes_with_options_and_limits, load_gltf_bytes_with_report, load_gltf_from_bytes, load_gltf_from_path,
+    load_gltf_path, load_gltf_path_with_options,
 };
 
 /// Size in bytes of one `256x256` RGBA8 mesh texture layer.
@@ -284,10 +284,17 @@ pub struct MeshPart {
     pub surface: PartSurface,
 }
 
-/// Per-part surface data beyond the base attributes (tangents, a second texture-coordinate set,
-/// the part's material): filled by the importer's `read_surface_attributes`. Empty for now.
+/// Per-part surface data beyond the base attributes: its material reference and vertex tangents,
+/// filled by the importer's `read_surface_attributes`.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct PartSurface {}
+pub struct PartSurface {
+    /// 1-based index into [`MeshAsset::materials`]; `0` = none (procedural parts, or primitives
+    /// with the glTF default material).
+    pub material: u16,
+    /// Per-vertex `TANGENT` attributes in glTF space before the node transform (`w` = bitangent
+    /// sign); empty, or exactly `MeshPart::vertices.len()` entries.
+    pub tangents: Vec<[f32; 4]>,
+}
 
 /// Most joint influences per vertex (glTF `JOINTS_0` / `WEIGHTS_0`).
 pub const MAX_SKIN_INFLUENCES: usize = 4;
@@ -361,6 +368,8 @@ pub struct MeshAsset {
     /// Offset of `large_textures[0]` in the GPU large texture array (set by
     /// `AssetRegistry::add_mesh`, like [`MeshAsset::tex_base`]).
     pub large_tex_base: u32,
+    /// Resolved glTF materials of this mesh, indexed 1-based by [`PartSurface::material`].
+    pub materials: Vec<crate::mesh_material::MeshMaterial>,
     /// Offset added to an authored point, after the axis change, before [`MeshAsset::norm_scale`].
     ///
     /// The full chain from the file's coordinate space (glTF Y-up scene space after the node
@@ -517,6 +526,7 @@ impl MeshAsset {
             tex_base: 0,
             large_textures: Vec::new(),
             large_tex_base: 0,
+            materials: Vec::new(),
             norm_offset: [0.0; 3],
             norm_scale: 1.0,
             target_height: match options.sizing {
@@ -1110,6 +1120,12 @@ impl MeshAsset {
     /// indices with [`crate::mesh_texture::MESH_TEX_LARGE_BIT`] before finishing the mesh).
     pub fn with_large_textures(mut self, large: Vec<Vec<u8>>) -> Self {
         self.large_textures = large;
+        self
+    }
+
+    /// The same mesh with `materials` as its resolved material list.
+    pub fn with_materials(mut self, materials: Vec<crate::mesh_material::MeshMaterial>) -> Self {
+        self.materials = materials;
         self
     }
 }

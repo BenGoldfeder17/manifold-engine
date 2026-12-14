@@ -14,20 +14,24 @@
 //! triangle-fan primitives (point and line primitives are skipped; a file with only those is an
 //! error); per-vertex colour times `baseColorFactor` (both linear in glTF; averaged per triangle
 //! and stored sRGB-encoded like every albedo in the engine, alpha kept); per-vertex normals
-//! (smooth shading; a primitive without normals is flat-shaded) and texture coordinates (not
-//! wrapped, so tiling survives); roughness, metallic, emission (`emissiveFactor` x
-//! `KHR_materials_emissive_strength`) and `alphaMode` (`MASK` cuts out below `alphaCutoff`,
-//! `BLEND` is treated as `MASK` at 0.5) per material; the base-colour texture (sRGB, on the
-//! texture-coordinate set it names) as a `256x256` RGBA8 layer, or with
-//! [`MeshImportOptions::texture_size`] 1024 and an image larger than 256 on a side as a
-//! `1024x1024` large layer (larger images are reduced with an area filter, smaller ones enlarged
-//! nearest-neighbour); skins (4 influences per vertex via `JOINTS_0` / `WEIGHTS_0`, up to
-//! [`ImportLimits::max_joints`] joints per skin, node transform of a skinned mesh ignored as glTF
-//! requires, repairs and ignored influence sets listed in [`crate::MeshSkin::notes`]); and every
-//! animation clip with its name and interpolation mode.
+//! (smooth shading; a primitive without normals is flat-shaded), texture coordinates (not wrapped,
+//! so tiling survives, with one `KHR_texture_transform` per material baked into the vertex UVs)
+//! and vertex tangents (`TANGENT`, kept where a material keeps a normal map without a rotating or
+//! mirroring UV transform); roughness, metallic, full linear RGB emission (`emissiveFactor` x
+//! `KHR_materials_emissive_strength`), `doubleSided` and `alphaMode` (`MASK` cuts out below
+//! `alphaCutoff`, `BLEND` is treated as `MASK` at 0.5) per material; core PBR textures
+//! (`baseColorTexture`, `normalTexture` + `scale`, `metallicRoughnessTexture` and
+//! `occlusionTexture` + `strength` packed into one ORM layer, `emissiveTexture`) as `256x256`
+//! RGBA8 layers, or with [`MeshImportOptions::texture_size`] 1024 and an image larger than 256 on
+//! a side as `1024x1024` large layers (colour reduced with linear-light box filter, ORM with
+//! linear byte box filter, normals with vector-averaging box filter storing Toksvig mean length in
+//! alpha; smaller images enlarged nearest-neighbour); skins (4 influences per vertex via
+//! `JOINTS_0` / `WEIGHTS_0`, up to [`ImportLimits::max_joints`] joints per skin, node transform of
+//! a skinned mesh ignored as glTF requires, repairs and ignored influence sets listed in
+//! [`crate::MeshSkin::notes`]); and every animation clip with its name and interpolation mode.
 //!
-//! Not imported: morph targets, cameras, lights, normal / occlusion / metallic-roughness textures,
-//! `KHR_texture_transform`.
+//! Not imported: morph targets, cameras, lights, additional UV sets beyond one per material,
+//! extensions other than `KHR_materials_emissive_strength` and `KHR_texture_transform`.
 //!
 //! The importer is a sequence of readers (`read_nodes`, `read_materials`, ...) over one `ImportCx`;
 //! see `import_inner`.
@@ -38,8 +42,12 @@ use crate::gltf_mesh::{
     MeshImportOptions, MeshNode, MeshPart, MeshSkin, MeshVertex, PartSkin, PartSurface, Skin, StaticTri,
 };
 use crate::math::{MAT4_IDENTITY, Mat4, linear_to_srgb, pack_rgba_f32, pack_rough_emit};
-use crate::mesh_texture::{LARGE_MESH_TEX_SIZE, MESH_TEX_LARGE_BIT, resample_rgba_box};
+use crate::mesh_material::MeshMaterial;
+use crate::mesh_texture::{
+    LARGE_MESH_TEX_SIZE, MESH_TEX_LARGE_BIT, is_large_layer, resample_data_box, resample_normal_box, resample_rgba_box,
+};
 use gltf::mesh::Mode;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// Resource limits applied while importing a glTF file.
@@ -78,6 +86,22 @@ impl Default for ImportLimits {
     }
 }
 
+/// What an import kept, reduced, split or dropped, one line per item, in file order.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ImportReport {
+    pub kept: Vec<String>,
+    pub reduced: Vec<String>,
+    /// Populated by automatic mesh splitting; empty until then.
+    pub split: Vec<String>,
+    pub dropped: Vec<String>,
+}
+
+impl ImportReport {
+    pub fn is_empty(&self) -> bool {
+        self.kept.is_empty() && self.reduced.is_empty() && self.split.is_empty() && self.dropped.is_empty()
+    }
+}
+
 /// Import a `.glb` / `.gltf` from memory. External file references are not allowed (embed them
 /// or use [`load_gltf_path`]). Texture layers are kept in [`MeshAsset::textures`].
 pub fn load_gltf_bytes(id: impl Into<String>, bytes: &[u8], target_height: f32) -> Result<MeshAsset, String> {
@@ -90,6 +114,15 @@ pub fn load_gltf_bytes_with_options(
     bytes: &[u8],
     options: &MeshImportOptions,
 ) -> Result<MeshAsset, String> {
+    load_gltf_bytes_with_report(id, bytes, options).map(|(asset, _)| asset)
+}
+
+/// Like [`load_gltf_bytes_with_options`], also returning what was kept, reduced and dropped.
+pub fn load_gltf_bytes_with_report(
+    id: impl Into<String>,
+    bytes: &[u8],
+    options: &MeshImportOptions,
+) -> Result<(MeshAsset, ImportReport), String> {
     import_guarded(id.into(), bytes, None, options, &ImportLimits::default())
         .map_err(|e| format!("failed to import glTF bytes: {e}"))
 }
@@ -108,6 +141,7 @@ pub fn load_gltf_path_with_options(
     let bytes = std::fs::read(path).map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
     let base = path.parent().unwrap_or_else(|| Path::new("."));
     import_guarded(id.into(), &bytes, Some(base), options, &ImportLimits::default())
+        .map(|(asset, _)| asset)
         .map_err(|e| format!("failed to import glTF '{}': {e}", path.display()))
 }
 
@@ -119,6 +153,7 @@ pub fn load_gltf_bytes_with_limits(
     limits: &ImportLimits,
 ) -> Result<MeshAsset, String> {
     import_guarded(id.into(), bytes, None, &MeshImportOptions::target_height(target_height), limits)
+        .map(|(asset, _)| asset)
 }
 
 /// Import with explicit options and [`ImportLimits`].
@@ -128,7 +163,7 @@ pub fn load_gltf_bytes_with_options_and_limits(
     options: &MeshImportOptions,
     limits: &ImportLimits,
 ) -> Result<MeshAsset, String> {
-    import_guarded(id.into(), bytes, None, options, limits)
+    import_guarded(id.into(), bytes, None, options, limits).map(|(asset, _)| asset)
 }
 
 /// Legacy entry point: like [`load_gltf_bytes`], and also appends the mesh's texture layers to
@@ -167,7 +202,7 @@ fn import_guarded(
     base: Option<&Path>,
     options: &MeshImportOptions,
     limits: &ImportLimits,
-) -> Result<MeshAsset, String> {
+) -> Result<(MeshAsset, ImportReport), String> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| import_inner(id, bytes, base, options, limits))) {
         Ok(r) => r,
         Err(_) => Err("malformed glTF (the glTF reader rejected the file's data layout)".into()),
@@ -316,16 +351,8 @@ fn image_bytes(
     std::fs::read(&path).map_err(|e| format!("image '{}': {e}", path.display()))
 }
 
-/// Decode (PNG or JPEG, any bit depth or channel count) and resample to `256x256` RGBA8.
-#[cfg(test)]
-fn decode_image_256(bytes: &[u8], limits: &ImportLimits) -> Result<Vec<u8>, String> {
-    decode_image(bytes, limits, false).map(|(rgba, _)| rgba)
-}
-
-/// Decode (PNG or JPEG, any bit depth or channel count) into a square RGBA8 layer: `1024x1024`
-/// when `large` is allowed and the image is larger than 256 on a side, else `256x256`. Larger
-/// images are reduced with an area (box) filter. Returns the layer and whether it is large.
-fn decode_image(bytes: &[u8], limits: &ImportLimits, large: bool) -> Result<(Vec<u8>, bool), String> {
+/// Decode raw PNG/JPEG image bytes into `(width, height, rgba8)` under [`ImportLimits`].
+fn decode_rgba_raw(bytes: &[u8], limits: &ImportLimits) -> Result<(u32, u32, Vec<u8>), String> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| format!("image format: {e}"))?;
@@ -335,9 +362,46 @@ fn decode_image(bytes: &[u8], limits: &ImportLimits, large: bool) -> Result<(Vec
     lim.max_alloc = Some(limits.max_image_alloc);
     reader.limits(lim);
     let img = reader.decode().map_err(|e| format!("image decode: {e}"))?.to_rgba8();
-    let is_large = large && img.width().max(img.height()) > MESH_TEX_SIZE;
+    let (w, h) = (img.width(), img.height());
+    Ok((w, h, img.into_raw()))
+}
+
+/// Decode (PNG or JPEG, any bit depth or channel count) and resample to `256x256` RGBA8.
+#[cfg(test)]
+fn decode_image_256(bytes: &[u8], limits: &ImportLimits) -> Result<Vec<u8>, String> {
+    decode_image(bytes, limits, false).map(|(rgba, _, _, _)| rgba)
+}
+
+/// Decode (PNG or JPEG, any bit depth or channel count) into a square RGBA8 layer: `1024x1024`
+/// when `large` is allowed and the image is larger than 256 on a side, else `256x256`. Larger
+/// images are reduced with an area (box) filter. Returns `(layer, is_large, src_w, src_h)`.
+fn decode_image(bytes: &[u8], limits: &ImportLimits, large: bool) -> Result<(Vec<u8>, bool, u32, u32), String> {
+    let (w, h, raw) = decode_rgba_raw(bytes, limits)?;
+    let is_large = large && w.max(h) > MESH_TEX_SIZE;
     let side = if is_large { LARGE_MESH_TEX_SIZE } else { MESH_TEX_SIZE };
-    Ok((resample_rgba_box(img.width(), img.height(), img.as_raw(), side), is_large))
+    Ok((resample_rgba_box(w, h, &raw, side), is_large, w, h))
+}
+
+fn image_label(doc: &gltf::Document, index: usize) -> &str {
+    let Some(ji) = doc.as_json().images.get(index) else {
+        return "embedded";
+    };
+    if let Some(name) = ji.name.as_deref().filter(|s| !s.is_empty()) {
+        return name;
+    }
+    if let Some(uri) = ji.uri.as_deref().filter(|s| !s.is_empty() && !s.starts_with("data:")) {
+        return uri;
+    }
+    "embedded"
+}
+
+fn report_image_reduction(cx: &mut ImportCx<'_>, img: usize, w: u32, h: u32, side: u32, role: &str, mat_name: &str) {
+    if w > side || h > side || w != h {
+        let label = image_label(cx.doc, img);
+        cx.report
+            .reduced
+            .push(format!("image #{img} '{label}' {w}x{h} stored at {side}x{side} ({role} of material '{mat_name}')"));
+    }
 }
 
 /// Nearest-neighbour resample of an RGBA8 image to `256x256` (identity for `256x256` input).
@@ -374,7 +438,8 @@ struct ImportCx<'a> {
     in_scene: Vec<bool>,
     /// Triangles of the primitives read so far, against `limits.max_triangles`.
     tri_total: usize,
-    // Reserved for the import report field.
+    /// Import report accumulated across readers.
+    report: ImportReport,
 }
 
 impl<'a> ImportCx<'a> {
@@ -400,16 +465,7 @@ impl<'a> ImportCx<'a> {
                 }
             }
         }
-        Self {
-            doc,
-            buffers,
-            base,
-            options,
-            limits,
-            in_scene,
-            tri_total: 0,
-            // Reserved for the import report initialiser.
-        }
+        Self { doc, buffers, base, options, limits, in_scene, tri_total: 0, report: ImportReport::default() }
     }
 }
 
@@ -425,6 +481,97 @@ struct SkinImport {
     notes: Vec<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TexTransform {
+    offset: [f32; 2],
+    rotation: f32,
+    scale: [f32; 2],
+}
+
+impl TexTransform {
+    fn non_identity(offset: [f32; 2], rotation: f32, scale: [f32; 2]) -> Option<Self> {
+        if offset == [0.0, 0.0] && rotation == 0.0 && scale == [1.0, 1.0] {
+            None
+        } else {
+            Some(Self { offset, rotation, scale })
+        }
+    }
+
+    fn preserves_tangents(self) -> bool {
+        self.rotation == 0.0 && self.scale[0] > 0.0 && self.scale[1] > 0.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct UvChoice {
+    set: u32,
+    transform: Option<TexTransform>,
+}
+
+/// One map reference as the file gives it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MapRef {
+    image: usize,
+    uv: UvChoice,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ParsedMapRef {
+    Valid(MapRef),
+    InvalidTransform,
+}
+
+fn uv_from_info(info: &gltf::texture::Info<'_>) -> UvChoice {
+    let base_tc = info.tex_coord();
+    match info.texture_transform() {
+        Some(tt) => UvChoice {
+            set: tt.tex_coord().unwrap_or(base_tc),
+            transform: TexTransform::non_identity(tt.offset(), tt.rotation(), tt.scale()),
+        },
+        None => UvChoice { set: base_tc, transform: None },
+    }
+}
+
+fn parse_json_vec2(val: &serde_json::Value) -> Option<[f32; 2]> {
+    let arr = val.as_array()?;
+    if arr.len() != 2 {
+        return None;
+    }
+    let a = arr[0].as_f64()? as f32;
+    let b = arr[1].as_f64()? as f32;
+    (a.is_finite() && b.is_finite()).then_some([a, b])
+}
+
+fn parse_json_texture_transform(base_tc: u32, ext: Option<&serde_json::Value>) -> Option<UvChoice> {
+    let Some(val) = ext else {
+        return Some(UvChoice { set: base_tc, transform: None });
+    };
+    let map = val.as_object()?;
+    let offset = match map.get("offset") {
+        Some(v) => parse_json_vec2(v)?,
+        None => [0.0, 0.0],
+    };
+    let rotation = match map.get("rotation") {
+        Some(v) => {
+            let r = v.as_f64()? as f32;
+            if !r.is_finite() {
+                return None;
+            }
+            r
+        }
+        None => 0.0,
+    };
+    let scale = match map.get("scale") {
+        Some(v) => parse_json_vec2(v)?,
+        None => [1.0, 1.0],
+    };
+    let set = match map.get("texCoord") {
+        Some(v) => u32::try_from(v.as_u64()?).ok()?,
+        None => base_tc,
+    };
+    Some(UvChoice { set, transform: TexTransform::non_identity(offset, rotation, scale) })
+}
+
 /// One glTF material as the importer uses it.
 #[derive(Clone, Debug, PartialEq)]
 struct ImportedMaterial {
@@ -435,8 +582,19 @@ struct ImportedMaterial {
     alpha_cutoff: f32,
     /// Largest component of `emissiveFactor` x `KHR_materials_emissive_strength` (1 when absent).
     emit: f32,
-    /// Base-colour texture: (glTF image index, texture-coordinate set).
+    /// Base-colour texture: (glTF image index, effective texture-coordinate set).
     base_color: Option<(usize, u32)>,
+    name: String,
+    base_uv: Option<UvChoice>,
+    normal: Option<(ParsedMapRef, f32)>,
+    metallic_roughness: Option<MapRef>,
+    occlusion: Option<(ParsedMapRef, f32)>,
+    emissive_map: Option<MapRef>,
+    emissive_rgb: [f32; 3],
+    double_sided: bool,
+    uv: UvChoice,
+    local: u16,
+    mesh_material: MeshMaterial,
 }
 
 impl ImportedMaterial {
@@ -448,8 +606,45 @@ impl ImportedMaterial {
             gltf::material::AlphaMode::Blend => 0.5,
         };
         let ev = material.emissive_factor();
-        let emit = ev[0].max(ev[1]).max(ev[2]) * material.emissive_strength().unwrap_or(1.0);
-        let base_color = pbr.base_color_texture().map(|info| (info.texture().source().index(), info.tex_coord()));
+        let es = material.emissive_strength().unwrap_or(1.0);
+        let emissive_rgb = [ev[0] * es, ev[1] * es, ev[2] * es];
+        let emit = emissive_rgb[0].max(emissive_rgb[1]).max(emissive_rgb[2]);
+        let (base_color, base_uv) = match pbr.base_color_texture() {
+            Some(info) => {
+                let uv = uv_from_info(&info);
+                (Some((info.texture().source().index(), uv.set)), Some(uv))
+            }
+            None => (None, None),
+        };
+        let name = match material.name() {
+            Some(n) => n.to_string(),
+            None => match material.index() {
+                Some(i) => format!("material{i}"),
+                None => String::new(),
+            },
+        };
+        let normal = material.normal_texture().map(|nt| {
+            let parsed = match parse_json_texture_transform(nt.tex_coord(), nt.extension_value("KHR_texture_transform"))
+            {
+                Some(uv) => ParsedMapRef::Valid(MapRef { image: nt.texture().source().index(), uv }),
+                None => ParsedMapRef::InvalidTransform,
+            };
+            (parsed, nt.scale())
+        });
+        let metallic_roughness = pbr
+            .metallic_roughness_texture()
+            .map(|info| MapRef { image: info.texture().source().index(), uv: uv_from_info(&info) });
+        let occlusion = material.occlusion_texture().map(|ot| {
+            let parsed = match parse_json_texture_transform(ot.tex_coord(), ot.extension_value("KHR_texture_transform"))
+            {
+                Some(uv) => ParsedMapRef::Valid(MapRef { image: ot.texture().source().index(), uv }),
+                None => ParsedMapRef::InvalidTransform,
+            };
+            (parsed, ot.strength())
+        });
+        let emissive_map = material
+            .emissive_texture()
+            .map(|info| MapRef { image: info.texture().source().index(), uv: uv_from_info(&info) });
         Self {
             base_color_factor: pbr.base_color_factor(),
             roughness: pbr.roughness_factor(),
@@ -457,6 +652,17 @@ impl ImportedMaterial {
             alpha_cutoff,
             emit,
             base_color,
+            name,
+            base_uv,
+            normal,
+            metallic_roughness,
+            occlusion,
+            emissive_map,
+            emissive_rgb,
+            double_sided: material.double_sided(),
+            uv: UvChoice::default(),
+            local: 0,
+            mesh_material: MeshMaterial::default(),
         }
     }
 
@@ -471,6 +677,17 @@ impl ImportedMaterial {
             alpha_cutoff: 0.0,
             emit: 0.0,
             base_color: None,
+            name: String::new(),
+            base_uv: None,
+            normal: None,
+            metallic_roughness: None,
+            occlusion: None,
+            emissive_map: None,
+            emissive_rgb: [0.0; 3],
+            double_sided: false,
+            uv: UvChoice::default(),
+            local: 0,
+            mesh_material: MeshMaterial::default(),
         }
     }
 }
@@ -529,7 +746,7 @@ fn import_inner(
     base: Option<&Path>,
     options: &MeshImportOptions,
     limits: &ImportLimits,
-) -> Result<MeshAsset, String> {
+) -> Result<(MeshAsset, ImportReport), String> {
     let gltf::Gltf { document: doc, blob } = gltf::Gltf::from_slice(bytes).map_err(|e| e.to_string())?;
     check_document_limits(&doc, limits)?;
     let buffers = gltf::import_buffers(&doc, base, blob).map_err(|e| e.to_string())?;
@@ -555,7 +772,7 @@ fn import_inner(
     .with_large_textures(images.large_textures);
     finish_materials(&mut cx, &materials, &mut asset)?;
     let asset = finish_skins(&mut cx, skins, asset)?;
-    Ok(asset)
+    Ok((asset, cx.report))
 }
 
 fn check_document_limits(doc: &gltf::Document, limits: &ImportLimits) -> Result<(), String> {
@@ -678,17 +895,25 @@ fn read_skins(cx: &mut ImportCx<'_>) -> Result<SkinImport, String> {
 }
 
 fn read_materials(cx: &mut ImportCx<'_>) -> ImportedMaterials {
+    for ext in cx.doc.extensions_used() {
+        if ext != "KHR_materials_emissive_strength" && ext != "KHR_texture_transform" {
+            cx.report.dropped.push(format!("extension {ext} is not read"));
+        }
+    }
     let list = cx.doc.materials().map(|m| ImportedMaterial::from_gltf(&m)).collect();
     ImportedMaterials { list, default: ImportedMaterial::gltf_default() }
 }
 
 fn read_base_color_images(cx: &mut ImportCx<'_>, materials: &ImportedMaterials) -> Result<ImportedImages, String> {
     let mut used: Vec<usize> = Vec::new();
+    let mut first_mat: BTreeMap<usize, String> = BTreeMap::new();
     for node in cx.doc.nodes().filter(|n| cx.in_scene[n.index()]) {
         if let Some(mesh) = node.mesh() {
             for prim in mesh.primitives() {
-                if let Some((img, _)) = materials.of(&prim).base_color {
+                let mat = materials.of(&prim);
+                if let Some((img, _)) = mat.base_color {
                     used.push(img);
+                    first_mat.entry(img).or_insert_with(|| mat.name.clone());
                 }
             }
         }
@@ -705,8 +930,11 @@ fn read_base_color_images(cx: &mut ImportCx<'_>, materials: &ImportedMaterials) 
     let mut layers: Vec<u32> = Vec::with_capacity(used.len());
     for &img in &used {
         let raw = image_bytes(cx.doc, img, cx.buffers, cx.base, cx.limits)?;
-        let (rgba, is_large) = decode_image(&raw, cx.limits, cx.options.wants_large_textures())
+        let (rgba, is_large, w, h) = decode_image(&raw, cx.limits, cx.options.wants_large_textures())
             .map_err(|e| format!("image #{img}: {e}"))?;
+        let side = if is_large { LARGE_MESH_TEX_SIZE } else { MESH_TEX_SIZE };
+        let mat_name = first_mat.get(&img).map(String::as_str).unwrap_or("");
+        report_image_reduction(cx, img, w, h, side, "baseColorTexture", mat_name);
         if is_large {
             layers.push(large_textures.len() as u32 | MESH_TEX_LARGE_BIT);
             large_textures.push(rgba);
@@ -718,12 +946,390 @@ fn read_base_color_images(cx: &mut ImportCx<'_>, materials: &ImportedMaterials) 
     Ok(ImportedImages { textures, large_textures, used, layers })
 }
 
-/// Normal, occlusion, metallic-roughness and emissive maps and their transforms (not read yet).
+/// Normal, occlusion, metallic-roughness and emissive maps, UV-set selection, and layer packing.
 fn read_material_maps(
-    _cx: &mut ImportCx<'_>,
-    _materials: &mut ImportedMaterials,
-    _images: &mut ImportedImages,
+    cx: &mut ImportCx<'_>,
+    materials: &mut ImportedMaterials,
+    images: &mut ImportedImages,
 ) -> Result<(), String> {
+    let mut used_mat = vec![false; materials.list.len()];
+    for node in cx.doc.nodes().filter(|n| cx.in_scene[n.index()]) {
+        if let Some(mesh) = node.mesh() {
+            for prim in mesh.primitives() {
+                if let Some(mi) = prim.material().index() {
+                    used_mat[mi] = true;
+                }
+            }
+        }
+    }
+
+    // 1. Assign local 1-based material IDs, pick each used material's single UV set + transform,
+    //    and drop maps that use another UV set, another transform, or an invalid transform.
+    struct KeptPlan {
+        normal: Option<(usize, f32)>,
+        mr: Option<usize>,
+        occ: Option<(usize, f32)>,
+        emissive: Option<usize>,
+    }
+    let mut plans: Vec<Option<KeptPlan>> = Vec::with_capacity(materials.list.len());
+    let mut distinct_images: BTreeSet<usize> = images.used.iter().copied().collect();
+    let mut next_local: u16 = 1;
+
+    for (mi, mat) in materials.list.iter_mut().enumerate() {
+        if !used_mat[mi] {
+            plans.push(None);
+            continue;
+        }
+        mat.local = next_local;
+        next_local = next_local.saturating_add(1);
+
+        let valid_normal = match mat.normal {
+            Some((ParsedMapRef::Valid(r), scale)) => Some((r, scale)),
+            Some((ParsedMapRef::InvalidTransform, _)) => {
+                cx.report.dropped.push(format!(
+                    "material '{}': normalTexture has an invalid KHR_texture_transform and was dropped",
+                    mat.name
+                ));
+                None
+            }
+            None => None,
+        };
+        let valid_occ = match mat.occlusion {
+            Some((ParsedMapRef::Valid(r), strength)) => Some((r, strength)),
+            Some((ParsedMapRef::InvalidTransform, _)) => {
+                cx.report.dropped.push(format!(
+                    "material '{}': occlusionTexture has an invalid KHR_texture_transform and was dropped",
+                    mat.name
+                ));
+                None
+            }
+            None => None,
+        };
+
+        let chosen_uv = mat
+            .base_uv
+            .or_else(|| valid_normal.map(|(r, _)| r.uv))
+            .or_else(|| mat.metallic_roughness.map(|r| r.uv))
+            .or_else(|| valid_occ.map(|(r, _)| r.uv))
+            .or_else(|| mat.emissive_map.map(|r| r.uv))
+            .unwrap_or_default();
+        mat.uv = chosen_uv;
+
+        let mut check_map = |slot: &str, mref: MapRef| -> Option<usize> {
+            if mref.uv == chosen_uv {
+                distinct_images.insert(mref.image);
+                Some(mref.image)
+            } else {
+                if mref.uv.transform != chosen_uv.transform {
+                    cx.report.dropped.push(format!(
+                        "material '{}': {slot} uses TEXCOORD_{} with a different KHR_texture_transform; the engine samples one UV set per material",
+                        mat.name, mref.uv.set
+                    ));
+                } else {
+                    cx.report.dropped.push(format!(
+                        "material '{}': {slot} uses TEXCOORD_{}; the engine samples one UV set per material",
+                        mat.name, mref.uv.set
+                    ));
+                }
+                None
+            }
+        };
+
+        let normal = valid_normal.and_then(|(r, scale)| check_map("normalTexture", r).map(|img| (img, scale)));
+        let mr = mat.metallic_roughness.and_then(|r| check_map("metallicRoughnessTexture", r));
+        let occ = valid_occ.and_then(|(r, strength)| check_map("occlusionTexture", r).map(|img| (img, strength)));
+        let emissive = mat.emissive_map.and_then(|r| check_map("emissiveTexture", r));
+
+        plans.push(Some(KeptPlan { normal, mr, occ, emissive }));
+    }
+
+    if distinct_images.len() > cx.limits.max_images {
+        return Err(format!("{} textures (limit {})", distinct_images.len(), cx.limits.max_images));
+    }
+
+    // 2. Decode, pack and deduplicate layers in ascending material index order.
+    let allow_large = cx.options.wants_large_textures();
+    let from_our_exporter = cx.doc.as_json().asset.generator.as_deref() == Some("Manifold Engine glTF exporter");
+    let mut normal_cache: BTreeMap<usize, (u32, u32)> = BTreeMap::new();
+    let mut orm_cache: BTreeMap<(Option<usize>, Option<usize>), (u32, u32)> = BTreeMap::new();
+    let mut emissive_cache: BTreeMap<usize, (u32, u32)> = BTreeMap::new();
+    type RawImageCache = BTreeMap<usize, Result<(u32, u32, Vec<u8>), String>>;
+    let mut raw_cache: RawImageCache = BTreeMap::new();
+
+    let push_layer = |images: &mut ImportedImages, data: Vec<u8>, is_large: bool| -> u32 {
+        if is_large {
+            let idx = images.large_textures.len() as u32 | MESH_TEX_LARGE_BIT;
+            images.large_textures.push(data);
+            idx
+        } else {
+            let idx = images.textures.len() as u32;
+            images.textures.push(data);
+            idx
+        }
+    };
+
+    let fetch_raw = |cache: &mut RawImageCache, cx: &ImportCx<'_>, img: usize| -> Result<(), String> {
+        cache.entry(img).or_insert_with(|| {
+            image_bytes(cx.doc, img, cx.buffers, cx.base, cx.limits).and_then(|raw| decode_rgba_raw(&raw, cx.limits))
+        });
+        match &cache[&img] {
+            Ok(_) => Ok(()),
+            Err(e) => Err(e.clone()),
+        }
+    };
+
+    for (mat, plan_opt) in materials.list.iter_mut().zip(plans) {
+        let Some(plan) = plan_opt else {
+            continue;
+        };
+        let base_layer = mat.base_color.and_then(|(img, _)| images.layer_of_image(img)).unwrap_or(NO_MESH_TEX);
+
+        // Normal layer.
+        let mut normal_layer = NO_MESH_TEX;
+        let mut normal_scale = 1.0f32;
+        let mut normal_kept: Option<(usize, u32)> = None;
+        if let Some((img, scale)) = plan.normal {
+            if let Some(&(layer, side)) = normal_cache.get(&img) {
+                normal_layer = layer;
+                normal_scale = scale;
+                normal_kept = Some((img, side));
+            } else {
+                match fetch_raw(&mut raw_cache, cx, img) {
+                    Ok(()) => {
+                        let (w, h, raw) = raw_cache[&img].as_ref().unwrap();
+                        let (w, h) = (*w, *h);
+                        let is_large = allow_large && w.max(h) > MESH_TEX_SIZE;
+                        let side = if is_large { LARGE_MESH_TEX_SIZE } else { MESH_TEX_SIZE };
+                        let layer_data = if from_our_exporter && w == side && h == side {
+                            raw.clone()
+                        } else {
+                            let mut opaque = raw.clone();
+                            for px in opaque.as_chunks_mut::<4>().0 {
+                                px[3] = 255;
+                            }
+                            resample_normal_box(w, h, &opaque, side)
+                        };
+                        report_image_reduction(cx, img, w, h, side, "normalTexture", &mat.name);
+                        let layer = push_layer(images, layer_data, is_large);
+                        normal_cache.insert(img, (layer, side));
+                        normal_layer = layer;
+                        normal_scale = scale;
+                        normal_kept = Some((img, side));
+                    }
+                    Err(msg) => {
+                        cx.report.dropped.push(format!(
+                            "material '{}': normalTexture (image #{img}) could not be decoded ({msg})",
+                            mat.name
+                        ));
+                    }
+                }
+            }
+        }
+
+        // ORM layer (occlusion in R, roughness in G, metallic in B, alpha 255).
+        let mut orm_layer = NO_MESH_TEX;
+        let mut occlusion_strength = 1.0f32;
+        let mut orm_kept: Option<(Option<usize>, Option<usize>, u32)> = None;
+        let mr_req = plan.mr;
+        let occ_req = plan.occ.map(|(img, _)| img);
+        let occ_strength_req = plan.occ.map_or(1.0, |(_, s)| s);
+
+        if mr_req.is_some() || occ_req.is_some() {
+            if let Some(img) = mr_req
+                && mr_req == occ_req
+            {
+                let key = (Some(img), Some(img));
+                if let Some(&(layer, side)) = orm_cache.get(&key) {
+                    orm_layer = layer;
+                    occlusion_strength = occ_strength_req;
+                    orm_kept = Some((Some(img), Some(img), side));
+                } else {
+                    match fetch_raw(&mut raw_cache, cx, img) {
+                        Ok(()) => {
+                            let (w, h, raw) = raw_cache[&img].as_ref().unwrap();
+                            let (w, h) = (*w, *h);
+                            let is_large = allow_large && w.max(h) > MESH_TEX_SIZE;
+                            let side = if is_large { LARGE_MESH_TEX_SIZE } else { MESH_TEX_SIZE };
+                            let mut layer_data = resample_data_box(w, h, raw, side);
+                            for px in layer_data.as_chunks_mut::<4>().0 {
+                                px[3] = 255;
+                            }
+                            report_image_reduction(cx, img, w, h, side, "metallicRoughnessTexture", &mat.name);
+                            let layer = push_layer(images, layer_data, is_large);
+                            orm_cache.insert(key, (layer, side));
+                            orm_layer = layer;
+                            occlusion_strength = occ_strength_req;
+                            orm_kept = Some((Some(img), Some(img), side));
+                        }
+                        Err(msg) => {
+                            cx.report.dropped.push(format!(
+                                "material '{}': metallicRoughnessTexture (image #{img}) could not be decoded ({msg})",
+                                mat.name
+                            ));
+                            cx.report.dropped.push(format!(
+                                "material '{}': occlusionTexture (image #{img}) could not be decoded ({msg})",
+                                mat.name
+                            ));
+                        }
+                    }
+                }
+            } else {
+                let mr_ok = match mr_req {
+                    Some(img) => match fetch_raw(&mut raw_cache, cx, img) {
+                        Ok(()) => Some(img),
+                        Err(msg) => {
+                            cx.report.dropped.push(format!(
+                                "material '{}': metallicRoughnessTexture (image #{img}) could not be decoded ({msg})",
+                                mat.name
+                            ));
+                            None
+                        }
+                    },
+                    None => None,
+                };
+                let occ_ok = match occ_req {
+                    Some(img) => match fetch_raw(&mut raw_cache, cx, img) {
+                        Ok(()) => Some(img),
+                        Err(msg) => {
+                            cx.report.dropped.push(format!(
+                                "material '{}': occlusionTexture (image #{img}) could not be decoded ({msg})",
+                                mat.name
+                            ));
+                            None
+                        }
+                    },
+                    None => None,
+                };
+                if mr_ok.is_some() || occ_ok.is_some() {
+                    let key = (mr_ok, occ_ok);
+                    if let Some(&(layer, side)) = orm_cache.get(&key) {
+                        orm_layer = layer;
+                        if occ_ok.is_some() {
+                            occlusion_strength = occ_strength_req;
+                        }
+                        orm_kept = Some((mr_ok, occ_ok, side));
+                    } else {
+                        let mr_dim = mr_ok.map_or(0, |img| {
+                            let (w, h, _) = raw_cache[&img].as_ref().unwrap();
+                            (*w).max(*h)
+                        });
+                        let occ_dim = occ_ok.map_or(0, |img| {
+                            let (w, h, _) = raw_cache[&img].as_ref().unwrap();
+                            (*w).max(*h)
+                        });
+                        let is_large = allow_large && mr_dim.max(occ_dim) > MESH_TEX_SIZE;
+                        let side = if is_large { LARGE_MESH_TEX_SIZE } else { MESH_TEX_SIZE };
+                        let mr_res = mr_ok.map(|img| {
+                            let (w, h, raw) = raw_cache[&img].as_ref().unwrap();
+                            report_image_reduction(cx, img, *w, *h, side, "metallicRoughnessTexture", &mat.name);
+                            resample_data_box(*w, *h, raw, side)
+                        });
+                        let occ_res = occ_ok.map(|img| {
+                            let (w, h, raw) = raw_cache[&img].as_ref().unwrap();
+                            report_image_reduction(cx, img, *w, *h, side, "occlusionTexture", &mat.name);
+                            resample_data_box(*w, *h, raw, side)
+                        });
+                        let n_px = (side * side) as usize;
+                        let mut packed = vec![255u8; n_px * 4];
+                        if let Some(occ_buf) = &occ_res {
+                            for i in 0..n_px {
+                                packed[i * 4] = occ_buf[i * 4];
+                            }
+                        }
+                        if let Some(mr_buf) = &mr_res {
+                            for i in 0..n_px {
+                                packed[i * 4 + 1] = mr_buf[i * 4 + 1];
+                                packed[i * 4 + 2] = mr_buf[i * 4 + 2];
+                            }
+                        }
+                        let layer = push_layer(images, packed, is_large);
+                        orm_cache.insert(key, (layer, side));
+                        orm_layer = layer;
+                        if occ_ok.is_some() {
+                            occlusion_strength = occ_strength_req;
+                        }
+                        orm_kept = Some((mr_ok, occ_ok, side));
+                    }
+                }
+            }
+        }
+
+        // Emissive layer (reuses base-colour layer of the same image if present).
+        let mut emissive_layer = NO_MESH_TEX;
+        let mut emissive_kept: Option<(usize, u32)> = None;
+        if let Some(img) = plan.emissive {
+            if let Some(layer) = images.layer_of_image(img) {
+                let side = if is_large_layer(layer) { LARGE_MESH_TEX_SIZE } else { MESH_TEX_SIZE };
+                emissive_layer = layer;
+                emissive_kept = Some((img, side));
+            } else if let Some(&(layer, side)) = emissive_cache.get(&img) {
+                emissive_layer = layer;
+                emissive_kept = Some((img, side));
+            } else {
+                match fetch_raw(&mut raw_cache, cx, img) {
+                    Ok(()) => {
+                        let (w, h, raw) = raw_cache[&img].as_ref().unwrap();
+                        let (w, h) = (*w, *h);
+                        let is_large = allow_large && w.max(h) > MESH_TEX_SIZE;
+                        let side = if is_large { LARGE_MESH_TEX_SIZE } else { MESH_TEX_SIZE };
+                        let mut layer_data = resample_rgba_box(w, h, raw, side);
+                        for px in layer_data.as_chunks_mut::<4>().0 {
+                            px[3] = 255;
+                        }
+                        report_image_reduction(cx, img, w, h, side, "emissiveTexture", &mat.name);
+                        let layer = push_layer(images, layer_data, is_large);
+                        emissive_cache.insert(img, (layer, side));
+                        emissive_layer = layer;
+                        emissive_kept = Some((img, side));
+                    }
+                    Err(msg) => {
+                        cx.report.dropped.push(format!(
+                            "material '{}': emissiveTexture (image #{img}) could not be decoded ({msg})",
+                            mat.name
+                        ));
+                    }
+                }
+            }
+        }
+
+        mat.mesh_material = MeshMaterial {
+            name: mat.name.clone(),
+            base_layer,
+            normal_layer,
+            orm_layer,
+            emissive_layer,
+            emissive: mat.emissive_rgb,
+            normal_scale,
+            roughness: mat.roughness,
+            metallic: mat.metallic,
+            occlusion_strength,
+            alpha_cutoff: mat.alpha_cutoff,
+            double_sided: mat.double_sided,
+        };
+
+        let mut kept_parts: Vec<String> = Vec::new();
+        if let Some((img, side)) = normal_kept {
+            kept_parts.push(format!("normal map (image #{img}, {side}x{side})"));
+        }
+        if let Some((mr_opt, occ_opt, side)) = orm_kept {
+            match (occ_opt, mr_opt) {
+                (Some(o), Some(m)) if o != m => {
+                    kept_parts.push(format!("ORM (images #{o}/#{m}, {side}x{side})"));
+                }
+                (Some(i), _) | (_, Some(i)) => {
+                    kept_parts.push(format!("ORM (image #{i}, {side}x{side})"));
+                }
+                (None, None) => {}
+            }
+        }
+        if let Some((img, side)) = emissive_kept {
+            kept_parts.push(format!("emissive map (image #{img}, {side}x{side})"));
+        }
+        if !kept_parts.is_empty() {
+            cx.report.kept.push(format!("material '{}': {}", mat.name, kept_parts.join(", ")));
+        }
+    }
+
     Ok(())
 }
 
@@ -785,7 +1391,7 @@ fn read_primitive(
         .ok_or_else(|| format!("mesh '{}' has a primitive without POSITION", mesh.name().unwrap_or("?")))?;
     let vcount = check_accessor(&pos_acc, cx.buffers, cx.limits.max_accessor_elements, "POSITION")?;
 
-    let tc_set = material.base_color.map(|(_, tc)| tc).unwrap_or(0);
+    let tc_set = material.uv.set;
     let attrs = read_base_attributes(cx, prim, tc_set, vcount)?;
 
     let factor = material.base_color_factor;
@@ -904,15 +1510,60 @@ fn read_base_attributes(
     Ok(BaseAttributes { positions, normals, uvs, colors })
 }
 
-/// Tangents, the second texture-coordinate set and texture transforms, into `part.surface` (not
-/// read yet: a primitive keeps its base attributes only).
+/// Material index, baked `KHR_texture_transform`, missing `TEXCOORD` report, and `TANGENT`
+/// attribute into `part.surface`.
 fn read_surface_attributes(
-    _cx: &mut ImportCx<'_>,
-    _node: &gltf::Node<'_>,
-    _prim: &gltf::Primitive<'_>,
-    _material: &ImportedMaterial,
-    _part: &mut MeshPart,
+    cx: &mut ImportCx<'_>,
+    node: &gltf::Node<'_>,
+    prim: &gltf::Primitive<'_>,
+    material: &ImportedMaterial,
+    part: &mut MeshPart,
 ) -> Result<(), String> {
+    part.surface.material = material.local;
+    let mesh_name = node.mesh().and_then(|m| m.name()).unwrap_or("?");
+    let prim_idx = prim.index();
+
+    let needs_uvs = material.mesh_material.base_layer != NO_MESH_TEX || material.mesh_material.has_maps();
+    if needs_uvs && prim.get(&gltf::Semantic::TexCoords(material.uv.set)).is_none() {
+        cx.report.dropped.push(format!(
+            "mesh '{mesh_name}' primitive {prim_idx}: no TEXCOORD_{} for material '{}'",
+            material.uv.set, material.name
+        ));
+    }
+
+    if let Some(tr) = material.uv.transform {
+        let (s, c) = tr.rotation.sin_cos();
+        let [ox, oy] = tr.offset;
+        let [sx, sy] = tr.scale;
+        for v in &mut part.vertices {
+            let [u, w] = v.uv;
+            v.uv = [ox + c * sx * u + s * sy * w, oy - s * sx * u + c * sy * w];
+        }
+    }
+
+    if let Some(tan_acc) = prim.get(&gltf::Semantic::Tangents) {
+        let vcount = part.vertices.len();
+        let n = check_accessor(&tan_acc, cx.buffers, cx.limits.max_accessor_elements, "TANGENT")?;
+        if n != vcount {
+            return Err(format!("TANGENT has {n} elements but POSITION has {vcount}"));
+        }
+        if material.mesh_material.normal_layer != NO_MESH_TEX {
+            let preserves = material.uv.transform.is_none_or(TexTransform::preserves_tangents);
+            if !preserves {
+                cx.report.dropped.push(format!(
+                    "mesh '{mesh_name}' primitive {prim_idx}: TANGENT not kept (KHR_texture_transform rotates or mirrors the UVs; tangents will be rebuilt)"
+                ));
+            } else {
+                let reader = prim.reader(|buf| cx.buffers.get(buf.index()).map(|d| &d.0[..]));
+                let tangents: Vec<[f32; 4]> = reader.read_tangents().ok_or("TANGENT must be float VEC4")?.collect();
+                if tangents.len() != vcount {
+                    return Err("TANGENT length does not match POSITION".into());
+                }
+                part.surface.tangents = tangents;
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -1089,13 +1740,20 @@ fn read_animations(cx: &mut ImportCx<'_>) -> Result<Vec<AnimationClip>, String> 
     Ok(clips)
 }
 
-/// Builds the mesh's material table from `materials` (not yet: materials live in per-triangle
-/// values).
+/// Stores the used glTF materials on the finished mesh in `local` (1-based) order.
 fn finish_materials(
     _cx: &mut ImportCx<'_>,
-    _materials: &ImportedMaterials,
-    _asset: &mut MeshAsset,
+    materials: &ImportedMaterials,
+    asset: &mut MeshAsset,
 ) -> Result<(), String> {
+    let mut mats = Vec::new();
+    for m in &materials.list {
+        if m.local != 0 {
+            debug_assert_eq!(m.local as usize, mats.len() + 1);
+            mats.push(m.mesh_material.clone());
+        }
+    }
+    asset.materials = mats;
     Ok(())
 }
 
