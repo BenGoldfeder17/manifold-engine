@@ -10,7 +10,7 @@ use crate::math::{
     MAT4_IDENTITY, Mat4, QUAT_IDENTITY, Quat, cross3, lerp3, mat4_from_trs, mat4_mul, mat4_transform_point, normalize3,
     oct_encode_snorm16, pack_rgba_f32, pack_rough_emit, pack_tri_material, quat_normalize, quat_slerp, sub3,
 };
-use crate::mesh_texture::{LARGE_MESH_TEX_BYTES, MESH_TEX_LARGE_BIT, is_large_layer};
+use crate::mesh_texture::{HUGE_MESH_TEX_BYTES, LARGE_MESH_TEX_BYTES, MeshTexClass, mesh_tex_class, mesh_tex_index};
 use crate::opacity_micromap::pack_opacity_micromap;
 use crate::tri_material_bits::pack_material_bits;
 use serde::{Deserialize, Serialize};
@@ -460,6 +460,13 @@ pub struct MeshAsset {
     /// Offset of `large_textures[0]` in the GPU large texture array (set by
     /// `AssetRegistry::add_mesh`, like [`MeshAsset::tex_base`]).
     pub large_tex_base: u32,
+    /// The mesh's own `2048x2048` RGBA8 layers for the huge texture array (shared with
+    /// [`crate::AssetRegistry`] via `Arc`); a layer word with
+    /// [`crate::mesh_texture::MESH_TEX_HUGE_BITS`] indexes this list.
+    pub huge_textures: Vec<Arc<[u8]>>,
+    /// Offset of `huge_textures[0]` in the GPU huge texture array (set by
+    /// `AssetRegistry::add_mesh`, like [`MeshAsset::tex_base`]).
+    pub huge_tex_base: u32,
     /// Resolved glTF materials of this mesh, indexed 1-based by [`PartSurface::material`].
     pub materials: Vec<crate::mesh_material::MeshMaterial>,
     /// Global [`crate::AssetRegistry::mesh_materials`] table id per local material (`0` = no
@@ -621,6 +628,8 @@ impl MeshAsset {
             tex_base: 0,
             large_textures: Vec::new(),
             large_tex_base: 0,
+            huge_textures: Vec::new(),
+            huge_tex_base: 0,
             materials: Vec::new(),
             material_ids: Vec::new(),
             norm_offset: [0.0; 3],
@@ -1104,14 +1113,7 @@ impl MeshAsset {
                             oct_encode_snorm16(face_n)
                         }
                     };
-                    let tex_layer = if st.tex_layer == NO_MESH_TEX {
-                        NO_MESH_TEX
-                    } else if is_large_layer(st.tex_layer) {
-                        let local = st.tex_layer & !MESH_TEX_LARGE_BIT;
-                        local.saturating_add(self.large_tex_base).min(!MESH_TEX_LARGE_BIT - 1) | MESH_TEX_LARGE_BIT
-                    } else {
-                        st.tex_layer.saturating_add(self.tex_base)
-                    };
+                    let tex_layer = self.absolute_layer(st.tex_layer);
                     out.push(GpuMeshTri {
                         v0: p0,
                         tex_layer,
@@ -1154,14 +1156,7 @@ impl MeshAsset {
                         oct_encode_snorm16(face_n)
                     }
                 };
-                let tex_layer = if st.tex_layer == NO_MESH_TEX {
-                    NO_MESH_TEX
-                } else if is_large_layer(st.tex_layer) {
-                    let local = st.tex_layer & !MESH_TEX_LARGE_BIT;
-                    local.saturating_add(self.large_tex_base).min(!MESH_TEX_LARGE_BIT - 1) | MESH_TEX_LARGE_BIT
-                } else {
-                    st.tex_layer.saturating_add(self.tex_base)
-                };
+                let tex_layer = self.absolute_layer(st.tex_layer);
                 out.push(GpuMeshTri {
                     v0: p0,
                     tex_layer,
@@ -1209,7 +1204,20 @@ impl MeshAsset {
             ));
         }
         self.large_textures.push(Arc::from(rgba));
-        Ok((self.large_textures.len() - 1) as u32 | MESH_TEX_LARGE_BIT)
+        Ok(MeshTexClass::Large.word((self.large_textures.len() - 1) as u32))
+    }
+
+    /// Append a `2048x2048` RGBA8 layer for the huge texture array and return its class-`11`
+    /// layer word (for [`PartBuilder::set_texture`] or [`crate::MeshMaterial`]).
+    pub fn push_huge_texture(&mut self, rgba: Vec<u8>) -> Result<u32, String> {
+        if rgba.len() != HUGE_MESH_TEX_BYTES {
+            return Err(format!(
+                "huge mesh texture layers must be 2048x2048 RGBA8 ({HUGE_MESH_TEX_BYTES} bytes), got {} bytes",
+                rgba.len()
+            ));
+        }
+        self.huge_textures.push(Arc::from(rgba));
+        Ok(MeshTexClass::Huge.word((self.huge_textures.len() - 1) as u32))
     }
 
     /// The same mesh with `large` as its large texture layers (for builders that pick layer
@@ -1219,30 +1227,47 @@ impl MeshAsset {
         self
     }
 
+    /// The same mesh with `huge` as its huge (`2048x2048`) texture layers (for builders that pick
+    /// layer words with [`crate::mesh_texture::MESH_TEX_HUGE_BITS`] before finishing the mesh).
+    pub fn with_huge_textures(mut self, huge: Vec<Vec<u8>>) -> Self {
+        self.huge_textures = huge.into_iter().map(Arc::from).collect();
+        self
+    }
+
     /// The same mesh with `materials` as its resolved material list.
     pub fn with_materials(mut self, materials: Vec<crate::mesh_material::MeshMaterial>) -> Self {
         self.materials = materials;
         self
     }
 
-    /// Kind of each of [`MeshAsset::textures`] and [`MeshAsset::large_textures`] (same lengths),
-    /// derived from [`MeshAsset::materials`]: a layer named as `normal_layer` by any material is
-    /// [`crate::MeshLayerKind::Normal`], else as `orm_layer` [`crate::MeshLayerKind::Data`], else
-    /// [`crate::MeshLayerKind::Colour`].
-    pub fn texture_kinds(&self) -> (Vec<crate::MeshLayerKind>, Vec<crate::MeshLayerKind>) {
+    /// Kind of each of [`MeshAsset::textures`], [`MeshAsset::large_textures`] and
+    /// [`MeshAsset::huge_textures`] (same lengths), derived from [`MeshAsset::materials`]: a layer
+    /// named as `normal_layer` by any material is [`crate::MeshLayerKind::Normal`], else as
+    /// `orm_layer` [`crate::MeshLayerKind::Data`], else [`crate::MeshLayerKind::Colour`].
+    pub fn texture_kinds(&self) -> (Vec<crate::MeshLayerKind>, Vec<crate::MeshLayerKind>, Vec<crate::MeshLayerKind>) {
         use crate::MeshLayerKind;
         let mut small = vec![MeshLayerKind::Colour; self.textures.len()];
         let mut large = vec![MeshLayerKind::Colour; self.large_textures.len()];
+        let mut huge = vec![MeshLayerKind::Colour; self.huge_textures.len()];
         let mut mark = |word: u32, kind: MeshLayerKind| {
-            if word == NO_MESH_TEX {
-                return;
-            }
-            if is_large_layer(word) {
-                if let Some(slot) = large.get_mut((word & !MESH_TEX_LARGE_BIT) as usize) {
-                    *slot = kind;
+            let idx = mesh_tex_index(word) as usize;
+            match mesh_tex_class(word) {
+                Some(MeshTexClass::Standard) => {
+                    if let Some(slot) = small.get_mut(idx) {
+                        *slot = kind;
+                    }
                 }
-            } else if let Some(slot) = small.get_mut(word as usize) {
-                *slot = kind;
+                Some(MeshTexClass::Large) => {
+                    if let Some(slot) = large.get_mut(idx) {
+                        *slot = kind;
+                    }
+                }
+                Some(MeshTexClass::Huge) => {
+                    if let Some(slot) = huge.get_mut(idx) {
+                        *slot = kind;
+                    }
+                }
+                None => {}
             }
         };
         for m in &self.materials {
@@ -1251,7 +1276,7 @@ impl MeshAsset {
         for m in &self.materials {
             mark(m.normal_layer, MeshLayerKind::Normal);
         }
-        (small, large)
+        (small, large, huge)
     }
 
     /// Global material table id of part `part`'s material (`parts[part].surface.material`, through
@@ -1273,16 +1298,21 @@ impl MeshAsset {
     }
 
     /// Convert a local texture layer word of this mesh to an absolute registry layer word
-    /// (`tex_base` / `large_tex_base` added, matching triangle packing). [`NO_MESH_TEX`] stays
-    /// [`NO_MESH_TEX`].
+    /// (`tex_base` / `large_tex_base` / `huge_tex_base` added, index clamped to
+    /// `MESH_TEX_INDEX_MASK - 1`, matching triangle packing). [`NO_MESH_TEX`] and reserved words
+    /// are returned unchanged.
     pub fn absolute_layer(&self, word: u32) -> u32 {
-        if word == NO_MESH_TEX {
-            NO_MESH_TEX
-        } else if is_large_layer(word) {
-            let local = word & !MESH_TEX_LARGE_BIT;
-            local.saturating_add(self.large_tex_base).min(!MESH_TEX_LARGE_BIT - 1) | MESH_TEX_LARGE_BIT
-        } else {
-            word.saturating_add(self.tex_base)
+        match mesh_tex_class(word) {
+            None => word,
+            Some(MeshTexClass::Standard) => {
+                MeshTexClass::Standard.word(mesh_tex_index(word).saturating_add(self.tex_base))
+            }
+            Some(MeshTexClass::Large) => {
+                MeshTexClass::Large.word(mesh_tex_index(word).saturating_add(self.large_tex_base))
+            }
+            Some(MeshTexClass::Huge) => {
+                MeshTexClass::Huge.word(mesh_tex_index(word).saturating_add(self.huge_tex_base))
+            }
         }
     }
 }

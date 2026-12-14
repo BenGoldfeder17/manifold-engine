@@ -831,10 +831,13 @@ impl MeshRecipe {
         let mut builders: Vec<PartBuilder> = (0..nodes.len()).map(PartBuilder::new).collect();
         let mut textures: Vec<Vec<u8>> = Vec::new();
         let mut large_textures: Vec<Vec<u8>> = Vec::new();
+        let mut huge_textures: Vec<Vec<u8>> = Vec::new();
         let mut texture_paths: Vec<PathBuf> = Vec::new();
-        // Layer value of each entry of `texture_paths` (large layers carry MESH_TEX_LARGE_BIT).
+        // Layer word of each entry of `texture_paths` (`MeshTexClass::word`).
         let mut path_layers: Vec<u32> = Vec::new();
         let large_wanted = tex_size != crate::gltf_mesh::TextureSize::S256;
+        let huge_wanted =
+            matches!(tex_size, crate::gltf_mesh::TextureSize::S2048 | crate::gltf_mesh::TextureSize::Auto);
 
         for (pi, part) in self.parts.iter().enumerate() {
             let node_idx = *name_to_idx.get(&part.node).ok_or_else(|| {
@@ -854,19 +857,25 @@ impl MeshRecipe {
                     match texture_paths.iter().position(|p| *p == path) {
                         Some(i) => path_layers[i],
                         None => {
-                            if textures.len() + large_textures.len() >= crate::starter::MAX_MESH_TEXTURE_LAYERS {
+                            if textures.len() + large_textures.len() + huge_textures.len()
+                                >= crate::starter::MAX_MESH_TEXTURE_LAYERS
+                            {
                                 return Err(format!("mesh recipe '{slug}' uses too many textures"));
                             }
                             let err = |e: String| format!("part #{pi} texture '{t}': {e}");
-                            let layer = match large_wanted.then(|| load_rgba_large(&path)).transpose().map_err(err)? {
-                                Some(Some(big)) => {
-                                    large_textures.push(big);
-                                    (large_textures.len() - 1) as u32 | crate::mesh_texture::MESH_TEX_LARGE_BIT
-                                }
-                                _ => {
-                                    textures.push(load_rgba_256(&path).map_err(err)?);
-                                    (textures.len() - 1) as u32
-                                }
+                            let layer = if let Some(huge) =
+                                huge_wanted.then(|| load_rgba_huge(&path)).transpose().map_err(err)?.flatten()
+                            {
+                                huge_textures.push(huge);
+                                crate::mesh_texture::MeshTexClass::Huge.word((huge_textures.len() - 1) as u32)
+                            } else if let Some(big) =
+                                large_wanted.then(|| load_rgba_large(&path)).transpose().map_err(err)?.flatten()
+                            {
+                                large_textures.push(big);
+                                crate::mesh_texture::MeshTexClass::Large.word((large_textures.len() - 1) as u32)
+                            } else {
+                                textures.push(load_rgba_256(&path).map_err(err)?);
+                                crate::mesh_texture::MeshTexClass::Standard.word((textures.len() - 1) as u32)
                             };
                             texture_paths.push(path);
                             path_layers.push(layer);
@@ -1104,8 +1113,24 @@ impl MeshRecipe {
             textures,
             options,
         )
-        .with_large_textures(large_textures))
+        .with_large_textures(large_textures)
+        .with_huge_textures(huge_textures))
     }
+}
+
+/// Load an image as a `2048x2048` huge layer (area filter) when it is larger than 1024 on a side;
+/// `None` for smaller images (they go through `load_rgba_large` or `load_rgba_256`).
+fn load_rgba_huge(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    let im = image::open(path).map_err(|e| format!("open '{}': {e}", path.display()))?.to_rgba8();
+    if im.width().max(im.height()) <= crate::mesh_texture::LARGE_MESH_TEX_SIZE {
+        return Ok(None);
+    }
+    Ok(Some(crate::mesh_texture::resample_rgba_box(
+        im.width(),
+        im.height(),
+        im.as_raw(),
+        crate::mesh_texture::HUGE_MESH_TEX_SIZE,
+    )))
 }
 
 /// Load an image as a `1024x1024` large layer (area filter) when it is larger than 256 on a

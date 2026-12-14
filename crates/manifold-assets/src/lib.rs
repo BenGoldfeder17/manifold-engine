@@ -110,6 +110,10 @@ pub use mesh_texture::{
     MESH_TEX_INDEX_MASK, MESH_TEX_LARGE_BIT, MeshLayerKind, is_large_layer, layer_mip_chain, mip_chain,
     mip_level_count, resample_rgba_box,
 };
+pub use mesh_texture::{
+    HUGE_MESH_TEX_BYTES, HUGE_MESH_TEX_SIZE, MeshTexClass, is_huge_layer, mesh_tex_class, mesh_tex_index,
+    reduce_layer_of_kind,
+};
 pub use opacity_micromap::pack_opacity_micromap;
 pub use starter::LARGE_MESH_TEXTURE_LAYERS;
 pub use starter::{
@@ -119,6 +123,7 @@ pub use starter::{
     starter_industrial_warehouse_blueprint, starter_level_catalog, starter_marble_museum_blueprint,
     starter_medieval_sanctum_blueprint, starter_non_euclidean_blueprint, starter_scifi_reactor_blueprint,
 };
+pub use starter::{DEFAULT_TEXTURE_BUDGET, HUGE_MESH_TEXTURE_LAYERS, MAX_CLASS_ARRAY_BYTES};
 pub use starter::{MeshMaterialKeys, apply_material_keys};
 pub use starter_ext::{
     NpcTemplateAsset, NpcTemplateManifestEntry, builtin_npc_templates, starter_arctic_observatory_blueprint,

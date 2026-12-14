@@ -20,10 +20,12 @@
 //! - skins of skinned parts (`JOINTS_0`, `WEIGHTS_0`, inverse bind matrices);
 //! - every animation clip, by name, with its interpolation mode.
 
-use crate::bvh::NO_MESH_TEX;
 use crate::gltf_mesh::{ChannelValues, CoordSpace, Interpolation, MeshAsset, MeshPart, StaticTri};
 use crate::math::{MAT4_IDENTITY, Mat4, mat4_mul, normalize3, srgb_to_linear, unpack_rgba8, unpack_rough_emit};
-use crate::mesh_texture::{LARGE_MESH_TEX_BYTES, LARGE_MESH_TEX_SIZE, MESH_TEX_LARGE_BIT, is_large_layer};
+use crate::mesh_texture::{
+    HUGE_MESH_TEX_BYTES, HUGE_MESH_TEX_SIZE, LARGE_MESH_TEX_BYTES, LARGE_MESH_TEX_SIZE, MeshTexClass, mesh_tex_class,
+    mesh_tex_index,
+};
 use serde_json::{Value, json};
 
 #[derive(Default)]
@@ -243,14 +245,23 @@ pub fn export_glb(asset: &MeshAsset) -> Vec<u8> {
             image_for_large[layer] = Some(textures.len() - 1);
         }
     }
-    let tex_for_layer = |layer: u32| -> Option<usize> {
-        if layer == NO_MESH_TEX {
-            return None;
+    let mut image_for_huge: Vec<Option<usize>> = vec![None; asset.huge_textures.len()];
+    for (layer, rgba) in asset.huge_textures.iter().enumerate() {
+        if rgba.len() == HUGE_MESH_TEX_BYTES {
+            let png = encode_png_rgba(rgba, HUGE_MESH_TEX_SIZE, HUGE_MESH_TEX_SIZE);
+            let view = b.view(&png);
+            images.push(json!({ "bufferView": view, "mimeType": "image/png" }));
+            textures.push(json!({ "source": images.len() - 1, "sampler": 0 }));
+            image_for_huge[layer] = Some(textures.len() - 1);
         }
-        if is_large_layer(layer) {
-            image_for_large.get((layer & !MESH_TEX_LARGE_BIT) as usize).copied().flatten()
-        } else {
-            image_for_layer.get(layer as usize).copied().flatten()
+    }
+    let tex_for_layer = |layer: u32| -> Option<usize> {
+        let idx = mesh_tex_index(layer) as usize;
+        match mesh_tex_class(layer) {
+            Some(MeshTexClass::Standard) => image_for_layer.get(idx).copied().flatten(),
+            Some(MeshTexClass::Large) => image_for_large.get(idx).copied().flatten(),
+            Some(MeshTexClass::Huge) => image_for_huge.get(idx).copied().flatten(),
+            None => None,
         }
     };
     let mut material_index = |key: MatKey, b_mats: &mut Vec<Value>, uses: &mut bool| -> usize {
@@ -538,7 +549,7 @@ mod tests {
     use crate::bvh::{GpuMeshTri, NO_MESH_TEX};
     use crate::gltf_mesh::*;
     use crate::math::{QUAT_IDENTITY, oct_decode_snorm16, quat_from_axis_angle};
-    use crate::mesh_texture::{LARGE_MESH_TEX_BYTES, MESH_TEX_LARGE_BIT, is_large_layer};
+    use crate::mesh_texture::{LARGE_MESH_TEX_BYTES, MeshTexClass, mesh_tex_class, mesh_tex_index};
 
     fn assert_same_pose(a: &MeshAsset, b: &MeshAsset, clip: usize, t: f32) {
         let ta: Vec<GpuMeshTri> = a.posed_triangles(clip, t);
@@ -570,13 +581,14 @@ mod tests {
                 (NO_MESH_TEX, NO_MESH_TEX) => {}
                 (la, lb) => {
                     fn content(m: &MeshAsset, l: u32) -> &[u8] {
-                        if is_large_layer(l) {
-                            &m.large_textures[((l & !MESH_TEX_LARGE_BIT) - m.large_tex_base) as usize]
-                        } else {
-                            &m.textures[(l - m.tex_base) as usize]
+                        let idx = mesh_tex_index(l);
+                        match mesh_tex_class(l) {
+                            Some(MeshTexClass::Huge) => &m.huge_textures[(idx - m.huge_tex_base) as usize],
+                            Some(MeshTexClass::Large) => &m.large_textures[(idx - m.large_tex_base) as usize],
+                            _ => &m.textures[(idx - m.tex_base) as usize],
                         }
                     }
-                    assert_eq!(is_large_layer(la), is_large_layer(lb), "{} tri {i} array", a.id);
+                    assert_eq!(mesh_tex_class(la), mesh_tex_class(lb), "{} tri {i} array", a.id);
                     assert!(content(a, la) == content(b, lb), "{} tri {i} texture content", a.id);
                 }
             }
@@ -758,7 +770,7 @@ mod tests {
         let mut m = showcase_mesh();
         let large: Vec<u8> = (0..LARGE_MESH_TEX_BYTES).map(|i| (i / 4 % 251) as u8 | 1).collect();
         let layer = m.push_large_texture(large.clone()).unwrap();
-        assert_eq!(layer, MESH_TEX_LARGE_BIT);
+        assert_eq!(layer, crate::mesh_texture::MESH_TEX_LARGE_BIT);
         for t in &mut m.parts[1].tris {
             t.tex_layer = layer;
         }
@@ -774,13 +786,13 @@ mod tests {
             MeshImportOptions::target_height(0.9).with_texture_size(1024),
         )
         .with_large_textures(vec![large]);
-        assert!(a.rest_bvh.tris.iter().any(|t| is_large_layer(t.tex_layer)));
+        assert!(a.rest_bvh.tris.iter().any(|t| crate::mesh_texture::is_large_layer(t.tex_layer)));
         let b = assert_round_trip(&a);
         // (Layer 1 is no longer used by any triangle, so it is not imported.)
         assert_eq!((b.textures.len(), b.large_textures.len()), (1, 1));
         let small = load_gltf_bytes(a.id.clone(), &a.export_glb_bytes(), 0.9).unwrap();
         assert_eq!((small.textures.len(), small.large_textures.len()), (2, 0));
-        assert!(small.rest_bvh.tris.iter().all(|t| !is_large_layer(t.tex_layer)));
+        assert!(small.rest_bvh.tris.iter().all(|t| !crate::mesh_texture::is_large_layer(t.tex_layer)));
     }
 
     #[test]

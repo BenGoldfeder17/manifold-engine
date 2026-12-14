@@ -27,12 +27,88 @@ pub const MESH_TEX_HUGE_BITS: u32 = 0xC000_0000;
 /// Layer index mask within a `tex_layer` word after clearing the class bits.
 /// Test [`crate::bvh::NO_MESH_TEX`] (`0xFFFF_FFFF`) before masking.
 pub const MESH_TEX_INDEX_MASK: u32 = 0x3FFF_FFFF;
+/// Side of a huge mesh texture layer (the third texture array, class bits `11`; see
+/// [`MESH_TEX_HUGE_BITS`]).
+pub const HUGE_MESH_TEX_SIZE: u32 = 2048;
+/// Size in bytes of one `2048x2048` RGBA8 huge mesh texture layer.
+pub const HUGE_MESH_TEX_BYTES: usize = (HUGE_MESH_TEX_SIZE * HUGE_MESH_TEX_SIZE * 4) as usize;
 /// Reference alpha-cutout threshold (0.5 in unorm8) for coverage-preserving mip generation.
 pub const COVERAGE_REFERENCE_CUTOFF: u8 = 128;
 
-/// `true` when `tex_layer` names a layer of the large array (and is not `NO_MESH_TEX`).
-pub fn is_large_layer(tex_layer: u32) -> bool {
-    tex_layer != crate::bvh::NO_MESH_TEX && tex_layer & MESH_TEX_LARGE_BIT != 0
+/// `true` when `tex_layer` names a layer of the large (`1024x1024`) array (and is not `NO_MESH_TEX`
+/// or a huge `2048x2048` layer).
+pub const fn is_large_layer(tex_layer: u32) -> bool {
+    matches!(mesh_tex_class(tex_layer), Some(MeshTexClass::Large))
+}
+
+/// Size class of a mesh texture layer word (top two bits: `00` = 256, `10` = 1024, `11` = 2048).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MeshTexClass {
+    Standard,
+    Large,
+    Huge,
+}
+
+impl MeshTexClass {
+    /// Side in texels (`256`, `1024`, or `2048`).
+    pub const fn side(self) -> u32 {
+        match self {
+            Self::Standard => MESH_TEX_SIZE,
+            Self::Large => LARGE_MESH_TEX_SIZE,
+            Self::Huge => HUGE_MESH_TEX_SIZE,
+        }
+    }
+
+    /// Class tag bits in a `tex_layer` word (`0`, [`MESH_TEX_LARGE_BIT`], or [`MESH_TEX_HUGE_BITS`]).
+    pub const fn bits(self) -> u32 {
+        match self {
+            Self::Standard => 0,
+            Self::Large => MESH_TEX_LARGE_BIT,
+            Self::Huge => MESH_TEX_HUGE_BITS,
+        }
+    }
+
+    /// Bytes of one RGBA8 layer with its full mip chain (sum over levels of `side^2 * 4`).
+    pub const fn bytes_with_mips(self) -> u64 {
+        let mut side = self.side() as u64;
+        let mut total = 0u64;
+        while side > 0 {
+            total += side * side * 4;
+            side >>= 1;
+        }
+        total
+    }
+
+    /// Pack a layer index into a `tex_layer` word of this class, clamping the index to
+    /// `MESH_TEX_INDEX_MASK - 1` so class `11` never collides with [`crate::bvh::NO_MESH_TEX`].
+    pub const fn word(self, index: u32) -> u32 {
+        let max_idx = MESH_TEX_INDEX_MASK - 1;
+        let idx = if index > max_idx { max_idx } else { index };
+        self.bits() | idx
+    }
+}
+
+/// Size class of a layer word; `None` for [`crate::bvh::NO_MESH_TEX`] and the reserved `01` class.
+pub const fn mesh_tex_class(word: u32) -> Option<MeshTexClass> {
+    if word == crate::bvh::NO_MESH_TEX {
+        return None;
+    }
+    match word & MESH_TEX_CLASS_MASK {
+        0 => Some(MeshTexClass::Standard),
+        MESH_TEX_LARGE_BIT => Some(MeshTexClass::Large),
+        MESH_TEX_HUGE_BITS => Some(MeshTexClass::Huge),
+        _ => None,
+    }
+}
+
+/// Layer index within its class array (`word & MESH_TEX_INDEX_MASK`).
+pub const fn mesh_tex_index(word: u32) -> u32 {
+    word & MESH_TEX_INDEX_MASK
+}
+
+/// `true` when `word` names a layer of the huge (`2048x2048`) array (and is not `NO_MESH_TEX`).
+pub const fn is_huge_layer(word: u32) -> bool {
+    matches!(mesh_tex_class(word), Some(MeshTexClass::Huge))
 }
 
 /// What a mesh texture layer holds, which decides how it is filtered into mips and reduced.
@@ -566,22 +642,29 @@ pub fn layer_levels(data: &[u8], size: u32, kind: MeshLayerKind, physical: bool)
     }
 }
 
-/// A large (`1024x1024`) layer as a renderer stores it at side `size < 1024` (baseline devices):
-/// - [`MeshLayerKind::Colour`] -> [`reduce_large_layer`]
+/// Reduce a square RGBA8 layer of side `from` to side `to < from` according to `kind`:
+/// - [`MeshLayerKind::Colour`] from `1024` keeps [`reduce_large_layer`]'s point-sampled alpha so
+///   cut-out edges agree with the CPU twin on baseline devices; from `2048` (opaque layers only)
+///   or other sizes uses the linear-light colour area filter [`resample_rgba_box`].
 /// - [`MeshLayerKind::Normal`] -> [`resample_normal_box`]
 /// - [`MeshLayerKind::Data`] -> [`resample_data_box`]
 ///
-/// At `size >= 1024` or a wrong byte size, returns a plain copy (as [`reduce_large_layer`]).
-pub fn reduce_large_layer_of_kind(data: &[u8], size: u32, kind: MeshLayerKind) -> Vec<u8> {
-    let large = LARGE_MESH_TEX_SIZE;
-    if size >= large || data.len() != LARGE_MESH_TEX_BYTES {
+/// At `to >= from` or a wrong byte size, returns a plain copy.
+pub fn reduce_layer_of_kind(data: &[u8], from: u32, to: u32, kind: MeshLayerKind) -> Vec<u8> {
+    let expected = (from as usize).saturating_mul(from as usize).saturating_mul(4);
+    if to >= from || from == 0 || data.len() != expected {
         return data.to_vec();
     }
-    match kind {
-        MeshLayerKind::Colour => reduce_large_layer(data, size),
-        MeshLayerKind::Normal => resample_normal_box(large, large, data, size),
-        MeshLayerKind::Data => resample_data_box(large, large, data, size),
+    if kind == MeshLayerKind::Colour && from == LARGE_MESH_TEX_SIZE {
+        return reduce_large_layer(data, to);
     }
+    resample_layer_of_kind(from, from, data, to, kind)
+}
+
+/// A large (`1024x1024`) layer as a renderer stores it at side `size < 1024` (baseline devices).
+/// Thin wrapper around [`reduce_layer_of_kind`].
+pub fn reduce_large_layer_of_kind(data: &[u8], size: u32, kind: MeshLayerKind) -> Vec<u8> {
+    reduce_layer_of_kind(data, LARGE_MESH_TEX_SIZE, size, kind)
 }
 
 /// Resample an RGBA8 image (`w x h`) to a square `dst x dst` layer according to `kind`:

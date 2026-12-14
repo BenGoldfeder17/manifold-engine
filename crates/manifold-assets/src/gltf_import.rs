@@ -43,12 +43,13 @@
 use crate::bvh::{MESH_TEX_SIZE, NO_MESH_TEX};
 use crate::gltf_mesh::{
     AnimChannel, AnimationClip, ChannelValues, CoordSpace, Interpolation, MAX_SKIN_INFLUENCES, MeshAsset,
-    MeshImportOptions, MeshNode, MeshPart, MeshSkin, MeshVertex, PartSkin, PartSurface, Skin, StaticTri,
+    MeshImportOptions, MeshNode, MeshPart, MeshSkin, MeshVertex, PartSkin, PartSurface, Skin, StaticTri, TextureSize,
 };
 use crate::math::{MAT4_IDENTITY, Mat4, linear_to_srgb, pack_rgba_f32, pack_rough_emit};
 use crate::mesh_material::MeshMaterial;
 use crate::mesh_texture::{
-    LARGE_MESH_TEX_SIZE, MESH_TEX_LARGE_BIT, is_large_layer, resample_data_box, resample_normal_box, resample_rgba_box,
+    HUGE_MESH_TEX_SIZE, LARGE_MESH_TEX_SIZE, MeshTexClass, mesh_tex_class, mesh_tex_index, resample_data_box,
+    resample_normal_box, resample_rgba_box,
 };
 use crate::vertex_colour_bake::{BakeRefusal, bake_vertex_colours};
 use gltf::mesh::Mode;
@@ -405,20 +406,59 @@ fn decode_rgba_raw(bytes: &[u8], limits: &ImportLimits) -> Result<(u32, u32, Vec
     Ok((w, h, img.into_raw()))
 }
 
+/// Role of an imported PBR image, which decides its layer-class cap under [`TextureSize`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MapRole {
+    BaseColour,
+    Normal,
+    Orm,
+    Emissive,
+}
+
+/// Largest layer side allowed for `role` under `size`. Cut-out base colour never exceeds `1024`.
+fn class_cap(size: TextureSize, role: MapRole, cut_out: bool) -> u32 {
+    match size {
+        TextureSize::S256 => MESH_TEX_SIZE,
+        TextureSize::S1024 => LARGE_MESH_TEX_SIZE,
+        TextureSize::S2048 => {
+            if role == MapRole::BaseColour && cut_out {
+                LARGE_MESH_TEX_SIZE
+            } else {
+                HUGE_MESH_TEX_SIZE
+            }
+        }
+        TextureSize::Auto => match role {
+            MapRole::BaseColour if !cut_out => HUGE_MESH_TEX_SIZE,
+            MapRole::Normal => HUGE_MESH_TEX_SIZE,
+            MapRole::BaseColour | MapRole::Orm | MapRole::Emissive => LARGE_MESH_TEX_SIZE,
+        },
+    }
+}
+
+/// Layer class for an image whose larger side is `max_dim`, capped at `cap` (`256`, `1024`, `2048`).
+fn target_class_for_dim(max_dim: u32, cap: u32) -> MeshTexClass {
+    if cap >= HUGE_MESH_TEX_SIZE && max_dim > LARGE_MESH_TEX_SIZE {
+        MeshTexClass::Huge
+    } else if cap >= LARGE_MESH_TEX_SIZE && max_dim > MESH_TEX_SIZE {
+        MeshTexClass::Large
+    } else {
+        MeshTexClass::Standard
+    }
+}
+
 /// Decode (PNG or JPEG, any bit depth or channel count) and resample to `256x256` RGBA8.
 #[cfg(test)]
 fn decode_image_256(bytes: &[u8], limits: &ImportLimits) -> Result<Vec<u8>, String> {
-    decode_image(bytes, limits, false).map(|(rgba, _, _, _)| rgba)
+    decode_image(bytes, limits, MESH_TEX_SIZE).map(|(rgba, _, _, _)| rgba)
 }
 
-/// Decode (PNG or JPEG, any bit depth or channel count) into a square RGBA8 layer: `1024x1024`
-/// when `large` is allowed and the image is larger than 256 on a side, else `256x256`. Larger
-/// images are reduced with an area (box) filter. Returns `(layer, is_large, src_w, src_h)`.
-fn decode_image(bytes: &[u8], limits: &ImportLimits, large: bool) -> Result<(Vec<u8>, bool, u32, u32), String> {
+/// Decode (PNG or JPEG, any bit depth or channel count) into a square RGBA8 layer capped at `cap`:
+/// `2048` when `cap >= 2048` and the larger side `> 1024`; else `1024` when `cap >= 1024` and
+/// `> 256`; else `256`. Returns `(layer, side, src_w, src_h)`.
+fn decode_image(bytes: &[u8], limits: &ImportLimits, cap: u32) -> Result<(Vec<u8>, u32, u32, u32), String> {
     let (w, h, raw) = decode_rgba_raw(bytes, limits)?;
-    let is_large = large && w.max(h) > MESH_TEX_SIZE;
-    let side = if is_large { LARGE_MESH_TEX_SIZE } else { MESH_TEX_SIZE };
-    Ok((resample_rgba_box(w, h, &raw, side), is_large, w, h))
+    let side = target_class_for_dim(w.max(h), cap).side();
+    Ok((resample_rgba_box(w, h, &raw, side), side, w, h))
 }
 
 fn image_label(doc: &gltf::Document, index: usize) -> &str {
@@ -752,9 +792,10 @@ impl ImportedMaterials {
 struct ImportedImages {
     textures: Vec<Vec<u8>>,
     large_textures: Vec<Vec<u8>>,
+    huge_textures: Vec<Vec<u8>>,
     /// Sorted, deduplicated glTF image indices that were decoded.
     used: Vec<usize>,
-    /// Their layer values (a `textures` index, or a `large_textures` index | `MESH_TEX_LARGE_BIT`).
+    /// Their layer words (`MeshTexClass::word`).
     layers: Vec<u32>,
 }
 
@@ -808,7 +849,8 @@ fn import_inner(
         images.textures,
         *options,
     )
-    .with_large_textures(images.large_textures);
+    .with_large_textures(images.large_textures)
+    .with_huge_textures(images.huge_textures);
     finish_materials(&mut cx, &materials, &mut asset)?;
     let asset = finish_skins(&mut cx, skins, asset)?;
     Ok((asset, cx.report))
@@ -946,6 +988,7 @@ fn read_materials(cx: &mut ImportCx<'_>) -> ImportedMaterials {
 fn read_base_color_images(cx: &mut ImportCx<'_>, materials: &ImportedMaterials) -> Result<ImportedImages, String> {
     let mut used: Vec<usize> = Vec::new();
     let mut first_mat: BTreeMap<usize, String> = BTreeMap::new();
+    let mut cut_out_img: BTreeSet<usize> = BTreeSet::new();
     for node in cx.doc.nodes().filter(|n| cx.in_scene[n.index()]) {
         if let Some(mesh) = node.mesh() {
             for prim in mesh.primitives() {
@@ -953,6 +996,9 @@ fn read_base_color_images(cx: &mut ImportCx<'_>, materials: &ImportedMaterials) 
                 if let Some((img, _)) = mat.base_color {
                     used.push(img);
                     first_mat.entry(img).or_insert_with(|| mat.name.clone());
+                    if mat.alpha_cutoff > 0.0 {
+                        cut_out_img.insert(img);
+                    }
                 }
             }
         }
@@ -964,25 +1010,30 @@ fn read_base_color_images(cx: &mut ImportCx<'_>, materials: &ImportedMaterials) 
     }
     let mut textures: Vec<Vec<u8>> = Vec::with_capacity(used.len());
     let mut large_textures: Vec<Vec<u8>> = Vec::new();
-    // Layer value of each used image: an index into `textures`, or into `large_textures` with
-    // MESH_TEX_LARGE_BIT set.
+    let mut huge_textures: Vec<Vec<u8>> = Vec::new();
     let mut layers: Vec<u32> = Vec::with_capacity(used.len());
     for &img in &used {
         let raw = image_bytes(cx.doc, img, cx.buffers, cx.base, cx.limits)?;
-        let (rgba, is_large, w, h) = decode_image(&raw, cx.limits, cx.options.wants_large_textures())
-            .map_err(|e| format!("image #{img}: {e}"))?;
-        let side = if is_large { LARGE_MESH_TEX_SIZE } else { MESH_TEX_SIZE };
+        let cap = class_cap(cx.options.texture_size, MapRole::BaseColour, cut_out_img.contains(&img));
+        let (rgba, side, w, h) = decode_image(&raw, cx.limits, cap).map_err(|e| format!("image #{img}: {e}"))?;
         let mat_name = first_mat.get(&img).map(String::as_str).unwrap_or("");
         report_image_reduction(cx, img, w, h, side, "baseColorTexture", mat_name);
-        if is_large {
-            layers.push(large_textures.len() as u32 | MESH_TEX_LARGE_BIT);
-            large_textures.push(rgba);
-        } else {
-            layers.push(textures.len() as u32);
-            textures.push(rgba);
+        match side {
+            HUGE_MESH_TEX_SIZE => {
+                layers.push(MeshTexClass::Huge.word(huge_textures.len() as u32));
+                huge_textures.push(rgba);
+            }
+            LARGE_MESH_TEX_SIZE => {
+                layers.push(MeshTexClass::Large.word(large_textures.len() as u32));
+                large_textures.push(rgba);
+            }
+            _ => {
+                layers.push(MeshTexClass::Standard.word(textures.len() as u32));
+                textures.push(rgba);
+            }
         }
     }
-    Ok(ImportedImages { textures, large_textures, used, layers })
+    Ok(ImportedImages { textures, large_textures, huge_textures, used, layers })
 }
 
 /// Normal, occlusion, metallic-roughness and emissive maps, UV-set selection, and layer packing.
@@ -1087,7 +1138,10 @@ fn read_material_maps(
     }
 
     // 2. Decode, pack and deduplicate layers in ascending material index order.
-    let allow_large = cx.options.wants_large_textures();
+    let tex_size = cx.options.texture_size;
+    let normal_cap = class_cap(tex_size, MapRole::Normal, false);
+    let orm_cap = class_cap(tex_size, MapRole::Orm, false);
+    let emissive_cap = class_cap(tex_size, MapRole::Emissive, false);
     let from_our_exporter = cx.doc.as_json().asset.generator.as_deref() == Some("Manifold Engine glTF exporter");
     let mut normal_cache: BTreeMap<usize, (u32, u32)> = BTreeMap::new();
     let mut orm_cache: BTreeMap<(Option<usize>, Option<usize>), (u32, u32)> = BTreeMap::new();
@@ -1095,15 +1149,23 @@ fn read_material_maps(
     type RawImageCache = BTreeMap<usize, Result<(u32, u32, Vec<u8>), String>>;
     let mut raw_cache: RawImageCache = BTreeMap::new();
 
-    let push_layer = |images: &mut ImportedImages, data: Vec<u8>, is_large: bool| -> u32 {
-        if is_large {
-            let idx = images.large_textures.len() as u32 | MESH_TEX_LARGE_BIT;
-            images.large_textures.push(data);
-            idx
-        } else {
-            let idx = images.textures.len() as u32;
-            images.textures.push(data);
-            idx
+    let push_layer = |images: &mut ImportedImages, data: Vec<u8>, class: MeshTexClass| -> u32 {
+        match class {
+            MeshTexClass::Huge => {
+                let word = MeshTexClass::Huge.word(images.huge_textures.len() as u32);
+                images.huge_textures.push(data);
+                word
+            }
+            MeshTexClass::Large => {
+                let word = MeshTexClass::Large.word(images.large_textures.len() as u32);
+                images.large_textures.push(data);
+                word
+            }
+            MeshTexClass::Standard => {
+                let word = MeshTexClass::Standard.word(images.textures.len() as u32);
+                images.textures.push(data);
+                word
+            }
         }
     };
 
@@ -1137,8 +1199,8 @@ fn read_material_maps(
                     Ok(()) => {
                         let (w, h, raw) = raw_cache[&img].as_ref().unwrap();
                         let (w, h) = (*w, *h);
-                        let is_large = allow_large && w.max(h) > MESH_TEX_SIZE;
-                        let side = if is_large { LARGE_MESH_TEX_SIZE } else { MESH_TEX_SIZE };
+                        let class = target_class_for_dim(w.max(h), normal_cap);
+                        let side = class.side();
                         let layer_data = if from_our_exporter && w == side && h == side {
                             raw.clone()
                         } else {
@@ -1149,7 +1211,7 @@ fn read_material_maps(
                             resample_normal_box(w, h, &opaque, side)
                         };
                         report_image_reduction(cx, img, w, h, side, "normalTexture", &mat.name);
-                        let layer = push_layer(images, layer_data, is_large);
+                        let layer = push_layer(images, layer_data, class);
                         normal_cache.insert(img, (layer, side));
                         normal_layer = layer;
                         normal_scale = scale;
@@ -1187,14 +1249,14 @@ fn read_material_maps(
                         Ok(()) => {
                             let (w, h, raw) = raw_cache[&img].as_ref().unwrap();
                             let (w, h) = (*w, *h);
-                            let is_large = allow_large && w.max(h) > MESH_TEX_SIZE;
-                            let side = if is_large { LARGE_MESH_TEX_SIZE } else { MESH_TEX_SIZE };
+                            let class = target_class_for_dim(w.max(h), orm_cap);
+                            let side = class.side();
                             let mut layer_data = resample_data_box(w, h, raw, side);
                             for px in layer_data.as_chunks_mut::<4>().0 {
                                 px[3] = 255;
                             }
                             report_image_reduction(cx, img, w, h, side, "metallicRoughnessTexture", &mat.name);
-                            let layer = push_layer(images, layer_data, is_large);
+                            let layer = push_layer(images, layer_data, class);
                             orm_cache.insert(key, (layer, side));
                             orm_layer = layer;
                             occlusion_strength = occ_strength_req;
@@ -1256,8 +1318,8 @@ fn read_material_maps(
                             let (w, h, _) = raw_cache[&img].as_ref().unwrap();
                             (*w).max(*h)
                         });
-                        let is_large = allow_large && mr_dim.max(occ_dim) > MESH_TEX_SIZE;
-                        let side = if is_large { LARGE_MESH_TEX_SIZE } else { MESH_TEX_SIZE };
+                        let class = target_class_for_dim(mr_dim.max(occ_dim), orm_cap);
+                        let side = class.side();
                         let mr_res = mr_ok.map(|img| {
                             let (w, h, raw) = raw_cache[&img].as_ref().unwrap();
                             report_image_reduction(cx, img, *w, *h, side, "metallicRoughnessTexture", &mat.name);
@@ -1281,7 +1343,7 @@ fn read_material_maps(
                                 packed[i * 4 + 2] = mr_buf[i * 4 + 2];
                             }
                         }
-                        let layer = push_layer(images, packed, is_large);
+                        let layer = push_layer(images, packed, class);
                         orm_cache.insert(key, (layer, side));
                         orm_layer = layer;
                         if occ_ok.is_some() {
@@ -1298,7 +1360,7 @@ fn read_material_maps(
         let mut emissive_kept: Option<(usize, u32)> = None;
         if let Some(img) = plan.emissive {
             if let Some(layer) = images.layer_of_image(img) {
-                let side = if is_large_layer(layer) { LARGE_MESH_TEX_SIZE } else { MESH_TEX_SIZE };
+                let side = mesh_tex_class(layer).map_or(MESH_TEX_SIZE, MeshTexClass::side);
                 emissive_layer = layer;
                 emissive_kept = Some((img, side));
             } else if let Some(&(layer, side)) = emissive_cache.get(&img) {
@@ -1309,14 +1371,14 @@ fn read_material_maps(
                     Ok(()) => {
                         let (w, h, raw) = raw_cache[&img].as_ref().unwrap();
                         let (w, h) = (*w, *h);
-                        let is_large = allow_large && w.max(h) > MESH_TEX_SIZE;
-                        let side = if is_large { LARGE_MESH_TEX_SIZE } else { MESH_TEX_SIZE };
+                        let class = target_class_for_dim(w.max(h), emissive_cap);
+                        let side = class.side();
                         let mut layer_data = resample_rgba_box(w, h, raw, side);
                         for px in layer_data.as_chunks_mut::<4>().0 {
                             px[3] = 255;
                         }
                         report_image_reduction(cx, img, w, h, side, "emissiveTexture", &mat.name);
-                        let layer = push_layer(images, layer_data, is_large);
+                        let layer = push_layer(images, layer_data, class);
                         emissive_cache.insert(img, (layer, side));
                         emissive_layer = layer;
                         emissive_kept = Some((img, side));
@@ -1834,16 +1896,25 @@ fn finish_materials(cx: &mut ImportCx<'_>, materials: &ImportedMaterials, asset:
         }
 
         let base_word = part.tris.first().map_or(NO_MESH_TEX, |t| t.tex_layer);
-        let (is_large, base_slice): (bool, Option<&[u8]>) = if base_word == NO_MESH_TEX {
-            (cx.options.wants_large_textures(), None)
-        } else if is_large_layer(base_word) {
-            let idx = (base_word & !MESH_TEX_LARGE_BIT) as usize;
-            (true, asset.large_textures.get(idx).map(AsRef::as_ref))
-        } else {
-            let idx = base_word as usize;
-            (false, asset.textures.get(idx).map(AsRef::as_ref))
+        let (class, base_slice): (MeshTexClass, Option<&[u8]>) = match mesh_tex_class(base_word) {
+            None => {
+                let c = if cx.options.wants_large_textures() { MeshTexClass::Large } else { MeshTexClass::Standard };
+                (c, None)
+            }
+            Some(MeshTexClass::Standard) => {
+                let idx = mesh_tex_index(base_word) as usize;
+                (MeshTexClass::Standard, asset.textures.get(idx).map(AsRef::as_ref))
+            }
+            Some(MeshTexClass::Large) => {
+                let idx = mesh_tex_index(base_word) as usize;
+                (MeshTexClass::Large, asset.large_textures.get(idx).map(AsRef::as_ref))
+            }
+            Some(MeshTexClass::Huge) => {
+                let idx = mesh_tex_index(base_word) as usize;
+                (MeshTexClass::Huge, asset.huge_textures.get(idx).map(AsRef::as_ref))
+            }
         };
-        let side = if is_large { LARGE_MESH_TEX_SIZE } else { MESH_TEX_SIZE };
+        let side = class.side();
 
         let tri_indices: Vec<[u32; 3]> = part.tris.iter().map(|t| t.indices).collect();
         let uvs: Vec<[f32; 2]> = part.vertices.iter().map(|v| v.uv).collect();
@@ -1851,14 +1922,22 @@ fn finish_materials(cx: &mut ImportCx<'_>, materials: &ImportedMaterials, asset:
 
         match bake_vertex_colours(&tri_indices, &uvs, &colours, base_slice, side) {
             Ok(layer_data) => {
-                let new_word = if is_large {
-                    let idx = asset.large_textures.len() as u32 | MESH_TEX_LARGE_BIT;
-                    asset.large_textures.push(Arc::from(layer_data));
-                    idx
-                } else {
-                    let idx = asset.textures.len() as u32;
-                    asset.textures.push(Arc::from(layer_data));
-                    idx
+                let new_word = match class {
+                    MeshTexClass::Huge => {
+                        let w = MeshTexClass::Huge.word(asset.huge_textures.len() as u32);
+                        asset.huge_textures.push(Arc::from(layer_data));
+                        w
+                    }
+                    MeshTexClass::Large => {
+                        let w = MeshTexClass::Large.word(asset.large_textures.len() as u32);
+                        asset.large_textures.push(Arc::from(layer_data));
+                        w
+                    }
+                    MeshTexClass::Standard => {
+                        let w = MeshTexClass::Standard.word(asset.textures.len() as u32);
+                        asset.textures.push(Arc::from(layer_data));
+                        w
+                    }
                 };
                 for st in &mut part.tris {
                     st.tex_layer = new_word;

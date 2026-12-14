@@ -23,7 +23,8 @@ use crate::gltf_mesh::{
 use crate::materials::{MaterialAssetDef, bake_pbr_texture_maps, builtin_material_defs};
 use crate::mesh_catalog::builtin_mesh_catalog;
 use crate::mesh_texture::{
-    LARGE_MESH_TEX_BYTES, LARGE_MESH_TEX_SIZE, MESH_TEX_LARGE_BIT, is_large_layer, resample_rgba_box,
+    HUGE_MESH_TEX_BYTES, HUGE_MESH_TEX_SIZE, LARGE_MESH_TEX_BYTES, LARGE_MESH_TEX_SIZE, MeshTexClass, mesh_tex_class,
+    mesh_tex_index, reduce_layer_of_kind, resample_layer_of_kind, resample_rgba_box,
 };
 use crate::starter_ext::{
     NpcTemplateManifestEntry, builtin_npc_templates, extended_audio_specs, extended_environment_presets,
@@ -314,6 +315,13 @@ pub const GAME_MATERIAL_FIRST: u8 = 128;
 /// 4 MiB, about 5.3 MiB with its mips, so a full array is about 341 MiB. Layers beyond the
 /// capacity are stored as `256x256` layers with a warning.
 pub const LARGE_MESH_TEXTURE_LAYERS: usize = 64;
+/// Most `2048x2048` layers the huge mesh texture array holds by default (1.33 GiB with mips).
+pub const HUGE_MESH_TEXTURE_LAYERS: usize = 64;
+/// Default byte budget across all three mesh texture classes including mip chains (2 GiB).
+pub const DEFAULT_TEXTURE_BUDGET: u64 = 2 << 30;
+/// Hard byte ceiling per class array including mip chains (1.5 GiB; a class array never exceeds
+/// this, below D3D12's per-resource size limit).
+pub const MAX_CLASS_ARRAY_BYTES: u64 = 3 << 29;
 
 /// Side-car metadata of a custom PBR slot override, stored next to its maps as
 /// `assets/textures/custom/<slot>.toml`.
@@ -452,6 +460,16 @@ pub struct AssetRegistry {
     /// [`crate::MESH_MATERIAL_COUNT`] entries). Entries of replaced meshes stay unused.
     pub mesh_materials: Vec<crate::GpuMeshMaterial>,
     mesh_materials_revision: u64,
+    /// `2048x2048` RGBA8 layers of the huge mesh texture array (each mesh's own layers start at
+    /// its `huge_tex_base`, shared with [`MeshAsset::huge_textures`] via `Arc`); at most
+    /// [`AssetRegistry::huge_texture_capacity`] of them.
+    pub huge_mesh_textures: Vec<Arc<[u8]>>,
+    /// Kind of each layer of [`AssetRegistry::huge_mesh_textures`]; missing entries default to
+    /// [`crate::MeshLayerKind::Colour`].
+    pub huge_mesh_texture_kinds: Vec<crate::MeshLayerKind>,
+    huge_mesh_textures_revision: u64,
+    huge_texture_capacity: usize,
+    texture_budget: u64,
     /// Sprite kinds added from data, ids `sprite_kind::COUNT..` in this order.
     custom_sprite_kinds: Vec<CustomSpriteKind>,
     /// Decals added from data, ids `decal::COUNT..` in this order.
@@ -506,6 +524,46 @@ impl Default for MeshPlacement<'_> {
     }
 }
 
+/// Human-readable description of a mesh-local layer word for demotion warnings.
+fn describe_mesh_layer(mesh: &MeshAsset, word: u32) -> String {
+    for m in &mesh.materials {
+        if m.base_layer == word {
+            return format!("base colour of material '{}'", m.name);
+        }
+        if m.normal_layer == word {
+            return format!("normal map of material '{}'", m.name);
+        }
+        if m.orm_layer == word {
+            return format!("ORM of material '{}'", m.name);
+        }
+        if m.emissive_layer == word {
+            return format!("emissive map of material '{}'", m.name);
+        }
+    }
+    format!("texture layer {}", mesh_tex_index(word))
+}
+
+/// Rewrite every triangle and material layer word in `mesh` that currently belongs to `from_class`
+/// using `remap[index]`.
+fn rewrite_mesh_layer_words(mesh: &mut MeshAsset, from_class: MeshTexClass, remap: &[u32]) {
+    let apply = |word: &mut u32| {
+        if mesh_tex_class(*word) == Some(from_class)
+            && let Some(&next) = remap.get(mesh_tex_index(*word) as usize)
+        {
+            *word = next;
+        }
+    };
+    for t in mesh.parts.iter_mut().flat_map(|p| p.tris.iter_mut()) {
+        apply(&mut t.tex_layer);
+    }
+    for m in &mut mesh.materials {
+        apply(&mut m.base_layer);
+        apply(&mut m.normal_layer);
+        apply(&mut m.orm_layer);
+        apply(&mut m.emissive_layer);
+    }
+}
+
 impl AssetRegistry {
     /// Zero-IO in-memory registry loaded with all 200 built-in Starter Content 3D models & 128 PBR materials.
     pub fn builtin_starter() -> Self {
@@ -536,6 +594,11 @@ impl AssetRegistry {
             large_mesh_texture_kinds: Vec::new(),
             mesh_materials: vec![bytemuck::Zeroable::zeroed()],
             mesh_materials_revision: 0,
+            huge_mesh_textures: Vec::new(),
+            huge_mesh_texture_kinds: Vec::new(),
+            huge_mesh_textures_revision: 0,
+            huge_texture_capacity: HUGE_MESH_TEXTURE_LAYERS,
+            texture_budget: DEFAULT_TEXTURE_BUDGET,
             custom_sprite_kinds: Vec::new(),
             custom_decals: Vec::new(),
             vfx_revision: 0,
@@ -568,6 +631,11 @@ impl AssetRegistry {
             large_mesh_texture_kinds: Vec::new(),
             mesh_materials: vec![bytemuck::Zeroable::zeroed()],
             mesh_materials_revision: 0,
+            huge_mesh_textures: Vec::new(),
+            huge_mesh_texture_kinds: Vec::new(),
+            huge_mesh_textures_revision: 0,
+            huge_texture_capacity: HUGE_MESH_TEXTURE_LAYERS,
+            texture_budget: DEFAULT_TEXTURE_BUDGET,
             custom_sprite_kinds: Vec::new(),
             custom_decals: Vec::new(),
             vfx_revision: 0,
@@ -899,6 +967,13 @@ impl AssetRegistry {
         if existing.is_none() && self.meshes.len() >= u16::MAX as usize {
             return Err("the registry holds the maximum of 65535 meshes".into());
         }
+        if let Some(bad) = mesh.huge_textures.iter().find(|t| t.len() != HUGE_MESH_TEX_BYTES) {
+            return Err(format!(
+                "mesh '{}' has a huge texture layer of {} bytes (expected 2048x2048 RGBA8)",
+                mesh.id,
+                bad.len()
+            ));
+        }
         if let Some(bad) = mesh.large_textures.iter().find(|t| t.len() != LARGE_MESH_TEX_BYTES) {
             return Err(format!(
                 "mesh '{}' has a large texture layer of {} bytes (expected 1024x1024 RGBA8)",
@@ -906,15 +981,130 @@ impl AssetRegistry {
                 bad.len()
             ));
         }
-        let has_own_layers = !mesh.textures.is_empty() || !mesh.large_textures.is_empty();
+        if let Some(bad) = mesh.textures.iter().find(|t| t.len() != crate::gltf_mesh::MESH_TEX_BYTES) {
+            return Err(format!(
+                "mesh '{}' has a texture layer of {} bytes (expected 256x256 RGBA8)",
+                mesh.id,
+                bad.len()
+            ));
+        }
+        let has_own_layers =
+            !mesh.textures.is_empty() || !mesh.large_textures.is_empty() || !mesh.huge_textures.is_empty();
         if !has_own_layers {
-            self.check_shared_layers(&mesh, false)?;
-            self.check_shared_layers(&mesh, true)?;
+            self.check_shared_layers(&mesh, MeshTexClass::Standard)?;
+            self.check_shared_layers(&mesh, MeshTexClass::Large)?;
+            self.check_shared_layers(&mesh, MeshTexClass::Huge)?;
         } else {
-            let free_large = self.large_texture_capacity.saturating_sub(self.large_mesh_textures.len());
-            if mesh.large_textures.len() > free_large {
-                self.demote_large_layers(&mut mesh, free_large);
+            let (mut small_kinds, mut large_kinds, mut huge_kinds) = mesh.texture_kinds();
+            let mut large_descs: Vec<String> = (0..mesh.large_textures.len())
+                .map(|i| describe_mesh_layer(&mesh, MeshTexClass::Large.word(i as u32)))
+                .collect();
+            let huge_descs: Vec<String> = (0..mesh.huge_textures.len())
+                .map(|i| describe_mesh_layer(&mesh, MeshTexClass::Huge.word(i as u32)))
+                .collect();
+
+            // 1. Cut-out rule: any huge layer used by a triangle with alpha_cutoff > 0 demotes to 1024.
+            let mut cutout_huge = vec![false; mesh.huge_textures.len()];
+            for t in mesh.parts.iter().flat_map(|p| p.tris.iter()) {
+                if t.alpha_cutoff > 0.0 && mesh_tex_class(t.tex_layer) == Some(MeshTexClass::Huge) {
+                    let i = mesh_tex_index(t.tex_layer) as usize;
+                    if let Some(flag) = cutout_huge.get_mut(i) {
+                        *flag = true;
+                    }
+                }
             }
+
+            let base_bytes = self.texture_bytes();
+            let mut pending_bytes = 0u64;
+            let mut admission_warnings: Vec<String> = Vec::new();
+            let budget_mib = self.texture_budget / (1 << 20);
+
+            // 2. Huge (2048) layers in order: keep within huge capacity & texture budget, else demote to 1024.
+            if !mesh.huge_textures.is_empty() {
+                let old_huge = std::mem::take(&mut mesh.huge_textures);
+                let mut new_huge: Vec<Arc<[u8]>> = Vec::new();
+                let mut new_huge_kinds: Vec<crate::MeshLayerKind> = Vec::new();
+                let mut huge_remap = vec![0u32; old_huge.len()];
+                for (i, rgba) in old_huge.into_iter().enumerate() {
+                    let kind = huge_kinds.get(i).copied().unwrap_or(crate::MeshLayerKind::Colour);
+                    let what = &huge_descs[i];
+                    let reason = if cutout_huge[i] {
+                        Some("cut-out layers stay at 1024 or below".to_string())
+                    } else if self.huge_mesh_textures.len() + new_huge.len() >= self.huge_texture_capacity {
+                        Some(format!("the 2048 array is full ({} layers)", self.huge_texture_capacity))
+                    } else if base_bytes + pending_bytes + MeshTexClass::Huge.bytes_with_mips() > self.texture_budget {
+                        Some(format!("the texture budget of {budget_mib} MiB is used"))
+                    } else {
+                        None
+                    };
+                    if let Some(reason) = reason {
+                        let reduced =
+                            Arc::from(reduce_layer_of_kind(&rgba, HUGE_MESH_TEX_SIZE, LARGE_MESH_TEX_SIZE, kind));
+                        let new_idx = mesh.large_textures.len() as u32;
+                        mesh.large_textures.push(reduced);
+                        large_kinds.push(kind);
+                        large_descs.push(what.clone());
+                        huge_remap[i] = MeshTexClass::Large.word(new_idx);
+                        admission_warnings
+                            .push(format!("mesh '{}': {what} 2048x2048 stored at 1024x1024: {reason}", mesh.id));
+                    } else {
+                        let new_idx = new_huge.len() as u32;
+                        new_huge.push(rgba);
+                        new_huge_kinds.push(kind);
+                        pending_bytes += MeshTexClass::Huge.bytes_with_mips();
+                        huge_remap[i] = MeshTexClass::Huge.word(new_idx);
+                    }
+                }
+                rewrite_mesh_layer_words(&mut mesh, MeshTexClass::Huge, &huge_remap);
+                mesh.huge_textures = new_huge;
+                huge_kinds = new_huge_kinds;
+            }
+
+            // 3. Large (1024) layers in order (original + just demoted from 2048): keep within large
+            //    capacity & texture budget, else demote to 256.
+            if !mesh.large_textures.is_empty() {
+                let old_large = std::mem::take(&mut mesh.large_textures);
+                let mut new_large: Vec<Arc<[u8]>> = Vec::new();
+                let mut new_large_kinds: Vec<crate::MeshLayerKind> = Vec::new();
+                let mut large_remap = vec![0u32; old_large.len()];
+                for (i, rgba) in old_large.into_iter().enumerate() {
+                    let kind = large_kinds.get(i).copied().unwrap_or(crate::MeshLayerKind::Colour);
+                    let what = &large_descs[i];
+                    let reason = if self.large_mesh_textures.len() + new_large.len() >= self.large_texture_capacity {
+                        Some(format!("the 1024 array is full ({} layers)", self.large_texture_capacity))
+                    } else if base_bytes + pending_bytes + MeshTexClass::Large.bytes_with_mips() > self.texture_budget {
+                        Some(format!("the texture budget of {budget_mib} MiB is used"))
+                    } else {
+                        None
+                    };
+                    if let Some(reason) = reason {
+                        let reduced = Arc::from(resample_layer_of_kind(
+                            LARGE_MESH_TEX_SIZE,
+                            LARGE_MESH_TEX_SIZE,
+                            &rgba,
+                            crate::bvh::MESH_TEX_SIZE,
+                            kind,
+                        ));
+                        let new_idx = mesh.textures.len() as u32;
+                        mesh.textures.push(reduced);
+                        small_kinds.push(kind);
+                        large_remap[i] = MeshTexClass::Standard.word(new_idx);
+                        admission_warnings
+                            .push(format!("mesh '{}': {what} 1024x1024 stored at 256x256: {reason}", mesh.id));
+                    } else {
+                        let new_idx = new_large.len() as u32;
+                        new_large.push(rgba);
+                        new_large_kinds.push(kind);
+                        pending_bytes += MeshTexClass::Large.bytes_with_mips();
+                        large_remap[i] = MeshTexClass::Large.word(new_idx);
+                    }
+                }
+                rewrite_mesh_layer_words(&mut mesh, MeshTexClass::Large, &large_remap);
+                mesh.large_textures = new_large;
+                large_kinds = new_large_kinds;
+            }
+
+            // 4. Standard (256) layers: bounded only by MAX_MESH_TEXTURE_LAYERS (never refused by budget).
             if self.mesh_textures.len() + mesh.textures.len() > MAX_MESH_TEXTURE_LAYERS {
                 return Err(format!(
                     "mesh '{}' needs {} texture layers but only {} of {MAX_MESH_TEXTURE_LAYERS} are free",
@@ -923,26 +1113,25 @@ impl AssetRegistry {
                     MAX_MESH_TEXTURE_LAYERS - self.mesh_textures.len()
                 ));
             }
-            if let Some(bad) = mesh.textures.iter().find(|t| t.len() != crate::gltf_mesh::MESH_TEX_BYTES) {
-                return Err(format!(
-                    "mesh '{}' has a texture layer of {} bytes (expected 256x256 RGBA8)",
-                    mesh.id,
-                    bad.len()
-                ));
-            }
-            // Only the array(s) the mesh brings layers for are rebased; its triangles of the other
-            // kind name shared layers (checked like those of a mesh without layers of its own).
             if mesh.textures.is_empty() {
-                self.check_shared_layers(&mesh, false)?;
+                self.check_shared_layers(&mesh, MeshTexClass::Standard)?;
             } else {
                 mesh.tex_base = self.mesh_textures.len() as u32;
             }
             if mesh.large_textures.is_empty() {
-                self.check_shared_layers(&mesh, true)?;
+                self.check_shared_layers(&mesh, MeshTexClass::Large)?;
             } else {
                 mesh.large_tex_base = self.large_mesh_textures.len() as u32;
             }
-            let (small_kinds, large_kinds) = mesh.texture_kinds();
+            if mesh.huge_textures.is_empty() {
+                self.check_shared_layers(&mesh, MeshTexClass::Huge)?;
+            } else {
+                mesh.huge_tex_base = self.huge_mesh_textures.len() as u32;
+            }
+
+            for w in admission_warnings {
+                self.warn(w);
+            }
             if !mesh.textures.is_empty() {
                 self.mesh_texture_kinds.resize(self.mesh_textures.len(), crate::MeshLayerKind::Colour);
                 self.mesh_texture_kinds.extend(small_kinds);
@@ -954,6 +1143,12 @@ impl AssetRegistry {
                 self.large_mesh_texture_kinds.extend(large_kinds);
                 self.large_mesh_textures.extend(mesh.large_textures.iter().cloned());
                 self.large_mesh_textures_revision += 1;
+            }
+            if !mesh.huge_textures.is_empty() {
+                self.huge_mesh_texture_kinds.resize(self.huge_mesh_textures.len(), crate::MeshLayerKind::Colour);
+                self.huge_mesh_texture_kinds.extend(huge_kinds);
+                self.huge_mesh_textures.extend(mesh.huge_textures.iter().cloned());
+                self.huge_mesh_textures_revision += 1;
             }
         }
         // Assign registry-wide GPU mesh material table entries (entry 0 = none).
@@ -1009,21 +1204,26 @@ impl AssetRegistry {
         Ok(idx as u16)
     }
 
-    /// Error when a triangle of `mesh` names a `256x256` (`large` false) or large layer
-    /// (relative to the mesh's `tex_base` / `large_tex_base`) that the registry does not hold.
-    fn check_shared_layers(&self, mesh: &MeshAsset, large: bool) -> Result<(), String> {
+    /// Error when a triangle of `mesh` names a layer of `class` (relative to the mesh's base for
+    /// that class) that the registry does not hold.
+    fn check_shared_layers(&self, mesh: &MeshAsset, class: MeshTexClass) -> Result<(), String> {
+        let base = match class {
+            MeshTexClass::Standard => mesh.tex_base as u64,
+            MeshTexClass::Large => mesh.large_tex_base as u64,
+            MeshTexClass::Huge => mesh.huge_tex_base as u64,
+        };
         let used = mesh
             .parts
             .iter()
             .flat_map(|p| p.tris.iter())
-            .filter(|t| t.tex_layer != crate::bvh::NO_MESH_TEX && is_large_layer(t.tex_layer) == large)
-            .map(|t| match large {
-                true => (t.tex_layer & !MESH_TEX_LARGE_BIT) as u64 + mesh.large_tex_base as u64,
-                false => t.tex_layer as u64 + mesh.tex_base as u64,
-            })
+            .filter(|t| mesh_tex_class(t.tex_layer) == Some(class))
+            .map(|t| mesh_tex_index(t.tex_layer) as u64 + base)
             .max();
-        let (have, kind) =
-            if large { (self.large_mesh_textures.len(), "large ") } else { (self.mesh_textures.len(), "") };
+        let (have, kind) = match class {
+            MeshTexClass::Standard => (self.mesh_textures.len(), ""),
+            MeshTexClass::Large => (self.large_mesh_textures.len(), "large "),
+            MeshTexClass::Huge => (self.huge_mesh_textures.len(), "huge "),
+        };
         match used {
             Some(l) if l >= have as u64 => {
                 Err(format!("mesh '{}' uses {kind}texture layer {l} but only {have} {kind}layers exist", mesh.id))
@@ -1062,18 +1262,53 @@ impl AssetRegistry {
                 rgba.len()
             ));
         }
-        if self.large_mesh_textures.len() < self.large_texture_capacity {
+        if self.large_mesh_textures.len() < self.large_texture_capacity
+            && self.texture_bytes() + MeshTexClass::Large.bytes_with_mips() <= self.texture_budget
+        {
+            self.large_mesh_texture_kinds.resize(self.large_mesh_textures.len(), crate::MeshLayerKind::Colour);
+            self.large_mesh_texture_kinds.push(crate::MeshLayerKind::Colour);
             self.large_mesh_textures.push(Arc::from(rgba));
             self.large_mesh_textures_revision += 1;
-            return Ok((self.large_mesh_textures.len() - 1) as u32 | MESH_TEX_LARGE_BIT);
+            return Ok(MeshTexClass::Large.word((self.large_mesh_textures.len() - 1) as u32));
         }
+        let reason = if self.large_mesh_textures.len() >= self.large_texture_capacity {
+            format!("the 1024 array is full ({} layers)", self.large_texture_capacity)
+        } else {
+            format!("the texture budget of {} MiB is used", self.texture_budget / (1 << 20))
+        };
         let small = resample_rgba_box(LARGE_MESH_TEX_SIZE, LARGE_MESH_TEX_SIZE, &rgba, crate::bvh::MESH_TEX_SIZE);
         let layer = self.add_texture_layer(small)?;
-        self.warn(format!(
-            "large texture layer did not fit the large texture array ({} layers); stored as 256x256 layer {layer}",
-            self.large_texture_capacity
-        ));
+        self.warn(format!("large texture layer 1024x1024 stored at 256x256 (layer {layer}): {reason}"));
         Ok(layer)
+    }
+
+    /// Append one `2048x2048` RGBA8 layer to the huge mesh texture array and return its class-`11`
+    /// layer word. Demotes to `1024x1024` (and `256x256` if needed) with warnings when the huge
+    /// array capacity or texture budget would be exceeded.
+    pub fn add_huge_texture_layer(&mut self, rgba: Vec<u8>) -> Result<u32, String> {
+        if rgba.len() != HUGE_MESH_TEX_BYTES {
+            return Err(format!(
+                "huge texture layers must be 2048x2048 RGBA8 ({HUGE_MESH_TEX_BYTES} bytes), got {} bytes",
+                rgba.len()
+            ));
+        }
+        if self.huge_mesh_textures.len() < self.huge_texture_capacity
+            && self.texture_bytes() + MeshTexClass::Huge.bytes_with_mips() <= self.texture_budget
+        {
+            self.huge_mesh_texture_kinds.resize(self.huge_mesh_textures.len(), crate::MeshLayerKind::Colour);
+            self.huge_mesh_texture_kinds.push(crate::MeshLayerKind::Colour);
+            self.huge_mesh_textures.push(Arc::from(rgba));
+            self.huge_mesh_textures_revision += 1;
+            return Ok(MeshTexClass::Huge.word((self.huge_mesh_textures.len() - 1) as u32));
+        }
+        let reason = if self.huge_mesh_textures.len() >= self.huge_texture_capacity {
+            format!("the 2048 array is full ({} layers)", self.huge_texture_capacity)
+        } else {
+            format!("the texture budget of {} MiB is used", self.texture_budget / (1 << 20))
+        };
+        self.warn(format!("huge texture layer 2048x2048 stored at 1024x1024: {reason}"));
+        let large = resample_rgba_box(HUGE_MESH_TEX_SIZE, HUGE_MESH_TEX_SIZE, &rgba, LARGE_MESH_TEX_SIZE);
+        self.add_large_texture_layer(large)
     }
 
     /// Override material `slot` (`0..=254`) with images, in this registry only (a built-in slot
@@ -1242,15 +1477,26 @@ impl AssetRegistry {
         self.large_mesh_textures_revision
     }
 
+    /// Counter bumped whenever [`AssetRegistry::huge_mesh_textures`] changes.
+    pub fn huge_mesh_textures_revision(&self) -> u64 {
+        self.huge_mesh_textures_revision
+    }
+
     /// Counter bumped whenever [`AssetRegistry::mesh_materials`] gains entries.
     pub fn mesh_materials_revision(&self) -> u64 {
         self.mesh_materials_revision
     }
 
-    /// Most layers the large mesh texture array may hold ([`LARGE_MESH_TEXTURE_LAYERS`] unless
-    /// lowered with [`AssetRegistry::set_large_texture_capacity`]).
+    /// Most layers the large (`1024x1024`) mesh texture array may hold (default
+    /// [`LARGE_MESH_TEXTURE_LAYERS`]).
     pub fn large_texture_capacity(&self) -> usize {
         self.large_texture_capacity
+    }
+
+    /// Most layers the huge (`2048x2048`) mesh texture array may hold (default
+    /// [`HUGE_MESH_TEXTURE_LAYERS`]).
+    pub fn huge_texture_capacity(&self) -> usize {
+        self.huge_texture_capacity
     }
 
     /// Kind of mesh texture layer `index` (`large = false` -> `mesh_textures`, `true` ->
@@ -1260,53 +1506,48 @@ impl AssetRegistry {
         kinds.get(index).copied().unwrap_or(crate::MeshLayerKind::Colour)
     }
 
-    /// Lower (or restore, up to [`LARGE_MESH_TEXTURE_LAYERS`]) the large-array capacity used for
-    /// meshes and layers added from now on; layers already held stay.
-    pub fn set_large_texture_capacity(&mut self, layers: usize) {
-        self.large_texture_capacity = layers.min(LARGE_MESH_TEXTURE_LAYERS);
+    /// Kind of mesh texture layer `index` in class `class`. Missing entries default to
+    /// [`crate::MeshLayerKind::Colour`].
+    pub fn mesh_layer_kind_class(&self, class: MeshTexClass, index: usize) -> crate::MeshLayerKind {
+        let kinds = match class {
+            MeshTexClass::Standard => &self.mesh_texture_kinds,
+            MeshTexClass::Large => &self.large_mesh_texture_kinds,
+            MeshTexClass::Huge => &self.huge_mesh_texture_kinds,
+        };
+        kinds.get(index).copied().unwrap_or(crate::MeshLayerKind::Colour)
     }
 
-    /// Move `mesh`'s large layers `keep..` into `256x256` layers of its own (resampled by layer
-    /// kind) and rewrite its triangle and material layer words to match, with a warning.
-    fn demote_large_layers(&mut self, mesh: &mut MeshAsset, keep: usize) {
-        let (_, large_kinds) = mesh.texture_kinds();
-        let moved = mesh.large_textures.split_off(keep);
-        let first_small = mesh.textures.len() as u32;
-        for (offset, rgba) in moved.iter().enumerate() {
-            let kind = large_kinds.get(keep + offset).copied().unwrap_or(crate::MeshLayerKind::Colour);
-            mesh.textures.push(Arc::from(crate::mesh_texture::resample_layer_of_kind(
-                LARGE_MESH_TEX_SIZE,
-                LARGE_MESH_TEX_SIZE,
-                rgba,
-                crate::bvh::MESH_TEX_SIZE,
-                kind,
-            )));
-        }
-        let remap = |word: &mut u32| {
-            if is_large_layer(*word) {
-                let i = *word & !MESH_TEX_LARGE_BIT;
-                if i as usize >= keep {
-                    *word = first_small + (i - keep as u32);
-                }
-            }
-        };
-        for t in mesh.parts.iter_mut().flat_map(|p| p.tris.iter_mut()) {
-            remap(&mut t.tex_layer);
-        }
-        for m in &mut mesh.materials {
-            remap(&mut m.base_layer);
-            remap(&mut m.normal_layer);
-            remap(&mut m.orm_layer);
-            remap(&mut m.emissive_layer);
-        }
-        if !moved.is_empty() {
-            self.warn(format!(
-                "mesh '{}': {} large texture layer(s) did not fit the large texture array ({} layers); stored as 256x256 layers",
-                mesh.id,
-                moved.len(),
-                self.large_texture_capacity
-            ));
-        }
+    /// Set the large-array (`1024x1024`) layer capacity used for meshes and layers added from now
+    /// on, clamped to [`MAX_CLASS_ARRAY_BYTES`] / `MeshTexClass::Large.bytes_with_mips()`.
+    pub fn set_large_texture_capacity(&mut self, layers: usize) {
+        let max = (MAX_CLASS_ARRAY_BYTES / MeshTexClass::Large.bytes_with_mips()) as usize;
+        self.large_texture_capacity = layers.min(max);
+    }
+
+    /// Set the huge-array (`2048x2048`) layer capacity used for meshes and layers added from now
+    /// on, clamped to [`MAX_CLASS_ARRAY_BYTES`] / `MeshTexClass::Huge.bytes_with_mips()`.
+    pub fn set_huge_texture_capacity(&mut self, layers: usize) {
+        let max = (MAX_CLASS_ARRAY_BYTES / MeshTexClass::Huge.bytes_with_mips()) as usize;
+        self.huge_texture_capacity = layers.min(max);
+    }
+
+    /// Set the byte budget (including mip chains) bounding all registry texture layers added from
+    /// now on (default [`DEFAULT_TEXTURE_BUDGET`]).
+    pub fn set_texture_budget(&mut self, bytes: u64) {
+        self.texture_budget = bytes;
+    }
+
+    /// Current byte budget (including mip chains) across all three mesh texture classes.
+    pub fn texture_budget(&self) -> u64 {
+        self.texture_budget
+    }
+
+    /// Total bytes (including mip chains) of every mesh texture layer currently held in all three
+    /// classes.
+    pub fn texture_bytes(&self) -> u64 {
+        self.mesh_textures.len() as u64 * MeshTexClass::Standard.bytes_with_mips()
+            + self.large_mesh_textures.len() as u64 * MeshTexClass::Large.bytes_with_mips()
+            + self.huge_mesh_textures.len() as u64 * MeshTexClass::Huge.bytes_with_mips()
     }
 
     /// Build a per-frame [`MeshGpuFrame`] for GPU & CPU ray tracing from active world placements

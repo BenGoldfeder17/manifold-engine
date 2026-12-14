@@ -166,7 +166,7 @@ pub fn ref_textures_from_registry(reg: &AssetRegistry) -> RefTextures<'_> {
     RefTextures {
         small: reg.mesh_textures.iter().map(AsRef::as_ref).collect(),
         large: reg.large_mesh_textures.iter().map(AsRef::as_ref).collect(),
-        huge: Vec::new(),
+        huge: reg.huge_mesh_textures.iter().map(AsRef::as_ref).collect(),
     }
 }
 
