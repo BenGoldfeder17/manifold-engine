@@ -961,10 +961,8 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
         if (inst.cell != r_cell) { scan_done = true; break; }
         inst_cursor = inst_cursor + 1u;
         let limit_t = min(cur_step.best_t, max(r_tmax - r_t, 0.0));
-        // View models exist only for the camera's primary rays: no shadow, reflection or GI.
-        // Instances that cast no shadow are skipped by shadow jobs only.
-        if ((inst.inst_info.z & INST_FLAG_VIEWMODEL) == 0u
-            && !(is_shadow && (inst.inst_info.z & INST_FLAG_NO_SHADOW) != 0u)
+        // The shared instance rule (march.wgsl): view models are primary-only; shadow rays skip INST_FLAG_NO_SHADOW instances.
+        if (inst_passes_filter(inst, select(JOB_KIND_SECONDARY, JOB_KIND_SHADOW, is_shadow))
             && ray_aabb_overlap(r_o, r_d, inst.cell_aabb_min, inst.cell_aabb_max, limit_t)) {
           active_inst = idx;
           bvh_node = inst.bvh_root;
@@ -1012,7 +1010,7 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
           let tri = mesh_tris[tri_idx];
           // Test against the nearest hit so far, so a later triangle cannot replace a nearer one.
           let th = ray_tri_hit(local_o, local_d, tri.v0, tri.e1, tri.e2, min(cur_step.best_t, limit_t));
-          if (th.x > 0.0 && !mesh_tri_cut_out(tri, th.y, th.z)) {
+          if (th.x > 0.0 && leaf_accept(tri, th.yz, select(JOB_KIND_SECONDARY, JOB_KIND_SHADOW, is_shadow))) {
             cur_step.best_t = th.x;
             cur_step.hit_inside = true;
             cur_step.surf = SURF_MESH;
