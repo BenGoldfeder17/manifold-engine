@@ -9,6 +9,7 @@ mod asset_cmd;
 mod audio_cmd;
 mod kit_cmd;
 mod look_cmd;
+mod reference_cmd;
 
 use manifold_assets::{
     AssetRegistry, AtlasImage, bake_starter_content, starter_euclidean_blueprint, starter_non_euclidean_blueprint,
@@ -77,6 +78,7 @@ fn main() {
         "bench" => cmd_bench(&args[1..]),
         "look-hashes" => look_cmd::cmd_look_hashes(&args[1..]),
         "compile-times" => look_cmd::cmd_compile_times(&args[1..]),
+        "realism-reference" => reference_cmd::cmd_realism_reference(&args[1..]),
         "new" => cmd_new(&args[1..]),
         other => Err(format!("unknown subcommand '{other}'. Run `manifold --help`.")),
     };
@@ -108,6 +110,7 @@ SUBCOMMANDS:
   map         Render a 2D unfolded architectural / overlapping non-Euclidean topology map PNG
   agree       Verify pixel-by-pixel CPU vs GPU primary ray-tracer parity
   bench       Benchmark shader compilation and GPU ray-tracing + upscaling throughput
+  realism-reference  CPU path-traced reference crop of a pose, optionally compared with the GPU
   new         Scaffold a new standalone game project wired to LevelManager, AudioCenter & Manifold Engine
   look-hashes Render the built-in fixture scenes and print one FNV-1a hash pair per case (stylised/physical look regression)
   compile-times Time shader module parsing and pipeline creation (stylised, and optionally physical)
@@ -143,6 +146,7 @@ fn subcommand_usage(cmd: &str) -> Option<String> {
         "bench" => format!(
             "manifold bench [WORLD SOURCE] [--fixture NAME] [--shading stylised|physical] [--memory] [--walk-cost] [--size WxH] [--frames N] [--passes] [--preset P] [--quality Q] [--warmup W] [--sprites N [--sprites-here]] [--decals N] [--backend auto|vulkan|dx12|metal]\n  Time shader compilation and frames; --sprites adds N spark billboards (spread over every cell, or all in the player's cell), --decals places N decals over the cells' floors, walls and ceilings.\n  --fixture NAME  render a built-in fixture scene (room_lights, courtyard_sun, portals, meshes, materials, dynamic) instead of a world source\n  --shading S  stylised (default) or physical (compiles the physical set first)\n  --memory  list the GPU memory of every texture and buffer the renderer holds\n  --walk-cost  after the run, render the scene in the walk-cost view at the traced size and print per-job iteration means and cut-short fractions\n  --passes  per-frame wall, CPU and per-pass GPU times (median, p90); waits for the GPU every frame\n  --warmup W  frames rendered before measuring (default 0; 16 with --passes)\n{WORLD_FLAGS}"
         ),
+        "realism-reference" => reference_cmd::USAGE.to_string(),
         "new" => "manifold new <slug> [--mode euclidean|non_euclidean] [--dir <folder>] [--member] [--force]\n  Scaffold a game crate with its own [workspace] and Cargo.lock, so building it never changes\n  the engine's Cargo.lock. Default folder: games/<slug>; run it with `cd games/<slug>` then\n  `cargo run`. Inside this checkout it depends on the engine crates by relative path, starts\n  from a copy of the engine's Cargo.lock and shares the engine's target/ (.cargo/config.toml).\n  With --dir outside this checkout it depends on the engine by absolute path and has its own\n  target/. --member scaffolds the old layout instead: a member of this workspace (folder\n  directly under games/) that you add to `members` in the root Cargo.toml by hand, which\n  changes the engine's Cargo.lock. Refuses a non-empty folder unless --force.".to_string(),
         "look-hashes" => "manifold look-hashes [--fixture NAME] [--shading stylised|physical] [--out FILE] [--backend auto|vulkan|dx12|metal]\n  Render the six built-in fixture scenes (room_lights, courtyard_sun, portals, meshes, materials, dynamic) at every case and print `<case> rgba=<hash> resolved=<hash>` lines; compare two runs with diff.".to_string(),
         "compile-times" => "manifold compile-times [--shading stylised|physical] [--backend auto|vulkan|dx12|metal]\n  Create one renderer (256x144), prepare physical pipelines when asked, and print naga vs pipeline compile milliseconds.".to_string(),
@@ -3265,6 +3269,7 @@ mod tests {
             "map",
             "agree",
             "bench",
+            "realism-reference",
             "new",
             "look-hashes",
             "compile-times",
