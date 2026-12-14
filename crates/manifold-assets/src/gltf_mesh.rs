@@ -516,7 +516,7 @@ impl MeshAsset {
                 _ => 0.0,
             },
             import: options,
-            rest_bvh: BuiltBvh { nodes: Vec::new(), tris: Vec::new(), aabb_min: [0.0; 3], aabb_max: [0.0; 3] },
+            rest_bvh: BuiltBvh::empty(),
             skin: None,
         };
 
@@ -608,7 +608,7 @@ impl MeshAsset {
     /// triangles carry absolute texture layers.
     pub(crate) fn compute_rest_bvh(&self) -> BuiltBvh {
         if self.is_animated() {
-            self.pose_bvh_clip(0, 0.0)
+            build_bvh(&self.posed_triangles(0, 0.0))
         } else {
             let mut tris = self.normalized(self.evaluate_raw_tris(None, 0.0));
             pack_opacity_micromap(&mut tris, self);
@@ -777,11 +777,21 @@ impl MeshAsset {
 
     /// Posed BVH of clip `clip` at `time_secs` (wrapped to the clip duration). A clip index that
     /// does not exist, or a mesh without animation, gives the rest pose.
+    ///
+    /// Skinned meshes refit the rest BVH (rebuilt with the SAH when the root's surface area more
+    /// than doubles, [`crate::REFIT_MAX_AREA_GROWTH`]); other animated meshes are rebuilt with the
+    /// SAH.
     pub fn pose_bvh_clip(&self, clip: usize, time_secs: f32) -> BuiltBvh {
         if let Some(rest) = self.rest_bvh_ref() {
             return rest.clone();
         }
-        build_bvh(&self.posed_triangles(clip, time_secs))
+        let posed = self.posed_triangles(clip, time_secs);
+        if self.is_skinned()
+            && let Some(refit) = crate::bvh::refit_bvh_from(&self.rest_bvh, &posed, crate::bvh::REFIT_MAX_AREA_GROWTH)
+        {
+            return refit;
+        }
+        build_bvh(&posed)
     }
 
     /// The cached rest-pose BVH when this mesh has no playable animation (what

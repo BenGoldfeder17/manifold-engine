@@ -15,6 +15,7 @@
 //!   `KHR_materials_emissive_strength` when the emission exceeds 1;
 //! - per-triangle colour (`COLOR_0`), the vertex normals and the triangle texture coordinates;
 //! - the mesh's texture layers as embedded PNG images;
+//! - skins of skinned parts (`JOINTS_0`, `WEIGHTS_0`, inverse bind matrices);
 //! - every animation clip, by name, with its interpolation mode.
 
 use crate::bvh::NO_MESH_TEX;
@@ -72,6 +73,23 @@ impl GlbBuilder {
             acc["max"] = json!(hi);
         }
         self.accessors.push(acc);
+        self.accessors.len() - 1
+    }
+
+    /// Unsigned 16-bit integer accessor of `n`-component elements (`ty` = VEC4, etc.), no min/max.
+    fn u16_accessor(&mut self, data: &[u16], n: usize, ty: &str) -> usize {
+        let mut bytes = Vec::with_capacity(data.len() * 2);
+        for v in data {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let view = self.view(&bytes);
+        let count = data.len() / n;
+        self.accessors.push(json!({
+            "bufferView": view,
+            "componentType": 5123,
+            "count": count,
+            "type": ty,
+        }));
         self.accessors.len() - 1
     }
 }
@@ -266,6 +284,7 @@ pub fn export_glb(asset: &MeshAsset) -> Vec<u8> {
     // --- One glTF mesh per part, one primitive per run of equal material ---
     let mut meshes: Vec<Value> = Vec::new();
     for (pi, part) in asset.parts.iter().enumerate() {
+        let part_skin = asset.skin.as_ref().and_then(|s| s.parts.get(pi)).and_then(Option::as_ref);
         let mut primitives = Vec::new();
         let mut start = 0usize;
         while start < part.tris.len() {
@@ -278,6 +297,8 @@ pub fn export_glb(asset: &MeshAsset) -> Vec<u8> {
             let mut nrm = Vec::new();
             let mut uvs = Vec::new();
             let mut col = Vec::new();
+            let mut jnt: Vec<u16> = Vec::new();
+            let mut wgt: Vec<f32> = Vec::new();
             for st in &part.tris[start..end] {
                 let (Some(va), Some(vb), Some(vc)) = (
                     part.vertices.get(st.indices[0] as usize),
@@ -302,6 +323,12 @@ pub fn export_glb(asset: &MeshAsset) -> Vec<u8> {
                     uvs.extend_from_slice(&v.uv);
                     col.extend_from_slice(&rgba);
                 }
+                if let Some(ps) = part_skin {
+                    for idx in st.indices {
+                        jnt.extend_from_slice(&ps.joints[idx as usize]);
+                        wgt.extend_from_slice(&ps.weights[idx as usize]);
+                    }
+                }
             }
             if !pos.is_empty() {
                 let mat = material_index(key, &mut materials, &mut uses_emissive_strength);
@@ -314,6 +341,14 @@ pub fn export_glb(asset: &MeshAsset) -> Vec<u8> {
                     "material": mat,
                     "mode": 4,
                 }));
+                if part_skin.is_some() {
+                    let a_jnt = b.u16_accessor(&jnt, 4, "VEC4");
+                    let a_wgt = b.float_accessor(&wgt, 4, "VEC4", false);
+                    if let Some(attrs) = primitives.last_mut().and_then(|p| p.get_mut("attributes")) {
+                        attrs["JOINTS_0"] = json!(a_jnt);
+                        attrs["WEIGHTS_0"] = json!(a_wgt);
+                    }
+                }
             }
             start = end;
         }
@@ -321,8 +356,26 @@ pub fn export_glb(asset: &MeshAsset) -> Vec<u8> {
         if !primitives.is_empty() {
             meshes.push(json!({ "name": format!("{}_part{pi}", asset.id), "primitives": primitives }));
             part_node["mesh"] = json!(meshes.len() - 1);
+            if let Some(ps) = part_skin {
+                part_node["skin"] = json!(ps.skin);
+            }
         }
         nodes.push(part_node);
+    }
+
+    // --- Skins ---
+    let mut skins_json: Vec<Value> = Vec::new();
+    if let Some(mesh_skin) = &asset.skin {
+        for s in &mesh_skin.skins {
+            let joints: Vec<usize> = s.joints.iter().map(|&j| j + 1).collect();
+            let flat_ibms: Vec<f32> = s.inverse_bind.iter().flat_map(|m| m.iter().flatten().copied()).collect();
+            let ibm_acc = b.float_accessor(&flat_ibms, 16, "MAT4", false);
+            skins_json.push(json!({
+                "name": s.name,
+                "joints": joints,
+                "inverseBindMatrices": ibm_acc,
+            }));
+        }
     }
 
     // --- Animations ---
@@ -383,6 +436,9 @@ pub fn export_glb(asset: &MeshAsset) -> Vec<u8> {
     }
     if !meshes.is_empty() {
         gltf_json["meshes"] = json!(meshes);
+    }
+    if !skins_json.is_empty() {
+        gltf_json["skins"] = json!(skins_json);
     }
     if !materials.is_empty() {
         gltf_json["materials"] = json!(materials);

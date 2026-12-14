@@ -54,8 +54,9 @@ pub use atlas::{
 pub use bvh::{
     BVH_SENTINEL, BuiltBvh, CpuMeshHit, GpuBvhNode, GpuMeshInst, GpuMeshTri, INST_FLAG_HIGHLIGHTED, INST_FLAG_MIRRORED,
     INST_FLAG_PORTAL_DUP, MAX_FRAME_INSTANCES, MAX_FRAME_TRIS, MAX_LEAF_TRIS, MAX_MESH_TRIS, MESH_TEX_SIZE,
-    MeshGpuFrame, MeshPool, NO_MESH_TEX, POOL_COMPACT_MIN_DEAD_TRIS, PoolEntry, PoolKey, append_bvh_to_frame,
-    build_bvh, cpu_ray_mesh_in_cell, cpu_ray_mesh_in_cell_textured, place_bvh_instance_in_world, tri_alpha,
+    MeshGpuFrame, MeshPool, NO_MESH_TEX, POOL_COMPACT_MIN_DEAD_TRIS, PoolEntry, PoolKey, REFIT_MAX_AREA_GROWTH,
+    append_bvh_to_frame, build_bvh, cpu_ray_mesh_in_cell, cpu_ray_mesh_in_cell_textured, place_bvh_instance_in_world,
+    refit_bvh, refit_bvh_from, tri_alpha,
 };
 pub use bvh::{
     INST_CUTOUT_LEVEL_MASK, INST_CUTOUT_LEVEL_SHIFT, INST_FLAG_NO_SECONDARY, INST_FLAG_NO_SHADOW,

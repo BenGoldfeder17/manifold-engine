@@ -465,6 +465,22 @@ pub struct BuiltBvh {
     pub tris: Vec<GpuMeshTri>,
     pub aabb_min: [f32; 3],
     pub aabb_max: [f32; 3],
+    /// For each triangle of `tris` (BVH order), its index in the slice given to [`build_bvh`]
+    /// (mesh order). Empty for an empty BVH. [`refit_bvh`] uses it.
+    pub order: Vec<u32>,
+}
+
+impl BuiltBvh {
+    /// An empty BVH with zero nodes, triangles, and order entries.
+    pub fn empty() -> Self {
+        Self { nodes: Vec::new(), tris: Vec::new(), aabb_min: [0.0; 3], aabb_max: [0.0; 3], order: Vec::new() }
+    }
+
+    /// Half surface area (`dx*dy + dy*dz + dz*dx`) of the root AABB, or `0.0` when empty.
+    #[inline]
+    pub fn root_half_area(&self) -> f32 {
+        if self.nodes.is_empty() { 0.0 } else { half_area(self.aabb_min, self.aabb_max) }
+    }
 }
 
 struct BuildNode {
@@ -505,7 +521,7 @@ const EMPTY_HI: [f32; 3] = [f32::NEG_INFINITY; 3];
 /// order always give the same tree.
 pub fn build_bvh(tris: &[GpuMeshTri]) -> BuiltBvh {
     if tris.is_empty() {
-        return BuiltBvh { nodes: Vec::new(), tris: Vec::new(), aabb_min: [0.0; 3], aabb_max: [0.0; 3] };
+        return BuiltBvh::empty();
     }
     let boxes: Vec<([f32; 3], [f32; 3])> = tris.iter().map(|t| t.aabb()).collect();
     // Non-finite centroids (degenerate input) are pinned to 0 so they cannot poison the bins.
@@ -628,6 +644,7 @@ pub fn build_bvh(tris: &[GpuMeshTri]) -> BuiltBvh {
     }
 
     let mut ordered_tris = Vec::with_capacity(tris.len());
+    let mut order = Vec::with_capacity(tris.len());
     let mut gpu_nodes = Vec::with_capacity(arena.len());
     let mut stack: Vec<(usize, u32)> = vec![(0, BVH_SENTINEL)];
     while let Some((ai, miss_skip)) = stack.pop() {
@@ -636,7 +653,9 @@ pub fn build_bvh(tris: &[GpuMeshTri]) -> BuiltBvh {
         if n.count > 0 {
             let first_tri = ordered_tris.len() as u32;
             for k in 0..n.count {
-                ordered_tris.push(tris[indices[(n.first + k) as usize] as usize]);
+                let orig = indices[(n.first + k) as usize];
+                ordered_tris.push(tris[orig as usize]);
+                order.push(orig);
             }
             gpu_nodes.push(GpuBvhNode {
                 aabb_min: n.lo,
@@ -652,7 +671,87 @@ pub fn build_bvh(tris: &[GpuMeshTri]) -> BuiltBvh {
         }
     }
 
-    BuiltBvh { nodes: gpu_nodes, tris: ordered_tris, aabb_min: arena[0].lo, aabb_max: arena[0].hi }
+    BuiltBvh { nodes: gpu_nodes, tris: ordered_tris, aabb_min: arena[0].lo, aabb_max: arena[0].hi, order }
+}
+
+/// A refit BVH may grow its root's surface area to this multiple of the topology's own before the
+/// pose is rebuilt with the SAH instead.
+pub const REFIT_MAX_AREA_GROWTH: f32 = 2.0;
+
+/// Refit `bvh` to the same triangles re-posed. `posed` is in the order the triangles were given to
+/// [`build_bvh`] (mesh order, e.g. [`crate::MeshAsset::posed_triangles`]). Sets `bvh.tris[k] =
+/// posed[bvh.order[k]]`, each leaf box to the union of its triangles' boxes
+/// (`GpuMeshTri::aabb`, padded as the build pads them), each inner box to the union of its two
+/// children (left `i + 1`, right `nodes[i + 1].miss_skip`), sweeping `i` from the last node to the
+/// first, and `aabb_min`/`aabb_max` to node 0's box. `leaf_info`, `miss_skip` and `order` are
+/// unchanged. Returns `false` and changes nothing when `posed.len() != bvh.order.len()` or
+/// `bvh.nodes` is empty.
+pub fn refit_bvh(bvh: &mut BuiltBvh, posed: &[GpuMeshTri]) -> bool {
+    if bvh.nodes.is_empty() || posed.len() != bvh.order.len() {
+        return false;
+    }
+    if bvh.order.iter().any(|&idx| idx as usize >= posed.len()) {
+        return false;
+    }
+    bvh.tris.clear();
+    bvh.tris.reserve(bvh.order.len());
+    for &orig in &bvh.order {
+        bvh.tris.push(posed[orig as usize]);
+    }
+    for i in (0..bvh.nodes.len()).rev() {
+        let count = bvh.nodes[i].leaf_info >> 24;
+        if count > 0 {
+            let first = (bvh.nodes[i].leaf_info & 0x00FF_FFFF) as usize;
+            let (mut lo, mut hi) = (EMPTY_LO, EMPTY_HI);
+            for t in &bvh.tris[first..first + count as usize] {
+                let (blo, bhi) = t.aabb();
+                (lo, hi) = union_aabb(lo, hi, blo, bhi);
+            }
+            bvh.nodes[i].aabb_min = lo;
+            bvh.nodes[i].aabb_max = hi;
+        } else {
+            let left = i + 1;
+            let right = bvh.nodes[left].miss_skip as usize;
+            let (lo, hi) = union_aabb(
+                bvh.nodes[left].aabb_min,
+                bvh.nodes[left].aabb_max,
+                bvh.nodes[right].aabb_min,
+                bvh.nodes[right].aabb_max,
+            );
+            bvh.nodes[i].aabb_min = lo;
+            bvh.nodes[i].aabb_max = hi;
+        }
+    }
+    bvh.aabb_min = bvh.nodes[0].aabb_min;
+    bvh.aabb_max = bvh.nodes[0].aabb_max;
+    true
+}
+
+/// `topology` (any BVH with an `order`) refit to `posed`, or `None` when [`refit_bvh`] refuses or
+/// the refit root's half area is not `<= max_area_growth * topology.root_half_area()` (`NaN`
+/// counts as too large; a zero source area allows only a zero result). Clones `nodes` and `order`
+/// only.
+pub fn refit_bvh_from(topology: &BuiltBvh, posed: &[GpuMeshTri], max_area_growth: f32) -> Option<BuiltBvh> {
+    if topology.nodes.is_empty() || posed.len() != topology.order.len() {
+        return None;
+    }
+    let mut out = BuiltBvh {
+        nodes: topology.nodes.clone(),
+        tris: Vec::with_capacity(topology.order.len()),
+        aabb_min: topology.aabb_min,
+        aabb_max: topology.aabb_max,
+        order: topology.order.clone(),
+    };
+    if !refit_bvh(&mut out, posed) {
+        return None;
+    }
+    let src_area = topology.root_half_area();
+    let dst_area = out.root_half_area();
+    let limit = if src_area == 0.0 { 0.0 } else { max_area_growth * src_area };
+    if dst_area.is_nan() || limit.is_nan() || dst_area > limit {
+        return None;
+    }
+    Some(out)
 }
 
 /// Append `bvh` onto `nodes` / `tris`, rebasing node skip pointers by `node_base` and leaf triangle
