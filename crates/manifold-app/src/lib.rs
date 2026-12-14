@@ -1012,9 +1012,10 @@ fn sync_mesh_textures(
     sess: &manifold_gameplay::GameSession,
     uploaded: &mut u64,
 ) {
-    // All three counters only grow, so their sum changes whenever any array or the material table does.
+    // All four counters only grow, so their sum changes whenever any array or the material table does.
     let rev = sess.assets.mesh_textures_revision()
         + sess.assets.large_mesh_textures_revision()
+        + sess.assets.huge_mesh_textures_revision()
         + sess.assets.mesh_materials_revision();
     if rev != *uploaded {
         *uploaded = rev;

@@ -716,7 +716,13 @@ pub struct Renderer {
     large_tex_capacity: usize,
     large_tex_uploaded: usize,
     large_tex_size: u32,
+    /// The huge (`2048x2048`) mesh texture array (lighting binding 22), its layer capacity,
+    /// how many registry layers are in it, and the side its layers are stored at.
     huge_tex_view: wgpu::TextureView,
+    huge_tex: Option<wgpu::Texture>,
+    huge_tex_capacity: usize,
+    huge_tex_uploaded: usize,
+    huge_tex_size: u32,
     dyn_lights_buf: wgpu::Buffer,
     dyn_lights_scratch: Vec<GpuDynamicLight>,
     dropped_dyn_lights: usize,
@@ -1063,6 +1069,10 @@ impl Renderer {
             large_tex_uploaded: 0,
             large_tex_size: large_mesh_texture_size_for(&device.limits()),
             huge_tex_view,
+            huge_tex: None,
+            huge_tex_capacity: 0,
+            huge_tex_uploaded: 0,
+            huge_tex_size: huge_mesh_texture_size_for(&device.limits()),
             dyn_lights_buf,
             dyn_lights_scratch: Vec::new(),
             dropped_dyn_lights: 0,
@@ -1186,7 +1196,7 @@ impl Renderer {
 
     /// Upload every mesh texture array from `assets` with each layer's [`manifold_assets::MeshLayerKind`],
     /// and rewrite the GPU mesh material table from `assets.mesh_materials`. Arrays whose registry
-    /// list is empty keep their placeholder. Returns the large-array warning, if any.
+    /// list is empty keep (or return to) their placeholder. Returns joined large/huge warnings, if any.
     pub fn upload_mesh_assets(
         &mut self,
         device: &wgpu::Device,
@@ -1198,7 +1208,7 @@ impl Renderer {
         if !assets.mesh_textures.is_empty() {
             self.upload_mesh_textures_with_kinds(device, queue, &assets.mesh_textures, &assets.mesh_texture_kinds);
         }
-        if !assets.large_mesh_textures.is_empty() {
+        let large_warn = if !assets.large_mesh_textures.is_empty() || self.large_tex.is_some() {
             self.upload_large_mesh_textures_with_kinds(
                 device,
                 queue,
@@ -1207,11 +1217,17 @@ impl Renderer {
             )
         } else {
             None
-        }
+        };
+        let huge_warn = if !assets.huge_mesh_textures.is_empty() || self.huge_tex.is_some() {
+            self.upload_huge_mesh_textures(device, queue, &assets.huge_mesh_textures, &assets.huge_mesh_texture_kinds)
+        } else {
+            None
+        };
+        join_warnings(large_warn, huge_warn)
     }
 
     /// Like [`Renderer::upload_mesh_assets`], uploading only layers added since the last upload
-    /// (append paths; existing layers copied on the GPU if the array grows) and updating the mesh
+    /// (append paths; existing layers copied on the GPU if an array grows) and updating the mesh
     /// material table when its revision changed.
     pub fn append_mesh_assets(
         &mut self,
@@ -1223,7 +1239,7 @@ impl Renderer {
         if !assets.mesh_textures.is_empty() {
             self.append_mesh_textures_with_kinds(device, queue, &assets.mesh_textures, &assets.mesh_texture_kinds);
         }
-        if !assets.large_mesh_textures.is_empty() {
+        let large_warn = if !assets.large_mesh_textures.is_empty() {
             self.append_large_mesh_textures_with_kinds(
                 device,
                 queue,
@@ -1232,7 +1248,13 @@ impl Renderer {
             )
         } else {
             None
-        }
+        };
+        let huge_warn = if !assets.huge_mesh_textures.is_empty() {
+            self.append_huge_mesh_textures(device, queue, &assets.huge_mesh_textures, &assets.huge_mesh_texture_kinds)
+        } else {
+            None
+        };
+        join_warnings(large_warn, huge_warn)
     }
 
     /// CPU copy of the last written GPU mesh material table (1,024 entries; test support).
@@ -1242,8 +1264,8 @@ impl Renderer {
     }
 
     /// Read back tightly packed RGBA8 bytes of mip `level` of the mesh texture layer named by
-    /// `word` (plain = 256 array, `MESH_TEX_LARGE_BIT` = large array), or `None` when the layer
-    /// or mip level does not exist.
+    /// `word` (class `00` = 256 array, class `10` = large array, class `11` = huge array), or
+    /// `None` when the layer or mip level does not exist.
     #[doc(hidden)]
     pub fn read_mesh_layer_level(
         &self,
@@ -1252,23 +1274,29 @@ impl Renderer {
         word: u32,
         level: u32,
     ) -> Option<Vec<u8>> {
-        if word == manifold_assets::NO_MESH_TEX {
-            return None;
-        }
-        let (tex, layer_idx, base_size) = if manifold_assets::is_large_layer(word) {
-            let idx = (word & !manifold_assets::MESH_TEX_LARGE_BIT) as usize;
-            let tex = self.large_tex.as_ref()?;
-            if idx >= self.large_tex_uploaded {
-                return None;
+        let idx = manifold_assets::mesh_tex_index(word) as usize;
+        let (tex, layer_idx, base_size) = match manifold_assets::mesh_tex_class(word)? {
+            manifold_assets::MeshTexClass::Huge => {
+                let tex = self.huge_tex.as_ref()?;
+                if idx >= self.huge_tex_uploaded {
+                    return None;
+                }
+                (tex, idx as u32, self.huge_tex_size)
             }
-            (tex, idx as u32, self.large_tex_size)
-        } else {
-            let idx = word as usize;
-            let tex = self.mesh_tex.as_ref()?;
-            if idx >= self.mesh_tex_uploaded {
-                return None;
+            manifold_assets::MeshTexClass::Large => {
+                let tex = self.large_tex.as_ref()?;
+                if idx >= self.large_tex_uploaded {
+                    return None;
+                }
+                (tex, idx as u32, self.large_tex_size)
             }
-            (tex, idx as u32, MESH_TEX_SIZE)
+            manifold_assets::MeshTexClass::Standard => {
+                let tex = self.mesh_tex.as_ref()?;
+                if idx >= self.mesh_tex_uploaded {
+                    return None;
+                }
+                (tex, idx as u32, MESH_TEX_SIZE)
+            }
         };
         if level >= tex.mip_level_count() {
             return None;
@@ -1508,7 +1536,9 @@ impl Renderer {
             );
             self.large_tex_uploaded = keep;
         } else {
-            let cap = manifold_assets::LARGE_MESH_TEXTURE_LAYERS.min(device.limits().max_texture_array_layers as usize);
+            let max_large = (manifold_assets::MAX_CLASS_ARRAY_BYTES
+                / manifold_assets::MeshTexClass::Large.bytes_with_mips()) as usize;
+            let cap = max_large.min(device.limits().max_texture_array_layers as usize);
             let capacity = (keep + keep / 4).min(cap).max(keep);
             if let Some(old) = &self.large_tex
                 && self.large_tex_uploaded > 0
@@ -1557,7 +1587,9 @@ impl Renderer {
     }
 
     fn large_layers_that_fit(&self, device: &wgpu::Device, requested: usize) -> usize {
-        requested.min(manifold_assets::LARGE_MESH_TEXTURE_LAYERS).min(device.limits().max_texture_array_layers as usize)
+        let max_large =
+            (manifold_assets::MAX_CLASS_ARRAY_BYTES / manifold_assets::MeshTexClass::Large.bytes_with_mips()) as usize;
+        requested.min(max_large).min(device.limits().max_texture_array_layers as usize)
     }
 
     fn realloc_large_textures<L: AsRef<[u8]>>(
@@ -1612,6 +1644,197 @@ impl Renderer {
                 l.max_texture_array_layers,
                 l.max_texture_dimension_2d,
                 s = self.large_tex_size
+            ));
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        let msg = parts.join("; ");
+        eprintln!("manifold-render: warning: {msg}");
+        Some(msg)
+    }
+
+    /// Replace the huge (`2048x2048`) mesh texture array (lighting binding 22) with `layers` and
+    /// their [`manifold_assets::MeshLayerKind`]s, with full mip chains. Capacity rounds up to the
+    /// next power of two (within the class-array byte guard and device array limit). On baseline
+    /// devices ([`huge_mesh_texture_size_for`] == 256) every layer is stored at `256x256` reduced
+    /// by kind, with a warning.
+    pub fn upload_huge_mesh_textures<L: AsRef<[u8]>>(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layers: &[L],
+        kinds: &[manifold_assets::MeshLayerKind],
+    ) -> Option<String> {
+        let keep = self.huge_layers_that_fit(device, layers.len());
+        let cap = if keep == 0 { 0 } else { self.huge_capacity_for(device, keep) };
+        self.realloc_huge_textures(device, queue, &layers[..keep], kinds_slice(kinds, 0, keep), cap);
+        self.huge_texture_warning(device, layers.len(), keep, None)
+    }
+
+    /// Upload only the huge (`2048x2048`) layers added since the last upload, growing the array by
+    /// doubling (copying already uploaded layers and mips on the GPU, with a warning reporting the
+    /// copied bytes).
+    pub fn append_huge_mesh_textures<L: AsRef<[u8]>>(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layers: &[L],
+        kinds: &[manifold_assets::MeshLayerKind],
+    ) -> Option<String> {
+        let keep = self.huge_layers_that_fit(device, layers.len());
+        if self.huge_tex.is_none() || keep < self.huge_tex_uploaded {
+            return self.upload_huge_mesh_textures(device, queue, layers, kinds);
+        }
+        if keep == self.huge_tex_uploaded {
+            return None;
+        }
+        let new_kinds = kinds_slice(kinds, self.huge_tex_uploaded, keep);
+        let mut growth_warning = None;
+        if keep <= self.huge_tex_capacity
+            && let Some(tex) = &self.huge_tex
+        {
+            let stored = stored_huge_layers(&layers[self.huge_tex_uploaded..keep], new_kinds, self.huge_tex_size);
+            write_mipped_layers(
+                queue,
+                tex,
+                &stored,
+                new_kinds,
+                self.huge_tex_uploaded as u32,
+                self.huge_tex_size,
+                self.config.shading == ShadingModel::Physical,
+            );
+            self.huge_tex_uploaded = keep;
+        } else {
+            let capacity = self.huge_capacity_for(device, keep);
+            if let Some(old) = &self.huge_tex
+                && self.huge_tex_uploaded > 0
+            {
+                let size = self.huge_tex_size;
+                let old_cap = self.huge_tex_capacity;
+                let per_layer = memory::texture_footprint(
+                    wgpu::TextureFormat::Rgba8Unorm,
+                    wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+                    wgpu::TextureDimension::D2,
+                    manifold_assets::mip_level_count(size),
+                    1,
+                );
+                let copied_mib = (self.huge_tex_uploaded as u64 * per_layer) as f64 / (1024.0 * 1024.0);
+                growth_warning = Some(format!(
+                    "growing the 2048 mesh texture array from {old_cap} to {capacity} layers ({copied_mib:.1} MiB copied on the GPU)"
+                ));
+                let (tex, view) = grown_mesh_layer_array(
+                    device,
+                    queue,
+                    old,
+                    self.huge_tex_uploaded as u32,
+                    "manifold-mesh-tex-huge-array",
+                    size,
+                    capacity as u32,
+                );
+                let stored = stored_huge_layers(&layers[self.huge_tex_uploaded..keep], new_kinds, size);
+                write_mipped_layers(
+                    queue,
+                    &tex,
+                    &stored,
+                    new_kinds,
+                    self.huge_tex_uploaded as u32,
+                    size,
+                    self.config.shading == ShadingModel::Physical,
+                );
+                self.huge_tex_view = view;
+                self.huge_tex = Some(tex);
+                self.huge_tex_capacity = capacity;
+                self.huge_tex_uploaded = keep;
+            } else {
+                self.realloc_huge_textures(device, queue, &layers[..keep], kinds_slice(kinds, 0, keep), capacity);
+            }
+        }
+        self.huge_texture_warning(device, layers.len(), keep, growth_warning)
+    }
+
+    /// Huge (`2048x2048`) layers currently in binding 22 `(uploaded, capacity)`.
+    pub fn huge_mesh_texture_layers(&self) -> (usize, usize) {
+        (self.huge_tex_uploaded, self.huge_tex_capacity)
+    }
+
+    /// Side at which this renderer stores 2048-class layers (see [`huge_mesh_texture_size_for`]).
+    pub fn huge_mesh_texture_size(&self) -> u32 {
+        self.huge_tex_size
+    }
+
+    fn huge_layer_guard(&self, device: &wgpu::Device) -> usize {
+        let max_huge =
+            (manifold_assets::MAX_CLASS_ARRAY_BYTES / manifold_assets::MeshTexClass::Huge.bytes_with_mips()) as usize;
+        max_huge.min(device.limits().max_texture_array_layers as usize)
+    }
+
+    fn huge_layers_that_fit(&self, device: &wgpu::Device, requested: usize) -> usize {
+        requested.min(self.huge_layer_guard(device))
+    }
+
+    fn huge_capacity_for(&self, device: &wgpu::Device, keep: usize) -> usize {
+        let guard = self.huge_layer_guard(device);
+        keep.checked_next_power_of_two().unwrap_or(guard).min(guard).max(keep)
+    }
+
+    fn realloc_huge_textures<L: AsRef<[u8]>>(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layers: &[L],
+        kinds: &[manifold_assets::MeshLayerKind],
+        capacity: usize,
+    ) {
+        self.huge_tex_size = huge_mesh_texture_size_for(&device.limits());
+        if layers.is_empty() {
+            self.huge_tex_view = empty_huge_tex_array(device, queue);
+            self.huge_tex = None;
+            self.huge_tex_capacity = 0;
+            self.huge_tex_uploaded = 0;
+            return;
+        }
+        let (tex, view) =
+            create_mesh_layer_array(device, "manifold-mesh-tex-huge-array", self.huge_tex_size, capacity.max(1) as u32);
+        write_mipped_layers(
+            queue,
+            &tex,
+            &stored_huge_layers(layers, kinds, self.huge_tex_size),
+            kinds,
+            0,
+            self.huge_tex_size,
+            self.config.shading == ShadingModel::Physical,
+        );
+        self.huge_tex_view = view;
+        self.huge_tex = Some(tex);
+        self.huge_tex_capacity = capacity.max(1);
+        self.huge_tex_uploaded = layers.len();
+    }
+
+    fn huge_texture_warning(
+        &self,
+        device: &wgpu::Device,
+        requested: usize,
+        kept: usize,
+        growth: Option<String>,
+    ) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some(g) = growth {
+            parts.push(g);
+        }
+        if kept < requested {
+            parts.push(format!(
+                "{requested} 2048-class mesh texture layers exceed the huge array's {kept} layers; layers {kept}.. are dropped and those triangles render untextured"
+            ));
+        }
+        if kept > 0 && self.huge_tex_size < manifold_assets::HUGE_MESH_TEX_SIZE {
+            let l = device.limits();
+            parts.push(format!(
+                "{kept} 2048-class mesh texture layer(s) are stored at {s}x{s}: this device offers only the baseline \
+                 limits ({} texture-array layers, {} px textures), so 2048x2048 detail is not kept",
+                l.max_texture_array_layers,
+                l.max_texture_dimension_2d,
+                s = self.huge_tex_size
             ));
         }
         if parts.is_empty() {
@@ -3070,6 +3293,55 @@ pub fn large_mesh_texture_size_for(limits: &wgpu::Limits) -> u32 {
     } else {
         large
     }
+}
+
+/// Side at which 2048-class mesh texture layers are stored on a device with `limits`:
+/// [`manifold_assets::HUGE_MESH_TEX_SIZE`] (2048), or `MESH_TEX_SIZE` (256) on a device that
+/// offers only the baseline texture-array layers ([`manifold_assets::BASELINE_TEXTURE_LAYERS`]) or
+/// cannot hold 2048-texel textures (mirroring [`large_mesh_texture_size_for`]).
+pub fn huge_mesh_texture_size_for(limits: &wgpu::Limits) -> u32 {
+    let huge = manifold_assets::HUGE_MESH_TEX_SIZE;
+    if limits.max_texture_dimension_2d < huge
+        || limits.max_texture_array_layers as usize <= manifold_assets::BASELINE_TEXTURE_LAYERS
+    {
+        MESH_TEX_SIZE
+    } else {
+        huge
+    }
+}
+
+fn join_warnings(a: Option<String>, b: Option<String>) -> Option<String> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(format!("{x}; {y}")),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
+/// `layers` (`2048x2048`) as stored at side `size`: below 2048 each layer is reduced according to
+/// its [`manifold_assets::MeshLayerKind`] (`reduce_layer_of_kind`).
+fn stored_huge_layers<'a, L: AsRef<[u8]>>(
+    layers: &'a [L],
+    kinds: &[manifold_assets::MeshLayerKind],
+    size: u32,
+) -> Vec<std::borrow::Cow<'a, [u8]>> {
+    let huge = manifold_assets::HUGE_MESH_TEX_SIZE;
+    if size >= huge {
+        return layers.iter().map(|l| std::borrow::Cow::Borrowed(l.as_ref())).collect();
+    }
+    layers
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let bytes = l.as_ref();
+            if bytes.len() == manifold_assets::HUGE_MESH_TEX_BYTES {
+                let kind = kinds.get(i).copied().unwrap_or(manifold_assets::MeshLayerKind::Colour);
+                std::borrow::Cow::Owned(manifold_assets::reduce_layer_of_kind(bytes, huge, size, kind))
+            } else {
+                std::borrow::Cow::Borrowed(bytes)
+            }
+        })
+        .collect()
 }
 
 /// `layers` (`1024x1024`) as stored at side `size`: below 1024 each layer is reduced according to

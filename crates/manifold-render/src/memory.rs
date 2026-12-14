@@ -153,7 +153,11 @@ impl crate::Renderer {
         } else {
             c.view("manifold-mesh-tex-large-array", &self.large_tex_view);
         }
-        c.view("manifold-mesh-tex-huge-array", &self.huge_tex_view);
+        if let Some(tex) = &self.huge_tex {
+            c.texture("manifold-mesh-tex-huge-array", tex);
+        } else {
+            c.view("manifold-mesh-tex-huge-array", &self.huge_tex_view);
+        }
         if let Some(tex) = &self.custom_pbr_tex {
             c.texture("manifold-custom-pbr", tex);
         } else {
