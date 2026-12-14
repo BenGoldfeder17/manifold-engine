@@ -1,0 +1,775 @@
+//! Frame pass orchestration (`Renderer::render_frame`), pass encoders, and shared frame context.
+
+use crate::bloom::PostInputs;
+use crate::env::EnvState;
+use crate::instances::InstanceCtx;
+use crate::{
+    DebugView, FrameScene, MAX_GPU_DYN_LIGHTS, PostUniforms, RenderConfig, RenderTargets, RenderUniforms, Renderer,
+    ShadingModel, UpscaleMode, clear_att, pack_dynamic_lights, pack_sprites, sort_instances_by_cell, storage_max_elems,
+    upload_dynamic_storage,
+};
+use manifold_assets::{GpuBvhNode, GpuMeshInst, GpuMeshTri, MeshGpuFrame, draw_hud_rgba};
+use manifold_core::topo::find_relative_xf;
+use manifold_core::view::{Camera, MAX_SPRITES, PostProfile};
+use manifold_core::world::SkySettings;
+use manifold_upscale::{Upscaler, halton_jitter};
+use std::borrow::Cow;
+
+/// Per-frame state shared by every pass and hook.
+#[allow(dead_code)] // read by stage-A hooks
+pub(crate) struct PassCtx<'a> {
+    pub device: &'a wgpu::Device,
+    pub queue: &'a wgpu::Queue,
+    pub encoder: &'a mut wgpu::CommandEncoder,
+    pub targets: &'a RenderTargets,
+    pub env: &'a EnvState,
+    pub uniforms: &'a wgpu::Buffer,
+    pub config: RenderConfig,
+    pub shading: ShadingModel,
+    pub camera: Camera,
+    pub prev_camera: Option<Camera>,
+    pub render_size: (u32, u32),
+    pub output_size: (u32, u32),
+    pub frame_index: u32,
+    pub reset: bool,
+    pub scene_reset: bool,
+    pub sky: SkySettings,
+    pub fog: [f32; 4],
+    pub time_secs: f32,
+}
+
+/// Shared GPU resources that stage-A hooks may bind at the light pass's binding indices.
+#[allow(dead_code)] // read by stage-A hooks
+pub(crate) struct SharedBindings<'a> {
+    pub cells: &'a wgpu::Buffer,
+    pub sprites: &'a wgpu::Buffer,
+    pub sprite_atlas: &'a wgpu::TextureView,
+    pub mesh_nodes: &'a wgpu::Buffer,
+    pub mesh_tris: &'a wgpu::Buffer,
+    pub mesh_insts: &'a wgpu::Buffer,
+    pub mesh_tex: &'a wgpu::TextureView,
+    pub decor_atlas: &'a wgpu::TextureView,
+    pub decor_rects: &'a wgpu::Buffer,
+    pub decal_atlas: &'a wgpu::TextureView,
+    pub decal_rects: &'a wgpu::Buffer,
+    pub dyn_lights: &'a wgpu::Buffer,
+    pub custom_pbr_tex: &'a wgpu::TextureView,
+    pub custom_pbr_slots: &'a wgpu::Buffer,
+    pub mesh_sampler: &'a wgpu::Sampler,
+    pub mesh_tex_large: &'a wgpu::TextureView,
+    pub blue_noise: &'a wgpu::TextureView,
+    pub mesh_materials: &'a wgpu::Buffer,
+    pub env_map: &'a wgpu::TextureView,
+    pub env_sampler: &'a wgpu::Sampler,
+    pub light_profiles: &'a wgpu::Buffer,
+    pub aniso_sampler: &'a wgpu::Sampler,
+    pub cell_runs: &'a wgpu::TextureView,
+}
+
+struct FrameUniformMeta {
+    jitter: [f32; 2],
+    prev_camera: Option<Camera>,
+    reset: bool,
+}
+
+impl Renderer {
+    /// Encode a complete ray-traced + denoised + upscaled + post-processed frame into `target_view`.
+    pub fn render_frame(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        scene: &FrameScene<'_>,
+    ) {
+        // 0. Effective shading model (warn once when physical is requested but unprepared).
+        let phys = self.config.shading == ShadingModel::Physical && self.physical.is_some();
+        if self.config.shading == ShadingModel::Physical && !phys && !self.warned_physical_unprepared {
+            self.warned_physical_unprepared = true;
+            let reason = self.physical_refusal.as_deref().unwrap_or("call Renderer::prepare_physical");
+            eprintln!(
+                "manifold-render: warning: physical shading is not prepared ({reason}); rendering stylised (warned once)"
+            );
+        }
+        let shading = if phys { ShadingModel::Physical } else { ShadingModel::Stylised };
+
+        // 1. Sizes and render targets.
+        let out_sz = (self.config.output_size.0.max(1), self.config.output_size.1.max(1));
+        let render_sz = self.planned_render_size(out_sz);
+        if self.targets.as_ref().is_none_or(|t| t.render_size != render_sz || t.output_size != out_sz) {
+            self.targets = Some(RenderTargets::new(device, render_sz, out_sz));
+            self.prev_camera = None;
+        }
+
+        // 2. Sprites upload.
+        let sprite_count = self.upload_frame_sprites(queue, scene.sprites);
+
+        // 3. Meshes, instance preparation, and cell-run table.
+        self.dropped_mesh_instances = 0;
+        let (mesh_inst_count, has_view_model) = if let Some(full) = scene.meshes
+            && !full.is_empty()
+        {
+            let mf = self.upload_frame_meshes(device, queue, full);
+            self.upload_frame_instances(device, queue, scene, &mf, shading)
+        } else {
+            self.mesh_insts_sorted.clear();
+            self.cell_runs.update(device, queue, &[], self.cell_count);
+            (0, false)
+        };
+
+        // 4. Jitter, previous camera reprojection, dynamic lights, and RenderUniforms write.
+        let umeta = self.write_frame_uniforms(
+            queue,
+            scene,
+            (render_sz, out_sz),
+            (sprite_count, mesh_inst_count, has_view_model),
+        );
+
+        // 5. Physical environment uniform write.
+        self.env.write_frame(queue, scene, &self.config, phys, scene.reset_history);
+
+        // 6. HUD overlay upload.
+        self.update_hud_overlay(queue, scene, out_sz);
+
+        // 7-17. GPU passes and hooks.
+        let targets = self.targets.as_ref().unwrap();
+        let mut ctx = PassCtx {
+            device,
+            queue,
+            encoder,
+            targets,
+            env: &self.env,
+            uniforms: &self.uniform_buf,
+            config: self.config,
+            shading,
+            camera: scene.camera,
+            prev_camera: umeta.prev_camera,
+            render_size: render_sz,
+            output_size: out_sz,
+            frame_index: self.frame_index,
+            reset: umeta.reset,
+            scene_reset: scene.reset_history,
+            sky: scene.sky,
+            fog: [scene.fog_color[0], scene.fog_color[1], scene.fog_color[2], scene.fog_density],
+            time_secs: scene.time_secs,
+        };
+        self.environment.encode_upload(&mut ctx);
+        self.encode_gbuffer(&mut ctx);
+        {
+            let shared = SharedBindings {
+                cells: &self.cells_buf,
+                sprites: &self.sprites_buf,
+                sprite_atlas: &self.sprite_atlas_view,
+                mesh_nodes: &self.mesh_nodes_buf,
+                mesh_tris: &self.mesh_tris_buf,
+                mesh_insts: &self.mesh_insts_buf,
+                mesh_tex: &self.mesh_tex_view,
+                decor_atlas: &self.decor_atlas_view,
+                decor_rects: &self.decor_rects_buf,
+                decal_atlas: &self.decal_atlas_view,
+                decal_rects: &self.decal_rects_buf,
+                dyn_lights: &self.dyn_lights_buf,
+                custom_pbr_tex: &self.custom_pbr_tex_view,
+                custom_pbr_slots: &self.custom_pbr_slots_buf,
+                mesh_sampler: &self.mesh_sampler,
+                mesh_tex_large: &self.large_tex_view,
+                blue_noise: self.blue_noise.view(),
+                mesh_materials: self.mesh_materials.buffer(),
+                env_map: self.environment.view(),
+                env_sampler: self.environment.sampler(),
+                light_profiles: self.light_profiles.buffer(),
+                aniso_sampler: &self.default_filtering_sampler,
+                cell_runs: self.cell_runs.view(),
+            };
+            self.probes.encode(&mut ctx, &shared);
+        }
+        self.encode_light(&mut ctx);
+        self.denoise.encode(&mut ctx);
+        self.encode_resolve(&mut ctx);
+        self.exposure.encode(&mut ctx);
+        let upscaled = Self::encode_upscale(&mut self.upscaler, &mut ctx, umeta.jitter);
+
+        // 15. Post uniforms write (between upscale and bloom).
+        let profile_code = match scene.post.profile {
+            PostProfile::CleanModern => 0.0,
+            PostProfile::CinematicFilmic => 1.0,
+            PostProfile::RetroCamcorder => 2.0,
+            PostProfile::HighContrastSciFi => 3.0,
+        };
+        let is_srgb_surface = if self.target_format.is_srgb() { 1.0 } else { 0.0 };
+        let post_u = PostUniforms {
+            size_time_exp: [out_sz.0 as f32, out_sz.1 as f32, scene.post.time, scene.post.exposure],
+            effects: [
+                if self.config.debug_view == DebugView::None { scene.post.bloom_intensity } else { 0.0 },
+                scene.post.glitch,
+                scene.post.threat,
+                scene.post.snow,
+            ],
+            flags: [
+                if self.config.debug_view == DebugView::None { profile_code } else { 0.0 },
+                is_srgb_surface,
+                if self.config.debug_view == DebugView::None { scene.post.vignette } else { 0.0 },
+                if self.config.debug_view != DebugView::None { 1.0 } else { 0.0 },
+            ],
+        };
+        queue.write_buffer(&self.post_uniform_buf, 0, bytemuck::bytes_of(&post_u));
+
+        // 16-17. Bloom and present passes.
+        let post_inputs = PostInputs {
+            layout: &self.post_bgl,
+            uniforms: &self.post_uniform_buf,
+            hdr: &upscaled,
+            hud: &targets.hud_tex_view,
+            sampler: &self.linear_sampler,
+            target: &targets.bloom_tex_view,
+        };
+        self.bloom.encode(&mut ctx, &post_inputs);
+        self.encode_post(&mut ctx, &upscaled, target_view);
+
+        // 18. Frame bookkeeping.
+        let _ = &targets.g_norm_mot;
+        self.prev_camera = Some(scene.camera);
+        self.frame_index = self.frame_index.wrapping_add(1);
+    }
+
+    fn upload_frame_sprites(&mut self, queue: &wgpu::Queue, sprites: &[manifold_core::view::SpriteInst]) -> u32 {
+        let dropped_sprites = pack_sprites(sprites, &mut self.sprites_sorted);
+        if dropped_sprites > 0 && !self.warned_sprite_cap {
+            self.warned_sprite_cap = true;
+            eprintln!(
+                "manifold-render: warning: {dropped_sprites} sprite(s) dropped this frame: only the first \
+                 {MAX_SPRITES} of the list are drawn (warned once)"
+            );
+        }
+        self.dropped_sprites = dropped_sprites;
+        let sprite_count = self.sprites_sorted.len();
+        if sprite_count > 0 {
+            queue.write_buffer(&self.sprites_buf, 0, bytemuck::cast_slice(&self.sprites_sorted));
+        }
+        sprite_count as u32
+    }
+
+    pub(crate) fn upload_frame_meshes<'f>(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        full: &'f MeshGpuFrame,
+    ) -> Cow<'f, MeshGpuFrame> {
+        let cap_n = storage_max_elems::<GpuBvhNode>(device);
+        let cap_t = storage_max_elems::<GpuMeshTri>(device).min(manifold_assets::MAX_FRAME_TRIS);
+        let cap_i = storage_max_elems::<GpuMeshInst>(device).min(manifold_assets::MAX_FRAME_INSTANCES);
+        let mf = if full.nodes.len() > cap_n || full.tris.len() > cap_t || full.instances.len() > cap_i {
+            let mut t = full.clone();
+            let dropped = t.truncate_to_fit(cap_n, cap_t, cap_i);
+            if dropped > 0 && !self.warned_mesh_drop {
+                self.warned_mesh_drop = true;
+                eprintln!(
+                    "manifold-render: warning: {dropped} mesh instance(s) dropped this frame: the frame needs \
+                     {} triangles / {} nodes / {} instances but at most {cap_t} / {cap_n} / {cap_i} fit on this GPU \
+                     (warned once)",
+                    full.tris.len(),
+                    full.nodes.len(),
+                    full.instances.len()
+                );
+            }
+            self.dropped_mesh_instances = dropped;
+            Cow::Owned(t)
+        } else {
+            Cow::Borrowed(full)
+        };
+        upload_dynamic_storage(
+            device,
+            queue,
+            "manifold-mesh-nodes",
+            &mut self.mesh_nodes_buf,
+            &mut self.mesh_nodes_cap,
+            &mf.nodes,
+            cap_n,
+        );
+        upload_dynamic_storage(
+            device,
+            queue,
+            "manifold-mesh-tris",
+            &mut self.mesh_tris_buf,
+            &mut self.mesh_tris_cap,
+            &mf.tris,
+            cap_t,
+        );
+        if !self.warned_mesh_limits {
+            let problems = full.limit_warnings();
+            if !problems.is_empty() {
+                self.warned_mesh_limits = true;
+                for p in problems {
+                    eprintln!("manifold-render: warning: {p} (warned once)");
+                }
+            }
+        }
+        mf
+    }
+
+    pub(crate) fn upload_frame_instances(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &FrameScene<'_>,
+        frame: &MeshGpuFrame,
+        shading: ShadingModel,
+    ) -> (u32, bool) {
+        let has_view_model = sort_instances_by_cell(&frame.instances, &mut self.mesh_insts_sorted);
+        let targets = self.targets.as_ref().expect("targets allocated before upload_frame_instances");
+        let inst_ctx = InstanceCtx {
+            camera: scene.camera,
+            config: self.config,
+            shading,
+            render_size: targets.render_size,
+            output_size: targets.output_size,
+            world: scene.world,
+            frame,
+            large_tex_size: self.large_tex_size,
+            reset: scene.reset_history,
+        };
+        self.instances.prepare(&mut self.mesh_insts_sorted, &inst_ctx);
+        let cap_i = storage_max_elems::<GpuMeshInst>(device).min(manifold_assets::MAX_FRAME_INSTANCES);
+        upload_dynamic_storage(
+            device,
+            queue,
+            "manifold-mesh-insts",
+            &mut self.mesh_insts_buf,
+            &mut self.mesh_insts_cap,
+            &self.mesh_insts_sorted,
+            cap_i,
+        );
+        self.cell_runs.update(device, queue, &self.mesh_insts_sorted, self.cell_count);
+        (self.mesh_insts_sorted.len() as u32, has_view_model)
+    }
+
+    fn write_frame_uniforms(
+        &mut self,
+        queue: &wgpu::Queue,
+        scene: &FrameScene<'_>,
+        (render_sz, out_sz): ((u32, u32), (u32, u32)),
+        (sprite_count, mesh_inst_count, has_view_model): (u32, u32, bool),
+    ) -> FrameUniformMeta {
+        let use_jitter = self.config.debug_view == DebugView::None && self.config.upscale_mode != UpscaleMode::Bilinear;
+        let jitter = if use_jitter {
+            halton_jitter(self.frame_index, self.config.quality_preset.jitter_phase_count())
+        } else {
+            [0.0, 0.0]
+        };
+
+        let aspect = out_sz.0 as f32 / out_sz.1 as f32;
+        let (fwd, right, up) = scene.camera.basis();
+        let tan_half = (scene.camera.fov_y * 0.5).tan();
+
+        let mut prev_pos_tan = [0.0f32; 4];
+        let mut prev_fwd_aspect = [0.0f32; 4];
+        let mut prev_right = [0.0f32; 4];
+        let mut prev_up_valid = [0.0f32; 4];
+        let mut reprojected_prev = None;
+
+        if !scene.reset_history
+            && let Some(prev_cam) = self.prev_camera
+        {
+            let maybe_xf = if prev_cam.cell == scene.camera.cell {
+                Some(manifold_core::topo::Xf::IDENTITY)
+            } else if let Some(w) = scene.world {
+                find_relative_xf(w, prev_cam.cell, scene.camera.cell, 4)
+            } else {
+                None
+            };
+            if let Some(xf) = maybe_xf {
+                let p_pos = xf.point3(prev_cam.pos);
+                let mut xformed_prev = prev_cam;
+                xformed_prev.cell = scene.camera.cell;
+                xformed_prev.pos = p_pos;
+                xformed_prev.yaw = xf.yaw(prev_cam.yaw);
+                xformed_prev.mirror = prev_cam.mirror ^ xf.mirror;
+                let (pf, pr, pu) = xformed_prev.basis();
+                prev_pos_tan = [p_pos[0], p_pos[1], p_pos[2], (prev_cam.fov_y * 0.5).tan()];
+                prev_fwd_aspect = [pf[0], pf[1], pf[2], aspect];
+                prev_right = [pr[0], pr[1], pr[2], 0.0];
+                prev_up_valid = [pu[0], pu[1], pu[2], 1.0];
+                reprojected_prev = Some(xformed_prev);
+            }
+        }
+
+        let dropped = pack_dynamic_lights(
+            scene.world,
+            Some(scene.camera.cell),
+            scene.dynamic_lights,
+            &mut self.dyn_lights_scratch,
+        );
+        if dropped > 0 && !self.warned_dyn_light_cap {
+            self.warned_dyn_light_cap = true;
+            eprintln!(
+                "manifold-render: warning: {dropped} dynamic light(s) dropped this frame: their cell images \
+                 do not fit the {MAX_GPU_DYN_LIGHTS}-entry GPU light table (warned once)"
+            );
+        }
+        self.dropped_dyn_lights = dropped;
+        let gpu_dyn_lights = &self.dyn_lights_scratch;
+        if !gpu_dyn_lights.is_empty() {
+            queue.write_buffer(&self.dyn_lights_buf, 0, bytemuck::cast_slice(gpu_dyn_lights));
+        }
+        let dyn_light_count = gpu_dyn_lights.len().min(MAX_GPU_DYN_LIGHTS) as u32;
+
+        let mut view_flags = if scene.camera.mirror { 1u32 } else { 0 };
+        if scene.sky.enabled {
+            view_flags |= 2;
+        }
+        if scene.flashlight.enabled {
+            view_flags |= 4;
+        }
+        if has_view_model {
+            view_flags |= 8;
+        }
+        view_flags |= (dyn_light_count & 0xFFFF) << 8;
+
+        let uniforms = RenderUniforms {
+            cam_pos_tan: [scene.camera.pos[0], scene.camera.pos[1], scene.camera.pos[2], tan_half],
+            cam_fwd_aspect: [fwd[0], fwd[1], fwd[2], aspect],
+            cam_right_jx: [right[0], right[1], right[2], jitter[0]],
+            cam_up_jy: [up[0], up[1], up[2], jitter[1]],
+            prev_pos_tan,
+            prev_fwd_aspect,
+            prev_right,
+            prev_up_valid,
+            res_info: [render_sz.0 as f32, render_sz.1 as f32, out_sz.0 as f32, out_sz.1 as f32],
+            counts: [scene.camera.cell, self.cell_count, sprite_count, mesh_inst_count],
+            mode_flags: [
+                self.config.quality.as_u32(),
+                self.config.debug_view.as_u32(),
+                self.frame_index,
+                view_flags,
+            ],
+            fog_info: [scene.fog_color[0], scene.fog_color[1], scene.fog_color[2], scene.fog_density],
+            light_time: [
+                scene.light_color[0],
+                scene.light_color[1],
+                scene.light_color[2],
+                scene.time_secs,
+            ],
+            sky_zenith: [
+                scene.sky.zenith_color[0],
+                scene.sky.zenith_color[1],
+                scene.sky.zenith_color[2],
+                scene.sky.sun_intensity,
+            ],
+            sky_horizon: [
+                scene.sky.horizon_color[0],
+                scene.sky.horizon_color[1],
+                scene.sky.horizon_color[2],
+                scene.flashlight.range,
+            ],
+            sun_dir: [
+                scene.sky.sun_dir[0],
+                scene.sky.sun_dir[1],
+                scene.sky.sun_dir[2],
+                scene.flashlight.spot_cos,
+            ],
+            sun_color: [
+                scene.sky.sun_color[0],
+                scene.sky.sun_color[1],
+                scene.sky.sun_color[2],
+                scene.flashlight.intensity,
+            ],
+            vfx_counts: [
+                self.decal_kind_count,
+                (self.decal_records.len() as u32).saturating_sub(self.decal_kind_count),
+                0,
+                0,
+            ],
+            view_player: [scene.view_player as u32, 0, 0, 0],
+        };
+        queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+
+        FrameUniformMeta { jitter, prev_camera: reprojected_prev, reset: scene.reset_history || prev_up_valid[3] < 0.5 }
+    }
+
+    fn update_hud_overlay(&mut self, queue: &wgpu::Queue, scene: &FrameScene<'_>, out_sz: (u32, u32)) {
+        let targets = self.targets.as_mut().unwrap();
+        let full_rect = [0, 0, out_sz.0, out_sz.1];
+        if let Some(overlay) = scene.hud_overlay_rgba
+            && overlay.len() == targets.hud_cpu_buf.len()
+        {
+            let revision = scene.hud_overlay_revision;
+            let previous = revision.and_then(|r| r.checked_sub(1));
+            if revision.is_some() && revision == targets.hud_revision {
+                self.hud_overlay_uploads.2 += 1;
+            } else if let Some(rects) = scene.hud_overlay_dirty
+                && previous.is_some()
+                && previous == targets.hud_revision
+            {
+                for &[x, y, w, h] in rects {
+                    let (x0, y0) = (x.min(out_sz.0), y.min(out_sz.1));
+                    let (x1, y1) = (x.saturating_add(w).min(out_sz.0), y.saturating_add(h).min(out_sz.1));
+                    if x0 >= x1 || y0 >= y1 {
+                        continue;
+                    }
+                    for row in y0 as usize..y1 as usize {
+                        let a = (row * out_sz.0 as usize + x0 as usize) * 4;
+                        let b = (row * out_sz.0 as usize + x1 as usize) * 4;
+                        targets.hud_cpu_buf[a..b].copy_from_slice(&overlay[a..b]);
+                    }
+                    targets.write_hud_rect(queue, [x0, y0, x1 - x0, y1 - y0]);
+                }
+                self.hud_overlay_uploads.1 += 1;
+            } else {
+                targets.hud_cpu_buf.copy_from_slice(overlay);
+                targets.write_hud_rect(queue, full_rect);
+                self.hud_overlay_uploads.0 += 1;
+            }
+            targets.hud_revision = revision;
+        } else {
+            if let Some(hud) = scene.hud {
+                draw_hud_rgba(hud, scene.post.profile, &mut targets.hud_cpu_buf, out_sz.0, out_sz.1);
+            } else {
+                targets.hud_cpu_buf.fill(0);
+            }
+            targets.write_hud_rect(queue, full_rect);
+            self.hud_overlay_uploads.0 += 1;
+            targets.hud_revision = None;
+        }
+    }
+
+    pub(crate) fn encode_gbuffer(&self, ctx: &mut PassCtx<'_>) {
+        let gbuf_bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("manifold-gbuf-bg"),
+            layout: &self.gbuf_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: ctx.uniforms.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: self.cells_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: self.sprites_buf.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&self.sprite_atlas_view),
+                },
+                wgpu::BindGroupEntry { binding: 4, resource: self.mesh_nodes_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: self.mesh_tris_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: self.mesh_insts_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&self.mesh_tex_view) },
+                wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&self.large_tex_view) },
+            ],
+        });
+        let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("manifold-pass-gbuffer"),
+            color_attachments: &[
+                Some(clear_att(&ctx.targets.g_pos_t_view)),
+                Some(clear_att(&ctx.targets.g_ids_view)),
+                Some(clear_att(&ctx.targets.g_norm_mot_view)),
+            ],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        let pipe = match ctx.shading {
+            ShadingModel::Physical => &self.physical.as_ref().unwrap().gbuf_pipe,
+            ShadingModel::Stylised => &self.gbuf_pipe,
+        };
+        pass.set_pipeline(pipe);
+        pass.set_bind_group(0, &gbuf_bg, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    pub(crate) fn encode_light(&self, ctx: &mut PassCtx<'_>) {
+        let light_bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("manifold-light-bg"),
+            layout: &self.light_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: ctx.uniforms.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: self.cells_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: self.sprites_buf.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&self.sprite_atlas_view),
+                },
+                wgpu::BindGroupEntry { binding: 4, resource: self.mesh_nodes_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: self.mesh_tris_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: self.mesh_insts_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&self.mesh_tex_view) },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: wgpu::BindingResource::TextureView(&self.decor_atlas_view),
+                },
+                wgpu::BindGroupEntry { binding: 9, resource: self.decor_rects_buf.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 10,
+                    resource: wgpu::BindingResource::TextureView(&self.decal_atlas_view),
+                },
+                wgpu::BindGroupEntry { binding: 11, resource: self.decal_rects_buf.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 12,
+                    resource: wgpu::BindingResource::TextureView(&ctx.targets.g_pos_t_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 13,
+                    resource: wgpu::BindingResource::TextureView(&ctx.targets.g_ids_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 14,
+                    resource: wgpu::BindingResource::TextureView(&ctx.targets.g_norm_mot_view),
+                },
+                wgpu::BindGroupEntry { binding: 15, resource: self.dyn_lights_buf.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 16,
+                    resource: wgpu::BindingResource::TextureView(&self.custom_pbr_tex_view),
+                },
+                wgpu::BindGroupEntry { binding: 17, resource: self.custom_pbr_slots_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::Sampler(&self.mesh_sampler) },
+                wgpu::BindGroupEntry {
+                    binding: 19,
+                    resource: wgpu::BindingResource::TextureView(&self.large_tex_view),
+                },
+            ],
+        });
+        let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("manifold-pass-light"),
+            color_attachments: &[
+                Some(clear_att(&ctx.targets.diff_irrad_view)),
+                Some(clear_att(&ctx.targets.spec_em_view)),
+                Some(clear_att(&ctx.targets.albedo_rough_view)),
+            ],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        let pipe = match ctx.shading {
+            ShadingModel::Physical => &self.physical.as_ref().unwrap().light_pipe,
+            ShadingModel::Stylised => &self.light_pipe,
+        };
+        pass.set_pipeline(pipe);
+        pass.set_bind_group(0, &light_bg, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    pub(crate) fn encode_resolve(&self, ctx: &mut PassCtx<'_>) {
+        let resolve_bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("manifold-resolve-bg"),
+            layout: &self.resolve_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: ctx.uniforms.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&ctx.targets.g_pos_t_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&ctx.targets.g_ids_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&ctx.targets.g_norm_mot_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&ctx.targets.diff_irrad_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&ctx.targets.spec_em_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(&ctx.targets.albedo_rough_view),
+                },
+                wgpu::BindGroupEntry { binding: 7, resource: self.cells_buf.as_entire_binding() },
+            ],
+        });
+        let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("manifold-pass-resolve"),
+            color_attachments: &[
+                Some(clear_att(&ctx.targets.resolved_hdr_view)),
+                Some(clear_att(&ctx.targets.dlss_depth_view)),
+                Some(clear_att(&ctx.targets.dlss_motion_view)),
+            ],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        let pipe = match ctx.shading {
+            ShadingModel::Physical => &self.physical.as_ref().unwrap().resolve_pipe,
+            ShadingModel::Stylised => &self.resolve_pipe,
+        };
+        pass.set_pipeline(pipe);
+        pass.set_bind_group(0, &resolve_bg, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    pub(crate) fn encode_upscale(
+        upscaler: &mut Upscaler,
+        ctx: &mut PassCtx<'_>,
+        jitter: [f32; 2],
+    ) -> wgpu::TextureView {
+        let eff_upscale_mode =
+            if ctx.config.debug_view != DebugView::None { UpscaleMode::Bilinear } else { ctx.config.upscale_mode };
+        upscaler
+            .upscale_view(
+                ctx.device,
+                ctx.queue,
+                ctx.encoder,
+                0,
+                eff_upscale_mode,
+                ctx.config.quality_preset,
+                ctx.config.rcas_sharpness,
+                ctx.render_size,
+                ctx.output_size,
+                jitter,
+                ctx.reset,
+                &ctx.targets.resolved_hdr,
+                &ctx.targets.resolved_hdr_view,
+                &ctx.targets.dlss_depth,
+                &ctx.targets.dlss_depth_view,
+                &ctx.targets.dlss_motion,
+                &ctx.targets.dlss_motion_view,
+            )
+            .clone()
+    }
+
+    pub(crate) fn encode_post(
+        &self,
+        ctx: &mut PassCtx<'_>,
+        upscaled: &wgpu::TextureView,
+        target_view: &wgpu::TextureView,
+    ) {
+        let present_bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("manifold-present-bg"),
+            layout: &self.post_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.post_uniform_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(upscaled) },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&ctx.targets.bloom_tex_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&ctx.targets.hud_tex_view),
+                },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.linear_sampler) },
+            ],
+        });
+        let mut att = clear_att(target_view);
+        if self.present_rect.is_some() {
+            // Split-screen: keep what the other views drew.
+            att.ops.load = wgpu::LoadOp::Load;
+        }
+        let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("manifold-pass-present"),
+            color_attachments: &[Some(att)],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        if let Some([x, y, w, h]) = self.present_rect {
+            pass.set_viewport(x as f32, y as f32, w as f32, h as f32, 0.0, 1.0);
+            pass.set_scissor_rect(x, y, w, h);
+        }
+        pass.set_pipeline(&self.present_pipe);
+        pass.set_bind_group(0, &present_bg, &[]);
+        pass.draw(0..3, 0..1);
+    }
+}
