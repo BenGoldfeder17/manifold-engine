@@ -355,20 +355,37 @@ fn mesh_tri_has_texture(tri: GpuMeshTri) -> bool {
 fn mesh_tri_metallic(tri: GpuMeshTri) -> f32 { return f32(tri.material & 0xFFu) / 255.0; }
 fn mesh_tri_cutoff(tri: GpuMeshTri) -> f32 { return f32((tri.material >> 8u) & 0xFFu) / 255.0; }
 
+// Cut-out mip level of the instance whose BVH the walk is testing (`inst_info.z` bits 8-11,
+// written by `manifold_render::instances::InstancePrep::prepare` in physical mode). Set by each
+// walk's BVH branch before testing triangles; 0 in walks that never set it (the probe walk).
+var<private> walk_cutout_level: u32 = 0u;
+
+fn inst_cutout_level(inst: GpuMeshInst) -> u32 {
+  return select(0u, (inst.inst_info.z >> INST_CUTOUT_LEVEL_SHIFT) & INST_CUTOUT_LEVEL_MASK, PHYSICAL);
+}
+
+// Alpha of the cut-out texel at `uv` and mip `level` (clamped to the array's last level), nearest
+// texel at that level, as `manifold_assets::mesh_texture::CutoutAlpha::alpha_at` samples it.
+fn mesh_cutout_alpha(tri: GpuMeshTri, uv: vec2<f32>, level: u32) -> f32 {
+  if (mesh_tri_is_large(tri)) {
+    let lvl = min(level, textureNumLevels(t_mesh_tex_large) - 1u);
+    let tdim = vec2<i32>(textureDimensions(t_mesh_tex_large, lvl));
+    return textureLoad(t_mesh_tex_large, mesh_texel_in(uv, tdim), mesh_tri_layer(tri), i32(lvl)).a;
+  }
+  let lvl = min(level, textureNumLevels(t_mesh_tex) - 1u);
+  let tdim = vec2<i32>(textureDimensions(t_mesh_tex, lvl));
+  return textureLoad(t_mesh_tex, mesh_texel_in(uv, tdim), mesh_tri_layer(tri), i32(lvl)).a;
+}
+
 // Alpha-cutout test for a ray hit at barycentrics (u, v): base alpha times the texel alpha
-// (`textureLoad`, so it is legal inside the ray walk). CPU twin: `manifold_assets::tri_alpha`.
+// (`textureLoad`, so it is legal inside the ray walk). CPU twin: `manifold_assets::tri_alpha`
+// (level 0) / `tri_alpha_at_level` (stamped physical level).
 fn mesh_tri_cut_out(tri: GpuMeshTri, u: f32, v: f32) -> bool {
   let cut = mesh_tri_cutoff(tri);
   if (cut <= 0.0) { return false; }
   var a = f32((tri.rgba >> 24u) & 0xFFu) / 255.0;
   if (mesh_tri_has_texture(tri)) {
-    let uv = mesh_tri_uv(tri, u, v);
-    if (mesh_tri_is_large(tri)) {
-      let tdim = vec2<i32>(textureDimensions(t_mesh_tex_large));
-      a = a * textureLoad(t_mesh_tex_large, mesh_texel_in(uv, tdim), mesh_tri_layer(tri), 0).a;
-    } else {
-      a = a * textureLoad(t_mesh_tex, mesh_texel(uv), mesh_tri_layer(tri), 0).a;
-    }
+    a = a * mesh_cutout_alpha(tri, mesh_tri_uv(tri, u, v), walk_cutout_level);
   }
   return a < cut;
 }

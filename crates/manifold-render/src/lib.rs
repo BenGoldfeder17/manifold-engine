@@ -2528,8 +2528,10 @@ impl Renderer {
     ) -> ParityReport {
         let saved_mode = self.config.upscale_mode;
         let saved_dbg = self.config.debug_view;
+        let saved_cutout_override = self.instances.override_level;
         self.config.upscale_mode = UpscaleMode::Bilinear;
         self.config.debug_view = DebugView::CellId;
+        self.instances.override_level = Some(0);
 
         let scene = FrameScene {
             world: Some(world),
@@ -2541,6 +2543,7 @@ impl Renderer {
         let _ = self.render_to_rgba8(device, queue, &scene);
         self.config.upscale_mode = saved_mode;
         self.config.debug_view = saved_dbg;
+        self.instances.override_level = saved_cutout_override;
 
         let g = self.read_gbuffer(device, queue).expect("targets allocated");
         let (rw, rh) = (g.width, g.height);

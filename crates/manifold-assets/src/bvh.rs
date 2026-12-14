@@ -1627,6 +1627,46 @@ pub fn tri_alpha_layers_stored<L: AsRef<[u8]>>(
     base * layer[(ty * size as usize + tx) * 4 + 3] as f32 / 255.0
 }
 
+/// Cut-out mip level stamped in instance flags `flags` (`meta[2]` bits 8-11).
+#[inline]
+pub fn inst_cutout_level(flags: u32) -> u32 {
+    (flags >> INST_CUTOUT_LEVEL_SHIFT) & INST_CUTOUT_LEVEL_MASK
+}
+
+/// Like [`tri_alpha_layers_stored`] at cut-out `level`: base alpha times the texel alpha of
+/// `alpha.alpha_at(tri.tex_layer, uv, level)` (base alpha alone when that is `None`).
+pub fn tri_alpha_at_level(
+    tri: &GpuMeshTri,
+    alpha: &crate::mesh_texture::CutoutAlpha,
+    u: f32,
+    v: f32,
+    level: u32,
+) -> f32 {
+    let base = unpack_rgba8(tri.rgba)[3];
+    let Some(a) = alpha.alpha_at(tri.tex_layer, tri.uv_at(u, v), level) else {
+        return base;
+    };
+    base * (a as f32 / 255.0)
+}
+
+#[inline]
+fn tri_cut_out_layers<L: AsRef<[u8]>>(tri: &GpuMeshTri, textures: &[L], large: &[L], u: f32, v: f32) -> bool {
+    let cutoff = tri.alpha_cutoff();
+    cutoff > 0.0 && tri_alpha_layers(tri, textures, large, u, v) < cutoff
+}
+
+#[inline]
+fn tri_cut_out_at_level(
+    tri: &GpuMeshTri,
+    alpha: &crate::mesh_texture::CutoutAlpha,
+    u: f32,
+    v: f32,
+    level: u32,
+) -> bool {
+    let cutoff = tri.alpha_cutoff();
+    cutoff > 0.0 && tri_alpha_at_level(tri, alpha, u, v, level) < cutoff
+}
+
 /// CPU ray-BVH intersection inside `cell` (mathematical twin of GPU BVH traversal), without
 /// textures: alpha cutouts use the base-colour alpha only. See [`cpu_ray_mesh_in_cell_textured`].
 pub fn cpu_ray_mesh_in_cell(
@@ -1668,11 +1708,18 @@ pub fn cpu_ray_mesh_in_cell_layers<L: AsRef<[u8]>>(
     ray_d: [f32; 3],
     t_max: f32,
 ) -> Option<CpuMeshHit> {
-    cpu_ray_instances(frame, textures, large, ray_o, ray_d, t_max, |inst| {
-        inst.cell == cell
-            && inst.meta[2] & INST_FLAG_VIEWMODEL == 0
-            && inst_passes_filter(inst.meta[2], RayKind::Primary)
-    })
+    cpu_ray_instances(
+        frame,
+        ray_o,
+        ray_d,
+        t_max,
+        |inst| {
+            inst.cell == cell
+                && inst.meta[2] & INST_FLAG_VIEWMODEL == 0
+                && inst_passes_filter(inst.meta[2], RayKind::Primary)
+        },
+        |tri, _inst, u, v| tri_cut_out_layers(tri, textures, large, u, v),
+    )
 }
 
 /// Nearest mesh hit in `cell` for a ray of `kind` ([`inst_passes_filter`]). For [`RayKind::Primary`]
@@ -1689,9 +1736,36 @@ pub fn cpu_ray_mesh_in_cell_kind<L: AsRef<[u8]>>(
     t_max: f32,
     kind: RayKind,
 ) -> Option<CpuMeshHit> {
-    cpu_ray_instances(frame, textures, large, ray_o, ray_d, t_max, |inst| {
-        inst.cell == cell && inst.meta[2] & INST_FLAG_VIEWMODEL == 0 && inst_passes_filter(inst.meta[2], kind)
-    })
+    cpu_ray_instances(
+        frame,
+        ray_o,
+        ray_d,
+        t_max,
+        |inst| inst.cell == cell && inst.meta[2] & INST_FLAG_VIEWMODEL == 0 && inst_passes_filter(inst.meta[2], kind),
+        |tri, _inst, u, v| tri_cut_out_layers(tri, textures, large, u, v),
+    )
+}
+
+/// CPU twin of a walk's mesh test in `cell` for ray kind `kind`, using each instance's stamped
+/// cut-out level (`meta[2]` bits 8-11) against physical [`crate::mesh_texture::CutoutAlpha`]
+/// planes (with level 0 everywhere matching stylised).
+pub fn cpu_ray_mesh_in_cell_cutout(
+    frame: &MeshGpuFrame,
+    alpha: &crate::mesh_texture::CutoutAlpha,
+    cell: CellId,
+    ray_o: [f32; 3],
+    ray_d: [f32; 3],
+    t_max: f32,
+    kind: RayKind,
+) -> Option<CpuMeshHit> {
+    cpu_ray_instances(
+        frame,
+        ray_o,
+        ray_d,
+        t_max,
+        |inst| inst.cell == cell && inst.meta[2] & INST_FLAG_VIEWMODEL == 0 && inst_passes_filter(inst.meta[2], kind),
+        |tri, inst, u, v| tri_cut_out_at_level(tri, alpha, u, v, inst_cutout_level(inst.meta[2])),
+    )
 }
 
 /// CPU twin of the G-buffer's view-model test: the nearest hit on a view-model instance of
@@ -1718,19 +1792,23 @@ pub fn cpu_ray_view_model_layers<L: AsRef<[u8]>>(
     ray_o: [f32; 3],
     ray_d: [f32; 3],
 ) -> Option<CpuMeshHit> {
-    cpu_ray_instances(frame, textures, large, ray_o, ray_d, VIEW_MODEL_REACH, |inst| {
-        inst.cell == cell && inst.meta[2] & INST_FLAG_VIEWMODEL != 0
-    })
+    cpu_ray_instances(
+        frame,
+        ray_o,
+        ray_d,
+        VIEW_MODEL_REACH,
+        |inst| inst.cell == cell && inst.meta[2] & INST_FLAG_VIEWMODEL != 0,
+        |tri, _inst, u, v| tri_cut_out_layers(tri, textures, large, u, v),
+    )
 }
 
-fn cpu_ray_instances<L: AsRef<[u8]>>(
+fn cpu_ray_instances(
     frame: &MeshGpuFrame,
-    textures: &[L],
-    large: &[L],
     ray_o: [f32; 3],
     ray_d: [f32; 3],
     t_max: f32,
     keep: impl Fn(&GpuMeshInst) -> bool,
+    cut_out: impl Fn(&GpuMeshTri, &GpuMeshInst, f32, f32) -> bool,
 ) -> Option<CpuMeshHit> {
     let mut best_t = t_max;
     let mut best: Option<CpuMeshHit> = None;
@@ -1785,8 +1863,7 @@ fn cpu_ray_instances<L: AsRef<[u8]>>(
                 let Some((t_hit, u, v)) = ray_tri_hit_uv(lo, ld, tri.v0, tri.e1, tri.e2, best_t) else {
                     continue;
                 };
-                let cutoff = tri.alpha_cutoff();
-                if cutoff > 0.0 && tri_alpha_layers(tri, textures, large, u, v) < cutoff {
+                if cut_out(tri, inst, u, v) {
                     continue;
                 }
                 best_t = t_hit;

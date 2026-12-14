@@ -358,6 +358,7 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
       if (found_inst || !scan_done) { continue; }
     } else {
       let inst = mesh_insts[active_inst];
+      walk_cutout_level = inst_cutout_level(inst);
       let limit_t = min(cur_step.best_t, max(r_tmax - r_t, 0.0));
       // Shadow jobs walk closest-hit like the others: stopping them at the first blocking mesh
       // gives the same answer, but measured slower where few shadow rays are blocked and no

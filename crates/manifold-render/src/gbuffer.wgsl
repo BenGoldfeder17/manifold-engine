@@ -291,6 +291,7 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
     } else {
       // WALK_MESH_BVH: traverse up to 8 BVH nodes per outer iteration
       let inst = mesh_insts[active_inst];
+      walk_cutout_level = inst_cutout_level(inst);
       for (var bi: u32 = 0u; bi < 8u; bi = bi + 1u) {
         if (bvh_node == BVH_SENTINEL) {
           state = WALK_SCAN_INST;
