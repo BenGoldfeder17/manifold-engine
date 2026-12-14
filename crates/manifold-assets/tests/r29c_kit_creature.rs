@@ -497,7 +497,6 @@ fn creature_group_is_deterministic_and_seeded() {
 }
 
 #[test]
-#[ignore]
 fn pair_with_skin_import() {
     let mut sink = MemorySink::default();
     let opts = KitOptions { seed: 1, profile: KitProfile::Quick, groups: vec![KitGroup::Creature] };

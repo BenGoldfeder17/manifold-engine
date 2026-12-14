@@ -77,7 +77,10 @@ pub use forge::{
     mesh_recipe_from_template, music_recipe_from_mood, parse_color, resolve_override_slot, sanitize_slug,
     sfx_recipe_from_preset, sobel_normal_from_heights, studio_preview_blueprint,
 };
-pub use frame_cache::{CACHE_KEEP_BUILDS, DEFAULT_MESH_POOL_BUDGET_TRIS, FrameBuildStats};
+pub use frame_cache::{
+    CACHE_KEEP_BUILDS, DEFAULT_MESH_POOL_BUDGET_TRIS, FrameBuildStats, MAX_POSE_THREADS, POSE_PARALLEL_MIN_TRIS,
+    TOPOLOGY_MAX_AGE_BUILDS,
+};
 pub use gltf_mesh::{
     AnimChannel, AnimationClip, ChannelValues, CoordSpace, ImportLimits, Interpolation, MESH_TEX_BYTES, MeshAsset,
     MeshNode, MeshPart, PartBuilder, builtin_cargo_crate, builtin_column_pillar, builtin_mesh_catalog,

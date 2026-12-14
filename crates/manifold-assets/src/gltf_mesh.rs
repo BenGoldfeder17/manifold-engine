@@ -313,6 +313,14 @@ pub struct PartSkin {
     pub weights: Vec<[f32; 4]>,
 }
 
+/// How a pose was produced during a frame build (statistics and per-clip topology policy).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PoseKind {
+    Rigid,
+    Refit,
+    Rebuilt,
+}
+
 /// Skinning data of a mesh ([`MeshAsset::skin`]).
 ///
 /// Invariant: `parts.len() == MeshAsset::parts.len()` and `parts[i]` corresponds to
@@ -792,6 +800,33 @@ impl MeshAsset {
             return refit;
         }
         build_bvh(&posed)
+    }
+
+    /// Frame builder posing: rigid animated meshes are rebuilt with the SAH (as
+    /// [`MeshAsset::pose_bvh_clip`]); a skinned mesh refits `topology` (or its rest BVH when
+    /// `None`) unless `rebuild` is set or the refit root grows past [`crate::REFIT_MAX_AREA_GROWTH`]
+    /// times the topology's own half area, in which case it is rebuilt with the SAH.
+    pub(crate) fn pose_for_frame(
+        &self,
+        clip: usize,
+        time_secs: f32,
+        topology: Option<&BuiltBvh>,
+        rebuild: bool,
+    ) -> (BuiltBvh, PoseKind) {
+        let posed = self.posed_triangles(clip, time_secs);
+        if !self.is_skinned() {
+            return (build_bvh(&posed), PoseKind::Rigid);
+        }
+        if !rebuild
+            && let Some(refit) = crate::bvh::refit_bvh_from(
+                topology.unwrap_or(&self.rest_bvh),
+                &posed,
+                crate::bvh::REFIT_MAX_AREA_GROWTH,
+            )
+        {
+            return (refit, PoseKind::Refit);
+        }
+        (build_bvh(&posed), PoseKind::Rebuilt)
     }
 
     /// The cached rest-pose BVH when this mesh has no playable animation (what

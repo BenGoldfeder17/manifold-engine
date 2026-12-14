@@ -1,7 +1,7 @@
 //! Per-registry persistent frame builder state: shared static mesh pool, pool budget, static
 //! placement instance cache, build counter, and counted build statistics (`FrameBuildStats`).
 
-use crate::bvh::{GpuMeshInst, MeshPool};
+use crate::bvh::{BuiltBvh, GpuMeshInst, MeshPool};
 use manifold_core::world::{Cell, CellId, World};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -15,6 +15,23 @@ pub const CACHE_KEEP_BUILDS: u64 = 8;
 /// Default [`crate::AssetRegistry::mesh_pool_budget`] in triangles (`1,048,576`, 96 MiB of
 /// triangles, fitting inside `wgpu::Limits::default()`'s 128 MiB storage binding).
 pub const DEFAULT_MESH_POOL_BUDGET_TRIS: usize = 1 << 20;
+
+/// Builds after which a skinned mesh's cached BVH topology is rebuilt from the current pose.
+pub const TOPOLOGY_MAX_AGE_BUILDS: u64 = 30;
+
+/// Below this many triangles across a frame's distinct animated poses, posing stays on the calling
+/// thread.
+pub const POSE_PARALLEL_MIN_TRIS: usize = 16_384;
+
+/// Maximum number of worker threads one frame build spawns for posing animated meshes.
+pub const MAX_POSE_THREADS: usize = 8;
+
+/// A skinned `(mesh, clip)`'s current BVH topology used for refits across frames.
+pub(crate) struct PoseTopology {
+    pub(crate) bvh: BuiltBvh,
+    pub(crate) built_at: u64,
+    pub(crate) last_used: u64,
+}
 
 /// Counted work done by the last [`crate::AssetRegistry::build_gpu_frame_with_clips`] call.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -36,6 +53,16 @@ pub struct FrameBuildStats {
     pub instances_rebuilt: usize,
     /// Unused pool entries dropped during a budget compaction in this build.
     pub pool_evictions: usize,
+    /// Distinct animated/tail poses evaluated by this build.
+    pub poses: usize,
+    /// Skinned poses whose BVH was refit from a cached topology (or rest BVH).
+    pub poses_refit: usize,
+    /// Skinned poses rebuilt with the SAH (new topology, periodic refresh, or area doubling).
+    pub poses_rebuilt: usize,
+    /// Rigid node-animated (or pool-refused static) poses built for this frame.
+    pub poses_rigid: usize,
+    /// Number of threads used for posing in this build (`1` when run inline on the calling thread).
+    pub pose_threads: usize,
 }
 
 /// Every input of one `place_bvh_instance_in_world_tilted` call, stored as exact bit patterns.
@@ -186,6 +213,10 @@ pub(crate) struct FrameState {
     pub(crate) instance_cache: InstanceCache,
     pub(crate) pool_budget_tris: usize,
     pub(crate) warned_pool_budget: bool,
+    /// Per `(mesh_idx, pose_clip_key)` cached SAH topology for skinned refits.
+    pub(crate) topologies: HashMap<(usize, u32), PoseTopology>,
+    /// Configured worker thread count for posing (`0` = automatic, up to [`MAX_POSE_THREADS`]).
+    pub(crate) pose_threads: usize,
 }
 
 impl Default for FrameState {
@@ -198,6 +229,8 @@ impl Default for FrameState {
             instance_cache: InstanceCache::default(),
             pool_budget_tris: DEFAULT_MESH_POOL_BUDGET_TRIS,
             warned_pool_budget: false,
+            topologies: HashMap::new(),
+            pose_threads: 0,
         }
     }
 }
@@ -223,8 +256,10 @@ impl FrameStateCell {
 
 impl Clone for FrameStateCell {
     fn clone(&self) -> Self {
-        let budget = self.lock().pool_budget_tris;
-        Self(Mutex::new(FrameState { pool_budget_tris: budget, ..FrameState::default() }))
+        let st = self.lock();
+        let budget = st.pool_budget_tris;
+        let pose_threads = st.pose_threads;
+        Self(Mutex::new(FrameState { pool_budget_tris: budget, pose_threads, ..FrameState::default() }))
     }
 }
 
