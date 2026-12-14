@@ -337,16 +337,258 @@ pub fn mip_chain(rgba: &[u8], size: u32) -> Vec<Vec<u8>> {
 
 /// Level 0 and every mip of one RGBA8 colour layer as the GPU stores it: level 0 is
 /// `bleed_transparent_texels(data, size)` (or `data` when nothing bleeds), then [`mip_chain`] of
-/// that level. `physical` selects the physical variant (push-pull fill and coverage-preserving
-/// alpha mips at [`COVERAGE_REFERENCE_CUTOFF`] once enabled); at stage 0 both produce the same bytes.
+/// that level. With `physical = true`, every mip level `>= 1` of a layer that has any alpha
+/// `< 255` remaps its alpha channel via [`coverage_remap`] so the fraction of texels at or above
+/// [`COVERAGE_REFERENCE_CUTOFF`] matches level 0 as closely as that level's texel count allows;
+/// colour bytes, level 0, and fully opaque layers are unchanged.
 /// The CPU twin of cut-out tests reads the same function.
-pub fn layer_mip_chain(data: &[u8], size: u32, _physical: bool) -> Vec<Vec<u8>> {
+pub fn layer_mip_chain(data: &[u8], size: u32, physical: bool) -> Vec<Vec<u8>> {
     let level0 = bleed_transparent_texels(data, size).unwrap_or_else(|| data.to_vec());
     let mut levels = Vec::with_capacity(mip_level_count(size) as usize);
     let mips = mip_chain(&level0, size);
     levels.push(level0);
     levels.extend(mips);
+    if !physical {
+        return levels;
+    }
+    let expected = (size.max(1) as usize).saturating_mul(size.max(1) as usize).saturating_mul(4);
+    if data.len() != expected {
+        return levels;
+    }
+    if data.as_chunks::<4>().0.iter().all(|p| p[3] == 255) {
+        return levels;
+    }
+    let cov0 = data.as_chunks::<4>().0.iter().filter(|p| p[3] >= COVERAGE_REFERENCE_CUTOFF).count() as u64;
+    let n0 = (size.max(1) as u64) * (size.max(1) as u64);
+    remap_coverage_levels(&mut levels[1..], 4, 3, cov0, n0);
     levels
+}
+
+/// Monotone alpha remap for coverage-preserving mip levels (`t` in `1..=255`): maps `0 -> 0`,
+/// `255 -> 255`, and satisfies `a >= t` if and only if `coverage_remap(a, t) >= COVERAGE_REFERENCE_CUTOFF`.
+#[inline]
+pub fn coverage_remap(a: u8, t: u8) -> u8 {
+    let t = t.max(1);
+    let cutoff = COVERAGE_REFERENCE_CUTOFF as u32;
+    if a < t {
+        ((a as u32 * cutoff) / t as u32) as u8
+    } else if t == 255 {
+        255
+    } else {
+        let span = (255 - t) as u32;
+        let rem = (a - t) as u32;
+        (cutoff + (rem * (255 - cutoff) + span / 2) / span) as u8
+    }
+}
+
+/// Threshold `t` in `1..=255` minimising `|count_l(t) * n0 - cov0 * n_l|`, where `count_l(t)` is
+/// the number of texels in this level with alpha `>= t`. Ties go to the larger `t`.
+fn coverage_threshold(hist: &[u32; 256], cov0: u64, n0: u64, n_l: u64) -> u8 {
+    let target = cov0.saturating_mul(n_l);
+    let mut suffix = 0u64;
+    let mut best_t = 255u8;
+    let mut best_err = u64::MAX;
+    for t in (1u8..=255u8).rev() {
+        suffix += hist[t as usize] as u64;
+        let err = suffix.saturating_mul(n0).abs_diff(target);
+        if err < best_err {
+            best_err = err;
+            best_t = t;
+        }
+    }
+    best_t
+}
+
+/// Remap alpha bytes of levels `1..` in place (`stride = 4, offset = 3` for RGBA8 buffers;
+/// `stride = 1, offset = 0` for alpha-only planes).
+fn remap_coverage_levels(levels: &mut [Vec<u8>], stride: usize, offset: usize, cov0: u64, n0: u64) {
+    for buf in levels {
+        let n_l = (buf.len() / stride) as u64;
+        if n_l == 0 {
+            continue;
+        }
+        let mut hist = [0u32; 256];
+        for i in 0..(n_l as usize) {
+            hist[buf[i * stride + offset] as usize] += 1;
+        }
+        let t = coverage_threshold(&hist, cov0, n0, n_l);
+        let mut lut = [0u8; 256];
+        for a in 0..=255u8 {
+            lut[a as usize] = coverage_remap(a, t);
+        }
+        for i in 0..(n_l as usize) {
+            let idx = i * stride + offset;
+            buf[idx] = lut[buf[idx] as usize];
+        }
+    }
+}
+
+fn downsample_half_alpha(alpha: &[u8], size: u32) -> Vec<u8> {
+    let s = size.max(1) as usize;
+    let d = (size / 2).max(1) as usize;
+    let mut out = vec![0u8; d * d];
+    if alpha.len() < s * s {
+        return out;
+    }
+    for y in 0..d {
+        for x in 0..d {
+            let mut a_sum = 0.0f32;
+            for (sx, sy) in [(2 * x, 2 * y), (2 * x + 1, 2 * y), (2 * x, 2 * y + 1), (2 * x + 1, 2 * y + 1)] {
+                let (sx, sy) = (sx.min(s - 1), sy.min(s - 1));
+                a_sum += alpha[sy * s + sx] as f32 / 255.0;
+            }
+            out[y * d + x] = ((a_sum / 4.0).clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+    }
+    out
+}
+
+fn white_alpha_planes(size: u32) -> Vec<Vec<u8>> {
+    let mut planes = Vec::with_capacity(mip_level_count(size) as usize);
+    let mut side = size.max(1);
+    loop {
+        planes.push(vec![255u8; (side as usize) * (side as usize)]);
+        if side == 1 {
+            break;
+        }
+        side /= 2;
+    }
+    planes
+}
+
+/// Alpha (one byte per texel) of every level of `layer_mip_chain(data, size, true)`, level 0 first
+/// (as many planes as that call returns levels). Bit-identical to the alpha bytes the physical
+/// upload writes, computed without the colour work (alpha-only averaging with the same `f32`
+/// arithmetic as [`downsample_half`], then the same coverage remap). A buffer that is not `size`²
+/// RGBA8 gives all-255 planes of the right sizes (the upload writes such a layer white).
+pub fn cutout_alpha_planes(data: &[u8], size: u32) -> Vec<Vec<u8>> {
+    let s = size.max(1);
+    let n0 = (s as usize).saturating_mul(s as usize);
+    if data.len() != n0.saturating_mul(4) {
+        return white_alpha_planes(s);
+    }
+    let mut level0 = Vec::with_capacity(n0);
+    let mut all_opaque = true;
+    let mut cov0 = 0u64;
+    for p in data.as_chunks::<4>().0 {
+        let a = p[3];
+        level0.push(a);
+        if a < 255 {
+            all_opaque = false;
+        }
+        if a >= COVERAGE_REFERENCE_CUTOFF {
+            cov0 += 1;
+        }
+    }
+    let mut planes = Vec::with_capacity(mip_level_count(s) as usize);
+    planes.push(level0);
+    let mut side = s;
+    while side > 1 {
+        let next = downsample_half_alpha(planes.last().unwrap(), side);
+        side /= 2;
+        planes.push(next);
+    }
+    if !all_opaque {
+        remap_coverage_levels(&mut planes[1..], 1, 0, cov0, n0 as u64);
+    }
+    planes
+}
+
+/// Alpha planes of every level of every mesh colour layer as a renderer stores them in physical
+/// mode, for CPU twins of cut-out tests at any level. Built once from the registry arrays.
+#[derive(Clone, Debug, Default)]
+pub struct CutoutAlpha {
+    /// `small[layer][level]`: planes of the `256x256` array.
+    pub small: Vec<Vec<Vec<u8>>>,
+    /// `large[layer][level]`: planes of the large array at side `large_size`.
+    pub large: Vec<Vec<Vec<u8>>>,
+    /// Side the large layers are stored at (`1024`, or `256` on a baseline device).
+    pub large_size: u32,
+}
+
+impl CutoutAlpha {
+    /// Build alpha planes for `small` (`256x256`) and `large` (`1024x1024`) layers, reducing each
+    /// large layer with [`reduce_large_layer`] first when `large_size < 1024` (matching the
+    /// renderer's baseline path). Wrong-sized buffers produce all-255 planes.
+    pub fn build(small: &[impl AsRef<[u8]>], large: &[impl AsRef<[u8]>], large_size: u32) -> Self {
+        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(8);
+        Self::build_with_threads(small, large, large_size, threads)
+    }
+
+    /// Deterministic worker-count-parameterised variant of [`CutoutAlpha::build`].
+    pub fn build_with_threads(
+        small: &[impl AsRef<[u8]>],
+        large: &[impl AsRef<[u8]>],
+        large_size: u32,
+        threads: usize,
+    ) -> Self {
+        let stored_large = large_size.clamp(1, LARGE_MESH_TEX_SIZE);
+        let workers = threads.max(1);
+        let small_planes = build_planes_parallel(small, workers, |bytes| cutout_alpha_planes(bytes, MESH_TEX_SIZE));
+        let large_planes = build_planes_parallel(large, workers, |bytes| {
+            if bytes.len() != LARGE_MESH_TEX_BYTES {
+                white_alpha_planes(stored_large)
+            } else if stored_large < LARGE_MESH_TEX_SIZE {
+                let reduced = reduce_large_layer(bytes, stored_large);
+                cutout_alpha_planes(&reduced, stored_large)
+            } else {
+                cutout_alpha_planes(bytes, LARGE_MESH_TEX_SIZE)
+            }
+        });
+        Self { small: small_planes, large: large_planes, large_size: stored_large }
+    }
+
+    /// Alpha byte of `tex_layer` (class bits as `GpuMeshTri::tex_layer`) at `uv` (unwrapped) and
+    /// `level` (clamped to the layer's last level), sampled as `mesh_texel_in` does at that level:
+    /// side `max(size >> level, 1)`, `floor((uv - floor(uv)) * side)` clamped. `None` for
+    /// [`crate::bvh::NO_MESH_TEX`], a class this struct does not hold (`01`, `11`), or a missing
+    /// layer.
+    pub fn alpha_at(&self, tex_layer: u32, uv: [f32; 2], level: u32) -> Option<u8> {
+        let (planes, base_size) = match mesh_tex_class(tex_layer)? {
+            MeshTexClass::Standard => (self.small.get(mesh_tex_index(tex_layer) as usize)?, MESH_TEX_SIZE),
+            MeshTexClass::Large => (self.large.get(mesh_tex_index(tex_layer) as usize)?, self.large_size.max(1)),
+            MeshTexClass::Huge => return None,
+        };
+        if planes.is_empty() {
+            return None;
+        }
+        let lv = (level as usize).min(planes.len() - 1);
+        let plane = &planes[lv];
+        let side = (base_size >> (lv as u32)).max(1) as i32;
+        let fu = uv[0] - uv[0].floor();
+        let fv = uv[1] - uv[1].floor();
+        let tx = ((fu * side as f32).floor() as i32).clamp(0, side - 1) as usize;
+        let ty = ((fv * side as f32).floor() as i32).clamp(0, side - 1) as usize;
+        plane.get(ty * side as usize + tx).copied()
+    }
+}
+
+fn build_planes_parallel<L, F>(layers: &[L], workers: usize, build_one: F) -> Vec<Vec<Vec<u8>>>
+where
+    L: AsRef<[u8]>,
+    F: Fn(&[u8]) -> Vec<Vec<u8>> + Sync,
+{
+    if layers.is_empty() {
+        return Vec::new();
+    }
+    let slices: Vec<&[u8]> = layers.iter().map(AsRef::as_ref).collect();
+    if workers <= 1 || slices.len() < 4 {
+        return slices.into_iter().map(build_one).collect();
+    }
+    let n_chunks = workers.min(slices.len());
+    let chunk_len = slices.len().div_ceil(n_chunks);
+    let mut out = Vec::with_capacity(slices.len());
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(n_chunks);
+        for chunk in slices.chunks(chunk_len) {
+            let f = &build_one;
+            handles.push(scope.spawn(move || chunk.iter().map(|b| f(b)).collect::<Vec<_>>()));
+        }
+        for h in handles {
+            out.extend(h.join().expect("cutout alpha worker panicked"));
+        }
+    });
+    out
 }
 
 /// Mip levels 1.. of a square RGBA8 layer of side `size`, each texel the plain average of its

@@ -266,13 +266,16 @@ fn layer_mip_chain_is_todays_bytes() {
             .collect();
         let all_clear = vec![0u8; n * 4];
 
-        for data in [&opaque, &cutout, &all_clear] {
-            let expected0 = bleed_transparent_texels(data, size).unwrap_or_else(|| data.clone());
+        for (idx, data) in [&opaque, &cutout, &all_clear].iter().enumerate() {
+            let expected0 = bleed_transparent_texels(data, size).unwrap_or_else(|| (*data).clone());
             let mut expected = vec![expected0.clone()];
             expected.extend(mip_chain(&expected0, size));
 
             assert_eq!(layer_mip_chain(data, size, false), expected);
-            assert_eq!(layer_mip_chain(data, size, true), expected);
+            // physical alpha mips of partly transparent layers: R72a (tests/r72a_coverage_mips.rs)
+            if idx != 1 {
+                assert_eq!(layer_mip_chain(data, size, true), expected);
+            }
         }
     }
 }
