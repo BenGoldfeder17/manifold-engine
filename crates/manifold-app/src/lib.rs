@@ -504,7 +504,8 @@ impl AppOptions {
 
     /// [`AppOptions::resolved_assets_dir`] without the messages for a folder that is not found.
     fn first_assets_dir(&self) -> Option<PathBuf> {
-        let env = std::env::var_os(ASSETS_DIR_ENV).and_then(|list| std::env::split_paths(&list).next());
+        let env = std::env::var_os(ASSETS_DIR_ENV)
+            .and_then(|list| std::env::split_paths(&list).find(|d| !d.as_os_str().is_empty() && d.is_dir()));
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let exe = std::env::current_exe().ok();
         match find_assets_dir(self.assets_dir.as_deref(), env.as_deref(), &cwd, exe.as_deref()) {

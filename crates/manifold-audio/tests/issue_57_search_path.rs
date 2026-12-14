@@ -244,3 +244,42 @@ fn single_folder_is_unchanged() {
     assert!(one.has_pcm("my_zap"));
     assert!(one.load_errors().join("\n").contains("ghost_clip"));
 }
+
+/// An earlier catalog that overrides a base slug without changing its clip_id and also gives the
+/// same clip_id to another slug (in either line order) must detect the clash and move the new
+/// slug to a free id so neither overwrites the other's audio.
+#[test]
+fn duplicate_clip_id_against_redeclared_or_sibling_entry_is_detected() {
+    for new_first in [false, true] {
+        let root = temp_dir(if new_first { "clash_redecl_first" } else { "clash_redecl_second" });
+        let (game, engine) = (root.join("game"), root.join("engine"));
+        write_tone(&engine, "audio/e1.wav", 0.4);
+        write_tone(&game, "audio/g1.wav", 0.2);
+        write_tone(&game, "audio/g2.wav", 0.3);
+        write_tone(&game, "audio/g3.wav", 0.5);
+        write_catalog(&engine, 0.8, vec![entry("e1", 300, "audio/e1.wav")]);
+
+        let e1 = entry("e1", 300, "audio/e1.wav");
+        let g1 = entry("g1", 300, "audio/g1.wav");
+        // Also two brand-new entries within the same earlier catalog sharing clip_id 350.
+        let g2 = entry("g2", 350, "audio/g2.wav");
+        let g3 = entry("g3", 350, "audio/g3.wav");
+        let list = if new_first { vec![g1, e1, g2, g3] } else { vec![e1, g1, g2, g3] };
+        write_catalog(&game, 0.8, list);
+
+        let ac = AudioCenter::load_from_dirs(&[game.clone(), engine.clone()], SR);
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(ac.clip_id("e1"), Some(300), "new_first={new_first}: existing slug keeps its clip_id");
+        assert_ne!(ac.clip_id("g1"), Some(300), "new_first={new_first}: clashing new slug moves to a free id");
+        assert_ne!(ac.clip_id("g2"), ac.clip_id("g3"), "new_first={new_first}: sibling clash moves to a free id");
+        assert!((secs(&ac, "e1") - 0.4).abs() < 0.01, "new_first={new_first}: e1 keeps its audio");
+        assert!((secs(&ac, "g1") - 0.2).abs() < 0.01, "new_first={new_first}: g1 keeps its audio");
+        assert!((secs(&ac, "g2") - 0.3).abs() < 0.01, "new_first={new_first}: g2 keeps its audio");
+        assert!((secs(&ac, "g3") - 0.5).abs() < 0.01, "new_first={new_first}: g3 keeps its audio");
+
+        let errs = ac.load_errors().join("\n");
+        assert!(errs.contains("'g1'") && errs.contains("'e1'"), "new_first={new_first}: {errs}");
+        assert!(errs.contains("'g3'") && errs.contains("'g2'"), "new_first={new_first}: {errs}");
+    }
+}

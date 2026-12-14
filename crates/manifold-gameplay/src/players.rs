@@ -330,8 +330,8 @@ impl GameSession {
     /// down one index, and so does every player index the session holds: a conversation the
     /// guest owned is closed, its view-model actors
     /// ([`ViewModelMount::player`](crate::ViewModelMount::player)) are removed,
-    /// actors shown only in or hidden only from its view become visible in every view
-    /// ([`ViewVisibility::All`]), NPCs that followed it follow player 0, its game camera
+    /// actors and extra meshes shown only in or hidden only from its view become visible in every
+    /// view ([`ViewVisibility::All`]), NPCs that followed it follow player 0, its game camera
     /// ([`GameSession::set_camera_override`]) is dropped, and its
     /// [`hud_custom_per_player`](GameSession::hud_custom_per_player) entry is removed (later
     /// entries move down).
@@ -370,17 +370,21 @@ impl GameSession {
                 std::cmp::Ordering::Greater => Some(p - 1),
             }
         };
+        let shift_vis = |v: ViewVisibility| match v {
+            ViewVisibility::OnlyIn(p) => shift(p).map_or(ViewVisibility::All, ViewVisibility::OnlyIn),
+            ViewVisibility::HiddenIn(p) => shift(p).map_or(ViewVisibility::All, ViewVisibility::HiddenIn),
+            ViewVisibility::All => ViewVisibility::All,
+        };
         for a in &mut self.actors {
             if let Some(m) = a.view_model.as_mut()
                 && m.player > i
             {
                 m.player -= 1;
             }
-            a.view_visibility = match a.view_visibility {
-                ViewVisibility::OnlyIn(p) => shift(p).map_or(ViewVisibility::All, ViewVisibility::OnlyIn),
-                ViewVisibility::HiddenIn(p) => shift(p).map_or(ViewVisibility::All, ViewVisibility::HiddenIn),
-                ViewVisibility::All => ViewVisibility::All,
-            };
+            a.view_visibility = shift_vis(a.view_visibility);
+        }
+        for m in &mut self.extra_meshes {
+            m.view_visibility = shift_vis(m.view_visibility);
         }
         for npc in &mut self.npcs {
             if npc.follow_player == i {
@@ -392,6 +396,15 @@ impl GameSession {
         if i < self.camera_overrides.len() {
             self.camera_overrides.remove(i);
         }
+        let shift_idx = |p: usize| match p.cmp(&i) {
+            std::cmp::Ordering::Less => Some(p),
+            std::cmp::Ordering::Equal => None,
+            std::cmp::Ordering::Greater => Some(p - 1),
+        };
+        self.warned_camera_overrides =
+            self.warned_camera_overrides.iter().filter_map(|&(p, r)| shift_idx(p).map(|p| (p, r))).collect();
+        self.warned_player_values =
+            self.warned_player_values.iter().filter_map(|&(p, s, f)| shift_idx(p).map(|p| (p, s, f))).collect();
         Some(g)
     }
 

@@ -648,13 +648,6 @@ impl AudioCenter {
         id
     }
 
-    /// The slug of the registered entry that plays clip `clip_id`, if any.
-    fn clip_owner(&self, clip_id: u16) -> Option<String> {
-        let &idx = self.id_to_entry.get(&clip_id)?;
-        let e = self.entries.get(idx)?;
-        (e.clip_id == clip_id).then(|| e.id.clone())
-    }
-
     /// [`AudioCenter::register_entry`] that also forgets the clip id an entry of the same slug
     /// had before, so the old id no longer leads to this entry.
     fn replace_entry(&mut self, entry: AudioAssetEntry) {
@@ -673,16 +666,47 @@ impl AudioCenter {
     /// slugs, so neither plays the other's file.
     ///
     /// Clashes are judged against the catalog as it is after the merge, so the order of the
-    /// lines does not matter: a slug that `entries` re-declares gives up its old id and owns
-    /// nothing (a catalog may move `a` to another id and give `a`'s old id to `b`, or swap two
-    /// ids).
+    /// lines does not matter: a slug that `entries` re-declares with a new id gives up its old id
+    /// (a catalog may move `a` to another id and give `a`'s old id to `b`, or swap two ids),
+    /// while a slug that keeps its old id or two slugs in `entries` claiming the same id still
+    /// clash cleanly without overwriting either clip.
     fn merge_catalog_entries(&mut self, entries: &[AudioAssetEntry], dir: &Path) {
+        // If `entries` repeats a slug, only the last declaration takes effect.
+        let mut last_idx: HashMap<&str, usize> = HashMap::new();
+        for (i, e) in entries.iter().enumerate() {
+            last_idx.insert(e.id.as_str(), i);
+        }
+        let unique: Vec<&AudioAssetEntry> = entries
+            .iter()
+            .enumerate()
+            .filter(|(i, e)| last_idx.get(e.id.as_str()) == Some(i))
+            .map(|(_, e)| e)
+            .collect();
+
+        // Clip ids owned after the merge: base entries not re-declared keep theirs, and a
+        // re-declared slug that keeps its previous clip_id retains ownership of it so a new slug
+        // sharing that id is the one moved to a free id.
+        let mut claimed: HashMap<u16, String> = self
+            .entries
+            .iter()
+            .filter(|b| !last_idx.contains_key(b.id.as_str()))
+            .map(|b| (b.clip_id, b.id.clone()))
+            .collect();
+        for e in &unique {
+            if self.entry(&e.id).is_some_and(|old| old.clip_id == e.clip_id) {
+                claimed.entry(e.clip_id).or_insert_with(|| e.id.clone());
+            }
+        }
+
         let mut clashing = Vec::new();
         let mut kept = Vec::new();
-        for e in entries {
-            match self.clip_owner(e.clip_id) {
-                Some(owner) if !entries.iter().any(|r| r.id == owner) => clashing.push((e.clone(), owner)),
-                _ => kept.push(e.clone()),
+        for e in unique {
+            match claimed.get(&e.clip_id) {
+                Some(owner) if owner != &e.id => clashing.push((e.clone(), owner.clone())),
+                _ => {
+                    claimed.insert(e.clip_id, e.id.clone());
+                    kept.push(e.clone());
+                }
             }
         }
         for e in kept {

@@ -1062,6 +1062,7 @@ impl UiController {
             }
         }
         if rects.is_empty() {
+            cache.ctx = ctx.clone();
             self.overlay_cache = Some(cache);
             return;
         }
@@ -1379,35 +1380,50 @@ fn overlay_change(old: &UiRenderContext, new: &UiRenderContext, in_game: bool) -
 
     let mut regions = [false; HudRegion::ALL.len()];
     let mut mark = |region: HudRegion, changed: bool| regions[region as usize] |= changed;
-    mark(HudRegion::Compass, !same_f32(*player_yaw, old.player_yaw));
+    let in_dialogue = hud_in_dialogue(new);
+    mark(HudRegion::Compass, panels.compass && !same_f32(*player_yaw, old.player_yaw));
     mark(
         HudRegion::RightColumn,
-        !same_minimap(minimap, &old.minimap) || !same_f32(*fps, old.fps) || *active_music != old.active_music,
+        (panels.minimap && settings.show_minimap && !same_minimap(minimap, &old.minimap))
+            || (panels.telemetry
+                && settings.show_telemetry
+                && (!same_f32(*fps, old.fps) || *active_music != old.active_music)),
     );
     mark(
         HudRegion::Vitals,
-        !same_f32(*health, old.health)
-            || !same_f32(*max_health, old.max_health)
-            || !same_f32(*stamina, old.stamina)
-            || !same_f32(*battery, old.battery)
-            || *flashlight_on != old.flashlight_on
-            || *crouched != old.crouched
-            || *grounded != old.grounded,
+        (!in_game || (panels.vitals && !in_dialogue))
+            && (!same_f32(*health, old.health)
+                || !same_f32(*max_health, old.max_health)
+                || !same_f32(*stamina, old.stamina)
+                || !same_f32(*battery, old.battery)
+                || *flashlight_on != old.flashlight_on
+                || *crouched != old.crouched
+                || *grounded != old.grounded),
     );
-    mark(HudRegion::Crosshair, *grounded != old.grounded || !same_f32(*hitmarker_alpha, old.hitmarker_alpha));
+    mark(
+        HudRegion::Crosshair,
+        *crosshair
+            && dialogue_tree.is_none()
+            && (*grounded != old.grounded || !same_f32(*hitmarker_alpha, old.hitmarker_alpha)),
+    );
     mark(
         HudRegion::WeaponDock,
-        *ammo != old.ammo
-            || *max_ammo != old.max_ammo
-            || *weapon_label != old.weapon_label
-            || *reserve_ammo != old.reserve_ammo
-            || *reserve_infinite != old.reserve_infinite
-            || !same_opt_f32(*reload_progress, old.reload_progress)
-            || *items != old.items
-            || npcs.len() != old.npcs.len(),
+        (!in_game || (panels.weapon_dock && !in_dialogue))
+            && (*ammo != old.ammo
+                || *max_ammo != old.max_ammo
+                || *weapon_label != old.weapon_label
+                || *reserve_ammo != old.reserve_ammo
+                || *reserve_infinite != old.reserve_infinite
+                || !same_opt_f32(*reload_progress, old.reload_progress)
+                || *items != old.items
+                || npcs.len() != old.npcs.len()),
     );
     // Drawn only in the camcorder badge (no region without `RetroCamcorder`) and the pause panel.
-    mark(HudRegion::Camcorder, !same_f32(*elapsed_secs, old.elapsed_secs));
+    mark(
+        HudRegion::Camcorder,
+        (!in_game || (*profile == PostProfile::RetroCamcorder && panels.title_card))
+            && !same_f32(*elapsed_secs, old.elapsed_secs),
+    );
     let changed_custom: Vec<usize> = (0..custom.len()).filter(|&i| !same_custom(&custom[i], &old.custom[i])).collect();
 
     if !in_game {
@@ -3861,5 +3877,34 @@ mod weapon_dock_tests {
             0,
             "the long name must stay inside the dock"
         );
+    }
+
+    #[test]
+    fn hidden_panels_and_non_camcorder_elapsed_secs_skip_partial_work() {
+        let base = UiRenderContext {
+            profile: PostProfile::CleanModern,
+            panels: HudPanels::MINIMAL,
+            ..UiRenderContext::default()
+        };
+        let mut next = base.clone();
+        next.elapsed_secs += 1.0;
+        next.player_yaw += 0.5;
+        next.health -= 10.0;
+        next.ammo = next.ammo.saturating_sub(1);
+        next.fps = 123.0;
+        assert!(matches!(overlay_change(&base, &next, true), OverlayChange::None));
+
+        // Even when a visible-flag region draws nothing at narrow width (`w < 560` hides compass),
+        // `redraw_partial` advances `cache.ctx` so subsequent idle frames hit `OverlayChange::None`.
+        let mut ui = UiController::new();
+        let narrow = UiRenderContext::default();
+        let _ = ui.render_rgba_cached(&narrow, 480, 270);
+        let rev = ui.overlay_revision();
+        let mut turned = narrow.clone();
+        turned.player_yaw = 1.25;
+        let _ = ui.render_rgba_cached(&turned, 480, 270);
+        assert_eq!(ui.overlay_revision(), rev);
+        let cached_ctx = &ui.overlay_cache.as_ref().unwrap().ctx;
+        assert!(matches!(overlay_change(cached_ctx, &turned, true), OverlayChange::None));
     }
 }

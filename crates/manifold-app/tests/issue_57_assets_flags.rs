@@ -148,3 +148,41 @@ fn env_child() {
     let opts = AppOptions::from_args(&args(&["--assets", explicit.to_str().unwrap()]));
     assert_eq!(opts.resolved_assets_dirs(), vec![explicit, game, engine]);
 }
+
+/// Set on the child process only: `MANIFOLD_ASSETS_DIR` starts with a missing entry before `real`,
+/// while cwd contains an unrelated `./assets` folder that must not overtake `MANIFOLD_ASSETS_DIR`.
+const MISSING_FIRST_ENV_ROOT: &str = "MANIFOLD_ISSUE_57_MISSING_FIRST_ENV";
+
+#[test]
+fn env_path_list_skips_missing_first_entry_before_cwd_fallback() {
+    let root = std::env::temp_dir().join(format!("manifold_issue57_env_first_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (cwd_assets, real) = (root.join("assets"), root.join("real"));
+    std::fs::create_dir_all(&cwd_assets).unwrap();
+    std::fs::create_dir_all(&real).unwrap();
+    let list = std::env::join_paths([root.join("missing"), real.clone()]).unwrap();
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .current_dir(&root)
+        .args(["--exact", "env_missing_first_child", "--nocapture", "--test-threads=1"])
+        .env(MISSING_FIRST_ENV_ROOT, &root)
+        .env(manifold_app::ASSETS_DIR_ENV, list)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "child failed:\n{stdout}\n{stderr}");
+    assert!(stdout.contains("1 passed"), "the child test ran:\n{stdout}");
+    assert!(stderr.contains("missing"), "the missing entry is reported:\n{stderr}");
+    assert!(!stderr.contains("no assets folder found"), "valid env entry was found:\n{stderr}");
+}
+
+/// Runs only as the child of `env_path_list_skips_missing_first_entry_before_cwd_fallback`.
+#[test]
+fn env_missing_first_child() {
+    let Some(root) = std::env::var_os(MISSING_FIRST_ENV_ROOT).map(PathBuf::from) else { return };
+    let real = root.join("real");
+    let opts = AppOptions::default();
+    assert_eq!(opts.resolved_assets_dir(), Some(real.clone()));
+    assert_eq!(opts.resolved_assets_dirs(), vec![real]);
+}

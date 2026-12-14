@@ -628,19 +628,7 @@ fn cmd_shot(args: &[String]) -> Result<(), String> {
     let mut session = GameSession::new(world, assets, post_profile);
 
     if let Some(sel) = &showcase_sel {
-        if let Ok(idx) = sel.parse::<usize>() {
-            if let Some((_, p)) = session.world.meta.showcases.get(idx) {
-                session.player.pose = *p;
-            }
-        } else if let Some((_, p)) = session
-            .world
-            .meta
-            .showcases
-            .iter()
-            .find(|(name, _)| name.to_ascii_lowercase().contains(&sel.to_ascii_lowercase()))
-        {
-            session.player.pose = *p;
-        }
+        apply_showcase_pose(&mut session, sel);
     }
     if third_person {
         session.set_view_mode(0, ViewMode::ThirdPerson);
@@ -812,6 +800,31 @@ fn cmd_shot(args: &[String]) -> Result<(), String> {
         out_path.display()
     );
     Ok(())
+}
+
+/// Move player 0 to the showcase selected by index or name substring, updating `phys.z` to
+/// that cell's floor elevation so first- and third-person cameras sit at the right height.
+fn apply_showcase_pose(session: &mut GameSession, sel: &str) -> bool {
+    let pose = if let Ok(idx) = sel.parse::<usize>() {
+        session.world.meta.showcases.get(idx).map(|(_, p)| *p)
+    } else {
+        let needle = sel.to_ascii_lowercase();
+        session
+            .world
+            .meta
+            .showcases
+            .iter()
+            .find(|(name, _)| name.to_ascii_lowercase().contains(&needle))
+            .map(|(_, p)| *p)
+    };
+    let Some(p) = pose else {
+        return false;
+    };
+    session.player.pose = p;
+    if (p.cell as usize) < session.world.len() {
+        session.player.phys.z = session.world.cell(p.cell).floor.at(p.x, p.y);
+    }
+    true
 }
 
 /// Open the dialogue with `npc_id` for a screenshot, or fail with the NPCs that do exist.
@@ -2543,5 +2556,30 @@ mod tests {
         assert!(subcommand_usage("nope").is_none());
         assert!(parse_backend("vk").is_ok());
         assert!(parse_backend("opengl").is_err());
+    }
+
+    #[test]
+    fn showcase_pose_updates_player_floor_elevation() {
+        use manifold_core::builder::WorldBuilder;
+        use manifold_core::consts::{EYE, mat};
+        use manifold_core::world::{EdgeKind, LevelMeta, Pose};
+
+        let mut b = WorldBuilder::new();
+        let low = b.euclidean_room(2, 2, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::CEIL_TILE, false, 0);
+        let high = b.euclidean_room(2, 2, 3.0, 5.5, mat::CONCRETE, mat::BRICK, mat::CEIL_TILE, false, 0);
+        b.link_ex(low.at(1, 0), 0, high.at(0, 0), 2, EdgeKind::Open, false, 3.0);
+        let world = b.finish(LevelMeta {
+            spawn: Pose::new(low.at(0, 0), 0.5, 0.5, 0.0),
+            showcases: vec![("upper_gallery".into(), Pose::new(high.at(1, 1), 0.5, 0.5, 1.0))],
+            ..LevelMeta::default()
+        });
+        let mut session = GameSession::new(world, AssetRegistry::builtin_starter(), PostProfile::CleanModern);
+        assert!((session.player.phys.z - 0.0).abs() < 1e-5);
+
+        assert!(apply_showcase_pose(&mut session, "upper"));
+        assert_eq!(session.player.pose.cell, high.at(1, 1));
+        assert!((session.player.phys.z - 3.0).abs() < 1e-5);
+        assert!((session.view_camera(0).pos[2] - (3.0 + EYE)).abs() < 1e-4);
+        assert!(!apply_showcase_pose(&mut session, "missing"));
     }
 }

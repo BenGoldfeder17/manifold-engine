@@ -102,6 +102,27 @@ fn view_visibility_is_respected() {
 }
 
 #[test]
+fn remove_guest_shifts_extra_mesh_visibility() {
+    let (mut s, cells) = session();
+    assert_eq!(s.add_guest(Pose::new(cells[0][1], 0.5, 0.5, 0.0)).unwrap(), 1);
+    assert_eq!(s.add_guest(Pose::new(cells[0][2], 0.5, 0.5, 0.0)).unwrap(), 2);
+    s.extra_meshes = vec![
+        ExtraMesh { view_visibility: ViewVisibility::OnlyIn(1), ..block_at(cells[1][1]) },
+        ExtraMesh { view_visibility: ViewVisibility::OnlyIn(2), ..block_at(cells[2][2]) },
+        ExtraMesh { view_visibility: ViewVisibility::HiddenIn(2), ..block_at(cells[3][3]) },
+    ];
+
+    assert!(s.remove_guest(1).is_some());
+    assert_eq!(s.extra_meshes[0].view_visibility, ViewVisibility::All);
+    assert_eq!(s.extra_meshes[1].view_visibility, ViewVisibility::OnlyIn(1));
+    assert_eq!(s.extra_meshes[2].view_visibility, ViewVisibility::HiddenIn(1));
+
+    // Former guest 2 is now player 1: it sees the formerly OnlyIn(2) mesh and not HiddenIn(2).
+    assert_eq!(pivot_cells(&s.build_visual_entities_for_view(0).0), vec![cells[1][1], cells[3][3]]);
+    assert_eq!(pivot_cells(&s.build_visual_entities_for_view(1).0), vec![cells[1][1], cells[2][2]]);
+}
+
+#[test]
 fn unknown_names_are_reported_once() {
     let (mut s, cells) = session();
     s.extra_meshes = vec![
