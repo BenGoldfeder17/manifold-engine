@@ -13,7 +13,9 @@ use crate::math::{
 use crate::mesh_texture::{LARGE_MESH_TEX_BYTES, MESH_TEX_LARGE_BIT, is_large_layer};
 use crate::opacity_micromap::pack_opacity_micromap;
 use crate::tri_material_bits::pack_material_bits;
+use serde::{Deserialize, Serialize};
 use std::f32::consts::{PI, TAU};
+use std::sync::Arc;
 
 pub use crate::gltf_export::export_glb;
 pub use crate::gltf_import::{
@@ -61,23 +63,107 @@ pub enum MeshOrigin {
     Authored,
 }
 
+/// Largest layer class the importer gives a mesh's images (`texture_size` in `assets.toml` and
+/// recipes, `--texture-size` on `asset import`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextureSize {
+    /// Every image in a `256x256` layer (the default).
+    #[default]
+    S256,
+    /// Images larger than 256 on a side in `1024x1024` layers.
+    S1024,
+    /// Images larger than 1024 in `2048x2048` layers, larger than 256 in `1024x1024` layers.
+    S2048,
+    /// Per map: opaque base colour and normal maps up to `2048x2048`; ORM, emissive and cut-out
+    /// base colour up to `1024x1024`.
+    Auto,
+}
+
+impl TextureSize {
+    /// Resolve a numeric texture size: below 1024 = `S256`, below 2048 = `S1024`, else `S2048`.
+    pub fn from_side(side: u32) -> Self {
+        if side < crate::mesh_texture::LARGE_MESH_TEX_SIZE {
+            Self::S256
+        } else if side < 2048 {
+            Self::S1024
+        } else {
+            Self::S2048
+        }
+    }
+
+    /// The largest side this option allows (`256`, `1024`, `2048`; `Auto` allows `2048`).
+    pub fn max_side(self) -> u32 {
+        match self {
+            Self::S256 => MESH_TEX_SIZE,
+            Self::S1024 => crate::mesh_texture::LARGE_MESH_TEX_SIZE,
+            Self::S2048 | Self::Auto => 2048,
+        }
+    }
+}
+
+impl From<u32> for TextureSize {
+    fn from(s: u32) -> Self {
+        Self::from_side(s)
+    }
+}
+
+/// The manifest / recipe form of [`TextureSize`]: a number or a name (`texture_size = 1024` or
+/// `"auto"`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum TextureSizeKey {
+    Side(u32),
+    Name(String),
+}
+
+impl TextureSizeKey {
+    /// Resolve to `(size, warning)`: `Side(256 | 1024 | 2048)` is exact; another number uses
+    /// [`TextureSize::from_side`] with a warning; `Name("auto")` (any case) is `Auto`; another
+    /// name is `S256` with a warning.
+    pub fn resolve(&self) -> (TextureSize, Option<String>) {
+        match self {
+            Self::Side(256) => (TextureSize::S256, None),
+            Self::Side(1024) => (TextureSize::S1024, None),
+            Self::Side(2048) => (TextureSize::S2048, None),
+            Self::Side(n) => {
+                let sz = TextureSize::from_side(*n);
+                (sz, Some(format!("texture_size = {n} is not 256, 1024, 2048 or \"auto\"; using {}", sz.max_side())))
+            }
+            Self::Name(s) if s.eq_ignore_ascii_case("auto") => (TextureSize::Auto, None),
+            Self::Name(s) => (
+                TextureSize::S256,
+                Some(format!("texture_size = \"{s}\" is not 256, 1024, 2048 or \"auto\"; using 256")),
+            ),
+        }
+    }
+
+    /// Key to serialise into a manifest or recipe (`None` for the default `S256`, omitting the
+    /// key).
+    pub fn from_size(size: TextureSize) -> Option<Self> {
+        match size {
+            TextureSize::S256 => None,
+            TextureSize::S1024 => Some(Self::Side(1024)),
+            TextureSize::S2048 => Some(Self::Side(2048)),
+            TextureSize::Auto => Some(Self::Name("auto".into())),
+        }
+    }
+}
+
 /// Sizing, origin and texture options for importing or finishing a mesh. The defaults
 /// ([`MeshImportOptions::target_height`]) reproduce the historical import exactly.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MeshImportOptions {
     pub sizing: MeshSizing,
     pub origin: MeshOrigin,
-    /// Side of the layers the base-colour images go into: `256` (the default: the standard
-    /// array) or [`crate::mesh_texture::LARGE_MESH_TEX_SIZE`] (`1024`: images larger than 256
-    /// on a side go into the large array; smaller ones still use 256 layers). Other values are
-    /// taken as 256.
-    pub texture_size: u32,
+    /// Largest texture layer class the importer gives a mesh's images (`S256` by default;
+    /// see [`TextureSize`]).
+    pub texture_size: TextureSize,
 }
 
 impl MeshImportOptions {
     /// Scaled to `height` cells and grounded (the historical behaviour).
     pub fn target_height(height: f32) -> Self {
-        Self { sizing: MeshSizing::TargetHeight(height), origin: MeshOrigin::Grounded, texture_size: MESH_TEX_SIZE }
+        Self { sizing: MeshSizing::TargetHeight(height), origin: MeshOrigin::Grounded, texture_size: TextureSize::S256 }
     }
 
     /// Metres to cells, grounded.
@@ -109,18 +195,19 @@ impl MeshImportOptions {
             _ => MeshSizing::TargetHeight(height),
         };
         let origin = if keep_origin { MeshOrigin::Authored } else { MeshOrigin::Grounded };
-        Self { sizing, origin, texture_size: MESH_TEX_SIZE }
+        Self { sizing, origin, texture_size: TextureSize::S256 }
     }
 
-    /// The same options with base-colour images kept at `size` (`256` or `1024`).
-    pub fn with_texture_size(mut self, size: u32) -> Self {
-        self.texture_size = size;
+    /// The same options with images kept up to `size` (`256`, `1024`, `2048`, or [`TextureSize`]).
+    pub fn with_texture_size(mut self, size: impl Into<TextureSize>) -> Self {
+        self.texture_size = size.into();
         self
     }
 
-    /// `true` when images larger than 256 on a side go into large (`1024x1024`) layers.
+    /// `true` when images larger than 256 on a side leave the `256x256` class (`S1024`, `S2048`
+    /// or `Auto`).
     pub fn wants_large_textures(&self) -> bool {
-        self.texture_size >= crate::mesh_texture::LARGE_MESH_TEX_SIZE
+        self.texture_size != TextureSize::S256
     }
 
     /// `true` for target-height sizing with a grounded origin (what the loaders without options
@@ -358,15 +445,18 @@ pub struct MeshAsset {
     pub parts: Vec<MeshPart>,
     /// Every animation clip; clip 0 is what [`MeshAsset::pose_bvh`] plays.
     pub animations: Vec<AnimationClip>,
-    /// The mesh's own `256x256` RGBA8 texture layers; [`StaticTri::tex_layer`] indexes this list.
-    pub textures: Vec<Vec<u8>>,
+    /// The mesh's own `256x256` RGBA8 texture layers (shared with [`crate::AssetRegistry`] via
+    /// `Arc` so adding a mesh or cloning a registry copies pointers, not bytes);
+    /// [`StaticTri::tex_layer`] indexes this list.
+    pub textures: Vec<Arc<[u8]>>,
     /// Offset of `textures[0]` in the GPU texture array; set by `AssetRegistry::add_mesh` (or by the
     /// legacy loaders that append to a caller-provided list). When `textures` is empty, triangle
     /// layers are taken as absolute GPU layers plus this offset.
     pub tex_base: u32,
-    /// The mesh's own `1024x1024` RGBA8 layers for the large texture array; a triangle whose
-    /// `tex_layer` has [`crate::mesh_texture::MESH_TEX_LARGE_BIT`] set indexes this list.
-    pub large_textures: Vec<Vec<u8>>,
+    /// The mesh's own `1024x1024` RGBA8 layers for the large texture array (shared with
+    /// [`crate::AssetRegistry`] via `Arc`); a triangle whose `tex_layer` has
+    /// [`crate::mesh_texture::MESH_TEX_LARGE_BIT`] set indexes this list.
+    pub large_textures: Vec<Arc<[u8]>>,
     /// Offset of `large_textures[0]` in the GPU large texture array (set by
     /// `AssetRegistry::add_mesh`, like [`MeshAsset::tex_base`]).
     pub large_tex_base: u32,
@@ -527,7 +617,7 @@ impl MeshAsset {
             roots,
             parts,
             animations,
-            textures,
+            textures: textures.into_iter().map(Arc::from).collect(),
             tex_base: 0,
             large_textures: Vec::new(),
             large_tex_base: 0,
@@ -1104,7 +1194,7 @@ impl MeshAsset {
                 rgba.len()
             ));
         }
-        self.textures.push(rgba);
+        self.textures.push(Arc::from(rgba));
         Ok((self.textures.len() - 1) as u32)
     }
 
@@ -1118,14 +1208,14 @@ impl MeshAsset {
                 rgba.len()
             ));
         }
-        self.large_textures.push(rgba);
+        self.large_textures.push(Arc::from(rgba));
         Ok((self.large_textures.len() - 1) as u32 | MESH_TEX_LARGE_BIT)
     }
 
     /// The same mesh with `large` as its large texture layers (for builders that pick layer
     /// indices with [`crate::mesh_texture::MESH_TEX_LARGE_BIT`] before finishing the mesh).
     pub fn with_large_textures(mut self, large: Vec<Vec<u8>>) -> Self {
-        self.large_textures = large;
+        self.large_textures = large.into_iter().map(Arc::from).collect();
         self
     }
 

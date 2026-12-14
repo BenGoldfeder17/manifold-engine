@@ -66,7 +66,7 @@ fn kinds_follow_the_materials_into_the_registry() {
 
     // A game pushing directly to `mesh_textures` leaves `mesh_texture_kinds` short; next add_mesh pads it.
     let raw_idx = reg.mesh_textures.len();
-    reg.mesh_textures.push(vec![100u8; MESH_TEX_BYTES]);
+    reg.mesh_textures.push(vec![100u8; MESH_TEX_BYTES].into());
     assert_eq!(reg.mesh_layer_kind(false, raw_idx), MeshLayerKind::Colour);
 
     let mesh = mapped_256_mesh("mapped_prop");

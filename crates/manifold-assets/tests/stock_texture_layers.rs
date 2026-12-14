@@ -15,7 +15,13 @@ fn check(name: &str, reg: &AssetRegistry) {
         "{name}: {} custom PBR layers (baseline {BASELINE_TEXTURE_LAYERS})",
         reg.custom_pbr_layers.len()
     );
-    for (i, l) in reg.mesh_textures.iter().chain(&reg.custom_pbr_layers).enumerate() {
+    for (i, l) in reg
+        .mesh_textures
+        .iter()
+        .map(AsRef::<[u8]>::as_ref)
+        .chain(reg.custom_pbr_layers.iter().map(Vec::as_slice))
+        .enumerate()
+    {
         assert_eq!(l.len(), MESH_TEX_BYTES, "{name}: layer {i} is not 256x256 RGBA8");
     }
     for m in reg.meshes() {

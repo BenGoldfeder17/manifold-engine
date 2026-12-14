@@ -192,7 +192,7 @@ fn cpu_twin_reports_sky_at_the_edge() {
             let (mut same_cell, mut tie) = (0usize, 0usize);
             for py in 0..H {
                 for px in 0..W {
-                    let cpu = trace_primary_with_meshes(
+                    let cpu = trace_primary_with_meshes::<&[u8]>(
                         &world,
                         &no_meshes,
                         &[],
@@ -227,8 +227,15 @@ fn cpu_twin_reports_sky_at_the_edge() {
         // The centre ray looking at the north edge ends there: sky with the flag, wall without.
         let cam = camera(room.at(6, 15), [0.5, 0.5, EYE], NORTH, 0.0);
         let (_, g) = shoot(&ctx, &world, RayQuality::High, cam, SkySettings::default(), "twin_centre");
-        let cpu =
-            trace_primary_with_meshes(&world, &no_meshes, &[], cam.cell, cam.pos, pixel_ray(&cam, W / 2, H / 2), 60.0);
+        let cpu = trace_primary_with_meshes::<&[u8]>(
+            &world,
+            &no_meshes,
+            &[],
+            cam.cell,
+            cam.pos,
+            pixel_ray(&cam, W / 2, H / 2),
+            60.0,
+        );
         let s = g.at(W / 2, H / 2);
         let want = if flagged { SURF_SKY } else { SURF_WALL };
         assert_eq!((cpu.surf, s.surf), (want, want), "flagged {flagged}");
@@ -327,7 +334,7 @@ fn portal_back_face_stays_a_wall_on_the_gpu() {
     let (_, g) = shoot(&ctx, &world, RayQuality::High, cam, SkySettings::default(), "portal_back_face");
     let s = g.at(W / 2, H / 2);
     assert_eq!((s.surf, s.cell, s.index), (SURF_WALL, back, 2), "{s:?}");
-    let cpu = trace_primary_with_meshes(
+    let cpu = trace_primary_with_meshes::<&[u8]>(
         &world,
         &MeshGpuFrame::default(),
         &[],

@@ -134,7 +134,7 @@ fn compare(
         for px in 0..W {
             let nx = ((px as f32 + 0.5) / W as f32) * 2.0 - 1.0;
             let s = g.at(px, py);
-            let cpu = trace_primary_with_meshes(
+            let cpu = trace_primary_with_meshes::<&[u8]>(
                 world,
                 &frame,
                 &[],

@@ -17,7 +17,9 @@ use crate::atlas::{
 use crate::bvh::{
     MeshGpuFrame, MeshTilt, append_bvh_to_frame, place_bvh_instance_in_world_tilted, place_view_model_instance,
 };
-use crate::gltf_mesh::{MeshAsset, MeshImportOptions, MeshOrigin, MeshSizing, load_gltf_path_with_report};
+use crate::gltf_mesh::{
+    MeshAsset, MeshImportOptions, MeshOrigin, MeshSizing, TextureSize, TextureSizeKey, load_gltf_path_with_report,
+};
 use crate::materials::{MaterialAssetDef, bake_pbr_texture_maps, builtin_material_defs};
 use crate::mesh_catalog::builtin_mesh_catalog;
 use crate::mesh_texture::{
@@ -49,6 +51,7 @@ use std::collections::HashMap;
 use std::f32::consts::TAU;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// One mesh in `assets/assets.toml`. A hand-written entry needs only `id` (and usually
 /// `target_height`); an empty `category` or `description`, or a missing or non-positive
@@ -61,9 +64,10 @@ use std::path::{Path, PathBuf};
 /// `keep_origin = true` (the authored origin stays the pivot instead of the model being grounded
 /// and centred). See [`MeshManifestEntry::import_options`].
 ///
-/// Optional `texture_size = 1024`: base-colour images larger than 256 on a side stay at
-/// `1024x1024` in the large texture array (see [`LARGE_MESH_TEXTURE_LAYERS`]); without it every
-/// image is reduced to `256x256`.
+/// Optional `texture_size = 256 | 1024 | 2048 | "auto"` (default `256`): largest layer class the
+/// importer gives this mesh's images (`1024` keeps images > 256 in the large array, `2048` keeps
+/// images > 1024 in the huge array, `"auto"` picks 2048 for opaque base colour and normal maps and
+/// 1024 for ORM, emissive and cut-out base colour).
 /// Per-material settings of one mesh in `assets/assets.toml`:
 /// ```toml
 /// [[meshes.materials]]
@@ -155,7 +159,7 @@ pub struct MeshManifestEntry {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep_origin: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub texture_size: Option<u32>,
+    pub texture_size: Option<TextureSizeKey>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub materials: Vec<MeshMaterialKeys>,
     /// Path, relative to the assets directory, of the file the mesh was imported from
@@ -174,13 +178,13 @@ impl MeshManifestEntry {
         } else {
             fallback_height
         };
-        MeshImportOptions::from_keys(self.scale, self.real_scale, height, self.keep_origin)
-            .with_texture_size(self.texture_size.unwrap_or(crate::bvh::MESH_TEX_SIZE))
+        let tex_size = self.texture_size.as_ref().map_or(TextureSize::S256, |k| k.resolve().0);
+        MeshImportOptions::from_keys(self.scale, self.real_scale, height, self.keep_origin).with_texture_size(tex_size)
     }
 
     /// Problems with this entry's import keys (the manifest is read leniently, so they are
     /// warnings): a `scale` that is not a positive number (ignored) and a `texture_size` other
-    /// than 256 or 1024 (below 1024 it means 256, from 1024 up 1024).
+    /// than 256, 1024, 2048 or `"auto"`.
     pub fn import_warnings(&self) -> Vec<String> {
         let mut w = Vec::new();
         if let Some(k) = self.scale
@@ -188,12 +192,10 @@ impl MeshManifestEntry {
         {
             w.push(format!("mesh '{}': scale = {k} is not a positive number and is ignored", self.id));
         }
-        if let Some(s) = self.texture_size
-            && s != crate::bvh::MESH_TEX_SIZE
-            && s != LARGE_MESH_TEX_SIZE
+        if let Some(key) = &self.texture_size
+            && let (_, Some(msg)) = key.resolve()
         {
-            let used = if s >= LARGE_MESH_TEX_SIZE { LARGE_MESH_TEX_SIZE } else { crate::bvh::MESH_TEX_SIZE };
-            w.push(format!("mesh '{}': texture_size = {s} is not 256 or 1024; using {used}", self.id));
+            w.push(format!("mesh '{}': {msg}", self.id));
         }
         for mk in &self.materials {
             for k in mk.unknown.keys() {
@@ -219,7 +221,7 @@ impl MeshManifestEntry {
             _ => None,
         };
         self.keep_origin = options.origin == MeshOrigin::Authored;
-        self.texture_size = options.wants_large_textures().then_some(crate::LARGE_MESH_TEX_SIZE);
+        self.texture_size = TextureSizeKey::from_size(options.texture_size);
     }
 }
 
@@ -403,8 +405,9 @@ pub struct AssetRegistry {
     pub root_dir: Option<PathBuf>,
     meshes: Vec<MeshAsset>,
     mesh_lookup: HashMap<String, usize>,
-    /// GPU mesh texture array layers (each mesh's own layers start at its `tex_base`).
-    pub mesh_textures: Vec<Vec<u8>>,
+    /// GPU mesh texture array layers (each mesh's own layers start at its `tex_base`, shared with
+    /// [`MeshAsset::textures`] via `Arc`).
+    pub mesh_textures: Vec<Arc<[u8]>>,
     pub materials: Vec<MaterialAssetDef>,
     /// Packed `256x256` RGBA8 layers (`3` layers per custom material: albedo, normal, ORM).
     /// A game that empties and refills this list itself must also set to `u32::MAX` the
@@ -434,8 +437,9 @@ pub struct AssetRegistry {
     pub warnings: Vec<String>,
     mesh_textures_revision: u64,
     /// `1024x1024` RGBA8 layers of the large mesh texture array (each mesh's own layers start at
-    /// its `large_tex_base`); at most [`AssetRegistry::large_texture_capacity`] of them.
-    pub large_mesh_textures: Vec<Vec<u8>>,
+    /// its `large_tex_base`, shared with [`MeshAsset::large_textures`] via `Arc`); at most
+    /// [`AssetRegistry::large_texture_capacity`] of them.
+    pub large_mesh_textures: Vec<Arc<[u8]>>,
     large_mesh_textures_revision: u64,
     large_texture_capacity: usize,
     /// Kind of each layer of [`AssetRegistry::mesh_textures`]; may be shorter than the list
@@ -1040,7 +1044,7 @@ impl AssetRegistry {
         if self.mesh_textures.len() >= MAX_MESH_TEXTURE_LAYERS {
             return Err(format!("all {MAX_MESH_TEXTURE_LAYERS} mesh texture layers are in use"));
         }
-        self.mesh_textures.push(rgba);
+        self.mesh_textures.push(Arc::from(rgba));
         self.mesh_textures_revision += 1;
         Ok((self.mesh_textures.len() - 1) as u32)
     }
@@ -1059,7 +1063,7 @@ impl AssetRegistry {
             ));
         }
         if self.large_mesh_textures.len() < self.large_texture_capacity {
-            self.large_mesh_textures.push(rgba);
+            self.large_mesh_textures.push(Arc::from(rgba));
             self.large_mesh_textures_revision += 1;
             return Ok((self.large_mesh_textures.len() - 1) as u32 | MESH_TEX_LARGE_BIT);
         }
@@ -1270,13 +1274,13 @@ impl AssetRegistry {
         let first_small = mesh.textures.len() as u32;
         for (offset, rgba) in moved.iter().enumerate() {
             let kind = large_kinds.get(keep + offset).copied().unwrap_or(crate::MeshLayerKind::Colour);
-            mesh.textures.push(crate::mesh_texture::resample_layer_of_kind(
+            mesh.textures.push(Arc::from(crate::mesh_texture::resample_layer_of_kind(
                 LARGE_MESH_TEX_SIZE,
                 LARGE_MESH_TEX_SIZE,
                 rgba,
                 crate::bvh::MESH_TEX_SIZE,
                 kind,
-            ));
+            )));
         }
         let remap = |word: &mut u32| {
             if is_large_layer(*word) {
@@ -5592,7 +5596,7 @@ mod registry_tests {
         let mut reg = AssetRegistry::builtin_starter();
         reg.add_texture_layer(vec![0u8; MESH_TEX_BYTES]).unwrap();
         // Fill the array up to the cap with placeholder entries (2,048 real layers would be 512 MiB).
-        reg.mesh_textures.resize(MAX_MESH_TEXTURE_LAYERS, Vec::new());
+        reg.mesh_textures.resize(MAX_MESH_TEXTURE_LAYERS, Arc::from(Vec::new()));
         assert!(reg.add_texture_layer(vec![0u8; MESH_TEX_BYTES]).is_err());
         let mut m = textured_quad("one_more", 0);
         m.push_texture(vec![0u8; MESH_TEX_BYTES]).unwrap();

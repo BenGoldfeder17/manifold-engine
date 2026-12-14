@@ -701,7 +701,7 @@ fn alpha_cutout_shadow_uses_level_zero() {
 fn walk_matches_cpu_twin() {
     for id in [FixtureId::Portals, FixtureId::Meshes] {
         let f = fixture(id);
-        let small: Vec<&[u8]> = f.registry.mesh_textures.iter().map(Vec::as_slice).collect();
+        let small: Vec<&[u8]> = f.registry.mesh_textures.iter().map(AsRef::as_ref).collect();
         let mut scene = RefScene::new(&f.world).with_all_materials(RefConstMaterial::lambert(0.5));
         if !f.meshes.instances.is_empty() {
             scene.meshes = Some(RefMeshes::from_frame(&f.meshes));
@@ -872,8 +872,8 @@ fn bad_input_is_rejected() {
 fn fixtures_render_without_nonfinite_values() {
     for id in ALL_FIXTURES {
         let f = fixture(id);
-        let small: Vec<&[u8]> = f.registry.mesh_textures.iter().map(Vec::as_slice).collect();
-        let large: Vec<&[u8]> = f.registry.large_mesh_textures.iter().map(Vec::as_slice).collect();
+        let small: Vec<&[u8]> = f.registry.mesh_textures.iter().map(AsRef::as_ref).collect();
+        let large: Vec<&[u8]> = f.registry.large_mesh_textures.iter().map(AsRef::as_ref).collect();
         let mut scene = RefScene::new(&f.world).with_all_materials(RefConstMaterial::lambert(0.5));
         if !f.meshes.instances.is_empty() {
             scene.meshes = Some(RefMeshes::from_frame(&f.meshes));
@@ -908,8 +908,8 @@ fn reference_throughput() {
     let out_dir = std::env::var("MANIFOLD_R74A_OUT").ok();
     for id in [FixtureId::CourtyardSun, FixtureId::Meshes, FixtureId::Portals] {
         let f = fixture(id);
-        let small: Vec<&[u8]> = f.registry.mesh_textures.iter().map(Vec::as_slice).collect();
-        let large: Vec<&[u8]> = f.registry.large_mesh_textures.iter().map(Vec::as_slice).collect();
+        let small: Vec<&[u8]> = f.registry.mesh_textures.iter().map(AsRef::as_ref).collect();
+        let large: Vec<&[u8]> = f.registry.large_mesh_textures.iter().map(AsRef::as_ref).collect();
         let mut scene = RefScene::new(&f.world).with_all_materials(RefConstMaterial::lambert(0.5));
         if !f.meshes.instances.is_empty() {
             scene.meshes = Some(RefMeshes::from_frame(&f.meshes));

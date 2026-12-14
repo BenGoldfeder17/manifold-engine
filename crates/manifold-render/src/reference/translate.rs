@@ -164,8 +164,8 @@ pub fn ref_sun_from_settings(sky: &SkySettings) -> Option<RefSun> {
 /// Borrow the mesh texture layers from an [`AssetRegistry`] as [`RefTextures`].
 pub fn ref_textures_from_registry(reg: &AssetRegistry) -> RefTextures<'_> {
     RefTextures {
-        small: reg.mesh_textures.iter().map(Vec::as_slice).collect(),
-        large: reg.large_mesh_textures.iter().map(Vec::as_slice).collect(),
+        small: reg.mesh_textures.iter().map(AsRef::as_ref).collect(),
+        large: reg.large_mesh_textures.iter().map(AsRef::as_ref).collect(),
         huge: Vec::new(),
     }
 }

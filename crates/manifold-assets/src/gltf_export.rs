@@ -569,7 +569,7 @@ mod tests {
             match (x.tex_layer, y.tex_layer) {
                 (NO_MESH_TEX, NO_MESH_TEX) => {}
                 (la, lb) => {
-                    fn content(m: &MeshAsset, l: u32) -> &Vec<u8> {
+                    fn content(m: &MeshAsset, l: u32) -> &[u8] {
                         if is_large_layer(l) {
                             &m.large_textures[((l & !MESH_TEX_LARGE_BIT) - m.large_tex_base) as usize]
                         } else {
@@ -716,7 +716,7 @@ mod tests {
             m.nodes,
             m.parts,
             m.animations,
-            m.textures,
+            m.textures.iter().map(|t| t.to_vec()).collect(),
             options,
         )
     }
@@ -770,7 +770,7 @@ mod tests {
             m.nodes,
             m.parts,
             m.animations,
-            m.textures,
+            m.textures.iter().map(|t| t.to_vec()).collect(),
             MeshImportOptions::target_height(0.9).with_texture_size(1024),
         )
         .with_large_textures(vec![large]);

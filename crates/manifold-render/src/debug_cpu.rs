@@ -162,11 +162,11 @@ pub struct CpuPrimaryHit {
 /// large-textured triangles. Layers are taken at full size: on a device that stores large layers
 /// reduced (`Renderer::large_mesh_texture_size() < LARGE_MESH_TEX_SIZE`) cut-out edges may differ.
 #[allow(clippy::too_many_arguments)]
-pub fn trace_primary_with_mesh_layers(
+pub fn trace_primary_with_mesh_layers<L: AsRef<[u8]>>(
     world: &World,
     frame: &MeshGpuFrame,
-    textures: &[Vec<u8>],
-    large: &[Vec<u8>],
+    textures: &[L],
+    large: &[L],
     cell: CellId,
     o: [f32; 3],
     d: [f32; 3],
@@ -276,16 +276,17 @@ pub fn trace_primary_with_mesh_layers(
 /// array (for alpha cutouts; `&[]` tests base alpha only). Open world boundaries
 /// (`flag::OPEN_BOUNDARY`) follow `march`: no slab on an unlinked `Wall` edge on the world's edge,
 /// sky (`12`) where the ray leaves through one (`open_boundary_edge`).
-pub fn trace_primary_with_meshes(
+pub fn trace_primary_with_meshes<L: AsRef<[u8]>>(
     world: &World,
     frame: &MeshGpuFrame,
-    textures: &[Vec<u8>],
+    textures: &[L],
     cell: CellId,
     o: [f32; 3],
     d: [f32; 3],
     t_max: f32,
 ) -> CpuPrimaryHit {
-    trace_primary_with_mesh_layers(world, frame, textures, &[], cell, o, d, t_max)
+    let empty: &[L] = &[];
+    trace_primary_with_mesh_layers(world, frame, textures, empty, cell, o, d, t_max)
 }
 
 fn draw_line(img: &mut AtlasImage, mut x0: i32, mut y0: i32, x1: i32, y1: i32, col: [u8; 4]) {

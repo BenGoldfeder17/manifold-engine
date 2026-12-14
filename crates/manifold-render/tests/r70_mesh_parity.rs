@@ -135,8 +135,9 @@ fn layers_variant_equals_the_old_twin_without_textures() {
         for px in 0..20u32 {
             let nx = ((px as f32 + 0.5) / 20.0) * 2.0 - 1.0;
             let dir = cam.ray(nx, ny, 1.0);
-            let old = trace_primary_with_meshes(&world, &frame, &[], cam.cell, cam.pos, dir, PARITY_RANGE);
-            let new = trace_primary_with_mesh_layers(&world, &frame, &[], &[], cam.cell, cam.pos, dir, PARITY_RANGE);
+            let old = trace_primary_with_meshes::<&[u8]>(&world, &frame, &[], cam.cell, cam.pos, dir, PARITY_RANGE);
+            let new =
+                trace_primary_with_mesh_layers::<&[u8]>(&world, &frame, &[], &[], cam.cell, cam.pos, dir, PARITY_RANGE);
             assert_eq!(new, old, "ray ({px}, {py}) differed");
             if new.surf == GBufferSample::SURF_MESH {
                 mesh_hits += 1;
@@ -173,8 +174,15 @@ fn large_layer_cut_out_is_seen_by_the_layers_twin() {
 
     // Left half of the quad (u = 0.25 -> alpha 0): old twin ignores large textures and hits it;
     // the layers twin sees the cut-out and passes through to the wall behind.
-    let transparent_hit_old =
-        trace_primary_with_meshes(&world, &frame, &[], room.at(0, 1), [0.5, 0.75, 0.5], [1.0, 0.0, 0.0], PARITY_RANGE);
+    let transparent_hit_old = trace_primary_with_meshes::<&[u8]>(
+        &world,
+        &frame,
+        &[],
+        room.at(0, 1),
+        [0.5, 0.75, 0.5],
+        [1.0, 0.0, 0.0],
+        PARITY_RANGE,
+    );
     let transparent_hit_new = trace_primary_with_mesh_layers(
         &world,
         &frame,

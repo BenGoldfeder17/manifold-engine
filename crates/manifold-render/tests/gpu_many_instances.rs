@@ -195,7 +195,7 @@ fn check(ctx: &GpuContext, name: &str, world: &World, placements: &[MeshPlacemen
             if let Some(k) = gpu_owner {
                 visible[k] += 1;
             }
-            let cpu = trace_primary_with_meshes(
+            let cpu = trace_primary_with_meshes::<&[u8]>(
                 world,
                 &frame,
                 &[],
@@ -219,8 +219,8 @@ fn check(ctx: &GpuContext, name: &str, world: &World, placements: &[MeshPlacemen
                     let d = [sun[0] + jx, sun[1] + jy, sun[2]];
                     let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
                     let d = d.map(|v| v / l);
-                    let sky = trace_primary_with_meshes(world, &MeshGpuFrame::new(), &[], s.cell, o, d, 24.0);
-                    let h = trace_primary_with_meshes(world, &frame, &[], s.cell, o, d, 24.0);
+                    let sky = trace_primary_with_meshes::<&[u8]>(world, &MeshGpuFrame::new(), &[], s.cell, o, d, 24.0);
+                    let h = trace_primary_with_meshes::<&[u8]>(world, &frame, &[], s.cell, o, d, 24.0);
                     let who = h.mesh.map(|m| owners[m.inst_idx as usize]);
                     if owner.is_none() && who.is_some() {
                         owner = who;

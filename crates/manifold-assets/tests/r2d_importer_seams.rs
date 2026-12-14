@@ -60,7 +60,17 @@ fn digest_result(res: &Result<MeshAsset, String>) -> u64 {
             fnv_tag(&mut h, "nodes", format!("{:?}", asset.nodes).as_bytes());
             fnv_tag(&mut h, "roots", format!("{:?}", asset.roots).as_bytes());
             fnv_tag(&mut h, "animations", format!("{:?}", asset.animations).as_bytes());
-            fnv_tag(&mut h, "import", format!("{:?}", asset.import).as_bytes());
+            fnv_tag(
+                &mut h,
+                "import",
+                format!(
+                    "MeshImportOptions {{ sizing: {:?}, origin: {:?}, texture_size: {} }}",
+                    asset.import.sizing,
+                    asset.import.origin,
+                    asset.import.texture_size.max_side()
+                )
+                .as_bytes(),
+            );
             fnv_tag(&mut h, "norm_offset", format!("{:?}", asset.norm_offset).as_bytes());
             fnv_tag(&mut h, "norm_scale", format!("{:?}", asset.norm_scale).as_bytes());
             fnv_tag(&mut h, "target_height", format!("{:?}", asset.target_height).as_bytes());

@@ -54,6 +54,7 @@ use crate::vertex_colour_bake::{BakeRefusal, bake_vertex_colours};
 use gltf::mesh::Mode;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Arc;
 
 /// Resource limits applied while importing a glTF file.
 #[derive(Clone, Copy, Debug)]
@@ -215,7 +216,7 @@ pub fn load_gltf_from_bytes(
     let mut asset = load_gltf_bytes(id, bytes, target_height)?;
     asset.tex_base = textures.len() as u32;
     asset.rest_bvh = asset.compute_rest_bvh();
-    textures.extend(asset.textures.iter().cloned());
+    textures.extend(asset.textures.iter().map(|t| t.to_vec()));
     Ok(asset)
 }
 
@@ -230,7 +231,7 @@ pub fn load_gltf_from_path(
     let mut asset = load_gltf_path(id, path, target_height)?;
     asset.tex_base = textures.len() as u32;
     asset.rest_bvh = asset.compute_rest_bvh();
-    textures.extend(asset.textures.iter().cloned());
+    textures.extend(asset.textures.iter().map(|t| t.to_vec()));
     Ok(asset)
 }
 
@@ -1837,10 +1838,10 @@ fn finish_materials(cx: &mut ImportCx<'_>, materials: &ImportedMaterials, asset:
             (cx.options.wants_large_textures(), None)
         } else if is_large_layer(base_word) {
             let idx = (base_word & !MESH_TEX_LARGE_BIT) as usize;
-            (true, asset.large_textures.get(idx).map(Vec::as_slice))
+            (true, asset.large_textures.get(idx).map(AsRef::as_ref))
         } else {
             let idx = base_word as usize;
-            (false, asset.textures.get(idx).map(Vec::as_slice))
+            (false, asset.textures.get(idx).map(AsRef::as_ref))
         };
         let side = if is_large { LARGE_MESH_TEX_SIZE } else { MESH_TEX_SIZE };
 
@@ -1852,11 +1853,11 @@ fn finish_materials(cx: &mut ImportCx<'_>, materials: &ImportedMaterials, asset:
             Ok(layer_data) => {
                 let new_word = if is_large {
                     let idx = asset.large_textures.len() as u32 | MESH_TEX_LARGE_BIT;
-                    asset.large_textures.push(layer_data);
+                    asset.large_textures.push(Arc::from(layer_data));
                     idx
                 } else {
                     let idx = asset.textures.len() as u32;
-                    asset.textures.push(layer_data);
+                    asset.textures.push(Arc::from(layer_data));
                     idx
                 };
                 for st in &mut part.tris {

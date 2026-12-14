@@ -1169,15 +1169,15 @@ impl Renderer {
     /// layers treated as [`manifold_assets::MeshLayerKind::Colour`]). Layers past the device's
     /// `max_texture_array_layers` are dropped with a warning; triangles using them render
     /// untextured.
-    pub fn upload_mesh_textures(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, layers: &[Vec<u8>]) {
+    pub fn upload_mesh_textures<L: AsRef<[u8]>>(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, layers: &[L]) {
         self.upload_mesh_textures_with_kinds(device, queue, layers, &[]);
     }
 
-    fn upload_mesh_textures_with_kinds(
+    fn upload_mesh_textures_with_kinds<L: AsRef<[u8]>>(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        layers: &[Vec<u8>],
+        layers: &[L],
         kinds: &[manifold_assets::MeshLayerKind],
     ) {
         let keep = self.mesh_layers_that_fit(device, layers.len());
@@ -1322,15 +1322,15 @@ impl Renderer {
     /// device limit): the layers already uploaded are copied on the GPU with their mips and only
     /// the new layers are built on the CPU, so they are not read again from `layers`. Use
     /// [`Renderer::upload_mesh_textures`] for an unrelated set.
-    pub fn append_mesh_textures(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, layers: &[Vec<u8>]) {
+    pub fn append_mesh_textures<L: AsRef<[u8]>>(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, layers: &[L]) {
         self.append_mesh_textures_with_kinds(device, queue, layers, &[]);
     }
 
-    fn append_mesh_textures_with_kinds(
+    fn append_mesh_textures_with_kinds<L: AsRef<[u8]>>(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        layers: &[Vec<u8>],
+        layers: &[L],
         kinds: &[manifold_assets::MeshLayerKind],
     ) {
         let keep = self.mesh_layers_that_fit(device, layers.len());
@@ -1402,11 +1402,11 @@ impl Renderer {
         keep
     }
 
-    fn realloc_mesh_textures(
+    fn realloc_mesh_textures<L: AsRef<[u8]>>(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        layers: &[Vec<u8>],
+        layers: &[L],
         kinds: &[manifold_assets::MeshLayerKind],
         capacity: usize,
     ) {
@@ -1444,20 +1444,20 @@ impl Renderer {
     /// [`manifold_assets::LARGE_MESH_TEXTURE_LAYERS`] (or the device's array limit) are dropped
     /// and render untextured. Returns a warning (also printed) when layers were reduced or
     /// dropped.
-    pub fn upload_large_mesh_textures(
+    pub fn upload_large_mesh_textures<L: AsRef<[u8]>>(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        layers: &[Vec<u8>],
+        layers: &[L],
     ) -> Option<String> {
         self.upload_large_mesh_textures_with_kinds(device, queue, layers, &[])
     }
 
-    fn upload_large_mesh_textures_with_kinds(
+    fn upload_large_mesh_textures_with_kinds<L: AsRef<[u8]>>(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        layers: &[Vec<u8>],
+        layers: &[L],
         kinds: &[manifold_assets::MeshLayerKind],
     ) -> Option<String> {
         let keep = self.large_layers_that_fit(device, layers.len());
@@ -1469,20 +1469,20 @@ impl Renderer {
     /// layers uploaded before, unchanged), growing the array by a quarter when it is full (old
     /// layers copied on the GPU, as in [`Renderer::append_mesh_textures`]). Same
     /// warnings as [`Renderer::upload_large_mesh_textures`], given when new layers arrive.
-    pub fn append_large_mesh_textures(
+    pub fn append_large_mesh_textures<L: AsRef<[u8]>>(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        layers: &[Vec<u8>],
+        layers: &[L],
     ) -> Option<String> {
         self.append_large_mesh_textures_with_kinds(device, queue, layers, &[])
     }
 
-    fn append_large_mesh_textures_with_kinds(
+    fn append_large_mesh_textures_with_kinds<L: AsRef<[u8]>>(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        layers: &[Vec<u8>],
+        layers: &[L],
         kinds: &[manifold_assets::MeshLayerKind],
     ) -> Option<String> {
         let keep = self.large_layers_that_fit(device, layers.len());
@@ -1560,11 +1560,11 @@ impl Renderer {
         requested.min(manifold_assets::LARGE_MESH_TEXTURE_LAYERS).min(device.limits().max_texture_array_layers as usize)
     }
 
-    fn realloc_large_textures(
+    fn realloc_large_textures<L: AsRef<[u8]>>(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        layers: &[Vec<u8>],
+        layers: &[L],
         kinds: &[manifold_assets::MeshLayerKind],
         capacity: usize,
     ) {
@@ -2294,13 +2294,13 @@ impl Renderer {
     /// same texture layers to this renderer first. A frame larger than the device's buffers is
     /// trimmed by the renderer (`dropped_mesh_instances() > 0`) and then disagrees on the dropped
     /// instances: check that count.
-    pub fn check_cpu_gpu_parity_with_meshes(
+    pub fn check_cpu_gpu_parity_with_meshes<L: AsRef<[u8]>>(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         world: &World,
         camera: Camera,
-        meshes: &ParityMeshes<'_>,
+        meshes: &ParityMeshes<'_, L>,
         range: f32,
     ) -> ParityReport {
         let saved_mode = self.config.upscale_mode;
@@ -2383,12 +2383,12 @@ pub struct ParityReport {
 /// A mesh frame and the texture layers its triangles index, for
 /// [`Renderer::check_cpu_gpu_parity_with_meshes`].
 #[derive(Clone, Copy, Debug)]
-pub struct ParityMeshes<'a> {
+pub struct ParityMeshes<'a, L: AsRef<[u8]> = std::sync::Arc<[u8]>> {
     pub frame: &'a MeshGpuFrame,
     /// `AssetRegistry::mesh_textures` (also uploaded with `upload_mesh_textures`).
-    pub textures: &'a [Vec<u8>],
+    pub textures: &'a [L],
     /// `AssetRegistry::large_mesh_textures` (also uploaded with `upload_large_mesh_textures`).
-    pub large_textures: &'a [Vec<u8>],
+    pub large_textures: &'a [L],
 }
 
 /// Why one pixel of a parity check disagrees: the first check, in this order, that fails.
@@ -2973,10 +2973,10 @@ fn kinds_slice(kinds: &[manifold_assets::MeshLayerKind], from: usize, to: usize)
 /// `layer_mip_chain`, normal layers average and renormalise vectors storing Toksvig length in
 /// alpha, and data layers average bytes unweighted. A layer whose byte size is not `size`² RGBA8
 /// is written white instead of failing validation.
-fn write_mipped_layers(
+fn write_mipped_layers<L: AsRef<[u8]>>(
     queue: &wgpu::Queue,
     tex: &wgpu::Texture,
-    layers: &[Vec<u8>],
+    layers: &[L],
     kinds: &[manifold_assets::MeshLayerKind],
     first: u32,
     size: u32,
@@ -2986,6 +2986,7 @@ fn write_mipped_layers(
     let white = vec![255u8; layer_bytes];
     for (i, layer) in layers.iter().enumerate() {
         let z = first + i as u32;
+        let layer = layer.as_ref();
         let (data, kind): (&[u8], manifold_assets::MeshLayerKind) = if layer.len() == layer_bytes {
             (layer, kinds.get(i).copied().unwrap_or(manifold_assets::MeshLayerKind::Colour))
         } else {
@@ -3073,29 +3074,28 @@ pub fn large_mesh_texture_size_for(limits: &wgpu::Limits) -> u32 {
 
 /// `layers` (`1024x1024`) as stored at side `size`: below 1024 each layer is reduced according to
 /// its [`manifold_assets::MeshLayerKind`] (`reduce_large_layer_of_kind`).
-fn stored_large_layers<'a>(
-    layers: &'a [Vec<u8>],
+fn stored_large_layers<'a, L: AsRef<[u8]>>(
+    layers: &'a [L],
     kinds: &[manifold_assets::MeshLayerKind],
     size: u32,
-) -> std::borrow::Cow<'a, [Vec<u8>]> {
+) -> Vec<std::borrow::Cow<'a, [u8]>> {
     let large = manifold_assets::LARGE_MESH_TEX_SIZE;
     if size >= large {
-        return std::borrow::Cow::Borrowed(layers);
+        return layers.iter().map(|l| std::borrow::Cow::Borrowed(l.as_ref())).collect();
     }
-    std::borrow::Cow::Owned(
-        layers
-            .iter()
-            .enumerate()
-            .map(|(i, l)| {
-                if l.len() == manifold_assets::LARGE_MESH_TEX_BYTES {
-                    let kind = kinds.get(i).copied().unwrap_or(manifold_assets::MeshLayerKind::Colour);
-                    manifold_assets::mesh_texture::reduce_large_layer_of_kind(l, size, kind)
-                } else {
-                    l.clone() // wrong size: written white by `write_mipped_layers`, with a warning
-                }
-            })
-            .collect(),
-    )
+    layers
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let bytes = l.as_ref();
+            if bytes.len() == manifold_assets::LARGE_MESH_TEX_BYTES {
+                let kind = kinds.get(i).copied().unwrap_or(manifold_assets::MeshLayerKind::Colour);
+                std::borrow::Cow::Owned(manifold_assets::mesh_texture::reduce_large_layer_of_kind(bytes, size, kind))
+            } else {
+                std::borrow::Cow::Borrowed(bytes) // wrong size: written white by `write_mipped_layers`, with a warning
+            }
+        })
+        .collect()
 }
 
 /// The placeholder large array: one white 1x1 layer (no large layers uploaded).

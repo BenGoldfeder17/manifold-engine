@@ -1484,13 +1484,14 @@ pub struct CpuMeshHit {
 /// Alpha of a triangle at barycentrics `(u, v)`: base-colour alpha times the texel alpha of its
 /// texture layer (`textures` = the GPU texture array, indexed by absolute layer), sampled like
 /// `mesh_tri_alpha` in `march.wgsl`: wrapped UV, nearest texel.
-pub fn tri_alpha(tri: &GpuMeshTri, textures: &[Vec<u8>], u: f32, v: f32) -> f32 {
-    tri_alpha_layers(tri, textures, &[], u, v)
+pub fn tri_alpha<L: AsRef<[u8]>>(tri: &GpuMeshTri, textures: &[L], u: f32, v: f32) -> f32 {
+    let empty: &[L] = &[];
+    tri_alpha_layers(tri, textures, empty, u, v)
 }
 
 /// Like [`tri_alpha`] with both texture arrays: `textures` (`256x256` layers) and `large`
 /// (`1024x1024` layers, for a `tex_layer` with [`crate::mesh_texture::MESH_TEX_LARGE_BIT`]).
-pub fn tri_alpha_layers(tri: &GpuMeshTri, textures: &[Vec<u8>], large: &[Vec<u8>], u: f32, v: f32) -> f32 {
+pub fn tri_alpha_layers<L: AsRef<[u8]>>(tri: &GpuMeshTri, textures: &[L], large: &[L], u: f32, v: f32) -> f32 {
     tri_alpha_layers_stored(tri, textures, large, crate::mesh_texture::LARGE_MESH_TEX_SIZE, u, v)
 }
 
@@ -1498,16 +1499,18 @@ pub fn tri_alpha_layers(tri: &GpuMeshTri, textures: &[Vec<u8>], large: &[Vec<u8>
 /// (`manifold_render::Renderer::large_mesh_texture_size`: 256 on a baseline-limits device). A
 /// reduced layer's alpha is that of the level-0 texel under each stored texel's centre (see
 /// [`crate::mesh_texture::reduce_large_layer`]), so this agrees with that device's cutouts.
-pub fn tri_alpha_layers_stored(
+pub fn tri_alpha_layers_stored<L: AsRef<[u8]>>(
     tri: &GpuMeshTri,
-    textures: &[Vec<u8>],
-    large: &[Vec<u8>],
+    textures: &[L],
+    large: &[L],
     large_size: u32,
     u: f32,
     v: f32,
 ) -> f32 {
     if crate::mesh_texture::is_large_layer(tri.tex_layer) && large_size < crate::mesh_texture::LARGE_MESH_TEX_SIZE {
-        let Some(layer) = large.get((tri.tex_layer & !crate::mesh_texture::MESH_TEX_LARGE_BIT) as usize) else {
+        let Some(layer) =
+            large.get((tri.tex_layer & !crate::mesh_texture::MESH_TEX_LARGE_BIT) as usize).map(AsRef::as_ref)
+        else {
             return unpack_rgba8(tri.rgba)[3];
         };
         let uv = tri.uv_at(u, v);
@@ -1524,9 +1527,9 @@ pub fn tri_alpha_layers_stored(
     let base = unpack_rgba8(tri.rgba)[3];
     let (layer, size) = if crate::mesh_texture::is_large_layer(tri.tex_layer) {
         let i = tri.tex_layer & !crate::mesh_texture::MESH_TEX_LARGE_BIT;
-        (large.get(i as usize), crate::mesh_texture::LARGE_MESH_TEX_SIZE)
+        (large.get(i as usize).map(AsRef::as_ref), crate::mesh_texture::LARGE_MESH_TEX_SIZE)
     } else {
-        (textures.get(tri.tex_layer as usize), MESH_TEX_SIZE)
+        (textures.get(tri.tex_layer as usize).map(AsRef::as_ref), MESH_TEX_SIZE)
     };
     let Some(layer) = layer else {
         return base;
@@ -1550,31 +1553,33 @@ pub fn cpu_ray_mesh_in_cell(
     ray_d: [f32; 3],
     t_max: f32,
 ) -> Option<CpuMeshHit> {
-    cpu_ray_mesh_in_cell_textured(frame, &[], cell, ray_o, ray_d, t_max)
+    let empty: &[&[u8]] = &[];
+    cpu_ray_mesh_in_cell_textured(frame, empty, cell, ray_o, ray_d, t_max)
 }
 
 /// CPU twin of the GPU mesh traversal, including alpha cutouts against `textures` (the mesh
 /// texture array, indexed by absolute layer) and smooth-normal interpolation. View-model
 /// instances ([`INST_FLAG_VIEWMODEL`]) are skipped, as every GPU ray but the camera's own
 /// primary-ray test skips them; see [`cpu_ray_view_model`].
-pub fn cpu_ray_mesh_in_cell_textured(
+pub fn cpu_ray_mesh_in_cell_textured<L: AsRef<[u8]>>(
     frame: &MeshGpuFrame,
-    textures: &[Vec<u8>],
+    textures: &[L],
     cell: CellId,
     ray_o: [f32; 3],
     ray_d: [f32; 3],
     t_max: f32,
 ) -> Option<CpuMeshHit> {
-    cpu_ray_mesh_in_cell_layers(frame, textures, &[], cell, ray_o, ray_d, t_max)
+    let empty: &[L] = &[];
+    cpu_ray_mesh_in_cell_layers(frame, textures, empty, cell, ray_o, ray_d, t_max)
 }
 
 /// Like [`cpu_ray_mesh_in_cell_textured`] with the large texture array too (`large`, indexed
 /// by the bits under [`crate::mesh_texture::MESH_TEX_LARGE_BIT`]), see [`tri_alpha_layers`].
 /// View-model instances are skipped, as in [`cpu_ray_mesh_in_cell_textured`].
-pub fn cpu_ray_mesh_in_cell_layers(
+pub fn cpu_ray_mesh_in_cell_layers<L: AsRef<[u8]>>(
     frame: &MeshGpuFrame,
-    textures: &[Vec<u8>],
-    large: &[Vec<u8>],
+    textures: &[L],
+    large: &[L],
     cell: CellId,
     ray_o: [f32; 3],
     ray_d: [f32; 3],
@@ -1588,22 +1593,23 @@ pub fn cpu_ray_mesh_in_cell_layers(
 /// CPU twin of the G-buffer's view-model test: the nearest hit on a view-model instance of
 /// `cell` (the camera's cell) within [`VIEW_MODEL_REACH`] of the eye `ray_o`, ignoring walls and
 /// everything else in the world. A primary ray that gets `Some` here ends at that hit.
-pub fn cpu_ray_view_model(
+pub fn cpu_ray_view_model<L: AsRef<[u8]>>(
     frame: &MeshGpuFrame,
-    textures: &[Vec<u8>],
+    textures: &[L],
     cell: CellId,
     ray_o: [f32; 3],
     ray_d: [f32; 3],
 ) -> Option<CpuMeshHit> {
-    cpu_ray_view_model_layers(frame, textures, &[], cell, ray_o, ray_d)
+    let empty: &[L] = &[];
+    cpu_ray_view_model_layers(frame, textures, empty, cell, ray_o, ray_d)
 }
 
 /// Like [`cpu_ray_view_model`] with the large texture array too (`large`, indexed by the bits
 /// under [`crate::mesh_texture::MESH_TEX_LARGE_BIT`]), see [`tri_alpha_layers`].
-pub fn cpu_ray_view_model_layers(
+pub fn cpu_ray_view_model_layers<L: AsRef<[u8]>>(
     frame: &MeshGpuFrame,
-    textures: &[Vec<u8>],
-    large: &[Vec<u8>],
+    textures: &[L],
+    large: &[L],
     cell: CellId,
     ray_o: [f32; 3],
     ray_d: [f32; 3],
@@ -1613,10 +1619,10 @@ pub fn cpu_ray_view_model_layers(
     })
 }
 
-fn cpu_ray_instances(
+fn cpu_ray_instances<L: AsRef<[u8]>>(
     frame: &MeshGpuFrame,
-    textures: &[Vec<u8>],
-    large: &[Vec<u8>],
+    textures: &[L],
+    large: &[L],
     ray_o: [f32; 3],
     ray_d: [f32; 3],
     t_max: f32,
@@ -2351,12 +2357,13 @@ mod tests {
         assert!(ordinary.instances.len() >= 2);
 
         let (o, d) = ([0.5, 0.5, 0.7], [1.0, 0.0, 0.0]);
+        let no_tex: &[&[u8]] = &[];
         assert!(cpu_ray_mesh_in_cell(&frame, cell, o, d, 10.0).is_none(), "the world tracer must skip view models");
-        let hit = cpu_ray_view_model(&frame, &[], cell, o, d).expect("view model within reach");
+        let hit = cpu_ray_view_model(&frame, no_tex, cell, o, d).expect("view model within reach");
         assert!((hit.t - 0.6).abs() < 1e-4);
-        assert!(cpu_ray_view_model(&frame, &[], cell + 1, o, d).is_none(), "only the camera's cell");
+        assert!(cpu_ray_view_model(&frame, no_tex, cell + 1, o, d).is_none(), "only the camera's cell");
         // Beyond the reach it is not drawn.
-        assert!(cpu_ray_view_model(&frame, &[], cell, [1.1 - VIEW_MODEL_REACH - 0.01, 0.5, 0.7], d).is_none());
+        assert!(cpu_ray_view_model(&frame, no_tex, cell, [1.1 - VIEW_MODEL_REACH - 0.01, 0.5, 0.7], d).is_none());
     }
 
     #[test]
@@ -2403,9 +2410,10 @@ mod tests {
         );
         let d = [1.0, 0.0, 0.0];
         let at = |y: f32| [0.5, y, 0.5];
+        let no_tex: &[&[u8]] = &[];
         // Without the large array only the base alpha counts: both halves are hit.
-        assert!(cpu_ray_view_model(&frame, &[], cell, at(0.25), d).is_some());
-        assert!(cpu_ray_view_model(&frame, &[], cell, at(0.75), d).is_some());
+        assert!(cpu_ray_view_model(&frame, no_tex, cell, at(0.25), d).is_some());
+        assert!(cpu_ray_view_model(&frame, no_tex, cell, at(0.75), d).is_some());
         // With it the transparent half is cut out, as on the GPU.
         assert!(
             cpu_ray_view_model_layers(&frame, &[], &large, cell, at(0.25), d).is_none(),

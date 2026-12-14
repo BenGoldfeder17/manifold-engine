@@ -130,7 +130,7 @@ fn view_model_in_a_mirrored_chart_looks_the_same_on_screen() {
             for x in 0..160 {
                 let nx = ((x as f32 + 0.5) / 160.0) * 2.0 - 1.0;
                 let ny = 1.0 - ((py as f32 + 0.5) / 90.0) * 2.0;
-                let h = manifold_render::trace_primary_with_meshes(
+                let h = manifold_render::trace_primary_with_meshes::<&[u8]>(
                     &world,
                     &frame,
                     &[],

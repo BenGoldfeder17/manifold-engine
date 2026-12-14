@@ -75,7 +75,7 @@ fn large_layers_fill_their_own_array_and_overflow_to_256_with_a_warning() {
     assert!(reg.large_mesh_textures_revision() > large_rev && reg.mesh_textures_revision() > small_rev);
     assert!(reg.warnings.iter().any(|w| w.contains("three") && w.contains("256x256")), "{:?}", reg.warnings);
     let reduced = &reg.mesh_textures[small_before];
-    assert_eq!(reduced, &resample_rgba_box(1024, 1024, &pics[2], 256));
+    assert_eq!(&**reduced, resample_rgba_box(1024, 1024, &pics[2], 256).as_slice());
     assert_eq!(&reduced[..4], &[160, 0, 0, 255]);
 
     // The GPU triangles name the right array and layer.
@@ -162,7 +162,7 @@ fn texture_size_1024_is_opt_in_per_mesh_in_the_manifest_and_in_recipes() {
     );
     let big = reg.mesh("poster_big").unwrap();
     assert_eq!((big.textures.len(), big.large_textures.len()), (0, 1));
-    assert_eq!(big.import.texture_size, 1024);
+    assert_eq!(big.import.texture_size, manifold_assets::TextureSize::S1024);
     let small = reg.mesh("poster_small").unwrap();
     assert_eq!((small.textures.len(), small.large_textures.len()), (1, 0));
     assert_eq!(reg.large_mesh_textures.len(), 1);
@@ -196,7 +196,7 @@ texture = "textures/icon.png"
     assert_eq!(&asset.large_textures[0][..4], &[30, 200, 90, 255]);
     let manifest = manifold_assets::catalog_io::read_manifest(&d).unwrap().unwrap();
     let e = manifest.meshes.iter().find(|e| e.id == "framed_photo").unwrap();
-    assert_eq!(e.texture_size, Some(1024));
+    assert_eq!(e.texture_size, Some(manifold_assets::TextureSizeKey::Side(1024)));
     // The registry compiles the recipe again on load: still one large layer.
     let reg = AssetRegistry::load_from_dir(&d);
     let m = reg.mesh("framed_photo").unwrap();

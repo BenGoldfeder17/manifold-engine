@@ -636,11 +636,10 @@ pub struct MeshRecipe {
     /// Must be `true` for a recipe whose id is a built-in mesh (it then replaces that mesh).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub replace_builtin: bool,
-    /// `1024`: part textures larger than 256 on a side stay at `1024x1024` in the large texture
-    /// array instead of being resampled to `256x256` (the default, also `256`); any other value
-    /// is an error.
+    /// Largest texture layer class for part textures: `256` (default), `1024`, `2048`, or `"auto"`;
+    /// any other value is an error.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub texture_size: Option<u32>,
+    pub texture_size: Option<crate::gltf_mesh::TextureSizeKey>,
     #[serde(default)]
     pub nodes: Vec<MeshNodeRecipe>,
     #[serde(default)]
@@ -718,12 +717,13 @@ impl MeshRecipe {
         if self.parts.is_empty() {
             return Err(format!("mesh recipe '{slug}' must define at least one [[parts]] entry"));
         }
-        if let Some(s) = self.texture_size
-            && s != crate::bvh::MESH_TEX_SIZE
-            && s != crate::mesh_texture::LARGE_MESH_TEX_SIZE
-        {
-            return Err(format!("mesh recipe '{slug}': texture_size must be 256 or 1024, got {s}"));
-        }
+        let tex_size = match &self.texture_size {
+            None => crate::gltf_mesh::TextureSize::S256,
+            Some(key) => match key.resolve() {
+                (sz, None) => sz,
+                (_, Some(msg)) => return Err(format!("mesh recipe '{slug}': {msg}")),
+            },
+        };
         if let Some(k) = self.scale
             && !(k.is_finite() && k > 0.0)
         {
@@ -834,7 +834,7 @@ impl MeshRecipe {
         let mut texture_paths: Vec<PathBuf> = Vec::new();
         // Layer value of each entry of `texture_paths` (large layers carry MESH_TEX_LARGE_BIT).
         let mut path_layers: Vec<u32> = Vec::new();
-        let large_wanted = self.texture_size.is_some_and(|s| s >= crate::mesh_texture::LARGE_MESH_TEX_SIZE);
+        let large_wanted = tex_size != crate::gltf_mesh::TextureSize::S256;
 
         for (pi, part) in self.parts.iter().enumerate() {
             let node_idx = *name_to_idx.get(&part.node).ok_or_else(|| {
@@ -1092,7 +1092,7 @@ impl MeshRecipe {
             default_target_height()
         };
         let options = MeshImportOptions::from_keys(self.scale, self.real_scale, height, self.keep_origin)
-            .with_texture_size(self.texture_size.unwrap_or(crate::bvh::MESH_TEX_SIZE));
+            .with_texture_size(tex_size);
         Ok(MeshAsset::finish_full_with_options(
             slug,
             &self.category,

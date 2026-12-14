@@ -223,7 +223,8 @@ fn cpu_agreement(world: &World, frame: &MeshGpuFrame, cam: &Camera, shot: &Shot)
         for px in 0..W {
             let nx = ((px as f32 + 0.5) / W as f32) * 2.0 - 1.0;
             let s = shot.g.at(px, py);
-            let cpu = trace_primary_with_meshes(world, frame, &[], cam.cell, cam.pos, cam.ray(nx, ny, aspect), 60.0);
+            let cpu =
+                trace_primary_with_meshes::<&[u8]>(world, frame, &[], cam.cell, cam.pos, cam.ray(nx, ny, aspect), 60.0);
             let gpu_tri = s.mesh_hit().map(|(i, t)| shot.g.instances[i as usize].meta[3] + t);
             if cpu.surf == s.surf
                 && gpu_tri == cpu.mesh.map(|m| m.tri_idx)

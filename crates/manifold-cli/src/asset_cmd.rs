@@ -1,11 +1,11 @@
 //! `manifold asset` / `manifold make` — Universal 1-Command Asset Studio & TOML Recipe Compiler.
 
 use manifold_assets::{
-    AssetRegistry, AtlasImage, BuiltinKind, MaterialRecipe, MeshImportOptions, NpcCreateParams, asset_schema_example,
-    build_material_recipe, build_mesh_recipe, build_music_recipe, build_recipes, build_sfx_recipe, choose,
-    create_level_asset, create_npc_asset, create_sky_asset, import_audio_file, import_image_as_pbr,
-    import_mesh_file_with_report, is_builtin_id, load_rgba_256, mesh_recipe_from_template, music_recipe_from_mood,
-    sanitize_slug, sfx_recipe_from_preset, studio_preview_blueprint,
+    AssetRegistry, AtlasImage, BuiltinKind, MaterialRecipe, MeshImportOptions, NpcCreateParams, TextureSize,
+    asset_schema_example, build_material_recipe, build_mesh_recipe, build_music_recipe, build_recipes,
+    build_sfx_recipe, choose, create_level_asset, create_npc_asset, create_sky_asset, import_audio_file,
+    import_image_as_pbr, import_mesh_file_with_report, is_builtin_id, load_rgba_256, mesh_recipe_from_template,
+    music_recipe_from_mood, sanitize_slug, sfx_recipe_from_preset, studio_preview_blueprint,
 };
 use manifold_audio::AudioCenter;
 use manifold_core::view::PostProfile;
@@ -73,7 +73,7 @@ COMMANDS:
 
   asset import <file>        Import .glb/.gltf, .png/.jpg/.jpeg (auto-generates Normal + ORM!), or .wav/.ogg
                              [--as <slug>] [--override <mat_slot>] [--music]
-                             [--height 1.0 | --real-scale (metres -> cells) | --scale <cells per unit>] [--keep-origin] [--texture-size 256|1024]
+                             [--height 1.0 | --real-scale (metres -> cells) | --scale <cells per unit>] [--keep-origin] [--texture-size 256|1024|2048|auto]
                              [--no-source] [--roughness 0.45] [--metallic 0.0] [--normal-strength 2.0] [--force]
   asset build [recipe.toml]  Compile custom .toml recipes in assets/recipes/ into .glb, .png, or .wav binaries
   asset preview <slug>       Render an instant headless Ultra RT studio preview PNG of any mesh or PBR material
@@ -460,10 +460,14 @@ fn cmd_asset_import(args: &[String]) -> Result<(), String> {
                 (None, true) => MeshImportOptions::real_scale(),
                 (None, false) => MeshImportOptions::target_height(o.f32("--height")?.unwrap_or(1.0)),
             };
-            match o.u32("--texture-size")? {
-                None | Some(256) => {}
-                Some(1024) => options = options.with_texture_size(1024),
-                Some(other) => return Err(format!("--texture-size must be 256 or 1024, got {other}")),
+            match o.str("--texture-size") {
+                None | Some("256") => {}
+                Some("1024") => options = options.with_texture_size(TextureSize::S1024),
+                Some("2048") => options = options.with_texture_size(TextureSize::S2048),
+                Some(s) if s.eq_ignore_ascii_case("auto") => options = options.with_texture_size(TextureSize::Auto),
+                Some(other) => {
+                    return Err(format!("--texture-size must be 256, 1024, 2048 or auto, got {other}"));
+                }
             }
             if o.flag("--keep-origin") {
                 options = options.keep_origin();
