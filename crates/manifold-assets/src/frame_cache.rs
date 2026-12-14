@@ -37,7 +37,7 @@ pub(crate) struct PoseTopology {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct FrameBuildStats {
-    /// Total placement entries given to the build.
+    /// Total placement entries given to the build (including any expanded shadow-proxy placements).
     pub placements: usize,
     /// Distinct static meshes appended to the shared [`MeshPool`] by this build.
     pub pool_appends: usize,

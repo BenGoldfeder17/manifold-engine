@@ -316,7 +316,9 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
         cur_step.hit_inside = true;
       } else if (inst_count > 0u) {
         let run = cell_inst_run(r_cell);
-        if (run.y > 0u && !ray_above_run(r_o, r_d, min(cur_step.best_t, max(r_tmax - r_t, 0.0)), run.z)) {
+        let blocked = is_shadow && cur_step.hit_inside && cur_step.surf != SURF_SKY
+          && (r_t + cur_step.best_t) < r_tmax;
+        if (run.y > 0u && !blocked && !ray_above_run(r_o, r_d, min(cur_step.best_t, max(r_tmax - r_t, 0.0)), run.z)) {
           inst_cursor = run.x;
           w_state = WALK_SCAN_INST;
           continue;

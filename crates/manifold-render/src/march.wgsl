@@ -373,19 +373,22 @@ fn mesh_tri_cut_out(tri: GpuMeshTri, u: f32, v: f32) -> bool {
   return a < cut;
 }
 
+// Instance flags each ray kind rejects (`manifold_assets::bvh::inst_passes_filter`).
+const INST_REJECT_PRIMARY: u32 = INST_FLAG_SHADOW_ONLY;
+const INST_REJECT_SHADOW: u32 = INST_FLAG_VIEWMODEL | INST_FLAG_NO_SHADOW;
+const INST_REJECT_SECONDARY: u32 = INST_FLAG_VIEWMODEL | INST_FLAG_NO_SECONDARY | INST_FLAG_SHADOW_ONLY;
+
 // Whether a ray of `job_kind` tests instance `inst` at all (checked before its bounds, so a skipped
-// instance's BVH is never entered). Primary rays test every instance (the G-buffer decides the
-// view-model phase itself); other rays never see view models, and shadow rays skip instances
-// flagged INST_FLAG_NO_SHADOW.
+// instance's BVH is never entered). Primary rays skip shadow-only proxies (the G-buffer decides the
+// view-model phase itself); shadow rays skip view models and NO_SHADOW; secondary rays skip view
+// models, NO_SECONDARY and SHADOW_ONLY.
 fn inst_passes_filter(inst: GpuMeshInst, job_kind: u32) -> bool {
-  if (job_kind == JOB_KIND_PRIMARY) {
-    return true;
-  }
-  let flags = inst.inst_info.z;
-  if ((flags & INST_FLAG_VIEWMODEL) != 0u) {
-    return false;
-  }
-  return job_kind != JOB_KIND_SHADOW || (flags & INST_FLAG_NO_SHADOW) == 0u;
+  let reject = select(
+    select(INST_REJECT_SECONDARY, INST_REJECT_SHADOW, job_kind == JOB_KIND_SHADOW),
+    INST_REJECT_PRIMARY,
+    job_kind == JOB_KIND_PRIMARY,
+  );
+  return (inst.inst_info.z & reject) == 0u;
 }
 
 // Whether a ray of `job_kind` that reaches triangle `tri` at barycentrics `bary` (weights of

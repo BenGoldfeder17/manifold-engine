@@ -413,6 +413,7 @@ pub struct AssetRegistry {
     pub root_dir: Option<PathBuf>,
     meshes: Vec<MeshAsset>,
     mesh_lookup: HashMap<String, usize>,
+    shadow_proxies: HashMap<usize, usize>,
     /// GPU mesh texture array layers (each mesh's own layers start at its `tex_base`, shared with
     /// [`MeshAsset::textures`] via `Arc`).
     pub mesh_textures: Vec<Arc<[u8]>>,
@@ -501,6 +502,9 @@ pub struct MeshPlacement<'a> {
     /// GI rays still see it. For foliage cards and small clutter. Ignored for view models (they
     /// never cast shadows).
     pub casts_shadow: bool,
+    /// Which rays see the mesh (default [`crate::bvh::RayMask::ALL`]). `casts_shadow: false` and
+    /// `ray_mask.shadow: false` both disable shadows. Ignored for view models.
+    pub ray_mask: crate::bvh::RayMask,
     /// First-person view model: one instance flagged [`crate::INST_FLAG_VIEWMODEL`] at
     /// `(pose.x, pose.y, z_offset)` in `pose.cell` (the camera's cell), which may lie outside
     /// the cell; see [`crate::place_view_model_instance`]. `false` by default.
@@ -519,6 +523,7 @@ impl Default for MeshPlacement<'_> {
             tilt: MeshTilt::NONE,
             absolute_z: false,
             casts_shadow: true,
+            ray_mask: crate::bvh::RayMask::ALL,
             view_model: false,
         }
     }
@@ -576,6 +581,7 @@ impl AssetRegistry {
             root_dir: None,
             meshes: builtins,
             mesh_lookup,
+            shadow_proxies: HashMap::new(),
             mesh_textures: Vec::new(),
             materials: builtin_material_defs(),
             custom_pbr_layers: Vec::new(),
@@ -613,6 +619,7 @@ impl AssetRegistry {
             root_dir: None,
             meshes: Vec::new(),
             mesh_lookup: HashMap::new(),
+            shadow_proxies: HashMap::new(),
             mesh_textures: Vec::new(),
             materials: Vec::new(),
             custom_pbr_layers: Vec::new(),
@@ -1204,6 +1211,39 @@ impl AssetRegistry {
         Ok(idx as u16)
     }
 
+    /// Shadow proxy for `mesh_id`: with `Some(proxy_id)`, every placement of the mesh that casts
+    /// shadows is drawn without shadows and `proxy_id` is placed at the same pose, seen only by
+    /// shadow rays ([`crate::bvh::RayMask::SHADOW_ONLY`]). `None` removes it. Errors: either id
+    /// unknown, or `proxy_id == mesh_id`. A proxy's own proxy is not followed.
+    pub fn set_shadow_proxy(&mut self, mesh_id: &str, proxy_id: Option<&str>) -> Result<(), String> {
+        let Some(&idx) = self.mesh_lookup.get(mesh_id) else {
+            return Err(format!("unknown mesh '{mesh_id}'"));
+        };
+        match proxy_id {
+            None => {
+                self.shadow_proxies.remove(&idx);
+                Ok(())
+            }
+            Some(pid) => {
+                if pid == mesh_id {
+                    return Err(format!("mesh '{mesh_id}' cannot be its own shadow proxy"));
+                }
+                let Some(&pidx) = self.mesh_lookup.get(pid) else {
+                    return Err(format!("unknown shadow proxy mesh '{pid}'"));
+                };
+                self.shadow_proxies.insert(idx, pidx);
+                Ok(())
+            }
+        }
+    }
+
+    /// Shadow proxy mesh id registered for `mesh_id`, if any.
+    pub fn shadow_proxy(&self, mesh_id: &str) -> Option<&str> {
+        let &idx = self.mesh_lookup.get(mesh_id)?;
+        let &pidx = self.shadow_proxies.get(&idx)?;
+        self.meshes.get(pidx).map(|m| m.id.as_str())
+    }
+
     /// Error when a triangle of `mesh` names a layer of `class` (relative to the mesh's base for
     /// that class) that the registry does not hold.
     fn check_shared_layers(&self, mesh: &MeshAsset, class: MeshTexClass) -> Result<(), String> {
@@ -1571,12 +1611,89 @@ impl AssetRegistry {
     /// and wrapped animation time, appended where the pose first appears in `placements`). A
     /// placement (not a view model) whose cell does not exist is skipped and adds nothing to the
     /// pool or the frame.
+    /// `INST_FLAG_*` bits a placement's mask and `casts_shadow` give its instances.
+    fn placement_inst_flags(p: &MeshPlacement<'_>) -> u32 {
+        let mut flags = p.ray_mask.inst_flags();
+        if !p.casts_shadow {
+            flags |= crate::INST_FLAG_NO_SHADOW;
+        }
+        flags
+    }
+
+    /// `None` when no placement needs a proxy (no allocation). Otherwise the placements with every
+    /// proxied, shadow-casting, non-view-model placement given `casts_shadow: false`, followed by
+    /// one proxy placement per such placement in the same order (same pose, z_offset, absolute_z,
+    /// scale, tilt, anim_time; mesh = proxy; ray_mask = SHADOW_ONLY; highlighted false), and the
+    /// clips list extended with each original's clip for its proxy.
+    fn with_shadow_proxies<'p>(
+        &'p self,
+        placements: &[MeshPlacement<'p>],
+        clips: &[usize],
+    ) -> Option<(Vec<MeshPlacement<'p>>, Vec<usize>)> {
+        if self.shadow_proxies.is_empty() {
+            return None;
+        }
+        let proxy_of = |p: &MeshPlacement<'_>| -> Option<usize> {
+            if p.view_model || !p.casts_shadow || !p.ray_mask.shadow {
+                return None;
+            }
+            let &idx = self.mesh_lookup.get(p.mesh_id)?;
+            self.shadow_proxies.get(&idx).copied()
+        };
+        let extra_count = placements.iter().filter(|p| proxy_of(p).is_some()).count();
+        if extra_count == 0 {
+            return None;
+        }
+        let mut out_p = Vec::with_capacity(placements.len() + extra_count);
+        let mut proxies = Vec::with_capacity(extra_count);
+        let has_clips = !clips.is_empty();
+        let mut out_c = if has_clips { Vec::with_capacity(placements.len() + extra_count) } else { Vec::new() };
+        let mut proxy_clips = if has_clips { Vec::with_capacity(extra_count) } else { Vec::new() };
+        for (i, p) in placements.iter().enumerate() {
+            let clip = clips.get(i).copied().unwrap_or(0);
+            if has_clips {
+                out_c.push(clip);
+            }
+            if let Some(pidx) = proxy_of(p) {
+                let mut orig = p.clone();
+                orig.casts_shadow = false;
+                out_p.push(orig);
+                proxies.push(MeshPlacement {
+                    mesh_id: self.meshes[pidx].id.as_str(),
+                    pose: p.pose,
+                    z_offset: p.z_offset,
+                    scale: p.scale,
+                    anim_time: p.anim_time,
+                    highlighted: false,
+                    tilt: p.tilt,
+                    absolute_z: p.absolute_z,
+                    casts_shadow: true,
+                    ray_mask: crate::bvh::RayMask::SHADOW_ONLY,
+                    view_model: false,
+                });
+                if has_clips {
+                    proxy_clips.push(clip);
+                }
+            } else {
+                out_p.push(p.clone());
+            }
+        }
+        out_p.extend(proxies);
+        out_c.extend(proxy_clips);
+        Some((out_p, out_c))
+    }
+
     pub fn build_gpu_frame_with_clips(
         &self,
         world: &World,
         placements: &[MeshPlacement<'_>],
         clips: &[usize],
     ) -> MeshGpuFrame {
+        let expanded = self.with_shadow_proxies(placements, clips);
+        let (placements, clips) = match &expanded {
+            Some((p, c)) => (p.as_slice(), c.as_slice()),
+            None => (placements, clips),
+        };
         let mut state = self.frame_state.lock();
         state.builds += 1;
         let build_num = state.builds;
@@ -1684,6 +1801,9 @@ impl AssetRegistry {
         let mut jobs: Vec<PoseJob> = Vec::new();
         let mut planned: std::collections::HashSet<(usize, u32, u32)> = std::collections::HashSet::new();
         for (i, p) in placements.iter().enumerate() {
+            if !p.view_model && !p.ray_mask.any() {
+                continue;
+            }
             let Some(&idx) = self.mesh_lookup.get(p.mesh_id) else {
                 continue;
             };
@@ -1837,6 +1957,9 @@ impl AssetRegistry {
         //    from `posed`.
         let mut visited: Vec<manifold_core::world::CellId> = Vec::new();
         for (i, p) in placements.iter().enumerate() {
+            if !p.view_model && !p.ray_mask.any() {
+                continue;
+            }
             let Some(&idx) = self.mesh_lookup.get(p.mesh_id) else {
                 continue;
             };
@@ -1943,9 +2066,14 @@ impl AssetRegistry {
                     p.highlighted,
                 );
             }
-            if !p.casts_shadow {
+            if !p.casts_shadow || p.ray_mask != crate::bvh::RayMask::ALL {
+                let flags = Self::placement_inst_flags(p);
                 for inst in &mut frame.instances[first_inst..] {
-                    inst.meta[2] |= crate::INST_FLAG_NO_SHADOW;
+                    inst.meta[2] = (inst.meta[2] & !crate::bvh::INST_RAY_MASK_BITS) | flags;
+                }
+            } else {
+                for inst in &mut frame.instances[first_inst..] {
+                    inst.meta[2] &= !crate::bvh::INST_RAY_MASK_BITS;
                 }
             }
         }

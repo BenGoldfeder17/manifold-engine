@@ -694,6 +694,9 @@ pub struct ExtraMesh {
     /// Casts shadows from area lights and the sun (default `true`). `false` lets shadow rays pass
     /// through it (foliage cards, small clutter); camera, reflection and GI rays still see it.
     pub casts_shadow: bool,
+    /// Which rays see this mesh (default [`manifold_assets::bvh::RayMask::ALL`]). `casts_shadow:
+    /// false` and `ray_mask.shadow: false` both disable shadows.
+    pub ray_mask: manifold_assets::bvh::RayMask,
     /// Uniform scale (default 1.0).
     pub scale: f32,
     /// Pitch and roll after `pose.yaw` (visual only; see [`MeshTilt`]).
@@ -716,6 +719,7 @@ impl Default for ExtraMesh {
             z: 0.0,
             absolute_z: false,
             casts_shadow: true,
+            ray_mask: manifold_assets::bvh::RayMask::ALL,
             scale: 1.0,
             tilt: MeshTilt::NONE,
             anim_time: 0.0,
@@ -4795,6 +4799,7 @@ impl GameSession {
                 z_offset: e.z,
                 absolute_z: e.absolute_z,
                 casts_shadow: e.casts_shadow,
+                ray_mask: e.ray_mask,
                 scale: e.scale,
                 tilt: e.tilt,
                 anim_time: e.anim_time,

@@ -32,6 +32,89 @@ pub const INST_FLAG_SAMPLED_EMITTER: u32 = 1 << 7;
 pub const INST_CUTOUT_LEVEL_SHIFT: u32 = 8;
 /// Mask of the 4-bit cutout mip level after shifting (`GpuMeshInst::meta[2]`; bits 12-31 free).
 pub const INST_CUTOUT_LEVEL_MASK: u32 = 0xF;
+/// Instance-flag bits a placement's ray mask and `casts_shadow` own (4-6). The frame builder
+/// assigns exactly these bits on every instance of a world placement.
+pub const INST_RAY_MASK_BITS: u32 = INST_FLAG_NO_SHADOW | INST_FLAG_SHADOW_ONLY | INST_FLAG_NO_SECONDARY;
+
+/// Which rays see a mesh placement ([`crate::starter::MeshPlacement::ray_mask`]). Default: all.
+/// `primary: false` hides the mesh from reflection and GI rays too (it becomes a shadow-only
+/// proxy, [`INST_FLAG_SHADOW_ONLY`]); a mask with no ray at all places nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RayMask {
+    /// Camera (G-buffer) rays.
+    pub primary: bool,
+    /// Shadow rays of lights and the sun.
+    pub shadow: bool,
+    /// Reflection, GI, near-field and transmission rays (and probe rays).
+    pub secondary: bool,
+}
+
+impl Default for RayMask {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
+impl RayMask {
+    pub const ALL: Self = Self { primary: true, shadow: true, secondary: true };
+    pub const SHADOW_ONLY: Self = Self { primary: false, shadow: true, secondary: false };
+    pub const NO_SHADOW: Self = Self { primary: true, shadow: false, secondary: true };
+    pub const NO_SECONDARY: Self = Self { primary: true, shadow: true, secondary: false };
+
+    /// `INST_FLAG_*` bits for this mask: `!shadow` -> [`INST_FLAG_NO_SHADOW`]; `!secondary` ->
+    /// [`INST_FLAG_NO_SECONDARY`]; `!primary` -> [`INST_FLAG_SHADOW_ONLY`] |
+    /// [`INST_FLAG_NO_SECONDARY`].
+    pub fn inst_flags(self) -> u32 {
+        let mut flags = 0u32;
+        if !self.shadow {
+            flags |= INST_FLAG_NO_SHADOW;
+        }
+        if !self.secondary {
+            flags |= INST_FLAG_NO_SECONDARY;
+        }
+        if !self.primary {
+            flags |= INST_FLAG_SHADOW_ONLY | INST_FLAG_NO_SECONDARY;
+        }
+        flags
+    }
+
+    /// `false` when no ray sees it (the frame builder skips the placement).
+    pub fn any(self) -> bool {
+        self.primary || self.shadow
+    }
+}
+
+/// Ray kinds of the walks (`JOB_KIND_*` in `march.wgsl`: 0 primary, 1 shadow, 2 secondary).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RayKind {
+    Primary,
+    Shadow,
+    Secondary,
+}
+
+impl RayKind {
+    pub fn job_kind(self) -> u32 {
+        match self {
+            Self::Primary => 0,
+            Self::Shadow => 1,
+            Self::Secondary => 2,
+        }
+    }
+}
+
+/// CPU twin of `inst_passes_filter` in `march.wgsl` for instance flags `flags` (`meta[2]`):
+/// primary rays skip [`INST_FLAG_SHADOW_ONLY`]; shadow rays skip [`INST_FLAG_VIEWMODEL`] and
+/// [`INST_FLAG_NO_SHADOW`]; secondary rays skip [`INST_FLAG_VIEWMODEL`],
+/// [`INST_FLAG_NO_SECONDARY`] and [`INST_FLAG_SHADOW_ONLY`]. (View models for primary rays are
+/// the G-buffer's separate phase, [`cpu_ray_view_model`].)
+pub fn inst_passes_filter(flags: u32, kind: RayKind) -> bool {
+    let reject = match kind {
+        RayKind::Primary => INST_FLAG_SHADOW_ONLY,
+        RayKind::Shadow => INST_FLAG_VIEWMODEL | INST_FLAG_NO_SHADOW,
+        RayKind::Secondary => INST_FLAG_VIEWMODEL | INST_FLAG_NO_SECONDARY | INST_FLAG_SHADOW_ONLY,
+    };
+    (flags & reject) == 0
+}
 /// Shift of the 12-bit mesh material index inside `GpuMeshTri::material` (bits 16-27).
 pub const TRI_MATERIAL_SHIFT: u32 = 16;
 /// Mask of the 12-bit mesh material index inside `GpuMeshTri::material`.
@@ -1586,7 +1669,28 @@ pub fn cpu_ray_mesh_in_cell_layers<L: AsRef<[u8]>>(
     t_max: f32,
 ) -> Option<CpuMeshHit> {
     cpu_ray_instances(frame, textures, large, ray_o, ray_d, t_max, |inst| {
-        inst.cell == cell && inst.meta[2] & INST_FLAG_VIEWMODEL == 0
+        inst.cell == cell
+            && inst.meta[2] & INST_FLAG_VIEWMODEL == 0
+            && inst_passes_filter(inst.meta[2], RayKind::Primary)
+    })
+}
+
+/// Nearest mesh hit in `cell` for a ray of `kind` ([`inst_passes_filter`]). For [`RayKind::Primary`]
+/// this matches [`cpu_ray_mesh_in_cell_layers`] (view models are tested separately by
+/// [`cpu_ray_view_model_layers`]).
+#[allow(clippy::too_many_arguments)]
+pub fn cpu_ray_mesh_in_cell_kind<L: AsRef<[u8]>>(
+    frame: &MeshGpuFrame,
+    textures: &[L],
+    large: &[L],
+    cell: CellId,
+    ray_o: [f32; 3],
+    ray_d: [f32; 3],
+    t_max: f32,
+    kind: RayKind,
+) -> Option<CpuMeshHit> {
+    cpu_ray_instances(frame, textures, large, ray_o, ray_d, t_max, |inst| {
+        inst.cell == cell && inst.meta[2] & INST_FLAG_VIEWMODEL == 0 && inst_passes_filter(inst.meta[2], kind)
     })
 }
 
