@@ -26,6 +26,7 @@
 
 pub mod bake;
 pub mod calibration;
+pub mod cover;
 pub mod geom;
 pub mod gltf_writer;
 pub mod manifest;
@@ -34,6 +35,7 @@ pub mod noise;
 pub mod rock;
 pub mod spheres;
 pub mod surfaces;
+pub mod trees;
 
 use manifest::KitManifest;
 use manifold_core::Rng;
@@ -61,17 +63,21 @@ pub enum KitGroup {
     Calibration,
     Rock,
     Surfaces,
+    Trees,
+    Cover,
 }
 
 impl KitGroup {
     /// Every group in generation order.
-    pub const ALL: &'static [KitGroup] = &[Self::Calibration, Self::Rock, Self::Surfaces];
+    pub const ALL: &'static [KitGroup] = &[Self::Calibration, Self::Rock, Self::Surfaces, Self::Trees, Self::Cover];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::Calibration => "calibration",
             Self::Rock => "rock",
             Self::Surfaces => "surfaces",
+            Self::Trees => "trees",
+            Self::Cover => "cover",
         }
     }
 
@@ -80,6 +86,8 @@ impl KitGroup {
             "calibration" => Some(Self::Calibration),
             "rock" => Some(Self::Rock),
             "surfaces" => Some(Self::Surfaces),
+            "trees" => Some(Self::Trees),
+            "cover" => Some(Self::Cover),
             _ => None,
         }
     }
@@ -90,6 +98,8 @@ impl KitGroup {
             Self::Calibration => 0xCA1B,
             Self::Rock => 0x0C0C,
             Self::Surfaces => 0x5E75,
+            Self::Trees => 0x7EE5,
+            Self::Cover => 0xC0FE,
         }
     }
 }
@@ -216,6 +226,14 @@ pub fn generate_into(opts: &KitOptions, sink: &mut dyn KitSink) -> Result<KitMan
             KitGroup::Surfaces => {
                 let surfaces = surfaces::generate_surfaces(opts, sink)?;
                 manifest.surfaces.extend(surfaces);
+            }
+            KitGroup::Trees => {
+                let meshes = trees::generate_trees(opts, sink)?;
+                manifest.meshes.extend(meshes);
+            }
+            KitGroup::Cover => {
+                let meshes = cover::generate_cover(opts, sink)?;
+                manifest.meshes.extend(meshes);
             }
         }
     }

@@ -1,7 +1,7 @@
 //! Fractal-displaced icosphere rock generator and detail-normal/albedo/ORM baker.
 
 use super::bake::{BakedMaps, bake_texels, dilate};
-use super::geom::{bounds, generate_tangents};
+use super::geom::{MeshBuilder, bounds, generate_tangents};
 use super::gltf_writer::{KitImage, KitMaterial, KitMesh, KitNode, KitPrimitive, KitScene, write_glb};
 use super::manifest::{KitImportHints, KitMeshEntry, round_1e6};
 use super::noise::{tangent_basis, value_noise3};
@@ -250,6 +250,98 @@ fn chart_corners(face: usize, map_size: u32, gutter_px: f32) -> [[f32; 2]; 3] {
         [cx + (raw[1][0] - cx) * shrink, cy + (raw[1][1] - cy) * shrink],
         [cx + (raw[2][0] - cx) * shrink, cy + (raw[2][1] - cy) * shrink],
     ]
+}
+
+/// Build a closed, seam-identical displaced icosphere of subdivision `n` per icosahedron edge
+/// (`20 * n^2` triangles) with outward finite-difference normals computed with step `eps`.
+pub fn displaced_icosphere(n: u32, surface: impl Fn([f32; 3]) -> [f32; 3], eps: f32) -> MeshBuilder {
+    let n = n.max(1);
+    let verts = ico_vertices();
+    let total_verts = (20 * (n + 1) * (n + 2) / 2) as usize;
+    let total_tris = (20 * n * n) as usize;
+    let mut mb = MeshBuilder {
+        positions: Vec::with_capacity(total_verts),
+        normals: Vec::with_capacity(total_verts),
+        uvs: Vec::with_capacity(total_verts),
+        indices: Vec::with_capacity(total_tris * 3),
+    };
+
+    let grid_offset = |i: u32, j: u32| -> u32 { j * (2 * n + 3 - j) / 2 + i };
+
+    let normal_at = |d: [f32; 3]| -> [f32; 3] {
+        let d = normalize3(d);
+        let (t1, t2) = tangent_basis(d);
+        let step = |t: [f32; 3], sign: f32| {
+            normalize3([d[0] + sign * eps * t[0], d[1] + sign * eps * t[1], d[2] + sign * eps * t[2]])
+        };
+        let p1p = surface(step(t1, 1.0));
+        let p1m = surface(step(t1, -1.0));
+        let p2p = surface(step(t2, 1.0));
+        let p2m = surface(step(t2, -1.0));
+        let mut nor = normalize3(cross3(sub3(p1p, p1m), sub3(p2p, p2m)));
+        if dot3(nor, d) < 0.0 {
+            nor = [-nor[0], -nor[1], -nor[2]];
+        }
+        nor
+    };
+
+    for (face_idx, &[ia, ib, ic]) in ICO_FACES.iter().enumerate() {
+        let base = mb.positions.len() as u32;
+        let va = verts[ia];
+        let vb = verts[ib];
+        let vc = verts[ic];
+        let [uva, uvb, uvc] = chart_corners(face_idx, 256, 0.0);
+
+        for j in 0..=n {
+            for i in 0..=(n - j) {
+                let d = if i == 0 && j == 0 {
+                    va
+                } else if i == n && j == 0 {
+                    vb
+                } else if i == 0 && j == n {
+                    vc
+                } else if j == 0 {
+                    edge_dir(&verts, ia, ib, i, n)
+                } else if i == 0 {
+                    edge_dir(&verts, ia, ic, j, n)
+                } else if i + j == n {
+                    edge_dir(&verts, ib, ic, j, n)
+                } else {
+                    let s = i as f32 / n as f32;
+                    let t = j as f32 / n as f32;
+                    normalize3(add3(
+                        va,
+                        add3(
+                            [s * (vb[0] - va[0]), s * (vb[1] - va[1]), s * (vb[2] - va[2])],
+                            [t * (vc[0] - va[0]), t * (vc[1] - va[1]), t * (vc[2] - va[2])],
+                        ),
+                    ))
+                };
+                mb.positions.push(surface(d));
+                mb.normals.push(normal_at(d));
+                let s = i as f32 / n as f32;
+                let t = j as f32 / n as f32;
+                mb.uvs.push([
+                    uva[0] + s * (uvb[0] - uva[0]) + t * (uvc[0] - uva[0]),
+                    uva[1] + s * (uvb[1] - uva[1]) + t * (uvc[1] - uva[1]),
+                ]);
+            }
+        }
+
+        for j in 0..n {
+            for i in 0..(n - j) {
+                let a = base + grid_offset(i, j);
+                let b = base + grid_offset(i + 1, j);
+                let c = base + grid_offset(i, j + 1);
+                mb.indices.extend_from_slice(&[a, b, c]);
+                if i + j + 1 < n {
+                    let d_idx = base + grid_offset(i + 1, j + 1);
+                    mb.indices.extend_from_slice(&[b, d_idx, c]);
+                }
+            }
+        }
+    }
+    mb
 }
 
 /// Build the displaced rock geometry, bake its base colour / normal / ORM maps, and shift to the
