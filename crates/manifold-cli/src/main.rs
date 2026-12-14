@@ -19,9 +19,9 @@ use manifold_core::world::World;
 use manifold_gameplay::{GameEvent, GameSession, LevelManager, PlayerInput, ViewMode};
 use manifold_procgen::{ComposeConfig, LevelArchetype, compose_level};
 use manifold_render::{
-    BackendPreference, DebugView, FrameScene, MsStats, QualityPreset, RayQuality, RenderConfig, Renderer, UpscaleMode,
-    create_headless_context, enumerate_adapters, render_cpu_preview_png, render_unfolded_map_png,
-    summarize_pass_timings,
+    BackendPreference, DebugView, FrameScene, MsStats, PARITY_RANGE, ParityMeshes, QualityPreset, RayQuality,
+    RenderConfig, Renderer, UpscaleMode, create_headless_context, enumerate_adapters, render_cpu_preview_png,
+    render_unfolded_map_png, summarize_pass_timings,
 };
 use manifold_ui::{UiController, UiLevelItem, UiScreen, UiSettingsSnapshot};
 use serde::{Deserialize, Serialize};
@@ -123,7 +123,9 @@ fn subcommand_usage(cmd: &str) -> Option<String> {
         "shot" => format!("manifold shot [WORLD SOURCE] [OPTIONS]\n  Render a screenshot PNG.\nOPTIONS:\n  --out <file.png>  (default out/shot.png)   --size WxH (default 1280x720)\n  --quality off|low|high|ultra   --upscale auto|dlss|tsr|bilinear (metalfx = tsr)\n  --preset native|quality|balanced|performance|ultra   --debug <view>\n  --backend auto|vulkan|dx12|metal   --frames <1-64> (default 4)\n  --showcase <index|name>   --no-hud   --cpu (CPU ray-cast preview, no GPU)\n  --third-person  (player 0's built-in third-person view, snapped fully out)\n  --ui-screen hud|dialogue|pause|codex|codex-npcs|levels|settings|controls\n  --talk-npc <npc_id>   (error if the NPC does not exist)\n{WORLD_FLAGS}"),
         "playtest" => "manifold playtest --script <file.toml> [--out-dir out/playtest] [--size WxH] [--backend ...]\n  Run a scripted playtest; prints a JSON report and exits 1 if an assertion fails.\n  Unknown keys in the script are errors. See the schema in `manifold playtest --schema`.".to_string(),
         "map" => format!("manifold map [WORLD SOURCE] [--out out/map.png] [--size <px>] [--depth <n>]\n  Render the unfolded topology map.\n{WORLD_FLAGS}"),
-        "agree" => format!("manifold agree [WORLD SOURCE] [--backend auto|vulkan|dx12|metal]\n  CPU vs GPU primary-ray parity; exit 1 below 99.5%.\n{WORLD_FLAGS}"),
+        "agree" => format!(
+            "manifold agree [WORLD SOURCE] [--meshes] [--backend auto|vulkan|dx12|metal]\n  CPU vs GPU primary-ray parity; exit 1 below 99.5%.\n  --meshes  also trace the level's placed meshes on both sides (instances and triangles must agree)\n{WORLD_FLAGS}"
+        ),
         "bench" => format!(
             "manifold bench [WORLD SOURCE] [--size WxH] [--frames N] [--passes] [--preset P] [--quality Q] [--warmup W] [--sprites N [--sprites-here]] [--decals N] [--backend auto|vulkan|dx12|metal]\n  Time shader compilation and frames; --sprites adds N spark billboards (spread over every cell, or all in the player's cell), --decals places N decals over the cells' floors, walls and ceilings.\n  --passes  per-frame wall, CPU and per-pass GPU times (median, p90); waits for the GPU every frame\n  --warmup W  frames rendered before measuring (default 0; 16 with --passes)\n{WORLD_FLAGS}"
         ),
@@ -881,6 +883,7 @@ fn cmd_map(args: &[String]) -> Result<(), String> {
 fn cmd_agree(args: &[String]) -> Result<(), String> {
     let (world, post_profile) = load_world_from_flags(args)?;
     check_world_runnable(&world)?;
+    let with_meshes = args.iter().any(|a| a == "--meshes");
     let backend = flag_value(args, "--backend").map(parse_backend).transpose()?.unwrap_or(BackendPreference::Auto);
     let ctx = create_headless_context(backend)?;
     let assets = AssetRegistry::builtin_starter();
@@ -891,16 +894,84 @@ fn cmd_agree(args: &[String]) -> Result<(), String> {
     renderer.upload_cells(&ctx.device, &ctx.queue, &session.gpu_cells);
 
     let cam = session.player.camera(&session.world);
-    let rep = renderer.check_cpu_gpu_parity(&ctx.device, &ctx.queue, &session.world, cam);
-    println!(
-        "CPU/GPU Primary Ray Parity on '{}' [{}]: {}/{} pixels matched ({:.2}%), max matched distance delta = {:.5} cells",
-        ctx.report.name,
-        ctx.report.backend,
-        rep.matching_pixels,
-        rep.total_pixels,
-        rep.agreement_ratio * 100.0,
-        rep.max_matched_distance_error
-    );
+    let rep = if with_meshes {
+        renderer.upload_mesh_textures(&ctx.device, &ctx.queue, &session.assets.mesh_textures);
+        let _ = renderer.upload_large_mesh_textures(&ctx.device, &ctx.queue, &session.assets.large_mesh_textures);
+        let (frame, _sprites) = session.build_visual_entities();
+        let meshes = ParityMeshes {
+            frame: &frame,
+            textures: &session.assets.mesh_textures,
+            large_textures: &session.assets.large_mesh_textures,
+        };
+        let rep = renderer.check_cpu_gpu_parity_with_meshes(
+            &ctx.device,
+            &ctx.queue,
+            &session.world,
+            cam,
+            &meshes,
+            PARITY_RANGE,
+        );
+        if renderer.dropped_mesh_instances() > 0 {
+            println!(
+                "note: {} mesh instance(s) were trimmed to fit device buffers and will disagree with CPU parity",
+                renderer.dropped_mesh_instances()
+            );
+        }
+        if !session.assets.large_mesh_textures.is_empty()
+            && renderer.large_mesh_texture_size() < manifold_assets::LARGE_MESH_TEX_SIZE
+        {
+            println!(
+                "note: large mesh texture layers are stored at {}x{} (CPU twin samples {}x{}); cut-out edges may differ",
+                renderer.large_mesh_texture_size(),
+                renderer.large_mesh_texture_size(),
+                manifold_assets::LARGE_MESH_TEX_SIZE,
+                manifold_assets::LARGE_MESH_TEX_SIZE
+            );
+        }
+        if renderer.mesh_texture_layers().0 < session.assets.mesh_textures.len() {
+            println!(
+                "note: mesh texture array uploaded {}/{} layers; cut-outs on dropped layers will differ",
+                renderer.mesh_texture_layers().0,
+                session.assets.mesh_textures.len()
+            );
+        }
+        println!(
+            "CPU/GPU Primary Ray Parity with meshes on '{}' [{}]: {} instances, {} triangles; {}/{} pixels matched ({:.2}%), max matched distance delta = {:.5} cells",
+            ctx.report.name,
+            ctx.report.backend,
+            frame.instances.len(),
+            frame.tris.len(),
+            rep.matching_pixels,
+            rep.total_pixels,
+            rep.agreement_ratio * 100.0,
+            rep.max_matched_distance_error
+        );
+        let m = rep.mismatches;
+        println!(
+            "  mismatches: surface {} (GPU miss {}), cell {}, distance {}, instance {}, triangle {}",
+            m.surface, m.gpu_miss, m.cell, m.distance, m.instance, m.triangle
+        );
+        rep
+    } else {
+        let rep = renderer.check_cpu_gpu_parity(&ctx.device, &ctx.queue, &session.world, cam);
+        println!(
+            "CPU/GPU Primary Ray Parity on '{}' [{}]: {}/{} pixels matched ({:.2}%), max matched distance delta = {:.5} cells",
+            ctx.report.name,
+            ctx.report.backend,
+            rep.matching_pixels,
+            rep.total_pixels,
+            rep.agreement_ratio * 100.0,
+            rep.max_matched_distance_error
+        );
+        let m = rep.mismatches;
+        if m.total() > 0 {
+            println!(
+                "  mismatches: surface {} (GPU miss {}), cell {}, distance {}",
+                m.surface, m.gpu_miss, m.cell, m.distance
+            );
+        }
+        rep
+    };
     if rep.agreement_ratio < 0.995 {
         return Err(format!("CPU/GPU parity {:.2}% fell below 99.5% threshold", rep.agreement_ratio * 100.0));
     }
