@@ -502,7 +502,7 @@ export function App() {
                 </div>
                 <div className="faq__item">
                   <h3>What license is the engine under?</h3>
-                  <p>MIT or Apache-2.0, at your choice. The games you make are yours, with no royalties or fees.</p>
+                  <p>Free for personal and non-commercial projects (nothing sold or monetized). Commercial products and business use require a separate commercial license exclusively from Ben Goldfeder. See the <a href="/license">License</a>.</p>
                 </div>
                 <div className="faq__item">
                   <h3>Does the engine's glTF import support skinning?</h3>

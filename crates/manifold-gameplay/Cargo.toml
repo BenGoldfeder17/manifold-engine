@@ -3,7 +3,7 @@ name = "manifold-gameplay"
 description = "Unreal-inspired gameplay framework for LLMs: LevelManager, Portal 3D Physics, Rules/Triggers/Doors, VFX Particles, Actors, CharacterController, Portal AI, and GameSession."
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [dependencies]
 manifold-core = { workspace = true }

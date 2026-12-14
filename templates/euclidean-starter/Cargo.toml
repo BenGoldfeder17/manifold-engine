@@ -3,7 +3,7 @@ name = "euclidean-starter"
 description = "Starter 3D Euclidean game template on Manifold Engine: open-sky research courtyard, laboratory wings, ray-traced reflections, and interactive 3D GLB objectives."
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [features]
 default = []

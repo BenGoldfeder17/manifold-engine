@@ -163,7 +163,7 @@ function FooterLinks({ page }: { page: PageName }) {
         </div>
       </div>
       <div className="footer__legal">
-        <span>© 2026 The Manifold Engine Authors · MIT or Apache-2.0</span>
+        <span>© 2026 Ben Goldfeder · Non-Commercial License</span>
         <div className="socials"></div>
       </div>
     </div>
@@ -179,7 +179,7 @@ export function Closing() {
           <div className="section-head--split">
             <div>
               <h2 id="close-h">Clone the engine and play all 10 levels</h2>
-              <p className="t-lead">Free and open source under MIT or Apache-2.0. You need a Rust toolchain and a GPU.</p>
+              <p className="t-lead">Free for personal and non-commercial projects; commercial licenses available directly from Ben Goldfeder. You need a Rust toolchain and a GPU.</p>
             </div>
             <MainAction />
           </div>

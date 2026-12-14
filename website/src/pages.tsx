@@ -15,7 +15,7 @@ export const HEADS: Record<PageName, { title: string; description: string; path:
   home: {
     title: 'Manifold Engine: a ray-traced game engine for LLMs and developers',
     description:
-      'Open-source Rust 3D engine that ray-traces Euclidean and non-Euclidean worlds on the GPU. Games are written in code and TOML and checked from the command line, with no editor.',
+      'Source-available Rust 3D engine that ray-traces Euclidean and non-Euclidean worlds on the GPU. Games are written in code and TOML and checked from the command line, with no editor.',
     path: '/',
   },
   about: {
@@ -27,7 +27,7 @@ export const HEADS: Record<PageName, { title: string; description: string; path:
   privacy: { title: 'Privacy Policy · Manifold Engine', description: 'What happens to information when you visit manifoldengine.dev.', path: '/privacy' },
   license: {
     title: 'License · Manifold Engine',
-    description: 'Manifold Engine is free and open source under MIT or Apache-2.0, at your choice.',
+    description: 'Manifold Engine is free for personal and non-commercial projects. Commercial use requires a separate license from Ben Goldfeder.',
     path: '/license',
   },
 };

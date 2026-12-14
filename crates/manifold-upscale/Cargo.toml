@@ -3,7 +3,7 @@ name = "manifold-upscale"
 description = "Cross-vendor upscaling RHI for Manifold Engine: NVIDIA DLSS (NGX D3D12 x64/ARM64), AMD FSR-class WGSL Temporal Super Resolution + RCAS, and Apple Silicon MetalFX hooks."
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 build = "build.rs"
 
 [features]

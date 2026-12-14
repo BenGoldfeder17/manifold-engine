@@ -230,4 +230,7 @@ This path is experimental: it is compiled only when the SDK is present, CI does 
 
 ## License
 
-Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at your option.
+Manifold Engine is source-available under the [Manifold Engine Non-Commercial License](LICENSE) (`Copyright (c) 2026 Ben Goldfeder`).
+
+- **Personal & non-commercial projects**: Anyone may use, modify, and share projects built with Manifold Engine free of charge, provided nothing is sold or monetized.
+- **Commercial use & businesses**: You may not sell a project built with Manifold Engine or use the engine to build a commercial product without a separate written commercial license. Only **Ben Goldfeder** can grant commercial licenses to businesses or individuals for commercial products — see [LICENSE](LICENSE) or [manifoldengine.dev/license](https://manifoldengine.dev/license).

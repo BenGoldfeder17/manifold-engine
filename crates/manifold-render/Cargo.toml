@@ -3,7 +3,7 @@ name = "manifold-render"
 description = "Multi-vendor GPU ray tracer (Euclidean & Non-Euclidean portals + stackless 3D glTF BVH), spatial denoiser, post-processing stack, and CPU map/parity tools."
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [features]
 default = []

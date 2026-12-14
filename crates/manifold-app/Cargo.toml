@@ -3,7 +3,7 @@ name = "manifold-app"
 description = "Cross-platform native window & headless game runner (winit + wgpu DX12/Vulkan/Apple Metal) for Manifold Engine."
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [features]
 default = []

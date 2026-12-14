@@ -3,7 +3,7 @@ name = "manifold-audio"
 description = "Centralized Audio Center for Manifold Engine: Music/Ambience/SFX/UI mix buses, crossfading soundtrack & ambient decks, 3D portal-spatialized WAV/OGG playback, and procedural DSP."
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [dependencies]
 manifold-core = { workspace = true }

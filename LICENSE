@@ -1,0 +1,98 @@
+Manifold Engine Non-Commercial License
+
+Copyright (c) 2026 Ben Goldfeder. All rights reserved.
+
+This license governs the use of Manifold Engine, including all source code,
+binaries, documentation, and generated starter content (3D models, materials,
+textures, audio clips, music tracks, and levels) in this repository
+(collectively, the "Software").
+
+1. Non-Commercial License Grant
+   Subject to the terms and conditions of this License, Ben Goldfeder
+   ("Licensor") grants you a non-exclusive, worldwide, royalty-free,
+   non-transferable, non-sublicensable license to use, copy, modify, build,
+   and distribute the Software, and projects you create using the Software,
+   solely for Non-Commercial Purposes.
+
+   "Non-Commercial Purposes" means personal, hobbyist, educational, academic,
+   research, evaluation, or portfolio projects that are not sold, monetized,
+   or used to produce a commercial product or service. You may publish or
+   share your own non-commercial projects built with the Software free of
+   charge, provided they are not monetized in any way.
+
+2. Commercial Use Prohibited; Exclusive Commercial Licensing
+   You may NOT use the Software, in whole or in part, for any Commercial
+   Purpose without a separate written commercial license agreement executed
+   directly with Ben Goldfeder.
+
+   "Commercial Purpose" includes, without limitation:
+   (a) selling, licensing, renting, or otherwise charging money or anything
+       of value for any game, application, software, asset, or product built
+       with or incorporating any portion of the Software;
+   (b) monetizing a project built with the Software through sales,
+       subscriptions, paywalls, in-app purchases, microtransactions, paid
+       downloadable content, advertising, or paid distribution;
+   (c) using the Software within or on behalf of a business, company, studio,
+       agency, or commercial enterprise to develop, prototype, evaluate for
+       product release, or deliver any commercial product or paid client
+       work; or
+   (d) selling, reselling, sublicensing, or offering the Software (modified
+       or unmodified) as a paid product, SDK, tool, or hosted service.
+
+   Only Ben Goldfeder may license the Software to any individual, studio, or
+   business for commercial use or to create a commercial product. No other
+   person, contributor, or licensee may grant commercial rights or sublicense
+   the Software.
+
+3. Conditions
+   (a) Notices: You must retain the above copyright notice and a copy of this
+       License in all copies or substantial portions of the Software,
+       including within distributed non-commercial projects.
+   (b) Modifications: If you share modified versions of the Software for
+       Non-Commercial Purposes, you must clearly mark your modifications and
+       distribute them under this same License without granting broader or
+       commercial rights.
+
+4. Trademarks and Third-Party Components
+   (a) Trademarks: This License does not grant permission to use the
+       "Manifold Engine" name, logo, or trademarks, except as needed to
+       truthfully state that a non-commercial project was built with Manifold
+       Engine.
+   (b) NVIDIA DLSS: Optional DLSS support requires NVIDIA's proprietary DLSS
+       SDK, which is not included in the Software and is governed by NVIDIA's
+       own license terms.
+   (c) AMD FidelityFX RCAS: The sharpening pass of the built-in upscaler is
+       based on AMD FidelityFX Robust Contrast-Adaptive Sharpening (RCAS),
+       published by Advanced Micro Devices, Inc. under the MIT License
+       (Copyright (c) Advanced Micro Devices, Inc.).
+   (d) Dependencies: Third-party crates and libraries referenced by the
+       Software remain subject to their respective licenses.
+
+5. Contributions
+   Unless explicitly agreed otherwise in writing, any contribution you submit
+   for inclusion in the Software is provided with a perpetual, worldwide,
+   royalty-free, irrevocable license to Ben Goldfeder to use, reproduce,
+   modify, distribute, and sublicense the contribution under both this
+   Non-Commercial License and any separate commercial licenses granted by
+   Ben Goldfeder.
+
+6. Termination
+   This License and the rights granted under it terminate automatically if
+   you fail to comply with any term of this License, including any
+   unauthorized commercial use.
+
+7. Disclaimer of Warranty
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT.
+
+8. Limitation of Liability
+   IN NO EVENT SHALL THE LICENSOR OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+   CLAIM, DAMAGES, OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT,
+   OR OTHERWISE, ARISING FROM, OUT OF, OR IN CONNECTION WITH THE SOFTWARE OR
+   THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+9. Commercial Licensing
+   To inquire about a commercial license for a business, studio, or
+   commercial product, contact Ben Goldfeder at privacy@manifoldengine.dev
+   or visit https://manifoldengine.dev/license.

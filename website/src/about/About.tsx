@@ -85,7 +85,7 @@ export function About() {
           <div className="page__head">
             <h1>About</h1>
             <p className="t-lead">
-              Manifold Engine is an open-source, ray-traced 3D game engine in Rust for Euclidean and non-Euclidean worlds. It
+              Manifold Engine is a source-available, ray-traced 3D game engine in Rust for Euclidean and non-Euclidean worlds. It
               is made by a small team that cares about two things: worlds that can bend in ways ordinary engines cannot, and
               an engine that people and LLM agents can drive entirely from code and check from the command line.
             </p>

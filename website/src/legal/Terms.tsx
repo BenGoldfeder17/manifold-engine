@@ -9,13 +9,13 @@ export function Terms() {
       intro={
         <>
           manifoldengine.dev is run by {LEGAL_OPERATOR} ("we", "us"). These terms cover this website. The Manifold
-          Engine itself (its code and starter assets) comes under its open-source <A href="/license">license</A> instead.
+          Engine itself (its code and starter assets) comes under its non-commercial <A href="/license">license</A> instead.
         </>
       }
     >
       <Short
         items={[
-          <>The engine is free and open source under MIT or Apache-2.0, your choice. See the <A href="/license">License</A>.</>,
+          <>The engine is free for personal and non-commercial projects; commercial use requires a separate license from Ben Goldfeder. See the <A href="/license">License</A>.</>,
           'This website and the engine come with no warranty.',
           'Other companies named on this site own their names; we are not affiliated with them.',
         ]}
