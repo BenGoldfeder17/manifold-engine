@@ -1,0 +1,85 @@
+//! TOML manifest (`kit.toml`) for the generated realism kit.
+
+use super::{KIT_FORMAT_VERSION, KitProfile};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Top-level `kit.toml` manifest written alongside the kit's generated files.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct KitManifest {
+    pub kit_version: u32,
+    pub seed: u64,
+    pub profile: KitProfile,
+    pub generator: String,
+    #[serde(default)]
+    pub meshes: Vec<KitMeshEntry>,
+    #[serde(default)]
+    pub references: Vec<KitFileEntry>,
+}
+
+impl KitManifest {
+    pub fn to_toml_string(&self) -> Result<String, String> {
+        toml::to_string_pretty(self).map_err(|e| format!("failed to serialise kit.toml: {e}"))
+    }
+
+    pub fn from_toml_str(s: &str) -> Result<Self, String> {
+        let m: Self = toml::from_str(s).map_err(|e| format!("failed to parse kit.toml: {e}"))?;
+        if m.kit_version != KIT_FORMAT_VERSION {
+            return Err(format!("unsupported kit_version {} (expected {KIT_FORMAT_VERSION})", m.kit_version));
+        }
+        Ok(m)
+    }
+
+    pub fn mesh(&self, name: &str) -> Option<&KitMeshEntry> {
+        self.meshes.iter().find(|m| m.name == name)
+    }
+}
+
+/// Manifest entry describing one generated `.glb` mesh asset.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct KitMeshEntry {
+    pub name: String,
+    pub group: String,
+    pub file: String,
+    pub triangles: u64,
+    pub vertices: u64,
+    pub primitives: u32,
+    pub materials: u32,
+    pub bounds_min_m: [f64; 3],
+    pub bounds_max_m: [f64; 3],
+    pub origin: String,
+    pub import: KitImportHints,
+    pub maps: Vec<String>,
+    pub tangents: bool,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub facts: BTreeMap<String, f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clips: Vec<String>,
+    #[serde(default)]
+    pub notes: String,
+}
+
+/// Recommended import settings for a kit mesh.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct KitImportHints {
+    pub real_scale: bool,
+    pub keep_origin: bool,
+    /// Largest image side carried by the file (256 when it has no image).
+    pub texture_size: u32,
+}
+
+/// Manifest entry for a non-mesh file (such as a reference PNG image).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct KitFileEntry {
+    pub name: String,
+    pub file: String,
+    #[serde(default)]
+    pub notes: String,
+}
+
+/// Round a kit-frame coordinate to `1e-6` metres for deterministic TOML round-tripping.
+pub(crate) fn round_1e6(v: f32) -> f64 {
+    ((f64::from(v)) * 1_000_000.0).round() / 1_000_000.0
+}

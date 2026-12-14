@@ -16,6 +16,7 @@
 //!   20 sky presets, 10 multi-genre playable levels, and the `bake_starter_content` Starter Content
 //!   Pack generator (`starter` + `starter_ext` + `starter_mega`).
 //! - The Universal Asset Forge (`forge`) and the shared catalog readers/writers (`catalog_io`).
+//! - The generated realism calibration kit (`realism_kit`: glTF writer, calibration meshes, reference maps, `kit.toml`).
 
 #![forbid(unsafe_code)]
 
@@ -35,6 +36,7 @@ pub mod mesh_catalog_mega;
 pub mod mesh_material;
 pub mod mesh_texture;
 pub mod opacity_micromap;
+pub mod realism_kit;
 pub mod starter;
 pub mod starter_ext;
 pub mod starter_mega;

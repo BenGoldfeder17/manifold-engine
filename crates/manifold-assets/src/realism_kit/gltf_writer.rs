@@ -1,0 +1,706 @@
+//! Minimal self-contained binary glTF 2.0 (`.glb`) writer for the realism kit.
+
+use super::maps::encode_png_rgba8;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// A scene to serialise as one `.glb` file.
+#[derive(Clone, Debug)]
+pub struct KitScene {
+    pub name: String,
+    pub nodes: Vec<KitNode>,
+    pub roots: Vec<usize>,
+    pub meshes: Vec<KitMesh>,
+    pub materials: Vec<KitMaterial>,
+    pub images: Vec<KitImage>,
+}
+
+impl KitScene {
+    pub fn new(name: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            nodes: Vec::new(),
+            roots: Vec::new(),
+            meshes: Vec::new(),
+            materials: Vec::new(),
+            images: Vec::new(),
+        }
+    }
+
+    pub fn triangle_count(&self) -> u64 {
+        self.meshes.iter().flat_map(|m| m.primitives.iter()).map(|p| (p.indices.len() / 3) as u64).sum()
+    }
+
+    pub fn vertex_count(&self) -> u64 {
+        self.meshes.iter().flat_map(|m| m.primitives.iter()).map(|p| p.positions.len() as u64).sum()
+    }
+}
+
+/// A scene-graph node in the kit frame (Z-up, metres, `+x` front).
+#[derive(Clone, Debug)]
+pub struct KitNode {
+    pub name: String,
+    pub translation: [f32; 3],
+    /// Quaternion `[x, y, z, w]`.
+    pub rotation: [f32; 4],
+    pub scale: [f32; 3],
+    pub children: Vec<usize>,
+    pub mesh: Option<usize>,
+}
+
+impl KitNode {
+    pub fn new(name: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            translation: [0.0, 0.0, 0.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: [1.0, 1.0, 1.0],
+            children: Vec::new(),
+            mesh: None,
+        }
+    }
+}
+
+/// One mesh holding one or more indexed triangle primitives.
+#[derive(Clone, Debug)]
+pub struct KitMesh {
+    pub name: String,
+    pub primitives: Vec<KitPrimitive>,
+}
+
+/// One indexed triangle primitive in the kit frame.
+#[derive(Clone, Debug)]
+pub struct KitPrimitive {
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub tangents: Option<Vec<[f32; 4]>>,
+    pub uvs: Vec<[f32; 2]>,
+    pub indices: Vec<u32>,
+    pub material: usize,
+}
+
+impl KitPrimitive {
+    pub fn new(material: usize) -> Self {
+        Self {
+            positions: Vec::new(),
+            normals: Vec::new(),
+            tangents: None,
+            uvs: Vec::new(),
+            indices: Vec::new(),
+            material,
+        }
+    }
+
+    pub fn validate(&self, materials: usize) -> Result<(), String> {
+        let n = self.positions.len();
+        if n == 0 {
+            return Err("primitive has no vertices".to_string());
+        }
+        if self.normals.len() != n {
+            return Err(format!("primitive normals length {} != positions length {n}", self.normals.len()));
+        }
+        if self.uvs.len() != n {
+            return Err(format!("primitive uvs length {} != positions length {n}", self.uvs.len()));
+        }
+        if let Some(t) = &self.tangents
+            && t.len() != n
+        {
+            return Err(format!("primitive tangents length {} != positions length {n}", t.len()));
+        }
+        if self.indices.is_empty() || !self.indices.len().is_multiple_of(3) {
+            return Err(format!(
+                "primitive indices length {} must be non-empty and a multiple of 3",
+                self.indices.len()
+            ));
+        }
+        for (i, &idx) in self.indices.iter().enumerate() {
+            if idx as usize >= n {
+                return Err(format!("primitive index[{i}] = {idx} out of range (vertex count {n})"));
+            }
+        }
+        if self.material >= materials {
+            return Err(format!("primitive material index {} out of range (materials {materials})", self.material));
+        }
+        for (i, p) in self.positions.iter().enumerate() {
+            if !p.iter().all(|v| v.is_finite()) {
+                return Err(format!("primitive position[{i}] contains non-finite value {p:?}"));
+            }
+        }
+        for (i, nor) in self.normals.iter().enumerate() {
+            if !nor.iter().all(|v| v.is_finite()) {
+                return Err(format!("primitive normal[{i}] contains non-finite value {nor:?}"));
+            }
+            let len = (nor[0] * nor[0] + nor[1] * nor[1] + nor[2] * nor[2]).sqrt();
+            if (len - 1.0).abs() > 1.0e-3 {
+                return Err(format!("primitive normal[{i}] length {len} is not unit ({nor:?})"));
+            }
+        }
+        if let Some(tangs) = &self.tangents {
+            for (i, t) in tangs.iter().enumerate() {
+                if !t.iter().all(|v| v.is_finite()) {
+                    return Err(format!("primitive tangent[{i}] contains non-finite value {t:?}"));
+                }
+                let len = (t[0] * t[0] + t[1] * t[1] + t[2] * t[2]).sqrt();
+                if (len - 1.0).abs() > 1.0e-3 {
+                    return Err(format!("primitive tangent[{i}] xyz length {len} is not unit ({t:?})"));
+                }
+                if t[3] != 1.0 && t[3] != -1.0 {
+                    return Err(format!("primitive tangent[{i}] handedness w = {} must be +1.0 or -1.0", t[3]));
+                }
+            }
+        }
+        for (i, uv) in self.uvs.iter().enumerate() {
+            if !uv.iter().all(|v| v.is_finite()) {
+                return Err(format!("primitive uv[{i}] contains non-finite value {uv:?}"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Alpha mode of a [`KitMaterial`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum KitAlpha {
+    Opaque,
+    Mask(f32),
+}
+
+/// `KHR_materials_volume` properties of a solid transmissive material.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct KitVolume {
+    pub thickness: f32,
+    pub attenuation_distance: f32,
+    pub attenuation_color: [f32; 3],
+}
+
+/// PBR metallic-roughness material written into glTF JSON.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KitMaterial {
+    pub name: String,
+    pub base_color_factor: [f32; 4],
+    pub base_color_texture: Option<usize>,
+    pub metallic_factor: f32,
+    pub roughness_factor: f32,
+    pub orm_texture: Option<usize>,
+    pub normal_texture: Option<usize>,
+    pub normal_scale: f32,
+    pub occlusion_strength: f32,
+    pub emissive_factor: [f32; 3],
+    pub emissive_texture: Option<usize>,
+    pub emissive_strength: f32,
+    pub alpha: KitAlpha,
+    pub double_sided: bool,
+    pub transmission: Option<f32>,
+    pub ior: Option<f32>,
+    pub volume: Option<KitVolume>,
+}
+
+impl KitMaterial {
+    pub fn new(name: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            base_color_factor: [1.0, 1.0, 1.0, 1.0],
+            base_color_texture: None,
+            metallic_factor: 0.0,
+            roughness_factor: 0.5,
+            orm_texture: None,
+            normal_texture: None,
+            normal_scale: 1.0,
+            occlusion_strength: 1.0,
+            emissive_factor: [0.0, 0.0, 0.0],
+            emissive_texture: None,
+            emissive_strength: 1.0,
+            alpha: KitAlpha::Opaque,
+            double_sided: false,
+            transmission: None,
+            ior: None,
+            volume: None,
+        }
+    }
+}
+
+/// RGBA8 image embedded as a PNG buffer view inside the `.glb`.
+#[derive(Clone, Debug)]
+pub struct KitImage {
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Kit frame (Z-up, +x front) to glTF frame (Y-up, +z front): `(x, y, z) -> (y, z, x)`.
+#[inline]
+fn kit_to_yup(v: [f32; 3]) -> [f32; 3] {
+    [v[1], v[2], v[0]]
+}
+
+#[inline]
+fn kit_quat_to_yup(q: [f32; 4]) -> [f32; 4] {
+    [q[1], q[2], q[0], q[3]]
+}
+
+#[inline]
+fn kit_tangent_to_yup(t: [f32; 4]) -> [f32; 4] {
+    [t[1], t[2], t[0], t[3]]
+}
+
+fn validate_scene(scene: &KitScene) -> Result<(), String> {
+    if scene.meshes.is_empty() {
+        return Err("scene has no meshes".to_string());
+    }
+    if scene.materials.is_empty() {
+        return Err("scene has no materials".to_string());
+    }
+    for (i, img) in scene.images.iter().enumerate() {
+        if !(1..=8192).contains(&img.width) || !(1..=8192).contains(&img.height) {
+            return Err(format!("image[{i}] '{}' dimensions {}x{} out of 1..=8192", img.name, img.width, img.height));
+        }
+        let expected = (img.width as usize).checked_mul(img.height as usize).and_then(|n| n.checked_mul(4));
+        if expected != Some(img.rgba.len()) {
+            return Err(format!(
+                "image[{i}] '{}' rgba length {} != {}x{}x4",
+                img.name,
+                img.rgba.len(),
+                img.width,
+                img.height
+            ));
+        }
+    }
+    let img_count = scene.images.len();
+    for (i, mat) in scene.materials.iter().enumerate() {
+        if !mat.base_color_factor.iter().all(|v| v.is_finite())
+            || !mat.metallic_factor.is_finite()
+            || !mat.roughness_factor.is_finite()
+            || !mat.normal_scale.is_finite()
+            || !mat.occlusion_strength.is_finite()
+            || !mat.emissive_factor.iter().all(|v| v.is_finite())
+            || !mat.emissive_strength.is_finite()
+            || mat.emissive_strength < 0.0
+        {
+            return Err(format!("material[{i}] '{}' has non-finite or negative factor", mat.name));
+        }
+        if mat.emissive_factor.iter().any(|&v| !(0.0..=1.0).contains(&v)) {
+            return Err(format!(
+                "material[{i}] '{}' emissive_factor {:?} must be in [0, 1] (use emissive_strength for HDR)",
+                mat.name, mat.emissive_factor
+            ));
+        }
+        if let KitAlpha::Mask(c) = mat.alpha
+            && !c.is_finite()
+        {
+            return Err(format!("material[{i}] '{}' has non-finite alpha cutoff", mat.name));
+        }
+        if let Some(t) = mat.transmission
+            && !t.is_finite()
+        {
+            return Err(format!("material[{i}] '{}' has non-finite transmission", mat.name));
+        }
+        if let Some(ior) = mat.ior
+            && (!ior.is_finite() || ior <= 0.0)
+        {
+            return Err(format!("material[{i}] '{}' has invalid ior {ior}", mat.name));
+        }
+        if let Some(vol) = mat.volume
+            && (!vol.thickness.is_finite()
+                || !vol.attenuation_distance.is_finite()
+                || !vol.attenuation_color.iter().all(|v| v.is_finite()))
+        {
+            return Err(format!("material[{i}] '{}' has non-finite volume parameter", mat.name));
+        }
+        for (slot, idx) in [
+            ("base_color_texture", mat.base_color_texture),
+            ("orm_texture", mat.orm_texture),
+            ("normal_texture", mat.normal_texture),
+            ("emissive_texture", mat.emissive_texture),
+        ] {
+            if let Some(ix) = idx
+                && ix >= img_count
+            {
+                return Err(format!("material[{i}] '{}' {slot} {ix} out of range (images {img_count})", mat.name));
+            }
+        }
+    }
+    for (mi, mesh) in scene.meshes.iter().enumerate() {
+        if mesh.primitives.is_empty() {
+            return Err(format!("mesh[{mi}] '{}' has no primitives", mesh.name));
+        }
+        for (pi, prim) in mesh.primitives.iter().enumerate() {
+            prim.validate(scene.materials.len())
+                .map_err(|e| format!("mesh[{mi}] '{}' primitive[{pi}]: {e}", mesh.name))?;
+        }
+    }
+
+    // Validate node indices, single-parent tree invariant, and acyclicity.
+    let node_count = scene.nodes.len();
+    let mut parent_count = vec![0usize; node_count];
+    for (ni, node) in scene.nodes.iter().enumerate() {
+        if !node.translation.iter().all(|v| v.is_finite())
+            || !node.rotation.iter().all(|v| v.is_finite())
+            || !node.scale.iter().all(|v| v.is_finite())
+        {
+            return Err(format!("node[{ni}] '{}' has non-finite TRS", node.name));
+        }
+        if let Some(mi) = node.mesh
+            && mi >= scene.meshes.len()
+        {
+            return Err(format!("node[{ni}] '{}' mesh {mi} out of range", node.name));
+        }
+        for &c in &node.children {
+            if c >= node_count {
+                return Err(format!("node[{ni}] '{}' child {c} out of range (nodes {node_count})", node.name));
+            }
+            if c == ni {
+                return Err(format!("node[{ni}] '{}' has a self-cycle", node.name));
+            }
+            parent_count[c] += 1;
+            if parent_count[c] > 1 {
+                return Err(format!("node {c} has multiple parents (not a tree)"));
+            }
+        }
+    }
+    let mut root_seen = BTreeSet::new();
+    for &r in &scene.roots {
+        if r >= node_count {
+            return Err(format!("root node {r} out of range (nodes {node_count})"));
+        }
+        if !root_seen.insert(r) {
+            return Err(format!("duplicate root node {r}"));
+        }
+        if parent_count[r] > 0 {
+            return Err(format!("root node {r} is also referenced as a child"));
+        }
+    }
+    // DFS cycle detection across all nodes (catches disconnected cycles too).
+    let mut state = vec![0u8; node_count]; // 0 = unvisited, 1 = active, 2 = done
+    fn visit(ni: usize, nodes: &[KitNode], state: &mut [u8]) -> Result<(), String> {
+        state[ni] = 1;
+        for &c in &nodes[ni].children {
+            match state[c] {
+                1 => return Err(format!("cycle detected in node hierarchy at node {c}")),
+                0 => visit(c, nodes, state)?,
+                _ => {}
+            }
+        }
+        state[ni] = 2;
+        Ok(())
+    }
+    for ni in 0..node_count {
+        if state[ni] == 0 {
+            visit(ni, &scene.nodes, &mut state)?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct BinBuilder {
+    bin: Vec<u8>,
+    views: Vec<Value>,
+    accessors: Vec<Value>,
+}
+
+impl BinBuilder {
+    fn align4(&mut self) {
+        while !self.bin.len().is_multiple_of(4) {
+            self.bin.push(0);
+        }
+    }
+
+    fn push_view(&mut self, bytes: &[u8]) -> usize {
+        self.align4();
+        let offset = self.bin.len();
+        self.bin.extend_from_slice(bytes);
+        self.views.push(json!({
+            "buffer": 0,
+            "byteOffset": offset,
+            "byteLength": bytes.len(),
+        }));
+        self.views.len() - 1
+    }
+
+    fn push_vec_f32(&mut self, data: &[f32], n: usize, ty: &str, with_min_max: bool) -> usize {
+        let mut bytes = Vec::with_capacity(data.len() * 4);
+        for &v in data {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let view = self.push_view(&bytes);
+        let count = data.len() / n;
+        let mut acc = json!({
+            "bufferView": view,
+            "componentType": 5126,
+            "count": count,
+            "type": ty,
+        });
+        if with_min_max && count > 0 {
+            let mut lo = vec![f32::INFINITY; n];
+            let mut hi = vec![f32::NEG_INFINITY; n];
+            for e in data.chunks_exact(n) {
+                for k in 0..n {
+                    lo[k] = lo[k].min(e[k]);
+                    hi[k] = hi[k].max(e[k]);
+                }
+            }
+            acc["min"] = json!(lo);
+            acc["max"] = json!(hi);
+        }
+        self.accessors.push(acc);
+        self.accessors.len() - 1
+    }
+
+    fn push_indices(&mut self, indices: &[u32], vertex_count: usize) -> usize {
+        let (comp_type, bytes) = if vertex_count <= 65_535 {
+            let mut b = Vec::with_capacity(indices.len() * 2);
+            for &ix in indices {
+                b.extend_from_slice(&(ix as u16).to_le_bytes());
+            }
+            (5123u32, b)
+        } else {
+            let mut b = Vec::with_capacity(indices.len() * 4);
+            for &ix in indices {
+                b.extend_from_slice(&ix.to_le_bytes());
+            }
+            (5125u32, b)
+        };
+        let view = self.push_view(&bytes);
+        self.accessors.push(json!({
+            "bufferView": view,
+            "componentType": comp_type,
+            "count": indices.len(),
+            "type": "SCALAR",
+        }));
+        self.accessors.len() - 1
+    }
+}
+
+/// Validate `scene` and encode it as a binary glTF 2.0 (`.glb`) buffer.
+pub fn write_glb(scene: &KitScene) -> Result<Vec<u8>, String> {
+    validate_scene(scene)?;
+    let mut b = BinBuilder::default();
+
+    // Meshes and accessors (converting kit Z-up to glTF Y-up).
+    let mut meshes_json = Vec::with_capacity(scene.meshes.len());
+    for mesh in &scene.meshes {
+        let mut prims_json = Vec::with_capacity(mesh.primitives.len());
+        for prim in &mesh.primitives {
+            let n = prim.positions.len();
+            let mut pos_f32 = Vec::with_capacity(n * 3);
+            let mut nor_f32 = Vec::with_capacity(n * 3);
+            let mut uv_f32 = Vec::with_capacity(n * 2);
+            for i in 0..n {
+                pos_f32.extend_from_slice(&kit_to_yup(prim.positions[i]));
+                nor_f32.extend_from_slice(&kit_to_yup(prim.normals[i]));
+                uv_f32.extend_from_slice(&prim.uvs[i]);
+            }
+            let pos_acc = b.push_vec_f32(&pos_f32, 3, "VEC3", true);
+            let nor_acc = b.push_vec_f32(&nor_f32, 3, "VEC3", false);
+            let uv_acc = b.push_vec_f32(&uv_f32, 2, "VEC2", false);
+            let mut attrs = json!({
+                "POSITION": pos_acc,
+                "NORMAL": nor_acc,
+                "TEXCOORD_0": uv_acc,
+            });
+            if let Some(tangs) = &prim.tangents {
+                let mut tan_f32 = Vec::with_capacity(n * 4);
+                for &t in tangs {
+                    tan_f32.extend_from_slice(&kit_tangent_to_yup(t));
+                }
+                let tan_acc = b.push_vec_f32(&tan_f32, 4, "VEC4", false);
+                attrs["TANGENT"] = json!(tan_acc);
+            }
+            let idx_acc = b.push_indices(&prim.indices, n);
+            prims_json.push(json!({
+                "attributes": attrs,
+                "indices": idx_acc,
+                "material": prim.material,
+            }));
+        }
+        meshes_json.push(json!({
+            "name": mesh.name,
+            "primitives": prims_json,
+        }));
+    }
+
+    // Embedded PNG images and deduplicated textures (one texture per image used).
+    let mut images_json = Vec::with_capacity(scene.images.len());
+    for img in &scene.images {
+        let png_bytes = encode_png_rgba8(img.width, img.height, &img.rgba)?;
+        let view = b.push_view(&png_bytes);
+        images_json.push(json!({
+            "name": img.name,
+            "bufferView": view,
+            "mimeType": "image/png",
+        }));
+    }
+
+    let mut tex_by_image: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut textures_json: Vec<Value> = Vec::new();
+    let mut tex_for_image = |img_idx: usize| -> usize {
+        if let Some(&ti) = tex_by_image.get(&img_idx) {
+            ti
+        } else {
+            let ti = textures_json.len();
+            textures_json.push(json!({ "source": img_idx, "sampler": 0 }));
+            tex_by_image.insert(img_idx, ti);
+            ti
+        }
+    };
+
+    // Materials and used extensions.
+    let mut extensions_used: BTreeSet<&'static str> = BTreeSet::new();
+    let mut materials_json = Vec::with_capacity(scene.materials.len());
+    for mat in &scene.materials {
+        let mut pbr = json!({
+            "baseColorFactor": mat.base_color_factor,
+            "metallicFactor": mat.metallic_factor,
+            "roughnessFactor": mat.roughness_factor,
+        });
+        if let Some(img_idx) = mat.base_color_texture {
+            pbr["baseColorTexture"] = json!({ "index": tex_for_image(img_idx) });
+        }
+        if let Some(img_idx) = mat.orm_texture {
+            pbr["metallicRoughnessTexture"] = json!({ "index": tex_for_image(img_idx) });
+        }
+
+        let mut mj = json!({
+            "name": mat.name,
+            "pbrMetallicRoughness": pbr,
+        });
+
+        if let Some(img_idx) = mat.orm_texture {
+            let mut occ = json!({ "index": tex_for_image(img_idx) });
+            if (mat.occlusion_strength - 1.0).abs() > 1.0e-6 {
+                occ["strength"] = json!(mat.occlusion_strength);
+            }
+            mj["occlusionTexture"] = occ;
+        }
+        if let Some(img_idx) = mat.normal_texture {
+            let mut nor = json!({ "index": tex_for_image(img_idx) });
+            if (mat.normal_scale - 1.0).abs() > 1.0e-6 {
+                nor["scale"] = json!(mat.normal_scale);
+            }
+            mj["normalTexture"] = nor;
+        }
+        if let Some(img_idx) = mat.emissive_texture {
+            mj["emissiveTexture"] = json!({ "index": tex_for_image(img_idx) });
+        }
+        if mat.emissive_factor != [0.0, 0.0, 0.0] {
+            mj["emissiveFactor"] = json!(mat.emissive_factor);
+        }
+        if let KitAlpha::Mask(cutoff) = mat.alpha {
+            mj["alphaMode"] = json!("MASK");
+            mj["alphaCutoff"] = json!(cutoff);
+        }
+        if mat.double_sided {
+            mj["doubleSided"] = json!(true);
+        }
+
+        let mut exts = serde_json::Map::new();
+        if (mat.emissive_strength - 1.0).abs() > 1.0e-6 {
+            extensions_used.insert("KHR_materials_emissive_strength");
+            exts.insert(
+                "KHR_materials_emissive_strength".to_string(),
+                json!({ "emissiveStrength": mat.emissive_strength }),
+            );
+        }
+        if let Some(tr) = mat.transmission {
+            extensions_used.insert("KHR_materials_transmission");
+            exts.insert("KHR_materials_transmission".to_string(), json!({ "transmissionFactor": tr }));
+        }
+        if let Some(ior) = mat.ior {
+            extensions_used.insert("KHR_materials_ior");
+            exts.insert("KHR_materials_ior".to_string(), json!({ "ior": ior }));
+        }
+        if let Some(vol) = mat.volume {
+            extensions_used.insert("KHR_materials_volume");
+            exts.insert(
+                "KHR_materials_volume".to_string(),
+                json!({
+                    "thicknessFactor": vol.thickness,
+                    "attenuationDistance": vol.attenuation_distance,
+                    "attenuationColor": vol.attenuation_color,
+                }),
+            );
+        }
+        if !exts.is_empty() {
+            mj["extensions"] = Value::Object(exts);
+        }
+        materials_json.push(mj);
+    }
+
+    // Nodes.
+    let mut nodes_json = Vec::with_capacity(scene.nodes.len());
+    for node in &scene.nodes {
+        let mut nj = json!({ "name": node.name });
+        if node.translation != [0.0, 0.0, 0.0] {
+            nj["translation"] = json!(kit_to_yup(node.translation));
+        }
+        if node.rotation != [0.0, 0.0, 0.0, 1.0] {
+            nj["rotation"] = json!(kit_quat_to_yup(node.rotation));
+        }
+        if node.scale != [1.0, 1.0, 1.0] {
+            nj["scale"] = json!(kit_to_yup(node.scale));
+        }
+        if !node.children.is_empty() {
+            nj["children"] = json!(node.children);
+        }
+        if let Some(mi) = node.mesh {
+            nj["mesh"] = json!(mi);
+        }
+        nodes_json.push(nj);
+    }
+
+    b.align4();
+    let mut root = json!({
+        "asset": {
+            "version": "2.0",
+            "generator": "Manifold Engine realism kit",
+        },
+        "scene": 0,
+        "scenes": [{
+            "name": scene.name,
+            "nodes": scene.roots,
+        }],
+        "nodes": nodes_json,
+        "meshes": meshes_json,
+        "materials": materials_json,
+        "accessors": b.accessors,
+        "bufferViews": b.views,
+        "buffers": [{ "byteLength": b.bin.len() }],
+    });
+    if !images_json.is_empty() {
+        root["images"] = Value::Array(images_json);
+    }
+    if !textures_json.is_empty() {
+        root["textures"] = Value::Array(textures_json);
+        root["samplers"] = json!([{
+            "magFilter": 9729,
+            "minFilter": 9987,
+            "wrapS": 10497,
+            "wrapT": 10497,
+        }]);
+    }
+    if !extensions_used.is_empty() {
+        let list: Vec<&str> = extensions_used.into_iter().collect();
+        root["extensionsUsed"] = json!(list);
+    }
+
+    let mut json_bytes = serde_json::to_vec(&root).map_err(|e| format!("failed to serialise glTF JSON: {e}"))?;
+    while !json_bytes.len().is_multiple_of(4) {
+        json_bytes.push(b' ');
+    }
+
+    let total_len = 12 + 8 + json_bytes.len() + 8 + b.bin.len();
+    let mut glb = Vec::with_capacity(total_len);
+    glb.extend_from_slice(b"glTF");
+    glb.extend_from_slice(&2u32.to_le_bytes());
+    glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+    // JSON chunk
+    glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+    glb.extend_from_slice(&json_bytes);
+    // BIN chunk
+    glb.extend_from_slice(&(b.bin.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+    glb.extend_from_slice(&b.bin);
+    Ok(glb)
+}

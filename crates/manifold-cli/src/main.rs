@@ -7,6 +7,7 @@
 
 mod asset_cmd;
 mod audio_cmd;
+mod kit_cmd;
 mod look_cmd;
 
 use manifold_assets::{
@@ -41,6 +42,10 @@ fn main() {
 
     // `manifold <subcommand> --help` prints that subcommand's usage instead of running it.
     if args[1..].iter().any(|a| a == "--help" || a == "-h") {
+        if args[0] == "make" && args.get(1).is_some_and(|a| a == "realism-kit") {
+            println!("{}", kit_cmd::realism_kit_usage());
+            return;
+        }
         if matches!(args[0].as_str(), "asset" | "make") {
             let _ = asset_cmd::cmd_asset(&["--help".to_string()]);
             return;
@@ -59,6 +64,7 @@ fn main() {
 
     let result = match args[0].as_str() {
         "info" => cmd_info(),
+        "make" if args.get(1).is_some_and(|a| a == "realism-kit") => kit_cmd::cmd_realism_kit(&args[2..]),
         "asset" | "make" => asset_cmd::cmd_asset(&args[1..]),
         "bake-assets" => cmd_bake_assets(&args[1..]),
         "audio" => cmd_audio(&args[1..]),
@@ -92,6 +98,7 @@ USAGE:
 SUBCOMMANDS:
   info        Enumerate GPUs (NVIDIA, AMD, Apple Silicon, Intel), backends (DX12/Vulkan/Metal) & upscalers
   asset|make  Universal Asset Forge: create ANY new 3D mesh, PBR material, SFX, music, NPC, sky, or level in 1 command, import files, compile TOML recipes, or GPU-preview (`asset --help`)
+  make realism-kit  Write the generated realism test kit (glTF + PBR maps + kit.toml) (`make realism-kit --help`)
   bake-assets Materialize the 837-file Starter Content pack (200 .glb models, 128 PBR .toml/.png, 65 .wav SFX & music, 20 skies, 20 NPC templates, 10 levels)
   audio       Audio Center: `list`, `preview <slug>`, `validate`, `score`, `timeline <file>`, `init-score` (`audio --help`)
   levels      Inspect the Level Manager playlist (`levels list`) or validate all campaign levels (`levels validate`)
