@@ -22,8 +22,9 @@ use manifold_procgen::{ComposeConfig, LevelArchetype, compose_level};
 use manifold_render::fixtures::{ALL_FIXTURES, Fixture, FixtureId};
 use manifold_render::{
     BackendPreference, DebugView, FrameScene, MsStats, PARITY_RANGE, ParityMeshes, QualityPreset, RayQuality,
-    RenderConfig, Renderer, ShadingModel, UpscaleMode, create_headless_context, enumerate_adapters, fixtures,
-    render_cpu_preview_png, render_unfolded_map_png, summarize_pass_timings,
+    RenderConfig, Renderer, ShadingModel, UpscaleMode, WALK_COST_JOBS, WalkCostReport, create_headless_context,
+    enumerate_adapters, fixtures, render_cpu_preview_png, render_unfolded_map_png, summarize_pass_timings,
+    walk_cost_job_name,
 };
 use manifold_ui::{UiController, UiLevelItem, UiScreen, UiSettingsSnapshot};
 use serde::{Deserialize, Serialize};
@@ -133,7 +134,7 @@ fn subcommand_usage(cmd: &str) -> Option<String> {
             "manifold agree [WORLD SOURCE] [--fixture NAME|all] [--shading stylised|physical] [--meshes] [--backend auto|vulkan|dx12|metal]\n  CPU vs GPU primary-ray parity; exit 1 below 99.5%.\n  --fixture NAME|all  test a built-in fixture scene (room_lights, courtyard_sun, portals, meshes, materials, dynamic) or all six instead of a world source\n  --shading S  stylised (default) or physical (compiles the physical set first)\n  --meshes  also trace the level's placed meshes on both sides (instances and triangles must agree)\n{WORLD_FLAGS}"
         ),
         "bench" => format!(
-            "manifold bench [WORLD SOURCE] [--fixture NAME] [--shading stylised|physical] [--memory] [--size WxH] [--frames N] [--passes] [--preset P] [--quality Q] [--warmup W] [--sprites N [--sprites-here]] [--decals N] [--backend auto|vulkan|dx12|metal]\n  Time shader compilation and frames; --sprites adds N spark billboards (spread over every cell, or all in the player's cell), --decals places N decals over the cells' floors, walls and ceilings.\n  --fixture NAME  render a built-in fixture scene (room_lights, courtyard_sun, portals, meshes, materials, dynamic) instead of a world source\n  --shading S  stylised (default) or physical (compiles the physical set first)\n  --memory  list the GPU memory of every texture and buffer the renderer holds\n  --passes  per-frame wall, CPU and per-pass GPU times (median, p90); waits for the GPU every frame\n  --warmup W  frames rendered before measuring (default 0; 16 with --passes)\n{WORLD_FLAGS}"
+            "manifold bench [WORLD SOURCE] [--fixture NAME] [--shading stylised|physical] [--memory] [--walk-cost] [--size WxH] [--frames N] [--passes] [--preset P] [--quality Q] [--warmup W] [--sprites N [--sprites-here]] [--decals N] [--backend auto|vulkan|dx12|metal]\n  Time shader compilation and frames; --sprites adds N spark billboards (spread over every cell, or all in the player's cell), --decals places N decals over the cells' floors, walls and ceilings.\n  --fixture NAME  render a built-in fixture scene (room_lights, courtyard_sun, portals, meshes, materials, dynamic) instead of a world source\n  --shading S  stylised (default) or physical (compiles the physical set first)\n  --memory  list the GPU memory of every texture and buffer the renderer holds\n  --walk-cost  after the run, render the scene in the walk-cost view at the traced size and print per-job iteration means and cut-short fractions\n  --passes  per-frame wall, CPU and per-pass GPU times (median, p90); waits for the GPU every frame\n  --warmup W  frames rendered before measuring (default 0; 16 with --passes)\n{WORLD_FLAGS}"
         ),
         "new" => "manifold new <slug> [--mode euclidean|non_euclidean] [--dir <folder>] [--member] [--force]\n  Scaffold a game crate with its own [workspace] and Cargo.lock, so building it never changes\n  the engine's Cargo.lock. Default folder: games/<slug>; run it with `cd games/<slug>` then\n  `cargo run`. Inside this checkout it depends on the engine crates by relative path, starts\n  from a copy of the engine's Cargo.lock and shares the engine's target/ (.cargo/config.toml).\n  With --dir outside this checkout it depends on the engine by absolute path and has its own\n  target/. --member scaffolds the old layout instead: a member of this workspace (folder\n  directly under games/) that you add to `members` in the root Cargo.toml by hand, which\n  changes the engine's Cargo.lock. Refuses a non-empty folder unless --force.".to_string(),
         "look-hashes" => "manifold look-hashes [--fixture NAME] [--shading stylised|physical] [--out FILE] [--backend auto|vulkan|dx12|metal]\n  Render the six built-in fixture scenes (room_lights, courtyard_sun, portals, meshes, materials, dynamic) at every case and print `<case> rgba=<hash> resolved=<hash>` lines; compare two runs with diff.".to_string(),
@@ -1059,6 +1060,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     let mut fixture_id: Option<FixtureId> = None;
     let mut shading = ShadingModel::Stylised;
     let mut show_memory = false;
+    let mut show_walk_cost = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -1077,6 +1079,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
                 i += 1;
             }
             "--memory" => show_memory = true,
+            "--walk-cost" => show_walk_cost = true,
             _ => {}
         }
         i += 1;
@@ -1276,6 +1279,9 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             println!("  Placed decals  : {} drawn", session.placed_decals().len() - renderer.dropped_placed_decals());
         }
     }
+    if show_walk_cost {
+        run_bench_walk_cost(&ctx, &mut renderer, &source, extra_sprites, sprites_here)?;
+    }
     Ok(())
 }
 
@@ -1351,6 +1357,100 @@ fn print_bench_memory(renderer: &Renderer, show_list: bool) {
             println!("    {:<36} {:>12} B  {:>6.2} MiB", e.label, e.bytes, e.bytes as f64 / 1_048_576.0);
         }
     }
+}
+
+fn run_bench_walk_cost(
+    ctx: &manifold_render::GpuContext,
+    renderer: &mut Renderer,
+    source: &BenchSource,
+    extra_sprites: usize,
+    sprites_here: bool,
+) -> Result<(), String> {
+    const WALK_COST_FRAMES: u32 = 8;
+    renderer.set_gpu_timing(false);
+    let traced = renderer.render_size();
+    renderer.config.debug_view = DebugView::WalkCost;
+    renderer.config.output_size = traced;
+    renderer.config.upscale_mode = UpscaleMode::Bilinear;
+
+    let mut reports = Vec::with_capacity(WALK_COST_FRAMES as usize);
+    match source {
+        BenchSource::Fixture(f) => {
+            for k in 0..WALK_COST_FRAMES {
+                let scene = f.scene(k == 0);
+                let _ = renderer.render_to_rgba8(&ctx.device, &ctx.queue, &scene);
+                let rep = renderer.read_walk_cost(&ctx.device, &ctx.queue);
+                if rep.pixels == 0 {
+                    return Err("walk-cost readback returned 0 pixels".to_string());
+                }
+                reports.push(rep);
+            }
+        }
+        BenchSource::World(session) => {
+            let (meshes, mut sprites) = session.build_visual_entities();
+            add_bench_sprites(session, &mut sprites, extra_sprites, sprites_here);
+            let dyn_lights = session.build_dynamic_lights();
+            for k in 0..WALK_COST_FRAMES {
+                let scene = FrameScene {
+                    world: Some(&session.world),
+                    camera: session.player.camera(&session.world),
+                    flashlight: session.flashlight_state(),
+                    sprites: &sprites,
+                    meshes: Some(&meshes),
+                    dynamic_lights: &dyn_lights,
+                    sky: session.world.meta.sky,
+                    fog_color: session.world.meta.fog_color,
+                    fog_density: session.world.meta.fog_density,
+                    light_color: session.world.meta.light_color,
+                    time_secs: session.elapsed_secs,
+                    post: session.post,
+                    hud: None,
+                    hud_overlay_rgba: None,
+                    hud_overlay_revision: None,
+                    hud_overlay_dirty: None,
+                    reset_history: k == 0,
+                    view_player: 0,
+                };
+                let _ = renderer.render_to_rgba8(&ctx.device, &ctx.queue, &scene);
+                let rep = renderer.read_walk_cost(&ctx.device, &ctx.queue);
+                if rep.pixels == 0 {
+                    return Err("walk-cost readback returned 0 pixels".to_string());
+                }
+                reports.push(rep);
+            }
+        }
+    }
+
+    let mean = WalkCostReport::mean_of(&reports);
+    println!(
+        "  Walk cost      : {}, traced {}x{}, {WALK_COST_FRAMES} frames, iterations per pixel (GPU-independent)",
+        mean.shading.name(),
+        traced.0,
+        traced.1,
+    );
+    println!(
+        "    gbuffer      : {:.3} iterations (mesh states {:.3}), at its bound {:.3} %",
+        mean.gbuffer_iterations,
+        mean.gbuffer_mesh_iterations,
+        mean.gbuffer_exhausted * 100.0,
+    );
+    println!(
+        "    light loop   : {:.3} iterations, at its bound {:.3} %",
+        mean.light_iterations,
+        mean.light_exhausted * 100.0,
+    );
+    for j in 0..WALK_COST_JOBS {
+        if let Some(name) = walk_cost_job_name(mean.shading, j) {
+            let label = format!("job {j} {name}");
+            println!(
+                "    {label:<23}: {:.3} iterations, cut short {:.3} %",
+                mean.job_iterations[j],
+                mean.jobs_cut_short[j] * 100.0,
+            );
+        }
+    }
+    println!("    {:<23}: {:.3} %", "any job cut short", mean.any_cut_short * 100.0);
+    Ok(())
 }
 
 fn print_agree_world_report(ctx: &manifold_render::GpuContext, rep: &manifold_render::ParityReport) {
