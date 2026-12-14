@@ -323,6 +323,51 @@ pub const DEFAULT_TEXTURE_BUDGET: u64 = 2 << 30;
 /// this, below D3D12's per-resource size limit).
 pub const MAX_CLASS_ARRAY_BYTES: u64 = 3 << 29;
 
+/// Which way the green channel of a tangent-space normal map points (side-car key
+/// `normal_convention`). The engine's own generated maps are DirectX.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum NormalConvention {
+    /// Green points up the image (`+Y`; glTF, Blender, Unity, most libraries' "GL" maps).
+    #[serde(rename = "gl", alias = "opengl")]
+    OpenGl,
+    /// Green points down the image (`-Y`; Unreal, "DX" maps, the engine's own bakes).
+    #[default]
+    #[serde(rename = "dx", alias = "directx")]
+    DirectX,
+}
+
+impl NormalConvention {
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::DirectX)
+    }
+}
+
+/// How an override's images are laid on cell surfaces (per material id).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct SurfaceLayout {
+    /// Normal-map convention (used in physical shading only; the stylised model keeps its legacy
+    /// frame, in which the convention has no meaning).
+    pub normal_convention: NormalConvention,
+    /// `true`: rows run top-down and columns left to right as seen from the surface's front
+    /// (floors: north at the top; ceilings: seen from below with north at the top; walls: seen from
+    /// inside the cell). `false` (default): today's layout (rows bottom-up on walls, mirrored on
+    /// floors). Both shading models.
+    pub image_upright: bool,
+}
+
+const DEFAULT_LAYOUT: SurfaceLayout =
+    SurfaceLayout { normal_convention: NormalConvention::DirectX, image_upright: false };
+
+pub(crate) const CUSTOM_SLOT_META_KEYS: &[&str] = &[
+    "source",
+    "emissive",
+    "emissive_strength",
+    "scale",
+    "normal_convention",
+    "image_upright",
+];
+
 /// Side-car metadata of a custom PBR slot override, stored next to its maps as
 /// `assets/textures/custom/<slot>.toml`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -339,6 +384,12 @@ pub struct CustomSlotMeta {
     /// Size of one image in cells, `[0.001, 1]` (1.0 = one image per cell face).
     #[serde(default = "default_override_scale", skip_serializing_if = "is_default_override_scale")]
     pub scale: f32,
+    /// Tangent-space normal map green-channel convention (`"dx"` default, `"gl"` for OpenGL `+Y`).
+    #[serde(default, skip_serializing_if = "NormalConvention::is_default")]
+    pub normal_convention: NormalConvention,
+    /// `true` to lay rows top-down and columns left to right as seen from the surface's front.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub image_upright: bool,
 }
 
 fn default_emissive_strength() -> f32 {
@@ -373,7 +424,14 @@ pub fn checked_override_scale(raw: f32) -> Result<f32, String> {
 
 impl Default for CustomSlotMeta {
     fn default() -> Self {
-        Self { source: String::new(), emissive: [0.0; 3], emissive_strength: 1.0, scale: 1.0 }
+        Self {
+            source: String::new(),
+            emissive: [0.0; 3],
+            emissive_strength: 1.0,
+            scale: 1.0,
+            normal_convention: NormalConvention::DirectX,
+            image_upright: false,
+        }
     }
 }
 
@@ -397,12 +455,25 @@ pub struct MaterialOverride {
     pub emissive_strength: f32,
     /// Image size in cells, `[0.001, 1]` (see [`CustomSlotMeta::scale`]; default 1.0).
     pub scale: f32,
+    /// Tangent-space normal map convention (physical shading only; default [`NormalConvention::DirectX`]).
+    pub normal_convention: NormalConvention,
+    /// `true` to lay images upright on cell surfaces (both shading models; default `false`).
+    pub image_upright: bool,
 }
 
 impl MaterialOverride {
     /// `albedo` alone: flat normal, uniform ORM, no emission, one image per cell face.
     pub fn new(albedo: AtlasImage) -> Self {
-        Self { albedo, normal: None, orm: None, emissive: [0.0; 3], emissive_strength: 1.0, scale: 1.0 }
+        Self {
+            albedo,
+            normal: None,
+            orm: None,
+            emissive: [0.0; 3],
+            emissive_strength: 1.0,
+            scale: 1.0,
+            normal_convention: NormalConvention::DirectX,
+            image_upright: false,
+        }
     }
 }
 
@@ -435,6 +506,9 @@ pub struct AssetRegistry {
     /// image per cell face; 0.5 = the image repeats twice across a cell). Read from the `scale`
     /// key of `textures/custom/<slug>.toml`; the renderer treats a value outside the range as 1.0.
     pub custom_pbr_scale: [f32; 256],
+    /// Per material id `0..=254`: how its override images are laid on surfaces (side-car keys
+    /// `normal_convention`, `image_upright`; `MaterialOverride` fields). Uploaded with the overrides.
+    pub custom_pbr_layout: [SurfaceLayout; 256],
     /// Per material id: base layer of the three layers [`AssetRegistry::set_material_override`]
     /// gave the slot, kept after a clear so the layers are reused (`u32::MAX` = none).
     custom_pbr_alloc: [u32; 256],
@@ -588,6 +662,7 @@ impl AssetRegistry {
             custom_pbr_slots: [u32::MAX; 256],
             custom_pbr_emissive: [[0.0; 4]; 256],
             custom_pbr_scale: [1.0; 256],
+            custom_pbr_layout: [DEFAULT_LAYOUT; 256],
             custom_pbr_alloc: [u32::MAX; 256],
             custom_pbr_revision: 0,
             custom_pbr_layer_revs: Vec::new(),
@@ -626,6 +701,7 @@ impl AssetRegistry {
             custom_pbr_slots: [u32::MAX; 256],
             custom_pbr_emissive: [[0.0; 4]; 256],
             custom_pbr_scale: [1.0; 256],
+            custom_pbr_layout: [DEFAULT_LAYOUT; 256],
             custom_pbr_alloc: [u32::MAX; 256],
             custom_pbr_revision: 0,
             custom_pbr_layer_revs: Vec::new(),
@@ -821,13 +897,30 @@ impl AssetRegistry {
                     load_png_rgba_256(&orm_path).unwrap_or_else(|| default_orm_256(def.roughness, def.metallic));
                 let meta_path = custom_dir.join(format!("{}.toml", def.slug));
                 let meta = match fs::read_to_string(&meta_path) {
-                    Ok(raw) => match toml::from_str::<CustomSlotMeta>(&raw) {
-                        Ok(m) => Some(m),
-                        Err(e) => {
-                            reg.warn(format!("ignored '{}': {e}", meta_path.display()));
-                            None
+                    Ok(raw) => {
+                        if let Ok(table) = raw.parse::<toml::Table>() {
+                            let mut unknown: Vec<&str> = table
+                                .keys()
+                                .map(String::as_str)
+                                .filter(|k| !CUSTOM_SLOT_META_KEYS.contains(k))
+                                .collect();
+                            unknown.sort_unstable();
+                            for k in unknown {
+                                reg.warn(format!(
+                                    "unknown key '{k}' in '{}' (valid: {})",
+                                    meta_path.display(),
+                                    CUSTOM_SLOT_META_KEYS.join(", ")
+                                ));
+                            }
                         }
-                    },
+                        match toml::from_str::<CustomSlotMeta>(&raw) {
+                            Ok(m) => Some(m),
+                            Err(e) => {
+                                reg.warn(format!("ignored '{}': {e}", meta_path.display()));
+                                None
+                            }
+                        }
+                    }
                     Err(_) => None,
                 };
                 let scale = match meta.as_ref().map(|m| checked_override_scale(m.scale)) {
@@ -847,9 +940,15 @@ impl AssetRegistry {
                         1.0
                     }
                 };
+                let layout = meta
+                    .as_ref()
+                    .map(|m| SurfaceLayout { normal_convention: m.normal_convention, image_upright: m.image_upright })
+                    .unwrap_or(DEFAULT_LAYOUT);
                 let (e, s) = meta.map(|m| (m.emissive, m.emissive_strength)).unwrap_or(([0.0; 3], 1.0));
                 let emissive = [e[0] * s, e[1] * s, e[2] * s, 1.0];
-                if let Err(e) = reg.put_override_layers(def.id, albedo_256, normal_256, orm_256, emissive, scale) {
+                if let Err(e) =
+                    reg.put_override_layers(def.id, albedo_256, normal_256, orm_256, emissive, scale, layout)
+                {
                     reg.warn(format!("skipped custom PBR override '{}': {e}", def.slug));
                 }
             }
@@ -1393,7 +1492,8 @@ impl AssetRegistry {
             }
         };
         let (e, s) = (o.emissive, o.emissive_strength);
-        self.put_override_layers(slot, albedo, normal, orm, [e[0] * s, e[1] * s, e[2] * s, 1.0], scale)
+        let layout = SurfaceLayout { normal_convention: o.normal_convention, image_upright: o.image_upright };
+        self.put_override_layers(slot, albedo, normal, orm, [e[0] * s, e[1] * s, e[2] * s, 1.0], scale, layout)
             .map_err(|e| format!("material slot {slot}: {e}"))
     }
 
@@ -1409,6 +1509,7 @@ impl AssetRegistry {
         self.custom_pbr_slots[s] = u32::MAX;
         self.custom_pbr_emissive[s] = [0.0; 4];
         self.custom_pbr_scale[s] = 1.0;
+        self.custom_pbr_layout[s] = DEFAULT_LAYOUT;
         self.custom_pbr_revision = next_custom_pbr_revision();
         true
     }
@@ -1432,6 +1533,7 @@ impl AssetRegistry {
     /// those of a cleared slot, else three new ones; layers that another slot's
     /// `custom_pbr_slots` entry points at are never reused. Stamps the registry and the three
     /// layers with one new revision. On an error (no free layers) nothing changes.
+    #[allow(clippy::too_many_arguments)]
     fn put_override_layers(
         &mut self,
         slot: u8,
@@ -1440,6 +1542,7 @@ impl AssetRegistry {
         orm: Vec<u8>,
         emissive: [f32; 4],
         scale: f32,
+        layout: SurfaceLayout,
     ) -> Result<(), String> {
         let s = slot as usize;
         let len = self.custom_pbr_layers.len();
@@ -1478,10 +1581,13 @@ impl AssetRegistry {
                     *a = u32::MAX;
                 }
             }
-            let tables = self.custom_pbr_emissive.iter_mut().zip(self.custom_pbr_scale.iter_mut());
-            for (b, (e, sc)) in self.custom_pbr_slots.iter_mut().zip(tables) {
-                if *b != u32::MAX && !fits(*b) {
-                    (*b, *e, *sc) = (u32::MAX, [0.0; 4], 1.0);
+            for k in 0..self.custom_pbr_slots.len() {
+                let b = self.custom_pbr_slots[k];
+                if b != u32::MAX && !fits(b) {
+                    self.custom_pbr_slots[k] = u32::MAX;
+                    self.custom_pbr_emissive[k] = [0.0; 4];
+                    self.custom_pbr_scale[k] = 1.0;
+                    self.custom_pbr_layout[k] = DEFAULT_LAYOUT;
                 }
             }
             self.custom_pbr_layer_revs = vec![rev; len];
@@ -1507,6 +1613,7 @@ impl AssetRegistry {
         self.custom_pbr_slots[s] = base as u32;
         self.custom_pbr_emissive[s] = emissive;
         self.custom_pbr_scale[s] = scale;
+        self.custom_pbr_layout[s] = layout;
         self.custom_pbr_revision = rev;
         Ok(())
     }

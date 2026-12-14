@@ -43,3 +43,26 @@ fn surface_uv_and_mat(
   let v_box = fract(max(pos.z - c.floor.x, 0.0));
   return vec3<f32>(u_box, v_box, f32(cell_wall_mat(c)));
 }
+
+// Per-axis signs that lay override slot m's image upright (params.z = 1) on a surface of kind surf
+// with geometric normal n: rows top-down and columns left to right as seen from the front
+// (floors: north at the top). (1, 1) = legacy layout.
+fn slot_upright_signs(surf: u32, n: vec3<f32>, m: u32) -> vec2<f32> {
+  if (custom_pbr_slots.params[m].z < 0.5) { return vec2<f32>(1.0, 1.0); }
+  if (surf == SURF_FLOOR) { return vec2<f32>(1.0, -1.0); }
+  if (surf == SURF_CEIL) { return vec2<f32>(-1.0, -1.0); }
+  if (surf == SURF_PILLAR || surf == SURF_PROP) {
+    // Box projection: u runs along +y on x-facing sides and along +x on y-facing sides.
+    let flip_u = select((n.y > 0.0), (n.x < 0.0), abs(n.x) > 0.5);
+    return vec2<f32>(select(1.0, -1.0, flip_u), -1.0);
+  }
+  // Wall slabs, exit panels, risers and soffits: u runs counter-clockwise along the edge (right to
+  // left seen from inside the cell) and v up the wall.
+  return vec2<f32>(-1.0, -1.0);
+}
+
+// Sampling coordinates of override slot m at a cell-surface point (repeat sampler; not wrapped).
+// uv_local is surface_uv_and_mat's uv. With upright off this is uv_local / scale bit-identically.
+fn slot_uv(c: Cell, surf: u32, pos: vec3<f32>, n: vec3<f32>, hit_index: u32, uv_local: vec2<f32>, m: u32) -> vec2<f32> {
+  return (uv_local * slot_upright_signs(surf, n, m)) / max(custom_pbr_slots.params[m].x, 1.0e-3);
+}

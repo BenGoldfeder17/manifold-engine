@@ -1853,10 +1853,12 @@ impl Renderer {
     /// device (slots whose maps do not fit the device's texture-array layers keep their procedural
     /// look, with a warning).
     ///
-    /// Every image is one per cell (scale 1.0); [`Renderer::upload_material_overrides`] also
-    /// uploads each slot's `scale`. Both build the layers' mip chains, so overrides are filtered.
-    /// The next [`Renderer::sync_material_overrides`] replaces what this uploaded with its
-    /// registry's overrides.
+    /// Every image is one per cell (scale 1.0), DirectX normal convention, and legacy orientation
+    /// (this slice-only method cannot declare an OpenGL normal map or an upright image; use
+    /// [`AssetRegistry::set_material_override`] + [`Renderer::upload_material_overrides`]). Both
+    /// build the layers' mip chains, so overrides are filtered. The next
+    /// [`Renderer::sync_material_overrides`] replaces what this uploaded with its registry's
+    /// overrides.
     pub fn upload_custom_pbr_materials(
         &mut self,
         device: &wgpu::Device,

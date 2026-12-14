@@ -19,13 +19,25 @@ struct CellSurfMat {
   metallic: f32,
   emissive: vec3<f32>,
   bump: vec3<f32>,
+  occlusion: f32,
+  authored: f32,
 }
 
 // Procedural material plus the optional image override of one cell surface (primary hits).
 // `tex_footprint` is the true pixel footprint in cells and `cos_view` the view cosine in the
 // hit chart, both for the override's mip level. The only place primary hits on cell surfaces
 // evaluate a material (shade_cell_primary calls it once, or twice inside a floor blend's band).
-fn eval_cell_surface(mi: MatIn, m_surf: u32, tex_footprint: f32, cos_view: f32) -> CellSurfMat {
+fn eval_cell_surface(
+  mi: MatIn,
+  m_surf: u32,
+  tex_footprint: f32,
+  cos_view: f32,
+  c: Cell,
+  surf: u32,
+  pos: vec3<f32>,
+  frame_n: vec3<f32>,
+  hit_index: u32,
+) -> CellSurfMat {
   var o: CellSurfMat;
   let s = evaluate_material(mi);
   o.albedo = s.albedo;
@@ -33,7 +45,9 @@ fn eval_cell_surface(mi: MatIn, m_surf: u32, tex_footprint: f32, cos_view: f32) 
   o.gloss = s.gloss;
   o.metallic = clamp((s.gloss - 0.45) * 1.9, 0.0, 0.94);
   o.emissive = s.emissive * srgb_to_lin(u.light_time.rgb);
-  o.bump = s.bump;
+  o.bump = select(s.bump, vec3<f32>(s.bump.xy * 0.42, s.bump.z), PHYSICAL);
+  o.occlusion = 1.0;
+  o.authored = 0.0;
   // Optional custom image-based PBR texture override (`assets/textures/custom/<slug>_{albedo,normal,orm}.png`)
   if (mi.mat < 255u && m_surf != 6u) {
     let slot_v = custom_pbr_slots.slots[mi.mat >> 2u];
@@ -42,17 +56,28 @@ fn eval_cell_surface(mi: MatIn, m_surf: u32, tex_footprint: f32, cos_view: f32) 
       // Filtered (bilinear up close, trilinear mips far away) at the level the true pixel
       // footprint and the view angle in the hit chart ask for; the repeat sampler tiles `uvs`.
       let sc = custom_pbr_scale(mi.mat);
-      let uvs = mi.uv / sc;
+      let uvs = slot_uv(c, surf, pos, frame_n, hit_index, mi.uv, mi.mat);
       let lod = custom_pbr_lod(sc, tex_footprint, cos_view);
       let c_alb = textureSampleLevel(t_custom_pbr, s_mesh_tex, uvs, i32(base_layer), lod).rgb;
-      let c_nrm = textureSampleLevel(t_custom_pbr, s_mesh_tex, uvs, i32(base_layer + 1u), lod).rgb * 2.0 - vec3<f32>(1.0);
+      let c_nrm_raw = textureSampleLevel(t_custom_pbr, s_mesh_tex, uvs, i32(base_layer + 1u), lod).rgb;
+      let c_nrm = c_nrm_raw * 2.0 - vec3<f32>(1.0);
       let c_orm4 = textureSampleLevel(t_custom_pbr, s_mesh_tex, uvs, i32(base_layer + 2u), lod);
       let c_orm = c_orm4.rgb;
-      o.albedo = clamp(c_alb * mix(0.60, 1.0, c_orm.r), vec3<f32>(0.02), vec3<f32>(0.98));
+      o.albedo = select(
+        clamp(c_alb * mix(0.60, 1.0, c_orm.r), vec3<f32>(0.02), vec3<f32>(0.98)),
+        clamp(c_alb, vec3<f32>(0.02), vec3<f32>(0.98)),
+        PHYSICAL
+      );
       o.rough = clamp(c_orm.g, 0.04, 1.0);
       o.metallic = clamp(c_orm.b, 0.0, 0.98);
       o.gloss = clamp(mix((1.0 - o.rough) * 0.48, 0.94, o.metallic), 0.02, 0.96);
-      o.bump = normalize(vec3<f32>(c_nrm.x, c_nrm.y, max(c_nrm.z, 0.25)));
+      o.bump = select(
+        normalize(vec3<f32>(c_nrm.x, c_nrm.y, max(c_nrm.z, 0.25))),
+        phys_override_bump(c_nrm_raw, c, surf, pos, frame_n, hit_index, mi.mat),
+        PHYSICAL
+      );
+      o.occlusion = c_orm.r;
+      o.authored = 1.0;
       // The override's own emission replaces the procedural material's (a neon slot overridden
       // by a photo no longer glows); the ORM alpha masks it per texel.
       let ce = custom_pbr_slots.emissive[mi.mat];
@@ -98,6 +123,7 @@ fn shade_cell_primary(h: PrimaryHit, c: Cell) -> PrimarySurface {
   // mixed by weight; everywhere else this runs once with `min_in` as it is.
   let bt = select(0.0, cell_floor_blend_t(c, h.pos.xy), h.surf == SURF_FLOOR);
   let two = bt > 0.0 && bt < 1.0;
+  let frame_n = h.geom_n;
   var acc: CellSurfMat;
   for (var k = 0u; k < select(1u, 2u, two); k = k + 1u) {
     var mi = min_in;
@@ -106,13 +132,15 @@ fn shade_cell_primary(h: PrimaryHit, c: Cell) -> PrimarySurface {
       mi.mat = select(cell_floor_mat(c), cell_floor_blend_mat(c), k == 1u);
       wk = select(1.0 - bt, bt, k == 1u);
     }
-    let sm = eval_cell_surface(mi, m_surf, tex_fp, cos_view_o);
+    let sm = eval_cell_surface(mi, m_surf, tex_fp, cos_view_o, c, h.surf, h.pos, frame_n, h.index);
     acc.albedo = acc.albedo + sm.albedo * wk;
     acc.rough = acc.rough + sm.rough * wk;
     acc.gloss = acc.gloss + sm.gloss * wk;
     acc.metallic = acc.metallic + sm.metallic * wk;
     acc.emissive = acc.emissive + sm.emissive * wk;
     acc.bump = acc.bump + sm.bump * wk;
+    acc.occlusion = acc.occlusion + sm.occlusion * wk;
+    acc.authored = acc.authored + sm.authored * wk;
   }
   var albedo = acc.albedo;
   var rough = acc.rough;
@@ -121,11 +149,16 @@ fn shade_cell_primary(h: PrimaryHit, c: Cell) -> PrimarySurface {
   var emissive = acc.emissive;
   let bump_ts = acc.bump;
 
-  // Perturb shading normal gently from procedural or image-based tangent-space normal map
+  // Perturb shading normal from procedural (0.42 strength) or physical override (full strength in
+  // true texture frame, re-expressed in the legacy frame so both blend cleanly) tangent-space map.
   let up_ref = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(h.geom_n.z) < 0.9);
   let tang = normalize(cross(up_ref, h.geom_n));
   let bitang = cross(h.geom_n, tang);
-  var shade_n = normalize(tang * bump_ts.x * 0.42 + bitang * bump_ts.y * 0.42 + h.geom_n * bump_ts.z);
+  var shade_n = select(
+    normalize(tang * bump_ts.x * 0.42 + bitang * bump_ts.y * 0.42 + h.geom_n * bump_ts.z),
+    normalize(tang * bump_ts.x + bitang * bump_ts.y + frame_n * bump_ts.z),
+    PHYSICAL
+  );
 
   // Wall signage / decor overlay (32 built-in decors)
   if (h.surf == SURF_WALL && h.index < 4u) {
@@ -235,6 +268,8 @@ fn shade_cell_primary(h: PrimaryHit, c: Cell) -> PrimarySurface {
   ps.metallic = metallic;
   ps.emissive = emissive;
   ps.shade_n = shade_n;
+  ps.occlusion = acc.occlusion;
+  ps.flags = ps.flags | select(0u, PS_FLAG_AUTHORED, acc.authored >= 0.5);
   ps.material = min_in.mat;
   return ps;
 }
