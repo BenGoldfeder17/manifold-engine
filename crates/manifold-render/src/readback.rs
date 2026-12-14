@@ -131,7 +131,7 @@ pub struct ResolvedReadback {
 }
 
 /// Tightly packed copy of a 2D texture (`px_bytes` per texel).
-fn read_texture(
+pub(crate) fn read_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     tex: &wgpu::Texture,
@@ -175,7 +175,7 @@ fn read_texture(
     out
 }
 
-fn f16_to_f32(h: u16) -> f32 {
+pub(crate) fn f16_to_f32(h: u16) -> f32 {
     let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
     let exp = ((h >> 10) & 0x1F) as i32;
     let man = (h & 0x3FF) as f32;

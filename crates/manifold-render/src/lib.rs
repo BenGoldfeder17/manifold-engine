@@ -15,7 +15,11 @@
 
 pub mod debug_cpu;
 pub mod device;
+#[doc(hidden)]
+pub mod fixtures;
 mod readback;
+#[doc(hidden)]
+pub mod test_support;
 
 pub use debug_cpu::{CpuPrimaryHit, trace_primary_with_meshes};
 pub use readback::{GBufferReadback, GBufferSample, ResolvedReadback};

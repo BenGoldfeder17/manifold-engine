@@ -7,6 +7,7 @@
 
 mod asset_cmd;
 mod audio_cmd;
+mod look_cmd;
 
 use manifold_assets::{
     AssetRegistry, AtlasImage, bake_starter_content, starter_euclidean_blueprint, starter_non_euclidean_blueprint,
@@ -65,6 +66,7 @@ fn main() {
         "map" => cmd_map(&args[1..]),
         "agree" => cmd_agree(&args[1..]),
         "bench" => cmd_bench(&args[1..]),
+        "look-hashes" => look_cmd::cmd_look_hashes(&args[1..]),
         "new" => cmd_new(&args[1..]),
         other => Err(format!("unknown subcommand '{other}'. Run `manifold --help`.")),
     };
@@ -96,6 +98,7 @@ SUBCOMMANDS:
   agree       Verify pixel-by-pixel CPU vs GPU primary ray-tracer parity
   bench       Benchmark shader compilation and GPU ray-tracing + upscaling throughput
   new         Scaffold a new standalone game project wired to LevelManager, AudioCenter & Manifold Engine
+  look-hashes Render the built-in fixture scenes and print one FNV-1a hash pair per case (stylised look regression)
 
 Run `manifold <SUBCOMMAND> --help` for a subcommand's options.
 ",
@@ -125,6 +128,7 @@ fn subcommand_usage(cmd: &str) -> Option<String> {
         "agree" => format!("manifold agree [WORLD SOURCE] [--backend auto|vulkan|dx12|metal]\n  CPU vs GPU primary-ray parity; exit 1 below 99.5%.\n{WORLD_FLAGS}"),
         "bench" => format!("manifold bench [WORLD SOURCE] [--size WxH] [--frames N] [--sprites N [--sprites-here]] [--decals N] [--backend auto|vulkan|dx12|metal]\n  Time shader compilation and frames; --sprites adds N spark billboards (spread over every cell, or all in the player's cell), --decals places N decals over the cells' floors, walls and ceilings.\n{WORLD_FLAGS}"),
         "new" => "manifold new <slug> [--mode euclidean|non_euclidean] [--dir <folder>] [--member] [--force]\n  Scaffold a game crate with its own [workspace] and Cargo.lock, so building it never changes\n  the engine's Cargo.lock. Default folder: games/<slug>; run it with `cd games/<slug>` then\n  `cargo run`. Inside this checkout it depends on the engine crates by relative path, starts\n  from a copy of the engine's Cargo.lock and shares the engine's target/ (.cargo/config.toml).\n  With --dir outside this checkout it depends on the engine by absolute path and has its own\n  target/. --member scaffolds the old layout instead: a member of this workspace (folder\n  directly under games/) that you add to `members` in the root Cargo.toml by hand, which\n  changes the engine's Cargo.lock. Refuses a non-empty folder unless --force.".to_string(),
+        "look-hashes" => "manifold look-hashes [--fixture NAME] [--out FILE] [--backend auto|vulkan|dx12|metal]\n  Render the six built-in fixture scenes (room_lights, courtyard_sun, portals, meshes, materials, dynamic) at every case and print `<case> rgba=<hash> resolved=<hash>` lines; compare two runs with diff.".to_string(),
         _ => return None,
     };
     Some(text)
@@ -2550,6 +2554,7 @@ mod tests {
             "agree",
             "bench",
             "new",
+            "look-hashes",
         ] {
             assert!(subcommand_usage(cmd).is_some(), "{cmd}");
         }
