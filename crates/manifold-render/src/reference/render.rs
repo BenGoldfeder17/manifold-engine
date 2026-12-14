@@ -23,6 +23,28 @@ pub const AOV_NONFINITE: u32 = 8;
 /// Centre ray escaped to the sky inside the sun disc.
 pub const AOV_SUN: u32 = 16;
 
+/// Area-light sampling strategy used by [`render_reference`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LightSampling {
+    /// Combine NEE and BSDF hits on visible area lights with the power heuristic (default).
+    #[default]
+    Mis,
+    /// Sample area lights via NEE only (visible-light hits after the camera vertex contribute 0).
+    NeeOnly,
+    /// Skip NEE on visible area lights and rely on BSDF hits (points, spots, invisible shapes, and sun keep NEE).
+    BsdfOnly,
+}
+
+/// How shadow rays treat solid refractive glass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SolidGlassShadows {
+    /// Straight-line attenuation through both interfaces plus Beer-Lambert absorption (default stand-in for caustics).
+    #[default]
+    Straight,
+    /// Shadow rays stop on solid glass (opaque shadow).
+    Opaque,
+}
+
 /// Configuration for [`render_reference`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RefConfig {
@@ -50,6 +72,10 @@ pub struct RefConfig {
     pub clamp: Option<f32>,
     /// Apply material occlusion maps to indirect lighting (default `true`; `false` ignores occlusion maps).
     pub material_occlusion: bool,
+    /// Area-light sampling mode (`Mis`, `NeeOnly`, or `BsdfOnly`).
+    pub light_sampling: LightSampling,
+    /// Shadow-ray mode for solid glass (`Straight` or `Opaque`).
+    pub solid_glass_shadows: SolidGlassShadows,
 }
 
 impl Default for RefConfig {
@@ -67,6 +93,8 @@ impl Default for RefConfig {
             miss_radiance: [0.0; 3],
             clamp: None,
             material_occlusion: true,
+            light_sampling: LightSampling::Mis,
+            solid_glass_shadows: SolidGlassShadows::Straight,
         }
     }
 }
@@ -142,6 +170,14 @@ pub struct RefStats {
     pub light_images: u64,
     /// Lights whose portal unfold reached [`crate::reference::REF_LIGHT_UNFOLD_MAX_CELLS`].
     pub light_images_dropped: u64,
+    /// Camera and secondary rays that directly hit a visible area light shape.
+    pub light_hits: u64,
+    /// Transmissive glass scattering events evaluated along paths.
+    pub glass_events: u64,
+    /// Paths terminated after exceeding [`crate::reference::REF_MAX_GLASS_CROSSINGS`].
+    pub glass_cut: u64,
+    /// NEE attempts skipped because the shading point lay inside a sphere light.
+    pub inside_light: u64,
     /// Wall-clock duration of [`render_reference`] in milliseconds (excluded from determinism checks).
     pub millis: f64,
 }
@@ -156,6 +192,10 @@ impl RefStats {
         self.unsupported_hits += other.unsupported_hits;
         self.material_fallbacks += other.material_fallbacks;
         self.missing_layers += other.missing_layers;
+        self.light_hits += other.light_hits;
+        self.glass_events += other.glass_events;
+        self.glass_cut += other.glass_cut;
+        self.inside_light += other.inside_light;
     }
 }
 

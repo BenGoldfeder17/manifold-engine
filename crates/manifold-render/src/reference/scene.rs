@@ -24,6 +24,9 @@ pub const REF_MAX_LIGHT_IMAGES_PER_VERTEX: usize = 64;
 /// Surface normal offset (cells) applied to spawned secondary and shadow rays.
 pub const REF_RAY_OFFSET: f32 = 2.0e-4;
 
+/// Maximum transmissive glass crossings permitted along one path or shadow ray.
+pub const REF_MAX_GLASS_CROSSINGS: u32 = 16;
+
 /// Default radiance in cd/m^2 per unit of glTF material emissive factor (`STYL_TO_NITS = 614.4`).
 pub const REF_MESH_EMISSIVE_NITS: f32 = 614.4;
 
@@ -382,7 +385,8 @@ pub struct RefSky {
     pub environment: RefEnvironment,
 }
 
-/// An analytic light explicitly sampled by next-event estimation (invisible to primary/BSDF rays).
+/// An analytic light explicitly sampled by next-event estimation (area lights are also visible to
+/// camera and secondary rays when `visible` is true).
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum RefLight {
@@ -399,6 +403,79 @@ pub enum RefLight {
         /// Maximum portal-unfolded reach in cells.
         reach: f32,
     },
+    /// Spot light in `cell`'s chart with Hermite smoothstep cone profile
+    /// `I(theta) = intensity * smoothstep(cos_outer, cos_inner, cos(theta))` and inverse-square
+    /// falloff in metres.
+    Spot {
+        /// Cell containing the spot light.
+        cell: CellId,
+        /// Position of the spot light in `cell`'s local chart.
+        pos: [f32; 3],
+        /// Unit forward direction of the spot cone in `cell`'s local chart.
+        dir: [f32; 3],
+        /// Peak luminous intensity along `dir` in candela (linear RGB, non-negative).
+        intensity: [f32; 3],
+        /// Cosine of the inner full-intensity half-angle (`cos_outer < cos_inner <= 1`).
+        cos_inner: f32,
+        /// Cosine of the outer cutoff half-angle (`-1 <= cos_outer < cos_inner`).
+        cos_outer: f32,
+        /// Maximum portal-unfolded reach in cells.
+        reach: f32,
+    },
+    /// Parallelogram area light centred at `centre` spanned by `+/- half_u`, `+/- half_v`, with
+    /// front normal `normalize(half_u x half_v)` and uniform radiance in cd/m^2.
+    Rect {
+        /// Cell containing the rectangle centre.
+        cell: CellId,
+        /// Centre in `cell`'s local chart.
+        centre: [f32; 3],
+        /// First half-edge vector in `cell`'s local chart.
+        half_u: [f32; 3],
+        /// Second half-edge vector in `cell`'s local chart.
+        half_v: [f32; 3],
+        /// Uniform linear RGB radiance in cd/m^2 (non-negative).
+        radiance: [f32; 3],
+        /// Emit from both sides when true, front side only when false.
+        two_sided: bool,
+        /// Visible to camera and secondary rays (with MIS) when true.
+        visible: bool,
+        /// Maximum portal-unfolded reach in cells (`>= half-diagonal`).
+        reach: f32,
+    },
+    /// Circular disc area light of `radius` about `centre` facing `normal`, uniform radiance in cd/m^2.
+    Disc {
+        /// Cell containing the disc centre.
+        cell: CellId,
+        /// Centre in `cell`'s local chart.
+        centre: [f32; 3],
+        /// Unit front normal in `cell`'s local chart.
+        normal: [f32; 3],
+        /// Disc radius in cells (`> 0`).
+        radius: f32,
+        /// Uniform linear RGB radiance in cd/m^2 (non-negative).
+        radiance: [f32; 3],
+        /// Emit from both sides when true, front side only when false.
+        two_sided: bool,
+        /// Visible to camera and secondary rays (with MIS) when true.
+        visible: bool,
+        /// Maximum portal-unfolded reach in cells (`>= radius`).
+        reach: f32,
+    },
+    /// Spherical area light of uniform radiance in cd/m^2.
+    Sphere {
+        /// Cell containing the sphere centre.
+        cell: CellId,
+        /// Centre in `cell`'s local chart.
+        centre: [f32; 3],
+        /// Sphere radius in cells (`> 0`).
+        radius: f32,
+        /// Uniform linear RGB radiance in cd/m^2 (non-negative).
+        radiance: [f32; 3],
+        /// Visible to camera and secondary rays (with MIS) when true.
+        visible: bool,
+        /// Maximum portal-unfolded reach in cells (`>= radius`).
+        reach: f32,
+    },
 }
 
 impl RefLight {
@@ -407,26 +484,148 @@ impl RefLight {
         Self::Point { cell, pos, intensity, reach: REF_DEFAULT_LIGHT_REACH }
     }
 
+    /// Construct a spot light with the default reach [`REF_DEFAULT_LIGHT_REACH`].
+    pub fn spot(
+        cell: CellId,
+        pos: [f32; 3],
+        dir: [f32; 3],
+        intensity: [f32; 3],
+        cos_inner: f32,
+        cos_outer: f32,
+    ) -> Self {
+        Self::Spot { cell, pos, dir, intensity, cos_inner, cos_outer, reach: REF_DEFAULT_LIGHT_REACH }
+    }
+
+    /// Construct a visible parallelogram area light with the default reach [`REF_DEFAULT_LIGHT_REACH`].
+    pub fn rect(
+        cell: CellId,
+        centre: [f32; 3],
+        half_u: [f32; 3],
+        half_v: [f32; 3],
+        radiance: [f32; 3],
+        two_sided: bool,
+    ) -> Self {
+        Self::Rect { cell, centre, half_u, half_v, radiance, two_sided, visible: true, reach: REF_DEFAULT_LIGHT_REACH }
+    }
+
+    /// Construct a visible disc area light with the default reach [`REF_DEFAULT_LIGHT_REACH`].
+    pub fn disc(
+        cell: CellId,
+        centre: [f32; 3],
+        normal: [f32; 3],
+        radius: f32,
+        radiance: [f32; 3],
+        two_sided: bool,
+    ) -> Self {
+        Self::Disc { cell, centre, normal, radius, radiance, two_sided, visible: true, reach: REF_DEFAULT_LIGHT_REACH }
+    }
+
+    /// Construct a visible sphere area light with the default reach [`REF_DEFAULT_LIGHT_REACH`].
+    pub fn sphere(cell: CellId, centre: [f32; 3], radius: f32, radiance: [f32; 3]) -> Self {
+        Self::Sphere { cell, centre, radius, radiance, visible: true, reach: REF_DEFAULT_LIGHT_REACH }
+    }
+
     pub(crate) fn validate(&self, idx: usize, world_len: usize) -> Result<(), String> {
+        let check_cell = |cell: CellId| -> Result<(), String> {
+            if (cell as usize) >= world_len {
+                Err(format!("lights[{idx}].cell {cell} is out of range for world of {world_len} cells"))
+            } else {
+                Ok(())
+            }
+        };
+        let check_vec_finite = |name: &str, v: [f32; 3]| -> Result<(), String> {
+            for (c, &x) in v.iter().enumerate() {
+                if !x.is_finite() {
+                    return Err(format!("lights[{idx}].{name}[{c}] must be finite, got {x}"));
+                }
+            }
+            Ok(())
+        };
+        let check_unit = |name: &str, v: [f32; 3]| -> Result<(), String> {
+            check_vec_finite(name, v)?;
+            let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            if (len - 1.0).abs() > 1.0e-3 {
+                return Err(format!("lights[{idx}].{name} must be unit length, got length {len}"));
+            }
+            Ok(())
+        };
+        let check_rgb_nonneg = |name: &str, v: [f32; 3]| -> Result<(), String> {
+            for (c, &x) in v.iter().enumerate() {
+                if !x.is_finite() || x < 0.0 {
+                    return Err(format!("lights[{idx}].{name}[{c}] must be finite and >= 0, got {x}"));
+                }
+            }
+            Ok(())
+        };
+        let check_reach = |reach: f32, extent: f32| -> Result<(), String> {
+            if !reach.is_finite() || reach < extent {
+                return Err(format!("lights[{idx}].reach must be finite and >= {extent}, got {reach}"));
+            }
+            Ok(())
+        };
+
         match *self {
             Self::Point { cell, pos, intensity, reach } => {
-                if (cell as usize) >= world_len {
-                    return Err(format!("lights[{idx}].cell {cell} is out of range for world of {world_len} cells"));
+                check_cell(cell)?;
+                check_vec_finite("pos", pos)?;
+                check_rgb_nonneg("intensity", intensity)?;
+                check_reach(reach, 0.0)
+            }
+            Self::Spot { cell, pos, dir, intensity, cos_inner, cos_outer, reach } => {
+                check_cell(cell)?;
+                check_vec_finite("pos", pos)?;
+                check_unit("dir", dir)?;
+                check_rgb_nonneg("intensity", intensity)?;
+                if !cos_outer.is_finite()
+                    || !cos_inner.is_finite()
+                    || cos_outer < -1.0
+                    || cos_inner > 1.0
+                    || cos_outer >= cos_inner
+                {
+                    return Err(format!(
+                        "lights[{idx}] requires -1 <= cos_outer < cos_inner <= 1, got cos_outer={cos_outer}, cos_inner={cos_inner}"
+                    ));
                 }
-                for (c, &v) in pos.iter().enumerate() {
-                    if !v.is_finite() {
-                        return Err(format!("lights[{idx}].pos[{c}] must be finite, got {v}"));
-                    }
+                check_reach(reach, 0.0)
+            }
+            Self::Rect { cell, centre, half_u, half_v, radiance, reach, .. } => {
+                check_cell(cell)?;
+                check_vec_finite("centre", centre)?;
+                check_vec_finite("half_u", half_u)?;
+                check_vec_finite("half_v", half_v)?;
+                let cx = half_u[1] * half_v[2] - half_u[2] * half_v[1];
+                let cy = half_u[2] * half_v[0] - half_u[0] * half_v[2];
+                let cz = half_u[0] * half_v[1] - half_u[1] * half_v[0];
+                let area_mag = (cx * cx + cy * cy + cz * cz).sqrt();
+                if area_mag <= 1.0e-8 {
+                    return Err(format!("lights[{idx}] half_u and half_v must be non-zero and non-parallel"));
                 }
-                for (c, &v) in intensity.iter().enumerate() {
-                    if !v.is_finite() || v < 0.0 {
-                        return Err(format!("lights[{idx}].intensity[{c}] must be finite and >= 0, got {v}"));
-                    }
+                check_rgb_nonneg("radiance", radiance)?;
+                let d1 = [half_u[0] + half_v[0], half_u[1] + half_v[1], half_u[2] + half_v[2]];
+                let d2 = [half_u[0] - half_v[0], half_u[1] - half_v[1], half_u[2] - half_v[2]];
+                let extent = (d1[0] * d1[0] + d1[1] * d1[1] + d1[2] * d1[2])
+                    .sqrt()
+                    .max((d2[0] * d2[0] + d2[1] * d2[1] + d2[2] * d2[2]).sqrt());
+                check_reach(reach, extent)
+            }
+            Self::Disc { cell, centre, normal, radius, radiance, reach, .. } => {
+                check_cell(cell)?;
+                check_vec_finite("centre", centre)?;
+                check_unit("normal", normal)?;
+                if !radius.is_finite() || radius <= 0.0 {
+                    return Err(format!("lights[{idx}].radius must be finite and > 0, got {radius}"));
                 }
-                if !reach.is_finite() || reach < 0.0 {
-                    return Err(format!("lights[{idx}].reach must be finite and >= 0, got {reach}"));
+                check_rgb_nonneg("radiance", radiance)?;
+                check_reach(reach, radius)
+            }
+            Self::Sphere { cell, centre, radius, radiance, reach, .. } => {
+                check_cell(cell)?;
+                check_vec_finite("centre", centre)?;
+                if !radius.is_finite() || radius <= 0.0 {
+                    return Err(format!("lights[{idx}].radius must be finite and > 0, got {radius}"));
                 }
-                Ok(())
+                check_rgb_nonneg("radiance", radiance)?;
+                check_reach(reach, radius)
             }
         }
     }

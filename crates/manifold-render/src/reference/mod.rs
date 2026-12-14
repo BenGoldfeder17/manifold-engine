@@ -6,7 +6,9 @@
 
 pub mod brdf;
 mod camera;
+mod glass;
 mod integrator;
+mod lights;
 mod render;
 mod sampling;
 mod scene;
@@ -15,11 +17,12 @@ mod trace;
 
 pub use camera::{PixelFilter, RefCamera, RefCrop};
 pub use render::{
-    AOV_MISS, AOV_NONFINITE, AOV_SUN, AOV_UNSUPPORTED, AOV_VIEW_MODEL, RefAov, RefConfig, RefImage, RefStats,
-    render_reference,
+    AOV_MISS, AOV_NONFINITE, AOV_SUN, AOV_UNSUPPORTED, AOV_VIEW_MODEL, LightSampling, RefAov, RefConfig, RefImage,
+    RefStats, SolidGlassShadows, render_reference,
 };
 pub use scene::{
     BsdfModel, REF_ARRIVAL_TOLERANCE, REF_DEFAULT_LIGHT_REACH, REF_LIGHT_UNFOLD_MAX_CELLS, REF_LUMA,
-    REF_MAX_LIGHT_IMAGES_PER_VERTEX, REF_MESH_EMISSIVE_NITS, REF_RAY_OFFSET, RefCellOverride, RefConstMaterial,
-    RefEnvironment, RefEquirect, RefLight, RefMeshes, RefScene, RefSky, RefSun, RefTextures, luminance,
+    REF_MAX_GLASS_CROSSINGS, REF_MAX_LIGHT_IMAGES_PER_VERTEX, REF_MESH_EMISSIVE_NITS, REF_RAY_OFFSET, RefCellOverride,
+    RefConstMaterial, RefEnvironment, RefEquirect, RefLight, RefMeshes, RefScene, RefSky, RefSun, RefTextures,
+    luminance,
 };

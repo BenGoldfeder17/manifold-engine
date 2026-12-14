@@ -1,32 +1,45 @@
-//! Unidirectional path-tracing integrator for the CPU reference.
+//! Unidirectional path-tracing integrator for the CPU reference: opaque BRDF, mesh/cell maps,
+//! point/spot/rect/disc/sphere NEE with MIS, smooth thin/solid glass with Beer-Lambert absorption,
+//! and translucent leaves.
 
 use super::brdf::{self, BrdfInput};
 use super::camera::{PixelFilter, RefCamera};
-use super::render::{AOV_MISS, AOV_SUN, AOV_UNSUPPORTED, AOV_VIEW_MODEL, RefAov, RefConfig, RefStats};
-use super::sampling::{cross3, dot3, normalize3, power_heuristic, sample_cone_f64};
+use super::glass::{GlassParams, beer_lambert, fresnel_dielectric, ior_to_f0, refract, schlick_scalar};
+use super::lights::{
+    SampledLight, light_centre_local, light_image_pdf_omega, light_source_cell, sample_light_image,
+    visible_light_emission,
+};
+use super::render::{
+    AOV_MISS, AOV_SUN, AOV_UNSUPPORTED, AOV_VIEW_MODEL, LightSampling, RefAov, RefConfig, RefStats, SolidGlassShadows,
+};
+use super::sampling::{
+    cosine_hemisphere, cross3, dot3, local_to_world, normalize3, onb, power_heuristic, reflect_about, sample_cone_f64,
+};
 use super::scene::{
-    BsdfModel, REF_ARRIVAL_TOLERANCE, REF_MAX_LIGHT_IMAGES_PER_VERTEX, REF_RAY_OFFSET, RefCellOverride,
-    RefConstMaterial, RefLight, RefScene, luminance,
+    BsdfModel, REF_ARRIVAL_TOLERANCE, REF_MAX_GLASS_CROSSINGS, REF_MAX_LIGHT_IMAGES_PER_VERTEX, REF_RAY_OFFSET,
+    RefCellOverride, RefConstMaterial, RefScene, luminance,
 };
 use super::textures::{self, Encoding, green_axis, sample_bilinear};
 use super::trace::{HitKind, Prepared, RayKind, TraceHit, trace, trace_view_model};
 use manifold_assets::math::{srgb_to_linear, unpack_rgba8, unpack_rough_emit, unpack_tri_material};
 use manifold_assets::{
-    GpuMeshInst, GpuMeshTri, MESH_MAT_NORMAL_GREEN_DOWN, NO_MESH_TEX, TRI_MATERIAL_MASK, TRI_MATERIAL_SHIFT,
+    GpuMeshInst, GpuMeshMaterial, GpuMeshTri, MESH_MAT_NORMAL_GREEN_DOWN, MESH_MAT_THIN, MESH_MAT_TRANSLUCENCY_SHIFT,
+    MESH_MAT_TRANSLUCENT_FOLIAGE, MESH_MAT_TRANSMISSION_SHIFT, MESH_MAT_TRANSMISSIVE, NO_MESH_TEX, TRI_MATERIAL_MASK,
+    TRI_MATERIAL_SHIFT,
 };
-use manifold_core::consts::CELL_METERS;
 use manifold_core::gpu::unpack_floor_blend_t;
 use manifold_core::march::Surf;
 use manifold_core::rng::Rng;
 use manifold_core::topo::{EDGE_T, Xf, edge_coords, locate};
 use manifold_core::world::{Cell, CellId};
+use std::f32::consts::FRAC_1_PI;
 
 const SURF_MISS_ID: u32 = 0;
 const SURF_VOID_ID: u32 = 1;
 const SURF_MESH_ID: u32 = 11;
 const SURF_SKY_ID: u32 = 12;
 
-/// Shaded surface properties at a hit point (structured for extension by R74b2).
+/// Shaded surface properties at a hit point.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RefSurfacePoint {
     pub brdf: BrdfInput,
@@ -34,13 +47,11 @@ pub(crate) struct RefSurfacePoint {
     pub occlusion: f32,
     pub ng: [f32; 3],
     pub ns: [f32; 3],
-    /// True when the surface fell back to `fallback_material`.
+    pub glass: Option<GlassParams>,
+    pub translucency: f32,
     pub unsupported: bool,
-    /// True when the AOV should carry `AOV_UNSUPPORTED` on a first hit (missing cell material entry).
     pub aov_unsupported: bool,
-    /// True when a mesh triangle referenced an out-of-range material id.
     pub material_fallback: bool,
-    /// Count of texture words on this hit that named a missing or invalid layer.
     pub missing_layers: u32,
 }
 
@@ -52,6 +63,8 @@ fn surface_from_const(m: RefConstMaterial, ng: [f32; 3], ns: [f32; 3], unsupport
         occlusion: 1.0,
         ng,
         ns,
+        glass: None,
+        translucency: 0.0,
         unsupported,
         aov_unsupported: unsupported,
         material_fallback: false,
@@ -90,11 +103,38 @@ fn mix_surface_points(a: RefSurfacePoint, b: RefSurfacePoint, t: f32, ng: [f32; 
         occlusion: lerp(a.occlusion, b.occlusion),
         ng,
         ns,
+        glass: None,
+        translucency: 0.0,
         unsupported: a.unsupported || b.unsupported,
         aov_unsupported: a.aov_unsupported || b.aov_unsupported,
         material_fallback: a.material_fallback || b.material_fallback,
         missing_layers: a.missing_layers + b.missing_layers,
     }
+}
+
+fn decode_glass(m: &GpuMeshMaterial) -> Option<GlassParams> {
+    if m.flags[0] & MESH_MAT_TRANSMISSIVE == 0 {
+        return None;
+    }
+    let transmission = ((m.flags[1] >> MESH_MAT_TRANSMISSION_SHIFT) & 0xFF) as f32 / 255.0;
+    if transmission <= 0.0 {
+        return None;
+    }
+    let thin = (m.flags[0] & MESH_MAT_THIN) != 0;
+    let ior = if m.params[3].is_finite() && m.params[3] >= 1.0001 { m.params[3] } else { 1.5 };
+    let att_rgba = unpack_rgba8(m.flags[2]);
+    let att_dist = f32::from_bits(m.flags[3]);
+    let has_att_color = att_rgba[0] > 0.0 || att_rgba[1] > 0.0 || att_rgba[2] > 0.0;
+    let sigma = if has_att_color && att_dist.is_finite() && att_dist > 0.0 {
+        Some([
+            -att_rgba[0].max(1.0e-4).ln() / att_dist,
+            -att_rgba[1].max(1.0e-4).ln() / att_dist,
+            -att_rgba[2].max(1.0e-4).ln() / att_dist,
+        ])
+    } else {
+        None
+    };
+    Some(GlassParams { thin, transmission, ior, sigma })
 }
 
 fn cell_surface_uv_and_basis(
@@ -199,6 +239,8 @@ fn eval_cell_override(
         occlusion: orm[0].clamp(0.0, 1.0),
         ng,
         ns,
+        glass: None,
+        translucency: 0.0,
         unsupported: false,
         aov_unsupported: false,
         material_fallback: false,
@@ -271,7 +313,7 @@ fn mesh_tangent_vectors(inst: &GpuMeshInst, tri: &GpuMeshTri) -> Option<([f32; 3
     Some((to_cell(t_local), to_cell(b_local)))
 }
 
-/// Resolve material, normals, occlusion, and emission for any surface hit.
+/// Resolve material, normals, occlusion, glass/translucency, and emission for any surface hit.
 pub(crate) fn build_surface_point(p: &Prepared<'_>, hit: &TraceHit, view_dir: [f32; 3]) -> RefSurfacePoint {
     let scene = p.scene;
     let ng = hit.ng;
@@ -337,6 +379,8 @@ pub(crate) fn build_surface_point(p: &Prepared<'_>, hit: &TraceHit, view_dir: [f
                     occlusion: 1.0,
                     ng,
                     ns: ns_interp,
+                    glass: None,
+                    translucency: 0.0,
                     unsupported: false,
                     aov_unsupported: false,
                     material_fallback,
@@ -379,12 +423,21 @@ pub(crate) fn build_surface_point(p: &Prepared<'_>, hit: &TraceHit, view_dir: [f
                     ns = apply_tangent_normal(ns_interp, ng, t_c, b_c, n_ts, y_down);
                 }
 
+                let glass = decode_glass(m);
+                let translucency = if glass.is_none() && (m.flags[0] & MESH_MAT_TRANSLUCENT_FOLIAGE) != 0 {
+                    ((m.flags[1] >> MESH_MAT_TRANSLUCENCY_SHIFT) & 0xFF) as f32 / 255.0
+                } else {
+                    0.0
+                };
+
                 RefSurfacePoint {
                     brdf: BrdfInput { base, roughness, metallic, model: BsdfModel::Physical },
                     emission,
                     occlusion,
                     ng,
                     ns,
+                    glass,
+                    translucency,
                     unsupported: false,
                     aov_unsupported: false,
                     material_fallback: false,
@@ -392,7 +445,7 @@ pub(crate) fn build_surface_point(p: &Prepared<'_>, hit: &TraceHit, view_dir: [f
                 }
             }
         }
-        HitKind::Sky | HitKind::Void | HitKind::Reached | HitKind::OutOfRange => {
+        HitKind::Light { .. } | HitKind::Sky | HitKind::Void | HitKind::Reached | HitKind::OutOfRange => {
             surface_from_const(scene.fallback_material, ng, ng, true)
         }
     };
@@ -427,6 +480,24 @@ fn add_contrib(acc: &mut [f32; 3], mut c: [f32; 3], vertex_k: u32, clamp: Option
 }
 
 #[inline]
+fn rehome_point_ray(
+    scene: &RefScene<'_>,
+    cell: CellId,
+    o: [f32; 3],
+    dir: [f32; 3],
+    chart: Xf,
+) -> Option<(CellId, [f32; 3], [f32; 3], Xf)> {
+    if (0.0..=1.0).contains(&o[0]) && (0.0..=1.0).contains(&o[1]) {
+        return Some((cell, o, dir, chart));
+    }
+    let located = locate(scene.world, cell, [o[0], o[1]])?;
+    let new_o = [located.p[0], located.p[1], o[2] + located.xf.dz];
+    let new_dir = located.xf.dir3(dir);
+    let new_chart = located.xf.inverse().then(&chart);
+    Some((located.cell, new_o, new_dir, new_chart))
+}
+
+#[inline]
 fn rehome_offset_ray(
     scene: &RefScene<'_>,
     cell: CellId,
@@ -441,14 +512,169 @@ fn rehome_offset_ray(
         pos[1] + side * ng[1] * REF_RAY_OFFSET,
         pos[2] + side * ng[2] * REF_RAY_OFFSET,
     ];
-    if (0.0..=1.0).contains(&o[0]) && (0.0..=1.0).contains(&o[1]) {
-        return Some((cell, o, dir, chart));
+    rehome_point_ray(scene, cell, o, dir, chart)
+}
+
+enum ShadowTarget {
+    Sky,
+    Point { cell: CellId, pos: [f32; 3] },
+}
+
+/// Trace a shadow ray from `(cell, o, d, chart)` up to `t_max`, transmitting through thin glass
+/// (and solid glass in `SolidGlassShadows::Straight` mode with Beer-Lambert absorption).
+/// Returns `Some(transmittance)` when unblocked, `None` when occluded.
+#[allow(clippy::too_many_arguments)]
+fn trace_shadow_transmittance(
+    p: &Prepared<'_>,
+    mut cell: CellId,
+    mut o: [f32; 3],
+    mut d: [f32; 3],
+    mut chart: Xf,
+    mut remaining: f32,
+    target: ShadowTarget,
+    cfg: &RefConfig,
+    stats: &mut RefStats,
+) -> Option<[f32; 3]> {
+    let scene = p.scene;
+    let mut tp = [1.0f32; 3];
+    let mut inside_sigma: Option<[f32; 3]> = None;
+    let mut crossings = 0u32;
+
+    loop {
+        stats.rays += 1;
+        stats.shadow_rays += 1;
+        let sh = trace(p, cell, o, d, chart, remaining, RayKind::Shadow, cfg.max_portal_steps);
+        if let Some(sigma) = inside_sigma {
+            let att = beer_lambert(sigma, sh.t);
+            tp = [tp[0] * att[0], tp[1] * att[1], tp[2] * att[2]];
+        }
+
+        match (&target, sh.kind) {
+            (ShadowTarget::Sky, HitKind::Sky) => return Some(tp),
+            (ShadowTarget::Point { cell: lc, pos: lp }, HitKind::Reached) => {
+                if sh.cell == *lc {
+                    let dx = sh.pos[0] - lp[0];
+                    let dy = sh.pos[1] - lp[1];
+                    let dz = sh.pos[2] - lp[2];
+                    if dx * dx + dy * dy + dz * dz <= REF_ARRIVAL_TOLERANCE * REF_ARRIVAL_TOLERANCE {
+                        return Some(tp);
+                    }
+                }
+                return None;
+            }
+            (_, HitKind::Mesh { tri: tri_idx, bary, .. }) => {
+                let meshes = scene.meshes?;
+                let tri = &meshes.tris[tri_idx as usize];
+                let mat_id = ((tri.material >> TRI_MATERIAL_SHIFT) & TRI_MATERIAL_MASK) as usize;
+                if mat_id == 0 || mat_id >= scene.mesh_materials.len() {
+                    return None;
+                }
+                let m = &scene.mesh_materials[mat_id];
+                let g = decode_glass(m)?;
+                if !g.thin && cfg.solid_glass_shadows == SolidGlassShadows::Opaque {
+                    return None;
+                }
+                crossings += 1;
+                if crossings > REF_MAX_GLASS_CROSSINGS {
+                    return None;
+                }
+
+                // Evaluate base colour (factor x optional base texture) at the hit UV.
+                let rgba = unpack_rgba8(tri.rgba);
+                let mut base = [srgb_to_linear(rgba[0]), srgb_to_linear(rgba[1]), srgb_to_linear(rgba[2])];
+                let base_word = if m.layers[0] != NO_MESH_TEX { m.layers[0] } else { tri.tex_layer };
+                if base_word != NO_MESH_TEX
+                    && let Some((bytes, side)) = textures::layer(&scene.textures, base_word)
+                {
+                    let tex = sample_bilinear(bytes, side, tri.uv_at(bary[0], bary[1]), Encoding::Srgb);
+                    base = [base[0] * tex[0], base[1] * tex[1], base[2] * tex[2]];
+                }
+
+                let f0 = ior_to_f0(g.ior);
+                let cos_i = dot3([-sh.dir[0], -sh.dir[1], -sh.dir[2]], sh.ng).clamp(0.0, 1.0);
+                let pass = g.transmission * (1.0 - schlick_scalar(f0, cos_i));
+                tp = [tp[0] * base[0] * pass, tp[1] * base[1] * pass, tp[2] * base[2] * pass];
+                if tp[0] <= 1.0e-7 && tp[1] <= 1.0e-7 && tp[2] <= 1.0e-7 {
+                    return None;
+                }
+                if !g.thin {
+                    inside_sigma = if sh.entering { g.sigma } else { None };
+                }
+
+                let step_past = REF_RAY_OFFSET;
+                let new_rem = remaining - sh.t - step_past;
+                if new_rem <= 0.0 {
+                    if let ShadowTarget::Point { cell: lc, pos: lp } = target
+                        && sh.cell == lc
+                    {
+                        let dx = sh.pos[0] - lp[0];
+                        let dy = sh.pos[1] - lp[1];
+                        let dz = sh.pos[2] - lp[2];
+                        if dx * dx + dy * dy + dz * dz <= REF_ARRIVAL_TOLERANCE * REF_ARRIVAL_TOLERANCE {
+                            return Some(tp);
+                        }
+                    }
+                    return None;
+                }
+                let next_o = [
+                    sh.pos[0] + sh.dir[0] * step_past,
+                    sh.pos[1] + sh.dir[1] * step_past,
+                    sh.pos[2] + sh.dir[2] * step_past,
+                ];
+                let (nc, no, nd, nch) = rehome_point_ray(scene, sh.cell, next_o, sh.dir, sh.chart)?;
+                cell = nc;
+                o = no;
+                d = nd;
+                chart = nch;
+                remaining = new_rem;
+            }
+            _ => return None,
+        }
     }
-    let located = locate(scene.world, cell, [o[0], o[1]])?;
-    let new_o = [located.p[0], located.p[1], o[2] + located.xf.dz];
-    let new_dir = located.xf.dir3(dir);
-    let new_chart = located.xf.inverse().then(&chart);
-    Some((located.cell, new_o, new_dir, new_chart))
+}
+
+/// Evaluate BSDF * |cos| and MIS PDF for an NEE direction `l` on any surface point (opaque,
+/// transmissive opaque-remainder, or two-sided translucent). Returns `Some((f_cos, pdf_bsdf, side))`.
+fn eval_nee_bsdf(sp: &RefSurfacePoint, v: [f32; 3], l: [f32; 3]) -> Option<([f32; 3], f32, f32)> {
+    let ndl_g = dot3(l, sp.ng);
+    if let Some(g) = sp.glass {
+        // Transmissive surface: NEE only lights the opaque Lambert remainder on the front side.
+        if g.transmission >= 1.0 || ndl_g <= 0.0 {
+            return None;
+        }
+        let ndl_s = dot3(l, sp.ns);
+        if ndl_s <= 0.0 {
+            return None;
+        }
+        let f0 = ior_to_f0(g.ior);
+        let ndv = dot3(v, sp.ng).clamp(0.0, 1.0);
+        let f_s = schlick_scalar(f0, ndv);
+        let rem = (1.0 - f_s) * (1.0 - g.transmission);
+        let scale = rem * FRAC_1_PI * ndl_s;
+        let f_cos = [sp.brdf.base[0] * scale, sp.brdf.base[1] * scale, sp.brdf.base[2] * scale];
+        let pdf = rem * ndl_s * FRAC_1_PI;
+        return Some((f_cos, pdf, 1.0));
+    }
+
+    if ndl_g > 0.0 {
+        let ndl_s = dot3(l, sp.ns);
+        if ndl_s <= 0.0 {
+            return None;
+        }
+        let front_scale = 1.0 - sp.translucency;
+        let f = brdf::eval(&sp.brdf, sp.ns, v, l);
+        let pdf = brdf::pdf(&sp.brdf, sp.ns, v, l) * front_scale;
+        let s = front_scale * ndl_s;
+        Some(([f[0] * s, f[1] * s, f[2] * s], pdf, 1.0))
+    } else if sp.translucency > 0.0 && ndl_g < 0.0 {
+        let cos_back = -ndl_g;
+        let s = sp.translucency * FRAC_1_PI * cos_back;
+        let f_cos = [sp.brdf.base[0] * s, sp.brdf.base[1] * s, sp.brdf.base[2] * s];
+        let pdf = sp.translucency * cos_back * FRAC_1_PI;
+        Some((f_cos, pdf, -1.0))
+    } else {
+        None
+    }
 }
 
 /// Deterministic centre-ray AOV for alignment verification against the GPU G-buffer.
@@ -507,6 +733,15 @@ pub(crate) fn trace_pixel_aov(p: &Prepared<'_>, cam: &RefCamera, px: u32, py: u3
             mesh: Some((inst, tri)),
             portal_steps: hit.steps,
             flags: 0,
+        },
+        HitKind::Light { .. } => RefAov {
+            t: hit.t,
+            surf: SURF_MISS_ID,
+            cell: hit.cell,
+            normal: [0.0; 3],
+            mesh: None,
+            portal_steps: hit.steps,
+            flags: AOV_MISS,
         },
         HitKind::Sky => {
             let dir_root = hit.chart.dir3(hit.dir);
@@ -571,50 +806,136 @@ pub(crate) fn trace_sample(
     let mut chart = Xf::IDENTITY;
     let mut beta = [1.0f32; 3];
     let mut rad = [0.0f32; 3];
+
+    let mut is_camera_ray = true;
+    let mut bounces_done = 0u32; // non-glass bounces completed so far (0 at first non-glass vertex)
+    let mut clamp_vertex_k = 1u32;
+    let mut glass_crossings = 0u32;
+
+    // MIS & indirect-occlusion state carried from the previous non-null vertex.
+    let mut prev_is_camera = true;
+    let mut prev_is_delta = false;
     let mut prev_bsdf_pdf = 0.0f32;
+    let mut prev_vertex_cell = cam.camera.cell;
+    let mut prev_vertex_x_off = cam.camera.pos;
+    let mut prev_vertex_dir = d0;
+    let mut prev_vertex_chart = Xf::IDENTITY;
+    let mut prev_subset_prob = 1.0f32;
+    let mut accum_seg_dist = 0.0f32;
     let mut pending_ao = 1.0f32;
 
-    for vertex_k in 1..=(cfg.max_bounces + 1) {
-        let is_camera = vertex_k == 1;
-        let t_max = if is_camera { cfg.primary_range } else { cfg.max_distance };
-        let kind = if is_camera { RayKind::Camera } else { RayKind::Secondary };
+    // Medium and caustic-guard state for solid refractive glass.
+    let mut medium_sigma: Option<[f32; 3]> = None;
+    let mut seen_non_delta = false;
+    let mut refracted_solid = false;
+
+    loop {
+        let t_max = if is_camera_ray { cfg.primary_range } else { cfg.max_distance };
+        let kind = if is_camera_ray { RayKind::Camera } else { RayKind::Secondary };
 
         stats.rays += 1;
         let hit = trace(p, cell, o, d, chart, t_max, kind, cfg.max_portal_steps);
+        accum_seg_dist += hit.t;
+
+        if let Some(sigma) = medium_sigma {
+            let att = beer_lambert(sigma, hit.t);
+            beta = [beta[0] * att[0], beta[1] * att[1], beta[2] * att[2]];
+        }
 
         match hit.kind {
             HitKind::Sky => {
                 let dir_root = hit.chart.dir3(hit.dir);
-                // Explicitly sampled emitter (sun disc) uses `beta` before `pending_ao`.
                 if let Some(sun) = scene.sky.sun
                     && sun.contains_dir(dir_root)
                 {
-                    let w = if is_camera { 1.0 } else { power_heuristic(prev_bsdf_pdf, sun.cone_pdf()) };
-                    add_contrib(
-                        &mut rad,
-                        [
-                            beta[0] * sun.radiance[0] * w,
-                            beta[1] * sun.radiance[1] * w,
-                            beta[2] * sun.radiance[2] * w,
-                        ],
-                        vertex_k,
-                        cfg.clamp,
-                    );
+                    let suppress =
+                        seen_non_delta && refracted_solid && cfg.solid_glass_shadows == SolidGlassShadows::Straight;
+                    let w = if suppress {
+                        0.0
+                    } else if prev_is_camera || prev_is_delta {
+                        1.0
+                    } else {
+                        power_heuristic(prev_bsdf_pdf, sun.cone_pdf())
+                    };
+                    if w > 0.0 {
+                        add_contrib(
+                            &mut rad,
+                            [
+                                beta[0] * sun.radiance[0] * w,
+                                beta[1] * sun.radiance[1] * w,
+                                beta[2] * sun.radiance[2] * w,
+                            ],
+                            clamp_vertex_k,
+                            cfg.clamp,
+                        );
+                    }
                 }
-                // Environment dome is indirect lighting for the previous vertex: apply `pending_ao`.
                 let env_beta = [beta[0] * pending_ao, beta[1] * pending_ao, beta[2] * pending_ao];
                 let env = scene.sky.environment.radiance(dir_root);
                 add_contrib(
                     &mut rad,
                     [env_beta[0] * env[0], env_beta[1] * env[1], env_beta[2] * env[2]],
-                    vertex_k,
+                    clamp_vertex_k,
                     cfg.clamp,
                 );
                 break;
             }
+            HitKind::Light { light: light_idx, front, image_centre } => {
+                stats.light_hits += 1;
+                let light = &scene.lights[light_idx as usize];
+                if let Some((l_rad, two_sided)) = visible_light_emission(light)
+                    && (front || two_sided)
+                {
+                    let w = if prev_is_camera || prev_is_delta {
+                        1.0
+                    } else {
+                        match cfg.light_sampling {
+                            LightSampling::NeeOnly => 0.0,
+                            LightSampling::BsdfOnly => 1.0,
+                            LightSampling::Mis => {
+                                let to_prev = hit.chart.then(&prev_vertex_chart.inverse());
+                                let centre_prev = to_prev.point3(image_centre);
+                                let local_c = light_centre_local(light);
+                                let found = p.light_images[prev_vertex_cell as usize].iter().find(|img| {
+                                    if img.light != light_idx {
+                                        return false;
+                                    }
+                                    let c = img.xf.point3(local_c);
+                                    let dx = c[0] - centre_prev[0];
+                                    let dy = c[1] - centre_prev[1];
+                                    let dz = c[2] - centre_prev[2];
+                                    dx * dx + dy * dy + dz * dz <= 1.0e-6
+                                });
+                                if let Some(img) = found {
+                                    let pdf_nee = light_image_pdf_omega(
+                                        light,
+                                        &img.xf,
+                                        prev_vertex_x_off,
+                                        prev_vertex_dir,
+                                        accum_seg_dist,
+                                    ) * prev_subset_prob;
+                                    if pdf_nee > 0.0 { power_heuristic(prev_bsdf_pdf, pdf_nee) } else { 1.0 }
+                                } else {
+                                    1.0
+                                }
+                            }
+                        }
+                    };
+                    if w > 0.0 {
+                        // Light hits are explicitly sampled emitters: use `beta` before `pending_ao`.
+                        add_contrib(
+                            &mut rad,
+                            [beta[0] * l_rad[0] * w, beta[1] * l_rad[1] * w, beta[2] * l_rad[2] * w],
+                            clamp_vertex_k,
+                            cfg.clamp,
+                        );
+                    }
+                }
+                break;
+            }
             HitKind::Reached => {
-                if is_camera {
-                    add_contrib(&mut rad, cfg.miss_radiance, vertex_k, cfg.clamp);
+                if is_camera_ray {
+                    add_contrib(&mut rad, cfg.miss_radiance, clamp_vertex_k, cfg.clamp);
                 } else {
                     stats.out_of_range += 1;
                 }
@@ -630,11 +951,6 @@ pub(crate) fn trace_sample(
             HitKind::Cell { .. } | HitKind::Mesh { .. } => {}
         }
 
-        // Everything reaching a surface vertex from the previous bounce is indirect for the previous vertex.
-        if !is_camera {
-            beta = [beta[0] * pending_ao, beta[1] * pending_ao, beta[2] * pending_ao];
-        }
-
         let v = [-hit.dir[0], -hit.dir[1], -hit.dir[2]];
         let sp = build_surface_point(p, &hit, v);
         if sp.unsupported {
@@ -645,150 +961,285 @@ pub(crate) fn trace_sample(
         }
         stats.missing_layers += u64::from(sp.missing_layers);
 
+        // Handle transmissive thin/solid glass vertices.
+        if let Some(g) = sp.glass {
+            glass_crossings += 1;
+            if glass_crossings > REF_MAX_GLASS_CROSSINGS {
+                stats.glass_cut += 1;
+                break;
+            }
+            stats.glass_events += 1;
+
+            let cos_i = dot3(v, sp.ng).clamp(0.0, 1.0);
+            let f0 = ior_to_f0(g.ior);
+            let eta = if hit.entering { 1.0 / g.ior } else { g.ior };
+            let f_prob = if g.thin { schlick_scalar(f0, cos_i) } else { fresnel_dielectric(cos_i, eta) };
+            let can_continue_non_glass = bounces_done < cfg.max_bounces;
+
+            // If there is an opaque remainder (T < 1), evaluate emission and NEE for that remainder.
+            if g.transmission < 1.0 {
+                let occ_beta = if prev_is_camera {
+                    beta
+                } else {
+                    [beta[0] * pending_ao, beta[1] * pending_ao, beta[2] * pending_ao]
+                };
+                if sp.emission[0] > 0.0 || sp.emission[1] > 0.0 || sp.emission[2] > 0.0 {
+                    add_contrib(
+                        &mut rad,
+                        [
+                            occ_beta[0] * sp.emission[0],
+                            occ_beta[1] * sp.emission[1],
+                            occ_beta[2] * sp.emission[2],
+                        ],
+                        clamp_vertex_k,
+                        cfg.clamp,
+                    );
+                }
+                eval_nee_at_vertex(
+                    p,
+                    &hit,
+                    &sp,
+                    v,
+                    occ_beta,
+                    can_continue_non_glass,
+                    clamp_vertex_k,
+                    cfg,
+                    rng,
+                    stats,
+                    &mut rad,
+                );
+            } else if sp.emission[0] > 0.0 || sp.emission[1] > 0.0 || sp.emission[2] > 0.0 {
+                let occ_beta = if prev_is_camera {
+                    beta
+                } else {
+                    [beta[0] * pending_ao, beta[1] * pending_ao, beta[2] * pending_ao]
+                };
+                add_contrib(
+                    &mut rad,
+                    [
+                        occ_beta[0] * sp.emission[0],
+                        occ_beta[1] * sp.emission[1],
+                        occ_beta[2] * sp.emission[2],
+                    ],
+                    clamp_vertex_k,
+                    cfg.clamp,
+                );
+            }
+
+            let u0 = rng.f32();
+            if u0 < f_prob {
+                // Smooth mirror reflection about `sp.ng` (delta).
+                if !prev_is_camera {
+                    beta = [beta[0] * pending_ao, beta[1] * pending_ao, beta[2] * pending_ao];
+                }
+                let l = reflect_about(v, sp.ng);
+                let Some((nc, no, nd, nch)) = rehome_offset_ray(scene, hit.cell, hit.pos, sp.ng, 1.0, l, hit.chart)
+                else {
+                    stats.out_of_range += 1;
+                    break;
+                };
+                cell = nc;
+                o = no;
+                d = nd;
+                chart = nch;
+                is_camera_ray = false;
+                prev_is_camera = false;
+                prev_is_delta = true;
+                pending_ao = 1.0;
+                accum_seg_dist = 0.0;
+                clamp_vertex_k = clamp_vertex_k.saturating_add(1);
+            } else {
+                let u1 = (u0 - f_prob) / (1.0 - f_prob).max(1.0e-8);
+                if u1 < g.transmission {
+                    beta = [beta[0] * sp.brdf.base[0], beta[1] * sp.brdf.base[1], beta[2] * sp.brdf.base[2]];
+                    if g.thin {
+                        // Null-scattering straight transmission: preserve previous vertex's MIS and AO state.
+                        let Some((nc, no, nd, nch)) =
+                            rehome_offset_ray(scene, hit.cell, hit.pos, sp.ng, -1.0, hit.dir, hit.chart)
+                        else {
+                            stats.out_of_range += 1;
+                            break;
+                        };
+                        cell = nc;
+                        o = no;
+                        d = nd;
+                        chart = nch;
+                        is_camera_ray = false;
+                    } else {
+                        // Solid glass Snell refraction (delta) + toggle medium.
+                        if !prev_is_camera {
+                            beta = [beta[0] * pending_ao, beta[1] * pending_ao, beta[2] * pending_ao];
+                        }
+                        let Some(l) = refract(v, sp.ng, eta) else {
+                            break;
+                        };
+                        let Some((nc, no, nd, nch)) =
+                            rehome_offset_ray(scene, hit.cell, hit.pos, sp.ng, -1.0, l, hit.chart)
+                        else {
+                            stats.out_of_range += 1;
+                            break;
+                        };
+                        cell = nc;
+                        o = no;
+                        d = nd;
+                        chart = nch;
+                        medium_sigma = if hit.entering { g.sigma } else { None };
+                        refracted_solid = true;
+                        is_camera_ray = false;
+                        prev_is_camera = false;
+                        prev_is_delta = true;
+                        pending_ao = 1.0;
+                        accum_seg_dist = 0.0;
+                        clamp_vertex_k = clamp_vertex_k.saturating_add(1);
+                    }
+                } else {
+                    // Opaque Lambert remainder.
+                    if !can_continue_non_glass {
+                        break;
+                    }
+                    if !prev_is_camera {
+                        beta = [beta[0] * pending_ao, beta[1] * pending_ao, beta[2] * pending_ao];
+                    }
+                    let (t_vec, b_vec) = onb(sp.ng);
+                    let local_l = cosine_hemisphere(rng.f32(), rng.f32());
+                    let l = normalize3(local_to_world(local_l, t_vec, b_vec, sp.ng));
+                    let ndl = dot3(sp.ng, l);
+                    if ndl <= 0.0 {
+                        break;
+                    }
+                    beta = [beta[0] * sp.brdf.base[0], beta[1] * sp.brdf.base[1], beta[2] * sp.brdf.base[2]];
+                    let n_imgs = p.light_images[hit.cell as usize].len();
+                    prev_subset_prob = if n_imgs > REF_MAX_LIGHT_IMAGES_PER_VERTEX {
+                        REF_MAX_LIGHT_IMAGES_PER_VERTEX as f32 / n_imgs as f32
+                    } else {
+                        1.0
+                    };
+                    prev_bsdf_pdf = (1.0 - f_prob) * (1.0 - g.transmission) * ndl * FRAC_1_PI;
+                    prev_vertex_cell = hit.cell;
+                    prev_vertex_x_off = [
+                        hit.pos[0] + sp.ng[0] * REF_RAY_OFFSET,
+                        hit.pos[1] + sp.ng[1] * REF_RAY_OFFSET,
+                        hit.pos[2] + sp.ng[2] * REF_RAY_OFFSET,
+                    ];
+                    prev_vertex_dir = l;
+                    prev_vertex_chart = hit.chart;
+                    prev_is_camera = false;
+                    prev_is_delta = false;
+                    seen_non_delta = true;
+                    refracted_solid = false;
+                    pending_ao = if cfg.material_occlusion { sp.occlusion } else { 1.0 };
+                    accum_seg_dist = 0.0;
+                    bounces_done += 1;
+                    clamp_vertex_k = clamp_vertex_k.saturating_add(1);
+                    is_camera_ray = false;
+
+                    if bounces_done >= cfg.rr_start {
+                        let max_b = beta[0].max(beta[1]).max(beta[2]);
+                        let p_surv = max_b.min(0.95);
+                        if p_surv <= 0.0 || rng.f32() >= p_surv {
+                            break;
+                        }
+                        let inv_p = 1.0 / p_surv;
+                        beta = [beta[0] * inv_p, beta[1] * inv_p, beta[2] * inv_p];
+                    }
+                    let Some((nc, no, nd, nch)) = rehome_offset_ray(scene, hit.cell, hit.pos, sp.ng, 1.0, l, hit.chart)
+                    else {
+                        stats.out_of_range += 1;
+                        break;
+                    };
+                    cell = nc;
+                    o = no;
+                    d = nd;
+                    chart = nch;
+                }
+            }
+            continue;
+        }
+
+        // Standard (opaque or translucent) surface vertex.
+        if !prev_is_camera {
+            beta = [beta[0] * pending_ao, beta[1] * pending_ao, beta[2] * pending_ao];
+        }
+
         if sp.emission[0] > 0.0 || sp.emission[1] > 0.0 || sp.emission[2] > 0.0 {
             add_contrib(
                 &mut rad,
                 [beta[0] * sp.emission[0], beta[1] * sp.emission[1], beta[2] * sp.emission[2]],
-                vertex_k,
+                clamp_vertex_k,
                 cfg.clamp,
             );
         }
 
-        let can_continue = vertex_k - 1 < cfg.max_bounces;
+        let can_continue = bounces_done < cfg.max_bounces;
 
-        // Next-event estimation: sun disc (never multiplied by this vertex's occlusion).
-        if let Some(sun) = scene.sky.sun {
-            let s_local = hit.chart.inverse().dir3(sun.dir_root);
-            let u1 = rng.f32();
-            let u2 = rng.f32();
-            let (l, pdf_sun) = sample_cone_f64(s_local, sun.angular_radius, u1, u2);
-            let ndl_g = dot3(l, sp.ng);
-            let ndl_s = dot3(l, sp.ns);
-            if ndl_g > 0.0
-                && ndl_s > 0.0
-                && let Some((scell, so, sd, schart)) =
-                    rehome_offset_ray(scene, hit.cell, hit.pos, sp.ng, 1.0, l, hit.chart)
-            {
-                stats.rays += 1;
-                stats.shadow_rays += 1;
-                let sh = trace(p, scell, so, sd, schart, cfg.max_distance, RayKind::Shadow, cfg.max_portal_steps);
-                if matches!(sh.kind, HitKind::Sky) {
-                    let f = brdf::eval(&sp.brdf, sp.ns, v, l);
-                    let w_sun = if can_continue {
-                        let pdf_b = brdf::pdf(&sp.brdf, sp.ns, v, l);
-                        power_heuristic(pdf_sun, pdf_b)
-                    } else {
-                        1.0
-                    };
-                    let scale = ndl_s / pdf_sun * w_sun;
-                    add_contrib(
-                        &mut rad,
-                        [
-                            beta[0] * f[0] * sun.radiance[0] * scale,
-                            beta[1] * f[1] * sun.radiance[1] * scale,
-                            beta[2] * f[2] * sun.radiance[2] * scale,
-                        ],
-                        vertex_k,
-                        cfg.clamp,
-                    );
-                }
-            }
-        }
-
-        // Next-event estimation: point-light portal images in the hit cell (never occluded by this vertex).
-        let cell_images = &p.light_images[hit.cell as usize];
-        if !cell_images.is_empty() {
-            let x_off = [
-                hit.pos[0] + sp.ng[0] * REF_RAY_OFFSET,
-                hit.pos[1] + sp.ng[1] * REF_RAY_OFFSET,
-                hit.pos[2] + sp.ng[2] * REF_RAY_OFFSET,
-            ];
-            let mut eval_image = |img_idx: usize, subset_scale: f32| {
-                let img = cell_images[img_idx];
-                let RefLight::Point { cell: light_cell, pos: light_pos, intensity, .. } = scene.lights[img.light];
-                let w = [img.pos[0] - x_off[0], img.pos[1] - x_off[1], img.pos[2] - x_off[2]];
-                let dist_sq = dot3(w, w);
-                if dist_sq <= 1.0e-12 {
-                    return;
-                }
-                let dist = dist_sq.sqrt();
-                let l = [w[0] / dist, w[1] / dist, w[2] / dist];
-                let ndl_g = dot3(l, sp.ng);
-                let ndl_s = dot3(l, sp.ns);
-                if ndl_g <= 0.0 || ndl_s <= 0.0 {
-                    return;
-                }
-                let Some((scell, so, sd, schart)) =
-                    rehome_offset_ray(scene, hit.cell, hit.pos, sp.ng, 1.0, l, hit.chart)
-                else {
-                    return;
-                };
-                stats.rays += 1;
-                stats.shadow_rays += 1;
-                let sh = trace(p, scell, so, sd, schart, dist, RayKind::Shadow, cfg.max_portal_steps);
-                if matches!(sh.kind, HitKind::Reached) && sh.cell == light_cell {
-                    let dx = sh.pos[0] - light_pos[0];
-                    let dy = sh.pos[1] - light_pos[1];
-                    let dz = sh.pos[2] - light_pos[2];
-                    if dx * dx + dy * dy + dz * dz <= REF_ARRIVAL_TOLERANCE * REF_ARRIVAL_TOLERANCE {
-                        let f = brdf::eval(&sp.brdf, sp.ns, v, l);
-                        let dist_m = dist * CELL_METERS;
-                        let inv_d2 = subset_scale * ndl_s / (dist_m * dist_m);
-                        add_contrib(
-                            &mut rad,
-                            [
-                                beta[0] * f[0] * intensity[0] * inv_d2,
-                                beta[1] * f[1] * intensity[1] * inv_d2,
-                                beta[2] * f[2] * intensity[2] * inv_d2,
-                            ],
-                            vertex_k,
-                            cfg.clamp,
-                        );
-                    }
-                }
-            };
-
-            let n = cell_images.len();
-            if n <= REF_MAX_LIGHT_IMAGES_PER_VERTEX {
-                for i in 0..n {
-                    eval_image(i, 1.0);
-                }
-            } else {
-                const K: usize = REF_MAX_LIGHT_IMAGES_PER_VERTEX;
-                let mut chosen = [0usize; K];
-                for (len, j) in ((n - K)..n).enumerate() {
-                    let t = (rng.next_u64() % (j as u64 + 1)) as usize;
-                    let pick = if chosen[..len].contains(&t) { j } else { t };
-                    chosen[len] = pick;
-                }
-                let scale = n as f32 / K as f32;
-                for &idx in &chosen {
-                    eval_image(idx, scale);
-                }
-            }
-        }
+        eval_nee_at_vertex(p, &hit, &sp, v, beta, can_continue, clamp_vertex_k, cfg, rng, stats, &mut rad);
 
         if !can_continue {
             break;
         }
 
-        // BSDF continuation.
-        let u = [rng.f32(), rng.f32(), rng.f32()];
-        let Some(bsdf_s) = brdf::sample(&sp.brdf, sp.ns, v, u) else {
-            break;
+        // Sample continuation direction (supporting two-sided translucency).
+        let (l, weight, bsdf_pdf, side) = if sp.translucency > 0.0 {
+            let u_tr = rng.f32();
+            if u_tr < sp.translucency {
+                let back_n = [-sp.ng[0], -sp.ng[1], -sp.ng[2]];
+                let (t_vec, b_vec) = onb(back_n);
+                let local_l = cosine_hemisphere(rng.f32(), rng.f32());
+                let l = normalize3(local_to_world(local_l, t_vec, b_vec, back_n));
+                let cos_back = dot3(back_n, l);
+                if cos_back <= 0.0 {
+                    break;
+                }
+                (l, sp.brdf.base, sp.translucency * cos_back * FRAC_1_PI, -1.0f32)
+            } else {
+                let u = [rng.f32(), rng.f32(), rng.f32()];
+                let Some(s) = brdf::sample(&sp.brdf, sp.ns, v, u) else {
+                    break;
+                };
+                if dot3(s.l, sp.ng) <= 0.0 {
+                    break;
+                }
+                (s.l, s.weight, s.pdf * (1.0 - sp.translucency), 1.0f32)
+            }
+        } else {
+            let u = [rng.f32(), rng.f32(), rng.f32()];
+            let Some(s) = brdf::sample(&sp.brdf, sp.ns, v, u) else {
+                break;
+            };
+            if dot3(s.l, sp.ng) <= 0.0 {
+                break;
+            }
+            (s.l, s.weight, s.pdf, 1.0f32)
         };
-        if dot3(bsdf_s.l, sp.ng) <= 0.0 {
-            break;
-        }
-        beta = [
-            beta[0] * bsdf_s.weight[0],
-            beta[1] * bsdf_s.weight[1],
-            beta[2] * bsdf_s.weight[2],
-        ];
-        prev_bsdf_pdf = bsdf_s.pdf;
-        pending_ao = if cfg.material_occlusion { sp.occlusion } else { 1.0 };
 
-        if vertex_k >= cfg.rr_start {
+        beta = [beta[0] * weight[0], beta[1] * weight[1], beta[2] * weight[2]];
+
+        let n_imgs = p.light_images[hit.cell as usize].len();
+        prev_subset_prob = if n_imgs > REF_MAX_LIGHT_IMAGES_PER_VERTEX {
+            REF_MAX_LIGHT_IMAGES_PER_VERTEX as f32 / n_imgs as f32
+        } else {
+            1.0
+        };
+        prev_bsdf_pdf = bsdf_pdf;
+        prev_vertex_cell = hit.cell;
+        prev_vertex_x_off = [
+            hit.pos[0] + side * sp.ng[0] * REF_RAY_OFFSET,
+            hit.pos[1] + side * sp.ng[1] * REF_RAY_OFFSET,
+            hit.pos[2] + side * sp.ng[2] * REF_RAY_OFFSET,
+        ];
+        prev_vertex_dir = l;
+        prev_vertex_chart = hit.chart;
+        prev_is_camera = false;
+        prev_is_delta = false;
+        seen_non_delta = true;
+        refracted_solid = false;
+        pending_ao = if cfg.material_occlusion { sp.occlusion } else { 1.0 };
+        accum_seg_dist = 0.0;
+        bounces_done += 1;
+        clamp_vertex_k = clamp_vertex_k.saturating_add(1);
+        is_camera_ray = false;
+
+        if bounces_done >= cfg.rr_start {
             let max_b = beta[0].max(beta[1]).max(beta[2]);
             let p_survive = max_b.min(0.95);
             if p_survive <= 0.0 || rng.f32() >= p_survive {
@@ -798,8 +1249,7 @@ pub(crate) fn trace_sample(
             beta = [beta[0] * inv_p, beta[1] * inv_p, beta[2] * inv_p];
         }
 
-        let Some((ncell, no, nd, nchart)) =
-            rehome_offset_ray(scene, hit.cell, hit.pos, sp.ng, 1.0, bsdf_s.l, hit.chart)
+        let Some((ncell, no, nd, nchart)) = rehome_offset_ray(scene, hit.cell, hit.pos, sp.ng, side, l, hit.chart)
         else {
             stats.out_of_range += 1;
             break;
@@ -811,4 +1261,155 @@ pub(crate) fn trace_sample(
     }
 
     rad
+}
+
+/// Evaluate sun NEE and scene-light-image NEE at a shading vertex.
+#[allow(clippy::too_many_arguments)]
+fn eval_nee_at_vertex(
+    p: &Prepared<'_>,
+    hit: &TraceHit,
+    sp: &RefSurfacePoint,
+    v: [f32; 3],
+    beta: [f32; 3],
+    can_continue: bool,
+    clamp_vertex_k: u32,
+    cfg: &RefConfig,
+    rng: &mut Rng,
+    stats: &mut RefStats,
+    rad: &mut [f32; 3],
+) {
+    let scene = p.scene;
+
+    // 1. Sun disc NEE (always runs even in BsdfOnly mode, since the sun is not an area RefLight).
+    if let Some(sun) = scene.sky.sun {
+        let s_local = hit.chart.inverse().dir3(sun.dir_root);
+        let u1 = rng.f32();
+        let u2 = rng.f32();
+        let (l, pdf_sun) = sample_cone_f64(s_local, sun.angular_radius, u1, u2);
+        if let Some((f_cos, pdf_b, side)) = eval_nee_bsdf(sp, v, l)
+            && let Some((scell, so, sd, schart)) =
+                rehome_offset_ray(scene, hit.cell, hit.pos, sp.ng, side, l, hit.chart)
+            && let Some(tp) =
+                trace_shadow_transmittance(p, scell, so, sd, schart, cfg.max_distance, ShadowTarget::Sky, cfg, stats)
+        {
+            let w_sun = if can_continue { power_heuristic(pdf_sun, pdf_b) } else { 1.0 };
+            let scale = w_sun / pdf_sun;
+            add_contrib(
+                rad,
+                [
+                    beta[0] * tp[0] * f_cos[0] * sun.radiance[0] * scale,
+                    beta[1] * tp[1] * f_cos[1] * sun.radiance[1] * scale,
+                    beta[2] * tp[2] * f_cos[2] * sun.radiance[2] * scale,
+                ],
+                clamp_vertex_k,
+                cfg.clamp,
+            );
+        }
+    }
+
+    // 2. Scene lights (Point, Spot, Rect, Disc, Sphere) across portal images.
+    let cell_images = &p.light_images[hit.cell as usize];
+    if cell_images.is_empty() {
+        return;
+    }
+
+    let n = cell_images.len();
+    let subset_prob =
+        if n > REF_MAX_LIGHT_IMAGES_PER_VERTEX { REF_MAX_LIGHT_IMAGES_PER_VERTEX as f32 / n as f32 } else { 1.0 };
+    let subset_scale = 1.0 / subset_prob;
+
+    let mut eval_one = |img_idx: usize, rng: &mut Rng| {
+        let img = cell_images[img_idx];
+        let light = &scene.lights[img.light as usize];
+        if cfg.light_sampling == LightSampling::BsdfOnly && visible_light_emission(light).is_some() {
+            return;
+        }
+        let u1 = rng.f32();
+        let u2 = rng.f32();
+        let x_off_front = [
+            hit.pos[0] + sp.ng[0] * REF_RAY_OFFSET,
+            hit.pos[1] + sp.ng[1] * REF_RAY_OFFSET,
+            hit.pos[2] + sp.ng[2] * REF_RAY_OFFSET,
+        ];
+        let mut sampled = match sample_light_image(light, &img.xf, x_off_front, u1, u2) {
+            SampledLight::Sample(s) => s,
+            SampledLight::Skip => return,
+            SampledLight::InsideLight => {
+                stats.inside_light += 1;
+                return;
+            }
+        };
+        let Some((mut f_cos, mut pdf_b, side)) = eval_nee_bsdf(sp, v, sampled.l) else {
+            return;
+        };
+        if side < 0.0 {
+            let x_off_back = [
+                hit.pos[0] - sp.ng[0] * REF_RAY_OFFSET,
+                hit.pos[1] - sp.ng[1] * REF_RAY_OFFSET,
+                hit.pos[2] - sp.ng[2] * REF_RAY_OFFSET,
+            ];
+            sampled = match sample_light_image(light, &img.xf, x_off_back, u1, u2) {
+                SampledLight::Sample(s) => s,
+                SampledLight::Skip => return,
+                SampledLight::InsideLight => {
+                    stats.inside_light += 1;
+                    return;
+                }
+            };
+            let Some((fc, pb, s2)) = eval_nee_bsdf(sp, v, sampled.l) else {
+                return;
+            };
+            if s2 >= 0.0 {
+                return;
+            }
+            f_cos = fc;
+            pdf_b = pb;
+        }
+        let Some((scell, so, sd, schart)) =
+            rehome_offset_ray(scene, hit.cell, hit.pos, sp.ng, side, sampled.l, hit.chart)
+        else {
+            return;
+        };
+        let target = ShadowTarget::Point { cell: light_source_cell(light), pos: sampled.target_light_chart };
+        let Some(tp) = trace_shadow_transmittance(p, scell, so, sd, schart, sampled.dist, target, cfg, stats) else {
+            return;
+        };
+
+        let w = if sampled.is_visible_area && can_continue {
+            match cfg.light_sampling {
+                LightSampling::Mis => power_heuristic(sampled.pdf_omega * subset_prob, pdf_b),
+                LightSampling::NeeOnly | LightSampling::BsdfOnly => 1.0,
+            }
+        } else {
+            1.0
+        };
+        let scale = subset_scale * w;
+        add_contrib(
+            rad,
+            [
+                beta[0] * tp[0] * f_cos[0] * sampled.li_over_pdf[0] * scale,
+                beta[1] * tp[1] * f_cos[1] * sampled.li_over_pdf[1] * scale,
+                beta[2] * tp[2] * f_cos[2] * sampled.li_over_pdf[2] * scale,
+            ],
+            clamp_vertex_k,
+            cfg.clamp,
+        );
+    };
+
+    if n <= REF_MAX_LIGHT_IMAGES_PER_VERTEX {
+        for i in 0..n {
+            eval_one(i, rng);
+        }
+    } else {
+        const K: usize = REF_MAX_LIGHT_IMAGES_PER_VERTEX;
+        let mut chosen = [0usize; K];
+        for (len, j) in ((n - K)..n).enumerate() {
+            let t = (rng.next_u64() % (j as u64 + 1)) as usize;
+            let pick = if chosen[..len].contains(&t) { j } else { t };
+            chosen[len] = pick;
+        }
+        for &idx in &chosen {
+            eval_one(idx, rng);
+        }
+    }
 }

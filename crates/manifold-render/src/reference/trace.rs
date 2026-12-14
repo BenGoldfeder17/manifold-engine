@@ -1,11 +1,13 @@
-//! Ray traversal for the CPU reference: cell-and-portal march plus stackless BVH mesh traversal.
+//! Ray traversal for the CPU reference: cell-and-portal march, stackless BVH mesh traversal,
+//! and visible area-light intersection.
 //!
 //! Geometry traversal mirrors `debug_cpu::trace_primary_with_mesh_layers` and the private BVH
 //! intersection helpers in `manifold_assets::bvh` (`cpu_ray_instances`, `ray_aabb_intersects`,
 //! `ray_tri_hit_uv`, `shading_normal_facing`, `tri_alpha_layers`).
 
+use super::lights::{LightImage, image_overlaps_cell_column, intersect_visible_light, light_unfold_origin};
 use super::sampling::{cross3, dot3, normalize3};
-use super::scene::{REF_LIGHT_UNFOLD_MAX_CELLS, RefLight, RefScene, RefTextures};
+use super::scene::{REF_LIGHT_UNFOLD_MAX_CELLS, RefScene, RefTextures};
 use super::textures;
 use manifold_assets::math::{oct_decode_snorm16, sub3, unpack_rgba8};
 use manifold_assets::{
@@ -22,7 +24,7 @@ use manifold_core::world::CellId;
 /// Minimum hit distance for mesh AABB and triangle intersection (copied from `manifold_assets::bvh::RAY_T_MIN`).
 const RAY_T_MIN: f32 = 1.0e-5;
 
-/// Class of ray being traced, controlling mesh instance flag filters.
+/// Class of ray being traced, controlling mesh instance flag filters and visible-light tests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RayKind {
     Camera,
@@ -35,6 +37,7 @@ pub(crate) enum RayKind {
 pub(crate) enum HitKind {
     Cell { surf: Surf, index: u8, part: SlabPart },
     Mesh { inst: u32, tri: u32, bary: [f32; 2] },
+    Light { light: u32, front: bool, image_centre: [f32; 3] },
     Sky,
     Void,
     Reached,
@@ -50,17 +53,12 @@ pub(crate) struct TraceHit {
     pub dir: [f32; 3],
     pub ng: [f32; 3],
     pub ns: [f32; 3],
+    /// True when the ray hits the front (outward-normal) side of the surface (for solid glass entry/exit).
+    pub entering: bool,
     pub t: f32,
     pub steps: u32,
     /// Rigid transform mapping the hit cell's chart into the root (camera-cell) chart.
     pub chart: Xf,
-}
-
-/// One portal-unfolded image of a scene light in a cell's chart.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct LightImage {
-    pub light: usize,
-    pub pos: [f32; 3],
 }
 
 /// Per-render read-only acceleration tables built once before parallel rendering begins.
@@ -72,8 +70,10 @@ pub(crate) struct Prepared<'a> {
     pub inst_range: Vec<(u32, u32)>,
     /// Packed `GpuCell` for cells with a valid `FloorBlend` (`None` otherwise).
     pub blended_cells: Vec<Option<GpuCell>>,
-    /// Per-cell unfolded light images in deterministic unfold order.
+    /// Per-cell unfolded light images in deterministic unfold order (for NEE and MIS lookup).
     pub light_images: Vec<Vec<LightImage>>,
+    /// Per-cell subset of `light_images` that are visible area shapes overlapping the cell column.
+    pub visible_light_images: Vec<Vec<LightImage>>,
     pub light_images_built: u64,
     pub light_images_dropped: u64,
 }
@@ -82,7 +82,6 @@ impl<'a> Prepared<'a> {
     pub(crate) fn build(scene: &'a RefScene<'a>) -> Self {
         let n_cells = scene.world.len();
 
-        // Build per-cell sorted instance runs preserving original index order on ties.
         let mut inst_order: Vec<u32> = Vec::new();
         let mut inst_range = vec![(0u32, 0u32); n_cells];
         if let Some(meshes) = scene.meshes {
@@ -106,7 +105,6 @@ impl<'a> Prepared<'a> {
             }
         }
 
-        // Pack only cells that have a valid floor blend.
         let empty_bake = LightBake::flat(0, 0.0);
         let blended_cells = (0..n_cells)
             .map(|id| {
@@ -115,36 +113,41 @@ impl<'a> Prepared<'a> {
             })
             .collect();
 
-        // Unfold point lights across portals once per render call.
         let mut light_images: Vec<Vec<LightImage>> = vec![Vec::new(); n_cells];
+        let mut visible_light_images: Vec<Vec<LightImage>> = vec![Vec::new(); n_cells];
         let mut light_images_built = 0u64;
         let mut light_images_dropped = 0u64;
         for (light_idx, light) in scene.lights.iter().enumerate() {
-            match *light {
-                RefLight::Point { cell, pos, reach, .. } => {
-                    let unfolded = unfold_within(
-                        scene.world,
-                        cell,
-                        [pos[0], pos[1]],
-                        reach,
-                        REF_LIGHT_UNFOLD_MAX_CELLS,
-                        pass_link,
-                    );
-                    if unfolded.len() >= REF_LIGHT_UNFOLD_MAX_CELLS {
-                        light_images_dropped += 1;
-                    }
-                    for u in unfolded {
-                        let img_pos = u.to_root.inverse().point3(pos);
-                        if let Some(slot) = light_images.get_mut(u.cell as usize) {
-                            slot.push(LightImage { light: light_idx, pos: img_pos });
-                            light_images_built += 1;
-                        }
+            let (cell, pos, reach) = light_unfold_origin(light);
+            let unfolded =
+                unfold_within(scene.world, cell, [pos[0], pos[1]], reach, REF_LIGHT_UNFOLD_MAX_CELLS, pass_link);
+            if unfolded.len() >= REF_LIGHT_UNFOLD_MAX_CELLS {
+                light_images_dropped += 1;
+            }
+            for u in unfolded {
+                let xf = u.to_root.inverse();
+                let img = LightImage { light: light_idx as u32, xf };
+                let c = u.cell as usize;
+                if let Some(slot) = light_images.get_mut(c) {
+                    slot.push(img);
+                    light_images_built += 1;
+                    if image_overlaps_cell_column(light, &xf) {
+                        visible_light_images[c].push(img);
                     }
                 }
             }
         }
 
-        Self { scene, inst_order, inst_range, blended_cells, light_images, light_images_built, light_images_dropped }
+        Self {
+            scene,
+            inst_order,
+            inst_range,
+            blended_cells,
+            light_images,
+            visible_light_images,
+            light_images_built,
+            light_images_dropped,
+        }
     }
 }
 
@@ -269,6 +272,7 @@ struct MeshCellHit {
     bary: [f32; 2],
     ng: [f32; 3],
     ns: [f32; 3],
+    entering: bool,
 }
 
 /// Stackless BVH scan over `cell`'s mesh instances (mirrors `manifold_assets::bvh::cpu_ray_instances`).
@@ -342,14 +346,37 @@ fn trace_meshes_in_cell(
                     continue;
                 }
                 best_t = t_hit;
-                let mut ng = to_cell(cross3(tri.e1, tri.e2));
-                if dot3(ng, ray_d) > 0.0 {
-                    ng = [-ng[0], -ng[1], -ng[2]];
-                }
+                // Outward geometric normal (CCW front face in glTF, mirrored via C2L^T).
+                let ng_out = to_cell(cross3(tri.e1, tri.e2));
+                let entering = dot3(ng_out, ray_d) < 0.0;
+                let ng = if entering { ng_out } else { [-ng_out[0], -ng_out[1], -ng_out[2]] };
                 let ns = shading_normal_facing(tri, u, v, ray_d, to_cell);
-                best = Some(MeshCellHit { t: t_hit, inst: inst_idx, tri: tri_idx, bary: [u, v], ng, ns });
+                best = Some(MeshCellHit { t: t_hit, inst: inst_idx, tri: tri_idx, bary: [u, v], ng, ns, entering });
             }
             node_idx = node.miss_skip;
+        }
+    }
+    best
+}
+
+fn trace_visible_lights_in_cell(
+    p: &Prepared<'_>,
+    cell: CellId,
+    ray_o: [f32; 3],
+    ray_d: [f32; 3],
+    t_max: f32,
+) -> Option<(f32, u32, bool, [f32; 3])> {
+    let vis = p.visible_light_images.get(cell as usize)?;
+    if vis.is_empty() {
+        return None;
+    }
+    let mut best_t = t_max;
+    let mut best: Option<(f32, u32, bool, [f32; 3])> = None;
+    for img in vis {
+        let light = &p.scene.lights[img.light as usize];
+        if let Some((t, front, centre)) = intersect_visible_light(light, &img.xf, ray_o, ray_d, best_t) {
+            best_t = t;
+            best = Some((t, img.light, front, centre));
         }
     }
     best
@@ -365,13 +392,14 @@ pub(crate) fn trace_view_model(p: &Prepared<'_>, cell: CellId, o: [f32; 3], d: [
         dir: d,
         ng: m.ng,
         ns: m.ns,
+        entering: m.entering,
         t: m.t,
         steps: 0,
         chart: Xf::IDENTITY,
     })
 }
 
-/// Trace a ray through cells, portals, and mesh BVH instances (mirrors `debug_cpu::trace_primary_with_mesh_layers`).
+/// Trace a ray through cells, portals, mesh BVH instances, and visible area lights.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn trace(
     p: &Prepared<'_>,
@@ -392,6 +420,7 @@ pub(crate) fn trace(
             dir: d,
             ng: [0.0; 3],
             ns: [0.0; 3],
+            entering: true,
             t: 0.0,
             steps: 0,
             chart,
@@ -423,7 +452,26 @@ pub(crate) fn trace(
         let surface_t = (in_cell.surf != Surf::Miss).then_some(in_cell.t);
         let limit = surface_t.unwrap_or(t_exit).min(remaining.max(0.0));
 
-        if let Some(m) = trace_meshes_in_cell(p, cell, o, d, limit, |inst| inst_passes_kind(inst, kind)) {
+        let mesh_hit = trace_meshes_in_cell(p, cell, o, d, limit, |inst| inst_passes_kind(inst, kind));
+        let light_limit = mesh_hit.as_ref().map_or(limit, |m| m.t);
+        if kind != RayKind::Shadow
+            && let Some((lt, light, front, image_centre)) = trace_visible_lights_in_cell(p, cell, o, d, light_limit)
+        {
+            return TraceHit {
+                kind: HitKind::Light { light, front, image_centre },
+                cell,
+                pos: [o[0] + d[0] * lt, o[1] + d[1] * lt, o[2] + d[2] * lt],
+                dir: d,
+                ng: [0.0; 3],
+                ns: [0.0; 3],
+                entering: front,
+                t: t_total + lt,
+                steps,
+                chart,
+            };
+        }
+
+        if let Some(m) = mesh_hit {
             return TraceHit {
                 kind: HitKind::Mesh { inst: m.inst, tri: m.tri, bary: m.bary },
                 cell,
@@ -431,6 +479,7 @@ pub(crate) fn trace(
                 dir: d,
                 ng: m.ng,
                 ns: m.ns,
+                entering: m.entering,
                 t: t_total + m.t,
                 steps,
                 chart,
@@ -447,6 +496,7 @@ pub(crate) fn trace(
                     dir: d,
                     ng: [0.0; 3],
                     ns: [0.0; 3],
+                    entering: true,
                     t: t_hit,
                     steps,
                     chart,
@@ -458,6 +508,7 @@ pub(crate) fn trace(
                     dir: d,
                     ng: [0.0; 3],
                     ns: [0.0; 3],
+                    entering: true,
                     t: t_hit,
                     steps,
                     chart,
@@ -475,6 +526,7 @@ pub(crate) fn trace(
                         dir: d,
                         ng,
                         ns: ng,
+                        entering: true,
                         t: t_hit,
                         steps,
                         chart,
@@ -491,6 +543,7 @@ pub(crate) fn trace(
                 dir: d,
                 ng: [0.0; 3],
                 ns: [0.0; 3],
+                entering: true,
                 t: t_total,
                 steps,
                 chart,
@@ -505,6 +558,7 @@ pub(crate) fn trace(
                 dir: d,
                 ng: [0.0; 3],
                 ns: [0.0; 3],
+                entering: true,
                 t: t_max,
                 steps,
                 chart,
@@ -518,6 +572,7 @@ pub(crate) fn trace(
                 dir: d,
                 ng: [0.0; 3],
                 ns: [0.0; 3],
+                entering: true,
                 t: t_total,
                 steps,
                 chart,
@@ -537,6 +592,7 @@ pub(crate) fn trace(
                 dir: d,
                 ng: [0.0; 3],
                 ns: [0.0; 3],
+                entering: true,
                 t: t_total,
                 steps,
                 chart,
@@ -570,6 +626,7 @@ pub(crate) fn trace(
                 dir: d,
                 ng: back,
                 ns: back,
+                entering: true,
                 t: t_total,
                 steps,
                 chart,
