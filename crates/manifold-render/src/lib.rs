@@ -19,7 +19,7 @@ mod cell_runs;
 pub mod debug_cpu;
 mod denoise;
 pub mod device;
-mod env;
+pub mod env;
 mod environment;
 mod exposure;
 #[doc(hidden)]
@@ -44,6 +44,10 @@ pub use device::{
     build_adapter_report, check_adapter_kind, create_headless_context, create_headless_context_with_storage_limit,
     create_headless_context_with_texture_layers, enumerate_adapters, request_adapter, request_adapter_with_policy,
     required_limits, texture_layers_to_request,
+};
+pub use env::{
+    DEFAULT_PHYSICAL_EV100, EV100_UNITY, EnvUniforms, STYL_TO_NITS, ev100_to_exposure, gradient_sky_sh,
+    sun_disc_radiance,
 };
 pub use manifold_upscale::{ActiveUpscaler, GpuVendor, QualityPreset, UpscaleMode};
 pub use shading::{
@@ -640,8 +644,8 @@ pub fn resolve_shader_source() -> String {
     resolve_shader_source_for(ShadingModel::Stylised)
 }
 
-pub fn post_shader_source() -> &'static str {
-    include_str!("post.wgsl")
+pub fn post_shader_source() -> String {
+    shading::post_shader_source()
 }
 
 /// Complete Manifold GPU Renderer + Upscaler + Post-Processor.
@@ -841,6 +845,7 @@ impl Renderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                uniform_entry(5),
             ],
         });
         let post_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -3256,7 +3261,7 @@ mod tests {
             cases.push((format!("light:{tag}"), light_shader_source_for(m)));
             cases.push((format!("resolve:{tag}"), resolve_shader_source_for(m)));
         }
-        cases.push(("post".to_string(), post_shader_source().to_string()));
+        cases.push(("post".to_string(), post_shader_source()));
         for (name, src) in cases {
             let module =
                 naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("WGSL parse error in {name}:\n{e}"));

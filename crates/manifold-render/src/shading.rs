@@ -236,6 +236,14 @@ pub fn denoise_shader_source() -> String {
     s
 }
 
+/// Post-processing and bloom shader module (`env.wgsl` + `post.wgsl`, shared by both models).
+pub fn post_shader_source() -> String {
+    let mut s = String::from(include_str!("env.wgsl"));
+    s.push('\n');
+    s.push_str(include_str!("post.wgsl"));
+    s
+}
+
 pub(crate) fn tex_array_entry(binding: u32, filterable: bool) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,

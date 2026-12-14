@@ -384,6 +384,7 @@ pub fn extended_environment_presets() -> Vec<EnvironmentPreset> {
                 sun_dir: [-0.42, 0.56, 0.7138627],
                 sun_color: [0.76, 0.96, 1.0],
                 sun_intensity: 1.95,
+                ..SkySettings::default()
             },
             fog_color: [0.06, 0.11, 0.14],
             fog_density: 0.026,
@@ -401,6 +402,7 @@ pub fn extended_environment_presets() -> Vec<EnvironmentPreset> {
                 sun_dir: [0.50, 0.42, 0.7573638],
                 sun_color: [0.98, 1.0, 0.88],
                 sun_intensity: 2.35,
+                ..SkySettings::default()
             },
             fog_color: [0.07, 0.11, 0.09],
             fog_density: 0.032,
@@ -418,6 +420,7 @@ pub fn extended_environment_presets() -> Vec<EnvironmentPreset> {
                 sun_dir: [-0.30, 0.52, 0.7997499],
                 sun_color: [0.58, 0.82, 1.0],
                 sun_intensity: 1.05,
+                ..SkySettings::default()
             },
             fog_color: [0.03, 0.04, 0.09],
             fog_density: 0.048,
@@ -435,6 +438,7 @@ pub fn extended_environment_presets() -> Vec<EnvironmentPreset> {
                 sun_dir: [0.30, 0.24, 0.9232551],
                 sun_color: [1.0, 0.95, 0.82],
                 sun_intensity: 3.25,
+                ..SkySettings::default()
             },
             fog_color: [0.14, 0.11, 0.07],
             fog_density: 0.016,
@@ -452,6 +456,7 @@ pub fn extended_environment_presets() -> Vec<EnvironmentPreset> {
                 sun_dir: [0.58, -0.34, 0.7402702],
                 sun_color: [0.84, 0.66, 1.0],
                 sun_intensity: 1.85,
+                ..SkySettings::default()
             },
             fog_color: [0.05, 0.02, 0.09],
             fog_density: 0.042,
@@ -489,6 +494,7 @@ pub fn starter_nexus_citadel_blueprint() -> LevelBlueprint {
             sun_dir: [0.46, 0.38, 0.8024961],
             sun_color: [1.0, 0.92, 0.78],
             sun_intensity: 1.55,
+            ..SkySettings::default()
         },
         fog_color: [0.05, 0.08, 0.12],
         fog_density: 0.016,
@@ -1198,6 +1204,7 @@ pub fn starter_arctic_observatory_blueprint() -> LevelBlueprint {
             sun_dir: [-0.42, 0.56, 0.7138627],
             sun_color: [0.68, 0.90, 1.0],
             sun_intensity: 1.15,
+            ..SkySettings::default()
         },
         fog_color: [0.05, 0.10, 0.14],
         fog_density: 0.024,

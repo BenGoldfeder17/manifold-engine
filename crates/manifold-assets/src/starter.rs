@@ -1740,6 +1740,7 @@ pub fn builtin_environment_presets() -> Vec<EnvironmentPreset> {
                 sun_dir: [0.4472136, 0.35777086, 0.8198916],
                 sun_color: [1.0, 0.97, 0.90],
                 sun_intensity: 2.7,
+                ..SkySettings::default()
             },
             fog_color: [0.06, 0.08, 0.11],
             fog_density: 0.018,
@@ -1757,6 +1758,7 @@ pub fn builtin_environment_presets() -> Vec<EnvironmentPreset> {
                 sun_dir: [0.7808688, 0.4685213, 0.4128947],
                 sun_color: [1.0, 0.78, 0.52],
                 sun_intensity: 3.1,
+                ..SkySettings::default()
             },
             fog_color: [0.11, 0.07, 0.05],
             fog_density: 0.025,
@@ -1774,6 +1776,7 @@ pub fn builtin_environment_presets() -> Vec<EnvironmentPreset> {
                 sun_dir: [0.3162278, 0.4743416, 0.8215838],
                 sun_color: [0.92, 0.94, 0.96],
                 sun_intensity: 1.75,
+                ..SkySettings::default()
             },
             fog_color: [0.08, 0.09, 0.10],
             fog_density: 0.038,
@@ -1791,6 +1794,7 @@ pub fn builtin_environment_presets() -> Vec<EnvironmentPreset> {
                 sun_dir: [-0.4850712, 0.3638034, 0.7950455],
                 sun_color: [0.62, 0.76, 1.0],
                 sun_intensity: 0.85,
+                ..SkySettings::default()
             },
             fog_color: [0.02, 0.03, 0.06],
             fog_density: 0.045,
@@ -1808,6 +1812,7 @@ pub fn builtin_environment_presets() -> Vec<EnvironmentPreset> {
                 sun_dir: [0.6401844, -0.3841106, 0.665258],
                 sun_color: [1.0, 0.86, 0.72],
                 sun_intensity: 2.35,
+                ..SkySettings::default()
             },
             fog_color: [0.14, 0.07, 0.04],
             fog_density: 0.052,
@@ -1825,6 +1830,7 @@ pub fn builtin_environment_presets() -> Vec<EnvironmentPreset> {
                 sun_dir: [0.25, 0.65, 0.7167635],
                 sun_color: [0.45, 0.85, 1.0],
                 sun_intensity: 1.15,
+                ..SkySettings::default()
             },
             fog_color: [0.03, 0.06, 0.11],
             fog_density: 0.055,
@@ -3620,6 +3626,7 @@ pub fn starter_marble_museum_blueprint() -> LevelBlueprint {
             sun_dir: [0.74, 0.44, 0.508],
             sun_color: [1.0, 0.80, 0.56],
             sun_intensity: 2.9,
+            ..SkySettings::default()
         },
         fog_color: [0.09, 0.07, 0.06],
         fog_density: 0.018,
@@ -3979,6 +3986,7 @@ pub fn starter_industrial_warehouse_blueprint() -> LevelBlueprint {
             sun_dir: [0.35, 0.45, 0.8215838],
             sun_color: [0.95, 0.94, 0.90],
             sun_intensity: 2.0,
+            ..SkySettings::default()
         },
         fog_color: [0.07, 0.08, 0.09],
         fog_density: 0.030,

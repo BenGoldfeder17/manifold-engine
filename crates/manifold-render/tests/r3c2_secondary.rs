@@ -2,10 +2,10 @@
 
 use manifold_core::consts::mat;
 use manifold_render::fixtures::{FixtureId, LOOK_SIZE, fixture, upload_fixture};
-use manifold_render::test_support::{physical_context_or_skip, read_light_targets, renderer_for};
+use manifold_render::test_support::{manual_exposure, physical_context_or_skip, read_light_targets, renderer_for};
 use manifold_render::{
-    DebugView, GBufferSample, RayQuality, RenderConfig, ShadingModel, UpscaleMode, light_shader_source_for,
-    probe_shader_source, resolve_shader_source_for, shading,
+    DebugView, EV100_UNITY, GBufferSample, RayQuality, RenderConfig, ShadingModel, UpscaleMode,
+    light_shader_source_for, probe_shader_source, resolve_shader_source_for, shading,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
@@ -194,9 +194,12 @@ fn one_secondary_site_and_no_material_switch_in_probes() {
 #[test]
 fn physical_reflections_show_the_scene() {
     let Some(ctx) = physical_context_or_skip("physical_reflections_show_the_scene") else { return };
-    let f = fixture(FixtureId::Materials);
 
     let mean_mirror_spec = |shading: ShadingModel| -> f32 {
+        let mut f = fixture(FixtureId::Materials);
+        if shading == ShadingModel::Physical {
+            f.post = manual_exposure(EV100_UNITY);
+        }
         let cfg = RenderConfig {
             quality: RayQuality::High,
             upscale_mode: UpscaleMode::Bilinear,
@@ -253,9 +256,12 @@ fn physical_reflections_show_the_scene() {
 #[test]
 fn physical_gi_adds_light_at_ultra() {
     let Some(ctx) = physical_context_or_skip("physical_gi_adds_light_at_ultra") else { return };
-    let f = fixture(FixtureId::RoomLights);
 
     let mean_floor_diff = |quality: RayQuality, shading: ShadingModel| -> f32 {
+        let mut f = fixture(FixtureId::RoomLights);
+        if shading == ShadingModel::Physical {
+            f.post = manual_exposure(EV100_UNITY);
+        }
         let cfg = RenderConfig {
             quality,
             upscale_mode: UpscaleMode::Bilinear,
@@ -316,7 +322,8 @@ fn physical_gi_adds_light_at_ultra() {
 #[test]
 fn physical_resolve_fogs_far_surfaces() {
     let Some(ctx) = physical_context_or_skip("physical_resolve_fogs_far_surfaces") else { return };
-    let f = fixture(FixtureId::RoomLights);
+    let mut f = fixture(FixtureId::RoomLights);
+    f.post = manual_exposure(EV100_UNITY);
     assert!(!f.sky.enabled, "room_lights must have sky disabled");
     assert!((f.fog_density - 0.02).abs() < 1e-6, "room_lights fog_density changed: {}", f.fog_density);
     let fog_lin = srgb_to_lin_rgb(f.fog_color);

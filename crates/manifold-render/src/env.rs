@@ -1,14 +1,234 @@
-//! Per-frame physical environment uniform buffer (`EnvUniforms`, filled in R4; sky and post
-//! state attached in Stage A).
-
-#![allow(dead_code)] // stage-0 stub: R4 writes real values and exposes EnvUniforms
+//! Per-frame physical environment uniform buffer (`EnvUniforms`), exposure math, and L2 sky SH
+//! projection.
 
 use crate::{FrameScene, RenderConfig};
 use bytemuck::{Pod, Zeroable};
+use manifold_core::view::ExposureMode;
+use manifold_core::world::SkySettings;
+
+/// EV100 used in physical mode when [`ExposureMode::Fixed`] is configured.
+pub const DEFAULT_PHYSICAL_EV100: f32 = 9.0;
+
+/// EV100 whose exposure is 1.0 (`-log2(1.2)`): stage-0 physical values display alike to stylised
+/// at this EV.
+pub const EV100_UNITY: f32 = -0.263_034_4;
+
+/// Scene cd/m2 per stylised intensity unit (and per unit of glTF emission):
+/// `1.2 * 2^DEFAULT_PHYSICAL_EV100`, matching `STYL_TO_NITS` in `shade_common.wgsl`.
+pub const STYL_TO_NITS: f32 = 614.4;
+
+/// Maximum finite radiance storable in `Rgba16Float` targets (matching `F16_SAFE_MAX` in
+/// `shade_common.wgsl`).
+#[doc(hidden)]
+pub const F16_SAFE_MAX: f32 = 65_000.0;
+
+/// Probe radiance scaling factor (matches `PROBE_SCALE` in `light_phys.wgsl`).
+const PROBE_SCALE: f32 = 0.015_625;
+
+/// Exposure of one frame: `1 / (1.2 * 2^ev100)`.
+pub fn ev100_to_exposure(ev100: f32) -> f32 {
+    1.0 / (1.2 * ev100.exp2())
+}
+
+/// Sun disc radiance (cd/m2) of `lux` over a disc of angular radius `r` radians:
+/// `lux / (pi * sin^2 r)`.
+pub fn sun_disc_radiance(lux: f32, r: f32) -> f32 {
+    let s = r.sin();
+    lux / (std::f32::consts::PI * s * s)
+}
+
+/// CPU twin of `f16_safe` in `shade_common.wgsl`: NaN -> 0, +Inf and > `F16_SAFE_MAX` ->
+/// `F16_SAFE_MAX`, negative / -Inf -> 0.
+#[doc(hidden)]
+pub fn f16_safe(v: [f32; 3]) -> [f32; 3] {
+    let clean = |mut x: f32| -> f32 {
+        let b = x.to_bits();
+        if (b & 0x7F80_0000) == 0x7F80_0000 {
+            x = if (b & 0x007F_FFFF) == 0 && (b & 0x8000_0000) == 0 { F16_SAFE_MAX } else { 0.0 };
+        }
+        x.clamp(0.0, F16_SAFE_MAX)
+    };
+    [clean(v[0]), clean(v[1]), clean(v[2])]
+}
+
+fn srgb_to_lin(c: [f32; 3]) -> [f32; 3] {
+    [c[0].max(0.0).powf(2.2), c[1].max(0.0).powf(2.2), c[2].max(0.0).powf(2.2)]
+}
+
+fn luminance(c: [f32; 3]) -> f32 {
+    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+}
+
+fn sanitize_rgb(c: [f32; 3], fallback: [f32; 3], notes: &mut EnvNotes) -> [f32; 3] {
+    if c.iter().all(|v| v.is_finite()) {
+        c
+    } else {
+        notes.bad_input = true;
+        fallback
+    }
+}
+
+fn sanitize_sun_dir(dir: [f32; 3], notes: &mut EnvNotes) -> [f32; 3] {
+    let d = if dir.iter().all(|v| v.is_finite()) {
+        dir
+    } else {
+        notes.bad_input = true;
+        SkySettings::default().sun_dir
+    };
+    let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    if len <= 1.0e-12 || !len.is_finite() { [0.0, 0.0, 1.0] } else { [d[0] / len, d[1] / len, d[2] / len] }
+}
+
+/// CPU twin of the gradient sky integrated by [`gradient_sky_sh`] (`eval_sky_radiance` without
+/// the sun disc and without clouds, root frame, z up). Returns `[0.0; 3]` when `!sky.enabled`.
+#[doc(hidden)]
+pub fn gradient_sky_radiance(sky: &SkySettings, dir: [f32; 3]) -> [f32; 3] {
+    if !sky.enabled {
+        return [0.0; 3];
+    }
+    let def = SkySettings::default();
+    let mut ignored = EnvNotes::default();
+    let zen = srgb_to_lin(sanitize_rgb(sky.zenith_color, def.zenith_color, &mut ignored));
+    let hor = srgb_to_lin(sanitize_rgb(sky.horizon_color, def.horizon_color, &mut ignored));
+    let sun_col = srgb_to_lin(sanitize_rgb(sky.sun_color, def.sun_color, &mut ignored));
+    let sun_d = sanitize_sun_dir(sky.sun_dir, &mut ignored);
+    let sun_int = if sky.sun_intensity.is_finite() { sky.sun_intensity } else { def.sun_intensity };
+
+    let elev = dir[2].max(0.0);
+    let up_t = elev.powf(0.58);
+    let horiz_glow = (-elev * 7.5).exp();
+    let mu = (dir[0] * sun_d[0] + dir[1] * sun_d[1] + dir[2] * sun_d[2]).max(0.0);
+    let mie = mu.powf(6.0) * 0.16 + mu.powf(48.0) * 0.45;
+
+    let mut out = [0.0f32; 3];
+    for ch in 0..3 {
+        let base = hor[ch] + (zen[ch] - hor[ch]) * up_t;
+        let glow = hor[ch] * horiz_glow * 0.28;
+        let halo = sun_col[ch] * sun_int * mie;
+        out[ch] = (base + glow + halo).max(0.0);
+    }
+    out
+}
+
+/// Compute `N` Gauss-Legendre nodes and weights on `[-1, 1]` in `f64` deterministically.
+fn gauss_legendre_64() -> ([f64; 64], [f64; 64]) {
+    const N: usize = 64;
+    let mut nodes = [0.0f64; N];
+    let mut weights = [0.0f64; N];
+    let nf = N as f64;
+    let half = N / 2;
+    for i in 0..half {
+        let mut x = (std::f64::consts::PI * (i as f64 + 0.75) / (nf + 0.5)).cos();
+        let mut dp = 0.0;
+        for _ in 0..8 {
+            let mut p0 = 1.0;
+            let mut p1 = x;
+            for k in 2..=N {
+                let kf = k as f64;
+                let pk = ((2.0 * kf - 1.0) * x * p1 - (kf - 1.0) * p0) / kf;
+                p0 = p1;
+                p1 = pk;
+            }
+            dp = nf * (x * p1 - p0) / (x * x - 1.0);
+            let dx = p1 / dp;
+            x -= dx;
+            if dx.abs() < 1.0e-15 {
+                break;
+            }
+        }
+        let w = 2.0 / ((1.0 - x * x) * dp * dp);
+        nodes[i] = -x;
+        nodes[N - 1 - i] = x;
+        weights[i] = w;
+        weights[N - 1 - i] = w;
+    }
+    (nodes, weights)
+}
+
+/// Deterministic L2 real SH quadrature over the unit sphere (root frame, z up): 64 Gauss-Legendre
+/// nodes in `cos(theta)` x 128 uniform azimuths (`phi`), weights `w_i * 2*pi/128`.
+///
+/// Real SH basis order (matching `env.wgsl` and `light_phys_sky.wgsl::sky_irradiance_sh`):
+/// - 0: `0.282095` (`0.5 * sqrt(1/pi)`)
+/// - 1: `0.488603 * y`
+/// - 2: `0.488603 * z`
+/// - 3: `0.488603 * x`
+/// - 4: `1.092548 * x * y`
+/// - 5: `1.092548 * y * z`
+/// - 6: `0.315392 * (3 * z^2 - 1)`
+/// - 7: `1.092548 * x * z`
+/// - 8: `0.546274 * (x^2 - y^2)`
+#[doc(hidden)]
+pub fn project_sh(f: impl Fn([f32; 3]) -> [f32; 3]) -> [[f32; 4]; 9] {
+    const N_PHI: usize = 128;
+    const Y0: f64 = 0.282_094_791_773_878_14;
+    const Y1: f64 = 0.488_602_511_902_919_9;
+    const Y2_XY: f64 = 1.092_548_430_592_079_2;
+    const Y2_Z: f64 = 0.315_391_565_252_520_05;
+    const Y2_XX: f64 = 0.546_274_215_296_039_6;
+
+    let (nodes, weights) = gauss_legendre_64();
+    let dphi = 2.0 * std::f64::consts::PI / N_PHI as f64;
+    let mut cos_phi = [0.0f64; N_PHI];
+    let mut sin_phi = [0.0f64; N_PHI];
+    for j in 0..N_PHI {
+        let phi = (j as f64 + 0.5) * dphi;
+        sin_phi[j] = phi.sin();
+        cos_phi[j] = phi.cos();
+    }
+
+    let mut acc = [[0.0f64; 3]; 9];
+    for i in 0..64 {
+        let z = nodes[i];
+        let sin_t = (1.0 - z * z).max(0.0).sqrt();
+        let w = weights[i] * dphi;
+        for j in 0..N_PHI {
+            let x = sin_t * cos_phi[j];
+            let y = sin_t * sin_phi[j];
+            let rad = f([x as f32, y as f32, z as f32]);
+            let b = [
+                Y0,
+                Y1 * y,
+                Y1 * z,
+                Y1 * x,
+                Y2_XY * x * y,
+                Y2_XY * y * z,
+                Y2_Z * (3.0 * z * z - 1.0),
+                Y2_XY * x * z,
+                Y2_XX * (x * x - y * y),
+            ];
+            let r = f64::from(rad[0]);
+            let g = f64::from(rad[1]);
+            let bl = f64::from(rad[2]);
+            for k in 0..9 {
+                let bw = b[k] * w;
+                acc[k][0] += r * bw;
+                acc[k][1] += g * bw;
+                acc[k][2] += bl * bw;
+            }
+        }
+    }
+
+    let mut out = [[0.0f32; 4]; 9];
+    for k in 0..9 {
+        out[k] = [acc[k][0] as f32, acc[k][1] as f32, acc[k][2] as f32, 0.0];
+    }
+    out
+}
+
+/// L2 real spherical harmonics (`9 x rgb`, `w = 0`, cd/m2, root frame, z up) of the gradient sky
+/// of `sky` (zenith-horizon gradient, horizon glow, and Mie halos; no sun disc and no clouds).
+/// Zero when `!sky.enabled`.
+pub fn gradient_sky_sh(sky: &SkySettings) -> [[f32; 4]; 9] {
+    if !sky.enabled {
+        return [[0.0; 4]; 9];
+    }
+    project_sh(|d| gradient_sky_radiance(sky, d))
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
-pub(crate) struct EnvUniforms {
+pub struct EnvUniforms {
     /// `x` = pre-exposure P of this frame (stylised: 1.0); `y` = EV100; `z` = previous frame's P;
     /// `w` = `x / z` (history scale; 1 after a scene reset).
     pub exposure: [f32; 4],
@@ -38,8 +258,209 @@ pub(crate) struct EnvUniforms {
 
 const _: () = assert!(std::mem::size_of::<EnvUniforms>() == 512);
 
+/// Diagnostics produced by [`build_env_uniforms_with`], warned once per [`EnvState`].
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct EnvNotes {
+    pub fixed_in_physical: bool,
+    pub bad_input: bool,
+}
+
+fn exposure_block(
+    scene: &FrameScene<'_>,
+    physical: bool,
+    prev_exposure: Option<f32>,
+    notes: &mut EnvNotes,
+) -> [f32; 4] {
+    if !physical {
+        return [1.0, 0.0, 1.0, 1.0];
+    }
+    let ev100 = match scene.post.exposure_mode {
+        ExposureMode::Fixed => {
+            notes.fixed_in_physical = true;
+            DEFAULT_PHYSICAL_EV100
+        }
+        ExposureMode::Manual { ev100 } => {
+            if ev100.is_finite() {
+                ev100
+            } else {
+                notes.bad_input = true;
+                DEFAULT_PHYSICAL_EV100
+            }
+        }
+        _ => {
+            notes.fixed_in_physical = true;
+            DEFAULT_PHYSICAL_EV100
+        }
+    };
+    let x = ev100_to_exposure(ev100);
+    let x = if x.is_finite() && x > 0.0 {
+        x
+    } else {
+        notes.bad_input = true;
+        ev100_to_exposure(DEFAULT_PHYSICAL_EV100)
+    };
+    let z = match prev_exposure {
+        Some(p) if p.is_finite() && p > 0.0 => p,
+        _ => x,
+    };
+    let w = x / z;
+    [x, ev100, z, w]
+}
+
+fn sun_block(sky: &SkySettings, notes: &mut EnvNotes) -> ([f32; 4], [f32; 4]) {
+    let def = SkySettings::default();
+    let dir = sanitize_sun_dir(sky.sun_dir, notes);
+    let r = if sky.sun_angular_radius.is_finite() && sky.sun_angular_radius > 0.0 {
+        sky.sun_angular_radius
+    } else {
+        notes.bad_input = true;
+        def.sun_angular_radius
+    };
+    let lux = if sky.sun_illuminance_lux.is_finite() && sky.sun_illuminance_lux >= 0.0 {
+        sky.sun_illuminance_lux
+    } else {
+        notes.bad_input = true;
+        def.sun_illuminance_lux
+    };
+    let sun_dir_radius = [dir[0], dir[1], dir[2], r];
+    if !sky.enabled {
+        return (sun_dir_radius, [0.0; 4]);
+    }
+    let sun_col_srgb = sanitize_rgb(sky.sun_color, def.sun_color, notes);
+    let sun_lin = srgb_to_lin(sun_col_srgb);
+    let luma = luminance(sun_lin).max(1.0e-6);
+    let rad = sun_disc_radiance(lux, r);
+    let sun_radiance = [
+        (sun_lin[0] / luma) * rad,
+        (sun_lin[1] / luma) * rad,
+        (sun_lin[2] / luma) * rad,
+        lux,
+    ];
+    (sun_dir_radius, sun_radiance)
+}
+
+fn sky_block(sky: &SkySettings, cached: Option<&[[f32; 4]; 9]>, notes: &mut EnvNotes) -> [[f32; 4]; 9] {
+    if !sky.enabled {
+        return [[0.0; 4]; 9];
+    }
+    if let Some(sh) = cached {
+        return *sh;
+    }
+    let def = SkySettings::default();
+    let clean = SkySettings {
+        enabled: sky.enabled,
+        zenith_color: sanitize_rgb(sky.zenith_color, def.zenith_color, notes),
+        horizon_color: sanitize_rgb(sky.horizon_color, def.horizon_color, notes),
+        sun_dir: sanitize_sun_dir(sky.sun_dir, notes),
+        sun_color: sanitize_rgb(sky.sun_color, def.sun_color, notes),
+        sun_intensity: if sky.sun_intensity.is_finite() {
+            sky.sun_intensity
+        } else {
+            notes.bad_input = true;
+            def.sun_intensity
+        },
+        ..def
+    };
+    gradient_sky_sh(&clean)
+}
+
+fn fog_block(scene: &FrameScene<'_>, notes: &mut EnvNotes) -> ([f32; 4], [f32; 4]) {
+    let def = FrameScene::default();
+    let fog_srgb = sanitize_rgb(scene.fog_color, def.fog_color, notes);
+    let fog_lin = srgb_to_lin(fog_srgb);
+    let density = if scene.fog_density.is_finite() {
+        scene.fog_density
+    } else {
+        notes.bad_input = true;
+        def.fog_density
+    };
+    ([fog_lin[0], fog_lin[1], fog_lin[2], density], [0.0; 4])
+}
+
+fn range_block() -> [f32; 4] {
+    [60.0, 32.0, 96.0, 0.0]
+}
+
+fn probe_block(physical: bool) -> ([f32; 4], [u32; 4]) {
+    if physical { ([PROBE_SCALE, 0.0, 0.0, 6.0], [0; 4]) } else { ([0.0; 4], [0; 4]) }
+}
+
+fn mode_block(scene: &FrameScene<'_>, physical: bool, _config: &RenderConfig) -> [u32; 4] {
+    if !physical {
+        return [0, 0, 0, 0];
+    }
+    let mut y = 1u32;
+    if scene.sky.enabled {
+        y |= 4;
+    }
+    [0, y, 0, 0]
+}
+
+fn ground_block() -> [f32; 4] {
+    [0.0; 4]
+}
+
+/// Build every block of [`EnvUniforms`] for one frame, computing the sky SH itself.
+pub fn build_env_uniforms(
+    scene: &FrameScene<'_>,
+    config: &RenderConfig,
+    physical: bool,
+    prev_exposure: Option<f32>,
+) -> EnvUniforms {
+    build_env_uniforms_with(scene, config, physical, prev_exposure, None, &mut EnvNotes::default())
+}
+
+/// Build [`EnvUniforms`] using an optional precomputed `sky_sh`, recording any warnings in `notes`.
+#[doc(hidden)]
+pub fn build_env_uniforms_with(
+    scene: &FrameScene<'_>,
+    config: &RenderConfig,
+    physical: bool,
+    prev_exposure: Option<f32>,
+    sky_sh: Option<&[[f32; 4]; 9]>,
+    notes: &mut EnvNotes,
+) -> EnvUniforms {
+    let exposure = exposure_block(scene, physical, prev_exposure, notes);
+    let (sun_dir_radius, sun_radiance) = sun_block(&scene.sky, notes);
+    let sky_sh = sky_block(&scene.sky, sky_sh, notes);
+    let (fog, fog_height) = fog_block(scene, notes);
+    let ranges = range_block();
+    let (probe, probe_grid) = probe_block(physical);
+    let flags = mode_block(scene, physical, config);
+    let ground = ground_block();
+    EnvUniforms {
+        exposure,
+        sun_dir_radius,
+        sun_radiance,
+        sky_sh,
+        fog,
+        fog_height,
+        ranges,
+        probe,
+        probe_grid,
+        flags,
+        ground,
+        reserved: [[0.0; 4]; 13],
+    }
+}
+
+fn sky_all_finite(s: &SkySettings) -> bool {
+    s.zenith_color.iter().all(|v| v.is_finite())
+        && s.horizon_color.iter().all(|v| v.is_finite())
+        && s.sun_dir.iter().all(|v| v.is_finite())
+        && s.sun_color.iter().all(|v| v.is_finite())
+        && s.sun_intensity.is_finite()
+        && s.sun_illuminance_lux.is_finite()
+        && s.sun_angular_radius.is_finite()
+}
+
 pub(crate) struct EnvState {
     buf: wgpu::Buffer,
+    prev_exposure: Option<f32>,
+    sky_cache: Option<(SkySettings, [[f32; 4]; 9])>,
+    warned_fixed_physical: bool,
+    warned_bad_input: bool,
 }
 
 impl EnvState {
@@ -53,23 +474,63 @@ impl EnvState {
         });
         let zero = EnvUniforms::zeroed();
         queue.write_buffer(&buf, 0, bytemuck::bytes_of(&zero));
-        Self { buf }
+        Self { buf, prev_exposure: None, sky_cache: None, warned_fixed_physical: false, warned_bad_input: false }
     }
 
     pub(crate) fn buffer(&self) -> &wgpu::Buffer {
         &self.buf
     }
 
-    pub(crate) fn write_frame(
-        &mut self,
-        _queue: &wgpu::Queue,
-        _scene: &FrameScene<'_>,
-        _config: &RenderConfig,
-        _physical: bool,
-        _reset: bool,
-    ) {
+    /// The pre-exposure `P` (`exposure.x`) written by the most recent [`Self::write_frame`] call.
+    pub(crate) fn last_exposure(&self) -> f32 {
+        self.prev_exposure.unwrap_or(1.0)
     }
 
+    pub(crate) fn write_frame(
+        &mut self,
+        queue: &wgpu::Queue,
+        scene: &FrameScene<'_>,
+        config: &RenderConfig,
+        physical: bool,
+        reset: bool,
+    ) {
+        let mut notes = EnvNotes::default();
+        let cached_sh = if !scene.sky.enabled {
+            Some([[0.0f32; 4]; 9])
+        } else if let Some((ref cached_sky, sh)) = self.sky_cache
+            && *cached_sky == scene.sky
+        {
+            Some(sh)
+        } else {
+            None
+        };
+        let prev = if reset { None } else { self.prev_exposure };
+        let env = build_env_uniforms_with(scene, config, physical, prev, cached_sh.as_ref(), &mut notes);
+        if cached_sh.is_none() && scene.sky.enabled && sky_all_finite(&scene.sky) {
+            self.sky_cache = Some((scene.sky, env.sky_sh));
+        }
+
+        if notes.fixed_in_physical && !self.warned_fixed_physical {
+            self.warned_fixed_physical = true;
+            eprintln!(
+                "manifold-render: physical shading with ExposureMode::Fixed exposes at EV100 9 \
+                 (set PostEffectsState::exposure_mode to Manual {{ ev100 }}) (warned once)"
+            );
+        }
+        if notes.bad_input && !self.warned_bad_input {
+            self.warned_bad_input = true;
+            eprintln!(
+                "manifold-render: warning: non-finite sky, fog, or exposure input replaced with default in EnvUniforms (warned once)"
+            );
+        }
+
+        let bytes = bytemuck::bytes_of(&env);
+        queue.write_buffer(&self.buf, 0, &bytes[..16]);
+        queue.write_buffer(&self.buf, 16, &bytes[16..]);
+        self.prev_exposure = Some(env.exposure[0]);
+    }
+
+    #[allow(dead_code)] // stage-0 hook called by Renderer::memory_report in R1b
     pub(crate) fn memory_entries(&self) -> Vec<(&'static str, u64)> {
         vec![("manifold-env-uniforms", std::mem::size_of::<EnvUniforms>() as u64)]
     }

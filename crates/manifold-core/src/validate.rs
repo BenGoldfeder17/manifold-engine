@@ -316,16 +316,21 @@ pub fn non_finite_values(world: &World) -> Vec<String> {
         push(format!("kill plane has a non-finite value (kill_z={kz})"));
     }
     let s = &m.sky;
-    let sky =
-        s.zenith_color.into_iter().chain(s.horizon_color).chain(s.sun_dir).chain(s.sun_color).chain([s.sun_intensity]);
+    let sky = s.zenith_color.into_iter().chain(s.horizon_color).chain(s.sun_dir).chain(s.sun_color).chain([
+        s.sun_intensity,
+        s.sun_illuminance_lux,
+        s.sun_angular_radius,
+    ]);
     if !all_finite(sky) {
         push(format!(
-            "sky: a setting has a non-finite value (zenith_color={}, horizon_color={}, sun_dir={}, sun_color={}, sun_intensity={})",
+            "sky: a setting has a non-finite value (zenith_color={}, horizon_color={}, sun_dir={}, sun_color={}, sun_intensity={}, sun_illuminance_lux={}, sun_angular_radius={})",
             list_text(&s.zenith_color),
             list_text(&s.horizon_color),
             list_text(&s.sun_dir),
             list_text(&s.sun_color),
-            s.sun_intensity
+            s.sun_intensity,
+            s.sun_illuminance_lux,
+            s.sun_angular_radius,
         ));
     }
     if !all_finite(m.fog_color.into_iter().chain(m.light_color).chain([m.fog_density])) {

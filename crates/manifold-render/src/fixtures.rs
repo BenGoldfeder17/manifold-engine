@@ -318,6 +318,9 @@ pub fn look_hash_line(case: &LookCase, frame: &FixtureFrame) -> String {
     look_hash_line_for(case, ShadingModel::Stylised, frame)
 }
 
+/// EV100 used by physical [`run_look_hashes_for`] cases (`P = 1.0`, matching stylised display).
+pub const PHYSICAL_LOOK_EV100: f32 = crate::env::EV100_UNITY;
+
 /// Render every case of [`look_cases`] under `shading`: one renderer per fixture (created once,
 /// physical pipelines prepared once when `shading == ShadingModel::Physical`, reused for its 13
 /// cases), lines in case order.
@@ -327,7 +330,10 @@ pub fn run_look_hashes_for(ctx: &GpuContext, only: Option<FixtureId>, shading: S
     let mut current: Option<(FixtureId, Fixture, Renderer)> = None;
     for case in cases {
         if current.as_ref().is_none_or(|(id, _, _)| *id != case.fixture) {
-            let f = fixture(case.fixture);
+            let mut f = fixture(case.fixture);
+            if shading == ShadingModel::Physical {
+                f.post.exposure_mode = manifold_core::view::ExposureMode::Manual { ev100: PHYSICAL_LOOK_EV100 };
+            }
             let mut r = test_support::renderer_for(ctx, look_config_for(&case, shading));
             upload_fixture(ctx, &mut r, &f);
             current = Some((case.fixture, f, r));

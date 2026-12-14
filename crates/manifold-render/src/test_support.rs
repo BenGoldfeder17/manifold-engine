@@ -1,9 +1,10 @@
 //! Helpers shared by GPU tests (not part of the engine's API; frozen after stage 0).
 
 use crate::{
-    BackendPreference, FrameScene, GpuContext, RenderConfig, Renderer, ShadingModel, create_headless_context,
-    physical_mode_support, readback,
+    BackendPreference, EnvUniforms, FrameScene, GpuContext, RenderConfig, Renderer, ShadingModel,
+    create_headless_context, physical_mode_support, readback,
 };
+use manifold_core::view::{ExposureMode, PostEffectsState};
 
 /// [`create_headless_context`] with [`BackendPreference::Auto`]; on error prints
 /// `"skipping {name}: {error}"` to stderr and returns `None`.
@@ -157,4 +158,53 @@ pub fn mean_luminance(px: &[[f32; 4]]) -> f32 {
 /// `|a - b| / max(|b|, 1e-6)`.
 pub fn rel_error(a: f32, b: f32) -> f32 {
     (a - b).abs() / b.abs().max(1.0e-6)
+}
+
+/// [`PostEffectsState`] configured for [`ExposureMode::Manual`] at `ev100`.
+pub fn manual_exposure(ev100: f32) -> PostEffectsState {
+    PostEffectsState { exposure_mode: ExposureMode::Manual { ev100 }, ..PostEffectsState::default() }
+}
+
+/// EV100 that places the mean Rec.709 luminance of finite texels in `resolved_linear` (rendered at
+/// [`crate::EV100_UNITY`], so texels are cd/m2) at middle grey (`log2(8 * max(m, 1e-6))`).
+pub fn metered_ev100(resolved_linear: &[[f32; 4]]) -> f32 {
+    let mut sum = 0.0f64;
+    let mut count = 0u64;
+    for &[r, g, b, _] in resolved_linear {
+        if r.is_finite() && g.is_finite() && b.is_finite() {
+            sum += 0.2126 * f64::from(r) + 0.7152 * f64::from(g) + 0.0722 * f64::from(b);
+            count += 1;
+        }
+    }
+    let m = if count > 0 { (sum / count as f64) as f32 } else { 0.0 };
+    (8.0 * m.max(1.0e-6)).log2()
+}
+
+/// Read back the renderer's `EnvUniforms` GPU buffer (512 bytes).
+#[doc(hidden)]
+pub fn read_env_uniforms(ctx: &GpuContext, renderer: &Renderer) -> EnvUniforms {
+    let size = std::mem::size_of::<EnvUniforms>() as u64;
+    let staging = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("manifold-readback-env"),
+        size,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut encoder =
+        ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("manifold-readback-env-enc") });
+    encoder.copy_buffer_to_buffer(renderer.env.buffer(), 0, &staging, 0, size);
+    ctx.queue.submit(Some(encoder.finish()));
+
+    let slice = staging.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |res| {
+        let _ = tx.send(res);
+    });
+    let _ = ctx.device.poll(wgpu::PollType::wait_indefinitely());
+    rx.recv().expect("map channel").expect("map env buffer");
+    let view = slice.get_mapped_range().expect("mapped env buffer range");
+    let out: EnvUniforms = bytemuck::pod_read_unaligned(&view);
+    drop(view);
+    staging.unmap();
+    out
 }

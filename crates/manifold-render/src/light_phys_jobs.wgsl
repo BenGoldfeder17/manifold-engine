@@ -50,11 +50,12 @@ fn phys_miss_pixel(ip: vec2<i32>, hit_surf: u32, hit_t: f32, primary_dir: vec3<f
     dir_root.x = -dir_root.x;
   }
   let bg = select(vec3<f32>(0.0), fog_colour(dir_root), hit_surf == SURF_MISS);
+  let p = env.exposure.x;
   var out: LightOut;
   out.diff_irrad = vec4<f32>(0.0, 0.0, 0.0, pack_diff_alpha(vec3<f32>(0.0, 0.0, 1.0), false));
   out.spec_emissive = vec4<f32>(0.0, 0.0, 0.0, -1.0);
   out.albedo_rough = vec4<f32>(0.0, 0.0, 0.0, 1.0);
-  out.aux = vec4<f32>(max(bg, vec3<f32>(0.0)), pack_aux_alpha(false, 0u));
+  out.aux = vec4<f32>(f16_safe(bg * p), pack_aux_alpha(false, 0u));
   return out;
 }
 
@@ -62,11 +63,12 @@ fn phys_sky_pixel(ip: vec2<i32>, primary_dir: vec3<f32>, rot_code: u32, flip: bo
   textureStore(sun_term, ip, vec4<f32>(0.0, 0.0, 0.0, -1.0));
   let dir_root = dir_hit_to_root(dir_in_hit_chart(primary_dir, rot_code, flip), rot_code, flip);
   let sky_col = sky_radiance(dir_root, 0.0);
+  let p = env.exposure.x;
   var out: LightOut;
   out.diff_irrad = vec4<f32>(0.0, 0.0, 0.0, pack_diff_alpha(vec3<f32>(0.0, 0.0, 1.0), false));
   out.spec_emissive = vec4<f32>(0.0, 0.0, 0.0, -1.0);
   out.albedo_rough = vec4<f32>(clamp(sky_col, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
-  out.aux = vec4<f32>(max(sky_col, vec3<f32>(0.0)), pack_aux_alpha(false, 0u));
+  out.aux = vec4<f32>(f16_safe(sky_col * p), pack_aux_alpha(false, 0u));
   return out;
 }
 
@@ -486,13 +488,14 @@ fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
     (*pp).sun = vec3<f32>(0.0);
   }
 
-  textureStore(sun_term, (*pp).ip, vec4<f32>(max((*pp).sun, vec3<f32>(0.0)), (*pp).sun_vis));
+  let p = env.exposure.x;
+  textureStore(sun_term, (*pp).ip, vec4<f32>(f16_safe((*pp).sun * p), (*pp).sun_vis));
 
   var out: LightOut;
-  out.diff_irrad = vec4<f32>(max((*pp).diff, vec3<f32>(0.0)), pack_diff_alpha((*pp).s.shade_n, (*pp).indirect_valid));
-  out.spec_emissive = vec4<f32>(max((*pp).spec, vec3<f32>(0.0)), (*pp).refl_dist);
+  out.diff_irrad = vec4<f32>(f16_safe((*pp).diff * p), pack_diff_alpha((*pp).s.shade_n, (*pp).indirect_valid));
+  out.spec_emissive = vec4<f32>(f16_safe((*pp).spec * p), (*pp).refl_dist);
   out.albedo_rough = vec4<f32>(albedo, (*pp).s.rough);
   let cls = ((*pp).s.flags >> PS_CLASS_SHIFT) & PS_CLASS_MASK;
-  out.aux = vec4<f32>(max((*pp).aux, vec3<f32>(0.0)), pack_aux_alpha((*pp).direct_valid, cls));
+  out.aux = vec4<f32>(f16_safe((*pp).aux * p), pack_aux_alpha((*pp).direct_valid, cls));
   return out;
 }

@@ -1,5 +1,5 @@
 // Physical environment uniform record (512 bytes; bound by each pass at its own index).
-// Frozen after stage 0; R4 fills the per-frame values and SH basis notes.
+// Frozen after stage 0.
 
 struct EnvUniforms {
   // x = pre-exposure P of this frame (stylised: 1.0); y = EV100; z = previous frame's P;
@@ -9,7 +9,10 @@ struct EnvUniforms {
   sun_dir_radius: vec4<f32>,
   // rgb = sun-disc radiance (cd/m2, not pre-exposed); w = illuminance at normal incidence (lux).
   sun_radiance: vec4<f32>,
-  // L2 spherical harmonics of sky radiance (rgb, w = 0), cd/m2, root frame, sun disc excluded.
+  // L2 real spherical harmonics of sky radiance (rgb, w = 0), cd/m2, root frame, z up, sun disc excluded.
+  // Basis order: 0: 0.282095; 1: 0.488603*y; 2: 0.488603*z; 3: 0.488603*x; 4: 1.092548*x*y;
+  // 5: 1.092548*y*z; 6: 0.315392*(3*z^2 - 1); 7: 1.092548*x*z; 8: 0.546274*(x^2 - y^2).
+  // Cosine-lobe irradiance weights: A0 = pi, A1 = 2*pi/3, A2 = pi/4.
   sky_sh: array<vec4<f32>, 9>,
   // rgb = fog colour / in-scatter albedo (linear); w = density per cell.
   fog: vec4<f32>,

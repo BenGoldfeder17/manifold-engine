@@ -60,7 +60,7 @@ fn assemblies_validate_with_naga_in_both_models() {
         modules.push((format!("light:{tag}"), light_shader_source_for(m)));
         modules.push((format!("resolve:{tag}"), resolve_shader_source_for(m)));
     }
-    modules.push(("post".to_string(), post_shader_source().to_string()));
+    modules.push(("post".to_string(), post_shader_source()));
     for (name, src) in modules {
         let module = naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("WGSL parse error in {name}:\n{e}"));
         let mut validator =

@@ -36,6 +36,7 @@ pub fn mega_environment_presets() -> Vec<EnvironmentPreset> {
                 sun_dir: [0.62, 0.44, 0.6495],
                 sun_color: [1.0, 0.92, 0.86],
                 sun_intensity: 2.65,
+                ..SkySettings::default()
             },
             fog_color: [0.12, 0.09, 0.10],
             fog_density: 0.022,
@@ -53,6 +54,7 @@ pub fn mega_environment_presets() -> Vec<EnvironmentPreset> {
                 sun_dir: [0.35, 0.45, 0.8216],
                 sun_color: [0.76, 0.90, 1.0],
                 sun_intensity: 2.25,
+                ..SkySettings::default()
             },
             fog_color: [0.03, 0.04, 0.09],
             fog_density: 0.024,
@@ -70,6 +72,7 @@ pub fn mega_environment_presets() -> Vec<EnvironmentPreset> {
                 sun_dir: [0.30, 0.25, 0.9206],
                 sun_color: [1.0, 0.98, 0.90],
                 sun_intensity: 2.95,
+                ..SkySettings::default()
             },
             fog_color: [0.06, 0.11, 0.13],
             fog_density: 0.014,
@@ -87,6 +90,7 @@ pub fn mega_environment_presets() -> Vec<EnvironmentPreset> {
                 sun_dir: [0.68, -0.32, 0.6597],
                 sun_color: [1.0, 0.62, 0.32],
                 sun_intensity: 2.40,
+                ..SkySettings::default()
             },
             fog_color: [0.14, 0.06, 0.04],
             fog_density: 0.048,
@@ -104,6 +108,7 @@ pub fn mega_environment_presets() -> Vec<EnvironmentPreset> {
                 sun_dir: [-0.35, 0.55, 0.7583],
                 sun_color: [0.50, 0.92, 1.0],
                 sun_intensity: 1.25,
+                ..SkySettings::default()
             },
             fog_color: [0.02, 0.05, 0.09],
             fog_density: 0.044,
@@ -121,6 +126,7 @@ pub fn mega_environment_presets() -> Vec<EnvironmentPreset> {
                 sun_dir: [0.45, 0.45, 0.7714],
                 sun_color: [0.98, 0.96, 0.82],
                 sun_intensity: 2.35,
+                ..SkySettings::default()
             },
             fog_color: [0.05, 0.10, 0.07],
             fog_density: 0.036,
@@ -626,6 +632,7 @@ pub fn starter_physics_proving_grounds_blueprint() -> LevelBlueprint {
             sun_dir: [0.46, 0.38, 0.8025],
             sun_color: [1.0, 0.97, 0.90],
             sun_intensity: 1.95,
+            ..SkySettings::default()
         },
         fog_color: [0.04, 0.06, 0.10],
         fog_density: 0.018,
@@ -1407,6 +1414,7 @@ pub fn starter_zen_garden_blueprint() -> LevelBlueprint {
             sun_dir: [0.62, 0.44, 0.6495],
             sun_color: [1.0, 0.92, 0.86],
             sun_intensity: 1.80,
+            ..SkySettings::default()
         },
         fog_color: [0.11, 0.08, 0.09],
         fog_density: 0.020,

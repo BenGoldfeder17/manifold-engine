@@ -542,11 +542,27 @@ pub enum GameStatus {
     Victory,
 }
 
+/// How the frame is exposed. Stylised mode ignores the mode (`PostEffectsState::exposure` is a
+/// plain multiplier, as before); physical mode exposes in EV100.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ExposureMode {
+    /// Physical mode: Manual at `manifold_render::DEFAULT_PHYSICAL_EV100` (9.0), warned once.
+    #[default]
+    Fixed,
+    /// Camera exposure value at ISO 100: exposure = 1 / (1.2 * 2^ev100).
+    Manual { ev100: f32 },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PostEffectsState {
     pub profile: PostProfile,
     pub time: f32,
+    /// A multiplier applied after exposure in both models (exposure compensation in physical mode).
     pub exposure: f32,
+    #[serde(default)]
+    pub exposure_mode: ExposureMode,
     pub bloom_intensity: f32,
     pub glitch: f32,
     pub threat: f32,
@@ -560,6 +576,7 @@ impl Default for PostEffectsState {
             profile: PostProfile::CleanModern,
             time: 0.0,
             exposure: 1.0,
+            exposure_mode: ExposureMode::Fixed,
             bloom_intensity: 0.18,
             glitch: 0.0,
             threat: 0.0,

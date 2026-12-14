@@ -205,8 +205,9 @@ impl Renderer {
             PostProfile::HighContrastSciFi => 3.0,
         };
         let is_srgb_surface = if self.target_format.is_srgb() { 1.0 } else { 0.0 };
+        let post_exp = if phys { scene.post.exposure * self.env.last_exposure() } else { scene.post.exposure };
         let post_u = PostUniforms {
-            size_time_exp: [out_sz.0 as f32, out_sz.1 as f32, scene.post.time, scene.post.exposure],
+            size_time_exp: [out_sz.0 as f32, out_sz.1 as f32, scene.post.time, post_exp],
             effects: [
                 if self.config.debug_view == DebugView::None { scene.post.bloom_intensity } else { 0.0 },
                 scene.post.glitch,
@@ -229,6 +230,7 @@ impl Renderer {
             hdr: &upscaled,
             hud: &targets.hud_tex_view,
             sampler: &self.linear_sampler,
+            env: self.env.buffer(),
             target: &targets.bloom_tex_view,
         };
         self.bloom.encode(&mut ctx, &post_inputs);
@@ -861,6 +863,7 @@ impl Renderer {
                     resource: wgpu::BindingResource::TextureView(&ctx.targets.hud_tex_view),
                 },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.linear_sampler) },
+                wgpu::BindGroupEntry { binding: 5, resource: self.env.buffer().as_entire_binding() },
             ],
         });
         let mut att = clear_att(target_view);

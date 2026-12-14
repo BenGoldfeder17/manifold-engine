@@ -1,4 +1,6 @@
 // Physical declarations (bindings 20, 21, 24-28, 30, 31; PendingHit, job constants, chart helpers).
+// Pre-exposure rule: radiance passed between functions is never pre-exposed (absolute cd/m2);
+// pre-exposure by `env.exposure.x` and `f16_safe` apply only at target stores.
 // Frozen after stage 0.
 
 struct LightProfiles {

@@ -12,10 +12,12 @@ use manifold_core::world::{GeometryMode, LevelMeta, Light, Pose, SkySettings};
 use manifold_light::{BakeConfig, bake};
 use manifold_render::fixtures::{ALL_FIXTURES, FixtureId, fixture, render_fixture_with, upload_fixture};
 use manifold_render::shading::{chart_basis, chart_code, dir_hit_to_root, dir_in_hit_chart};
-use manifold_render::test_support::{mean_luminance, physical_context_or_skip, read_light_targets, renderer_for};
+use manifold_render::test_support::{
+    manual_exposure, mean_luminance, physical_context_or_skip, read_light_targets, renderer_for,
+};
 use manifold_render::{
-    DebugView, FrameScene, GBufferSample, RayQuality, RenderConfig, ShadingModel, UpscaleMode, light_shader_source_for,
-    pack_aux_alpha, unpack_aux_alpha,
+    DebugView, EV100_UNITY, FrameScene, GBufferSample, RayQuality, RenderConfig, ShadingModel, UpscaleMode,
+    light_shader_source_for, pack_aux_alpha, unpack_aux_alpha,
 };
 
 fn naga_const_u32(module: &naga::Module, name: &str) -> u32 {
@@ -441,6 +443,7 @@ fn one_pick_matches_four_luminaires_on_average() {
                 camera,
                 sky: world.meta.sky,
                 fog_density: 0.0,
+                post: if shading == ShadingModel::Physical { manual_exposure(EV100_UNITY) } else { Default::default() },
                 reset_history: f_idx == 0,
                 ..FrameScene::default()
             };

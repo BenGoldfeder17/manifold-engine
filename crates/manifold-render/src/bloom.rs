@@ -12,6 +12,7 @@ pub(crate) struct PostInputs<'a> {
     pub hdr: &'a wgpu::TextureView,
     pub hud: &'a wgpu::TextureView,
     pub sampler: &'a wgpu::Sampler,
+    pub env: &'a wgpu::Buffer,
     pub target: &'a wgpu::TextureView,
 }
 
@@ -34,6 +35,7 @@ impl Bloom {
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(inputs.hdr) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(inputs.hud) },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(inputs.sampler) },
+                wgpu::BindGroupEntry { binding: 5, resource: inputs.env.as_entire_binding() },
             ],
         });
         let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
