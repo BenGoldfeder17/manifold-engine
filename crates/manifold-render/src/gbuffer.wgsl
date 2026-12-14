@@ -49,6 +49,12 @@ struct RenderUniforms {
 @group(0) @binding(6) var<storage, read> mesh_insts: array<GpuMeshInst>;
 @group(0) @binding(7) var t_mesh_tex: texture_2d_array<f32>;
 @group(0) @binding(8) var t_mesh_tex_large: texture_2d_array<f32>;
+// Previous-frame mesh motion history (R39a).
+@group(0) @binding(9) var<storage, read> mesh_prev: array<vec4<f32>>;
+// Per-cell mesh instance run table (R40).
+@group(0) @binding(10) var t_cell_runs: texture_2d<u32>;
+// Physical environment uniforms (R4).
+@group(0) @binding(11) var<uniform> env: EnvUniforms;
 
 struct VsOut {
   @builtin(position) pos: vec4<f32>,

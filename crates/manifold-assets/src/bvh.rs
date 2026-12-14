@@ -22,6 +22,24 @@ pub const INST_FLAG_VIEWMODEL: u32 = 1 << 3;
 /// rays of area lights and the sun, still hit by camera, reflection and GI rays. Set from
 /// `MeshPlacement::casts_shadow`.
 pub const INST_FLAG_NO_SHADOW: u32 = 1 << 4;
+/// The instance is tested by shadow rays only (`INST_FLAG_SHADOW_ONLY` in `march.wgsl`).
+pub const INST_FLAG_SHADOW_ONLY: u32 = 1 << 5;
+/// The instance is skipped by secondary reflection and GI rays (`INST_FLAG_NO_SECONDARY` in `march.wgsl`).
+pub const INST_FLAG_NO_SECONDARY: u32 = 1 << 6;
+/// The instance carries a sampled emitter material (`INST_FLAG_SAMPLED_EMITTER` in `march.wgsl`).
+pub const INST_FLAG_SAMPLED_EMITTER: u32 = 1 << 7;
+/// Shift of the 4-bit cutout mip level inside `GpuMeshInst::meta[2]` (bits 8-11; bits 12-31 free).
+pub const INST_CUTOUT_LEVEL_SHIFT: u32 = 8;
+/// Mask of the 4-bit cutout mip level after shifting (`GpuMeshInst::meta[2]`; bits 12-31 free).
+pub const INST_CUTOUT_LEVEL_MASK: u32 = 0xF;
+/// Shift of the 12-bit mesh material index inside `GpuMeshTri::material` (bits 16-27).
+pub const TRI_MATERIAL_SHIFT: u32 = 16;
+/// Mask of the 12-bit mesh material index inside `GpuMeshTri::material`.
+pub const TRI_MATERIAL_MASK: u32 = 0xFFF;
+/// Triangle belongs to a transmissive material (`GpuMeshTri::material` bit 28).
+pub const TRI_FLAG_TRANSMISSIVE: u32 = 1 << 28;
+/// Triangle uses hashed alpha cutout (`GpuMeshTri::material` bit 29; bits 30-31 reserved).
+pub const TRI_FLAG_HASHED_ALPHA: u32 = 1 << 29;
 /// How far (cells, along the primary ray from the eye) a view-model instance is drawn
 /// (`VIEW_MODEL_REACH` in `march.wgsl`). Its hits within this distance win over any wall.
 pub const VIEW_MODEL_REACH: f32 = 1.5;

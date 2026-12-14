@@ -58,9 +58,43 @@ struct CustomPbrSlots {
   slots: array<vec4<u32>, 64>,
   // rgb = linear emissive colour x strength (masked per texel by the ORM alpha), a = 1 when overridden
   emissive: array<vec4<f32>, 256>,
-  // x = image size in cells (scale), yzw reserved (0)
+  // x = image size in cells (scale); y = normal convention, 0 = DirectX (green down, -Y; the engine's
+  // own maps and the default), 1 = OpenGL (+Y) (R18a); z = image upright, 0 = today's orientation,
+  // 1 = upright (R18a); w = reserved (R46).
   params: array<vec4<f32>, 256>,
+  // x = world-UV scale in cells (0 = off, R19b); y = macro strength (R19b); z = detail/hex (R48); w = scroll (R51).
+  params2: array<vec4<f32>, 256>,
+  // rgb = mean linear base colour (exact sRGB EOTF), a = mean roughness (R24a1).
+  mean: array<vec4<f32>, 256>,
 }
+
+// 64-byte mesh material record (`manifold_assets::GpuMeshMaterial`, filled by R11b).
+struct GpuMeshMaterial {
+  layers: vec4<u32>,
+  emissive: vec4<f32>,
+  params: vec4<f32>,
+  flags: vec4<u32>,
+}
+
+struct MeshMaterials {
+  m: array<GpuMeshMaterial, 1024>,
+}
+
+const MESH_MATERIAL_COUNT: u32 = 1024u;
+const NO_MESH_MATERIAL: u32 = 0u;
+const MESH_MAT_AUTHORED: u32 = 1u;
+const MESH_MAT_THIN: u32 = 2u;
+const MESH_MAT_DOUBLE_SIDED: u32 = 4u;
+const MESH_MAT_TRANSMISSIVE: u32 = 8u;
+const MESH_MAT_GRAIN_OFF: u32 = 16u;
+const MESH_MAT_GRAIN_ON: u32 = 32u;
+const MESH_MAT_NORMAL_GREEN_DOWN: u32 = 64u;
+const MESH_MAT_SAMPLED_EMITTER: u32 = 128u;
+const MESH_MAT_SUBSURFACE_SHIFT: u32 = 8u;
+const MESH_MAT_TRANSLUCENT_FOLIAGE: u32 = 2048u;
+const MESH_MAT_TRANSMISSION_SHIFT: u32 = 0u;
+const MESH_MAT_TRANSLUCENCY_SHIFT: u32 = 8u;
+const MESH_MAT_ALPHA_CUTOFF_SHIFT: u32 = 16u;
 
 struct LightAcc {
   diff: vec3<f32>,
@@ -151,6 +185,12 @@ fn primary_surface_default(geom_n: vec3<f32>) -> PrimarySurface {
 @group(0) @binding(18) var s_mesh_tex: sampler;
 // Large (1024x1024) mesh texture layers, for triangles whose tex_layer has MESH_TEX_LARGE_BIT.
 @group(0) @binding(19) var t_mesh_tex_large: texture_2d_array<f32>;
+// Huge (2048x2048) mesh texture layers (R13c).
+@group(0) @binding(22) var t_mesh_tex_huge: texture_2d_array<f32>;
+// Mesh material table, 1,024 entries (R11b).
+@group(0) @binding(23) var<uniform> mesh_materials: MeshMaterials;
+// Per-cell mesh instance run table (R40).
+@group(0) @binding(29) var t_cell_runs: texture_2d<u32>;
 
 // First index in the placed-decal range `[first, first + count)` of `decal_rects` whose cell is
 // >= `cell` (the range is sorted by cell).

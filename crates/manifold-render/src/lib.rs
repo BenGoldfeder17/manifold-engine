@@ -47,8 +47,8 @@ pub use device::{
 };
 pub use manifold_upscale::{ActiveUpscaler, GpuVendor, QualityPreset, UpscaleMode};
 pub use shading::{
-    CompileTimes, ShadingModel, gbuffer_shader_source_for, light_shader_source_for, physical_mode_support,
-    physical_mode_support_for_flags, resolve_shader_source_for,
+    CompileTimes, ShadingModel, denoise_shader_source, gbuffer_shader_source_for, light_shader_source_for,
+    physical_mode_support, physical_mode_support_for_flags, probe_shader_source, resolve_shader_source_for,
 };
 
 use bytemuck::{Pod, Zeroable};
@@ -191,7 +191,9 @@ pub struct RenderConfig {
     pub debug_view: DebugView,
     /// Stylised (default) or physical shading. Physical needs [`Renderer::prepare_physical`] (the
     /// app and `manifold shot --shading physical` call it); without it frames are stylised, warned
-    /// once.
+    /// once. Changing it on a live renderer does not rebuild the uploaded mesh texture arrays;
+    /// call the mesh texture upload functions again ([`Renderer::upload_mesh_textures`],
+    /// [`Renderer::upload_large_mesh_textures`]) for colour mips of the new model.
     #[serde(default)]
     pub shading: ShadingModel,
 }
@@ -331,24 +333,49 @@ struct RenderUniforms {
     view_player: [u32; 4],
 }
 
-/// `struct CustomPbrSlots` in `light.wgsl`: base layer per material id `0..=255` (`u32::MAX` =
-/// procedural), per-slot emission (rgb linear x strength, `a = 1` when overridden) and per-slot
-/// parameters.
+/// `struct CustomPbrSlots` in `light_decl.wgsl`: base layer per material id `0..=255` (`u32::MAX` =
+/// procedural), per-slot emission (rgb linear x strength, `a = 1` when overridden), per-slot
+/// parameters, secondary parameters (`params2`), and mean surface colour/roughness (`mean`).
+struct CustomPbrSlices<'a> {
+    layers: &'a [Vec<u8>],
+    slots: &'a [u32],
+    emissive: &'a [[f32; 4]],
+    scale: &'a [f32],
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 struct CustomPbrUniform {
     slots: [u32; 256],
     emissive: [[f32; 4]; 256],
-    /// Per slot: `x` = size of one override image in cells (`scale`, `[0.001, 1]`); `y`, `z`, `w` are
-    /// reserved for later per-slot parameters; write 0.
+    /// Per slot: `x` = size of one override image in cells (`scale`, `[0.001, 1]`);
+    /// `y` = normal convention, 0 = DirectX (green down, -Y; the engine's own maps and the
+    /// default), 1 = OpenGL (+Y) (R18a); `z` = image upright, 0 = today's orientation,
+    /// 1 = upright (R18a); `w` = reserved (0).
     params: [[f32; 4]; 256],
+    /// Secondary per-slot parameters (world-UV scale, macro strength, detail/hex, scroll).
+    params2: [[f32; 4]; 256],
+    /// Mean linear base colour (rgb, exact sRGB EOTF) and mean roughness (a) for probe shading.
+    mean: [[f32; 4]; 256],
 }
+
+const _: () = assert!(std::mem::size_of::<CustomPbrUniform>() == 17_408);
+
+/// Byte size of `CustomPbrUniform` (`struct CustomPbrSlots` in WGSL), exposed for layout tests.
+#[doc(hidden)]
+pub const CUSTOM_PBR_UNIFORM_BYTES: usize = std::mem::size_of::<CustomPbrUniform>();
 
 impl CustomPbrUniform {
     /// The first 256 entries of each table; missing entries and slots that are disabled
     /// (`u32::MAX`) get no emission override, and scale 1.0.
     fn new(slots: &[u32], emissive: &[[f32; 4]], scale: &[f32]) -> Self {
-        let mut out = Self { slots: [u32::MAX; 256], emissive: [[0.0; 4]; 256], params: [[1.0, 0.0, 0.0, 0.0]; 256] };
+        let mut out = Self {
+            slots: [u32::MAX; 256],
+            emissive: [[0.0; 4]; 256],
+            params: [[1.0, 0.0, 0.0, 0.0]; 256],
+            params2: [[0.0; 4]; 256],
+            mean: [[0.0; 4]; 256],
+        };
         for (k, &s) in slots.iter().take(256).enumerate() {
             if s != u32::MAX {
                 out.slots[k] = s;
@@ -357,6 +384,16 @@ impl CustomPbrUniform {
             }
         }
         out
+    }
+
+    fn fill_tables(&mut self, assets: &AssetRegistry) {
+        let yz = surface_params::params_yz(assets);
+        for (p, &[y, z]) in self.params.iter_mut().zip(&yz) {
+            p[1] = y;
+            p[2] = z;
+        }
+        self.params2 = surface_params::params2(assets);
+        self.mean = probes::material_means(assets);
     }
 }
 
@@ -636,6 +673,7 @@ pub struct Renderer {
     large_tex_capacity: usize,
     large_tex_uploaded: usize,
     large_tex_size: u32,
+    huge_tex_view: wgpu::TextureView,
     dyn_lights_buf: wgpu::Buffer,
     dyn_lights_scratch: Vec<GpuDynamicLight>,
     dropped_dyn_lights: usize,
@@ -680,6 +718,8 @@ pub struct Renderer {
     exposure: exposure::Exposure,
     bloom: bloom::Bloom,
     default_filtering_sampler: wgpu::Sampler,
+    default_texture_view: wgpu::TextureView,
+    mesh_prev_buf: wgpu::Buffer,
 
     gbuf_bgl: wgpu::BindGroupLayout,
     gbuf_pipe: wgpu::RenderPipeline,
@@ -736,36 +776,7 @@ impl Renderer {
 
         let gbuf_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("manifold-gbuf-bgl"),
-            entries: &[
-                uniform_entry(0),
-                storage_ro_entry(1),
-                storage_ro_entry(2),
-                tex_float_entry(3, false),
-                storage_ro_entry(4),
-                storage_ro_entry(5),
-                storage_ro_entry(6),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 7,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2Array,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                // Large (1024x1024) mesh texture array, for alpha cutouts.
-                wgpu::BindGroupLayoutEntry {
-                    binding: 8,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2Array,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-            ],
+            entries: &shading::gbuffer_layout_entries(),
         });
         let gbuf_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("manifold-gbuf-pl"),
@@ -776,65 +787,7 @@ impl Renderer {
 
         let light_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("manifold-light-bgl"),
-            entries: &[
-                uniform_entry(0),
-                storage_ro_entry(1),
-                storage_ro_entry(2),
-                tex_float_entry(3, false),
-                storage_ro_entry(4),
-                storage_ro_entry(5),
-                storage_ro_entry(6),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 7,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        // Filterable: the mesh base colour is sampled trilinearly (binding 18).
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2Array,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                tex_float_entry(8, false),
-                storage_ro_entry(9),
-                tex_float_entry(10, false),
-                storage_ro_entry(11),
-                tex_float_entry(12, false),
-                tex_uint_entry(13),
-                tex_float_entry(14, false),
-                storage_ro_entry(15),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 16,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        // Filterable: material overrides are sampled trilinearly on primary hits
-                        // (binding 18).
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2Array,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                uniform_entry(17),
-                // Repeat + trilinear sampler for mesh base-colour textures (primary hits).
-                wgpu::BindGroupLayoutEntry {
-                    binding: 18,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                // Large (1024x1024) mesh texture array: base colour and alpha cutouts.
-                wgpu::BindGroupLayoutEntry {
-                    binding: 19,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2Array,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-            ],
+            entries: &shading::light_layout_entries(ShadingModel::Stylised),
         });
         let light_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("manifold-light-pl"),
@@ -987,6 +940,7 @@ impl Renderer {
 
         let mesh_tex_view = create_mesh_tex_array(device, queue, &[]);
         let large_tex_view = empty_large_tex_array(device, queue);
+        let huge_tex_view = empty_huge_tex_array(device, queue);
         let dummy_dyn_lights = [GpuDynamicLight::zeroed(); MAX_GPU_DYN_LIGHTS];
         let dyn_lights_buf = create_storage_buf(device, "manifold-dyn-lights", bytemuck::cast_slice(&dummy_dyn_lights));
         let custom_pbr_tex_view = create_mesh_tex_array(device, queue, &[]);
@@ -1037,6 +991,8 @@ impl Renderer {
             address_mode_v: wgpu::AddressMode::Repeat,
             ..Default::default()
         });
+        let default_texture_view = upload_rgba_tex(device, queue, "manifold-default-texture", 1, 1, &[0u8; 4]);
+        let mesh_prev_buf = create_storage_buf(device, "manifold-mesh-prev", &[0u8; 16]);
 
         let upscaler = Upscaler::new(device, queue, adapter_info.vendor, adapter_info.backend);
 
@@ -1072,6 +1028,7 @@ impl Renderer {
             large_tex_capacity: 0,
             large_tex_uploaded: 0,
             large_tex_size: large_mesh_texture_size_for(&device.limits()),
+            huge_tex_view,
             dyn_lights_buf,
             dyn_lights_scratch: Vec::new(),
             dropped_dyn_lights: 0,
@@ -1108,6 +1065,8 @@ impl Renderer {
             exposure,
             bloom,
             default_filtering_sampler,
+            default_texture_view,
+            mesh_prev_buf,
             gbuf_bgl,
             gbuf_pipe,
             light_bgl,
@@ -1204,6 +1163,7 @@ impl Renderer {
                 &layers[self.mesh_tex_uploaded..keep],
                 self.mesh_tex_uploaded as u32,
                 MESH_TEX_SIZE,
+                self.config.shading == ShadingModel::Physical,
             );
             self.mesh_tex_uploaded = keep;
             return;
@@ -1230,6 +1190,7 @@ impl Renderer {
                 &layers[self.mesh_tex_uploaded..keep],
                 self.mesh_tex_uploaded as u32,
                 MESH_TEX_SIZE,
+                self.config.shading == ShadingModel::Physical,
             );
             self.mesh_tex_view = view;
             self.mesh_tex = Some(tex);
@@ -1261,6 +1222,7 @@ impl Renderer {
     ) {
         let (tex, view) =
             create_mesh_layer_array(device, "manifold-mesh-tex-array", MESH_TEX_SIZE, capacity.max(1) as u32);
+        let physical = self.config.shading == ShadingModel::Physical;
         if layers.is_empty() {
             write_mipped_layers(
                 queue,
@@ -1268,9 +1230,10 @@ impl Renderer {
                 &[vec![255u8; (MESH_TEX_SIZE * MESH_TEX_SIZE * 4) as usize]],
                 0,
                 MESH_TEX_SIZE,
+                physical,
             );
         } else {
-            write_mipped_layers(queue, &tex, layers, 0, MESH_TEX_SIZE);
+            write_mipped_layers(queue, &tex, layers, 0, MESH_TEX_SIZE, physical);
         }
         self.mesh_tex_view = view;
         self.mesh_tex = Some(tex);
@@ -1322,7 +1285,14 @@ impl Renderer {
             && let Some(tex) = &self.large_tex
         {
             let stored = stored_large_layers(&layers[self.large_tex_uploaded..keep], self.large_tex_size);
-            write_mipped_layers(queue, tex, &stored, self.large_tex_uploaded as u32, self.large_tex_size);
+            write_mipped_layers(
+                queue,
+                tex,
+                &stored,
+                self.large_tex_uploaded as u32,
+                self.large_tex_size,
+                self.config.shading == ShadingModel::Physical,
+            );
             self.large_tex_uploaded = keep;
         } else {
             let cap = manifold_assets::LARGE_MESH_TEXTURE_LAYERS.min(device.limits().max_texture_array_layers as usize);
@@ -1342,7 +1312,14 @@ impl Renderer {
                     capacity as u32,
                 );
                 let stored = stored_large_layers(&layers[self.large_tex_uploaded..keep], size);
-                write_mipped_layers(queue, &tex, &stored, self.large_tex_uploaded as u32, size);
+                write_mipped_layers(
+                    queue,
+                    &tex,
+                    &stored,
+                    self.large_tex_uploaded as u32,
+                    size,
+                    self.config.shading == ShadingModel::Physical,
+                );
                 self.large_tex_view = view;
                 self.large_tex = Some(tex);
                 self.large_tex_capacity = capacity;
@@ -1390,7 +1367,14 @@ impl Renderer {
             self.large_tex_size,
             capacity.max(1) as u32,
         );
-        write_mipped_layers(queue, &tex, &stored_large_layers(layers, self.large_tex_size), 0, self.large_tex_size);
+        write_mipped_layers(
+            queue,
+            &tex,
+            &stored_large_layers(layers, self.large_tex_size),
+            0,
+            self.large_tex_size,
+            self.config.shading == ShadingModel::Physical,
+        );
         self.large_tex_view = view;
         self.large_tex = Some(tex);
         self.large_tex_capacity = capacity.max(1);
@@ -1442,7 +1426,7 @@ impl Renderer {
         slots: &[u32],
         emissive: &[[f32; 4]],
     ) -> usize {
-        self.upload_custom_pbr_with_scales(device, queue, layers, slots, emissive, &[])
+        self.upload_custom_pbr_with_scales(device, queue, CustomPbrSlices { layers, slots, emissive, scale: &[] }, None)
     }
 
     /// Upload the material overrides of `assets` (`custom_pbr_layers`, `custom_pbr_slots`,
@@ -1462,10 +1446,13 @@ impl Renderer {
         let overridden = self.upload_custom_pbr_with_scales(
             device,
             queue,
-            &assets.custom_pbr_layers,
-            &assets.custom_pbr_slots,
-            &assets.custom_pbr_emissive,
-            &assets.custom_pbr_scale,
+            CustomPbrSlices {
+                layers: &assets.custom_pbr_layers,
+                slots: &assets.custom_pbr_slots,
+                emissive: &assets.custom_pbr_emissive,
+                scale: &assets.custom_pbr_scale,
+            },
+            Some(assets),
         );
         let stamps = assets.custom_pbr_layer_revisions();
         for (i, r) in self.custom_pbr_uploaded_layer_revs.iter_mut().enumerate() {
@@ -1538,11 +1525,9 @@ impl Renderer {
             }
         }
         let scale = checked_custom_pbr_scales(&slots, &assets.custom_pbr_scale);
-        queue.write_buffer(
-            &self.custom_pbr_slots_buf,
-            0,
-            bytemuck::bytes_of(&CustomPbrUniform::new(&slots, &assets.custom_pbr_emissive, &scale)),
-        );
+        let mut u = CustomPbrUniform::new(&slots, &assets.custom_pbr_emissive, &scale);
+        u.fill_tables(assets);
+        queue.write_buffer(&self.custom_pbr_slots_buf, 0, bytemuck::bytes_of(&u));
         self.custom_pbr_uploaded_layer_revs = stamps[..keep].to_vec();
         self.custom_pbr_uploaded_rev = rev;
         written
@@ -1555,11 +1540,10 @@ impl Renderer {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        layers: &[Vec<u8>],
-        slots: &[u32],
-        emissive: &[[f32; 4]],
-        scale: &[f32],
+        input: CustomPbrSlices<'_>,
+        assets: Option<&AssetRegistry>,
     ) -> usize {
+        let CustomPbrSlices { layers, slots, emissive, scale } = input;
         let keep = custom_pbr_layers_that_fit(device, layers.len());
         let slots = custom_pbr_slots_within(slots, keep);
         let scale = checked_custom_pbr_scales(&slots, scale);
@@ -1578,11 +1562,11 @@ impl Renderer {
         self.custom_pbr_capacity = capacity;
         self.custom_pbr_uploaded_rev = u64::MAX;
         self.custom_pbr_uploaded_layer_revs = vec![u64::MAX; keep];
-        queue.write_buffer(
-            &self.custom_pbr_slots_buf,
-            0,
-            bytemuck::bytes_of(&CustomPbrUniform::new(&slots, emissive, &scale)),
-        );
+        let mut u = CustomPbrUniform::new(&slots, emissive, &scale);
+        if let Some(reg) = assets {
+            u.fill_tables(reg);
+        }
+        queue.write_buffer(&self.custom_pbr_slots_buf, 0, bytemuck::bytes_of(&u));
         slots.iter().filter(|&&s| s != u32::MAX).count()
     }
 
@@ -1775,9 +1759,13 @@ impl Renderer {
         });
         let gbuf_pipe = shading::gbuffer_pipeline(device, &gbuf_pl, &gbuf_sm, "manifold-gbuf-phys-pipe");
 
+        let light_bgl_phys = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("manifold-light-phys-bgl"),
+            entries: &shading::light_layout_entries(ShadingModel::Physical),
+        });
         let light_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("manifold-light-phys-pl"),
-            bind_group_layouts: &[Some(&self.light_bgl)],
+            bind_group_layouts: &[Some(&light_bgl_phys)],
             immediate_size: 0,
         });
         let light_pipe = shading::light_pipeline(
@@ -1815,7 +1803,8 @@ impl Renderer {
         }
         let total_ms = physical_naga_ms + physical_pipeline_ms;
 
-        self.physical = Some(shading::PhysicalPipelines { gbuf_pipe, light_pipe, resolve_pipe });
+        self.physical =
+            Some(shading::PhysicalPipelines { gbuf_pipe, light_bgl: light_bgl_phys, light_pipe, resolve_pipe });
         self.compile_times.physical_naga_ms = Some(physical_naga_ms);
         self.compile_times.physical_pipeline_ms = Some(physical_pipeline_ms);
         Ok(total_ms)
@@ -2551,7 +2540,14 @@ fn write_layers(queue: &wgpu::Queue, tex: &wgpu::Texture, layers: &[Vec<u8>], fi
 /// on the CPU (`manifold_assets::mip_chain`: linear-light, alpha-weighted box filter) after fully
 /// transparent texels took their neighbours' colour (`bleed_transparent_texels`). A layer
 /// whose byte size is not `size`² RGBA8 is written white instead of failing validation.
-fn write_mipped_layers(queue: &wgpu::Queue, tex: &wgpu::Texture, layers: &[Vec<u8>], first: u32, size: u32) {
+fn write_mipped_layers(
+    queue: &wgpu::Queue,
+    tex: &wgpu::Texture,
+    layers: &[Vec<u8>],
+    first: u32,
+    size: u32,
+    physical: bool,
+) {
     let layer_bytes = (size * size * 4) as usize;
     let white = vec![255u8; layer_bytes];
     for (i, layer) in layers.iter().enumerate() {
@@ -2565,14 +2561,8 @@ fn write_mipped_layers(queue: &wgpu::Queue, tex: &wgpu::Texture, layers: &[Vec<u
             );
             &white
         };
-        // Fully transparent texels take their visible neighbours' colour on the GPU copy only
-        // (filtering would blend their hidden colour into cutout edges); the mips are built from
-        // that copy. The registry's layer, which the CPU twin and the exporter read, is unchanged.
-        let bled = manifold_assets::mesh_texture::bleed_transparent_texels(data, size);
-        let data = bled.as_deref().unwrap_or(data);
-        write_layer_level(queue, tex, z, 0, size, data);
-        for (k, level) in manifold_assets::mip_chain(data, size).iter().enumerate() {
-            write_layer_level(queue, tex, z, k as u32 + 1, (size >> (k + 1)).max(1), level);
+        for (level_idx, level_bytes) in manifold_assets::layer_mip_chain(data, size, physical).iter().enumerate() {
+            write_layer_level(queue, tex, z, level_idx as u32, (size >> level_idx).max(1), level_bytes);
         }
     }
 }
@@ -2670,7 +2660,14 @@ fn stored_large_layers(layers: &[Vec<u8>], size: u32) -> std::borrow::Cow<'_, [V
 /// The placeholder large array: one white 1x1 layer (no large layers uploaded).
 fn empty_large_tex_array(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
     let (tex, view) = create_sized_layer_array(device, "manifold-mesh-tex-large-array", 1, 1, 1);
-    write_mipped_layers(queue, &tex, &[vec![255u8; 4]], 0, 1);
+    write_mipped_layers(queue, &tex, &[vec![255u8; 4]], 0, 1, false);
+    view
+}
+
+/// The placeholder huge array: one white 1x1 layer (no 2048-class layers uploaded).
+fn empty_huge_tex_array(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
+    let (tex, view) = create_sized_layer_array(device, "manifold-mesh-tex-huge-array", 1, 1, 1);
+    write_mipped_layers(queue, &tex, &[vec![255u8; 4]], 0, 1, false);
     view
 }
 
@@ -3190,7 +3187,7 @@ mod tests {
             .find(|(_, t)| t.name.as_deref() == Some("CustomPbrSlots"))
             .expect("CustomPbrSlots in light.wgsl");
         assert_eq!(layouter[h].size as usize, std::mem::size_of::<CustomPbrUniform>());
-        assert_eq!(std::mem::size_of::<CustomPbrUniform>(), 9216);
+        assert_eq!(std::mem::size_of::<CustomPbrUniform>(), 17_408);
         // Disabled slots: no emission, scale 1.0; enabled slots carry their scale, yzw = 0.
         let mut slots = [u32::MAX; 256];
         slots[3] = 0;
@@ -3206,6 +3203,18 @@ mod tests {
         assert_eq!((u.slots[3], u.params[3]), (0, [1.0, 0.0, 0.0, 0.0]));
         assert!(u.slots[128..].iter().all(|&s| s == u32::MAX));
         assert!(u.emissive[128..].iter().all(|e| *e == [0.0; 4]));
+    }
+
+    #[test]
+    fn custom_pbr_tables_are_zero_at_stage_zero() {
+        let mut u = CustomPbrUniform::new(&[], &[], &[]);
+        u.fill_tables(&AssetRegistry::empty());
+        assert_eq!(u.params2, [[0.0; 4]; 256]);
+        assert_eq!(u.mean, [[0.0; 4]; 256]);
+        for p in &u.params {
+            assert_eq!(p[1], 0.0);
+            assert_eq!(p[2], 0.0);
+        }
     }
 
     #[test]

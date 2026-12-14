@@ -57,6 +57,7 @@ pub(crate) struct SharedBindings<'a> {
     pub custom_pbr_slots: &'a wgpu::Buffer,
     pub mesh_sampler: &'a wgpu::Sampler,
     pub mesh_tex_large: &'a wgpu::TextureView,
+    pub mesh_tex_huge: &'a wgpu::TextureView,
     pub blue_noise: &'a wgpu::TextureView,
     pub mesh_materials: &'a wgpu::Buffer,
     pub env_map: &'a wgpu::TextureView,
@@ -64,6 +65,7 @@ pub(crate) struct SharedBindings<'a> {
     pub light_profiles: &'a wgpu::Buffer,
     pub aniso_sampler: &'a wgpu::Sampler,
     pub cell_runs: &'a wgpu::TextureView,
+    pub splat: &'a wgpu::TextureView,
 }
 
 struct FrameUniformMeta {
@@ -173,6 +175,7 @@ impl Renderer {
                 custom_pbr_slots: &self.custom_pbr_slots_buf,
                 mesh_sampler: &self.mesh_sampler,
                 mesh_tex_large: &self.large_tex_view,
+                mesh_tex_huge: &self.huge_tex_view,
                 blue_noise: self.blue_noise.view(),
                 mesh_materials: self.mesh_materials.buffer(),
                 env_map: self.environment.view(),
@@ -180,6 +183,7 @@ impl Renderer {
                 light_profiles: self.light_profiles.buffer(),
                 aniso_sampler: &self.default_filtering_sampler,
                 cell_runs: self.cell_runs.view(),
+                splat: &self.default_texture_view,
             };
             self.probes.encode(&mut ctx, &shared);
         }
@@ -549,6 +553,12 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 6, resource: self.mesh_insts_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&self.mesh_tex_view) },
                 wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&self.large_tex_view) },
+                wgpu::BindGroupEntry { binding: 9, resource: self.mesh_prev_buf.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 10,
+                    resource: wgpu::BindingResource::TextureView(self.cell_runs.view()),
+                },
+                wgpu::BindGroupEntry { binding: 11, resource: ctx.env.buffer().as_entire_binding() },
             ],
         });
         let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -573,55 +583,98 @@ impl Renderer {
     }
 
     pub(crate) fn encode_light(&self, ctx: &mut PassCtx<'_>) {
+        let mut entries = vec![
+            wgpu::BindGroupEntry { binding: 0, resource: ctx.uniforms.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: self.cells_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 2, resource: self.sprites_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.sprite_atlas_view) },
+            wgpu::BindGroupEntry { binding: 4, resource: self.mesh_nodes_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 5, resource: self.mesh_tris_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 6, resource: self.mesh_insts_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&self.mesh_tex_view) },
+            wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&self.decor_atlas_view) },
+            wgpu::BindGroupEntry { binding: 9, resource: self.decor_rects_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(&self.decal_atlas_view) },
+            wgpu::BindGroupEntry { binding: 11, resource: self.decal_rects_buf.as_entire_binding() },
+            wgpu::BindGroupEntry {
+                binding: 12,
+                resource: wgpu::BindingResource::TextureView(&ctx.targets.g_pos_t_view),
+            },
+            wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(&ctx.targets.g_ids_view) },
+            wgpu::BindGroupEntry {
+                binding: 14,
+                resource: wgpu::BindingResource::TextureView(&ctx.targets.g_norm_mot_view),
+            },
+            wgpu::BindGroupEntry { binding: 15, resource: self.dyn_lights_buf.as_entire_binding() },
+            wgpu::BindGroupEntry {
+                binding: 16,
+                resource: wgpu::BindingResource::TextureView(&self.custom_pbr_tex_view),
+            },
+            wgpu::BindGroupEntry { binding: 17, resource: self.custom_pbr_slots_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::Sampler(&self.mesh_sampler) },
+            wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::TextureView(&self.large_tex_view) },
+        ];
+        let (layout, pipe) = match ctx.shading {
+            ShadingModel::Physical => {
+                let p = self.physical.as_ref().unwrap();
+                entries.extend([
+                    wgpu::BindGroupEntry { binding: 20, resource: ctx.env.buffer().as_entire_binding() },
+                    wgpu::BindGroupEntry {
+                        binding: 21,
+                        resource: wgpu::BindingResource::TextureView(self.blue_noise.view()),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 22,
+                        resource: wgpu::BindingResource::TextureView(&self.huge_tex_view),
+                    },
+                    wgpu::BindGroupEntry { binding: 23, resource: self.mesh_materials.buffer().as_entire_binding() },
+                    wgpu::BindGroupEntry {
+                        binding: 24,
+                        resource: wgpu::BindingResource::TextureView(self.environment.view()),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 25,
+                        resource: wgpu::BindingResource::Sampler(self.environment.sampler()),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 26,
+                        resource: wgpu::BindingResource::TextureView(self.probes.atlas_view()),
+                    },
+                    wgpu::BindGroupEntry { binding: 27, resource: self.light_profiles.buffer().as_entire_binding() },
+                    wgpu::BindGroupEntry {
+                        binding: 28,
+                        resource: wgpu::BindingResource::Sampler(&self.default_filtering_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 29,
+                        resource: wgpu::BindingResource::TextureView(self.cell_runs.view()),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 30,
+                        resource: wgpu::BindingResource::TextureView(&self.default_texture_view),
+                    },
+                ]);
+                (&p.light_bgl, &p.light_pipe)
+            }
+            ShadingModel::Stylised => {
+                entries.extend([
+                    wgpu::BindGroupEntry {
+                        binding: 22,
+                        resource: wgpu::BindingResource::TextureView(&self.huge_tex_view),
+                    },
+                    wgpu::BindGroupEntry { binding: 23, resource: self.mesh_materials.buffer().as_entire_binding() },
+                    wgpu::BindGroupEntry {
+                        binding: 29,
+                        resource: wgpu::BindingResource::TextureView(self.cell_runs.view()),
+                    },
+                ]);
+                (&self.light_bgl, &self.light_pipe)
+            }
+        };
         let light_bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("manifold-light-bg"),
-            layout: &self.light_bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: ctx.uniforms.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: self.cells_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: self.sprites_buf.as_entire_binding() },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&self.sprite_atlas_view),
-                },
-                wgpu::BindGroupEntry { binding: 4, resource: self.mesh_nodes_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 5, resource: self.mesh_tris_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 6, resource: self.mesh_insts_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&self.mesh_tex_view) },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: wgpu::BindingResource::TextureView(&self.decor_atlas_view),
-                },
-                wgpu::BindGroupEntry { binding: 9, resource: self.decor_rects_buf.as_entire_binding() },
-                wgpu::BindGroupEntry {
-                    binding: 10,
-                    resource: wgpu::BindingResource::TextureView(&self.decal_atlas_view),
-                },
-                wgpu::BindGroupEntry { binding: 11, resource: self.decal_rects_buf.as_entire_binding() },
-                wgpu::BindGroupEntry {
-                    binding: 12,
-                    resource: wgpu::BindingResource::TextureView(&ctx.targets.g_pos_t_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 13,
-                    resource: wgpu::BindingResource::TextureView(&ctx.targets.g_ids_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 14,
-                    resource: wgpu::BindingResource::TextureView(&ctx.targets.g_norm_mot_view),
-                },
-                wgpu::BindGroupEntry { binding: 15, resource: self.dyn_lights_buf.as_entire_binding() },
-                wgpu::BindGroupEntry {
-                    binding: 16,
-                    resource: wgpu::BindingResource::TextureView(&self.custom_pbr_tex_view),
-                },
-                wgpu::BindGroupEntry { binding: 17, resource: self.custom_pbr_slots_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::Sampler(&self.mesh_sampler) },
-                wgpu::BindGroupEntry {
-                    binding: 19,
-                    resource: wgpu::BindingResource::TextureView(&self.large_tex_view),
-                },
-            ],
+            layout,
+            entries: &entries,
         });
         let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("manifold-pass-light"),
@@ -635,10 +688,6 @@ impl Renderer {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        let pipe = match ctx.shading {
-            ShadingModel::Physical => &self.physical.as_ref().unwrap().light_pipe,
-            ShadingModel::Stylised => &self.light_pipe,
-        };
         pass.set_pipeline(pipe);
         pass.set_bind_group(0, &light_bg, &[]);
         pass.draw(0..3, 0..1);

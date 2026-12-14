@@ -1,7 +1,7 @@
 //! Shading-model selection, per-model WGSL source assembly, physical pipeline storage, and
 //! compile-time reporting.
 
-use crate::color_target;
+use crate::{color_target, storage_ro_entry, tex_float_entry, tex_uint_entry, uniform_entry};
 use manifold_assets::materials_wgsl;
 use serde::{Deserialize, Serialize};
 
@@ -74,11 +74,13 @@ fn physical_const_line(m: ShadingModel) -> &'static str {
 pub fn gbuffer_files(m: ShadingModel) -> &'static [(&'static str, &'static str)] {
     match m {
         ShadingModel::Stylised => &[
+            ("env.wgsl", include_str!("env.wgsl")),
             ("march.wgsl", include_str!("march.wgsl")),
             ("gbuffer.wgsl", include_str!("gbuffer.wgsl")),
             ("gbuffer_styl.wgsl", include_str!("gbuffer_styl.wgsl")),
         ],
         ShadingModel::Physical => &[
+            ("env.wgsl", include_str!("env.wgsl")),
             ("march.wgsl", include_str!("march.wgsl")),
             ("gbuffer.wgsl", include_str!("gbuffer.wgsl")),
             ("gbuffer_phys.wgsl", include_str!("gbuffer_phys.wgsl")),
@@ -110,6 +112,7 @@ pub fn light_files(m: ShadingModel) -> &'static [(&'static str, &'static str)] {
         ShadingModel::Physical => &[
             ("march.wgsl", include_str!("march.wgsl")),
             ("shade_common.wgsl", include_str!("shade_common.wgsl")),
+            ("env.wgsl", include_str!("env.wgsl")),
             ("light_decl.wgsl", include_str!("light_decl.wgsl")),
             ("light_phys.wgsl", include_str!("light_phys.wgsl")),
             ("light_brdf.wgsl", include_str!("light_brdf.wgsl")),
@@ -171,9 +174,134 @@ pub fn resolve_shader_source_for(m: ShadingModel) -> String {
     s
 }
 
+/// Physical-only irradiance probe module (no `materials_wgsl()`).
+pub fn probe_shader_source() -> String {
+    let mut s = String::from(physical_const_line(ShadingModel::Physical));
+    s.push('\n');
+    s.push_str(&manifold_core::wgsl::prelude());
+    for part in [
+        include_str!("march.wgsl"),
+        include_str!("shade_common.wgsl"),
+        include_str!("env.wgsl"),
+        include_str!("light_decl.wgsl"),
+        include_str!("light_phys.wgsl"),
+        include_str!("light_brdf.wgsl"),
+        include_str!("light_sky.wgsl"),
+        include_str!("light_surface.wgsl"),
+        include_str!("light_mesh.wgsl"),
+        include_str!("probe.wgsl"),
+    ] {
+        s.push('\n');
+        s.push_str(part);
+    }
+    s
+}
+
+/// Physical-only denoiser module.
+pub fn denoise_shader_source() -> String {
+    let mut s = String::from(physical_const_line(ShadingModel::Physical));
+    s.push('\n');
+    s.push_str(&manifold_core::wgsl::prelude());
+    for part in [include_str!("env.wgsl"), include_str!("denoise.wgsl")] {
+        s.push('\n');
+        s.push_str(part);
+    }
+    s
+}
+
+pub(crate) fn tex_array_entry(binding: u32, filterable: bool) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable },
+            view_dimension: wgpu::TextureViewDimension::D2Array,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+pub(crate) fn sampler_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+        count: None,
+    }
+}
+
+/// G-buffer bind-group layout entries: 0-8 plus 9 (`mesh_prev`), 10 (`t_cell_runs`), 11 (`env`).
+#[doc(hidden)]
+pub fn gbuffer_layout_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
+    vec![
+        uniform_entry(0),
+        storage_ro_entry(1),
+        storage_ro_entry(2),
+        tex_float_entry(3, false),
+        storage_ro_entry(4),
+        storage_ro_entry(5),
+        storage_ro_entry(6),
+        tex_array_entry(7, false),
+        tex_array_entry(8, false),
+        storage_ro_entry(9),
+        tex_uint_entry(10),
+        uniform_entry(11),
+    ]
+}
+
+/// Light-pass bind-group layout entries: stylised = 0-19 plus 22, 23, 29; physical = 0-30.
+#[doc(hidden)]
+pub fn light_layout_entries(m: ShadingModel) -> Vec<wgpu::BindGroupLayoutEntry> {
+    let mut entries = vec![
+        uniform_entry(0),
+        storage_ro_entry(1),
+        storage_ro_entry(2),
+        tex_float_entry(3, false),
+        storage_ro_entry(4),
+        storage_ro_entry(5),
+        storage_ro_entry(6),
+        tex_array_entry(7, true),
+        tex_float_entry(8, false),
+        storage_ro_entry(9),
+        tex_float_entry(10, false),
+        storage_ro_entry(11),
+        tex_float_entry(12, false),
+        tex_uint_entry(13),
+        tex_float_entry(14, false),
+        storage_ro_entry(15),
+        tex_array_entry(16, true),
+        uniform_entry(17),
+        sampler_entry(18),
+        tex_array_entry(19, true),
+    ];
+    match m {
+        ShadingModel::Stylised => {
+            entries.push(tex_array_entry(22, true));
+            entries.push(uniform_entry(23));
+            entries.push(tex_uint_entry(29));
+        }
+        ShadingModel::Physical => {
+            entries.push(uniform_entry(20));
+            entries.push(tex_float_entry(21, false));
+            entries.push(tex_array_entry(22, true));
+            entries.push(uniform_entry(23));
+            entries.push(tex_float_entry(24, true));
+            entries.push(sampler_entry(25));
+            entries.push(tex_float_entry(26, false));
+            entries.push(uniform_entry(27));
+            entries.push(sampler_entry(28));
+            entries.push(tex_uint_entry(29));
+            entries.push(tex_float_entry(30, true));
+        }
+    }
+    entries
+}
+
 /// The physical pipeline set (compiled on demand by [`crate::Renderer::prepare_physical`]).
 pub(crate) struct PhysicalPipelines {
     pub gbuf_pipe: wgpu::RenderPipeline,
+    pub light_bgl: wgpu::BindGroupLayout,
     pub light_pipe: wgpu::RenderPipeline,
     pub resolve_pipe: wgpu::RenderPipeline,
 }
