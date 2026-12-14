@@ -443,17 +443,20 @@ fn downsample_half_alpha(alpha: &[u8], size: u32) -> Vec<u8> {
     out
 }
 
-fn white_alpha_planes(size: u32) -> Vec<Vec<u8>> {
-    let mut planes = Vec::with_capacity(mip_level_count(size) as usize);
-    let mut side = size.max(1);
-    loop {
+fn white_alpha_planes_up_to(size: u32, max_level: u32) -> Vec<Vec<u8>> {
+    let s = size.max(1);
+    let max_idx = (mip_level_count(s) - 1).min(max_level);
+    let mut planes = Vec::with_capacity(max_idx as usize + 1);
+    let mut side = s;
+    for _ in 0..=max_idx {
         planes.push(vec![255u8; (side as usize) * (side as usize)]);
-        if side == 1 {
-            break;
-        }
-        side /= 2;
+        side = (side / 2).max(1);
     }
     planes
+}
+
+fn white_alpha_planes(size: u32) -> Vec<Vec<u8>> {
+    white_alpha_planes_up_to(size, u32::MAX)
 }
 
 /// Alpha (one byte per texel) of every level of `layer_mip_chain(data, size, true)`, level 0 first
@@ -462,17 +465,31 @@ fn white_alpha_planes(size: u32) -> Vec<Vec<u8>> {
 /// arithmetic as [`downsample_half`], then the same coverage remap). A buffer that is not `size`²
 /// RGBA8 gives all-255 planes of the right sizes (the upload writes such a layer white).
 pub fn cutout_alpha_planes(data: &[u8], size: u32) -> Vec<Vec<u8>> {
+    cutout_alpha_planes_up_to(data, size, u32::MAX)
+}
+
+/// Like [`cutout_alpha_planes`], computing only levels `0..=max_level` (clamped to the chain's
+/// last level). Bit-identical to the corresponding prefix of [`cutout_alpha_planes`].
+pub fn cutout_alpha_planes_up_to(data: &[u8], size: u32, max_level: u32) -> Vec<Vec<u8>> {
     let s = size.max(1);
     let n0 = (s as usize).saturating_mul(s as usize);
     if data.len() != n0.saturating_mul(4) {
-        return white_alpha_planes(s);
+        return white_alpha_planes_up_to(s, max_level);
     }
     let mut level0 = Vec::with_capacity(n0);
+    for p in data.as_chunks::<4>().0 {
+        level0.push(p[3]);
+    }
+    cutout_alpha_planes_from_alpha_up_to(level0, s, max_level)
+}
+
+pub(crate) fn cutout_alpha_planes_from_alpha_up_to(level0: Vec<u8>, size: u32, max_level: u32) -> Vec<Vec<u8>> {
+    let s = size.max(1);
+    let n0 = (s as usize).saturating_mul(s as usize);
+    let max_idx = (mip_level_count(s) - 1).min(max_level);
     let mut all_opaque = true;
     let mut cov0 = 0u64;
-    for p in data.as_chunks::<4>().0 {
-        let a = p[3];
-        level0.push(a);
+    for &a in &level0 {
         if a < 255 {
             all_opaque = false;
         }
@@ -480,15 +497,15 @@ pub fn cutout_alpha_planes(data: &[u8], size: u32) -> Vec<Vec<u8>> {
             cov0 += 1;
         }
     }
-    let mut planes = Vec::with_capacity(mip_level_count(s) as usize);
+    let mut planes = Vec::with_capacity(max_idx as usize + 1);
     planes.push(level0);
     let mut side = s;
-    while side > 1 {
+    for _ in 0..max_idx {
         let next = downsample_half_alpha(planes.last().unwrap(), side);
-        side /= 2;
+        side = (side / 2).max(1);
         planes.push(next);
     }
-    if !all_opaque {
+    if !all_opaque && planes.len() > 1 {
         remap_coverage_levels(&mut planes[1..], 1, 0, cov0, n0 as u64);
     }
     planes
@@ -536,6 +553,19 @@ impl CutoutAlpha {
             }
         });
         Self { small: small_planes, large: large_planes, large_size: stored_large }
+    }
+
+    /// `true` when `tex_layer` names a standard (`00`) or large (`10`) layer held in this table.
+    pub fn has_layer(&self, tex_layer: u32) -> bool {
+        match mesh_tex_class(tex_layer) {
+            Some(MeshTexClass::Standard) => {
+                self.small.get(mesh_tex_index(tex_layer) as usize).is_some_and(|p| !p.is_empty())
+            }
+            Some(MeshTexClass::Large) => {
+                self.large.get(mesh_tex_index(tex_layer) as usize).is_some_and(|p| !p.is_empty())
+            }
+            Some(MeshTexClass::Huge) | None => false,
+        }
     }
 
     /// Alpha byte of `tex_layer` (class bits as `GpuMeshTri::tex_layer`) at `uv` (unwrapped) and

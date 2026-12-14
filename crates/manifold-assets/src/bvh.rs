@@ -1649,10 +1649,46 @@ pub fn tri_alpha_at_level(
     base * (a as f32 / 255.0)
 }
 
+/// Opacity micro-map decision for `tri` at barycentrics `(u, v)` and cut-out `level`:
+/// `Some(true)` = cut out (transparent), `Some(false)` = kept (opaque), `None` = unknown,
+/// non-cutout, or `level > OMM_MAX_LEVEL`.
+#[inline]
+pub fn omm_cut_out(tri: &GpuMeshTri, u: f32, v: f32, level: u32) -> Option<bool> {
+    if level > crate::opacity_micromap::OMM_MAX_LEVEL || ((tri.material >> 8) & 0xFF) == 0 {
+        return None;
+    }
+    match crate::opacity_micromap::omm_state(tri, u, v) {
+        crate::opacity_micromap::OMM_OPAQUE => Some(false),
+        crate::opacity_micromap::OMM_TRANSPARENT => Some(true),
+        _ => None,
+    }
+}
+
+#[inline]
+fn has_layer_in_slices<L: AsRef<[u8]>>(tex_layer: u32, textures: &[L], large: &[L]) -> bool {
+    match crate::mesh_texture::mesh_tex_class(tex_layer) {
+        Some(crate::mesh_texture::MeshTexClass::Standard) => textures
+            .get(crate::mesh_texture::mesh_tex_index(tex_layer) as usize)
+            .is_some_and(|l| l.as_ref().len() >= (MESH_TEX_SIZE * MESH_TEX_SIZE * 4) as usize),
+        Some(crate::mesh_texture::MeshTexClass::Large) => large
+            .get(crate::mesh_texture::mesh_tex_index(tex_layer) as usize)
+            .is_some_and(|l| l.as_ref().len() >= crate::mesh_texture::LARGE_MESH_TEX_BYTES),
+        _ => false,
+    }
+}
+
 #[inline]
 fn tri_cut_out_layers<L: AsRef<[u8]>>(tri: &GpuMeshTri, textures: &[L], large: &[L], u: f32, v: f32) -> bool {
     let cutoff = tri.alpha_cutoff();
-    cutoff > 0.0 && tri_alpha_layers(tri, textures, large, u, v) < cutoff
+    if cutoff <= 0.0 {
+        return false;
+    }
+    if has_layer_in_slices(tri.tex_layer, textures, large)
+        && let Some(decided) = omm_cut_out(tri, u, v, 0)
+    {
+        return decided;
+    }
+    tri_alpha_layers(tri, textures, large, u, v) < cutoff
 }
 
 #[inline]
@@ -1664,7 +1700,15 @@ fn tri_cut_out_at_level(
     level: u32,
 ) -> bool {
     let cutoff = tri.alpha_cutoff();
-    cutoff > 0.0 && tri_alpha_at_level(tri, alpha, u, v, level) < cutoff
+    if cutoff <= 0.0 {
+        return false;
+    }
+    if alpha.has_layer(tri.tex_layer)
+        && let Some(decided) = omm_cut_out(tri, u, v, level)
+    {
+        return decided;
+    }
+    tri_alpha_at_level(tri, alpha, u, v, level) < cutoff
 }
 
 /// CPU ray-BVH intersection inside `cell` (mathematical twin of GPU BVH traversal), without

@@ -1223,7 +1223,10 @@ impl MeshAsset {
     /// The same mesh with `large` as its large texture layers (for builders that pick layer
     /// indices with [`crate::mesh_texture::MESH_TEX_LARGE_BIT`] before finishing the mesh).
     pub fn with_large_textures(mut self, large: Vec<Vec<u8>>) -> Self {
-        self.large_textures = large.into_iter().map(Arc::from).collect();
+        if !self.large_textures.is_empty() || !large.is_empty() {
+            self.large_textures = large.into_iter().map(Arc::from).collect();
+            crate::opacity_micromap::clear_micromaps(&mut self.rest_bvh.tris);
+        }
         self
     }
 

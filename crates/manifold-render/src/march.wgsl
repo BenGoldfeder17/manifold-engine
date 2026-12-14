@@ -377,6 +377,26 @@ fn mesh_cutout_alpha(tri: GpuMeshTri, uv: vec2<f32>, level: u32) -> f32 {
   return textureLoad(t_mesh_tex, mesh_texel_in(uv, tdim), mesh_tri_layer(tri), i32(lvl)).a;
 }
 
+// Opacity micro-map constants (`manifold_assets::opacity_micromap::OMM_*`).
+const OMM_UNKNOWN: u32 = 0u;
+const OMM_OPAQUE: u32 = 1u;
+const OMM_TRANSPARENT: u32 = 2u;
+const OMM_MAX_LEVEL: u32 = 1u;
+
+fn omm_sub_triangle(u: f32, v: f32) -> u32 {
+  let fu = clamp(u, 0.0, 1.0) * 4.0;
+  let fv = clamp(v, 0.0, 1.0) * 4.0;
+  let iv = min(u32(fv), 3u);
+  let iu = min(u32(fu), 3u - iv);
+  let inverted = select(0u, 1u, (fu - f32(iu)) + (fv - f32(iv)) > 1.0 && (iu + iv) < 3u);
+  return iv * (8u - iv) + 2u * iu + inverted;
+}
+
+fn mesh_tri_omm_state(tri: GpuMeshTri, u: f32, v: f32) -> u32 {
+  let k = omm_sub_triangle(u, v);
+  return (bitcast<u32>(tri.uv2.z) >> (2u * k)) & 3u;
+}
+
 // Alpha-cutout test for a ray hit at barycentrics (u, v): base alpha times the texel alpha
 // (`textureLoad`, so it is legal inside the ray walk). CPU twin: `manifold_assets::tri_alpha`
 // (level 0) / `tri_alpha_at_level` (stamped physical level).
@@ -385,6 +405,11 @@ fn mesh_tri_cut_out(tri: GpuMeshTri, u: f32, v: f32) -> bool {
   if (cut <= 0.0) { return false; }
   var a = f32((tri.rgba >> 24u) & 0xFFu) / 255.0;
   if (mesh_tri_has_texture(tri)) {
+    if (walk_cutout_level <= OMM_MAX_LEVEL) {
+      let s = mesh_tri_omm_state(tri, u, v);
+      if (s == OMM_OPAQUE) { return false; }
+      if (s == OMM_TRANSPARENT) { return true; }
+    }
     a = a * mesh_cutout_alpha(tri, mesh_tri_uv(tri, u, v), walk_cutout_level);
   }
   return a < cut;

@@ -36,20 +36,27 @@ pub fn open_yard(w: u32, h: u32, lid: f32) -> (World, Patch) {
     (world, patch)
 }
 
-/// Generate a deterministic leaf-blob alpha-cutout RGBA8 layer of `size_px x size_px` (~40% opaque
-/// coverage with soft alpha edges).
+/// Generate a deterministic leaf-sprig alpha-cutout RGBA8 layer of `size_px x size_px` (~40% opaque
+/// coverage with soft alpha fringes, solid leaf interiors, and transparent outer corners).
 pub fn leaf_blob_layer(size_px: u32, seed: u64) -> Vec<u8> {
     let mut rng = Rng::new(seed);
-    let n_blobs = 48usize;
-    let mut blobs = Vec::with_capacity(n_blobs);
-    for _ in 0..n_blobs {
-        let cx = rng.f32();
-        let cy = rng.f32();
-        let r = 0.055 + rng.f32() * 0.065;
+    let centers = [
+        (0.50f32, 0.50f32, 0.22f32, 0.22f32),
+        (0.62, 0.62, 0.20, 0.20),
+        (0.38, 0.38, 0.20, 0.20),
+        (0.56, 0.42, 0.16, 0.15),
+        (0.44, 0.58, 0.16, 0.15),
+        (0.68, 0.50, 0.14, 0.14),
+        (0.32, 0.50, 0.14, 0.14),
+    ];
+    let mut leaves = Vec::with_capacity(centers.len());
+    for &(cx, cy, rx, ry) in &centers {
+        let jx = cx + (rng.f32() - 0.5) * 0.03;
+        let jy = cy + (rng.f32() - 0.5) * 0.03;
         let g = (115.0 + rng.f32() * 65.0) as u8;
         let r_col = (42.0 + rng.f32() * 35.0) as u8;
         let b_col = (36.0 + rng.f32() * 28.0) as u8;
-        blobs.push((cx, cy, r, [r_col, g, b_col]));
+        leaves.push((jx, jy, rx, ry, [r_col, g, b_col]));
     }
     let side = size_px as usize;
     let inv = 1.0 / size_px as f32;
@@ -60,19 +67,12 @@ pub fn leaf_blob_layer(size_px: u32, seed: u64) -> Vec<u8> {
             let fx = (x as f32 + 0.5) * inv;
             let mut best_a = 0.0_f32;
             let mut col = [48u8, 128, 42];
-            for &(cx, cy, r, rgb) in &blobs {
-                let mut dx = (fx - cx).abs();
-                if dx > 0.5 {
-                    dx = 1.0 - dx;
-                }
-                let mut dy = (fy - cy).abs();
-                if dy > 0.5 {
-                    dy = 1.0 - dy;
-                }
+            for &(cx, cy, rx, ry, rgb) in &leaves {
+                let dx = (fx - cx) / rx;
+                let dy = (fy - cy) / ry;
                 let d = (dx * dx + dy * dy).sqrt();
-                if d < r * 1.15 {
-                    // Smooth edge over the outer 15% of radius.
-                    let t = ((r * 1.15 - d) / (r * 0.30)).clamp(0.0, 1.0);
+                if d < 1.04 {
+                    let t = ((1.04 - d) / 0.10).clamp(0.0, 1.0);
                     if t > best_a {
                         best_a = t;
                         col = rgb;
@@ -156,7 +156,28 @@ pub fn card_tree_mesh(id: &str, cards: usize, seed: u64) -> MeshAsset {
         let p2 = [ox + ca * rad, oy + sa * rad, z1];
         let p3 = [ox - ca * rad, oy - sa * rad, z1];
         let n = [-sa, ca, 0.0];
-        pb.add_quad_uv([p0, p1, p2, p3], [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]], n, [1.0; 4], 0.75, 0.0);
+        let lerp3 = |a: [f32; 3], b: [f32; 3], t: f32| {
+            [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+        };
+        let pt = |s: f32, t: f32| lerp3(lerp3(p0, p1, s), lerp3(p3, p2, s), t);
+        for gy in 0..2 {
+            let t0 = gy as f32 * 0.5;
+            let t1 = (gy + 1) as f32 * 0.5;
+            let v0 = 1.0 - t0;
+            let v1 = 1.0 - t1;
+            for gx in 0..2 {
+                let s0 = gx as f32 * 0.5;
+                let s1 = (gx + 1) as f32 * 0.5;
+                pb.add_quad_uv(
+                    [pt(s0, t0), pt(s1, t0), pt(s1, t1), pt(s0, t1)],
+                    [[s0, v0], [s1, v0], [s1, v1], [s0, v1]],
+                    n,
+                    [1.0; 4],
+                    0.75,
+                    0.0,
+                );
+            }
+        }
     }
 
     MeshAsset::finish_full(
@@ -212,11 +233,9 @@ pub fn thirty_tree_yard() -> (World, Patch, AssetRegistry, Vec<MeshPlacement<'st
     (world, patch, reg, placements, camera)
 }
 
-/// Copy `f` flattened so every static pooled triangle lives in `tris`, ready for `clear_micromaps`.
+/// Copy `f` flattened so every static pooled triangle lives in `tris`, with all micro-map words cleared.
 pub fn frame_without_micromaps(f: &MeshGpuFrame) -> MeshGpuFrame {
     let mut flat = f.to_flat();
-    for t in &mut flat.tris {
-        t.uv2[2] = 0.0;
-    }
+    manifold_assets::opacity_micromap::clear_micromaps(&mut flat.tris);
     flat
 }
