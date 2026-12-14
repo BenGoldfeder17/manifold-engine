@@ -1128,6 +1128,35 @@ impl MeshAsset {
         self.materials = materials;
         self
     }
+
+    /// Kind of each of [`MeshAsset::textures`] and [`MeshAsset::large_textures`] (same lengths),
+    /// derived from [`MeshAsset::materials`]: a layer named as `normal_layer` by any material is
+    /// [`crate::MeshLayerKind::Normal`], else as `orm_layer` [`crate::MeshLayerKind::Data`], else
+    /// [`crate::MeshLayerKind::Colour`].
+    pub fn texture_kinds(&self) -> (Vec<crate::MeshLayerKind>, Vec<crate::MeshLayerKind>) {
+        use crate::MeshLayerKind;
+        let mut small = vec![MeshLayerKind::Colour; self.textures.len()];
+        let mut large = vec![MeshLayerKind::Colour; self.large_textures.len()];
+        let mut mark = |word: u32, kind: MeshLayerKind| {
+            if word == NO_MESH_TEX {
+                return;
+            }
+            if is_large_layer(word) {
+                if let Some(slot) = large.get_mut((word & !MESH_TEX_LARGE_BIT) as usize) {
+                    *slot = kind;
+                }
+            } else if let Some(slot) = small.get_mut(word as usize) {
+                *slot = kind;
+            }
+        };
+        for m in &self.materials {
+            mark(m.orm_layer, MeshLayerKind::Data);
+        }
+        for m in &self.materials {
+            mark(m.normal_layer, MeshLayerKind::Normal);
+        }
+        (small, large)
+    }
 }
 
 /// Times used to size a model over clip `clip`: every keyframe time plus uniform samples.

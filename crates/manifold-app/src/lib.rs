@@ -996,12 +996,7 @@ fn upload_session_assets(
     sess: &manifold_gameplay::GameSession,
 ) {
     renderer.upload_cells(device, queue, &sess.gpu_cells);
-    if !sess.assets.mesh_textures.is_empty() {
-        renderer.upload_mesh_textures(device, queue, &sess.assets.mesh_textures);
-    }
-    if !sess.assets.large_mesh_textures.is_empty() {
-        renderer.upload_large_mesh_textures(device, queue, &sess.assets.large_mesh_textures);
-    }
+    let _ = renderer.upload_mesh_assets(device, queue, &sess.assets);
     // Always: a level without material overrides clears the previous level's.
     renderer.upload_material_overrides(device, queue, &sess.assets);
     renderer.upload_vfx_atlases(device, queue, &sess.assets);
@@ -1022,8 +1017,7 @@ fn sync_mesh_textures(
     if rev != *uploaded {
         *uploaded = rev;
         // The registry only appends layers: upload just the new ones.
-        renderer.append_mesh_textures(device, queue, &sess.assets.mesh_textures);
-        renderer.append_large_mesh_textures(device, queue, &sess.assets.large_mesh_textures);
+        let _ = renderer.append_mesh_assets(device, queue, &sess.assets);
     }
     // Sprite kinds and decals added at runtime, and placed decals (the renderer remembers the
     // revisions it drew).

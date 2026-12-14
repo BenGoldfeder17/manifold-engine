@@ -35,6 +35,18 @@ pub fn is_large_layer(tex_layer: u32) -> bool {
     tex_layer != crate::bvh::NO_MESH_TEX && tex_layer & MESH_TEX_LARGE_BIT != 0
 }
 
+/// What a mesh texture layer holds, which decides how it is filtered into mips and reduced.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MeshLayerKind {
+    /// sRGB colour, alpha = coverage (base colour, emissive, every non-imported layer).
+    #[default]
+    Colour,
+    /// Tangent-space normal: rgb = unit vector (unorm, +Y as stored), a = length of the mean.
+    Normal,
+    /// Linear data averaged as stored (ORM: r occlusion, g roughness, b metallic).
+    Data,
+}
+
 /// Number of mip levels of a square layer of side `size` (down to 1x1).
 pub fn mip_level_count(size: u32) -> u32 {
     32 - size.max(1).leading_zeros()
@@ -486,6 +498,104 @@ pub fn resample_normal_box(w: u32, h: u32, data: &[u8], dst: u32) -> Vec<u8> {
     out
 }
 
+fn downsample_half_normal(rgba: &[u8], size: u32) -> Vec<u8> {
+    let s = size.max(1) as usize;
+    let d = (size / 2).max(1) as usize;
+    let mut out = vec![0u8; d * d * 4];
+    if rgba.len() < s * s * 4 {
+        for px in out.as_chunks_mut::<4>().0 {
+            *px = [128, 128, 255, 255];
+        }
+        return out;
+    }
+    for y in 0..d {
+        for x in 0..d {
+            let mut sum = [0.0f32; 3];
+            for (sx, sy) in [(2 * x, 2 * y), (2 * x + 1, 2 * y), (2 * x, 2 * y + 1), (2 * x + 1, 2 * y + 1)] {
+                let i = (sy.min(s - 1) * s + sx.min(s - 1)) * 4;
+                let u = decode_unit_normal(&rgba[i..i + 4]);
+                let a = rgba[i + 3] as f32 / 255.0;
+                sum[0] += u[0] * a;
+                sum[1] += u[1] * a;
+                sum[2] += u[2] * a;
+            }
+            let m = [sum[0] * 0.25, sum[1] * 0.25, sum[2] * 0.25];
+            let o = (y * d + x) * 4;
+            out[o..o + 4].copy_from_slice(&encode_normal_mean(m));
+        }
+    }
+    out
+}
+
+/// Mip levels `1..` of a normal layer of side `size` (as [`mip_chain`]: level 1 first, down to
+/// `1x1`): each level is the 2x2 mean of the vectors `normalize(2 * rgb / 255 - 1) * (a / 255)` of
+/// the level above, storing `normalize(m)` in `rgb` and `|m|` (Toksvig mean length) in `a`.
+pub fn normal_mip_chain(data: &[u8], size: u32) -> Vec<Vec<u8>> {
+    let mut levels: Vec<Vec<u8>> = Vec::new();
+    let mut side = size.max(1);
+    while side > 1 {
+        let next = downsample_half_normal(levels.last().map_or(data, Vec::as_slice), side);
+        side /= 2;
+        levels.push(next);
+    }
+    levels
+}
+
+/// Level 0 and every mip of a layer of `kind`, in the shape [`layer_mip_chain`] returns
+/// (`levels[0]` = level 0, `levels[k]` = mip `k`):
+/// - [`MeshLayerKind::Colour`] -> `layer_mip_chain(data, size, physical)`
+/// - [`MeshLayerKind::Normal`] -> `data` then [`normal_mip_chain`]
+/// - [`MeshLayerKind::Data`] -> `data` then [`mip_chain_unweighted`]`(data, size, false)`
+///
+/// Normal and Data ignore `physical` and never bleed transparent texels.
+pub fn layer_levels(data: &[u8], size: u32, kind: MeshLayerKind, physical: bool) -> Vec<Vec<u8>> {
+    match kind {
+        MeshLayerKind::Colour => layer_mip_chain(data, size, physical),
+        MeshLayerKind::Normal => {
+            let mut levels = Vec::with_capacity(mip_level_count(size) as usize);
+            levels.push(data.to_vec());
+            levels.extend(normal_mip_chain(data, size));
+            levels
+        }
+        MeshLayerKind::Data => {
+            let mut levels = Vec::with_capacity(mip_level_count(size) as usize);
+            levels.push(data.to_vec());
+            levels.extend(mip_chain_unweighted(data, size, false));
+            levels
+        }
+    }
+}
+
+/// A large (`1024x1024`) layer as a renderer stores it at side `size < 1024` (baseline devices):
+/// - [`MeshLayerKind::Colour`] -> [`reduce_large_layer`]
+/// - [`MeshLayerKind::Normal`] -> [`resample_normal_box`]
+/// - [`MeshLayerKind::Data`] -> [`resample_data_box`]
+///
+/// At `size >= 1024` or a wrong byte size, returns a plain copy (as [`reduce_large_layer`]).
+pub fn reduce_large_layer_of_kind(data: &[u8], size: u32, kind: MeshLayerKind) -> Vec<u8> {
+    let large = LARGE_MESH_TEX_SIZE;
+    if size >= large || data.len() != LARGE_MESH_TEX_BYTES {
+        return data.to_vec();
+    }
+    match kind {
+        MeshLayerKind::Colour => reduce_large_layer(data, size),
+        MeshLayerKind::Normal => resample_normal_box(large, large, data, size),
+        MeshLayerKind::Data => resample_data_box(large, large, data, size),
+    }
+}
+
+/// Resample an RGBA8 image (`w x h`) to a square `dst x dst` layer according to `kind`:
+/// - [`MeshLayerKind::Colour`] -> [`resample_rgba_box`]
+/// - [`MeshLayerKind::Normal`] -> [`resample_normal_box`]
+/// - [`MeshLayerKind::Data`] -> [`resample_data_box`]
+pub fn resample_layer_of_kind(w: u32, h: u32, data: &[u8], dst: u32, kind: MeshLayerKind) -> Vec<u8> {
+    match kind {
+        MeshLayerKind::Colour => resample_rgba_box(w, h, data, dst),
+        MeshLayerKind::Normal => resample_normal_box(w, h, data, dst),
+        MeshLayerKind::Data => resample_data_box(w, h, data, dst),
+    }
+}
+
 /// Level-0 texel (column or row of a `1024x1024` large layer) under the centre of texel `t` of
 /// that layer stored at side `size` (see [`reduce_large_layer`]).
 pub fn stored_texel_source(t: u32, size: u32) -> u32 {
@@ -684,5 +794,74 @@ mod tests {
         assert!(out[3].abs_diff(180) <= 1, "expected alpha ~180 (255 * 0.7071), got {}", out[3]);
         // Short buffer gives flat +z (128, 128, 255, 255).
         assert_eq!(resample_normal_box(4, 4, &[0u8; 4], 1), vec![128, 128, 255, 255]);
+    }
+
+    #[test]
+    fn normal_mips_renormalise_and_store_the_mean_length() {
+        // 4x4 alternating (+0.6, 0, 0.8) and (-0.6, 0, 0.8) columns.
+        let pos_x = encode_normal_mean([0.6, 0.0, 0.8]);
+        let neg_x = encode_normal_mean([-0.6, 0.0, 0.8]);
+        let mut src = Vec::with_capacity(4 * 4 * 4);
+        for _y in 0..4 {
+            for x in 0..4 {
+                src.extend_from_slice(if x % 2 == 0 { &pos_x } else { &neg_x });
+            }
+        }
+        let mips = normal_mip_chain(&src, 4);
+        let ref_mips = mip_chain(&src, 4);
+        assert_eq!(mips.len(), ref_mips.len());
+        for (a, b) in mips.iter().zip(&ref_mips) {
+            assert_eq!(a.len(), b.len());
+        }
+        let expected_a = (255.0 * 0.8f32).round() as u8;
+        for &p in mips[0].as_chunks::<4>().0 {
+            let nx = 2.0 * (p[0] as f32 / 255.0) - 1.0;
+            let ny = 2.0 * (p[1] as f32 / 255.0) - 1.0;
+            let nz = 2.0 * (p[2] as f32 / 255.0) - 1.0;
+            assert!(nx.abs() <= 1.0 / 127.0 && ny.abs() <= 1.0 / 127.0 && (nz - 1.0).abs() <= 1.0 / 127.0, "{p:?}");
+            assert!(p[3].abs_diff(expected_a) <= 1, "expected alpha ~{expected_a}, got {}", p[3]);
+        }
+        // Flat (0, 0, 1) keeps alpha 255 at every level.
+        let flat_px = encode_normal_mean([0.0, 0.0, 1.0]);
+        let flat: Vec<u8> = (0..16).flat_map(|_| flat_px).collect();
+        for level in normal_mip_chain(&flat, 4) {
+            assert!(level.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+        }
+    }
+
+    #[test]
+    fn data_mips_average_bytes() {
+        let src = [255, 0, 255, 255, 255, 255, 255, 255, 255, 0, 255, 255, 255, 255, 255, 255];
+        let data_levels = layer_levels(&src, 2, MeshLayerKind::Data, false);
+        assert_eq!(data_levels[1], vec![255, 128, 255, 255]);
+        let col_levels = layer_levels(&src, 2, MeshLayerKind::Colour, false);
+        assert_eq!(col_levels[1][1], 188);
+    }
+
+    #[test]
+    fn layer_levels_routes_by_kind() {
+        let src = checker(4);
+        assert_eq!(layer_levels(&src, 4, MeshLayerKind::Colour, false), layer_mip_chain(&src, 4, false));
+        assert_eq!(layer_levels(&src, 4, MeshLayerKind::Colour, true), layer_mip_chain(&src, 4, true));
+        let n_levels = layer_levels(&src, 4, MeshLayerKind::Normal, false);
+        assert_eq!(n_levels[0], src);
+        assert_eq!(&n_levels[1..], normal_mip_chain(&src, 4).as_slice());
+        let d_levels = layer_levels(&src, 4, MeshLayerKind::Data, false);
+        assert_eq!(d_levels[0], src);
+        assert_eq!(&d_levels[1..], mip_chain_unweighted(&src, 4, false).as_slice());
+    }
+
+    #[test]
+    fn baseline_reduction_follows_the_kind() {
+        let stripes: Vec<u8> = (0..1024 * 1024)
+            .flat_map(|i| {
+                let v = if i % 2 == 0 { 0 } else { 255 };
+                [v, v, v, 255]
+            })
+            .collect();
+        let data_256 = reduce_large_layer_of_kind(&stripes, 256, MeshLayerKind::Data);
+        assert!(data_256.as_chunks::<4>().0.iter().all(|&p| p == [128, 128, 128, 255]));
+        let col_256 = reduce_large_layer_of_kind(&stripes, 256, MeshLayerKind::Colour);
+        assert_eq!(col_256, reduce_large_layer(&stripes, 256));
     }
 }

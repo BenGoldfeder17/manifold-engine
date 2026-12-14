@@ -695,12 +695,7 @@ fn cmd_shot(args: &[String]) -> Result<(), String> {
         renderer.prepare_physical(&ctx.device, ctx.adapter.get_downlevel_capabilities().flags)?;
     }
     renderer.upload_cells(&ctx.device, &ctx.queue, &session.gpu_cells);
-    if !session.assets.mesh_textures.is_empty() {
-        renderer.upload_mesh_textures(&ctx.device, &ctx.queue, &session.assets.mesh_textures);
-    }
-    if !session.assets.large_mesh_textures.is_empty() {
-        renderer.upload_large_mesh_textures(&ctx.device, &ctx.queue, &session.assets.large_mesh_textures);
-    }
+    let _ = renderer.upload_mesh_assets(&ctx.device, &ctx.queue, &session.assets);
     if !session.assets.custom_pbr_layers.is_empty() {
         renderer.upload_material_overrides(&ctx.device, &ctx.queue, &session.assets);
     }
@@ -1031,8 +1026,7 @@ fn cmd_agree(args: &[String]) -> Result<(), String> {
     println!("agree: scene world, shading {}", shading.name());
     let cam = session.player.camera(&session.world);
     let rep = if with_meshes {
-        renderer.upload_mesh_textures(&ctx.device, &ctx.queue, &session.assets.mesh_textures);
-        let _ = renderer.upload_large_mesh_textures(&ctx.device, &ctx.queue, &session.assets.large_mesh_textures);
+        let _ = renderer.upload_mesh_assets(&ctx.device, &ctx.queue, &session.assets);
         let (frame, _sprites) = session.build_visual_entities();
         let meshes = ParityMeshes {
             frame: &frame,
@@ -2779,12 +2773,7 @@ fn run_playtest(
                 let mut renderer =
                     Renderer::new(&ctx.device, &ctx.queue, &ctx.info, wgpu::TextureFormat::Rgba8Unorm, cfg);
                 renderer.upload_cells(&ctx.device, &ctx.queue, &session.gpu_cells);
-                if !session.assets.mesh_textures.is_empty() {
-                    renderer.upload_mesh_textures(&ctx.device, &ctx.queue, &session.assets.mesh_textures);
-                }
-                if !session.assets.large_mesh_textures.is_empty() {
-                    renderer.upload_large_mesh_textures(&ctx.device, &ctx.queue, &session.assets.large_mesh_textures);
-                }
+                let _ = renderer.upload_mesh_assets(&ctx.device, &ctx.queue, &session.assets);
                 if !session.assets.custom_pbr_layers.is_empty() {
                     renderer.upload_material_overrides(&ctx.device, &ctx.queue, &session.assets);
                 }

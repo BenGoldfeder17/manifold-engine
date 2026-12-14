@@ -348,6 +348,12 @@ pub struct AssetRegistry {
     pub large_mesh_textures: Vec<Vec<u8>>,
     large_mesh_textures_revision: u64,
     large_texture_capacity: usize,
+    /// Kind of each layer of [`AssetRegistry::mesh_textures`]; may be shorter than the list
+    /// (games push layers directly): a missing entry is [`crate::MeshLayerKind::Colour`].
+    pub mesh_texture_kinds: Vec<crate::MeshLayerKind>,
+    /// Kind of each layer of [`AssetRegistry::large_mesh_textures`]; may be shorter than the list
+    /// (games push layers directly): a missing entry is [`crate::MeshLayerKind::Colour`].
+    pub large_mesh_texture_kinds: Vec<crate::MeshLayerKind>,
     /// Sprite kinds added from data, ids `sprite_kind::COUNT..` in this order.
     custom_sprite_kinds: Vec<CustomSpriteKind>,
     /// Decals added from data, ids `decal::COUNT..` in this order.
@@ -428,6 +434,8 @@ impl AssetRegistry {
             large_mesh_textures: Vec::new(),
             large_mesh_textures_revision: 0,
             large_texture_capacity: LARGE_MESH_TEXTURE_LAYERS,
+            mesh_texture_kinds: Vec::new(),
+            large_mesh_texture_kinds: Vec::new(),
             custom_sprite_kinds: Vec::new(),
             custom_decals: Vec::new(),
             vfx_revision: 0,
@@ -456,6 +464,8 @@ impl AssetRegistry {
             large_mesh_textures: Vec::new(),
             large_mesh_textures_revision: 0,
             large_texture_capacity: LARGE_MESH_TEXTURE_LAYERS,
+            mesh_texture_kinds: Vec::new(),
+            large_mesh_texture_kinds: Vec::new(),
             custom_sprite_kinds: Vec::new(),
             custom_decals: Vec::new(),
             vfx_revision: 0,
@@ -821,11 +831,16 @@ impl AssetRegistry {
             }
             // The cached rest pose holds absolute layers: rebuild it for the new bases.
             mesh.rest_bvh = mesh.compute_rest_bvh();
+            let (small_kinds, large_kinds) = mesh.texture_kinds();
             if !mesh.textures.is_empty() {
+                self.mesh_texture_kinds.resize(self.mesh_textures.len(), crate::MeshLayerKind::Colour);
+                self.mesh_texture_kinds.extend(small_kinds);
                 self.mesh_textures.extend(mesh.textures.iter().cloned());
                 self.mesh_textures_revision += 1;
             }
             if !mesh.large_textures.is_empty() {
+                self.large_mesh_texture_kinds.resize(self.large_mesh_textures.len(), crate::MeshLayerKind::Colour);
+                self.large_mesh_texture_kinds.extend(large_kinds);
                 self.large_mesh_textures.extend(mesh.large_textures.iter().cloned());
                 self.large_mesh_textures_revision += 1;
             }
@@ -1085,32 +1100,51 @@ impl AssetRegistry {
         self.large_texture_capacity
     }
 
+    /// Kind of mesh texture layer `index` (`large = false` -> `mesh_textures`, `true` ->
+    /// `large_mesh_textures`). Missing entries default to [`crate::MeshLayerKind::Colour`].
+    pub fn mesh_layer_kind(&self, large: bool, index: usize) -> crate::MeshLayerKind {
+        let kinds = if large { &self.large_mesh_texture_kinds } else { &self.mesh_texture_kinds };
+        kinds.get(index).copied().unwrap_or(crate::MeshLayerKind::Colour)
+    }
+
     /// Lower (or restore, up to [`LARGE_MESH_TEXTURE_LAYERS`]) the large-array capacity used for
     /// meshes and layers added from now on; layers already held stay.
     pub fn set_large_texture_capacity(&mut self, layers: usize) {
         self.large_texture_capacity = layers.min(LARGE_MESH_TEXTURE_LAYERS);
     }
 
-    /// Move `mesh`'s large layers `keep..` into `256x256` layers of its own (area filter) and
-    /// point its triangles at them, with a warning per layer.
+    /// Move `mesh`'s large layers `keep..` into `256x256` layers of its own (resampled by layer
+    /// kind) and rewrite its triangle and material layer words to match, with a warning.
     fn demote_large_layers(&mut self, mesh: &mut MeshAsset, keep: usize) {
+        let (_, large_kinds) = mesh.texture_kinds();
         let moved = mesh.large_textures.split_off(keep);
         let first_small = mesh.textures.len() as u32;
-        for rgba in &moved {
-            mesh.textures.push(resample_rgba_box(
+        for (offset, rgba) in moved.iter().enumerate() {
+            let kind = large_kinds.get(keep + offset).copied().unwrap_or(crate::MeshLayerKind::Colour);
+            mesh.textures.push(crate::mesh_texture::resample_layer_of_kind(
                 LARGE_MESH_TEX_SIZE,
                 LARGE_MESH_TEX_SIZE,
                 rgba,
                 crate::bvh::MESH_TEX_SIZE,
+                kind,
             ));
         }
-        for t in mesh.parts.iter_mut().flat_map(|p| p.tris.iter_mut()) {
-            if is_large_layer(t.tex_layer) {
-                let i = t.tex_layer & !MESH_TEX_LARGE_BIT;
+        let remap = |word: &mut u32| {
+            if is_large_layer(*word) {
+                let i = *word & !MESH_TEX_LARGE_BIT;
                 if i as usize >= keep {
-                    t.tex_layer = first_small + (i - keep as u32);
+                    *word = first_small + (i - keep as u32);
                 }
             }
+        };
+        for t in mesh.parts.iter_mut().flat_map(|p| p.tris.iter_mut()) {
+            remap(&mut t.tex_layer);
+        }
+        for m in &mut mesh.materials {
+            remap(&mut m.base_layer);
+            remap(&mut m.normal_layer);
+            remap(&mut m.orm_layer);
+            remap(&mut m.emissive_layer);
         }
         if !moved.is_empty() {
             self.warn(format!(

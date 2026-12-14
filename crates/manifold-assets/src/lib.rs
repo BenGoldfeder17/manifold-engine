@@ -104,8 +104,8 @@ pub use mesh_material::{
 };
 pub use mesh_texture::{
     COVERAGE_REFERENCE_CUTOFF, LARGE_MESH_TEX_BYTES, LARGE_MESH_TEX_SIZE, MESH_TEX_CLASS_MASK, MESH_TEX_HUGE_BITS,
-    MESH_TEX_INDEX_MASK, MESH_TEX_LARGE_BIT, is_large_layer, layer_mip_chain, mip_chain, mip_level_count,
-    resample_rgba_box,
+    MESH_TEX_INDEX_MASK, MESH_TEX_LARGE_BIT, MeshLayerKind, is_large_layer, layer_mip_chain, mip_chain,
+    mip_level_count, resample_rgba_box,
 };
 pub use opacity_micromap::pack_opacity_micromap;
 pub use starter::LARGE_MESH_TEXTURE_LAYERS;
