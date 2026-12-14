@@ -24,11 +24,15 @@
 //!   Cross-OS byte identity is not promised because `f32` transcendental functions use host `libm`.
 //! - **Files & names**: every asset starts with `kit_` and never contains `_LOD`; paths use `/`.
 
+pub mod bake;
 pub mod calibration;
 pub mod geom;
 pub mod gltf_writer;
 pub mod manifest;
 pub mod maps;
+pub mod noise;
+pub mod rock;
+pub mod spheres;
 
 use manifest::KitManifest;
 use manifold_core::Rng;
@@ -54,21 +58,24 @@ pub enum KitProfile {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum KitGroup {
     Calibration,
+    Rock,
 }
 
 impl KitGroup {
     /// Every group in generation order.
-    pub const ALL: &'static [KitGroup] = &[Self::Calibration];
+    pub const ALL: &'static [KitGroup] = &[Self::Calibration, Self::Rock];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::Calibration => "calibration",
+            Self::Rock => "rock",
         }
     }
 
     pub fn from_name(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "calibration" => Some(Self::Calibration),
+            "rock" => Some(Self::Rock),
             _ => None,
         }
     }
@@ -77,6 +84,7 @@ impl KitGroup {
     pub fn salt(self) -> u64 {
         match self {
             Self::Calibration => 0xCA1B,
+            Self::Rock => 0x0C0C,
         }
     }
 }
@@ -194,6 +202,10 @@ pub fn generate_into(opts: &KitOptions, sink: &mut dyn KitSink) -> Result<KitMan
                 let (meshes, refs) = calibration::generate_calibration(opts, sink)?;
                 manifest.meshes.extend(meshes);
                 manifest.references.extend(refs);
+            }
+            KitGroup::Rock => {
+                let meshes = rock::generate_rock(opts, sink)?;
+                manifest.meshes.extend(meshes);
             }
         }
     }
