@@ -312,12 +312,13 @@ fn sun_visibility_agrees_with_the_cpu_march() {
             gs.pos[1] + gs.normal[1] * 0.005,
             gs.pos[2] + gs.normal[2] * 0.005,
         ];
-        let hit = march(&f.world, gs.cell, orig, sdir, 24.0, 192);
+        let hit = march(&f.world, gs.cell, orig, sdir, 96.0, 192);
         let cpu_lit = hit.surf == Surf::Sky
             || (hit.surf == Surf::Miss
-                && hit.t >= 24.0 - 1.0e-4
+                && hit.t >= 96.0 - 1.0e-4
                 && (hit.cell as usize) < f.world.len()
-                && (f.world.cell(hit.cell).flags & flag::OPEN_BOUNDARY) != 0);
+                && (f.world.cell(hit.cell).ceil_mat == mat::SKY
+                    || (f.world.cell(hit.cell).flags & flag::OPEN_BOUNDARY) != 0));
         let gpu_lit = sun[i][3] > 0.5;
         if gpu_lit {
             lit_count += 1;

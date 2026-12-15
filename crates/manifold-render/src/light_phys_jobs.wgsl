@@ -20,7 +20,7 @@ struct PhysPixel {
   start_mirrored: bool,
   order_i: u32,
   job: u32,
-  iters: u32,
+  iters: u32, // bits 0-15: active job iteration count; bits 16-31: per-pixel job_cap
   job_weight: vec3<f32>,
   job_ldir: vec3<f32>,
   job_light_cell: u32,
@@ -80,7 +80,7 @@ fn phys_emission(s: PrimarySurface) -> vec3<f32> {
 }
 
 fn phys_sun_term(pp: ptr<function, PhysPixel>, s_dir: vec3<f32>) -> vec3<f32> {
-  if ((env.flags.y & 4u) == 0u || env.sun_radiance.w <= 0.0 || s_dir.z <= 0.01) {
+  if (!sun_enabled() || s_dir.z <= 0.01) {
     return vec3<f32>(0.0);
   }
   let n = (*pp).s.shade_n;
@@ -111,8 +111,11 @@ fn phys_miss_pixel(ip: vec2<i32>, hit_surf: u32, hit_t: f32, primary_dir: vec3<f
 
 fn phys_sky_pixel(ip: vec2<i32>, primary_dir: vec3<f32>, rot_code: u32, flip: bool) -> LightOut {
   textureStore(sun_term, ip, vec4<f32>(0.0, 0.0, 0.0, -1.0));
-  let dir_root = dir_hit_to_root(dir_in_hit_chart(primary_dir, rot_code, flip), rot_code, flip);
-  let sky_col = sky_radiance(dir_root, 0.0);
+  let dir_root = normalize(dir_hit_to_root(dir_in_hit_chart(primary_dir, rot_code, flip), rot_code, flip));
+  var sky_col = sky_radiance(dir_root, 0.0);
+  if (sun_enabled() && dot(dir_root, sun_root()) >= cos(env.sun_dir_radius.w)) {
+    sky_col = sky_col + env.sun_radiance.rgb;
+  }
   let p = env.exposure.x;
   var out: LightOut;
   out.diff_irrad = vec4<f32>(0.0, 0.0, 0.0, pack_diff_alpha(vec3<f32>(0.0, 0.0, 1.0), false));
@@ -197,11 +200,11 @@ fn phys_begin_pixel(s: PrimarySurface, h: PrimaryHit, ip: vec2<i32>, pixel_seed:
         pp.spec = pp.spec + e * brdf_spec(s.shade_n, pp.view_dir, l, pp.mat.f0, pp.mat.rough);
       }
     }
-    let sd_raw = env.sun_dir_radius.xyz;
-    let s_dir = select(vec3<f32>(0.0, 0.0, 1.0), normalize(sd_raw), dot(sd_raw, sd_raw) > 1.0e-12);
-    pp.sun = phys_sun_term(&pp, s_dir);
-    let open_sky = cell_ceil_mat(c) == MAT_SKY || (cell_flags(c) & FLAG_OPEN_BOUNDARY) != 0u;
-    pp.sun_vis = select(0.0, 1.0, open_sky);
+    if (sun_enabled()) {
+      let sun_hit = dir_root_to_chart(sun_root(), h.rot_code, h.mirrored);
+      pp.sun = phys_sun_term(&pp, sun_hit);
+    }
+    pp.sun_vis = select(0.0, 1.0, sun_runout_lit(h.cell));
     pp.order_i = PHYS_ORDER_LEN;
   }
 
@@ -273,24 +276,25 @@ fn phys_start_job(
     }
 
     var started = false;
+    var cap = phys_job_cap(jid);
     if (jid == JOB_SUN) {
-      let sd_raw = env.sun_dir_radius.xyz;
-      let s_dir = select(vec3<f32>(0.0, 0.0, 1.0), normalize(sd_raw), dot(sd_raw, sd_raw) > 1.0e-12);
-      let sun_c = phys_sun_term(pp, s_dir);
-      (*pp).sun = sun_c;
+      (*pp).sun = vec3<f32>(0.0);
       (*pp).sun_vis = 0.0;
-      if (sun_c.x > 0.0 || sun_c.y > 0.0 || sun_c.z > 0.0) {
-        let xi = phys_rand2(pp, 2u);
-        let jit = (xi - vec2<f32>(0.5)) * 0.02;
-        let sdir = normalize(s_dir + vec3<f32>(jit.x, jit.y, 0.0));
-        let ndl = max(dot(s.shade_n, sdir), 0.0);
-        if (ndl > 0.0 && sdir.z > 0.01) {
-          (*pp).job_ldir = sdir;
-          (*pp).shadow_tp = vec3<f32>(1.0);
-          *r_o = h.pos + h.geom_n * 0.005;
-          *r_d = sdir;
-          *r_tmax = 24.0;
-          started = true;
+      if (sun_enabled()) {
+        let sun_hit = dir_root_to_chart(sun_root(), h.rot_code, h.mirrored);
+        let sun_c = phys_sun_term(pp, sun_hit);
+        (*pp).sun = sun_c;
+        if (sun_c.x > 0.0 || sun_c.y > 0.0 || sun_c.z > 0.0) {
+          let sdir = sun_disc_dir(sun_hit, env.sun_dir_radius.w, phys_rand2(pp, 2u));
+          if (dot(sdir, h.geom_n) > 0.001) {
+            (*pp).job_ldir = sdir;
+            (*pp).shadow_tp = vec3<f32>(1.0);
+            *r_o = h.pos + h.geom_n * SUN_RAY_EPS;
+            *r_d = sdir;
+            *r_tmax = env.ranges.z;
+            cap = sun_cap(h.cell, h.pos, sdir);
+            started = true;
+          }
         }
       }
     } else if (jid == JOB_LIGHT0 || jid == JOB_LIGHT1) {
@@ -356,7 +360,7 @@ fn phys_start_job(
 
     if (started) {
       (*pp).job = jid;
-      (*pp).iters = 0u;
+      (*pp).iters = (cap & 0xFFFFu) << 16u;
       *r_cell = h.cell;
       *r_mirrored = h.mirrored;
       (*pp).ray_basis = chart_basis(h.rot_code, h.view_flip);
@@ -372,8 +376,10 @@ fn phys_active_job(pp: ptr<function, PhysPixel>) -> u32 {
 }
 
 fn phys_tick(pp: ptr<function, PhysPixel>) -> bool {
-  (*pp).iters = (*pp).iters + 1u;
-  if ((*pp).iters >= phys_job_cap((*pp).job)) {
+  let it = ((*pp).iters & 0xFFFFu) + 1u;
+  let cap = (*pp).iters >> 16u;
+  (*pp).iters = (cap << 16u) | it;
+  if (it >= cap) {
     if (WALK_COST) { walk_cost_counts.cut = walk_cost_counts.cut | (1u << (*pp).job); }
     end_job(pp, PHYS_OUTCOME_CUT);
     return false;
@@ -382,7 +388,9 @@ fn phys_tick(pp: ptr<function, PhysPixel>) -> bool {
 }
 
 fn phys_abort_job(pp: ptr<function, PhysPixel>) {
-  (*pp).iters = (*pp).iters + 1u;
+  let it = ((*pp).iters & 0xFFFFu) + 1u;
+  let cap = (*pp).iters >> 16u;
+  (*pp).iters = (cap << 16u) | it;
   end_job(pp, PHYS_OUTCOME_CUT);
 }
 
@@ -400,21 +408,25 @@ fn phys_resolve_step(
 ) -> u32 {
   let j = (*pp).job;
   if (phys_job_is_shadow(j)) {
-    if (j == JOB_SUN && step.hit_inside && step.surf == SURF_SKY) {
-      end_job(pp, PHYS_OUTCOME_LIT);
-      return PHYS_STEP_DONE;
-    }
-    if (step.hit_inside && (*r_t + step.best_t) < r_tmax) {
-      end_job(pp, PHYS_OUTCOME_SHADOWED);
-      return PHYS_STEP_DONE;
-    }
-    if ((*r_t + step.t_exit) >= r_tmax) {
-      if (j != JOB_SUN || (cell_flags(cells[r_cell]) & FLAG_OPEN_BOUNDARY) != 0u) {
+    if (j == JOB_SUN) {
+      let res = sun_shadow_step(step, *r_t, r_tmax, r_cell);
+      if (res == 1) {
         end_job(pp, PHYS_OUTCOME_LIT);
-      } else {
-        end_job(pp, PHYS_OUTCOME_SHADOWED);
+        return PHYS_STEP_DONE;
       }
-      return PHYS_STEP_DONE;
+      if (res == 0) {
+        end_job(pp, PHYS_OUTCOME_SHADOWED);
+        return PHYS_STEP_DONE;
+      }
+    } else {
+      if (step.hit_inside && (*r_t + step.best_t) < r_tmax) {
+        end_job(pp, PHYS_OUTCOME_SHADOWED);
+        return PHYS_STEP_DONE;
+      }
+      if ((*r_t + step.t_exit) >= r_tmax) {
+        end_job(pp, PHYS_OUTCOME_LIT);
+        return PHYS_STEP_DONE;
+      }
     }
   } else {
     // Reflection (job 5) or GI bounce (job 6).

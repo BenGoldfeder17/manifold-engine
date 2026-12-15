@@ -1,5 +1,76 @@
 // Physical secondary-hit shading, called once after the ray walk (shared by light and probe modules).
 
+// Root frame -> the chart of a hit whose walk state there is `(code, walk_mirrored)`, the encoding
+// of G-buffer `ids.x` bits 22-23 and `PendingHit.mirrored` (`pending_chart`). Exact inverse of
+// `dir_hit_to_root(d, code, walk_mirrored != camera_mirrored)`.
+fn dir_root_to_chart(d: vec3<f32>, code: u32, walk_mirrored: bool) -> vec3<f32> {
+  let cam_m = (u.mode_flags.w & 1u) != 0u;
+  var v = d;
+  if (cam_m) {
+    v.x = -v.x;
+  }
+  return dir_in_hit_chart(v, code, walk_mirrored != cam_m);
+}
+
+const SUN_RAY_EPS: f32 = 0.005;
+const SUN_CAP_BVH: u32 = 48u;
+
+fn sun_enabled() -> bool {
+  return (env.flags.y & 4u) != 0u && env.sun_radiance.w > 0.0;
+}
+
+fn sun_root() -> vec3<f32> {
+  let raw = env.sun_dir_radius.xyz;
+  let l2 = dot(raw, raw);
+  return select(vec3<f32>(0.0, 0.0, 1.0), raw * inverseSqrt(l2), (l2 > 1.0e-12));
+}
+
+fn sun_disc_dir(s: vec3<f32>, radius: f32, xi: vec2<f32>) -> vec3<f32> {
+  let up_ref = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), (abs(s.z) < 0.9));
+  let t = normalize(cross(up_ref, s));
+  let b = cross(s, t);
+  let r = tan(clamp(radius, 0.0, 0.5)) * sqrt(clamp(xi.x, 0.0, 1.0));
+  let phi = TAU * xi.y;
+  return normalize(s + (t * cos(phi) + b * sin(phi)) * r);
+}
+
+fn sun_runout_lit(cell: u32) -> bool {
+  if (cell >= u.counts.y) {
+    return false;
+  }
+  let c = cells[cell];
+  return cell_ceil_mat(c) == MAT_SKY || (cell_flags(c) & FLAG_OPEN_BOUNDARY) != 0u;
+}
+
+fn sun_cap(cell: u32, pos: vec3<f32>, d: vec3<f32>) -> u32 {
+  let per_cell = select(1u, 2u, (u.counts.w > 0u));
+  let reach = env.ranges.z;
+  var h = reach * d.z;
+  if (cell < u.counts.y) {
+    let c = cells[cell];
+    if (cell_ceil_mat(c) == MAT_SKY) {
+      h = max(plane_at(c.ceil, pos.xy) - pos.z, 0.0);
+    }
+  }
+  let run = min(h / max(d.z, 1.0e-3), reach);
+  let crossed = u32(ceil(run * (abs(d.x) + abs(d.y)))) + 1u;
+  return min(CAP_SUN, SUN_CAP_BVH + per_cell * crossed);
+}
+
+// 1 = lit, 0 = shadow, -1 = keep walking (portal crossing).
+fn sun_shadow_step(step: CellStepOut, r_t: f32, r_tmax: f32, r_cell: u32) -> i32 {
+  if (step.hit_inside && step.surf == SURF_SKY) {
+    return 1;
+  }
+  if (step.hit_inside && (r_t + step.best_t) < r_tmax) {
+    return 0;
+  }
+  if ((r_t + step.t_exit) >= r_tmax) {
+    return select(0, 1, sun_runout_lit(r_cell));
+  }
+  return -1;
+}
+
 // Radiance leaving `hit` toward the ray origin (cd/m2), before `hit.throughput`. `light` / `light_vis`
 // carry a sampled local light and its visibility; `exclude_emitters` omits emission on sampled emitters.
 fn shade_secondary(hit: PendingHit, light: LocalLightSample, light_vis: f32, exclude_emitters: bool) -> vec3<f32> {
@@ -35,11 +106,10 @@ fn shade_secondary(hit: PendingHit, light: LocalLightSample, light_vis: f32, exc
       irr = irr + luminaire_point_irradiance(src, q, hit.pos) * ndl;
     }
   }
-  if ((env.flags.y & 4u) != 0u && env.sun_radiance.w > 0.0 && cell_ceil_mat(c2) == MAT_SKY) {
-    let sd_raw = env.sun_dir_radius.xyz;
-    let s_dir = select(vec3<f32>(0.0, 0.0, 1.0), normalize(sd_raw), dot(sd_raw, sd_raw) > 1.0e-12);
+  if (sun_enabled() && sun_runout_lit(hit.cell)) {
+    let s_dir = dir_root_to_chart(sun_root(), chart.y, chart.x != 0u);
     if (s_dir.z > 0.01) {
-      let vis = select(1.0, hit.sun_vis, hit.sun_vis >= 0.0);
+      let vis = select(1.0, hit.sun_vis, (hit.sun_vis >= 0.0));
       irr = irr + sun_irradiance_rgb(env.sun_radiance) * (max(dot(n_f, s_dir), 0.0) * vis);
     }
   }
