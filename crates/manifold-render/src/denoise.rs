@@ -1,5 +1,5 @@
 //! Spatial-temporal physical denoiser hook: previous G-buffer history, portal-aware reprojection,
-//! and test capture readback.
+//! temporal diffuse and sun-visibility accumulation, and test capture readback.
 
 use crate::memory::texture_bytes;
 use crate::passes::PassCtx;
@@ -8,36 +8,77 @@ use crate::shading::{PhysicalTargets, ShadingModel, denoise_shader_source};
 use crate::{RenderTargets, Renderer, clear_att, color_target, tex_float_entry, tex_uint_entry, uniform_entry};
 use bytemuck::{Pod, Zeroable};
 use manifold_core::view::Camera;
+use serde::{Deserialize, Serialize};
 use std::num::NonZeroU64;
 use std::time::Instant;
+
+/// What the physical shading path does with its one-sample lighting before composing it
+/// (ignored in stylised mode).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Denoise {
+    /// Temporal accumulation and variance-guided spatial filtering.
+    #[default]
+    Filtered,
+    /// The light pass's raw targets, unfiltered: for comparisons, references and debugging.
+    Raw,
+}
+
+/// Runtime tuning parameters of the physical denoiser (tests and tuning tools).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DenoiseTuning {
+    /// Longest diffuse history, frames (the blend never goes below `1 / this`). Default: 32.
+    pub diff_max_len: f32,
+    /// Lowest blend factor of the moments (they track variance faster than colour). Default: 0.2.
+    pub moments_alpha_min: f32,
+    /// Antilag threshold in standard deviations; 0 turns the antilag rule off. Default: 3.0.
+    pub antilag_k: f32,
+    /// History length the antilag rule cuts to, frames. Default: 2.0.
+    pub antilag_len: f32,
+}
+
+impl Default for DenoiseTuning {
+    fn default() -> Self {
+        Self { diff_max_len: 32.0, moments_alpha_min: 0.2, antilag_k: 3.0, antilag_len: 2.0 }
+    }
+}
+
+fn sanitize_tuning_f32(name: &str, v: f32, old: f32, lo: f32, hi: f32) -> f32 {
+    if !v.is_finite() {
+        eprintln!("manifold-render: warning: ignoring non-finite DenoiseTuning::{name} ({v}); keeping {old}");
+        return old;
+    }
+    v.clamp(lo, hi)
+}
 
 /// Per-frame uniforms of the denoise passes (`DnParams` in `denoise.wgsl`). 160 B fixed layout.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
-struct DenoiseUniforms {
+pub(super) struct DenoiseUniforms {
     /// x, y = this frame's traced size; z, w = previous frame's traced size (pixels, as f32).
-    sizes: [f32; 4],
+    pub sizes: [f32; 4],
     /// x = bit 0: previous G-buffer valid; bit 1: history textures valid;
     /// y = previous-camera source (0 = `RenderUniforms`, 1 = `prev_own_*`);
     /// z = 1 when the previous frame's camera was mirrored;
     /// w = 1 when the capture pass runs this frame.
-    flags: [u32; 4],
+    pub flags: [u32; 4],
     /// Previous camera in its own chart: xyz = `Camera::pos`, w = tan(fov_y / 2).
-    prev_own_pos_tan: [f32; 4],
+    pub prev_own_pos_tan: [f32; 4],
     /// xyz = forward of `Camera::basis()`, w = previous output aspect (w / h).
-    prev_own_fwd_aspect: [f32; 4],
+    pub prev_own_fwd_aspect: [f32; 4],
     /// xyz = right of `Camera::basis()` (mirror-adjusted), w = 0.
-    prev_own_right: [f32; 4],
+    pub prev_own_right: [f32; 4],
     /// xyz = up of `Camera::basis()`, w = 0.
-    prev_own_up: [f32; 4],
-    /// History accumulation parameters.
-    hist: [f32; 4],
+    pub prev_own_up: [f32; 4],
+    /// History accumulation parameters: `[diff_max_len, moments_alpha_min, antilag_k, antilag_len]`.
+    pub hist: [f32; 4],
     /// Specular history parameters.
-    spec: [f32; 4],
+    pub spec: [f32; 4],
     /// Spatial filter parameters.
-    filter: [f32; 4],
+    pub filter: [f32; 4],
     /// Additional spatial filter parameters.
-    filter2: [f32; 4],
+    pub filter2: [f32; 4],
 }
 
 const _: () = assert!(std::mem::size_of::<DenoiseUniforms>() == 160);
@@ -54,6 +95,7 @@ enum ViewRef {
     RawDiff,
     RawSpec,
     SunTerm,
+    HistDiff(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,6 +191,8 @@ struct DenoiseTargets {
     prev_pos_t: TexView,
     prev_ids: TexView,
     prev_norm_mot: TexView,
+    hist_diff: [TexView; 2],
+    moments: [TexView; 2],
     capture: Option<CaptureTargets>,
     dummy_f32: TexView,
 }
@@ -157,6 +201,9 @@ impl DenoiseTargets {
     fn new(device: &wgpu::Device, queue: &wgpu::Queue, size: (u32, u32), capture: bool) -> Self {
         let (w, h) = (size.0.max(1), size.1.max(1));
         let prev_usage = wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING;
+        let hist_usage = wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC;
         let prev_pos_t =
             TexView::new_2d(device, "manifold-denoise-prev-pos-t", w, h, wgpu::TextureFormat::Rgba32Float, prev_usage);
         let prev_ids =
@@ -169,6 +216,14 @@ impl DenoiseTargets {
             wgpu::TextureFormat::Rgba16Float,
             prev_usage,
         );
+        let hist_diff = [
+            TexView::new_2d(device, "manifold-denoise-hist-diff-0", w, h, wgpu::TextureFormat::Rgba16Float, hist_usage),
+            TexView::new_2d(device, "manifold-denoise-hist-diff-1", w, h, wgpu::TextureFormat::Rgba16Float, hist_usage),
+        ];
+        let moments = [
+            TexView::new_2d(device, "manifold-denoise-moments-0", w, h, wgpu::TextureFormat::Rgba16Float, hist_usage),
+            TexView::new_2d(device, "manifold-denoise-moments-1", w, h, wgpu::TextureFormat::Rgba16Float, hist_usage),
+        ];
         let dummy_f32 = TexView::new_2d(
             device,
             "manifold-denoise-dummy",
@@ -189,14 +244,35 @@ impl DenoiseTargets {
             wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
         );
         let capture = capture.then(|| CaptureTargets::new(device, w, h));
-        Self { size: (w, h), prev_pos_t, prev_ids, prev_norm_mot, capture, dummy_f32 }
+        Self { size: (w, h), prev_pos_t, prev_ids, prev_norm_mot, hist_diff, moments, capture, dummy_f32 }
     }
+}
+
+pub(super) struct AccumulateViews<'a> {
+    pub frame_uniforms: &'a wgpu::Buffer,
+    pub denoise_uniforms: &'a wgpu::Buffer,
+    pub env_uniforms: &'a wgpu::Buffer,
+    pub cur_pos_t: &'a wgpu::TextureView,
+    pub cur_ids: &'a wgpu::TextureView,
+    pub cur_norm_mot: &'a wgpu::TextureView,
+    pub prev_pos_t: &'a wgpu::TextureView,
+    pub prev_ids: &'a wgpu::TextureView,
+    pub prev_norm_mot: &'a wgpu::TextureView,
+    pub raw_diff: &'a wgpu::TextureView,
+    pub raw_spec: &'a wgpu::TextureView,
+    pub aux: &'a wgpu::TextureView,
+    pub sun_term: &'a wgpu::TextureView,
+    pub hist_diff: &'a wgpu::TextureView,
+    pub hist_moments: &'a wgpu::TextureView,
+    pub hist_spec: &'a wgpu::TextureView,
+    pub albedo_rough: &'a wgpu::TextureView,
 }
 
 struct DenoisePipelines {
     uniforms_buf: wgpu::Buffer,
     reproject_bgl: wgpu::BindGroupLayout,
     capture: wgpu::RenderPipeline,
+    accumulate: wgpu::RenderPipeline,
 }
 
 pub(crate) struct DenoiseModule {
@@ -205,11 +281,76 @@ pub(crate) struct DenoiseModule {
     capture: bool,
     pipelines: Option<DenoisePipelines>,
     choice: ResolveChoice,
+    tuning: DenoiseTuning,
+    hist_read: usize,
+    hist_frame: Option<u32>,
 }
 
 impl DenoiseModule {
     pub(crate) fn new(_device: &wgpu::Device, _queue: &wgpu::Queue) -> Self {
-        Self { targets: None, last: None, capture: false, pipelines: None, choice: ResolveChoice::default() }
+        Self {
+            targets: None,
+            last: None,
+            capture: false,
+            pipelines: None,
+            choice: ResolveChoice::default(),
+            tuning: DenoiseTuning::default(),
+            hist_read: 0,
+            hist_frame: None,
+        }
+    }
+
+    fn build_reproject_bg(&self, device: &wgpu::Device, bind: &AccumulateViews<'_>) -> wgpu::BindGroup {
+        let pipelines = self.pipelines.as_ref().expect("denoise pipelines created");
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("manifold-denoise-reproject-bg"),
+            layout: &pipelines.reproject_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: bind.frame_uniforms.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: bind.denoise_uniforms.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: bind.env_uniforms.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(bind.cur_pos_t) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(bind.cur_ids) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(bind.cur_norm_mot) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(bind.prev_pos_t) },
+                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(bind.prev_ids) },
+                wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(bind.prev_norm_mot) },
+                wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(bind.raw_diff) },
+                wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(bind.raw_spec) },
+                wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(bind.aux) },
+                wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(bind.sun_term) },
+                wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(bind.hist_diff) },
+                wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(bind.hist_moments) },
+                wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(bind.hist_spec) },
+                wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(bind.albedo_rough) },
+            ],
+        })
+    }
+
+    pub(super) fn encode_accumulate(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        bind: &AccumulateViews<'_>,
+        out: [&wgpu::TextureView; 2],
+        size: (u32, u32),
+    ) {
+        let pipelines = self.pipelines.as_ref().expect("denoise pipelines created");
+        let bg = self.build_reproject_bg(device, bind);
+        let (rw, rh) = (size.0.max(1), size.1.max(1));
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("manifold-denoise-accumulate"),
+            color_attachments: &[Some(clear_att(out[0])), Some(clear_att(out[1]))],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_viewport(0.0, 0.0, rw as f32, rh as f32, 0.0, 1.0);
+        pass.set_scissor_rect(0, 0, rw, rh);
+        pass.set_pipeline(&pipelines.accumulate);
+        pass.set_bind_group(0, &bg, &[]);
+        pass.draw(0..3, 0..1);
     }
 
     pub(crate) fn encode(&mut self, ctx: &mut PassCtx<'_>) {
@@ -238,6 +379,9 @@ impl DenoiseModule {
             false
         };
 
+        let dbg = ctx.config.debug_view.as_u32();
+        let run_filtered = ctx.config.denoise == Denoise::Filtered && dbg != 10 && dbg != 11;
+
         let history_allowed = !ctx.scene_reset
             && !reallocated
             && self.last.is_some_and(|l| {
@@ -245,6 +389,8 @@ impl DenoiseModule {
                     && l.render_size == ctx.render_size
                     && l.output_size == ctx.output_size
             });
+        let history_valid =
+            run_filtered && history_allowed && self.hist_frame.is_some_and(|f| f.wrapping_add(1) == ctx.frame_index);
 
         let (prev_rw, prev_rh) = if history_allowed {
             let l = self.last.unwrap();
@@ -269,14 +415,20 @@ impl DenoiseModule {
             ([0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4], 0)
         };
 
+        let flags_x = u32::from(history_allowed) | (u32::from(history_valid) << 1);
         let uniforms = DenoiseUniforms {
             sizes: [rw as f32, rh as f32, prev_rw as f32, prev_rh as f32],
-            flags: [u32::from(history_allowed), 0, prev_mir, u32::from(self.capture)],
+            flags: [flags_x, 0, prev_mir, u32::from(self.capture)],
             prev_own_pos_tan,
             prev_own_fwd_aspect,
             prev_own_right,
             prev_own_up,
-            hist: [0.0; 4],
+            hist: [
+                self.tuning.diff_max_len,
+                self.tuning.moments_alpha_min,
+                self.tuning.antilag_k,
+                self.tuning.antilag_len,
+            ],
             spec: [0.0; 4],
             filter: [0.0; 4],
             filter2: [0.0; 4],
@@ -284,69 +436,40 @@ impl DenoiseModule {
         ctx.queue.write_buffer(&pipelines.uniforms_buf, 0, bytemuck::bytes_of(&uniforms));
 
         let targets = self.targets.as_ref().unwrap();
+        let read_idx = self.hist_read;
+        let write_idx = 1 - read_idx;
+        let bind = AccumulateViews {
+            frame_uniforms: ctx.uniforms,
+            denoise_uniforms: &pipelines.uniforms_buf,
+            env_uniforms: ctx.env.buffer(),
+            cur_pos_t: &ctx.targets.g_pos_t_view,
+            cur_ids: &ctx.targets.g_ids_view,
+            cur_norm_mot: &ctx.targets.g_norm_mot_view,
+            prev_pos_t: &targets.prev_pos_t.view,
+            prev_ids: &targets.prev_ids.view,
+            prev_norm_mot: &targets.prev_norm_mot.view,
+            raw_diff: &ctx.targets.diff_irrad_view,
+            raw_spec: &ctx.targets.spec_em_view,
+            aux: &pt.aux_view,
+            sun_term: &pt.sun_term_view,
+            hist_diff: &targets.hist_diff[read_idx].view,
+            hist_moments: &targets.moments[read_idx].view,
+            hist_spec: &targets.dummy_f32.view,
+            albedo_rough: &ctx.targets.albedo_rough_view,
+        };
+
+        if run_filtered {
+            self.encode_accumulate(
+                ctx.device,
+                ctx.encoder,
+                &bind,
+                [&targets.hist_diff[write_idx].view, &targets.moments[write_idx].view],
+                (rw, rh),
+            );
+        }
+
         if let Some(cap) = targets.capture.as_ref() {
-            let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("manifold-denoise-reproject-bg"),
-                layout: &pipelines.reproject_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: ctx.uniforms.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: pipelines.uniforms_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: ctx.env.buffer().as_entire_binding() },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(&ctx.targets.g_pos_t_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::TextureView(&ctx.targets.g_ids_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: wgpu::BindingResource::TextureView(&ctx.targets.g_norm_mot_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 6,
-                        resource: wgpu::BindingResource::TextureView(&targets.prev_pos_t.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 7,
-                        resource: wgpu::BindingResource::TextureView(&targets.prev_ids.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 8,
-                        resource: wgpu::BindingResource::TextureView(&targets.prev_norm_mot.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 9,
-                        resource: wgpu::BindingResource::TextureView(&ctx.targets.diff_irrad_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 10,
-                        resource: wgpu::BindingResource::TextureView(&ctx.targets.spec_em_view),
-                    },
-                    wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(&pt.aux_view) },
-                    wgpu::BindGroupEntry {
-                        binding: 12,
-                        resource: wgpu::BindingResource::TextureView(&pt.sun_term_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 13,
-                        resource: wgpu::BindingResource::TextureView(&targets.dummy_f32.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 14,
-                        resource: wgpu::BindingResource::TextureView(&targets.dummy_f32.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 15,
-                        resource: wgpu::BindingResource::TextureView(&targets.dummy_f32.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 16,
-                        resource: wgpu::BindingResource::TextureView(&ctx.targets.albedo_rough_view),
-                    },
-                ],
-            });
+            let bg = self.build_reproject_bg(ctx.device, &bind);
             let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("manifold-denoise-capture"),
                 color_attachments: &[
@@ -388,6 +511,13 @@ impl DenoiseModule {
         copy_tex(ctx.encoder, &ctx.targets.g_ids, &targets.prev_ids.tex);
         copy_tex(ctx.encoder, &ctx.targets.g_norm_mot, &targets.prev_norm_mot.tex);
 
+        if run_filtered {
+            self.choice =
+                ResolveChoice { diff: ViewRef::HistDiff(write_idx), spec: ViewRef::RawSpec, vis: ViewRef::SunTerm };
+            self.hist_read = write_idx;
+            self.hist_frame = Some(ctx.frame_index);
+        }
+
         self.last = Some(LastFrame {
             frame_index: ctx.frame_index,
             camera: ctx.camera,
@@ -405,6 +535,7 @@ impl DenoiseModule {
             ViewRef::RawDiff => &targets.diff_irrad_view,
             ViewRef::RawSpec => &targets.spec_em_view,
             ViewRef::SunTerm => &physical.sun_term_view,
+            ViewRef::HistDiff(i) => &self.targets.as_ref().expect("denoise targets allocated").hist_diff[i].view,
         };
         DenoiseViews {
             diffuse: pick(self.choice.diff),
@@ -491,9 +622,33 @@ impl DenoiseModule {
             multiview_mask: None,
             cache: None,
         });
+        let accumulate = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("manifold-denoise-accumulate-pipe"),
+            layout: Some(&reproj_pl),
+            vertex: wgpu::VertexState {
+                module: &sm,
+                entry_point: Some("vs_dn_fullscreen"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &sm,
+                entry_point: Some("fs_dn_accumulate"),
+                compilation_options: Default::default(),
+                targets: &[
+                    Some(color_target(wgpu::TextureFormat::Rgba16Float)),
+                    Some(color_target(wgpu::TextureFormat::Rgba16Float)),
+                ],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
 
         let pipeline_ms = (Instant::now() - t_naga_end).as_secs_f64() * 1000.0;
-        self.pipelines = Some(DenoisePipelines { uniforms_buf, reproject_bgl, capture });
+        self.pipelines = Some(DenoisePipelines { uniforms_buf, reproject_bgl, capture, accumulate });
         (naga_ms, pipeline_ms)
     }
 
@@ -508,6 +663,10 @@ impl DenoiseModule {
             out.push(("manifold-denoise-prev-pos-t", texture_bytes(&t.prev_pos_t.tex)));
             out.push(("manifold-denoise-prev-ids", texture_bytes(&t.prev_ids.tex)));
             out.push(("manifold-denoise-prev-norm-mot", texture_bytes(&t.prev_norm_mot.tex)));
+            out.push(("manifold-denoise-hist-diff-0", texture_bytes(&t.hist_diff[0].tex)));
+            out.push(("manifold-denoise-hist-diff-1", texture_bytes(&t.hist_diff[1].tex)));
+            out.push(("manifold-denoise-moments-0", texture_bytes(&t.moments[0].tex)));
+            out.push(("manifold-denoise-moments-1", texture_bytes(&t.moments[1].tex)));
             out.push(("manifold-denoise-dummy", texture_bytes(&t.dummy_f32.tex)));
             if let Some(c) = t.capture.as_ref() {
                 out.push(("manifold-denoise-capture-reproj", texture_bytes(&c.reproj.tex)));
@@ -534,6 +693,11 @@ pub struct DenoiseReadback {
     pub raw_diff: Option<Vec<[f32; 4]>>,
     /// Capture on: raw `spec` (rgb) with `spec.a` (reflection hit distance) in a.
     pub raw_spec: Option<Vec<[f32; 4]>>,
+    /// The accumulated diffuse written this frame: rgb pre-exposed, a = history length (frames).
+    pub history_diff: Option<Vec<[f32; 4]>>,
+    /// x, y = first and second moment of diffuse luminance; z = mean sun visibility (`-1` = none
+    /// yet); w = second moment of the visibility.
+    pub moments: Option<Vec<[f32; 4]>>,
 }
 
 fn decode_rgba32f(raw: &[u8]) -> Vec<[f32; 4]> {
@@ -541,7 +705,7 @@ fn decode_rgba32f(raw: &[u8]) -> Vec<[f32; 4]> {
     raw.as_chunks::<16>().0.iter().map(|px| [f32_at(px, 0), f32_at(px, 4), f32_at(px, 8), f32_at(px, 12)]).collect()
 }
 
-fn decode_rgba16f(raw: &[u8]) -> Vec<[f32; 4]> {
+pub(super) fn decode_rgba16f(raw: &[u8]) -> Vec<[f32; 4]> {
     let f16_at = |b: &[u8], o: usize| f16_to_f32(u16::from_le_bytes(b[o..o + 2].try_into().unwrap()));
     raw.as_chunks::<8>().0.iter().map(|px| [f16_at(px, 0), f16_at(px, 2), f16_at(px, 4), f16_at(px, 6)]).collect()
 }
@@ -557,6 +721,31 @@ impl Renderer {
         if !on && let Some(t) = self.denoise.targets.as_mut() {
             t.capture = None;
         }
+    }
+
+    /// Update the physical denoiser's runtime tuning parameters, clamping out-of-range values and
+    /// keeping the previous value on non-finite inputs.
+    #[doc(hidden)]
+    pub fn set_denoise_tuning(&mut self, tuning: DenoiseTuning) {
+        let cur = self.denoise.tuning;
+        let diff_max_len = sanitize_tuning_f32("diff_max_len", tuning.diff_max_len, cur.diff_max_len, 1.0, 255.0);
+        let moments_alpha_min =
+            sanitize_tuning_f32("moments_alpha_min", tuning.moments_alpha_min, cur.moments_alpha_min, 0.01, 1.0);
+        let antilag_k = sanitize_tuning_f32("antilag_k", tuning.antilag_k, cur.antilag_k, 0.0, 100.0);
+        let antilag_len = sanitize_tuning_f32(
+            "antilag_len",
+            tuning.antilag_len,
+            cur.antilag_len.min(diff_max_len),
+            1.0,
+            diff_max_len,
+        );
+        self.denoise.tuning = DenoiseTuning { diff_max_len, moments_alpha_min, antilag_k, antilag_len };
+    }
+
+    /// Current runtime tuning parameters of the physical denoiser.
+    #[doc(hidden)]
+    pub fn denoise_tuning(&self) -> DenoiseTuning {
+        self.denoise.tuning
     }
 
     /// The denoiser's per-pixel state after the last physical frame, at traced size, row-major.
@@ -577,21 +766,19 @@ impl Renderer {
             ),
             None => (None, None, None),
         };
-        Some(DenoiseReadback { width: w, height: h, reprojection, raw_diff, raw_spec })
+        let (history_diff, moments) = if self.denoise.hist_frame == Some(last.frame_index) {
+            let idx = self.denoise.hist_read;
+            (
+                Some(decode_rgba16f(&read_texture(device, queue, &targets.hist_diff[idx].tex, w, h, 8))),
+                Some(decode_rgba16f(&read_texture(device, queue, &targets.moments[idx].tex, w, h, 8))),
+            )
+        } else {
+            (None, None)
+        };
+        Some(DenoiseReadback { width: w, height: h, reprojection, raw_diff, raw_spec, history_diff, moments })
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::mem::{offset_of, size_of};
-
-    #[test]
-    fn denoise_uniforms_layout() {
-        assert_eq!(size_of::<DenoiseUniforms>(), 160);
-        assert_eq!(offset_of!(DenoiseUniforms, flags), 16);
-        assert_eq!(offset_of!(DenoiseUniforms, prev_own_pos_tan), 32);
-        assert_eq!(offset_of!(DenoiseUniforms, hist), 96);
-        assert_eq!(offset_of!(DenoiseUniforms, filter2), 144);
-    }
-}
+#[path = "denoise_tests.rs"]
+mod tests;

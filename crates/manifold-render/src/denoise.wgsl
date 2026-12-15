@@ -52,6 +52,31 @@ const DN_NORMAL_COS: f32 = 0.9;
 const DN_PLANE_TOL_PX: f32 = 2.0;
 const DN_PLANE_TOL_ABS: f32 = 0.002;
 const DN_MIN_WEIGHT: f32 = 1.0e-3;
+const DN_LUMA: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
+const DN_F16_MAX: f32 = 65000.0;
+const DN_MOMENT_LUMA_MAX: f32 = 250.0;
+const DN_ANTILAG_REL: f32 = 0.1;
+const DN_ANTILAG_RESET_RATIO: f32 = 3.0;
+
+fn dn_finite(x: f32) -> bool {
+  return (bitcast<u32>(x) & 0x7F800000u) != 0x7F800000u;
+}
+
+fn dn_finite3(v: vec3<f32>) -> bool {
+  return dn_finite(v.x) && dn_finite(v.y) && dn_finite(v.z);
+}
+
+fn dn_alpha_bits(a: f32) -> u32 {
+  return select(0u, u32(clamp(round(a), 0.0, 2047.0)), dn_finite(a));
+}
+
+fn dn_diff_indirect_valid(a: f32) -> bool {
+  return ((dn_alpha_bits(a) >> 10u) & 1u) != 0u;
+}
+
+fn dn_aux_direct_valid(a: f32) -> bool {
+  return (dn_alpha_bits(a) & 1u) != 0u;
+}
 
 fn dn_oct_decode(p: vec2<f32>) -> vec3<f32> {
   let nz = 1.0 - abs(p.x) - abs(p.y);
@@ -347,5 +372,195 @@ fn fs_dn_capture(@builtin(position) frag: vec4<f32>) -> DnCaptureOut {
   out.reproj = vec4<f32>(r.prev_px, w_sum, mask_f);
   out.raw_diff = vec4<f32>(raw_diff.rgb, sun_term.a);
   out.raw_spec = raw_spec;
+  return out;
+}
+
+struct DnAccumOut {
+  @location(0) hist_diff: vec4<f32>,
+  @location(1) moments: vec4<f32>,
+}
+
+@fragment
+fn fs_dn_accumulate(@builtin(position) frag: vec4<f32>) -> DnAccumOut {
+  let ip = vec2<i32>(frag.xy);
+  let s = dn_current_surface(ip);
+  var out: DnAccumOut;
+  if (!s.lit) {
+    out.hist_diff = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    out.moments = vec4<f32>(0.0, 0.0, -1.0, 0.0);
+    return out;
+  }
+
+  let c = textureLoad(t_raw_diff, ip, 0);
+  let aux = textureLoad(t_aux, ip, 0);
+  let sun = textureLoad(t_sun_term, ip, 0);
+  let diff_ok = dn_finite3(c.rgb) && dn_diff_indirect_valid(c.a) && dn_aux_direct_valid(aux.a);
+  let vis = sun.a;
+  let vis_ok = dn_finite(vis) && vis >= 0.0;
+  let luma = select(0.0, clamp(dot(c.rgb, DN_LUMA), 0.0, DN_MOMENT_LUMA_MAX), diff_ok);
+
+  var h = vec4<f32>(0.0);
+  var m = vec4<f32>(0.0, 0.0, -1.0, 0.0);
+  var hist_len = 0.0;
+  var hist_vis_known = false;
+
+  if ((dn.flags.x & 2u) != 0u) {
+    let r = dn_reproject(ip, s, s.x);
+    if (r.ok) {
+      let ws = dot(r.w, vec4<f32>(1.0));
+      var h_acc = vec4<f32>(0.0);
+      var m_xy_acc = vec2<f32>(0.0);
+      var m_zw_acc = vec2<f32>(0.0);
+      var wv = 0.0;
+      for (var k: u32 = 0u; k < 4u; k = k + 1u) {
+        var wk = r.w.x;
+        if (k == 1u) {
+          wk = r.w.y;
+        } else if (k == 2u) {
+          wk = r.w.z;
+        } else if (k == 3u) {
+          wk = r.w.w;
+        }
+        if (wk <= 0.0) {
+          continue;
+        }
+        let q = r.base + vec2<i32>(i32(k & 1u), i32((k >> 1u) & 1u));
+        let hd = textureLoad(t_hist_diff, q, 0);
+        let hm = textureLoad(t_hist_moments, q, 0);
+        h_acc = h_acc + hd * wk;
+        m_xy_acc = m_xy_acc + hm.xy * wk;
+        if (dn_finite(hm.z) && hm.z >= 0.0 && dn_finite(hm.w)) {
+          m_zw_acc = m_zw_acc + hm.zw * wk;
+          wv = wv + wk;
+        }
+      }
+      let h_avg = h_acc / ws;
+      let m_xy_avg = m_xy_acc / ws;
+      let e_raw = dn_env.exposure.w;
+      let e = select(1.0, e_raw, dn_finite(e_raw) && (e_raw > 0.0));
+      let h_rgb = h_avg.rgb * e;
+      let m_x = m_xy_avg.x * e;
+      let m_y = m_xy_avg.y * (e * e);
+      if (dn_finite3(h_rgb) && dn_finite(h_avg.a) && dn_finite(m_x) && dn_finite(m_y)) {
+        h = vec4<f32>(h_rgb, max(h_avg.a, 0.0));
+        hist_len = h.a;
+        m.x = m_x;
+        m.y = m_y;
+        if (wv >= DN_MIN_WEIGHT) {
+          m.z = m_zw_acc.x / wv;
+          m.w = m_zw_acc.y / wv;
+          hist_vis_known = true;
+        }
+      }
+    }
+  }
+
+  if (hist_len > 0.0 && dn.hist.z > 0.0) {
+    let cur_w = i32(dn.sizes.x);
+    let cur_h = i32(dn.sizes.y);
+    var n_d = 0.0;
+    var sum_l = 0.0;
+    var sum_l2 = 0.0;
+    var n_v = 0.0;
+    var sum_v = 0.0;
+    var sum_v2 = 0.0;
+
+    for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
+      for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
+        let np = ip + vec2<i32>(dx, dy);
+        if (np.x < 0 || np.y < 0 || np.x >= cur_w || np.y >= cur_h) {
+          continue;
+        }
+        let n_ids = textureLoad(t_cur_ids, np, 0);
+        if (!dn_is_lit_surface(n_ids.y & 0xFu)) {
+          continue;
+        }
+        let n_diff = textureLoad(t_raw_diff, np, 0);
+        let n_aux = textureLoad(t_aux, np, 0);
+        if (dn_finite3(n_diff.rgb) && dn_diff_indirect_valid(n_diff.a) && dn_aux_direct_valid(n_aux.a)) {
+          let nl = clamp(dot(n_diff.rgb, DN_LUMA), 0.0, DN_MOMENT_LUMA_MAX);
+          sum_l = sum_l + nl;
+          sum_l2 = sum_l2 + nl * nl;
+          n_d = n_d + 1.0;
+        }
+        let n_sun = textureLoad(t_sun_term, np, 0);
+        if (dn_finite(n_sun.a) && n_sun.a >= 0.0) {
+          let nv = n_sun.a;
+          sum_v = sum_v + nv;
+          sum_v2 = sum_v2 + nv * nv;
+          n_v = n_v + 1.0;
+        }
+      }
+    }
+
+    let lh = max(dot(h.rgb, DN_LUMA), 0.0);
+    let sd_h = sqrt(max(m.y - m.x * m.x, 0.0));
+    var mu = 0.0;
+    var fired_d = false;
+    if (n_d > 0.0) {
+      mu = sum_l / n_d;
+      let sd = sqrt(max(sum_l2 / n_d - mu * mu, 0.0));
+      fired_d = abs(lh - mu) > dn.hist.z * (sd + sd_h) + DN_ANTILAG_REL * max(mu, lh);
+    }
+    var fired_v = false;
+    if (hist_vis_known && n_v > 0.0) {
+      let mu_v = sum_v / n_v;
+      let sd_v = sqrt(max(sum_v2 / n_v - mu_v * mu_v, 0.0));
+      let sd_vh = sqrt(max(m.w - m.z * m.z, 0.0));
+      fired_v = abs(m.z - mu_v) > dn.hist.z * (sd_v + sd_vh) + DN_ANTILAG_REL;
+    }
+    if (fired_d || fired_v) {
+      hist_len = min(hist_len, dn.hist.w);
+    }
+    if (fired_d && max(lh, mu) > DN_ANTILAG_RESET_RATIO * min(lh, mu)) {
+      hist_len = 0.0;
+      hist_vis_known = false;
+    }
+  }
+
+  var out_rgb = vec3<f32>(0.0);
+  var out_len = 0.0;
+  var out_mx = 0.0;
+  var out_my = 0.0;
+  if (diff_ok) {
+    out_len = min(hist_len + 1.0, dn.hist.x);
+    let a = 1.0 / out_len;
+    let fresh = hist_len == 0.0;
+    out_rgb = select(mix(h.rgb, c.rgb, a), c.rgb, fresh);
+    let am = max(a, dn.hist.y);
+    let cur_m = vec2<f32>(luma, luma * luma);
+    let blended_m = select(mix(m.xy, cur_m, am), cur_m, fresh);
+    out_mx = blended_m.x;
+    out_my = blended_m.y;
+  } else if (hist_len > 0.0) {
+    out_rgb = h.rgb;
+    out_len = hist_len;
+    out_mx = m.x;
+    out_my = m.y;
+  } else {
+    out_rgb = select(c.rgb, vec3<f32>(0.0), !dn_finite3(c.rgb));
+    out_len = 0.0;
+    out_mx = 0.0;
+    out_my = 0.0;
+  }
+
+  var out_mz = -1.0;
+  var out_mw = 0.0;
+  if (vis_ok) {
+    if (hist_vis_known) {
+      let av = 1.0 / min(hist_len + 1.0, dn.hist.x);
+      out_mz = mix(m.z, vis, av);
+      out_mw = mix(m.w, vis * vis, max(av, dn.hist.y));
+    } else {
+      out_mz = vis;
+      out_mw = vis * vis;
+    }
+  } else if (hist_vis_known) {
+    out_mz = m.z;
+    out_mw = m.w;
+  }
+
+  out.hist_diff = vec4<f32>(clamp(out_rgb, vec3<f32>(0.0), vec3<f32>(DN_F16_MAX)), out_len);
+  out.moments = vec4<f32>(out_mx, min(out_my, DN_F16_MAX), out_mz, out_mw);
   return out;
 }
