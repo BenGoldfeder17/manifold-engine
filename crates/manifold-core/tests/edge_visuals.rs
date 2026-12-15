@@ -44,7 +44,7 @@ fn worlds_without_edge_visuals_pack_to_the_same_bytes_as_before() {
         let old: Vec<u8> = cells.iter().flat_map(|c| bytemuck::bytes_of(c)[..192].to_vec()).collect();
         let got = fnv(&old);
         assert_eq!(got, want, "{name}: packed bytes changed (0x{got:016x})");
-        assert!(cells.iter().all(|c| c.floor[3] == 0.0 && c.ceil[3] == 0.0 && c.floor_blend == [0; 4]));
+        assert!(cells.iter().all(|c| c.floor[3] == 0.0 && c.ceil[3] == 0.0 && c.floor_blend[..3] == [0; 3]));
     }
 }
 

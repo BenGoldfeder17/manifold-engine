@@ -227,6 +227,9 @@ pub struct Cell {
     /// only: physics and footsteps use `floor_mat`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub floor_blend: Option<FloorBlend>,
+    /// Where this cell sits in its patch's continuous texture space (filled by `WorldBuilder::grid`).
+    #[serde(default, skip_serializing_if = "UvOrigin::is_zero")]
+    pub uv_origin: UvOrigin,
     pub ceil_mat: u8,
     pub wall_mat: u8,
     /// Bitmask for corners `0=SE, 1=NE, 2=NW, 3=SW`.
@@ -248,6 +251,7 @@ impl Default for Cell {
             ceil: Plane::flat(CEIL),
             floor_mat: mat::CONCRETE,
             floor_blend: None,
+            uv_origin: UvOrigin::ZERO,
             ceil_mat: mat::CEIL_TILE,
             wall_mat: mat::PLASTER,
             pillars: 0,
@@ -293,6 +297,84 @@ impl FloorBlend {
             return Err(format!("floor blend: width {} is outside 0..=0.5 cells", self.width));
         }
         Ok(())
+    }
+}
+
+/// Where a cell sits in its patch's continuous texture space ([`Cell::uv_origin`]). The
+/// texture-space point of the cell-local floor point `p` (cells) is `(x, y) + M p`, where `M`
+/// mirrors `p.x` when `mirror` is set and then turns by `turn` quarter turns counter-clockwise.
+/// `x` and `y` are kept modulo 256. Filled by [`crate::builder::WorldBuilder::grid`]; join patches
+/// with `set_uv_origin` / `match_uv_origin`. Used only by material overrides that opt in to world
+/// coordinates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct UvOrigin {
+    pub x: u8,
+    pub y: u8,
+    /// Quarter turns counter-clockwise, `0..=3` (packed modulo 4).
+    #[serde(default)]
+    pub turn: u8,
+    #[serde(default)]
+    pub mirror: bool,
+}
+
+impl UvOrigin {
+    pub const ZERO: UvOrigin = UvOrigin { x: 0, y: 0, turn: 0, mirror: false };
+
+    pub fn is_zero(&self) -> bool {
+        *self == Self::ZERO
+    }
+
+    /// `Err` when `turn > 3`.
+    pub fn check(&self) -> Result<(), String> {
+        if self.turn > 3 {
+            return Err(format!("uv_origin: turn {} is outside 0..=3", self.turn));
+        }
+        Ok(())
+    }
+
+    /// Integer rows of `M` (`[[m00, m01], [m10, m11]]`, entries `-1`, `0`, or `1`).
+    pub(crate) fn matrix_i32(&self) -> [[i32; 2]; 2] {
+        let s = if self.mirror { -1 } else { 1 };
+        match self.turn & 3 {
+            0 => [[s, 0], [0, 1]],
+            1 => [[0, -1], [s, 0]],
+            2 => [[-s, 0], [0, -1]],
+            _ => [[0, 1], [-s, 0]],
+        }
+    }
+
+    /// `M` as rows `[[m00, m01], [m10, m11]]` (entries `0` or `+-1`).
+    pub fn matrix(&self) -> [[f32; 2]; 2] {
+        let m = self.matrix_i32();
+        [[m[0][0] as f32, m[0][1] as f32], [m[1][0] as f32, m[1][1] as f32]]
+    }
+
+    /// Texture-space point of cell-local `p`: `(x, y) + M p` (CPU twin of WGSL `cell_world_uv`).
+    pub fn apply(&self, p: [f32; 2]) -> [f32; 2] {
+        let m = self.matrix();
+        [
+            self.x as f32 + m[0][0] * p[0] + m[0][1] * p[1],
+            self.y as f32 + m[1][0] * p[0] + m[1][1] * p[1],
+        ]
+    }
+
+    /// The origin whose matrix is `m` (a signed permutation; `None` otherwise) and whose corner
+    /// point is `corner` (any integers; reduced modulo 256 with `rem_euclid`).
+    pub fn from_parts(corner: [i32; 2], m: [[i32; 2]; 2]) -> Option<UvOrigin> {
+        let det = m[0][0].checked_mul(m[1][1])?.checked_sub(m[0][1].checked_mul(m[1][0])?)?;
+        if det.abs() != 1 {
+            return None;
+        }
+        let mirror = det < 0;
+        let r = if mirror { [[-m[0][0], m[0][1]], [-m[1][0], m[1][1]]] } else { m };
+        let turn = match r {
+            [[1, 0], [0, 1]] => 0,
+            [[0, -1], [1, 0]] => 1,
+            [[-1, 0], [0, -1]] => 2,
+            [[0, 1], [-1, 0]] => 3,
+            _ => return None,
+        };
+        Some(UvOrigin { x: corner[0].rem_euclid(256) as u8, y: corner[1].rem_euclid(256) as u8, turn, mirror })
     }
 }
 

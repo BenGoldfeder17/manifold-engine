@@ -1,9 +1,12 @@
 //! Ergonomic builders for both Euclidean rooms/arenas and Non-Euclidean portal manifolds.
 
 use crate::consts::{CEIL, mat};
-use crate::rng::Rng;
-use crate::topo::vertex_ring;
-use crate::world::{Cell, CellId, Edge, EdgeKind, LevelMeta, Light, NO_CELL, Plane, Pose, World};
+use crate::rng::{Rng, hash2};
+use crate::topo::{vertex_ring, xf_of};
+use crate::world::{Cell, CellId, Edge, EdgeKind, LevelMeta, Light, NO_CELL, Plane, Pose, UvOrigin, World};
+
+/// Salt of the per-patch texture-space offset; changing it moves every patch's images.
+pub const UV_PATCH_SALT: u32 = 0x5556_4F52;
 
 #[derive(Clone, Debug, Default)]
 pub struct WorldBuilder {
@@ -156,6 +159,14 @@ impl WorldBuilder {
                 if y + 1 < h {
                     self.link(patch.at(x, y), 1, patch.at(x, y + 1), 3, EdgeKind::Open);
                 }
+            }
+        }
+        let uv_hash = hash2(base, UV_PATCH_SALT);
+        let (ox, oy) = (uv_hash & 0xFF, (uv_hash >> 8) & 0xFF);
+        for y in 0..h {
+            for x in 0..w {
+                self.cells[patch.at(x, y) as usize].uv_origin =
+                    UvOrigin { x: ((ox + x) & 0xFF) as u8, y: ((oy + y) & 0xFF) as u8, turn: 0, mirror: false };
             }
         }
         patch
@@ -452,6 +463,91 @@ impl WorldBuilder {
             }
         }
         changed
+    }
+
+    /// Lay `patch`'s cells in texture space with its corner cell `(0, 0)` at `origin`: cell `(x, y)`
+    /// gets corner `(origin.x, origin.y) + M (x, y)` (modulo 256) and the same turn and mirror.
+    /// `Err` for `origin.turn > 3` or a patch outside this builder; nothing changes then.
+    pub fn set_uv_origin(&mut self, patch: &Patch, origin: UvOrigin) -> Result<(), String> {
+        origin.check()?;
+        let (w, h) = (patch.w as usize, patch.h as usize);
+        if patch.base as usize + w * h > self.cells.len() {
+            return Err(format!(
+                "set_uv_origin: the {}x{} patch from cell {} reaches past the builder's {} cells",
+                patch.w,
+                patch.h,
+                patch.base,
+                self.cells.len()
+            ));
+        }
+        let m = origin.matrix_i32();
+        for y in 0..patch.h {
+            for x in 0..patch.w {
+                let cx = origin.x as i32 + m[0][0] * x as i32 + m[0][1] * y as i32;
+                let cy = origin.y as i32 + m[1][0] * x as i32 + m[1][1] * y as i32;
+                self.cells[patch.at(x, y) as usize].uv_origin = UvOrigin {
+                    x: cx.rem_euclid(256) as u8,
+                    y: cy.rem_euclid(256) as u8,
+                    turn: origin.turn,
+                    mirror: origin.mirror,
+                };
+            }
+        }
+        Ok(())
+    }
+
+    /// Make `patch` continue the texture space of cell `from` across its edge `edge`, whose
+    /// neighbour must be a cell of `patch`: every cell of `patch` gets the origin, turn and mirror
+    /// under which texture coordinates are continuous across that link (through its turn and
+    /// mirror). `Err` when the edge is not linked or its neighbour is not in `patch`.
+    pub fn match_uv_origin(&mut self, from: CellId, edge: u8, patch: &Patch) -> Result<(), String> {
+        if edge >= 4 {
+            return Err(format!("match_uv_origin: edge {edge} is outside 0..4"));
+        }
+        let Some(from_cell) = self.cells.get(from as usize) else {
+            return Err(format!("match_uv_origin: cell {from} is out of range ({} cells)", self.cells.len()));
+        };
+        let e = from_cell.edges[edge as usize];
+        if !e.linked() {
+            return Err(format!("match_uv_origin: cell {from} edge {edge} is not linked"));
+        }
+        if !patch.contains(e.to) {
+            return Err(format!(
+                "match_uv_origin: neighbour {} of cell {from} edge {edge} is not in patch {} ({}x{})",
+                e.to, patch.base, patch.w, patch.h
+            ));
+        }
+        let x = xf_of(edge, &e);
+        let y = x.inverse();
+        let o_f = from_cell.uv_origin;
+        let mf = o_f.matrix();
+        let mn = [
+            [
+                mf[0][0] * y.m[0][0] + mf[0][1] * y.m[1][0],
+                mf[0][0] * y.m[0][1] + mf[0][1] * y.m[1][1],
+            ],
+            [
+                mf[1][0] * y.m[0][0] + mf[1][1] * y.m[1][0],
+                mf[1][0] * y.m[0][1] + mf[1][1] * y.m[1][1],
+            ],
+        ];
+        let cn = [
+            o_f.x as f32 + mf[0][0] * y.t[0] + mf[0][1] * y.t[1],
+            o_f.y as f32 + mf[1][0] * y.t[0] + mf[1][1] * y.t[1],
+        ];
+        let (tx, ty) = patch.xy(e.to);
+        let c0 = [
+            cn[0] - (mn[0][0] * tx as f32 + mn[0][1] * ty as f32),
+            cn[1] - (mn[1][0] * tx as f32 + mn[1][1] * ty as f32),
+        ];
+        let corner = [c0[0].round() as i32, c0[1].round() as i32];
+        let m_i = [
+            [mn[0][0].round() as i32, mn[0][1].round() as i32],
+            [mn[1][0].round() as i32, mn[1][1].round() as i32],
+        ];
+        let origin = UvOrigin::from_parts(corner, m_i)
+            .ok_or_else(|| format!("match_uv_origin: non-orthogonal link matrix {m_i:?}"))?;
+        self.set_uv_origin(patch, origin)
     }
 
     /// Stitch `len` boundary cells of `pa` (`side_a`) to `pb` (`side_b`).

@@ -31,7 +31,7 @@ fn one_cell(blend: Option<FloorBlend>) -> World {
 fn pack_matches_definition() {
     let bake = LightBake::flat(1, 0.3);
     let plain = pack_cell(&one_cell(None), &bake, 0);
-    assert_eq!(plain.floor_blend, [0; 4], "a cell without a blend packs to zeros");
+    assert_eq!(plain.floor_blend[..3], [0; 3], "a cell without a blend packs to zeros");
     let mut rng = Rng::new(73);
     let mut checked = 0;
     for &angle in &[0.0f32, 0.7, std::f32::consts::FRAC_PI_2, 2.5, -1.2, std::f32::consts::PI] {
@@ -40,14 +40,14 @@ fn pack_matches_definition() {
                 let blend = FloorBlend { mat: mat::GRASS_TURF, angle, offset, width };
                 assert!(blend.check().is_ok(), "{blend:?}");
                 let g = pack_cell(&one_cell(Some(blend)), &bake, 0);
-                // Only the new words change.
+                // Only the blend words (x..z) change; uv_origin in w stays untouched.
                 let mut rest = g;
-                rest.floor_blend = [0; 4];
+                rest.floor_blend[..3].fill(0);
                 assert_eq!(rest, plain, "{blend:?} changed other words of the record");
                 assert_eq!(g.floor_blend[0] & 0xFF, mat::GRASS_TURF as u32);
                 assert_ne!(g.floor_blend[0] & 0x100, 0, "enabled bit");
                 assert_eq!(g.floor_blend[0] & 0xFF00_FE00, 0, "reserved bits of x");
-                assert_eq!(g.floor_blend[3], 0, "reserved w");
+                assert_eq!(g.floor_blend[3], plain.floor_blend[3], "uv_origin w unchanged");
                 for _ in 0..100 {
                     let p = [rng.f32(), rng.f32()];
                     let d = signed_d(&blend, p);
@@ -86,7 +86,7 @@ fn pack_matches_definition() {
     for blend in bad {
         assert!(blend.check().is_err(), "{blend:?} passes check");
         let g = pack_cell(&one_cell(Some(blend)), &bake, 0);
-        assert_eq!(g.floor_blend, [0; 4], "{blend:?} packs to non-zero words");
+        assert_eq!(g.floor_blend[..3], [0; 3], "{blend:?} packs to non-zero words");
         assert_eq!(unpack_floor_blend_t(&g, [0.9, 0.5]), 0.0);
     }
     // `width` may be left out in data; it defaults to a sharp edge.

@@ -19,11 +19,12 @@ pub struct GpuCell {
     pub ambient: [f32; 4],
     pub lights: [[f32; 4]; LIGHTS_PER_CELL],
     pub light_src: [u32; 4],
-    /// The cell's [`crate::world::FloorBlend`], all zero without one (or with one that fails
-    /// its check): `x` bits 0-7 material, bit 8 enabled, bits 16-23 width as
+    /// The cell's [`crate::world::FloorBlend`] in `x..z` (all zero without one or with one that
+    /// fails its check): `x` bits 0-7 material, bit 8 enabled, bits 16-23 width as
     /// `round(width / 0.5 * 255)`; `y` the line normal `(cos angle, sin angle)` as two snorm16
-    /// values (low 16 bits x); `z` the offset's `f32` bits. `w` and bits 9-15 and 24-31 of `x` are
-    /// reserved for later per-cell floor data and written 0.
+    /// values (low 16 bits x); `z` the offset's `f32` bits. `w` = UV origin ([`pack_uv_origin`]:
+    /// bits 0-7 x, 8-15 y, 16-17 turn, 18 mirror, 19-31 zero). Bits 9-15 and 24-31 of `x` are
+    /// reserved and written 0.
     pub floor_blend: [u32; 4],
 }
 
@@ -96,6 +97,7 @@ pub fn pack_cell(world: &World, bake: &LightBake, id: CellId) -> GpuCell {
             0,
         ];
     }
+    g.floor_blend[3] = pack_uv_origin(&c.uv_origin);
     g
 }
 
@@ -131,6 +133,23 @@ pub fn unpack_floor_blend_t(g: &GpuCell, p: [f32; 2]) -> f32 {
         1.0
     } else {
         0.0
+    }
+}
+
+/// `floor_blend.w` of a packed cell: bits 0-7 origin x, 8-15 origin y, 16-17 quarter turn
+/// (`turn & 3`), 18 mirror, 19-31 zero.
+pub fn pack_uv_origin(o: &crate::world::UvOrigin) -> u32 {
+    (o.x as u32) | ((o.y as u32) << 8) | (((o.turn & 3) as u32) << 16) | ((o.mirror as u32) << 18)
+}
+
+/// CPU twin of the WGSL accessors: the origin packed in `g.floor_blend[3]`.
+pub fn unpack_uv_origin(g: &GpuCell) -> crate::world::UvOrigin {
+    let w = g.floor_blend[3];
+    crate::world::UvOrigin {
+        x: (w & 0xFF) as u8,
+        y: ((w >> 8) & 0xFF) as u8,
+        turn: ((w >> 16) & 3) as u8,
+        mirror: ((w >> 18) & 1) != 0,
     }
 }
 

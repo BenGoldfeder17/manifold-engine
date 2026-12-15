@@ -330,6 +330,9 @@ fn cell_floor_blend_t(c: Cell, p: vec2<f32>) -> f32 {
 fn cell_floor_mat_at(c: Cell, p: vec2<f32>) -> u32 {
   return select(cell_floor_mat(c), cell_floor_blend_mat(c), cell_floor_blend_t(c, p) > 0.5);
 }
+fn cell_uv_origin(c: Cell) -> vec2<f32> { return vec2<f32>(f32(c.floor_blend.w & 0xFFu), f32((c.floor_blend.w >> 8u) & 0xFFu)); }
+// Bits 0-1 quarter turns counter-clockwise, bit 2 mirror (x mirrored before turning).
+fn cell_uv_code(c: Cell) -> u32 { return (c.floor_blend.w >> 16u) & 7u; }
 "#;
 
 const TOPO_FNS: &str = r#"
