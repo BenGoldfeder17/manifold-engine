@@ -79,6 +79,7 @@ pub use environment::{
     ENV_ALPHA_PER_TEXEL, ENV_GGX_LEVELS, ENV_MAP_HEIGHT, ENV_MAP_MIPS, ENV_MAP_WIDTH, ENV_PREFILTER_SAMPLES,
     ENV_STORE_TARGET, EnvMapTexture, EnvPrefilter, SUN_REBUILD_ANGLE, SkyFrameInfo, env_sampler,
 };
+pub use exposure::ExposureReadout;
 pub use manifold_upscale::UpscaleTimestamps;
 pub use manifold_upscale::{ActiveUpscaler, GpuVendor, QualityPreset, UpscaleMode};
 pub use memory::{MemoryEntry, MemoryReport, texture_bytes, texture_footprint};
@@ -457,12 +458,24 @@ impl CustomPbrUniform {
     }
 }
 
+pub(crate) const POST_FLAG_DITHER: u32 = 1;
+pub(crate) const POST_FLAG_WHITE_BALANCE: u32 = 2;
+pub(crate) const POST_FLAG_AUTO_EXPOSURE: u32 = 4;
+pub(crate) const POST_FLAG_PHYSICAL_BLOOM: u32 = 8;
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 struct PostUniforms {
     size_time_exp: [f32; 4],
     effects: [f32; 4],
     flags: [f32; 4],
+    /// x = tone mapper (`ToneMapper::as_u32`); y = flag bits (`POST_FLAG_*`); z = dither seed
+    /// (the renderer's frame index); w = 0 (reserved).
+    tone: [u32; 4],
+    /// White-balance matrix rows (xyz; w = 0). Identity rows when the flag is off.
+    wb_row0: [f32; 4],
+    wb_row1: [f32; 4],
+    wb_row2: [f32; 4],
 }
 
 #[repr(C)]
@@ -4098,7 +4111,6 @@ mod tests {
             ("light_profiles", r.light_profiles.memory_entries(), Some(16)),
             ("cell_runs", r.cell_runs.memory_entries(), Some(16)),
             ("denoise", r.denoise.memory_entries(), None),
-            ("exposure", r.exposure.memory_entries(), None),
             ("bloom", r.bloom.memory_entries(), None),
         ];
         for (mod_name, entries, want_bytes) in expected {
@@ -4111,5 +4123,13 @@ mod tests {
                 None => assert!(entries.is_empty(), "{mod_name}: expected empty entries, got {entries:?}"),
             }
         }
+        assert_eq!(
+            r.exposure.memory_entries(),
+            vec![
+                ("manifold-exposure-meter", 2_048),
+                ("manifold-exposure-adapt", 32),
+                ("manifold-exposure-uniforms", 48),
+            ]
+        );
     }
 }

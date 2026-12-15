@@ -16,6 +16,16 @@ struct UpscaleUniforms {
 @group(0) @binding(3) var t_motion: texture_2d<f32>;
 @group(0) @binding(4) var t_history: texture_2d<f32>;
 @group(0) @binding(5) var s_linear: sampler;
+// EnvUniforms.exposure of this frame: x = pre-exposure, w = history scale (this frame's pre-exposure
+// over the previous frame's). (1, 1, 1, 1) in stylised mode.
+@group(0) @binding(6) var<uniform> u_exposure: vec4<f32>;
+
+fn tsr_history_scale() -> f32 {
+  let s = u_exposure.w;
+  let bits = bitcast<u32>(s);
+  let valid = ((bits & 0x7FFFFFFFu) < 0x7F800000u) && ((bits & 0x80000000u) == 0u) && (s > 0.0) && (s < 3.0e38);
+  return select(1.0, clamp(s, 1.0 / 65536.0, 65536.0), valid);
+}
 
 struct VsOut {
   @builtin(position) pos: vec4<f32>,
@@ -173,7 +183,7 @@ fn fs_tsr_accumulate(in: VsOut) -> @location(0) vec4<f32> {
   let box_min = max(mean - gamma * sigma, c_min);
   let box_max = min(mean + gamma * sigma, c_max);
 
-  let hist_rgb = sample_history_catmull_rom(prev_uv, osize);
+  let hist_rgb = sample_history_catmull_rom(prev_uv, osize) * tsr_history_scale();
   let hist_weight_in = textureSampleLevel(t_history, s_linear, prev_uv, 0.0).a;
   let hist_clamped_ycg = clamp(rgb_to_ycocg(hist_rgb), box_min, box_max);
   let hist_clamped = ycocg_to_rgb(hist_clamped_ycg);

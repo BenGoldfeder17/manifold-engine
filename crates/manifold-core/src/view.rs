@@ -532,6 +532,167 @@ pub enum PostProfile {
     HighContrastSciFi,
 }
 
+/// Display transform applied after exposure (`PostEffectsState::tone_mapper`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToneMapper {
+    /// Narkowicz's per-channel ACES fit: the engine's look before tone mappers existed.
+    #[default]
+    AcesFitted,
+    /// AgX (Sobotka), base look: neutral, highlights go to white without hue skew.
+    Agx,
+    /// AgX with the "punchy" look (power 1.35, saturation 1.4).
+    AgxPunchy,
+    /// Khronos PBR Neutral: keeps base colours of PBR materials, hue-preserving highlight roll-off.
+    KhronosNeutral,
+}
+
+impl ToneMapper {
+    pub const ALL: [ToneMapper; 4] = [Self::AcesFitted, Self::Agx, Self::AgxPunchy, Self::KhronosNeutral];
+
+    /// Code read by `post.wgsl` (`TONE_ACES` ..): 0, 1, 2, 3 in the order above.
+    pub fn as_u32(self) -> u32 {
+        match self {
+            Self::AcesFitted => 0,
+            Self::Agx => 1,
+            Self::AgxPunchy => 2,
+            Self::KhronosNeutral => 3,
+        }
+    }
+}
+
+/// How bloom is made (`PostEffectsState::bloom_mode`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BloomMode {
+    /// Quarter-resolution blur of the pixels above a brightness knee, added on top
+    /// (`bloom_intensity` = amount). The engine's look before bloom modes existed.
+    #[default]
+    Legacy,
+    /// Physical shading only: every pixel scatters `bloom_intensity` (0..=1; 0.03-0.05 is lens-like)
+    /// of its light into a long-tailed blur; total light is conserved. Falls back to `Legacy` in
+    /// stylised mode.
+    Physical,
+}
+
+/// Maximum number of mip levels in the physical bloom chain.
+pub const PHYSICAL_BLOOM_LEVELS: u32 = 6;
+
+/// Colour temperature at which white balance is the identity.
+pub const WHITE_BALANCE_NEUTRAL_K: f32 = 6500.0;
+
+const WHITE_BALANCE_IDENTITY: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
+fn default_white_balance_k() -> f32 {
+    WHITE_BALANCE_NEUTRAL_K
+}
+
+fn planckian_uv(t: f64) -> [f64; 2] {
+    let t2 = t * t;
+    let u = (0.860_117_757 + 1.541_182_54e-4 * t + 1.286_412_12e-7 * t2)
+        / (1.0 + 8.424_202_35e-4 * t + 7.081_451_63e-7 * t2);
+    let v = (0.317_398_726 + 4.228_062_45e-5 * t + 4.204_816_91e-8 * t2)
+        / (1.0 - 2.897_418_16e-5 * t + 1.614_560_53e-7 * t2);
+    [u, v]
+}
+
+fn white_balance_source_xy_f64(temperature_k: f32, tint: f32) -> [f64; 2] {
+    let t = if temperature_k.is_finite() { f64::from(temperature_k).clamp(1500.0, 15000.0) } else { 6500.0 };
+    let k = if tint.is_finite() { f64::from(tint).clamp(-1.0, 1.0) } else { 0.0 };
+    const UV_D65: [f64; 2] = [0.197_830, 0.312_220];
+    let uv_t = planckian_uv(t);
+    let uv_6500 = planckian_uv(6500.0);
+    let mut uv = [UV_D65[0] + (uv_t[0] - uv_6500[0]), UV_D65[1] + (uv_t[1] - uv_6500[1])];
+    let uv_hi = planckian_uv(t + 1.0);
+    let uv_lo = planckian_uv(t - 1.0);
+    let du = uv_hi[0] - uv_lo[0];
+    let dv = uv_hi[1] - uv_lo[1];
+    let len = (du * du + dv * dv).sqrt();
+    if len > 0.0 {
+        let mut n = [-dv / len, du / len];
+        if n[1] < 0.0 {
+            n = [-n[0], -n[1]];
+        }
+        uv[0] += k * 0.02 * n[0];
+        uv[1] += k * 0.02 * n[1];
+    }
+    let denom = 2.0 * uv[0] - 8.0 * uv[1] + 4.0;
+    [3.0 * uv[0] / denom, 2.0 * uv[1] / denom]
+}
+
+fn mat3_mul_f64(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    let mut out = [[0.0; 3]; 3];
+    for r in 0..3 {
+        for c in 0..3 {
+            out[r][c] = a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c];
+        }
+    }
+    out
+}
+
+fn mat3_vec_f64(m: [[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
+    [
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+    ]
+}
+
+fn mat3_inv_f64(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    let c00 = m[1][1] * m[2][2] - m[1][2] * m[2][1];
+    let c01 = -(m[1][0] * m[2][2] - m[1][2] * m[2][0]);
+    let c02 = m[1][0] * m[2][1] - m[1][1] * m[2][0];
+    let c10 = -(m[0][1] * m[2][2] - m[0][2] * m[2][1]);
+    let c11 = m[0][0] * m[2][2] - m[0][2] * m[2][0];
+    let c12 = -(m[0][0] * m[2][1] - m[0][1] * m[2][0]);
+    let c20 = m[0][1] * m[1][2] - m[0][2] * m[1][1];
+    let c21 = -(m[0][0] * m[1][2] - m[0][2] * m[1][0]);
+    let c22 = m[0][0] * m[1][1] - m[0][1] * m[1][0];
+    let det = m[0][0] * c00 + m[0][1] * c01 + m[0][2] * c02;
+    [
+        [c00 / det, c10 / det, c20 / det],
+        [c01 / det, c11 / det, c21 / det],
+        [c02 / det, c12 / det, c22 / det],
+    ]
+}
+
+/// Chromaticity (CIE 1931 xy) that [`white_balance_matrix`] maps to D65 white.
+pub fn white_balance_source_xy(temperature_k: f32, tint: f32) -> [f32; 2] {
+    let [x, y] = white_balance_source_xy_f64(temperature_k, tint);
+    [x as f32, y as f32]
+}
+
+/// Row-major 3x3 for linear Rec.709 RGB (`rgb' = M * rgb`). Exactly the identity at (6500, 0) and
+/// for non-finite input; never NaN.
+pub fn white_balance_matrix(temperature_k: f32, tint: f32) -> [[f32; 3]; 3] {
+    if !temperature_k.is_finite() || !tint.is_finite() || (temperature_k == WHITE_BALANCE_NEUTRAL_K && tint == 0.0) {
+        return WHITE_BALANCE_IDENTITY;
+    }
+    let [x, y] = white_balance_source_xy_f64(temperature_k, tint);
+    let xyz_s = [x / y, 1.0, (1.0 - x - y) / y];
+    let xyz_d = [0.950_47, 1.0, 1.088_83];
+    const BRADFORD: [[f64; 3]; 3] = [[0.8951, 0.2664, -0.1614], [-0.7502, 1.7135, 0.0367], [0.0389, -0.0685, 1.0296]];
+    let cone_s = mat3_vec_f64(BRADFORD, xyz_s);
+    let cone_d = mat3_vec_f64(BRADFORD, xyz_d);
+    let diag = [
+        [cone_d[0] / cone_s[0], 0.0, 0.0],
+        [0.0, cone_d[1] / cone_s[1], 0.0],
+        [0.0, 0.0, cone_d[2] / cone_s[2]],
+    ];
+    let cat = mat3_mul_f64(mat3_inv_f64(BRADFORD), mat3_mul_f64(diag, BRADFORD));
+    const RGB_TO_XYZ: [[f64; 3]; 3] = [
+        [0.412_456_4, 0.357_576_1, 0.180_437_5],
+        [0.212_672_9, 0.715_152_2, 0.072_175_0],
+        [0.019_333_9, 0.119_192_0, 0.950_304_1],
+    ];
+    let m = mat3_mul_f64(mat3_inv_f64(RGB_TO_XYZ), mat3_mul_f64(cat, RGB_TO_XYZ));
+    [
+        [m[0][0] as f32, m[0][1] as f32, m[0][2] as f32],
+        [m[1][0] as f32, m[1][1] as f32, m[1][2] as f32],
+        [m[2][0] as f32, m[2][1] as f32, m[2][2] as f32],
+    ]
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum GameStatus {
     Title,
@@ -553,6 +714,174 @@ pub enum ExposureMode {
     Fixed,
     /// Camera exposure value at ISO 100: exposure = 1 / (1.2 * 2^ev100).
     Manual { ev100: f32 },
+    /// Automatic exposure metered on the GPU and adapted over time (physical shading only).
+    Auto(AutoExposure),
+}
+
+/// Automatic exposure (`ExposureMode::Auto`), physical shading only. Every field has a default.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoExposure {
+    /// EV added to the result: +1 doubles image brightness. Applied after the clamp. Default 0.
+    pub compensation_ev: f32,
+    /// Range the metered EV100 is clamped to. Defaults -4 and 16.
+    pub min_ev100: f32,
+    pub max_ev100: f32,
+    /// Adaptation rates in 1/s: per frame, `1 - exp(-dt * speed)` of the gap closes. `speed_up` when
+    /// the scene got brighter (EV100 rising), `speed_down` when darker. Defaults 3 and 1.
+    pub speed_up: f32,
+    pub speed_down: f32,
+    /// Fractions of the metered weight ignored at the dark and bright ends. Defaults 0.10 and 0.95.
+    pub low_cut: f32,
+    pub high_cut: f32,
+}
+
+impl Default for AutoExposure {
+    fn default() -> Self {
+        Self {
+            compensation_ev: 0.0,
+            min_ev100: -4.0,
+            max_ev100: 16.0,
+            speed_up: 3.0,
+            speed_down: 1.0,
+            low_cut: 0.10,
+            high_cut: 0.95,
+        }
+    }
+}
+
+pub const EXPOSURE_METER_TILES: u32 = 16;
+pub const EXPOSURE_METER_SAMPLES: u32 = 8;
+pub const EXPOSURE_HISTOGRAM_BINS: u32 = 64;
+pub const EXPOSURE_LOG2_MIN: f32 = -16.0;
+pub const EXPOSURE_LOG2_MAX: f32 = 24.0;
+
+/// Meter tiles of an image of absolute luminance (cd/m2), row-major `width * height`:
+/// `EXPOSURE_METER_TILES^2` entries `[mean log2 L, weight]`, row-major by tile.
+pub fn exposure_meter_tiles(luminance: &[f32], width: u32, height: u32) -> Vec<[f32; 2]> {
+    let tile_count = (EXPOSURE_METER_TILES * EXPOSURE_METER_TILES) as usize;
+    if width == 0 || height == 0 || luminance.len() < (width as usize).saturating_mul(height as usize) {
+        return vec![[0.0, 0.0]; tile_count];
+    }
+    let lo_l = EXPOSURE_LOG2_MIN.exp2();
+    let hi_l = EXPOSURE_LOG2_MAX.exp2();
+    let mut out = Vec::with_capacity(tile_count);
+    for ty in 0..EXPOSURE_METER_TILES {
+        for tx in 0..EXPOSURE_METER_TILES {
+            let mut sum = 0.0_f32;
+            let mut count = 0u32;
+            for sy in 0..EXPOSURE_METER_SAMPLES {
+                let gy = ty * EXPOSURE_METER_SAMPLES + sy;
+                let py = (((2 * gy + 1) * height) / 256).min(height - 1);
+                for sx in 0..EXPOSURE_METER_SAMPLES {
+                    let gx = tx * EXPOSURE_METER_SAMPLES + sx;
+                    let px = (((2 * gx + 1) * width) / 256).min(width - 1);
+                    let l = luminance[(py * width + px) as usize];
+                    if l.is_nan() {
+                        continue;
+                    }
+                    let m = l.clamp(lo_l, hi_l).log2();
+                    sum += m;
+                    count += 1;
+                }
+            }
+            if count > 0 {
+                let cx = (tx as f32 + 0.5) / EXPOSURE_METER_TILES as f32;
+                let cy = (ty as f32 + 0.5) / EXPOSURE_METER_TILES as f32;
+                let dx = cx - 0.5;
+                let dy = cy - 0.5;
+                let r2 = (dx * dx + dy * dy) / 0.5;
+                out.push([sum / count as f32, 1.0 - 0.5 * r2]);
+            } else {
+                out.push([0.0, 0.0]);
+            }
+        }
+    }
+    out
+}
+
+impl AutoExposure {
+    /// Out-of-range values repaired: non-finite fields take the default; min/max clamped to
+    /// -10..=24 and swapped if reversed; speeds clamped to 0..=100; cuts clamped to 0..=1 and reset to
+    /// (0, 1) unless low < high.
+    pub fn sanitized(self) -> Self {
+        let def = Self::default();
+        let compensation_ev = if self.compensation_ev.is_finite() { self.compensation_ev } else { def.compensation_ev };
+        let mut min_ev100 = if self.min_ev100.is_finite() { self.min_ev100.clamp(-10.0, 24.0) } else { def.min_ev100 };
+        let mut max_ev100 = if self.max_ev100.is_finite() { self.max_ev100.clamp(-10.0, 24.0) } else { def.max_ev100 };
+        if min_ev100 > max_ev100 {
+            std::mem::swap(&mut min_ev100, &mut max_ev100);
+        }
+        let speed_up = if self.speed_up.is_finite() { self.speed_up.clamp(0.0, 100.0) } else { def.speed_up };
+        let speed_down = if self.speed_down.is_finite() { self.speed_down.clamp(0.0, 100.0) } else { def.speed_down };
+        let mut low_cut = if self.low_cut.is_finite() { self.low_cut.clamp(0.0, 1.0) } else { def.low_cut };
+        let mut high_cut = if self.high_cut.is_finite() { self.high_cut.clamp(0.0, 1.0) } else { def.high_cut };
+        if low_cut >= high_cut {
+            low_cut = 0.0;
+            high_cut = 1.0;
+        }
+        Self { compensation_ev, min_ev100, max_ev100, speed_up, speed_down, low_cut, high_cut }
+    }
+
+    /// The EV100 this frame aims for (clamped, compensation applied); `None` if no tile has weight.
+    pub fn target_ev100(&self, tiles: &[[f32; 2]]) -> Option<f32> {
+        let s = self.sanitized();
+        let bins = EXPOSURE_HISTOGRAM_BINS as usize;
+        let mut w_bin = [0.0_f32; EXPOSURE_HISTOGRAM_BINS as usize];
+        let mut s_bin = [0.0_f32; EXPOSURE_HISTOGRAM_BINS as usize];
+        let mut total_w = 0.0_f32;
+        let mut total_s = 0.0_f32;
+        let inv_span = 1.0 / (EXPOSURE_LOG2_MAX - EXPOSURE_LOG2_MIN);
+        for &[m, w] in tiles {
+            if !m.is_finite() || !w.is_finite() || w <= 0.0 {
+                continue;
+            }
+            let b = (((m - EXPOSURE_LOG2_MIN) * inv_span) * EXPOSURE_HISTOGRAM_BINS as f32)
+                .floor()
+                .clamp(0.0, (EXPOSURE_HISTOGRAM_BINS - 1) as f32) as usize;
+            w_bin[b] += w;
+            s_bin[b] += w * m;
+            total_w += w;
+            total_s += w * m;
+        }
+        if total_w <= 0.0 {
+            return None;
+        }
+        let lo = s.low_cut * total_w;
+        let hi = s.high_cut * total_w;
+        let mut cum = 0.0_f32;
+        let mut sum = 0.0_f32;
+        let mut wsum = 0.0_f32;
+        for b in 0..bins {
+            let wb = w_bin[b];
+            if wb <= 0.0 {
+                continue;
+            }
+            let c0 = cum;
+            let c1 = cum + wb;
+            cum = c1;
+            let inc = (c1.min(hi) - c0.max(lo)).max(0.0);
+            if inc > 0.0 {
+                sum += inc * (s_bin[b] / wb);
+                wsum += inc;
+            }
+        }
+        let mean = if wsum > 0.0 { sum / wsum } else { total_s / total_w };
+        Some((mean + 3.0).clamp(s.min_ev100, s.max_ev100) - s.compensation_ev)
+    }
+
+    /// One adaptation step from `prev` toward `target` over `dt` seconds.
+    pub fn adapt(&self, prev_ev100: f32, target_ev100: f32, dt: f32) -> f32 {
+        let s = self.sanitized();
+        if !prev_ev100.is_finite() {
+            return target_ev100;
+        }
+        if !target_ev100.is_finite() || !dt.is_finite() || dt <= 0.0 {
+            return prev_ev100;
+        }
+        let speed = if target_ev100 > prev_ev100 { s.speed_up } else { s.speed_down };
+        prev_ev100 + (target_ev100 - prev_ev100) * (1.0 - (-dt * speed).exp())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -564,10 +893,25 @@ pub struct PostEffectsState {
     #[serde(default)]
     pub exposure_mode: ExposureMode,
     pub bloom_intensity: f32,
+    #[serde(default)]
+    pub bloom_mode: BloomMode,
     pub glitch: f32,
     pub threat: f32,
     pub snow: f32,
     pub vignette: f32,
+    /// Tone curve. Default `AcesFitted` (unchanged look).
+    #[serde(default)]
+    pub tone_mapper: ToneMapper,
+    /// Colour temperature, in kelvin, of the light that should look white (a camera's white-balance
+    /// setting). 6500 = no change; 3200 renders a tungsten-lit room neutral (the image gets cooler).
+    /// Clamped to 1500..=15000 when used.
+    #[serde(default = "default_white_balance_k")]
+    pub white_balance_k: f32,
+    /// Green/magenta correction, -1..=1 (clamped), like a photo editor's tint slider: positive makes the
+    /// image more magenta (it treats the light as greener than the locus, so a green cast is removed),
+    /// negative more green; 1 = a 0.02 Duv shift of the white that is made neutral. 0 = none.
+    #[serde(default)]
+    pub white_balance_tint: f32,
 }
 
 impl Default for PostEffectsState {
@@ -578,10 +922,42 @@ impl Default for PostEffectsState {
             exposure: 1.0,
             exposure_mode: ExposureMode::Fixed,
             bloom_intensity: 0.18,
+            bloom_mode: BloomMode::Legacy,
             glitch: 0.0,
             threat: 0.0,
             snow: 0.0,
             vignette: 0.22,
+            tone_mapper: ToneMapper::AcesFitted,
+            white_balance_k: WHITE_BALANCE_NEUTRAL_K,
+            white_balance_tint: 0.0,
+        }
+    }
+}
+
+impl PostEffectsState {
+    /// Preset for physical shading: AgX, auto exposure, physical bloom at 0.04, no vignette,
+    /// CleanModern profile; everything else default.
+    pub fn photographic() -> Self {
+        Self {
+            tone_mapper: ToneMapper::Agx,
+            exposure_mode: ExposureMode::Auto(AutoExposure::default()),
+            bloom_intensity: 0.04,
+            bloom_mode: BloomMode::Physical,
+            vignette: 0.0,
+            ..Self::default()
+        }
+    }
+
+    /// The white-balance matrix of this state, or `None` when it is the identity
+    /// (`white_balance_k == 6500.0 && white_balance_tint == 0.0`, or either value not finite).
+    pub fn white_balance(&self) -> Option<[[f32; 3]; 3]> {
+        if !self.white_balance_k.is_finite()
+            || !self.white_balance_tint.is_finite()
+            || (self.white_balance_k == WHITE_BALANCE_NEUTRAL_K && self.white_balance_tint == 0.0)
+        {
+            None
+        } else {
+            Some(white_balance_matrix(self.white_balance_k, self.white_balance_tint))
         }
     }
 }

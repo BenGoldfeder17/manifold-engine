@@ -7,8 +7,14 @@ struct PostUniforms {
   effects: vec4<f32>,
   // x = profile (0=CleanModern, 1=CinematicFilmic, 2=RetroCamcorder, 3=HighContrastSciFi),
   // y = output_is_srgb_surface (0 = encode sRGB manually, 1 = hardware sRGB surface),
-  // z = vignette, w = unused
+  // z = vignette, w = 1 in debug views: no grading, no dither
   flags: vec4<f32>,
+  // x = tone mapper (TONE_*), y = flag bits (POST_FLAG_*), z = dither seed (frame index), w = 0
+  tone: vec4<u32>,
+  // White-balance matrix rows (xyz; w = 0). Identity rows when POST_FLAG_WHITE_BALANCE is off.
+  wb0: vec4<f32>,
+  wb1: vec4<f32>,
+  wb2: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> u: PostUniforms;
@@ -69,6 +75,95 @@ fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
   return select(lo, hi, c > vec3<f32>(0.04045));
 }
 
+const TONE_ACES: u32 = 0u;
+const TONE_AGX: u32 = 1u;
+const TONE_AGX_PUNCHY: u32 = 2u;
+const TONE_NEUTRAL: u32 = 3u;
+const POST_FLAG_DITHER: u32 = 1u;
+const POST_FLAG_WHITE_BALANCE: u32 = 2u;
+const POST_FLAG_AUTO_EXPOSURE: u32 = 4u;
+const POST_FLAG_PHYSICAL_BLOOM: u32 = 8u;
+
+// AgX (Sobotka), minimal fit after Wrensch (2023). Input: exposed linear Rec.709.
+// Output: display-encoded (treated as sRGB-encoded by the rest of fs_post_present).
+fn agx_contrast(x: vec3<f32>) -> vec3<f32> {
+  let x2 = x * x;
+  let x4 = x2 * x2;
+  return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
+}
+
+fn agx_display(c: vec3<f32>, punchy: bool) -> vec3<f32> {
+  // Column-major: each vec3 is a COLUMN (same numbers and order as GLSL mat3(...)).
+  let inset = mat3x3<f32>(
+    vec3<f32>(0.842479062253094, 0.0423282422610123, 0.0423756549057051),
+    vec3<f32>(0.0784335999999992, 0.878468636469772, 0.0784336),
+    vec3<f32>(0.0792237451477643, 0.0791661274605434, 0.879142973793104));
+  let outset = mat3x3<f32>(
+    vec3<f32>(1.19687900512017, -0.0528968517574562, -0.0529716355144438),
+    vec3<f32>(-0.0980208811401368, 1.15190312990417, -0.0980434501171241),
+    vec3<f32>(-0.0990297440797205, -0.0989611768448433, 1.15107367264116));
+  let min_ev = -12.47393;
+  let max_ev = 4.026069;
+  var v = inset * max(c, vec3<f32>(0.0));
+  v = clamp(log2(max(v, vec3<f32>(1.0e-10))), vec3<f32>(min_ev), vec3<f32>(max_ev));
+  v = agx_contrast((v - min_ev) / (max_ev - min_ev));
+  if (punchy) {
+    let luma = dot(v, vec3<f32>(0.2126, 0.7152, 0.0722));
+    v = pow(max(v, vec3<f32>(0.0)), vec3<f32>(1.35));
+    v = vec3<f32>(luma) + 1.4 * (v - vec3<f32>(luma));
+  }
+  return clamp(outset * v, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+// Khronos PBR Neutral (2024). Output linear, 0..1.
+fn khronos_neutral(c_in: vec3<f32>) -> vec3<f32> {
+  let start = 0.76;
+  let desat = 0.15;
+  var c = max(c_in, vec3<f32>(0.0));
+  let x = min(c.r, min(c.g, c.b));
+  let offset = select(0.04, x - 6.25 * x * x, (x < 0.08));
+  c = c - vec3<f32>(offset);
+  let peak = max(c.r, max(c.g, c.b));
+  if (peak < start) { return c; }
+  let d = 1.0 - start;
+  let new_peak = 1.0 - d * d / (peak + d - start);
+  c = c * (new_peak / peak);
+  let g = 1.0 - 1.0 / (desat * (peak - new_peak) + 1.0);
+  return mix(c, vec3<f32>(new_peak), g);
+}
+
+// Exposed scene-linear -> display-encoded (sRGB-encoded) 0..1.
+fn tone_map_display(x: vec3<f32>, mapper: u32) -> vec3<f32> {
+  switch mapper {
+    case 1u: { return agx_display(x, false); }
+    case 2u: { return agx_display(x, true); }
+    case 3u: { return linear_to_srgb(clamp(khronos_neutral(x), vec3<f32>(0.0), vec3<f32>(1.0))); }
+    default: { return linear_to_srgb(aces_filmic(x)); }
+  }
+}
+
+fn apply_white_balance(c: vec3<f32>, r0: vec3<f32>, r1: vec3<f32>, r2: vec3<f32>) -> vec3<f32> {
+  return vec3<f32>(dot(r0, c), dot(r1, c), dot(r2, c));
+}
+
+// PCG hash (Jarzynski and Olano 2020).
+fn post_pcg(v: u32) -> u32 {
+  let state = v * 747796405u + 2891336453u;
+  let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+  return (word >> 22u) ^ word;
+}
+
+// Triangular-PDF dither, peak +-1 LSB of 8 bits (two +-0.5 LSB uniforms), same value on r, g, b.
+// Values at exactly 0 or 1 are left alone, so black and white stay exact.
+fn post_dither(c: vec3<f32>, pixel: vec2<u32>, frame: u32) -> vec3<f32> {
+  let h = post_pcg(post_pcg(pixel.x + post_pcg(pixel.y)) + frame);
+  let u1 = f32(h & 0xFFFFu) * (1.0 / 65536.0);
+  let u2 = f32(h >> 16u) * (1.0 / 65536.0);
+  let n = (u1 + u2 - 1.0) * (1.0 / 255.0);
+  let inside = (c > vec3<f32>(0.0)) & (c < vec3<f32>(1.0));
+  return select(c, clamp(c + vec3<f32>(n), vec3<f32>(0.0), vec3<f32>(1.0)), inside);
+}
+
 fn post_hash(p: vec2<f32>, t: f32) -> f32 {
   return fract(sin(dot(p, vec2<f32>(12.9898, 78.233)) + t * 43.17) * 43758.5453);
 }
@@ -80,6 +175,10 @@ fn fs_post_present(in: VsOut) -> @location(0) vec4<f32> {
   var exp_scale = max(u.size_time_exp.w, 0.05);
   if ((env.flags.y & 1u) != 0u) {
     exp_scale = u.size_time_exp.w / max(env.exposure.x, 1.0e-12);
+  }
+  if ((u.tone.y & POST_FLAG_AUTO_EXPOSURE) != 0u) {
+    // Auto exposure: CPU wrote w = post.exposure; publish copied (E, ev, P, E / P) into bytes 0-15.
+    exp_scale = u.size_time_exp.w * env.exposure.x / max(env.exposure.z, 1.0e-30);
   }
   let bloom_amt = u.effects.x;
   let glitch = u.effects.y;
@@ -106,8 +205,13 @@ fn fs_post_present(in: VsOut) -> @location(0) vec4<f32> {
 
   let bloom = textureSampleLevel(t_bloom, s_linear, uv, 0.0).rgb;
   let is_debug = u.flags.w > 0.5;
+  let phys_bloom = (u.tone.y & POST_FLAG_PHYSICAL_BLOOM) != 0u;
+  var lit = select(hdr + bloom * bloom_amt, mix(hdr, bloom, clamp(bloom_amt, 0.0, 1.0)), phys_bloom);
+  if ((u.tone.y & POST_FLAG_WHITE_BALANCE) != 0u) {
+    lit = apply_white_balance(lit, u.wb0.xyz, u.wb1.xyz, u.wb2.xyz);
+  }
   var mapped = select(
-    linear_to_srgb(aces_filmic((hdr + bloom * bloom_amt) * exp_scale)),
+    tone_map_display(lit * exp_scale, u.tone.x),
     clamp(hdr, vec3<f32>(0.0), vec3<f32>(1.0)),
     is_debug
   );
@@ -152,9 +256,12 @@ fn fs_post_present(in: VsOut) -> @location(0) vec4<f32> {
     mapped = mix(mapped, hud.rgb, hud.a);
   }
 
-  // `mapped` after ACES + HUD blend is sRGB-encoded display space [0..1]. A hardware
-  // `Bgra8UnormSrgb`/`Rgba8UnormSrgb` surface encodes on store, so hand it the exact linear
-  // value (a `pow 2.2` approximation here crushed dark tones on sRGB swapchains).
+  // `mapped` after the tone curve, grades, vignette and HUD is sRGB-encoded display space [0..1].
+  // A hardware `Bgra8UnormSrgb`/`Rgba8UnormSrgb` surface encodes on store, so hand it the exact
+  // linear value (a `pow 2.2` approximation here crushed dark tones on sRGB swapchains).
+  if (!is_debug && (u.tone.y & POST_FLAG_DITHER) != 0u) {
+    mapped = post_dither(mapped, vec2<u32>(in.pos.xy), u.tone.z);
+  }
   var final_rgb = mapped;
   if (u.flags.y > 0.5) {
     final_rgb = srgb_to_linear(clamp(mapped, vec3<f32>(0.0), vec3<f32>(1.0)));
