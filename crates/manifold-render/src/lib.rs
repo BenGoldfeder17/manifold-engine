@@ -20,6 +20,8 @@ pub use blue_noise::{BLUE_NOISE_SEED, BLUE_NOISE_SIZE, blue_noise_data, generate
 mod cell_runs;
 pub mod debug_cpu;
 mod denoise;
+#[doc(hidden)]
+pub use denoise::DenoiseReadback;
 pub mod device;
 pub mod env;
 mod environment;
