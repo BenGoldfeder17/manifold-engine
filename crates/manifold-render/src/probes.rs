@@ -1,14 +1,16 @@
-//! Diffuse irradiance probe atlas, geometry, material means, and update schedule.
-
-#![allow(dead_code)] // R24a2 fills the GPU passes that read `max_dim`, `env_block`, and `schedule`
+//! Diffuse irradiance probe atlas, geometry, material means, update schedule, and GPU trace pass.
 
 use crate::passes::{PassCtx, SharedBindings};
+use crate::shading::{ShadingModel, light_layout_entries, probe_shader_source};
+use bytemuck::{Pod, Zeroable};
 use manifold_assets::{AssetRegistry, bake_pbr_texture_maps, builtin_material_defs};
 use manifold_core::gpu::GpuCell;
 use manifold_core::world::EdgeKind;
 use std::collections::VecDeque;
 use std::f32::consts::{PI, TAU};
+use std::num::NonZeroU64;
 use std::sync::OnceLock;
+use std::time::Instant;
 
 pub const PROBES_PER_CELL: u32 = 16;
 /// Texels per probe: SH red, SH green, SH blue, visibility 0, visibility 1.
@@ -38,9 +40,15 @@ pub const PROBE_BATCH_MAX: usize = 1024;
 pub const MATERIAL_MEAN_BAKE_SIZE: u32 = 32;
 /// Samples per axis taken from an override layer for its mean.
 pub const OVERRIDE_MEAN_SAMPLES: u32 = 64;
+/// Maximum reach of a probe ray in cells (matches `PROBE_RAY_REACH` in `probe.wgsl`).
+pub const PROBE_RAY_REACH: f32 = 32.0;
+/// Sentinel stored in `.a` of `probe_rays` when a probe ray outcome is unknown.
+pub const PROBE_DIST_UNKNOWN: f32 = -65_000.0;
 
 const PROBE_SH_Y0: f32 = 0.282_095;
 const PROBE_SH_Y1: f32 = 0.488_603;
+
+const PROBE_TRACE_LIGHT_INDICES: &[u32] = &[0, 1, 2, 3, 4, 5, 6, 7, 15, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 29];
 
 /// Two-dimensional `Rgba16Float` atlas layout: `PROBE_BLOCK_W` x `PROBE_BLOCK_H` texels per cell.
 #[doc(hidden)]
@@ -424,17 +432,85 @@ impl ProbeSchedule {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct ProbeBatchUniform {
+    info: [u32; 4],
+    cells: [[u32; 4]; 256],
+}
+
+const _: () = assert!(std::mem::size_of::<ProbeBatchUniform>() == 4112);
+
+struct ProbeAtlas {
+    tex: wgpu::Texture,
+    view: wgpu::TextureView,
+    layout: ProbeAtlasLayout,
+    generation: u64,
+    cells: u32,
+}
+
+struct ProbeRays {
+    tex: wgpu::Texture,
+    view: wgpu::TextureView,
+}
+
+struct ProbePipelines {
+    trace_bgl: wgpu::BindGroupLayout,
+    trace_pipe: wgpu::RenderPipeline,
+}
+
+/// CPU readback of the last probe trace pass (`probe_rays`).
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct ProbeRaysReadback {
+    pub frame: u32,
+    pub cells: Vec<u32>,
+    pub texels: Vec<[f32; 4]>,
+}
+
+impl ProbeRaysReadback {
+    pub fn ray(&self, batch_index: usize, probe: u32, ray: u32) -> [f32; 4] {
+        let stride = (PROBES_PER_CELL * PROBE_RAYS) as usize;
+        self.texels[batch_index * stride + (probe * PROBE_RAYS + ray) as usize]
+    }
+
+    pub fn batch_index(&self, cell: u32) -> Option<usize> {
+        self.cells.iter().position(|&c| c == cell)
+    }
+}
+
+/// Snapshot of the renderer's probe atlas and last batch state.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct ProbeStats {
+    pub cells: u32,
+    pub capacity: u32,
+    pub width_cells: u32,
+    pub atlas_bytes: u64,
+    pub last_batch: Vec<u32>,
+    pub last_frame: u32,
+    pub updated_cells: u32,
+    pub valid: bool,
+}
+
 pub(crate) struct Probes {
-    _tex: wgpu::Texture,
-    atlas_view: wgpu::TextureView,
+    dummy_tex: wgpu::Texture,
+    dummy_view: wgpu::TextureView,
+    atlas: Option<ProbeAtlas>,
+    rays: Option<ProbeRays>,
+    batch_buf: Option<wgpu::Buffer>,
+    pipelines: Option<ProbePipelines>,
     max_dim: u32,
     schedule: ProbeSchedule,
+    last_plan: ProbeBatchPlan,
+    last_frame: Option<u32>,
     last_rr_first: u32,
+    warned_capacity: bool,
 }
 
 impl Probes {
     pub(crate) fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
-        let tex = device.create_texture(&wgpu::TextureDescriptor {
+        let dummy_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("manifold-probe-atlas"),
             size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
             mip_level_count: 1,
@@ -446,7 +522,7 @@ impl Probes {
         });
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
-                texture: &tex,
+                texture: &dummy_tex,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
@@ -455,39 +531,321 @@ impl Probes {
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(8), rows_per_image: Some(1) },
             wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
         );
-        let atlas_view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let dummy_view = dummy_tex.create_view(&wgpu::TextureViewDescriptor::default());
         let max_dim = device.limits().max_texture_dimension_2d;
-        Self { _tex: tex, atlas_view, max_dim, schedule: ProbeSchedule::default(), last_rr_first: 0 }
+        Self {
+            dummy_tex,
+            dummy_view,
+            atlas: None,
+            rays: None,
+            batch_buf: None,
+            pipelines: None,
+            max_dim,
+            schedule: ProbeSchedule::default(),
+            last_plan: ProbeBatchPlan::default(),
+            last_frame: None,
+            last_rr_first: 0,
+            warned_capacity: false,
+        }
     }
 
     pub(crate) fn atlas_view(&self) -> &wgpu::TextureView {
-        &self.atlas_view
+        self.atlas.as_ref().map_or(&self.dummy_view, |a| &a.view)
     }
 
     /// Called by `Renderer::upload_cells` with the uploaded cells (empty = no level).
     pub(crate) fn cells_uploaded(&mut self, cells: &[GpuCell]) {
         self.schedule.reset(cells);
+        self.atlas = None;
+        self.last_plan = ProbeBatchPlan::default();
+        self.last_frame = None;
         self.last_rr_first = 0;
     }
 
     /// `EnvUniforms` bytes 240-271 for `env.rs` `probe_block`.
     pub(crate) fn env_block(&self) -> ([f32; 4], [u32; 4]) {
-        let layout = ProbeAtlasLayout::for_cells(self.schedule.cell_count(), self.max_dim);
+        let layout = self
+            .atlas
+            .as_ref()
+            .map_or_else(|| ProbeAtlasLayout::for_cells(self.schedule.cell_count(), self.max_dim), |a| a.layout);
         (
             [PROBE_SCALE, PROBE_HYSTERESIS, PROBE_VIS_SOFTNESS, PROBE_TOP_CELLS],
             [layout.width_cells, layout.capacity, self.last_rr_first, 0],
         )
     }
 
-    pub(crate) fn encode(&mut self, _ctx: &mut PassCtx<'_>, _shared: &SharedBindings<'_>) {}
+    pub(crate) fn encode(&mut self, ctx: &mut PassCtx<'_>, shared: &SharedBindings<'_>) {
+        if ctx.shading != ShadingModel::Physical || self.pipelines.is_none() || self.schedule.cell_count() == 0 {
+            return;
+        }
+        let cell_count = self.schedule.cell_count();
+        let generation = self.schedule.generation();
+        if self.atlas.as_ref().is_none_or(|a| a.generation != generation || a.cells != cell_count) {
+            let layout = ProbeAtlasLayout::for_cells(cell_count, self.max_dim);
+            if layout.capacity < cell_count && !self.warned_capacity {
+                self.warned_capacity = true;
+                eprintln!(
+                    "manifold-render: warning: {} cell(s) have no probes: the probe atlas holds {} \
+                     (device max_texture_dimension_2d {}) (warned once)",
+                    cell_count - layout.capacity,
+                    layout.capacity,
+                    self.max_dim,
+                );
+            }
+            let (w, h) = layout.extent();
+            let tex = ctx.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("manifold-probe-atlas"),
+                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            self.atlas = Some(ProbeAtlas { tex, view, layout, generation, cells: cell_count });
+        }
+        if self.rays.is_none() {
+            let tex = ctx.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("manifold-probe-rays"),
+                size: wgpu::Extent3d {
+                    width: PROBES_PER_CELL * PROBE_RAYS,
+                    height: PROBE_BATCH_MAX as u32,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            self.rays = Some(ProbeRays { tex, view });
+        }
+        if self.batch_buf.is_none() {
+            let buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("manifold-probe-batch"),
+                size: std::mem::size_of::<ProbeBatchUniform>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.batch_buf = Some(buf);
+        }
 
-    pub(crate) fn create_pipelines(&mut self, _device: &wgpu::Device) -> (f64, f64) {
-        (0.0, 0.0)
+        let atlas = self.atlas.as_ref().unwrap();
+        let layout = atlas.layout;
+        let plan = self.schedule.plan(ctx.camera.cell, layout.capacity);
+        if plan.cells.is_empty() {
+            self.last_plan = plan;
+            return;
+        }
+
+        let (aw, ah) = layout.extent();
+        let mut uniform = ProbeBatchUniform::zeroed();
+        uniform.info = [plan.cells.len() as u32, aw, ah, 0];
+        for (i, &cell_id) in plan.cells.iter().enumerate() {
+            uniform.cells[i >> 2][i & 3] = cell_id;
+        }
+        let prefix_bytes = 16 + 16 * plan.cells.len().div_ceil(4);
+        let batch_buf = self.batch_buf.as_ref().unwrap();
+        ctx.queue.write_buffer(batch_buf, 0, &bytemuck::bytes_of(&uniform)[..prefix_bytes]);
+
+        let pipes = self.pipelines.as_ref().unwrap();
+        let rays = self.rays.as_ref().unwrap();
+        let trace_bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("manifold-probe-trace-bg"),
+            layout: &pipes.trace_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: ctx.uniforms.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: shared.cells.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: shared.sprites.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(shared.sprite_atlas) },
+                wgpu::BindGroupEntry { binding: 4, resource: shared.mesh_nodes.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: shared.mesh_tris.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: shared.mesh_insts.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(shared.mesh_tex) },
+                wgpu::BindGroupEntry { binding: 15, resource: shared.dyn_lights.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 17, resource: shared.custom_pbr_slots.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::Sampler(shared.mesh_sampler) },
+                wgpu::BindGroupEntry {
+                    binding: 19,
+                    resource: wgpu::BindingResource::TextureView(shared.mesh_tex_large),
+                },
+                wgpu::BindGroupEntry { binding: 20, resource: ctx.env.buffer().as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 21, resource: wgpu::BindingResource::TextureView(shared.blue_noise) },
+                wgpu::BindGroupEntry {
+                    binding: 22,
+                    resource: wgpu::BindingResource::TextureView(shared.mesh_tex_huge),
+                },
+                wgpu::BindGroupEntry { binding: 23, resource: shared.mesh_materials.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 24, resource: wgpu::BindingResource::TextureView(shared.env_map) },
+                wgpu::BindGroupEntry { binding: 25, resource: wgpu::BindingResource::Sampler(shared.env_sampler) },
+                wgpu::BindGroupEntry { binding: 26, resource: wgpu::BindingResource::TextureView(&atlas.view) },
+                wgpu::BindGroupEntry { binding: 27, resource: shared.light_profiles.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 29, resource: wgpu::BindingResource::TextureView(shared.cell_runs) },
+                wgpu::BindGroupEntry { binding: 32, resource: batch_buf.as_entire_binding() },
+            ],
+        });
+
+        let trace_w = PROBES_PER_CELL * PROBE_RAYS;
+        let trace_h = plan.cells.len() as u32;
+        {
+            let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("manifold-probe-trace"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &rays.view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_viewport(0.0, 0.0, trace_w as f32, trace_h as f32, 0.0, 1.0);
+            pass.set_scissor_rect(0, 0, trace_w, trace_h);
+            pass.set_pipeline(&pipes.trace_pipe);
+            pass.set_bind_group(0, &trace_bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+
+        self.last_rr_first = plan.rr_first;
+        self.last_plan = plan;
+        self.last_frame = Some(ctx.frame_index);
+
+        let (probe, probe_grid) = self.env_block();
+        let mut env_bytes = [0u8; 32];
+        env_bytes[..16].copy_from_slice(bytemuck::bytes_of(&probe));
+        env_bytes[16..].copy_from_slice(bytemuck::bytes_of(&probe_grid));
+        ctx.queue.write_buffer(ctx.env.buffer(), 240, &env_bytes);
+    }
+
+    pub(crate) fn create_pipelines(&mut self, device: &wgpu::Device) -> (f64, f64) {
+        let t0 = Instant::now();
+        let src = probe_shader_source();
+        let sm = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("manifold-probe-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(src.into()),
+        });
+        let t1 = Instant::now();
+
+        let mut trace_entries: Vec<wgpu::BindGroupLayoutEntry> = light_layout_entries(ShadingModel::Physical)
+            .into_iter()
+            .filter(|e| PROBE_TRACE_LIGHT_INDICES.contains(&e.binding))
+            .collect();
+        trace_entries.push(wgpu::BindGroupLayoutEntry {
+            binding: 32,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: NonZeroU64::new(std::mem::size_of::<ProbeBatchUniform>() as u64),
+            },
+            count: None,
+        });
+        let trace_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("manifold-probe-trace-bgl"),
+            entries: &trace_entries,
+        });
+        let trace_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("manifold-probe-trace-pl"),
+            bind_group_layouts: &[Some(&trace_bgl)],
+            immediate_size: 0,
+        });
+        let trace_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("manifold-probe-trace-pipe"),
+            layout: Some(&trace_pl),
+            vertex: wgpu::VertexState {
+                module: &sm,
+                entry_point: Some("vs_probe_trace"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &sm,
+                entry_point: Some("fs_probe_trace"),
+                compilation_options: Default::default(),
+                targets: &[Some(crate::color_target(wgpu::TextureFormat::Rgba16Float))],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let t2 = Instant::now();
+
+        self.pipelines = Some(ProbePipelines { trace_bgl, trace_pipe });
+        ((t1 - t0).as_secs_f64() * 1000.0, (t2 - t1).as_secs_f64() * 1000.0)
     }
 
     /// List every texture and buffer this module creates, with `memory::texture_bytes` /
     /// `Buffer::size()`; `Renderer::memory_report` collects them.
     pub(crate) fn memory_entries(&self) -> Vec<(&'static str, u64)> {
-        vec![("manifold-probe-atlas", crate::memory::texture_bytes(&self._tex))]
+        let mut out = Vec::with_capacity(3);
+        let atlas_tex = self.atlas.as_ref().map_or(&self.dummy_tex, |a| &a.tex);
+        out.push(("manifold-probe-atlas", crate::memory::texture_bytes(atlas_tex)));
+        if let Some(ref rays) = self.rays {
+            out.push(("manifold-probe-rays", crate::memory::texture_bytes(&rays.tex)));
+        }
+        if let Some(ref batch) = self.batch_buf {
+            out.push(("manifold-probe-batch", batch.size()));
+        }
+        out
+    }
+}
+
+impl crate::Renderer {
+    /// Read back the last probe trace pass's rays (`None` in stylised mode or before the first trace).
+    /// Blocks until the GPU readback finishes.
+    #[doc(hidden)]
+    pub fn read_probe_rays(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<ProbeRaysReadback> {
+        let frame = self.probes.last_frame?;
+        let rays = self.probes.rays.as_ref()?;
+        let h = self.probes.last_plan.cells.len() as u32;
+        if h == 0 {
+            return None;
+        }
+        let w = PROBES_PER_CELL * PROBE_RAYS;
+        let raw = crate::readback::read_texture(device, queue, &rays.tex, w, h, 8);
+        let f16_at = |o: usize| crate::readback::f16_to_f32(u16::from_le_bytes([raw[o], raw[o + 1]]));
+        let n = (w * h) as usize;
+        let texels = (0..n)
+            .map(|i| {
+                let o = i * 8;
+                [f16_at(o), f16_at(o + 2), f16_at(o + 4), f16_at(o + 6)]
+            })
+            .collect();
+        Some(ProbeRaysReadback { frame, cells: self.probes.last_plan.cells.clone(), texels })
+    }
+
+    /// Snapshot of the probe atlas dimensions, capacity, and last batch state.
+    #[doc(hidden)]
+    pub fn probe_stats(&self) -> ProbeStats {
+        let (capacity, width_cells, atlas_bytes) = if let Some(ref a) = self.probes.atlas {
+            (a.layout.capacity, a.layout.width_cells, crate::memory::texture_bytes(&a.tex))
+        } else {
+            (0, 0, 0)
+        };
+        ProbeStats {
+            cells: self.probes.schedule.cell_count(),
+            capacity,
+            width_cells,
+            atlas_bytes,
+            last_batch: self.probes.last_plan.cells.clone(),
+            last_frame: self.probes.last_frame.unwrap_or(0),
+            updated_cells: 0,
+            valid: false,
+        }
     }
 }
