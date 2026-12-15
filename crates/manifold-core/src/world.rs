@@ -413,6 +413,40 @@ fn is_default_sun_angular_radius(v: &f32) -> bool {
     *v == default_sun_angular_radius()
 }
 
+fn is_default_sky_model(v: &SkyModel) -> bool {
+    *v == SkyModel::default()
+}
+
+fn default_map_intensity() -> f32 {
+    1.0
+}
+
+fn is_default_map_intensity(v: &f32) -> bool {
+    *v == default_map_intensity()
+}
+
+fn default_ground_albedo() -> [f32; 3] {
+    [0.3, 0.3, 0.3]
+}
+
+fn is_default_ground_albedo(v: &[f32; 3]) -> bool {
+    *v == default_ground_albedo()
+}
+
+/// Which sky the physical shading model uses (ignored in stylised mode).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkyModel {
+    /// Today's zenith/horizon gradient with its sun halos, as a map (no clouds in physical mode).
+    #[default]
+    Gradient,
+    /// Physical atmosphere: sky and sun colour from the sun's elevation, turbidity, and ground.
+    Physical,
+    /// The environment map set with `Renderer::set_environment_map` (falls back to Gradient,
+    /// warned once, when none is set).
+    Map,
+}
+
 /// Outdoor directional sun and sky dome lighting configuration (active when any cell uses `mat::SKY`).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SkySettings {
@@ -430,6 +464,18 @@ pub struct SkySettings {
     /// Angular radius of the sun disc in radians (physical shading only; default 0.00465, the real sun).
     #[serde(default = "default_sun_angular_radius", skip_serializing_if = "is_default_sun_angular_radius")]
     pub sun_angular_radius: f32,
+    /// Physical mode only: which sky model (`Gradient` = today's).
+    #[serde(default, skip_serializing_if = "is_default_sky_model")]
+    pub model: SkyModel,
+    /// Physical `Map` model: counter-clockwise turn of the map about +z, radians.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub map_yaw: f32,
+    /// Physical `Map` model: cd/m2 per unit of the map file's values.
+    #[serde(default = "default_map_intensity", skip_serializing_if = "is_default_map_intensity")]
+    pub map_intensity: f32,
+    /// Physical `Gradient` and `Physical` models: linear albedo of the ground below the horizon.
+    #[serde(default = "default_ground_albedo", skip_serializing_if = "is_default_ground_albedo")]
+    pub ground_albedo: [f32; 3],
 }
 
 impl Default for SkySettings {
@@ -443,6 +489,10 @@ impl Default for SkySettings {
             sun_intensity: 2.6,
             sun_illuminance_lux: default_sun_illuminance_lux(),
             sun_angular_radius: default_sun_angular_radius(),
+            model: SkyModel::Gradient,
+            map_yaw: 0.0,
+            map_intensity: default_map_intensity(),
+            ground_albedo: default_ground_albedo(),
         }
     }
 }
