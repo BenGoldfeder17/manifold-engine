@@ -1,5 +1,7 @@
-//! Diffuse irradiance probe atlas, geometry, material means, update schedule, and GPU trace pass.
+//! Diffuse irradiance probe atlas, geometry, material means, update schedule, and GPU trace/blend passes.
 
+use crate::FrameScene;
+use crate::env::F16_SAFE_MAX;
 use crate::passes::{PassCtx, SharedBindings};
 use crate::shading::{ShadingModel, light_layout_entries, probe_shader_source};
 use bytemuck::{Pod, Zeroable};
@@ -44,6 +46,8 @@ pub const OVERRIDE_MEAN_SAMPLES: u32 = 64;
 pub const PROBE_RAY_REACH: f32 = 32.0;
 /// Sentinel stored in `.a` of `probe_rays` when a probe ray outcome is unknown.
 pub const PROBE_DIST_UNKNOWN: f32 = -65_000.0;
+/// Maximum back-face fraction for a probe to be considered valid (outside closed geometry).
+pub const PROBE_BACKFACE_MAX: f32 = 0.3;
 
 const PROBE_SH_Y0: f32 = 0.282_095;
 const PROBE_SH_Y1: f32 = 0.488_603;
@@ -163,6 +167,86 @@ pub fn probe_ray_dir(cell: u32, probe: u32, ray: u32, frame: u32) -> [f32; 3] {
 pub fn sh_irradiance(sh: [f32; 4], n: [f32; 3]) -> f32 {
     let e = PI * PROBE_SH_Y0 * sh[0] + (2.0 * PI / 3.0) * PROBE_SH_Y1 * (sh[1] * n[0] + sh[2] * n[1] + sh[3] * n[2]);
     e.max(0.0)
+}
+
+fn scrub_signed_f16(v: f32) -> f32 {
+    if !v.is_finite() || v.abs() >= 3.0e38 { 0.0 } else { v.clamp(-F16_SAFE_MAX, F16_SAFE_MAX) }
+}
+
+/// CPU twin of `fs_probe_blend`'s fold for one probe: the 5 texels before blending, or `None` when
+/// no ray is usable (the GPU fragment discards). `rays[r]` is the decoded ray texel `r`.
+#[doc(hidden)]
+pub fn fold_probe_rays(cell: u32, probe: u32, frame: u32, rays: &[[f32; 4]; 8]) -> Option<[[f32; 4]; 5]> {
+    let mut n = 0u32;
+    let mut nb = 0u32;
+    let mut sh = [[0.0f32; 4]; 3];
+    let mut dp = [0.0f32; 3];
+    let mut dn = [0.0f32; 3];
+    let mut swp = [0.0f32; 3];
+    let mut swn = [0.0f32; 3];
+    let mut dsum = 0.0f32;
+
+    for (r, &t) in rays.iter().enumerate() {
+        if t[3].is_nan() || t[3] <= -60_000.0 {
+            continue;
+        }
+        let d = probe_ray_dir(cell, probe, r as u32, frame);
+        n += 1;
+        let dist = t[3].abs();
+        if t[3] < 0.0 {
+            nb += 1;
+        }
+        let y = [PROBE_SH_Y0, PROBE_SH_Y1 * d[0], PROBE_SH_Y1 * d[1], PROBE_SH_Y1 * d[2]];
+        for ch in 0..3 {
+            for k in 0..4 {
+                sh[ch][k] += y[k] * t[ch];
+            }
+        }
+        for axis in 0..3 {
+            let wp = d[axis].max(0.0);
+            let wn = (-d[axis]).max(0.0);
+            let wp2 = wp * wp;
+            let wn2 = wn * wn;
+            dp[axis] += wp2 * dist;
+            dn[axis] += wn2 * dist;
+            swp[axis] += wp2;
+            swn[axis] += wn2;
+        }
+        dsum += dist;
+    }
+
+    if n == 0 {
+        return None;
+    }
+
+    let nf = n as f32;
+    let sh_scale = 4.0 * PI / nf;
+    let mut out = [[0.0f32; 4]; 5];
+    for ch in 0..3 {
+        for k in 0..4 {
+            out[ch][k] = scrub_signed_f16(sh[ch][k] * sh_scale);
+        }
+    }
+    let dmean = dsum / nf;
+    let mut mp = [dmean; 3];
+    let mut mn = [dmean; 3];
+    for axis in 0..3 {
+        if swp[axis] > 1.0e-4 {
+            mp[axis] = dp[axis] / swp[axis];
+        }
+        if swn[axis] > 1.0e-4 {
+            mn[axis] = dn[axis] / swn[axis];
+        }
+    }
+    out[3] = [mp[0], mn[0], mp[1], mn[1]].map(scrub_signed_f16);
+    out[4] = [mp[2], mn[2], nb as f32 / nf, 1.0].map(scrub_signed_f16);
+    Some(out)
+}
+
+/// CPU twin of WGSL `probe_is_valid`.
+#[doc(hidden)]
+pub fn probe_texels_valid(vis1: [f32; 4]) -> bool {
+    vis1[3] > 0.5 && vis1[2] <= PROBE_BACKFACE_MAX
 }
 
 fn srgb_eotf(c: f32) -> f32 {
@@ -309,6 +393,7 @@ pub struct ProbeSchedule {
     stamp: Vec<u32>,
     stamp_now: u32,
     generation: u64,
+    folded_since_reset: bool,
 }
 
 impl ProbeSchedule {
@@ -334,6 +419,7 @@ impl ProbeSchedule {
         self.stamp_now = 0;
         self.rr_next = 0;
         self.generation = self.generation.wrapping_add(1);
+        self.folded_since_reset = false;
     }
 
     pub fn cell_count(&self) -> u32 {
@@ -342,6 +428,14 @@ impl ProbeSchedule {
 
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    pub fn folded_since_reset(&self) -> bool {
+        self.folded_since_reset
+    }
+
+    pub fn updated_cells(&self) -> u32 {
+        self.updates.iter().filter(|&&u| u > 0).count() as u32
     }
 
     /// Number of folds committed for `cell` (0 for an unknown cell).
@@ -424,10 +518,15 @@ impl ProbeSchedule {
 
     /// After the cells of `plan` were folded: count each one (saturating at `PROBE_RAMP_FULL`).
     pub fn commit(&mut self, plan: &ProbeBatchPlan) {
+        let mut any = false;
         for &c in &plan.cells {
             if let Some(slot) = self.updates.get_mut(c as usize) {
                 *slot = slot.saturating_add(1).min(PROBE_RAMP_FULL);
+                any = true;
             }
+        }
+        if any {
+            self.folded_since_reset = true;
         }
     }
 }
@@ -457,6 +556,29 @@ struct ProbeRays {
 struct ProbePipelines {
     trace_bgl: wgpu::BindGroupLayout,
     trace_pipe: wgpu::RenderPipeline,
+    blend_bgl: wgpu::BindGroupLayout,
+    blend_pipe: wgpu::RenderPipeline,
+}
+
+/// CPU readback of the probe atlas (`manifold-probe-atlas`).
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct ProbeAtlasReadback {
+    pub layout: ProbeAtlasLayout,
+    pub texels: Vec<[f32; 4]>,
+}
+
+impl ProbeAtlasReadback {
+    pub fn probe(&self, cell: u32, probe: u32) -> [[f32; 4]; 5] {
+        let (w, _) = self.layout.extent();
+        let mut out = [[0.0f32; 4]; 5];
+        for (k, slot) in out.iter_mut().enumerate() {
+            if let Some((x, y)) = self.layout.texel(cell, probe, k as u32) {
+                *slot = self.texels[(y * w + x) as usize];
+            }
+        }
+        out
+    }
 }
 
 /// CPU readback of the last probe trace pass (`probe_rays`).
@@ -570,7 +692,12 @@ impl Probes {
             .map_or_else(|| ProbeAtlasLayout::for_cells(self.schedule.cell_count(), self.max_dim), |a| a.layout);
         (
             [PROBE_SCALE, PROBE_HYSTERESIS, PROBE_VIS_SOFTNESS, PROBE_TOP_CELLS],
-            [layout.width_cells, layout.capacity, self.last_rr_first, 0],
+            [
+                layout.width_cells,
+                layout.capacity,
+                self.last_rr_first,
+                u32::from(self.schedule.folded_since_reset()),
+            ],
         )
     }
 
@@ -719,6 +846,39 @@ impl Probes {
             pass.draw(0..3, 0..1);
         }
 
+        let blend_bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("manifold-probe-blend-bg"),
+            layout: &pipes.blend_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: ctx.uniforms.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 32, resource: batch_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 33, resource: wgpu::BindingResource::TextureView(&rays.view) },
+            ],
+        });
+        {
+            let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("manifold-probe-blend"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &atlas.view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&pipes.blend_pipe);
+            pass.set_bind_group(0, &blend_bg, &[]);
+            for g in &plan.groups {
+                let c = f64::from(g.blend);
+                pass.set_blend_constant(wgpu::Color { r: c, g: c, b: c, a: c });
+                pass.draw(0..6, g.first..g.first + g.count);
+            }
+        }
+
+        self.schedule.commit(&plan);
         self.last_rr_first = plan.rr_first;
         self.last_plan = plan;
         self.last_frame = Some(ctx.frame_index);
@@ -783,9 +943,83 @@ impl Probes {
             multiview_mask: None,
             cache: None,
         });
+        let blend_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("manifold-probe-blend-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 32,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: NonZeroU64::new(std::mem::size_of::<ProbeBatchUniform>() as u64),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 33,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let blend_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("manifold-probe-blend-pl"),
+            bind_group_layouts: &[Some(&blend_bgl)],
+            immediate_size: 0,
+        });
+        let blend_comp = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::OneMinusConstant,
+            dst_factor: wgpu::BlendFactor::Constant,
+            operation: wgpu::BlendOperation::Add,
+        };
+        let blend_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("manifold-probe-blend-pipe"),
+            layout: Some(&blend_pl),
+            vertex: wgpu::VertexState {
+                module: &sm,
+                entry_point: Some("vs_probe_blend"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &sm,
+                entry_point: Some("fs_probe_blend"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    blend: Some(wgpu::BlendState { color: blend_comp, alpha: blend_comp }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
         let t2 = Instant::now();
 
-        self.pipelines = Some(ProbePipelines { trace_bgl, trace_pipe });
+        self.pipelines = Some(ProbePipelines { trace_bgl, trace_pipe, blend_bgl, blend_pipe });
         ((t1 - t0).as_secs_f64() * 1000.0, (t2 - t1).as_secs_f64() * 1000.0)
     }
 
@@ -829,6 +1063,31 @@ impl crate::Renderer {
         Some(ProbeRaysReadback { frame, cells: self.probes.last_plan.cells.clone(), texels })
     }
 
+    /// Read back the probe atlas as the GPU holds it (`None` in stylised mode, before the first
+    /// physical frame, or after a level upload until the next physical frame allocates it).
+    /// Blocks until the GPU readback finishes.
+    #[doc(hidden)]
+    pub fn read_probe_atlas(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<ProbeAtlasReadback> {
+        let atlas = self.probes.atlas.as_ref()?;
+        let (w, h) = atlas.layout.extent();
+        let raw = crate::readback::read_texture(device, queue, &atlas.tex, w, h, 8);
+        let f16_at = |o: usize| crate::readback::f16_to_f32(u16::from_le_bytes([raw[o], raw[o + 1]]));
+        let n = (w * h) as usize;
+        let texels = (0..n)
+            .map(|i| {
+                let o = i * 8;
+                [f16_at(o), f16_at(o + 2), f16_at(o + 4), f16_at(o + 6)]
+            })
+            .collect();
+        Some(ProbeAtlasReadback { layout: atlas.layout, texels })
+    }
+
+    /// Blends folded into `cell` since the last level upload (saturates at `PROBE_RAMP_FULL`).
+    #[doc(hidden)]
+    pub fn probe_updates(&self, cell: u32) -> u8 {
+        self.probes.schedule.updates(cell)
+    }
+
     /// Snapshot of the probe atlas dimensions, capacity, and last batch state.
     #[doc(hidden)]
     pub fn probe_stats(&self) -> ProbeStats {
@@ -844,8 +1103,64 @@ impl crate::Renderer {
             atlas_bytes,
             last_batch: self.probes.last_plan.cells.clone(),
             last_frame: self.probes.last_frame.unwrap_or(0),
-            updated_cells: 0,
-            valid: false,
+            updated_cells: self.probes.schedule.updated_cells(),
+            valid: self.probes.schedule.folded_since_reset(),
         }
+    }
+
+    /// Physical mode: render `frames` frames of `scene` into a scratch target, each submitted, so
+    /// the probe cache (and lighting histories) converge before a capture. The first frame uses
+    /// `scene.reset_history`, later ones `false`. Returns the frames rendered: `0` in stylised mode
+    /// or when physical pipelines are not prepared (no work is done).
+    pub fn warm_up_lighting(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &FrameScene<'_>,
+        frames: u32,
+    ) -> u32 {
+        if self.config.shading != ShadingModel::Physical || self.physical.is_none() || frames == 0 {
+            return 0;
+        }
+        let w = self.config.output_size.0.max(1);
+        let h = self.config.output_size.1.max(1);
+        let scratch = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("manifold-warmup-scratch"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.target_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = scratch.create_view(&wgpu::TextureViewDescriptor::default());
+        for i in 0..frames {
+            let frame_scene = FrameScene {
+                world: scene.world,
+                camera: scene.camera,
+                flashlight: scene.flashlight,
+                sprites: scene.sprites,
+                meshes: scene.meshes,
+                dynamic_lights: scene.dynamic_lights,
+                sky: scene.sky,
+                fog_color: scene.fog_color,
+                fog_density: scene.fog_density,
+                light_color: scene.light_color,
+                time_secs: scene.time_secs,
+                post: scene.post,
+                hud: scene.hud,
+                hud_overlay_rgba: scene.hud_overlay_rgba,
+                hud_overlay_revision: scene.hud_overlay_revision,
+                hud_overlay_dirty: scene.hud_overlay_dirty,
+                reset_history: if i == 0 { scene.reset_history } else { false },
+                view_player: scene.view_player,
+            };
+            let mut enc =
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("manifold-warmup") });
+            self.render_frame(device, queue, &mut enc, &view, &frame_scene);
+            queue.submit([enc.finish()]);
+        }
+        frames
     }
 }

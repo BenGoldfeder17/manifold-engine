@@ -21,6 +21,7 @@ struct ProbeBatch {
 }
 
 @group(0) @binding(32) var<uniform> probe_batch: ProbeBatch;
+@group(0) @binding(33) var t_probe_rays: texture_2d<f32>; // trace pass output, textureLoad only
 
 fn probe_batch_cell(b: u32) -> u32 {
   return probe_batch.cells[b >> 2u][b & 3u];
@@ -486,7 +487,92 @@ fn fs_probe_trace(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> 
   return vec4<f32>(f16_safe(finite_rad * PROBE_SCALE), out_d);
 }
 
+struct ProbeBlendVs {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) @interpolate(flat) batch: u32,
+}
+
+// One 16 x 5 quad per instance (= batch index) over that cell's block of the atlas.
+@vertex
+fn vs_probe_blend(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> ProbeBlendVs {
+  let cell = probe_batch_cell(ii);
+  let wc = max(probe_batch.info.y / PROBE_BLOCK_W, 1u);
+  // Corners of two triangles: (0,0) (1,0) (0,1) (1,0) (1,1) (0,1) as bit tables.
+  let corner = vec2<f32>(f32((0x1Au >> vi) & 1u), f32((0x34u >> vi) & 1u));
+  let px = vec2<f32>(f32((cell % wc) * PROBE_BLOCK_W), f32((cell / wc) * PROBE_BLOCK_H))
+         + corner * vec2<f32>(f32(PROBE_BLOCK_W), f32(PROBE_BLOCK_H));
+  let size = vec2<f32>(f32(probe_batch.info.y), f32(probe_batch.info.z));
+  var o: ProbeBlendVs;
+  o.pos = vec4<f32>(px.x / size.x * 2.0 - 1.0, 1.0 - px.y / size.y * 2.0, 0.0, 1.0);
+  o.batch = ii;
+  return o;
+}
+
 @fragment
-fn fs_probe_blend() -> @location(0) vec4<f32> {
-  return vec4<f32>(0.0);
+fn fs_probe_blend(v: ProbeBlendVs) -> @location(0) vec4<f32> {
+  let cell = probe_batch_cell(v.batch);
+  let wc = max(probe_batch.info.y / PROBE_BLOCK_W, 1u);
+  let probe = u32(v.pos.x) - (cell % wc) * PROBE_BLOCK_W;
+  let kind = u32(v.pos.y) - (cell / wc) * PROBE_BLOCK_H;
+  if (probe >= PROBES_PER_CELL || kind >= 5u) {
+    discard;
+  }
+
+  var n: u32 = 0u;
+  var nb: u32 = 0u;
+  var acc = vec4<f32>(0.0);
+  var dp = vec3<f32>(0.0);
+  var dn = vec3<f32>(0.0);
+  var swp = vec3<f32>(0.0);
+  var swn = vec3<f32>(0.0);
+  var dsum = 0.0;
+
+  for (var r: u32 = 0u; r < PROBE_RAYS; r = r + 1u) {
+    let t = textureLoad(t_probe_rays, vec2<i32>(i32(probe * PROBE_RAYS + r), i32(v.batch)), 0);
+    if (!(t.a > -60000.0)) { continue; }
+    let d = probe_ray_dir(cell, probe, r, u.mode_flags.z);
+    n = n + 1u;
+    let dist = abs(t.a);
+    if (t.a < 0.0) { nb = nb + 1u; }
+    if (kind < 3u) {
+      let ch = select(select(t.r, t.g, kind == 1u), t.b, kind == 2u);
+      let y = vec4<f32>(PROBE_SH_Y0, PROBE_SH_Y1 * d.x, PROBE_SH_Y1 * d.y, PROBE_SH_Y1 * d.z);
+      acc = acc + y * ch;
+    } else {
+      let wp = max(d, vec3<f32>(0.0));
+      let wn = max(-d, vec3<f32>(0.0));
+      let wp2 = wp * wp;
+      let wn2 = wn * wn;
+      dp = dp + wp2 * dist;
+      dn = dn + wn2 * dist;
+      swp = swp + wp2;
+      swn = swn + wn2;
+      dsum = dsum + dist;
+    }
+  }
+
+  if (n == 0u) {
+    discard;
+  }
+
+  var res: vec4<f32>;
+  if (kind < 3u) {
+    res = acc * (4.0 * PI / f32(n));
+  } else {
+    let dmean = dsum / f32(n);
+    let mp = select(vec3<f32>(dmean), dp / max(swp, vec3<f32>(1.0e-4)), (swp > vec3<f32>(1.0e-4)));
+    let mn = select(vec3<f32>(dmean), dn / max(swn, vec3<f32>(1.0e-4)), (swn > vec3<f32>(1.0e-4)));
+    if (kind == 3u) {
+      res = vec4<f32>(mp.x, mn.x, mp.y, mn.y);
+    } else {
+      res = vec4<f32>(mp.z, mn.z, f32(nb) / f32(n), 1.0);
+    }
+  }
+
+  let finite_res = select(
+    vec4<f32>(0.0),
+    res,
+    ((res == res) & (abs(res) < vec4<f32>(3.0e38))),
+  );
+  return clamp(finite_res, vec4<f32>(-F16_SAFE_MAX), vec4<f32>(F16_SAFE_MAX));
 }

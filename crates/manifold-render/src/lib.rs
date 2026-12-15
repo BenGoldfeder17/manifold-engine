@@ -169,6 +169,10 @@ pub enum DebugView {
     /// Walk-loop iterations per pixel (r: light loop, g: G-buffer loop, b: a job cut short); see
     /// [`Renderer::read_walk_cost`].
     WalkCost,
+    /// Physical mode: each pixel's nearest light probe (irradiance over pi); blue = no data yet,
+    /// magenta = invalid (inside geometry). Stylised mode has no probes and shows the diffuse
+    /// irradiance.
+    Probes,
 }
 
 impl DebugView {
@@ -185,6 +189,7 @@ impl DebugView {
             Self::MotionVectors => 8,
             Self::Depth => 9,
             Self::WalkCost => 10,
+            Self::Probes => 11,
         }
     }
 
@@ -201,6 +206,7 @@ impl DebugView {
             "motion" | "mv" => Some(Self::MotionVectors),
             "depth" => Some(Self::Depth),
             "walk_cost" | "walkcost" | "cost" => Some(Self::WalkCost),
+            "probes" | "probe" => Some(Self::Probes),
             _ => None,
         }
     }
