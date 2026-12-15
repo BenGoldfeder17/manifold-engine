@@ -180,3 +180,47 @@ fn smooth_floor_normal(cell: u32, c: Cell, p: vec2<f32>) -> vec4<f32> {
   let w = select(0.0, 1.0, (lx.ok && wx > 0.0) || (ly.ok && wy > 0.0));
   return vec4<f32>(n, w);
 }
+
+// BEGIN generated: cell_proc_metallic
+fn cell_proc_metallic(m: u32, m_surf: u32) -> f32 {
+  if (m_surf == 5u || m_surf == 6u) { return 0.0; }
+  switch min(m, 127u) {
+    case 38u, 41u, 45u, 75u, 81u, 97u { return 0.02; }
+    case 18u, 32u, 39u, 65u, 74u, 82u, 122u { return 0.04; }
+    case 4u, 16u, 21u, 84u, 96u { return 0.05; }
+    case 34u { return 0.06; }
+    case 59u, 69u, 72u, 73u, 76u, 88u { return 0.08; }
+    case 12u, 56u, 77u, 80u, 121u { return 0.1; }
+    case 17u, 62u { return 0.12; }
+    case 92u, 120u { return 0.14; }
+    case 15u, 79u, 115u { return 0.15; }
+    case 104u { return 0.16; }
+    case 78u { return 0.18; }
+    case 54u, 117u, 119u { return 0.2; }
+    case 35u, 63u, 116u { return 0.25; }
+    case 57u, 85u { return 0.28; }
+    case 102u { return 0.3; }
+    case 27u, 55u, 110u, 111u, 112u { return 0.35; }
+    case 14u { return 0.4; }
+    case 114u { return 0.42; }
+    case 52u, 105u { return 0.45; }
+    case 11u, 113u { return 0.55; }
+    case 28u, 53u { return 0.65; }
+    case 118u { return 0.7; }
+    case 107u { return 0.72; }
+    case 25u, 106u { return 0.78; }
+    case 50u { return 0.82; }
+    case 51u { return 0.85; }
+    case 46u, 100u, 103u { return 0.86; }
+    case 49u, 98u { return 0.88; }
+    case 24u, 101u { return 0.9; }
+    case 5u, 47u { return 0.92; }
+    case 99u { return 0.95; }
+    case 26u, 108u { return 0.96; }
+    case 48u { return 0.98; }
+    case 109u { return 0.99; }
+    case 13u { return 1.0; }
+    default { return 0.0; }
+  }
+}
+// END generated: cell_proc_metallic

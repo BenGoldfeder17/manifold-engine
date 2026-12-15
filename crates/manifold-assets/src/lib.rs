@@ -96,7 +96,7 @@ pub use gltf_mesh::{
 pub use gltf_mesh::{MAX_SKIN_INFLUENCES, MeshSkin, PartSkin, PartSurface, Skin};
 pub use materials::{
     MaterialAssetDef, PbrTextureMaps, bake_material_swatch_rgba, bake_pbr_texture_maps, builtin_material_defs,
-    materials_wgsl,
+    cell_proc_metallic_wgsl, materials_wgsl,
 };
 pub use mesh_material::{
     GpuMeshMaterial, MESH_MAT_ALPHA_CUTOFF_SHIFT, MESH_MAT_AUTHORED, MESH_MAT_DOUBLE_SIDED, MESH_MAT_GRAIN_OFF,

@@ -1195,9 +1195,97 @@ fn evaluate_material(m: MatIn) -> Surface {
 "#
 }
 
+/// WGSL `fn cell_proc_metallic(m: u32, m_surf: u32) -> f32`: the authored metallic of procedural
+/// cell material `m` (ids above 127 use material 127's value, as `evaluate_material` draws them),
+/// 0 for inline props (`m_surf == 5`) and the default exit panel (`m_surf == 6`). Generated from
+/// [`builtin_material_defs`]; the renderer's physical module carries a committed copy between the
+/// markers `// BEGIN generated: cell_proc_metallic` and `// END generated: cell_proc_metallic`, which a
+/// test keeps equal to this text.
+pub fn cell_proc_metallic_wgsl() -> String {
+    let defs = builtin_material_defs();
+    let mut seen = [false; 128];
+    let mut groups: Vec<(f32, Vec<u8>)> = Vec::new();
+    for def in &defs {
+        assert!(def.id < 128, "builtin material '{}' has id {} outside 0..128", def.slug, def.id);
+        let idx = def.id as usize;
+        assert!(!seen[idx], "duplicate builtin material id {} ('{}')", def.id, def.slug);
+        seen[idx] = true;
+        if def.metallic != 0.0 {
+            if let Some((_, ids)) = groups.iter_mut().find(|(v, _)| v.to_bits() == def.metallic.to_bits()) {
+                ids.push(def.id);
+            } else {
+                groups.push((def.metallic, vec![def.id]));
+            }
+        }
+    }
+    for (id, &ok) in seen.iter().enumerate() {
+        assert!(ok, "missing builtin material id {id} in 0..128");
+    }
+    groups.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut out = String::new();
+    out.push_str("// BEGIN generated: cell_proc_metallic\n");
+    out.push_str("fn cell_proc_metallic(m: u32, m_surf: u32) -> f32 {\n");
+    out.push_str("  if (m_surf == 5u || m_surf == 6u) { return 0.0; }\n");
+    out.push_str("  switch min(m, 127u) {\n");
+    for (val, mut ids) in groups {
+        ids.sort_unstable();
+        let cases: Vec<String> = ids.into_iter().map(|id| format!("{id}u")).collect();
+        out.push_str(&format!("    case {} {{ return {val:?}; }}\n", cases.join(", ")));
+    }
+    out.push_str("    default { return 0.0; }\n");
+    out.push_str("  }\n");
+    out.push_str("}\n");
+    out.push_str("// END generated: cell_proc_metallic");
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proc_metallic_table_covers_every_material() {
+        let block = cell_proc_metallic_wgsl();
+        assert!(block.starts_with("// BEGIN generated: cell_proc_metallic\n"));
+        assert!(block.ends_with("\n// END generated: cell_proc_metallic"));
+
+        let module_src = format!(
+            "{block}\n@compute @workgroup_size(1)\nfn main() {{\n  let v = cell_proc_metallic(12u, 0u);\n  if (v < 0.0) {{}}\n}}\n"
+        );
+        let module = naga::front::wgsl::parse_str(&module_src).expect("generated cell_proc_metallic must parse");
+        let mut validator =
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty());
+        validator.validate(&module).expect("generated cell_proc_metallic must validate");
+
+        // Parse each `case ... { return <val>; }` line and verify every material def matches.
+        let mut found: std::collections::BTreeMap<u8, f32> = std::collections::BTreeMap::new();
+        for line in block.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("case ") {
+                let (ids_part, ret_part) = rest.split_once(" { return ").expect("case format");
+                let val_str = ret_part.strip_suffix("; }").expect("return format");
+                let val: f32 = val_str.parse().expect("f32 literal");
+                for tok in ids_part.split(", ") {
+                    let id: u8 = tok.strip_suffix('u').expect("u suffix").parse().expect("u8 id");
+                    assert!(found.insert(id, val).is_none(), "material id {id} appeared twice in switch");
+                }
+            }
+        }
+        for def in builtin_material_defs() {
+            if def.metallic == 0.0 {
+                assert!(
+                    !found.contains_key(&def.id),
+                    "zero-metallic material {} ({}) appeared in case",
+                    def.id,
+                    def.slug
+                );
+            } else {
+                let got = found.get(&def.id).copied();
+                assert_eq!(got, Some(def.metallic), "material {} ({}) metallic mismatch", def.id, def.slug);
+            }
+        }
+    }
 
     /// Seamless means sample(u, v) == sample(u + 1, v) == sample(u, v + 1) for every material.
     #[test]

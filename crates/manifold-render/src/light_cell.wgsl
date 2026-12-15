@@ -43,7 +43,7 @@ fn eval_cell_surface(
   o.albedo = s.albedo;
   o.rough = s.rough;
   o.gloss = s.gloss;
-  o.metallic = clamp((s.gloss - 0.45) * 1.9, 0.0, 0.94);
+  o.metallic = select(clamp((s.gloss - 0.45) * 1.9, 0.0, 0.94), cell_proc_metallic(mi.mat, m_surf), PHYSICAL);
   o.emissive = s.emissive * srgb_to_lin(u.light_time.rgb);
   o.bump = select(s.bump, vec3<f32>(s.bump.xy * 0.42, s.bump.z), PHYSICAL);
   o.occlusion = 1.0;
