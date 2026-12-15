@@ -288,6 +288,7 @@ fn exposure_block(
                 DEFAULT_PHYSICAL_EV100
             }
         }
+        ExposureMode::Auto(_) => DEFAULT_PHYSICAL_EV100,
         _ => {
             notes.fixed_in_physical = true;
             DEFAULT_PHYSICAL_EV100
@@ -402,6 +403,8 @@ fn ground_block() -> [f32; 4] {
 }
 
 /// Build every block of [`EnvUniforms`] for one frame, computing the sky SH itself.
+/// For `ExposureMode::Auto`, returns a placeholder exposure block at [`DEFAULT_PHYSICAL_EV100`];
+/// the GPU supplies the real block.
 pub fn build_env_uniforms(
     scene: &FrameScene<'_>,
     config: &RenderConfig,
@@ -461,6 +464,7 @@ pub(crate) struct EnvState {
     sky_cache: Option<(SkySettings, [[f32; 4]; 9])>,
     warned_fixed_physical: bool,
     warned_bad_input: bool,
+    pub(crate) post_tracker: crate::exposure::PostTracker,
 }
 
 impl EnvState {
@@ -474,7 +478,14 @@ impl EnvState {
         });
         let zero = EnvUniforms::zeroed();
         queue.write_buffer(&buf, 0, bytemuck::bytes_of(&zero));
-        Self { buf, prev_exposure: None, sky_cache: None, warned_fixed_physical: false, warned_bad_input: false }
+        Self {
+            buf,
+            prev_exposure: None,
+            sky_cache: None,
+            warned_fixed_physical: false,
+            warned_bad_input: false,
+            post_tracker: crate::exposure::PostTracker::default(),
+        }
     }
 
     pub(crate) fn buffer(&self) -> &wgpu::Buffer {
@@ -494,6 +505,7 @@ impl EnvState {
         physical: bool,
         reset: bool,
     ) {
+        let auto = self.post_tracker.begin_frame(&scene.post, physical, scene.reset_history);
         let mut notes = EnvNotes::default();
         let cached_sh = if !scene.sky.enabled {
             Some([[0.0f32; 4]; 9])
@@ -505,7 +517,7 @@ impl EnvState {
             None
         };
         let prev = if reset { None } else { self.prev_exposure };
-        let env = build_env_uniforms_with(scene, config, physical, prev, cached_sh.as_ref(), &mut notes);
+        let mut env = build_env_uniforms_with(scene, config, physical, prev, cached_sh.as_ref(), &mut notes);
         if cached_sh.is_none() && scene.sky.enabled && sky_all_finite(&scene.sky) {
             self.sky_cache = Some((scene.sky, env.sky_sh));
         }
@@ -524,8 +536,20 @@ impl EnvState {
             );
         }
 
+        // Auto exposure owns bytes 0..16 on the GPU after its first frame.
+        match auto {
+            Some(f) => {
+                let p0 = ev100_to_exposure(f.seed_ev100);
+                env.exposure = [p0, f.seed_ev100, p0, 1.0];
+            }
+            None if physical => self.post_tracker.note_cpu_ev100(env.exposure[1]),
+            None => {}
+        }
+
         let bytes = bytemuck::bytes_of(&env);
-        queue.write_buffer(&self.buf, 0, &bytes[..16]);
+        if auto.is_none_or(|f| f.entered) {
+            queue.write_buffer(&self.buf, 0, &bytes[..16]);
+        }
         queue.write_buffer(&self.buf, 16, &bytes[16..]);
         self.prev_exposure = Some(env.exposure[0]);
     }

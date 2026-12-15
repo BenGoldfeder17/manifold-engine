@@ -253,6 +253,9 @@ pub struct Upscaler {
     views: Vec<Option<ViewHistory>>,
     last_active: ActiveUpscaler,
     timestamps: Option<UpscaleTimestamps>,
+    exposure_default: wgpu::Buffer,
+    exposure_source: Option<wgpu::Buffer>,
+    warned_bad_exposure_source: bool,
 }
 
 impl Upscaler {
@@ -286,6 +289,16 @@ impl Upscaler {
                     binding: 5,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: std::num::NonZeroU64::new(16),
+                    },
                     count: None,
                 },
             ],
@@ -346,6 +359,14 @@ impl Upscaler {
             mapped_at_creation: false,
         });
 
+        let exposure_default = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("manifold-upscale-exposure-default"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&exposure_default, 0, bytemuck::bytes_of(&[1.0_f32; 4]));
+
         let default_active = if dlss.is_some() {
             ActiveUpscaler::NvidiaDlss
         } else if vendor == GpuVendor::Apple {
@@ -366,6 +387,9 @@ impl Upscaler {
             views: Vec::new(),
             last_active: default_active,
             timestamps: None,
+            exposure_default,
+            exposure_source: None,
+            warned_bad_exposure_source: false,
         }
     }
 
@@ -384,6 +408,32 @@ impl Upscaler {
     /// Timestamp writes for the next `upscale_view` call only (it takes them); `None` clears.
     pub fn set_timestamp_writes(&mut self, writes: Option<UpscaleTimestamps>) {
         self.timestamps = writes;
+    }
+
+    /// Uniform buffer supplying `EnvUniforms.exposure` (`vec4<f32>` at offset 0, `.w` = history
+    /// scale) to TSR. Persists across frames until replaced; `None` restores the constant
+    /// `(1, 1, 1, 1)` default.
+    pub fn set_exposure_source(&mut self, source: Option<&wgpu::Buffer>) {
+        let valid = match source {
+            None => None,
+            Some(buf) => {
+                if buf.size() < 16 || !buf.usage().contains(wgpu::BufferUsages::UNIFORM) {
+                    if !self.warned_bad_exposure_source {
+                        self.warned_bad_exposure_source = true;
+                        eprintln!(
+                            "manifold-upscale: warning: ignoring invalid exposure source buffer \
+                             (needs >= 16 bytes and UNIFORM usage; warned once)"
+                        );
+                    }
+                    None
+                } else {
+                    Some(buf)
+                }
+            }
+        };
+        if self.exposure_source.as_ref() != valid {
+            self.exposure_source = valid.cloned();
+        }
     }
 
     /// Every texture this upscaler created, for `Renderer::memory_report`: the history targets of
@@ -407,9 +457,13 @@ impl Upscaler {
         out
     }
 
-    /// Every buffer this upscaler created: `manifold-upscale-uniforms`.
+    /// Every buffer this upscaler created: `manifold-upscale-uniforms` and
+    /// `manifold-upscale-exposure-default`.
     pub fn gpu_buffers(&self) -> Vec<(String, &wgpu::Buffer)> {
-        vec![("manifold-upscale-uniforms".to_string(), &self.uniform_buf)]
+        vec![
+            ("manifold-upscale-uniforms".to_string(), &self.uniform_buf),
+            ("manifold-upscale-exposure-default".to_string(), &self.exposure_default),
+        ]
     }
 
     /// Compute optimal internal render resolution for `output_size`, `mode`, and `preset`.
@@ -491,6 +545,14 @@ impl Upscaler {
                     wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(motion_view) },
                     wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&dlss_view) },
                     wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: self.exposure_source.as_ref().unwrap_or(&self.exposure_default),
+                            offset: 0,
+                            size: std::num::NonZeroU64::new(16),
+                        }),
+                    },
                 ],
             });
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -541,6 +603,14 @@ impl Upscaler {
                     wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(motion_view) },
                     wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&vh.hist_a_view) },
                     wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: self.exposure_source.as_ref().unwrap_or(&self.exposure_default),
+                            offset: 0,
+                            size: std::num::NonZeroU64::new(16),
+                        }),
+                    },
                 ],
             });
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -605,6 +675,14 @@ impl Upscaler {
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(motion_view) },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(prev_hist_view) },
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: self.exposure_source.as_ref().unwrap_or(&self.exposure_default),
+                        offset: 0,
+                        size: std::num::NonZeroU64::new(16),
+                    }),
+                },
             ],
         });
         {
@@ -640,6 +718,14 @@ impl Upscaler {
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(motion_view) },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(next_hist_view) },
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: self.exposure_source.as_ref().unwrap_or(&self.exposure_default),
+                        offset: 0,
+                        size: std::num::NonZeroU64::new(16),
+                    }),
+                },
             ],
         });
         {

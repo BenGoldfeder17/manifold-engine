@@ -62,6 +62,7 @@ pub use env::{
     DEFAULT_PHYSICAL_EV100, EV100_UNITY, EnvUniforms, STYL_TO_NITS, ev100_to_exposure, gradient_sky_sh,
     sun_disc_radiance,
 };
+pub use exposure::ExposureReadout;
 pub use manifold_upscale::UpscaleTimestamps;
 pub use manifold_upscale::{ActiveUpscaler, GpuVendor, QualityPreset, UpscaleMode};
 pub use memory::{MemoryEntry, MemoryReport, texture_bytes, texture_footprint};
@@ -432,7 +433,6 @@ impl CustomPbrUniform {
 
 pub(crate) const POST_FLAG_DITHER: u32 = 1;
 pub(crate) const POST_FLAG_WHITE_BALANCE: u32 = 2;
-#[allow(dead_code)] // used by auto exposure
 pub(crate) const POST_FLAG_AUTO_EXPOSURE: u32 = 4;
 #[allow(dead_code)] // used by physical bloom
 pub(crate) const POST_FLAG_PHYSICAL_BLOOM: u32 = 8;
@@ -4079,7 +4079,6 @@ mod tests {
             ("light_profiles", r.light_profiles.memory_entries(), Some(16)),
             ("cell_runs", r.cell_runs.memory_entries(), Some(16)),
             ("denoise", r.denoise.memory_entries(), None),
-            ("exposure", r.exposure.memory_entries(), None),
             ("bloom", r.bloom.memory_entries(), None),
         ];
         for (mod_name, entries, want_bytes) in expected {
@@ -4092,5 +4091,13 @@ mod tests {
                 None => assert!(entries.is_empty(), "{mod_name}: expected empty entries, got {entries:?}"),
             }
         }
+        assert_eq!(
+            r.exposure.memory_entries(),
+            vec![
+                ("manifold-exposure-meter", 2_048),
+                ("manifold-exposure-adapt", 32),
+                ("manifold-exposure-uniforms", 48),
+            ]
+        );
     }
 }

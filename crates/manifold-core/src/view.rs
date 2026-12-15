@@ -697,6 +697,174 @@ pub enum ExposureMode {
     Fixed,
     /// Camera exposure value at ISO 100: exposure = 1 / (1.2 * 2^ev100).
     Manual { ev100: f32 },
+    /// Automatic exposure metered on the GPU and adapted over time (physical shading only).
+    Auto(AutoExposure),
+}
+
+/// Automatic exposure (`ExposureMode::Auto`), physical shading only. Every field has a default.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoExposure {
+    /// EV added to the result: +1 doubles image brightness. Applied after the clamp. Default 0.
+    pub compensation_ev: f32,
+    /// Range the metered EV100 is clamped to. Defaults -4 and 16.
+    pub min_ev100: f32,
+    pub max_ev100: f32,
+    /// Adaptation rates in 1/s: per frame, `1 - exp(-dt * speed)` of the gap closes. `speed_up` when
+    /// the scene got brighter (EV100 rising), `speed_down` when darker. Defaults 3 and 1.
+    pub speed_up: f32,
+    pub speed_down: f32,
+    /// Fractions of the metered weight ignored at the dark and bright ends. Defaults 0.10 and 0.95.
+    pub low_cut: f32,
+    pub high_cut: f32,
+}
+
+impl Default for AutoExposure {
+    fn default() -> Self {
+        Self {
+            compensation_ev: 0.0,
+            min_ev100: -4.0,
+            max_ev100: 16.0,
+            speed_up: 3.0,
+            speed_down: 1.0,
+            low_cut: 0.10,
+            high_cut: 0.95,
+        }
+    }
+}
+
+pub const EXPOSURE_METER_TILES: u32 = 16;
+pub const EXPOSURE_METER_SAMPLES: u32 = 8;
+pub const EXPOSURE_HISTOGRAM_BINS: u32 = 64;
+pub const EXPOSURE_LOG2_MIN: f32 = -16.0;
+pub const EXPOSURE_LOG2_MAX: f32 = 24.0;
+
+/// Meter tiles of an image of absolute luminance (cd/m2), row-major `width * height`:
+/// `EXPOSURE_METER_TILES^2` entries `[mean log2 L, weight]`, row-major by tile.
+pub fn exposure_meter_tiles(luminance: &[f32], width: u32, height: u32) -> Vec<[f32; 2]> {
+    let tile_count = (EXPOSURE_METER_TILES * EXPOSURE_METER_TILES) as usize;
+    if width == 0 || height == 0 || luminance.len() < (width as usize).saturating_mul(height as usize) {
+        return vec![[0.0, 0.0]; tile_count];
+    }
+    let lo_l = EXPOSURE_LOG2_MIN.exp2();
+    let hi_l = EXPOSURE_LOG2_MAX.exp2();
+    let mut out = Vec::with_capacity(tile_count);
+    for ty in 0..EXPOSURE_METER_TILES {
+        for tx in 0..EXPOSURE_METER_TILES {
+            let mut sum = 0.0_f32;
+            let mut count = 0u32;
+            for sy in 0..EXPOSURE_METER_SAMPLES {
+                let gy = ty * EXPOSURE_METER_SAMPLES + sy;
+                let py = (((2 * gy + 1) * height) / 256).min(height - 1);
+                for sx in 0..EXPOSURE_METER_SAMPLES {
+                    let gx = tx * EXPOSURE_METER_SAMPLES + sx;
+                    let px = (((2 * gx + 1) * width) / 256).min(width - 1);
+                    let l = luminance[(py * width + px) as usize];
+                    if l.is_nan() {
+                        continue;
+                    }
+                    let m = l.clamp(lo_l, hi_l).log2();
+                    sum += m;
+                    count += 1;
+                }
+            }
+            if count > 0 {
+                let cx = (tx as f32 + 0.5) / EXPOSURE_METER_TILES as f32;
+                let cy = (ty as f32 + 0.5) / EXPOSURE_METER_TILES as f32;
+                let dx = cx - 0.5;
+                let dy = cy - 0.5;
+                let r2 = (dx * dx + dy * dy) / 0.5;
+                out.push([sum / count as f32, 1.0 - 0.5 * r2]);
+            } else {
+                out.push([0.0, 0.0]);
+            }
+        }
+    }
+    out
+}
+
+impl AutoExposure {
+    /// Out-of-range values repaired: non-finite fields take the default; min/max clamped to
+    /// -10..=24 and swapped if reversed; speeds clamped to 0..=100; cuts clamped to 0..=1 and reset to
+    /// (0, 1) unless low < high.
+    pub fn sanitized(self) -> Self {
+        let def = Self::default();
+        let compensation_ev = if self.compensation_ev.is_finite() { self.compensation_ev } else { def.compensation_ev };
+        let mut min_ev100 = if self.min_ev100.is_finite() { self.min_ev100.clamp(-10.0, 24.0) } else { def.min_ev100 };
+        let mut max_ev100 = if self.max_ev100.is_finite() { self.max_ev100.clamp(-10.0, 24.0) } else { def.max_ev100 };
+        if min_ev100 > max_ev100 {
+            std::mem::swap(&mut min_ev100, &mut max_ev100);
+        }
+        let speed_up = if self.speed_up.is_finite() { self.speed_up.clamp(0.0, 100.0) } else { def.speed_up };
+        let speed_down = if self.speed_down.is_finite() { self.speed_down.clamp(0.0, 100.0) } else { def.speed_down };
+        let mut low_cut = if self.low_cut.is_finite() { self.low_cut.clamp(0.0, 1.0) } else { def.low_cut };
+        let mut high_cut = if self.high_cut.is_finite() { self.high_cut.clamp(0.0, 1.0) } else { def.high_cut };
+        if low_cut >= high_cut {
+            low_cut = 0.0;
+            high_cut = 1.0;
+        }
+        Self { compensation_ev, min_ev100, max_ev100, speed_up, speed_down, low_cut, high_cut }
+    }
+
+    /// The EV100 this frame aims for (clamped, compensation applied); `None` if no tile has weight.
+    pub fn target_ev100(&self, tiles: &[[f32; 2]]) -> Option<f32> {
+        let s = self.sanitized();
+        let bins = EXPOSURE_HISTOGRAM_BINS as usize;
+        let mut w_bin = [0.0_f32; EXPOSURE_HISTOGRAM_BINS as usize];
+        let mut s_bin = [0.0_f32; EXPOSURE_HISTOGRAM_BINS as usize];
+        let mut total_w = 0.0_f32;
+        let mut total_s = 0.0_f32;
+        let inv_span = 1.0 / (EXPOSURE_LOG2_MAX - EXPOSURE_LOG2_MIN);
+        for &[m, w] in tiles {
+            if !m.is_finite() || !w.is_finite() || w <= 0.0 {
+                continue;
+            }
+            let b = (((m - EXPOSURE_LOG2_MIN) * inv_span) * EXPOSURE_HISTOGRAM_BINS as f32)
+                .floor()
+                .clamp(0.0, (EXPOSURE_HISTOGRAM_BINS - 1) as f32) as usize;
+            w_bin[b] += w;
+            s_bin[b] += w * m;
+            total_w += w;
+            total_s += w * m;
+        }
+        if total_w <= 0.0 {
+            return None;
+        }
+        let lo = s.low_cut * total_w;
+        let hi = s.high_cut * total_w;
+        let mut cum = 0.0_f32;
+        let mut sum = 0.0_f32;
+        let mut wsum = 0.0_f32;
+        for b in 0..bins {
+            let wb = w_bin[b];
+            if wb <= 0.0 {
+                continue;
+            }
+            let c0 = cum;
+            let c1 = cum + wb;
+            cum = c1;
+            let inc = (c1.min(hi) - c0.max(lo)).max(0.0);
+            if inc > 0.0 {
+                sum += inc * (s_bin[b] / wb);
+                wsum += inc;
+            }
+        }
+        let mean = if wsum > 0.0 { sum / wsum } else { total_s / total_w };
+        Some((mean + 3.0).clamp(s.min_ev100, s.max_ev100) - s.compensation_ev)
+    }
+
+    /// One adaptation step from `prev` toward `target` over `dt` seconds.
+    pub fn adapt(&self, prev_ev100: f32, target_ev100: f32, dt: f32) -> f32 {
+        let s = self.sanitized();
+        if !prev_ev100.is_finite() {
+            return target_ev100;
+        }
+        if !target_ev100.is_finite() || !dt.is_finite() || dt <= 0.0 {
+            return prev_ev100;
+        }
+        let speed = if target_ev100 > prev_ev100 { s.speed_up } else { s.speed_down };
+        prev_ev100 + (target_ev100 - prev_ev100) * (1.0 - (-dt * speed).exp())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -747,10 +915,16 @@ impl Default for PostEffectsState {
 }
 
 impl PostEffectsState {
-    /// Preset for physical shading: AgX, no vignette, legacy bloom off, CleanModern profile;
-    /// everything else default.
+    /// Preset for physical shading: AgX, auto exposure, no vignette, legacy bloom off, CleanModern
+    /// profile; everything else default.
     pub fn photographic() -> Self {
-        Self { tone_mapper: ToneMapper::Agx, vignette: 0.0, bloom_intensity: 0.0, ..Self::default() }
+        Self {
+            tone_mapper: ToneMapper::Agx,
+            exposure_mode: ExposureMode::Auto(AutoExposure::default()),
+            vignette: 0.0,
+            bloom_intensity: 0.0,
+            ..Self::default()
+        }
     }
 
     /// The white-balance matrix of this state, or `None` when it is the identity

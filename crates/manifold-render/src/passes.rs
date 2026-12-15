@@ -244,6 +244,7 @@ impl Renderer {
         if ctx.shading == ShadingModel::Physical {
             time_mark(&mut ctx, PassId::Exposure, PassSpan::Last);
         }
+        self.upscaler.set_exposure_source((ctx.shading == ShadingModel::Physical).then(|| self.env.buffer()));
         self.upscaler.set_timestamp_writes(ctx.timer.upscale_writes());
         let upscaled = Self::encode_upscale(&mut self.upscaler, &mut ctx, umeta.jitter);
 
@@ -257,6 +258,7 @@ impl Renderer {
             physical: ctx.shading == ShadingModel::Physical,
             frame_index: ctx.frame_index,
             exposure_scale: post_exp,
+            auto_exposure: self.exposure.will_publish(),
         });
         queue.write_buffer(&self.post_uniform_buf, 0, bytemuck::bytes_of(&post_u));
 
@@ -900,6 +902,7 @@ impl Renderer {
         upscaled: &wgpu::TextureView,
         target_view: &wgpu::TextureView,
     ) {
+        self.exposure.publish(ctx.encoder, ctx.env.buffer());
         let present_bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("manifold-present-bg"),
             layout: &self.post_bgl,
@@ -951,6 +954,7 @@ pub(crate) struct PostFrame<'a> {
     pub physical: bool,
     pub frame_index: u32,
     pub exposure_scale: f32,
+    pub auto_exposure: bool,
 }
 
 pub(crate) fn post_dither_enabled(t: ToneMapper, physical: bool, debug_view: DebugView) -> bool {
@@ -974,10 +978,14 @@ pub(crate) fn post_uniforms_for(f: &PostFrame<'_>) -> PostUniforms {
     if wb.is_some() {
         bits |= crate::POST_FLAG_WHITE_BALANCE;
     }
+    if is_none && f.auto_exposure {
+        bits |= crate::POST_FLAG_AUTO_EXPOSURE;
+    }
     let m = wb.unwrap_or([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
     let tone_code = if is_none { f.post.tone_mapper.as_u32() } else { 0 };
+    let exp_w = if is_none && f.auto_exposure { f.post.exposure } else { f.exposure_scale };
     PostUniforms {
-        size_time_exp: [f.output_size.0 as f32, f.output_size.1 as f32, f.post.time, f.exposure_scale],
+        size_time_exp: [f.output_size.0 as f32, f.output_size.1 as f32, f.post.time, exp_w],
         effects: [
             if is_none { f.post.bloom_intensity } else { 0.0 },
             f.post.glitch,
@@ -1013,6 +1021,7 @@ mod post_uniform_tests {
             physical: false,
             frame_index: 17,
             exposure_scale: 1.0,
+            auto_exposure: false,
         });
         assert_eq!(u.size_time_exp, [256.0, 144.0, 0.0, 1.0]);
         assert_eq!(u.effects, [0.18, 0.0, 0.0, 0.0]);
@@ -1031,6 +1040,7 @@ mod post_uniform_tests {
             physical: true,
             frame_index: 17,
             exposure_scale: phys_exp,
+            auto_exposure: false,
         });
         assert_eq!(u_phys.size_time_exp[3].to_bits(), phys_exp.to_bits());
         assert_eq!(u_phys.tone[1] & crate::POST_FLAG_DITHER, crate::POST_FLAG_DITHER);
@@ -1064,6 +1074,7 @@ mod post_uniform_tests {
             physical: false,
             frame_index: 3,
             exposure_scale: 1.0,
+            auto_exposure: false,
         });
         assert_ne!(u.tone[1] & crate::POST_FLAG_WHITE_BALANCE, 0);
         let m = white_balance_matrix(3200.0, 0.0);
@@ -1079,6 +1090,7 @@ mod post_uniform_tests {
             physical: true,
             frame_index: 3,
             exposure_scale: 1.0,
+            auto_exposure: false,
         });
         assert_eq!(u_dbg.tone[0], 0);
         assert_eq!(u_dbg.tone[1], 0);

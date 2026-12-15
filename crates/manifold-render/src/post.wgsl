@@ -176,6 +176,10 @@ fn fs_post_present(in: VsOut) -> @location(0) vec4<f32> {
   if ((env.flags.y & 1u) != 0u) {
     exp_scale = u.size_time_exp.w / max(env.exposure.x, 1.0e-12);
   }
+  if ((u.tone.y & POST_FLAG_AUTO_EXPOSURE) != 0u) {
+    // Auto exposure: CPU wrote w = post.exposure; publish copied (E, ev, P, E / P) into bytes 0-15.
+    exp_scale = u.size_time_exp.w * env.exposure.x / max(env.exposure.z, 1.0e-30);
+  }
   let bloom_amt = u.effects.x;
   let glitch = u.effects.y;
   let threat = u.effects.z;
