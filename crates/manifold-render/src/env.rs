@@ -433,11 +433,14 @@ fn probe_block(physical: bool) -> ([f32; 4], [u32; 4]) {
     }
 }
 
-fn mode_block(scene: &FrameScene<'_>, physical: bool, _config: &RenderConfig) -> [u32; 4] {
+fn mode_block(scene: &FrameScene<'_>, physical: bool, config: &RenderConfig) -> [u32; 4] {
     if !physical {
         return [0, 0, 0, 0];
     }
     let mut y = 1u32;
+    if config.denoise == crate::Denoise::Raw {
+        y |= 2;
+    }
     if scene.sky.enabled {
         y |= 4;
     }

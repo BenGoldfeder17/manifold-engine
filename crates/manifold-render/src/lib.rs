@@ -21,6 +21,9 @@ pub use blue_noise::{BLUE_NOISE_SEED, BLUE_NOISE_SIZE, blue_noise_data, generate
 mod cell_runs;
 pub mod debug_cpu;
 mod denoise;
+pub use denoise::Denoise;
+#[doc(hidden)]
+pub use denoise::{DenoiseReadback, DenoiseTuning};
 pub mod device;
 pub mod env;
 pub mod env_map;
@@ -249,6 +252,9 @@ pub struct RenderConfig {
     /// [`Renderer::upload_large_mesh_textures`]) for colour mips of the new model.
     #[serde(default)]
     pub shading: ShadingModel,
+    /// Physical mode only: whether lighting is denoised (default) or shown raw.
+    #[serde(default)]
+    pub denoise: Denoise,
 }
 
 impl Default for RenderConfig {
@@ -262,6 +268,7 @@ impl Default for RenderConfig {
             max_render_height: 0,
             debug_view: DebugView::None,
             shading: ShadingModel::Stylised,
+            denoise: Denoise::Filtered,
         }
     }
 }
