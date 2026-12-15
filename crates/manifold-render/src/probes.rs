@@ -628,6 +628,7 @@ pub(crate) struct Probes {
     last_frame: Option<u32>,
     last_rr_first: u32,
     warned_capacity: bool,
+    updates_enabled: bool,
 }
 
 impl Probes {
@@ -668,6 +669,7 @@ impl Probes {
             last_frame: None,
             last_rr_first: 0,
             warned_capacity: false,
+            updates_enabled: true,
         }
     }
 
@@ -763,6 +765,15 @@ impl Probes {
                 mapped_at_creation: false,
             });
             self.batch_buf = Some(buf);
+        }
+
+        if !self.updates_enabled {
+            let (probe, probe_grid) = self.env_block();
+            let mut env_bytes = [0u8; 32];
+            env_bytes[..16].copy_from_slice(bytemuck::bytes_of(&probe));
+            env_bytes[16..].copy_from_slice(bytemuck::bytes_of(&probe_grid));
+            ctx.queue.write_buffer(ctx.env.buffer(), 240, &env_bytes);
+            return;
         }
 
         let atlas = self.atlas.as_ref().unwrap();
@@ -1106,6 +1117,14 @@ impl crate::Renderer {
             updated_cells: self.probes.schedule.updated_cells(),
             valid: self.probes.schedule.folded_since_reset(),
         }
+    }
+
+    /// Test and tuning hook: `false` stops the probe hook from tracing and blending (the atlas
+    /// keeps its contents; after a level upload it is re-created empty, so lookups use the fill).
+    /// Default `true`. No effect in stylised mode.
+    #[doc(hidden)]
+    pub fn set_probe_updates(&mut self, on: bool) {
+        self.probes.updates_enabled = on;
     }
 
     /// Physical mode: render `frames` frames of `scene` into a scratch target, each submitted, so
