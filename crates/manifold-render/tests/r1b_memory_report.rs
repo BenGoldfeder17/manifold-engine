@@ -8,7 +8,7 @@ use manifold_render::{RenderConfig, ShadingModel, UpscaleMode, texture_footprint
 
 const MODULE_DUMMIES: [(&str, u64); 7] = [
     ("manifold-env-uniforms", 512),
-    ("manifold-blue-noise", 2),
+    ("manifold-blue-noise", 32_768),
     ("manifold-mesh-materials", 65_536),
     ("manifold-env-map", 8),
     ("manifold-probe-atlas", 8),

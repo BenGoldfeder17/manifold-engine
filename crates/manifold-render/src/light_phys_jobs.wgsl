@@ -43,7 +43,7 @@ struct PhysPixel {
   refl_dist: f32,
 }
 
-// Dimension table for `phys_rand2`:
+// Dimension table for `phys_rand2` (16 dimensions per frame):
 // 0: job 0 local-light pick
 // 1: job 1 local-light pick
 // 2: sun disc (job 4)
@@ -55,11 +55,20 @@ struct PhysPixel {
 // 8: slot A local-light sample
 // 9: slot B local-light sample
 // 10-15: reserved
+const PHYS_NOISE_DIMS: u32 = 16u;
+const BN_ALPHA_X: u32 = 3242174889u; // 0.7548776662 * 2^32 (1 / plastic number)
+const BN_ALPHA_Y: u32 = 2447445413u; // 0.5698402910 * 2^32 (1 / plastic number^2)
+
+fn blue_noise2(ip: vec2<i32>, frame: u32, dim: u32) -> vec2<f32> {
+  let k = frame * PHYS_NOISE_DIMS + dim;
+  let off = vec2<u32>((k * BN_ALPHA_X) >> 25u, (k * BN_ALPHA_Y) >> 25u);
+  let p = (vec2<u32>(ip) + off) & vec2<u32>(127u);
+  let t = textureLoad(t_blue_noise, vec2<i32>(p), 0).rg;
+  return (round(t * 255.0) + 0.5) / 256.0;
+}
+
 fn phys_rand2(pp: ptr<function, PhysPixel>, dim: u32) -> vec2<f32> {
-  return vec2<f32>(
-    hash_f32((*pp).seed, 1000u + 2u * dim),
-    hash_f32((*pp).seed, 1001u + 2u * dim),
-  );
+  return blue_noise2((*pp).ip, u.mode_flags.z, dim);
 }
 
 fn phys_emission(s: PrimarySurface) -> vec3<f32> {

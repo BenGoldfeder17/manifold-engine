@@ -15,6 +15,8 @@
 
 mod bloom;
 mod blue_noise;
+#[doc(hidden)]
+pub use blue_noise::{BLUE_NOISE_SEED, BLUE_NOISE_SIZE, blue_noise_data, generate_blue_noise};
 mod cell_runs;
 pub mod debug_cpu;
 mod denoise;
@@ -4056,7 +4058,7 @@ mod tests {
         let r = crate::test_support::renderer_for(&ctx, RenderConfig::default());
         let expected = [
             ("env", r.env.memory_entries(), Some(512)),
-            ("blue_noise", r.blue_noise.memory_entries(), Some(2)),
+            ("blue_noise", r.blue_noise.memory_entries(), Some(32_768)),
             ("mesh_materials", r.mesh_materials.memory_entries(), Some(65_536)),
             ("environment", r.environment.memory_entries(), Some(8)),
             ("probes", r.probes.memory_entries(), Some(8)),
