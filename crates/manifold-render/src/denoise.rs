@@ -1,5 +1,6 @@
 //! Spatial-temporal physical denoiser hook: previous G-buffer history, portal-aware reprojection,
-//! temporal diffuse and sun-visibility accumulation, and test capture readback.
+//! temporal diffuse, sun-visibility, and roughness-limited specular accumulation, dynamic target
+//! sizing across render-size steps, and test capture readback.
 
 use crate::memory::texture_bytes;
 use crate::passes::PassCtx;
@@ -36,11 +37,28 @@ pub struct DenoiseTuning {
     pub antilag_k: f32,
     /// History length the antilag rule cuts to, frames. Default: 2.0.
     pub antilag_len: f32,
+    /// Longest specular history at roughness 0.1 (linear to `spec_len_rough` at 0.8). Default: 4.
+    pub spec_len_smooth: f32,
+    /// Longest specular history at roughness 0.8 (linear from `spec_len_smooth` at 0.1). Default: 24.
+    pub spec_len_rough: f32,
+    /// Below this roughness the specular history follows the reflected image; 0 = never. Default: 0.3.
+    pub virtual_max_rough: f32,
+    /// Specular antilag threshold in standard deviations; 0 = off. Default: 3.0.
+    pub spec_antilag_k: f32,
 }
 
 impl Default for DenoiseTuning {
     fn default() -> Self {
-        Self { diff_max_len: 32.0, moments_alpha_min: 0.2, antilag_k: 3.0, antilag_len: 2.0 }
+        Self {
+            diff_max_len: 32.0,
+            moments_alpha_min: 0.2,
+            antilag_k: 3.0,
+            antilag_len: 2.0,
+            spec_len_smooth: 4.0,
+            spec_len_rough: 24.0,
+            virtual_max_rough: 0.3,
+            spec_antilag_k: 3.0,
+        }
     }
 }
 
@@ -73,7 +91,7 @@ pub(super) struct DenoiseUniforms {
     pub prev_own_up: [f32; 4],
     /// History accumulation parameters: `[diff_max_len, moments_alpha_min, antilag_k, antilag_len]`.
     pub hist: [f32; 4],
-    /// Specular history parameters.
+    /// Specular history parameters: `[spec_len_smooth, spec_len_rough, virtual_max_rough, spec_antilag_k]`.
     pub spec: [f32; 4],
     /// Spatial filter parameters.
     pub filter: [f32; 4],
@@ -96,6 +114,7 @@ enum ViewRef {
     RawSpec,
     SunTerm,
     HistDiff(usize),
+    HistSpec(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -187,19 +206,20 @@ impl CaptureTargets {
 }
 
 struct DenoiseTargets {
-    size: (u32, u32),
+    alloc: (u32, u32),
+    alloc_output: (u32, u32),
     prev_pos_t: TexView,
     prev_ids: TexView,
     prev_norm_mot: TexView,
     hist_diff: [TexView; 2],
     moments: [TexView; 2],
+    hist_spec: [TexView; 2],
     capture: Option<CaptureTargets>,
-    dummy_f32: TexView,
 }
 
 impl DenoiseTargets {
-    fn new(device: &wgpu::Device, queue: &wgpu::Queue, size: (u32, u32), capture: bool) -> Self {
-        let (w, h) = (size.0.max(1), size.1.max(1));
+    fn new(device: &wgpu::Device, alloc: (u32, u32), alloc_output: (u32, u32), capture: bool) -> Self {
+        let (w, h) = (alloc.0.max(1), alloc.1.max(1));
         let prev_usage = wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING;
         let hist_usage = wgpu::TextureUsages::RENDER_ATTACHMENT
             | wgpu::TextureUsages::TEXTURE_BINDING
@@ -224,27 +244,22 @@ impl DenoiseTargets {
             TexView::new_2d(device, "manifold-denoise-moments-0", w, h, wgpu::TextureFormat::Rgba16Float, hist_usage),
             TexView::new_2d(device, "manifold-denoise-moments-1", w, h, wgpu::TextureFormat::Rgba16Float, hist_usage),
         ];
-        let dummy_f32 = TexView::new_2d(
-            device,
-            "manifold-denoise-dummy",
-            1,
-            1,
-            wgpu::TextureFormat::Rgba16Float,
-            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        );
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &dummy_f32.tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &[0u8; 8],
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(8), rows_per_image: Some(1) },
-            wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
-        );
+        let hist_spec = [
+            TexView::new_2d(device, "manifold-denoise-hist-spec-0", w, h, wgpu::TextureFormat::Rgba16Float, hist_usage),
+            TexView::new_2d(device, "manifold-denoise-hist-spec-1", w, h, wgpu::TextureFormat::Rgba16Float, hist_usage),
+        ];
         let capture = capture.then(|| CaptureTargets::new(device, w, h));
-        Self { size: (w, h), prev_pos_t, prev_ids, prev_norm_mot, hist_diff, moments, capture, dummy_f32 }
+        Self {
+            alloc: (w, h),
+            alloc_output: (alloc_output.0.max(1), alloc_output.1.max(1)),
+            prev_pos_t,
+            prev_ids,
+            prev_norm_mot,
+            hist_diff,
+            moments,
+            hist_spec,
+            capture,
+        }
     }
 }
 
@@ -300,6 +315,25 @@ impl DenoiseModule {
         }
     }
 
+    fn ensure_targets(&mut self, device: &wgpu::Device, render_size: (u32, u32), output_size: (u32, u32)) -> bool {
+        let (rw, rh) = (render_size.0.max(1), render_size.1.max(1));
+        let (ow, oh) = (output_size.0.max(1), output_size.1.max(1));
+        let need_realloc =
+            self.targets.as_ref().is_none_or(|t| t.alloc_output != (ow, oh) || rw > t.alloc.0 || rh > t.alloc.1);
+        if need_realloc {
+            self.targets = Some(DenoiseTargets::new(device, (rw, rh), (ow, oh), self.capture));
+            true
+        } else {
+            let targets = self.targets.as_mut().unwrap();
+            if self.capture && targets.capture.is_none() {
+                targets.capture = Some(CaptureTargets::new(device, targets.alloc.0, targets.alloc.1));
+            } else if !self.capture && targets.capture.is_some() {
+                targets.capture = None;
+            }
+            false
+        }
+    }
+
     fn build_reproject_bg(&self, device: &wgpu::Device, bind: &AccumulateViews<'_>) -> wgpu::BindGroup {
         let pipelines = self.pipelines.as_ref().expect("denoise pipelines created");
         device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -332,7 +366,7 @@ impl DenoiseModule {
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         bind: &AccumulateViews<'_>,
-        out: [&wgpu::TextureView; 2],
+        out: [&wgpu::TextureView; 3],
         size: (u32, u32),
     ) {
         let pipelines = self.pipelines.as_ref().expect("denoise pipelines created");
@@ -340,7 +374,7 @@ impl DenoiseModule {
         let (rw, rh) = (size.0.max(1), size.1.max(1));
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("manifold-denoise-accumulate"),
-            color_attachments: &[Some(clear_att(out[0])), Some(clear_att(out[1]))],
+            color_attachments: &[Some(clear_att(out[0])), Some(clear_att(out[1])), Some(clear_att(out[2]))],
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
@@ -358,37 +392,35 @@ impl DenoiseModule {
         if ctx.shading != ShadingModel::Physical {
             return;
         }
-        let Some(pipelines) = self.pipelines.as_ref() else {
+        if self.pipelines.is_none() {
             return;
-        };
+        }
         let Some(pt) = ctx.targets.physical.as_ref() else {
             return;
         };
 
         let (rw, rh) = (ctx.render_size.0.max(1), ctx.render_size.1.max(1));
-        let reallocated = if self.targets.as_ref().is_none_or(|t| t.size != (rw, rh)) {
-            self.targets = Some(DenoiseTargets::new(ctx.device, ctx.queue, (rw, rh), self.capture));
-            true
-        } else {
-            let targets = self.targets.as_mut().unwrap();
-            if self.capture && targets.capture.is_none() {
-                targets.capture = Some(CaptureTargets::new(ctx.device, targets.size.0, targets.size.1));
-            } else if !self.capture && targets.capture.is_some() {
-                targets.capture = None;
-            }
-            false
-        };
+        let reallocated = self.ensure_targets(ctx.device, ctx.render_size, ctx.output_size);
 
         let dbg = ctx.config.debug_view.as_u32();
         let run_filtered = ctx.config.denoise == Denoise::Filtered && dbg != 10 && dbg != 11;
 
-        let history_allowed = !ctx.scene_reset
+        let mut history_allowed = !ctx.scene_reset
             && !reallocated
-            && self.last.is_some_and(|l| {
-                l.frame_index.wrapping_add(1) == ctx.frame_index
-                    && l.render_size == ctx.render_size
-                    && l.output_size == ctx.output_size
-            });
+            && self
+                .last
+                .is_some_and(|l| l.frame_index.wrapping_add(1) == ctx.frame_index && l.output_size == ctx.output_size);
+        let mut cam_source = 0u32;
+        if history_allowed
+            && let Some(l) = self.last
+            && l.render_size != ctx.render_size
+        {
+            if l.camera.cell == ctx.camera.cell {
+                cam_source = 1;
+            } else {
+                history_allowed = false;
+            }
+        }
         let history_valid =
             run_filtered && history_allowed && self.hist_frame.is_some_and(|f| f.wrapping_add(1) == ctx.frame_index);
 
@@ -418,7 +450,7 @@ impl DenoiseModule {
         let flags_x = u32::from(history_allowed) | (u32::from(history_valid) << 1);
         let uniforms = DenoiseUniforms {
             sizes: [rw as f32, rh as f32, prev_rw as f32, prev_rh as f32],
-            flags: [flags_x, 0, prev_mir, u32::from(self.capture)],
+            flags: [flags_x, cam_source, prev_mir, u32::from(self.capture)],
             prev_own_pos_tan,
             prev_own_fwd_aspect,
             prev_own_right,
@@ -429,10 +461,16 @@ impl DenoiseModule {
                 self.tuning.antilag_k,
                 self.tuning.antilag_len,
             ],
-            spec: [0.0; 4],
+            spec: [
+                self.tuning.spec_len_smooth,
+                self.tuning.spec_len_rough,
+                self.tuning.virtual_max_rough,
+                self.tuning.spec_antilag_k,
+            ],
             filter: [0.0; 4],
             filter2: [0.0; 4],
         };
+        let pipelines = self.pipelines.as_ref().unwrap();
         ctx.queue.write_buffer(&pipelines.uniforms_buf, 0, bytemuck::bytes_of(&uniforms));
 
         let targets = self.targets.as_ref().unwrap();
@@ -454,7 +492,7 @@ impl DenoiseModule {
             sun_term: &pt.sun_term_view,
             hist_diff: &targets.hist_diff[read_idx].view,
             hist_moments: &targets.moments[read_idx].view,
-            hist_spec: &targets.dummy_f32.view,
+            hist_spec: &targets.hist_spec[read_idx].view,
             albedo_rough: &ctx.targets.albedo_rough_view,
         };
 
@@ -463,7 +501,11 @@ impl DenoiseModule {
                 ctx.device,
                 ctx.encoder,
                 &bind,
-                [&targets.hist_diff[write_idx].view, &targets.moments[write_idx].view],
+                [
+                    &targets.hist_diff[write_idx].view,
+                    &targets.moments[write_idx].view,
+                    &targets.hist_spec[write_idx].view,
+                ],
                 (rw, rh),
             );
         }
@@ -512,8 +554,11 @@ impl DenoiseModule {
         copy_tex(ctx.encoder, &ctx.targets.g_norm_mot, &targets.prev_norm_mot.tex);
 
         if run_filtered {
-            self.choice =
-                ResolveChoice { diff: ViewRef::HistDiff(write_idx), spec: ViewRef::RawSpec, vis: ViewRef::SunTerm };
+            self.choice = ResolveChoice {
+                diff: ViewRef::HistDiff(write_idx),
+                spec: ViewRef::HistSpec(write_idx),
+                vis: ViewRef::SunTerm,
+            };
             self.hist_read = write_idx;
             self.hist_frame = Some(ctx.frame_index);
         }
@@ -536,6 +581,7 @@ impl DenoiseModule {
             ViewRef::RawSpec => &targets.spec_em_view,
             ViewRef::SunTerm => &physical.sun_term_view,
             ViewRef::HistDiff(i) => &self.targets.as_ref().expect("denoise targets allocated").hist_diff[i].view,
+            ViewRef::HistSpec(i) => &self.targets.as_ref().expect("denoise targets allocated").hist_spec[i].view,
         };
         DenoiseViews {
             diffuse: pick(self.choice.diff),
@@ -638,6 +684,7 @@ impl DenoiseModule {
                 targets: &[
                     Some(color_target(wgpu::TextureFormat::Rgba16Float)),
                     Some(color_target(wgpu::TextureFormat::Rgba16Float)),
+                    Some(color_target(wgpu::TextureFormat::Rgba16Float)),
                 ],
             }),
             primitive: wgpu::PrimitiveState::default(),
@@ -667,7 +714,8 @@ impl DenoiseModule {
             out.push(("manifold-denoise-hist-diff-1", texture_bytes(&t.hist_diff[1].tex)));
             out.push(("manifold-denoise-moments-0", texture_bytes(&t.moments[0].tex)));
             out.push(("manifold-denoise-moments-1", texture_bytes(&t.moments[1].tex)));
-            out.push(("manifold-denoise-dummy", texture_bytes(&t.dummy_f32.tex)));
+            out.push(("manifold-denoise-hist-spec-0", texture_bytes(&t.hist_spec[0].tex)));
+            out.push(("manifold-denoise-hist-spec-1", texture_bytes(&t.hist_spec[1].tex)));
             if let Some(c) = t.capture.as_ref() {
                 out.push(("manifold-denoise-capture-reproj", texture_bytes(&c.reproj.tex)));
                 out.push(("manifold-denoise-capture-raw-diff", texture_bytes(&c.raw_diff.tex)));
@@ -698,6 +746,8 @@ pub struct DenoiseReadback {
     /// x, y = first and second moment of diffuse luminance; z = mean sun visibility (`-1` = none
     /// yet); w = second moment of the visibility.
     pub moments: Option<Vec<[f32; 4]>>,
+    /// The accumulated specular written this frame: rgb pre-exposed, a = specular history length.
+    pub history_spec: Option<Vec<[f32; 4]>>,
 }
 
 fn decode_rgba32f(raw: &[u8]) -> Vec<[f32; 4]> {
@@ -739,7 +789,24 @@ impl Renderer {
             1.0,
             diff_max_len,
         );
-        self.denoise.tuning = DenoiseTuning { diff_max_len, moments_alpha_min, antilag_k, antilag_len };
+        let spec_len_smooth =
+            sanitize_tuning_f32("spec_len_smooth", tuning.spec_len_smooth, cur.spec_len_smooth, 1.0, 255.0);
+        let spec_len_rough =
+            sanitize_tuning_f32("spec_len_rough", tuning.spec_len_rough, cur.spec_len_rough, 1.0, 255.0);
+        let virtual_max_rough =
+            sanitize_tuning_f32("virtual_max_rough", tuning.virtual_max_rough, cur.virtual_max_rough, 0.0, 1.0);
+        let spec_antilag_k =
+            sanitize_tuning_f32("spec_antilag_k", tuning.spec_antilag_k, cur.spec_antilag_k, 0.0, 100.0);
+        self.denoise.tuning = DenoiseTuning {
+            diff_max_len,
+            moments_alpha_min,
+            antilag_k,
+            antilag_len,
+            spec_len_smooth,
+            spec_len_rough,
+            virtual_max_rough,
+            spec_antilag_k,
+        };
     }
 
     /// Current runtime tuning parameters of the physical denoiser.
@@ -766,16 +833,26 @@ impl Renderer {
             ),
             None => (None, None, None),
         };
-        let (history_diff, moments) = if self.denoise.hist_frame == Some(last.frame_index) {
+        let (history_diff, moments, history_spec) = if self.denoise.hist_frame == Some(last.frame_index) {
             let idx = self.denoise.hist_read;
             (
                 Some(decode_rgba16f(&read_texture(device, queue, &targets.hist_diff[idx].tex, w, h, 8))),
                 Some(decode_rgba16f(&read_texture(device, queue, &targets.moments[idx].tex, w, h, 8))),
+                Some(decode_rgba16f(&read_texture(device, queue, &targets.hist_spec[idx].tex, w, h, 8))),
             )
         } else {
-            (None, None)
+            (None, None, None)
         };
-        Some(DenoiseReadback { width: w, height: h, reprojection, raw_diff, raw_spec, history_diff, moments })
+        Some(DenoiseReadback {
+            width: w,
+            height: h,
+            reprojection,
+            raw_diff,
+            raw_spec,
+            history_diff,
+            moments,
+            history_spec,
+        })
     }
 }
 

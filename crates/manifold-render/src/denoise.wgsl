@@ -57,6 +57,8 @@ const DN_F16_MAX: f32 = 65000.0;
 const DN_MOMENT_LUMA_MAX: f32 = 250.0;
 const DN_ANTILAG_REL: f32 = 0.1;
 const DN_ANTILAG_RESET_RATIO: f32 = 3.0;
+const DN_SPEC_GLASS_LEN: f32 = 2.0;
+const DN_SPEC_INVALID_BELOW: f32 = -1.5;
 
 fn dn_finite(x: f32) -> bool {
   return (bitcast<u32>(x) & 0x7F800000u) != 0x7F800000u;
@@ -76,6 +78,14 @@ fn dn_diff_indirect_valid(a: f32) -> bool {
 
 fn dn_aux_direct_valid(a: f32) -> bool {
   return (dn_alpha_bits(a) & 1u) != 0u;
+}
+
+fn dn_aux_class(a: f32) -> u32 {
+  return (dn_alpha_bits(a) >> 1u) & 7u;
+}
+
+fn dn_spec_max_len(rough: f32) -> f32 {
+  return mix(dn.spec.x, dn.spec.y, clamp((rough - 0.1) / 0.7, 0.0, 1.0));
 }
 
 fn dn_oct_decode(p: vec2<f32>) -> vec3<f32> {
@@ -378,6 +388,7 @@ fn fs_dn_capture(@builtin(position) frag: vec4<f32>) -> DnCaptureOut {
 struct DnAccumOut {
   @location(0) hist_diff: vec4<f32>,
   @location(1) moments: vec4<f32>,
+  @location(2) hist_spec: vec4<f32>,
 }
 
 @fragment
@@ -388,21 +399,39 @@ fn fs_dn_accumulate(@builtin(position) frag: vec4<f32>) -> DnAccumOut {
   if (!s.lit) {
     out.hist_diff = vec4<f32>(0.0, 0.0, 0.0, 0.0);
     out.moments = vec4<f32>(0.0, 0.0, -1.0, 0.0);
+    out.hist_spec = vec4<f32>(0.0, 0.0, 0.0, 0.0);
     return out;
   }
 
   let c = textureLoad(t_raw_diff, ip, 0);
   let aux = textureLoad(t_aux, ip, 0);
   let sun = textureLoad(t_sun_term, ip, 0);
+  let sp = textureLoad(t_raw_spec, ip, 0);
+  let rough = textureLoad(t_albedo_rough, ip, 0).a;
+
   let diff_ok = dn_finite3(c.rgb) && dn_diff_indirect_valid(c.a) && dn_aux_direct_valid(aux.a);
   let vis = sun.a;
   let vis_ok = dn_finite(vis) && vis >= 0.0;
   let luma = select(0.0, clamp(dot(c.rgb, DN_LUMA), 0.0, DN_MOMENT_LUMA_MAX), diff_ok);
 
+  let surf_class = dn_aux_class(aux.a);
+  let spec_invalid_marker = dn_finite(sp.a) && sp.a < DN_SPEC_INVALID_BELOW;
+  let spec_ok = dn_finite3(sp.rgb) && dn_aux_direct_valid(aux.a) && !spec_invalid_marker;
+  var len_max_s = dn_spec_max_len(rough);
+  if (surf_class == 1u || surf_class == 2u || surf_class == 3u) {
+    len_max_s = min(len_max_s, DN_SPEC_GLASS_LEN);
+  }
+
+  let e_raw = dn_env.exposure.w;
+  let e = select(1.0, e_raw, dn_finite(e_raw) && (e_raw > 0.0));
+
   var h = vec4<f32>(0.0);
   var m = vec4<f32>(0.0, 0.0, -1.0, 0.0);
   var hist_len = 0.0;
   var hist_vis_known = false;
+
+  var hs = vec4<f32>(0.0);
+  var hist_len_s = 0.0;
 
   if ((dn.flags.x & 2u) != 0u) {
     let r = dn_reproject(ip, s, s.x);
@@ -436,8 +465,6 @@ fn fs_dn_accumulate(@builtin(position) frag: vec4<f32>) -> DnAccumOut {
       }
       let h_avg = h_acc / ws;
       let m_xy_avg = m_xy_acc / ws;
-      let e_raw = dn_env.exposure.w;
-      let e = select(1.0, e_raw, dn_finite(e_raw) && (e_raw > 0.0));
       let h_rgb = h_avg.rgb * e;
       let m_x = m_xy_avg.x * e;
       let m_y = m_xy_avg.y * (e * e);
@@ -453,9 +480,46 @@ fn fs_dn_accumulate(@builtin(position) frag: vec4<f32>) -> DnAccumOut {
         }
       }
     }
+
+    var rs = r;
+    if (!s.vm && rough < dn.spec.z && dn_finite(sp.a) && sp.a > 0.0) {
+      let dir_s = (s.x - dn_frame.cam_pos_tan.xyz) / max(s.t, 1.0e-4);
+      let xv = s.x + dir_s * sp.a;
+      let rv = dn_reproject(ip, s, xv);
+      if (rv.ok) {
+        rs = rv;
+      }
+    }
+    if (rs.ok) {
+      let ws_s = dot(rs.w, vec4<f32>(1.0));
+      var hs_acc = vec4<f32>(0.0);
+      for (var k: u32 = 0u; k < 4u; k = k + 1u) {
+        var wk = rs.w.x;
+        if (k == 1u) {
+          wk = rs.w.y;
+        } else if (k == 2u) {
+          wk = rs.w.z;
+        } else if (k == 3u) {
+          wk = rs.w.w;
+        }
+        if (wk <= 0.0) {
+          continue;
+        }
+        let q = rs.base + vec2<i32>(i32(k & 1u), i32((k >> 1u) & 1u));
+        hs_acc = hs_acc + textureLoad(t_hist_spec, q, 0) * wk;
+      }
+      let hs_avg = hs_acc / ws_s;
+      let hs_rgb = hs_avg.rgb * e;
+      if (dn_finite3(hs_rgb) && dn_finite(hs_avg.a)) {
+        hs = vec4<f32>(hs_rgb, clamp(hs_avg.a, 0.0, len_max_s));
+        hist_len_s = hs.a;
+      }
+    }
   }
 
-  if (hist_len > 0.0 && dn.hist.z > 0.0) {
+  let run_diff_al = hist_len > 0.0 && dn.hist.z > 0.0;
+  let run_spec_al = hist_len_s > 0.0 && dn.spec.w > 0.0;
+  if (run_diff_al || run_spec_al) {
     let cur_w = i32(dn.sizes.x);
     let cur_h = i32(dn.sizes.y);
     var n_d = 0.0;
@@ -464,6 +528,9 @@ fn fs_dn_accumulate(@builtin(position) frag: vec4<f32>) -> DnAccumOut {
     var n_v = 0.0;
     var sum_v = 0.0;
     var sum_v2 = 0.0;
+    var n_s = 0.0;
+    var sum_s = 0.0;
+    var sum_s2 = 0.0;
 
     for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
       for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
@@ -475,46 +542,74 @@ fn fs_dn_accumulate(@builtin(position) frag: vec4<f32>) -> DnAccumOut {
         if (!dn_is_lit_surface(n_ids.y & 0xFu)) {
           continue;
         }
-        let n_diff = textureLoad(t_raw_diff, np, 0);
         let n_aux = textureLoad(t_aux, np, 0);
-        if (dn_finite3(n_diff.rgb) && dn_diff_indirect_valid(n_diff.a) && dn_aux_direct_valid(n_aux.a)) {
-          let nl = clamp(dot(n_diff.rgb, DN_LUMA), 0.0, DN_MOMENT_LUMA_MAX);
-          sum_l = sum_l + nl;
-          sum_l2 = sum_l2 + nl * nl;
-          n_d = n_d + 1.0;
+        let n_direct_ok = dn_aux_direct_valid(n_aux.a);
+        if (run_diff_al) {
+          let n_diff = textureLoad(t_raw_diff, np, 0);
+          if (dn_finite3(n_diff.rgb) && dn_diff_indirect_valid(n_diff.a) && n_direct_ok) {
+            let nl = clamp(dot(n_diff.rgb, DN_LUMA), 0.0, DN_MOMENT_LUMA_MAX);
+            sum_l = sum_l + nl;
+            sum_l2 = sum_l2 + nl * nl;
+            n_d = n_d + 1.0;
+          }
+          let n_sun = textureLoad(t_sun_term, np, 0);
+          if (dn_finite(n_sun.a) && n_sun.a >= 0.0) {
+            let nv = n_sun.a;
+            sum_v = sum_v + nv;
+            sum_v2 = sum_v2 + nv * nv;
+            n_v = n_v + 1.0;
+          }
         }
-        let n_sun = textureLoad(t_sun_term, np, 0);
-        if (dn_finite(n_sun.a) && n_sun.a >= 0.0) {
-          let nv = n_sun.a;
-          sum_v = sum_v + nv;
-          sum_v2 = sum_v2 + nv * nv;
-          n_v = n_v + 1.0;
+        if (run_spec_al) {
+          let n_sp = textureLoad(t_raw_spec, np, 0);
+          let n_sp_bad = dn_finite(n_sp.a) && n_sp.a < DN_SPEC_INVALID_BELOW;
+          if (dn_finite3(n_sp.rgb) && n_direct_ok && !n_sp_bad) {
+            let nsl = max(dot(n_sp.rgb, DN_LUMA), 0.0);
+            sum_s = sum_s + nsl;
+            sum_s2 = sum_s2 + nsl * nsl;
+            n_s = n_s + 1.0;
+          }
         }
       }
     }
 
-    let lh = max(dot(h.rgb, DN_LUMA), 0.0);
-    let sd_h = sqrt(max(m.y - m.x * m.x, 0.0));
-    var mu = 0.0;
-    var fired_d = false;
-    if (n_d > 0.0) {
-      mu = sum_l / n_d;
-      let sd = sqrt(max(sum_l2 / n_d - mu * mu, 0.0));
-      fired_d = abs(lh - mu) > dn.hist.z * (sd + sd_h) + DN_ANTILAG_REL * max(mu, lh);
+    if (run_diff_al) {
+      let lh = max(dot(h.rgb, DN_LUMA), 0.0);
+      let sd_h = sqrt(max(m.y - m.x * m.x, 0.0));
+      var mu = 0.0;
+      var fired_d = false;
+      if (n_d > 0.0) {
+        mu = sum_l / n_d;
+        let sd = sqrt(max(sum_l2 / n_d - mu * mu, 0.0));
+        fired_d = abs(lh - mu) > dn.hist.z * (sd + sd_h) + DN_ANTILAG_REL * max(mu, lh);
+      }
+      var fired_v = false;
+      if (hist_vis_known && n_v > 0.0) {
+        let mu_v = sum_v / n_v;
+        let sd_v = sqrt(max(sum_v2 / n_v - mu_v * mu_v, 0.0));
+        let sd_vh = sqrt(max(m.w - m.z * m.z, 0.0));
+        fired_v = abs(m.z - mu_v) > dn.hist.z * (sd_v + sd_vh) + DN_ANTILAG_REL;
+      }
+      if (fired_d || fired_v) {
+        hist_len = min(hist_len, dn.hist.w);
+      }
+      if (fired_d && max(lh, mu) > DN_ANTILAG_RESET_RATIO * min(lh, mu)) {
+        hist_len = 0.0;
+        hist_vis_known = false;
+      }
     }
-    var fired_v = false;
-    if (hist_vis_known && n_v > 0.0) {
-      let mu_v = sum_v / n_v;
-      let sd_v = sqrt(max(sum_v2 / n_v - mu_v * mu_v, 0.0));
-      let sd_vh = sqrt(max(m.w - m.z * m.z, 0.0));
-      fired_v = abs(m.z - mu_v) > dn.hist.z * (sd_v + sd_vh) + DN_ANTILAG_REL;
-    }
-    if (fired_d || fired_v) {
-      hist_len = min(hist_len, dn.hist.w);
-    }
-    if (fired_d && max(lh, mu) > DN_ANTILAG_RESET_RATIO * min(lh, mu)) {
-      hist_len = 0.0;
-      hist_vis_known = false;
+
+    if (run_spec_al && n_s > 0.0) {
+      let ls = max(dot(hs.rgb, DN_LUMA), 0.0);
+      let mu_s = sum_s / n_s;
+      let sd_s = sqrt(max(sum_s2 / n_s - mu_s * mu_s, 0.0));
+      let fired_s = abs(ls - mu_s) > dn.spec.w * sd_s + DN_ANTILAG_REL * max(mu_s, ls);
+      if (fired_s) {
+        hist_len_s = min(hist_len_s, dn.hist.w);
+        if (max(ls, mu_s) > DN_ANTILAG_RESET_RATIO * min(ls, mu_s)) {
+          hist_len_s = 0.0;
+        }
+      }
     }
   }
 
@@ -560,7 +655,23 @@ fn fs_dn_accumulate(@builtin(position) frag: vec4<f32>) -> DnAccumOut {
     out_mw = m.w;
   }
 
+  var out_s_rgb = vec3<f32>(0.0);
+  var out_s_len = 0.0;
+  if (spec_ok) {
+    out_s_len = min(hist_len_s + 1.0, len_max_s);
+    let a_s = 1.0 / out_s_len;
+    let fresh_s = hist_len_s == 0.0;
+    out_s_rgb = select(mix(hs.rgb, sp.rgb, a_s), sp.rgb, fresh_s);
+  } else if (hist_len_s > 0.0) {
+    out_s_rgb = hs.rgb;
+    out_s_len = hist_len_s;
+  } else {
+    out_s_rgb = select(sp.rgb, vec3<f32>(0.0), !dn_finite3(sp.rgb));
+    out_s_len = 0.0;
+  }
+
   out.hist_diff = vec4<f32>(clamp(out_rgb, vec3<f32>(0.0), vec3<f32>(DN_F16_MAX)), out_len);
   out.moments = vec4<f32>(out_mx, min(out_my, DN_F16_MAX), out_mz, out_mw);
+  out.hist_spec = vec4<f32>(clamp(out_s_rgb, vec3<f32>(0.0), vec3<f32>(DN_F16_MAX)), out_s_len);
   return out;
 }
