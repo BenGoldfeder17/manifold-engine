@@ -53,7 +53,7 @@ pub struct DenoiseTuning {
     pub sigma_visibility: f32,
     /// Exponent of the G-buffer-normal stop. Default: 64.0.
     pub normal_power: f32,
-    /// Exponent of the shading-normal stop. Default: 16.0.
+    /// Exponent of the shading-normal stop. Default: 128.0.
     pub shading_normal_power: f32,
     /// Plane-distance stop, in pixel footprints per unit of step. Default: 1.0.
     pub plane_sigma_px: f32,
@@ -80,7 +80,7 @@ impl Default for DenoiseTuning {
             sigma_luminance: 4.0,
             sigma_visibility: 4.0,
             normal_power: 64.0,
-            shading_normal_power: 16.0,
+            shading_normal_power: 128.0,
             plane_sigma_px: 1.0,
             short_history_len: 4.0,
             spec_min_rough: 0.3,

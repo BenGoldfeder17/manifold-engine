@@ -188,6 +188,7 @@ fn exposure_change_rescales_history() {
     let sky = SkySettings { enabled: true, sun_dir: norm3([0.4, 0.3, 0.85]), ..SkySettings::default() };
     let (world, camera) = courtyard_world(sky);
     let mut r = make_renderer(&ctx, &world, RayQuality::High, Denoise::Filtered);
+    r.set_probe_updates(false);
     let ev = calibrate(&ctx, &mut r, &world, camera, sky);
 
     for frame in 0..20u32 {
@@ -235,6 +236,7 @@ fn antilag_follows_a_sky_change() {
 
     let run = |tuning: DenoiseTuning| -> (f32, f32, f64, f64) {
         let mut r = make_renderer(&ctx, &world, RayQuality::High, Denoise::Filtered);
+        r.set_probe_updates(false);
         r.set_denoise_tuning(tuning);
         let ev = calibrate(&ctx, &mut r, &world, camera, sky_bright);
 

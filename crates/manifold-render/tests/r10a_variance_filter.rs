@@ -327,6 +327,7 @@ fn creases_and_portal_silhouettes_are_edges() {
     assert!(sky.enabled, "open_sky rooms must enable world.meta.sky");
 
     let mut r = make_renderer(&ctx, &world, RayQuality::High);
+    r.set_probe_updates(false);
     let views = [
         (
             "rotated",
