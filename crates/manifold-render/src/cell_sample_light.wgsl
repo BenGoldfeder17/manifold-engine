@@ -1,18 +1,27 @@
 // Physical light-pass secondary cell surface sampling: procedural material + custom PBR override.
 // The light pass's only post-loop call of `evaluate_material` (probe module uses `cell_sample_probe.wgsl`).
+// `level` is the ray-cone width in cells at the hit.
 
 fn cell_surface_sample(cell: u32, surf: u32, pos: vec3<f32>, n: vec3<f32>, index: u32, level: f32) -> SurfaceSample {
   let sec_c = cells[cell];
   let uvm2 = surface_uv_and_mat(sec_c, surf, pos, n, index);
   let mat2 = u32(uvm2.z);
 
+  var m_surf = 2u;
+  if (surf == SURF_FLOOR) { m_surf = 0u; }
+  else if (surf == SURF_CEIL) { m_surf = 1u; }
+  else if (surf == SURF_PILLAR) { m_surf = 4u; }
+  else if (surf == SURF_PROP) { m_surf = 5u; }
+  else if (surf == SURF_EXIT_PANEL) { m_surf = select(6u, 2u, edge_has_wall_mat(sec_c.e_info[min(index, 3u)])); }
+  else if (surf == SURF_RISER || surf == SURF_SOFFIT) { m_surf = 7u; }
+
   var m2: MatIn;
   m2.mat = mat2;
-  m2.surf = select(2u, 1u, surf == SURF_CEIL);
+  m2.surf = m_surf;
   m2.uv = uvm2.xy;
   m2.cell_hash = cell_hash(sec_c);
   m2.zone = cell_zone(sec_c);
-  m2.footprint = 0.02;
+  m2.footprint = max(level, 0.02);
   let lk2 = cell_light(sec_c);
   let time = u.light_time.w;
   m2.light_level = light_flicker_level(lk2, cell, time);
@@ -22,28 +31,44 @@ fn cell_surface_sample(cell: u32, surf: u32, pos: vec3<f32>, n: vec3<f32>, index
 
   let light_lin = srgb_to_lin(u.light_time.rgb);
   var alb2 = s2.albedo;
+  var rough2 = s2.rough;
+  var metallic2 = cell_proc_metallic(mat2, m_surf);
   var em2 = s2.emissive * light_lin;
-  if (mat2 < 255u && surf != SURF_EXIT_PANEL) {
+  if (mat2 < 255u && m_surf != 6u) {
     let base2 = custom_pbr_slots.slots[mat2 >> 2u][mat2 & 3u];
     if (base2 != NO_MESH_TEX) {
-      let pdim2 = vec2<i32>(textureDimensions(t_custom_pbr));
-      let pp2 = clamp(
-        vec2<i32>(fract(uvm2.xy / custom_pbr_scale(mat2)) * vec2<f32>(pdim2)),
-        vec2<i32>(0),
-        pdim2 - vec2<i32>(1),
-      );
-      let orm2 = textureLoad(t_custom_pbr, pp2, i32(base2 + 2u), 0);
-      alb2 = clamp(
-        textureLoad(t_custom_pbr, pp2, i32(base2), 0).rgb * mix(0.60, 1.0, orm2.r),
-        vec3<f32>(0.02),
-        vec3<f32>(0.98),
-      );
+      let sc2 = custom_pbr_scale(mat2);
+      let uvs2 = slot_uv(sec_c, surf, pos, n, index, uvm2.xy, mat2);
+      let lod2 = custom_pbr_lod(sc2, max(level, 0.0), 1.0);
+      let c_alb2 = textureSampleLevel(t_custom_pbr, s_mesh_tex, uvs2, i32(base2), lod2).rgb;
+      let orm2 = textureSampleLevel(t_custom_pbr, s_mesh_tex, uvs2, i32(base2 + 2u), lod2);
+      alb2 = clamp(c_alb2, vec3<f32>(0.02), vec3<f32>(0.98));
+      rough2 = clamp(orm2.g, 0.04, 1.0);
+      metallic2 = clamp(orm2.b, 0.0, 0.98);
+      let p2 = custom_pbr_slots.params2[mat2];
+      if (p2.x > 0.0 && p2.y > 0.0) {
+        let w = slot_world_coords(sec_c, surf, pos, index, uvm2.xy);
+        alb2 = clamp(alb2 * (1.0 + p2.y * 0.5 * world_macro_noise(w, 0x4D41u)), vec3<f32>(0.02), vec3<f32>(0.98));
+        rough2 = clamp(rough2 + p2.y * 0.2 * world_macro_noise(w, 0x5247u), 0.04, 1.0);
+      }
       let ce2 = custom_pbr_slots.emissive[mat2];
       if (ce2.a > 0.5) {
         em2 = ce2.rgb * orm2.a * light_lin;
       }
     }
   }
-  let metallic = clamp((s2.gloss - 0.45) * 1.9, 0.0, 0.94);
-  return SurfaceSample(srgb_eotf(alb2), s2.rough, max(em2, vec3<f32>(0.0)) * STYL_TO_NITS, metallic);
+
+  var emission = max(em2, vec3<f32>(0.0)) * STYL_TO_NITS;
+  if ((surf == SURF_WALL || surf == SURF_EXIT_PANEL) && index < 4u) {
+    let tint2 = edge_frame_tint(sec_c, index);
+    if (tint2.w > 0.0) {
+      let fw = select(
+        edge_frame_weight(sec_c, index, pos),
+        edge_panel_frame_weight(sec_c, index, pos),
+        surf == SURF_EXIT_PANEL,
+      );
+      emission = emission + tint2.rgb * (tint2.w * fw * STYL_TO_NITS);
+    }
+  }
+  return SurfaceSample(srgb_eotf(alb2), clamp(rough2, ROUGH_MIN, 1.0), emission, metallic2);
 }

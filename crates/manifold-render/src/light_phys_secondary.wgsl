@@ -105,6 +105,102 @@ fn pack_pending_state(state: u32, cone: f32) -> u32 {
   return (state & 0xFFFFu) | ((h & 0xFFFFu) << 16u);
 }
 
+const SECONDARY_SPRITE_ALBEDO: f32 = 0.5;
+
+struct SecondarySurface {
+  base: vec3<f32>,
+  rough: f32,
+  emission: vec3<f32>,
+  metallic: f32,
+}
+
+fn scrub_nonfinite_pos(c: vec3<f32>) -> vec3<f32> {
+  let bad_x = (bitcast<u32>(c.x) & 0x7F800000u) == 0x7F800000u;
+  let bad_y = (bitcast<u32>(c.y) & 0x7F800000u) == 0x7F800000u;
+  let bad_z = (bitcast<u32>(c.z) & 0x7F800000u) == 0x7F800000u;
+  return vec3<f32>(
+    select(max(c.x, 0.0), 0.0, bad_x),
+    select(max(c.y, 0.0), 0.0, bad_y),
+    select(max(c.z, 0.0), 0.0, bad_z),
+  );
+}
+
+fn sky_level(cone: f32, t: f32) -> f32 {
+  if (cone <= 0.0) {
+    return 0.0;
+  }
+  return sky_level_for_cone(cone / max(t, 1.0e-3));
+}
+
+// Base-colour texel (sRGB-encoded rgba) at a secondary mesh hit, covering all three mesh texture
+// classes (256, 1024, 2048) with a ray-cone mip level. Uses only probe-layout bindings.
+fn secondary_mesh_texel(inst: GpuMeshInst, tri: GpuMeshTri, uv: vec2<f32>, cone: f32) -> vec4<f32> {
+  let w = tri.tex_layer;
+  if (w == NO_MESH_TEX) {
+    return vec4<f32>(1.0);
+  }
+  let cls = w & MESH_TEX_CLASS_MASK;
+  let layer = w & MESH_TEX_INDEX_MASK;
+  let duv1 = tri.uv01.zw - tri.uv01.xy;
+  let duv2 = tri.uv2.xy - tri.uv01.xy;
+  let uv_area = abs(duv1.x * duv2.y - duv1.y * duv2.x);
+  let geo_area = length(cross(tri.e1, tri.e2));
+  let density = sqrt(uv_area / max(geo_area, 1.0e-20)) * length(inst.c2l_row0.xyz) * max(cone, 0.0);
+  if (cls == 0u) {
+    if (layer >= textureNumLayers(t_mesh_tex)) {
+      return vec4<f32>(1.0);
+    }
+    let tdim = f32(textureDimensions(t_mesh_tex).x);
+    let level = log2(max(density * tdim, 1.0e-6));
+    return textureSampleLevel(t_mesh_tex, s_mesh_tex, uv, i32(layer), level);
+  }
+  if (cls == MESH_TEX_LARGE_BIT) {
+    if (layer >= textureNumLayers(t_mesh_tex_large)) {
+      return vec4<f32>(1.0);
+    }
+    let tdim = f32(textureDimensions(t_mesh_tex_large).x);
+    let level = log2(max(density * tdim, 1.0e-6));
+    return textureSampleLevel(t_mesh_tex_large, s_mesh_tex, uv, i32(layer), level);
+  }
+  if (cls == MESH_TEX_HUGE_BITS) {
+    if (layer >= textureNumLayers(t_mesh_tex_huge)) {
+      return vec4<f32>(1.0);
+    }
+    let tdim = f32(textureDimensions(t_mesh_tex_huge).x);
+    let level = log2(max(density * tdim, 1.0e-6));
+    return textureSampleLevel(t_mesh_tex_huge, s_mesh_tex, uv, i32(layer), level);
+  }
+  return vec4<f32>(1.0);
+}
+
+fn secondary_mesh_surface(hit: PendingHit) -> SecondarySurface {
+  let inst = mesh_insts[min(hit.index, max(u.counts.w, 1u) - 1u)];
+  let tri = mesh_tris[hit.extra];
+  let p_local = vec3<f32>(
+    dot(inst.c2l_row0.xyz, hit.pos) + inst.c2l_row0.w,
+    dot(inst.c2l_row1.xyz, hit.pos) + inst.c2l_row1.w,
+    dot(inst.c2l_row2.xyz, hit.pos) + inst.c2l_row2.w,
+  );
+  let bary = mesh_tri_bary(tri, p_local);
+  var col = unpack_rgba8_wgsl(tri.rgba).rgb;
+  if (tri.tex_layer != NO_MESH_TEX) {
+    let uv = mesh_tri_uv(tri, bary.x, bary.y);
+    col = col * secondary_mesh_texel(inst, tri, uv, pending_cone(hit)).rgb;
+  }
+  let base = srgb_eotf(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)));
+  let rough = clamp(f32(tri.rough_emit & 0xFFFFu) / 65535.0, ROUGH_MIN, 1.0);
+  let metallic = mesh_tri_metallic(tri);
+  let mat_id = (tri.material >> TRI_MATERIAL_SHIFT) & TRI_MATERIAL_MASK;
+  var emission: vec3<f32>;
+  if (mat_id != 0u && mat_id < MESH_MATERIAL_COUNT) {
+    emission = max(mesh_materials.m[mat_id].emissive.rgb, vec3<f32>(0.0)) * STYL_TO_NITS;
+  } else {
+    let emit_s = (f32((tri.rough_emit >> 16u) & 0xFFFFu) / 65535.0) * 4.0;
+    emission = base * (emit_s * 1.35 * STYL_TO_NITS);
+  }
+  return SecondarySurface(base, rough, emission, metallic);
+}
+
 // Radiance leaving `hit` toward the ray origin (cd/m2), before `hit.throughput`. `light` / `light_vis`
 // carry a sampled local light and its visibility; `exclude_emitters` omits emission on sampled emitters.
 fn shade_secondary(hit: PendingHit, light: LocalLightSample, light_vis: f32, exclude_emitters: bool) -> vec3<f32> {
@@ -116,56 +212,47 @@ fn shade_secondary(hit: PendingHit, light: LocalLightSample, light_vis: f32, exc
   let chart = pending_chart(hit);
   let camera_mirrored = (u.mode_flags.w & 1u) != 0u;
   let dir_root = dir_hit_to_root(hit.dir, chart.y, (chart.x != 0u) != camera_mirrored);
+  let cam_z = hit.pos.z - hit.dir.z * hit.t;
+  let cone = pending_cone(hit);
 
-  if (st == SLOT_ESCAPED && hit.surf == SURF_SKY) {
-    return sky_radiance(dir_root, 0.0);
-  }
-  if (st == SLOT_ESCAPED && hit.surf == SURF_MISS) {
-    return fog_apply(vec3<f32>(0.0), dir_root, hit.t, u.cam_pos_tan.z, 0.0);
-  }
-
-  let c2 = cells[hit.cell];
-  let n_f = select(hit.n, -hit.n, dot(hit.n, hit.dir) > 0.0);
-
-  // Common physical irradiance (lux) at surface hits: sun + usable luminaires + probe term.
-  var irr = secondary_probe_irradiance(hit.cell, hit.pos, n_f);
-  for (var k: u32 = 0u; k < u32(LIGHTS_PER_CELL); k = k + 1u) {
-    if (!luminaire_usable(c2, k)) { continue; }
-    let src = c2.light_src[k];
-    let q = c2.lights[k].xyz;
-    let lv = q - hit.pos;
-    let d = length(lv);
-    if (d <= 1.0e-4) { continue; }
-    let ndl = max(dot(n_f, lv / d), 0.0);
-    if (ndl > 0.0) {
-      irr = irr + luminaire_point_irradiance(src, q, hit.pos) * ndl;
+  if (st == SLOT_ESCAPED) {
+    if (hit.surf == SURF_SKY) {
+      let sky_l = sky_radiance(dir_root, sky_level(cone, hit.t));
+      return scrub_nonfinite_pos(fog_apply(sky_l, dir_root, hit.t, cam_z, 1.0));
     }
+    return scrub_nonfinite_pos(fog_apply(vec3<f32>(0.0), dir_root, hit.t, cam_z, 0.0));
   }
-  if (sun_enabled() && sun_runout_lit(hit.cell)) {
+
+  var surf: SecondarySurface;
+  if (hit.surf == SURF_MESH) {
+    surf = secondary_mesh_surface(hit);
+  } else if (hit.surf == SURF_SPRITE) {
+    surf = SecondarySurface(vec3<f32>(SECONDARY_SPRITE_ALBEDO), 0.9, vec3<f32>(0.0), 0.0);
+  } else {
+    let ss = cell_surface_sample(hit.cell, hit.surf, hit.pos, hit.n, hit.index, cone);
+    surf = SecondarySurface(ss.albedo, ss.rough, ss.emission, ss.metallic);
+  }
+
+  let n_f = select(hit.n, -hit.n, dot(hit.n, hit.dir) > 0.0);
+  let f0 = mix(vec3<f32>(DIELECTRIC_F0), surf.base, surf.metallic);
+  let rho = surf.base * diffuse_factor(f0, surf.metallic) + f0 * surf.metallic;
+
+  var irr = secondary_probe_irradiance(hit.cell, hit.pos, n_f);
+  if (sun_enabled() && hit.sun_vis > 0.0) {
     let s_dir = dir_root_to_chart(sun_root(), chart.y, chart.x != 0u);
-    if (s_dir.z > 0.01) {
-      let vis = select(1.0, hit.sun_vis, (hit.sun_vis >= 0.0));
-      irr = irr + sun_irradiance_rgb(env.sun_radiance) * (max(dot(n_f, s_dir), 0.0) * vis);
+    irr = irr + sun_irradiance_rgb(env.sun_radiance) * (max(dot(n_f, s_dir), 0.0) * hit.sun_vis);
+  }
+  if (light.valid && light_vis > 0.0) {
+    let lv = light.pos - hit.pos;
+    let l_len2 = dot(lv, lv);
+    if (l_len2 > 1.0e-10) {
+      let l_dir = lv * inverseSqrt(l_len2);
+      irr = irr + light.weight * (max(dot(n_f, l_dir), 0.0) * light_vis);
     }
   }
 
   let em_mul = select(1.0, 0.0, exclude_emitters && hit_is_sampled_emitter(hit));
-
-  if (hit.surf == SURF_MESH) {
-    let tri = mesh_tris[hit.extra];
-    let mc = srgb_eotf(unpack_rgba8_wgsl(tri.rgba).rgb);
-    let me = (f32((tri.rough_emit >> 16u) & 0xFFFFu) / 65535.0) * 4.0;
-    let kd_diel = diffuse_factor(vec3<f32>(DIELECTRIC_F0), 0.0);
-    return mc * kd_diel * (irr / PI) + mc * (me * 1.35 * STYL_TO_NITS * em_mul);
-  }
-
-  let ss = cell_surface_sample(hit.cell, hit.surf, hit.pos, hit.n, hit.index, 0.0);
-  let f0 = mix(vec3<f32>(DIELECTRIC_F0), ss.albedo, ss.metallic);
-  let kd = diffuse_factor(f0, ss.metallic);
-  var rad = ss.albedo * kd * (irr / PI) + ss.emission * em_mul;
-  if (hit.surf == SURF_WALL && hit.index < 4u) {
-    let tint2 = edge_frame_tint(c2, hit.index);
-    rad = rad + tint2.rgb * (tint2.w * edge_frame_weight(c2, hit.index, hit.pos) * STYL_TO_NITS);
-  }
-  return fog_apply(rad, dir_root, hit.t, u.cam_pos_tan.z, fog_openness(hit.cell, hit.cell));
+  let rad = rho * (irr / PI) + surf.emission * em_mul;
+  let openness = fog_openness(hit.cell, hit.cell);
+  return scrub_nonfinite_pos(fog_apply(rad, dir_root, hit.t, cam_z, openness));
 }

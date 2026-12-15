@@ -641,11 +641,23 @@ fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
     }
     let st = pending_state(slot);
     if (st == SLOT_HIT || st == SLOT_ESCAPED) {
+      var ls = no_light;
+      if (st == SLOT_HIT) {
+        let n_f = select(slot.n, -slot.n, dot(slot.n, slot.dir) > 0.0);
+        ls = pick_local_light(slot.cell, slot.pos, n_f, phys_rand2(pp, select(9u, 8u, k == 0u)));
+        if (slot.sun_vis < 0.0) {
+          if (k == 0u) {
+            (*pp).refl_dist = -2.0;
+          } else {
+            (*pp).indirect_valid = false;
+          }
+        }
+      }
       var excl = emitter_sampled_here(pp, slot);
       if (k == 0u) {
         excl = excl && (*pp).mat.rough >= EMITTER_SPEC_SPLIT;
       }
-      let rad = shade_secondary(slot, no_light, 1.0, excl);
+      let rad = shade_secondary(slot, ls, 1.0, excl);
       if (k == 0u) {
         (*pp).spec = (*pp).spec + firefly_clamp(rad * slot.throughput, p);
       } else {
