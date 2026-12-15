@@ -129,7 +129,12 @@ fn shade_cell_primary(h: PrimaryHit, c: Cell) -> PrimarySurface {
   // mixed by weight; everywhere else this runs once with `min_in` as it is.
   let bt = select(0.0, cell_floor_blend_t(c, h.pos.xy), h.surf == SURF_FLOOR);
   let two = bt > 0.0 && bt < 1.0;
-  let frame_n = h.geom_n;
+  var frame_n = h.geom_n;
+  var smoothed = false;
+  if (PHYSICAL && h.surf == SURF_FLOOR) {
+    let sn = smooth_floor_normal(h.cell, c, h.pos.xy);
+    if (sn.w > 0.5) { frame_n = sn.xyz; smoothed = true; }
+  }
   var acc: CellSurfMat;
   for (var k = 0u; k < select(1u, 2u, two); k = k + 1u) {
     var mi = min_in;
@@ -157,9 +162,9 @@ fn shade_cell_primary(h: PrimaryHit, c: Cell) -> PrimarySurface {
 
   // Perturb shading normal from procedural (0.42 strength) or physical override (full strength in
   // true texture frame, re-expressed in the legacy frame so both blend cleanly) tangent-space map.
-  let up_ref = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(h.geom_n.z) < 0.9);
-  let tang = normalize(cross(up_ref, h.geom_n));
-  let bitang = cross(h.geom_n, tang);
+  let up_ref = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(frame_n.z) < 0.9);
+  let tang = normalize(cross(up_ref, frame_n));
+  let bitang = cross(frame_n, tang);
   var shade_n = select(
     normalize(tang * bump_ts.x * 0.42 + bitang * bump_ts.y * 0.42 + h.geom_n * bump_ts.z),
     normalize(tang * bump_ts.x + bitang * bump_ts.y + frame_n * bump_ts.z),
@@ -207,7 +212,7 @@ fn shade_cell_primary(h: PrimaryHit, c: Cell) -> PrimarySurface {
           albedo = mix(albedo * 0.72, dtex.rgb * 0.65, look.z * wet);
           rough = mix(rough, 0.03, wet);
           gloss = mix(gloss, 0.85, wet);
-          shade_n = normalize(mix(shade_n, vec3<f32>(0.0, 0.0, 1.0), wet * 0.92));
+          shade_n = normalize(mix(shade_n, select(vec3<f32>(0.0, 0.0, 1.0), frame_n, PHYSICAL), wet * 0.92));
         } else {
           albedo = mix(albedo, dtex.rgb, dtex.a * 0.88);
           if (look.x > 0.0) {
@@ -257,7 +262,7 @@ fn shade_cell_primary(h: PrimaryHit, c: Cell) -> PrimarySurface {
           albedo = mix(albedo * 0.72, col * 0.65, kd.d.y * a);
           rough = mix(rough, 0.03, a);
           gloss = mix(gloss, 0.85, a);
-          shade_n = normalize(mix(shade_n, h.geom_n, a * 0.92));
+          shade_n = normalize(mix(shade_n, select(h.geom_n, frame_n, PHYSICAL), a * 0.92));
         }
       } else {
         albedo = mix(albedo, col, a);
@@ -275,7 +280,7 @@ fn shade_cell_primary(h: PrimaryHit, c: Cell) -> PrimarySurface {
   ps.emissive = emissive;
   ps.shade_n = shade_n;
   ps.occlusion = acc.occlusion;
-  ps.flags = ps.flags | select(0u, PS_FLAG_AUTHORED, acc.authored >= 0.5);
+  ps.flags = ps.flags | select(0u, PS_FLAG_AUTHORED, acc.authored >= 0.5) | select(0u, PS_FLAG_SMOOTH_FLOOR, smoothed);
   ps.material = min_in.mat;
   return ps;
 }
