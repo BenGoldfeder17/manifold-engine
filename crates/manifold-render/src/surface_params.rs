@@ -3,7 +3,8 @@
 //!   `1.0` = OpenGL `+Y`).
 //! - `params[k].z`: image upright orientation (`0.0` = legacy layout, `1.0` = upright rows top-down /
 //!   columns left-to-right from the surface front).
-//! - `params2[k]`: secondary per-slot parameters (world UV scale and macro strength; filled by R19b).
+//! - `params2[k]`: secondary per-slot parameters: `[world_uv_scale, macro_strength, 0, 0]` for
+//!   enabled slots with `world_uv = true`, `[0; 4]` otherwise.
 
 use manifold_assets::{AssetRegistry, NormalConvention};
 
@@ -18,9 +19,23 @@ pub(crate) fn params_yz(assets: &AssetRegistry) -> [[f32; 2]; 256] {
     out
 }
 
-/// Secondary per-slot parameters `params2` per material override (zero until R19b).
-pub(crate) fn params2(_assets: &AssetRegistry) -> [[f32; 4]; 256] {
-    [[0.0; 4]; 256]
+/// Secondary per-slot parameters `params2` per material override: `[world_uv_scale, macro_strength,
+/// 0.0, 0.0]` for enabled slots with `world_uv = true`, and `[0.0; 4]` for all other slots.
+pub(crate) fn params2(assets: &AssetRegistry) -> [[f32; 4]; 256] {
+    let mut out = [[0.0f32; 4]; 256];
+    for k in 0..256 {
+        if assets.custom_pbr_slots[k] == u32::MAX {
+            continue;
+        }
+        let layout = assets.custom_pbr_layout[k];
+        if !layout.world_uv {
+            continue;
+        }
+        let s = manifold_assets::starter::checked_slot_scale(assets.custom_pbr_scale[k], true).unwrap_or(1.0);
+        let m = manifold_assets::starter::checked_macro_strength(layout.macro_strength).unwrap_or(0.0);
+        out[k] = [s, m, 0.0, 0.0];
+    }
+    out
 }
 
 #[cfg(test)]
@@ -48,5 +63,35 @@ mod tests {
         assert_eq!(yz[6], [0.0, 1.0]);
         assert_eq!(yz[0], [0.0, 0.0]);
         assert_eq!(yz[7], [0.0, 0.0]);
+    }
+
+    #[test]
+    fn params2_follow_the_layout() {
+        assert_eq!(params2(&AssetRegistry::empty()), [[0.0; 4]; 256]);
+
+        let mut reg = AssetRegistry::empty();
+        // Enabled world-UV slot -> [4.0, 0.5, 0.0, 0.0].
+        reg.custom_pbr_slots[3] = 0;
+        reg.custom_pbr_scale[3] = 4.0;
+        reg.custom_pbr_layout[3].world_uv = true;
+        reg.custom_pbr_layout[3].macro_strength = 0.5;
+
+        // Enabled non-world slot (even with macro_strength set) -> zeros.
+        reg.custom_pbr_slots[4] = 3;
+        reg.custom_pbr_scale[4] = 0.5;
+        reg.custom_pbr_layout[4].world_uv = false;
+        reg.custom_pbr_layout[4].macro_strength = 0.7;
+
+        // Disabled slot (even with world_uv set) -> zeros.
+        reg.custom_pbr_slots[5] = u32::MAX;
+        reg.custom_pbr_scale[5] = 4.0;
+        reg.custom_pbr_layout[5].world_uv = true;
+        reg.custom_pbr_layout[5].macro_strength = 0.5;
+
+        let p2 = params2(&reg);
+        assert_eq!(p2[3], [4.0, 0.5, 0.0, 0.0]);
+        assert_eq!(p2[4], [0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(p2[5], [0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(p2[0], [0.0, 0.0, 0.0, 0.0]);
     }
 }

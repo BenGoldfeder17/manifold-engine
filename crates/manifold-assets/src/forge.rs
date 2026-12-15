@@ -2265,9 +2265,13 @@ pub struct MaterialImport {
     /// Stored side: `None` = the albedo's larger side rounded down to a power of two, clamped to
     /// `256..=2048`; else one of `256`, `512`, `1024`, `2048`.
     pub size: Option<u32>,
-    /// Image size in cells, `[0.001, 1]` (default `1.0`).
+    /// Image size in cells, `(0, 1]`; up to 64 with `world_uv` (default `1.0`).
     pub scale: f32,
     pub image_upright: bool,
+    /// `true` to sample floors, ceilings and walls in continuous patch texture space.
+    pub world_uv: bool,
+    /// Two-octave slow albedo/roughness variation in `0..=1` (world-UV slots only).
+    pub macro_strength: f32,
     /// Replace existing `textures/custom/<slot>_*` files.
     pub force: bool,
 }
@@ -2371,7 +2375,8 @@ pub fn import_material_maps(assets_dir: &Path, req: &MaterialImport) -> Result<M
     if !req.emissive.iter().all(|c| c.is_finite() && *c >= 0.0) {
         return Err(format!("emissive {:?} must be finite and >= 0", req.emissive));
     }
-    let scale = crate::starter::checked_override_scale(req.scale)?;
+    let scale = crate::starter::checked_slot_scale(req.scale, req.world_uv)?;
+    let macro_strength = crate::starter::checked_macro_strength(req.macro_strength)?;
 
     let custom_dir = assets_dir.join("textures/custom");
     let dst_albedo = custom_dir.join(format!("{slug}_albedo.png"));
@@ -2386,6 +2391,12 @@ pub fn import_material_maps(assets_dir: &Path, req: &MaterialImport) -> Result<M
     }
 
     let mut notes = Vec::new();
+    if let Some(msg) = crate::starter::scale_seam_warning(scale, req.world_uv) {
+        notes.push(msg);
+    }
+    if macro_strength > 0.0 && !req.world_uv {
+        notes.push("macro_strength needs world_uv (stored but unused)".into());
+    }
 
     // 1. Albedo (sRGB, alpha kept).
     let alb_src = open_material_map("albedo", &req.albedo, &mut notes)?;
@@ -2542,6 +2553,8 @@ pub fn import_material_maps(assets_dir: &Path, req: &MaterialImport) -> Result<M
         meta.normal_convention = *conv;
     }
     meta.image_upright = req.image_upright;
+    meta.world_uv = req.world_uv;
+    meta.macro_strength = macro_strength;
     let meta_toml = toml::to_string_pretty(&meta).map_err(|e| e.to_string())?;
 
     // 5. Stage all four files in `custom_dir`, then rename into place once every write succeeds.

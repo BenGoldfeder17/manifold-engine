@@ -125,7 +125,7 @@ pub use starter::{
 };
 pub use starter::{DEFAULT_TEXTURE_BUDGET, HUGE_MESH_TEXTURE_LAYERS, MAX_CLASS_ARRAY_BYTES};
 pub use starter::{MeshMaterialKeys, apply_material_keys};
-pub use starter::{NormalConvention, SurfaceLayout};
+pub use starter::{NormalConvention, SurfaceLayout, checked_macro_strength, checked_slot_scale, scale_seam_warning};
 pub use starter_ext::{
     NpcTemplateAsset, NpcTemplateManifestEntry, builtin_npc_templates, starter_arctic_observatory_blueprint,
     starter_nexus_citadel_blueprint,

@@ -85,7 +85,8 @@ COMMANDS:
   asset import-material <slot> --albedo a.png [--normal n.png --normal-convention gl|dx]
                              [--orm orm.png | --ao a.png --roughness-map r.png --metallic-map m.png]
                              [--roughness 0.8] [--metallic 0] [--emissive #hex --emission-mask m.png]
-                             [--size auto|256|512|1024|2048] [--scale 1] [--upright] [--force]
+                             [--size auto|256|512|1024|2048] [--scale 1] [--upright]
+                             [--world-uv --scale 4 --macro 0.5] [--force]
 
 Every command also takes [--dir <assets_dir>] (default: assets).
 TIP: Shorthand `manifold make <kind> <slug> ...` skips `new`!"
@@ -563,8 +564,9 @@ fn cmd_asset_import_material(args: &[String]) -> Result<(), String> {
             "--emission-mask",
             "--size",
             "--scale",
+            "--macro",
         ],
-        &["--upright", "--force"],
+        &["--upright", "--world-uv", "--force"],
     )?;
     let albedo = o
         .str("--albedo")
@@ -617,6 +619,10 @@ fn cmd_asset_import_material(args: &[String]) -> Result<(), String> {
         req.scale = sc;
     }
     req.image_upright = o.flag("--upright");
+    req.world_uv = o.flag("--world-uv");
+    if let Some(m) = o.f32("--macro")? {
+        req.macro_strength = m;
+    }
     req.force = o.flag("--force");
 
     let rep = manifold_assets::forge::import_material_maps(&dir, &req)?;

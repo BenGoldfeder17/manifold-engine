@@ -70,6 +70,12 @@ fn eval_cell_surface(
       );
       o.rough = clamp(c_orm.g, 0.04, 1.0);
       o.metallic = clamp(c_orm.b, 0.0, 0.98);
+      let p2 = custom_pbr_slots.params2[mi.mat];
+      if (p2.x > 0.0 && p2.y > 0.0) {
+        let w = slot_world_coords(c, surf, pos, hit_index, mi.uv);
+        o.albedo = clamp(o.albedo * (1.0 + p2.y * 0.5 * world_macro_noise(w, 0x4D41u)), vec3<f32>(0.02), vec3<f32>(0.98));
+        o.rough = clamp(o.rough + p2.y * 0.2 * world_macro_noise(w, 0x5247u), 0.04, 1.0);
+      }
       o.gloss = clamp(mix((1.0 - o.rough) * 0.48, 0.94, o.metallic), 0.02, 0.96);
       o.bump = select(
         normalize(vec3<f32>(c_nrm.x, c_nrm.y, max(c_nrm.z, 0.25))),

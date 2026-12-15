@@ -354,10 +354,21 @@ pub struct SurfaceLayout {
     /// inside the cell). `false` (default): today's layout (rows bottom-up on walls, mirrored on
     /// floors). Both shading models.
     pub image_upright: bool,
+    /// `true`: floors, ceilings and walls sample in the cell's patch-continuous texture space
+    /// (`Cell::uv_origin`), allowing scales up to 64 cells without a 1-cell grid. Pillars and props
+    /// keep their local coordinates. Both shading models.
+    pub world_uv: bool,
+    /// Two-octave slow variation on texture-space coordinates (`0..=1`, world-UV slots only):
+    /// shifts albedo by up to +-25 % and roughness by up to +-0.1. Both shading models.
+    pub macro_strength: f32,
 }
 
-const DEFAULT_LAYOUT: SurfaceLayout =
-    SurfaceLayout { normal_convention: NormalConvention::DirectX, image_upright: false };
+const DEFAULT_LAYOUT: SurfaceLayout = SurfaceLayout {
+    normal_convention: NormalConvention::DirectX,
+    image_upright: false,
+    world_uv: false,
+    macro_strength: 0.0,
+};
 
 pub(crate) const CUSTOM_SLOT_META_KEYS: &[&str] = &[
     "source",
@@ -366,6 +377,8 @@ pub(crate) const CUSTOM_SLOT_META_KEYS: &[&str] = &[
     "scale",
     "normal_convention",
     "image_upright",
+    "world_uv",
+    "macro_strength",
 ];
 
 /// Side-car metadata of a custom PBR slot override, stored next to its maps as
@@ -381,7 +394,7 @@ pub struct CustomSlotMeta {
     /// Scalar applied to `emissive`.
     #[serde(default = "default_emissive_strength")]
     pub emissive_strength: f32,
-    /// Size of one image in cells, `[0.001, 1]` (1.0 = one image per cell face).
+    /// Size of one image in cells, `(0, 1]`; up to 64 with `world_uv` (1.0 = one image per cell face).
     #[serde(default = "default_override_scale", skip_serializing_if = "is_default_override_scale")]
     pub scale: f32,
     /// Tangent-space normal map green-channel convention (`"dx"` default, `"gl"` for OpenGL `+Y`).
@@ -390,6 +403,12 @@ pub struct CustomSlotMeta {
     /// `true` to lay rows top-down and columns left to right as seen from the surface's front.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub image_upright: bool,
+    /// `true` to sample floors, ceilings and walls in continuous patch texture space.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub world_uv: bool,
+    /// Two-octave slow albedo/roughness variation in `0..=1` (world-UV slots only).
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub macro_strength: f32,
 }
 
 fn default_emissive_strength() -> f32 {
@@ -404,9 +423,15 @@ fn is_default_override_scale(v: &f32) -> bool {
     *v == 1.0
 }
 
+fn is_zero_f32(v: &f32) -> bool {
+    *v == 0.0
+}
+
 /// Smallest material override image size in cells (1/1000 of a cell): the renderer's shader
 /// clamps the scale it reads to this value, so smaller ones are refused.
 pub const MIN_OVERRIDE_SCALE: f32 = 1.0e-3;
+/// Largest material override image size in cells for a world-UV slot.
+pub const MAX_WORLD_UV_SCALE: f32 = 64.0;
 
 /// `raw` as a material override's image size in cells ([`CustomSlotMeta::scale`],
 /// [`AssetRegistry::custom_pbr_scale`]): an error for a value that is not finite or not in
@@ -422,6 +447,63 @@ pub fn checked_override_scale(raw: f32) -> Result<f32, String> {
     }
 }
 
+/// Image size in cells for a slot: `world_uv = false` follows [`checked_override_scale`]
+/// (`(0, 1]`); `true` accepts `(0, 64]`. `Err` (with the reason) for non-finite or out-of-range
+/// values. A value accepted with `world_uv` whose `256 / scale` is not an integer (within `1e-3`)
+/// is `Ok`, and [`scale_seam_warning`] says so.
+pub fn checked_slot_scale(raw: f32, world_uv: bool) -> Result<f32, String> {
+    if !world_uv {
+        return checked_override_scale(raw);
+    }
+    if !raw.is_finite() {
+        Err(format!("scale {raw} is not a finite number"))
+    } else if !(MIN_OVERRIDE_SCALE..=MAX_WORLD_UV_SCALE).contains(&raw) {
+        Err(format!("scale {raw} is outside [{MIN_OVERRIDE_SCALE}, {MAX_WORLD_UV_SCALE}]"))
+    } else {
+        Ok(raw)
+    }
+}
+
+/// Warning when `scale` does not divide the tiling period cleanly (`1 / scale` for cell-local
+/// slots, `256 / scale` for world-UV slots, within `1e-3`).
+pub fn scale_seam_warning(scale: f32, world_uv: bool) -> Option<String> {
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    if world_uv {
+        let r = 256.0 / scale;
+        if (r - r.round()).abs() > 1.0e-3 {
+            Some(format!(
+                "scale {scale} does not divide 256 cells evenly (256 / scale is not a whole number), \
+                 so the image shows a seam every 256 cells"
+            ))
+        } else {
+            None
+        }
+    } else {
+        let r = 1.0 / scale;
+        if (r - r.round()).abs() > 1.0e-3 {
+            Some(format!(
+                "scale {scale} does not divide a cell evenly (1 / scale is not a whole number), \
+                 so the image shows a seam at cell edges"
+            ))
+        } else {
+            None
+        }
+    }
+}
+
+/// `Err` unless finite and in `0..=1`.
+pub fn checked_macro_strength(raw: f32) -> Result<f32, String> {
+    if !raw.is_finite() {
+        Err(format!("macro_strength {raw} is not a finite number"))
+    } else if !(0.0..=1.0).contains(&raw) {
+        Err(format!("macro_strength {raw} is outside [0, 1]"))
+    } else {
+        Ok(raw)
+    }
+}
+
 impl Default for CustomSlotMeta {
     fn default() -> Self {
         Self {
@@ -431,6 +513,8 @@ impl Default for CustomSlotMeta {
             scale: 1.0,
             normal_convention: NormalConvention::DirectX,
             image_upright: false,
+            world_uv: false,
+            macro_strength: 0.0,
         }
     }
 }
@@ -453,12 +537,16 @@ pub struct MaterialOverride {
     /// Linear emissive colour (default black), times `emissive_strength` (default 1.0).
     pub emissive: [f32; 3],
     pub emissive_strength: f32,
-    /// Image size in cells, `[0.001, 1]` (see [`CustomSlotMeta::scale`]; default 1.0).
+    /// Image size in cells, `(0, 1]`; up to 64 with `world_uv` (see [`CustomSlotMeta::scale`]; default 1.0).
     pub scale: f32,
     /// Tangent-space normal map convention (physical shading only; default [`NormalConvention::DirectX`]).
     pub normal_convention: NormalConvention,
     /// `true` to lay images upright on cell surfaces (both shading models; default `false`).
     pub image_upright: bool,
+    /// `true` to sample floors, ceilings and walls in continuous patch texture space (default `false`).
+    pub world_uv: bool,
+    /// Two-octave slow albedo/roughness variation in `0..=1` (world-UV slots only; default `0.0`).
+    pub macro_strength: f32,
 }
 
 impl MaterialOverride {
@@ -473,6 +561,8 @@ impl MaterialOverride {
             scale: 1.0,
             normal_convention: NormalConvention::DirectX,
             image_upright: false,
+            world_uv: false,
+            macro_strength: 0.0,
         }
     }
 }
@@ -502,12 +592,14 @@ pub struct AssetRegistry {
     /// `1.0` when the slot is overridden (the procedural emission of the slot must then be dropped),
     /// `0.0` otherwise.
     pub custom_pbr_emissive: [[f32; 4]; 256],
-    /// Per material id `0..=254`: size of one override image in cells, `[0.001, 1]` (1.0 = one
-    /// image per cell face; 0.5 = the image repeats twice across a cell). Read from the `scale`
-    /// key of `textures/custom/<slug>.toml`; the renderer treats a value outside the range as 1.0.
+    /// Per material id `0..=254`: size of one override image in cells, `(0, 1]`, or up to 64 for
+    /// slots with `world_uv` (1.0 = one image per cell face; 0.5 = the image repeats twice across a
+    /// cell). Read from the `scale` key of `textures/custom/<slug>.toml`; the renderer treats a
+    /// value outside the range as 1.0.
     pub custom_pbr_scale: [f32; 256],
     /// Per material id `0..=254`: how its override images are laid on surfaces (side-car keys
-    /// `normal_convention`, `image_upright`; `MaterialOverride` fields). Uploaded with the overrides.
+    /// `normal_convention`, `image_upright`, `world_uv`, `macro_strength`; `MaterialOverride`
+    /// fields). Uploaded with the overrides.
     pub custom_pbr_layout: [SurfaceLayout; 256],
     /// Per material id: base layer of the three layers [`AssetRegistry::set_material_override`]
     /// gave the slot, kept after a clear so the layers are reused (`u32::MAX` = none).
@@ -923,15 +1015,12 @@ impl AssetRegistry {
                     }
                     Err(_) => None,
                 };
-                let scale = match meta.as_ref().map(|m| checked_override_scale(m.scale)) {
+                let world_uv = meta.as_ref().is_some_and(|m| m.world_uv);
+                let scale = match meta.as_ref().map(|m| checked_slot_scale(m.scale, world_uv)) {
                     None => 1.0,
                     Some(Ok(s)) => {
-                        if ((1.0 / s) - (1.0 / s).round()).abs() > 1.0e-3 {
-                            reg.warn(format!(
-                                "'{}': scale {s} does not divide a cell evenly (1 / scale is not a whole number), \
-                                 so the image shows a seam at cell edges",
-                                meta_path.display()
-                            ));
+                        if let Some(msg) = scale_seam_warning(s, world_uv) {
+                            reg.warn(format!("'{}': {msg}", meta_path.display()));
                         }
                         s
                     }
@@ -940,9 +1029,27 @@ impl AssetRegistry {
                         1.0
                     }
                 };
+                let macro_strength = match meta.as_ref().map(|m| checked_macro_strength(m.macro_strength)) {
+                    None => 0.0,
+                    Some(Ok(v)) => {
+                        if v > 0.0 && !world_uv {
+                            reg.warn(format!("'{}': macro_strength needs world_uv", meta_path.display()));
+                        }
+                        v
+                    }
+                    Some(Err(e)) => {
+                        reg.warn(format!("'{}': {e}; using 0.0", meta_path.display()));
+                        0.0
+                    }
+                };
                 let layout = meta
                     .as_ref()
-                    .map(|m| SurfaceLayout { normal_convention: m.normal_convention, image_upright: m.image_upright })
+                    .map(|m| SurfaceLayout {
+                        normal_convention: m.normal_convention,
+                        image_upright: m.image_upright,
+                        world_uv: m.world_uv,
+                        macro_strength,
+                    })
                     .unwrap_or(DEFAULT_LAYOUT);
                 let (e, s) = meta.map(|m| (m.emissive, m.emissive_strength)).unwrap_or(([0.0; 3], 1.0));
                 let emissive = [e[0] * s, e[1] * s, e[2] * s, 1.0];
@@ -1480,7 +1587,8 @@ impl AssetRegistry {
         if !o.emissive_strength.is_finite() || o.emissive_strength < 0.0 {
             return Err(format!("emissive_strength {} is negative or not finite", o.emissive_strength));
         }
-        let scale = checked_override_scale(o.scale)?;
+        let scale = checked_slot_scale(o.scale, o.world_uv)?;
+        let macro_strength = checked_macro_strength(o.macro_strength)?;
         let albedo = override_image_256(&o.albedo);
         let normal = o.normal.as_ref().map(override_image_256).unwrap_or_else(flat_normal_256);
         let orm = match &o.orm {
@@ -1492,7 +1600,12 @@ impl AssetRegistry {
             }
         };
         let (e, s) = (o.emissive, o.emissive_strength);
-        let layout = SurfaceLayout { normal_convention: o.normal_convention, image_upright: o.image_upright };
+        let layout = SurfaceLayout {
+            normal_convention: o.normal_convention,
+            image_upright: o.image_upright,
+            world_uv: o.world_uv,
+            macro_strength,
+        };
         self.put_override_layers(slot, albedo, normal, orm, [e[0] * s, e[1] * s, e[2] * s, 1.0], scale, layout)
             .map_err(|e| format!("material slot {slot}: {e}"))
     }

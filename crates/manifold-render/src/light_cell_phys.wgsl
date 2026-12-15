@@ -12,16 +12,23 @@ struct SlotFrame {
 fn slot_frame(c: Cell, surf: u32, pos: vec3<f32>, n: vec3<f32>, hit_index: u32, m: u32) -> SlotFrame {
   var du: vec3<f32>;
   var dv: vec3<f32>;
-  if (surf == SURF_FLOOR) {
-    du = vec3<f32>(1.0, 0.0, c.floor.y);
-    dv = vec3<f32>(0.0, 1.0, c.floor.z);
-  } else if (surf == SURF_CEIL) {
-    du = vec3<f32>(1.0, 0.0, c.ceil.y);
-    dv = vec3<f32>(0.0, 1.0, c.ceil.z);
+  let world_uv = custom_pbr_slots.params2[m].x > 0.0;
+  if (surf == SURF_FLOOR || surf == SURF_CEIL) {
+    let g = select(c.ceil.yz, c.floor.yz, surf == SURF_FLOOR);
+    var du_xy = vec2<f32>(1.0, 0.0);
+    var dv_xy = vec2<f32>(0.0, 1.0);
+    if (world_uv) {
+      let code = cell_uv_code(c);
+      du_xy = uv_d4_inv(code, du_xy);
+      dv_xy = uv_d4_inv(code, dv_xy);
+    }
+    du = vec3<f32>(du_xy.x, du_xy.y, g.x * du_xy.x + g.y * du_xy.y);
+    dv = vec3<f32>(dv_xy.x, dv_xy.y, g.x * dv_xy.x + g.y * dv_xy.y);
   } else if (surf == SURF_WALL || surf == SURF_EXIT_PANEL || surf == SURF_RISER || surf == SURF_SOFFIT) {
     let e = min(hit_index, 3u);
     let te = edge_t(e);
-    du = vec3<f32>(te.x, te.y, c.floor.y * te.x + c.floor.z * te.y);
+    let dz = select(c.floor.y * te.x + c.floor.z * te.y, 0.0, world_uv);
+    du = vec3<f32>(te.x, te.y, dz);
     dv = vec3<f32>(0.0, 0.0, 1.0);
   } else {
     du = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(n.x) > 0.5);

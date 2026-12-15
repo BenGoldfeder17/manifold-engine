@@ -1965,7 +1965,7 @@ impl Renderer {
                 }
             }
         }
-        let scale = checked_custom_pbr_scales(&slots, &assets.custom_pbr_scale);
+        let scale = checked_custom_pbr_scales(&slots, &assets.custom_pbr_scale, Some(&assets.custom_pbr_layout));
         let mut u = CustomPbrUniform::new(&slots, &assets.custom_pbr_emissive, &scale);
         u.fill_tables(assets);
         queue.write_buffer(&self.custom_pbr_slots_buf, 0, bytemuck::bytes_of(&u));
@@ -1987,7 +1987,7 @@ impl Renderer {
         let CustomPbrSlices { layers, slots, emissive, scale } = input;
         let keep = custom_pbr_layers_that_fit(device, layers.len());
         let slots = custom_pbr_slots_within(slots, keep);
-        let scale = checked_custom_pbr_scales(&slots, scale);
+        let scale = checked_custom_pbr_scales(&slots, scale, assets.map(|a| &a.custom_pbr_layout));
         let capacity = custom_pbr_capacity_for(keep, device.limits().max_texture_array_layers);
         let (tex, view) = create_mesh_layer_array(device, "manifold-custom-pbr", MESH_TEX_SIZE, capacity);
         if keep == 0 {
@@ -3087,26 +3087,29 @@ fn custom_pbr_colour_layers(slots: &[u32], layer_count: usize) -> Vec<bool> {
 }
 
 /// Each enabled slot's override scale, checked with
-/// [`manifold_assets::starter::checked_override_scale`]: a value outside `[0.001, 1]` or not finite
-/// becomes 1.0, and the slots that had one are named in one warning. Disabled slots, and slots
-/// past the end of `scale`, get 1.0.
-fn checked_custom_pbr_scales(slots: &[u32; 256], scale: &[f32]) -> [f32; 256] {
+/// [`manifold_assets::starter::checked_slot_scale`]: a value outside the slot's range (`[0.001, 1]`
+/// for local slots, `[0.001, 64]` for `world_uv` slots) or not finite becomes 1.0, and the slots
+/// that had one are named in one warning. Disabled slots, and slots past the end of `scale`, get
+/// 1.0.
+fn checked_custom_pbr_scales(
+    slots: &[u32; 256],
+    scale: &[f32],
+    layouts: Option<&[manifold_assets::SurfaceLayout; 256]>,
+) -> [f32; 256] {
     let mut out = [1.0f32; 256];
     let mut bad = Vec::new();
     for (k, &s) in slots.iter().enumerate() {
         if s == u32::MAX {
             continue;
         }
-        match manifold_assets::starter::checked_override_scale(scale.get(k).copied().unwrap_or(1.0)) {
+        let world_uv = layouts.is_some_and(|l| l[k].world_uv);
+        match manifold_assets::starter::checked_slot_scale(scale.get(k).copied().unwrap_or(1.0), world_uv) {
             Ok(v) => out[k] = v,
             Err(e) => bad.push(format!("slot {k}: {e}")),
         }
     }
     if !bad.is_empty() {
-        eprintln!(
-            "manifold-render: warning: material override scale must be in [0.001, 1]; using 1.0 for {}",
-            bad.join(", ")
-        );
+        eprintln!("manifold-render: warning: invalid material override scale; using 1.0 for {}", bad.join(", "));
     }
     out
 }
@@ -3953,8 +3956,13 @@ mod tests {
         let mut scale = [0.5f32; 256];
         scale[0] = 2.0;
         scale[9] = f32::NAN;
-        let checked = checked_custom_pbr_scales(&slots, &scale);
+        let checked = checked_custom_pbr_scales(&slots, &scale, None);
         assert_eq!((checked[0], checked[7], checked[9], checked[1]), (1.0, 0.5, 1.0, 1.0));
+        let mut layouts = [manifold_assets::SurfaceLayout::default(); 256];
+        layouts[0].world_uv = true;
+        scale[0] = 4.0;
+        let checked_w = checked_custom_pbr_scales(&slots, &scale, Some(&layouts));
+        assert_eq!((checked_w[0], checked_w[7], checked_w[9], checked_w[1]), (4.0, 0.5, 1.0, 1.0));
     }
 
     #[test]
