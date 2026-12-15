@@ -318,6 +318,9 @@ fn raw_mode_and_the_first_filtered_frame_agree() {
     };
     let mut r_raw = make_renderer(&ctx, &world, RayQuality::High, Denoise::Raw);
     let mut r_flt = make_renderer(&ctx, &world, RayQuality::High, Denoise::Filtered);
+    // Disable the spatial a-trous passes for the fresh-accumulate byte-identity check (with default
+    // iterations > 0, the spatial variance fallback filters frame 0 across shadow edges).
+    r_flt.set_denoise_tuning(DenoiseTuning { filter_iterations: 0, ..DenoiseTuning::default() });
 
     render_one(&ctx, &mut r_raw, &world, camera, sky, ev, true);
     render_one(&ctx, &mut r_flt, &world, camera, sky, ev, true);
@@ -333,7 +336,8 @@ fn raw_mode_and_the_first_filtered_frame_agree() {
         );
     }
 
-    // Raw for 5 frames followed by 1 Filtered frame: histories restart (len == 1 at every lit pixel).
+    // Raw for 5 frames followed by 1 Filtered frame (default tuning): histories restart (len == 1).
+    r_flt.set_denoise_tuning(DenoiseTuning::default());
     r_flt.config.denoise = Denoise::Raw;
     for frame in 0..5u32 {
         render_one(&ctx, &mut r_flt, &world, camera, sky, ev, frame == 0);

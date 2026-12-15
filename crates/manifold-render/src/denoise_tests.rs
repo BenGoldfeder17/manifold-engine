@@ -151,6 +151,7 @@ struct SyntheticHarness {
     out_diff: TexView,
     out_mom: TexView,
     out_spec: TexView,
+    out_key: TexView,
 }
 
 struct SyntheticInputs<'a> {
@@ -229,6 +230,7 @@ impl SyntheticHarness {
         let out_diff = TexView::new_2d(device, "out-diff", 4, 1, wgpu::TextureFormat::Rgba16Float, out_usage);
         let out_mom = TexView::new_2d(device, "out-mom", 4, 1, wgpu::TextureFormat::Rgba16Float, out_usage);
         let out_spec = TexView::new_2d(device, "out-spec", 4, 1, wgpu::TextureFormat::Rgba16Float, out_usage);
+        let out_key = TexView::new_2d(device, "out-key", 4, 1, wgpu::TextureFormat::Rgba16Uint, out_usage);
 
         Self {
             module,
@@ -251,6 +253,7 @@ impl SyntheticHarness {
             out_diff,
             out_mom,
             out_spec,
+            out_key,
         }
     }
 
@@ -279,8 +282,8 @@ impl SyntheticHarness {
             ],
             hist: [t.diff_max_len, t.moments_alpha_min, t.antilag_k, t.antilag_len],
             spec: [t.spec_len_smooth, t.spec_len_rough, t.virtual_max_rough, t.spec_antilag_k],
-            filter: [0.0; 4],
-            filter2: [0.0; 4],
+            filter: [t.sigma_luminance, t.normal_power, t.shading_normal_power, t.plane_sigma_px],
+            filter2: [0.0, t.sigma_visibility, 0.0, t.short_history_len],
         };
         queue.write_buffer(&self.dn_buf, 0, bytemuck::bytes_of(&dn_u));
 
@@ -352,7 +355,7 @@ impl SyntheticHarness {
             device,
             &mut enc,
             &bind,
-            [&self.out_diff.view, &self.out_mom.view, &self.out_spec.view],
+            [&self.out_diff.view, &self.out_mom.view, &self.out_spec.view, &self.out_key.view],
             (4, 1),
         );
         queue.submit([enc.finish()]);
@@ -585,4 +588,239 @@ fn accumulate_specular_rules_on_synthetic_texels() {
     );
     assert_eq!(s3[0], [2.0, 2.0, 2.0, 1.0], "spec antilag drop: {:?}", s3[0]);
     assert!((s3[1][3] - 3.0).abs() < 1e-2 && (s3[1][0] - 4.0 / 3.0).abs() < 2e-3, "spec antilag cut: {:?}", s3[1]);
+}
+
+fn pack_oct8_cpu(n: [f32; 3]) -> u16 {
+    let inv = 1.0 / (n[0].abs() + n[1].abs() + n[2].abs()).max(1.0e-6);
+    let (mut px, mut py) = (n[0] * inv, n[1] * inv);
+    if n[2] < 0.0 {
+        let sx = if px >= 0.0 { 1.0 } else { -1.0 };
+        let sy = if py >= 0.0 { 1.0 } else { -1.0 };
+        (px, py) = ((1.0 - py.abs()) * sx, (1.0 - px.abs()) * sy);
+    }
+    let qx = ((px * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u16;
+    let qy = ((py * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u16;
+    qx | (qy << 8)
+}
+
+fn make_key(n: [f32; 3], n_shade: [f32; 3], t: f32, lit: bool, vm: bool, rough: f32) -> [u16; 4] {
+    if !lit {
+        return [0, 0, 0, 0];
+    }
+    let r = (rough.clamp(0.0, 1.0) * 255.0).round() as u16;
+    let w = 1u16 | if vm { 2 } else { 0 } | (r << 8);
+    [pack_oct8_cpu(n), pack_oct8_cpu(n_shade), f32_to_f16_bits(t), w]
+}
+
+fn upload_2d(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    size: (u32, u32),
+    format: wgpu::TextureFormat,
+    bytes: &[u8],
+    px_bytes: u32,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let (w, h) = size;
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        bytes,
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * px_bytes), rows_per_image: Some(h) },
+        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+    );
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    (tex, view)
+}
+
+fn encode_rgba16u(px: &[[u16; 4]]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(px.len() * 8);
+    for p in px {
+        for &c in p {
+            out.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    out
+}
+
+#[test]
+fn atrous_rules_on_synthetic_texels() {
+    let Some(ctx) = physical_context_or_skip("r10a atrous_rules_on_synthetic_texels") else {
+        return;
+    };
+    let mut module = DenoiseModule::new(&ctx.device, &ctx.queue);
+    let _ = module.create_pipelines(&ctx.device);
+
+    // 3x3 flat wall facing camera (-X) at t = 2.0, static camera looking +X.
+    let frame = TestDnFrame {
+        cam_pos_tan: [0.0, 0.0, 1.0, 0.5],
+        cam_fwd_aspect: [1.0, 0.0, 0.0, 1.0],
+        cam_right_jx: [0.0, -1.0, 0.0, 0.0],
+        cam_up_jy: [0.0, 0.0, 1.0, 0.0],
+        prev_pos_tan: [0.0, 0.0, 1.0, 0.5],
+        prev_fwd_aspect: [1.0, 0.0, 0.0, 1.0],
+        prev_right: [0.0, -1.0, 0.0, 0.0],
+        prev_up_valid: [0.0, 0.0, 1.0, 1.0],
+        res_info: [3.0, 3.0, 3.0, 3.0],
+        counts: [0, 1, 0, 0],
+        mode_flags: [2, 0, 1, 0],
+    };
+    let frame_buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("test-atrous-frame"),
+        size: size_of::<TestDnFrame>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    ctx.queue.write_buffer(&frame_buf, 0, bytemuck::bytes_of(&frame));
+
+    let t = DenoiseTuning::default();
+    let dn_u = DenoiseUniforms {
+        sizes: [3.0, 3.0, 3.0, 3.0],
+        flags: [3, 0, 0, 0],
+        prev_own_pos_tan: frame.prev_pos_tan,
+        prev_own_fwd_aspect: frame.prev_fwd_aspect,
+        prev_own_right: frame.prev_right,
+        prev_own_up: [frame.prev_up_valid[0], frame.prev_up_valid[1], frame.prev_up_valid[2], 0.0],
+        hist: [t.diff_max_len, t.moments_alpha_min, t.antilag_k, t.antilag_len],
+        spec: [t.spec_len_smooth, t.spec_len_rough, t.virtual_max_rough, t.spec_antilag_k],
+        filter: [t.sigma_luminance, t.normal_power, t.shading_normal_power, t.plane_sigma_px],
+        filter2: [0.0, t.sigma_visibility, 0.0, t.short_history_len],
+    };
+    let dn_buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("test-atrous-params"),
+        size: size_of::<DenoiseUniforms>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    ctx.queue.write_buffer(&dn_buf, 0, bytemuck::bytes_of(&dn_u));
+
+    let out_usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
+    let out_diff = TexView::new_2d(&ctx.device, "a-out-diff", 3, 3, wgpu::TextureFormat::Rgba16Float, out_usage);
+    let out_spec = TexView::new_2d(&ctx.device, "a-out-spec", 3, 3, wgpu::TextureFormat::Rgba16Float, out_usage);
+    let out_var = TexView::new_2d(&ctx.device, "a-out-var", 3, 3, wgpu::TextureFormat::Rg16Float, out_usage);
+    let out_fb = TexView::new_2d(&ctx.device, "a-out-fb", 3, 3, wgpu::TextureFormat::Rgba16Float, out_usage);
+
+    let run_first = |keys: &[[u16; 4]; 9],
+                     in_diff: &[[f32; 4]; 9],
+                     in_spec: &[[f32; 4]; 9],
+                     moments: &[[f32; 4]; 9]|
+     -> ([f32; 4], [f32; 4], [f32; 2], [f32; 4]) {
+        let (_kt, kv) = upload_2d(
+            &ctx.device,
+            &ctx.queue,
+            "a-key",
+            (3, 3),
+            wgpu::TextureFormat::Rgba16Uint,
+            &encode_rgba16u(keys),
+            8,
+        );
+        let (_dt, dv) = upload_2d(
+            &ctx.device,
+            &ctx.queue,
+            "a-diff",
+            (3, 3),
+            wgpu::TextureFormat::Rgba16Float,
+            &encode_rgba16f(in_diff),
+            8,
+        );
+        let (_st, sv) = upload_2d(
+            &ctx.device,
+            &ctx.queue,
+            "a-spec",
+            (3, 3),
+            wgpu::TextureFormat::Rgba16Float,
+            &encode_rgba16f(in_spec),
+            8,
+        );
+        let (_mt, mv) = upload_2d(
+            &ctx.device,
+            &ctx.queue,
+            "a-mom",
+            (3, 3),
+            wgpu::TextureFormat::Rgba16Float,
+            &encode_rgba16f(moments),
+            8,
+        );
+        let bind = AtrousViews {
+            frame_uniforms: &frame_buf,
+            denoise_uniforms: &dn_buf,
+            pass_uniform: &module.pipelines.as_ref().unwrap().pass_bufs[0],
+            key: &kv,
+            in_diff: &dv,
+            in_spec: &sv,
+            in_var: &mv,
+            moments: &mv,
+        };
+        let mut enc =
+            ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("test-atrous-enc") });
+        module.encode_atrous_first(
+            &ctx.device,
+            &mut enc,
+            &bind,
+            [&out_diff.view, &out_spec.view, &out_var.view, &out_fb.view],
+            (3, 3),
+        );
+        ctx.queue.submit([enc.finish()]);
+        let d = decode_rgba16f(&read_texture(&ctx.device, &ctx.queue, &out_diff.tex, 3, 3, 8));
+        let s = decode_rgba16f(&read_texture(&ctx.device, &ctx.queue, &out_spec.tex, 3, 3, 8));
+        let v = decode_rg16f(&read_texture(&ctx.device, &ctx.queue, &out_var.tex, 3, 3, 4));
+        let fb = decode_rgba16f(&read_texture(&ctx.device, &ctx.queue, &out_fb.tex, 3, 3, 8));
+        (d[4], s[4], v[4], fb[4])
+    };
+
+    let n_face = [-1.0, 0.0, 0.0];
+    let n_perp = [0.0, 0.0, 1.0];
+    let base_keys = [make_key(n_face, n_face, 2.0, true, false, 0.5); 9];
+    let base_diff = [[1.0, 1.0, 1.0, 10.0]; 9];
+    let base_spec = [[0.5, 0.5, 0.5, 8.0]; 9];
+    let base_mom = [[1.0, 1.0, 1.0, 1.0]; 9];
+
+    // 1. Uniform 3x3 with zero variance -> output equals input exactly; feedback preserves length.
+    let (d, s, _, fb) = run_first(&base_keys, &base_diff, &base_spec, &base_mom);
+    assert_eq!(d, [1.0, 1.0, 1.0, 1.0], "uniform diff: {d:?}");
+    assert_eq!(s, [0.5, 0.5, 0.5, 8.0], "spec passthrough: {s:?}");
+    assert_eq!(fb, [1.0, 1.0, 1.0, 10.0], "feedback: {fb:?}");
+
+    // 2. Centre visibility unknown (-1), neighbours 1.0 -> centre output a == 1.0.
+    let mut mom_unk = base_mom;
+    mom_unk[4] = [1.0, 1.0, -1.0, 0.0];
+    let (d, _, _, _) = run_first(&base_keys, &base_diff, &base_spec, &mom_unk);
+    assert!((d[3] - 1.0).abs() < 1e-3, "unknown vis filled from neighbours: {d:?}");
+
+    // 3. One unlit neighbour with diffuse 1000 contributes nothing.
+    let mut keys_unlit = base_keys;
+    let mut diff_spike = base_diff;
+    let mut mom_var = [[1.0, 100.0, 1.0, 1.0]; 9]; // large variance so luminance stop is wide open
+    keys_unlit[1] = make_key(n_face, n_face, 2.0, false, false, 0.5);
+    diff_spike[1] = [1000.0, 1000.0, 1000.0, 10.0];
+    let (d, _, _, _) = run_first(&keys_unlit, &diff_spike, &base_spec, &mom_var);
+    assert_eq!(d[0], 1.0, "unlit neighbour leaked: {d:?}");
+
+    // 4. One neighbour with normal 90 deg off contributes < 1e-6 of weight.
+    let mut keys_perp = base_keys;
+    keys_perp[1] = make_key(n_perp, n_perp, 2.0, true, false, 0.5);
+    mom_var[1] = [1000.0, 10000.0, 1.0, 1.0];
+    let (d, _, _, _) = run_first(&keys_perp, &diff_spike, &base_spec, &mom_var);
+    assert!((d[0] - 1.0).abs() < 1e-3, "90-deg normal neighbour leaked: {d:?}");
+
+    // 5. One neighbour flagged view model while centre is not contributes nothing.
+    let mut keys_vm = base_keys;
+    keys_vm[1] = make_key(n_face, n_face, 2.0, true, true, 0.5);
+    let (d, _, _, fb) = run_first(&keys_vm, &diff_spike, &base_spec, &mom_var);
+    assert_eq!(d[0], 1.0, "view-model neighbour leaked: {d:?}");
+    assert_eq!(fb, [1.0, 1.0, 1.0, 10.0], "feedback length preserved: {fb:?}");
 }

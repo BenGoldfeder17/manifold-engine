@@ -1,6 +1,6 @@
 //! Spatial-temporal physical denoiser hook: previous G-buffer history, portal-aware reprojection,
 //! temporal diffuse, sun-visibility, and roughness-limited specular accumulation, dynamic target
-//! sizing across render-size steps, and test capture readback.
+//! sizing across render-size steps, variance-guided a-trous filtering, and test capture readback.
 
 use crate::memory::texture_bytes;
 use crate::passes::PassCtx;
@@ -45,6 +45,20 @@ pub struct DenoiseTuning {
     pub virtual_max_rough: f32,
     /// Specular antilag threshold in standard deviations; 0 = off. Default: 3.0.
     pub spec_antilag_k: f32,
+    /// A-trous iterations (steps 1, 2, 4); 0 = no spatial filter (and no history feedback). Default: 3.
+    pub filter_iterations: u32,
+    /// Luminance edge stop, in standard deviations. Default: 4.0.
+    pub sigma_luminance: f32,
+    /// Visibility edge stop, in standard deviations. Default: 4.0.
+    pub sigma_visibility: f32,
+    /// Exponent of the G-buffer-normal stop. Default: 64.0.
+    pub normal_power: f32,
+    /// Exponent of the shading-normal stop. Default: 16.0.
+    pub shading_normal_power: f32,
+    /// Plane-distance stop, in pixel footprints per unit of step. Default: 1.0.
+    pub plane_sigma_px: f32,
+    /// Below this history length the variance is estimated spatially and boosted. Default: 4.0.
+    pub short_history_len: f32,
 }
 
 impl Default for DenoiseTuning {
@@ -58,6 +72,13 @@ impl Default for DenoiseTuning {
             spec_len_rough: 24.0,
             virtual_max_rough: 0.3,
             spec_antilag_k: 3.0,
+            filter_iterations: 3,
+            sigma_luminance: 4.0,
+            sigma_visibility: 4.0,
+            normal_power: 64.0,
+            shading_normal_power: 16.0,
+            plane_sigma_px: 1.0,
+            short_history_len: 4.0,
         }
     }
 }
@@ -79,7 +100,7 @@ pub(super) struct DenoiseUniforms {
     /// x = bit 0: previous G-buffer valid; bit 1: history textures valid;
     /// y = previous-camera source (0 = `RenderUniforms`, 1 = `prev_own_*`);
     /// z = 1 when the previous frame's camera was mirrored;
-    /// w = 1 when the capture pass runs this frame.
+    /// w = capture mode (0 = off, 1 = reprojection + raw).
     pub flags: [u32; 4],
     /// Previous camera in its own chart: xyz = `Camera::pos`, w = tan(fov_y / 2).
     pub prev_own_pos_tan: [f32; 4],
@@ -93,13 +114,19 @@ pub(super) struct DenoiseUniforms {
     pub hist: [f32; 4],
     /// Specular history parameters: `[spec_len_smooth, spec_len_rough, virtual_max_rough, spec_antilag_k]`.
     pub spec: [f32; 4],
-    /// Spatial filter parameters.
+    /// Spatial filter parameters: `[sigma_luminance, normal_power, shading_normal_power, plane_sigma_px]`.
     pub filter: [f32; 4],
-    /// Additional spatial filter parameters.
+    /// Additional spatial filter parameters: `[0, sigma_visibility, 0, short_history_len]`.
     pub filter2: [f32; 4],
 }
 
 const _: () = assert!(std::mem::size_of::<DenoiseUniforms>() == 160);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub(super) struct DenoisePassUniform {
+    pub step: [u32; 4],
+}
 
 pub(crate) struct DenoiseViews<'a> {
     pub diffuse: &'a wgpu::TextureView,
@@ -115,6 +142,8 @@ enum ViewRef {
     SunTerm,
     HistDiff(usize),
     HistSpec(usize),
+    AtrousDiff(usize),
+    AtrousSpec(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,13 +167,13 @@ struct LastFrame {
     output_size: (u32, u32),
 }
 
-struct TexView {
-    tex: wgpu::Texture,
-    view: wgpu::TextureView,
+pub(super) struct TexView {
+    pub tex: wgpu::Texture,
+    pub view: wgpu::TextureView,
 }
 
 impl TexView {
-    fn new_2d(
+    pub(super) fn new_2d(
         device: &wgpu::Device,
         label: &'static str,
         w: u32,
@@ -205,6 +234,30 @@ impl CaptureTargets {
     }
 }
 
+struct AtrousSet {
+    diff: TexView,
+    spec: TexView,
+    var: TexView,
+}
+
+impl AtrousSet {
+    fn new(device: &wgpu::Device, w: u32, h: u32, idx: usize) -> Self {
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC;
+        let (ld, ls, lv) = if idx == 0 {
+            ("manifold-denoise-atrous-0-diff", "manifold-denoise-atrous-0-spec", "manifold-denoise-atrous-0-var")
+        } else {
+            ("manifold-denoise-atrous-1-diff", "manifold-denoise-atrous-1-spec", "manifold-denoise-atrous-1-var")
+        };
+        Self {
+            diff: TexView::new_2d(device, ld, w, h, wgpu::TextureFormat::Rgba16Float, usage),
+            spec: TexView::new_2d(device, ls, w, h, wgpu::TextureFormat::Rgba16Float, usage),
+            var: TexView::new_2d(device, lv, w, h, wgpu::TextureFormat::Rg16Float, usage),
+        }
+    }
+}
+
 struct DenoiseTargets {
     alloc: (u32, u32),
     alloc_output: (u32, u32),
@@ -214,6 +267,8 @@ struct DenoiseTargets {
     hist_diff: [TexView; 2],
     moments: [TexView; 2],
     hist_spec: [TexView; 2],
+    key: TexView,
+    atrous: [AtrousSet; 2],
     capture: Option<CaptureTargets>,
 }
 
@@ -248,6 +303,8 @@ impl DenoiseTargets {
             TexView::new_2d(device, "manifold-denoise-hist-spec-0", w, h, wgpu::TextureFormat::Rgba16Float, hist_usage),
             TexView::new_2d(device, "manifold-denoise-hist-spec-1", w, h, wgpu::TextureFormat::Rgba16Float, hist_usage),
         ];
+        let key = TexView::new_2d(device, "manifold-denoise-key", w, h, wgpu::TextureFormat::Rgba16Uint, hist_usage);
+        let atrous = [AtrousSet::new(device, w, h, 0), AtrousSet::new(device, w, h, 1)];
         let capture = capture.then(|| CaptureTargets::new(device, w, h));
         Self {
             alloc: (w, h),
@@ -258,6 +315,8 @@ impl DenoiseTargets {
             hist_diff,
             moments,
             hist_spec,
+            key,
+            atrous,
             capture,
         }
     }
@@ -283,11 +342,26 @@ pub(super) struct AccumulateViews<'a> {
     pub albedo_rough: &'a wgpu::TextureView,
 }
 
+pub(super) struct AtrousViews<'a> {
+    pub frame_uniforms: &'a wgpu::Buffer,
+    pub denoise_uniforms: &'a wgpu::Buffer,
+    pub pass_uniform: &'a wgpu::Buffer,
+    pub key: &'a wgpu::TextureView,
+    pub in_diff: &'a wgpu::TextureView,
+    pub in_spec: &'a wgpu::TextureView,
+    pub in_var: &'a wgpu::TextureView,
+    pub moments: &'a wgpu::TextureView,
+}
+
 struct DenoisePipelines {
     uniforms_buf: wgpu::Buffer,
+    pass_bufs: [wgpu::Buffer; 3],
     reproject_bgl: wgpu::BindGroupLayout,
+    atrous_bgl: wgpu::BindGroupLayout,
     capture: wgpu::RenderPipeline,
     accumulate: wgpu::RenderPipeline,
+    atrous_first: wgpu::RenderPipeline,
+    atrous: wgpu::RenderPipeline,
 }
 
 pub(crate) struct DenoiseModule {
@@ -298,7 +372,9 @@ pub(crate) struct DenoiseModule {
     choice: ResolveChoice,
     tuning: DenoiseTuning,
     hist_read: usize,
+    diff_read: usize,
     hist_frame: Option<u32>,
+    last_atrous: Option<usize>,
 }
 
 impl DenoiseModule {
@@ -311,7 +387,9 @@ impl DenoiseModule {
             choice: ResolveChoice::default(),
             tuning: DenoiseTuning::default(),
             hist_read: 0,
+            diff_read: 0,
             hist_frame: None,
+            last_atrous: None,
         }
     }
 
@@ -322,6 +400,8 @@ impl DenoiseModule {
             self.targets.as_ref().is_none_or(|t| t.alloc_output != (ow, oh) || rw > t.alloc.0 || rh > t.alloc.1);
         if need_realloc {
             self.targets = Some(DenoiseTargets::new(device, (rw, rh), (ow, oh), self.capture));
+            self.hist_read = 0;
+            self.diff_read = 0;
             true
         } else {
             let targets = self.targets.as_mut().unwrap();
@@ -361,12 +441,30 @@ impl DenoiseModule {
         })
     }
 
+    fn build_atrous_bg(&self, device: &wgpu::Device, bind: &AtrousViews<'_>) -> wgpu::BindGroup {
+        let pipelines = self.pipelines.as_ref().expect("denoise pipelines created");
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("manifold-denoise-atrous-bg"),
+            layout: &pipelines.atrous_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: bind.frame_uniforms.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: bind.denoise_uniforms.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 17, resource: bind.pass_uniform.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(bind.key) },
+                wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::TextureView(bind.in_diff) },
+                wgpu::BindGroupEntry { binding: 20, resource: wgpu::BindingResource::TextureView(bind.in_spec) },
+                wgpu::BindGroupEntry { binding: 21, resource: wgpu::BindingResource::TextureView(bind.in_var) },
+                wgpu::BindGroupEntry { binding: 22, resource: wgpu::BindingResource::TextureView(bind.moments) },
+            ],
+        })
+    }
+
     pub(super) fn encode_accumulate(
         &self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         bind: &AccumulateViews<'_>,
-        out: [&wgpu::TextureView; 3],
+        out: [&wgpu::TextureView; 4],
         size: (u32, u32),
     ) {
         let pipelines = self.pipelines.as_ref().expect("denoise pipelines created");
@@ -374,7 +472,12 @@ impl DenoiseModule {
         let (rw, rh) = (size.0.max(1), size.1.max(1));
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("manifold-denoise-accumulate"),
-            color_attachments: &[Some(clear_att(out[0])), Some(clear_att(out[1])), Some(clear_att(out[2]))],
+            color_attachments: &[
+                Some(clear_att(out[0])),
+                Some(clear_att(out[1])),
+                Some(clear_att(out[2])),
+                Some(clear_att(out[3])),
+            ],
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
@@ -387,8 +490,67 @@ impl DenoiseModule {
         pass.draw(0..3, 0..1);
     }
 
+    pub(super) fn encode_atrous_first(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        bind: &AtrousViews<'_>,
+        out: [&wgpu::TextureView; 4],
+        size: (u32, u32),
+    ) {
+        let pipelines = self.pipelines.as_ref().expect("denoise pipelines created");
+        let bg = self.build_atrous_bg(device, bind);
+        let (rw, rh) = (size.0.max(1), size.1.max(1));
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("manifold-denoise-atrous-0"),
+            color_attachments: &[
+                Some(clear_att(out[0])),
+                Some(clear_att(out[1])),
+                Some(clear_att(out[2])),
+                Some(clear_att(out[3])),
+            ],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_viewport(0.0, 0.0, rw as f32, rh as f32, 0.0, 1.0);
+        pass.set_scissor_rect(0, 0, rw, rh);
+        pass.set_pipeline(&pipelines.atrous_first);
+        pass.set_bind_group(0, &bg, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    pub(super) fn encode_atrous(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        label: &'static str,
+        bind: &AtrousViews<'_>,
+        out: [&wgpu::TextureView; 3],
+        size: (u32, u32),
+    ) {
+        let pipelines = self.pipelines.as_ref().expect("denoise pipelines created");
+        let bg = self.build_atrous_bg(device, bind);
+        let (rw, rh) = (size.0.max(1), size.1.max(1));
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some(label),
+            color_attachments: &[Some(clear_att(out[0])), Some(clear_att(out[1])), Some(clear_att(out[2]))],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_viewport(0.0, 0.0, rw as f32, rh as f32, 0.0, 1.0);
+        pass.set_scissor_rect(0, 0, rw, rh);
+        pass.set_pipeline(&pipelines.atrous);
+        pass.set_bind_group(0, &bg, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
     pub(crate) fn encode(&mut self, ctx: &mut PassCtx<'_>) {
         self.choice = ResolveChoice::default();
+        self.last_atrous = None;
         if ctx.shading != ShadingModel::Physical {
             return;
         }
@@ -448,6 +610,7 @@ impl DenoiseModule {
         };
 
         let flags_x = u32::from(history_allowed) | (u32::from(history_valid) << 1);
+        let t = self.tuning;
         let uniforms = DenoiseUniforms {
             sizes: [rw as f32, rh as f32, prev_rw as f32, prev_rh as f32],
             flags: [flags_x, cam_source, prev_mir, u32::from(self.capture)],
@@ -455,27 +618,20 @@ impl DenoiseModule {
             prev_own_fwd_aspect,
             prev_own_right,
             prev_own_up,
-            hist: [
-                self.tuning.diff_max_len,
-                self.tuning.moments_alpha_min,
-                self.tuning.antilag_k,
-                self.tuning.antilag_len,
-            ],
-            spec: [
-                self.tuning.spec_len_smooth,
-                self.tuning.spec_len_rough,
-                self.tuning.virtual_max_rough,
-                self.tuning.spec_antilag_k,
-            ],
-            filter: [0.0; 4],
-            filter2: [0.0; 4],
+            hist: [t.diff_max_len, t.moments_alpha_min, t.antilag_k, t.antilag_len],
+            spec: [t.spec_len_smooth, t.spec_len_rough, t.virtual_max_rough, t.spec_antilag_k],
+            filter: [t.sigma_luminance, t.normal_power, t.shading_normal_power, t.plane_sigma_px],
+            filter2: [0.0, t.sigma_visibility, 0.0, t.short_history_len],
         };
         let pipelines = self.pipelines.as_ref().unwrap();
         ctx.queue.write_buffer(&pipelines.uniforms_buf, 0, bytemuck::bytes_of(&uniforms));
 
         let targets = self.targets.as_ref().unwrap();
-        let read_idx = self.hist_read;
-        let write_idx = 1 - read_idx;
+        let diff_r = self.diff_read;
+        let diff_w = 1 - diff_r;
+        let hist_r = self.hist_read;
+        let hist_w = 1 - hist_r;
+
         let bind = AccumulateViews {
             frame_uniforms: ctx.uniforms,
             denoise_uniforms: &pipelines.uniforms_buf,
@@ -490,9 +646,9 @@ impl DenoiseModule {
             raw_spec: &ctx.targets.spec_em_view,
             aux: &pt.aux_view,
             sun_term: &pt.sun_term_view,
-            hist_diff: &targets.hist_diff[read_idx].view,
-            hist_moments: &targets.moments[read_idx].view,
-            hist_spec: &targets.hist_spec[read_idx].view,
+            hist_diff: &targets.hist_diff[diff_r].view,
+            hist_moments: &targets.moments[hist_r].view,
+            hist_spec: &targets.hist_spec[hist_r].view,
             albedo_rough: &ctx.targets.albedo_rough_view,
         };
 
@@ -502,9 +658,10 @@ impl DenoiseModule {
                 ctx.encoder,
                 &bind,
                 [
-                    &targets.hist_diff[write_idx].view,
-                    &targets.moments[write_idx].view,
-                    &targets.hist_spec[write_idx].view,
+                    &targets.hist_diff[diff_w].view,
+                    &targets.moments[hist_w].view,
+                    &targets.hist_spec[hist_w].view,
+                    &targets.key.view,
                 ],
                 (rw, rh),
             );
@@ -554,12 +711,97 @@ impl DenoiseModule {
         copy_tex(ctx.encoder, &ctx.targets.g_norm_mot, &targets.prev_norm_mot.tex);
 
         if run_filtered {
-            self.choice = ResolveChoice {
-                diff: ViewRef::HistDiff(write_idx),
-                spec: ViewRef::HistSpec(write_idx),
-                vis: ViewRef::SunTerm,
-            };
-            self.hist_read = write_idx;
+            let n_iter = t.filter_iterations.min(3);
+            if n_iter > 0 {
+                // Iteration 0: reads accumulate outputs, writes atrous[0] + feedback into hist_diff[diff_r].
+                let a0_bind = AtrousViews {
+                    frame_uniforms: ctx.uniforms,
+                    denoise_uniforms: &pipelines.uniforms_buf,
+                    pass_uniform: &pipelines.pass_bufs[0],
+                    key: &targets.key.view,
+                    in_diff: &targets.hist_diff[diff_w].view,
+                    in_spec: &targets.hist_spec[hist_w].view,
+                    in_var: &targets.moments[hist_w].view,
+                    moments: &targets.moments[hist_w].view,
+                };
+                self.encode_atrous_first(
+                    ctx.device,
+                    ctx.encoder,
+                    &a0_bind,
+                    [
+                        &targets.atrous[0].diff.view,
+                        &targets.atrous[0].spec.view,
+                        &targets.atrous[0].var.view,
+                        &targets.hist_diff[diff_r].view,
+                    ],
+                    (rw, rh),
+                );
+                if n_iter >= 2 {
+                    let a1_bind = AtrousViews {
+                        frame_uniforms: ctx.uniforms,
+                        denoise_uniforms: &pipelines.uniforms_buf,
+                        pass_uniform: &pipelines.pass_bufs[1],
+                        key: &targets.key.view,
+                        in_diff: &targets.atrous[0].diff.view,
+                        in_spec: &targets.atrous[0].spec.view,
+                        in_var: &targets.atrous[0].var.view,
+                        moments: &targets.moments[hist_w].view,
+                    };
+                    self.encode_atrous(
+                        ctx.device,
+                        ctx.encoder,
+                        "manifold-denoise-atrous-1",
+                        &a1_bind,
+                        [
+                            &targets.atrous[1].diff.view,
+                            &targets.atrous[1].spec.view,
+                            &targets.atrous[1].var.view,
+                        ],
+                        (rw, rh),
+                    );
+                }
+                if n_iter >= 3 {
+                    let a2_bind = AtrousViews {
+                        frame_uniforms: ctx.uniforms,
+                        denoise_uniforms: &pipelines.uniforms_buf,
+                        pass_uniform: &pipelines.pass_bufs[2],
+                        key: &targets.key.view,
+                        in_diff: &targets.atrous[1].diff.view,
+                        in_spec: &targets.atrous[1].spec.view,
+                        in_var: &targets.atrous[1].var.view,
+                        moments: &targets.moments[hist_w].view,
+                    };
+                    self.encode_atrous(
+                        ctx.device,
+                        ctx.encoder,
+                        "manifold-denoise-atrous-2",
+                        &a2_bind,
+                        [
+                            &targets.atrous[0].diff.view,
+                            &targets.atrous[0].spec.view,
+                            &targets.atrous[0].var.view,
+                        ],
+                        (rw, rh),
+                    );
+                }
+                let last_k = ((n_iter - 1) as usize) % 2;
+                self.choice = ResolveChoice {
+                    diff: ViewRef::AtrousDiff(last_k),
+                    spec: ViewRef::AtrousSpec(last_k),
+                    vis: ViewRef::AtrousDiff(last_k),
+                };
+                self.last_atrous = Some(last_k);
+                self.hist_read = hist_w;
+                // diff_read stays diff_r: iteration 0 wrote feedback into hist_diff[diff_r].
+            } else {
+                self.choice = ResolveChoice {
+                    diff: ViewRef::HistDiff(diff_w),
+                    spec: ViewRef::HistSpec(hist_w),
+                    vis: ViewRef::SunTerm,
+                };
+                self.hist_read = hist_w;
+                self.diff_read = diff_w;
+            }
             self.hist_frame = Some(ctx.frame_index);
         }
 
@@ -582,6 +824,8 @@ impl DenoiseModule {
             ViewRef::SunTerm => &physical.sun_term_view,
             ViewRef::HistDiff(i) => &self.targets.as_ref().expect("denoise targets allocated").hist_diff[i].view,
             ViewRef::HistSpec(i) => &self.targets.as_ref().expect("denoise targets allocated").hist_spec[i].view,
+            ViewRef::AtrousDiff(i) => &self.targets.as_ref().expect("denoise targets allocated").atrous[i].diff.view,
+            ViewRef::AtrousSpec(i) => &self.targets.as_ref().expect("denoise targets allocated").atrous[i].spec.view,
         };
         DenoiseViews {
             diffuse: pick(self.choice.diff),
@@ -605,6 +849,26 @@ impl DenoiseModule {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let mk_pass_buf = |i: u32, label: &'static str| {
+            let u = DenoisePassUniform { step: [1u32 << i, i, 0, 0] };
+            let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: std::mem::size_of::<DenoisePassUniform>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM,
+                mapped_at_creation: true,
+            });
+            {
+                let mut view = buf.slice(..).get_mapped_range_mut().expect("map pass uniform");
+                view.copy_from_slice(bytemuck::bytes_of(&u));
+            }
+            buf.unmap();
+            buf
+        };
+        let pass_bufs = [
+            mk_pass_buf(0, "manifold-denoise-pass-0"),
+            mk_pass_buf(1, "manifold-denoise-pass-1"),
+            mk_pass_buf(2, "manifold-denoise-pass-2"),
+        ];
 
         let env_entry = wgpu::BindGroupLayoutEntry {
             binding: 2,
@@ -685,6 +949,77 @@ impl DenoiseModule {
                     Some(color_target(wgpu::TextureFormat::Rgba16Float)),
                     Some(color_target(wgpu::TextureFormat::Rgba16Float)),
                     Some(color_target(wgpu::TextureFormat::Rgba16Float)),
+                    Some(color_target(wgpu::TextureFormat::Rgba16Uint)),
+                ],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let atrous_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("manifold-denoise-atrous-bgl"),
+            entries: &[
+                uniform_entry(0),
+                uniform_entry(1),
+                uniform_entry(17),
+                tex_uint_entry(18),
+                tex_float_entry(19, false),
+                tex_float_entry(20, false),
+                tex_float_entry(21, false),
+                tex_float_entry(22, false),
+            ],
+        });
+        let atrous_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("manifold-denoise-atrous-pl"),
+            bind_group_layouts: &[Some(&atrous_bgl)],
+            immediate_size: 0,
+        });
+        let atrous_first = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("manifold-denoise-atrous-first-pipe"),
+            layout: Some(&atrous_pl),
+            vertex: wgpu::VertexState {
+                module: &sm,
+                entry_point: Some("vs_dn_fullscreen"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &sm,
+                entry_point: Some("fs_dn_atrous_first"),
+                compilation_options: Default::default(),
+                targets: &[
+                    Some(color_target(wgpu::TextureFormat::Rgba16Float)),
+                    Some(color_target(wgpu::TextureFormat::Rgba16Float)),
+                    Some(color_target(wgpu::TextureFormat::Rg16Float)),
+                    Some(color_target(wgpu::TextureFormat::Rgba16Float)),
+                ],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let atrous = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("manifold-denoise-atrous-pipe"),
+            layout: Some(&atrous_pl),
+            vertex: wgpu::VertexState {
+                module: &sm,
+                entry_point: Some("vs_dn_fullscreen"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &sm,
+                entry_point: Some("fs_dn_atrous"),
+                compilation_options: Default::default(),
+                targets: &[
+                    Some(color_target(wgpu::TextureFormat::Rgba16Float)),
+                    Some(color_target(wgpu::TextureFormat::Rgba16Float)),
+                    Some(color_target(wgpu::TextureFormat::Rg16Float)),
                 ],
             }),
             primitive: wgpu::PrimitiveState::default(),
@@ -695,7 +1030,16 @@ impl DenoiseModule {
         });
 
         let pipeline_ms = (Instant::now() - t_naga_end).as_secs_f64() * 1000.0;
-        self.pipelines = Some(DenoisePipelines { uniforms_buf, reproject_bgl, capture, accumulate });
+        self.pipelines = Some(DenoisePipelines {
+            uniforms_buf,
+            pass_bufs,
+            reproject_bgl,
+            atrous_bgl,
+            capture,
+            accumulate,
+            atrous_first,
+            atrous,
+        });
         (naga_ms, pipeline_ms)
     }
 
@@ -705,6 +1049,9 @@ impl DenoiseModule {
         let mut out = Vec::new();
         if let Some(p) = self.pipelines.as_ref() {
             out.push(("manifold-denoise-uniforms", p.uniforms_buf.size()));
+            out.push(("manifold-denoise-pass-0", p.pass_bufs[0].size()));
+            out.push(("manifold-denoise-pass-1", p.pass_bufs[1].size()));
+            out.push(("manifold-denoise-pass-2", p.pass_bufs[2].size()));
         }
         if let Some(t) = self.targets.as_ref() {
             out.push(("manifold-denoise-prev-pos-t", texture_bytes(&t.prev_pos_t.tex)));
@@ -716,6 +1063,13 @@ impl DenoiseModule {
             out.push(("manifold-denoise-moments-1", texture_bytes(&t.moments[1].tex)));
             out.push(("manifold-denoise-hist-spec-0", texture_bytes(&t.hist_spec[0].tex)));
             out.push(("manifold-denoise-hist-spec-1", texture_bytes(&t.hist_spec[1].tex)));
+            out.push(("manifold-denoise-key", texture_bytes(&t.key.tex)));
+            out.push(("manifold-denoise-atrous-0-diff", texture_bytes(&t.atrous[0].diff.tex)));
+            out.push(("manifold-denoise-atrous-0-spec", texture_bytes(&t.atrous[0].spec.tex)));
+            out.push(("manifold-denoise-atrous-0-var", texture_bytes(&t.atrous[0].var.tex)));
+            out.push(("manifold-denoise-atrous-1-diff", texture_bytes(&t.atrous[1].diff.tex)));
+            out.push(("manifold-denoise-atrous-1-spec", texture_bytes(&t.atrous[1].spec.tex)));
+            out.push(("manifold-denoise-atrous-1-var", texture_bytes(&t.atrous[1].var.tex)));
             if let Some(c) = t.capture.as_ref() {
                 out.push(("manifold-denoise-capture-reproj", texture_bytes(&c.reproj.tex)));
                 out.push(("manifold-denoise-capture-raw-diff", texture_bytes(&c.raw_diff.tex)));
@@ -741,13 +1095,21 @@ pub struct DenoiseReadback {
     pub raw_diff: Option<Vec<[f32; 4]>>,
     /// Capture on: raw `spec` (rgb) with `spec.a` (reflection hit distance) in a.
     pub raw_spec: Option<Vec<[f32; 4]>>,
-    /// The accumulated diffuse written this frame: rgb pre-exposed, a = history length (frames).
+    /// The accumulated diffuse written this frame (post iteration-0 feedback when filtering):
+    /// rgb pre-exposed, a = history length (frames).
     pub history_diff: Option<Vec<[f32; 4]>>,
     /// x, y = first and second moment of diffuse luminance; z = mean sun visibility (`-1` = none
     /// yet); w = second moment of the visibility.
     pub moments: Option<Vec<[f32; 4]>>,
     /// The accumulated specular written this frame: rgb pre-exposed, a = specular history length.
     pub history_spec: Option<Vec<[f32; 4]>>,
+    /// The filter's final output: rgb = filtered diffuse (pre-exposed), a = filtered sun visibility
+    /// (`-1` = unknown). Equals the accumulate output when `filter_iterations` is 0.
+    pub filtered_diff: Option<Vec<[f32; 4]>>,
+    /// The filter's final specular.
+    pub filtered_spec: Option<Vec<[f32; 4]>>,
+    /// x = diffuse luminance variance, y = visibility variance, after the last iteration.
+    pub variance: Option<Vec<[f32; 2]>>,
 }
 
 fn decode_rgba32f(raw: &[u8]) -> Vec<[f32; 4]> {
@@ -758,6 +1120,11 @@ fn decode_rgba32f(raw: &[u8]) -> Vec<[f32; 4]> {
 pub(super) fn decode_rgba16f(raw: &[u8]) -> Vec<[f32; 4]> {
     let f16_at = |b: &[u8], o: usize| f16_to_f32(u16::from_le_bytes(b[o..o + 2].try_into().unwrap()));
     raw.as_chunks::<8>().0.iter().map(|px| [f16_at(px, 0), f16_at(px, 2), f16_at(px, 4), f16_at(px, 6)]).collect()
+}
+
+pub(super) fn decode_rg16f(raw: &[u8]) -> Vec<[f32; 2]> {
+    let f16_at = |b: &[u8], o: usize| f16_to_f32(u16::from_le_bytes(b[o..o + 2].try_into().unwrap()));
+    raw.as_chunks::<4>().0.iter().map(|px| [f16_at(px, 0), f16_at(px, 2)]).collect()
 }
 
 impl Renderer {
@@ -797,6 +1164,23 @@ impl Renderer {
             sanitize_tuning_f32("virtual_max_rough", tuning.virtual_max_rough, cur.virtual_max_rough, 0.0, 1.0);
         let spec_antilag_k =
             sanitize_tuning_f32("spec_antilag_k", tuning.spec_antilag_k, cur.spec_antilag_k, 0.0, 100.0);
+        let filter_iterations = tuning.filter_iterations.min(3);
+        let sigma_luminance =
+            sanitize_tuning_f32("sigma_luminance", tuning.sigma_luminance, cur.sigma_luminance, 1.0e-4, 1000.0);
+        let sigma_visibility =
+            sanitize_tuning_f32("sigma_visibility", tuning.sigma_visibility, cur.sigma_visibility, 1.0e-4, 1000.0);
+        let normal_power = sanitize_tuning_f32("normal_power", tuning.normal_power, cur.normal_power, 1.0e-4, 1000.0);
+        let shading_normal_power = sanitize_tuning_f32(
+            "shading_normal_power",
+            tuning.shading_normal_power,
+            cur.shading_normal_power,
+            1.0e-4,
+            1000.0,
+        );
+        let plane_sigma_px =
+            sanitize_tuning_f32("plane_sigma_px", tuning.plane_sigma_px, cur.plane_sigma_px, 1.0e-4, 1000.0);
+        let short_history_len =
+            sanitize_tuning_f32("short_history_len", tuning.short_history_len, cur.short_history_len, 1.0e-4, 1000.0);
         self.denoise.tuning = DenoiseTuning {
             diff_max_len,
             moments_alpha_min,
@@ -806,6 +1190,13 @@ impl Renderer {
             spec_len_rough,
             virtual_max_rough,
             spec_antilag_k,
+            filter_iterations,
+            sigma_luminance,
+            sigma_visibility,
+            normal_power,
+            shading_normal_power,
+            plane_sigma_px,
+            short_history_len,
         };
     }
 
@@ -833,16 +1224,27 @@ impl Renderer {
             ),
             None => (None, None, None),
         };
-        let (history_diff, moments, history_spec) = if self.denoise.hist_frame == Some(last.frame_index) {
-            let idx = self.denoise.hist_read;
-            (
-                Some(decode_rgba16f(&read_texture(device, queue, &targets.hist_diff[idx].tex, w, h, 8))),
-                Some(decode_rgba16f(&read_texture(device, queue, &targets.moments[idx].tex, w, h, 8))),
-                Some(decode_rgba16f(&read_texture(device, queue, &targets.hist_spec[idx].tex, w, h, 8))),
-            )
-        } else {
-            (None, None, None)
-        };
+        let (history_diff, moments, history_spec, filtered_diff, filtered_spec, variance) =
+            if self.denoise.hist_frame == Some(last.frame_index) {
+                let d_idx = self.denoise.diff_read;
+                let h_idx = self.denoise.hist_read;
+                let hd = decode_rgba16f(&read_texture(device, queue, &targets.hist_diff[d_idx].tex, w, h, 8));
+                let mom = decode_rgba16f(&read_texture(device, queue, &targets.moments[h_idx].tex, w, h, 8));
+                let hs = decode_rgba16f(&read_texture(device, queue, &targets.hist_spec[h_idx].tex, w, h, 8));
+                let (fd, fs, var) = if let Some(k) = self.denoise.last_atrous {
+                    (
+                        Some(decode_rgba16f(&read_texture(device, queue, &targets.atrous[k].diff.tex, w, h, 8))),
+                        Some(decode_rgba16f(&read_texture(device, queue, &targets.atrous[k].spec.tex, w, h, 8))),
+                        Some(decode_rg16f(&read_texture(device, queue, &targets.atrous[k].var.tex, w, h, 4))),
+                    )
+                } else {
+                    let fd: Vec<[f32; 4]> = hd.iter().zip(&mom).map(|(d, m)| [d[0], d[1], d[2], m[2]]).collect();
+                    (Some(fd), Some(hs.clone()), None)
+                };
+                (Some(hd), Some(mom), Some(hs), fd, fs, var)
+            } else {
+                (None, None, None, None, None, None)
+            };
         Some(DenoiseReadback {
             width: w,
             height: h,
@@ -852,6 +1254,9 @@ impl Renderer {
             history_diff,
             moments,
             history_spec,
+            filtered_diff,
+            filtered_spec,
+            variance,
         })
     }
 }
