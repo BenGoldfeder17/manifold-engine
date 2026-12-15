@@ -16,8 +16,8 @@ use manifold_render::test_support::{
     manual_exposure, mean_luminance, physical_context_or_skip, read_light_targets, renderer_for,
 };
 use manifold_render::{
-    DebugView, EV100_UNITY, FrameScene, GBufferSample, RayQuality, RenderConfig, ShadingModel, UpscaleMode,
-    light_shader_source_for, pack_aux_alpha, unpack_aux_alpha,
+    DEFAULT_PHYSICAL_EV100, DebugView, FrameScene, GBufferSample, RayQuality, RenderConfig, STYL_TO_NITS, ShadingModel,
+    UpscaleMode, ev100_to_exposure, light_shader_source_for, pack_aux_alpha, unpack_aux_alpha,
 };
 
 fn naga_const_u32(module: &naga::Module, name: &str) -> u32 {
@@ -251,17 +251,10 @@ fn physical_outputs_follow_the_contract() {
                     let (direct_valid, _) = unpack_aux_alpha(aa);
                     assert!(direct_valid, "{id:?} {quality:?} surface px {i} had direct_valid == false");
                     if quality == RayQuality::Off {
-                        let is_vm = gs
-                            .mesh_hit()
-                            .is_some_and(|(idx, _)| g.instances[idx as usize].meta[2] & INST_FLAG_VIEWMODEL != 0);
-                        if !is_vm {
-                            assert!(sva.abs() < 1e-3, "{id:?} Off non-vm px {i} sun_term.a={sva}");
-                        } else {
-                            assert!(
-                                sva.abs() < 1e-3 || (sva - 1.0).abs() < 1e-3,
-                                "{id:?} Off vm px {i} sun_term.a={sva}"
-                            );
-                        }
+                        assert!(
+                            sva.abs() < 1e-3 || (sva - 1.0).abs() < 1e-3,
+                            "{id:?} Off surface px {i} sun_term.a={sva}"
+                        );
                     }
                 }
             }
@@ -423,67 +416,204 @@ fn one_pick_matches_four_luminaires_on_average() {
     let gpu_cells = pack_cells(&world, &baked);
     let camera = Camera { cell: p.at(0, 0), pos: [0.35, 0.35, EYE], yaw: 0.62, pitch: -0.18, ..Camera::default() };
 
-    let mean_floor_diff = |quality: RayQuality, shading: ShadingModel| -> f32 {
+    let ev100 = DEFAULT_PHYSICAL_EV100;
+    let p_exp = ev100_to_exposure(ev100);
+    // WHITE_TILE has authored metallic 0.05 (R20), so `kd = (1 - F_avg(f0)) * (1 - 0.05)`.
+    let tile_metallic = 0.05f32;
+    let srgb_eotf_ch = |c: f32| -> f32 {
+        let x = c.max(0.0);
+        if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) }
+    };
+    let kd_for_srgb = |srgb: [f32; 4]| -> [f32; 3] {
+        let mut out = [0.0f32; 3];
+        for ch in 0..3 {
+            let base = srgb_eotf_ch(srgb[ch]);
+            let f0 = 0.04 + (base - 0.04) * tile_metallic;
+            let f_avg = f0 + (1.0 - f0) / 21.0;
+            out[ch] = (1.0 - f_avg) * (1.0 - tile_metallic);
+        }
+        out
+    };
+    let lc = FrameScene::default().light_color;
+    let lc_lin = [lc[0].powf(2.2), lc[1].powf(2.2), lc[2].powf(2.2)];
+    let panel_rad = [
+        3.8 * lc_lin[0] * STYL_TO_NITS,
+        3.648 * lc_lin[1] * STYL_TO_NITS,
+        3.268 * lc_lin[2] * STYL_TO_NITS,
+    ];
+
+    let panel_irr_midpoint = |pos: [f32; 3], centre: [f32; 3]| -> [f32; 3] {
+        const N: usize = 64;
+        let da = (0.52f64 / N as f64) * (0.32f64 / N as f64);
+        let mut form = 0.0f64;
+        for iy in 0..N {
+            let qy = centre[1] as f64 + ((iy as f64 + 0.5) / N as f64 - 0.5) * 0.32;
+            for ix in 0..N {
+                let qx = centre[0] as f64 + ((ix as f64 + 0.5) / N as f64 - 0.5) * 0.52;
+                let lx = qx - pos[0] as f64;
+                let ly = qy - pos[1] as f64;
+                let lz = centre[2] as f64 - pos[2] as f64;
+                let d2 = (lx * lx + ly * ly + lz * lz).max(1.0e-8);
+                let d = d2.sqrt();
+                let cos_l = (lz / d).max(0.0);
+                form += cos_l * cos_l * da / d2; // floor normal +z -> ndl == cos_l
+            }
+        }
+        [
+            (panel_rad[0] as f64 * form) as f32,
+            (panel_rad[1] as f64 * form) as f32,
+            (panel_rad[2] as f64 * form) as f32,
+        ]
+    };
+
+    struct FloorSample {
+        diff: Vec<[f32; 4]>,
+        alb: Vec<[f32; 4]>,
+        g: Vec<GBufferSample>,
+        w: u32,
+        h: u32,
+    }
+    let sample_floor_diff = |quality: RayQuality| -> FloorSample {
         let cfg = RenderConfig {
             quality,
             upscale_mode: UpscaleMode::Bilinear,
             output_size: (256, 144),
             debug_view: DebugView::None,
-            shading,
+            shading: ShadingModel::Physical,
             ..RenderConfig::default()
         };
         let mut r = renderer_for(&ctx, cfg);
         r.upload_cells(&ctx.device, &ctx.queue, &gpu_cells);
         let frames = 64u32;
-        let mut acc: Vec<[f32; 4]> = Vec::new();
-        let mut floor_mask: Vec<bool> = Vec::new();
+        let mut acc: Vec<[f64; 3]> = Vec::new();
+        let mut alb_rough: Vec<[f32; 4]> = Vec::new();
+        let mut g_samples = Vec::new();
+        let mut dims = (0u32, 0u32);
         for f_idx in 0..frames {
             let scene = FrameScene {
                 world: Some(&world),
                 camera,
                 sky: world.meta.sky,
                 fog_density: 0.0,
-                post: if shading == ShadingModel::Physical { manual_exposure(EV100_UNITY) } else { Default::default() },
+                post: manual_exposure(ev100),
                 reset_history: f_idx == 0,
                 ..FrameScene::default()
             };
             let _ = r.render_to_rgba8(&ctx.device, &ctx.queue, &scene);
-            if f_idx == 0 {
-                let g = r.read_gbuffer(&ctx.device, &ctx.queue).expect("gbuffer");
-                floor_mask = g.samples.iter().map(|s| s.surf == GBufferSample::SURF_FLOOR).collect();
-                acc = vec![[0.0; 4]; floor_mask.len()];
-            }
             let lt = read_light_targets(&ctx, &r);
+            if f_idx == 0 {
+                dims = (lt.width, lt.height);
+                acc = vec![[0.0f64; 3]; lt.diff.len()];
+                alb_rough = lt.albedo_rough;
+                g_samples = r.read_gbuffer(&ctx.device, &ctx.queue).expect("gbuffer").samples;
+            }
             for (sum, px) in acc.iter_mut().zip(&lt.diff) {
-                for ch in 0..3 {
-                    sum[ch] += px[ch];
-                }
+                sum[0] += f64::from(px[0]);
+                sum[1] += f64::from(px[1]);
+                sum[2] += f64::from(px[2]);
             }
         }
-        let inv = 1.0 / frames as f32;
-        let floor_px: Vec<[f32; 4]> = acc
-            .iter()
-            .zip(&floor_mask)
-            .filter(|(_, is_f)| **is_f)
-            .map(|(s, _)| [s[0] * inv, s[1] * inv, s[2] * inv, 1.0])
-            .collect();
-        assert!(floor_px.len() > 200, "too few floor pixels: {}", floor_px.len());
-        mean_luminance(&floor_px)
+        let inv = 1.0 / frames as f64;
+        let avg: Vec<[f32; 4]> =
+            acc.iter().map(|s| [(s[0] * inv) as f32, (s[1] * inv) as f32, (s[2] * inv) as f32, 1.0]).collect();
+        FloorSample { diff: avg, alb: alb_rough, g: g_samples, w: dims.0, h: dims.1 }
     };
 
-    let styl_low = mean_floor_diff(RayQuality::Low, ShadingModel::Stylised);
-    let phys_low = mean_floor_diff(RayQuality::Low, ShadingModel::Physical);
-    assert!(styl_low > 0.05, "stylised Low floor diff too dark: {styl_low}");
-    let err_low = (phys_low - styl_low).abs() / styl_low;
-    assert!(err_low <= 0.10, "Low pick mismatch: phys={phys_low} styl={styl_low} err={err_low:.4}");
+    let off = sample_floor_diff(RayQuality::Off);
+    let low = sample_floor_diff(RayQuality::Low);
+    let high = sample_floor_diff(RayQuality::High);
+    let (off_diff, low_diff, high_diff, high_alb, g_samples, rw, rh) =
+        (off.diff, low.diff, high.diff, high.alb, high.g, high.w, high.h);
 
-    let styl_high = mean_floor_diff(RayQuality::High, ShadingModel::Stylised);
-    let phys_high = mean_floor_diff(RayQuality::High, ShadingModel::Physical);
-    let err_high = (phys_high - styl_high).abs() / styl_high;
-    assert!(err_high <= 0.10, "High pick mismatch: phys={phys_high} styl={styl_high} err={err_high:.4}");
+    let floor_mean = |buf: &[[f32; 4]]| -> f32 {
+        let px: Vec<[f32; 4]> =
+            buf.iter().zip(&g_samples).filter(|(_, g)| g.surf == GBufferSample::SURF_FLOOR).map(|(&c, _)| c).collect();
+        assert!(px.len() > 200, "too few floor pixels: {}", px.len());
+        mean_luminance(&px)
+    };
+    let m_off = floor_mean(&off_diff);
+    let m_low = floor_mean(&low_diff);
+    let m_high = floor_mean(&high_diff);
+    assert!(m_high > 0.01, "physical High floor diff too dark: {m_high}");
+    let err_low_high = (m_low - m_high).abs() / m_high;
+    assert!(err_low_high <= 0.05, "Low vs High 1-pick mismatch: low={m_low} high={m_high} err={err_low_high:.4}");
+    let err_off_high = (m_high - m_off).abs() / m_off;
+    assert!(
+        err_off_high <= 0.05,
+        "High 1-pick vs Off all-luminaires mismatch: high={m_high} off={m_off} err={err_off_high:.4}"
+    );
 
-    let styl_ultra = mean_floor_diff(RayQuality::Ultra, ShadingModel::Stylised);
-    let phys_ultra = mean_floor_diff(RayQuality::Ultra, ShadingModel::Physical);
-    let err_ultra = (phys_ultra - styl_ultra).abs() / styl_ultra;
-    assert!(err_ultra <= 0.10, "Ultra pick mismatch: phys={phys_ultra} styl_ultra={styl_ultra} err={err_ultra:.4}");
+    // Check three interior floor patches (5x5 pixels around three points at least 0.5 cells from
+    // outer room walls) against the exact 64x64 midpoint integral over all usable luminaires listed
+    // by each pixel's cell. Using a 5x5 patch keeps Monte Carlo variance from 1-of-3 picks over 64
+    // frames well under 8% and averages out procedural tile grout normal perturbation.
+    let is_interior_floor = |x: u32, y: u32| -> bool {
+        let gs = g_samples[(y * rw + x) as usize];
+        if gs.surf != GBufferSample::SURF_FLOOR {
+            return false;
+        }
+        let cx = gs.cell % 4;
+        let cy = gs.cell / 4;
+        let wx = cx as f32 + gs.pos[0];
+        let wy = cy as f32 + gs.pos[1];
+        (0.5..=3.5).contains(&wx) && (0.5..=2.5).contains(&wy)
+    };
+    let mut interior_centres: Vec<(u32, u32)> = Vec::new();
+    for y in 2..(rh - 2) {
+        for x in 2..(rw - 2) {
+            let mut all_ok = true;
+            'patch: for dy in -2i32..=2 {
+                for dx in -2i32..=2 {
+                    if !is_interior_floor((x as i32 + dx) as u32, (y as i32 + dy) as u32) {
+                        all_ok = false;
+                        break 'patch;
+                    }
+                }
+            }
+            if all_ok {
+                interior_centres.push((x, y));
+            }
+        }
+    }
+    assert!(
+        interior_centres.len() >= 3,
+        "need at least 3 interior floor 5x5 patches, found {}",
+        interior_centres.len()
+    );
+    let picks = [
+        interior_centres[interior_centres.len() / 6],
+        interior_centres[interior_centres.len() / 2],
+        interior_centres[interior_centres.len() * 5 / 6],
+    ];
+    for (cx_px, cy_px) in picks {
+        let mut got_sum = 0.0f64;
+        let mut exp_sum = 0.0f64;
+        for dy in -2i32..=2 {
+            for dx in -2i32..=2 {
+                let idx = ((cy_px as i32 + dy) as u32 * rw + (cx_px as i32 + dx) as u32) as usize;
+                let gs = g_samples[idx];
+                let mut exp_irr = [0.0f32; 3];
+                for lref in &baked.lights[gs.cell as usize] {
+                    if lref.src != u32::MAX && world.cell(lref.src).light.lit() {
+                        let irr = panel_irr_midpoint(gs.pos, lref.pos);
+                        for ch in 0..3 {
+                            exp_irr[ch] += irr[ch];
+                        }
+                    }
+                }
+                exp_sum += f64::from(0.2126 * exp_irr[0] + 0.7152 * exp_irr[1] + 0.0722 * exp_irr[2])
+                    / f64::from(std::f32::consts::PI);
+                let got_rgb = high_diff[idx];
+                let kd = kd_for_srgb(high_alb[idx]);
+                let g0 = got_rgb[0] / (p_exp * kd[0]);
+                let g1 = got_rgb[1] / (p_exp * kd[1]);
+                let g2 = got_rgb[2] / (p_exp * kd[2]);
+                got_sum += f64::from(0.2126 * g0 + 0.7152 * g1 + 0.0722 * g2);
+            }
+        }
+        let got_l = (got_sum / 25.0) as f32;
+        let exp_l = (exp_sum / 25.0) as f32;
+        let err = (got_l - exp_l).abs() / exp_l.max(1.0e-6);
+        assert!(err <= 0.08, "interior floor patch ({cx_px},{cy_px}): got={got_l:.3} exp={exp_l:.3} err={err:.4}");
+    }
 }

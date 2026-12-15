@@ -45,5 +45,5 @@ fn cell_surface_sample(cell: u32, surf: u32, pos: vec3<f32>, n: vec3<f32>, index
     }
   }
   let metallic = clamp((s2.gloss - 0.45) * 1.9, 0.0, 0.94);
-  return SurfaceSample(srgb_to_lin(alb2), s2.rough, em2, metallic);
+  return SurfaceSample(srgb_eotf(alb2), s2.rough, max(em2, vec3<f32>(0.0)) * STYL_TO_NITS, metallic);
 }

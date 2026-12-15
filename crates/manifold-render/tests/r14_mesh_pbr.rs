@@ -563,9 +563,11 @@ fn orm_scales_roughness_metallic_and_only_indirect_occlusion() {
         ..Camera::default()
     };
     let same_side_light = point_light(cell, [QUAD_X - 0.30, 0.5 + 0.35, mid_z + 0.35], 3.0);
-    let metal_patch = render_orm("orm_b1", 0.9, 1.0, [255, 255, 255, 255], &world, cell, off_cam, &[same_side_light]);
+    // Use moderate roughness (0.25) so the specular lobe stays tight and off-highlight radiance
+    // reflects diffuse suppression rather than broad rough-GGX scattering.
+    let metal_patch = render_orm("orm_b1", 0.25, 1.0, [255, 255, 255, 255], &world, cell, off_cam, &[same_side_light]);
     let dielectric_patch =
-        render_orm("orm_b0", 0.9, 0.0, [255, 255, 255, 255], &world, cell, off_cam, &[same_side_light]);
+        render_orm("orm_b0", 0.25, 0.0, [255, 255, 255, 255], &world, cell, off_cam, &[same_side_light]);
     let lum_metal = mean_luminance(&metal_patch);
     let lum_diel = mean_luminance(&dielectric_patch);
     assert!(
@@ -597,9 +599,8 @@ fn orm_scales_roughness_metallic_and_only_indirect_occlusion() {
     );
 }
 
-/// Companion to Test 4: asserts exact zero-diffuse on metals and indirect sky occlusion once R5 lands.
+/// Companion to Test 4: asserts exact zero-diffuse on metals and indirect sky occlusion after R5.
 #[test]
-#[ignore = "requires R5 physical BRDF (diffuse_factor = 1 - metallic) and PrimarySurface.occlusion consumption"]
 fn orm_zero_diffuse_and_indirect_occlusion_after_r5() {
     let Some(ctx) = physical_context_or_skip("orm_zero_diffuse_and_indirect_occlusion_after_r5") else { return };
     let sky_only = SkySettings {

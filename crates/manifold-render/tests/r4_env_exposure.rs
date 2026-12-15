@@ -294,8 +294,14 @@ fn pre_exposure_scales_physical_targets() {
             (lt, res)
         };
 
-        let (lt_a, res_a) = render_at(EV100_UNITY);
-        let (lt_b, res_b) = render_at(EV100_UNITY + 1.0);
+        // Use physical-unit exposures (EV 9 for indoor RoomLights, EV 14 for sunlit CourtyardSun)
+        // so neither `firefly_clamp` (6.67 pre-exposed) nor `f16_safe` clips at EV_a.
+        let base_ev = match id {
+            FixtureId::CourtyardSun => 14.0,
+            _ => DEFAULT_PHYSICAL_EV100,
+        };
+        let (lt_a, res_a) = render_at(base_ev);
+        let (lt_b, res_b) = render_at(base_ev + 1.0);
         let aux_a = lt_a.aux.as_ref().expect("aux_a");
         let aux_b = lt_b.aux.as_ref().expect("aux_b");
         let sun_a = lt_a.sun_term.as_ref().expect("sun_a");
@@ -384,7 +390,7 @@ fn hot_light_at_low_ev_stays_finite() {
         sky,
         fog_density: 0.0,
         dynamic_lights: &dyn_lights,
-        post: manual_exposure(8.0),
+        post: manifold_core::view::PostEffectsState { vignette: 0.0, ..manual_exposure(8.0) },
         reset_history: true,
         ..FrameScene::default()
     };

@@ -13,10 +13,7 @@ struct PhysPixel {
   h: PrimaryHit,
   view_dir: vec3<f32>,
   inc_dir: vec3<f32>,
-  albedo_lin: vec3<f32>,
-  sun_albedo_lin: vec3<f32>,
-  f0: vec3<f32>,
-  diff_energy: f32,
+  mat: PhysMat,
   seed: u32,
   quality: u32,
   sky_on: bool,
@@ -26,6 +23,7 @@ struct PhysPixel {
   iters: u32,
   job_weight: vec3<f32>,
   job_ldir: vec3<f32>,
+  job_light_cell: u32,
   shadow_tp: vec3<f32>,
   refl_tp: vec3<f32>,
   refl_bounces: u32,
@@ -38,9 +36,52 @@ struct PhysPixel {
   aux: vec3<f32>,
   sun: vec3<f32>,
   sun_vis: f32,
+  gi_sum: vec3<f32>,
+  gi_done: bool,
   direct_valid: bool,
   indirect_valid: bool,
   refl_dist: f32,
+}
+
+// Dimension table for `phys_rand2`:
+// 0: job 0 local-light pick
+// 1: job 1 local-light pick
+// 2: sun disc (job 4)
+// 3: reflection direction (job 5)
+// 4: GI direction (job 6)
+// 5: sun disc of job 7 (slot A)
+// 6: sun disc of job 9 (slot B)
+// 7: transmission (job 8)
+// 8: slot A local-light sample
+// 9: slot B local-light sample
+// 10-15: reserved
+fn phys_rand2(pp: ptr<function, PhysPixel>, dim: u32) -> vec2<f32> {
+  return vec2<f32>(
+    hash_f32((*pp).seed, 1000u + 2u * dim),
+    hash_f32((*pp).seed, 1001u + 2u * dim),
+  );
+}
+
+fn phys_emission(s: PrimarySurface) -> vec3<f32> {
+  return select(
+    max(s.emissive, vec3<f32>(0.0)) * STYL_TO_NITS,
+    max(s.emission.rgb, vec3<f32>(0.0)),
+    s.emission.a > 0.5,
+  );
+}
+
+fn phys_sun_term(pp: ptr<function, PhysPixel>, s_dir: vec3<f32>) -> vec3<f32> {
+  if ((env.flags.y & 4u) == 0u || env.sun_radiance.w <= 0.0 || s_dir.z <= 0.01) {
+    return vec3<f32>(0.0);
+  }
+  let n = (*pp).s.shade_n;
+  let ndl = dot(n, s_dir);
+  if (ndl <= 0.0) {
+    return vec3<f32>(0.0);
+  }
+  let m = (*pp).mat;
+  let e = sun_irradiance_rgb(env.sun_radiance);
+  return e * (m.base * m.kd * (ndl / PI) + brdf_spec(n, (*pp).view_dir, s_dir, m.f0, m.rough));
 }
 
 fn phys_miss_pixel(ip: vec2<i32>, hit_surf: u32, hit_t: f32, primary_dir: vec3<f32>) -> LightOut {
@@ -79,10 +120,7 @@ fn phys_begin_pixel(s: PrimarySurface, h: PrimaryHit, ip: vec2<i32>, pixel_seed:
   pp.h = h;
   pp.inc_dir = normalize(dir_in_hit_chart(h.primary_dir, h.rot_code, h.view_flip));
   pp.view_dir = -pp.inc_dir;
-  pp.albedo_lin = srgb_to_lin(s.albedo);
-  pp.sun_albedo_lin = srgb_to_lin(select(s.albedo, s.albedo * 0.06, s.gloss > 0.92));
-  pp.f0 = mix(vec3<f32>(0.04), pp.albedo_lin, s.metallic);
-  pp.diff_energy = 1.0 - s.metallic * 0.85;
+  pp.mat = phys_mat_from(s.albedo, s.rough, s.metallic, s.gloss);
   pp.seed = pixel_seed;
   pp.quality = u.mode_flags.x;
   pp.sky_on = (u.mode_flags.w & 2u) != 0u;
@@ -92,6 +130,7 @@ fn phys_begin_pixel(s: PrimarySurface, h: PrimaryHit, ip: vec2<i32>, pixel_seed:
   pp.iters = 0u;
   pp.job_weight = vec3<f32>(0.0);
   pp.job_ldir = vec3<f32>(0.0, 0.0, 1.0);
+  pp.job_light_cell = NO_CELL;
   pp.shadow_tp = vec3<f32>(1.0);
   pp.refl_tp = vec3<f32>(1.0);
   pp.refl_bounces = 0u;
@@ -99,9 +138,9 @@ fn phys_begin_pixel(s: PrimarySurface, h: PrimaryHit, ip: vec2<i32>, pixel_seed:
   pp.ray_mirrored = h.mirrored;
   pp.slot_a = empty_pending_hit();
   pp.slot_b = empty_pending_hit();
-  pp.diff = indirect_diffuse_primary(h.cell, h.pos, s.shade_n);
+  pp.diff = vec3<f32>(0.0);
   pp.spec = vec3<f32>(0.0);
-  pp.aux = s.emissive;
+  pp.aux = phys_emission(s);
 
   // Frame tint around wall openings and exit panels (unfiltered radiance in physical mode -> aux).
   if ((h.surf == SURF_WALL || h.surf == SURF_EXIT_PANEL) && h.index < 4u && h.cell < u.counts.y) {
@@ -113,18 +152,20 @@ fn phys_begin_pixel(s: PrimarySurface, h: PrimaryHit, ip: vec2<i32>, pixel_seed:
         edge_panel_frame_weight(c, h.index, h.pos),
         h.surf == SURF_EXIT_PANEL,
       );
-      pp.aux = pp.aux + tint.rgb * (tint.w * fw);
+      pp.aux = pp.aux + tint.rgb * (tint.w * fw * STYL_TO_NITS);
     }
   }
 
   let dyn_acc = phys_dynamic_lights(
-    h.cell, h.pos, s.shade_n, pp.view_dir, h.primary_dir, pp.f0, s.rough, pp.diff_energy, h.t
+    h.cell, h.pos, s.shade_n, pp.view_dir, h.primary_dir, pp.mat.f0, pp.mat.rough, h.t,
   );
   pp.diff = pp.diff + dyn_acc.diff;
   pp.spec = pp.spec + dyn_acc.spec;
 
   pp.sun = vec3<f32>(0.0);
   pp.sun_vis = 0.0;
+  pp.gi_sum = vec3<f32>(0.0);
+  pp.gi_done = false;
   pp.direct_valid = true;
   pp.indirect_valid = true;
   pp.refl_dist = -1.0;
@@ -132,24 +173,26 @@ fn phys_begin_pixel(s: PrimarySurface, h: PrimaryHit, ip: vec2<i32>, pixel_seed:
   let hit_vm = (s.flags & PS_FLAG_VIEW_MODEL) != 0u;
   if (pp.quality == 0u || hit_vm) {
     let c = cells[h.cell];
-    let light_lin = srgb_to_lin(u.light_time.rgb);
-    let a = quality_off_styl(
-      LightAcc(pp.diff, pp.spec),
-      c, h.pos, s.shade_n, pp.view_dir, pp.f0, s.rough, pp.diff_energy,
-      u.light_time.w, light_lin, pp.sky_on, false
-    );
-    pp.diff = a.diff;
-    pp.spec = a.spec;
-    if (hit_vm && pp.sky_on && cell_ceil_mat(c) == MAT_SKY) {
-      let sdir = normalize(u.sun_dir.xyz);
-      let ndl = max(dot(s.shade_n, sdir), 0.0);
-      if (ndl > 0.0 && sdir.z > 0.01) {
-        let sun_w = srgb_to_lin(u.sun_color.rgb) * (u.sky_zenith.w * 1.15);
-        pp.sun = pp.sun_albedo_lin * sun_w * (ndl * pp.diff_energy)
-          + sun_w * ggx_specular(s.shade_n, pp.view_dir, sdir, pp.f0, s.rough);
-        pp.sun_vis = 1.0;
+    for (var k: u32 = 0u; k < u32(LIGHTS_PER_CELL); k = k + 1u) {
+      if (!luminaire_usable(c, k)) { continue; }
+      let src = c.light_src[k];
+      let q = c.lights[k].xyz;
+      let lv = q - h.pos;
+      let d = length(lv);
+      if (d <= 1.0e-4) { continue; }
+      let l = lv / d;
+      let ndl = max(dot(s.shade_n, l), 0.0);
+      if (ndl > 0.0) {
+        let e = luminaire_point_irradiance(src, q, h.pos);
+        pp.diff = pp.diff + e * (ndl / PI);
+        pp.spec = pp.spec + e * brdf_spec(s.shade_n, pp.view_dir, l, pp.mat.f0, pp.mat.rough);
       }
     }
+    let sd_raw = env.sun_dir_radius.xyz;
+    let s_dir = select(vec3<f32>(0.0, 0.0, 1.0), normalize(sd_raw), dot(sd_raw, sd_raw) > 1.0e-12);
+    pp.sun = phys_sun_term(&pp, s_dir);
+    let open_sky = cell_ceil_mat(c) == MAT_SKY || (cell_flags(c) & FLAG_OPEN_BOUNDARY) != 0u;
+    pp.sun_vis = select(0.0, 1.0, open_sky);
     pp.order_i = PHYS_ORDER_LEN;
   }
 
@@ -160,12 +203,17 @@ fn end_job(pp: ptr<function, PhysPixel>, outcome: u32) {
   let j = (*pp).job;
   if (j == JOB_LIGHT0 || j == JOB_LIGHT1) {
     if (outcome == PHYS_OUTCOME_LIT) {
-      let term = phys_light_terms(
-        (*pp).s.shade_n, (*pp).view_dir, (*pp).job_ldir, (*pp).f0, (*pp).s.rough,
-        (*pp).diff_energy, (*pp).job_weight * (*pp).shadow_tp
-      );
-      (*pp).diff = (*pp).diff + term.diff;
-      (*pp).spec = (*pp).spec + term.spec;
+      let p = env.exposure.x;
+      let w = (*pp).job_weight * (*pp).shadow_tp;
+      let n = (*pp).s.shade_n;
+      let ndl = max(dot(n, (*pp).job_ldir), 0.0);
+      (*pp).diff = (*pp).diff + firefly_clamp(w * (ndl / PI), p);
+      if ((*pp).job_light_cell == NO_CELL || (*pp).mat.rough >= EMITTER_SPEC_SPLIT) {
+        (*pp).spec = (*pp).spec + firefly_clamp(
+          w * brdf_spec(n, (*pp).view_dir, (*pp).job_ldir, (*pp).mat.f0, (*pp).mat.rough),
+          p,
+        );
+      }
     } else if (outcome == PHYS_OUTCOME_CUT) {
       (*pp).direct_valid = false;
     }
@@ -201,7 +249,6 @@ fn phys_start_job(
 ) -> bool {
   let h = (*pp).h;
   let s = (*pp).s;
-  let seed = (*pp).seed;
   loop {
     if ((*pp).order_i >= PHYS_ORDER_LEN) {
       return false;
@@ -218,19 +265,19 @@ fn phys_start_job(
 
     var started = false;
     if (jid == JOB_SUN) {
-      if ((*pp).sky_on) {
-        let j1 = (hash_f32(seed, 71u) - 0.5) * 0.02;
-        let j2 = (hash_f32(seed, 73u) - 0.5) * 0.02;
-        let sdir = normalize(u.sun_dir.xyz + vec3<f32>(j1, j2, 0.0));
+      let sd_raw = env.sun_dir_radius.xyz;
+      let s_dir = select(vec3<f32>(0.0, 0.0, 1.0), normalize(sd_raw), dot(sd_raw, sd_raw) > 1.0e-12);
+      let sun_c = phys_sun_term(pp, s_dir);
+      (*pp).sun = sun_c;
+      (*pp).sun_vis = 0.0;
+      if (sun_c.x > 0.0 || sun_c.y > 0.0 || sun_c.z > 0.0) {
+        let xi = phys_rand2(pp, 2u);
+        let jit = (xi - vec2<f32>(0.5)) * 0.02;
+        let sdir = normalize(s_dir + vec3<f32>(jit.x, jit.y, 0.0));
         let ndl = max(dot(s.shade_n, sdir), 0.0);
         if (ndl > 0.0 && sdir.z > 0.01) {
-          let w = srgb_to_lin(u.sun_color.rgb) * (u.sky_zenith.w * 1.15);
-          (*pp).job_weight = w;
           (*pp).job_ldir = sdir;
           (*pp).shadow_tp = vec3<f32>(1.0);
-          (*pp).sun = (*pp).sun_albedo_lin * w * (ndl * (*pp).diff_energy)
-            + w * ggx_specular(s.shade_n, (*pp).view_dir, sdir, (*pp).f0, s.rough);
-          (*pp).sun_vis = 0.0;
           *r_o = h.pos + h.geom_n * 0.005;
           *r_d = sdir;
           *r_tmax = 24.0;
@@ -239,8 +286,8 @@ fn phys_start_job(
       }
     } else if (jid == JOB_LIGHT0 || jid == JOB_LIGHT1) {
       if (jid == JOB_LIGHT0 || (*pp).quality >= 3u) {
-        let xi = vec2<f32>(hash_f32(seed, jid * 13u + 1u), hash_f32(seed, jid * 13u + 2u));
-        let ls = pick_local_light(h.cell, h.pos, h.geom_n, xi);
+        let xi = phys_rand2(pp, jid);
+        let ls = pick_local_light(h.cell, h.pos, s.shade_n, xi);
         if (ls.valid) {
           let origin = h.pos + h.geom_n * 0.004;
           let lv = ls.pos - origin;
@@ -252,6 +299,7 @@ fn phys_start_job(
               let picks = select(1.0, 2.0, (*pp).quality >= 3u);
               (*pp).job_weight = ls.weight / picks;
               (*pp).job_ldir = ldir;
+              (*pp).job_light_cell = ls.cell;
               (*pp).shadow_tp = vec3<f32>(1.0);
               *r_o = origin;
               *r_d = ldir;
@@ -265,20 +313,18 @@ fn phys_start_job(
       if ((*pp).quality >= 2u && s.rough < REFLECT_MAX_ROUGHNESS) {
         var refl_d = reflect((*pp).inc_dir, s.shade_n);
         if (s.rough > 0.04) {
-          let r1 = hash_f32(seed, 97u) - 0.5;
-          let r2 = hash_f32(seed, 101u) - 0.5;
-          let r3 = hash_f32(seed, 103u) - 0.5;
-          refl_d = normalize(refl_d + vec3<f32>(r1, r2, r3) * (s.rough * s.rough * 0.42));
+          let xi = phys_rand2(pp, 3u);
+          let up_ref = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(refl_d.z) < 0.9);
+          let t_ax = normalize(cross(up_ref, refl_d));
+          let b_ax = cross(refl_d, t_ax);
+          refl_d = normalize(
+            refl_d + (t_ax * (xi.x - 0.5) + b_ax * (xi.y - 0.5)) * (s.rough * s.rough * 0.42),
+          );
         }
         if (dot(refl_d, h.geom_n) > 0.001) {
-          let ndv_r = max(dot(s.shade_n, (*pp).view_dir), 0.0);
-          let fresnel_rgb = (*pp).f0
-            + (vec3<f32>(1.0) - (*pp).f0) * pow(1.0 - ndv_r, 5.0) * clamp(1.0 - s.rough * 0.85, 0.05, 1.0);
-          (*pp).refl_tp = clamp(
-            fresnel_rgb * mix(0.92, 1.0, s.metallic) * select(1.0, 0.96, s.gloss > 0.92),
-            vec3<f32>(0.0),
-            vec3<f32>(0.97),
-          );
+          let ndv_r = max(dot(s.shade_n, (*pp).view_dir), 1.0e-4);
+          let m = (*pp).mat;
+          (*pp).refl_tp = env_brdf_approx(m.f0, m.rough, ndv_r) * spec_energy_comp(m.f0, m.rough, ndv_r);
           (*pp).refl_bounces = 0u;
           *r_o = h.pos + h.geom_n * 0.005;
           *r_d = refl_d;
@@ -288,9 +334,8 @@ fn phys_start_job(
       }
     } else if (jid == JOB_SLOT_B) {
       if ((*pp).quality >= 3u) {
-        let r1 = hash_f32(seed, 131u);
-        let r2 = hash_f32(seed, 137u);
-        let gi_d = cosine_hemisphere(s.shade_n, r1, r2);
+        let xi = phys_rand2(pp, 4u);
+        let gi_d = cosine_hemisphere(s.shade_n, xi.x, xi.y);
         if (dot(gi_d, h.geom_n) > 0.001) {
           *r_o = h.pos + h.geom_n * 0.006;
           *r_d = gi_d;
@@ -299,7 +344,6 @@ fn phys_start_job(
         }
       }
     }
-    // Jobs 7, 8, 9 are skipped at stage 0.
 
     if (started) {
       (*pp).job = jid;
@@ -459,6 +503,7 @@ fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
     end_job(pp, PHYS_OUTCOME_CUT);
   }
 
+  let p = env.exposure.x;
   let no_light = LocalLightSample(vec3<f32>(0.0), NO_CELL, vec3<f32>(0.0), false);
   for (var k: u32 = 0u; k < 2u; k = k + 1u) {
     var slot = (*pp).slot_b;
@@ -469,33 +514,35 @@ fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
     if (want) {
       let rad = shade_secondary(slot, no_light, 1.0, false);
       if (k == 0u) {
-        (*pp).spec = (*pp).spec + rad * slot.throughput;
+        (*pp).spec = (*pp).spec + firefly_clamp(rad * slot.throughput, p);
       } else {
-        let gi_occ = smoothstep(0.06, 0.52, slot.t) * 0.65 + 0.35;
-        (*pp).diff = (*pp).diff + min(rad, vec3<f32>(3.5)) * (0.52 * gi_occ * (*pp).diff_energy);
+        (*pp).gi_sum = firefly_clamp(rad * slot.throughput, p);
+        (*pp).gi_done = true;
       }
     }
   }
 
-  var albedo = (*pp).s.albedo;
-  if ((*pp).s.gloss > 0.92) {
-    albedo = albedo * 0.06;
-  }
+  let use_gi = (*pp).quality == 3u && (*pp).gi_done;
+  let indirect = select(
+    indirect_diffuse_primary((*pp).h.cell, (*pp).h.pos, (*pp).s.shade_n) / PI,
+    (*pp).gi_sum,
+    use_gi,
+  ) * (*pp).s.occlusion;
+  var diff_out = ((*pp).diff + indirect) * (*pp).mat.kd;
 
   if (u.mode_flags.y == 11u) {
-    (*pp).diff = probe_debug_radiance((*pp).h.cell, (*pp).h.pos, (*pp).s.shade_n);
+    diff_out = probe_debug_radiance((*pp).h.cell, (*pp).h.pos, (*pp).s.shade_n);
     (*pp).spec = vec3<f32>(0.0);
     (*pp).aux = vec3<f32>(0.0);
     (*pp).sun = vec3<f32>(0.0);
   }
 
-  let p = env.exposure.x;
   textureStore(sun_term, (*pp).ip, vec4<f32>(f16_safe((*pp).sun * p), (*pp).sun_vis));
 
   var out: LightOut;
-  out.diff_irrad = vec4<f32>(f16_safe((*pp).diff * p), pack_diff_alpha((*pp).s.shade_n, (*pp).indirect_valid));
+  out.diff_irrad = vec4<f32>(f16_safe(diff_out * p), pack_diff_alpha((*pp).s.shade_n, (*pp).indirect_valid));
   out.spec_emissive = vec4<f32>(f16_safe((*pp).spec * p), (*pp).refl_dist);
-  out.albedo_rough = vec4<f32>(albedo, (*pp).s.rough);
+  out.albedo_rough = vec4<f32>((*pp).s.albedo, (*pp).s.rough);
   let cls = ((*pp).s.flags >> PS_CLASS_SHIFT) & PS_CLASS_MASK;
   out.aux = vec4<f32>(f16_safe((*pp).aux * p), pack_aux_alpha((*pp).direct_valid, cls));
   return out;
