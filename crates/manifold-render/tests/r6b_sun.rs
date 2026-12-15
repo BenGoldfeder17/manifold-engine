@@ -135,6 +135,7 @@ fn penumbra_width_grows_with_distance() {
         ..RenderConfig::default()
     };
     let mut r = renderer_for(&ctx, cfg);
+    r.set_probe_updates(false);
     r.upload_cells(&ctx.device, &ctx.queue, &gpu_cells);
     upload_flat_floor_override(&ctx, &mut r);
 
@@ -327,6 +328,7 @@ fn low_sun_under_high_lid_lights_the_ground_with_meshes() {
         ..RenderConfig::default()
     };
     let mut r = renderer_for(&ctx, cfg);
+    r.set_probe_updates(false);
     r.upload_cells(&ctx.device, &ctx.queue, &gpu_cells);
     r.upload_material_overrides(&ctx.device, &ctx.queue, &reg);
 

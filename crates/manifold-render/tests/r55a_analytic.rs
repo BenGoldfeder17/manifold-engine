@@ -259,6 +259,7 @@ fn furnace_one_bounce_at_ultra() {
             ..RenderConfig::default()
         };
         let mut r = renderer_for(&ctx, cfg);
+        r.set_probe_updates(false);
         r.upload_cells(&ctx.device, &ctx.queue, &gpu_cells);
         r.upload_material_overrides(&ctx.device, &ctx.queue, &reg);
         let post = manual_exposure(ev100);
@@ -365,6 +366,7 @@ fn inverse_square_of_rect_light() {
             ..RenderConfig::default()
         };
         let mut r = renderer_for(&ctx, cfg);
+        r.set_probe_updates(false);
         r.upload_cells(&ctx.device, &ctx.queue, &gpu_cells);
         r.upload_material_overrides(&ctx.device, &ctx.queue, &reg);
 
@@ -704,6 +706,7 @@ fn furnace_spheres_match_model() {
             ..RenderConfig::default()
         };
         let mut r = renderer_for(&ctx, cfg);
+        r.set_probe_updates(false);
         r.upload_cells(&ctx.device, &ctx.queue, &gpu_cells);
         r.upload_material_overrides(&ctx.device, &ctx.queue, &reg);
         let post = manual_exposure(ev100);

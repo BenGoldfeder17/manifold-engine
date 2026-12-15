@@ -458,6 +458,7 @@ fn gi_bounce_carries_local_light() {
 
     let measure_cell_floor = |quality: RayQuality, cam: Camera, target_cell: u32| -> (f64, usize) {
         let mut r = renderer_for(&ctx, phys_cfg(quality));
+        r.set_probe_updates(false);
         r.upload_cells(&ctx.device, &ctx.queue, &gpu_cells);
         upload_overrides(&ctx, &mut r, &overrides);
         let (rw, rh) = r.render_size();
@@ -560,6 +561,7 @@ fn reflection_matches_direct_view() {
 
     let measure_center_wall = |cam: Camera, target_cell: u32, target_edge: u32| -> ([f64; 3], usize) {
         let mut r = renderer_for(&ctx, phys_cfg(RayQuality::High));
+        r.set_probe_updates(false);
         r.upload_cells(&ctx.device, &ctx.queue, &gpu_cells);
         upload_overrides(&ctx, &mut r, &overrides);
         let (rw, rh) = r.render_size();
@@ -672,6 +674,7 @@ fn exit_panel_override_in_reflection() {
     let cam_mirror = Camera { cell: p.at(0, 1), pos: [0.85, 0.50, 0.52], yaw: PI, pitch: 0.0, ..Camera::default() };
 
     let mut r = renderer_for(&ctx, phys_cfg(RayQuality::High));
+    r.set_probe_updates(false);
     r.upload_cells(&ctx.device, &ctx.queue, &gpu_cells);
     upload_overrides(&ctx, &mut r, &overrides);
     let (rw, rh) = r.render_size();

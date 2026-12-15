@@ -262,6 +262,7 @@ fn sunlit_floor_is_albedo_over_pi() {
             ..RenderConfig::default()
         };
         let mut r = renderer_for(&ctx, cfg);
+        r.set_probe_updates(false);
         r.upload_cells(&ctx.device, &ctx.queue, &gpu_cells);
         r.upload_material_overrides(&ctx.device, &ctx.queue, &reg);
         let sky = SkySettings {
@@ -351,6 +352,7 @@ fn no_crevice_darkening() {
             ..RenderConfig::default()
         };
         let mut r = renderer_for(&ctx, cfg);
+        r.set_probe_updates(false);
         r.upload_cells(&ctx.device, &ctx.queue, &gpu_cells);
         r.upload_material_overrides(&ctx.device, &ctx.queue, &reg);
 

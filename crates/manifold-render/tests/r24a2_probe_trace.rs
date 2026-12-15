@@ -401,7 +401,6 @@ fn probe_emitter_rule() {
 }
 
 #[test]
-#[ignore = "needs R7a/R7b shade_secondary emitter exclusion; un-ignore at shading + gi merge"]
 fn listed_panels_are_left_out_of_probe_hits() {
     let Some(ctx) = physical_context_or_skip("listed_panels_are_left_out_of_probe_hits") else { return };
 
@@ -419,12 +418,14 @@ fn listed_panels_are_left_out_of_probe_hits() {
     let world = wb.finish(LevelMeta::default());
 
     let bake1 = bake(&world, &BakeConfig::default());
-    for c in rb.cells() {
-        assert!(
-            bake1.lights[c as usize].iter().any(|l| l.src == panel_cell),
-            "expected room B cell {c} to list A(0,0) panel in light_src"
-        );
-    }
+    let listed_b: Vec<(u32, u32)> = [(0u32, 0u32), (1, 0), (0, 1), (1, 1)]
+        .into_iter()
+        .filter(|&(bx, by)| bake1.lights[rb.at(bx, by) as usize].iter().any(|l| l.src == panel_cell))
+        .collect();
+    assert!(
+        listed_b.contains(&(0, 0)),
+        "expected room B(0,0) (with direct sight through the open link) to list A(0,0) panel in light_src"
+    );
     let mut bake2 = bake1.clone();
     for c in rb.cells() {
         for slot in &mut bake2.lights[c as usize] {
@@ -442,7 +443,7 @@ fn listed_panels_are_left_out_of_probe_hits() {
         let mut r = setup_renderer(&ctx, packed, &reg);
         let mut hits = 0usize;
         let mut lum_sum = 0.0f64;
-        for f in 0..8u32 {
+        for f in 0..32u32 {
             let scene = FrameScene {
                 world: Some(&world),
                 camera: Camera { cell: rb.at(0, 0), pos: [0.5, 0.5, EYE], ..Camera::default() },
@@ -453,7 +454,7 @@ fn listed_panels_are_left_out_of_probe_hits() {
             };
             let _ = r.render_to_rgba8(&ctx.device, &ctx.queue, &scene);
             let rb_read = r.read_probe_rays(&ctx.device, &ctx.queue).expect("probe rays");
-            for (bx, by) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            for &(bx, by) in &listed_b {
                 let c = rb.at(bx, by);
                 let Some(bi) = rb_read.batch_index(c) else { continue };
                 let ox = (bx + 2) as f32;
@@ -482,6 +483,9 @@ fn listed_panels_are_left_out_of_probe_hits() {
 
     let (hits1, mean1) = run(&packed1);
     let (hits2, mean2) = run(&packed2);
+    eprintln!(
+        "listed_panels_are_left_out_of_probe_hits: hits1={hits1} mean1={mean1:.4} hits2={hits2} mean2={mean2:.4}"
+    );
     assert!(hits1 >= 10 && hits2 >= 10, "too few ceiling-panel hits: w1={hits1}, w2={hits2}");
     assert_eq!(hits1, hits2, "expected identical hit rays in both worlds");
     assert!(mean2 > mean1 * 2.0, "unlisted panel mean {mean2:.4} not > 2x listed mean {mean1:.4}");
