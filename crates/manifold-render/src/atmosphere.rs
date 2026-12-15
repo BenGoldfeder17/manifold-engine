@@ -642,3 +642,82 @@ impl SkyViewLut {
         &self.texels
     }
 }
+
+/// Render the physical atmosphere for `sky` (its sun direction, illuminance, turbidity, and ground
+/// albedo) as an equirectangular [`EnvironmentMap`] of `width x (width / 2)` texels in `cd/m2`.
+///
+/// When `with_sun_disc` is true and the sun is above the horizon, paints the sun disc of
+/// `sky.sun_angular_radius` with 8 x 8 supersampled coverage using [`Atmosphere::sun`]'s disc
+/// radiance. Suitable for writing via [`crate::write_environment_hdr`] and reloading in
+/// `SkyModel::Map` with `map_intensity = 1.0`.
+pub fn physical_sky_map(sky: &SkySettings, width: u32, with_sun_disc: bool) -> EnvironmentMap {
+    let w = width.clamp(64, 8192) & !1;
+    let h = w / 2;
+    let params = AtmosphereParams::from_sky(sky);
+    let atm = Atmosphere::new(params);
+    let e_toa = atm.toa_illuminance(sky.sun_illuminance_lux);
+    let lut = atm.sky_view(sky.sun_dir, e_toa);
+    let base_map = lut.to_equirect(w, h);
+
+    if !with_sun_disc {
+        return base_map;
+    }
+
+    let sun = atm.sun(sky.sun_dir, sky.sun_illuminance_lux, sky.sun_angular_radius);
+    if sun.illuminance_lux <= 0.0 {
+        return base_map;
+    }
+
+    let radius =
+        f64::from(if sky.sun_angular_radius.is_finite() { sky.sun_angular_radius.clamp(1.0e-4, 0.2) } else { 0.00465 });
+    let cos_sun = radius.cos();
+    let sun_dir = [f64::from(sun.dir[0]), f64::from(sun.dir[1]), f64::from(sun.dir[2])];
+    let texel_angle = PI64 / f64::from(h);
+    let margin_angle = radius + 1.5 * texel_angle;
+    let cos_margin = margin_angle.cos();
+    let sun_theta = sun_dir[2].clamp(-1.0, 1.0).acos();
+
+    let wu = w as usize;
+    let wf = f64::from(w);
+    let hf = f64::from(h);
+    let mut texels = base_map.texels().to_vec();
+
+    let row_min = (((sun_theta - margin_angle) / PI64) * hf - 0.5).floor().max(0.0) as u32;
+    let row_max = (((sun_theta + margin_angle) / PI64) * hf - 0.5).ceil().min(f64::from(h - 1)) as u32;
+
+    for y in row_min..=row_max {
+        let th_c = ((f64::from(y) + 0.5) / hf) * PI64;
+        let sin_tc = th_c.sin();
+        let cos_tc = th_c.cos();
+        let row_start = (y as usize) * wu;
+        for x in 0..w {
+            let ph_c = (0.5 - (f64::from(x) + 0.5) / wf) * TAU64;
+            let dot_c = sin_tc * ph_c.cos() * sun_dir[0] + sin_tc * ph_c.sin() * sun_dir[1] + cos_tc * sun_dir[2];
+            if dot_c < cos_margin {
+                continue;
+            }
+            let mut hits = 0u32;
+            for sy in 0..8 {
+                let th = ((f64::from(y) + (f64::from(sy) + 0.5) / 8.0) / hf) * PI64;
+                let sin_t = th.sin();
+                let cos_t = th.cos();
+                for sx in 0..8 {
+                    let ph = (0.5 - (f64::from(x) + (f64::from(sx) + 0.5) / 8.0) / wf) * TAU64;
+                    let dot = sin_t * ph.cos() * sun_dir[0] + sin_t * ph.sin() * sun_dir[1] + cos_t * sun_dir[2];
+                    if dot >= cos_sun {
+                        hits += 1;
+                    }
+                }
+            }
+            if hits > 0 {
+                let cov = (f64::from(hits) / 64.0) as f32;
+                let px = &mut texels[row_start + (x as usize)];
+                px[0] += cov * sun.radiance[0];
+                px[1] += cov * sun.radiance[1];
+                px[2] += cov * sun.radiance[2];
+            }
+        }
+    }
+
+    EnvironmentMap::new(w, h, texels).expect("dimensions match texel count")
+}

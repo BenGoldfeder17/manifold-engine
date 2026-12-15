@@ -53,7 +53,7 @@ pub use timing::{
     GpuTimer, MsStats, PassId, PassSpan, PassSummary, PassTimings, TIMER_QUERY_COUNT, summarize_pass_timings,
 };
 
-pub use atmosphere::{Atmosphere, AtmosphereParams, PhysicalSun, SkyViewLut};
+pub use atmosphere::{Atmosphere, AtmosphereParams, PhysicalSun, SkyViewLut, physical_sky_map};
 pub use debug_cpu::{render_cpu_preview_png, render_unfolded_map_png};
 pub use device::{
     BackendPreference, GpuAdapterReport, GpuContext, SOFTWARE_GPU_ENV, SoftwareGpuPolicy, TEXTURE_LAYERS_ENV,
@@ -73,7 +73,7 @@ pub use env_map::{
 #[doc(hidden)]
 pub use environment::{
     ENV_ALPHA_PER_TEXEL, ENV_GGX_LEVELS, ENV_MAP_HEIGHT, ENV_MAP_MIPS, ENV_MAP_WIDTH, ENV_PREFILTER_SAMPLES,
-    ENV_STORE_TARGET, EnvMapTexture, EnvPrefilter, SkyFrameInfo, env_sampler,
+    ENV_STORE_TARGET, EnvMapTexture, EnvPrefilter, SUN_REBUILD_ANGLE, SkyFrameInfo, env_sampler,
 };
 pub use manifold_upscale::UpscaleTimestamps;
 pub use manifold_upscale::{ActiveUpscaler, GpuVendor, QualityPreset, UpscaleMode};

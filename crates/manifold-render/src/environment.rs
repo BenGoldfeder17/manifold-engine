@@ -1,5 +1,6 @@
 //! Prefiltered physical environment map, GPU GGX prefilter passes, and per-frame sky cache.
 
+use crate::atmosphere::{Atmosphere, AtmosphereParams, PHYSICAL_SOURCE_SIZE};
 use crate::env::{EnvUniforms, sun_disc_radiance};
 use crate::env_map::{
     ENV_SH_HEIGHT, ENV_SH_WIDTH, EnvironmentMap, GRADIENT_SOURCE_HEIGHT, GRADIENT_SOURCE_WIDTH, PreparedEnvironment,
@@ -27,6 +28,8 @@ pub const ENV_GGX_LEVELS: u32 = 8;
 pub const ENV_PREFILTER_SAMPLES: u32 = 64;
 /// Target maximum value stored in the `Rgba16Float` environment map.
 pub const ENV_STORE_TARGET: f32 = 32_768.0;
+/// Angular change in sun direction (radians; 0.1 deg) before rebuilding the physical sky source.
+pub const SUN_REBUILD_ANGLE: f32 = 0.001_745_33;
 
 const ENV_PARAM_STRIDE: u64 = 256;
 const ENV_PARAM_BUFFER_BYTES: u64 = ENV_PARAM_STRIDE * (ENV_MAP_MIPS as u64);
@@ -497,6 +500,39 @@ fn rot_z_unit(dir: [f32; 3], yaw: f32) -> [f32; 3] {
     if len > 1.0e-12 && len.is_finite() { [x / len, y / len, z / len] } else { [0.0, 0.0, 1.0] }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct PhysicalKey {
+    params: AtmosphereParams,
+    sun_dir_built: [f32; 3],
+    lux_bits: u32,
+}
+
+fn atmosphere_params_bits(p: AtmosphereParams) -> [u32; 4] {
+    [
+        p.turbidity.to_bits(),
+        p.ground_albedo[0].to_bits(),
+        p.ground_albedo[1].to_bits(),
+        p.ground_albedo[2].to_bits(),
+    ]
+}
+
+fn sanitize_physical_sun_dir(dir: [f32; 3], warned: &mut bool) -> [f32; 3] {
+    let finite = dir.iter().all(|v| v.is_finite());
+    if finite {
+        let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+        if len > 1.0e-12 && len.is_finite() {
+            return [dir[0] / len, dir[1] / len, dir[2] / len];
+        }
+    }
+    if !*warned {
+        *warned = true;
+        eprintln!("manifold-render: zero or non-finite SkySettings::sun_dir replaced with default (warned once)");
+    }
+    let def = SkySettings::default().sun_dir;
+    let len = (def[0] * def[0] + def[1] * def[1] + def[2] * def[2]).sqrt().max(1.0e-12);
+    [def[0] / len, def[1] / len, def[2] / len]
+}
+
 /// Per-renderer physical sky state cached across frames inside `EnvState`.
 #[derive(Default)]
 pub(crate) struct SkyCache {
@@ -504,6 +540,8 @@ pub(crate) struct SkyCache {
     map_revision: u64,
     loaded_map_revision: u64,
     gradient_key: Option<[u32; 17]>,
+    atmosphere: Option<(AtmosphereParams, Atmosphere)>,
+    physical_key: Option<PhysicalKey>,
     source: Option<SkySource>,
     source_revision: u64,
     source_kind: SkyModel,
@@ -512,8 +550,8 @@ pub(crate) struct SkyCache {
     sh_key: (u64, u32),
     warned_stylised: bool,
     warned_no_map: bool,
-    warned_physical: bool,
     warned_intensity: bool,
+    warned_bad_sun_dir: bool,
     frame: Option<SkyFrame>,
     last_info: Option<SkyFrameInfo>,
 }
@@ -577,18 +615,12 @@ impl SkyCache {
                     SkyModel::Gradient
                 }
             }
-            SkyModel::Physical => {
-                if !self.warned_physical {
-                    self.warned_physical = true;
-                    eprintln!(
-                        "manifold-render: physical sky not implemented yet; falling back to Gradient (warned once)"
-                    );
-                }
-                SkyModel::Gradient
-            }
+            SkyModel::Physical => SkyModel::Physical,
         };
 
-        // Ensure source map is current.
+        // Ensure source map is current (and keep physical sun parameters when effective == Physical).
+        let mut physical_sun = None;
+        let mut effective_ground_albedo = ground_albedo;
         match effective {
             SkyModel::Gradient => {
                 let key = gradient_key(sky);
@@ -600,6 +632,54 @@ impl SkyCache {
                     self.gradient_key = Some(key);
                     self.source_revision = self.source_revision.wrapping_add(1);
                 }
+            }
+            SkyModel::Physical => {
+                let params = AtmosphereParams::from_sky(sky);
+                effective_ground_albedo = params.ground_albedo;
+                let need_atm = self
+                    .atmosphere
+                    .as_ref()
+                    .is_none_or(|(p, _)| atmosphere_params_bits(*p) != atmosphere_params_bits(params));
+                if need_atm {
+                    self.atmosphere = Some((params, Atmosphere::new(params)));
+                }
+                let atm = &self.atmosphere.as_ref().unwrap().1;
+                let sun_dir = sanitize_physical_sun_dir(sky.sun_dir, &mut self.warned_bad_sun_dir);
+                let lux = if sky.sun_illuminance_lux.is_finite() && sky.sun_illuminance_lux >= 0.0 {
+                    sky.sun_illuminance_lux
+                } else {
+                    SkySettings::default().sun_illuminance_lux
+                };
+                let cos_thresh = SUN_REBUILD_ANGLE.cos();
+                let need_source = self.source.is_none()
+                    || self.source_kind != SkyModel::Physical
+                    || self.physical_key.as_ref().is_none_or(|k| {
+                        atmosphere_params_bits(k.params) != atmosphere_params_bits(params)
+                            || k.lux_bits != lux.to_bits()
+                            || (sun_dir[0] * k.sun_dir_built[0]
+                                + sun_dir[1] * k.sun_dir_built[1]
+                                + sun_dir[2] * k.sun_dir_built[2])
+                                < cos_thresh
+                    });
+                if need_source {
+                    let e_toa = atm.toa_illuminance(lux);
+                    let src = Arc::new(
+                        atm.sky_view(sun_dir, e_toa).to_equirect(PHYSICAL_SOURCE_SIZE.0, PHYSICAL_SOURCE_SIZE.1),
+                    );
+                    self.store_scale = compute_store_scale(&src);
+                    self.source = Some(SkySource::Owned(src));
+                    self.source_kind = SkyModel::Physical;
+                    self.physical_key = Some(PhysicalKey { params, sun_dir_built: sun_dir, lux_bits: lux.to_bits() });
+                    self.source_revision = self.source_revision.wrapping_add(1);
+                }
+                let radius = if sky.sun_angular_radius.is_finite() {
+                    sky.sun_angular_radius.clamp(1.0e-4, 0.2)
+                } else {
+                    0.00465
+                };
+                let s = atm.sun(sun_dir, lux, radius);
+                physical_sun =
+                    Some(SunOverride::Given { dir: s.dir, radiance: s.radiance, lux: s.illuminance_lux, radius });
             }
             SkyModel::Map => {
                 if self.source.is_none()
@@ -614,7 +694,6 @@ impl SkyCache {
                     self.source_revision = self.source_revision.wrapping_add(1);
                 }
             }
-            SkyModel::Physical => unreachable!(),
         }
 
         let yaw = if effective == SkyModel::Map && sky.map_yaw.is_finite() {
@@ -660,11 +739,16 @@ impl SkyCache {
         }
 
         let decode = if self.store_scale > 0.0 { intensity / self.store_scale } else { 0.0 };
-        let ground = [ground_albedo[0], ground_albedo[1], ground_albedo[2], decode];
+        let ground = [
+            effective_ground_albedo[0],
+            effective_ground_albedo[1],
+            effective_ground_albedo[2],
+            decode,
+        ];
 
         let (model_code, sun) = match effective {
             SkyModel::Gradient => (0u32, SunOverride::FromSettings),
-            SkyModel::Physical => (1u32, SunOverride::FromSettings),
+            SkyModel::Physical => (1u32, physical_sun.unwrap()),
             SkyModel::Map => {
                 let prep = self.map.as_ref().unwrap();
                 let sun = if let Some(s) = prep.sun {

@@ -509,6 +509,42 @@ impl Default for SkySettings {
     }
 }
 
+/// Unit direction towards the sun in the root frame (`+z` up) for `latitude_deg` (north positive),
+/// `day_of_year` (`1` = 1 January, fractional allowed), `hour` (local solar time, `12` = solar
+/// noon), and `north_yaw` (radians: north is the root `+y` axis turned counter-clockwise by this
+/// angle; east is north turned clockwise by 90 deg).
+///
+/// Uses Spencer's (1971) solar declination formula without equation of time or atmospheric
+/// refraction (error under ~1 deg). Non-finite inputs return [`SkySettings::default`]'s `sun_dir`.
+pub fn sun_from_time(latitude_deg: f32, day_of_year: f32, hour: f32, north_yaw: f32) -> [f32; 3] {
+    if !latitude_deg.is_finite() || !day_of_year.is_finite() || !hour.is_finite() || !north_yaw.is_finite() {
+        return SkySettings::default().sun_dir;
+    }
+    let g = std::f64::consts::TAU * (f64::from(day_of_year) - 1.0 + (f64::from(hour) - 12.0) / 24.0) / 365.0;
+    let delta = 0.006918 - 0.399912 * g.cos() + 0.070257 * g.sin() - 0.006758 * (2.0 * g).cos()
+        + 0.000907 * (2.0 * g).sin()
+        - 0.002697 * (3.0 * g).cos()
+        + 0.00148 * (3.0 * g).sin();
+    let h = (f64::from(hour) - 12.0) * std::f64::consts::PI / 12.0;
+    let phi = f64::from(latitude_deg).clamp(-90.0, 90.0).to_radians();
+
+    let e = -delta.cos() * h.sin();
+    let n = delta.sin() * phi.cos() - delta.cos() * phi.sin() * h.cos();
+    let u = delta.sin() * phi.sin() + delta.cos() * phi.cos() * h.cos();
+
+    let ny = f64::from(north_yaw);
+    let (sny, cny) = ny.sin_cos();
+    let x = e * cny - n * sny;
+    let y = e * sny + n * cny;
+    let z = u;
+    let len = (x * x + y * y + z * z).sqrt();
+    if len > 1.0e-12 && len.is_finite() {
+        [(x / len) as f32, (y / len) as f32, (z / len) as f32]
+    } else {
+        SkySettings::default().sun_dir
+    }
+}
+
 /// Optional declarative physics & combat parameters attached to an actor.
 ///
 /// The collider keys (`radius`, `half_extents`, `height`, `pushable`) are opt-in: left at their
