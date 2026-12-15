@@ -1,13 +1,435 @@
-//! Diffuse irradiance probe atlas and update hook (stage-0 1x1 dummy; filled by R24a/R24b/R30a).
+//! Diffuse irradiance probe atlas, geometry, material means, and update schedule.
 
-#![allow(dead_code)] // stage-0 stub: R3b1b binds and R24a/R24b/R30a fill this
+#![allow(dead_code)] // R24a2 fills the GPU passes that read `max_dim`, `env_block`, and `schedule`
 
 use crate::passes::{PassCtx, SharedBindings};
-use manifold_assets::AssetRegistry;
+use manifold_assets::{AssetRegistry, bake_pbr_texture_maps, builtin_material_defs};
+use manifold_core::gpu::GpuCell;
+use manifold_core::world::EdgeKind;
+use std::collections::VecDeque;
+use std::f32::consts::{PI, TAU};
+use std::sync::OnceLock;
+
+pub const PROBES_PER_CELL: u32 = 16;
+/// Texels per probe: SH red, SH green, SH blue, visibility 0, visibility 1.
+pub const PROBE_TEXELS: u32 = 5;
+/// A cell's block in the atlas: probes along x, texel kinds along y.
+pub const PROBE_BLOCK_W: u32 = 16;
+pub const PROBE_BLOCK_H: u32 = 5;
+pub const PROBE_ATLAS_CELLS_PER_ROW: u32 = 512;
+pub const PROBE_RAYS: u32 = 8;
+/// Probe radiance is stored times this (2^-6), not pre-exposed.
+pub const PROBE_SCALE: f32 = 1.0 / 64.0;
+pub const PROBE_HYSTERESIS: f32 = 0.97;
+/// Updates after which `probe_blend_constant` reaches `PROBE_HYSTERESIS` (33 / 34 >= 0.97 > 32 / 33).
+pub const PROBE_RAMP_FULL: u8 = 33;
+/// Visibility softness in cells (`EnvUniforms.probe.z`).
+pub const PROBE_VIS_SOFTNESS: f32 = 0.3;
+/// Highest probe layer above the floor, cells (`EnvUniforms.probe.w`).
+pub const PROBE_TOP_CELLS: f32 = 6.0;
+/// Lowest layer above the floor and gap below the ceiling or lid, cells.
+pub const PROBE_FLOOR_OFFSET: f32 = 0.15;
+pub const PROBE_NEAR_MAX: usize = 512;
+pub const PROBE_NEAR_DEPTH: u32 = 24;
+pub const PROBE_ROUND_ROBIN: usize = 128;
+/// Cells per frame the batch uniform can hold (binding 32: 16-byte header + 256 x vec4<u32>).
+pub const PROBE_BATCH_MAX: usize = 1024;
+/// Side of the procedural bake the material means average.
+pub const MATERIAL_MEAN_BAKE_SIZE: u32 = 32;
+/// Samples per axis taken from an override layer for its mean.
+pub const OVERRIDE_MEAN_SAMPLES: u32 = 64;
+
+const PROBE_SH_Y0: f32 = 0.282_095;
+const PROBE_SH_Y1: f32 = 0.488_603;
+
+/// Two-dimensional `Rgba16Float` atlas layout: `PROBE_BLOCK_W` x `PROBE_BLOCK_H` texels per cell.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProbeAtlasLayout {
+    pub width_cells: u32,
+    pub rows: u32,
+    pub capacity: u32,
+}
+
+impl ProbeAtlasLayout {
+    /// Layout for `cells` cells on a device whose `max_texture_dimension_2d` is `max_dim`.
+    pub fn for_cells(cells: u32, max_dim: u32) -> Self {
+        let per_row = PROBE_ATLAS_CELLS_PER_ROW.min(max_dim / PROBE_BLOCK_W).max(1);
+        let width_cells = cells.clamp(1, per_row);
+        let max_rows = (max_dim / PROBE_BLOCK_H).max(1);
+        let rows = cells.max(1).div_ceil(width_cells).min(max_rows);
+        let capacity = cells.min(width_cells.saturating_mul(rows));
+        Self { width_cells, rows, capacity }
+    }
+
+    /// Texel dimensions: `(width_cells * 16, rows * 5)`.
+    pub fn extent(&self) -> (u32, u32) {
+        (self.width_cells * PROBE_BLOCK_W, self.rows * PROBE_BLOCK_H)
+    }
+
+    /// Byte footprint (`Rgba16Float` = 8 bytes per texel).
+    pub fn bytes(&self) -> u64 {
+        let (w, h) = self.extent();
+        u64::from(w) * u64::from(h) * 8
+    }
+
+    /// Atlas texel of `(cell, probe, kind)`; `None` when `cell >= capacity`, `probe >= 16`, or `kind >= 5`.
+    pub fn texel(&self, cell: u32, probe: u32, kind: u32) -> Option<(u32, u32)> {
+        if cell >= self.capacity || probe >= PROBES_PER_CELL || kind >= PROBE_TEXELS {
+            return None;
+        }
+        Some(((cell % self.width_cells) * PROBE_BLOCK_W + probe, (cell / self.width_cells) * PROBE_BLOCK_H + kind))
+    }
+}
+
+/// CPU twin of WGSL `probe_pos`: position of `probe` (0..16) in `cell`'s own chart.
+#[doc(hidden)]
+pub fn probe_position(cell: &GpuCell, probe: u32, top: f32) -> [f32; 3] {
+    let ix = probe & 1;
+    let iy = (probe >> 1) & 1;
+    let layer = (probe >> 2) & 3;
+    let x = 0.25 + 0.5 * ix as f32;
+    let y = 0.25 + 0.5 * iy as f32;
+    let zf = cell.floor[0] + cell.floor[1] * (x - 0.5) + cell.floor[2] * (y - 0.5);
+    let zc = cell.ceil[0] + cell.ceil[1] * (x - 0.5) + cell.ceil[2] * (y - 0.5);
+    let cap = if top > 0.0 { top } else { PROBE_TOP_CELLS };
+    let lo_raw = zf + PROBE_FLOOR_OFFSET;
+    let hi_raw = (zc - PROBE_FLOOR_OFFSET).min(zf + cap);
+    let (lo, hi) = if hi_raw < lo_raw {
+        let mid = 0.5 * (zf + zc);
+        (mid, mid)
+    } else {
+        (lo_raw, hi_raw)
+    };
+    let z = lo + (hi - lo) * layer as f32 / 3.0;
+    [x, y, z]
+}
+
+fn hash_u32_twin(a: u32, b: u32) -> u32 {
+    let mut h = a.wrapping_mul(0x9E37_79B1) ^ b.wrapping_mul(0x85EB_CA6B).rotate_left(13);
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x7FEB_352D);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x846C_A68B);
+    h ^ (h >> 16)
+}
+
+fn hash_f32_twin(a: u32, b: u32) -> f32 {
+    (hash_u32_twin(a, b) >> 8) as f32 / 16_777_216.0
+}
+
+fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+/// CPU twin of WGSL `probe_ray_dir`: vertex `ray` (0..8) of a randomly rotated cube.
+#[doc(hidden)]
+pub fn probe_ray_dir(cell: u32, probe: u32, ray: u32, frame: u32) -> [f32; 3] {
+    let c = 0.577_350_27_f32;
+    let v = [
+        if (ray & 1) != 0 { c } else { -c },
+        if (ray & 2) != 0 { c } else { -c },
+        if (ray & 4) != 0 { c } else { -c },
+    ];
+    let s = cell.wrapping_mul(16).wrapping_add(probe);
+    let base = frame.wrapping_mul(3);
+    let u0 = hash_f32_twin(s, base);
+    let u1 = hash_f32_twin(s, base.wrapping_add(1));
+    let u2 = hash_f32_twin(s, base.wrapping_add(2));
+    let a = (1.0 - u0).max(0.0).sqrt();
+    let b = u0.max(0.0).sqrt();
+    let p1 = TAU * u1;
+    let p2 = TAU * u2;
+    let qxyz = [a * p1.sin(), a * p1.cos(), b * p2.sin()];
+    let qw = b * p2.cos();
+    let c1 = cross3(qxyz, v);
+    let t = [2.0 * c1[0], 2.0 * c1[1], 2.0 * c1[2]];
+    let c2 = cross3(qxyz, t);
+    let d = [v[0] + qw * t[0] + c2[0], v[1] + qw * t[1] + c2[1], v[2] + qw * t[2] + c2[2]];
+    let inv_len = 1.0 / (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    [d[0] * inv_len, d[1] * inv_len, d[2] * inv_len]
+}
+
+/// CPU twin of L1 SH irradiance evaluation for one colour channel (unscaled `(L00, L1x, L1y, L1z)`).
+#[doc(hidden)]
+pub fn sh_irradiance(sh: [f32; 4], n: [f32; 3]) -> f32 {
+    let e = PI * PROBE_SH_Y0 * sh[0] + (2.0 * PI / 3.0) * PROBE_SH_Y1 * (sh[1] * n[0] + sh[2] * n[1] + sh[3] * n[2]);
+    e.max(0.0)
+}
+
+fn srgb_eotf(c: f32) -> f32 {
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+}
+
+fn builtin_material_means() -> &'static [[f32; 4]; 128] {
+    static MEANS: OnceLock<[[f32; 4]; 128]> = OnceLock::new();
+    MEANS.get_or_init(|| {
+        let mut out = [[0.214f32, 0.214, 0.214, 0.8]; 128];
+        let n = (MATERIAL_MEAN_BAKE_SIZE * MATERIAL_MEAN_BAKE_SIZE) as usize;
+        let inv = 1.0 / n as f64;
+        for def in builtin_material_defs() {
+            let id = def.id as usize;
+            if id >= 128 {
+                continue;
+            }
+            let maps = bake_pbr_texture_maps(&def, MATERIAL_MEAN_BAKE_SIZE);
+            let (mut r, mut g, mut b, mut rough) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+            for i in 0..n {
+                let o = i * 4;
+                r += f64::from(srgb_eotf(maps.albedo_rgba[o] as f32 / 255.0));
+                g += f64::from(srgb_eotf(maps.albedo_rgba[o + 1] as f32 / 255.0));
+                b += f64::from(srgb_eotf(maps.albedo_rgba[o + 2] as f32 / 255.0));
+                rough += f64::from(maps.orm_rgba[o + 1] as f32 / 255.0);
+            }
+            out[id] = [(r * inv) as f32, (g * inv) as f32, (b * inv) as f32, (rough * inv) as f32];
+        }
+        out
+    })
+}
+
+fn square_rgba_side(bytes: &[u8]) -> Option<u32> {
+    if bytes.len() < 4 || !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let texels = bytes.len() / 4;
+    let side = (texels as f64).sqrt().round() as usize;
+    if side == 0 || side * side != texels {
+        return None;
+    }
+    Some(side as u32)
+}
+
+fn override_mean(layers: &[Vec<u8>], base: usize) -> Option<[f32; 4]> {
+    let albedo = layers.get(base)?;
+    let orm = layers.get(base.checked_add(2)?)?;
+    let a_side = square_rgba_side(albedo)?;
+    let o_side = square_rgba_side(orm)?;
+
+    let a_step = (a_side / OVERRIDE_MEAN_SAMPLES).max(1) as usize;
+    let a_stride = a_side as usize;
+    let (mut r, mut g, mut b, mut a_count) = (0.0f64, 0.0f64, 0.0f64, 0usize);
+    let mut y = 0usize;
+    while y < a_stride {
+        let mut x = 0usize;
+        while x < a_stride {
+            let o = (y * a_stride + x) * 4;
+            r += f64::from(srgb_eotf(albedo[o] as f32 / 255.0));
+            g += f64::from(srgb_eotf(albedo[o + 1] as f32 / 255.0));
+            b += f64::from(srgb_eotf(albedo[o + 2] as f32 / 255.0));
+            a_count += 1;
+            x += a_step;
+        }
+        y += a_step;
+    }
+
+    let o_step = (o_side / OVERRIDE_MEAN_SAMPLES).max(1) as usize;
+    let o_stride = o_side as usize;
+    let (mut rough, mut o_count) = (0.0f64, 0usize);
+    let mut y = 0usize;
+    while y < o_stride {
+        let mut x = 0usize;
+        while x < o_stride {
+            let o = (y * o_stride + x) * 4;
+            rough += f64::from(orm[o + 1] as f32 / 255.0);
+            o_count += 1;
+            x += o_step;
+        }
+        y += o_step;
+    }
+
+    if a_count == 0 || o_count == 0 {
+        return None;
+    }
+    let inv_a = 1.0 / a_count as f64;
+    let inv_o = 1.0 / o_count as f64;
+    Some([
+        (r * inv_a) as f32,
+        (g * inv_a) as f32,
+        (b * inv_a) as f32,
+        (rough * inv_o) as f32,
+    ])
+}
+
+/// Mean linear base colour (rgb, exact sRGB EOTF) and mean roughness (a) per cell material id
+/// 0..=255: the `CustomPbrSlots.mean` table the probe pass shades its hits with.
+pub fn material_means(assets: &AssetRegistry) -> [[f32; 4]; 256] {
+    let builtin = builtin_material_means();
+    let mut out = [[0.0f32; 4]; 256];
+    for (id, slot_out) in out.iter_mut().enumerate().take(255) {
+        let base_mean = builtin[id.min(127)];
+        let slot = assets.custom_pbr_slots[id];
+        *slot_out = if slot != u32::MAX {
+            override_mean(&assets.custom_pbr_layers, slot as usize).unwrap_or(base_mean)
+        } else {
+            base_mean
+        };
+    }
+    out[255] = [0.0; 4];
+    out
+}
+
+/// Blend constant `C` of a cell folded `updates` times before (`new = ray * (1 - C) + old * C`).
+pub fn probe_blend_constant(updates: u8) -> f32 {
+    (f32::from(updates) / (f32::from(updates) + 1.0)).min(PROBE_HYSTERESIS)
+}
+
+/// Contiguous slice of a [`ProbeBatchPlan`] sharing one temporal blend constant.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProbeBlendGroup {
+    pub first: u32,
+    pub count: u32,
+    pub blend: f32,
+}
+
+/// Ordered cells and blend groups selected for one probe update frame.
+#[doc(hidden)]
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ProbeBatchPlan {
+    pub cells: Vec<u32>,
+    pub groups: Vec<ProbeBlendGroup>,
+    pub rr_first: u32,
+}
+
+/// Per-frame cell update scheduler: BFS near camera over sight-passable uploaded links plus round robin.
+#[doc(hidden)]
+#[derive(Clone, Debug, Default)]
+pub struct ProbeSchedule {
+    links: Vec<[u32; 4]>,
+    updates: Vec<u8>,
+    rr_next: u32,
+    stamp: Vec<u32>,
+    stamp_now: u32,
+    generation: u64,
+}
+
+impl ProbeSchedule {
+    /// New level: links from the cells, every count 0, round robin from cell 0, generation + 1.
+    pub fn reset(&mut self, cells: &[GpuCell]) {
+        let len = cells.len();
+        self.links.clear();
+        self.links.reserve(len);
+        for c in cells {
+            let mut adj = [u32::MAX; 4];
+            for e in 0..4 {
+                let to = c.e_to[e];
+                let kind = (c.e_info[e] >> 8) & 0xFF;
+                let passable = kind != EdgeKind::Wall as u32 && kind != EdgeKind::Exit as u32;
+                if to != u32::MAX && (to as usize) < len && passable {
+                    adj[e] = to;
+                }
+            }
+            self.links.push(adj);
+        }
+        self.updates = vec![0u8; len];
+        self.stamp = vec![0u32; len];
+        self.stamp_now = 0;
+        self.rr_next = 0;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    pub fn cell_count(&self) -> u32 {
+        self.updates.len() as u32
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Number of folds committed for `cell` (0 for an unknown cell).
+    pub fn updates(&self, cell: u32) -> u8 {
+        self.updates.get(cell as usize).copied().unwrap_or(0)
+    }
+
+    /// This frame's cells: near cells first, then the round-robin slice; only cells `< capacity`.
+    pub fn plan(&mut self, camera_cell: u32, capacity: u32) -> ProbeBatchPlan {
+        let len = self.links.len();
+        if len == 0 {
+            return ProbeBatchPlan::default();
+        }
+        self.stamp_now = self.stamp_now.wrapping_add(1);
+        if self.stamp_now == 0 {
+            self.stamp.fill(0);
+            self.stamp_now = 1;
+        }
+        let mark = self.stamp_now;
+
+        let mut cells = Vec::with_capacity(PROBE_NEAR_MAX + PROBE_ROUND_ROBIN);
+        if (camera_cell as usize) < len {
+            let mut queue = VecDeque::with_capacity(PROBE_NEAR_MAX);
+            self.stamp[camera_cell as usize] = mark;
+            queue.push_back((camera_cell, 0u32));
+            let mut enqueued = 1usize;
+            while let Some((c, depth)) = queue.pop_front() {
+                if c < capacity {
+                    cells.push(c);
+                }
+                if depth < PROBE_NEAR_DEPTH && enqueued < PROBE_NEAR_MAX {
+                    for next in self.links[c as usize] {
+                        if next != u32::MAX && self.stamp[next as usize] != mark {
+                            self.stamp[next as usize] = mark;
+                            queue.push_back((next, depth + 1));
+                            enqueued += 1;
+                            if enqueued >= PROBE_NEAR_MAX {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let len_u32 = len as u32;
+        let rr_first = self.rr_next % len_u32;
+        let mut rr_added = 0usize;
+        let mut examined = 0u32;
+        while rr_added < PROBE_ROUND_ROBIN && examined < len_u32 {
+            let c = (rr_first + examined) % len_u32;
+            examined += 1;
+            if c < capacity && self.stamp[c as usize] != mark {
+                self.stamp[c as usize] = mark;
+                cells.push(c);
+                rr_added += 1;
+            }
+        }
+        self.rr_next = (rr_first + examined) % len_u32;
+
+        cells.truncate(PROBE_BATCH_MAX);
+        cells.sort_by_key(|&c| self.updates[c as usize]);
+
+        let mut groups = Vec::new();
+        let mut i = 0usize;
+        while i < cells.len() {
+            let u = self.updates[cells[i] as usize];
+            let first = i;
+            while i < cells.len() && self.updates[cells[i] as usize] == u {
+                i += 1;
+            }
+            groups.push(ProbeBlendGroup {
+                first: first as u32,
+                count: (i - first) as u32,
+                blend: probe_blend_constant(u),
+            });
+        }
+        ProbeBatchPlan { cells, groups, rr_first }
+    }
+
+    /// After the cells of `plan` were folded: count each one (saturating at `PROBE_RAMP_FULL`).
+    pub fn commit(&mut self, plan: &ProbeBatchPlan) {
+        for &c in &plan.cells {
+            if let Some(slot) = self.updates.get_mut(c as usize) {
+                *slot = slot.saturating_add(1).min(PROBE_RAMP_FULL);
+            }
+        }
+    }
+}
 
 pub(crate) struct Probes {
     _tex: wgpu::Texture,
     atlas_view: wgpu::TextureView,
+    max_dim: u32,
+    schedule: ProbeSchedule,
+    last_rr_first: u32,
 }
 
 impl Probes {
@@ -34,11 +456,27 @@ impl Probes {
             wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
         );
         let atlas_view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-        Self { _tex: tex, atlas_view }
+        let max_dim = device.limits().max_texture_dimension_2d;
+        Self { _tex: tex, atlas_view, max_dim, schedule: ProbeSchedule::default(), last_rr_first: 0 }
     }
 
     pub(crate) fn atlas_view(&self) -> &wgpu::TextureView {
         &self.atlas_view
+    }
+
+    /// Called by `Renderer::upload_cells` with the uploaded cells (empty = no level).
+    pub(crate) fn cells_uploaded(&mut self, cells: &[GpuCell]) {
+        self.schedule.reset(cells);
+        self.last_rr_first = 0;
+    }
+
+    /// `EnvUniforms` bytes 240-271 for `env.rs` `probe_block`.
+    pub(crate) fn env_block(&self) -> ([f32; 4], [u32; 4]) {
+        let layout = ProbeAtlasLayout::for_cells(self.schedule.cell_count(), self.max_dim);
+        (
+            [PROBE_SCALE, PROBE_HYSTERESIS, PROBE_VIS_SOFTNESS, PROBE_TOP_CELLS],
+            [layout.width_cells, layout.capacity, self.last_rr_first, 0],
+        )
     }
 
     pub(crate) fn encode(&mut self, _ctx: &mut PassCtx<'_>, _shared: &SharedBindings<'_>) {}
@@ -52,9 +490,4 @@ impl Probes {
     pub(crate) fn memory_entries(&self) -> Vec<(&'static str, u64)> {
         vec![("manifold-probe-atlas", crate::memory::texture_bytes(&self._tex))]
     }
-}
-
-/// Mean albedo/roughness per material slot for probe hit shading (zeroed at stage 0; filled by R24a).
-pub(crate) fn material_means(_assets: &AssetRegistry) -> [[f32; 4]; 256] {
-    [[0.0; 4]; 256]
 }

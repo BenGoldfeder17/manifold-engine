@@ -32,7 +32,8 @@ mod memory;
 mod mesh_materials;
 mod mesh_upload;
 mod passes;
-mod probes;
+#[doc(hidden)]
+pub mod probes;
 mod readback;
 pub mod reference;
 pub mod shading;
@@ -1140,6 +1141,7 @@ impl Renderer {
     /// what one storage binding of the device holds are left out with a warning.
     pub fn upload_cells(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, cells: &[GpuCell]) {
         self.prev_camera = None;
+        self.probes.cells_uploaded(cells);
         if cells.is_empty() {
             self.cell_count = 0;
             return;
@@ -3934,10 +3936,13 @@ mod tests {
 
     #[test]
     fn custom_pbr_tables_are_zero_at_stage_zero() {
+        let reg = AssetRegistry::empty();
         let mut u = CustomPbrUniform::new(&[], &[], &[]);
-        u.fill_tables(&AssetRegistry::empty());
+        u.fill_tables(&reg);
         assert_eq!(u.params2, [[0.0; 4]; 256]);
-        assert_eq!(u.mean, [[0.0; 4]; 256]);
+        assert_eq!(u.mean, probes::material_means(&reg));
+        assert_eq!(u.mean[255], [0.0; 4]);
+        assert!(u.mean[0][0] > 0.0);
         for p in &u.params {
             assert_eq!(p[1], 0.0);
             assert_eq!(p[2], 0.0);
@@ -4028,7 +4033,9 @@ mod tests {
     #[test]
     fn stage_zero_hooks_are_stubs() {
         let reg = AssetRegistry::empty();
-        assert_eq!(probes::material_means(&reg), [[0.0; 4]; 256]);
+        let means = probes::material_means(&reg);
+        assert_eq!(means[255], [0.0; 4]);
+        assert!(means[0][0] > 0.0);
         assert_eq!(surface_params::params_yz(&reg), [[0.0; 2]; 256]);
         assert_eq!(surface_params::params2(&reg), [[0.0; 4]; 256]);
 

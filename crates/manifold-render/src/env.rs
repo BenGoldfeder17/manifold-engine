@@ -22,9 +22,6 @@ pub const STYL_TO_NITS: f32 = 614.4;
 #[doc(hidden)]
 pub const F16_SAFE_MAX: f32 = 65_000.0;
 
-/// Probe radiance scaling factor (matches `PROBE_SCALE` in `light_phys.wgsl`).
-const PROBE_SCALE: f32 = 0.015_625;
-
 /// Exposure of one frame: `1 / (1.2 * 2^ev100)`.
 pub fn ev100_to_exposure(ev100: f32) -> f32 {
     1.0 / (1.2 * ev100.exp2())
@@ -383,7 +380,19 @@ fn range_block() -> [f32; 4] {
 }
 
 fn probe_block(physical: bool) -> ([f32; 4], [u32; 4]) {
-    if physical { ([PROBE_SCALE, 0.0, 0.0, 6.0], [0; 4]) } else { ([0.0; 4], [0; 4]) }
+    if physical {
+        (
+            [
+                crate::probes::PROBE_SCALE,
+                crate::probes::PROBE_HYSTERESIS,
+                crate::probes::PROBE_VIS_SOFTNESS,
+                crate::probes::PROBE_TOP_CELLS,
+            ],
+            [0; 4],
+        )
+    } else {
+        ([0.0; 4], [0; 4])
+    }
 }
 
 fn mode_block(scene: &FrameScene<'_>, physical: bool, _config: &RenderConfig) -> [u32; 4] {
