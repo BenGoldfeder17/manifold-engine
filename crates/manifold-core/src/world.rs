@@ -425,6 +425,14 @@ fn is_default_map_intensity(v: &f32) -> bool {
     *v == default_map_intensity()
 }
 
+fn default_turbidity() -> f32 {
+    2.0
+}
+
+fn is_default_turbidity(v: &f32) -> bool {
+    *v == default_turbidity()
+}
+
 fn default_ground_albedo() -> [f32; 3] {
     [0.3, 0.3, 0.3]
 }
@@ -473,6 +481,9 @@ pub struct SkySettings {
     /// Physical `Map` model: cd/m2 per unit of the map file's values.
     #[serde(default = "default_map_intensity", skip_serializing_if = "is_default_map_intensity")]
     pub map_intensity: f32,
+    /// Physical sky: haze (Preetham turbidity, 1 = no aerosol, 2 = clear, 6 = hazy).
+    #[serde(default = "default_turbidity", skip_serializing_if = "is_default_turbidity")]
+    pub turbidity: f32,
     /// Physical `Gradient` and `Physical` models: linear albedo of the ground below the horizon.
     #[serde(default = "default_ground_albedo", skip_serializing_if = "is_default_ground_albedo")]
     pub ground_albedo: [f32; 3],
@@ -492,6 +503,7 @@ impl Default for SkySettings {
             model: SkyModel::Gradient,
             map_yaw: 0.0,
             map_intensity: default_map_intensity(),
+            turbidity: default_turbidity(),
             ground_albedo: default_ground_albedo(),
         }
     }

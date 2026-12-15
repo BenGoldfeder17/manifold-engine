@@ -13,6 +13,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod atmosphere;
 mod bloom;
 mod blue_noise;
 #[doc(hidden)]
@@ -52,6 +53,7 @@ pub use timing::{
     GpuTimer, MsStats, PassId, PassSpan, PassSummary, PassTimings, TIMER_QUERY_COUNT, summarize_pass_timings,
 };
 
+pub use atmosphere::{Atmosphere, AtmosphereParams, PhysicalSun, SkyViewLut};
 pub use debug_cpu::{render_cpu_preview_png, render_unfolded_map_png};
 pub use device::{
     BackendPreference, GpuAdapterReport, GpuContext, SOFTWARE_GPU_ENV, SoftwareGpuPolicy, TEXTURE_LAYERS_ENV,
