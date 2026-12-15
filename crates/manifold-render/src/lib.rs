@@ -430,12 +430,26 @@ impl CustomPbrUniform {
     }
 }
 
+pub(crate) const POST_FLAG_DITHER: u32 = 1;
+pub(crate) const POST_FLAG_WHITE_BALANCE: u32 = 2;
+#[allow(dead_code)] // used by auto exposure
+pub(crate) const POST_FLAG_AUTO_EXPOSURE: u32 = 4;
+#[allow(dead_code)] // used by physical bloom
+pub(crate) const POST_FLAG_PHYSICAL_BLOOM: u32 = 8;
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 struct PostUniforms {
     size_time_exp: [f32; 4],
     effects: [f32; 4],
     flags: [f32; 4],
+    /// x = tone mapper (`ToneMapper::as_u32`); y = flag bits (`POST_FLAG_*`); z = dither seed
+    /// (the renderer's frame index); w = 0 (reserved).
+    tone: [u32; 4],
+    /// White-balance matrix rows (xyz; w = 0). Identity rows when the flag is off.
+    wb_row0: [f32; 4],
+    wb_row1: [f32; 4],
+    wb_row2: [f32; 4],
 }
 
 #[repr(C)]

@@ -11,7 +11,7 @@ use crate::{
 };
 use manifold_assets::{GpuMeshInst, MeshGpuFrame, draw_hud_rgba};
 use manifold_core::topo::find_relative_xf;
-use manifold_core::view::{Camera, MAX_SPRITES, PostProfile};
+use manifold_core::view::{Camera, MAX_SPRITES, PostEffectsState, PostProfile, ToneMapper};
 use manifold_core::world::SkySettings;
 use manifold_upscale::{Upscaler, halton_jitter};
 use std::borrow::Cow;
@@ -248,29 +248,16 @@ impl Renderer {
         let upscaled = Self::encode_upscale(&mut self.upscaler, &mut ctx, umeta.jitter);
 
         // 15. Post uniforms write (between upscale and bloom).
-        let profile_code = match scene.post.profile {
-            PostProfile::CleanModern => 0.0,
-            PostProfile::CinematicFilmic => 1.0,
-            PostProfile::RetroCamcorder => 2.0,
-            PostProfile::HighContrastSciFi => 3.0,
-        };
-        let is_srgb_surface = if self.target_format.is_srgb() { 1.0 } else { 0.0 };
         let post_exp = if phys { scene.post.exposure * self.env.last_exposure() } else { scene.post.exposure };
-        let post_u = PostUniforms {
-            size_time_exp: [out_sz.0 as f32, out_sz.1 as f32, scene.post.time, post_exp],
-            effects: [
-                if self.config.debug_view == DebugView::None { scene.post.bloom_intensity } else { 0.0 },
-                scene.post.glitch,
-                scene.post.threat,
-                scene.post.snow,
-            ],
-            flags: [
-                if self.config.debug_view == DebugView::None { profile_code } else { 0.0 },
-                is_srgb_surface,
-                if self.config.debug_view == DebugView::None { scene.post.vignette } else { 0.0 },
-                if self.config.debug_view != DebugView::None { 1.0 } else { 0.0 },
-            ],
-        };
+        let post_u = post_uniforms_for(&PostFrame {
+            post: &scene.post,
+            output_size: out_sz,
+            debug_view: self.config.debug_view,
+            srgb_surface: self.target_format.is_srgb(),
+            physical: ctx.shading == ShadingModel::Physical,
+            frame_index: ctx.frame_index,
+            exposure_scale: post_exp,
+        });
         queue.write_buffer(&self.post_uniform_buf, 0, bytemuck::bytes_of(&post_u));
 
         // 16-17. Bloom and present passes.
@@ -952,5 +939,164 @@ impl Renderer {
         pass.set_pipeline(&self.present_pipe);
         pass.set_bind_group(0, &present_bg, &[]);
         pass.draw(0..3, 0..1);
+    }
+}
+
+/// One view's post inputs for one frame.
+pub(crate) struct PostFrame<'a> {
+    pub post: &'a PostEffectsState,
+    pub output_size: (u32, u32),
+    pub debug_view: DebugView,
+    pub srgb_surface: bool,
+    pub physical: bool,
+    pub frame_index: u32,
+    pub exposure_scale: f32,
+}
+
+pub(crate) fn post_dither_enabled(t: ToneMapper, physical: bool, debug_view: DebugView) -> bool {
+    debug_view == DebugView::None && (t != ToneMapper::AcesFitted || physical)
+}
+
+pub(crate) fn post_uniforms_for(f: &PostFrame<'_>) -> PostUniforms {
+    let profile_code = match f.post.profile {
+        PostProfile::CleanModern => 0.0,
+        PostProfile::CinematicFilmic => 1.0,
+        PostProfile::RetroCamcorder => 2.0,
+        PostProfile::HighContrastSciFi => 3.0,
+    };
+    let is_srgb_surface = if f.srgb_surface { 1.0 } else { 0.0 };
+    let is_none = f.debug_view == DebugView::None;
+    let mut bits = 0u32;
+    if post_dither_enabled(f.post.tone_mapper, f.physical, f.debug_view) {
+        bits |= crate::POST_FLAG_DITHER;
+    }
+    let wb = if is_none { f.post.white_balance() } else { None };
+    if wb.is_some() {
+        bits |= crate::POST_FLAG_WHITE_BALANCE;
+    }
+    let m = wb.unwrap_or([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+    let tone_code = if is_none { f.post.tone_mapper.as_u32() } else { 0 };
+    PostUniforms {
+        size_time_exp: [f.output_size.0 as f32, f.output_size.1 as f32, f.post.time, f.exposure_scale],
+        effects: [
+            if is_none { f.post.bloom_intensity } else { 0.0 },
+            f.post.glitch,
+            f.post.threat,
+            f.post.snow,
+        ],
+        flags: [
+            if is_none { profile_code } else { 0.0 },
+            is_srgb_surface,
+            if is_none { f.post.vignette } else { 0.0 },
+            if !is_none { 1.0 } else { 0.0 },
+        ],
+        tone: [tone_code, bits, f.frame_index, 0],
+        wb_row0: [m[0][0], m[0][1], m[0][2], 0.0],
+        wb_row1: [m[1][0], m[1][1], m[1][2], 0.0],
+        wb_row2: [m[2][0], m[2][1], m[2][2], 0.0],
+    }
+}
+
+#[cfg(test)]
+mod post_uniform_tests {
+    use super::*;
+    use manifold_core::view::white_balance_matrix;
+
+    #[test]
+    fn default_state_fills_todays_members_and_no_flags() {
+        let post = PostEffectsState::default();
+        let u = post_uniforms_for(&PostFrame {
+            post: &post,
+            output_size: (256, 144),
+            debug_view: DebugView::None,
+            srgb_surface: true,
+            physical: false,
+            frame_index: 17,
+            exposure_scale: 1.0,
+        });
+        assert_eq!(u.size_time_exp, [256.0, 144.0, 0.0, 1.0]);
+        assert_eq!(u.effects, [0.18, 0.0, 0.0, 0.0]);
+        assert_eq!(u.flags, [0.0, 1.0, 0.22, 0.0]);
+        assert_eq!(u.tone, [0, 0, 17, 0]);
+        assert_eq!(u.wb_row0, [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(u.wb_row1, [0.0, 1.0, 0.0, 0.0]);
+        assert_eq!(u.wb_row2, [0.0, 0.0, 1.0, 0.0]);
+
+        let phys_exp = 0.5_f32 / 614.4_f32;
+        let u_phys = post_uniforms_for(&PostFrame {
+            post: &post,
+            output_size: (256, 144),
+            debug_view: DebugView::None,
+            srgb_surface: true,
+            physical: true,
+            frame_index: 17,
+            exposure_scale: phys_exp,
+        });
+        assert_eq!(u_phys.size_time_exp[3].to_bits(), phys_exp.to_bits());
+        assert_eq!(u_phys.tone[1] & crate::POST_FLAG_DITHER, crate::POST_FLAG_DITHER);
+    }
+
+    #[test]
+    fn dither_rule() {
+        for mapper in ToneMapper::ALL {
+            for physical in [false, true] {
+                for debug in [DebugView::None, DebugView::Albedo] {
+                    let expected = debug == DebugView::None && (mapper != ToneMapper::AcesFitted || physical);
+                    assert_eq!(
+                        post_dither_enabled(mapper, physical, debug),
+                        expected,
+                        "mapper={mapper:?} physical={physical} debug={debug:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn white_balance_flag_follows_the_matrix() {
+        let post =
+            PostEffectsState { tone_mapper: ToneMapper::Agx, white_balance_k: 3200.0, ..PostEffectsState::default() };
+        let u = post_uniforms_for(&PostFrame {
+            post: &post,
+            output_size: (256, 144),
+            debug_view: DebugView::None,
+            srgb_surface: false,
+            physical: false,
+            frame_index: 3,
+            exposure_scale: 1.0,
+        });
+        assert_ne!(u.tone[1] & crate::POST_FLAG_WHITE_BALANCE, 0);
+        let m = white_balance_matrix(3200.0, 0.0);
+        assert_eq!(u.wb_row0, [m[0][0], m[0][1], m[0][2], 0.0]);
+        assert_eq!(u.wb_row1, [m[1][0], m[1][1], m[1][2], 0.0]);
+        assert_eq!(u.wb_row2, [m[2][0], m[2][1], m[2][2], 0.0]);
+
+        let u_dbg = post_uniforms_for(&PostFrame {
+            post: &post,
+            output_size: (256, 144),
+            debug_view: DebugView::Normal,
+            srgb_surface: false,
+            physical: true,
+            frame_index: 3,
+            exposure_scale: 1.0,
+        });
+        assert_eq!(u_dbg.tone[0], 0);
+        assert_eq!(u_dbg.tone[1], 0);
+        assert_eq!(u_dbg.wb_row0, [1.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn post_uniforms_match_the_wgsl_struct() {
+        let src = crate::post_shader_source();
+        let module = naga::front::wgsl::parse_str(&src).unwrap();
+        let mut layouter = naga::proc::Layouter::default();
+        layouter.update(module.to_ctx()).unwrap();
+        let (handle, _) = module
+            .types
+            .iter()
+            .find(|(_, t)| t.name.as_deref() == Some("PostUniforms"))
+            .expect("PostUniforms in post WGSL");
+        assert_eq!(std::mem::size_of::<PostUniforms>(), 112);
+        assert_eq!(layouter[handle].size as usize, std::mem::size_of::<PostUniforms>());
     }
 }
