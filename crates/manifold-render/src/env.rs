@@ -459,6 +459,8 @@ pub(crate) struct EnvState {
     buf: wgpu::Buffer,
     prev_exposure: Option<f32>,
     sky_cache: Option<(SkySettings, [[f32; 4]; 9])>,
+    // Physical sky state (R21b).
+    pub(crate) sky: crate::environment::SkyCache,
     warned_fixed_physical: bool,
     warned_bad_input: bool,
 }
@@ -474,7 +476,14 @@ impl EnvState {
         });
         let zero = EnvUniforms::zeroed();
         queue.write_buffer(&buf, 0, bytemuck::bytes_of(&zero));
-        Self { buf, prev_exposure: None, sky_cache: None, warned_fixed_physical: false, warned_bad_input: false }
+        Self {
+            buf,
+            prev_exposure: None,
+            sky_cache: None,
+            sky: crate::environment::SkyCache::default(),
+            warned_fixed_physical: false,
+            warned_bad_input: false,
+        }
     }
 
     pub(crate) fn buffer(&self) -> &wgpu::Buffer {
@@ -505,10 +514,11 @@ impl EnvState {
             None
         };
         let prev = if reset { None } else { self.prev_exposure };
-        let env = build_env_uniforms_with(scene, config, physical, prev, cached_sh.as_ref(), &mut notes);
+        let mut env = build_env_uniforms_with(scene, config, physical, prev, cached_sh.as_ref(), &mut notes);
         if cached_sh.is_none() && scene.sky.enabled && sky_all_finite(&scene.sky) {
             self.sky_cache = Some((scene.sky, env.sky_sh));
         }
+        self.sky.apply(&mut env, &scene.sky, physical);
 
         if notes.fixed_in_physical && !self.warned_fixed_physical {
             self.warned_fixed_physical = true;

@@ -68,6 +68,11 @@ pub use env_map::{
     EnvironmentMap, ExtractedSun, GRADIENT_SKY_NITS_PER_LUX, PreparedEnvironment, load_environment_hdr,
     write_environment_hdr,
 };
+#[doc(hidden)]
+pub use environment::{
+    ENV_ALPHA_PER_TEXEL, ENV_GGX_LEVELS, ENV_MAP_HEIGHT, ENV_MAP_MIPS, ENV_MAP_WIDTH, ENV_PREFILTER_SAMPLES,
+    ENV_STORE_TARGET, EnvMapTexture, EnvPrefilter, SkyFrameInfo, env_sampler,
+};
 pub use manifold_upscale::UpscaleTimestamps;
 pub use manifold_upscale::{ActiveUpscaler, GpuVendor, QualityPreset, UpscaleMode};
 pub use memory::{MemoryEntry, MemoryReport, texture_bytes, texture_footprint};
