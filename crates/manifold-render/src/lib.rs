@@ -13,6 +13,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod atmosphere;
 mod bloom;
 mod blue_noise;
 #[doc(hidden)]
@@ -22,10 +23,12 @@ pub mod debug_cpu;
 mod denoise;
 pub mod device;
 pub mod env;
+pub mod env_map;
 mod environment;
 mod exposure;
 #[doc(hidden)]
 pub mod fixtures;
+pub mod hdr;
 mod instances;
 mod light_profiles;
 mod memory;
@@ -50,6 +53,7 @@ pub use timing::{
     GpuTimer, MsStats, PassId, PassSpan, PassSummary, PassTimings, TIMER_QUERY_COUNT, summarize_pass_timings,
 };
 
+pub use atmosphere::{Atmosphere, AtmosphereParams, PhysicalSun, SkyViewLut, physical_sky_map};
 pub use debug_cpu::{render_cpu_preview_png, render_unfolded_map_png};
 pub use device::{
     BackendPreference, GpuAdapterReport, GpuContext, SOFTWARE_GPU_ENV, SoftwareGpuPolicy, TEXTURE_LAYERS_ENV,
@@ -61,6 +65,15 @@ pub use device::{GPU_TIMESTAMPS_ENV, OPTIONAL_FEATURES, features_to_request, req
 pub use env::{
     DEFAULT_PHYSICAL_EV100, EV100_UNITY, EnvUniforms, STYL_TO_NITS, ev100_to_exposure, gradient_sky_sh,
     sun_disc_radiance,
+};
+pub use env_map::{
+    EnvironmentMap, ExtractedSun, GRADIENT_SKY_NITS_PER_LUX, PreparedEnvironment, load_environment_hdr,
+    write_environment_hdr,
+};
+#[doc(hidden)]
+pub use environment::{
+    ENV_ALPHA_PER_TEXEL, ENV_GGX_LEVELS, ENV_MAP_HEIGHT, ENV_MAP_MIPS, ENV_MAP_WIDTH, ENV_PREFILTER_SAMPLES,
+    ENV_STORE_TARGET, EnvMapTexture, EnvPrefilter, SUN_REBUILD_ANGLE, SkyFrameInfo, env_sampler,
 };
 pub use manifold_upscale::UpscaleTimestamps;
 pub use manifold_upscale::{ActiveUpscaler, GpuVendor, QualityPreset, UpscaleMode};

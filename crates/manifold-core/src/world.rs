@@ -413,6 +413,76 @@ fn is_default_sun_angular_radius(v: &f32) -> bool {
     *v == default_sun_angular_radius()
 }
 
+fn is_default_sky_model(v: &SkyModel) -> bool {
+    *v == SkyModel::default()
+}
+
+fn default_map_intensity() -> f32 {
+    1.0
+}
+
+fn is_default_map_intensity(v: &f32) -> bool {
+    *v == default_map_intensity()
+}
+
+fn default_turbidity() -> f32 {
+    2.0
+}
+
+fn is_default_turbidity(v: &f32) -> bool {
+    *v == default_turbidity()
+}
+
+fn default_ground_albedo() -> [f32; 3] {
+    [0.3, 0.3, 0.3]
+}
+
+fn is_default_ground_albedo(v: &[f32; 3]) -> bool {
+    *v == default_ground_albedo()
+}
+
+fn is_default_height_fog(v: &HeightFog) -> bool {
+    *v == HeightFog::default()
+}
+
+/// Which sky the physical shading model uses (ignored in stylised mode).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkyModel {
+    /// Today's zenith/horizon gradient with its sun halos, as a map (no clouds in physical mode).
+    #[default]
+    Gradient,
+    /// Physical atmosphere: sky and sun colour from the sun's elevation, turbidity, and ground.
+    Physical,
+    /// The environment map set with `Renderer::set_environment_map` (falls back to Gradient,
+    /// warned once, when none is set).
+    Map,
+}
+
+/// Physical-mode fog shape and colour (stylised mode ignores it). Density is
+/// `FrameScene::fog_density` (per cell) at `base_height`; it falls by a factor `e` every
+/// `1 / falloff` cells above it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HeightFog {
+    /// Per cell of height; `0` = uniform fog (default).
+    pub falloff: f32,
+    /// Root-frame `z` (cells) where the density is `fog_density` (default `0`).
+    pub base_height: f32,
+    /// Henyey-Greenstein `g` of an extra sun glow in the fog; `0` = no extra sun term (default).
+    pub phase_g: f32,
+    /// Largest opacity the fog reaches (`0..=1`, default `1`).
+    pub max_opacity: f32,
+    /// Linear in-scatter albedo; tints the sky light the fog scatters (default `[1, 1, 1]`).
+    pub albedo: [f32; 3],
+}
+
+impl Default for HeightFog {
+    fn default() -> Self {
+        Self { falloff: 0.0, base_height: 0.0, phase_g: 0.0, max_opacity: 1.0, albedo: [1.0, 1.0, 1.0] }
+    }
+}
+
 /// Outdoor directional sun and sky dome lighting configuration (active when any cell uses `mat::SKY`).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SkySettings {
@@ -430,6 +500,24 @@ pub struct SkySettings {
     /// Angular radius of the sun disc in radians (physical shading only; default 0.00465, the real sun).
     #[serde(default = "default_sun_angular_radius", skip_serializing_if = "is_default_sun_angular_radius")]
     pub sun_angular_radius: f32,
+    /// Physical mode only: which sky model (`Gradient` = today's).
+    #[serde(default, skip_serializing_if = "is_default_sky_model")]
+    pub model: SkyModel,
+    /// Physical `Map` model: counter-clockwise turn of the map about +z, radians.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub map_yaw: f32,
+    /// Physical `Map` model: cd/m2 per unit of the map file's values.
+    #[serde(default = "default_map_intensity", skip_serializing_if = "is_default_map_intensity")]
+    pub map_intensity: f32,
+    /// Physical sky: haze (Preetham turbidity, 1 = no aerosol, 2 = clear, 6 = hazy).
+    #[serde(default = "default_turbidity", skip_serializing_if = "is_default_turbidity")]
+    pub turbidity: f32,
+    /// Physical `Gradient` and `Physical` models: linear albedo of the ground below the horizon.
+    #[serde(default = "default_ground_albedo", skip_serializing_if = "is_default_ground_albedo")]
+    pub ground_albedo: [f32; 3],
+    /// Physical mode: fog shape and colour.
+    #[serde(default, skip_serializing_if = "is_default_height_fog")]
+    pub height_fog: HeightFog,
 }
 
 impl Default for SkySettings {
@@ -443,7 +531,49 @@ impl Default for SkySettings {
             sun_intensity: 2.6,
             sun_illuminance_lux: default_sun_illuminance_lux(),
             sun_angular_radius: default_sun_angular_radius(),
+            model: SkyModel::Gradient,
+            map_yaw: 0.0,
+            map_intensity: default_map_intensity(),
+            turbidity: default_turbidity(),
+            ground_albedo: default_ground_albedo(),
+            height_fog: HeightFog::default(),
         }
+    }
+}
+
+/// Unit direction towards the sun in the root frame (`+z` up) for `latitude_deg` (north positive),
+/// `day_of_year` (`1` = 1 January, fractional allowed), `hour` (local solar time, `12` = solar
+/// noon), and `north_yaw` (radians: north is the root `+y` axis turned counter-clockwise by this
+/// angle; east is north turned clockwise by 90 deg).
+///
+/// Uses Spencer's (1971) solar declination formula without equation of time or atmospheric
+/// refraction (error under ~1 deg). Non-finite inputs return [`SkySettings::default`]'s `sun_dir`.
+pub fn sun_from_time(latitude_deg: f32, day_of_year: f32, hour: f32, north_yaw: f32) -> [f32; 3] {
+    if !latitude_deg.is_finite() || !day_of_year.is_finite() || !hour.is_finite() || !north_yaw.is_finite() {
+        return SkySettings::default().sun_dir;
+    }
+    let g = std::f64::consts::TAU * (f64::from(day_of_year) - 1.0 + (f64::from(hour) - 12.0) / 24.0) / 365.0;
+    let delta = 0.006918 - 0.399912 * g.cos() + 0.070257 * g.sin() - 0.006758 * (2.0 * g).cos()
+        + 0.000907 * (2.0 * g).sin()
+        - 0.002697 * (3.0 * g).cos()
+        + 0.00148 * (3.0 * g).sin();
+    let h = (f64::from(hour) - 12.0) * std::f64::consts::PI / 12.0;
+    let phi = f64::from(latitude_deg).clamp(-90.0, 90.0).to_radians();
+
+    let e = -delta.cos() * h.sin();
+    let n = delta.sin() * phi.cos() - delta.cos() * phi.sin() * h.cos();
+    let u = delta.sin() * phi.sin() + delta.cos() * phi.cos() * h.cos();
+
+    let ny = f64::from(north_yaw);
+    let (sny, cny) = ny.sin_cos();
+    let x = e * cny - n * sny;
+    let y = e * sny + n * cny;
+    let z = u;
+    let len = (x * x + y * y + z * z).sqrt();
+    if len > 1.0e-12 && len.is_finite() {
+        [(x / len) as f32, (y / len) as f32, (z / len) as f32]
+    } else {
+        SkySettings::default().sun_dir
     }
 }
 
