@@ -266,6 +266,9 @@ fn sunlit_floor_is_albedo_over_pi() {
         r.upload_material_overrides(&ctx.device, &ctx.queue, &reg);
         let sky = SkySettings {
             enabled: true,
+            zenith_color: [0.0; 3],
+            horizon_color: [0.0; 3],
+            sun_intensity: 0.0,
             sun_dir,
             sun_color: [1.0, 1.0, 1.0],
             sun_illuminance_lux: lux,

@@ -498,7 +498,9 @@ fn slot_escapes_and_limits() {
     });
     let wc_rep = r_wc.read_walk_cost(&ctx.device, &ctx.queue);
 
-    // Same corridor with fog_density = 0.05: escape pixels' spec must be strictly larger and finite.
+    // Same corridor with fog_density = 0.05: under physical height fog (R23), indoor fog
+    // (`openness = 0`) only absorbs (no sky in-scatter), so indoor SURF_MISS escapes stay dark
+    // and finite while long reflected hits along the corridor are attenuated by transmittance.
     let _ = render_frames(&ctx, &mut r, 4, |reset| FrameScene {
         world: Some(&world),
         camera: cam,
@@ -513,7 +515,7 @@ fn slot_escapes_and_limits() {
     let mut clear_esc_lum = 0.0f64;
     let mut fog_esc_lum = 0.0f64;
     for &i in &escape_indices {
-        assert!(lt_fog.spec[i][0..3].iter().all(|v| v.is_finite()), "fog spec px {i} non-finite");
+        assert!(lt_fog.spec[i][0..3].iter().all(|v| v.is_finite() && *v >= 0.0), "fog spec px {i} invalid");
         clear_esc_lum += f64::from(phys_luminance([lt_clear.spec[i][0], lt_clear.spec[i][1], lt_clear.spec[i][2]]));
         fog_esc_lum += f64::from(phys_luminance([lt_fog.spec[i][0], lt_fog.spec[i][1], lt_fog.spec[i][2]]));
     }
@@ -521,9 +523,26 @@ fn slot_escapes_and_limits() {
         clear_esc_lum /= escape_indices.len() as f64;
         fog_esc_lum /= escape_indices.len() as f64;
     }
+    let mut clear_hit_lum = 0.0f64;
+    let mut fog_hit_lum = 0.0f64;
+    let mut hit_cnt = 0usize;
+    for (i, gs) in g.samples.iter().enumerate() {
+        let d = lt_clear.spec[i][3];
+        if gs.surf == GBufferSample::SURF_FLOOR && (2.0..31.5).contains(&d) {
+            clear_hit_lum += f64::from(phys_luminance([lt_clear.spec[i][0], lt_clear.spec[i][1], lt_clear.spec[i][2]]));
+            fog_hit_lum += f64::from(phys_luminance([lt_fog.spec[i][0], lt_fog.spec[i][1], lt_fog.spec[i][2]]));
+            hit_cnt += 1;
+        }
+    }
+    if hit_cnt > 0 {
+        clear_hit_lum /= hit_cnt as f64;
+        fog_hit_lum /= hit_cnt as f64;
+    }
 
     eprintln!(
-        "R7a test 4 (escapes): floor={floor_cnt}, escapes={} ({:.1}%), cut5={:.4}, clear_esc_spec={clear_esc_lum:.6}, fog_esc_spec={fog_esc_lum:.6}",
+        "R7a test 4 (escapes): floor={floor_cnt}, escapes={} ({:.1}%), cut5={:.4}, \
+         clear_esc_spec={clear_esc_lum:.6}, fog_esc_spec={fog_esc_lum:.6}, \
+         hit_cnt={hit_cnt}, clear_hit_spec={clear_hit_lum:.6}, fog_hit_spec={fog_hit_lum:.6}",
         escape_indices.len(),
         esc_frac * 100.0,
         wc_rep.jobs_cut_short[5],
@@ -531,8 +550,12 @@ fn slot_escapes_and_limits() {
     assert!(esc_frac >= 0.05, "too few 32-cell floor escapes: {:.2}% < 5%", esc_frac * 100.0);
     assert!(wc_rep.jobs_cut_short[5] < 0.05, "job 5 cut ratio {:.4} >= 0.05", wc_rep.jobs_cut_short[5]);
     assert!(
-        fog_esc_lum > clear_esc_lum * 2.0 + 1.0e-5,
-        "fogged escape spec {fog_esc_lum:.6} did not rise substantially over fogless clear {clear_esc_lum:.6}"
+        fog_esc_lum <= clear_esc_lum + 1.0e-4,
+        "indoor fogged escape spec {fog_esc_lum:.6} should stay dark (clear {clear_esc_lum:.6})"
+    );
+    assert!(
+        hit_cnt > 0 && fog_hit_lum < clear_hit_lum * 0.90,
+        "indoor fog should attenuate corridor reflected hits (clear={clear_hit_lum:.6}, fog={fog_hit_lum:.6})"
     );
 }
 
