@@ -70,6 +70,8 @@ const DN_ANTILAG_REL: f32 = 0.1;
 const DN_ANTILAG_RESET_RATIO: f32 = 3.0;
 const DN_SPEC_GLASS_LEN: f32 = 2.0;
 const DN_SPEC_INVALID_BELOW: f32 = -1.5;
+const DN_SPEC_ROUGH_SIGMA: f32 = 0.1;
+const DN_SPEC_FULL_ROUGH: f32 = 0.7;
 
 fn dn_finite(x: f32) -> bool {
   return (bitcast<u32>(x) & 0x7F800000u) != 0x7F800000u;
@@ -97,6 +99,11 @@ fn dn_aux_class(a: f32) -> u32 {
 
 fn dn_spec_max_len(rough: f32) -> f32 {
   return mix(dn.spec.x, dn.spec.y, clamp((rough - 0.1) / 0.7, 0.0, 1.0));
+}
+
+fn dn_spec_max_step(rough: f32) -> f32 {
+  let min_r = dn.filter2.x;
+  return 1.0 + 3.0 * clamp((rough - min_r) / max(DN_SPEC_FULL_ROUGH - min_r, 1.0e-4), 0.0, 1.0);
 }
 
 fn dn_oct_encode(n: vec3<f32>) -> vec2<f32> {
@@ -440,6 +447,14 @@ struct DnCaptureOut {
 @fragment
 fn fs_dn_capture(@builtin(position) frag: vec4<f32>) -> DnCaptureOut {
   let ip = vec2<i32>(frag.xy);
+  var out: DnCaptureOut;
+  if (dn.flags.w == 2u) {
+    out.reproj = textureLoad(t_albedo_rough, ip, 0);
+    out.raw_diff = textureLoad(t_aux, ip, 0);
+    out.raw_spec = textureLoad(t_sun_term, ip, 0);
+    return out;
+  }
+
   let s = dn_current_surface(ip);
   let r = dn_reproject(ip, s, s.x);
 
@@ -450,7 +465,6 @@ fn fs_dn_capture(@builtin(position) frag: vec4<f32>) -> DnCaptureOut {
   let w_sum = select(0.0, dot(r.w, vec4<f32>(1.0)), r.ok);
   let mask_f = select(0.0, f32(r.mask), r.ok);
 
-  var out: DnCaptureOut;
   out.reproj = vec4<f32>(r.prev_px, w_sum, mask_f);
   out.raw_diff = vec4<f32>(raw_diff.rgb, sun_term.a);
   out.raw_spec = raw_spec;
@@ -787,6 +801,7 @@ fn dn_atrous_core(ip: vec2<i32>) -> DnAtrousResult {
   let nsp = dn_unpack_oct8(kp.y);
   let tp = dn_unpack_f16(kp.z);
   let vmp = (kp.w & 2u) != 0u;
+  let rp = f32((kp.w >> 8u) & 255u) / 255.0;
   let xp = dn_frame.cam_pos_tan.xyz + dn_primary_dir(vec2<f32>(ip) + vec2<f32>(0.5)) * tp;
   let fp = dn_footprint(tp);
 
@@ -795,6 +810,9 @@ fn dn_atrous_core(ip: vec2<i32>) -> DnAtrousResult {
   let lenp = in_d_p.a;
   let lp = dot(dp, DN_LUMA);
   let sp_in = textureLoad(t_in_spec, ip, 0);
+  let lsp = dot(sp_in.rgb, DN_LUMA);
+  let spec_min_r = dn.filter2.x;
+  let filter_spec = rp >= spec_min_r && f32(step) <= dn_spec_max_step(rp);
 
   var mp = vec4<f32>(0.0, 0.0, -1.0, 0.0);
   var vp = in_d_p.a;
@@ -823,6 +841,8 @@ fn dn_atrous_core(ip: vec2<i32>) -> DnAtrousResult {
   var sum_gl2 = 0.0;
   var sum_gv = 0.0;
   var sum_gv2 = 0.0;
+  var sum_s_delta = vec3<f32>(0.0);
+  var sum_ws = 0.0;
 
   for (var oy: i32 = -1; oy <= 1; oy = oy + 1) {
     let hy = select(0.25, 0.5, (oy == 0));
@@ -866,6 +886,22 @@ fn dn_atrous_core(ip: vec2<i32>) -> DnAtrousResult {
       t_valid[idx] = true;
       t_geom_w[idx] = gw;
 
+      if (filter_spec) {
+        let rq = f32((kq.w >> 8u) & 255u) / 255.0;
+        if (rq >= spec_min_r) {
+          var sq = sp_in.rgb;
+          if (!is_center) {
+            sq = textureLoad(t_in_spec, q, 0).rgb;
+          }
+          let lsq = dot(sq, DN_LUMA);
+          let w_r = exp(-abs(rq - rp) / DN_SPEC_ROUGH_SIGMA);
+          let w_ls = exp(-abs(lsq - lsp) / (dn.filter2.z * max(max(lsq, lsp), 1.0e-4)));
+          let ws = gw * w_r * w_ls;
+          sum_s_delta = sum_s_delta + ws * (sq - sp_in.rgb);
+          sum_ws = sum_ws + ws;
+        }
+      }
+
       var dq_raw = in_d_p;
       if (!is_center) {
         dq_raw = textureLoad(t_in_diff, q, 0);
@@ -881,8 +917,12 @@ fn dn_atrous_core(ip: vec2<i32>) -> DnAtrousResult {
         }
         t_vis[idx] = mq.z;
         if (dq_raw.a >= dn.filter2.w) {
-          t_var_l[idx] = max(mq.y - mq.x * mq.x, 0.0);
-          t_var_v[idx] = select(0.0, max(mq.w - mq.z * mq.z, 0.0), (mq.z >= 0.0));
+          // Subtract the f16 (10-bit mantissa) cancellation bound for E[L^2] - E[L]^2 so
+          // zero-noise surfaces do not get a ~3% spurious standard deviation from f16 rounding.
+          let f16_floor_l = 2.0e-3 * mq.x * mq.x;
+          let f16_floor_v = 2.0e-3 * mq.z * mq.z;
+          t_var_l[idx] = max(mq.y - mq.x * mq.x - f16_floor_l, 0.0);
+          t_var_v[idx] = select(0.0, max(mq.w - mq.z * mq.z - f16_floor_v, 0.0), (mq.z >= 0.0));
         } else {
           t_short[idx] = true;
           t_var_l[idx] = 0.0;
@@ -985,7 +1025,12 @@ fn dn_atrous_core(ip: vec2<i32>) -> DnAtrousResult {
   let out_var_v = select(min(sum_wv2_v / max(sum_wv * sum_wv, 1.0e-12), DN_F16_MAX), 0.0, (sum_wv <= 0.0));
 
   res.diff = vec4<f32>(out_d_rgb, out_d_a);
-  res.spec = sp_in;
+  if (filter_spec) {
+    let out_s_rgb = clamp(sp_in.rgb + sum_s_delta / max(sum_ws, 1.0e-6), vec3<f32>(0.0), vec3<f32>(DN_F16_MAX));
+    res.spec = vec4<f32>(out_s_rgb, sp_in.a);
+  } else {
+    res.spec = sp_in;
+  }
   res.var_lv = vec2<f32>(out_var_l, out_var_v);
   res.feedback = vec4<f32>(out_d_rgb, lenp);
   return res;

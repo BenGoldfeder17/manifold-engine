@@ -698,7 +698,7 @@ fn atrous_rules_on_synthetic_texels() {
         hist: [t.diff_max_len, t.moments_alpha_min, t.antilag_k, t.antilag_len],
         spec: [t.spec_len_smooth, t.spec_len_rough, t.virtual_max_rough, t.spec_antilag_k],
         filter: [t.sigma_luminance, t.normal_power, t.shading_normal_power, t.plane_sigma_px],
-        filter2: [0.0, t.sigma_visibility, 0.0, t.short_history_len],
+        filter2: [t.spec_min_rough, t.sigma_visibility, t.sigma_spec_rel, t.short_history_len],
     };
     let dn_buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("test-atrous-params"),
@@ -823,4 +823,224 @@ fn atrous_rules_on_synthetic_texels() {
     let (d, _, _, fb) = run_first(&keys_vm, &diff_spike, &base_spec, &mom_var);
     assert_eq!(d[0], 1.0, "view-model neighbour leaked: {d:?}");
     assert_eq!(fb, [1.0, 1.0, 1.0, 10.0], "feedback length preserved: {fb:?}");
+}
+
+#[test]
+fn atrous_specular_rules_on_synthetic_texels() {
+    let Some(ctx) = physical_context_or_skip("r10b atrous_specular_rules_on_synthetic_texels") else {
+        return;
+    };
+    let mut module = DenoiseModule::new(&ctx.device, &ctx.queue);
+    let _ = module.create_pipelines(&ctx.device);
+
+    // 5x5 flat wall at x = 2.0 facing -X, static camera at (0, 0, 1) looking +X.
+    // Every pixel's hit distance t is computed on the exact plane x = 2.0 so w_plane == 1.
+    let tan_half = 0.5f32;
+    let frame = TestDnFrame {
+        cam_pos_tan: [0.0, 0.0, 1.0, tan_half],
+        cam_fwd_aspect: [1.0, 0.0, 0.0, 1.0],
+        cam_right_jx: [0.0, -1.0, 0.0, 0.0],
+        cam_up_jy: [0.0, 0.0, 1.0, 0.0],
+        prev_pos_tan: [0.0, 0.0, 1.0, tan_half],
+        prev_fwd_aspect: [1.0, 0.0, 0.0, 1.0],
+        prev_right: [0.0, -1.0, 0.0, 0.0],
+        prev_up_valid: [0.0, 0.0, 1.0, 1.0],
+        res_info: [5.0, 5.0, 5.0, 5.0],
+        counts: [0, 1, 0, 0],
+        mode_flags: [2, 0, 1, 0],
+    };
+    let frame_buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("test-spec-atrous-frame"),
+        size: size_of::<TestDnFrame>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    ctx.queue.write_buffer(&frame_buf, 0, bytemuck::bytes_of(&frame));
+
+    let t = DenoiseTuning::default();
+    let dn_u = DenoiseUniforms {
+        sizes: [5.0, 5.0, 5.0, 5.0],
+        flags: [3, 0, 0, 0],
+        prev_own_pos_tan: frame.prev_pos_tan,
+        prev_own_fwd_aspect: frame.prev_fwd_aspect,
+        prev_own_right: frame.prev_right,
+        prev_own_up: [frame.prev_up_valid[0], frame.prev_up_valid[1], frame.prev_up_valid[2], 0.0],
+        hist: [t.diff_max_len, t.moments_alpha_min, t.antilag_k, t.antilag_len],
+        spec: [t.spec_len_smooth, t.spec_len_rough, t.virtual_max_rough, t.spec_antilag_k],
+        filter: [t.sigma_luminance, t.normal_power, t.shading_normal_power, t.plane_sigma_px],
+        filter2: [t.spec_min_rough, t.sigma_visibility, t.sigma_spec_rel, t.short_history_len],
+    };
+    let dn_buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("test-spec-atrous-params"),
+        size: size_of::<DenoiseUniforms>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    ctx.queue.write_buffer(&dn_buf, 0, bytemuck::bytes_of(&dn_u));
+
+    let out_usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
+    let out_diff = TexView::new_2d(&ctx.device, "sa-out-diff", 5, 5, wgpu::TextureFormat::Rgba16Float, out_usage);
+    let out_spec = TexView::new_2d(&ctx.device, "sa-out-spec", 5, 5, wgpu::TextureFormat::Rgba16Float, out_usage);
+    let out_var = TexView::new_2d(&ctx.device, "sa-out-var", 5, 5, wgpu::TextureFormat::Rg16Float, out_usage);
+    let out_fb = TexView::new_2d(&ctx.device, "sa-out-fb", 5, 5, wgpu::TextureFormat::Rgba16Float, out_usage);
+
+    let plane_t = |x: usize, y: usize| -> f32 {
+        let ndc_x = ((x as f32 + 0.5) / 5.0) * 2.0 - 1.0;
+        let ndc_y = 1.0 - ((y as f32 + 0.5) / 5.0) * 2.0;
+        let dx = 1.0f32;
+        let dy = -ndc_x * tan_half;
+        let dz = ndc_y * tan_half;
+        2.0 * (dx * dx + dy * dy + dz * dz).sqrt()
+    };
+
+    let n_face = [-1.0, 0.0, 0.0];
+    let make_grid_keys = |rough: f32| -> [[u16; 4]; 25] {
+        let mut keys = [[0u16; 4]; 25];
+        for y in 0..5 {
+            for x in 0..5 {
+                keys[y * 5 + x] = make_key(n_face, n_face, plane_t(x, y), true, false, rough);
+            }
+        }
+        keys
+    };
+
+    let base_diff = [[1.0, 1.0, 1.0, 10.0]; 25];
+    let base_mom = [[1.0, 1.0, 1.0, 1.0]; 25];
+
+    let run_pass = |iter_idx: usize, keys: &[[u16; 4]; 25], in_spec: &[[f32; 4]; 25]| -> [f32; 4] {
+        let (_kt, kv) = upload_2d(
+            &ctx.device,
+            &ctx.queue,
+            "sa-key",
+            (5, 5),
+            wgpu::TextureFormat::Rgba16Uint,
+            &encode_rgba16u(keys),
+            8,
+        );
+        let (_dt, dv) = upload_2d(
+            &ctx.device,
+            &ctx.queue,
+            "sa-diff",
+            (5, 5),
+            wgpu::TextureFormat::Rgba16Float,
+            &encode_rgba16f(&base_diff),
+            8,
+        );
+        let (_st, sv) = upload_2d(
+            &ctx.device,
+            &ctx.queue,
+            "sa-spec",
+            (5, 5),
+            wgpu::TextureFormat::Rgba16Float,
+            &encode_rgba16f(in_spec),
+            8,
+        );
+        let (_mt, mv) = upload_2d(
+            &ctx.device,
+            &ctx.queue,
+            "sa-mom",
+            (5, 5),
+            wgpu::TextureFormat::Rgba16Float,
+            &encode_rgba16f(&base_mom),
+            8,
+        );
+        let bind = AtrousViews {
+            frame_uniforms: &frame_buf,
+            denoise_uniforms: &dn_buf,
+            pass_uniform: &module.pipelines.as_ref().unwrap().pass_bufs[iter_idx],
+            key: &kv,
+            in_diff: &dv,
+            in_spec: &sv,
+            in_var: &mv,
+            moments: &mv,
+        };
+        let mut enc = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("test-sa-enc") });
+        if iter_idx == 0 {
+            module.encode_atrous_first(
+                &ctx.device,
+                &mut enc,
+                &bind,
+                [&out_diff.view, &out_spec.view, &out_var.view, &out_fb.view],
+                (5, 5),
+            );
+        } else {
+            module.encode_atrous(
+                &ctx.device,
+                &mut enc,
+                "test-sa-later",
+                &bind,
+                [&out_diff.view, &out_spec.view, &out_var.view],
+                (5, 5),
+            );
+        }
+        ctx.queue.submit([enc.finish()]);
+        let s = decode_rgba16f(&read_texture(&ctx.device, &ctx.queue, &out_spec.tex, 5, 5, 8));
+        s[12] // centre pixel (2, 2)
+    };
+
+    // 1. Centre roughness 0.2 -> specular output equals input bit for bit despite bright neighbours.
+    let mut keys_smooth = make_grid_keys(0.8);
+    keys_smooth[12] = make_key(n_face, n_face, plane_t(2, 2), true, false, 0.2);
+    let mut spec_bright_n = [[100.0, 50.0, 25.0, 8.0]; 25];
+    spec_bright_n[12] = [0.3125, 0.625, 1.25, 4.0];
+    let s1 = run_pass(0, &keys_smooth, &spec_bright_n);
+    for ch in 0..4 {
+        assert_eq!(s1[ch].to_bits(), spec_bright_n[12][ch].to_bits(), "smooth rough 0.2 ch {ch} changed: {s1:?}");
+    }
+
+    // 2. Centre 0.8 with one tap at roughness 0.1 (bright 100) -> that tap gets weight 0.
+    let mut keys_mix = make_grid_keys(0.8);
+    keys_mix[7] = make_key(n_face, n_face, plane_t(2, 1), true, false, 0.1);
+    let mut spec_one_smooth = [[1.0, 1.0, 1.0, 8.0]; 25];
+    spec_one_smooth[7] = [100.0, 100.0, 100.0, 8.0];
+    let s2 = run_pass(0, &keys_mix, &spec_one_smooth);
+    assert_eq!(s2, [1.0, 1.0, 1.0, 8.0], "smooth tap 0.1 leaked into rough 0.8: {s2:?}");
+
+    // 3. Centre 0.35 at step 2 (iter 1) -> passed through bit for bit (dn_spec_max_step(0.35) = 1.375);
+    //    at step 1 (iter 0) it IS filtered.
+    let keys_mid = make_grid_keys(0.35);
+    let mut spec_step = [[2.0, 2.0, 2.0, 8.0]; 25];
+    spec_step[12] = [1.0, 1.0, 1.0, 6.0];
+    let s3_step2 = run_pass(1, &keys_mid, &spec_step);
+    for ch in 0..4 {
+        assert_eq!(
+            s3_step2[ch].to_bits(),
+            spec_step[12][ch].to_bits(),
+            "rough 0.35 at step 2 should pass through: {s3_step2:?}"
+        );
+    }
+    let s3_step1 = run_pass(0, &keys_mid, &spec_step);
+    assert!(s3_step1[0] > 1.2 && s3_step1[3] == 6.0, "rough 0.35 at step 1 should filter: {s3_step1:?}");
+
+    // 4. Centre 0.8, all taps 0.8 with equal luminance -> output == input bit for bit.
+    let keys_rough = make_grid_keys(0.8);
+    let spec_eq = [[0.75, 0.5, 0.25, 12.0]; 25];
+    let s4 = run_pass(0, &keys_rough, &spec_eq);
+    for ch in 0..4 {
+        assert_eq!(s4[ch].to_bits(), spec_eq[12][ch].to_bits(), "uniform rough 0.8 ch {ch}: {s4:?}");
+    }
+
+    // 5. Relative luminance stop: single active neighbour (2, 1) with specular 10x brighter than centre
+    //    gets weight ~ exp(-1.8) of a matching tap (strictly < exp(-1.8) at > 10x).
+    let mut keys_pair = [[0u16; 4]; 25];
+    keys_pair[12] = make_key(n_face, n_face, plane_t(2, 2), true, false, 0.8);
+    keys_pair[7] = make_key(n_face, n_face, plane_t(2, 1), true, false, 0.8);
+    let mut spec_10x = [[1.0, 1.0, 1.0, 8.0]; 25];
+    spec_10x[7] = [10.0, 10.0, 10.0, 8.0];
+    let s5 = run_pass(0, &keys_pair, &spec_10x);
+    // out = 1 + w * 9 / (0.25 + w) => w = 0.25 * (out - 1) / (10 - out); matching tap w_match = 0.125.
+    let rel_w_10x = 2.0 * (s5[0] - 1.0) / (10.0 - s5[0]);
+    let exp_m18 = (-1.8f32).exp();
+    assert!(
+        rel_w_10x <= exp_m18 + 2.0e-3 && rel_w_10x > 0.12,
+        "10x brighter specular tap relative weight {rel_w_10x:.5} expected ~exp(-1.8)={exp_m18:.5}"
+    );
+    let mut spec_11x = spec_10x;
+    spec_11x[7] = [11.0, 11.0, 11.0, 8.0];
+    let s5b = run_pass(0, &keys_pair, &spec_11x);
+    let rel_w_11x = 2.0 * (s5b[0] - 1.0) / (11.0 - s5b[0]);
+    assert!(
+        rel_w_11x < exp_m18,
+        "11x brighter specular tap relative weight {rel_w_11x:.5} must be < exp(-1.8)={exp_m18:.5}"
+    );
 }

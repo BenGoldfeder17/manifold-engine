@@ -59,6 +59,10 @@ pub struct DenoiseTuning {
     pub plane_sigma_px: f32,
     /// Below this history length the variance is estimated spatially and boosted. Default: 4.0.
     pub short_history_len: f32,
+    /// Specular is filtered only at and above this roughness, and only with taps at or above it. 0.3.
+    pub spec_min_rough: f32,
+    /// Relative luminance stop of the specular filter (fraction of the brighter tap). 0.5.
+    pub sigma_spec_rel: f32,
 }
 
 impl Default for DenoiseTuning {
@@ -79,6 +83,8 @@ impl Default for DenoiseTuning {
             shading_normal_power: 16.0,
             plane_sigma_px: 1.0,
             short_history_len: 4.0,
+            spec_min_rough: 0.3,
+            sigma_spec_rel: 0.5,
         }
     }
 }
@@ -100,7 +106,7 @@ pub(super) struct DenoiseUniforms {
     /// x = bit 0: previous G-buffer valid; bit 1: history textures valid;
     /// y = previous-camera source (0 = `RenderUniforms`, 1 = `prev_own_*`);
     /// z = 1 when the previous frame's camera was mirrored;
-    /// w = capture mode (0 = off, 1 = reprojection + raw).
+    /// w = capture mode (0 = off, 1 = reprojection + raw, 2 = composition inputs).
     pub flags: [u32; 4],
     /// Previous camera in its own chart: xyz = `Camera::pos`, w = tan(fov_y / 2).
     pub prev_own_pos_tan: [f32; 4],
@@ -116,7 +122,7 @@ pub(super) struct DenoiseUniforms {
     pub spec: [f32; 4],
     /// Spatial filter parameters: `[sigma_luminance, normal_power, shading_normal_power, plane_sigma_px]`.
     pub filter: [f32; 4],
-    /// Additional spatial filter parameters: `[0, sigma_visibility, 0, short_history_len]`.
+    /// Additional spatial filter parameters: `[spec_min_rough, sigma_visibility, sigma_spec_rel, short_history_len]`.
     pub filter2: [f32; 4],
 }
 
@@ -368,6 +374,8 @@ pub(crate) struct DenoiseModule {
     targets: Option<DenoiseTargets>,
     last: Option<LastFrame>,
     capture: bool,
+    capture_composition: bool,
+    last_capture_mode: u32,
     pipelines: Option<DenoisePipelines>,
     choice: ResolveChoice,
     tuning: DenoiseTuning,
@@ -383,6 +391,8 @@ impl DenoiseModule {
             targets: None,
             last: None,
             capture: false,
+            capture_composition: false,
+            last_capture_mode: 0,
             pipelines: None,
             choice: ResolveChoice::default(),
             tuning: DenoiseTuning::default(),
@@ -610,10 +620,12 @@ impl DenoiseModule {
         };
 
         let flags_x = u32::from(history_allowed) | (u32::from(history_valid) << 1);
+        let capture_mode = if self.capture { if self.capture_composition { 2u32 } else { 1u32 } } else { 0u32 };
+        self.last_capture_mode = capture_mode;
         let t = self.tuning;
         let uniforms = DenoiseUniforms {
             sizes: [rw as f32, rh as f32, prev_rw as f32, prev_rh as f32],
-            flags: [flags_x, cam_source, prev_mir, u32::from(self.capture)],
+            flags: [flags_x, cam_source, prev_mir, capture_mode],
             prev_own_pos_tan,
             prev_own_fwd_aspect,
             prev_own_right,
@@ -621,7 +633,7 @@ impl DenoiseModule {
             hist: [t.diff_max_len, t.moments_alpha_min, t.antilag_k, t.antilag_len],
             spec: [t.spec_len_smooth, t.spec_len_rough, t.virtual_max_rough, t.spec_antilag_k],
             filter: [t.sigma_luminance, t.normal_power, t.shading_normal_power, t.plane_sigma_px],
-            filter2: [0.0, t.sigma_visibility, 0.0, t.short_history_len],
+            filter2: [t.spec_min_rough, t.sigma_visibility, t.sigma_spec_rel, t.short_history_len],
         };
         let pipelines = self.pipelines.as_ref().unwrap();
         ctx.queue.write_buffer(&pipelines.uniforms_buf, 0, bytemuck::bytes_of(&uniforms));
@@ -1110,6 +1122,12 @@ pub struct DenoiseReadback {
     pub filtered_spec: Option<Vec<[f32; 4]>>,
     /// x = diffuse luminance variance, y = visibility variance, after the last iteration.
     pub variance: Option<Vec<[f32; 2]>>,
+    /// Capture-composition mode: the light pass's albedo (sRGB-encoded rgb) and roughness (a).
+    pub albedo_rough: Option<Vec<[f32; 4]>>,
+    /// Capture-composition mode: `aux` (rgb = emission and other unfiltered radiance; a = flags).
+    pub aux: Option<Vec<[f32; 4]>>,
+    /// Capture-composition mode: `sun_term` (rgb = unshadowed sun radiance; a = raw visibility).
+    pub sun_term: Option<Vec<[f32; 4]>>,
 }
 
 fn decode_rgba32f(raw: &[u8]) -> Vec<[f32; 4]> {
@@ -1138,6 +1156,13 @@ impl Renderer {
         if !on && let Some(t) = self.denoise.targets.as_mut() {
             t.capture = None;
         }
+    }
+
+    /// While capture is on, capture the physical composition's inputs (albedo/roughness, aux, sun
+    /// term) instead of the reprojection and raw signals. Tests only.
+    #[doc(hidden)]
+    pub fn set_denoise_capture_composition(&mut self, on: bool) {
+        self.denoise.capture_composition = on;
     }
 
     /// Update the physical denoiser's runtime tuning parameters, clamping out-of-range values and
@@ -1181,6 +1206,9 @@ impl Renderer {
             sanitize_tuning_f32("plane_sigma_px", tuning.plane_sigma_px, cur.plane_sigma_px, 1.0e-4, 1000.0);
         let short_history_len =
             sanitize_tuning_f32("short_history_len", tuning.short_history_len, cur.short_history_len, 1.0e-4, 1000.0);
+        let spec_min_rough = sanitize_tuning_f32("spec_min_rough", tuning.spec_min_rough, cur.spec_min_rough, 0.0, 1.0);
+        let sigma_spec_rel =
+            sanitize_tuning_f32("sigma_spec_rel", tuning.sigma_spec_rel, cur.sigma_spec_rel, 1.0e-4, 10.0);
         self.denoise.tuning = DenoiseTuning {
             diff_max_len,
             moments_alpha_min,
@@ -1197,6 +1225,8 @@ impl Renderer {
             shading_normal_power,
             plane_sigma_px,
             short_history_len,
+            spec_min_rough,
+            sigma_spec_rel,
         };
     }
 
@@ -1216,13 +1246,24 @@ impl Renderer {
         let targets = self.denoise.targets.as_ref()?;
         let last = self.denoise.last?;
         let (w, h) = (last.render_size.0.max(1), last.render_size.1.max(1));
-        let (reprojection, raw_diff, raw_spec) = match targets.capture.as_ref() {
-            Some(c) => (
+        let (reprojection, raw_diff, raw_spec, albedo_rough, aux, sun_term) = match targets.capture.as_ref() {
+            Some(c) if self.denoise.last_capture_mode == 1 => (
+                Some(decode_rgba32f(&read_texture(device, queue, &c.reproj.tex, w, h, 16))),
+                Some(decode_rgba16f(&read_texture(device, queue, &c.raw_diff.tex, w, h, 8))),
+                Some(decode_rgba16f(&read_texture(device, queue, &c.raw_spec.tex, w, h, 8))),
+                None,
+                None,
+                None,
+            ),
+            Some(c) if self.denoise.last_capture_mode == 2 => (
+                None,
+                None,
+                None,
                 Some(decode_rgba32f(&read_texture(device, queue, &c.reproj.tex, w, h, 16))),
                 Some(decode_rgba16f(&read_texture(device, queue, &c.raw_diff.tex, w, h, 8))),
                 Some(decode_rgba16f(&read_texture(device, queue, &c.raw_spec.tex, w, h, 8))),
             ),
-            None => (None, None, None),
+            _ => (None, None, None, None, None, None),
         };
         let (history_diff, moments, history_spec, filtered_diff, filtered_spec, variance) =
             if self.denoise.hist_frame == Some(last.frame_index) {
@@ -1257,6 +1298,9 @@ impl Renderer {
             filtered_diff,
             filtered_spec,
             variance,
+            albedo_rough,
+            aux,
+            sun_term,
         })
     }
 }
