@@ -441,6 +441,10 @@ fn is_default_ground_albedo(v: &[f32; 3]) -> bool {
     *v == default_ground_albedo()
 }
 
+fn is_default_height_fog(v: &HeightFog) -> bool {
+    *v == HeightFog::default()
+}
+
 /// Which sky the physical shading model uses (ignored in stylised mode).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -453,6 +457,30 @@ pub enum SkyModel {
     /// The environment map set with `Renderer::set_environment_map` (falls back to Gradient,
     /// warned once, when none is set).
     Map,
+}
+
+/// Physical-mode fog shape and colour (stylised mode ignores it). Density is
+/// `FrameScene::fog_density` (per cell) at `base_height`; it falls by a factor `e` every
+/// `1 / falloff` cells above it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HeightFog {
+    /// Per cell of height; `0` = uniform fog (default).
+    pub falloff: f32,
+    /// Root-frame `z` (cells) where the density is `fog_density` (default `0`).
+    pub base_height: f32,
+    /// Henyey-Greenstein `g` of an extra sun glow in the fog; `0` = no extra sun term (default).
+    pub phase_g: f32,
+    /// Largest opacity the fog reaches (`0..=1`, default `1`).
+    pub max_opacity: f32,
+    /// Linear in-scatter albedo; tints the sky light the fog scatters (default `[1, 1, 1]`).
+    pub albedo: [f32; 3],
+}
+
+impl Default for HeightFog {
+    fn default() -> Self {
+        Self { falloff: 0.0, base_height: 0.0, phase_g: 0.0, max_opacity: 1.0, albedo: [1.0, 1.0, 1.0] }
+    }
 }
 
 /// Outdoor directional sun and sky dome lighting configuration (active when any cell uses `mat::SKY`).
@@ -487,6 +515,9 @@ pub struct SkySettings {
     /// Physical `Gradient` and `Physical` models: linear albedo of the ground below the horizon.
     #[serde(default = "default_ground_albedo", skip_serializing_if = "is_default_ground_albedo")]
     pub ground_albedo: [f32; 3],
+    /// Physical mode: fog shape and colour.
+    #[serde(default, skip_serializing_if = "is_default_height_fog")]
+    pub height_fog: HeightFog,
 }
 
 impl Default for SkySettings {
@@ -505,6 +536,7 @@ impl Default for SkySettings {
             map_intensity: default_map_intensity(),
             turbidity: default_turbidity(),
             ground_albedo: default_ground_albedo(),
+            height_fog: HeightFog::default(),
         }
     }
 }

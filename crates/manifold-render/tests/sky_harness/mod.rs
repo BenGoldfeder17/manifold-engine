@@ -383,9 +383,9 @@ pub fn smooth_test_map(w: u32, h: u32) -> EnvironmentMap {
             let up = (d[2] * 0.5 + 0.5).clamp(0.0, 1.0);
             let az_r = (0.5 + 0.5 * d[0]).clamp(0.0, 1.0);
             let az_g = (0.5 + 0.5 * d[1]).clamp(0.0, 1.0);
-            let r = 20.0 + 1800.0 * az_r * (0.2 + 0.8 * (1.0 - up * 0.5));
-            let g = 30.0 + 2400.0 * az_g * (0.3 + 0.7 * up);
-            let b = 50.0 + 4200.0 * up * up + 400.0 * (1.0 - az_r);
+            let r = 120.0 + 1800.0 * az_r * (0.2 + 0.8 * (1.0 - up * 0.5));
+            let g = 150.0 + 2400.0 * az_g * (0.3 + 0.7 * up);
+            let b = 200.0 + 4200.0 * up * up + 400.0 * (1.0 - az_r);
             texels.push([r, g, b]);
         }
     }

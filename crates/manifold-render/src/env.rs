@@ -4,7 +4,7 @@
 use crate::{FrameScene, RenderConfig};
 use bytemuck::{Pod, Zeroable};
 use manifold_core::view::ExposureMode;
-use manifold_core::world::SkySettings;
+use manifold_core::world::{HeightFog, SkySettings};
 
 /// EV100 used in physical mode when [`ExposureMode::Fixed`] is configured.
 pub const DEFAULT_PHYSICAL_EV100: f32 = 9.0;
@@ -365,17 +365,55 @@ fn sky_block(sky: &SkySettings, cached: Option<&[[f32; 4]; 9]>, notes: &mut EnvN
     gradient_sky_sh(&clean)
 }
 
-fn fog_block(scene: &FrameScene<'_>, notes: &mut EnvNotes) -> ([f32; 4], [f32; 4]) {
+fn fog_block(scene: &FrameScene<'_>, physical: bool, notes: &mut EnvNotes) -> ([f32; 4], [f32; 4]) {
     let def = FrameScene::default();
-    let fog_srgb = sanitize_rgb(scene.fog_color, def.fog_color, notes);
-    let fog_lin = srgb_to_lin(fog_srgb);
-    let density = if scene.fog_density.is_finite() {
+    let density_raw = if scene.fog_density.is_finite() {
         scene.fog_density
     } else {
         notes.bad_input = true;
         def.fog_density
     };
-    ([fog_lin[0], fog_lin[1], fog_lin[2], density], [0.0; 4])
+    if !physical {
+        let fog_srgb = sanitize_rgb(scene.fog_color, def.fog_color, notes);
+        let fog_lin = srgb_to_lin(fog_srgb);
+        return ([fog_lin[0], fog_lin[1], fog_lin[2], density_raw], [0.0; 4]);
+    }
+    let hf = scene.sky.height_fog;
+    let hf_def = HeightFog::default();
+    let mut albedo = [0.0f32; 3];
+    for ch in 0..3 {
+        if hf.albedo[ch].is_finite() {
+            albedo[ch] = hf.albedo[ch].clamp(0.0, 1.0);
+        } else {
+            notes.bad_input = true;
+            albedo[ch] = hf_def.albedo[ch];
+        }
+    }
+    let falloff = if hf.falloff.is_finite() {
+        hf.falloff.max(0.0)
+    } else {
+        notes.bad_input = true;
+        hf_def.falloff
+    };
+    let base_height = if hf.base_height.is_finite() {
+        hf.base_height
+    } else {
+        notes.bad_input = true;
+        hf_def.base_height
+    };
+    let phase_g = if hf.phase_g.is_finite() {
+        hf.phase_g.clamp(-0.95, 0.95)
+    } else {
+        notes.bad_input = true;
+        hf_def.phase_g
+    };
+    let max_opacity = if hf.max_opacity.is_finite() {
+        hf.max_opacity.clamp(0.0, 1.0)
+    } else {
+        notes.bad_input = true;
+        hf_def.max_opacity
+    };
+    ([albedo[0], albedo[1], albedo[2], density_raw.max(0.0)], [falloff, base_height, phase_g, max_opacity])
 }
 
 fn range_block() -> [f32; 4] {
@@ -424,7 +462,7 @@ pub fn build_env_uniforms_with(
     let exposure = exposure_block(scene, physical, prev_exposure, notes);
     let (sun_dir_radius, sun_radiance) = sun_block(&scene.sky, notes);
     let sky_sh = sky_block(&scene.sky, sky_sh, notes);
-    let (fog, fog_height) = fog_block(scene, notes);
+    let (fog, fog_height) = fog_block(scene, physical, notes);
     let ranges = range_block();
     let (probe, probe_grid) = probe_block(physical);
     let flags = mode_block(scene, physical, config);

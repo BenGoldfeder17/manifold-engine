@@ -1,33 +1,118 @@
-// Physical fog colour, attenuation, and open-sky openness (stage-0 exponential port reading
-// sanitized `env.fog` and `env.sun_dir_radius`; R23 replaces fog_apply/fog_colour).
+// Physical fog: sky-tinted in-scattering, closed-form exponential height profile, open-sky
+// openness, and optional Henyey-Greenstein sun glow.
+// Included by physical light, resolve, and probe modules; references only `env`, `cells`,
+// `sky_radiance`, `sky_irradiance_sh`, and prelude symbols (`Cell`, `cell_ceil_mat`, `MAT_SKY`, `PI`).
 
-fn fog_colour(dir_root: vec3<f32>) -> vec3<f32> {
-  var fog_col = env.fog.rgb;
-  if ((u.mode_flags.w & 2u) != 0u) {
-    let sun_mu = max(dot(dir_root, env.sun_dir_radius.xyz), 0.0);
-    let scatter = pow(sun_mu, 6.0) * 0.25 * u.sky_zenith.w;
-    fog_col = mix(fog_col, srgb_to_lin(u.sky_horizon.rgb) * 0.45, 0.45)
-      + srgb_to_lin(u.sun_color.rgb) * (scatter * 0.22);
+// Trilinear blend between mip 0 and mip 1 (~0.4 deg blur): softens high-frequency HDRI noise
+// without pulling dark below-horizon ground into the horizon cusp.
+const FOG_SKY_LEVEL: f32 = 0.5;
+const FOG_MAX_T: f32 = 1.0e4;
+const FOG_EXP_LIMIT: f32 = 80.0;
+const FOG_EXP_SAFE_HIGH: f32 = 40.0;
+
+// 1 when `cell` is under open sky (its ceiling is `MAT_SKY`), else 0; 0 for an invalid index.
+fn fog_cell_open(cell: u32) -> f32 {
+  if (cell >= arrayLength(&cells)) {
+    return 0.0;
   }
-  return max(fog_col, vec3<f32>(0.0));
+  return select(0.0, 1.0, (cell_ceil_mat(cells[cell]) == MAT_SKY));
 }
 
+// Openness of a ray between two cells: sky light reaches the fog if either end is under open sky.
+fn fog_openness(from_cell: u32, to_cell: u32) -> f32 {
+  return max(fog_cell_open(from_cell), fog_cell_open(to_cell));
+}
+
+// Optical depth of the fog along a straight ray from height `z0` with unit-direction z component
+// `dz` over `t` cells: closed form of the exponential height profile.
+fn fog_optical_depth(z0: f32, dz: f32, t: f32) -> f32 {
+  let density = max(env.fog.w, 0.0);
+  if (!(density > 0.0) || !(t > 0.0)) {
+    return 0.0;
+  }
+  let tc = min(t, FOG_MAX_T);
+  let falloff = max(env.fog_height.x, 0.0);
+  if (falloff <= 0.0) {
+    return min(density * tc, FOG_EXP_LIMIT);
+  }
+  let a_raw = -falloff * (z0 - env.fog_height.y);
+  let k = falloff * dz * tc;
+  if (abs(k) <= 1.0e-3) {
+    let e0 = exp(clamp(a_raw, -FOG_EXP_LIMIT, FOG_EXP_SAFE_HIGH));
+    let g = 1.0 - 0.5 * k + k * k / 6.0;
+    return min(density * e0 * tc * g, FOG_EXP_LIMIT);
+  }
+  let b_raw = a_raw - k;
+  if (min(a_raw, b_raw) > FOG_EXP_SAFE_HIGH) {
+    return min(density * tc * exp(FOG_EXP_SAFE_HIGH), FOG_EXP_LIMIT);
+  }
+  let ea = exp(clamp(a_raw, -FOG_EXP_LIMIT, FOG_EXP_SAFE_HIGH));
+  let eb = exp(clamp(b_raw, -FOG_EXP_LIMIT, FOG_EXP_SAFE_HIGH));
+  return min(density * max((ea - eb) / (falloff * dz), 0.0), FOG_EXP_LIMIT);
+}
+
+// Sun illuminance per channel at normal incidence (lux): the disc radiance's colour scaled to
+// `sun_radiance.w`.
+fn fog_sun_lux_rgb() -> vec3<f32> {
+  let c = max(env.sun_radiance.rgb, vec3<f32>(0.0));
+  let y = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+  return c * (max(env.sun_radiance.w, 0.0) / max(y, 1.0e-6));
+}
+
+// In-scattered radiance (cd/m2) of fully opaque fog under open sky along unit direction `d`:
+// the sky at or above the horizon in that azimuth, optional sun glow, tinted by fog albedo.
+fn fog_inscatter(d: vec3<f32>) -> vec3<f32> {
+  var ins = vec3<f32>(0.0);
+  let hz = max(d.z, 0.0);
+  if (dot(d.xy, d.xy) < 1.0e-8 && hz <= 0.0) {
+    ins = sky_irradiance_sh(vec3<f32>(0.0, 0.0, 1.0)) / PI;
+  } else {
+    ins = sky_radiance(vec3<f32>(d.xy, hz), FOG_SKY_LEVEL);
+  }
+  let gg = env.fog_height.z;
+  if (gg != 0.0 && env.sun_radiance.w > 0.0) {
+    let e_sun = fog_sun_lux_rgb();
+    let s_len2 = dot(env.sun_dir_radius.xyz, env.sun_dir_radius.xyz);
+    if (s_len2 > 1.0e-12) {
+      let s_dir = env.sun_dir_radius.xyz * inverseSqrt(s_len2);
+      let den = max(1.0 + gg * gg - 2.0 * gg * dot(d, s_dir), 1.0e-4);
+      ins = ins + e_sun * ((1.0 - gg * gg) / (4.0 * PI * den * sqrt(den)));
+    }
+  }
+  return ins * max(env.fog.rgb, vec3<f32>(0.0));
+}
+
+// The colour of a ray fully lost in fog under open sky (used by primary and secondary misses).
+fn fog_colour(dir_root: vec3<f32>) -> vec3<f32> {
+  let len2 = dot(dir_root, dir_root);
+  if (!(len2 > 1.0e-12)) {
+    return vec3<f32>(0.0);
+  }
+  return fog_inscatter(dir_root * inverseSqrt(len2));
+}
+
+// Apply physical height fog to absolute `lit` (cd/m2) along `dir_root` over `t` cells starting
+// at root height `cam_z` with sky openness in [0, 1]. Returns `lit` unchanged when density == 0.
 fn fog_apply(lit: vec3<f32>, dir_root: vec3<f32>, t: f32, cam_z: f32, openness: f32) -> vec3<f32> {
-  let density = env.fog.w;
-  if (density <= 0.0) {
+  if (!(t > 0.0)) {
     return lit;
   }
-  let fog_f = clamp(1.0 - exp(-t * density), 0.0, 1.0);
-  return mix(lit, fog_colour(dir_root), fog_f);
-}
-
-fn fog_openness(from_cell: u32, to_cell: u32) -> f32 {
-  let n = arrayLength(&cells);
-  if (from_cell < n && cell_ceil_mat(cells[from_cell]) == MAT_SKY) {
-    return 1.0;
+  let len2 = dot(dir_root, dir_root);
+  if (!(len2 > 1.0e-12)) {
+    return lit;
   }
-  if (to_cell < n && cell_ceil_mat(cells[to_cell]) == MAT_SKY) {
-    return 1.0;
+  let d = dir_root * inverseSqrt(len2);
+  let z0 = select(0.0, cam_z, (cam_z == cam_z));
+  let tau = fog_optical_depth(z0, d.z, t);
+  let max_op = select(1.0, clamp(env.fog_height.w, 0.0, 1.0), (env.fog_height.w > 0.0));
+  let opacity = min(1.0 - exp(-min(tau, FOG_EXP_LIMIT)), max_op);
+  if (!(opacity > 0.0)) {
+    return lit;
   }
-  return 0.0;
+  let open = clamp(select(0.0, openness, (openness == openness)), 0.0, 1.0);
+  var ins = vec3<f32>(0.0);
+  if (open > 0.0) {
+    ins = fog_inscatter(d) * open;
+  }
+  return lit * (1.0 - opacity) + ins * opacity;
 }
