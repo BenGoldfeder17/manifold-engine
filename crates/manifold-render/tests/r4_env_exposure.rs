@@ -271,6 +271,7 @@ fn pre_exposure_scales_physical_targets() {
             output_size: LOOK_SIZE,
             debug_view: DebugView::None,
             shading: ShadingModel::Physical,
+            denoise: manifold_render::Denoise::Raw,
             ..RenderConfig::default()
         };
 
