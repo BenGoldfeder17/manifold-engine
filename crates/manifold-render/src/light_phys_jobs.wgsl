@@ -247,8 +247,76 @@ fn end_job(pp: ptr<function, PhysPixel>, outcome: u32) {
       (*pp).slot_b.state = SLOT_UNKNOWN;
       (*pp).indirect_valid = false;
     }
+  } else if (j == JOB_SUN_A) {
+    if (outcome == PHYS_OUTCOME_LIT) {
+      (*pp).slot_a.sun_vis = 1.0;
+    } else if (outcome == PHYS_OUTCOME_SHADOWED) {
+      (*pp).slot_a.sun_vis = 0.0;
+    } else if (outcome == PHYS_OUTCOME_CUT) {
+      (*pp).slot_a.sun_vis = -1.0;
+    }
+  } else if (j == JOB_SUN_B) {
+    if (outcome == PHYS_OUTCOME_LIT) {
+      (*pp).slot_b.sun_vis = 1.0;
+    } else if (outcome == PHYS_OUTCOME_SHADOWED) {
+      (*pp).slot_b.sun_vis = 0.0;
+    } else if (outcome == PHYS_OUTCOME_CUT) {
+      (*pp).slot_b.sun_vis = -1.0;
+    }
   }
   (*pp).job = JOB_NONE;
+}
+
+fn phys_start_slot_sun(
+  pp: ptr<function, PhysPixel>,
+  is_a: bool,
+  jid: u32,
+  dim: u32,
+  r_cell: ptr<function, u32>,
+  r_o: ptr<function, vec3<f32>>,
+  r_d: ptr<function, vec3<f32>>,
+  r_tmax: ptr<function, f32>,
+  r_mirrored: ptr<function, bool>,
+) -> bool {
+  let st = select(pending_state((*pp).slot_b), pending_state((*pp).slot_a), is_a);
+  if (st != SLOT_HIT) {
+    return false;
+  }
+  if (!sun_enabled()) {
+    if (is_a) { (*pp).slot_a.sun_vis = 0.0; } else { (*pp).slot_b.sun_vis = 0.0; }
+    return false;
+  }
+  let sn = select((*pp).slot_b.n, (*pp).slot_a.n, is_a);
+  let sdir_hit = select((*pp).slot_b.dir, (*pp).slot_a.dir, is_a);
+  let smir = select((*pp).slot_b.mirrored, (*pp).slot_a.mirrored, is_a);
+  let sc = vec2<u32>(smir & 1u, (smir >> 1u) & 3u);
+  let slot_m = sc.x != 0u;
+  let n_f = select(sn, -sn, (dot(sn, sdir_hit) > 0.0));
+  let s_dir = dir_root_to_chart(sun_root(), sc.y, slot_m);
+  if (s_dir.z <= 0.01 || dot(n_f, s_dir) <= 0.0) {
+    if (is_a) { (*pp).slot_a.sun_vis = 0.0; } else { (*pp).slot_b.sun_vis = 0.0; }
+    return false;
+  }
+  let d = sun_disc_dir(s_dir, env.sun_dir_radius.w, phys_rand2(pp, dim));
+  if (dot(d, n_f) <= 0.001) {
+    if (is_a) { (*pp).slot_a.sun_vis = 0.0; } else { (*pp).slot_b.sun_vis = 0.0; }
+    return false;
+  }
+  let spos = select((*pp).slot_b.pos, (*pp).slot_a.pos, is_a);
+  let scell = select((*pp).slot_b.cell, (*pp).slot_a.cell, is_a);
+  if (is_a) { (*pp).slot_a.sun_vis = -1.0; } else { (*pp).slot_b.sun_vis = -1.0; }
+  (*pp).shadow_tp = vec3<f32>(1.0);
+  (*pp).job = jid;
+  let cap = min(CAP_SLOT_SUN, sun_cap(scell, spos, d));
+  (*pp).iters = (cap & 0xFFFFu) << 16u;
+  *r_cell = scell;
+  *r_o = spos + n_f * SUN_RAY_EPS;
+  *r_d = d;
+  *r_tmax = env.ranges.z;
+  *r_mirrored = slot_m;
+  (*pp).ray_basis = chart_basis(sc.y, slot_m != (*pp).start_mirrored);
+  (*pp).ray_mirrored = slot_m;
+  return true;
 }
 
 fn phys_start_job(
@@ -273,6 +341,19 @@ fn phys_start_job(
       if (cls == SURFACE_CLASS_THIN_GLASS || cls == SURFACE_CLASS_SOLID_GLASS) {
         jid = JOB_TRANSMIT;
       }
+    }
+
+    if (jid == JOB_SUN_A) {
+      if (phys_start_slot_sun(pp, true, jid, 5u, r_cell, r_o, r_d, r_tmax, r_mirrored)) {
+        return true;
+      }
+      continue;
+    }
+    if (jid == JOB_SUN_B) {
+      if (phys_start_slot_sun(pp, false, jid, 6u, r_cell, r_o, r_d, r_tmax, r_mirrored)) {
+        return true;
+      }
+      continue;
     }
 
     var started = false;
@@ -341,7 +422,7 @@ fn phys_start_job(
           (*pp).refl_bounces = 0u;
           *r_o = h.pos + h.geom_n * 0.005;
           *r_d = refl_d;
-          *r_tmax = 32.0;
+          *r_tmax = env.ranges.y;
           started = true;
         }
       }
@@ -352,7 +433,7 @@ fn phys_start_job(
         if (dot(gi_d, h.geom_n) > 0.001) {
           *r_o = h.pos + h.geom_n * 0.006;
           *r_d = gi_d;
-          *r_tmax = 12.0;
+          *r_tmax = env.ranges.y;
           started = true;
         }
       }
@@ -408,7 +489,7 @@ fn phys_resolve_step(
 ) -> u32 {
   let j = (*pp).job;
   if (phys_job_is_shadow(j)) {
-    if (j == JOB_SUN) {
+    if (j == JOB_SUN || j == JOB_SUN_A || j == JOB_SUN_B) {
       let res = sun_shadow_step(step, *r_t, r_tmax, r_cell);
       if (res == 1) {
         end_job(pp, PHYS_OUTCOME_LIT);
@@ -446,6 +527,8 @@ fn phys_resolve_step(
           return PHYS_STEP_CONTINUE;
         }
       }
+      let spread = select(0.5, max((*pp).s.rough * (*pp).s.rough, 0.002), (j == JOB_REFLECT));
+      let cone = (*pp).h.tex_footprint + spread * sec_t;
       var slot: PendingHit;
       slot.pos = sec_pos;
       slot.t = sec_t;
@@ -453,10 +536,10 @@ fn phys_resolve_step(
       slot.cell = r_cell;
       slot.dir = *r_d;
       slot.surf = step.surf;
-      slot.throughput = select(vec3<f32>(1.0), (*pp).refl_tp, j == JOB_REFLECT);
+      slot.throughput = select(vec3<f32>(1.0), (*pp).refl_tp, (j == JOB_REFLECT));
       slot.index = step.index;
       slot.extra = step.extra;
-      slot.state = select(SLOT_HIT, SLOT_ESCAPED, step.surf == SURF_SKY);
+      slot.state = pack_pending_state(select(SLOT_HIT, SLOT_ESCAPED, (step.surf == SURF_SKY)), cone);
       slot.mirrored = pack_pending_chart(
         (*pp).ray_mirrored,
         chart_code((*pp).ray_basis, (*pp).ray_mirrored, (*pp).start_mirrored),
@@ -471,18 +554,20 @@ fn phys_resolve_step(
       end_job(pp, PHYS_OUTCOME_HIT);
       return PHYS_STEP_DONE;
     }
-    if ((*r_t + step.t_exit) > r_tmax || r_steps >= 24u) {
+    if ((*r_t + step.t_exit) > r_tmax) {
+      let spread = select(0.5, max((*pp).s.rough * (*pp).s.rough, 0.002), (j == JOB_REFLECT));
+      let cone = (*pp).h.tex_footprint + spread * r_tmax;
       var slot: PendingHit;
-      slot.pos = *r_o + *r_d * min(step.t_exit, max(r_tmax - *r_t, 0.0));
+      slot.pos = *r_o + *r_d * max(r_tmax - *r_t, 0.0);
       slot.t = r_tmax;
       slot.n = vec3<f32>(0.0, 0.0, 1.0);
       slot.cell = r_cell;
       slot.dir = *r_d;
-      slot.surf = SURF_MISS;
-      slot.throughput = select(vec3<f32>(1.0), (*pp).refl_tp, j == JOB_REFLECT);
+      slot.surf = select(SURF_MISS, SURF_SKY, sun_runout_lit(r_cell));
+      slot.throughput = select(vec3<f32>(1.0), (*pp).refl_tp, (j == JOB_REFLECT));
       slot.index = 0u;
       slot.extra = 0u;
-      slot.state = SLOT_ESCAPED;
+      slot.state = pack_pending_state(SLOT_ESCAPED, cone);
       slot.mirrored = pack_pending_chart(
         (*pp).ray_mirrored,
         chart_code((*pp).ray_basis, (*pp).ray_mirrored, (*pp).start_mirrored),
@@ -495,6 +580,11 @@ fn phys_resolve_step(
         (*pp).slot_b = slot;
       }
       end_job(pp, PHYS_OUTCOME_ESCAPED);
+      return PHYS_STEP_DONE;
+    }
+    if (r_steps >= 64u) {
+      if (WALK_COST) { walk_cost_counts.cut = walk_cost_counts.cut | (1u << j); }
+      end_job(pp, PHYS_OUTCOME_CUT);
       return PHYS_STEP_DONE;
     }
   }
@@ -519,6 +609,24 @@ fn phys_resolve_step(
   return PHYS_STEP_ADVANCE;
 }
 
+// True when `hit` is an emitter this pixel's local-light jobs sample (a lit panel counts only if
+// it is one of the primary cell's usable luminaires).
+fn emitter_sampled_here(pp: ptr<function, PhysPixel>, hit: PendingHit) -> bool {
+  if (!hit_is_sampled_emitter(hit)) {
+    return false;
+  }
+  if (hit.surf != SURF_CEIL) {
+    return true;
+  }
+  let pc = cells[(*pp).h.cell];
+  for (var k: u32 = 0u; k < u32(LIGHTS_PER_CELL); k = k + 1u) {
+    if (luminaire_usable(pc, k) && pc.light_src[k] == hit.cell) {
+      return true;
+    }
+  }
+  return false;
+}
+
 fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
   if ((*pp).job != JOB_NONE) {
     end_job(pp, PHYS_OUTCOME_CUT);
@@ -531,9 +639,13 @@ fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
     if (k == 0u) {
       slot = (*pp).slot_a;
     }
-    let want = slot.state == SLOT_HIT || (slot.state == SLOT_ESCAPED && (k == 0u || slot.surf == SURF_SKY));
-    if (want) {
-      let rad = shade_secondary(slot, no_light, 1.0, false);
+    let st = pending_state(slot);
+    if (st == SLOT_HIT || st == SLOT_ESCAPED) {
+      var excl = emitter_sampled_here(pp, slot);
+      if (k == 0u) {
+        excl = excl && (*pp).mat.rough >= EMITTER_SPEC_SPLIT;
+      }
+      let rad = shade_secondary(slot, no_light, 1.0, excl);
       if (k == 0u) {
         (*pp).spec = (*pp).spec + firefly_clamp(rad * slot.throughput, p);
       } else {

@@ -318,8 +318,64 @@ fn images_identical_with_meshes() {
             });
             let g_all = r_all.read_gbuffer(&ctx.device, &ctx.queue).unwrap();
 
-            assert_eq!(rgba_run, rgba_all, "yard {shading:?} {quality:?} RGBA8 mismatch");
             assert_eq!(g_run.samples, g_all.samples, "yard {shading:?} {quality:?} G-buffer mismatch");
+            if shading == ShadingModel::Physical && quality == RayQuality::Ultra {
+                // At Physical Ultra, `env.ranges.y = 32` GI rays (R7a) can hit `CAP_SLOT_B` in the
+                // slower `scan_all` walk while finishing cleanly under `cell_runs`. Every traced
+                // pixel where neither walk was cut short must still match bit-for-bit, and
+                // `cell_runs` must cut no more rays than `scan_all`.
+                let res_run = manifold_render::test_support::read_resolved_linear(&ctx, &r);
+                let res_all = manifold_render::test_support::read_resolved_linear(&ctx, &r_all);
+                let mut wc_cfg = cfg;
+                wc_cfg.debug_view = DebugView::WalkCost;
+                let mut w1 = renderer_for(&ctx, wc_cfg);
+                w1.upload_cells(&ctx.device, &ctx.queue, &cells);
+                w1.upload_mesh_assets(&ctx.device, &ctx.queue, &reg);
+                let _ = render_frames(&ctx, &mut w1, 1, |reset| FrameScene {
+                    world: Some(&world),
+                    camera: cam,
+                    meshes: Some(&frame),
+                    sky: world.meta.sky,
+                    fog_density: 0.0,
+                    post,
+                    reset_history: reset,
+                    ..FrameScene::default()
+                });
+                let wc_run = w1.read_walk_cost_pixels(&ctx.device, &ctx.queue).unwrap();
+                let mut w2 = renderer_for(&ctx, wc_cfg);
+                w2.upload_cells(&ctx.device, &ctx.queue, &cells);
+                w2.upload_mesh_assets(&ctx.device, &ctx.queue, &reg);
+                w2.set_cell_runs_scan_all(true);
+                let _ = render_frames(&ctx, &mut w2, 1, |reset| FrameScene {
+                    world: Some(&world),
+                    camera: cam,
+                    meshes: Some(&frame),
+                    sky: world.meta.sky,
+                    fog_density: 0.0,
+                    post,
+                    reset_history: reset,
+                    ..FrameScene::default()
+                });
+                let wc_all = w2.read_walk_cost_pixels(&ctx.device, &ctx.queue).unwrap();
+                let mut run_cuts = 0usize;
+                let mut all_cuts = 0usize;
+                for i in 0..res_run.len() {
+                    let c_run = wc_run.pixels[i].cut_short != 0;
+                    let c_all = wc_all.pixels[i].cut_short != 0;
+                    if c_run {
+                        run_cuts += 1;
+                    }
+                    if c_all {
+                        all_cuts += 1;
+                    }
+                    if !c_run && !c_all {
+                        assert_eq!(res_run[i], res_all[i], "yard Physical Ultra uncapped traced pixel {i} mismatch");
+                    }
+                }
+                assert!(run_cuts <= all_cuts, "cell_runs cut more rays ({run_cuts}) than scan_all ({all_cuts})");
+            } else {
+                assert_eq!(rgba_run, rgba_all, "yard {shading:?} {quality:?} RGBA8 mismatch");
+            }
         }
     }
 }
