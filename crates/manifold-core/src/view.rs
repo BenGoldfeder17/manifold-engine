@@ -561,6 +561,23 @@ impl ToneMapper {
     }
 }
 
+/// How bloom is made (`PostEffectsState::bloom_mode`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BloomMode {
+    /// Quarter-resolution blur of the pixels above a brightness knee, added on top
+    /// (`bloom_intensity` = amount). The engine's look before bloom modes existed.
+    #[default]
+    Legacy,
+    /// Physical shading only: every pixel scatters `bloom_intensity` (0..=1; 0.03-0.05 is lens-like)
+    /// of its light into a long-tailed blur; total light is conserved. Falls back to `Legacy` in
+    /// stylised mode.
+    Physical,
+}
+
+/// Maximum number of mip levels in the physical bloom chain.
+pub const PHYSICAL_BLOOM_LEVELS: u32 = 6;
+
 /// Colour temperature at which white balance is the identity.
 pub const WHITE_BALANCE_NEUTRAL_K: f32 = 6500.0;
 
@@ -876,6 +893,8 @@ pub struct PostEffectsState {
     #[serde(default)]
     pub exposure_mode: ExposureMode,
     pub bloom_intensity: f32,
+    #[serde(default)]
+    pub bloom_mode: BloomMode,
     pub glitch: f32,
     pub threat: f32,
     pub snow: f32,
@@ -903,6 +922,7 @@ impl Default for PostEffectsState {
             exposure: 1.0,
             exposure_mode: ExposureMode::Fixed,
             bloom_intensity: 0.18,
+            bloom_mode: BloomMode::Legacy,
             glitch: 0.0,
             threat: 0.0,
             snow: 0.0,
@@ -915,14 +935,15 @@ impl Default for PostEffectsState {
 }
 
 impl PostEffectsState {
-    /// Preset for physical shading: AgX, auto exposure, no vignette, legacy bloom off, CleanModern
-    /// profile; everything else default.
+    /// Preset for physical shading: AgX, auto exposure, physical bloom at 0.04, no vignette,
+    /// CleanModern profile; everything else default.
     pub fn photographic() -> Self {
         Self {
             tone_mapper: ToneMapper::Agx,
             exposure_mode: ExposureMode::Auto(AutoExposure::default()),
+            bloom_intensity: 0.04,
+            bloom_mode: BloomMode::Physical,
             vignette: 0.0,
-            bloom_intensity: 0.0,
             ..Self::default()
         }
     }

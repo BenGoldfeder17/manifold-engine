@@ -110,7 +110,6 @@ impl PostTracker {
         self.frame
     }
 
-    #[allow(dead_code)] // read by physical bloom hook
     pub fn post(&self) -> Option<&PostEffectsState> {
         self.post.as_ref()
     }

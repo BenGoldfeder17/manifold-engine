@@ -434,7 +434,6 @@ impl CustomPbrUniform {
 pub(crate) const POST_FLAG_DITHER: u32 = 1;
 pub(crate) const POST_FLAG_WHITE_BALANCE: u32 = 2;
 pub(crate) const POST_FLAG_AUTO_EXPOSURE: u32 = 4;
-#[allow(dead_code)] // used by physical bloom
 pub(crate) const POST_FLAG_PHYSICAL_BLOOM: u32 = 8;
 
 #[repr(C)]

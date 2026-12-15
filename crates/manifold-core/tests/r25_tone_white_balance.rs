@@ -1,5 +1,6 @@
 use manifold_core::view::{
-    PostEffectsState, PostProfile, ToneMapper, WHITE_BALANCE_NEUTRAL_K, white_balance_matrix, white_balance_source_xy,
+    BloomMode, PostEffectsState, PostProfile, ToneMapper, WHITE_BALANCE_NEUTRAL_K, white_balance_matrix,
+    white_balance_source_xy,
 };
 
 fn mul3(m: [[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
@@ -69,7 +70,8 @@ fn photographic_preset() {
     let p = PostEffectsState::photographic();
     assert_eq!(p.tone_mapper, ToneMapper::Agx);
     assert_eq!(p.vignette, 0.0);
-    assert_eq!(p.bloom_intensity, 0.0);
+    assert_eq!(p.bloom_mode, BloomMode::Physical);
+    assert_eq!(p.bloom_intensity, 0.04);
     assert_eq!(p.profile, PostProfile::CleanModern);
     assert_eq!(p.white_balance_k, WHITE_BALANCE_NEUTRAL_K);
     assert_eq!(p.white_balance_tint, 0.0);

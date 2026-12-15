@@ -205,7 +205,8 @@ fn fs_post_present(in: VsOut) -> @location(0) vec4<f32> {
 
   let bloom = textureSampleLevel(t_bloom, s_linear, uv, 0.0).rgb;
   let is_debug = u.flags.w > 0.5;
-  var lit = hdr + bloom * bloom_amt;
+  let phys_bloom = (u.tone.y & POST_FLAG_PHYSICAL_BLOOM) != 0u;
+  var lit = select(hdr + bloom * bloom_amt, mix(hdr, bloom, clamp(bloom_amt, 0.0, 1.0)), phys_bloom);
   if ((u.tone.y & POST_FLAG_WHITE_BALANCE) != 0u) {
     lit = apply_white_balance(lit, u.wb0.xyz, u.wb1.xyz, u.wb2.xyz);
   }

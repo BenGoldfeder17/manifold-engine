@@ -250,15 +250,17 @@ impl Renderer {
 
         // 15. Post uniforms write (between upscale and bloom).
         let post_exp = if phys { scene.post.exposure * self.env.last_exposure() } else { scene.post.exposure };
+        let post_physical = ctx.shading == ShadingModel::Physical;
         let post_u = post_uniforms_for(&PostFrame {
             post: &scene.post,
             output_size: out_sz,
             debug_view: self.config.debug_view,
             srgb_surface: self.target_format.is_srgb(),
-            physical: ctx.shading == ShadingModel::Physical,
+            physical: post_physical,
             frame_index: ctx.frame_index,
             exposure_scale: post_exp,
             auto_exposure: self.exposure.will_publish(),
+            physical_bloom: self.bloom.will_run_physical(&scene.post, post_physical, self.config.debug_view),
         });
         queue.write_buffer(&self.post_uniform_buf, 0, bytemuck::bytes_of(&post_u));
 
@@ -911,7 +913,7 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(upscaled) },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&ctx.targets.bloom_tex_view),
+                    resource: wgpu::BindingResource::TextureView(self.bloom.present_view(&ctx.targets.bloom_tex_view)),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
@@ -955,6 +957,7 @@ pub(crate) struct PostFrame<'a> {
     pub frame_index: u32,
     pub exposure_scale: f32,
     pub auto_exposure: bool,
+    pub physical_bloom: bool,
 }
 
 pub(crate) fn post_dither_enabled(t: ToneMapper, physical: bool, debug_view: DebugView) -> bool {
@@ -981,17 +984,22 @@ pub(crate) fn post_uniforms_for(f: &PostFrame<'_>) -> PostUniforms {
     if is_none && f.auto_exposure {
         bits |= crate::POST_FLAG_AUTO_EXPOSURE;
     }
+    if is_none && f.physical_bloom {
+        bits |= crate::POST_FLAG_PHYSICAL_BLOOM;
+    }
     let m = wb.unwrap_or([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
     let tone_code = if is_none { f.post.tone_mapper.as_u32() } else { 0 };
     let exp_w = if is_none && f.auto_exposure { f.post.exposure } else { f.exposure_scale };
+    let bloom_amt = if !is_none {
+        0.0
+    } else if f.physical_bloom {
+        f.post.bloom_intensity.clamp(0.0, 1.0)
+    } else {
+        f.post.bloom_intensity
+    };
     PostUniforms {
         size_time_exp: [f.output_size.0 as f32, f.output_size.1 as f32, f.post.time, exp_w],
-        effects: [
-            if is_none { f.post.bloom_intensity } else { 0.0 },
-            f.post.glitch,
-            f.post.threat,
-            f.post.snow,
-        ],
+        effects: [bloom_amt, f.post.glitch, f.post.threat, f.post.snow],
         flags: [
             if is_none { profile_code } else { 0.0 },
             is_srgb_surface,
@@ -1022,6 +1030,7 @@ mod post_uniform_tests {
             frame_index: 17,
             exposure_scale: 1.0,
             auto_exposure: false,
+            physical_bloom: false,
         });
         assert_eq!(u.size_time_exp, [256.0, 144.0, 0.0, 1.0]);
         assert_eq!(u.effects, [0.18, 0.0, 0.0, 0.0]);
@@ -1041,6 +1050,7 @@ mod post_uniform_tests {
             frame_index: 17,
             exposure_scale: phys_exp,
             auto_exposure: false,
+            physical_bloom: false,
         });
         assert_eq!(u_phys.size_time_exp[3].to_bits(), phys_exp.to_bits());
         assert_eq!(u_phys.tone[1] & crate::POST_FLAG_DITHER, crate::POST_FLAG_DITHER);
@@ -1075,6 +1085,7 @@ mod post_uniform_tests {
             frame_index: 3,
             exposure_scale: 1.0,
             auto_exposure: false,
+            physical_bloom: false,
         });
         assert_ne!(u.tone[1] & crate::POST_FLAG_WHITE_BALANCE, 0);
         let m = white_balance_matrix(3200.0, 0.0);
@@ -1091,6 +1102,7 @@ mod post_uniform_tests {
             frame_index: 3,
             exposure_scale: 1.0,
             auto_exposure: false,
+            physical_bloom: false,
         });
         assert_eq!(u_dbg.tone[0], 0);
         assert_eq!(u_dbg.tone[1], 0);
