@@ -186,17 +186,10 @@ pub fn ref_overrides_from_registry<'r>(
         if base == NO_MESH_TEX {
             continue;
         }
-        let b = base as usize;
-        if b.checked_add(2).is_none_or(|end| end >= reg.custom_pbr_layers.len()) {
-            warnings.push(format!(
-                "material override id {id}: base layer {base} exceeds custom_pbr_layers length {}",
-                reg.custom_pbr_layers.len()
-            ));
+        let Some((albedo, normal, orm, _class_side)) = reg.custom_pbr_layer_slices(base) else {
+            warnings.push(format!("material override id {id}: layer word 0x{base:08X} out of range"));
             continue;
-        }
-        let albedo = reg.custom_pbr_layers[b].as_slice();
-        let normal = reg.custom_pbr_layers[b + 1].as_slice();
-        let orm = reg.custom_pbr_layers[b + 2].as_slice();
+        };
         let px_count = albedo.len() / 4;
         let side = (px_count as f64).sqrt().round() as u32;
         let expected = (side as usize).saturating_mul(side as usize).saturating_mul(4);

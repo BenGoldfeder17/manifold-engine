@@ -417,16 +417,19 @@ struct RenderUniforms {
     view_player: [u32; 4],
 }
 
-/// `struct CustomPbrSlots` in `light_decl.wgsl`: base layer per material id `0..=255` (`u32::MAX` =
-/// procedural), per-slot emission (rgb linear x strength, `a = 1` when overridden), per-slot
-/// parameters, secondary parameters (`params2`), and mean surface colour/roughness (`mean`).
-struct CustomPbrSlices<'a> {
-    layers: &'a [Vec<u8>],
-    slots: &'a [u32],
-    emissive: &'a [[f32; 4]],
-    scale: &'a [f32],
+/// Cell-override region stored inside one of the three shared mesh texture array classes
+/// (`t_mesh_tex` 256, `t_mesh_tex_large` 1024, `t_mesh_tex_huge` 2048). Mesh layers occupy
+/// `[0..mesh_uploaded]`; override layers occupy `[base..base + uploaded]` with `base >= mesh_uploaded`.
+#[derive(Clone, Debug, Default)]
+struct OverridePoolState {
+    base: usize,
+    uploaded: usize,
+    layer_revs: Vec<u64>,
 }
 
+/// `struct CustomPbrSlots` in `light_decl.wgsl`: tex-layer word per material id `0..=255`
+/// (`u32::MAX` = procedural), per-slot emission (rgb linear x strength, `a = 1` when overridden),
+/// per-slot parameters, secondary parameters (`params2`), and mean surface colour/roughness (`mean`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 struct CustomPbrUniform {
@@ -794,15 +797,17 @@ pub struct Renderer {
     dyn_lights_scratch: Vec<GpuDynamicLight>,
     dropped_dyn_lights: usize,
     warned_dyn_light_cap: bool,
-    custom_pbr_tex_view: wgpu::TextureView,
     custom_pbr_slots_buf: wgpu::Buffer,
-    /// The material override array (`None` = the placeholder), its layer capacity, the
-    /// `AssetRegistry::custom_pbr_revision` it holds (`u64::MAX` = unknown: the next
-    /// [`Renderer::sync_material_overrides`] rebuilds it) and the stamp of each layer in it.
-    custom_pbr_tex: Option<wgpu::Texture>,
-    custom_pbr_capacity: u32,
+    /// Un-rebased override table last uploaded (slots hold registry-local `tex_layer` words before
+    /// adding each class's `OverridePoolState::base`), kept so mesh-array uploads after overrides
+    /// can relocate override layers and rebase `custom_pbr_slots_buf` without re-reading assets.
+    custom_pbr_uniform_local: CustomPbrUniform,
+    /// `AssetRegistry::custom_pbr_revision` held in the pool (`u64::MAX` = unknown: the next
+    /// [`Renderer::sync_material_overrides`] rebuilds it).
     custom_pbr_uploaded_rev: u64,
-    custom_pbr_uploaded_layer_revs: Vec<u64>,
+    custom_pbr_std: OverridePoolState,
+    custom_pbr_large: OverridePoolState,
+    custom_pbr_huge: OverridePoolState,
     sprite_atlas_view: wgpu::TextureView,
     decor_atlas_view: wgpu::TextureView,
     decor_rects_buf: wgpu::Buffer,
@@ -833,7 +838,8 @@ pub struct Renderer {
     denoise: denoise::DenoiseModule,
     exposure: exposure::Exposure,
     bloom: bloom::Bloom,
-    default_filtering_sampler: wgpu::Sampler,
+    /// Repeat + trilinear + 16x anisotropic sampler for physical primary surface sampling (binding 28).
+    aniso_sampler: wgpu::Sampler,
     default_texture_view: wgpu::TextureView,
     mesh_prev_buf: wgpu::Buffer,
     mesh_prev_cap: usize,
@@ -1050,14 +1056,15 @@ impl Renderer {
         let huge_tex_view = empty_huge_tex_array(device, queue);
         let dummy_dyn_lights = [GpuDynamicLight::zeroed(); MAX_GPU_DYN_LIGHTS];
         let dyn_lights_buf = create_storage_buf(device, "manifold-dyn-lights", bytemuck::cast_slice(&dummy_dyn_lights));
-        let custom_pbr_tex_view = create_mesh_tex_array(device, queue, &[]);
         let custom_pbr_slots_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("manifold-custom-pbr-slots"),
             size: std::mem::size_of::<CustomPbrUniform>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        queue.write_buffer(&custom_pbr_slots_buf, 0, bytemuck::bytes_of(&CustomPbrUniform::new(&[], &[], &[])));
+        let mut custom_pbr_uniform_local = CustomPbrUniform::new(&[], &[], &[]);
+        custom_pbr_uniform_local.mean = probes::material_means(&AssetRegistry::empty());
+        queue.write_buffer(&custom_pbr_slots_buf, 0, bytemuck::bytes_of(&custom_pbr_uniform_local));
 
         let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("manifold-post-linear"),
@@ -1089,13 +1096,14 @@ impl Renderer {
         let denoise = denoise::DenoiseModule::new(device, queue);
         let exposure = exposure::Exposure::new(device, queue);
         let bloom = bloom::Bloom::new_legacy(bloom_pipe);
-        let default_filtering_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("manifold-default-filtering-sampler"),
+        let aniso_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("manifold-aniso-sampler"),
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             address_mode_u: wgpu::AddressMode::Repeat,
             address_mode_v: wgpu::AddressMode::Repeat,
+            anisotropy_clamp: 16,
             ..Default::default()
         });
         let default_texture_view = upload_rgba_tex(device, queue, "manifold-default-texture", 1, 1, &[0u8; 4]);
@@ -1148,12 +1156,12 @@ impl Renderer {
             dyn_lights_scratch: Vec::new(),
             dropped_dyn_lights: 0,
             warned_dyn_light_cap: false,
-            custom_pbr_tex_view,
             custom_pbr_slots_buf,
-            custom_pbr_tex: None,
-            custom_pbr_capacity: 1,
+            custom_pbr_uniform_local,
             custom_pbr_uploaded_rev: u64::MAX,
-            custom_pbr_uploaded_layer_revs: Vec::new(),
+            custom_pbr_std: OverridePoolState::default(),
+            custom_pbr_large: OverridePoolState::default(),
+            custom_pbr_huge: OverridePoolState::default(),
             sprite_atlas_view,
             decor_atlas_view,
             decor_rects_buf,
@@ -1179,7 +1187,7 @@ impl Renderer {
             denoise,
             exposure,
             bloom,
-            default_filtering_sampler,
+            aniso_sampler,
             default_texture_view,
             mesh_prev_buf,
             mesh_prev_cap: 1,
@@ -1353,21 +1361,30 @@ impl Renderer {
         let (tex, layer_idx, base_size) = match manifold_assets::mesh_tex_class(word)? {
             manifold_assets::MeshTexClass::Huge => {
                 let tex = self.huge_tex.as_ref()?;
-                if idx >= self.huge_tex_uploaded {
+                let in_mesh = idx < self.huge_tex_uploaded;
+                let in_ov =
+                    idx >= self.custom_pbr_huge.base && idx < self.custom_pbr_huge.base + self.custom_pbr_huge.uploaded;
+                if !in_mesh && !in_ov {
                     return None;
                 }
                 (tex, idx as u32, self.huge_tex_size)
             }
             manifold_assets::MeshTexClass::Large => {
                 let tex = self.large_tex.as_ref()?;
-                if idx >= self.large_tex_uploaded {
+                let in_mesh = idx < self.large_tex_uploaded;
+                let in_ov = idx >= self.custom_pbr_large.base
+                    && idx < self.custom_pbr_large.base + self.custom_pbr_large.uploaded;
+                if !in_mesh && !in_ov {
                     return None;
                 }
                 (tex, idx as u32, self.large_tex_size)
             }
             manifold_assets::MeshTexClass::Standard => {
                 let tex = self.mesh_tex.as_ref()?;
-                if idx >= self.mesh_tex_uploaded {
+                let in_mesh = idx < self.mesh_tex_uploaded;
+                let in_ov =
+                    idx >= self.custom_pbr_std.base && idx < self.custom_pbr_std.base + self.custom_pbr_std.uploaded;
+                if !in_mesh && !in_ov {
                     return None;
                 }
                 (tex, idx as u32, MESH_TEX_SIZE)
@@ -1444,7 +1461,9 @@ impl Renderer {
         if keep == self.mesh_tex_uploaded {
             return;
         }
-        if keep <= self.mesh_tex_capacity
+        let ov_count = self.custom_pbr_std.uploaded;
+        let in_place_limit = if ov_count > 0 { self.custom_pbr_std.base } else { self.mesh_tex_capacity };
+        if keep <= in_place_limit
             && let Some(tex) = &self.mesh_tex
         {
             write_mipped_layers(
@@ -1460,6 +1479,59 @@ impl Renderer {
             return;
         }
         let max = device.limits().max_texture_array_layers as usize;
+        if ov_count > 0 {
+            let avail = max.saturating_sub(keep);
+            let kept_o = clamp_custom_pbr_layer_count(ov_count, avail as u32);
+            if kept_o < ov_count {
+                eprintln!(
+                    "manifold-render: warning: {keep} mesh texture layers leave room for {kept_o} of {ov_count} \
+                     256x256 override layers (limit {max}); dropped override slots use their procedural look"
+                );
+            }
+            let new_base = (keep + keep / 4).min(max.saturating_sub(kept_o)).max(keep);
+            let total_cap = (new_base + kept_o).min(max).max(1);
+            let (tex, view) =
+                create_mesh_layer_array(device, "manifold-mesh-tex-array", MESH_TEX_SIZE, total_cap as u32);
+            if let Some(old) = &self.mesh_tex
+                && (self.mesh_tex_uploaded > 0 || kept_o > 0)
+            {
+                let mut enc = device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("manifold-mesh-tex-grow") });
+                if self.mesh_tex_uploaded > 0 {
+                    copy_texture_layer_range(&mut enc, old, 0, &tex, 0, self.mesh_tex_uploaded as u32, MESH_TEX_SIZE);
+                }
+                if kept_o > 0 {
+                    copy_texture_layer_range(
+                        &mut enc,
+                        old,
+                        self.custom_pbr_std.base as u32,
+                        &tex,
+                        new_base as u32,
+                        kept_o as u32,
+                        MESH_TEX_SIZE,
+                    );
+                }
+                queue.submit([enc.finish()]);
+            }
+            write_mipped_layers(
+                queue,
+                &tex,
+                &layers[self.mesh_tex_uploaded..keep],
+                kinds_slice(kinds, self.mesh_tex_uploaded, keep),
+                self.mesh_tex_uploaded as u32,
+                MESH_TEX_SIZE,
+                self.config.shading == ShadingModel::Physical,
+            );
+            self.mesh_tex_view = view;
+            self.mesh_tex = Some(tex);
+            self.mesh_tex_capacity = total_cap;
+            self.mesh_tex_uploaded = keep;
+            self.custom_pbr_std.base = new_base;
+            self.custom_pbr_std.uploaded = kept_o;
+            self.custom_pbr_std.layer_revs.truncate(kept_o);
+            self.write_custom_pbr_uniform(queue);
+            return;
+        }
         let capacity = (keep + keep / 4).min(max).max(keep);
         if let Some(old) = &self.mesh_tex
             && self.mesh_tex_uploaded > 0
@@ -1513,10 +1585,66 @@ impl Renderer {
         kinds: &[manifold_assets::MeshLayerKind],
         capacity: usize,
     ) {
-        let (tex, view) =
-            create_mesh_layer_array(device, "manifold-mesh-tex-array", MESH_TEX_SIZE, capacity.max(1) as u32);
+        let m = layers.len();
+        let ov_count = self.custom_pbr_std.uploaded;
+        if ov_count == 0 {
+            let (tex, view) =
+                create_mesh_layer_array(device, "manifold-mesh-tex-array", MESH_TEX_SIZE, capacity.max(1) as u32);
+            let physical = self.config.shading == ShadingModel::Physical;
+            if layers.is_empty() {
+                write_mipped_layers(
+                    queue,
+                    &tex,
+                    &[vec![255u8; (MESH_TEX_SIZE * MESH_TEX_SIZE * 4) as usize]],
+                    &[],
+                    0,
+                    MESH_TEX_SIZE,
+                    physical,
+                );
+            } else {
+                write_mipped_layers(queue, &tex, layers, kinds, 0, MESH_TEX_SIZE, physical);
+            }
+            self.mesh_tex_view = view;
+            self.mesh_tex = Some(tex);
+            self.mesh_tex_capacity = capacity.max(1);
+            self.mesh_tex_uploaded = m;
+            self.custom_pbr_std.base = m;
+            return;
+        }
+        if m == 0 && self.mesh_tex_uploaded == 0 && self.custom_pbr_std.base == 0 && self.mesh_tex.is_some() {
+            return;
+        }
+        let max = device.limits().max_texture_array_layers as usize;
+        let avail = max.saturating_sub(m);
+        let kept_o = clamp_custom_pbr_layer_count(ov_count, avail as u32);
+        if kept_o < ov_count {
+            eprintln!(
+                "manifold-render: warning: {m} mesh texture layers leave room for {kept_o} of {ov_count} \
+                 256x256 override layers (limit {max}); dropped override slots use their procedural look"
+            );
+        }
+        let total_cap = capacity.max(m + kept_o).min(max).max(1);
+        let (tex, view) = create_mesh_layer_array(device, "manifold-mesh-tex-array", MESH_TEX_SIZE, total_cap as u32);
         let physical = self.config.shading == ShadingModel::Physical;
-        if layers.is_empty() {
+        if m > 0 {
+            write_mipped_layers(queue, &tex, layers, kinds, 0, MESH_TEX_SIZE, physical);
+        }
+        if kept_o > 0
+            && let Some(old) = &self.mesh_tex
+        {
+            let mut enc = device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("manifold-mesh-tex-reloc") });
+            copy_texture_layer_range(
+                &mut enc,
+                old,
+                self.custom_pbr_std.base as u32,
+                &tex,
+                m as u32,
+                kept_o as u32,
+                MESH_TEX_SIZE,
+            );
+            queue.submit([enc.finish()]);
+        } else if m == 0 && kept_o == 0 {
             write_mipped_layers(
                 queue,
                 &tex,
@@ -1526,13 +1654,15 @@ impl Renderer {
                 MESH_TEX_SIZE,
                 physical,
             );
-        } else {
-            write_mipped_layers(queue, &tex, layers, kinds, 0, MESH_TEX_SIZE, physical);
         }
         self.mesh_tex_view = view;
         self.mesh_tex = Some(tex);
-        self.mesh_tex_capacity = capacity.max(1);
-        self.mesh_tex_uploaded = layers.len();
+        self.mesh_tex_capacity = total_cap;
+        self.mesh_tex_uploaded = m;
+        self.custom_pbr_std.base = m;
+        self.custom_pbr_std.uploaded = kept_o;
+        self.custom_pbr_std.layer_revs.truncate(kept_o);
+        self.write_custom_pbr_uniform(queue);
     }
 
     /// Layers currently in the mesh texture array (uploaded, capacity).
@@ -1596,7 +1726,9 @@ impl Renderer {
             return None;
         }
         let new_kinds = kinds_slice(kinds, self.large_tex_uploaded, keep);
-        if keep <= self.large_tex_capacity
+        let ov_count = self.custom_pbr_large.uploaded;
+        let in_place_limit = if ov_count > 0 { self.custom_pbr_large.base } else { self.large_tex_capacity };
+        if keep <= in_place_limit
             && let Some(tex) = &self.large_tex
         {
             let stored = stored_large_layers(&layers[self.large_tex_uploaded..keep], new_kinds, self.large_tex_size);
@@ -1611,9 +1743,57 @@ impl Renderer {
             );
             self.large_tex_uploaded = keep;
         } else {
-            let max_large = (manifold_assets::MAX_CLASS_ARRAY_BYTES
-                / manifold_assets::MeshTexClass::Large.bytes_with_mips()) as usize;
-            let cap = max_large.min(device.limits().max_texture_array_layers as usize);
+            let cap = self.large_layer_guard(device);
+            if ov_count > 0 {
+                let size = self.large_tex_size;
+                let avail = cap.saturating_sub(keep);
+                let kept_o = clamp_custom_pbr_layer_count(ov_count, avail as u32);
+                let new_base = (keep + keep / 4).min(cap.saturating_sub(kept_o)).max(keep);
+                let total_cap = (new_base + kept_o).min(cap).max(1);
+                let (tex, view) =
+                    create_mesh_layer_array(device, "manifold-mesh-tex-large-array", size, total_cap as u32);
+                if let Some(old) = &self.large_tex
+                    && (self.large_tex_uploaded > 0 || kept_o > 0)
+                {
+                    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("manifold-mesh-tex-large-grow"),
+                    });
+                    if self.large_tex_uploaded > 0 {
+                        copy_texture_layer_range(&mut enc, old, 0, &tex, 0, self.large_tex_uploaded as u32, size);
+                    }
+                    if kept_o > 0 {
+                        copy_texture_layer_range(
+                            &mut enc,
+                            old,
+                            self.custom_pbr_large.base as u32,
+                            &tex,
+                            new_base as u32,
+                            kept_o as u32,
+                            size,
+                        );
+                    }
+                    queue.submit([enc.finish()]);
+                }
+                let stored = stored_large_layers(&layers[self.large_tex_uploaded..keep], new_kinds, size);
+                write_mipped_layers(
+                    queue,
+                    &tex,
+                    &stored,
+                    new_kinds,
+                    self.large_tex_uploaded as u32,
+                    size,
+                    self.config.shading == ShadingModel::Physical,
+                );
+                self.large_tex_view = view;
+                self.large_tex = Some(tex);
+                self.large_tex_capacity = total_cap;
+                self.large_tex_uploaded = keep;
+                self.custom_pbr_large.base = new_base;
+                self.custom_pbr_large.uploaded = kept_o;
+                self.custom_pbr_large.layer_revs.truncate(kept_o);
+                self.write_custom_pbr_uniform(queue);
+                return self.large_texture_warning(device, layers.len(), keep);
+            }
             let capacity = (keep + keep / 4).min(cap).max(keep);
             if let Some(old) = &self.large_tex
                 && self.large_tex_uploaded > 0
@@ -1661,10 +1841,14 @@ impl Renderer {
         self.large_tex_size
     }
 
-    fn large_layers_that_fit(&self, device: &wgpu::Device, requested: usize) -> usize {
+    fn large_layer_guard(&self, device: &wgpu::Device) -> usize {
         let max_large =
             (manifold_assets::MAX_CLASS_ARRAY_BYTES / manifold_assets::MeshTexClass::Large.bytes_with_mips()) as usize;
-        requested.min(max_large).min(device.limits().max_texture_array_layers as usize)
+        max_large.min(device.limits().max_texture_array_layers as usize)
+    }
+
+    fn large_layers_that_fit(&self, device: &wgpu::Device, requested: usize) -> usize {
+        requested.min(self.large_layer_guard(device))
     }
 
     fn realloc_large_textures<L: AsRef<[u8]>>(
@@ -1676,32 +1860,84 @@ impl Renderer {
         capacity: usize,
     ) {
         self.large_tex_size = large_mesh_texture_size_for(&device.limits());
-        if layers.is_empty() {
-            self.large_tex_view = empty_large_tex_array(device, queue);
-            self.large_tex = None;
-            self.large_tex_capacity = 0;
-            self.large_tex_uploaded = 0;
+        let m = layers.len();
+        let ov_count = self.custom_pbr_large.uploaded;
+        if ov_count == 0 {
+            if layers.is_empty() {
+                self.large_tex_view = empty_large_tex_array(device, queue);
+                self.large_tex = None;
+                self.large_tex_capacity = 0;
+                self.large_tex_uploaded = 0;
+                self.custom_pbr_large.base = 0;
+                return;
+            }
+            let (tex, view) = create_mesh_layer_array(
+                device,
+                "manifold-mesh-tex-large-array",
+                self.large_tex_size,
+                capacity.max(1) as u32,
+            );
+            write_mipped_layers(
+                queue,
+                &tex,
+                &stored_large_layers(layers, kinds, self.large_tex_size),
+                kinds,
+                0,
+                self.large_tex_size,
+                self.config.shading == ShadingModel::Physical,
+            );
+            self.large_tex_view = view;
+            self.large_tex = Some(tex);
+            self.large_tex_capacity = capacity.max(1);
+            self.large_tex_uploaded = m;
+            self.custom_pbr_large.base = m;
             return;
         }
-        let (tex, view) = create_mesh_layer_array(
-            device,
-            "manifold-mesh-tex-large-array",
-            self.large_tex_size,
-            capacity.max(1) as u32,
-        );
-        write_mipped_layers(
-            queue,
-            &tex,
-            &stored_large_layers(layers, kinds, self.large_tex_size),
-            kinds,
-            0,
-            self.large_tex_size,
-            self.config.shading == ShadingModel::Physical,
-        );
+        if m == 0 && self.large_tex_uploaded == 0 && self.custom_pbr_large.base == 0 && self.large_tex.is_some() {
+            return;
+        }
+        let guard = self.large_layer_guard(device);
+        let avail = guard.saturating_sub(m);
+        let kept_o = clamp_custom_pbr_layer_count(ov_count, avail as u32);
+        let total_cap = capacity.max(m + kept_o).min(guard).max(1);
+        let (tex, view) =
+            create_mesh_layer_array(device, "manifold-mesh-tex-large-array", self.large_tex_size, total_cap as u32);
+        if m > 0 {
+            write_mipped_layers(
+                queue,
+                &tex,
+                &stored_large_layers(layers, kinds, self.large_tex_size),
+                kinds,
+                0,
+                self.large_tex_size,
+                self.config.shading == ShadingModel::Physical,
+            );
+        }
+        if kept_o > 0
+            && let Some(old) = &self.large_tex
+        {
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("manifold-mesh-tex-large-reloc"),
+            });
+            copy_texture_layer_range(
+                &mut enc,
+                old,
+                self.custom_pbr_large.base as u32,
+                &tex,
+                m as u32,
+                kept_o as u32,
+                self.large_tex_size,
+            );
+            queue.submit([enc.finish()]);
+        }
         self.large_tex_view = view;
         self.large_tex = Some(tex);
-        self.large_tex_capacity = capacity.max(1);
-        self.large_tex_uploaded = layers.len();
+        self.large_tex_capacity = total_cap;
+        self.large_tex_uploaded = m;
+        self.custom_pbr_large.base = m;
+        self.custom_pbr_large.uploaded = kept_o;
+        self.custom_pbr_large.layer_revs.truncate(kept_o);
+        self.write_custom_pbr_uniform(queue);
     }
 
     fn large_texture_warning(&self, device: &wgpu::Device, requested: usize, kept: usize) -> Option<String> {
@@ -1766,7 +2002,9 @@ impl Renderer {
         }
         let new_kinds = kinds_slice(kinds, self.huge_tex_uploaded, keep);
         let mut growth_warning = None;
-        if keep <= self.huge_tex_capacity
+        let ov_count = self.custom_pbr_huge.uploaded;
+        let in_place_limit = if ov_count > 0 { self.custom_pbr_huge.base } else { self.huge_tex_capacity };
+        if keep <= in_place_limit
             && let Some(tex) = &self.huge_tex
         {
             let stored = stored_huge_layers(&layers[self.huge_tex_uploaded..keep], new_kinds, self.huge_tex_size);
@@ -1780,6 +2018,68 @@ impl Renderer {
                 self.config.shading == ShadingModel::Physical,
             );
             self.huge_tex_uploaded = keep;
+        } else if ov_count > 0 {
+            let guard = self.huge_layer_guard(device);
+            let avail = guard.saturating_sub(keep);
+            let kept_o = clamp_custom_pbr_layer_count(ov_count, avail as u32);
+            let capacity = self.huge_capacity_for(device, keep + kept_o);
+            let size = self.huge_tex_size;
+            let old_cap = self.huge_tex_capacity;
+            let copied_layers = self.huge_tex_uploaded + kept_o;
+            if copied_layers > 0 {
+                let per_layer = memory::texture_footprint(
+                    wgpu::TextureFormat::Rgba8Unorm,
+                    wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+                    wgpu::TextureDimension::D2,
+                    manifold_assets::mip_level_count(size),
+                    1,
+                );
+                let copied_mib = (copied_layers as u64 * per_layer) as f64 / (1024.0 * 1024.0);
+                growth_warning = Some(format!(
+                    "growing the 2048 mesh texture array from {old_cap} to {capacity} layers ({copied_mib:.1} MiB copied on the GPU)"
+                ));
+            }
+            let (tex, view) = create_mesh_layer_array(device, "manifold-mesh-tex-huge-array", size, capacity as u32);
+            if let Some(old) = &self.huge_tex
+                && copied_layers > 0
+            {
+                let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("manifold-mesh-tex-huge-grow"),
+                });
+                if self.huge_tex_uploaded > 0 {
+                    copy_texture_layer_range(&mut enc, old, 0, &tex, 0, self.huge_tex_uploaded as u32, size);
+                }
+                if kept_o > 0 {
+                    copy_texture_layer_range(
+                        &mut enc,
+                        old,
+                        self.custom_pbr_huge.base as u32,
+                        &tex,
+                        keep as u32,
+                        kept_o as u32,
+                        size,
+                    );
+                }
+                queue.submit([enc.finish()]);
+            }
+            let stored = stored_huge_layers(&layers[self.huge_tex_uploaded..keep], new_kinds, size);
+            write_mipped_layers(
+                queue,
+                &tex,
+                &stored,
+                new_kinds,
+                self.huge_tex_uploaded as u32,
+                size,
+                self.config.shading == ShadingModel::Physical,
+            );
+            self.huge_tex_view = view;
+            self.huge_tex = Some(tex);
+            self.huge_tex_capacity = capacity;
+            self.huge_tex_uploaded = keep;
+            self.custom_pbr_huge.base = keep;
+            self.custom_pbr_huge.uploaded = kept_o;
+            self.custom_pbr_huge.layer_revs.truncate(kept_o);
+            self.write_custom_pbr_uniform(queue);
         } else {
             let capacity = self.huge_capacity_for(device, keep);
             if let Some(old) = &self.huge_tex
@@ -1862,28 +2162,84 @@ impl Renderer {
         capacity: usize,
     ) {
         self.huge_tex_size = huge_mesh_texture_size_for(&device.limits());
-        if layers.is_empty() {
-            self.huge_tex_view = empty_huge_tex_array(device, queue);
-            self.huge_tex = None;
-            self.huge_tex_capacity = 0;
-            self.huge_tex_uploaded = 0;
+        let m = layers.len();
+        let ov_count = self.custom_pbr_huge.uploaded;
+        if ov_count == 0 {
+            if layers.is_empty() {
+                self.huge_tex_view = empty_huge_tex_array(device, queue);
+                self.huge_tex = None;
+                self.huge_tex_capacity = 0;
+                self.huge_tex_uploaded = 0;
+                self.custom_pbr_huge.base = 0;
+                return;
+            }
+            let (tex, view) = create_mesh_layer_array(
+                device,
+                "manifold-mesh-tex-huge-array",
+                self.huge_tex_size,
+                capacity.max(1) as u32,
+            );
+            write_mipped_layers(
+                queue,
+                &tex,
+                &stored_huge_layers(layers, kinds, self.huge_tex_size),
+                kinds,
+                0,
+                self.huge_tex_size,
+                self.config.shading == ShadingModel::Physical,
+            );
+            self.huge_tex_view = view;
+            self.huge_tex = Some(tex);
+            self.huge_tex_capacity = capacity.max(1);
+            self.huge_tex_uploaded = m;
+            self.custom_pbr_huge.base = m;
             return;
         }
+        if m == 0 && self.huge_tex_uploaded == 0 && self.custom_pbr_huge.base == 0 && self.huge_tex.is_some() {
+            return;
+        }
+        let guard = self.huge_layer_guard(device);
+        let avail = guard.saturating_sub(m);
+        let kept_o = clamp_custom_pbr_layer_count(ov_count, avail as u32);
+        let total_cap = self.huge_capacity_for(device, (m + kept_o).max(capacity)).max(1);
         let (tex, view) =
-            create_mesh_layer_array(device, "manifold-mesh-tex-huge-array", self.huge_tex_size, capacity.max(1) as u32);
-        write_mipped_layers(
-            queue,
-            &tex,
-            &stored_huge_layers(layers, kinds, self.huge_tex_size),
-            kinds,
-            0,
-            self.huge_tex_size,
-            self.config.shading == ShadingModel::Physical,
-        );
+            create_mesh_layer_array(device, "manifold-mesh-tex-huge-array", self.huge_tex_size, total_cap as u32);
+        if m > 0 {
+            write_mipped_layers(
+                queue,
+                &tex,
+                &stored_huge_layers(layers, kinds, self.huge_tex_size),
+                kinds,
+                0,
+                self.huge_tex_size,
+                self.config.shading == ShadingModel::Physical,
+            );
+        }
+        if kept_o > 0
+            && let Some(old) = &self.huge_tex
+        {
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("manifold-mesh-tex-huge-reloc"),
+            });
+            copy_texture_layer_range(
+                &mut enc,
+                old,
+                self.custom_pbr_huge.base as u32,
+                &tex,
+                m as u32,
+                kept_o as u32,
+                self.huge_tex_size,
+            );
+            queue.submit([enc.finish()]);
+        }
         self.huge_tex_view = view;
         self.huge_tex = Some(tex);
-        self.huge_tex_capacity = capacity.max(1);
-        self.huge_tex_uploaded = layers.len();
+        self.huge_tex_capacity = total_cap;
+        self.huge_tex_uploaded = m;
+        self.custom_pbr_huge.base = m;
+        self.custom_pbr_huge.uploaded = kept_o;
+        self.custom_pbr_huge.layer_revs.truncate(kept_o);
+        self.write_custom_pbr_uniform(queue);
     }
 
     fn huge_texture_warning(
@@ -1920,20 +2276,46 @@ impl Renderer {
         Some(msg)
     }
 
-    /// Upload custom image-based PBR surface textures (`256x256` RGBA8 albedo/normal/ORM layers),
-    /// the slot map (per material id, up to 256 entries; missing ones are procedural), and each
-    /// slot's emission (`AssetRegistry::custom_pbr_emissive`: rgb = linear colour times strength,
-    /// masked per texel by the ORM alpha; `a = 1` when the slot is overridden, which replaces the
-    /// procedural material's emission). Returns how many material slots are overridden on this
-    /// device (slots whose maps do not fit the device's texture-array layers keep their procedural
-    /// look, with a warning).
+    /// Rewrite `custom_pbr_slots_buf` from `custom_pbr_uniform_local`, rebasing each slot's
+    /// registry-local layer index by its pool class's current override base offset.
+    fn write_custom_pbr_uniform(&self, queue: &wgpu::Queue) {
+        let mut rebased = self.custom_pbr_uniform_local;
+        for slot in &mut rebased.slots {
+            let word = *slot;
+            let Some(cls) = manifold_assets::mesh_tex_class(word) else {
+                *slot = u32::MAX;
+                continue;
+            };
+            let idx = manifold_assets::mesh_tex_index(word) as usize;
+            let (base, uploaded) = match cls {
+                manifold_assets::MeshTexClass::Standard => (self.custom_pbr_std.base, self.custom_pbr_std.uploaded),
+                manifold_assets::MeshTexClass::Large => (self.custom_pbr_large.base, self.custom_pbr_large.uploaded),
+                manifold_assets::MeshTexClass::Huge => (self.custom_pbr_huge.base, self.custom_pbr_huge.uploaded),
+            };
+            if idx.saturating_add(3) <= uploaded {
+                *slot = cls.word((base + idx) as u32);
+            } else {
+                *slot = u32::MAX;
+            }
+        }
+        queue.write_buffer(&self.custom_pbr_slots_buf, 0, bytemuck::bytes_of(&rebased));
+    }
+
+    /// Upload custom image-based PBR surface textures (`256x256` RGBA8 albedo/normal/ORM layers)
+    /// into the standard (`256`) mesh texture pool array, the slot map (per material id, up to 256
+    /// entries; missing ones are procedural), and each slot's emission
+    /// (`AssetRegistry::custom_pbr_emissive`: rgb = linear colour times strength, masked per texel
+    /// by the ORM alpha; `a = 1` when the slot is overridden, which replaces the procedural
+    /// material's emission). Returns how many material slots are overridden on this device (slots
+    /// whose maps do not fit the remaining texture-array layers keep their procedural look, with a
+    /// warning).
     ///
     /// Every image is one per cell (scale 1.0), DirectX normal convention, and legacy orientation
     /// (this slice-only method cannot declare an OpenGL normal map or an upright image; use
     /// [`AssetRegistry::set_material_override`] + [`Renderer::upload_material_overrides`]). Both
-    /// build the layers' mip chains, so overrides are filtered. The next
-    /// [`Renderer::sync_material_overrides`] replaces what this uploaded with its registry's
-    /// overrides.
+    /// build the layers' mip chains, so overrides are filtered. Existing mesh texture layers are
+    /// preserved. The next [`Renderer::sync_material_overrides`] replaces what this uploaded with
+    /// its registry's overrides.
     pub fn upload_custom_pbr_materials(
         &mut self,
         device: &wgpu::Device,
@@ -1942,52 +2324,104 @@ impl Renderer {
         slots: &[u32],
         emissive: &[[f32; 4]],
     ) -> usize {
-        self.upload_custom_pbr_with_scales(device, queue, CustomPbrSlices { layers, slots, emissive, scale: &[] }, None)
+        self.clear_override_class_large(device, queue);
+        self.clear_override_class_huge(device, queue);
+        let max_layers = device.limits().max_texture_array_layers;
+        let avail = (max_layers as usize).saturating_sub(self.mesh_tex_uploaded);
+        let keep =
+            custom_pbr_layers_that_fit_limit(layers.len(), avail as u32, manifold_assets::MeshTexClass::Standard);
+        let kept_slots = custom_pbr_slots_within_classes(slots, keep, 0, 0);
+        let kinds = custom_pbr_colour_layers_for_class(&kept_slots, manifold_assets::MeshTexClass::Standard, keep);
+        self.upload_std_override_layers(device, queue, &layers[..keep], &kinds, None);
+        let scale = checked_custom_pbr_scales(&kept_slots, &[], None);
+        let mut u = CustomPbrUniform::new(&kept_slots, emissive, &scale);
+        u.mean = probes::material_means(&AssetRegistry::empty());
+        self.custom_pbr_uniform_local = u;
+        self.custom_pbr_uploaded_rev = u64::MAX;
+        self.write_custom_pbr_uniform(queue);
+        kept_slots.iter().filter(|&&s| s != u32::MAX).count()
     }
 
-    /// Upload the material overrides of `assets` (`custom_pbr_layers`, `custom_pbr_slots`,
-    /// `custom_pbr_emissive`, `custom_pbr_scale`), replacing whatever was uploaded before: a
-    /// registry without overrides clears them. The layers get a full mip chain (plain box
-    /// averages, in linear light for albedo), and primary hits sample them bilinearly up close and
-    /// trilinearly far away. A slot's scale outside `[0.001, 1]` or not finite is used as 1.0, with
-    /// one warning per upload. Returns how many material slots are overridden on this device (as
-    /// [`Renderer::upload_custom_pbr_materials`]). Records the registry's revision and layer
-    /// stamps for [`Renderer::sync_material_overrides`].
+    /// Upload the material overrides of `assets` across all three texture-pool classes (`256`,
+    /// `1024`, `2048`), replacing whatever overrides were uploaded before while preserving already
+    /// uploaded mesh textures. A registry without overrides clears them. Each layer gets a full
+    /// mip chain (plain box averages, in linear light for albedo), and primary hits sample them
+    /// bilinearly up close and trilinearly far away. On baseline devices, `1024` and `2048`
+    /// override layers are stored reduced to `256` with a warning. Returns how many material slots
+    /// are overridden on this device. Records the registry's revision and per-class layer stamps
+    /// for [`Renderer::sync_material_overrides`].
     pub fn upload_material_overrides(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         assets: &AssetRegistry,
     ) -> usize {
-        let overridden = self.upload_custom_pbr_with_scales(
+        let std_avail = (device.limits().max_texture_array_layers as usize).saturating_sub(self.mesh_tex_uploaded);
+        let large_avail = self.large_layer_guard(device).saturating_sub(self.large_tex_uploaded);
+        let huge_avail = self.huge_layer_guard(device).saturating_sub(self.huge_tex_uploaded);
+
+        let keep_std = custom_pbr_layers_that_fit_limit(
+            assets.custom_pbr_layers.len(),
+            std_avail as u32,
+            manifold_assets::MeshTexClass::Standard,
+        );
+        let keep_large = custom_pbr_layers_that_fit_limit(
+            assets.custom_pbr_large_layers.len(),
+            large_avail as u32,
+            manifold_assets::MeshTexClass::Large,
+        );
+        let keep_huge = custom_pbr_layers_that_fit_limit(
+            assets.custom_pbr_huge_layers.len(),
+            huge_avail as u32,
+            manifold_assets::MeshTexClass::Huge,
+        );
+
+        let slots = custom_pbr_slots_within_classes(&assets.custom_pbr_slots, keep_std, keep_large, keep_huge);
+
+        let std_kinds = custom_pbr_colour_layers_for_class(&slots, manifold_assets::MeshTexClass::Standard, keep_std);
+        self.upload_std_override_layers(
             device,
             queue,
-            CustomPbrSlices {
-                layers: &assets.custom_pbr_layers,
-                slots: &assets.custom_pbr_slots,
-                emissive: &assets.custom_pbr_emissive,
-                scale: &assets.custom_pbr_scale,
-            },
-            Some(assets),
+            &assets.custom_pbr_layers[..keep_std],
+            &std_kinds,
+            Some(assets.custom_pbr_layer_revisions()),
         );
-        let stamps = assets.custom_pbr_layer_revisions();
-        for (i, r) in self.custom_pbr_uploaded_layer_revs.iter_mut().enumerate() {
-            *r = stamps.get(i).copied().unwrap_or(u64::MAX);
-        }
+
+        let large_kinds = custom_pbr_colour_layers_for_class(&slots, manifold_assets::MeshTexClass::Large, keep_large);
+        self.upload_large_override_layers(
+            device,
+            queue,
+            &assets.custom_pbr_large_layers[..keep_large],
+            &large_kinds,
+            Some(assets.custom_pbr_large_layer_revisions()),
+        );
+
+        let huge_kinds = custom_pbr_colour_layers_for_class(&slots, manifold_assets::MeshTexClass::Huge, keep_huge);
+        self.upload_huge_override_layers(
+            device,
+            queue,
+            &assets.custom_pbr_huge_layers[..keep_huge],
+            &huge_kinds,
+            Some(assets.custom_pbr_huge_layer_revisions()),
+        );
+
+        let scale = checked_custom_pbr_scales(&slots, &assets.custom_pbr_scale, Some(&assets.custom_pbr_layout));
+        let mut u = CustomPbrUniform::new(&slots, &assets.custom_pbr_emissive, &scale);
+        u.fill_tables(assets);
+        self.custom_pbr_uniform_local = u;
         self.custom_pbr_uploaded_rev = assets.custom_pbr_revision();
-        overridden
+        self.write_custom_pbr_uniform(queue);
+        slots.iter().filter(|&&s| s != u32::MAX).count()
     }
 
-    /// Bring the GPU copy of `assets`' material overrides up to date. Returns how many texture
-    /// layers were written (0 when nothing changed, which is the per-frame case).
+    /// Bring the GPU copy of `assets`' material overrides up to date across all three pool classes.
+    /// Returns how many texture layers were written (0 when nothing changed, which is the per-frame
+    /// case).
     ///
     /// A change made with `AssetRegistry::set_material_override` / `clear_material_override` is
     /// uploaded layer by layer: only the layers whose stamp changed are written (three for one
-    /// override; none for a clear), and the array grows by a GPU copy when it needs more layers.
-    /// The whole array is rebuilt only when nothing from this registry was uploaded before, the
-    /// layer list shrank, or a game edited the public `custom_pbr_*` fields directly (direct edits
-    /// without a `set_material_override` are not seen here: they arrive with the next
-    /// [`Renderer::upload_material_overrides`], i.e. the next level load).
+    /// override; none for a clear), and the class array grows by a GPU copy when it needs more
+    /// layers (preserving mesh textures in the same array).
     pub fn sync_material_overrides(
         &mut self,
         device: &wgpu::Device,
@@ -1998,92 +2432,452 @@ impl Renderer {
         if rev == self.custom_pbr_uploaded_rev {
             return 0;
         }
-        let layers = &assets.custom_pbr_layers;
-        let stamps = assets.custom_pbr_layer_revisions();
-        let keep = custom_pbr_layers_that_fit(device, layers.len());
-        let uploaded = self.custom_pbr_uploaded_layer_revs.len();
-        if self.custom_pbr_tex.is_none()
-            || self.custom_pbr_uploaded_rev == u64::MAX
-            || stamps.len() != layers.len()
-            || keep < uploaded
-            || uploaded == 0
-        {
+        let std_avail = (device.limits().max_texture_array_layers as usize).saturating_sub(self.mesh_tex_uploaded);
+        let large_avail = self.large_layer_guard(device).saturating_sub(self.large_tex_uploaded);
+        let huge_avail = self.huge_layer_guard(device).saturating_sub(self.huge_tex_uploaded);
+
+        let keep_std = clamp_custom_pbr_layer_count(assets.custom_pbr_layers.len(), std_avail as u32);
+        let keep_large = clamp_custom_pbr_layer_count(assets.custom_pbr_large_layers.len(), large_avail as u32);
+        let keep_huge = clamp_custom_pbr_layer_count(assets.custom_pbr_huge_layers.len(), huge_avail as u32);
+
+        let stamps_std = assets.custom_pbr_layer_revisions();
+        let stamps_large = assets.custom_pbr_large_layer_revisions();
+        let stamps_huge = assets.custom_pbr_huge_layer_revisions();
+
+        let can_incremental = self.custom_pbr_uploaded_rev != u64::MAX
+            && stamps_std.len() == assets.custom_pbr_layers.len()
+            && stamps_large.len() == assets.custom_pbr_large_layers.len()
+            && stamps_huge.len() == assets.custom_pbr_huge_layers.len()
+            && keep_std >= self.custom_pbr_std.uploaded
+            && keep_large >= self.custom_pbr_large.uploaded
+            && keep_huge >= self.custom_pbr_huge.uploaded;
+
+        if !can_incremental {
             self.upload_material_overrides(device, queue, assets);
-            return keep;
+            return self.custom_pbr_std.uploaded + self.custom_pbr_large.uploaded + self.custom_pbr_huge.uploaded;
         }
-        if keep > self.custom_pbr_capacity as usize
-            && let Some(old) = &self.custom_pbr_tex
-        {
-            // Grow: the uploaded layers and their mips are copied on the GPU.
-            let capacity = custom_pbr_capacity_for(keep, device.limits().max_texture_array_layers);
-            let (tex, view) = grown_mesh_layer_array(
+
+        let slots = custom_pbr_slots_within_classes(&assets.custom_pbr_slots, keep_std, keep_large, keep_huge);
+        let mut written = 0usize;
+
+        if keep_std > 0 {
+            let kinds = custom_pbr_colour_layers_for_class(&slots, manifold_assets::MeshTexClass::Standard, keep_std);
+            written += self.sync_std_override_layers(
                 device,
                 queue,
-                old,
-                uploaded as u32,
-                "manifold-custom-pbr",
-                MESH_TEX_SIZE,
-                capacity,
+                &assets.custom_pbr_layers[..keep_std],
+                &kinds,
+                &stamps_std[..keep_std],
             );
-            self.custom_pbr_tex_view = view;
-            self.custom_pbr_tex = Some(tex);
-            self.custom_pbr_capacity = capacity;
         }
-        let slots = custom_pbr_slots_within(&assets.custom_pbr_slots, keep);
-        let kinds = custom_pbr_colour_layers(&slots, keep);
-        let mut written = 0;
-        if let Some(tex) = &self.custom_pbr_tex {
+        if keep_large > 0 {
+            let kinds = custom_pbr_colour_layers_for_class(&slots, manifold_assets::MeshTexClass::Large, keep_large);
+            written += self.sync_large_override_layers(
+                device,
+                queue,
+                &assets.custom_pbr_large_layers[..keep_large],
+                &kinds,
+                &stamps_large[..keep_large],
+            );
+        }
+        if keep_huge > 0 {
+            let kinds = custom_pbr_colour_layers_for_class(&slots, manifold_assets::MeshTexClass::Huge, keep_huge);
+            written += self.sync_huge_override_layers(
+                device,
+                queue,
+                &assets.custom_pbr_huge_layers[..keep_huge],
+                &kinds,
+                &stamps_huge[..keep_huge],
+            );
+        }
+
+        let scale = checked_custom_pbr_scales(&slots, &assets.custom_pbr_scale, Some(&assets.custom_pbr_layout));
+        let mut u = CustomPbrUniform::new(&slots, &assets.custom_pbr_emissive, &scale);
+        u.fill_tables(assets);
+        self.custom_pbr_uniform_local = u;
+        self.custom_pbr_uploaded_rev = rev;
+        self.write_custom_pbr_uniform(queue);
+        written
+    }
+
+    fn upload_std_override_layers<L: AsRef<[u8]>>(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layers: &[L],
+        kinds: &[bool],
+        stamps: Option<&[u64]>,
+    ) {
+        let keep = layers.len();
+        let m = self.mesh_tex_uploaded;
+        if keep == 0 {
+            self.custom_pbr_std.base = m;
+            self.custom_pbr_std.uploaded = 0;
+            self.custom_pbr_std.layer_revs.clear();
+            return;
+        }
+        let max_layers = device.limits().max_texture_array_layers as usize;
+        let avail = max_layers.saturating_sub(m);
+        let o_cap = custom_pbr_capacity_for(keep, avail as u32) as usize;
+        let needed_cap = (m + o_cap).min(max_layers).max(m + keep);
+        let reuse_in_place = self.mesh_tex.is_some() && m + keep <= self.mesh_tex_capacity;
+        if reuse_in_place && let Some(tex) = &self.mesh_tex {
+            write_custom_pbr_layers(queue, tex, layers, kinds, m as u32, MESH_TEX_SIZE);
+        } else {
+            let (tex, view) =
+                create_mesh_layer_array(device, "manifold-mesh-tex-array", MESH_TEX_SIZE, needed_cap as u32);
+            if m > 0
+                && let Some(old) = &self.mesh_tex
+            {
+                let mut enc = device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("manifold-std-ov-grow") });
+                copy_texture_layer_range(&mut enc, old, 0, &tex, 0, m as u32, MESH_TEX_SIZE);
+                queue.submit([enc.finish()]);
+            }
+            write_custom_pbr_layers(queue, &tex, layers, kinds, m as u32, MESH_TEX_SIZE);
+            self.mesh_tex_view = view;
+            self.mesh_tex = Some(tex);
+            self.mesh_tex_capacity = needed_cap;
+        }
+        self.custom_pbr_std.base = m;
+        self.custom_pbr_std.uploaded = keep;
+        self.custom_pbr_std.layer_revs = match stamps {
+            Some(st) => (0..keep).map(|i| st.get(i).copied().unwrap_or(u64::MAX)).collect(),
+            None => vec![u64::MAX; keep],
+        };
+    }
+
+    fn sync_std_override_layers<L: AsRef<[u8]>>(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layers: &[L],
+        kinds: &[bool],
+        stamps: &[u64],
+    ) -> usize {
+        let keep = layers.len();
+        let m = self.mesh_tex_uploaded;
+        let prev = self.custom_pbr_std.uploaded;
+        let base = if prev > 0 { self.custom_pbr_std.base } else { m };
+        if self.mesh_tex.is_none() || base + keep > self.mesh_tex_capacity {
+            let max_layers = device.limits().max_texture_array_layers as usize;
+            let avail = max_layers.saturating_sub(m);
+            let o_cap = custom_pbr_capacity_for(keep, avail as u32) as usize;
+            let needed_cap = (m + o_cap).min(max_layers).max(m + keep);
+            let (tex, view) =
+                create_mesh_layer_array(device, "manifold-mesh-tex-array", MESH_TEX_SIZE, needed_cap as u32);
+            if let Some(old) = &self.mesh_tex
+                && (m > 0 || prev > 0)
+            {
+                let mut enc = device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("manifold-std-ov-sync") });
+                if m > 0 {
+                    copy_texture_layer_range(&mut enc, old, 0, &tex, 0, m as u32, MESH_TEX_SIZE);
+                }
+                if prev > 0 {
+                    copy_texture_layer_range(
+                        &mut enc,
+                        old,
+                        self.custom_pbr_std.base as u32,
+                        &tex,
+                        m as u32,
+                        prev as u32,
+                        MESH_TEX_SIZE,
+                    );
+                }
+                queue.submit([enc.finish()]);
+            }
+            self.mesh_tex_view = view;
+            self.mesh_tex = Some(tex);
+            self.mesh_tex_capacity = needed_cap;
+            self.custom_pbr_std.base = m;
+        } else if prev == 0 {
+            self.custom_pbr_std.base = m;
+        }
+        let mut written = 0usize;
+        if let Some(tex) = &self.mesh_tex {
+            let base = self.custom_pbr_std.base;
             for i in 0..keep {
-                if self.custom_pbr_uploaded_layer_revs.get(i) != Some(&stamps[i]) {
-                    write_custom_pbr_layers(queue, tex, &layers[i..i + 1], &kinds[i..i + 1], i as u32, MESH_TEX_SIZE);
+                if self.custom_pbr_std.layer_revs.get(i) != Some(&stamps[i]) {
+                    write_custom_pbr_layers(
+                        queue,
+                        tex,
+                        &layers[i..i + 1],
+                        &kinds[i..i + 1],
+                        (base + i) as u32,
+                        MESH_TEX_SIZE,
+                    );
                     written += 1;
                 }
             }
         }
-        let scale = checked_custom_pbr_scales(&slots, &assets.custom_pbr_scale, Some(&assets.custom_pbr_layout));
-        let mut u = CustomPbrUniform::new(&slots, &assets.custom_pbr_emissive, &scale);
-        u.fill_tables(assets);
-        queue.write_buffer(&self.custom_pbr_slots_buf, 0, bytemuck::bytes_of(&u));
-        self.custom_pbr_uploaded_layer_revs = stamps[..keep].to_vec();
-        self.custom_pbr_uploaded_rev = rev;
+        self.custom_pbr_std.uploaded = keep;
+        self.custom_pbr_std.layer_revs = stamps.to_vec();
         written
     }
 
-    /// Shared body of [`Renderer::upload_custom_pbr_materials`] and
-    /// [`Renderer::upload_material_overrides`]: a new array (room for a few more overrides, see
-    /// [`custom_pbr_capacity_for`]) with every kept layer, the slot table, and "unknown" stamps.
-    fn upload_custom_pbr_with_scales(
+    fn clear_override_class_large(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        self.custom_pbr_large.base = self.large_tex_uploaded;
+        self.custom_pbr_large.uploaded = 0;
+        self.custom_pbr_large.layer_revs.clear();
+        if self.large_tex_uploaded == 0 && self.large_tex.is_some() {
+            self.large_tex_view = empty_large_tex_array(device, queue);
+            self.large_tex = None;
+            self.large_tex_capacity = 0;
+        }
+    }
+
+    fn upload_large_override_layers<L: AsRef<[u8]>>(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        input: CustomPbrSlices<'_>,
-        assets: Option<&AssetRegistry>,
-    ) -> usize {
-        let CustomPbrSlices { layers, slots, emissive, scale } = input;
-        let keep = custom_pbr_layers_that_fit(device, layers.len());
-        let slots = custom_pbr_slots_within(slots, keep);
-        let scale = checked_custom_pbr_scales(&slots, scale, assets.map(|a| &a.custom_pbr_layout));
-        let capacity = custom_pbr_capacity_for(keep, device.limits().max_texture_array_layers);
-        let (tex, view) = create_mesh_layer_array(device, "manifold-custom-pbr", MESH_TEX_SIZE, capacity);
+        layers: &[L],
+        kinds: &[bool],
+        stamps: Option<&[u64]>,
+    ) {
+        let keep = layers.len();
         if keep == 0 {
-            // No slot names it: a white placeholder so the binding is valid.
-            let white = vec![255u8; (MESH_TEX_SIZE * MESH_TEX_SIZE * 4) as usize];
-            write_custom_pbr_layers(queue, &tex, &[white], &[false], 0, MESH_TEX_SIZE);
+            self.clear_override_class_large(device, queue);
+            return;
+        }
+        self.large_tex_size = large_mesh_texture_size_for(&device.limits());
+        let size = self.large_tex_size;
+        let m = self.large_tex_uploaded;
+        let guard = self.large_layer_guard(device);
+        let needed_cap = (m + keep).min(guard).max(1);
+        let stored = stored_override_layers(layers, manifold_assets::MeshTexClass::Large, kinds, size);
+        if self.large_tex.is_some() && m + keep <= self.large_tex_capacity {
+            if let Some(tex) = &self.large_tex {
+                write_custom_pbr_layers(queue, tex, &stored, kinds, m as u32, size);
+            }
         } else {
-            let kinds = custom_pbr_colour_layers(&slots, keep);
-            write_custom_pbr_layers(queue, &tex, &layers[..keep], &kinds, 0, MESH_TEX_SIZE);
+            let (tex, view) = create_mesh_layer_array(device, "manifold-mesh-tex-large-array", size, needed_cap as u32);
+            if m > 0
+                && let Some(old) = &self.large_tex
+            {
+                let mut enc = device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("manifold-large-ov-grow") });
+                copy_texture_layer_range(&mut enc, old, 0, &tex, 0, m as u32, size);
+                queue.submit([enc.finish()]);
+            }
+            write_custom_pbr_layers(queue, &tex, &stored, kinds, m as u32, size);
+            self.large_tex_view = view;
+            self.large_tex = Some(tex);
+            self.large_tex_capacity = needed_cap;
         }
-        self.custom_pbr_tex_view = view;
-        self.custom_pbr_tex = Some(tex);
-        self.custom_pbr_capacity = capacity;
-        self.custom_pbr_uploaded_rev = u64::MAX;
-        self.custom_pbr_uploaded_layer_revs = vec![u64::MAX; keep];
-        let mut u = CustomPbrUniform::new(&slots, emissive, &scale);
-        if let Some(reg) = assets {
-            u.fill_tables(reg);
+        if size < manifold_assets::LARGE_MESH_TEX_SIZE {
+            let l = device.limits();
+            eprintln!(
+                "manifold-render: warning: {keep} 1024-class cell override layer(s) are stored at {size}x{size}: \
+                 this device offers only the baseline limits ({} texture-array layers, {} px textures)",
+                l.max_texture_array_layers, l.max_texture_dimension_2d
+            );
         }
-        queue.write_buffer(&self.custom_pbr_slots_buf, 0, bytemuck::bytes_of(&u));
-        slots.iter().filter(|&&s| s != u32::MAX).count()
+        self.custom_pbr_large.base = m;
+        self.custom_pbr_large.uploaded = keep;
+        self.custom_pbr_large.layer_revs = match stamps {
+            Some(st) => (0..keep).map(|i| st.get(i).copied().unwrap_or(u64::MAX)).collect(),
+            None => vec![u64::MAX; keep],
+        };
+    }
+
+    fn sync_large_override_layers<L: AsRef<[u8]>>(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layers: &[L],
+        kinds: &[bool],
+        stamps: &[u64],
+    ) -> usize {
+        let keep = layers.len();
+        self.large_tex_size = large_mesh_texture_size_for(&device.limits());
+        let size = self.large_tex_size;
+        let m = self.large_tex_uploaded;
+        let prev = self.custom_pbr_large.uploaded;
+        let base = if prev > 0 { self.custom_pbr_large.base } else { m };
+        if self.large_tex.is_none() || base + keep > self.large_tex_capacity {
+            let guard = self.large_layer_guard(device);
+            let needed_cap = ((m + keep) + keep / 4).min(guard).max(m + keep).max(1);
+            let (tex, view) = create_mesh_layer_array(device, "manifold-mesh-tex-large-array", size, needed_cap as u32);
+            if let Some(old) = &self.large_tex
+                && (m > 0 || prev > 0)
+            {
+                let mut enc = device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("manifold-large-ov-sync") });
+                if m > 0 {
+                    copy_texture_layer_range(&mut enc, old, 0, &tex, 0, m as u32, size);
+                }
+                if prev > 0 {
+                    copy_texture_layer_range(
+                        &mut enc,
+                        old,
+                        self.custom_pbr_large.base as u32,
+                        &tex,
+                        m as u32,
+                        prev as u32,
+                        size,
+                    );
+                }
+                queue.submit([enc.finish()]);
+            }
+            self.large_tex_view = view;
+            self.large_tex = Some(tex);
+            self.large_tex_capacity = needed_cap;
+            self.custom_pbr_large.base = m;
+        } else if prev == 0 {
+            self.custom_pbr_large.base = m;
+        }
+        let mut written = 0usize;
+        if let Some(tex) = &self.large_tex {
+            let base = self.custom_pbr_large.base;
+            for i in 0..keep {
+                if self.custom_pbr_large.layer_revs.get(i) != Some(&stamps[i]) {
+                    let stored = stored_override_layer_one(
+                        layers[i].as_ref(),
+                        manifold_assets::MeshTexClass::Large,
+                        kinds[i],
+                        i > 0 && kinds[i - 1],
+                        size,
+                    );
+                    write_custom_pbr_layers(queue, tex, &[stored], &kinds[i..i + 1], (base + i) as u32, size);
+                    written += 1;
+                }
+            }
+        }
+        self.custom_pbr_large.uploaded = keep;
+        self.custom_pbr_large.layer_revs = stamps.to_vec();
+        written
+    }
+
+    fn clear_override_class_huge(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        self.custom_pbr_huge.base = self.huge_tex_uploaded;
+        self.custom_pbr_huge.uploaded = 0;
+        self.custom_pbr_huge.layer_revs.clear();
+        if self.huge_tex_uploaded == 0 && self.huge_tex.is_some() {
+            self.huge_tex_view = empty_huge_tex_array(device, queue);
+            self.huge_tex = None;
+            self.huge_tex_capacity = 0;
+        }
+    }
+
+    fn upload_huge_override_layers<L: AsRef<[u8]>>(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layers: &[L],
+        kinds: &[bool],
+        stamps: Option<&[u64]>,
+    ) {
+        let keep = layers.len();
+        if keep == 0 {
+            self.clear_override_class_huge(device, queue);
+            return;
+        }
+        self.huge_tex_size = huge_mesh_texture_size_for(&device.limits());
+        let size = self.huge_tex_size;
+        let m = self.huge_tex_uploaded;
+        let needed_cap = self.huge_capacity_for(device, m + keep).max(1);
+        let stored = stored_override_layers(layers, manifold_assets::MeshTexClass::Huge, kinds, size);
+        if self.huge_tex.is_some() && m + keep <= self.huge_tex_capacity {
+            if let Some(tex) = &self.huge_tex {
+                write_custom_pbr_layers(queue, tex, &stored, kinds, m as u32, size);
+            }
+        } else {
+            let (tex, view) = create_mesh_layer_array(device, "manifold-mesh-tex-huge-array", size, needed_cap as u32);
+            if m > 0
+                && let Some(old) = &self.huge_tex
+            {
+                let mut enc = device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("manifold-huge-ov-grow") });
+                copy_texture_layer_range(&mut enc, old, 0, &tex, 0, m as u32, size);
+                queue.submit([enc.finish()]);
+            }
+            write_custom_pbr_layers(queue, &tex, &stored, kinds, m as u32, size);
+            self.huge_tex_view = view;
+            self.huge_tex = Some(tex);
+            self.huge_tex_capacity = needed_cap;
+        }
+        if size < manifold_assets::HUGE_MESH_TEX_SIZE {
+            let l = device.limits();
+            eprintln!(
+                "manifold-render: warning: {keep} 2048-class cell override layer(s) are stored at {size}x{size}: \
+                 this device offers only the baseline limits ({} texture-array layers, {} px textures)",
+                l.max_texture_array_layers, l.max_texture_dimension_2d
+            );
+        }
+        self.custom_pbr_huge.base = m;
+        self.custom_pbr_huge.uploaded = keep;
+        self.custom_pbr_huge.layer_revs = match stamps {
+            Some(st) => (0..keep).map(|i| st.get(i).copied().unwrap_or(u64::MAX)).collect(),
+            None => vec![u64::MAX; keep],
+        };
+    }
+
+    fn sync_huge_override_layers<L: AsRef<[u8]>>(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layers: &[L],
+        kinds: &[bool],
+        stamps: &[u64],
+    ) -> usize {
+        let keep = layers.len();
+        self.huge_tex_size = huge_mesh_texture_size_for(&device.limits());
+        let size = self.huge_tex_size;
+        let m = self.huge_tex_uploaded;
+        let prev = self.custom_pbr_huge.uploaded;
+        let base = if prev > 0 { self.custom_pbr_huge.base } else { m };
+        if self.huge_tex.is_none() || base + keep > self.huge_tex_capacity {
+            let needed_cap = self.huge_capacity_for(device, m + keep).max(1);
+            let (tex, view) = create_mesh_layer_array(device, "manifold-mesh-tex-huge-array", size, needed_cap as u32);
+            if let Some(old) = &self.huge_tex
+                && (m > 0 || prev > 0)
+            {
+                let mut enc = device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("manifold-huge-ov-sync") });
+                if m > 0 {
+                    copy_texture_layer_range(&mut enc, old, 0, &tex, 0, m as u32, size);
+                }
+                if prev > 0 {
+                    copy_texture_layer_range(
+                        &mut enc,
+                        old,
+                        self.custom_pbr_huge.base as u32,
+                        &tex,
+                        m as u32,
+                        prev as u32,
+                        size,
+                    );
+                }
+                queue.submit([enc.finish()]);
+            }
+            self.huge_tex_view = view;
+            self.huge_tex = Some(tex);
+            self.huge_tex_capacity = needed_cap;
+            self.custom_pbr_huge.base = m;
+        } else if prev == 0 {
+            self.custom_pbr_huge.base = m;
+        }
+        let mut written = 0usize;
+        if let Some(tex) = &self.huge_tex {
+            let base = self.custom_pbr_huge.base;
+            for i in 0..keep {
+                if self.custom_pbr_huge.layer_revs.get(i) != Some(&stamps[i]) {
+                    let stored = stored_override_layer_one(
+                        layers[i].as_ref(),
+                        manifold_assets::MeshTexClass::Huge,
+                        kinds[i],
+                        i > 0 && kinds[i - 1],
+                        size,
+                    );
+                    write_custom_pbr_layers(queue, tex, &[stored], &kinds[i..i + 1], (base + i) as u32, size);
+                    written += 1;
+                }
+            }
+        }
+        self.custom_pbr_huge.uploaded = keep;
+        self.custom_pbr_huge.layer_revs = stamps.to_vec();
+        written
     }
 
     /// Dynamic lights left out of the last frame because the GPU light table was full.
@@ -3160,15 +3954,15 @@ fn clamp_custom_pbr_layer_count(requested: usize, max_layers: u32) -> usize {
     if requested <= max_layers as usize { requested } else { (max_layers as usize / 3) * 3 }
 }
 
-/// How many of `requested` custom PBR layers this device keeps ([`clamp_custom_pbr_layer_count`]),
-/// with a warning when some are dropped.
-fn custom_pbr_layers_that_fit(device: &wgpu::Device, requested: usize) -> usize {
-    let max_layers = device.limits().max_texture_array_layers;
+/// How many of `requested` custom PBR layers fit within `max_layers` available in `class`,
+/// keeping whole albedo/normal/ORM triples and warning when some are dropped.
+fn custom_pbr_layers_that_fit_limit(requested: usize, max_layers: u32, class: manifold_assets::MeshTexClass) -> usize {
     let keep = clamp_custom_pbr_layer_count(requested, max_layers);
     if keep < requested {
         eprintln!(
-            "manifold-render: warning: {requested} custom PBR layers ({} materials) exceed the device limit of \
+            "manifold-render: warning: {requested} {}px custom PBR layers ({} materials) exceed the available \
              {max_layers} texture-array layers; materials whose maps do not fit use their procedural look",
+            class.side(),
             requested / 3
         );
     }
@@ -3184,28 +3978,55 @@ fn custom_pbr_capacity_for(keep: usize, max_layers: u32) -> u32 {
 }
 
 /// The slot table (first 256 entries; the rest procedural) with every slot disabled
-/// (`u32::MAX`) whose three layers are not all below `kept_layers`.
-fn custom_pbr_slots_within(slots: &[u32], kept_layers: usize) -> [u32; 256] {
+/// (`u32::MAX`) whose three layers are not all within its pool class's kept layer count.
+fn custom_pbr_slots_within_classes(slots: &[u32], kept_std: usize, kept_large: usize, kept_huge: usize) -> [u32; 256] {
     let mut out = [u32::MAX; 256];
     for (o, &s) in out.iter_mut().zip(slots) {
-        if s != u32::MAX && (s as usize).saturating_add(3) <= kept_layers {
+        let Some(cls) = manifold_assets::mesh_tex_class(s) else {
+            continue;
+        };
+        let idx = manifold_assets::mesh_tex_index(s) as usize;
+        let kept = match cls {
+            manifold_assets::MeshTexClass::Standard => kept_std,
+            manifold_assets::MeshTexClass::Large => kept_large,
+            manifold_assets::MeshTexClass::Huge => kept_huge,
+        };
+        if idx.saturating_add(3) <= kept {
             *o = s;
         }
     }
     out
 }
 
-/// Which of the first `layer_count` custom PBR layers hold colour (`true`: an enabled slot's
-/// base layer, its albedo) rather than data (the normal and ORM layers after it, and layers no
-/// slot names). Read from the slot table, since games may fill the layers in any order.
-fn custom_pbr_colour_layers(slots: &[u32], layer_count: usize) -> Vec<bool> {
+/// Standard-class shorthand used by unit tests.
+#[cfg(test)]
+fn custom_pbr_slots_within(slots: &[u32], kept_layers: usize) -> [u32; 256] {
+    custom_pbr_slots_within_classes(slots, kept_layers, 0, 0)
+}
+
+/// Which of the first `layer_count` override layers in `class` hold colour (`true`: an enabled
+/// slot's base layer, its albedo) rather than data (normal, ORM, and unnamed layers).
+fn custom_pbr_colour_layers_for_class(
+    slots: &[u32],
+    class: manifold_assets::MeshTexClass,
+    layer_count: usize,
+) -> Vec<bool> {
     let mut colour = vec![false; layer_count];
-    for &s in slots.iter().filter(|&&s| s != u32::MAX) {
-        if let Some(c) = colour.get_mut(s as usize) {
-            *c = true;
+    for &s in slots {
+        if manifold_assets::mesh_tex_class(s) == Some(class) {
+            let idx = manifold_assets::mesh_tex_index(s) as usize;
+            if let Some(c) = colour.get_mut(idx) {
+                *c = true;
+            }
         }
     }
     colour
+}
+
+/// Standard-class shorthand used by unit tests.
+#[cfg(test)]
+fn custom_pbr_colour_layers(slots: &[u32], layer_count: usize) -> Vec<bool> {
+    custom_pbr_colour_layers_for_class(slots, manifold_assets::MeshTexClass::Standard, layer_count)
 }
 
 /// Each enabled slot's override scale, checked with
@@ -3379,10 +4200,10 @@ fn write_layer_level(queue: &wgpu::Queue, tex: &wgpu::Texture, z: u32, level: u3
 /// (albedo) layer (`kinds[i] == true`), byte by byte for data layers (normal, ORM), so neither
 /// alpha (the ORM map's alpha is the emission mask) nor transparent texels change other channels.
 /// A layer whose byte size is not `size`² RGBA8 is written white instead of failing validation.
-fn write_custom_pbr_layers(
+fn write_custom_pbr_layers<L: AsRef<[u8]>>(
     queue: &wgpu::Queue,
     tex: &wgpu::Texture,
-    layers: &[Vec<u8>],
+    layers: &[L],
     kinds: &[bool],
     first: u32,
     size: u32,
@@ -3391,12 +4212,13 @@ fn write_custom_pbr_layers(
     let white = vec![255u8; layer_bytes];
     for (i, layer) in layers.iter().enumerate() {
         let z = first + i as u32;
-        let data: &[u8] = if layer.len() == layer_bytes {
-            layer
+        let bytes = layer.as_ref();
+        let data: &[u8] = if bytes.len() == layer_bytes {
+            bytes
         } else {
             eprintln!(
                 "manifold-render: warning: custom PBR texture layer {z} has {} bytes, expected {layer_bytes} ({size}x{size}); using white",
-                layer.len()
+                bytes.len()
             );
             &white
         };
@@ -3406,6 +4228,53 @@ fn write_custom_pbr_layers(
             write_layer_level(queue, tex, z, k as u32 + 1, (size >> (k + 1)).max(1), level);
         }
     }
+}
+
+/// One cell-override layer (`class.side()`²) as stored at side `stored_size`: reduced by kind on
+/// baseline devices (`stored_size < class.side()`), borrowed verbatim otherwise.
+fn stored_override_layer_one<'a>(
+    bytes: &'a [u8],
+    class: manifold_assets::MeshTexClass,
+    is_colour: bool,
+    is_normal: bool,
+    stored_size: u32,
+) -> std::borrow::Cow<'a, [u8]> {
+    let src_side = class.side();
+    let expected = (src_side as usize) * (src_side as usize) * 4;
+    if stored_size >= src_side || bytes.len() != expected {
+        return std::borrow::Cow::Borrowed(bytes);
+    }
+    let kind = if is_colour {
+        manifold_assets::MeshLayerKind::Colour
+    } else if is_normal {
+        manifold_assets::MeshLayerKind::Normal
+    } else {
+        manifold_assets::MeshLayerKind::Data
+    };
+    std::borrow::Cow::Owned(manifold_assets::mesh_texture::resample_layer_of_kind(
+        src_side,
+        src_side,
+        bytes,
+        stored_size,
+        kind,
+    ))
+}
+
+fn stored_override_layers<'a, L: AsRef<[u8]>>(
+    layers: &'a [L],
+    class: manifold_assets::MeshTexClass,
+    kinds: &[bool],
+    stored_size: u32,
+) -> Vec<std::borrow::Cow<'a, [u8]>> {
+    layers
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let is_colour = kinds.get(i).copied().unwrap_or(false);
+            let is_normal = i > 0 && kinds.get(i - 1).copied().unwrap_or(false);
+            stored_override_layer_one(l.as_ref(), class, is_colour, is_normal, stored_size)
+        })
+        .collect()
 }
 
 /// Side at which large mesh texture layers are stored on a device with `limits`:
@@ -3524,6 +4393,41 @@ fn create_mesh_layer_array(
     create_sized_layer_array(device, label, size, capacity, manifold_assets::mip_level_count(size))
 }
 
+/// Record GPU copies of `count` layers and every mip level from `src[src_first..]` to
+/// `dst[dst_first..]` (same side `size`).
+fn copy_texture_layer_range(
+    enc: &mut wgpu::CommandEncoder,
+    src: &wgpu::Texture,
+    src_first: u32,
+    dst: &wgpu::Texture,
+    dst_first: u32,
+    count: u32,
+    size: u32,
+) {
+    if count == 0 {
+        return;
+    }
+    let mips = manifold_assets::mip_level_count(size).min(src.mip_level_count()).min(dst.mip_level_count());
+    for level in 0..mips {
+        let side = (size >> level).max(1);
+        enc.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: src,
+                mip_level: level,
+                origin: wgpu::Origin3d { x: 0, y: 0, z: src_first },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: dst,
+                mip_level: level,
+                origin: wgpu::Origin3d { x: 0, y: 0, z: dst_first },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d { width: side, height: side, depth_or_array_layers: count },
+        );
+    }
+}
+
 /// A new mipmapped `size`² mesh texture array for `capacity` layers holding the first `count`
 /// layers of `old` (same size, every mip level), copied on the GPU.
 fn grown_mesh_layer_array(
@@ -3538,20 +4442,7 @@ fn grown_mesh_layer_array(
     let (tex, view) = create_mesh_layer_array(device, label, size, capacity.max(count));
     let mut enc =
         device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("manifold-mesh-tex-grow") });
-    for level in 0..manifold_assets::mip_level_count(size).min(old.mip_level_count()) {
-        let side = (size >> level).max(1);
-        let at = |texture| wgpu::TexelCopyTextureInfo {
-            texture,
-            mip_level: level,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        };
-        enc.copy_texture_to_texture(
-            at(old),
-            at(&tex),
-            wgpu::Extent3d { width: side, height: side, depth_or_array_layers: count },
-        );
-    }
+    copy_texture_layer_range(&mut enc, old, 0, &tex, 0, count, size);
     queue.submit([enc.finish()]);
     (tex, view)
 }
@@ -3885,15 +4776,22 @@ mod tests {
         for physical in [false, true] {
             let mut src = format!("const PHYSICAL: bool = {physical};\n");
             src.push_str(&manifold_core::wgsl::prelude());
-            for part in [
-                include_str!("march.wgsl"),
-                include_str!("shade_common.wgsl"),
-                include_str!("light_decl.wgsl"),
+            let mut parts: Vec<&str> = vec![include_str!("march.wgsl"), include_str!("shade_common.wgsl")];
+            if physical {
+                parts.push(include_str!("env.wgsl"));
+            }
+            parts.push(include_str!("light_decl.wgsl"));
+            if physical {
+                parts.push(include_str!("light_phys.wgsl"));
+            }
+            parts.extend([
                 include_str!("light_surface.wgsl"),
                 include_str!("light_mesh.wgsl"),
+                if physical { include_str!("light_mesh_phys.wgsl") } else { include_str!("light_mesh_styl.wgsl") },
                 include_str!("light_brdf.wgsl"),
                 include_str!("light_sky.wgsl"),
-            ] {
+            ]);
+            for part in parts {
                 src.push('\n');
                 src.push_str(part);
             }

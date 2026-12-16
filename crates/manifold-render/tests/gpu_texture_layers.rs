@@ -123,7 +123,9 @@ fn render(ctx: &GpuContext, reg: &AssetRegistry, world: &World, with_wall: bool,
     };
     let mut r = Renderer::new(&ctx.device, &ctx.queue, &ctx.info, wgpu::TextureFormat::Rgba8Unorm, cfg);
     r.upload_cells(&ctx.device, &ctx.queue, &pack_cells(world, &LightBake::flat(world.len(), 0.35)));
-    r.upload_mesh_textures(&ctx.device, &ctx.queue, &reg.mesh_textures);
+    if with_wall {
+        r.upload_mesh_textures(&ctx.device, &ctx.queue, &reg.mesh_textures);
+    }
     let overridden_slots = r.upload_custom_pbr_materials(
         &ctx.device,
         &ctx.queue,

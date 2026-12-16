@@ -291,9 +291,7 @@ fn square_rgba_side(bytes: &[u8]) -> Option<u32> {
     Some(side as u32)
 }
 
-fn override_mean(layers: &[Vec<u8>], base: usize) -> Option<[f32; 4]> {
-    let albedo = layers.get(base)?;
-    let orm = layers.get(base.checked_add(2)?)?;
+fn override_mean_slices(albedo: &[u8], orm: &[u8]) -> Option<[f32; 4]> {
     let a_side = square_rgba_side(albedo)?;
     let o_side = square_rgba_side(orm)?;
 
@@ -351,7 +349,10 @@ pub fn material_means(assets: &AssetRegistry) -> [[f32; 4]; 256] {
         let base_mean = builtin[id.min(127)];
         let slot = assets.custom_pbr_slots[id];
         *slot_out = if slot != u32::MAX {
-            override_mean(&assets.custom_pbr_layers, slot as usize).unwrap_or(base_mean)
+            assets
+                .custom_pbr_layer_slices(slot)
+                .and_then(|(albedo, _normal, orm, _side)| override_mean_slices(albedo, orm))
+                .unwrap_or(base_mean)
         } else {
             base_mean
         };

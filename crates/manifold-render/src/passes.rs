@@ -73,7 +73,6 @@ pub(crate) struct SharedBindings<'a> {
     pub decal_atlas: &'a wgpu::TextureView,
     pub decal_rects: &'a wgpu::Buffer,
     pub dyn_lights: &'a wgpu::Buffer,
-    pub custom_pbr_tex: &'a wgpu::TextureView,
     pub custom_pbr_slots: &'a wgpu::Buffer,
     pub mesh_sampler: &'a wgpu::Sampler,
     pub mesh_tex_large: &'a wgpu::TextureView,
@@ -208,7 +207,6 @@ impl Renderer {
                 decal_atlas: &self.decal_atlas_view,
                 decal_rects: &self.decal_rects_buf,
                 dyn_lights: &self.dyn_lights_buf,
-                custom_pbr_tex: &self.custom_pbr_tex_view,
                 custom_pbr_slots: &self.custom_pbr_slots_buf,
                 mesh_sampler: &self.mesh_sampler,
                 mesh_tex_large: &self.large_tex_view,
@@ -218,7 +216,7 @@ impl Renderer {
                 env_map: self.environment.view(),
                 env_sampler: self.environment.sampler(),
                 light_profiles: self.light_profiles.buffer(),
-                aniso_sampler: &self.default_filtering_sampler,
+                aniso_sampler: &self.aniso_sampler,
                 cell_runs: self.cell_runs.view(),
                 splat: &self.default_texture_view,
             };
@@ -693,10 +691,6 @@ impl Renderer {
                 resource: wgpu::BindingResource::TextureView(&ctx.targets.g_norm_mot_view),
             },
             wgpu::BindGroupEntry { binding: 15, resource: self.dyn_lights_buf.as_entire_binding() },
-            wgpu::BindGroupEntry {
-                binding: 16,
-                resource: wgpu::BindingResource::TextureView(&self.custom_pbr_tex_view),
-            },
             wgpu::BindGroupEntry { binding: 17, resource: self.custom_pbr_slots_buf.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::Sampler(&self.mesh_sampler) },
             wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::TextureView(&self.large_tex_view) },
@@ -724,10 +718,7 @@ impl Renderer {
                     resource: wgpu::BindingResource::TextureView(self.probes.atlas_view()),
                 },
                 wgpu::BindGroupEntry { binding: 27, resource: self.light_profiles.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry {
-                    binding: 28,
-                    resource: wgpu::BindingResource::Sampler(&self.default_filtering_sampler),
-                },
+                wgpu::BindGroupEntry { binding: 28, resource: wgpu::BindingResource::Sampler(&self.aniso_sampler) },
                 wgpu::BindGroupEntry {
                     binding: 29,
                     resource: wgpu::BindingResource::TextureView(self.cell_runs.view()),
