@@ -14,17 +14,49 @@ const PROBE_JOB_RAY: u32 = 0u;
 const PROBE_JOB_SUN: u32 = 1u;
 const PROBE_JOB_LIGHT: u32 = 2u;
 const PROBE_JOB_DONE: u32 = 3u;
+const PROBE_PREV_CELLS_PER_ROW: u32 = 32u;
+const PROBE_PREV_ROWS: u32 = 32u;
 
 struct ProbeBatch {
-  info: vec4<u32>,              // x = cells in the batch, y = atlas width (texels), z = atlas height (texels), w = 0
-  cells: array<vec4<u32>, 256>, // batch index b -> cell id at cells[b / 4][b % 4]
+  info: vec4<u32>,               // x = cells in the batch, y = atlas width (texels), z = atlas height (texels), w = 0
+  cells: array<vec4<u32>, 256>,  // batch index b -> cell id at cells[b / 4][b % 4]
+  blends: array<vec4<f32>, 256>, // batch index b -> temporal blend factor c at blends[b / 4][b % 4]
 }
 
 @group(0) @binding(32) var<uniform> probe_batch: ProbeBatch;
 @group(0) @binding(33) var t_probe_rays: texture_2d<f32>; // trace pass output, textureLoad only
+@group(0) @binding(34) var t_probe_prev: texture_2d<f32>; // snapshot of batched atlas cells before blend
 
 fn probe_batch_cell(b: u32) -> u32 {
   return probe_batch.cells[b >> 2u][b & 3u];
+}
+
+fn probe_batch_blend(b: u32) -> f32 {
+  return probe_batch.blends[b >> 2u][b & 3u];
+}
+
+// Round a finite f32 (clamped to [-F16_SAFE_MAX, F16_SAFE_MAX]) to the nearest IEEE-754
+// binary16 value (round-to-nearest-even). Returning an exact binary16 value as f32 makes the
+// subsequent Rgba16Float store lossless regardless of hardware f32->f16 rounding mode.
+fn round_f16_rne_scalar(x: f32) -> f32 {
+  if (abs(x) < (1.0 / 16384.0)) {
+    return round(x * 16777216.0) * (1.0 / 16777216.0);
+  }
+  let b = bitcast<u32>(x);
+  let sign = b & 0x80000000u;
+  let mag = b & 0x7FFFFFFFu;
+  let bias = 0x0FFFu + ((mag >> 13u) & 1u);
+  let rmag = (mag + bias) & 0xFFFFE000u;
+  return bitcast<f32>(sign | rmag);
+}
+
+fn round_f16_rne(v: vec4<f32>) -> vec4<f32> {
+  return vec4<f32>(
+    round_f16_rne_scalar(v.x),
+    round_f16_rne_scalar(v.y),
+    round_f16_rne_scalar(v.z),
+    round_f16_rne_scalar(v.w),
+  );
 }
 
 fn probe_ray_dir(cell: u32, probe: u32, ray: u32, frame: u32) -> vec3<f32> {
@@ -587,12 +619,47 @@ fn fs_probe_trace(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> 
     rad,
     ((rad == rad) & (abs(rad) < vec3<f32>(3.0e38))),
   );
-  return vec4<f32>(f16_safe(finite_rad * PROBE_SCALE), out_d);
+  return round_f16_rne(vec4<f32>(f16_safe(finite_rad * PROBE_SCALE), out_d));
 }
 
 struct ProbeBlendVs {
   @builtin(position) pos: vec4<f32>,
   @location(0) @interpolate(flat) batch: u32,
+}
+
+// Gather each batched cell's previous 16 x 5 atlas block into the 32 x 32 slot scratch texture
+// so fs_probe_blend can accumulate in f32 without fixed-function Rgba16Float ROP blending.
+@vertex
+fn vs_probe_snapshot(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> ProbeBlendVs {
+  let corner = vec2<f32>(f32((0x1Au >> vi) & 1u), f32((0x34u >> vi) & 1u));
+  let px = vec2<f32>(
+    f32((ii & (PROBE_PREV_CELLS_PER_ROW - 1u)) * PROBE_BLOCK_W),
+    f32((ii / PROBE_PREV_CELLS_PER_ROW) * PROBE_BLOCK_H),
+  ) + corner * vec2<f32>(f32(PROBE_BLOCK_W), f32(PROBE_BLOCK_H));
+  let size = vec2<f32>(
+    f32(PROBE_PREV_CELLS_PER_ROW * PROBE_BLOCK_W),
+    f32(PROBE_PREV_ROWS * PROBE_BLOCK_H),
+  );
+  var o: ProbeBlendVs;
+  o.pos = vec4<f32>(px.x / size.x * 2.0 - 1.0, 1.0 - px.y / size.y * 2.0, 0.0, 1.0);
+  o.batch = ii;
+  return o;
+}
+
+@fragment
+fn fs_probe_snapshot(v: ProbeBlendVs) -> @location(0) vec4<f32> {
+  let probe = u32(v.pos.x) - (v.batch & (PROBE_PREV_CELLS_PER_ROW - 1u)) * PROBE_BLOCK_W;
+  let kind = u32(v.pos.y) - (v.batch / PROBE_PREV_CELLS_PER_ROW) * PROBE_BLOCK_H;
+  if (probe >= PROBES_PER_CELL || kind >= 5u) {
+    discard;
+  }
+  let cell = probe_batch_cell(v.batch);
+  let wc = max(probe_batch.info.y / PROBE_BLOCK_W, 1u);
+  let src_xy = vec2<i32>(
+    i32((cell % wc) * PROBE_BLOCK_W + probe),
+    i32((cell / wc) * PROBE_BLOCK_H + kind),
+  );
+  return textureLoad(t_probe_atlas, src_xy, 0);
 }
 
 // One 16 x 5 quad per instance (= batch index) over that cell's block of the atlas.
@@ -679,5 +746,28 @@ fn fs_probe_blend(v: ProbeBlendVs) -> @location(0) vec4<f32> {
     res,
     ((res == res) & (abs(res) < vec4<f32>(3.0e38))),
   );
-  return clamp(finite_res, vec4<f32>(-F16_SAFE_MAX), vec4<f32>(F16_SAFE_MAX));
+  let clamped_res = clamp(finite_res, vec4<f32>(-F16_SAFE_MAX), vec4<f32>(F16_SAFE_MAX));
+  let c = probe_batch_blend(v.batch);
+  var blended: vec4<f32>;
+  if (c <= 0.0) {
+    blended = clamped_res;
+  } else {
+    let prev_xy = vec2<i32>(
+      i32((v.batch & (PROBE_PREV_CELLS_PER_ROW - 1u)) * PROBE_BLOCK_W + probe),
+      i32((v.batch / PROBE_PREV_CELLS_PER_ROW) * PROBE_BLOCK_H + kind),
+    );
+    let prev_raw = textureLoad(t_probe_prev, prev_xy, 0);
+    let prev = select(
+      vec4<f32>(0.0),
+      prev_raw,
+      ((prev_raw == prev_raw) & (abs(prev_raw) < vec4<f32>(3.0e38))),
+    );
+    blended = clamped_res * (1.0 - c) + prev * c;
+  }
+  let finite_out = select(
+    vec4<f32>(0.0),
+    blended,
+    ((blended == blended) & (abs(blended) < vec4<f32>(3.0e38))),
+  );
+  return round_f16_rne(clamp(finite_out, vec4<f32>(-F16_SAFE_MAX), vec4<f32>(F16_SAFE_MAX)));
 }

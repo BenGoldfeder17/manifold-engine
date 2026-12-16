@@ -36,8 +36,11 @@ pub const PROBE_FLOOR_OFFSET: f32 = 0.15;
 pub const PROBE_NEAR_MAX: usize = 512;
 pub const PROBE_NEAR_DEPTH: u32 = 24;
 pub const PROBE_ROUND_ROBIN: usize = 128;
-/// Cells per frame the batch uniform can hold (binding 32: 16-byte header + 256 x vec4<u32>).
+/// Cells per frame the batch uniform can hold (binding 32: 16-byte header + 256 x vec4<u32> cells + 256 x vec4<f32> blends).
 pub const PROBE_BATCH_MAX: usize = 1024;
+const PROBE_PREV_CELLS_PER_ROW: u32 = 32;
+const PROBE_PREV_ROWS: u32 = 32;
+const _: () = assert!((PROBE_PREV_CELLS_PER_ROW * PROBE_PREV_ROWS) as usize == PROBE_BATCH_MAX);
 /// Side of the procedural bake the material means average.
 pub const MATERIAL_MEAN_BAKE_SIZE: u32 = 32;
 /// Samples per axis taken from an override layer for its mean.
@@ -539,9 +542,10 @@ impl ProbeSchedule {
 struct ProbeBatchUniform {
     info: [u32; 4],
     cells: [[u32; 4]; 256],
+    blends: [[f32; 4]; 256],
 }
 
-const _: () = assert!(std::mem::size_of::<ProbeBatchUniform>() == 4112);
+const _: () = assert!(std::mem::size_of::<ProbeBatchUniform>() == 8208);
 
 struct ProbeAtlas {
     tex: wgpu::Texture,
@@ -556,9 +560,16 @@ struct ProbeRays {
     view: wgpu::TextureView,
 }
 
+struct ProbePrev {
+    tex: wgpu::Texture,
+    view: wgpu::TextureView,
+}
+
 struct ProbePipelines {
     trace_bgl: wgpu::BindGroupLayout,
     trace_pipe: wgpu::RenderPipeline,
+    snapshot_bgl: wgpu::BindGroupLayout,
+    snapshot_pipe: wgpu::RenderPipeline,
     blend_bgl: wgpu::BindGroupLayout,
     blend_pipe: wgpu::RenderPipeline,
 }
@@ -623,6 +634,7 @@ pub(crate) struct Probes {
     dummy_view: wgpu::TextureView,
     atlas: Option<ProbeAtlas>,
     rays: Option<ProbeRays>,
+    prev: Option<ProbePrev>,
     batch_buf: Option<wgpu::Buffer>,
     pipelines: Option<ProbePipelines>,
     max_dim: u32,
@@ -664,6 +676,7 @@ impl Probes {
             dummy_view,
             atlas: None,
             rays: None,
+            prev: None,
             batch_buf: None,
             pipelines: None,
             max_dim,
@@ -764,6 +777,24 @@ impl Probes {
             let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
             self.rays = Some(ProbeRays { tex, view });
         }
+        if self.prev.is_none() {
+            let tex = ctx.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("manifold-probe-prev"),
+                size: wgpu::Extent3d {
+                    width: PROBE_PREV_CELLS_PER_ROW * PROBE_BLOCK_W,
+                    height: PROBE_PREV_ROWS * PROBE_BLOCK_H,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            self.prev = Some(ProbePrev { tex, view });
+        }
         if self.batch_buf.is_none() {
             let buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("manifold-probe-batch"),
@@ -797,9 +828,14 @@ impl Probes {
         for (i, &cell_id) in plan.cells.iter().enumerate() {
             uniform.cells[i >> 2][i & 3] = cell_id;
         }
-        let prefix_bytes = 16 + 16 * plan.cells.len().div_ceil(4);
+        for g in &plan.groups {
+            for b in g.first..g.first + g.count {
+                let idx = b as usize;
+                uniform.blends[idx >> 2][idx & 3] = g.blend;
+            }
+        }
         let batch_buf = self.batch_buf.as_ref().unwrap();
-        ctx.queue.write_buffer(batch_buf, 0, &bytemuck::bytes_of(&uniform)[..prefix_bytes]);
+        ctx.queue.write_buffer(batch_buf, 0, bytemuck::bytes_of(&uniform));
 
         let pipes = self.pipelines.as_ref().unwrap();
         let rays = self.rays.as_ref().unwrap();
@@ -864,6 +900,38 @@ impl Probes {
             pass.draw(0..3, 0..1);
         }
 
+        let prev = self.prev.as_ref().unwrap();
+        let batch_count = plan.cells.len() as u32;
+        let snapshot_bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("manifold-probe-snapshot-bg"),
+            layout: &pipes.snapshot_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 26, resource: wgpu::BindingResource::TextureView(&atlas.view) },
+                wgpu::BindGroupEntry { binding: 32, resource: batch_buf.as_entire_binding() },
+            ],
+        });
+        {
+            let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("manifold-probe-snapshot"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &prev.view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&pipes.snapshot_pipe);
+            pass.set_bind_group(0, &snapshot_bg, &[]);
+            pass.draw(0..6, 0..batch_count);
+        }
+
         let blend_bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("manifold-probe-blend-bg"),
             layout: &pipes.blend_bgl,
@@ -871,6 +939,7 @@ impl Probes {
                 wgpu::BindGroupEntry { binding: 0, resource: ctx.uniforms.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 32, resource: batch_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 33, resource: wgpu::BindingResource::TextureView(&rays.view) },
+                wgpu::BindGroupEntry { binding: 34, resource: wgpu::BindingResource::TextureView(&prev.view) },
             ],
         });
         {
@@ -889,11 +958,7 @@ impl Probes {
             });
             pass.set_pipeline(&pipes.blend_pipe);
             pass.set_bind_group(0, &blend_bg, &[]);
-            for g in &plan.groups {
-                let c = f64::from(g.blend);
-                pass.set_blend_constant(wgpu::Color { r: c, g: c, b: c, a: c });
-                pass.draw(0..6, g.first..g.first + g.count);
-            }
+            pass.draw(0..6, 0..batch_count);
         }
 
         self.schedule.commit(&plan);
@@ -961,6 +1026,61 @@ impl Probes {
             multiview_mask: None,
             cache: None,
         });
+        let snapshot_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("manifold-probe-snapshot-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 26,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 32,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: NonZeroU64::new(std::mem::size_of::<ProbeBatchUniform>() as u64),
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let snapshot_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("manifold-probe-snapshot-pl"),
+            bind_group_layouts: &[Some(&snapshot_bgl)],
+            immediate_size: 0,
+        });
+        let snapshot_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("manifold-probe-snapshot-pipe"),
+            layout: Some(&snapshot_pl),
+            vertex: wgpu::VertexState {
+                module: &sm,
+                entry_point: Some("vs_probe_snapshot"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &sm,
+                entry_point: Some("fs_probe_snapshot"),
+                compilation_options: Default::default(),
+                targets: &[Some(crate::color_target(wgpu::TextureFormat::Rgba16Float))],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
         let blend_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("manifold-probe-blend-bgl"),
             entries: &[
@@ -994,6 +1114,16 @@ impl Probes {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 34,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let blend_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1001,11 +1131,6 @@ impl Probes {
             bind_group_layouts: &[Some(&blend_bgl)],
             immediate_size: 0,
         });
-        let blend_comp = wgpu::BlendComponent {
-            src_factor: wgpu::BlendFactor::OneMinusConstant,
-            dst_factor: wgpu::BlendFactor::Constant,
-            operation: wgpu::BlendOperation::Add,
-        };
         let blend_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("manifold-probe-blend-pipe"),
             layout: Some(&blend_pl),
@@ -1019,11 +1144,7 @@ impl Probes {
                 module: &sm,
                 entry_point: Some("fs_probe_blend"),
                 compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba16Float,
-                    blend: Some(wgpu::BlendState { color: blend_comp, alpha: blend_comp }),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
+                targets: &[Some(crate::color_target(wgpu::TextureFormat::Rgba16Float))],
             }),
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
@@ -1037,18 +1158,22 @@ impl Probes {
         });
         let t2 = Instant::now();
 
-        self.pipelines = Some(ProbePipelines { trace_bgl, trace_pipe, blend_bgl, blend_pipe });
+        self.pipelines =
+            Some(ProbePipelines { trace_bgl, trace_pipe, snapshot_bgl, snapshot_pipe, blend_bgl, blend_pipe });
         ((t1 - t0).as_secs_f64() * 1000.0, (t2 - t1).as_secs_f64() * 1000.0)
     }
 
     /// List every texture and buffer this module creates, with `memory::texture_bytes` /
     /// `Buffer::size()`; `Renderer::memory_report` collects them.
     pub(crate) fn memory_entries(&self) -> Vec<(&'static str, u64)> {
-        let mut out = Vec::with_capacity(3);
+        let mut out = Vec::with_capacity(4);
         let atlas_tex = self.atlas.as_ref().map_or(&self.dummy_tex, |a| &a.tex);
         out.push(("manifold-probe-atlas", crate::memory::texture_bytes(atlas_tex)));
         if let Some(ref rays) = self.rays {
             out.push(("manifold-probe-rays", crate::memory::texture_bytes(&rays.tex)));
+        }
+        if let Some(ref prev) = self.prev {
+            out.push(("manifold-probe-prev", crate::memory::texture_bytes(&prev.tex)));
         }
         if let Some(ref batch) = self.batch_buf {
             out.push(("manifold-probe-batch", batch.size()));
@@ -1188,5 +1313,62 @@ impl crate::Renderer {
             queue.submit([enc.finish()]);
         }
         frames
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::readback::f16_to_f32;
+
+    /// CPU twin of WGSL `round_f16_rne_scalar` in `probe.wgsl`.
+    fn round_f16_rne_scalar(x: f32) -> f32 {
+        if x.abs() < (1.0 / 16384.0) {
+            return (x * 16_777_216.0).round_ties_even() * (1.0 / 16_777_216.0);
+        }
+        let b = x.to_bits();
+        let sign = b & 0x8000_0000;
+        let mag = b & 0x7FFF_FFFF;
+        let bias = 0x0FFF + ((mag >> 13) & 1);
+        let rmag = (mag + bias) & 0xFFFF_E000;
+        f32::from_bits(sign | rmag)
+    }
+
+    #[test]
+    fn round_f16_rne_is_exact_across_all_finite_binary16() {
+        // Every finite binary16 value (positive & negative, subnormal & normal) is a fixed point.
+        for bits in 0u16..0x7C00 {
+            for sign in [0u16, 0x8000] {
+                let v = f16_to_f32(bits | sign);
+                assert_eq!(round_f16_rne_scalar(v), v, "fixed point failed for f16 0x{:04x} ({v})", bits | sign);
+            }
+        }
+
+        // Every consecutive pair (a, b) with b <= F16_SAFE_MAX:
+        // midpoint rounds to the even bit pattern; just below -> a; just above -> b.
+        for bits in 0u16..0x7BFF {
+            let a = f16_to_f32(bits);
+            let b = f16_to_f32(bits + 1);
+            if b > F16_SAFE_MAX {
+                break;
+            }
+            let mid = 0.5 * (a + b);
+            let even = if (bits & 1) == 0 { a } else { b };
+            let below = f32::from_bits(mid.to_bits() - 1);
+            let above = f32::from_bits(mid.to_bits() + 1);
+
+            assert_eq!(round_f16_rne_scalar(mid), even, "tie failed at 0x{bits:04x} ({a}..{b})");
+            assert_eq!(round_f16_rne_scalar(-mid), -even, "neg tie failed at 0x{bits:04x}");
+            assert_eq!(round_f16_rne_scalar(below), a, "below mid failed at 0x{bits:04x}");
+            assert_eq!(round_f16_rne_scalar(-below), -a, "neg below mid failed at 0x{bits:04x}");
+            assert_eq!(round_f16_rne_scalar(above), b, "above mid failed at 0x{bits:04x}");
+            assert_eq!(round_f16_rne_scalar(-above), -b, "neg above mid failed at 0x{bits:04x}");
+        }
+
+        // Boundary check at ±F16_SAFE_MAX stays finite and within binary16 max (65504).
+        for v in [F16_SAFE_MAX, -F16_SAFE_MAX] {
+            let r = round_f16_rne_scalar(v);
+            assert!(r.is_finite() && r.abs() <= 65_504.0, "out of f16 range: {r}");
+        }
     }
 }
