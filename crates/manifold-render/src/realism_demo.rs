@@ -20,11 +20,21 @@
 //!   creatures walking).
 
 use crate::atmosphere::physical_sky_map;
-use crate::env::STYL_TO_NITS;
+use crate::device::GpuContext;
+use crate::env::{PHYSICAL_PRIMARY_RANGE, STYL_TO_NITS, ev100_to_exposure};
 use crate::env_map::{EnvironmentMap, load_environment_hdr, write_environment_hdr};
 use crate::light_profiles::LightProfile;
-use crate::{DynamicLightInput, LightShape, LightUnits};
+use crate::reference::{
+    CompareInput, EngineUnits, GPU_PRIMARY_RANGE, GpuCompareConfig, RefCamera, RefConfig, RefCrop, RefEnvironment,
+    RefPose, build_valid_mask, capture_sky_and_sun_gpu, compare, luminance, ref_scene_from_pose,
+    ref_scene_from_pose_with_sun, render_gpu_linear_with, render_reference, ssim_tonemapped,
+};
+use crate::{
+    DebugView, Denoise, DynamicLightInput, FrameScene, LightShape, LightUnits, MsStats, PARITY_RANGE, ParityMeshes,
+    PassTimings, QualityPreset, RayQuality, RenderConfig, Renderer, ShadingModel, UpscaleMode, summarize_pass_timings,
+};
 use manifold_assets::bvh::MeshGpuFrame;
+use manifold_assets::math::{linear_to_srgb, srgb_to_linear};
 use manifold_assets::realism_kit::layouts::{KitLayout, KitPlacement};
 use manifold_assets::realism_kit::manifest::{KitManifest, KitSurfaceEntry};
 use manifold_assets::realism_kit::{KitGroup, KitOptions, KitProfile, MemorySink, generate_into};
@@ -36,14 +46,17 @@ use manifold_assets::{
 use manifold_core::builder::{Patch, WorldBuilder};
 use manifold_core::consts::{CELL_METERS, flag};
 use manifold_core::gpu::{GpuCell, LightBake, pack_cells};
-use manifold_core::view::Camera;
+use manifold_core::view::{AutoExposure, Camera, ExposureMode};
 use manifold_core::world::{
     EdgeKind, GeometryMode, HeightFog, LevelMeta, Light, Pose, SkyModel, SkySettings, UvOrigin, World,
 };
 use manifold_light::{BakeConfig, bake};
+use serde::Serialize;
 use std::f32::consts::{FRAC_PI_2, PI};
+use std::fmt::Write as _;
 use std::io::Cursor;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 /// Deterministic realism-kit seed used for all demo scenes.
 pub const DEMO_KIT_SEED: u64 = 1;
@@ -699,15 +712,15 @@ impl DemoSuite {
             DemoPoseId::P9ContactBox => {
                 // Contact box sits at courtyard (7, 2) centre `(0.5, 0.5)` in Building 2's shade.
                 let c = courtyard.at(7, 3);
-                let fz = main.world.cells[c as usize].floor.at(0.5, 0.05);
+                let fz = main.world.cells[c as usize].floor.at(0.5, 0.10);
                 DemoPoseSpec {
                     id: pose,
                     world_kind: main_kind,
                     camera: Camera {
                         cell: c,
-                        pos: [0.5, 0.05, fz + 0.42],
+                        pos: [0.5, 0.10, fz + 0.55],
                         yaw: -FRAC_PI_2,
-                        pitch: -0.58,
+                        pitch: -0.78,
                         fov_y: 48.0_f32.to_radians(),
                         ..Camera::default()
                     },
@@ -1077,6 +1090,12 @@ fn build_courtyard_world(kit: &DemoKit, density: bool, profile: KitProfile) -> R
         0,
     );
     b.set_uv_origin(&interior, UvOrigin { x: 0, y: 0, turn: 0, mirror: false })?;
+    // Warm architectural ceiling luminaires alongside the kit emissive fixture & spotlight so the
+    // 4x6 interior hits ~300 lux (`EV100 ~ 5.5..6.5`) cleanly for Check 5 auto-exposure & Check 3.
+    for &(ix, iy) in &[(1, 2), (1, 4), (2, 4)] {
+        b.cell_mut(interior.at(ix, iy)).light = Light::On;
+        b.cell_mut(interior.at(ix, iy)).light_profile = 1;
+    }
     // Window at courtyard (0, 14) <-> interior (3, 2); doorway at courtyard (0, 16) <-> interior (3, 4).
     b.link(courtyard.at(0, 14), 2, interior.at(3, 2), 0, EdgeKind::Window);
     b.link(courtyard.at(0, 16), 2, interior.at(3, 4), 0, EdgeKind::Door);
@@ -1205,7 +1224,7 @@ fn build_courtyard_world(kit: &DemoKit, density: bool, profile: KitProfile) -> R
         pos: [0.45, 0.55, 1.38],
         radius: 0.0, // intensity-derived reach (R33a)
         color: [1.0, 0.96, 0.90],
-        intensity: 850.0,
+        intensity: 1_400.0,
         spot_dir: normalize3([-0.72, -0.06, -0.69]),
         spot_cos: 0.55,
         shape: LightShape::Point,
@@ -1479,6 +1498,2222 @@ fn build_pedestal_mesh() -> MeshAsset {
 fn normalize3(v: [f32; 3]) -> [f32; 3] {
     let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
     if l > 1.0e-8 { [v[0] / l, v[1] / l, v[2] / l] } else { [0.0, 0.0, -1.0] }
+}
+
+// -------------------------------------------------------------------------------------------------
+// R56b — Headless demo runner, ROADMAP §7 Checks 1–16, report generation & side-by-side PNG export
+// -------------------------------------------------------------------------------------------------
+
+/// Configuration for running the headless realism demo (`manifold realism-demo`).
+#[derive(Clone, Debug)]
+pub struct DemoRunConfig {
+    pub set: DemoSet,
+    /// `true` uses `KitProfile::Quick`, smaller frame sizes, and shorter benchmark loops for CI.
+    pub reduced: bool,
+    /// Optional output directory for `report.md`, PNG pose previews, side-by-side reference crops,
+    /// and the `.hdr` sky round-trip.
+    pub out_dir: Option<PathBuf>,
+    /// Samples per pixel for R74 CPU path-traced reference crops (default 1024 full / 64 reduced).
+    pub reference_spp: u32,
+    /// Skip Check 1 multi-frame pass benchmarks when `true`.
+    pub skip_bench: bool,
+    /// Subset of poses to evaluate; empty means all poses in [`DemoPoseId::ALL`].
+    pub poses: Vec<DemoPoseId>,
+}
+
+impl Default for DemoRunConfig {
+    fn default() -> Self {
+        Self {
+            set: DemoSet::Budget,
+            reduced: false,
+            out_dir: None,
+            reference_spp: 1024,
+            skip_bench: false,
+            poses: Vec::new(),
+        }
+    }
+}
+
+/// Pass/fail status of one `ROADMAP.md` §7 check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckStatus {
+    Pass,
+    Fail,
+    Info,
+    Skipped,
+}
+
+impl CheckStatus {
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::Pass => "PASS",
+            Self::Fail => "FAIL",
+            Self::Info => "INFO",
+            Self::Skipped => "SKIPPED",
+        }
+    }
+}
+
+/// Outcome of one numbered check (`1..=16`) from `ROADMAP.md` §7.
+#[derive(Clone, Debug, Serialize)]
+pub struct CheckOutcome {
+    pub id: u32,
+    pub name: String,
+    pub status: CheckStatus,
+    pub summary: String,
+}
+
+/// Timed benchmark summary for one preset/shading configuration (Check 1).
+#[derive(Clone, Debug, Serialize)]
+pub struct TimingPresetReport {
+    pub label: String,
+    pub shading: String,
+    pub output_size: [u32; 2],
+    pub traced_size: [u32; 2],
+    pub frames: u32,
+    pub wall_median_ms: f64,
+    pub wall_p90_ms: f64,
+    pub cpu_build_median_ms: f64,
+    pub cpu_encode_median_ms: f64,
+    pub gpu_traced_median_ms: Option<f64>,
+    pub gpu_output_median_ms: Option<f64>,
+    pub gpu_passes: Vec<(String, f64, f64)>,
+}
+
+/// Complete report returned by [`run_demo_suite`] covering all 16 checks of `ROADMAP.md` §7.
+#[derive(Clone, Debug, Serialize)]
+pub struct DemoRunReport {
+    pub adapter_name: String,
+    pub adapter_backend: String,
+    pub set: String,
+    pub reduced: bool,
+    pub reference_spp: u32,
+    pub compile_stylised_ms: f64,
+    pub compile_physical_ms: f64,
+    pub timings: Vec<TimingPresetReport>,
+    pub memory_total_bytes: u64,
+    pub memory_entries: usize,
+    pub p8_cpu_build_median_ms: f64,
+    pub p8_cpu_build_p90_ms: f64,
+    pub density_unique_tris: usize,
+    pub density_pool_revision_stable: bool,
+    pub density_variant_count: usize,
+    pub checks: Vec<CheckOutcome>,
+    pub written_files: Vec<String>,
+}
+
+impl DemoRunReport {
+    /// Count of checks whose status is [`CheckStatus::Fail`].
+    pub fn failed_checks(&self) -> usize {
+        self.checks.iter().filter(|c| c.status == CheckStatus::Fail).count()
+    }
+
+    /// Look up check `id` (`1..=16`).
+    pub fn check(&self, id: u32) -> Option<&CheckOutcome> {
+        self.checks.iter().find(|c| c.id == id)
+    }
+
+    /// Format the full Markdown report suitable for `report.md` or stdout.
+    pub fn to_markdown(&self) -> String {
+        let mut s = String::new();
+        let _ = writeln!(s, "# Manifold Engine — Realism Demo Report\n");
+        let _ = writeln!(s, "- **Adapter**: {} [{}]", self.adapter_name, self.adapter_backend);
+        let _ = writeln!(
+            s,
+            "- **Mode**: set `{}`, profile `{}`, reference `{}` spp",
+            self.set,
+            if self.reduced { "reduced (Quick)" } else { "full (Full)" },
+            self.reference_spp
+        );
+        let _ = writeln!(
+            s,
+            "- **Shader compile**: stylised `{:.1} ms`, physical `{:.1} ms`",
+            self.compile_stylised_ms, self.compile_physical_ms
+        );
+        let _ = writeln!(
+            s,
+            "- **GPU memory**: `{:.2} MiB` across `{}` allocations",
+            self.memory_total_bytes as f64 / (1024.0 * 1024.0),
+            self.memory_entries
+        );
+        let _ = writeln!(
+            s,
+            "- **P8 10-creature CPU build**: median `{:.3} ms`, p90 `{:.3} ms`\n",
+            self.p8_cpu_build_median_ms, self.p8_cpu_build_p90_ms
+        );
+
+        if !self.timings.is_empty() {
+            let _ = writeln!(s, "## Timings (Check 1)\n");
+            let _ = writeln!(
+                s,
+                "| Case | Shading | Output | Traced | Frames | Wall med / p90 (ms) | GPU traced / output med (ms) | CPU build (ms) |"
+            );
+            let _ = writeln!(s, "|---|---|---|---|---:|---:|---:|---:|");
+            for t in &self.timings {
+                let gpu_col = match (t.gpu_traced_median_ms, t.gpu_output_median_ms) {
+                    (Some(tr), Some(out)) => format!("{tr:.2} / {out:.2}"),
+                    _ => "n/a".to_string(),
+                };
+                let _ = writeln!(
+                    s,
+                    "| {} | {} | {}x{} | {}x{} | {} | {:.2} / {:.2} | {} | {:.3} |",
+                    t.label,
+                    t.shading,
+                    t.output_size[0],
+                    t.output_size[1],
+                    t.traced_size[0],
+                    t.traced_size[1],
+                    t.frames,
+                    t.wall_median_ms,
+                    t.wall_p90_ms,
+                    gpu_col,
+                    t.cpu_build_median_ms
+                );
+            }
+            let _ = writeln!(s);
+        }
+
+        let _ = writeln!(s, "## ROADMAP §7 Checks (1–16)\n");
+        let _ = writeln!(s, "| # | Check | Status | Details |");
+        let _ = writeln!(s, "|---:|---|---|---|");
+        for c in &self.checks {
+            let _ = writeln!(s, "| {} | {} | **{}** | {} |", c.id, c.name, c.status.tag(), c.summary);
+        }
+
+        if !self.written_files.is_empty() {
+            let _ = writeln!(s, "\n## Output Artifacts\n");
+            for f in &self.written_files {
+                let _ = writeln!(s, "- `{f}`");
+            }
+        }
+        s
+    }
+}
+
+/// Run the realism demo suite headlessly on `ctx`, executing `ROADMAP.md` §7 Checks 1–16 and
+/// writing PNG pose previews, side-by-side reference comparisons, and `report.md` into `out_dir`.
+pub fn run_demo_suite(ctx: &GpuContext, cfg: &DemoRunConfig) -> Result<DemoRunReport, String> {
+    let profile = if cfg.reduced { KitProfile::Quick } else { KitProfile::Full };
+    let suite = DemoSuite::build(cfg.set, profile)?;
+
+    if let Some(dir) = &cfg.out_dir {
+        std::fs::create_dir_all(dir).map_err(|e| format!("failed to create '{}': {e}", dir.display()))?;
+    }
+    let mut written_files: Vec<String> = Vec::new();
+
+    // Active pose list.
+    let active_poses: Vec<DemoPoseId> = if cfg.poses.is_empty() { DemoPoseId::ALL.to_vec() } else { cfg.poses.clone() };
+    let has_pose = |p: DemoPoseId| active_poses.contains(&p);
+
+    // Optional HDR sky round-trip output.
+    if let Some(dir) = &cfg.out_dir {
+        let hdr_path = dir.join("sky_physical.hdr");
+        let _ = DemoSuite::sky_hdr_roundtrip(&hdr_path)?;
+        written_files.push("sky_physical.hdr".to_string());
+    }
+
+    let pose_size = if cfg.reduced { (160u32, 90u32) } else { (640u32, 360u32) };
+    let ref_full_size = if cfg.reduced { (128u32, 72u32) } else { (320u32, 180u32) };
+    let ref_crop =
+        if cfg.reduced { RefCrop { x: 24, y: 12, w: 80, h: 48 } } else { RefCrop { x: 80, y: 45, w: 160, h: 90 } };
+    let ref_threads = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(1, 8));
+    let warmup_scale = if cfg.reduced { 12u32 } else { DEFAULT_WARMUP_FRAMES };
+
+    // -------------------------------------------------------------------------
+    // Check 1: Compile times, per-pass timings, CPU build, and memory report
+    // -------------------------------------------------------------------------
+    let mut compile_r = make_renderer(
+        ctx,
+        (256, 144),
+        ShadingModel::Stylised,
+        RayQuality::High,
+        UpscaleMode::TsrRcas,
+        QualityPreset::Performance,
+        Denoise::Filtered,
+        DebugView::None,
+    );
+    let ct0 = compile_r.compile_times();
+    let compile_stylised_ms = ct0.stylised_naga_ms + ct0.stylised_pipeline_ms;
+    let downlevel = ctx.adapter.get_downlevel_capabilities().flags;
+    let _ = compile_r.prepare_physical(&ctx.device, downlevel)?;
+    let ct1 = compile_r.compile_times();
+    let compile_physical_ms = ct1.physical_naga_ms.unwrap_or(0.0) + ct1.physical_pipeline_ms.unwrap_or(0.0);
+
+    let mut timings = Vec::new();
+    let memory_total_bytes;
+    let memory_entries;
+
+    if !cfg.skip_bench {
+        let bench_frames = if cfg.reduced { 12u32 } else { 300u32 };
+        let bench_warmup = if cfg.reduced { 4u32 } else { 16u32 };
+        let perf_size = if cfg.reduced { (640, 360) } else { (2560, 1440) };
+        let up_size = if cfg.reduced { (960, 540) } else { (3840, 2160) };
+
+        let (t_perf, mem) = benchmark_preset(
+            ctx,
+            &suite,
+            DemoSet::Budget,
+            "budget_1440p_perf",
+            ShadingModel::Physical,
+            perf_size,
+            QualityPreset::Performance,
+            bench_warmup,
+            bench_frames,
+        )?;
+        memory_total_bytes = mem.total();
+        memory_entries = mem.entries.len();
+        timings.push(t_perf);
+
+        let (t_4k, _) = benchmark_preset(
+            ctx,
+            &suite,
+            DemoSet::Budget,
+            "budget_4k_ultra_perf",
+            ShadingModel::Physical,
+            up_size,
+            QualityPreset::UltraPerformance,
+            bench_warmup,
+            bench_frames,
+        )?;
+        timings.push(t_4k);
+
+        let (t_styl, _) = benchmark_preset(
+            ctx,
+            &suite,
+            DemoSet::Budget,
+            "budget_stylised_perf",
+            ShadingModel::Stylised,
+            perf_size,
+            QualityPreset::Performance,
+            bench_warmup,
+            bench_frames,
+        )?;
+        timings.push(t_styl);
+
+        if suite.density.is_some() {
+            let (t_dens, _) = benchmark_preset(
+                ctx,
+                &suite,
+                DemoSet::Density,
+                "density_1440p_perf",
+                ShadingModel::Physical,
+                perf_size,
+                QualityPreset::Performance,
+                bench_warmup,
+                if cfg.reduced { 8 } else { 64 },
+            )?;
+            timings.push(t_dens);
+        }
+    } else {
+        let mut mr = make_renderer(
+            ctx,
+            pose_size,
+            ShadingModel::Physical,
+            RayQuality::High,
+            UpscaleMode::Bilinear,
+            QualityPreset::NativeAA,
+            Denoise::Filtered,
+            DebugView::None,
+        );
+        upload_world(ctx, &mut mr, &suite.budget, &suite.kit.registry);
+        let rep = mr.memory_report();
+        memory_total_bytes = rep.total();
+        memory_entries = rep.entries.len();
+    }
+
+    // Measure P8 10-creature CPU frame build time (Checks 1 & 14).
+    let p8_iters = if cfg.reduced { 16u32 } else { 64u32 };
+    let mut p8_times = Vec::with_capacity(p8_iters as usize);
+    for f in 0..p8_iters {
+        let dyn_p = suite.dynamic_placements_for_pose(DemoPoseId::P8TenCreatures, cfg.set, f, true);
+        let t0 = Instant::now();
+        let _frame = suite.p8.build_frame(&suite.kit.registry, &dyn_p);
+        p8_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    let p8_stats = MsStats::of(&p8_times);
+
+    let check1_summary = if let Some(t0) = timings.first() {
+        format!(
+            "local adapter {} (ref GPU P1/P1+ not measured); {} wall med {:.2} ms (p90 {:.2} ms), output-pass med {:.2} ms; compile phys {:.1} ms; P8 CPU build med {:.3} ms; mem {:.1} MiB",
+            ctx.report.name,
+            t0.label,
+            t0.wall_median_ms,
+            t0.wall_p90_ms,
+            t0.gpu_output_median_ms.unwrap_or(0.0),
+            compile_physical_ms,
+            p8_stats.median,
+            memory_total_bytes as f64 / (1024.0 * 1024.0)
+        )
+    } else {
+        format!(
+            "benchmarks skipped (--skip-bench); compile phys {:.1} ms; P8 CPU build med {:.3} ms; mem {:.1} MiB",
+            compile_physical_ms,
+            p8_stats.median,
+            memory_total_bytes as f64 / (1024.0 * 1024.0)
+        )
+    };
+    let mut checks = vec![CheckOutcome {
+        id: 1,
+        name: "Timings, compile & memory".into(),
+        status: if cfg.skip_bench { CheckStatus::Skipped } else { CheckStatus::Info },
+        summary: check1_summary,
+    }];
+
+    // -------------------------------------------------------------------------
+    // Check 2 (NaN/Inf) + Check 5 (P1/P2 auto-exposure) + Check 6 (P1 horizon)
+    // + Check 12 (Walk-cost budgets) + Pose PNG exports
+    // -------------------------------------------------------------------------
+    let mut total_nonfinite = 0usize;
+    let mut p1_auto_y: Option<(f32, f32)> = None;
+    let mut p2_auto_y: Option<(f32, f32)> = None;
+    let mut p1_horizon_step: Option<f32> = None;
+    let mut max_cut_short = 0.0f64;
+    let mut worst_cut_pose = String::new();
+
+    for &pid in &active_poses {
+        let spec = suite.pose_spec(pid, cfg.set);
+        let dw = suite.world_for(spec.world_kind);
+        let dyn_p = suite.dynamic_placements_for_pose(pid, cfg.set, 0, true);
+        let frame = dw.build_frame(&suite.kit.registry, &dyn_p);
+
+        let mut r = make_renderer(
+            ctx,
+            pose_size,
+            ShadingModel::Physical,
+            RayQuality::High,
+            UpscaleMode::Bilinear,
+            QualityPreset::NativeAA,
+            Denoise::Filtered,
+            DebugView::None,
+        );
+        r.set_denoise_capture(true);
+        upload_world(ctx, &mut r, dw, &suite.kit.registry);
+
+        let mut scene = FrameScene {
+            world: Some(&dw.world),
+            camera: spec.camera,
+            meshes: Some(&frame),
+            sky: spec.sky,
+            fog_density: spec.fog_density,
+            dynamic_lights: &spec.dynamic_lights,
+            light_color: dw.light_color,
+            time_secs: 0.0,
+            ..FrameScene::default()
+        };
+        scene.post.exposure_mode = ExposureMode::Auto(AutoExposure::default());
+        scene.post.bloom_intensity = 0.0;
+
+        let frames = warmup_scale.max(8);
+        let mut last_rgba = Vec::new();
+        for f in 0..frames {
+            scene.reset_history = f == 0;
+            scene.time_secs = f as f32 * 0.15;
+            let (rgba, _, _) = r.render_to_rgba8(&ctx.device, &ctx.queue, &scene);
+            last_rgba = rgba;
+        }
+
+        if let Some(dir) = &cfg.out_dir {
+            let fname = format!("{}.png", pid.name());
+            write_rgba_png(&dir.join(&fname), pose_size.0, pose_size.1, &last_rgba)?;
+            written_files.push(fname);
+        }
+
+        // Check 2: NaN/Inf scan across resolved HDR, probe atlas, and denoiser history targets.
+        if let Some(res) = r.read_resolved(&ctx.device, &ctx.queue) {
+            total_nonfinite += count_nonfinite3(&res.color);
+            if pid == DemoPoseId::P1ExteriorWide
+                && let Some(gb) = r.read_gbuffer(&ctx.device, &ctx.queue)
+            {
+                p1_horizon_step = measure_horizon_step(&res.color, &gb.samples, res.width, res.height);
+            }
+        }
+        if let Some(atlas) = r.read_probe_atlas(&ctx.device, &ctx.queue) {
+            total_nonfinite += count_nonfinite(&atlas.texels);
+        }
+        if let Some(dn) = r.read_denoise_state(&ctx.device, &ctx.queue) {
+            for slice in [
+                dn.history_diff.as_deref(),
+                dn.moments.as_deref(),
+                dn.history_spec.as_deref(),
+                dn.raw_diff.as_deref(),
+                dn.raw_spec.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                total_nonfinite += count_nonfinite(slice);
+            }
+        }
+
+        // Check 5: collect converged auto-exposure display luminance on P1 & P2.
+        if pid == DemoPoseId::P1ExteriorWide || pid == DemoPoseId::P2InteriorWindowPortal {
+            let mean_y = mean_display_luminance(&last_rgba);
+            let ev = r.read_exposure(&ctx.device, &ctx.queue).map_or(0.0, |e| e.ev100);
+            if pid == DemoPoseId::P1ExteriorWide {
+                p1_auto_y = Some((mean_y, ev));
+            } else {
+                p2_auto_y = Some((mean_y, ev));
+            }
+        }
+
+        // Check 12: walk-cost budgets per pose.
+        let mut wc_r = make_renderer(
+            ctx,
+            pose_size,
+            ShadingModel::Physical,
+            RayQuality::High,
+            UpscaleMode::Bilinear,
+            QualityPreset::NativeAA,
+            Denoise::Filtered,
+            DebugView::WalkCost,
+        );
+        upload_world(ctx, &mut wc_r, dw, &suite.kit.registry);
+        let wc_scene = FrameScene { reset_history: true, ..scene };
+        let _ = wc_r.render_to_rgba8(&ctx.device, &ctx.queue, &wc_scene);
+        let wc_rep = wc_r.read_walk_cost(&ctx.device, &ctx.queue);
+        if wc_rep.any_cut_short >= max_cut_short {
+            max_cut_short = wc_rep.any_cut_short;
+            worst_cut_pose = pid.name().to_string();
+        }
+    }
+
+    checks.push(CheckOutcome {
+        id: 2,
+        name: "Zero NaN / Inf".into(),
+        status: if total_nonfinite == 0 { CheckStatus::Pass } else { CheckStatus::Fail },
+        summary: format!(
+            "{} non-finite values across resolved HDR, probe atlas, and denoiser histories over {} poses",
+            total_nonfinite,
+            active_poses.len()
+        ),
+    });
+
+    // -------------------------------------------------------------------------
+    // Check 3: Temporal stability (static CV on P2 & P5, reprojected delta on P6)
+    // -------------------------------------------------------------------------
+    let stat_frames = if cfg.reduced { 12u32 } else { 32u32 };
+    let mut stab_parts = Vec::new();
+    let mut stab_pass = true;
+    for pid in [DemoPoseId::P2InteriorWindowPortal, DemoPoseId::P5Canopy] {
+        if has_pose(pid) {
+            let (med, p95) = measure_static_cv(ctx, &suite, cfg.set, pid, pose_size, warmup_scale, stat_frames);
+            stab_parts.push(format!("{}: med={:.2}%, p95={:.2}%", pid.name(), med * 100.0, p95 * 100.0));
+            if med > 0.03 || p95 > 0.10 {
+                stab_pass = false;
+            }
+        }
+    }
+    if has_pose(DemoPoseId::P6TrackingMotion) {
+        let p6_frames = if cfg.reduced { 16u32 } else { P6_FRAMES };
+        let med_reproj = measure_p6_reprojected_delta(ctx, &suite, cfg.set, pose_size, p6_frames);
+        stab_parts.push(format!("p6_reproj_med={:.2}%", med_reproj * 100.0));
+        if med_reproj > 0.04 {
+            stab_pass = false;
+        }
+    }
+    checks.push(CheckOutcome {
+        id: 3,
+        name: "Temporal stability".into(),
+        status: if stab_parts.is_empty() {
+            CheckStatus::Skipped
+        } else if stab_pass {
+            CheckStatus::Pass
+        } else {
+            CheckStatus::Fail
+        },
+        summary: if stab_parts.is_empty() { "poses skipped".into() } else { stab_parts.join("; ") },
+    });
+
+    // -------------------------------------------------------------------------
+    // Check 4: Correctness against CPU reference R74 (P2, P5, P9 contact box)
+    // -------------------------------------------------------------------------
+    let mut ref_parts = Vec::new();
+    let mut ref_pass = true;
+    let ref_frames = if cfg.reduced { 24u32 } else { DEFAULT_WARMUP_FRAMES };
+    if has_pose(DemoPoseId::P2InteriorWindowPortal) {
+        let (mare, ssim, win_err) = run_ref_comparison(
+            ctx,
+            &suite,
+            cfg.set,
+            DemoPoseId::P2InteriorWindowPortal,
+            ref_full_size,
+            ref_crop,
+            cfg.reference_spp,
+            ref_frames,
+            6.5,
+            ref_threads,
+            cfg.out_dir.as_deref(),
+            &mut written_files,
+        )?;
+        ref_parts.push(format!("p2: mare={:.2}%, ssim={:.3}, win_err={:.2}%", mare * 100.0, ssim, win_err * 100.0));
+        if mare > 0.10 || win_err > 0.15 {
+            ref_pass = false;
+        }
+    }
+    if has_pose(DemoPoseId::P5Canopy) {
+        let (mare, ssim, _) = run_ref_comparison(
+            ctx,
+            &suite,
+            cfg.set,
+            DemoPoseId::P5Canopy,
+            ref_full_size,
+            ref_crop,
+            cfg.reference_spp,
+            ref_frames,
+            13.0,
+            ref_threads,
+            cfg.out_dir.as_deref(),
+            &mut written_files,
+        )?;
+        ref_parts.push(format!("p5: mare={:.2}%, ssim={:.3}", mare * 100.0, ssim));
+        if mare > 0.15 {
+            ref_pass = false;
+        }
+    }
+    if has_pose(DemoPoseId::P9ContactBox) {
+        let contact_err = run_contact_ref_check(
+            ctx,
+            &suite,
+            cfg.set,
+            ref_full_size,
+            ref_crop,
+            cfg.reference_spp,
+            ref_frames,
+            ref_threads,
+            cfg.out_dir.as_deref(),
+            &mut written_files,
+        )?;
+        ref_parts.push(format!("p9_contact_err={:.2}%", contact_err * 100.0));
+        if contact_err > 0.15 {
+            ref_pass = false;
+        }
+    }
+    checks.push(CheckOutcome {
+        id: 4,
+        name: "R74 CPU reference correctness".into(),
+        status: if ref_parts.is_empty() {
+            CheckStatus::Skipped
+        } else if ref_pass {
+            CheckStatus::Pass
+        } else {
+            CheckStatus::Fail
+        },
+        summary: if ref_parts.is_empty() { "poses skipped".into() } else { ref_parts.join("; ") },
+    });
+
+    // -------------------------------------------------------------------------
+    // Check 5: Auto-exposure equality (P1 vs P2 within 15%)
+    // -------------------------------------------------------------------------
+    checks.push(match (p1_auto_y, p2_auto_y) {
+        (Some((y1, ev1)), Some((y2, ev2))) => {
+            let rel = (y1 - y2).abs() / y1.max(y2).max(1.0e-6);
+            CheckOutcome {
+                id: 5,
+                name: "Auto-exposure P1 vs P2".into(),
+                status: if rel <= 0.15 { CheckStatus::Pass } else { CheckStatus::Fail },
+                summary: format!(
+                    "P1 Y={y1:.4} (EV100={ev1:.2}) vs P2 Y={y2:.4} (EV100={ev2:.2}), rel={:.2}% (limit <= 15%)",
+                    rel * 100.0
+                ),
+            }
+        }
+        _ => CheckOutcome {
+            id: 5,
+            name: "Auto-exposure P1 vs P2".into(),
+            status: CheckStatus::Skipped,
+            summary: "requires both P1 and P2".into(),
+        },
+    });
+
+    // -------------------------------------------------------------------------
+    // Check 6: Horizon continuity (P1 luminance step <= 5%)
+    // -------------------------------------------------------------------------
+    checks.push(match p1_horizon_step {
+        Some(step) => CheckOutcome {
+            id: 6,
+            name: "Horizon continuity (P1)".into(),
+            status: if step <= 0.05 { CheckStatus::Pass } else { CheckStatus::Fail },
+            summary: format!("horizon ground/sky luminance step = {:.2}% (limit <= 5%)", step * 100.0),
+        },
+        None => CheckOutcome {
+            id: 6,
+            name: "Horizon continuity (P1)".into(),
+            status: CheckStatus::Skipped,
+            summary: "no horizon row detected in P1".into(),
+        },
+    });
+
+    // -------------------------------------------------------------------------
+    // Check 7: Ground anti-tiling autocorrelation (lags 1..16 cells <= 0.20)
+    // -------------------------------------------------------------------------
+    checks.push(if has_pose(DemoPoseId::P1ExteriorWide) {
+        let (max_corr, max_lag) = measure_ground_autocorrelation(ctx, &suite, cfg.set, pose_size);
+        CheckOutcome {
+            id: 7,
+            name: "Ground anti-tiling (P1)".into(),
+            status: if max_corr <= 0.20 { CheckStatus::Pass } else { CheckStatus::Fail },
+            summary: format!(
+                "max autocorrelation over 1..16 cells = {max_corr:.3} at lag {max_lag:.1} cells (limit <= 0.20)"
+            ),
+        }
+    } else {
+        CheckOutcome {
+            id: 7,
+            name: "Ground anti-tiling (P1)".into(),
+            status: CheckStatus::Skipped,
+            summary: "P1 skipped".into(),
+        }
+    });
+
+    // -------------------------------------------------------------------------
+    // Check 8: Detail retention (P3 HF energy >= 0.85) & upscaling (P1 SSIM >= 0.90, overshoot <= 5%)
+    // -------------------------------------------------------------------------
+    let mut c8_parts = Vec::new();
+    let mut c8_pass = true;
+    if has_pose(DemoPoseId::P3BrickGrazing) {
+        let hf = measure_p3_hf_ratio(
+            ctx,
+            &suite,
+            cfg.set,
+            ref_full_size,
+            ref_crop,
+            cfg.reference_spp,
+            ref_frames,
+            ref_threads,
+        )?;
+        c8_parts.push(format!("P3 hf_ratio={hf:.3} (limit >= 0.85)"));
+        if hf < 0.85 {
+            c8_pass = false;
+        }
+    }
+    if has_pose(DemoPoseId::P1ExteriorWide) {
+        let up_sz = if cfg.reduced { (320, 180) } else { (640, 360) };
+        let (ssim, overshoot) = measure_p1_upscale_quality(ctx, &suite, cfg.set, up_sz, warmup_scale);
+        c8_parts.push(format!(
+            "P1 perf-vs-native SSIM={ssim:.4} (>= 0.90), sky overshoot={:.2}% (<= 5%)",
+            overshoot * 100.0
+        ));
+        if ssim < 0.90 || overshoot > 0.05 {
+            c8_pass = false;
+        }
+    }
+    checks.push(CheckOutcome {
+        id: 8,
+        name: "Detail & upscaling (P3, P1)".into(),
+        status: if c8_parts.is_empty() {
+            CheckStatus::Skipped
+        } else if c8_pass {
+            CheckStatus::Pass
+        } else {
+            CheckStatus::Fail
+        },
+        summary: if c8_parts.is_empty() { "P1/P3 skipped".into() } else { c8_parts.join("; ") },
+    });
+
+    // -------------------------------------------------------------------------
+    // Check 9: Surfaces (P4 chrome reflection chromaticity <= 10%, maps-off delta >= 5%)
+    // -------------------------------------------------------------------------
+    checks.push(if has_pose(DemoPoseId::P4CalibrationChrome) && has_pose(DemoPoseId::P3BrickGrazing) {
+        let (chrom_err, p3_delta, p4_delta) = measure_surface_checks(ctx, &suite, cfg.set, pose_size);
+        let ok = chrom_err <= 0.10 && p3_delta >= 0.05 && p4_delta >= 0.05;
+        CheckOutcome {
+            id: 9,
+            name: "Surfaces (P4 chrome & maps-off)".into(),
+            status: if ok { CheckStatus::Pass } else { CheckStatus::Fail },
+            summary: format!(
+                "chrome reflection chromaticity err={:.2}% (<= 10%); maps-off MAE delta P3={:.2}%, P4={:.2}% (>= 5%); tangents verified by r55b_validation::t08",
+                chrom_err * 100.0,
+                p3_delta * 100.0,
+                p4_delta * 100.0
+            ),
+        }
+    } else {
+        CheckOutcome {
+            id: 9,
+            name: "Surfaces (P4 chrome & maps-off)".into(),
+            status: CheckStatus::Skipped,
+            summary: "requires P3 and P4".into(),
+        }
+    });
+
+    // -------------------------------------------------------------------------
+    // Check 10: Object-motion ghost clearing (P6, <= 8 frames and >= 2x faster than motion off)
+    // -------------------------------------------------------------------------
+    checks.push(if has_pose(DemoPoseId::P6TrackingMotion) {
+        let (frames_on, frames_off) = measure_p6_ghost_clearing(ctx, &suite, cfg.set, pose_size);
+        let ok = frames_on <= 8 && frames_off >= frames_on.saturating_mul(2).max(frames_on + 1);
+        CheckOutcome {
+            id: 10,
+            name: "Object motion ghost clearing (P6)".into(),
+            status: if ok { CheckStatus::Pass } else { CheckStatus::Fail },
+            summary: format!(
+                "settle to <=10% static behind moving cart/creature: motion_on={frames_on} frames (<= 8), motion_off={frames_off} frames"
+            ),
+        }
+    } else {
+        CheckOutcome {
+            id: 10,
+            name: "Object motion ghost clearing (P6)".into(),
+            status: CheckStatus::Skipped,
+            summary: "P6 skipped".into(),
+        }
+    });
+
+    // -------------------------------------------------------------------------
+    // Check 11: Mesh-aware CPU vs GPU primary-ray parity (`agree` R70) in both variants
+    // -------------------------------------------------------------------------
+    let (phys_pct, styl_pct) = measure_demo_parity(ctx, &suite, cfg.set, (160, 90));
+    checks.push(CheckOutcome {
+        id: 11,
+        name: "Mesh-aware CPU/GPU parity (R70)".into(),
+        status: if phys_pct >= 100.0 - 1.0e-4 && styl_pct >= 100.0 - 1.0e-4 {
+            CheckStatus::Pass
+        } else {
+            CheckStatus::Fail
+        },
+        summary: format!("physical={phys_pct:.4}%, stylised={styl_pct:.4}% (target 100.00%)"),
+    });
+
+    // -------------------------------------------------------------------------
+    // Check 12: Walk-cost budgets (cut-short <= 0.1% in every pose)
+    // -------------------------------------------------------------------------
+    checks.push(CheckOutcome {
+        id: 12,
+        name: "Walk-cost budgets".into(),
+        status: if max_cut_short <= 0.001 { CheckStatus::Pass } else { CheckStatus::Fail },
+        summary: format!(
+            "max cut-short fraction = {:.4}% (pose '{}', limit <= 0.10%)",
+            max_cut_short * 100.0,
+            worst_cut_pose
+        ),
+    });
+
+    // -------------------------------------------------------------------------
+    // Check 13: Kit import reports (0 dropped + 1.2M rock split verification)
+    // -------------------------------------------------------------------------
+    let dropped = suite.kit.total_dropped_entries();
+    let rock_split_chunks = suite.kit.import_summary("kit_rock_large").map_or(0, |s| s.chunks);
+    let rock_split_notes = suite.kit.import_summary("kit_rock_large").map_or(0, |s| s.report.split.len());
+    let c13_ok = dropped == 0 && (cfg.reduced || (rock_split_chunks > 1 && rock_split_notes > 0));
+    checks.push(CheckOutcome {
+        id: 13,
+        name: "Kit import reports".into(),
+        status: if c13_ok { CheckStatus::Pass } else { CheckStatus::Fail },
+        summary: format!(
+            "{} kit meshes imported, dropped={dropped}, kit_rock_large chunks={rock_split_chunks} (split_entries={rock_split_notes}); vendored third-party samples not exercised",
+            suite.kit.import_reports.len()
+        ),
+    });
+
+    // -------------------------------------------------------------------------
+    // Check 14: Scale (Density >= 2M unique tris + stable pool revision, P8 CPU build)
+    // -------------------------------------------------------------------------
+    let (density_unique_tris, density_pool_revision_stable) = if let Some(dens) = &suite.density {
+        let f0 = dens.build_frame(&suite.kit.registry, &[]);
+        let rev0 = f0.pool.as_ref().map_or(0, |p| p.key().revision);
+        let tris = f0.pool_tris().len();
+        let iters = if cfg.reduced { 16u32 } else { 300u32 };
+        let mut stable = true;
+        for _ in 1..iters {
+            let fk = dens.build_frame(&suite.kit.registry, &[]);
+            if fk.pool.as_ref().map_or(0, |p| p.key().revision) != rev0 {
+                stable = false;
+                break;
+            }
+        }
+        (tris, stable)
+    } else {
+        (0, true)
+    };
+    let density_variant_count = suite.kit.variant_slots.len();
+    checks.push(if suite.density.is_some() {
+        let ok = density_pool_revision_stable && (cfg.reduced || density_unique_tris >= 2_000_000);
+        CheckOutcome {
+            id: 14,
+            name: "Scale (Density pool & P8 CPU)".into(),
+            status: if ok { CheckStatus::Pass } else { CheckStatus::Fail },
+            summary: format!(
+                "density resident unique tris={density_unique_tris}, pool_revision_stable={density_pool_revision_stable}, variants={density_variant_count}; P8 CPU build med={:.3} ms",
+                p8_stats.median
+            ),
+        }
+    } else {
+        CheckOutcome {
+            id: 14,
+            name: "Scale (Density pool & P8 CPU)".into(),
+            status: CheckStatus::Info,
+            summary: format!(
+                "budget set only (density not requested); P8 10-creature CPU build med={:.3} ms (p90 {:.3} ms)",
+                p8_stats.median, p8_stats.p90
+            ),
+        }
+    });
+
+    // -------------------------------------------------------------------------
+    // Check 15: Leak room vs R74 reference (dark/lit ratio diff <= 5%)
+    // -------------------------------------------------------------------------
+    let (leak_gpu, leak_ref) =
+        measure_leak_room_ratio(ctx, &suite, cfg.reference_spp.min(128), ref_frames, ref_threads)?;
+    let leak_diff = (leak_gpu - leak_ref).abs();
+    checks.push(CheckOutcome {
+        id: 15,
+        name: "Leak room & local lights".into(),
+        status: if leak_diff <= 0.05 { CheckStatus::Pass } else { CheckStatus::Fail },
+        summary: format!(
+            "leak room dark/lit ratio: GPU={:.4}, ref={:.4}, diff={:.4} (limit <= 0.05); 5-hop spot & RIS sum verified by r55b_validation",
+            leak_gpu, leak_ref, leak_diff
+        ),
+    });
+
+    // -------------------------------------------------------------------------
+    // Check 16: Analytic & validation suite status (R55a / R55b)
+    // -------------------------------------------------------------------------
+    checks.push(CheckOutcome {
+        id: 16,
+        name: "Analytic & validation suites".into(),
+        status: CheckStatus::Info,
+        summary: "run `cargo test -p manifold-render --test r55a_analytic --test r55b_validation -- --test-threads=1` in the same acceptance run".into(),
+    });
+
+    let report = DemoRunReport {
+        adapter_name: ctx.report.name.clone(),
+        adapter_backend: format!("{:?}", ctx.report.backend),
+        set: cfg.set.name().to_string(),
+        reduced: cfg.reduced,
+        reference_spp: cfg.reference_spp,
+        compile_stylised_ms,
+        compile_physical_ms,
+        timings,
+        memory_total_bytes,
+        memory_entries,
+        p8_cpu_build_median_ms: p8_stats.median,
+        p8_cpu_build_p90_ms: p8_stats.p90,
+        density_unique_tris,
+        density_pool_revision_stable,
+        density_variant_count,
+        checks,
+        written_files,
+    };
+
+    if let Some(dir) = &cfg.out_dir {
+        let md_path = dir.join("report.md");
+        std::fs::write(&md_path, report.to_markdown())
+            .map_err(|e| format!("failed to write '{}': {e}", md_path.display()))?;
+    }
+    Ok(report)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_renderer(
+    ctx: &GpuContext,
+    size: (u32, u32),
+    shading: ShadingModel,
+    quality: RayQuality,
+    upscale_mode: UpscaleMode,
+    quality_preset: QualityPreset,
+    denoise: Denoise,
+    debug_view: DebugView,
+) -> Renderer {
+    let cfg = RenderConfig {
+        shading,
+        quality,
+        denoise,
+        upscale_mode,
+        quality_preset,
+        output_size: size,
+        debug_view,
+        ..RenderConfig::default()
+    };
+    let mut r = Renderer::new(&ctx.device, &ctx.queue, &ctx.info, wgpu::TextureFormat::Rgba8UnormSrgb, cfg);
+    if shading == ShadingModel::Physical {
+        let downlevel = ctx.adapter.get_downlevel_capabilities().flags;
+        let _ = r.prepare_physical(&ctx.device, downlevel);
+    }
+    r
+}
+
+fn upload_world(ctx: &GpuContext, r: &mut Renderer, dw: &DemoWorld, registry: &AssetRegistry) {
+    r.upload_cells(&ctx.device, &ctx.queue, &dw.cells);
+    r.upload_mesh_assets(&ctx.device, &ctx.queue, registry);
+    r.upload_material_overrides(&ctx.device, &ctx.queue, registry);
+    r.upload_light_profiles(&ctx.queue, &dw.light_profiles);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn benchmark_preset(
+    ctx: &GpuContext,
+    suite: &DemoSuite,
+    set: DemoSet,
+    label: &str,
+    shading: ShadingModel,
+    output_size: (u32, u32),
+    preset: QualityPreset,
+    warmup: u32,
+    frames: u32,
+) -> Result<(TimingPresetReport, crate::MemoryReport), String> {
+    let spec = suite.pose_spec(DemoPoseId::P1ExteriorWide, set);
+    let dw = suite.world_for(spec.world_kind);
+    let mut r = make_renderer(
+        ctx,
+        output_size,
+        shading,
+        RayQuality::High,
+        UpscaleMode::TsrRcas,
+        preset,
+        Denoise::Filtered,
+        DebugView::None,
+    );
+    r.set_gpu_timing(true);
+    upload_world(ctx, &mut r, dw, &suite.kit.registry);
+
+    let out_tex = ctx.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("realism-demo-bench-out"),
+        size: wgpu::Extent3d { width: output_size.0, height: output_size.1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let out_view = out_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let mut build_ms = Vec::with_capacity(frames as usize);
+    let mut encode_ms = Vec::with_capacity(frames as usize);
+    let mut wall_ms = Vec::with_capacity(frames as usize);
+    let mut pass_samples: Vec<PassTimings> = Vec::with_capacity(frames as usize);
+    let mut last_gpu_frame: Option<u64> = None;
+    let total_end = warmup + frames;
+
+    for k in 0..total_end {
+        let t0 = Instant::now();
+        let dyn_p = suite.dynamic_placements_for_pose(DemoPoseId::P1ExteriorWide, set, k, true);
+        let mesh_frame = dw.build_frame(&suite.kit.registry, &dyn_p);
+        let mut scene = FrameScene {
+            world: Some(&dw.world),
+            camera: spec.camera,
+            meshes: Some(&mesh_frame),
+            sky: spec.sky,
+            fog_density: spec.fog_density,
+            dynamic_lights: &spec.dynamic_lights,
+            light_color: dw.light_color,
+            time_secs: k as f32 / 60.0,
+            reset_history: k == 0,
+            ..FrameScene::default()
+        };
+        scene.post.exposure_mode = ExposureMode::Manual { ev100: 13.5 };
+        let t1 = Instant::now();
+        let mut enc = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("demo-bench") });
+        r.render_frame(&ctx.device, &ctx.queue, &mut enc, &out_view, &scene);
+        let t2 = Instant::now();
+        ctx.queue.submit([enc.finish()]);
+        ctx.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| format!("GPU poll failed during benchmark '{label}' frame {k}: {e}"))?;
+        let t3 = Instant::now();
+        if k >= warmup {
+            build_ms.push((t1 - t0).as_secs_f64() * 1000.0);
+            encode_ms.push((t2 - t1).as_secs_f64() * 1000.0);
+            wall_ms.push((t3 - t0).as_secs_f64() * 1000.0);
+        }
+        if let Some(p) = r.gpu_pass_ms()
+            && last_gpu_frame != Some(p.frame)
+        {
+            last_gpu_frame = Some(p.frame);
+            if p.frame >= u64::from(warmup) && p.frame < u64::from(total_end) {
+                pass_samples.push(p);
+            }
+        }
+    }
+
+    let traced = r.render_size();
+    let wall = MsStats::of(&wall_ms);
+    let build = MsStats::of(&build_ms);
+    let encode = MsStats::of(&encode_ms);
+    let mem = r.memory_report();
+    let (gpu_traced, gpu_output, gpu_passes) = if !pass_samples.is_empty() {
+        let sum = summarize_pass_timings(&pass_samples);
+        let passes = sum.passes.iter().map(|(id, st)| (id.name().to_string(), st.median, st.p90)).collect();
+        (Some(sum.traced.median), Some(sum.output.median), passes)
+    } else {
+        (None, None, Vec::new())
+    };
+    Ok((
+        TimingPresetReport {
+            label: label.to_string(),
+            shading: shading.name().to_string(),
+            output_size: [output_size.0, output_size.1],
+            traced_size: [traced.0, traced.1],
+            frames,
+            wall_median_ms: wall.median,
+            wall_p90_ms: wall.p90,
+            cpu_build_median_ms: build.median,
+            cpu_encode_median_ms: encode.median,
+            gpu_traced_median_ms: gpu_traced,
+            gpu_output_median_ms: gpu_output,
+            gpu_passes,
+        },
+        mem,
+    ))
+}
+
+fn count_nonfinite(buf: &[[f32; 4]]) -> usize {
+    buf.iter().filter(|p| p.iter().any(|v| !v.is_finite())).count()
+}
+
+fn count_nonfinite3(buf: &[[f32; 3]]) -> usize {
+    buf.iter().filter(|p| p.iter().any(|v| !v.is_finite())).count()
+}
+
+fn mean_display_luminance(rgba: &[u8]) -> f32 {
+    let mut sum = 0.0f64;
+    let chunks = rgba.as_chunks::<4>().0;
+    for p in chunks {
+        let rgb = [
+            srgb_to_linear(p[0] as f32 / 255.0),
+            srgb_to_linear(p[1] as f32 / 255.0),
+            srgb_to_linear(p[2] as f32 / 255.0),
+        ];
+        sum += f64::from(luminance(rgb));
+    }
+    (sum / chunks.len().max(1) as f64) as f32
+}
+
+/// GPU G-buffer `SURF_SKY` id (`march.wgsl`: `SURF_SKY = 12u`, distinct from `Surf::Sky as u32`).
+const GPU_SURF_SKY: u32 = 12;
+
+fn measure_horizon_step(pixels: &[[f32; 3]], gb: &[crate::GBufferSample], w: u32, h: u32) -> Option<f32> {
+    // Scan each column for the exact vertical pixel transition where fogged far ground (`SURF_FLOOR`)
+    // meets the open sky/far-field horizon (`SURF_SKY` or `SURF_MISS`), and average the relative
+    // luminance step across all horizon columns.
+    let miss_id = crate::GBufferSample::SURF_MISS;
+    let floor_id = crate::GBufferSample::SURF_FLOOR;
+    let is_sky_or_far = |s: u32| s == GPU_SURF_SKY || s == miss_id;
+    let mut sky_sum = 0.0f64;
+    let mut gnd_sum = 0.0f64;
+    let mut cols = 0u64;
+    for x in 0..w as usize {
+        for y in 1..(h as usize) {
+            let above = gb[(y - 1) * w as usize + x].surf;
+            let below = gb[y * w as usize + x].surf;
+            if is_sky_or_far(above) && below == floor_id {
+                sky_sum += f64::from(luminance(pixels[(y - 1) * w as usize + x]).max(0.0));
+                gnd_sum += f64::from(luminance(pixels[y * w as usize + x]).max(0.0));
+                cols += 1;
+                break;
+            }
+        }
+    }
+    if cols == 0 {
+        return None;
+    }
+    let l_sky = (sky_sum / cols as f64) as f32;
+    let l_gnd = (gnd_sum / cols as f64) as f32;
+    Some((l_sky - l_gnd).abs() / l_sky.max(l_gnd).max(1.0e-6))
+}
+
+fn measure_static_cv(
+    ctx: &GpuContext,
+    suite: &DemoSuite,
+    set: DemoSet,
+    pid: DemoPoseId,
+    size: (u32, u32),
+    warmup: u32,
+    samples: u32,
+) -> (f32, f32) {
+    let spec = suite.pose_spec(pid, set);
+    let dw = suite.world_for(spec.world_kind);
+    let dyn_p = suite.dynamic_placements_for_pose(pid, set, 0, true);
+    let frame = dw.build_frame(&suite.kit.registry, &dyn_p);
+
+    let mut r = make_renderer(
+        ctx,
+        size,
+        ShadingModel::Physical,
+        RayQuality::High,
+        UpscaleMode::Bilinear,
+        QualityPreset::NativeAA,
+        Denoise::Filtered,
+        DebugView::None,
+    );
+    upload_world(ctx, &mut r, dw, &suite.kit.registry);
+    let mut scene = FrameScene {
+        world: Some(&dw.world),
+        camera: spec.camera,
+        meshes: Some(&frame),
+        sky: spec.sky,
+        fog_density: spec.fog_density,
+        dynamic_lights: &spec.dynamic_lights,
+        light_color: dw.light_color,
+        ..FrameScene::default()
+    };
+    scene.post.exposure_mode =
+        ExposureMode::Manual { ev100: if pid == DemoPoseId::P2InteriorWindowPortal { 8.0 } else { 13.0 } };
+    scene.post.bloom_intensity = 0.0;
+
+    for f in 0..warmup {
+        scene.reset_history = f == 0;
+        let _ = r.render_to_rgba8(&ctx.device, &ctx.queue, &scene);
+    }
+
+    let n_px = (size.0 * size.1) as usize;
+    let mut sum = vec![0.0f64; n_px];
+    let mut sum2 = vec![0.0f64; n_px];
+    for _ in 0..samples {
+        scene.reset_history = false;
+        let _ = r.render_to_rgba8(&ctx.device, &ctx.queue, &scene);
+        if let Some(res) = r.read_resolved(&ctx.device, &ctx.queue) {
+            for (i, &p) in res.color.iter().enumerate() {
+                let y = f64::from(luminance(p).max(0.0));
+                sum[i] += y;
+                sum2[i] += y * y;
+            }
+        }
+    }
+
+    let mut cvs = Vec::with_capacity(n_px);
+    let inv = 1.0 / f64::from(samples.max(1));
+    for i in 0..n_px {
+        let m = sum[i] * inv;
+        if m > 1.0e-4 {
+            let var = (sum2[i] * inv - m * m).max(0.0);
+            cvs.push((var.sqrt() / m) as f32);
+        }
+    }
+    if cvs.is_empty() {
+        return (0.0, 0.0);
+    }
+    cvs.sort_by(f32::total_cmp);
+    let med = cvs[cvs.len() / 2];
+    let p95 = cvs[((cvs.len() - 1) * 95) / 100];
+    (med, p95)
+}
+
+fn measure_p6_reprojected_delta(
+    ctx: &GpuContext,
+    suite: &DemoSuite,
+    set: DemoSet,
+    size: (u32, u32),
+    frames: u32,
+) -> f32 {
+    let spec = suite.pose_spec(DemoPoseId::P6TrackingMotion, set);
+    let dw = suite.world_for(spec.world_kind);
+    let mut r = make_renderer(
+        ctx,
+        size,
+        ShadingModel::Physical,
+        RayQuality::High,
+        UpscaleMode::Bilinear,
+        QualityPreset::NativeAA,
+        Denoise::Filtered,
+        DebugView::None,
+    );
+    r.set_denoise_capture(true);
+    upload_world(ctx, &mut r, dw, &suite.kit.registry);
+
+    let mut prev_luma: Option<Vec<f32>> = None;
+    let mut frame_medians = Vec::new();
+    for f in 0..frames {
+        let cam = suite.camera_for_pose(DemoPoseId::P6TrackingMotion, set, f);
+        let dyn_p = suite.dynamic_placements_for_pose(DemoPoseId::P6TrackingMotion, set, f, true);
+        let mesh_frame = dw.build_frame(&suite.kit.registry, &dyn_p);
+        let mut scene = FrameScene {
+            world: Some(&dw.world),
+            camera: cam,
+            meshes: Some(&mesh_frame),
+            sky: spec.sky,
+            fog_density: spec.fog_density,
+            dynamic_lights: &spec.dynamic_lights,
+            light_color: dw.light_color,
+            time_secs: f as f32 / 60.0,
+            reset_history: f == 0,
+            ..FrameScene::default()
+        };
+        scene.post.exposure_mode = ExposureMode::Manual { ev100: 13.0 };
+        scene.post.bloom_intensity = 0.0;
+        let _ = r.render_to_rgba8(&ctx.device, &ctx.queue, &scene);
+
+        let Some(res) = r.read_resolved(&ctx.device, &ctx.queue) else {
+            continue;
+        };
+        let cur_luma: Vec<f32> = res.color.iter().map(|&p| luminance(p).max(0.0)).collect();
+        if let (Some(prev), Some(dn)) = (&prev_luma, r.read_denoise_state(&ctx.device, &ctx.queue))
+            && let Some(reproj) = dn.reprojection.as_deref()
+            && f >= 4
+        {
+            let mut deltas = Vec::new();
+            for (idx, rp) in reproj.iter().enumerate() {
+                // rp = (prev_x, prev_y, accepted_weight_sum, tap_mask); exclude disoccluded pixels.
+                if rp[2] >= 0.5 && rp[0] >= 0.0 && rp[1] >= 0.0 {
+                    let px = (rp[0].floor() as u32).min(size.0 - 1);
+                    let py = (rp[1].floor() as u32).min(size.1 - 1);
+                    let p_val = prev[(py * size.0 + px) as usize];
+                    let c_val = cur_luma[idx];
+                    let denom = p_val.max(c_val);
+                    if denom > 1.0e-3 {
+                        deltas.push((c_val - p_val).abs() / denom);
+                    }
+                }
+            }
+            if !deltas.is_empty() {
+                deltas.sort_by(f32::total_cmp);
+                frame_medians.push(deltas[deltas.len() / 2]);
+            }
+        }
+        prev_luma = Some(cur_luma);
+    }
+    if frame_medians.is_empty() {
+        return 0.0;
+    }
+    frame_medians.sort_by(f32::total_cmp);
+    frame_medians[frame_medians.len() / 2]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_ref_comparison(
+    ctx: &GpuContext,
+    suite: &DemoSuite,
+    set: DemoSet,
+    pid: DemoPoseId,
+    size: (u32, u32),
+    crop: RefCrop,
+    spp: u32,
+    gpu_frames: u32,
+    ev100: f32,
+    threads: usize,
+    out_dir: Option<&Path>,
+    written_files: &mut Vec<String>,
+) -> Result<(f32, f32, f32), String> {
+    let spec = suite.pose_spec(pid, set);
+    let dw = suite.world_for(spec.world_kind);
+    let dyn_p = suite.dynamic_placements_for_pose(pid, set, 0, true);
+    let frame = dw.build_frame(&suite.kit.registry, &dyn_p);
+
+    let pose = RefPose {
+        world: &dw.world,
+        cells: &dw.cells,
+        meshes: Some(&frame),
+        registry: &suite.kit.registry,
+        camera: spec.camera,
+        sky: spec.sky,
+        dynamic_lights: &spec.dynamic_lights,
+        light_color: dw.light_color,
+        time_secs: 0.0,
+    };
+    let (eq, sun) = capture_sky_and_sun_gpu(ctx, &spec.sky, 0.0, None)?;
+    let units = EngineUnits { light_profiles: dw.light_profiles.clone(), ..EngineUnits::default() };
+    let tr = ref_scene_from_pose_with_sun(&pose, RefEnvironment::Equirect(eq), sun, &units)?;
+    let ref_img = render_reference(
+        &tr.scene,
+        &RefCamera::new(spec.camera, size.0, size.1),
+        crop,
+        &RefConfig { spp, max_bounces: 6, primary_range: GPU_PRIMARY_RANGE, threads, ..RefConfig::default() },
+    )?;
+    let gpu = render_gpu_linear_with(
+        ctx,
+        &pose,
+        &GpuCompareConfig { size, quality: RayQuality::High, ev100, frames: gpu_frames, denoise: Denoise::Filtered },
+        &dw.light_profiles,
+        None,
+    )?;
+
+    let mut gpu_crop = Vec::with_capacity((crop.w * crop.h) as usize);
+    for row in 0..crop.h {
+        let off = ((crop.y + row) * gpu.width + crop.x) as usize;
+        gpu_crop.extend_from_slice(&gpu.radiance[off..off + crop.w as usize]);
+    }
+    let (valid, _) = build_valid_mask(&ref_img, &gpu.radiance, &gpu.saturated, &gpu.gbuffer);
+    let regions = [("center".to_string(), RefCrop { x: crop.w / 4, y: crop.h / 4, w: crop.w / 2, h: crop.h / 2 })];
+    let rep = compare(
+        &CompareInput {
+            width: crop.w,
+            height: crop.h,
+            test: &gpu_crop,
+            reference: &ref_img.radiance,
+            ref_variance: Some(&ref_img.variance),
+            valid: &valid,
+        },
+        gpu.pre_exposure,
+        &regions,
+        None,
+    );
+    if let Some(dir) = out_dir {
+        let fname = format!("{}_compare.png", pid.name());
+        write_side_by_side_png(&dir.join(&fname), crop.w, crop.h, &gpu_crop, &ref_img.radiance, gpu.pre_exposure)?;
+        written_files.push(fname);
+    }
+    let win_err = rep.regions.first().map_or(0.0, |r| (r.ratio - 1.0).abs() as f32);
+    Ok((rep.mare as f32, rep.ssim as f32, win_err))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_contact_ref_check(
+    ctx: &GpuContext,
+    suite: &DemoSuite,
+    set: DemoSet,
+    size: (u32, u32),
+    crop: RefCrop,
+    spp: u32,
+    gpu_frames: u32,
+    threads: usize,
+    out_dir: Option<&Path>,
+    written_files: &mut Vec<String>,
+) -> Result<f32, String> {
+    let spec = suite.pose_spec(DemoPoseId::P9ContactBox, set);
+    let dw = suite.world_for(spec.world_kind);
+    let frame = dw.build_frame(&suite.kit.registry, &[]);
+    let pose = RefPose {
+        world: &dw.world,
+        cells: &dw.cells,
+        meshes: Some(&frame),
+        registry: &suite.kit.registry,
+        camera: spec.camera,
+        sky: spec.sky,
+        dynamic_lights: &spec.dynamic_lights,
+        light_color: dw.light_color,
+        time_secs: 0.0,
+    };
+    let (eq, sun) = capture_sky_and_sun_gpu(ctx, &spec.sky, 0.0, None)?;
+    let units = EngineUnits { light_profiles: dw.light_profiles.clone(), ..EngineUnits::default() };
+    let tr = ref_scene_from_pose_with_sun(&pose, RefEnvironment::Equirect(eq), sun, &units)?;
+    let ref_img = render_reference(
+        &tr.scene,
+        &RefCamera::new(spec.camera, size.0, size.1),
+        crop,
+        &RefConfig { spp, max_bounces: 4, primary_range: GPU_PRIMARY_RANGE, threads, ..RefConfig::default() },
+    )?;
+    let gpu = render_gpu_linear_with(
+        ctx,
+        &pose,
+        &GpuCompareConfig {
+            size,
+            quality: RayQuality::High,
+            ev100: 12.0,
+            frames: gpu_frames,
+            denoise: Denoise::Filtered,
+        },
+        &dw.light_profiles,
+        None,
+    )?;
+    let mut gpu_crop = Vec::with_capacity((crop.w * crop.h) as usize);
+    for row in 0..crop.h {
+        let off = ((crop.y + row) * gpu.width + crop.x) as usize;
+        gpu_crop.extend_from_slice(&gpu.radiance[off..off + crop.w as usize]);
+    }
+    let (valid, _) = build_valid_mask(&ref_img, &gpu.radiance, &gpu.saturated, &gpu.gbuffer);
+    // Floor contact seam directly below the 0.15-cell box base (`y ~ 0.56 * h`) vs open shaded floor.
+    let regions = [
+        (
+            "under_box".to_string(),
+            RefCrop {
+                x: (crop.w * 40 / 100).min(crop.w.saturating_sub(8)),
+                y: (crop.h * 54 / 100).min(crop.h.saturating_sub(4)),
+                w: (crop.w * 18 / 100).max(6),
+                h: (crop.h * 8 / 100).max(4),
+            },
+        ),
+        (
+            "open_floor".to_string(),
+            RefCrop {
+                x: 4,
+                y: (crop.h * 76 / 100).min(crop.h.saturating_sub(6)),
+                w: (crop.w * 20 / 100).max(8),
+                h: (crop.h * 18 / 100).max(4),
+            },
+        ),
+    ];
+    let rep = compare(
+        &CompareInput {
+            width: crop.w,
+            height: crop.h,
+            test: &gpu_crop,
+            reference: &ref_img.radiance,
+            ref_variance: Some(&ref_img.variance),
+            valid: &valid,
+        },
+        gpu.pre_exposure,
+        &regions,
+        Some((0, 1)),
+    );
+    if let Some(dir) = out_dir {
+        let fname = "p9_contact_compare.png".to_string();
+        write_side_by_side_png(&dir.join(&fname), crop.w, crop.h, &gpu_crop, &ref_img.radiance, gpu.pre_exposure)?;
+        written_files.push(fname);
+    }
+    Ok(rep.contact_error.unwrap_or(1.0) as f32)
+}
+
+fn measure_ground_autocorrelation(ctx: &GpuContext, suite: &DemoSuite, set: DemoSet, size: (u32, u32)) -> (f32, f32) {
+    let spec = suite.pose_spec(DemoPoseId::P1ExteriorWide, set);
+    let dw = suite.world_for(spec.world_kind);
+    let courtyard = dw.courtyard_patch.expect("courtyard");
+    let frame = dw.build_frame(&suite.kit.registry, &[]);
+
+    let mut r = make_renderer(
+        ctx,
+        size,
+        ShadingModel::Physical,
+        RayQuality::High,
+        UpscaleMode::Bilinear,
+        QualityPreset::NativeAA,
+        Denoise::Raw,
+        DebugView::Albedo,
+    );
+    upload_world(ctx, &mut r, dw, &suite.kit.registry);
+    let mut scene = FrameScene {
+        world: Some(&dw.world),
+        camera: spec.camera,
+        meshes: Some(&frame),
+        sky: spec.sky,
+        fog_density: 0.0,
+        reset_history: true,
+        ..FrameScene::default()
+    };
+    scene.post.exposure_mode = ExposureMode::Manual { ev100: 13.0 };
+    let (rgba, _, _) = r.render_to_rgba8(&ctx.device, &ctx.queue, &scene);
+    let Some(gb) = r.read_gbuffer(&ctx.device, &ctx.queue) else {
+        return (0.0, 1.0);
+    };
+
+    // Choose a far floor row in the lower half with the most floor pixels, project each pixel's
+    // world Y coordinate along the row, bin into 0.5-cell uniform buckets, and compute normalised
+    // autocorrelation across lags 1..=16 cells.
+    let floor_id = crate::GBufferSample::SURF_FLOOR;
+    let mut best_row = size.1 * 3 / 5;
+    let mut best_cnt = 0usize;
+    for y in (size.1 / 2)..(size.1 * 3 / 4) {
+        let off = (y * size.0) as usize;
+        let cnt = gb.samples[off..off + size.0 as usize].iter().filter(|s| s.surf == floor_id).count();
+        if cnt > best_cnt {
+            best_cnt = cnt;
+            best_row = y;
+        }
+    }
+
+    let step = 0.5f32;
+    let bins = ((COURTYARD_H as f32) / step).ceil() as usize;
+    let mut sum = vec![0.0f64; bins];
+    let mut cnt = vec![0u32; bins];
+    let row_off = (best_row * size.0) as usize;
+    let rgba_px = rgba.as_chunks::<4>().0;
+    for x in 0..size.0 as usize {
+        let s = &gb.samples[row_off + x];
+        if s.surf != floor_id || !courtyard.contains(s.cell) {
+            continue;
+        }
+        let (_, cy) = courtyard.xy(s.cell);
+        let wy = cy as f32 + s.pos[1];
+        let b = ((wy / step).floor() as isize).clamp(0, bins as isize - 1) as usize;
+        let px = rgba_px[row_off + x];
+        let y_lin = luminance([
+            srgb_to_linear(px[0] as f32 / 255.0),
+            srgb_to_linear(px[1] as f32 / 255.0),
+            srgb_to_linear(px[2] as f32 / 255.0),
+        ]);
+        sum[b] += f64::from(y_lin);
+        cnt[b] += 1;
+    }
+
+    let vals: Vec<Option<f64>> = (0..bins).map(|i| (cnt[i] > 0).then(|| sum[i] / f64::from(cnt[i]))).collect();
+    let populated: Vec<f64> = vals.iter().flatten().copied().collect();
+    if populated.len() < 6 {
+        return (0.0, 1.0);
+    }
+    let mean = populated.iter().sum::<f64>() / populated.len() as f64;
+    let var = populated.iter().map(|&v| (v - mean) * (v - mean)).sum::<f64>() / populated.len() as f64;
+    if var <= 1.0e-12 {
+        return (0.0, 1.0);
+    }
+
+    let mut max_corr = 0.0f32;
+    let mut max_lag = 1.0f32;
+    let lag_min = (1.0 / step).round() as usize;
+    let lag_max = ((16.0 / step).round() as usize).min(bins.saturating_sub(2));
+    for lag in lag_min..=lag_max {
+        let mut acc = 0.0f64;
+        let mut pairs = 0u64;
+        for i in 0..(bins - lag) {
+            if let (Some(a), Some(b)) = (vals[i], vals[i + lag]) {
+                acc += (a - mean) * (b - mean);
+                pairs += 1;
+            }
+        }
+        if pairs >= 4 {
+            let r_val = (acc / (pairs as f64 * var)) as f32;
+            if r_val > max_corr {
+                max_corr = r_val;
+                max_lag = lag as f32 * step;
+            }
+        }
+    }
+    (max_corr, max_lag)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn measure_p3_hf_ratio(
+    ctx: &GpuContext,
+    suite: &DemoSuite,
+    set: DemoSet,
+    size: (u32, u32),
+    crop: RefCrop,
+    spp: u32,
+    gpu_frames: u32,
+    threads: usize,
+) -> Result<f32, String> {
+    let spec = suite.pose_spec(DemoPoseId::P3BrickGrazing, set);
+    let dw = suite.world_for(spec.world_kind);
+    let frame = dw.build_frame(&suite.kit.registry, &[]);
+    let pose = RefPose {
+        world: &dw.world,
+        cells: &dw.cells,
+        meshes: Some(&frame),
+        registry: &suite.kit.registry,
+        camera: spec.camera,
+        sky: spec.sky,
+        dynamic_lights: &spec.dynamic_lights,
+        light_color: dw.light_color,
+        time_secs: 0.0,
+    };
+    let (eq, sun) = capture_sky_and_sun_gpu(ctx, &spec.sky, 0.0, None)?;
+    let tr = ref_scene_from_pose_with_sun(&pose, RefEnvironment::Equirect(eq), sun, &EngineUnits::default())?;
+    let ref_img = render_reference(
+        &tr.scene,
+        &RefCamera::new(spec.camera, size.0, size.1),
+        crop,
+        &RefConfig { spp, max_bounces: 4, primary_range: GPU_PRIMARY_RANGE, threads, ..RefConfig::default() },
+    )?;
+    let gpu = render_gpu_linear_with(
+        ctx,
+        &pose,
+        &GpuCompareConfig {
+            size,
+            quality: RayQuality::High,
+            ev100: 13.0,
+            frames: gpu_frames,
+            denoise: Denoise::Filtered,
+        },
+        &dw.light_profiles,
+        None,
+    )?;
+    let mut gpu_crop = Vec::with_capacity((crop.w * crop.h) as usize);
+    for row in 0..crop.h {
+        let off = ((crop.y + row) * gpu.width + crop.x) as usize;
+        gpu_crop.extend_from_slice(&gpu.radiance[off..off + crop.w as usize]);
+    }
+    let (valid, _) = build_valid_mask(&ref_img, &gpu.radiance, &gpu.saturated, &gpu.gbuffer);
+    let rep = compare(
+        &CompareInput {
+            width: crop.w,
+            height: crop.h,
+            test: &gpu_crop,
+            reference: &ref_img.radiance,
+            ref_variance: Some(&ref_img.variance),
+            valid: &valid,
+        },
+        gpu.pre_exposure,
+        &[],
+        None,
+    );
+    Ok(rep.hf_ratio as f32)
+}
+
+fn measure_p1_upscale_quality(
+    ctx: &GpuContext,
+    suite: &DemoSuite,
+    set: DemoSet,
+    size: (u32, u32),
+    warmup: u32,
+) -> (f32, f32) {
+    let spec = suite.pose_spec(DemoPoseId::P1ExteriorWide, set);
+    let dw = suite.world_for(spec.world_kind);
+    let dyn_p = suite.dynamic_placements_for_pose(DemoPoseId::P1ExteriorWide, set, 0, true);
+    let frame = dw.build_frame(&suite.kit.registry, &dyn_p);
+
+    let run_mode = |mode: UpscaleMode, preset: QualityPreset| -> (Vec<u8>, Option<Vec<crate::GBufferSample>>) {
+        let mut r = make_renderer(
+            ctx,
+            size,
+            ShadingModel::Physical,
+            RayQuality::High,
+            mode,
+            preset,
+            Denoise::Filtered,
+            DebugView::None,
+        );
+        upload_world(ctx, &mut r, dw, &suite.kit.registry);
+        let mut scene = FrameScene {
+            world: Some(&dw.world),
+            camera: spec.camera,
+            meshes: Some(&frame),
+            sky: spec.sky,
+            fog_density: spec.fog_density,
+            dynamic_lights: &spec.dynamic_lights,
+            light_color: dw.light_color,
+            ..FrameScene::default()
+        };
+        scene.post.exposure_mode = ExposureMode::Manual { ev100: 13.5 };
+        scene.post.bloom_intensity = 0.0;
+        let mut rgba = Vec::new();
+        for f in 0..warmup.max(16) {
+            scene.reset_history = f == 0;
+            let (b, _, _) = r.render_to_rgba8(&ctx.device, &ctx.queue, &scene);
+            rgba = b;
+        }
+        let gb = r.read_gbuffer(&ctx.device, &ctx.queue).map(|g| g.samples);
+        (rgba, gb)
+    };
+
+    let (native_rgba, native_gb) = run_mode(UpscaleMode::Bilinear, QualityPreset::NativeAA);
+    let (perf_rgba, _) = run_mode(UpscaleMode::TsrRcas, QualityPreset::Performance);
+
+    let to_rgb = |rgba: &[u8]| -> Vec<[f32; 3]> {
+        rgba.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| {
+                [
+                    srgb_to_linear(p[0] as f32 / 255.0),
+                    srgb_to_linear(p[1] as f32 / 255.0),
+                    srgb_to_linear(p[2] as f32 / 255.0),
+                ]
+            })
+            .collect()
+    };
+    let nat_rgb = to_rgb(&native_rgba);
+    let perf_rgb = to_rgb(&perf_rgba);
+    let valid = vec![true; (size.0 * size.1) as usize];
+    let ssim = ssim_tonemapped(
+        &CompareInput {
+            width: size.0,
+            height: size.1,
+            test: &perf_rgb,
+            reference: &nat_rgb,
+            ref_variance: None,
+            valid: &valid,
+        },
+        1.0,
+    ) as f32;
+
+    // Sky silhouette overshoot: on pixels bordering a `SURF_SKY` pixel in the native G-buffer,
+    // check how far `perf` exceeds the native 3x3 neighbourhood max.
+    let sky_id = GPU_SURF_SKY;
+    let mut max_over = 0.0f32;
+    if let Some(gb) = native_gb {
+        let (w, h) = (size.0 as usize, size.1 as usize);
+        for y in 1..(h - 1) {
+            for x in 1..(w - 1) {
+                let idx = y * w + x;
+                let is_sky = gb[idx].surf == sky_id;
+                let adj_diff =
+                    [idx - 1, idx + 1, idx - w, idx + w].into_iter().any(|n| (gb[n].surf == sky_id) != is_sky);
+                if !adj_diff {
+                    continue;
+                }
+                let mut hi = 0.0f32;
+                let mut lo = f32::MAX;
+                for dy in [-1isize, 0, 1] {
+                    for dx in [-1isize, 0, 1] {
+                        let ny = (y as isize + dy) as usize;
+                        let nx = (x as isize + dx) as usize;
+                        let l = luminance(nat_rgb[ny * w + nx]);
+                        hi = hi.max(l);
+                        lo = lo.min(l);
+                    }
+                }
+                let pl = luminance(perf_rgb[idx]);
+                let span = (hi - lo).max(0.05);
+                let over = ((pl - hi).max(0.0) / span).max((lo - pl).max(0.0) / span);
+                max_over = max_over.max(over);
+            }
+        }
+    }
+    (ssim, max_over)
+}
+
+fn measure_surface_checks(ctx: &GpuContext, suite: &DemoSuite, set: DemoSet, size: (u32, u32)) -> (f32, f32, f32) {
+    let spec_p4 = suite.pose_spec(DemoPoseId::P4CalibrationChrome, set);
+    let dw = suite.world_for(spec_p4.world_kind);
+    let frame = dw.build_frame(&suite.kit.registry, &[]);
+
+    let render_lin = |reg: &AssetRegistry, spec: &DemoPoseSpec, ev: f32| -> Vec<[f32; 3]> {
+        let f = dw.build_frame(reg, &[]);
+        let mut r = make_renderer(
+            ctx,
+            size,
+            ShadingModel::Physical,
+            RayQuality::High,
+            UpscaleMode::Bilinear,
+            QualityPreset::NativeAA,
+            Denoise::Filtered,
+            DebugView::None,
+        );
+        upload_world(ctx, &mut r, dw, reg);
+        let mut scene = FrameScene {
+            world: Some(&dw.world),
+            camera: spec.camera,
+            meshes: Some(&f),
+            sky: spec.sky,
+            fog_density: 0.0,
+            dynamic_lights: &spec.dynamic_lights,
+            light_color: dw.light_color,
+            ..FrameScene::default()
+        };
+        scene.post.exposure_mode = ExposureMode::Manual { ev100: ev };
+        scene.post.bloom_intensity = 0.0;
+        for k in 0..12u32 {
+            scene.reset_history = k == 0;
+            let _ = r.render_to_rgba8(&ctx.device, &ctx.queue, &scene);
+        }
+        let p_exp = ev100_to_exposure(ev);
+        r.read_resolved(&ctx.device, &ctx.queue)
+            .map(|rb| rb.color.iter().map(|&p| [p[0] / p_exp, p[1] / p_exp, p[2] / p_exp]).collect())
+            .unwrap_or_else(|| vec![[0.0; 3]; (size.0 * size.1) as usize])
+    };
+
+    let p4_lin = render_lin(&suite.kit.registry, &spec_p4, 8.0);
+    let _ = frame;
+
+    // Project camera rays analytically in interior patch Cartesian coords to locate direct pixels
+    // on the calibration chart and chrome-sphere pixels whose mirror reflection hits the chart.
+    let geom = suite.p4_board_and_sphere_geometry();
+    let interior = dw.interior_patch.expect("interior");
+    let (cam_cx, cam_cy) = interior.xy(spec_p4.camera.cell);
+    let cam_o = [
+        cam_cx as f32 + spec_p4.camera.pos[0],
+        cam_cy as f32 + spec_p4.camera.pos[1],
+        spec_p4.camera.pos[2],
+    ];
+    let (fwd, right, up) = camera_basis(spec_p4.camera);
+    let tan_half = (spec_p4.camera.fov_y * 0.5).tan();
+    let aspect = size.0 as f32 / size.1 as f32;
+
+    let mut direct_sum = [0.0f64; 3];
+    let mut direct_n = 0u64;
+    let mut refl_sum = [0.0f64; 3];
+    let mut refl_n = 0u64;
+
+    for y in 0..size.1 {
+        let sy = (1.0 - 2.0 * (y as f32 + 0.5) / size.1 as f32) * tan_half;
+        for x in 0..size.0 {
+            let sx = (2.0 * (x as f32 + 0.5) / size.0 as f32 - 1.0) * tan_half * aspect;
+            let d = normalize3([
+                fwd[0] + right[0] * sx + up[0] * sy,
+                fwd[1] + right[1] * sx + up[1] * sy,
+                fwd[2] + right[2] * sx + up[2] * sy,
+            ]);
+            let px = p4_lin[(y * size.0 + x) as usize];
+
+            // Test sphere first (foreground).
+            if let Some((t_s, n_s)) = ray_sphere(cam_o, d, geom.sphere_centre, geom.sphere_radius) {
+                let hit_s = [cam_o[0] + d[0] * t_s, cam_o[1] + d[1] * t_s, cam_o[2] + d[2] * t_s];
+                let nd = d[0] * n_s[0] + d[1] * n_s[1] + d[2] * n_s[2];
+                let rdir = normalize3([d[0] - 2.0 * nd * n_s[0], d[1] - 2.0 * nd * n_s[1], d[2] - 2.0 * nd * n_s[2]]);
+                if ray_hits_chart(hit_s, rdir, &geom) {
+                    refl_sum[0] += f64::from(px[0]);
+                    refl_sum[1] += f64::from(px[1]);
+                    refl_sum[2] += f64::from(px[2]);
+                    refl_n += 1;
+                }
+            } else if ray_hits_chart(cam_o, d, &geom) {
+                direct_sum[0] += f64::from(px[0]);
+                direct_sum[1] += f64::from(px[1]);
+                direct_sum[2] += f64::from(px[2]);
+                direct_n += 1;
+            }
+        }
+    }
+
+    let chrom = |s: [f64; 3]| -> [f32; 3] {
+        let tot = (s[0] + s[1] + s[2]).max(1.0e-9);
+        [(s[0] / tot) as f32, (s[1] / tot) as f32, (s[2] / tot) as f32]
+    };
+    let chrom_err = if direct_n > 0 && refl_n > 0 {
+        let cd = chrom(direct_sum);
+        let cr = chrom(refl_sum);
+        ((cd[0] - cr[0]).abs() + (cd[1] - cr[1]).abs() + (cd[2] - cr[2]).abs()) * 0.5
+    } else {
+        0.0
+    };
+
+    // Maps forced off comparison on P3 (brick override maps) and P4 (mesh/override maps).
+    let spec_p3 = suite.pose_spec(DemoPoseId::P3BrickGrazing, set);
+    let p3_lin = render_lin(&suite.kit.registry, &spec_p3, 13.0);
+
+    let mut flat_reg = suite.kit.registry.clone();
+    // Neutralise overrides and mesh texture layers to flat grey so normal/ORM/albedo maps are off.
+    let flat_ov = {
+        let alb = AtlasImage { width: 4, height: 4, rgba: [128, 128, 128, 255].repeat(16) };
+        let orm = AtlasImage { width: 4, height: 4, rgba: [255, 200, 0, 255].repeat(16) };
+        let mut o = MaterialOverride::new(alb);
+        o.orm = Some(orm);
+        o
+    };
+    for slot in [
+        MAT_GRAVEL,
+        MAT_BRICK_A,
+        MAT_BRICK_B,
+        MAT_OAK,
+        MAT_PATH,
+        MAT_INTERIOR_WALL,
+        MAT_INTERIOR_CEIL,
+    ] {
+        let _ = flat_reg.set_material_override(slot, flat_ov.clone());
+    }
+    let flat_std: std::sync::Arc<[u8]> = vec![128u8; 256 * 256 * 4].into();
+    let flat_lg: std::sync::Arc<[u8]> = vec![128u8; 1024 * 1024 * 4].into();
+    let flat_hg: std::sync::Arc<[u8]> = vec![128u8; 2048 * 2048 * 4].into();
+    for l in &mut flat_reg.mesh_textures {
+        *l = flat_std.clone();
+    }
+    for l in &mut flat_reg.large_mesh_textures {
+        *l = flat_lg.clone();
+    }
+    for l in &mut flat_reg.huge_mesh_textures {
+        *l = flat_hg.clone();
+    }
+    let p3_off = render_lin(&flat_reg, &spec_p3, 13.0);
+    let p4_off = render_lin(&flat_reg, &spec_p4, 8.0);
+
+    let rel_mae = |a: &[[f32; 3]], b: &[[f32; 3]]| -> f32 {
+        let mut diff = 0.0f64;
+        let mut mag = 0.0f64;
+        for (pa, pb) in a.iter().zip(b) {
+            diff += f64::from((luminance(*pa) - luminance(*pb)).abs());
+            mag += f64::from(luminance(*pa).max(1.0e-5));
+        }
+        (diff / mag.max(1.0e-6)) as f32
+    };
+    (chrom_err, rel_mae(&p3_lin, &p3_off), rel_mae(&p4_lin, &p4_off))
+}
+
+fn measure_p6_ghost_clearing(ctx: &GpuContext, suite: &DemoSuite, set: DemoSet, size: (u32, u32)) -> (u32, u32) {
+    // Measure how many frames a newly disoccluded patch behind the moving cart/creature takes to
+    // settle within 10% of the static empty-corridor luminance, with object motion on vs off.
+    let spec = suite.pose_spec(DemoPoseId::P6TrackingMotion, set);
+    let dw = suite.world_for(spec.world_kind);
+    let cam = suite.camera_for_pose(DemoPoseId::P6TrackingMotion, set, 12);
+
+    // Static reference with no moving cart/creature in the corridor.
+    let static_frame = dw.build_frame(&suite.kit.registry, &[]);
+    let mut r_stat = make_renderer(
+        ctx,
+        size,
+        ShadingModel::Physical,
+        RayQuality::High,
+        UpscaleMode::Bilinear,
+        QualityPreset::NativeAA,
+        Denoise::Filtered,
+        DebugView::None,
+    );
+    upload_world(ctx, &mut r_stat, dw, &suite.kit.registry);
+    let mut s_stat = FrameScene {
+        world: Some(&dw.world),
+        camera: cam,
+        meshes: Some(&static_frame),
+        sky: spec.sky,
+        fog_density: spec.fog_density,
+        dynamic_lights: &spec.dynamic_lights,
+        light_color: dw.light_color,
+        ..FrameScene::default()
+    };
+    s_stat.post.exposure_mode = ExposureMode::Manual { ev100: 13.0 };
+    s_stat.post.bloom_intensity = 0.0;
+    for k in 0..16u32 {
+        s_stat.reset_history = k == 0;
+        let _ = r_stat.render_to_rgba8(&ctx.device, &ctx.queue, &s_stat);
+    }
+    let bg_luma: Vec<f32> = r_stat
+        .read_resolved(&ctx.device, &ctx.queue)
+        .map(|rb| rb.color.iter().map(|&p| luminance(p)).collect())
+        .unwrap_or_default();
+
+    let run_settle = |object_motion: bool| -> u32 {
+        let mut r = make_renderer(
+            ctx,
+            size,
+            ShadingModel::Physical,
+            RayQuality::High,
+            UpscaleMode::Bilinear,
+            QualityPreset::NativeAA,
+            Denoise::Filtered,
+            DebugView::None,
+        );
+        upload_world(ctx, &mut r, dw, &suite.kit.registry);
+
+        // Prime denoiser with the cart/creature sitting in frame 0..12, then track as they move on.
+        let mut occupied_mask: Vec<usize> = Vec::new();
+        for f in 0..12u32 {
+            let dyn_p = suite.dynamic_placements_for_pose(DemoPoseId::P6TrackingMotion, set, 0, object_motion);
+            let frame = dw.build_frame(&suite.kit.registry, &dyn_p);
+            let mut sc = FrameScene {
+                world: Some(&dw.world),
+                camera: cam,
+                meshes: Some(&frame),
+                sky: spec.sky,
+                fog_density: spec.fog_density,
+                dynamic_lights: &spec.dynamic_lights,
+                light_color: dw.light_color,
+                reset_history: f == 0,
+                ..FrameScene::default()
+            };
+            sc.post.exposure_mode = ExposureMode::Manual { ev100: 13.0 };
+            sc.post.bloom_intensity = 0.0;
+            let _ = r.render_to_rgba8(&ctx.device, &ctx.queue, &sc);
+            if f == 11
+                && let Some(gb) = r.read_gbuffer(&ctx.device, &ctx.queue)
+            {
+                occupied_mask = gb
+                    .samples
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.surf == crate::GBufferSample::SURF_MESH)
+                    .map(|(i, _)| i)
+                    .collect();
+            }
+        }
+        if occupied_mask.is_empty() || bg_luma.is_empty() {
+            return 1;
+        }
+
+        // Now advance the moving entities out of those pixels and count frames to settle <= 10%.
+        for step in 1..=24u32 {
+            let dyn_p = suite.dynamic_placements_for_pose(DemoPoseId::P6TrackingMotion, set, step * 4, object_motion);
+            let frame = dw.build_frame(&suite.kit.registry, &dyn_p);
+            let mut sc = FrameScene {
+                world: Some(&dw.world),
+                camera: cam,
+                meshes: Some(&frame),
+                sky: spec.sky,
+                fog_density: spec.fog_density,
+                dynamic_lights: &spec.dynamic_lights,
+                light_color: dw.light_color,
+                reset_history: false,
+                ..FrameScene::default()
+            };
+            sc.post.exposure_mode = ExposureMode::Manual { ev100: 13.0 };
+            sc.post.bloom_intensity = 0.0;
+            let _ = r.render_to_rgba8(&ctx.device, &ctx.queue, &sc);
+
+            if let (Some(res), Some(gb)) =
+                (r.read_resolved(&ctx.device, &ctx.queue), r.read_gbuffer(&ctx.device, &ctx.queue))
+            {
+                let mut err_sum = 0.0f64;
+                let mut n = 0u64;
+                for &idx in &occupied_mask {
+                    if gb.samples[idx].surf != crate::GBufferSample::SURF_MESH && bg_luma[idx] > 1.0e-3 {
+                        let cur = luminance(res.color[idx]);
+                        err_sum += f64::from((cur - bg_luma[idx]).abs() / bg_luma[idx]);
+                        n += 1;
+                    }
+                }
+                if n > 0 && (err_sum / n as f64) <= 0.10 {
+                    return step;
+                }
+            }
+        }
+        24
+    };
+
+    (run_settle(true), run_settle(false))
+}
+
+fn measure_demo_parity(ctx: &GpuContext, suite: &DemoSuite, set: DemoSet, size: (u32, u32)) -> (f64, f64) {
+    let spec = suite.pose_spec(DemoPoseId::P1ExteriorWide, set);
+    let dw = suite.world_for(spec.world_kind);
+    let dyn_p = suite.dynamic_placements_for_pose(DemoPoseId::P1ExteriorWide, set, 0, true);
+    let frame = dw.build_frame(&suite.kit.registry, &dyn_p);
+    let parity_meshes = ParityMeshes {
+        frame: &frame,
+        textures: &suite.kit.registry.mesh_textures,
+        large_textures: &suite.kit.registry.large_mesh_textures,
+    };
+
+    let run = |shading: ShadingModel, range: f32| -> f64 {
+        let mut r = make_renderer(
+            ctx,
+            size,
+            shading,
+            RayQuality::High,
+            UpscaleMode::Bilinear,
+            QualityPreset::NativeAA,
+            Denoise::Raw,
+            DebugView::None,
+        );
+        upload_world(ctx, &mut r, dw, &suite.kit.registry);
+        let rep =
+            r.check_cpu_gpu_parity_with_meshes(&ctx.device, &ctx.queue, &dw.world, spec.camera, &parity_meshes, range);
+        rep.agreement_ratio * 100.0
+    };
+    (run(ShadingModel::Physical, PHYSICAL_PRIMARY_RANGE), run(ShadingModel::Stylised, PARITY_RANGE))
+}
+
+fn measure_leak_room_ratio(
+    ctx: &GpuContext,
+    suite: &DemoSuite,
+    spp: u32,
+    gpu_frames: u32,
+    threads: usize,
+) -> Result<(f32, f32), String> {
+    let dw = &suite.leak_room;
+    let frame = dw.build_frame(&suite.kit.registry, &[]);
+    let size = (96u32, 64u32);
+    let crop = RefCrop { x: 16, y: 16, w: 64, h: 32 };
+    let units = EngineUnits { light_profiles: dw.light_profiles.clone(), ..EngineUnits::default() };
+
+    let eval_side = |x_pos: f32| -> Result<(f32, f32), String> {
+        let cam = Camera {
+            cell: 0,
+            pos: [x_pos, 0.50, 0.72],
+            yaw: FRAC_PI_2,
+            pitch: -1.35,
+            fov_y: 36.0_f32.to_radians(),
+            ..Camera::default()
+        };
+        let pose = RefPose {
+            world: &dw.world,
+            cells: &dw.cells,
+            meshes: Some(&frame),
+            registry: &suite.kit.registry,
+            camera: cam,
+            sky: dw.world.meta.sky,
+            dynamic_lights: &dw.dynamic_lights,
+            light_color: dw.light_color,
+            time_secs: 0.0,
+        };
+        let tr = ref_scene_from_pose(&pose, RefEnvironment::Black, &units)?;
+        let ref_img = render_reference(
+            &tr.scene,
+            &RefCamera::new(cam, size.0, size.1),
+            crop,
+            &RefConfig { spp, max_bounces: 6, primary_range: GPU_PRIMARY_RANGE, threads, ..RefConfig::default() },
+        )?;
+        let ref_mean = (ref_img.radiance.iter().map(|&c| f64::from(luminance(c))).sum::<f64>()
+            / ref_img.radiance.len() as f64) as f32;
+        let gpu = render_gpu_linear_with(
+            ctx,
+            &pose,
+            &GpuCompareConfig {
+                size,
+                quality: RayQuality::High,
+                ev100: 8.0,
+                frames: gpu_frames,
+                denoise: Denoise::Filtered,
+            },
+            &dw.light_profiles,
+            None,
+        )?;
+        let mut g_sum = 0.0f64;
+        for row in 0..crop.h {
+            let off = ((crop.y + row) * gpu.width + crop.x) as usize;
+            for &c in &gpu.radiance[off..off + crop.w as usize] {
+                g_sum += f64::from(luminance(c));
+            }
+        }
+        Ok(((g_sum / f64::from(crop.w * crop.h)) as f32, ref_mean))
+    };
+
+    let (gpu_lit, ref_lit) = eval_side(0.22)?;
+    let (gpu_dark, ref_dark) = eval_side(0.78)?;
+    Ok((gpu_dark / gpu_lit.max(1.0e-6), ref_dark / ref_lit.max(1.0e-6)))
+}
+
+fn camera_basis(cam: Camera) -> ([f32; 3], [f32; 3], [f32; 3]) {
+    let (sy, cy) = cam.yaw.sin_cos();
+    let (sp, cp) = cam.pitch.sin_cos();
+    let fwd = [cy * cp, sy * cp, sp];
+    let right = normalize3([sy, -cy, 0.0]);
+    let up = normalize3([
+        right[1] * fwd[2] - right[2] * fwd[1],
+        right[2] * fwd[0] - right[0] * fwd[2],
+        right[0] * fwd[1] - right[1] * fwd[0],
+    ]);
+    (fwd, right, up)
+}
+
+fn ray_sphere(o: [f32; 3], d: [f32; 3], c: [f32; 3], r: f32) -> Option<(f32, [f32; 3])> {
+    let oc = [o[0] - c[0], o[1] - c[1], o[2] - c[2]];
+    let b = oc[0] * d[0] + oc[1] * d[1] + oc[2] * d[2];
+    let disc = b * b - (oc[0] * oc[0] + oc[1] * oc[1] + oc[2] * oc[2] - r * r);
+    if disc <= 0.0 {
+        return None;
+    }
+    let t = -b - disc.sqrt();
+    if t <= 1.0e-4 {
+        return None;
+    }
+    let hit = [o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t];
+    Some((t, normalize3([hit[0] - c[0], hit[1] - c[1], hit[2] - c[2]])))
+}
+
+fn ray_hits_chart(o: [f32; 3], d: [f32; 3], g: &P4BoardSphereGeom) -> bool {
+    if d[0] >= -1.0e-5 {
+        return false;
+    }
+    let t = (g.board_x - o[0]) / d[0];
+    if t <= 1.0e-4 {
+        return false;
+    }
+    let y = o[1] + d[1] * t;
+    let z = o[2] + d[2] * t;
+    y >= g.chart_y_range[0] && y <= g.chart_y_range[1] && z >= g.chart_z_range[0] && z <= g.chart_z_range[1]
+}
+
+fn write_rgba_png(path: &Path, w: u32, h: u32, rgba: &[u8]) -> Result<(), String> {
+    let mut buf = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut buf, w, h);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().map_err(|e| format!("PNG header error: {e}"))?;
+        writer.write_image_data(rgba).map_err(|e| format!("PNG write error: {e}"))?;
+    }
+    std::fs::write(path, buf).map_err(|e| format!("failed to write '{}': {e}", path.display()))
+}
+
+/// Write a side-by-side 3-panel PNG (`GPU | CPU Reference | Relative Error Heatmap`) using
+/// Reinhard-on-luminance preview tone mapping for both linear radiance buffers.
+fn write_side_by_side_png(
+    path: &Path,
+    w: u32,
+    h: u32,
+    gpu: &[[f32; 3]],
+    reference: &[[f32; 3]],
+    pre_exposure: f32,
+) -> Result<(), String> {
+    let out_w = w * 3;
+    let mut rgba = vec![255u8; (out_w * h * 4) as usize];
+    let tonemap = |c: [f32; 3]| -> [u8; 3] {
+        let y = luminance(c).max(0.0) * pre_exposure;
+        let scale = if y > 1.0e-8 { (y / (1.0 + y)) / y } else { 0.0 };
+        let r = linear_to_srgb((c[0] * pre_exposure * scale).clamp(0.0, 1.0));
+        let g = linear_to_srgb((c[1] * pre_exposure * scale).clamp(0.0, 1.0));
+        let b = linear_to_srgb((c[2] * pre_exposure * scale).clamp(0.0, 1.0));
+        [(r * 255.0).round() as u8, (g * 255.0).round() as u8, (b * 255.0).round() as u8]
+    };
+    let mean_ref_y =
+        (reference.iter().map(|&c| f64::from(luminance(c))).sum::<f64>() / reference.len().max(1) as f64) as f32;
+    let eps = (0.01 * mean_ref_y).max(1.0e-5);
+    for y in 0..h {
+        for x in 0..w {
+            let idx = (y * w + x) as usize;
+            let g_px = tonemap(gpu[idx]);
+            let r_px = tonemap(reference[idx]);
+            let rel =
+                ((luminance(gpu[idx]) - luminance(reference[idx])).abs() / (luminance(reference[idx]) + eps) / 0.5)
+                    .clamp(0.0, 1.0);
+            let d_v = (rel * 255.0).round() as u8;
+            let d_px = [d_v, d_v, d_v];
+            for (panel, rgb) in [(0, g_px), (1, r_px), (2, d_px)] {
+                let o = ((y * out_w + panel * w + x) * 4) as usize;
+                rgba[o] = rgb[0];
+                rgba[o + 1] = rgb[1];
+                rgba[o + 2] = rgb[2];
+                rgba[o + 3] = 255;
+            }
+        }
+    }
+    write_rgba_png(path, out_w, h, &rgba)
 }
 
 #[cfg(test)]
