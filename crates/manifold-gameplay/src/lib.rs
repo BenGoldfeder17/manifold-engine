@@ -327,7 +327,19 @@ pub struct CharacterController {
     pub health: f32,
     pub max_health: f32,
     pub stamina: f32,
+    /// Flashlight charge, `0..=1`. While the flashlight is on and [`CharacterController::battery_drains`]
+    /// is `true` it falls by [`CharacterController::battery_drain`] per second, and the light
+    /// switches itself off when it reaches 0. The engine never recharges it; a game writes it.
     pub battery: f32,
+    /// Fraction of a full battery the flashlight uses per second while it is on (default
+    /// [`DEFAULT_BATTERY_DRAIN`] = 0.010: a full battery lasts 100 s; 0.0025 makes it last 400 s).
+    /// A rate that is not finite and positive (0, negative, NaN, infinite) uses nothing and never
+    /// charges. A new controller (level load) starts at the default: set it again in
+    /// `on_level_loaded`. A new guest copies player 0's.
+    pub battery_drain: f32,
+    /// Whether the flashlight uses the battery at all (default `true`). With `false` the battery
+    /// keeps its charge and the light is never switched off by the engine, also at charge 0.
+    pub battery_drains: bool,
     /// Rounds in the equipped weapon's magazine. With `max_ammo`, `fire_cooldown` and
     /// `ammo_regen_accum` this mirrors the equipped [`CarriedWeapon`] (`rounds`, `def.magazine`,
     /// `cooldown`, `regen_accum`; all 0 without a weapon): refreshed after every step and weapon
@@ -399,6 +411,10 @@ pub struct CharacterController {
     touching_exit: Option<(CellId, u8)>,
 }
 
+/// Default [`CharacterController::battery_drain`]: the fraction of a full flashlight battery used
+/// per second while the light is on (a full battery lasts 100 s).
+pub const DEFAULT_BATTERY_DRAIN: f32 = 0.010;
+
 /// How far (cells) the edge of a player's body may be from the panel of the exit it touched
 /// and still count as touching it. A player stopped against the panel stands `EXIT_PANEL_T`
 /// plus the body radius from the edge, and as the velocity decays after the key is let go the
@@ -440,6 +456,8 @@ impl CharacterController {
             max_health: 100.0,
             stamina: 1.0,
             battery: 1.0,
+            battery_drain: DEFAULT_BATTERY_DRAIN,
+            battery_drains: true,
             ammo: 24,
             max_ammo: 24,
             fire_cooldown: 0.0,
@@ -505,6 +523,23 @@ impl CharacterController {
             mirror: self.pose.mirror,
             fov_y: self.eye_fov(),
         }
+    }
+
+    /// Battery used per second while the flashlight is on: [`CharacterController::battery_drain`]
+    /// when draining is on and the rate is finite and positive, else 0.
+    fn effective_battery_drain(&self) -> f32 {
+        if self.battery_drains && self.battery_drain.is_finite() && self.battery_drain > 0.0 {
+            self.battery_drain
+        } else {
+            0.0
+        }
+    }
+
+    /// Seconds of flashlight the battery still holds at the current drain rate; infinite when
+    /// the flashlight does not use the battery (draining off, or a rate that uses nothing).
+    pub fn battery_seconds(&self) -> f32 {
+        let rate = self.effective_battery_drain();
+        if rate > 0.0 { self.battery.max(0.0) / rate } else { f32::INFINITY }
     }
 
     /// Vertical field of view of the eye: 64 degrees divided by the zoom (1..=3), kept within
@@ -3369,8 +3404,9 @@ impl GameSession {
                 gain: 0.55,
             });
         }
-        if self.player.flashlight_on {
-            self.player.battery = (self.player.battery - dt * 0.010).max(0.0);
+        if self.player.flashlight_on && self.player.battery_drains {
+            let rate = self.player.effective_battery_drain();
+            self.player.battery = (self.player.battery - dt * rate).max(0.0);
             if self.player.battery <= 0.0 {
                 self.player.flashlight_on = false;
             }

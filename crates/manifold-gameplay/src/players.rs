@@ -812,6 +812,8 @@ impl GameSession {
         g.comfort_bob_scale = p0.comfort_bob_scale;
         g.max_health = p0.max_health;
         g.health = p0.max_health;
+        g.battery_drain = p0.battery_drain;
+        g.battery_drains = p0.battery_drains;
         g.phys.gravity = p0.phys.gravity;
         g.phys.jump_speed = p0.phys.jump_speed;
         g.phys.air_control = p0.phys.air_control;
