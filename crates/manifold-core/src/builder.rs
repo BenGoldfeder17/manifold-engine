@@ -272,29 +272,84 @@ impl WorldBuilder {
     /// or a non-sky cell whose ceiling would end up less than 0.3 cells above the floor.
     ///
     /// Heights are in cells (1 cell = 2 m). For a Euclidean patch laid out by [`Self::grid`] /
-    /// [`Self::euclidean_room`]; the ceilings are not moved.
+    /// [`Self::euclidean_room`]; the ceilings are not moved (fit them with
+    /// [`Self::set_ceil_heights`]).
     pub fn set_floor_heights(&mut self, patch: &Patch, heights: &[f32]) -> Result<(), String> {
+        let planes = self.corner_planes("set_floor_heights", patch, heights)?;
+        for (k, &(id, plane)) in planes.iter().enumerate() {
+            let c = &self.cells[id as usize];
+            if c.ceil_mat != mat::SKY {
+                // The clearance `validate` requires, at the corners and the centre.
+                for (px, py) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0), (0.5, 0.5)] {
+                    let gap = c.ceil.at(px, py) - plane.at(px, py);
+                    if gap < 0.3 {
+                        let (x, y) = (k % patch.w as usize, k / patch.w as usize);
+                        return Err(format!(
+                            "set_floor_heights: cell {id} (patch ({x}, {y})) would have {gap:.3} cells under its ceiling at ({px}, {py}); at least 0.3 are needed"
+                        ));
+                    }
+                }
+            }
+        }
+        for (id, plane) in planes {
+            self.cells[id as usize].floor = plane;
+        }
+        Ok(())
+    }
+
+    /// Fit every cell's ceiling plane of `patch` from corner heights, the ceiling twin of
+    /// [`Self::set_floor_heights`]: the same `(patch.w + 1) * (patch.h + 1)` absolute heights in
+    /// cells, row-major from the south-west corner, and the same fit ([`Plane::from_corners`]: exact
+    /// for planar quads; a twisted quad is approximated, so neighbouring ceilings may differ by the
+    /// twist along a shared edge while the edge midpoints agree). Works for ordinary ceilings and
+    /// for sky lids (`ceil_mat == mat::SKY`), whose plane is where rising rays become sky.
+    ///
+    /// Checks every cell before changing any (all or nothing). Error for a wrong length, a
+    /// non-finite height, a patch that reaches past the builder, or a non-sky cell whose new
+    /// ceiling would be less than 0.3 cells above its floor at a corner or the centre (the clearance
+    /// `validate` requires; sky-ceiling cells have no limit). Floors and `ceil_mat` are not touched.
+    pub fn set_ceil_heights(&mut self, patch: &Patch, heights: &[f32]) -> Result<(), String> {
+        let planes = self.corner_planes("set_ceil_heights", patch, heights)?;
+        for (k, &(id, plane)) in planes.iter().enumerate() {
+            let c = &self.cells[id as usize];
+            if c.ceil_mat != mat::SKY {
+                for (px, py) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0), (0.5, 0.5)] {
+                    let gap = plane.at(px, py) - c.floor.at(px, py);
+                    // A non-finite floor gives a NaN gap, which must not pass.
+                    if gap.is_nan() || gap < 0.3 {
+                        let (x, y) = (k % patch.w as usize, k / patch.w as usize);
+                        return Err(format!(
+                            "set_ceil_heights: cell {id} (patch ({x}, {y})) would have {gap:.3} cells above its floor at ({px}, {py}); at least 0.3 are needed"
+                        ));
+                    }
+                }
+            }
+        }
+        for (id, plane) in planes {
+            self.cells[id as usize].ceil = plane;
+        }
+        Ok(())
+    }
+
+    /// The shared part of the corner-height functions: checks `heights` and `patch`, then fits one
+    /// plane per cell of the patch (row-major). `what` is the calling function's name for messages.
+    fn corner_planes(&self, what: &str, patch: &Patch, heights: &[f32]) -> Result<Vec<(CellId, Plane)>, String> {
         let (w, h) = (patch.w as usize, patch.h as usize);
         let want = (w + 1) * (h + 1);
         if heights.len() != want {
             return Err(format!(
-                "set_floor_heights: {} heights for a {}x{} patch, which needs (w + 1) * (h + 1) = {want}",
+                "{what}: {} heights for a {}x{} patch, which needs (w + 1) * (h + 1) = {want}",
                 heights.len(),
                 patch.w,
                 patch.h
             ));
         }
         if let Some(k) = heights.iter().position(|v| !v.is_finite()) {
-            return Err(format!(
-                "set_floor_heights: the height of corner ({}, {}) is {}",
-                k % (w + 1),
-                k / (w + 1),
-                heights[k]
-            ));
+            return Err(format!("{what}: the height of corner ({}, {}) is {}", k % (w + 1), k / (w + 1), heights[k]));
         }
         if patch.base as usize + w * h > self.cells.len() {
             return Err(format!(
-                "set_floor_heights: the {}x{} patch from cell {} reaches past the builder's {} cells",
+                "{what}: the {}x{} patch from cell {} reaches past the builder's {} cells",
                 patch.w,
                 patch.h,
                 patch.base,
@@ -305,33 +360,11 @@ impl WorldBuilder {
         let mut planes = Vec::with_capacity(w * h);
         for y in 0..h {
             for x in 0..w {
-                let (sw, se) = (corner(x, y), corner(x + 1, y));
-                let (nw, ne) = (corner(x, y + 1), corner(x + 1, y + 1));
-                let plane = Plane::sloped(
-                    (sw + se + nw + ne) * 0.25,
-                    ((se - sw) + (ne - nw)) * 0.5,
-                    ((nw - sw) + (ne - se)) * 0.5,
-                );
-                let id = patch.at(x as u32, y as u32);
-                let c = &self.cells[id as usize];
-                if c.ceil_mat != mat::SKY {
-                    // The clearance `validate` requires, at the corners and the centre.
-                    for (px, py) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0), (0.5, 0.5)] {
-                        let gap = c.ceil.at(px, py) - plane.at(px, py);
-                        if gap < 0.3 {
-                            return Err(format!(
-                                "set_floor_heights: cell {id} (patch ({x}, {y})) would have {gap:.3} cells under its ceiling at ({px}, {py}); at least 0.3 are needed"
-                            ));
-                        }
-                    }
-                }
-                planes.push((id, plane));
+                let plane = Plane::from_corners(corner(x, y), corner(x + 1, y), corner(x, y + 1), corner(x + 1, y + 1));
+                planes.push((patch.at(x as u32, y as u32), plane));
             }
         }
-        for (id, plane) in planes {
-            self.cells[id as usize].floor = plane;
-        }
-        Ok(())
+        Ok(planes)
     }
 
     /// Paint a band `half_width` cells either side of the polyline `line` (patch coordinates) with

@@ -187,6 +187,14 @@ impl Plane {
     pub fn at(&self, x: f32, y: f32) -> f32 {
         self.z + self.gx * (x - 0.5) + self.gy * (y - 0.5)
     }
+
+    /// The plane fitted to four corner heights of a cell (south-west `(0, 0)`, south-east `(1, 0)`,
+    /// north-west `(0, 1)`, north-east `(1, 1)`): the mean height at the centre with the mean
+    /// slopes. Exact where the corners lie in a plane; for a twisted quad the four edge midpoints
+    /// are still exact.
+    pub fn from_corners(sw: f32, se: f32, nw: f32, ne: f32) -> Self {
+        Self::sloped((sw + se + nw + ne) * 0.25, ((se - sw) + (ne - nw)) * 0.5, ((nw - sw) + (ne - se)) * 0.5)
+    }
 }
 
 /// Emissive ceiling area-light state of a cell.
