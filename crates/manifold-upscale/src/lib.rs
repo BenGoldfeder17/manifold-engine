@@ -20,6 +20,15 @@ use bytemuck::{Pod, Zeroable};
 use dlss::DlssBackend;
 use serde::{Deserialize, Serialize};
 
+/// Default FidelityFX RCAS sharpening strength in stylised mode.
+pub const STYLISED_RCAS_SHARPNESS: f32 = 0.45;
+/// Default FidelityFX RCAS sharpening strength in physical mode (paired with strict neighbourhood clamp).
+pub const PHYSICAL_RCAS_SHARPNESS: f32 = 0.15;
+/// Base temporal history blend factor in stylised mode.
+pub const STYLISED_TSR_BLEND_BASE: f32 = 0.90;
+/// Base temporal history blend factor in physical mode (accumulating over the denoised signal).
+pub const PHYSICAL_TSR_BLEND_BASE: f32 = 0.95;
+
 /// Detected hardware GPU vendor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum GpuVendor {
@@ -256,6 +265,7 @@ pub struct Upscaler {
     exposure_default: wgpu::Buffer,
     exposure_source: Option<wgpu::Buffer>,
     warned_bad_exposure_source: bool,
+    physical_reconstructor: bool,
 }
 
 impl Upscaler {
@@ -390,6 +400,7 @@ impl Upscaler {
             exposure_default,
             exposure_source: None,
             warned_bad_exposure_source: false,
+            physical_reconstructor: false,
         }
     }
 
@@ -408,6 +419,23 @@ impl Upscaler {
     /// Timestamp writes for the next `upscale_view` call only (it takes them); `None` clears.
     pub fn set_timestamp_writes(&mut self, writes: Option<UpscaleTimestamps>) {
         self.timestamps = writes;
+    }
+
+    /// Select physical-mode reconstructor settings (strict 5-tap RCAS clamp, higher TSR blend
+    /// ceiling of `0.95`, and reactive-mask history attenuation from `color.a`). Defaults to
+    /// `false` (stylised behaviour).
+    pub fn set_physical_reconstructor(&mut self, physical: bool) {
+        self.physical_reconstructor = physical;
+    }
+
+    /// Whether physical-mode reconstructor settings are active.
+    pub fn physical_reconstructor(&self) -> bool {
+        self.physical_reconstructor
+    }
+
+    /// Recommended RCAS sharpening strength for the active reconstructor mode.
+    pub fn default_rcas_sharpness(&self) -> f32 {
+        if self.physical_reconstructor { PHYSICAL_RCAS_SHARPNESS } else { STYLISED_RCAS_SHARPNESS }
     }
 
     /// Uniform buffer supplying `EnvUniforms.exposure` (`vec4<f32>` at offset 0, `.w` = history
@@ -644,6 +672,8 @@ impl Upscaler {
         };
 
         let hist_valid = if vh.has_valid_history && !reset_history { 1.0 } else { 0.0 };
+        let blend_base = if self.physical_reconstructor { PHYSICAL_TSR_BLEND_BASE } else { STYLISED_TSR_BLEND_BASE };
+        let phys_flag = if self.physical_reconstructor { 1.0 } else { 0.0 };
         let u = UpscaleUniforms {
             sizes: [
                 output_size.0 as f32,
@@ -654,10 +684,10 @@ impl Upscaler {
             params: [
                 hist_valid,
                 sharpness.clamp(0.0, 1.0),
-                0.90,
+                blend_base,
                 if reset_history { 1.0 } else { 0.0 },
             ],
-            jitter: [jitter[0], jitter[1], 0.0, 0.0],
+            jitter: [jitter[0], jitter[1], phys_flag, 0.0],
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&u));
 
@@ -823,5 +853,13 @@ mod tests {
         assert_eq!(GpuVendor::from_id(0x1002, wgpu::Backend::Vulkan), GpuVendor::Amd);
         assert_eq!(GpuVendor::from_id(0x106B, wgpu::Backend::Metal), GpuVendor::Apple);
         assert_eq!(GpuVendor::from_id(0x8086, wgpu::Backend::Vulkan), GpuVendor::Intel);
+    }
+
+    #[test]
+    fn physical_reconstructor_constants_match_spec() {
+        assert!((STYLISED_RCAS_SHARPNESS - 0.45).abs() < 1.0e-6);
+        assert!((PHYSICAL_RCAS_SHARPNESS - 0.15).abs() < 1.0e-6);
+        assert!((STYLISED_TSR_BLEND_BASE - 0.90).abs() < 1.0e-6);
+        assert!((PHYSICAL_TSR_BLEND_BASE - 0.95).abs() < 1.0e-6);
     }
 }

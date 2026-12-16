@@ -245,6 +245,7 @@ impl Renderer {
             time_mark(&mut ctx, PassId::Exposure, PassSpan::Last);
         }
         self.upscaler.set_exposure_source((ctx.shading == ShadingModel::Physical).then(|| self.env.buffer()));
+        self.upscaler.set_physical_reconstructor(ctx.shading == ShadingModel::Physical);
         self.upscaler.set_timestamp_writes(ctx.timer.upscale_writes());
         let upscaled = Self::encode_upscale(&mut self.upscaler, &mut ctx, umeta.jitter);
 
@@ -875,6 +876,7 @@ impl Renderer {
     ) -> wgpu::TextureView {
         let eff_upscale_mode =
             if ctx.config.debug_view != DebugView::None { UpscaleMode::Bilinear } else { ctx.config.upscale_mode };
+        let eff_sharpness = ctx.config.effective_rcas_sharpness(ctx.shading);
         upscaler
             .upscale_view(
                 ctx.device,
@@ -883,7 +885,7 @@ impl Renderer {
                 0,
                 eff_upscale_mode,
                 ctx.config.quality_preset,
-                ctx.config.rcas_sharpness,
+                eff_sharpness,
                 ctx.render_size,
                 ctx.output_size,
                 jitter,

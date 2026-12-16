@@ -97,15 +97,27 @@ fn unpack_diff_alpha(a: f32) -> DiffAlpha {
   return DiffAlpha(decode_oct_normal(p), (b & 1024u) != 0u);
 }
 
-// bit 0 direct-valid, bits 1-3 class (PrimarySurface flags bits 4-6), bits 4-10 reserved (0).
-fn pack_aux_alpha(direct_valid: bool, surf_class: u32) -> f32 {
-  let bits = select(0u, 1u, direct_valid) | ((surf_class & 7u) << 1u);
+// bit 0 direct-valid, bits 1-3 class (PrimarySurface flags bits 4-6),
+// bit 4 AUX_FLAG_REACTIVE, bits 5-10 reserved (0). Exact integer in f16 (0..2047).
+const AUX_FLAG_REACTIVE: u32 = 16u;
+
+fn pack_aux_alpha_flags(direct_valid: bool, surf_class: u32, extra_flags: u32) -> f32 {
+  let bits = select(0u, 1u, direct_valid) | ((surf_class & 7u) << 1u) | (extra_flags & 0x7F0u);
   return f32(bits);
+}
+
+fn pack_aux_alpha(direct_valid: bool, surf_class: u32) -> f32 {
+  return pack_aux_alpha_flags(direct_valid, surf_class, 0u);
 }
 
 fn unpack_aux_alpha(a: f32) -> AuxAlpha {
   let b = select(u32(clamp(round(a), 0.0, 2047.0)), 0u, a != a);
   return AuxAlpha((b & 1u) != 0u, (b >> 1u) & 7u);
+}
+
+fn aux_alpha_flags(a: f32) -> u32 {
+  let b = select(u32(clamp(round(a), 0.0, 2047.0)), 0u, a != a);
+  return b & 0x7F0u;
 }
 
 // Physical light-pass job ids, iteration caps, and loop bound.

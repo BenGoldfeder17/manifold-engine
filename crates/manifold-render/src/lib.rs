@@ -81,15 +81,21 @@ pub use environment::{
 };
 pub use exposure::ExposureReadout;
 pub use manifold_upscale::UpscaleTimestamps;
-pub use manifold_upscale::{ActiveUpscaler, GpuVendor, QualityPreset, UpscaleMode};
+pub use manifold_upscale::{
+    ActiveUpscaler, GpuVendor, PHYSICAL_RCAS_SHARPNESS, PHYSICAL_TSR_BLEND_BASE, QualityPreset,
+    STYLISED_RCAS_SHARPNESS, STYLISED_TSR_BLEND_BASE, UpscaleMode,
+};
 pub use memory::{MemoryEntry, MemoryReport, texture_bytes, texture_footprint};
+#[doc(hidden)]
+pub use shading::{
+    AUX_FLAG_REACTIVE, pack_aux_alpha, pack_aux_alpha_flags, pack_diff_alpha, unpack_aux_alpha, unpack_aux_alpha_flags,
+    unpack_diff_alpha,
+};
 pub use shading::{
     CompileTimes, ShadingModel, denoise_shader_source, gbuffer_shader_source_for, gbuffer_shader_source_with,
     light_shader_source_for, light_shader_source_with, physical_mode_support, physical_mode_support_for_flags,
     probe_shader_source, resolve_shader_source_for,
 };
-#[doc(hidden)]
-pub use shading::{pack_aux_alpha, pack_diff_alpha, unpack_aux_alpha, unpack_diff_alpha};
 #[doc(hidden)]
 pub use walk_cost::decode_walk_cost_pixel;
 pub use walk_cost::{
@@ -264,12 +270,25 @@ impl Default for RenderConfig {
             quality: RayQuality::High,
             upscale_mode: UpscaleMode::Auto,
             quality_preset: QualityPreset::Quality,
-            rcas_sharpness: 0.45,
+            rcas_sharpness: STYLISED_RCAS_SHARPNESS,
             output_size: (1280, 720),
             max_render_height: 0,
             debug_view: DebugView::None,
             shading: ShadingModel::Stylised,
             denoise: Denoise::Filtered,
+        }
+    }
+}
+
+impl RenderConfig {
+    /// RCAS sharpening strength handed to the upscaler for `shading`: physical mode uses
+    /// [`PHYSICAL_RCAS_SHARPNESS`] (`0.15`) when `rcas_sharpness` is still at the stylised
+    /// default ([`STYLISED_RCAS_SHARPNESS`], `0.45`), while preserving explicit overrides.
+    pub fn effective_rcas_sharpness(&self, shading: ShadingModel) -> f32 {
+        if shading == ShadingModel::Physical && (self.rcas_sharpness - STYLISED_RCAS_SHARPNESS).abs() < 1.0e-6 {
+            PHYSICAL_RCAS_SHARPNESS
+        } else {
+            self.rcas_sharpness
         }
     }
 }
