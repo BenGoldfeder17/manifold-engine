@@ -15,7 +15,7 @@ export const HEADS: Record<PageName, { title: string; description: string; path:
   home: {
     title: 'Manifold Engine: a ray-traced game engine for LLMs and developers',
     description:
-      'Source-available Rust 3D engine that ray-traces Euclidean and non-Euclidean worlds on the GPU. Games are written in code and TOML and checked from the command line, with no editor.',
+      'Source-available Rust 3D engine with stylised and physical PBR GPU ray tracing, refractive glass, glTF skinning, and non-Euclidean portals. Games are written in code and TOML and checked from the command line.',
     path: '/',
   },
   about: {

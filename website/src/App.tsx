@@ -35,7 +35,7 @@ const QUICK_START_CHECKS = `# check a change without a window
 cargo run -p manifold-cli -- levels validate
 cargo run -p manifold-cli -- shot --blueprint assets/levels/zen_garden_sanctuary.toml --quality ultra --no-hud --out out/zen_garden.png
 cargo run -p manifold-cli -- playtest --script assets/playtests/physics_proving_playtest.toml
-cargo run -p manifold-cli -- agree --blueprint assets/levels/physics_proving_grounds.toml`;
+cargo run -p manifold-cli -- agree --fixture all --meshes --shading physical`;
 
 const BLUEPRINT_EXCERPT = `name = "Kinetic Physics Proving Grounds"
 geometry_mode = "hybrid"
@@ -214,8 +214,8 @@ export function App() {
             <div className="hero-text">
               <div className="hero__c">
                 <a className="pill" href="#engine">
-                  <span>New: local co-op for up to 4 players</span>
-                  <span className="muted">See the new features</span>
+                  <span>New: physical PBR ray tracing, glass &amp; glTF skinning</span>
+                  <span className="muted">See what&#39;s new</span>
                 </a>
                 <h1 id="hero-h">Game engine for LLMs and developers</h1>
                 <p className="hero__lead">
@@ -361,7 +361,7 @@ export function App() {
               <div className="grid feat">
                 <article className="card card--row card--open span-6 m-nolift">
                   <h3>Ray-traces every pixel on the GPU</h3>
-                  <p>Soft shadows, reflections across portals, one-bounce diffuse GI and a denoiser, written in WGSL.</p>
+                  <p>Stylised and physical (cd/m²) WGSL tracing: GGX reflections across portals, refractive glass, multi-bounce probes, RIS lights and an SVGF denoiser.</p>
                   <div className="panel">
                     <img
                       className="frame__img"
@@ -403,7 +403,7 @@ export function App() {
               </article>
               <article className="card card--row card--open span-6 m-nolift">
                 <h3>Upscales on DX12, Vulkan and Metal</h3>
-                <p>TSR with RCAS sharpening upscales on every GPU, through wgpu. DLSS is experimental.</p>
+                <p>glTF 2.0 skinning with BVH refit, 2048 PBR maps, opacity micromaps, and TSR + RCAS upscaling on every GPU through wgpu.</p>
                 <div className="panel">
                   <img
                     className="frame__img"
@@ -490,7 +490,7 @@ export function App() {
                 </div>
                 <div className="faq__item">
                   <h3>Which GPUs was this engine release tested on?</h3>
-                  <p>Its GPU work was tested on Vulkan only. The ray tracer needs a hardware GPU; validation, playtests and CPU previews run without one.</p>
+                  <p>Its GPU work was tested on Vulkan only. Both stylised and physical ray tracers need a hardware GPU; validation, playtests and the CPU path-traced reference run without one.</p>
                 </div>
                 <div className="faq__item">
                   <h3>Has split-screen run in a game window, or music been heard?</h3>
@@ -505,8 +505,8 @@ export function App() {
                   <p>Free for personal and non-commercial projects (nothing sold or monetized). Commercial products and business use require a separate commercial license exclusively from Ben Goldfeder. See the <a href="/license">License</a>.</p>
                 </div>
                 <div className="faq__item">
-                  <h3>Does the engine's glTF import support skinning?</h3>
-                  <p>No. glTF import has no skinning or morph targets, and there is no translucency.</p>
+                  <h3>Does the engine support glTF skinning and glass?</h3>
+                  <p>Yes. glTF 2.0 import supports linear-blend skinning with BVH refit, tangent-space normal/ORM/emissive maps, texture transforms, and physical thin or solid glass transmission. Morph targets are not supported yet.</p>
                 </div>
               </div>
             </div>
