@@ -14,7 +14,8 @@ use manifold_core::world::{Pose, World};
 use manifold_render::device::GpuContext;
 use manifold_render::test_support::{gpu_context_or_skip, manual_exposure, physical_context_or_skip, renderer_for};
 use manifold_render::{
-    DebugView, FrameScene, GBufferSample, QualityPreset, RayQuality, RenderConfig, Renderer, ShadingModel, UpscaleMode,
+    DebugView, DynamicLightInput, FrameScene, GBufferSample, QualityPreset, RayQuality, RenderConfig, Renderer,
+    ShadingModel, UpscaleMode,
 };
 use std::f32::consts::FRAC_PI_2;
 
@@ -619,8 +620,18 @@ fn physical_tsr_clears_ghosting_with_motion_key() {
         return;
     };
     let world = dark_room_world();
-    // Bright two-tone emissive box moving horizontally across a dark slate room.
-    let reg = make_box_registry("bright_box", 0.18, 0.44, 1.5);
+    // Bright two-tone non-emissive box lit by a local point light moving horizontally across a dark
+    // slate room (non-emissive so R54a's emissive reactive mask stays 0 and TSR relies on motion_key).
+    let reg = make_box_registry("bright_box", 0.18, 0.44, 0.0);
+    let lights = [DynamicLightInput {
+        cell: 4,
+        pos: [0.85, 0.50, 0.75],
+        radius: 4.0,
+        color: [1.0, 1.0, 1.0],
+        intensity: 3.0,
+        spot_dir: [0.0; 3],
+        spot_cos: 0.0,
+    }];
     let cam = Camera {
         cell: 4, // (0, 1)
         pos: [0.30, 0.50, EYE],
@@ -653,6 +664,7 @@ fn physical_tsr_clears_ghosting_with_motion_key() {
                         world: Some(&world),
                         camera: cam,
                         meshes: Some(&f),
+                        dynamic_lights: &lights,
                         fog_density: 0.0,
                         post: manual_exposure(9.0),
                         reset_history: k == 0 || (reset_last && k + 1 == steps),

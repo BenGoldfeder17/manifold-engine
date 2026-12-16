@@ -191,7 +191,6 @@ fn instance_cutout_density(frame: &MeshGpuFrame, inst: &GpuMeshInst, large_tex_s
 type MeshTriGeom = [[f32; 3]; 3];
 
 struct PrevDeformMesh {
-    mesh_id: u32,
     /// Mesh-order triangles `[v0, e1, e2]` from the previous frame.
     tris: Vec<MeshTriGeom>,
 }
@@ -226,8 +225,8 @@ pub(crate) struct InstancePrep {
     last_unfold_cells: usize,
     prev_poses: HashMap<(u64, u32), PrevPoseSlot>,
     next_poses: HashMap<(u64, u32), PrevPoseSlot>,
-    prev_deform: HashMap<u64, PrevDeformMesh>,
-    next_deform: HashMap<u64, PrevDeformMesh>,
+    prev_deform: HashMap<(u64, u32), PrevDeformMesh>,
+    next_deform: HashMap<(u64, u32), PrevDeformMesh>,
 }
 
 impl InstancePrep {
@@ -310,10 +309,11 @@ impl InstancePrep {
             if let Some(d_idx) = deform_idx {
                 let meta = &frame.deform_bvhs[d_idx];
                 let cur_tris_opt = cur_deform_cache[d_idx].get_or_insert_with(|| extract_mesh_order_tris(frame, meta));
+                let deform_key = (key, inst.meta[0]);
                 if let Some(cur_tris) = cur_tris_opt.as_ref()
-                    && !self.next_deform.contains_key(&key)
+                    && !self.next_deform.contains_key(&deform_key)
                 {
-                    self.next_deform.insert(key, PrevDeformMesh { mesh_id: inst.meta[0], tris: cur_tris.clone() });
+                    self.next_deform.insert(deform_key, PrevDeformMesh { tris: cur_tris.clone() });
                 }
             }
 
@@ -332,8 +332,7 @@ impl InstancePrep {
             let mut prev_tri_base = PREV_TRI_NONE;
             if let Some(d_idx) = deform_idx {
                 let meta = &frame.deform_bvhs[d_idx];
-                if let Some(prev_def) = self.prev_deform.get(&key)
-                    && prev_def.mesh_id == inst.meta[0]
+                if let Some(prev_def) = self.prev_deform.get(&(key, inst.meta[0]))
                     && prev_def.tris.len() == meta.tri_count as usize
                     && let Some(Some(Some(cur_tris))) = cur_deform_cache.get(d_idx)
                     && prev_def.tris != *cur_tris
