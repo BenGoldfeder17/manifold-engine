@@ -53,17 +53,17 @@ pub use atlas::{
     decal_atlas_with, decal_tile_from_image, sprite_atlas_with, sprite_sheet_from_image,
 };
 pub use bvh::{
-    BVH_SENTINEL, BuiltBvh, CpuMeshHit, GpuBvhNode, GpuMeshInst, GpuMeshTri, INST_FLAG_HIGHLIGHTED, INST_FLAG_MIRRORED,
-    INST_FLAG_PORTAL_DUP, MAX_FRAME_INSTANCES, MAX_FRAME_TRIS, MAX_LEAF_TRIS, MAX_MESH_TRIS, MESH_TEX_SIZE,
-    MeshGpuFrame, MeshPool, NO_MESH_TEX, POOL_COMPACT_MIN_DEAD_TRIS, PoolEntry, PoolKey, REFIT_MAX_AREA_GROWTH,
-    append_bvh_to_frame, build_bvh, cpu_ray_mesh_in_cell, cpu_ray_mesh_in_cell_textured, place_bvh_instance_in_world,
-    refit_bvh, refit_bvh_from, tri_alpha,
+    BVH_SENTINEL, BuiltBvh, CpuMeshHit, DeformBvhMeta, GpuBvhNode, GpuMeshInst, GpuMeshTri, INST_FLAG_HIGHLIGHTED,
+    INST_FLAG_MIRRORED, INST_FLAG_PORTAL_DUP, MAX_FRAME_INSTANCES, MAX_FRAME_TRIS, MAX_LEAF_TRIS, MAX_MESH_TRIS,
+    MESH_TEX_SIZE, MeshGpuFrame, MeshPool, NO_MESH_TEX, POOL_COMPACT_MIN_DEAD_TRIS, PoolEntry, PoolKey,
+    REFIT_MAX_AREA_GROWTH, append_bvh_to_frame, build_bvh, cpu_ray_mesh_in_cell, cpu_ray_mesh_in_cell_textured,
+    place_bvh_instance_in_world, refit_bvh, refit_bvh_from, tri_alpha,
 };
 pub use bvh::{
     INST_CUTOUT_LEVEL_MASK, INST_CUTOUT_LEVEL_SHIFT, INST_FLAG_NO_SECONDARY, INST_FLAG_NO_SHADOW,
     INST_FLAG_SAMPLED_EMITTER, INST_FLAG_SHADOW_ONLY, INST_FLAG_VIEWMODEL, MESH_TILT_EPSILON, MeshTilt,
     TRI_FLAG_HASHED_ALPHA, TRI_FLAG_TRANSMISSIVE, TRI_MATERIAL_MASK, TRI_MATERIAL_SHIFT, VIEW_MODEL_REACH,
-    cpu_ray_view_model, footprint_radius_tilted, make_gpu_mesh_inst_tilted, mesh_axes,
+    cpu_ray_view_model, footprint_radius_tilted, invert_c2l, make_gpu_mesh_inst_tilted, mesh_axes,
     place_bvh_instance_in_world_tilted, place_view_model_instance,
 };
 pub use bvh::{MAX_INSTANCE_COPY_STEPS, instance_unfold_limits};

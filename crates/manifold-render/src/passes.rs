@@ -6,8 +6,8 @@ use crate::instances::InstanceCtx;
 use crate::timing::{GpuTimer, PassId, PassSpan};
 use crate::{
     DebugView, FrameScene, MAX_GPU_DYN_LIGHTS, PostUniforms, RenderConfig, RenderTargets, RenderUniforms, Renderer,
-    ShadingModel, UpscaleMode, clear_att, pack_dynamic_lights, pack_sprites, sort_instances_by_cell, storage_max_elems,
-    upload_dynamic_storage,
+    ShadingModel, UpscaleMode, clear_att, pack_dynamic_lights, pack_sprites, sort_instances_by_cell_with_order,
+    storage_max_elems, upload_dynamic_storage,
 };
 use manifold_assets::{GpuMeshInst, MeshGpuFrame, draw_hud_rgba};
 use manifold_core::topo::find_relative_xf;
@@ -149,6 +149,8 @@ impl Renderer {
             self.upload_frame_instances(device, queue, scene, &mf, shading)
         } else {
             self.mesh_insts_sorted.clear();
+            self.mesh_inst_order.clear();
+            self.instances.clear_motion_history();
             self.cell_runs.update(device, queue, &[], self.cell_count);
             (0, false)
         };
@@ -364,7 +366,8 @@ impl Renderer {
         frame: &MeshGpuFrame,
         shading: ShadingModel,
     ) -> (u32, bool) {
-        let has_view_model = sort_instances_by_cell(&frame.instances, &mut self.mesh_insts_sorted);
+        let has_view_model =
+            sort_instances_by_cell_with_order(&frame.instances, &mut self.mesh_insts_sorted, &mut self.mesh_inst_order);
         let targets = self.targets.as_ref().expect("targets allocated before upload_frame_instances");
         let inst_ctx = InstanceCtx {
             camera: scene.camera,
@@ -378,6 +381,40 @@ impl Renderer {
             reset: scene.reset_history,
         };
         self.instances.prepare(&mut self.mesh_insts_sorted, &inst_ctx);
+        let reset_motion = scene.reset_history || self.prev_camera.is_none();
+        let max_prev = storage_max_elems::<[f32; 4]>(device);
+        let any_prev = self.instances.prepare_motion(
+            &self.mesh_insts_sorted,
+            &self.mesh_inst_order,
+            frame,
+            reset_motion,
+            max_prev,
+            &mut self.mesh_prev_scratch,
+        );
+        if any_prev {
+            let old_cap = self.mesh_prev_cap;
+            upload_dynamic_storage(
+                device,
+                queue,
+                "manifold-mesh-prev",
+                &mut self.mesh_prev_buf,
+                &mut self.mesh_prev_cap,
+                &self.mesh_prev_scratch,
+                max_prev,
+            );
+            let written = self.mesh_prev_scratch.len().min(max_prev);
+            if self.mesh_prev_cap != old_cap {
+                self.mesh_prev_dirty_elems = written;
+            } else {
+                self.mesh_prev_dirty_elems = self.mesh_prev_dirty_elems.max(written);
+            }
+        } else if self.mesh_prev_dirty_elems > 0 {
+            let clear_len = self.mesh_prev_dirty_elems.min(self.mesh_prev_cap);
+            self.mesh_prev_scratch.clear();
+            self.mesh_prev_scratch.resize(clear_len, [0.0; 4]);
+            queue.write_buffer(&self.mesh_prev_buf, 0, bytemuck::cast_slice(&self.mesh_prev_scratch));
+            self.mesh_prev_dirty_elems = 0;
+        }
         let cap_i = storage_max_elems::<GpuMeshInst>(device).min(manifold_assets::MAX_FRAME_INSTANCES);
         upload_dynamic_storage(
             device,

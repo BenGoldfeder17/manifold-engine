@@ -117,7 +117,8 @@ fn fs_resolve(@builtin(position) frag: vec4<f32>) -> ResolveOut {
     }
   }
 
-  // Hyperbolic [0..1] depth for DLSS / TSR closest-depth velocity dilation
+  // Depth [0..1] for DLSS / TSR closest-depth velocity dilation: hyperbolic in stylised mode,
+  // linear normalized view depth in physical mode (`resolve_phys_depth`).
   let rw = max(u.res_info.x, 1.0);
   let rh = max(u.res_info.y, 1.0);
   let sample_px = frag.xy + vec2<f32>(u.cam_right_jx.w, u.cam_up_jy.w);
@@ -128,13 +129,19 @@ fn fs_resolve(@builtin(position) frag: vec4<f32>) -> ResolveOut {
     + (u.cam_right_jx.xyz * (ndc_x * u.cam_fwd_aspect.w) + u.cam_up_jy.xyz * ndc_y) * u.cam_pos_tan.w
   );
   let view_z = max(hit_t * max(dot(ray_dir, u.cam_fwd_aspect.xyz), 0.1), 0.05);
-  let near_z = 0.05;
-  let far_z = 64.0;
-  var depth_out = select(
-    clamp((far_z / (far_z - near_z)) * (1.0 - near_z / view_z), 0.0, 1.0),
-    1.0,
-    hit_surf == 0u || hit_surf == 12u
-  );
+  let is_far = hit_surf == 0u || hit_surf == 12u;
+  var depth_out: f32;
+  if (PHYSICAL) {
+    depth_out = resolve_phys_depth(view_z, is_far);
+  } else {
+    let near_z = 0.05;
+    let far_z = 64.0;
+    depth_out = select(
+      clamp((far_z / (far_z - near_z)) * (1.0 - near_z / view_z), 0.0, 1.0),
+      1.0,
+      is_far
+    );
+  }
   // Depth 0 is kept for view models (nearest, zero motion below): the TSR dilation uses it to
   // keep motion from crossing a view model's outline. The world's order is unchanged.
   let is_vm = nm.z == VIEW_MODEL_MOTION;
