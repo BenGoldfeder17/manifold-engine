@@ -49,6 +49,55 @@ fn smith_vis(ndv: f32, ndl: f32, a2: f32) -> f32 {
   return 0.5 / max(gv + gl, SMITH_V_DENOM_MIN);
 }
 
+// Height-correlated Smith G2(v, l) / G1(v) for VNDF importance sampling.
+fn smith_g2_over_g1(ndv: f32, ndl: f32, a2: f32) -> f32 {
+  let nv = max(ndv, 1.0e-5);
+  let nl = max(ndl, 0.0);
+  if (nl <= 0.0) {
+    return 0.0;
+  }
+  let lv = sqrt(nv * nv * (1.0 - a2) + a2);
+  let ll = sqrt(nl * nl * (1.0 - a2) + a2);
+  return nl * (nv + lv) / max(nl * lv + nv * ll, SMITH_V_DENOM_MIN);
+}
+
+// Orthonormal tangent basis (t, b) around unit normal `n` (Duff et al. 2017).
+struct BrdfOnb {
+  t: vec3<f32>,
+  b: vec3<f32>,
+}
+
+fn brdf_onb(n: vec3<f32>) -> BrdfOnb {
+  let sign_z = select(-1.0, 1.0, n.z >= 0.0);
+  let a = -1.0 / (sign_z + n.z);
+  let b = n.x * n.y * a;
+  let t = vec3<f32>(1.0 + sign_z * n.x * n.x * a, sign_z * b, -sign_z * n.x);
+  let bt = vec3<f32>(b, sign_z + n.y * n.y * a, -n.y);
+  return BrdfOnb(t, bt);
+}
+
+// Sample a GGX visible microfacet normal in local tangent space (+z = normal) via Heitz (2018).
+fn sample_ggx_vndf(v_local: vec3<f32>, alpha: f32, xi: vec2<f32>) -> vec3<f32> {
+  let a = max(alpha, ROUGH_MIN * ROUGH_MIN);
+  let vh = normalize(vec3<f32>(a * v_local.x, a * v_local.y, max(v_local.z, 1.0e-5)));
+  let lensq = vh.x * vh.x + vh.y * vh.y;
+  let t1 = select(
+    vec3<f32>(1.0, 0.0, 0.0),
+    vec3<f32>(-vh.y, vh.x, 0.0) * inverseSqrt(max(lensq, 1.0e-12)),
+    lensq > 1.0e-10,
+  );
+  let t2 = cross(vh, t1);
+  let r = sqrt(clamp(xi.x, 0.0, 0.999999));
+  let phi = TAU * xi.y;
+  let p1 = r * cos(phi);
+  var p2 = r * sin(phi);
+  let s = 0.5 * (1.0 + vh.z);
+  p2 = (1.0 - s) * sqrt(max(1.0 - p1 * p1, 0.0)) + s * p2;
+  let pz = sqrt(max(1.0 - p1 * p1 - p2 * p2, 0.0));
+  let nh = p1 * t1 + p2 * t2 + pz * vh;
+  return normalize(vec3<f32>(a * nh.x, a * nh.y, max(nh.z, 0.0)));
+}
+
 // Analytic split-sum DFG fit to height-correlated Smith GGX (`alpha = r^2`), matching
 // `reference/brdf.rs::karis_ab` so single-scatter albedo and multiple-scattering compensation agree.
 fn env_brdf_approx(f0: vec3<f32>, rough: f32, ndv: f32) -> vec3<f32> {
@@ -80,6 +129,30 @@ fn env_brdf_approx(f0: vec3<f32>, rough: f32, ndv: f32) -> vec3<f32> {
 fn spec_energy_comp(f0: vec3<f32>, rough: f32, ndv: f32) -> vec3<f32> {
   let e_ss = max(env_brdf_approx(vec3<f32>(1.0), rough, ndv).x, 1.0e-3);
   return vec3<f32>(1.0) + f0 * (1.0 / e_ss - 1.0);
+}
+
+// Exact GGX VNDF importance weight: F(v.h) * comp * G2(v, l) / G1(v).
+fn vndf_spec_weight(
+  f0: vec3<f32>,
+  rough: f32,
+  ndv: f32,
+  ndl: f32,
+  vdh: f32,
+) -> vec3<f32> {
+  let r = clamp(rough, ROUGH_MIN, 1.0);
+  let a = r * r;
+  let a2 = a * a;
+  let f = fresnel_schlick(f0, vdh);
+  let comp = spec_energy_comp(f0, r, ndv);
+  return f * comp * smith_g2_over_g1(ndv, ndl, a2);
+}
+
+// Lagarde & de Rousiers (2014) specular occlusion from ambient occlusion and roughness.
+fn lagarde_spec_occlusion(ndv: f32, ao: f32, rough: f32) -> f32 {
+  let r = clamp(rough, ROUGH_MIN, 1.0);
+  let a = clamp(ao, 0.0, 1.0);
+  let nv = clamp(ndv, 0.0, 1.0);
+  return clamp(pow(max(nv + a, 1.0e-5), exp2(-16.0 * r - 1.0)) - 1.0 + a, 0.0, 1.0);
 }
 
 // Cosine-weighted GGX specular BRDF: D * Vis * F * comp * ndl.

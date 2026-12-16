@@ -423,26 +423,42 @@ fn phys_start_job(
         }
       }
     } else if (jid == JOB_REFLECT) {
-      if ((*pp).quality >= 2u && s.rough < REFLECT_MAX_ROUGHNESS) {
-        var refl_d = reflect((*pp).inc_dir, s.shade_n);
-        if (s.rough > 0.04) {
-          let xi = phys_rand2(pp, 3u);
-          let up_ref = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(refl_d.z) < 0.9);
-          let t_ax = normalize(cross(up_ref, refl_d));
-          let b_ax = cross(refl_d, t_ax);
-          refl_d = normalize(
-            refl_d + (t_ax * (xi.x - 0.5) + b_ax * (xi.y - 0.5)) * (s.rough * s.rough * 0.42),
-          );
-        }
-        if (dot(refl_d, h.geom_n) > 0.001) {
-          let ndv_r = max(dot(s.shade_n, (*pp).view_dir), 1.0e-4);
-          let m = (*pp).mat;
-          (*pp).refl_tp = env_brdf_approx(m.f0, m.rough, ndv_r) * spec_energy_comp(m.f0, m.rough, ndv_r);
-          (*pp).refl_bounces = 0u;
-          *r_o = h.pos + h.geom_n * 0.005;
-          *r_d = refl_d;
-          *r_tmax = env.ranges.y;
-          started = true;
+      if ((*pp).quality >= 2u && (*pp).mat.rough < REFLECT_MAX_ROUGHNESS) {
+        let m = (*pp).mat;
+        let ndv_r = dot(s.shade_n, (*pp).view_dir);
+        if (ndv_r > 1.0e-4) {
+          let is_mirror = s.gloss > MIRROR_GLOSS && s.rough <= ROUGH_MIN;
+          if (is_mirror) {
+            let refl_d = reflect((*pp).inc_dir, s.shade_n);
+            if (dot(refl_d, h.geom_n) > 0.001) {
+              (*pp).refl_tp = fresnel_schlick(m.f0, ndv_r);
+              (*pp).refl_bounces = 0u;
+              *r_o = h.pos + h.geom_n * 0.005;
+              *r_d = refl_d;
+              *r_tmax = env.ranges.y;
+              started = true;
+            }
+          } else {
+            let onb = brdf_onb(s.shade_n);
+            let v_local = vec3<f32>(
+              dot((*pp).view_dir, onb.t),
+              dot((*pp).view_dir, onb.b),
+              ndv_r,
+            );
+            let h_local = sample_ggx_vndf(v_local, m.rough * m.rough, phys_rand2(pp, 3u));
+            let h_vec = normalize(h_local.x * onb.t + h_local.y * onb.b + h_local.z * s.shade_n);
+            let vdh = dot((*pp).view_dir, h_vec);
+            let refl_d = normalize(2.0 * vdh * h_vec - (*pp).view_dir);
+            let ndl = dot(s.shade_n, refl_d);
+            if (vdh > 1.0e-5 && ndl > 1.0e-4 && dot(refl_d, h.geom_n) > 0.001) {
+              (*pp).refl_tp = vndf_spec_weight(m.f0, m.rough, ndv_r, ndl, vdh);
+              (*pp).refl_bounces = 0u;
+              *r_o = h.pos + h.geom_n * 0.005;
+              *r_d = refl_d;
+              *r_tmax = env.ranges.y;
+              started = true;
+            }
+          }
         }
       }
     } else if (jid == JOB_SLOT_B) {
@@ -732,6 +748,21 @@ fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
   indirect = indirect * (*pp).s.occlusion;
   var diff_out = ((*pp).diff + indirect) * (*pp).mat.kd;
 
+  let cls = ((*pp).s.flags >> PS_CLASS_SHIFT) & PS_CLASS_MASK;
+  let is_glass = cls == SURFACE_CLASS_THIN_GLASS || cls == SURFACE_CLASS_SOLID_GLASS;
+  if (!is_glass
+      && (*pp).quality >= 1u
+      && ((*pp).mat.rough >= REFLECT_MAX_ROUGHNESS || (*pp).quality < 2u)
+      && ((*pp).s.flags & PS_FLAG_VIEW_MODEL) == 0u) {
+    let m = (*pp).mat;
+    let ndv = clamp(dot((*pp).s.shade_n, (*pp).view_dir), 0.0, 1.0);
+    let r_dir = reflect((*pp).inc_dir, (*pp).s.shade_n);
+    let dfg = env_brdf_approx(m.f0, m.rough, ndv) * spec_energy_comp(m.f0, m.rough, ndv);
+    let spec_occ = lagarde_spec_occlusion(ndv, (*pp).s.occlusion, m.rough);
+    let probe_rad = probe_spec_radiance_n((*pp).h.cell, (*pp).h.pos, (*pp).s.shade_n, r_dir, m.rough);
+    (*pp).spec = (*pp).spec + dfg * probe_rad * spec_occ;
+  }
+
   if (u.mode_flags.y == 11u) {
     diff_out = probe_debug_radiance((*pp).h.cell, (*pp).h.pos, (*pp).s.shade_n);
     (*pp).spec = vec3<f32>(0.0);
@@ -745,8 +776,6 @@ fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
   out.diff_irrad = vec4<f32>(f16_safe(diff_out * p), pack_diff_alpha((*pp).s.shade_n, (*pp).indirect_valid));
   out.spec_emissive = vec4<f32>(f16_safe((*pp).spec * p), (*pp).refl_dist);
   out.albedo_rough = vec4<f32>((*pp).s.albedo, (*pp).s.rough);
-  let cls = ((*pp).s.flags >> PS_CLASS_SHIFT) & PS_CLASS_MASK;
-  let is_glass = cls == SURFACE_CLASS_THIN_GLASS || cls == SURFACE_CLASS_SOLID_GLASS;
   let is_emissive = (*pp).aux.r > 0.0 || (*pp).aux.g > 0.0 || (*pp).aux.b > 0.0;
   let is_flicker = cell_has_flicker_luminaire((*pp).h.cell);
   let aux_flags = select(0u, AUX_FLAG_REACTIVE, is_glass || is_emissive || is_flicker);
