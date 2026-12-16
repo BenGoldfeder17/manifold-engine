@@ -230,3 +230,42 @@ fn sun_irradiance_rgb(sun_radiance: vec4<f32>) -> vec3<f32> {
   let lum = max(phys_luminance(sun_radiance.rgb), 1.0e-6);
   return (sun_radiance.rgb / lum) * sun_radiance.w;
 }
+
+// Normal-incidence dielectric reflectance `((ior - 1) / (ior + 1))^2`.
+fn ior_to_f0(ior: f32) -> f32 {
+  let k = (ior - 1.0) / (ior + 1.0);
+  return k * k;
+}
+
+// Exact unpolarized dielectric Fresnel reflectance for incident cosine `cos_i >= 0` and
+// relative index of refraction `eta = n_incident / n_transmitted`. Returns `1.0` on TIR.
+fn fresnel_dielectric(cos_i: f32, eta: f32) -> f32 {
+  let ci = clamp(cos_i, 0.0, 1.0);
+  let sin2_t = eta * eta * max(1.0 - ci * ci, 0.0);
+  if (sin2_t >= 1.0) {
+    return 1.0;
+  }
+  let ct = sqrt(1.0 - sin2_t);
+  let r_perp = (eta * ci - ct) / max(eta * ci + ct, 1.0e-7);
+  let r_par = (ci - eta * ct) / max(ci + eta * ct, 1.0e-7);
+  return 0.5 * (r_perp * r_perp + r_par * r_par);
+}
+
+// Snell refraction of outgoing view vector `v` (on the incident side of facing normal `n`,
+// `dot(v, n) >= 0`) for `eta = n_incident / n_transmitted`. `.w > 0.5` on refraction, `0` on TIR.
+fn refract_dir(v: vec3<f32>, n: vec3<f32>, eta: f32) -> vec4<f32> {
+  let ci = clamp(dot(v, n), 0.0, 1.0);
+  let sin2_t = eta * eta * max(1.0 - ci * ci, 0.0);
+  if (sin2_t >= 1.0) {
+    return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+  }
+  let ct = sqrt(1.0 - sin2_t);
+  let k = eta * ci - ct;
+  return vec4<f32>(normalize(-eta * v + k * n), 1.0);
+}
+
+// Beer-Lambert volume transmittance `exp(-sigma * dist_cells * METRES_PER_CELL)`.
+fn beer_lambert(sigma: vec3<f32>, dist_cells: f32) -> vec3<f32> {
+  let d_m = max(dist_cells, 0.0) * METRES_PER_CELL;
+  return exp(-sigma * d_m);
+}

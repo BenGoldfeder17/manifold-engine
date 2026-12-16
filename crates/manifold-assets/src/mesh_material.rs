@@ -74,8 +74,18 @@ pub struct MeshMaterial {
     pub authored: bool,
     /// Procedural micro-grain override on this material.
     pub grain: GrainMode,
-    /// Thin-walled transmission factor in `0..=1`.
+    /// Thin-walled or volumetric transmission factor in `0..=1` (`KHR_materials_transmission`).
     pub transmission: f32,
+    /// Index of refraction (`KHR_materials_ior`, default `1.5`).
+    pub ior: f32,
+    /// Volume thickness factor in metres (`KHR_materials_volume`: `<= 0` thin glass, `> 0` solid glass).
+    pub thickness: f32,
+    /// Beer-Lambert attenuation distance in metres (`KHR_materials_volume`, `f32::INFINITY` = none).
+    pub attenuation_distance: f32,
+    /// Linear Beer-Lambert attenuation colour (`KHR_materials_volume`, default `[1.0; 3]`).
+    pub attenuation_color: [f32; 3],
+    /// Back-lit foliage translucency factor in `0..=1`.
+    pub translucency: f32,
     /// Subsurface scattering class.
     pub subsurface: SubsurfaceClass,
     /// Green-channel convention of this material's normal map.
@@ -132,6 +142,11 @@ impl Default for MeshMaterial {
             authored: false,
             grain: GrainMode::Auto,
             transmission: 0.0,
+            ior: 1.5,
+            thickness: 0.0,
+            attenuation_distance: f32::INFINITY,
+            attenuation_color: [1.0, 1.0, 1.0],
+            translucency: 0.0,
             subsurface: SubsurfaceClass::None,
             normal_convention: MeshNormalConvention::OpenGl,
         }
@@ -145,7 +160,8 @@ impl MeshMaterial {
     }
 
     /// `true` when this material needs an entry in the registry-wide GPU mesh material table
-    /// (maps, non-zero emission, `doubleSided`, or any per-material manifest key set).
+    /// (maps, non-zero emission, `doubleSided`, transmission/volume/IOR/translucency, or any
+    /// per-material manifest key set).
     pub fn needs_table_entry(&self) -> bool {
         self.has_maps()
             || self.emissive != [0.0; 3]
@@ -153,6 +169,9 @@ impl MeshMaterial {
             || self.authored
             || self.grain != GrainMode::Auto
             || (self.transmission.is_finite() && self.transmission > 0.0)
+            || (self.translucency.is_finite() && self.translucency > 0.0)
+            || (self.ior.is_finite() && (self.ior - 1.5).abs() > 1.0e-4)
+            || (self.thickness.is_finite() && self.thickness > 0.0)
             || self.subsurface != SubsurfaceClass::None
             || self.normal_convention != MeshNormalConvention::OpenGl
     }
@@ -163,12 +182,20 @@ impl MeshMaterial {
         let fin = |v: f32| if v.is_finite() { v } else { 0.0 };
         let unorm8 = |x: f32| (fin(x).clamp(0.0, 1.0) * 255.0).round() as u32;
         let transmission = fin(self.transmission).clamp(0.0, 1.0);
+        let translucency = fin(self.translucency).clamp(0.0, 1.0);
+        let thickness = fin(self.thickness).max(0.0);
+        let ior = if self.ior.is_finite() && self.ior >= 1.0001 { self.ior } else { 1.5 };
         let mut f0 = 0u32;
         if self.authored {
             f0 |= MESH_MAT_AUTHORED;
         }
         if transmission > 0.0 {
-            f0 |= MESH_MAT_THIN | MESH_MAT_TRANSMISSIVE;
+            f0 |= MESH_MAT_TRANSMISSIVE;
+            if thickness <= 0.0 {
+                f0 |= MESH_MAT_THIN;
+            }
+        } else if translucency > 0.0 {
+            f0 |= MESH_MAT_TRANSLUCENT_FOLIAGE;
         }
         if self.double_sided {
             f0 |= MESH_MAT_DOUBLE_SIDED;
@@ -183,7 +210,23 @@ impl MeshMaterial {
         }
         f0 |= ((self.subsurface as u32) & 0x7) << MESH_MAT_SUBSURFACE_SHIFT;
         let f1 = (unorm8(transmission) << MESH_MAT_TRANSMISSION_SHIFT)
+            | (unorm8(translucency) << MESH_MAT_TRANSLUCENCY_SHIFT)
             | (unorm8(self.alpha_cutoff) << MESH_MAT_ALPHA_CUTOFF_SHIFT);
+        let (f2, f3) = if transmission > 0.0
+            && thickness > 0.0
+            && self.attenuation_distance.is_finite()
+            && self.attenuation_distance > 0.0
+        {
+            let ac = [
+                fin(self.attenuation_color[0]).clamp(0.0, 1.0),
+                fin(self.attenuation_color[1]).clamp(0.0, 1.0),
+                fin(self.attenuation_color[2]).clamp(0.0, 1.0),
+                1.0,
+            ];
+            (crate::math::pack_rgba_f32(ac), self.attenuation_distance.to_bits())
+        } else {
+            (0u32, 0u32)
+        };
         GpuMeshMaterial {
             layers: [
                 absolute(self.base_layer),
@@ -197,8 +240,8 @@ impl MeshMaterial {
                 fin(self.emissive[2]),
                 fin(self.normal_scale),
             ],
-            params: [fin(self.roughness), fin(self.metallic), fin(self.occlusion_strength), 1.5],
-            flags: [f0, f1, 0, 0],
+            params: [fin(self.roughness), fin(self.metallic), fin(self.occlusion_strength), ior],
+            flags: [f0, f1, f2, f3],
         }
     }
 }

@@ -201,6 +201,112 @@ fn secondary_mesh_surface(hit: PendingHit) -> SecondarySurface {
   return SecondarySurface(base, rough, emission, metallic);
 }
 
+struct GlassShadowStep {
+  tp: vec3<f32>,
+  sigma: vec3<f32>,
+  enter_t: f32,
+  inside: bool,
+  transmitted: bool,
+}
+
+// Volumetric Beer-Lambert absorption coefficient `sigma` (1/m) decoded from `GpuMeshMaterial.flags.z/w`.
+fn mesh_mat_sigma(m: GpuMeshMaterial) -> vec3<f32> {
+  let dist_finite = (m.flags.w & 0x7F800000u) != 0x7F800000u;
+  let att_dist = bitcast<f32>(m.flags.w);
+  let att_col = unpack_rgba8_wgsl(m.flags.z).rgb;
+  let has_att = dist_finite && att_dist > 0.0 && (att_col.r > 0.0 || att_col.g > 0.0 || att_col.b > 0.0);
+  if (!has_att) {
+    return vec3<f32>(0.0);
+  }
+  return -log(max(att_col, vec3<f32>(1.0e-4))) / max(att_dist, 1.0e-4);
+}
+
+// Evaluate one transmissive glass crossing during a physical shadow ray (light or probe walk).
+// Returns `pass = false` when the hit material is not transmissive so the caller treats it as opaque.
+fn glass_shadow_step(
+  inst_idx: u32,
+  tri_idx: u32,
+  hit_pos: vec3<f32>,
+  ray_d: vec3<f32>,
+  sec_t: f32,
+  tp_in: vec3<f32>,
+  inside_in: bool,
+  sigma_in: vec3<f32>,
+  enter_t_in: f32,
+) -> GlassShadowStep {
+  let tri = mesh_tris[tri_idx];
+  let mat_id = (tri.material >> TRI_MATERIAL_SHIFT) & TRI_MATERIAL_MASK;
+  if (mat_id == 0u || mat_id >= MESH_MATERIAL_COUNT) {
+    return GlassShadowStep(vec3<f32>(0.0), vec3<f32>(0.0), 0.0, false, false);
+  }
+  let m = mesh_materials.m[mat_id];
+  if ((m.flags.x & MESH_MAT_TRANSMISSIVE) == 0u) {
+    return GlassShadowStep(vec3<f32>(0.0), vec3<f32>(0.0), 0.0, false, false);
+  }
+  let transmission = f32((m.flags.y >> MESH_MAT_TRANSMISSION_SHIFT) & 0xFFu) / 255.0;
+  if (transmission <= 0.0) {
+    return GlassShadowStep(vec3<f32>(0.0), vec3<f32>(0.0), 0.0, false, false);
+  }
+  let thin = (m.flags.x & MESH_MAT_THIN) != 0u;
+  let ior = select(1.5, m.params.w, m.params.w >= 1.0001);
+  let f0 = ior_to_f0(ior);
+  let inst = mesh_insts[inst_idx];
+
+  var col = unpack_rgba8_wgsl(tri.rgba).rgb;
+  let base_word = select(tri.tex_layer, m.layers.x, m.layers.x != NO_MESH_TEX);
+  if (base_word != NO_MESH_TEX) {
+    let p_local = vec3<f32>(
+      dot(inst.c2l_row0.xyz, hit_pos) + inst.c2l_row0.w,
+      dot(inst.c2l_row1.xyz, hit_pos) + inst.c2l_row1.w,
+      dot(inst.c2l_row2.xyz, hit_pos) + inst.c2l_row2.w,
+    );
+    let bary = mesh_tri_bary(tri, p_local);
+    let uv = mesh_tri_uv(tri, bary.x, bary.y);
+    var tri_tex = tri;
+    tri_tex.tex_layer = base_word;
+    col = col * secondary_mesh_texel(inst, tri_tex, uv, 0.0).rgb;
+  }
+  let base = srgb_eotf(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)));
+
+  var tp = tp_in;
+  var inside = inside_in;
+  var sigma = sigma_in;
+  var enter_t = enter_t_in;
+
+  if (inside) {
+    tp = tp * beer_lambert(sigma, max(sec_t - enter_t, 0.0));
+  }
+
+  if (thin) {
+    tp = tp * base * (transmission * (1.0 - f0));
+    return GlassShadowStep(tp, sigma, enter_t, inside, true);
+  }
+
+  let ng = mesh_local_to_cell_n(inst, cross(tri.e1, tri.e2));
+  let entering = dot(ng, ray_d) < 0.0;
+  if (entering) {
+    tp = tp * base * (transmission * (1.0 - f0));
+    let s = mesh_mat_sigma(m);
+    if (s.x > 0.0 || s.y > 0.0 || s.z > 0.0) {
+      inside = true;
+      sigma = s;
+      enter_t = sec_t;
+    } else {
+      inside = false;
+      sigma = vec3<f32>(0.0);
+    }
+  } else {
+    if (inside) {
+      tp = tp * (1.0 - f0);
+    } else {
+      tp = tp * base * (transmission * (1.0 - f0));
+    }
+    inside = false;
+    sigma = vec3<f32>(0.0);
+  }
+  return GlassShadowStep(tp, sigma, enter_t, inside, true);
+}
+
 // Radiance leaving `hit` toward the ray origin (cd/m2), before `hit.throughput`. `light` / `light_vis`
 // carry a sampled local light and its visibility; `exclude_emitters` omits emission on sampled emitters.
 fn shade_secondary(hit: PendingHit, light: LocalLightSample, light_vis: f32, exclude_emitters: bool) -> vec3<f32> {

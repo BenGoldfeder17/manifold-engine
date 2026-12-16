@@ -25,6 +25,10 @@ struct PhysPixel {
   job_ldir: vec3<f32>,
   job_light_cell: u32,
   shadow_tp: vec3<f32>,
+  shadow_sigma: vec3<f32>,
+  shadow_enter_t: f32,
+  shadow_inside: bool,
+  shadow_crossings: u32,
   refl_tp: vec3<f32>,
   refl_bounces: u32,
   ray_basis: vec2<f32>,
@@ -155,6 +159,10 @@ fn phys_begin_pixel(s: PrimarySurface, h: PrimaryHit, ip: vec2<i32>, pixel_seed:
   pp.job_ldir = vec3<f32>(0.0, 0.0, 1.0);
   pp.job_light_cell = NO_CELL;
   pp.shadow_tp = vec3<f32>(1.0);
+  pp.shadow_sigma = vec3<f32>(0.0);
+  pp.shadow_enter_t = 0.0;
+  pp.shadow_inside = false;
+  pp.shadow_crossings = 0u;
   pp.refl_tp = vec3<f32>(1.0);
   pp.refl_bounces = 0u;
   pp.ray_basis = chart_basis(h.rot_code, h.view_flip);
@@ -243,6 +251,7 @@ fn end_job(pp: ptr<function, PhysPixel>, outcome: u32) {
     }
   } else if (j == JOB_SUN) {
     if (outcome == PHYS_OUTCOME_LIT) {
+      (*pp).sun = (*pp).sun * (*pp).shadow_tp;
       (*pp).sun_vis = 1.0;
     } else if (outcome == PHYS_OUTCOME_SHADOWED) {
       (*pp).sun_vis = 0.0;
@@ -261,7 +270,7 @@ fn end_job(pp: ptr<function, PhysPixel>, outcome: u32) {
     }
   } else if (j == JOB_SUN_A) {
     if (outcome == PHYS_OUTCOME_LIT) {
-      (*pp).slot_a.sun_vis = 1.0;
+      (*pp).slot_a.sun_vis = clamp(phys_luminance((*pp).shadow_tp), 0.0, 1.0);
     } else if (outcome == PHYS_OUTCOME_SHADOWED) {
       (*pp).slot_a.sun_vis = 0.0;
     } else if (outcome == PHYS_OUTCOME_CUT) {
@@ -269,7 +278,7 @@ fn end_job(pp: ptr<function, PhysPixel>, outcome: u32) {
     }
   } else if (j == JOB_SUN_B) {
     if (outcome == PHYS_OUTCOME_LIT) {
-      (*pp).slot_b.sun_vis = 1.0;
+      (*pp).slot_b.sun_vis = clamp(phys_luminance((*pp).shadow_tp), 0.0, 1.0);
     } else if (outcome == PHYS_OUTCOME_SHADOWED) {
       (*pp).slot_b.sun_vis = 0.0;
     } else if (outcome == PHYS_OUTCOME_CUT) {
@@ -277,6 +286,14 @@ fn end_job(pp: ptr<function, PhysPixel>, outcome: u32) {
     }
   }
   (*pp).job = JOB_NONE;
+}
+
+fn phys_reset_shadow(pp: ptr<function, PhysPixel>) {
+  (*pp).shadow_tp = vec3<f32>(1.0);
+  (*pp).shadow_sigma = vec3<f32>(0.0);
+  (*pp).shadow_enter_t = 0.0;
+  (*pp).shadow_inside = false;
+  (*pp).shadow_crossings = 0u;
 }
 
 fn phys_start_slot_sun(
@@ -317,7 +334,7 @@ fn phys_start_slot_sun(
   let spos = select((*pp).slot_b.pos, (*pp).slot_a.pos, is_a);
   let scell = select((*pp).slot_b.cell, (*pp).slot_a.cell, is_a);
   if (is_a) { (*pp).slot_a.sun_vis = -1.0; } else { (*pp).slot_b.sun_vis = -1.0; }
-  (*pp).shadow_tp = vec3<f32>(1.0);
+  phys_reset_shadow(pp);
   (*pp).job = jid;
   let cap = min(CAP_SLOT_SUN, sun_cap(scell, spos, d));
   (*pp).iters = (cap & 0xFFFFu) << 16u;
@@ -388,7 +405,7 @@ fn phys_start_job(
           let sdir = sun_disc_dir(sun_hit, env.sun_dir_radius.w, phys_rand2(pp, 2u));
           if (dot(sdir, h.geom_n) > 0.001) {
             (*pp).job_ldir = sdir;
-            (*pp).shadow_tp = vec3<f32>(1.0);
+            phys_reset_shadow(pp);
             *r_o = h.pos + h.geom_n * SUN_RAY_EPS;
             *r_d = sdir;
             *r_tmax = env.ranges.z;
@@ -413,7 +430,7 @@ fn phys_start_job(
               (*pp).job_weight = ls.weight / picks;
               (*pp).job_ldir = ldir;
               (*pp).job_light_cell = ls.cell;
-              (*pp).shadow_tp = vec3<f32>(1.0);
+              phys_reset_shadow(pp);
               *r_o = origin;
               *r_d = ldir;
               *r_tmax = max(ldist - 0.025, 0.005);
@@ -528,9 +545,49 @@ fn phys_resolve_step(
 ) -> u32 {
   let j = (*pp).job;
   if (phys_job_is_shadow(j)) {
+    let hit_mesh = step.hit_inside && step.surf == SURF_MESH && (*r_t + step.best_t) < r_tmax;
+    if (hit_mesh && (mesh_tris[step.extra].material & TRI_FLAG_TRANSMISSIVE) != 0u) {
+      let sec_t = *r_t + step.best_t;
+      let hit_pos = *r_o + *r_d * step.best_t;
+      if ((*pp).shadow_crossings < 8u) {
+        let gstep = glass_shadow_step(
+          step.index,
+          step.extra,
+          hit_pos,
+          *r_d,
+          sec_t,
+          (*pp).shadow_tp,
+          (*pp).shadow_inside,
+          (*pp).shadow_sigma,
+          (*pp).shadow_enter_t,
+        );
+        if (gstep.transmitted) {
+          (*pp).shadow_crossings = (*pp).shadow_crossings + 1u;
+          (*pp).shadow_tp = gstep.tp;
+          (*pp).shadow_inside = gstep.inside;
+          (*pp).shadow_sigma = gstep.sigma;
+          (*pp).shadow_enter_t = gstep.enter_t;
+          if (max(gstep.tp.r, max(gstep.tp.g, gstep.tp.b)) < 0.01) {
+            end_job(pp, PHYS_OUTCOME_SHADOWED);
+            return PHYS_STEP_DONE;
+          }
+          *r_o = hit_pos + *r_d * 0.002;
+          *r_t = sec_t + 0.002;
+          *r_crossed = false;
+          *w_state = WALK_CELL;
+          return PHYS_STEP_CONTINUE;
+        }
+      }
+      end_job(pp, PHYS_OUTCOME_SHADOWED);
+      return PHYS_STEP_DONE;
+    }
     if (j == JOB_SUN || j == JOB_SUN_A || j == JOB_SUN_B) {
       let res = sun_shadow_step(step, *r_t, r_tmax, r_cell);
       if (res == 1) {
+        if ((*pp).shadow_inside) {
+          let end_t = select(r_tmax, *r_t + step.best_t, step.hit_inside);
+          (*pp).shadow_tp = (*pp).shadow_tp * beer_lambert((*pp).shadow_sigma, max(end_t - (*pp).shadow_enter_t, 0.0));
+        }
         end_job(pp, PHYS_OUTCOME_LIT);
         return PHYS_STEP_DONE;
       }
@@ -544,6 +601,9 @@ fn phys_resolve_step(
         return PHYS_STEP_DONE;
       }
       if ((*r_t + step.t_exit) >= r_tmax) {
+        if ((*pp).shadow_inside) {
+          (*pp).shadow_tp = (*pp).shadow_tp * beer_lambert((*pp).shadow_sigma, max(r_tmax - (*pp).shadow_enter_t, 0.0));
+        }
         end_job(pp, PHYS_OUTCOME_LIT);
         return PHYS_STEP_DONE;
       }

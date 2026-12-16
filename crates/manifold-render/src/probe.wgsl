@@ -141,6 +141,11 @@ fn fs_probe_trace(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> 
   var hit = empty_pending_hit();
   var sun_vis = -1.0;
   var light_vis = 0.0;
+  var shadow_tp = vec3<f32>(1.0);
+  var shadow_sigma = vec3<f32>(0.0);
+  var shadow_enter_t = 0.0;
+  var shadow_inside = false;
+  var shadow_crossings = 0u;
   var lsamp = LocalLightSample(vec3<f32>(0.0), NO_CELL, vec3<f32>(0.0), false);
   var r_mx = vec2<f32>(1.0, 0.0);
   var r_my = vec2<f32>(0.0, 1.0);
@@ -169,6 +174,11 @@ fn fs_probe_trace(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> 
         r_steps = 0u;
         w_state = WALK_CELL;
         job_iters = 0u;
+        shadow_tp = vec3<f32>(1.0);
+        shadow_sigma = vec3<f32>(0.0);
+        shadow_enter_t = 0.0;
+        shadow_inside = false;
+        shadow_crossings = 0u;
         ray_active = true;
       } else if (job == PROBE_JOB_LIGHT) {
         let xi = vec2<f32>(
@@ -201,6 +211,11 @@ fn fs_probe_trace(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> 
         r_steps = 0u;
         w_state = WALK_CELL;
         job_iters = 0u;
+        shadow_tp = vec3<f32>(1.0);
+        shadow_sigma = vec3<f32>(0.0);
+        shadow_enter_t = 0.0;
+        shadow_inside = false;
+        shadow_crossings = 0u;
         ray_active = true;
       }
     }
@@ -218,7 +233,10 @@ fn fs_probe_trace(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> 
         }
       } else if (job == PROBE_JOB_SUN) {
         if (r_cell < cell_count && sun_runout_lit(r_cell)) {
-          sun_vis = 1.0;
+          if (shadow_inside) {
+            shadow_tp = shadow_tp * beer_lambert(shadow_sigma, max(r_t - shadow_enter_t, 0.0));
+          }
+          sun_vis = clamp(phys_luminance(shadow_tp), 0.0, 1.0);
           job = PROBE_JOB_LIGHT;
         } else {
           unknown = true;
@@ -379,8 +397,43 @@ fn fs_probe_trace(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> 
         break;
       }
     } else if (job == PROBE_JOB_SUN) {
-      if (hit_now && cur_step.surf == SURF_SKY) {
-        sun_vis = 1.0;
+      if (hit_now && cur_step.surf == SURF_MESH && (mesh_tris[cur_step.extra].material & TRI_FLAG_TRANSMISSIVE) != 0u) {
+        let sec_t = r_t + cur_step.best_t;
+        let hit_pos = r_o + r_d * cur_step.best_t;
+        if (shadow_crossings < 8u) {
+          let gstep = glass_shadow_step(
+            cur_step.index,
+            cur_step.extra,
+            hit_pos,
+            r_d,
+            sec_t,
+            shadow_tp,
+            shadow_inside,
+            shadow_sigma,
+            shadow_enter_t,
+          );
+          if (gstep.transmitted && max(gstep.tp.r, max(gstep.tp.g, gstep.tp.b)) >= 0.01) {
+            shadow_crossings = shadow_crossings + 1u;
+            shadow_tp = gstep.tp;
+            shadow_inside = gstep.inside;
+            shadow_sigma = gstep.sigma;
+            shadow_enter_t = gstep.enter_t;
+            r_o = hit_pos + r_d * 0.002;
+            r_t = sec_t + 0.002;
+            r_crossed = false;
+            w_state = WALK_CELL;
+            continue;
+          }
+        }
+        sun_vis = 0.0;
+        job = PROBE_JOB_LIGHT;
+        ray_active = false;
+        continue;
+      } else if (hit_now && cur_step.surf == SURF_SKY) {
+        if (shadow_inside) {
+          shadow_tp = shadow_tp * beer_lambert(shadow_sigma, max((r_t + cur_step.best_t) - shadow_enter_t, 0.0));
+        }
+        sun_vis = clamp(phys_luminance(shadow_tp), 0.0, 1.0);
         job = PROBE_JOB_LIGHT;
         ray_active = false;
         continue;
@@ -390,19 +443,57 @@ fn fs_probe_trace(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> 
         ray_active = false;
         continue;
       } else if ((r_t + cur_step.t_exit) >= r_tmax || r_steps >= PROBE_MAX_PORTAL_STEPS) {
-        sun_vis = select(0.0, 1.0, sun_runout_lit(r_cell));
+        if (shadow_inside) {
+          shadow_tp = shadow_tp * beer_lambert(shadow_sigma, max(r_tmax - shadow_enter_t, 0.0));
+        }
+        sun_vis = select(0.0, clamp(phys_luminance(shadow_tp), 0.0, 1.0), sun_runout_lit(r_cell));
         job = PROBE_JOB_LIGHT;
         ray_active = false;
         continue;
       }
     } else {
-      if (hit_now) {
+      if (hit_now && cur_step.surf == SURF_MESH && (mesh_tris[cur_step.extra].material & TRI_FLAG_TRANSMISSIVE) != 0u) {
+        let sec_t = r_t + cur_step.best_t;
+        let hit_pos = r_o + r_d * cur_step.best_t;
+        if (shadow_crossings < 8u) {
+          let gstep = glass_shadow_step(
+            cur_step.index,
+            cur_step.extra,
+            hit_pos,
+            r_d,
+            sec_t,
+            shadow_tp,
+            shadow_inside,
+            shadow_sigma,
+            shadow_enter_t,
+          );
+          if (gstep.transmitted && max(gstep.tp.r, max(gstep.tp.g, gstep.tp.b)) >= 0.01) {
+            shadow_crossings = shadow_crossings + 1u;
+            shadow_tp = gstep.tp;
+            shadow_inside = gstep.inside;
+            shadow_sigma = gstep.sigma;
+            shadow_enter_t = gstep.enter_t;
+            r_o = hit_pos + r_d * 0.002;
+            r_t = sec_t + 0.002;
+            r_crossed = false;
+            w_state = WALK_CELL;
+            continue;
+          }
+        }
+        light_vis = 0.0;
+        job = PROBE_JOB_DONE;
+        ray_active = false;
+        continue;
+      } else if (hit_now) {
         light_vis = 0.0;
         job = PROBE_JOB_DONE;
         ray_active = false;
         continue;
       } else if ((r_t + cur_step.t_exit) >= r_tmax) {
-        light_vis = 1.0;
+        if (shadow_inside) {
+          shadow_tp = shadow_tp * beer_lambert(shadow_sigma, max(r_tmax - shadow_enter_t, 0.0));
+        }
+        light_vis = clamp(phys_luminance(shadow_tp), 0.0, 1.0);
         job = PROBE_JOB_DONE;
         ray_active = false;
         continue;
