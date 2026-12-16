@@ -28,6 +28,9 @@ const RAY_T_MIN: f32 = 1.0e-5;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RayKind {
     Camera,
+    /// Primary G-buffer alignment ray: same mesh filters as `Camera`, skips analytic visible lights
+    /// so `RefAov` matches GPU `gbuffer.wgsl` geometry (cells and meshes only).
+    CameraAov,
     Secondary,
     Shadow,
 }
@@ -167,7 +170,7 @@ fn inst_passes_kind(inst: &GpuMeshInst, kind: RayKind) -> bool {
         return false;
     }
     match kind {
-        RayKind::Camera => flags & INST_FLAG_SHADOW_ONLY == 0,
+        RayKind::Camera | RayKind::CameraAov => flags & INST_FLAG_SHADOW_ONLY == 0,
         RayKind::Secondary => flags & (INST_FLAG_SHADOW_ONLY | INST_FLAG_NO_SECONDARY) == 0,
         RayKind::Shadow => flags & INST_FLAG_NO_SHADOW == 0,
     }
@@ -456,7 +459,7 @@ pub(crate) fn trace(
 
         let mesh_hit = trace_meshes_in_cell(p, cell, o, d, limit, |inst| inst_passes_kind(inst, kind));
         let light_limit = mesh_hit.as_ref().map_or(limit, |m| m.t);
-        if kind != RayKind::Shadow
+        if matches!(kind, RayKind::Camera | RayKind::Secondary)
             && let Some((lt, light, front, image_centre)) = trace_visible_lights_in_cell(p, cell, o, d, light_limit)
         {
             return TraceHit {

@@ -27,6 +27,8 @@ const SUBCOMMANDS: &[&[&str]] = &[
     &["new"],
     &["look-hashes"],
     &["compile-times"],
+    &["realism-reference"],
+    &["realism-demo"],
 ];
 
 fn scratch_dir(name: &str) -> PathBuf {

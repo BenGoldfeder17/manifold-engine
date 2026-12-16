@@ -1,21 +1,23 @@
 //! GPU sky-dome capture into a root-frame [`RefEquirect`] for the CPU reference.
 
-use super::gpu::pre_exposure;
 use super::sampling::dot3;
 use super::scene::{RefEquirect, RefSun};
-use super::translate::ref_sun_from_settings;
+use super::translate::ref_sun_from_sky_frame;
+use crate::env_map::PreparedEnvironment;
+use crate::environment::{ENV_MAP_HEIGHT, ENV_MAP_WIDTH};
 use crate::{
     DebugView, FlashlightState, FrameScene, GpuContext, RayQuality, RenderConfig, Renderer, ShadingModel, UpscaleMode,
-    test_support,
+    readback, test_support,
 };
 use manifold_core::builder::WorldBuilder;
 use manifold_core::consts::mat;
 use manifold_core::gpu::{LightBake, pack_cells};
 use manifold_core::view::Camera;
-use manifold_core::world::{LevelMeta, SkySettings};
+use manifold_core::world::{HeightFog, LevelMeta, SkySettings};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
+use std::sync::Arc;
 
-/// Default cube-face resolution used by [`capture_sky_gpu`].
+/// Default cube-face resolution kept for CLI compatibility (`--capture-face`).
 pub const CAPTURE_FACE_SIZE: u32 = 128;
 
 /// Default equirectangular map dimensions `(width, height)` produced by [`capture_sky_gpu`].
@@ -156,55 +158,86 @@ pub fn mask_sun(env: &mut RefEquirect, sun: &RefSun, mask_radius: f32) {
     }
 }
 
-/// Replace nadir texels within 1 degree of `-z` by the mean of the ring from 1 to 2 degrees
-/// (eliminates the tiny primary-ray miss spot at the nadir of the sky-capture cell).
-fn fill_nadir(env: &mut RefEquirect) {
-    let cos_1 = 1.0_f64.to_radians().cos();
-    let cos_2 = 2.0_f64.to_radians().cos();
-    let mut ring_sum = [0.0f64; 3];
-    let mut ring_n = 0u64;
-    let mut nadir_idx = Vec::new();
+/// Read back the GPU renderer's prefiltered level-0 environment map and [`crate::environment::SkyFrameInfo`]
+/// directly from `renderer.environment_map_texture()` and `renderer.last_sky_frame()`, returning a
+/// root-frame [`RefEquirect`] (sun disc excluded, in linear cd/m^2) and the matching [`RefSun`].
+pub fn capture_sky_from_renderer(
+    ctx: &GpuContext,
+    renderer: &Renderer,
+) -> Result<(RefEquirect, Option<RefSun>), String> {
+    let info = renderer
+        .last_sky_frame()
+        .ok_or_else(|| "capture_sky_from_renderer: renderer has not rendered a physical frame yet".to_string())?;
+    let decode = info.ground[3];
+    let sun = ref_sun_from_sky_frame(&info);
 
-    for j in 0..env.height {
-        for i in 0..env.width {
-            let d = equirect_dir(i, j, env.width, env.height);
-            let mu = -f64::from(d[2]); // dot(d, -z)
-            let idx = (j * env.width + i) as usize;
-            if mu >= cos_1 {
-                nadir_idx.push(idx);
-            } else if mu >= cos_2 {
-                let c = env.texels[idx];
-                ring_sum[0] += f64::from(c[0]);
-                ring_sum[1] += f64::from(c[1]);
-                ring_sum[2] += f64::from(c[2]);
-                ring_n += 1;
+    let (out_w, out_h) = CAPTURE_EQUIRECT;
+    if !decode.is_finite() || decode <= 0.0 {
+        return Ok((
+            RefEquirect { width: out_w, height: out_h, texels: vec![[0.0; 3]; (out_w * out_h) as usize] },
+            sun,
+        ));
+    }
+
+    let env_tex = renderer
+        .environment_map_texture()
+        .ok_or_else(|| "capture_sky_from_renderer: physical environment map not prepared".to_string())?;
+
+    let raw = readback::read_texture(&ctx.device, &ctx.queue, &env_tex.texture, ENV_MAP_WIDTH, ENV_MAP_HEIGHT, 8);
+    let sw = ENV_MAP_WIDTH as usize;
+    let sh = ENV_MAP_HEIGHT as usize;
+    let bx = sw / out_w as usize;
+    let by = sh / out_h as usize;
+    let inv_box = 1.0 / ((bx * by) as f64);
+
+    let decode_px = |gx: usize, gy: usize| -> [f64; 3] {
+        let off = (gy * sw + gx) * 8;
+        let r = readback::f16_to_f32(u16::from_le_bytes(raw[off..off + 2].try_into().unwrap()));
+        let g = readback::f16_to_f32(u16::from_le_bytes(raw[off + 2..off + 4].try_into().unwrap()));
+        let b = readback::f16_to_f32(u16::from_le_bytes(raw[off + 4..off + 6].try_into().unwrap()));
+        [
+            if r.is_finite() { f64::from((r * decode).max(0.0)) } else { 0.0 },
+            if g.is_finite() { f64::from((g * decode).max(0.0)) } else { 0.0 },
+            if b.is_finite() { f64::from((b * decode).max(0.0)) } else { 0.0 },
+        ]
+    };
+
+    // GPU `env_dir_to_uv` maps `u_gpu = fract(0.5 - phi / TAU)` while `RefEquirect::lookup` maps
+    // `u_ref = fract(0.5 + phi / TAU)`, which is an exact horizontal mirror `gx = sw - 1 - rx`.
+    let mut texels = Vec::with_capacity((out_w as usize) * (out_h as usize));
+    for oy in 0..out_h as usize {
+        for ox in 0..out_w as usize {
+            let mut sum = [0.0f64; 3];
+            for dy in 0..by {
+                let gy = oy * by + dy;
+                for dx in 0..bx {
+                    let rx = ox * bx + dx;
+                    let gx = sw - 1 - rx;
+                    let c = decode_px(gx, gy);
+                    sum[0] += c[0];
+                    sum[1] += c[1];
+                    sum[2] += c[2];
+                }
             }
+            texels.push([(sum[0] * inv_box) as f32, (sum[1] * inv_box) as f32, (sum[2] * inv_box) as f32]);
         }
     }
 
-    if ring_n == 0 {
-        return;
-    }
-    let inv = 1.0 / ring_n as f64;
-    let fill = [
-        (ring_sum[0] * inv) as f32,
-        (ring_sum[1] * inv) as f32,
-        (ring_sum[2] * inv) as f32,
-    ];
-    for idx in nadir_idx {
-        env.texels[idx] = fill;
-    }
+    Ok((RefEquirect { width: out_w, height: out_h, texels }, sun))
 }
 
-/// Capture the GPU's physical sky dome for `sky` as six `face x face` cube faces and resample them
-/// to a [`CAPTURE_EQUIRECT`] equirectangular map in cd/m^2, with the sun disc and nadir masked out.
-pub fn capture_sky_gpu(ctx: &GpuContext, sky: &SkySettings, time_secs: f32, face: u32) -> Result<RefEquirect, String> {
-    if face == 0 {
-        return Err("capture face size must be >= 1".to_string());
-    }
+/// Capture both the GPU's physical sky dome (level-0 `t_env_map`, sun disc excluded) and its
+/// exact [`RefSun`] (from `Renderer::last_sky_frame()`) for any [`SkySettings`] (`Gradient`,
+/// `Physical`, or `Map` with optional `env_map`).
+pub fn capture_sky_and_sun_gpu(
+    ctx: &GpuContext,
+    sky: &SkySettings,
+    time_secs: f32,
+    env_map: Option<Arc<PreparedEnvironment>>,
+) -> Result<(RefEquirect, Option<RefSun>), String> {
     if !sky.enabled {
         let (w, h) = CAPTURE_EQUIRECT;
-        return Ok(RefEquirect { width: w, height: h, texels: vec![[0.0; 3]; (w as usize) * (h as usize)] });
+        return Ok((RefEquirect { width: w, height: h, texels: vec![[0.0; 3]; (w as usize) * (h as usize)] }, None));
     }
 
     let mut b = WorldBuilder::new();
@@ -216,19 +249,22 @@ pub fn capture_sky_gpu(ctx: &GpuContext, sky: &SkySettings, time_secs: f32, face
 
     let rcfg = RenderConfig {
         shading: ShadingModel::Physical,
-        quality: RayQuality::High,
+        quality: RayQuality::Low,
         upscale_mode: UpscaleMode::Bilinear,
-        output_size: (face, face),
+        output_size: (8, 8),
         debug_view: DebugView::None,
         ..RenderConfig::default()
     };
     let mut renderer = Renderer::new(&ctx.device, &ctx.queue, &ctx.info, wgpu::TextureFormat::Rgba8Unorm, rcfg);
     renderer.prepare_physical(&ctx.device, ctx.adapter.get_downlevel_capabilities().flags)?;
     renderer.upload_cells(&ctx.device, &ctx.queue, &gpu_cells);
+    if env_map.is_some() {
+        renderer.set_environment_map(env_map);
+    }
 
     let out_tex = ctx.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("manifold-sky-capture"),
-        size: wgpu::Extent3d { width: face, height: face, depth_or_array_layers: 1 },
+        size: wgpu::Extent3d { width: 8, height: 8, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -238,72 +274,38 @@ pub fn capture_sky_gpu(ctx: &GpuContext, sky: &SkySettings, time_secs: f32, face
     });
     let out_view = out_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
-    let render_faces = |renderer: &mut Renderer, ev100: f32| -> Result<[Vec<[f32; 3]>; 6], String> {
-        let p = pre_exposure(ev100);
-        let inv_p = 1.0 / p;
-        let mut faces: [Vec<[f32; 3]>; 6] = std::array::from_fn(|_| Vec::new());
-        for (fi, slot) in faces.iter_mut().enumerate() {
-            renderer.frame_index = 0;
-            renderer.prev_camera = None;
-            let cam = capture_camera(fi);
-            for step in 0..2u32 {
-                let scene = FrameScene {
-                    world: Some(&world),
-                    camera: cam,
-                    flashlight: FlashlightState { enabled: false, ..FlashlightState::default() },
-                    sprites: &[],
-                    meshes: None,
-                    dynamic_lights: &[],
-                    sky: *sky,
-                    fog_density: 0.0,
-                    time_secs,
-                    post: test_support::manual_exposure(ev100),
-                    hud: None,
-                    reset_history: step == 0,
-                    ..FrameScene::default()
-                };
-                let mut enc = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("manifold-sky-capture-enc"),
-                });
-                renderer.render_frame(&ctx.device, &ctx.queue, &mut enc, &out_view, &scene);
-                ctx.queue.submit([enc.finish()]);
-            }
-            let res = renderer
-                .read_resolved(&ctx.device, &ctx.queue)
-                .ok_or_else(|| "sky capture: read_resolved returned None".to_string())?;
-            *slot = res
-                .color
-                .into_iter()
-                .map(|c| {
-                    [
-                        if c[0].is_finite() { (c[0] * inv_p).max(0.0) } else { 0.0 },
-                        if c[1].is_finite() { (c[1] * inv_p).max(0.0) } else { 0.0 },
-                        if c[2].is_finite() { (c[2] * inv_p).max(0.0) } else { 0.0 },
-                    ]
-                })
-                .collect();
-        }
-        Ok(faces)
+    let mut clean_sky = *sky;
+    clean_sky.height_fog = HeightFog::default();
+
+    let scene = FrameScene {
+        world: Some(&world),
+        camera: capture_camera(0),
+        flashlight: FlashlightState { enabled: false, ..FlashlightState::default() },
+        sprites: &[],
+        meshes: None,
+        dynamic_lights: &[],
+        sky: clean_sky,
+        fog_density: 0.0,
+        time_secs,
+        post: test_support::manual_exposure(12.0),
+        hud: None,
+        reset_history: true,
+        ..FrameScene::default()
     };
+    let mut enc =
+        ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("manifold-sky-capture-enc") });
+    renderer.render_frame(&ctx.device, &ctx.queue, &mut enc, &out_view, &scene);
+    ctx.queue.submit([enc.finish()]);
 
-    // Pass 1: probe peak sky luminance at Manual EV100 12.
-    let probe_faces = render_faces(&mut renderer, 12.0)?;
-    let mut l_max = 0.0f32;
-    for f in &probe_faces {
-        for px in f {
-            l_max = l_max.max(px[0]).max(px[1]).max(px[2]);
-        }
+    capture_sky_from_renderer(ctx, &renderer)
+}
+
+/// Capture the GPU's physical sky dome for `sky` as a [`CAPTURE_EQUIRECT`] equirectangular map
+/// in linear cd/m^2 (sun disc excluded), reading directly from the GPU's environment map and
+/// `Renderer::last_sky_frame()`.
+pub fn capture_sky_gpu(ctx: &GpuContext, sky: &SkySettings, time_secs: f32, face: u32) -> Result<RefEquirect, String> {
+    if face == 0 {
+        return Err("capture face size must be >= 1".to_string());
     }
-
-    // Pass 2: re-render at exposure placing peak around 1000 inside f16 with headroom.
-    let ev2 = if l_max > 0.0 && l_max.is_finite() { (l_max / 1200.0).log2().clamp(-10.0, 24.0) } else { 0.0 };
-    let faces = render_faces(&mut renderer, ev2)?;
-
-    let mut eq = equirect_from_faces(&faces, face, CAPTURE_EQUIRECT);
-    fill_nadir(&mut eq);
-    if let Some(sun) = ref_sun_from_settings(sky) {
-        let face_px_angle = FRAC_PI_2 / face as f32;
-        mask_sun(&mut eq, &sun, sun.angular_radius + 2.0 * face_px_angle);
-    }
-    Ok(eq)
+    Ok(capture_sky_and_sun_gpu(ctx, sky, time_secs, None)?.0)
 }
