@@ -243,6 +243,11 @@ pub struct Cell {
     #[serde(default, skip_serializing_if = "UvOrigin::is_zero")]
     pub uv_origin: UvOrigin,
     pub ceil_mat: u8,
+    /// Material of the cell's walls, pillars and box-mapped props, and also of its step faces:
+    /// a riser (where a neighbour's floor is lower at a shared edge, drawn with the HIGHER cell's
+    /// `wall_mat`) and a soffit (a ceiling step). Per-edge `EdgeVisuals::wall_mat` applies to wall
+    /// slabs and exit panels only. Terrain should set it to the ground material
+    /// (`WorldBuilder::match_wall_mats_to_floor`), or its steps show the default `mat::PLASTER`.
     pub wall_mat: u8,
     /// Bitmask for corners `0=SE, 1=NE, 2=NW, 3=SW`.
     pub pillars: u8,

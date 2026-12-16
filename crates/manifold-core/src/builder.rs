@@ -273,7 +273,9 @@ impl WorldBuilder {
     ///
     /// Heights are in cells (1 cell = 2 m). For a Euclidean patch laid out by [`Self::grid`] /
     /// [`Self::euclidean_room`]; the ceilings are not moved (fit them with
-    /// [`Self::set_ceil_heights`]).
+    /// [`Self::set_ceil_heights`]). Where two neighbours' floors differ at their shared edge, the
+    /// step face (riser) is drawn with the higher cell's `wall_mat`, not a floor material: see
+    /// [`Self::match_wall_mats_to_floor`].
     pub fn set_floor_heights(&mut self, patch: &Patch, heights: &[f32]) -> Result<(), String> {
         let planes = self.corner_planes("set_floor_heights", patch, heights)?;
         for (k, &(id, plane)) in planes.iter().enumerate() {
@@ -365,6 +367,29 @@ impl WorldBuilder {
             }
         }
         Ok(planes)
+    }
+
+    /// Give every cell of `patch` its floor material as its wall material (`wall_mat = floor_mat`),
+    /// so the step faces (risers) between terrain cells of different heights are drawn in the
+    /// ground material instead of the default wall material: a riser takes the `wall_mat` of the
+    /// higher cell. Cells whose floor is `mat::SKY` are skipped. Returns the number of cells
+    /// changed, and 0 (changing nothing) for a patch that reaches past the builder. The cells'
+    /// walls, pillars and soffits change with it, so call it on open terrain, not on rooms.
+    pub fn match_wall_mats_to_floor(&mut self, patch: &Patch) -> usize {
+        if patch.base as usize + patch.w as usize * patch.h as usize > self.cells.len() {
+            return 0;
+        }
+        let mut changed = 0;
+        for y in 0..patch.h {
+            for x in 0..patch.w {
+                let c = &mut self.cells[patch.at(x, y) as usize];
+                if c.floor_mat != mat::SKY && c.wall_mat != c.floor_mat {
+                    c.wall_mat = c.floor_mat;
+                    changed += 1;
+                }
+            }
+        }
+        changed
     }
 
     /// Paint a band `half_width` cells either side of the polyline `line` (patch coordinates) with
