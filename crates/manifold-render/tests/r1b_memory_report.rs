@@ -134,7 +134,8 @@ fn no_targets_before_the_first_frame() {
         assert!(labels.insert(e.label.as_str()), "duplicate label on fresh renderer: {}", e.label);
     }
     assert!(rep.bytes_of("manifold-mesh-tex-array").is_some());
-    assert!(rep.bytes_of("manifold-custom-pbr").is_some());
+    assert!(rep.bytes_of("manifold-custom-pbr").is_none());
+    assert!(rep.bytes_of("manifold-custom-pbr-slots").is_some());
 }
 
 #[test]

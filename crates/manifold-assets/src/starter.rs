@@ -560,14 +560,19 @@ impl Default for CustomSlotMeta {
     }
 }
 
+/// Borrowed `(albedo, normal, orm, side)` slices of one material override triple across any
+/// texture-pool class (`256`, `1024`, or `2048`).
+pub type CustomPbrLayerSlices<'a> = (&'a [u8], &'a [u8], &'a [u8], u32);
+
 /// An image-based material for [`AssetRegistry::set_material_override`]. Build it with
 /// [`MaterialOverride::new`] and set fields; it is `#[non_exhaustive]` so later fields (more maps)
 /// do not break games.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct MaterialOverride {
-    /// Base colour, sRGB (any size; resized to 256x256 with the same triangle filter as files in
-    /// `textures/custom/`).
+    /// Base colour, sRGB (any size; fitted to the matching `256` / `1024` / `2048` texture-pool
+    /// class, keeping native square power-of-two detail up to `2048x2048` within
+    /// [`AssetRegistry::texture_budget`]).
     pub albedo: AtlasImage,
     /// Tangent-space normal map (`None` = flat).
     pub normal: Option<AtlasImage>,
@@ -623,13 +628,24 @@ pub struct AssetRegistry {
     /// [`MeshAsset::textures`] via `Arc`).
     pub mesh_textures: Vec<Arc<[u8]>>,
     pub materials: Vec<MaterialAssetDef>,
-    /// Packed `256x256` RGBA8 layers (`3` layers per custom material: albedo, normal, ORM).
+    /// Packed `256x256` RGBA8 layers (`3` layers per custom material: albedo, normal, ORM) in the
+    /// standard (`256`) texture-pool class.
     /// A game that empties and refills this list itself must also set to `u32::MAX` the
     /// `custom_pbr_slots` entries of the slots it set before with
     /// [`AssetRegistry::set_material_override`], or those slots draw its new layers.
     pub custom_pbr_layers: Vec<Vec<u8>>,
+    /// Packed `1024x1024` RGBA8 override layers (`3` layers per custom material: albedo, normal,
+    /// ORM) in the large (`1024`) texture-pool class, sharing
+    /// [`AssetRegistry::large_texture_capacity`] and [`AssetRegistry::texture_budget`].
+    pub custom_pbr_large_layers: Vec<Arc<[u8]>>,
+    /// Packed `2048x2048` RGBA8 override layers (`3` layers per custom material: albedo, normal,
+    /// ORM) in the huge (`2048`) texture-pool class, sharing
+    /// [`AssetRegistry::huge_texture_capacity`] and [`AssetRegistry::texture_budget`].
+    pub custom_pbr_huge_layers: Vec<Arc<[u8]>>,
     /// Per material id `0..=254` (built-in `0..128`, game ids from [`GAME_MATERIAL_FIRST`]):
-    /// `0xFFFF_FFFF` = procedural WGSL material, else base layer index in `custom_pbr_layers`.
+    /// `0xFFFF_FFFF` (`NO_MESH_TEX`) = procedural WGSL material, else a 32-bit `tex_layer` word
+    /// (`00` = `custom_pbr_layers`, `10` = `custom_pbr_large_layers`, `11` =
+    /// `custom_pbr_huge_layers`) naming the base of three contiguous layers (albedo, normal, ORM).
     pub custom_pbr_slots: [u32; 256],
     /// Per material id `0..=254`: `rgb` = linear emissive colour of the custom override
     /// (already multiplied by its strength; the shader multiplies it by the ORM map's alpha), `a` =
@@ -645,13 +661,20 @@ pub struct AssetRegistry {
     /// `normal_convention`, `image_upright`, `world_uv`, `macro_strength`; `MaterialOverride`
     /// fields). Uploaded with the overrides.
     pub custom_pbr_layout: [SurfaceLayout; 256],
-    /// Per material id: base layer of the three layers [`AssetRegistry::set_material_override`]
-    /// gave the slot, kept after a clear so the layers are reused (`u32::MAX` = none).
+    /// Per material id: `tex_layer` word of the three layers
+    /// [`AssetRegistry::set_material_override`] gave the slot, kept after a clear so the layers
+    /// are reused (`u32::MAX` = none).
     custom_pbr_alloc: [u32; 256],
+    /// Freed `tex_layer` triples from slots that switched texture-size class.
+    custom_pbr_free: Vec<u32>,
     /// Revision of the last override change (see [`AssetRegistry::custom_pbr_revision`]).
     custom_pbr_revision: u64,
     /// Per `custom_pbr_layers` layer: the revision at which it was last written.
     custom_pbr_layer_revs: Vec<u64>,
+    /// Per `custom_pbr_large_layers` layer: the revision at which it was last written.
+    custom_pbr_large_layer_revs: Vec<u64>,
+    /// Per `custom_pbr_huge_layers` layer: the revision at which it was last written.
+    custom_pbr_huge_layer_revs: Vec<u64>,
     /// Problems found while loading (files skipped, limits reached); each is also printed once.
     pub warnings: Vec<String>,
     mesh_textures_revision: u64,
@@ -801,13 +824,18 @@ impl AssetRegistry {
             mesh_textures: Vec::new(),
             materials: builtin_material_defs(),
             custom_pbr_layers: Vec::new(),
+            custom_pbr_large_layers: Vec::new(),
+            custom_pbr_huge_layers: Vec::new(),
             custom_pbr_slots: [u32::MAX; 256],
             custom_pbr_emissive: [[0.0; 4]; 256],
             custom_pbr_scale: [1.0; 256],
             custom_pbr_layout: [DEFAULT_LAYOUT; 256],
             custom_pbr_alloc: [u32::MAX; 256],
+            custom_pbr_free: Vec::new(),
             custom_pbr_revision: 0,
             custom_pbr_layer_revs: Vec::new(),
+            custom_pbr_large_layer_revs: Vec::new(),
+            custom_pbr_huge_layer_revs: Vec::new(),
             warnings: Vec::new(),
             mesh_textures_revision: 0,
             large_mesh_textures: Vec::new(),
@@ -841,13 +869,18 @@ impl AssetRegistry {
             mesh_textures: Vec::new(),
             materials: Vec::new(),
             custom_pbr_layers: Vec::new(),
+            custom_pbr_large_layers: Vec::new(),
+            custom_pbr_huge_layers: Vec::new(),
             custom_pbr_slots: [u32::MAX; 256],
             custom_pbr_emissive: [[0.0; 4]; 256],
             custom_pbr_scale: [1.0; 256],
             custom_pbr_layout: [DEFAULT_LAYOUT; 256],
             custom_pbr_alloc: [u32::MAX; 256],
+            custom_pbr_free: Vec::new(),
             custom_pbr_revision: 0,
             custom_pbr_layer_revs: Vec::new(),
+            custom_pbr_large_layer_revs: Vec::new(),
+            custom_pbr_huge_layer_revs: Vec::new(),
             warnings: Vec::new(),
             mesh_textures_revision: 0,
             large_mesh_textures: Vec::new(),
@@ -1049,23 +1082,14 @@ impl AssetRegistry {
                 if (def.id as usize) >= 128 {
                     continue;
                 }
-                if reg.custom_pbr_layers.len() + 3 > MAX_CUSTOM_PBR_LAYERS {
-                    reg.warn(format!(
-                        "skipped custom PBR override '{}': at most {} overridden material slots fit the GPU texture array",
-                        def.slug,
-                        MAX_CUSTOM_PBR_LAYERS / 3
-                    ));
-                    continue;
-                }
-                let Some(albedo_256) = load_png_rgba_256(&alb_path) else {
+                let Ok(albedo) = read_png_image(&alb_path) else {
                     reg.warn(format!("skipped unreadable '{}'", alb_path.display()));
                     continue;
                 };
                 let norm_path = custom_dir.join(format!("{}_normal.png", def.slug));
                 let orm_path = custom_dir.join(format!("{}_orm.png", def.slug));
-                let normal_256 = load_png_rgba_256(&norm_path).unwrap_or_else(flat_normal_256);
-                let orm_256 =
-                    load_png_rgba_256(&orm_path).unwrap_or_else(|| default_orm_256(def.roughness, def.metallic));
+                let normal = if norm_path.is_file() { read_png_image(&norm_path).ok() } else { None };
+                let orm = if orm_path.is_file() { read_png_image(&orm_path).ok() } else { None };
                 let meta_path = custom_dir.join(format!("{}.toml", def.slug));
                 let meta = match fs::read_to_string(&meta_path) {
                     Ok(raw) => {
@@ -1132,9 +1156,18 @@ impl AssetRegistry {
                     .unwrap_or(DEFAULT_LAYOUT);
                 let (e, s) = meta.map(|m| (m.emissive, m.emissive_strength)).unwrap_or(([0.0; 3], 1.0));
                 let emissive = [e[0] * s, e[1] * s, e[2] * s, 1.0];
-                if let Err(e) =
-                    reg.put_override_layers(def.id, albedo_256, normal_256, orm_256, emissive, scale, layout)
-                {
+                if let Err(e) = reg.put_override_images(
+                    def.id,
+                    &def.slug,
+                    &albedo,
+                    normal.as_ref(),
+                    orm.as_ref(),
+                    def.roughness,
+                    def.metallic,
+                    emissive,
+                    scale,
+                    layout,
+                ) {
                     reg.warn(format!("skipped custom PBR override '{}': {e}", def.slug));
                 }
             }
@@ -1482,7 +1515,9 @@ impl AssetRegistry {
                     let what = &huge_descs[i];
                     let reason = if cutout_huge[i] {
                         Some("cut-out layers stay at 1024 or below".to_string())
-                    } else if self.huge_mesh_textures.len() + new_huge.len() >= self.huge_texture_capacity {
+                    } else if self.huge_mesh_textures.len() + self.custom_pbr_huge_layers.len() + new_huge.len()
+                        >= self.huge_texture_capacity
+                    {
                         Some(format!("the 2048 array is full ({} layers)", self.huge_texture_capacity))
                     } else if base_bytes + pending_bytes + MeshTexClass::Huge.bytes_with_mips() > self.texture_budget {
                         Some(format!("the texture budget of {budget_mib} MiB is used"))
@@ -1522,7 +1557,11 @@ impl AssetRegistry {
                 for (i, rgba) in old_large.into_iter().enumerate() {
                     let kind = large_kinds.get(i).copied().unwrap_or(crate::MeshLayerKind::Colour);
                     let what = &large_descs[i];
-                    let reason = if self.large_mesh_textures.len() + new_large.len() >= self.large_texture_capacity {
+                    let reason = if self.large_mesh_textures.len()
+                        + self.custom_pbr_large_layers.len()
+                        + new_large.len()
+                        >= self.large_texture_capacity
+                    {
                         Some(format!("the 1024 array is full ({} layers)", self.large_texture_capacity))
                     } else if base_bytes + pending_bytes + MeshTexClass::Large.bytes_with_mips() > self.texture_budget {
                         Some(format!("the texture budget of {budget_mib} MiB is used"))
@@ -1750,7 +1789,7 @@ impl AssetRegistry {
                 rgba.len()
             ));
         }
-        if self.large_mesh_textures.len() < self.large_texture_capacity
+        if self.large_mesh_textures.len() + self.custom_pbr_large_layers.len() < self.large_texture_capacity
             && self.texture_bytes() + MeshTexClass::Large.bytes_with_mips() <= self.texture_budget
         {
             self.large_mesh_texture_kinds.resize(self.large_mesh_textures.len(), crate::MeshLayerKind::Colour);
@@ -1759,11 +1798,12 @@ impl AssetRegistry {
             self.large_mesh_textures_revision += 1;
             return Ok(MeshTexClass::Large.word((self.large_mesh_textures.len() - 1) as u32));
         }
-        let reason = if self.large_mesh_textures.len() >= self.large_texture_capacity {
-            format!("the 1024 array is full ({} layers)", self.large_texture_capacity)
-        } else {
-            format!("the texture budget of {} MiB is used", self.texture_budget / (1 << 20))
-        };
+        let reason =
+            if self.large_mesh_textures.len() + self.custom_pbr_large_layers.len() >= self.large_texture_capacity {
+                format!("the 1024 array is full ({} layers)", self.large_texture_capacity)
+            } else {
+                format!("the texture budget of {} MiB is used", self.texture_budget / (1 << 20))
+            };
         let small = resample_rgba_box(LARGE_MESH_TEX_SIZE, LARGE_MESH_TEX_SIZE, &rgba, crate::bvh::MESH_TEX_SIZE);
         let layer = self.add_texture_layer(small)?;
         self.warn(format!("large texture layer 1024x1024 stored at 256x256 (layer {layer}): {reason}"));
@@ -1780,7 +1820,7 @@ impl AssetRegistry {
                 rgba.len()
             ));
         }
-        if self.huge_mesh_textures.len() < self.huge_texture_capacity
+        if self.huge_mesh_textures.len() + self.custom_pbr_huge_layers.len() < self.huge_texture_capacity
             && self.texture_bytes() + MeshTexClass::Huge.bytes_with_mips() <= self.texture_budget
         {
             self.huge_mesh_texture_kinds.resize(self.huge_mesh_textures.len(), crate::MeshLayerKind::Colour);
@@ -1789,7 +1829,8 @@ impl AssetRegistry {
             self.huge_mesh_textures_revision += 1;
             return Ok(MeshTexClass::Huge.word((self.huge_mesh_textures.len() - 1) as u32));
         }
-        let reason = if self.huge_mesh_textures.len() >= self.huge_texture_capacity {
+        let reason = if self.huge_mesh_textures.len() + self.custom_pbr_huge_layers.len() >= self.huge_texture_capacity
+        {
             format!("the 2048 array is full ({} layers)", self.huge_texture_capacity)
         } else {
             format!("the texture budget of {} MiB is used", self.texture_budget / (1 << 20))
@@ -1800,12 +1841,16 @@ impl AssetRegistry {
     }
 
     /// Override material `slot` (`0..=254`) with images, in this registry only (a built-in slot
-    /// changes for this registry, not for other games or registries). Re-setting a slot reuses its
-    /// layers. Overrides set on `GameSession::assets` last for that session; set them on
+    /// changes for this registry, not for other games or registries). Native sizes above `256`
+    /// enter the `1024` or `2048` texture-pool class (`custom_pbr_large_layers` /
+    /// `custom_pbr_huge_layers`), demoting with a warning if the class capacity or
+    /// [`AssetRegistry::texture_budget`] would be exceeded; re-setting a slot reuses its layers.
+    /// Overrides set on `GameSession::assets` last for that session; set them on
     /// `LevelManager::assets_mut()` to keep them across level loads. Errors: slot 255; no free
     /// layers (`MAX_CUSTOM_PBR_LAYERS`); an image with zero size or whose `rgba` length is not
     /// `width * height * 4`; non-finite `emissive`, a negative or non-finite `emissive_strength`; a
-    /// `scale` outside `[0.001, 1]`. On an error the registry is unchanged.
+    /// `scale` outside `[0.001, 1]` (or `[0.001, 64]` with `world_uv`). On an error the registry is
+    /// unchanged.
     ///
     /// Game ids (`GAME_MATERIAL_FIRST..=254`) can be any cell's `floor_mat`, `wall_mat` or
     /// `ceil_mat` (not a per-edge `EdgeVisuals::wall_mat`, which takes built-in ids only);
@@ -1831,16 +1876,8 @@ impl AssetRegistry {
         }
         let scale = checked_slot_scale(o.scale, o.world_uv)?;
         let macro_strength = checked_macro_strength(o.macro_strength)?;
-        let albedo = override_image_256(&o.albedo);
-        let normal = o.normal.as_ref().map(override_image_256).unwrap_or_else(flat_normal_256);
-        let orm = match &o.orm {
-            Some(orm) => override_image_256(orm),
-            None => {
-                let own = self.materials.iter().find(|d| d.id == slot && slot < GAME_MATERIAL_FIRST);
-                let (r, m) = own.map(|d| (d.roughness, d.metallic)).unwrap_or((0.8, 0.0));
-                default_orm_256(r, m)
-            }
-        };
+        let own = self.materials.iter().find(|d| d.id == slot && slot < GAME_MATERIAL_FIRST);
+        let (default_rough, default_metal) = own.map(|d| (d.roughness, d.metallic)).unwrap_or((0.8, 0.0));
         let (e, s) = (o.emissive, o.emissive_strength);
         let layout = SurfaceLayout {
             normal_convention: o.normal_convention,
@@ -1848,8 +1885,20 @@ impl AssetRegistry {
             world_uv: o.world_uv,
             macro_strength,
         };
-        self.put_override_layers(slot, albedo, normal, orm, [e[0] * s, e[1] * s, e[2] * s, 1.0], scale, layout)
-            .map_err(|e| format!("material slot {slot}: {e}"))
+        let label = format!("slot {slot}");
+        self.put_override_images(
+            slot,
+            &label,
+            &o.albedo,
+            o.normal.as_ref(),
+            o.orm.as_ref(),
+            default_rough,
+            default_metal,
+            [e[0] * s, e[1] * s, e[2] * s, 1.0],
+            scale,
+            layout,
+        )
+        .map_err(|e| format!("material slot {slot}: {e}"))
     }
 
     /// Back to the procedural material; `false` when the slot had no override. Its layers stay
@@ -1869,70 +1918,347 @@ impl AssetRegistry {
         true
     }
 
-    /// Changes whenever overrides change (load, set, clear). Values come from one process-wide
-    /// counter, so two registries that differ never report the same value. Direct edits of the
-    /// public `custom_pbr_*` fields do not change it.
+    /// Changes whenever overrides change (load, set, clear, migrate). Values come from one
+    /// process-wide counter, so two registries that differ never report the same value. Direct
+    /// edits of the public `custom_pbr_*` fields do not change it.
     pub fn custom_pbr_revision(&self) -> u64 {
         self.custom_pbr_revision
     }
 
-    /// One entry per `custom_pbr_layers` layer: the revision at which it was last written (the
-    /// list is shorter or longer than the layers when a game edited them directly; the next
+    /// One entry per `custom_pbr_layers` (`256`) layer: the revision at which it was last written
+    /// (the list is shorter or longer than the layers when a game edited them directly; the next
     /// `set_material_override` stamps them all again).
     pub fn custom_pbr_layer_revisions(&self) -> &[u64] {
         &self.custom_pbr_layer_revs
     }
 
-    /// Store one override's three `256x256` layers for `slot` (shared by the file loader and
-    /// [`AssetRegistry::set_material_override`]): the slot's own layers when it has some, else
-    /// those of a cleared slot, else three new ones; layers that another slot's
-    /// `custom_pbr_slots` entry points at are never reused. Stamps the registry and the three
-    /// layers with one new revision. On an error (no free layers) nothing changes.
+    /// One entry per `custom_pbr_large_layers` (`1024`) layer: the revision at which it was last
+    /// written.
+    pub fn custom_pbr_large_layer_revisions(&self) -> &[u64] {
+        &self.custom_pbr_large_layer_revs
+    }
+
+    /// One entry per `custom_pbr_huge_layers` (`2048`) layer: the revision at which it was last
+    /// written.
+    pub fn custom_pbr_huge_layer_revisions(&self) -> &[u64] {
+        &self.custom_pbr_huge_layer_revs
+    }
+
+    /// `true` when this registry holds any custom PBR override layers (in any pool class) or any
+    /// enabled slot in `custom_pbr_slots`.
+    pub fn has_material_overrides(&self) -> bool {
+        !self.custom_pbr_layers.is_empty()
+            || !self.custom_pbr_large_layers.is_empty()
+            || !self.custom_pbr_huge_layers.is_empty()
+            || self.custom_pbr_slots.iter().any(|&s| s != u32::MAX)
+    }
+
+    /// Look up the `(albedo, normal, orm, side)` RGBA8 slices of override layer word `word` (from
+    /// `custom_pbr_slots[id]`) across all three pool classes (`256`, `1024`, `2048`), or `None`
+    /// when `word` is `NO_MESH_TEX` or out of bounds.
+    pub fn custom_pbr_layer_slices(&self, word: u32) -> Option<CustomPbrLayerSlices<'_>> {
+        let class = mesh_tex_class(word)?;
+        let base = mesh_tex_index(word) as usize;
+        let end = base.checked_add(2)?;
+        match class {
+            MeshTexClass::Standard => {
+                if end >= self.custom_pbr_layers.len() {
+                    return None;
+                }
+                Some((
+                    self.custom_pbr_layers[base].as_slice(),
+                    self.custom_pbr_layers[base + 1].as_slice(),
+                    self.custom_pbr_layers[base + 2].as_slice(),
+                    class.side(),
+                ))
+            }
+            MeshTexClass::Large => {
+                if end >= self.custom_pbr_large_layers.len() {
+                    return None;
+                }
+                Some((
+                    self.custom_pbr_large_layers[base].as_ref(),
+                    self.custom_pbr_large_layers[base + 1].as_ref(),
+                    self.custom_pbr_large_layers[base + 2].as_ref(),
+                    class.side(),
+                ))
+            }
+            MeshTexClass::Huge => {
+                if end >= self.custom_pbr_huge_layers.len() {
+                    return None;
+                }
+                Some((
+                    self.custom_pbr_huge_layers[base].as_ref(),
+                    self.custom_pbr_huge_layers[base + 1].as_ref(),
+                    self.custom_pbr_huge_layers[base + 2].as_ref(),
+                    class.side(),
+                ))
+            }
+        }
+    }
+
+    /// Migration helper for callers that populated `custom_pbr_layers` and `custom_pbr_slots`
+    /// directly without calling [`AssetRegistry::set_material_override`]: validates every slot word,
+    /// clears dangling slots pointing past their class list, promotes any `1024x1024` or
+    /// `2048x2048` triples placed in `custom_pbr_layers` into their matching pool class (subject
+    /// to class capacity and [`AssetRegistry::texture_budget`]), and syncs revision stamps so
+    /// `Renderer::sync_material_overrides` picks them up. Returns the number of active slots.
+    pub fn migrate_legacy_custom_pbr(&mut self) -> usize {
+        struct PromotedOverride {
+            slot: u8,
+            side: u32,
+            alb: Vec<u8>,
+            nrm: Vec<u8>,
+            orm: Vec<u8>,
+        }
+        let mut active = 0usize;
+        let mut promoted: Vec<PromotedOverride> = Vec::new();
+        for id in 0..255usize {
+            let word = self.custom_pbr_slots[id];
+            if word == u32::MAX {
+                continue;
+            }
+            match mesh_tex_class(word) {
+                Some(MeshTexClass::Standard) => {
+                    let base = mesh_tex_index(word) as usize;
+                    if base.saturating_add(3) > self.custom_pbr_layers.len() {
+                        self.custom_pbr_slots[id] = u32::MAX;
+                        self.custom_pbr_emissive[id] = [0.0; 4];
+                        self.custom_pbr_scale[id] = 1.0;
+                        self.custom_pbr_layout[id] = DEFAULT_LAYOUT;
+                        continue;
+                    }
+                    let a_len = self.custom_pbr_layers[base].len();
+                    let n_len = self.custom_pbr_layers[base + 1].len();
+                    let o_len = self.custom_pbr_layers[base + 2].len();
+                    if a_len == HUGE_MESH_TEX_BYTES && n_len == HUGE_MESH_TEX_BYTES && o_len == HUGE_MESH_TEX_BYTES {
+                        promoted.push(PromotedOverride {
+                            slot: id as u8,
+                            side: HUGE_MESH_TEX_SIZE,
+                            alb: self.custom_pbr_layers[base].clone(),
+                            nrm: self.custom_pbr_layers[base + 1].clone(),
+                            orm: self.custom_pbr_layers[base + 2].clone(),
+                        });
+                    } else if a_len == LARGE_MESH_TEX_BYTES
+                        && n_len == LARGE_MESH_TEX_BYTES
+                        && o_len == LARGE_MESH_TEX_BYTES
+                    {
+                        promoted.push(PromotedOverride {
+                            slot: id as u8,
+                            side: LARGE_MESH_TEX_SIZE,
+                            alb: self.custom_pbr_layers[base].clone(),
+                            nrm: self.custom_pbr_layers[base + 1].clone(),
+                            orm: self.custom_pbr_layers[base + 2].clone(),
+                        });
+                    } else {
+                        self.custom_pbr_alloc[id] = MeshTexClass::Standard.word(base as u32);
+                        active += 1;
+                    }
+                }
+                Some(MeshTexClass::Large) => {
+                    let base = mesh_tex_index(word) as usize;
+                    if base.saturating_add(3) > self.custom_pbr_large_layers.len() {
+                        self.custom_pbr_slots[id] = u32::MAX;
+                        self.custom_pbr_emissive[id] = [0.0; 4];
+                        self.custom_pbr_scale[id] = 1.0;
+                        self.custom_pbr_layout[id] = DEFAULT_LAYOUT;
+                    } else {
+                        self.custom_pbr_alloc[id] = word;
+                        active += 1;
+                    }
+                }
+                Some(MeshTexClass::Huge) => {
+                    let base = mesh_tex_index(word) as usize;
+                    if base.saturating_add(3) > self.custom_pbr_huge_layers.len() {
+                        self.custom_pbr_slots[id] = u32::MAX;
+                        self.custom_pbr_emissive[id] = [0.0; 4];
+                        self.custom_pbr_scale[id] = 1.0;
+                        self.custom_pbr_layout[id] = DEFAULT_LAYOUT;
+                    } else {
+                        self.custom_pbr_alloc[id] = word;
+                        active += 1;
+                    }
+                }
+                None => {
+                    self.custom_pbr_slots[id] = u32::MAX;
+                    self.custom_pbr_emissive[id] = [0.0; 4];
+                    self.custom_pbr_scale[id] = 1.0;
+                    self.custom_pbr_layout[id] = DEFAULT_LAYOUT;
+                }
+            }
+        }
+        for p in promoted {
+            let s = p.slot as usize;
+            let emissive = self.custom_pbr_emissive[s];
+            let scale = self.custom_pbr_scale[s];
+            let layout = self.custom_pbr_layout[s];
+            let a_img = AtlasImage { width: p.side, height: p.side, rgba: p.alb };
+            let n_img = AtlasImage { width: p.side, height: p.side, rgba: p.nrm };
+            let o_img = AtlasImage { width: p.side, height: p.side, rgba: p.orm };
+            let label = format!("slot {}", p.slot);
+            if self
+                .put_override_images(
+                    p.slot,
+                    &label,
+                    &a_img,
+                    Some(&n_img),
+                    Some(&o_img),
+                    0.8,
+                    0.0,
+                    emissive,
+                    scale,
+                    layout,
+                )
+                .is_ok()
+            {
+                active += 1;
+            }
+        }
+        let rev = next_custom_pbr_revision();
+        self.custom_pbr_layer_revs = vec![rev; self.custom_pbr_layers.len()];
+        self.custom_pbr_large_layer_revs = vec![rev; self.custom_pbr_large_layers.len()];
+        self.custom_pbr_huge_layer_revs = vec![rev; self.custom_pbr_huge_layers.len()];
+        self.custom_pbr_revision = rev;
+        active
+    }
+
+    fn override_class_len(&self, class: MeshTexClass) -> usize {
+        match class {
+            MeshTexClass::Standard => self.custom_pbr_layers.len(),
+            MeshTexClass::Large => self.custom_pbr_large_layers.len(),
+            MeshTexClass::Huge => self.custom_pbr_huge_layers.len(),
+        }
+    }
+
+    fn find_reusable_override_triple(&self, slot: usize, class: MeshTexClass) -> Option<(usize, OverrideReuse)> {
+        let len = self.override_class_len(class);
+        let fits =
+            |word: u32| mesh_tex_class(word) == Some(class) && (mesh_tex_index(word) as usize).saturating_add(3) <= len;
+        let mut claimed = vec![false; len];
+        for (k, &w) in self.custom_pbr_slots.iter().enumerate() {
+            if k != slot && mesh_tex_class(w) == Some(class) {
+                let b = mesh_tex_index(w) as usize;
+                claimed[b.min(len)..b.saturating_add(3).min(len)].fill(true);
+            }
+        }
+        let usable = |word: u32| {
+            if !fits(word) {
+                return false;
+            }
+            let b = mesh_tex_index(word) as usize;
+            !claimed[b..b + 3].contains(&true)
+        };
+        if usable(self.custom_pbr_alloc[slot]) {
+            return Some((mesh_tex_index(self.custom_pbr_alloc[slot]) as usize, OverrideReuse::Own));
+        }
+        if let Some(k) = (0..self.custom_pbr_alloc.len())
+            .find(|&k| k != slot && usable(self.custom_pbr_alloc[k]) && self.custom_pbr_slots[k] == u32::MAX)
+        {
+            return Some((mesh_tex_index(self.custom_pbr_alloc[k]) as usize, OverrideReuse::ClearedSlot(k)));
+        }
+        if let Some((fi, &w)) = self.custom_pbr_free.iter().enumerate().find(|(_, w)| usable(**w)) {
+            return Some((mesh_tex_index(w) as usize, OverrideReuse::FreeList(fi)));
+        }
+        None
+    }
+
+    /// Store one override's three maps for `slot` (shared by the file loader and
+    /// [`AssetRegistry::set_material_override`]): picks the matching `256` / `1024` / `2048` class
+    /// from the native image sizes, demoting with a warning if the class capacity or
+    /// [`AssetRegistry::texture_budget`] would be exceeded, reuses the slot's own or a freed triple
+    /// in that class when available, and stamps the registry and layers with one new revision. On
+    /// an error (no free layers in the standard class) nothing changes.
     #[allow(clippy::too_many_arguments)]
-    fn put_override_layers(
+    fn put_override_images(
         &mut self,
         slot: u8,
-        albedo: Vec<u8>,
-        normal: Vec<u8>,
-        orm: Vec<u8>,
+        label: &str,
+        albedo: &AtlasImage,
+        normal: Option<&AtlasImage>,
+        orm: Option<&AtlasImage>,
+        default_rough: f32,
+        default_metal: f32,
         emissive: [f32; 4],
         scale: f32,
         layout: SurfaceLayout,
     ) -> Result<(), String> {
         let s = slot as usize;
-        let len = self.custom_pbr_layers.len();
-        // An allocation past the end (a game emptied the public layer list) counts as none.
-        let fits = |base: u32| base != u32::MAX && (base as usize).saturating_add(3) <= len;
-        // Layers another enabled slot draws from: a game that refilled the list itself may have
-        // pointed its own slots at layers an allocation still names, so such a triple is not
-        // reused (the next choice is taken instead, in the end three new layers).
-        let mut claimed = vec![false; len];
-        for (k, &b) in self.custom_pbr_slots.iter().enumerate() {
-            if k != s && b != u32::MAX {
-                let b = b as usize;
-                claimed[b.min(len)..b.saturating_add(3).min(len)].fill(true);
+        let requested = override_target_class(albedo, normal, orm);
+        let mut class = requested;
+        let mut reuse: Option<(usize, OverrideReuse)> = None;
+        let mut demote_warnings: Vec<String> = Vec::new();
+        let budget_mib = self.texture_budget / (1 << 20);
+
+        if class == MeshTexClass::Huge {
+            if let Some(r) = self.find_reusable_override_triple(s, MeshTexClass::Huge) {
+                reuse = Some(r);
+            } else if self.huge_mesh_textures.len() + self.custom_pbr_huge_layers.len() + 3 > self.huge_texture_capacity
+            {
+                demote_warnings.push(format!(
+                    "material override '{label}': 2048x2048 stored at 1024x1024: the 2048 array is full ({} layers)",
+                    self.huge_texture_capacity
+                ));
+                class = MeshTexClass::Large;
+            } else if self.texture_bytes() + 3 * MeshTexClass::Huge.bytes_with_mips() > self.texture_budget {
+                demote_warnings.push(format!(
+                    "material override '{label}': 2048x2048 stored at 1024x1024: the texture budget of {budget_mib} MiB is used"
+                ));
+                class = MeshTexClass::Large;
             }
         }
-        let usable = |base: u32| fits(base) && !claimed[base as usize..base as usize + 3].contains(&true);
-        let own = usable(self.custom_pbr_alloc[s]).then_some(self.custom_pbr_alloc[s] as usize);
-        let freed = match own {
-            Some(_) => None,
-            None => (0..self.custom_pbr_alloc.len())
-                .find(|&k| usable(self.custom_pbr_alloc[k]) && self.custom_pbr_slots[k] == u32::MAX),
-        };
-        if own.is_none() && freed.is_none() && len + 3 > MAX_CUSTOM_PBR_LAYERS {
-            return Err(format!(
-                "at most {} overridden material slots fit the GPU texture array",
-                MAX_CUSTOM_PBR_LAYERS / 3
-            ));
+        if class == MeshTexClass::Large {
+            if let Some(r) = self.find_reusable_override_triple(s, MeshTexClass::Large) {
+                reuse = Some(r);
+            } else if self.large_mesh_textures.len() + self.custom_pbr_large_layers.len() + 3
+                > self.large_texture_capacity
+            {
+                demote_warnings.push(format!(
+                    "material override '{label}': 1024x1024 stored at 256x256: the 1024 array is full ({} layers)",
+                    self.large_texture_capacity
+                ));
+                class = MeshTexClass::Standard;
+            } else if self.texture_bytes() + 3 * MeshTexClass::Large.bytes_with_mips() > self.texture_budget {
+                demote_warnings.push(format!(
+                    "material override '{label}': 1024x1024 stored at 256x256: the texture budget of {budget_mib} MiB is used"
+                ));
+                class = MeshTexClass::Standard;
+            }
         }
+        if class == MeshTexClass::Standard {
+            if let Some(r) = self.find_reusable_override_triple(s, MeshTexClass::Standard) {
+                reuse = Some(r);
+            } else if self.custom_pbr_layers.len() + 3 > MAX_CUSTOM_PBR_LAYERS {
+                return Err(format!(
+                    "at most {} overridden material slots fit the GPU texture array",
+                    MAX_CUSTOM_PBR_LAYERS / 3
+                ));
+            }
+        }
+
+        for msg in demote_warnings {
+            self.warn(msg);
+        }
+
+        let side = class.side();
+        let alb_bytes = override_image_sized(albedo, side);
+        let nrm_bytes = normal.map(|n| override_image_sized(n, side)).unwrap_or_else(|| flat_normal_sized(side));
+        let orm_bytes = orm
+            .map(|o| override_image_sized(o, side))
+            .unwrap_or_else(|| default_orm_sized(default_rough, default_metal, side));
+
         let rev = next_custom_pbr_revision();
-        if self.custom_pbr_layer_revs.len() != len {
-            // Layers were added or removed directly: allocations and slots past the end are
-            // dropped (they would alias layers appended later; the renderer already drew those
-            // slots procedurally) and every layer counts as changed.
+        let len = self.override_class_len(class);
+        let revs_len = match class {
+            MeshTexClass::Standard => self.custom_pbr_layer_revs.len(),
+            MeshTexClass::Large => self.custom_pbr_large_layer_revs.len(),
+            MeshTexClass::Huge => self.custom_pbr_huge_layer_revs.len(),
+        };
+        if revs_len != len {
+            let fits = |word: u32| {
+                mesh_tex_class(word) != Some(class) || (mesh_tex_index(word) as usize).saturating_add(3) <= len
+            };
             for a in self.custom_pbr_alloc.iter_mut() {
-                if !fits(*a) {
+                if *a != u32::MAX && !fits(*a) {
                     *a = u32::MAX;
                 }
             }
@@ -1945,27 +2271,71 @@ impl AssetRegistry {
                     self.custom_pbr_layout[k] = DEFAULT_LAYOUT;
                 }
             }
-            self.custom_pbr_layer_revs = vec![rev; len];
+            self.custom_pbr_free.retain(|&w| fits(w));
+            match class {
+                MeshTexClass::Standard => self.custom_pbr_layer_revs = vec![rev; len],
+                MeshTexClass::Large => self.custom_pbr_large_layer_revs = vec![rev; len],
+                MeshTexClass::Huge => self.custom_pbr_huge_layer_revs = vec![rev; len],
+            }
         }
-        let base = match (own, freed) {
-            (Some(b), _) => b,
-            (None, Some(k)) => {
-                let b = self.custom_pbr_alloc[k] as usize;
+
+        let prev_alloc = self.custom_pbr_alloc[s];
+        if prev_alloc != u32::MAX && mesh_tex_class(prev_alloc) != Some(class) {
+            self.custom_pbr_free.push(prev_alloc);
+        }
+
+        let base = match reuse {
+            Some((b, OverrideReuse::Own)) => b,
+            Some((b, OverrideReuse::ClearedSlot(k))) => {
                 self.custom_pbr_alloc[k] = u32::MAX;
                 b
             }
-            (None, None) => {
-                self.custom_pbr_layers.resize(len + 3, Vec::new());
-                self.custom_pbr_layer_revs.resize(len + 3, rev);
+            Some((b, OverrideReuse::FreeList(fi))) => {
+                self.custom_pbr_free.swap_remove(fi);
+                b
+            }
+            None => {
+                match class {
+                    MeshTexClass::Standard => {
+                        self.custom_pbr_layers.resize(len + 3, Vec::new());
+                        self.custom_pbr_layer_revs.resize(len + 3, rev);
+                    }
+                    MeshTexClass::Large => {
+                        self.custom_pbr_large_layers.resize_with(len + 3, || Arc::from(Vec::new()));
+                        self.custom_pbr_large_layer_revs.resize(len + 3, rev);
+                    }
+                    MeshTexClass::Huge => {
+                        self.custom_pbr_huge_layers.resize_with(len + 3, || Arc::from(Vec::new()));
+                        self.custom_pbr_huge_layer_revs.resize(len + 3, rev);
+                    }
+                }
                 len
             }
         };
-        self.custom_pbr_layers[base] = albedo;
-        self.custom_pbr_layers[base + 1] = normal;
-        self.custom_pbr_layers[base + 2] = orm;
-        self.custom_pbr_layer_revs[base..base + 3].fill(rev);
-        self.custom_pbr_alloc[s] = base as u32;
-        self.custom_pbr_slots[s] = base as u32;
+
+        match class {
+            MeshTexClass::Standard => {
+                self.custom_pbr_layers[base] = alb_bytes;
+                self.custom_pbr_layers[base + 1] = nrm_bytes;
+                self.custom_pbr_layers[base + 2] = orm_bytes;
+                self.custom_pbr_layer_revs[base..base + 3].fill(rev);
+            }
+            MeshTexClass::Large => {
+                self.custom_pbr_large_layers[base] = Arc::from(alb_bytes);
+                self.custom_pbr_large_layers[base + 1] = Arc::from(nrm_bytes);
+                self.custom_pbr_large_layers[base + 2] = Arc::from(orm_bytes);
+                self.custom_pbr_large_layer_revs[base..base + 3].fill(rev);
+            }
+            MeshTexClass::Huge => {
+                self.custom_pbr_huge_layers[base] = Arc::from(alb_bytes);
+                self.custom_pbr_huge_layers[base + 1] = Arc::from(nrm_bytes);
+                self.custom_pbr_huge_layers[base + 2] = Arc::from(orm_bytes);
+                self.custom_pbr_huge_layer_revs[base..base + 3].fill(rev);
+            }
+        }
+        let word = class.word(base as u32);
+        self.custom_pbr_alloc[s] = word;
+        self.custom_pbr_slots[s] = word;
         self.custom_pbr_emissive[s] = emissive;
         self.custom_pbr_scale[s] = scale;
         self.custom_pbr_layout[s] = layout;
@@ -2044,12 +2414,14 @@ impl AssetRegistry {
         self.texture_budget
     }
 
-    /// Total bytes (including mip chains) of every mesh texture layer currently held in all three
-    /// classes.
+    /// Total bytes (including mip chains) of every mesh texture and material-override layer
+    /// currently held across all three texture-pool classes.
     pub fn texture_bytes(&self) -> u64 {
-        self.mesh_textures.len() as u64 * MeshTexClass::Standard.bytes_with_mips()
-            + self.large_mesh_textures.len() as u64 * MeshTexClass::Large.bytes_with_mips()
-            + self.huge_mesh_textures.len() as u64 * MeshTexClass::Huge.bytes_with_mips()
+        (self.mesh_textures.len() + self.custom_pbr_layers.len()) as u64 * MeshTexClass::Standard.bytes_with_mips()
+            + (self.large_mesh_textures.len() + self.custom_pbr_large_layers.len()) as u64
+                * MeshTexClass::Large.bytes_with_mips()
+            + (self.huge_mesh_textures.len() + self.custom_pbr_huge_layers.len()) as u64
+                * MeshTexClass::Huge.bytes_with_mips()
     }
 
     /// Build a per-frame [`MeshGpuFrame`] for GPU & CPU ray tracing from active world placements
@@ -6361,30 +6733,51 @@ fn read_png_image(path: &Path) -> Result<AtlasImage, String> {
     Ok(AtlasImage { width: img.width(), height: img.height(), rgba: img.into_raw() })
 }
 
-fn load_png_rgba_256(path: &Path) -> Option<Vec<u8>> {
-    if !path.is_file() {
-        return None;
-    }
-    let img = image::open(path).ok()?.to_rgba8();
-    Some(rgba_256(img))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OverrideReuse {
+    Own,
+    ClearedSlot(usize),
+    FreeList(usize),
 }
 
-/// `img` as a `256x256` RGBA8 override layer: kept as is at that size, else resized with the
+/// Target texture-pool class (`256`, `1024`, or `2048`) for one cell material override from the
+/// largest source dimension across its provided maps.
+fn override_target_class(albedo: &AtlasImage, normal: Option<&AtlasImage>, orm: Option<&AtlasImage>) -> MeshTexClass {
+    let mut max_dim = albedo.width.max(albedo.height);
+    if let Some(n) = normal {
+        max_dim = max_dim.max(n.width.max(n.height));
+    }
+    if let Some(o) = orm {
+        max_dim = max_dim.max(o.width.max(o.height));
+    }
+    if max_dim > LARGE_MESH_TEX_SIZE {
+        MeshTexClass::Huge
+    } else if max_dim > crate::bvh::MESH_TEX_SIZE {
+        MeshTexClass::Large
+    } else {
+        MeshTexClass::Standard
+    }
+}
+
+/// `img` as a `side x side` RGBA8 override layer: kept as is at that size, else resized with the
 /// triangle filter (for files and [`AssetRegistry::set_material_override`] alike).
-fn rgba_256(img: image::RgbaImage) -> Vec<u8> {
-    let resized = if img.width() == 256 && img.height() == 256 {
+fn rgba_sized(img: image::RgbaImage, side: u32) -> Vec<u8> {
+    let resized = if img.width() == side && img.height() == side {
         img
     } else {
-        image::imageops::resize(&img, 256, 256, image::imageops::FilterType::Triangle)
+        image::imageops::resize(&img, side, side, image::imageops::FilterType::Triangle)
     };
     resized.into_raw()
 }
 
-/// `img` (checked by `check_override_image`) as a `256x256` override layer.
-fn override_image_256(img: &AtlasImage) -> Vec<u8> {
+/// `img` (checked by `check_override_image`) as a `side x side` override layer.
+fn override_image_sized(img: &AtlasImage, side: u32) -> Vec<u8> {
+    if img.width == side && img.height == side && img.rgba.len() == (side as usize) * (side as usize) * 4 {
+        return img.rgba.clone();
+    }
     match image::RgbaImage::from_raw(img.width, img.height, img.rgba.clone()) {
-        Some(raw) => rgba_256(raw),
-        None => vec![255; 256 * 256 * 4], // unreachable after `check_override_image`
+        Some(raw) => rgba_sized(raw, side),
+        None => vec![255; (side as usize) * (side as usize) * 4], // unreachable after `check_override_image`
     }
 }
 
@@ -6413,8 +6806,9 @@ fn next_custom_pbr_revision() -> u64 {
     NEXT_CUSTOM_PBR_REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-fn flat_normal_256() -> Vec<u8> {
-    let mut out = vec![0u8; 256 * 256 * 4];
+fn flat_normal_sized(side: u32) -> Vec<u8> {
+    let n = (side as usize) * (side as usize);
+    let mut out = vec![0u8; n * 4];
     for px in out.as_chunks_mut::<4>().0 {
         px[0] = 128;
         px[1] = 128;
@@ -6424,10 +6818,11 @@ fn flat_normal_256() -> Vec<u8> {
     out
 }
 
-fn default_orm_256(roughness: f32, metallic: f32) -> Vec<u8> {
+fn default_orm_sized(roughness: f32, metallic: f32, side: u32) -> Vec<u8> {
     let r = (roughness.clamp(0.02, 1.0) * 255.0).round() as u8;
     let m = (metallic.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let mut out = vec![0u8; 256 * 256 * 4];
+    let n = (side as usize) * (side as usize);
+    let mut out = vec![0u8; n * 4];
     for px in out.as_chunks_mut::<4>().0 {
         px[0] = 255;
         px[1] = r;

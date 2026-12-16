@@ -71,11 +71,10 @@ fn secondary_radiance_styl(
     var em2 = s2.emissive * light_lin;
     if (mat2 < 255u && step.surf != SURF_EXIT_PANEL) {
       let base2 = custom_pbr_slots.slots[mat2 >> 2u][mat2 & 3u];
-      if (base2 != NO_MESH_TEX) {
-        let pdim2 = vec2<i32>(textureDimensions(t_custom_pbr));
-        let pp2 = clamp(vec2<i32>(fract(slot_uv(sec_c, step.surf, pos, step.n, step.index, uvm2.xy, mat2)) * vec2<f32>(pdim2)), vec2<i32>(0), pdim2 - vec2<i32>(1));
-        let orm2 = textureLoad(t_custom_pbr, pp2, i32(base2 + 2u), 0);
-        alb2 = clamp(textureLoad(t_custom_pbr, pp2, i32(base2), 0).rgb * mix(0.60, 1.0, orm2.r), vec3<f32>(0.02), vec3<f32>(0.98));
+      if (cell_override_present(base2)) {
+        let uvs2 = slot_uv(sec_c, step.surf, pos, step.n, step.index, uvm2.xy, mat2);
+        let orm2 = mesh_word_load0(base2 + 2u, uvs2);
+        alb2 = clamp(mesh_word_load0(base2, uvs2).rgb * mix(0.60, 1.0, orm2.r), vec3<f32>(0.02), vec3<f32>(0.98));
         let ce2 = custom_pbr_slots.emissive[mat2];
         if (ce2.a > 0.5) {
           em2 = ce2.rgb * orm2.a * light_lin;

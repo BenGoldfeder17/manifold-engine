@@ -305,7 +305,7 @@ pub fn gbuffer_layout_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
     ]
 }
 
-/// Light-pass bind-group layout entries: stylised = 0-19 plus 22, 23, 29; physical = 0-31.
+/// Light-pass bind-group layout entries: stylised = 0-15, 17-19 plus 22, 23, 29; physical = 0-15, 17-31.
 #[doc(hidden)]
 pub fn light_layout_entries(m: ShadingModel) -> Vec<wgpu::BindGroupLayoutEntry> {
     let mut entries = vec![
@@ -325,7 +325,6 @@ pub fn light_layout_entries(m: ShadingModel) -> Vec<wgpu::BindGroupLayoutEntry> 
         tex_uint_entry(13),
         tex_float_entry(14, false),
         storage_ro_entry(15),
-        tex_array_entry(16, true),
         uniform_entry(17),
         sampler_entry(18),
         tex_array_entry(19, true),

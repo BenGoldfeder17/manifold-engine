@@ -74,15 +74,19 @@ fn count_layout(entries: &[wgpu::BindGroupLayoutEntry]) -> (u32, u32, u32, u32, 
 fn layouts_fit_the_default_limits() {
     let limits = wgpu::Limits::default();
 
-    let (tex, storage, uniform, sampler, storage_tex) = count_layout(&light_layout_entries(ShadingModel::Stylised));
-    assert_eq!((tex, storage, uniform, sampler, storage_tex), (11, 8, 3, 1, 0));
+    let styl_entries = light_layout_entries(ShadingModel::Stylised);
+    assert!(styl_entries.iter().all(|e| e.binding != 16), "binding 16 (t_custom_pbr) must be removed from stylised");
+    let (tex, storage, uniform, sampler, storage_tex) = count_layout(&styl_entries);
+    assert_eq!((tex, storage, uniform, sampler, storage_tex), (10, 8, 3, 1, 0));
     assert!(tex <= limits.max_sampled_textures_per_shader_stage);
     assert!(storage <= limits.max_storage_buffers_per_shader_stage);
     assert!(uniform <= limits.max_uniform_buffers_per_shader_stage);
     assert!(sampler <= limits.max_samplers_per_shader_stage);
 
-    let (tex, storage, uniform, sampler, storage_tex) = count_layout(&light_layout_entries(ShadingModel::Physical));
-    assert_eq!((tex, storage, uniform, sampler), (15, 8, 5, 3));
+    let phys_entries = light_layout_entries(ShadingModel::Physical);
+    assert!(phys_entries.iter().all(|e| e.binding != 16), "binding 16 (t_custom_pbr) must be removed from physical");
+    let (tex, storage, uniform, sampler, storage_tex) = count_layout(&phys_entries);
+    assert_eq!((tex, storage, uniform, sampler), (14, 8, 5, 3));
     assert!(storage_tex <= limits.max_storage_textures_per_shader_stage);
     assert!(tex <= limits.max_sampled_textures_per_shader_stage);
     assert!(storage <= limits.max_storage_buffers_per_shader_stage);

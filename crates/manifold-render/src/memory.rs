@@ -158,11 +158,6 @@ impl crate::Renderer {
         } else {
             c.view("manifold-mesh-tex-huge-array", &self.huge_tex_view);
         }
-        if let Some(tex) = &self.custom_pbr_tex {
-            c.texture("manifold-custom-pbr", tex);
-        } else {
-            c.view("manifold-custom-pbr", &self.custom_pbr_tex_view);
-        }
         c.view("manifold-sprite-atlas", &self.sprite_atlas_view);
         c.view("manifold-decor-atlas", &self.decor_atlas_view);
         c.view("manifold-decal-atlas", &self.decal_atlas_view);

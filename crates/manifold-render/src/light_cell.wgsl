@@ -3,11 +3,9 @@
 
 fn custom_pbr_scale(m: u32) -> f32 { return max(custom_pbr_slots.params[m].x, 1.0e-3); }
 
-// Mip level of a custom PBR override at a primary hit: texels per cell (array side / scale)
-// times the true pixel footprint in cells, stretched by the view angle, plus MESH_TEX_LOD_BIAS
-// (defined in light_mesh.wgsl).
-fn custom_pbr_lod(sc: f32, tex_footprint: f32, cos_view: f32) -> f32 {
-  let tdim = f32(textureDimensions(t_custom_pbr).x);
+// Mip level of a `tdim`-texel custom PBR override: texels per cell (array side / scale) times the
+// footprint in cells, stretched by the view angle, plus MESH_TEX_LOD_BIAS (defined in light_mesh.wgsl).
+fn custom_pbr_lod(sc: f32, tex_footprint: f32, cos_view: f32, tdim: f32) -> f32 {
   let texels_per_px = tdim / sc * tex_footprint / sqrt(clamp(cos_view, 0.02, 1.0));
   return log2(max(texels_per_px, 1.0e-6)) + MESH_TEX_LOD_BIAS;
 }
@@ -52,16 +50,20 @@ fn eval_cell_surface(
   if (mi.mat < 255u && m_surf != 6u) {
     let slot_v = custom_pbr_slots.slots[mi.mat >> 2u];
     let base_layer = slot_v[mi.mat & 3u];
-    if (base_layer != NO_MESH_TEX) {
+    if (cell_override_present(base_layer)) {
       // Filtered (bilinear up close, trilinear mips far away) at the level the true pixel
       // footprint and the view angle in the hit chart ask for; the repeat sampler tiles `uvs`.
       let sc = custom_pbr_scale(mi.mat);
       let uvs = slot_uv(c, surf, pos, frame_n, hit_index, mi.uv, mi.mat);
-      let lod = custom_pbr_lod(sc, tex_footprint, cos_view);
-      let c_alb = textureSampleLevel(t_custom_pbr, s_mesh_tex, uvs, i32(base_layer), lod).rgb;
-      let c_nrm_raw = textureSampleLevel(t_custom_pbr, s_mesh_tex, uvs, i32(base_layer + 1u), lod).rgb;
+      let tdim = mesh_word_dim(base_layer);
+      var lod = custom_pbr_lod(sc, tex_footprint, cos_view, tdim);
+      if (PHYSICAL) {
+        lod = lod + log2(max(u.res_info.y, 1.0) / max(u.res_info.w, 1.0));
+      }
+      let c_alb = mesh_word_sample(base_layer, uvs, lod).rgb;
+      let c_nrm_raw = mesh_word_sample(base_layer + 1u, uvs, lod).rgb;
       let c_nrm = c_nrm_raw * 2.0 - vec3<f32>(1.0);
-      let c_orm4 = textureSampleLevel(t_custom_pbr, s_mesh_tex, uvs, i32(base_layer + 2u), lod);
+      let c_orm4 = mesh_word_sample(base_layer + 2u, uvs, lod);
       let c_orm = c_orm4.rgb;
       o.albedo = select(
         clamp(c_alb * mix(0.60, 1.0, c_orm.r), vec3<f32>(0.02), vec3<f32>(0.98)),

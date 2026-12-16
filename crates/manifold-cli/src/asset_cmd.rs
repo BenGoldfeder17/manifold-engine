@@ -765,7 +765,7 @@ fn cmd_asset_preview(args: &[String]) -> Result<(), String> {
     let mut renderer = Renderer::new(&ctx.device, &ctx.queue, &ctx.info, wgpu::TextureFormat::Rgba8Unorm, cfg);
     renderer.upload_cells(&ctx.device, &ctx.queue, &session.gpu_cells);
     let _ = renderer.upload_mesh_assets(&ctx.device, &ctx.queue, &session.assets);
-    if !session.assets.custom_pbr_layers.is_empty() {
+    if session.assets.has_material_overrides() {
         renderer.upload_material_overrides(&ctx.device, &ctx.queue, &session.assets);
     }
 

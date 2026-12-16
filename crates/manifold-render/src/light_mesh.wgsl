@@ -86,6 +86,43 @@ fn mesh_word_sample(w: u32, uv: vec2<f32>, lod: f32) -> vec4<f32> {
   return textureSampleLevel(t_mesh_tex, s_mesh_tex, uv, idx, lod);
 }
 
+// `true` when `w` is a valid 3-layer cell material override triple (albedo = w, normal = w + 1,
+// ORM = w + 2) within the addressed mesh texture pool class (256, 1024, or 2048).
+fn cell_override_present(w: u32) -> bool {
+  if (w == NO_MESH_TEX) { return false; }
+  let cls = mesh_word_class(w);
+  let idx = w & MESH_TEX_INDEX_MASK;
+  if (cls == 0u) {
+    return idx + 2u < textureNumLayers(t_mesh_tex);
+  }
+  if (cls == 2u) {
+    return idx + 2u < textureNumLayers(t_mesh_tex_large);
+  }
+  if (cls == 3u) {
+    return idx + 2u < textureNumLayers(t_mesh_tex_huge);
+  }
+  return false;
+}
+
+// Unfiltered level-0 texel load of the pool layer addressed by `w` at wrapped `uv` (stylised secondary hits).
+fn mesh_word_load0(w: u32, uv: vec2<f32>) -> vec4<f32> {
+  let cls = mesh_word_class(w);
+  let idx = i32(w & MESH_TEX_INDEX_MASK);
+  if (cls == 3u) {
+    let pdim = vec2<i32>(textureDimensions(t_mesh_tex_huge));
+    let pp = clamp(vec2<i32>(fract(uv) * vec2<f32>(pdim)), vec2<i32>(0), pdim - vec2<i32>(1));
+    return textureLoad(t_mesh_tex_huge, pp, idx, 0);
+  }
+  if (cls == 2u) {
+    let pdim = vec2<i32>(textureDimensions(t_mesh_tex_large));
+    let pp = clamp(vec2<i32>(fract(uv) * vec2<f32>(pdim)), vec2<i32>(0), pdim - vec2<i32>(1));
+    return textureLoad(t_mesh_tex_large, pp, idx, 0);
+  }
+  let pdim = vec2<i32>(textureDimensions(t_mesh_tex));
+  let pp = clamp(vec2<i32>(fract(uv) * vec2<f32>(pdim)), vec2<i32>(0), pdim - vec2<i32>(1));
+  return textureLoad(t_mesh_tex, pp, idx, 0);
+}
+
 // Packed per-vertex tangent layout in `GpuMeshTri.uv2.w` (`manifold_assets::tangents`).
 const TANGENT_PRESENT_BIT: u32 = 0x80000000u;
 const TANGENT_SIGN_BIT: u32 = 0x40000000u;

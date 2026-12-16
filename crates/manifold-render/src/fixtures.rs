@@ -159,7 +159,7 @@ pub fn upload_fixture(ctx: &GpuContext, renderer: &mut Renderer, f: &Fixture) {
     if !f.registry.large_mesh_textures.is_empty() {
         renderer.upload_large_mesh_textures(&ctx.device, &ctx.queue, &f.registry.large_mesh_textures);
     }
-    if !f.registry.custom_pbr_layers.is_empty() {
+    if f.registry.has_material_overrides() {
         renderer.upload_material_overrides(&ctx.device, &ctx.queue, &f.registry);
     }
     renderer.upload_vfx_atlases(&ctx.device, &ctx.queue, &f.registry);

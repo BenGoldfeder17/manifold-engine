@@ -36,12 +36,13 @@ fn cell_surface_sample(cell: u32, surf: u32, pos: vec3<f32>, n: vec3<f32>, index
   var em2 = s2.emissive * light_lin;
   if (mat2 < 255u && m_surf != 6u) {
     let base2 = custom_pbr_slots.slots[mat2 >> 2u][mat2 & 3u];
-    if (base2 != NO_MESH_TEX) {
+    if (cell_override_present(base2)) {
       let sc2 = custom_pbr_scale(mat2);
       let uvs2 = slot_uv(sec_c, surf, pos, n, index, uvm2.xy, mat2);
-      let lod2 = custom_pbr_lod(sc2, max(level, 0.0), 1.0);
-      let c_alb2 = textureSampleLevel(t_custom_pbr, s_mesh_tex, uvs2, i32(base2), lod2).rgb;
-      let orm2 = textureSampleLevel(t_custom_pbr, s_mesh_tex, uvs2, i32(base2 + 2u), lod2);
+      let tdim2 = mesh_word_dim(base2);
+      let lod2 = custom_pbr_lod(sc2, max(level, 0.0), 1.0, tdim2);
+      let c_alb2 = mesh_word_sample(base2, uvs2, lod2).rgb;
+      let orm2 = mesh_word_sample(base2 + 2u, uvs2, lod2);
       alb2 = clamp(c_alb2, vec3<f32>(0.02), vec3<f32>(0.98));
       rough2 = clamp(orm2.g, 0.04, 1.0);
       metallic2 = clamp(orm2.b, 0.0, 0.98);

@@ -85,7 +85,7 @@ pub fn render_gpu_linear(ctx: &GpuContext, pose: &RefPose<'_>, cfg: &GpuCompareC
     if !pose.registry.large_mesh_textures.is_empty() {
         renderer.upload_large_mesh_textures(&ctx.device, &ctx.queue, &pose.registry.large_mesh_textures);
     }
-    if !pose.registry.custom_pbr_layers.is_empty() {
+    if pose.registry.has_material_overrides() {
         renderer.upload_material_overrides(&ctx.device, &ctx.queue, pose.registry);
     }
 

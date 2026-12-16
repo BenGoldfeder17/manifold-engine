@@ -54,7 +54,9 @@ struct GpuDynamicLight {
 }
 
 struct CustomPbrSlots {
-  // per material id 0..255 (game ids 128..254 included), 4 per vec4
+  // per material id 0..255 (game ids 128..254 included), 4 per vec4; each entry is a 32-bit
+  // tex_layer word (00 = 256, 10 = 1024, 11 = 2048; NO_MESH_TEX = none); albedo = word,
+  // normal = word + 1, ORM = word + 2 in the same mesh texture array class (R46).
   slots: array<vec4<u32>, 64>,
   // rgb = linear emissive colour x strength (masked per texel by the ORM alpha), a = 1 when overridden
   emissive: array<vec4<f32>, 256>,
@@ -184,7 +186,6 @@ fn primary_surface_default(geom_n: vec3<f32>) -> PrimarySurface {
 @group(0) @binding(13) var t_g_ids: texture_2d<u32>;
 @group(0) @binding(14) var t_g_norm_mot: texture_2d<f32>;
 @group(0) @binding(15) var<storage, read> dyn_lights: array<GpuDynamicLight>;
-@group(0) @binding(16) var t_custom_pbr: texture_2d_array<f32>;
 @group(0) @binding(17) var<uniform> custom_pbr_slots: CustomPbrSlots;
 // Repeat + trilinear sampler for mesh base-colour textures (primary hits only, outside the ray walk).
 @group(0) @binding(18) var s_mesh_tex: sampler;
