@@ -5,7 +5,7 @@ import type { PageName } from '../components/ui';
 /** Facts every legal page states. Plain-English drafts; a copy lives in Desktop\Legal pages\manifoldengine.dev.md. */
 export const LEGAL_UPDATED = 'December 13, 2026';
 export const LEGAL_OPERATOR = 'Ben Goldfeder, Highland Park, Illinois';
-export const LEGAL_CONTACT = 'privacy@manifoldengine.dev';
+export const LEGAL_CONTACT = 'bengoldfeder@icloud.com';
 export { GITHUB_URL } from '../components/ui';
 
 export function ContactLink() {
