@@ -35,6 +35,7 @@ fn eval_cell_surface(
   pos: vec3<f32>,
   frame_n: vec3<f32>,
   hit_index: u32,
+  dp: PrimaryDiffs,
 ) -> CellSurfMat {
   var o: CellSurfMat;
   let s = evaluate_material(mi);
@@ -51,19 +52,26 @@ fn eval_cell_surface(
     let slot_v = custom_pbr_slots.slots[mi.mat >> 2u];
     let base_layer = slot_v[mi.mat & 3u];
     if (cell_override_present(base_layer)) {
-      // Filtered (bilinear up close, trilinear mips far away) at the level the true pixel
-      // footprint and the view angle in the hit chart ask for; the repeat sampler tiles `uvs`.
-      let sc = custom_pbr_scale(mi.mat);
+      // Physical mode samples anisotropically via analytic ray differentials (s_aniso, binding 28);
+      // stylised mode keeps isotropic trilinear LOD from the pixel footprint and view cosine.
       let uvs = slot_uv(c, surf, pos, frame_n, hit_index, mi.uv, mi.mat);
-      let tdim = mesh_word_dim(base_layer);
-      var lod = custom_pbr_lod(sc, tex_footprint, cos_view, tdim);
+      var c_alb: vec3<f32>;
+      var c_nrm_raw: vec3<f32>;
+      var c_orm4: vec4<f32>;
       if (PHYSICAL) {
-        lod = lod + log2(max(u.res_info.y, 1.0) / max(u.res_info.w, 1.0));
+        let uvg = cell_slot_uv_grads(c, surf, frame_n, hit_index, mi.mat, dp);
+        c_alb = mesh_word_sample_aniso(base_layer, uvs, uvg.ddx, uvg.ddy).rgb;
+        c_nrm_raw = mesh_word_sample_aniso(base_layer + 1u, uvs, uvg.ddx, uvg.ddy).rgb;
+        c_orm4 = mesh_word_sample_aniso(base_layer + 2u, uvs, uvg.ddx, uvg.ddy);
+      } else {
+        let sc = custom_pbr_scale(mi.mat);
+        let tdim = mesh_word_dim(base_layer);
+        let lod = custom_pbr_lod(sc, tex_footprint, cos_view, tdim);
+        c_alb = mesh_word_sample(base_layer, uvs, lod).rgb;
+        c_nrm_raw = mesh_word_sample(base_layer + 1u, uvs, lod).rgb;
+        c_orm4 = mesh_word_sample(base_layer + 2u, uvs, lod);
       }
-      let c_alb = mesh_word_sample(base_layer, uvs, lod).rgb;
-      let c_nrm_raw = mesh_word_sample(base_layer + 1u, uvs, lod).rgb;
       let c_nrm = c_nrm_raw * 2.0 - vec3<f32>(1.0);
-      let c_orm4 = mesh_word_sample(base_layer + 2u, uvs, lod);
       let c_orm = c_orm4.rgb;
       o.albedo = select(
         clamp(c_alb * mix(0.60, 1.0, c_orm.r), vec3<f32>(0.02), vec3<f32>(0.98)),
@@ -137,6 +145,7 @@ fn shade_cell_primary(h: PrimaryHit, c: Cell) -> PrimarySurface {
     let sn = smooth_floor_normal(h.cell, c, h.pos.xy);
     if (sn.w > 0.5) { frame_n = sn.xyz; smoothed = true; }
   }
+  let dp = primary_surface_diffs(h);
   var acc: CellSurfMat;
   for (var k = 0u; k < select(1u, 2u, two); k = k + 1u) {
     var mi = min_in;
@@ -145,7 +154,7 @@ fn shade_cell_primary(h: PrimaryHit, c: Cell) -> PrimarySurface {
       mi.mat = select(cell_floor_mat(c), cell_floor_blend_mat(c), k == 1u);
       wk = select(1.0 - bt, bt, k == 1u);
     }
-    let sm = eval_cell_surface(mi, m_surf, tex_fp, cos_view_o, c, h.surf, h.pos, frame_n, h.index);
+    let sm = eval_cell_surface(mi, m_surf, tex_fp, cos_view_o, c, h.surf, h.pos, frame_n, h.index, dp);
     acc.albedo = acc.albedo + sm.albedo * wk;
     acc.rough = acc.rough + sm.rough * wk;
     acc.gloss = acc.gloss + sm.gloss * wk;

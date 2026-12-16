@@ -229,6 +229,7 @@ pub fn probe_shader_source() -> String {
         include_str!("light_sky.wgsl"),
         include_str!("light_surface.wgsl"),
         include_str!("light_mesh.wgsl"),
+        include_str!("light_mesh_phys.wgsl"),
         include_str!("light_phys_brdf.wgsl"),
         include_str!("light_phys_sky.wgsl"),
         include_str!("phys_fog.wgsl"),

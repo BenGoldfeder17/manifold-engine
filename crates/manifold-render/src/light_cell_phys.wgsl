@@ -75,6 +75,48 @@ fn phys_override_bump(
   return vec3<f32>(dot(ns, lt), dot(ns, lb), dot(ns, n));
 }
 
+// Derivative of `slot_uv` along a hit-chart surface displacement `dv` (pre-scaled by ANISO_LOD_BIAS_SCALE).
+fn cell_slot_uv_grad_one(
+  c: Cell,
+  surf: u32,
+  n: vec3<f32>,
+  hit_index: u32,
+  m: u32,
+  dv: vec3<f32>,
+) -> vec2<f32> {
+  let world_uv = custom_pbr_slots.params2[m].x > 0.0;
+  var dbase: vec2<f32>;
+  if (surf == SURF_FLOOR || surf == SURF_CEIL) {
+    dbase = select(dv.xy, uv_d4(cell_uv_code(c), dv.xy), world_uv);
+  } else if (surf == SURF_WALL || surf == SURF_EXIT_PANEL || surf == SURF_RISER || surf == SURF_SOFFIT) {
+    let e = min(hit_index, 3u);
+    // uv_d4 is orthogonal, so dot(uv_d4(code, dv.xy), uv_d4(code, edge_t(e))) == dot(dv.xy, edge_t(e)).
+    let du_w = dot(dv.xy, edge_t(e));
+    let dv_w = select(dv.z - dot(c.floor.yz, dv.xy), dv.z, world_uv);
+    dbase = vec2<f32>(du_w, dv_w);
+  } else {
+    let du_b = select(dv.x + dv.y, dv.y, abs(n.x) > 0.5);
+    dbase = vec2<f32>(du_b, dv.z);
+  }
+  let scale = max(custom_pbr_slots.params[m].x, 1.0e-3);
+  return (dbase * slot_upright_signs(surf, n, m)) * (ANISO_LOD_BIAS_SCALE / scale);
+}
+
+// Analytic UV gradients of override slot `m` from hit-chart surface differentials `(dp.dx, dp.dy)`.
+fn cell_slot_uv_grads(
+  c: Cell,
+  surf: u32,
+  n: vec3<f32>,
+  hit_index: u32,
+  m: u32,
+  dp: PrimaryDiffs,
+) -> UvGrads {
+  return UvGrads(
+    cell_slot_uv_grad_one(c, surf, n, hit_index, m, dp.dx),
+    cell_slot_uv_grad_one(c, surf, n, hit_index, m, dp.dy),
+  );
+}
+
 // Largest floor-height mismatch at a shared edge's midpoint (cells) that still counts as one
 // continuous floor; a step (riser) above it is never smoothed across.
 const SMOOTH_FLOOR_MAX_STEP: f32 = 0.02;

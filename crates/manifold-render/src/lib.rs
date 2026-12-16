@@ -838,7 +838,8 @@ pub struct Renderer {
     denoise: denoise::DenoiseModule,
     exposure: exposure::Exposure,
     bloom: bloom::Bloom,
-    default_filtering_sampler: wgpu::Sampler,
+    /// Repeat + trilinear + 16x anisotropic sampler for physical primary surface sampling (binding 28).
+    aniso_sampler: wgpu::Sampler,
     default_texture_view: wgpu::TextureView,
     mesh_prev_buf: wgpu::Buffer,
     mesh_prev_cap: usize,
@@ -1095,13 +1096,14 @@ impl Renderer {
         let denoise = denoise::DenoiseModule::new(device, queue);
         let exposure = exposure::Exposure::new(device, queue);
         let bloom = bloom::Bloom::new_legacy(bloom_pipe);
-        let default_filtering_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("manifold-default-filtering-sampler"),
+        let aniso_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("manifold-aniso-sampler"),
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             address_mode_u: wgpu::AddressMode::Repeat,
             address_mode_v: wgpu::AddressMode::Repeat,
+            anisotropy_clamp: 16,
             ..Default::default()
         });
         let default_texture_view = upload_rgba_tex(device, queue, "manifold-default-texture", 1, 1, &[0u8; 4]);
@@ -1185,7 +1187,7 @@ impl Renderer {
             denoise,
             exposure,
             bloom,
-            default_filtering_sampler,
+            aniso_sampler,
             default_texture_view,
             mesh_prev_buf,
             mesh_prev_cap: 1,
@@ -4774,15 +4776,22 @@ mod tests {
         for physical in [false, true] {
             let mut src = format!("const PHYSICAL: bool = {physical};\n");
             src.push_str(&manifold_core::wgsl::prelude());
-            for part in [
-                include_str!("march.wgsl"),
-                include_str!("shade_common.wgsl"),
-                include_str!("light_decl.wgsl"),
+            let mut parts: Vec<&str> = vec![include_str!("march.wgsl"), include_str!("shade_common.wgsl")];
+            if physical {
+                parts.push(include_str!("env.wgsl"));
+            }
+            parts.push(include_str!("light_decl.wgsl"));
+            if physical {
+                parts.push(include_str!("light_phys.wgsl"));
+            }
+            parts.extend([
                 include_str!("light_surface.wgsl"),
                 include_str!("light_mesh.wgsl"),
+                if physical { include_str!("light_mesh_phys.wgsl") } else { include_str!("light_mesh_styl.wgsl") },
                 include_str!("light_brdf.wgsl"),
                 include_str!("light_sky.wgsl"),
-            ] {
+            ]);
+            for part in parts {
                 src.push('\n');
                 src.push_str(part);
             }

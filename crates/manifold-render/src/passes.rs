@@ -216,7 +216,7 @@ impl Renderer {
                 env_map: self.environment.view(),
                 env_sampler: self.environment.sampler(),
                 light_profiles: self.light_profiles.buffer(),
-                aniso_sampler: &self.default_filtering_sampler,
+                aniso_sampler: &self.aniso_sampler,
                 cell_runs: self.cell_runs.view(),
                 splat: &self.default_texture_view,
             };
@@ -718,10 +718,7 @@ impl Renderer {
                     resource: wgpu::BindingResource::TextureView(self.probes.atlas_view()),
                 },
                 wgpu::BindGroupEntry { binding: 27, resource: self.light_profiles.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry {
-                    binding: 28,
-                    resource: wgpu::BindingResource::Sampler(&self.default_filtering_sampler),
-                },
+                wgpu::BindGroupEntry { binding: 28, resource: wgpu::BindingResource::Sampler(&self.aniso_sampler) },
                 wgpu::BindGroupEntry {
                     binding: 29,
                     resource: wgpu::BindingResource::TextureView(self.cell_runs.view()),

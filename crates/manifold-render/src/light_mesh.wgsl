@@ -221,19 +221,30 @@ fn shade_mesh_pbr(
 ) -> PrimarySurface {
   var ps = primary_surface_default(h.geom_n);
 
-  // 1. UV, view angle, and 1-texel base LOD with upscaling bias (`render_h / output_h`).
+  // 1. UV, analytic differentials (physical), or 1-texel base LOD with upscaling bias (stylised).
   let uv = mesh_tri_uv(tri, bary.x, bary.y);
-  let d_hit = dir_in_hit_chart(h.primary_dir, h.rot_code, h.view_flip);
-  let cos_view = abs(dot(h.geom_n, normalize(d_hit)));
-  let lod1 = mesh_tex_lod(inst, tri, 1.0, h.tex_footprint, cos_view)
-    + log2(max(u.res_info.y, 1.0) / max(u.res_info.w, 1.0));
+  var uvg = UvGrads(vec2<f32>(0.0), vec2<f32>(0.0));
+  var lod1 = 0.0;
+  if (PHYSICAL) {
+    let dp = primary_surface_diffs(h);
+    uvg = mesh_uv_grads(inst, tri, dp);
+  } else {
+    let d_hit = dir_in_hit_chart(h.primary_dir, h.rot_code, h.view_flip);
+    let cos_view = abs(dot(h.geom_n, normalize(d_hit)));
+    lod1 = mesh_tex_lod(inst, tri, 1.0, h.tex_footprint, cos_view)
+      + log2(max(u.res_info.y, 1.0) / max(u.res_info.w, 1.0));
+  }
 
   // 2. Base colour (sRGB-encoded; decoded once in resolve).
   var col = unpack_rgba8_wgsl(tri.rgba).rgb;
   let has_base = mesh_word_present(tri.tex_layer);
   if (has_base) {
-    let lod = lod1 + log2(mesh_word_dim(tri.tex_layer));
-    col = col * mesh_word_sample(tri.tex_layer, uv, lod).rgb;
+    if (PHYSICAL) {
+      col = col * mesh_word_sample_aniso(tri.tex_layer, uv, uvg.ddx, uvg.ddy).rgb;
+    } else {
+      let lod = lod1 + log2(mesh_word_dim(tri.tex_layer));
+      col = col * mesh_word_sample(tri.tex_layer, uv, lod).rgb;
+    }
   }
   var albedo = clamp(col, vec3<f32>(0.0), vec3<f32>(1.0));
 
@@ -247,8 +258,13 @@ fn shade_mesh_pbr(
 
   // 4. ORM map (r = occlusion, g = roughness, b = metallic).
   if (id != 0u && mesh_word_present(m.layers.z)) {
-    let lod = lod1 + log2(mesh_word_dim(m.layers.z));
-    let orm = mesh_word_sample(m.layers.z, uv, lod);
+    var orm: vec4<f32>;
+    if (PHYSICAL) {
+      orm = mesh_word_sample_aniso(m.layers.z, uv, uvg.ddx, uvg.ddy);
+    } else {
+      let lod = lod1 + log2(mesh_word_dim(m.layers.z));
+      orm = mesh_word_sample(m.layers.z, uv, lod);
+    }
     rough = rough * orm.g;
     metal = metal * orm.b;
     ps.occlusion = mix(1.0, orm.r, m.params.z);
@@ -259,8 +275,13 @@ fn shade_mesh_pbr(
   if (id != 0u && mesh_word_present(m.layers.y)) {
     let frame = mesh_tangent_frame(inst, tri, bary, h.geom_n);
     if (frame.ok) {
-      let lod = lod1 + log2(mesh_word_dim(m.layers.y));
-      let s = mesh_word_sample(m.layers.y, uv, lod);
+      var s: vec4<f32>;
+      if (PHYSICAL) {
+        s = mesh_word_sample_aniso(m.layers.y, uv, uvg.ddx, uvg.ddy);
+      } else {
+        let lod = lod1 + log2(mesh_word_dim(m.layers.y));
+        s = mesh_word_sample(m.layers.y, uv, lod);
+      }
       var xy = (s.xy * 2.0 - vec2<f32>(1.0)) * m.emissive.w;
       if ((m.flags.x & MESH_MAT_NORMAL_GREEN_DOWN) != 0u) {
         xy.y = -xy.y;
@@ -311,8 +332,14 @@ fn shade_mesh_pbr(
   if (id != 0u) {
     var e = m.emissive.rgb;
     if (mesh_word_present(m.layers.w)) {
-      let lod = lod1 + log2(mesh_word_dim(m.layers.w));
-      e = e * srgb_to_lin(mesh_word_sample(m.layers.w, uv, lod).rgb);
+      var em_tex: vec3<f32>;
+      if (PHYSICAL) {
+        em_tex = mesh_word_sample_aniso(m.layers.w, uv, uvg.ddx, uvg.ddy).rgb;
+      } else {
+        let lod = lod1 + log2(mesh_word_dim(m.layers.w));
+        em_tex = mesh_word_sample(m.layers.w, uv, lod).rgb;
+      }
+      e = e * srgb_to_lin(em_tex);
     }
     if (PHYSICAL) {
       var emit_nits = e * STYL_TO_NITS;
