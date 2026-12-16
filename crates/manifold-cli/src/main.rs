@@ -23,10 +23,10 @@ use manifold_gameplay::{GameEvent, GameSession, LevelManager, PlayerInput, ViewM
 use manifold_procgen::{ComposeConfig, LevelArchetype, compose_level};
 use manifold_render::fixtures::{ALL_FIXTURES, Fixture, FixtureId};
 use manifold_render::{
-    BackendPreference, DebugView, FrameScene, MsStats, PARITY_RANGE, ParityMeshes, QualityPreset, RayQuality,
-    RenderConfig, Renderer, ShadingModel, UpscaleMode, WALK_COST_JOBS, WalkCostReport, create_headless_context,
-    enumerate_adapters, fixtures, render_cpu_preview_png, render_unfolded_map_png, summarize_pass_timings,
-    walk_cost_job_name,
+    BackendPreference, DebugView, FrameScene, MsStats, PARITY_RANGE, PHYSICAL_PRIMARY_RANGE, ParityMeshes,
+    QualityPreset, RayQuality, RenderConfig, Renderer, ShadingModel, UpscaleMode, WALK_COST_JOBS, WalkCostReport,
+    create_headless_context, enumerate_adapters, fixtures, render_cpu_preview_png, render_unfolded_map_png,
+    summarize_pass_timings, walk_cost_job_name,
 };
 use manifold_ui::{UiController, UiLevelItem, UiScreen, UiSettingsSnapshot};
 use serde::{Deserialize, Serialize};
@@ -961,6 +961,7 @@ fn cmd_agree(args: &[String]) -> Result<(), String> {
                 renderer.prepare_physical(&ctx.device, ctx.adapter.get_downlevel_capabilities().flags)?;
             }
             println!("agree: scene {}, shading {}", id.name(), shading.name());
+            let parity_range = if shading == ShadingModel::Physical { PHYSICAL_PRIMARY_RANGE } else { PARITY_RANGE };
             let rep = if with_meshes {
                 fixtures::upload_fixture(&ctx, &mut renderer, &f);
                 let meshes = ParityMeshes {
@@ -974,7 +975,7 @@ fn cmd_agree(args: &[String]) -> Result<(), String> {
                     &f.world,
                     f.camera,
                     &meshes,
-                    PARITY_RANGE,
+                    parity_range,
                 );
                 print_agree_mesh_report(
                     &ctx,
@@ -1025,6 +1026,7 @@ fn cmd_agree(args: &[String]) -> Result<(), String> {
 
     println!("agree: scene world, shading {}", shading.name());
     let cam = session.player.camera(&session.world);
+    let parity_range = if shading == ShadingModel::Physical { PHYSICAL_PRIMARY_RANGE } else { PARITY_RANGE };
     let rep = if with_meshes {
         let _ = renderer.upload_mesh_assets(&ctx.device, &ctx.queue, &session.assets);
         let (frame, _sprites) = session.build_visual_entities();
@@ -1039,7 +1041,7 @@ fn cmd_agree(args: &[String]) -> Result<(), String> {
             &session.world,
             cam,
             &meshes,
-            PARITY_RANGE,
+            parity_range,
         );
         print_agree_mesh_report(
             &ctx,

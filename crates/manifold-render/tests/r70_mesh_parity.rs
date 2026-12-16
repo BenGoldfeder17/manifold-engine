@@ -11,8 +11,9 @@ use manifold_core::view::Camera;
 use manifold_core::world::{EdgeKind, LevelMeta, Pose, World};
 use manifold_render::{
     BackendPreference, CpuPrimaryHit, GBufferSample, PARITY_DISTANCE_TOLERANCE, PARITY_MAX_STEPS, PARITY_RANGE,
-    ParityMeshes, ParityMismatchKind, ParityMismatches, RenderConfig, Renderer, UpscaleMode, create_headless_context,
-    gbuffer_shader_source, mesh_parity_mismatch, trace_primary_with_mesh_layers, trace_primary_with_meshes,
+    PHYSICAL_MAX_RAY_STEPS, PHYSICAL_PRIMARY_RANGE, ParityMeshes, ParityMismatchKind, ParityMismatches, RenderConfig,
+    Renderer, ShadingModel, UpscaleMode, create_headless_context, gbuffer_shader_source, gbuffer_shader_source_for,
+    mesh_parity_mismatch, trace_primary_with_mesh_layers, trace_primary_with_meshes,
 };
 
 fn box_asset(id: &str, half: f32, height: f32, color: [f32; 4]) -> MeshAsset {
@@ -102,8 +103,16 @@ fn parity_limits_match_the_shaders() {
     let src = gbuffer_shader_source();
     let step_decl = format!("const MAX_RAY_STEPS: i32 = {PARITY_MAX_STEPS};");
     assert!(src.contains(&step_decl), "gbuffer shader source missing `{step_decl}`");
-    assert!(src.contains("let t_max = 60.0;"), "gbuffer shader source missing `let t_max = 60.0;`");
+    assert!(
+        src.contains("let t_max = select(60.0, select(160.0, env.ranges.x, env.ranges.x > 0.0), PHYSICAL);"),
+        "gbuffer shader source missing physical/stylised t_max declaration"
+    );
     assert_eq!(PARITY_RANGE, 60.0);
+
+    let phys_src = gbuffer_shader_source_for(ShadingModel::Physical);
+    let phys_step_decl = format!("const GBUFFER_PHYS_MAX_RAY_STEPS: u32 = {PHYSICAL_MAX_RAY_STEPS}u;");
+    assert!(phys_src.contains(&phys_step_decl), "physical gbuffer shader source missing `{phys_step_decl}`");
+    assert_eq!(PHYSICAL_PRIMARY_RANGE, 160.0);
 }
 
 #[test]

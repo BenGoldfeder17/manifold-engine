@@ -175,6 +175,11 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
   var back_n = vec3<f32>(0.0);
   var portal_steps = 0u;
 
+  let inst_count = u.counts.w;
+  let cell_count = u.counts.y;
+  let t_max = select(60.0, select(160.0, env.ranges.x, env.ranges.x > 0.0), PHYSICAL);
+  let max_steps = select(u32(MAX_RAY_STEPS), GBUFFER_PHYS_MAX_RAY_STEPS, PHYSICAL);
+
   var hit_surf = SURF_MISS;
   var hit_cell = cell;
   var hit_pos = o;
@@ -182,7 +187,7 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
   var hit_index = 255u;
   var hit_part = 0u;
   var hit_extra = 0u;
-  var hit_t = 60.0;
+  var hit_t = t_max;
 
   // Single state-machine loop driving BOTH portal cell marching and stackless 3D mesh BVH traversal!
   var state = WALK_CELL;
@@ -193,10 +198,6 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
   var local_o = vec3<f32>(0.0);
   var local_d = vec3<f32>(0.0, 0.0, 1.0);
 
-  let inst_count = u.counts.w;
-  let cell_count = u.counts.y;
-  let t_max = 60.0;
-
   // View models first: the camera cell's INST_FLAG_VIEWMODEL instances (the head of its run)
   // are scanned out to VIEW_MODEL_REACH ignoring the world, by the same cell, scan and BVH
   // states. A hit there is final (drawn over walls); otherwise the camera cell is walked again
@@ -206,7 +207,7 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
 
   var walk_cost_iters = 0u;
   var walk_cost_mesh = 0u;
-  for (var iter: i32 = 0; iter < 384; iter = iter + 1) {
+  for (var iter: i32 = 0; iter < select(384, GBUFFER_PHYS_LOOP_BOUND, PHYSICAL); iter = iter + 1) {
     if (cell >= cell_count) {
       break;
     }
@@ -235,7 +236,7 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
         hit_n = cur_step.n;
         hit_index = cur_step.index;
         hit_part = cur_step.part;
-        hit_extra = portal_steps & 0xFFu;
+        hit_extra = select(portal_steps & 0xFFu, min(portal_steps, 0x7FFFFu), PHYSICAL);
         hit_t = t_total;
         break;
       }
@@ -346,7 +347,7 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
       break;
     }
 
-    if (cur_step.t_exit >= BIG_T * 0.5 || t_total + cur_step.t_exit > t_max || portal_steps >= u32(MAX_RAY_STEPS)) {
+    if (cur_step.t_exit >= BIG_T * 0.5 || t_total + cur_step.t_exit > t_max || portal_steps >= max_steps) {
       break;
     }
 
@@ -384,6 +385,25 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
     state = WALK_CELL;
   }
 
+  // Physical run-out rule (R50a): a rising ray that runs out of range or steps inside an open-sky
+  // cell becomes SURF_SKY at the current cell and distance; every other run-out becomes far-field
+  // SURF_MISS at the current cell and t_max.
+  if (PHYSICAL && hit_surf == SURF_MISS && cell < cell_count) {
+    let c_end = cells[cell];
+    let open_sky_cell = cell_ceil_mat(c_end) == MAT_SKY || (cell_flags(c_end) & FLAG_OPEN_BOUNDARY) != 0u;
+    if (d.z >= 0.0 && open_sky_cell) {
+      hit_surf = SURF_SKY;
+      hit_cell = cell;
+      hit_pos = o;
+      hit_n = vec3<f32>(0.0, 0.0, -1.0);
+      hit_t = t_total;
+    } else {
+      hit_cell = cell;
+      hit_pos = o;
+      hit_t = t_max;
+    }
+  }
+
   // Motion of the hit (see hit_motion).
   let mesh_hit = hit_surf == SURF_MESH;
   let mv = hit_motion(
@@ -402,8 +422,9 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
   else if (rot_vec.x < -0.5) { rot_code = 2u; }
   else if (rot_vec.y < -0.5) { rot_code = 3u; }
 
+  let packed_steps = select(portal_steps & 0x3Fu, min(portal_steps, 0x3Fu), PHYSICAL);
   let packed_x = (hit_cell & 0xFFFFu)
-    | ((portal_steps & 0x3Fu) << 16u)
+    | (packed_steps << 16u)
     | ((rot_code & 3u) << 22u)
     | ((hit_part & 0xFFu) << 24u);
 

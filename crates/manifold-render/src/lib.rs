@@ -50,7 +50,10 @@ mod timing;
 mod walk_cost;
 
 pub use debug_cpu::{CpuPrimaryHit, trace_primary_with_meshes};
-pub use debug_cpu::{PARITY_MAX_STEPS, PARITY_RANGE, trace_primary_with_mesh_layers};
+pub use debug_cpu::{
+    PARITY_MAX_STEPS, PARITY_RANGE, PHYSICAL_PARITY_MAX_STEPS, PHYSICAL_PARITY_RANGE, trace_primary_with_mesh_layers,
+    trace_primary_with_mesh_layers_physical,
+};
 pub use mesh_upload::{MeshUploadStats, mesh_buffer_capacity};
 pub use readback::{GBufferReadback, GBufferSample, ResolvedReadback};
 pub use timing::{
@@ -67,8 +70,8 @@ pub use device::{
 };
 pub use device::{GPU_TIMESTAMPS_ENV, OPTIONAL_FEATURES, features_to_request, required_features};
 pub use env::{
-    DEFAULT_PHYSICAL_EV100, EV100_UNITY, EnvUniforms, STYL_TO_NITS, ev100_to_exposure, gradient_sky_sh,
-    sun_disc_radiance,
+    DEFAULT_PHYSICAL_EV100, EV100_UNITY, EnvUniforms, PHYSICAL_MAX_RAY_STEPS, PHYSICAL_PRIMARY_RANGE, STYL_TO_NITS,
+    ev100_to_exposure, gradient_sky_sh, sun_disc_radiance,
 };
 pub use env_map::{
     EnvironmentMap, ExtractedSun, GRADIENT_SKY_NITS_PER_LUX, PreparedEnvironment, load_environment_hdr,
@@ -93,8 +96,8 @@ pub use shading::{pack_aux_alpha, pack_diff_alpha, unpack_aux_alpha, unpack_diff
 #[doc(hidden)]
 pub use walk_cost::decode_walk_cost_pixel;
 pub use walk_cost::{
-    GBUFFER_LOOP_BOUND, PHYSICAL_LIGHT_LOOP_BOUND, STYLISED_LIGHT_LOOP_BOUND, WALK_COST_JOBS, WalkCostPixel,
-    WalkCostPixels, WalkCostReport, walk_cost_job_name,
+    GBUFFER_LOOP_BOUND, PHYSICAL_GBUFFER_LOOP_BOUND, PHYSICAL_LIGHT_LOOP_BOUND, STYLISED_LIGHT_LOOP_BOUND,
+    WALK_COST_JOBS, WalkCostPixel, WalkCostPixels, WalkCostReport, walk_cost_job_name,
 };
 
 use bytemuck::{Pod, Zeroable};
@@ -104,7 +107,7 @@ use manifold_assets::{
     AtlasRect, GpuBvhNode, GpuMeshInst, GpuMeshTri, MESH_TEX_SIZE, MeshGpuFrame, decal_atlas, decor_atlas, sprite_atlas,
 };
 use manifold_core::gpu::GpuCell;
-use manifold_core::march::{Surf, march};
+use manifold_core::march::{Surf, march, march_physical};
 use manifold_core::view::{Camera, GpuSprite, HudState, MAX_SPRITES, PostEffectsState, SpriteInst};
 use manifold_core::view::{MAX_DECALS_PER_CELL, MAX_PLACED_DECALS, PlacedDecal};
 use manifold_core::world::{SkySettings, World};
@@ -2423,6 +2426,7 @@ impl Renderer {
         world: &World,
         camera: Camera,
     ) -> ParityReport {
+        let phys = self.config.shading == ShadingModel::Physical && self.physical.is_some();
         let saved_mode = self.config.upscale_mode;
         let saved_dbg = self.config.debug_view;
         self.config.upscale_mode = UpscaleMode::Bilinear;
@@ -2509,7 +2513,11 @@ impl Renderer {
             for px in 0..rw {
                 let nx = ((px as f32 + 0.5) / rw as f32) * 2.0 - 1.0;
                 let dir = camera.ray(nx, ny, aspect);
-                let cpu_hit = march(world, camera.cell, camera.pos, dir, PARITY_RANGE, PARITY_MAX_STEPS);
+                let cpu_hit = if phys {
+                    march_physical(world, camera.cell, camera.pos, dir, PHYSICAL_PRIMARY_RANGE, PHYSICAL_MAX_RAY_STEPS)
+                } else {
+                    march(world, camera.cell, camera.pos, dir, PARITY_RANGE, PARITY_MAX_STEPS)
+                };
 
                 let p_off = (px * 16) as usize;
                 let gpu_t = f32::from_le_bytes(p_row[p_off + 12..p_off + 16].try_into().unwrap());
@@ -2521,19 +2529,23 @@ impl Renderer {
 
                 let cpu_surf = surf_to_gpu_id(cpu_hit.surf);
                 total += 1;
-                let dt = (gpu_t - cpu_hit.t).abs();
-                if gpu_surf == cpu_surf && gpu_cell == cpu_hit.cell && dt < PARITY_DISTANCE_TOLERANCE {
+                if gpu_surf == GBufferSample::SURF_MISS && cpu_surf == GBufferSample::SURF_MISS {
                     exact_matches += 1;
-                    max_dist_diff = max_dist_diff.max(dt);
                 } else {
-                    let kind = if gpu_surf != cpu_surf {
-                        ParityMismatchKind::Surface
-                    } else if gpu_cell != cpu_hit.cell {
-                        ParityMismatchKind::Cell
+                    let dt = (gpu_t - cpu_hit.t).abs();
+                    if gpu_surf == cpu_surf && gpu_cell == (cpu_hit.cell & 0xFFFF) && dt < PARITY_DISTANCE_TOLERANCE {
+                        exact_matches += 1;
+                        max_dist_diff = max_dist_diff.max(dt);
                     } else {
-                        ParityMismatchKind::Distance
-                    };
-                    mismatches.add(kind, gpu_surf == GBufferSample::SURF_MISS);
+                        let kind = if gpu_surf != cpu_surf {
+                            ParityMismatchKind::Surface
+                        } else if gpu_cell != (cpu_hit.cell & 0xFFFF) {
+                            ParityMismatchKind::Cell
+                        } else {
+                            ParityMismatchKind::Distance
+                        };
+                        mismatches.add(kind, gpu_surf == GBufferSample::SURF_MISS);
+                    }
                 }
             }
         }
@@ -2571,6 +2583,7 @@ impl Renderer {
         meshes: &ParityMeshes<'_, L>,
         range: f32,
     ) -> ParityReport {
+        let phys = self.config.shading == ShadingModel::Physical && self.physical.is_some();
         let saved_mode = self.config.upscale_mode;
         let saved_dbg = self.config.debug_view;
         let saved_cutout_override = self.instances.override_level;
@@ -2603,16 +2616,29 @@ impl Renderer {
             for px in 0..rw {
                 let nx = ((px as f32 + 0.5) / rw as f32) * 2.0 - 1.0;
                 let dir = camera.ray(nx, ny, aspect);
-                let cpu = trace_primary_with_mesh_layers(
-                    world,
-                    meshes.frame,
-                    meshes.textures,
-                    meshes.large_textures,
-                    camera.cell,
-                    camera.pos,
-                    dir,
-                    range,
-                );
+                let cpu = if phys {
+                    trace_primary_with_mesh_layers_physical(
+                        world,
+                        meshes.frame,
+                        meshes.textures,
+                        meshes.large_textures,
+                        camera.cell,
+                        camera.pos,
+                        dir,
+                        range,
+                    )
+                } else {
+                    trace_primary_with_mesh_layers(
+                        world,
+                        meshes.frame,
+                        meshes.textures,
+                        meshes.large_textures,
+                        camera.cell,
+                        camera.pos,
+                        dir,
+                        range,
+                    )
+                };
                 let gpu = g.at(px, py);
                 total += 1;
                 match mesh_parity_mismatch(&cpu, gpu, &g.instances, meshes.frame) {

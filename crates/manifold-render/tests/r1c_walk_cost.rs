@@ -14,9 +14,9 @@ use manifold_render::test_support::{
     gpu_context_or_skip, physical_context_or_skip, read_resolved_linear, renderer_for,
 };
 use manifold_render::{
-    DebugView, FrameScene, GBUFFER_LOOP_BOUND, PHYSICAL_LIGHT_LOOP_BOUND, QualityPreset, RayQuality, RenderConfig,
-    STYLISED_LIGHT_LOOP_BOUND, ShadingModel, UpscaleMode, WALK_COST_JOBS, WalkCostPixel, WalkCostPixels,
-    WalkCostReport, decode_walk_cost_pixel, gbuffer_shader_source_for, gbuffer_shader_source_with,
+    DebugView, FrameScene, GBUFFER_LOOP_BOUND, PHYSICAL_GBUFFER_LOOP_BOUND, PHYSICAL_LIGHT_LOOP_BOUND, QualityPreset,
+    RayQuality, RenderConfig, STYLISED_LIGHT_LOOP_BOUND, ShadingModel, UpscaleMode, WALK_COST_JOBS, WalkCostPixel,
+    WalkCostPixels, WalkCostReport, decode_walk_cost_pixel, gbuffer_shader_source_for, gbuffer_shader_source_with,
     light_shader_source_for, light_shader_source_with, probe_shader_source, resolve_shader_source_for,
 };
 use serde::Deserialize;
@@ -182,8 +182,13 @@ fn walk_cost_modules_validate() {
 
     let gbuf = gbuffer_shader_source_for(ShadingModel::Stylised);
     assert!(
-        gbuf.contains(&format!("iter < {GBUFFER_LOOP_BOUND}")),
+        gbuf.contains(&format!("select({GBUFFER_LOOP_BOUND}, GBUFFER_PHYS_LOOP_BOUND, PHYSICAL)")),
         "gbuffer loop bound mismatch against GBUFFER_LOOP_BOUND"
+    );
+    let gbuf_phys = gbuffer_shader_source_for(ShadingModel::Physical);
+    assert!(
+        gbuf_phys.contains(&format!("const GBUFFER_PHYS_LOOP_BOUND: i32 = {PHYSICAL_GBUFFER_LOOP_BOUND};")),
+        "physical gbuffer loop bound mismatch against PHYSICAL_GBUFFER_LOOP_BOUND"
     );
     let light = light_shader_source_for(ShadingModel::Stylised);
     assert!(
