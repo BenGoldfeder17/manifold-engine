@@ -41,6 +41,7 @@ mod passes;
 #[doc(hidden)]
 pub mod probes;
 mod readback;
+pub mod realism_demo;
 pub mod reference;
 pub mod shading;
 mod surface_params;
