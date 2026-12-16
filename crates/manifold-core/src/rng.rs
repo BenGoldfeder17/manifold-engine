@@ -2,6 +2,9 @@
 //!
 //! Manifold avoids OS/thread-dependent `rand` in world generation so identical seeds produce
 //! bit-identical Euclidean and Non-Euclidean worlds on Windows, Linux, and Apple Silicon.
+//! The exceptions are [`Rng::normal`], [`Rng::normal_with`] and [`Rng::exponential`]: they call
+//! the host's `ln` / `cos`, so their values repeat on one machine but may differ in the last bit
+//! between operating systems (the generator state they leave behind is identical everywhere).
 
 /// Deterministic 64-bit SplitMix64 PRNG.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,6 +72,35 @@ impl Rng {
             let j = self.below(i + 1);
             slice.swap(i, j);
         }
+    }
+
+    /// Standard normal draw (mean 0, standard deviation 1) by the Box-Muller transform. Always
+    /// finite (magnitude at most about 5.8) and always consumes exactly two [`Rng::next_u32`]
+    /// draws, so replays stay in step. Uses the host's `ln` / `cos`: repeatable on one machine,
+    /// not promised bit-identical across operating systems.
+    pub fn normal(&mut self) -> f32 {
+        // `1 - f32()` lies in `(0, 1]`, so the logarithm is finite.
+        let u1 = 1.0 - self.f32();
+        let u2 = self.f32();
+        (-2.0 * u1.ln()).sqrt() * (std::f32::consts::TAU * u2).cos()
+    }
+
+    /// Normal draw with the given `mean` and `std_dev` (two draws, see [`Rng::normal`]).
+    pub fn normal_with(&mut self, mean: f32, std_dev: f32) -> f32 {
+        mean + std_dev * self.normal()
+    }
+
+    /// Exponential draw with rate `lambda` (mean `1 / lambda`), e.g. the wait until the next event
+    /// of a process that fires `lambda` times per second. Never negative, always finite (at most
+    /// about `16.6 / lambda`), and always consumes exactly one [`Rng::next_u32`] draw. Returns
+    /// `0.0` when `lambda` is not finite and positive. Uses the host's `ln` (see [`Rng::normal`]).
+    pub fn exponential(&mut self, lambda: f32) -> f32 {
+        let u = 1.0 - self.f32();
+        if !(lambda.is_finite() && lambda > 0.0) {
+            return 0.0;
+        }
+        let x = -u.ln() / lambda;
+        if x.is_finite() { x.max(0.0) } else { 0.0 }
     }
 }
 
