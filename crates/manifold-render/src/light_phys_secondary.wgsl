@@ -13,7 +13,7 @@ fn dir_root_to_chart(d: vec3<f32>, code: u32, walk_mirrored: bool) -> vec3<f32> 
 }
 
 const SUN_RAY_EPS: f32 = 0.005;
-const SUN_CAP_BVH: u32 = 48u;
+const SUN_CAP_BVH: u32 = 192u;
 
 fn sun_enabled() -> bool {
   return (env.flags.y & 4u) != 0u && env.sun_radiance.w > 0.0;
@@ -43,7 +43,9 @@ fn sun_runout_lit(cell: u32) -> bool {
 }
 
 fn sun_cap(cell: u32, pos: vec3<f32>, d: vec3<f32>) -> u32 {
-  let per_cell = select(1u, 2u, (u.counts.w > 0u));
+  let has_meshes = u.counts.w > 0u;
+  let bvh_base = select(16u, SUN_CAP_BVH, has_meshes);
+  let per_cell = select(1u, 4u, has_meshes);
   let reach = env.ranges.z;
   var h = reach * d.z;
   if (cell < u.counts.y) {
@@ -54,7 +56,7 @@ fn sun_cap(cell: u32, pos: vec3<f32>, d: vec3<f32>) -> u32 {
   }
   let run = min(h / max(d.z, 1.0e-3), reach);
   let crossed = u32(ceil(run * (abs(d.x) + abs(d.y)))) + 1u;
-  return min(CAP_SUN, SUN_CAP_BVH + per_cell * crossed);
+  return min(CAP_SUN, bvh_base + per_cell * crossed);
 }
 
 // 1 = lit, 0 = shadow, -1 = keep walking (portal crossing).
@@ -336,7 +338,8 @@ fn shade_secondary(hit: PendingHit, light: LocalLightSample, light_vis: f32, exc
   } else if (hit.surf == SURF_SPRITE) {
     surf = SecondarySurface(vec3<f32>(SECONDARY_SPRITE_ALBEDO), 0.9, vec3<f32>(0.0), 0.0);
   } else {
-    let ss = cell_surface_sample(hit.cell, hit.surf, hit.pos, hit.n, hit.index, cone);
+    let sample_level = select(cone, -1.0, (hit.mirrored & PENDING_FLAG_DIFFUSE_GI) != 0u);
+    let ss = cell_surface_sample(hit.cell, hit.surf, hit.pos, hit.n, hit.index, sample_level);
     surf = SecondarySurface(ss.albedo, ss.rough, ss.emission, ss.metallic);
   }
 
@@ -358,8 +361,15 @@ fn shade_secondary(hit: PendingHit, light: LocalLightSample, light_vis: f32, exc
     }
   }
 
-  let em_mul = select(1.0, 0.0, exclude_emitters && hit_is_sampled_emitter(hit));
-  let rad = rho * (irr / PI) + surf.emission * em_mul;
-  let openness = fog_openness(hit.cell, hit.cell);
-  return scrub_nonfinite_pos(fog_apply(rad, dir_root, hit.t, cam_z, openness));
+  var rad = rho * (irr / PI);
+  if (surf.emission.x > 0.0 || surf.emission.y > 0.0 || surf.emission.z > 0.0) {
+    if (!exclude_emitters || !hit_is_sampled_emitter(hit)) {
+      rad = rad + surf.emission;
+    }
+  }
+  if (env.fog.w > 0.0) {
+    let openness = fog_cell_open(hit.cell);
+    rad = fog_apply(rad, dir_root, hit.t, cam_z, openness);
+  }
+  return scrub_nonfinite_pos(rad);
 }

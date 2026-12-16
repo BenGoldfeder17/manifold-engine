@@ -147,12 +147,12 @@ const JOB_TRANSMIT: u32 = 8u;
 const JOB_SUN_B: u32 = 9u;
 const JOB_NONE: u32 = 0xFFFFFFFFu;
 
-const CAP_SUN: u32 = 360u;
+const CAP_SUN: u32 = 312u;
 const CAP_LIGHT: u32 = 64u;
-const CAP_REFL: u32 = 128u;
-const CAP_SLOT_B: u32 = 96u;
+const CAP_REFL: u32 = 144u;
+const CAP_SLOT_B: u32 = 128u;
 const CAP_SLOT_SUN: u32 = 160u;
-const PHYS_LOOP_BOUND: i32 = 1032; // 360 + 2*64 + 128 + 96 + 2*160
+const PHYS_LOOP_BOUND: i32 = 1032; // 312 + 2*64 + 144 + 128 + 2*160
 const PHYS_ORDER_LEN: u32 = 7u;    // 4, 0, 1, 5, 6|8, 7, 9
 
 const EMITTER_SPEC_SPLIT: f32 = 0.2;
@@ -191,6 +191,9 @@ const SLOT_EMPTY: u32 = 0u;
 const SLOT_HIT: u32 = 1u;
 const SLOT_ESCAPED: u32 = 2u;
 const SLOT_UNKNOWN: u32 = 3u;
+// Set in `PendingHit.mirrored` bit 3 for opaque diffuse GI bounces (`JOB_SLOT_B`) so cell
+// secondary shading uses the radiometric mean table instead of the full procedural material switch.
+const PENDING_FLAG_DIFFUSE_GI: u32 = 8u;
 
 struct PendingHit {
   pos: vec3<f32>,
