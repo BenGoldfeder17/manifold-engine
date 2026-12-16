@@ -181,10 +181,12 @@ fn probe_fill_irradiance(cell: u32, pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
   return sky_irradiance_sh(n) * eval_corner_ambient(cells[cell], pos.xy);
 }
 
-fn indirect_diffuse_primary(cell: u32, pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+// Shared probe-atlas irradiance query (strict then loose per cell + linear edge blend across
+// passable portals). Returns `w = 0` when no valid probe covers `(cell, pos)` yet.
+fn probe_atlas_irradiance_at(cell: u32, pos: vec3<f32>, n: vec3<f32>) -> ProbeAccum {
   let cap = probe_capacity();
   if (cell >= u.counts.y || cell >= cap || (env.probe_grid.w & 1u) == 0u) {
-    return probe_fill_irradiance(cell, pos, n);
+    return ProbeAccum(vec3<f32>(0.0), 0.0);
   }
   let c = cells[cell];
   let q = pos + n * PROBE_NORMAL_BIAS;
@@ -214,9 +216,17 @@ fn indirect_diffuse_primary(cell: u32, pos: vec3<f32>, n: vec3<f32>) -> vec3<f32
     }
   }
   if (wsum <= 0.0) {
+    return ProbeAccum(vec3<f32>(0.0), 0.0);
+  }
+  return ProbeAccum(max(sum / wsum, vec3<f32>(0.0)), wsum);
+}
+
+fn indirect_diffuse_primary(cell: u32, pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+  let acc = probe_atlas_irradiance_at(cell, pos, n);
+  if (acc.w <= 0.0) {
     return probe_fill_irradiance(cell, pos, n);
   }
-  return max(sum / wsum, vec3<f32>(0.0));
+  return acc.e;
 }
 
 // Weighted irradiance E(n) and incoming directional radiance L(w_dir) of `cell`'s probes
@@ -358,8 +368,15 @@ fn probe_radiance_dir(cell: u32, pos: vec3<f32>, w: vec3<f32>) -> vec3<f32> {
   return probe_indirect_and_dir(cell, pos, w, w).rad;
 }
 
+// Secondary-hit probe irradiance (cells, meshes, and multi-bounce probe rays): reads the probe
+// atlas with edge blending. Returns 0 when probes are active but a cell has no folded data yet
+// (preventing fake sky fill from leaking into sealed interiors on frame 1); falls back to
+// `probe_fill_irradiance` when probe updates are disabled.
 fn secondary_probe_irradiance(cell: u32, pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
-  return sky_irradiance_sh(n) * eval_corner_ambient(cells[cell], pos.xy);
+  if ((env.probe_grid.w & 1u) == 0u) {
+    return probe_fill_irradiance(cell, pos, n);
+  }
+  return probe_atlas_irradiance_at(cell, pos, n).e;
 }
 
 // Radiance (cd/m2, not pre-exposed) of DebugView::Probes at a primary hit: the hit cell's nearest

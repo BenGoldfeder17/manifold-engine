@@ -220,7 +220,8 @@ fn shade_secondary(hit: PendingHit, light: LocalLightSample, light_vis: f32, exc
       let sky_l = sky_radiance(dir_root, sky_level(cone, hit.t));
       return scrub_nonfinite_pos(fog_apply(sky_l, dir_root, hit.t, cam_z, 1.0));
     }
-    return scrub_nonfinite_pos(fog_apply(vec3<f32>(0.0), dir_root, hit.t, cam_z, 0.0));
+    let fallback = probe_radiance_dir(hit.cell, hit.pos, hit.dir);
+    return scrub_nonfinite_pos(fog_apply(fallback, dir_root, hit.t, cam_z, 0.0));
   }
 
   var surf: SecondarySurface;

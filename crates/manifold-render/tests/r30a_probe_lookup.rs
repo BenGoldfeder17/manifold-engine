@@ -388,6 +388,10 @@ fn falls_back_until_probes_exist() {
         wb.cell_mut(c).wall_mat = mat::CONCRETE;
         wb.cell_mut(c).ceil_mat = mat::CONCRETE;
     }
+    // One open skylight cell in the corner supplies real indirect bounce light inside the room
+    // (smaller than the unoccluded corner-ambient fill at the roofed centre).
+    wb.cell_mut(patch.at(0, 0)).ceil = Plane::flat(6.0);
+    wb.cell_mut(patch.at(0, 0)).ceil_mat = mat::SKY;
     let world = wb.finish(LevelMeta::default());
     let packed = pack_cells(&world, &LightBake::flat(world.len(), 0.5));
     let reg = AssetRegistry::empty();
@@ -403,7 +407,7 @@ fn falls_back_until_probes_exist() {
     assert!(!r.probe_stats().valid);
     assert!(e_fill > 0.0, "expected positive fill irradiance, got {e_fill}");
 
-    // Enable updates and warm up 40 frames: probes see dark-albedo walls lit by fill -> E < 0.9 * E_fill.
+    // Enable updates and warm up 40 frames: probes see bounced light from the corner skylight -> 0 < E < 0.9 * E_fill.
     r.set_probe_updates(true);
     let warm_scene = FrameScene {
         world: Some(&world),
@@ -438,11 +442,12 @@ fn first_physical_frame_uses_probes() {
     let patch = wb.grid(3, 3);
     for c in patch.cells() {
         wb.cell_mut(c).floor = Plane::flat(0.0);
-        wb.cell_mut(c).ceil = Plane::flat(1.5);
+        wb.cell_mut(c).ceil = Plane::flat(10.0);
         wb.cell_mut(c).floor_mat = mat::CONCRETE;
         wb.cell_mut(c).wall_mat = mat::CONCRETE;
-        wb.cell_mut(c).ceil_mat = mat::CONCRETE;
+        wb.cell_mut(c).ceil_mat = mat::SKY;
     }
+    wb.open_boundary(&patch);
     let world = wb.finish(LevelMeta::default());
     let packed = pack_cells(&world, &LightBake::flat(world.len(), 0.5));
     let reg = AssetRegistry::empty();
