@@ -43,6 +43,17 @@ pub const DROP_MAX: f32 = 0.55;
 /// Geometric epsilon for boundary snapping and surface offset rays.
 pub const EPS: f32 = 1.0e-4;
 
+/// Largest floor-height mismatch at a shared edge's midpoint (cells) at which the floor still
+/// counts as continuing across the edge (see [`crate::solid::entry_floor_continues`]).
+pub const FLOOR_CONTINUES_MAX_STEP: f32 = 0.02;
+
+/// Tallest twist wedge (cells) drawn as floor instead of a riser: where the floor continues across
+/// an edge (the two planes agree at its midpoint) but the planes are twisted against each other,
+/// a ray entering the far cell up to this far below its floor plane hits that cell's floor on the
+/// entry edge ([`crate::march::Surf::Floor`], not `Riser`). `WorldBuilder::set_floor_heights`
+/// leaves such wedges on every non-planar terrain quad. `TWIST_RISER_MAX` in `march.wgsl`.
+pub const TWIST_RISER_MAX: f32 = 0.25;
+
 /// Largest emission strength of a per-edge frame tint ([`crate::visuals::FrameTint`]).
 pub const EDGE_TINT_MAX_STRENGTH: f32 = 4.0;
 

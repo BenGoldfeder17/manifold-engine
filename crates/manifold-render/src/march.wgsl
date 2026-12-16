@@ -557,6 +557,32 @@ fn test_solid_box(
   }
 }
 
+// `manifold_core::consts::{FLOOR_CONTINUES_MAX_STEP, TWIST_RISER_MAX}`.
+const FLOOR_CONTINUES_MAX_STEP: f32 = 0.02;
+const TWIST_RISER_MAX: f32 = 0.25;
+
+// True when the floor continues across edge e2 of cell b (index b_id): open edge, linked back
+// through the same edge pair, same floor height at the shared edge's midpoint. Twin of
+// `manifold_core::solid::entry_floor_continues`.
+fn entry_floor_continues(b_id: u32, b: Cell, e2: u32) -> bool {
+  let to = b.e_to[e2];
+  if (to == NO_CELL || to >= arrayLength(&cells)) {
+    return false;
+  }
+  let info = b.e_info[e2];
+  if (edge_kind(info) != KIND_OPEN) {
+    return false;
+  }
+  let e = edge_to_edge(info);
+  let a = cells[to];
+  let a_info = a.e_info[e];
+  if (a.e_to[e] != b_id || edge_kind(a_info) != KIND_OPEN || edge_to_edge(a_info) != e2
+      || edge_flip(a_info) != edge_flip(info)) {
+    return false;
+  }
+  return abs(edge_floor_z(b, e2) + b.e_dz[e2] - edge_floor_z(a, e)) <= FLOOR_CONTINUES_MAX_STEP;
+}
+
 fn march_cell_step(
   cell_idx: u32,
   o: vec3<f32>,
@@ -588,6 +614,13 @@ fn march_cell_step(
     let fz_at = plane_at(fl, o.xy);
     if (o.z < fz_at - GEO_EPS) {
       res.hit_entry = true;
+      if (fz_at - o.z <= TWIST_RISER_MAX && entry_floor_continues(cell_idx, c, entry_edge)) {
+        // The wedge between two twisted terrain planes: this cell's floor, not a riser
+        // (`manifold_core::march::entry_below_floor`).
+        res.surf = SURF_FLOOR;
+        res.n = plane_normal_wgsl(fl.y, fl.z, 1.0);
+        return res;
+      }
       res.surf = SURF_RISER;
       res.index = entry_edge;
       res.n = back_n;

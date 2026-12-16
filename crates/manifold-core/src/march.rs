@@ -3,8 +3,10 @@
 //! Pixel-accurate mathematical twin of the GPU WGSL tracer (`manifold-render`). Used for AI
 //! line-of-sight across portals, interactive raycast picking, and `manifold agree` parity verification.
 
-use crate::consts::{EPS, flag, mat};
-use crate::solid::{SlabPart, Tag, cell_boxes, open_boundary_edge, open_boundary_slab, ray_box, ray_solid_at};
+use crate::consts::{EPS, TWIST_RISER_MAX, flag, mat};
+use crate::solid::{
+    SlabPart, Tag, cell_boxes, entry_floor_continues, open_boundary_edge, open_boundary_slab, ray_box, ray_solid_at,
+};
 use crate::topo::{EDGE_N, exit_edge, xf_of};
 use crate::world::{Cell, CellId, World};
 
@@ -53,6 +55,22 @@ fn tag_hit(tag: Tag) -> (Surf, u8, SlabPart) {
 /// `gbuffer.wgsl` and `sun_runout_lit` in physical mode.
 pub fn is_open_sky_cell(cell: &Cell) -> bool {
     cell.ceil_mat == mat::SKY || (cell.flags & flag::OPEN_BOUNDARY) != 0
+}
+
+/// What a ray hits when it enters `cell` through its edge `e2` at a point `gap > EPS` cells below
+/// the cell's floor plane: `(surface, normal, index)`. Normally the riser on the entry plane
+/// (`Surf::Riser`, the edge's outward normal, `e2`). Where the floor continues across the edge
+/// ([`entry_floor_continues`]) and the gap is at most [`TWIST_RISER_MAX`] it is the wedge between
+/// two twisted terrain planes, which is drawn as the entered cell's floor (`Surf::Floor`, the floor
+/// normal, 255) so that natural slopes show no riser slivers. Every tracer (this one, the G-buffer
+/// twin, the reference tracer and `march.wgsl`) uses the same rule.
+pub fn entry_below_floor(world: &World, cell: CellId, e2: u8, gap: f32) -> (Surf, [f32; 3], u8) {
+    if gap <= TWIST_RISER_MAX && entry_floor_continues(world, cell, e2) {
+        let f = &world.cell(cell).floor;
+        (Surf::Floor, plane_normal(f.gx, f.gy, 1.0), 255)
+    } else {
+        (Surf::Riser, [EDGE_N[e2 as usize][0], EDGE_N[e2 as usize][1], 0.0], e2)
+    }
 }
 
 /// Trace a unit-length ray `(o, d)` starting in `cell` for up to `t_max` distance and `max_steps` portals.
@@ -224,8 +242,10 @@ fn march_impl(
 
         let nc = world.cell(cell);
         let back = [EDGE_N[e2 as usize][0], EDGE_N[e2 as usize][1], 0.0];
-        if o[2] < nc.floor.at(o[0], o[1]) - EPS {
-            return mk_hit(Surf::Riser, cell, o, back, d, t_total, steps, e2, SlabPart::Whole, mirrored);
+        let gap = nc.floor.at(o[0], o[1]) - o[2];
+        if gap > EPS {
+            let (surf, n, index) = entry_below_floor(world, cell, e2, gap);
+            return mk_hit(surf, cell, o, n, d, t_total, steps, index, SlabPart::Whole, mirrored);
         }
         if nc.ceil_mat != mat::SKY && o[2] > nc.ceil.at(o[0], o[1]) + EPS {
             return mk_hit(Surf::Soffit, cell, o, back, d, t_total, steps, e2, SlabPart::Whole, mirrored);

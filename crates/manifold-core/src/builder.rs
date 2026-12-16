@@ -267,7 +267,9 @@ impl WorldBuilder {
     /// `(patch.w + 1) * (patch.h + 1)` values, row-major from the south-west corner (corner `(i, j)`
     /// at patch x = i, y = j). Each cell gets the plane through the mean of its four corners with the
     /// mean slopes (exact for planar quads; twisted quads are approximated, so neighbours may differ
-    /// by the twist at shared edges; edge midpoints, which `can_walk` checks, always agree). Checks
+    /// by the twist at shared edges; edge midpoints, which `can_walk` checks, always agree; rays draw
+    /// the wedge between two such planes as floor up to [`crate::consts::TWIST_RISER_MAX`], see
+    /// [`crate::march::entry_below_floor`]). Checks
     /// every cell before changing any (all or nothing). Error for a wrong length, a non-finite height,
     /// or a non-sky cell whose ceiling would end up less than 0.3 cells above the floor.
     ///
