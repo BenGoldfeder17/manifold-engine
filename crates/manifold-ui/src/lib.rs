@@ -102,6 +102,31 @@ pub struct UiInteractPrompt {
     pub accent: [u8; 3],
 }
 
+impl UiInteractPrompt {
+    /// The accent colour the engine's own actor prompts use (a warm yellow).
+    pub const DEFAULT_ACCENT: [u8; 3] = [252, 212, 92];
+
+    /// A prompt reading `[key_hint] label` (for example `new("E", "Chop Pine")`), with no
+    /// subtitle and [`UiInteractPrompt::DEFAULT_ACCENT`]. `key_hint` is free text (`"F"`,
+    /// `"HOLD E"`); the HUD only displays it.
+    pub fn new(key_hint: impl Into<String>, label: impl Into<String>) -> Self {
+        Self { key_hint: key_hint.into(), label: label.into(), subtitle: String::new(), accent: Self::DEFAULT_ACCENT }
+    }
+
+    /// This prompt with the small line under the label set (the engine shows an actor's tag or
+    /// an NPC's title there).
+    pub fn with_subtitle(mut self, subtitle: impl Into<String>) -> Self {
+        self.subtitle = subtitle.into();
+        self
+    }
+
+    /// This prompt with its accent colour (sRGB bytes) set.
+    pub fn with_accent(mut self, accent: [u8; 3]) -> Self {
+        self.accent = accent;
+        self
+    }
+}
+
 /// Summary of an active NPC in the current level for the Quest & NPC Codex.
 #[derive(Clone, Debug, PartialEq)]
 pub struct UiNpcSummary {

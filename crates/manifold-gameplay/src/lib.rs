@@ -63,9 +63,9 @@ use manifold_physics::{
     PhysicsEvent, PhysicsWorld, Projectile, RigidBody, TriggerVolume, step_character_physics_ex,
 };
 use manifold_render::{DynamicLightInput, FlashlightState, RenderConfig};
-pub use manifold_ui::{UiAnchor, UiCustomElement};
+pub use manifold_ui::{UiAnchor, UiCustomElement, UiInteractPrompt};
 use manifold_ui::{
-    UiAssetStats, UiInteractPrompt, UiLevelItem, UiMinimapCell, UiMinimapDot, UiMinimapSnapshot, UiNpcSummary,
+    UiAssetStats, UiLevelItem, UiMinimapCell, UiMinimapDot, UiMinimapSnapshot, UiNpcSummary,
     UiQuestSummary, UiRenderContext, UiSettingsSnapshot,
 };
 use serde::{Deserialize, Serialize};
@@ -1592,6 +1592,16 @@ pub struct GameSession {
     /// Interaction prompt of each guest (`guest_prompts[i - 1]` for player `i`), the guests'
     /// counterpart of `nearby_prompt`.
     pub guest_prompts: Vec<Option<UiInteractPrompt>>,
+    /// The game's own interaction prompt for each local player (`interact_prompt_overrides[i]`
+    /// for player `i`; missing or `None` = the engine's prompt). While an entry is `Some`, that
+    /// player's HUD shows it instead of the engine's prompt (`nearby_prompt` / `guest_prompts`,
+    /// which keep holding what the engine found, so a game can read them to decide). Set it with
+    /// [`GameSession::set_interact_prompt`]; it stays until the game clears it. The session never
+    /// changes it, except that `remove_guest(i)` removes entry `i`; it is not saved in
+    /// checkpoints, and a new session ([`GameSession::replace_world`], a level load) starts
+    /// without any. The interact key is not routed: the game reads `PlayerInput::interact` in
+    /// `before_step` for its own target (and may clear it there so the engine does not act).
+    pub interact_prompt_overrides: Vec<Option<UiInteractPrompt>>,
     /// Game-supplied camera of each local player's view (`camera_overrides[i]` for player `i`;
     /// missing or `None` = that player's eye). Set with [`GameSession::set_camera_override`].
     /// Not saved in checkpoints (`restore_state` keeps the live ones); a new session (level
@@ -1725,6 +1735,7 @@ impl GameSession {
             guests: Vec::new(),
             dialogue_player: 0,
             guest_prompts: Vec::new(),
+            interact_prompt_overrides: Vec::new(),
             camera_overrides: Vec::new(),
             warned_camera_overrides: BTreeSet::new(),
             warned_player_values: BTreeSet::new(),
@@ -5084,11 +5095,7 @@ impl GameSession {
             message: self.hud.message.clone(),
             dialogue: self.active_dialogue.clone().filter(|_| owns_dialogue),
             dialogue_tree,
-            nearby_prompt: if player == 0 {
-                self.nearby_prompt.clone()
-            } else {
-                self.guest_prompts.get(player - 1).cloned().flatten()
-            },
+            nearby_prompt: self.interact_prompt(player).cloned(),
             npcs: npc_summaries,
             quests: quest_summaries,
             minimap: Some(UiMinimapSnapshot {

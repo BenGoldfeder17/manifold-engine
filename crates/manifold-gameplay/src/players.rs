@@ -333,8 +333,8 @@ impl GameSession {
     /// actors and extra meshes shown only in or hidden only from its view become visible in every
     /// view ([`ViewVisibility::All`]), NPCs that followed it follow player 0, its game camera
     /// ([`GameSession::set_camera_override`]) is dropped, and its
-    /// [`hud_custom_per_player`](GameSession::hud_custom_per_player) entry is removed (later
-    /// entries move down). If every remaining player is down while `Playing`, the session
+    /// [`hud_custom_per_player`](GameSession::hud_custom_per_player) entry and its game prompt
+    /// ([`GameSession::set_interact_prompt`]) are removed (later entries move down). If every remaining player is down while `Playing`, the session
     /// transitions to [`GameStatus::GameOver`].
     pub fn remove_guest(&mut self, i: usize) -> Option<CharacterController> {
         if i == 0 || i > self.guests.len() {
@@ -346,6 +346,9 @@ impl GameSession {
         }
         if i < self.hud_custom_per_player.len() {
             self.hud_custom_per_player.remove(i);
+        }
+        if i < self.interact_prompt_overrides.len() {
+            self.interact_prompt_overrides.remove(i);
         }
         if self.dialogue_player == i {
             self.dismiss_dialogue();
@@ -744,10 +747,48 @@ impl GameSession {
                     key_hint: "E".into(),
                     label,
                     subtitle: actor.tag.clone().unwrap_or_default().to_ascii_uppercase(),
-                    accent: [252, 212, 92],
+                    accent: UiInteractPrompt::DEFAULT_ACCENT,
                 })
             }
         }
+    }
+
+    /// Show the game's own interaction prompt in player `player`'s HUD (`Some`), or go back to
+    /// the engine's prompt (`None`). For things the engine does not know as interactable actors
+    /// or NPCs (resources drawn with `extra_meshes`, a game's own doors): the game runs its own
+    /// reach or gaze test, sets the prompt while a target is in reach and clears it when none is.
+    /// While set it replaces the engine's prompt for that player and it stays until cleared (the
+    /// step does not touch it); `nearby_prompt` / `guest_prompts` still hold the engine's own
+    /// result. Setting the same prompt every frame costs nothing extra; the HUD redraws only when
+    /// the prompt changes. The HUD switch `hud.panels.interact_prompt` hides it like the engine's.
+    /// The interact key is not routed: read `PlayerInput::interact` / `interact_held` in
+    /// `before_step`. Returns `false` (and changes nothing) for a player that does not exist.
+    pub fn set_interact_prompt(&mut self, player: usize, prompt: Option<UiInteractPrompt>) -> bool {
+        if player >= self.player_count() {
+            return false;
+        }
+        if self.interact_prompt_overrides.len() <= player {
+            if prompt.is_none() {
+                return true;
+            }
+            self.interact_prompt_overrides.resize(player + 1, None);
+        }
+        self.interact_prompt_overrides[player] = prompt;
+        true
+    }
+
+    /// The interaction prompt player `player`'s HUD shows: the game's
+    /// ([`GameSession::set_interact_prompt`]) when set, else the engine's (`nearby_prompt` for
+    /// player 0, `guest_prompts[player - 1]` for a guest). `None` when there is neither, or no
+    /// such player.
+    pub fn interact_prompt(&self, player: usize) -> Option<&UiInteractPrompt> {
+        if player >= self.player_count() {
+            return None;
+        }
+        if let Some(Some(own)) = self.interact_prompt_overrides.get(player) {
+            return Some(own);
+        }
+        if player == 0 { self.nearby_prompt.as_ref() } else { self.guest_prompts.get(player - 1)?.as_ref() }
     }
 
     /// The guests' share of an explosion (player 0's is in `trigger_explosion_owned`): the same
