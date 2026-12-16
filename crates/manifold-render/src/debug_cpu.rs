@@ -3,20 +3,25 @@
 //! Enables LLMs to inspect world topology, impossible overlaps, portals, lights, spawn, and exits
 //! even on zero-GPU headless CI machines!
 
+use crate::env::{PHYSICAL_MAX_RAY_STEPS, PHYSICAL_PRIMARY_RANGE};
 use manifold_assets::{AtlasImage, CpuMeshHit, MeshGpuFrame, cpu_ray_mesh_in_cell_layers, cpu_ray_view_model_layers};
 use manifold_core::consts::EPS;
-use manifold_core::march::{Surf, march, snap_to_edge};
+use manifold_core::march::{Surf, is_open_sky_cell, march, snap_to_edge};
 use manifold_core::solid::{Tag, open_boundary_edge, ray_solid_at};
 use manifold_core::topo::{EDGE_A, EDGE_N, EDGE_T, pass_link, unfold_all, xf_of};
 use manifold_core::view::Camera;
 use manifold_core::world::{CellId, EdgeKind, World};
 
-/// Primary-ray range of the G-buffer pass in cells (`t_max` in `gbuffer.wgsl`), used by every
-/// CPU/GPU parity check.
+/// Primary-ray range of the stylised G-buffer pass in cells (`t_max` in `gbuffer.wgsl`), used by
+/// stylised CPU/GPU parity checks.
 pub const PARITY_RANGE: f32 = 60.0;
-/// Portal crossings a primary ray may make (`MAX_RAY_STEPS` in `march.wgsl`), shared by the GPU walk,
-/// [`trace_primary_with_meshes`] and the parity checks.
+/// Portal crossings a stylised primary ray may make (`MAX_RAY_STEPS` in `march.wgsl`), shared by
+/// the stylised GPU walk, [`trace_primary_with_meshes`] and the parity checks.
 pub const PARITY_MAX_STEPS: u32 = 192;
+/// Primary-ray range of the physical G-buffer pass in cells ([`PHYSICAL_PRIMARY_RANGE`]).
+pub const PHYSICAL_PARITY_RANGE: f32 = PHYSICAL_PRIMARY_RANGE;
+/// Portal crossings a physical primary ray may make ([`PHYSICAL_MAX_RAY_STEPS`]).
+pub const PHYSICAL_PARITY_MAX_STEPS: u32 = PHYSICAL_MAX_RAY_STEPS;
 
 /// Render a top-down unfolded architectural map PNG centered on `root`.
 /// Non-Euclidean overlapping sheets render translucently so impossible loops and cone rooms are clearly visible!
@@ -172,10 +177,52 @@ pub fn trace_primary_with_mesh_layers<L: AsRef<[u8]>>(
     d: [f32; 3],
     t_max: f32,
 ) -> CpuPrimaryHit {
+    trace_primary_with_mesh_layers_impl(world, frame, textures, large, cell, o, d, t_max, PARITY_MAX_STEPS, false)
+}
+
+/// Physical-mode twin of [`trace_primary_with_mesh_layers`]: walks up to `t_max` (default
+/// [`PHYSICAL_PRIMARY_RANGE`]) and [`PHYSICAL_MAX_RAY_STEPS`] portal crossings, and classifies a
+/// rising ray (`d[2] >= 0.0`) that runs out inside an open-sky cell as `SURF_SKY` (`12`) at
+/// `(cell, t_total)`, otherwise far-field `SURF_MISS` (`0`) at `(cell, t_max)`.
+#[allow(clippy::too_many_arguments)]
+pub fn trace_primary_with_mesh_layers_physical<L: AsRef<[u8]>>(
+    world: &World,
+    frame: &MeshGpuFrame,
+    textures: &[L],
+    large: &[L],
+    cell: CellId,
+    o: [f32; 3],
+    d: [f32; 3],
+    t_max: f32,
+) -> CpuPrimaryHit {
+    trace_primary_with_mesh_layers_impl(world, frame, textures, large, cell, o, d, t_max, PHYSICAL_MAX_RAY_STEPS, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn trace_primary_with_mesh_layers_impl<L: AsRef<[u8]>>(
+    world: &World,
+    frame: &MeshGpuFrame,
+    textures: &[L],
+    large: &[L],
+    cell: CellId,
+    o: [f32; 3],
+    d: [f32; 3],
+    t_max: f32,
+    max_steps: u32,
+    physical: bool,
+) -> CpuPrimaryHit {
     const SURF_MESH: u32 = 11;
+    const SURF_SKY: u32 = 12;
     let miss = |cell, t, steps| CpuPrimaryHit { surf: 0, cell, t, portal_steps: steps, mesh: None, view_model: false };
+    let runout = |cell, d: [f32; 3], t_total, steps| {
+        if physical && d[2] >= 0.0 && is_open_sky_cell(world.cell(cell)) {
+            CpuPrimaryHit { surf: SURF_SKY, cell, t: t_total, portal_steps: steps, mesh: None, view_model: false }
+        } else {
+            miss(cell, t_max, steps)
+        }
+    };
     if (cell as usize) >= world.len() {
-        return miss(cell, 0.0, 0);
+        return miss(cell, if physical { t_max } else { 0.0 }, 0);
     }
     if let Some(h) = cpu_ray_view_model_layers(frame, textures, large, cell, o, d) {
         return CpuPrimaryHit { surf: SURF_MESH, cell, t: h.t, portal_steps: 0, mesh: Some(h), view_model: true };
@@ -223,8 +270,8 @@ pub fn trace_primary_with_mesh_layers<L: AsRef<[u8]>>(
                 view_model: false,
             };
         }
-        if !t_exit.is_finite() || t_total + t_exit > t_max || steps >= PARITY_MAX_STEPS {
-            return miss(cell, t_max, steps);
+        if !t_exit.is_finite() || t_exit > remaining || t_total + t_exit > t_max || steps >= max_steps {
+            return runout(cell, d, t_total, steps);
         }
         t_total += t_exit;
         o = [o[0] + d[0] * t_exit, o[1] + d[1] * t_exit, o[2] + d[2] * t_exit];

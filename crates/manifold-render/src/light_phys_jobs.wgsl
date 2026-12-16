@@ -99,7 +99,17 @@ fn phys_miss_pixel(ip: vec2<i32>, hit_surf: u32, hit_t: f32, primary_dir: vec3<f
   if ((u.mode_flags.w & 1u) != 0u) {
     dir_root.x = -dir_root.x;
   }
-  let bg = select(vec3<f32>(0.0), fog_colour(dir_root), hit_surf == SURF_MISS);
+  var bg = vec3<f32>(0.0);
+  if (hit_surf == SURF_MISS && (env.flags.y & 4u) != 0u) {
+    let hit_cell = textureLoad(t_g_ids, ip, 0).x & 0xFFFFu;
+    let is_open = fog_openness(u.counts.x, hit_cell) > 0.0
+      || sun_runout_lit(u.counts.x)
+      || sun_runout_lit(hit_cell);
+    if (is_open) {
+      let far_t = select(hit_t, env.ranges.x, env.ranges.x > 0.0);
+      bg = fog_apply(sky_radiance(dir_root, 0.0), dir_root, far_t, u.cam_pos_tan.z, 1.0);
+    }
+  }
   let p = env.exposure.x;
   var out: LightOut;
   out.diff_irrad = vec4<f32>(0.0, 0.0, 0.0, pack_diff_alpha(vec3<f32>(0.0, 0.0, 1.0), false));

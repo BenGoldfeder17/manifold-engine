@@ -18,13 +18,14 @@ struct EnvUniforms {
   fog: vec4<f32>,
   // x = height falloff per cell; y = base height (cells, root z); z = HG g; w = max opacity (0 = 1).
   fog_height: vec4<f32>,
-  // x = primary range (60); y = secondary range (32); z = sun reach (96); w = near-field reach.
+  // x = primary range (60 stylised, 160 physical); y = secondary range (32); z = sun reach (96); w = near-field reach.
   ranges: vec4<f32>,
   // x = PROBE_SCALE; y = hysteresis; z = visibility softness; w = highest probe above floor (6).
   probe: vec4<f32>,
   // x = atlas width in cells; y = cells with probes; z = first slice cell; w = bit 0 folded.
   probe_grid: vec4<u32>,
-  // x = sky model (0 gradient, 1 physical, 2 map); y = bit 0 physical, bit 1 raw, bit 2 sky on; zw reserved.
+  // x = sky model (0 gradient, 1 physical, 2 map); y = bit 0 physical, bit 1 raw, bit 2 sky on;
+  // z = bit 0 physical far-field active; w reserved.
   flags: vec4<u32>,
   // rgb = ground albedo below the horizon; w = env map decode factor (cd/m2 per stored texel unit).
   ground: vec4<f32>,

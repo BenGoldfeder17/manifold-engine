@@ -20,7 +20,7 @@
 //! - **SH**: real L2 spherical harmonics in the engine's canonical order matching `env.wgsl` and
 //!   `env::project_sh`.
 
-use manifold_core::world::SkySettings;
+use manifold_core::world::{Backdrop, SkySettings};
 use std::f64::consts::{PI as PI64, TAU as TAU64};
 use std::path::Path;
 
@@ -53,6 +53,12 @@ const SH_Y1: f64 = 0.488_602_511_902_919_9;
 const SH_Y2_XY: f64 = 1.092_548_430_592_079_2;
 const SH_Y2_Z: f64 = 0.315_391_565_252_520_05;
 const SH_Y2_XX: f64 = 0.546_274_215_296_039_6;
+
+#[inline]
+fn srgb_u8_to_lin(b: u8) -> f32 {
+    let x = f32::from(b) / 255.0;
+    if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) }
+}
 
 #[inline]
 fn luminance(rgb: [f32; 3]) -> f32 {
@@ -643,6 +649,177 @@ impl EnvironmentMap {
         let small = base.box_resample(ENV_SH_WIDTH, ENV_SH_HEIGHT);
 
         PreparedEnvironment { base, small, sun, source_size, sanitized }
+    }
+
+    /// Bilinear sample at equirectangular UV `(u, v)` (`u` wraps in `[0, 1)`, `v` clamps to
+    /// `[0, 1]`), matching `fs_env_resample` in `env_prefilter.wgsl`.
+    fn sample_uv_bilinear(&self, u: f32, v: f32) -> [f32; 3] {
+        let w = self.width as i64;
+        let h = self.height as i64;
+        let u_wrap = u - u.floor();
+        let fx = u_wrap * (self.width as f32) - 0.5;
+        let fy = (v.clamp(0.0, 1.0) * (self.height as f32) - 0.5).clamp(0.0, (self.height - 1) as f32);
+        let x0 = fx.floor() as i64;
+        let y0 = fy.floor() as i64;
+        let tx = fx - fx.floor();
+        let ty = fy - fy.floor();
+
+        let ix0 = x0.rem_euclid(w) as u32;
+        let ix1 = (x0 + 1).rem_euclid(w) as u32;
+        let iy0 = y0.clamp(0, h - 1) as u32;
+        let iy1 = (y0 + 1).clamp(0, h - 1) as u32;
+
+        let c00 = self.texel(ix0, iy0);
+        let c10 = self.texel(ix1, iy0);
+        let c01 = self.texel(ix0, iy1);
+        let c11 = self.texel(ix1, iy1);
+
+        let mut out = [0.0f32; 3];
+        for c in 0..3 {
+            let top = c00[c] + (c10[c] - c00[c]) * tx;
+            let bot = c01[c] + (c11[c] - c01[c]) * tx;
+            out[c] = top + (bot - top) * ty;
+        }
+        out
+    }
+
+    /// Deterministically alpha-composite a cylindrical [`Backdrop`] over this equirectangular map
+    /// (in root frame, cd/m2), upscaling the equirectangular grid up to `ENV_SOURCE_MAX_WIDTH` x
+    /// `ENV_SOURCE_MAX_HEIGHT` when needed to preserve the backdrop's angular resolution.
+    pub fn composite_backdrop(&self, backdrop: &Backdrop) -> EnvironmentMap {
+        self.composite_backdrop_with_transform(backdrop, 0.0, 1.0)
+    }
+
+    /// Like [`Self::composite_backdrop`], first rotating `self` counter-clockwise by `map_yaw`
+    /// radians and multiplying its values by `map_scale` so `SkyModel::Map` maps in file units
+    /// composite cleanly against a root-frame cd/m2 backdrop.
+    pub(crate) fn composite_backdrop_with_transform(
+        &self,
+        backdrop: &Backdrop,
+        map_yaw: f32,
+        map_scale: f32,
+    ) -> EnvironmentMap {
+        let m_yaw = if map_yaw.is_finite() { map_yaw } else { 0.0 };
+        let m_scale = if map_scale.is_finite() { map_scale.max(0.0) } else { 1.0 };
+
+        let bw = backdrop.width;
+        let bh = backdrop.height;
+        let expected_len = (bw as usize).checked_mul(bh as usize).and_then(|n| n.checked_mul(4));
+        let min_el = if backdrop.min_elevation.is_finite() {
+            backdrop.min_elevation.clamp(-std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2)
+        } else {
+            0.0
+        };
+        let max_el = if backdrop.max_elevation.is_finite() {
+            backdrop.max_elevation.clamp(-std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2)
+        } else {
+            0.0
+        };
+        let valid_backdrop = bw > 0 && bh > 0 && expected_len == Some(backdrop.rgba.len()) && max_el > min_el + 1.0e-6;
+
+        let (out_w, out_h) = if valid_backdrop {
+            let needed_h = ((std::f32::consts::PI * (bh as f32)) / (max_el - min_el))
+                .ceil()
+                .min(ENV_SOURCE_MAX_HEIGHT as f32) as u32;
+            (
+                self.width.max(bw).clamp(self.width, ENV_SOURCE_MAX_WIDTH),
+                self.height.max(needed_h).clamp(self.height, ENV_SOURCE_MAX_HEIGHT),
+            )
+        } else {
+            (self.width, self.height)
+        };
+
+        let owu = out_w as usize;
+        let ohu = out_h as usize;
+        let owf = out_w as f32;
+        let ohf = out_h as f32;
+        let map_u_off = m_yaw / std::f32::consts::TAU;
+
+        let mut texels = if out_w == self.width && out_h == self.height && m_yaw == 0.0 {
+            if (m_scale - 1.0).abs() == 0.0 {
+                self.texels.clone()
+            } else {
+                self.texels.iter().map(|c| [c[0] * m_scale, c[1] * m_scale, c[2] * m_scale]).collect()
+            }
+        } else {
+            let mut out = Vec::with_capacity(owu * ohu);
+            for y in 0..out_h {
+                let v = (y as f32 + 0.5) / ohf;
+                for x in 0..out_w {
+                    let u = (x as f32 + 0.5) / owf;
+                    let s = self.sample_uv_bilinear(u + map_u_off, v);
+                    out.push([s[0] * m_scale, s[1] * m_scale, s[2] * m_scale]);
+                }
+            }
+            out
+        };
+
+        if !valid_backdrop {
+            return EnvironmentMap { width: out_w, height: out_h, texels, sanitized: 0 };
+        }
+
+        let bd_yaw = if backdrop.yaw.is_finite() { backdrop.yaw } else { 0.0 };
+        let bd_intensity = if backdrop.intensity.is_finite() { backdrop.intensity.max(0.0) } else { 0.0 };
+        let bd_u_off = bd_yaw / std::f32::consts::TAU;
+        let bwu = bw as usize;
+        let bwi = bw as i64;
+        let bhi = bh as i64;
+        let bwf = bw as f32;
+        let bhf = bh as f32;
+        let el_span = max_el - min_el;
+
+        let fetch_premul = |ix: usize, iy: usize| -> [f32; 4] {
+            let off = (iy * bwu + ix) * 4;
+            let a = f32::from(backdrop.rgba[off + 3]) / 255.0;
+            let r = srgb_u8_to_lin(backdrop.rgba[off]) * a;
+            let g = srgb_u8_to_lin(backdrop.rgba[off + 1]) * a;
+            let b = srgb_u8_to_lin(backdrop.rgba[off + 2]) * a;
+            [r, g, b, a]
+        };
+
+        for y in 0..out_h {
+            let v = (y as f32 + 0.5) / ohf;
+            let elev = (0.5 - v) * std::f32::consts::PI;
+            if elev < min_el || elev > max_el {
+                continue;
+            }
+            let v_bd = ((max_el - elev) / el_span).clamp(0.0, 1.0);
+            let fy = (v_bd * bhf - 0.5).clamp(0.0, (bh - 1) as f32);
+            let y0 = fy.floor() as i64;
+            let ty = fy - fy.floor();
+            let iy0 = y0.clamp(0, bhi - 1) as usize;
+            let iy1 = (y0 + 1).clamp(0, bhi - 1) as usize;
+
+            let row = &mut texels[(y as usize) * owu..(y as usize + 1) * owu];
+            for (x, dst) in row.iter_mut().enumerate() {
+                let u = (x as f32 + 0.5) / owf;
+                let u_raw = u + bd_u_off;
+                let u_bd = u_raw - u_raw.floor();
+                let fx = u_bd * bwf - 0.5;
+                let x0 = fx.floor() as i64;
+                let tx = fx - fx.floor();
+                let ix0 = x0.rem_euclid(bwi) as usize;
+                let ix1 = (x0 + 1).rem_euclid(bwi) as usize;
+
+                let c00 = fetch_premul(ix0, iy0);
+                let c10 = fetch_premul(ix1, iy0);
+                let c01 = fetch_premul(ix0, iy1);
+                let c11 = fetch_premul(ix1, iy1);
+
+                let mut s = [0.0f32; 4];
+                for ch in 0..4 {
+                    let top = c00[ch] + (c10[ch] - c00[ch]) * tx;
+                    let bot = c01[ch] + (c11[ch] - c01[ch]) * tx;
+                    s[ch] = top + (bot - top) * ty;
+                }
+                let inv_a = (1.0 - s[3]).clamp(0.0, 1.0);
+                for ch in 0..3 {
+                    dst[ch] = (dst[ch] * inv_a + s[ch] * bd_intensity).max(0.0);
+                }
+            }
+        }
+
+        EnvironmentMap { width: out_w, height: out_h, texels, sanitized: 0 }
     }
 }
 

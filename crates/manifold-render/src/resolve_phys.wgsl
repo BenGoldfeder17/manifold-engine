@@ -1,3 +1,9 @@
+// Far plane for physical TSR depth encoding, derived from `env.ranges.x` so hits across the
+// full physical view range remain strictly closer than sky/miss (`1.0`).
+fn resolve_far_z() -> f32 {
+  return max(select(160.0, env.ranges.x, env.ranges.x > 0.0) + 4.0, 64.0);
+}
+
 // Physical composition of pre-exposed light targets with unit-correct fog and NaN/Inf scrub.
 // `ray_dir` is the camera-chart primary direction, `ids` the raw G-buffer ids.
 // Alpha carries the physical TSR reactive mask in [0..1] (0 = normal, 1 = emissive/glass/flicker).
@@ -31,9 +37,9 @@ fn resolve_phys_color(ip: vec2<i32>, ray_dir: vec3<f32>, ids: vec2<u32>, hit_t: 
 }
 
 // Linear normalized view depth in (0, 1] for physical TSR (0.0 is reserved for view models,
-// 1.0 for sky and misses). Uses `env.ranges.x` (at least 64 cells) so surfaces beyond 10 m
-// retain full linear depth precision.
+// 1.0 for sky and misses). Uses `resolve_far_z()` (`env.ranges.x + 4`, at least 64 cells) so
+// surfaces across the full physical view range remain strictly < 1.0 with full linear precision.
 fn resolve_phys_depth(view_z: f32, is_far: bool) -> f32 {
-  let far_z = max(env.ranges.x, 64.0);
+  let far_z = resolve_far_z();
   return select(clamp(view_z / far_z, 1.0e-5, 1.0), 1.0, is_far);
 }

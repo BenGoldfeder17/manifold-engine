@@ -39,7 +39,7 @@ pub use blueprint::{
 };
 pub use builder::{Anchor, AnchorKind, Patch, Piece, PieceFn, PieceParams, Port, WorldBuilder};
 pub use gpu::{GpuCell, LIGHTS_PER_CELL, LightBake, LightRef, pack_cell, pack_cells};
-pub use march::{Hit, Surf, clear_line, march};
+pub use march::{Hit, Surf, clear_line, is_open_sky_cell, march, march_physical};
 pub use motion::{Body, Moved, can_stand, try_move};
 pub use portal::{GlueHandle, RuntimePortal};
 pub use rng::Rng;
@@ -54,7 +54,7 @@ pub use view::{
 };
 pub use visuals::{EdgeVisuals, FrameTint};
 pub use world::{
-    ActorSpawnDef, Cell, CellId, ConstraintDef, ConstraintKind, DialogueChoiceDef, DialogueNodeDef, Edge, EdgeKind,
-    ForceFieldDef, ForceFieldKind, GeometryMode, HeightFog, LevelMeta, Light, NO_CELL, NpcBehavior, NpcDisposition,
-    NpcRole, NpcSpawnDef, Plane, Pose, SkyModel, SkySettings, World, sun_from_time,
+    ActorSpawnDef, Backdrop, Cell, CellId, ConstraintDef, ConstraintKind, DialogueChoiceDef, DialogueNodeDef, Edge,
+    EdgeKind, ForceFieldDef, ForceFieldKind, GeometryMode, HeightFog, LevelMeta, Light, NO_CELL, NpcBehavior,
+    NpcDisposition, NpcRole, NpcSpawnDef, Plane, Pose, SkyModel, SkySettings, World, sun_from_time,
 };

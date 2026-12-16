@@ -3,10 +3,10 @@
 //! Pixel-accurate mathematical twin of the GPU WGSL tracer (`manifold-render`). Used for AI
 //! line-of-sight across portals, interactive raycast picking, and `manifold agree` parity verification.
 
-use crate::consts::{EPS, mat};
+use crate::consts::{EPS, flag, mat};
 use crate::solid::{SlabPart, Tag, cell_boxes, open_boundary_edge, open_boundary_slab, ray_box, ray_solid_at};
 use crate::topo::{EDGE_N, exit_edge, xf_of};
-use crate::world::{CellId, World};
+use crate::world::{Cell, CellId, World};
 
 /// Surface class struck by a ray.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,8 +49,35 @@ fn tag_hit(tag: Tag) -> (Surf, u8, SlabPart) {
     }
 }
 
+/// True when `cell` is open to the sky (sky ceiling or open world boundary flag), matching
+/// `gbuffer.wgsl` and `sun_runout_lit` in physical mode.
+pub fn is_open_sky_cell(cell: &Cell) -> bool {
+    cell.ceil_mat == mat::SKY || (cell.flags & flag::OPEN_BOUNDARY) != 0
+}
+
 /// Trace a unit-length ray `(o, d)` starting in `cell` for up to `t_max` distance and `max_steps` portals.
 pub fn march(world: &World, cell: CellId, o: [f32; 3], d: [f32; 3], t_max: f32, max_steps: u32) -> Hit {
+    march_impl(world, cell, o, d, t_max, max_steps, false)
+}
+
+/// Physical-mode primary ray tracer: identical to [`march`] except when a ray runs out of range
+/// (`t_max`) or portal steps (`max_steps`) before hitting geometry. A rising ray (`d[2] >= 0.0`)
+/// inside an open-sky cell ([`is_open_sky_cell`]) classifies as [`Surf::Sky`] at the current cell
+/// and distance `t_total`; every other run-out classifies as [`Surf::Miss`] (far field) at the
+/// current cell and distance `t_max`.
+pub fn march_physical(world: &World, cell: CellId, o: [f32; 3], d: [f32; 3], t_max: f32, max_steps: u32) -> Hit {
+    march_impl(world, cell, o, d, t_max, max_steps, true)
+}
+
+fn march_impl(
+    world: &World,
+    cell: CellId,
+    o: [f32; 3],
+    d: [f32; 3],
+    t_max: f32,
+    max_steps: u32,
+    physical: bool,
+) -> Hit {
     let (mut cell, mut o, mut d) = (cell, o, d);
     let mut t_total = 0.0f32;
     let mut mirrored = false;
@@ -67,9 +94,17 @@ pub fn march(world: &World, cell: CellId, o: [f32; 3], d: [f32; 3], t_max: f32, 
         part,
         mirrored,
     };
+    let phys_runout = |c: &Cell, cell, o, d: [f32; 3], t_total, steps, mirrored| {
+        if d[2] >= 0.0 && is_open_sky_cell(c) {
+            mk_hit(Surf::Sky, cell, o, [0.0, 0.0, -1.0], d, t_total, steps, 255, SlabPart::Whole, mirrored)
+        } else {
+            mk_hit(Surf::Miss, cell, o, [0.0; 3], d, t_max, steps, 255, SlabPart::Whole, mirrored)
+        }
+    };
 
     if (cell as usize) >= world.len() {
-        return mk_hit(Surf::Miss, cell, o, [0.0; 3], d, 0.0, 0, 255, SlabPart::Whole, false);
+        let t = if physical { t_max } else { 0.0 };
+        return mk_hit(Surf::Miss, cell, o, [0.0; 3], d, t, 0, 255, SlabPart::Whole, false);
     }
 
     loop {
@@ -136,6 +171,9 @@ pub fn march(world: &World, cell: CellId, o: [f32; 3], d: [f32; 3], t_max: f32, 
 
         if let Some((surf, n, index, part)) = best {
             if t_total + best_t > t_max {
+                if physical {
+                    return phys_runout(c, cell, o, d, t_total, steps, mirrored);
+                }
                 return mk_hit(Surf::Miss, cell, o, [0.0; 3], d, t_max, steps, 255, SlabPart::Whole, mirrored);
             }
             let pos = [o[0] + d[0] * best_t, o[1] + d[1] * best_t, o[2] + d[2] * best_t];
@@ -143,6 +181,9 @@ pub fn march(world: &World, cell: CellId, o: [f32; 3], d: [f32; 3], t_max: f32, 
         }
 
         if !t_exit.is_finite() || t_total + t_exit > t_max || steps >= max_steps {
+            if physical {
+                return phys_runout(c, cell, o, d, t_total, steps, mirrored);
+            }
             let clamped = t_max.min(t_total + if t_exit.is_finite() { t_exit } else { 0.0 });
             return mk_hit(Surf::Miss, cell, o, [0.0; 3], d, clamped, steps, 255, SlabPart::Whole, mirrored);
         }

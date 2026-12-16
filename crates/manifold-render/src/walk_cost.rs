@@ -8,8 +8,10 @@ use crate::shading::{
 
 /// Jobs of the light loop (0-9).
 pub const WALK_COST_JOBS: usize = 10;
-/// The G-buffer loop's iteration bound (`fs_gbuffer`'s `for (var iter ..; iter < 384; ..)`).
+/// The stylised G-buffer loop's iteration bound (`fs_gbuffer`'s `select(384, GBUFFER_PHYS_LOOP_BOUND, PHYSICAL)`).
 pub const GBUFFER_LOOP_BOUND: u32 = 384;
+/// The physical G-buffer loop's iteration bound (`GBUFFER_PHYS_LOOP_BOUND`).
+pub const PHYSICAL_GBUFFER_LOOP_BOUND: u32 = 1024;
 /// The stylised light loop's iteration bound (`fs_light`'s `420`).
 pub const STYLISED_LIGHT_LOOP_BOUND: u32 = 420;
 /// The physical light loop's iteration bound (`PHYS_LOOP_BOUND`).
@@ -43,11 +45,19 @@ impl WalkCostPixel {
         job < WALK_COST_JOBS && (self.cut_short & (1u16 << job)) != 0
     }
 
-    /// `gbuffer_iterations >= GBUFFER_LOOP_BOUND`: the primary ray reached its bound (it shows as
-    /// a miss; a hit committed on the last iteration also counts, as the G-buffer loop has no
-    /// separate done flag).
+    /// `gbuffer_iterations >= GBUFFER_LOOP_BOUND`: the primary ray reached its stylised bound.
     pub fn gbuffer_exhausted(&self) -> bool {
         self.gbuffer_iterations >= GBUFFER_LOOP_BOUND
+    }
+
+    /// True when `gbuffer_iterations` reached `shading`'s primary loop bound
+    /// (`GBUFFER_LOOP_BOUND` stylised, `PHYSICAL_GBUFFER_LOOP_BOUND` physical).
+    pub fn gbuffer_exhausted_for(&self, shading: ShadingModel) -> bool {
+        let bound = match shading {
+            ShadingModel::Stylised => GBUFFER_LOOP_BOUND,
+            ShadingModel::Physical => PHYSICAL_GBUFFER_LOOP_BOUND,
+        };
+        self.gbuffer_iterations >= bound
     }
 }
 
@@ -100,7 +110,7 @@ impl WalkCostPixels {
                 pixels += 1;
                 sum_gbuf += u64::from(p.gbuffer_iterations);
                 sum_gbuf_mesh += u64::from(p.gbuffer_mesh_iterations);
-                if p.gbuffer_exhausted() {
+                if p.gbuffer_exhausted_for(self.shading) {
                     count_gbuf_exhausted += 1;
                 }
                 sum_light += u64::from(p.light_iterations);
