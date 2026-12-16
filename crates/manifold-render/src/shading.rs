@@ -486,11 +486,22 @@ pub fn unpack_diff_alpha(a: f32) -> ([f32; 3], bool) {
     (oct_decode_n([px, py]), (b & 1024) != 0)
 }
 
+/// Bit 4 of `aux.a` (`AUX_FLAG_REACTIVE` in `light_phys.wgsl`): marks reactive pixels
+/// (emissive, glass, flicker-lit) for physical TSR history attenuation.
+#[doc(hidden)]
+pub const AUX_FLAG_REACTIVE: u32 = 16;
+
+/// Rust twin of `pack_aux_alpha_flags` in `light_phys.wgsl`.
+#[doc(hidden)]
+pub fn pack_aux_alpha_flags(direct_valid: bool, class: u32, extra_flags: u32) -> f32 {
+    let bits = u32::from(direct_valid) | ((class & 7) << 1) | (extra_flags & 0x7F0);
+    bits as f32
+}
+
 /// Rust twin of `pack_aux_alpha` in `light_phys.wgsl`.
 #[doc(hidden)]
 pub fn pack_aux_alpha(direct_valid: bool, class: u32) -> f32 {
-    let bits = u32::from(direct_valid) | ((class & 7) << 1);
-    bits as f32
+    pack_aux_alpha_flags(direct_valid, class, 0)
 }
 
 /// Rust twin of `unpack_aux_alpha` in `light_phys.wgsl`.
@@ -498,6 +509,12 @@ pub fn pack_aux_alpha(direct_valid: bool, class: u32) -> f32 {
 pub fn unpack_aux_alpha(a: f32) -> (bool, u32) {
     let b = unpack_bits_11(a);
     ((b & 1) != 0, (b >> 1) & 7)
+}
+
+/// Rust twin of `aux_alpha_flags` in `light_phys.wgsl`.
+#[doc(hidden)]
+pub fn unpack_aux_alpha_flags(a: f32) -> u32 {
+    unpack_bits_11(a) & 0x7F0
 }
 
 /// Rust twin of `dir_in_hit_chart` in `light_decl.wgsl`.

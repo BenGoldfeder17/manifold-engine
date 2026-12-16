@@ -627,6 +627,27 @@ fn emitter_sampled_here(pp: ptr<function, PhysPixel>, hit: PendingHit) -> bool {
   return false;
 }
 
+// True when `cell_id` itself or any baked luminaire illuminating it flickers.
+fn cell_has_flicker_luminaire(cell_id: u32) -> bool {
+  if (cell_id >= u.counts.y) {
+    return false;
+  }
+  let c = cells[cell_id];
+  if (cell_light(c) == LIGHT_FLICKER) {
+    return true;
+  }
+  for (var k: u32 = 0u; k < u32(LIGHTS_PER_CELL); k = k + 1u) {
+    let raw = c.light_src[k];
+    if (raw == NO_CELL) { continue; }
+    let src = raw & 0xFFFFu;
+    if (src == 0xFFFFu || src >= u.counts.y) { continue; }
+    if (cell_light(cells[src]) == LIGHT_FLICKER) {
+      return true;
+    }
+  }
+  return false;
+}
+
 fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
   if ((*pp).job != JOB_NONE) {
     end_job(pp, PHYS_OUTCOME_CUT);
@@ -689,6 +710,10 @@ fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
   out.spec_emissive = vec4<f32>(f16_safe((*pp).spec * p), (*pp).refl_dist);
   out.albedo_rough = vec4<f32>((*pp).s.albedo, (*pp).s.rough);
   let cls = ((*pp).s.flags >> PS_CLASS_SHIFT) & PS_CLASS_MASK;
-  out.aux = vec4<f32>(f16_safe((*pp).aux * p), pack_aux_alpha((*pp).direct_valid, cls));
+  let is_glass = cls == SURFACE_CLASS_THIN_GLASS || cls == SURFACE_CLASS_SOLID_GLASS;
+  let is_emissive = (*pp).aux.r > 0.0 || (*pp).aux.g > 0.0 || (*pp).aux.b > 0.0;
+  let is_flicker = cell_has_flicker_luminaire((*pp).h.cell);
+  let aux_flags = select(0u, AUX_FLAG_REACTIVE, is_glass || is_emissive || is_flicker);
+  out.aux = vec4<f32>(f16_safe((*pp).aux * p), pack_aux_alpha_flags((*pp).direct_valid, cls, aux_flags));
   return out;
 }

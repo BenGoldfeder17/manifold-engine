@@ -4,9 +4,10 @@
 struct UpscaleUniforms {
   // xy = output size, zw = render size
   sizes: vec4<f32>,
-  // x = history_valid (0 or 1), y = sharpness (0..1), z = blend_base (0.85..0.94), w = reset (0 or 1)
+  // x = history_valid (0 or 1), y = sharpness (0..1), z = blend_base (0.90 stylised / 0.95 physical), w = reset (0 or 1)
   params: vec4<f32>,
-  // xy = this frame's sub-pixel jitter in render pixels (sample = pixel centre + jitter, y down), zw = unused
+  // xy = this frame's sub-pixel jitter in render pixels (sample = pixel centre + jitter, y down),
+  // z = physical reconstructor mode (0 = stylised, 1 = physical), w = unused
   jitter: vec4<f32>,
 }
 
@@ -188,15 +189,24 @@ fn fs_tsr_accumulate(in: VsOut) -> @location(0) vec4<f32> {
   let hist_clamped_ycg = clamp(rgb_to_ycocg(hist_rgb), box_min, box_max);
   let hist_clamped = ycocg_to_rgb(hist_clamped_ycg);
 
+  let physical = u.jitter.z > 0.5;
   // Velocity-responsive history cap: a blend of `b` keeps at most `b / (1 - b)` samples of history.
   let mv_px = length(mv * osize);
   let motion_drop = clamp(mv_px / 48.0, 0.0, 0.30);
-  let history_blend = clamp(u.params.z - motion_drop, 0.65, 0.94);
+  var history_blend = clamp(u.params.z - motion_drop, 0.65, 0.94);
+  var cur_w = min(k_w, 1.0);
+  if (physical) {
+    let reactive_raw = textureLoad(t_color, center_i, 0).a;
+    let reactive_valid = (bitcast<u32>(reactive_raw) & 0x7F800000u) < 0x7F800000u;
+    let reactive = select(0.0, clamp(reactive_raw, 0.0, 1.0), reactive_valid);
+    let base_blend = clamp(u.params.z - motion_drop, 0.65, 0.95);
+    history_blend = mix(base_blend, 0.15, reactive);
+    cur_w = mix(cur_w, 1.0, reactive);
+  }
   let hist_cap = history_blend / (1.0 - history_blend);
   let hist_w = clamp(hist_weight_in, 0.0, hist_cap);
 
   // Current frame: kernel-weighted samples (a sample far from this output pixel counts for little).
-  let cur_w = min(k_w, 1.0);
   let cur = k_sum / max(k_w, 1.0e-6);
 
   // Karis HDR anti-flicker weighting on both terms.
@@ -239,6 +249,10 @@ fn fs_rcas_sharpen(in: VsOut) -> @location(0) vec4<f32> {
   // Clamp per channel to the 5-tap neighbourhood (a luma-only clamp would desaturate colour).
   let cmin = min(e, min(min(n, s), min(w, ea)));
   let cmax = max(e, max(max(n, s), max(w, ea)));
-  let out_c = clamp(sharpened, cmin * 0.9, cmax * 1.1 + vec3<f32>(0.02));
+  var out_c = clamp(sharpened, cmin * 0.9, cmax * 1.1 + vec3<f32>(0.02));
+  if (u.jitter.z > 0.5) {
+    // Physical mode: strict neighbourhood clamp eliminates sky-silhouette ringing overshoot.
+    out_c = clamp(sharpened, cmin, cmax);
+  }
   return vec4<f32>(max(out_c, vec3<f32>(0.0)), 1.0);
 }
