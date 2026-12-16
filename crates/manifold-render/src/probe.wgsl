@@ -646,10 +646,12 @@ fn fs_probe_blend(v: ProbeBlendVs) -> @location(0) vec4<f32> {
       let wn = max(-d, vec3<f32>(0.0));
       let wp2 = wp * wp;
       let wn2 = wn * wn;
-      dp = dp + wp2 * dist;
-      dn = dn + wn2 * dist;
-      swp = swp + wp2;
-      swn = swn + wn2;
+      let wp4 = wp2 * wp2;
+      let wn4 = wn2 * wn2;
+      dp = dp + wp4 * dist;
+      dn = dn + wn4 * dist;
+      swp = swp + wp4;
+      swn = swn + wn4;
       dsum = dsum + dist;
     }
   }
