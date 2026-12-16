@@ -38,9 +38,14 @@ impl RenderStats {
         let frames = stereo.len() / 2;
         let mut s = Self::default();
         let mut sum = 0.0f64;
-        for x in stereo {
-            s.peak = s.peak.max(x.abs());
-            sum += (*x as f64) * (*x as f64);
+        for &x in stereo {
+            let a = x.abs();
+            if a.is_nan() || s.peak.is_nan() {
+                s.peak = f32::NAN;
+            } else {
+                s.peak = s.peak.max(a);
+            }
+            sum += (x as f64) * (x as f64);
         }
         s.rms = (sum / stereo.len().max(1) as f64).sqrt() as f32;
         let sr = sample_rate.max(1) as usize;
@@ -51,11 +56,14 @@ impl RenderStats {
         for f in 1..frames {
             for c in 0..2 {
                 let d = (stereo[f * 2 + c] - stereo[(f - 1) * 2 + c]).abs();
-                if d > s.max_step {
+                if d.is_nan() && !s.max_step.is_nan() {
+                    s.max_step = f32::NAN;
+                    s.max_step_frame = f;
+                } else if !s.max_step.is_nan() && d > s.max_step {
                     s.max_step = d;
                     s.max_step_frame = f;
                 }
-                if d > 0.25 {
+                if d.is_nan() || d > 0.25 {
                     s.clicks += 1;
                 }
             }
@@ -630,3 +638,27 @@ pitch = 0.8
 rolloff = 0.2
 max_distance = 12.0
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_stats_propagates_non_finite_samples() {
+        let with_nan = RenderStats::of(&[0.1, -0.2, f32::NAN, 0.0, 0.2, 0.1], 8_000);
+        assert!(!with_nan.peak.is_finite());
+        assert!(!with_nan.rms.is_finite());
+        assert!(!with_nan.max_step.is_finite());
+        assert!(with_nan.clicks > 0);
+
+        let single_nan = RenderStats::of(&[f32::NAN, 0.0], 8_000);
+        assert!(!single_nan.peak.is_finite());
+        assert!(!single_nan.rms.is_finite());
+
+        let finite = RenderStats::of(&[0.0, 0.0, 0.5, -0.25], 8_000);
+        assert!((finite.peak - 0.5).abs() < 1e-6);
+        assert!((finite.max_step - 0.5).abs() < 1e-6);
+        assert_eq!(finite.max_step_frame, 1);
+        assert_eq!(finite.clicks, 1);
+    }
+}

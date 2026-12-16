@@ -391,7 +391,10 @@ impl AudioCenter {
         {
             return Some(false);
         }
-        if spatial && def.max_distance > 0.0 && distance > def.max_distance {
+        if !gain.is_finite() {
+            return Some(false);
+        }
+        if spatial && (!distance.is_finite() || (def.max_distance > 0.0 && distance > def.max_distance)) {
             return Some(false);
         }
         let pick = match def.choose {
@@ -425,7 +428,7 @@ impl AudioCenter {
         let catalog_gain =
             self.id_to_entry.get(&clip_id).and_then(|&i| self.entries.get(i)).map(|e| e.default_gain).unwrap_or(1.0);
         let eff = (gain * def.gain * gain_mul * catalog_gain * atten).clamp(0.0, 1.5);
-        if eff < 0.004 {
+        if !eff.is_finite() || eff < 0.004 {
             return Some(false);
         }
         if def.max_voices > 0 {
@@ -445,7 +448,7 @@ impl AudioCenter {
         self.push_voice(ActiveVoice {
             kind: SoundKind::AssetClip(clip_id),
             bus,
-            pan: if spatial { pan.clamp(-1.0, 1.0) } else { 0.0 },
+            pan: if spatial && pan.is_finite() { pan.clamp(-1.0, 1.0) } else { 0.0 },
             gain: eff,
             pitch,
             age: 0.0,
@@ -554,5 +557,29 @@ mod tests {
         for k in [SoundKind::LightClick, SoundKind::InteractChime, SoundKind::AgentAlert] {
             assert!(SOUND_CUE_NAMES.contains(&sound_cue_name(k).unwrap()));
         }
+    }
+
+    #[test]
+    fn palette_play_rejects_nan_distance_and_sanitizes_nan_pan() {
+        let sr = 8_000u32;
+        let mut ac = AudioCenter::new(sr);
+        ac.ambient_hum_gain = 0.0;
+        let clip = crate::AudioClip::from_mono(vec![0.5; 400], sr);
+        let clip_id = ac.register_sound("ping", clip, AudioBus::Sfx, false);
+        assert_ne!(clip_id, u16::MAX);
+        ac.load_palette_toml("[sounds.ping_ev]\nclips = [\"ping\"]\nmax_distance = 10.0\n", "test").unwrap();
+
+        // NaN distance and NaN gain are rejected instead of bypassing max_distance / audibility.
+        assert_eq!(ac.palette_play("ping_ev", AudioBus::Sfx, 0.0, f32::NAN, 1.0, true, 1.0), Some(false));
+        assert_eq!(ac.palette_play("ping_ev", AudioBus::Sfx, 0.0, 1.0, f32::NAN, true, 1.0), Some(false));
+        assert_eq!(ac.inspect().active_voices, 0);
+
+        // NaN pan is sanitized to center and renders finite audio.
+        assert_eq!(ac.palette_play("ping_ev", AudioBus::Sfx, f32::NAN, 1.0, 1.0, true, 1.0), Some(true));
+        assert_eq!(ac.inspect().active_voices, 1);
+        let mut out = vec![0.0f32; 400];
+        ac.render_stereo(&mut out);
+        assert!(out.iter().all(|s| s.is_finite()));
+        assert!(out.iter().any(|s| s.abs() > 0.01));
     }
 }

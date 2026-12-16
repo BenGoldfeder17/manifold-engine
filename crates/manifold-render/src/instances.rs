@@ -23,9 +23,31 @@ pub(crate) const CUTOUT_LEVEL_MAX: u32 = INST_CUTOUT_LEVEL_MASK;
 
 const CLEAR_LEVEL_MASK: u32 = !(INST_CUTOUT_LEVEL_MASK << INST_CUTOUT_LEVEL_SHIFT);
 
-/// Sentinel stored in `mesh_prev[i*4 + 3].y` (`bitcast<f32>`) when instance `i` has rigid motion
+/// Sentinel stored in `mesh_prev[i*4 + 3].y` (`0.0_f32`) when instance `i` has rigid motion
 /// only (no previous deformed triangle slice).
-pub(crate) const PREV_TRI_NONE: u32 = 0xFFFF_FFFF;
+pub(crate) const PREV_TRI_NONE: u32 = 0;
+
+/// Largest previous-frame triangle base offset (`vec4` index) representable by [`pack_prev_tri_base`].
+const PREV_TRI_BASE_MAX: u32 = (1 << 28) - 2;
+
+/// Encode a `mesh_prev` deformed-triangle base offset (`vec4` index) as a positive normal `f32`
+/// via `manifold_core::visuals::pack_word(base_vec4 + 1)`, so GPUs with FTZ never flush small
+/// offsets to zero and `0.0_f32` unambiguously denotes [`PREV_TRI_NONE`].
+#[inline]
+pub(crate) fn pack_prev_tri_base(base_vec4: u32) -> f32 {
+    manifold_core::visuals::pack_word(base_vec4 + 1)
+}
+
+/// Inverse of [`pack_prev_tri_base`], matching the unpack logic in `gbuffer.wgsl`.
+#[cfg(test)]
+fn unpack_prev_tri_base(v: f32) -> Option<u32> {
+    let raw = v.to_bits();
+    if raw == 0 || raw == 0xFFFF_FFFF || (raw & 0x7F80_0000) == 0x7F80_0000 || (raw & 0x0080_0000) == 0 {
+        return None;
+    }
+    let p = (raw & 0x007F_FFFF) | (((raw >> 24) & 0x1F) << 23);
+    p.checked_sub(1)
+}
 
 #[derive(Clone, Copy)]
 struct PrevRigidPose {
@@ -269,10 +291,8 @@ impl InstancePrep {
         }
 
         let none_bits = f32::from_bits(PREV_TRI_NONE);
+        debug_assert_eq!(PREV_TRI_NONE, 0);
         out_prev.resize(header_len, [0.0; 4]);
-        for i in 0..sorted_insts.len() {
-            out_prev[i * 4 + 3] = [0.0, none_bits, 0.0, 0.0];
-        }
 
         // Map `first_tri -> index` in `frame.deform_bvhs` and lazily extract mesh-order triangles.
         let mut deform_by_first: HashMap<u32, usize> = HashMap::new();
@@ -329,7 +349,7 @@ impl InstancePrep {
             let rigid_changed = prev.c2l != cur_c2l;
 
             let mut deform_changed = false;
-            let mut prev_tri_base = PREV_TRI_NONE;
+            let mut prev_tri_base: Option<u32> = None;
             if let Some(d_idx) = deform_idx {
                 let meta = &frame.deform_bvhs[d_idx];
                 if let Some(prev_def) = self.prev_deform.get(&(key, inst.meta[0]))
@@ -339,11 +359,12 @@ impl InstancePrep {
                 {
                     deform_changed = true;
                     if let Some(&existing_base) = uploaded_deform_base.get(&(key, meta.first_tri)) {
-                        prev_tri_base = existing_base;
+                        prev_tri_base = Some(existing_base);
                     } else {
                         let need = meta.tri_count as usize * 3;
                         if out_prev.len().saturating_add(need) <= max_prev_vec4s
                             && let Ok(base_vec4) = u32::try_from(out_prev.len())
+                            && base_vec4 <= PREV_TRI_BASE_MAX
                         {
                             out_prev.reserve(need);
                             for &orig in &meta.order {
@@ -353,7 +374,7 @@ impl InstancePrep {
                                 out_prev.push([e2[0], e2[1], e2[2], 0.0]);
                             }
                             uploaded_deform_base.insert((key, meta.first_tri), base_vec4);
-                            prev_tri_base = base_vec4;
+                            prev_tri_base = Some(base_vec4);
                         }
                     }
                 }
@@ -367,7 +388,8 @@ impl InstancePrep {
             out_prev[base] = prev.l2c[0];
             out_prev[base + 1] = prev.l2c[1];
             out_prev[base + 2] = prev.l2c[2];
-            out_prev[base + 3] = [1.0, f32::from_bits(prev_tri_base), 0.0, 0.0];
+            let tri_base_f32 = prev_tri_base.map_or(none_bits, pack_prev_tri_base);
+            out_prev[base + 3] = [1.0, tri_base_f32, 0.0, 0.0];
             any_valid = true;
         }
 
@@ -733,8 +755,14 @@ mod tests {
         assert_eq!(out.len(), 8 + 6);
         assert_eq!(out[3][0], 1.0);
         assert_eq!(out[7][0], 1.0);
-        assert_eq!(out[3][1].to_bits(), 8);
-        assert_eq!(out[7][1].to_bits(), 8);
+        let v3 = out[3][1];
+        let v7 = out[7][1];
+        assert!(!v3.is_subnormal() && v3.is_finite() && v3 > 0.0, "out[3][1] must be normal f32, got {v3:?}");
+        assert!(!v7.is_subnormal() && v7.is_finite() && v7 > 0.0, "out[7][1] must be normal f32, got {v7:?}");
+        assert_eq!(v3.to_bits(), pack_prev_tri_base(8).to_bits());
+        assert_eq!(v7.to_bits(), pack_prev_tri_base(8).to_bits());
+        assert_eq!(unpack_prev_tri_base(v3), Some(8));
+        assert_eq!(unpack_prev_tri_base(v7), Some(8));
         // BVH slot 0 on frame 1 is mesh_tri 1 -> must hold frame 0's `t0_b`.
         assert_eq!(out[8], [0.0, 0.0, 1.0, 0.0]);
         assert_eq!(out[9], [0.5, 0.0, 0.0, 0.0]);
@@ -743,5 +771,19 @@ mod tests {
         assert_eq!(out[11], [0.0, 0.0, 0.0, 0.0]);
         assert_eq!(out[12], [1.0, 0.0, 0.0, 0.0]);
         assert_eq!(out[13], [0.0, 1.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn prev_tri_base_encoding_is_strictly_normal_and_round_trips() {
+        for base in [0u32, 4, 8, 1024, 0x007F_FFFE, 0x007F_FFFF, PREV_TRI_BASE_MAX] {
+            let v = pack_prev_tri_base(base);
+            assert!(!v.is_subnormal() && v.is_finite() && v > 0.0, "base {base} encoded to non-normal {v:?}");
+            assert_eq!(unpack_prev_tri_base(v), Some(base), "base {base} failed round-trip");
+        }
+        assert_eq!(unpack_prev_tri_base(f32::from_bits(PREV_TRI_NONE)), None);
+        assert_eq!(unpack_prev_tri_base(f32::from_bits(0xFFFF_FFFF)), None);
+        assert_eq!(unpack_prev_tri_base(f32::INFINITY), None);
+        assert_eq!(unpack_prev_tri_base(f32::NAN), None);
+        assert_eq!(unpack_prev_tri_base(f32::from_bits(8)), None);
     }
 }

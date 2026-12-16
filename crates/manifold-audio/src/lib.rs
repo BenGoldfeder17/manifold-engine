@@ -191,7 +191,8 @@ impl CrossfadeDeck {
         if self.current.as_deref() == Some(slug.as_str()) {
             return;
         }
-        if crossfade_secs <= 0.01 || self.tracks.is_empty() {
+        let base_gain = if base_gain.is_finite() { base_gain } else { 0.0 };
+        if !crossfade_secs.is_finite() || crossfade_secs <= 0.01 || self.tracks.is_empty() {
             self.tracks.clear();
             self.tracks.push(LoopingDeckTrack {
                 slug: slug.clone(),
@@ -243,7 +244,7 @@ impl CrossfadeDeck {
 
     fn stop(&mut self, fade_out_secs: f32) {
         self.current = None;
-        if fade_out_secs <= 0.01 {
+        if !fade_out_secs.is_finite() || fade_out_secs <= 0.01 {
             self.tracks.clear();
         } else {
             let rate = 1.0 / fade_out_secs;
@@ -432,10 +433,12 @@ impl AudioCenter {
         self.warn_once(msg);
     }
 
-    /// Add a voice, replacing the oldest at the limit (never grows the reserved capacity).
+    /// Add a voice, replacing the oldest non-music voice at the limit so SFX bursts do not steal
+    /// an active score stinger or bridge (never grows the reserved capacity).
     pub(crate) fn push_voice(&mut self, v: ActiveVoice) {
         if self.voices.len() >= MAX_VOICES {
-            self.voices.remove(0);
+            let evict = self.voices.iter().position(|voice| !voice.music_cue).unwrap_or(0);
+            self.voices.remove(evict);
         }
         self.voices.push(v);
     }
@@ -758,12 +761,13 @@ impl AudioCenter {
     }
 
     pub fn apply_catalog(&mut self, catalog: &AudioCenterCatalog) {
+        let vol = |v: f32, cur: f32| if v.is_finite() { v.clamp(0.0, 1.5) } else { cur };
         self.bus_volumes = [
-            catalog.master_volume,
-            catalog.music_volume,
-            catalog.ambience_volume,
-            catalog.sfx_volume,
-            catalog.ui_volume,
+            vol(catalog.master_volume, self.bus_volumes[AudioBus::Master as usize]),
+            vol(catalog.music_volume, self.bus_volumes[AudioBus::Music as usize]),
+            vol(catalog.ambience_volume, self.bus_volumes[AudioBus::Ambience as usize]),
+            vol(catalog.sfx_volume, self.bus_volumes[AudioBus::Sfx as usize]),
+            vol(catalog.ui_volume, self.bus_volumes[AudioBus::Ui as usize]),
         ];
         self.entries.clear();
         self.slug_to_entry.clear();
@@ -799,6 +803,9 @@ impl AudioCenter {
     }
 
     pub fn set_bus_volume(&mut self, bus: AudioBus, volume: f32) {
+        if !volume.is_finite() {
+            return;
+        }
         self.bus_volumes[bus as usize] = volume.clamp(0.0, 1.5);
     }
 
@@ -1120,13 +1127,21 @@ impl AudioCenter {
 
     /// `pitch` is the caller's playback rate (already clamped); it multiplies the jitter.
     fn trigger_with_bus(&mut self, cue: SoundCue, bus: AudioBus, pitch_variance: f32, pitch: f32) {
-        let atten = if bus == AudioBus::Ui { 1.0 } else { distance_attenuation(cue.distance) };
-        let eff_gain = (cue.gain * atten).clamp(0.0, 1.5);
-        if eff_gain < MIN_AUDIBLE_GAIN {
+        if !cue.gain.is_finite() || (bus != AudioBus::Ui && !cue.distance.is_finite()) {
             return;
         }
-        let jitter =
-            if pitch_variance > 0.0 { 1.0 + self.next_white_noise() * pitch_variance } else { 1.0 }.clamp(0.75, 1.35);
+        let atten = if bus == AudioBus::Ui { 1.0 } else { distance_attenuation(cue.distance) };
+        let eff_gain = (cue.gain * atten).clamp(0.0, 1.5);
+        if !eff_gain.is_finite() || eff_gain < MIN_AUDIBLE_GAIN {
+            return;
+        }
+        let pan = if cue.pan.is_finite() { cue.pan.clamp(-1.0, 1.0) } else { 0.0 };
+        let pitch = clamp_pitch(pitch);
+        let jitter = if pitch_variance.is_finite() && pitch_variance > 0.0 {
+            (1.0 + self.next_white_noise() * pitch_variance).clamp(0.75, 1.35)
+        } else {
+            1.0
+        };
 
         let base_dur = match cue.kind {
             SoundKind::Footstep(_) => 0.18,
@@ -1149,7 +1164,7 @@ impl AudioCenter {
         self.push_voice(ActiveVoice {
             kind: cue.kind,
             bus,
-            pan: cue.pan.clamp(-1.0, 1.0),
+            pan,
             gain: eff_gain,
             pitch: rate,
             age: 0.0,
@@ -1776,8 +1791,14 @@ pub fn decode_wav(bytes: &[u8]) -> Result<AudioClip, String> {
         (WAVE_FORMAT_PCM, 16) => |s| i16::from_le_bytes([s[0], s[1]]) as f32 / 32_768.0,
         (WAVE_FORMAT_PCM, 24) => |s| (i32::from_le_bytes([0, s[0], s[1], s[2]]) >> 8) as f32 / 8_388_608.0,
         (WAVE_FORMAT_PCM, 32) => |s| i32::from_le_bytes([s[0], s[1], s[2], s[3]]) as f32 / 2_147_483_648.0,
-        (WAVE_FORMAT_IEEE_FLOAT, 32) => |s| f32::from_le_bytes([s[0], s[1], s[2], s[3]]),
-        (WAVE_FORMAT_IEEE_FLOAT, 64) => |s| f64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]) as f32,
+        (WAVE_FORMAT_IEEE_FLOAT, 32) => |s| {
+            let v = f32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+            if v.is_finite() { v } else { 0.0 }
+        },
+        (WAVE_FORMAT_IEEE_FLOAT, 64) => |s| {
+            let v = f64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]) as f32;
+            if v.is_finite() { v } else { 0.0 }
+        },
         (WAVE_FORMAT_PCM, b) => return Err(format!("unsupported WAV PCM bit depth {b}")),
         (WAVE_FORMAT_IEEE_FLOAT, b) => return Err(format!("unsupported WAV float bit depth {b}")),
         (tag, _) => {
@@ -2396,5 +2417,134 @@ mod tests {
 
         let expected = [vorbis_bos, vorbis_hdrs, vorbis_audio].concat();
         assert_eq!(vorbis_only(&bytes, &pages, &[2]), expected);
+    }
+
+    #[test]
+    fn decode_wav_sanitizes_non_finite_float_samples() {
+        let f32s: Vec<u8> =
+            [f32::NAN, 0.25, f32::INFINITY, f32::NEG_INFINITY].iter().flat_map(|s| s.to_le_bytes()).collect();
+        let c32 = decode_wav(&test_wav(WAVE_FORMAT_IEEE_FLOAT, 1, 8_000, 32, &[], &f32s)).unwrap();
+        assert_eq!(c32.samples_left, vec![0.0, 0.25, 0.0, 0.0]);
+        assert_eq!(c32.samples_right, vec![0.0, 0.25, 0.0, 0.0]);
+
+        let f64s: Vec<u8> = [f64::NAN, -0.5, f64::INFINITY, 1.0e300].iter().flat_map(|s| s.to_le_bytes()).collect();
+        let c64 = decode_wav(&test_wav(WAVE_FORMAT_IEEE_FLOAT, 1, 8_000, 64, &[], &f64s)).unwrap();
+        assert_eq!(c64.samples_left, vec![0.0, -0.5, 0.0, 0.0]);
+
+        // Playing the sanitized float clip produces finite mixed stereo output.
+        let mut ac = AudioCenter::new(8_000);
+        ac.register_clip(910, c32);
+        ac.register_entry(music_entry(910, "nan_float", AudioBus::Sfx));
+        assert!(ac.play_sfx("nan_float", 0.0, 0.0, 1.0));
+        let mut out = vec![0.0f32; 200];
+        ac.render_stereo(&mut out);
+        assert!(out.iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn crossfade_deck_non_finite_fade_and_gain_do_not_poison_mix() {
+        let sr = 8_000u32;
+        let mut clips = HashMap::new();
+        clips.insert(911, Arc::new(AudioClip::from_mono(vec![0.4; sr as usize], sr)));
+        clips.insert(912, Arc::new(AudioClip::from_mono(vec![-0.4; sr as usize], sr)));
+
+        let mut deck = CrossfadeDeck::default();
+        deck.play("a".into(), 911, 0.8, 0.0);
+        deck.play("b".into(), 912, 0.8, f32::NAN);
+        assert_eq!(deck.tracks.len(), 1);
+        for _ in 0..64 {
+            let s = deck.sample(1.0 / sr as f64, &clips);
+            assert!(s[0].is_finite() && s[1].is_finite());
+        }
+
+        deck.play("a".into(), 911, f32::NAN, 0.5);
+        for _ in 0..64 {
+            let s = deck.sample(1.0 / sr as f64, &clips);
+            assert!(s[0].is_finite() && s[1].is_finite());
+        }
+
+        deck.stop(f32::NAN);
+        assert!(deck.tracks.is_empty());
+        assert_eq!(deck.sample(1.0 / sr as f64, &clips), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn non_finite_bus_volumes_and_cues_do_not_poison_mix() {
+        let mut ac = AudioCenter::new(8_000);
+        let sfx_before = ac.bus_volume(AudioBus::Sfx);
+        let master_before = ac.bus_volume(AudioBus::Master);
+        ac.set_bus_volume(AudioBus::Sfx, f32::NAN);
+        ac.set_bus_volume(AudioBus::Master, f32::INFINITY);
+        assert_eq!(ac.bus_volume(AudioBus::Sfx), sfx_before);
+        assert_eq!(ac.bus_volume(AudioBus::Master), master_before);
+
+        let cat = AudioCenterCatalog {
+            master_volume: f32::NAN,
+            music_volume: f32::NEG_INFINITY,
+            ..AudioCenterCatalog::default()
+        };
+        ac.apply_catalog(&cat);
+        for b in AudioBus::ALL {
+            assert!(ac.bus_volume(b).is_finite(), "bus {b:?} must stay finite");
+        }
+
+        // Non-finite gain and distance cues are rejected rather than bypassing MIN_AUDIBLE_GAIN.
+        ac.trigger(SoundCue { kind: SoundKind::ImpactKnock, pan: 0.0, distance: 1.0, gain: f32::NAN });
+        ac.trigger(SoundCue { kind: SoundKind::ImpactKnock, pan: 0.0, distance: f32::NAN, gain: 1.0 });
+        ac.trigger(SoundCue { kind: SoundKind::ImpactKnock, pan: 0.0, distance: 1.0, gain: f32::INFINITY });
+        assert_eq!(ac.inspect().active_voices, 0);
+
+        // Non-finite pan is sanitized to center so render_stereo stays finite.
+        ac.trigger(SoundCue { kind: SoundKind::ImpactKnock, pan: f32::NAN, distance: 1.0, gain: 1.0 });
+        assert_eq!(ac.inspect().active_voices, 1);
+        assert_eq!(ac.voices[0].pan, 0.0);
+
+        let mut out = vec![0.0f32; 400];
+        ac.render_stereo(&mut out);
+        assert!(out.iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn sfx_burst_does_not_evict_music_cue_voice() {
+        let mut ac = AudioCenter::new(8_000);
+        let bridge_id = 777u16;
+        ac.push_voice(ActiveVoice {
+            kind: SoundKind::AssetClip(bridge_id),
+            bus: AudioBus::Music,
+            pan: 0.0,
+            gain: 1.0,
+            pitch: 1.0,
+            age: 0.0,
+            duration: 4.0,
+            tag: NO_TAG,
+            music_cue: true,
+        });
+
+        for _ in 0..(MAX_VOICES + 16) {
+            ac.trigger(SoundCue { kind: SoundKind::ImpactKnock, pan: 0.0, distance: 1.0, gain: 1.0 });
+        }
+        assert_eq!(ac.voices.len(), MAX_VOICES);
+        assert!(
+            ac.voices.iter().any(|v| v.music_cue && v.kind == SoundKind::AssetClip(bridge_id)),
+            "music cue voice must not be evicted by SFX bursts"
+        );
+
+        // If every active slot holds a music cue, the oldest music cue is evicted at the limit.
+        let mut all_music = AudioCenter::new(8_000);
+        for i in 0..(MAX_VOICES as u16 + 4) {
+            all_music.push_voice(ActiveVoice {
+                kind: SoundKind::AssetClip(i),
+                bus: AudioBus::Music,
+                pan: 0.0,
+                gain: 1.0,
+                pitch: 1.0,
+                age: 0.0,
+                duration: 4.0,
+                tag: NO_TAG,
+                music_cue: true,
+            });
+        }
+        assert_eq!(all_music.voices.len(), MAX_VOICES);
+        assert_eq!(all_music.voices[0].kind, SoundKind::AssetClip(4));
     }
 }

@@ -13,7 +13,7 @@ const MESH_TEX_LOD_BIAS: f32 = -0.25;
 // (geometric mean of the two footprint axes, 1 and 1/cos), plus MESH_TEX_LOD_BIAS. No dpdx/dpdy.
 fn mesh_tex_lod(inst: GpuMeshInst, tri: GpuMeshTri, tdim: f32, footprint: f32, cos_view: f32) -> f32 {
   let duv1 = tri.uv01.zw - tri.uv01.xy;
-  let duv2 = tri.uv2.xy - tri.uv01.xy;
+  let duv2 = tri.uv2_xy - tri.uv01.xy;
   let uv_area = abs(duv1.x * duv2.y - duv1.y * duv2.x);
   let geo_area = length(cross(tri.e1, tri.e2));
   let local_per_cell = length(inst.c2l_row0.xyz);
@@ -123,12 +123,12 @@ fn mesh_word_load0(w: u32, uv: vec2<f32>) -> vec4<f32> {
   return textureLoad(t_mesh_tex, pp, idx, 0);
 }
 
-// Packed per-vertex tangent layout in `GpuMeshTri.uv2.w` (`manifold_assets::tangents`).
+// Packed per-vertex tangent layout in `GpuMeshTri.tangents` (`manifold_assets::tangents`).
 const TANGENT_PRESENT_BIT: u32 = 0x80000000u;
 const TANGENT_SIGN_BIT: u32 = 0x40000000u;
 const TANGENT_ANGLE_MASK: u32 = 0x3FFu;
 const TANGENT_ANGLE_STEP: f32 = 6.283185307179586 / 1024.0;
-const TANGENT_BASIS_Z_SPLIT: f32 = -0.6;
+const TANGENT_BASIS_Z_SPLIT: f32 = -0.6137;
 
 struct TangentBasis {
   b1: vec3<f32>,
@@ -161,7 +161,7 @@ struct MeshTangentFrame {
 }
 
 fn mesh_tangent_frame(inst: GpuMeshInst, tri: GpuMeshTri, bary: vec2<f32>, n: vec3<f32>) -> MeshTangentFrame {
-  let packed = bitcast<u32>(tri.uv2.w);
+  let packed = tri.tangents;
   if ((packed & TANGENT_PRESENT_BIT) != 0u) {
     let n0 = oct_decode_snorm16(tri.normals.x);
     let n1 = oct_decode_snorm16(tri.normals.y);
@@ -186,7 +186,7 @@ fn mesh_tangent_frame(inst: GpuMeshInst, tri: GpuMeshTri, bary: vec2<f32>, n: ve
     }
   }
   let duv1 = tri.uv01.zw - tri.uv01.xy;
-  let duv2 = tri.uv2.xy - tri.uv01.xy;
+  let duv2 = tri.uv2_xy - tri.uv01.xy;
   let det = duv1.x * duv2.y - duv1.y * duv2.x;
   if (abs(det) <= 1.0e-12) {
     return MeshTangentFrame(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), false);
@@ -410,8 +410,9 @@ fn shade_mesh_primary(h: PrimaryHit) -> PrimarySurface {
     dot(inst.c2l_row2.xyz, h.pos) + inst.c2l_row2.w,
   );
   let bary = mesh_tri_bary(tri, p_local);
-  let id = (tri.material >> TRI_MATERIAL_SHIFT) & TRI_MATERIAL_MASK;
-  let m = mesh_materials.m[min(id, MESH_MATERIAL_COUNT - 1u)];
+  let raw_id = (tri.material >> TRI_MATERIAL_SHIFT) & TRI_MATERIAL_MASK;
+  let id = select(0u, raw_id, raw_id < MESH_MATERIAL_COUNT);
+  let m = mesh_materials.m[id];
   if (PHYSICAL || (id != 0u && (m.flags.x & MESH_MAT_AUTHORED) != 0u)) {
     return shade_mesh_pbr(h, inst, tri, bary, id, m);
   }

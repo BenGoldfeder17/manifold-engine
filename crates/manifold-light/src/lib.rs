@@ -227,7 +227,7 @@ fn bake_cell_lights(world: &World, c: CellId, cfg: &BakeConfig, profile_lumens: 
         }
         let base = source_intensity(world, u.cell, u.cell == c && u.depth == 0, cfg);
         let lumen_w = profile_lumen_weight(world, u.cell, profile_lumens);
-        if base <= 0.0 || lumen_w <= 0.0 || trans[i] <= 0.0 {
+        if !base.is_finite() || base <= 0.0 || !lumen_w.is_finite() || lumen_w <= 0.0 || trans[i] <= 0.0 {
             continue;
         }
         let own_z = src_cell.ceil.at(0.5, 0.5) - cfg.panel_drop;
@@ -242,7 +242,13 @@ fn bake_cell_lights(world: &World, c: CellId, cfg: &BakeConfig, profile_lumens: 
         let raw_strength = base * trans[i] * range_fade / (1.0 + cfg.dist_atten * dist);
         let strength = raw_strength.clamp(0.0, 1.0);
         let rank = raw_strength * lumen_w;
-        if strength <= 0.0 || rank <= 0.0 {
+        if !raw_strength.is_finite()
+            || !strength.is_finite()
+            || !rank.is_finite()
+            || !pos.iter().all(|v| v.is_finite())
+            || strength <= 0.0
+            || rank <= 0.0
+        {
             continue;
         }
         candidates.push(Candidate { light: LightRef { pos, strength, src: u.cell }, rank, depth: u.depth });
@@ -342,10 +348,13 @@ fn compute_cell_ambients(world: &World, cfg: &BakeConfig) -> Vec<f32> {
         q.clear();
         q.push_back(cid);
         // Fade compounds per step: v(d+1) = base + (v(d) - base) * t(d+1)^2, v(0) = a.
-        let mut level = vec![a];
-        for d in 0..cfg.ambient_range {
-            let t = 1.0 - ((d + 1) as f32 / (cfg.ambient_range + 1) as f32);
-            let prev_v = level[d as usize];
+        let steps = (cfg.ambient_range as usize).min(n.saturating_sub(1));
+        let mut level = Vec::with_capacity(steps + 1);
+        level.push(a);
+        let denom = cfg.ambient_range.saturating_add(1) as f32;
+        for d in 0..steps {
+            let t = 1.0 - ((d + 1) as f32 / denom);
+            let prev_v = level[d];
             level.push(cfg.ambient_base + (prev_v - cfg.ambient_base) * t * t);
         }
         while let Some(cur) = q.pop_front() {
@@ -440,5 +449,26 @@ mod tests {
         world.cell_mut(indoor.at(1, 1)).light = Light::On;
         let dirty = rebake_around(&world, &mut baked, &[indoor.at(1, 1)], &cfg);
         assert!(dirty.contains(&indoor.at(1, 1)));
+    }
+
+    #[test]
+    fn bake_handles_nan_intensity_and_max_ambient_range() {
+        let mut b = WorldBuilder::new();
+        let room = b.euclidean_room(2, 2, 0.0, CEIL, mat::WHITE_TILE, mat::PLASTER, mat::CEIL_TILE, false, 1);
+        b.cell_mut(room.at(0, 0)).light = Light::On;
+        b.cell_mut(room.at(1, 0)).light = Light::Flicker;
+        let world = b.finish(LevelMeta::default());
+
+        let cfg = BakeConfig { intensity_on: f32::NAN, ambient_range: u32::MAX, ..Default::default() };
+        let baked = bake(&world, &cfg);
+        for slots in &baked.lights {
+            for l in slots {
+                assert!(l.strength.is_finite(), "non-finite strength: {l:?}");
+                assert!(l.pos.iter().all(|v| v.is_finite()), "non-finite pos: {l:?}");
+            }
+        }
+        for amb in &baked.ambient {
+            assert!(amb.iter().all(|v| v.is_finite()), "non-finite ambient: {amb:?}");
+        }
     }
 }

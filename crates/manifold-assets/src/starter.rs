@@ -1601,12 +1601,13 @@ impl AssetRegistry {
             }
 
             // 4. Standard (256) layers: bounded only by MAX_MESH_TEXTURE_LAYERS (never refused by budget).
-            if self.mesh_textures.len() + mesh.textures.len() > MAX_MESH_TEXTURE_LAYERS {
+            let used_std = self.mesh_textures.len() + self.custom_pbr_layers.len();
+            if used_std + mesh.textures.len() > MAX_MESH_TEXTURE_LAYERS {
                 return Err(format!(
                     "mesh '{}' needs {} texture layers but only {} of {MAX_MESH_TEXTURE_LAYERS} are free",
                     mesh.id,
                     mesh.textures.len(),
-                    MAX_MESH_TEXTURE_LAYERS - self.mesh_textures.len()
+                    MAX_MESH_TEXTURE_LAYERS.saturating_sub(used_std)
                 ));
             }
             if mesh.textures.is_empty() {
@@ -1737,8 +1738,21 @@ impl AssetRegistry {
     }
 
     /// Error when a triangle of `mesh` names a layer of `class` (relative to the mesh's base for
-    /// that class) that the registry does not hold.
+    /// that class) that the registry does not hold, or uses a shared huge layer on an alpha-cutout
+    /// triangle.
     fn check_shared_layers(&self, mesh: &MeshAsset, class: MeshTexClass) -> Result<(), String> {
+        if class == MeshTexClass::Huge
+            && mesh
+                .parts
+                .iter()
+                .flat_map(|p| p.tris.iter())
+                .any(|t| t.alpha_cutoff > 0.0 && mesh_tex_class(t.tex_layer) == Some(MeshTexClass::Huge))
+        {
+            return Err(format!(
+                "mesh '{}' uses a huge (2048x2048) texture layer on an alpha-cutout triangle (cut-out layers stay at 1024 or below)",
+                mesh.id
+            ));
+        }
         let base = match class {
             MeshTexClass::Standard => mesh.tex_base as u64,
             MeshTexClass::Large => mesh.large_tex_base as u64,
@@ -1773,7 +1787,7 @@ impl AssetRegistry {
                 rgba.len()
             ));
         }
-        if self.mesh_textures.len() >= MAX_MESH_TEXTURE_LAYERS {
+        if self.mesh_textures.len() + self.custom_pbr_layers.len() >= MAX_MESH_TEXTURE_LAYERS {
             return Err(format!("all {MAX_MESH_TEXTURE_LAYERS} mesh texture layers are in use"));
         }
         self.mesh_textures.push(Arc::from(rgba));
@@ -2629,6 +2643,9 @@ impl AssetRegistry {
         let mut insert_seen: Vec<bool> = Vec::new();
         let mut used_static: Vec<usize> = Vec::new();
         for p in placements {
+            if !p.view_model && !p.ray_mask.any() {
+                continue;
+            }
             let Some(&idx) = self.mesh_lookup.get(p.mesh_id) else {
                 continue;
             };
@@ -7083,5 +7100,58 @@ mod registry_tests {
         let (pg, pv) = (peak(grass), peak(gravel));
         assert!(pg > 0.01, "grass step is silent (peak {pg})");
         assert!(pg < pv, "grass peak {pg} is not below gravel's {pv}");
+    }
+
+    #[test]
+    fn hidden_placements_do_not_enter_mesh_pool() {
+        let mut reg = AssetRegistry::builtin_starter();
+        let mesh = textured_quad("hidden_static", crate::bvh::NO_MESH_TEX);
+        reg.add_mesh(mesh, false).unwrap();
+
+        let mut wb = manifold_core::WorldBuilder::new();
+        let room = wb.euclidean_room(
+            2,
+            2,
+            0.0,
+            CEIL,
+            manifold_core::consts::mat::CONCRETE,
+            manifold_core::consts::mat::BRICK,
+            manifold_core::consts::mat::CEIL_TILE,
+            false,
+            0,
+        );
+        let world = wb.finish(manifold_core::world::LevelMeta::default());
+        let hidden = MeshPlacement {
+            mesh_id: "hidden_static",
+            pose: Pose::new(room.at(0, 0), 0.5, 0.5, 0.0),
+            ray_mask: crate::bvh::RayMask { primary: false, shadow: false, secondary: false },
+            ..MeshPlacement::default()
+        };
+        let frame = reg.build_gpu_frame_with_clips(&world, &[hidden], &[]);
+        assert!(frame.instances.is_empty());
+        assert!(reg.mesh_pool().tris().is_empty());
+        assert_eq!(reg.frame_build_stats().pool_appends, 0);
+    }
+
+    #[test]
+    fn custom_pbr_layers_count_toward_standard_texture_cap_and_huge_cutouts_rejected() {
+        let mut reg = AssetRegistry::builtin_starter();
+        reg.custom_pbr_layers.resize(MAX_MESH_TEXTURE_LAYERS, Vec::new());
+        assert!(reg.add_texture_layer(vec![0u8; MESH_TEX_BYTES]).is_err());
+        let mut m = textured_quad("overflow_with_overrides", 0);
+        m.push_texture(vec![0u8; MESH_TEX_BYTES]).unwrap();
+        assert!(reg.add_mesh(m, false).is_err());
+
+        let mut reg2 = AssetRegistry::builtin_starter();
+        let huge_word = reg2.add_huge_texture_layer(vec![255u8; HUGE_MESH_TEX_BYTES]).unwrap();
+        assert_eq!(mesh_tex_class(huge_word), Some(MeshTexClass::Huge));
+        let mut pb = PartBuilder::new(0);
+        pb.set_texture(huge_word);
+        pb.set_alpha_cutoff(0.5);
+        pb.add_box([0.0; 3], [1.0; 3], [1.0; 4], 0.5, 0.0);
+        let nodes = vec![MeshNode::from_trs("root", None, [0.0; 3], QUAT_IDENTITY, [1.0; 3])];
+        let cutout_huge =
+            MeshAsset::finish("huge_cutout_shared", CoordSpace::ManifoldZUp, nodes, vec![pb.finish()], None, 1.0);
+        assert!(reg2.add_mesh(cutout_huge, false).is_err());
     }
 }

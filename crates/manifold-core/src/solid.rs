@@ -298,6 +298,9 @@ pub fn edge_blocks(cell: &Cell, e: u8, f: f32, zlo: f32, zhi: f32) -> bool {
 
 /// Slab intersection returning `(t_near, outward_normal)` when `t_near >= 0`.
 pub fn ray_box(o: [f32; 3], d: [f32; 3], b: &SolidBox) -> Option<(f32, [f32; 3])> {
+    if !o.iter().all(|v| v.is_finite()) || !d.iter().all(|v| v.is_finite()) {
+        return None;
+    }
     let mut t_near = f32::NEG_INFINITY;
     let mut t_far = f32::INFINITY;
     let mut axis = 0usize;
@@ -325,4 +328,18 @@ pub fn ray_box(o: [f32; 3], d: [f32; 3], b: &SolidBox) -> Option<(f32, [f32; 3])
     let mut n = [0.0; 3];
     n[axis] = if d[axis] > 0.0 { -1.0 } else { 1.0 };
     Some((t_near, n))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ray_box_rejects_non_finite_origin_or_direction() {
+        let b = SolidBox { lo: [0.2, 0.2, 0.0], hi: [0.8, 0.8, 1.0], tag: Tag::Prop { part: 0 } };
+        assert!(ray_box([0.0, 0.5, 0.5], [1.0, 0.0, 0.0], &b).is_some());
+        assert!(ray_box([f32::NAN, 0.5, 0.5], [1.0, 0.0, 0.0], &b).is_none());
+        assert!(ray_box([0.0, 0.5, 0.5], [f32::NAN, 1.0, 0.0], &b).is_none());
+        assert!(ray_box([0.0, 0.5, 0.5], [1.0, f32::INFINITY, 0.0], &b).is_none());
+    }
 }

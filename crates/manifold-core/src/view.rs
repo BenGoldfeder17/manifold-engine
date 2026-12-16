@@ -596,28 +596,60 @@ fn planckian_uv(t: f64) -> [f64; 2] {
     [u, v]
 }
 
+const BRADFORD_CAT: [[f64; 3]; 3] = [[0.8951, 0.2664, -0.1614], [-0.7502, 1.7135, 0.0367], [0.0389, -0.0685, 1.0296]];
+
+fn uv_to_xy_f64(uv: [f64; 2]) -> [f64; 2] {
+    let denom = 2.0 * uv[0] - 8.0 * uv[1] + 4.0;
+    [3.0 * uv[0] / denom, 2.0 * uv[1] / denom]
+}
+
+fn source_xy_in_positive_cone_gamut(xy: [f64; 2]) -> bool {
+    let [x, y] = xy;
+    let z = 1.0 - x - y;
+    if y <= 1.0e-6 || z < 0.005 {
+        return false;
+    }
+    let cone = mat3_vec_f64(BRADFORD_CAT, [x / y, 1.0, z / y]);
+    cone[0] >= 0.01 && cone[1] >= 0.01 && cone[2] >= 0.01
+}
+
 fn white_balance_source_xy_f64(temperature_k: f32, tint: f32) -> [f64; 2] {
     let t = if temperature_k.is_finite() { f64::from(temperature_k).clamp(1500.0, 15000.0) } else { 6500.0 };
     let k = if tint.is_finite() { f64::from(tint).clamp(-1.0, 1.0) } else { 0.0 };
     const UV_D65: [f64; 2] = [0.197_830, 0.312_220];
     let uv_t = planckian_uv(t);
     let uv_6500 = planckian_uv(6500.0);
-    let mut uv = [UV_D65[0] + (uv_t[0] - uv_6500[0]), UV_D65[1] + (uv_t[1] - uv_6500[1])];
+    let base = [UV_D65[0] + (uv_t[0] - uv_6500[0]), UV_D65[1] + (uv_t[1] - uv_6500[1])];
     let uv_hi = planckian_uv(t + 1.0);
     let uv_lo = planckian_uv(t - 1.0);
     let du = uv_hi[0] - uv_lo[0];
     let dv = uv_hi[1] - uv_lo[1];
     let len = (du * du + dv * dv).sqrt();
+    let mut step = [0.0, 0.0];
     if len > 0.0 {
         let mut n = [-dv / len, du / len];
         if n[1] < 0.0 {
             n = [-n[0], -n[1]];
         }
-        uv[0] += k * 0.02 * n[0];
-        uv[1] += k * 0.02 * n[1];
+        step = [k * 0.02 * n[0], k * 0.02 * n[1]];
     }
-    let denom = 2.0 * uv[0] - 8.0 * uv[1] + 4.0;
-    [3.0 * uv[0] / denom, 2.0 * uv[1] / denom]
+    let full_xy = uv_to_xy_f64([base[0] + step[0], base[1] + step[1]]);
+    if source_xy_in_positive_cone_gamut(full_xy) || (step[0] == 0.0 && step[1] == 0.0) {
+        return full_xy;
+    }
+    // Clamp tint excursion smoothly onto the positive-Bradford-cone gamut boundary so
+    // `white_balance_source_xy` and `white_balance_matrix` stay exact inverses without poles.
+    let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
+    for _ in 0..32 {
+        let mid = 0.5 * (lo + hi);
+        let xy = uv_to_xy_f64([base[0] + mid * step[0], base[1] + mid * step[1]]);
+        if source_xy_in_positive_cone_gamut(xy) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    uv_to_xy_f64([base[0] + lo * step[0], base[1] + lo * step[1]])
 }
 
 fn mat3_mul_f64(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
@@ -671,15 +703,14 @@ pub fn white_balance_matrix(temperature_k: f32, tint: f32) -> [[f32; 3]; 3] {
     let [x, y] = white_balance_source_xy_f64(temperature_k, tint);
     let xyz_s = [x / y, 1.0, (1.0 - x - y) / y];
     let xyz_d = [0.950_47, 1.0, 1.088_83];
-    const BRADFORD: [[f64; 3]; 3] = [[0.8951, 0.2664, -0.1614], [-0.7502, 1.7135, 0.0367], [0.0389, -0.0685, 1.0296]];
-    let cone_s = mat3_vec_f64(BRADFORD, xyz_s);
-    let cone_d = mat3_vec_f64(BRADFORD, xyz_d);
+    let cone_s = mat3_vec_f64(BRADFORD_CAT, xyz_s);
+    let cone_d = mat3_vec_f64(BRADFORD_CAT, xyz_d);
     let diag = [
         [cone_d[0] / cone_s[0], 0.0, 0.0],
         [0.0, cone_d[1] / cone_s[1], 0.0],
         [0.0, 0.0, cone_d[2] / cone_s[2]],
     ];
-    let cat = mat3_mul_f64(mat3_inv_f64(BRADFORD), mat3_mul_f64(diag, BRADFORD));
+    let cat = mat3_mul_f64(mat3_inv_f64(BRADFORD_CAT), mat3_mul_f64(diag, BRADFORD_CAT));
     const RGB_TO_XYZ: [[f64; 3]; 3] = [
         [0.412_456_4, 0.357_576_1, 0.180_437_5],
         [0.212_672_9, 0.715_152_2, 0.072_175_0],
@@ -801,12 +832,16 @@ pub fn exposure_meter_tiles(luminance: &[f32], width: u32, height: u32) -> Vec<[
 }
 
 impl AutoExposure {
-    /// Out-of-range values repaired: non-finite fields take the default; min/max clamped to
-    /// -10..=24 and swapped if reversed; speeds clamped to 0..=100; cuts clamped to 0..=1 and reset to
-    /// (0, 1) unless low < high.
+    /// Out-of-range values repaired: non-finite fields take the default; compensation_ev clamped
+    /// to -12..=12; min/max clamped to -10..=24 and swapped if reversed; speeds clamped to
+    /// 0..=100; cuts clamped to 0..=1 and reset to (0, 1) unless low < high.
     pub fn sanitized(self) -> Self {
         let def = Self::default();
-        let compensation_ev = if self.compensation_ev.is_finite() { self.compensation_ev } else { def.compensation_ev };
+        let compensation_ev = if self.compensation_ev.is_finite() {
+            self.compensation_ev.clamp(-12.0, 12.0)
+        } else {
+            def.compensation_ev
+        };
         let mut min_ev100 = if self.min_ev100.is_finite() { self.min_ev100.clamp(-10.0, 24.0) } else { def.min_ev100 };
         let mut max_ev100 = if self.max_ev100.is_finite() { self.max_ev100.clamp(-10.0, 24.0) } else { def.max_ev100 };
         if min_ev100 > max_ev100 {
@@ -1128,5 +1163,69 @@ impl HudState {
     /// (each bit is `panels.bit && MINIMAL.bit`), else `panels` unchanged.
     pub fn effective_panels(&self) -> HudPanels {
         if self.minimal { self.panels.and(HudPanels::MINIMAL) } else { self.panels }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn det3(m: [[f32; 3]; 3]) -> f32 {
+        let c0 = m[1][1] * m[2][2] - m[1][2] * m[2][1];
+        let c1 = m[1][0] * m[2][2] - m[1][2] * m[2][0];
+        let c2 = m[1][0] * m[2][1] - m[1][1] * m[2][0];
+        m[0][0] * c0 - m[0][1] * c1 + m[0][2] * c2
+    }
+
+    #[test]
+    fn white_balance_matrix_stays_finite_and_well_conditioned_at_warm_tint_extremes() {
+        assert_eq!(white_balance_matrix(6500.0, 0.0), WHITE_BALANCE_IDENTITY);
+        for (temp, tint) in [(1500.0, 0.076_695_32), (1500.0, 1.0), (1500.0, -1.0), (15000.0, 1.0)] {
+            let m = white_balance_matrix(temp, tint);
+            for row in m {
+                for v in row {
+                    assert!(v.is_finite(), "non-finite entry for ({temp}, {tint}): {m:?}");
+                    assert!(v.abs() < 200.0, "huge entry {v} for ({temp}, {tint}): {m:?}");
+                }
+            }
+            let d = det3(m);
+            assert!(d.is_finite() && d > 0.0, "non-positive determinant {d} for ({temp}, {tint}): {m:?}");
+            // Verify M maps `white_balance_source_xy` back to D65 neutral RGB.
+            let [sx, sy] = white_balance_source_xy(temp, tint);
+            let xyz_s = [sx as f64 / sy as f64, 1.0, (1.0 - sx as f64 - sy as f64) / sy as f64];
+            const RGB_TO_XYZ: [[f64; 3]; 3] = [
+                [0.412_456_4, 0.357_576_1, 0.180_437_5],
+                [0.212_672_9, 0.715_152_2, 0.072_175_0],
+                [0.019_333_9, 0.119_192_0, 0.950_304_1],
+            ];
+            let rgb_s = mat3_vec_f64(mat3_inv_f64(RGB_TO_XYZ), xyz_s);
+            let m64 = [
+                [m[0][0] as f64, m[0][1] as f64, m[0][2] as f64],
+                [m[1][0] as f64, m[1][1] as f64, m[1][2] as f64],
+                [m[2][0] as f64, m[2][1] as f64, m[2][2] as f64],
+            ];
+            let out = mat3_vec_f64(m64, rgb_s);
+            let avg = (out[0] + out[1] + out[2]) / 3.0;
+            for ch in out {
+                assert!((ch - avg).abs() < 1.0e-3, "source white not mapped to neutral for ({temp}, {tint}): {out:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn auto_exposure_sanitized_clamps_compensation_ev() {
+        let hi = AutoExposure { compensation_ev: 200.0, ..Default::default() }.sanitized();
+        assert_eq!(hi.compensation_ev, 12.0);
+
+        let lo = AutoExposure { compensation_ev: -200.0, ..Default::default() }.sanitized();
+        assert_eq!(lo.compensation_ev, -12.0);
+
+        let nan = AutoExposure { compensation_ev: f32::NAN, ..Default::default() }.sanitized();
+        assert_eq!(nan.compensation_ev, 0.0);
+
+        let tiles = [[4.0_f32, 1.0]];
+        let ev = hi.target_ev100(&tiles).unwrap();
+        assert!(ev.is_finite());
+        assert!((-ev).exp2().is_finite());
     }
 }

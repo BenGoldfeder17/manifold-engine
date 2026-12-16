@@ -63,7 +63,7 @@ fn probe_mesh_back_face(inst_idx: u32, tri_idx: u32, d: vec3<f32>) -> bool {
   let tri = mesh_tris[tri_idx];
   if (mesh_tri_cutoff(tri) > 0.0) { return false; }
   let mid = (tri.material >> TRI_MATERIAL_SHIFT) & TRI_MATERIAL_MASK;
-  if (mid != 0u && (mesh_materials.m[mid].flags.x & MESH_MAT_DOUBLE_SIDED) != 0u) { return false; }
+  if (mid != 0u && mid < MESH_MATERIAL_COUNT && (mesh_materials.m[mid].flags.x & MESH_MAT_DOUBLE_SIDED) != 0u) { return false; }
   let nf = oct_decode_snorm16(tri.normals.x) + oct_decode_snorm16(tri.normals.y) + oct_decode_snorm16(tri.normals.z);
   if (dot(nf, nf) < 1.0e-12) { return false; }
   return dot(mesh_local_to_cell_n(mesh_insts[inst_idx], nf), d) > 0.0;

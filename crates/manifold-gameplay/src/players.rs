@@ -334,7 +334,8 @@ impl GameSession {
     /// view ([`ViewVisibility::All`]), NPCs that followed it follow player 0, its game camera
     /// ([`GameSession::set_camera_override`]) is dropped, and its
     /// [`hud_custom_per_player`](GameSession::hud_custom_per_player) entry is removed (later
-    /// entries move down).
+    /// entries move down). If every remaining player is down while `Playing`, the session
+    /// transitions to [`GameStatus::GameOver`].
     pub fn remove_guest(&mut self, i: usize) -> Option<CharacterController> {
         if i == 0 || i > self.guests.len() {
             return None;
@@ -405,6 +406,13 @@ impl GameSession {
             self.warned_camera_overrides.iter().filter_map(|&(p, r)| shift_idx(p).map(|p| (p, r))).collect();
         self.warned_player_values =
             self.warned_player_values.iter().filter_map(|&(p, s, f)| shift_idx(p).map(|p| (p, s, f))).collect();
+        if self.status == GameStatus::Playing && self.player.down && self.guests.iter().all(|g| g.down) {
+            self.status = GameStatus::GameOver;
+            self.hud.status = GameStatus::GameOver;
+            self.post.snow = 0.85;
+            self.close_dialogue_of_down_owner();
+            self.note_audio_events(&[GameEvent::PlayerCaught { by_actor_id: "environment".into() }]);
+        }
         Some(g)
     }
 
@@ -828,5 +836,49 @@ impl GameSession {
             Some(line) => line.clone(),
             None => status_line(self.player(i)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use manifold_assets::AssetRegistry;
+    use manifold_core::builder::WorldBuilder;
+    use manifold_core::consts::mat;
+    use manifold_core::view::PostProfile;
+    use manifold_core::world::LevelMeta;
+
+    fn test_session() -> GameSession {
+        let mut b = WorldBuilder::new();
+        let room = b.euclidean_room(3, 3, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0);
+        let world = b.finish(LevelMeta { spawn: Pose::new(room.at(1, 1), 0.5, 0.5, 0.0), ..LevelMeta::default() });
+        GameSession::new(world, AssetRegistry::empty(), PostProfile::CleanModern)
+    }
+
+    #[test]
+    fn removing_last_standing_guest_while_player_zero_is_down_triggers_game_over() {
+        let mut session = test_session();
+        let g1_spawn = session.default_guest_spawn(1);
+        let g2_spawn = session.default_guest_spawn(2);
+        assert_eq!(session.add_guest(g1_spawn).expect("add guest 1"), 1);
+        assert_eq!(session.add_guest(g2_spawn).expect("add guest 2"), 2);
+
+        // Player 0 loses all health -> goes down while standing guests keep the session Playing.
+        session.player.health = 0.0;
+        let inputs = [PlayerInput::default(); 3];
+        let out = session.step_players(&inputs, 1.0 / 60.0);
+        assert!(out.events.contains(&GameEvent::PlayerDown { player: 0 }));
+        assert!(session.player.down);
+        assert_eq!(session.status, GameStatus::Playing);
+
+        // Removing one guest leaves another standing guest -> still Playing.
+        assert!(session.remove_guest(1).is_some());
+        assert_eq!(session.status, GameStatus::Playing);
+
+        // Removing the last standing guest leaves nobody standing -> GameOver (no softlock).
+        assert!(session.remove_guest(1).is_some());
+        assert_eq!(session.status, GameStatus::GameOver);
+        assert_eq!(session.hud.status, GameStatus::GameOver);
+        assert!((session.post.snow - 0.85).abs() < 1e-6);
     }
 }

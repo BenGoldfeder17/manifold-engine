@@ -720,7 +720,7 @@ fn fs_dn_accumulate(@builtin(position) frag: vec4<f32>) -> DnAccumOut {
     }
 
     if (run_diff_al) {
-      let lh = max(dot(h.rgb, DN_LUMA), 0.0);
+      let lh = min(max(dot(h.rgb, DN_LUMA), 0.0), DN_MOMENT_LUMA_MAX);
       let sd_h = sqrt(max(m.y - m.x * m.x, 0.0));
       var mu = 0.0;
       var fired_d = false;
@@ -827,7 +827,7 @@ fn fs_dn_accumulate(@builtin(position) frag: vec4<f32>) -> DnAccumOut {
   let kw = 1u | select(0u, 2u, s.vm) | (rough_u8 << 8u);
 
   out.hist_diff = vec4<f32>(clamp(out_rgb, vec3<f32>(0.0), vec3<f32>(DN_F16_MAX)), out_len);
-  out.moments = vec4<f32>(out_mx, min(out_my, DN_F16_MAX), out_mz, out_mw);
+  out.moments = vec4<f32>(clamp(out_mx, 0.0, DN_MOMENT_LUMA_MAX), min(max(out_my, 0.0), DN_F16_MAX), out_mz, out_mw);
   out.hist_spec = vec4<f32>(clamp(out_s_rgb, vec3<f32>(0.0), vec3<f32>(DN_F16_MAX)), out_s_len);
   out.key = vec4<u32>(dn_pack_oct8(s.n), dn_pack_oct8(n_shade), dn_pack_f16(s.t), kw);
   return out;

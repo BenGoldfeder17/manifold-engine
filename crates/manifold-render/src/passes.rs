@@ -1042,12 +1042,13 @@ pub(crate) fn post_uniforms_for(f: &PostFrame<'_>) -> PostUniforms {
     let m = wb.unwrap_or([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
     let tone_code = if is_none { f.post.tone_mapper.as_u32() } else { 0 };
     let exp_w = if is_none && f.auto_exposure { f.post.exposure } else { f.exposure_scale };
+    let bloom_clean = if f.post.bloom_intensity.is_finite() { f.post.bloom_intensity.max(0.0) } else { 0.0 };
     let bloom_amt = if !is_none {
         0.0
     } else if f.physical_bloom {
-        f.post.bloom_intensity.clamp(0.0, 1.0)
+        bloom_clean.min(1.0)
     } else {
-        f.post.bloom_intensity
+        bloom_clean
     };
     PostUniforms {
         size_time_exp: [f.output_size.0 as f32, f.output_size.1 as f32, f.post.time, exp_w],
@@ -1159,6 +1160,27 @@ mod post_uniform_tests {
         assert_eq!(u_dbg.tone[0], 0);
         assert_eq!(u_dbg.tone[1], 0);
         assert_eq!(u_dbg.wb_row0, [1.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn non_finite_and_negative_bloom_intensity_sanitizes_to_zero() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.5] {
+            let post = PostEffectsState { bloom_intensity: bad, ..PostEffectsState::default() };
+            for physical_bloom in [false, true] {
+                let u = post_uniforms_for(&PostFrame {
+                    post: &post,
+                    output_size: (256, 144),
+                    debug_view: DebugView::None,
+                    srgb_surface: true,
+                    physical: true,
+                    frame_index: 0,
+                    exposure_scale: 1.0,
+                    auto_exposure: false,
+                    physical_bloom,
+                });
+                assert_eq!(u.effects[0], 0.0, "bad={bad:?} physical_bloom={physical_bloom}");
+            }
+        }
     }
 
     #[test]

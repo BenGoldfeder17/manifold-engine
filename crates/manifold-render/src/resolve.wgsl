@@ -129,7 +129,7 @@ fn fs_resolve(@builtin(position) frag: vec4<f32>) -> ResolveOut {
     + (u.cam_right_jx.xyz * (ndc_x * u.cam_fwd_aspect.w) + u.cam_up_jy.xyz * ndc_y) * u.cam_pos_tan.w
   );
   let view_z = max(hit_t * max(dot(ray_dir, u.cam_fwd_aspect.xyz), 0.1), 0.05);
-  let is_far = hit_surf == 0u || hit_surf == 12u;
+  let is_far = hit_surf == 0u || hit_surf == 12u || (PHYSICAL && hit_surf == 1u);
   var depth_out: f32;
   if (PHYSICAL) {
     depth_out = resolve_phys_depth(view_z, is_far);
@@ -149,7 +149,7 @@ fn fs_resolve(@builtin(position) frag: vec4<f32>) -> ResolveOut {
 
   let mv_raw = nm.zw;
   let mv_valid = abs(mv_raw.x) <= 2.0 && abs(mv_raw.y) <= 2.0;
-  let mv_out = select(vec2<f32>(0.0, 0.0), mv_raw, mv_valid);
+  let mv_out = select(select(vec2<f32>(16.0, 16.0), mv_raw, mv_valid), vec2<f32>(0.0, 0.0), is_vm);
 
   // 12-Tap Edge-Aware Spatial Bilateral Filter on diffuse irradiance + roughness-adaptive specular
   // PLUS Screen-Space Ray-Guided Contact Ambient Occlusion (grounds every crate, NPC, pillar & wall seam!)

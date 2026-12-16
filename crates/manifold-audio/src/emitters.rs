@@ -86,29 +86,32 @@ impl AudioCenter {
         for p in &mut self.parked_emitters {
             p.listed = false;
         }
-        // Emitters that want a slot: (frame index, clip, bus, target gain).
-        let mut wanting: Vec<(usize, u16, AudioBus, f32)> = Vec::new();
+        // Emitters that want a slot: (frame index, clip, bus, target gain, pan).
+        let mut wanting: Vec<(usize, u16, AudioBus, f32, f32)> = Vec::new();
         for (fi, f) in frames.iter().enumerate() {
             let Some(entry) = self.entry(&f.sound).cloned() else {
                 self.warn_once(format!("emitter '{}': unknown sound '{}'", f.id, f.sound));
                 continue;
             };
+            let gain = if f.gain.is_finite() { f.gain } else { 0.0 };
+            let pan = if f.pan.is_finite() { f.pan.clamp(-1.0, 1.0) } else { 0.0 };
             // Gains are in catalog units: the clip's default gain applies.
-            let target = (f.gain * entry.default_gain).clamp(0.0, 1.5);
+            let raw_target = gain * entry.default_gain;
+            let target = if raw_target.is_finite() { raw_target.clamp(0.0, 1.5) } else { 0.0 };
             // Same id and same sound: the same emitter. The same id with another sound does not
             // match, so the old one fades out as unlisted and the new sound starts.
             if let Some(e) = self.emitters.iter_mut().find(|e| e.id == f.id && e.clip_id == entry.clip_id) {
                 e.listed = true;
                 e.gain_target = target;
-                e.pan_target = f.pan.clamp(-1.0, 1.0);
+                e.pan_target = pan;
                 e.pitch = crate::clamp_pitch(f.pitch);
                 continue;
             }
             if let Some(p) = self.parked_emitters.iter_mut().find(|p| p.id == f.id && p.clip_id == entry.clip_id) {
                 p.listed = true;
             }
-            if f.gain > 0.0 && target > 0.0 {
-                wanting.push((fi, entry.clip_id, entry.bus, target));
+            if gain > 0.0 && target > 0.0 {
+                wanting.push((fi, entry.clip_id, entry.bus, target, pan));
             }
         }
         for e in &mut self.emitters {
@@ -143,7 +146,7 @@ impl AudioCenter {
         // Newcomers, loudest first (ties in the order given).
         wanting.sort_by(|a, b| b.3.total_cmp(&a.3));
         let mut yielding: Vec<usize> = Vec::new();
-        for (fi, clip_id, bus, target) in wanting {
+        for (fi, clip_id, bus, target, pan) in wanting {
             if self.emitters.len() >= MAX_EMITTERS {
                 // The quietest emitter not already yielding gives way to a louder newcomer: it
                 // fades out now and its slot is taken once it is silent.
@@ -196,8 +199,8 @@ impl AudioCenter {
                 cursor,
                 gain: 0.0,
                 gain_target: target,
-                pan: f.pan.clamp(-1.0, 1.0),
-                pan_target: f.pan.clamp(-1.0, 1.0),
+                pan,
+                pan_target: pan,
                 pitch: crate::clamp_pitch(f.pitch),
                 listed: true,
             });
@@ -247,5 +250,40 @@ impl AudioCenter {
             out[1] += s[1] * e.gain * bus_g * r_pan;
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::AudioClip;
+
+    #[test]
+    fn update_emitters_sanitizes_non_finite_gain_and_pan() {
+        let sr = 8_000u32;
+        let mut ac = AudioCenter::new(sr);
+        ac.ambient_hum_gain = 0.0;
+        let clip = AudioClip::from_mono(vec![0.5; sr as usize], sr);
+        let id = ac.register_sound("hum", clip, AudioBus::Ambience, true);
+        assert_ne!(id, u16::MAX);
+        let mk = |id: &str, gain, pan| EmitterFrame { id: id.into(), sound: "hum".into(), gain, pan, pitch: 1.0 };
+
+        // New emitter with NaN pan sanitizes pan to center and renders finite audio.
+        ac.update_emitters(&[mk("radio", 0.8, f32::NAN)]);
+        let mut out = vec![0.0f32; 400];
+        ac.render_stereo(&mut out);
+        assert!(out.iter().all(|s| s.is_finite()));
+        assert!(out.iter().any(|s| s.abs() > 0.01));
+
+        // Updating an active emitter with NaN gain and NaN pan must not latch NaN; it fades out
+        // cleanly and produces only finite samples.
+        let nan_frames = [mk("radio", f32::NAN, f32::NAN), mk("ghost", f32::NAN, f32::NAN)];
+        ac.update_emitters(&nan_frames);
+        let mut fade = vec![0.0f32; sr as usize];
+        ac.render_stereo(&mut fade);
+        assert!(fade.iter().all(|s| s.is_finite()));
+        ac.update_emitters(&nan_frames);
+        assert!(ac.emitter_status().iter().all(|(_, _, g)| g.is_finite()));
+        assert!(ac.emitter_status().is_empty(), "emitter with NaN gain should fade to silence and park");
     }
 }

@@ -90,7 +90,7 @@ pub fn sample_fields_at(
     let body_mid_z = pos_xyz[2] + h * 0.5;
 
     for field in fields {
-        if !field.enabled {
+        if !field.enabled || !field.radius.is_finite() || field.radius <= 1e-6 {
             continue;
         }
         let Some(u) = unfolded.iter().find(|u| u.cell == field.cell) else {
@@ -157,7 +157,8 @@ pub fn sample_fields_at(
                 out.accel[1] += (vy / dist) * pull;
                 out.accel[2] += (vz / dist) * pull;
                 // Gentle tangential swirl around Z
-                let swirl = pull * 0.35;
+                let m_sign = if u.to_root.mirror { -1.0 } else { 1.0 };
+                let swirl = pull * 0.35 * m_sign;
                 out.accel[0] += (-vy / dist) * swirl;
                 out.accel[1] += (vx / dist) * swirl;
             }
@@ -174,4 +175,73 @@ pub fn sample_fields_at(
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use manifold_core::builder::WorldBuilder;
+    use manifold_core::consts::mat;
+    use manifold_core::world::{EdgeKind, LevelMeta, Pose};
+
+    #[test]
+    fn zero_radius_force_field_produces_no_nan() {
+        let mut b = WorldBuilder::new();
+        let cell = b.euclidean_room(1, 1, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0).at(0, 0);
+        let world = b.finish(LevelMeta { spawn: Pose::new(cell, 0.5, 0.5, 0.0), ..LevelMeta::default() });
+        let make_field = |id: &str, kind: ForceFieldKind, radius: f32| ForceField {
+            id: id.into(),
+            kind,
+            cell,
+            pos: [0.5, 0.5, 0.0],
+            radius,
+            height: 1.0,
+            strength: 5.0,
+            direction: [1.0, 0.0, 0.0],
+            enabled: true,
+            player_cooldown: 0.0,
+        };
+        let fields = vec![
+            make_field("zero_wind", ForceFieldKind::WindTunnel, 0.0),
+            make_field("nan_wind", ForceFieldKind::WindTunnel, f32::NAN),
+            make_field("zero_vortex", ForceFieldKind::VortexAttractor, 0.0),
+        ];
+
+        let sample = sample_fields_at(&world, &fields, cell, [0.5, 0.5, 0.0], 0.9, false);
+        assert_eq!(sample.accel, [0.0; 3]);
+        assert!(sample.gravity_scale.is_finite());
+        assert!(sample.water_submersion.is_finite());
+        assert!(sample.water_surface_z.is_finite());
+    }
+
+    #[test]
+    fn vortex_attractor_swirl_chirality_flips_across_mirror_portal() {
+        let sample_across_portal = |flip: bool| -> FieldSample {
+            let mut b = WorldBuilder::new();
+            let c0 = b.euclidean_room(1, 1, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0).at(0, 0);
+            let c1 = b.euclidean_room(1, 1, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0).at(0, 0);
+            b.link_ex(c0, 0, c1, 2, EdgeKind::Open, flip, 0.0);
+            let world = b.finish(LevelMeta { spawn: Pose::new(c0, 0.5, 0.5, 0.0), ..LevelMeta::default() });
+            let vortex = ForceField {
+                id: "vortex".into(),
+                kind: ForceFieldKind::VortexAttractor,
+                cell: c0,
+                pos: [0.5, 0.5, 0.0],
+                radius: 2.0,
+                height: 1.0,
+                strength: 10.0,
+                direction: [0.0, 0.0, 1.0],
+                enabled: true,
+                player_cooldown: 0.0,
+            };
+            sample_fields_at(&world, &[vortex], c1, [0.5, 0.5, 0.0], 0.9, false)
+        };
+
+        let plain = sample_across_portal(false);
+        let mirrored = sample_across_portal(true);
+        assert!(plain.accel[0] < -0.5 && (plain.accel[0] - mirrored.accel[0]).abs() < 1e-5);
+        assert!(plain.accel[1] < -0.1, "expected negative swirl through plain portal, got {}", plain.accel[1]);
+        assert!(mirrored.accel[1] > 0.1, "expected positive swirl through mirror portal, got {}", mirrored.accel[1]);
+        assert!((plain.accel[1] + mirrored.accel[1]).abs() < 1e-5);
+    }
 }

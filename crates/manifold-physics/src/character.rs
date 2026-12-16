@@ -440,11 +440,13 @@ pub fn step_character_physics_ex(
     env: &CharacterEnv,
     dt: f32,
 ) -> CharacterStepResult {
-    let dt = dt.clamp(0.0, 0.1);
-    let radius = if cmd.radius > 0.01 { cmd.radius } else { BODY_R };
-    let height = if cmd.crouched { BODY_H_CROUCH } else { BODY_H };
-
-    if (pose.cell as usize) >= world.len() {
+    if !dt.is_finite()
+        || dt <= 1e-6
+        || !pose.x.is_finite()
+        || !pose.y.is_finite()
+        || (pose.cell as usize) >= world.len()
+    {
+        let valid_cell = (pose.cell as usize) < world.len();
         return CharacterStepResult {
             pose,
             xf: Xf::IDENTITY,
@@ -452,8 +454,8 @@ pub fn step_character_physics_ex(
             wall_jumped: false,
             double_jumped: false,
             jump_pad_boosted: false,
-            in_water: false,
-            surface_mat: mat::CONCRETE,
+            in_water: valid_cell && phys.in_water,
+            surface_mat: if valid_cell { world.cell(pose.cell).floor_mat } else { mat::CONCRETE },
             landed_impact_speed: 0.0,
             blocked_xy: false,
             hit_ceiling: false,
@@ -461,6 +463,9 @@ pub fn step_character_physics_ex(
             crossed_mirror: false,
         };
     }
+    let dt = dt.clamp(0.0, 0.1);
+    let radius = if cmd.radius > 0.01 { cmd.radius } else { BODY_R };
+    let height = if cmd.crouched { BODY_H_CROUCH } else { BODY_H };
 
     let surface_mat = world.cell(pose.cell).floor_mat;
     let mat_phys = surface_physics(surface_mat);
@@ -796,5 +801,37 @@ pub fn step_character_physics_ex(
         hit_ceiling,
         touched_exit,
         crossed_mirror: pose.mirror != prev_mirror,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use manifold_core::builder::WorldBuilder;
+    use manifold_core::world::LevelMeta;
+
+    #[test]
+    fn non_finite_dt_leaves_character_state_unchanged() {
+        let mut b = WorldBuilder::new();
+        let room = b.euclidean_room(2, 2, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0);
+        let world = b.finish(LevelMeta { spawn: Pose::new(room.at(0, 0), 0.5, 0.5, 0.25), ..LevelMeta::default() });
+        let pose = world.meta.spawn;
+        let mut phys =
+            CharacterPhysics { z: 0.4, vel: [1.2, -0.5, 0.8], grounded: false, ..CharacterPhysics::default() };
+        let before_phys = phys.clone();
+        let cmd = CharacterMoveCmd { wish_vel_xy: [2.0, 1.0], jump_pressed: true, crouched: false, radius: BODY_R };
+
+        let res = step_character_physics(&world, pose, &mut phys, &cmd, f32::NAN);
+
+        assert_eq!(res.pose, pose);
+        assert!(res.pose.x.is_finite() && res.pose.y.is_finite() && res.pose.yaw.is_finite());
+        assert_eq!(phys, before_phys);
+        assert!(phys.z.is_finite() && phys.vel.iter().all(|v| v.is_finite()));
+
+        let mut nan_pose = pose;
+        nan_pose.x = f32::NAN;
+        let res_nan_pose = step_character_physics(&world, nan_pose, &mut phys, &cmd, 1.0 / 60.0);
+        assert!(res_nan_pose.pose.x.is_nan());
+        assert_eq!(phys, before_phys);
     }
 }

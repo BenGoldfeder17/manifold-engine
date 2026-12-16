@@ -302,6 +302,7 @@ fn pick_baked_luminaire_ris(
   let c = cells[cell];
   let scene_tint = srgb_to_lin(u.light_time.rgb);
   let min_d2_m = MIN_LIGHT_DIST_M * MIN_LIGHT_DIST_M;
+  let u_dith = fract(u_sel + (hash_f32(seed_sel, 99u) - 0.5) * (1.0 / 256.0));
   var sum_w = 0.0;
   var w_chosen = 0.0;
   var cand_count = 0u;
@@ -360,7 +361,7 @@ fn pick_baked_luminaire_ris(
       chosen_flicker = kind == LIGHT_FLICKER;
       w_chosen = w;
     } else {
-      let r = select(hash_f32(seed_sel, cand_count), u_sel, cand_count == 1u);
+      let r = select(hash_f32(seed_sel, cand_count), u_dith, cand_count == 1u);
       if (r * sum_w < w) {
         chosen_k = k;
         chosen_src = src;
@@ -1370,9 +1371,10 @@ fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
           ls = phys_pick_local_light(slot.cell, slot.pos, n_f, xi_s, u_sel_s, seed_sel_s, false);
         }
         if (slot.sun_vis < 0.0) {
-          if (k == 0u) {
+          if (k == 0u || is_glass) {
             refl_dist = -2.0;
-          } else {
+          }
+          if (k == 1u) {
             pp_set_flag(pp, PP_STATE_INDIRECT_VALID, false);
           }
         }
@@ -1451,6 +1453,9 @@ fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
 
   let direct_valid = ((*pp).state_bits & PP_STATE_DIRECT_VALID) != 0u;
   let indirect_valid = ((*pp).state_bits & PP_STATE_INDIRECT_VALID) != 0u;
+  if (is_glass && (slot_state((*pp).slot_b) == SLOT_UNKNOWN || !indirect_valid)) {
+    refl_dist = -2.0;
+  }
   var out: LightOut;
   out.diff_irrad = vec4<f32>(f16_safe(diff_out * p), pack_diff_alpha(shade_n, indirect_valid));
   out.spec_emissive = vec4<f32>(f16_safe((*pp).spec * p), refl_dist);

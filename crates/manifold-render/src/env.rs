@@ -280,7 +280,7 @@ fn exposure_block(
     if !physical {
         return [1.0, 0.0, 1.0, 1.0];
     }
-    let ev100 = match scene.post.exposure_mode {
+    let mut ev100 = match scene.post.exposure_mode {
         ExposureMode::Fixed => {
             notes.fixed_in_physical = true;
             DEFAULT_PHYSICAL_EV100
@@ -304,13 +304,15 @@ fn exposure_block(
         x
     } else {
         notes.bad_input = true;
+        ev100 = DEFAULT_PHYSICAL_EV100;
         ev100_to_exposure(DEFAULT_PHYSICAL_EV100)
     };
     let z = match prev_exposure {
         Some(p) if p.is_finite() && p > 0.0 => p,
         _ => x,
     };
-    let w = x / z;
+    let w_raw = x / z;
+    let w = if w_raw.is_finite() && w_raw > 0.0 { w_raw } else { 1.0 };
     [x, ev100, z, w]
 }
 
@@ -318,7 +320,7 @@ fn sun_block(sky: &SkySettings, notes: &mut EnvNotes) -> ([f32; 4], [f32; 4]) {
     let def = SkySettings::default();
     let dir = sanitize_sun_dir(sky.sun_dir, notes);
     let r = if sky.sun_angular_radius.is_finite() && sky.sun_angular_radius > 0.0 {
-        sky.sun_angular_radius
+        sky.sun_angular_radius.clamp(1.0e-4, 0.5)
     } else {
         notes.bad_input = true;
         def.sun_angular_radius
@@ -620,5 +622,51 @@ impl EnvState {
     /// `Buffer::size()`; `Renderer::memory_report` collects them.
     pub(crate) fn memory_entries(&self) -> Vec<(&'static str, u64)> {
         vec![("manifold-env-uniforms", self.buf.size())]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use manifold_core::view::PostEffectsState;
+    use manifold_core::world::SkyModel;
+
+    #[test]
+    fn manual_exposure_overflow_resets_both_exposure_and_ev100() {
+        let cfg = RenderConfig::default();
+        for extreme in [200.0_f32, -200.0_f32] {
+            let scene = FrameScene {
+                post: PostEffectsState {
+                    exposure_mode: ExposureMode::Manual { ev100: extreme },
+                    ..PostEffectsState::default()
+                },
+                ..FrameScene::default()
+            };
+            let mut notes = EnvNotes::default();
+            let env = build_env_uniforms_with(&scene, &cfg, true, None, None, &mut notes);
+            assert!(notes.bad_input, "expected bad_input for ev100={extreme}");
+            assert_eq!(env.exposure[0], ev100_to_exposure(DEFAULT_PHYSICAL_EV100));
+            assert_eq!(env.exposure[1], DEFAULT_PHYSICAL_EV100);
+            assert!(env.exposure.iter().all(|v| v.is_finite()) && env.exposure[0] > 0.0);
+        }
+    }
+
+    #[test]
+    fn gradient_sky_clamps_tiny_sun_angular_radius() {
+        let cfg = RenderConfig::default();
+        let scene = FrameScene {
+            sky: SkySettings {
+                enabled: true,
+                model: SkyModel::Gradient,
+                sun_angular_radius: 1.0e-18,
+                ..SkySettings::default()
+            },
+            ..FrameScene::default()
+        };
+        let mut notes = EnvNotes::default();
+        let env = build_env_uniforms_with(&scene, &cfg, true, None, None, &mut notes);
+        assert_eq!(env.sun_dir_radius[3], 1.0e-4);
+        assert!(env.sun_radiance.iter().all(|v| v.is_finite() && *v >= 0.0));
+        assert!(env.sun_radiance[0] > 0.0 && env.sun_radiance[1] > 0.0 && env.sun_radiance[2] > 0.0);
     }
 }

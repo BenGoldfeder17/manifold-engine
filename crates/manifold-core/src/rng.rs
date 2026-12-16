@@ -54,8 +54,8 @@ impl Rng {
         if hi <= lo {
             return lo;
         }
-        let span = (hi as i64 - lo as i64 + 1) as u64;
-        lo + (self.next_u64() % span) as i32
+        let span = (i64::from(hi) - i64::from(lo) + 1) as u64;
+        (i64::from(lo) + (self.next_u64() % span) as i64) as i32
     }
 
     /// True with probability `p` (`0.0..=1.0`).
@@ -86,4 +86,27 @@ pub const fn hash2(a: u32, b: u32) -> u32 {
 /// Convenience 3-input 32-bit hash.
 pub const fn hash3(a: u32, b: u32, c: u32) -> u32 {
     hash2(hash2(a, b), c)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn range_i32_full_span_does_not_overflow() {
+        let mut rng = Rng::new(42);
+        let mut saw_neg = false;
+        let mut saw_pos = false;
+        for _ in 0..1000 {
+            let v = rng.range_i32(i32::MIN, i32::MAX);
+            saw_neg |= v < 0;
+            saw_pos |= v > 0;
+        }
+        assert!(saw_neg && saw_pos);
+
+        for _ in 0..1000 {
+            let v = rng.range_i32(-2_000_000_000, 2_000_000_000);
+            assert!((-2_000_000_000..=2_000_000_000).contains(&v));
+        }
+    }
 }

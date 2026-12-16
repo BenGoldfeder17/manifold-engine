@@ -339,7 +339,7 @@ impl RigidBody {
     }
 
     pub fn inv_mass(&self) -> f32 {
-        if self.mass <= 1e-5 { 0.0 } else { 1.0 / self.mass }
+        if !self.mass.is_finite() || self.mass <= 1e-5 { 0.0 } else { 1.0 / self.mass }
     }
 
     pub fn center_xyz(&self) -> [f32; 3] {
@@ -1250,11 +1250,11 @@ impl PhysicsWorld {
     /// players never hit players), and a trigger counts as entered while any player is inside.
     /// A player whose [`PlayerProbe::targetable`] is `false` (down) does none of these.
     pub fn step_players(&mut self, world: &World, players: &[PlayerProbe], dt: f32) -> Vec<PhysicsEvent> {
-        let dt = dt.clamp(0.0, 0.1);
         let mut events = Vec::new();
-        if world.is_empty() || dt <= 1e-6 {
+        if world.is_empty() || !dt.is_finite() || dt <= 1e-6 {
             return events;
         }
+        let dt = dt.clamp(0.0, 0.1);
 
         // 0. Expire timed shatter debris shards
         let mut expired = Vec::new();
@@ -1442,62 +1442,61 @@ impl PhysicsWorld {
                         let eff_ima = if b_above && a.grounded && a.vel[2] <= 0.02 { 0.0 } else { ima };
                         let eff_imb = if !b_above && b.grounded && b.vel[2] <= 0.02 { 0.0 } else { imb };
                         let eff_inv_sum = eff_ima + eff_imb;
-                        let (z_share_a, z_share_b, z_inv_sum) = if eff_inv_sum > 1e-6 {
-                            (eff_ima / eff_inv_sum, eff_imb / eff_inv_sum, eff_inv_sum)
-                        } else {
-                            (share_a, share_b, inv_sum)
-                        };
-                        let bias = z_overlap;
-                        a.z -= nz * bias * z_share_a;
-                        b.z += nz * bias * z_share_b;
+                        if eff_inv_sum > 1e-6 {
+                            let z_share_a = eff_ima / eff_inv_sum;
+                            let z_share_b = eff_imb / eff_inv_sum;
+                            let bias = z_overlap;
+                            a.z -= nz * bias * z_share_a;
+                            b.z += nz * bias * z_share_b;
 
-                        let rvz = b.vel[2] - a.vel[2];
-                        let vn = rvz * nz;
-                        if vn < 0.0 {
-                            // Low restitution for stable stacking when impact speed is modest
-                            let e = if -vn < 0.65 { 0.0 } else { a.restitution.min(b.restitution) * 0.55 };
-                            let j_imp = -(1.0 + e) * vn / z_inv_sum;
-                            a.vel[2] -= nz * j_imp * eff_ima;
-                            b.vel[2] += nz * j_imp * eff_imb;
+                            let rvz = b.vel[2] - a.vel[2];
+                            let vn = rvz * nz;
+                            if vn < 0.0 {
+                                // Low restitution for stable stacking when impact speed is modest
+                                let e = if -vn < 0.65 { 0.0 } else { a.restitution.min(b.restitution) * 0.55 };
+                                let j_imp = -(1.0 + e) * vn / eff_inv_sum;
+                                a.vel[2] -= nz * j_imp * eff_ima;
+                                b.vel[2] += nz * j_imp * eff_imb;
 
-                            if iter == 0 && -vn > 0.75 {
-                                if a.sleeping {
-                                    a.wake();
-                                    events.push(PhysicsEvent::BodyWoke { body_id: a.id });
+                                if iter == 0 && -vn > 0.75 {
+                                    if a.sleeping {
+                                        a.wake();
+                                        events.push(PhysicsEvent::BodyWoke { body_id: a.id });
+                                    }
+                                    if b.sleeping {
+                                        b.wake();
+                                        events.push(PhysicsEvent::BodyWoke { body_id: b.id });
+                                    }
+                                    events.push(PhysicsEvent::BodyImpact {
+                                        body_a: a.id,
+                                        body_b: Some(b.id),
+                                        impact_speed: -vn,
+                                        cell: a.pose.cell,
+                                        pos: [a.pose.x, a.pose.y, if b_above { a.z + ha } else { a.z }],
+                                    });
                                 }
-                                if b.sleeping {
-                                    b.wake();
-                                    events.push(PhysicsEvent::BodyWoke { body_id: b.id });
-                                }
-                                events.push(PhysicsEvent::BodyImpact {
-                                    body_a: a.id,
-                                    body_b: Some(b.id),
-                                    impact_speed: -vn,
-                                    cell: a.pose.cell,
-                                    pos: [a.pose.x, a.pose.y, if b_above { a.z + ha } else { a.z }],
-                                });
                             }
-                        }
 
-                        // Transfer tangential resting friction & mark upper body grounded!
-                        if b_above && b.vel[2].abs() < 0.25 {
-                            b.grounded = true;
-                            let b_vel_a = b_to_a.dir([b.vel[0], b.vel[1]]);
-                            let rel_vx = b_vel_a[0] - a.vel[0];
-                            let rel_vy = b_vel_a[1] - a.vel[1];
-                            let fric = 0.28 * a.friction.min(b.friction);
-                            let a_to_b = b_to_a.inverse();
-                            let d_b = a_to_b.dir([rel_vx * fric, rel_vy * fric]);
-                            b.vel[0] -= d_b[0];
-                            b.vel[1] -= d_b[1];
-                        } else if !b_above && a.vel[2].abs() < 0.25 {
-                            a.grounded = true;
-                            let b_vel_a = b_to_a.dir([b.vel[0], b.vel[1]]);
-                            let rel_vx = a.vel[0] - b_vel_a[0];
-                            let rel_vy = a.vel[1] - b_vel_a[1];
-                            let fric = 0.28 * a.friction.min(b.friction);
-                            a.vel[0] -= rel_vx * fric;
-                            a.vel[1] -= rel_vy * fric;
+                            // Transfer tangential resting friction & mark upper body grounded!
+                            if b_above && b.vel[2].abs() < 0.25 {
+                                b.grounded = true;
+                                let b_vel_a = b_to_a.dir([b.vel[0], b.vel[1]]);
+                                let rel_vx = b_vel_a[0] - a.vel[0];
+                                let rel_vy = b_vel_a[1] - a.vel[1];
+                                let fric = 0.28 * a.friction.min(b.friction);
+                                let a_to_b = b_to_a.inverse();
+                                let d_b = a_to_b.dir([rel_vx * fric, rel_vy * fric]);
+                                b.vel[0] -= d_b[0];
+                                b.vel[1] -= d_b[1];
+                            } else if !b_above && a.vel[2].abs() < 0.25 {
+                                a.grounded = true;
+                                let b_vel_a = b_to_a.dir([b.vel[0], b.vel[1]]);
+                                let rel_vx = a.vel[0] - b_vel_a[0];
+                                let rel_vy = a.vel[1] - b_vel_a[1];
+                                let fric = 0.28 * a.friction.min(b.friction);
+                                a.vel[0] -= rel_vx * fric;
+                                a.vel[1] -= rel_vy * fric;
+                            }
                         }
                     } else {
                         // Horizontal elastic impulse + tangential friction + yaw torque (cross-portal aware!)
@@ -1545,7 +1544,8 @@ impl PhysicsWorld {
                             b.vel[0] += tb[0] * jt * imb;
                             b.vel[1] += tb[1] * jt * imb;
                             a.ang_vel_yaw += vt * 0.45 * ima.min(1.0);
-                            b.ang_vel_yaw -= vt * 0.45 * imb.min(1.0);
+                            let m_sign = if b_to_a.mirror { -1.0 } else { 1.0 };
+                            b.ang_vel_yaw -= vt * 0.45 * imb.min(1.0) * m_sign;
 
                             if iter == 0 && -vn > 0.65 {
                                 events.push(PhysicsEvent::BodyImpact {
@@ -2211,5 +2211,150 @@ mod tests {
         let unfolded = unfold_player_bodies(&world, root, &[small], BODY_R);
         assert!(unfolded.iter().all(|u| u.depth <= 2));
         assert_eq!(unfolded.len(), 17, "every cell two portal steps can reach");
+    }
+
+    #[test]
+    fn nan_mass_and_nan_dt_never_poison_rigid_bodies() {
+        let mut b = WorldBuilder::new();
+        let cell = b.euclidean_room(1, 1, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0).at(0, 0);
+        let world = b.finish(LevelMeta { spawn: Pose::new(cell, 0.5, 0.5, 0.0), ..LevelMeta::default() });
+
+        let mut bad = RigidBody::dynamic_prop(
+            0,
+            None,
+            Pose::new(cell, 0.3, 0.5, 0.0),
+            0.2,
+            ColliderShape::Sphere { radius: 0.12 },
+            1.0,
+            0.2,
+        );
+        bad.mass = f32::NAN;
+        assert_eq!(bad.inv_mass(), 0.0);
+        bad.mass = f32::INFINITY;
+        assert_eq!(bad.inv_mass(), 0.0);
+        bad.mass = f32::NAN;
+
+        let mut dyn_body = RigidBody::dynamic_prop(
+            0,
+            None,
+            Pose::new(cell, 0.6, 0.5, 0.0),
+            0.3,
+            ColliderShape::Sphere { radius: 0.12 },
+            2.0,
+            0.2,
+        );
+        dyn_body.vel = [1.0, -0.5, 0.25];
+
+        let mut pw = PhysicsWorld::new();
+        let bad_id = pw.add_body(bad);
+        let dyn_id = pw.add_body(dyn_body.clone());
+
+        let evs = pw.step(&world, world.meta.spawn, 0.0, [0.0; 3], BODY_R, 0.92, f32::NAN);
+        assert!(evs.is_empty());
+        let after_nan = pw.body(dyn_id).unwrap();
+        assert_eq!(after_nan.pose, dyn_body.pose);
+        assert_eq!(after_nan.z, dyn_body.z);
+        assert_eq!(after_nan.vel, dyn_body.vel);
+
+        let _ = pw.step_players(&world, &[], 1.0 / 60.0);
+        for id in [bad_id, dyn_id] {
+            let body = pw.body(id).unwrap();
+            assert!(body.pose.x.is_finite() && body.pose.y.is_finite() && body.z.is_finite());
+            assert!(body.vel.iter().all(|v| v.is_finite()) && body.ang_vel_yaw.is_finite());
+        }
+    }
+
+    #[test]
+    fn grounded_dynamic_body_under_kinematic_body_is_not_pushed_underground() {
+        let mut b = WorldBuilder::new();
+        let cell = b.euclidean_room(1, 1, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0).at(0, 0);
+        let world = b.finish(LevelMeta { spawn: Pose::new(cell, 0.2, 0.2, 0.0), ..LevelMeta::default() });
+
+        for dynamic_first in [true, false] {
+            let mut pw = PhysicsWorld::new();
+            let mut crate_body = RigidBody::dynamic_prop(
+                0,
+                None,
+                Pose::new(cell, 0.5, 0.5, 0.0),
+                0.0,
+                ColliderShape::Box { half_extents: [0.18, 0.18, 0.18] },
+                10.0,
+                0.1,
+            );
+            crate_body.grounded = true;
+            let overhead = RigidBody::static_hitbox(
+                0,
+                None,
+                Pose::new(cell, 0.5, 0.5, 0.0),
+                0.30,
+                ColliderShape::Box { half_extents: [0.18, 0.18, 0.25] },
+            );
+
+            let crate_id = if dynamic_first {
+                let id = pw.add_body(crate_body);
+                pw.add_body(overhead);
+                id
+            } else {
+                pw.add_body(overhead);
+                pw.add_body(crate_body)
+            };
+
+            for _ in 0..10 {
+                pw.step_players(&world, &[], 1.0 / 60.0);
+            }
+            let z = pw.body(crate_id).unwrap().z;
+            assert!(z >= -1e-4 && z.is_finite(), "pushed below floor (dynamic_first={dynamic_first}): z={z}");
+        }
+    }
+
+    #[test]
+    fn cross_portal_friction_spin_flips_sign_across_mirror_portal() {
+        let run_pair = |flip: bool| -> (f32, f32) {
+            let mut b = WorldBuilder::new();
+            let left = b.euclidean_room(1, 1, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0).at(0, 0);
+            let right = b.euclidean_room(1, 1, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0).at(0, 0);
+            b.link_ex(left, 0, right, 2, EdgeKind::Open, flip, 0.0);
+            let world = b.finish(LevelMeta { spawn: Pose::new(left, 0.5, 0.5, 0.0), ..LevelMeta::default() });
+
+            let mut body_a = RigidBody::dynamic_prop(
+                0,
+                None,
+                Pose::new(left, 0.90, 0.50, 0.0),
+                0.2,
+                ColliderShape::Cylinder { radius: 0.18, height: 0.5 },
+                2.0,
+                0.5,
+            );
+            body_a.gravity_scale = 0.0;
+            body_a.linear_damping = 0.0;
+            body_a.friction = 0.8;
+
+            let mut body_b = RigidBody::dynamic_prop(
+                0,
+                None,
+                Pose::new(right, 0.10, 0.50, 0.0),
+                0.2,
+                ColliderShape::Cylinder { radius: 0.18, height: 0.5 },
+                2.0,
+                0.5,
+            );
+            body_b.gravity_scale = 0.0;
+            body_b.linear_damping = 0.0;
+            body_b.friction = 0.8;
+            body_b.vel = [-1.0, if flip { -2.0 } else { 2.0 }, 0.0];
+
+            let mut pw = PhysicsWorld::new();
+            let id_a = pw.add_body(body_a);
+            let id_b = pw.add_body(body_b);
+            pw.step_players(&world, &[], 0.01);
+            (pw.body(id_a).unwrap().ang_vel_yaw, pw.body(id_b).unwrap().ang_vel_yaw)
+        };
+
+        let (plain_a, plain_b) = run_pair(false);
+        let (mirror_a, mirror_b) = run_pair(true);
+        assert!(plain_a > 0.1 && (plain_a - mirror_a).abs() < 1e-4, "body a spin mismatch: {plain_a} vs {mirror_a}");
+        assert!(plain_b < -0.1, "expected negative spin in plain portal, got {plain_b}");
+        assert!(mirror_b > 0.1, "expected flipped positive spin across mirror portal, got {mirror_b}");
+        assert!((plain_b + mirror_b).abs() < 1e-4, "mirror portal spin must negate: {plain_b} vs {mirror_b}");
     }
 }

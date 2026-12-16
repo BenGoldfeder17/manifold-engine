@@ -850,6 +850,12 @@ impl LevelBlueprint {
         }
 
         let resolve_pose = |rp: &RoomPoseBlueprint| -> Result<Pose, String> {
+            if !rp.x.is_finite() || !rp.y.is_finite() || !rp.yaw_deg.is_finite() {
+                return Err(format!(
+                    "pose in room '{}' has non-finite coordinates (x={}, y={}, yaw_deg={})",
+                    rp.room, rp.x, rp.y, rp.yaw_deg
+                ));
+            }
             let p =
                 patches.get(rp.room.as_str()).ok_or_else(|| format!("pose references unknown room '{}'", rp.room))?;
             let gx = (rp.x.floor() as i32).clamp(0, p.w as i32 - 1) as u32;
@@ -1138,7 +1144,9 @@ impl LevelBlueprint {
             }
         };
         let check_action = |ctx: &str, a: &RuleAction, errs: &mut Vec<String>| match a {
-            RuleAction::UnlockDoor { door_id } | RuleAction::OpenDoor { door_id } => {
+            RuleAction::UnlockDoor { door_id }
+            | RuleAction::OpenDoor { door_id }
+            | RuleAction::CloseDoor { door_id } => {
                 if !doors.contains(door_id) {
                     errs.push(format!("{ctx}: unknown door '{door_id}'"));
                 }
@@ -1216,5 +1224,57 @@ impl LevelBlueprint {
         }
 
         if errs.is_empty() { Ok(()) } else { Err(errs.join("; ")) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::{RuleAction, RuleCondition};
+
+    fn minimal_blueprint() -> LevelBlueprint {
+        let toml = r#"
+name = "test"
+
+[spawn]
+room = "main"
+x = 0.5
+y = 0.5
+
+[[rooms]]
+id = "main"
+width = 2
+depth = 2
+"#;
+        LevelBlueprint::from_toml_str(toml).expect("minimal blueprint should parse")
+    }
+
+    #[test]
+    fn compile_rejects_non_finite_pose_fields() {
+        let mut bp = minimal_blueprint();
+        bp.spawn.x = f32::NAN;
+        assert!(bp.compile().is_err());
+
+        let mut bp = minimal_blueprint();
+        bp.spawn.y = f32::INFINITY;
+        assert!(bp.compile().is_err());
+
+        let mut bp = minimal_blueprint();
+        bp.spawn.yaw_deg = f32::NAN;
+        assert!(bp.compile().is_err());
+    }
+
+    #[test]
+    fn check_references_catches_unknown_close_door() {
+        let mut bp = minimal_blueprint();
+        bp.rules.push(EventRuleDef {
+            id: "close_missing".into(),
+            once: true,
+            when: RuleCondition::OnLevelStart,
+            require_item: None,
+            actions: vec![RuleAction::CloseDoor { door_id: "missing_door".into() }],
+        });
+        let err = bp.check_references().expect_err("unknown CloseDoor door_id must fail");
+        assert!(err.contains("missing_door"), "unexpected error: {err}");
     }
 }

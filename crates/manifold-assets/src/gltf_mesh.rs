@@ -329,7 +329,7 @@ impl AnimationClip {
     /// this clip is sampled at.
     fn wrapped_time(&self, time_secs: f32) -> f32 {
         let t = time_secs.rem_euclid(self.duration);
-        if t.is_finite() { t } else { 0.0 }
+        if !t.is_finite() || t == 0.0 { 0.0 } else { t }
     }
 }
 
@@ -654,15 +654,37 @@ impl MeshAsset {
         for n in &mut nodes {
             n.children.clear();
         }
-        let mut roots = Vec::new();
-        for idx in 0..nodes.len() {
-            if let Some(p) = nodes[idx].parent {
-                if p < nodes.len() && p != idx {
-                    nodes[p].children.push(idx);
-                } else {
-                    nodes[idx].parent = None;
-                    roots.push(idx);
+        let n_nodes = nodes.len();
+        for (idx, node) in nodes.iter_mut().enumerate() {
+            if node.parent.is_some_and(|p| p >= n_nodes || p == idx) {
+                node.parent = None;
+            }
+        }
+        // Break any remaining parent cycles in O(n) time so every node is reachable from `roots`.
+        let mut stamp = vec![0usize; n_nodes];
+        let mut cur_stamp = 0usize;
+        for start in 0..n_nodes {
+            if stamp[start] != 0 {
+                continue;
+            }
+            cur_stamp += 1;
+            let mut cur = start;
+            while stamp[cur] == 0 {
+                stamp[cur] = cur_stamp;
+                let Some(p) = nodes[cur].parent else {
+                    break;
+                };
+                if stamp[p] == cur_stamp {
+                    nodes[cur].parent = None;
+                    break;
                 }
+                cur = p;
+            }
+        }
+        let mut roots = Vec::new();
+        for idx in 0..n_nodes {
+            if let Some(p) = nodes[idx].parent {
+                nodes[p].children.push(idx);
             } else {
                 roots.push(idx);
             }
@@ -938,17 +960,22 @@ impl MeshAsset {
                         let js = ps.joints[vi];
                         let ws = ps.weights[vi];
                         let mut m: Mat4 = [[0.0; 4]; 4];
+                        let mut w_sum = 0.0f32;
                         for k in 0..MAX_SKIN_INFLUENCES {
                             let w = ws[k];
-                            if w == 0.0 {
+                            if !w.is_finite() || w <= 0.0 {
                                 continue;
                             }
+                            w_sum += w;
                             let g = &jm[js[k] as usize];
                             for c in 0..4 {
                                 for r in 0..4 {
                                     m[c][r] += w * g[c][r];
                                 }
                             }
+                        }
+                        if w_sum <= 1.0e-6 {
+                            m = MAT4_IDENTITY;
                         }
                         to_local(mat4_transform_point(&m, v.pos))
                     })
@@ -1119,7 +1146,11 @@ impl MeshAsset {
             return (u32::MAX, 0);
         }
         match self.animations.get(clip).filter(|c| c.is_playable()) {
-            Some(c) => (clip as u32, c.wrapped_time(time_secs).to_bits()),
+            Some(c) => {
+                let t = c.wrapped_time(time_secs);
+                let canon = if t == 0.0 { 0.0_f32 } else { t };
+                (clip as u32, canon.to_bits())
+            }
             None => (u32::MAX - 1, 0),
         }
     }
@@ -1267,17 +1298,22 @@ impl MeshAsset {
                     let js = ps.joints[vi];
                     let ws = ps.weights[vi];
                     let mut m: Mat4 = [[0.0; 4]; 4];
+                    let mut w_sum = 0.0f32;
                     for k in 0..MAX_SKIN_INFLUENCES {
                         let w = ws[k];
-                        if w == 0.0 {
+                        if !w.is_finite() || w <= 0.0 {
                             continue;
                         }
+                        w_sum += w;
                         let g = &jm[js[k] as usize];
                         for c in 0..4 {
                             for r in 0..4 {
                                 m[c][r] += w * g[c][r];
                             }
                         }
+                    }
+                    if w_sum <= 1.0e-6 {
+                        m = MAT4_IDENTITY;
                     }
                     let nmat = normal_matrix(&m);
                     posed_pos.push(map_p(mat4_transform_point(&m, v.pos)));
@@ -2196,5 +2232,82 @@ mod tests {
         pb.add_box([0.0; 3], [1.0; 3], [1.0; 4], 0.5, 0.0);
         let m = MeshAsset::finish("chain", CoordSpace::ManifoldZUp, nodes, vec![pb.finish()], None, 1.0);
         assert_eq!(m.rest_bvh.tris.len(), 12);
+    }
+
+    #[test]
+    fn pose_key_canonicalizes_negative_zero() {
+        let mut pb = PartBuilder::new(0);
+        pb.add_box([0.0; 3], [1.0; 3], [1.0; 4], 0.5, 0.0);
+        let nodes = vec![MeshNode::from_trs("root", None, [0.0; 3], QUAT_IDENTITY, [1.0; 3])];
+        let clip = AnimationClip::new(
+            2.0,
+            vec![AnimChannel::linear(
+                0,
+                vec![0.0, 2.0],
+                ChannelValues::Translation(vec![[0.0; 3], [0.0, 0.0, 1.0]]),
+            )],
+        );
+        let m = MeshAsset::finish("neg_zero", CoordSpace::ManifoldZUp, nodes, vec![pb.finish()], Some(clip), 1.0);
+        assert_eq!(m.pose_key(0, -0.0), m.pose_key(0, 0.0));
+        assert_eq!(m.pose_key(0, -0.0).1, 0.0_f32.to_bits());
+    }
+
+    #[test]
+    fn zero_skin_weights_preserve_unskinned_vertices() {
+        let mut pb = PartBuilder::new(0);
+        pb.add_tri([[1.0, 2.0, 3.0], [2.0, 2.0, 3.0], [1.0, 3.0, 3.0]], [0.0, 0.0, 1.0], [1.0; 4], 0.5, 0.0);
+        let nodes = vec![MeshNode::from_trs("joint0", None, [0.0; 3], QUAT_IDENTITY, [1.0; 3])];
+        let mesh = MeshAsset::finish_full_with_options(
+            "zero_weights",
+            "",
+            "",
+            CoordSpace::ManifoldZUp,
+            nodes,
+            vec![pb.finish()],
+            Vec::new(),
+            Vec::new(),
+            MeshImportOptions::scale(1.0).keep_origin(),
+        )
+        .with_skin(MeshSkin {
+            skins: vec![Skin { name: "s".into(), joints: vec![0], inverse_bind: vec![MAT4_IDENTITY] }],
+            parts: vec![Some(PartSkin { skin: 0, joints: vec![[0; 4]; 3], weights: vec![[0.0; 4]; 3] })],
+            notes: Vec::new(),
+        })
+        .unwrap();
+
+        let t = &mesh.posed_triangles(0, 0.0)[0];
+        assert_eq!(t.v0, [1.0, 2.0, 3.0]);
+        assert_eq!(t.e1, [1.0, 0.0, 0.0]);
+        assert_eq!(t.e2, [0.0, 1.0, 0.0]);
+        let bounds = mesh.rest_tri_bounds_by_part();
+        assert_eq!(bounds[0][0].lo, [1.0, 2.0, 3.0]);
+        assert_eq!(bounds[0][0].hi, [2.0, 3.0, 3.0]);
+    }
+
+    #[test]
+    fn cyclic_node_parents_are_broken_instead_of_freezing_at_identity() {
+        let mut pb = PartBuilder::new(0);
+        pb.add_box([0.0; 3], [1.0; 3], [1.0; 4], 0.5, 0.0);
+        let nodes = vec![
+            MeshNode::from_trs("a", Some(1), [1.0, 0.0, 0.0], QUAT_IDENTITY, [1.0; 3]),
+            MeshNode::from_trs("b", Some(0), [0.0, 2.0, 0.0], QUAT_IDENTITY, [1.0; 3]),
+        ];
+        let mesh = MeshAsset::finish_full_with_options(
+            "cycle",
+            "",
+            "",
+            CoordSpace::ManifoldZUp,
+            nodes,
+            vec![pb.finish()],
+            Vec::new(),
+            Vec::new(),
+            MeshImportOptions::scale(1.0).keep_origin(),
+        );
+        assert_eq!(mesh.roots, [1]);
+        assert_eq!(mesh.nodes[1].parent, None);
+        assert_eq!(mesh.nodes[0].parent, Some(1));
+        let wm = mesh.node_world_matrices(None, 0.0);
+        assert_eq!([wm[1][3][0], wm[1][3][1], wm[1][3][2]], [0.0, 2.0, 0.0]);
+        assert_eq!([wm[0][3][0], wm[0][3][1], wm[0][3][2]], [1.0, 2.0, 0.0]);
     }
 }

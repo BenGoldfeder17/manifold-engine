@@ -43,7 +43,11 @@ impl LightRef {
 /// `GpuCell::light_src[k]`, keeping [`NO_CELL`] (`0xFFFF_FFFF`) as the empty sentinel.
 #[inline]
 pub const fn pack_light_src(src: CellId, profile: u16) -> u32 {
-    if src == NO_CELL { NO_CELL } else { (src & 0xFFFF) | ((profile as u32) << 16) }
+    if src == NO_CELL {
+        return NO_CELL;
+    }
+    let packed = (src & 0xFFFF) | ((profile as u32) << 16);
+    if packed == NO_CELL { (src & 0xFFFF) | (0xFFFEu32 << 16) } else { packed }
 }
 
 /// Unpack `(src_cell, profile_id)` from `GpuCell::light_src[k]`, or `None` when [`NO_CELL`].
@@ -170,4 +174,18 @@ pub fn unpack_uv_origin(g: &GpuCell) -> crate::world::UvOrigin {
 
 pub fn pack_cells(world: &World, bake: &LightBake) -> Vec<GpuCell> {
     (0..world.len() as CellId).map(|id| pack_cell(world, bake, id)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pack_light_src_avoids_no_cell_sentinel_collision() {
+        assert_eq!(unpack_light_src(pack_light_src(NO_CELL, 0)), None);
+        assert_eq!(unpack_light_src(pack_light_src(42, 7)), Some((42, 7)));
+        let unpacked = unpack_light_src(pack_light_src(65535, 65535));
+        assert!(unpacked.is_some());
+        assert_eq!(unpacked, Some((65535, 65534)));
+    }
 }

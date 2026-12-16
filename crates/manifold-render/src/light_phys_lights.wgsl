@@ -239,6 +239,7 @@ fn pick_local_light_ris(
     return empty;
   }
 
+  let u_dith = fract(u_sel + (hash_f32(seed_sel, 99u) - 0.5) * (1.0 / 256.0));
   var sum_w = 0.0;
   var w_chosen = 0.0;
   var cand_count = 0u;
@@ -256,7 +257,7 @@ fn pick_local_light_ris(
       chosen_idx = k;
       w_chosen = w;
     } else {
-      let r = select(hash_f32(seed_sel, cand_count), u_sel, cand_count == 1u);
+      let r = select(hash_f32(seed_sel, cand_count), u_dith, cand_count == 1u);
       if (r * sum_w < w) {
         chosen_is_dyn = false;
         chosen_idx = k;
@@ -281,7 +282,7 @@ fn pick_local_light_ris(
       chosen_idx = di;
       w_chosen = w;
     } else {
-      let r = select(hash_f32(seed_sel, cand_count), u_sel, cand_count == 1u);
+      let r = select(hash_f32(seed_sel, cand_count), u_dith, cand_count == 1u);
       if (r * sum_w < w) {
         chosen_is_dyn = true;
         chosen_idx = di;

@@ -127,13 +127,33 @@ pub fn centre_crosses_no_return(world: &World, cell: CellId, q: V2) -> bool {
 }
 
 pub fn can_stand(world: &World, cell: CellId, p: V2, body: Body) -> bool {
-    (cell as usize) < world.len() && exit_edge(p).is_none() && body_stop(world, cell, p, body) == Stop::Clear
+    p[0].is_finite()
+        && p[1].is_finite()
+        && body.radius.is_finite()
+        && body.height.is_finite()
+        && (cell as usize) < world.len()
+        && exit_edge(p).is_none()
+        && body_stop(world, cell, p, body) == Stop::Clear
 }
 
 /// Move `body` from `(cell, p)` by `delta` with sliding wall response and seamless portal traversal.
 pub fn try_move(world: &World, cell: CellId, p: V2, delta: V2, body: Body) -> Moved {
     let mut out = Moved { cell, p, xf: Xf::IDENTITY, blocked: false, touched_exit: None };
+    if !p[0].is_finite()
+        || !p[1].is_finite()
+        || !delta[0].is_finite()
+        || !delta[1].is_finite()
+        || !body.radius.is_finite()
+        || !body.height.is_finite()
+    {
+        out.blocked = true;
+        return out;
+    }
     let len = (delta[0] * delta[0] + delta[1] * delta[1]).sqrt();
+    if !len.is_finite() {
+        out.blocked = true;
+        return out;
+    }
     if len < 1.0e-9 || (cell as usize) >= world.len() {
         return out;
     }
@@ -184,4 +204,34 @@ pub fn try_move(world: &World, cell: CellId, p: V2, delta: V2, body: Body) -> Mo
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::builder::WorldBuilder;
+    use crate::consts::{BODY_H, BODY_R};
+    use crate::world::LevelMeta;
+
+    #[test]
+    fn can_stand_and_try_move_reject_non_finite_inputs() {
+        let mut b = WorldBuilder::new();
+        let c = b.add_cell();
+        let world = b.finish(LevelMeta::default());
+        let body = Body { radius: BODY_R, height: BODY_H };
+
+        assert!(can_stand(&world, c, [0.5, 0.5], body));
+        assert!(!can_stand(&world, c, [f32::NAN, 0.5], body));
+        assert!(!can_stand(&world, c, [0.5, f32::INFINITY], body));
+
+        let m_nan_delta = try_move(&world, c, [0.5, 0.5], [f32::NAN, 0.0], body);
+        assert!(m_nan_delta.blocked);
+        assert_eq!(m_nan_delta.cell, c);
+        assert_eq!(m_nan_delta.p, [0.5, 0.5]);
+
+        let m_nan_pos = try_move(&world, c, [f32::NAN, 0.5], [0.1, 0.0], body);
+        assert!(m_nan_pos.blocked);
+        assert_eq!(m_nan_pos.cell, c);
+        assert!(m_nan_pos.p[0].is_nan());
+    }
 }

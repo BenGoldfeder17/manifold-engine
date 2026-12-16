@@ -35,8 +35,17 @@ fn fog_optical_depth(z0: f32, dz: f32, t: f32) -> f32 {
   if (falloff <= 0.0) {
     return min(density * tc, FOG_EXP_LIMIT);
   }
-  let a_raw = -falloff * (z0 - env.fog_height.y);
-  let k = falloff * dz * tc;
+  let z_rel = z0 - env.fog_height.y;
+  let a_unclamped = -falloff * z_rel;
+  let k_unclamped = falloff * dz * tc;
+  let a_bad = (bitcast<u32>(a_unclamped) & 0x7F800000u) == 0x7F800000u;
+  let k_bad = (bitcast<u32>(k_unclamped) & 0x7F800000u) == 0x7F800000u;
+  if (a_bad || k_bad) {
+    let z1_rel = z_rel + dz * tc;
+    return select(0.0, FOG_EXP_LIMIT, z_rel < 0.0 || z1_rel < 0.0);
+  }
+  let a_raw = clamp(a_unclamped, -1.0e4, 1.0e4);
+  let k = clamp(k_unclamped, -1.0e4, 1.0e4);
   if (abs(k) <= 1.0e-3) {
     let e0 = exp(clamp(a_raw, -FOG_EXP_LIMIT, FOG_EXP_SAFE_HIGH));
     let g = 1.0 - 0.5 * k + k * k / 6.0;

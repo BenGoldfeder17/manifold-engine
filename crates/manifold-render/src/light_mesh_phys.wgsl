@@ -58,7 +58,7 @@ fn mesh_uv_grads(inst: GpuMeshInst, tri: GpuMeshTri, dp: PrimaryDiffs) -> UvGrad
   }
   let inv_den = 1.0 / den;
   let duv1 = tri.uv01.zw - tri.uv01.xy;
-  let duv2 = tri.uv2.xy - tri.uv01.xy;
+  let duv2 = tri.uv2_xy - tri.uv01.xy;
 
   let dpl_x = vec3<f32>(
     dot(inst.c2l_row0.xyz, dp.dx),

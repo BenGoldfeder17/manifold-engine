@@ -144,7 +144,7 @@ fn secondary_mesh_texel(inst: GpuMeshInst, tri: GpuMeshTri, uv: vec2<f32>, cone:
   let cls = w & MESH_TEX_CLASS_MASK;
   let layer = w & MESH_TEX_INDEX_MASK;
   let duv1 = tri.uv01.zw - tri.uv01.xy;
-  let duv2 = tri.uv2.xy - tri.uv01.xy;
+  let duv2 = tri.uv2_xy - tri.uv01.xy;
   let uv_area = abs(duv1.x * duv2.y - duv1.y * duv2.x);
   let geo_area = length(cross(tri.e1, tri.e2));
   let density = sqrt(uv_area / max(geo_area, 1.0e-20)) * length(inst.c2l_row0.xyz) * max(cone, 0.0);

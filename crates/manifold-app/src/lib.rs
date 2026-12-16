@@ -19,7 +19,7 @@
 use manifold_assets::AtlasImage;
 use manifold_audio::{AudioBus, AudioEngine};
 use manifold_core::view::{GameStatus, MAX_PLAYERS, PostProfile};
-use manifold_gameplay::{FrameStats, ManifoldGame, PlayerInput, PlayerView, SessionStepOut, ViewMode};
+use manifold_gameplay::{FrameStats, LevelManager, ManifoldGame, PlayerInput, PlayerView, SessionStepOut, ViewMode};
 use manifold_input::{GamepadFrame, GamepadPoller, GamepadSnapshot, InputAction, InputMap, InputState};
 use manifold_render::{
     BackendPreference, DebugView, FrameScene, QualityPreset, RayQuality, RenderConfig, Renderer, ShadingModel,
@@ -1556,6 +1556,45 @@ impl MenuPause {
     }
 }
 
+/// Save a checkpoint while honouring any pause a menu put on a `Playing` session.
+/// When `menu_open` is false (the Pause Menu action closed the menu before emitting
+/// `SaveCheckpoint`), `menu_pause` is consumed so the game resumes in `Playing`. When `menu_open`
+/// is true, any active menu pause is restored after saving.
+fn save_checkpoint_through_menu(mgr: &mut LevelManager, menu_pause: &mut MenuPause, menu_open: bool) -> bool {
+    if menu_open {
+        let was_paused_by_menu = menu_pause.is_active();
+        menu_pause.leave(&mut mgr.session_mut().status);
+        let saved = mgr.save_checkpoint();
+        if was_paused_by_menu {
+            menu_pause.enter(&mut mgr.session_mut().status);
+        }
+        saved
+    } else {
+        menu_pause.leave(&mut mgr.session_mut().status);
+        mgr.save_checkpoint()
+    }
+}
+
+/// Clear held buttons and pending press edges for player 0 and every split-screen guest.
+fn clear_all_inputs(primary: &mut InputState, guests: &mut [InputState]) {
+    primary.clear();
+    for guest in guests {
+        guest.clear();
+    }
+}
+
+/// Record a world-generation change as a pending temporal-history reset so an `Outdated` or
+/// `Lost` surface acquisition before submission cannot drop the reset.
+fn latch_level_switch(cur_gen: u64, uploaded_generation: &mut u64, pending_reset_history: &mut bool) -> bool {
+    if cur_gen != *uploaded_generation {
+        *uploaded_generation = cur_gen;
+        *pending_reset_history = true;
+        true
+    } else {
+        false
+    }
+}
+
 struct GpuWindowState {
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
@@ -1581,6 +1620,7 @@ struct WindowRunner<G: ManifoldGame> {
     ui: UiController,
     menu_pause: MenuPause,
     uploaded_generation: u64,
+    pending_reset_history: bool,
     uploaded_mesh_tex_rev: u64,
     mouse_delta: (f32, f32),
     cursor_pos: (f32, f32),
@@ -1828,6 +1868,7 @@ impl<G: ManifoldGame> WindowRunner<G> {
             ui,
             menu_pause: MenuPause::default(),
             uploaded_generation,
+            pending_reset_history: false,
             uploaded_mesh_tex_rev: u64::MAX,
             mouse_delta: (0.0, 0.0),
             cursor_pos: (0.0, 0.0),
@@ -1987,8 +2028,12 @@ impl<G: ManifoldGame> WindowRunner<G> {
                 self.resume_from_menu();
             }
             UiCommand::SaveCheckpoint => {
+                let menu_open = self.ui.is_menu_open();
+                if !menu_open {
+                    self.resume_from_menu();
+                }
                 if let Some(mgr) = self.game.level_manager_mut() {
-                    if mgr.save_checkpoint() {
+                    if save_checkpoint_through_menu(mgr, &mut self.menu_pause, menu_open) {
                         mgr.session_mut().builtin_message("checkpoint_saved", &[], 2.2);
                         self.audio.play_ui("terminal_chime", 0.9);
                     } else {
@@ -1996,9 +2041,6 @@ impl<G: ManifoldGame> WindowRunner<G> {
                     }
                 } else {
                     self.game.session_mut().builtin_message("checkpoint_unavailable", &[], 2.2);
-                }
-                if !self.ui.is_menu_open() {
-                    self.resume_from_menu();
                 }
             }
             UiCommand::RestoreCheckpoint => {
@@ -2559,7 +2601,7 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
                 self.set_window_state(false, self.occluded, self.minimized);
                 // Forget held keys and pending presses, and pause a running game so nothing
                 // happens to the player while the window is in the background.
-                self.input.clear();
+                clear_all_inputs(&mut self.input, &mut self.guest_inputs);
                 self.mouse_delta = (0.0, 0.0);
                 self.scroll_delta = 0.0;
                 self.ui.handle_pointer_up();
@@ -2710,11 +2752,8 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
                 };
                 let Some(gpu) = &mut self.gpu else { return };
 
-                let mut level_switched = false;
                 let cur_gen = self.game.world_generation();
-                if cur_gen != self.uploaded_generation {
-                    self.uploaded_generation = cur_gen;
-                    level_switched = true;
+                if latch_level_switch(cur_gen, &mut self.uploaded_generation, &mut self.pending_reset_history) {
                     gpu.window.set_title(self.game.title());
                     upload_session_assets(&mut gpu.renderer, &gpu.device, &gpu.queue, self.game.session());
                     for (r, _) in &mut gpu.guest_views {
@@ -2751,6 +2790,7 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
                 let mut enc = gpu
                     .device
                     .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("manifold-window-frame") });
+                let reset_history = self.pending_reset_history;
 
                 if split {
                     let sess = self.game.session();
@@ -2793,7 +2833,7 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
                             &sprites,
                             &dyn_lights,
                             if show_ui { ui.cached_overlay() } else { None },
-                            level_switched,
+                            reset_history,
                             i,
                         );
                         if show_ui {
@@ -2823,7 +2863,7 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
                         &sprites,
                         &dyn_lights,
                         if show_ui { self.ui.cached_overlay() } else { None },
-                        level_switched,
+                        reset_history,
                         0,
                     );
                     if show_ui {
@@ -2835,6 +2875,7 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
                 }
 
                 gpu.queue.submit([enc.finish()]);
+                self.pending_reset_history = false;
                 gpu.queue.present(frame);
             }
             _ => {}
@@ -3399,5 +3440,118 @@ mod tests {
         st.set_gamepad(&still_down, true);
         let second = player_input(&map, &st, &still_down, (0.0, 0.0), 0.0, 1.0 / 60.0);
         assert!(!second.jump && second.jump_held, "{second:?}");
+    }
+
+    #[test]
+    fn pause_menu_save_checkpoint_restores_playing_and_refuses_end_states() {
+        use manifold_core::builder::WorldBuilder;
+        use manifold_core::consts::mat;
+        use manifold_core::world::{LevelMeta, Pose};
+        use manifold_gameplay::LevelDescriptor;
+
+        let mut b = WorldBuilder::new();
+        let r = b.euclidean_room(6, 6, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::CEIL_TILE, false, 0);
+        let world = b.finish(LevelMeta { spawn: Pose::new(r.at(3, 3), 0.5, 0.5, 0.0), ..LevelMeta::default() });
+        let desc = LevelDescriptor::from_world("test_cp", "Test CP", world, PostProfile::CleanModern);
+        let mut mgr = LevelManager::from_descriptors(
+            "Test",
+            manifold_assets::AssetRegistry::builtin_starter(),
+            vec![desc],
+            Some("test_cp"),
+            false,
+        )
+        .unwrap();
+
+        // Pause menu opened during Playing pauses the session; selecting Save Checkpoint must
+        // restore Playing before saving rather than rejecting on the menu's Paused status.
+        let mut ui = UiController::new();
+        let mut menu_pause = MenuPause::default();
+        ui.open_pause();
+        menu_pause.enter(&mut mgr.session_mut().status);
+        assert_eq!(mgr.session().status, GameStatus::Paused);
+
+        ui.selected = 5;
+        let cmd = ui.handle_nav(UiNav::Confirm, &UiRenderContext::default());
+        assert_eq!(cmd, Some(UiCommand::SaveCheckpoint));
+        assert!(!ui.is_menu_open());
+
+        mgr.session_mut().player.pose.x = 0.75;
+        assert!(save_checkpoint_through_menu(&mut mgr, &mut menu_pause, ui.is_menu_open()));
+        assert_eq!(mgr.session().status, GameStatus::Playing);
+        assert!(!menu_pause.is_active());
+
+        // Restoring brings back the saved Playing position.
+        mgr.session_mut().player.pose.x = 0.25;
+        assert!(mgr.restore_checkpoint().unwrap());
+        assert!((mgr.session().player.pose.x - 0.75).abs() < 1e-6);
+        assert_eq!(mgr.session().status, GameStatus::Playing);
+
+        // Saving while a menu remains open succeeds and keeps the session paused.
+        menu_pause.enter(&mut mgr.session_mut().status);
+        assert_eq!(mgr.session().status, GameStatus::Paused);
+        assert!(save_checkpoint_through_menu(&mut mgr, &mut menu_pause, true));
+        assert_eq!(mgr.session().status, GameStatus::Paused);
+        assert!(menu_pause.is_active());
+        menu_pause.leave(&mut mgr.session_mut().status);
+        assert_eq!(mgr.session().status, GameStatus::Playing);
+
+        // Pause menu opened on GameOver, Victory, or an already-Paused session still refuses.
+        for status in [GameStatus::GameOver, GameStatus::Victory, GameStatus::Paused] {
+            mgr.session_mut().status = status;
+            let mut mp = MenuPause::default();
+            mp.enter(&mut mgr.session_mut().status);
+            assert!(!save_checkpoint_through_menu(&mut mgr, &mut mp, false), "must refuse from {status:?}");
+            assert_eq!(mgr.session().status, status);
+        }
+    }
+
+    #[test]
+    fn pending_reset_history_survives_skipped_surface_frame() {
+        let mut uploaded_gen = 1u64;
+        let mut pending = false;
+
+        // Level switches on frame 1; an Outdated/Lost surface returns before submission, so
+        // `pending` stays latched even though `uploaded_gen` already caught up.
+        assert!(latch_level_switch(2, &mut uploaded_gen, &mut pending));
+        assert_eq!(uploaded_gen, 2);
+        assert!(pending);
+
+        // Frame 2 sees the same generation, yet must still reset temporal history.
+        assert!(!latch_level_switch(2, &mut uploaded_gen, &mut pending));
+        assert!(pending, "reset_history must survive an Outdated/Lost frame");
+
+        // Once frame 2 submits, the pending reset clears until another level switch happens.
+        pending = false;
+        assert!(!latch_level_switch(2, &mut uploaded_gen, &mut pending));
+        assert!(!pending);
+    }
+
+    #[test]
+    fn focus_loss_clears_primary_and_guest_inputs() {
+        let map = InputMap::default();
+        let south = 1u32; // bit 0: GamepadSouth
+        let pad_down = GamepadFrame { pressed_mask: south, held_mask: south, ..GamepadFrame::default() };
+
+        let mut primary = InputState::new();
+        primary.press("KeyW", true);
+        primary.set_gamepad(&pad_down, true);
+
+        let mut guests = vec![InputState::new(), InputState::new()];
+        for g in &mut guests {
+            g.set_gamepad(&pad_down, true);
+        }
+
+        assert!(primary.action_held(&map, InputAction::MoveForward));
+        assert!(guests.iter().all(|g| g.action_held(&map, InputAction::Jump)));
+
+        clear_all_inputs(&mut primary, &mut guests);
+
+        assert!(!primary.action_held(&map, InputAction::MoveForward));
+        assert!(!primary.action_pressed(&map, InputAction::MoveForward));
+        assert!(!primary.action_held(&map, InputAction::Jump));
+        for g in &guests {
+            assert!(!g.action_held(&map, InputAction::Jump));
+            assert!(!g.action_pressed(&map, InputAction::Jump));
+        }
     }
 }

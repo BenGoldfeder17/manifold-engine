@@ -379,14 +379,31 @@ pub(crate) struct Lowpass2 {
 impl Lowpass2 {
     #[inline]
     pub(crate) fn process(&mut self, x: [f32; 2], cutoff_hz: f32, sample_rate: f32) -> [f32; 2] {
-        let a = if cutoff_hz >= 0.45 * sample_rate {
+        let a = if !sample_rate.is_finite()
+            || sample_rate <= 0.0
+            || !cutoff_hz.is_finite()
+            || cutoff_hz >= 0.45 * sample_rate
+        {
             1.0
         } else {
-            1.0 - (-std::f32::consts::TAU * cutoff_hz.max(10.0) / sample_rate).exp()
+            (1.0 - (-std::f32::consts::TAU * cutoff_hz.max(10.0) / sample_rate).exp()).clamp(0.0, 1.0)
         };
         for c in 0..2 {
-            self.s1[c] += a * (x[c] - self.s1[c]);
+            let xc = if x[c].is_finite() { x[c] } else { 0.0 };
+            if !self.s1[c].is_finite() {
+                self.s1[c] = 0.0;
+            }
+            if !self.s2[c].is_finite() {
+                self.s2[c] = 0.0;
+            }
+            self.s1[c] += a * (xc - self.s1[c]);
             self.s2[c] += a * (self.s1[c] - self.s2[c]);
+            if !self.s1[c].is_finite() {
+                self.s1[c] = 0.0;
+            }
+            if !self.s2[c].is_finite() {
+                self.s2[c] = 0.0;
+            }
         }
         self.s2
     }
@@ -2112,5 +2129,42 @@ mod tests {
         assert_eq!(q.value, 0.7, "no smoothing: the value jumps");
         q.set(3.0);
         assert_eq!(q.target, 1.0, "values are clamped to the range");
+    }
+
+    #[test]
+    fn lowpass2_recovers_from_nan_and_guards_invalid_sample_rate() {
+        let mut lp = Lowpass2::default();
+        let y0 = lp.process([f32::NAN, f32::INFINITY], 1_000.0, 48_000.0);
+        assert!(y0[0].is_finite() && y0[1].is_finite());
+
+        let mut last = [0.0f32; 2];
+        for _ in 0..400 {
+            last = lp.process([0.5, -0.5], 1_000.0, 48_000.0);
+            assert!(last[0].is_finite() && last[1].is_finite());
+            assert!(last[0].abs() <= 1.0 && last[1].abs() <= 1.0);
+        }
+        assert!((last[0] - 0.5).abs() < 0.02 && (last[1] + 0.5).abs() < 0.02, "{last:?}");
+
+        // Corrupted filter state is reset instead of latching NaN.
+        lp.s1 = [f32::NAN, f32::NEG_INFINITY];
+        lp.s2 = [f32::INFINITY, f32::NAN];
+        let recovered = lp.process([0.25, -0.25], 1_000.0, 48_000.0);
+        assert!(recovered[0].is_finite() && recovered[1].is_finite());
+
+        // Negative, zero, or non-finite sample rates and non-finite cutoffs stay finite and bounded.
+        for (cut, sr) in [
+            (-30_000.0, -48_000.0),
+            (1_000.0, -48_000.0),
+            (1_000.0, 0.0),
+            (1_000.0, f32::NAN),
+            (f32::NAN, 48_000.0),
+        ] {
+            let mut lp_bad = Lowpass2::default();
+            for _ in 0..256 {
+                let y = lp_bad.process([0.5, -0.5], cut, sr);
+                assert!(y[0].is_finite() && y[1].is_finite(), "cut={cut}, sr={sr}, y={y:?}");
+                assert!(y[0].abs() <= 1.0 && y[1].abs() <= 1.0, "cut={cut}, sr={sr}, y={y:?}");
+            }
+        }
     }
 }

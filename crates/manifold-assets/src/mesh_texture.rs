@@ -337,10 +337,10 @@ pub fn mip_chain(rgba: &[u8], size: u32) -> Vec<Vec<u8>> {
 
 /// Level 0 and every mip of one RGBA8 colour layer as the GPU stores it: level 0 is
 /// `bleed_transparent_texels(data, size)` (or `data` when nothing bleeds), then [`mip_chain`] of
-/// that level. With `physical = true`, every mip level `>= 1` of a layer that has any alpha
-/// `< 255` remaps its alpha channel via [`coverage_remap`] so the fraction of texels at or above
+/// that level. With `physical = true`, every mip level `>= 1` of a layer with varying alpha
+/// remaps its alpha channel via [`coverage_remap`] so the fraction of texels at or above
 /// [`COVERAGE_REFERENCE_CUTOFF`] matches level 0 as closely as that level's texel count allows;
-/// colour bytes, level 0, and fully opaque layers are unchanged.
+/// colour bytes, level 0, and uniform-alpha layers are unchanged.
 /// The CPU twin of cut-out tests reads the same function.
 pub fn layer_mip_chain(data: &[u8], size: u32, physical: bool) -> Vec<Vec<u8>> {
     let level0 = bleed_transparent_texels(data, size).unwrap_or_else(|| data.to_vec());
@@ -355,7 +355,8 @@ pub fn layer_mip_chain(data: &[u8], size: u32, physical: bool) -> Vec<Vec<u8>> {
     if data.len() != expected {
         return levels;
     }
-    if data.as_chunks::<4>().0.iter().all(|p| p[3] == 255) {
+    let first_a = data[3];
+    if data.as_chunks::<4>().0.iter().all(|p| p[3] == first_a) {
         return levels;
     }
     let cov0 = data.as_chunks::<4>().0.iter().filter(|p| p[3] >= COVERAGE_REFERENCE_CUTOFF).count() as u64;
@@ -487,11 +488,12 @@ pub(crate) fn cutout_alpha_planes_from_alpha_up_to(level0: Vec<u8>, size: u32, m
     let s = size.max(1);
     let n0 = (s as usize).saturating_mul(s as usize);
     let max_idx = (mip_level_count(s) - 1).min(max_level);
-    let mut all_opaque = true;
+    let first_a = level0.first().copied().unwrap_or(255);
+    let mut all_same = true;
     let mut cov0 = 0u64;
     for &a in &level0 {
-        if a < 255 {
-            all_opaque = false;
+        if a != first_a {
+            all_same = false;
         }
         if a >= COVERAGE_REFERENCE_CUTOFF {
             cov0 += 1;
@@ -505,7 +507,7 @@ pub(crate) fn cutout_alpha_planes_from_alpha_up_to(level0: Vec<u8>, size: u32, m
         side = (side / 2).max(1);
         planes.push(next);
     }
-    if !all_opaque && planes.len() > 1 {
+    if !all_same && planes.len() > 1 {
         remap_coverage_levels(&mut planes[1..], 1, 0, cov0, n0 as u64);
     }
     planes
@@ -1218,5 +1220,19 @@ mod tests {
         assert!(data_256.as_chunks::<4>().0.iter().all(|&p| p == [128, 128, 128, 255]));
         let col_256 = reduce_large_layer_of_kind(&stripes, 256, MeshLayerKind::Colour);
         assert_eq!(col_256, reduce_large_layer(&stripes, 256));
+    }
+
+    #[test]
+    fn uniform_non_opaque_alpha_skips_coverage_remap() {
+        let data: Vec<u8> = (0..16).flat_map(|_| [180u8, 120, 60, 200]).collect();
+        let levels = layer_mip_chain(&data, 4, true);
+        let planes = cutout_alpha_planes(&data, 4);
+        assert_eq!(levels.len(), 3);
+        assert_eq!(planes.len(), 3);
+        for (lvl, (rgba, alpha)) in levels.iter().zip(&planes).enumerate() {
+            let alphas: Vec<u8> = rgba.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
+            assert_eq!(alphas, *alpha, "level {lvl} CPU alpha plane diverged from GPU mip chain");
+            assert!(alphas.iter().all(|&a| a == 200), "level {lvl} crushed uniform alpha: {alphas:?}");
+        }
     }
 }

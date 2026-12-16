@@ -138,6 +138,7 @@ fn fs_tsr_accumulate(in: VsOut) -> @location(0) vec4<f32> {
   let center_vm = textureLoad(t_depth, center_i, 0).r == 0.0;
   var m1 = vec3<f32>(0.0);
   var m2 = vec3<f32>(0.0);
+  var m_cnt = 0.0;
   var c_min = vec3<f32>(1.0e9);
   var c_max = vec3<f32>(-1.0e9);
   var k_sum = vec3<f32>(0.0);
@@ -154,11 +155,12 @@ fn fs_tsr_accumulate(in: VsOut) -> @location(0) vec4<f32> {
       }
       let s_rgb = max(textureLoad(t_color, ip, 0).rgb, vec3<f32>(0.0));
       let s_ycg = rgb_to_ycocg(s_rgb);
-      m1 = m1 + s_ycg;
-      m2 = m2 + s_ycg * s_ycg;
-      // The history clamp's bounds come from the centre's kind too, so history uncovered from
-      // behind a view model cannot keep its colour.
+      // The history clamp's bounds and moments come from the centre's kind too, so history
+      // uncovered from behind a view model cannot keep its colour or invert the clamp box.
       if (same_kind) {
+        m1 = m1 + s_ycg;
+        m2 = m2 + s_ycg * s_ycg;
+        m_cnt = m_cnt + 1.0;
         c_min = min(c_min, s_ycg);
         c_max = max(c_max, s_ycg);
       }
@@ -177,12 +179,13 @@ fn fs_tsr_accumulate(in: VsOut) -> @location(0) vec4<f32> {
     return vec4<f32>(cur_bilinear, 1.0);
   }
 
-  let mean = m1 * (1.0 / 9.0);
-  let variance = max(m2 * (1.0 / 9.0) - mean * mean, vec3<f32>(0.0));
+  let inv_cnt = 1.0 / max(m_cnt, 1.0);
+  let mean = m1 * inv_cnt;
+  let variance = max(m2 * inv_cnt - mean * mean, vec3<f32>(0.0));
   let sigma = sqrt(variance);
   let gamma = 1.25;
   let box_min = max(mean - gamma * sigma, c_min);
-  let box_max = min(mean + gamma * sigma, c_max);
+  let box_max = max(min(mean + gamma * sigma, c_max), box_min);
 
   let hist_rgb = sample_history_catmull_rom(prev_uv, osize) * tsr_history_scale();
   let hist_weight_in = textureSampleLevel(t_history, s_linear, prev_uv, 0.0).a;
@@ -213,7 +216,7 @@ fn fs_tsr_accumulate(in: VsOut) -> @location(0) vec4<f32> {
   let wc = karis_weight(cur) * cur_w;
   let wh = karis_weight(hist_clamped) * hist_w;
   let resolved = (cur * wc + hist_clamped * wh) / max(wc + wh, 1.0e-6);
-  return vec4<f32>(max(resolved, vec3<f32>(0.0)), hist_w + cur_w);
+  return vec4<f32>(clamp(resolved, vec3<f32>(0.0), vec3<f32>(65000.0)), hist_w + cur_w);
 }
 
 // AMD FidelityFX RCAS (Robust Contrast-Adaptive Sharpening) pass on `t_history` -> HDR output.

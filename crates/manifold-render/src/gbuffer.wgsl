@@ -137,17 +137,21 @@ fn hit_motion(h: MotionHit, primary_dir: vec3<f32>, sample_px: vec2<f32>, rw: f3
             dot(inst.c2l_row1.xyz, h.pos) + inst.c2l_row1.w,
             dot(inst.c2l_row2.xyz, h.pos) + inst.c2l_row2.w,
           );
-          let tri_base = bitcast<u32>(prev_info.y);
-          if (tri_base != 0xFFFFFFFFu && (tri_base & 0x7F800000u) != 0x7F800000u) {
-            let prev_off = tri_base + h.tri * 3u;
-            let cur_tri_idx = inst.inst_info.w + h.tri;
-            if (prev_off + 2u < arrayLength(&mesh_prev) && cur_tri_idx < arrayLength(&mesh_tris)) {
-              let tri = mesh_tris[cur_tri_idx];
-              let bary = mesh_tri_bary(tri, p_prev_local);
-              let pv0 = mesh_prev[prev_off].xyz;
-              let pe1 = mesh_prev[prev_off + 1u].xyz;
-              let pe2 = mesh_prev[prev_off + 2u].xyz;
-              p_prev_local = pv0 + pe1 * bary.x + pe2 * bary.y;
+          let raw = bitcast<u32>(prev_info.y);
+          if (raw != 0u && raw != 0xFFFFFFFFu && (raw & 0x7F800000u) != 0x7F800000u && (raw & 0x00800000u) != 0u) {
+            let p = (raw & 0x007FFFFFu) | (((raw >> 24u) & 0x1Fu) << 23u);
+            if (p > 0u) {
+              let tri_base = p - 1u;
+              let prev_off = tri_base + h.tri * 3u;
+              let cur_tri_idx = inst.inst_info.w + h.tri;
+              if (prev_off + 2u < arrayLength(&mesh_prev) && cur_tri_idx < arrayLength(&mesh_tris)) {
+                let tri = mesh_tris[cur_tri_idx];
+                let bary = mesh_tri_bary(tri, p_prev_local);
+                let pv0 = mesh_prev[prev_off].xyz;
+                let pe1 = mesh_prev[prev_off + 1u].xyz;
+                let pe2 = mesh_prev[prev_off + 2u].xyz;
+                p_prev_local = pv0 + pe1 * bary.x + pe2 * bary.y;
+              }
             }
           }
           let r0 = mesh_prev[base + 0u];

@@ -75,9 +75,9 @@ impl WorldBuilder {
 
     /// Directed one-way portal: a body may walk from `a`'s edge `ea` into `b`'s edge `eb`, but not back.
     ///
-    /// - If `b`'s edge is unlinked, it is linked back to `a` with [`Edge::no_return`] set, so rays,
-    ///   light and sound still see through the doorway and the arrival is seamless, but walking
-    ///   back is refused.
+    /// - If `b`'s edge is unlinked or already linked back to `(a, ea)`, it is linked back to `a`
+    ///   with [`Edge::no_return`] set, so rays, light and sound still see through the doorway and
+    ///   the arrival is seamless, but walking back is refused.
     /// - If `b`'s edge already leads somewhere else, it is left unchanged ("the door behind you
     ///   leads elsewhere"). Its kind must then match `kind`, or `validate` reports a mismatch.
     ///
@@ -85,7 +85,9 @@ impl WorldBuilder {
     /// links.
     #[allow(clippy::too_many_arguments)]
     pub fn link_one_way(&mut self, a: CellId, ea: u8, b: CellId, eb: u8, kind: EdgeKind, flip: bool, dz: f32) {
-        if !self.edge(b, eb).linked() && !(a == b && ea == eb) {
+        let far = *self.edge(b, eb);
+        let far_points_to_a = far.linked() && far.to == a && far.to_edge == ea;
+        if (!far.linked() || far_points_to_a) && !(a == b && ea == eb) {
             self.link_ex(a, ea, b, eb, kind, flip, dz);
             self.cells[b as usize].edges[eb as usize].no_return = true;
             return;
@@ -702,3 +704,30 @@ impl PieceParams {
 }
 
 pub type PieceFn = fn(&mut WorldBuilder, &mut Rng, &PieceParams) -> Piece;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::validate::{can_walk, validate};
+
+    #[test]
+    fn link_one_way_converts_existing_two_way_link() {
+        let mut b = WorldBuilder::new();
+        let p = b.grid(2, 1);
+        let c0 = p.at(0, 0);
+        let c1 = p.at(1, 0);
+
+        b.link_one_way(c0, 0, c1, 2, EdgeKind::Door, false, 0.0);
+
+        assert!(!b.edge(c0, 0).no_return);
+        assert!(b.edge(c1, 2).no_return);
+        assert_eq!(b.edge(c0, 0).kind, EdgeKind::Door);
+        assert_eq!(b.edge(c1, 2).kind, EdgeKind::Door);
+
+        let world = b.finish(LevelMeta::default());
+        let report = validate(&world);
+        assert!(report.ok(), "unexpected validation errors: {:?}", report.errors);
+        assert!(can_walk(&world, c0, 0));
+        assert!(!can_walk(&world, c1, 2));
+    }
+}

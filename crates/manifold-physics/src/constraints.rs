@@ -136,7 +136,7 @@ pub fn solve_constraints(
     dt: f32,
 ) -> Vec<(ConstraintId, String)> {
     let mut newly_broken = Vec::new();
-    if dt <= 1e-6 || constraints.is_empty() || world.is_empty() {
+    if !dt.is_finite() || dt <= 1e-6 || constraints.is_empty() || world.is_empty() {
         return newly_broken;
     }
 
@@ -151,8 +151,9 @@ pub fn solve_constraints(
         // MotorSpinner operates purely on body_a's yaw angular velocity
         if c.kind == ConstraintKind::MotorSpinner {
             let b = &mut bodies[idx_a];
+            let target = if b.pose.mirror { -c.stiffness } else { c.stiffness };
             let blend = (c.damping.max(1.0) * dt).clamp(0.0, 1.0);
-            b.ang_vel_yaw += (c.stiffness - b.ang_vel_yaw) * blend;
+            b.ang_vel_yaw += (target - b.ang_vel_yaw) * blend;
             b.wake();
             continue;
         }
@@ -294,7 +295,10 @@ pub fn solve_constraints(
                     let rvz = vel_a[2] - vel_b[2];
                     let vn = rvx * nx + rvy * ny + rvz * nz;
 
-                    let force = c.stiffness * stretch + c.damping * vn;
+                    let imp_spring = c.stiffness * stretch * dt;
+                    let damp_factor = -(-c.damping.max(0.0) * dt * inv_sum).exp_m1();
+                    let damp_imp = vn * damp_factor / inv_sum;
+                    let force = (imp_spring + damp_imp) / dt;
                     c.last_tension = force.abs();
                     if c.break_force > 0.0 && c.last_tension > c.break_force {
                         c.broken = true;
@@ -302,7 +306,7 @@ pub fn solve_constraints(
                         continue;
                     }
 
-                    let impulse = (force * dt).clamp(-12.0, 12.0);
+                    let impulse = (imp_spring + damp_imp).clamp(-12.0, 12.0);
                     if inv_m_a > 0.0 {
                         let a = &mut bodies[idx_a];
                         a.vel[0] -= nx * impulse * inv_m_a;
@@ -358,4 +362,104 @@ pub fn solve_constraints(
     }
 
     newly_broken
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rigid::ColliderShape;
+    use manifold_core::builder::WorldBuilder;
+    use manifold_core::consts::mat;
+    use manifold_core::world::{LevelMeta, Pose};
+
+    fn single_cell_world() -> (World, CellId) {
+        let mut b = WorldBuilder::new();
+        let cell = b.euclidean_room(1, 1, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0).at(0, 0);
+        let world = b.finish(LevelMeta { spawn: Pose::new(cell, 0.5, 0.5, 0.0), ..LevelMeta::default() });
+        (world, cell)
+    }
+
+    #[test]
+    fn motor_spinner_reverses_target_spin_in_mirrored_chart() {
+        let (world, cell) = single_cell_world();
+        let plain = RigidBody::dynamic_prop(
+            1,
+            None,
+            Pose::new(cell, 0.5, 0.5, 0.0),
+            0.5,
+            ColliderShape::Sphere { radius: 0.1 },
+            2.0,
+            0.2,
+        );
+        let mut mirrored = plain.clone();
+        mirrored.id = 2;
+        mirrored.pose.mirror = true;
+
+        let mut bodies = vec![plain, mirrored];
+        let mut constraints = vec![
+            PhysicsConstraint::motor_spinner("spin_plain", 1, 4.0),
+            PhysicsConstraint::motor_spinner("spin_mirrored", 2, 4.0),
+        ];
+
+        solve_constraints(&world, &mut bodies, &mut constraints, 0.05);
+
+        assert!(bodies[0].ang_vel_yaw > 0.0, "expected positive spin in plain chart, got {}", bodies[0].ang_vel_yaw);
+        assert!(bodies[1].ang_vel_yaw < 0.0, "expected negative spin when mirrored, got {}", bodies[1].ang_vel_yaw);
+        assert!((bodies[0].ang_vel_yaw + bodies[1].ang_vel_yaw).abs() < 1e-5);
+    }
+
+    #[test]
+    fn spring_damper_remains_stable_with_light_mass_and_strong_damping() {
+        let (world, cell) = single_cell_world();
+
+        for (dt, strict_positive) in [(0.1f32, false), (0.02f32, true)] {
+            let mut body = RigidBody::dynamic_prop(
+                1,
+                None,
+                Pose::new(cell, 0.5, 0.5, 0.0),
+                0.9,
+                ColliderShape::Sphere { radius: 0.1 },
+                0.05,
+                0.0,
+            );
+            body.vel = [0.0, 0.0, 1.0];
+            let mut bodies = vec![body];
+            let spring = PhysicsConstraint::spring_damper("damper", 1, cell, [0.5, 0.5, 0.0], 1.0, 0.5, 10.0);
+            let mut constraints = vec![spring];
+
+            let mut prev = bodies[0].vel[2];
+            for step in 0..5 {
+                solve_constraints(&world, &mut bodies, &mut constraints, dt);
+                let v = bodies[0].vel[2];
+                assert!(v.is_finite(), "velocity became non-finite at step {step} (dt={dt})");
+                assert!(v >= -1e-5 && v <= prev + 1e-5, "damping reversed or grew velocity (dt={dt}): {prev} -> {v}");
+                if strict_positive {
+                    assert!(v > 0.0 && v < prev, "expected strict monotonic decay (dt={dt}): {prev} -> {v}");
+                }
+                prev = v;
+            }
+            assert!(prev.abs() < 1e-3, "expected velocity to decay near zero (dt={dt}), got {prev}");
+        }
+    }
+
+    #[test]
+    fn solve_constraints_ignores_non_finite_dt() {
+        let (world, cell) = single_cell_world();
+        let mut body = RigidBody::dynamic_prop(
+            1,
+            None,
+            Pose::new(cell, 0.5, 0.5, 0.0),
+            0.9,
+            ColliderShape::Sphere { radius: 0.1 },
+            1.0,
+            0.0,
+        );
+        body.vel = [0.5, 0.0, 1.0];
+        let mut bodies = vec![body.clone()];
+        let mut constraints = vec![PhysicsConstraint::motor_spinner("spin", 1, 3.0)];
+
+        let broken = solve_constraints(&world, &mut bodies, &mut constraints, f32::NAN);
+        assert!(broken.is_empty());
+        assert_eq!(bodies[0], body);
+    }
 }

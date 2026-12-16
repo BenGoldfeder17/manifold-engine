@@ -144,11 +144,14 @@ fn march_impl(
 
         let c_den = d[2] - c.ceil.gx * d[0] - c.ceil.gy * d[1];
         if c_den > 0.0 {
-            let t = ((c.ceil.at(o[0], o[1]) - o[2]) / c_den).max(0.0);
-            if t < best_t {
-                best_t = t;
-                let ceil_surf = if c.ceil_mat == mat::SKY { Surf::Sky } else { Surf::Ceil };
-                best = Some((ceil_surf, plane_normal(c.ceil.gx, c.ceil.gy, -1.0), 255, SlabPart::Whole));
+            let dz_c = c.ceil.at(o[0], o[1]) - o[2];
+            if c.ceil_mat != mat::SKY || dz_c >= 0.0 {
+                let t = (dz_c / c_den).max(0.0);
+                if t < best_t {
+                    best_t = t;
+                    let ceil_surf = if c.ceil_mat == mat::SKY { Surf::Sky } else { Surf::Ceil };
+                    best = Some((ceil_surf, plane_normal(c.ceil.gx, c.ceil.gy, -1.0), 255, SlabPart::Whole));
+                }
             }
         }
 
@@ -235,7 +238,9 @@ fn march_impl(
 }
 
 fn plane_normal(gx: f32, gy: f32, up: f32) -> [f32; 3] {
-    let n = [-gx * up, -gy * up, up];
+    let [nx, ny, nz] = [-gx * up, -gy * up, up];
+    let m = nx.abs().max(ny.abs()).max(nz.abs()).max(1.0);
+    let n = [nx / m, ny / m, nz / m];
     let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
     [n[0] / l, n[1] / l, n[2] / l]
 }
@@ -267,5 +272,49 @@ pub fn clear_line(world: &World, cell: CellId, from: [f32; 3], to: [f32; 3]) -> 
 }
 
 pub fn in_cell(p: [f32; 2]) -> bool {
-    exit_edge(p).is_none()
+    p[0].is_finite() && p[1].is_finite() && exit_edge(p).is_none()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::builder::WorldBuilder;
+    use crate::world::{EdgeKind, LevelMeta, Plane};
+
+    #[test]
+    fn plane_normal_large_slope_stays_unit_length() {
+        let n = plane_normal(1.0e20, 0.0, 1.0);
+        assert!(n.iter().all(|v| v.is_finite()), "non-finite normal: {n:?}");
+        let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        assert!((len - 1.0).abs() < 1.0e-5, "expected unit normal, got len={len} ({n:?})");
+        assert!((n[0] + 1.0).abs() < 1.0e-5, "expected -x normal, got {n:?}");
+    }
+
+    #[test]
+    fn in_cell_rejects_non_finite() {
+        assert!(in_cell([0.5, 0.5]));
+        assert!(!in_cell([f32::NAN, 0.5]));
+        assert!(!in_cell([0.5, f32::NAN]));
+        assert!(!in_cell([f32::INFINITY, 0.5]));
+    }
+
+    #[test]
+    fn open_sky_ray_above_ceiling_does_not_hit_sky_at_zero() {
+        let mut b = WorldBuilder::new();
+        let c0 = b.add_cell();
+        let c1 = b.add_cell();
+        b.cell_mut(c0).ceil_mat = mat::SKY;
+        b.cell_mut(c0).ceil = Plane::flat(1.4);
+        b.cell_mut(c1).ceil_mat = mat::CEIL_TILE;
+        b.cell_mut(c1).ceil = Plane::flat(3.0);
+        b.link(c0, 0, c1, 2, EdgeKind::Open);
+        let world = b.finish(LevelMeta::default());
+
+        let l = (10.0_f32 * 10.0 + 1.0).sqrt();
+        let d = [10.0 / l, 0.0, 1.0 / l];
+        let hit = march(&world, c0, [0.5, 0.5, 2.0], d, 10.0, 16);
+        assert!(hit.t > 0.5, "ray above open sky ceiling should not hit at t=0: {hit:?}");
+        assert_eq!(hit.surf, Surf::Wall);
+        assert_eq!(hit.cell, c1);
+    }
 }

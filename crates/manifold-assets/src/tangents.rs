@@ -27,11 +27,12 @@ pub const TANGENT_ANGLE_MASK: u32 = (1 << TANGENT_ANGLE_BITS) - 1;
 const TANGENT_ANGLE_STEPS: f32 = (1u32 << TANGENT_ANGLE_BITS) as f32;
 /// Threshold separating the upper and lower Duff/Frisvad hemispheres.
 ///
-/// Placed at `-0.6` (away from the `n.z == 0` equator of vertical walls and cylinders, and away
-/// from common regular slopes `-0.5`, `-0.707`, `-0.866`, `-1.0`) so `|sign + n.z| >= 0.4`
-/// everywhere on the unit sphere and octahedral snorm16 decode rounding cannot flip branches on
-/// horizontal normals. Must match `tangent_basis` in `light_mesh.wgsl` bit-for-bit.
-const BASIS_Z_SPLIT: f32 = -0.6;
+/// Placed at `-0.6137` (away from the `n.z == 0` equator of vertical walls and cylinders, away
+/// from common regular slopes `-0.5`, `-0.707`, `-0.866`, `-1.0`, and away from exact 3-4-5
+/// diagonals like `n.z = -0.6`) so `|sign + n.z| >= 0.3863` everywhere on the unit sphere and
+/// octahedral snorm16 decode rounding cannot flip branches on common normals. Must match
+/// `tangent_basis` in `light_mesh.wgsl` bit-for-bit.
+const BASIS_Z_SPLIT: f32 = -0.6137;
 
 /// Deterministic branchless orthonormal basis `(b1, b2)` perpendicular to unit normal `n`
 /// (`b1 x b2 = +n`, Duff/Frisvad construction).
@@ -312,4 +313,32 @@ pub fn generate_part_tangents(part: &MeshPart) -> Vec<[f32; 4]> {
         indices.extend_from_slice(&tri.indices);
     }
     generate_tangents(&positions, &normals, &uvs, &indices)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::math::{oct_decode_snorm16, oct_encode_snorm16};
+
+    #[test]
+    fn exact_345_normal_stays_separated_from_basis_z_split_and_round_trips() {
+        let n = [0.8_f32, 0.0, -0.6];
+        let dec = oct_decode_snorm16(oct_encode_snorm16(n));
+        assert!(
+            (dec[2] - BASIS_Z_SPLIT).abs() > 1.0e-2,
+            "decoded 3-4-5 normal z={} too close to BASIS_Z_SPLIT={}",
+            dec[2],
+            BASIS_Z_SPLIT
+        );
+        assert_eq!(n[2] >= BASIS_Z_SPLIT, dec[2] >= BASIS_Z_SPLIT);
+
+        let tangents = [[0.6_f32, 0.0, 0.8], [0.0, 1.0, 0.0], [-0.6, 0.0, -0.8]];
+        let packed = pack_tri_tangents([n; 3], tangents, -1.0);
+        let (unpacked, sign) = unpack_tri_tangents([dec; 3], packed).expect("tangents present");
+        assert_eq!(sign, -1.0);
+        for (orig, got) in tangents.iter().zip(&unpacked) {
+            let d = dot3(*orig, *got);
+            assert!(d > 0.999, "tangent round-trip diverged across snorm16 decode: orig={orig:?} got={got:?} dot={d}");
+        }
+    }
 }

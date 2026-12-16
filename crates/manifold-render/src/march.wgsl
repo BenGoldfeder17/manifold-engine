@@ -77,7 +77,9 @@ struct GpuMeshTri {
   normals: vec3<u32>, // octahedral snorm16 vertex normals (all equal = flat-shaded)
   material: u32,      // bits 0..7 metallic, bits 8..15 alpha-cutout threshold (0 = opaque)
   uv01: vec4<f32>,    // unwrapped (u0, v0, u1, v1)
-  uv2: vec4<f32>,     // unwrapped (u2, v2), z = opacity micro-map u32, w = packed vertex tangents u32
+  uv2_xy: vec2<f32>,  // unwrapped (u2, v2)
+  omm: u32,           // opacity micro-map u32
+  tangents: u32,      // packed vertex tangents u32
 }
 
 struct GpuMeshInst {
@@ -314,7 +316,7 @@ fn oct_decode_snorm16(p: u32) -> vec3<f32> {
 
 // Unwrapped texture coordinate at barycentrics (u, v) (weights of vertices 1 and 2).
 fn mesh_tri_uv(tri: GpuMeshTri, u: f32, v: f32) -> vec2<f32> {
-  return tri.uv01.xy * (1.0 - u - v) + tri.uv01.zw * u + tri.uv2.xy * v;
+  return tri.uv01.xy * (1.0 - u - v) + tri.uv01.zw * u + tri.uv2_xy * v;
 }
 
 // Texel of the mesh texture array for an unwrapped UV: wrapped per sample, nearest texel.
@@ -336,20 +338,25 @@ const MESH_TEX_HUGE_BITS: u32 = 0xC0000000u;
 const MESH_TEX_INDEX_MASK: u32 = 0x3FFFFFFFu;
 
 fn mesh_tri_is_large(tri: GpuMeshTri) -> bool {
-  return (tri.tex_layer & MESH_TEX_LARGE_BIT) != 0u;
+  return (tri.tex_layer & MESH_TEX_CLASS_MASK) == MESH_TEX_LARGE_BIT;
 }
 
 // Layer index of a textured triangle within its array.
 fn mesh_tri_layer(tri: GpuMeshTri) -> i32 {
-  return i32(tri.tex_layer & ~MESH_TEX_LARGE_BIT);
+  return i32(tri.tex_layer & MESH_TEX_INDEX_MASK);
 }
 
 fn mesh_tri_has_texture(tri: GpuMeshTri) -> bool {
   if (tri.tex_layer == NO_MESH_TEX) { return false; }
-  if (mesh_tri_is_large(tri)) {
-    return (tri.tex_layer & ~MESH_TEX_LARGE_BIT) < textureNumLayers(t_mesh_tex_large);
+  let cls = tri.tex_layer & MESH_TEX_CLASS_MASK;
+  let idx = tri.tex_layer & MESH_TEX_INDEX_MASK;
+  if (cls == MESH_TEX_LARGE_BIT) {
+    return idx < textureNumLayers(t_mesh_tex_large);
   }
-  return tri.tex_layer < textureNumLayers(t_mesh_tex);
+  if (cls == 0u) {
+    return idx < textureNumLayers(t_mesh_tex);
+  }
+  return false;
 }
 
 fn mesh_tri_metallic(tri: GpuMeshTri) -> f32 { return f32(tri.material & 0xFFu) / 255.0; }
@@ -394,7 +401,7 @@ fn omm_sub_triangle(u: f32, v: f32) -> u32 {
 
 fn mesh_tri_omm_state(tri: GpuMeshTri, u: f32, v: f32) -> u32 {
   let k = omm_sub_triangle(u, v);
-  return (bitcast<u32>(tri.uv2.z) >> (2u * k)) & 3u;
+  return (tri.omm >> (2u * k)) & 3u;
 }
 
 // Alpha-cutout test for a ray hit at barycentrics (u, v): base alpha times the texel alpha
@@ -628,14 +635,17 @@ fn march_cell_step(
 
   let c_den = d.z - cl.y * d.x - cl.z * d.y;
   if (c_den > 0.0) {
-    let tc = max((plane_at(cl, o.xy) - o.z) / c_den, 0.0);
-    if (tc < res.best_t) {
-      res.best_t = tc;
-      res.hit_inside = true;
-      res.surf = select(SURF_CEIL, SURF_SKY, is_sky);
-      res.index = 255u;
-      res.part = 0u;
-      res.n = plane_normal_wgsl(cl.y, cl.z, -1.0);
+    let dz_c = plane_at(cl, o.xy) - o.z;
+    if (!is_sky || dz_c >= 0.0) {
+      let tc = max(dz_c / c_den, 0.0);
+      if (tc < res.best_t) {
+        res.best_t = tc;
+        res.hit_inside = true;
+        res.surf = select(SURF_CEIL, SURF_SKY, is_sky);
+        res.index = 255u;
+        res.part = 0u;
+        res.n = plane_normal_wgsl(cl.y, cl.z, -1.0);
+      }
     }
   }
 

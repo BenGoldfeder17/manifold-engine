@@ -400,17 +400,21 @@ pub fn vertex_ring(world: &World, start_cell: CellId, start_corner: u8) -> (Vec<
         return (Vec::new(), false);
     }
     let mut ring = Vec::new();
+    let mut seen = Vec::new();
     let (mut cell, mut corner, mut rev) = (start.0, start.1, false);
     for _ in 0..64 {
-        ring.push((cell, corner));
+        if !ring.contains(&(cell, corner)) {
+            ring.push((cell, corner));
+        }
+        seen.push((cell, corner, rev));
         let Some((nc, nk, nrev)) = ring_step(world, cell, corner, rev) else {
             // Open on this side: rewind the other way so the full fan is collected.
             return (collect_open_fan(world, start.0, start.1), false);
         };
-        if (nc, nk) == start {
+        if (nc, nk, nrev) == (start.0, start.1, false) {
             return (ring, true);
         }
-        if ring.contains(&(nc, nk)) {
+        if seen.contains(&(nc, nk, nrev)) {
             return (ring, false);
         }
         (cell, corner, rev) = (nc, nk, nrev);
@@ -442,24 +446,28 @@ fn collect_open_fan(world: &World, start_cell: CellId, start_corner: u8) -> Vec<
     // Rewind in the reverse direction as far as possible, then walk forward from that end.
     let (mut c0, mut k0, mut r0) = (start_cell, start_corner, true);
     let mut visited = HashSet::new();
-    visited.insert((c0, k0));
+    visited.insert((c0, k0, r0));
     for _ in 0..64 {
         let Some((nc, nk, nr)) = ring_step(world, c0, k0, r0) else {
             break;
         };
-        if !visited.insert((nc, nk)) {
+        if !visited.insert((nc, nk, nr)) {
             break;
         }
         (c0, k0, r0) = (nc, nk, nr);
     }
     let mut fan = Vec::new();
+    let mut seen = HashSet::new();
     let (mut c, mut k, mut r) = (c0, k0, !r0);
     for _ in 0..64 {
-        fan.push((c, k));
+        if !fan.contains(&(c, k)) {
+            fan.push((c, k));
+        }
+        seen.insert((c, k, r));
         let Some((nc, nk, nr)) = ring_step(world, c, k, r) else {
             break;
         };
-        if fan.contains(&(nc, nk)) {
+        if seen.contains(&(nc, nk, nr)) {
             break;
         }
         (c, k, r) = (nc, nk, nr);
@@ -619,4 +627,34 @@ pub fn find_relative_xf(world: &World, from_cell: CellId, to_cell: CellId, max_d
     }
     let unfolded = unfold(world, to_cell, max_depth, 512, pass_sight);
     unfolded.into_iter().find(|u| u.cell == from_cell).map(|u| u.to_root)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::builder::WorldBuilder;
+    use crate::world::{EdgeKind, LevelMeta};
+
+    #[test]
+    fn vertex_ring_symmetric_across_self_mirrored_edge() {
+        let mut b = WorldBuilder::new();
+        let c0 = b.add_cell();
+        let c1 = b.add_cell();
+        b.link(c0, 3, c1, 1, EdgeKind::Open);
+        b.link_ex(c0, 0, c0, 0, EdgeKind::Open, true, 0.0);
+        let world = b.finish(LevelMeta::default());
+
+        let (r0, closed0) = vertex_ring(&world, c0, 0);
+        let (r1, closed1) = vertex_ring(&world, c1, 1);
+        let s0: HashSet<(CellId, u8)> = r0.iter().copied().collect();
+        let s1: HashSet<(CellId, u8)> = r1.iter().copied().collect();
+        let expected: HashSet<(CellId, u8)> = [(c0, 0), (c1, 1)].into_iter().collect();
+
+        assert!(!closed0);
+        assert!(!closed1);
+        assert_eq!(r0.len(), 2);
+        assert_eq!(r1.len(), 2);
+        assert_eq!(s0, expected);
+        assert_eq!(s1, expected);
+    }
 }

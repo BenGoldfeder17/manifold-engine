@@ -618,9 +618,9 @@ impl MeshGpuFrame {
                     None
                 }
             };
-            let has_keys = self.instance_motion_keys.len() == self.instances.len();
+            let has_keys = !self.instance_motion_keys.is_empty();
             let mut keep_idx = 0usize;
-            let mut write_keys = 0usize;
+            let mut new_keys = if has_keys { Vec::with_capacity(self.instances.len()) } else { Vec::new() };
             self.instances.retain(|inst| {
                 let keep = *fits.entry((inst.bvh_root, inst.meta[3])).or_insert_with(|| {
                     let (root, count) = (inst.bvh_root as usize, inst.meta[1] as usize);
@@ -642,14 +642,13 @@ impl MeshGpuFrame {
                     leaf_end.max(inst.meta[3] as usize + leaf_tris) <= max_tris
                 });
                 if has_keys && keep {
-                    self.instance_motion_keys[write_keys] = self.instance_motion_keys[keep_idx];
-                    write_keys += 1;
+                    new_keys.push(self.instance_motion_keys.get(keep_idx).copied().unwrap_or(0));
                 }
                 keep_idx += 1;
                 keep
             });
             if has_keys {
-                self.instance_motion_keys.truncate(write_keys);
+                self.instance_motion_keys = new_keys;
             }
             self.nodes.truncate(max_nodes.saturating_sub(base_n as usize));
             self.tris.truncate(max_tris.saturating_sub(base_t as usize));
@@ -955,7 +954,11 @@ pub fn refit_bvh_from(topology: &BuiltBvh, posed: &[GpuMeshTri], max_area_growth
     let src_area = topology.root_half_area();
     let dst_area = out.root_half_area();
     let limit = if src_area == 0.0 { 0.0 } else { max_area_growth * src_area };
-    if dst_area.is_nan() || limit.is_nan() || dst_area > limit {
+    if !dst_area.is_finite()
+        || limit.is_nan()
+        || dst_area > limit
+        || !out.aabb_min.iter().chain(&out.aabb_max).all(|v| v.is_finite())
+    {
         return None;
     }
     Some(out)
@@ -3454,5 +3457,39 @@ mod tests {
         assert_eq!(frame.instance_motion_keys, vec![10, 30]);
         frame.truncate_to_fit(100, 100, 1);
         assert_eq!(frame.instance_motion_keys, vec![10]);
+    }
+
+    #[test]
+    fn truncate_to_fit_compacts_partial_motion_keys() {
+        let bvh_a = build_bvh(&[tri([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0])]);
+        let bvh_b = build_bvh(&[
+            tri([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            tri([0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [0.0, 1.0, 1.0]),
+        ]);
+        let mut frame = MeshGpuFrame::new();
+        let (ra, ca) = append_bvh_to_frame(&mut frame, &bvh_a);
+        let first_b = frame.tri_count() as u32;
+        let (rb, cb) = append_bvh_to_frame(&mut frame, &bvh_b);
+        let mk = |cell, root, cnt, ft| {
+            make_gpu_mesh_inst(cell, [0.5; 3], 0.0, 1.0, false, root, cnt, ft, [0.0; 3], [1.0; 3], 0, 0)
+        };
+        frame.instances = vec![mk(0, rb, cb, first_b), mk(1, ra, ca, 0), mk(2, ra, ca, 0)];
+        frame.instance_motion_keys = vec![10, 20];
+        let dropped = frame.truncate_to_fit(100, 1, 10);
+        assert_eq!(dropped, 1);
+        assert_eq!(frame.instances.len(), 2);
+        assert_eq!(frame.instance_motion_keys, vec![20, 0]);
+    }
+
+    #[test]
+    fn refit_bvh_from_rejects_non_finite_area_and_bounds() {
+        let rest = [tri([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0])];
+        let topo = build_bvh(&rest);
+
+        let huge = [tri([0.0, 0.0, 0.0], [1.0e25, 0.0, 0.0], [0.0, 1.0e25, 0.0])];
+        assert!(refit_bvh_from(&topo, &huge, f32::INFINITY).is_none());
+
+        let nan_tri = [tri([f32::NAN, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0])];
+        assert!(refit_bvh_from(&topo, &nan_tri, REFIT_MAX_AREA_GROWTH).is_none());
     }
 }

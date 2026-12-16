@@ -47,6 +47,7 @@ pub(crate) fn physical_bloom_active(
         && physical
         && prepared
         && debug_view == DebugView::None
+        && post.bloom_intensity.is_finite()
         && post.bloom_intensity > 0.0
 }
 
@@ -607,6 +608,12 @@ mod tests {
         ));
         assert!(!physical_bloom_active(
             &PostEffectsState { bloom_mode: BloomMode::Physical, bloom_intensity: f32::NAN, ..Default::default() },
+            true,
+            DebugView::None,
+            true
+        ));
+        assert!(!physical_bloom_active(
+            &PostEffectsState { bloom_mode: BloomMode::Physical, bloom_intensity: f32::INFINITY, ..Default::default() },
             true,
             DebugView::None,
             true

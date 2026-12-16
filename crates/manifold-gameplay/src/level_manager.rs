@@ -636,10 +636,16 @@ impl LevelManager {
 
     /// Load a registered level by its playlist index (`0..levels.len()`).
     pub fn load_index(&mut self, idx: usize) -> Result<(), String> {
+        self.load_index_inner(idx, true)
+    }
+
+    fn load_index_inner(&mut self, idx: usize, sync_first: bool) -> Result<(), String> {
         let desc = self.levels.get(idx).ok_or_else(|| format!("level index {idx} out of bounds"))?.clone();
         let (world, profile) = desc.source.compile()?;
-        // Keep what the player gathered in the level being left.
-        self.sync_progress_from_session();
+        if sync_first {
+            // Keep what the player gathered in the level being left.
+            self.sync_progress_from_session();
+        }
         let mut session = GameSession::new(world, self.assets.clone(), profile);
         carry_local_players(&self.session, &mut session);
         session.hud.level = (idx + 1) as u32;
@@ -861,9 +867,13 @@ impl LevelManager {
         let raw = fs::read_to_string(path).map_err(|e| format!("failed reading '{}': {e}", path.display()))?;
         let loaded: PersistentProgress = toml::from_str(&raw).map_err(|e| format!("progress parse error: {e}"))?;
         let target = loaded.current_level_id.clone();
-        self.progress = loaded;
-        if self.id_to_index.contains_key(&target) {
-            self.load_level(&target)?;
+        let Some(&idx) = self.id_to_index.get(&target) else {
+            return Err(format!("unknown level id '{target}' in LevelManager"));
+        };
+        let prev_progress = std::mem::replace(&mut self.progress, loaded);
+        if let Err(err) = self.load_index_inner(idx, false) {
+            self.progress = prev_progress;
+            return Err(err);
         }
         Ok(())
     }
@@ -1118,5 +1128,89 @@ mod pending_sound_queue {
         let first = format!("{:?}", queued[0]);
         assert!(first.contains("\"engine_note\"") && first.contains("0.19"), "the newest engine note is kept: {first}");
         assert!(format!("{:?}", queued[1]).contains("\"horn\""));
+    }
+}
+
+#[cfg(test)]
+mod progress_persistence {
+    use super::*;
+    use crate::{QuestEntry, QuestStatus};
+
+    fn make_level_desc(id: &str) -> LevelDescriptor {
+        let bp = LevelBlueprint::from_toml_str(&format!(
+            "name = \"{id}\"\ngeometry_mode = \"euclidean\"\n[spawn]\nroom = \"r\"\nx = 0.5\ny = 0.5\n\
+             [[rooms]]\nid = \"r\"\nwidth = 2\ndepth = 1\n"
+        ))
+        .unwrap();
+        LevelDescriptor {
+            id: id.into(),
+            title: id.into(),
+            description: String::new(),
+            geometry_mode: GeometryMode::Euclidean,
+            music_track: None,
+            ambience_track: None,
+            next_level: None,
+            source: LevelSource::InlineBlueprint(Box::new(bp)),
+        }
+    }
+
+    #[test]
+    fn load_progress_does_not_leak_abandoned_session_items_or_quests() {
+        let mut mgr = LevelManager::from_descriptors(
+            "test",
+            AssetRegistry::empty(),
+            vec![make_level_desc("a"), make_level_desc("b")],
+            Some("a"),
+            true,
+        )
+        .expect("levels compile");
+
+        mgr.session_mut().collected_items.insert("old_key".into());
+        mgr.session_mut().quests.push(QuestEntry {
+            id: "old_quest".into(),
+            title: "Old".into(),
+            objective: "Done".into(),
+            status: QuestStatus::Completed,
+            reward_item: None,
+        });
+        mgr.process_events(&[], 0.0);
+
+        let save_path =
+            std::env::temp_dir().join(format!("manifold_load_progress_no_leak_{}.toml", std::process::id()));
+        mgr.save_progress_to_file(&save_path).expect("save progress");
+
+        // Advance to level b and collect items/quests that do not exist in the older save file.
+        mgr.load_level("b").expect("load b");
+        mgr.session_mut().collected_items.insert("later_item".into());
+        mgr.session_mut().quests.push(QuestEntry {
+            id: "later_quest".into(),
+            title: "Later".into(),
+            objective: "Done".into(),
+            status: QuestStatus::Completed,
+            reward_item: None,
+        });
+
+        let load_res = mgr.load_progress_from_file(&save_path);
+        let _ = fs::remove_file(&save_path);
+        load_res.expect("load saved progress");
+
+        assert_eq!(mgr.current_level().id, "a");
+        assert!(mgr.progress.collected_items.contains("old_key"));
+        assert!(!mgr.progress.collected_items.contains("later_item"));
+        assert!(!mgr.session().collected_items.contains("later_item"));
+        assert!(mgr.progress.completed_quests.contains("old_quest"));
+        assert!(!mgr.progress.completed_quests.contains("later_quest"));
+        assert!(!mgr.session().quests.iter().any(|q| q.id == "later_quest"));
+
+        // Loading a save targeting an unregistered level fails without clobbering current progress.
+        let bad_path =
+            std::env::temp_dir().join(format!("manifold_load_progress_missing_level_{}.toml", std::process::id()));
+        let bad_progress = PersistentProgress { current_level_id: "missing".into(), ..PersistentProgress::default() };
+        fs::write(&bad_path, toml::to_string_pretty(&bad_progress).unwrap()).unwrap();
+        let bad_res = mgr.load_progress_from_file(&bad_path);
+        let _ = fs::remove_file(&bad_path);
+        assert!(bad_res.is_err());
+        assert_eq!(mgr.progress.current_level_id, "a");
+        assert!(mgr.progress.collected_items.contains("old_key"));
     }
 }
