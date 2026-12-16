@@ -6,6 +6,7 @@ const PHYS_OUTCOME_SHADOWED: u32 = 1u;
 const PHYS_OUTCOME_HIT: u32 = 2u;
 const PHYS_OUTCOME_ESCAPED: u32 = 3u;
 const PHYS_OUTCOME_CUT: u32 = 4u;
+const TRANS_EPS: f32 = 0.0005;
 
 struct PhysPixel {
   ip: vec2<i32>,
@@ -31,6 +32,12 @@ struct PhysPixel {
   shadow_crossings: u32,
   refl_tp: vec3<f32>,
   refl_bounces: u32,
+  trans_tp: vec3<f32>,
+  trans_ior: f32,
+  trans_sigma: vec3<f32>,
+  trans_enter_t: f32,
+  trans_inside: bool,
+  trans_ifaces: u32,
   ray_basis: vec2<f32>,
   ray_mirrored: bool,
   slot_a: PendingHit,
@@ -90,11 +97,20 @@ fn phys_sun_term(pp: ptr<function, PhysPixel>, s_dir: vec3<f32>) -> vec3<f32> {
   }
   let n = (*pp).s.shade_n;
   let ndl = dot(n, s_dir);
-  if (ndl <= 0.0) {
-    return vec3<f32>(0.0);
-  }
   let m = (*pp).mat;
   let e = sun_irradiance_rgb(env.sun_radiance);
+  if (ndl <= 0.0) {
+    let cls = ((*pp).s.flags >> PS_CLASS_SHIFT) & PS_CLASS_MASK;
+    let mid = (*pp).s.material;
+    if (cls == SURFACE_CLASS_FOLIAGE && mid != 0u && mid < MESH_MATERIAL_COUNT) {
+      let gm = mesh_materials.m[mid];
+      let trans = f32((gm.flags.y >> MESH_MAT_TRANSLUCENCY_SHIFT) & 0xFFu) / 255.0;
+      if (trans > 0.0) {
+        return e * (m.base * (trans * abs(ndl) / PI));
+      }
+    }
+    return vec3<f32>(0.0);
+  }
   return e * (m.base * m.kd * (ndl / PI) + brdf_spec(n, (*pp).view_dir, s_dir, m.f0, m.rough));
 }
 
@@ -148,6 +164,14 @@ fn phys_begin_pixel(s: PrimarySurface, h: PrimaryHit, ip: vec2<i32>, pixel_seed:
   pp.inc_dir = normalize(dir_in_hit_chart(h.primary_dir, h.rot_code, h.view_flip));
   pp.view_dir = -pp.inc_dir;
   pp.mat = phys_mat_from(s.albedo, s.rough, s.metallic, s.gloss);
+  let start_cls = (s.flags >> PS_CLASS_SHIFT) & PS_CLASS_MASK;
+  let start_glass = start_cls == SURFACE_CLASS_THIN_GLASS || start_cls == SURFACE_CLASS_SOLID_GLASS;
+  if (start_glass && s.material != 0u && s.material < MESH_MATERIAL_COUNT) {
+    let gm = mesh_materials.m[s.material];
+    let g_ior = select(1.5, gm.params.w, gm.params.w >= 1.0001);
+    pp.mat.f0 = vec3<f32>(ior_to_f0(g_ior));
+    pp.mat.kd = vec3<f32>(0.0);
+  }
   pp.seed = pixel_seed;
   pp.quality = u.mode_flags.x;
   pp.sky_on = (u.mode_flags.w & 2u) != 0u;
@@ -165,6 +189,12 @@ fn phys_begin_pixel(s: PrimarySurface, h: PrimaryHit, ip: vec2<i32>, pixel_seed:
   pp.shadow_crossings = 0u;
   pp.refl_tp = vec3<f32>(1.0);
   pp.refl_bounces = 0u;
+  pp.trans_tp = vec3<f32>(1.0);
+  pp.trans_ior = 1.5;
+  pp.trans_sigma = vec3<f32>(0.0);
+  pp.trans_enter_t = 0.0;
+  pp.trans_inside = false;
+  pp.trans_ifaces = 0u;
   pp.ray_basis = chart_basis(h.rot_code, h.view_flip);
   pp.ray_mirrored = h.mirrored;
   pp.slot_a = empty_pending_hit();
@@ -403,7 +433,19 @@ fn phys_start_job(
         (*pp).sun = sun_c;
         if (sun_c.x > 0.0 || sun_c.y > 0.0 || sun_c.z > 0.0) {
           let sdir = sun_disc_dir(sun_hit, env.sun_dir_radius.w, phys_rand2(pp, 2u));
-          if (dot(sdir, h.geom_n) > 0.001) {
+          let cls = (s.flags >> PS_CLASS_SHIFT) & PS_CLASS_MASK;
+          let backlit_leaf = cls == SURFACE_CLASS_FOLIAGE && dot(s.shade_n, sun_hit) < 0.0;
+          if (backlit_leaf) {
+            if (dot(sdir, h.geom_n) < -0.001) {
+              (*pp).job_ldir = sdir;
+              phys_reset_shadow(pp);
+              *r_o = h.pos - h.geom_n * SUN_RAY_EPS;
+              *r_d = sdir;
+              *r_tmax = env.ranges.z;
+              cap = sun_cap(h.cell, h.pos, sdir);
+              started = true;
+            }
+          } else if (dot(sdir, h.geom_n) > 0.001) {
             (*pp).job_ldir = sdir;
             phys_reset_shadow(pp);
             *r_o = h.pos + h.geom_n * SUN_RAY_EPS;
@@ -444,11 +486,20 @@ fn phys_start_job(
         let m = (*pp).mat;
         let ndv_r = dot(s.shade_n, (*pp).view_dir);
         if (ndv_r > 1.0e-4) {
+          let cls = (s.flags >> PS_CLASS_SHIFT) & PS_CLASS_MASK;
+          let is_glass = cls == SURFACE_CLASS_THIN_GLASS || cls == SURFACE_CLASS_SOLID_GLASS;
           let is_mirror = s.gloss > MIRROR_GLOSS && s.rough <= ROUGH_MIN;
-          if (is_mirror) {
+          let is_smooth_glass = is_glass && s.rough <= 0.06 && s.material != 0u && s.material < MESH_MATERIAL_COUNT;
+          if (is_mirror || is_smooth_glass) {
             let refl_d = reflect((*pp).inc_dir, s.shade_n);
             if (dot(refl_d, h.geom_n) > 0.001) {
-              (*pp).refl_tp = fresnel_schlick(m.f0, ndv_r);
+              if (is_smooth_glass) {
+                let gm = mesh_materials.m[s.material];
+                let g_ior = select(1.5, gm.params.w, gm.params.w >= 1.0001);
+                (*pp).refl_tp = vec3<f32>(fresnel_dielectric(ndv_r, 1.0 / g_ior));
+              } else {
+                (*pp).refl_tp = fresnel_schlick(m.f0, ndv_r);
+              }
               (*pp).refl_bounces = 0u;
               *r_o = h.pos + h.geom_n * 0.005;
               *r_d = refl_d;
@@ -472,6 +523,44 @@ fn phys_start_job(
               (*pp).refl_bounces = 0u;
               *r_o = h.pos + h.geom_n * 0.005;
               *r_d = refl_d;
+              *r_tmax = env.ranges.y;
+              started = true;
+            }
+          }
+        }
+      }
+    } else if (jid == JOB_TRANSMIT) {
+      if ((*pp).quality >= 1u && s.material != 0u && s.material < MESH_MATERIAL_COUNT) {
+        let gm = mesh_materials.m[s.material];
+        let tr = f32((gm.flags.y >> MESH_MAT_TRANSMISSION_SHIFT) & 0xFFu) / 255.0;
+        if (tr > 0.0) {
+          let cls = (s.flags >> PS_CLASS_SHIFT) & PS_CLASS_MASK;
+          let g_ior = select(1.5, gm.params.w, gm.params.w >= 1.0001);
+          let cos_i = clamp(dot(s.shade_n, (*pp).view_dir), 0.0, 1.0);
+          let f_entry = fresnel_dielectric(cos_i, 1.0 / g_ior);
+          let entry_tp = (*pp).mat.base * (tr * (1.0 - f_entry));
+          if (cls == SURFACE_CLASS_THIN_GLASS) {
+            (*pp).trans_tp = entry_tp;
+            (*pp).trans_ior = g_ior;
+            (*pp).trans_sigma = vec3<f32>(0.0);
+            (*pp).trans_enter_t = 0.0;
+            (*pp).trans_inside = false;
+            (*pp).trans_ifaces = 1u;
+            *r_o = h.pos - h.geom_n * TRANS_EPS;
+            *r_d = (*pp).inc_dir;
+            *r_tmax = env.ranges.y;
+            started = true;
+          } else {
+            let refr = refract_dir((*pp).view_dir, s.shade_n, 1.0 / g_ior);
+            if (refr.w > 0.5) {
+              (*pp).trans_tp = entry_tp;
+              (*pp).trans_ior = g_ior;
+              (*pp).trans_sigma = mesh_mat_sigma(gm);
+              (*pp).trans_enter_t = -TRANS_EPS;
+              (*pp).trans_inside = true;
+              (*pp).trans_ifaces = 1u;
+              *r_o = h.pos - h.geom_n * TRANS_EPS;
+              *r_d = refr.xyz;
               *r_tmax = env.ranges.y;
               started = true;
             }
@@ -609,10 +698,43 @@ fn phys_resolve_step(
       }
     }
   } else {
-    // Reflection (job 5) or GI bounce (job 6).
+    // Reflection (job 5), GI bounce (job 6), or glass transmission (job 8).
     if (step.hit_inside && (*r_t + step.best_t) <= r_tmax) {
       let sec_pos = *r_o + *r_d * step.best_t;
       let sec_t = *r_t + step.best_t;
+      if (j == JOB_TRANSMIT && (*pp).trans_inside) {
+        let seg_cells = max(sec_t - (*pp).trans_enter_t, 0.0);
+        (*pp).trans_tp = (*pp).trans_tp * beer_lambert((*pp).trans_sigma, seg_cells);
+        if (step.surf == SURF_MESH
+            && (mesh_tris[step.extra].material & TRI_FLAG_TRANSMISSIVE) != 0u
+            && (*pp).trans_ifaces < 4u) {
+          let n_out = step.n;
+          let cos_e = clamp(dot(-*r_d, n_out), 0.0, 1.0);
+          let refr_out = refract_dir(-*r_d, n_out, (*pp).trans_ior);
+          (*pp).trans_ifaces = (*pp).trans_ifaces + 1u;
+          if (refr_out.w > 0.5) {
+            let f_exit = fresnel_dielectric(cos_e, (*pp).trans_ior);
+            (*pp).trans_tp = (*pp).trans_tp * (1.0 - f_exit);
+            (*pp).trans_inside = false;
+            *r_o = sec_pos - n_out * TRANS_EPS;
+            *r_d = refr_out.xyz;
+            *r_t = sec_t;
+            *r_crossed = false;
+            *w_state = WALK_CELL;
+            return PHYS_STEP_CONTINUE;
+          } else {
+            let refl_in = reflect(*r_d, n_out);
+            (*pp).trans_enter_t = sec_t - TRANS_EPS;
+            *r_o = sec_pos + n_out * TRANS_EPS;
+            *r_d = refl_in;
+            *r_t = sec_t;
+            *r_crossed = false;
+            *w_state = WALK_CELL;
+            return PHYS_STEP_CONTINUE;
+          }
+        }
+        (*pp).trans_inside = false;
+      }
       if (j == JOB_REFLECT && step.surf != SURF_SKY && step.surf != SURF_MESH && (*pp).refl_bounces < 2u) {
         let uvm2 = surface_uv_and_mat(cells[r_cell], step.surf, sec_pos, step.n, step.index);
         if (u32(uvm2.z) == MAT_MIRROR) {
@@ -626,7 +748,7 @@ fn phys_resolve_step(
           return PHYS_STEP_CONTINUE;
         }
       }
-      let spread = select(0.5, max((*pp).s.rough * (*pp).s.rough, 0.002), (j == JOB_REFLECT));
+      let spread = select(0.5, max((*pp).s.rough * (*pp).s.rough, 0.002), (j == JOB_REFLECT || j == JOB_TRANSMIT));
       let cone = (*pp).h.tex_footprint + spread * sec_t;
       var slot: PendingHit;
       slot.pos = sec_pos;
@@ -635,7 +757,11 @@ fn phys_resolve_step(
       slot.cell = r_cell;
       slot.dir = *r_d;
       slot.surf = step.surf;
-      slot.throughput = select(vec3<f32>(1.0), (*pp).refl_tp, (j == JOB_REFLECT));
+      slot.throughput = select(
+        select(vec3<f32>(1.0), (*pp).trans_tp, (j == JOB_TRANSMIT)),
+        (*pp).refl_tp,
+        (j == JOB_REFLECT),
+      );
       slot.index = step.index;
       slot.extra = step.extra;
       slot.state = pack_pending_state(select(SLOT_HIT, SLOT_ESCAPED, (step.surf == SURF_SKY)), cone);
@@ -654,7 +780,7 @@ fn phys_resolve_step(
       return PHYS_STEP_DONE;
     }
     if ((*r_t + step.t_exit) > r_tmax) {
-      let spread = select(0.5, max((*pp).s.rough * (*pp).s.rough, 0.002), (j == JOB_REFLECT));
+      let spread = select(0.5, max((*pp).s.rough * (*pp).s.rough, 0.002), (j == JOB_REFLECT || j == JOB_TRANSMIT));
       let cone = (*pp).h.tex_footprint + spread * r_tmax;
       var slot: PendingHit;
       slot.pos = *r_o + *r_d * max(r_tmax - *r_t, 0.0);
@@ -663,7 +789,11 @@ fn phys_resolve_step(
       slot.cell = r_cell;
       slot.dir = *r_d;
       slot.surf = select(SURF_MISS, SURF_SKY, sun_runout_lit(r_cell));
-      slot.throughput = select(vec3<f32>(1.0), (*pp).refl_tp, (j == JOB_REFLECT));
+      slot.throughput = select(
+        select(vec3<f32>(1.0), (*pp).trans_tp, (j == JOB_TRANSMIT)),
+        (*pp).refl_tp,
+        (j == JOB_REFLECT),
+      );
       slot.index = 0u;
       slot.extra = 0u;
       slot.state = pack_pending_state(SLOT_ESCAPED, cone);
@@ -754,6 +884,8 @@ fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
 
   let p = env.exposure.x;
   let probes_active = (env.probe_grid.w & 1u) != 0u;
+  let cls = ((*pp).s.flags >> PS_CLASS_SHIFT) & PS_CLASS_MASK;
+  let is_glass = cls == SURFACE_CLASS_THIN_GLASS || cls == SURFACE_CLASS_SOLID_GLASS;
   let no_light = LocalLightSample(vec3<f32>(0.0), NO_CELL, vec3<f32>(0.0), false);
   for (var k: u32 = 0u; k < 2u; k = k + 1u) {
     var slot = (*pp).slot_b;
@@ -761,7 +893,7 @@ fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
       slot = (*pp).slot_a;
     }
     let st = pending_state(slot);
-    let skip_slot_b_escape = k == 1u && probes_active && st == SLOT_ESCAPED;
+    let skip_slot_b_escape = k == 1u && !is_glass && probes_active && st == SLOT_ESCAPED;
     if ((st == SLOT_HIT || st == SLOT_ESCAPED) && !skip_slot_b_escape) {
       var ls = no_light;
       if (st == SLOT_HIT) {
@@ -778,9 +910,11 @@ fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
       var excl = emitter_sampled_here(pp, slot);
       if (k == 0u) {
         excl = excl && (*pp).mat.rough >= EMITTER_SPEC_SPLIT;
+      } else if (is_glass) {
+        excl = false;
       }
       let rad = shade_secondary(slot, ls, 1.0, excl);
-      if (k == 0u) {
+      if (k == 0u || is_glass) {
         (*pp).spec = (*pp).spec + firefly_clamp(rad * slot.throughput, p);
       } else {
         (*pp).gi_sum = firefly_clamp(rad * slot.throughput, p);
@@ -789,27 +923,28 @@ fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
     }
   }
 
-  var indirect: vec3<f32>;
-  if (probes_active) {
-    if ((*pp).quality >= 2u && (*pp).gi_done && pending_state((*pp).slot_b) == SLOT_HIT) {
-      let pr = probe_indirect_and_dir((*pp).h.cell, (*pp).h.pos, (*pp).s.shade_n, (*pp).gi_dir);
-      indirect = max(pr.irr / PI + ((*pp).gi_sum - pr.rad), vec3<f32>(0.0));
+  var diff_out = vec3<f32>(0.0);
+  if (!is_glass) {
+    var indirect: vec3<f32>;
+    if (probes_active) {
+      if ((*pp).quality >= 2u && (*pp).gi_done && pending_state((*pp).slot_b) == SLOT_HIT) {
+        let pr = probe_indirect_and_dir((*pp).h.cell, (*pp).h.pos, (*pp).s.shade_n, (*pp).gi_dir);
+        indirect = max(pr.irr / PI + ((*pp).gi_sum - pr.rad), vec3<f32>(0.0));
+      } else {
+        indirect = indirect_diffuse_primary((*pp).h.cell, (*pp).h.pos, (*pp).s.shade_n) / PI;
+      }
     } else {
-      indirect = indirect_diffuse_primary((*pp).h.cell, (*pp).h.pos, (*pp).s.shade_n) / PI;
+      let use_gi = (*pp).quality == 3u && (*pp).gi_done;
+      indirect = select(
+        indirect_diffuse_primary((*pp).h.cell, (*pp).h.pos, (*pp).s.shade_n) / PI,
+        (*pp).gi_sum,
+        use_gi,
+      );
     }
-  } else {
-    let use_gi = (*pp).quality == 3u && (*pp).gi_done;
-    indirect = select(
-      indirect_diffuse_primary((*pp).h.cell, (*pp).h.pos, (*pp).s.shade_n) / PI,
-      (*pp).gi_sum,
-      use_gi,
-    );
+    indirect = indirect * (*pp).s.occlusion;
+    diff_out = ((*pp).diff + indirect) * (*pp).mat.kd;
   }
-  indirect = indirect * (*pp).s.occlusion;
-  var diff_out = ((*pp).diff + indirect) * (*pp).mat.kd;
 
-  let cls = ((*pp).s.flags >> PS_CLASS_SHIFT) & PS_CLASS_MASK;
-  let is_glass = cls == SURFACE_CLASS_THIN_GLASS || cls == SURFACE_CLASS_SOLID_GLASS;
   if (!is_glass
       && (*pp).quality >= 1u
       && ((*pp).mat.rough >= REFLECT_MAX_ROUGHNESS || (*pp).quality < 2u)
