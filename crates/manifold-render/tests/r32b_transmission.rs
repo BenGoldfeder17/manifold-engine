@@ -319,6 +319,7 @@ fn thin_glass_transmits_wall_and_reflects_front_face() {
         .expect("pane");
     reg.add_mesh(build_emissive_backdrop("front_green", 1.2, 2.0, [0.0, front_emit, 0.0]), false)
         .expect("front backdrop");
+    reg.add_mesh(build_emissive_backdrop("black_back", 1.2, 2.0, [0.0, 0.0, 0.0]), false).expect("black back");
 
     let cam = Camera { cell: room.at(0, 1), pos: [0.65, 0.50, 0.75], yaw: 0.0, pitch: 0.0, ..Camera::default() };
     let ev100 = 13.0;
@@ -391,14 +392,22 @@ fn thin_glass_transmits_wall_and_reflects_front_face() {
     };
     let trans_rgb = measure_center(std::slice::from_ref(&pane_place), true);
 
-    // 3. Same pane with a bright green emissive wall behind the camera -> adds front-face Fresnel reflection!
+    // 3. Same pane with a bright green emissive wall behind the camera and a zero-albedo backing
+    // behind the glass (so R35 area illumination from `front_green` does not bounce off the back
+    // wall into transmission) -> isolates exact front-face Fresnel reflection.
     let front_place = MeshPlacement {
         mesh_id: "front_green",
         pose: Pose::new(room.at(0, 1), 0.12, 0.50, 0.0),
         z_offset: 0.05,
         ..Default::default()
     };
-    let refl_and_trans = measure_center(&[pane_place, front_place], true);
+    let black_back_place = MeshPlacement {
+        mesh_id: "black_back",
+        pose: Pose::new(room.at(1, 1), 0.70, 0.50, 0.0),
+        z_offset: 0.05,
+        ..Default::default()
+    };
+    let refl_only = measure_center(&[pane_place, black_back_place, front_place], true);
 
     let f0 = fresnel_dielectric_cpu(1.0, 1.0 / glass_ior);
     let exp_trans = (1.0 - f0) * glass_t;
@@ -413,7 +422,7 @@ fn thin_glass_transmits_wall_and_reflects_front_face() {
         100_000.0 * 0.5 / PI * kd * wall_a[2],
     ];
     let exp_refl_g = f0 * front_emit * STYL_TO_NITS;
-    let got_refl_g = refl_and_trans[1] - trans_rgb[1];
+    let got_refl_g = refl_only[1];
 
     eprintln!(
         "R32b thin glass: wall_direct={wall_rgb:?}, wall_lambert={wall_lambert:?}, trans={trans_rgb:?} \

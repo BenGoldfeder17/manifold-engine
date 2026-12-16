@@ -668,6 +668,7 @@ fn indoor_fog_only_absorbs() {
     let cam = Camera { cell: room.at(2, 1), pos: [0.5, 0.5, EYE], yaw: FRAC_PI_2, pitch: 0.0, ..Camera::default() };
 
     let mut r0 = renderer_for(&ctx, cfg);
+    r0.set_probe_updates(false);
     upload_world_cells(&ctx, &mut r0, &world);
     let _ = render_frames(&ctx, &mut r0, 1, |reset| FrameScene {
         camera: cam,
@@ -683,6 +684,7 @@ fn indoor_fog_only_absorbs() {
 
     // Use a fresh renderer so frame_index (blue-noise seed) matches frame 0 exactly.
     let mut r1 = renderer_for(&ctx, cfg);
+    r1.set_probe_updates(false);
     upload_world_cells(&ctx, &mut r1, &world);
     let _ = render_frames(&ctx, &mut r1, 1, |reset| FrameScene {
         camera: cam,
@@ -736,6 +738,7 @@ fn stylised_fog_is_untouched() {
     let cam = Camera { cell: patch.at(4, 1), pos: [0.5, 0.5, EYE], yaw: FRAC_PI_2, ..Camera::default() };
 
     let mut r1 = renderer_for(&ctx, cfg);
+    r1.set_probe_updates(false);
     upload_world_cells(&ctx, &mut r1, &world);
     let img1 = render_frames(&ctx, &mut r1, 1, |reset| FrameScene {
         camera: cam,

@@ -60,6 +60,16 @@ fn cell_surface_sample(cell: u32, surf: u32, pos: vec3<f32>, n: vec3<f32>, index
   }
 
   var emission = max(em2, vec3<f32>(0.0)) * STYL_TO_NITS;
+  if (surf == SURF_CEIL && cell < u.counts.y) {
+    if (lk2 == LIGHT_ON || lk2 == LIGHT_FLICKER) {
+      let prof_id = cell_own_light_profile(sec_c, cell);
+      if (prof_id != 0u) {
+        let prof = light_profile_get(prof_id);
+        let in_panel = abs(pos.x - 0.5) < prof.geom.x * 0.5 && abs(pos.y - 0.5) < prof.geom.y * 0.5;
+        emission = select(vec3<f32>(0.0), luminaire_radiance(cell, prof_id), in_panel);
+      }
+    }
+  }
   if ((surf == SURF_WALL || surf == SURF_EXIT_PANEL) && index < 4u) {
     let tint2 = edge_frame_tint(sec_c, index);
     if (tint2.w > 0.0) {

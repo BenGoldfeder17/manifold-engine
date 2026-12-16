@@ -2262,6 +2262,8 @@ pub(crate) fn analyze_emissive_mesh_tris(
 ) -> Vec<EmissiveMeshLocal> {
     struct EmTri {
         v: [[f32; 3]; 3],
+        c: [f32; 3],
+        n: [f32; 3],
         w: f64,
     }
     let mut tris_em: Vec<EmTri> = Vec::new();
@@ -2310,7 +2312,7 @@ pub(crate) fn analyze_emissive_mesh_tris(
         }
         total_weight += w;
         any_double_sided |= double_sided;
-        tris_em.push(EmTri { v: [v0, v1, v2], w });
+        tris_em.push(EmTri { v: [v0, v1, v2], c, n: n_tri, w });
     }
 
     if tris_em.is_empty() || total_weight <= 1.0e-6 {
@@ -2537,7 +2539,24 @@ pub(crate) fn analyze_emissive_mesh_tris(
         ];
     }
 
-    // 3D emissive volume: circumscribing sphere centred at the flux-weighted centroid.
+    // 3D emissive volume: a circumscribing sphere light only models an outward-radiating emitter
+    // (orb, bulb, lantern). Inward-facing hollow enclosures (normals pointing toward the centroid,
+    // such as glowing cavities or furnace shells) cannot be represented by an outward sphere at
+    // their centre; leave them un-extracted so bounce and reflection hits keep their true geometry.
+    let mut outward_sum = 0.0f64;
+    let mut outward_weight = 0.0f64;
+    for t in &tris_em {
+        let d = sub3(t.c, centroid);
+        let d_len = vec3_len(d);
+        if d_len > 1.0e-5 {
+            outward_sum += t.w * f64::from(dot3(t.n, d) / d_len);
+            outward_weight += t.w;
+        }
+    }
+    if outward_weight > 0.0 && outward_sum < 0.0 {
+        return Vec::new();
+    }
+
     let mut r_sphere = 0.0f32;
     for t in &tris_em {
         for p in t.v {

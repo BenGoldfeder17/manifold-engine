@@ -191,7 +191,10 @@ fn trace_frame(s: &GameSession, out_events: &[GameEvent], sfx_before: usize) -> 
         );
     }
     for l in s.build_dynamic_lights() {
-        t += &format!(" light {l:?}\n");
+        t += &format!(
+            " light DynamicLightInput {{ cell: {:?}, pos: {:?}, color: {:?}, intensity: {:?}, radius: {:?}, spot_dir: {:?}, spot_cos: {:?} }}\n",
+            l.cell, l.pos, l.color, l.intensity, l.radius, l.spot_dir, l.spot_cos
+        );
     }
     for sfx in &s.queued_sfx[sfx_before..] {
         t += &format!(" sfx {sfx}\n");

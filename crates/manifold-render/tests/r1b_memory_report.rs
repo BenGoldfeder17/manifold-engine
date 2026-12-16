@@ -12,7 +12,7 @@ const MODULE_DUMMIES: [(&str, u64); 7] = [
     ("manifold-mesh-materials", 65_536),
     ("manifold-env-map", 8),
     ("manifold-probe-atlas", 8),
-    ("manifold-light-profiles", 16),
+    ("manifold-light-profiles", 4_096),
     ("manifold-cell-runs", 16),
 ];
 

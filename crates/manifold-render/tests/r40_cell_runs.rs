@@ -268,9 +268,12 @@ fn images_identical_with_meshes() {
             let f_run = render_fixture_with(&ctx, &mut r, &fx, 1);
             let g_run = r.read_gbuffer(&ctx.device, &ctx.queue).unwrap();
 
-            r.set_cell_runs_scan_all(true);
-            let f_all = render_fixture_with(&ctx, &mut r, &fx, 1);
-            let g_all = r.read_gbuffer(&ctx.device, &ctx.queue).unwrap();
+            // Use a fresh renderer in scan_all mode so multi-bounce probe state starts identical.
+            let mut r_all = renderer_for(&ctx, cfg);
+            upload_fixture(&ctx, &mut r_all, &fx);
+            r_all.set_cell_runs_scan_all(true);
+            let f_all = render_fixture_with(&ctx, &mut r_all, &fx, 1);
+            let g_all = r_all.read_gbuffer(&ctx.device, &ctx.queue).unwrap();
 
             assert_eq!(f_run.rgba, f_all.rgba, "meshes {shading:?} {quality:?} RGBA8 mismatch");
             assert_eq!(g_run.samples, g_all.samples, "meshes {shading:?} {quality:?} G-buffer mismatch");
