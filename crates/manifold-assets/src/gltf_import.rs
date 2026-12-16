@@ -41,10 +41,11 @@
 //! The importer is a sequence of readers (`read_nodes`, `read_materials`, ...) over one `ImportCx`;
 //! see `import_inner`.
 
-use crate::bvh::{MESH_TEX_SIZE, NO_MESH_TEX};
+use crate::bvh::{BuiltBvh, MAX_MESH_TRIS, MESH_TEX_SIZE, NO_MESH_TEX};
 use crate::gltf_mesh::{
     AnimChannel, AnimationClip, ChannelValues, CoordSpace, Interpolation, MAX_SKIN_INFLUENCES, MeshAsset,
-    MeshImportOptions, MeshNode, MeshPart, MeshSkin, MeshVertex, PartSkin, PartSurface, Skin, StaticTri, TextureSize,
+    MeshImportOptions, MeshNode, MeshOrigin, MeshPart, MeshSizing, MeshSkin, MeshVertex, PartSkin, PartSurface, Skin,
+    StaticTri, TextureSize, TriBounds,
 };
 use crate::math::{MAT4_IDENTITY, Mat4, linear_to_srgb, pack_rgba_f32, pack_rough_emit};
 use crate::mesh_material::MeshMaterial;
@@ -94,12 +95,31 @@ impl Default for ImportLimits {
     }
 }
 
+/// Maximum bounding-box extent (cells) allowed for one mesh chunk before automatic splitting
+/// (`R16`), staying within [`crate::MAX_INSTANCE_COPY_STEPS`] (32 portal copy steps).
+pub const MAX_SPLIT_EXTENT_CELLS: f32 = 30.0;
+
+/// Per-chunk limits applied by automatic oversized-mesh splitting (`R16`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SplitLimits {
+    /// Maximum triangles in one split chunk (default [`MAX_MESH_TRIS`] = 524,288).
+    pub max_tris_per_part: usize,
+    /// Maximum bounding-box extent in cells along any axis (default [`MAX_SPLIT_EXTENT_CELLS`] = 30.0).
+    pub max_extent_cells: f32,
+}
+
+impl Default for SplitLimits {
+    fn default() -> Self {
+        Self { max_tris_per_part: MAX_MESH_TRIS, max_extent_cells: MAX_SPLIT_EXTENT_CELLS }
+    }
+}
+
 /// What an import kept, reduced, split or dropped, one line per item, in file order.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ImportReport {
     pub kept: Vec<String>,
     pub reduced: Vec<String>,
-    /// Populated by automatic mesh splitting; empty until then.
+    /// Populated by automatic mesh splitting (`R16`).
     pub split: Vec<String>,
     pub dropped: Vec<String>,
 }
@@ -237,6 +257,55 @@ pub fn load_gltf_from_path(
     Ok(asset)
 }
 
+/// Like [`load_gltf_bytes_with_report`], automatically splitting oversized meshes (exceeding
+/// [`MAX_MESH_TRIS`] or [`MAX_SPLIT_EXTENT_CELLS`]) into `<id>__0`, `<id>__1`, ... chunks when
+/// `options.split` is `true`, or returning an error naming the limit when `options.split` is
+/// `false`. Models within limits return a single-element `Vec` with `asset.id == id`.
+pub fn load_gltf_bytes_split_with_report(
+    id: impl Into<String>,
+    bytes: &[u8],
+    options: &MeshImportOptions,
+) -> Result<(Vec<MeshAsset>, ImportReport), String> {
+    load_gltf_bytes_split_with_limits(id, bytes, options, &ImportLimits::default(), SplitLimits::default())
+}
+
+/// Like [`load_gltf_bytes_split_with_report`], with explicit [`ImportLimits`] and [`SplitLimits`].
+pub fn load_gltf_bytes_split_with_limits(
+    id: impl Into<String>,
+    bytes: &[u8],
+    options: &MeshImportOptions,
+    limits: &ImportLimits,
+    split_limits: SplitLimits,
+) -> Result<(Vec<MeshAsset>, ImportReport), String> {
+    import_split_guarded(id.into(), bytes, None, options, limits, split_limits)
+        .map_err(|e| format!("failed to import glTF bytes: {e}"))
+}
+
+/// Like [`load_gltf_path_with_report`], automatically splitting oversized meshes into `<id>__0`,
+/// `<id>__1`, ... chunks when `options.split` is `true`, or returning an error when
+/// `options.split` is `false`.
+pub fn load_gltf_path_split_with_report(
+    id: impl Into<String>,
+    path: &Path,
+    options: &MeshImportOptions,
+) -> Result<(Vec<MeshAsset>, ImportReport), String> {
+    load_gltf_path_split_with_limits(id, path, options, &ImportLimits::default(), SplitLimits::default())
+}
+
+/// Like [`load_gltf_path_split_with_report`], with explicit [`ImportLimits`] and [`SplitLimits`].
+pub fn load_gltf_path_split_with_limits(
+    id: impl Into<String>,
+    path: &Path,
+    options: &MeshImportOptions,
+    limits: &ImportLimits,
+    split_limits: SplitLimits,
+) -> Result<(Vec<MeshAsset>, ImportReport), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
+    let base = path.parent().unwrap_or_else(|| Path::new("."));
+    import_split_guarded(id.into(), &bytes, Some(base), options, limits, split_limits)
+        .map_err(|e| format!("failed to import glTF '{}': {e}", path.display()))
+}
+
 fn import_guarded(
     id: String,
     bytes: &[u8],
@@ -244,7 +313,45 @@ fn import_guarded(
     options: &MeshImportOptions,
     limits: &ImportLimits,
 ) -> Result<(MeshAsset, ImportReport), String> {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| import_inner(id, bytes, base, options, limits))) {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (mut asset, report) = import_inner_no_bvh(id, bytes, base, options, limits)?;
+        if !options.split {
+            let tri_bounds = asset.rest_tri_bounds_by_part();
+            let (total_tris, max_ext) = mesh_tri_count_and_extent(&tri_bounds);
+            if let Some(err) = oversized_error(&asset.id, total_tris, max_ext, SplitLimits::default()) {
+                return Err(err);
+            }
+        }
+        asset.rest_bvh = asset.compute_rest_bvh();
+        Ok((asset, report))
+    })) {
+        Ok(r) => r,
+        Err(_) => Err("malformed glTF (the glTF reader rejected the file's data layout)".into()),
+    }
+}
+
+fn import_split_guarded(
+    id: String,
+    bytes: &[u8],
+    base: Option<&Path>,
+    options: &MeshImportOptions,
+    limits: &ImportLimits,
+    split_limits: SplitLimits,
+) -> Result<(Vec<MeshAsset>, ImportReport), String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (mut asset, mut report) = import_inner_no_bvh(id, bytes, base, options, limits)?;
+        let tri_bounds = asset.rest_tri_bounds_by_part();
+        let (total_tris, max_ext) = mesh_tri_count_and_extent(&tri_bounds);
+        if let Some(err) = oversized_error(&asset.id, total_tris, max_ext, split_limits) {
+            if !options.split {
+                return Err(err);
+            }
+            let chunks = split_mesh_with_bounds(asset, &tri_bounds, split_limits, Some(&mut report));
+            return Ok((chunks, report));
+        }
+        asset.rest_bvh = asset.compute_rest_bvh();
+        Ok((vec![asset], report))
+    })) {
         Ok(r) => r,
         Err(_) => Err("malformed glTF (the glTF reader rejected the file's data layout)".into()),
     }
@@ -821,7 +928,7 @@ struct BaseAttributes {
     colors: Vec<[f32; 4]>,
 }
 
-fn import_inner(
+fn import_inner_no_bvh(
     id: String,
     bytes: &[u8],
     base: Option<&Path>,
@@ -839,7 +946,7 @@ fn import_inner(
     read_material_maps(&mut cx, &mut materials, &mut images)?;
     let parts = read_primitives(&mut cx, &materials, &images, &mut skins)?;
     let clips = read_animations(&mut cx)?;
-    let mut asset = MeshAsset::finish_full_with_options(
+    let mut asset = MeshAsset::finish_full_without_bvh(
         id,
         "general",
         "3D Mesh Asset",
@@ -1966,9 +2073,7 @@ fn finish_materials(cx: &mut ImportCx<'_>, materials: &ImportedMaterials, asset:
         }
     }
 
-    if any_baked {
-        asset.rest_bvh = asset.compute_rest_bvh();
-    }
+    let _ = any_baked;
     Ok(())
 }
 
@@ -1977,10 +2082,404 @@ fn finish_materials(cx: &mut ImportCx<'_>, materials: &ImportedMaterials, asset:
 fn finish_skins(cx: &mut ImportCx<'_>, skins: SkinImport, asset: MeshAsset) -> Result<MeshAsset, String> {
     cx.report.dropped.extend(skins.notes.iter().cloned());
     if skins.part_skins.iter().any(Option::is_some) || !skins.notes.is_empty() {
-        asset.with_skin(MeshSkin { skins: skins.skins, parts: skins.part_skins, notes: skins.notes })
+        asset.with_skin_without_bvh(MeshSkin { skins: skins.skins, parts: skins.part_skins, notes: skins.notes })
     } else {
         Ok(asset)
     }
+}
+
+// ============================================================================
+// AUTOMATIC OVERSIZED MESH SPLITTING (R16)
+// ============================================================================
+
+#[derive(Clone, Copy)]
+struct Aabb {
+    lo: [f32; 3],
+    hi: [f32; 3],
+}
+
+impl Aabb {
+    fn empty() -> Self {
+        Self { lo: [f32::INFINITY; 3], hi: [f32::NEG_INFINITY; 3] }
+    }
+
+    #[inline]
+    fn union(self, other: Self) -> Self {
+        Self {
+            lo: [
+                self.lo[0].min(other.lo[0]),
+                self.lo[1].min(other.lo[1]),
+                self.lo[2].min(other.lo[2]),
+            ],
+            hi: [
+                self.hi[0].max(other.hi[0]),
+                self.hi[1].max(other.hi[1]),
+                self.hi[2].max(other.hi[2]),
+            ],
+        }
+    }
+
+    #[inline]
+    fn max_extent(self) -> f32 {
+        if !self.lo[0].is_finite() || !self.hi[0].is_finite() {
+            return 0.0;
+        }
+        (self.hi[0] - self.lo[0]).max(self.hi[1] - self.lo[1]).max(self.hi[2] - self.lo[2]).max(0.0)
+    }
+}
+
+struct SplitBin {
+    parts: Vec<usize>,
+    tris: usize,
+    aabb: Aabb,
+}
+
+fn part_aabb(tris: &[TriBounds]) -> Aabb {
+    let mut b = Aabb::empty();
+    for t in tris {
+        b = b.union(Aabb { lo: t.lo, hi: t.hi });
+    }
+    b
+}
+
+fn mesh_tri_count_and_extent(tri_bounds: &[Vec<TriBounds>]) -> (usize, f32) {
+    let mut total_tris = 0usize;
+    let mut b = Aabb::empty();
+    for part in tri_bounds {
+        total_tris += part.len();
+        b = b.union(part_aabb(part));
+    }
+    (total_tris, b.max_extent())
+}
+
+fn oversized_error(id: &str, total_tris: usize, max_ext: f32, split_limits: SplitLimits) -> Option<String> {
+    let max_tris = split_limits.max_tris_per_part.max(1);
+    let max_ext_lim = split_limits.max_extent_cells;
+    let over_tris = total_tris > max_tris;
+    let over_ext = max_ext_lim.is_finite() && max_ext_lim > 0.0 && max_ext > max_ext_lim;
+    match (over_tris, over_ext) {
+        (false, false) => None,
+        (true, false) => Some(format!(
+            "mesh '{id}' has {total_tris} triangles, exceeding the per-mesh limit of {max_tris} (enable split = true to split automatically)"
+        )),
+        (false, true) => Some(format!(
+            "mesh '{id}' spans {max_ext:.2} cells, exceeding the {max_ext_lim:.1}-cell extent limit (32-step copy limit; enable split = true to split automatically)"
+        )),
+        (true, true) => Some(format!(
+            "mesh '{id}' has {total_tris} triangles (limit {max_tris}) and spans {max_ext:.2} cells (limit {max_ext_lim:.1} cells; enable split = true to split automatically)"
+        )),
+    }
+}
+
+/// Split an oversized [`MeshAsset`] into `<id>__0`, `<id>__1`, ... chunks keeping the authored
+/// origin and exact vertex positions (no vertex moves). Returns `[asset]` unchanged when the mesh
+/// already fits within `split_limits`.
+pub fn split_mesh_asset(mut asset: MeshAsset, split_limits: SplitLimits) -> Vec<MeshAsset> {
+    let tri_bounds = asset.rest_tri_bounds_by_part();
+    let (total_tris, max_ext) = mesh_tri_count_and_extent(&tri_bounds);
+    if oversized_error(&asset.id, total_tris, max_ext, split_limits).is_none() {
+        if asset.rest_bvh.tris.is_empty() && total_tris > 0 {
+            asset.rest_bvh = asset.compute_rest_bvh();
+        }
+        return vec![asset];
+    }
+    split_mesh_with_bounds(asset, &tri_bounds, split_limits, None)
+}
+
+fn greedy_pack_units(units: Vec<SplitBin>, max_tris: usize, max_extent: f32) -> Vec<SplitBin> {
+    let mut bins: Vec<SplitBin> = Vec::new();
+    for unit in units {
+        if let Some(last) = bins.last_mut() {
+            let merged_tris = last.tris + unit.tris;
+            let merged_aabb = last.aabb.union(unit.aabb);
+            let merged_ext = merged_aabb.max_extent();
+            let fits_ext = !(max_extent.is_finite() && max_extent > 0.0) || merged_ext <= max_extent;
+            if merged_tris <= max_tris && fits_ext {
+                last.parts.extend(unit.parts);
+                last.tris = merged_tris;
+                last.aabb = merged_aabb;
+                continue;
+            }
+        }
+        bins.push(unit);
+    }
+    bins
+}
+
+fn split_tris_median(
+    mut tri_list: Vec<usize>,
+    tri_info: &[TriBounds],
+    max_tris: usize,
+    max_extent: f32,
+    out: &mut Vec<Vec<usize>>,
+) {
+    if tri_list.is_empty() {
+        return;
+    }
+    let mut aabb = Aabb::empty();
+    let mut c_lo = [f32::INFINITY; 3];
+    let mut c_hi = [f32::NEG_INFINITY; 3];
+    for &ti in &tri_list {
+        let t = tri_info[ti];
+        aabb = aabb.union(Aabb { lo: t.lo, hi: t.hi });
+        for k in 0..3 {
+            c_lo[k] = c_lo[k].min(t.centroid[k]);
+            c_hi[k] = c_hi[k].max(t.centroid[k]);
+        }
+    }
+    let ext = [
+        (aabb.hi[0] - aabb.lo[0]).max(0.0),
+        (aabb.hi[1] - aabb.lo[1]).max(0.0),
+        (aabb.hi[2] - aabb.lo[2]).max(0.0),
+    ];
+    let max_ext = ext[0].max(ext[1]).max(ext[2]);
+    let check_ext = max_extent.is_finite() && max_extent > 0.0;
+    let over_tris = tri_list.len() > max_tris;
+    let over_ext = check_ext && max_ext > max_extent;
+    if tri_list.len() <= 1 || (!over_tris && !over_ext) {
+        tri_list.sort_unstable();
+        out.push(tri_list);
+        return;
+    }
+
+    // Choose longest bounding-box axis (deterministic tie-break X < Y < Z). When splitting solely
+    // for extent, require non-degenerate centroid spread on the chosen axis (trying fallback axes
+    // that also exceed `max_extent` before giving up on un-splittable co-located triangles).
+    let mut axes = [0usize, 1, 2];
+    axes.sort_by(|&a, &b| ext[b].total_cmp(&ext[a]).then_with(|| a.cmp(&b)));
+    let axis = if over_tris {
+        axes[0]
+    } else {
+        match axes.into_iter().find(|&ax| ext[ax] > max_extent && (c_hi[ax] - c_lo[ax]) > 1.0e-6) {
+            Some(ax) => ax,
+            None => {
+                tri_list.sort_unstable();
+                out.push(tri_list);
+                return;
+            }
+        }
+    };
+
+    let mid = tri_list.len() / 2;
+    tri_list.select_nth_unstable_by(mid, |&a, &b| {
+        tri_info[a].centroid[axis].total_cmp(&tri_info[b].centroid[axis]).then_with(|| a.cmp(&b))
+    });
+    let right = tri_list.split_off(mid);
+    split_tris_median(tri_list, tri_info, max_tris, max_extent, out);
+    split_tris_median(right, tri_info, max_tris, max_extent, out);
+}
+
+fn compact_part_subset(
+    part: &MeshPart,
+    part_skin: Option<&PartSkin>,
+    tri_indices: &[usize],
+) -> (MeshPart, Option<PartSkin>) {
+    let mut used = vec![false; part.vertices.len()];
+    for &ti in tri_indices {
+        for &vi in &part.tris[ti].indices {
+            if let Some(slot) = used.get_mut(vi as usize) {
+                *slot = true;
+            }
+        }
+    }
+    let mut remap = vec![u32::MAX; part.vertices.len()];
+    let mut vertices = Vec::new();
+    let has_tangents = part.surface.tangents.len() == part.vertices.len() && !part.surface.tangents.is_empty();
+    let mut tangents = Vec::new();
+    let mut skin_joints = Vec::new();
+    let mut skin_weights = Vec::new();
+
+    for (old_vi, &keep) in used.iter().enumerate() {
+        if !keep {
+            continue;
+        }
+        let new_vi = vertices.len() as u32;
+        remap[old_vi] = new_vi;
+        vertices.push(part.vertices[old_vi]);
+        if has_tangents {
+            tangents.push(part.surface.tangents[old_vi]);
+        }
+        if let Some(ps) = part_skin {
+            skin_joints.push(ps.joints[old_vi]);
+            skin_weights.push(ps.weights[old_vi]);
+        }
+    }
+
+    let mut tris = Vec::with_capacity(tri_indices.len());
+    for &ti in tri_indices {
+        let mut st = part.tris[ti];
+        st.indices = [
+            remap[st.indices[0] as usize],
+            remap[st.indices[1] as usize],
+            remap[st.indices[2] as usize],
+        ];
+        tris.push(st);
+    }
+
+    let out_part = MeshPart {
+        node_idx: part.node_idx,
+        vertices,
+        tris,
+        surface: PartSurface { material: part.surface.material, tangents, uvs_missing: part.surface.uvs_missing },
+    };
+    let out_skin = part_skin.map(|ps| PartSkin { skin: ps.skin, joints: skin_joints, weights: skin_weights });
+    (out_part, out_skin)
+}
+
+fn split_mesh_with_bounds(
+    mut asset: MeshAsset,
+    tri_bounds: &[Vec<TriBounds>],
+    split_limits: SplitLimits,
+    report: Option<&mut ImportReport>,
+) -> Vec<MeshAsset> {
+    let max_tris = split_limits.max_tris_per_part.max(1);
+    let max_extent = split_limits.max_extent_cells;
+    let (total_tris, total_ext) = mesh_tri_count_and_extent(tri_bounds);
+
+    let part_stats: Vec<(usize, Aabb)> = tri_bounds.iter().map(|tb| (tb.len(), part_aabb(tb))).collect();
+
+    // Stage 1a: group parts by scene node (first-appearance order) and greedily pack nodes that fit.
+    let mut node_order: Vec<usize> = Vec::new();
+    let mut node_map: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (pi, part) in asset.parts.iter().enumerate() {
+        node_map
+            .entry(part.node_idx)
+            .or_insert_with(|| {
+                node_order.push(part.node_idx);
+                Vec::new()
+            })
+            .push(pi);
+    }
+    let node_units: Vec<SplitBin> = node_order
+        .into_iter()
+        .map(|ni| {
+            let parts = node_map.remove(&ni).unwrap_or_default();
+            let mut tris = 0usize;
+            let mut aabb = Aabb::empty();
+            for &pi in &parts {
+                tris += part_stats[pi].0;
+                aabb = aabb.union(part_stats[pi].1);
+            }
+            SplitBin { parts, tris, aabb }
+        })
+        .collect();
+    let node_bins = greedy_pack_units(node_units, max_tris, max_extent);
+
+    // Stage 1b: if a multi-part node bin still exceeds limits, split by part and greedily pack.
+    let mut part_bins: Vec<SplitBin> = Vec::new();
+    for bin in node_bins {
+        let ext = bin.aabb.max_extent();
+        let fits_ext = !(max_extent.is_finite() && max_extent > 0.0) || ext <= max_extent;
+        if bin.parts.len() > 1 && (bin.tris > max_tris || !fits_ext) {
+            let sub_units = bin
+                .parts
+                .into_iter()
+                .map(|pi| SplitBin { parts: vec![pi], tris: part_stats[pi].0, aabb: part_stats[pi].1 })
+                .collect();
+            part_bins.extend(greedy_pack_units(sub_units, max_tris, max_extent));
+        } else {
+            part_bins.push(bin);
+        }
+    }
+
+    // Stage 2: recursively median-split any single part that still exceeds limits.
+    let mut chunk_specs: Vec<Vec<(MeshPart, Option<PartSkin>)>> = Vec::new();
+    for bin in part_bins {
+        let ext = bin.aabb.max_extent();
+        let fits_ext = !(max_extent.is_finite() && max_extent > 0.0) || ext <= max_extent;
+        if bin.parts.len() == 1 && (bin.tris > max_tris || !fits_ext) {
+            let pi = bin.parts[0];
+            let part = &asset.parts[pi];
+            let pskin = asset.skin.as_ref().and_then(|s| s.parts.get(pi)).and_then(Option::as_ref);
+            let all_tris: Vec<usize> = (0..part.tris.len()).collect();
+            let mut subsets: Vec<Vec<usize>> = Vec::new();
+            split_tris_median(all_tris, &tri_bounds[pi], max_tris, max_extent, &mut subsets);
+            for sub in subsets {
+                chunk_specs.push(vec![compact_part_subset(part, pskin, &sub)]);
+            }
+        } else {
+            let mut items = Vec::with_capacity(bin.parts.len());
+            for pi in bin.parts {
+                let pskin = asset.skin.as_ref().and_then(|s| s.parts.get(pi)).and_then(|o| o.clone());
+                items.push((asset.parts[pi].clone(), pskin));
+            }
+            chunk_specs.push(items);
+        }
+    }
+
+    if chunk_specs.len() <= 1 {
+        asset.rest_bvh = asset.compute_rest_bvh();
+        return vec![asset];
+    }
+
+    let orig_id = asset.id.clone();
+    let chunk_sizing = match asset.import.sizing {
+        MeshSizing::TargetHeight(_) => MeshSizing::Scale(asset.norm_scale),
+        other => other,
+    };
+    let chunk_import = MeshImportOptions {
+        sizing: chunk_sizing,
+        origin: MeshOrigin::Authored,
+        texture_size: asset.import.texture_size,
+        split: asset.import.split,
+    };
+
+    let mut out = Vec::with_capacity(chunk_specs.len());
+    let mut chunk_names = Vec::with_capacity(chunk_specs.len());
+    for (k, items) in chunk_specs.into_iter().enumerate() {
+        let chunk_id = format!("{orig_id}__{k}");
+        chunk_names.push(chunk_id.clone());
+        let mut parts = Vec::with_capacity(items.len());
+        let mut part_skins = Vec::with_capacity(items.len());
+        for (p, ps) in items {
+            parts.push(p);
+            part_skins.push(ps);
+        }
+        let skin = asset.skin.as_ref().map(|s| MeshSkin {
+            skins: s.skins.clone(),
+            parts: part_skins,
+            notes: if k == 0 { s.notes.clone() } else { Vec::new() },
+        });
+        let mut chunk = MeshAsset {
+            id: chunk_id,
+            category: asset.category.clone(),
+            description: asset.description.clone(),
+            coord_space: asset.coord_space,
+            nodes: asset.nodes.clone(),
+            roots: asset.roots.clone(),
+            parts,
+            animations: asset.animations.clone(),
+            textures: asset.textures.clone(),
+            tex_base: asset.tex_base,
+            large_textures: asset.large_textures.clone(),
+            large_tex_base: asset.large_tex_base,
+            huge_textures: asset.huge_textures.clone(),
+            huge_tex_base: asset.huge_tex_base,
+            materials: asset.materials.clone(),
+            material_ids: asset.material_ids.clone(),
+            norm_offset: asset.norm_offset,
+            norm_scale: asset.norm_scale,
+            target_height: asset.target_height,
+            import: chunk_import,
+            rest_bvh: BuiltBvh::empty(),
+            skin,
+        };
+        chunk.rest_bvh = chunk.compute_rest_bvh();
+        out.push(chunk);
+    }
+
+    if let Some(rep) = report {
+        let names_summary = if chunk_names.len() <= 8 {
+            chunk_names.join(", ")
+        } else {
+            format!("{}..{}", chunk_names[0], chunk_names[chunk_names.len() - 1])
+        };
+        rep.split.push(format!(
+            "mesh '{orig_id}' ({total_tris} tris, max extent {total_ext:.2} cells) split into {} chunks ({names_summary})",
+            out.len()
+        ));
+    }
+    out
 }
 
 #[cfg(test)]

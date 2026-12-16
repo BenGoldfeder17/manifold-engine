@@ -90,9 +90,11 @@ pub use gltf_mesh::{
     load_gltf_bytes_with_limits, load_gltf_from_bytes, load_gltf_from_path, load_gltf_path,
 };
 pub use gltf_mesh::{
-    FALLBACK_TARGET_HEIGHT, ImportReport, MeshImportOptions, MeshOrigin, MeshSizing, TextureSize, TextureSizeKey,
+    FALLBACK_TARGET_HEIGHT, ImportReport, MAX_SPLIT_EXTENT_CELLS, MeshImportOptions, MeshOrigin, MeshSizing,
+    SplitLimits, TextureSize, TextureSizeKey, load_gltf_bytes_split_with_limits, load_gltf_bytes_split_with_report,
     load_gltf_bytes_with_options, load_gltf_bytes_with_options_and_limits, load_gltf_bytes_with_report,
-    load_gltf_path_with_options, load_gltf_path_with_report,
+    load_gltf_path_split_with_limits, load_gltf_path_split_with_report, load_gltf_path_with_options,
+    load_gltf_path_with_report, split_mesh_asset,
 };
 pub use gltf_mesh::{MAX_SKIN_INFLUENCES, MeshSkin, PartSkin, PartSurface, Skin};
 pub use materials::{

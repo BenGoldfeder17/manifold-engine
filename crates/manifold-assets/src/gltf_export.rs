@@ -168,6 +168,16 @@ pub fn export_glb(asset: &MeshAsset) -> Vec<u8> {
             [0.0, 0.0, s, 0.0],
             [s * o[0], s * o[1], s * o[2], 1.0],
         ]
+    } else if asset.import.origin == crate::gltf_mesh::MeshOrigin::Authored && o != [0.0, 0.0, 0.0] {
+        // Split chunks of a grounded model carry the whole model's grounding offset while keeping
+        // authored origin: bake that offset into the root node so re-import with `keep_origin`
+        // reproduces identical local coordinates without moving vertices.
+        [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [o[0], o[1], o[2], 1.0],
+        ]
     } else {
         MAT4_IDENTITY
     };
