@@ -675,6 +675,10 @@ pub struct MeshPlacement<'a> {
     /// `(pose.x, pose.y, z_offset)` in `pose.cell` (the camera's cell), which may lie outside
     /// the cell; see [`crate::place_view_model_instance`]. `false` by default.
     pub view_model: bool,
+    /// Persistent entity key for per-object motion vectors (`0` = untracked/static, default).
+    /// Non-zero keys track the instance's previous local-to-cell transform per cell across frames
+    /// so primary hits carry exact object-space motion vectors. Ignored for view models.
+    pub motion_key: u64,
 }
 
 impl Default for MeshPlacement<'_> {
@@ -691,6 +695,7 @@ impl Default for MeshPlacement<'_> {
             casts_shadow: true,
             ray_mask: crate::bvh::RayMask::ALL,
             view_model: false,
+            motion_key: 0,
         }
     }
 }
@@ -1890,6 +1895,7 @@ impl AssetRegistry {
                     casts_shadow: true,
                     ray_mask: crate::bvh::RayMask::SHADOW_ONLY,
                     view_model: false,
+                    motion_key: 0,
                 });
                 if has_clips {
                     proxy_clips.push(clip);
@@ -2175,6 +2181,7 @@ impl AssetRegistry {
         // 3. Placement pass: static meshes read from the pool and reuse cached instances when
         //    unchanged; animated meshes (and any static mesh whose pool insert was refused) read
         //    from `posed`.
+        let any_motion_key = placements.iter().any(|p| p.motion_key != 0 && !p.view_model);
         let mut visited: Vec<manifold_core::world::CellId> = Vec::new();
         for (i, p) in placements.iter().enumerate() {
             if !p.view_model && !p.ray_mask.any() {
@@ -2200,6 +2207,7 @@ impl AssetRegistry {
                 }
             };
             if p.view_model {
+                let first_inst = frame.instances.len();
                 place_view_model_instance(
                     &mut frame,
                     p.pose.cell,
@@ -2215,6 +2223,10 @@ impl AssetRegistry {
                     aabb_max,
                     idx as u16,
                 );
+                if any_motion_key {
+                    frame.instance_motion_keys.resize(frame.instances.len(), 0);
+                }
+                let _ = first_inst;
                 continue;
             }
             let floor_z = world.cell(p.pose.cell).floor.at(p.pose.x, p.pose.y);
@@ -2295,6 +2307,9 @@ impl AssetRegistry {
                 for inst in &mut frame.instances[first_inst..] {
                     inst.meta[2] &= !crate::bvh::INST_RAY_MASK_BITS;
                 }
+            }
+            if any_motion_key {
+                frame.instance_motion_keys.resize(frame.instances.len(), p.motion_key);
             }
         }
         state.instance_cache.end(build_num);

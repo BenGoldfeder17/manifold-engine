@@ -312,6 +312,9 @@ pub struct MeshGpuFrame {
     /// [`MeshGpuFrame::dynamic_base`]; read frame-global indices with [`MeshGpuFrame::node`] /
     /// [`MeshGpuFrame::tri`].
     pub pool: Option<std::sync::Arc<MeshPool>>,
+    /// Per-instance persistent motion key parallel to `instances` (`0` = untracked/static).
+    /// Empty when no instance in this frame carries a non-zero motion key.
+    pub instance_motion_keys: Vec<u64>,
 }
 
 impl MeshGpuFrame {
@@ -417,6 +420,12 @@ impl MeshGpuFrame {
         self.pool.as_deref().map(MeshPool::key)
     }
 
+    /// Persistent motion key of instance `i` (`0` = untracked/static).
+    #[inline]
+    pub fn instance_motion_key(&self, i: usize) -> u64 {
+        self.instance_motion_keys.get(i).copied().unwrap_or(0)
+    }
+
     /// Materialise a flat pool-less copy (`pool: None`) with pool arrays followed by dynamic tail
     /// arrays and identical instances and frame-global indices. For tests and tools.
     pub fn to_flat(&self) -> MeshGpuFrame {
@@ -428,7 +437,13 @@ impl MeshGpuFrame {
         let mut tris = Vec::with_capacity(pt.len() + self.tris.len());
         tris.extend_from_slice(pt);
         tris.extend_from_slice(&self.tris);
-        MeshGpuFrame { nodes, tris, instances: self.instances.clone(), pool: None }
+        MeshGpuFrame {
+            nodes,
+            tris,
+            instances: self.instances.clone(),
+            pool: None,
+            instance_motion_keys: self.instance_motion_keys.clone(),
+        }
     }
 
     /// Problems that make this frame render incorrectly: more than [`MAX_FRAME_INSTANCES`]
@@ -513,8 +528,11 @@ impl MeshGpuFrame {
                     None
                 }
             };
+            let has_keys = self.instance_motion_keys.len() == self.instances.len();
+            let mut keep_idx = 0usize;
+            let mut write_keys = 0usize;
             self.instances.retain(|inst| {
-                *fits.entry((inst.bvh_root, inst.meta[3])).or_insert_with(|| {
+                let keep = *fits.entry((inst.bvh_root, inst.meta[3])).or_insert_with(|| {
                     let (root, count) = (inst.bvh_root as usize, inst.meta[1] as usize);
                     let node_end = root.saturating_add(count);
                     if node_end > max_nodes || node_end > total_n {
@@ -532,12 +550,24 @@ impl MeshGpuFrame {
                         }
                     }
                     leaf_end.max(inst.meta[3] as usize + leaf_tris) <= max_tris
-                })
+                });
+                if has_keys && keep {
+                    self.instance_motion_keys[write_keys] = self.instance_motion_keys[keep_idx];
+                    write_keys += 1;
+                }
+                keep_idx += 1;
+                keep
             });
+            if has_keys {
+                self.instance_motion_keys.truncate(write_keys);
+            }
             self.nodes.truncate(max_nodes.saturating_sub(base_n as usize));
             self.tris.truncate(max_tris.saturating_sub(base_t as usize));
         }
         self.instances.truncate(max_instances);
+        if !self.instance_motion_keys.is_empty() {
+            self.instance_motion_keys.truncate(self.instances.len());
+        }
         before - self.instances.len()
     }
 }
@@ -1364,6 +1394,49 @@ pub(crate) fn place_bvh_instance_in_world_tilted_visited(
         }
         frame.instances.push(inst);
     }
+}
+
+/// Invert `inst`'s cell-to-local affine rows (`c2l_row0..2`) to local-to-cell rows
+/// (`[row0, row1, row2]`, where `row_k.xyz` is linear row `k` and `row_k.w` is translation `k`
+/// in `inst.cell`'s chart). Returns `None` if the linear 3x3 is singular or non-finite.
+pub fn invert_c2l(inst: &GpuMeshInst) -> Option<[[f32; 4]; 3]> {
+    let r0 = inst.c2l_row0;
+    let r1 = inst.c2l_row1;
+    let r2 = inst.c2l_row2;
+    let (m00, m01, m02) = (r0[0] as f64, r0[1] as f64, r0[2] as f64);
+    let (m10, m11, m12) = (r1[0] as f64, r1[1] as f64, r1[2] as f64);
+    let (m20, m21, m22) = (r2[0] as f64, r2[1] as f64, r2[2] as f64);
+
+    let c00 = m11 * m22 - m12 * m21;
+    let c01 = -(m10 * m22 - m12 * m20);
+    let c02 = m10 * m21 - m11 * m20;
+    let det = m00 * c00 + m01 * c01 + m02 * c02;
+    if !det.is_finite() || det.abs() < 1.0e-18 {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+
+    let i00 = c00 * inv_det;
+    let i01 = -(m01 * m22 - m02 * m21) * inv_det;
+    let i02 = (m01 * m12 - m02 * m11) * inv_det;
+    let i10 = c01 * inv_det;
+    let i11 = (m00 * m22 - m02 * m20) * inv_det;
+    let i12 = -(m00 * m12 - m02 * m10) * inv_det;
+    let i20 = c02 * inv_det;
+    let i21 = -(m00 * m21 - m01 * m20) * inv_det;
+    let i22 = (m00 * m11 - m01 * m10) * inv_det;
+
+    let (t0, t1, t2) = (r0[3] as f64, r1[3] as f64, r2[3] as f64);
+    let tx = -(i00 * t0 + i01 * t1 + i02 * t2);
+    let ty = -(i10 * t0 + i11 * t1 + i12 * t2);
+    let tz = -(i20 * t0 + i21 * t1 + i22 * t2);
+
+    let out = [
+        [i00 as f32, i01 as f32, i02 as f32, tx as f32],
+        [i10 as f32, i11 as f32, i12 as f32, ty as f32],
+        [i20 as f32, i21 as f32, i22 as f32, tz as f32],
+    ];
+    out.iter().flatten().all(|v| v.is_finite()).then_some(out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2662,5 +2735,82 @@ mod tests {
                 assert!(rx.hypot(ry) <= r + 1e-5, "corner at yaw {yaw} outside radius");
             }
         }
+    }
+
+    #[test]
+    fn invert_c2l_round_trips_arbitrary_poses() {
+        let cases = [
+            ([0.3, 0.7, 0.25], 0.0f32, MeshTilt::NONE, 1.0f32, false),
+            ([0.4, 0.6, 1.1], 1.23, MeshTilt::new(0.35, -0.42), 2.5, false),
+            ([-0.2, 1.4, 0.5], -2.1, MeshTilt::new(-0.25, 0.61), 0.35, true),
+        ];
+        let p_local = [0.42f32, -0.31, 0.87];
+        for (pos, yaw, tilt, scale, mirrored) in cases {
+            let inst =
+                make_gpu_mesh_inst_tilted(0, pos, yaw, tilt, scale, mirrored, 0, 1, 0, [-1.0; 3], [1.0; 3], 0, 0);
+            let l2c = invert_c2l(&inst).expect("invertible c2l");
+            let p_cell = [
+                l2c[0][0] * p_local[0] + l2c[0][1] * p_local[1] + l2c[0][2] * p_local[2] + l2c[0][3],
+                l2c[1][0] * p_local[0] + l2c[1][1] * p_local[1] + l2c[1][2] * p_local[2] + l2c[1][3],
+                l2c[2][0] * p_local[0] + l2c[2][1] * p_local[1] + l2c[2][2] * p_local[2] + l2c[2][3],
+            ];
+            let back = [
+                inst.c2l_row0[0] * p_cell[0]
+                    + inst.c2l_row0[1] * p_cell[1]
+                    + inst.c2l_row0[2] * p_cell[2]
+                    + inst.c2l_row0[3],
+                inst.c2l_row1[0] * p_cell[0]
+                    + inst.c2l_row1[1] * p_cell[1]
+                    + inst.c2l_row1[2] * p_cell[2]
+                    + inst.c2l_row1[3],
+                inst.c2l_row2[0] * p_cell[0]
+                    + inst.c2l_row2[1] * p_cell[1]
+                    + inst.c2l_row2[2] * p_cell[2]
+                    + inst.c2l_row2[3],
+            ];
+            for k in 0..3 {
+                assert!(
+                    (back[k] - p_local[k]).abs() < 1e-5,
+                    "round-trip axis {k} mismatch: got {} expected {}",
+                    back[k],
+                    p_local[k]
+                );
+            }
+        }
+        let singular = GpuMeshInst {
+            cell_aabb_min: [0.0; 3],
+            cell: 0,
+            cell_aabb_max: [0.0; 3],
+            bvh_root: 0,
+            c2l_row0: [0.0; 4],
+            c2l_row1: [0.0; 4],
+            c2l_row2: [0.0; 4],
+            meta: [0; 4],
+        };
+        assert!(invert_c2l(&singular).is_none());
+    }
+
+    #[test]
+    fn truncate_to_fit_keeps_motion_keys_aligned() {
+        let bvh_a = build_bvh(&[tri([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0])]);
+        let bvh_b = build_bvh(&[
+            tri([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            tri([0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [0.0, 1.0, 1.0]),
+        ]);
+        let mut frame = MeshGpuFrame::new();
+        let (ra, ca) = append_bvh_to_frame(&mut frame, &bvh_a);
+        let first_b = frame.tri_count() as u32;
+        let (rb, cb) = append_bvh_to_frame(&mut frame, &bvh_b);
+        let mk = |cell, root, cnt, ft| {
+            make_gpu_mesh_inst(cell, [0.5; 3], 0.0, 1.0, false, root, cnt, ft, [0.0; 3], [1.0; 3], 0, 0)
+        };
+        frame.instances = vec![mk(0, ra, ca, 0), mk(1, rb, cb, first_b), mk(2, ra, ca, 0)];
+        frame.instance_motion_keys = vec![10, 20, 30];
+        let dropped = frame.truncate_to_fit(100, 1, 10);
+        assert_eq!(dropped, 1);
+        assert_eq!(frame.instances.len(), 2);
+        assert_eq!(frame.instance_motion_keys, vec![10, 30]);
+        frame.truncate_to_fit(100, 100, 1);
+        assert_eq!(frame.instance_motion_keys, vec![10]);
     }
 }

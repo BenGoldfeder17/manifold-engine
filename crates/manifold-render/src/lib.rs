@@ -740,6 +740,8 @@ pub struct Renderer {
     mesh_insts_cap: usize,
     /// Scratch copy of the frame's instances, sorted by cell before upload.
     mesh_insts_sorted: Vec<GpuMeshInst>,
+    /// Original `frame.instances` index for each element of `mesh_insts_sorted`.
+    mesh_inst_order: Vec<usize>,
     warned_mesh_limits: bool,
     /// Mesh instances left out of the last frame because the frame did not fit the buffers.
     dropped_mesh_instances: usize,
@@ -811,6 +813,9 @@ pub struct Renderer {
     default_filtering_sampler: wgpu::Sampler,
     default_texture_view: wgpu::TextureView,
     mesh_prev_buf: wgpu::Buffer,
+    mesh_prev_cap: usize,
+    mesh_prev_dirty_elems: usize,
+    mesh_prev_scratch: Vec<[f32; 4]>,
 
     gbuf_bgl: wgpu::BindGroupLayout,
     gbuf_pipe: wgpu::RenderPipeline,
@@ -1097,6 +1102,7 @@ impl Renderer {
             mesh_insts_buf,
             mesh_insts_cap: 1,
             mesh_insts_sorted: Vec::new(),
+            mesh_inst_order: Vec::new(),
             warned_mesh_limits: false,
             dropped_mesh_instances: 0,
             warned_mesh_drop: false,
@@ -1153,6 +1159,9 @@ impl Renderer {
             default_filtering_sampler,
             default_texture_view,
             mesh_prev_buf,
+            mesh_prev_cap: 1,
+            mesh_prev_dirty_elems: 0,
+            mesh_prev_scratch: Vec::new(),
             gbuf_bgl,
             gbuf_pipe,
             light_bgl,
@@ -2966,12 +2975,36 @@ fn pack_dynamic_lights_in_order(
 
 /// Copy `instances` into `out` in ascending cell order (stable, so same-cell order is kept),
 /// with each cell's view-model instances ([`INST_FLAG_VIEWMODEL`]) at the head of its run: the
-/// G-buffer's view-model test scans only that head. Returns whether any view model is present.
-fn sort_instances_by_cell(instances: &[GpuMeshInst], out: &mut Vec<GpuMeshInst>) -> bool {
+/// G-buffer's view-model test scans only that head. Records each sorted element's original index
+/// into `order`. Returns whether any view model is present.
+fn sort_instances_by_cell_with_order(
+    instances: &[GpuMeshInst],
+    out: &mut Vec<GpuMeshInst>,
+    order: &mut Vec<usize>,
+) -> bool {
+    order.clear();
+    order.extend(0..instances.len());
+    order.sort_by_key(|&idx| {
+        let i = &instances[idx];
+        (i.cell, i.meta[2] & INST_FLAG_VIEWMODEL == 0)
+    });
     out.clear();
-    out.extend_from_slice(instances);
-    out.sort_by_key(|i| (i.cell, i.meta[2] & INST_FLAG_VIEWMODEL == 0));
-    out.iter().any(|i| i.meta[2] & INST_FLAG_VIEWMODEL != 0)
+    out.reserve(instances.len());
+    let mut has_vm = false;
+    for &idx in order.iter() {
+        let inst = instances[idx];
+        if inst.meta[2] & INST_FLAG_VIEWMODEL != 0 {
+            has_vm = true;
+        }
+        out.push(inst);
+    }
+    has_vm
+}
+
+#[cfg(test)]
+fn sort_instances_by_cell(instances: &[GpuMeshInst], out: &mut Vec<GpuMeshInst>) -> bool {
+    let mut order = Vec::new();
+    sort_instances_by_cell_with_order(instances, out, &mut order)
 }
 
 /// CPU twin of `mesh_inst_lower_bound` in `march.wgsl` (used by tests).

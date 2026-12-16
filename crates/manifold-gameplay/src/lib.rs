@@ -709,6 +709,8 @@ pub struct ExtraMesh {
     pub highlighted: bool,
     /// Split-screen views that draw it (default every view).
     pub view_visibility: ViewVisibility,
+    /// Persistent entity key for per-object motion vectors (`0` = untracked/static, default).
+    pub motion_key: u64,
 }
 
 impl Default for ExtraMesh {
@@ -726,6 +728,7 @@ impl Default for ExtraMesh {
             anim_clip: None,
             highlighted: false,
             view_visibility: ViewVisibility::All,
+            motion_key: 0,
         }
     }
 }
@@ -4804,6 +4807,7 @@ impl GameSession {
                 tilt: e.tilt,
                 anim_time: e.anim_time,
                 highlighted: e.highlighted,
+                motion_key: e.motion_key,
                 ..Default::default()
             });
         }

@@ -125,7 +125,34 @@ fn hit_motion(h: MotionHit, primary_dir: vec3<f32>, sample_px: vec2<f32>, rw: f3
   // which the resolve pass recognises and hands to the upscaler as zero motion at depth 0.
   var mv = select(vec2<f32>(0.0, 0.0), vec2<f32>(VIEW_MODEL_MOTION), h.view_model);
   if (u.prev_up_valid.w > 0.5 && !h.view_model) {
-    let unfolded_hit = u.cam_pos_tan.xyz + primary_dir * h.t;
+    var unfolded_hit = u.cam_pos_tan.xyz + primary_dir * h.t;
+    if (h.surf == SURF_MESH) {
+      let base = h.inst * 4u;
+      if (base + 3u < arrayLength(&mesh_prev)) {
+        let prev_info = mesh_prev[base + 3u];
+        if (prev_info.x > 0.5) {
+          let inst = mesh_insts[h.inst];
+          let p_local = vec3<f32>(
+            dot(inst.c2l_row0.xyz, h.pos) + inst.c2l_row0.w,
+            dot(inst.c2l_row1.xyz, h.pos) + inst.c2l_row1.w,
+            dot(inst.c2l_row2.xyz, h.pos) + inst.c2l_row2.w,
+          );
+          let r0 = mesh_prev[base + 0u];
+          let r1 = mesh_prev[base + 1u];
+          let r2 = mesh_prev[base + 2u];
+          let prev_cell_pos = vec3<f32>(
+            dot(r0.xyz, p_local) + r0.w,
+            dot(r1.xyz, p_local) + r1.w,
+            dot(r2.xyz, p_local) + r2.w,
+          );
+          let delta_cell = prev_cell_pos - h.pos;
+          let e1 = h.chart_e1;
+          let e2 = select(vec2<f32>(-e1.y, e1.x), vec2<f32>(e1.y, -e1.x), h.chart_flip);
+          let delta_cam = vec3<f32>(dot(delta_cell.xy, e1), dot(delta_cell.xy, e2), delta_cell.z);
+          unfolded_hit = unfolded_hit + delta_cam;
+        }
+      }
+    }
     let rel = unfolded_hit - u.prev_pos_tan.xyz;
     let pz = dot(rel, u.prev_fwd_aspect.xyz);
     if (pz > 1.0e-3) {

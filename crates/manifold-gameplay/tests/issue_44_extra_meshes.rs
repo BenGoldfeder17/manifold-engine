@@ -227,3 +227,16 @@ fn not_saved_in_checkpoints() {
     s.restore_state(&state);
     assert!(s.extra_meshes.is_empty(), "a checkpoint does not bring the list back");
 }
+
+#[test]
+fn motion_key_flows_to_mesh_gpu_frame() {
+    let (mut s, cells) = session();
+    s.extra_meshes = vec![
+        ExtraMesh { motion_key: 0, ..block_at(cells[1][1]) },
+        ExtraMesh { motion_key: 12345, ..block_at(cells[2][2]) },
+    ];
+    let (frame, _) = s.build_visual_entities();
+    assert_eq!(frame.instance_motion_keys.len(), frame.instances.len());
+    assert!(frame.instance_motion_keys.contains(&0));
+    assert!(frame.instance_motion_keys.contains(&12345));
+}

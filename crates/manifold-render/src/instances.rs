@@ -4,8 +4,8 @@
 use crate::{RenderConfig, Renderer, ShadingModel};
 use manifold_assets::mesh_texture::{MeshTexClass, mesh_tex_class};
 use manifold_assets::{
-    GpuBvhNode, GpuMeshInst, GpuMeshTri, INST_CUTOUT_LEVEL_MASK, INST_CUTOUT_LEVEL_SHIFT, INST_FLAG_VIEWMODEL,
-    MAX_LEAF_TRIS, MESH_TEX_SIZE, MeshGpuFrame,
+    GpuBvhNode, GpuMeshInst, GpuMeshTri, INST_CUTOUT_LEVEL_MASK, INST_CUTOUT_LEVEL_SHIFT, INST_FLAG_SHADOW_ONLY,
+    INST_FLAG_VIEWMODEL, MAX_LEAF_TRIS, MESH_TEX_SIZE, MeshGpuFrame, invert_c2l,
 };
 use manifold_core::topo::{pass_sight, unfold_within};
 use manifold_core::view::Camera;
@@ -22,6 +22,56 @@ pub(crate) const CUTOUT_LOD_MAX_CELLS: usize = 8192;
 pub(crate) const CUTOUT_LEVEL_MAX: u32 = INST_CUTOUT_LEVEL_MASK;
 
 const CLEAR_LEVEL_MASK: u32 = !(INST_CUTOUT_LEVEL_MASK << INST_CUTOUT_LEVEL_SHIFT);
+
+/// Sentinel stored in `mesh_prev[i*4 + 3].y` (`bitcast<f32>`) when instance `i` has rigid motion
+/// only (no previous deformed triangle slice).
+pub(crate) const PREV_TRI_NONE: u32 = 0xFFFF_FFFF;
+
+#[derive(Clone, Copy)]
+struct PrevRigidPose {
+    mesh_id: u32,
+    c2l: [[f32; 4]; 3],
+    l2c: [[f32; 4]; 3],
+}
+
+enum PrevPoseSlot {
+    Single(PrevRigidPose),
+    Multi(Vec<PrevRigidPose>),
+}
+
+impl PrevPoseSlot {
+    fn push(&mut self, pose: PrevRigidPose) {
+        match self {
+            Self::Single(first) => {
+                let f = *first;
+                *self = Self::Multi(vec![f, pose]);
+            }
+            Self::Multi(list) => list.push(pose),
+        }
+    }
+
+    fn best_match(&self, mesh_id: u32, cur_l2c: &[[f32; 4]; 3]) -> Option<PrevRigidPose> {
+        match self {
+            Self::Single(p) => (p.mesh_id == mesh_id).then_some(*p),
+            Self::Multi(list) => {
+                let mut best: Option<(f32, PrevRigidPose)> = None;
+                for &p in list {
+                    if p.mesh_id != mesh_id {
+                        continue;
+                    }
+                    let dx = p.l2c[0][3] - cur_l2c[0][3];
+                    let dy = p.l2c[1][3] - cur_l2c[1][3];
+                    let dz = p.l2c[2][3] - cur_l2c[2][3];
+                    let d2 = dx * dx + dy * dy + dz * dz;
+                    if best.is_none_or(|(bd2, _)| d2 < bd2) {
+                        best = Some((d2, p));
+                    }
+                }
+                best.map(|(_, p)| p)
+            }
+        }
+    }
+}
 
 /// Inputs of the instance-preparation hook for one frame (built in `upload_frame_instances`).
 #[allow(dead_code)]
@@ -139,7 +189,7 @@ fn instance_cutout_density(frame: &MeshGpuFrame, inst: &GpuMeshInst, large_tex_s
 }
 
 /// Persistent CPU state for per-view instance preparation (cut-out mip-level density cache,
-/// scratch buffers for portal unfolding, and test override).
+/// scratch buffers for portal unfolding, previous-frame object motion history, and test override).
 #[derive(Default)]
 pub(crate) struct InstancePrep {
     density: HashMap<(u32, u32, u32), Option<f32>>,
@@ -148,9 +198,90 @@ pub(crate) struct InstancePrep {
     cell_spans: Vec<(u32, u32)>,
     inst_densities: Vec<Option<f32>>,
     last_unfold_cells: usize,
+    prev_poses: HashMap<(u64, u32), PrevPoseSlot>,
+    next_poses: HashMap<(u64, u32), PrevPoseSlot>,
 }
 
 impl InstancePrep {
+    /// Drop all retained per-object motion history (called when a frame has no mesh instances).
+    pub(crate) fn clear_motion_history(&mut self) {
+        self.prev_poses.clear();
+        self.next_poses.clear();
+    }
+
+    /// Build the `mesh_prev` storage-buffer payload (4 `vec4<f32>` per sorted instance) for
+    /// primary-ray rigid object motion and advance retained previous-frame poses. Returns `true`
+    /// when at least one instance carries a valid previous-frame pose (`out_prev` is non-empty);
+    /// returns `false` and clears `out_prev` when every instance falls back to camera motion.
+    pub(crate) fn prepare_motion(
+        &mut self,
+        sorted_insts: &[GpuMeshInst],
+        orig_order: &[usize],
+        frame: &MeshGpuFrame,
+        reset: bool,
+        out_prev: &mut Vec<[f32; 4]>,
+    ) -> bool {
+        out_prev.clear();
+        if frame.instance_motion_keys.is_empty() || sorted_insts.is_empty() {
+            self.prev_poses.clear();
+            return false;
+        }
+        debug_assert_eq!(sorted_insts.len(), orig_order.len());
+
+        let none_bits = f32::from_bits(PREV_TRI_NONE);
+        let header_len = sorted_insts.len() * 4;
+        out_prev.resize(header_len, [0.0; 4]);
+        for i in 0..sorted_insts.len() {
+            out_prev[i * 4 + 3] = [0.0, none_bits, 0.0, 0.0];
+        }
+
+        self.next_poses.clear();
+        let mut any_valid = false;
+
+        for (sorted_idx, (inst, &orig_idx)) in sorted_insts.iter().zip(orig_order.iter()).enumerate() {
+            let key = frame.instance_motion_key(orig_idx);
+            if key == 0 || (inst.meta[2] & (INST_FLAG_VIEWMODEL | INST_FLAG_SHADOW_ONLY)) != 0 {
+                continue;
+            }
+            let Some(cur_l2c) = invert_c2l(inst) else {
+                continue;
+            };
+            let cur_c2l = [inst.c2l_row0, inst.c2l_row1, inst.c2l_row2];
+            let entry = PrevRigidPose { mesh_id: inst.meta[0], c2l: cur_c2l, l2c: cur_l2c };
+            self.next_poses
+                .entry((key, inst.cell))
+                .and_modify(|slot| slot.push(entry))
+                .or_insert(PrevPoseSlot::Single(entry));
+
+            if reset {
+                continue;
+            }
+            let Some(slot) = self.prev_poses.get(&(key, inst.cell)) else {
+                continue;
+            };
+            let Some(prev) = slot.best_match(inst.meta[0], &cur_l2c) else {
+                continue;
+            };
+            if prev.c2l == cur_c2l {
+                // Stationary rigid instance: exact fallback to static camera motion (0 delta).
+                continue;
+            }
+            let base = sorted_idx * 4;
+            out_prev[base] = prev.l2c[0];
+            out_prev[base + 1] = prev.l2c[1];
+            out_prev[base + 2] = prev.l2c[2];
+            out_prev[base + 3] = [1.0, none_bits, 0.0, 0.0];
+            any_valid = true;
+        }
+
+        std::mem::swap(&mut self.prev_poses, &mut self.next_poses);
+        self.next_poses.clear();
+        if !any_valid {
+            out_prev.clear();
+        }
+        any_valid
+    }
+
     pub(crate) fn prepare(&mut self, insts: &mut [GpuMeshInst], ctx: &InstanceCtx<'_>) {
         if ctx.shading != ShadingModel::Physical {
             return;
@@ -384,5 +515,57 @@ mod tests {
         let mut prep = InstancePrep { override_level: Some(4), ..Default::default() };
         prep.prepare(&mut insts, &ctx);
         assert_eq!(bytemuck::cast_slice::<_, u8>(&insts), before.as_slice());
+    }
+
+    #[test]
+    fn rigid_motion_tracks_moves_resets_and_cell_changes() {
+        use manifold_assets::{MeshTilt, make_gpu_mesh_inst_tilted};
+
+        let make_inst = |cell: u32, pos: [f32; 3], yaw: f32| {
+            make_gpu_mesh_inst_tilted(cell, pos, yaw, MeshTilt::NONE, 1.0, false, 0, 1, 0, [-0.2; 3], [0.2; 3], 7, 0)
+        };
+
+        let mut prep = InstancePrep::default();
+        let mut out = Vec::new();
+
+        // Frame 0: initial pose (no previous history -> invalid).
+        let inst0 = make_inst(3, [0.4, 0.5, 0.0], 0.0);
+        let f0 = MeshGpuFrame { instances: vec![inst0], instance_motion_keys: vec![42], ..MeshGpuFrame::new() };
+        assert!(!prep.prepare_motion(&f0.instances, &[0], &f0, false, &mut out));
+        assert!(out.is_empty());
+
+        // Frame 1: exact same pose -> stationary shortcut, still falls back cleanly.
+        assert!(!prep.prepare_motion(&f0.instances, &[0], &f0, false, &mut out));
+        assert!(out.is_empty());
+
+        // Frame 2: translated and rotated in the same cell -> valid with frame 1's l2c.
+        let inst2 = make_inst(3, [0.6, 0.5, 0.1], 0.3);
+        let f2 = MeshGpuFrame { instances: vec![inst2], instance_motion_keys: vec![42], ..MeshGpuFrame::new() };
+        assert!(prep.prepare_motion(&f2.instances, &[0], &f2, false, &mut out));
+        assert_eq!(out.len(), 4);
+        let expect_l2c = invert_c2l(&inst0).unwrap();
+        assert_eq!(out[0], expect_l2c[0]);
+        assert_eq!(out[1], expect_l2c[1]);
+        assert_eq!(out[2], expect_l2c[2]);
+        assert_eq!(out[3][0], 1.0);
+        assert_eq!(out[3][1].to_bits(), PREV_TRI_NONE);
+
+        // Frame 3: reset = true -> invalid on this frame, but records frame 3's pose for frame 4.
+        let inst3 = make_inst(3, [0.7, 0.5, 0.1], 0.5);
+        let f3 = MeshGpuFrame { instances: vec![inst3], instance_motion_keys: vec![42], ..MeshGpuFrame::new() };
+        assert!(!prep.prepare_motion(&f3.instances, &[0], &f3, true, &mut out));
+        assert!(out.is_empty());
+
+        // Frame 4: moved again -> valid with frame 3's pose.
+        let inst4 = make_inst(3, [0.8, 0.5, 0.1], 0.6);
+        let f4 = MeshGpuFrame { instances: vec![inst4], instance_motion_keys: vec![42], ..MeshGpuFrame::new() };
+        assert!(prep.prepare_motion(&f4.instances, &[0], &f4, false, &mut out));
+        assert_eq!(out[0], invert_c2l(&inst3).unwrap()[0]);
+
+        // Frame 5: jumped to a different cell with no prior copy -> falls back to camera motion.
+        let inst5 = make_inst(9, [0.5, 0.5, 0.0], 0.0);
+        let f5 = MeshGpuFrame { instances: vec![inst5], instance_motion_keys: vec![42], ..MeshGpuFrame::new() };
+        assert!(!prep.prepare_motion(&f5.instances, &[0], &f5, false, &mut out));
+        assert!(out.is_empty());
     }
 }
