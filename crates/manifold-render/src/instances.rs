@@ -4,8 +4,8 @@
 use crate::{RenderConfig, Renderer, ShadingModel};
 use manifold_assets::mesh_texture::{MeshTexClass, mesh_tex_class};
 use manifold_assets::{
-    GpuBvhNode, GpuMeshInst, GpuMeshTri, INST_CUTOUT_LEVEL_MASK, INST_CUTOUT_LEVEL_SHIFT, INST_FLAG_SHADOW_ONLY,
-    INST_FLAG_VIEWMODEL, MAX_LEAF_TRIS, MESH_TEX_SIZE, MeshGpuFrame, invert_c2l,
+    DeformBvhMeta, GpuBvhNode, GpuMeshInst, GpuMeshTri, INST_CUTOUT_LEVEL_MASK, INST_CUTOUT_LEVEL_SHIFT,
+    INST_FLAG_SHADOW_ONLY, INST_FLAG_VIEWMODEL, MAX_LEAF_TRIS, MESH_TEX_SIZE, MeshGpuFrame, invert_c2l,
 };
 use manifold_core::topo::{pass_sight, unfold_within};
 use manifold_core::view::Camera;
@@ -188,6 +188,32 @@ fn instance_cutout_density(frame: &MeshGpuFrame, inst: &GpuMeshInst, large_tex_s
     cutout_texel_density(tris, large_tex_size)
 }
 
+type MeshTriGeom = [[f32; 3]; 3];
+
+struct PrevDeformMesh {
+    mesh_id: u32,
+    /// Mesh-order triangles `[v0, e1, e2]` from the previous frame.
+    tris: Vec<MeshTriGeom>,
+}
+
+/// Extract `[v0, e1, e2]` in mesh order from a posed BVH's triangle slice using `meta.order`.
+fn extract_mesh_order_tris(frame: &MeshGpuFrame, meta: &DeformBvhMeta) -> Option<Vec<MeshTriGeom>> {
+    let n = meta.tri_count as usize;
+    if n == 0 || meta.order.len() != n {
+        return None;
+    }
+    let slice = frame.tri_slice(meta.first_tri, meta.tri_count)?;
+    if meta.order.iter().any(|&orig| orig as usize >= n) {
+        return None;
+    }
+    let mut out = vec![[[0.0f32; 3]; 3]; n];
+    for (k, &orig) in meta.order.iter().enumerate() {
+        let t = &slice[k];
+        out[orig as usize] = [t.v0, t.e1, t.e2];
+    }
+    Some(out)
+}
+
 /// Persistent CPU state for per-view instance preparation (cut-out mip-level density cache,
 /// scratch buffers for portal unfolding, previous-frame object motion history, and test override).
 #[derive(Default)]
@@ -200,6 +226,8 @@ pub(crate) struct InstancePrep {
     last_unfold_cells: usize,
     prev_poses: HashMap<(u64, u32), PrevPoseSlot>,
     next_poses: HashMap<(u64, u32), PrevPoseSlot>,
+    prev_deform: HashMap<u64, PrevDeformMesh>,
+    next_deform: HashMap<u64, PrevDeformMesh>,
 }
 
 impl InstancePrep {
@@ -207,35 +235,60 @@ impl InstancePrep {
     pub(crate) fn clear_motion_history(&mut self) {
         self.prev_poses.clear();
         self.next_poses.clear();
+        self.prev_deform.clear();
+        self.next_deform.clear();
     }
 
-    /// Build the `mesh_prev` storage-buffer payload (4 `vec4<f32>` per sorted instance) for
-    /// primary-ray rigid object motion and advance retained previous-frame poses. Returns `true`
-    /// when at least one instance carries a valid previous-frame pose (`out_prev` is non-empty);
-    /// returns `false` and clears `out_prev` when every instance falls back to camera motion.
+    /// Build the `mesh_prev` storage-buffer payload (4 `vec4<f32>` per sorted instance, followed
+    /// by previous-frame deformed `(v0, e1, e2)` triples of 3 `vec4<f32>` per triangle for
+    /// tracked deforming meshes) and advance retained previous-frame poses and deformed geometry.
+    /// Returns `true` when at least one instance carries a valid previous-frame pose (`out_prev`
+    /// is non-empty); returns `false` and clears `out_prev` when every instance falls back to
+    /// camera motion.
     pub(crate) fn prepare_motion(
         &mut self,
         sorted_insts: &[GpuMeshInst],
         orig_order: &[usize],
         frame: &MeshGpuFrame,
         reset: bool,
+        max_prev_vec4s: usize,
         out_prev: &mut Vec<[f32; 4]>,
     ) -> bool {
         out_prev.clear();
         if frame.instance_motion_keys.is_empty() || sorted_insts.is_empty() {
             self.prev_poses.clear();
+            self.prev_deform.clear();
             return false;
         }
         debug_assert_eq!(sorted_insts.len(), orig_order.len());
 
+        let header_len = sorted_insts.len().saturating_mul(4);
+        if header_len > max_prev_vec4s {
+            self.prev_poses.clear();
+            self.prev_deform.clear();
+            return false;
+        }
+
         let none_bits = f32::from_bits(PREV_TRI_NONE);
-        let header_len = sorted_insts.len() * 4;
         out_prev.resize(header_len, [0.0; 4]);
         for i in 0..sorted_insts.len() {
             out_prev[i * 4 + 3] = [0.0, none_bits, 0.0, 0.0];
         }
 
+        // Map `first_tri -> index` in `frame.deform_bvhs` and lazily extract mesh-order triangles.
+        let mut deform_by_first: HashMap<u32, usize> = HashMap::new();
+        let mut cur_deform_cache: Vec<Option<Option<Vec<MeshTriGeom>>>> = Vec::new();
+        if !frame.deform_bvhs.is_empty() {
+            deform_by_first.reserve(frame.deform_bvhs.len());
+            for (idx, meta) in frame.deform_bvhs.iter().enumerate() {
+                deform_by_first.insert(meta.first_tri, idx);
+            }
+            cur_deform_cache.resize_with(frame.deform_bvhs.len(), || None);
+        }
+        let mut uploaded_deform_base: HashMap<(u64, u32), u32> = HashMap::new();
+
         self.next_poses.clear();
+        self.next_deform.clear();
         let mut any_valid = false;
 
         for (sorted_idx, (inst, &orig_idx)) in sorted_insts.iter().zip(orig_order.iter()).enumerate() {
@@ -253,6 +306,17 @@ impl InstancePrep {
                 .and_modify(|slot| slot.push(entry))
                 .or_insert(PrevPoseSlot::Single(entry));
 
+            let deform_idx = deform_by_first.get(&inst.meta[3]).copied();
+            if let Some(d_idx) = deform_idx {
+                let meta = &frame.deform_bvhs[d_idx];
+                let cur_tris_opt = cur_deform_cache[d_idx].get_or_insert_with(|| extract_mesh_order_tris(frame, meta));
+                if let Some(cur_tris) = cur_tris_opt.as_ref()
+                    && !self.next_deform.contains_key(&key)
+                {
+                    self.next_deform.insert(key, PrevDeformMesh { mesh_id: inst.meta[0], tris: cur_tris.clone() });
+                }
+            }
+
             if reset {
                 continue;
             }
@@ -262,20 +326,56 @@ impl InstancePrep {
             let Some(prev) = slot.best_match(inst.meta[0], &cur_l2c) else {
                 continue;
             };
-            if prev.c2l == cur_c2l {
-                // Stationary rigid instance: exact fallback to static camera motion (0 delta).
+            let rigid_changed = prev.c2l != cur_c2l;
+
+            let mut deform_changed = false;
+            let mut prev_tri_base = PREV_TRI_NONE;
+            if let Some(d_idx) = deform_idx {
+                let meta = &frame.deform_bvhs[d_idx];
+                if let Some(prev_def) = self.prev_deform.get(&key)
+                    && prev_def.mesh_id == inst.meta[0]
+                    && prev_def.tris.len() == meta.tri_count as usize
+                    && let Some(Some(Some(cur_tris))) = cur_deform_cache.get(d_idx)
+                    && prev_def.tris != *cur_tris
+                {
+                    deform_changed = true;
+                    if let Some(&existing_base) = uploaded_deform_base.get(&(key, meta.first_tri)) {
+                        prev_tri_base = existing_base;
+                    } else {
+                        let need = meta.tri_count as usize * 3;
+                        if out_prev.len().saturating_add(need) <= max_prev_vec4s
+                            && let Ok(base_vec4) = u32::try_from(out_prev.len())
+                        {
+                            out_prev.reserve(need);
+                            for &orig in &meta.order {
+                                let [v0, e1, e2] = prev_def.tris[orig as usize];
+                                out_prev.push([v0[0], v0[1], v0[2], 0.0]);
+                                out_prev.push([e1[0], e1[1], e1[2], 0.0]);
+                                out_prev.push([e2[0], e2[1], e2[2], 0.0]);
+                            }
+                            uploaded_deform_base.insert((key, meta.first_tri), base_vec4);
+                            prev_tri_base = base_vec4;
+                        }
+                    }
+                }
+            }
+
+            if !rigid_changed && !deform_changed {
+                // Stationary and un-deformed: exact fallback to static camera motion (0 delta).
                 continue;
             }
             let base = sorted_idx * 4;
             out_prev[base] = prev.l2c[0];
             out_prev[base + 1] = prev.l2c[1];
             out_prev[base + 2] = prev.l2c[2];
-            out_prev[base + 3] = [1.0, none_bits, 0.0, 0.0];
+            out_prev[base + 3] = [1.0, f32::from_bits(prev_tri_base), 0.0, 0.0];
             any_valid = true;
         }
 
         std::mem::swap(&mut self.prev_poses, &mut self.next_poses);
         self.next_poses.clear();
+        std::mem::swap(&mut self.prev_deform, &mut self.next_deform);
+        self.next_deform.clear();
         if !any_valid {
             out_prev.clear();
         }
@@ -531,17 +631,17 @@ mod tests {
         // Frame 0: initial pose (no previous history -> invalid).
         let inst0 = make_inst(3, [0.4, 0.5, 0.0], 0.0);
         let f0 = MeshGpuFrame { instances: vec![inst0], instance_motion_keys: vec![42], ..MeshGpuFrame::new() };
-        assert!(!prep.prepare_motion(&f0.instances, &[0], &f0, false, &mut out));
+        assert!(!prep.prepare_motion(&f0.instances, &[0], &f0, false, 4096, &mut out));
         assert!(out.is_empty());
 
         // Frame 1: exact same pose -> stationary shortcut, still falls back cleanly.
-        assert!(!prep.prepare_motion(&f0.instances, &[0], &f0, false, &mut out));
+        assert!(!prep.prepare_motion(&f0.instances, &[0], &f0, false, 4096, &mut out));
         assert!(out.is_empty());
 
         // Frame 2: translated and rotated in the same cell -> valid with frame 1's l2c.
         let inst2 = make_inst(3, [0.6, 0.5, 0.1], 0.3);
         let f2 = MeshGpuFrame { instances: vec![inst2], instance_motion_keys: vec![42], ..MeshGpuFrame::new() };
-        assert!(prep.prepare_motion(&f2.instances, &[0], &f2, false, &mut out));
+        assert!(prep.prepare_motion(&f2.instances, &[0], &f2, false, 4096, &mut out));
         assert_eq!(out.len(), 4);
         let expect_l2c = invert_c2l(&inst0).unwrap();
         assert_eq!(out[0], expect_l2c[0]);
@@ -553,19 +653,96 @@ mod tests {
         // Frame 3: reset = true -> invalid on this frame, but records frame 3's pose for frame 4.
         let inst3 = make_inst(3, [0.7, 0.5, 0.1], 0.5);
         let f3 = MeshGpuFrame { instances: vec![inst3], instance_motion_keys: vec![42], ..MeshGpuFrame::new() };
-        assert!(!prep.prepare_motion(&f3.instances, &[0], &f3, true, &mut out));
+        assert!(!prep.prepare_motion(&f3.instances, &[0], &f3, true, 4096, &mut out));
         assert!(out.is_empty());
 
         // Frame 4: moved again -> valid with frame 3's pose.
         let inst4 = make_inst(3, [0.8, 0.5, 0.1], 0.6);
         let f4 = MeshGpuFrame { instances: vec![inst4], instance_motion_keys: vec![42], ..MeshGpuFrame::new() };
-        assert!(prep.prepare_motion(&f4.instances, &[0], &f4, false, &mut out));
+        assert!(prep.prepare_motion(&f4.instances, &[0], &f4, false, 4096, &mut out));
         assert_eq!(out[0], invert_c2l(&inst3).unwrap()[0]);
 
         // Frame 5: jumped to a different cell with no prior copy -> falls back to camera motion.
         let inst5 = make_inst(9, [0.5, 0.5, 0.0], 0.0);
         let f5 = MeshGpuFrame { instances: vec![inst5], instance_motion_keys: vec![42], ..MeshGpuFrame::new() };
-        assert!(!prep.prepare_motion(&f5.instances, &[0], &f5, false, &mut out));
+        assert!(!prep.prepare_motion(&f5.instances, &[0], &f5, false, 4096, &mut out));
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn deforming_motion_realigns_triangles_across_bvh_reorders_and_dedups_copies() {
+        use manifold_assets::{MeshTilt, make_gpu_mesh_inst_tilted};
+
+        let tri_at = |v0: [f32; 3], e1: [f32; 3], e2: [f32; 3]| GpuMeshTri {
+            v0,
+            tex_layer: NO_MESH_TEX,
+            e1,
+            rgba: 0xFFFF_FFFF,
+            e2,
+            rough_emit: 0,
+            normals: [0; 3],
+            material: 0,
+            uv01: [0.0; 4],
+            uv2: [0.0; 4],
+        };
+        let inst_in = |cell: u32| {
+            make_gpu_mesh_inst_tilted(
+                cell,
+                [0.5, 0.5, 0.0],
+                0.0,
+                MeshTilt::NONE,
+                1.0,
+                false,
+                0,
+                1,
+                0,
+                [-0.5; 3],
+                [0.5; 3],
+                3,
+                0,
+            )
+        };
+
+        // Frame 0: two triangles in BVH order [mesh_tri 0, mesh_tri 1], two portal copies (cells 1 and 2).
+        let t0_a = tri_at([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        let t0_b = tri_at([0.0, 0.0, 1.0], [0.5, 0.0, 0.0], [0.0, 0.5, 0.0]);
+        let f0 = MeshGpuFrame {
+            tris: vec![t0_a, t0_b],
+            instances: vec![inst_in(1), inst_in(2)],
+            instance_motion_keys: vec![99, 99],
+            deform_bvhs: vec![DeformBvhMeta { first_tri: 0, tri_count: 2, order: vec![0, 1] }],
+            ..MeshGpuFrame::new()
+        };
+
+        let mut prep = InstancePrep::default();
+        let mut out = Vec::new();
+        assert!(!prep.prepare_motion(&f0.instances, &[0, 1], &f0, false, 4096, &mut out));
+
+        // Frame 1: vertices deformed AND SAH rebuild swapped BVH order to [mesh_tri 1, mesh_tri 0]!
+        let t1_b = tri_at([0.0, 0.0, 1.2], [0.5, 0.0, 0.0], [0.0, 0.5, 0.0]);
+        let t1_a = tri_at([0.1, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        let f1 = MeshGpuFrame {
+            tris: vec![t1_b, t1_a],
+            instances: vec![inst_in(1), inst_in(2)],
+            instance_motion_keys: vec![99, 99],
+            deform_bvhs: vec![DeformBvhMeta { first_tri: 0, tri_count: 2, order: vec![1, 0] }],
+            ..MeshGpuFrame::new()
+        };
+        assert!(prep.prepare_motion(&f1.instances, &[0, 1], &f1, false, 4096, &mut out));
+
+        // Header = 2 instances * 4 = 8 vec4s; tail = 2 tris * 3 = 6 vec4s (deduplicated across both copies!).
+        assert_eq!(out.len(), 8 + 6);
+        assert_eq!(out[3][0], 1.0);
+        assert_eq!(out[7][0], 1.0);
+        assert_eq!(out[3][1].to_bits(), 8);
+        assert_eq!(out[7][1].to_bits(), 8);
+        // BVH slot 0 on frame 1 is mesh_tri 1 -> must hold frame 0's `t0_b`.
+        assert_eq!(out[8], [0.0, 0.0, 1.0, 0.0]);
+        assert_eq!(out[9], [0.5, 0.0, 0.0, 0.0]);
+        assert_eq!(out[10], [0.0, 0.5, 0.0, 0.0]);
+        // BVH slot 1 on frame 1 is mesh_tri 0 -> must hold frame 0's `t0_a`.
+        assert_eq!(out[11], [0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(out[12], [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(out[13], [0.0, 1.0, 0.0, 0.0]);
     }
 }

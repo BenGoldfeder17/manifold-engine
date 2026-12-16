@@ -132,18 +132,31 @@ fn hit_motion(h: MotionHit, primary_dir: vec3<f32>, sample_px: vec2<f32>, rw: f3
         let prev_info = mesh_prev[base + 3u];
         if (prev_info.x > 0.5) {
           let inst = mesh_insts[h.inst];
-          let p_local = vec3<f32>(
+          var p_prev_local = vec3<f32>(
             dot(inst.c2l_row0.xyz, h.pos) + inst.c2l_row0.w,
             dot(inst.c2l_row1.xyz, h.pos) + inst.c2l_row1.w,
             dot(inst.c2l_row2.xyz, h.pos) + inst.c2l_row2.w,
           );
+          let tri_base = bitcast<u32>(prev_info.y);
+          if (tri_base != 0xFFFFFFFFu && (tri_base & 0x7F800000u) != 0x7F800000u) {
+            let prev_off = tri_base + h.tri * 3u;
+            let cur_tri_idx = inst.inst_info.w + h.tri;
+            if (prev_off + 2u < arrayLength(&mesh_prev) && cur_tri_idx < arrayLength(&mesh_tris)) {
+              let tri = mesh_tris[cur_tri_idx];
+              let bary = mesh_tri_bary(tri, p_prev_local);
+              let pv0 = mesh_prev[prev_off].xyz;
+              let pe1 = mesh_prev[prev_off + 1u].xyz;
+              let pe2 = mesh_prev[prev_off + 2u].xyz;
+              p_prev_local = pv0 + pe1 * bary.x + pe2 * bary.y;
+            }
+          }
           let r0 = mesh_prev[base + 0u];
           let r1 = mesh_prev[base + 1u];
           let r2 = mesh_prev[base + 2u];
           let prev_cell_pos = vec3<f32>(
-            dot(r0.xyz, p_local) + r0.w,
-            dot(r1.xyz, p_local) + r1.w,
-            dot(r2.xyz, p_local) + r2.w,
+            dot(r0.xyz, p_prev_local) + r0.w,
+            dot(r1.xyz, p_prev_local) + r1.w,
+            dot(r2.xyz, p_prev_local) + r2.w,
           );
           let delta_cell = prev_cell_pos - h.pos;
           let e1 = h.chart_e1;

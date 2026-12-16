@@ -292,6 +292,20 @@ pub struct GpuMeshInst {
     pub meta: [u32; 4],
 }
 
+/// Triangle count and BVH-to-mesh permutation for one dynamic-tail posed BVH referenced by a
+/// tracked (`motion_key != 0`) placement. Allows the renderer to align previous-frame deformed
+/// triangles with the current frame's BVH triangle order even across SAH topology rebuilds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeformBvhMeta {
+    /// Frame-global index of the BVH's first triangle (`GpuMeshInst::meta[3]`).
+    pub first_tri: u32,
+    /// Number of triangles in this posed BVH.
+    pub tri_count: u32,
+    /// For each BVH-order triangle `k` in `0..tri_count`, its original mesh-order triangle index
+    /// (`BuiltBvh::order[k]`).
+    pub order: Vec<u32>,
+}
+
 /// Per-frame GPU upload bundle containing all active BVH nodes, triangles, and cell-local instances.
 ///
 /// Frames produced by [`crate::AssetRegistry::build_gpu_frame_with_clips`] store static meshes once
@@ -315,6 +329,9 @@ pub struct MeshGpuFrame {
     /// Per-instance persistent motion key parallel to `instances` (`0` = untracked/static).
     /// Empty when no instance in this frame carries a non-zero motion key.
     pub instance_motion_keys: Vec<u64>,
+    /// Triangle-order metadata for dynamic-tail posed BVHs referenced by tracked
+    /// (`motion_key != 0`) animated/skinned placements. Empty when none exist.
+    pub deform_bvhs: Vec<DeformBvhMeta>,
 }
 
 impl MeshGpuFrame {
@@ -443,6 +460,7 @@ impl MeshGpuFrame {
             instances: self.instances.clone(),
             pool: None,
             instance_motion_keys: self.instance_motion_keys.clone(),
+            deform_bvhs: self.deform_bvhs.clone(),
         }
     }
 
@@ -567,6 +585,10 @@ impl MeshGpuFrame {
         self.instances.truncate(max_instances);
         if !self.instance_motion_keys.is_empty() {
             self.instance_motion_keys.truncate(self.instances.len());
+        }
+        if !self.deform_bvhs.is_empty() {
+            let cur_tris = self.tri_count();
+            self.deform_bvhs.retain(|d| (d.first_tri as usize).saturating_add(d.tri_count as usize) <= cur_tris);
         }
         before - self.instances.len()
     }

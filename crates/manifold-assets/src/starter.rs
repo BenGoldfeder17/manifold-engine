@@ -2026,6 +2026,7 @@ impl AssetRegistry {
         }
         let mut jobs: Vec<PoseJob> = Vec::new();
         let mut planned: std::collections::HashSet<(usize, u32, u32)> = std::collections::HashSet::new();
+        let mut tracked_pose_keys: std::collections::HashSet<(usize, u32, u32)> = std::collections::HashSet::new();
         for (i, p) in placements.iter().enumerate() {
             if !p.view_model && !p.ray_mask.any() {
                 continue;
@@ -2043,6 +2044,9 @@ impl AssetRegistry {
             let clip = clips.get(i).copied().unwrap_or(0);
             let (key_clip, key_time) = asset.pose_key(clip, p.anim_time);
             let key = (idx, key_clip, key_time);
+            if !p.view_model && p.motion_key != 0 && asset.is_animated() {
+                tracked_pose_keys.insert(key);
+            }
             if planned.insert(key) {
                 jobs.push(PoseJob { mesh: idx, clip, time: p.anim_time, key, tkey: (idx, key_clip), rebuild: false });
             }
@@ -2163,6 +2167,13 @@ impl AssetRegistry {
                 crate::gltf_mesh::PoseKind::Rebuilt => stats.poses_rebuilt += 1,
             }
             posed.insert(job.key, PosedSpan { root, count, first_tri, aabb_min: bvh.aabb_min, aabb_max: bvh.aabb_max });
+            if tracked_pose_keys.contains(&job.key) && !bvh.tris.is_empty() && bvh.order.len() == bvh.tris.len() {
+                frame.deform_bvhs.push(crate::DeformBvhMeta {
+                    first_tri,
+                    tri_count: bvh.tris.len() as u32,
+                    order: bvh.order.clone(),
+                });
+            }
             if self.meshes[job.mesh].is_skinned() {
                 if kind == crate::gltf_mesh::PoseKind::Rebuilt && adopted.insert(job.tkey) {
                     state.topologies.insert(

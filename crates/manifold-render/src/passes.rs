@@ -381,15 +381,16 @@ impl Renderer {
         };
         self.instances.prepare(&mut self.mesh_insts_sorted, &inst_ctx);
         let reset_motion = scene.reset_history || self.prev_camera.is_none();
+        let max_prev = storage_max_elems::<[f32; 4]>(device);
         let any_prev = self.instances.prepare_motion(
             &self.mesh_insts_sorted,
             &self.mesh_inst_order,
             frame,
             reset_motion,
+            max_prev,
             &mut self.mesh_prev_scratch,
         );
         if any_prev {
-            let max_prev = storage_max_elems::<[f32; 4]>(device);
             let old_cap = self.mesh_prev_cap;
             upload_dynamic_storage(
                 device,
