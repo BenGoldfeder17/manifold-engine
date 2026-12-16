@@ -17,15 +17,17 @@ use super::sampling::{
 };
 use super::scene::{
     BsdfModel, REF_ARRIVAL_TOLERANCE, REF_MAX_GLASS_CROSSINGS, REF_MAX_LIGHT_IMAGES_PER_VERTEX, REF_RAY_OFFSET,
-    RefCellOverride, RefConstMaterial, RefScene, luminance,
+    RefCellOverride, RefCellWorldUv, RefConstMaterial, RefScene, luminance,
 };
 use super::textures::{self, Encoding, green_axis, sample_bilinear};
 use super::trace::{HitKind, Prepared, RayKind, TraceHit, trace, trace_view_model};
-use manifold_assets::math::{srgb_to_linear, unpack_rgba8, unpack_rough_emit, unpack_tri_material};
+use super::translate::wgsl_hash_f32;
+use manifold_assets::math::{oct_decode_snorm16, srgb_to_linear, unpack_rgba8, unpack_rough_emit, unpack_tri_material};
+use manifold_assets::tangents::unpack_tri_tangents;
 use manifold_assets::{
-    GpuMeshInst, GpuMeshMaterial, GpuMeshTri, MESH_MAT_NORMAL_GREEN_DOWN, MESH_MAT_THIN, MESH_MAT_TRANSLUCENCY_SHIFT,
-    MESH_MAT_TRANSLUCENT_FOLIAGE, MESH_MAT_TRANSMISSION_SHIFT, MESH_MAT_TRANSMISSIVE, NO_MESH_TEX, TRI_MATERIAL_MASK,
-    TRI_MATERIAL_SHIFT,
+    GpuMeshInst, GpuMeshMaterial, GpuMeshTri, INST_FLAG_SAMPLED_EMITTER, MESH_MAT_NORMAL_GREEN_DOWN, MESH_MAT_THIN,
+    MESH_MAT_TRANSLUCENCY_SHIFT, MESH_MAT_TRANSLUCENT_FOLIAGE, MESH_MAT_TRANSMISSION_SHIFT, MESH_MAT_TRANSMISSIVE,
+    NO_MESH_TEX, TRI_MATERIAL_MASK, TRI_MATERIAL_SHIFT,
 };
 use manifold_core::gpu::unpack_floor_blend_t;
 use manifold_core::march::Surf;
@@ -204,37 +206,121 @@ fn apply_tangent_normal(
     if dot3(mapped, ng) > 0.0 { mapped } else { n_base }
 }
 
+fn world_vnoise(w: [f32; 2], spacing: f32, seed: u32) -> f32 {
+    let mask = ((256.0 / spacing) as u32).saturating_sub(1);
+    let sx = w[0] / spacing;
+    let sy = w[1] / spacing;
+    let ix = sx.floor();
+    let iy = sy.floor();
+    let fx = sx - ix;
+    let fy = sy - iy;
+    let ax = fx * fx * (3.0 - 2.0 * fx);
+    let ay = fy * fy * (3.0 - 2.0 * fy);
+    let x0 = (ix as i32 as u32) & mask;
+    let x1 = x0.wrapping_add(1) & mask;
+    let y0 = (iy as i32 as u32) & mask;
+    let y1 = y0.wrapping_add(1) & mask;
+    let v00 = wgsl_hash_f32(x0.wrapping_add(y0.wrapping_mul(1031)), seed);
+    let v10 = wgsl_hash_f32(x1.wrapping_add(y0.wrapping_mul(1031)), seed);
+    let v01 = wgsl_hash_f32(x0.wrapping_add(y1.wrapping_mul(1031)), seed);
+    let v11 = wgsl_hash_f32(x1.wrapping_add(y1.wrapping_mul(1031)), seed);
+    let top = v00 + (v10 - v00) * ax;
+    let bot = v01 + (v11 - v01) * ax;
+    top + (bot - top) * ay
+}
+
+fn world_macro_noise(w: [f32; 2], seed: u32) -> f32 {
+    0.6 * world_vnoise(w, 32.0, seed) + 0.4 * world_vnoise(w, 8.0, seed ^ 0x9E37) - 0.5
+}
+
+fn slot_upright_signs(surf: Surf, ng: [f32; 3], upright: bool) -> [f32; 2] {
+    if !upright {
+        return [1.0, 1.0];
+    }
+    match surf {
+        Surf::Floor => [1.0, -1.0],
+        Surf::Ceil => [-1.0, -1.0],
+        Surf::Pillar | Surf::Prop => {
+            let flip_u = if ng[0].abs() > 0.5 { ng[0] < 0.0 } else { ng[1] > 0.0 };
+            [if flip_u { -1.0 } else { 1.0 }, -1.0]
+        }
+        _ => [-1.0, -1.0],
+    }
+}
+
 fn eval_cell_override(
     ov: &RefCellOverride<'_>,
+    wuv: RefCellWorldUv,
     cell: &Cell,
     surf: Surf,
     index: u8,
     pos: [f32; 3],
     ng: [f32; 3],
 ) -> RefSurfacePoint {
-    let ([u, v], dp_du, mut dp_dv) = cell_surface_uv_and_basis(cell, surf, index, pos, ng);
-    let mut ou = u / ov.scale;
-    ou -= ou.floor();
-    let mut ov_v = v / ov.scale;
-    ov_v -= ov_v.floor();
-    if ov.upright {
-        ov_v = 1.0 - ov_v;
-        dp_dv = [-dp_dv[0], -dp_dv[1], -dp_dv[2]];
-    }
-    let uv = [ou, ov_v];
-    let alb = sample_bilinear(ov.albedo, ov.side, uv, Encoding::Srgb);
+    let ([u, v], mut dp_du, mut dp_dv) = cell_surface_uv_and_basis(cell, surf, index, pos, ng);
+    let (uv, world_coords) = if wuv.world_uv_scale > 0.0 {
+        let w = match surf {
+            Surf::Floor | Surf::Ceil => {
+                let m = cell.uv_origin.matrix();
+                // Inverse of orthogonal D4 matrix `m` is its transpose.
+                let g = if surf == Surf::Floor { [cell.floor.gx, cell.floor.gy] } else { [cell.ceil.gx, cell.ceil.gy] };
+                let du_xy = [m[0][0], m[0][1]];
+                let dv_xy = [m[1][0], m[1][1]];
+                dp_du = [du_xy[0], du_xy[1], g[0] * du_xy[0] + g[1] * du_xy[1]];
+                dp_dv = [dv_xy[0], dv_xy[1], g[0] * dv_xy[0] + g[1] * dv_xy[1]];
+                cell.uv_origin.apply([pos[0], pos[1]])
+            }
+            Surf::Wall | Surf::ExitPanel | Surf::Riser | Surf::Soffit => {
+                let e = index.min(3);
+                let m = cell.uv_origin.matrix();
+                let et = EDGE_T[e as usize];
+                let et_uv = [m[0][0] * et[0] + m[0][1] * et[1], m[1][0] * et[0] + m[1][1] * et[1]];
+                let wxy = cell.uv_origin.apply([pos[0], pos[1]]);
+                dp_du = [et[0], et[1], 0.0];
+                dp_dv = [0.0, 0.0, 1.0];
+                [wxy[0] * et_uv[0] + wxy[1] * et_uv[1], pos[2]]
+            }
+            _ => [u, v],
+        };
+        let sg = slot_upright_signs(surf, ng, ov.upright);
+        dp_du = [dp_du[0] * sg[0], dp_du[1] * sg[0], dp_du[2] * sg[0]];
+        dp_dv = [dp_dv[0] * sg[1], dp_dv[1] * sg[1], dp_dv[2] * sg[1]];
+        let sc = ov.scale.max(1.0e-3);
+        let ou = (w[0] * sg[0]) / sc;
+        let ov_v = (w[1] * sg[1]) / sc;
+        ([ou - ou.floor(), ov_v - ov_v.floor()], Some(w))
+    } else {
+        let mut ou = u / ov.scale;
+        ou -= ou.floor();
+        let mut ov_v = v / ov.scale;
+        ov_v -= ov_v.floor();
+        if ov.upright {
+            ov_v = 1.0 - ov_v;
+            dp_dv = [-dp_dv[0], -dp_dv[1], -dp_dv[2]];
+        }
+        ([ou, ov_v], None)
+    };
     let orm = sample_bilinear(ov.orm, ov.side, uv, Encoding::Linear);
     let ntex = sample_bilinear(ov.normal, ov.side, uv, Encoding::Linear);
     let n_ts = [ntex[0] * 2.0 - 1.0, ntex[1] * 2.0 - 1.0, ntex[2] * 2.0 - 1.0];
     let ns = apply_tangent_normal(ng, ng, dp_du, dp_dv, n_ts, ov.normal_y_down);
     let em_mask = orm[3];
+    let (base, roughness) = if let (Some(w), true) = (world_coords, wuv.macro_strength > 0.0) {
+        let alb_srgb = sample_bilinear(ov.albedo, ov.side, uv, Encoding::Linear);
+        let mul = 1.0 + wuv.macro_strength * 0.5 * world_macro_noise(w, 0x4D41);
+        let base = [
+            srgb_to_linear((alb_srgb[0] * mul).clamp(0.02, 0.98)),
+            srgb_to_linear((alb_srgb[1] * mul).clamp(0.02, 0.98)),
+            srgb_to_linear((alb_srgb[2] * mul).clamp(0.02, 0.98)),
+        ];
+        let rough = (orm[1] + wuv.macro_strength * 0.2 * world_macro_noise(w, 0x5247)).clamp(0.04, 1.0);
+        (base, rough)
+    } else {
+        let alb = sample_bilinear(ov.albedo, ov.side, uv, Encoding::Srgb);
+        ([alb[0], alb[1], alb[2]], orm[1].clamp(0.0, 1.0))
+    };
     RefSurfacePoint {
-        brdf: BrdfInput {
-            base: [alb[0], alb[1], alb[2]],
-            roughness: orm[1].clamp(0.0, 1.0),
-            metallic: orm[2].clamp(0.0, 1.0),
-            model: BsdfModel::Physical,
-        },
+        brdf: BrdfInput { base, roughness, metallic: orm[2].clamp(0.0, 1.0), model: BsdfModel::Physical },
         emission: [ov.emission[0] * em_mask, ov.emission[1] * em_mask, ov.emission[2] * em_mask],
         occlusion: orm[0].clamp(0.0, 1.0),
         ng,
@@ -258,7 +344,8 @@ fn eval_cell_material_id(
     mat_id: u8,
 ) -> RefSurfacePoint {
     if let Some(ov) = &scene.cell_overrides[mat_id as usize] {
-        return eval_cell_override(ov, cell, surf, index, pos, ng);
+        let wuv = scene.cell_world_uv.get(mat_id as usize).copied().unwrap_or_default();
+        return eval_cell_override(ov, wuv, cell, surf, index, pos, ng);
     }
     match scene.cell_materials[mat_id as usize] {
         Some(m) => surface_from_const(m, ng, ng, false),
@@ -285,7 +372,57 @@ fn sample_mesh_layer(
     }
 }
 
-fn mesh_tangent_vectors(inst: &GpuMeshInst, tri: &GpuMeshTri) -> Option<([f32; 3], [f32; 3])> {
+fn mesh_tangent_vectors(
+    inst: &GpuMeshInst,
+    tri: &GpuMeshTri,
+    bary: [f32; 2],
+    ns: [f32; 3],
+) -> Option<([f32; 3], [f32; 3])> {
+    let to_cell = |v: [f32; 3]| {
+        [
+            inst.c2l_row0[0] * v[0] + inst.c2l_row1[0] * v[1] + inst.c2l_row2[0] * v[2],
+            inst.c2l_row0[1] * v[0] + inst.c2l_row1[1] * v[1] + inst.c2l_row2[1] * v[2],
+            inst.c2l_row0[2] * v[0] + inst.c2l_row1[2] * v[1] + inst.c2l_row2[2] * v[2],
+        ]
+    };
+
+    // R52 packed per-vertex tangents in `tri.uv2[3]` (matches `light_mesh.wgsl::mesh_tangent_frame`).
+    let packed = tri.uv2[3].to_bits();
+    let n0 = oct_decode_snorm16(tri.normals[0]);
+    let n1 = oct_decode_snorm16(tri.normals[1]);
+    let n2 = oct_decode_snorm16(tri.normals[2]);
+    if let Some(([t0, t1, t2], w_sign)) = unpack_tri_tangents([n0, n1, n2], packed) {
+        let w0 = 1.0 - bary[0] - bary[1];
+        let t_local = [
+            t0[0] * w0 + t1[0] * bary[0] + t2[0] * bary[1],
+            t0[1] * w0 + t1[1] * bary[0] + t2[1] * bary[1],
+            t0[2] * w0 + t1[2] * bary[0] + t2[2] * bary[1],
+        ];
+        let t_c = to_cell(t_local);
+        let ndt = dot3(ns, t_c);
+        let t_ortho = [t_c[0] - ns[0] * ndt, t_c[1] - ns[1] * ndt, t_c[2] - ns[2] * ndt];
+        let t_len = dot3(t_ortho, t_ortho).sqrt();
+        if t_len > 1.0e-6 {
+            let t = [t_ortho[0] / t_len, t_ortho[1] / t_len, t_ortho[2] / t_len];
+            let nl = [
+                n0[0] * w0 + n1[0] * bary[0] + n2[0] * bary[1],
+                n0[1] * w0 + n1[1] * bary[0] + n2[1] * bary[1],
+                n0[2] * w0 + n1[2] * bary[0] + n2[2] * bary[1],
+            ];
+            let n_raw_c = to_cell(nl);
+            let r0 = [inst.c2l_row0[0], inst.c2l_row0[1], inst.c2l_row0[2]];
+            let r1 = [inst.c2l_row1[0], inst.c2l_row1[1], inst.c2l_row1[2]];
+            let r2 = [inst.c2l_row2[0], inst.c2l_row2[1], inst.c2l_row2[2]];
+            let det_sign = if dot3(cross3(r0, r1), r2) < 0.0 { -1.0f32 } else { 1.0f32 };
+            let face_sign = if dot3(n_raw_c, n_raw_c) > 1.0e-12 && dot3(ns, n_raw_c) < 0.0 { -1.0f32 } else { 1.0f32 };
+            // `b_gl` points to image top (`-v`); `apply_tangent_normal` expects `+v` (`-b_gl`).
+            let c = cross3(ns, t);
+            let s = -(w_sign * det_sign * face_sign);
+            let b_dpdv = [c[0] * s, c[1] * s, c[2] * s];
+            return Some((t, b_dpdv));
+        }
+    }
+
     let duv1 = [tri.uv01[2] - tri.uv01[0], tri.uv01[3] - tri.uv01[1]];
     let duv2 = [tri.uv2[0] - tri.uv01[0], tri.uv2[1] - tri.uv01[1]];
     let det = duv1[0] * duv2[1] - duv1[1] * duv2[0];
@@ -303,14 +440,7 @@ fn mesh_tangent_vectors(inst: &GpuMeshInst, tri: &GpuMeshTri) -> Option<([f32; 3
         (tri.e2[1] * duv1[0] - tri.e1[1] * duv2[0]) * inv_det,
         (tri.e2[2] * duv1[0] - tri.e1[2] * duv2[0]) * inv_det,
     ];
-    let to_cell = |v: [f32; 3]| {
-        normalize3([
-            inst.c2l_row0[0] * v[0] + inst.c2l_row1[0] * v[1] + inst.c2l_row2[0] * v[2],
-            inst.c2l_row0[1] * v[0] + inst.c2l_row1[1] * v[1] + inst.c2l_row2[1] * v[2],
-            inst.c2l_row0[2] * v[0] + inst.c2l_row1[2] * v[1] + inst.c2l_row2[2] * v[2],
-        ])
-    };
-    Some((to_cell(t_local), to_cell(b_local)))
+    Some((normalize3(to_cell(t_local)), normalize3(to_cell(b_local))))
 }
 
 /// Resolve material, normals, occlusion, glass/translucency, and emission for any surface hit.
@@ -411,7 +541,7 @@ pub(crate) fn build_surface_point(p: &Prepared<'_>, hit: &TraceHit, view_dir: [f
 
                 let mut ns = ns_interp;
                 if let Some(ntex) = sample_mesh_layer(scene, m.layers[1], uv, Encoding::Linear, &mut missing_layers)
-                    && let Some((t_c, b_c)) = mesh_tangent_vectors(inst, tri)
+                    && let Some((t_c, b_c)) = mesh_tangent_vectors(inst, tri, bary, ns_interp)
                 {
                     let n_scale = m.emissive[3];
                     let n_ts = [
@@ -562,8 +692,17 @@ fn trace_shadow_transmittance(
                 }
                 return None;
             }
-            (_, HitKind::Mesh { tri: tri_idx, bary, .. }) => {
+            (_, HitKind::Mesh { inst: inst_idx, tri: tri_idx, bary }) => {
                 let meshes = scene.meshes?;
+                // Match GPU sampled-emitter shadow backoff (`0.025` cells in `light_phys_jobs.wgsl`)
+                // so a fitted area light extracted from an emissive mesh does not self-shadow at its rim.
+                if scene.exclude_sampled_emitter_emission
+                    && matches!(target, ShadowTarget::Point { .. })
+                    && (meshes.instances[inst_idx as usize].meta[2] & INST_FLAG_SAMPLED_EMITTER) != 0
+                    && (remaining - sh.t) <= 0.025
+                {
+                    return Some(tp);
+                }
                 let tri = meshes.tri(tri_idx)?;
                 let mat_id = ((tri.material >> TRI_MATERIAL_SHIFT) & TRI_MATERIAL_MASK) as usize;
                 if mat_id == 0 || mat_id >= scene.mesh_materials.len() {
@@ -706,7 +845,7 @@ pub(crate) fn trace_pixel_aov(p: &Prepared<'_>, cam: &RefCamera, px: u32, py: u3
         d,
         Xf::IDENTITY,
         cfg.primary_range,
-        RayKind::Camera,
+        RayKind::CameraAov,
         cfg.max_portal_steps,
     );
 
@@ -952,7 +1091,22 @@ pub(crate) fn trace_sample(
         }
 
         let v = [-hit.dir[0], -hit.dir[1], -hit.dir[2]];
-        let sp = build_surface_point(p, &hit, v);
+        let mut sp = build_surface_point(p, &hit, v);
+        // Single-counting parity with GPU physical mode: non-delta secondary bounces exclude
+        // surface emission on explicitly sampled emitters (`INST_FLAG_SAMPLED_EMITTER` meshes
+        // and lit ceiling panels) already accounted for via NEE in `scene.lights`.
+        if scene.exclude_sampled_emitter_emission && !prev_is_camera && !prev_is_delta {
+            let is_sampled_emitter = match hit.kind {
+                HitKind::Mesh { inst, .. } => {
+                    scene.meshes.is_some_and(|m| (m.instances[inst as usize].meta[2] & INST_FLAG_SAMPLED_EMITTER) != 0)
+                }
+                HitKind::Cell { surf: Surf::Ceil, .. } => scene.world.cell(hit.cell).light.lit(),
+                _ => false,
+            };
+            if is_sampled_emitter {
+                sp.emission = [0.0; 3];
+            }
+        }
         if sp.unsupported {
             stats.unsupported_hits += 1;
         }

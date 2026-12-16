@@ -2,10 +2,15 @@
 
 use super::translate::RefPose;
 use crate::env::F16_SAFE_MAX;
+use crate::env_map::PreparedEnvironment;
+use crate::environment::SkyFrameInfo;
+use crate::light_profiles::LightProfile;
 use crate::{
-    DEFAULT_PHYSICAL_EV100, DebugView, FlashlightState, FrameScene, GBufferReadback, GpuContext, RayQuality,
+    DEFAULT_PHYSICAL_EV100, DebugView, Denoise, FlashlightState, FrameScene, GBufferReadback, GpuContext, RayQuality,
     RenderConfig, Renderer, ShadingModel, UpscaleMode, ev100_to_exposure, test_support,
 };
+use manifold_core::world::HeightFog;
+use std::sync::Arc;
 
 /// Configuration for [`render_gpu_linear`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -18,11 +23,19 @@ pub struct GpuCompareConfig {
     pub ev100: f32,
     /// Number of frames to render (`>= 1`, `64` by default for temporal warm-up).
     pub frames: u32,
+    /// Denoiser mode (`Denoise::Filtered` by default; `Denoise::Raw` skips temporal/spatial filtering).
+    pub denoise: Denoise,
 }
 
 impl Default for GpuCompareConfig {
     fn default() -> Self {
-        Self { size: (1280, 720), quality: RayQuality::High, ev100: DEFAULT_PHYSICAL_EV100, frames: 64 }
+        Self {
+            size: (1280, 720),
+            quality: RayQuality::High,
+            ev100: DEFAULT_PHYSICAL_EV100,
+            frames: 64,
+            denoise: Denoise::Filtered,
+        }
     }
 }
 
@@ -41,6 +54,8 @@ pub struct GpuLinear {
     pub pre_exposure: f32,
     /// Number of dynamic lights dropped by the GPU light table on the last frame.
     pub dropped_dynamic_lights: usize,
+    /// GPU sky and sun parameters written on the last physical frame (`Renderer::last_sky_frame()`).
+    pub sky_frame: Option<SkyFrameInfo>,
 }
 
 /// Physical pre-exposure factor `P = 1 / (1.2 * 2^ev100)`.
@@ -49,9 +64,22 @@ pub fn pre_exposure(ev100: f32) -> f32 {
     ev100_to_exposure(ev100)
 }
 
-/// Render `pose` on the GPU in physical mode (`UpscaleMode::Bilinear`, Manual exposure, fog off,
-/// no sprites, no flashlight) and return linear cd/m^2 radiance plus G-buffer readback.
+/// Render `pose` on the GPU in physical mode (`UpscaleMode::Bilinear`, Manual exposure, fog and
+/// height fog zeroed, no sprites, no flashlight) and return linear cd/m^2 radiance plus G-buffer
+/// readback.
 pub fn render_gpu_linear(ctx: &GpuContext, pose: &RefPose<'_>, cfg: &GpuCompareConfig) -> Result<GpuLinear, String> {
+    render_gpu_linear_with(ctx, pose, cfg, &[], None)
+}
+
+/// Like [`render_gpu_linear`], additionally uploading custom photometric `light_profiles` and an
+/// optional prepared HDRI `env_map`.
+pub fn render_gpu_linear_with(
+    ctx: &GpuContext,
+    pose: &RefPose<'_>,
+    cfg: &GpuCompareConfig,
+    light_profiles: &[LightProfile],
+    env_map: Option<Arc<PreparedEnvironment>>,
+) -> Result<GpuLinear, String> {
     if cfg.size.0 == 0 || cfg.size.1 == 0 {
         return Err(format!("gpu compare size must be non-zero, got {}x{}", cfg.size.0, cfg.size.1));
     }
@@ -68,6 +96,7 @@ pub fn render_gpu_linear(ctx: &GpuContext, pose: &RefPose<'_>, cfg: &GpuCompareC
 
     let rcfg = RenderConfig {
         shading: ShadingModel::Physical,
+        denoise: cfg.denoise,
         quality: cfg.quality,
         upscale_mode: UpscaleMode::Bilinear,
         output_size: cfg.size,
@@ -77,16 +106,18 @@ pub fn render_gpu_linear(ctx: &GpuContext, pose: &RefPose<'_>, cfg: &GpuCompareC
     let mut renderer = Renderer::new(&ctx.device, &ctx.queue, &ctx.info, wgpu::TextureFormat::Rgba8Unorm, rcfg);
     renderer.prepare_physical(&ctx.device, ctx.adapter.get_downlevel_capabilities().flags)?;
 
-    // Upload cells, mesh textures, large mesh textures, and material overrides (no VFX/decals).
+    // Upload cells, full mesh assets (256/1024/2048 classes + kinds + mesh material table),
+    // cell material overrides (sharing the texture pool), luminaire profiles, and optional HDRI.
     renderer.upload_cells(&ctx.device, &ctx.queue, pose.cells);
-    if !pose.registry.mesh_textures.is_empty() {
-        renderer.upload_mesh_textures(&ctx.device, &ctx.queue, &pose.registry.mesh_textures);
-    }
-    if !pose.registry.large_mesh_textures.is_empty() {
-        renderer.upload_large_mesh_textures(&ctx.device, &ctx.queue, &pose.registry.large_mesh_textures);
-    }
+    let _ = renderer.upload_mesh_assets(&ctx.device, &ctx.queue, pose.registry);
     if pose.registry.has_material_overrides() {
         renderer.upload_material_overrides(&ctx.device, &ctx.queue, pose.registry);
+    }
+    if !light_profiles.is_empty() {
+        renderer.upload_light_profiles(&ctx.queue, light_profiles);
+    }
+    if env_map.is_some() {
+        renderer.set_environment_map(env_map);
     }
 
     let out_tex = ctx.device.create_texture(&wgpu::TextureDescriptor {
@@ -108,6 +139,10 @@ pub fn render_gpu_linear(ctx: &GpuContext, pose: &RefPose<'_>, cfg: &GpuCompareC
     let post = test_support::manual_exposure(cfg.ev100);
     let flashlight = FlashlightState { enabled: false, ..FlashlightState::default() };
 
+    // Ensure height fog is zeroed when comparing against the fog-free CPU reference.
+    let mut sky = pose.sky;
+    sky.height_fog = HeightFog::default();
+
     for frame in 0..cfg.frames {
         let scene = FrameScene {
             world: Some(pose.world),
@@ -116,7 +151,7 @@ pub fn render_gpu_linear(ctx: &GpuContext, pose: &RefPose<'_>, cfg: &GpuCompareC
             sprites: &[],
             meshes,
             dynamic_lights: pose.dynamic_lights,
-            sky: pose.sky,
+            sky,
             fog_density: 0.0,
             light_color: pose.light_color,
             time_secs: pose.time_secs,
@@ -139,6 +174,7 @@ pub fn render_gpu_linear(ctx: &GpuContext, pose: &RefPose<'_>, cfg: &GpuCompareC
         .read_gbuffer(&ctx.device, &ctx.queue)
         .ok_or_else(|| "render_gpu_linear: read_gbuffer returned None".to_string())?;
     let dropped_dynamic_lights = renderer.dropped_dynamic_lights();
+    let sky_frame = renderer.last_sky_frame();
 
     let sat_limit = 0.99 * F16_SAFE_MAX;
     let inv_p = 1.0 / p;
@@ -158,5 +194,6 @@ pub fn render_gpu_linear(ctx: &GpuContext, pose: &RefPose<'_>, cfg: &GpuCompareC
         gbuffer,
         pre_exposure: p,
         dropped_dynamic_lights,
+        sky_frame,
     })
 }

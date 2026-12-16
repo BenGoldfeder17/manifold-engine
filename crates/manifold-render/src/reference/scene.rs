@@ -132,8 +132,8 @@ impl RefCellOverride<'_> {
         if self.orm.len() != expected {
             return Err(format!("{label}.orm length {} != {expected}", self.orm.len()));
         }
-        if !self.scale.is_finite() || self.scale <= 0.0 || self.scale > 1.0 {
-            return Err(format!("{label}.scale must be finite in (0, 1], got {}", self.scale));
+        if !self.scale.is_finite() || self.scale <= 0.0 || self.scale > 64.0 {
+            return Err(format!("{label}.scale must be finite in (0, 64], got {}", self.scale));
         }
         for (c, &v) in self.emission.iter().enumerate() {
             if !v.is_finite() || v < 0.0 {
@@ -690,6 +690,27 @@ impl<'a> RefMeshes<'a> {
     }
 }
 
+/// Per-slot R19 world-continuous UV and macro-variation settings for a cell material override.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RefCellWorldUv {
+    /// World-UV tile size in cells (`0.0` = disabled / per-cell UV; `(0, 64]` = world UV active).
+    pub world_uv_scale: f32,
+    /// Periodic macro-noise variation strength (`0.0` = off; `[0, 1]`).
+    pub macro_strength: f32,
+}
+
+impl RefCellWorldUv {
+    pub(crate) fn validate(&self, label: &str) -> Result<(), String> {
+        if !self.world_uv_scale.is_finite() || self.world_uv_scale < 0.0 || self.world_uv_scale > 64.0 {
+            return Err(format!("{label}.world_uv_scale must be finite in [0, 64], got {}", self.world_uv_scale));
+        }
+        if !self.macro_strength.is_finite() || !(0.0..=1.0).contains(&self.macro_strength) {
+            return Err(format!("{label}.macro_strength must be finite in [0, 1], got {}", self.macro_strength));
+        }
+        Ok(())
+    }
+}
+
 /// Complete borrowed scene description passed to [`crate::reference::render_reference`].
 #[derive(Clone)]
 pub struct RefScene<'a> {
@@ -705,6 +726,8 @@ pub struct RefScene<'a> {
     pub cell_materials: Vec<Option<RefConstMaterial>>,
     /// Override texture sets per cell material id (`0..=255`); an override wins over `cell_materials`.
     pub cell_overrides: Vec<Option<RefCellOverride<'a>>>,
+    /// Optional R19 world-UV and macro-variation parameters per cell material id (`0..=255`).
+    pub cell_world_uv: Vec<RefCellWorldUv>,
     /// Material used when a hit cell surface has no entry in `cell_materials` or `cell_overrides`.
     pub fallback_material: RefConstMaterial,
     /// Sun and environment lighting.
@@ -716,6 +739,10 @@ pub struct RefScene<'a> {
     pub legacy_mesh_emission_nits: f32,
     /// cd/m^2 per unit of a mesh material's emissive factor times emissive texel (default `REF_MESH_EMISSIVE_NITS`).
     pub mesh_emission_nits: f32,
+    /// When `true`, secondary non-delta bounces suppress surface emission on sampled emitters
+    /// (`INST_FLAG_SAMPLED_EMITTER` mesh instances and lit ceiling panels) because those emitters
+    /// are explicitly sampled via NEE in `lights` (single-counting parity with GPU physical mode).
+    pub exclude_sampled_emitter_emission: bool,
 }
 
 impl<'a> RefScene<'a> {
@@ -730,11 +757,13 @@ impl<'a> RefScene<'a> {
             mesh_materials: &[],
             cell_materials: vec![None; 256],
             cell_overrides: vec![None; 256],
+            cell_world_uv: vec![RefCellWorldUv::default(); 256],
             fallback_material: RefConstMaterial::lambert(0.18),
             sky: RefSky::default(),
             lights: Vec::new(),
             legacy_mesh_emission_nits: 0.0,
             mesh_emission_nits: REF_MESH_EMISSIVE_NITS,
+            exclude_sampled_emitter_emission: false,
         }
     }
 
@@ -755,6 +784,9 @@ impl<'a> RefScene<'a> {
         if self.cell_overrides.len() != 256 {
             return Err(format!("cell_overrides must have 256 entries, got {}", self.cell_overrides.len()));
         }
+        if self.cell_world_uv.len() != 256 {
+            return Err(format!("cell_world_uv must have 256 entries, got {}", self.cell_world_uv.len()));
+        }
         self.fallback_material.validate("fallback_material")?;
         for (i, mat) in self.cell_materials.iter().enumerate() {
             if let Some(m) = mat {
@@ -765,6 +797,9 @@ impl<'a> RefScene<'a> {
             if let Some(o) = ov {
                 o.validate(&format!("cell_overrides[{i}]"))?;
             }
+        }
+        for (i, wuv) in self.cell_world_uv.iter().enumerate() {
+            wuv.validate(&format!("cell_world_uv[{i}]"))?;
         }
         for (i, m) in self.mesh_materials.iter().enumerate() {
             for (c, &v) in m.emissive.iter().enumerate() {

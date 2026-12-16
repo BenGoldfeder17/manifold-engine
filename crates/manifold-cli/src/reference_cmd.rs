@@ -8,12 +8,12 @@ use manifold_light::{BakeConfig, bake};
 use manifold_render::fixtures::{ALL_FIXTURES, Fixture, FixtureId, fixture};
 use manifold_render::reference::{
     CAPTURE_FACE_SIZE, CompareInput, CompareReport, EngineUnits, GPU_PRIMARY_RANGE, GpuCompareConfig, PixelFilter,
-    RefCamera, RefConfig, RefCrop, RefEnvironment, RefPose, RefStats, build_valid_mask, capture_sky_gpu, compare,
-    pre_exposure, ref_scene_from_pose, render_gpu_linear, render_reference, write_diff_png, write_pfm, write_pfm_grey,
-    write_png_preview,
+    RefCamera, RefConfig, RefCrop, RefEnvironment, RefPose, RefStats, build_valid_mask, capture_sky_and_sun_gpu,
+    compare, pre_exposure, ref_scene_from_pose_with_sun, render_gpu_linear, render_reference, write_diff_png,
+    write_pfm, write_pfm_grey, write_png_preview,
 };
 use manifold_render::{
-    BackendPreference, DEFAULT_PHYSICAL_EV100, RayQuality, create_headless_context, physical_mode_support,
+    BackendPreference, DEFAULT_PHYSICAL_EV100, Denoise, RayQuality, create_headless_context, physical_mode_support,
 };
 use serde::Serialize;
 use std::fs;
@@ -27,7 +27,7 @@ manifold realism-reference --pose fixture:<name> | world:<file.ron|.json>
     [--max-bounces N (32)]  [--pixel box|centre (box)]  [--out DIR (out/reference)]
     [--sky capture|black|constant:R,G,B (capture)]  [--capture-face N (128)]
     [--gpu] [--backend auto|vulkan|dx12|metal] [--quality off|low|high|ultra (high)]
-    [--ev EV100 (9)] [--frames N (64)]
+    [--denoise filtered|raw (filtered)] [--ev EV100 (9)] [--frames N (64)]
     [--region NAME=X,Y,W,H]...  [--contact UNDER,OPEN]  [--clamp X]
     [--max-mare F] [--min-ssim F] [--min-hf F] [--max-contact F]
 
@@ -47,6 +47,7 @@ OPTIONS:
   --gpu                  Also render the pose on the GPU in physical Bilinear mode and compute metrics
   --backend NAME         GPU backend: auto|vulkan|dx12|metal (default auto)
   --quality LEVEL        GPU ray quality: off|low|high|ultra (default high)
+  --denoise MODE         GPU denoiser mode: filtered|raw (default filtered)
   --ev EV100             Manual physical EV100 for GPU capture/render and PNG previews (default 9)
   --frames N             GPU warm-up frame count, >= 1 (default 64)
   --region NAME=X,Y,W,H  Named crop-relative sub-region for mean luminance reporting (repeatable)
@@ -91,6 +92,7 @@ struct ParsedArgs {
     gpu: bool,
     backend: BackendPreference,
     quality: RayQuality,
+    denoise: Denoise,
     ev100: f32,
     frames: u32,
     regions: Vec<(String, RefCrop)>,
@@ -231,6 +233,14 @@ fn parse_quality_opt(s: &str) -> Result<RayQuality, String> {
     }
 }
 
+fn parse_denoise_opt(s: &str) -> Result<Denoise, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "filtered" => Ok(Denoise::Filtered),
+        "raw" => Ok(Denoise::Raw),
+        other => Err(format!("unknown --denoise '{other}' (expected filtered|raw)")),
+    }
+}
+
 fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
     let mut pose: Option<String> = None;
     let mut camera: Option<Camera> = None;
@@ -247,6 +257,7 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
     let mut gpu = false;
     let mut backend = BackendPreference::Auto;
     let mut quality = RayQuality::High;
+    let mut denoise = Denoise::Filtered;
     let mut ev100 = DEFAULT_PHYSICAL_EV100;
     let mut frames = 64u32;
     let mut regions: Vec<(String, RefCrop)> = Vec::new();
@@ -308,6 +319,7 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
             "--gpu" => gpu = true,
             "--backend" => backend = parse_backend_opt(next_val(&mut i, "--backend")?)?,
             "--quality" => quality = parse_quality_opt(next_val(&mut i, "--quality")?)?,
+            "--denoise" => denoise = parse_denoise_opt(next_val(&mut i, "--denoise")?)?,
             "--ev" => {
                 let v = next_val(&mut i, "--ev")?;
                 ev100 = v.parse().map_err(|_| format!("bad --ev '{v}'"))?;
@@ -409,6 +421,7 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
         gpu,
         backend,
         quality,
+        denoise,
         ev100,
         frames,
         regions,
@@ -537,6 +550,7 @@ struct MetricsJson<'a> {
     ev100: f32,
     pre_exposure: f32,
     gpu_frames: u32,
+    denoise: &'a str,
     gpu_millis: f64,
     dropped_dynamic_lights: usize,
     report: &'a CompareReport,
@@ -571,20 +585,22 @@ pub fn cmd_realism_reference(args: &[String]) -> Result<(), String> {
     };
 
     let mut capture_millis = None;
+    let mut captured_sun = None;
     let env = match parsed.sky {
         SkySource::Black => RefEnvironment::Black,
         SkySource::Constant(c) => RefEnvironment::Constant(c),
         SkySource::Capture => {
             let ctx = gpu_ctx.as_ref().expect("gpu context required for capture");
             let t0 = Instant::now();
-            let eq = capture_sky_gpu(ctx, &pose.sky, pose.time_secs, parsed.capture_face)?;
+            let (eq, sun) = capture_sky_and_sun_gpu(ctx, &pose.sky, pose.time_secs, None)?;
             capture_millis = Some(t0.elapsed().as_secs_f64() * 1000.0);
+            captured_sun = sun;
             RefEnvironment::Equirect(eq)
         }
     };
 
     let units = EngineUnits::default();
-    let translated = ref_scene_from_pose(&pose, env, &units)?;
+    let translated = ref_scene_from_pose_with_sun(&pose, env, captured_sun, &units)?;
     let mut warnings = translated.warnings;
 
     let ref_cam = RefCamera::new(pose.camera, parsed.size.0, parsed.size.1);
@@ -655,8 +671,13 @@ pub fn cmd_realism_reference(args: &[String]) -> Result<(), String> {
     }
 
     let ctx = gpu_ctx.as_ref().expect("gpu context required for --gpu");
-    let gpu_cfg =
-        GpuCompareConfig { size: parsed.size, quality: parsed.quality, ev100: parsed.ev100, frames: parsed.frames };
+    let gpu_cfg = GpuCompareConfig {
+        size: parsed.size,
+        quality: parsed.quality,
+        ev100: parsed.ev100,
+        frames: parsed.frames,
+        denoise: parsed.denoise,
+    };
     let t_gpu = Instant::now();
     let gpu_lin = render_gpu_linear(ctx, &pose, &gpu_cfg)?;
     let gpu_millis = t_gpu.elapsed().as_secs_f64() * 1000.0;
@@ -723,6 +744,10 @@ pub fn cmd_realism_reference(args: &[String]) -> Result<(), String> {
         ev100: parsed.ev100,
         pre_exposure: gpu_lin.pre_exposure,
         gpu_frames: parsed.frames,
+        denoise: match parsed.denoise {
+            Denoise::Filtered => "filtered",
+            Denoise::Raw => "raw",
+        },
         gpu_millis,
         dropped_dynamic_lights: gpu_lin.dropped_dynamic_lights,
         report: &report,
@@ -910,6 +935,24 @@ mod tests {
         ]))
         .expect_err("region outside crop");
         assert!(err.contains("bad"), "{err}");
+    }
+
+    #[test]
+    fn denoise_flag_parses_filtered_and_raw() {
+        let def = parse_args(&s(&["--pose", "fixture:portals", "--crop", "0,0,16,16"])).expect("default denoise");
+        assert_eq!(def.denoise, Denoise::Filtered);
+
+        let raw =
+            parse_args(&s(&["--pose", "fixture:portals", "--crop", "0,0,16,16", "--denoise", "raw"])).expect("raw");
+        assert_eq!(raw.denoise, Denoise::Raw);
+
+        let filt = parse_args(&s(&["--pose", "fixture:portals", "--crop", "0,0,16,16", "--denoise", "filtered"]))
+            .expect("filtered");
+        assert_eq!(filt.denoise, Denoise::Filtered);
+
+        let err = parse_args(&s(&["--pose", "fixture:portals", "--crop", "0,0,16,16", "--denoise", "bogus"]))
+            .expect_err("invalid denoise");
+        assert!(err.contains("--denoise"), "{err}");
     }
 
     #[test]

@@ -252,7 +252,13 @@ fn r74c_sun_disc_measurement() {
     let gpu = render_gpu_linear(
         &ctx,
         &pose,
-        &GpuCompareConfig { size: (64, 64), quality: RayQuality::High, ev100: 20.0, frames: 2 },
+        &GpuCompareConfig {
+            size: (64, 64),
+            quality: RayQuality::High,
+            ev100: 20.0,
+            frames: 2,
+            ..GpuCompareConfig::default()
+        },
     )
     .expect("gpu sun disc");
     let ref_cam = RefCamera::new(cam, 64, 64);
