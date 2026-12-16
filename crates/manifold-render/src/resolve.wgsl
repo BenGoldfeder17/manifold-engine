@@ -129,7 +129,7 @@ fn fs_resolve(@builtin(position) frag: vec4<f32>) -> ResolveOut {
   );
   let view_z = max(hit_t * max(dot(ray_dir, u.cam_fwd_aspect.xyz), 0.1), 0.05);
   let near_z = 0.05;
-  let far_z = 64.0;
+  let far_z = resolve_far_z();
   var depth_out = select(
     clamp((far_z / (far_z - near_z)) * (1.0 - near_z / view_z), 0.0, 1.0),
     1.0,

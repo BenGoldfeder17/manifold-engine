@@ -126,7 +126,12 @@ fn hit_motion(h: MotionHit, primary_dir: vec3<f32>, sample_px: vec2<f32>, rw: f3
   var mv = select(vec2<f32>(0.0, 0.0), vec2<f32>(VIEW_MODEL_MOTION), h.view_model);
   if (u.prev_up_valid.w > 0.5 && !h.view_model) {
     let unfolded_hit = u.cam_pos_tan.xyz + primary_dir * h.t;
-    let rel = unfolded_hit - u.prev_pos_tan.xyz;
+    var rel = unfolded_hit - u.prev_pos_tan.xyz;
+    // Physical sky and far-field misses lie at infinity: reproject by direction only so pure
+    // camera translation produces zero motion while rotation produces exact rotational motion.
+    if (PHYSICAL && (h.surf == SURF_SKY || h.surf == SURF_MISS)) {
+      rel = primary_dir;
+    }
     let pz = dot(rel, u.prev_fwd_aspect.xyz);
     if (pz > 1.0e-3) {
       let ptan = max(u.prev_pos_tan.w, 1.0e-4);

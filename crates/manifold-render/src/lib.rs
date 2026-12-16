@@ -83,6 +83,7 @@ pub use environment::{
     ENV_STORE_TARGET, EnvMapTexture, EnvPrefilter, SUN_REBUILD_ANGLE, SkyFrameInfo, env_sampler,
 };
 pub use exposure::ExposureReadout;
+pub use manifold_core::world::Backdrop;
 pub use manifold_upscale::UpscaleTimestamps;
 pub use manifold_upscale::{ActiveUpscaler, GpuVendor, QualityPreset, UpscaleMode};
 pub use memory::{MemoryEntry, MemoryReport, texture_bytes, texture_footprint};

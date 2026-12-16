@@ -54,7 +54,7 @@ pub use view::{
 };
 pub use visuals::{EdgeVisuals, FrameTint};
 pub use world::{
-    ActorSpawnDef, Cell, CellId, ConstraintDef, ConstraintKind, DialogueChoiceDef, DialogueNodeDef, Edge, EdgeKind,
-    ForceFieldDef, ForceFieldKind, GeometryMode, HeightFog, LevelMeta, Light, NO_CELL, NpcBehavior, NpcDisposition,
-    NpcRole, NpcSpawnDef, Plane, Pose, SkyModel, SkySettings, World, sun_from_time,
+    ActorSpawnDef, Backdrop, Cell, CellId, ConstraintDef, ConstraintKind, DialogueChoiceDef, DialogueNodeDef, Edge,
+    EdgeKind, ForceFieldDef, ForceFieldKind, GeometryMode, HeightFog, LevelMeta, Light, NO_CELL, NpcBehavior,
+    NpcDisposition, NpcRole, NpcSpawnDef, Plane, Pose, SkyModel, SkySettings, World, sun_from_time,
 };

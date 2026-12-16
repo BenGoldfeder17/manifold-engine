@@ -483,6 +483,72 @@ impl Default for HeightFog {
     }
 }
 
+/// Optional cylindrical horizon backdrop composited into the physical environment map at upload.
+///
+/// Pixels are row-major sRGB straight-alpha RGBA8 (`width * height * 4` bytes; row 0 is the top
+/// at `max_elevation`, row `height - 1` is the bottom at `min_elevation`). Azimuth matches the
+/// equirectangular sky convention (`u = 0.5` faces `+x` before `yaw`, increasing `u` turns
+/// clockwise when looking outward so images appear unmirrored; `yaw` turns counter-clockwise
+/// about `+z`).
+///
+/// Linearized RGB is scaled by `intensity` (cd/m2 at full white) and alpha-blended over the sky
+/// source before GGX prefiltering and L2 SH projection, so primary sky, far-field pixels,
+/// reflections, fog in-scatter, and irradiance probes all see the backdrop consistently with zero
+/// extra GPU bindings. Ignored in stylised mode.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Backdrop {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    /// Bottom elevation angle in radians (clamped to `[-pi/2, pi/2]`; must be `< max_elevation`).
+    pub min_elevation: f32,
+    /// Top elevation angle in radians (clamped to `[-pi/2, pi/2]`).
+    pub max_elevation: f32,
+    /// Counter-clockwise azimuth rotation about `+z` in radians.
+    pub yaw: f32,
+    /// Linear radiance scale in cd/m2 for a white (`255`) backdrop pixel.
+    pub intensity: f32,
+}
+
+impl Backdrop {
+    /// Construct a validated cylindrical backdrop with `yaw = 0.0` and `intensity = 1000.0` cd/m2.
+    pub fn new(width: u32, height: u32, rgba: Vec<u8>, min_elevation: f32, max_elevation: f32) -> Result<Self, String> {
+        if width == 0 || height == 0 {
+            return Err(format!("backdrop dimensions {width}x{height} must be non-zero"));
+        }
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| format!("backdrop dimensions {width}x{height} overflow"))?;
+        if rgba.len() != expected {
+            return Err(format!("backdrop expected {expected} RGBA bytes for {width}x{height}, got {}", rgba.len()));
+        }
+        if !min_elevation.is_finite() || !max_elevation.is_finite() {
+            return Err("backdrop elevation bounds must be finite".to_string());
+        }
+        let min_el = min_elevation.clamp(-std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2);
+        let max_el = max_elevation.clamp(-std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2);
+        if max_el <= min_el + 1.0e-6 {
+            return Err(format!(
+                "backdrop max_elevation ({max_elevation}) must exceed min_elevation ({min_elevation})"
+            ));
+        }
+        Ok(Self { width, height, rgba, min_elevation: min_el, max_elevation: max_el, yaw: 0.0, intensity: 1000.0 })
+    }
+
+    /// Set the counter-clockwise rotation about `+z` in radians.
+    pub fn with_yaw(mut self, yaw: f32) -> Self {
+        self.yaw = yaw;
+        self
+    }
+
+    /// Set the radiance scale in cd/m2 for a white (`255`) backdrop texel.
+    pub fn with_intensity(mut self, intensity: f32) -> Self {
+        self.intensity = intensity;
+        self
+    }
+}
+
 /// Outdoor directional sun and sky dome lighting configuration (active when any cell uses `mat::SKY`).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SkySettings {

@@ -1,3 +1,9 @@
+// Far plane for physical TSR depth encoding, derived from `env.ranges.x` so hits across the
+// full physical view range remain strictly closer than sky/miss (`1.0`).
+fn resolve_far_z() -> f32 {
+  return max(select(160.0, env.ranges.x, env.ranges.x > 0.0) + 4.0, 64.0);
+}
+
 // Physical composition of pre-exposed light targets with unit-correct fog and NaN/Inf scrub.
 // `ray_dir` is the camera-chart primary direction, `ids` the raw G-buffer ids.
 fn resolve_phys_color(ip: vec2<i32>, ray_dir: vec3<f32>, ids: vec2<u32>, hit_t: f32) -> vec4<f32> {

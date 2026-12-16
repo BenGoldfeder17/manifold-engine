@@ -9,7 +9,7 @@ use crate::env_map::{
 use crate::passes::PassCtx;
 use crate::{Renderer, ShadingModel};
 use bytemuck::{Pod, Zeroable};
-use manifold_core::world::{SkyModel, SkySettings};
+use manifold_core::world::{Backdrop, SkyModel, SkySettings};
 use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Instant;
@@ -539,12 +539,17 @@ pub(crate) struct SkyCache {
     map: Option<Arc<PreparedEnvironment>>,
     map_revision: u64,
     loaded_map_revision: u64,
+    backdrop: Option<Backdrop>,
+    backdrop_revision: u64,
     gradient_key: Option<[u32; 17]>,
     atmosphere: Option<(AtmosphereParams, Atmosphere)>,
     physical_key: Option<PhysicalKey>,
     source: Option<SkySource>,
     source_revision: u64,
     source_kind: SkyModel,
+    composited: Option<Arc<EnvironmentMap>>,
+    composited_key: Option<(u64, u64, u32, u32)>,
+    active_revision: u64,
     store_scale: f32,
     sh_source: [[f32; 3]; 9],
     sh_key: (u64, u32),
@@ -562,6 +567,13 @@ impl SkyCache {
         self.map_revision = self.map_revision.wrapping_add(1);
     }
 
+    pub(crate) fn set_backdrop(&mut self, backdrop: Option<Backdrop>) {
+        if self.backdrop != backdrop {
+            self.backdrop = backdrop;
+            self.backdrop_revision = self.backdrop_revision.wrapping_add(1);
+        }
+    }
+
     pub(crate) fn frame(&self) -> Option<&SkyFrame> {
         self.frame.as_ref()
     }
@@ -571,7 +583,7 @@ impl SkyCache {
     }
 
     pub(crate) fn source_map(&self) -> Option<&EnvironmentMap> {
-        self.source.as_ref().map(SkySource::as_map)
+        self.composited.as_deref().or_else(|| self.source.as_ref().map(SkySource::as_map))
     }
 
     /// Update sky, sun, ground, and model-flag fields in `u` for one frame before uploading
@@ -621,6 +633,7 @@ impl SkyCache {
         // Ensure source map is current (and keep physical sun parameters when effective == Physical).
         let mut physical_sun = None;
         let mut effective_ground_albedo = ground_albedo;
+        let mut base_changed = false;
         match effective {
             SkyModel::Gradient => {
                 let key = gradient_key(sky);
@@ -631,6 +644,7 @@ impl SkyCache {
                     self.source_kind = SkyModel::Gradient;
                     self.gradient_key = Some(key);
                     self.source_revision = self.source_revision.wrapping_add(1);
+                    base_changed = true;
                 }
             }
             SkyModel::Physical => {
@@ -671,6 +685,7 @@ impl SkyCache {
                     self.source_kind = SkyModel::Physical;
                     self.physical_key = Some(PhysicalKey { params, sun_dir_built: sun_dir, lux_bits: lux.to_bits() });
                     self.source_revision = self.source_revision.wrapping_add(1);
+                    base_changed = true;
                 }
                 let radius = if sky.sun_angular_radius.is_finite() {
                     sky.sun_angular_radius.clamp(1.0e-4, 0.2)
@@ -692,6 +707,7 @@ impl SkyCache {
                     self.source_kind = SkyModel::Map;
                     self.loaded_map_revision = self.map_revision;
                     self.source_revision = self.source_revision.wrapping_add(1);
+                    base_changed = true;
                 }
             }
         }
@@ -701,16 +717,6 @@ impl SkyCache {
         } else {
             0.0
         };
-
-        // Recompute L2 SH only when source revision or yaw changes.
-        let sh_key = (self.source_revision, yaw.to_bits());
-        if self.sh_key != sh_key {
-            self.sh_source = match self.source.as_ref().unwrap() {
-                SkySource::Owned(src) => src.box_resample(ENV_SH_WIDTH, ENV_SH_HEIGHT).sh9(0.0),
-                SkySource::Prepared(prep) => prep.small.sh9(yaw),
-            };
-            self.sh_key = sh_key;
-        }
 
         let intensity = match effective {
             SkyModel::Map => {
@@ -729,16 +735,54 @@ impl SkyCache {
             SkyModel::Gradient | SkyModel::Physical => 1.0,
         };
 
+        // Composite optional cylindrical backdrop over the sky source in root frame / cd/m2.
+        let (upload_yaw, effective_intensity) = if let Some(ref bd) = self.backdrop {
+            let ckey = (self.source_revision, self.backdrop_revision, yaw.to_bits(), intensity.to_bits());
+            if self.composited_key != Some(ckey) {
+                let base_map = self.source.as_ref().unwrap().as_map();
+                let comp = Arc::new(base_map.composite_backdrop_with_transform(bd, yaw, intensity));
+                self.store_scale = compute_store_scale(&comp);
+                self.composited = Some(comp);
+                self.composited_key = Some(ckey);
+                self.active_revision = self.active_revision.wrapping_add(1);
+            }
+            (0.0f32, 1.0f32)
+        } else {
+            if self.composited.is_some() {
+                self.composited = None;
+                self.composited_key = None;
+                self.store_scale = compute_store_scale(self.source.as_ref().unwrap().as_map());
+                self.active_revision = self.active_revision.wrapping_add(1);
+            } else if base_changed {
+                self.active_revision = self.active_revision.wrapping_add(1);
+            }
+            (yaw, intensity)
+        };
+
+        // Recompute L2 SH only when active source revision or upload yaw changes.
+        let sh_key = (self.active_revision, upload_yaw.to_bits());
+        if self.sh_key != sh_key {
+            self.sh_source = if let Some(ref comp) = self.composited {
+                comp.box_resample(ENV_SH_WIDTH, ENV_SH_HEIGHT).sh9(0.0)
+            } else {
+                match self.source.as_ref().unwrap() {
+                    SkySource::Owned(src) => src.box_resample(ENV_SH_WIDTH, ENV_SH_HEIGHT).sh9(0.0),
+                    SkySource::Prepared(prep) => prep.small.sh9(upload_yaw),
+                }
+            };
+            self.sh_key = sh_key;
+        }
+
         let mut sh = [[0.0f32; 3]; 9];
         for i in 0..9 {
             sh[i] = [
-                self.sh_source[i][0] * intensity,
-                self.sh_source[i][1] * intensity,
-                self.sh_source[i][2] * intensity,
+                self.sh_source[i][0] * effective_intensity,
+                self.sh_source[i][1] * effective_intensity,
+                self.sh_source[i][2] * effective_intensity,
             ];
         }
 
-        let decode = if self.store_scale > 0.0 { intensity / self.store_scale } else { 0.0 };
+        let decode = if self.store_scale > 0.0 { effective_intensity / self.store_scale } else { 0.0 };
         let ground = [
             effective_ground_albedo[0],
             effective_ground_albedo[1],
@@ -775,8 +819,8 @@ impl SkyCache {
         };
 
         let upload = Some(UploadKey {
-            source_revision: self.source_revision,
-            yaw_bits: yaw.to_bits(),
+            source_revision: self.active_revision,
+            yaw_bits: upload_yaw.to_bits(),
             scale_bits: self.store_scale.to_bits(),
         });
         let frame = SkyFrame { sh, ground, model_code, sun, upload };
@@ -938,6 +982,13 @@ impl Renderer {
     /// frame.
     pub fn set_environment_map(&mut self, map: Option<Arc<PreparedEnvironment>>) {
         self.env.sky.set_map(map);
+    }
+
+    /// Physical mode: set an optional cylindrical horizon [`Backdrop`] composited over the sky
+    /// source before GGX prefiltering and SH projection (`None` clears it). Ignored in stylised
+    /// mode.
+    pub fn set_backdrop(&mut self, backdrop: Option<Backdrop>) {
+        self.env.sky.set_backdrop(backdrop);
     }
 
     /// Number of GPU environment-map prefilter uploads recorded since creation.
