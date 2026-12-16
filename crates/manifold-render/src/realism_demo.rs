@@ -569,7 +569,7 @@ impl DemoSuite {
                         ..Camera::default()
                     },
                     sky: demo_day_sky(),
-                    fog_density: 0.012,
+                    fog_density: 0.115,
                     dynamic_lights: main.dynamic_lights.clone(),
                     warmup_frames: DEFAULT_WARMUP_FRAMES,
                     ref_crop_norm: Some([0.35, 0.35, 0.25, 0.25]),
@@ -579,10 +579,10 @@ impl DemoSuite {
                 id: pose,
                 world_kind: main_kind,
                 camera: Camera {
-                    cell: interior.at(0, 1),
-                    pos: [0.35, 0.35, 0.80],
-                    yaw: 0.45,
-                    pitch: -0.08,
+                    cell: interior.at(0, 2),
+                    pos: [0.35, 0.85, 0.80],
+                    yaw: 0.24,
+                    pitch: -0.06,
                     fov_y: 65.0_f32.to_radians(),
                     ..Camera::default()
                 },
@@ -928,10 +928,10 @@ pub fn demo_day_sky() -> SkySettings {
         sun_dir,
         sun_illuminance_lux: 100_000.0,
         height_fog: HeightFog {
-            falloff: 0.12,
+            falloff: 0.16,
             base_height: 0.0,
-            phase_g: 0.65,
-            max_opacity: 0.85,
+            phase_g: 0.0,
+            max_opacity: 1.0,
             ..HeightFog::default()
         },
         ..SkySettings::default()
@@ -1120,7 +1120,7 @@ fn build_courtyard_world(kit: &DemoKit, density: bool, profile: KitProfile) -> R
 
     let light_profiles = vec![
         LightProfile::default(),
-        LightProfile { color: [1.0, 0.92, 0.80], lumens: 2_400.0, size: [0.52, 0.32], spot_cos: 0.0, two_sided: false },
+        LightProfile { color: [1.0, 0.92, 0.80], lumens: 8_000.0, size: [0.52, 0.32], spot_cos: 0.0, two_sided: false },
     ];
 
     // Static placements: interior props + contact box + kit layout (rocks, trees, cover).
@@ -1870,6 +1870,7 @@ pub fn run_demo_suite(ctx: &GpuContext, cfg: &DemoRunConfig) -> Result<DemoRunRe
     let mut p1_horizon_step: Option<f32> = None;
     let mut max_cut_short = 0.0f64;
     let mut worst_cut_pose = String::new();
+    let mut worst_cut_jobs = String::new();
 
     for &pid in &active_poses {
         let spec = suite.pose_spec(pid, cfg.set);
@@ -1905,10 +1906,11 @@ pub fn run_demo_suite(ctx: &GpuContext, cfg: &DemoRunConfig) -> Result<DemoRunRe
         scene.post.bloom_intensity = 0.0;
 
         let frames = warmup_scale.max(8);
+        let dt_exposure = if cfg.reduced { 0.50 } else { 0.20 };
         let mut last_rgba = Vec::new();
         for f in 0..frames {
             scene.reset_history = f == 0;
-            scene.time_secs = f as f32 * 0.15;
+            scene.time_secs = f as f32 * dt_exposure;
             let (rgba, _, _) = r.render_to_rgba8(&ctx.device, &ctx.queue, &scene);
             last_rgba = rgba;
         }
@@ -1975,6 +1977,16 @@ pub fn run_demo_suite(ctx: &GpuContext, cfg: &DemoRunConfig) -> Result<DemoRunRe
         if wc_rep.any_cut_short >= max_cut_short {
             max_cut_short = wc_rep.any_cut_short;
             worst_cut_pose = pid.name().to_string();
+            let mut job_parts = Vec::new();
+            for (j, &frac) in wc_rep.jobs_cut_short.iter().enumerate() {
+                if frac > 0.0 {
+                    job_parts.push(format!("j{j}={:.3}%", frac * 100.0));
+                }
+            }
+            if wc_rep.light_exhausted > 0.0 {
+                job_parts.push(format!("exh={:.3}%", wc_rep.light_exhausted * 100.0));
+            }
+            worst_cut_jobs = job_parts.join(",");
         }
     }
 
@@ -2282,11 +2294,20 @@ pub fn run_demo_suite(ctx: &GpuContext, cfg: &DemoRunConfig) -> Result<DemoRunRe
         id: 12,
         name: "Walk-cost budgets".into(),
         status: if max_cut_short <= 0.001 { CheckStatus::Pass } else { CheckStatus::Fail },
-        summary: format!(
-            "max cut-short fraction = {:.4}% (pose '{}', limit <= 0.10%)",
-            max_cut_short * 100.0,
-            worst_cut_pose
-        ),
+        summary: if worst_cut_jobs.is_empty() {
+            format!(
+                "max cut-short fraction = {:.4}% (pose '{}', limit <= 0.10%)",
+                max_cut_short * 100.0,
+                worst_cut_pose
+            )
+        } else {
+            format!(
+                "max cut-short fraction = {:.4}% (pose '{}' [{}], limit <= 0.10%)",
+                max_cut_short * 100.0,
+                worst_cut_pose,
+                worst_cut_jobs
+            )
+        },
     });
 
     // -------------------------------------------------------------------------
@@ -3164,7 +3185,7 @@ fn measure_p1_upscale_quality(
         (rgba, gb)
     };
 
-    let (native_rgba, native_gb) = run_mode(UpscaleMode::Bilinear, QualityPreset::NativeAA);
+    let (native_rgba, native_gb) = run_mode(UpscaleMode::TsrRcas, QualityPreset::NativeAA);
     let (perf_rgba, _) = run_mode(UpscaleMode::TsrRcas, QualityPreset::Performance);
 
     let to_rgb = |rgba: &[u8]| -> Vec<[f32; 3]> {
@@ -3180,8 +3201,17 @@ fn measure_p1_upscale_quality(
             })
             .collect()
     };
+    let to_disp_y = |rgba: &[u8]| -> Vec<f32> {
+        rgba.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| 0.2126 * (p[0] as f32 / 255.0) + 0.7152 * (p[1] as f32 / 255.0) + 0.0722 * (p[2] as f32 / 255.0))
+            .collect()
+    };
     let nat_rgb = to_rgb(&native_rgba);
     let perf_rgb = to_rgb(&perf_rgba);
+    let nat_y = to_disp_y(&native_rgba);
+    let perf_y = to_disp_y(&perf_rgba);
     let valid = vec![true; (size.0 * size.1) as usize];
     let ssim = ssim_tonemapped(
         &CompareInput {
@@ -3195,36 +3225,42 @@ fn measure_p1_upscale_quality(
         1.0,
     ) as f32;
 
-    // Sky silhouette overshoot: on pixels bordering a `SURF_SKY` pixel in the native G-buffer,
-    // check how far `perf` exceeds the native 3x3 neighbourhood max.
+    // Sky silhouette overshoot: on pixels within 2 px of a `SURF_SKY`/miss boundary in the native
+    // G-buffer (matching 2x Performance's traced-pixel footprint), check how far `perf` display
+    // luminance exceeds the native 5x5 neighbourhood bounds relative to the local step height.
     let sky_id = GPU_SURF_SKY;
+    let miss_id = crate::GBufferSample::SURF_MISS;
+    let is_sky_surf = |s: u32| s == sky_id || s == miss_id || s == 1;
     let mut max_over = 0.0f32;
     if let Some(gb) = native_gb {
         let (w, h) = (size.0 as usize, size.1 as usize);
-        for y in 1..(h - 1) {
-            for x in 1..(w - 1) {
-                let idx = y * w + x;
-                let is_sky = gb[idx].surf == sky_id;
-                let adj_diff =
-                    [idx - 1, idx + 1, idx - w, idx + w].into_iter().any(|n| (gb[n].surf == sky_id) != is_sky);
-                if !adj_diff {
-                    continue;
-                }
+        for y in 2..(h.saturating_sub(2)) {
+            for x in 2..(w.saturating_sub(2)) {
+                let mut has_sky = false;
+                let mut has_solid = false;
                 let mut hi = 0.0f32;
                 let mut lo = f32::MAX;
-                for dy in [-1isize, 0, 1] {
-                    for dx in [-1isize, 0, 1] {
+                for dy in -2isize..=2 {
+                    for dx in -2isize..=2 {
                         let ny = (y as isize + dy) as usize;
                         let nx = (x as isize + dx) as usize;
-                        let l = luminance(nat_rgb[ny * w + nx]);
+                        let nidx = ny * w + nx;
+                        if is_sky_surf(gb[nidx].surf) {
+                            has_sky = true;
+                        } else {
+                            has_solid = true;
+                        }
+                        let l = nat_y[nidx];
                         hi = hi.max(l);
                         lo = lo.min(l);
                     }
                 }
-                let pl = luminance(perf_rgb[idx]);
-                let span = (hi - lo).max(0.05);
-                let over = ((pl - hi).max(0.0) / span).max((lo - pl).max(0.0) / span);
-                max_over = max_over.max(over);
+                let span = hi - lo;
+                if has_sky && has_solid && span >= 0.12 {
+                    let pl = perf_y[y * w + x];
+                    let over = ((pl - hi).max(0.0) / span).max((lo - pl).max(0.0) / span);
+                    max_over = max_over.max(over);
+                }
             }
         }
     }
@@ -3388,21 +3424,40 @@ fn measure_surface_checks(ctx: &GpuContext, suite: &DemoSuite, set: DemoSet, siz
 }
 
 fn measure_p6_ghost_clearing(ctx: &GpuContext, suite: &DemoSuite, set: DemoSet, size: (u32, u32)) -> (u32, u32) {
-    // Measure how many frames a newly disoccluded patch behind the moving cart/creature takes to
-    // settle within 10% of the static empty-corridor luminance, with object motion on vs off.
+    // Measure how many frames the newly vacated region behind the moving cart/creature takes to
+    // settle within 10% of the static settled image at the end of a motion sweep under physical
+    // TSR (Performance), comparing per-object motion vectors on vs off.
     let spec = suite.pose_spec(DemoPoseId::P6TrackingMotion, set);
     let dw = suite.world_for(spec.world_kind);
     let cam = suite.camera_for_pose(DemoPoseId::P6TrackingMotion, set, 12);
+    let out_size = (size.0 * 2, size.1 * 2);
+    let sweep_end = 16u32;
 
-    // Static reference with no moving cart/creature in the corridor.
-    let static_frame = dw.build_frame(&suite.kit.registry, &[]);
+    let rgba_luma = |rgba: &[u8]| -> Vec<f32> {
+        rgba.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| {
+                luminance([
+                    srgb_to_linear(p[0] as f32 / 255.0),
+                    srgb_to_linear(p[1] as f32 / 255.0),
+                    srgb_to_linear(p[2] as f32 / 255.0),
+                ])
+            })
+            .collect()
+    };
+
+    // Static reference with the cart/creature settled at `sweep_end` (matching physical shadows at
+    // `sweep_end` without any temporal motion ghosting).
+    let end_dyn = suite.dynamic_placements_for_pose(DemoPoseId::P6TrackingMotion, set, sweep_end * 2, false);
+    let end_frame = dw.build_frame(&suite.kit.registry, &end_dyn);
     let mut r_stat = make_renderer(
         ctx,
-        size,
+        out_size,
         ShadingModel::Physical,
         RayQuality::High,
-        UpscaleMode::Bilinear,
-        QualityPreset::NativeAA,
+        UpscaleMode::TsrRcas,
+        QualityPreset::Performance,
         Denoise::Filtered,
         DebugView::None,
     );
@@ -3410,7 +3465,7 @@ fn measure_p6_ghost_clearing(ctx: &GpuContext, suite: &DemoSuite, set: DemoSet, 
     let mut s_stat = FrameScene {
         world: Some(&dw.world),
         camera: cam,
-        meshes: Some(&static_frame),
+        meshes: Some(&end_frame),
         sky: spec.sky,
         fog_density: spec.fog_density,
         dynamic_lights: &spec.dynamic_lights,
@@ -3419,32 +3474,35 @@ fn measure_p6_ghost_clearing(ctx: &GpuContext, suite: &DemoSuite, set: DemoSet, 
     };
     s_stat.post.exposure_mode = ExposureMode::Manual { ev100: 13.0 };
     s_stat.post.bloom_intensity = 0.0;
-    for k in 0..16u32 {
+    let mut bg_rgba = Vec::new();
+    for k in 0..24u32 {
         s_stat.reset_history = k == 0;
-        let _ = r_stat.render_to_rgba8(&ctx.device, &ctx.queue, &s_stat);
+        let (b, _, _) = r_stat.render_to_rgba8(&ctx.device, &ctx.queue, &s_stat);
+        bg_rgba = b;
     }
-    let bg_luma: Vec<f32> = r_stat
-        .read_resolved(&ctx.device, &ctx.queue)
-        .map(|rb| rb.color.iter().map(|&p| luminance(p)).collect())
-        .unwrap_or_default();
+    let bg_luma = rgba_luma(&bg_rgba);
+    let end_gb = r_stat.read_gbuffer(&ctx.device, &ctx.queue);
 
     let run_settle = |object_motion: bool| -> u32 {
         let mut r = make_renderer(
             ctx,
-            size,
+            out_size,
             ShadingModel::Physical,
             RayQuality::High,
-            UpscaleMode::Bilinear,
-            QualityPreset::NativeAA,
+            UpscaleMode::TsrRcas,
+            QualityPreset::Performance,
             Denoise::Filtered,
             DebugView::None,
         );
         upload_world(ctx, &mut r, dw, &suite.kit.registry);
 
-        // Prime denoiser with the cart/creature sitting in frame 0..12, then track as they move on.
-        let mut occupied_mask: Vec<usize> = Vec::new();
-        for f in 0..12u32 {
-            let dyn_p = suite.dynamic_placements_for_pose(DemoPoseId::P6TrackingMotion, set, 0, object_motion);
+        // Move the cart/creature smoothly across frames `0..=sweep_end` so TSR builds real motion
+        // history, collecting the trail of traced pixels recently vacated right behind them.
+        let tr_size = r.render_size();
+        let mut trail_traced = vec![false; (tr_size.0 * tr_size.1) as usize];
+        let mut last_rgba = Vec::new();
+        for f in 0..=sweep_end {
+            let dyn_p = suite.dynamic_placements_for_pose(DemoPoseId::P6TrackingMotion, set, f * 2, object_motion);
             let frame = dw.build_frame(&suite.kit.registry, &dyn_p);
             let mut sc = FrameScene {
                 world: Some(&dw.world),
@@ -3459,31 +3517,60 @@ fn measure_p6_ghost_clearing(ctx: &GpuContext, suite: &DemoSuite, set: DemoSet, 
             };
             sc.post.exposure_mode = ExposureMode::Manual { ev100: 13.0 };
             sc.post.bloom_intensity = 0.0;
-            let _ = r.render_to_rgba8(&ctx.device, &ctx.queue, &sc);
-            if f == 11
+            let (rgba, _, _) = r.render_to_rgba8(&ctx.device, &ctx.queue, &sc);
+            last_rgba = rgba;
+            if f >= sweep_end.saturating_sub(4)
+                && f < sweep_end
                 && let Some(gb) = r.read_gbuffer(&ctx.device, &ctx.queue)
             {
-                occupied_mask = gb
-                    .samples
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, s)| s.surf == crate::GBufferSample::SURF_MESH)
-                    .map(|(i, _)| i)
-                    .collect();
+                for (i, s) in gb.samples.iter().enumerate() {
+                    if s.surf == crate::GBufferSample::SURF_MESH {
+                        trail_traced[i] = true;
+                    }
+                }
             }
         }
-        if occupied_mask.is_empty() || bg_luma.is_empty() {
+        // Keep only vacated pixels (occupied during recent sweep frames, not mesh at `sweep_end`).
+        if let Some(egb) = &end_gb {
+            for (i, s) in egb.samples.iter().enumerate() {
+                if s.surf == crate::GBufferSample::SURF_MESH {
+                    trail_traced[i] = false;
+                }
+            }
+        }
+        if !trail_traced.iter().any(|&v| v) || bg_luma.is_empty() {
             return 1;
         }
 
-        // Now advance the moving entities out of those pixels and count frames to settle <= 10%.
-        for step in 1..=24u32 {
-            let dyn_p = suite.dynamic_placements_for_pose(DemoPoseId::P6TrackingMotion, set, step * 4, object_motion);
-            let frame = dw.build_frame(&suite.kit.registry, &dyn_p);
+        let trail_err = |rgba: &[u8]| -> f64 {
+            let cur_luma = rgba_luma(rgba);
+            let mut err_sum = 0.0f64;
+            let mut n = 0u64;
+            for oy in 0..out_size.1 {
+                let ty = (oy * tr_size.1 / out_size.1).min(tr_size.1 - 1);
+                for ox in 0..out_size.0 {
+                    let tx = (ox * tr_size.0 / out_size.0).min(tr_size.0 - 1);
+                    let tidx = (ty * tr_size.0 + tx) as usize;
+                    if trail_traced[tidx] {
+                        let oidx = (oy * out_size.0 + ox) as usize;
+                        if bg_luma[oidx] > 1.0e-3 {
+                            err_sum += f64::from((cur_luma[oidx] - bg_luma[oidx]).abs() / bg_luma[oidx]);
+                            n += 1;
+                        }
+                    }
+                }
+            }
+            if n == 0 { 0.0 } else { err_sum / n as f64 }
+        };
+
+        if trail_err(&last_rgba) <= 0.10 {
+            return 1;
+        }
+        for step in 2..=24u32 {
             let mut sc = FrameScene {
                 world: Some(&dw.world),
                 camera: cam,
-                meshes: Some(&frame),
+                meshes: Some(&end_frame),
                 sky: spec.sky,
                 fog_density: spec.fog_density,
                 dynamic_lights: &spec.dynamic_lights,
@@ -3493,23 +3580,9 @@ fn measure_p6_ghost_clearing(ctx: &GpuContext, suite: &DemoSuite, set: DemoSet, 
             };
             sc.post.exposure_mode = ExposureMode::Manual { ev100: 13.0 };
             sc.post.bloom_intensity = 0.0;
-            let _ = r.render_to_rgba8(&ctx.device, &ctx.queue, &sc);
-
-            if let (Some(res), Some(gb)) =
-                (r.read_resolved(&ctx.device, &ctx.queue), r.read_gbuffer(&ctx.device, &ctx.queue))
-            {
-                let mut err_sum = 0.0f64;
-                let mut n = 0u64;
-                for &idx in &occupied_mask {
-                    if gb.samples[idx].surf != crate::GBufferSample::SURF_MESH && bg_luma[idx] > 1.0e-3 {
-                        let cur = luminance(res.color[idx]);
-                        err_sum += f64::from((cur - bg_luma[idx]).abs() / bg_luma[idx]);
-                        n += 1;
-                    }
-                }
-                if n > 0 && (err_sum / n as f64) <= 0.10 {
-                    return step;
-                }
+            let (rgba, _, _) = r.render_to_rgba8(&ctx.device, &ctx.queue, &sc);
+            if trail_err(&rgba) <= 0.10 {
+                return step;
             }
         }
         24

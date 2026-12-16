@@ -521,6 +521,10 @@ fn phys_sky_pixel(ip: vec2<i32>, primary_dir: vec3<f32>, rot_code: u32, flip: bo
   textureStore(sun_term, ip, vec4<f32>(0.0, 0.0, 0.0, -1.0));
   let dir_root = normalize(dir_hit_to_root(dir_in_hit_chart(primary_dir, rot_code, flip), rot_code, flip));
   var sky_col = sky_radiance(dir_root, 0.0);
+  if (dir_root.z < 0.0 && env.fog.w > 0.0) {
+    let far_t = select(160.0, env.ranges.x, env.ranges.x > 0.0);
+    sky_col = fog_apply(sky_col, dir_root, far_t, u.cam_pos_tan.z, 1.0);
+  }
   if (sun_enabled() && dot(dir_root, sun_root()) >= cos(env.sun_dir_radius.w)) {
     sky_col = sky_col + env.sun_radiance.rgb;
   }
@@ -1379,7 +1383,10 @@ fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
       }
       let rad = shade_secondary(slot, ls, 1.0, excl);
       if (k == 0u || is_glass) {
-        (*pp).spec = (*pp).spec + firefly_clamp(rad * slot.throughput, p);
+        let is_delta = (k == 1u && is_glass)
+          || (k == 0u && (((*pp).hit_meta & (PP_META_IS_MIRROR | PP_META_SMOOTH_GLASS)) != 0u));
+        let contrib = rad * slot.throughput;
+        (*pp).spec = (*pp).spec + select(firefly_clamp(contrib, p), contrib, is_delta);
       } else {
         gi_sum = firefly_clamp(rad * slot.throughput, p);
         gi_done = true;
