@@ -28,7 +28,7 @@ pub const PROBE_HYSTERESIS: f32 = 0.97;
 /// Updates after which `probe_blend_constant` reaches `PROBE_HYSTERESIS` (33 / 34 >= 0.97 > 32 / 33).
 pub const PROBE_RAMP_FULL: u8 = 33;
 /// Visibility softness in cells (`EnvUniforms.probe.z`).
-pub const PROBE_VIS_SOFTNESS: f32 = 0.3;
+pub const PROBE_VIS_SOFTNESS: f32 = 0.08;
 /// Highest probe layer above the floor, cells (`EnvUniforms.probe.w`).
 pub const PROBE_TOP_CELLS: f32 = 6.0;
 /// Lowest layer above the floor and gap below the ceiling or lid, cells.
@@ -207,10 +207,12 @@ pub fn fold_probe_rays(cell: u32, probe: u32, frame: u32, rays: &[[f32; 4]; 8]) 
             let wn = (-d[axis]).max(0.0);
             let wp2 = wp * wp;
             let wn2 = wn * wn;
-            dp[axis] += wp2 * dist;
-            dn[axis] += wn2 * dist;
-            swp[axis] += wp2;
-            swn[axis] += wn2;
+            let wp4 = wp2 * wp2;
+            let wn4 = wn2 * wn2;
+            dp[axis] += wp4 * dist;
+            dn[axis] += wn4 * dist;
+            swp[axis] += wp4;
+            swn[axis] += wn4;
         }
         dsum += dist;
     }

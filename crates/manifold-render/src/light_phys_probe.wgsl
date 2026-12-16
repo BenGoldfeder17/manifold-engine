@@ -8,19 +8,16 @@ const PROBE_TOP_DEFAULT: f32 = 6.0;
 const PROBE_SH_Y0: f32 = 0.282095; // Y_00
 const PROBE_SH_Y1: f32 = 0.488603; // Y_1 = PROBE_SH_Y1 * (x, y, z)
 const PROBE_BACKFACE_MAX: f32 = 0.3;
-const PROBE_NORMAL_BIAS: f32 = 0.05;         // cells, along the shading normal
-const PROBE_EDGE_BLEND: f32 = 0.25;          // cells from an edge where the neighbour blends in
+const PROBE_NORMAL_BIAS: f32 = 0.05;          // cells, along the shading normal
+const PROBE_EDGE_BLEND: f32 = 0.25;           // cells from an edge where the neighbour blends in
 const PROBE_MIN_WEIGHT: f32 = 1.0e-3;
-const PROBE_VIS_SOFTNESS_DEFAULT: f32 = 0.3; // used when env.probe.z is 0
+const PROBE_VIS_SOFTNESS_DEFAULT: f32 = 0.08; // used when env.probe.z is 0
+const PROBE_VIS_AXIS_SCALE: f32 = 0.85;       // plane foreshortening compensation for per-axis wall test
 
-struct ProbeAccum {
-  e: vec3<f32>,
-  w: f32,
-}
-
-struct ProbePairAccum {
-  e: vec3<f32>,
-  l: vec3<f32>,
+struct ProbeShAccum {
+  sh_r: vec4<f32>,
+  sh_g: vec4<f32>,
+  sh_b: vec4<f32>,
   w: f32,
 }
 
@@ -99,9 +96,10 @@ fn probe_sh_spec_radiance_ch(sh: vec4<f32>, w: vec3<f32>, k1: f32) -> f32 {
 
 // Irradiance (lux) at normal n of one probe, from its three SH texels.
 fn probe_irradiance(cell: u32, probe: u32, n: vec3<f32>) -> vec3<f32> {
-  let sh_r = textureLoad(t_probe_atlas, probe_texel(cell, probe, 0u), 0);
-  let sh_g = textureLoad(t_probe_atlas, probe_texel(cell, probe, 1u), 0);
-  let sh_b = textureLoad(t_probe_atlas, probe_texel(cell, probe, 2u), 0);
+  let base = probe_texel(cell, probe, 0u);
+  let sh_r = textureLoad(t_probe_atlas, base, 0);
+  let sh_g = textureLoad(t_probe_atlas, vec2<i32>(base.x, base.y + 1), 0);
+  let sh_b = textureLoad(t_probe_atlas, vec2<i32>(base.x, base.y + 2), 0);
   return vec3<f32>(
     probe_sh_irradiance_ch(sh_r, n),
     probe_sh_irradiance_ch(sh_g, n),
@@ -111,9 +109,10 @@ fn probe_irradiance(cell: u32, probe: u32, n: vec3<f32>) -> vec3<f32> {
 
 // Incoming radiance (cd/m2) in direction `w` of one probe, from its three SH texels.
 fn probe_radiance(cell: u32, probe: u32, w: vec3<f32>) -> vec3<f32> {
-  let sh_r = textureLoad(t_probe_atlas, probe_texel(cell, probe, 0u), 0);
-  let sh_g = textureLoad(t_probe_atlas, probe_texel(cell, probe, 1u), 0);
-  let sh_b = textureLoad(t_probe_atlas, probe_texel(cell, probe, 2u), 0);
+  let base = probe_texel(cell, probe, 0u);
+  let sh_r = textureLoad(t_probe_atlas, base, 0);
+  let sh_g = textureLoad(t_probe_atlas, vec2<i32>(base.x, base.y + 1), 0);
+  let sh_b = textureLoad(t_probe_atlas, vec2<i32>(base.x, base.y + 2), 0);
   return vec3<f32>(
     probe_sh_radiance_ch(sh_r, w),
     probe_sh_radiance_ch(sh_g, w),
@@ -121,66 +120,36 @@ fn probe_radiance(cell: u32, probe: u32, w: vec3<f32>) -> vec3<f32> {
   );
 }
 
-// Weighted irradiance of `cell`'s probes around q (cell chart). strict = with the back-face and
-// visibility weights.
-fn probe_cell_accum(cell: u32, q: vec3<f32>, n: vec3<f32>, strict: bool) -> ProbeAccum {
-  let c = cells[cell];
-  let tx = clamp((q.x - 0.25) * 2.0, 0.0, 1.0);
-  let ty = clamp((q.y - 0.25) * 2.0, 0.0, 1.0);
-  let soft = select(PROBE_VIS_SOFTNESS_DEFAULT, env.probe.z, (env.probe.z > 0.0));
-  var acc = ProbeAccum(vec3<f32>(0.0), 0.0);
-
-  for (var col: u32 = 0u; col < 4u; col = col + 1u) {
-    let ix = col & 1u;
-    let iy = col >> 1u;
-    let wxy = select(1.0 - tx, tx, ix == 1u) * select(1.0 - ty, ty, iy == 1u);
-    if (wxy <= 0.0) { continue; }
-    let z0 = probe_pos(c, col).z;
-    let z3 = probe_pos(c, col + 12u).z;
-    let dz_span = z3 - z0;
-    let tz = select(0.0, clamp((q.z - z0) / max(dz_span, 1.0e-4) * 3.0, 0.0, 3.0), (dz_span > 1.0e-4));
-    let k0 = min(u32(floor(tz)), 2u);
-    let fz = tz - f32(k0);
-
-    for (var kk: u32 = 0u; kk < 2u; kk = kk + 1u) {
-      let wz = select(1.0 - fz, fz, kk == 1u);
-      if (wz <= 0.0) { continue; }
-      let probe = col + 4u * (k0 + kk);
-      let vis1 = textureLoad(t_probe_atlas, probe_texel(cell, probe, 4u), 0);
-      if (!probe_is_valid(vis1)) { continue; }
-      var w = wxy * wz;
-      if (strict) {
-        let vis0 = textureLoad(t_probe_atlas, probe_texel(cell, probe, 3u), 0);
-        let pp = probe_pos(c, probe);
-        let diff = q - pp;
-        let r = length(diff);
-        let bf_t = (dot(-diff / max(r, 1.0e-4), n) + 1.0) * 0.5;
-        w = w * (bf_t * bf_t + 0.2);
-        if (r > 1.0e-4) {
-          let d = diff / r;
-          let mean_d =
-            d.x * d.x * select(vis0.y, vis0.x, (d.x > 0.0)) +
-            d.y * d.y * select(vis0.w, vis0.z, (d.y > 0.0)) +
-            d.z * d.z * select(vis1.y, vis1.x, (d.z > 0.0));
-          w = w * (1.0 - smoothstep(mean_d, mean_d + soft, r));
-        }
-      }
-      if (w > 0.0) {
-        acc.e = acc.e + w * probe_irradiance(cell, probe, n);
-        acc.w = acc.w + w;
-      }
-    }
-  }
-  return acc;
+// Transform L1 SH coefficients from neighbour cell `to`'s chart back into `cell`'s chart across
+// portal `(e -> e2, fl)`. Since `cross_dir(e, e2, fl, .)` is an orthogonal 2x2 matrix M, its
+// transpose is `cross_dir(e2, e, fl, .)`, preserving dot(sh_to.yzw, M*v) == dot(M^T*sh_to.yzw, v).
+fn probe_sh_from_neighbor(sh: vec4<f32>, e: u32, e2: u32, fl: bool) -> vec4<f32> {
+  let xy = cross_dir(e2, e, fl, sh.yz);
+  return vec4<f32>(sh.x, xy.x, xy.y, sh.w);
 }
 
-// strict, then (when the weight is below PROBE_MIN_WEIGHT) loose; w = 0 when no valid probe.
-fn probe_cell_irradiance(cell: u32, q: vec3<f32>, n: vec3<f32>) -> ProbeAccum {
-  let a = probe_cell_accum(cell, q, n, true);
-  if (a.w >= PROBE_MIN_WEIGHT) {
-    return a;
-  }
-  return probe_cell_accum(cell, q, n, false);
+fn probe_eval_sh_irradiance(sh: ProbeShAccum, n: vec3<f32>) -> vec3<f32> {
+  return vec3<f32>(
+    probe_sh_irradiance_ch(sh.sh_r, n),
+    probe_sh_irradiance_ch(sh.sh_g, n),
+    probe_sh_irradiance_ch(sh.sh_b, n),
+  );
+}
+
+fn probe_eval_sh_radiance(sh: ProbeShAccum, w: vec3<f32>) -> vec3<f32> {
+  return vec3<f32>(
+    probe_sh_radiance_ch(sh.sh_r, w),
+    probe_sh_radiance_ch(sh.sh_g, w),
+    probe_sh_radiance_ch(sh.sh_b, w),
+  );
+}
+
+fn probe_eval_sh_spec(sh: ProbeShAccum, r_dir: vec3<f32>, k1: f32) -> vec3<f32> {
+  return vec3<f32>(
+    probe_sh_spec_radiance_ch(sh.sh_r, r_dir, k1),
+    probe_sh_spec_radiance_ch(sh.sh_g, r_dir, k1),
+    probe_sh_spec_radiance_ch(sh.sh_b, r_dir, k1),
+  );
 }
 
 // Fallback irradiance fill before probes exist or when no valid probe covers a cell.
@@ -188,120 +157,73 @@ fn probe_fill_irradiance(cell: u32, pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
   return sky_irradiance_sh(n) * eval_corner_ambient(cells[cell], pos.xy);
 }
 
-// Shared probe-atlas irradiance query (strict then loose per cell + linear edge blend across
-// passable portals). Returns `w = 0` when no valid probe covers `(cell, pos)` yet.
-fn probe_atlas_irradiance_at(cell: u32, pos: vec3<f32>, n: vec3<f32>) -> ProbeAccum {
-  let cap = probe_capacity();
-  if (cell >= u.counts.y || cell >= cap || (env.probe_grid.w & 1u) == 0u) {
-    return ProbeAccum(vec3<f32>(0.0), 0.0);
-  }
-  let c = cells[cell];
-  let q = pos + n * PROBE_NORMAL_BIAS;
-  var sum = vec3<f32>(0.0);
-  var wsum = 0.0;
-  let a = probe_cell_irradiance(cell, q, n);
-  if (a.w > 0.0) {
-    sum = sum + a.e / a.w;
-    wsum = wsum + 1.0;
-  }
-  for (var e: u32 = 0u; e < 4u; e = e + 1u) {
-    let de = max(edge_coords(e, q.xy).x, 0.0);
-    if (de >= PROBE_EDGE_BLEND) { continue; }
-    let to = c.e_to[e];
-    let info = c.e_info[e];
-    let k = edge_kind(info);
-    if (to == NO_CELL || to >= u.counts.y || to >= cap || k == KIND_WALL || k == KIND_EXIT) { continue; }
-    let e2 = edge_to_edge(info);
-    let fl = edge_flip(info);
-    let q2 = vec3<f32>(cross_point(e, e2, fl, q.xy) + edge_n(e2) * de, q.z + c.e_dz[e]);
-    let n2 = vec3<f32>(cross_dir(e, e2, fl, n.xy), n.z);
-    let b = probe_cell_irradiance(to, q2, n2);
-    if (b.w > 0.0) {
-      let we = 1.0 - de / PROBE_EDGE_BLEND;
-      sum = sum + (b.e / b.w) * we;
-      wsum = wsum + we;
-    }
-  }
-  if (wsum <= 0.0) {
-    return ProbeAccum(vec3<f32>(0.0), 0.0);
-  }
-  return ProbeAccum(max(sum / wsum, vec3<f32>(0.0)), wsum);
-}
-
-fn indirect_diffuse_primary(cell: u32, pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
-  let acc = probe_atlas_irradiance_at(cell, pos, n);
-  if (acc.w <= 0.0) {
-    return probe_fill_irradiance(cell, pos, n);
-  }
-  return acc.e;
-}
-
-// Weighted irradiance E(n) and incoming directional radiance L(w_dir) of `cell`'s probes
-// around q (cell chart), sharing identical probe weights and one atlas load per probe.
-fn probe_cell_accum_pair(
-  cell: u32,
-  q: vec3<f32>,
-  n: vec3<f32>,
-  w_dir: vec3<f32>,
-  strict: bool,
-) -> ProbePairAccum {
+// Unified weighted L1 SH accumulation over `cell`'s 2x2x4 probe grid around `q` (cell chart).
+fn probe_cell_sh(cell: u32, q: vec3<f32>, n: vec3<f32>, strict: bool) -> ProbeShAccum {
   let c = cells[cell];
   let tx = clamp((q.x - 0.25) * 2.0, 0.0, 1.0);
   let ty = clamp((q.y - 0.25) * 2.0, 0.0, 1.0);
+  let top = probe_top();
   let soft = select(PROBE_VIS_SOFTNESS_DEFAULT, env.probe.z, (env.probe.z > 0.0));
-  var acc = ProbePairAccum(vec3<f32>(0.0), vec3<f32>(0.0), 0.0);
+  let base = probe_texel(cell, 0u, 0u);
+  var acc = ProbeShAccum(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), 0.0);
 
   for (var col: u32 = 0u; col < 4u; col = col + 1u) {
     let ix = col & 1u;
     let iy = col >> 1u;
     let wxy = select(1.0 - tx, tx, ix == 1u) * select(1.0 - ty, ty, iy == 1u);
     if (wxy <= 0.0) { continue; }
-    let z0 = probe_pos(c, col).z;
-    let z3 = probe_pos(c, col + 12u).z;
-    let dz_span = z3 - z0;
-    let tz = select(0.0, clamp((q.z - z0) / max(dz_span, 1.0e-4) * 3.0, 0.0, 3.0), (dz_span > 1.0e-4));
+    let xy = vec2<f32>(0.25 + 0.5 * f32(ix), 0.25 + 0.5 * f32(iy));
+    let zf = plane_at(c.floor, xy);
+    let zc = plane_at(c.ceil, xy);
+    var lo = zf + PROBE_FLOOR_OFFSET;
+    var hi = min(zc - PROBE_FLOOR_OFFSET, zf + top);
+    if (hi < lo) {
+      let mid = 0.5 * (zf + zc);
+      lo = mid;
+      hi = mid;
+    }
+    let dz_span = hi - lo;
+    let tz = select(0.0, clamp((q.z - lo) / max(dz_span, 1.0e-4) * 3.0, 0.0, 3.0), (dz_span > 1.0e-4));
     let k0 = min(u32(floor(tz)), 2u);
     let fz = tz - f32(k0);
 
     for (var kk: u32 = 0u; kk < 2u; kk = kk + 1u) {
       let wz = select(1.0 - fz, fz, kk == 1u);
       if (wz <= 0.0) { continue; }
-      let probe = col + 4u * (k0 + kk);
-      let vis1 = textureLoad(t_probe_atlas, probe_texel(cell, probe, 4u), 0);
+      let layer = k0 + kk;
+      let px = base.x + i32(col + 4u * layer);
+      let vis1 = textureLoad(t_probe_atlas, vec2<i32>(px, base.y + 4), 0);
       if (!probe_is_valid(vis1)) { continue; }
       var w = wxy * wz;
       if (strict) {
-        let vis0 = textureLoad(t_probe_atlas, probe_texel(cell, probe, 3u), 0);
-        let pp = probe_pos(c, probe);
+        let vis0 = textureLoad(t_probe_atlas, vec2<i32>(px, base.y + 3), 0);
+        let pp = vec3<f32>(xy, lo + dz_span * f32(layer) / 3.0);
         let diff = q - pp;
-        let r = length(diff);
-        let bf_t = (dot(-diff / max(r, 1.0e-4), n) + 1.0) * 0.5;
-        w = w * (bf_t * bf_t + 0.2);
-        if (r > 1.0e-4) {
-          let d = diff / r;
-          let mean_d =
-            d.x * d.x * select(vis0.y, vis0.x, (d.x > 0.0)) +
-            d.y * d.y * select(vis0.w, vis0.z, (d.y > 0.0)) +
-            d.z * d.z * select(vis1.y, vis1.x, (d.z > 0.0));
-          w = w * (1.0 - smoothstep(mean_d, mean_d + soft, r));
+        let r2 = dot(diff, diff);
+        let inv_r = inverseSqrt(max(r2, 1.0e-8));
+        let r = r2 * inv_r;
+        let d = diff * inv_r;
+        let bf_t = (dot(-d, n) + 1.0) * 0.5;
+        w = w * (bf_t * bf_t + 0.05);
+        if (r2 > 1.0e-8) {
+          let vis_lim = vec3<f32>(
+            select(vis0.y, vis0.x, (diff.x > 0.0)),
+            select(vis0.w, vis0.z, (diff.y > 0.0)),
+            select(vis1.y, vis1.x, (diff.z > 0.0)),
+          );
+          let mean_d = dot(d * d, vis_lim);
+          let axis_ex = abs(diff) - vis_lim * PROBE_VIS_AXIS_SCALE;
+          let excess = max(r - mean_d, max(axis_ex.x, max(axis_ex.y, axis_ex.z)));
+          w = w * (1.0 - smoothstep(0.0, soft, excess));
         }
       }
       if (w > 0.0) {
-        let sh_r = textureLoad(t_probe_atlas, probe_texel(cell, probe, 0u), 0);
-        let sh_g = textureLoad(t_probe_atlas, probe_texel(cell, probe, 1u), 0);
-        let sh_b = textureLoad(t_probe_atlas, probe_texel(cell, probe, 2u), 0);
-        let e_p = vec3<f32>(
-          probe_sh_irradiance_ch(sh_r, n),
-          probe_sh_irradiance_ch(sh_g, n),
-          probe_sh_irradiance_ch(sh_b, n),
-        );
-        let l_p = vec3<f32>(
-          probe_sh_radiance_ch(sh_r, w_dir),
-          probe_sh_radiance_ch(sh_g, w_dir),
-          probe_sh_radiance_ch(sh_b, w_dir),
-        );
-        acc.e = acc.e + w * e_p;
-        acc.l = acc.l + w * l_p;
+        let sh_r = textureLoad(t_probe_atlas, vec2<i32>(px, base.y), 0);
+        let sh_g = textureLoad(t_probe_atlas, vec2<i32>(px, base.y + 1), 0);
+        let sh_b = textureLoad(t_probe_atlas, vec2<i32>(px, base.y + 2), 0);
+        acc.sh_r = acc.sh_r + w * sh_r;
+        acc.sh_g = acc.sh_g + w * sh_g;
+        acc.sh_b = acc.sh_b + w * sh_b;
         acc.w = acc.w + w;
       }
     }
@@ -309,202 +231,144 @@ fn probe_cell_accum_pair(
   return acc;
 }
 
-fn probe_cell_pair(cell: u32, q: vec3<f32>, n: vec3<f32>, w_dir: vec3<f32>) -> ProbePairAccum {
-  let a = probe_cell_accum_pair(cell, q, n, w_dir, true);
-  if (a.w >= PROBE_MIN_WEIGHT) {
-    return a;
-  }
-  return probe_cell_accum_pair(cell, q, n, w_dir, false);
-}
-
-// Joint evaluation of primary-hit probe irradiance E_probe(n) and incoming directional radiance
-// L_probe(w_dir) using the exact same weighted probes and edge-blending across portals.
-fn probe_indirect_and_dir(cell: u32, pos: vec3<f32>, n: vec3<f32>, w_dir: vec3<f32>) -> ProbeIndirect {
+// Unified probe-atlas L1 SH lookup (strict visibility jointly across own cell and optional open
+// portal neighbours, falling back to loose on the own cell only if total strict weight < threshold).
+// Returns normalized L1 SH in `cell`'s chart (`w == 0` when no valid probe covers `(cell, pos)`).
+fn probe_atlas_sh(cell: u32, pos: vec3<f32>, n: vec3<f32>, edge_blend: bool) -> ProbeShAccum {
+  let zero = ProbeShAccum(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), 0.0);
   let cap = probe_capacity();
   if (cell >= u.counts.y || cell >= cap || (env.probe_grid.w & 1u) == 0u) {
-    let fill = probe_fill_irradiance(cell, pos, n);
-    return ProbeIndirect(fill, fill / PI, false);
+    return zero;
   }
   let c = cells[cell];
   let q = pos + n * PROBE_NORMAL_BIAS;
-  var sum_e = vec3<f32>(0.0);
-  var sum_l = vec3<f32>(0.0);
+  let max_slots = select(1u, 5u, edge_blend);
+
+  var sum_r = vec4<f32>(0.0);
+  var sum_g = vec4<f32>(0.0);
+  var sum_b = vec4<f32>(0.0);
   var wsum = 0.0;
-  let a = probe_cell_pair(cell, q, n, w_dir);
-  if (a.w > 0.0) {
-    let inv_w = 1.0 / a.w;
-    sum_e = sum_e + a.e * inv_w;
-    sum_l = sum_l + a.l * inv_w;
-    wsum = wsum + 1.0;
-  }
-  for (var e: u32 = 0u; e < 4u; e = e + 1u) {
-    let de = max(edge_coords(e, q.xy).x, 0.0);
-    if (de >= PROBE_EDGE_BLEND) { continue; }
-    let to = c.e_to[e];
-    let info = c.e_info[e];
-    let k = edge_kind(info);
-    if (to == NO_CELL || to >= u.counts.y || to >= cap || k == KIND_WALL || k == KIND_EXIT) { continue; }
-    let e2 = edge_to_edge(info);
-    let fl = edge_flip(info);
-    let q2 = vec3<f32>(cross_point(e, e2, fl, q.xy) + edge_n(e2) * de, q.z + c.e_dz[e]);
-    let n2 = vec3<f32>(cross_dir(e, e2, fl, n.xy), n.z);
-    let w2 = vec3<f32>(cross_dir(e, e2, fl, w_dir.xy), w_dir.z);
-    let b = probe_cell_pair(to, q2, n2, w2);
-    if (b.w > 0.0) {
-      let we = 1.0 - de / PROBE_EDGE_BLEND;
-      let inv_w = we / b.w;
-      sum_e = sum_e + b.e * inv_w;
-      sum_l = sum_l + b.l * inv_w;
-      wsum = wsum + we;
+
+  for (var pass_i: u32 = 0u; pass_i < 2u; pass_i = pass_i + 1u) {
+    let strict = pass_i == 0u;
+    let slots = select(1u, max_slots, strict);
+    for (var slot: u32 = 0u; slot < slots; slot = slot + 1u) {
+      var cur_cell = cell;
+      var cur_q = q;
+      var cur_n = n;
+      var we = 1.0;
+      var e_out = 0u;
+      var e_in = 0u;
+      var fl = false;
+      if (slot > 0u) {
+        let e = slot - 1u;
+        let de = max(edge_coords(e, q.xy).x, 0.0);
+        if (de >= PROBE_EDGE_BLEND) { continue; }
+        let to = c.e_to[e];
+        let info = c.e_info[e];
+        let k = edge_kind(info);
+        if (to == NO_CELL || to >= u.counts.y || to >= cap || k == KIND_WALL || k == KIND_EXIT) { continue; }
+        e_out = e;
+        e_in = edge_to_edge(info);
+        fl = edge_flip(info);
+        cur_cell = to;
+        cur_q = vec3<f32>(cross_point(e_out, e_in, fl, q.xy) + edge_n(e_in) * de, q.z + c.e_dz[e]);
+        cur_n = vec3<f32>(cross_dir(e_out, e_in, fl, n.xy), n.z);
+        we = 1.0 - de / PROBE_EDGE_BLEND;
+      }
+      let a = probe_cell_sh(cur_cell, cur_q, cur_n, strict);
+      if (a.w > 0.0) {
+        var sr = a.sh_r;
+        var sg = a.sh_g;
+        var sb = a.sh_b;
+        if (slot > 0u) {
+          sr = probe_sh_from_neighbor(sr, e_out, e_in, fl);
+          sg = probe_sh_from_neighbor(sg, e_out, e_in, fl);
+          sb = probe_sh_from_neighbor(sb, e_out, e_in, fl);
+        }
+        sum_r = sum_r + sr * we;
+        sum_g = sum_g + sg * we;
+        sum_b = sum_b + sb * we;
+        wsum = wsum + a.w * we;
+      }
     }
+    if (!strict || wsum >= PROBE_MIN_WEIGHT) {
+      break;
+    }
+    sum_r = vec4<f32>(0.0);
+    sum_g = vec4<f32>(0.0);
+    sum_b = vec4<f32>(0.0);
+    wsum = 0.0;
   }
+
   if (wsum <= 0.0) {
+    return zero;
+  }
+  let inv_w = 1.0 / wsum;
+  return ProbeShAccum(sum_r * inv_w, sum_g * inv_w, sum_b * inv_w, wsum);
+}
+
+fn indirect_diffuse_primary(cell: u32, pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+  let sh = probe_atlas_sh(cell, pos, n, true);
+  if (sh.w <= 0.0) {
+    return probe_fill_irradiance(cell, pos, n);
+  }
+  return probe_eval_sh_irradiance(sh, n);
+}
+
+// Joint evaluation of primary-hit probe irradiance E_probe(n) and incoming directional radiance
+// L_probe(w_dir) from the exact same visibility-weighted L1 SH field across portals.
+fn probe_indirect_and_dir(cell: u32, pos: vec3<f32>, n: vec3<f32>, w_dir: vec3<f32>) -> ProbeIndirect {
+  let sh = probe_atlas_sh(cell, pos, n, true);
+  if (sh.w <= 0.0) {
     let fill = probe_fill_irradiance(cell, pos, n);
     return ProbeIndirect(fill, fill / PI, false);
   }
-  let inv_wsum = 1.0 / wsum;
   return ProbeIndirect(
-    max(sum_e * inv_wsum, vec3<f32>(0.0)),
-    max(sum_l * inv_wsum, vec3<f32>(0.0)),
+    probe_eval_sh_irradiance(sh, n),
+    probe_eval_sh_radiance(sh, w_dir),
     true,
   );
 }
 
 // Incoming L1 SH radiance L_probe(w) (cd/m2, clamped >= 0) at (cell, pos) in direction `w`.
 fn probe_radiance_dir(cell: u32, pos: vec3<f32>, w: vec3<f32>) -> vec3<f32> {
-  return probe_indirect_and_dir(cell, pos, w, w).rad;
-}
-
-// Weighted rough specular L1 SH radiance of `cell`'s probes around `q` along `r_dir`.
-fn probe_cell_spec_accum(
-  cell: u32,
-  q: vec3<f32>,
-  n: vec3<f32>,
-  r_dir: vec3<f32>,
-  k1: f32,
-  strict: bool,
-) -> ProbeAccum {
-  let c = cells[cell];
-  let tx = clamp((q.x - 0.25) * 2.0, 0.0, 1.0);
-  let ty = clamp((q.y - 0.25) * 2.0, 0.0, 1.0);
-  let soft = select(PROBE_VIS_SOFTNESS_DEFAULT, env.probe.z, (env.probe.z > 0.0));
-  var acc = ProbeAccum(vec3<f32>(0.0), 0.0);
-
-  for (var col: u32 = 0u; col < 4u; col = col + 1u) {
-    let ix = col & 1u;
-    let iy = col >> 1u;
-    let wxy = select(1.0 - tx, tx, ix == 1u) * select(1.0 - ty, ty, iy == 1u);
-    if (wxy <= 0.0) { continue; }
-    let z0 = probe_pos(c, col).z;
-    let z3 = probe_pos(c, col + 12u).z;
-    let dz_span = z3 - z0;
-    let tz = select(0.0, clamp((q.z - z0) / max(dz_span, 1.0e-4) * 3.0, 0.0, 3.0), (dz_span > 1.0e-4));
-    let k0 = min(u32(floor(tz)), 2u);
-    let fz = tz - f32(k0);
-
-    for (var kk: u32 = 0u; kk < 2u; kk = kk + 1u) {
-      let wz = select(1.0 - fz, fz, kk == 1u);
-      if (wz <= 0.0) { continue; }
-      let probe = col + 4u * (k0 + kk);
-      let vis1 = textureLoad(t_probe_atlas, probe_texel(cell, probe, 4u), 0);
-      if (!probe_is_valid(vis1)) { continue; }
-      var w = wxy * wz;
-      if (strict) {
-        let vis0 = textureLoad(t_probe_atlas, probe_texel(cell, probe, 3u), 0);
-        let pp = probe_pos(c, probe);
-        let diff = q - pp;
-        let r = length(diff);
-        let bf_t = (dot(-diff / max(r, 1.0e-4), n) + 1.0) * 0.5;
-        w = w * (bf_t * bf_t + 0.2);
-        if (r > 1.0e-4) {
-          let d = diff / r;
-          let mean_d =
-            d.x * d.x * select(vis0.y, vis0.x, (d.x > 0.0)) +
-            d.y * d.y * select(vis0.w, vis0.z, (d.y > 0.0)) +
-            d.z * d.z * select(vis1.y, vis1.x, (d.z > 0.0));
-          w = w * (1.0 - smoothstep(mean_d, mean_d + soft, r));
-        }
-      }
-      if (w > 0.0) {
-        let sh_r = textureLoad(t_probe_atlas, probe_texel(cell, probe, 0u), 0);
-        let sh_g = textureLoad(t_probe_atlas, probe_texel(cell, probe, 1u), 0);
-        let sh_b = textureLoad(t_probe_atlas, probe_texel(cell, probe, 2u), 0);
-        let l_p = vec3<f32>(
-          probe_sh_spec_radiance_ch(sh_r, r_dir, k1),
-          probe_sh_spec_radiance_ch(sh_g, r_dir, k1),
-          probe_sh_spec_radiance_ch(sh_b, r_dir, k1),
-        );
-        acc.e = acc.e + w * l_p;
-        acc.w = acc.w + w;
-      }
-    }
+  let sh = probe_atlas_sh(cell, pos, w, false);
+  if (sh.w <= 0.0) {
+    return probe_fill_irradiance(cell, pos, w) / PI;
   }
-  return acc;
-}
-
-fn probe_cell_spec(cell: u32, q: vec3<f32>, n: vec3<f32>, r_dir: vec3<f32>, k1: f32) -> ProbeAccum {
-  let a = probe_cell_spec_accum(cell, q, n, r_dir, k1, true);
-  if (a.w >= PROBE_MIN_WEIGHT) {
-    return a;
-  }
-  return probe_cell_spec_accum(cell, q, n, r_dir, k1, false);
+  return probe_eval_sh_radiance(sh, w);
 }
 
 // Rough specular probe radiance (cd/m2) at `(cell, pos)` with shading normal `n`, reflection
 // direction `r_dir`, and perceptual roughness `rough` (portal-blended across open edges).
 fn probe_spec_radiance_n(cell: u32, pos: vec3<f32>, n: vec3<f32>, r_dir: vec3<f32>, rough: f32) -> vec3<f32> {
-  let cap = probe_capacity();
-  if (cell >= u.counts.y || cell >= cap || (env.probe_grid.w & 1u) == 0u) {
+  let sh = probe_atlas_sh(cell, pos, n, true);
+  if (sh.w <= 0.0) {
     return probe_fill_irradiance(cell, pos, r_dir) / PI;
   }
   let k1 = mix(1.0, 2.0 / 3.0, clamp(rough * rough, 0.0, 1.0));
-  let c = cells[cell];
-  let q = pos + n * PROBE_NORMAL_BIAS;
-  var sum = vec3<f32>(0.0);
-  var wsum = 0.0;
-  let a = probe_cell_spec(cell, q, n, r_dir, k1);
-  if (a.w > 0.0) {
-    sum = sum + a.e / a.w;
-    wsum = wsum + 1.0;
-  }
-  for (var e: u32 = 0u; e < 4u; e = e + 1u) {
-    let de = max(edge_coords(e, q.xy).x, 0.0);
-    if (de >= PROBE_EDGE_BLEND) { continue; }
-    let to = c.e_to[e];
-    let info = c.e_info[e];
-    let k = edge_kind(info);
-    if (to == NO_CELL || to >= u.counts.y || to >= cap || k == KIND_WALL || k == KIND_EXIT) { continue; }
-    let e2 = edge_to_edge(info);
-    let fl = edge_flip(info);
-    let q2 = vec3<f32>(cross_point(e, e2, fl, q.xy) + edge_n(e2) * de, q.z + c.e_dz[e]);
-    let n2 = vec3<f32>(cross_dir(e, e2, fl, n.xy), n.z);
-    let r2 = vec3<f32>(cross_dir(e, e2, fl, r_dir.xy), r_dir.z);
-    let b = probe_cell_spec(to, q2, n2, r2, k1);
-    if (b.w > 0.0) {
-      let we = 1.0 - de / PROBE_EDGE_BLEND;
-      sum = sum + (b.e / b.w) * we;
-      wsum = wsum + we;
-    }
-  }
-  if (wsum <= 0.0) {
-    return probe_fill_irradiance(cell, pos, r_dir) / PI;
-  }
-  return max(sum / wsum, vec3<f32>(0.0));
+  return probe_eval_sh_spec(sh, r_dir, k1);
 }
 
 fn probe_spec_radiance(cell: u32, pos: vec3<f32>, r_dir: vec3<f32>, rough: f32) -> vec3<f32> {
   return probe_spec_radiance_n(cell, pos, r_dir, r_dir, rough);
 }
 
-// Secondary-hit probe irradiance (cells, meshes, and multi-bounce probe rays): reads the probe
-// atlas with edge blending. Returns 0 when probes are active but a cell has no folded data yet
-// (preventing fake sky fill from leaking into sealed interiors on frame 1); falls back to
-// `probe_fill_irradiance` when probe updates are disabled.
+// Secondary-hit probe irradiance (cells, meshes, and multi-bounce probe rays): single-cell probe
+// lookup (no 4-neighbour portal blend, since secondary hits are already hemisphere-integrated).
+// Returns 0 when probes are active but a cell has no folded data yet (preventing fake sky fill
+// from leaking into sealed interiors on frame 1); falls back to `probe_fill_irradiance` when
+// probe updates are disabled.
 fn secondary_probe_irradiance(cell: u32, pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
   if ((env.probe_grid.w & 1u) == 0u) {
     return probe_fill_irradiance(cell, pos, n);
   }
-  return probe_atlas_irradiance_at(cell, pos, n).e;
+  let sh = probe_atlas_sh(cell, pos, n, false);
+  if (sh.w <= 0.0) {
+    return vec3<f32>(0.0);
+  }
+  return probe_eval_sh_irradiance(sh, n);
 }
 
 // Radiance (cd/m2, not pre-exposed) of DebugView::Probes at a primary hit: the hit cell's nearest
