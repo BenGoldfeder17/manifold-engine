@@ -31,7 +31,7 @@ pub enum Denoise {
 pub struct DenoiseTuning {
     /// Longest diffuse history, frames (the blend never goes below `1 / this`). Default: 32.
     pub diff_max_len: f32,
-    /// Lowest blend factor of the moments (they track variance faster than colour). Default: 0.2.
+    /// Lowest blend factor of the moments (they track variance faster than colour). Default: 0.15.
     pub moments_alpha_min: f32,
     /// Antilag threshold in standard deviations; 0 turns the antilag rule off. Default: 3.0.
     pub antilag_k: f32,
@@ -43,13 +43,13 @@ pub struct DenoiseTuning {
     pub spec_len_rough: f32,
     /// Below this roughness the specular history follows the reflected image; 0 = never. Default: 0.3.
     pub virtual_max_rough: f32,
-    /// Specular antilag threshold in standard deviations; 0 = off. Default: 3.0.
+    /// Specular antilag threshold in standard deviations; 0 = off. Default: 5.0.
     pub spec_antilag_k: f32,
-    /// A-trous iterations (steps 1, 2, 4); 0 = no spatial filter (and no history feedback). Default: 3.
+    /// A-trous iterations (steps 1, 2, 4); 0 = no spatial filter (and no history feedback). Default: 2.
     pub filter_iterations: u32,
-    /// Luminance edge stop, in standard deviations. Default: 4.0.
+    /// Luminance edge stop, in standard deviations. Default: 3.0.
     pub sigma_luminance: f32,
-    /// Visibility edge stop, in standard deviations. Default: 4.0.
+    /// Visibility edge stop, in standard deviations. Default: 2.5.
     pub sigma_visibility: f32,
     /// Exponent of the G-buffer-normal stop. Default: 64.0.
     pub normal_power: f32,
@@ -69,16 +69,16 @@ impl Default for DenoiseTuning {
     fn default() -> Self {
         Self {
             diff_max_len: 32.0,
-            moments_alpha_min: 0.2,
+            moments_alpha_min: 0.15,
             antilag_k: 3.0,
             antilag_len: 2.0,
             spec_len_smooth: 4.0,
             spec_len_rough: 24.0,
             virtual_max_rough: 0.3,
-            spec_antilag_k: 3.0,
-            filter_iterations: 3,
-            sigma_luminance: 4.0,
-            sigma_visibility: 4.0,
+            spec_antilag_k: 5.0,
+            filter_iterations: 2,
+            sigma_luminance: 3.0,
+            sigma_visibility: 2.5,
             normal_power: 64.0,
             shading_normal_power: 128.0,
             plane_sigma_px: 1.0,
