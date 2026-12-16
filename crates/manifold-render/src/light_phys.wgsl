@@ -207,12 +207,18 @@ struct PendingHit {
   sun_vis: f32,  // -1 unknown, else 0..1
 }
 
-// cell = luminaire source cell (emitter with visible geometry) or NO_CELL (no geometry).
+const LLS_FLAG_SAMPLED_EMITTER: u32 = 1u;
+const LLS_FLAG_STOCHASTIC: u32 = 2u;
+const LLS_FLAG_REACTIVE: u32 = 4u;
+
+// cell = luminaire source cell (emitter with visible geometry) or NO_CELL (no geometry);
+// flags = LLS_FLAG_* bits.
 struct LocalLightSample {
   pos: vec3<f32>,
   cell: u32,
   weight: vec3<f32>,
   valid: bool,
+  flags: u32,
 }
 
 struct SurfaceSample {

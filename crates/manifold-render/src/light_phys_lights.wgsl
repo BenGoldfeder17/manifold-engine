@@ -1,6 +1,7 @@
-// Physical local light selection (profiled ceiling-panel luminaires), unified physical inverse-square
-// falloff with emitter cosine, unshadowed dynamic/flashlight lighting in candela/lux, and
-// sampled-emitter classification (shared by light and probe modules).
+// Physical local light selection via exhaustive single-pass Weighted Reservoir Sampling (RIS)
+// over baked ceiling-panel luminaires and cell-sorted dynamic lights (Point / Sphere / Rect / Disc),
+// unified physical inverse-square falloff with emitter cosine, unshadowed dynamic/flashlight
+// lighting in candela/lux, and sampled-emitter classification (shared by light and probe modules).
 
 const PANEL_SIZE: vec2<f32> = vec2<f32>(0.52, 0.32);             // default CEIL_TILE panel (uv 0.24..0.76 x 0.34..0.66)
 const PANEL_RADIANCE: vec3<f32> = vec3<f32>(3.8, 3.648, 3.268);  // (1.0, 0.96, 0.86) * 3.8, stylised units
@@ -119,40 +120,6 @@ fn luminaire_point_irradiance(src: u32, prof_id: u32, q: vec3<f32>, pos: vec3<f3
   );
 }
 
-fn pick_local_light(cell: u32, pos: vec3<f32>, n: vec3<f32>, xi: vec2<f32>) -> LocalLightSample {
-  let c = cells[cell];
-  var m: u32 = 0u;
-  for (var k: u32 = 0u; k < u32(LIGHTS_PER_CELL); k = k + 1u) {
-    if (luminaire_usable(c, k)) {
-      m = m + 1u;
-    }
-  }
-  if (m == 0u) {
-    return LocalLightSample(vec3<f32>(0.0), NO_CELL, vec3<f32>(0.0), false);
-  }
-  let scaled = xi.x * f32(m);
-  let target_j = min(u32(scaled), m - 1u);
-  let xx = scaled - f32(target_j);
-  var seen: u32 = 0u;
-  for (var k: u32 = 0u; k < u32(LIGHTS_PER_CELL); k = k + 1u) {
-    if (!luminaire_usable(c, k)) { continue; }
-    if (seen == target_j) {
-      let raw = c.light_src[k];
-      let src = light_src_cell(raw);
-      let prof_id = light_src_profile(raw);
-      let prof = light_profile_get(prof_id);
-      let q = c.lights[k].xyz + vec3<f32>((xx - 0.5) * prof.geom.x, (xi.y - 0.5) * prof.geom.y, 0.0);
-      let irr = luminaire_point_irradiance(src, prof_id, q, pos);
-      if (irr.x <= 0.0 && irr.y <= 0.0 && irr.z <= 0.0) {
-        return LocalLightSample(vec3<f32>(0.0), NO_CELL, vec3<f32>(0.0), false);
-      }
-      return LocalLightSample(q, src, irr * f32(m), true);
-    }
-    seen = seen + 1u;
-  }
-  return LocalLightSample(vec3<f32>(0.0), NO_CELL, vec3<f32>(0.0), false);
-}
-
 // Axial luminous intensity (cd) of a dynamic light record (applying any non-zero `profile_id` tint).
 fn dyn_light_intensity_cd(dl: GpuDynamicLight) -> vec3<f32> {
   var cd: vec3<f32>;
@@ -179,6 +146,254 @@ fn dyn_light_spot_cos(dl: GpuDynamicLight) -> f32 {
   return sc;
 }
 
+// Unshadowed RIS target weight for baked luminaire slot `k` of `c` at receiver `(pos, n)`.
+fn luminaire_target_weight(c: Cell, k: u32, pos: vec3<f32>, n: vec3<f32>) -> f32 {
+  if (!luminaire_usable(c, k)) {
+    return 0.0;
+  }
+  let raw = c.light_src[k];
+  let src = light_src_cell(raw);
+  let prof_id = light_src_profile(raw);
+  let prof = light_profile_get(prof_id);
+  let q_c = c.lights[k].xyz;
+  let lv = q_c - pos;
+  let d = length(lv);
+  if (d < 1.0e-4) {
+    return 0.0;
+  }
+  let extent = length(prof.geom.xy) * 0.5;
+  let plane_dist = dot(n, lv);
+  if (plane_dist + extent <= 0.0) {
+    return 0.0;
+  }
+  let ndl_est = max(plane_dist / d, 0.1 * clamp((plane_dist + extent) / max(extent, 1.0e-4), 0.0, 1.0));
+  let irr = luminaire_point_irradiance(src, prof_id, q_c, pos);
+  return max(phys_luminance(irr) * ndl_est, 0.0);
+}
+
+// Unshadowed RIS target weight for dynamic light record `dl` at receiver `(pos, n)`.
+fn dyn_light_target_weight(dl: GpuDynamicLight, pos: vec3<f32>, n: vec3<f32>) -> f32 {
+  let center = dl.pos_radius.xyz;
+  let lv = center - pos;
+  let d = length(lv);
+  let rad = max(dl.pos_radius.w, 0.1);
+  if (d >= rad || d < 1.0e-4) {
+    return 0.0;
+  }
+  let shape = dl.cell_flags.y & LIGHT_FLAG_SHAPE_MASK;
+  var extent = 0.0;
+  if (shape == LIGHT_SHAPE_SPHERE || shape == LIGHT_SHAPE_DISC) {
+    extent = max(dl.axis_u_half.w, 0.0);
+  } else if (shape == LIGHT_SHAPE_RECT) {
+    extent = length(vec2<f32>(max(dl.axis_u_half.w, 0.0), max(dl.axis_v_half.w, 0.0)));
+  }
+  let plane_dist = dot(n, lv);
+  if (plane_dist + extent <= 0.0) {
+    return 0.0;
+  }
+  let ndl_est = select(
+    max(plane_dist / d, 0.0),
+    max(plane_dist / d, 0.1 * clamp((plane_dist + extent) / max(extent, 1.0e-4), 0.0, 1.0)),
+    extent > 1.0e-4,
+  );
+  if (ndl_est <= 0.0) {
+    return 0.0;
+  }
+  let has_emit_cos = shape == LIGHT_SHAPE_RECT || shape == LIGHT_SHAPE_DISC;
+  let n_len2 = dot(dl.spot_dir_cos.xyz, dl.spot_dir_cos.xyz);
+  let emit_n = select(vec3<f32>(0.0, 0.0, -1.0), dl.spot_dir_cos.xyz * inverseSqrt(n_len2), n_len2 > 1.0e-12);
+  let two_sided = (dl.cell_flags.y & LIGHT_FLAG_TWO_SIDED) != 0u;
+  var spot_cos = dyn_light_spot_cos(dl);
+  if (spot_cos > 0.01 && extent > 1.0e-4) {
+    spot_cos = max(spot_cos - extent / max(d, extent), 0.0);
+  }
+  let irr = unified_light_irradiance(
+    dyn_light_intensity_cd(dl),
+    center,
+    pos,
+    emit_n,
+    has_emit_cos,
+    two_sided,
+    dl.spot_dir_cos.xyz,
+    spot_cos,
+    point_window(d, rad),
+  );
+  return max(phys_luminance(irr) * ndl_est, 0.0);
+}
+
+// Exhaustive single-pass weighted reservoir sampling (RIS) over all usable baked luminaires in
+// `cell` and all dynamic lights unfolded into `cell` (`only_shadow_dyn = true` skips
+// `!casts_shadow` dynamic lights already evaluated analytically in `phys_dynamic_lights`).
+// With exhaustive traversal, the unbiased estimator multiplier is `sum_w / w_chosen`.
+fn pick_local_light_ris(
+  cell: u32,
+  pos: vec3<f32>,
+  n: vec3<f32>,
+  xi: vec2<f32>,
+  u_sel: f32,
+  seed_sel: u32,
+  only_shadow_dyn: bool,
+) -> LocalLightSample {
+  let empty = LocalLightSample(vec3<f32>(0.0), NO_CELL, vec3<f32>(0.0), false, 0u);
+  if (cell >= u.counts.y) {
+    return empty;
+  }
+
+  var sum_w = 0.0;
+  var w_chosen = 0.0;
+  var cand_count = 0u;
+  var chosen_is_dyn = false;
+  var chosen_idx = 0u;
+
+  // 1. Baked ceiling-panel luminaires in `cell`.
+  let c = cells[cell];
+  for (var k: u32 = 0u; k < u32(LIGHTS_PER_CELL); k = k + 1u) {
+    let w = luminaire_target_weight(c, k, pos, n);
+    if (w <= 0.0) { continue; }
+    sum_w = sum_w + w;
+    if (cand_count == 0u) {
+      chosen_is_dyn = false;
+      chosen_idx = k;
+      w_chosen = w;
+    } else {
+      let r = select(hash_f32(seed_sel, cand_count), u_sel, cand_count == 1u);
+      if (r * sum_w < w) {
+        chosen_is_dyn = false;
+        chosen_idx = k;
+        w_chosen = w;
+      }
+    }
+    cand_count = cand_count + 1u;
+  }
+
+  // 2. Dynamic lights unfolded into `cell` (contiguous cell-sorted run).
+  let dyn_count = min((u.mode_flags.w >> 8u) & 0xFFFFu, MAX_GPU_DYN_LIGHTS);
+  let first_d = dyn_light_lower_bound(cell, dyn_count);
+  for (var di: u32 = first_d; di < dyn_count; di = di + 1u) {
+    let dl = dyn_lights[di];
+    if (dl.cell_flags.x != cell) { break; }
+    if (only_shadow_dyn && (dl.cell_flags.y & LIGHT_FLAG_CASTS_SHADOW) == 0u) { continue; }
+    let w = dyn_light_target_weight(dl, pos, n);
+    if (w <= 0.0) { continue; }
+    sum_w = sum_w + w;
+    if (cand_count == 0u) {
+      chosen_is_dyn = true;
+      chosen_idx = di;
+      w_chosen = w;
+    } else {
+      let r = select(hash_f32(seed_sel, cand_count), u_sel, cand_count == 1u);
+      if (r * sum_w < w) {
+        chosen_is_dyn = true;
+        chosen_idx = di;
+        w_chosen = w;
+      }
+    }
+    cand_count = cand_count + 1u;
+  }
+
+  if (cand_count == 0u || w_chosen <= 0.0) {
+    return empty;
+  }
+
+  let ris_mult = sum_w / w_chosen;
+  let stoch_flag = select(0u, LLS_FLAG_STOCHASTIC, cand_count > 1u);
+
+  if (!chosen_is_dyn) {
+    let raw = c.light_src[chosen_idx];
+    let src = light_src_cell(raw);
+    let prof_id = light_src_profile(raw);
+    let prof = light_profile_get(prof_id);
+    let q = c.lights[chosen_idx].xyz + vec3<f32>((xi.x - 0.5) * prof.geom.x, (xi.y - 0.5) * prof.geom.y, 0.0);
+    let irr = luminaire_point_irradiance(src, prof_id, q, pos);
+    if (irr.x <= 0.0 && irr.y <= 0.0 && irr.z <= 0.0) {
+      return empty;
+    }
+    var flags = LLS_FLAG_SAMPLED_EMITTER | stoch_flag;
+    if (cell_light(cells[src]) == LIGHT_FLICKER) {
+      flags = flags | LLS_FLAG_REACTIVE;
+    }
+    return LocalLightSample(q, src, irr * ris_mult, true, flags);
+  }
+
+  let dl = dyn_lights[chosen_idx];
+  let shape = dl.cell_flags.y & LIGHT_FLAG_SHAPE_MASK;
+  let two_sided = (dl.cell_flags.y & LIGHT_FLAG_TWO_SIDED) != 0u;
+  let sampled_em = (dl.cell_flags.y & LIGHT_FLAG_SAMPLED_EMITTER) != 0u;
+  let is_reactive = (dl.cell_flags.y & LIGHT_FLAG_REACTIVE) != 0u;
+  let center = dl.pos_radius.xyz;
+  let rad = max(dl.pos_radius.w, 0.1);
+  let d_c = length(center - pos);
+  let win = point_window(d_c, rad);
+  let intensity_cd = dyn_light_intensity_cd(dl);
+  let spot_cos = dyn_light_spot_cos(dl);
+
+  var q = center;
+  var irr = vec3<f32>(0.0);
+  if (shape == LIGHT_SHAPE_POINT) {
+    irr = unified_light_irradiance(
+      intensity_cd, q, pos, vec3<f32>(0.0, 0.0, -1.0), false, false, dl.spot_dir_cos.xyz, spot_cos, win,
+    );
+  } else if (shape == LIGHT_SHAPE_SPHERE) {
+    let r_s = max(dl.axis_u_half.w, 0.0);
+    if (r_s > 1.0e-4 && d_c > r_s + 1.0e-3) {
+      let to_pos = (pos - center) / d_c;
+      let cos_min = clamp(r_s / d_c, 0.0, 0.999);
+      let cos_t = mix(cos_min, 1.0, clamp(xi.x, 0.0, 1.0));
+      let sin_t = sqrt(max(1.0 - cos_t * cos_t, 0.0));
+      let phi = TAU * xi.y;
+      let up_ref = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(to_pos.z) < 0.9);
+      let t_ax = normalize(cross(up_ref, to_pos));
+      let b_ax = cross(to_pos, t_ax);
+      let cap_n = normalize(t_ax * (cos(phi) * sin_t) + b_ax * (sin(phi) * sin_t) + to_pos * cos_t);
+      q = center + cap_n * r_s;
+      let cap_scale = 2.0 * (1.0 - cos_min);
+      irr = unified_light_irradiance(
+        intensity_cd * cap_scale, q, pos, cap_n, true, false, dl.spot_dir_cos.xyz, spot_cos, win,
+      );
+    } else {
+      irr = unified_light_irradiance(
+        intensity_cd, q, pos, vec3<f32>(0.0, 0.0, -1.0), false, false, dl.spot_dir_cos.xyz, spot_cos, win,
+      );
+    }
+  } else {
+    let n_len2 = dot(dl.spot_dir_cos.xyz, dl.spot_dir_cos.xyz);
+    let emit_n = select(vec3<f32>(0.0, 0.0, -1.0), dl.spot_dir_cos.xyz * inverseSqrt(n_len2), n_len2 > 1.0e-12);
+    if (shape == LIGHT_SHAPE_RECT) {
+      q = center
+        + dl.axis_u_half.xyz * ((xi.x * 2.0 - 1.0) * max(dl.axis_u_half.w, 0.0))
+        + dl.axis_v_half.xyz * ((xi.y * 2.0 - 1.0) * max(dl.axis_v_half.w, 0.0));
+    } else {
+      let r_d = max(dl.axis_u_half.w, 0.0) * sqrt(clamp(xi.x, 0.0, 1.0));
+      let phi = TAU * xi.y;
+      q = center + (dl.axis_u_half.xyz * cos(phi) + dl.axis_v_half.xyz * sin(phi)) * r_d;
+    }
+    if (sampled_em && two_sided) {
+      q = q + emit_n * select(-0.01, 0.01, dot(pos - center, emit_n) >= 0.0);
+    }
+    irr = unified_light_irradiance(
+      intensity_cd, q, pos, emit_n, true, two_sided, dl.spot_dir_cos.xyz, spot_cos, win,
+    );
+  }
+
+  if (irr.x <= 0.0 && irr.y <= 0.0 && irr.z <= 0.0) {
+    return empty;
+  }
+  var flags = stoch_flag;
+  if (sampled_em) {
+    flags = flags | LLS_FLAG_SAMPLED_EMITTER;
+  }
+  if (is_reactive) {
+    flags = flags | LLS_FLAG_REACTIVE;
+  }
+  return LocalLightSample(q, NO_CELL, irr * ris_mult, true, flags);
+}
+
+fn pick_local_light(cell: u32, pos: vec3<f32>, n: vec3<f32>, xi: vec2<f32>) -> LocalLightSample {
+  let seed = hash_u32(bitcast<u32>(xi.x), bitcast<u32>(xi.y) ^ 0x9E3779B9u);
+  let u_sel = hash_f32(seed, 0u);
+  return pick_local_light_ris(cell, pos, n, xi, u_sel, seed, false);
+}
+
 fn phys_dynamic_lights(
   cell: u32,
   pos: vec3<f32>,
@@ -188,6 +403,7 @@ fn phys_dynamic_lights(
   f0: vec3<f32>,
   rough: f32,
   t: f32,
+  include_shadowed: bool,
 ) -> LightAcc {
   var acc = LightAcc(vec3<f32>(0.0), vec3<f32>(0.0));
   let min_d2 = MIN_LIGHT_DIST_M * MIN_LIGHT_DIST_M;
@@ -207,13 +423,16 @@ fn phys_dynamic_lights(
     }
   }
 
-  // Dynamic lights unfolded into `cell` (sorted by cell_flags.x)
+  // Dynamic lights unfolded into `cell` (sorted by cell_flags.x). Shadowed dynamic lights are
+  // handled via RIS in `JOB_LIGHT0`/`JOB_LIGHT1` unless `include_shadowed` is true (Quality::Off
+  // or view models).
   let dyn_count = (u.mode_flags.w >> 8u) & 0xFFFFu;
   let max_d = min(dyn_count, MAX_GPU_DYN_LIGHTS);
   let first = dyn_light_lower_bound(cell, max_d);
   for (var di: u32 = first; di < max_d; di = di + 1u) {
     let dl = dyn_lights[di];
     if (dl.cell_flags.x != cell) { break; }
+    if (!include_shadowed && (dl.cell_flags.y & LIGHT_FLAG_CASTS_SHADOW) != 0u) { continue; }
     let lv = dl.pos_radius.xyz - pos;
     let dist = length(lv);
     let rad = max(dl.pos_radius.w, 0.1);

@@ -148,7 +148,7 @@ fn fs_probe_trace(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> 
   var hit = empty_pending_hit();
   var sun_vis = -1.0;
   var light_vis = 0.0;
-  var lsamp = LocalLightSample(vec3<f32>(0.0), NO_CELL, vec3<f32>(0.0), false);
+  var lsamp = LocalLightSample(vec3<f32>(0.0), NO_CELL, vec3<f32>(0.0), false, 0u);
   var r_mx = vec2<f32>(1.0, 0.0);
   var r_my = vec2<f32>(0.0, 1.0);
 
@@ -178,17 +178,21 @@ fn fs_probe_trace(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> 
         job_iters = 0u;
         ray_active = true;
       } else if (job == PROBE_JOB_LIGHT) {
+        let n_f = select(hit.n, -hit.n, dot(hit.n, hit.dir) > 0.0);
+        let base_s = u.mode_flags.z * 16u + ray * 2u;
         let xi = vec2<f32>(
-          hash_f32(seed, u.mode_flags.z * 16u + ray * 2u + 0x40000u),
-          hash_f32(seed, u.mode_flags.z * 16u + ray * 2u + 0x40001u),
+          hash_f32(seed, base_s + 0x40000u),
+          hash_f32(seed, base_s + 0x40001u),
         );
-        lsamp = pick_local_light(hit.cell, hit.pos, hit.n, xi);
+        let u_sel = hash_f32(seed, base_s + 0x50000u);
+        let seed_sel = hash_u32(seed, base_s + 0x60000u);
+        lsamp = pick_local_light_ris(hit.cell, hit.pos, n_f, xi, u_sel, seed_sel, false);
         if (!lsamp.valid) {
           light_vis = 0.0;
           job = PROBE_JOB_DONE;
           continue;
         }
-        let l_origin = hit.pos + hit.n * 0.004;
+        let l_origin = hit.pos + n_f * 0.004;
         let lv = lsamp.pos - l_origin;
         let ld = length(lv);
         if (ld < 1.0e-3) {
@@ -199,7 +203,8 @@ fn fs_probe_trace(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> 
         r_cell = hit.cell;
         r_o = l_origin;
         r_d = lv / ld;
-        r_tmax = max(ld - 0.025, 0.005);
+        let backoff = select(0.005, 0.025, (lsamp.flags & LLS_FLAG_SAMPLED_EMITTER) != 0u);
+        r_tmax = max(ld - backoff, 0.002);
         r_t = 0.0;
         r_mirrored = (hit.mirrored & 1u) != 0u;
         r_crossed = false;

@@ -147,7 +147,17 @@ fn center_camera(cell: u32, cam_x: f32, z: f32) -> Camera {
 }
 
 fn point_light(cell: u32, pos: [f32; 3], intensity: f32) -> DynamicLightInput {
-    DynamicLightInput { cell, pos, color: [1.0, 1.0, 1.0], intensity, radius: 6.0, ..DynamicLightInput::default() }
+    // Several tangent-frame tests place grazing probe lights outside the 1x1 closed room walls
+    // (`y < 0` or `y > 1`) and test shading normals rather than wall shadow occlusion.
+    DynamicLightInput {
+        cell,
+        pos,
+        color: [1.0, 1.0, 1.0],
+        intensity,
+        radius: 6.0,
+        casts_shadow: false,
+        ..DynamicLightInput::default()
+    }
 }
 
 fn center_patch_linear(px: &[[f32; 4]], w: u32, h: u32, half: u32) -> Vec<[f32; 4]> {

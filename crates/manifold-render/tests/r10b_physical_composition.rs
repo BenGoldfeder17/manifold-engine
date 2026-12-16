@@ -472,6 +472,9 @@ fn diffuse_detail_survives_the_filter() {
         fov_y: 64.0_f32.to_radians(),
         ..Camera::default()
     };
+    // Aim the raking lights across the floor (60 deg half-angle cones) so they illuminate the
+    // acoustic-foam bump directly without blasting the surrounding courtyard brick walls to
+    // hundreds of times daylight sky radiance in secondary GI bounces.
     let dyn_lights = [
         DynamicLightInput {
             cell: yard.at(0, 1),
@@ -479,8 +482,8 @@ fn diffuse_detail_survives_the_filter() {
             color: [1.0, 0.96, 0.90],
             intensity: 1200.0,
             radius: 10.0,
-            spot_dir: [0.0; 3],
-            spot_cos: 0.0,
+            spot_dir: norm3([1.0, 0.2, -0.9]),
+            spot_cos: 0.5,
             ..DynamicLightInput::default()
         },
         DynamicLightInput {
@@ -489,8 +492,8 @@ fn diffuse_detail_survives_the_filter() {
             color: [1.0, 0.96, 0.90],
             intensity: 450.0,
             radius: 10.0,
-            spot_dir: [0.0; 3],
-            spot_cos: 0.0,
+            spot_dir: norm3([-1.3, -1.3, -1.5]),
+            spot_cos: 0.5,
             ..DynamicLightInput::default()
         },
     ];

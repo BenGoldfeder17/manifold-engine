@@ -59,7 +59,17 @@ fn mirrored_portal_world() -> (World, u32, u32) {
 }
 
 fn point_light(cell: u32, pos: [f32; 3], intensity: f32) -> DynamicLightInput {
-    DynamicLightInput { cell, pos, color: [1.0, 1.0, 1.0], intensity, radius: 6.0, ..DynamicLightInput::default() }
+    // Tangent-frame tests place grazing probe lights outside the 1x1/2x1 room walls (`y < 0` or
+    // `y > 1`) and test normal interpolation rather than wall shadow occlusion.
+    DynamicLightInput {
+        cell,
+        pos,
+        color: [1.0, 1.0, 1.0],
+        intensity,
+        radius: 6.0,
+        casts_shadow: false,
+        ..DynamicLightInput::default()
+    }
 }
 
 fn render_physical(

@@ -24,6 +24,8 @@ struct PhysPixel {
   job_weight: vec3<f32>,
   job_ldir: vec3<f32>,
   job_light_cell: u32,
+  job_light_flags: u32,
+  light_reactive: bool,
   shadow_tp: vec3<f32>,
   refl_tp: vec3<f32>,
   refl_bounces: u32,
@@ -54,7 +56,11 @@ struct PhysPixel {
 // 7: transmission (job 8)
 // 8: slot A local-light sample
 // 9: slot B local-light sample
-// 10-15: reserved
+// 10: job 0 RIS selector
+// 11: job 1 RIS selector
+// 12: slot A RIS selector
+// 13: slot B RIS selector
+// 14-15: reserved
 const PHYS_NOISE_DIMS: u32 = 16u;
 const BN_ALPHA_X: u32 = 3242174889u; // 0.7548776662 * 2^32 (1 / plastic number)
 const BN_ALPHA_Y: u32 = 2447445413u; // 0.5698402910 * 2^32 (1 / plastic number^2)
@@ -153,6 +159,8 @@ fn phys_begin_pixel(s: PrimarySurface, h: PrimaryHit, ip: vec2<i32>, pixel_seed:
   pp.job_weight = vec3<f32>(0.0);
   pp.job_ldir = vec3<f32>(0.0, 0.0, 1.0);
   pp.job_light_cell = NO_CELL;
+  pp.job_light_flags = 0u;
+  pp.light_reactive = false;
   pp.shadow_tp = vec3<f32>(1.0);
   pp.refl_tp = vec3<f32>(1.0);
   pp.refl_bounces = 0u;
@@ -193,8 +201,10 @@ fn phys_begin_pixel(s: PrimarySurface, h: PrimaryHit, ip: vec2<i32>, pixel_seed:
     }
   }
 
+  let hit_vm = (s.flags & PS_FLAG_VIEW_MODEL) != 0u;
+  let all_unshadowed = pp.quality == 0u || hit_vm;
   let dyn_acc = phys_dynamic_lights(
-    h.cell, h.pos, s.shade_n, pp.view_dir, h.primary_dir, pp.mat.f0, pp.mat.rough, h.t,
+    h.cell, h.pos, s.shade_n, pp.view_dir, h.primary_dir, pp.mat.f0, pp.mat.rough, h.t, all_unshadowed,
   );
   pp.diff = pp.diff + dyn_acc.diff;
   pp.spec = pp.spec + dyn_acc.spec;
@@ -207,8 +217,7 @@ fn phys_begin_pixel(s: PrimarySurface, h: PrimaryHit, ip: vec2<i32>, pixel_seed:
   pp.indirect_valid = true;
   pp.refl_dist = -1.0;
 
-  let hit_vm = (s.flags & PS_FLAG_VIEW_MODEL) != 0u;
-  if (pp.quality == 0u || hit_vm) {
+  if (all_unshadowed) {
     let c = cells[h.cell];
     for (var k: u32 = 0u; k < u32(LIGHTS_PER_CELL); k = k + 1u) {
       if (!luminaire_usable(c, k)) { continue; }
@@ -246,12 +255,17 @@ fn end_job(pp: ptr<function, PhysPixel>, outcome: u32) {
       let w = (*pp).job_weight * (*pp).shadow_tp;
       let n = (*pp).s.shade_n;
       let ndl = max(dot(n, (*pp).job_ldir), 0.0);
-      (*pp).diff = (*pp).diff + firefly_clamp(w * (ndl / PI), p);
-      if ((*pp).job_light_cell == NO_CELL || (*pp).mat.rough >= EMITTER_SPEC_SPLIT) {
-        (*pp).spec = (*pp).spec + firefly_clamp(
-          w * brdf_spec(n, (*pp).view_dir, (*pp).job_ldir, (*pp).mat.f0, (*pp).mat.rough),
-          p,
-        );
+      let stoch = ((*pp).job_light_flags & LLS_FLAG_STOCHASTIC) != 0u;
+      // RIS weights each candidate by its unshadowed diffuse luminance `w_i = lum(E_i * ndl_i)`,
+      // so the diffuse estimate `sum_w / w_i * E_i * ndl_i / PI` equals the true deterministic
+      // unshadowed diffuse sum (no light-selection firefly spikes, and exposure calibration at
+      // arbitrary EV stays unbiased). Specular is not in the RIS target, so multi-light specular
+      // keeps `firefly_clamp`.
+      let d_add = w * (ndl / PI);
+      (*pp).diff = (*pp).diff + scrub_nonfinite_pos(d_add);
+      if (((*pp).job_light_flags & LLS_FLAG_SAMPLED_EMITTER) == 0u || (*pp).mat.rough >= EMITTER_SPEC_SPLIT) {
+        let s_add = w * brdf_spec(n, (*pp).view_dir, (*pp).job_ldir, (*pp).mat.f0, (*pp).mat.rough);
+        (*pp).spec = (*pp).spec + select(scrub_nonfinite_pos(s_add), firefly_clamp(s_add, p), stoch);
       }
     } else if (outcome == PHYS_OUTCOME_CUT) {
       (*pp).direct_valid = false;
@@ -408,23 +422,32 @@ fn phys_start_job(
     } else if (jid == JOB_LIGHT0 || jid == JOB_LIGHT1) {
       if (jid == JOB_LIGHT0 || (*pp).quality >= 3u) {
         let xi = phys_rand2(pp, jid);
-        let ls = pick_local_light(h.cell, h.pos, s.shade_n, xi);
+        let u_sel = phys_rand2(pp, select(11u, 10u, jid == JOB_LIGHT0)).x;
+        let seed_sel = hash_u32((*pp).seed, select(0x20002u, 0x10001u, jid == JOB_LIGHT0));
+        let ls = pick_local_light_ris(h.cell, h.pos, s.shade_n, xi, u_sel, seed_sel, true);
         if (ls.valid) {
+          let shade_lv = ls.pos - h.pos;
+          let shade_d = length(shade_lv);
           let origin = h.pos + h.geom_n * 0.004;
           let lv = ls.pos - origin;
           let ldist = length(lv);
-          if (ldist >= 1.0e-3) {
-            let ldir = lv / ldist;
-            let ndl = max(dot(s.shade_n, ldir), 0.0);
+          if (shade_d >= 1.0e-3 && ldist >= 1.0e-3) {
+            let shade_ldir = shade_lv / shade_d;
+            let ndl = max(dot(s.shade_n, shade_ldir), 0.0);
             if (ndl > 0.0) {
               let picks = select(1.0, 2.0, (*pp).quality >= 3u);
               (*pp).job_weight = ls.weight / picks;
-              (*pp).job_ldir = ldir;
+              (*pp).job_ldir = shade_ldir;
               (*pp).job_light_cell = ls.cell;
+              (*pp).job_light_flags = ls.flags;
+              if ((ls.flags & LLS_FLAG_REACTIVE) != 0u) {
+                (*pp).light_reactive = true;
+              }
               (*pp).shadow_tp = vec3<f32>(1.0);
               *r_o = origin;
-              *r_d = ldir;
-              *r_tmax = max(ldist - 0.025, 0.005);
+              *r_d = lv / ldist;
+              let backoff = select(0.005, 0.025, (ls.flags & LLS_FLAG_SAMPLED_EMITTER) != 0u);
+              *r_tmax = max(ldist - backoff, 0.002);
               started = true;
             }
           }
@@ -682,7 +705,7 @@ fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
   }
 
   let p = env.exposure.x;
-  let no_light = LocalLightSample(vec3<f32>(0.0), NO_CELL, vec3<f32>(0.0), false);
+  let no_light = LocalLightSample(vec3<f32>(0.0), NO_CELL, vec3<f32>(0.0), false, 0u);
   for (var k: u32 = 0u; k < 2u; k = k + 1u) {
     var slot = (*pp).slot_b;
     if (k == 0u) {
@@ -693,7 +716,10 @@ fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
       var ls = no_light;
       if (st == SLOT_HIT) {
         let n_f = select(slot.n, -slot.n, dot(slot.n, slot.dir) > 0.0);
-        ls = pick_local_light(slot.cell, slot.pos, n_f, phys_rand2(pp, select(9u, 8u, k == 0u)));
+        let xi_s = phys_rand2(pp, select(9u, 8u, k == 0u));
+        let u_sel_s = phys_rand2(pp, select(13u, 12u, k == 0u)).x;
+        let seed_sel_s = hash_u32((*pp).seed, select(0x40004u, 0x30003u, k == 0u));
+        ls = pick_local_light_ris(slot.cell, slot.pos, n_f, xi_s, u_sel_s, seed_sel_s, false);
         if (slot.sun_vis < 0.0) {
           if (k == 0u) {
             (*pp).refl_dist = -2.0;
@@ -740,7 +766,7 @@ fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
   let cls = ((*pp).s.flags >> PS_CLASS_SHIFT) & PS_CLASS_MASK;
   let is_glass = cls == SURFACE_CLASS_THIN_GLASS || cls == SURFACE_CLASS_SOLID_GLASS;
   let is_emissive = (*pp).aux.r > 0.0 || (*pp).aux.g > 0.0 || (*pp).aux.b > 0.0;
-  let is_flicker = cell_has_flicker_luminaire((*pp).h.cell);
+  let is_flicker = (*pp).light_reactive || cell_has_flicker_luminaire((*pp).h.cell);
   let aux_flags = select(0u, AUX_FLAG_REACTIVE, is_glass || is_emissive || is_flicker);
   out.aux = vec4<f32>(f16_safe((*pp).aux * p), pack_aux_alpha_flags((*pp).direct_valid, cls, aux_flags));
   return out;
