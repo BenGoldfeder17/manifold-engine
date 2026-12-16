@@ -1393,12 +1393,21 @@ fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
   let occlusion = unpack2x16unorm((*pp).occ_gi_pad).x;
   var diff_out = vec3<f32>(0.0);
   if (!is_glass) {
+    let primary_sh = probe_atlas_sh(h_cell, h_pos, shade_n, true);
     var indirect: vec3<f32>;
     if (probes_active) {
       let has_near = quality >= 2u && gi_done && slot_state((*pp).slot_b) == SLOT_HIT;
       let gi_dir = select(shade_n, decode_oct_normal(unpack2x16snorm((*pp).gi_dir_oct)), has_near);
-      let pr = probe_indirect_and_dir(h_cell, h_pos, shade_n, gi_dir);
-      indirect = select(pr.irr / PI, max(pr.irr / PI + (gi_sum - pr.rad), vec3<f32>(0.0)), has_near);
+      var pr_irr: vec3<f32>;
+      var pr_rad: vec3<f32>;
+      if (primary_sh.w > 0.0) {
+        pr_irr = probe_eval_sh_irradiance(primary_sh, shade_n);
+        pr_rad = probe_eval_sh_radiance(primary_sh, gi_dir);
+      } else {
+        pr_irr = probe_fill_irradiance(h_cell, h_pos, shade_n);
+        pr_rad = pr_irr / PI;
+      }
+      indirect = select(pr_irr / PI, max(pr_irr / PI + (gi_sum - pr_rad), vec3<f32>(0.0)), has_near);
     } else if (quality == 3u && gi_done) {
       indirect = gi_sum;
     } else {
@@ -1406,20 +1415,25 @@ fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
     }
     indirect = indirect * occlusion;
     diff_out = ((*pp).diff + indirect) * pp_mat_kd(pp);
-  }
 
-  if (!is_glass
-      && quality >= 1u
-      && (rough >= REFLECT_MAX_ROUGHNESS || quality < 2u)
-      && ((*pp).hit_meta & PP_META_VIEW_MODEL) == 0u) {
-    let view_dir = decode_oct_normal(unpack2x16snorm((*pp).view_dir_oct));
-    let f0 = pp_mat_f0(pp);
-    let ndv = clamp(dot(shade_n, view_dir), 0.0, 1.0);
-    let r_dir = reflect(-view_dir, shade_n);
-    let dfg = env_brdf_approx(f0, rough, ndv) * spec_energy_comp(f0, rough, ndv);
-    let spec_occ = lagarde_spec_occlusion(ndv, occlusion, rough);
-    let probe_rad = probe_spec_radiance_n(h_cell, h_pos, shade_n, r_dir, rough);
-    (*pp).spec = (*pp).spec + dfg * probe_rad * spec_occ;
+    if (quality >= 1u
+        && (rough >= REFLECT_MAX_ROUGHNESS || quality < 2u)
+        && ((*pp).hit_meta & PP_META_VIEW_MODEL) == 0u) {
+      let view_dir = decode_oct_normal(unpack2x16snorm((*pp).view_dir_oct));
+      let f0 = pp_mat_f0(pp);
+      let ndv = clamp(dot(shade_n, view_dir), 0.0, 1.0);
+      let r_dir = reflect(-view_dir, shade_n);
+      let dfg = env_brdf_approx(f0, rough, ndv) * spec_energy_comp(f0, rough, ndv);
+      let spec_occ = lagarde_spec_occlusion(ndv, occlusion, rough);
+      var probe_rad: vec3<f32>;
+      if (primary_sh.w > 0.0) {
+        let k1 = mix(1.0, 2.0 / 3.0, clamp(rough * rough, 0.0, 1.0));
+        probe_rad = probe_eval_sh_spec(primary_sh, r_dir, k1);
+      } else {
+        probe_rad = probe_fill_irradiance(h_cell, h_pos, r_dir) / PI;
+      }
+      (*pp).spec = (*pp).spec + dfg * probe_rad * spec_occ;
+    }
   }
 
   if (u.mode_flags.y == 11u) {
