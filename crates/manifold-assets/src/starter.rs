@@ -93,6 +93,8 @@ pub struct MeshMaterialKeys {
     pub subsurface: Option<crate::mesh_material::SubsurfaceClass>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub normal_convention: Option<crate::mesh_material::MeshNormalConvention>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampled_emitter: Option<bool>,
     /// Keys this engine does not know (kept on round-trip, warned about).
     #[serde(flatten)]
     pub unknown: std::collections::BTreeMap<String, toml::Value>,
@@ -118,6 +120,9 @@ pub fn apply_material_keys(mesh: &mut MeshAsset, keys: &[MeshMaterialKeys]) -> V
         }
         if let Some(v) = mk.normal_convention {
             m.normal_convention = v;
+        }
+        if let Some(v) = mk.sampled_emitter {
+            m.sampled_emitter = v;
         }
     };
     for mk in keys {
@@ -2182,6 +2187,48 @@ impl AssetRegistry {
         Some((out_p, out_c))
     }
 
+    /// Mean linear RGB of an sRGB RGBA8 mesh texture layer (cached in `FrameState`).
+    fn mean_linear_rgb_for_layer(&self, word: u32, cache: &mut HashMap<u32, [f32; 3]>) -> [f32; 3] {
+        if let Some(&cached) = cache.get(&word) {
+            return cached;
+        }
+        let Some(class) = mesh_tex_class(word) else {
+            return [1.0; 3];
+        };
+        let idx = mesh_tex_index(word) as usize;
+        let (bytes, stride_px): (Option<&[u8]>, usize) = match class {
+            MeshTexClass::Standard => (self.mesh_textures.get(idx).map(|b| b.as_ref()), 1),
+            MeshTexClass::Large => (self.large_mesh_textures.get(idx).map(|b| b.as_ref()), 4),
+            MeshTexClass::Huge => (self.huge_mesh_textures.get(idx).map(|b| b.as_ref()), 8),
+        };
+        let mean = if let Some(data) = bytes
+            && data.len() >= 4
+        {
+            let lut: [f32; 256] = std::array::from_fn(|i| crate::math::srgb_to_linear(i as f32 / 255.0));
+            let step = stride_px * 4;
+            let mut sum = [0.0f64; 3];
+            let mut count = 0u64;
+            let mut off = 0usize;
+            while off + 3 < data.len() {
+                sum[0] += f64::from(lut[data[off] as usize]);
+                sum[1] += f64::from(lut[data[off + 1] as usize]);
+                sum[2] += f64::from(lut[data[off + 2] as usize]);
+                count += 1;
+                off += step;
+            }
+            if count > 0 {
+                let inv = 1.0 / count as f64;
+                [(sum[0] * inv) as f32, (sum[1] * inv) as f32, (sum[2] * inv) as f32]
+            } else {
+                [1.0; 3]
+            }
+        } else {
+            [1.0; 3]
+        };
+        cache.insert(word, mean);
+        mean
+    }
+
     pub fn build_gpu_frame_with_clips(
         &self,
         world: &World,
@@ -2429,6 +2476,7 @@ impl AssetRegistry {
             root: u32,
             count: u32,
             first_tri: u32,
+            tri_count: usize,
             aabb_min: [f32; 3],
             aabb_max: [f32; 3],
         }
@@ -2436,15 +2484,19 @@ impl AssetRegistry {
         let mut adopted: std::collections::HashSet<(usize, u32)> = std::collections::HashSet::new();
         for (job, (bvh, kind)) in jobs.iter().zip(results) {
             let first_tri = frame.tri_count() as u32;
+            let tri_count = bvh.tris.len();
             let (root, count) = append_bvh_to_frame(&mut frame, &bvh);
             stats.tail_bvhs += 1;
-            stats.tail_tris += bvh.tris.len();
+            stats.tail_tris += tri_count;
             match kind {
                 crate::gltf_mesh::PoseKind::Rigid => stats.poses_rigid += 1,
                 crate::gltf_mesh::PoseKind::Refit => stats.poses_refit += 1,
                 crate::gltf_mesh::PoseKind::Rebuilt => stats.poses_rebuilt += 1,
             }
-            posed.insert(job.key, PosedSpan { root, count, first_tri, aabb_min: bvh.aabb_min, aabb_max: bvh.aabb_max });
+            posed.insert(
+                job.key,
+                PosedSpan { root, count, first_tri, tri_count, aabb_min: bvh.aabb_min, aabb_max: bvh.aabb_max },
+            );
             if tracked_pose_keys.contains(&job.key) && !bvh.tris.is_empty() && bvh.order.len() == bvh.tris.len() {
                 frame.deform_bvhs.push(crate::DeformBvhMeta {
                     first_tri,
@@ -2470,6 +2522,19 @@ impl AssetRegistry {
         // 3. Placement pass: static meshes read from the pool and reuse cached instances when
         //    unchanged; animated meshes (and any static mesh whose pool insert was refused) read
         //    from `posed`.
+        let tex_revs =
+            (self.mesh_textures_revision, self.large_mesh_textures_revision, self.huge_mesh_textures_revision);
+        if state.tex_mean_cache_rev != tex_revs {
+            state.tex_mean_cache.clear();
+            state.tex_mean_cache_rev = tex_revs;
+            state.emissive_cache.clear();
+            state.emissive_cache_rev = u64::MAX;
+        }
+        if state.emissive_cache_rev != self.mesh_materials_revision {
+            state.emissive_cache.clear();
+            state.emissive_cache_rev = self.mesh_materials_revision;
+        }
+        let (_, dyn_tri_base) = frame.dynamic_base();
         let any_motion_key = placements.iter().any(|p| p.motion_key != 0 && !p.view_model);
         let mut visited: Vec<manifold_core::world::CellId> = Vec::new();
         for (i, p) in placements.iter().enumerate() {
@@ -2484,15 +2549,23 @@ impl AssetRegistry {
             }
             let asset = &self.meshes[idx];
             let pool_entry = if asset.rest_bvh_ref().is_some() { state.pool.entry(idx) } else { None };
-            let (from_pool, root, count, first_tri, aabb_min, aabb_max) = match pool_entry {
-                Some(entry) => (true, entry.root, entry.node_count, entry.first_tri, entry.aabb_min, entry.aabb_max),
+            let (from_pool, root, count, first_tri, tri_count, aabb_min, aabb_max) = match pool_entry {
+                Some(entry) => (
+                    true,
+                    entry.root,
+                    entry.node_count,
+                    entry.first_tri,
+                    asset.rest_bvh_ref().map_or(0, |b| b.tris.len()),
+                    entry.aabb_min,
+                    entry.aabb_max,
+                ),
                 None => {
                     let clip = clips.get(i).copied().unwrap_or(0);
                     let (key_clip, key_time) = asset.pose_key(clip, p.anim_time);
                     let span = *posed
                         .get(&(idx, key_clip, key_time))
                         .expect("every non-pooled placement was planned into posed");
-                    (false, span.root, span.count, span.first_tri, span.aabb_min, span.aabb_max)
+                    (false, span.root, span.count, span.first_tri, span.tri_count, span.aabb_min, span.aabb_max)
                 }
             };
             if p.view_model {
@@ -2590,11 +2663,67 @@ impl AssetRegistry {
             if !p.casts_shadow || p.ray_mask != crate::bvh::RayMask::ALL {
                 let flags = Self::placement_inst_flags(p);
                 for inst in &mut frame.instances[first_inst..] {
-                    inst.meta[2] = (inst.meta[2] & !crate::bvh::INST_RAY_MASK_BITS) | flags;
+                    inst.meta[2] = (inst.meta[2]
+                        & !(crate::bvh::INST_RAY_MASK_BITS | crate::bvh::INST_FLAG_SAMPLED_EMITTER))
+                        | flags;
                 }
             } else {
                 for inst in &mut frame.instances[first_inst..] {
-                    inst.meta[2] &= !crate::bvh::INST_RAY_MASK_BITS;
+                    inst.meta[2] &= !(crate::bvh::INST_RAY_MASK_BITS | crate::bvh::INST_FLAG_SAMPLED_EMITTER);
+                }
+            }
+            if p.ray_mask.primary && p.ray_mask.secondary && first_inst < frame.instances.len() {
+                let locals_owned: Option<Vec<crate::bvh::EmissiveMeshLocal>> = if from_pool {
+                    if !state.emissive_cache.contains_key(&idx) {
+                        let st = &mut *state;
+                        let tex_cache = &mut st.tex_mean_cache;
+                        let mut tex_mean = |w: u32| self.mean_linear_rgb_for_layer(w, tex_cache);
+                        let fitted = asset
+                            .rest_bvh_ref()
+                            .map(|bvh| {
+                                crate::bvh::analyze_emissive_mesh_tris(&bvh.tris, &self.mesh_materials, &mut tex_mean)
+                            })
+                            .unwrap_or_default();
+                        st.emissive_cache.insert(idx, fitted);
+                    }
+                    None
+                } else {
+                    let rel = (first_tri as usize).saturating_sub(dyn_tri_base as usize);
+                    let end = (rel + tri_count).min(frame.tris.len());
+                    if rel < end {
+                        let st = &mut *state;
+                        let tex_cache = &mut st.tex_mean_cache;
+                        let mut tex_mean = |w: u32| self.mean_linear_rgb_for_layer(w, tex_cache);
+                        Some(crate::bvh::analyze_emissive_mesh_tris(
+                            &frame.tris[rel..end],
+                            &self.mesh_materials,
+                            &mut tex_mean,
+                        ))
+                    } else {
+                        None
+                    }
+                };
+                let locals: &[crate::bvh::EmissiveMeshLocal] = match &locals_owned {
+                    Some(v) => v.as_slice(),
+                    None => state.emissive_cache.get(&idx).map_or(&[], Vec::as_slice),
+                };
+                if !locals.is_empty() {
+                    for inst in &mut frame.instances[first_inst..] {
+                        inst.meta[2] |= crate::bvh::INST_FLAG_SAMPLED_EMITTER;
+                    }
+                    let eff_scale = p.scale.max(0.05);
+                    let eff_tilt = if p.tilt.is_none() { MeshTilt::NONE } else { p.tilt };
+                    let axes = crate::bvh::mesh_axes(p.pose.yaw, eff_tilt, p.pose.mirror);
+                    let origin = [p.pose.x, p.pose.y, floor_z + z_base];
+                    for loc in locals {
+                        frame.emissive_lights.push(crate::bvh::transform_emissive_local(
+                            loc,
+                            p.pose.cell,
+                            origin,
+                            axes,
+                            eff_scale,
+                        ));
+                    }
                 }
             }
             if any_motion_key {

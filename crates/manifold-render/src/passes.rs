@@ -6,8 +6,8 @@ use crate::instances::InstanceCtx;
 use crate::timing::{GpuTimer, PassId, PassSpan};
 use crate::{
     DebugView, FrameScene, MAX_GPU_DYN_LIGHTS, PostUniforms, RenderConfig, RenderTargets, RenderUniforms, Renderer,
-    ShadingModel, UpscaleMode, clear_att, pack_dynamic_lights, pack_sprites, sort_instances_by_cell_with_order,
-    storage_max_elems, upload_dynamic_storage,
+    ShadingModel, UpscaleMode, clear_att, dynamic_light_from_emissive, pack_dynamic_lights, pack_sprites,
+    sort_instances_by_cell_with_order, storage_max_elems, upload_dynamic_storage,
 };
 use manifold_assets::{GpuMeshInst, MeshGpuFrame, draw_hud_rgba};
 use manifold_core::topo::find_relative_xf;
@@ -159,6 +159,7 @@ impl Renderer {
         let umeta = self.write_frame_uniforms(
             queue,
             scene,
+            shading,
             (render_sz, out_sz),
             (sprite_count, mesh_inst_count, has_view_model),
         );
@@ -433,6 +434,7 @@ impl Renderer {
         &mut self,
         queue: &wgpu::Queue,
         scene: &FrameScene<'_>,
+        shading: ShadingModel,
         (render_sz, out_sz): ((u32, u32), (u32, u32)),
         (sprite_count, mesh_inst_count, has_view_model): (u32, u32, bool),
     ) -> FrameUniformMeta {
@@ -479,12 +481,32 @@ impl Renderer {
             }
         }
 
-        let dropped = pack_dynamic_lights(
-            scene.world,
-            Some(scene.camera.cell),
-            scene.dynamic_lights,
-            &mut self.dyn_lights_scratch,
-        );
+        let emissive_slice = if shading == ShadingModel::Physical {
+            scene.meshes.map(|m| m.emissive_lights.as_slice()).unwrap_or(&[])
+        } else {
+            &[]
+        };
+        let dropped = if emissive_slice.is_empty() {
+            pack_dynamic_lights(
+                scene.world,
+                Some(scene.camera.cell),
+                scene.dynamic_lights,
+                &mut self.dyn_lights_scratch,
+            )
+        } else {
+            self.merged_dyn_lights.clear();
+            self.merged_dyn_lights.reserve(scene.dynamic_lights.len() + emissive_slice.len());
+            self.merged_dyn_lights.extend_from_slice(scene.dynamic_lights);
+            for em in emissive_slice {
+                self.merged_dyn_lights.push(dynamic_light_from_emissive(em));
+            }
+            pack_dynamic_lights(
+                scene.world,
+                Some(scene.camera.cell),
+                &self.merged_dyn_lights,
+                &mut self.dyn_lights_scratch,
+            )
+        };
         if dropped > 0 && !self.warned_dyn_light_cap {
             self.warned_dyn_light_cap = true;
             eprintln!(

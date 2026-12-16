@@ -905,6 +905,7 @@ pub struct Renderer {
     huge_tex_size: u32,
     dyn_lights_buf: wgpu::Buffer,
     dyn_lights_scratch: Vec<GpuDynamicLight>,
+    merged_dyn_lights: Vec<DynamicLightInput>,
     dropped_dyn_lights: usize,
     warned_dyn_light_cap: bool,
     custom_pbr_tex_view: wgpu::TextureView,
@@ -1259,6 +1260,7 @@ impl Renderer {
             huge_tex_size: huge_mesh_texture_size_for(&device.limits()),
             dyn_lights_buf,
             dyn_lights_scratch: Vec::new(),
+            merged_dyn_lights: Vec::new(),
             dropped_dyn_lights: 0,
             warned_dyn_light_cap: false,
             custom_pbr_tex_view,
@@ -3339,6 +3341,35 @@ fn pack_dynamic_lights_in_order(
     // while preserving input order within every cell.
     out.sort_by_key(|g| g.cell_flags[0]);
     dropped
+}
+
+/// Convert a fitted [`manifold_assets::EmissiveMeshLight`] into a physical [`DynamicLightInput`]
+/// marked `sampled_emitter: true`, `casts_shadow: true`, `units: LightUnits::Lumens`, and
+/// `radius: 0.0` (intensity-derived reach).
+pub fn dynamic_light_from_emissive(e: &manifold_assets::EmissiveMeshLight) -> DynamicLightInput {
+    let shape = match e.shape {
+        manifold_assets::EmissiveLightShape::Sphere => LightShape::Sphere,
+        manifold_assets::EmissiveLightShape::Rect => LightShape::Rect,
+        manifold_assets::EmissiveLightShape::Disc => LightShape::Disc,
+    };
+    DynamicLightInput {
+        cell: e.cell,
+        pos: e.pos,
+        color: e.color,
+        intensity: e.lumens,
+        radius: 0.0,
+        spot_dir: e.normal,
+        spot_cos: 0.0,
+        shape,
+        units: LightUnits::Lumens,
+        half_size: e.half_size,
+        axis_u: e.axis_u,
+        axis_v: e.axis_v,
+        two_sided: e.two_sided,
+        casts_shadow: true,
+        sampled_emitter: true,
+        profile_id: 0,
+    }
 }
 
 /// CPU snapshot of one packed 96-byte `GpuDynamicLight` entry (test support).

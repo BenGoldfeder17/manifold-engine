@@ -80,6 +80,9 @@ pub struct MeshMaterial {
     pub subsurface: SubsurfaceClass,
     /// Green-channel convention of this material's normal map.
     pub normal_convention: MeshNormalConvention,
+    /// Opt-in flag promoting this material to an extracted physical area light (`MESH_MAT_SAMPLED_EMITTER`)
+    /// even when its emitted luminance is below [`crate::EMISSIVE_MESH_THRESHOLD_NITS`].
+    pub sampled_emitter: bool,
 }
 
 /// Procedural micro-grain policy on a mesh material (`assets.toml` key `grain`).
@@ -134,6 +137,7 @@ impl Default for MeshMaterial {
             transmission: 0.0,
             subsurface: SubsurfaceClass::None,
             normal_convention: MeshNormalConvention::OpenGl,
+            sampled_emitter: false,
         }
     }
 }
@@ -155,6 +159,7 @@ impl MeshMaterial {
             || (self.transmission.is_finite() && self.transmission > 0.0)
             || self.subsurface != SubsurfaceClass::None
             || self.normal_convention != MeshNormalConvention::OpenGl
+            || self.sampled_emitter
     }
 
     /// Pack into the 64-byte [`GpuMeshMaterial`] uniform record; `absolute` converts local layer
@@ -180,6 +185,9 @@ impl MeshMaterial {
         }
         if self.normal_convention == MeshNormalConvention::DirectX {
             f0 |= MESH_MAT_NORMAL_GREEN_DOWN;
+        }
+        if self.sampled_emitter {
+            f0 |= MESH_MAT_SAMPLED_EMITTER;
         }
         f0 |= ((self.subsurface as u32) & 0x7) << MESH_MAT_SUBSURFACE_SHIFT;
         let f1 = (unorm8(transmission) << MESH_MAT_TRANSMISSION_SHIFT)

@@ -180,6 +180,7 @@ fn gpu_record_fields() {
         transmission: 0.5,
         subsurface: SubsurfaceClass::Wax,
         normal_convention: MeshNormalConvention::DirectX,
+        sampled_emitter: false,
     };
     let mesh = MeshAsset::finish_full_with_options(
         "full_rec",
@@ -357,6 +358,7 @@ fn reimport_keeps_material_keys() {
         transmission: Some(0.75),
         subsurface: None,
         normal_convention: Some(MeshNormalConvention::DirectX),
+        sampled_emitter: None,
         unknown: Default::default(),
     });
     catalog_io::write_manifest(&assets_dir, manifest).unwrap();
