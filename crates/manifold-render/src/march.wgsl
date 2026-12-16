@@ -641,17 +641,16 @@ fn march_cell_step(
 
   let c_den = d.z - cl.y * d.x - cl.z * d.y;
   if (c_den > 0.0) {
-    let dz_c = plane_at(cl, o.xy) - o.z;
-    if (!is_sky || dz_c >= 0.0) {
-      let tc = max(dz_c / c_den, 0.0);
-      if (tc < res.best_t) {
-        res.best_t = tc;
-        res.hit_inside = true;
-        res.surf = select(SURF_CEIL, SURF_SKY, is_sky);
-        res.index = 255u;
-        res.part = 0u;
-        res.n = plane_normal_wgsl(cl.y, cl.z, -1.0);
-      }
+    // At or above the ceiling plane and rising relative to it: a hit at t = 0, also for a sky lid
+    // (a rising ray that enters a sky-ceiling cell above its lid becomes sky right there).
+    let tc = max((plane_at(cl, o.xy) - o.z) / c_den, 0.0);
+    if (tc < res.best_t) {
+      res.best_t = tc;
+      res.hit_inside = true;
+      res.surf = select(SURF_CEIL, SURF_SKY, is_sky);
+      res.index = 255u;
+      res.part = 0u;
+      res.n = plane_normal_wgsl(cl.y, cl.z, -1.0);
     }
   }
 

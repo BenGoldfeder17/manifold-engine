@@ -144,14 +144,15 @@ fn march_impl(
 
         let c_den = d[2] - c.ceil.gx * d[0] - c.ceil.gy * d[1];
         if c_den > 0.0 {
-            let dz_c = c.ceil.at(o[0], o[1]) - o[2];
-            if c.ceil_mat != mat::SKY || dz_c >= 0.0 {
-                let t = (dz_c / c_den).max(0.0);
-                if t < best_t {
-                    best_t = t;
-                    let ceil_surf = if c.ceil_mat == mat::SKY { Surf::Sky } else { Surf::Ceil };
-                    best = Some((ceil_surf, plane_normal(c.ceil.gx, c.ceil.gy, -1.0), 255, SlabPart::Whole));
-                }
+            // A ray at or above the ceiling plane and rising relative to it hits at t = 0: an
+            // ordinary ceiling, or the sky of a sky lid (a rising ray that enters a sky-ceiling
+            // cell above its lid becomes sky right there; a level or falling one has `c_den <= 0`
+            // and is never stopped).
+            let t = ((c.ceil.at(o[0], o[1]) - o[2]) / c_den).max(0.0);
+            if t < best_t {
+                best_t = t;
+                let ceil_surf = if c.ceil_mat == mat::SKY { Surf::Sky } else { Surf::Ceil };
+                best = Some((ceil_surf, plane_normal(c.ceil.gx, c.ceil.gy, -1.0), 255, SlabPart::Whole));
             }
         }
 
@@ -296,25 +297,5 @@ mod tests {
         assert!(!in_cell([f32::NAN, 0.5]));
         assert!(!in_cell([0.5, f32::NAN]));
         assert!(!in_cell([f32::INFINITY, 0.5]));
-    }
-
-    #[test]
-    fn open_sky_ray_above_ceiling_does_not_hit_sky_at_zero() {
-        let mut b = WorldBuilder::new();
-        let c0 = b.add_cell();
-        let c1 = b.add_cell();
-        b.cell_mut(c0).ceil_mat = mat::SKY;
-        b.cell_mut(c0).ceil = Plane::flat(1.4);
-        b.cell_mut(c1).ceil_mat = mat::CEIL_TILE;
-        b.cell_mut(c1).ceil = Plane::flat(3.0);
-        b.link(c0, 0, c1, 2, EdgeKind::Open);
-        let world = b.finish(LevelMeta::default());
-
-        let l = (10.0_f32 * 10.0 + 1.0).sqrt();
-        let d = [10.0 / l, 0.0, 1.0 / l];
-        let hit = march(&world, c0, [0.5, 0.5, 2.0], d, 10.0, 16);
-        assert!(hit.t > 0.5, "ray above open sky ceiling should not hit at t=0: {hit:?}");
-        assert_eq!(hit.surf, Surf::Wall);
-        assert_eq!(hit.cell, c1);
     }
 }
