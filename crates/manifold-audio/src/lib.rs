@@ -23,6 +23,7 @@ mod director;
 mod emitters;
 pub mod palette;
 pub mod score;
+pub mod tools;
 
 pub use authoring::{AudioValidation, PALETTE_TEMPLATE, RenderStats, SCORE_TEMPLATE, TimelineRender};
 pub use center::{
@@ -36,6 +37,10 @@ pub use score::{
     AutoRuleDef, BUILTIN_PARAMETERS, BindingDef, EntryPoint, LayerDef, LevelScoreDef, MixRouteDef, MixTarget, ParamDef,
     ScoreFile, ScoreSettings, StateDef, StingerDef, SyncPoint, TimelineCue, TimelineFile, TrackMeta, TransitionDef,
     stock_score,
+};
+pub use tools::{
+    AudioCutOptions, AudioCutSegment, AudioLoopOptions, cut_audio_by_loudness, decode_audio_file, encode_clip_wav,
+    make_seamless_loop,
 };
 
 use director::{Director, StemDeck};

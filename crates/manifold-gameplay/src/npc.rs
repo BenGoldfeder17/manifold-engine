@@ -221,6 +221,7 @@ impl NpcEntity {
             NpcBehavior::Flee => "Fleeing",
             NpcBehavior::ChaseHostile => "Pursuing",
             NpcBehavior::Ranged => "Sniping",
+            NpcBehavior::Critter => "Roaming",
         }
     }
 
@@ -411,6 +412,10 @@ pub struct NpcStepContext<'a> {
     pub dist_to_player: &'a [u32],
     /// The player's unfolded sight neighbourhood.
     pub sight_from_player: &'a [Unfolded],
+    /// Whether the target player is currently crouching.
+    pub player_crouching: bool,
+    /// Horizontal speed of the target player in cells/s.
+    pub player_speed: f32,
     pub dt: f32,
 }
 
@@ -652,6 +657,80 @@ pub fn step_npc_locomotion(
                 }
             }
         },
+        NpcBehavior::Critter => {
+            // Small-animal locomotion: yield smoothly when walked into, flee a fast-moving
+            // player, approach a calm crouched player, and wander with pauses otherwise.
+            let nudge_dist = npc.hitbox_radius + BODY_R + 0.25;
+            let flee_range = npc.sight_range.min(4.5);
+            let approach_range = npc.sight_range.min(4.0);
+            let approach_stop = (npc.interact_radius * 0.65).max(nudge_dist + 0.15);
+            let player_fast = ctx.player_speed.is_finite() && ctx.player_speed > 2.2;
+            let player_calm = ctx.player_crouching && (!ctx.player_speed.is_finite() || ctx.player_speed < 0.75);
+
+            if let Some(v) = view
+                && v.los
+                && v.dist < nudge_dist
+            {
+                let len = v.dir[0].hypot(v.dir[1]).max(1e-4);
+                let away = [-v.dir[0] / len, -v.dir[1] / len];
+                // Blend away + tangential sidestep so the critter slips out of the player's path.
+                let tangent = [-away[1], away[0]];
+                let d = [away[0] * 0.75 + tangent[0] * 0.66, away[1] * 0.75 + tangent[1] * 0.66];
+                let d_len = d[0].hypot(d[1]).max(1e-4);
+                let spd = npc.move_speed * 0.9;
+                move_npc_step(npc, world, [d[0] / d_len, d[1] / d_len], spd, dt, body);
+                npc.dwell_timer = 0.0;
+                moved_speed = spd;
+            } else if let Some(v) = view
+                && v.los
+                && player_fast
+                && v.dist < flee_range
+            {
+                let len = v.dir[0].hypot(v.dir[1]).max(1e-4);
+                let spd = npc.move_speed * 1.25;
+                if move_npc_step(npc, world, [-v.dir[0] / len, -v.dir[1] / len], spd, dt, body) {
+                    // Blocked behind: sidestep perpendicular to the threat.
+                    move_npc_step(npc, world, [v.dir[1] / len, -v.dir[0] / len], spd, dt, body);
+                }
+                npc.dwell_timer = 0.0;
+                moved_speed = spd;
+            } else if let Some(v) = view
+                && v.los
+                && player_calm
+                && v.dist < approach_range
+            {
+                if v.dist > approach_stop {
+                    let spd = npc.move_speed * 0.55;
+                    beeline_or_doorway(npc, ctx, v.dir, spd, body);
+                    npc.dwell_timer = 0.0;
+                    moved_speed = spd;
+                } else {
+                    face(npc, v.dir, 5.0 * dt);
+                }
+            } else {
+                npc.wander_timer -= dt;
+                if npc.wander_timer <= 0.0 {
+                    npc.wander_timer = rng.range_f32(0.8, 1.8);
+                    npc.wander_heading = npc.pose.yaw + rng.range_f32(-1.2, 1.2);
+                    if rng.range_f32(0.0, 1.0) < 0.28 {
+                        npc.dwell_timer = rng.range_f32(1.0, 2.5);
+                    }
+                }
+                if npc.dwell_timer <= 0.0 {
+                    let ang = npc.wander_heading;
+                    let spd = npc.move_speed * 0.50;
+                    if move_npc_step(npc, world, [ang.cos(), ang.sin()], spd, dt, body) {
+                        npc.wander_heading = npc.pose.yaw + PI;
+                    }
+                    moved_speed = spd;
+                } else if let Some(v) = view
+                    && v.los
+                    && v.dist < npc.interact_radius + 1.5
+                {
+                    face(npc, v.dir, 3.0 * dt);
+                }
+            }
+        }
     }
 
     let anim_mult = if moved_speed > 0.1 {
@@ -867,4 +946,100 @@ fn lerp_angle(a: f32, b: f32, t: f32) -> f32 {
         diff += 2.0 * PI;
     }
     a + diff * t.clamp(0.0, 1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use manifold_core::builder::WorldBuilder;
+    use manifold_core::topo::{pass_sight, unfold};
+    use manifold_core::world::{LevelMeta, NpcSpawnDef};
+
+    fn critter_room() -> (World, NpcEntity) {
+        let mut b = WorldBuilder::new();
+        let p = b.grid(6, 6);
+        let world = b.finish(LevelMeta::default());
+        let def = NpcSpawnDef {
+            id: "cat".into(),
+            name: "Mittens".into(),
+            title: String::new(),
+            faction: String::new(),
+            role: NpcRole::Companion,
+            disposition: NpcDisposition::Friendly,
+            behavior: NpcBehavior::Critter,
+            pose: Pose::new(p.at(3, 3), 0.5, 0.5, 0.0),
+            scale: 1.0,
+            mesh_asset: "npc_guard".into(),
+            health: 100.0,
+            move_speed: 1.25,
+            interact_radius: 1.85,
+            sight_range: 8.0,
+            waypoints: Vec::new(),
+            greeting: String::new(),
+            dialogue: Vec::new(),
+            quest_id: None,
+            quest_title: None,
+            quest_objective: None,
+            voice_sfx: None,
+            portrait_color: [200, 200, 200],
+            tuning: Default::default(),
+        };
+        let npc = NpcEntity::from_spawn_def(&def);
+        (world, npc)
+    }
+
+    fn step_critter(world: &World, npc: &mut NpcEntity, player_pose: Pose, crouching: bool, speed: f32, steps: usize) {
+        let dist = walk_distances_to(world, &[player_pose.cell]);
+        let sight = unfold(world, player_pose.cell, 8, 64, pass_sight);
+        let ctx = NpcStepContext {
+            world,
+            player_pose,
+            player_z: 0.0,
+            dist_to_player: &dist,
+            sight_from_player: &sight,
+            player_crouching: crouching,
+            player_speed: speed,
+            dt: 1.0 / 30.0,
+        };
+        let mut rng = Rng::new(42);
+        for _ in 0..steps {
+            step_npc_locomotion(npc, &ctx, false, &mut rng);
+        }
+    }
+
+    fn dist_cells(world: &World, a: Pose, b: Pose) -> f32 {
+        let sight = unfold(world, b.cell, 8, 64, pass_sight);
+        let u = sight.iter().find(|u| u.cell == a.cell).unwrap();
+        let ap = u.to_root.point([a.x, a.y]);
+        (ap[0] - b.x).hypot(ap[1] - b.y)
+    }
+
+    #[test]
+    fn critter_flees_sprinting_player_and_approaches_crouched_player() {
+        let (world, mut fleeing) = critter_room();
+        // In a 6x6 grid cell index is y*6 + x => (2,3) = 20, (3,3) = 21.
+        let player = Pose::new(20, 0.5, 0.5, 0.0);
+        let d0 = dist_cells(&world, fleeing.pose, player);
+        step_critter(&world, &mut fleeing, player, false, 3.5, 20);
+        let d_flee = dist_cells(&world, fleeing.pose, player);
+        assert!(d_flee > d0 + 0.3, "critter should flee sprinting player: d0={d0}, d_flee={d_flee}");
+
+        let (world, mut curious) = critter_room();
+        let player_far = Pose::new(19, 0.5, 0.5, 0.0); // (1, 3), 2 cells from (3, 3)
+        let d0 = dist_cells(&world, curious.pose, player_far);
+        step_critter(&world, &mut curious, player_far, true, 0.0, 30);
+        let d_approach = dist_cells(&world, curious.pose, player_far);
+        assert!(
+            d_approach < d0 - 0.2,
+            "critter should approach crouched calm player: d0={d0}, d_approach={d_approach}"
+        );
+
+        // Yielding when walked into at close range.
+        let (world, mut nudged) = critter_room();
+        let player_close = Pose::new(21, 0.35, 0.5, 0.0);
+        let d0 = dist_cells(&world, nudged.pose, player_close);
+        step_critter(&world, &mut nudged, player_close, false, 0.5, 10);
+        let d_nudged = dist_cells(&world, nudged.pose, player_close);
+        assert!(d_nudged > d0 + 0.15, "critter should yield when walked into: d0={d0}, d_nudged={d_nudged}");
+    }
 }

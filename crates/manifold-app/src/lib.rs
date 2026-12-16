@@ -98,6 +98,11 @@ pub struct AppOptions {
     /// step resizes the render targets and restarts the temporal history. Headless shots ignore
     /// it, so they stay deterministic.
     pub target_fps: Option<f32>,
+    /// Headless zero-GPU simulation (`--simulate <secs>`, secs > 0; default `None`): run the
+    /// game loop and `build_visual_entities` for `<secs>` of simulated game time without opening
+    /// a window or touching a GPU, print median/p90 tick & visual-build timings plus player state,
+    /// and exit cleanly.
+    pub simulate_secs: Option<f32>,
 }
 
 impl Default for AppOptions {
@@ -115,6 +120,7 @@ impl Default for AppOptions {
             split: SplitDirection::Horizontal,
             start_view: None,
             target_fps: None,
+            simulate_secs: None,
         }
     }
 }
@@ -283,6 +289,7 @@ pub const APP_FLAGS: &[&str] = &[
     "--target-fps",
     "--third-person",
     "--first-person",
+    "--simulate",
 ];
 
 /// Whether `flag` is one of [`APP_FLAGS`] (exactly; `--size=800x600` is not).
@@ -466,6 +473,13 @@ impl AppOptions {
                     match v.parse::<f32>() {
                         Ok(fps) if fps.is_finite() && fps > 0.0 => opts.target_fps = Some(fps),
                         _ => eprintln!("manifold-app: ignoring --target-fps '{v}' (expected a frame rate above 0)"),
+                    }
+                    i += 1;
+                }
+                ("--simulate", Some(v)) => {
+                    match v.parse::<f32>() {
+                        Ok(secs) if secs.is_finite() && secs > 0.0 => opts.simulate_secs = Some(secs),
+                        _ => eprintln!("manifold-app: ignoring --simulate '{v}' (expected seconds above 0)"),
                     }
                     i += 1;
                 }
@@ -962,6 +976,25 @@ pub fn verify_world(
 /// Returns `Err` with a readable message when the window, surface, GPU adapter or device
 /// cannot be created.
 pub fn run_game<G: ManifoldGame + 'static>(mut game: G, opts: AppOptions) -> Result<(), String> {
+    if let Some(secs) = opts.simulate_secs {
+        let stats = run_headless_simulate(&mut game, &opts, secs, |_, _| Vec::new());
+        let p = &game.session().player;
+        println!(
+            "Simulated {} frames ({:.2}s) headless: tick med={:.2}ms p90={:.2}ms | visual_build med={:.2}ms p90={:.2}ms | player cell={} pos=({:.2},{:.2}) hp={:.0} status={:?}",
+            stats.frames,
+            stats.sim_secs,
+            stats.median_tick_ms(),
+            stats.p90_tick_ms(),
+            stats.median_visual_ms(),
+            stats.p90_visual_ms(),
+            p.pose.cell,
+            p.pose.x,
+            p.pose.y,
+            p.health,
+            game.session().status,
+        );
+        return Ok(());
+    }
     if let Some(shot_path) = opts.headless_shot.clone() {
         if opts.local_players > 1 {
             return run_scripted_shot_players(&mut game, &opts, 4, |_, _| Vec::new(), &shot_path);
@@ -1124,6 +1157,85 @@ impl ScriptedShotStats {
     }
 }
 
+fn percentile_ms(samples_secs: &[f32], p90: bool) -> f32 {
+    if samples_secs.is_empty() {
+        return 0.0;
+    }
+    let mut v = samples_secs.to_vec();
+    v.sort_by(f32::total_cmp);
+    let secs = if p90 {
+        let rank = (v.len() * 9).div_ceil(10).max(1);
+        v[rank - 1]
+    } else if v.len() % 2 == 1 {
+        v[v.len() / 2]
+    } else {
+        0.5 * (v[v.len() / 2 - 1] + v[v.len() / 2])
+    };
+    secs * 1000.0
+}
+
+/// Timings collected by [`run_headless_simulate`] (`--simulate <secs>`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SimulateStats {
+    /// Total simulated frames.
+    pub frames: u32,
+    /// Total simulated game seconds (`frames * HEADLESS_DT`).
+    pub sim_secs: f32,
+    /// Wall time (seconds) spent inside [`tick_game_players`] each frame.
+    pub tick_secs: Vec<f32>,
+    /// Wall time (seconds) spent inside [`manifold_gameplay::GameSession::build_visual_entities`] each frame.
+    pub visual_build_secs: Vec<f32>,
+}
+
+impl SimulateStats {
+    pub fn median_tick_ms(&self) -> f32 {
+        percentile_ms(&self.tick_secs, false)
+    }
+    pub fn p90_tick_ms(&self) -> f32 {
+        percentile_ms(&self.tick_secs, true)
+    }
+    pub fn median_visual_ms(&self) -> f32 {
+        percentile_ms(&self.visual_build_secs, false)
+    }
+    pub fn p90_visual_ms(&self) -> f32 {
+        percentile_ms(&self.visual_build_secs, true)
+    }
+}
+
+/// Run `game` headlessly without a GPU for `secs` of game time (`HEADLESS_DT` per step),
+/// timing both gameplay simulation (`tick_game_players`) and CPU scene extraction
+/// (`build_visual_entities`) on every frame.
+pub fn run_headless_simulate<G, S>(game: &mut G, opts: &AppOptions, secs: f32, mut script: S) -> SimulateStats
+where
+    G: ManifoldGame,
+    S: FnMut(&mut G, u32) -> Vec<PlayerInput>,
+{
+    let frames = if secs.is_finite() && secs > 0.0 { ((secs / HEADLESS_DT).ceil() as u32).max(1) } else { 1 };
+    let mut stats = SimulateStats {
+        frames: 0,
+        sim_secs: 0.0,
+        tick_secs: Vec::with_capacity(frames as usize),
+        visual_build_secs: Vec::with_capacity(frames as usize),
+    };
+    start_local_players(game, opts);
+    let audio = AudioEngine::silent();
+    for frame in 0..frames {
+        let inputs = script(game, frame);
+        let t0 = Instant::now();
+        let _ = tick_game_players(game, &inputs, HEADLESS_DT);
+        game.sync_audio(&audio);
+        stats.tick_secs.push(t0.elapsed().as_secs_f32());
+
+        let t1 = Instant::now();
+        let _ = game.session().build_visual_entities();
+        stats.visual_build_secs.push(t1.elapsed().as_secs_f32());
+
+        stats.frames += 1;
+        stats.sim_secs += HEADLESS_DT;
+    }
+    stats
+}
+
 /// Drive `game` headlessly for `frames` frames with scripted input and save the last frame to
 /// `path` as a PNG.
 ///
@@ -1277,10 +1389,12 @@ where
     let img = AtlasImage { width: out_w, height: out_h, rgba };
     std::fs::write(path, img.encode_png()?).map_err(|e| format!("failed writing '{}': {e}", path.display()))?;
     println!(
-        "Saved headless screenshot ({}x{}, {} frames) on {} [{}] using {} -> {}",
+        "Saved headless screenshot ({}x{}, {} frames, med={:.1}ms p90={:.1}ms) on {} [{}] using {} -> {}",
         out_w,
         out_h,
         frames.max(1),
+        stats.median_frame_secs() * 1000.0,
+        stats.p90_frame_secs() * 1000.0,
         ctx.report.name,
         ctx.report.backend,
         renderer.active_upscaler().as_str(),
@@ -1442,11 +1556,13 @@ where
     let img = AtlasImage { width: out_w, height: out_h, rgba };
     std::fs::write(path, img.encode_png()?).map_err(|e| format!("failed writing '{}': {e}", path.display()))?;
     println!(
-        "Saved headless split-screen screenshot ({}x{}, {} players, {} frames) on {} [{}] using {} -> {}",
+        "Saved headless split-screen screenshot ({}x{}, {} players, {} frames, med={:.1}ms p90={:.1}ms) on {} [{}] using {} -> {}",
         out_w,
         out_h,
         players,
         frames.max(1),
+        stats.median_frame_secs() * 1000.0,
+        stats.p90_frame_secs() * 1000.0,
         ctx.report.name,
         ctx.report.backend,
         views[0].0.active_upscaler().as_str(),
@@ -3553,5 +3669,44 @@ mod tests {
             assert!(!g.action_held(&map, InputAction::Jump));
             assert!(!g.action_pressed(&map, InputAction::Jump));
         }
+    }
+
+    #[test]
+    fn simulate_flag_parses_and_runs_headless_without_gpu() {
+        let args: Vec<String> = ["--simulate", "0.25"].iter().map(|s| (*s).into()).collect();
+        let opts = AppOptions::from_args(&args);
+        assert_eq!(opts.simulate_secs, Some(0.25));
+        assert!(opts.unknown_flags.is_empty());
+
+        let bad: Vec<String> = ["--simulate", "-1.0"].iter().map(|s| (*s).into()).collect();
+        assert_eq!(AppOptions::from_args(&bad).simulate_secs, None);
+
+        let mut b = manifold_core::builder::WorldBuilder::new();
+        let r = b.grid(4, 4);
+        let world = b.finish(manifold_core::world::LevelMeta {
+            spawn: manifold_core::world::Pose::new(r.at(1, 1), 0.5, 0.5, 0.0),
+            ..manifold_core::world::LevelMeta::default()
+        });
+        let desc = manifold_gameplay::LevelDescriptor::from_world(
+            "sim_test",
+            "Sim Test",
+            world,
+            manifold_core::view::PostProfile::CleanModern,
+        );
+        let mgr = manifold_gameplay::LevelManager::from_descriptors(
+            "Sim",
+            manifold_assets::AssetRegistry::empty(),
+            vec![desc],
+            Some("sim_test"),
+            false,
+        )
+        .unwrap();
+        let mut game = manifold_gameplay::ManagedGame::new(mgr);
+        let stats = run_headless_simulate(&mut game, &opts, 0.25, |_, _| Vec::new());
+        assert_eq!(stats.frames, (0.25 / HEADLESS_DT).ceil() as u32);
+        assert_eq!(stats.tick_secs.len(), stats.frames as usize);
+        assert_eq!(stats.visual_build_secs.len(), stats.frames as usize);
+        assert!(stats.median_tick_ms() >= 0.0 && stats.p90_tick_ms() >= stats.median_tick_ms());
+        assert!(stats.median_visual_ms() >= 0.0 && stats.p90_visual_ms() >= stats.median_visual_ms());
     }
 }

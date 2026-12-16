@@ -930,6 +930,9 @@ pub enum NpcBehavior {
     /// Hostile marksman: holds at `tuning.ranged_range` from the player and fires projectiles
     /// on a cooldown whenever it has a clear line of sight (through portals).
     Ranged,
+    /// Small-animal behaviour: wanders calmly with pauses, flees a fast-moving/sprinting player,
+    /// approaches a calm crouched player, and yields smoothly when walked into.
+    Critter,
 }
 
 impl NpcBehavior {
@@ -943,6 +946,7 @@ impl NpcBehavior {
             Self::Flee => "flee",
             Self::ChaseHostile => "chase_hostile",
             Self::Ranged => "ranged",
+            Self::Critter => "critter",
         }
     }
 }

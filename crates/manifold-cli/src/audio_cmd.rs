@@ -1,7 +1,10 @@
 //! `manifold audio validate | score | timeline | init-score`: authoring and verification of a
 //! game's score and sound palette without speakers.
 
-use manifold_audio::{AudioCenter, AudioValidation, BindingCondition, PALETTE_TEMPLATE, SCORE_TEMPLATE, TimelineFile};
+use manifold_audio::{
+    AudioCenter, AudioCutOptions, AudioLoopOptions, AudioValidation, BindingCondition, PALETTE_TEMPLATE,
+    SCORE_TEMPLATE, TimelineFile, cut_audio_by_loudness, decode_audio_file, encode_clip_wav, make_seamless_loop,
+};
 use manifold_core::world::RuleAction;
 use manifold_gameplay::LevelManager;
 use std::collections::BTreeSet;
@@ -245,6 +248,66 @@ pub fn init_score(dir: &Path, force: bool) -> Result<(), String> {
         "Next: edit them, then `manifold audio validate --dir {}` and `manifold audio score --dir {}`.",
         dir.display(),
         dir.display()
+    );
+    Ok(())
+}
+
+/// Split an audio recording (`.wav` or `.ogg`) into separate WAV clips by RMS loudness.
+pub fn cut(input: &Path, out_dir: &Path, prefix: &str, opts: AudioCutOptions) -> Result<(), String> {
+    let clip = decode_audio_file(input)?;
+    let segs = cut_audio_by_loudness(&clip, &opts);
+    if segs.is_empty() {
+        return Err(format!(
+            "no active audio segments found in '{}' above threshold {:.4} (min_clip {:.2}s)",
+            input.display(),
+            opts.threshold,
+            opts.min_clip_secs
+        ));
+    }
+    fs::create_dir_all(out_dir).map_err(|e| format!("create dir error: {e}"))?;
+    let stem = if prefix.is_empty() { input.file_stem().and_then(|s| s.to_str()).unwrap_or("clip") } else { prefix };
+    println!(
+        "Cut '{}' ({} Hz) into {} clip(s) -> {}",
+        input.display(),
+        clip.sample_rate,
+        segs.len(),
+        out_dir.display()
+    );
+    for (idx, seg) in segs.iter().enumerate() {
+        let out = out_dir.join(format!("{stem}_{:02}.wav", idx + 1));
+        fs::write(&out, encode_clip_wav(&seg.clip)).map_err(|e| format!("failed writing '{}': {e}", out.display()))?;
+        println!(
+            "  [{:02}] {:.2}s..{:.2}s ({:.2}s, peak {:.3}) -> {}",
+            idx + 1,
+            seg.start_secs,
+            seg.end_secs,
+            seg.end_secs - seg.start_secs,
+            seg.peak,
+            out.display()
+        );
+    }
+    Ok(())
+}
+
+/// Extract the steadiest stretch of a `.wav` or `.ogg` recording and crossfade it into a clean loop.
+pub fn make_loop(input: &Path, out: &Path, opts: AudioLoopOptions) -> Result<(), String> {
+    let clip = decode_audio_file(input)?;
+    let looped = make_seamless_loop(&clip, &opts)?;
+    if let Some(parent) = out.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| format!("create dir error: {e}"))?;
+    }
+    fs::write(out, encode_clip_wav(&looped)).map_err(|e| format!("failed writing '{}': {e}", out.display()))?;
+    let dur = looped.samples_left.len() as f32 / looped.sample_rate.max(1) as f32;
+    println!(
+        "Wrote seamless loop ({:.2}s, {} Hz, fade={:.2}s, highpass={:.0} Hz, half_rate={}) -> {}",
+        dur,
+        looped.sample_rate,
+        opts.fade_secs,
+        opts.highpass_hz,
+        opts.half_rate,
+        out.display()
     );
     Ok(())
 }

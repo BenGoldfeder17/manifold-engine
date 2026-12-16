@@ -4305,12 +4305,15 @@ impl GameSession {
             // Hostiles go for the nearest standing player, a follower follows its player, a
             // talking NPC faces whoever it is talking to.
             let t = players::npc_target(&targets, npc, is_talking, self.dialogue_player);
+            let tp = if t.player == 0 { &self.player } else { &self.guests[t.player - 1] };
             let ctx = NpcStepContext {
                 world: &self.world,
                 player_pose: t.pose,
                 player_z: t.z,
                 dist_to_player: t.dist,
                 sight_from_player: t.sight,
+                player_crouching: tp.crouched,
+                player_speed: tp.phys.vel[0].hypot(tp.phys.vel[1]),
                 dt,
             };
             let out = npc::step_npc_locomotion(npc, &ctx, is_talking, &mut self.rng);

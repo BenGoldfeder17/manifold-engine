@@ -258,6 +258,7 @@ pub const NPC_BEHAVIORS: &[&str] = &[
     "chase",
     "chase_hostile",
     "ranged",
+    "critter",
 ];
 
 /// Normalise `value` (trimmed, lowercase) and require it to be one of `valid`; the error lists
@@ -3780,6 +3781,7 @@ pub fn create_npc_asset(assets_dir: &Path, params: &NpcCreateParams) -> Result<(
         "flee" => NpcBehavior::Flee,
         "chase" | "chase_hostile" => NpcBehavior::ChaseHostile,
         "ranged" => NpcBehavior::Ranged,
+        "critter" => NpcBehavior::Critter,
         _ => NpcBehavior::Idle,
     };
     let disposition = if matches!(role, NpcRole::Hostile) { NpcDisposition::Hostile } else { NpcDisposition::Friendly };
