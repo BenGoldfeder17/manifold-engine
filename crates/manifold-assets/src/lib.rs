@@ -41,6 +41,7 @@ pub mod realism_kit;
 pub mod starter;
 pub mod starter_ext;
 pub mod starter_mega;
+pub mod tangents;
 pub mod tri_material_bits;
 mod vertex_colour_bake;
 
@@ -89,9 +90,11 @@ pub use gltf_mesh::{
     load_gltf_bytes_with_limits, load_gltf_from_bytes, load_gltf_from_path, load_gltf_path,
 };
 pub use gltf_mesh::{
-    FALLBACK_TARGET_HEIGHT, ImportReport, MeshImportOptions, MeshOrigin, MeshSizing, TextureSize, TextureSizeKey,
+    FALLBACK_TARGET_HEIGHT, ImportReport, MAX_SPLIT_EXTENT_CELLS, MeshImportOptions, MeshOrigin, MeshSizing,
+    SplitLimits, TextureSize, TextureSizeKey, load_gltf_bytes_split_with_limits, load_gltf_bytes_split_with_report,
     load_gltf_bytes_with_options, load_gltf_bytes_with_options_and_limits, load_gltf_bytes_with_report,
-    load_gltf_path_with_options, load_gltf_path_with_report,
+    load_gltf_path_split_with_limits, load_gltf_path_split_with_report, load_gltf_path_with_options,
+    load_gltf_path_with_report, split_mesh_asset,
 };
 pub use gltf_mesh::{MAX_SKIN_INFLUENCES, MeshSkin, PartSkin, PartSurface, Skin};
 pub use materials::{
@@ -133,6 +136,11 @@ pub use starter_ext::{
 pub use starter_mega::{
     mega_environment_presets, mega_npc_templates, starter_physics_proving_grounds_blueprint,
     starter_zen_garden_blueprint,
+};
+pub use tangents::{
+    TANGENT_ANGLE_BITS, TANGENT_ANGLE_MASK, TANGENT_PRESENT_BIT, TANGENT_SIGN_BIT, decode_tangent_angle,
+    encode_tangent_angle, generate_part_tangents, generate_tangents, pack_tri_tangents, tangent_basis,
+    unpack_tri_tangents,
 };
 pub use tri_material_bits::pack_material_bits;
 

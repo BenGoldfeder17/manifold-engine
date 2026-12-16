@@ -75,7 +75,7 @@ COMMANDS:
   asset import <file>        Import .glb/.gltf, .png/.jpg/.jpeg (auto-generates Normal + ORM!), or .wav/.ogg
                              [--as <slug>] [--override <mat_slot>] [--music]
                              [--height 1.0 | --real-scale (metres -> cells) | --scale <cells per unit>] [--keep-origin] [--texture-size 256|1024|2048|auto]
-                             [--no-source] [--roughness 0.45] [--metallic 0.0] [--normal-strength 2.0] [--force]
+                             [--no-split] [--no-source] [--roughness 0.45] [--metallic 0.0] [--normal-strength 2.0] [--force]
   asset build [recipe.toml]  Compile custom .toml recipes in assets/recipes/ into .glb, .png, or .wav binaries
   asset preview <slug>       Render an instant headless Ultra RT studio preview PNG of any mesh or PBR material
                              [--kind auto|mesh|material] [--out out/preview.png] [--size 960x540]
@@ -442,7 +442,14 @@ fn cmd_asset_import(args: &[String]) -> Result<(), String> {
             "--metallic",
             "--normal-strength",
         ],
-        &["--music", "--force", "--real-scale", "--keep-origin", "--no-source"],
+        &[
+            "--music",
+            "--force",
+            "--real-scale",
+            "--keep-origin",
+            "--no-source",
+            "--no-split",
+        ],
     )?;
     let dir = o.dir();
     let default_stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("custom_asset");
@@ -478,18 +485,37 @@ fn cmd_asset_import(args: &[String]) -> Result<(), String> {
             if o.flag("--keep-origin") {
                 options = options.keep_origin();
             }
+            if o.flag("--no-split") {
+                options = options.with_split(false);
+            }
             let res = import_mesh_file_with_report(&src, &dir, &slug, &options, force, !o.flag("--no-source"))?;
             let asset = &res.asset;
-            println!(
-                "Imported 3D model '{}' ({} tris, {} clips, {} textures + {} large, height={:.2} cells) -> {}",
-                asset.id,
-                asset.rest_bvh.tris.len(),
-                asset.clip_count(),
-                asset.textures.len(),
-                asset.large_textures.len(),
-                asset.target_height,
-                res.dest.display()
-            );
+            if res.chunks.len() > 1 {
+                let total_tris: usize = res.chunks.iter().map(|(_, c)| c.rest_bvh.tris.len()).sum();
+                println!(
+                    "Imported 3D model '{}' ({total_tris} tris across {} split chunks, {} clips, {} textures + {} large, height={:.2} cells)",
+                    slug,
+                    res.chunks.len(),
+                    asset.clip_count(),
+                    asset.textures.len(),
+                    asset.large_textures.len(),
+                    asset.target_height,
+                );
+                for (dest, chunk) in &res.chunks {
+                    println!("  [chunk] {} ({} tris) -> {}", chunk.id, chunk.rest_bvh.tris.len(), dest.display());
+                }
+            } else {
+                println!(
+                    "Imported 3D model '{}' ({} tris, {} clips, {} textures + {} large, height={:.2} cells) -> {}",
+                    asset.id,
+                    asset.rest_bvh.tris.len(),
+                    asset.clip_count(),
+                    asset.textures.len(),
+                    asset.large_textures.len(),
+                    asset.target_height,
+                    res.dest.display()
+                );
+            }
             for line in res.report.lines() {
                 println!("  {line}");
             }

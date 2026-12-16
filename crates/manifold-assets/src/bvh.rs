@@ -193,7 +193,7 @@ pub struct GpuBvhNode {
 
 /// 96-byte posed local-space triangle for ray tracing (`struct GpuMeshTri` in `march.wgsl`).
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct GpuMeshTri {
     pub v0: [f32; 3],
     /// Absolute layer in the GPU mesh texture array, or [`NO_MESH_TEX`].
@@ -210,8 +210,27 @@ pub struct GpuMeshTri {
     /// Texture coordinates `(u0, v0, u1, v1)`, not wrapped (tiling survives interpolation; the
     /// shader wraps per sample).
     pub uv01: [f32; 4],
-    /// Texture coordinates of vertex 2 in `[0..2]`; `[2..4]` are zero.
+    /// Texture coordinates of vertex 2 in `[0..2]`; `[2]` = packed opacity micro-map (`u32` bits);
+    /// `[3]` = packed vertex tangents (`u32` bits, see [`crate::tangents`]).
     pub uv2: [f32; 4],
+}
+
+impl PartialEq for GpuMeshTri {
+    fn eq(&self, other: &Self) -> bool {
+        self.v0 == other.v0
+            && self.tex_layer == other.tex_layer
+            && self.e1 == other.e1
+            && self.rgba == other.rgba
+            && self.e2 == other.e2
+            && self.rough_emit == other.rough_emit
+            && self.normals == other.normals
+            && self.material == other.material
+            && self.uv01 == other.uv01
+            && self.uv2[0] == other.uv2[0]
+            && self.uv2[1] == other.uv2[1]
+            && self.uv2[2].to_bits() == other.uv2[2].to_bits()
+            && self.uv2[3].to_bits() == other.uv2[3].to_bits()
+    }
 }
 
 impl GpuMeshTri {

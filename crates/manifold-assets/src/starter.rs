@@ -18,7 +18,8 @@ use crate::bvh::{
     MeshGpuFrame, MeshTilt, append_bvh_to_frame, place_bvh_instance_in_world_tilted, place_view_model_instance,
 };
 use crate::gltf_mesh::{
-    MeshAsset, MeshImportOptions, MeshOrigin, MeshSizing, TextureSize, TextureSizeKey, load_gltf_path_with_report,
+    ImportReport, MeshAsset, MeshImportOptions, MeshOrigin, MeshSizing, TextureSize, TextureSizeKey,
+    load_gltf_bytes_split_with_report, load_gltf_path_split_with_report,
 };
 use crate::materials::{MaterialAssetDef, bake_pbr_texture_maps, builtin_material_defs};
 use crate::mesh_catalog::builtin_mesh_catalog;
@@ -140,7 +141,15 @@ pub fn apply_material_keys(mesh: &mut MeshAsset, keys: &[MeshMaterialKeys]) -> V
     warnings
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MeshManifestEntry {
     pub id: String,
     #[serde(default)]
@@ -161,12 +170,41 @@ pub struct MeshManifestEntry {
     pub keep_origin: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub texture_size: Option<TextureSizeKey>,
+    /// Automatically split oversized meshes at import (`true` by default; `false` makes oversized
+    /// meshes an error).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub split: bool,
+    /// Parent group id for a chunk produced by automatic splitting (`<group>__k`), omitted on
+    /// unsplit meshes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub materials: Vec<MeshMaterialKeys>,
     /// Path, relative to the assets directory, of the file the mesh was imported from
     /// (`assets/source/<slug>/..`); kept for re-imports, never loaded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+}
+
+impl Default for MeshManifestEntry {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            category: String::new(),
+            path: String::new(),
+            target_height: 0.0,
+            animated: false,
+            description: String::new(),
+            real_scale: false,
+            scale: None,
+            keep_origin: false,
+            texture_size: None,
+            split: true,
+            group: None,
+            materials: Vec::new(),
+            source: None,
+        }
+    }
 }
 
 impl MeshManifestEntry {
@@ -180,7 +218,9 @@ impl MeshManifestEntry {
             fallback_height
         };
         let tex_size = self.texture_size.as_ref().map_or(TextureSize::S256, |k| k.resolve().0);
-        MeshImportOptions::from_keys(self.scale, self.real_scale, height, self.keep_origin).with_texture_size(tex_size)
+        MeshImportOptions::from_keys(self.scale, self.real_scale, height, self.keep_origin)
+            .with_texture_size(tex_size)
+            .with_split(self.split)
     }
 
     /// Problems with this entry's import keys (the manifest is read leniently, so they are
@@ -214,7 +254,7 @@ impl MeshManifestEntry {
         w
     }
 
-    /// Set the sizing / origin / texture-size keys from `options` (`target_height` is left alone).
+    /// Set the sizing / origin / texture-size / split keys from `options` (`target_height` is left alone).
     pub fn set_import_options(&mut self, options: &MeshImportOptions) {
         self.real_scale = options.sizing == MeshSizing::RealScale;
         self.scale = match options.sizing {
@@ -223,6 +263,7 @@ impl MeshManifestEntry {
         };
         self.keep_origin = options.origin == MeshOrigin::Authored;
         self.texture_size = TextureSizeKey::from_size(options.texture_size);
+        self.split = options.split;
     }
 }
 
@@ -574,6 +615,9 @@ pub struct AssetRegistry {
     pub root_dir: Option<PathBuf>,
     meshes: Vec<MeshAsset>,
     mesh_lookup: HashMap<String, usize>,
+    /// Split mesh groups (`<slug>` -> `["<slug>__0", "<slug>__1", ...]`), expanded transparently in
+    /// [`AssetRegistry::build_gpu_frame`] / [`AssetRegistry::build_gpu_frame_with_clips`].
+    mesh_groups: HashMap<String, Vec<String>>,
     shadow_proxies: HashMap<usize, usize>,
     /// GPU mesh texture array layers (each mesh's own layers start at its `tex_base`, shared with
     /// [`MeshAsset::textures`] via `Arc`).
@@ -752,6 +796,7 @@ impl AssetRegistry {
             root_dir: None,
             meshes: builtins,
             mesh_lookup,
+            mesh_groups: HashMap::new(),
             shadow_proxies: HashMap::new(),
             mesh_textures: Vec::new(),
             materials: builtin_material_defs(),
@@ -791,6 +836,7 @@ impl AssetRegistry {
             root_dir: None,
             meshes: Vec::new(),
             mesh_lookup: HashMap::new(),
+            mesh_groups: HashMap::new(),
             shadow_proxies: HashMap::new(),
             mesh_textures: Vec::new(),
             materials: Vec::new(),
@@ -916,26 +962,54 @@ impl AssetRegistry {
                     ),
                     None => (MeshImportOptions::target_height(fallback.0), fallback.1, fallback.2),
                 };
-                match load_gltf_path_with_report(&stem, &path, &options) {
-                    Ok((mut loaded, report)) => {
-                        loaded.category = cat;
-                        loaded.description = desc;
+                match load_gltf_path_split_with_report(&stem, &path, &options) {
+                    Ok((mut chunks, report)) => {
+                        for loaded in &mut chunks {
+                            loaded.category = cat.clone();
+                            loaded.description = desc.clone();
+                        }
                         if let Some(entry) = manifest_mesh_meta.get(&stem)
                             && !entry.materials.is_empty()
                         {
-                            for w in apply_material_keys(&mut loaded, &entry.materials) {
-                                reg.warn(format!("assets.toml: {w}"));
+                            for (ci, loaded) in chunks.iter_mut().enumerate() {
+                                let warnings = apply_material_keys(loaded, &entry.materials);
+                                if ci == 0 {
+                                    for w in warnings {
+                                        reg.warn(format!("assets.toml: {w}"));
+                                    }
+                                }
                             }
                         }
                         for line in report.problems() {
                             reg.warn(format!("mesh '{}': {line}", path.display()));
                         }
-                        if let Err(e) = reg.add_mesh(loaded, true) {
+                        if let Err(e) = reg.add_mesh_group(&stem, chunks, true) {
                             reg.warn(format!("mesh '{}': {e}", path.display()));
                         }
                     }
                     Err(e) => reg.warn(format!("skipped mesh '{}': {e}", path.display())),
                 }
+            }
+        }
+
+        // Wire any split mesh groups recorded in `assets/assets.toml` (`group = "<slug>"`) whose
+        // pre-split `<slug>__k.glb` chunks were loaded above.
+        {
+            let mut grouped: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
+            for entry in manifest_mesh_meta.values() {
+                if let Some(group_id) = entry.group.as_deref().filter(|s| !s.is_empty())
+                    && reg.mesh(&entry.id).is_some()
+                {
+                    grouped.entry(group_id.to_string()).or_default().push(entry.id.clone());
+                }
+            }
+            for (group_id, mut chunk_ids) in grouped {
+                chunk_ids.sort_by(|a, b| {
+                    let suffix_num =
+                        |s: &str| s.rsplit_once("__").and_then(|(_, n)| n.parse::<usize>().ok()).unwrap_or(usize::MAX);
+                    suffix_num(a).cmp(&suffix_num(b)).then_with(|| a.cmp(b))
+                });
+                let _ = reg.register_mesh_group(group_id, chunk_ids);
             }
         }
 
@@ -1091,6 +1165,166 @@ impl AssetRegistry {
 
     pub fn mesh_index(&self, id: &str) -> Option<u16> {
         self.mesh_lookup.get(id).map(|&i| i as u16)
+    }
+
+    /// Chunk mesh ids registered under split group `id` (`<id>__0`, `<id>__1`, ...), or an empty
+    /// slice when `id` is not a split group.
+    pub fn mesh_group(&self, id: &str) -> &[String] {
+        self.mesh_groups.get(id).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// Register `group_id` as an alias expanding to `chunk_ids` in the frame builder. Every id in
+    /// `chunk_ids` must already be present in the registry and `chunk_ids` must be non-empty.
+    pub fn register_mesh_group(&mut self, group_id: impl Into<String>, chunk_ids: Vec<String>) -> Result<(), String> {
+        let group_id = group_id.into();
+        if chunk_ids.is_empty() {
+            return Err(format!("mesh group '{group_id}' must contain at least one chunk"));
+        }
+        for cid in &chunk_ids {
+            if !self.mesh_lookup.contains_key(cid) {
+                return Err(format!("mesh group '{group_id}' references unknown chunk '{cid}'"));
+            }
+        }
+        self.mesh_groups.insert(group_id, chunk_ids);
+        Ok(())
+    }
+
+    /// Add one mesh or a split group of chunks (`<group_id>__0`, `<group_id>__1`, ...) to the
+    /// registry.
+    ///
+    /// - When `chunks` has one mesh whose `id == group_id`, behaves like [`AssetRegistry::add_mesh`].
+    /// - When `chunks` has multiple chunks (e.g. from [`crate::load_gltf_bytes_split_with_report`]),
+    ///   registers every chunk (sharing chunk 0's uploaded GPU texture layers and material table
+    ///   entries whenever chunks share identical `Arc` texture buffers and materials) and records
+    ///   `group_id` in [`AssetRegistry::mesh_group`] so placements of `group_id` expand cleanly in
+    ///   [`AssetRegistry::build_gpu_frame`].
+    pub fn add_mesh_group(
+        &mut self,
+        group_id: impl Into<String>,
+        chunks: Vec<MeshAsset>,
+        replace: bool,
+    ) -> Result<Vec<u16>, String> {
+        let group_id = group_id.into();
+        if chunks.is_empty() {
+            return Err(format!("mesh group '{group_id}' must contain at least one mesh"));
+        }
+        if chunks.len() == 1 && chunks[0].id == group_id {
+            let idx = self.add_mesh(chunks.into_iter().next().unwrap(), replace)?;
+            return Ok(vec![idx]);
+        }
+
+        if !replace {
+            if self.mesh_groups.contains_key(&group_id) || self.mesh_lookup.contains_key(&group_id) {
+                return Err(format!("a mesh or group called '{group_id}' already exists"));
+            }
+            for c in &chunks {
+                if self.mesh_lookup.contains_key(&c.id) {
+                    return Err(format!("a mesh called '{}' already exists", c.id));
+                }
+            }
+        }
+        let new_meshes = chunks.iter().filter(|c| !self.mesh_lookup.contains_key(&c.id)).count();
+        if self.meshes.len() + new_meshes > u16::MAX as usize {
+            return Err("the registry holds the maximum of 65535 meshes".into());
+        }
+
+        let mut iter = chunks.into_iter();
+        let first = iter.next().unwrap();
+        let orig_std: Vec<Arc<[u8]>> = first.textures.clone();
+        let orig_large: Vec<Arc<[u8]>> = first.large_textures.clone();
+        let orig_huge: Vec<Arc<[u8]>> = first.huge_textures.clone();
+        let orig_mats = first.materials.clone();
+
+        let first_id = first.id.clone();
+        let first_idx = self.add_mesh(first, replace)?;
+        let c0 = &self.meshes[first_idx as usize];
+        let no_demotion = c0.textures.len() == orig_std.len()
+            && c0.large_textures.len() == orig_large.len()
+            && c0.huge_textures.len() == orig_huge.len();
+        let shared_bases = (c0.tex_base, c0.large_tex_base, c0.huge_tex_base);
+        let shared_mat_ids = c0.material_ids.clone();
+
+        let mut indices = Vec::with_capacity(1 + iter.len());
+        let mut chunk_ids = Vec::with_capacity(1 + iter.len());
+        indices.push(first_idx);
+        chunk_ids.push(first_id);
+
+        let same_arcs =
+            |a: &[Arc<[u8]>], b: &[Arc<[u8]>]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| Arc::ptr_eq(x, y));
+
+        for mut chunk in iter {
+            let cid = chunk.id.clone();
+            let shares_first = no_demotion
+                && same_arcs(&chunk.textures, &orig_std)
+                && same_arcs(&chunk.large_textures, &orig_large)
+                && same_arcs(&chunk.huge_textures, &orig_huge)
+                && chunk.materials == orig_mats;
+            let idx = if shares_first {
+                chunk.tex_base = shared_bases.0;
+                chunk.large_tex_base = shared_bases.1;
+                chunk.huge_tex_base = shared_bases.2;
+                chunk.material_ids = shared_mat_ids.clone();
+                chunk.rest_bvh = chunk.compute_rest_bvh();
+                let existing = self.mesh_lookup.get(&chunk.id).copied();
+                match existing {
+                    Some(i) => {
+                        self.invalidate_mesh_geometry(i);
+                        self.meshes[i] = chunk;
+                        i as u16
+                    }
+                    None => {
+                        let i = self.meshes.len();
+                        self.mesh_lookup.insert(chunk.id.clone(), i);
+                        self.meshes.push(chunk);
+                        i as u16
+                    }
+                }
+            } else {
+                self.add_mesh(chunk, replace)?
+            };
+            indices.push(idx);
+            chunk_ids.push(cid);
+        }
+
+        if replace && let Some(old_idx) = self.mesh_lookup.remove(&group_id) {
+            self.invalidate_mesh_geometry(old_idx);
+        }
+        self.mesh_groups.insert(group_id, chunk_ids);
+        Ok(indices)
+    }
+
+    /// Import a glTF/GLB from memory, splitting oversized meshes automatically when
+    /// `options.split` is `true`, and register the resulting mesh or split group under `id`.
+    /// Returns the registered mesh ids (either `[id]` or `[id__0, id__1, ...]`) and the
+    /// [`ImportReport`].
+    pub fn import_gltf_bytes(
+        &mut self,
+        id: impl Into<String>,
+        bytes: &[u8],
+        options: &MeshImportOptions,
+        replace: bool,
+    ) -> Result<(Vec<String>, ImportReport), String> {
+        let id = id.into();
+        let (chunks, report) = load_gltf_bytes_split_with_report(&id, bytes, options)?;
+        let ids: Vec<String> = chunks.iter().map(|c| c.id.clone()).collect();
+        self.add_mesh_group(id, chunks, replace)?;
+        Ok((ids, report))
+    }
+
+    /// Import a glTF/GLB from disk, splitting oversized meshes automatically when `options.split`
+    /// is `true`, and register the resulting mesh or split group under `id`.
+    pub fn import_gltf_path(
+        &mut self,
+        id: impl Into<String>,
+        path: &Path,
+        options: &MeshImportOptions,
+        replace: bool,
+    ) -> Result<(Vec<String>, ImportReport), String> {
+        let id = id.into();
+        let (chunks, report) = load_gltf_path_split_with_report(&id, path, options)?;
+        let ids: Vec<String> = chunks.iter().map(|c| c.id.clone()).collect();
+        self.add_mesh_group(id, chunks, replace)?;
+        Ok((ids, report))
     }
 
     /// All registered meshes indexed by mesh index.
@@ -1405,6 +1639,9 @@ impl AssetRegistry {
         if has_own_layers || assigned_ids {
             // The cached rest pose holds absolute layers and material ids: rebuild it.
             mesh.rest_bvh = mesh.compute_rest_bvh();
+        }
+        if replace {
+            self.mesh_groups.remove(&mesh.id);
         }
         let idx = match existing {
             Some(i) => {
@@ -1909,12 +2146,53 @@ impl AssetRegistry {
         Some((out_p, out_c))
     }
 
+    /// `None` when no placement names a registered split group (zero allocation). Otherwise
+    /// expands each group placement into one placement per chunk (`<slug>__0`, `<slug>__1`, ...)
+    /// in deterministic order with the exact same pose, scale, tilt, flags, and clip.
+    fn expand_mesh_groups<'p>(
+        &'p self,
+        placements: &[MeshPlacement<'p>],
+        clips: &[usize],
+    ) -> Option<(Vec<MeshPlacement<'p>>, Vec<usize>)> {
+        if self.mesh_groups.is_empty() || !placements.iter().any(|p| self.mesh_groups.contains_key(p.mesh_id)) {
+            return None;
+        }
+        let extra: usize = placements.iter().map(|p| self.mesh_groups.get(p.mesh_id).map_or(1, Vec::len)).sum();
+        let has_clips = !clips.is_empty();
+        let mut out_p = Vec::with_capacity(extra);
+        let mut out_c = if has_clips { Vec::with_capacity(extra) } else { Vec::new() };
+        for (i, p) in placements.iter().enumerate() {
+            let clip = clips.get(i).copied().unwrap_or(0);
+            if let Some(chunks) = self.mesh_groups.get(p.mesh_id) {
+                for cid in chunks {
+                    let mut expanded = p.clone();
+                    expanded.mesh_id = cid.as_str();
+                    out_p.push(expanded);
+                    if has_clips {
+                        out_c.push(clip);
+                    }
+                }
+            } else {
+                out_p.push(p.clone());
+                if has_clips {
+                    out_c.push(clip);
+                }
+            }
+        }
+        Some((out_p, out_c))
+    }
+
     pub fn build_gpu_frame_with_clips(
         &self,
         world: &World,
         placements: &[MeshPlacement<'_>],
         clips: &[usize],
     ) -> MeshGpuFrame {
+        let group_expanded = self.expand_mesh_groups(placements, clips);
+        let (placements, clips) = match &group_expanded {
+            Some((p, c)) => (p.as_slice(), c.as_slice()),
+            None => (placements, clips),
+        };
         let expanded = self.with_shadow_proxies(placements, clips);
         let (placements, clips) = match &expanded {
             Some((p, c)) => (p.as_slice(), c.as_slice()),

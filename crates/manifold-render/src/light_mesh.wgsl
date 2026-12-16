@@ -86,6 +86,35 @@ fn mesh_word_sample(w: u32, uv: vec2<f32>, lod: f32) -> vec4<f32> {
   return textureSampleLevel(t_mesh_tex, s_mesh_tex, uv, idx, lod);
 }
 
+// Packed per-vertex tangent layout in `GpuMeshTri.uv2.w` (`manifold_assets::tangents`).
+const TANGENT_PRESENT_BIT: u32 = 0x80000000u;
+const TANGENT_SIGN_BIT: u32 = 0x40000000u;
+const TANGENT_ANGLE_MASK: u32 = 0x3FFu;
+const TANGENT_ANGLE_STEP: f32 = 6.283185307179586 / 1024.0;
+const TANGENT_BASIS_Z_SPLIT: f32 = -0.6;
+
+struct TangentBasis {
+  b1: vec3<f32>,
+  b2: vec3<f32>,
+}
+
+// Deterministic branchless orthonormal basis perpendicular to unit normal `n` (`b1 x b2 = +n`).
+// Matches `manifold_assets::tangents::tangent_basis` bit-for-bit.
+fn tangent_basis(n: vec3<f32>) -> TangentBasis {
+  let sign = select(-1.0, 1.0, n.z >= TANGENT_BASIS_Z_SPLIT);
+  let a = -1.0 / (sign + n.z);
+  let b = n.x * n.y * a;
+  let b1 = vec3<f32>(1.0 + sign * n.x * n.x * a, sign * b, -sign * n.x);
+  let b2 = vec3<f32>(b, sign + n.y * n.y * a, -n.y);
+  return TangentBasis(b1, b2);
+}
+
+fn decode_tangent_angle(n: vec3<f32>, q: u32) -> vec3<f32> {
+  let angle = f32(q & TANGENT_ANGLE_MASK) * TANGENT_ANGLE_STEP;
+  let basis = tangent_basis(n);
+  return basis.b1 * cos(angle) + basis.b2 * sin(angle);
+}
+
 // Unit tangent and bitangent (hit chart) of a textured triangle for normal mapping; `ok = false`
 // when UVs are degenerate. `n` is the interpolated, possibly back-face-flipped normal (`h.geom_n`).
 struct MeshTangentFrame {
@@ -94,7 +123,31 @@ struct MeshTangentFrame {
   ok: bool,
 }
 
-fn mesh_tangent_frame(inst: GpuMeshInst, tri: GpuMeshTri, n: vec3<f32>) -> MeshTangentFrame {
+fn mesh_tangent_frame(inst: GpuMeshInst, tri: GpuMeshTri, bary: vec2<f32>, n: vec3<f32>) -> MeshTangentFrame {
+  let packed = bitcast<u32>(tri.uv2.w);
+  if ((packed & TANGENT_PRESENT_BIT) != 0u) {
+    let n0 = oct_decode_snorm16(tri.normals.x);
+    let n1 = oct_decode_snorm16(tri.normals.y);
+    let n2 = oct_decode_snorm16(tri.normals.z);
+    let t0 = decode_tangent_angle(n0, packed & TANGENT_ANGLE_MASK);
+    let t1 = decode_tangent_angle(n1, (packed >> 10u) & TANGENT_ANGLE_MASK);
+    let t2 = decode_tangent_angle(n2, (packed >> 20u) & TANGENT_ANGLE_MASK);
+    let w0 = 1.0 - bary.x - bary.y;
+    let t_local = t0 * w0 + t1 * bary.x + t2 * bary.y;
+    let t_c = inst.c2l_row0.xyz * t_local.x + inst.c2l_row1.xyz * t_local.y + inst.c2l_row2.xyz * t_local.z;
+    let t_ortho = t_c - n * dot(n, t_c);
+    let t_len = length(t_ortho);
+    if (t_len > 1.0e-6) {
+      let t = t_ortho / t_len;
+      let nl = n0 * w0 + n1 * bary.x + n2 * bary.y;
+      let n_raw_c = inst.c2l_row0.xyz * nl.x + inst.c2l_row1.xyz * nl.y + inst.c2l_row2.xyz * nl.z;
+      let w_sign = select(1.0, -1.0, (packed & TANGENT_SIGN_BIT) != 0u);
+      let det_sign = select(1.0, -1.0, dot(cross(inst.c2l_row0.xyz, inst.c2l_row1.xyz), inst.c2l_row2.xyz) < 0.0);
+      let face_sign = select(1.0, -1.0, dot(n_raw_c, n_raw_c) > 1.0e-12 && dot(n, n_raw_c) < 0.0);
+      let b = cross(n, t) * (w_sign * det_sign * face_sign);
+      return MeshTangentFrame(t, b, true);
+    }
+  }
   let duv1 = tri.uv01.zw - tri.uv01.xy;
   let duv2 = tri.uv2.xy - tri.uv01.xy;
   let det = duv1.x * duv2.y - duv1.y * duv2.x;
@@ -167,7 +220,7 @@ fn shade_mesh_pbr(
   // 5. Normal map and Toksvig mip-variance roughness widening.
   var shade_n = h.geom_n;
   if (id != 0u && mesh_word_present(m.layers.y)) {
-    let frame = mesh_tangent_frame(inst, tri, h.geom_n);
+    let frame = mesh_tangent_frame(inst, tri, bary, h.geom_n);
     if (frame.ok) {
       let lod = lod1 + log2(mesh_word_dim(m.layers.y));
       let s = mesh_word_sample(m.layers.y, uv, lod);

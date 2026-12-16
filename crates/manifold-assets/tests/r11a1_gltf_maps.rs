@@ -440,7 +440,7 @@ fn tangents_are_kept_only_where_a_normal_map_uses_them() {
     assert!(a2.parts[0].surface.tangents.is_empty());
     assert!(r2.dropped.is_empty());
 
-    // 3. TANGENT + normal map + rotation transform -> empty + dropped line.
+    // 3. TANGENT + normal map + rotation transform -> authored tangents dropped, rebuilt from rotated UVs.
     let mut f3 = QuadFixture::new();
     f3.tangents = Some(tans.clone());
     f3.extensions_used = vec!["KHR_texture_transform".into()];
@@ -453,7 +453,8 @@ fn tangents_are_kept_only_where_a_normal_map_uses_them() {
         }
     }));
     let (a3, r3) = load_gltf_bytes_with_report("tan3", &b3, &MeshImportOptions::target_height(1.0)).unwrap();
-    assert!(a3.parts[0].surface.tangents.is_empty());
+    assert_eq!(a3.parts[0].surface.tangents.len(), a3.parts[0].vertices.len());
+    assert_ne!(a3.parts[0].surface.tangents, tans, "rotated UVs must rebuild tangents rather than keep authored ones");
     assert!(
         r3.dropped.iter().any(|l| l.contains("TANGENT") && l.contains("KHR_texture_transform")),
         "expected TANGENT drop line, got {:?}",

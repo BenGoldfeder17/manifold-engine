@@ -3487,13 +3487,17 @@ pub fn import_mesh_file(
 /// Outcome of [`import_mesh_file_with_report`].
 #[derive(Clone, Debug)]
 pub struct MeshImportResult {
-    /// Exported engine `.glb` written to `assets/meshes/<slug>.glb`.
+    /// Exported engine `.glb` written to `assets/meshes/<slug>.glb` (or chunk 0 when split).
     pub dest: PathBuf,
+    /// Imported mesh asset (or chunk 0 when split; see [`MeshImportResult::chunks`]).
     pub asset: MeshAsset,
     pub report: crate::gltf_import::ImportReport,
     /// Path of the kept source file (`assets/source/<slug>/<file name>`), or `None` when
     /// `keep_source == false`.
     pub source: Option<PathBuf>,
+    /// All exported chunks (`[(dest, asset)]` when unsplit, or `[<slug>__0, <slug>__1, ...]` when
+    /// split by R16).
+    pub chunks: Vec<(PathBuf, MeshAsset)>,
 }
 
 /// Like [`import_mesh_file`], with explicit sizing and origin options. They are recorded in the
@@ -3528,9 +3532,13 @@ pub fn import_mesh_file_with_report(
         return Err(format!("assets/source/{id} already exists; use --force to replace it"));
     }
 
-    let (mut loaded, mut report) = crate::gltf_import::load_gltf_path_with_report(&id, mesh_path, options)?;
-    loaded.category = "imported".into();
-    loaded.description = format!("Imported glTF 2.0 3D model '{}'", title_case(&id));
+    let (mut loaded_chunks, mut report) =
+        crate::gltf_import::load_gltf_path_split_with_report(&id, mesh_path, options)?;
+    let is_split = loaded_chunks.len() > 1;
+    for loaded in &mut loaded_chunks {
+        loaded.category = "imported".into();
+        loaded.description = format!("Imported glTF 2.0 3D model '{}'", title_case(&id));
+    }
 
     let (source, source_rel) = if keep_source {
         let kept = keep_mesh_source(mesh_path, assets_dir, &id, force, &mut report)?;
@@ -3542,10 +3550,16 @@ pub fn import_mesh_file_with_report(
 
     let meshes_dir = assets_dir.join("meshes");
     fs::create_dir_all(&meshes_dir).map_err(|e| e.to_string())?;
-    let dest = meshes_dir.join(format!("{id}.glb"));
-    fs::write(&dest, loaded.export_glb_bytes()).map_err(|e| e.to_string())?;
-    upsert_mesh_in_manifest(assets_dir, &loaded, source_rel.as_deref())?;
-    Ok(MeshImportResult { dest, asset: loaded, report, source })
+    let mut chunks = Vec::with_capacity(loaded_chunks.len());
+    let group = is_split.then_some(id.as_str());
+    for loaded in loaded_chunks {
+        let dest = meshes_dir.join(format!("{}.glb", loaded.id));
+        fs::write(&dest, loaded.export_glb_bytes()).map_err(|e| e.to_string())?;
+        upsert_mesh_in_manifest_with_group(assets_dir, &loaded, source_rel.as_deref(), group)?;
+        chunks.push((dest, loaded));
+    }
+    let (dest, asset) = chunks[0].clone();
+    Ok(MeshImportResult { dest, asset, report, source, chunks })
 }
 
 /// Normalise a glTF external URI into a strictly in-folder relative path, returning `None` if it
@@ -4757,6 +4771,15 @@ fn ensure_catalogs_readable(assets_dir: &Path) -> Result<(), String> {
 }
 
 fn upsert_mesh_in_manifest(assets_dir: &Path, asset: &MeshAsset, source: Option<&str>) -> Result<(), String> {
+    upsert_mesh_in_manifest_with_group(assets_dir, asset, source, None)
+}
+
+fn upsert_mesh_in_manifest_with_group(
+    assets_dir: &Path,
+    asset: &MeshAsset,
+    source: Option<&str>,
+    group: Option<&str>,
+) -> Result<(), String> {
     let mut m = load_or_default_manifest(assets_dir)?;
     let mut entry = MeshManifestEntry {
         id: asset.id.clone(),
@@ -4765,6 +4788,7 @@ fn upsert_mesh_in_manifest(assets_dir: &Path, asset: &MeshAsset, source: Option<
         target_height: asset.target_height,
         animated: asset.is_animated(),
         description: asset.description.clone(),
+        group: group.map(str::to_string),
         source: source.map(str::to_string),
         ..Default::default()
     };

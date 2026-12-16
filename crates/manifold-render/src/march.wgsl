@@ -77,7 +77,7 @@ struct GpuMeshTri {
   normals: vec3<u32>, // octahedral snorm16 vertex normals (all equal = flat-shaded)
   material: u32,      // bits 0..7 metallic, bits 8..15 alpha-cutout threshold (0 = opaque)
   uv01: vec4<f32>,    // unwrapped (u0, v0, u1, v1)
-  uv2: vec4<f32>,     // unwrapped (u2, v2), zw unused
+  uv2: vec4<f32>,     // unwrapped (u2, v2), z = opacity micro-map u32, w = packed vertex tangents u32
 }
 
 struct GpuMeshInst {

@@ -7,11 +7,13 @@
 
 use crate::bvh::{BuiltBvh, GpuMeshTri, MESH_TEX_SIZE, NO_MESH_TEX, build_bvh};
 use crate::math::{
-    MAT4_IDENTITY, Mat4, QUAT_IDENTITY, Quat, cross3, lerp3, mat4_from_trs, mat4_mul, mat4_transform_point, normalize3,
-    oct_encode_snorm16, pack_rgba_f32, pack_rough_emit, pack_tri_material, quat_normalize, quat_slerp, sub3,
+    MAT4_IDENTITY, Mat4, QUAT_IDENTITY, Quat, cross3, dot3, lerp3, mat4_from_trs, mat4_mul, mat4_transform_dir,
+    mat4_transform_point, normalize3, oct_decode_snorm16, oct_encode_snorm16, pack_rgba_f32, pack_rough_emit,
+    pack_tri_material, quat_normalize, quat_slerp, sub3,
 };
 use crate::mesh_texture::{HUGE_MESH_TEX_BYTES, LARGE_MESH_TEX_BYTES, MeshTexClass, mesh_tex_class, mesh_tex_index};
 use crate::opacity_micromap::pack_opacity_micromap;
+use crate::tangents::pack_tri_tangents;
 use crate::tri_material_bits::pack_material_bits;
 use serde::{Deserialize, Serialize};
 use std::f32::consts::{PI, TAU};
@@ -19,9 +21,11 @@ use std::sync::Arc;
 
 pub use crate::gltf_export::export_glb;
 pub use crate::gltf_import::{
-    ImportLimits, ImportReport, load_gltf_bytes, load_gltf_bytes_with_limits, load_gltf_bytes_with_options,
-    load_gltf_bytes_with_options_and_limits, load_gltf_bytes_with_report, load_gltf_from_bytes, load_gltf_from_path,
-    load_gltf_path, load_gltf_path_with_options, load_gltf_path_with_report,
+    ImportLimits, ImportReport, MAX_SPLIT_EXTENT_CELLS, SplitLimits, load_gltf_bytes,
+    load_gltf_bytes_split_with_limits, load_gltf_bytes_split_with_report, load_gltf_bytes_with_limits,
+    load_gltf_bytes_with_options, load_gltf_bytes_with_options_and_limits, load_gltf_bytes_with_report,
+    load_gltf_from_bytes, load_gltf_from_path, load_gltf_path, load_gltf_path_split_with_limits,
+    load_gltf_path_split_with_report, load_gltf_path_with_options, load_gltf_path_with_report, split_mesh_asset,
 };
 
 /// Size in bytes of one `256x256` RGBA8 mesh texture layer.
@@ -149,7 +153,7 @@ impl TextureSizeKey {
     }
 }
 
-/// Sizing, origin and texture options for importing or finishing a mesh. The defaults
+/// Sizing, origin, texture and split options for importing or finishing a mesh. The defaults
 /// ([`MeshImportOptions::target_height`]) reproduce the historical import exactly.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MeshImportOptions {
@@ -158,12 +162,21 @@ pub struct MeshImportOptions {
     /// Largest texture layer class the importer gives a mesh's images (`S256` by default;
     /// see [`TextureSize`]).
     pub texture_size: TextureSize,
+    /// Automatically split oversized meshes (exceeding `MAX_MESH_TRIS` or the 32-step copy extent
+    /// limit) into `<slug>__0`, `<slug>__1`, ... chunks (`true` by default). When `false`,
+    /// importing an oversized mesh returns an error naming the limit.
+    pub split: bool,
 }
 
 impl MeshImportOptions {
     /// Scaled to `height` cells and grounded (the historical behaviour).
     pub fn target_height(height: f32) -> Self {
-        Self { sizing: MeshSizing::TargetHeight(height), origin: MeshOrigin::Grounded, texture_size: TextureSize::S256 }
+        Self {
+            sizing: MeshSizing::TargetHeight(height),
+            origin: MeshOrigin::Grounded,
+            texture_size: TextureSize::S256,
+            split: true,
+        }
     }
 
     /// Metres to cells, grounded.
@@ -195,12 +208,19 @@ impl MeshImportOptions {
             _ => MeshSizing::TargetHeight(height),
         };
         let origin = if keep_origin { MeshOrigin::Authored } else { MeshOrigin::Grounded };
-        Self { sizing, origin, texture_size: TextureSize::S256 }
+        Self { sizing, origin, texture_size: TextureSize::S256, split: true }
     }
 
     /// The same options with images kept up to `size` (`256`, `1024`, `2048`, or [`TextureSize`]).
     pub fn with_texture_size(mut self, size: impl Into<TextureSize>) -> Self {
         self.texture_size = size.into();
+        self
+    }
+
+    /// The same options with automatic oversized-mesh splitting enabled (`true`) or refused
+    /// (`false`, making oversized meshes an error).
+    pub fn with_split(mut self, split: bool) -> Self {
+        self.split = split;
         self
     }
 
@@ -500,6 +520,14 @@ pub struct MeshAsset {
     pub skin: Option<MeshSkin>,
 }
 
+/// Normalised rest-pose bounding box and centroid of one triangle in local engine cells.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TriBounds {
+    pub lo: [f32; 3],
+    pub hi: [f32; 3],
+    pub centroid: [f32; 3],
+}
+
 /// How many uniform time samples (besides every keyframe time) are used per clip when sizing a
 /// model over its animation.
 const BOUNDS_UNIFORM_SAMPLES: usize = 24;
@@ -587,6 +615,36 @@ impl MeshAsset {
         category: impl Into<String>,
         description: impl Into<String>,
         coord_space: CoordSpace,
+        nodes: Vec<MeshNode>,
+        parts: Vec<MeshPart>,
+        animations: Vec<AnimationClip>,
+        textures: Vec<Vec<u8>>,
+        options: MeshImportOptions,
+    ) -> Self {
+        let mut tmp = Self::finish_full_without_bvh(
+            id,
+            category,
+            description,
+            coord_space,
+            nodes,
+            parts,
+            animations,
+            textures,
+            options,
+        );
+        tmp.rest_bvh = tmp.compute_rest_bvh();
+        tmp
+    }
+
+    /// Like [`MeshAsset::finish_full_with_options`], computing normalisation (`norm_offset`,
+    /// `norm_scale`, `target_height`) without building [`MeshAsset::rest_bvh`] yet (used by the
+    /// importer so split meshes only build BVHs for their final chunks).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finish_full_without_bvh(
+        id: impl Into<String>,
+        category: impl Into<String>,
+        description: impl Into<String>,
+        coord_space: CoordSpace,
         mut nodes: Vec<MeshNode>,
         parts: Vec<MeshPart>,
         mut animations: Vec<AnimationClip>,
@@ -643,13 +701,13 @@ impl MeshAsset {
             skin: None,
         };
 
-        tmp.normalize();
+        tmp.compute_normalization();
         tmp
     }
 
     /// Recompute [`MeshAsset::norm_offset`], [`MeshAsset::norm_scale`], [`MeshAsset::target_height`]
-    /// and [`MeshAsset::rest_bvh`] over the mesh's animation (with skinning applied if present).
-    fn normalize(&mut self) {
+    /// over the mesh's animation (with skinning applied if present), without rebuilding `rest_bvh`.
+    pub(crate) fn compute_normalization(&mut self) {
         self.norm_offset = [0.0; 3];
         self.norm_scale = 1.0;
         self.target_height = match self.import.sizing {
@@ -690,7 +748,6 @@ impl MeshAsset {
                 self.target_height = if h.is_finite() && h > 0.0 { h } else { FALLBACK_TARGET_HEIGHT };
             }
         }
-        self.rest_bvh = self.compute_rest_bvh();
     }
 
     /// Map a point from the file's coordinate space (glTF Y-up scene space, after the node
@@ -748,7 +805,13 @@ impl MeshAsset {
     /// index, a joint index (with a non-zero weight), or a joint node is out of range;
     /// `inverse_bind.len() != joints.len()`; or any matrix entry or weight is non-finite or a
     /// weight is negative. Weights are not renormalised here (the importer does it).
-    pub fn with_skin(mut self, skin: MeshSkin) -> Result<Self, String> {
+    pub fn with_skin(self, skin: MeshSkin) -> Result<Self, String> {
+        let mut out = self.with_skin_without_bvh(skin)?;
+        out.rest_bvh = out.compute_rest_bvh();
+        Ok(out)
+    }
+
+    pub(crate) fn with_skin_without_bvh(mut self, skin: MeshSkin) -> Result<Self, String> {
         if skin.parts.len() != self.parts.len() {
             return Err(format!(
                 "mesh '{}': skin.parts has {} entries but mesh has {} parts",
@@ -827,8 +890,104 @@ impl MeshAsset {
             }
         }
         self.skin = Some(skin);
-        self.normalize();
+        self.compute_normalization();
         Ok(self)
+    }
+
+    /// Normalised rest-pose `(aabb_min, aabb_max, centroid)` in local engine cells for every
+    /// triangle of every part (matching `evaluate_raw_tris` + `normalized`).
+    pub(crate) fn rest_tri_bounds_by_part(&self) -> Vec<Vec<TriBounds>> {
+        let world_mats = self.node_world_matrices(None, 0.0);
+        let s = self.norm_scale;
+        let off = self.norm_offset;
+        let to_local = |p: [f32; 3]| -> [f32; 3] {
+            let q = match self.coord_space {
+                CoordSpace::GltfYUp => [p[2], p[0], p[1]],
+                CoordSpace::ManifoldZUp => p,
+            };
+            [(q[0] + off[0]) * s, (q[1] + off[1]) * s, (q[2] + off[2]) * s]
+        };
+        let joint_mats: Vec<Vec<Mat4>> = match &self.skin {
+            Some(mesh_skin) => mesh_skin
+                .skins
+                .iter()
+                .map(|sk| {
+                    sk.joints
+                        .iter()
+                        .zip(&sk.inverse_bind)
+                        .map(|(&jn, ibm)| {
+                            let gw = world_mats.get(jn).copied().unwrap_or(MAT4_IDENTITY);
+                            mat4_mul(&gw, ibm)
+                        })
+                        .collect()
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+
+        let mut per_part = Vec::with_capacity(self.parts.len());
+        for (part_idx, part) in self.parts.iter().enumerate() {
+            let part_skin = self.skin.as_ref().and_then(|sk| sk.parts.get(part_idx)).and_then(Option::as_ref);
+            let posed_pos: Vec<[f32; 3]> = if let Some(ps) = part_skin
+                && let Some(jm) = joint_mats.get(ps.skin)
+            {
+                part.vertices
+                    .iter()
+                    .enumerate()
+                    .map(|(vi, v)| {
+                        let js = ps.joints[vi];
+                        let ws = ps.weights[vi];
+                        let mut m: Mat4 = [[0.0; 4]; 4];
+                        for k in 0..MAX_SKIN_INFLUENCES {
+                            let w = ws[k];
+                            if w == 0.0 {
+                                continue;
+                            }
+                            let g = &jm[js[k] as usize];
+                            for c in 0..4 {
+                                for r in 0..4 {
+                                    m[c][r] += w * g[c][r];
+                                }
+                            }
+                        }
+                        to_local(mat4_transform_point(&m, v.pos))
+                    })
+                    .collect()
+            } else {
+                let m = world_mats.get(part.node_idx).copied().unwrap_or(MAT4_IDENTITY);
+                part.vertices.iter().map(|v| to_local(mat4_transform_point(&m, v.pos))).collect()
+            };
+
+            let mut tri_info = Vec::with_capacity(part.tris.len());
+            for st in &part.tris {
+                let [i0, i1, i2] = st.indices.map(|i| i as usize);
+                if i0 >= posed_pos.len() || i1 >= posed_pos.len() || i2 >= posed_pos.len() {
+                    tri_info.push(TriBounds { lo: [0.0; 3], hi: [0.0; 3], centroid: [0.0; 3] });
+                    continue;
+                }
+                let p0 = posed_pos[i0];
+                let p1 = posed_pos[i1];
+                let p2 = posed_pos[i2];
+                let lo = [
+                    p0[0].min(p1[0]).min(p2[0]),
+                    p0[1].min(p1[1]).min(p2[1]),
+                    p0[2].min(p1[2]).min(p2[2]),
+                ];
+                let hi = [
+                    p0[0].max(p1[0]).max(p2[0]),
+                    p0[1].max(p1[1]).max(p2[1]),
+                    p0[2].max(p1[2]).max(p2[2]),
+                ];
+                let centroid = [
+                    (p0[0] + p1[0] + p2[0]) / 3.0,
+                    (p0[1] + p1[1] + p2[1]) / 3.0,
+                    (p0[2] + p1[2] + p2[2]) / 3.0,
+                ];
+                tri_info.push(TriBounds { lo, hi, centroid });
+            }
+            per_part.push(tri_info);
+        }
+        per_part
     }
 
     /// `true` when at least one part of this mesh is skinned.
@@ -1065,14 +1224,45 @@ impl MeshAsset {
             None => Vec::new(),
         };
 
+        let pack_uv2_w = |n_enc: [u32; 3], t0: [f32; 4], t1: [f32; 4], t2: [f32; 4]| -> f32 {
+            let n0 = oct_decode_snorm16(n_enc[0]);
+            let n1 = oct_decode_snorm16(n_enc[1]);
+            let n2 = oct_decode_snorm16(n_enc[2]);
+            let valid = |n: [f32; 3], t: [f32; 4]| -> bool {
+                if !t.iter().all(|v| v.is_finite()) {
+                    return false;
+                }
+                let tv = [t[0], t[1], t[2]];
+                let nt = dot3(n, tv);
+                let ox = tv[0] - n[0] * nt;
+                let oy = tv[1] - n[1] * nt;
+                let oz = tv[2] - n[2] * nt;
+                (ox * ox + oy * oy + oz * oz) > 1.0e-12
+            };
+            if valid(n0, t0) && valid(n1, t1) && valid(n2, t2) {
+                let sign = if t0[3] + t1[3] + t2[3] >= 0.0 { 1.0_f32 } else { -1.0_f32 };
+                let packed = pack_tri_tangents(
+                    [n0, n1, n2],
+                    [[t0[0], t0[1], t0[2]], [t1[0], t1[1], t1[2]], [t2[0], t2[1], t2[2]]],
+                    sign,
+                );
+                f32::from_bits(packed)
+            } else {
+                0.0
+            }
+        };
+
         let mut out = Vec::with_capacity(self.parts.iter().map(|p| p.tris.len()).sum());
         for (part_idx, part) in self.parts.iter().enumerate() {
+            let has_tangents = !part.surface.tangents.is_empty() && part.surface.tangents.len() == part.vertices.len();
             let part_skin = self.skin.as_ref().and_then(|s| s.parts.get(part_idx)).and_then(Option::as_ref);
             if let Some(ps) = part_skin
                 && let Some(jm) = joint_mats.get(ps.skin)
             {
                 let mut posed_pos: Vec<[f32; 3]> = Vec::with_capacity(part.vertices.len());
                 let mut posed_nrm: Vec<[f32; 3]> = Vec::with_capacity(part.vertices.len());
+                let mut posed_tan: Vec<[f32; 4]> =
+                    if has_tangents { Vec::with_capacity(part.vertices.len()) } else { Vec::new() };
                 for (vi, v) in part.vertices.iter().enumerate() {
                     let js = ps.joints[vi];
                     let ws = ps.weights[vi];
@@ -1092,6 +1282,11 @@ impl MeshAsset {
                     let nmat = normal_matrix(&m);
                     posed_pos.push(map_p(mat4_transform_point(&m, v.pos)));
                     posed_nrm.push(map_p(mat3_mul_vec(&nmat, v.normal)));
+                    if has_tangents {
+                        let t = part.surface.tangents[vi];
+                        let td = map_p(mat4_transform_dir(&m, [t[0], t[1], t[2]]));
+                        posed_tan.push([td[0], td[1], td[2], t[3]]);
+                    }
                 }
                 for (tri_idx, st) in part.tris.iter().enumerate() {
                     let [i0, i1, i2] = st.indices.map(|i| i as usize);
@@ -1113,6 +1308,12 @@ impl MeshAsset {
                             oct_encode_snorm16(face_n)
                         }
                     };
+                    let normals = [vn(posed_nrm[i0]), vn(posed_nrm[i1]), vn(posed_nrm[i2])];
+                    let uv2_w = if has_tangents {
+                        pack_uv2_w(normals, posed_tan[i0], posed_tan[i1], posed_tan[i2])
+                    } else {
+                        0.0
+                    };
                     let tex_layer = self.absolute_layer(st.tex_layer);
                     out.push(GpuMeshTri {
                         v0: p0,
@@ -1121,23 +1322,34 @@ impl MeshAsset {
                         rgba: st.rgba,
                         e2,
                         rough_emit: st.rough_emit,
-                        normals: [vn(posed_nrm[i0]), vn(posed_nrm[i1]), vn(posed_nrm[i2])],
+                        normals,
                         material: pack_tri_material(st.metallic, st.alpha_cutoff)
                             | pack_material_bits(self, part_idx, tri_idx),
                         uv01: [va.uv[0], va.uv[1], vb.uv[0], vb.uv[1]],
-                        uv2: [vc.uv[0], vc.uv[1], 0.0, 0.0],
+                        uv2: [vc.uv[0], vc.uv[1], 0.0, uv2_w],
                     });
                 }
                 continue;
             }
             let m = world_mats.get(part.node_idx).copied().unwrap_or(MAT4_IDENTITY);
             let nmat = normal_matrix(&m);
+            let posed_tan: Vec<[f32; 4]> = if has_tangents {
+                part.surface
+                    .tangents
+                    .iter()
+                    .map(|t| {
+                        let td = map_p(mat4_transform_dir(&m, [t[0], t[1], t[2]]));
+                        [td[0], td[1], td[2], t[3]]
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             for (tri_idx, st) in part.tris.iter().enumerate() {
-                let (Some(va), Some(vb), Some(vc)) = (
-                    part.vertices.get(st.indices[0] as usize),
-                    part.vertices.get(st.indices[1] as usize),
-                    part.vertices.get(st.indices[2] as usize),
-                ) else {
+                let [i0, i1, i2] = st.indices.map(|i| i as usize);
+                let (Some(va), Some(vb), Some(vc)) =
+                    (part.vertices.get(i0), part.vertices.get(i1), part.vertices.get(i2))
+                else {
                     continue;
                 };
                 let p0 = map_p(mat4_transform_point(&m, va.pos));
@@ -1156,6 +1368,9 @@ impl MeshAsset {
                         oct_encode_snorm16(face_n)
                     }
                 };
+                let normals = [vn(va), vn(vb), vn(vc)];
+                let uv2_w =
+                    if has_tangents { pack_uv2_w(normals, posed_tan[i0], posed_tan[i1], posed_tan[i2]) } else { 0.0 };
                 let tex_layer = self.absolute_layer(st.tex_layer);
                 out.push(GpuMeshTri {
                     v0: p0,
@@ -1164,11 +1379,11 @@ impl MeshAsset {
                     rgba: st.rgba,
                     e2,
                     rough_emit: st.rough_emit,
-                    normals: [vn(va), vn(vb), vn(vc)],
+                    normals,
                     material: pack_tri_material(st.metallic, st.alpha_cutoff)
                         | pack_material_bits(self, part_idx, tri_idx),
                     uv01: [va.uv[0], va.uv[1], vb.uv[0], vb.uv[1]],
-                    uv2: [vc.uv[0], vc.uv[1], 0.0, 0.0],
+                    uv2: [vc.uv[0], vc.uv[1], 0.0, uv2_w],
                 });
             }
         }
