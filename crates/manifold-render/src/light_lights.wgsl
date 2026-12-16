@@ -24,10 +24,11 @@ fn dynamic_lights_styl(
 ) -> LightAcc {
   var acc = acc_in;
   let dyn_count = (u.mode_flags.w >> 8u) & 0xFFFFu;
-  let max_d = min(dyn_count, 256u);
-  for (var di: u32 = 0u; di < max_d; di = di + 1u) {
+  let max_d = min(dyn_count, MAX_GPU_DYN_LIGHTS);
+  let first = dyn_light_lower_bound(hit_cell, max_d);
+  for (var di: u32 = first; di < max_d; di = di + 1u) {
     let dl = dyn_lights[di];
-    if (dl.cell_flags.x != hit_cell) { continue; }
+    if (dl.cell_flags.x != hit_cell) { break; }
     let lv = dl.pos_radius.xyz - hit_pos;
     let dist = length(lv);
     let rad = max(dl.pos_radius.w, 0.1);
@@ -68,8 +69,10 @@ fn quality_off_styl(
 ) -> LightAcc {
   var acc = acc_in;
   for (var li: i32 = 0; li < LIGHTS_PER_CELL; li = li + 1) {
-    let lsrc = c.light_src[li];
-    if (lsrc == NO_CELL || lsrc >= u.counts.y) { continue; }
+    let raw_src = c.light_src[li];
+    if (raw_src == NO_CELL) { continue; }
+    let lsrc = light_src_cell(raw_src);
+    if (lsrc >= u.counts.y) { continue; }
     let linfo = c.lights[li];
     let lv = linfo.xyz - hit_pos;
     let ldist = length(lv);
@@ -111,8 +114,10 @@ fn start_light_job_styl(
 ) -> JobStart {
   var js: JobStart;
   js.ok = false;
-  let lsrc = c.light_src[li];
-  if (lsrc == NO_CELL || lsrc >= cell_count) { return js; }
+  let raw_src = c.light_src[li];
+  if (raw_src == NO_CELL) { return js; }
+  let lsrc = light_src_cell(raw_src);
+  if (lsrc >= cell_count) { return js; }
   let linfo = c.lights[li];
   let j1 = hash_f32(pixel_seed, li * 13u + 1u) - 0.5;
   let j2 = hash_f32(pixel_seed, li * 13u + 2u) - 0.5;

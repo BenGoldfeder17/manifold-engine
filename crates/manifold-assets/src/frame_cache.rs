@@ -217,6 +217,14 @@ pub(crate) struct FrameState {
     pub(crate) topologies: HashMap<(usize, u32), PoseTopology>,
     /// Configured worker thread count for posing (`0` = automatic, up to [`MAX_POSE_THREADS`]).
     pub(crate) pose_threads: usize,
+    /// Material-table revision for which `emissive_cache` was populated.
+    pub(crate) emissive_cache_rev: u64,
+    /// Cached local-space emissive area-light fits for static meshes (indexed by registry mesh id).
+    pub(crate) emissive_cache: HashMap<usize, Vec<crate::bvh::EmissiveMeshLocal>>,
+    /// Texture revisions `(std, large, huge)` for which `tex_mean_cache` was populated.
+    pub(crate) tex_mean_cache_rev: (u64, u64, u64),
+    /// Cached mean linear RGB per absolute mesh texture layer word.
+    pub(crate) tex_mean_cache: HashMap<u32, [f32; 3]>,
 }
 
 impl Default for FrameState {
@@ -231,6 +239,10 @@ impl Default for FrameState {
             warned_pool_budget: false,
             topologies: HashMap::new(),
             pose_threads: 0,
+            emissive_cache_rev: u64::MAX,
+            emissive_cache: HashMap::new(),
+            tex_mean_cache_rev: (u64::MAX, u64::MAX, u64::MAX),
+            tex_mean_cache: HashMap::new(),
         }
     }
 }

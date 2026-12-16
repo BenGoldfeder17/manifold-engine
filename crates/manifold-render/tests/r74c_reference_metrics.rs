@@ -335,6 +335,7 @@ fn dynamic_lights_translate() {
             intensity: 2.0,
             spot_dir: [0.0, 0.0, 0.0],
             spot_cos: 0.8,
+            ..DynamicLightInput::default()
         },
         // 1: Spot (spot_cos 0.8 -> cos_inner 0.92)
         DynamicLightInput {
@@ -345,6 +346,7 @@ fn dynamic_lights_translate() {
             intensity: 1.5,
             spot_dir: [0.0, 0.0, -2.0],
             spot_cos: 0.8,
+            ..DynamicLightInput::default()
         },
         // 2: Spot direction with spot_cos 0.005 (<= 0.01) -> Point
         DynamicLightInput {
@@ -355,6 +357,7 @@ fn dynamic_lights_translate() {
             intensity: 1.0,
             spot_dir: [0.0, 0.0, -1.0],
             spot_cos: 0.005,
+            ..DynamicLightInput::default()
         },
         // 3: Spot near 1 (spot_cos 0.9995 -> cos_outer 0.998 < cos_inner 0.999)
         DynamicLightInput {
@@ -365,6 +368,7 @@ fn dynamic_lights_translate() {
             intensity: 1.0,
             spot_dir: [1.0, 0.0, 0.0],
             spot_cos: 0.9995,
+            ..DynamicLightInput::default()
         },
         // 4..7: four skipped lights (intensity, radius, NaN, out-of-range cell)
         DynamicLightInput {
@@ -375,6 +379,7 @@ fn dynamic_lights_translate() {
             intensity: 1.0e-5,
             spot_dir: [0.0; 3],
             spot_cos: 0.0,
+            ..DynamicLightInput::default()
         },
         DynamicLightInput {
             cell: 0,
@@ -384,6 +389,7 @@ fn dynamic_lights_translate() {
             intensity: 1.0,
             spot_dir: [0.0; 3],
             spot_cos: 0.0,
+            ..DynamicLightInput::default()
         },
         DynamicLightInput {
             cell: 0,
@@ -393,6 +399,7 @@ fn dynamic_lights_translate() {
             intensity: 1.0,
             spot_dir: [0.0; 3],
             spot_cos: 0.0,
+            ..DynamicLightInput::default()
         },
         DynamicLightInput {
             cell: 99,
@@ -402,6 +409,7 @@ fn dynamic_lights_translate() {
             intensity: 1.0,
             spot_dir: [0.0; 3],
             spot_cos: 0.0,
+            ..DynamicLightInput::default()
         },
     ];
 

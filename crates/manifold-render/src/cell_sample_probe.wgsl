@@ -21,9 +21,12 @@ fn cell_surface_sample(cell: u32, surf: u32, pos: vec3<f32>, n: vec3<f32>, index
   s.rough = clamp(m.a, 0.0, 1.0);
   if (surf == SURF_CEIL) {
     let lk = cell_light(c);
-    if ((lk == LIGHT_ON || lk == LIGHT_FLICKER)
-        && pos.x > 0.24 && pos.x < 0.76 && pos.y > 0.34 && pos.y < 0.66) {
-      s.emission = luminaire_radiance(cell);
+    if (lk == LIGHT_ON || lk == LIGHT_FLICKER) {
+      let prof_id = cell_own_light_profile(c, cell);
+      let prof = light_profile_get(prof_id);
+      if (abs(pos.x - 0.5) < prof.geom.x * 0.5 && abs(pos.y - 0.5) < prof.geom.y * 0.5) {
+        s.emission = luminaire_radiance(cell, prof_id);
+      }
     }
   }
   return s;

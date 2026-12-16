@@ -48,13 +48,23 @@ impl Default for BakeConfig {
     }
 }
 
+/// Default ceiling panel luminous flux in lumens (`PI * (0.52 * 0.32 * 4.0) * (3.8 * 614.4)`),
+/// matching `LightProfile::default()` in `manifold-render`.
+pub const DEFAULT_LUMINAIRE_LUMENS: f32 = std::f32::consts::PI * (0.52 * 0.32 * 4.0) * (3.8 * 614.4);
+
 /// Bake unfolded light references and corner ambient fill for every cell in `world`.
 pub fn bake(world: &World, cfg: &BakeConfig) -> LightBake {
+    bake_with_profiles(world, cfg, &[])
+}
+
+/// Like [`bake`], weighting candidate luminaire ranking by per-profile lumens (`profile_lumens[cell.light_profile]`).
+/// When `profile_lumens` is empty, every lit cell uses weight `1.0` (identical to [`bake`]).
+pub fn bake_with_profiles(world: &World, cfg: &BakeConfig, profile_lumens: &[f32]) -> LightBake {
     let n = world.len();
     if n == 0 {
         return LightBake::flat(0, cfg.ambient_base);
     }
-    let lights = (0..n as CellId).map(|c| bake_cell_lights(world, c, cfg)).collect();
+    let lights = (0..n as CellId).map(|c| bake_cell_lights(world, c, cfg, profile_lumens)).collect();
     let cell_amb = compute_cell_ambients(world, cfg);
     let ambient = (0..n as CellId).map(|c| bake_cell_ambient(world, c, &cell_amb, cfg)).collect();
     LightBake { lights, ambient }
@@ -62,6 +72,17 @@ pub fn bake(world: &World, cfg: &BakeConfig) -> LightBake {
 
 /// Incrementally rebake cells affected by dynamic light state changes in `changed`, returning dirty `CellId`s.
 pub fn rebake_around(world: &World, bake: &mut LightBake, changed: &[CellId], cfg: &BakeConfig) -> Vec<CellId> {
+    rebake_around_with_profiles(world, bake, changed, cfg, &[])
+}
+
+/// Like [`rebake_around`], weighting luminaire candidate selection by `profile_lumens`.
+pub fn rebake_around_with_profiles(
+    world: &World,
+    bake: &mut LightBake,
+    changed: &[CellId],
+    cfg: &BakeConfig,
+    profile_lumens: &[f32],
+) -> Vec<CellId> {
     let n = world.len();
     if n == 0 {
         bake.lights.clear();
@@ -111,7 +132,7 @@ pub fn rebake_around(world: &World, bake: &mut LightBake, changed: &[CellId], cf
         let idx = c as usize;
         let mut cell_dirty = false;
         if light_affected.contains(&c) {
-            let next_lights = bake_cell_lights(world, c, cfg);
+            let next_lights = bake_cell_lights(world, c, cfg, profile_lumens);
             if next_lights != bake.lights[idx] {
                 bake.lights[idx] = next_lights;
                 cell_dirty = true;
@@ -134,7 +155,23 @@ pub fn rebake_around(world: &World, bake: &mut LightBake, changed: &[CellId], cf
 #[derive(Clone, Copy, Debug)]
 struct Candidate {
     light: LightRef,
+    rank: f32,
     depth: u32,
+}
+
+fn profile_lumen_weight(world: &World, cid: CellId, profile_lumens: &[f32]) -> f32 {
+    if profile_lumens.is_empty() {
+        return 1.0;
+    }
+    let c = world.cell(cid);
+    if !c.light.lit() {
+        return 1.0;
+    }
+    let lumens = profile_lumens.get(c.light_profile as usize).copied().unwrap_or(DEFAULT_LUMINAIRE_LUMENS);
+    if !lumens.is_finite() || lumens <= 0.0 {
+        return 0.0;
+    }
+    lumens / DEFAULT_LUMINAIRE_LUMENS
 }
 
 fn source_intensity(world: &World, cid: CellId, is_self: bool, cfg: &BakeConfig) -> f32 {
@@ -162,7 +199,7 @@ fn edge_transmission(kind: EdgeKind) -> f32 {
     }
 }
 
-fn bake_cell_lights(world: &World, c: CellId, cfg: &BakeConfig) -> [LightRef; LIGHTS_PER_CELL] {
+fn bake_cell_lights(world: &World, c: CellId, cfg: &BakeConfig, profile_lumens: &[f32]) -> [LightRef; LIGHTS_PER_CELL] {
     let mut out = [LightRef::NONE; LIGHTS_PER_CELL];
     if cfg.max_cells == 0 {
         return out;
@@ -189,7 +226,8 @@ fn bake_cell_lights(world: &World, c: CellId, cfg: &BakeConfig) -> [LightRef; LI
             continue;
         }
         let base = source_intensity(world, u.cell, u.cell == c && u.depth == 0, cfg);
-        if base <= 0.0 || trans[i] <= 0.0 {
+        let lumen_w = profile_lumen_weight(world, u.cell, profile_lumens);
+        if base <= 0.0 || lumen_w <= 0.0 || trans[i] <= 0.0 {
             continue;
         }
         let own_z = src_cell.ceil.at(0.5, 0.5) - cfg.panel_drop;
@@ -201,11 +239,13 @@ fn bake_cell_lights(world: &World, c: CellId, cfg: &BakeConfig) -> [LightRef; LI
         let dist = (dx * dx + dy * dy + dz * dz).sqrt();
         let depth_t = (u.depth as f32) / max_r;
         let range_fade = (1.0 - depth_t * depth_t).max(0.0);
-        let strength = (base * trans[i] * range_fade / (1.0 + cfg.dist_atten * dist)).clamp(0.0, 1.0);
-        if strength <= 0.0 {
+        let raw_strength = base * trans[i] * range_fade / (1.0 + cfg.dist_atten * dist);
+        let strength = raw_strength.clamp(0.0, 1.0);
+        let rank = raw_strength * lumen_w;
+        if strength <= 0.0 || rank <= 0.0 {
             continue;
         }
-        candidates.push(Candidate { light: LightRef { pos, strength, src: u.cell }, depth: u.depth });
+        candidates.push(Candidate { light: LightRef { pos, strength, src: u.cell }, rank, depth: u.depth });
     }
 
     if candidates.is_empty() {
@@ -213,9 +253,9 @@ fn bake_cell_lights(world: &World, c: CellId, cfg: &BakeConfig) -> [LightRef; LI
     }
 
     candidates.sort_by(|a, b| {
-        b.light
-            .strength
-            .total_cmp(&a.light.strength)
+        b.rank
+            .total_cmp(&a.rank)
+            .then_with(|| b.light.strength.total_cmp(&a.light.strength))
             .then_with(|| a.depth.cmp(&b.depth))
             .then_with(|| a.light.src.cmp(&b.light.src))
             .then_with(|| compare_pos(a.light.pos, b.light.pos))

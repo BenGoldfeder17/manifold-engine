@@ -1,8 +1,10 @@
 //! Stackless threaded skip-pointer SAH BVH for GPU ray tracing of 3D meshes across portals.
 
 use crate::math::{
-    cross3, dot3, normalize3, oct_decode_snorm16, sub3, unpack_rgba8, unpack_rough_emit, unpack_tri_material,
+    cross3, dot3, normalize3, oct_decode_snorm16, srgb_to_linear, sub3, unpack_rgba8, unpack_rough_emit,
+    unpack_tri_material,
 };
+use crate::mesh_material::{GpuMeshMaterial, MESH_MAT_DOUBLE_SIDED, MESH_MAT_SAMPLED_EMITTER};
 use bytemuck::{Pod, Zeroable};
 use manifold_core::topo::{pass_sight, unfold_all};
 use manifold_core::world::{CellId, Pose, World};
@@ -325,6 +327,52 @@ pub struct DeformBvhMeta {
     pub order: Vec<u32>,
 }
 
+/// Minimum emitted luminance (cd/m2) for automatic extraction of an emissive mesh placement
+/// into a fitted physical area light (unless `MESH_MAT_SAMPLED_EMITTER` opts in explicitly).
+pub const EMISSIVE_MESH_THRESHOLD_NITS: f32 = 50.0;
+
+/// Fitted geometric shape of an area light automatically extracted from an emissive mesh placement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EmissiveLightShape {
+    Sphere,
+    Rect,
+    Disc,
+}
+
+/// Fitted physical area light extracted from an emissive mesh placement in its placement cell's
+/// chart (merged into the dynamic-light table in physical mode only).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EmissiveMeshLight {
+    pub cell: CellId,
+    pub pos: [f32; 3],
+    pub normal: [f32; 3],
+    pub axis_u: [f32; 3],
+    pub axis_v: [f32; 3],
+    pub half_size: [f32; 2],
+    /// Normalised linear RGB colour (peak channel = 1.0 when non-zero).
+    pub color: [f32; 3],
+    /// Total luminous flux in lumens (`color * lumens` equals integrated spectral flux).
+    pub lumens: f32,
+    pub shape: EmissiveLightShape,
+    pub two_sided: bool,
+}
+
+/// Local-space (unit-scale) fitted emitter extracted from a mesh's triangles, cached per static
+/// mesh and transformed into each placement's cell chart.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct EmissiveMeshLocal {
+    pub(crate) center: [f32; 3],
+    pub(crate) normal: [f32; 3],
+    pub(crate) axis_u: [f32; 3],
+    pub(crate) axis_v: [f32; 3],
+    pub(crate) half_size: [f32; 2],
+    pub(crate) face_offset_cells: f32,
+    pub(crate) color: [f32; 3],
+    pub(crate) lumens_unit_scale: f32,
+    pub(crate) shape: EmissiveLightShape,
+    pub(crate) two_sided: bool,
+}
+
 /// Per-frame GPU upload bundle containing all active BVH nodes, triangles, and cell-local instances.
 ///
 /// Frames produced by [`crate::AssetRegistry::build_gpu_frame_with_clips`] store static meshes once
@@ -351,6 +399,10 @@ pub struct MeshGpuFrame {
     /// Triangle-order metadata for dynamic-tail posed BVHs referenced by tracked
     /// (`motion_key != 0`) animated/skinned placements. Empty when none exist.
     pub deform_bvhs: Vec<DeformBvhMeta>,
+    /// Fitted physical area lights automatically extracted from emissive mesh placements whose
+    /// instances carry [`INST_FLAG_SAMPLED_EMITTER`]. Consumed by the physical renderer only;
+    /// ignored in stylised mode.
+    pub emissive_lights: Vec<EmissiveMeshLight>,
 }
 
 impl MeshGpuFrame {
@@ -480,6 +532,7 @@ impl MeshGpuFrame {
             pool: None,
             instance_motion_keys: self.instance_motion_keys.clone(),
             deform_bvhs: self.deform_bvhs.clone(),
+            emissive_lights: self.emissive_lights.clone(),
         }
     }
 
@@ -2090,6 +2143,535 @@ fn ray_aabb_intersects(o: [f32; 3], d: [f32; 3], lo: [f32; 3], hi: [f32; 3], t_m
         }
     }
     true
+}
+
+const EMISSIVE_STYL_TO_NITS: f32 = 614.4;
+const EMISSIVE_CELL_AREA_M2: f32 = 4.0;
+const EMISSIVE_FACE_OFFSET_CELLS: f32 = 0.005;
+
+fn vec3_len(v: [f32; 3]) -> f32 {
+    dot3(v, v).sqrt()
+}
+
+fn orthonormal_frame_from_n(n: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    let up = if n[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+    let u = normalize3(cross3(up, n));
+    let v = normalize3(cross3(n, u));
+    (u, v)
+}
+
+/// Eigenvectors of a symmetric 3x3 matrix via 12-sweep Jacobi rotation (returns 3 unit columns).
+fn jacobi_3x3_axes(mut a: [[f64; 3]; 3]) -> [[f32; 3]; 3] {
+    let mut v = [[1.0f64, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    for _ in 0..12 {
+        for (p, q) in [(0, 1), (0, 2), (1, 2)] {
+            let apq = a[p][q];
+            if apq.abs() <= 1.0e-14 {
+                continue;
+            }
+            let tau = (a[q][q] - a[p][p]) / (2.0 * apq);
+            let t = if tau >= 0.0 {
+                1.0 / (tau + (1.0 + tau * tau).sqrt())
+            } else {
+                -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+            };
+            let c = 1.0 / (1.0 + t * t).sqrt();
+            let s = t * c;
+            let app = a[p][p];
+            let aqq = a[q][q];
+            a[p][p] = app - t * apq;
+            a[q][q] = aqq + t * apq;
+            a[p][q] = 0.0;
+            a[q][p] = 0.0;
+            let r = 3 - p - q;
+            let arp = a[r][p];
+            let arq = a[r][q];
+            a[r][p] = c * arp - s * arq;
+            a[p][r] = a[r][p];
+            a[r][q] = s * arp + c * arq;
+            a[q][r] = a[r][q];
+            for row in &mut v {
+                let vp = row[p];
+                let vq = row[q];
+                row[p] = c * vp - s * vq;
+                row[q] = s * vp + c * vq;
+            }
+        }
+    }
+    [
+        normalize3([v[0][0] as f32, v[1][0] as f32, v[2][0] as f32]),
+        normalize3([v[0][1] as f32, v[1][1] as f32, v[2][1] as f32]),
+        normalize3([v[0][2] as f32, v[1][2] as f32, v[2][2] as f32]),
+    ]
+}
+
+fn tri_emission_nits(
+    tri: &GpuMeshTri,
+    materials: &[GpuMeshMaterial],
+    tex_mean: &mut impl FnMut(u32) -> [f32; 3],
+) -> ([f32; 3], bool, bool) {
+    let mat_id = (tri.material >> TRI_MATERIAL_SHIFT) & TRI_MATERIAL_MASK;
+    if mat_id != 0 && (mat_id as usize) < materials.len() {
+        let m = materials[mat_id as usize];
+        let explicit = (m.flags[0] & MESH_MAT_SAMPLED_EMITTER) != 0;
+        let double_sided = (m.flags[0] & MESH_MAT_DOUBLE_SIDED) != 0;
+        let mut e = [
+            if m.emissive[0].is_finite() { m.emissive[0].max(0.0) } else { 0.0 },
+            if m.emissive[1].is_finite() { m.emissive[1].max(0.0) } else { 0.0 },
+            if m.emissive[2].is_finite() { m.emissive[2].max(0.0) } else { 0.0 },
+        ];
+        if e[0] <= 0.0 && e[1] <= 0.0 && e[2] <= 0.0 {
+            return ([0.0; 3], explicit, double_sided);
+        }
+        if m.layers[3] != NO_MESH_TEX {
+            let tm = tex_mean(m.layers[3]);
+            e = [e[0] * tm[0], e[1] * tm[1], e[2] * tm[2]];
+        }
+        (
+            [
+                e[0] * EMISSIVE_STYL_TO_NITS,
+                e[1] * EMISSIVE_STYL_TO_NITS,
+                e[2] * EMISSIVE_STYL_TO_NITS,
+            ],
+            explicit,
+            double_sided,
+        )
+    } else {
+        let (_, emit_s) = unpack_rough_emit(tri.rough_emit);
+        if !emit_s.is_finite() || emit_s <= 0.0 {
+            return ([0.0; 3], false, false);
+        }
+        let rgba = unpack_rgba8(tri.rgba);
+        let mut lin = [srgb_to_linear(rgba[0]), srgb_to_linear(rgba[1]), srgb_to_linear(rgba[2])];
+        if tri.tex_layer != NO_MESH_TEX {
+            let tm = tex_mean(tri.tex_layer);
+            lin = [lin[0] * tm[0], lin[1] * tm[1], lin[2] * tm[2]];
+        }
+        let scale = emit_s * 1.35 * EMISSIVE_STYL_TO_NITS;
+        ([lin[0] * scale, lin[1] * scale, lin[2] * scale], false, false)
+    }
+}
+
+/// Analyse `tris` in local mesh coordinates and fit one or two [`EmissiveMeshLocal`] area lights
+/// when the mesh has emissive triangles exceeding [`EMISSIVE_MESH_THRESHOLD_NITS`] or carrying
+/// [`MESH_MAT_SAMPLED_EMITTER`].
+pub(crate) fn analyze_emissive_mesh_tris(
+    tris: &[GpuMeshTri],
+    materials: &[GpuMeshMaterial],
+    tex_mean: &mut impl FnMut(u32) -> [f32; 3],
+) -> Vec<EmissiveMeshLocal> {
+    struct EmTri {
+        v: [[f32; 3]; 3],
+        w: f64,
+    }
+    let mut tris_em: Vec<EmTri> = Vec::new();
+    let mut total_flux_rgb = [0.0f64; 3];
+    let mut total_weight = 0.0f64;
+    let mut weighted_pos = [0.0f64; 3];
+    let mut weighted_n = [0.0f64; 3];
+    let mut any_double_sided = false;
+
+    for tri in tris {
+        let (emit_nits, explicit, double_sided) = tri_emission_nits(tri, materials, tex_mean);
+        let lum = 0.2126 * emit_nits[0] + 0.7152 * emit_nits[1] + 0.0722 * emit_nits[2];
+        if !(lum.is_finite() && (lum > EMISSIVE_MESH_THRESHOLD_NITS || (explicit && lum > 1.0e-3))) {
+            continue;
+        }
+        let cr = cross3(tri.e1, tri.e2);
+        let area_cells2 = 0.5 * vec3_len(cr);
+        if !area_cells2.is_finite() || area_cells2 <= 1.0e-10 {
+            continue;
+        }
+        let v0 = tri.v0;
+        let v1 = [v0[0] + tri.e1[0], v0[1] + tri.e1[1], v0[2] + tri.e1[2]];
+        let v2 = [v0[0] + tri.e2[0], v0[1] + tri.e2[1], v0[2] + tri.e2[2]];
+        let c = [
+            (v0[0] + v1[0] + v2[0]) / 3.0,
+            (v0[1] + v1[1] + v2[1]) / 3.0,
+            (v0[2] + v1[2] + v2[2]) / 3.0,
+        ];
+
+        let n0 = oct_decode_snorm16(tri.normals[0]);
+        let n1 = oct_decode_snorm16(tri.normals[1]);
+        let n2 = oct_decode_snorm16(tri.normals[2]);
+        let nv = [n0[0] + n1[0] + n2[0], n0[1] + n1[1] + n2[1], n0[2] + n1[2] + n2[2]];
+        let n_tri = if dot3(nv, nv) > 1.0e-10 { normalize3(nv) } else { normalize3(cr) };
+
+        let area_m2 = f64::from(area_cells2) * f64::from(EMISSIVE_CELL_AREA_M2);
+        let sides = if double_sided { 2.0f64 } else { 1.0f64 };
+        let coeff = std::f64::consts::PI * area_m2 * sides;
+        let w = f64::from(lum) * coeff;
+        for ch in 0..3 {
+            total_flux_rgb[ch] += f64::from(emit_nits[ch]) * coeff;
+            weighted_pos[ch] += f64::from(c[ch]) * w;
+            if !double_sided {
+                weighted_n[ch] += f64::from(n_tri[ch]) * w;
+            }
+        }
+        total_weight += w;
+        any_double_sided |= double_sided;
+        tris_em.push(EmTri { v: [v0, v1, v2], w });
+    }
+
+    if tris_em.is_empty() || total_weight <= 1.0e-6 {
+        return Vec::new();
+    }
+    let peak = total_flux_rgb[0].max(total_flux_rgb[1]).max(total_flux_rgb[2]);
+    if !peak.is_finite() || peak <= 1.0e-4 {
+        return Vec::new();
+    }
+    let color = [
+        (total_flux_rgb[0] / peak) as f32,
+        (total_flux_rgb[1] / peak) as f32,
+        (total_flux_rgb[2] / peak) as f32,
+    ];
+    let lumens_unit_scale = peak as f32;
+    let centroid = [
+        (weighted_pos[0] / total_weight) as f32,
+        (weighted_pos[1] / total_weight) as f32,
+        (weighted_pos[2] / total_weight) as f32,
+    ];
+    let n_mag = (weighted_n[0] * weighted_n[0] + weighted_n[1] * weighted_n[1] + weighted_n[2] * weighted_n[2]).sqrt();
+    let coherence = if any_double_sided { 0.0 } else { n_mag / total_weight };
+
+    // Helper: decide Disc vs Rect from in-plane extents and max vertex radius.
+    let classify_planar = |hu: f32, hv: f32, max_r: f32| -> (EmissiveLightShape, [f32; 2]) {
+        let major = hu.max(hv);
+        let minor = hu.min(hv);
+        if major > 1.0e-4 && minor >= 0.85 * major && max_r <= 1.15 * major {
+            let r = 0.5 * (hu + hv);
+            (EmissiveLightShape::Disc, [r, r])
+        } else {
+            (EmissiveLightShape::Rect, [hu.max(0.005), hv.max(0.005)])
+        }
+    };
+
+    // Exact degree-2 edge-midpoint quadrature: triangulation-invariant continuous surface moments.
+    let tri_midpoints = |v: [[f32; 3]; 3]| -> [[f32; 3]; 3] {
+        [
+            [0.5 * (v[0][0] + v[1][0]), 0.5 * (v[0][1] + v[1][1]), 0.5 * (v[0][2] + v[1][2])],
+            [0.5 * (v[1][0] + v[2][0]), 0.5 * (v[1][1] + v[2][1]), 0.5 * (v[1][2] + v[2][2])],
+            [0.5 * (v[2][0] + v[0][0]), 0.5 * (v[2][1] + v[0][1]), 0.5 * (v[2][2] + v[0][2])],
+        ]
+    };
+
+    if coherence >= 0.70 {
+        let n = normalize3([weighted_n[0] as f32, weighted_n[1] as f32, weighted_n[2] as f32]);
+        let (t0, b0) = orthonormal_frame_from_n(n);
+        let (mut cxx, mut cxy, mut cyy) = (0.0f64, 0.0f64, 0.0f64);
+        for t in &tris_em {
+            let wm = t.w / 3.0;
+            for m in tri_midpoints(t.v) {
+                let d = sub3(m, centroid);
+                let x = f64::from(dot3(d, t0));
+                let y = f64::from(dot3(d, b0));
+                cxx += wm * x * x;
+                cxy += wm * x * y;
+                cyy += wm * y * y;
+            }
+        }
+        let theta = if cxy.abs() <= 1.0e-12 * (cxx + cyy).max(1.0e-12)
+            && (cxx - cyy).abs() <= 1.0e-12 * (cxx + cyy).max(1.0e-12)
+        {
+            0.0
+        } else {
+            0.5 * (2.0 * cxy).atan2(cxx - cyy)
+        };
+        let (st, ct) = (theta.sin() as f32, theta.cos() as f32);
+        let u = normalize3([t0[0] * ct + b0[0] * st, t0[1] * ct + b0[1] * st, t0[2] * ct + b0[2] * st]);
+        let v = normalize3(cross3(n, u));
+        let (mut min_u, mut max_u) = (f32::INFINITY, f32::NEG_INFINITY);
+        let (mut min_v, mut max_v) = (f32::INFINITY, f32::NEG_INFINITY);
+        let (mut min_n, mut max_n) = (f32::INFINITY, f32::NEG_INFINITY);
+        for t in &tris_em {
+            for p in t.v {
+                let d = sub3(p, centroid);
+                let pu = dot3(d, u);
+                let pv = dot3(d, v);
+                let pn = dot3(d, n);
+                min_u = min_u.min(pu);
+                max_u = max_u.max(pu);
+                min_v = min_v.min(pv);
+                max_v = max_v.max(pv);
+                min_n = min_n.min(pn);
+                max_n = max_n.max(pn);
+            }
+        }
+        let hu = 0.5 * (max_u - min_u);
+        let hv = 0.5 * (max_v - min_v);
+        let hn = 0.5 * (max_n - min_n);
+        if hn <= 0.35 * hu.max(hv).max(0.05) {
+            let mid_u = 0.5 * (min_u + max_u);
+            let mid_v = 0.5 * (min_v + max_v);
+            let mut max_r = 0.0f32;
+            for t in &tris_em {
+                for p in t.v {
+                    let d = sub3(p, centroid);
+                    let du = dot3(d, u) - mid_u;
+                    let dv = dot3(d, v) - mid_v;
+                    max_r = max_r.max((du * du + dv * dv).sqrt());
+                }
+            }
+            let (shape, half_size) = classify_planar(hu, hv, max_r);
+            let center = [
+                centroid[0] + u[0] * mid_u + v[0] * mid_v + n[0] * max_n,
+                centroid[1] + u[1] * mid_u + v[1] * mid_v + n[1] * max_n,
+                centroid[2] + u[2] * mid_u + v[2] * mid_v + n[2] * max_n,
+            ];
+            return vec![EmissiveMeshLocal {
+                center,
+                normal: n,
+                axis_u: u,
+                axis_v: v,
+                half_size,
+                face_offset_cells: EMISSIVE_FACE_OFFSET_CELLS,
+                color,
+                lumens_unit_scale,
+                shape,
+                two_sided: false,
+            }];
+        }
+    }
+
+    // Two-sided planar slab/sheet or 3D omnidirectional volume: fit 3D principal axes.
+    let mut cov = [[0.0f64; 3]; 3];
+    for t in &tris_em {
+        let wm = t.w / 3.0;
+        for m in tri_midpoints(t.v) {
+            let d = sub3(m, centroid);
+            for r in 0..3 {
+                for c in 0..3 {
+                    cov[r][c] += wm * f64::from(d[r]) * f64::from(d[c]);
+                }
+            }
+        }
+    }
+    let axes = jacobi_3x3_axes(cov);
+    let mut bounds = [(f32::INFINITY, f32::NEG_INFINITY); 3];
+    for t in &tris_em {
+        for p in t.v {
+            let d = sub3(p, centroid);
+            for k in 0..3 {
+                let proj = dot3(d, axes[k]);
+                bounds[k].0 = bounds[k].0.min(proj);
+                bounds[k].1 = bounds[k].1.max(proj);
+            }
+        }
+    }
+    let mut order = [0usize, 1, 2];
+    order.sort_by(|&a, &b| {
+        let ea = bounds[a].1 - bounds[a].0;
+        let eb = bounds[b].1 - bounds[b].0;
+        eb.total_cmp(&ea)
+    });
+    let u = axes[order[0]];
+    let v = axes[order[1]];
+    let mut n = axes[order[2]];
+    if dot3(cross3(u, v), n) < 0.0 {
+        n = [-n[0], -n[1], -n[2]];
+    }
+    let (min_u, max_u) = bounds[order[0]];
+    let (min_v, max_v) = bounds[order[1]];
+    let (mut min_n, mut max_n) = (f32::INFINITY, f32::NEG_INFINITY);
+    for t in &tris_em {
+        for p in t.v {
+            let pn = dot3(sub3(p, centroid), n);
+            min_n = min_n.min(pn);
+            max_n = max_n.max(pn);
+        }
+    }
+    let hu = 0.5 * (max_u - min_u);
+    let hv = 0.5 * (max_v - min_v);
+    let hn = 0.5 * (max_n - min_n);
+
+    if hn <= 0.25 * hu.max(0.05) && hv >= 0.005 {
+        let mid_u = 0.5 * (min_u + max_u);
+        let mid_v = 0.5 * (min_v + max_v);
+        let mut max_r = 0.0f32;
+        for t in &tris_em {
+            for p in t.v {
+                let d = sub3(p, centroid);
+                let du = dot3(d, u) - mid_u;
+                let dv = dot3(d, v) - mid_v;
+                max_r = max_r.max((du * du + dv * dv).sqrt());
+            }
+        }
+        let (shape, half_size) = classify_planar(hu, hv, max_r);
+        let pos_face = [
+            centroid[0] + u[0] * mid_u + v[0] * mid_v + n[0] * max_n,
+            centroid[1] + u[1] * mid_u + v[1] * mid_v + n[1] * max_n,
+            centroid[2] + u[2] * mid_u + v[2] * mid_v + n[2] * max_n,
+        ];
+        let neg_face = [
+            centroid[0] + u[0] * mid_u + v[0] * mid_v + n[0] * min_n,
+            centroid[1] + u[1] * mid_u + v[1] * mid_v + n[1] * min_n,
+            centroid[2] + u[2] * mid_u + v[2] * mid_v + n[2] * min_n,
+        ];
+        // Emit two opposing one-sided face emitters (half flux each) so both sides radiate from
+        // their outer surface with zero self-shadowing and zero self-illumination.
+        return vec![
+            EmissiveMeshLocal {
+                center: pos_face,
+                normal: n,
+                axis_u: u,
+                axis_v: v,
+                half_size,
+                face_offset_cells: EMISSIVE_FACE_OFFSET_CELLS,
+                color,
+                lumens_unit_scale: lumens_unit_scale * 0.5,
+                shape,
+                two_sided: false,
+            },
+            EmissiveMeshLocal {
+                center: neg_face,
+                normal: [-n[0], -n[1], -n[2]],
+                axis_u: u,
+                axis_v: [-v[0], -v[1], -v[2]],
+                half_size,
+                face_offset_cells: EMISSIVE_FACE_OFFSET_CELLS,
+                color,
+                lumens_unit_scale: lumens_unit_scale * 0.5,
+                shape,
+                two_sided: false,
+            },
+        ];
+    }
+
+    // 3D emissive volume: circumscribing sphere centred at the flux-weighted centroid.
+    let mut r_sphere = 0.0f32;
+    for t in &tris_em {
+        for p in t.v {
+            r_sphere = r_sphere.max(vec3_len(sub3(p, centroid)));
+        }
+    }
+    let r = r_sphere.max(0.01);
+    vec![EmissiveMeshLocal {
+        center: centroid,
+        normal: [0.0, 0.0, -1.0],
+        axis_u: [1.0, 0.0, 0.0],
+        axis_v: [0.0, 1.0, 0.0],
+        half_size: [r, 0.0],
+        face_offset_cells: 0.0,
+        color,
+        lumens_unit_scale,
+        shape: EmissiveLightShape::Sphere,
+        two_sided: false,
+    }]
+}
+
+/// Transform a local-space [`EmissiveMeshLocal`] emitter into a placement cell's chart.
+pub(crate) fn transform_emissive_local(
+    local: &EmissiveMeshLocal,
+    cell: CellId,
+    origin: [f32; 3],
+    axes: [[f32; 3]; 3],
+    scale: f32,
+) -> EmissiveMeshLight {
+    let xform_dir = |v: [f32; 3]| -> [f32; 3] {
+        normalize3([
+            v[0] * axes[0][0] + v[1] * axes[1][0] + v[2] * axes[2][0],
+            v[0] * axes[0][1] + v[1] * axes[1][1] + v[2] * axes[2][1],
+            v[0] * axes[0][2] + v[1] * axes[1][2] + v[2] * axes[2][2],
+        ])
+    };
+    let normal = xform_dir(local.normal);
+    let axis_u = xform_dir(local.axis_u);
+    let axis_v = xform_dir(local.axis_v);
+    let pos = [
+        origin[0]
+            + scale * (local.center[0] * axes[0][0] + local.center[1] * axes[1][0] + local.center[2] * axes[2][0])
+            + normal[0] * local.face_offset_cells,
+        origin[1]
+            + scale * (local.center[0] * axes[0][1] + local.center[1] * axes[1][1] + local.center[2] * axes[2][1])
+            + normal[1] * local.face_offset_cells,
+        origin[2]
+            + scale * (local.center[0] * axes[0][2] + local.center[1] * axes[1][2] + local.center[2] * axes[2][2])
+            + normal[2] * local.face_offset_cells,
+    ];
+    EmissiveMeshLight {
+        cell,
+        pos,
+        normal,
+        axis_u,
+        axis_v,
+        half_size: [local.half_size[0] * scale, local.half_size[1] * scale],
+        color: local.color,
+        lumens: local.lumens_unit_scale * scale * scale,
+        shape: local.shape,
+        two_sided: local.two_sided,
+    }
+}
+
+/// Extract fitted area lights for a hand-built [`MeshGpuFrame`] and stamp
+/// [`INST_FLAG_SAMPLED_EMITTER`] on matching instances. Frames built by
+/// [`crate::AssetRegistry::build_gpu_frame_with_clips`] populate `emissive_lights` automatically.
+pub fn extract_emissive_lights_for_frame(frame: &mut MeshGpuFrame, materials: &[GpuMeshMaterial]) {
+    frame.emissive_lights.clear();
+    let total_tris = frame.tri_count();
+    let mut no_tex = |_: u32| [1.0f32; 3];
+    // Map (bvh_root, first_tri) -> local emitters so portal duplicates share analysis.
+    let mut by_bvh: std::collections::HashMap<(u32, u32), Vec<EmissiveMeshLocal>> = std::collections::HashMap::new();
+    for inst in &frame.instances {
+        let flags = inst.meta[2];
+        if (flags & (INST_FLAG_VIEWMODEL | INST_FLAG_SHADOW_ONLY | INST_FLAG_NO_SECONDARY)) != 0 {
+            continue;
+        }
+        let bvh_root = inst.bvh_root;
+        let node_count = inst.meta[1];
+        let first_tri = inst.meta[3];
+        by_bvh.entry((bvh_root, first_tri)).or_insert_with(|| {
+            let mut tri_buf: Vec<GpuMeshTri> = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for n_off in 0..node_count {
+                let Some(node) = frame.node(bvh_root.saturating_add(n_off)) else {
+                    break;
+                };
+                let tri_count = node.leaf_info >> 24;
+                let leaf_first = node.leaf_info & 0x00FF_FFFF;
+                if tri_count > 0 {
+                    for k in 0..tri_count {
+                        let tid = leaf_first.saturating_add(k);
+                        if (tid as usize) < total_tris
+                            && seen.insert(tid)
+                            && let Some(t) = frame.tri(tid)
+                        {
+                            tri_buf.push(*t);
+                        }
+                    }
+                }
+            }
+            analyze_emissive_mesh_tris(&tri_buf, materials, &mut no_tex)
+        });
+    }
+    for inst in &mut frame.instances {
+        inst.meta[2] &= !INST_FLAG_SAMPLED_EMITTER;
+        let flags = inst.meta[2];
+        if (flags & (INST_FLAG_VIEWMODEL | INST_FLAG_SHADOW_ONLY | INST_FLAG_NO_SECONDARY)) != 0 {
+            continue;
+        }
+        let Some(locals) = by_bvh.get(&(inst.bvh_root, inst.meta[3])) else {
+            continue;
+        };
+        if locals.is_empty() {
+            continue;
+        }
+        inst.meta[2] |= INST_FLAG_SAMPLED_EMITTER;
+        if (flags & INST_FLAG_PORTAL_DUP) != 0 {
+            continue;
+        }
+        let Some(l2c) = invert_c2l(inst) else {
+            continue;
+        };
+        let col0 = [l2c[0][0], l2c[1][0], l2c[2][0]];
+        let col1 = [l2c[0][1], l2c[1][1], l2c[2][1]];
+        let col2 = [l2c[0][2], l2c[1][2], l2c[2][2]];
+        let scale = vec3_len(col0).max(1.0e-4);
+        let axes = [normalize3(col0), normalize3(col1), normalize3(col2)];
+        let origin = [l2c[0][3], l2c[1][3], l2c[2][3]];
+        for loc in locals {
+            frame.emissive_lights.push(transform_emissive_local(loc, inst.cell, origin, axes, scale));
+        }
+    }
 }
 
 #[cfg(test)]

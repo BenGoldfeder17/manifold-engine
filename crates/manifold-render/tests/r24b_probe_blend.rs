@@ -359,6 +359,7 @@ fn atlas_stays_finite() {
         radius: 12.0,
         spot_dir: [0.0; 3],
         spot_cos: 0.0,
+        ..DynamicLightInput::default()
     });
     let mut r = renderer_for(&ctx, phys_config((64, 36), DebugView::None));
     upload_fixture(&ctx, &mut r, &f);

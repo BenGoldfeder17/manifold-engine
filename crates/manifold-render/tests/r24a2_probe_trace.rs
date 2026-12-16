@@ -124,7 +124,7 @@ fn probe_emitter_sampled_cpu(probe_cell: &GpuCell, hit_surf: u32, hit_cell: u32)
     if hit_surf != SURF_CEIL {
         return true;
     }
-    probe_cell.light_src.contains(&hit_cell)
+    probe_cell.light_src.iter().any(|&raw| raw != NO_CELL && (raw & 0xFFFF) == hit_cell)
 }
 
 fn luma(rgb: [f32; 3]) -> f32 {

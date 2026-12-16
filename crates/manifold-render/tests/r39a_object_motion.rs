@@ -631,6 +631,7 @@ fn physical_tsr_clears_ghosting_with_motion_key() {
         intensity: 3.0,
         spot_dir: [0.0; 3],
         spot_cos: 0.0,
+        ..DynamicLightInput::default()
     }];
     let cam = Camera {
         cell: 4, // (0, 1)

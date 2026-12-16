@@ -455,6 +455,7 @@ fn turned_and_mirrored_links_blend_correctly() {
                 intensity: 16.0,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+                ..DynamicLightInput::default()
             }];
 
             // Close overhead camera above the portal seam x = 1.0 in pa(1, 0) so +-2 px spans ~0.04
