@@ -226,7 +226,8 @@ fn smooth_floor_normal(cell: u32, c: Cell, p: vec2<f32>) -> vec4<f32> {
 // BEGIN generated: cell_proc_metallic
 fn cell_proc_metallic(m: u32, m_surf: u32) -> f32 {
   if (m_surf == 5u || m_surf == 6u) { return 0.0; }
-  switch min(m, 127u) {
+  if (m >= 128u) { return 0.0; }
+  switch m {
     case 38u, 41u, 45u, 75u, 81u, 97u { return 0.02; }
     case 18u, 32u, 39u, 65u, 74u, 82u, 122u { return 0.04; }
     case 4u, 16u, 21u, 84u, 96u { return 0.05; }

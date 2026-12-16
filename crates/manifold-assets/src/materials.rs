@@ -1196,7 +1196,8 @@ fn evaluate_material(m: MatIn) -> Surface {
 }
 
 /// WGSL `fn cell_proc_metallic(m: u32, m_surf: u32) -> f32`: the authored metallic of procedural
-/// cell material `m` (ids above 127 use material 127's value, as `evaluate_material` draws them),
+/// cell material `m`; 0 for game ids `128..=254` and the sky whatever any built-in material's
+/// metallic is (only their un-overridden look follows material 127, see `evaluate_material`), and
 /// 0 for inline props (`m_surf == 5`) and the default exit panel (`m_surf == 6`). Generated from
 /// [`builtin_material_defs`]; the renderer's physical module carries a committed copy between the
 /// markers `// BEGIN generated: cell_proc_metallic` and `// END generated: cell_proc_metallic`, which a
@@ -1227,7 +1228,8 @@ pub fn cell_proc_metallic_wgsl() -> String {
     out.push_str("// BEGIN generated: cell_proc_metallic\n");
     out.push_str("fn cell_proc_metallic(m: u32, m_surf: u32) -> f32 {\n");
     out.push_str("  if (m_surf == 5u || m_surf == 6u) { return 0.0; }\n");
-    out.push_str("  switch min(m, 127u) {\n");
+    out.push_str("  if (m >= 128u) { return 0.0; }\n");
+    out.push_str("  switch m {\n");
     for (val, mut ids) in groups {
         ids.sort_unstable();
         let cases: Vec<String> = ids.into_iter().map(|id| format!("{id}u")).collect();
@@ -1272,6 +1274,10 @@ mod tests {
                 }
             }
         }
+        // Game ids (128..=254) never read a built-in material's value (#134).
+        assert!(block.contains("  if (m >= 128u) { return 0.0; }\n  switch m {\n"), "game-id guard missing");
+        assert!(!block.contains("min(m, 127u)"), "game ids must not be clamped onto material 127");
+        assert!(found.keys().all(|&id| id < 128), "a case names a game id");
         for def in builtin_material_defs() {
             if def.metallic == 0.0 {
                 assert!(

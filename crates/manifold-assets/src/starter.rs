@@ -1873,7 +1873,9 @@ impl AssetRegistry {
     ///
     /// Game ids (`GAME_MATERIAL_FIRST..=254`) can be any cell's `floor_mat`, `wall_mat` or
     /// `ceil_mat` (not a per-edge `EdgeVisuals::wall_mat`, which takes built-in ids only);
-    /// without an override they render with built-in material 127's look. The renderer picks a
+    /// without an override they render with built-in material 127's look and metallic 0 (a game id
+    /// never takes a built-in material's metallic; with an override and no ORM map it is roughness
+    /// 0.8, metallic 0, so an ORM map is only needed for per-texel values). The renderer picks a
     /// change up on the app's next frame (`Renderer::sync_material_overrides`), writing only this
     /// slot's three layers.
     pub fn set_material_override(&mut self, slot: u8, o: MaterialOverride) -> Result<(), String> {
