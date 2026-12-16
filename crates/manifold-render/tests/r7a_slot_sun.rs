@@ -14,7 +14,8 @@ use manifold_render::test_support::{
     manual_exposure, physical_context_or_skip, read_light_targets, read_resolved_linear, render_frames, renderer_for,
 };
 use manifold_render::{
-    DebugView, FrameScene, GBufferSample, QualityPreset, RayQuality, RenderConfig, Renderer, ShadingModel, UpscaleMode,
+    DebugView, Denoise, FrameScene, GBufferSample, QualityPreset, RayQuality, RenderConfig, Renderer, ShadingModel,
+    UpscaleMode,
 };
 use std::f32::consts::{FRAC_PI_2, PI};
 
@@ -605,6 +606,7 @@ fn unlisted_panel_reaches_gi() {
         let (w, h) = (256u32, 144u32);
         let cfg = RenderConfig {
             quality,
+            denoise: Denoise::Raw,
             upscale_mode: UpscaleMode::Bilinear,
             quality_preset: QualityPreset::NativeAA,
             output_size: (w, h),
@@ -613,6 +615,7 @@ fn unlisted_panel_reaches_gi() {
             ..RenderConfig::default()
         };
         let mut r = renderer_for(&ctx, cfg);
+        r.set_probe_updates(false);
         r.upload_cells(&ctx.device, &ctx.queue, gpu_cells);
         upload_overrides(&ctx, &mut r, &[(FLOOR_MAT, 0.5, 1.0), (WALL_MAT, 0.05, 1.0)]);
 

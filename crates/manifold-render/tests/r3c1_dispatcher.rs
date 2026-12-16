@@ -484,6 +484,7 @@ fn one_pick_matches_four_luminaires_on_average() {
             ..RenderConfig::default()
         };
         let mut r = renderer_for(&ctx, cfg);
+        r.set_probe_updates(false);
         r.upload_cells(&ctx.device, &ctx.queue, &gpu_cells);
         let frames = 64u32;
         let mut acc: Vec<[f64; 3]> = Vec::new();

@@ -4,8 +4,8 @@ use manifold_core::consts::mat;
 use manifold_render::fixtures::{FixtureId, LOOK_SIZE, fixture, upload_fixture};
 use manifold_render::test_support::{manual_exposure, physical_context_or_skip, read_light_targets, renderer_for};
 use manifold_render::{
-    DEFAULT_PHYSICAL_EV100, DebugView, EV100_UNITY, GBufferSample, RayQuality, RenderConfig, ShadingModel, UpscaleMode,
-    light_shader_source_for, probe_shader_source, resolve_shader_source_for, shading,
+    DEFAULT_PHYSICAL_EV100, DebugView, Denoise, EV100_UNITY, GBufferSample, RayQuality, RenderConfig, ShadingModel,
+    UpscaleMode, light_shader_source_for, probe_shader_source, resolve_shader_source_for, shading,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
@@ -91,10 +91,6 @@ fn is_allowed_probe_binding(b: u32) -> bool {
 fn srgb_eotf_ch(c: f32) -> f32 {
     let x = c.clamp(0.0, 1.0);
     if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) }
-}
-
-fn srgb_to_lin_rgb(rgb: [f32; 3]) -> [f32; 3] {
-    [rgb[0].max(0.0).powf(2.2), rgb[1].max(0.0).powf(2.2), rgb[2].max(0.0).powf(2.2)]
 }
 
 fn mean_luminance(pixels: &[[f32; 4]]) -> f32 {
@@ -278,6 +274,7 @@ fn physical_gi_adds_light_at_ultra() {
             ..RenderConfig::default()
         };
         let mut r = renderer_for(&ctx, cfg);
+        r.set_probe_updates(false);
         upload_fixture(&ctx, &mut r, &f);
         let frames = 32u32;
         let mut floor_mask: Vec<bool> = Vec::new();
@@ -332,7 +329,6 @@ fn physical_resolve_fogs_far_surfaces() {
     f.post = manual_exposure(EV100_UNITY);
     assert!(!f.sky.enabled, "room_lights must have sky disabled");
     assert!((f.fog_density - 0.02).abs() < 1e-6, "room_lights fog_density changed: {}", f.fog_density);
-    let fog_lin = srgb_to_lin_rgb(f.fog_color);
 
     let cfg = RenderConfig {
         quality: RayQuality::High,
@@ -340,10 +336,11 @@ fn physical_resolve_fogs_far_surfaces() {
         output_size: LOOK_SIZE,
         debug_view: DebugView::None,
         shading: ShadingModel::Physical,
+        denoise: Denoise::Raw,
         ..RenderConfig::default()
     };
 
-    // Pass 1: fog_density = 0.02
+    // Pass 1: fog_density = 0.02 (indoor room has openness = 0 -> absorption only, T = exp(-0.02 * t)).
     {
         let mut r = renderer_for(&ctx, cfg);
         upload_fixture(&ctx, &mut r, &f);
@@ -362,12 +359,12 @@ fn physical_resolve_fogs_far_surfaces() {
             let is_surf = s.surf != 0 && s.surf != 1 && s.surf != 12;
             if is_surf && s.t > 2.0 {
                 far_count += 1;
-                let fog_t = (1.0 - (-0.02 * s.t).exp()).clamp(0.0, 1.0);
+                let transmittance = (-0.02 * s.t).exp().clamp(0.0, 1.0);
                 let vis = sun[i][3].max(0.0);
                 for ch in 0..3 {
                     let alb = srgb_eotf_ch(lt.albedo_rough[i][ch]);
                     let comp = alb * lt.diff[i][ch] + lt.spec[i][ch] + aux[i][ch] + sun[i][ch] * vis;
-                    let expect = (comp * (1.0 - fog_t) + fog_lin[ch] * fog_t).max(0.0);
+                    let expect = (comp * transmittance).max(0.0);
                     let got = resolved.color[i][ch];
                     let tol = 2e-3 + 2e-3 * expect.max(got);
                     assert!(

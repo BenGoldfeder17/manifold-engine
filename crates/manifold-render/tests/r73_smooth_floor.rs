@@ -13,8 +13,8 @@ use manifold_render::test_support::{
     manual_exposure, physical_context_or_skip, read_resolved_linear, render_frames, renderer_for,
 };
 use manifold_render::{
-    DebugView, DynamicLightInput, EV100_UNITY, FrameScene, GpuContext, PassId, QualityPreset, RayQuality, RenderConfig,
-    ShadingModel, UpscaleMode,
+    DebugView, Denoise, DynamicLightInput, EV100_UNITY, FrameScene, GpuContext, PassId, QualityPreset, RayQuality,
+    RenderConfig, ShadingModel, UpscaleMode,
 };
 use std::collections::HashMap;
 use std::f32::consts::PI;
@@ -94,6 +94,7 @@ fn render_terrain_full(
 ) -> (Vec<u8>, Vec<[f32; 4]>, manifold_render::GBufferReadback, manifold_render::test_support::LightTargets) {
     let cfg = RenderConfig {
         shading,
+        denoise: Denoise::Raw,
         quality: RayQuality::Low,
         upscale_mode: UpscaleMode::Bilinear,
         quality_preset: QualityPreset::NativeAA,
@@ -102,6 +103,7 @@ fn render_terrain_full(
         ..RenderConfig::default()
     };
     let mut r = renderer_for(ctx, cfg);
+    r.set_probe_updates(false);
     r.upload_cells(&ctx.device, &ctx.queue, &pack_cells(world, &LightBake::flat(world.len(), 0.0)));
     r.upload_material_overrides(&ctx.device, &ctx.queue, reg);
     let post = manual_exposure(EV100_UNITY);

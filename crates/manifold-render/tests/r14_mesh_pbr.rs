@@ -212,6 +212,9 @@ fn render_physical_quad(
         ..RenderConfig::default()
     };
     let mut r = renderer_for(ctx, cfg);
+    if bake_ambient == 0.0 {
+        r.set_probe_updates(false);
+    }
     r.upload_cells(&ctx.device, &ctx.queue, &pack_cells(world, &LightBake::flat(world.len(), bake_ambient)));
     r.upload_mesh_assets(&ctx.device, &ctx.queue, reg);
     let post = manual_exposure(ev100);
@@ -582,7 +585,7 @@ fn orm_scales_roughness_metallic_and_only_indirect_occlusion() {
         horizon_color: [0.0; 3],
         sun_dir: [-0.45, 0.0, 0.893],
         sun_color: [1.0, 1.0, 1.0],
-        sun_intensity: 3.0,
+        sun_intensity: 0.0,
         ..SkySettings::default()
     };
     let (sun_world, sun_cell) = open_sky_world(sun_only_sky);

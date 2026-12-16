@@ -10,7 +10,7 @@ use manifold_render::fixtures::{FixtureId, fixture, render_fixture_with, upload_
 use manifold_render::test_support::{
     manual_exposure, physical_context_or_skip, read_resolved_linear, render_frames, renderer_for,
 };
-use manifold_render::{FrameScene, GBufferSample, RayQuality, RenderConfig, ShadingModel, UpscaleMode};
+use manifold_render::{Denoise, FrameScene, GBufferSample, RayQuality, RenderConfig, ShadingModel, UpscaleMode};
 use std::f64::consts::PI;
 
 const W: u32 = 256;
@@ -133,6 +133,7 @@ fn gi_noise_is_blue_at_ultra() {
         upscale_mode: UpscaleMode::Bilinear,
         output_size: (W, H),
         shading: ShadingModel::Physical,
+        denoise: Denoise::Raw,
         ..RenderConfig::default()
     };
     let mut r = renderer_for(&ctx, cfg);
@@ -266,6 +267,7 @@ fn physical_noise_is_deterministic() {
         upscale_mode: UpscaleMode::Bilinear,
         output_size: (W, H),
         shading: ShadingModel::Physical,
+        denoise: Denoise::Raw,
         ..RenderConfig::default()
     };
     let mut r = renderer_for(&ctx, cfg);

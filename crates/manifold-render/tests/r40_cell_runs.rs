@@ -16,7 +16,7 @@ use manifold_render::test_support::{
     gpu_context_or_skip, manual_exposure, physical_context_or_skip, render_frames, renderer_for,
 };
 use manifold_render::{
-    DebugView, EV100_UNITY, FrameScene, PARITY_RANGE, ParityMeshes, QualityPreset, RayQuality, RenderConfig,
+    DebugView, Denoise, EV100_UNITY, FrameScene, PARITY_RANGE, ParityMeshes, QualityPreset, RayQuality, RenderConfig,
     ShadingModel, UpscaleMode,
 };
 use std::time::Instant;
@@ -254,6 +254,11 @@ fn images_identical_with_meshes() {
             let cfg = RenderConfig {
                 shading,
                 quality,
+                denoise: if shading == ShadingModel::Physical && quality == RayQuality::Ultra {
+                    Denoise::Raw
+                } else {
+                    Denoise::Filtered
+                },
                 upscale_mode: UpscaleMode::Bilinear,
                 output_size: (192, 108),
                 ..RenderConfig::default()
@@ -281,6 +286,11 @@ fn images_identical_with_meshes() {
             let cfg = RenderConfig {
                 shading,
                 quality,
+                denoise: if shading == ShadingModel::Physical && quality == RayQuality::Ultra {
+                    Denoise::Raw
+                } else {
+                    Denoise::Filtered
+                },
                 upscale_mode: UpscaleMode::Bilinear,
                 output_size: (192, 108),
                 ..RenderConfig::default()

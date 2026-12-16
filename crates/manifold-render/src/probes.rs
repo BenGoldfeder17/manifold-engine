@@ -1,9 +1,9 @@
 //! Diffuse irradiance probe atlas, geometry, material means, update schedule, and GPU trace/blend passes.
 
-use crate::FrameScene;
 use crate::env::F16_SAFE_MAX;
 use crate::passes::{PassCtx, SharedBindings};
 use crate::shading::{ShadingModel, light_layout_entries, probe_shader_source};
+use crate::{DebugView, FrameScene};
 use bytemuck::{Pod, Zeroable};
 use manifold_assets::{AssetRegistry, bake_pbr_texture_maps, builtin_material_defs};
 use manifold_core::gpu::GpuCell;
@@ -704,7 +704,11 @@ impl Probes {
     }
 
     pub(crate) fn encode(&mut self, ctx: &mut PassCtx<'_>, shared: &SharedBindings<'_>) {
-        if ctx.shading != ShadingModel::Physical || self.pipelines.is_none() || self.schedule.cell_count() == 0 {
+        if ctx.shading != ShadingModel::Physical
+            || self.pipelines.is_none()
+            || self.schedule.cell_count() == 0
+            || ctx.config.debug_view == DebugView::WalkCost
+        {
             return;
         }
         let cell_count = self.schedule.cell_count();

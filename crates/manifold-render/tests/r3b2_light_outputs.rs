@@ -7,7 +7,7 @@ use manifold_render::test_support::{
     gpu_context_or_skip, physical_context_or_skip, read_light_targets, read_resolved_linear, renderer_for,
 };
 use manifold_render::{
-    DebugView, RayQuality, RenderConfig, ShadingModel, UpscaleMode, light_shader_source_for, pack_aux_alpha,
+    DebugView, Denoise, RayQuality, RenderConfig, ShadingModel, UpscaleMode, light_shader_source_for, pack_aux_alpha,
     pack_diff_alpha, resolve_shader_source_for, unpack_aux_alpha, unpack_diff_alpha,
 };
 use std::collections::BTreeMap;
@@ -182,6 +182,7 @@ fn physical_targets_are_written_and_composed() {
             output_size: (128, 72),
             debug_view: DebugView::None,
             shading: ShadingModel::Physical,
+            denoise: Denoise::Raw,
             ..RenderConfig::default()
         };
         let mut r = renderer_for(&ctx, cfg);

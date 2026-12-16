@@ -14,7 +14,9 @@ use manifold_core::march::march;
 use manifold_core::view::{Camera, PostEffectsState};
 use manifold_core::world::{EdgeKind, LevelMeta, Pose, SkySettings};
 use manifold_render::test_support::{manual_exposure, physical_context_or_skip, render_frames, renderer_for};
-use manifold_render::{EV100_UNITY, FrameScene, QualityPreset, RayQuality, RenderConfig, ShadingModel, UpscaleMode};
+use manifold_render::{
+    Denoise, EV100_UNITY, FrameScene, QualityPreset, RayQuality, RenderConfig, ShadingModel, UpscaleMode,
+};
 use std::time::Instant;
 
 /// High-frequency lacy foliage layer (~36% coverage of fine 2-3 texel leaves) so level 0 shimmers
@@ -615,13 +617,14 @@ fn shadows_use_the_same_level() {
 
     let cfg = RenderConfig {
         shading: ShadingModel::Physical,
+        denoise: Denoise::Raw,
         upscale_mode: UpscaleMode::Bilinear,
         quality_preset: QualityPreset::NativeAA,
         output_size: (256, 144),
         quality: RayQuality::Low,
         ..RenderConfig::default()
     };
-    let post = PostEffectsState { bloom_intensity: 0.0, ..manual_exposure(EV100_UNITY) };
+    let post = PostEffectsState { bloom_intensity: 0.0, ..manual_exposure(14.0) };
 
     let render_case = |f: &MeshGpuFrame, ov: Option<u32>| -> (Vec<u8>, manifold_render::GBufferReadback) {
         let mut r = renderer_for(&ctx, cfg);
