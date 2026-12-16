@@ -311,20 +311,112 @@ impl Default for FlashlightState {
     }
 }
 
-/// Dynamic colored point or spotlight passed per-frame to [`Renderer::render_frame`].
+/// Geometric emitter shape of a [`DynamicLightInput`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u32)]
+pub enum LightShape {
+    #[default]
+    Point = 0,
+    Sphere = 1,
+    Rect = 2,
+    Disc = 3,
+}
+
+/// Photometric intensity units of a [`DynamicLightInput`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum LightUnits {
+    /// Legacy stylised intensity scale (`DYN_CD_PER_UNIT` cd/unit in physical mode;
+    /// sRGB `color` decoded by the shader).
+    #[default]
+    Stylised = 0,
+    /// Luminous intensity in candela (cd = lm/sr); `color` is linear RGB.
+    Candela = 1,
+    /// Total luminous flux in lumens (lm), converted to axial candela per shape; `color` is linear RGB.
+    Lumens = 2,
+}
+
+/// Physical candela per unit of stylised [`DynamicLightInput::intensity`] (`DYN_CD_PER_UNIT` in WGSL).
+pub const DYN_CD_PER_UNIT: f32 = 13_659.84;
+/// Minimum illuminance threshold (lux) used to derive a light's reach radius (`sqrt(I_cd / E_min)`).
+pub const LIGHT_MIN_ILLUMINANCE_LUX: f32 = 0.25;
+/// Maximum reach radius in cells for intensity-derived and explicit dynamic lights (64 m).
+pub const MAX_LIGHT_REACH_CELLS: f32 = 32.0;
+
+pub const LIGHT_FLAG_SHAPE_MASK: u32 = 7;
+pub const LIGHT_FLAG_TWO_SIDED: u32 = 1 << 3;
+pub const LIGHT_FLAG_CASTS_SHADOW: u32 = 1 << 4;
+pub const LIGHT_FLAG_SAMPLED_EMITTER: u32 = 1 << 5;
+pub const LIGHT_FLAG_PHYSICAL_CD: u32 = 1 << 6;
+pub const LIGHT_FLAG_REACTIVE: u32 = 1 << 7;
+pub const LIGHT_FLAG_PROFILE_SHIFT: u32 = 8;
+pub const LIGHT_FLAG_PROFILE_MASK: u32 = 0xFFFF;
+
+/// Dynamic colored point, spot, or area light passed per-frame to [`Renderer::render_frame`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DynamicLightInput {
     pub cell: u32,
     pub pos: [f32; 3],
+    /// Light colour: sRGB-like in [`LightUnits::Stylised`], linear RGB in [`LightUnits::Candela`] / [`LightUnits::Lumens`].
     pub color: [f32; 3],
     pub intensity: f32,
+    /// Reach radius in cells. `<= 0.0` derives reach automatically from intensity and
+    /// [`LIGHT_MIN_ILLUMINANCE_LUX`] (capped at [`MAX_LIGHT_REACH_CELLS`]).
     pub radius: f32,
-    /// Optional spotlight direction (`[0, 0, 0]` = omnidirectional point light).
+    /// Optional spotlight direction or emitter normal for `Rect` / `Disc` (`[0, 0, 0]` = omnidirectional
+    /// for `Point` / `Sphere`, `[0, 0, -1]` downward default for `Rect` / `Disc`).
     pub spot_dir: [f32; 3],
+    /// Spotlight outer-cone cosine (`<= 0` = omnidirectional / area emitter without extra cone).
     pub spot_cos: f32,
+    pub shape: LightShape,
+    pub units: LightUnits,
+    /// Half-extents in cells: `[radius, 0]` for `Sphere` / `Disc`, `[half_width, half_height]` for `Rect`.
+    pub half_size: [f32; 2],
+    /// Unit tangent `u` in `cell`'s chart for `Rect` / `Disc` (orthonormal basis derived if zero).
+    pub axis_u: [f32; 3],
+    /// Unit tangent `v` in `cell`'s chart for `Rect` / `Disc` (orthonormal basis derived if zero).
+    pub axis_v: [f32; 3],
+    /// When true, `Rect` and `Disc` emitters radiate from both faces.
+    pub two_sided: bool,
+    /// When true (default), physical mode shadows this light via RIS (`JOB_LIGHT0`/`JOB_LIGHT1`).
+    /// Stylised mode is always unshadowed.
+    pub casts_shadow: bool,
+    /// Marks lights extracted from a mesh instance carrying `INST_FLAG_SAMPLED_EMITTER`.
+    pub sampled_emitter: bool,
+    /// Photometric profile index into `LightProfiles` (`0` = none / uniform).
+    pub profile_id: u16,
 }
 
-pub const MAX_GPU_DYN_LIGHTS: usize = 256;
+impl Default for DynamicLightInput {
+    fn default() -> Self {
+        Self {
+            cell: 0,
+            pos: [0.5, 0.5, 0.8],
+            color: [1.0, 1.0, 1.0],
+            intensity: 0.0,
+            radius: 0.0,
+            spot_dir: [0.0; 3],
+            spot_cos: 0.0,
+            shape: LightShape::Point,
+            units: LightUnits::Stylised,
+            half_size: [0.0; 2],
+            axis_u: [0.0; 3],
+            axis_v: [0.0; 3],
+            two_sided: false,
+            casts_shadow: true,
+            sampled_emitter: false,
+            profile_id: 0,
+        }
+    }
+}
+
+pub const MAX_GPU_DYN_LIGHTS: usize = 4096;
+
+/// Size in bytes of one `GpuDynamicLight` storage record (must match `light_decl.wgsl`).
+#[doc(hidden)]
+pub const GPU_DYNAMIC_LIGHT_BYTES: usize = std::mem::size_of::<GpuDynamicLight>();
 
 /// Per-frame scene inputs passed to [`Renderer::render_frame`].
 pub struct FrameScene<'a> {
@@ -390,7 +482,11 @@ struct GpuDynamicLight {
     color_intensity: [f32; 4],
     spot_dir_cos: [f32; 4],
     cell_flags: [u32; 4],
+    axis_u_half: [f32; 4],
+    axis_v_half: [f32; 4],
 }
+
+const _: () = assert!(std::mem::size_of::<GpuDynamicLight>() == 96);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -1048,7 +1144,7 @@ impl Renderer {
         let mesh_tex_view = create_mesh_tex_array(device, queue, &[]);
         let large_tex_view = empty_large_tex_array(device, queue);
         let huge_tex_view = empty_huge_tex_array(device, queue);
-        let dummy_dyn_lights = [GpuDynamicLight::zeroed(); MAX_GPU_DYN_LIGHTS];
+        let dummy_dyn_lights = vec![GpuDynamicLight::zeroed(); MAX_GPU_DYN_LIGHTS];
         let dyn_lights_buf = create_storage_buf(device, "manifold-dyn-lights", bytemuck::cast_slice(&dummy_dyn_lights));
         let custom_pbr_tex_view = create_mesh_tex_array(device, queue, &[]);
         let custom_pbr_slots_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -2954,14 +3050,174 @@ fn pack_dynamic_lights(
     pack_dynamic_lights_in_order(world, lights, &order, out)
 }
 
+/// Photometric divisor converting total luminous flux (lumens) to axial luminous intensity (candela).
+pub fn light_flux_divisor(shape: LightShape, two_sided: bool) -> f32 {
+    match shape {
+        LightShape::Point | LightShape::Sphere => 4.0 * std::f32::consts::PI,
+        LightShape::Rect | LightShape::Disc => {
+            if two_sided {
+                2.0 * std::f32::consts::PI
+            } else {
+                std::f32::consts::PI
+            }
+        }
+    }
+}
+
+fn srgb_eotf_scalar(c: f32) -> f32 {
+    let x = c.max(0.0);
+    if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) }
+}
+
+/// Peak axial luminous intensity (candela, max channel) of `dl`.
+pub fn light_peak_candela(dl: &DynamicLightInput) -> f32 {
+    if !dl.intensity.is_finite() || dl.intensity <= 0.0 || !dl.color.iter().all(|v| v.is_finite()) {
+        return 0.0;
+    }
+    match dl.units {
+        LightUnits::Stylised => {
+            let max_c = dl.color.iter().map(|&c| srgb_eotf_scalar(c)).fold(0.0f32, f32::max);
+            max_c * dl.intensity * DYN_CD_PER_UNIT
+        }
+        LightUnits::Candela => {
+            let max_c = dl.color.iter().map(|&c| c.max(0.0)).fold(0.0f32, f32::max);
+            max_c * dl.intensity
+        }
+        LightUnits::Lumens => {
+            let max_c = dl.color.iter().map(|&c| c.max(0.0)).fold(0.0f32, f32::max);
+            max_c * dl.intensity / light_flux_divisor(dl.shape, dl.two_sided)
+        }
+    }
+}
+
+/// Reach radius in cells derived from `dl`'s luminous intensity and [`LIGHT_MIN_ILLUMINANCE_LUX`],
+/// clamped to `[0.5, MAX_LIGHT_REACH_CELLS]`.
+pub fn derived_light_reach(dl: &DynamicLightInput) -> f32 {
+    const METRES_PER_CELL: f32 = 2.0;
+    let cd = light_peak_candela(dl);
+    if !cd.is_finite() || cd <= 0.0 {
+        return 0.0;
+    }
+    ((cd / LIGHT_MIN_ILLUMINANCE_LUX).sqrt() / METRES_PER_CELL).clamp(0.5, MAX_LIGHT_REACH_CELLS)
+}
+
+/// Effective reach radius in cells used when unfolding and windowing `dl` (`0.0` = skip light).
+pub fn effective_light_reach(dl: &DynamicLightInput) -> f32 {
+    if !dl.intensity.is_finite() || dl.intensity <= 1.0e-4 || !dl.radius.is_finite() {
+        return 0.0;
+    }
+    if dl.radius <= 0.0 {
+        derived_light_reach(dl)
+    } else if dl.radius <= 0.05 {
+        0.0
+    } else {
+        dl.radius.min(MAX_LIGHT_REACH_CELLS)
+    }
+}
+
 /// Normalised spot direction and cone cosine; a (near-)zero direction makes it a point light
 /// (`spot_cos = 0`) instead of normalising a zero vector into NaN on the GPU.
 fn spot_cone(dir: [f32; 3], cos: f32) -> ([f32; 3], f32) {
+    if !dir.iter().all(|v| v.is_finite()) || !cos.is_finite() {
+        return ([0.0; 3], 0.0);
+    }
     let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
     if !len.is_finite() || len <= 1.0e-6 {
         return ([0.0; 3], 0.0);
     }
     ([dir[0] / len, dir[1] / len, dir[2] / len], cos)
+}
+
+fn dot3_f32(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross3_f32(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn norm3_opt(v: [f32; 3]) -> Option<[f32; 3]> {
+    if !v.iter().all(|c| c.is_finite()) {
+        return None;
+    }
+    let len = dot3_f32(v, v).sqrt();
+    if !len.is_finite() || len <= 1.0e-6 { None } else { Some([v[0] / len, v[1] / len, v[2] / len]) }
+}
+
+/// Resolve unit emitter normal, spot cosine, orthonormal tangent axes `(u, v)`, and half-extents.
+fn light_geometry(dl: &DynamicLightInput) -> ([f32; 3], f32, [f32; 3], [f32; 3], f32, f32) {
+    let pos_fin = |x: f32| if x.is_finite() && x > 0.0 { x } else { 0.0 };
+    match dl.shape {
+        LightShape::Point => {
+            let (sd, sc) = spot_cone(dl.spot_dir, dl.spot_cos);
+            (sd, sc, [0.0; 3], [0.0; 3], 0.0, 0.0)
+        }
+        LightShape::Sphere => {
+            let (sd, sc) = spot_cone(dl.spot_dir, dl.spot_cos);
+            (sd, sc, [0.0; 3], [0.0; 3], pos_fin(dl.half_size[0]), 0.0)
+        }
+        LightShape::Rect | LightShape::Disc => {
+            let n = norm3_opt(dl.spot_dir).unwrap_or([0.0, 0.0, -1.0]);
+            let sc = if dl.spot_cos.is_finite() && dl.spot_cos > 0.01 { dl.spot_cos } else { 0.0 };
+            let u = norm3_opt(dl.axis_u)
+                .and_then(|raw| {
+                    let d = dot3_f32(raw, n);
+                    norm3_opt([raw[0] - n[0] * d, raw[1] - n[1] * d, raw[2] - n[2] * d])
+                })
+                .unwrap_or_else(|| {
+                    let up = if n[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+                    norm3_opt(cross3_f32(up, n)).unwrap_or([1.0, 0.0, 0.0])
+                });
+            let v = norm3_opt(dl.axis_v)
+                .and_then(|raw| {
+                    let dn = dot3_f32(raw, n);
+                    let du = dot3_f32(raw, u);
+                    norm3_opt([
+                        raw[0] - n[0] * dn - u[0] * du,
+                        raw[1] - n[1] * dn - u[1] * du,
+                        raw[2] - n[2] * dn - u[2] * du,
+                    ])
+                })
+                .unwrap_or_else(|| cross3_f32(n, u));
+            let hw = pos_fin(dl.half_size[0]);
+            let hh = if dl.shape == LightShape::Disc { hw } else { pos_fin(dl.half_size[1]) };
+            (n, sc, u, v, hw, hh)
+        }
+    }
+}
+
+fn light_flags(dl: &DynamicLightInput) -> u32 {
+    let mut flags = (dl.shape as u32) & LIGHT_FLAG_SHAPE_MASK;
+    if dl.two_sided {
+        flags |= LIGHT_FLAG_TWO_SIDED;
+    }
+    if dl.casts_shadow {
+        flags |= LIGHT_FLAG_CASTS_SHADOW;
+    }
+    if dl.sampled_emitter {
+        flags |= LIGHT_FLAG_SAMPLED_EMITTER;
+    }
+    if dl.units != LightUnits::Stylised {
+        flags |= LIGHT_FLAG_PHYSICAL_CD;
+    }
+    flags |= (u32::from(dl.profile_id) & LIGHT_FLAG_PROFILE_MASK) << LIGHT_FLAG_PROFILE_SHIFT;
+    flags
+}
+
+fn light_color_intensity(dl: &DynamicLightInput) -> [f32; 4] {
+    match dl.units {
+        LightUnits::Stylised => [dl.color[0], dl.color[1], dl.color[2], dl.intensity],
+        LightUnits::Candela => [
+            dl.color[0].max(0.0),
+            dl.color[1].max(0.0),
+            dl.color[2].max(0.0),
+            dl.intensity.max(0.0),
+        ],
+        LightUnits::Lumens => {
+            let cd = dl.intensity.max(0.0) / light_flux_divisor(dl.shape, dl.two_sided);
+            [dl.color[0].max(0.0), dl.color[1].max(0.0), dl.color[2].max(0.0), cd]
+        }
+    }
 }
 
 fn pack_dynamic_lights_in_order(
@@ -2972,42 +3228,55 @@ fn pack_dynamic_lights_in_order(
 ) -> usize {
     out.clear();
     let mut dropped = 0;
-    let mut images: Vec<GpuDynamicLight> = Vec::with_capacity(24);
-    for dl in order.iter().map(|&i| &lights[i]) {
-        if dl.intensity <= 1e-4 || dl.radius <= 0.05 {
+    let mut images: Vec<GpuDynamicLight> = Vec::with_capacity(64);
+    for &src_idx in order {
+        let dl = &lights[src_idx];
+        if !dl.pos.iter().all(|v| v.is_finite()) || !dl.color.iter().all(|v| v.is_finite()) {
             continue;
         }
-        let (spot_dir, spot_cos) = spot_cone(dl.spot_dir, dl.spot_cos);
+        let reach = effective_light_reach(dl);
+        if reach <= 0.0 {
+            continue;
+        }
+        let (spot_dir, spot_cos, axis_u, axis_v, hw, hh) = light_geometry(dl);
+        let flags = light_flags(dl);
+        let color_intensity = light_color_intensity(dl);
         images.clear();
         if let Some(w) = world
             && (dl.cell as usize) < w.len()
         {
-            let depth = (dl.radius.ceil() as u32).clamp(1, 3);
-            let unfolded = manifold_core::topo::unfold(w, dl.cell, depth, 24, manifold_core::topo::pass_sight);
+            let depth = ((reach * std::f32::consts::SQRT_2).ceil() as u32).clamp(1, 48);
+            let unfolded =
+                manifold_core::topo::unfold(w, dl.cell, depth, MAX_GPU_DYN_LIGHTS, manifold_core::topo::pass_sight);
             for u in unfolded {
                 let inv = u.to_root.inverse();
-                let lp = inv.point([dl.pos[0], dl.pos[1]]);
-                // Skip cells the light cannot reach: the shader ignores points past the radius.
+                let lp = inv.point3(dl.pos);
+                // Skip cells the light cannot reach: the shader ignores points past the reach radius.
                 let nearest = [lp[0].clamp(0.0, 1.0), lp[1].clamp(0.0, 1.0)];
                 let gap = ((lp[0] - nearest[0]).powi(2) + (lp[1] - nearest[1]).powi(2)).sqrt();
-                if gap >= dl.radius {
+                if gap >= reach {
                     continue;
                 }
-                let lz = dl.pos[2] - u.to_root.dz;
-                let ld_xy = inv.dir([spot_dir[0], spot_dir[1]]);
+                let ld = inv.dir3(spot_dir);
+                let lu = inv.dir3(axis_u);
+                let lv = inv.dir3(axis_v);
                 images.push(GpuDynamicLight {
-                    pos_radius: [lp[0], lp[1], lz, dl.radius],
-                    color_intensity: [dl.color[0], dl.color[1], dl.color[2], dl.intensity],
-                    spot_dir_cos: [ld_xy[0], ld_xy[1], spot_dir[2], spot_cos],
-                    cell_flags: [u.cell, 0, 0, 0],
+                    pos_radius: [lp[0], lp[1], lp[2], reach],
+                    color_intensity,
+                    spot_dir_cos: [ld[0], ld[1], ld[2], spot_cos],
+                    cell_flags: [u.cell, flags, src_idx as u32, 0],
+                    axis_u_half: [lu[0], lu[1], lu[2], hw],
+                    axis_v_half: [lv[0], lv[1], lv[2], hh],
                 });
             }
         } else {
             images.push(GpuDynamicLight {
-                pos_radius: [dl.pos[0], dl.pos[1], dl.pos[2], dl.radius],
-                color_intensity: [dl.color[0], dl.color[1], dl.color[2], dl.intensity],
+                pos_radius: [dl.pos[0], dl.pos[1], dl.pos[2], reach],
+                color_intensity,
                 spot_dir_cos: [spot_dir[0], spot_dir[1], spot_dir[2], spot_cos],
-                cell_flags: [dl.cell, 0, 0, 0],
+                cell_flags: [dl.cell, flags, src_idx as u32, 0],
+                axis_u_half: [axis_u[0], axis_u[1], axis_u[2], hw],
+                axis_v_half: [axis_v[0], axis_v[1], axis_v[2], hh],
             });
         }
         if out.len() + images.len() > MAX_GPU_DYN_LIGHTS {
@@ -3016,7 +3285,45 @@ fn pack_dynamic_lights_in_order(
         }
         out.extend_from_slice(&images);
     }
+    // Stable sort by ascending cell_id so `dyn_light_lower_bound` finds each cell's contiguous run
+    // while preserving input order within every cell.
+    out.sort_by_key(|g| g.cell_flags[0]);
     dropped
+}
+
+/// CPU snapshot of one packed 96-byte `GpuDynamicLight` entry (test support).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PackedDynamicLight {
+    pub pos_radius: [f32; 4],
+    pub color_intensity: [f32; 4],
+    pub spot_dir_cos: [f32; 4],
+    pub cell_flags: [u32; 4],
+    pub axis_u_half: [f32; 4],
+    pub axis_v_half: [f32; 4],
+}
+
+/// Inspect packed dynamic-light cell ids and transformed geometry (test support).
+#[doc(hidden)]
+pub fn pack_dynamic_lights_summary(
+    world: Option<&World>,
+    view_cell: Option<u32>,
+    lights: &[DynamicLightInput],
+) -> (Vec<PackedDynamicLight>, usize) {
+    let mut out = Vec::new();
+    let dropped = pack_dynamic_lights(world, view_cell, lights, &mut out);
+    let rows = out
+        .into_iter()
+        .map(|g| PackedDynamicLight {
+            pos_radius: g.pos_radius,
+            color_intensity: g.color_intensity,
+            spot_dir_cos: g.spot_dir_cos,
+            cell_flags: g.cell_flags,
+            axis_u_half: g.axis_u_half,
+            axis_v_half: g.axis_v_half,
+        })
+        .collect();
+    (rows, dropped)
 }
 
 /// Copy `instances` into `out` in ascending cell order (stable, so same-cell order is kept),
@@ -3581,36 +3888,41 @@ mod tests {
             color: [1.0, 0.8, 0.6],
             intensity: 2.0,
             radius,
-            spot_dir: [0.0; 3],
-            spot_cos: 0.0,
+            ..DynamicLightInput::default()
         }
     }
 
     #[test]
     fn dynamic_lights_are_packed_whole_or_not_at_all() {
         let (world, room) = grid_world(8, 8);
-        let lights: Vec<DynamicLightInput> = (0..40).map(|k| light_at(room.at(k % 8, (k / 8) % 8), 2.5)).collect();
+        // Each light with radius 2.5 produces ~21..29 cell images; 240 lights exceed 4096.
+        let lights: Vec<DynamicLightInput> = (0..240u32).map(|k| light_at(room.at(k % 8, (k / 8) % 8), 2.5)).collect();
         let mut out = Vec::new();
         let dropped = pack_dynamic_lights(Some(&world), None, &lights, &mut out);
         assert!(out.len() <= MAX_GPU_DYN_LIGHTS);
-        assert!(dropped > 0, "40 large lights should overflow the table");
+        assert!(dropped > 0, "240 large lights should overflow the {MAX_GPU_DYN_LIGHTS}-entry table");
+        assert!(out.windows(2).all(|w| w[0].cell_flags[0] <= w[1].cell_flags[0]), "output must be sorted by cell");
 
-        // Replay first-fit with each light's own image count: the packed table must be exactly
-        // the concatenation of the lights that fit.
+        // Replay first-fit with each light's own image count: the packed table (sorted by cell)
+        // must equal the concatenation of the lights that fit.
         let mut expect = Vec::new();
         let mut expect_dropped = 0;
         let mut single = Vec::new();
-        for l in &lights {
+        for (idx, l) in lights.iter().enumerate() {
             pack_dynamic_lights(Some(&world), None, std::slice::from_ref(l), &mut single);
             assert!(!single.is_empty());
             // Every image's cell is reachable within the radius (the centre cell is always included).
             assert!(single.iter().any(|g| g.cell_flags[0] == l.cell));
+            for g in &mut single {
+                g.cell_flags[2] = idx as u32;
+            }
             if expect.len() + single.len() > MAX_GPU_DYN_LIGHTS {
                 expect_dropped += 1;
             } else {
                 expect.extend_from_slice(&single);
             }
         }
+        expect.sort_by_key(|g| g.cell_flags[0]);
         assert_eq!(dropped, expect_dropped);
         assert_eq!(bytemuck::cast_slice::<_, u8>(&out), bytemuck::cast_slice::<_, u8>(&expect));
     }
@@ -3618,11 +3930,11 @@ mod tests {
     #[test]
     fn dynamic_lights_nearest_the_view_are_kept_first() {
         let (world, room) = grid_world(40, 1);
-        // Two lights per cell, listed far-to-near; ~5 cell images each, so about half fit.
+        // 30 lights per cell (1200 lights x ~5 cell images = ~6000 > 4096), listed far-to-near.
         // `intensity` tags each light with its cell's x so the kept set can be read back.
-        let lights: Vec<DynamicLightInput> = (0..80u32)
+        let lights: Vec<DynamicLightInput> = (0..1200u32)
             .rev()
-            .map(|k| DynamicLightInput { intensity: 1.0 + (k / 2) as f32, ..light_at(room.at(k / 2, 0), 2.4) })
+            .map(|k| DynamicLightInput { intensity: 1.0 + (k / 30) as f32, ..light_at(room.at(k / 30, 0), 2.4) })
             .collect();
         let mut out = Vec::new();
         let dropped = pack_dynamic_lights(Some(&world), Some(room.at(0, 0)), &lights, &mut out);

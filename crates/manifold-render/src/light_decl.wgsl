@@ -42,15 +42,33 @@ struct DecalRecord {
   d: vec4<f32>,
 }
 
+const MAX_GPU_DYN_LIGHTS: u32 = 4096u;
+const LIGHT_SHAPE_POINT: u32 = 0u;
+const LIGHT_SHAPE_SPHERE: u32 = 1u;
+const LIGHT_SHAPE_RECT: u32 = 2u;
+const LIGHT_SHAPE_DISC: u32 = 3u;
+const LIGHT_FLAG_SHAPE_MASK: u32 = 7u;
+const LIGHT_FLAG_TWO_SIDED: u32 = 8u;
+const LIGHT_FLAG_CASTS_SHADOW: u32 = 16u;
+const LIGHT_FLAG_SAMPLED_EMITTER: u32 = 32u;
+const LIGHT_FLAG_PHYSICAL_CD: u32 = 64u;
+const LIGHT_FLAG_REACTIVE: u32 = 128u;
+const LIGHT_FLAG_PROFILE_SHIFT: u32 = 8u;
+const LIGHT_FLAG_PROFILE_MASK: u32 = 0xFFFFu;
+
 struct GpuDynamicLight {
-  // xyz = light position in target cell's chart, w = radius
+  // xyz = light position in target cell's chart, w = reach radius in cells
   pos_radius: vec4<f32>,
-  // rgb = linear light color, w = intensity
+  // rgb = color (sRGB for stylised, linear for physical candela), w = intensity (stylised units or candela)
   color_intensity: vec4<f32>,
-  // xyz = normalized spotlight direction, w = spot_cos (<= 0 means point light)
+  // xyz = normalized spotlight / emitter normal direction in target cell's chart, w = spot outer cos (<= 0 = none)
   spot_dir_cos: vec4<f32>,
-  // x = target cell_id, y = flicker_seed, z = pad, w = pad
+  // x = target cell_id, y = LIGHT_FLAG_* | (profile_id << 8), z = source_id / flicker_seed, w = pad
   cell_flags: vec4<u32>,
+  // xyz = unit tangent u in target cell's chart, w = half_width / sphere or disc radius in cells
+  axis_u_half: vec4<f32>,
+  // xyz = unit tangent v in target cell's chart, w = half_height in cells
+  axis_v_half: vec4<f32>,
 }
 
 struct CustomPbrSlots {
@@ -196,6 +214,22 @@ fn primary_surface_default(geom_n: vec3<f32>) -> PrimarySurface {
 @group(0) @binding(23) var<uniform> mesh_materials: MeshMaterials;
 // Per-cell mesh instance run table (R40).
 @group(0) @binding(29) var t_cell_runs: texture_2d<u32>;
+
+// First index in `[0, count)` of `dyn_lights` whose `cell_flags.x >= cell` (`dyn_lights` is sorted by cell).
+fn dyn_light_lower_bound(cell: u32, count: u32) -> u32 {
+  var lo: u32 = 0u;
+  var hi: u32 = count;
+  for (var it: u32 = 0u; it < 16u; it = it + 1u) {
+    if (lo >= hi) { break; }
+    let mid = lo + (hi - lo) / 2u;
+    if (dyn_lights[mid].cell_flags.x < cell) {
+      lo = mid + 1u;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
 
 // First index in the placed-decal range `[first, first + count)` of `decal_rects` whose cell is
 // >= `cell` (the range is sorted by cell).

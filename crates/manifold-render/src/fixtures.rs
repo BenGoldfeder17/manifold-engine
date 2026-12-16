@@ -799,6 +799,7 @@ fn build_dynamic() -> Fixture {
             radius: 3.0,
             spot_dir: [0.0, 0.0, 0.0],
             spot_cos: 0.0,
+            ..DynamicLightInput::default()
         },
         DynamicLightInput {
             cell: p.at(3, 1),
@@ -808,6 +809,7 @@ fn build_dynamic() -> Fixture {
             radius: 3.5,
             spot_dir: normalize3([0.35, 0.0, -0.94]),
             spot_cos: 0.8,
+            ..DynamicLightInput::default()
         },
     ];
     let flashlight = FlashlightState { enabled: true, ..FlashlightState::default() };

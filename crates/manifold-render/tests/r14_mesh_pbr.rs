@@ -147,7 +147,7 @@ fn center_camera(cell: u32, cam_x: f32, z: f32) -> Camera {
 }
 
 fn point_light(cell: u32, pos: [f32; 3], intensity: f32) -> DynamicLightInput {
-    DynamicLightInput { cell, pos, color: [1.0, 1.0, 1.0], intensity, radius: 6.0, spot_dir: [0.0; 3], spot_cos: 0.0 }
+    DynamicLightInput { cell, pos, color: [1.0, 1.0, 1.0], intensity, radius: 6.0, ..DynamicLightInput::default() }
 }
 
 fn center_patch_linear(px: &[[f32; 4]], w: u32, h: u32, half: u32) -> Vec<[f32; 4]> {

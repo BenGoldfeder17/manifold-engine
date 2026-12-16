@@ -24,10 +24,11 @@ fn dynamic_lights_styl(
 ) -> LightAcc {
   var acc = acc_in;
   let dyn_count = (u.mode_flags.w >> 8u) & 0xFFFFu;
-  let max_d = min(dyn_count, 256u);
-  for (var di: u32 = 0u; di < max_d; di = di + 1u) {
+  let max_d = min(dyn_count, MAX_GPU_DYN_LIGHTS);
+  let first = dyn_light_lower_bound(hit_cell, max_d);
+  for (var di: u32 = first; di < max_d; di = di + 1u) {
     let dl = dyn_lights[di];
-    if (dl.cell_flags.x != hit_cell) { continue; }
+    if (dl.cell_flags.x != hit_cell) { break; }
     let lv = dl.pos_radius.xyz - hit_pos;
     let dist = length(lv);
     let rad = max(dl.pos_radius.w, 0.1);

@@ -59,7 +59,7 @@ fn mirrored_portal_world() -> (World, u32, u32) {
 }
 
 fn point_light(cell: u32, pos: [f32; 3], intensity: f32) -> DynamicLightInput {
-    DynamicLightInput { cell, pos, color: [1.0, 1.0, 1.0], intensity, radius: 6.0, spot_dir: [0.0; 3], spot_cos: 0.0 }
+    DynamicLightInput { cell, pos, color: [1.0, 1.0, 1.0], intensity, radius: 6.0, ..DynamicLightInput::default() }
 }
 
 fn render_physical(

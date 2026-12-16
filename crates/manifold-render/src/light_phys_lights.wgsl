@@ -72,6 +72,15 @@ fn pick_local_light(cell: u32, pos: vec3<f32>, n: vec3<f32>, xi: vec2<f32>) -> L
   return LocalLightSample(vec3<f32>(0.0), NO_CELL, vec3<f32>(0.0), false);
 }
 
+// Axial luminous intensity (cd) of a dynamic light record.
+fn dyn_light_intensity_cd(dl: GpuDynamicLight) -> vec3<f32> {
+  if ((dl.cell_flags.y & LIGHT_FLAG_PHYSICAL_CD) != 0u) {
+    return max(dl.color_intensity.rgb, vec3<f32>(0.0)) * max(dl.color_intensity.w, 0.0);
+  }
+  return srgb_eotf(max(dl.color_intensity.rgb, vec3<f32>(0.0)))
+    * (max(dl.color_intensity.w, 0.0) * DYN_CD_PER_UNIT);
+}
+
 fn phys_dynamic_lights(
   cell: u32,
   pos: vec3<f32>,
@@ -100,12 +109,13 @@ fn phys_dynamic_lights(
     }
   }
 
-  // Dynamic point / spot lights unfolded into `cell` (analytic, unshadowed)
+  // Dynamic lights unfolded into `cell` (sorted by cell_flags.x)
   let dyn_count = (u.mode_flags.w >> 8u) & 0xFFFFu;
-  let max_d = min(dyn_count, 256u);
-  for (var di: u32 = 0u; di < max_d; di = di + 1u) {
+  let max_d = min(dyn_count, MAX_GPU_DYN_LIGHTS);
+  let first = dyn_light_lower_bound(cell, max_d);
+  for (var di: u32 = first; di < max_d; di = di + 1u) {
     let dl = dyn_lights[di];
-    if (dl.cell_flags.x != cell) { continue; }
+    if (dl.cell_flags.x != cell) { break; }
     let lv = dl.pos_radius.xyz - pos;
     let dist = length(lv);
     let rad = max(dl.pos_radius.w, 0.1);
@@ -113,6 +123,16 @@ fn phys_dynamic_lights(
     let ldir = lv / dist;
     let ndl = max(dot(shade_n, ldir), 0.0);
     if (ndl <= 0.0) { continue; }
+    let shape = dl.cell_flags.y & LIGHT_FLAG_SHAPE_MASK;
+    var emit_cos = 1.0;
+    if (shape == LIGHT_SHAPE_RECT || shape == LIGHT_SHAPE_DISC) {
+      let n_len2 = dot(dl.spot_dir_cos.xyz, dl.spot_dir_cos.xyz);
+      let emit_n = select(vec3<f32>(0.0, 0.0, -1.0), dl.spot_dir_cos.xyz * inverseSqrt(n_len2), n_len2 > 1.0e-12);
+      let raw_c = dot(-ldir, emit_n);
+      let two_sided = (dl.cell_flags.y & LIGHT_FLAG_TWO_SIDED) != 0u;
+      emit_cos = select(max(raw_c, 0.0), abs(raw_c), two_sided);
+      if (emit_cos <= 0.0) { continue; }
+    }
     var spot = 1.0;
     if (dl.spot_dir_cos.w > 0.01 && dot(dl.spot_dir_cos.xyz, dl.spot_dir_cos.xyz) > 1.0e-12) {
       let sc = dot(-ldir, normalize(dl.spot_dir_cos.xyz));
@@ -120,9 +140,8 @@ fn phys_dynamic_lights(
       if (spot <= 0.001) { continue; }
     }
     let d_m = dist * METRES_PER_CELL;
-    let intensity = srgb_eotf(max(dl.color_intensity.rgb, vec3<f32>(0.0)))
-      * (max(dl.color_intensity.w, 0.0) * DYN_CD_PER_UNIT);
-    let irr = intensity * (spot * point_window(dist, rad) / max(d_m * d_m, min_d2));
+    let intensity = dyn_light_intensity_cd(dl);
+    let irr = intensity * (emit_cos * spot * point_window(dist, rad) / max(d_m * d_m, min_d2));
     acc.diff = acc.diff + irr * (ndl / PI);
     acc.spec = acc.spec + irr * brdf_spec(shade_n, view_dir, ldir, f0, rough);
   }

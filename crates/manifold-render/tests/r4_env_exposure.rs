@@ -373,6 +373,7 @@ fn hot_light_at_low_ev_stays_finite() {
         radius: 0.85,
         spot_dir: [0.0, 0.0, 0.0],
         spot_cos: 0.0,
+        ..DynamicLightInput::default()
     }];
 
     let cfg = RenderConfig {

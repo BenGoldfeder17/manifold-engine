@@ -481,6 +481,7 @@ fn diffuse_detail_survives_the_filter() {
             radius: 10.0,
             spot_dir: [0.0; 3],
             spot_cos: 0.0,
+            ..DynamicLightInput::default()
         },
         DynamicLightInput {
             cell: yard.at(2, 2),
@@ -490,6 +491,7 @@ fn diffuse_detail_survives_the_filter() {
             radius: 10.0,
             spot_dir: [0.0; 3],
             spot_cos: 0.0,
+            ..DynamicLightInput::default()
         },
     ];
     let render_detail = |r: &mut Renderer, ev100: f32, reset_history: bool| {

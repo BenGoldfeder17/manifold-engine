@@ -4885,6 +4885,7 @@ impl GameSession {
                 radius: dl.radius,
                 spot_dir: dl.spot_dir,
                 spot_cos: dl.spot_cos,
+                ..DynamicLightInput::default()
             });
         }
         for tl in &self.transient_lights {
@@ -4897,6 +4898,7 @@ impl GameSession {
                 radius: tl.radius,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+                ..DynamicLightInput::default()
             });
         }
         // The headlamp's linear colour (1.0, 0.94, 0.82) to the power 1/2.2: dynamic-light colours
@@ -4919,6 +4921,7 @@ impl GameSession {
                 radius: lamp.range,
                 spot_dir: end.dir,
                 spot_cos: lamp.spot_cos,
+                ..DynamicLightInput::default()
             });
         }
         for proj in &self.physics.projectiles {
@@ -4930,6 +4933,7 @@ impl GameSession {
                 radius: 3.2,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+                ..DynamicLightInput::default()
             });
         }
         out

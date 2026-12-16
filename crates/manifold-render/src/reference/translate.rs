@@ -6,7 +6,7 @@ use super::scene::{
     RefSun, RefTextures,
 };
 use crate::fixtures::Fixture;
-use crate::{DynamicLightInput, FrameScene, STYL_TO_NITS};
+use crate::{DynamicLightInput, FrameScene, LightUnits, STYL_TO_NITS, effective_light_reach, light_flux_divisor};
 use manifold_assets::math::srgb_to_linear;
 use manifold_assets::{AssetRegistry, MeshGpuFrame, NO_MESH_TEX};
 use manifold_core::gpu::GpuCell;
@@ -263,16 +263,32 @@ pub fn ref_lights_from_dynamic(
             skipped_notes.push(format!("#{idx}(intensity {})", dl.intensity));
             continue;
         }
-        if dl.radius <= 0.05 {
+        let eff_reach = effective_light_reach(dl);
+        if eff_reach <= 0.0 {
             skipped_notes.push(format!("#{idx}(radius {})", dl.radius));
             continue;
         }
 
-        let candela = [
-            srgb_to_linear(dl.color[0].max(0.0)) * dl.intensity * units.dynamic_light_candela,
-            srgb_to_linear(dl.color[1].max(0.0)) * dl.intensity * units.dynamic_light_candela,
-            srgb_to_linear(dl.color[2].max(0.0)) * dl.intensity * units.dynamic_light_candela,
-        ];
+        let candela = match dl.units {
+            LightUnits::Stylised => [
+                srgb_to_linear(dl.color[0].max(0.0)) * dl.intensity * units.dynamic_light_candela,
+                srgb_to_linear(dl.color[1].max(0.0)) * dl.intensity * units.dynamic_light_candela,
+                srgb_to_linear(dl.color[2].max(0.0)) * dl.intensity * units.dynamic_light_candela,
+            ],
+            LightUnits::Candela => [
+                dl.color[0].max(0.0) * dl.intensity,
+                dl.color[1].max(0.0) * dl.intensity,
+                dl.color[2].max(0.0) * dl.intensity,
+            ],
+            LightUnits::Lumens => {
+                let div = light_flux_divisor(dl.shape, dl.two_sided);
+                [
+                    dl.color[0].max(0.0) * dl.intensity / div,
+                    dl.color[1].max(0.0) * dl.intensity / div,
+                    dl.color[2].max(0.0) * dl.intensity / div,
+                ]
+            }
+        };
 
         let dlen =
             (dl.spot_dir[0] * dl.spot_dir[0] + dl.spot_dir[1] * dl.spot_dir[1] + dl.spot_dir[2] * dl.spot_dir[2])
