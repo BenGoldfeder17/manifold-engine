@@ -37,6 +37,7 @@ struct PhysPixel {
   sun: vec3<f32>,
   sun_vis: f32,
   gi_sum: vec3<f32>,
+  gi_dir: vec3<f32>,
   gi_done: bool,
   direct_valid: bool,
   indirect_valid: bool,
@@ -187,6 +188,7 @@ fn phys_begin_pixel(s: PrimarySurface, h: PrimaryHit, ip: vec2<i32>, pixel_seed:
   pp.sun = vec3<f32>(0.0);
   pp.sun_vis = 0.0;
   pp.gi_sum = vec3<f32>(0.0);
+  pp.gi_dir = vec3<f32>(0.0, 0.0, 1.0);
   pp.gi_done = false;
   pp.direct_valid = true;
   pp.indirect_valid = true;
@@ -329,6 +331,13 @@ fn phys_start_slot_sun(
   return true;
 }
 
+fn near_field_reach(quality: u32) -> f32 {
+  if (env.ranges.w > 0.0) {
+    return select(env.ranges.w, env.ranges.w * 3.0, quality >= 3u);
+  }
+  return select(2.0, 6.0, quality >= 3u);
+}
+
 fn phys_start_job(
   pp: ptr<function, PhysPixel>,
   r_cell: ptr<function, u32>,
@@ -437,13 +446,17 @@ fn phys_start_job(
         }
       }
     } else if (jid == JOB_SLOT_B) {
-      if ((*pp).quality >= 3u) {
+      let probes_active = (env.probe_grid.w & 1u) != 0u;
+      let want_near = (*pp).quality >= 2u && (probes_active || WALK_COST);
+      let want_full = (*pp).quality >= 3u && !probes_active && !WALK_COST;
+      if (want_near || want_full) {
         let xi = phys_rand2(pp, 4u);
         let gi_d = cosine_hemisphere(s.shade_n, xi.x, xi.y);
         if (dot(gi_d, h.geom_n) > 0.001) {
+          (*pp).gi_dir = gi_d;
           *r_o = h.pos + h.geom_n * 0.006;
           *r_d = gi_d;
-          *r_tmax = env.ranges.y;
+          *r_tmax = select(env.ranges.y, near_field_reach((*pp).quality), want_near);
           started = true;
         }
       }
@@ -664,6 +677,7 @@ fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
   }
 
   let p = env.exposure.x;
+  let probes_active = (env.probe_grid.w & 1u) != 0u;
   let no_light = LocalLightSample(vec3<f32>(0.0), NO_CELL, vec3<f32>(0.0), false);
   for (var k: u32 = 0u; k < 2u; k = k + 1u) {
     var slot = (*pp).slot_b;
@@ -671,7 +685,8 @@ fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
       slot = (*pp).slot_a;
     }
     let st = pending_state(slot);
-    if (st == SLOT_HIT || st == SLOT_ESCAPED) {
+    let skip_slot_b_escape = k == 1u && probes_active && st == SLOT_ESCAPED;
+    if ((st == SLOT_HIT || st == SLOT_ESCAPED) && !skip_slot_b_escape) {
       var ls = no_light;
       if (st == SLOT_HIT) {
         let n_f = select(slot.n, -slot.n, dot(slot.n, slot.dir) > 0.0);
@@ -698,12 +713,23 @@ fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
     }
   }
 
-  let use_gi = (*pp).quality == 3u && (*pp).gi_done;
-  let indirect = select(
-    indirect_diffuse_primary((*pp).h.cell, (*pp).h.pos, (*pp).s.shade_n) / PI,
-    (*pp).gi_sum,
-    use_gi,
-  ) * (*pp).s.occlusion;
+  var indirect: vec3<f32>;
+  if (probes_active) {
+    if ((*pp).quality >= 2u && (*pp).gi_done && pending_state((*pp).slot_b) == SLOT_HIT) {
+      let pr = probe_indirect_and_dir((*pp).h.cell, (*pp).h.pos, (*pp).s.shade_n, (*pp).gi_dir);
+      indirect = max(pr.irr / PI + ((*pp).gi_sum - pr.rad), vec3<f32>(0.0));
+    } else {
+      indirect = indirect_diffuse_primary((*pp).h.cell, (*pp).h.pos, (*pp).s.shade_n) / PI;
+    }
+  } else {
+    let use_gi = (*pp).quality == 3u && (*pp).gi_done;
+    indirect = select(
+      indirect_diffuse_primary((*pp).h.cell, (*pp).h.pos, (*pp).s.shade_n) / PI,
+      (*pp).gi_sum,
+      use_gi,
+    );
+  }
+  indirect = indirect * (*pp).s.occlusion;
   var diff_out = ((*pp).diff + indirect) * (*pp).mat.kd;
 
   if (u.mode_flags.y == 11u) {
