@@ -556,6 +556,7 @@ fn panel_seen_equals_panel_that_lights() {
         ..RenderConfig::default()
     };
     let mut r = renderer_for(&ctx, cfg);
+    r.set_probe_updates(false);
     r.upload_cells(&ctx.device, &ctx.queue, &gpu_cells);
     let post = manual_exposure(ev100);
     let _ = render_frames(&ctx, &mut r, 2, |reset| FrameScene {

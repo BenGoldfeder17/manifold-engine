@@ -181,6 +181,7 @@ fn gpu_record_fields() {
         subsurface: SubsurfaceClass::Wax,
         normal_convention: MeshNormalConvention::DirectX,
         sampled_emitter: false,
+        ..MeshMaterial::default()
     };
     let mesh = MeshAsset::finish_full_with_options(
         "full_rec",

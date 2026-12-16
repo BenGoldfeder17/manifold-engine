@@ -729,6 +729,39 @@ fn parse_json_vec2(val: &serde_json::Value) -> Option<[f32; 2]> {
     (a.is_finite() && b.is_finite()).then_some([a, b])
 }
 
+fn parse_json_vec3(val: &serde_json::Value) -> Option<[f32; 3]> {
+    let arr = val.as_array()?;
+    if arr.len() != 3 {
+        return None;
+    }
+    let a = arr[0].as_f64()? as f32;
+    let b = arr[1].as_f64()? as f32;
+    let c = arr[2].as_f64()? as f32;
+    (a.is_finite() && b.is_finite() && c.is_finite()).then_some([a, b, c])
+}
+
+/// Extract each glTF material's raw `"extensions"` JSON object directly from `.glb` or `.gltf`
+/// bytes so `KHR_materials_transmission`, `KHR_materials_ior`, and `KHR_materials_volume` are
+/// read without enabling extra `gltf-json` crate features.
+fn raw_material_extensions(bytes: &[u8]) -> Vec<Option<serde_json::Value>> {
+    let json_slice = if bytes.len() >= 20 && &bytes[0..4] == b"glTF" && &bytes[16..20] == b"JSON" {
+        let len = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
+        match bytes.get(20..20 + len) {
+            Some(s) => s,
+            None => return Vec::new(),
+        }
+    } else {
+        bytes
+    };
+    let Ok(root) = serde_json::from_slice::<serde_json::Value>(json_slice) else {
+        return Vec::new();
+    };
+    let Some(mats) = root.get("materials").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    mats.iter().map(|m| m.get("extensions").cloned()).collect()
+}
+
 fn parse_json_texture_transform(base_tc: u32, ext: Option<&serde_json::Value>) -> Option<UvChoice> {
     let Some(val) = ext else {
         return Some(UvChoice { set: base_tc, transform: None });
@@ -779,18 +812,61 @@ struct ImportedMaterial {
     emissive_map: Option<MapRef>,
     emissive_rgb: [f32; 3],
     double_sided: bool,
+    transmission: f32,
+    ior: f32,
+    thickness: f32,
+    attenuation_distance: f32,
+    attenuation_color: [f32; 3],
     uv: UvChoice,
     local: u16,
     mesh_material: MeshMaterial,
 }
 
 impl ImportedMaterial {
-    fn from_gltf(material: &gltf::Material<'_>) -> Self {
+    fn from_gltf(material: &gltf::Material<'_>, raw_exts: Option<&serde_json::Value>) -> Self {
         let pbr = material.pbr_metallic_roughness();
+        let ext_val = |name: &str| raw_exts.and_then(|e| e.get(name)).or_else(|| material.extension_value(name));
+        let transmission = ext_val("KHR_materials_transmission")
+            .and_then(|v| v.get("transmissionFactor"))
+            .and_then(serde_json::Value::as_f64)
+            .map(|f| f as f32)
+            .filter(|f| f.is_finite())
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0);
+        let ior = ext_val("KHR_materials_ior")
+            .and_then(|v| v.get("ior"))
+            .and_then(serde_json::Value::as_f64)
+            .map(|f| f as f32)
+            .filter(|f| f.is_finite() && *f >= 1.0001)
+            .unwrap_or(1.5);
+        let vol = ext_val("KHR_materials_volume");
+        let thickness = vol
+            .and_then(|v| v.get("thicknessFactor"))
+            .and_then(serde_json::Value::as_f64)
+            .map(|f| f as f32)
+            .filter(|f| f.is_finite() && *f > 0.0)
+            .unwrap_or(0.0);
+        let attenuation_distance = vol
+            .and_then(|v| v.get("attenuationDistance"))
+            .and_then(serde_json::Value::as_f64)
+            .map(|f| f as f32)
+            .filter(|f| f.is_finite() && *f > 0.0)
+            .unwrap_or(f32::INFINITY);
+        let attenuation_color = vol
+            .and_then(|v| v.get("attenuationColor"))
+            .and_then(parse_json_vec3)
+            .map(|c| [c[0].clamp(0.0, 1.0), c[1].clamp(0.0, 1.0), c[2].clamp(0.0, 1.0)])
+            .unwrap_or([1.0, 1.0, 1.0]);
         let alpha_cutoff = match material.alpha_mode() {
             gltf::material::AlphaMode::Opaque => 0.0,
             gltf::material::AlphaMode::Mask => material.alpha_cutoff().unwrap_or(0.5),
-            gltf::material::AlphaMode::Blend => 0.5,
+            gltf::material::AlphaMode::Blend => {
+                if transmission > 0.0 {
+                    0.0
+                } else {
+                    0.5
+                }
+            }
         };
         let ev = material.emissive_factor();
         let es = material.emissive_strength().unwrap_or(1.0);
@@ -847,6 +923,11 @@ impl ImportedMaterial {
             emissive_map,
             emissive_rgb,
             double_sided: material.double_sided(),
+            transmission,
+            ior,
+            thickness,
+            attenuation_distance,
+            attenuation_color,
             uv: UvChoice::default(),
             local: 0,
             mesh_material: MeshMaterial::default(),
@@ -872,6 +953,11 @@ impl ImportedMaterial {
             emissive_map: None,
             emissive_rgb: [0.0; 3],
             double_sided: false,
+            transmission: 0.0,
+            ior: 1.5,
+            thickness: 0.0,
+            attenuation_distance: f32::INFINITY,
+            attenuation_color: [1.0, 1.0, 1.0],
             uv: UvChoice::default(),
             local: 0,
             mesh_material: MeshMaterial::default(),
@@ -938,10 +1024,11 @@ fn import_inner_no_bvh(
     let gltf::Gltf { document: doc, blob } = gltf::Gltf::from_slice(bytes).map_err(|e| e.to_string())?;
     check_document_limits(&doc, limits)?;
     let buffers = gltf::import_buffers(&doc, base, blob).map_err(|e| e.to_string())?;
+    let raw_mat_exts = raw_material_extensions(bytes);
     let mut cx = ImportCx::new(&doc, &buffers, base, options, limits);
     let nodes = read_nodes(&mut cx);
     let mut skins = read_skins(&mut cx)?;
-    let mut materials = read_materials(&mut cx);
+    let mut materials = read_materials(&mut cx, &raw_mat_exts);
     let mut images = read_base_color_images(&mut cx, &materials)?;
     read_material_maps(&mut cx, &mut materials, &mut images)?;
     let parts = read_primitives(&mut cx, &materials, &images, &mut skins)?;
@@ -1083,13 +1170,27 @@ fn read_skins(cx: &mut ImportCx<'_>) -> Result<SkinImport, String> {
     Ok(out)
 }
 
-fn read_materials(cx: &mut ImportCx<'_>) -> ImportedMaterials {
+fn read_materials(cx: &mut ImportCx<'_>, raw_mat_exts: &[Option<serde_json::Value>]) -> ImportedMaterials {
     for ext in cx.doc.extensions_used() {
-        if ext != "KHR_materials_emissive_strength" && ext != "KHR_texture_transform" {
+        if !matches!(
+            ext,
+            "KHR_materials_emissive_strength"
+                | "KHR_texture_transform"
+                | "KHR_materials_transmission"
+                | "KHR_materials_ior"
+                | "KHR_materials_volume"
+        ) {
             cx.report.dropped.push(format!("extension {ext} is not read"));
         }
     }
-    let list = cx.doc.materials().map(|m| ImportedMaterial::from_gltf(&m)).collect();
+    let list = cx
+        .doc
+        .materials()
+        .map(|m| {
+            let exts = m.index().and_then(|i| raw_mat_exts.get(i)).and_then(Option::as_ref);
+            ImportedMaterial::from_gltf(&m, exts)
+        })
+        .collect();
     ImportedMaterials { list, default: ImportedMaterial::gltf_default() }
 }
 
@@ -1514,6 +1615,11 @@ fn read_material_maps(
             occlusion_strength,
             alpha_cutoff: mat.alpha_cutoff,
             double_sided: mat.double_sided,
+            transmission: mat.transmission,
+            ior: mat.ior,
+            thickness: mat.thickness,
+            attenuation_distance: mat.attenuation_distance,
+            attenuation_color: mat.attenuation_color,
             ..MeshMaterial::default()
         };
 
@@ -2838,6 +2944,6 @@ mod tests {
         let gltf::Gltf { document, .. } = gltf::Gltf::from_slice(&bytes).unwrap();
         let prim = document.meshes().next().unwrap().primitives().next().unwrap();
         assert_eq!(prim.material().index(), None);
-        assert_eq!(ImportedMaterial::from_gltf(&prim.material()), ImportedMaterial::gltf_default());
+        assert_eq!(ImportedMaterial::from_gltf(&prim.material(), None), ImportedMaterial::gltf_default());
     }
 }

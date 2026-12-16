@@ -366,13 +366,24 @@ fn shade_mesh_pbr(
     ps.emissive = emissive;
   }
 
-  // 9. Surface fields and flags (class bits stay 0 = opaque).
+  // 9. Surface fields and flags (glass / foliage class in physical mode; 0 = opaque).
   ps.albedo = albedo;
   ps.rough = rough;
   ps.gloss = gloss;
   ps.metallic = metal;
   ps.shade_n = shade_n;
   ps.material = id;
+  if (PHYSICAL && id != 0u) {
+    if ((m.flags.x & MESH_MAT_TRANSMISSIVE) != 0u) {
+      let tr = f32((m.flags.y >> MESH_MAT_TRANSMISSION_SHIFT) & 0xFFu) / 255.0;
+      if (tr > 0.0) {
+        let gcls = select(SURFACE_CLASS_SOLID_GLASS, SURFACE_CLASS_THIN_GLASS, (m.flags.x & MESH_MAT_THIN) != 0u);
+        ps.flags = ps.flags | ((gcls & PS_CLASS_MASK) << PS_CLASS_SHIFT);
+      }
+    } else if ((m.flags.x & MESH_MAT_TRANSLUCENT_FOLIAGE) != 0u) {
+      ps.flags = ps.flags | ((SURFACE_CLASS_FOLIAGE & PS_CLASS_MASK) << PS_CLASS_SHIFT);
+    }
+  }
   if (id != 0u && (PHYSICAL || (m.flags.x & MESH_MAT_AUTHORED) != 0u)) {
     ps.flags = ps.flags | PS_FLAG_AUTHORED;
   }
