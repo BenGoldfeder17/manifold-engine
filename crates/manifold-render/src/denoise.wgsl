@@ -67,11 +67,13 @@ const DN_LUMA: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
 const DN_F16_MAX: f32 = 65000.0;
 const DN_MOMENT_LUMA_MAX: f32 = 250.0;
 const DN_ANTILAG_REL: f32 = 0.1;
+const DN_SPEC_ANTILAG_REL: f32 = 0.25;
 const DN_ANTILAG_RESET_RATIO: f32 = 3.0;
 const DN_SPEC_GLASS_LEN: f32 = 2.0;
 const DN_SPEC_INVALID_BELOW: f32 = -1.5;
 const DN_SPEC_ROUGH_SIGMA: f32 = 0.1;
-const DN_SPEC_FULL_ROUGH: f32 = 0.7;
+const DN_SPEC_FULL_ROUGH: f32 = 0.6;
+const DN_LOG2_E: f32 = 1.4426950408889634;
 
 fn dn_finite(x: f32) -> bool {
   return (bitcast<u32>(x) & 0x7F800000u) != 0x7F800000u;
@@ -195,16 +197,31 @@ fn dn_footprint(t: f32) -> f32 {
   return t * 2.0 * dn_frame.cam_pos_tan.w / max(dn_frame.res_info.y, 1.0);
 }
 
+fn dn_primary_dir_fast(
+  px: vec2<f32>,
+  inv_sz: vec2<f32>,
+  cam_fwd: vec3<f32>,
+  cam_r_s: vec3<f32>,
+  cam_u_s: vec3<f32>,
+  jit: vec2<f32>,
+) -> vec3<f32> {
+  let sample_uv = (px + jit) * inv_sz;
+  let ndc_x = sample_uv.x * 2.0 - 1.0;
+  let ndc_y = 1.0 - sample_uv.y * 2.0;
+  return normalize(cam_fwd + cam_r_s * ndc_x + cam_u_s * ndc_y);
+}
+
 fn dn_primary_dir(px: vec2<f32>) -> vec3<f32> {
-  let rw = max(dn_frame.res_info.x, 1.0);
-  let rh = max(dn_frame.res_info.y, 1.0);
-  let sample_px = px + vec2<f32>(dn_frame.cam_right_jx.w, dn_frame.cam_up_jy.w);
-  let ndc_x = (sample_px.x / rw) * 2.0 - 1.0;
-  let ndc_y = 1.0 - (sample_px.y / rh) * 2.0;
-  return normalize(
-    dn_frame.cam_fwd_aspect.xyz
-    + (dn_frame.cam_right_jx.xyz * (ndc_x * dn_frame.cam_fwd_aspect.w) + dn_frame.cam_up_jy.xyz * ndc_y)
-      * dn_frame.cam_pos_tan.w
+  let inv_sz = vec2<f32>(1.0 / max(dn_frame.res_info.x, 1.0), 1.0 / max(dn_frame.res_info.y, 1.0));
+  let cam_r_s = dn_frame.cam_right_jx.xyz * (dn_frame.cam_fwd_aspect.w * dn_frame.cam_pos_tan.w);
+  let cam_u_s = dn_frame.cam_up_jy.xyz * dn_frame.cam_pos_tan.w;
+  return dn_primary_dir_fast(
+    px,
+    inv_sz,
+    dn_frame.cam_fwd_aspect.xyz,
+    cam_r_s,
+    cam_u_s,
+    vec2<f32>(dn_frame.cam_right_jx.w, dn_frame.cam_up_jy.w),
   );
 }
 
@@ -365,6 +382,17 @@ fn dn_reproject(ip: vec2<i32>, s: DnSurface, x_proj: vec3<f32>) -> DnReproj {
   var acc_w = vec4<f32>(0.0);
   var mask = 0u;
   for (var k: u32 = 0u; k < 4u; k = k + 1u) {
+    var wk = bw.x;
+    if (k == 1u) {
+      wk = bw.y;
+    } else if (k == 2u) {
+      wk = bw.z;
+    } else if (k == 3u) {
+      wk = bw.w;
+    }
+    if (wk <= 0.0) {
+      continue;
+    }
     let off = vec2<i32>(i32(k & 1u), i32((k >> 1u) & 1u));
     let q = base + off;
     if (q.x < 0 || q.y < 0 || q.x >= prev_w || q.y >= prev_h) {
@@ -405,13 +433,13 @@ fn dn_reproject(ip: vec2<i32>, s: DnSurface, x_proj: vec3<f32>) -> DnReproj {
     if (pass_tap) {
       mask = mask | (1u << k);
       if (k == 0u) {
-        acc_w.x = bw.x;
+        acc_w.x = wk;
       } else if (k == 1u) {
-        acc_w.y = bw.y;
+        acc_w.y = wk;
       } else if (k == 2u) {
-        acc_w.z = bw.z;
+        acc_w.z = wk;
       } else {
-        acc_w.w = bw.w;
+        acc_w.w = wk;
       }
     }
   }
@@ -570,7 +598,10 @@ fn fs_dn_accumulate(@builtin(position) frag: vec4<f32>) -> DnAccumOut {
     }
 
     var rs = r;
-    if (!s.vm && rough < dn.spec.z && dn_finite(sp.a) && sp.a > 0.0) {
+    let prev_cam_s = dn_prev_camera();
+    let cam_delta = dn_frame.cam_pos_tan.xyz - prev_cam_s.pos;
+    let cam_translated = dot(cam_delta, cam_delta) > 1.0e-10;
+    if (cam_translated && !s.vm && rough < dn.spec.z && dn_finite(sp.a) && sp.a > 0.0) {
       let dir_s = (s.x - dn_frame.cam_pos_tan.xyz) / max(s.t, 1.0e-4);
       let xv = s.x + dir_s * sp.a;
       let rv = dn_reproject(ip, s, xv);
@@ -620,8 +651,31 @@ fn fs_dn_accumulate(@builtin(position) frag: vec4<f32>) -> DnAccumOut {
     var sum_s = 0.0;
     var sum_s2 = 0.0;
 
+    // Seed with the already-loaded centre pixel so the 3x3 loop skips (0, 0).
+    if (run_diff_al) {
+      if (diff_ok) {
+        sum_l = luma;
+        sum_l2 = luma * luma;
+        n_d = 1.0;
+      }
+      if (hist_vis_known && vis_ok) {
+        sum_v = vis;
+        sum_v2 = vis * vis;
+        n_v = 1.0;
+      }
+    }
+    if (run_spec_al && spec_ok) {
+      let csl = max(dot(sp.rgb, DN_LUMA), 0.0);
+      sum_s = csl;
+      sum_s2 = csl * csl;
+      n_s = 1.0;
+    }
+
     for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
       for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
+        if (dx == 0 && dy == 0) {
+          continue;
+        }
         let np = ip + vec2<i32>(dx, dy);
         if (np.x < 0 || np.y < 0 || np.x >= cur_w || np.y >= cur_h) {
           continue;
@@ -633,25 +687,29 @@ fn fs_dn_accumulate(@builtin(position) frag: vec4<f32>) -> DnAccumOut {
         let n_aux = textureLoad(t_aux, np, 0);
         let n_direct_ok = dn_aux_direct_valid(n_aux.a);
         if (run_diff_al) {
-          let n_diff = textureLoad(t_raw_diff, np, 0);
-          if (dn_finite3(n_diff.rgb) && dn_diff_indirect_valid(n_diff.a) && n_direct_ok) {
-            let nl = clamp(dot(n_diff.rgb, DN_LUMA), 0.0, DN_MOMENT_LUMA_MAX);
-            sum_l = sum_l + nl;
-            sum_l2 = sum_l2 + nl * nl;
-            n_d = n_d + 1.0;
+          if (n_direct_ok) {
+            let n_diff = textureLoad(t_raw_diff, np, 0);
+            if (dn_finite3(n_diff.rgb) && dn_diff_indirect_valid(n_diff.a)) {
+              let nl = clamp(dot(n_diff.rgb, DN_LUMA), 0.0, DN_MOMENT_LUMA_MAX);
+              sum_l = sum_l + nl;
+              sum_l2 = sum_l2 + nl * nl;
+              n_d = n_d + 1.0;
+            }
           }
-          let n_sun = textureLoad(t_sun_term, np, 0);
-          if (dn_finite(n_sun.a) && n_sun.a >= 0.0) {
-            let nv = n_sun.a;
-            sum_v = sum_v + nv;
-            sum_v2 = sum_v2 + nv * nv;
-            n_v = n_v + 1.0;
+          if (hist_vis_known) {
+            let n_sun = textureLoad(t_sun_term, np, 0);
+            if (dn_finite(n_sun.a) && n_sun.a >= 0.0) {
+              let nv = n_sun.a;
+              sum_v = sum_v + nv;
+              sum_v2 = sum_v2 + nv * nv;
+              n_v = n_v + 1.0;
+            }
           }
         }
-        if (run_spec_al) {
+        if (run_spec_al && n_direct_ok) {
           let n_sp = textureLoad(t_raw_spec, np, 0);
           let n_sp_bad = dn_finite(n_sp.a) && n_sp.a < DN_SPEC_INVALID_BELOW;
-          if (dn_finite3(n_sp.rgb) && n_direct_ok && !n_sp_bad) {
+          if (dn_finite3(n_sp.rgb) && !n_sp_bad) {
             let nsl = max(dot(n_sp.rgb, DN_LUMA), 0.0);
             sum_s = sum_s + nsl;
             sum_s2 = sum_s2 + nsl * nsl;
@@ -691,10 +749,12 @@ fn fs_dn_accumulate(@builtin(position) frag: vec4<f32>) -> DnAccumOut {
       let ls = max(dot(hs.rgb, DN_LUMA), 0.0);
       let mu_s = sum_s / n_s;
       let sd_s = sqrt(max(sum_s2 / n_s - mu_s * mu_s, 0.0));
-      let fired_s = abs(ls - mu_s) > dn.spec.w * sd_s + DN_ANTILAG_REL * max(mu_s, ls);
+      let fired_s = abs(ls - mu_s) > dn.spec.w * sd_s + DN_SPEC_ANTILAG_REL * max(mu_s, ls);
       if (fired_s) {
         hist_len_s = min(hist_len_s, dn.hist.w);
-        if (max(ls, mu_s) > DN_ANTILAG_RESET_RATIO * min(ls, mu_s)) {
+        // Only hard-reset specular history when the neighbourhood is spatially coherent and non-empty
+        // (avoids single-frame history wipes on bimodal 1-spp rough VNDF reflections).
+        if (max(ls, mu_s) > DN_ANTILAG_RESET_RATIO * min(ls, mu_s) && mu_s >= 0.05 * ls && sd_s <= 0.25 * mu_s) {
           hist_len_s = 0.0;
         }
       }
@@ -773,269 +833,6 @@ fn fs_dn_accumulate(@builtin(position) frag: vec4<f32>) -> DnAccumOut {
   return out;
 }
 
-struct DnAtrousResult {
-  diff: vec4<f32>,
-  spec: vec4<f32>,
-  var_lv: vec2<f32>,
-  feedback: vec4<f32>,
-}
-
-fn dn_atrous_core(ip: vec2<i32>) -> DnAtrousResult {
-  var res: DnAtrousResult;
-  res.diff = vec4<f32>(0.0, 0.0, 0.0, -1.0);
-  res.spec = vec4<f32>(0.0);
-  res.var_lv = vec2<f32>(0.0);
-  res.feedback = vec4<f32>(0.0);
-
-  let kp = textureLoad(t_key, ip, 0);
-  if ((kp.w & 1u) == 0u) {
-    return res;
-  }
-
-  let step = i32(dn_pass.step.x);
-  let first = dn_pass.step.y == 0u;
-  let cur_w = i32(dn.sizes.x);
-  let cur_h = i32(dn.sizes.y);
-
-  let np = dn_unpack_oct8(kp.x);
-  let nsp = dn_unpack_oct8(kp.y);
-  let tp = dn_unpack_f16(kp.z);
-  let vmp = (kp.w & 2u) != 0u;
-  let rp = f32((kp.w >> 8u) & 255u) / 255.0;
-  let xp = dn_frame.cam_pos_tan.xyz + dn_primary_dir(vec2<f32>(ip) + vec2<f32>(0.5)) * tp;
-  let fp = dn_footprint(tp);
-
-  let in_d_p = textureLoad(t_in_diff, ip, 0);
-  let dp = in_d_p.rgb;
-  let lenp = in_d_p.a;
-  let lp = dot(dp, DN_LUMA);
-  let sp_in = textureLoad(t_in_spec, ip, 0);
-  let lsp = dot(sp_in.rgb, DN_LUMA);
-  let spec_min_r = dn.filter2.x;
-  let filter_spec = rp >= spec_min_r && f32(step) <= dn_spec_max_step(rp);
-
-  var mp = vec4<f32>(0.0, 0.0, -1.0, 0.0);
-  var vp = in_d_p.a;
-  var var_p = vec2<f32>(0.0);
-  if (first) {
-    mp = textureLoad(t_moments, ip, 0);
-    vp = mp.z;
-  } else {
-    var_p = textureLoad(t_in_var, ip, 0).xy;
-  }
-
-  var t_valid: array<bool, 9>;
-  var t_geom_w: array<f32, 9>;
-  var t_diff: array<vec3<f32>, 9>;
-  var t_luma: array<f32, 9>;
-  var t_vis: array<f32, 9>;
-  var t_var_l: array<f32, 9>;
-  var t_var_v: array<f32, 9>;
-  var t_short: array<bool, 9>;
-
-  let plane_denom = dn.filter1.w * fp * f32(step) + 1.0e-4;
-  var any_short = false;
-  var sum_gw = 0.0;
-  var sum_gw_v = 0.0;
-  var sum_gl = 0.0;
-  var sum_gl2 = 0.0;
-  var sum_gv = 0.0;
-  var sum_gv2 = 0.0;
-  var sum_s_delta = vec3<f32>(0.0);
-  var sum_ws = 0.0;
-
-  for (var oy: i32 = -1; oy <= 1; oy = oy + 1) {
-    let hy = select(0.25, 0.5, (oy == 0));
-    for (var ox: i32 = -1; ox <= 1; ox = ox + 1) {
-      let idx = u32((oy + 1) * 3 + (ox + 1));
-      t_valid[idx] = false;
-      t_short[idx] = false;
-
-      let q = ip + vec2<i32>(ox * step, oy * step);
-      if (q.x < 0 || q.y < 0 || q.x >= cur_w || q.y >= cur_h) {
-        continue;
-      }
-
-      let is_center = idx == 4u;
-      var kq = kp;
-      if (!is_center) {
-        kq = textureLoad(t_key, q, 0);
-      }
-      if ((kq.w & 1u) == 0u || ((kq.w & 2u) != 0u) != vmp) {
-        continue;
-      }
-
-      let hx = select(0.25, 0.5, (ox == 0));
-      let h = hx * hy;
-      var w_plane = 1.0;
-      var w_n = 1.0;
-      if (!is_center) {
-        let nq = dn_unpack_oct8(kq.x);
-        let nsq = dn_unpack_oct8(kq.y);
-        let tq = dn_unpack_f16(kq.z);
-        let xq = dn_frame.cam_pos_tan.xyz + dn_primary_dir(vec2<f32>(q) + vec2<f32>(0.5)) * tq;
-        w_plane = exp(-abs(dot(xq - xp, np)) / plane_denom);
-        let dg = max(dot(nq, np), 0.0);
-        let ds = max(dot(nsq, nsp), 0.0);
-        let wg = select(0.0, pow(dg, dn.filter1.y), (dg > 0.0));
-        let ws_n = select(0.0, pow(ds, dn.filter1.z), (ds > 0.0));
-        w_n = wg * ws_n;
-      }
-
-      let gw = h * w_plane * w_n;
-      t_valid[idx] = true;
-      t_geom_w[idx] = gw;
-
-      if (filter_spec) {
-        let rq = f32((kq.w >> 8u) & 255u) / 255.0;
-        if (rq >= spec_min_r) {
-          var sq = sp_in.rgb;
-          if (!is_center) {
-            sq = textureLoad(t_in_spec, q, 0).rgb;
-          }
-          let lsq = dot(sq, DN_LUMA);
-          let w_r = exp(-abs(rq - rp) / DN_SPEC_ROUGH_SIGMA);
-          let w_ls = exp(-abs(lsq - lsp) / (dn.filter2.z * max(max(lsq, lsp), 1.0e-4)));
-          let ws = gw * w_r * w_ls;
-          sum_s_delta = sum_s_delta + ws * (sq - sp_in.rgb);
-          sum_ws = sum_ws + ws;
-        }
-      }
-
-      var dq_raw = in_d_p;
-      if (!is_center) {
-        dq_raw = textureLoad(t_in_diff, q, 0);
-      }
-      let lq = dot(dq_raw.rgb, DN_LUMA);
-      t_diff[idx] = dq_raw.rgb;
-      t_luma[idx] = lq;
-
-      if (first) {
-        var mq = mp;
-        if (!is_center) {
-          mq = textureLoad(t_moments, q, 0);
-        }
-        t_vis[idx] = mq.z;
-        if (dq_raw.a >= dn.filter2.w) {
-          // Subtract the f16 (10-bit mantissa) cancellation bound for E[L^2] - E[L]^2 so
-          // zero-noise surfaces do not get a ~3% spurious standard deviation from f16 rounding.
-          let f16_floor_l = 2.0e-3 * mq.x * mq.x;
-          let f16_floor_v = 2.0e-3 * mq.z * mq.z;
-          t_var_l[idx] = max(mq.y - mq.x * mq.x - f16_floor_l, 0.0);
-          t_var_v[idx] = select(0.0, max(mq.w - mq.z * mq.z - f16_floor_v, 0.0), (mq.z >= 0.0));
-        } else {
-          t_short[idx] = true;
-          t_var_l[idx] = 0.0;
-          t_var_v[idx] = 0.0;
-          any_short = true;
-        }
-        sum_gw = sum_gw + gw;
-        sum_gl = sum_gl + gw * lq;
-        sum_gl2 = sum_gl2 + gw * lq * lq;
-        if (mq.z >= 0.0) {
-          sum_gw_v = sum_gw_v + gw;
-          sum_gv = sum_gv + gw * mq.z;
-          sum_gv2 = sum_gv2 + gw * mq.z * mq.z;
-        }
-      } else {
-        t_vis[idx] = dq_raw.a;
-        var vq = var_p;
-        if (!is_center) {
-          vq = textureLoad(t_in_var, q, 0).xy;
-        }
-        t_var_l[idx] = max(vq.x, 0.0);
-        t_var_v[idx] = max(vq.y, 0.0);
-      }
-    }
-  }
-
-  var stop_var_l = t_var_l[4];
-  var stop_var_v = t_var_v[4];
-  if (first) {
-    if (any_short) {
-      let inv_gw = 1.0 / max(sum_gw, 1.0e-6);
-      let mean_l = sum_gl * inv_gw;
-      let boost = max(dn.filter2.w / max(lenp, 1.0), 1.0);
-      let sp_var_l = max(sum_gl2 * inv_gw - mean_l * mean_l, 0.0) * boost;
-      var sp_var_v = 0.0;
-      if (sum_gw_v > 0.0) {
-        let inv_gw_v = 1.0 / sum_gw_v;
-        let mean_v = sum_gv * inv_gw_v;
-        sp_var_v = max(sum_gv2 * inv_gw_v - mean_v * mean_v, 0.0) * boost;
-      }
-      for (var i: u32 = 0u; i < 9u; i = i + 1u) {
-        if (t_valid[i] && t_short[i]) {
-          t_var_l[i] = sp_var_l;
-          t_var_v[i] = sp_var_v;
-        }
-      }
-    }
-
-    var pf_l = 0.0;
-    var pf_v = 0.0;
-    for (var i: u32 = 0u; i < 9u; i = i + 1u) {
-      if (!t_valid[i]) {
-        continue;
-      }
-      let gw = t_geom_w[i];
-      pf_l = pf_l + gw * t_var_l[i];
-      if (t_vis[i] >= 0.0) {
-        pf_v = pf_v + gw * t_var_v[i];
-      }
-    }
-    stop_var_l = pf_l / max(sum_gw, 1.0e-6);
-    stop_var_v = select(0.0, pf_v / max(sum_gw_v, 1.0e-6), (sum_gw_v > 0.0));
-  }
-
-  let sl = dn.filter1.x * sqrt(max(stop_var_l, 0.0)) + 1.0e-6;
-  let sv = dn.filter2.y * sqrt(max(stop_var_v, 0.0)) + 1.0e-4;
-
-  var sum_d_delta = vec3<f32>(0.0);
-  var sum_wd = 0.0;
-  var sum_wd2_v = 0.0;
-  var sum_v = 0.0;
-  var sum_wv = 0.0;
-  var sum_wv2_v = 0.0;
-  let vp_known = vp >= 0.0;
-
-  for (var i: u32 = 0u; i < 9u; i = i + 1u) {
-    if (!t_valid[i]) {
-      continue;
-    }
-    let gw = t_geom_w[i];
-    let wd = gw * exp(-abs(t_luma[i] - lp) / sl);
-    sum_d_delta = sum_d_delta + wd * (t_diff[i] - dp);
-    sum_wd = sum_wd + wd;
-    sum_wd2_v = sum_wd2_v + wd * wd * t_var_l[i];
-
-    let vq = t_vis[i];
-    if (vq >= 0.0) {
-      let wv_stop = select(1.0, exp(-abs(vq - vp) / sv), vp_known);
-      let wv = gw * wv_stop;
-      sum_v = sum_v + wv * select(vq, vq - vp, vp_known);
-      sum_wv = sum_wv + wv;
-      sum_wv2_v = sum_wv2_v + wv * wv * t_var_v[i];
-    }
-  }
-
-  let out_d_rgb = clamp(dp + sum_d_delta / max(sum_wd, 1.0e-6), vec3<f32>(0.0), vec3<f32>(DN_F16_MAX));
-  let v_filtered = select(sum_v / max(sum_wv, 1.0e-6), vp + sum_v / max(sum_wv, 1.0e-6), vp_known);
-  let out_d_a = select(clamp(v_filtered, 0.0, 1.0), -1.0, (sum_wv <= 0.0));
-  let out_var_l = min(sum_wd2_v / max(sum_wd * sum_wd, 1.0e-12), DN_F16_MAX);
-  let out_var_v = select(min(sum_wv2_v / max(sum_wv * sum_wv, 1.0e-12), DN_F16_MAX), 0.0, (sum_wv <= 0.0));
-
-  res.diff = vec4<f32>(out_d_rgb, out_d_a);
-  if (filter_spec) {
-    let out_s_rgb = clamp(sp_in.rgb + sum_s_delta / max(sum_ws, 1.0e-6), vec3<f32>(0.0), vec3<f32>(DN_F16_MAX));
-    res.spec = vec4<f32>(out_s_rgb, sp_in.a);
-  } else {
-    res.spec = sp_in;
-  }
-  res.var_lv = vec2<f32>(out_var_l, out_var_v);
-  res.feedback = vec4<f32>(out_d_rgb, lenp);
-  return res;
-}
-
 struct DnAtrousOut {
   @location(0) diff: vec4<f32>,
   @location(1) spec: vec4<f32>,
@@ -1049,23 +846,416 @@ struct DnAtrousFirstOut {
   @location(3) feedback: vec4<f32>,
 }
 
+// Iteration 0 a-trous pass: extracts f16-cancellation-safe variance from temporal moments,
+// fills short-history pixels from spatial variance, pre-filters stop variance across the 3x3
+// geometric footprint, filters diffuse/visibility/rough-specular, and emits history feedback.
 @fragment
 fn fs_dn_atrous_first(@builtin(position) frag: vec4<f32>) -> DnAtrousFirstOut {
-  let r = dn_atrous_core(vec2<i32>(frag.xy));
+  let ip = vec2<i32>(frag.xy);
   var o: DnAtrousFirstOut;
-  o.diff = r.diff;
-  o.spec = r.spec;
-  o.var_lv = r.var_lv;
-  o.feedback = r.feedback;
+  o.diff = vec4<f32>(0.0, 0.0, 0.0, -1.0);
+  o.spec = vec4<f32>(0.0);
+  o.var_lv = vec2<f32>(0.0);
+  o.feedback = vec4<f32>(0.0);
+
+  let kp = textureLoad(t_key, ip, 0);
+  if ((kp.w & 1u) == 0u) {
+    return o;
+  }
+
+  let step = i32(dn_pass.step.x);
+  let cur_w = i32(dn.sizes.x);
+  let cur_h = i32(dn.sizes.y);
+
+  let inv_sz = vec2<f32>(1.0 / max(dn_frame.res_info.x, 1.0), 1.0 / max(dn_frame.res_info.y, 1.0));
+  let cam_fwd = dn_frame.cam_fwd_aspect.xyz;
+  let cam_r_s = dn_frame.cam_right_jx.xyz * (dn_frame.cam_fwd_aspect.w * dn_frame.cam_pos_tan.w);
+  let cam_u_s = dn_frame.cam_up_jy.xyz * dn_frame.cam_pos_tan.w;
+  let jit = vec2<f32>(dn_frame.cam_right_jx.w, dn_frame.cam_up_jy.w);
+
+  let np = dn_unpack_oct8(kp.x);
+  let nsp = dn_unpack_oct8(kp.y);
+  let tp = dn_unpack_f16(kp.z);
+  let vmp = (kp.w & 2u) != 0u;
+  let rp = f32((kp.w >> 8u) & 255u) / 255.0;
+  let dir_p = dn_primary_dir_fast(vec2<f32>(ip) + vec2<f32>(0.5), inv_sz, cam_fwd, cam_r_s, cam_u_s, jit);
+  let dp_dot_np = dot(dir_p, np) * tp;
+  let fp = dn_footprint(tp);
+  let inv_plane_ln2 = DN_LOG2_E / (dn.filter1.w * fp * f32(step) + 1.0e-4);
+
+  let in_d_p = textureLoad(t_in_diff, ip, 0);
+  let dp = in_d_p.rgb;
+  let lenp = in_d_p.a;
+  let lp = dot(dp, DN_LUMA);
+  let sp_in = textureLoad(t_in_spec, ip, 0);
+  let lsp = dot(sp_in.rgb, DN_LUMA);
+  let spec_min_r = dn.filter2.x;
+  let filter_spec = rp >= spec_min_r && f32(step) <= dn_spec_max_step(rp);
+
+  let mp = textureLoad(t_moments, ip, 0);
+  let vp = mp.z;
+
+  // Store the 8 neighbour geometric weights in two vec4 registers (zero local arrays).
+  var gw0 = vec4<f32>(0.0);
+  var gw1 = vec4<f32>(0.0);
+
+  let h_c = 0.25;
+  let c_short = lenp < dn.filter2.w;
+  var c_vl = 0.0;
+  var c_vv = 0.0;
+  if (!c_short) {
+    let f16_floor_l = 2.0e-3 * mp.x * mp.x;
+    let f16_floor_v = 2.0e-3 * mp.z * mp.z;
+    c_vl = max(mp.y - mp.x * mp.x - f16_floor_l, 0.0);
+    c_vv = select(0.0, max(mp.w - mp.z * mp.z - f16_floor_v, 0.0), (vp >= 0.0));
+  }
+
+  var pf_l_long = select(h_c * c_vl, 0.0, c_short);
+  var pf_v_long = select(select(0.0, h_c * c_vv, (vp >= 0.0)), 0.0, c_short);
+  var sum_gw_short = select(0.0, h_c, c_short);
+  var sum_gw_v_short = select(0.0, select(0.0, h_c, (vp >= 0.0)), c_short);
+  var any_short = c_short;
+
+  var sum_gw = h_c;
+  var sum_gl = h_c * lp;
+  var sum_gl2 = h_c * lp * lp;
+  var sum_gw_v = select(0.0, h_c, (vp >= 0.0));
+  var sum_gv = select(0.0, h_c * vp, (vp >= 0.0));
+  var sum_gv2 = select(0.0, h_c * vp * vp, (vp >= 0.0));
+  var sum_s_delta = vec3<f32>(0.0);
+  var sum_ws = h_c;
+
+  for (var oy: i32 = -1; oy <= 1; oy = oy + 1) {
+    let hy = select(0.25, 0.5, (oy == 0));
+    for (var ox: i32 = -1; ox <= 1; ox = ox + 1) {
+      if (ox == 0 && oy == 0) {
+        continue;
+      }
+      let q = ip + vec2<i32>(ox * step, oy * step);
+      if (q.x < 0 || q.y < 0 || q.x >= cur_w || q.y >= cur_h) {
+        continue;
+      }
+
+      let kq = textureLoad(t_key, q, 0);
+      if ((kq.w & 1u) == 0u || ((kq.w & 2u) != 0u) != vmp) {
+        continue;
+      }
+
+      let nq = dn_unpack_oct8(kq.x);
+      let nsq = dn_unpack_oct8(kq.y);
+      let dg = dot(nq, np);
+      let ds = dot(nsq, nsp);
+      if (dg <= 0.0 || ds <= 0.0) {
+        continue;
+      }
+
+      let tq = dn_unpack_f16(kq.z);
+      let dq = dn_primary_dir_fast(vec2<f32>(q) + vec2<f32>(0.5), inv_sz, cam_fwd, cam_r_s, cam_u_s, jit);
+      let plane_dist = abs(dot(dq, np) * tq - dp_dot_np);
+      let geom_log2 = -plane_dist * inv_plane_ln2 + log2(dg) * dn.filter1.y + log2(ds) * dn.filter1.z;
+      if (geom_log2 < -24.0) {
+        continue;
+      }
+
+      let hx = select(0.25, 0.5, (ox == 0));
+      let gw = hx * hy * exp2(geom_log2);
+      let idx = u32((oy + 1) * 3 + (ox + 1));
+      let s_idx = select(idx, idx - 1u, idx > 4u);
+      switch s_idx {
+        case 0u: { gw0.x = gw; }
+        case 1u: { gw0.y = gw; }
+        case 2u: { gw0.z = gw; }
+        case 3u: { gw0.w = gw; }
+        case 4u: { gw1.x = gw; }
+        case 5u: { gw1.y = gw; }
+        case 6u: { gw1.z = gw; }
+        default: { gw1.w = gw; }
+      }
+
+      if (filter_spec) {
+        let rq = f32((kq.w >> 8u) & 255u) / 255.0;
+        if (rq >= spec_min_r) {
+          let sq = textureLoad(t_in_spec, q, 0).rgb;
+          let lsq = dot(sq, DN_LUMA);
+          let w_r = exp(-abs(rq - rp) / DN_SPEC_ROUGH_SIGMA);
+          let w_ls = exp(-abs(lsq - lsp) / (dn.filter2.z * max(max(lsq, lsp), 1.0e-4)));
+          let ws = gw * w_r * w_ls;
+          sum_s_delta = sum_s_delta + ws * (sq - sp_in.rgb);
+          sum_ws = sum_ws + ws;
+        }
+      }
+
+      let dq_raw = textureLoad(t_in_diff, q, 0);
+      let mq = textureLoad(t_moments, q, 0);
+      let lq = dot(dq_raw.rgb, DN_LUMA);
+      let q_vis = mq.z >= 0.0;
+
+      if (dq_raw.a >= dn.filter2.w) {
+        let f16_floor_l = 2.0e-3 * mq.x * mq.x;
+        let f16_floor_v = 2.0e-3 * mq.z * mq.z;
+        let vl = max(mq.y - mq.x * mq.x - f16_floor_l, 0.0);
+        pf_l_long = pf_l_long + gw * vl;
+        if (q_vis) {
+          let vv = max(mq.w - mq.z * mq.z - f16_floor_v, 0.0);
+          pf_v_long = pf_v_long + gw * vv;
+        }
+      } else {
+        any_short = true;
+        sum_gw_short = sum_gw_short + gw;
+        if (q_vis) {
+          sum_gw_v_short = sum_gw_v_short + gw;
+        }
+      }
+
+      sum_gw = sum_gw + gw;
+      sum_gl = sum_gl + gw * lq;
+      sum_gl2 = sum_gl2 + gw * lq * lq;
+      if (q_vis) {
+        sum_gw_v = sum_gw_v + gw;
+        sum_gv = sum_gv + gw * mq.z;
+        sum_gv2 = sum_gv2 + gw * mq.z * mq.z;
+      }
+    }
+  }
+
+  var sp_var_l = 0.0;
+  var sp_var_v = 0.0;
+  if (any_short) {
+    let inv_gw = 1.0 / max(sum_gw, 1.0e-6);
+    let mean_l = sum_gl * inv_gw;
+    let boost = max(dn.filter2.w / max(lenp, 1.0), 1.0);
+    sp_var_l = max(sum_gl2 * inv_gw - mean_l * mean_l, 0.0) * boost;
+    if (sum_gw_v > 0.0) {
+      let inv_gw_v = 1.0 / sum_gw_v;
+      let mean_v = sum_gv * inv_gw_v;
+      sp_var_v = max(sum_gv2 * inv_gw_v - mean_v * mean_v, 0.0) * boost;
+    }
+  }
+
+  let stop_var_l = (pf_l_long + sum_gw_short * sp_var_l) / max(sum_gw, 1.0e-6);
+  let stop_var_v = select(0.0, (pf_v_long + sum_gw_v_short * sp_var_v) / max(sum_gw_v, 1.0e-6), (sum_gw_v > 0.0));
+
+  let sl = dn.filter1.x * sqrt(max(stop_var_l, 0.0)) + 1.0e-6;
+  let sv = dn.filter2.y * sqrt(max(stop_var_v, 0.0)) + 1.0e-4;
+
+  let vp_known = vp >= 0.0;
+  let c_var_l = select(c_vl, sp_var_l, c_short);
+  let c_var_v = select(c_vv, sp_var_v, c_short);
+  var sum_d_delta = vec3<f32>(0.0);
+  var sum_wd = h_c;
+  var sum_wd2_v = h_c * h_c * c_var_l;
+  var sum_v = 0.0;
+  var sum_wv = select(0.0, h_c, vp_known);
+  var sum_wv2_v = select(0.0, h_c * h_c * c_var_v, vp_known);
+
+  for (var oy: i32 = -1; oy <= 1; oy = oy + 1) {
+    for (var ox: i32 = -1; ox <= 1; ox = ox + 1) {
+      if (ox == 0 && oy == 0) {
+        continue;
+      }
+      let idx = u32((oy + 1) * 3 + (ox + 1));
+      let s_idx = select(idx, idx - 1u, idx > 4u);
+      var gw = 0.0;
+      switch s_idx {
+        case 0u: { gw = gw0.x; }
+        case 1u: { gw = gw0.y; }
+        case 2u: { gw = gw0.z; }
+        case 3u: { gw = gw0.w; }
+        case 4u: { gw = gw1.x; }
+        case 5u: { gw = gw1.y; }
+        case 6u: { gw = gw1.z; }
+        default: { gw = gw1.w; }
+      }
+      if (gw <= 0.0) {
+        continue;
+      }
+
+      let q = ip + vec2<i32>(ox * step, oy * step);
+      let dq_raw = textureLoad(t_in_diff, q, 0);
+      let mq = textureLoad(t_moments, q, 0);
+      var vl = sp_var_l;
+      var vv = sp_var_v;
+      if (dq_raw.a >= dn.filter2.w) {
+        let f16_floor_l = 2.0e-3 * mq.x * mq.x;
+        let f16_floor_v = 2.0e-3 * mq.z * mq.z;
+        vl = max(mq.y - mq.x * mq.x - f16_floor_l, 0.0);
+        vv = select(0.0, max(mq.w - mq.z * mq.z - f16_floor_v, 0.0), (mq.z >= 0.0));
+      }
+
+      let lq = dot(dq_raw.rgb, DN_LUMA);
+      let wd = gw * exp(-abs(lq - lp) / sl);
+      sum_d_delta = sum_d_delta + wd * (dq_raw.rgb - dp);
+      sum_wd = sum_wd + wd;
+      sum_wd2_v = sum_wd2_v + wd * wd * vl;
+
+      let vq = mq.z;
+      if (vq >= 0.0) {
+        let wv_stop = select(1.0, exp(-abs(vq - vp) / sv), vp_known);
+        let wv = gw * wv_stop;
+        sum_v = sum_v + wv * select(vq, vq - vp, vp_known);
+        sum_wv = sum_wv + wv;
+        sum_wv2_v = sum_wv2_v + wv * wv * vv;
+      }
+    }
+  }
+
+  let out_d_rgb = clamp(dp + sum_d_delta / max(sum_wd, 1.0e-6), vec3<f32>(0.0), vec3<f32>(DN_F16_MAX));
+  let v_filtered = select(sum_v / max(sum_wv, 1.0e-6), vp + sum_v / max(sum_wv, 1.0e-6), vp_known);
+  let out_d_a = select(clamp(v_filtered, 0.0, 1.0), -1.0, (sum_wv <= 0.0));
+  let out_var_l = min(sum_wd2_v / max(sum_wd * sum_wd, 1.0e-12), DN_F16_MAX);
+  let out_var_v = select(min(sum_wv2_v / max(sum_wv * sum_wv, 1.0e-12), DN_F16_MAX), 0.0, (sum_wv <= 0.0));
+
+  o.diff = vec4<f32>(out_d_rgb, out_d_a);
+  if (filter_spec) {
+    let out_s_rgb = clamp(sp_in.rgb + sum_s_delta / max(sum_ws, 1.0e-6), vec3<f32>(0.0), vec3<f32>(DN_F16_MAX));
+    o.spec = vec4<f32>(out_s_rgb, sp_in.a);
+  } else {
+    o.spec = sp_in;
+  }
+  o.var_lv = vec2<f32>(out_var_l, out_var_v);
+  o.feedback = vec4<f32>(out_d_rgb, lenp);
   return o;
 }
 
+// Subsequent a-trous passes (step 2, 4): variance stop comes directly from `t_in_var[ip]`,
+// so the entire 3x3 filter streams in one pass with zero local private arrays.
 @fragment
 fn fs_dn_atrous(@builtin(position) frag: vec4<f32>) -> DnAtrousOut {
-  let r = dn_atrous_core(vec2<i32>(frag.xy));
+  let ip = vec2<i32>(frag.xy);
   var o: DnAtrousOut;
-  o.diff = r.diff;
-  o.spec = r.spec;
-  o.var_lv = r.var_lv;
+  o.diff = vec4<f32>(0.0, 0.0, 0.0, -1.0);
+  o.spec = vec4<f32>(0.0);
+  o.var_lv = vec2<f32>(0.0);
+
+  let kp = textureLoad(t_key, ip, 0);
+  if ((kp.w & 1u) == 0u) {
+    return o;
+  }
+
+  let step = i32(dn_pass.step.x);
+  let cur_w = i32(dn.sizes.x);
+  let cur_h = i32(dn.sizes.y);
+
+  let inv_sz = vec2<f32>(1.0 / max(dn_frame.res_info.x, 1.0), 1.0 / max(dn_frame.res_info.y, 1.0));
+  let cam_fwd = dn_frame.cam_fwd_aspect.xyz;
+  let cam_r_s = dn_frame.cam_right_jx.xyz * (dn_frame.cam_fwd_aspect.w * dn_frame.cam_pos_tan.w);
+  let cam_u_s = dn_frame.cam_up_jy.xyz * dn_frame.cam_pos_tan.w;
+  let jit = vec2<f32>(dn_frame.cam_right_jx.w, dn_frame.cam_up_jy.w);
+
+  let np = dn_unpack_oct8(kp.x);
+  let nsp = dn_unpack_oct8(kp.y);
+  let tp = dn_unpack_f16(kp.z);
+  let vmp = (kp.w & 2u) != 0u;
+  let rp = f32((kp.w >> 8u) & 255u) / 255.0;
+  let dir_p = dn_primary_dir_fast(vec2<f32>(ip) + vec2<f32>(0.5), inv_sz, cam_fwd, cam_r_s, cam_u_s, jit);
+  let dp_dot_np = dot(dir_p, np) * tp;
+  let fp = dn_footprint(tp);
+  let inv_plane_ln2 = DN_LOG2_E / (dn.filter1.w * fp * f32(step) + 1.0e-4);
+
+  let in_d_p = textureLoad(t_in_diff, ip, 0);
+  let dp = in_d_p.rgb;
+  let vp = in_d_p.a;
+  let vp_known = vp >= 0.0;
+  let lp = dot(dp, DN_LUMA);
+  let sp_in = textureLoad(t_in_spec, ip, 0);
+  let lsp = dot(sp_in.rgb, DN_LUMA);
+  let spec_min_r = dn.filter2.x;
+  let filter_spec = rp >= spec_min_r && f32(step) <= dn_spec_max_step(rp);
+
+  let var_p = max(textureLoad(t_in_var, ip, 0).xy, vec2<f32>(0.0));
+  let sl = dn.filter1.x * sqrt(var_p.x) + 1.0e-6;
+  let sv = dn.filter2.y * sqrt(var_p.y) + 1.0e-4;
+
+  let h_c = 0.25;
+  var sum_d_delta = vec3<f32>(0.0);
+  var sum_wd = h_c;
+  var sum_wd2_v = h_c * h_c * var_p.x;
+  var sum_v = 0.0;
+  var sum_wv = select(0.0, h_c, vp_known);
+  var sum_wv2_v = select(0.0, h_c * h_c * var_p.y, vp_known);
+  var sum_s_delta = vec3<f32>(0.0);
+  var sum_ws = h_c;
+
+  for (var oy: i32 = -1; oy <= 1; oy = oy + 1) {
+    let hy = select(0.25, 0.5, (oy == 0));
+    for (var ox: i32 = -1; ox <= 1; ox = ox + 1) {
+      if (ox == 0 && oy == 0) {
+        continue;
+      }
+      let q = ip + vec2<i32>(ox * step, oy * step);
+      if (q.x < 0 || q.y < 0 || q.x >= cur_w || q.y >= cur_h) {
+        continue;
+      }
+
+      let kq = textureLoad(t_key, q, 0);
+      if ((kq.w & 1u) == 0u || ((kq.w & 2u) != 0u) != vmp) {
+        continue;
+      }
+
+      let nq = dn_unpack_oct8(kq.x);
+      let nsq = dn_unpack_oct8(kq.y);
+      let dg = dot(nq, np);
+      let ds = dot(nsq, nsp);
+      if (dg <= 0.0 || ds <= 0.0) {
+        continue;
+      }
+
+      let tq = dn_unpack_f16(kq.z);
+      let dq = dn_primary_dir_fast(vec2<f32>(q) + vec2<f32>(0.5), inv_sz, cam_fwd, cam_r_s, cam_u_s, jit);
+      let plane_dist = abs(dot(dq, np) * tq - dp_dot_np);
+      let geom_log2 = -plane_dist * inv_plane_ln2 + log2(dg) * dn.filter1.y + log2(ds) * dn.filter1.z;
+      if (geom_log2 < -24.0) {
+        continue;
+      }
+
+      let hx = select(0.25, 0.5, (ox == 0));
+      let gw = hx * hy * exp2(geom_log2);
+
+      if (filter_spec) {
+        let rq = f32((kq.w >> 8u) & 255u) / 255.0;
+        if (rq >= spec_min_r) {
+          let sq = textureLoad(t_in_spec, q, 0).rgb;
+          let lsq = dot(sq, DN_LUMA);
+          let w_r = exp(-abs(rq - rp) / DN_SPEC_ROUGH_SIGMA);
+          let w_ls = exp(-abs(lsq - lsp) / (dn.filter2.z * max(max(lsq, lsp), 1.0e-4)));
+          let ws = gw * w_r * w_ls;
+          sum_s_delta = sum_s_delta + ws * (sq - sp_in.rgb);
+          sum_ws = sum_ws + ws;
+        }
+      }
+
+      let dq_raw = textureLoad(t_in_diff, q, 0);
+      let vq_var = max(textureLoad(t_in_var, q, 0).xy, vec2<f32>(0.0));
+      let lq = dot(dq_raw.rgb, DN_LUMA);
+      let wd = gw * exp(-abs(lq - lp) / sl);
+      sum_d_delta = sum_d_delta + wd * (dq_raw.rgb - dp);
+      sum_wd = sum_wd + wd;
+      sum_wd2_v = sum_wd2_v + wd * wd * vq_var.x;
+
+      let vq = dq_raw.a;
+      if (vq >= 0.0) {
+        let wv_stop = select(1.0, exp(-abs(vq - vp) / sv), vp_known);
+        let wv = gw * wv_stop;
+        sum_v = sum_v + wv * select(vq, vq - vp, vp_known);
+        sum_wv = sum_wv + wv;
+        sum_wv2_v = sum_wv2_v + wv * wv * vq_var.y;
+      }
+    }
+  }
+
+  let out_d_rgb = clamp(dp + sum_d_delta / max(sum_wd, 1.0e-6), vec3<f32>(0.0), vec3<f32>(DN_F16_MAX));
+  let v_filtered = select(sum_v / max(sum_wv, 1.0e-6), vp + sum_v / max(sum_wv, 1.0e-6), vp_known);
+  let out_d_a = select(clamp(v_filtered, 0.0, 1.0), -1.0, (sum_wv <= 0.0));
+  let out_var_l = min(sum_wd2_v / max(sum_wd * sum_wd, 1.0e-12), DN_F16_MAX);
+  let out_var_v = select(min(sum_wv2_v / max(sum_wv * sum_wv, 1.0e-12), DN_F16_MAX), 0.0, (sum_wv <= 0.0));
+
+  o.diff = vec4<f32>(out_d_rgb, out_d_a);
+  if (filter_spec) {
+    let out_s_rgb = clamp(sp_in.rgb + sum_s_delta / max(sum_ws, 1.0e-6), vec3<f32>(0.0), vec3<f32>(DN_F16_MAX));
+    o.spec = vec4<f32>(out_s_rgb, sp_in.a);
+  } else {
+    o.spec = sp_in;
+  }
+  o.var_lv = vec2<f32>(out_var_l, out_var_v);
   return o;
 }
