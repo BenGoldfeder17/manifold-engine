@@ -7,11 +7,13 @@
 
 use crate::bvh::{BuiltBvh, GpuMeshTri, MESH_TEX_SIZE, NO_MESH_TEX, build_bvh};
 use crate::math::{
-    MAT4_IDENTITY, Mat4, QUAT_IDENTITY, Quat, cross3, lerp3, mat4_from_trs, mat4_mul, mat4_transform_point, normalize3,
-    oct_encode_snorm16, pack_rgba_f32, pack_rough_emit, pack_tri_material, quat_normalize, quat_slerp, sub3,
+    MAT4_IDENTITY, Mat4, QUAT_IDENTITY, Quat, cross3, dot3, lerp3, mat4_from_trs, mat4_mul, mat4_transform_dir,
+    mat4_transform_point, normalize3, oct_decode_snorm16, oct_encode_snorm16, pack_rgba_f32, pack_rough_emit,
+    pack_tri_material, quat_normalize, quat_slerp, sub3,
 };
 use crate::mesh_texture::{HUGE_MESH_TEX_BYTES, LARGE_MESH_TEX_BYTES, MeshTexClass, mesh_tex_class, mesh_tex_index};
 use crate::opacity_micromap::pack_opacity_micromap;
+use crate::tangents::pack_tri_tangents;
 use crate::tri_material_bits::pack_material_bits;
 use serde::{Deserialize, Serialize};
 use std::f32::consts::{PI, TAU};
@@ -1065,14 +1067,45 @@ impl MeshAsset {
             None => Vec::new(),
         };
 
+        let pack_uv2_w = |n_enc: [u32; 3], t0: [f32; 4], t1: [f32; 4], t2: [f32; 4]| -> f32 {
+            let n0 = oct_decode_snorm16(n_enc[0]);
+            let n1 = oct_decode_snorm16(n_enc[1]);
+            let n2 = oct_decode_snorm16(n_enc[2]);
+            let valid = |n: [f32; 3], t: [f32; 4]| -> bool {
+                if !t.iter().all(|v| v.is_finite()) {
+                    return false;
+                }
+                let tv = [t[0], t[1], t[2]];
+                let nt = dot3(n, tv);
+                let ox = tv[0] - n[0] * nt;
+                let oy = tv[1] - n[1] * nt;
+                let oz = tv[2] - n[2] * nt;
+                (ox * ox + oy * oy + oz * oz) > 1.0e-12
+            };
+            if valid(n0, t0) && valid(n1, t1) && valid(n2, t2) {
+                let sign = if t0[3] + t1[3] + t2[3] >= 0.0 { 1.0_f32 } else { -1.0_f32 };
+                let packed = pack_tri_tangents(
+                    [n0, n1, n2],
+                    [[t0[0], t0[1], t0[2]], [t1[0], t1[1], t1[2]], [t2[0], t2[1], t2[2]]],
+                    sign,
+                );
+                f32::from_bits(packed)
+            } else {
+                0.0
+            }
+        };
+
         let mut out = Vec::with_capacity(self.parts.iter().map(|p| p.tris.len()).sum());
         for (part_idx, part) in self.parts.iter().enumerate() {
+            let has_tangents = !part.surface.tangents.is_empty() && part.surface.tangents.len() == part.vertices.len();
             let part_skin = self.skin.as_ref().and_then(|s| s.parts.get(part_idx)).and_then(Option::as_ref);
             if let Some(ps) = part_skin
                 && let Some(jm) = joint_mats.get(ps.skin)
             {
                 let mut posed_pos: Vec<[f32; 3]> = Vec::with_capacity(part.vertices.len());
                 let mut posed_nrm: Vec<[f32; 3]> = Vec::with_capacity(part.vertices.len());
+                let mut posed_tan: Vec<[f32; 4]> =
+                    if has_tangents { Vec::with_capacity(part.vertices.len()) } else { Vec::new() };
                 for (vi, v) in part.vertices.iter().enumerate() {
                     let js = ps.joints[vi];
                     let ws = ps.weights[vi];
@@ -1092,6 +1125,11 @@ impl MeshAsset {
                     let nmat = normal_matrix(&m);
                     posed_pos.push(map_p(mat4_transform_point(&m, v.pos)));
                     posed_nrm.push(map_p(mat3_mul_vec(&nmat, v.normal)));
+                    if has_tangents {
+                        let t = part.surface.tangents[vi];
+                        let td = map_p(mat4_transform_dir(&m, [t[0], t[1], t[2]]));
+                        posed_tan.push([td[0], td[1], td[2], t[3]]);
+                    }
                 }
                 for (tri_idx, st) in part.tris.iter().enumerate() {
                     let [i0, i1, i2] = st.indices.map(|i| i as usize);
@@ -1113,6 +1151,12 @@ impl MeshAsset {
                             oct_encode_snorm16(face_n)
                         }
                     };
+                    let normals = [vn(posed_nrm[i0]), vn(posed_nrm[i1]), vn(posed_nrm[i2])];
+                    let uv2_w = if has_tangents {
+                        pack_uv2_w(normals, posed_tan[i0], posed_tan[i1], posed_tan[i2])
+                    } else {
+                        0.0
+                    };
                     let tex_layer = self.absolute_layer(st.tex_layer);
                     out.push(GpuMeshTri {
                         v0: p0,
@@ -1121,23 +1165,34 @@ impl MeshAsset {
                         rgba: st.rgba,
                         e2,
                         rough_emit: st.rough_emit,
-                        normals: [vn(posed_nrm[i0]), vn(posed_nrm[i1]), vn(posed_nrm[i2])],
+                        normals,
                         material: pack_tri_material(st.metallic, st.alpha_cutoff)
                             | pack_material_bits(self, part_idx, tri_idx),
                         uv01: [va.uv[0], va.uv[1], vb.uv[0], vb.uv[1]],
-                        uv2: [vc.uv[0], vc.uv[1], 0.0, 0.0],
+                        uv2: [vc.uv[0], vc.uv[1], 0.0, uv2_w],
                     });
                 }
                 continue;
             }
             let m = world_mats.get(part.node_idx).copied().unwrap_or(MAT4_IDENTITY);
             let nmat = normal_matrix(&m);
+            let posed_tan: Vec<[f32; 4]> = if has_tangents {
+                part.surface
+                    .tangents
+                    .iter()
+                    .map(|t| {
+                        let td = map_p(mat4_transform_dir(&m, [t[0], t[1], t[2]]));
+                        [td[0], td[1], td[2], t[3]]
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             for (tri_idx, st) in part.tris.iter().enumerate() {
-                let (Some(va), Some(vb), Some(vc)) = (
-                    part.vertices.get(st.indices[0] as usize),
-                    part.vertices.get(st.indices[1] as usize),
-                    part.vertices.get(st.indices[2] as usize),
-                ) else {
+                let [i0, i1, i2] = st.indices.map(|i| i as usize);
+                let (Some(va), Some(vb), Some(vc)) =
+                    (part.vertices.get(i0), part.vertices.get(i1), part.vertices.get(i2))
+                else {
                     continue;
                 };
                 let p0 = map_p(mat4_transform_point(&m, va.pos));
@@ -1156,6 +1211,9 @@ impl MeshAsset {
                         oct_encode_snorm16(face_n)
                     }
                 };
+                let normals = [vn(va), vn(vb), vn(vc)];
+                let uv2_w =
+                    if has_tangents { pack_uv2_w(normals, posed_tan[i0], posed_tan[i1], posed_tan[i2]) } else { 0.0 };
                 let tex_layer = self.absolute_layer(st.tex_layer);
                 out.push(GpuMeshTri {
                     v0: p0,
@@ -1164,11 +1222,11 @@ impl MeshAsset {
                     rgba: st.rgba,
                     e2,
                     rough_emit: st.rough_emit,
-                    normals: [vn(va), vn(vb), vn(vc)],
+                    normals,
                     material: pack_tri_material(st.metallic, st.alpha_cutoff)
                         | pack_material_bits(self, part_idx, tri_idx),
                     uv01: [va.uv[0], va.uv[1], vb.uv[0], vb.uv[1]],
-                    uv2: [vc.uv[0], vc.uv[1], 0.0, 0.0],
+                    uv2: [vc.uv[0], vc.uv[1], 0.0, uv2_w],
                 });
             }
         }

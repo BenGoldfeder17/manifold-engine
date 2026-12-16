@@ -21,7 +21,8 @@
 //! (smooth shading; a primitive without normals is flat-shaded), texture coordinates (not wrapped,
 //! so tiling survives, with one `KHR_texture_transform` per material baked into the vertex UVs)
 //! and vertex tangents (`TANGENT`, kept where a material keeps a normal map without a rotating or
-//! mirroring UV transform); roughness, metallic, full linear RGB emission (`emissiveFactor` x
+//! mirroring UV transform, otherwise generated with the MikkTSpace-equivalent generator whenever
+//! a normal map and UVs are present); roughness, metallic, full linear RGB emission (`emissiveFactor` x
 //! `KHR_materials_emissive_strength`), `doubleSided` and `alphaMode` (`MASK` cuts out below
 //! `alphaCutoff`, `BLEND` is treated as `MASK` at 0.5) per material; core PBR textures
 //! (`baseColorTexture`, `normalTexture` + `scale`, `metallicRoughnessTexture` and
@@ -1666,6 +1667,13 @@ fn read_surface_attributes(
                 part.surface.tangents = tangents;
             }
         }
+    }
+
+    if material.mesh_material.normal_layer != NO_MESH_TEX
+        && part.surface.tangents.is_empty()
+        && !part.surface.uvs_missing
+    {
+        part.surface.tangents = crate::tangents::generate_part_tangents(part);
     }
 
     Ok(())
