@@ -1372,198 +1372,7 @@ impl PhysicsWorld {
                     let (left, right) = self.bodies.split_at_mut(j);
                     let a = &mut left[i];
                     let b = &mut right[0];
-                    if a.is_debris && b.is_debris {
-                        continue;
-                    }
-                    let inv_sum = a.inv_mass() + b.inv_mass();
-                    // Static hitboxes are always flagged asleep but can be moved by gameplay
-                    // (NPCs, stalkers), so a pair with one of them is never skipped as "both asleep".
-                    let a_kinematic = a.inv_mass() == 0.0;
-                    let b_kinematic = b.inv_mass() == 0.0;
-                    if inv_sum <= 0.0 || (a.sleeping && b.sleeping && !a_kinematic && !b_kinematic) {
-                        continue;
-                    }
-                    if (a.pose.cell as usize) >= world.len() || (b.pose.cell as usize) >= world.len() {
-                        continue;
-                    }
-
-                    // Determine transform `b_to_a` (Identity if same cell, or 1-hop open portal transform!)
-                    let b_to_a: Xf = if a.pose.cell == b.pose.cell {
-                        Xf::IDENTITY
-                    } else if let Some(xf) = direct_portal_xf(world, b.pose.cell, a.pose.cell) {
-                        xf
-                    } else {
-                        continue;
-                    };
-
-                    let b_in_a_xy = b_to_a.point([b.pose.x, b.pose.y]);
-                    let b_in_a_z = b.z + b_to_a.dz;
-                    let ha = a.shape.height();
-                    let hb = b.shape.height();
-
-                    // Vertical overlap test
-                    let z_overlap = (a.z + ha).min(b_in_a_z + hb) - a.z.max(b_in_a_z);
-                    if z_overlap <= 0.0 {
-                        continue;
-                    }
-
-                    // Horizontal circle/box overlap test
-                    let dx = b_in_a_xy[0] - a.pose.x;
-                    let dy = b_in_a_xy[1] - a.pose.y;
-                    let min_d = a.shape.radius_xy() + b.shape.radius_xy();
-                    let d2 = dx * dx + dy * dy;
-                    if d2 >= min_d * min_d {
-                        continue;
-                    }
-
-                    let dist = d2.sqrt().max(1e-4);
-                    let xy_pen = min_d - dist;
-                    let ima = a.inv_mass();
-                    let imb = b.inv_mass();
-                    // A kinematic hitbox pushing sideways into a sleeping body wakes it.
-                    let side_contact = z_overlap >= xy_pen * 0.85 + 0.06;
-                    if (a_kinematic || b_kinematic) && side_contact && xy_pen > 0.005 {
-                        for body in [&mut *a, &mut *b] {
-                            if body.sleeping && body.inv_mass() > 0.0 {
-                                body.wake();
-                                events.push(PhysicsEvent::BodyWoke { body_id: body.id });
-                            }
-                        }
-                    }
-                    let share_a = ima / inv_sum;
-                    let share_b = imb / inv_sum;
-
-                    // Decide whether this is a vertical stacking contact or a side collision!
-                    if z_overlap < xy_pen * 0.85 + 0.06 {
-                        // Vertical 3D Stacking Contact (B rests on A, or A rests on B!)
-                        let b_above = (b_in_a_z + hb * 0.5) >= (a.z + ha * 0.5);
-                        let nz = if b_above { 1.0 } else { -1.0 };
-                        // When the lower body is grounded on the floor/stack, the floor provides infinite upward support!
-                        let eff_ima = if b_above && a.grounded && a.vel[2] <= 0.02 { 0.0 } else { ima };
-                        let eff_imb = if !b_above && b.grounded && b.vel[2] <= 0.02 { 0.0 } else { imb };
-                        let eff_inv_sum = eff_ima + eff_imb;
-                        if eff_inv_sum > 1e-6 {
-                            let z_share_a = eff_ima / eff_inv_sum;
-                            let z_share_b = eff_imb / eff_inv_sum;
-                            let bias = z_overlap;
-                            a.z -= nz * bias * z_share_a;
-                            b.z += nz * bias * z_share_b;
-
-                            let rvz = b.vel[2] - a.vel[2];
-                            let vn = rvz * nz;
-                            if vn < 0.0 {
-                                // Low restitution for stable stacking when impact speed is modest
-                                let e = if -vn < 0.65 { 0.0 } else { a.restitution.min(b.restitution) * 0.55 };
-                                let j_imp = -(1.0 + e) * vn / eff_inv_sum;
-                                a.vel[2] -= nz * j_imp * eff_ima;
-                                b.vel[2] += nz * j_imp * eff_imb;
-
-                                if iter == 0 && -vn > 0.75 {
-                                    if a.sleeping {
-                                        a.wake();
-                                        events.push(PhysicsEvent::BodyWoke { body_id: a.id });
-                                    }
-                                    if b.sleeping {
-                                        b.wake();
-                                        events.push(PhysicsEvent::BodyWoke { body_id: b.id });
-                                    }
-                                    events.push(PhysicsEvent::BodyImpact {
-                                        body_a: a.id,
-                                        body_b: Some(b.id),
-                                        impact_speed: -vn,
-                                        cell: a.pose.cell,
-                                        pos: [a.pose.x, a.pose.y, if b_above { a.z + ha } else { a.z }],
-                                    });
-                                }
-                            }
-
-                            // Transfer tangential resting friction & mark upper body grounded!
-                            if b_above && b.vel[2].abs() < 0.25 {
-                                b.grounded = true;
-                                let b_vel_a = b_to_a.dir([b.vel[0], b.vel[1]]);
-                                let rel_vx = b_vel_a[0] - a.vel[0];
-                                let rel_vy = b_vel_a[1] - a.vel[1];
-                                let fric = 0.28 * a.friction.min(b.friction);
-                                let a_to_b = b_to_a.inverse();
-                                let d_b = a_to_b.dir([rel_vx * fric, rel_vy * fric]);
-                                b.vel[0] -= d_b[0];
-                                b.vel[1] -= d_b[1];
-                            } else if !b_above && a.vel[2].abs() < 0.25 {
-                                a.grounded = true;
-                                let b_vel_a = b_to_a.dir([b.vel[0], b.vel[1]]);
-                                let rel_vx = a.vel[0] - b_vel_a[0];
-                                let rel_vy = a.vel[1] - b_vel_a[1];
-                                let fric = 0.28 * a.friction.min(b.friction);
-                                a.vel[0] -= rel_vx * fric;
-                                a.vel[1] -= rel_vy * fric;
-                            }
-                        }
-                    } else {
-                        // Horizontal elastic impulse + tangential friction + yaw torque (cross-portal aware!)
-                        let nx = dx / dist;
-                        let ny = dy / dist;
-                        let a_to_b = b_to_a.inverse();
-                        let nb = a_to_b.dir([nx, ny]);
-
-                        a.pose.x -= nx * xy_pen * share_a;
-                        a.pose.y -= ny * xy_pen * share_a;
-                        b.pose.x += nb[0] * xy_pen * share_b;
-                        b.pose.y += nb[1] * xy_pen * share_b;
-
-                        let b_vel_a = b_to_a.dir([b.vel[0], b.vel[1]]);
-                        let rvx = b_vel_a[0] - a.vel[0];
-                        let rvy = b_vel_a[1] - a.vel[1];
-                        let vn = rvx * nx + rvy * ny;
-                        if vn < 0.0 {
-                            if -vn > 0.25 {
-                                if a.sleeping {
-                                    a.wake();
-                                    events.push(PhysicsEvent::BodyWoke { body_id: a.id });
-                                }
-                                if b.sleeping {
-                                    b.wake();
-                                    events.push(PhysicsEvent::BodyWoke { body_id: b.id });
-                                }
-                            }
-                            let e = a.restitution.max(b.restitution);
-                            let j_imp = -(1.0 + e) * vn / inv_sum;
-                            a.vel[0] -= nx * j_imp * ima;
-                            a.vel[1] -= ny * j_imp * ima;
-                            b.vel[0] += nb[0] * j_imp * imb;
-                            b.vel[1] += nb[1] * j_imp * imb;
-
-                            // Tangential friction & spin torque
-                            let tx = -ny;
-                            let ty = nx;
-                            let vt = rvx * tx + rvy * ty;
-                            let mu = (a.friction * b.friction).sqrt().clamp(0.05, 0.85);
-                            let jt = (-vt * mu / inv_sum).clamp(-j_imp.abs() * mu, j_imp.abs() * mu);
-                            let tb = a_to_b.dir([tx, ty]);
-                            a.vel[0] -= tx * jt * ima;
-                            a.vel[1] -= ty * jt * ima;
-                            b.vel[0] += tb[0] * jt * imb;
-                            b.vel[1] += tb[1] * jt * imb;
-                            a.ang_vel_yaw += vt * 0.45 * ima.min(1.0);
-                            let m_sign = if b_to_a.mirror { -1.0 } else { 1.0 };
-                            b.ang_vel_yaw -= vt * 0.45 * imb.min(1.0) * m_sign;
-
-                            if iter == 0 && -vn > 0.65 {
-                                events.push(PhysicsEvent::BodyImpact {
-                                    body_a: a.id,
-                                    body_b: Some(b.id),
-                                    impact_speed: -vn,
-                                    cell: a.pose.cell,
-                                    pos: [
-                                        0.5 * (a.pose.x + b_in_a_xy[0]),
-                                        0.5 * (a.pose.y + b_in_a_xy[1]),
-                                        a.z + ha * 0.5,
-                                    ],
-                                });
-                            }
-                        }
-                        resolve_body_portal_crossings(world, a, &mut events);
-                        resolve_body_portal_crossings(world, b, &mut events);
-                    }
+                    solve_body_pair(world, a, b, iter, &mut events);
                 }
             }
         }
@@ -1798,6 +1607,207 @@ impl PhysicsWorld {
         }
 
         events
+    }
+}
+
+/// One body pair of the stacking and cross-portal body-vs-body solver: `a` comes before `b` in
+/// the body list and `iter` is the solver iteration (impact events are emitted on the first only).
+/// Returns at once for a pair that cannot interact (two debris shards, two static bodies, two
+/// sleeping dynamic bodies, cells not joined by one see-through edge, no overlap).
+pub(crate) fn solve_body_pair(
+    world: &World,
+    a: &mut RigidBody,
+    b: &mut RigidBody,
+    iter: usize,
+    events: &mut Vec<PhysicsEvent>,
+) {
+    if a.is_debris && b.is_debris {
+        return;
+    }
+    let inv_sum = a.inv_mass() + b.inv_mass();
+    // Static hitboxes are always flagged asleep but can be moved by gameplay
+    // (NPCs, stalkers), so a pair with one of them is never skipped as "both asleep".
+    let a_kinematic = a.inv_mass() == 0.0;
+    let b_kinematic = b.inv_mass() == 0.0;
+    if inv_sum <= 0.0 || (a.sleeping && b.sleeping && !a_kinematic && !b_kinematic) {
+        return;
+    }
+    if (a.pose.cell as usize) >= world.len() || (b.pose.cell as usize) >= world.len() {
+        return;
+    }
+
+    // Determine transform `b_to_a` (Identity if same cell, or 1-hop open portal transform!)
+    let b_to_a: Xf = if a.pose.cell == b.pose.cell {
+        Xf::IDENTITY
+    } else if let Some(xf) = direct_portal_xf(world, b.pose.cell, a.pose.cell) {
+        xf
+    } else {
+        return;
+    };
+
+    let b_in_a_xy = b_to_a.point([b.pose.x, b.pose.y]);
+    let b_in_a_z = b.z + b_to_a.dz;
+    let ha = a.shape.height();
+    let hb = b.shape.height();
+
+    // Vertical overlap test
+    let z_overlap = (a.z + ha).min(b_in_a_z + hb) - a.z.max(b_in_a_z);
+    if z_overlap <= 0.0 {
+        return;
+    }
+
+    // Horizontal circle/box overlap test
+    let dx = b_in_a_xy[0] - a.pose.x;
+    let dy = b_in_a_xy[1] - a.pose.y;
+    let min_d = a.shape.radius_xy() + b.shape.radius_xy();
+    let d2 = dx * dx + dy * dy;
+    if d2 >= min_d * min_d {
+        return;
+    }
+
+    let dist = d2.sqrt().max(1e-4);
+    let xy_pen = min_d - dist;
+    let ima = a.inv_mass();
+    let imb = b.inv_mass();
+    // A kinematic hitbox pushing sideways into a sleeping body wakes it.
+    let side_contact = z_overlap >= xy_pen * 0.85 + 0.06;
+    if (a_kinematic || b_kinematic) && side_contact && xy_pen > 0.005 {
+        for body in [&mut *a, &mut *b] {
+            if body.sleeping && body.inv_mass() > 0.0 {
+                body.wake();
+                events.push(PhysicsEvent::BodyWoke { body_id: body.id });
+            }
+        }
+    }
+    let share_a = ima / inv_sum;
+    let share_b = imb / inv_sum;
+
+    // Decide whether this is a vertical stacking contact or a side collision!
+    if z_overlap < xy_pen * 0.85 + 0.06 {
+        // Vertical 3D Stacking Contact (B rests on A, or A rests on B!)
+        let b_above = (b_in_a_z + hb * 0.5) >= (a.z + ha * 0.5);
+        let nz = if b_above { 1.0 } else { -1.0 };
+        // When the lower body is grounded on the floor/stack, the floor provides infinite upward support!
+        let eff_ima = if b_above && a.grounded && a.vel[2] <= 0.02 { 0.0 } else { ima };
+        let eff_imb = if !b_above && b.grounded && b.vel[2] <= 0.02 { 0.0 } else { imb };
+        let eff_inv_sum = eff_ima + eff_imb;
+        if eff_inv_sum > 1e-6 {
+            let z_share_a = eff_ima / eff_inv_sum;
+            let z_share_b = eff_imb / eff_inv_sum;
+            let bias = z_overlap;
+            a.z -= nz * bias * z_share_a;
+            b.z += nz * bias * z_share_b;
+
+            let rvz = b.vel[2] - a.vel[2];
+            let vn = rvz * nz;
+            if vn < 0.0 {
+                // Low restitution for stable stacking when impact speed is modest
+                let e = if -vn < 0.65 { 0.0 } else { a.restitution.min(b.restitution) * 0.55 };
+                let j_imp = -(1.0 + e) * vn / eff_inv_sum;
+                a.vel[2] -= nz * j_imp * eff_ima;
+                b.vel[2] += nz * j_imp * eff_imb;
+
+                if iter == 0 && -vn > 0.75 {
+                    if a.sleeping {
+                        a.wake();
+                        events.push(PhysicsEvent::BodyWoke { body_id: a.id });
+                    }
+                    if b.sleeping {
+                        b.wake();
+                        events.push(PhysicsEvent::BodyWoke { body_id: b.id });
+                    }
+                    events.push(PhysicsEvent::BodyImpact {
+                        body_a: a.id,
+                        body_b: Some(b.id),
+                        impact_speed: -vn,
+                        cell: a.pose.cell,
+                        pos: [a.pose.x, a.pose.y, if b_above { a.z + ha } else { a.z }],
+                    });
+                }
+            }
+
+            // Transfer tangential resting friction & mark upper body grounded!
+            if b_above && b.vel[2].abs() < 0.25 {
+                b.grounded = true;
+                let b_vel_a = b_to_a.dir([b.vel[0], b.vel[1]]);
+                let rel_vx = b_vel_a[0] - a.vel[0];
+                let rel_vy = b_vel_a[1] - a.vel[1];
+                let fric = 0.28 * a.friction.min(b.friction);
+                let a_to_b = b_to_a.inverse();
+                let d_b = a_to_b.dir([rel_vx * fric, rel_vy * fric]);
+                b.vel[0] -= d_b[0];
+                b.vel[1] -= d_b[1];
+            } else if !b_above && a.vel[2].abs() < 0.25 {
+                a.grounded = true;
+                let b_vel_a = b_to_a.dir([b.vel[0], b.vel[1]]);
+                let rel_vx = a.vel[0] - b_vel_a[0];
+                let rel_vy = a.vel[1] - b_vel_a[1];
+                let fric = 0.28 * a.friction.min(b.friction);
+                a.vel[0] -= rel_vx * fric;
+                a.vel[1] -= rel_vy * fric;
+            }
+        }
+    } else {
+        // Horizontal elastic impulse + tangential friction + yaw torque (cross-portal aware!)
+        let nx = dx / dist;
+        let ny = dy / dist;
+        let a_to_b = b_to_a.inverse();
+        let nb = a_to_b.dir([nx, ny]);
+
+        a.pose.x -= nx * xy_pen * share_a;
+        a.pose.y -= ny * xy_pen * share_a;
+        b.pose.x += nb[0] * xy_pen * share_b;
+        b.pose.y += nb[1] * xy_pen * share_b;
+
+        let b_vel_a = b_to_a.dir([b.vel[0], b.vel[1]]);
+        let rvx = b_vel_a[0] - a.vel[0];
+        let rvy = b_vel_a[1] - a.vel[1];
+        let vn = rvx * nx + rvy * ny;
+        if vn < 0.0 {
+            if -vn > 0.25 {
+                if a.sleeping {
+                    a.wake();
+                    events.push(PhysicsEvent::BodyWoke { body_id: a.id });
+                }
+                if b.sleeping {
+                    b.wake();
+                    events.push(PhysicsEvent::BodyWoke { body_id: b.id });
+                }
+            }
+            let e = a.restitution.max(b.restitution);
+            let j_imp = -(1.0 + e) * vn / inv_sum;
+            a.vel[0] -= nx * j_imp * ima;
+            a.vel[1] -= ny * j_imp * ima;
+            b.vel[0] += nb[0] * j_imp * imb;
+            b.vel[1] += nb[1] * j_imp * imb;
+
+            // Tangential friction & spin torque
+            let tx = -ny;
+            let ty = nx;
+            let vt = rvx * tx + rvy * ty;
+            let mu = (a.friction * b.friction).sqrt().clamp(0.05, 0.85);
+            let jt = (-vt * mu / inv_sum).clamp(-j_imp.abs() * mu, j_imp.abs() * mu);
+            let tb = a_to_b.dir([tx, ty]);
+            a.vel[0] -= tx * jt * ima;
+            a.vel[1] -= ty * jt * ima;
+            b.vel[0] += tb[0] * jt * imb;
+            b.vel[1] += tb[1] * jt * imb;
+            a.ang_vel_yaw += vt * 0.45 * ima.min(1.0);
+            let m_sign = if b_to_a.mirror { -1.0 } else { 1.0 };
+            b.ang_vel_yaw -= vt * 0.45 * imb.min(1.0) * m_sign;
+
+            if iter == 0 && -vn > 0.65 {
+                events.push(PhysicsEvent::BodyImpact {
+                    body_a: a.id,
+                    body_b: Some(b.id),
+                    impact_speed: -vn,
+                    cell: a.pose.cell,
+                    pos: [0.5 * (a.pose.x + b_in_a_xy[0]), 0.5 * (a.pose.y + b_in_a_xy[1]), a.z + ha * 0.5],
+                });
+            }
+        }
+        resolve_body_portal_crossings(world, a, events);
+        resolve_body_portal_crossings(world, b, events);
     }
 }
 
