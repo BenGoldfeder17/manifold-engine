@@ -83,6 +83,10 @@ pub use environment::{
     ENV_STORE_TARGET, EnvMapTexture, EnvPrefilter, SUN_REBUILD_ANGLE, SkyFrameInfo, env_sampler,
 };
 pub use exposure::ExposureReadout;
+pub use light_profiles::{
+    DEFAULT_PANEL_COLOR, DEFAULT_PANEL_LUMENS, DEFAULT_PANEL_SIZE, LIGHT_PROFILE_FLAG_SCENE_TINT,
+    LIGHT_PROFILE_FLAG_TWO_SIDED, LIGHT_PROFILES_BYTES, LightProfile, MAX_LIGHT_PROFILES,
+};
 pub use manifold_core::world::Backdrop;
 pub use manifold_upscale::UpscaleTimestamps;
 pub use manifold_upscale::{
@@ -133,6 +137,19 @@ pub fn cell_count_warning(cells: usize) -> Option<String> {
              will shade with the materials and lights of cell (id % {MAX_SHADED_CELLS})"
         )
     })
+}
+
+/// Physical-mode cell count gate: returns `Err` when `cells > MAX_SHADED_CELLS` (`65,536`), since
+/// physical shading packs 16-bit luminaire source cell ids and G-buffer cell ids.
+pub fn check_physical_cell_count(cells: usize) -> Result<(), String> {
+    if cells > MAX_SHADED_CELLS {
+        Err(format!(
+            "physical shading refuses worlds with {cells} cells (maximum is {MAX_SHADED_CELLS} due to 16-bit \
+             cell ids in the G-buffer and luminaire profile packing)"
+        ))
+    } else {
+        Ok(())
+    }
 }
 
 /// `size` with its height limited to `max_height` (0 = no limit) and its width scaled to keep
@@ -1303,15 +1320,34 @@ impl Renderer {
     }
 
     /// Upload a level's packed cells. An empty slice clears the level (every ray then misses);
-    /// a level above [`MAX_SHADED_CELLS`] is uploaded but triggers a warning, since the G-buffer
-    /// stores 16-bit cell ids and higher cells would shade with another cell's data. Cells past
-    /// what one storage binding of the device holds are left out with a warning.
+    /// Upload the world's packed GPU cells. In physical mode, worlds exceeding [`MAX_SHADED_CELLS`]
+    /// (`65,536`) are refused cleanly with an error; use [`Renderer::try_upload_cells`] to receive
+    /// the error directly. In stylised mode, a level above [`MAX_SHADED_CELLS`] is uploaded with a
+    /// warning. Cells past what one storage binding of the device holds are left out with a warning.
     pub fn upload_cells(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, cells: &[GpuCell]) {
+        if let Err(msg) = self.try_upload_cells(device, queue, cells) {
+            eprintln!("manifold-render: error: {msg}");
+            self.prev_camera = None;
+            self.cell_count = 0;
+        }
+    }
+
+    /// Checked variant of [`Renderer::upload_cells`]: returns `Err` (without uploading) when
+    /// physical shading is active and `cells.len() > MAX_SHADED_CELLS` (`65,536`).
+    pub fn try_upload_cells(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        cells: &[GpuCell],
+    ) -> Result<(), String> {
+        if self.config.shading == ShadingModel::Physical {
+            check_physical_cell_count(cells.len())?;
+        }
         self.prev_camera = None;
         self.probes.cells_uploaded(cells);
         if cells.is_empty() {
             self.cell_count = 0;
-            return;
+            return Ok(());
         }
         if let Some(msg) = cell_count_warning(cells.len()) {
             eprintln!("manifold-render: warning: {msg}");
@@ -1336,6 +1372,19 @@ impl Renderer {
             cells,
             max_cells,
         );
+        Ok(())
+    }
+
+    /// Number of world cells currently resident on the GPU.
+    pub fn uploaded_cell_count(&self) -> u32 {
+        self.cell_count
+    }
+
+    /// Upload photometric luminaire profiles to the `LightProfiles` uniform table (binding 27,
+    /// up to [`MAX_LIGHT_PROFILES`] entries). Unspecified slots retain the default ceiling panel
+    /// profile (profile 0).
+    pub fn upload_light_profiles(&mut self, queue: &wgpu::Queue, profiles: &[LightProfile]) {
+        self.light_profiles.upload(queue, profiles);
     }
 
     pub fn update_cells_subrange(&self, queue: &wgpu::Queue, first: usize, cells: &[GpuCell]) {
@@ -2343,6 +2392,7 @@ impl Renderer {
     /// the milliseconds this call spent. `Err`, without compiling anything, when `downlevel` lacks
     /// `FRAGMENT_WRITABLE_STORAGE` (the refusal is remembered and returned again).
     pub fn prepare_physical(&mut self, device: &wgpu::Device, downlevel: wgpu::DownlevelFlags) -> Result<f64, String> {
+        check_physical_cell_count(self.cell_count as usize)?;
         if self.physical.is_some() {
             return Ok(0.0);
         }
@@ -4499,7 +4549,7 @@ mod tests {
             ("mesh_materials", r.mesh_materials.memory_entries(), Some(65_536)),
             ("environment", r.environment.memory_entries(), Some(8)),
             ("probes", r.probes.memory_entries(), Some(8)),
-            ("light_profiles", r.light_profiles.memory_entries(), Some(16)),
+            ("light_profiles", r.light_profiles.memory_entries(), Some(LIGHT_PROFILES_BYTES)),
             ("cell_runs", r.cell_runs.memory_entries(), Some(16)),
             ("denoise", r.denoise.memory_entries(), None),
             ("bloom", r.bloom.memory_entries(), None),

@@ -54,8 +54,10 @@ fn secondary_radiance_styl(
 
     var sec_irrad = light_lin * (eval_corner_ambient(sec_c, pos.xy) * 0.55);
     for (var l2: i32 = 0; l2 < 2; l2 = l2 + 1) {
-      let ls2 = sec_c.light_src[l2];
-      if (ls2 == NO_CELL || ls2 >= cell_count) { continue; }
+      let raw_ls2 = sec_c.light_src[l2];
+      if (raw_ls2 == NO_CELL) { continue; }
+      let ls2 = light_src_cell(raw_ls2);
+      if (ls2 >= cell_count) { continue; }
       let li2 = sec_c.lights[l2];
       let lv2 = li2.xyz - pos;
       let ld2 = max(length(lv2), 1.0e-3);

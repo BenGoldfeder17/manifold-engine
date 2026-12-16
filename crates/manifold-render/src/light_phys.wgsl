@@ -3,8 +3,24 @@
 // pre-exposure by `env.exposure.x` and `f16_safe` apply only at target stores.
 // Frozen after stage 0.
 
+const LIGHT_PROFILE_COUNT: u32 = 64u;
+const LIGHT_PROFILE_FLAG_TWO_SIDED: u32 = 1u;
+const LIGHT_PROFILE_FLAG_SCENE_TINT: u32 = 2u;
+
+// 64-byte photometric luminaire profile (`manifold_render::light_profiles::GpuLightProfile`).
+struct GpuLightProfile {
+  // rgb = linear emitted radiance (cd/m2), w = total luminous flux (lm)
+  radiance_lumens: vec4<f32>,
+  // x = panel width (cells), y = panel height (cells), z = spot outer cos (<= 0 = none), w = area (m2)
+  geom: vec4<f32>,
+  // rgb = linear colour tint, w = axial candela scalar (lumens / (PI * sides))
+  color_cd: vec4<f32>,
+  // x = LIGHT_PROFILE_FLAG_*, yzw = reserved
+  flags: vec4<u32>,
+}
+
 struct LightProfiles {
-  placeholder: vec4<f32>,
+  p: array<GpuLightProfile, 64>,
 }
 
 // Physical environment uniforms (R4).

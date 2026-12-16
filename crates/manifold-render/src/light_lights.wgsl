@@ -69,8 +69,10 @@ fn quality_off_styl(
 ) -> LightAcc {
   var acc = acc_in;
   for (var li: i32 = 0; li < LIGHTS_PER_CELL; li = li + 1) {
-    let lsrc = c.light_src[li];
-    if (lsrc == NO_CELL || lsrc >= u.counts.y) { continue; }
+    let raw_src = c.light_src[li];
+    if (raw_src == NO_CELL) { continue; }
+    let lsrc = light_src_cell(raw_src);
+    if (lsrc >= u.counts.y) { continue; }
     let linfo = c.lights[li];
     let lv = linfo.xyz - hit_pos;
     let ldist = length(lv);
@@ -112,8 +114,10 @@ fn start_light_job_styl(
 ) -> JobStart {
   var js: JobStart;
   js.ok = false;
-  let lsrc = c.light_src[li];
-  if (lsrc == NO_CELL || lsrc >= cell_count) { return js; }
+  let raw_src = c.light_src[li];
+  if (raw_src == NO_CELL) { return js; }
+  let lsrc = light_src_cell(raw_src);
+  if (lsrc >= cell_count) { return js; }
   let linfo = c.lights[li];
   let j1 = hash_f32(pixel_seed, li * 13u + 1u) - 0.5;
   let j2 = hash_f32(pixel_seed, li * 13u + 2u) - 0.5;

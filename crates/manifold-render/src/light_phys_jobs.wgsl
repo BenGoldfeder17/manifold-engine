@@ -164,6 +164,21 @@ fn phys_begin_pixel(s: PrimarySurface, h: PrimaryHit, ip: vec2<i32>, pixel_seed:
   pp.spec = vec3<f32>(0.0);
   pp.aux = phys_emission(s);
 
+  // Custom luminaire profile (`light_profile != 0`): match visible ceiling panel size and radiance
+  // to the `LightProfiles` entry so what is seen equals what lights.
+  if (h.surf == SURF_CEIL && h.cell < u.counts.y) {
+    let c_own = cells[h.cell];
+    let lk_own = cell_light(c_own);
+    if (lk_own == LIGHT_ON || lk_own == LIGHT_FLICKER) {
+      let prof_id = cell_own_light_profile(c_own, h.cell);
+      if (prof_id != 0u) {
+        let prof = light_profile_get(prof_id);
+        let in_panel = abs(h.pos.x - 0.5) < prof.geom.x * 0.5 && abs(h.pos.y - 0.5) < prof.geom.y * 0.5;
+        pp.aux = select(vec3<f32>(0.0), luminaire_radiance(h.cell, prof_id), in_panel);
+      }
+    }
+  }
+
   // Frame tint around wall openings and exit panels (unfiltered radiance in physical mode -> aux).
   if ((h.surf == SURF_WALL || h.surf == SURF_EXIT_PANEL) && h.index < 4u && h.cell < u.counts.y) {
     let c = cells[h.cell];
@@ -197,7 +212,9 @@ fn phys_begin_pixel(s: PrimarySurface, h: PrimaryHit, ip: vec2<i32>, pixel_seed:
     let c = cells[h.cell];
     for (var k: u32 = 0u; k < u32(LIGHTS_PER_CELL); k = k + 1u) {
       if (!luminaire_usable(c, k)) { continue; }
-      let src = c.light_src[k];
+      let raw = c.light_src[k];
+      let src = light_src_cell(raw);
+      let prof_id = light_src_profile(raw);
       let q = c.lights[k].xyz;
       let lv = q - h.pos;
       let d = length(lv);
@@ -205,7 +222,7 @@ fn phys_begin_pixel(s: PrimarySurface, h: PrimaryHit, ip: vec2<i32>, pixel_seed:
       let l = lv / d;
       let ndl = max(dot(s.shade_n, l), 0.0);
       if (ndl > 0.0) {
-        let e = luminaire_point_irradiance(src, q, h.pos);
+        let e = luminaire_point_irradiance(src, prof_id, q, h.pos);
         pp.diff = pp.diff + e * (ndl / PI);
         pp.spec = pp.spec + e * brdf_spec(s.shade_n, pp.view_dir, l, pp.mat.f0, pp.mat.rough);
       }
@@ -630,7 +647,8 @@ fn emitter_sampled_here(pp: ptr<function, PhysPixel>, hit: PendingHit) -> bool {
   }
   let pc = cells[(*pp).h.cell];
   for (var k: u32 = 0u; k < u32(LIGHTS_PER_CELL); k = k + 1u) {
-    if (luminaire_usable(pc, k) && pc.light_src[k] == hit.cell) {
+    let raw = pc.light_src[k];
+    if (luminaire_usable(pc, k) && light_src_cell(raw) == hit.cell) {
       return true;
     }
   }
@@ -649,8 +667,8 @@ fn cell_has_flicker_luminaire(cell_id: u32) -> bool {
   for (var k: u32 = 0u; k < u32(LIGHTS_PER_CELL); k = k + 1u) {
     let raw = c.light_src[k];
     if (raw == NO_CELL) { continue; }
-    let src = raw & 0xFFFFu;
-    if (src == 0xFFFFu || src >= u.counts.y) { continue; }
+    let src = light_src_cell(raw);
+    if (src >= u.counts.y) { continue; }
     if (cell_light(cells[src]) == LIGHT_FLICKER) {
       return true;
     }

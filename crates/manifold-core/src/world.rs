@@ -216,6 +216,10 @@ impl Light {
     }
 }
 
+fn is_zero_u16(v: &u16) -> bool {
+    *v == 0
+}
+
 /// One unit-square spatial chart (`x` East `0..1`, `y` North `0..1`, `z` Up).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Cell {
@@ -235,6 +239,9 @@ pub struct Cell {
     /// Bitmask for corners `0=SE, 1=NE, 2=NW, 3=SW`.
     pub pillars: u8,
     pub light: Light,
+    /// Photometric luminaire profile index into `LightProfiles` (`0` = default ceiling panel).
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub light_profile: u16,
     pub zone: u8,
     pub prop: u8,
     pub prop_seed: u8,
@@ -256,6 +263,7 @@ impl Default for Cell {
             wall_mat: mat::PLASTER,
             pillars: 0,
             light: Light::None,
+            light_profile: 0,
             zone: 0,
             prop: 0,
             prop_seed: 0,

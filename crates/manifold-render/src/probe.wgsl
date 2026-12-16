@@ -75,7 +75,14 @@ fn probe_mesh_back_face(inst_idx: u32, tri_idx: u32, d: vec3<f32>) -> bool {
 // `hit_is_sampled_emitter(hit)`, so non-emitters are unaffected.
 fn probe_emitter_sampled(probe_cell: u32, hit: PendingHit) -> bool {
   if (hit.surf != SURF_CEIL) { return true; }
-  return any(cells[probe_cell].light_src == vec4<u32>(hit.cell));
+  let srcs = cells[probe_cell].light_src;
+  for (var k: u32 = 0u; k < u32(LIGHTS_PER_CELL); k = k + 1u) {
+    let raw = srcs[k];
+    if (raw != NO_CELL && light_src_cell(raw) == hit.cell) {
+      return true;
+    }
+  }
+  return false;
 }
 
 struct ProbeVsOut {

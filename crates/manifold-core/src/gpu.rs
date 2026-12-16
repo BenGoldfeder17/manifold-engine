@@ -39,6 +39,19 @@ impl LightRef {
     pub const NONE: LightRef = LightRef { pos: [0.0; 3], strength: 0.0, src: NO_CELL };
 }
 
+/// Pack a luminaire source cell id (bits `0..16`) and 16-bit profile index (bits `16..32`) into
+/// `GpuCell::light_src[k]`, keeping [`NO_CELL`] (`0xFFFF_FFFF`) as the empty sentinel.
+#[inline]
+pub const fn pack_light_src(src: CellId, profile: u16) -> u32 {
+    if src == NO_CELL { NO_CELL } else { (src & 0xFFFF) | ((profile as u32) << 16) }
+}
+
+/// Unpack `(src_cell, profile_id)` from `GpuCell::light_src[k]`, or `None` when [`NO_CELL`].
+#[inline]
+pub const fn unpack_light_src(raw: u32) -> Option<(CellId, u16)> {
+    if raw == NO_CELL { None } else { Some((raw & 0xFFFF, (raw >> 16) as u16)) }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct LightBake {
     pub lights: Vec<[LightRef; LIGHTS_PER_CELL]>,
@@ -85,7 +98,9 @@ pub fn pack_cell(world: &World, bake: &LightBake, id: CellId) -> GpuCell {
     let lights = bake.lights.get(i).copied().unwrap_or([LightRef::NONE; LIGHTS_PER_CELL]);
     for (k, l) in lights.iter().enumerate() {
         g.lights[k] = [l.pos[0], l.pos[1], l.pos[2], l.strength];
-        g.light_src[k] = l.src;
+        let profile =
+            if l.src != NO_CELL && (l.src as usize) < world.len() { world.cell(l.src).light_profile } else { 0 };
+        g.light_src[k] = pack_light_src(l.src, profile);
     }
     if let Some(b) = c.floor_blend.filter(|b| b.check().is_ok()) {
         let snorm = |v: f32| (v * 32767.0).round() as i16 as u16 as u32;

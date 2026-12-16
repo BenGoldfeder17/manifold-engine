@@ -215,6 +215,15 @@ fn primary_surface_default(geom_n: vec3<f32>) -> PrimarySurface {
 // Per-cell mesh instance run table (R40).
 @group(0) @binding(29) var t_cell_runs: texture_2d<u32>;
 
+// Unpack 16-bit source cell id and 16-bit luminaire profile id from `Cell.light_src[k]`.
+fn light_src_cell(raw: u32) -> u32 {
+  return raw & 0xFFFFu;
+}
+
+fn light_src_profile(raw: u32) -> u32 {
+  return (raw >> 16u) & 0xFFFFu;
+}
+
 // First index in `[0, count)` of `dyn_lights` whose `cell_flags.x >= cell` (`dyn_lights` is sorted by cell).
 fn dyn_light_lower_bound(cell: u32, count: u32) -> u32 {
   var lo: u32 = 0u;
