@@ -217,6 +217,8 @@ fn ray_aabb_intersects(o: [f32; 3], d: [f32; 3], lo: [f32; 3], hi: [f32; 3], t_m
 }
 
 /// Copied from `manifold_assets::bvh::ray_tri_hit_uv`.
+const TRI_EDGE_EPS: f32 = 1.0e-5;
+
 #[inline]
 fn ray_tri_hit_uv(
     o: [f32; 3],
@@ -234,16 +236,22 @@ fn ray_tri_hit_uv(
     let inv_det = 1.0 / det;
     let tvec = sub3(o, v0);
     let u = dot3(tvec, pvec) * inv_det;
-    if !(0.0..=1.0).contains(&u) {
+    if u < -TRI_EDGE_EPS || u > 1.0 + TRI_EDGE_EPS {
         return None;
     }
     let qvec = cross3(tvec, e1);
     let v = dot3(d, qvec) * inv_det;
-    if v < 0.0 || u + v > 1.0 {
+    if v < -TRI_EDGE_EPS || u + v > 1.0 + TRI_EDGE_EPS {
         return None;
     }
     let t = dot3(e2, qvec) * inv_det;
-    if t >= RAY_T_MIN && t < t_max { Some((t, u, v)) } else { None }
+    if t >= RAY_T_MIN && t < t_max {
+        let cu = u.clamp(0.0, 1.0);
+        let cv = v.clamp(0.0, 1.0 - cu);
+        Some((t, cu, cv))
+    } else {
+        None
+    }
 }
 
 /// Copied from `manifold_assets::bvh::shading_normal_facing`.

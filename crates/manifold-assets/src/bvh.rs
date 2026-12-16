@@ -2708,6 +2708,10 @@ fn ray_tri_moller_trumbore(
     ray_tri_hit_uv(o, d, v0, e1, e2, t_max).map(|h| h.0)
 }
 
+/// Small barycentric tolerance so shared quad diagonals stay watertight across CPU and GPU
+/// (matches `TRI_EDGE_EPS` in `march.wgsl`).
+const TRI_EDGE_EPS: f32 = 1.0e-5;
+
 /// Möller-Trumbore hit: `(t, u, v)` with `u`, `v` the weights of vertices 1 and 2.
 fn ray_tri_hit_uv(
     o: [f32; 3],
@@ -2725,16 +2729,22 @@ fn ray_tri_hit_uv(
     let inv_det = 1.0 / det;
     let tvec = sub3(o, v0);
     let u = dot3(tvec, pvec) * inv_det;
-    if !(0.0..=1.0).contains(&u) {
+    if u < -TRI_EDGE_EPS || u > 1.0 + TRI_EDGE_EPS {
         return None;
     }
     let qvec = cross3(tvec, e1);
     let v = dot3(d, qvec) * inv_det;
-    if v < 0.0 || u + v > 1.0 {
+    if v < -TRI_EDGE_EPS || u + v > 1.0 + TRI_EDGE_EPS {
         return None;
     }
     let t = dot3(e2, qvec) * inv_det;
-    if t >= RAY_T_MIN && t < t_max { Some((t, u, v)) } else { None }
+    if t >= RAY_T_MIN && t < t_max {
+        let cu = u.clamp(0.0, 1.0);
+        let cv = v.clamp(0.0, 1.0 - cu);
+        Some((t, cu, cv))
+    } else {
+        None
+    }
 }
 
 /// Radius around the instance origin that contains the mesh footprint at every yaw: the
@@ -3491,5 +3501,30 @@ mod tests {
 
         let nan_tri = [tri([f32::NAN, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0])];
         assert!(refit_bvh_from(&topo, &nan_tri, REFIT_MAX_AREA_GROWTH).is_none());
+    }
+
+    #[test]
+    fn shared_quad_diagonal_is_watertight() {
+        let hy = 0.45f32;
+        let h = 0.90f32;
+        let p0 = [0.0, -hy, 0.0];
+        let p1 = [0.0, hy, 0.0];
+        let p2 = [0.0, hy, h];
+        let p3 = [0.0, -hy, h];
+        let t0 = tri(p0, p1, p2);
+        let t1 = tri(p0, p2, p3);
+        let o = [-0.65f32, 0.0, 0.45];
+        for i in -32..=32 {
+            let s = i as f32 * 0.01;
+            let raw = [0.65, s, s];
+            let len = (raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2]).sqrt();
+            let d = [raw[0] / len, raw[1] / len, raw[2] / len];
+            let h0 = ray_tri_hit_uv(o, d, t0.v0, t0.e1, t0.e2, 10.0);
+            let h1 = ray_tri_hit_uv(o, d, t1.v0, t1.e1, t1.e2, 10.0);
+            assert!(h0.is_some() || h1.is_some(), "pinhole miss along shared quad diagonal at s={s}");
+            if let Some((_, u, v)) = h0.or(h1) {
+                assert!((0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) && u + v <= 1.0 + 1.0e-6);
+            }
+        }
     }
 }

@@ -282,6 +282,10 @@ fn ray_aabb_overlap(o: vec3<f32>, d: vec3<f32>, lo: vec3<f32>, hi: vec3<f32>, t_
   return t0 <= t1;
 }
 
+// Small barycentric tolerance so shared quad diagonals stay watertight under FMA rounding
+// across Vulkan, DX12, and Metal.
+const TRI_EDGE_EPS: f32 = 1.0e-5;
+
 // Returns vec3(t, u, v); t < 0 means miss.
 fn ray_tri_hit(o: vec3<f32>, d: vec3<f32>, v0: vec3<f32>, e1: vec3<f32>, e2: vec3<f32>, t_max: f32) -> vec3<f32> {
   let pvec = cross(d, e2);
@@ -290,13 +294,15 @@ fn ray_tri_hit(o: vec3<f32>, d: vec3<f32>, v0: vec3<f32>, e1: vec3<f32>, e2: vec
   let inv_det = 1.0 / det;
   let tvec = o - v0;
   let bu = dot(tvec, pvec) * inv_det;
-  if (bu < 0.0 || bu > 1.0) { return vec3<f32>(-1.0); }
+  if (bu < -TRI_EDGE_EPS || bu > 1.0 + TRI_EDGE_EPS) { return vec3<f32>(-1.0); }
   let qvec = cross(tvec, e1);
   let bv = dot(d, qvec) * inv_det;
-  if (bv < 0.0 || bu + bv > 1.0) { return vec3<f32>(-1.0); }
+  if (bv < -TRI_EDGE_EPS || bu + bv > 1.0 + TRI_EDGE_EPS) { return vec3<f32>(-1.0); }
   let t = dot(e2, qvec) * inv_det;
   if (t < 1.0e-5 || t >= t_max) { return vec3<f32>(-1.0); }
-  return vec3<f32>(t, bu, bv);
+  let cu = clamp(bu, 0.0, 1.0);
+  let cv = clamp(bv, 0.0, 1.0 - cu);
+  return vec3<f32>(t, cu, cv);
 }
 
 fn oct_decode_snorm16(p: u32) -> vec3<f32> {
