@@ -2151,6 +2151,9 @@ fn ray_aabb_intersects(o: [f32; 3], d: [f32; 3], lo: [f32; 3], hi: [f32; 3], t_m
 const EMISSIVE_STYL_TO_NITS: f32 = 614.4;
 const EMISSIVE_CELL_AREA_M2: f32 = 4.0;
 const EMISSIVE_FACE_OFFSET_CELLS: f32 = 0.005;
+/// Flux-weighted mean cosine between the single-sided emissive triangles' normals and their
+/// offsets from the emitter's centroid below which a 3D emitter counts as an inward-facing shell.
+const EMISSIVE_HOLLOW_MEAN_COS: f64 = -0.25;
 
 fn vec3_len(v: [f32; 3]) -> f32 {
     dot3(v, v).sqrt()
@@ -2268,6 +2271,7 @@ pub(crate) fn analyze_emissive_mesh_tris(
         c: [f32; 3],
         n: [f32; 3],
         w: f64,
+        double_sided: bool,
     }
     let mut tris_em: Vec<EmTri> = Vec::new();
     let mut total_flux_rgb = [0.0f64; 3];
@@ -2315,7 +2319,7 @@ pub(crate) fn analyze_emissive_mesh_tris(
         }
         total_weight += w;
         any_double_sided |= double_sided;
-        tris_em.push(EmTri { v: [v0, v1, v2], c, n: n_tri, w });
+        tris_em.push(EmTri { v: [v0, v1, v2], c, n: n_tri, w, double_sided });
     }
 
     if tris_em.is_empty() || total_weight <= 1.0e-6 {
@@ -2546,9 +2550,17 @@ pub(crate) fn analyze_emissive_mesh_tris(
     // (orb, bulb, lantern). Inward-facing hollow enclosures (normals pointing toward the centroid,
     // such as glowing cavities or furnace shells) cannot be represented by an outward sphere at
     // their centre; leave them un-extracted so bounce and reflection hits keep their true geometry.
+    // Only single-sided triangles vote: a double-sided triangle radiates both ways, so it can
+    // never be an inward-facing shell, and for crossed cards through the centroid its
+    // `dot(normal, offset)` is rounding noise. The shell is rejected only on a clear majority
+    // (flux-weighted mean cosine below `EMISSIVE_HOLLOW_MEAN_COS`), never on the sign of a sum
+    // near zero.
     let mut outward_sum = 0.0f64;
     let mut outward_weight = 0.0f64;
     for t in &tris_em {
+        if t.double_sided {
+            continue;
+        }
         let d = sub3(t.c, centroid);
         let d_len = vec3_len(d);
         if d_len > 1.0e-5 {
@@ -2556,7 +2568,7 @@ pub(crate) fn analyze_emissive_mesh_tris(
             outward_weight += t.w;
         }
     }
-    if outward_weight > 0.0 && outward_sum < 0.0 {
+    if outward_weight > 0.0 && outward_sum < EMISSIVE_HOLLOW_MEAN_COS * outward_weight {
         return Vec::new();
     }
 
