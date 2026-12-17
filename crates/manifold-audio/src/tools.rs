@@ -2,7 +2,6 @@
 //! recordings into individual clips by loudness and carve clean, crossfaded seamless loops.
 
 use crate::{AudioClip, decode_ogg_report, decode_wav, encode_wav_pcm16};
-
 use std::f32::consts::{FRAC_PI_2, PI};
 use std::fs;
 use std::path::Path;

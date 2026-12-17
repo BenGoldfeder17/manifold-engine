@@ -1324,7 +1324,6 @@ impl AudioCenter {
             registered_assets: self.entries.len(),
             loaded_pcm_clips: self.clips.len(),
             loaded_pcm_bytes: self.clips.values().map(|c| c.memory_bytes()).sum(),
-
             active_music_track,
             exploration_music_track: self.exploration_music.clone(),
             adaptive_chase_track: self.chase_music.clone(),
@@ -1351,7 +1350,6 @@ impl AudioCenter {
         let dt = 1.0 / self.sample_rate;
         let dt64 = 1.0 / self.sample_rate as f64;
         let slew = dt / director::STEM_SLEW_SECS;
-
         for frame in out.as_chunks_mut::<2>().0 {
             // Score: due transitions / stingers on this exact frame, parameter smoothing, mix routes.
             self.director_tick();

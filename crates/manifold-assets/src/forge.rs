@@ -3700,7 +3700,6 @@ pub fn import_audio_file(
         })
     }
     .map_err(|e| format!("'{}' is not a playable .{ext} file: {e}", audio_path.display()))?;
-
     let duration_secs = clip.duration_secs();
     let subdir = if is_music { "music" } else { "audio" };
     let target_dir = assets_dir.join(subdir);
