@@ -231,6 +231,56 @@ fn secondary_mesh_surface(hit: PendingHit) -> SecondarySurface {
   return SecondarySurface(base, rough, emission, metallic, translucency, subsurface);
 }
 
+// True when triangle `tri_idx` belongs to a thin-walled transmissive material (`MESH_MAT_THIN`).
+fn mesh_tri_is_thin_glass(tri_idx: u32) -> bool {
+  let mat_id = (mesh_tris[tri_idx].material >> TRI_MATERIAL_SHIFT) & TRI_MATERIAL_MASK;
+  if (mat_id == 0u || mat_id >= MESH_MATERIAL_COUNT) {
+    return false;
+  }
+  let fx = mesh_materials.m[mat_id].flags.x;
+  return (fx & MESH_MAT_TRANSMISSIVE) != 0u && (fx & MESH_MAT_THIN) != 0u;
+}
+
+// Emitted radiance (cd/m2) of triangle `tri_idx` of instance `inst_idx` at `hit_pos` (cell space),
+// as primary shading gives it for a material-table triangle: the material's emissive factor times
+// its emissive texture (sRGB, level 0 at the hit's UV) when it has one, so a flame-shaped glow
+// keeps its shape. Zero for a triangle without a material entry.
+fn mesh_tri_material_emission(inst_idx: u32, tri_idx: u32, hit_pos: vec3<f32>) -> vec3<f32> {
+  let tri = mesh_tris[tri_idx];
+  let mat_id = (tri.material >> TRI_MATERIAL_SHIFT) & TRI_MATERIAL_MASK;
+  if (mat_id == 0u || mat_id >= MESH_MATERIAL_COUNT) {
+    return vec3<f32>(0.0);
+  }
+  let m = mesh_materials.m[mat_id];
+  var e = max(m.emissive.rgb, vec3<f32>(0.0));
+  if (m.layers.w != NO_MESH_TEX && max(e.r, max(e.g, e.b)) > 0.0) {
+    let inst = mesh_insts[inst_idx];
+    let p_local = vec3<f32>(
+      dot(inst.c2l_row0.xyz, hit_pos) + inst.c2l_row0.w,
+      dot(inst.c2l_row1.xyz, hit_pos) + inst.c2l_row1.w,
+      dot(inst.c2l_row2.xyz, hit_pos) + inst.c2l_row2.w,
+    );
+    let bary = mesh_tri_bary(tri, p_local);
+    var tri_tex = tri;
+    tri_tex.tex_layer = m.layers.w;
+    e = e * srgb_to_lin(secondary_mesh_texel(inst, tri_tex, mesh_tri_uv(tri, bary.x, bary.y), 0.0).rgb);
+  }
+  return e * STYL_TO_NITS;
+}
+
+// `1 - F(cos_i)` over `1 - f0` for triangle `tri_idx`'s material: turns the normal-incidence
+// Fresnel loss `glass_shadow_step` gives a thin card into the angle-dependent one the first card
+// of a view gets in `phys_begin_pixel` (exactly 1 at normal incidence).
+fn thin_card_fresnel_scale(tri_idx: u32, cos_i: f32) -> f32 {
+  let mat_id = (mesh_tris[tri_idx].material >> TRI_MATERIAL_SHIFT) & TRI_MATERIAL_MASK;
+  if (mat_id == 0u || mat_id >= MESH_MATERIAL_COUNT) {
+    return 1.0;
+  }
+  let p_ior = mesh_materials.m[mat_id].params.w;
+  let ior = select(1.5, p_ior, p_ior >= 1.0001);
+  return (1.0 - fresnel_dielectric(cos_i, 1.0 / ior)) / max(1.0 - ior_to_f0(ior), 1.0e-4);
+}
+
 struct GlassShadowStep {
   tp: vec3<f32>,
   sigma: vec3<f32>,

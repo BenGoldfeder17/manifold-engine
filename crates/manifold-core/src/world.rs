@@ -758,6 +758,15 @@ pub struct ActorSpawnDef {
     /// side, like `Camera::roll`). Visual only.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub roll: f32,
+    /// The mesh's glowing parts light the scene (default `true`). `false`: in physical shading
+    /// no area light is fitted from this actor's mesh and its glow adds no bounce light; it is
+    /// still seen glowing. Copied to `Actor::emits_light` at spawn.
+    #[serde(default = "default_true_w", skip_serializing_if = "is_true_w")]
+    pub emits_light: bool,
+}
+
+fn is_true_w(v: &bool) -> bool {
+    *v
 }
 
 fn is_zero(v: &f32) -> bool {
@@ -791,6 +800,7 @@ impl Default for ActorSpawnDef {
             stalker: StalkerTuning::default(),
             pitch: 0.0,
             roll: 0.0,
+            emits_light: true,
         }
     }
 }
@@ -803,22 +813,180 @@ impl ActorSpawnDef {
     }
 }
 
-/// Dynamic colored point or spotlight placed in a cell chart.
+/// Geometric emitter shape of a dynamic light ([`DynamicLightDef::shape`]; the renderer's
+/// `DynamicLightInput::shape`). A source with a size gives soft shadows in physical shading.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u32)]
+pub enum LightShape {
+    #[default]
+    Point = 0,
+    Sphere = 1,
+    Rect = 2,
+    Disc = 3,
+}
+
+/// Photometric intensity units of a dynamic light ([`DynamicLightDef::units`]; the renderer's
+/// `DynamicLightInput::units`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum LightUnits {
+    /// Legacy stylised intensity scale (`DYN_CD_PER_UNIT` cd/unit in physical mode;
+    /// sRGB `color` decoded by the shader).
+    #[default]
+    Stylised = 0,
+    /// Luminous intensity in candela (cd = lm/sr); `color` is linear RGB.
+    Candela = 1,
+    /// Total luminous flux in lumens (lm), converted to axial candela per shape; `color` is linear RGB.
+    Lumens = 2,
+}
+
+/// Dynamic coloured point, spot or area light placed in a cell chart. Build it with a
+/// constructor ([`DynamicLightDef::point`], [`DynamicLightDef::candela`],
+/// [`DynamicLightDef::lumens`]) or with `..DynamicLightDef::default()`, so that new fields do not
+/// break game code.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DynamicLightDef {
     pub id: String,
     pub cell: CellId,
+    /// Position in `cell`'s chart (cells; `pos[2]` is an absolute height).
     pub pos: [f32; 3],
+    /// Colour: sRGB-like for [`LightUnits::Stylised`] (the lighting pass raises it to 2.2),
+    /// linear RGB for [`LightUnits::Candela`] and [`LightUnits::Lumens`].
     pub color: [f32; 3],
+    /// Strength in `units`: stylised units (one unit is 13,659.84 cd in physical shading),
+    /// candela, or lumens.
     pub intensity: f32,
+    /// Reach in cells: the light is windowed to nothing at this distance. `<= 0` derives the
+    /// reach from the intensity (where the light falls below 0.25 lux, at most 32 cells).
     pub radius: f32,
     #[serde(default)]
     pub flicker: f32,
-    /// Optional spotlight direction (`[0, 0, 0]` = omnidirectional point light).
+    /// Optional spotlight direction (`[0, 0, 0]` = omnidirectional point light); for
+    /// [`LightShape::Rect`] and [`LightShape::Disc`] the emitter's normal (zero = downward).
     #[serde(default)]
     pub spot_dir: [f32; 3],
     #[serde(default)]
     pub spot_cos: f32,
+    /// What `intensity` and `color` mean (default [`LightUnits::Stylised`], the historical scale).
+    #[serde(default)]
+    pub units: LightUnits,
+    /// Emitter shape (default [`LightShape::Point`]). In physical shading a `Sphere`, `Rect` or
+    /// `Disc` source casts soft shadows whose penumbra follows `half_size`; stylised shading
+    /// lights from the centre whatever the shape.
+    #[serde(default)]
+    pub shape: LightShape,
+    /// Source size in cells: `[radius, 0]` for `Sphere` and `Disc`, `[half_width, half_height]`
+    /// for `Rect`; ignored for `Point`.
+    #[serde(default)]
+    pub half_size: [f32; 2],
+    /// In-plane axes of a `Rect` / `Disc` emitter in `cell`'s chart (zero = derived from the
+    /// normal `spot_dir`).
+    #[serde(default)]
+    pub axis_u: [f32; 3],
+    #[serde(default)]
+    pub axis_v: [f32; 3],
+    /// A `Rect` / `Disc` emitter radiates from both faces.
+    #[serde(default)]
+    pub two_sided: bool,
+    /// The light is shadowed in physical shading (default `true`; shadowed lights are sampled
+    /// with shadow rays). `false` lights through walls and meshes, as every dynamic light does
+    /// in stylised shading.
+    #[serde(default = "default_true_w")]
+    pub casts_shadow: bool,
+    /// Photometric profile index of the renderer's light profiles (`0` = none).
+    #[serde(default)]
+    pub profile_id: u16,
+}
+
+impl Default for DynamicLightDef {
+    /// A white stylised point light of intensity 1 and reach 3 cells in cell 0, shadowed.
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            cell: 0,
+            pos: [0.5, 0.5, 0.8],
+            color: [1.0, 1.0, 1.0],
+            intensity: 1.0,
+            radius: 3.0,
+            flicker: 0.0,
+            spot_dir: [0.0; 3],
+            spot_cos: 0.0,
+            units: LightUnits::Stylised,
+            shape: LightShape::Point,
+            half_size: [0.0; 2],
+            axis_u: [0.0; 3],
+            axis_v: [0.0; 3],
+            two_sided: false,
+            casts_shadow: true,
+            profile_id: 0,
+        }
+    }
+}
+
+impl DynamicLightDef {
+    /// A stylised point light: sRGB-like `color`, `intensity` in stylised units, reach `radius`
+    /// cells (what a `[[lights]]` blueprint entry without `units` makes).
+    pub fn point(
+        id: impl Into<String>,
+        cell: CellId,
+        pos: [f32; 3],
+        color: [f32; 3],
+        intensity: f32,
+        radius: f32,
+    ) -> Self {
+        Self { id: id.into(), cell, pos, color, intensity, radius, ..Self::default() }
+    }
+
+    /// A point light of `candela` cd with a linear RGB `color`; its reach follows its intensity.
+    pub fn candela(id: impl Into<String>, cell: CellId, pos: [f32; 3], color: [f32; 3], candela: f32) -> Self {
+        Self {
+            id: id.into(),
+            cell,
+            pos,
+            color,
+            intensity: candela,
+            radius: 0.0,
+            units: LightUnits::Candela,
+            ..Self::default()
+        }
+    }
+
+    /// A point light of `lumens` lm in all directions (`lumens / 4 pi` cd) with a linear RGB
+    /// `color`; its reach follows its intensity.
+    pub fn lumens(id: impl Into<String>, cell: CellId, pos: [f32; 3], color: [f32; 3], lumens: f32) -> Self {
+        Self {
+            id: id.into(),
+            cell,
+            pos,
+            color,
+            intensity: lumens,
+            radius: 0.0,
+            units: LightUnits::Lumens,
+            ..Self::default()
+        }
+    }
+
+    /// Make the source a sphere of `radius` cells (soft shadows in physical shading).
+    pub fn with_sphere(mut self, radius: f32) -> Self {
+        self.shape = LightShape::Sphere;
+        self.half_size = [radius, 0.0];
+        self
+    }
+
+    /// Make it a spot light along `dir` (in `cell`'s chart) with outer-cone cosine `cos`.
+    pub fn with_spot(mut self, dir: [f32; 3], cos: f32) -> Self {
+        self.spot_dir = dir;
+        self.spot_cos = cos;
+        self
+    }
+
+    /// Switch the light's shadows off (`casts_shadow = false`).
+    pub fn without_shadow(mut self) -> Self {
+        self.casts_shadow = false;
+        self
+    }
 }
 
 /// Spatial trigger volume compiled into cell coordinates.

@@ -38,6 +38,8 @@ struct RenderUniforms {
   vfx_counts: vec4<u32>,
   // x = local player whose view this is (sprites it owns are skipped near the camera)
   view_player: vec4<u32>,
+  // rgb = flashlight colour (linear), w = flashlight candela (physical shading)
+  flash_color_cd: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> u: RenderUniforms;

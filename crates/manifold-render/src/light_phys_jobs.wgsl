@@ -7,6 +7,10 @@ const PHYS_OUTCOME_HIT: u32 = 2u;
 const PHYS_OUTCOME_ESCAPED: u32 = 3u;
 const PHYS_OUTCOME_CUT: u32 = 4u;
 const TRANS_EPS: f32 = 0.0005;
+// Thin transmissive surfaces a camera-visible transmission ray crosses straight through,
+// counting the one it started on (stacked or crossed glass and flame cards); the next
+// transmissive surface after that is shaded as an opaque one.
+const TRANS_MAX_THIN_LAYERS: u32 = 6u;
 // Scale factor for packing reflection/transmission/shadow throughput in [0, 4] into 16-bit unorm.
 const TP_PACK_SCALE: f32 = 0.25;
 const TP_UNPACK_SCALE: f32 = 4.0;
@@ -684,6 +688,7 @@ fn phys_begin_pixel(s: PrimarySurface, h: PrimaryHit, ip: vec2<i32>, pixel_seed:
   if ((u.mode_flags.w & 0x00FFFF04u) != 0u) {
     let dyn_acc = phys_dynamic_lights(
       h.cell, h.pos, s.shade_n, view_dir, h.primary_dir, mat.f0, mat.rough, h.t, all_unshadowed, near_trans, near_sss,
+      select(0.0, VIEW_MODEL_MIN_LIGHT_DIST, hit_vm),
     );
     pp.diff = pp.diff + dyn_acc.diff;
     pp.spec = pp.spec + dyn_acc.spec;
@@ -1227,6 +1232,35 @@ fn phys_resolve_step(
     if (step.hit_inside && (*r_t + step.best_t) <= r_tmax) {
       let sec_pos = *r_o + *r_d * step.best_t;
       let sec_t = *r_t + step.best_t;
+      if (j == JOB_TRANSMIT && !med_inside && step.surf == SURF_MESH
+          && (mesh_tris[step.extra].material & TRI_FLAG_TRANSMISSIVE) != 0u
+          && pp_ray_count(pp) < TRANS_MAX_THIN_LAYERS
+          && mesh_tri_is_thin_glass(step.extra)) {
+        // Another thin card behind the first: pass straight through it (thin materials do not
+        // refract), attenuated by its tint, transmission and Fresnel loss, and pick up its own
+        // glow on the way, instead of ending the ray on it as on an opaque surface.
+        let tp_in = pp_ray_tp(pp);
+        let gstep = glass_shadow_step(step.index, step.extra, sec_pos, *r_d, sec_t, tp_in, false, vec3<f32>(0.0), 0.0);
+        if (gstep.transmitted) {
+          (*pp).spec = (*pp).spec + tp_in * mesh_tri_material_emission(step.index, step.extra, sec_pos);
+          let n2 = dot(step.n, step.n);
+          let cos_i = select(1.0, clamp(abs(dot(step.n, *r_d)) * inverseSqrt(n2), 0.0, 1.0), n2 > 1.0e-12);
+          let tp_out = gstep.tp * thin_card_fresnel_scale(step.extra, cos_i);
+          pp_set_ray_count(pp, pp_ray_count(pp) + 1u);
+          pp_set_ray_tp(pp, tp_out);
+          if (max(tp_out.r, max(tp_out.g, tp_out.b)) < 0.01) {
+            // Nothing visible gets through the stack: end with no hit behind it.
+            (*pp).slot_b.packed_meta = ((*pp).slot_b.packed_meta & ~(3u << 24u)) | (SLOT_EMPTY << 24u);
+            end_job(pp, PHYS_OUTCOME_SHADOWED);
+            return PHYS_STEP_DONE;
+          }
+          *r_o = sec_pos + *r_d * 0.002;
+          *r_t = sec_t + 0.002;
+          *r_crossed = false;
+          *w_state = WALK_CELL;
+          return PHYS_STEP_CONTINUE;
+        }
+      }
       if (j == JOB_TRANSMIT && med_inside) {
         let seg_cells = max(sec_t - (*pp).med_enter_t, 0.0);
         let cur_tp = pp_ray_tp(pp) * beer_lambert((*pp).med_sigma, seg_cells);
@@ -1503,6 +1537,12 @@ fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
   let h_pos = textureLoad(t_g_pos_t, ip, 0).xyz;
   let shade_n = decode_oct_normal(unpack2x16snorm((*pp).shade_n_oct));
   let occlusion = unpack2x16unorm((*pp).occ_gi_pad).x;
+  // A view model takes its indirect light from the probes around the camera that holds it:
+  // its own surface may lie outside the camera's cell or beyond a wall, where strict probe
+  // visibility would reject every probe.
+  let hit_vm = ((*pp).hit_meta & PP_META_VIEW_MODEL) != 0u;
+  let pr_cell = select(h_cell, min(u.counts.x, max(u.counts.y, 1u) - 1u), hit_vm);
+  let pr_pos = select(h_pos, u.cam_pos_tan.xyz, hit_vm);
 
   // Glass whose reflection ray was never started (roughness at or above REFLECT_MAX_ROUGHNESS,
   // where the frost is complete, or ray quality below High) reflects what a fully frosted
@@ -1514,13 +1554,13 @@ fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
     if (g_ndv > 1.0e-4) {
       let gm = mesh_materials.m[pp_material(pp)];
       let g_ior = select(1.5, gm.params.w, gm.params.w >= 1.0001);
-      let g_refl = probe_radiance_dir(h_cell, h_pos, reflect(-g_view, shade_n));
+      let g_refl = probe_radiance_dir(pr_cell, pr_pos, reflect(-g_view, shade_n));
       (*pp).spec = (*pp).spec + g_refl * fresnel_dielectric(g_ndv, 1.0 / g_ior);
     }
   }
   var diff_out = vec3<f32>(0.0);
   if (!is_glass) {
-    let primary_sh = probe_atlas_sh(h_cell, h_pos, shade_n, true);
+    let primary_sh = probe_atlas_sh(pr_cell, pr_pos, shade_n, true);
     // A subsurface material softens the sky and bounce light too: the probes' irradiance through
     // `subsurface_irradiance`, a cosine-distributed bounce ray by `subsurface_ratio`.
     let sss = pp_subsurface(pp);
@@ -1539,39 +1579,39 @@ fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
           pr_irr = subsurface_irradiance(pr_irr, probe_eval_sh_irradiance(primary_sh, -shade_n), sss);
         }
       } else {
-        pr_irr = probe_fill_irradiance(h_cell, h_pos, shade_n);
+        pr_irr = probe_fill_irradiance(pr_cell, pr_pos, shade_n);
         pr_rad = pr_irr / PI;
         if (sss != 0u) {
-          pr_irr = subsurface_irradiance(pr_irr, probe_fill_irradiance(h_cell, h_pos, -shade_n), sss);
+          pr_irr = subsurface_irradiance(pr_irr, probe_fill_irradiance(pr_cell, pr_pos, -shade_n), sss);
         }
       }
       indirect = select(pr_irr / PI, max(pr_irr / PI + (gi_sum - pr_rad) * gi_weight, vec3<f32>(0.0)), has_near);
     } else if (quality == 3u && gi_done) {
       indirect = gi_sum * gi_weight;
     } else {
-      indirect = probe_fill_irradiance(h_cell, h_pos, shade_n) / PI;
+      indirect = probe_fill_irradiance(pr_cell, pr_pos, shade_n) / PI;
       if (sss != 0u) {
-        indirect = subsurface_irradiance(indirect, probe_fill_irradiance(h_cell, h_pos, -shade_n) / PI, sss);
+        indirect = subsurface_irradiance(indirect, probe_fill_irradiance(pr_cell, pr_pos, -shade_n) / PI, sss);
       }
     }
     indirect = indirect * occlusion;
     // Sky and bounce light on the far side of a translucent sheet come through diffusely.
     let ind_trans = pp_translucency(pp);
     if (ind_trans > 0.0) {
-      let back_sh = probe_atlas_sh(h_cell, h_pos, -shade_n, true);
+      let back_sh = probe_atlas_sh(pr_cell, pr_pos, -shade_n, true);
       var back_irr: vec3<f32>;
       if (probes_active && back_sh.w > 0.0) {
         back_irr = probe_eval_sh_irradiance(back_sh, -shade_n);
       } else {
-        back_irr = probe_fill_irradiance(h_cell, h_pos, -shade_n);
+        back_irr = probe_fill_irradiance(pr_cell, pr_pos, -shade_n);
       }
       indirect = indirect + back_irr * (ind_trans / PI);
     }
     diff_out = ((*pp).diff + indirect) * pp_mat_kd(pp);
 
-    if (quality >= 1u
-        && (rough >= REFLECT_MAX_ROUGHNESS || quality < 2u)
-        && ((*pp).hit_meta & PP_META_VIEW_MODEL) == 0u) {
+    // Indirect specular from the probes for pixels that cast no reflection ray: rough surfaces,
+    // every surface below quality High, and view models at any roughness (they cast no rays).
+    if (quality >= 1u && (hit_vm || rough >= REFLECT_MAX_ROUGHNESS || quality < 2u)) {
       let view_dir = decode_oct_normal(unpack2x16snorm((*pp).view_dir_oct));
       let f0 = pp_mat_f0(pp);
       let ndv = clamp(dot(shade_n, view_dir), 0.0, 1.0);
@@ -1583,7 +1623,7 @@ fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
         let k1 = mix(1.0, 2.0 / 3.0, clamp(rough * rough, 0.0, 1.0));
         probe_rad = probe_eval_sh_spec(primary_sh, r_dir, k1);
       } else {
-        probe_rad = probe_fill_irradiance(h_cell, h_pos, r_dir) / PI;
+        probe_rad = probe_fill_irradiance(pr_cell, pr_pos, r_dir) / PI;
       }
       (*pp).spec = (*pp).spec + dfg * probe_rad * spec_occ;
     }
@@ -1598,7 +1638,7 @@ fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
     let behind = -decode_oct_normal(unpack2x16snorm((*pp).view_dir_oct));
     diff_out = diff_out * (1.0 - line_see);
     (*pp).spec = (*pp).spec * (1.0 - line_see);
-    (*pp).aux = (*pp).aux * (1.0 - line_see) + probe_radiance_dir(h_cell, h_pos, behind) * line_see;
+    (*pp).aux = (*pp).aux * (1.0 - line_see) + probe_radiance_dir(pr_cell, pr_pos, behind) * line_see;
   }
 
   if (u.mode_flags.y == 11u) {

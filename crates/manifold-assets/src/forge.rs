@@ -4399,6 +4399,7 @@ pub fn create_level_asset(
             flicker: 0.0,
             spot_dir: [0.0; 3],
             spot_cos: 0.0,
+            ..BlueprintLightDef::default()
         }],
         triggers: vec![],
         doors: vec![],
@@ -4651,6 +4652,7 @@ pub fn studio_preview_blueprint(mesh_id: Option<&str>, material_slug: Option<&st
                 flicker: 0.0,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+                ..BlueprintLightDef::default()
             },
             BlueprintLightDef {
                 id: "rim_cyan".into(),
@@ -4664,6 +4666,7 @@ pub fn studio_preview_blueprint(mesh_id: Option<&str>, material_slug: Option<&st
                 flicker: 0.0,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+                ..BlueprintLightDef::default()
             },
         ],
         triggers: vec![],

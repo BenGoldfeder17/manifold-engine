@@ -354,8 +354,16 @@ impl GameSession {
             self.dialogue_player -= 1;
         }
         let mut dropped = Vec::new();
+        // The guest's view models go with it, and so does what is attached to them.
+        let held: Vec<String> = self
+            .actors
+            .iter()
+            .filter(|a| a.view_model.as_ref().is_some_and(|m| m.player == i))
+            .map(|a| a.id.clone())
+            .collect();
         self.actors.retain(|a| {
-            let gone = a.view_model.as_ref().is_some_and(|m| m.player == i);
+            let gone = a.view_model.as_ref().is_some_and(|m| m.player == i)
+                || (a.view_model.is_none() && a.view_model_parent.as_ref().is_some_and(|at| held.contains(&at.parent)));
             if gone {
                 dropped.extend(a.body_id);
             }
@@ -567,11 +575,15 @@ impl GameSession {
 
     /// The camera headlamp of player `i`'s view: on with the player's flashlight, except in a
     /// built-in third-person view ([`GameSession::third_person_active`]), where the flashlight is
-    /// a spot light at the character instead ([`GameSession::build_dynamic_lights`]).
+    /// a spot light at the character instead ([`GameSession::build_dynamic_lights`]), and with
+    /// [`crate::FlashlightMode::Handheld`], where it is a spot light held away from the eye.
+    /// Colour, cone, reach and strength are [`GameSession::flashlight`]'s.
     pub fn flashlight_state_for(&self, i: usize) -> FlashlightState {
         FlashlightState {
-            enabled: self.player(i).flashlight_on && !self.third_person_active(i),
-            ..FlashlightState::default()
+            enabled: self.player(i).flashlight_on
+                && !self.third_person_active(i)
+                && self.flashlight_mode == crate::FlashlightMode::Headlamp,
+            ..self.flashlight
         }
     }
 

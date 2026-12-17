@@ -22,6 +22,8 @@ struct RenderUniforms {
   // x = decal kinds in `decal_rects` (with NONE), y = placed decals after them, zw unused
   vfx_counts: vec4<u32>,
   view_player: vec4<u32>,
+  // rgb = flashlight colour (linear), w = flashlight candela (physical shading)
+  flash_color_cd: vec4<f32>,
 }
 
 struct AtlasRectGpu {
