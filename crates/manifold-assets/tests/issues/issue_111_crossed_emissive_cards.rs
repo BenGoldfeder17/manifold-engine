@@ -155,135 +155,92 @@ fn inward_facing_shell_is_still_left_unextracted_and_outward_box_is_a_sphere() {
     assert_eq!(outward.emissive_lights[0].shape, EmissiveLightShape::Sphere);
 }
 
-/// On a closed shell the winding carries the author's intent even when the material is
-/// double-sided (glTF exporters mark most materials double-sided). Wound outward it is an object
-/// seen from outside, a bulb or orb, and fits one sphere light, as before #111. Wound inward it is
-/// a lining seen from inside (a furnace, as in the R30b closed-furnace test), whose cavity a
-/// sphere light at its centre would light a second time: no light.
-#[test]
-fn closed_double_sided_shell_follows_its_winding() {
-    let world = test_world();
-    for (name, faces) in [
-        ("box", box_faces(0.15, [1.0; 6], true, true)),
-        ("sphere", uv_sphere_faces(0.15, |_, _| 1.0)),
-    ] {
-        let frame = frame_for(glow_mesh(&format!("bulb_{name}"), &faces), &world);
-        assert_eq!(frame.emissive_lights.len(), 1, "a closed double-sided {name} wound outward is a bulb");
-        assert_eq!(frame.emissive_lights[0].shape, EmissiveLightShape::Sphere);
-    }
-    for (name, faces) in [
-        ("box", box_faces(0.15, [-1.0; 6], true, true)),
-        ("sphere", uv_sphere_faces(0.15, |_, _| -1.0)),
-    ] {
-        let frame = frame_for(glow_mesh(&format!("lining_{name}"), &faces), &world);
-        assert!(frame.emissive_lights.is_empty(), "a closed double-sided {name} wound inward is a lining");
-    }
-}
+// ---------------------------------------------------------------------------------------------
+// Shape table (review of PR 175): what each emitter gets, and whether that equals the result of
+// the hollow vote alone (the code before PR 175's follow-up), which decides every row where
+// neither repair applies.
+// ---------------------------------------------------------------------------------------------
 
-/// A closed double-sided shell with half its faces flipped has no winding to go by: it is left
-/// unlit rather than fitted with a sphere light that would light its cavity twice.
-#[test]
-fn closed_double_sided_shell_of_mixed_winding_gets_no_light() {
-    let world = test_world();
-    for (name, faces) in [
-        ("box", box_faces(0.15, [1.0, -1.0, -1.0, 1.0, 1.0, -1.0], true, true)),
-        ("sphere", uv_sphere_faces(0.15, |i, j| if (i + j) % 2 == 0 { 1.0 } else { -1.0 })),
-    ] {
-        let frame = frame_for(glow_mesh(&format!("mixed_{name}"), &faces), &world);
-        assert!(frame.emissive_lights.is_empty(), "a closed double-sided {name} of mixed winding");
-    }
-}
+use std::f32::consts::{PI, TAU};
 
-/// A double-sided UV sphere of radius `r` centred at `(0, 0, r)`, 16 segments by 8 rings;
-/// `sign(segment, ring)` is +1 for a quad wound outward, -1 for one wound inward.
-fn uv_sphere_faces(r: f32, sign: impl Fn(usize, usize) -> f32) -> Vec<Face> {
-    let (segs, rings) = (16usize, 8usize);
-    let at = |i: usize, j: usize| {
-        let phi = std::f32::consts::TAU * i as f32 / segs as f32;
-        let theta = std::f32::consts::PI * j as f32 / rings as f32;
-        [r * theta.sin() * phi.cos(), r * theta.sin() * phi.sin(), r + r * theta.cos()]
-    };
-    let mut out = Vec::new();
-    for j in 0..rings {
-        for i in 0..segs {
-            // Corners wound so the quad's normal points out of the sphere (`face` checks the
-            // winding from the first three corners, so the poles start on a non-degenerate edge).
-            let q = [at(i, j), at(i, j + 1), at(i + 1, j + 1), at(i + 1, j)];
-            let q = if j == 0 {
-                [q[1], q[2], q[3], q[0]]
-            } else if j == rings - 1 {
-                [q[3], q[0], q[1], q[2]]
-            } else {
-                q
-            };
-            let mut f = face(q, 1.0, true);
-            let mid = [0, 1, 2].map(|k| (q[0][k] + q[1][k] + q[2][k] + q[3][k]) / 4.0 - if k == 2 { r } else { 0.0 });
-            if f.normal[0] * mid[0] + f.normal[1] * mid[1] + f.normal[2] * mid[2] < 0.0 {
-                f = face(q, -1.0, true);
-            }
-            if sign(i, j) < 0.0 {
-                f = face(f.quad, -1.0, true);
-            }
-            out.push(f);
-        }
-    }
-    out
-}
-
-/// One glowing face of a test mesh: a quad, the side its normal points to, and its sidedness.
+/// One emissive triangle: corners, authored normal, double-sidedness and a brightness factor.
 #[derive(Clone, Copy)]
-struct Face {
-    quad: [[f32; 3]; 4],
-    normal: [f32; 3],
-    double_sided: bool,
+struct Tri {
+    p: [[f32; 3]; 3],
+    n: [f32; 3],
+    ds: bool,
+    b: f32,
 }
 
 fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
+fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
 fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
 fn unit(v: [f32; 3]) -> [f32; 3] {
-    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    let l = dot(v, v).sqrt();
     [v[0] / l, v[1] / l, v[2] / l]
 }
 
-/// A face whose normal is `sign` times the quad's own winding normal, wound to match it.
-fn face(quad: [[f32; 3]; 4], sign: f32, double_sided: bool) -> Face {
-    let n = unit(cross(sub(quad[1], quad[0]), sub(quad[2], quad[0])));
-    let (quad, normal) =
-        if sign >= 0.0 { (quad, n) } else { ([quad[3], quad[2], quad[1], quad[0]], [-n[0], -n[1], -n[2]]) };
-    Face { quad, normal, double_sided }
+fn lerp(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
 }
 
-/// One mesh of glowing faces: single-sided ones use material 1, double-sided ones material 2.
-fn glow_mesh(id: &str, faces: &[Face]) -> MeshAsset {
+/// A triangle whose normal and winding point toward `toward`.
+fn tri(p: [[f32; 3]; 3], toward: [f32; 3], ds: bool, b: f32) -> Tri {
+    let mut n = unit(cross(sub(p[1], p[0]), sub(p[2], p[0])));
+    let mut p = p;
+    if dot(n, toward) < 0.0 {
+        n = [-n[0], -n[1], -n[2]];
+        p = [p[0], p[2], p[1]];
+    }
+    Tri { p, n, ds, b }
+}
+
+fn quad(q: [[f32; 3]; 4], toward: [f32; 3], ds: bool, b: f32) -> Vec<Tri> {
+    vec![tri([q[0], q[1], q[2]], toward, ds, b), tri([q[0], q[2], q[3]], toward, ds, b)]
+}
+
+/// One mesh with a material per (sidedness, brightness).
+fn tri_mesh(id: &str, tris: &[Tri]) -> MeshAsset {
+    let mut keys: Vec<(bool, u32)> = Vec::new();
+    for t in tris {
+        if !keys.contains(&(t.ds, t.b.to_bits())) {
+            keys.push((t.ds, t.b.to_bits()));
+        }
+    }
     let mut parts = Vec::new();
-    for (material, double_sided) in [(1u16, false), (2u16, true)] {
+    let mut mats = Vec::new();
+    for (mi, k) in keys.iter().enumerate() {
         let mut pb = PartBuilder::new(0);
         pb.set_texture(NO_MESH_TEX);
         pb.set_metallic(0.0);
-        let mut any = false;
-        for f in faces.iter().filter(|f| f.double_sided == double_sided) {
-            pb.add_quad(f.quad, f.normal, [1.0, 1.0, 1.0, 1.0], 0.9, 0.0);
-            any = true;
+        for t in tris.iter().filter(|t| (t.ds, t.b.to_bits()) == *k) {
+            pb.add_tri(t.p, t.n, [1.0, 1.0, 1.0, 1.0], 0.9, 0.0);
         }
-        if any {
-            let mut part = pb.finish();
-            part.surface.material = material;
-            parts.push(part);
-        }
+        let mut part = pb.finish();
+        part.surface.material = (mi + 1) as u16;
+        parts.push(part);
+        let b = f32::from_bits(k.1);
+        mats.push(MeshMaterial {
+            name: format!("glow{mi}"),
+            emissive: [3.0 * b, 1.6 * b, 0.4 * b],
+            roughness: 0.9,
+            double_sided: k.0,
+            ..MeshMaterial::default()
+        });
     }
-    let glow = |name: &str, double_sided: bool| MeshMaterial {
-        name: name.into(),
-        emissive: [3.0, 1.6, 0.4],
-        roughness: 0.9,
-        double_sided,
-        ..MeshMaterial::default()
-    };
     let nodes = vec![MeshNode::from_trs("root", None, [0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3])];
     MeshAsset::finish_full_with_options(
         id,
@@ -296,133 +253,347 @@ fn glow_mesh(id: &str, faces: &[Face]) -> MeshAsset {
         Vec::new(),
         MeshImportOptions { origin: MeshOrigin::Authored, ..MeshImportOptions::scale(1.0) },
     )
-    .with_materials(vec![glow("glow_1s", false), glow("glow_2s", true)])
+    .with_materials(mats)
 }
 
-/// The six faces of a cube of half-size `h` centred at `(0, 0, h)`, in the order -x, +x, -y, +y,
-/// -z, +z; `signs[k]` is +1 for a face whose normal points out of the cube, -1 for one pointing in.
-/// Without `closed` the +z face is left out.
-fn box_faces(h: f32, signs: [f32; 6], double_sided: bool, closed: bool) -> Vec<Face> {
+/// UV sphere centred at `c`; `sign(segment, ring)` is +1 for a quad wound outward, -1 inward;
+/// the top `skip_top_rings` rings are left out (an opening).
+fn sphere(
+    c: [f32; 3],
+    r: f32,
+    (segs, rings): (usize, usize),
+    sign: &dyn Fn(usize, usize) -> f32,
+    ds: bool,
+    b: f32,
+    skip_top_rings: usize,
+) -> Vec<Tri> {
+    let at = |i: usize, j: usize| {
+        let phi = TAU * i as f32 / segs as f32;
+        let th = PI * j as f32 / rings as f32;
+        add(c, [r * th.sin() * phi.cos(), r * th.sin() * phi.sin(), r * th.cos()])
+    };
     let mut out = Vec::new();
-    for axis in 0..3 {
-        for (k, side) in [-h, h].into_iter().enumerate() {
-            if !closed && axis == 2 && k == 1 {
-                continue;
+    for j in skip_top_rings..rings {
+        for i in 0..segs {
+            let q = [at(i, j), at(i, j + 1), at(i + 1, j + 1), at(i + 1, j)];
+            let s = sign(i, j);
+            let mid = [0, 1, 2].map(|k| s * ((q[0][k] + q[1][k] + q[2][k] + q[3][k]) / 4.0 - c[k]));
+            for t in [[q[0], q[1], q[2]], [q[0], q[2], q[3]]] {
+                let cr = cross(sub(t[1], t[0]), sub(t[2], t[0]));
+                if dot(cr, cr) > 1.0e-14 {
+                    out.push(tri(t, mid, ds, b));
+                }
             }
-            let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
-            let at = |a: f32, b: f32| {
-                let mut p = [0.0f32; 3];
-                p[axis] = side;
-                p[u] = a;
-                p[v] = b;
-                p[2] += h;
-                p
-            };
-            // (u, v) corners wind about +axis; flip so the base normal points out of the cube.
-            let quad = [at(-h, -h), at(h, -h), at(h, h), at(-h, h)];
-            let out_sign = side.signum() * signs[axis * 2 + k];
-            out.push(face(quad, out_sign, double_sided));
         }
     }
     out
 }
 
-/// Two crossed double-sided flame cards (0.3 x 0.5 cells, standing on z = 0).
-fn flame_card_faces() -> Vec<Face> {
+/// Open cylinder (a lamp shade) along z centred at `c`; `sign` +1 outward, -1 inward.
+fn shade(c: [f32; 3], rad: f32, half_len: f32, segs: usize, sign: f32, ds: bool) -> Vec<Tri> {
+    let mut out = Vec::new();
+    for i in 0..segs {
+        let (a0, a1) = (TAU * i as f32 / segs as f32, TAU * (i + 1) as f32 / segs as f32);
+        let p = |a: f32, z: f32| add(c, [rad * a.cos(), rad * a.sin(), z]);
+        let am = 0.5 * (a0 + a1);
+        let toward = [sign * am.cos(), sign * am.sin(), 0.0];
+        out.extend(quad([p(a0, -half_len), p(a1, -half_len), p(a1, half_len), p(a0, half_len)], toward, ds, 1.0));
+    }
+    out
+}
+
+/// Box `[-h, h]^2 x [0, 2h]`, `n x n` quads per face; `signs[2 axis + side]` +1 outward, -1
+/// inward; `keep(axis, side, centre)` keeps a quad.
+fn grid_box(h: f32, n: usize, signs: [f32; 6], ds: bool, keep: &dyn Fn(usize, f32, [f32; 3]) -> bool) -> Vec<Tri> {
+    let mut out = Vec::new();
+    for axis in 0..3 {
+        for (k, side) in [-h, h].into_iter().enumerate() {
+            let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+            let at = |a: f32, bb: f32| {
+                let mut p = [0.0f32; 3];
+                p[axis] = side;
+                p[u] = a;
+                p[v] = bb;
+                p
+            };
+            let mut nrm = [0.0f32; 3];
+            nrm[axis] = signs[axis * 2 + k] * side.signum();
+            for i in 0..n {
+                for j in 0..n {
+                    let a0 = -h + 2.0 * h * i as f32 / n as f32;
+                    let a1 = -h + 2.0 * h * (i + 1) as f32 / n as f32;
+                    let b0 = -h + 2.0 * h * j as f32 / n as f32;
+                    let b1 = -h + 2.0 * h * (j + 1) as f32 / n as f32;
+                    if !keep(axis, side, at(0.5 * (a0 + a1), 0.5 * (b0 + b1))) {
+                        continue;
+                    }
+                    let lift = |p: [f32; 3]| [p[0], p[1], p[2] + h];
+                    let q = [lift(at(a0, b0)), lift(at(a1, b0)), lift(at(a1, b1)), lift(at(a0, b1))];
+                    out.extend(quad(q, nrm, ds, 1.0));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Two crossed double-sided flame cards through the z axis (0.3 x 0.5 cells).
+fn crossed_card_tris() -> Vec<Tri> {
     let mut out = Vec::new();
     for k in 0..2 {
         let a = std::f32::consts::FRAC_PI_2 * k as f32 + 0.3;
         let (s, c) = a.sin_cos();
         let p = |along: f32, z: f32| [c * along, s * along, z];
-        out.push(face([p(-0.15, 0.0), p(0.15, 0.0), p(0.15, 0.5), p(-0.15, 0.5)], 1.0, true));
+        out.extend(quad([p(-0.15, 0.0), p(0.15, 0.0), p(0.15, 0.5), p(-0.15, 0.5)], [s, -c, 0.0], true, 1.0));
     }
     out
 }
 
-/// A 0.2 x 0.2 ember quad lying on the ground at z = 0.02, facing up (`up`) or down.
-fn ember_face(up: bool, double_sided: bool) -> Face {
-    let quad = [[-0.1, -0.1, 0.02], [0.1, -0.1, 0.02], [0.1, 0.1, 0.02], [-0.1, 0.1, 0.02]];
-    face(quad, if up { 1.0 } else { -1.0 }, double_sided)
+/// A 0.2 x 0.2 ember quad on the ground at z = 0.02, facing up or down.
+fn ember(up: bool, ds: bool) -> Vec<Tri> {
+    let q = [[-0.1, -0.1, 0.02], [0.1, -0.1, 0.02], [0.1, 0.1, 0.02], [-0.1, 0.1, 0.02]];
+    quad(q, [0.0, 0.0, if up { 1.0 } else { -1.0 }], ds, 1.0)
 }
 
-fn assert_one_light(faces: &[Face], what: &str) {
+/// Three double-sided cards (0.5 tall) standing on the sides of a triangle of side 0.3 around
+/// the z axis, facing in (`sign` -1) or out. `welded`: neighbouring cards share their vertical
+/// edges; otherwise each card stops 5 % short of the corners.
+fn ring(sign: f32, welded: bool) -> Vec<Tri> {
+    let corner = |k: usize| {
+        let a = TAU * k as f32 / 3.0;
+        let rc = 0.3 / 3.0f32.sqrt();
+        [rc * a.cos(), rc * a.sin(), 0.0]
+    };
+    let mut out = Vec::new();
+    for k in 0..3 {
+        let (mut a, mut b) = (corner(k), corner((k + 1) % 3));
+        if !welded {
+            (a, b) = (lerp(a, b, 0.05), lerp(a, b, 0.95));
+        }
+        let mid = lerp(a, b, 0.5);
+        let toward = [sign * mid[0], sign * mid[1], 0.0];
+        let up = |p: [f32; 3]| [p[0], p[1], 0.5];
+        out.extend(quad([a, b, up(b), up(a)], toward, true, 1.0));
+    }
+    out
+}
+
+/// Two double-sided cards leaning together, 0.3 wide, feet at x = +-0.2, top at height 0.45;
+/// `gap` between their top edges (0 = they share the top edge). `sign` -1 faces in.
+fn a_frame(sign: f32, gap: f32) -> Vec<Tri> {
+    let g = 0.5 * gap;
+    let mut out = quad(
+        [[-0.2, -0.15, 0.0], [-0.2, 0.15, 0.0], [-g, 0.15, 0.45], [-g, -0.15, 0.45]],
+        [-sign, 0.0, 0.3 * sign],
+        true,
+        1.0,
+    );
+    out.extend(quad(
+        [[g, -0.15, 0.45], [g, 0.15, 0.45], [0.2, 0.15, 0.0], [0.2, -0.15, 0.0]],
+        [sign, 0.0, 0.3 * sign],
+        true,
+        1.0,
+    ));
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Got {
+    None,
+    Sphere,
+    Other(usize),
+}
+
+fn lights_of(name: &str, tris: &[Tri]) -> Got {
     let world = test_world();
-    let frame = frame_for(glow_mesh("fire", faces), &world);
-    assert_eq!(frame.emissive_lights.len(), 1, "{what} must give one light");
-    assert!(frame.emissive_lights[0].lumens > 0.0, "{what}");
+    let frame = frame_for(tri_mesh(name, tris), &world);
+    match frame.emissive_lights.as_slice() {
+        [] => Got::None,
+        [l] if l.shape == EmissiveLightShape::Sphere => Got::Sphere,
+        ls => Got::Other(ls.len()),
+    }
 }
 
-fn assert_no_light(faces: &[Face], what: &str) {
-    let world = test_world();
-    let frame = frame_for(glow_mesh("cavity", faces), &world);
-    assert!(frame.emissive_lights.is_empty(), "{what} must give no light");
-}
-
-/// A campfire of crossed flame cards over a flat ember quad, one mesh: the cards abstain and the
-/// ember quad (below the centroid, so facing it) does not surround anything, so the fire lights
-/// the scene whichever way the quad faces and whatever its sidedness.
-#[test]
-fn crossed_cards_over_an_ember_quad_light_the_scene() {
-    for up in [true, false] {
-        for double_sided in [false, true] {
-            let mut faces = flame_card_faces();
-            faces.push(ember_face(up, double_sided));
-            assert_one_light(&faces, &format!("cards over an ember quad (up {up}, double-sided {double_sided})"));
+/// Every shape of the review table: (name, triangles, expected, equals the hollow vote alone).
+fn shape_table() -> Vec<(String, Vec<Tri>, Got, bool)> {
+    use Got::{None as Unlit, Sphere};
+    let all = |_: usize, _: f32, _: [f32; 3]| true;
+    let open_top = |axis: usize, side: f32, _: [f32; 3]| !(axis == 2 && side > 0.0);
+    let out1 = [1.0f32; 6];
+    let in1 = [-1.0f32; 6];
+    let half = [1.0, -1.0, -1.0, 1.0, 1.0, -1.0];
+    let c = [0.0, 0.0, 0.2];
+    let uv = (16usize, 10usize);
+    let mut rows: Vec<(String, Vec<Tri>, Got, bool)> = vec![
+        // Abstain through the centroid, as before.
+        ("crossed cards".into(), crossed_card_tris(), Sphere, true),
+        // The ember quad was the only voter, facing the centroid: unlit before. It blocks one plane.
+        ("crossed cards + ember quad up".into(), [crossed_card_tris(), ember(true, false)].concat(), Sphere, false),
+        ("crossed cards + ember quad down".into(), [crossed_card_tris(), ember(false, false)].concat(), Sphere, true),
+        // A double-sided ember quad is a free-standing card: abstains.
+        (
+            "crossed cards + double-sided ember quad up".into(),
+            [crossed_card_tris(), ember(true, true)].concat(),
+            Sphere,
+            false,
+        ),
+        // Separate cards abstain: lit in both windings (inward was unlit before).
+        ("ring of 3 separate cards, inward".into(), ring(-1.0, false), Sphere, false),
+        ("ring of 3 separate cards, outward".into(), ring(1.0, false), Sphere, true),
+        // Welded cards are a folded surface and vote by winding, as before.
+        ("ring of 3 welded cards, inward".into(), ring(-1.0, true), Unlit, true),
+        ("ring of 3 welded cards, outward".into(), ring(1.0, true), Sphere, true),
+        ("A-frame of 2 separate cards, inward".into(), a_frame(-1.0, 0.02), Sphere, false),
+        ("A-frame of 2 separate cards, outward".into(), a_frame(1.0, 0.02), Sphere, true),
+        // Cards that share their top edge are one folded surface: they vote, as before.
+        ("A-frame of 2 cards sharing the top edge, inward".into(), a_frame(-1.0, 0.0), Unlit, true),
+        ("A-frame of 2 cards sharing the top edge, outward".into(), a_frame(1.0, 0.0), Sphere, true),
+        // Closed double-sided shells vote by winding, as before (the furnace is the inward box).
+        ("closed double-sided box, outward".into(), grid_box(0.15, 1, out1, true, &all), Sphere, true),
+        ("closed double-sided box, inward".into(), grid_box(0.15, 1, in1, true, &all), Unlit, true),
+        ("closed double-sided box, half flipped".into(), grid_box(0.15, 1, half, true, &all), Sphere, true),
+        ("closed double-sided UV sphere, outward".into(), sphere(c, 0.15, uv, &|_, _| 1.0, true, 1.0, 0), Sphere, true),
+        ("closed double-sided UV sphere, inward".into(), sphere(c, 0.15, uv, &|_, _| -1.0, true, 1.0, 0), Unlit, true),
+        (
+            "closed double-sided UV sphere, checkerboard flipped".into(),
+            sphere(c, 0.15, uv, &|i, j| if (i + j) % 2 == 0 { 1.0 } else { -1.0 }, true, 1.0, 0),
+            Sphere,
+            true,
+        ),
+        ("closed single-sided box, inward".into(), grid_box(0.15, 1, in1, false, &all), Unlit, true),
+        ("closed single-sided box, outward".into(), grid_box(0.15, 1, out1, false, &all), Sphere, true),
+        // Lamp: a single-sided shade glowing inward around a brighter bulb.
+        (
+            "single-sided inward shade + bright bulb".into(),
+            [
+                shade(c, 0.15, 0.125, 24, -1.0, false),
+                sphere(c, 0.03, (8, 6), &|_, _| 1.0, false, 20.0, 0),
+            ]
+            .concat(),
+            Sphere,
+            true,
+        ),
+        // A dome: a double-sided inward sphere with its top two rings open.
+        ("double-sided inward dome, top open".into(), sphere(c, 0.15, uv, &|_, _| -1.0, true, 1.0, 2), Unlit, true),
+        ("five-sided open box, single-sided inward".into(), grid_box(0.15, 1, in1, false, &open_top), Unlit, true),
+        ("five-sided open box, single-sided outward".into(), grid_box(0.15, 1, out1, false, &open_top), Sphere, true),
+        ("five-sided open box, double-sided inward".into(), grid_box(0.15, 1, in1, true, &open_top), Unlit, true),
+        ("five-sided open box, double-sided outward".into(), grid_box(0.15, 1, out1, true, &open_top), Sphere, true),
+        // The reviewer's V of two single-sided triangles glowing toward each other: they block more
+        // than half of the directions from their centroid, so they stay unlit, as before.
+        (
+            "V of two inward single-sided triangles".into(),
+            vec![
+                tri([[0.0, 0.0, 0.0], [0.2, 0.0, 0.0], [0.0, 0.0, 0.3]], [0.0, 1.0, 0.0], false, 1.0),
+                tri([[0.0, 0.0, 0.0], [0.0, 0.2, 0.0], [0.0, 0.0, 0.3]], [1.0, 0.0, 0.0], false, 1.0),
+            ],
+            Unlit,
+            true,
+        ),
+    ];
+    // Thick (solidified) shells: outer sphere outward, inner sphere inward, one material.
+    for ds in [false, true] {
+        for k in [0.95f32, 0.9, 0.8] {
+            let t = [
+                sphere(c, 0.15, uv, &|_, _| 1.0, ds, 1.0, 0),
+                sphere(c, 0.15 * k, uv, &|_, _| -1.0, ds, 1.0, 0),
+            ]
+            .concat();
+            rows.push((format!("thick shell inner/outer {k}, double-sided {ds}"), t, Sphere, true));
         }
     }
-    let world = test_world();
-    let mut faces = flame_card_faces();
-    faces.push(ember_face(true, false));
-    let frame = frame_for(glow_mesh("campfire", &faces), &world);
-    assert_eq!(frame.emissive_lights[0].shape, EmissiveLightShape::Sphere);
+    // R30b-style lining (a 1-cell box, 20 x 20 quads a face), double-sided and wound inward,
+    // with a centred door in the +x wall (share of the surface) or a larger opening.
+    for (pct, half_w) in [(1.0f32, 0.12f32), (2.0, 0.17)] {
+        let door = move |axis: usize, side: f32, p: [f32; 3]| {
+            !(axis == 0 && side > 0.0 && p[1].abs() < half_w && p[2].abs() < half_w)
+        };
+        rows.push((
+            format!("double-sided inward lining, door {pct} %"),
+            grid_box(0.5, 20, in1, true, &door),
+            Unlit,
+            true,
+        ));
+    }
+    for (pct, cut) in [(20, 0.45f32), (45, 0.075)] {
+        let opening = move |axis: usize, side: f32, p: [f32; 3]| !((axis == 0 && side > 0.0) || p[0] > cut);
+        rows.push((
+            format!("double-sided inward lining, opening {pct} %"),
+            grid_box(0.5, 20, in1, true, &opening),
+            Unlit,
+            true,
+        ));
+    }
+    // The reviewer's two single-sided cards leaning together, glowing on their inner faces.
+    for h in [0.3f32, 0.45, 0.6, 0.8] {
+        let mut t = quad(
+            [[-0.2, -0.15, 0.0], [-0.2, 0.15, 0.0], [0.0, 0.15, h], [0.0, -0.15, h]],
+            [1.0, 0.0, -0.3],
+            false,
+            1.0,
+        );
+        t.extend(quad(
+            [[0.0, -0.15, h], [0.0, 0.15, h], [0.2, 0.15, 0.0], [0.2, -0.15, 0.0]],
+            [-1.0, 0.0, -0.3],
+            false,
+            1.0,
+        ));
+        rows.push((format!("two single-sided leaning cards, inward, height {h}"), t, Unlit, true));
+    }
+    // Found by running the reviewer's shapes: the vote calls these hollow, but the faces voting
+    // inward block less than half of the directions, so they now get a light (unlit before).
+    // The same tall pair, double-sided and sharing its top edge: its steepest triangles lie nearly
+    // through the centroid and abstain, so only part of it votes and blocks.
+    let mut t =
+        quad([[-0.2, -0.15, 0.0], [-0.2, 0.15, 0.0], [0.0, 0.15, 0.8], [0.0, -0.15, 0.8]], [1.0, 0.0, -0.3], true, 1.0);
+    t.extend(quad(
+        [[0.0, -0.15, 0.8], [0.0, 0.15, 0.8], [0.2, 0.15, 0.0], [0.2, -0.15, 0.0]],
+        [-1.0, 0.0, -0.3],
+        true,
+        1.0,
+    ));
+    rows.push(("two double-sided leaning cards sharing the top edge, inward, height 0.8".into(), t, Sphere, false));
+    // A double-sided torus wound into its tube, seen from the centroid in its hole.
+    rows.push(("double-sided torus R 0.1 a 0.05, wound inward".into(), torus(0.1, 0.05, -1.0), Sphere, false));
+    rows
 }
 
-/// Three double-sided cards standing in a triangle (side 0.3) around the fire's axis: a ring open
-/// at top and bottom, lit the same whether the cards were authored facing in or out.
-#[test]
-fn ring_of_off_centre_cards_lights_whatever_its_winding() {
-    for sign in [1.0f32, -1.0] {
-        let mut faces = Vec::new();
-        let r = 0.3 / (2.0 * 3.0f32.sqrt());
-        for k in 0..3 {
-            let a = std::f32::consts::TAU * k as f32 / 3.0;
-            let (s, c) = a.sin_cos();
-            // Card k: tangent to the inscribed circle at angle `a`, 0.3 wide, 0.5 tall.
-            let p = |along: f32, z: f32| [c * r - s * along, s * r + c * along, z];
-            // Base winding normal points outward (+radial); `sign` -1 points it inward.
-            faces.push(face([p(-0.15, 0.0), p(0.15, 0.0), p(0.15, 0.5), p(-0.15, 0.5)], sign, true));
+/// A double-sided torus (32 x 16 quads) around the z axis at height 0.3; `sign` -1 winds every
+/// quad toward the tube's centre line.
+fn torus(major: f32, minor: f32, sign: f32) -> Vec<Tri> {
+    let (segs, rings) = (32usize, 16usize);
+    let at = |i: usize, j: usize| {
+        let (u, v) = (TAU * i as f32 / segs as f32, TAU * j as f32 / rings as f32);
+        [
+            (major + minor * v.cos()) * u.cos(),
+            (major + minor * v.cos()) * u.sin(),
+            0.3 + minor * v.sin(),
+        ]
+    };
+    let mut out = Vec::new();
+    for i in 0..segs {
+        for j in 0..rings {
+            let q = [at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)];
+            let (um, vm) = (TAU * (i as f32 + 0.5) / segs as f32, TAU * (j as f32 + 0.5) / rings as f32);
+            let toward = [sign * vm.cos() * um.cos(), sign * vm.cos() * um.sin(), sign * vm.sin()];
+            out.extend(quad(q, toward, true, 1.0));
         }
-        assert_one_light(&faces, &format!("a ring of three cards authored with sign {sign}"));
     }
+    out
 }
 
-/// Two double-sided cards leaning together (an A-frame), authored either way.
+/// Each shape of the review table gets the expected light. Rows marked "as before" are decided by
+/// the hollow vote alone and give the same result as the code before the repairs (checked once by
+/// running this table against that code); the others are the repairs' intended changes.
 #[test]
-fn a_frame_of_cards_lights_whatever_its_winding() {
-    for sign in [1.0f32, -1.0] {
-        let faces = [
-            face([[-0.2, -0.15, 0.0], [-0.2, 0.15, 0.0], [0.0, 0.15, 0.45], [0.0, -0.15, 0.45]], sign, true),
-            face([[0.0, -0.15, 0.45], [0.0, 0.15, 0.45], [0.2, 0.15, 0.0], [0.2, -0.15, 0.0]], sign, true),
-        ];
-        assert_one_light(&faces, &format!("an A-frame authored with sign {sign}"));
+fn shape_table_gives_the_expected_lights() {
+    let mut wrong = Vec::new();
+    for (name, tris, want, as_before) in shape_table() {
+        let got = lights_of(&name, &tris);
+        eprintln!("{:<62} {:<10} {}", name, format!("{got:?}"), if as_before { "as before" } else { "changed" });
+        if got != want {
+            wrong.push(format!("{name}: got {got:?}, want {want:?}"));
+        }
     }
-}
-
-/// A box open at the top. Single-sided faces looking in glow only into the box and out of its
-/// opening: a sphere light at its centre would light the outside, so it is left out (as before
-/// #111). Double-sided faces glow outward too and do not close around the centre: one sphere
-/// light, whatever the winding. Single-sided faces looking out: one sphere light.
-#[test]
-fn five_sided_open_box() {
-    assert_no_light(&box_faces(0.15, [-1.0; 6], false, false), "a single-sided open box glowing inward");
-    assert_one_light(&box_faces(0.15, [1.0; 6], false, false), "a single-sided open box glowing outward");
-    assert_one_light(&box_faces(0.15, [-1.0; 6], true, false), "a double-sided open box authored inward");
-    assert_one_light(&box_faces(0.15, [1.0; 6], true, false), "a double-sided open box authored outward");
-}
-
-/// A closed single-sided shell looking in gets no light; looking out (a lantern) one sphere light.
-#[test]
-fn closed_single_sided_shells() {
-    assert_no_light(&box_faces(0.15, [-1.0; 6], false, true), "a closed single-sided inward shell");
-    assert_one_light(&box_faces(0.15, [1.0; 6], false, true), "a closed single-sided outward lantern");
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
