@@ -637,7 +637,11 @@ impl Atmosphere {
             .or_else(|| normalize3_f64(SkySettings::default().sun_dir))
             .unwrap_or([0.0, 0.0, 1.0]);
         let dir = [dir64[0] as f32, dir64[1] as f32, dir64[2] as f32];
-        let r = if angular_radius.is_finite() { angular_radius.clamp(1.0e-4, 0.2) } else { 0.00465 };
+        let r = if angular_radius.is_finite() {
+            angular_radius.clamp(1.0e-4, crate::environment::PHYSICAL_SUN_RADIUS_MAX)
+        } else {
+            0.00465
+        };
 
         if dir64[2] <= 0.0 {
             return PhysicalSun { dir, illuminance_rgb: [0.0; 3], illuminance_lux: 0.0, radiance: [0.0; 3] };
@@ -873,8 +877,11 @@ pub fn physical_sky_map(sky: &SkySettings, width: u32, with_sun_disc: bool) -> E
         return base_map;
     }
 
-    let radius =
-        f64::from(if sky.sun_angular_radius.is_finite() { sky.sun_angular_radius.clamp(1.0e-4, 0.2) } else { 0.00465 });
+    let radius = f64::from(if sky.sun_angular_radius.is_finite() {
+        sky.sun_angular_radius.clamp(1.0e-4, crate::environment::PHYSICAL_SUN_RADIUS_MAX)
+    } else {
+        0.00465
+    });
     let cos_sun = radius.cos();
     let sun_dir = [f64::from(sun.dir[0]), f64::from(sun.dir[1]), f64::from(sun.dir[2])];
     let texel_angle = PI64 / f64::from(h);

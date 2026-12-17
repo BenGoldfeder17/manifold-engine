@@ -283,7 +283,9 @@ pub fn physical_sky_notes_by_kind(
             "sky.moon and sky.night are only used by SkyModel::Physical (set sky.model = \"physical\")".to_string(),
         ));
     }
-    let fog_on = fog_density.is_finite() && fog_density > 0.0;
+    // A game that sets `height_fog.density` has set up its physical fog apart from the stylised
+    // one (#119): its stylised `fog_color` is no surprise there, and there is nothing to note.
+    let fog_on = fog_density.is_finite() && fog_density > 0.0 && sky.height_fog.density.is_none();
     if fog_on && fog_color != LevelMeta::default().fog_color && sky.height_fog.albedo == HeightFog::default().albedo {
         out.push((
             SkyNoteKind::FogColor,

@@ -5,7 +5,11 @@ use manifold_core::topo::{Unfolded, pass_link, unfold_within};
 use manifold_core::view::Camera;
 use manifold_core::world::{CellId, Pose, World};
 
-/// Most cells one table floods (the cells most portal steps away are left out beyond it).
+/// Most cells one table floods (the cells most portal steps away are left out beyond it). A pose
+/// in a cell left out is "beyond the range" to [`ViewDistances::distance_to`], so
+/// `ExtraMesh::cull_distance` culls it and a mesh LOD chain draws its last level for it, whatever
+/// its true distance. About `pi * range^2` cells lie within `range` in an open grid, so the cap
+/// bites from a range of about 70 cells; a game with a larger world keeps its distances below that.
 pub const VIEW_DISTANCE_MAX_CELLS: usize = 16_384;
 
 /// Horizontal distances (cells) from one camera to poses within a range of it, through portals

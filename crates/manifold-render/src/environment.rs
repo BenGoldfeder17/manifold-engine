@@ -506,6 +506,15 @@ pub(crate) struct UploadKey {
     pub scale_bits: u32,
 }
 
+/// Height (z of the unit direction) at or below which the physical light shaders use no direct
+/// light: a sun or moon lower than this lights nothing, and the moon takes the direct-light slot
+/// from a sun this low. One value for the renderer's moon hand-over, the fog-shafts test and the
+/// CPU reference's sun ([`crate::reference::ref_sun_from_settings`]), so they cannot drift.
+pub(crate) const DIRECT_LIGHT_MIN_Z: f32 = 0.01;
+/// Largest angular radius (radians) of the sun or moon under physical shading; larger values are
+/// clamped to it ([`crate::atmosphere::Atmosphere::sun`], [`crate::night_sky`], the sun below).
+pub(crate) const PHYSICAL_SUN_RADIUS_MAX: f32 = 0.2;
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum SunOverride {
     FromSettings,
@@ -586,7 +595,7 @@ fn gradient_key(sky: &SkySettings) -> [u32; 17] {
 fn gradient_cloud_light(u: &EnvUniforms) -> Option<crate::clouds::CloudLight> {
     let [r, g, b, lux] = u.sun_radiance;
     let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    if !(lux > 0.0 && y > 0.0 && u.sun_dir_radius[2] > 0.01) {
+    if !(lux > 0.0 && y > 0.0 && u.sun_dir_radius[2] > DIRECT_LIGHT_MIN_Z) {
         return None;
     }
     let k = lux / y;
@@ -624,21 +633,61 @@ fn rot_z_unit(dir: [f32; 3], yaw: f32) -> [f32; 3] {
     if len > 1.0e-12 && len.is_finite() { [x / len, y / len, z / len] } else { [0.0, 0.0, 1.0] }
 }
 
-fn sanitize_physical_sun_dir(dir: [f32; 3], warned: &mut bool) -> [f32; 3] {
+/// The unit sun direction the physical model uses for `dir`, and whether `dir` (zero or
+/// non-finite) was replaced by the default direction.
+pub(crate) fn physical_sun_dir(dir: [f32; 3]) -> ([f32; 3], bool) {
     let finite = dir.iter().all(|v| v.is_finite());
     if finite {
         let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
         if len > 1.0e-12 && len.is_finite() {
-            return [dir[0] / len, dir[1] / len, dir[2] / len];
+            return ([dir[0] / len, dir[1] / len, dir[2] / len], false);
         }
-    }
-    if !*warned {
-        *warned = true;
-        eprintln!("manifold-render: zero or non-finite SkySettings::sun_dir replaced with default (warned once)");
     }
     let def = SkySettings::default().sun_dir;
     let len = (def[0] * def[0] + def[1] * def[1] + def[2] * def[2]).sqrt().max(1.0e-12);
-    [def[0] / len, def[1] / len, def[2] / len]
+    ([def[0] / len, def[1] / len, def[2] / len], true)
+}
+
+fn sanitize_physical_sun_dir(dir: [f32; 3], warned: &mut bool) -> [f32; 3] {
+    let (dir, replaced) = physical_sun_dir(dir);
+    if replaced && !*warned {
+        *warned = true;
+        eprintln!("manifold-render: zero or non-finite SkySettings::sun_dir replaced with default (warned once)");
+    }
+    dir
+}
+
+/// The sun illuminance (lux) the physical model uses for `lux`: itself when finite and not
+/// negative, else the default (100,000).
+pub(crate) fn physical_sun_lux(lux: f32) -> f32 {
+    if lux.is_finite() && lux >= 0.0 { lux } else { SkySettings::default().sun_illuminance_lux }
+}
+
+/// The sun's angular radius the physical model uses for `radius`: clamped to
+/// `1e-4..=`[`PHYSICAL_SUN_RADIUS_MAX`], and `0.00465` (the real sun) when not finite.
+pub(crate) fn physical_sun_radius(radius: f32) -> f32 {
+    if radius.is_finite() { radius.clamp(1.0e-4, PHYSICAL_SUN_RADIUS_MAX) } else { 0.00465 }
+}
+
+/// The one direct light of a physical frame, before cloud shading: the sun (`sun_dir`, `lux` and
+/// `radius` as [`physical_sun_dir`], [`physical_sun_lux`] and [`physical_sun_radius`] give them),
+/// or the moon (`SkySettings::moon`) once the sun gives none: no light left after the
+/// atmosphere, or lower than [`DIRECT_LIGHT_MIN_Z`], where the shaders drop it. The CPU reference
+/// ([`crate::reference::ref_sun_from_settings`]) calls this too.
+pub(crate) fn physical_direct_light(
+    atm: &Atmosphere,
+    moon: &manifold_core::world::MoonSettings,
+    sun_dir: [f32; 3],
+    lux: f32,
+    radius: f32,
+) -> SunOverride {
+    let s = atm.sun(sun_dir, lux, radius);
+    if (s.illuminance_lux <= 0.0 || sun_dir[2] <= DIRECT_LIGHT_MIN_Z)
+        && let Some((m, moon_radius)) = crate::night_sky::moon_direct(atm, moon)
+    {
+        return SunOverride::Given { dir: m.dir, radiance: m.radiance, lux: m.illuminance_lux, radius: moon_radius };
+    }
+    SunOverride::Given { dir: s.dir, radiance: s.radiance, lux: s.illuminance_lux, radius }
 }
 
 struct Prebuilt {
@@ -947,11 +996,7 @@ impl SkyCache {
                 let params = AtmosphereParams::from_sky(sky);
                 effective_ground_albedo = params.ground_albedo;
                 let sun_dir = sanitize_physical_sun_dir(sky.sun_dir, &mut self.warned_bad_sun_dir);
-                let lux = if sky.sun_illuminance_lux.is_finite() && sky.sun_illuminance_lux >= 0.0 {
-                    sky.sun_illuminance_lux
-                } else {
-                    SkySettings::default().sun_illuminance_lux
-                };
+                let lux = physical_sun_lux(sky.sun_illuminance_lux);
 
                 // Swap in a finished background build.
                 self.poll_pending();
@@ -996,27 +1041,8 @@ impl SkyCache {
                 // the built source (exactly 1 while lux is the value it was built for).
                 physical_intensity = self.physical_key.as_ref().map_or(1.0, |k| k.rescale(lux));
                 let atm = &self.atmosphere.as_ref().unwrap().1;
-                let radius = if sky.sun_angular_radius.is_finite() {
-                    sky.sun_angular_radius.clamp(1.0e-4, 0.2)
-                } else {
-                    0.00465
-                };
-                let s = atm.sun(sun_dir, lux, radius);
-                let mut direct =
-                    SunOverride::Given { dir: s.dir, radiance: s.radiance, lux: s.illuminance_lux, radius };
-                // One direct light: the moon takes the slot once the sun gives none (the shaders
-                // drop a sun lower than `z = 0.01`).
-                if (s.illuminance_lux <= 0.0 || sun_dir[2] <= 0.01)
-                    && let Some((m, moon_radius)) = crate::night_sky::moon_direct(atm, &sky.moon)
-                {
-                    direct = SunOverride::Given {
-                        dir: m.dir,
-                        radiance: m.radiance,
-                        lux: m.illuminance_lux,
-                        radius: moon_radius,
-                    };
-                }
-                physical_sun = Some(direct);
+                let radius = physical_sun_radius(sky.sun_angular_radius);
+                physical_sun = Some(physical_direct_light(atm, &sky.moon, sun_dir, lux, radius));
             }
             SkyModel::Map => {
                 self.cancel_background();

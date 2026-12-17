@@ -16,3 +16,4 @@ pub fn gpu_lock() -> MutexGuard<'static, ()> {
 }
 
 mod issue_113_quality_medium;
+mod issue_118_sharpness_order;

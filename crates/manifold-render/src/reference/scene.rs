@@ -1,5 +1,6 @@
 //! Scene description, lighting, and texture references for the CPU path-traced reference.
 
+use crate::env::GRADIENT_SUN_RADIUS_MAX;
 use manifold_assets::{GpuBvhNode, GpuMeshInst, GpuMeshMaterial, GpuMeshTri, MeshGpuFrame};
 use manifold_core::world::{CellId, World};
 use std::f32::consts::{PI, TAU};
@@ -162,7 +163,8 @@ pub struct RefTextures<'a> {
 pub struct RefSun {
     /// Unit direction toward the sun in the root (camera-cell) chart.
     pub dir_root: [f32; 3],
-    /// Angular radius of the solar disc in radians, in `(0, 0.1]`.
+    /// Angular radius of the solar disc in radians, in `(0, 0.5]` (the largest the renderer uses:
+    /// its gradient sun is clamped there, its physical sun and moon to `0.2`).
     pub angular_radius: f32,
     /// Constant linear RGB radiance of the disc, in cd/m^2.
     pub radiance: [f32; 3],
@@ -221,8 +223,11 @@ impl RefSun {
     }
 
     pub(crate) fn validate(&self) -> Result<(), String> {
-        if !self.angular_radius.is_finite() || self.angular_radius <= 0.0 || self.angular_radius > 0.1 {
-            return Err(format!("sky.sun.angular_radius must be finite in (0, 0.1], got {}", self.angular_radius));
+        if !self.angular_radius.is_finite()
+            || self.angular_radius <= 0.0
+            || self.angular_radius > GRADIENT_SUN_RADIUS_MAX
+        {
+            return Err(format!("sky.sun.angular_radius must be finite in (0, 0.5], got {}", self.angular_radius));
         }
         for (c, &v) in self.dir_root.iter().enumerate() {
             if !v.is_finite() {

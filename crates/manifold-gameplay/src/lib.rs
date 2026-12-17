@@ -848,7 +848,14 @@ pub struct ExtraMesh {
     /// pose, through portals ([`GameSession::view_distances`]); the mesh's own size is not
     /// added, so give large meshes a larger distance. A culled entry is gone for every ray of
     /// that view: it casts no shadow and is in no reflection. The count of entries culled in the
-    /// last frame built is [`GameSession::last_extra_meshes_culled`].
+    /// last frame built is [`GameSession::last_extra_meshes_culled`]. The flood that measures
+    /// the distances stops at [`VIEW_DISTANCE_MAX_CELLS`] (16,384) cell images, breadth first by
+    /// portal steps: an entry in a cell left out by that cap counts as beyond the distance and
+    /// is culled even when it is within it (a mesh LOD chain falls to its last level for it too).
+    /// In an open grid about `pi * distance^2` cells lie within the distance, so the cap bites
+    /// from a distance of about 70 cells. A game with a larger world keeps its distances below
+    /// that, or culls by its own measure (`cull_distance: 0.0`, and it leaves such entries out
+    /// of the list itself).
     pub cull_distance: f32,
     /// Follow the mesh's LOD chain (`AssetRegistry::set_mesh_lods`, `lods` in `assets.toml`):
     /// draw the level that applies at the distance from the view's camera (default `true`).
