@@ -23,6 +23,10 @@ pub struct OggDecode {
     /// Damaged Vorbis audio packets that were skipped (each shortens the clip by about one
     /// block, a few milliseconds, and may click).
     pub skipped_packets: u32,
+    /// Empty (zero-byte) audio packets that were passed over. They hold no audio (some muxers
+    /// end a stream with one), so the clip loses nothing: they are not damage, do not count
+    /// towards the limit on skipped packets and give no warning.
+    pub empty_packets: u32,
     /// Set when decoding stopped before the end of the file (a broken Ogg page or a bad header
     /// of a later chain link): what went wrong and after how many seconds. The clip holds the
     /// audio up to that point.
@@ -136,6 +140,25 @@ impl LinkEnd {
             }
             None => (self.ahead, self.page_damaged) = (0, true),
         }
+        self.page_end(page_end)
+    }
+
+    /// Account for an empty (zero-byte) packet: it changes nothing in the decoder, so only the
+    /// end of its page counts. A page that holds no other audio packet only moves the link's end
+    /// (it is not a page of audio for the lead-in rule).
+    fn empty_packet(&mut self, page_end: Option<u64>) -> usize {
+        match page_end {
+            Some(granule) if self.page_packets == 0 => {
+                self.end = Some(granule);
+                0
+            }
+            _ => self.page_end(page_end),
+        }
+    }
+
+    /// The end of a page with audio packets on it, at granule position `page_end` (see
+    /// [`LinkEnd::packet`]).
+    fn page_end(&mut self, page_end: Option<u64>) -> usize {
         let Some(granule) = page_end else {
             return 0;
         };
@@ -148,7 +171,7 @@ impl LinkEnd {
             }
         } else if self.start < 0 {
             let lead_in = self.start.unsigned_abs();
-            if lead_in <= long && lead_in <= self.frames {
+            if lead_in <= self.blocks.1 && lead_in <= self.frames {
                 head = lead_in;
                 self.frames -= head;
             }
@@ -205,7 +228,7 @@ pub(crate) fn decode_stream(input: &[u8]) -> Result<OggDecode, StreamError> {
     let mut link = LinkEnd::new(&ident);
     let mut left: Vec<f32> = Vec::new();
     let mut right: Vec<f32> = Vec::new();
-    let (mut packets, mut skipped, mut trimmed) = (0u32, 0u32, 0usize);
+    let (mut packets, mut skipped, mut empty, mut trimmed) = (0u32, 0u32, 0u32, 0usize);
     let mut stopped: Option<VorbisError> = None;
     let trim = |left: &mut Vec<f32>, right: &mut Vec<f32>, n: usize| {
         left.truncate(left.len() - n.min(left.len()));
@@ -242,30 +265,38 @@ pub(crate) fn decode_stream(input: &[u8]) -> Result<OggDecode, StreamError> {
             }
             continue;
         }
-        packets += 1;
-        let nominal = get_decoded_sample_count(&ident, &setup, &pck.data).ok().map(|e| e as u64);
-        let n = match read_audio_packet_generic::<InterleavedSamples<i16>>(&ident, &setup, &pck.data, &mut pwr) {
-            Ok(dec) => {
-                let channels = dec.channel_count.max(1);
-                for frame in dec.samples.chunks_exact(channels) {
-                    left.push(frame[0] as f32 / 32768.0);
-                    if !mono {
-                        right.push(frame[channels.min(2) - 1] as f32 / 32768.0);
-                    }
-                }
-                Some(dec.samples.len() / channels)
-            }
-            // A packet the decoder cannot read (empty, cut short, a header where audio belongs)
-            // is skipped, as libvorbis does; the next packet overlaps with the one before.
-            Err(_) => {
-                skipped += 1;
-                None
-            }
-        };
         // A granule position of -1 marks a page on which no packet ends.
         let page_end = (pck.last_in_page() && pck.absgp_page() != u64::MAX).then(|| pck.absgp_page());
         let before = link.frames as usize;
-        let head = link.packet(n.unwrap_or(0) as u64, n.and(nominal), page_end);
+        let (n, head) = if pck.data.is_empty() {
+            // An empty packet holds no audio and leaves the decoder as it is (libvorbis passes it
+            // over too): it is not damage and costs no audio.
+            empty += 1;
+            (None, link.empty_packet(page_end))
+        } else {
+            packets += 1;
+            let nominal = get_decoded_sample_count(&ident, &setup, &pck.data).ok().map(|e| e as u64);
+            let n = match read_audio_packet_generic::<InterleavedSamples<i16>>(&ident, &setup, &pck.data, &mut pwr)
+            {
+                Ok(dec) => {
+                    let channels = dec.channel_count.max(1);
+                    for frame in dec.samples.chunks_exact(channels) {
+                        left.push(frame[0] as f32 / 32768.0);
+                        if !mono {
+                            right.push(frame[channels.min(2) - 1] as f32 / 32768.0);
+                        }
+                    }
+                    Some(dec.samples.len() / channels)
+                }
+                // A packet the decoder cannot read (cut short, a header where audio belongs) is
+                // skipped, as libvorbis does; the next packet overlaps with the one before.
+                Err(_) => {
+                    skipped += 1;
+                    None
+                }
+            };
+            (n, link.packet(n.unwrap_or(0) as u64, n.and(nominal), page_end))
+        };
         if head > 0 {
             // The link's frames are the last `before + n` of the clip; its lead-in is at their start.
             let at = left.len() - (before + n.unwrap_or(0)).min(left.len());
@@ -279,6 +310,7 @@ pub(crate) fn decode_stream(input: &[u8]) -> Result<OggDecode, StreamError> {
     if stopped.is_none() {
         trimmed += trim(&mut left, &mut right, link.finish());
     }
+    // `packets` counts the packets that hold audio: empty ones change neither side.
     if skipped > 0 && (left.is_empty() || (skipped > MAX_SKIPPED_PACKETS && skipped * 4 > packets)) {
         return Err(StreamError::Damaged(skipped, packets));
     }
@@ -290,6 +322,7 @@ pub(crate) fn decode_stream(input: &[u8]) -> Result<OggDecode, StreamError> {
     Ok(OggDecode {
         clip: AudioClip { samples_left: left, samples_right: right, sample_rate },
         skipped_packets: skipped,
+        empty_packets: empty,
         stopped_early,
         trimmed_frames: trimmed,
     })
@@ -353,6 +386,30 @@ mod tests {
         assert_eq!(l.packet(128, Some(128), Some(248)), 8);
         assert_eq!((l.frames, l.start), (248, 0));
         assert_eq!(l.finish(), 0);
+    }
+
+    #[test]
+    fn an_empty_packet_is_not_damage_and_a_page_of_only_empty_packets_is_no_page_of_audio() {
+        // An empty packet between audio packets leaves the first page's count trusted.
+        let mut l = link();
+        l.packet(0, Some(128), None);
+        assert_eq!(l.empty_packet(None), 0);
+        l.packet(128, Some(128), Some(120));
+        assert_eq!(l.start, -8);
+        // A single page of audio followed by an end-of-stream page that holds only an empty
+        // packet: the stream still ends on its one page of audio, so the end is cut, not the start.
+        let mut l = link();
+        l.packet(0, Some(128), None);
+        l.packet(128, Some(128), None);
+        assert_eq!(l.packet(384, Some(128), Some(400)), 0);
+        assert_eq!(l.empty_packet(Some(400)), 0, "nothing is cut from the start");
+        assert_eq!(l.finish(), 112);
+        // An empty packet that ends a page of audio ends that page as usual.
+        let mut l = link();
+        l.packet(0, Some(128), None);
+        l.packet(128, Some(128), None);
+        assert_eq!(l.empty_packet(Some(128)), 0);
+        assert_eq!((l.pages, l.end), (1, Some(128)));
     }
 
     #[test]

@@ -1977,10 +1977,12 @@ pub fn decode_ogg(bytes: &[u8]) -> Result<AudioClip, String> {
 /// granule position were dropped.
 ///
 /// A packet the decoder cannot read is skipped and the next one is decoded (as libvorbis does).
-/// When the Ogg framing itself breaks (a bad page checksum, a file cut short) or a later chain
-/// link has a bad header, the audio decoded so far is returned with
-/// [`OggDecode::stopped_early`] set. It is an error when nothing could be decoded, or when more
-/// than 8 packets and more than a quarter of all audio packets had to be skipped.
+/// An empty (zero-byte) packet holds no audio: it is passed over, costs no sample and is not
+/// damage ([`OggDecode::empty_packets`]). When the Ogg framing itself breaks (a bad page
+/// checksum, a file cut short) or a later chain link has a bad header, the audio decoded so far
+/// is returned with [`OggDecode::stopped_early`] set. It is an error when nothing could be
+/// decoded, or when more than 8 packets and more than a quarter of the (non-empty) audio
+/// packets had to be skipped.
 pub fn decode_ogg_report(bytes: &[u8]) -> Result<OggDecode, String> {
     // The page walk is advisory: when it fails, the original bytes are decoded as they are.
     let walk = ogg_pages(bytes).ok();

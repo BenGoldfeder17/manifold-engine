@@ -40,15 +40,17 @@ decoder produces past the end of the stream (up to one block, a few hundred fram
 dropped, so a loop exported at an exact length wraps without a click. A stream whose first page
 holds more frames than its granule position loses those frames from its start, as in libvorbis.
 
-A damaged file loads when enough of it is readable. A Vorbis packet the decoder cannot read (an
-empty or cut-off packet, `BadAudio(EndOfPacket)`) is skipped, as libvorbis does, which shortens
-the clip by about one block. When the Ogg pages themselves break (a bad checksum, a file cut
-short), the audio before the break is kept. Both are reported as warnings, on stderr when the
-file loads and by `manifold audio list` / `manifold audio validate` (`AudioCenter::load_warnings`
-in code; `decode_ogg_report` returns the counts for one file). It stays an error when nothing
-could be decoded, or when more than 8 packets and more than a quarter of all audio packets are
-unreadable. Stems cut by a skipped packet can end up with unequal lengths, which `validate`
-reports as usual.
+A damaged file loads when enough of it is readable. An empty (zero-byte) audio packet, which
+lewton reports as `BadAudio(EndOfPacket)` and some muxers write at the end of a stream, holds no
+audio: it is passed over without a warning and the clip loses nothing. A Vorbis packet the
+decoder cannot read (cut off, or a header where audio belongs) is skipped, as libvorbis does,
+which shortens the clip by about one block. When the Ogg pages themselves break (a bad checksum,
+a file cut short), the audio before the break is kept. Both are reported as warnings, on stderr
+when the file loads and by `manifold audio list` / `manifold audio validate`
+(`AudioCenter::load_warnings` in code; `decode_ogg_report` returns the counts for one file). It
+stays an error when nothing could be decoded, or when more than 8 packets and more than a
+quarter of the audio packets are unreadable (empty packets count for neither). Stems cut by a
+skipped packet can end up with unequal lengths, which `validate` reports as usual.
 
 An entry in `audio/audio_center.toml` still overrides bus, gain and id (note that an
 `audio_center.toml` replaces the whole built-in catalog, as before; across several assets
