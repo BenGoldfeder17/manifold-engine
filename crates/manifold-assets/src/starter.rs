@@ -4270,6 +4270,7 @@ pub fn starter_euclidean_blueprint() -> LevelBlueprint {
                 flicker: 0.04,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+                ..BlueprintLightDef::default()
             },
             BlueprintLightDef {
                 id: "obelisk_gold_light".into(),
@@ -4283,6 +4284,7 @@ pub fn starter_euclidean_blueprint() -> LevelBlueprint {
                 flicker: 0.08,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+                ..BlueprintLightDef::default()
             },
             BlueprintLightDef {
                 id: "holo_cyan_light".into(),
@@ -4296,6 +4298,7 @@ pub fn starter_euclidean_blueprint() -> LevelBlueprint {
                 flicker: 0.02,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+                ..BlueprintLightDef::default()
             },
         ],
         triggers: vec![BlueprintTriggerDef {
@@ -4648,6 +4651,7 @@ pub fn starter_non_euclidean_blueprint() -> LevelBlueprint {
             flicker: 0.25,
             spot_dir: [0.0; 3],
             spot_cos: 0.0,
+            ..BlueprintLightDef::default()
         }],
         triggers: vec![BlueprintTriggerDef {
             id: "mobius_entry".into(),
@@ -5085,6 +5089,7 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                 flicker: 0.06,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+                ..BlueprintLightDef::default()
             },
             BlueprintLightDef {
                 id: "sentry_south_red".into(),
@@ -5098,6 +5103,7 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                 flicker: 0.12,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+                ..BlueprintLightDef::default()
             },
             BlueprintLightDef {
                 id: "cryo_medbay_teal".into(),
@@ -5111,6 +5117,7 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                 flicker: 0.02,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+                ..BlueprintLightDef::default()
             },
         ],
         triggers: vec![BlueprintTriggerDef {
@@ -5526,6 +5533,7 @@ pub fn starter_medieval_sanctum_blueprint() -> LevelBlueprint {
                 flicker: 0.30,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+                ..BlueprintLightDef::default()
             },
             BlueprintLightDef {
                 id: "nave_crystal_violet".into(),
@@ -5539,6 +5547,7 @@ pub fn starter_medieval_sanctum_blueprint() -> LevelBlueprint {
                 flicker: 0.08,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+                ..BlueprintLightDef::default()
             },
             BlueprintLightDef {
                 id: "altar_amber_glow".into(),
@@ -5552,6 +5561,7 @@ pub fn starter_medieval_sanctum_blueprint() -> LevelBlueprint {
                 flicker: 0.16,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+                ..BlueprintLightDef::default()
             },
             BlueprintLightDef {
                 id: "reliquary_gold_pulse".into(),
@@ -5565,6 +5575,7 @@ pub fn starter_medieval_sanctum_blueprint() -> LevelBlueprint {
                 flicker: 0.10,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+                ..BlueprintLightDef::default()
             },
         ],
         triggers: vec![],
@@ -5945,6 +5956,7 @@ pub fn starter_marble_museum_blueprint() -> LevelBlueprint {
             flicker: 0.04,
             spot_dir: [0.0; 3],
             spot_cos: 0.0,
+            ..BlueprintLightDef::default()
         }],
         triggers: vec![],
         doors: vec![],
@@ -6353,6 +6365,7 @@ pub fn starter_industrial_warehouse_blueprint() -> LevelBlueprint {
                 flicker: 0.05,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+                ..BlueprintLightDef::default()
             },
             BlueprintLightDef {
                 id: "hazard_beacon_red".into(),
@@ -6366,6 +6379,7 @@ pub fn starter_industrial_warehouse_blueprint() -> LevelBlueprint {
                 flicker: 0.35,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+                ..BlueprintLightDef::default()
             },
         ],
         triggers: vec![],

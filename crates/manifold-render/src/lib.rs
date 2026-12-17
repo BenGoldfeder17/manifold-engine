@@ -329,32 +329,9 @@ impl Default for FlashlightState {
     }
 }
 
-/// Geometric emitter shape of a [`DynamicLightInput`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[repr(u32)]
-pub enum LightShape {
-    #[default]
-    Point = 0,
-    Sphere = 1,
-    Rect = 2,
-    Disc = 3,
-}
-
-/// Photometric intensity units of a [`DynamicLightInput`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[repr(u8)]
-pub enum LightUnits {
-    /// Legacy stylised intensity scale (`DYN_CD_PER_UNIT` cd/unit in physical mode;
-    /// sRGB `color` decoded by the shader).
-    #[default]
-    Stylised = 0,
-    /// Luminous intensity in candela (cd = lm/sr); `color` is linear RGB.
-    Candela = 1,
-    /// Total luminous flux in lumens (lm), converted to axial candela per shape; `color` is linear RGB.
-    Lumens = 2,
-}
+/// Emitter shape and photometric units of a [`DynamicLightInput`] (defined in `manifold-core`
+/// so that `manifold_core::world::DynamicLightDef` can carry them).
+pub use manifold_core::world::{LightShape, LightUnits};
 
 /// Physical candela per unit of stylised [`DynamicLightInput::intensity`] (`DYN_CD_PER_UNIT` in WGSL).
 pub const DYN_CD_PER_UNIT: f32 = 13_659.84;
@@ -4136,6 +4113,32 @@ fn pack_dynamic_lights_in_order(
     // while preserving input order within every cell.
     out.sort_by_key(|g| g.cell_flags[0]);
     dropped
+}
+
+/// The [`LightUnits::Stylised`] light that stands for `dl` in a stylised frame.
+///
+/// The stylised lighting pass reads every dynamic light's colour as sRGB-like (raised to 2.2)
+/// and its intensity in stylised units, whatever its units flag says, so a candela or lumen
+/// light is converted before packing: axial candela divided by [`DYN_CD_PER_UNIT`], the linear
+/// colour raised to 1/2.2, and a derived reach (`radius <= 0`) fixed at the physical light's own
+/// reach. A light that is already stylised is returned unchanged. Shape, size and the shadow
+/// switch are kept, although stylised shading lights from the centre and casts no shadows.
+pub fn stylised_dynamic_light(dl: &DynamicLightInput) -> DynamicLightInput {
+    if dl.units == LightUnits::Stylised {
+        return *dl;
+    }
+    let cd = match dl.units {
+        LightUnits::Lumens => dl.intensity.max(0.0) / light_flux_divisor(dl.shape, dl.two_sided),
+        _ => dl.intensity.max(0.0),
+    };
+    let to_srgb_like = |c: f32| if c.is_finite() { c.max(0.0).powf(1.0 / 2.2) } else { c };
+    DynamicLightInput {
+        color: dl.color.map(to_srgb_like),
+        intensity: cd / DYN_CD_PER_UNIT,
+        radius: if dl.radius.is_finite() && dl.radius <= 0.0 { derived_light_reach(dl) } else { dl.radius },
+        units: LightUnits::Stylised,
+        ..*dl
+    }
 }
 
 /// Convert a fitted [`manifold_assets::EmissiveMeshLight`] into a physical [`DynamicLightInput`]

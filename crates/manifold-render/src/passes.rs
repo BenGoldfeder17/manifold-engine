@@ -484,7 +484,19 @@ impl Renderer {
         } else {
             &[]
         };
-        let dropped = if emissive_slice.is_empty() {
+        let stylised_convert = shading != ShadingModel::Physical
+            && scene.dynamic_lights.iter().any(|dl| dl.units != crate::LightUnits::Stylised);
+        let dropped = if stylised_convert {
+            // Stylised shading reads every light on the stylised scale: convert physical ones.
+            self.merged_dyn_lights.clear();
+            self.merged_dyn_lights.extend(scene.dynamic_lights.iter().map(crate::stylised_dynamic_light));
+            pack_dynamic_lights(
+                scene.world,
+                Some(scene.camera.cell),
+                &self.merged_dyn_lights,
+                &mut self.dyn_lights_scratch,
+            )
+        } else if emissive_slice.is_empty() {
             pack_dynamic_lights(
                 scene.world,
                 Some(scene.camera.cell),

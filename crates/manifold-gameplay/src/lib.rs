@@ -4901,6 +4901,14 @@ impl GameSession {
                 radius: dl.radius,
                 spot_dir: dl.spot_dir,
                 spot_cos: dl.spot_cos,
+                shape: dl.shape,
+                units: dl.units,
+                half_size: dl.half_size,
+                axis_u: dl.axis_u,
+                axis_v: dl.axis_v,
+                two_sided: dl.two_sided,
+                casts_shadow: dl.casts_shadow,
+                profile_id: dl.profile_id,
                 ..DynamicLightInput::default()
             });
         }

@@ -9,8 +9,9 @@ use crate::consts::{CEIL, CELL_METERS, decal, decor, mat, prop};
 use crate::view::PostProfile;
 use crate::world::{
     ActorPhysicsDef, ActorSpawnDef, ConstraintDef, ConstraintKind, DialogueNodeDef, DoorSpawnDef, DynamicLightDef,
-    EdgeKind, EventRuleDef, ForceFieldDef, ForceFieldKind, GeometryMode, LevelMeta, Light, NpcBehavior, NpcDisposition,
-    NpcRole, NpcSpawnDef, NpcTuning, Pose, SkySettings, StalkerTuning, TriggerSpawnDef, World,
+    EdgeKind, EventRuleDef, ForceFieldDef, ForceFieldKind, GeometryMode, LevelMeta, Light, LightShape, LightUnits,
+    NpcBehavior, NpcDisposition, NpcRole, NpcSpawnDef, NpcTuning, Pose, SkySettings, StalkerTuning, TriggerSpawnDef,
+    World,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -338,6 +339,62 @@ pub struct BlueprintLightDef {
     pub spot_dir: [f32; 3],
     #[serde(default)]
     pub spot_cos: f32,
+    /// `units = "stylised" | "candela" | "lumens"` (default `"stylised"`): what `intensity` and
+    /// `color` mean. With `"candela"` or `"lumens"` the colour is linear RGB, and `radius = 0`
+    /// derives the reach from the intensity.
+    #[serde(default, skip_serializing_if = "is_default_units")]
+    pub units: LightUnits,
+    /// `shape = "point" | "sphere" | "rect" | "disc"` (default `"point"`). A sized source casts
+    /// soft shadows in physical shading. `rect` and `disc` face along `spot_dir` (down when unset).
+    #[serde(default, skip_serializing_if = "is_default_shape")]
+    pub shape: LightShape,
+    /// Radius in cells of a `sphere` or `disc` source.
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub source_radius: f32,
+    /// Half width and half height in cells of a `rect` source.
+    #[serde(default, skip_serializing_if = "is_zero_f32x2")]
+    pub half_size: [f32; 2],
+    /// A `rect` / `disc` source radiates from both faces.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub two_sided: bool,
+    /// `casts_shadow = false`: the light is not shadowed in physical shading (default `true`).
+    #[serde(default = "default_true", skip_serializing_if = "is_true_bp")]
+    pub casts_shadow: bool,
+}
+
+fn is_default_units(v: &LightUnits) -> bool {
+    *v == LightUnits::Stylised
+}
+fn is_default_shape(v: &LightShape) -> bool {
+    *v == LightShape::Point
+}
+fn is_zero_f32x2(v: &[f32; 2]) -> bool {
+    v.iter().all(|c| *c == 0.0)
+}
+
+impl Default for BlueprintLightDef {
+    /// A white stylised point light called `""` in the middle of room `""`, 0.85 above its floor.
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            room: String::new(),
+            x: 0.5,
+            y: 0.5,
+            z: default_light_z(),
+            color: [1.0, 1.0, 1.0],
+            intensity: default_light_intensity(),
+            radius: default_light_radius(),
+            flicker: 0.0,
+            spot_dir: [0.0; 3],
+            spot_cos: 0.0,
+            units: LightUnits::Stylised,
+            shape: LightShape::Point,
+            source_radius: 0.0,
+            half_size: [0.0; 2],
+            two_sided: false,
+            casts_shadow: true,
+        }
+    }
 }
 
 fn default_light_z() -> f32 {
@@ -979,6 +1036,18 @@ impl LevelBlueprint {
                 flicker: l.flicker,
                 spot_dir: l.spot_dir,
                 spot_cos: l.spot_cos,
+                units: l.units,
+                shape: l.shape,
+                half_size: match l.shape {
+                    LightShape::Point => [0.0; 2],
+                    LightShape::Sphere | LightShape::Disc => {
+                        [if l.source_radius > 0.0 { l.source_radius } else { l.half_size[0] }, 0.0]
+                    }
+                    LightShape::Rect => l.half_size,
+                },
+                two_sided: l.two_sided,
+                casts_shadow: l.casts_shadow,
+                ..DynamicLightDef::default()
             });
         }
 

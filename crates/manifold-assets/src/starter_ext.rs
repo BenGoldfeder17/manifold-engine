@@ -1093,6 +1093,7 @@ pub fn starter_nexus_citadel_blueprint() -> LevelBlueprint {
                 flicker: 0.06,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+                ..BlueprintLightDef::default()
             },
             BlueprintLightDef {
                 id: "bazaar_cyan_neon".into(),
@@ -1106,6 +1107,7 @@ pub fn starter_nexus_citadel_blueprint() -> LevelBlueprint {
                 flicker: 0.03,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+                ..BlueprintLightDef::default()
             },
             BlueprintLightDef {
                 id: "archive_gold_glow".into(),
@@ -1119,6 +1121,7 @@ pub fn starter_nexus_citadel_blueprint() -> LevelBlueprint {
                 flicker: 0.05,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+                ..BlueprintLightDef::default()
             },
         ],
         triggers: vec![BlueprintTriggerDef {
@@ -1481,6 +1484,7 @@ pub fn starter_arctic_observatory_blueprint() -> LevelBlueprint {
                 flicker: 0.28,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+                ..BlueprintLightDef::default()
             },
             BlueprintLightDef {
                 id: "borealis_crystal_cyan".into(),
@@ -1494,6 +1498,7 @@ pub fn starter_arctic_observatory_blueprint() -> LevelBlueprint {
                 flicker: 0.05,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+                ..BlueprintLightDef::default()
             },
         ],
         triggers: vec![],
