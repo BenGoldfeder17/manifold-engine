@@ -80,8 +80,8 @@ fn audio_packets(pages: &[Page]) -> Vec<(usize, usize)> {
     let (sp, sk) = header_packet(pages, 2);
     let mut out = Vec::new();
     for (i, p) in pages.iter().enumerate().skip(sp) {
-        for k in 0..p.packets.len() {
-            if (i, k) > (sp, sk) && !p.packets[k].is_empty() {
+        for (k, packet) in p.packets.iter().enumerate() {
+            if (i, k) > (sp, sk) && !packet.is_empty() {
                 out.push((i, k));
             }
         }
