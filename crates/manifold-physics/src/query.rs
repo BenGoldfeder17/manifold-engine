@@ -494,7 +494,10 @@ impl PhysicsWorld {
     /// agent's radius; filter out the agent's own body and its target's). `above_floor` keeps
     /// only bodies that overlap that height band above the floor under the point, for example
     /// `Some((STEP_MAX, agent.height))` so that bodies low enough to step on and bodies
-    /// overhead do not block; `None` counts bodies at any height. Debris never blocks.
+    /// overhead do not block; `None` counts bodies at any height. Debris never blocks. For an
+    /// agent moved against [`PhysicsWorld::npc_blockers`], which stop it at any height but
+    /// wholly under its feet or over its head, test the `blocks_npcs` bodies with
+    /// `Some((0.0, agent.height))` (`GameSession::find_path` does).
     ///
     /// The closure reads the bodies as they are when it is called, through `index` (see
     /// [`BodyIndex`] for when that goes stale), and remembers the cells around each cell it is
