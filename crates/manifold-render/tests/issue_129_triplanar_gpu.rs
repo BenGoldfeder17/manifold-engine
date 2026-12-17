@@ -158,11 +158,12 @@ fn a_cliff_is_textured_from_the_side() {
         println!("{shading:?} on, bands across v: {share:.3} of {n} pixels follow the height");
         assert!(n > 1500 && share > 0.97, "{shading:?}: side projection v, {share} of {n}");
 
-        // Its u runs along the cliff (the plan y here), as on a wall facing the same way.
+        // Its u runs along the cliff, as on a riser facing the same way (west here, so u is
+        // minus the plan y; issue_129_triplanar_riser_gpu.rs checks the meeting).
         let on_u = albedo(&ctx, &world, &registry(bands(false), 1.0, true), cam, shading);
         save(&format!("issue129_{shading:?}_on_u"), &on_u);
-        let (share, n) = agreement(&world, &cam, &on_u, |p| p[1]);
-        println!("{shading:?} on, bands across u: {share:.3} of {n} pixels follow the plan y");
+        let (share, n) = agreement(&world, &cam, &on_u, |p| -p[1]);
+        println!("{shading:?} on, bands across u: {share:.3} of {n} pixels follow minus the plan y");
         assert!(n > 1500 && share > 0.97, "{shading:?}: side projection u, {share} of {n}");
 
         // The flag changes what the cliff shows: the from-above prediction no longer holds.
@@ -191,7 +192,8 @@ fn slopes_of_different_steepness_meet_without_a_seam() {
     let Some(ctx) = physical_context_or_skip("slopes_of_different_steepness_meet_without_a_seam") else { return };
     // Gradients 0.8 and 1.3 meet at x = 2: their own normals give the side projection weights
     // 0.27 and 0.77. The image (red rises along u, 4 cells per image) is red 128 there from above
-    // and red 32 from the side, so per-cell weights would jump by about 48 at the edge.
+    // and red 224 from the side (u = minus the plan y), so per-cell weights would jump by about 48 at
+    // the edge.
     let world = terrain(&[0.0, 0.0, 0.8, 2.1]);
     let mut ramp = vec![0u8; 64 * 64 * 4];
     for (i, px) in ramp.chunks_mut(4).enumerate() {
@@ -220,6 +222,6 @@ fn slopes_of_different_steepness_meet_without_a_seam() {
     let far = (red(&img, x, below + 25), red(&img, x, above - 25));
     println!("seam: red {lo} below and {hi} above the edge; 25 rows away {far:?}");
     assert!((lo - hi).abs() <= 8.0, "a seam of {} at the shared edge ({lo} below, {hi} above)", (lo - hi).abs());
-    // Both projections contribute there: neither the from-above 128 nor the side's 32.
-    assert!(lo > 45.0 && lo < 115.0, "red {lo} at the edge is one projection only");
+    // Both projections contribute there: neither the from-above 128 nor the side's 224.
+    assert!(lo > 141.0 && lo < 211.0, "red {lo} at the edge is one projection only");
 }

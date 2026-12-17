@@ -112,7 +112,8 @@ fn slot_world_coords(c: Cell, surf: u32, pos: vec3<f32>, hit_index: u32, uv_loca
 // #129). A steep floor seen only from above stretches its image down the slope, so such a slot
 // blends up to three projections by the surface normal: from above (cell_world_uv, as without the
 // flag) and from the two sides along the texture-space axes (u = texture y or x, v = chart height:
-// the mapping walls and risers of the slot use, so a cliff meets a wall without a jump).
+// the mapping risers and soffits facing the same way use, so a cliff meets terrain steps without
+// a jump; wall slabs facing the same way run u the other way).
 fn slot_triplanar(m: u32) -> bool {
   let p2 = custom_pbr_slots.params2[m];
   return p2.x > 0.0 && p2.z > 0.5;
@@ -138,13 +139,15 @@ fn slot_tri_weights(n_tex: vec3<f32>) -> vec3<f32> {
 }
 
 // Texture-space axis along which u of side projection proj (1 = along texture x, 2 = along
-// texture y) grows: the direction a wall facing the same way runs its u (counter-clockwise seen
-// from above in the chart, so mirrored patches flip it).
+// texture y) grows: the direction a riser or soffit facing the same way runs its u. Those are
+// reported in the cell on the far side of their edge, so their u is that cell's
+// counter-clockwise edge tangent: the facing turned a quarter counter-clockwise seen from above
+// in the chart (mirrored patches flip it). Wall slabs face into their own cell and run the other way.
 fn slot_tri_u_tex(c: Cell, n_tex: vec3<f32>, proj: u32) -> vec2<f32> {
   let hand = select(1.0, -1.0, (cell_uv_code(c) & 4u) != 0u);
   let sx = select(-1.0, 1.0, n_tex.x >= 0.0);
   let sy = select(-1.0, 1.0, n_tex.y >= 0.0);
-  return select(vec2<f32>(sy * hand, 0.0), vec2<f32>(0.0, -sx * hand), proj == 1u);
+  return select(vec2<f32>(-sy * hand, 0.0), vec2<f32>(0.0, sx * hand), proj == 1u);
 }
 
 // Sign of both axes of a side projection: as on walls, upright slots run u and v the other way.

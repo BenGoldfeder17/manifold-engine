@@ -380,9 +380,10 @@ fn eval_cell_override_triplanar(
                 [dv[0] * sg[1], dv[1] * sg[1], (g[0] * dv[0] + g[1] * dv[1]) * sg[1]],
             )
         } else {
-            // WGSL `slot_tri_u_tex`: the texture-space axis u runs along, as on a wall facing the same way.
+            // WGSL `slot_tri_u_tex`: the texture-space axis u runs along, as on a riser or soffit
+            // facing the same way.
             let (sx, sy) = (if n_tex[0] >= 0.0 { 1.0 } else { -1.0 }, if n_tex[1] >= 0.0 { 1.0 } else { -1.0 });
-            let axis = if proj == 1 { [0.0, -sx * hand] } else { [sy * hand, 0.0] };
+            let axis = if proj == 1 { [0.0, sx * hand] } else { [-sy * hand, 0.0] };
             let chart = [m[0][0] * axis[0] + m[1][0] * axis[1], m[0][1] * axis[0] + m[1][1] * axis[1]];
             (
                 [(w[0] * axis[0] + w[1] * axis[1]) * side, pos[2] * side],
