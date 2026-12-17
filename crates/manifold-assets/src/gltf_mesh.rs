@@ -1583,6 +1583,9 @@ pub struct PartBuilder {
     smooth: bool,
     double_sided: bool,
     vertex_colors: bool,
+    /// Triangles added with [`PartBuilder::add_indexed_tri`] and the colour each was given: if the
+    /// part turns to vertex colours (`add_tri_colors`), these keep their own colour.
+    indexed_colors: Vec<(usize, [f32; 4])>,
 }
 
 mod part_ext;
@@ -1600,6 +1603,7 @@ impl PartBuilder {
             smooth: false,
             double_sided: false,
             vertex_colors: false,
+            indexed_colors: Vec::new(),
         }
     }
 
@@ -2210,7 +2214,10 @@ impl PartBuilder {
         self.tris.len() - before
     }
 
-    pub fn finish(self) -> MeshPart {
+    pub fn finish(mut self) -> MeshPart {
+        if self.vertex_colors {
+            self.recolour_indexed_tris();
+        }
         MeshPart {
             node_idx: self.node_idx,
             vertices: self.vertices,

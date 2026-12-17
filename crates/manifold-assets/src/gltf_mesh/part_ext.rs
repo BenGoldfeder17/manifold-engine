@@ -182,7 +182,10 @@ impl PartBuilder {
     /// Add one vertex and return its index, for [`PartBuilder::add_indexed_tri`]. Any number of
     /// triangles may share it. `normal` need not be unit length; a zero normal makes every
     /// triangle that uses the vertex take its face normal there. `color` is the vertex colour
-    /// stored in the part (the colour that is drawn is the triangle's).
+    /// stored in the part (the colour that is drawn is the triangle's, also in a part where
+    /// [`PartBuilder::add_tri_colors`] makes other triangles draw per-vertex colours: when the
+    /// part is finished, a triangle whose shared vertices hold another colour gets vertices of its
+    /// own with the triangle's colour).
     pub fn add_vertex(&mut self, pos: [f32; 3], normal: [f32; 3], uv: [f32; 2], color: [f32; 4]) -> u32 {
         let (pos, normal) = match &self.xf {
             None => (pos, normal),
@@ -202,8 +205,30 @@ impl PartBuilder {
             return Err(format!("vertex index {bad} is out of range (the builder has {count} vertices)"));
         }
         let indices = if self.xf.is_some_and(|x| x.flip) { [indices[0], indices[2], indices[1]] } else { indices };
+        self.indexed_colors.push((self.tris.len(), color));
         self.push_indexed(indices, color, rough, emit);
         Ok(())
+    }
+
+    /// In a part that draws vertex colours, a triangle from [`PartBuilder::add_indexed_tri`] gets
+    /// vertices of its own that carry the colour it was given, where the vertices it shares hold
+    /// another colour: such a triangle is drawn in its own colour, as in a part without vertex
+    /// colours. Triangles whose vertices already hold that colour are left on the shared vertices.
+    pub(super) fn recolour_indexed_tris(&mut self) {
+        for &(ti, color) in &self.indexed_colors {
+            let Some(t) = self.tris.get_mut(ti) else { continue };
+            let differs = t.indices.iter().any(|&i| {
+                self.vertices.get(i as usize).is_some_and(|v| v.color.map(f32::to_bits) != color.map(f32::to_bits))
+            });
+            if !differs {
+                continue;
+            }
+            for idx in &mut t.indices {
+                let Some(&v) = self.vertices.get(*idx as usize) else { continue };
+                self.vertices.push(MeshVertex { color, ..v });
+                *idx = (self.vertices.len() - 1) as u32;
+            }
+        }
     }
 
     fn push_indexed(&mut self, indices: [u32; 3], color: [f32; 4], rough: f32, emit: f32) {
