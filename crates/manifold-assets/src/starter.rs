@@ -1398,6 +1398,12 @@ impl AssetRegistry {
         self.frame_state.lock().stats
     }
 
+    /// Wall time of the most recent [`AssetRegistry::build_gpu_frame`] /
+    /// [`AssetRegistry::build_gpu_frame_with_clips`] call, split by phase.
+    pub fn frame_build_timings(&self) -> crate::FrameBuildTimings {
+        self.frame_state.lock().timings
+    }
+
     /// Most triangles the static-mesh pool keeps (default [`crate::DEFAULT_MESH_POOL_BUDGET_TRIS`]).
     /// Above it, frames drop pool entries no build has used in the last
     /// [`crate::CACHE_KEEP_BUILDS`] builds; entries in use are kept (with a warning). Set it to
@@ -2621,6 +2627,7 @@ impl AssetRegistry {
         placements: &[MeshPlacement<'_>],
         clips: &[usize],
     ) -> MeshGpuFrame {
+        let build_start = std::time::Instant::now();
         let group_expanded = self.expand_mesh_groups(placements, clips);
         let (placements, clips) = match &group_expanded {
             Some((p, c)) => (p.as_slice(), c.as_slice()),
@@ -2636,6 +2643,7 @@ impl AssetRegistry {
         let build_num = state.builds;
         state.instance_cache.begin(world.len());
         let mut stats = crate::FrameBuildStats { placements: placements.len(), ..Default::default() };
+        let pool_start = std::time::Instant::now();
 
         // 1. Pool pass (placement order): collect missing static meshes and mark every used
         //    static mesh with the current build number before checking pool budget eviction.
@@ -2726,6 +2734,7 @@ impl AssetRegistry {
         }
 
         let mut frame = MeshGpuFrame { pool: Some(state.pool.clone()), ..MeshGpuFrame::new() };
+        let pose_start = std::time::Instant::now();
 
         // 2. Dynamic posing: plan distinct poses in first-appearance order, pose in parallel on
         //    worker threads balanced by triangle count, then append to the dynamic tail in job
@@ -2907,6 +2916,7 @@ impl AssetRegistry {
         state.topologies.retain(|_, t| build_num.saturating_sub(t.last_used) < crate::CACHE_KEEP_BUILDS);
         stats.poses = jobs.len();
         stats.pose_threads = threads;
+        let instances_start = std::time::Instant::now();
 
         // 3. Placement pass: static meshes read from the pool and reuse cached instances when
         //    unchanged; animated meshes (and any static mesh whose pool insert was refused) read
@@ -3121,6 +3131,16 @@ impl AssetRegistry {
         }
         state.instance_cache.end(build_num);
         state.stats = stats;
+        let build_end = std::time::Instant::now();
+        let ns = |from: std::time::Instant, to: std::time::Instant| {
+            u64::try_from(to.saturating_duration_since(from).as_nanos()).unwrap_or(u64::MAX)
+        };
+        state.timings = crate::FrameBuildTimings {
+            total_ns: ns(build_start, build_end),
+            pool_ns: ns(pool_start, pose_start),
+            pose_ns: ns(pose_start, instances_start),
+            instances_ns: ns(instances_start, build_end),
+        };
         frame
     }
 }

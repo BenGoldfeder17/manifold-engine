@@ -5136,9 +5136,11 @@ pub struct FrameStats {
     /// frame, the size it will use), in pixels.
     pub render_size: (u32, u32),
     /// Duration of the last frame in seconds (headless: the fixed step,
-    /// `manifold_app::HEADLESS_DT`).
+    /// `manifold_app::HEADLESS_DT`, unless `manifold_app::AppOptions::headless_frame_timing`
+    /// asks for a measured or simulated frame time).
     pub frame_secs: f32,
-    /// Frames per second, smoothed over the last frames (headless: `1 / frame_secs`).
+    /// Frames per second, smoothed over the last frames (headless: `1 / frame_secs`; smoothed
+    /// with a measured frame time).
     pub fps: f32,
 }
 

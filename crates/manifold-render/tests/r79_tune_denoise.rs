@@ -1,5 +1,5 @@
 //! Stage C R79: Denoiser & reconstructor quantitative validation and tuning harness
-//! against ROADMAP §7 Checks 3, 4, and 8 on procedural / realism-kit scenes (zero stock content).
+//! against realism demo Checks 3, 4, and 8 (`docs/ARCHITECTURE.md`, "Realism demo checks") on procedural / realism-kit scenes (zero stock content).
 
 #![forbid(unsafe_code)]
 
