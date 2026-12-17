@@ -621,6 +621,54 @@ impl WorldBuilder {
         Ok(changed)
     }
 
+    /// Give every cell of `patch` the water surface `water` (`Cell::water`), or take it away with
+    /// `None`: one call floods a lake at one level, and the shoreline appears where the terrain
+    /// rises through the surface. Returns the number of cells changed, and 0 (changing nothing)
+    /// for a patch that reaches past the builder or a surface that fails
+    /// [`crate::world::WaterSurface::check`]. Include the shore cells; cells whose floor is wholly
+    /// above the surface simply show no water.
+    pub fn set_water(&mut self, patch: &Patch, water: Option<crate::world::WaterSurface>) -> usize {
+        if patch.base as usize + patch.w as usize * patch.h as usize > self.cells.len()
+            || water.is_some_and(|w| w.check().is_err())
+        {
+            return 0;
+        }
+        let mut changed = 0;
+        for y in 0..patch.h {
+            for x in 0..patch.w {
+                let c = &mut self.cells[patch.at(x, y) as usize];
+                if c.water != water {
+                    c.water = water;
+                    changed += 1;
+                }
+            }
+        }
+        changed
+    }
+
+    /// Fit a water surface to every cell of `patch` from corner heights, for a stream that runs
+    /// downhill or a pond that follows a slope: `heights` is laid out and fitted exactly as in
+    /// [`Self::set_floor_heights`] (`(patch.w + 1) * (patch.h + 1)` absolute heights in cells,
+    /// row-major from the south-west corner; neighbours agree at edge midpoints). `look` gives
+    /// the material, clarity and ripple; its own plane is ignored. Checks everything before
+    /// changing any cell: error for a wrong length, a non-finite height, a patch that reaches
+    /// past the builder, or a `look` that fails its check.
+    pub fn set_water_heights(
+        &mut self,
+        patch: &Patch,
+        heights: &[f32],
+        look: crate::world::WaterSurface,
+    ) -> Result<(), String> {
+        let planes = self.corner_planes("set_water_heights", patch, heights)?;
+        look.check().map_err(|e| format!("set_water_heights: {e}"))?;
+        for (id, plane) in planes {
+            let mut w = look;
+            w.plane = plane;
+            self.cells[id as usize].water = Some(w);
+        }
+        Ok(())
+    }
+
     /// Lay `patch`'s cells in texture space with its corner cell `(0, 0)` at `origin`: cell `(x, y)`
     /// gets corner `(origin.x, origin.y) + M (x, y)` (modulo 256) and the same turn and mirror.
     /// `Err` for `origin.turn > 3` or a patch outside this builder; nothing changes then.

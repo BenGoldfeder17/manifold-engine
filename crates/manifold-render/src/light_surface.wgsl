@@ -258,3 +258,70 @@ fn floor_mean_at(c: Cell, p: vec2<f32>) -> vec4<f32> {
   let l = cell_floor_layers(c, p);
   return custom_pbr_slots.mean[l.mats.x] * l.w.x + custom_pbr_slots.mean[l.mats.y] * l.w.y + custom_pbr_slots.mean[l.mats.z] * l.w.z;
 }
+
+// Water surfaces (`Cell::water`, issue #131). A cell's water is a plane; whatever a ray hits
+// below it is seen through the water. Nothing here changes what rays hit.
+
+// Depth (cells) over which the surface's gloss fades in at the waterline.
+const WATER_EDGE: f32 = 0.015;
+
+struct WaterHit {
+  cover: f32,        // share of the water colour over the hit: 1 - exp(-path / clarity)
+  surface: f32,      // 1 where the ray came down through the surface (0 at the waterline, from below, or dry)
+  entry: vec3<f32>,  // where the ray entered the water, hit chart (may lie outside the cell's square)
+}
+
+// Water between a ray and its hit at pos in cell c: dir is the ray's unit direction in the hit
+// chart and t_max its length (a ray that starts under water is covered along all of it).
+fn water_hit(c: Cell, pos: vec3<f32>, dir: vec3<f32>, t_max: f32) -> WaterHit {
+  var o = WaterHit(0.0, 0.0, pos);
+  if (!cell_water_on(c)) { return o; }
+  let pl = cell_water_plane(c);
+  let depth = plane_at(pl, pos.xy) - pos.z;
+  if (depth <= 0.0) { return o; }
+  // How fast the ray sinks below the surface per unit length; <= 0 for a ray that rises to it.
+  let sink = pl.y * dir.x + pl.z * dir.y - dir.z;
+  var path = t_max;
+  if (sink > 1.0e-4 && depth / sink < t_max) {
+    path = depth / sink;
+    o.entry = pos - dir * path;
+    o.surface = clamp(depth / WATER_EDGE, 0.0, 1.0);
+  }
+  o.cover = 1.0 - exp(-path / max(cell_water_clarity(c), 1.0e-3));
+  return o;
+}
+
+// The water colour of cell c, linear: the mean colour of its water material.
+fn water_colour_lin(c: Cell) -> vec3<f32> {
+  return max(custom_pbr_slots.mean[cell_water_mat(c)].rgb, vec3<f32>(0.0));
+}
+
+// Height field of the ripples on texture-space coordinates w: two octaves of value noise that
+// drift in different directions.
+fn water_ripple_height(w: vec2<f32>, time: f32) -> f32 {
+  return 0.6 * world_vnoise(w + time * vec2<f32>(0.11, 0.07), 0.25, 0x574131u)
+    + 0.4 * world_vnoise(w + time * vec2<f32>(-0.09, 0.13), 0.125, 0x574132u);
+}
+
+// Unit normal of cell c's water surface at chart point p (on the surface), with ripples of
+// strength amp (0 = the plane's own normal). Continuous across cells on texture space.
+fn water_normal(c: Cell, p: vec2<f32>, amp: f32, time: f32) -> vec3<f32> {
+  let pl = cell_water_plane(c);
+  var n = vec3<f32>(-pl.y, -pl.z, 1.0);
+  if (amp > 0.0) {
+    let w = cell_world_uv(c, p);
+    let e = 0.02;
+    let h0 = water_ripple_height(w, time);
+    let g_tex = vec2<f32>(water_ripple_height(w + vec2<f32>(e, 0.0), time) - h0, water_ripple_height(w + vec2<f32>(0.0, e), time) - h0) / e;
+    n = n - vec3<f32>(uv_d4_inv(cell_uv_code(c), g_tex) * (0.035 * amp), 0.0);
+  }
+  return normalize(n);
+}
+
+// Albedo (linear) and roughness of a surface point of cell c as rays other than primary ones see
+// it (reflections, bounce light, probes): tinted by the water straight above it.
+fn water_secondary(c: Cell, pos: vec3<f32>, albedo_rough: vec4<f32>) -> vec4<f32> {
+  let wh = water_hit(c, pos, vec3<f32>(0.0, 0.0, -1.0), 1.0e9);
+  if (wh.cover <= 0.0) { return albedo_rough; }
+  return vec4<f32>(mix(albedo_rough.rgb, water_colour_lin(c), wh.cover), mix(albedo_rough.a, 0.1, wh.surface));
+}

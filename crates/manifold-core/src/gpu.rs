@@ -6,7 +6,7 @@ use bytemuck::{Pod, Zeroable};
 
 pub const LIGHTS_PER_CELL: usize = 4;
 
-/// 208-byte GPU cell record matching `struct Cell` in [`crate::wgsl::prelude`].
+/// 224-byte GPU cell record matching `struct Cell` in [`crate::wgsl::prelude`].
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct GpuCell {
@@ -32,6 +32,11 @@ pub struct GpuCell {
     /// 1's material; `y` and `z` the four corner weights of layers 0 and 1 (corner `k` in byte
     /// `k`). `w` is the UV origin as above.
     pub floor_blend: [u32; 4],
+    /// The cell's [`crate::world::WaterSurface`] (all zero without one or with one that fails its
+    /// check): `x`, `y`, `z` the `f32` bits of the plane's `z`, `gx`, `gy`; `w` bits 0-7 the
+    /// deep-water material, bit 8 enabled, bits 16-23 clarity as `round(clarity * 32)` (1..=255),
+    /// bits 24-31 ripple as `round(ripple * 255)`; bits 9-15 are reserved and written 0.
+    pub water: [u32; 4],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -114,6 +119,9 @@ pub fn pack_cell(world: &World, bake: &LightBake, id: CellId) -> GpuCell {
     }
     g.floor_blend[..3].copy_from_slice(&crate::splat::floor_words(c));
     g.floor_blend[3] = pack_uv_origin(&c.uv_origin);
+    if let Some(w) = c.water.filter(|w| w.check().is_ok()) {
+        g.water = w.pack();
+    }
     g
 }
 
@@ -154,6 +162,7 @@ pub fn unpack_floor_blend_t(g: &GpuCell, p: [f32; 2]) -> f32 {
 }
 
 pub use crate::splat::{unpack_floor_mat_at, unpack_floor_weights};
+pub use crate::water::unpack_water;
 
 /// `floor_blend.w` of a packed cell: bits 0-7 origin x, 8-15 origin y, 16-17 quarter turn
 /// (`turn & 3`), 18 mirror, 19-31 zero.

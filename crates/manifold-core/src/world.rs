@@ -243,6 +243,10 @@ pub struct Cell {
     /// do not follow the cell grid (drawn only, like `floor_blend`, which a valid splat replaces).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub floor_splat: Option<FloorSplat>,
+    /// Optional water surface over the cell: a plane that everything below it is seen through
+    /// (drawn only; see [`WaterSurface`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub water: Option<WaterSurface>,
     /// Where this cell sits in its patch's continuous texture space (filled by `WorldBuilder::grid`).
     #[serde(default, skip_serializing_if = "UvOrigin::is_zero")]
     pub uv_origin: UvOrigin,
@@ -276,6 +280,7 @@ impl Default for Cell {
             floor_mat: mat::CONCRETE,
             floor_blend: None,
             floor_splat: None,
+            water: None,
             uv_origin: UvOrigin::ZERO,
             ceil_mat: mat::CEIL_TILE,
             wall_mat: mat::PLASTER,
@@ -293,6 +298,7 @@ impl Default for Cell {
 }
 
 pub use crate::splat::FloorSplat;
+pub use crate::water::WaterSurface;
 
 /// Second floor material of a cell on one side of a straight line (`Cell::floor_blend`).
 /// With `n = (cos angle, sin angle)` and `d = dot(p - (0.5, 0.5), n) - offset` for a cell-local

@@ -60,7 +60,8 @@ fn cell_surface_sample(cell: u32, surf: u32, pos: vec3<f32>, n: vec3<f32>, index
         emission = emission + tint2.rgb * (tint2.w * fw * STYL_TO_NITS);
       }
     }
-    return SurfaceSample(max(m.rgb, vec3<f32>(0.0)), clamp(m.a, ROUGH_MIN, 1.0), emission, metallic2);
+    let mw = water_secondary(sec_c, pos, vec4<f32>(max(m.rgb, vec3<f32>(0.0)), m.a));
+    return SurfaceSample(mw.rgb, clamp(mw.a, ROUGH_MIN, 1.0), emission, metallic2);
   }
 
   let light_lin = srgb_to_lin(u.light_time.rgb);
@@ -129,5 +130,6 @@ fn cell_surface_sample(cell: u32, surf: u32, pos: vec3<f32>, n: vec3<f32>, index
       emission = emission + tint2.rgb * (tint2.w * fw * STYL_TO_NITS);
     }
   }
-  return SurfaceSample(srgb_eotf(alb2), clamp(rough2, ROUGH_MIN, 1.0), emission, metallic2);
+  let aw = water_secondary(sec_c, pos, vec4<f32>(srgb_eotf(alb2), rough2));
+  return SurfaceSample(aw.rgb, clamp(aw.a, ROUGH_MIN, 1.0), emission, metallic2);
 }

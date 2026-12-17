@@ -8,8 +8,8 @@ use manifold_core::{
 };
 
 #[test]
-fn gpu_cell_layout_is_208_bytes() {
-    assert_eq!(std::mem::size_of::<GpuCell>(), 208);
+fn gpu_cell_layout_is_224_bytes() {
+    assert_eq!(std::mem::size_of::<GpuCell>(), 224);
 }
 
 #[test]

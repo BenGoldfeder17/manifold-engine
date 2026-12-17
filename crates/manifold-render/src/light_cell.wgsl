@@ -334,3 +334,31 @@ fn shade_cell_primary(h: PrimaryHit, c: Cell) -> PrimarySurface {
   ps.material = min_in.mat;
   return ps;
 }
+
+// Water over a primary hit (`Cell::water`): a cell-surface or mesh point below the cell's water
+// plane is tinted toward the water colour by the length of the view ray's path under the surface
+// (so the bank fades in along the true waterline), and where the ray came down through the
+// surface it takes the surface's gloss and rippled normal, which the reflection ray and the BRDF
+// turn into reflections and Fresnel. `c` is the hit's cell.
+fn apply_water_primary(ps_in: PrimarySurface, h: PrimaryHit, c: Cell) -> PrimarySurface {
+  var ps = ps_in;
+  if (!cell_water_on(c) || (ps.flags & PS_FLAG_VIEW_MODEL) != 0u) { return ps; }
+  let d_hit = normalize(dir_in_hit_chart(h.primary_dir, h.rot_code, h.view_flip));
+  let wh = water_hit(c, h.pos, d_hit, h.t);
+  if (wh.cover <= 0.0) { return ps; }
+  // The albedo is sRGB-encoded here (decoded in resolve); the mean table is linear.
+  let col = pow(water_colour_lin(c), vec3<f32>(1.0 / 2.2));
+  // A wet bed is darker than a dry one.
+  ps.albedo = mix(ps.albedo * mix(1.0, 0.8, wh.surface), col, wh.cover);
+  ps.emissive = ps.emissive * (1.0 - wh.cover);
+  ps.emission = vec4<f32>(ps.emission.rgb * (1.0 - wh.cover), ps.emission.a);
+  ps.rough = mix(ps.rough, 0.04, wh.surface);
+  ps.gloss = mix(ps.gloss, 0.85, wh.surface);
+  ps.metallic = mix(ps.metallic, 0.0, wh.surface);
+  ps.occlusion = mix(ps.occlusion, 1.0, wh.surface);
+  // Ripples fade out before a pixel is as wide as their finest waves, so they never alias.
+  let amp = cell_water_ripple(c) * clamp(1.0 - h.tex_footprint / 0.06, 0.0, 1.0);
+  let nw = water_normal(c, wh.entry.xy, amp, u.light_time.w);
+  ps.shade_n = normalize(mix(ps.shade_n, nw, wh.surface));
+  return ps;
+}

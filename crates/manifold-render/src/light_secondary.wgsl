@@ -83,7 +83,7 @@ fn secondary_radiance_styl(
         }
       }
     }
-    sec_rad = srgb_to_lin(alb2) * sec_irrad + em2;
+    sec_rad = water_secondary(sec_c, pos, vec4<f32>(srgb_to_lin(alb2), 1.0)).rgb * sec_irrad + em2;
     if (step.surf == SURF_WALL && step.index < 4u) {
       // Emissive frame tint around this edge's opening (linear light), as seen in reflections and GI.
       let tint2 = edge_frame_tint(sec_c, step.index);
