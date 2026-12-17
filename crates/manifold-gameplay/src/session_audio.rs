@@ -609,11 +609,12 @@ impl GameSession {
     /// [`GameSession::register_sound`] with options (`manifold_audio::SoundOptions`): the
     /// entry's gain (multiplied with the gain of every play), a random pitch variation per
     /// one-shot play, and the distance rolloff of positional plays, which
-    /// [`GameSession::play_sfx_at`] and [`GameSession::play_sound_event_at`] given this slug, and
-    /// emitters of this sound, then use for their hearing range and attenuation
-    /// ([`GameSession::sound_hearing_range`]; a palette event of another name that picks this
-    /// sound is attenuated with its rolloff but heard within the default range unless played
-    /// with [`GameSession::play_sound_event_at_range`]).
+    /// [`GameSession::play_sfx_at`] and [`GameSession::play_sound_event_at`] given this slug then
+    /// use for their hearing range and attenuation ([`GameSession::sound_hearing_range`]), and
+    /// emitters of this sound for their attenuation only (an emitter is heard within its own
+    /// radius). A palette event of another name that picks this sound is attenuated with its
+    /// rolloff but heard within the default range unless played with
+    /// [`GameSession::play_sound_event_at_range`].
     ///
     /// Returns `Err` with the reason when the sound is refused (what `register_sound` refuses,
     /// or an option out of range); the same text goes to `setup_warnings`. On `Ok` the sound is
