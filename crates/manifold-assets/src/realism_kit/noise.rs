@@ -134,12 +134,13 @@ fn lattice2_periodic_xy(xi: i32, yi: i32, period_u: i32, period_v: i32, seed: u3
     (h >> 8) as f32 / 16_777_216.0
 }
 
-/// Tileable 2-D value noise with separate lattice periods along `u` and `v`, in `[0, 1)`.
+/// Tileable 2-D value noise with separate lattice periods along `u` and `v`, in `[0, 1)`. A
+/// non-finite `u` or `v` samples as `0.0`.
 pub fn value_noise2_periodic_xy(u: f32, v: f32, period_u: u32, period_v: u32, seed: u32) -> f32 {
     let pu_i = period_u.max(1) as i32;
     let pv_i = period_v.max(1) as i32;
-    let pu = u.rem_euclid(1.0) * pu_i as f32;
-    let pv = v.rem_euclid(1.0) * pv_i as f32;
+    let pu = cellular::finite_or_zero(u).rem_euclid(1.0) * pu_i as f32;
+    let pv = cellular::finite_or_zero(v).rem_euclid(1.0) * pv_i as f32;
     let x0 = pu.floor() as i32;
     let y0 = pv.floor() as i32;
     let fx = fade(pu - x0 as f32);
