@@ -1,7 +1,6 @@
 //! CPU tests of `SkyCache` (no GPU): when the physical sky source is rebuilt, rescaled or swapped.
 
 use super::*;
-use bytemuck::Zeroable;
 
 fn dir_from_el_az(el_deg: f32, az_deg: f32) -> [f32; 3] {
     let el = el_deg.to_radians();
@@ -18,8 +17,11 @@ fn physical_sky(el_deg: f32) -> SkySettings {
     }
 }
 
+/// One physical frame: the uniforms as `EnvState::write_frame` builds them (the stylised sun
+/// block is in place before the sky cache runs), then the sky cache.
 fn apply(cache: &mut SkyCache, sky: &SkySettings) -> EnvUniforms {
-    let mut u = EnvUniforms::zeroed();
+    let scene = crate::FrameScene { sky: *sky, ..crate::FrameScene::default() };
+    let mut u = crate::env::build_env_uniforms(&scene, &crate::RenderConfig::default(), true, None);
     cache.apply(&mut u, sky, true);
     u
 }
@@ -375,4 +377,136 @@ fn issue_105_setting_the_same_sky_assets_again_is_free() {
     cache.set_backdrop(None);
     let _ = apply(&mut cache, &sky);
     assert_ne!(cache.frame().unwrap().upload, upload, "removing the backdrop uploads the bare map");
+}
+
+fn cloudy(model: SkyModel, coverage: f32) -> SkySettings {
+    let mut sky = physical_sky(40.0);
+    sky.model = model;
+    sky.clouds.coverage = coverage;
+    sky
+}
+
+/// Luminance spread (max / min) of the sky map along the half ring 50 degrees up, away from the sun.
+fn ring_contrast(cache: &SkyCache) -> f32 {
+    let map = cache.source_map().unwrap();
+    let mut lo = f32::MAX;
+    let mut hi = 0.0f32;
+    for az in (90..270).step_by(2) {
+        let l = luminance(map.sample_bilinear(dir_from_el_az(50.0, az as f32)));
+        lo = lo.min(l);
+        hi = hi.max(l);
+    }
+    hi / lo.max(1.0e-9)
+}
+
+// Issue #106: the physical sky models have a cloud layer, baked into the sky source.
+#[test]
+fn issue_106_clouds_are_baked_into_the_physical_sky_source() {
+    for model in [SkyModel::Physical, SkyModel::Gradient] {
+        let mut clear = SkyCache::default();
+        let u_clear = apply(&mut clear, &cloudy(model, 0.0));
+        let mut cache = SkyCache::default();
+        let u = apply(&mut cache, &cloudy(model, 0.55));
+        let (a, b) = (clear.source_map().unwrap(), cache.source_map().unwrap());
+        assert_ne!(a.texels(), b.texels(), "{model:?}: clouds change the sky");
+        let half = a.texels().len() / 2;
+        assert_eq!(&a.texels()[half..], &b.texels()[half..], "{model:?}: the ground half is the same");
+        assert!(b.texels().iter().all(|t| t.iter().all(|v| v.is_finite() && *v >= 0.0)));
+        // Away from the sun the clear sky is smooth; clouds give it structure.
+        let (smooth, patchy) = (ring_contrast(&clear), ring_contrast(&cache));
+        assert!(patchy > 1.5 * smooth && patchy > 2.0, "{model:?}: contrast {patchy} against {smooth}");
+        // Indirect light sees the clouds too.
+        assert_ne!(u.sky_sh, u_clear.sky_sh, "{model:?}");
+    }
+}
+
+// Issue #106: a layer with no coverage leaves the frame bit-identical, whatever its other values.
+#[test]
+fn issue_106_no_coverage_is_the_cloudless_sky() {
+    for model in [SkyModel::Physical, SkyModel::Gradient] {
+        let mut sky = cloudy(model, 0.0);
+        sky.clouds.scale = 3.0;
+        sky.clouds.drift = [5.0, 2.0];
+        sky.clouds.seed = 9;
+        let mut a = SkyCache::default();
+        let mut b = SkyCache::default();
+        let mut plain = physical_sky(40.0);
+        plain.model = model;
+        let ua = apply(&mut a, &sky);
+        let ub = apply(&mut b, &plain);
+        assert_eq!(bytemuck::bytes_of(&ua), bytemuck::bytes_of(&ub), "{model:?}");
+        assert_eq!(a.source_map().unwrap().texels(), b.source_map().unwrap().texels(), "{model:?}");
+    }
+}
+
+// Issue #106: the layer is part of the build key; drift is rounded so a slow drift does not
+// rebuild every frame.
+#[test]
+fn issue_106_cloud_changes_rebuild_once_and_small_drift_does_not() {
+    let mut cache = SkyCache::default();
+    let mut sky = cloudy(SkyModel::Physical, 0.5);
+    let _ = apply(&mut cache, &sky);
+    let rev = cache.source_revision();
+    let _ = apply(&mut cache, &sky);
+    assert_eq!(cache.source_revision(), rev);
+
+    sky.clouds.coverage = 0.7;
+    let _ = apply(&mut cache, &sky);
+    let _ = apply(&mut cache, &sky);
+    assert_eq!(cache.source_revision(), rev + 1, "a coverage change rebuilds once");
+
+    let quantum = crate::clouds::CLOUD_DRIFT_QUANTUM;
+    sky.clouds.drift = [0.3 * quantum, 0.0];
+    let _ = apply(&mut cache, &sky);
+    assert_eq!(cache.source_revision(), rev + 1, "drift under half a step keeps the baked sky");
+    sky.clouds.drift = [1.2 * quantum, 0.0];
+    let _ = apply(&mut cache, &sky);
+    assert_eq!(cache.source_revision(), rev + 2, "a whole step rebuilds");
+
+    // Sun lux still only rescales: the clouds are lit by the same sun.
+    sky.sun_illuminance_lux = 20_000.0;
+    let rescaled = apply(&mut cache, &sky);
+    assert_eq!(cache.source_revision(), rev + 2);
+    let fresh = apply(&mut SkyCache::default(), &sky);
+    for k in 0..9 {
+        for c in 0..3 {
+            let (x, y) = (rescaled.sky_sh[k][c], fresh.sky_sh[k][c]);
+            assert!((x - y).abs() <= y.abs() * 1.0e-4 + 1.0e-4, "sh[{k}][{c}]: {x} vs {y}");
+        }
+    }
+}
+
+// Issue #106: the direct light dims when a cloud is in front of it, per frame and smoothly.
+#[test]
+fn issue_106_a_cloud_in_front_of_the_sun_dims_it() {
+    for model in [SkyModel::Physical, SkyModel::Gradient] {
+        let mut sky = cloudy(model, 0.5);
+        // Find a clear and a clouded sun direction on one ring.
+        let mut clear_az = None;
+        let mut cloud_az = None;
+        for az in 0..360 {
+            let d = dir_from_el_az(40.0, az as f32);
+            match crate::clouds::light_shade(&sky.clouds, d) {
+                s if s == 1.0 && clear_az.is_none() => clear_az = Some(az as f32),
+                s if s < 0.3 && cloud_az.is_none() => cloud_az = Some(az as f32),
+                _ => {}
+            }
+        }
+        let (clear_az, cloud_az) = (clear_az.expect("a clear direction"), cloud_az.expect("a clouded direction"));
+        let frame = |sky: &SkySettings| -> (f32, [f32; 3]) {
+            let u = apply(&mut SkyCache::default(), sky);
+            (u.sun_radiance[3], [u.sun_radiance[0], u.sun_radiance[1], u.sun_radiance[2]])
+        };
+        sky.sun_dir = dir_from_el_az(40.0, clear_az);
+        let (open_lux, open_rad) = frame(&sky);
+        sky.sun_dir = dir_from_el_az(40.0, cloud_az);
+        let (shaded_lux, shaded_rad) = frame(&sky);
+        assert!(open_lux > 10_000.0, "{model:?}: open sun {open_lux}");
+        assert!(shaded_lux < 0.3 * open_lux, "{model:?}: clouded sun {shaded_lux} against {open_lux}");
+        assert!(shaded_rad[1] < 0.3 * open_rad[1], "{model:?}: the disc dims with the light");
+        // With shade_sun off the sun stays at full strength behind the cloud.
+        sky.clouds.shade_sun = false;
+        let (unshaded, _) = frame(&sky);
+        assert!((unshaded / open_lux - 1.0).abs() < 0.05, "{model:?}: {unshaded} against {open_lux}");
+    }
 }

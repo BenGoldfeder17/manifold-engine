@@ -6,6 +6,7 @@
 //! keeps at most one in flight, and swaps the finished source in on a later frame.
 
 use crate::atmosphere::{Atmosphere, AtmosphereParams, PHYSICAL_SOURCE_SIZE};
+use crate::clouds::{CloudKey, CloudLight, apply_clouds};
 use crate::env_map::{ENV_SH_HEIGHT, ENV_SH_WIDTH, EnvironmentMap};
 use crate::night_sky::{NightKey, add_night_layers};
 use manifold_core::world::Backdrop;
@@ -41,6 +42,8 @@ pub(crate) struct PhysicalKey {
     pub built_lux: f32,
     /// Moon-lit sky, airglow and stars added to the sun's sky.
     pub night: NightKey,
+    /// Cloud layer blended over the finished sky (`None` = clear).
+    pub clouds: Option<CloudKey>,
 }
 
 pub(crate) fn atmosphere_params_bits(p: AtmosphereParams) -> [u32; 4] {
@@ -83,7 +86,7 @@ impl PhysicalKey {
         if dot3(self.sun_dir_built, live.sun_dir_built) < cos_thresh {
             return true;
         }
-        if self.night.needs_rebuild(&live.night, cos_thresh) {
+        if self.night.needs_rebuild(&live.night, cos_thresh) || self.clouds != live.clouds {
             return true;
         }
         if live.night.active() {
@@ -132,6 +135,24 @@ pub(crate) fn compute_store_scale(map: &EnvironmentMap) -> f32 {
     (crate::environment::ENV_STORE_TARGET / max_val).min(1.0)
 }
 
+/// The light on the cloud sheet of a physical sky: the sun while it is up, else the moon.
+fn cloud_light(atmosphere: &Atmosphere, key: &PhysicalKey) -> Option<CloudLight> {
+    let sun = atmosphere.sun(key.sun_dir_built, key.built_lux, 0.00465);
+    if sun.illuminance_lux > 0.0 {
+        return Some(CloudLight { dir: sun.dir, illuminance: sun.illuminance_rgb });
+    }
+    let moon = key.night.moon?;
+    let m = atmosphere.sun(moon.dir, moon.lux, 0.0045);
+    (m.illuminance_lux > 0.0).then(|| CloudLight {
+        dir: m.dir,
+        illuminance: [
+            m.illuminance_rgb[0] * moon.color[0],
+            m.illuminance_rgb[1] * moon.color[1],
+            m.illuminance_rgb[2] * moon.color[2],
+        ],
+    })
+}
+
 /// Run `job` on the calling thread.
 pub(crate) fn run_job(job: SkyBuildJob) -> SkyBuildResult {
     let key = job.key;
@@ -140,6 +161,9 @@ pub(crate) fn run_job(job: SkyBuildJob) -> SkyBuildResult {
     let mut source =
         atmosphere.sky_view(key.sun_dir_built, e_toa).to_equirect(PHYSICAL_SOURCE_SIZE.0, PHYSICAL_SOURCE_SIZE.1);
     add_night_layers(&mut source, &atmosphere, &key.night);
+    if let Some(clouds) = &key.clouds {
+        apply_clouds(&mut source, clouds, cloud_light(&atmosphere, &key));
+    }
     let source = Arc::new(source);
     let store_scale = compute_store_scale(&source);
     let composited = job.backdrop.map(|(backdrop, backdrop_revision)| {

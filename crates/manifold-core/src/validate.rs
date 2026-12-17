@@ -328,6 +328,17 @@ pub fn non_finite_values(world: &World) -> Vec<String> {
         s.night.stars,
         s.night.star_yaw,
     ]);
+    let c = &s.clouds;
+    if !all_finite(c.drift.into_iter().chain([c.coverage, c.opacity, c.scale, c.softness])) {
+        push(format!(
+            "sky: a cloud setting has a non-finite value (clouds.coverage={}, clouds.opacity={}, clouds.scale={}, clouds.softness={}, clouds.drift={})",
+            c.coverage,
+            c.opacity,
+            c.scale,
+            c.softness,
+            list_text(&c.drift),
+        ));
+    }
     if !all_finite(night) {
         push(format!(
             "sky: a moon or night setting has a non-finite value (moon.dir={}, moon.color={}, moon.illuminance_lux={}, moon.angular_radius={}, night.airglow_lux={}, night.stars={}, night.star_yaw={})",

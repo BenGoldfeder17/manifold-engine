@@ -522,6 +522,11 @@ fn sky_all_finite(s: &SkySettings) -> bool {
         && s.night.airglow_lux.is_finite()
         && s.night.stars.is_finite()
         && s.night.star_yaw.is_finite()
+        && s.clouds.drift.iter().all(|v| v.is_finite())
+        && s.clouds.coverage.is_finite()
+        && s.clouds.opacity.is_finite()
+        && s.clouds.scale.is_finite()
+        && s.clouds.softness.is_finite()
 }
 
 pub(crate) struct EnvState {

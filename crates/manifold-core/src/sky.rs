@@ -62,6 +62,48 @@ pub struct NightSky {
     pub seed: u32,
 }
 
+/// A procedural cloud layer for the physical sky (physical shading, `Gradient` and `Physical` sky
+/// models; stylised shading draws its own clouds and ignores this).
+///
+/// The clouds are baked into the sky map, so the sky, reflections, fog and indirect light all
+/// show them, and the direct sun or moon dims as a cloud passes in front of it (`shade_sun`).
+/// They are a flat sheet with no parallax, no finer than the sky map (about a fifth of a degree),
+/// and they do not cast moving shadow patterns on the ground.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CloudLayer {
+    /// How much of the sky is cloud: `0` = none (default; the sky is exactly the cloudless one),
+    /// `0.5` = about half, `1` = overcast.
+    pub coverage: f32,
+    /// How solid the clouds are, `0..=1` (default `0.85`).
+    pub opacity: f32,
+    /// Size of the pattern: `1` (default) matches the stylised cloud layer, larger = smaller,
+    /// more numerous clouds.
+    pub scale: f32,
+    /// Width of a cloud's edge, in the pattern's `0..1` noise range (default `0.15`; smaller =
+    /// harder edges).
+    pub softness: f32,
+    /// Offset of the pattern in its own units; add a little each frame to drift the clouds
+    /// (`0.005` per second is a slow day). The baked sky is rebuilt each time the offset has
+    /// moved `1 / 512`, so a slow drift rebuilds a few times a second, in the background in a
+    /// window.
+    pub drift: [f32; 2],
+    /// Seed of the pattern.
+    pub seed: u32,
+    /// Dim the direct sun or moon by the cloud in front of it (default `true`).
+    pub shade_sun: bool,
+}
+
+impl Default for CloudLayer {
+    fn default() -> Self {
+        Self { coverage: 0.0, opacity: 0.85, scale: 1.0, softness: 0.15, drift: [0.0, 0.0], seed: 0, shade_sun: true }
+    }
+}
+
+pub(crate) fn is_default_clouds(v: &CloudLayer) -> bool {
+    *v == CloudLayer::default()
+}
+
 pub(crate) fn is_default_moon(v: &MoonSettings) -> bool {
     *v == MoonSettings::default()
 }
@@ -166,6 +208,9 @@ pub fn physical_sky_notes(sky: &SkySettings, fog_color: [f32; 3], fog_density: f
                 }
             ));
         }
+    }
+    if sky.model == SkyModel::Map && sky.clouds.coverage > 0.0 {
+        out.push("sky.clouds is ignored by SkyModel::Map: the clouds are those of the environment map".to_string());
     }
     if sky.model != SkyModel::Physical && (sky.moon.enabled || sky.night.airglow_lux > 0.0 || sky.night.stars > 0.0) {
         out.push(

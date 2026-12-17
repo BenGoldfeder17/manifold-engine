@@ -19,6 +19,7 @@ mod blue_noise;
 #[doc(hidden)]
 pub use blue_noise::{BLUE_NOISE_SEED, BLUE_NOISE_SIZE, blue_noise_data, generate_blue_noise};
 mod cell_runs;
+pub mod clouds;
 pub mod debug_cpu;
 mod denoise;
 pub use denoise::Denoise;

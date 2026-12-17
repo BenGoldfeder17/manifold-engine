@@ -453,13 +453,13 @@ fn is_default_height_fog(v: &HeightFog) -> bool {
     *v == HeightFog::default()
 }
 
-pub use crate::sky::{MoonSettings, NightSky};
+pub use crate::sky::{CloudLayer, MoonSettings, NightSky};
 
 /// Which sky the physical shading model uses (ignored in stylised mode).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SkyModel {
-    /// Today's zenith/horizon gradient with its sun halos, as a map (no clouds in physical mode).
+    /// Today's zenith/horizon gradient with its sun halos, as a map (clouds: `SkySettings::clouds`).
     #[default]
     Gradient,
     /// Physical atmosphere: sky and sun colour from the sun's elevation, turbidity, and ground.
@@ -611,6 +611,9 @@ pub struct SkySettings {
     /// Physical `Physical` model: airglow and stars (off by default).
     #[serde(default, skip_serializing_if = "crate::sky::is_default_night")]
     pub night: NightSky,
+    /// Physical `Gradient` and `Physical` models: a procedural cloud layer (none by default).
+    #[serde(default, skip_serializing_if = "crate::sky::is_default_clouds")]
+    pub clouds: CloudLayer,
 }
 
 impl Default for SkySettings {
@@ -632,6 +635,7 @@ impl Default for SkySettings {
             height_fog: HeightFog::default(),
             moon: MoonSettings::default(),
             night: NightSky::default(),
+            clouds: CloudLayer::default(),
         }
     }
 }

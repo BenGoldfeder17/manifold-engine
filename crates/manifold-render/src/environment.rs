@@ -579,6 +579,41 @@ fn gradient_key(sky: &SkySettings) -> [u32; 17] {
     ]
 }
 
+/// The sun of the physical-mode gradient sky as the light on its cloud sheet: the direction and
+/// per-channel illuminance of the sun block already written to `u` (`None` when it is off or
+/// too low for the shaders to light anything).
+fn gradient_cloud_light(u: &EnvUniforms) -> Option<crate::clouds::CloudLight> {
+    let [r, g, b, lux] = u.sun_radiance;
+    let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    if !(lux > 0.0 && y > 0.0 && u.sun_dir_radius[2] > 0.01) {
+        return None;
+    }
+    let k = lux / y;
+    Some(crate::clouds::CloudLight {
+        dir: [u.sun_dir_radius[0], u.sun_dir_radius[1], u.sun_dir_radius[2]],
+        illuminance: [r * k, g * k, b * k],
+    })
+}
+
+/// `sun` dimmed by the cloud in front of it (`SkySettings::clouds`, `shade_sun`).
+fn shade_direct_light(sun: SunOverride, sky: &SkySettings, u: &EnvUniforms) -> SunOverride {
+    let (dir, radiance, lux, radius) = match sun {
+        SunOverride::Given { dir, radiance, lux, radius } => (dir, radiance, lux, radius),
+        SunOverride::FromSettings => (
+            [u.sun_dir_radius[0], u.sun_dir_radius[1], u.sun_dir_radius[2]],
+            [u.sun_radiance[0], u.sun_radiance[1], u.sun_radiance[2]],
+            u.sun_radiance[3],
+            u.sun_dir_radius[3],
+        ),
+        SunOverride::Off => return sun,
+    };
+    let shade = crate::clouds::light_shade(&sky.clouds, dir);
+    if shade >= 1.0 {
+        return sun;
+    }
+    SunOverride::Given { dir, radiance: radiance.map(|v| v * shade), lux: lux * shade, radius }
+}
+
 fn rot_z_unit(dir: [f32; 3], yaw: f32) -> [f32; 3] {
     let (s, c) = yaw.sin_cos();
     let x = dir[0] * c - dir[1] * s;
@@ -619,6 +654,7 @@ pub(crate) struct SkyCache {
     backdrop: Option<Arc<Backdrop>>,
     backdrop_revision: u64,
     gradient_key: Option<[u32; 17]>,
+    gradient_clouds: Option<crate::clouds::CloudKey>,
     atmosphere: Option<(AtmosphereParams, Arc<Atmosphere>)>,
     physical_key: Option<PhysicalKey>,
     update: SkyUpdate,
@@ -805,12 +841,22 @@ impl SkyCache {
             SkyModel::Gradient => {
                 self.cancel_background();
                 let key = gradient_key(sky);
-                if self.source.is_none() || self.source_kind != SkyModel::Gradient || self.gradient_key != Some(key) {
-                    let src = Arc::new(gradient_sky_source(sky, GRADIENT_SOURCE_WIDTH, GRADIENT_SOURCE_HEIGHT));
+                let clouds = crate::clouds::CloudKey::from_layer(&sky.clouds);
+                if self.source.is_none()
+                    || self.source_kind != SkyModel::Gradient
+                    || self.gradient_key != Some(key)
+                    || self.gradient_clouds != clouds
+                {
+                    let mut src = gradient_sky_source(sky, GRADIENT_SOURCE_WIDTH, GRADIENT_SOURCE_HEIGHT);
+                    if let Some(clouds) = &clouds {
+                        crate::clouds::apply_clouds(&mut src, clouds, gradient_cloud_light(u));
+                    }
+                    let src = Arc::new(src);
                     self.store_scale = compute_store_scale(&src);
                     self.source = Some(SkySource::Owned(src));
                     self.source_kind = SkyModel::Gradient;
                     self.gradient_key = Some(key);
+                    self.gradient_clouds = clouds;
                     self.source_revision = self.source_revision.wrapping_add(1);
                     base_changed = true;
                 }
@@ -853,6 +899,7 @@ impl SkyCache {
                     sun_dir_built: sun_dir,
                     built_lux: PhysicalKey::build_lux(lux, &night),
                     night,
+                    clouds: crate::clouds::CloudKey::from_layer(&sky.clouds),
                 };
                 let cos_thresh = SUN_REBUILD_ANGLE.cos();
                 let stale = first || self.physical_key.as_ref().is_none_or(|k| k.needs_rebuild(&live, lux, cos_thresh));
@@ -1018,8 +1065,8 @@ impl SkyCache {
         ];
 
         let (model_code, sun) = match effective {
-            SkyModel::Gradient => (0u32, SunOverride::FromSettings),
-            SkyModel::Physical => (1u32, physical_sun.unwrap()),
+            SkyModel::Gradient => (0u32, shade_direct_light(SunOverride::FromSettings, sky, u)),
+            SkyModel::Physical => (1u32, shade_direct_light(physical_sun.unwrap(), sky, u)),
             SkyModel::Map => {
                 let prep = self.map.as_ref().unwrap();
                 let sun = if let Some(s) = prep.sun {
