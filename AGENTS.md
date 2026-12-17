@@ -2,6 +2,8 @@
 
 Manifold Engine is built specifically for autonomous LLM agents and multi-agent teams. Read this file before modifying or creating a game.
 
+Updating a game that was built against an older engine (before pull request 175, commit `7176291`)? Read [`docs/UPGRADING.md`](docs/UPGRADING.md) first: it lists every change that stops code compiling, every changed look, sound and default, and the known limits.
+
 ## 1. Core Mental Model
 
 Manifold replaces a GUI scene editor with **deterministic Rust builders**, **declarative TOML/RON blueprints** (rooms, portals, `[[force_fields]]`, `[[constraints]]`, `[[npcs]]`, branching dialogue trees, quests, `[[lights]]`, `[[triggers]]`, `[[doors]]`, `[[rules]]`, & actor physics), **standard `.glb` / `.wav` / `.png` assets** (837 bundled Starter Content files), and **headless GPU visual, topological & playtest verification**.
