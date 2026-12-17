@@ -132,10 +132,13 @@ pub struct MeshMaterial {
     /// leaves. It is the share of the light reaching the sheet's far side that leaves its near side
     /// diffusely, tinted by the base colour. In physical shading this covers the sun, local lights
     /// and the sky and bounce light the probes hold, and a sheet lit from one side lights what
-    /// is on its other side (the floor inside a sunlit tent). A translucent material also counts as
-    /// a two-sided sheet for the light probes. Not modelled: shadows of the sheet stay opaque
-    /// (no beam or tinted patch behind it), and reflection and bounce rays do not see local lights
-    /// through it. Stylised shading ignores it, and it is ignored when `transmission` is above 0.
+    /// is on its other side (the floor inside a sunlit tent). A sheet gives out no more light than it
+    /// receives: in physical shading the lit side reflects `1 - translucency` of the light on it
+    /// (so `1.0` reflects nothing) and the other side receives the `translucency` share, tinted by
+    /// the base colour. A translucent material also counts as a two-sided sheet for the light
+    /// probes. Not modelled: shadows of the sheet stay opaque (no beam or tinted patch behind it),
+    /// and reflection and bounce rays do not see local lights through it. Stylised shading ignores
+    /// it, and it is ignored when `transmission` is above 0.
     #[doc(alias = "cloth")]
     pub translucency: f32,
     /// Subsurface scattering class: a softer, per-channel diffuse falloff in physical shading (see
