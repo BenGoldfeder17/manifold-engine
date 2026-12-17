@@ -6,8 +6,11 @@
 //! sun's zenith cosine about the terminator and read geometrically, which keeps the fall-off smooth
 //! (about 2.5 to 3 times per degree from -4 to -12 degrees, near 3.4 lux at -6 degrees for a
 //! 100,000 lux sun). Ozone is band-averaged per channel ([`OZONE_BANDS`]) so the twilight sky is
-//! blue rather than violet. There is no airglow or starlight: below about -16 degrees the sky is
-//! black unless the caller adds a night floor.
+//! blue rather than violet; on the long path of a low sun the same averaging absorbs more red
+//! than the 680 nm sample alone did (red about 8 % lower at 10 degrees, 12 % at 5 degrees, as the
+//! Chappuis band predicts), so the low sun is a little less red than before but still orange. The
+//! atmosphere has no airglow or starlight: below about -16 degrees it is black, and
+//! `SkySettings::night` adds a night sky in the renderer's sky cache.
 //!
 //! Distances inside the model are in kilometres, coefficients in `1/km`, directions in the root
 //! frame (`+z` up), and radiances in `cd/m2`.
@@ -923,3 +926,7 @@ pub fn physical_sky_map(sky: &SkySettings, width: u32, with_sun_disc: bool) -> E
 
     EnvironmentMap::new(w, h, texels).expect("dimensions match texel count")
 }
+
+#[cfg(test)]
+#[path = "atmosphere_colour_tests.rs"]
+mod colour_tests;
