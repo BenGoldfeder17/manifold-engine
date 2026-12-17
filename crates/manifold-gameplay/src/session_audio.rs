@@ -142,7 +142,8 @@ pub struct SoundRegistration {
     pub options: SoundOptions,
     /// Length of the clip in frames.
     pub frames: usize,
-    /// 1 (mono) or 2 (stereo).
+    /// Channels the sound is stored with: 1 (mono, also a stereo clip whose two channels are
+    /// identical, which is stored once) or 2 (stereo).
     pub channels: u16,
     pub sample_rate: u32,
     pub duration_secs: f32,
@@ -626,6 +627,10 @@ impl GameSession {
             self.setup_warnings.push(msg.clone());
             return Err(msg);
         }
+        // Store identical stereo channels as mono now, as the Audio Center would, so the record
+        // (`SoundRegistration::channels`) says how the sound is stored.
+        let mut clip = clip;
+        clip.compact();
         self.audio.queue_pending_sound(PendingSound { slug: slug.to_string(), clip: PendingClip::Pcm(clip), options });
         Ok(())
     }

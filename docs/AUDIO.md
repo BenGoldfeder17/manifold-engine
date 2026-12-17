@@ -54,7 +54,18 @@ a file cut short), the audio before the break is kept. Both are reported as warn
 when the file loads and by `manifold audio list` / `manifold audio validate`
 (`AudioCenter::load_warnings` in code; `decode_ogg_report` returns the counts for one file). It
 stays an error when nothing could be decoded, or when more than 8 packets and more than a
-quarter of the audio packets are unreadable (empty packets count for neither). Stems cut by a
+quarter of the audio packets are unreadable (empty packets count for neither). A header that
+declares more than its packet holds, or codebooks larger than any encoder writes (more than
+262,144 entries or 256 dimensions in one codebook or 2^20 entries in all, more than 2^21 vector
+values in one or 2^23 in all, a codeword longer than 32 bits, more than 65,536 comments), is an
+error too (in a later link of a chained file it stops the decode there); the decoder would
+otherwise try to reserve that memory, which can end the process. So is a codebook of 0
+dimensions. Other header mistakes make the decoder (lewton) panic on the audio packets;
+the engine catches those panics, skips each such packet as damaged (so such a file is
+normally an error), and a clip kept compressed whose decoding panics while it plays goes
+silent and is not decoded again. Catching relies on unwinding: a game built with
+`panic = "abort"` still aborts on such a file. The process's panic hook still runs for each
+caught panic (the default one prints a line on stderr). Stems cut by a
 skipped packet can end up with unequal lengths, which `validate` reports as usual.
 
 An entry in `audio/audio_center.toml` still overrides bus, gain and id (note that an
@@ -395,8 +406,8 @@ moves on: `pitch x clip rate / output rate`.
   device's rate played at pitch 1 is passed through sample for sample.
 - **Step above 1** (a pitch above 1, or a clip rate above the device's): a Kaiser-windowed sinc
   low-pass, 8 output frames long and stretched by the step (about `8 x step` clip frames per
-  read, at most 32), so the clip is band-limited to what the output can carry before frames are
-  skipped. At any step from 1.05 to 4 the pass band is flat within 0.11 dB up to half the
+  read, at most 48), so the clip is band-limited to what the output can carry before frames are
+  skipped. At any step from 1.05 to 6 the pass band is flat within 0.11 dB up to half the
   output's Nyquist frequency (11 kHz on a 44.1 kHz device), then rolls off: -0.4 dB at 13 kHz,
   -1.2 dB at 15 kHz, -2.6 dB at 17 kHz, -4.8 dB at 19 kHz. A tone that would land above the
   Nyquist frequency comes out as a weakened alias: -12 dB if it would land at 23 kHz, -23 dB at
@@ -414,11 +425,14 @@ interpolation read the clip's own frames, so it lost nothing in the pass band bu
 alias through; the low-pass trades the roll-off above for that. What it is not: nothing is
 converted when a clip is loaded, so a 22.05 kHz clip has no content above 11 kHz however it is
 played; the Hermite read softens the top octave of a clip it plays at a step below 1; and above
-a step of 4 (a clip rate above the device's, played pitched up) the kernel is squeezed into 32
-clip frames, so its cutoff rises with the step and aliases come back. Cost, 32 one-shot voices
+a step of 6 the kernel is squeezed into 48 clip frames, so its cutoff rises with the step and
+aliases come back. A clip at the device's rate never gets there (pitch 4 with the most pitch
+variation, a rate of 1.35, is a step of 5.4); a clip whose rate is well above the device's can
+(a 96 kHz clip at pitch 3 on a 44.1 kHz device is at 6.5). Cost, 32 one-shot voices
 at once on one core of the development machine in a `dev` build (a shared machine, so give or
 take a third): 3 to 5 % of real time at a step of 1 or less, 6 to 9 % pitched up 1.2 to 2, 11 to
-15 % all at pitch 4.
+15 % all at pitch 4 (a read above a step of 4 sums up to half as many frames again, so budget
+about 1.5 times that for voices pitched further up).
 
 Blueprint rules (TOML):
 
@@ -495,14 +509,28 @@ s.add_audio_emitter(AudioEmitterDef {                           // a looping pur
   total sample memory and `inspect().compressed_clips` the number of clips kept compressed.
 - **Long beds kept compressed.** An Ogg Vorbis sound can stay compressed: a
   `manifold_audio::VorbisClip` keeps the stream's packets (about the file's size: a 3-minute
-  stereo bed at 128 kbit/s is about 3 MB instead of 64 MB) and decodes 4096 frames at a time,
-  when the mixer reaches them, into a few cached blocks. It plays exactly like the decoded clip,
-  sample for sample (music stems, the ambience deck, emitters and one-shot voices, at any pitch;
-  many voices of one clip at different places are fine), for some CPU in the audio callback
-  while it plays (measured in a debug build: about 0.2 % of real time for one 22.05 kHz stereo
-  bed, so well under 1 % at 44.1 kHz). The Audio
-  Center keeps every `.ogg` file of at least `COMPRESSED_MIN_SECS` (10 s) compressed; shorter
-  files are decoded once. From code:
+  stereo bed at 128 kbit/s is about 3 MB instead of 64 MB), plus the decoder's tables built from
+  the stream's headers (130 to 370 KB per chain link on the test files, not counted by
+  `memory_bytes()`), and decodes 4096 frames at a time, when the mixer reaches them, into a few
+  cached blocks (more while many voices play the clip at different places, up to two per
+  voice, emitter and deck track the mixer can have; a block is never dropped while it is in
+  use, so such voices do not take turns decoding). It plays exactly like the decoded clip,
+  sample for sample (music stems, the ambience deck, emitters and one-shot voices, at any
+  pitch). The Audio Center keeps every `.ogg` file of at least `COMPRESSED_MIN_SECS` (10 s)
+  compressed; shorter files are decoded once.
+
+  The decoding is done **in the audio callback**, while the Audio Center is locked: when a
+  reader reaches a block that is not cached, that callback decodes the whole block (and the
+  packet before it) before it goes on, and the decoder allocates while it does (about 600 small
+  allocations per block). A decoded clip allocates nothing on the audio thread; a compressed one
+  does. Measured in a `dev` build with 256-frame buffers (5.8 ms at 44.1 kHz): one 44.1 kHz mono
+  bed costs about 0.35 % of real time, and the buffer in which it decodes a block takes 0.15 to
+  0.25 ms longer. Compressed clips that started together (the stems of a music state do) reach
+  their next block in the same callback, every 93 ms at 44.1 kHz: with 8 of them that buffer
+  took 2.3 to 2.5 ms, with 16 of them 3.4 to 4.2 ms, against under 0.25 ms for the same mix
+  decoded, and a game thread calling `AudioEngine::with_center` meanwhile waits for it. With
+  small device buffers, or many stems in sync, decode the stems once instead (`decode_ogg` and
+  `register_sound_with`, or keep each file under 10 s). From code:
 
   ```rust
   use manifold_audio::{AudioBus, SoundOptions, VorbisClip};
@@ -558,7 +586,8 @@ s.add_audio_emitter(AudioEmitterDef {                           // a looping pur
   `audio_center.toml`.
 - **Inspecting registrations.** `session.sound_registrations()` lists every sound the session
   registered, one `SoundRegistration` per slug in the order of first registration: `slug`,
-  `options`, `frames`, `channels`, `sample_rate`, `duration_secs` and `queued` (true until an
+  `options`, `frames`, `channels` (as stored: 1 for a stereo clip whose two channels are
+  identical), `sample_rate`, `duration_secs` and `queued` (true until an
   audio sync, or a `LevelManager` at the end of its tick, takes it); `sound_registration(slug)`
   finds one. No `AudioCenter` is needed, so a test can check a game's sounds right after
   `on_level_loaded`. The list (no samples) survives `replace_world`, `LevelManager` level loads,
@@ -566,9 +595,14 @@ s.add_audio_emitter(AudioEmitterDef {                           // a looping pur
   `GameSession::new` starts with an empty list while the Audio Center still holds the earlier
   sounds; their hearing range then falls back to the default rolloff until they are registered
   again.
-- **Loops must meet at their ends.** A looping clip (an emitter, an ambience bed, a music stem,
-  anything registered with `looping = true`) plays its last frame and then its first, with no
-  crossfade and no gap; the interpolator reads across that seam as if the clip were a circle. So
+- **Loops must meet at their ends.** What loops is decided by how a clip is played, not by its
+  `looping` flag: an emitter, the ambience bed and a music stem always loop, whatever the flag
+  says, and a one-shot (`play_sfx_at`, `play_sound_event*`, palette sounds, stingers) never does,
+  so a clip registered with `looping = true` and played with `play_sfx_at` plays once. (The flag
+  only decides which clips an actor's `audio_asset` turns into an emitter when the palette sets
+  `actor_emitters = true`, and is written to the catalog.) A looping play reaches the clip's last
+  frame and then its first, with no crossfade and no gap; the interpolator reads across that
+  seam as if the clip were a circle. So
   the two ends must fit: the same value and the same slope, which for a synthesized tone means a
   whole number of cycles in the clip (the 55 Hz purr above lasts 0.4 s = 22 cycles; at 0.41 s it
   would click on every pass). For a recording, make the loop with
@@ -597,6 +631,7 @@ s.add_audio_emitter(AudioEmitterDef {                           // a looping pur
   memory, with no file and no catalog entry:
 
   ```rust
+  use manifold_audio::AudioBus;
   let growl = manifold_audio::decode_ogg(include_bytes!("../assets/growl.ogg"))?;   // or decode_wav
   game.session_mut().register_sound("growl", growl, AudioBus::Sfx, false);
   ```
@@ -810,7 +845,9 @@ same call).
 - Transitions are scheduled in output frames: a request computes on the game thread the frame of
   the next beat, bar or loop end and stores a fully built deck track; the audio callback swaps it
   in on that exact frame. The callback never parses, reads files, formats strings or looks up
-  names (states, clips and parameters are indices; stems live in fixed arrays).
+  names (states, clips and parameters are indices; stems live in fixed arrays). It allocates
+  nothing for decoded clips; a clip kept compressed is decoded there, a block at a time, which
+  allocates and takes time (*Long beds kept compressed*, section 4).
 - Limits: 8 stems per state, 8 curve points, 8 pending stingers, 16 emitters playing at once.
 - Not available yet: an `[[emitters]]` blueprint section (use `add_audio_emitter`, or actor
   `audio_asset` with `actor_emitters = true`), emitter height, per-level overrides outside

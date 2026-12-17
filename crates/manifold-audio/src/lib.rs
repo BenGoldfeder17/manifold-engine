@@ -24,6 +24,7 @@ mod director;
 mod emitters;
 mod export;
 mod limiter;
+mod ogg_headers;
 mod ogg_stream;
 pub mod palette;
 mod resample;
@@ -1782,8 +1783,9 @@ impl AudioEngine {
         let center_cb = Arc::clone(&center);
 
         let stream_cfg: cpal::StreamConfig = config.into();
-        // Scratch stereo buffer for devices that are not plain stereo; it only grows, so the
-        // real-time callback stops allocating after the first buffer.
+        // Scratch stereo buffer for devices that are not plain stereo; it only grows, so it is
+        // allocated in the first buffer only. (The mix allocates nothing else for decoded clips;
+        // a compressed clip allocates while it decodes a block, see `VorbisClip`.)
         let mut scratch: Vec<f32> = Vec::new();
         let mut reported_stream_error = false;
         let stream = device
@@ -2122,7 +2124,7 @@ pub(crate) fn decode_ogg_with(bytes: &[u8], mode: OggMode) -> Result<(OggDecode,
             .enumerate()
             .filter_map(|(i, link)| {
                 let (_, packet) = link.vorbis.clone()?;
-                let id = lewton::header::read_header_ident(&bytes[packet]).ok()?;
+                let id = ogg_stream::contain(|| lewton::header::read_header_ident(&bytes[packet]))?.ok()?;
                 Some((i, id.audio_channels, id.audio_sample_rate))
             })
             .collect();
