@@ -145,6 +145,8 @@ cargo run -p manifold-cli -- agree --blueprint assets/levels/physics_proving_gro
 cargo run -p manifold-cli -- agree --fixture all --meshes --shading physical
 # A world built in Rust and saved with World::to_ron_string works wherever --blueprint does
 cargo run -p manifold-cli -- agree --world out/my_world.ron
+# Write the generated realism kit (meshes, PBR surface sets, kit.toml; conventions in AGENTS.md section 3)
+cargo run -p manifold-cli -- make realism-kit --quick --out out/realism-kit
 cargo run -p manifold-cli -- realism-demo --reduced --out out/realism-demo
 cargo run -p manifold-cli -- bench --size 1920x1080 --frames 30
 ```
