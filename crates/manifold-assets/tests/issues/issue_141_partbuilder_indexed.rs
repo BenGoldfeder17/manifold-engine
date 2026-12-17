@@ -330,3 +330,78 @@ fn a_recipe_part_can_be_smooth() {
     r.parts[0].smooth = true;
     assert!(toml::to_string(&r).unwrap().contains("smooth = true"));
 }
+
+/// `smooth = true` shades the curved surfaces; crystals and pyramids stay faceted, as the
+/// recipe documentation says.
+#[test]
+fn smooth_leaves_crystals_and_pyramids_faceted() {
+    let recipe = |extra: &str| -> MeshAsset {
+        let src = format!("id = \"facets\"\nscale = 1.0\nkeep_origin = true\n[[parts]]\n{extra}\nsmooth = true\n");
+        toml::from_str::<MeshRecipe>(&src).unwrap().compile().unwrap()
+    };
+    for shape in [
+        "shape = \"crystal\"",
+        "shape = \"crystal\"\nsides = 9",
+        "shape = \"diamond\"",
+        "shape = \"pyramid\"",
+        "shape = \"pyramid\"\nsides = 5",
+        "shape = \"pyramid\"\nsides = 3",
+    ] {
+        let mesh = recipe(shape);
+        let tris = mesh.rest_triangles();
+        assert!(!tris.is_empty());
+        for t in &tris {
+            assert!(
+                t.normals[0] == t.normals[1] && t.normals[1] == t.normals[2],
+                "{shape}: a triangle with three normals is smooth-shaded"
+            );
+        }
+        let faceted = {
+            let src = format!("id = \"facets\"\nscale = 1.0\nkeep_origin = true\n[[parts]]\n{shape}\n");
+            toml::from_str::<MeshRecipe>(&src).unwrap().compile().unwrap()
+        };
+        let verts = |m: &MeshAsset| m.parts.iter().map(|p| p.vertices.len()).sum::<usize>();
+        assert_eq!(verts(&mesh), verts(&faceted), "{shape}: `smooth` changes nothing for it");
+    }
+    // The curved shapes still smooth.
+    let sphere = recipe("shape = \"sphere\"");
+    assert!(sphere.rest_triangles().iter().any(|t| t.normals[0] != t.normals[1]));
+}
+
+/// `smooth_normals` merges corners that are within the tolerance, whichever side of a rounding
+/// boundary they fall on: seam vertices that differ by float noise still get one normal.
+#[test]
+fn smooth_normals_merges_corners_across_a_rounding_boundary() {
+    // Extent 2 gives a tolerance of 2e-5. A corner at 4e-6 and one at 1.6e-5 are 1.2e-5 apart,
+    // inside it, but a grid of 2e-5 cells that rounds puts them either side of 1e-5.
+    let build = |xa: f32, xb: f32| {
+        let mut pb = PartBuilder::new(0);
+        // A flat triangle and a bent one meeting along the seam (x about 0, y 0..1).
+        pb.add_tri([[xa, 0.0, 0.0], [xa, 1.0, 0.0], [-1.0, 0.5, 0.0]], [0.0, 0.0, -1.0], WHITE, 0.5, 0.0);
+        pb.add_tri([[xb, 0.0, 0.0], [xb, 1.0, 0.0], [1.0, 0.5, 1.0]], [0.0, 0.0, 1.0], WHITE, 0.5, 0.0);
+        pb.smooth_normals(std::f32::consts::PI);
+        pb.finish()
+    };
+    let seam_normals = |part: &MeshPart| {
+        let n = |ti: usize| {
+            let t = &part.tris[ti];
+            // The seam corners are the first two of each triangle.
+            [
+                part.vertices[t.indices[0] as usize].normal,
+                part.vertices[t.indices[1] as usize].normal,
+            ]
+        };
+        (n(0), n(1))
+    };
+    for (xa, xb) in [(4.0e-6f32, 1.6e-5f32), (1.6e-5, 4.0e-6), (0.0, 0.0), (-1.2e-5, 0.0)] {
+        let (a, b) = seam_normals(&build(xa, xb));
+        for k in 0..2 {
+            for c in 0..3 {
+                assert!((a[k][c] - b[k][c]).abs() < 1.0e-4, "({xa}, {xb}) corner {k}: {:?} vs {:?}", a[k], b[k]);
+            }
+        }
+    }
+    // Corners farther apart than the tolerance stay separate.
+    let (a, b) = seam_normals(&build(0.0, 1.0e-3));
+    assert!((0..3).any(|c| (a[0][c] - b[0][c]).abs() > 0.1));
+}
