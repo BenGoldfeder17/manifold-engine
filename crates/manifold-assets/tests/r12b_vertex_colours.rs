@@ -325,7 +325,7 @@ fn constant_colours_keep_todays_path() {
 
 #[test]
 fn tiling_and_overlap_fall_back_with_a_reason() {
-    // 1. Tiling: UVs reaching 2.0 -> per-triangle average + report mentioning tiling.
+    // 1. Tiling: UVs reaching 2.0 -> not baked; the report (kept: drawn per vertex) mentions tiling.
     let tiled_uvs = [[0.0, 0.0], [2.0, 0.0], [2.0, 1.0], [0.0, 1.0]];
     let glb_tiled = build_glb(GlbPrim {
         positions: &quad_positions(),
@@ -337,11 +337,17 @@ fn tiling_and_overlap_fall_back_with_a_reason() {
     });
     let (tiled, rep_tiled) = load_report("tiled", &glb_tiled, 1.0);
     assert!(tiled.textures.is_empty());
-    assert!(rep_tiled.kept.iter().any(|l| l.contains("tiling")), "expected tiling refusal, got: {rep_tiled:?}");
+    assert!(
+        rep_tiled.kept.iter().any(|l| l.contains("tiling")),
+        "expected a not-baked note mentioning tiling in kept, got: {rep_tiled:?}"
+    );
     let white = u32::from_le_bytes([255, 255, 255, 255]);
-    assert_ne!(tiled.rest_bvh.tris[0].rgba, white, "fallback must keep averaged colour");
+    assert_ne!(
+        tiled.rest_bvh.tris[0].rgba, white,
+        "the triangle colour stays the averaged colour even when drawn per vertex"
+    );
 
-    // 2. Overlapping UV islands with different colours -> refusal mentioning overlapping.
+    // 2. Overlapping UV islands with different colours -> not baked; the kept note mentions overlapping.
     let overlap_pos = [
         [0.0, 0.0, 0.0],
         [1.0, 0.0, 0.0],
@@ -369,7 +375,10 @@ fn tiling_and_overlap_fall_back_with_a_reason() {
     });
     let (diff, rep_diff) = load_report("overlap_diff", &glb_diff, 1.0);
     assert!(diff.textures.is_empty());
-    assert!(rep_diff.kept.iter().any(|l| l.contains("overlapping")), "expected overlapping refusal, got: {rep_diff:?}");
+    assert!(
+        rep_diff.kept.iter().any(|l| l.contains("overlapping")),
+        "expected a not-baked note mentioning overlapping in kept, got: {rep_diff:?}"
+    );
 
     // 3. Same UV region with equal colours -> baked cleanly.
     let overlap_same_cols = [
@@ -393,7 +402,7 @@ fn tiling_and_overlap_fall_back_with_a_reason() {
     assert!(rep_same.dropped.is_empty(), "{rep_same:?}");
     assert!(rep_same.kept.iter().any(|l| l.contains("vertex colours baked")), "{rep_same:?}");
 
-    // 4. Missing UVs -> refusal mentioning no texture coordinates.
+    // 4. Missing UVs -> not baked; the kept note mentions no texture coordinates.
     let glb_no_uv = build_glb(GlbPrim {
         positions: &quad_positions(),
         uvs: None,
@@ -406,7 +415,29 @@ fn tiling_and_overlap_fall_back_with_a_reason() {
     assert!(no_uv.textures.is_empty());
     assert!(
         rep_no_uv.kept.iter().any(|l| l.contains("no texture coordinates")),
-        "expected no-UV refusal, got: {rep_no_uv:?}"
+        "expected a not-baked note mentioning missing UVs in kept, got: {rep_no_uv:?}"
+    );
+
+    // 5. A part whose triangles have no room for per-vertex colours (a textured cut-out) still falls back
+    // to one averaged colour per triangle, and the report says so under `dropped`.
+    let grey = solid_png(16, [128, 128, 128, 255]);
+    let glb_cutout = build_glb(GlbPrim {
+        positions: &quad_positions(),
+        uvs: Some(&tiled_uvs),
+        colors: &red_blue_quad_colors(),
+        indices: &quad_indices(),
+        material: Some(json!({
+            "name": "cutout",
+            "alphaMode": "MASK",
+            "alphaCutoff": 0.5,
+            "pbrMetallicRoughness": { "baseColorFactor": [1.0, 1.0, 1.0, 1.0] }
+        })),
+        base_png: Some(&grey),
+    });
+    let (_, rep_cutout) = load_report("tiled_cutout", &glb_cutout, 1.0);
+    assert!(
+        rep_cutout.dropped.iter().any(|l| l.contains("averaged per triangle") && l.contains("tiling")),
+        "a textured cut-out cannot hold per-vertex colours; expected the averaging note in dropped, got: {rep_cutout:?}"
     );
 }
 
