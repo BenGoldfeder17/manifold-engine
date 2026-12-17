@@ -305,3 +305,29 @@ fn a_group_replaced_by_fewer_chunks_or_one_mesh_frees_the_leftover_chunks() {
     assert_eq!(reg.mesh_material_slots_used(), 1);
     assert!(reg.mesh("big__1").is_none());
 }
+
+/// A hot reload that alternates between four chunks, two chunks and one mesh does not grow the
+/// mesh list: a chunk id that comes back takes the slot it left.
+#[test]
+fn reloading_a_group_with_another_number_of_chunks_reuses_the_slots_of_its_old_chunks() {
+    let chunk = |id: &str, e: f32| mesh_with(id, vec![emissive(id, e)]);
+    let group = |n: usize| (0..n).map(|i| chunk(&format!("big__{i}"), 1.0 + i as f32)).collect::<Vec<_>>();
+    let mut reg = AssetRegistry::empty();
+    reg.add_mesh_group("big", group(4), false).unwrap();
+    let len = reg.meshes().len();
+    let slot = |reg: &AssetRegistry, id: &str| reg.mesh_group("big").iter().position(|c| c == id);
+    for round in 0..10 {
+        reg.add_mesh_group("big", group(2), true).unwrap();
+        assert_eq!(reg.mesh_material_slots_used(), 2, "round {round}");
+        reg.add_mesh_group("big", group(4), true).unwrap();
+        assert_eq!(reg.mesh_material_slots_used(), 4, "round {round}");
+        reg.add_mesh_group("big", vec![mesh_with("big", vec![emissive("whole", 7.0)])], true).unwrap();
+        assert_eq!(reg.mesh_material_slots_used(), 1, "round {round}");
+        reg.add_mesh_group("big", group(4), true).unwrap();
+        assert_eq!(reg.meshes().len(), len + 1, "round {round}: only the single mesh `big` adds a slot, once");
+    }
+    assert_eq!(slot(&reg, "big__3"), Some(3));
+    // The reloaded chunks are the new ones, found by id.
+    assert_eq!(reg.mesh("big__3").unwrap().id, "big__3");
+    assert_eq!(ids(&reg, "big__2").len(), 1);
+}

@@ -323,3 +323,54 @@ fn a_glb_with_a_non_finite_position_of_an_unused_vertex_loads_with_it_replaced()
     let err = AssetRegistry::empty().import_gltf_bytes("stray", &used, &options, false).unwrap_err();
     assert!(err.contains("non-finite position"), "{err}");
 }
+
+#[test]
+fn a_non_finite_cubic_spline_key_is_repaired_by_slot_kind() {
+    use manifold_assets::{AnimChannel, AnimationClip, ChannelValues, Interpolation};
+    // Per key: in-tangent, value, out-tangent.
+    let values = vec![
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.3, 0.0, 0.0],
+        [0.5, 0.0, 0.2],
+        [0.0, 0.7, 0.0],
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.5],
+        [0.0, 0.0, 0.0],
+    ];
+    let channel = AnimChannel {
+        node_idx: 1,
+        times: vec![0.0, 0.5, 1.0],
+        values: ChannelValues::Translation(values.clone()),
+        interpolation: Interpolation::CubicSpline,
+    };
+    let glb = MeshAsset::builder("cubic")
+        .nodes(bone_nodes())
+        .parts(vec![box_part()])
+        .animations(vec![AnimationClip::named("slide", 1.0, vec![channel])])
+        .build()
+        .unwrap()
+        .export_glb_bytes();
+    let options = MeshImportOptions::target_height(1.0);
+    let (clean, _) = load_gltf_bytes_with_report("cubic", &glb, &options).unwrap();
+    assert_eq!(clean.animations[0].channels[0].interpolation, Interpolation::CubicSpline);
+
+    let mut patched = glb.clone();
+    let out = animation_output_floats(&patched);
+    assert_eq!(out.1, 27);
+    // Key 1's value (slot 4, floats 12..15) and its out-tangent (slot 5, floats 15..18).
+    poke(&mut patched, out, 13, f32::NAN);
+    poke(&mut patched, out, 16, f32::INFINITY);
+    let (mesh, report) = load_gltf_bytes_with_report("cubic", &patched, &options).unwrap();
+    let line = report.dropped.iter().find(|l| l.contains("keyframe value")).expect("a report line");
+    assert!(line.contains("2 non-finite"), "{line}");
+    let ChannelValues::Translation(got) = &mesh.animations[0].channels[0].values else { panic!("translation") };
+    let ChannelValues::Translation(want) = &clean.animations[0].channels[0].values else { panic!("translation") };
+    assert_eq!(got[4], want[1], "the bad value is the previous key's value, not the slot before it");
+    assert_eq!(got[5], [0.0; 3], "the bad tangent is flat");
+    for slot in [0, 1, 2, 3, 6, 7, 8] {
+        assert_eq!(got[slot], want[slot], "slot {slot} is untouched");
+    }
+    mesh.validate().unwrap();
+}
