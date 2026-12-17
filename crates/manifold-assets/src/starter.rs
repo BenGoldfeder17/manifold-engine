@@ -1765,6 +1765,10 @@ impl AssetRegistry {
     ///   `group_id` in [`AssetRegistry::mesh_group`] so placements of `group_id` expand cleanly in
     ///   [`AssetRegistry::build_gpu_frame`].
     ///
+    /// Replacing a group (`replace` is `true`) with fewer chunks, or with one mesh of the group's
+    /// id, takes the chunks the new group no longer has out of the registry and gives back their
+    /// material table entries ([`AssetRegistry::mesh`] no longer finds them).
+    ///
     /// Errors: those of [`AssetRegistry::add_mesh`] for any chunk, or a chunk id or `group_id`
     /// that exists while `replace` is false. As with `add_mesh`, an error leaves the registry as it
     /// was: no chunk, layer, material table entry or group of the call stays, and a group or
@@ -1823,8 +1827,24 @@ impl AssetRegistry {
                 self.release_mesh_materials(&ids);
             }
         }
-        self.mesh_groups.insert(group_id, chunk_ids);
+        // Chunks of a group this call replaced that the new group no longer has leave the registry.
+        if let Some(old_chunks) = self.mesh_groups.insert(group_id, chunk_ids.clone()) {
+            self.free_group_chunks(&old_chunks, &chunk_ids);
+        }
         Ok(indices)
+    }
+
+    /// Take the chunks `old_chunks` of a replaced group, except the ids in `keep`, out of the
+    /// registry and give back their material table entries (the meshes stay in
+    /// [`AssetRegistry::meshes`] unused, like any replaced mesh's layers).
+    fn free_group_chunks(&mut self, old_chunks: &[String], keep: &[String]) {
+        for cid in old_chunks.iter().filter(|c| !keep.contains(c)) {
+            if let Some(i) = self.mesh_lookup.remove(cid) {
+                self.invalidate_mesh_geometry(i);
+                let ids = std::mem::take(&mut self.meshes[i].material_ids);
+                self.release_mesh_materials(&ids);
+            }
+        }
     }
 
     /// Register the chunks of [`AssetRegistry::add_mesh_group`] in order (chunk 0 through
@@ -2100,11 +2120,18 @@ impl AssetRegistry {
     /// [`AssetRegistry::mesh_materials`] (1,023 usable). Materials with identical records
     /// (same factors, flags and absolute layer words, so untextured materials and materials on
     /// shared layers) share one entry across meshes, and a replaced mesh gives its entries back
-    /// for reuse (at a full table, in time for its replacement's new materials);
+    /// for reuse (at a full table, in time for its replacement's new materials; a mesh that
+    /// replaces a split group of its id takes every chunk of the group out and gives theirs back);
     /// [`AssetRegistry::mesh_material_slots_used`] reports the count. A material that
     /// finds the table full renders without its maps, with a warning.
     pub fn add_mesh(&mut self, mesh: MeshAsset, replace: bool) -> Result<u16, String> {
-        self.add_mesh_keeping_old(mesh, replace).map(|(idx, _)| idx)
+        // A split group this mesh replaces (same id as the group) loses all its chunks.
+        let old_group = if replace { self.mesh_groups.get(&mesh.id).cloned() } else { None };
+        let idx = self.add_mesh_keeping_old(mesh, replace).map(|(idx, _)| idx)?;
+        if let Some(old_chunks) = old_group {
+            self.free_group_chunks(&old_chunks, &[]);
+        }
+        Ok(idx)
     }
 
     /// [`AssetRegistry::add_mesh`], also handing back the mesh it replaced (whose
@@ -2682,7 +2709,9 @@ impl AssetRegistry {
     /// force it on or off, `None` restores the default, which orders the BVH of a static mesh
     /// that has alpha cut-out triangles (foliage cards), where rays cross many overlapping boxes.
     /// An ordered BVH lets a ray reach the near side of the mesh first whatever its direction,
-    /// for eight times the mesh's BVH nodes in memory (32 bytes each); animated meshes and trees
+    /// for eight times the mesh's BVH nodes in memory (32 bytes each), sixteen times for the
+    /// default layout of a mesh whose cut-out cards have transparent areas (the boxes are also
+    /// clipped to the opaque part, [`crate::bvh_clip::CLIPPED_BVH_COPIES`]); animated meshes and trees
     /// with more than [`crate::bvh_ordered::ORDERED_BVH_MAX_NODES`] nodes are never ordered.
     /// Takes effect in the next frame built. Error: an unknown id.
     pub fn set_ordered_bvh(&mut self, mesh_id: &str, ordered: Option<bool>) -> Result<(), String> {
