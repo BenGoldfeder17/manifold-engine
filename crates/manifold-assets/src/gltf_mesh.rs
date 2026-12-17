@@ -1156,10 +1156,33 @@ impl MeshAsset {
     }
 
     /// Normalised posed triangles of clip `clip` at `time_secs`, in the mesh's own order (before
-    /// BVH reordering). An unknown clip gives the rest pose.
+    /// BVH reordering). An unknown clip gives the rest pose; call [`MeshAsset::rest_triangles`]
+    /// to ask for the rest pose outright.
     pub fn posed_triangles(&self, clip: usize, time_secs: f32) -> Vec<GpuMeshTri> {
         let clip = self.animations.get(clip).filter(|c| c.is_playable()).map(|_| clip);
         self.normalized(self.evaluate_raw_tris(clip, time_secs))
+    }
+
+    /// Normalised triangles of the rest pose, in the mesh's own order: every node at its own
+    /// translation, rotation and scale (or matrix), with no animation clip applied. For an
+    /// animated mesh this is not clip 0 at time 0 (that is `posed_triangles(0, 0.0)`). Like
+    /// [`MeshAsset::posed_triangles`], the triangles carry no opacity micromaps.
+    pub fn rest_triangles(&self) -> Vec<GpuMeshTri> {
+        self.normalized(self.evaluate_raw_tris(None, 0.0))
+    }
+
+    /// World matrix of every node in the rest pose: `node_world_matrices(None, 0.0)`.
+    pub fn rest_node_world_matrices(&self) -> Vec<Mat4> {
+        self.node_world_matrices(None, 0.0)
+    }
+
+    /// BVH of the rest pose ([`MeshAsset::rest_triangles`]). The public `rest_bvh` field of an
+    /// animated mesh holds clip 0 at time 0 instead, so it is not the rest pose there.
+    pub fn rest_pose_bvh(&self) -> BuiltBvh {
+        match self.rest_bvh_ref() {
+            Some(rest) => rest.clone(),
+            None => build_bvh(&self.rest_triangles()),
+        }
     }
 
     fn normalized(&self, mut tris: Vec<GpuMeshTri>) -> Vec<GpuMeshTri> {
