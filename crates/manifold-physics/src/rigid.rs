@@ -126,7 +126,7 @@ pub fn player_body_fully_seen(shape: &ColliderShape, radius: f32) -> bool {
 
 /// How far from a body's centre a player of `radius` can touch it: the half diagonal of a box or
 /// the radius of a sphere or cylinder, plus `radius` (a non-finite `radius` counts as 0).
-fn player_body_reach(shape: &ColliderShape, radius: f32) -> f32 {
+pub(crate) fn player_body_reach(shape: &ColliderShape, radius: f32) -> f32 {
     let radius = if radius.is_finite() { radius.abs() } else { 0.0 };
     let footprint = match *shape {
         ColliderShape::Box { half_extents } => half_extents[0].hypot(half_extents[1]),

@@ -14,7 +14,7 @@ use manifold_core::validate::{can_walk, walk_distances_to};
 use manifold_core::world::{
     DialogueNodeDef, NpcBehavior, NpcDisposition, NpcRole, NpcSpawnDef, NpcTuning, Pose, World,
 };
-use manifold_physics::{BodyId, DEFAULT_EXPLOSION_DAMAGE, PhysicsWorld, Projectile};
+use manifold_physics::{BodyId, DEFAULT_EXPLOSION_DAMAGE, NpcBlockers, PhysicsWorld, Projectile};
 use manifold_ui::{UiDialogueChoice, UiDialogueView};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -953,24 +953,30 @@ fn move_npc_step(npc: &mut NpcEntity, world: &World, dir: [f32; 2], speed: f32, 
 /// Seconds between two [`GameEvent::NpcBlocked`] events of an NPC that stays blocked.
 pub const NPC_BLOCKED_EVENT_SECS: f32 = 0.5;
 
-/// After an NPC's step: push it out of the bodies that stop NPCs (`RigidBody::blocks_npcs`),
-/// keep its `blocked_by` / `blocked_secs` and report [`GameEvent::NpcBlocked`]. `any_blockers` is
-/// whether any body stops NPCs at all (`PhysicsWorld::any_body_blocks_npcs`); without one nothing
-/// is looked at and the NPC moves exactly as it always did.
+/// After an NPC's step from `before`: push it out of the bodies that stop NPCs
+/// (`RigidBody::blocks_npcs`), keep its `blocked_by` / `blocked_secs` and report
+/// [`GameEvent::NpcBlocked`]. A long step is retraced in pieces
+/// (`PhysicsWorld::sweep_npc_against_bodies`), so a fast NPC or a long frame does not carry it
+/// through a thin body. `blockers` are the bodies that stop NPCs
+/// (`PhysicsWorld::npc_blockers`, gathered once per step); without one nothing is looked at and
+/// the NPC moves exactly as it always did.
 pub(crate) fn settle_against_bodies(
     npc: &mut NpcEntity,
+    before: Pose,
     world: &World,
     physics: &PhysicsWorld,
-    any_blockers: bool,
+    blockers: &NpcBlockers,
     dt: f32,
     events: &mut Vec<GameEvent>,
 ) {
     npc.blocked_event_timer = (npc.blocked_event_timer - dt).max(0.0);
-    let blocker = if any_blockers && npc.alive && (npc.pose.cell as usize) < world.len() {
+    let blocker = if !blockers.is_empty() && npc.alive && (npc.pose.cell as usize) < world.len() {
         let walk = Body { radius: BODY_R * 0.85, height: BODY_H };
         let feet = npc.feet_z(world);
-        let sep = physics.separate_npc_from_bodies(
+        let sep = physics.sweep_npc_against_bodies(
             world,
+            blockers,
+            before,
             npc.pose,
             feet,
             npc.hitbox_radius,

@@ -4458,8 +4458,9 @@ impl GameSession {
         // 7b. Step Portal-Aware NPCs (Patrol, Companion Follow, Guard, Wander, Hostile) & compute Nearby Prompt
         let talking_id = self.active_npc_dialogue.as_ref().map(|d| d.npc_id.clone());
         let mut npc_shots = Vec::new();
-        // Looked up once: without a body that stops NPCs they move as they always did.
-        let npc_blockers = self.physics.any_body_blocks_npcs();
+        // Looked up once (again only when an NPC's blocking hitbox changes cell): without a body
+        // that stops NPCs they move as they always did.
+        let mut npc_blockers = self.physics.npc_blockers();
         for npc in &mut self.npcs {
             if !npc.alive || (npc.pose.cell as usize) >= world_len {
                 continue;
@@ -4479,8 +4480,9 @@ impl GameSession {
                 player_speed: tp.phys.vel[0].hypot(tp.phys.vel[1]),
                 dt,
             };
+            let before = npc.pose;
             let out = npc::step_npc_locomotion(npc, &ctx, is_talking, &mut self.rng);
-            npc::settle_against_bodies(npc, &self.world, &self.physics, npc_blockers, dt, &mut events);
+            npc::settle_against_bodies(npc, before, &self.world, &self.physics, &npc_blockers, dt, &mut events);
             if out.damaged_player > 0.0 {
                 let hurt = players::slot(&mut self.player, &mut self.guests, t.player);
                 damage::apply_hurt(
@@ -4509,9 +4511,14 @@ impl GameSession {
             if let Some(bid) = npc.body_id
                 && let Some(b) = self.physics.body_mut(bid)
             {
+                let regather = b.blocks_npcs && !b.is_debris && b.pose.cell != npc.pose.cell;
                 // The hitbox follows the NPC where it is drawn, hover height included.
                 b.pose = npc.pose;
                 b.z = npc.feet_z(&self.world);
+                if regather {
+                    // The NPCs after this one find a hitbox that stops them in its new cell.
+                    npc_blockers = self.physics.npc_blockers();
+                }
             }
         }
         for shot in npc_shots {
