@@ -331,8 +331,8 @@ fn layer_t(g: &GpuCell, word: u32, p: [f32; 2], seed: u32, dh: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Weight `0..=1` of a packed line layer ([`FloorLine::pack`]) at cell-local `p` (WGSL
-/// `splat_line_t`).
+/// Weight `0..=1` of a packed line layer (a [`FloorLine`] in its 32-bit shader word) at
+/// cell-local `p` (WGSL `splat_line_t`).
 pub fn unpack_line_t(word: u32, p: [f32; 2]) -> f32 {
     let angle = ((word & 0x3FF) as f32 - 512.0) / 512.0 * std::f32::consts::PI;
     let offset = (((word >> 10) & 0x7FF) as f32 - 1024.0) / 512.0;
