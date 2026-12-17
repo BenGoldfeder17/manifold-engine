@@ -79,6 +79,8 @@ use std::sync::Arc;
 /// transmission = 0.0            # 0..1
 /// subsurface = "none"           # "none" | "skin" | "wax" | "marble"
 /// normal_convention = "opengl"  # "gl" | "opengl" | "dx" | "directx"
+/// sampled_emitter = false       # true: always fit an area light from this material's glow
+/// emits_light = true            # false: the glow is seen but never lights the scene
 /// ```
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MeshMaterialKeys {
@@ -95,6 +97,10 @@ pub struct MeshMaterialKeys {
     pub normal_convention: Option<crate::mesh_material::MeshNormalConvention>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sampled_emitter: Option<bool>,
+    /// `false`: this material's glow is never fitted into an area light and adds no bounce light
+    /// (see [`crate::mesh_material::MeshMaterial::emits_light`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emits_light: Option<bool>,
     /// Keys this engine does not know (kept on round-trip, warned about).
     #[serde(flatten)]
     pub unknown: std::collections::BTreeMap<String, toml::Value>,
@@ -123,6 +129,9 @@ pub fn apply_material_keys(mesh: &mut MeshAsset, keys: &[MeshMaterialKeys]) -> V
         }
         if let Some(v) = mk.sampled_emitter {
             m.sampled_emitter = v;
+        }
+        if let Some(v) = mk.emits_light {
+            m.emits_light = v;
         }
     };
     for mk in keys {
@@ -743,6 +752,14 @@ pub struct MeshPlacement<'a> {
     /// Which rays see the mesh (default [`crate::bvh::RayMask::ALL`]). `casts_shadow: false` and
     /// `ray_mask.shadow: false` both disable shadows. Ignored for view models.
     pub ray_mask: crate::bvh::RayMask,
+    /// The mesh's glowing parts light the scene (default `true`). In physical shading a mesh
+    /// brighter than [`crate::EMISSIVE_MESH_THRESHOLD_NITS`] is fitted with area lights
+    /// (`MeshGpuFrame::emissive_lights`); with `false` this placement gets none, and its emission
+    /// is also dropped on diffuse bounce, rough-reflection and probe hits, so it still glows to
+    /// the camera and in sharp reflections but adds no light. For flames, LEDs and dials that the
+    /// game lights itself. Unlike a `ray_mask` without `secondary`, the mesh stays visible in
+    /// reflections and still blocks bounce rays.
+    pub emits_light: bool,
     /// First-person view model: one instance flagged [`crate::INST_FLAG_VIEWMODEL`] at
     /// `(pose.x, pose.y, z_offset)` in `pose.cell` (the camera's cell), which may lie outside
     /// the cell; see [`crate::place_view_model_instance`]. `false` by default.
@@ -766,6 +783,7 @@ impl Default for MeshPlacement<'_> {
             absolute_z: false,
             casts_shadow: true,
             ray_mask: crate::bvh::RayMask::ALL,
+            emits_light: true,
             view_model: false,
             motion_key: 0,
         }
@@ -2522,6 +2540,7 @@ impl AssetRegistry {
                     absolute_z: p.absolute_z,
                     casts_shadow: true,
                     ray_mask: crate::bvh::RayMask::SHADOW_ONLY,
+                    emits_light: true,
                     view_model: false,
                     motion_key: 0,
                 });
@@ -3062,7 +3081,7 @@ impl AssetRegistry {
                 }
             }
             if p.ray_mask.primary && p.ray_mask.secondary && first_inst < frame.instances.len() {
-                let locals_owned: Option<Vec<crate::bvh::EmissiveMeshLocal>> = if from_pool {
+                let fit_owned: Option<crate::bvh::EmissiveFit> = if from_pool {
                     if !state.emissive_cache.contains_key(&idx) {
                         let st = &mut *state;
                         let tex_cache = &mut st.tex_mean_cache;
@@ -3092,14 +3111,20 @@ impl AssetRegistry {
                         None
                     }
                 };
-                let locals: &[crate::bvh::EmissiveMeshLocal] = match &locals_owned {
-                    Some(v) => v.as_slice(),
-                    None => state.emissive_cache.get(&idx).map_or(&[], Vec::as_slice),
+                let fit: Option<&crate::bvh::EmissiveFit> = match &fit_owned {
+                    Some(v) => Some(v),
+                    None => state.emissive_cache.get(&idx),
                 };
-                if !locals.is_empty() {
+                if fit.is_some_and(|f| f.flags_instances(p.emits_light)) {
                     for inst in &mut frame.instances[first_inst..] {
                         inst.meta[2] |= crate::bvh::INST_FLAG_SAMPLED_EMITTER;
                     }
+                }
+                let locals: &[crate::bvh::EmissiveMeshLocal] = match fit {
+                    Some(f) if p.emits_light => f.lights.as_slice(),
+                    _ => &[],
+                };
+                if !locals.is_empty() {
                     let eff_scale = p.scale.max(0.05);
                     let eff_tilt = if p.tilt.is_none() { MeshTilt::NONE } else { p.tilt };
                     let axes = crate::bvh::mesh_axes(p.pose.yaw, eff_tilt, p.pose.mirror);

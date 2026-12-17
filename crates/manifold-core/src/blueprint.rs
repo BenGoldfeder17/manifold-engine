@@ -276,6 +276,14 @@ pub struct BlueprintActorDef {
     /// Visual only.
     #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub roll_deg: f32,
+    /// `emits_light = false`: the mesh's glowing parts are seen but light nothing (physical
+    /// shading fits no area light from them). Default `true`.
+    #[serde(default = "default_true", skip_serializing_if = "is_true_bp")]
+    pub emits_light: bool,
+}
+
+fn is_true_bp(v: &bool) -> bool {
+    *v
 }
 
 fn is_zero_f32(v: &f32) -> bool {
@@ -304,6 +312,7 @@ impl Default for BlueprintActorDef {
             stalker: StalkerTuning::default(),
             pitch_deg: 0.0,
             roll_deg: 0.0,
+            emits_light: true,
         }
     }
 }
@@ -919,6 +928,7 @@ impl LevelBlueprint {
                 stalker: a.stalker.clone(),
                 pitch: a.pitch_deg.to_radians(),
                 roll: a.roll_deg.to_radians(),
+                emits_light: a.emits_light,
             });
         }
 

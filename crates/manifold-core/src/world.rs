@@ -758,6 +758,15 @@ pub struct ActorSpawnDef {
     /// side, like `Camera::roll`). Visual only.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub roll: f32,
+    /// The mesh's glowing parts light the scene (default `true`). `false`: in physical shading
+    /// no area light is fitted from this actor's mesh and its glow adds no bounce light; it is
+    /// still seen glowing. Copied to `Actor::emits_light` at spawn.
+    #[serde(default = "default_true_w", skip_serializing_if = "is_true_w")]
+    pub emits_light: bool,
+}
+
+fn is_true_w(v: &bool) -> bool {
+    *v
 }
 
 fn is_zero(v: &f32) -> bool {
@@ -791,6 +800,7 @@ impl Default for ActorSpawnDef {
             stalker: StalkerTuning::default(),
             pitch: 0.0,
             roll: 0.0,
+            emits_light: true,
         }
     }
 }

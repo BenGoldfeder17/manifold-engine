@@ -220,7 +220,7 @@ pub(crate) struct FrameState {
     /// Material-table revision for which `emissive_cache` was populated.
     pub(crate) emissive_cache_rev: u64,
     /// Cached local-space emissive area-light fits for static meshes (indexed by registry mesh id).
-    pub(crate) emissive_cache: HashMap<usize, Vec<crate::bvh::EmissiveMeshLocal>>,
+    pub(crate) emissive_cache: HashMap<usize, crate::bvh::EmissiveFit>,
     /// Texture revisions `(std, large, huge)` for which `tex_mean_cache` was populated.
     pub(crate) tex_mean_cache_rev: (u64, u64, u64),
     /// Cached mean linear RGB per absolute mesh texture layer word.

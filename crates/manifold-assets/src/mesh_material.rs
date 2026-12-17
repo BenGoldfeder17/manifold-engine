@@ -32,6 +32,9 @@ pub const MESH_MAT_SAMPLED_EMITTER: u32 = 1 << 7;
 /// 3-bit subsurface class shift in `flags[0]` (bits 8-10).
 pub const MESH_MAT_SUBSURFACE_SHIFT: u32 = 8;
 pub const MESH_MAT_TRANSLUCENT_FOLIAGE: u32 = 1 << 11;
+/// The material's emission is never fitted into an area light ([`MeshMaterial::emits_light`] is
+/// `false`). Read on the CPU only, by the emissive-mesh analysis.
+pub const MESH_MAT_NO_LIGHT: u32 = 1 << 12;
 
 /// Unorm8 transmission factor shift in `flags[1]` (bits 0-7).
 pub const MESH_MAT_TRANSMISSION_SHIFT: u32 = 0;
@@ -93,6 +96,12 @@ pub struct MeshMaterial {
     /// Opt-in flag promoting this material to an extracted physical area light (`MESH_MAT_SAMPLED_EMITTER`)
     /// even when its emitted luminance is below [`crate::EMISSIVE_MESH_THRESHOLD_NITS`].
     pub sampled_emitter: bool,
+    /// The material's glow lights the scene (default `true`). With `false` its triangles are left
+    /// out of the area lights fitted from the mesh in physical shading (`MESH_MAT_NO_LIGHT`), and
+    /// their emission is dropped on diffuse bounce, rough-reflection and probe hits, so the
+    /// material still glows to the camera and in sharp reflections but adds no light. Wins over
+    /// `sampled_emitter`.
+    pub emits_light: bool,
 }
 
 /// Procedural micro-grain policy on a mesh material (`assets.toml` key `grain`).
@@ -153,6 +162,7 @@ impl Default for MeshMaterial {
             subsurface: SubsurfaceClass::None,
             normal_convention: MeshNormalConvention::OpenGl,
             sampled_emitter: false,
+            emits_light: true,
         }
     }
 }
@@ -179,6 +189,7 @@ impl MeshMaterial {
             || self.subsurface != SubsurfaceClass::None
             || self.normal_convention != MeshNormalConvention::OpenGl
             || self.sampled_emitter
+            || !self.emits_light
     }
 
     /// Pack into the 64-byte [`GpuMeshMaterial`] uniform record; `absolute` converts local layer
@@ -215,6 +226,9 @@ impl MeshMaterial {
         }
         if self.sampled_emitter {
             f0 |= MESH_MAT_SAMPLED_EMITTER;
+        }
+        if !self.emits_light {
+            f0 |= MESH_MAT_NO_LIGHT;
         }
         f0 |= ((self.subsurface as u32) & 0x7) << MESH_MAT_SUBSURFACE_SHIFT;
         let f1 = (unorm8(transmission) << MESH_MAT_TRANSMISSION_SHIFT)

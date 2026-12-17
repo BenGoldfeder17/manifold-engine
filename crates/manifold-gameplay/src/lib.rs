@@ -586,6 +586,11 @@ pub struct Actor {
     /// Pitch and roll of the mesh after `pose.yaw` (from `ActorSpawnDef::pitch` / `roll`).
     /// Visual only: the physics body does not tilt.
     pub tilt: MeshTilt,
+    /// The mesh's glowing parts light the scene (default `true`, from
+    /// `ActorSpawnDef::emits_light`). `false`: in physical shading no area light is fitted from
+    /// this actor's mesh and its glow adds no bounce light; it is still seen glowing
+    /// (`MeshPlacement::emits_light`).
+    pub emits_light: bool,
     /// `Some` makes this actor a first-person view model (a held weapon, arms): the engine
     /// places it in front of the player's camera every frame in
     /// [`GameSession::build_visual_entities`], so `pose` and `z_offset` are ignored; it is drawn
@@ -697,6 +702,10 @@ pub struct ExtraMesh {
     /// Which rays see this mesh (default [`manifold_assets::bvh::RayMask::ALL`]). `casts_shadow:
     /// false` and `ray_mask.shadow: false` both disable shadows.
     pub ray_mask: manifold_assets::bvh::RayMask,
+    /// The mesh's glowing parts light the scene (default `true`). `false`: in physical shading
+    /// no area light is fitted from this mesh and its glow adds no bounce light; it is still
+    /// seen glowing, also in sharp reflections (`MeshPlacement::emits_light`).
+    pub emits_light: bool,
     /// Uniform scale (default 1.0).
     pub scale: f32,
     /// Pitch and roll after `pose.yaw` (visual only; see [`MeshTilt`]).
@@ -722,6 +731,7 @@ impl Default for ExtraMesh {
             absolute_z: false,
             casts_shadow: true,
             ray_mask: manifold_assets::bvh::RayMask::ALL,
+            emits_light: true,
             scale: 1.0,
             tilt: MeshTilt::NONE,
             anim_time: 0.0,
@@ -901,6 +911,7 @@ impl Actor {
             blocked_doors: 0,
             anim_clip: None,
             tilt: MeshTilt::new(def.pitch, def.roll),
+            emits_light: def.emits_light,
             view_model: None,
             view_visibility: ViewVisibility::All,
         }
@@ -4667,6 +4678,7 @@ impl GameSession {
                     anim_time: a.anim_time,
                     highlighted: a.highlight_timer > 0.0,
                     tilt: a.tilt,
+                    emits_light: a.emits_light,
                     ..Default::default()
                 });
             } else if a.archetype == ActorArchetype::StalkerAi && (a.pose.cell as usize) < self.world.len() {
@@ -4806,6 +4818,7 @@ impl GameSession {
                 absolute_z: e.absolute_z,
                 casts_shadow: e.casts_shadow,
                 ray_mask: e.ray_mask,
+                emits_light: e.emits_light,
                 scale: e.scale,
                 tilt: e.tilt,
                 anim_time: e.anim_time,
