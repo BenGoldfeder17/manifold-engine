@@ -322,8 +322,6 @@ pub fn in_cell(p: [f32; 2]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::builder::WorldBuilder;
-    use crate::world::{EdgeKind, LevelMeta, Plane};
 
     #[test]
     fn plane_normal_large_slope_stays_unit_length() {
