@@ -80,10 +80,11 @@ pub fn load_image_rgba8(path: &Path) -> Result<AtlasImage, String> {
 /// Decode a greyscale PNG to `(width, height, samples)` with 16-bit samples, row 0 at the top: the
 /// inverse of [`encode_png_gray16`], for height maps.
 ///
-/// An 8-bit (or smaller) greyscale file is widened so that 255 becomes 65535. A colour image, or
-/// one with an alpha channel, is an error: a height map packed in a colour file should be decoded
-/// with [`decode_image_rgba8`] and its channel picked by the caller. Same size limits as
-/// [`decode_image_rgba8`].
+/// An 8-bit (or smaller) greyscale file is widened so that 255 becomes 65535. A grey file with an
+/// alpha channel or a transparent grey (`tRNS`) is accepted and its alpha is dropped, since many
+/// painting tools add one on export. A colour image is an error: a height map packed in a colour
+/// file should be decoded with [`decode_image_rgba8`] and its channel picked by the caller. Same
+/// size limits as [`decode_image_rgba8`].
 pub fn decode_png_gray16(bytes: &[u8]) -> Result<(u32, u32, Vec<u16>), String> {
     let reader = open_reader(bytes)?;
     if reader.format() != Some(image::ImageFormat::Png) {
@@ -94,7 +95,13 @@ pub fn decode_png_gray16(bytes: &[u8]) -> Result<(u32, u32, Vec<u16>), String> {
         image::DynamicImage::ImageLuma8(img) => {
             (img.width(), img.height(), img.into_raw().into_iter().map(|v| u16::from(v) * 257).collect())
         }
-        other => return Err(format!("height map must be greyscale without alpha, found {:?}", other.color())),
+        image::DynamicImage::ImageLumaA16(img) => {
+            (img.width(), img.height(), img.into_raw().into_iter().step_by(2).collect())
+        }
+        image::DynamicImage::ImageLumaA8(img) => {
+            (img.width(), img.height(), img.into_raw().into_iter().step_by(2).map(|v| u16::from(v) * 257).collect())
+        }
+        other => return Err(format!("height map must be greyscale, found {:?}", other.color())),
     };
     if width == 0 || height == 0 {
         return Err(format!("image has no pixels ({width}x{height})"));
@@ -166,6 +173,18 @@ pub struct PbrSet {
     pub upright: bool,
 }
 
+/// File [`PbrSet::save_dir`] writes next to the maps to record what the pixels cannot: the normal
+/// convention and the upright flag.
+const SET_FILE: &str = "pbr_set.toml";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SetFile {
+    #[serde(default)]
+    normal_convention: Option<NormalConvention>,
+    #[serde(default)]
+    upright: Option<bool>,
+}
+
 impl PbrSet {
     /// `albedo` alone: no normal, ORM or height map, DirectX convention, not upright (the defaults
     /// of [`MaterialOverride::new`]).
@@ -195,8 +214,12 @@ impl PbrSet {
 
     /// Load a realism-kit surface folder: `albedo.png` (required) and `normal.png`, `orm.png`,
     /// `height.png` (each optional), as `manifold make realism-kit` writes under
-    /// `surfaces/<name>/` and [`PbrSet::save_dir`] writes anywhere. The set is marked the way the
-    /// kit writes its maps: [`NormalConvention::OpenGl`] and upright.
+    /// `surfaces/<name>/` and [`PbrSet::save_dir`] writes anywhere.
+    ///
+    /// A folder written by `save_dir` also holds `pbr_set.toml`, and the set gets the normal
+    /// convention and upright flag recorded there, so a saved set reloads as it was. Without that
+    /// file (a kit folder) the set is marked the way the kit writes its maps:
+    /// [`NormalConvention::OpenGl`] and upright. A `pbr_set.toml` that does not parse is an error.
     pub fn load_dir(dir: &Path) -> Result<Self, String> {
         let mut set = Self::load_files(
             &dir.join("albedo.png"),
@@ -207,6 +230,13 @@ impl PbrSet {
         )?;
         set.normal_convention = NormalConvention::OpenGl;
         set.upright = true;
+        let side = dir.join(SET_FILE);
+        if side.is_file() {
+            let text = std::fs::read_to_string(&side).map_err(|e| format!("'{}': {e}", side.display()))?;
+            let file: SetFile = toml::from_str(&text).map_err(|e| format!("'{}': {e}", side.display()))?;
+            set.normal_convention = file.normal_convention.unwrap_or(set.normal_convention);
+            set.upright = file.upright.unwrap_or(set.upright);
+        }
         Ok(set)
     }
 
@@ -330,15 +360,34 @@ impl PbrSet {
         Ok(files)
     }
 
-    /// Write [`PbrSet::encode_png`]'s files into `dir` (created if missing). The convention and
-    /// upright flag are not stored in the files: [`PbrSet::load_dir`] assumes the kit's.
+    /// Write [`PbrSet::encode_png`]'s files into `dir` (created if missing), plus `pbr_set.toml`
+    /// holding the normal convention (`"gl"` or `"dx"`) and the upright flag, which the pixels
+    /// cannot record. [`PbrSet::load_dir`] reads all of it back, so a saved set reloads equal
+    /// (height values rounded to 16 bits, as `height.png` stores them). Maps the set does not have
+    /// are not written, and a stale `normal.png`, `orm.png` or `height.png` from an earlier save
+    /// into the same folder is removed so that it is not loaded in their place.
     pub fn save_dir(&self, dir: &Path) -> Result<(), String> {
         let files = self.encode_png()?;
+        let side =
+            toml::to_string(&SetFile { normal_convention: Some(self.normal_convention), upright: Some(self.upright) })
+                .map_err(|e| format!("{SET_FILE}: {e}"))?;
         std::fs::create_dir_all(dir).map_err(|e| format!("failed to create '{}': {e}", dir.display()))?;
         for (name, bytes) in files {
             let path = dir.join(name);
             std::fs::write(&path, bytes).map_err(|e| format!("failed to write '{}': {e}", path.display()))?;
         }
+        for (name, present) in [
+            ("normal.png", self.normal.is_some()),
+            ("orm.png", self.orm.is_some()),
+            ("height.png", self.height.is_some()),
+        ] {
+            let path = dir.join(name);
+            if !present && path.is_file() {
+                std::fs::remove_file(&path).map_err(|e| format!("failed to remove '{}': {e}", path.display()))?;
+            }
+        }
+        let path = dir.join(SET_FILE);
+        std::fs::write(&path, side).map_err(|e| format!("failed to write '{}': {e}", path.display()))?;
         Ok(())
     }
 
