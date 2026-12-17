@@ -24,8 +24,8 @@ use crate::gltf_mesh::{
 use crate::materials::{MaterialAssetDef, bake_pbr_texture_maps, builtin_material_defs};
 use crate::mesh_catalog::builtin_mesh_catalog;
 use crate::mesh_texture::{
-    HUGE_MESH_TEX_BYTES, HUGE_MESH_TEX_SIZE, LARGE_MESH_TEX_BYTES, LARGE_MESH_TEX_SIZE, MeshTexClass, mesh_tex_class,
-    mesh_tex_index, reduce_layer_of_kind, resample_layer_of_kind,
+    HUGE_MESH_TEX_BYTES, HUGE_MESH_TEX_SIZE, LARGE_MESH_TEX_BYTES, LARGE_MESH_TEX_SIZE, MeshTexClass, is_shared_layer,
+    mesh_tex_class, mesh_tex_index, reduce_layer_of_kind, resample_layer_of_kind, shared_layer_index,
 };
 use crate::starter_ext::{
     NpcTemplateManifestEntry, builtin_npc_templates, extended_audio_specs, extended_environment_presets,
@@ -1437,12 +1437,23 @@ impl AssetRegistry {
     /// `tex_base` set to where they start, and likewise its [`MeshAsset::large_textures`] to
     /// [`AssetRegistry::large_mesh_textures`] (`large_tex_base`). Large layers beyond
     /// [`AssetRegistry::large_texture_capacity`] are reduced to `256x256` layers (area filter)
-    /// with a warning in [`AssetRegistry::warnings`]. For each array in which a mesh has no
-    /// layers of its own it keeps that base, and its triangles of that kind must name existing
-    /// GPU layers (e.g. from [`AssetRegistry::add_texture_layer`] /
-    /// [`AssetRegistry::add_large_texture_layer`]). (A mesh whose large layers are reduced to
-    /// `256x256` layers owns `256x256` layers from then on, so it should not also name shared
-    /// ones.)
+    /// with a warning in [`AssetRegistry::warnings`].
+    ///
+    /// **Shared layers.** A layer added once with [`AssetRegistry::add_texture_layer_of_kind`]
+    /// (or its large / huge twin) can be used by any number of meshes: write
+    /// [`crate::shared_layer`]`(word)` into the triangles
+    /// ([`crate::PartBuilder::set_shared_texture`]) and into the layer fields of
+    /// [`crate::MeshMaterial`]. Such a word names the registry layer as it is, whatever the mesh
+    /// owns, so one mesh can own its leaf atlas and use a shared bark atlas of the same size.
+    /// Cut-out triangles on shared `256` and `1024` layers get opacity micro-maps like those on
+    /// own layers. Shared layers are not written by `export_glb` (the triangles export
+    /// untextured).
+    ///
+    /// Older rule, still valid for words without the flag: for each array in which a mesh has no
+    /// layers of its own it keeps that base (0 unless set by hand), and its triangles of that
+    /// class name existing GPU layers by index plus that base. (A mesh whose large layers are
+    /// reduced to `256x256` layers owns `256x256` layers from then on, so unflagged words of that
+    /// class then mean its own layers.)
     /// Returns the mesh index.
     ///
     /// Errors: the id exists and `replace` is false; the texture layers would exceed
@@ -1478,6 +1489,7 @@ impl AssetRegistry {
                 bad.len()
             ));
         }
+        self.check_flagged_shared_layers(&mesh)?;
         let has_own_layers =
             !mesh.textures.is_empty() || !mesh.large_textures.is_empty() || !mesh.huge_textures.is_empty();
         if !has_own_layers {
@@ -1737,9 +1749,53 @@ impl AssetRegistry {
         self.meshes.get(pidx).map(|m| m.id.as_str())
     }
 
+    /// Error when a triangle or material of `mesh` names, with [`crate::shared_layer`], a registry
+    /// layer that does not exist, or a triangle uses such a huge layer with an alpha cut-off.
+    fn check_flagged_shared_layers(&self, mesh: &MeshAsset) -> Result<(), String> {
+        let check = |word: u32, what: &str| -> Result<(), String> {
+            if !is_shared_layer(word) {
+                return Ok(());
+            }
+            let index = shared_layer_index(word) as usize;
+            let (have, kind) = match mesh_tex_class(word) {
+                Some(MeshTexClass::Standard) => (self.mesh_textures.len(), ""),
+                Some(MeshTexClass::Large) => (self.large_mesh_textures.len(), "large "),
+                Some(MeshTexClass::Huge) => (self.huge_mesh_textures.len(), "huge "),
+                None => return Ok(()),
+            };
+            if index >= have {
+                return Err(format!(
+                    "mesh '{}': {what} uses shared {kind}texture layer {index} but only {have} {kind}layers exist",
+                    mesh.id
+                ));
+            }
+            Ok(())
+        };
+        for t in mesh.parts.iter().flat_map(|p| p.tris.iter()) {
+            check(t.tex_layer, "a triangle")?;
+            if t.alpha_cutoff > 0.0
+                && is_shared_layer(t.tex_layer)
+                && mesh_tex_class(t.tex_layer) == Some(MeshTexClass::Huge)
+            {
+                return Err(format!(
+                    "mesh '{}' uses a huge (2048x2048) texture layer on an alpha-cutout triangle (cut-out layers stay at 1024 or below)",
+                    mesh.id
+                ));
+            }
+        }
+        for m in &mesh.materials {
+            let what = format!("material '{}'", m.name);
+            for word in [m.base_layer, m.normal_layer, m.orm_layer, m.emissive_layer] {
+                check(word, &what)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Error when a triangle of `mesh` names a layer of `class` (relative to the mesh's base for
     /// that class) that the registry does not hold, or uses a shared huge layer on an alpha-cutout
-    /// triangle.
+    /// triangle. Words made with [`crate::shared_layer`] are checked by
+    /// `check_flagged_shared_layers` instead.
     fn check_shared_layers(&self, mesh: &MeshAsset, class: MeshTexClass) -> Result<(), String> {
         if class == MeshTexClass::Huge
             && mesh
@@ -1762,7 +1818,7 @@ impl AssetRegistry {
             .parts
             .iter()
             .flat_map(|p| p.tris.iter())
-            .filter(|t| mesh_tex_class(t.tex_layer) == Some(class))
+            .filter(|t| mesh_tex_class(t.tex_layer) == Some(class) && !is_shared_layer(t.tex_layer))
             .map(|t| mesh_tex_index(t.tex_layer) as u64 + base)
             .max();
         let (have, kind) = match class {

@@ -50,7 +50,8 @@ pub struct MeshMaterial {
     pub name: String,
     /// Local layer word, as [`crate::gltf_mesh::StaticTri::tex_layer`] (an index into
     /// [`crate::MeshAsset::textures`], or with [`crate::MESH_TEX_LARGE_BIT`] into
-    /// [`crate::MeshAsset::large_textures`]); [`NO_MESH_TEX`] = no map.
+    /// [`crate::MeshAsset::large_textures`]); [`NO_MESH_TEX`] = no map. Each of the four layer
+    /// fields may instead hold [`crate::shared_layer`]`(word)`, naming a layer of the registry.
     pub base_layer: u32,
     pub normal_layer: u32,
     /// `r` occlusion, `g` roughness, `b` metallic, `a` 255 (linear data).
