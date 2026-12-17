@@ -108,6 +108,10 @@ pub(crate) fn tri_weights(n_tex: [f32; 3]) -> [f32; 3] {
     let p = n_tex.map(|v| (v * v) * (v * v));
     let sum = (p[0] + p[1] + p[2]).max(1.0e-6);
     let w = p.map(|v| (v / sum - TRI_CUTOFF).max(0.0));
+    // Drawn from above only: exactly [0, 0, 1], as the shader returns it (see slot_tri_weights).
+    if w[0] == 0.0 && w[1] == 0.0 {
+        return [0.0, 0.0, 1.0];
+    }
     let wsum = (w[0] + w[1] + w[2]).max(1.0e-6);
     w.map(|v| v / wsum)
 }

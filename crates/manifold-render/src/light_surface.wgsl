@@ -163,6 +163,10 @@ fn slot_tri_weights(n_tex: vec3<f32>) -> vec3<f32> {
   let p = a2 * a2;
   let s = p / max(p.x + p.y + p.z, 1.0e-6);
   let w = max(s - vec3<f32>(TRI_CUTOFF), vec3<f32>(0.0));
+  // Drawn from above only: exactly (0, 0, 1). w.z / w.z can come out a little below 1 where the
+  // shader compiler computes the division as a reciprocal multiply (fast math on Metal), and a
+  // gentle slope must render bit for bit as it does without the flag.
+  if (w.x == 0.0 && w.y == 0.0) { return vec3<f32>(0.0, 0.0, 1.0); }
   return w / max(w.x + w.y + w.z, 1.0e-6);
 }
 

@@ -185,7 +185,13 @@ fn level_floors_are_unchanged() {
         let on = albedo(&ctx, &world, &registry(bands(false), 0.5, true), cam, shading);
         save(&format!("issue129_{shading:?}_level"), &on);
         assert!(off.chunks(4).any(|p| p[0] > 200) && off.chunks(4).any(|p| p[0] < 60), "the bands are in view");
-        assert!(off == on, "{shading:?}: the flag changed a level or gently sloped floor");
+        let differing = off.chunks(4).zip(on.chunks(4)).filter(|(a, b)| a != b).count();
+        let max_diff = off.iter().zip(&on).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+        assert!(
+            off == on,
+            "{shading:?}: the flag changed a level or gently sloped floor ({differing} of {} pixels differ, by up to {max_diff})",
+            off.len() / 4
+        );
     }
 }
 
