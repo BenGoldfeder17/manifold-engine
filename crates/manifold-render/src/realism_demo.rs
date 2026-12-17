@@ -1,7 +1,8 @@
 //! Realism demo scenes (`R56a`), test rooms, and poses `P1`–`P9` built solely from
 //! `manifold_assets::realism_kit` and `WorldBuilder` (zero stock content).
 //!
-//! Geometry, material sets, lighting, and camera placements match `ROADMAP.md` §7:
+//! Geometry, material sets, lighting, and camera placements (the poses, and the checks run on
+//! them, are listed in `docs/ARCHITECTURE.md`, "Realism demo checks"):
 //! - **Budget set**: 32x32 open-sky Euclidean courtyard (`OPEN_BOUNDARY`, 6-cell = 12 m lid),
 //!   gentle sloped floor heights (R73), gravel-soil ground with world UVs `scale = 4` (R19),
 //!   painted concrete path (`paint_floor_band`), two 6-cell-tall brick facades (game material ids
@@ -80,9 +81,9 @@ pub const MOTION_KEY_CREATURE: u64 = 1;
 pub const MOTION_KEY_CART: u64 = 2;
 pub const MOTION_KEY_P8_BASE: u64 = 100;
 
-/// Default warm-up frames before static pose capture (`ROADMAP.md` §7).
+/// Default warm-up frames before static pose capture (full profile).
 pub const DEFAULT_WARMUP_FRAMES: u32 = 64;
-/// Frame count of the P6 tracking shot (`ROADMAP.md` §7).
+/// Frame count of the P6 tracking shot (full profile).
 pub const P6_FRAMES: u32 = 120;
 /// Mesh id for the rigid wooden courtyard cart built with `PartBuilder`.
 pub const DEMO_CART_MESH_ID: &str = "demo_cart";
@@ -148,7 +149,8 @@ pub enum DemoWorldKind {
     P8,
 }
 
-/// All poses specified in `ROADMAP.md` §7 (`P9` split cleanly into `P9ContactBox` and `P9LeakRoom`).
+/// The demo's poses (`docs/ARCHITECTURE.md`, "Realism demo checks"; `P9` is split into
+/// `P9ContactBox` and `P9LeakRoom`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DemoPoseId {
     P1ExteriorWide,
@@ -511,7 +513,7 @@ pub struct DemoPoseSpec {
     pub ref_crop_norm: Option<[f32; 4]>,
 }
 
-/// Full realism demo suite holding the kit registry and every scene/test world from `ROADMAP.md` §7.
+/// Full realism demo suite holding the kit registry and every scene/test world of the realism demo.
 pub struct DemoSuite {
     pub kit: DemoKit,
     pub budget: DemoWorld,
@@ -904,7 +906,7 @@ impl DemoSuite {
         }
     }
 
-    /// Exercise the HDRI environment path (`ROADMAP.md` §7) by writing an `.hdr` generated from the
+    /// Exercise the HDRI environment path by writing an `.hdr` generated from the
     /// R22 physical sky model to `path` and reloading it via [`load_environment_hdr`].
     pub fn sky_hdr_roundtrip(path: &Path) -> Result<(EnvironmentMap, EnvironmentMap), String> {
         let sky = demo_day_sky();
@@ -1308,7 +1310,7 @@ fn kit_placement_to_courtyard(p: &KitPlacement, courtyard: &Patch, is_cover: boo
     })
 }
 
-/// L2 test world (`ROADMAP.md` §7): 15-cell open-sky lid, 10° low sun, mesh instances in frame.
+/// L2 test world: 15-cell open-sky lid, 10° low sun, mesh instances in frame.
 fn build_l2_world(_kit: &DemoKit) -> Result<DemoWorld, String> {
     let mut b = WorldBuilder::new();
     let patch = b.euclidean_room(16, 16, 0.0, 15.0, MAT_GRAVEL, MAT_BRICK_A, MAT_GRAVEL, true, 0);
@@ -1350,7 +1352,7 @@ fn build_l2_world(_kit: &DemoKit) -> Result<DemoWorld, String> {
     })
 }
 
-/// Leak room (`ROADMAP.md` §7): single cell (`floor 0..1.5`) split down `x = 0.5` by
+/// Leak room (Check 15): single cell (`floor 0..1.5`) split down `x = 0.5` by
 /// `kit_mesh_wall_panel` with a shadowed spot light on the `x < 0.5` side and zero lights on the
 /// `x > 0.5` dark side.
 pub fn build_leak_room() -> Result<DemoWorld, String> {
@@ -1404,7 +1406,7 @@ pub fn build_leak_room() -> Result<DemoWorld, String> {
     })
 }
 
-/// P8 world (`ROADMAP.md` §7): 12x12 open-sky courtyard for 10 simultaneously walking creatures.
+/// P8 world (Check 14): 12x12 open-sky courtyard for 10 simultaneously walking creatures.
 fn build_p8_world() -> Result<DemoWorld, String> {
     let mut b = WorldBuilder::new();
     let patch = b.euclidean_room(12, 12, 0.0, COURTYARD_LID, MAT_GRAVEL, MAT_BRICK_A, MAT_GRAVEL, true, 0);
@@ -1538,7 +1540,7 @@ impl Default for DemoRunConfig {
     }
 }
 
-/// Pass/fail status of one `ROADMAP.md` §7 check.
+/// Pass/fail status of one realism demo check (`docs/ARCHITECTURE.md`, "Realism demo checks").
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckStatus {
@@ -1559,7 +1561,7 @@ impl CheckStatus {
     }
 }
 
-/// Outcome of one numbered check (`1..=16`) from `ROADMAP.md` §7.
+/// Outcome of one numbered check (`1..=16`; listed in `docs/ARCHITECTURE.md`, "Realism demo checks").
 #[derive(Clone, Debug, Serialize)]
 pub struct CheckOutcome {
     pub id: u32,
@@ -1712,7 +1714,9 @@ impl DemoRunReport {
             let _ = writeln!(s);
         }
 
-        let _ = writeln!(s, "## ROADMAP §7 Checks (1–16)\n");
+        let _ = writeln!(s, "## Checks (1–16)\n");
+        let _ =
+            writeln!(s, "What each check measures, and its limits: docs/ARCHITECTURE.md, \"Realism demo checks\".\n");
         let _ = writeln!(s, "| # | Check | Status | Details |");
         let _ = writeln!(s, "|---:|---|---|---|");
         for c in &self.checks {
@@ -1725,21 +1729,34 @@ impl DemoRunReport {
             let _ = writeln!(s, "\n## Failed measurements\n");
             let _ = writeln!(
                 s,
-                "A known issue is a failure recorded in the engine (`realism_demo::KNOWN_ISSUES`, measured on {KNOWN_ISSUES_MEASURED_ON}; see docs/ARCHITECTURE.md, \"Realism demo checks\"). The numbers in a known issue are the recorded ones; this run's are in the table above.\n"
+                "A known issue is a failure recorded in the engine (`realism_demo::KNOWN_ISSUES`, measured on {KNOWN_ISSUES_MEASURED_ON}; see docs/ARCHITECTURE.md, \"Realism demo checks\"), with the value measured then and how far it may go. Values are fractions (0.10 = 10 %).\n"
             );
             for p in &self.failed_parts {
-                match &p.known_issue {
-                    Some(reason) => {
-                        let _ = writeln!(s, "- Check {} `{}`: known issue: {reason}.", p.check, p.part);
+                let measured = match (p.value, p.limit) {
+                    (Some(v), Some(l)) => format!(" {v:.4} (limit {l})"),
+                    _ => String::new(),
+                };
+                let recorded = known_issue(p.check, &p.part, self.reduced);
+                let _ = match (&p.known_issue, recorded) {
+                    (Some(reason), Some(k)) => writeln!(
+                        s,
+                        "- Check {} `{}`{measured}: known issue (recorded {}, known up to {}): {reason}.",
+                        p.check, p.part, k.measured, k.known_up_to
+                    ),
+                    (Some(reason), None) => {
+                        writeln!(s, "- Check {} `{}`{measured}: known issue: {reason}.", p.check, p.part)
                     }
-                    None => {
-                        let _ = writeln!(
-                            s,
-                            "- Check {} `{}`: **unexpected**: not a recorded known issue for this profile.",
-                            p.check, p.part
-                        );
-                    }
-                }
+                    (None, Some(k)) => writeln!(
+                        s,
+                        "- Check {} `{}`{measured}: **unexpected**: a known issue that got worse (recorded {}, known up to {}).",
+                        p.check, p.part, k.measured, k.known_up_to
+                    ),
+                    (None, None) => writeln!(
+                        s,
+                        "- Check {} `{}`{measured}: **unexpected**: not a recorded known issue for this profile.",
+                        p.check, p.part
+                    ),
+                };
             }
         }
 
@@ -1753,8 +1770,9 @@ impl DemoRunReport {
     }
 }
 
-/// Run the realism demo suite headlessly on `ctx`, executing `ROADMAP.md` §7 Checks 1–16 and
-/// writing PNG pose previews, side-by-side reference comparisons, and `report.md` into `out_dir`.
+/// Run the realism demo suite headlessly on `ctx`, executing Checks 1–16 (`docs/ARCHITECTURE.md`,
+/// "Realism demo checks") and writing PNG pose previews, side-by-side reference comparisons, and
+/// `report.md` into `out_dir`.
 pub fn run_demo_suite(ctx: &GpuContext, cfg: &DemoRunConfig) -> Result<DemoRunReport, String> {
     let profile = if cfg.reduced { KitProfile::Quick } else { KitProfile::Full };
     let suite = DemoSuite::build(cfg.set, profile)?;
@@ -1926,8 +1944,8 @@ pub fn run_demo_suite(ctx: &GpuContext, cfg: &DemoRunConfig) -> Result<DemoRunRe
     // Check 2 (NaN/Inf) + Check 5 (P1/P2 auto-exposure) + Check 6 (P1 horizon)
     // + Check 12 (Walk-cost budgets) + Pose PNG exports
     // -------------------------------------------------------------------------
-    // Measurements that missed their limit in the checks with more than one (3, 4 and 8).
-    let mut part_failures: Vec<(u32, &'static str)> = Vec::new();
+    // Measurements that missed their limit (check, part, value, limit), for `failed_parts`.
+    let mut part_failures: Vec<(u32, String, f64, f64)> = Vec::new();
     let mut total_nonfinite = 0usize;
     let mut p1_auto_y: Option<(f32, f32)> = None;
     let mut p2_auto_y: Option<(f32, f32)> = None;
@@ -2077,7 +2095,12 @@ pub fn run_demo_suite(ctx: &GpuContext, cfg: &DemoRunConfig) -> Result<DemoRunRe
             stab_parts.push(format!("{}: med={:.2}%, p95={:.2}%", pid.name(), med * 100.0, p95 * 100.0));
             if med > 0.03 || p95 > 0.10 {
                 stab_pass = false;
-                part_failures.push((3, pid.name()));
+                if med > 0.03 {
+                    part_failures.push((3, format!("{}_median", pid.name()), f64::from(med), 0.03));
+                }
+                if p95 > 0.10 {
+                    part_failures.push((3, format!("{}_p95", pid.name()), f64::from(p95), 0.10));
+                }
             }
         }
     }
@@ -2087,7 +2110,7 @@ pub fn run_demo_suite(ctx: &GpuContext, cfg: &DemoRunConfig) -> Result<DemoRunRe
         stab_parts.push(format!("p6_reproj_med={:.2}%", med_reproj * 100.0));
         if med_reproj > 0.04 {
             stab_pass = false;
-            part_failures.push((3, "p6_reproj"));
+            part_failures.push((3, "p6_reproj".into(), f64::from(med_reproj), 0.04));
         }
     }
     checks.push(CheckOutcome {
@@ -2127,7 +2150,12 @@ pub fn run_demo_suite(ctx: &GpuContext, cfg: &DemoRunConfig) -> Result<DemoRunRe
         ref_parts.push(format!("p2: mare={:.2}%, ssim={:.3}, win_err={:.2}%", mare * 100.0, ssim, win_err * 100.0));
         if mare > 0.10 || win_err > 0.15 {
             ref_pass = false;
-            part_failures.push((4, DemoPoseId::P2InteriorWindowPortal.name()));
+            if mare > 0.10 {
+                part_failures.push((4, "p2_mare".into(), f64::from(mare), 0.10));
+            }
+            if win_err > 0.15 {
+                part_failures.push((4, "p2_window".into(), f64::from(win_err), 0.15));
+            }
         }
     }
     if has_pose(DemoPoseId::P5Canopy) {
@@ -2148,7 +2176,7 @@ pub fn run_demo_suite(ctx: &GpuContext, cfg: &DemoRunConfig) -> Result<DemoRunRe
         ref_parts.push(format!("p5: mare={:.2}%, ssim={:.3}", mare * 100.0, ssim));
         if mare > 0.15 {
             ref_pass = false;
-            part_failures.push((4, DemoPoseId::P5Canopy.name()));
+            part_failures.push((4, "p5_mare".into(), f64::from(mare), 0.15));
         }
     }
     if has_pose(DemoPoseId::P9ContactBox) {
@@ -2167,7 +2195,7 @@ pub fn run_demo_suite(ctx: &GpuContext, cfg: &DemoRunConfig) -> Result<DemoRunRe
         ref_parts.push(format!("p9_contact_err={:.2}%", contact_err * 100.0));
         if contact_err > 0.15 {
             ref_pass = false;
-            part_failures.push((4, DemoPoseId::P9ContactBox.name()));
+            part_failures.push((4, DemoPoseId::P9ContactBox.name().into(), f64::from(contact_err), 0.15));
         }
     }
     checks.push(CheckOutcome {
@@ -2189,10 +2217,14 @@ pub fn run_demo_suite(ctx: &GpuContext, cfg: &DemoRunConfig) -> Result<DemoRunRe
     checks.push(match (p1_auto_y, p2_auto_y) {
         (Some((y1, ev1)), Some((y2, ev2))) => {
             let rel = (y1 - y2).abs() / y1.max(y2).max(1.0e-6);
+            let pass = rel <= 0.15;
+            if !pass {
+                part_failures.push((5, "all".into(), f64::from(rel), 0.15));
+            }
             CheckOutcome {
                 id: 5,
                 name: "Auto-exposure P1 vs P2".into(),
-                status: if rel <= 0.15 { CheckStatus::Pass } else { CheckStatus::Fail },
+                status: if pass { CheckStatus::Pass } else { CheckStatus::Fail },
                 summary: format!(
                     "P1 Y={y1:.4} (EV100={ev1:.2}) vs P2 Y={y2:.4} (EV100={ev2:.2}), rel={:.2}% (limit <= 15%)",
                     rel * 100.0
@@ -2211,12 +2243,18 @@ pub fn run_demo_suite(ctx: &GpuContext, cfg: &DemoRunConfig) -> Result<DemoRunRe
     // Check 6: Horizon continuity (P1 luminance step <= 5%)
     // -------------------------------------------------------------------------
     checks.push(match p1_horizon_step {
-        Some(step) => CheckOutcome {
-            id: 6,
-            name: "Horizon continuity (P1)".into(),
-            status: if step <= 0.05 { CheckStatus::Pass } else { CheckStatus::Fail },
-            summary: format!("horizon ground/sky luminance step = {:.2}% (limit <= 5%)", step * 100.0),
-        },
+        Some(step) => {
+            let pass = step <= 0.05;
+            if !pass {
+                part_failures.push((6, "all".into(), f64::from(step), 0.05));
+            }
+            CheckOutcome {
+                id: 6,
+                name: "Horizon continuity (P1)".into(),
+                status: if pass { CheckStatus::Pass } else { CheckStatus::Fail },
+                summary: format!("horizon ground/sky luminance step = {:.2}% (limit <= 5%)", step * 100.0),
+            }
+        }
         None => CheckOutcome {
             id: 6,
             name: "Horizon continuity (P1)".into(),
@@ -2230,10 +2268,14 @@ pub fn run_demo_suite(ctx: &GpuContext, cfg: &DemoRunConfig) -> Result<DemoRunRe
     // -------------------------------------------------------------------------
     checks.push(if has_pose(DemoPoseId::P1ExteriorWide) {
         let (max_corr, max_lag) = measure_ground_autocorrelation(ctx, &suite, cfg.set, pose_size);
+        let pass = max_corr <= 0.20;
+        if !pass {
+            part_failures.push((7, "all".into(), f64::from(max_corr), 0.20));
+        }
         CheckOutcome {
             id: 7,
             name: "Ground anti-tiling (P1)".into(),
-            status: if max_corr <= 0.20 { CheckStatus::Pass } else { CheckStatus::Fail },
+            status: if pass { CheckStatus::Pass } else { CheckStatus::Fail },
             summary: format!(
                 "max autocorrelation over 1..16 cells = {max_corr:.3} at lag {max_lag:.1} cells (limit <= 0.20)"
             ),
@@ -2266,7 +2308,7 @@ pub fn run_demo_suite(ctx: &GpuContext, cfg: &DemoRunConfig) -> Result<DemoRunRe
         c8_parts.push(format!("P3 hf_ratio={hf:.3} (limit >= 0.85)"));
         if hf < 0.85 {
             c8_pass = false;
-            part_failures.push((8, "p3_hf"));
+            part_failures.push((8, "p3_hf".into(), f64::from(hf), 0.85));
         }
     }
     if has_pose(DemoPoseId::P1ExteriorWide) {
@@ -2282,7 +2324,12 @@ pub fn run_demo_suite(ctx: &GpuContext, cfg: &DemoRunConfig) -> Result<DemoRunRe
         ));
         if ssim < 0.90 || overshoot > 0.05 {
             c8_pass = false;
-            part_failures.push((8, "p1_upscale"));
+            if ssim < 0.90 {
+                part_failures.push((8, "p1_ssim".into(), f64::from(ssim), 0.90));
+            }
+            if overshoot > 0.05 {
+                part_failures.push((8, "p1_sky_overshoot".into(), f64::from(overshoot), 0.05));
+            }
         }
     }
     checks.push(CheckOutcome {
@@ -2365,10 +2412,14 @@ pub fn run_demo_suite(ctx: &GpuContext, cfg: &DemoRunConfig) -> Result<DemoRunRe
     // -------------------------------------------------------------------------
     // Check 12: Walk-cost budgets (cut-short <= 0.1% in every pose)
     // -------------------------------------------------------------------------
+    let c12_pass = max_cut_short <= 0.001;
+    if !c12_pass {
+        part_failures.push((12, "all".into(), max_cut_short, 0.001));
+    }
     checks.push(CheckOutcome {
         id: 12,
         name: "Walk-cost budgets".into(),
-        status: if max_cut_short <= 0.001 { CheckStatus::Pass } else { CheckStatus::Fail },
+        status: if c12_pass { CheckStatus::Pass } else { CheckStatus::Fail },
         summary: if worst_cut_jobs.is_empty() {
             format!(
                 "max cut-short fraction = {:.4}% (pose '{}', limit <= 0.10%)",
@@ -2452,10 +2503,14 @@ pub fn run_demo_suite(ctx: &GpuContext, cfg: &DemoRunConfig) -> Result<DemoRunRe
     let (leak_gpu, leak_ref) =
         measure_leak_room_ratio(ctx, &suite, cfg.reference_spp.min(128), ref_frames, ref_threads)?;
     let leak_diff = (leak_gpu - leak_ref).abs();
+    let c15_pass = leak_diff <= 0.05;
+    if !c15_pass {
+        part_failures.push((15, "all".into(), f64::from(leak_diff), 0.05));
+    }
     checks.push(CheckOutcome {
         id: 15,
         name: "Leak room & local lights".into(),
-        status: if leak_diff <= 0.05 { CheckStatus::Pass } else { CheckStatus::Fail },
+        status: if c15_pass { CheckStatus::Pass } else { CheckStatus::Fail },
         summary: format!(
             "leak room dark/lit ratio: GPU={:.4}, ref={:.4}, diff={:.4} (limit <= 0.05); 5-hop spot & RIS sum verified by r55b_validation",
             leak_gpu, leak_ref, leak_diff
@@ -2472,16 +2527,16 @@ pub fn run_demo_suite(ctx: &GpuContext, cfg: &DemoRunConfig) -> Result<DemoRunRe
         summary: "run `cargo test -p manifold-render --test r55a_analytic --test r55b_validation -- --test-threads=1` in the same acceptance run".into(),
     });
 
-    // Every failed check names what failed: its recorded measurements, or `all` for a check
-    // with a single one.
+    // Every failed check names what failed: its recorded measurements with their values, or
+    // `all` with no value for a check that records none.
     let mut failed_parts: Vec<FailedPart> = Vec::new();
     for c in checks.iter().filter(|c| c.status == CheckStatus::Fail) {
         let before = failed_parts.len();
         failed_parts.extend(
             part_failures
                 .iter()
-                .filter(|(id, _)| *id == c.id)
-                .map(|(id, part)| FailedPart::new(*id, part, cfg.reduced)),
+                .filter(|(id, ..)| *id == c.id)
+                .map(|(id, part, value, limit)| FailedPart::measured(*id, part, *value, *limit, cfg.reduced)),
         );
         if failed_parts.len() == before {
             failed_parts.push(FailedPart::new(c.id, "all", cfg.reduced));

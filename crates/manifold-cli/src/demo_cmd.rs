@@ -2,8 +2,8 @@
 //!
 //! Builds the budget set, density set, L2 world, leak room, and P8 world solely from
 //! `manifold_assets::realism_kit` + `WorldBuilder`, renders poses `P1`–`P9`, evaluates Checks 1–16
-//! (`docs/ARCHITECTURE.md`, "Realism demo checks"), and writes `report.md`, `report.json`, pose PNGs, side-by-side GPU vs CPU
-//! reference comparison strips, and `sky_physical.hdr` into `--out`.
+//! (`docs/ARCHITECTURE.md`, "Realism demo checks"), and writes `report.md`, `report.json`, pose
+//! PNGs, side-by-side GPU vs CPU reference comparison strips, and `sky_physical.hdr` into `--out`.
 
 use manifold_render::realism_demo::{DemoPoseId, DemoRunConfig, DemoSet, run_demo_suite};
 use manifold_render::{BackendPreference, create_headless_context, physical_mode_support};
@@ -27,8 +27,9 @@ OPTIONS:
   --skip-bench          Skip multi-frame Check 1 pass benchmarks
   --poses LIST          Comma-separated subset of poses (p1,p2,p3,p4,p5,p6,p7,p8,p9_contact,p9_leak)
   --backend NAME        GPU backend: auto|vulkan|dx12|metal (default auto)
-  --strict              Exit with an error when a check fails that is not a known issue
-                        (without it the exit code is 0 whatever the checks say)";
+  --strict              Exit with an error when a check fails that is not a known issue, or
+                        a known issue measures worse than recorded (without it the exit
+                        code is 0 whatever the checks say)";
 
 #[derive(Clone, Debug, PartialEq)]
 struct ParsedArgs {
@@ -161,7 +162,7 @@ pub fn cmd_realism_demo(args: &[String]) -> Result<(), String> {
     let unexpected = report.unexpected_failures();
     if parsed.strict && unexpected > 0 {
         return Err(format!(
-            "realism-demo --strict: {unexpected} check(s) failed that are not known issues (see '{}')",
+            "realism-demo --strict: {unexpected} check(s) failed that are not known issues or are worse than recorded (see '{}')",
             parsed.out_dir.join("report.md").display()
         ));
     }

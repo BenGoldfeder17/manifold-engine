@@ -66,14 +66,14 @@ All render targets stay within `wgpu::Limits::default()` (`max_color_attachment_
 
 ### Realism demo checks
 
-`manifold realism-demo [--reduced] [--strict] --out DIR` builds a scene set from the realism kit alone, renders poses P1 to P9 in physical shading and runs 16 checks (`manifold_render::realism_demo::run_demo_suite`; these are the checks the code calls "ROADMAP §7"). `--reduced` uses the quick kit, 160x90 poses, 12 warm-up frames instead of 64 and a 64 spp CPU reference instead of 1,024 spp; it takes about 2 minutes, the full profile about 12 with `--skip-bench`. The demo does not pass all of its checks. The table gives the limits and what was measured on NVIDIA GeForce RTX 5060 Ti, Vulkan, 2026-12-16 with the budget set (`--set all --reduced` gives the same statuses, with check 14 PASS).
+`manifold realism-demo [--reduced] [--strict] --out DIR` builds a scene set from the realism kit alone, renders poses P1 to P9 in physical shading and runs 16 checks (`manifold_render::realism_demo::run_demo_suite`; the scenes are described in that module's documentation). The poses (`DemoPoseId`): P1 exterior wide shot to the horizon, P2 interior lit through a window and a mirrored portal, P3 brick wall at a grazing angle, P4 calibration board and chrome sphere, P5 tree canopy, P6 tracking shot past a moving cart and creature, P7 night, P8 ten walking creatures, P9 a contact box in facade shade (`p9_contact`) and a leak room (`p9_leak`). `--reduced` uses the quick kit, 160x90 poses, 12 warm-up frames instead of 64 and a 64 spp CPU reference instead of 1,024 spp; it takes about 2 minutes, the full profile 9 to 12 with `--skip-bench`. The demo does not pass all of its checks. The table gives the limits and what was measured on NVIDIA GeForce RTX 5060 Ti, Vulkan, 2026-12-16 with the budget set (`--set all --reduced` gives the same statuses, with check 14 PASS).
 
 | # | Check | Limit | `--reduced` | Full |
 |---:|---|---|---|---|
 | 1 | Timings, shader compile, memory | none (INFO) | INFO | INFO |
 | 2 | No NaN or Inf in the HDR image, probe atlas and denoiser history | 0 values | PASS | PASS |
 | 3 | Temporal stability: variation of a still image (P2, P5), reprojected change in motion (P6) | still: median <= 3 %, p95 <= 10 %; P6 <= 4 % | FAIL: P2 p95 23.3 % | FAIL: P2 p95 15.7 % |
-| 4 | Agreement with the CPU path-traced reference (P2, P5, P9 contact box) | P2 error <= 10 % and window <= 15 %; P5 <= 15 %; contact <= 15 % | FAIL: P2 45.8 %, contact 27.3 % | FAIL: P2 32.5 %, contact 16.4 % |
+| 4 | Agreement with the CPU path-traced reference (P2, P5, P9 contact box) | P2 error <= 10 % and window <= 15 %; P5 <= 15 %; contact <= 15 % | FAIL: P2 45.8 % (window 15.7 %), contact 27.3 % | FAIL: P2 32.5 %, contact 16.4 % |
 | 5 | Auto-exposure brings P1 and P2 to the same display brightness | <= 15 % apart | FAIL: 32.2 % | FAIL: 21.9 % |
 | 6 | Horizon continuity (P1) | step <= 5 % | PASS: 4.6 % | PASS: 3.8 % |
 | 7 | Ground does not tile (P1) | autocorrelation <= 0.20 | PASS: 0.154 | FAIL: 0.288 |
@@ -87,19 +87,25 @@ All render targets stay within `wgpu::Limits::default()` (`max_color_attachment_
 | 15 | Leak room: dark side against lit side, GPU against reference | difference <= 0.05 | PASS: 0.031 | PASS: 0.032 |
 | 16 | Pointer to the analytic test suites | none (INFO) | INFO | INFO |
 
-The failures are recorded in `realism_demo::KNOWN_ISSUES`, one entry per failed measurement and profile; a test keeps this table and that list the same. They are renderer work that is still open (denoising and light transport in the window-lit interior, auto-exposure metering, ground tiling and grazing-angle detail with the full kit), not artefacts of `--reduced`: each one also fails at full settings, or only there.
+The failures are recorded in `realism_demo::KNOWN_ISSUES`, one entry per failed measurement and profile, with the value measured and how far it may go: a known issue covers values from the limit up to about a quarter worse than measured (`known_up_to`: `measured x 1.25`, or `/ 1.25` where smaller is worse, rounded to two decimals). Values are fractions (0.10 is 10 %); for the reduced profile the measured value is the larger of the CLI run (budget set, 64 spp reference) and the GPU test (`--set all`, 32 spp). A test keeps this table and that list the same. They are renderer work that is still open (denoising and light transport in the window-lit interior, auto-exposure metering, ground tiling and grazing-angle detail with the full kit), not artefacts of `--reduced`: each one also fails at full settings, or only there, apart from `p2_window`, which misses only against the noisy reduced reference.
 
-| # | Measurement | Profile | Status |
-|---:|---|---|---|
-| 3 | `p2` | full and reduced | known issue: p95 of a still image's per-pixel variation 15.7 % full, 23.3 % reduced (limit 10 %); the median is within its 3 % limit |
-| 4 | `p2` | full and reduced | known issue: mean relative error against the reference 32.5 % full, 45.8 % reduced (limit 10 %); at 64 spp the reduced reference is itself noisy |
-| 4 | `p9_contact` | full and reduced | known issue: under-box to open-floor brightness ratio 16.4 % full, 27.3 % reduced from the reference's (limit 15 %) |
-| 5 | `all` | full and reduced | known issue: P1 and P2 end 21.9 % (full) and 32.2 % (reduced) apart (limit 15 %); the interior comes out brighter |
-| 7 | `all` | full only | known issue: ground autocorrelation 0.288 at a lag of 5.5 cells (limit 0.20) |
-| 8 | `p3_hf` | full only | known issue: the GPU image keeps 0.695 of the reference's high-frequency energy (limit 0.85) |
+| # | Measurement | Profile | Limit | Measured | Known up to | Why |
+|---:|---|---|---:|---:|---:|---|
+| 3 | `p2_p95` | reduced | 0.10 | 0.233 | 0.29 | known issue: 95th percentile of a still P2 image's per-pixel variation over time (the median is within its 3 % limit) |
+| 3 | `p2_p95` | full | 0.10 | 0.157 | 0.20 | known issue: as above |
+| 4 | `p2_mare` | reduced | 0.10 | 0.466 | 0.58 | known issue: mean relative error of P2 against the CPU path-traced reference |
+| 4 | `p2_mare` | full | 0.10 | 0.325 | 0.41 | known issue: as above, against the 1,024 spp reference |
+| 4 | `p2_window` | reduced | 0.15 | 0.163 | 0.20 | known issue: error of P2's window region against the reference; within the limit at full settings |
+| 4 | `p9_contact` | reduced | 0.15 | 0.289 | 0.36 | known issue: distance of the under-box to open-floor brightness ratio from the reference's |
+| 4 | `p9_contact` | full | 0.15 | 0.164 | 0.21 | known issue: as above |
+| 5 | `all` | reduced | 0.15 | 0.322 | 0.40 | known issue: auto-exposure leaves P1 and P2 this far apart in mean display brightness; the interior comes out brighter |
+| 5 | `all` | full | 0.15 | 0.219 | 0.27 | known issue: as above |
+| 7 | `all` | full | 0.20 | 0.288 | 0.36 | known issue: largest ground autocorrelation over lags of 1 to 16 cells (at 5.5 cells) with the full kit |
+| 8 | `p3_hf` | full | 0.85 | 0.695 | 0.56 | known issue: share of the reference's high-frequency energy the GPU image keeps on the grazing brick wall with the full kit (smaller is worse) |
 
-- A known failure still has status `FAIL`; the report marks it `FAIL (known)`, lists every failed measurement with its recorded reason under "Failed measurements" (`DemoRunReport::failed_parts` in `report.json`), and ends with `N of 16 checks failed (K known, U unexpected)`. A failed measurement that is not in the list for the profile that ran is unexpected (`DemoRunReport::unexpected_failures`): a regression, or a GPU that behaves differently. `--strict` then exits with an error; without it the exit code is 0 whatever the checks say. `tests/r56b_demo_gpu.rs` runs the reduced demo and fails on any unexpected failure.
-- When a renderer change makes a listed measurement pass, or moves another one over its limit, run both profiles and update `KNOWN_ISSUES` and the tables together.
+- A known failure still has status `FAIL`; the report marks it `FAIL (known)`, lists every failed measurement with this run's value, the recorded one and the reason under "Failed measurements" (`DemoRunReport::failed_parts` in `report.json`), and ends with `N of 16 checks failed (K known, U unexpected)`. A failed measurement that is not in the list for the profile that ran, or that measures past its `known_up_to`, is unexpected (`DemoRunReport::unexpected_failures`): a regression, or a GPU that behaves differently. `--strict` then exits with an error; without it the exit code is 0 whatever the checks say.
+- `tests/r56b_demo_gpu.rs` runs the reduced demo with `--set all` and a 32 spp reference. On any GPU it requires checks 2, 11, 13, 14 and 15 to pass and every failure to be accounted for; it fails on unexpected failures only with `MANIFOLD_REALISM_STRICT=1`, because the list holds for the GPU it was measured on (and prints them as a warning otherwise).
+- When a renderer change makes a listed measurement pass, or moves one over its limit or past its `known_up_to`, run both profiles (`--reduced --strict`, and `--skip-bench --strict`) and the GPU test, then update `KNOWN_ISSUES`, `KNOWN_ISSUES_MEASURED_ON` and both tables together. Check 6 is close to its limit (4.6 % against 5 % reduced).
 - The sky-overshoot part of check 8 used to fail with `--reduced` (7.95 %): it was measured at 320x180 after 16 frames, before the upscaler's history had settled. It is now measured at 640x360 after at least 48 frames in both profiles (1.7 % reduced, 2.6 % full).
 - Shader compile time is reported by check 1 and not gated. It is CPU work (shader translation and pipeline creation) and depends on what else the machine is doing: physical shading compiled in 1.4 to 1.9 s (stylised 0.4 to 0.5 s) in these runs, in 38 s in one run made while other builds used every core, and 8.3 s has been reported on the same GPU model.
 
