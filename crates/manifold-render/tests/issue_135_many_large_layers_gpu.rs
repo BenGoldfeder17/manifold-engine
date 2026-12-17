@@ -99,11 +99,7 @@ fn a_large_layer_past_the_old_64_cap_keeps_its_1024_detail() {
     let mut reg = AssetRegistry::builtin_starter();
     for k in 0..FILLERS {
         // Flat red: if the poster sampled a filler layer it would show no stripes.
-        let mut rgba = vec![255u8; LARGE_MESH_TEX_BYTES];
-        for px in rgba.chunks_exact_mut(4) {
-            px[1] = k as u8;
-            px[2] = 0;
-        }
+        let rgba: Vec<u8> = [255, k as u8, 0, 255].repeat(LARGE_MESH_TEX_BYTES / 4);
         assert!(is_large_layer(reg.add_large_texture_layer(rgba).unwrap()), "filler {k} was demoted");
     }
     reg.add_mesh(poster(), false).unwrap();
