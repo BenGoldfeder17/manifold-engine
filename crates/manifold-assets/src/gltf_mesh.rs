@@ -401,7 +401,12 @@ pub struct MeshPart {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PartSurface {
     /// 1-based index into [`MeshAsset::materials`]; `0` = none (procedural parts, or primitives
-    /// with the glTF default material).
+    /// with the glTF default material). When that material is in the GPU material table
+    /// ([`crate::MeshMaterial::needs_table_entry`]), physical shading takes roughness, metallic and
+    /// emission from the material and ignores the triangles' own values ([`StaticTri::rough_emit`]
+    /// and [`StaticTri::metallic`]), on primary hits, reflections, bounce light and probes alike; the
+    /// triangle colour and base texture still apply, and nothing is multiplied together (see
+    /// [`crate::MeshMaterial`]). A material that is not in the table is not used.
     pub material: u16,
     /// Per-vertex `TANGENT` attributes in glTF space before the node transform (`w` = bitangent
     /// sign); empty, or exactly `MeshPart::vertices.len()` entries.
