@@ -27,16 +27,14 @@ fn sphere_ratio(f: impl Fn(f32) -> [f32; 3]) -> [f64; 3] {
 
 /// The cosine below which the class sends out more than Lambert, per channel.
 fn crossover(class: SubsurfaceClass) -> [f32; 3] {
-    let mut out = [0.0f32; 3];
-    for k in 0..3 {
+    [0usize, 1, 2].map(|k| {
         let (mut lo, mut hi) = (1.0e-4f32, 1.0f32);
         for _ in 0..60 {
             let mid = 0.5 * (lo + hi);
             if class.diffuse_ratio(mid)[k] > 1.0 { lo = mid } else { hi = mid }
         }
-        out[k] = 0.5 * (lo + hi);
-    }
-    out
+        0.5 * (lo + hi)
+    })
 }
 
 #[test]
