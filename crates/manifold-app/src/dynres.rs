@@ -18,7 +18,10 @@ pub struct DynamicResolution {
     /// Seconds of play between two decisions. Default 1.5 (0.1 to 60).
     pub interval_secs: f32,
     /// The height is lowered when the smoothed frame rate is below this fraction of the target.
-    /// Default 0.90 (0.5 to 0.94). Between it and 0.95 of the target the height is kept.
+    /// Default 0.90 (0.5 to 0.94). Between it and 0.95 of the target the height is kept for as
+    /// long as the frame rate stays there, so the game can settle a little under the target (54
+    /// to 57 fps of 60 by default); raise it toward 0.94 to stay closer to the target at the
+    /// cost of more steps.
     pub lower_below: f32,
     /// Factor of one step down. Default 0.85 (0.5 to 0.98).
     pub step_down: f32,
@@ -61,7 +64,10 @@ impl Default for DynamicResolution {
 /// The frame rate counts as meeting the target from this fraction of it (vsync holds a game that
 /// could go faster a hair under the refresh rate).
 const MEETS_TARGET: f32 = 0.95;
-/// Heights are multiples of this many pixels, and a step moves at least this far.
+/// Heights a step lowers or raises to are multiples of this many pixels, and a step moves at
+/// least this far. The full height, the height the controller started from and a height it goes
+/// back to after a failed step up are kept as they are (they were traced before, or are the
+/// preset's own height).
 const HEIGHT_STEP: u32 = 8;
 
 impl DynamicResolution {
