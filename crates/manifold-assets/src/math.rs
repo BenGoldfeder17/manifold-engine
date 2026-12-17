@@ -155,10 +155,23 @@ pub fn linear_to_srgb(c: f32) -> f32 {
     if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
 }
 
-/// Inverse of [`linear_to_srgb`].
+/// Inverse of [`linear_to_srgb`]. For bytes use [`srgb_u8_to_linear`], which is a table lookup.
 pub fn srgb_to_linear(c: f32) -> f32 {
     let c = c.clamp(0.0, 1.0);
     if c <= 0.040_45 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+}
+
+/// sRGB byte to linear `0..1` through a 256-entry table: the same value as
+/// `srgb_to_linear(b as f32 / 255.0)` without a `powf` per call. Use it in per-texel loops.
+pub fn srgb_u8_to_linear(b: u8) -> f32 {
+    crate::mesh_texture::decode_lut()[b as usize]
+}
+
+/// Linear `0..1` (clamped; NaN gives 0) to the nearest sRGB byte by a search of 255 thresholds:
+/// the inverse of [`srgb_u8_to_linear`] and the same byte as rounding `linear_to_srgb(v) * 255.0`
+/// (away from exact ties), without a `powf` per call.
+pub fn linear_to_srgb_u8(v: f32) -> u8 {
+    crate::mesh_texture::encode_srgb(v)
 }
 
 /// Per-triangle material word of a GPU mesh triangle: metallic (`0..1`, 8 bits) in bits 0..8 and
