@@ -419,6 +419,10 @@ struct Grid<'a, F: Fn(CellId, V2) -> bool> {
     edge_ok: Vec<u8>,
     /// Grid moves a path may not use (they failed the walk test after an earlier search).
     banned: Vec<(u32, u32)>,
+    /// Per cell, on the half-step lattice `(2 * res + 1)^2` of the points midway between
+    /// neighbouring nodes (cell edges included): 0 = not tested yet, 1 = `blocked` is false
+    /// there, 2 = it is true.
+    between: Vec<u8>,
 }
 
 impl<F: Fn(CellId, V2) -> bool> Grid<'_, F> {
@@ -465,6 +469,23 @@ impl<F: Fn(CellId, V2) -> bool> Grid<'_, F> {
         self.edge_ok[at] == 1
     }
 
+    /// Whether `blocked` is false midway along the move from node `(ix, iy)` of `slot` by
+    /// `(dx, dy)` (one grid move, which may end over a cell edge): that point lies in the
+    /// cell's own square, on its edge for a move that crosses one. With the two ends free this
+    /// keeps a move from crossing an obstacle thinner than the gap between nodes.
+    fn midway_free(&mut self, slot: u32, ix: i32, iy: i32, dx: i32, dy: i32) -> bool {
+        let side = 2 * self.res + 1;
+        let (hx, hy) = (2 * ix + 1 + dx, 2 * iy + 1 + dy);
+        let at = slot as usize * (side * side) as usize + (hy * side + hx) as usize;
+        if self.between[at] == 0 {
+            let two_r = 2.0 * self.res as f32;
+            let cell = self.cells[slot as usize].cell;
+            let free = !(self.blocked)(cell, [hx as f32 / two_r, hy as f32 / two_r]);
+            self.between[at] = if free { 1 } else { 2 };
+        }
+        self.between[at] == 1
+    }
+
     /// The open node one grid move from `node` and the cell edge the move crosses
     /// ([`NO_EDGE`] inside a cell). A move may cross one edge, not a cell corner.
     fn neighbour(&mut self, node: u32, dx: i32, dy: i32) -> Option<(u32, u8)> {
@@ -498,7 +519,8 @@ impl<F: Fn(CellId, V2) -> bool> Grid<'_, F> {
                 (self.node(to_slot, nx, ny), e)
             }
         };
-        (self.is_open(next) && !self.banned.contains(&(node, next))).then_some((next, edge))
+        (self.is_open(next) && !self.banned.contains(&(node, next)) && self.midway_free(slot, ix, iy, dx, dy))
+            .then_some((next, edge))
     }
 
     /// The moves out of `node`: `(neighbour, cost, edge crossed)`. A diagonal needs both
@@ -720,8 +742,12 @@ fn search<F: Fn(CellId, V2) -> bool>(
 /// [`can_walk_past_props`] allows (not into void cells, not back through a one-way door, not
 /// up a step or down a drop too high) with the far point placed by the edge's own transform,
 /// so turned, mirrored and lifted links are followed. Every leg of the returned path passes
-/// [`walk_clear`]; with [`NavOptions::smooth`] the legs are as long as a straight walk allows
-/// (and `blocked` is false along them).
+/// [`walk_clear`], and `blocked` is false along it, tested at the walk's sub-steps (at most
+/// `max(0.45 * agent.radius, 0.02)` cells apart), with one exception: a leg straight from
+/// `start` to the first grid node, or from the last grid node to `goal` (at most a step and a
+/// half of the grid long), is tested only at that node, so an agent that starts against an
+/// obstacle can still walk away. With [`NavOptions::smooth`] the legs are as long as such a
+/// walk allows.
 ///
 /// The first point is `start` and, for a complete path, the last is `goal` exactly; no two
 /// neighbouring points are the same place (a path whose start is its goal is those two points
@@ -772,13 +798,15 @@ pub fn find_path(
         res,
         open: vec![0; cells.len() * per_cell],
         edge_ok: vec![0; cells.len() * 4],
+        between: vec![0; cells.len() * ((2 * res + 1) * (2 * res + 1)) as usize],
         cells,
         slot_of,
         banned: Vec::new(),
     };
 
-    // A grid move is judged by its two ends; the walk test below is the last word. A move
-    // that fails it is struck out and the search run again (rare: a few tries at most).
+    // A grid move is judged by its two ends and the point midway; the walk test below, with
+    // `blocked` sampled along it, is the last word. A move that fails it is struck out and the
+    // search run again (rare: a few tries at most).
     for attempt in 0..SEARCH_TRIES {
         let Found { nodes, mut reached, first, last } = search(&mut grid, start, goal, goal_unfolded, opts)?;
         // The raw path: every point with the transform from its chart into the next one's.
@@ -795,8 +823,8 @@ pub fn find_path(
                     xf_of(edge, &world.cell(prev.cell).edges[edge as usize])
                 };
                 let target = xf.inverse().point(p.pos);
-                let arrived =
-                    walk_segment(world, prev, [target[0] - prev.pos[0], target[1] - prev.pos[1]], agent, None);
+                let delta = [target[0] - prev.pos[0], target[1] - prev.pos[1]];
+                let arrived = walk_segment(world, prev, delta, agent, Some(&grid.blocked));
                 if arrived.is_none_or(|a| a.cell != p.cell) {
                     grid.banned.push((prev_node, node));
                     bad_move = true;

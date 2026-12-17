@@ -111,6 +111,45 @@ fn a_goal_on_a_body_is_approached_with_a_partial_path() {
     assert!((0.3 + BODY_R..0.3 + BODY_R + 0.3).contains(&off), "stops beside the tree: {off}");
 }
 
+/// A small agent and a thin wall body lying between two rows of grid nodes, closer to neither
+/// than the agent's radius: no leg of the path crosses it.
+#[test]
+fn a_small_agent_is_not_routed_through_a_thin_wall_body() {
+    let (world, p) = field(3, 3);
+    let small = Body { radius: 0.05, height: BODY_H };
+    let mut pw = PhysicsWorld::new();
+    // 0.05 cells thick at x = 1.4 of the field (between the nodes at 1.3 and 1.5), 2 cells
+    // long from the south side.
+    let wall = ColliderShape::Box { half_extents: [0.025, 1.0, 0.6] };
+    let mut body = RigidBody::static_hitbox(0, None, Pose::new(p.at(1, 1), 0.4, 0.0, 0.0), 0.0, wall);
+    body.blocks_npcs = true;
+    pw.add_body(body);
+    let index = pw.body_index();
+    let blocked = pw.nav_blocker(&world, &index, small.radius, Some((0.0, small.height)), |b| b.blocks_npcs);
+    let (start, goal) = (NavPoint::new(p.at(0, 0), [0.5, 0.5]), NavPoint::new(p.at(2, 0), [0.5, 0.5]));
+    let path = find_path(&world, start, goal, small, &NavOptions::default(), &blocked).expect("round the wall's end");
+    assert!(!path.partial && path.length > 3.5, "round the north end: {}", path.length);
+    let line = polyline(&p, &path);
+    for leg in line.windows(2) {
+        for k in 0..=200 {
+            let t = k as f32 / 200.0;
+            let g = [leg[0][0] + (leg[1][0] - leg[0][0]) * t, leg[0][1] + (leg[1][1] - leg[0][1]) * t];
+            let (cx, cy) = ((g[0].floor() as u32).min(2), (g[1].floor() as u32).min(2));
+            let at = [g[0] - cx as f32, g[1] - cy as f32];
+            let hit = pw.overlap_circle_with(
+                &index,
+                &world,
+                p.at(cx, cy),
+                at,
+                small.radius,
+                &OverlapQuery::default(),
+                |_| true,
+            );
+            assert!(hit.is_empty(), "the path crosses the wall at {g:?}: {line:?}");
+        }
+    }
+}
+
 /// Measurement, not a pass/fail test:
 /// `cargo test --release -p manifold-physics --test issues issue_87_nav_blocker -- --ignored --nocapture`.
 #[test]
