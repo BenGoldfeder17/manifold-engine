@@ -15,12 +15,13 @@
 //! one node array. A walk enters at `root + octant * (node_count / 8)`
 //! ([`ordered_bvh_entry`], `mesh_bvh_entry` in `march.wgsl`) and is otherwise unchanged.
 
-use crate::bvh::{BVH_SENTINEL, BuiltBvh, GpuBvhNode, GpuMeshInst, INST_FLAG_ORDERED_BVH};
+use crate::bvh::{BVH_SENTINEL, BuiltBvh, GpuBvhNode, GpuMeshInst, INST_FLAG_CLIPPED_BVH, INST_FLAG_ORDERED_BVH};
 
 /// Node-array copies of a direction-ordered BVH.
 pub const BVH_ORDER_VARIANTS: u32 = 8;
 /// Largest tree (nodes per copy) that is ordered: beyond it the eight copies (32 bytes a node)
-/// would take more than 8 MiB of node storage for one mesh.
+/// would take more than 8 MiB of node storage for one mesh (16 MiB for the sixteen copies of a
+/// clipped BVH, [`crate::bvh_clip`]).
 pub const ORDERED_BVH_MAX_NODES: usize = 32_768;
 
 /// Octant of a ray direction: bit `a` is set when `d[a] < 0`.
@@ -31,13 +32,20 @@ pub fn ray_octant(d: [f32; 3]) -> u32 {
 
 /// Node at which a walk of `inst`'s BVH starts for a ray with mesh-space direction `local_d`:
 /// the root of the copy for the ray's octant when the instance is flagged
-/// [`INST_FLAG_ORDERED_BVH`], else `inst.bvh_root`. CPU twin of `mesh_bvh_entry` in `march.wgsl`.
+/// [`INST_FLAG_ORDERED_BVH`], else `inst.bvh_root`. With [`INST_FLAG_CLIPPED_BVH`] the copy has
+/// clipped boxes, or full boxes when the instance's cut-out level (`meta[2]` bits 8-11) is above
+/// `OMM_MAX_LEVEL` ([`crate::bvh_clip`]). CPU twin of `mesh_bvh_entry` in `march.wgsl`.
 #[inline]
 pub fn ordered_bvh_entry(inst: &GpuMeshInst, local_d: [f32; 3]) -> u32 {
-    if inst.meta[2] & INST_FLAG_ORDERED_BVH == 0 {
+    let flags = inst.meta[2];
+    if flags & INST_FLAG_ORDERED_BVH == 0 {
         return inst.bvh_root;
     }
-    inst.bvh_root + ray_octant(local_d) * (inst.meta[1] / BVH_ORDER_VARIANTS)
+    let copies = crate::bvh_clip::bvh_copies(flags);
+    let full_boxes = flags & INST_FLAG_CLIPPED_BVH != 0
+        && crate::bvh::inst_cutout_level(flags) > crate::opacity_micromap::OMM_MAX_LEVEL;
+    let copy = ray_octant(local_d) + if full_boxes { BVH_ORDER_VARIANTS } else { 0 };
+    inst.bvh_root + copy * (inst.meta[1] / copies)
 }
 
 /// `bvh` with its node array replaced by [`BVH_ORDER_VARIANTS`] direction-ordered copies

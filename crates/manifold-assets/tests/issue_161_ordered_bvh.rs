@@ -4,12 +4,13 @@
 use manifold_assets::bvh::{
     BVH_SENTINEL, BuiltBvh, GpuBvhNode, GpuMeshTri, MAX_LEAF_TRIS, build_bvh, tri_alpha_layers,
 };
+use manifold_assets::bvh_clip::{CLIPPED_BVH_COPIES, clip_and_order_bvh};
 use manifold_assets::bvh_ordered::{BVH_ORDER_VARIANTS, ORDERED_BVH_MAX_NODES, order_bvh_by_octant, ray_octant};
 use manifold_assets::realism_kit::{KitGroup, KitOptions, KitProfile, MemorySink, generate_into};
 use manifold_assets::starter::{MeshManifestEntry, MeshPlacement};
 use manifold_assets::{
-    AssetRegistry, CoordSpace, INST_FLAG_ORDERED_BVH, MeshAsset, MeshImportOptions, MeshNode, PartBuilder,
-    cpu_ray_mesh_in_cell_layers, load_gltf_bytes_with_options,
+    AssetRegistry, CoordSpace, INST_FLAG_CLIPPED_BVH, INST_FLAG_ORDERED_BVH, MeshAsset, MeshImportOptions, MeshNode,
+    PartBuilder, cpu_ray_mesh_in_cell_layers, load_gltf_bytes_with_options,
 };
 use manifold_core::consts::mat;
 use manifold_core::world::{LevelMeta, Pose};
@@ -248,15 +249,21 @@ fn registry_orders_cutout_meshes_and_flags_their_instances() {
     ];
     let rest_nodes = |reg: &AssetRegistry, id: &str| reg.mesh(id).unwrap().rest_bvh_ref().unwrap().nodes.len() as u32;
     let (tree_nodes, crate_nodes) = (rest_nodes(&reg, "tree"), rest_nodes(&reg, "crate"));
+    // The tree's cards have transparent margins: its copies are clipped (`bvh_clip`), sixteen of a
+    // tree rebuilt over the clipped boxes.
+    let clipped_nodes =
+        clip_and_order_bvh(reg.mesh("tree").unwrap().rest_bvh_ref().unwrap()).expect("clipped").nodes.len() as u32;
+    assert_eq!(clipped_nodes % CLIPPED_BVH_COPIES, 0);
 
     let ordered = reg.build_gpu_frame(&world, &placements);
     for inst in &ordered.instances {
         if inst.meta[0] == tree {
             assert_ne!(inst.meta[2] & INST_FLAG_ORDERED_BVH, 0, "a cut-out mesh is ordered");
-            assert_eq!(inst.meta[1], tree_nodes * BVH_ORDER_VARIANTS);
+            assert_ne!(inst.meta[2] & INST_FLAG_CLIPPED_BVH, 0, "and clipped");
+            assert_eq!(inst.meta[1], clipped_nodes);
         } else {
             assert_eq!(inst.meta[0], crate_);
-            assert_eq!(inst.meta[2] & INST_FLAG_ORDERED_BVH, 0, "an opaque mesh is not");
+            assert_eq!(inst.meta[2] & (INST_FLAG_ORDERED_BVH | INST_FLAG_CLIPPED_BVH), 0, "an opaque mesh is not");
             assert_eq!(inst.meta[1], crate_nodes);
         }
     }
@@ -293,6 +300,10 @@ fn registry_orders_cutout_meshes_and_flags_their_instances() {
     reg.set_ordered_bvh("crate", Some(true)).unwrap();
     let frame = reg.build_gpu_frame(&world, &placements);
     assert!(frame.instances.iter().all(|i| i.meta[2] & INST_FLAG_ORDERED_BVH != 0));
+    // Nothing of the opaque mesh is transparent: eight ordered copies, no clipped ones.
+    let crate_inst = frame.instances.iter().find(|i| i.meta[0] == crate_).unwrap();
+    assert_eq!(crate_inst.meta[2] & INST_FLAG_CLIPPED_BVH, 0);
+    assert_eq!(crate_inst.meta[1], crate_nodes * BVH_ORDER_VARIANTS);
     assert!(reg.set_ordered_bvh("nope", Some(true)).is_err());
 
     // The manifest key.

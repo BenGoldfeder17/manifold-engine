@@ -209,6 +209,9 @@ pub(crate) struct FrameState {
     pub(crate) builds: u64,
     /// Build number in which each pool entry (by registry mesh index) was last used.
     pub(crate) pool_last_used: Vec<u64>,
+    /// Layout flags of each pool entry's nodes (by registry mesh index; `INST_FLAG_ORDERED_BVH`
+    /// and `INST_FLAG_CLIPPED_BVH`), stamped on its instances. Valid while the entry is live.
+    pub(crate) pool_layout: Vec<u32>,
     pub(crate) stats: FrameBuildStats,
     pub(crate) instance_cache: InstanceCache,
     pub(crate) pool_budget_tris: usize,
@@ -233,6 +236,7 @@ impl Default for FrameState {
             pool: Arc::new(MeshPool::new()),
             builds: 0,
             pool_last_used: Vec::new(),
+            pool_layout: Vec::new(),
             stats: FrameBuildStats::default(),
             instance_cache: InstanceCache::default(),
             pool_budget_tris: DEFAULT_MESH_POOL_BUDGET_TRIS,

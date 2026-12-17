@@ -45,6 +45,9 @@ const INST_FLAG_NO_PRIMARY: u32 = 4096u;
 // `manifold_assets::INST_FLAG_ORDERED_BVH`: the instance's nodes are 8 direction-ordered copies of
 // its BVH (`mesh_bvh_entry`).
 const INST_FLAG_ORDERED_BVH: u32 = 8192u;
+// `manifold_assets::INST_FLAG_CLIPPED_BVH`: with INST_FLAG_ORDERED_BVH, 16 copies (8 with boxes
+// clipped to where alpha-cut triangles can stop a ray, then 8 with full boxes; `mesh_bvh_entry`).
+const INST_FLAG_CLIPPED_BVH: u32 = 16384u;
 // `manifold_assets::INST_CUTOUT_LEVEL_SHIFT` / `_MASK`: 4-bit cutout mip level in meta.z (bits 8..11).
 const INST_CUTOUT_LEVEL_SHIFT: u32 = 8u;
 const INST_CUTOUT_LEVEL_MASK: u32 = 15u;
@@ -110,12 +113,21 @@ struct GpuMeshInst {
 // copies of one tree, `inst_info.y / 8` nodes each, in which every inner node is followed by the
 // child lying first along a direction of that copy's octant (bit a of the octant: `local_d[a] < 0`),
 // so the fixed-order skip-pointer walk goes front to back and prunes boxes behind the first hit.
+// With INST_FLAG_CLIPPED_BVH there are sixteen copies (`manifold_assets::bvh_clip`): the first
+// eight have their boxes clipped to the sub-triangles the opacity micro-map does not mark
+// transparent, exact for cut-out levels up to OMM_MAX_LEVEL; an instance drawn at a coarser level
+// enters the same copy among the last eight, which have full boxes.
 fn mesh_bvh_entry(inst: GpuMeshInst, local_d: vec3<f32>) -> u32 {
-  if ((inst.inst_info.z & INST_FLAG_ORDERED_BVH) == 0u) {
+  let flags = inst.inst_info.z;
+  if ((flags & INST_FLAG_ORDERED_BVH) == 0u) {
     return inst.bvh_root;
   }
   let octant = u32(local_d.x < 0.0) | (u32(local_d.y < 0.0) << 1u) | (u32(local_d.z < 0.0) << 2u);
-  return inst.bvh_root + octant * (inst.inst_info.y >> 3u);
+  if ((flags & INST_FLAG_CLIPPED_BVH) == 0u) {
+    return inst.bvh_root + octant * (inst.inst_info.y >> 3u);
+  }
+  let full_boxes = select(0u, 8u, inst_cutout_level(inst) > OMM_MAX_LEVEL);
+  return inst.bvh_root + (octant + full_boxes) * (inst.inst_info.y >> 4u);
 }
 
 // Tint of an instance: the multiplier for a triangle's sRGB-encoded base colour (1 = unchanged;

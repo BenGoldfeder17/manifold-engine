@@ -37,10 +37,16 @@ pub const INST_FLAG_NO_PRIMARY: u32 = 1 << 12;
 /// `meta[1]` nodes are [`crate::bvh_ordered::BVH_ORDER_VARIANTS`] copies of one tree, and a walk
 /// enters the copy for the ray's octant ([`crate::bvh_ordered::ordered_bvh_entry`]).
 pub const INST_FLAG_ORDERED_BVH: u32 = 1 << 13;
+/// With [`INST_FLAG_ORDERED_BVH`]: the instance's BVH is [`crate::bvh_clip::CLIPPED_BVH_COPIES`]
+/// copies, eight whose boxes are clipped to where its alpha-cut triangles can stop a ray, then
+/// eight with full boxes for walks at coarse cut-out levels (`INST_FLAG_CLIPPED_BVH` in
+/// `march.wgsl`; see [`crate::bvh_clip`]).
+pub const INST_FLAG_CLIPPED_BVH: u32 = 1 << 14;
 /// Shift of the 4-bit cutout mip level inside `GpuMeshInst::meta[2]` (bits 8-11; bit 12 is
-/// [`INST_FLAG_NO_PRIMARY`], bit 13 [`INST_FLAG_ORDERED_BVH`]; bits 14-31 free).
+/// [`INST_FLAG_NO_PRIMARY`], bit 13 [`INST_FLAG_ORDERED_BVH`], bit 14 [`INST_FLAG_CLIPPED_BVH`];
+/// bits 15-31 free).
 pub const INST_CUTOUT_LEVEL_SHIFT: u32 = 8;
-/// Mask of the 4-bit cutout mip level after shifting (`GpuMeshInst::meta[2]`; bits 14-31 free).
+/// Mask of the 4-bit cutout mip level after shifting (`GpuMeshInst::meta[2]`; bits 15-31 free).
 pub const INST_CUTOUT_LEVEL_MASK: u32 = 0xF;
 /// Instance-flag bits a placement's ray mask and `casts_shadow` own (4-6 and 12). The frame
 /// builder assigns exactly these bits on every instance of a world placement.
@@ -684,10 +690,8 @@ impl MeshGpuFrame {
                             leaf_tris += leaf;
                         }
                     }
-                    if inst.meta[2] & INST_FLAG_ORDERED_BVH != 0 {
-                        // Every direction-ordered copy of the tree names each leaf once.
-                        leaf_tris /= crate::bvh_ordered::BVH_ORDER_VARIANTS as usize;
-                    }
+                    // Every direction-ordered (or clipped) copy of the tree names each leaf once.
+                    leaf_tris /= crate::bvh_clip::bvh_copies(inst.meta[2]) as usize;
                     leaf_end.max(inst.meta[3] as usize + leaf_tris) <= max_tris
                 });
                 if has_keys && keep {
@@ -779,14 +783,25 @@ pub fn build_bvh(tris: &[GpuMeshTri]) -> BuiltBvh {
         return BuiltBvh::empty();
     }
     let boxes: Vec<([f32; 3], [f32; 3])> = tris.iter().map(|t| t.aabb()).collect();
+    let cents: Vec<[f32; 3]> = tris.iter().map(|t| t.centroid()).collect();
+    build_bvh_over_boxes(tris, &boxes, cents)
+}
+
+/// [`build_bvh`] with `boxes[i]` and `cents[i]` standing for triangle `i`'s box and centroid
+/// (`crate::bvh_clip` passes the part of each triangle a ray can stop on). An empty box (`min >
+/// max`) adds nothing to its leaf's box.
+pub(crate) fn build_bvh_over_boxes(
+    tris: &[GpuMeshTri],
+    boxes: &[([f32; 3], [f32; 3])],
+    mut cents: Vec<[f32; 3]>,
+) -> BuiltBvh {
+    if tris.is_empty() {
+        return BuiltBvh::empty();
+    }
     // Non-finite centroids (degenerate input) are pinned to 0 so they cannot poison the bins.
-    let cents: Vec<[f32; 3]> = tris
-        .iter()
-        .map(|t| {
-            let c = t.centroid();
-            [0, 1, 2].map(|a| if c[a].is_finite() { c[a] } else { 0.0 })
-        })
-        .collect();
+    for c in &mut cents {
+        *c = c.map(|v| if v.is_finite() { v } else { 0.0 });
+    }
     let mut indices: Vec<u32> = (0..tris.len() as u32).collect();
     let mut arena: Vec<BuildNode> = Vec::with_capacity(tris.len() * 2);
     arena.push(BuildNode { lo: EMPTY_LO, hi: EMPTY_HI, first: 0, count: 0, left: 0, right: 0 });
@@ -1934,7 +1949,9 @@ fn tri_cut_out_at_level(
 }
 
 /// CPU ray-BVH intersection inside `cell` (mathematical twin of GPU BVH traversal), without
-/// textures: alpha cutouts use the base-colour alpha only. See [`cpu_ray_mesh_in_cell_textured`].
+/// textures: alpha cutouts use the base-colour alpha only (but the clipped boxes of a pooled
+/// alpha-card mesh, [`crate::bvh_clip`], still leave out the parts its texture makes transparent).
+/// See [`cpu_ray_mesh_in_cell_textured`].
 pub fn cpu_ray_mesh_in_cell(
     frame: &MeshGpuFrame,
     cell: CellId,

@@ -3018,16 +3018,22 @@ impl AssetRegistry {
                 }
                 stats.pool_compactions += 1;
             }
+            let node_budget = crate::bvh_clip::pool_node_budget(st.pool_budget_tris);
             for idx in to_insert {
                 if let Some(bvh) = self.meshes[idx].rest_bvh_ref() {
-                    // Foliage-like meshes enter the pool with their nodes in eight
-                    // direction-ordered copies (same triangles).
-                    let ordered = self
-                        .wants_ordered_bvh(idx, bvh)
-                        .then(|| crate::bvh_ordered::order_bvh_by_octant(bvh))
-                        .flatten();
-                    if pool.insert(idx, ordered.as_ref().unwrap_or(bvh)).is_some() {
+                    // Foliage-like meshes enter the pool with their nodes in direction-ordered
+                    // copies (same triangles), clipped where their cards are transparent.
+                    let (layout, flags) = if self.wants_ordered_bvh(idx, bvh) {
+                        crate::bvh_clip::pooled_bvh_layout(bvh, node_budget.saturating_sub(pool.nodes().len()))
+                    } else {
+                        (None, 0)
+                    };
+                    if pool.insert(idx, layout.as_ref().unwrap_or(bvh)).is_some() {
                         stats.pool_appends += 1;
+                        if st.pool_layout.len() <= idx {
+                            st.pool_layout.resize(idx + 1, 0);
+                        }
+                        st.pool_layout[idx] = flags;
                     }
                 }
             }
@@ -3255,16 +3261,8 @@ impl AssetRegistry {
             }
             let asset = &self.meshes[idx];
             let pool_entry = if asset.rest_bvh_ref().is_some() { state.pool.entry(idx) } else { None };
-            // A pool entry with eight times the rest BVH's nodes is direction-ordered.
-            let ordered_flag = match (pool_entry, asset.rest_bvh_ref()) {
-                (Some(entry), Some(rest))
-                    if entry.node_count as usize
-                        == rest.nodes.len() * crate::bvh_ordered::BVH_ORDER_VARIANTS as usize =>
-                {
-                    crate::bvh::INST_FLAG_ORDERED_BVH
-                }
-                _ => 0,
-            };
+            // How the pool entry's nodes are laid out (direction-ordered, clipped).
+            let ordered_flag = if pool_entry.is_some() { state.pool_layout.get(idx).copied().unwrap_or(0) } else { 0 };
             let (from_pool, root, count, first_tri, tri_count, aabb_min, aabb_max) = match pool_entry {
                 Some(entry) => (
                     true,
