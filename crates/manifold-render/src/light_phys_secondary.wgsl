@@ -332,15 +332,17 @@ fn glass_shadow_step(
   let f0 = ior_to_f0(ior);
   let inst = mesh_insts[inst_idx];
 
-  var col = unpack_rgba8_wgsl(tri.rgba).rgb * mesh_inst_tint(inst);
+  // The pane tints the light with the colour it is drawn with: per vertex where the triangle has
+  // vertex colours (`mesh_tri_color`), times the instance tint and the base texture.
+  let p_local = vec3<f32>(
+    dot(inst.c2l_row0.xyz, hit_pos) + inst.c2l_row0.w,
+    dot(inst.c2l_row1.xyz, hit_pos) + inst.c2l_row1.w,
+    dot(inst.c2l_row2.xyz, hit_pos) + inst.c2l_row2.w,
+  );
+  let bary = mesh_tri_bary(tri, p_local);
+  var col = mesh_tri_color(tri, bary.x, bary.y) * mesh_inst_tint(inst);
   let base_word = select(tri.tex_layer, m.layers.x, m.layers.x != NO_MESH_TEX);
   if (base_word != NO_MESH_TEX) {
-    let p_local = vec3<f32>(
-      dot(inst.c2l_row0.xyz, hit_pos) + inst.c2l_row0.w,
-      dot(inst.c2l_row1.xyz, hit_pos) + inst.c2l_row1.w,
-      dot(inst.c2l_row2.xyz, hit_pos) + inst.c2l_row2.w,
-    );
-    let bary = mesh_tri_bary(tri, p_local);
     let uv = mesh_tri_uv(tri, bary.x, bary.y);
     var tri_tex = tri;
     tri_tex.tex_layer = base_word;
