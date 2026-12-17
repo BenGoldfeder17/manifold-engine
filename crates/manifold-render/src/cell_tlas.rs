@@ -324,8 +324,7 @@ mod tests {
             assert_eq!(all, (first as u32..(first + n) as u32).collect::<Vec<_>>(), "cell {cell}");
             // Every instance lies inside every box on the way to it: for each instance, a walk
             // that only enters boxes containing its box still reaches it.
-            for k in first..first + n {
-                let target = frame[k];
+            for (k, target) in frame.iter().enumerate().skip(first).take(n) {
                 let contains = |node: &TlasNode| {
                     (0..3).all(|a| {
                         node.aabb_min[a] <= target.cell_aabb_min[a] && node.aabb_max[a] >= target.cell_aabb_max[a]
@@ -416,7 +415,7 @@ mod tests {
         let mut reached = Vec::new();
         let mut node = table[300][3] as usize;
         while node != 0 {
-            assert!(node >= cell_texels && node % 2 == 0 && node + 1 < table.len());
+            assert!(node >= cell_texels && node.is_multiple_of(2) && node + 1 < table.len());
             let (a, b) = (table[node], table[node + 1]);
             assert!((0..3).all(|k| f32::from_bits(a[k]) <= f32::from_bits(b[k])), "min <= max");
             let n = a[3] >> 24;

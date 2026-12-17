@@ -39,7 +39,7 @@ fn cover_scene(per_cell: usize) -> (World, Patch, AssetRegistry, Vec<MeshPlaceme
                 let (x, y) = (0.03 + rng.f32() * 0.94, 0.03 + rng.f32() * 0.94);
                 placements.push(MeshPlacement {
                     mesh_id: "tuft",
-                    pose: Pose::new(patch.at(cx, cy), x, y, rng.f32() * 6.28),
+                    pose: Pose::new(patch.at(cx, cy), x, y, rng.f32() * std::f32::consts::TAU),
                     scale: 0.7 + rng.f32() * 0.8,
                     ..Default::default()
                 });
@@ -101,8 +101,11 @@ fn setup(ctx: &manifold_render::GpuContext, cfg: RenderConfig, world: &World, re
     r
 }
 
+/// Surface, cell, distance and position bits, and the hit instance's transform rows and triangle.
+type HitKey = (u32, u32, u32, [u32; 3], Option<([u32; 4], [u32; 4], u32)>);
+
 /// What a G-buffer sample hit, independent of where its instance sits in the uploaded list.
-fn hit_key(gb: &GBufferReadback, s: &GBufferSample) -> (u32, u32, u32, [u32; 3], Option<([u32; 4], [u32; 4], u32)>) {
+fn hit_key(gb: &GBufferReadback, s: &GBufferSample) -> HitKey {
     let mesh = s.mesh_hit().map(|(inst, tri)| {
         let i = gb.instances[inst as usize];
         (i.c2l_row0.map(f32::to_bits), i.c2l_row1.map(f32::to_bits), tri)
@@ -130,7 +133,7 @@ fn picture_is_unchanged_and_the_walk_is_cheaper() {
             shots.push((img, gb));
         }
     }
-    for pair in shots.chunks_exact(2) {
+    for pair in shots.as_chunks::<2>().0 {
         let ((img_on, gb_on), (img_off, gb_off)) = (&pair[0], &pair[1]);
         let mesh_px = gb_on.samples.iter().filter(|s| s.mesh_hit().is_some()).count();
         assert!(mesh_px > 2_000, "the tufts cover {mesh_px} px");
@@ -224,9 +227,9 @@ fn physical_picture_is_unchanged() {
         }
         imgs.push(img);
     }
-    let lit = imgs[0].chunks_exact(4).filter(|p| p[0] as u32 + p[1] as u32 + p[2] as u32 > 30).count();
+    let lit = imgs[0].as_chunks::<4>().0.iter().filter(|p| p[0] as u32 + p[1] as u32 + p[2] as u32 > 30).count();
     assert!(lit > 256 * 144 / 4, "the frame is exposed ({lit} lit px)");
-    let differing = imgs[0].chunks_exact(4).zip(imgs[1].chunks_exact(4)).filter(|(a, b)| a != b).count();
+    let differing = imgs[0].as_chunks::<4>().0.iter().zip(imgs[1].as_chunks::<4>().0).filter(|(a, b)| a != b).count();
     assert_eq!(differing, 0, "physical picture pixels that differ between the BVH walk and the linear scan");
 }
 
