@@ -5,7 +5,9 @@
 //!   wall-jumping, mid-air double-jumping, crouch power-sliding, material-driven ice/mud/trampoline friction,
 //!   swimming buoyancy, low-G/zero-G zones, standing on dynamic stacked crates, and seamless portal/lift crossing.
 //! - [`PhysicsWorld`] & [`RigidBody`]: CCD sub-stepped 3D rigid bodies with 4-iteration 3D stacking &
-//!   cross-portal body-vs-body collisions, sleeping & island waking, angular torque/tilt wobble,
+//!   cross-portal body-vs-body collisions (pairs are found per cell, so static colliders are free: a forest
+//!   of thousands of [`RigidBody::static_hitbox`] bodies costs nothing in the solver), sleeping & island waking,
+//!   angular torque/tilt wobble,
 //!   gravity-gun object carrying (`step_carry_grab`), fracture/shatter debris spawning (`spawn_shatter_debris`),
 //!   and Non-Euclidean Möbius/portal velocity + chirality transforms.
 //! - [`ForceField`]: Portal-aware 3D force fields (`GravityZone`, `WaterBuoyancy`, `WindTunnel`, `VortexAttractor`, `JumpPad`).
@@ -15,6 +17,7 @@
 
 #![forbid(unsafe_code)]
 
+mod broadphase;
 pub mod character;
 pub mod constraints;
 pub mod fields;

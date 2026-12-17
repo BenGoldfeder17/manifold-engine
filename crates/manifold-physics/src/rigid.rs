@@ -600,12 +600,28 @@ impl PhysicsWorld {
         }
     }
 
+    /// Index in `bodies` of the first body with `id`. Ids are handed out ascending by
+    /// [`PhysicsWorld::add_body`] and removals keep the order, so this is a binary search; a
+    /// list the game reordered itself is searched from the front as before.
+    fn body_index_of(&self, id: BodyId) -> Option<usize> {
+        match self.bodies.binary_search_by_key(&id, |b| b.id) {
+            Ok(mut at) => {
+                while at > 0 && self.bodies[at - 1].id == id {
+                    at -= 1;
+                }
+                Some(at)
+            }
+            // Not found where a sorted list would have it: the list may be out of order.
+            Err(_) => self.bodies.iter().position(|b| b.id == id),
+        }
+    }
+
     pub fn body(&self, id: BodyId) -> Option<&RigidBody> {
-        self.bodies.iter().find(|b| b.id == id)
+        self.body_index_of(id).map(|at| &self.bodies[at])
     }
 
     pub fn body_mut(&mut self, id: BodyId) -> Option<&mut RigidBody> {
-        self.bodies.iter_mut().find(|b| b.id == id)
+        self.body_index_of(id).map(|at| &mut self.bodies[at])
     }
 
     pub fn body_by_actor(&self, actor_id: &str) -> Option<&RigidBody> {
@@ -1364,18 +1380,9 @@ impl PhysicsWorld {
             }
         }
 
-        // 3. 4-iteration 3D Stacking & Cross-Portal Body-vs-Body Solver
-        let n = self.bodies.len();
-        for iter in 0..4 {
-            for i in 0..n {
-                for j in (i + 1)..n {
-                    let (left, right) = self.bodies.split_at_mut(j);
-                    let a = &mut left[i];
-                    let b = &mut right[0];
-                    solve_body_pair(world, a, b, iter, &mut events);
-                }
-            }
-        }
+        // 3. 4-iteration 3D Stacking & Cross-Portal Body-vs-Body Solver (pairs found per cell;
+        // nothing to do while no body is dynamic)
+        crate::broadphase::solve_pairs(world, &mut self.bodies, &mut events);
 
         // 4. Solve portal-aware physics constraints (2 iterations for stiff ropes/springs/rails/motors)
         if !self.constraints.is_empty() {

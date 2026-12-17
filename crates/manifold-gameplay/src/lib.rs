@@ -4099,7 +4099,7 @@ impl GameSession {
 
             // The player is pushed out of the stalker's hitbox, so "caught" means touching it.
             let stalker_r =
-                self.physics.body(actor.body_id.unwrap_or(BodyId::MAX)).map(|b| b.shape.radius_xy()).unwrap_or(0.16);
+                actor.body_id.and_then(|b| self.physics.body(b)).map(|b| b.shape.radius_xy()).unwrap_or(0.16);
             let catch_r = BODY_R + stalker_r + non_negative(actor.stalker.catch_margin);
 
             let here = actor.pose.cell;
