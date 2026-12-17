@@ -696,7 +696,11 @@ pub struct AssetRegistry {
     /// (games push layers directly): a missing entry is [`crate::MeshLayerKind::Colour`].
     pub large_mesh_texture_kinds: Vec<crate::MeshLayerKind>,
     /// Registry-wide GPU mesh material table (entry `0` = no material, at most
-    /// [`crate::MESH_MATERIAL_COUNT`] entries). Entries of replaced meshes stay unused.
+    /// [`crate::MESH_MATERIAL_COUNT`] entries). Materials whose records are identical share one
+    /// entry, whichever meshes they belong to, and an entry is zeroed and reused once no
+    /// registered mesh names it (see [`AssetRegistry::add_mesh`]). Editing a record in place
+    /// therefore changes every mesh that shares it. Records a game pushes here itself are never
+    /// shared, freed or reused.
     pub mesh_materials: Vec<crate::GpuMeshMaterial>,
     mesh_materials_revision: u64,
     /// `2048x2048` RGBA8 layers of the huge mesh texture array (each mesh's own layers start at
@@ -718,6 +722,8 @@ pub struct AssetRegistry {
     frame_state: crate::frame_cache::FrameStateCell,
     /// Alpha pyramids of the layers classified last for opacity micro-maps (a speed-up only).
     omm_pyramids: crate::opacity_micromap::PyramidCache,
+    /// Use counts of [`AssetRegistry::mesh_materials`] entries (sharing and reuse).
+    mesh_material_slots: crate::mesh_material_slots::MeshMaterialSlots,
 }
 
 /// One mesh to draw this frame. Build it with `..Default::default()` so new fields keep working.
@@ -862,6 +868,7 @@ impl AssetRegistry {
             vfx_revision: 0,
             frame_state: crate::frame_cache::FrameStateCell::default(),
             omm_pyramids: Default::default(),
+            mesh_material_slots: Default::default(),
         }
     }
 
@@ -908,6 +915,7 @@ impl AssetRegistry {
             vfx_revision: 0,
             frame_state: crate::frame_cache::FrameStateCell::default(),
             omm_pyramids: Default::default(),
+            mesh_material_slots: Default::default(),
         }
     }
 
@@ -1306,12 +1314,17 @@ impl AssetRegistry {
                 chunk.large_tex_base = shared_bases.1;
                 chunk.huge_tex_base = shared_bases.2;
                 chunk.material_ids = shared_mat_ids.clone();
+                // Each chunk counts as a user of the entries it shares with chunk 0.
+                for &id in &shared_mat_ids {
+                    self.mesh_material_slots.retain(&self.mesh_materials, id);
+                }
                 chunk.rest_bvh = self.registry_rest_bvh(&chunk);
                 let existing = self.mesh_lookup.get(&chunk.id).copied();
                 match existing {
                     Some(i) => {
                         self.invalidate_mesh_geometry(i);
-                        self.meshes[i] = chunk;
+                        let old = std::mem::replace(&mut self.meshes[i], chunk);
+                        self.release_mesh_materials(&old.material_ids);
                         i as u16
                     }
                     None => {
@@ -1464,6 +1477,13 @@ impl AssetRegistry {
     /// [`MAX_MESH_TEXTURE_LAYERS`]; a layer has the wrong size; a triangle names a layer that
     /// does not exist; more than 65 535 meshes. Layers of a replaced mesh stay in the arrays
     /// (unused).
+    ///
+    /// **Material table.** Each material that needs one gets an entry of
+    /// [`AssetRegistry::mesh_materials`] (1,023 usable). Materials with identical records
+    /// (same factors, flags and absolute layer words, so untextured materials and materials on
+    /// shared layers) share one entry across meshes, and a replaced mesh gives its entries back
+    /// for reuse; [`AssetRegistry::mesh_material_slots_used`] reports the count. A material that
+    /// finds the table full renders without its maps, with a warning.
     pub fn add_mesh(&mut self, mut mesh: MeshAsset, replace: bool) -> Result<u16, String> {
         let existing = self.mesh_lookup.get(&mesh.id).copied();
         if existing.is_some() && !replace {
@@ -1665,18 +1685,18 @@ impl AssetRegistry {
             }
         }
         // Assign registry-wide GPU mesh material table entries (entry 0 = none).
+        // Identical records share one entry; entries freed by replaced meshes are used first.
         let mut assigned_ids = false;
         let mut pushed_materials = false;
         let mut mat_ids = Vec::with_capacity(mesh.materials.len());
         let mut overflow_warnings: Vec<String> = Vec::new();
         for mat in &mesh.materials {
             if mat.needs_table_entry() {
-                if self.mesh_materials.len() < crate::MESH_MATERIAL_COUNT {
-                    let id = self.mesh_materials.len() as u16;
-                    self.mesh_materials.push(mat.to_gpu(|w| mesh.absolute_layer(w)));
+                let gpu = mat.to_gpu(|w| mesh.absolute_layer(w));
+                if let Some((id, changed)) = self.mesh_material_slots.acquire(&mut self.mesh_materials, gpu) {
                     mat_ids.push(id);
                     assigned_ids = true;
-                    pushed_materials = true;
+                    pushed_materials |= changed;
                 } else {
                     overflow_warnings.push(format!(
                         "mesh '{}': material '{}' did not fit the mesh material table ({} entries); it renders without its maps",
@@ -1713,7 +1733,9 @@ impl AssetRegistry {
         let idx = match existing {
             Some(i) => {
                 self.invalidate_mesh_geometry(i);
-                self.meshes[i] = mesh;
+                // The new mesh took its entries first, so materials it kept stay where they are.
+                let old = std::mem::replace(&mut self.meshes[i], mesh);
+                self.release_mesh_materials(&old.material_ids);
                 i
             }
             None => {
@@ -1724,6 +1746,24 @@ impl AssetRegistry {
             }
         };
         Ok(idx as u16)
+    }
+
+    /// Give back the material table entries a mesh that left the registry held.
+    fn release_mesh_materials(&mut self, ids: &[u16]) {
+        let mut freed = false;
+        for &id in ids {
+            freed |= self.mesh_material_slots.release(&mut self.mesh_materials, id);
+        }
+        if freed {
+            self.mesh_materials_revision += 1;
+        }
+    }
+
+    /// Number of [`AssetRegistry::mesh_materials`] entries in use, out of
+    /// [`crate::MESH_MATERIAL_COUNT`]` - 1` (entry 0 means "no material"; entries freed by
+    /// replaced meshes are not counted).
+    pub fn mesh_material_slots_used(&self) -> usize {
+        self.mesh_material_slots.used(&self.mesh_materials)
     }
 
     /// Rest-pose BVH of `mesh` (bases and material ids already assigned) with opacity micro-maps
@@ -2559,7 +2599,8 @@ impl AssetRegistry {
         self.huge_mesh_textures_revision
     }
 
-    /// Counter bumped whenever [`AssetRegistry::mesh_materials`] gains entries.
+    /// Counter bumped whenever the registry changes [`AssetRegistry::mesh_materials`] (a record
+    /// added, or an entry freed or reused; not when a mesh shares an existing entry).
     pub fn mesh_materials_revision(&self) -> u64 {
         self.mesh_materials_revision
     }
