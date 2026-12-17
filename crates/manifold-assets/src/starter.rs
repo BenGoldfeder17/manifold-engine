@@ -985,6 +985,113 @@ pub struct AssetRegistry {
     mesh_material_slots: crate::mesh_material_slots::MeshMaterialSlots,
 }
 
+/// What [`AssetRegistry::add_mesh_group`] puts back when a chunk fails after earlier chunks of the
+/// call were registered: the meshes it added go, the meshes it replaced come back with their
+/// material table entries, and the layer arrays, warnings and material table are as they were.
+struct GroupUndo {
+    meshes: usize,
+    /// Chunk ids that named no mesh before the call.
+    new_ids: Vec<String>,
+    /// Table entries of each mesh a chunk replaces, as they were before the call (a replace may
+    /// cut the old mesh's list down before it hands the mesh back).
+    material_ids: Vec<(usize, Vec<u16>)>,
+    /// Meshes the call replaced, in the order it replaced them.
+    replaced: Vec<(usize, MeshAsset)>,
+    /// Groups named like a chunk, which a replacing `add_mesh` removes.
+    groups: Vec<(String, Vec<String>)>,
+    layers: [usize; 3],
+    layer_kinds: [Vec<crate::MeshLayerKind>; 3],
+    layer_revisions: [u64; 3],
+    warnings: usize,
+    mesh_materials: Vec<crate::GpuMeshMaterial>,
+    mesh_materials_revision: u64,
+    mesh_material_slots: crate::mesh_material_slots::MeshMaterialSlots,
+}
+
+impl GroupUndo {
+    fn new(reg: &AssetRegistry, chunks: &[MeshAsset]) -> Self {
+        let mut new_ids = Vec::new();
+        let mut material_ids = Vec::new();
+        let mut groups = Vec::new();
+        for c in chunks {
+            match reg.mesh_lookup.get(&c.id) {
+                Some(&i) => material_ids.push((i, reg.meshes[i].material_ids.clone())),
+                None => new_ids.push(c.id.clone()),
+            }
+            if let Some(g) = reg.mesh_groups.get(&c.id) {
+                groups.push((c.id.clone(), g.clone()));
+            }
+        }
+        Self {
+            meshes: reg.meshes.len(),
+            new_ids,
+            material_ids,
+            replaced: Vec::new(),
+            groups,
+            layers: [
+                reg.mesh_textures.len(),
+                reg.large_mesh_textures.len(),
+                reg.huge_mesh_textures.len(),
+            ],
+            layer_kinds: [
+                reg.mesh_texture_kinds.clone(),
+                reg.large_mesh_texture_kinds.clone(),
+                reg.huge_mesh_texture_kinds.clone(),
+            ],
+            layer_revisions: [
+                reg.mesh_textures_revision,
+                reg.large_mesh_textures_revision,
+                reg.huge_mesh_textures_revision,
+            ],
+            warnings: reg.warnings.len(),
+            mesh_materials: reg.mesh_materials.clone(),
+            mesh_materials_revision: reg.mesh_materials_revision,
+            mesh_material_slots: reg.mesh_material_slots.clone(),
+        }
+    }
+
+    /// Keep the mesh a chunk replaced at index `idx`, if it replaced one.
+    fn replaced(&mut self, idx: u16, old: Option<MeshAsset>) {
+        if let Some(old) = old {
+            self.replaced.push((usize::from(idx), old));
+        }
+    }
+
+    fn roll_back(self, reg: &mut AssetRegistry) {
+        for (i, old) in self.replaced.into_iter().rev() {
+            // Its pool entry, fitted lights and poses were dropped for the chunk; drop the chunk's.
+            reg.invalidate_mesh_geometry(i);
+            reg.meshes[i] = old;
+        }
+        for (i, ids) in self.material_ids {
+            reg.meshes[i].material_ids = ids;
+        }
+        reg.meshes.truncate(self.meshes);
+        for id in &self.new_ids {
+            reg.mesh_lookup.remove(id);
+        }
+        reg.mesh_groups.extend(self.groups);
+        let [std, large, huge] = self.layers;
+        reg.mesh_textures.truncate(std);
+        reg.large_mesh_textures.truncate(large);
+        reg.huge_mesh_textures.truncate(huge);
+        [
+            reg.mesh_texture_kinds,
+            reg.large_mesh_texture_kinds,
+            reg.huge_mesh_texture_kinds,
+        ] = self.layer_kinds;
+        [
+            reg.mesh_textures_revision,
+            reg.large_mesh_textures_revision,
+            reg.huge_mesh_textures_revision,
+        ] = self.layer_revisions;
+        reg.warnings.truncate(self.warnings);
+        reg.mesh_materials = self.mesh_materials;
+        reg.mesh_materials_revision = self.mesh_materials_revision;
+        reg.mesh_material_slots = self.mesh_material_slots;
+    }
+}
+
 /// One mesh to draw this frame. Build it with `..Default::default()` so new fields keep working.
 #[derive(Clone, Debug)]
 pub struct MeshPlacement<'a> {
@@ -1657,6 +1764,11 @@ impl AssetRegistry {
     ///   entries whenever chunks share identical `Arc` texture buffers and materials) and records
     ///   `group_id` in [`AssetRegistry::mesh_group`] so placements of `group_id` expand cleanly in
     ///   [`AssetRegistry::build_gpu_frame`].
+    ///
+    /// Errors: those of [`AssetRegistry::add_mesh`] for any chunk, or a chunk id or `group_id`
+    /// that exists while `replace` is false. As with `add_mesh`, an error leaves the registry as it
+    /// was: no chunk, layer, material table entry or group of the call stays, and a group or
+    /// chunks it was to replace are kept.
     pub fn add_mesh_group(
         &mut self,
         group_id: impl Into<String>,
@@ -1692,6 +1804,38 @@ impl AssetRegistry {
             return Err("the registry holds the maximum of 65535 meshes".into());
         }
 
+        // The layer checks of a chunk run against the registry as the chunks before it left it,
+        // so they can fail only once earlier chunks are in: undo those then.
+        let mut undo = GroupUndo::new(self, &chunks);
+        let (indices, chunk_ids) = match self.add_group_chunks(chunks, replace, &mut undo) {
+            Ok(added) => added,
+            Err(e) => {
+                undo.roll_back(self);
+                return Err(e);
+            }
+        };
+
+        if replace && let Some(old_idx) = self.mesh_lookup.remove(&group_id) {
+            self.invalidate_mesh_geometry(old_idx);
+            // The single mesh the group replaces leaves the registry: give its table entries back.
+            if !indices.contains(&(old_idx as u16)) {
+                let ids = std::mem::take(&mut self.meshes[old_idx].material_ids);
+                self.release_mesh_materials(&ids);
+            }
+        }
+        self.mesh_groups.insert(group_id, chunk_ids);
+        Ok(indices)
+    }
+
+    /// Register the chunks of [`AssetRegistry::add_mesh_group`] in order (chunk 0 through
+    /// `add_mesh`, later chunks that share its layers and materials directly), handing every mesh
+    /// they replace to `undo`. Returns their indices and ids.
+    fn add_group_chunks(
+        &mut self,
+        chunks: Vec<MeshAsset>,
+        replace: bool,
+        undo: &mut GroupUndo,
+    ) -> Result<(Vec<u16>, Vec<String>), String> {
         let mut iter = chunks.into_iter();
         let first = iter.next().unwrap();
         let orig_std: Vec<Arc<[u8]>> = first.textures.clone();
@@ -1700,7 +1844,8 @@ impl AssetRegistry {
         let orig_mats = first.materials.clone();
 
         let first_id = first.id.clone();
-        let first_idx = self.add_mesh(first, replace)?;
+        let (first_idx, old) = self.add_mesh_keeping_old(first, replace)?;
+        undo.replaced(first_idx, old);
         let c0 = &self.meshes[first_idx as usize];
         let no_demotion = c0.textures.len() == orig_std.len()
             && c0.large_textures.len() == orig_large.len()
@@ -1738,6 +1883,7 @@ impl AssetRegistry {
                 if chunk.huge_textures.is_empty() {
                     self.check_shared_layers(&chunk, MeshTexClass::Huge)?;
                 }
+                self.warn_if_stale_clips(&chunk);
                 chunk.material_ids = shared_mat_ids.clone();
                 // Each chunk counts as a user of the entries it shares with chunk 0.
                 for &id in &shared_mat_ids {
@@ -1750,6 +1896,7 @@ impl AssetRegistry {
                         self.invalidate_mesh_geometry(i);
                         let old = std::mem::replace(&mut self.meshes[i], chunk);
                         self.release_mesh_materials(&old.material_ids);
+                        undo.replaced(i as u16, Some(old));
                         i as u16
                     }
                     None => {
@@ -1760,22 +1907,14 @@ impl AssetRegistry {
                     }
                 }
             } else {
-                self.add_mesh(chunk, replace)?
+                let (idx, old) = self.add_mesh_keeping_old(chunk, replace)?;
+                undo.replaced(idx, old);
+                idx
             };
             indices.push(idx);
             chunk_ids.push(cid);
         }
-
-        if replace && let Some(old_idx) = self.mesh_lookup.remove(&group_id) {
-            self.invalidate_mesh_geometry(old_idx);
-            // The single mesh the group replaces leaves the registry: give its table entries back.
-            if !indices.contains(&(old_idx as u16)) {
-                let ids = std::mem::take(&mut self.meshes[old_idx].material_ids);
-                self.release_mesh_materials(&ids);
-            }
-        }
-        self.mesh_groups.insert(group_id, chunk_ids);
-        Ok(indices)
+        Ok((indices, chunk_ids))
     }
 
     /// Import a glTF/GLB from memory, splitting oversized meshes automatically when
@@ -1964,7 +2103,13 @@ impl AssetRegistry {
     /// for reuse (at a full table, in time for its replacement's new materials);
     /// [`AssetRegistry::mesh_material_slots_used`] reports the count. A material that
     /// finds the table full renders without its maps, with a warning.
-    pub fn add_mesh(&mut self, mut mesh: MeshAsset, replace: bool) -> Result<u16, String> {
+    pub fn add_mesh(&mut self, mesh: MeshAsset, replace: bool) -> Result<u16, String> {
+        self.add_mesh_keeping_old(mesh, replace).map(|(idx, _)| idx)
+    }
+
+    /// [`AssetRegistry::add_mesh`], also handing back the mesh it replaced (whose
+    /// `material_ids` may have been cut down to the entries its replacement shares).
+    fn add_mesh_keeping_old(&mut self, mut mesh: MeshAsset, replace: bool) -> Result<(u16, Option<MeshAsset>), String> {
         let existing = self.mesh_lookup.get(&mesh.id).copied();
         if existing.is_some() && !replace {
             return Err(format!("a mesh called '{}' already exists", mesh.id));
@@ -2221,13 +2366,7 @@ impl AssetRegistry {
         if pushed_materials {
             self.mesh_materials_revision += 1;
         }
-        let stale_clips = mesh.needs_refresh();
-        if stale_clips {
-            self.warn(format!(
-                "mesh '{}': its animation clips or skin changed after it was finished; the rest BVH was rebuilt for them, but the size and grounding still come from the old ones (use MeshAsset::add_animation, or call MeshAsset::refresh() after editing)",
-                mesh.id
-            ));
-        }
+        let stale_clips = self.warn_if_stale_clips(&mesh);
         let textured_cutout = mesh
             .parts
             .iter()
@@ -2243,22 +2382,35 @@ impl AssetRegistry {
         if replace {
             self.mesh_groups.remove(&mesh.id);
         }
-        let idx = match existing {
+        let (idx, old) = match existing {
             Some(i) => {
                 self.invalidate_mesh_geometry(i);
                 // The new mesh took its entries first, so materials it kept stay where they are.
                 let old = std::mem::replace(&mut self.meshes[i], mesh);
                 self.release_mesh_materials(&old.material_ids);
-                i
+                (i, Some(old))
             }
             None => {
                 let i = self.meshes.len();
                 self.mesh_lookup.insert(mesh.id.clone(), i);
                 self.meshes.push(mesh);
-                i
+                (i, None)
             }
         };
-        Ok(idx as u16)
+        Ok((idx as u16, old))
+    }
+
+    /// Warn when `mesh`'s clips or skin were changed by hand after it was finished
+    /// ([`MeshAsset::needs_refresh`]); `true` when they were (its rest BVH must be rebuilt).
+    fn warn_if_stale_clips(&mut self, mesh: &MeshAsset) -> bool {
+        let stale = mesh.needs_refresh();
+        if stale {
+            self.warn(format!(
+                "mesh '{}': its animation clips or skin changed after it was finished; the rest BVH was rebuilt for them, but the size and grounding still come from the old ones (use MeshAsset::add_animation, or call MeshAsset::refresh() after editing)",
+                mesh.id
+            ));
+        }
+        stale
     }
 
     /// Give back the material table entries a mesh that left the registry held.
