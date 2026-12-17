@@ -566,7 +566,11 @@ pub struct SkySettings {
     /// Normalized direction *towards* the sun in root frame.
     pub sun_dir: [f32; 3],
     pub sun_color: [f32; 3],
-    /// Stylised multiplier; physical shading uses `sun_illuminance_lux`.
+    /// Stylised multiplier; physical shading uses `sun_illuminance_lux`. The default 2.6 is a
+    /// hard midday sun: sunlit ground is many times brighter than ground in shade, so pale
+    /// surfaces facing the sun come close to white and dark ones in shade close to black. Lower
+    /// it (and brighten `zenith_color` / `horizon_color`, which light the shade) for less
+    /// contrast; [`SkySettings::soft_daylight`] is such a setting.
     pub sun_intensity: f32,
     /// Sun illuminance at normal incidence in lux (physical shading only; default 100,000).
     #[serde(default = "default_sun_illuminance_lux", skip_serializing_if = "is_default_sun_illuminance_lux")]
@@ -611,6 +615,23 @@ impl Default for SkySettings {
             turbidity: default_turbidity(),
             ground_albedo: default_ground_albedo(),
             height_fog: HeightFog::default(),
+        }
+    }
+}
+
+impl SkySettings {
+    /// An enabled sky with softer daylight than [`SkySettings::default`] for stylised shading: a
+    /// weaker sun (`sun_intensity` 1.8 instead of 2.6) under a brighter sky, so sunlit surfaces
+    /// keep their colour and shaded ones stay readable (about half the contrast between sun and
+    /// shade). Physical shading takes its sun from `sun_illuminance_lux` and is changed only
+    /// through the sky colours of the `Gradient` model.
+    pub fn soft_daylight() -> Self {
+        Self {
+            enabled: true,
+            zenith_color: [0.20, 0.36, 0.66],
+            horizon_color: [0.66, 0.78, 0.92],
+            sun_intensity: 1.8,
+            ..Self::default()
         }
     }
 }
