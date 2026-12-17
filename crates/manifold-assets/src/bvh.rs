@@ -1829,7 +1829,8 @@ pub struct CpuMeshHit {
     pub t: f32,
     /// Shading normal in the cell chart, facing the ray.
     pub normal: [f32; 3],
-    /// sRGB-encoded base colour factor of the triangle, times the instance's tint.
+    /// sRGB-encoded base colour factor at the hit (per vertex where the triangle has vertex
+    /// colours, [`GpuMeshTri::color_at`]), times the instance's tint.
     pub albedo: [f32; 3],
     pub rough: f32,
     pub emissive: f32,
@@ -2211,12 +2212,13 @@ fn cpu_ray_instances(
                     Some((_, n_local)) => to_cell(n_local),
                     None => shading_normal_facing(tri, u, v, ray_d, to_cell),
                 };
-                let rgba = unpack_rgba8(tri.rgba);
+                // Per vertex where the triangle has vertex colours, as `mesh_tri_color` on the GPU.
+                let rgb = tri.color_at(u, v);
                 let (rough, emissive) = unpack_rough_emit(tri.rough_emit);
                 best = Some(CpuMeshHit {
                     t: t_hit,
                     normal,
-                    albedo: crate::inst_tint::tinted_rgb(inst, [rgba[0], rgba[1], rgba[2]]),
+                    albedo: crate::inst_tint::tinted_rgb(inst, rgb),
                     rough,
                     emissive,
                     inst_idx: inst_i as u32,
