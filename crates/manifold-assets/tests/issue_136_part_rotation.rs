@@ -231,3 +231,25 @@ fn the_keys_round_trip_through_toml_and_are_left_out_when_unset() {
     let parsed: MeshRecipe = toml::from_str(schema).expect("schema example parses as a recipe");
     assert!(parsed.parts.iter().any(|p| p.rotation.is_some()), "the schema example shows a rotated part");
 }
+
+#[test]
+fn wires_and_lines_turn_about_their_first_point() {
+    for shape in ["wire", "line"] {
+        let part =
+            format!("[[parts]]\nshape = \"{shape}\"\npoints = [[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]]\nradius = 0.01\n");
+        let (lo, hi) = bounds(&tris(&part));
+        assert!(hi[2] > 0.99 && hi[0] < 0.1 && lo[0] > -0.1, "{shape} upright: {lo:?}..{hi:?}");
+        // 90 degrees about Y takes +Z to +X.
+        let (lo, hi) = bounds(&tris(&format!("{part}rotation = [0.0, 90.0, 0.0]\n")));
+        assert!(hi[0] > 0.99 && hi[2] < 0.1 && lo[2] > -0.1, "{shape} turned onto +X: {lo:?}..{hi:?}");
+    }
+}
+
+#[test]
+fn a_wire_or_line_point_that_is_not_finite_is_an_error() {
+    for shape in ["wire", "line"] {
+        let r = recipe(&format!("[[parts]]\nshape = \"{shape}\"\npoints = [[0.0, 0.0, 0.0], [0.0, 0.0, nan]]\n"));
+        let err = r.compile().err().unwrap_or_else(|| panic!("{shape} with a NaN point compiled"));
+        assert!(err.contains("points[1]"), "{shape}: {err}");
+    }
+}

@@ -319,3 +319,38 @@ fn colours_that_vary_in_alpha_alone_are_reported_as_averaged() {
         "{report:?}"
     );
 }
+
+#[test]
+fn a_mirroring_transform_keeps_each_corner_colour_with_its_corner() {
+    // `set_transform` (issue #136) applies to coloured triangles too: a mirror reverses the
+    // winding, and each colour must stay on its own corner.
+    let pts = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    let mut pb = PartBuilder::new(0);
+    pb.set_transform(Some([
+        [-1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [2.0, 0.0, 0.0, 1.0],
+    ]));
+    pb.add_tri_colors(pts, [[0.0; 2]; 3], [0.0, 0.0, 1.0], [RED, GREEN, BLUE], 0.5, 0.0);
+    let part = pb.finish();
+    assert!(part.surface.vertex_colors);
+    let corner = |i: u32| part.vertices[i as usize];
+    let idx = part.tris[0].indices;
+    for &i in &idx {
+        let v = corner(i);
+        let source = [2.0 - v.pos[0], v.pos[1], v.pos[2]];
+        let k = pts.iter().position(|p| p == &source).unwrap_or_else(|| panic!("{:?} is not a mirrored corner", v.pos));
+        assert_eq!(v.color, [RED, GREEN, BLUE][k], "corner {k}");
+    }
+    // The reversed winding faces the way the (mirrored) normal points.
+    let [a, b, c] = idx.map(|i| corner(i).pos);
+    let (e1, e2) = ([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [c[0] - a[0], c[1] - a[1], c[2] - a[2]]);
+    let face = [
+        e1[1] * e2[2] - e1[2] * e2[1],
+        e1[2] * e2[0] - e1[0] * e2[2],
+        e1[0] * e2[1] - e1[1] * e2[0],
+    ];
+    let n = corner(idx[0]).normal;
+    assert!(face[0] * n[0] + face[1] * n[1] + face[2] * n[2] > 0.0, "face {face:?} against normal {n:?}");
+}
