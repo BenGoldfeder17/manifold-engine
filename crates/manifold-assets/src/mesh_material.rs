@@ -44,6 +44,24 @@ const _: () = assert!(std::mem::size_of::<GpuMeshMaterial>() == 64);
 
 /// One glTF material of an imported mesh, as the importer resolved it. [`crate::PartSurface::material`]
 /// names it (1-based; `0` = none).
+///
+/// **A material replaces the triangle values.** A material is uploaded to the GPU material table only
+/// when [`MeshMaterial::needs_table_entry`] is true (a normal, ORM or emissive map, non-zero emission,
+/// `double_sided`, `authored`, transmission, translucency, a non-default IOR, ... : see that method).
+/// For the triangles of a part whose material is in the table, physical shading takes roughness,
+/// metallic and emission from the material ([`MeshMaterial::roughness`], [`MeshMaterial::metallic`],
+/// [`MeshMaterial::emissive`]) and ignores the per-triangle values
+/// ([`crate::gltf_mesh::StaticTri::rough`], `metallic` and `emit`, which
+/// [`crate::gltf_mesh::PartBuilder`] writes). The triangle colour (`rgba`) and base texture still
+/// apply. Nothing is multiplied together, so set every value you care about on the material. A
+/// material that is not in the table (one that differs from the default only in roughness or
+/// metallic, say) is not used at all: the triangle values are drawn. Stylised shading uses a table
+/// material only when it is `authored`.
+///
+/// **Defaults.** [`MeshMaterial::default`] is a matte dielectric (roughness 1, metallic 0), so a
+/// material built in code with `..MeshMaterial::default()` is not metal unless it says so. With an
+/// ORM map the map's roughness and metallic channels are multiplied by these factors: set
+/// `metallic: 1.0` for the map to decide (or start from [`MeshMaterial::gltf_default`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct MeshMaterial {
     /// glTF material name, or `material<i>` (`i` = glTF material index) when unnamed.
@@ -57,18 +75,29 @@ pub struct MeshMaterial {
     pub orm_layer: u32,
     /// sRGB colour, `a` 255.
     pub emissive_layer: u32,
-    /// Linear `emissiveFactor` x `KHR_materials_emissive_strength` (HDR, not clamped).
+    /// Linear `emissiveFactor` x `KHR_materials_emissive_strength` (HDR, not clamped). Replaces the
+    /// triangles' own emission when the material is in the table (see the type's documentation).
     pub emissive: [f32; 3],
     /// `normalTexture.scale` (`1.0` when absent).
     pub normal_scale: f32,
-    /// `roughnessFactor` as authored (not quantised).
+    /// `roughnessFactor` as authored (not quantised). Default `1.0`. Replaces the triangles' roughness
+    /// when the material is in the table (see the type's documentation); multiplies the ORM map's
+    /// green channel.
     pub roughness: f32,
-    /// `metallicFactor` as authored (not quantised).
+    /// `metallicFactor` as authored (not quantised). Default `0.0` (a dielectric; glTF's own default
+    /// is `1.0`, see [`MeshMaterial::gltf_default`]). Replaces the triangles' metallic when the
+    /// material is in the table; multiplies the ORM map's blue channel.
     pub metallic: f32,
     /// `occlusionTexture.strength` (`1.0` when absent).
     pub occlusion_strength: f32,
     /// As [`crate::gltf_mesh::StaticTri::alpha_cutoff`]: `0` opaque, `MASK` its cutoff, `BLEND` `0.5`.
     pub alpha_cutoff: f32,
+    /// glTF `doubleSided`: the surface is a two-sided sheet. Every mesh triangle is drawn from both
+    /// sides whatever this says (a ray that meets the back is shaded with the normal turned toward
+    /// it; there is no back-face culling). The flag does two things: its triangles get
+    /// [`crate::TRI_FLAG_DOUBLE_SIDED`], which tells light probes that the back is a real surface
+    /// and not the inside of a solid, and an emitter extracted from the material shines from both
+    /// sides. A part built in code needs no material for it: [`crate::PartSurface::double_sided`].
     pub double_sided: bool,
     /// Opt-in flag for full authored PBR shading in physical mode.
     pub authored: bool,
@@ -86,7 +115,10 @@ pub struct MeshMaterial {
     pub attenuation_color: [f32; 3],
     /// Back-lit foliage translucency factor in `0..=1`.
     pub translucency: f32,
-    /// Subsurface scattering class.
+    /// Subsurface scattering class. **Stored and uploaded, not shaded yet**: no shader reads it, so
+    /// every class is drawn as an ordinary opaque surface, and the registry warns when a mesh with
+    /// a class other than `None` is added. For light passing through thin sheets use
+    /// [`MeshMaterial::translucency`].
     pub subsurface: SubsurfaceClass,
     /// Green-channel convention of this material's normal map.
     pub normal_convention: MeshNormalConvention,
@@ -116,7 +148,9 @@ pub enum MeshNormalConvention {
     DirectX,
 }
 
-/// Subsurface scattering class (`assets.toml` key `subsurface`).
+/// Subsurface scattering class (`assets.toml` key `subsurface`). Reserved: the class is stored,
+/// round-tripped and packed into the GPU material record, but no shader reads it yet, so `Skin`,
+/// `Wax` and `Marble` are drawn like `None` (`AssetRegistry::add_mesh` warns about them).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SubsurfaceClass {
@@ -128,6 +162,9 @@ pub enum SubsurfaceClass {
 }
 
 impl Default for MeshMaterial {
+    /// A matte dielectric without maps: roughness `1.0`, metallic `0.0`. This differs from the glTF
+    /// specification's default material, which is metallic `1.0` ([`MeshMaterial::gltf_default`]); the
+    /// importer always writes both factors, so imported files are not affected.
     fn default() -> Self {
         Self {
             name: String::new(),
@@ -138,7 +175,7 @@ impl Default for MeshMaterial {
             emissive: [0.0; 3],
             normal_scale: 1.0,
             roughness: 1.0,
-            metallic: 1.0,
+            metallic: 0.0,
             occlusion_strength: 1.0,
             alpha_cutoff: 0.0,
             double_sided: false,
@@ -158,6 +195,27 @@ impl Default for MeshMaterial {
 }
 
 impl MeshMaterial {
+    /// The glTF 2.0 specification's default factors: roughness `1.0` and metallic `1.0`, everything
+    /// else as [`MeshMaterial::default`]. Use it for a material whose ORM map should decide roughness
+    /// and metallic on its own.
+    pub fn gltf_default() -> Self {
+        Self { metallic: 1.0, ..Self::default() }
+    }
+
+    /// This material with the given roughness and metallic factors (each clamped to `0..=1`; a
+    /// non-finite value is left unchanged). A convenience for materials built in code, where these
+    /// replace the triangles' own values once the material is in the table.
+    #[must_use]
+    pub fn with_surface(mut self, roughness: f32, metallic: f32) -> Self {
+        if roughness.is_finite() {
+            self.roughness = roughness.clamp(0.0, 1.0);
+        }
+        if metallic.is_finite() {
+            self.metallic = metallic.clamp(0.0, 1.0);
+        }
+        self
+    }
+
     /// `true` when this material carries a normal, ORM, or emissive map.
     pub fn has_maps(&self) -> bool {
         self.normal_layer != NO_MESH_TEX || self.orm_layer != NO_MESH_TEX || self.emissive_layer != NO_MESH_TEX

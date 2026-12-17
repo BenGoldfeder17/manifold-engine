@@ -318,6 +318,7 @@ fn the_table_overflows_to_none_with_a_warning() {
         .with_materials(vec![MeshMaterial {
             name: mat_name.into(),
             emissive: [1.0, 0.5, 0.2],
+            metallic: 1.0,
             ..MeshMaterial::default()
         }])
     };

@@ -47,6 +47,7 @@ fn emissive_quad_mesh(id: &str) -> MeshAsset {
         // Non-authored: still gets a material-table entry (via emissive), while stylised mode
         // ignores non-authored material entries (R14).
         authored: false,
+        metallic: 1.0,
         ..MeshMaterial::default()
     }])
 }
