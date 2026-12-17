@@ -31,6 +31,9 @@ pub const MESH_MAT_NORMAL_GREEN_DOWN: u32 = 1 << 6;
 pub const MESH_MAT_SAMPLED_EMITTER: u32 = 1 << 7;
 /// 3-bit subsurface class shift in `flags[0]` (bits 8-10).
 pub const MESH_MAT_SUBSURFACE_SHIFT: u32 = 8;
+/// Thin-sheet diffuse transmission ([`MeshMaterial::translucency`] above 0 and no transmission):
+/// cloth, canvas, paper and leaves alike. The name is historical; it is not limited to foliage.
+#[doc(alias = "MESH_MAT_TRANSLUCENT")]
 pub const MESH_MAT_TRANSLUCENT_FOLIAGE: u32 = 1 << 11;
 
 /// Unorm8 transmission factor shift in `flags[1]` (bits 0-7).
@@ -113,7 +116,15 @@ pub struct MeshMaterial {
     pub attenuation_distance: f32,
     /// Linear Beer-Lambert attenuation colour (`KHR_materials_volume`, default `[1.0; 3]`).
     pub attenuation_color: [f32; 3],
-    /// Back-lit foliage translucency factor in `0..=1`.
+    /// Thin-sheet diffuse transmission in `0..=1`, for any thin material: cloth, canvas, paper,
+    /// leaves. It is the share of the light reaching the sheet's far side that leaves its near side
+    /// diffusely, tinted by the base colour. In physical shading this covers the sun, local lights
+    /// and the sky and bounce light the probes hold, and a sheet lit from one side lights what
+    /// is on its other side (the floor inside a sunlit tent). A translucent material also counts as
+    /// a two-sided sheet for the light probes. Not modelled: shadows of the sheet stay opaque
+    /// (no beam or tinted patch behind it), and reflection and bounce rays do not see local lights
+    /// through it. Stylised shading ignores it, and it is ignored when `transmission` is above 0.
+    #[doc(alias = "cloth")]
     pub translucency: f32,
     /// Subsurface scattering class. **Stored and uploaded, not shaded yet**: no shader reads it, so
     /// every class is drawn as an ordinary opaque surface, and the registry warns when a mesh with

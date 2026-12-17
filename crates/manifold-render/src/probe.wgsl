@@ -97,7 +97,9 @@ fn probe_mesh_back_face(inst_idx: u32, tri_idx: u32, d: vec3<f32>) -> bool {
   if (mesh_tri_cutoff(tri) > 0.0) { return false; }
   if ((tri.material & TRI_FLAG_DOUBLE_SIDED) != 0u) { return false; }
   let mid = (tri.material >> TRI_MATERIAL_SHIFT) & TRI_MATERIAL_MASK;
-  if (mid != 0u && mid < MESH_MATERIAL_COUNT && (mesh_materials.m[mid].flags.x & MESH_MAT_DOUBLE_SIDED) != 0u) { return false; }
+  // A double-sided or translucent material is a thin sheet too.
+  if (mid != 0u && mid < MESH_MATERIAL_COUNT
+      && (mesh_materials.m[mid].flags.x & (MESH_MAT_DOUBLE_SIDED | MESH_MAT_TRANSLUCENT_FOLIAGE)) != 0u) { return false; }
   let nf = oct_decode_snorm16(tri.normals.x) + oct_decode_snorm16(tri.normals.y) + oct_decode_snorm16(tri.normals.z);
   if (dot(nf, nf) < 1.0e-12) { return false; }
   return dot(mesh_local_to_cell_n(mesh_insts[inst_idx], nf), d) > 0.0;
@@ -198,13 +200,20 @@ fn fs_probe_trace(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> 
       } else if (job == PROBE_JOB_SUN) {
         let s = sun_root();
         let s_h = vec3<f32>(r_mx * s.x + r_my * s.y, s.z);
-        if ((env.flags.y & 4u) == 0u || s.z <= 0.01 || dot(hit.n, s_h) <= 0.0) {
+        // A hit that faces away from the sun is unlit, unless it is a translucent sheet: its sun
+        // ray then starts on the far side (`shade_secondary` adds the light that comes through).
+        var sun_side = 1.0;
+        if ((env.flags.y & 4u) != 0u && s.z > 0.01 && dot(hit.n, s_h) <= 0.0
+            && hit.surf == SURF_MESH && mesh_tri_translucency(hit.extra) > 0.0) {
+          sun_side = -1.0;
+        }
+        if ((env.flags.y & 4u) == 0u || s.z <= 0.01 || dot(hit.n, s_h) * sun_side <= 0.0) {
           sun_vis = 0.0;
           job = PROBE_JOB_LIGHT;
           continue;
         }
         r_cell = hit.cell;
-        r_o = hit.pos + hit.n * 0.005;
+        r_o = hit.pos + hit.n * (0.005 * sun_side);
         r_d = s_h;
         r_tmax = select(96.0, env.ranges.z, (env.ranges.z > 0.0));
         r_t = 0.0;

@@ -114,6 +114,21 @@ struct SecondarySurface {
   rough: f32,
   emission: vec3<f32>,
   metallic: f32,
+  translucency: f32, // thin-sheet diffuse transmission factor (0 = opaque)
+}
+
+// Thin-sheet diffuse transmission factor (`MeshMaterial::translucency`, 0..1) of mesh triangle
+// `tri_idx`; 0 for a triangle without a translucent material.
+fn mesh_tri_translucency(tri_idx: u32) -> f32 {
+  let mat_id = (mesh_tris[tri_idx].material >> TRI_MATERIAL_SHIFT) & TRI_MATERIAL_MASK;
+  if (mat_id == 0u || mat_id >= MESH_MATERIAL_COUNT) {
+    return 0.0;
+  }
+  let m = mesh_materials.m[mat_id];
+  if ((m.flags.x & MESH_MAT_TRANSLUCENT_FOLIAGE) == 0u) {
+    return 0.0;
+  }
+  return f32((m.flags.y >> MESH_MAT_TRANSLUCENCY_SHIFT) & 0xFFu) / 255.0;
 }
 
 fn scrub_nonfinite_pos(c: vec3<f32>) -> vec3<f32> {
@@ -194,6 +209,7 @@ fn secondary_mesh_surface(hit: PendingHit) -> SecondarySurface {
   var metallic = mesh_tri_metallic(tri);
   let mat_id = (tri.material >> TRI_MATERIAL_SHIFT) & TRI_MATERIAL_MASK;
   var emission: vec3<f32>;
+  var translucency = 0.0;
   if (mat_id != 0u && mat_id < MESH_MATERIAL_COUNT) {
     // A table material replaces the triangle's roughness, metallic and emission, as on primary
     // hits (`shade_mesh_pbr`); its maps are not sampled here.
@@ -201,11 +217,14 @@ fn secondary_mesh_surface(hit: PendingHit) -> SecondarySurface {
     rough = clamp(m.params.x, ROUGH_MIN, 1.0);
     metallic = clamp(m.params.y, 0.0, 1.0);
     emission = max(m.emissive.rgb, vec3<f32>(0.0)) * STYL_TO_NITS;
+    if ((m.flags.x & MESH_MAT_TRANSLUCENT_FOLIAGE) != 0u) {
+      translucency = f32((m.flags.y >> MESH_MAT_TRANSLUCENCY_SHIFT) & 0xFFu) / 255.0;
+    }
   } else {
     let emit_s = (f32((tri.rough_emit >> 16u) & 0xFFFFu) / 65535.0) * 4.0;
     emission = base * (emit_s * 1.35 * STYL_TO_NITS);
   }
-  return SecondarySurface(base, rough, emission, metallic);
+  return SecondarySurface(base, rough, emission, metallic, translucency);
 }
 
 struct GlassShadowStep {
@@ -341,11 +360,11 @@ fn shade_secondary(hit: PendingHit, light: LocalLightSample, light_vis: f32, exc
   if (hit.surf == SURF_MESH) {
     surf = secondary_mesh_surface(hit);
   } else if (hit.surf == SURF_SPRITE) {
-    surf = SecondarySurface(vec3<f32>(SECONDARY_SPRITE_ALBEDO), 0.9, vec3<f32>(0.0), 0.0);
+    surf = SecondarySurface(vec3<f32>(SECONDARY_SPRITE_ALBEDO), 0.9, vec3<f32>(0.0), 0.0, 0.0);
   } else {
     let sample_level = select(cone, -1.0, (hit.mirrored & PENDING_FLAG_DIFFUSE_GI) != 0u);
     let ss = cell_surface_sample(hit.cell, hit.surf, hit.pos, hit.n, hit.index, sample_level);
-    surf = SecondarySurface(ss.albedo, ss.rough, ss.emission, ss.metallic);
+    surf = SecondarySurface(ss.albedo, ss.rough, ss.emission, ss.metallic, 0.0);
   }
 
   let n_f = select(hit.n, -hit.n, dot(hit.n, hit.dir) > 0.0);
@@ -353,9 +372,20 @@ fn shade_secondary(hit: PendingHit, light: LocalLightSample, light_vis: f32, exc
   let rho = surf.base * diffuse_factor(f0, surf.metallic) + f0 * surf.metallic;
 
   var irr = secondary_probe_irradiance(hit.cell, hit.pos, n_f);
+  // Light arriving on the far side of a translucent sheet (cloth, canvas, leaves): bounce and sky
+  // light from the probes there, and the sun when it is behind the sheet (`sun_vis` was then
+  // traced from the far side). It leaves this side diffusely, scaled by the sheet's factor.
+  var irr_back = vec3<f32>(0.0);
+  if (surf.translucency > 0.0) {
+    irr_back = secondary_probe_irradiance(hit.cell, hit.pos, -n_f);
+  }
   if (sun_enabled() && hit.sun_vis > 0.0) {
     let s_dir = dir_root_to_chart(sun_root(), chart.y, chart.x != 0u);
-    irr = irr + sun_irradiance_rgb(env.sun_radiance) * (max(dot(n_f, s_dir), 0.0) * hit.sun_vis);
+    let ndl_sun = dot(n_f, s_dir);
+    irr = irr + sun_irradiance_rgb(env.sun_radiance) * (max(ndl_sun, 0.0) * hit.sun_vis);
+    if (surf.translucency > 0.0) {
+      irr_back = irr_back + sun_irradiance_rgb(env.sun_radiance) * (max(-ndl_sun, 0.0) * hit.sun_vis);
+    }
   }
   if (light.valid && light_vis > 0.0) {
     let lv = light.pos - hit.pos;
@@ -367,6 +397,9 @@ fn shade_secondary(hit: PendingHit, light: LocalLightSample, light_vis: f32, exc
   }
 
   var rad = rho * (irr / PI);
+  if (surf.translucency > 0.0) {
+    rad = rad + surf.base * (irr_back * (surf.translucency / PI));
+  }
   if (surf.emission.x > 0.0 || surf.emission.y > 0.0 || surf.emission.z > 0.0) {
     if (!exclude_emitters || !hit_is_sampled_emitter(hit)) {
       rad = rad + surf.emission;
