@@ -2,9 +2,11 @@
 //! cell that holds many of them, so a ray through such a cell tests the instances near its path
 //! instead of the cell's whole list.
 //!
-//! The tree is built on the CPU every frame over the instances' cell-chart AABBs
-//! (`GpuMeshInst::cell_aabb_min` / `cell_aabb_max`), which reorders the instances of the cell
-//! into leaf order, and is stored as extra rows of the cell-run table texture
+//! The tree is built on the CPU over the instances' cell-chart AABBs
+//! (`GpuMeshInst::cell_aabb_min` / `cell_aabb_max`) and kept per cell while those boxes stay the
+//! same (its indices are relative to the cell's run, so it stays valid when other cells gain or
+//! lose instances); every frame it reorders the instances of the cell into leaf order, and is
+//! stored as extra rows of the cell-run table texture
 //! (`cell_runs`, `t_cell_runs`): two `Rgba32Uint` texels per node with the meaning of
 //! `GpuBvhNode` (`[min.xyz bits, leaf_info]`, `[max.xyz bits, miss_skip]`). The walks traverse
 //! it stacklessly with skip pointers, like a mesh BVH (`cell_tlas_step` in `march.wgsl`).
@@ -42,33 +44,81 @@ struct Item {
     src: u32,
 }
 
-/// Builder state kept across frames: the trees of the last frame are reused while the instance
-/// boxes they were built from have not changed (a static scene pays for the build once).
+/// One cell's tree in a [`TreeStore`].
+#[derive(Clone, Copy)]
+struct TreeSpan {
+    cell: u32,
+    /// The tree's instances are `perm[inst..inst + n]` and their boxes `keys[6 * inst..6 * (inst + n)]`.
+    inst: usize,
+    n: usize,
+    /// The tree's nodes are `nodes[node..node + node_len]`.
+    node: usize,
+    node_len: usize,
+}
+
+/// Trees with indices relative to themselves, so they stay valid wherever their cell's run sits
+/// in a later frame's list: a leaf's `leaf_info` counts from the run's first non-view-model
+/// instance and `miss_skip` from the tree's root.
+#[derive(Default)]
+struct TreeStore {
+    /// Sorted by cell.
+    trees: Vec<TreeSpan>,
+    /// Six AABB words per instance (min, then max), in the run's order before reordering.
+    keys: Vec<u32>,
+    /// For each instance: its offset in the run before reordering, in leaf order.
+    perm: Vec<u32>,
+    nodes: Vec<TlasNode>,
+}
+
+impl TreeStore {
+    fn clear(&mut self) {
+        self.trees.clear();
+        self.keys.clear();
+        self.perm.clear();
+        self.nodes.clear();
+    }
+}
+
+/// Builder state kept across frames. Each cell's tree is reused while the boxes of that cell's
+/// instances have not changed (a static scene pays for the build once, and a moving instance
+/// rebuilds only its own cell's tree); where the run sits in the frame's list does not matter.
 #[derive(Default)]
 pub(crate) struct CellTlas {
     disabled: bool,
-    /// `[cell, count]` then six AABB words per instance, for every run with a tree, in order.
-    key: Vec<u32>,
-    key_scratch: Vec<u32>,
-    /// For each instance of each tree run, in order: its offset in the run before reordering.
-    perm: Vec<u32>,
+    /// The trees of the last frame, and the ones being assembled for this frame.
+    cache: TreeStore,
+    next: TreeStore,
+    /// This frame's trees with absolute indices (instances in the sorted list, nodes in `nodes`).
     nodes: Vec<TlasNode>,
     /// `(cell, root node index)` of each tree.
     roots: Vec<(u32, u32)>,
     items: Vec<Item>,
+    build_scratch: Vec<TlasNode>,
     /// `(first, end)` of this frame's tree runs in the sorted list.
     runs: Vec<(usize, usize)>,
     inst_scratch: Vec<GpuMeshInst>,
     order_scratch: Vec<usize>,
-    /// Frames whose trees were rebuilt / reused (for tests and tuning).
+    /// Frames in which some tree was rebuilt / frames whose trees were all reused (for tests and
+    /// tuning).
     pub(crate) builds: u64,
     pub(crate) reuses: u64,
+    /// Trees built / reused, counted per cell.
+    pub(crate) trees_built: u64,
+    pub(crate) trees_reused: u64,
+}
+
+/// Whether the boxes of `run` are the six words per instance of `key`.
+fn same_boxes(run: &[GpuMeshInst], key: &[u32]) -> bool {
+    key.len() == run.len() * 6
+        && run.iter().zip(key.as_chunks::<6>().0).all(|(inst, k)| {
+            inst.cell_aabb_min.iter().chain(&inst.cell_aabb_max).zip(k).all(|(v, &bits)| v.to_bits() == bits)
+        })
 }
 
 impl CellTlas {
     pub(crate) fn set_enabled(&mut self, on: bool) {
         self.disabled = !on;
-        self.key.clear();
+        self.cache.clear();
     }
 
     pub(crate) fn nodes(&self) -> &[TlasNode] {
@@ -85,17 +135,15 @@ impl CellTlas {
     /// than [`TLAS_MIN_RUN`] such instances, or with a non-finite box, are left alone.
     pub(crate) fn build(&mut self, sorted: &mut [GpuMeshInst], order: &mut [usize]) {
         debug_assert_eq!(sorted.len(), order.len());
+        self.nodes.clear();
+        self.roots.clear();
         if self.disabled {
-            self.nodes.clear();
-            self.roots.clear();
-            self.perm.clear();
-            self.key.clear();
+            self.cache.clear();
             return;
         }
-        // 1. The runs that get a tree, and the key of what they are built from.
+        // 1. The runs that get a tree.
         let mut runs = std::mem::take(&mut self.runs);
         runs.clear();
-        self.key_scratch.clear();
         let mut i = 0usize;
         while i < sorted.len() {
             let cell = sorted[i].cell;
@@ -114,54 +162,89 @@ impl CellTlas {
             };
             if run.len() >= TLAS_MIN_RUN && run.iter().all(finite) {
                 runs.push((first, end));
-                self.key_scratch.extend([cell, run.len() as u32]);
-                for inst in run {
-                    self.key_scratch.extend(inst.cell_aabb_min.map(f32::to_bits));
-                    self.key_scratch.extend(inst.cell_aabb_max.map(f32::to_bits));
-                }
             }
             i = end;
         }
 
-        // 2. Same boxes as last frame: the same trees and the same reordering apply.
-        let reuse = !self.key.is_empty() && self.key == self.key_scratch;
-        if reuse {
-            self.reuses += 1;
-        } else {
-            self.builds += u64::from(!runs.is_empty());
-            self.nodes.clear();
-            self.roots.clear();
-            self.perm.clear();
-            for &(first, end) in &runs {
-                let run = &sorted[first..end];
+        // 2. Per cell: last frame's tree when that cell's boxes are the same, else a new one.
+        //    Both lists are sorted by cell, so one pass pairs them.
+        self.next.clear();
+        let (mut built, mut reused) = (0u64, 0u64);
+        let mut cursor = 0usize;
+        for &(first, end) in &runs {
+            let run = &sorted[first..end];
+            let cell = run[0].cell;
+            while cursor < self.cache.trees.len() && self.cache.trees[cursor].cell < cell {
+                cursor += 1;
+            }
+            let cached = self.cache.trees.get(cursor).copied().filter(|t| {
+                t.cell == cell && t.n == run.len() && same_boxes(run, &self.cache.keys[6 * t.inst..6 * (t.inst + t.n)])
+            });
+            let span =
+                TreeSpan { cell, inst: self.next.perm.len(), n: run.len(), node: self.next.nodes.len(), node_len: 0 };
+            let node_len = if let Some(t) = cached {
+                reused += 1;
+                self.next.keys.extend_from_slice(&self.cache.keys[6 * t.inst..6 * (t.inst + t.n)]);
+                self.next.perm.extend_from_slice(&self.cache.perm[t.inst..t.inst + t.n]);
+                self.next.nodes.extend_from_slice(&self.cache.nodes[t.node..t.node + t.node_len]);
+                t.node_len
+            } else {
+                built += 1;
+                for inst in run {
+                    self.next.keys.extend(inst.cell_aabb_min.map(f32::to_bits));
+                    self.next.keys.extend(inst.cell_aabb_max.map(f32::to_bits));
+                }
                 self.items.clear();
                 self.items.extend(run.iter().enumerate().map(|(k, inst)| Item {
                     centroid: [0, 1, 2].map(|a| 0.5 * (inst.cell_aabb_min[a] + inst.cell_aabb_max[a])),
                     src: k as u32,
                 }));
-                let root = self.nodes.len();
-                let perm_base = self.perm.len();
-                self.perm.resize(perm_base + run.len(), 0);
+                self.next.perm.resize(span.inst + run.len(), 0);
+                self.build_scratch.clear();
                 let mut out = 0usize;
-                build_node(&mut self.items, run, first as u32, &mut out, &mut self.perm[perm_base..], &mut self.nodes);
-                // Skip pointers past this tree's last node mean "done", not "the next cell's tree".
-                let tree_end = self.nodes.len() as u32;
-                for node in &mut self.nodes[root..] {
+                build_node(&mut self.items, run, &mut out, &mut self.next.perm[span.inst..], &mut self.build_scratch);
+                // Skip pointers past the tree's last node mean "done".
+                let tree_end = self.build_scratch.len() as u32;
+                for node in &mut self.build_scratch {
                     if node.miss_skip >= tree_end {
                         node.miss_skip = TLAS_NONE;
                     }
                 }
-                self.roots.push((run[0].cell, root as u32));
-            }
-            std::mem::swap(&mut self.key, &mut self.key_scratch);
+                self.next.nodes.extend_from_slice(&self.build_scratch);
+                self.build_scratch.len()
+            };
+            self.next.trees.push(TreeSpan { node_len, ..span });
+        }
+        std::mem::swap(&mut self.cache, &mut self.next);
+        self.trees_built += built;
+        self.trees_reused += reused;
+        if built > 0 {
+            self.builds += 1;
+        } else if reused > 0 {
+            self.reuses += 1;
         }
 
-        // 3. Reorder the instances (and `order`) of every tree run into leaf order.
-        let mut perm_at = 0usize;
-        for &(first, end) in &runs {
-            let n = end - first;
-            let perm = &self.perm[perm_at..perm_at + n];
-            perm_at += n;
+        // 3. This frame's absolute indices: leaves name instances where their run sits now.
+        for (t, &(first, _)) in self.cache.trees.iter().zip(&runs) {
+            let root = self.nodes.len() as u32;
+            self.roots.push((t.cell, root));
+            self.nodes.extend(self.cache.nodes[t.node..t.node + t.node_len].iter().map(|n| {
+                let count = n.leaf_info >> 24;
+                TlasNode {
+                    leaf_info: if count == 0 {
+                        0
+                    } else {
+                        (count << 24) | (first as u32 + (n.leaf_info & 0x00FF_FFFF))
+                    },
+                    miss_skip: if n.miss_skip == TLAS_NONE { TLAS_NONE } else { root + n.miss_skip },
+                    ..*n
+                }
+            }));
+        }
+
+        // 4. Reorder the instances (and `order`) of every tree run into leaf order.
+        for (t, &(first, end)) in self.cache.trees.iter().zip(&runs) {
+            let perm = &self.cache.perm[t.inst..t.inst + t.n];
             self.inst_scratch.clear();
             self.inst_scratch.extend_from_slice(&sorted[first..end]);
             self.order_scratch.clear();
@@ -177,15 +260,9 @@ impl CellTlas {
 
 /// Emit the subtree over `items` in pre-order and return nothing: `nodes` gets the nodes (a
 /// node's `miss_skip` is the index after its subtree), `perm[*out..]` the source offsets of the
-/// instances in leaf order, and leaves name their instances at `run_first + position`.
-fn build_node(
-    items: &mut [Item],
-    run: &[GpuMeshInst],
-    run_first: u32,
-    out: &mut usize,
-    perm: &mut [u32],
-    nodes: &mut Vec<TlasNode>,
-) {
+/// instances in leaf order, and leaves name their instances by their position in leaf order
+/// (relative to the run; [`CellTlas::build`] adds where the run sits).
+fn build_node(items: &mut [Item], run: &[GpuMeshInst], out: &mut usize, perm: &mut [u32], nodes: &mut Vec<TlasNode>) {
     let index = nodes.len();
     let mut lo = [f32::INFINITY; 3];
     let mut hi = [f32::NEG_INFINITY; 3];
@@ -206,7 +283,7 @@ fn build_node(
         // Leaf: keep the instances in their original order (stable, so equal hits resolve the
         // same way every frame).
         items.sort_unstable_by_key(|it| it.src);
-        nodes[index].leaf_info = ((items.len() as u32) << 24) | (run_first + *out as u32);
+        nodes[index].leaf_info = ((items.len() as u32) << 24) | *out as u32;
         for it in items.iter() {
             perm[*out] = it.src;
             *out += 1;
@@ -232,8 +309,8 @@ fn build_node(
         let mid = items.len() / 2;
         items.select_nth_unstable_by(mid, |a, b| a.centroid[axis].total_cmp(&b.centroid[axis]).then(a.src.cmp(&b.src)));
         let (left, right) = items.split_at_mut(mid);
-        build_node(left, run, run_first, out, perm, nodes);
-        build_node(right, run, run_first, out, perm, nodes);
+        build_node(left, run, out, perm, nodes);
+        build_node(right, run, out, perm, nodes);
     }
     nodes[index].miss_skip = nodes.len() as u32;
 }
@@ -433,6 +510,96 @@ mod tests {
         let mut small = plain.clone();
         assert!(!append_cell_tlas(&mut small, &tlas, 400, 2));
         assert_eq!(small, plain);
+    }
+
+    /// Every instance index the leaves of `cell`'s tree hand out, sorted.
+    fn handed_out(tlas: &CellTlas, cell: u32) -> Vec<u32> {
+        let mut all = leaves_under(tlas, cell, |_| true);
+        all.sort_unstable();
+        all
+    }
+
+    /// `(first, end)` of `cell`'s non-view-model instances in `frame`.
+    fn run_of(frame: &[GpuMeshInst], cell: u32) -> (u32, u32) {
+        let first = frame.iter().position(|i| i.cell == cell && i.meta[2] & INST_FLAG_VIEWMODEL == 0).unwrap();
+        let end = frame.iter().rposition(|i| i.cell == cell).unwrap() + 1;
+        (first as u32, end as u32)
+    }
+
+    /// A reused tree must hand out the instances where they sit this frame: an earlier cell that
+    /// gains or loses instances (or view models joining the head of the tree's own cell) moves
+    /// the tree's run without changing any of its boxes.
+    #[test]
+    fn reused_trees_follow_their_run_when_it_moves() {
+        let mut rng = Rng::new(0x125_F1A7);
+        let tufts = scatter(&mut rng, 1, 20, 100);
+        let others = scatter(&mut rng, 4, 30, 500);
+        let small = scatter(&mut rng, 0, 8, 0);
+        let mut tlas = CellTlas::default();
+        // (instances in cell 0, view models at the head of cell 1)
+        for (step, &(n0, vms)) in [(5usize, 0u32), (4, 0), (6, 0), (6, 2), (0, 1), (5, 0)].iter().enumerate() {
+            let mut frame: Vec<GpuMeshInst> = small[..n0].to_vec();
+            for k in 0..vms {
+                let mut vm = inst(1, [0.4, 0.4, 0.4], 0.1, 900 + k);
+                vm.meta[2] = INST_FLAG_VIEWMODEL;
+                frame.push(vm);
+            }
+            frame.extend_from_slice(&tufts);
+            frame.extend_from_slice(&others);
+            let before = frame.clone();
+            let mut order: Vec<usize> = (0..frame.len()).collect();
+            tlas.build(&mut frame, &mut order);
+            for (k, i) in frame.iter().enumerate() {
+                assert_eq!(*i, before[order[k]], "step {step}: order follows the instances");
+            }
+            for cell in [1u32, 4] {
+                let (first, end) = run_of(&frame, cell);
+                assert_eq!(
+                    handed_out(&tlas, cell),
+                    (first..end).collect::<Vec<_>>(),
+                    "step {step}: cell {cell}'s leaves must hand out its current run [{first}, {end})"
+                );
+            }
+        }
+        // The boxes never changed: built once, then reused every frame.
+        assert_eq!((tlas.builds, tlas.reuses), (1, 5));
+    }
+
+    /// Trees are kept per cell: a box moving in one crowded cell rebuilds that cell's tree only.
+    #[test]
+    fn a_change_in_one_cell_rebuilds_only_its_tree() {
+        let mut rng = Rng::new(0x125_CE11);
+        let a = scatter(&mut rng, 2, 40, 0);
+        let b = scatter(&mut rng, 7, 40, 100);
+        let c = scatter(&mut rng, 9, 40, 200);
+        let mut tlas = CellTlas::default();
+        let build = |tlas: &mut CellTlas, cells: &[&[GpuMeshInst]]| {
+            let mut frame: Vec<GpuMeshInst> = cells.concat();
+            let mut order: Vec<usize> = (0..frame.len()).collect();
+            tlas.build(&mut frame, &mut order);
+            frame
+        };
+        let f0 = build(&mut tlas, &[&a, &b, &c]);
+        assert_eq!((tlas.trees_built, tlas.trees_reused), (3, 0));
+        let mut b2 = b.clone();
+        b2[3].cell_aabb_min[1] += 0.1;
+        b2[3].cell_aabb_max[1] += 0.1;
+        let f1 = build(&mut tlas, &[&a, &b2, &c]);
+        assert_eq!((tlas.trees_built, tlas.trees_reused), (4, 2), "only cell 7's tree is rebuilt");
+        assert_eq!((tlas.builds, tlas.reuses), (2, 0));
+        assert_eq!(&f1[..40], &f0[..40], "cell 2 keeps its leaf order");
+        assert_eq!(&f1[80..], &f0[80..], "cell 9 keeps its leaf order");
+        for cell in [2u32, 7, 9] {
+            let (first, end) = run_of(&f1, cell);
+            assert_eq!(handed_out(&tlas, cell), (first..end).collect::<Vec<_>>(), "cell {cell}");
+        }
+        // A cell dropping below the threshold loses its tree; the others stay reused.
+        let f2 = build(&mut tlas, &[&a, &b2[..5], &c]);
+        assert_eq!(tlas.roots().iter().map(|r| r.0).collect::<Vec<_>>(), vec![2, 9]);
+        assert_eq!((tlas.trees_built, tlas.trees_reused), (4, 4));
+        assert_eq!(&f2[40..45], &b2[..5], "the small run is left alone");
+        let (first, end) = run_of(&f2, 9);
+        assert_eq!(handed_out(&tlas, 9), (first..end).collect::<Vec<_>>());
     }
 
     #[test]
