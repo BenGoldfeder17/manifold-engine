@@ -397,165 +397,67 @@ fn a_frame(sign: f32, gap: f32) -> Vec<Tri> {
     out
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Got {
-    None,
-    Sphere,
-    Other(usize),
-}
-
-fn lights_of(name: &str, tris: &[Tri]) -> Got {
-    let world = test_world();
-    let frame = frame_for(tri_mesh(name, tris), &world);
-    match frame.emissive_lights.as_slice() {
-        [] => Got::None,
-        [l] if l.shape == EmissiveLightShape::Sphere => Got::Sphere,
-        ls => Got::Other(ls.len()),
+/// Three double-sided triangular cards leaning from a triangle of circumradius 0.2 on the ground
+/// to an apex at height 0.45 (a teepee). `welded`: neighbouring cards share their edges to the
+/// apex; otherwise each card is shrunk by 5 % toward its own centre. `sign` -1 faces in.
+fn teepee(sign: f32, welded: bool) -> Vec<Tri> {
+    let corner = |k: usize| {
+        let a = TAU * k as f32 / 3.0;
+        [0.2 * a.cos(), 0.2 * a.sin(), 0.0]
+    };
+    let apex = [0.0, 0.0, 0.45];
+    let mut out = Vec::new();
+    for k in 0..3 {
+        let mut p = [corner(k), corner((k + 1) % 3), apex];
+        let mid = [0, 1, 2].map(|c| (p[0][c] + p[1][c] + p[2][c]) / 3.0);
+        if !welded {
+            p = p.map(|q| lerp(mid, q, 0.95));
+        }
+        out.push(tri(p, [sign * mid[0], sign * mid[1], 0.0], true, 1.0));
     }
+    out
 }
 
-/// Every shape of the review table: (name, triangles, expected, equals the hollow vote alone).
-fn shape_table() -> Vec<(String, Vec<Tri>, Got, bool)> {
-    use Got::{None as Unlit, Sphere};
-    let all = |_: usize, _: f32, _: [f32; 3]| true;
-    let open_top = |axis: usize, side: f32, _: [f32; 3]| !(axis == 2 && side > 0.0);
-    let out1 = [1.0f32; 6];
-    let in1 = [-1.0f32; 6];
-    let half = [1.0, -1.0, -1.0, 1.0, 1.0, -1.0];
-    let c = [0.0, 0.0, 0.2];
-    let uv = (16usize, 10usize);
-    let mut rows: Vec<(String, Vec<Tri>, Got, bool)> = vec![
-        // Abstain through the centroid, as before.
-        ("crossed cards".into(), crossed_card_tris(), Sphere, true),
-        // The ember quad was the only voter, facing the centroid: unlit before. It blocks one plane.
-        ("crossed cards + ember quad up".into(), [crossed_card_tris(), ember(true, false)].concat(), Sphere, false),
-        ("crossed cards + ember quad down".into(), [crossed_card_tris(), ember(false, false)].concat(), Sphere, true),
-        // A double-sided ember quad is a free-standing card: abstains.
-        (
-            "crossed cards + double-sided ember quad up".into(),
-            [crossed_card_tris(), ember(true, true)].concat(),
-            Sphere,
-            false,
-        ),
-        // Separate cards abstain: lit in both windings (inward was unlit before).
-        ("ring of 3 separate cards, inward".into(), ring(-1.0, false), Sphere, false),
-        ("ring of 3 separate cards, outward".into(), ring(1.0, false), Sphere, true),
-        // Welded cards are a folded surface and vote by winding, as before.
-        ("ring of 3 welded cards, inward".into(), ring(-1.0, true), Unlit, true),
-        ("ring of 3 welded cards, outward".into(), ring(1.0, true), Sphere, true),
-        ("A-frame of 2 separate cards, inward".into(), a_frame(-1.0, 0.02), Sphere, false),
-        ("A-frame of 2 separate cards, outward".into(), a_frame(1.0, 0.02), Sphere, true),
-        // Cards that share their top edge are one folded surface: they vote, as before.
-        ("A-frame of 2 cards sharing the top edge, inward".into(), a_frame(-1.0, 0.0), Unlit, true),
-        ("A-frame of 2 cards sharing the top edge, outward".into(), a_frame(1.0, 0.0), Sphere, true),
-        // Closed double-sided shells vote by winding, as before (the furnace is the inward box).
-        ("closed double-sided box, outward".into(), grid_box(0.15, 1, out1, true, &all), Sphere, true),
-        ("closed double-sided box, inward".into(), grid_box(0.15, 1, in1, true, &all), Unlit, true),
-        ("closed double-sided box, half flipped".into(), grid_box(0.15, 1, half, true, &all), Sphere, true),
-        ("closed double-sided UV sphere, outward".into(), sphere(c, 0.15, uv, &|_, _| 1.0, true, 1.0, 0), Sphere, true),
-        ("closed double-sided UV sphere, inward".into(), sphere(c, 0.15, uv, &|_, _| -1.0, true, 1.0, 0), Unlit, true),
-        (
-            "closed double-sided UV sphere, checkerboard flipped".into(),
-            sphere(c, 0.15, uv, &|i, j| if (i + j) % 2 == 0 { 1.0 } else { -1.0 }, true, 1.0, 0),
-            Sphere,
-            true,
-        ),
-        ("closed single-sided box, inward".into(), grid_box(0.15, 1, in1, false, &all), Unlit, true),
-        ("closed single-sided box, outward".into(), grid_box(0.15, 1, out1, false, &all), Sphere, true),
-        // Lamp: a single-sided shade glowing inward around a brighter bulb.
-        (
-            "single-sided inward shade + bright bulb".into(),
-            [
-                shade(c, 0.15, 0.125, 24, -1.0, false),
-                sphere(c, 0.03, (8, 6), &|_, _| 1.0, false, 20.0, 0),
-            ]
-            .concat(),
-            Sphere,
-            true,
-        ),
-        // A dome: a double-sided inward sphere with its top two rings open.
-        ("double-sided inward dome, top open".into(), sphere(c, 0.15, uv, &|_, _| -1.0, true, 1.0, 2), Unlit, true),
-        ("five-sided open box, single-sided inward".into(), grid_box(0.15, 1, in1, false, &open_top), Unlit, true),
-        ("five-sided open box, single-sided outward".into(), grid_box(0.15, 1, out1, false, &open_top), Sphere, true),
-        ("five-sided open box, double-sided inward".into(), grid_box(0.15, 1, in1, true, &open_top), Unlit, true),
-        ("five-sided open box, double-sided outward".into(), grid_box(0.15, 1, out1, true, &open_top), Sphere, true),
-        // The reviewer's V of two single-sided triangles glowing toward each other: they block more
-        // than half of the directions from their centroid, so they stay unlit, as before.
-        (
-            "V of two inward single-sided triangles".into(),
-            vec![
-                tri([[0.0, 0.0, 0.0], [0.2, 0.0, 0.0], [0.0, 0.0, 0.3]], [0.0, 1.0, 0.0], false, 1.0),
-                tri([[0.0, 0.0, 0.0], [0.0, 0.2, 0.0], [0.0, 0.0, 0.3]], [1.0, 0.0, 0.0], false, 1.0),
-            ],
-            Unlit,
-            true,
-        ),
-    ];
-    // Thick (solidified) shells: outer sphere outward, inner sphere inward, one material.
-    for ds in [false, true] {
-        for k in [0.95f32, 0.9, 0.8] {
-            let t = [
-                sphere(c, 0.15, uv, &|_, _| 1.0, ds, 1.0, 0),
-                sphere(c, 0.15 * k, uv, &|_, _| -1.0, ds, 1.0, 0),
-            ]
-            .concat();
-            rows.push((format!("thick shell inner/outer {k}, double-sided {ds}"), t, Sphere, true));
+/// `tris` scaled by `s` about the origin (the ground point under the shape).
+fn scaled(tris: Vec<Tri>, s: f32) -> Vec<Tri> {
+    tris.into_iter().map(|t| Tri { p: t.p.map(|q| q.map(|c| c * s)), ..t }).collect()
+}
+
+/// The reviewer's box `[-h, h]^2 x [0, 2h]` with face `f` subdivided `ns[f] x ns[f]`, every face
+/// shrunk to its central `keep` share (panels with dark trim between them) and shifted by
+/// `off[f]`; faces in `skip` are left out. `sign` -1 winds inward.
+fn panel_box(h: f32, ns: [usize; 6], keep: f32, off: [[f32; 3]; 6], sign: f32, ds: bool, skip: &[usize]) -> Vec<Tri> {
+    let mut out = Vec::new();
+    for axis in 0..3 {
+        for (k, side) in [-h, h].into_iter().enumerate() {
+            let f = axis * 2 + k;
+            if skip.contains(&f) {
+                continue;
+            }
+            let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+            let n = ns[f];
+            let at = |a: f32, bb: f32| {
+                let mut p = [0.0f32; 3];
+                p[axis] = side;
+                p[u] = a * keep;
+                p[v] = bb * keep;
+                p[2] += h;
+                [p[0] + off[f][0], p[1] + off[f][1], p[2] + off[f][2]]
+            };
+            let mut nrm = [0.0f32; 3];
+            nrm[axis] = sign * side.signum();
+            for i in 0..n {
+                for j in 0..n {
+                    let a0 = -h + 2.0 * h * i as f32 / n as f32;
+                    let a1 = -h + 2.0 * h * (i + 1) as f32 / n as f32;
+                    let b0 = -h + 2.0 * h * j as f32 / n as f32;
+                    let b1 = -h + 2.0 * h * (j + 1) as f32 / n as f32;
+                    out.extend(quad([at(a0, b0), at(a1, b0), at(a1, b1), at(a0, b1)], nrm, ds, 1.0));
+                }
+            }
         }
     }
-    // R30b-style lining (a 1-cell box, 20 x 20 quads a face), double-sided and wound inward,
-    // with a centred door in the +x wall (share of the surface) or a larger opening.
-    for (pct, half_w) in [(1.0f32, 0.12f32), (2.0, 0.17)] {
-        let door = move |axis: usize, side: f32, p: [f32; 3]| {
-            !(axis == 0 && side > 0.0 && p[1].abs() < half_w && p[2].abs() < half_w)
-        };
-        rows.push((
-            format!("double-sided inward lining, door {pct} %"),
-            grid_box(0.5, 20, in1, true, &door),
-            Unlit,
-            true,
-        ));
-    }
-    for (pct, cut) in [(20, 0.45f32), (45, 0.075)] {
-        let opening = move |axis: usize, side: f32, p: [f32; 3]| !((axis == 0 && side > 0.0) || p[0] > cut);
-        rows.push((
-            format!("double-sided inward lining, opening {pct} %"),
-            grid_box(0.5, 20, in1, true, &opening),
-            Unlit,
-            true,
-        ));
-    }
-    // The reviewer's two single-sided cards leaning together, glowing on their inner faces.
-    for h in [0.3f32, 0.45, 0.6, 0.8] {
-        let mut t = quad(
-            [[-0.2, -0.15, 0.0], [-0.2, 0.15, 0.0], [0.0, 0.15, h], [0.0, -0.15, h]],
-            [1.0, 0.0, -0.3],
-            false,
-            1.0,
-        );
-        t.extend(quad(
-            [[0.0, -0.15, h], [0.0, 0.15, h], [0.2, 0.15, 0.0], [0.2, -0.15, 0.0]],
-            [-1.0, 0.0, -0.3],
-            false,
-            1.0,
-        ));
-        rows.push((format!("two single-sided leaning cards, inward, height {h}"), t, Unlit, true));
-    }
-    // Found by running the reviewer's shapes: the vote calls these hollow, but the faces voting
-    // inward block less than half of the directions, so they now get a light (unlit before).
-    // The same tall pair, double-sided and sharing its top edge: its steepest triangles lie nearly
-    // through the centroid and abstain, so only part of it votes and blocks.
-    let mut t =
-        quad([[-0.2, -0.15, 0.0], [-0.2, 0.15, 0.0], [0.0, 0.15, 0.8], [0.0, -0.15, 0.8]], [1.0, 0.0, -0.3], true, 1.0);
-    t.extend(quad(
-        [[0.0, -0.15, 0.8], [0.0, 0.15, 0.8], [0.2, 0.15, 0.0], [0.2, -0.15, 0.0]],
-        [-1.0, 0.0, -0.3],
-        true,
-        1.0,
-    ));
-    rows.push(("two double-sided leaning cards sharing the top edge, inward, height 0.8".into(), t, Sphere, false));
-    // A double-sided torus wound into its tube, seen from the centroid in its hole.
-    rows.push(("double-sided torus R 0.1 a 0.05, wound inward".into(), torus(0.1, 0.05, -1.0), Sphere, false));
-    rows
+    out
 }
 
 /// A double-sided torus (32 x 16 quads) around the z axis at height 0.3; `sign` -1 winds every
@@ -582,17 +484,384 @@ fn torus(major: f32, minor: f32, sign: f32) -> Vec<Tri> {
     out
 }
 
-/// Each shape of the review table gets the expected light. Rows marked "as before" are decided by
-/// the hollow vote alone and give the same result as the code before the repairs (checked once by
-/// running this table against that code); the others are the repairs' intended changes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Got {
+    None,
+    Sphere,
+    Other(usize),
+}
+
+fn lights_of(name: &str, tris: &[Tri]) -> Got {
+    let world = test_world();
+    let frame = frame_for(tri_mesh(name, tris), &world);
+    match frame.emissive_lights.as_slice() {
+        [] => Got::None,
+        [l] if l.shape == EmissiveLightShape::Sphere => Got::Sphere,
+        ls => Got::Other(ls.len()),
+    }
+}
+
+/// The size below which an emitter cannot contain a viewer: the radius of the smallest sphere
+/// around the default standing character's collision cylinder (see `emissive_room_min_radius`).
+fn room_min_radius() -> f32 {
+    use manifold_core::consts::{BODY_H, BODY_R};
+    (BODY_R * BODY_R + 0.25 * BODY_H * BODY_H).sqrt()
+}
+
+/// Circumscribing radius around the flux centroid, as the fit computes it (flux = brightness x
+/// area x sides; every row uses one colour).
+fn circumscribing_radius(tris: &[Tri]) -> f32 {
+    let (mut sum, mut wsum) = ([0.0f64; 3], 0.0f64);
+    for t in tris {
+        let area = 0.5
+            * f64::from(
+                dot(cross(sub(t.p[1], t.p[0]), sub(t.p[2], t.p[0])), cross(sub(t.p[1], t.p[0]), sub(t.p[2], t.p[0])))
+                    .sqrt(),
+            );
+        let w = f64::from(t.b) * area * if t.ds { 2.0 } else { 1.0 };
+        for c in 0..3 {
+            sum[c] += w * f64::from(t.p[0][c] + t.p[1][c] + t.p[2][c]) / 3.0;
+        }
+        wsum += w;
+    }
+    let cen = sum.map(|s| (s / wsum) as f32);
+    tris.iter().flat_map(|t| t.p).map(|p| dot(sub(p, cen), sub(p, cen)).sqrt()).fold(0.0, f32::max)
+}
+
+/// Which side of [`room_min_radius`] a row's emitter is on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Size {
+    /// Too small to contain a viewer: double-sided triangles do not vote.
+    Small,
+    /// Room-sized: decided as before the repairs, apart from the enclosure check.
+    Room,
+}
+
+struct Row {
+    name: String,
+    tris: Vec<Tri>,
+    size: Size,
+    want: Got,
+    /// The result equals the one before the repairs (9ae7320), checked once against that code.
+    as_before: bool,
+}
+
+fn row(name: impl Into<String>, tris: Vec<Tri>, size: Size, want: Got, as_before: bool) -> Row {
+    Row { name: name.into(), tris, size, want, as_before }
+}
+
+/// Every shape of the review tables.
+fn shape_table() -> Vec<Row> {
+    use Got::{None as Unlit, Sphere};
+    use Size::{Room, Small};
+    let all = |_: usize, _: f32, _: [f32; 3]| true;
+    let open_top = |axis: usize, side: f32, _: [f32; 3]| !(axis == 2 && side > 0.0);
+    let out1 = [1.0f32; 6];
+    let in1 = [-1.0f32; 6];
+    let half = [1.0, -1.0, -1.0, 1.0, 1.0, -1.0];
+    let c = [0.0, 0.0, 0.2];
+    let uv = (16usize, 10usize);
+    let checker = |i: usize, j: usize| if (i + j).is_multiple_of(2) { 1.0 } else { -1.0 };
+    let z = [[0.0f32; 3]; 6];
+    let mut rows = vec![
+        // Fires. Crossed cards abstain through the centroid, as before.
+        row("crossed cards", crossed_card_tris(), Small, Sphere, true),
+        // The ember quad was the only voter, facing the centroid: unlit before. It blocks one
+        // plane, less than half of the directions (the enclosure check).
+        row("crossed cards + ember quad up", [crossed_card_tris(), ember(true, false)].concat(), Small, Sphere, false),
+        row(
+            "crossed cards + ember quad down",
+            [crossed_card_tris(), ember(false, false)].concat(),
+            Small,
+            Sphere,
+            true,
+        ),
+        row(
+            "crossed cards + double-sided ember quad up",
+            [crossed_card_tris(), ember(true, true)].concat(),
+            Small,
+            Sphere,
+            false,
+        ),
+        // Small card arrangements: double-sided cards do not vote, so either winding lights.
+        row("small ring of 3 separate cards, inward", ring(-1.0, false), Small, Sphere, false),
+        row("small ring of 3 separate cards, outward", ring(1.0, false), Small, Sphere, true),
+        row("small ring of 3 welded cards, inward", ring(-1.0, true), Small, Sphere, false),
+        row("small ring of 3 welded cards, outward", ring(1.0, true), Small, Sphere, true),
+        row("small A-frame of 2 separate cards, inward", a_frame(-1.0, 0.02), Small, Sphere, false),
+        row("small A-frame of 2 separate cards, outward", a_frame(1.0, 0.02), Small, Sphere, true),
+        row("small A-frame sharing its top edge, inward", a_frame(-1.0, 0.0), Small, Sphere, false),
+        row("small A-frame sharing its top edge, outward", a_frame(1.0, 0.0), Small, Sphere, true),
+        row("small teepee of 3 separate cards, inward", teepee(-1.0, false), Small, Sphere, false),
+        row("small teepee of 3 separate cards, outward", teepee(1.0, false), Small, Sphere, true),
+        row("small teepee of 3 welded cards, inward", teepee(-1.0, true), Small, Sphere, false),
+        row("small teepee of 3 welded cards, outward", teepee(1.0, true), Small, Sphere, true),
+        // The same twice as large (room-sized): they vote by winding, as before. Authored inward
+        // a large fire stays unlit (a documented limit: wind its cards outward).
+        row("large ring of 3 separate cards, inward", scaled(ring(-1.0, false), 2.0), Room, Unlit, true),
+        row("large ring of 3 separate cards, outward", scaled(ring(1.0, false), 2.0), Room, Sphere, true),
+        row("large ring of 3 welded cards, inward", scaled(ring(-1.0, true), 2.0), Room, Unlit, true),
+        row("large A-frame of 2 separate cards, inward", scaled(a_frame(-1.0, 0.02), 2.0), Room, Unlit, true),
+        row("large A-frame of 2 separate cards, outward", scaled(a_frame(1.0, 0.02), 2.0), Room, Sphere, true),
+        row("large teepee of 3 welded cards, inward", scaled(teepee(-1.0, true), 2.0), Room, Unlit, true),
+        row("large teepee of 3 welded cards, outward", scaled(teepee(1.0, true), 2.0), Room, Sphere, true),
+        // Small closed double-sided shells: lit in every winding. Inward (a bulb exported with
+        // flipped normals) was unlit before.
+        row("small closed double-sided box, outward", grid_box(0.15, 1, out1, true, &all), Small, Sphere, true),
+        row("small closed double-sided box, inward", grid_box(0.15, 1, in1, true, &all), Small, Sphere, false),
+        row("small closed double-sided box, half flipped", grid_box(0.15, 1, half, true, &all), Small, Sphere, true),
+        row(
+            "small double-sided UV sphere, outward",
+            sphere(c, 0.15, uv, &|_, _| 1.0, true, 1.0, 0),
+            Small,
+            Sphere,
+            true,
+        ),
+        row(
+            "small double-sided UV sphere, inward",
+            sphere(c, 0.15, uv, &|_, _| -1.0, true, 1.0, 0),
+            Small,
+            Sphere,
+            false,
+        ),
+        row(
+            "small double-sided UV sphere, checkerboard",
+            sphere(c, 0.15, uv, &checker, true, 1.0, 0),
+            Small,
+            Sphere,
+            true,
+        ),
+        // Room-sized closed double-sided shells (the furnace class) vote by winding, as before;
+        // half flipped is fitted and lights its cavity twice (documented).
+        row("room closed double-sided box, outward", grid_box(0.5, 4, out1, true, &all), Room, Sphere, true),
+        row("room closed double-sided box, inward (furnace)", grid_box(0.5, 4, in1, true, &all), Room, Unlit, true),
+        row("room closed double-sided box, half flipped", grid_box(0.5, 4, half, true, &all), Room, Sphere, true),
+        row(
+            "room double-sided UV sphere, inward",
+            sphere([0.0, 0.0, 0.6], 0.6, uv, &|_, _| -1.0, true, 1.0, 0),
+            Room,
+            Unlit,
+            true,
+        ),
+        row(
+            "room double-sided UV sphere, outward",
+            sphere([0.0, 0.0, 0.6], 0.6, uv, &|_, _| 1.0, true, 1.0, 0),
+            Room,
+            Sphere,
+            true,
+        ),
+        // Single-sided shells: as before at any size.
+        row("small closed single-sided box, inward", grid_box(0.15, 1, in1, false, &all), Small, Unlit, true),
+        row("small closed single-sided box, outward", grid_box(0.15, 1, out1, false, &all), Small, Sphere, true),
+        row("small single-sided inward cup", sphere(c, 0.15, uv, &|_, _| -1.0, false, 1.0, 5), Small, Unlit, true),
+        // Lamp: a single-sided shade glowing inward around a brighter bulb.
+        row(
+            "small single-sided inward shade + bright bulb",
+            [
+                shade(c, 0.15, 0.125, 24, -1.0, false),
+                sphere(c, 0.03, (8, 6), &|_, _| 1.0, false, 20.0, 0),
+            ]
+            .concat(),
+            Small,
+            Sphere,
+            true,
+        ),
+        // The same lamp with a double-sided bulb (the glTF default): the bulb does not vote, the
+        // shade's inward faces decide and enclose more than half of the directions, so the lamp
+        // loses the light it had before (reported to the lead; rule as specified).
+        row(
+            "small single-sided inward shade + bright double-sided bulb",
+            [
+                shade(c, 0.15, 0.125, 24, -1.0, false),
+                sphere(c, 0.03, (8, 6), &|_, _| 1.0, true, 20.0, 0),
+            ]
+            .concat(),
+            Small,
+            Unlit,
+            false,
+        ),
+        // A small double-sided dome wound inward: lit (unlit before); room-sized: unlit as before.
+        row(
+            "small double-sided inward dome, top open",
+            sphere(c, 0.15, uv, &|_, _| -1.0, true, 1.0, 2),
+            Small,
+            Sphere,
+            false,
+        ),
+        row(
+            "room double-sided inward dome, top open",
+            sphere([0.0, 0.0, 0.6], 0.6, uv, &|_, _| -1.0, true, 1.0, 2),
+            Room,
+            Unlit,
+            true,
+        ),
+        row(
+            "small five-sided open box, single-sided inward",
+            grid_box(0.15, 1, in1, false, &open_top),
+            Small,
+            Unlit,
+            true,
+        ),
+        row(
+            "small five-sided open box, single-sided outward",
+            grid_box(0.15, 1, out1, false, &open_top),
+            Small,
+            Sphere,
+            true,
+        ),
+        row(
+            "small five-sided open box, double-sided inward",
+            grid_box(0.15, 1, in1, true, &open_top),
+            Small,
+            Sphere,
+            false,
+        ),
+        row(
+            "small five-sided open box, double-sided outward",
+            grid_box(0.15, 1, out1, true, &open_top),
+            Small,
+            Sphere,
+            true,
+        ),
+        row("room five-sided open box, double-sided inward", grid_box(0.5, 4, in1, true, &open_top), Room, Unlit, true),
+        row(
+            "room five-sided open box, double-sided outward",
+            grid_box(0.5, 4, out1, true, &open_top),
+            Room,
+            Sphere,
+            true,
+        ),
+        // The reviewer's V of two single-sided triangles glowing toward each other: more than half
+        // of the directions blocked, unlit as before.
+        row(
+            "V of two inward single-sided triangles",
+            vec![
+                tri([[0.0, 0.0, 0.0], [0.2, 0.0, 0.0], [0.0, 0.0, 0.3]], [0.0, 1.0, 0.0], false, 1.0),
+                tri([[0.0, 0.0, 0.0], [0.0, 0.2, 0.0], [0.0, 0.0, 0.3]], [1.0, 0.0, 0.0], false, 1.0),
+            ],
+            Small,
+            Unlit,
+            true,
+        ),
+        // A small double-sided torus wound into its tube: its double-sided faces do not vote.
+        row("small double-sided torus R 0.1 a 0.05, wound inward", torus(0.1, 0.05, -1.0), Small, Sphere, false),
+    ];
+    // Thick (solidified) shells: outer sphere outward, inner sphere inward, one material.
+    for ds in [false, true] {
+        for k in [0.95f32, 0.9, 0.8] {
+            let t = [
+                sphere(c, 0.15, uv, &|_, _| 1.0, ds, 1.0, 0),
+                sphere(c, 0.15 * k, uv, &|_, _| -1.0, ds, 1.0, 0),
+            ]
+            .concat();
+            rows.push(row(format!("small thick shell inner/outer {k}, double-sided {ds}"), t, Small, Sphere, true));
+        }
+    }
+    // R30b-style lining (a 1-cell box, 20 x 20 quads a face), double-sided and wound inward, with
+    // a centred door in the +x wall (share of the surface) or a larger opening.
+    for (pct, half_w) in [(1.0f32, 0.12f32), (2.0, 0.17)] {
+        let door = move |axis: usize, side: f32, p: [f32; 3]| {
+            !(axis == 0 && side > 0.0 && p[1].abs() < half_w && p[2].abs() < half_w)
+        };
+        rows.push(row(
+            format!("room double-sided inward lining, door {pct} %"),
+            grid_box(0.5, 20, in1, true, &door),
+            Room,
+            Unlit,
+            true,
+        ));
+    }
+    for (pct, cut) in [(20, 0.45f32), (45, 0.075)] {
+        let opening = move |axis: usize, side: f32, p: [f32; 3]| !((axis == 0 && side > 0.0) || p[0] > cut);
+        rows.push(row(
+            format!("room double-sided inward lining, opening {pct} %"),
+            grid_box(0.5, 20, in1, true, &opening),
+            Room,
+            Unlit,
+            true,
+        ));
+    }
+    // The reviewer's unwelded linings and panel rooms (double-sided, wound inward), as before.
+    let mut off = z;
+    let jit = [3.0e-5f32, -2.0e-5, 4.0e-5, -3.0e-5, 2.5e-5, -4.0e-5];
+    for f in 0..6 {
+        off[f] = [jit[f], -jit[(f + 1) % 6], jit[(f + 2) % 6]];
+    }
+    for (name, t) in [
+        ("lining welded 4x4", panel_box(0.5, [4; 6], 1.0, z, -1.0, true, &[])),
+        ("lining with T-junctions (1, 1, 2, 2, 4, 3)", panel_box(0.5, [1, 1, 2, 2, 4, 3], 1.0, z, -1.0, true, &[])),
+        ("lining with walls offset by about 3e-5 cells", panel_box(0.5, [4; 6], 1.0, off, -1.0, true, &[])),
+        ("lining with hairline gaps (faces inset to 99.9 %)", panel_box(0.5, [4; 6], 0.999, z, -1.0, true, &[])),
+        ("room of glowing panels with dark trim", panel_box(0.5, [2; 6], 0.8, z, -1.0, true, &[])),
+        ("room of glowing panels with dark trim, floor dark", panel_box(0.5, [2; 6], 0.8, z, -1.0, true, &[4])),
+        (
+            "lining with T-junctions and a door (+x wall missing)",
+            panel_box(0.5, [1, 1, 2, 2, 4, 3], 1.0, z, -1.0, true, &[1]),
+        ),
+    ] {
+        rows.push(row(format!("room double-sided inward {name}"), t, Room, Unlit, true));
+    }
+    // The reviewer's two single-sided cards leaning together, glowing on their inner faces.
+    for h in [0.3f32, 0.45, 0.6, 0.8] {
+        let mut t = quad(
+            [[-0.2, -0.15, 0.0], [-0.2, 0.15, 0.0], [0.0, 0.15, h], [0.0, -0.15, h]],
+            [1.0, 0.0, -0.3],
+            false,
+            1.0,
+        );
+        t.extend(quad(
+            [[0.0, -0.15, h], [0.0, 0.15, h], [0.2, 0.15, 0.0], [0.2, -0.15, 0.0]],
+            [-1.0, 0.0, -0.3],
+            false,
+            1.0,
+        ));
+        rows.push(row(format!("two single-sided leaning cards, inward, height {h}"), t, Small, Unlit, true));
+    }
+    // The same pair double-sided at height 0.8: small, so its double-sided faces do not vote and it
+    // gets a light (unlit before).
+    let mut t =
+        quad([[-0.2, -0.15, 0.0], [-0.2, 0.15, 0.0], [0.0, 0.15, 0.8], [0.0, -0.15, 0.8]], [1.0, 0.0, -0.3], true, 1.0);
+    t.extend(quad(
+        [[0.0, -0.15, 0.8], [0.0, 0.15, 0.8], [0.2, 0.15, 0.0], [0.2, -0.15, 0.0]],
+        [-1.0, 0.0, -0.3],
+        true,
+        1.0,
+    ));
+    rows.push(row("two double-sided leaning cards sharing the top edge, inward, height 0.8", t, Small, Sphere, false));
+    // Exactly at the limit: a closed double-sided UV sphere wound inward, 2 % smaller and larger.
+    let l = room_min_radius();
+    for (name, s, size, want, as_before) in [
+        ("just below", 0.98f32, Small, Sphere, false),
+        ("just above", 1.02, Room, Unlit, true),
+    ] {
+        let r = l * s;
+        let t = sphere([0.0, 0.0, r + 0.01], r, uv, &|_, _| -1.0, true, 1.0, 0);
+        rows.push(row(format!("double-sided inward UV sphere {name} the size limit"), t, size, want, as_before));
+    }
+    rows
+}
+
+/// Each shape of the review tables gets the expected light, on the expected side of the size
+/// limit. Rows marked "as before" give the same result as the code before the repairs (9ae7320;
+/// checked once by running this table against it); the others are the repairs' intended changes.
 #[test]
 fn shape_table_gives_the_expected_lights() {
+    let limit = room_min_radius();
     let mut wrong = Vec::new();
-    for (name, tris, want, as_before) in shape_table() {
-        let got = lights_of(&name, &tris);
-        eprintln!("{:<62} {:<10} {}", name, format!("{got:?}"), if as_before { "as before" } else { "changed" });
-        if got != want {
-            wrong.push(format!("{name}: got {got:?}, want {want:?}"));
+    for r in shape_table() {
+        let got = lights_of(&r.name, &r.tris);
+        let radius = circumscribing_radius(&r.tris);
+        let size = if radius >= limit { Size::Room } else { Size::Small };
+        eprintln!(
+            "{:<72} r {:.3} {:<5} {:<8} {}",
+            r.name,
+            radius,
+            format!("{size:?}"),
+            format!("{got:?}"),
+            if r.as_before { "as before" } else { "changed" }
+        );
+        if got != r.want || size != r.size {
+            wrong.push(format!("{}: got {got:?} ({size:?}), want {:?} ({:?})", r.name, r.want, r.size));
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");

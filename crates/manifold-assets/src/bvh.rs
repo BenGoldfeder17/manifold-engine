@@ -2299,12 +2299,22 @@ const EMISSIVE_ENCLOSURE_COVERAGE: f32 = 0.5;
 const EMISSIVE_CARD_PLANE_SHARE: f32 = 0.1;
 /// Grid size of the octahedral direction table of the coverage test (`n x n` directions).
 const EMISSIVE_COVERAGE_GRID: usize = 16;
-/// Positions closer than this (cells, per axis) are welded when emissive triangles are joined
-/// along shared edges to find free-standing cards.
-const EMISSIVE_WELD_CELLS: f32 = 1.0e-5;
-/// `|cos|` between two edge-sharing triangles' normals at or above which they lie in one plane
-/// (one card).
-const EMISSIVE_COPLANAR_COS: f32 = 0.9995;
+
+/// Circumscribing radius (cells, around the flux centroid, in the mesh's own coordinates after
+/// import sizing; a placement's `scale` does not enter, as the fit is made once per mesh) below which a
+/// 3D emitter cannot contain a viewer, so its double-sided triangles do not vote in the hollow
+/// test: their winding cannot say which side the scene is on when nothing can be inside.
+///
+/// Derived from the default standing character, a cylinder of radius
+/// [`manifold_core::consts::BODY_R`] (0.18) and height [`manifold_core::consts::BODY_H`] (0.92),
+/// which holds the standing eye ([`manifold_core::consts::EYE`], 0.82). The smallest sphere that
+/// holds that cylinder has radius `sqrt(BODY_R^2 + (BODY_H / 2)^2)` = 0.494 cells. A cavity inside
+/// the emitter lies inside the emitter's circumscribing sphere, so an emitter whose circumscribing
+/// radius is below that cannot hold a standing player's body and eye.
+fn emissive_room_min_radius() -> f32 {
+    use manifold_core::consts::{BODY_H, BODY_R};
+    (BODY_R * BODY_R + 0.25 * BODY_H * BODY_H).sqrt()
+}
 
 /// Directions of the coverage test with their solid-angle weights (summing to 1), ordered by
 /// falling `z`. They come from an octahedral mapping of an `n x n` grid, built with `+ - * /` and
@@ -2387,85 +2397,6 @@ fn blocked_share(tris: &[[[f32; 3]; 3]], stop: f32) -> f32 {
         }
     }
     share
-}
-
-/// 64-bit key of a position welded to a grid of [`EMISSIVE_WELD_CELLS`] (splitmix64 of the grid
-/// coordinates: two different grid points share a key with negligible probability).
-fn weld_key(p: [f32; 3]) -> u64 {
-    let mix = |mut z: u64| {
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    };
-    p.iter().fold(0x9e37_79b9_7f4a_7c15u64, |h, &c| mix(h ^ ((c / EMISSIVE_WELD_CELLS).round() as i64 as u64)))
-}
-
-/// For each triangle of `tris` (positions), whether it belongs to a free-standing card: a maximal
-/// set of coplanar double-sided triangles joined along shared edges (positions welded within
-/// [`EMISSIVE_WELD_CELLS`]), none of whose edges is shared with a triangle of `tris` outside the
-/// set. Double-sided triangles joined along edges into a folded surface (a box lining, a dome, a
-/// shade, a bulb) are not cards. Single-sided triangles are never cards.
-fn free_standing_cards(tris: &[[[f32; 3]; 3]], double_sided: &[bool]) -> Vec<bool> {
-    debug_assert_eq!(tris.len(), double_sided.len());
-    let count = tris.len();
-    // Edges keyed by their two welded end points, sorted so that triangles sharing one are
-    // adjacent.
-    let mut edges: Vec<(u64, u32)> = Vec::with_capacity(count * 3);
-    for (t, tri) in tris.iter().enumerate() {
-        let k = tri.map(weld_key);
-        for e in 0..3 {
-            let (a, b) = (k[e], k[(e + 1) % 3]);
-            if a != b {
-                let (lo, hi) = (a.min(b), a.max(b));
-                edges.push((lo.rotate_left(17) ^ hi.wrapping_mul(0x2545_f491_4f6c_dd1d), t as u32));
-            }
-        }
-    }
-    edges.sort_unstable();
-    let normal = |t: usize| normalize3(cross3(sub3(tris[t][1], tris[t][0]), sub3(tris[t][2], tris[t][0])));
-    let normals: Vec<[f32; 3]> = (0..count).map(normal).collect();
-    let coplanar = |a: usize, b: usize| dot3(normals[a], normals[b]).abs() >= EMISSIVE_COPLANAR_COS;
-    let mut parent: Vec<u32> = (0..count as u32).collect();
-    fn find(parent: &mut [u32], mut i: u32) -> u32 {
-        while parent[i as usize] != i {
-            parent[i as usize] = parent[parent[i as usize] as usize];
-            i = parent[i as usize];
-        }
-        i
-    }
-    let groups: Vec<&[(u64, u32)]> = edges.chunk_by(|a, b| a.0 == b.0).collect();
-    for g in &groups {
-        for (x, &(_, a)) in g.iter().enumerate() {
-            for &(_, b) in &g[x + 1..] {
-                let (a, b) = (a as usize, b as usize);
-                if double_sided[a] && double_sided[b] && coplanar(a, b) {
-                    let (ra, rb) = (find(&mut parent, a as u32), find(&mut parent, b as u32));
-                    parent[ra as usize] = rb;
-                }
-            }
-        }
-    }
-    // A set with an edge shared with a triangle outside it is part of a folded surface, and so is
-    // one that bends (pairwise-coplanar neighbours of a finely tessellated curve chain into one set).
-    let mut folded = vec![false; count];
-    for t in 0..count {
-        let root = find(&mut parent, t as u32) as usize;
-        if dot3(normals[t], normals[root]).abs() < EMISSIVE_COPLANAR_COS {
-            folded[root] = true;
-        }
-    }
-    for g in &groups {
-        for (x, &(_, a)) in g.iter().enumerate() {
-            for &(_, b) in &g[x + 1..] {
-                let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
-                if ra != rb {
-                    folded[ra as usize] = true;
-                    folded[rb as usize] = true;
-                }
-            }
-        }
-    }
-    (0..count).map(|t| double_sided[t] && !folded[find(&mut parent, t as u32) as usize]).collect()
 }
 
 fn vec3_len(v: [f32; 3]) -> f32 {
@@ -2900,65 +2831,20 @@ fn fit_emissive_mesh_tris(
     //
     // 1. The vote. Every emitting triangle votes the cosine between its authored normal and its
     //    offset from the centroid, weighted by flux, and the emitter is hollow when voters exist
-    //    and the mean is below `EMISSIVE_HOLLOW_MEAN_COS`. Two kinds of double-sided triangle
-    //    abstain, because their authored normal does not show: one whose plane passes near the
-    //    centroid (`EMISSIVE_CARD_MAX_COS`: a crossed card through the fire's middle), and one of a
-    //    free-standing card ([`free_standing_cards`]: flame cards in a ring or an A-frame, a
-    //    double-sided ember quad). Double-sided triangles joined along edges into a folded surface
-    //    (a box lining, a dome, a lamp shade, a bulb, cards welded edge to edge) vote by their
-    //    winding, which on a closed surface is the author's intent: outward for an object seen from
-    //    outside, inward for a lining seen from inside.
+    //    and the mean is below `EMISSIVE_HOLLOW_MEAN_COS`. A double-sided triangle whose plane
+    //    passes near the centroid (`EMISSIVE_CARD_MAX_COS`: a crossed card) abstains. So does every
+    //    double-sided triangle of an emitter too small to contain a viewer (circumscribing radius
+    //    below [`emissive_room_min_radius`]): nothing can be inside it, so the winding of a
+    //    double-sided surface cannot say which side the scene is on (a ring or A-frame of flame
+    //    cards, a bulb exported with flipped normals). At or above that size double-sided
+    //    triangles vote by their authored normal, so a lining or a room of glowing panels is judged
+    //    by its winding whatever its seams look like.
     // 2. An enclosure surrounds its centroid. A verdict of hollow stands only when the triangles
     //    that voted inward block more than `EMISSIVE_ENCLOSURE_COVERAGE` of the directions from the
     //    centroid ([`blocked_share`]). One plane never blocks more than half, so a flat ember quad
     //    under crossed cards does not hide the fire, while a lining with a door still encloses.
-    // A closed double-sided shell of mixed winding votes near 0 and is fitted, lighting its cavity
-    // twice; AGENTS.md tells the author how to fix such a model.
-    let mut vote_cos: Vec<Option<f32>> = vec![None; tris_em.len()];
-    let mut fixed_g = 0.0f64;
-    let (mut cand_lo, mut any_cand) = (0.0f64, false);
-    for (i, t) in tris_em.iter().enumerate() {
-        let d = sub3(t.c, centroid);
-        let d_len = vec3_len(d);
-        if d_len <= 1.0e-5 {
-            continue;
-        }
-        let cos = dot3(t.n, d) / d_len;
-        if t.double_sided && cos.abs() < EMISSIVE_CARD_MAX_COS {
-            continue;
-        }
-        vote_cos[i] = Some(cos);
-        let g = t.w * (f64::from(cos) - EMISSIVE_HOLLOW_MEAN_COS);
-        if t.double_sided {
-            any_cand = true;
-            cand_lo += g.min(0.0);
-        } else {
-            fixed_g += g;
-        }
-    }
-    // Free-standing cards matter only when the emitter can come out hollow: when there are
-    // double-sided voters and dropping some of them could give a mean below the line. Otherwise
-    // the analysis is skipped and the vote is the same as with all of them voting.
-    let never_hollow = fixed_g + cand_lo >= 0.0;
-    let cards = if any_cand && !never_hollow {
-        let pos: Vec<[[f32; 3]; 3]> = tris_em.iter().map(|t| t.v).collect();
-        let ds: Vec<bool> = tris_em.iter().map(|t| t.double_sided).collect();
-        free_standing_cards(&pos, &ds)
-    } else {
-        Vec::new()
-    };
-    let mut outward_sum = 0.0f64;
-    let mut outward_weight = 0.0f64;
-    for (i, t) in tris_em.iter().enumerate() {
-        if cards.get(i).copied().unwrap_or(false) {
-            vote_cos[i] = None;
-        }
-        if let Some(cos) = vote_cos[i] {
-            outward_sum += t.w * f64::from(cos);
-            outward_weight += t.w;
-        }
-    }
-
+    // A large closed double-sided shell of mixed winding votes near 0 and is fitted, lighting its
+    // cavity twice; AGENTS.md tells the author how to fix such a model.
     let mut r_sphere = 0.0f32;
     for t in &tris_em {
         for p in t.v {
@@ -2966,13 +2852,35 @@ fn fit_emissive_mesh_tris(
         }
     }
     let r = r_sphere.max(0.01);
+    let room_sized = r_sphere >= emissive_room_min_radius();
+
+    let mut inward_voters: Vec<usize> = Vec::new();
+    let mut outward_sum = 0.0f64;
+    let mut outward_weight = 0.0f64;
+    for (i, t) in tris_em.iter().enumerate() {
+        let d = sub3(t.c, centroid);
+        let d_len = vec3_len(d);
+        if d_len <= 1.0e-5 {
+            continue;
+        }
+        let cos = dot3(t.n, d) / d_len;
+        if t.double_sided && (!room_sized || cos.abs() < EMISSIVE_CARD_MAX_COS) {
+            continue;
+        }
+        outward_sum += t.w * f64::from(cos);
+        outward_weight += t.w;
+        if cos < 0.0 {
+            inward_voters.push(i);
+        }
+    }
 
     if outward_weight > 0.0 && outward_sum < EMISSIVE_HOLLOW_MEAN_COS * outward_weight {
-        let inward: Vec<[[f32; 3]; 3]> = tris_em
+        let inward: Vec<[[f32; 3]; 3]> = inward_voters
             .iter()
-            .zip(&vote_cos)
-            .filter(|(_, c)| c.is_some_and(|c| c < 0.0))
-            .map(|(t, _)| [sub3(t.v[0], centroid), sub3(t.v[1], centroid), sub3(t.v[2], centroid)])
+            .map(|&i| {
+                let v = tris_em[i].v;
+                [sub3(v[0], centroid), sub3(v[1], centroid), sub3(v[2], centroid)]
+            })
             .filter(|p| {
                 let pn = cross3(sub3(p[1], p[0]), sub3(p[2], p[0]));
                 let pn_len = vec3_len(pn);
