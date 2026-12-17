@@ -47,7 +47,9 @@ impl NpcBlockers {
 /// Longest sub-step of [`PhysicsWorld::sweep_npc_against_bodies`] for an NPC of `radius`: half
 /// the radius, so the centre of an NPC that starts outside a body is still outside it when the
 /// overlap is resolved (the push then points back to the side it came from), however thin the
-/// body. `None` for a radius that is not finite.
+/// body. At least 0.025 cells, half the smallest radius an NPC spawns with (0.05), so a radius
+/// a game sets below that can still pass a body thinner than the difference. `None` for a
+/// radius that is not finite.
 fn sweep_sub_step(radius: f32) -> Option<f32> {
     radius.is_finite().then(|| (radius.abs() * 0.5).max(0.025))
 }
