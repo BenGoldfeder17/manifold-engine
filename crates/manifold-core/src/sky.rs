@@ -1,0 +1,187 @@
+//! Physical-sky helpers that sit beside [`SkySettings`]: which settings each shading model reads,
+//! the mapping from the stylised sun to lux, and the notes a renderer prints when a level's
+//! stylised values would be silently ignored by physical shading.
+
+use crate::world::{HeightFog, LevelMeta, SkyModel, SkySettings};
+
+impl SkySettings {
+    /// Illuminance of the default sun, a clear noon (lux).
+    pub const SUN_NOON_LUX: f32 = 100_000.0;
+    /// Illuminance of an overcast day (lux).
+    pub const OVERCAST_LUX: f32 = 10_000.0;
+    /// Illuminance at the end of civil twilight, sun 6 degrees down (lux).
+    pub const CIVIL_TWILIGHT_LUX: f32 = 3.4;
+    /// Illuminance of a full moon high in a clear sky (lux).
+    pub const FULL_MOON_LUX: f32 = 0.25;
+
+    /// The `sun_illuminance_lux` that matches a stylised `sun_intensity`: the default intensity
+    /// (`2.6`) is the default sun ([`Self::SUN_NOON_LUX`]) and the two scale together, so a dim
+    /// stylised light of `0.02` is about 770 lux. Negative and non-finite intensities give `0`.
+    pub fn lux_from_stylised(sun_intensity: f32) -> f32 {
+        if sun_intensity.is_finite() && sun_intensity > 0.0 {
+            sun_intensity / Self::default().sun_intensity * Self::SUN_NOON_LUX
+        } else {
+            0.0
+        }
+    }
+
+    /// These settings with the physical values derived from the stylised ones: the sun's
+    /// illuminance from `sun_intensity` ([`Self::lux_from_stylised`]) and the fog's in-scatter
+    /// tint from the hue of the stylised `fog_color` (sRGB; its brightness is not used, because
+    /// physical fog is lit by the sky). A starting point for a level tuned for stylised shading,
+    /// not a match of the two looks.
+    pub fn with_physical_from_stylised(mut self, fog_color: [f32; 3]) -> Self {
+        self.sun_illuminance_lux = Self::lux_from_stylised(self.sun_intensity);
+        let lin = fog_color.map(|c| if c.is_finite() { c.clamp(0.0, 1.0).powf(2.2) } else { 0.0 });
+        let peak = lin[0].max(lin[1]).max(lin[2]);
+        if peak > 0.0 {
+            self.height_fog.albedo = [lin[0] / peak, lin[1] / peak, lin[2] / peak];
+        }
+        self
+    }
+}
+
+fn rgb_text(c: [f32; 3]) -> String {
+    format!("[{}, {}, {}]", c[0], c[1], c[2])
+}
+
+/// Notes for a level rendered with physical shading: one message for each stylised-only value
+/// that was changed from its default while the physical value that replaces it was left at its
+/// default, which is the sign of a level tuned for stylised shading only. Empty for default
+/// settings and for a level that sets the physical values as well.
+///
+/// `fog_color` and `fog_density` are the level's ([`LevelMeta`]) or the frame's. The renderer
+/// prints each note once and keeps them in `Renderer::sky_notes`; `manifold validate --physical`
+/// prints them for a level file.
+pub fn physical_sky_notes(sky: &SkySettings, fog_color: [f32; 3], fog_density: f32) -> Vec<String> {
+    let mut out = Vec::new();
+    if !sky.enabled {
+        return out;
+    }
+    let def = SkySettings::default();
+    let lux_is_default = sky.sun_illuminance_lux == def.sun_illuminance_lux;
+    // `Map` takes its sun from the map file, so the lux setting is not what lights the scene.
+    if sky.sun_intensity != def.sun_intensity && lux_is_default && sky.model != SkyModel::Map {
+        let lux = SkySettings::lux_from_stylised(sky.sun_intensity);
+        let moon = if sky.sun_intensity.is_finite() && sky.sun_intensity < 0.5 {
+            format!(
+                "; if this light is a moon, a full moon is about {} lux (SkySettings::FULL_MOON_LUX)",
+                SkySettings::FULL_MOON_LUX
+            )
+        } else {
+            String::new()
+        };
+        out.push(format!(
+            "sky.sun_intensity = {} is ignored by physical shading: the sun stays at sun_illuminance_lux = {} \
+             (clear noon). Set sun_illuminance_lux (SkySettings::lux_from_stylised({}) = {lux}){moon}",
+            sky.sun_intensity, sky.sun_illuminance_lux, sky.sun_intensity
+        ));
+    }
+    if sky.model != SkyModel::Gradient {
+        let model = if sky.model == SkyModel::Physical { "SkyModel::Physical" } else { "SkyModel::Map" };
+        if sky.sun_color != def.sun_color {
+            out.push(format!(
+                "sky.sun_color = {} is ignored by {model}: the sun's colour comes from the {}",
+                rgb_text(sky.sun_color),
+                if sky.model == SkyModel::Physical {
+                    "atmosphere (sun elevation and turbidity)"
+                } else {
+                    "environment map"
+                }
+            ));
+        }
+        if sky.zenith_color != def.zenith_color || sky.horizon_color != def.horizon_color {
+            out.push(format!(
+                "sky.zenith_color and sky.horizon_color are ignored by {model}: the sky comes from the {}",
+                if sky.model == SkyModel::Physical {
+                    "atmosphere (sun_dir, sun_illuminance_lux, turbidity)"
+                } else {
+                    "environment map"
+                }
+            ));
+        }
+    }
+    let fog_on = fog_density.is_finite() && fog_density > 0.0;
+    if fog_on && fog_color != LevelMeta::default().fog_color && sky.height_fog.albedo == HeightFog::default().albedo {
+        out.push(format!(
+            "fog_color = {} is ignored by physical shading: fog scatters the sky's light, tinted by \
+             sky.height_fog.albedo (SkySettings::with_physical_from_stylised(fog_color) sets it from the hue)",
+            rgb_text(fog_color)
+        ));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stylised_night() -> SkySettings {
+        // A level tuned for stylised shading: a dim blue "moon" passed as the sun.
+        SkySettings {
+            enabled: true,
+            sun_intensity: 0.12,
+            sun_color: [0.6, 0.7, 1.0],
+            zenith_color: [0.01, 0.02, 0.05],
+            horizon_color: [0.03, 0.04, 0.08],
+            ..SkySettings::default()
+        }
+    }
+
+    #[test]
+    fn default_and_disabled_settings_have_no_notes() {
+        let def = LevelMeta::default();
+        let on = SkySettings { enabled: true, ..SkySettings::default() };
+        assert!(physical_sky_notes(&on, def.fog_color, def.fog_density).is_empty());
+        assert!(physical_sky_notes(&stylised_night_disabled(), [0.5, 0.2, 0.1], 0.1).is_empty());
+    }
+
+    fn stylised_night_disabled() -> SkySettings {
+        SkySettings { enabled: false, ..stylised_night() }
+    }
+
+    #[test]
+    fn a_dim_stylised_sun_at_default_lux_is_reported_with_the_mapping() {
+        let notes = physical_sky_notes(&stylised_night(), LevelMeta::default().fog_color, 0.0);
+        assert_eq!(notes.len(), 1, "gradient model uses the colours: {notes:?}");
+        assert!(notes[0].contains("sun_intensity = 0.12"), "{}", notes[0]);
+        assert!(notes[0].contains("100000"), "{}", notes[0]);
+        assert!(notes[0].contains("full moon"), "{}", notes[0]);
+        let lux = SkySettings::lux_from_stylised(0.12);
+        assert!((lux - 4_615.385).abs() < 0.01, "{lux}");
+        assert!(notes[0].contains(&format!("{lux}")), "{}", notes[0]);
+    }
+
+    #[test]
+    fn physical_model_reports_the_ignored_colours() {
+        let sky = SkySettings { model: SkyModel::Physical, ..stylised_night() };
+        let notes = physical_sky_notes(&sky, [0.2, 0.1, 0.4], 0.03);
+        assert_eq!(notes.len(), 4, "{notes:?}");
+        assert!(notes[1].contains("sun_color") && notes[1].contains("SkyModel::Physical"));
+        assert!(notes[2].contains("zenith_color"));
+        assert!(notes[3].contains("fog_color = [0.2, 0.1, 0.4]") && notes[3].contains("height_fog.albedo"));
+        // No fog, no fog note.
+        assert_eq!(physical_sky_notes(&sky, [0.2, 0.1, 0.4], 0.0).len(), 3);
+    }
+
+    #[test]
+    fn a_level_that_sets_the_physical_values_has_no_notes() {
+        let sky =
+            SkySettings { model: SkyModel::Gradient, ..stylised_night() }.with_physical_from_stylised([0.2, 0.1, 0.4]);
+        assert!((sky.sun_illuminance_lux - 4_615.385).abs() < 0.01);
+        let a = sky.height_fog.albedo;
+        assert_eq!(a[2], 1.0, "the strongest channel of the fog hue is 1: {a:?}");
+        assert!(a[0] > a[1] && a[1] > 0.0 && a[0] < 1.0, "{a:?}");
+        assert!(physical_sky_notes(&sky, [0.2, 0.1, 0.4], 0.03).is_empty());
+    }
+
+    #[test]
+    fn lux_from_stylised_maps_the_defaults_onto_each_other() {
+        assert_eq!(SkySettings::lux_from_stylised(SkySettings::default().sun_intensity), SkySettings::SUN_NOON_LUX);
+        assert_eq!(SkySettings::default().sun_illuminance_lux, SkySettings::SUN_NOON_LUX);
+        assert_eq!(SkySettings::lux_from_stylised(1.3), 50_000.0);
+        assert_eq!(SkySettings::lux_from_stylised(0.0), 0.0);
+        assert_eq!(SkySettings::lux_from_stylised(-1.0), 0.0);
+        assert_eq!(SkySettings::lux_from_stylised(f32::NAN), 0.0);
+    }
+}

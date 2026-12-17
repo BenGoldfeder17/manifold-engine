@@ -526,6 +526,10 @@ pub(crate) struct EnvState {
     pub(crate) sky: crate::environment::SkyCache,
     warned_fixed_physical: bool,
     warned_bad_input: bool,
+    /// Stylised-only sky and fog values physical shading ignored (issue #104), each printed once.
+    sky_notes: Vec<String>,
+    /// The settings `sky_notes` was last checked for.
+    sky_notes_key: Option<(SkySettings, [u32; 4])>,
     pub(crate) post_tracker: crate::exposure::PostTracker,
 }
 
@@ -547,6 +551,8 @@ impl EnvState {
             sky: crate::environment::SkyCache::default(),
             warned_fixed_physical: false,
             warned_bad_input: false,
+            sky_notes: Vec::new(),
+            sky_notes_key: None,
             post_tracker: crate::exposure::PostTracker::default(),
         }
     }
@@ -558,6 +564,33 @@ impl EnvState {
     /// The pre-exposure `P` (`exposure.x`) written by the most recent [`Self::write_frame`] call.
     pub(crate) fn last_exposure(&self) -> f32 {
         self.prev_exposure.unwrap_or(1.0)
+    }
+
+    /// Every note about stylised-only settings ignored by physical shading printed so far.
+    pub(crate) fn sky_notes(&self) -> &[String] {
+        &self.sky_notes
+    }
+
+    /// Print (once each) and remember the stylised-only sky and fog values this physical frame
+    /// ignores. The check runs only when the settings it reads change, not when the sun moves.
+    fn note_ignored_stylised(&mut self, scene: &FrameScene<'_>) {
+        let read = SkySettings { sun_dir: [0.0; 3], ..scene.sky };
+        let fog = [
+            scene.fog_color[0].to_bits(),
+            scene.fog_color[1].to_bits(),
+            scene.fog_color[2].to_bits(),
+            u32::from(scene.fog_density > 0.0),
+        ];
+        if self.sky_notes_key.as_ref().is_some_and(|(s, f)| *s == read && *f == fog) {
+            return;
+        }
+        self.sky_notes_key = Some((read, fog));
+        for note in manifold_core::physical_sky_notes(&scene.sky, scene.fog_color, scene.fog_density) {
+            if !self.sky_notes.contains(&note) && self.sky_notes.len() < 32 {
+                eprintln!("manifold-render: note: {note} (noted once)");
+                self.sky_notes.push(note);
+            }
+        }
     }
 
     pub(crate) fn write_frame(
@@ -585,6 +618,9 @@ impl EnvState {
             self.sky_cache = Some((scene.sky, env.sky_sh));
         }
         self.sky.apply(&mut env, &scene.sky, physical);
+        if physical {
+            self.note_ignored_stylised(scene);
+        }
 
         if notes.fixed_in_physical && !self.warned_fixed_physical {
             self.warned_fixed_physical = true;

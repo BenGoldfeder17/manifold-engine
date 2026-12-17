@@ -558,6 +558,14 @@ impl Backdrop {
 }
 
 /// Outdoor directional sun and sky dome lighting configuration (active when any cell uses `mat::SKY`).
+///
+/// The two shading models read different fields. Stylised shading reads `zenith_color`,
+/// `horizon_color`, `sun_dir`, `sun_color` and `sun_intensity`. Physical shading reads `sun_dir`
+/// and the physical fields; of the stylised ones it uses the colours and `sun_intensity` only
+/// with [`SkyModel::Gradient`] (as the look of the dome, scaled by `sun_illuminance_lux`), and
+/// the level's `fog_color` not at all (fog is tinted by `height_fog.albedo`).
+/// [`crate::physical_sky_notes`] lists the stylised values a level sets that physical shading
+/// will ignore.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SkySettings {
     pub enabled: bool,
@@ -566,9 +574,12 @@ pub struct SkySettings {
     /// Normalized direction *towards* the sun in root frame.
     pub sun_dir: [f32; 3],
     pub sun_color: [f32; 3],
-    /// Stylised multiplier; physical shading uses `sun_illuminance_lux`.
+    /// Stylised multiplier; physical shading ignores it and uses `sun_illuminance_lux`
+    /// ([`SkySettings::lux_from_stylised`] maps one onto the other).
     pub sun_intensity: f32,
-    /// Sun illuminance at normal incidence in lux (physical shading only; default 100,000).
+    /// Sun illuminance at normal incidence in lux (physical shading only; default 100,000, a
+    /// clear noon, whatever `sun_intensity` says: set it for dusk, an overcast day or a moon,
+    /// see [`SkySettings::OVERCAST_LUX`] and [`SkySettings::FULL_MOON_LUX`]).
     #[serde(default = "default_sun_illuminance_lux", skip_serializing_if = "is_default_sun_illuminance_lux")]
     pub sun_illuminance_lux: f32,
     /// Angular radius of the sun disc in radians (physical shading only; default 0.00465, the real sun).
