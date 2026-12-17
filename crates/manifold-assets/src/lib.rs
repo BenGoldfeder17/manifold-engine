@@ -38,6 +38,7 @@ pub mod mesh_material;
 pub mod mesh_texture;
 pub mod opacity_micromap;
 pub mod realism_kit;
+mod recipe_anim;
 pub mod starter;
 pub mod starter_ext;
 pub mod starter_mega;
@@ -79,6 +80,7 @@ pub use forge::{
     mesh_recipe_from_template, music_recipe_from_mood, parse_color, resolve_override_slot, sanitize_slug,
     sfx_recipe_from_preset, sobel_normal_from_heights, studio_preview_blueprint,
 };
+pub use forge::{MESH_INTERPOLATIONS, MeshClipRecipe, MeshTrackRecipe};
 pub use forge::{MeshImportResult, import_mesh_file_with_options, import_mesh_file_with_report};
 pub use frame_cache::{
     CACHE_KEEP_BUILDS, DEFAULT_MESH_POOL_BUDGET_TRIS, FrameBuildStats, MAX_POSE_THREADS, POSE_PARALLEL_MIN_TRIS,

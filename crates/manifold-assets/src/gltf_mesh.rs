@@ -1708,6 +1708,14 @@ fn sample_quat(times: &[f32], v: &[Quat], interp: Interpolation, t: f32) -> Quat
 /// map `u` around the circumference (`i / sides`) and `v` up the side (`0` at the bottom), with
 /// caps mapped planar around `(0.5, 0.5)`; spheres map `u` around and `v` from the top pole (`0`)
 /// to the bottom pole (`1`); tori map `u` around the ring and `v` around the tube.
+///
+/// Everything is in the space of the builder's node (see [`MeshPart::node_idx`]). By default every
+/// triangle gets three vertices of its own and one normal (flat shading). For shared vertices and
+/// smooth shading use [`PartBuilder::add_vertex`] with [`PartBuilder::add_indexed_tri`],
+/// [`PartBuilder::add_indexed_mesh`], [`PartBuilder::add_tri_smooth`],
+/// [`PartBuilder::set_smooth`] (curved primitives) or [`PartBuilder::smooth_normals`] (everything
+/// added so far). [`PartBuilder::set_transform`] turns, moves or scales what is added next, and
+/// the `*_lean` primitives make the same shapes from fewer triangles.
 pub struct PartBuilder {
     node_idx: usize,
     vertices: Vec<MeshVertex>,
@@ -1715,7 +1723,13 @@ pub struct PartBuilder {
     tex_layer: u32,
     metallic: f32,
     alpha_cutoff: f32,
+    /// Transform applied to what is added (`set_transform`).
+    xf: Option<part_ext::PartXf>,
+    /// Smooth normals on curved primitives (`set_smooth`).
+    smooth: bool,
 }
+
+mod part_ext;
 
 impl PartBuilder {
     pub fn new(node_idx: usize) -> Self {
@@ -1726,6 +1740,8 @@ impl PartBuilder {
             tex_layer: NO_MESH_TEX,
             metallic: 0.0,
             alpha_cutoff: 0.0,
+            xf: None,
+            smooth: false,
         }
     }
 
@@ -1759,6 +1775,7 @@ impl PartBuilder {
         rough: f32,
         emit: f32,
     ) {
+        let (pts, uvs, [normal, ..]) = self.xf_corners(pts, uvs, [normal; 3]);
         let base = self.vertices.len() as u32;
         for i in 0..3 {
             self.vertices.push(MeshVertex { pos: pts[i], normal, uv: uvs[i], color });
@@ -1904,20 +1921,23 @@ impl PartBuilder {
             let p01 = [center_xy[0] + c0 * r1, center_xy[1] + s0 * r1, z1];
             let cap = |c: f32, s: f32| [0.5 + 0.5 * c, 0.5 + 0.5 * s];
 
+            let (n0, n1) = (normalize3([c0, s0, slope_z]), normalize3([c1, s1, slope_z]));
             if r1 <= 1e-4 {
-                self.add_tri_uv(
+                self.tri_sn(
                     [p00, p10, [center_xy[0], center_xy[1], z1]],
                     [[u0, 0.0], [u1, 0.0], [0.5 * (u0 + u1), 1.0]],
                     side_n,
+                    [n0, n1, side_n],
                     color,
                     rough,
                     emit,
                 );
             } else {
-                self.add_quad_uv(
+                self.quad_sn(
                     [p00, p10, p11, p01],
                     [[u0, 0.0], [u1, 0.0], [u1, 1.0], [u0, 1.0]],
                     side_n,
+                    [n0, n1, n1, n0],
                     color,
                     rough,
                     emit,
@@ -1970,10 +1990,11 @@ impl PartBuilder {
             let p11 = [x1, cy + c1 * radius, cz + s1 * radius];
             let p01 = [x1, cy + c0 * radius, cz + s0 * radius];
             let cap = |c: f32, s: f32| [0.5 + 0.5 * c, 0.5 + 0.5 * s];
-            self.add_quad_uv(
+            self.quad_sn(
                 [p00, p01, p11, p10],
                 [[u0, 0.0], [u0, 1.0], [u1, 1.0], [u1, 0.0]],
                 [0.0, cm, sm],
+                [[0.0, c0, s0], [0.0, c0, s0], [0.0, c1, s1], [0.0, c1, s1]],
                 color,
                 rough,
                 emit,
@@ -2028,14 +2049,15 @@ impl PartBuilder {
                     ([center[0] + radius * n[0], center[1] + radius * n[1], center[2] + radius * n[2]], n)
                 };
                 let (p00, n00) = pt(sv0, cv0, su0, cu0);
-                let (p10, _) = pt(sv0, cv0, su1, cu1);
+                let (p10, n10) = pt(sv0, cv0, su1, cu1);
                 let (p11, n11) = pt(sv1, cv1, su1, cu1);
-                let (p01, _) = pt(sv1, cv1, su0, cu0);
+                let (p01, n01) = pt(sv1, cv1, su0, cu0);
                 let avg_n = normalize3([n00[0] + n11[0], n00[1] + n11[1], n00[2] + n11[2]]);
-                self.add_quad_uv(
+                self.quad_sn(
                     [p00, p01, p11, p10],
                     [[tu0, tv0], [tu0, tv1], [tu1, tv1], [tu1, tv0]],
                     avg_n,
+                    [n00, n01, n11, n10],
                     color,
                     rough,
                     emit,
@@ -2074,14 +2096,15 @@ impl PartBuilder {
                     ([center[0] + rad * ca, center[1] + rad * sa, center[2] + minor_r * sb], [cb * ca, cb * sa, sb])
                 };
                 let (p00, n00) = pt(sa0, ca0, b0);
-                let (p10, _) = pt(sa1, ca1, b0);
+                let (p10, n10) = pt(sa1, ca1, b0);
                 let (p11, n11) = pt(sa1, ca1, b1);
-                let (p01, _) = pt(sa0, ca0, b1);
+                let (p01, n01) = pt(sa0, ca0, b1);
                 let n = normalize3([n00[0] + n11[0], n00[1] + n11[1], n00[2] + n11[2]]);
-                self.add_quad_uv(
+                self.quad_sn(
                     [p00, p10, p11, p01],
                     [[tu0, tv0], [tu1, tv0], [tu1, tv1], [tu0, tv1]],
                     n,
+                    [n00, n10, n11, n01],
                     color,
                     rough,
                     emit,
