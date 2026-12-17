@@ -239,6 +239,10 @@ pub struct Cell {
     /// only: physics and footsteps use `floor_mat`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub floor_blend: Option<FloorBlend>,
+    /// Optional extra floor materials weighted at the cell's corners, with irregular borders that
+    /// do not follow the cell grid (drawn only, like `floor_blend`, which a valid splat replaces).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floor_splat: Option<FloorSplat>,
     /// Where this cell sits in its patch's continuous texture space (filled by `WorldBuilder::grid`).
     #[serde(default, skip_serializing_if = "UvOrigin::is_zero")]
     pub uv_origin: UvOrigin,
@@ -271,6 +275,7 @@ impl Default for Cell {
             ceil: Plane::flat(CEIL),
             floor_mat: mat::CONCRETE,
             floor_blend: None,
+            floor_splat: None,
             uv_origin: UvOrigin::ZERO,
             ceil_mat: mat::CEIL_TILE,
             wall_mat: mat::PLASTER,
@@ -286,6 +291,8 @@ impl Default for Cell {
         }
     }
 }
+
+pub use crate::splat::FloorSplat;
 
 /// Second floor material of a cell on one side of a straight line (`Cell::floor_blend`).
 /// With `n = (cos angle, sin angle)` and `d = dot(p - (0.5, 0.5), n) - offset` for a cell-local
@@ -1424,6 +1431,19 @@ pub struct World {
 impl World {
     pub fn len(&self) -> usize {
         self.cells.len()
+    }
+
+    /// The floor materials drawn at cell-local point `p` of `cell` with their weights
+    /// ([`Cell::floor_material_weights`]): `floor_mat`, then splat layers or the blend material.
+    pub fn floor_material_weights(&self, cell: CellId, p: [f32; 2]) -> [(u8, f32); 3] {
+        self.cell(cell).floor_material_weights(p)
+    }
+
+    /// The floor material drawn at cell-local point `p` of `cell` (the heaviest where several
+    /// mix): what the player sees underfoot at `(pose.x, pose.y)`, unlike `floor_mat`, which a
+    /// floor blend or splat may cover.
+    pub fn floor_material_at(&self, cell: CellId, p: [f32; 2]) -> u8 {
+        self.cell(cell).floor_material_at(p)
     }
 
     pub fn is_empty(&self) -> bool {

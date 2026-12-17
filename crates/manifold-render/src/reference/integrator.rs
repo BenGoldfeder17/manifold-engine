@@ -29,7 +29,7 @@ use manifold_assets::{
     MESH_MAT_TRANSLUCENCY_SHIFT, MESH_MAT_TRANSLUCENT_FOLIAGE, MESH_MAT_TRANSMISSION_SHIFT, MESH_MAT_TRANSMISSIVE,
     NO_MESH_TEX, TRI_MATERIAL_MASK, TRI_MATERIAL_SHIFT,
 };
-use manifold_core::gpu::unpack_floor_blend_t;
+use manifold_core::gpu::{unpack_floor_blend_t, unpack_floor_weights};
 use manifold_core::march::Surf;
 use manifold_core::rng::Rng;
 use manifold_core::topo::{EDGE_T, Xf, edge_coords, locate};
@@ -556,7 +556,26 @@ pub(crate) fn build_surface_point(p: &Prepared<'_>, hit: &TraceHit, view_dir: [f
             let cell = scene.world.cell(hit.cell);
             match surf {
                 Surf::Floor => {
-                    if let (Some(packed), Some(fb)) = (&p.blended_cells[hit.cell as usize], cell.floor_blend) {
+                    let splat = cell.floor_splat.filter(|s| s.check().is_ok());
+                    if let (Some(packed), Some(_)) = (&p.blended_cells[hit.cell as usize], splat) {
+                        // Floor splat: the layers the shader mixes, by the same weights.
+                        let layers = unpack_floor_weights(packed, [hit.pos[0], hit.pos[1]]);
+                        let mut acc: Option<(RefSurfacePoint, f32)> = None;
+                        for (mat_id, w) in layers {
+                            if w <= 0.0 {
+                                continue;
+                            }
+                            let s = eval_cell_material_id(scene, cell, surf, index, hit.pos, ng, mat_id);
+                            acc = Some(match acc {
+                                None => (s, w),
+                                Some((a, wa)) => (mix_surface_points(a, s, w / (wa + w), ng), wa + w),
+                            });
+                        }
+                        match acc {
+                            Some((s, _)) => s,
+                            None => eval_cell_material_id(scene, cell, surf, index, hit.pos, ng, cell.floor_mat),
+                        }
+                    } else if let (Some(packed), Some(fb)) = (&p.blended_cells[hit.cell as usize], cell.floor_blend) {
                         let t = unpack_floor_blend_t(packed, [hit.pos[0], hit.pos[1]]);
                         if t <= 0.0 {
                             eval_cell_material_id(scene, cell, surf, index, hit.pos, ng, cell.floor_mat)

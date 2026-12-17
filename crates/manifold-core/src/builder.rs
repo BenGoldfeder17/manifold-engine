@@ -525,6 +525,102 @@ impl WorldBuilder {
         changed
     }
 
+    /// Paint floor material `mat` over `patch` from a corner weight field, as a floor splat
+    /// ([`crate::world::FloorSplat`]): `corner_weights` has `(patch.w + 1) * (patch.h + 1)` values
+    /// in `0..=1`, row-major from the south-west corner like [`Self::set_floor_heights`] (1 =
+    /// wholly `mat` at that corner). The material's border runs where the interpolated weight
+    /// crosses one half, through cells at any angle and with as many bends as the field has, and
+    /// is continuous from cell to cell because neighbours share their corner values.
+    ///
+    /// Per cell: all four corners 1 makes the cell wholly `mat` (`floor_mat = mat`, no splat, no
+    /// floor blend); all four 0 removes a layer of `mat` painted earlier and changes nothing else; otherwise the cell gets `mat` as a splat
+    /// layer over what it shows now (its `floor_mat` and any earlier layer) and loses its floor
+    /// blend. A cell holds two layers: a layer already holding `mat` is repainted; when both hold
+    /// other materials the one with the smaller corner weights is dropped. A cell whose
+    /// `floor_mat` is already `mat` and that has no splat is left as it is. New splats take the
+    /// default border ([`crate::world::FloorSplat::DEFAULT_SHARPNESS`], `DEFAULT_NOISE`); change
+    /// it on `cell_mut(id).floor_splat`.
+    ///
+    /// Returns the number of cells changed. Error (changing nothing) for a wrong length, a weight
+    /// that is not finite or outside `0..=1`, or a patch that reaches past the builder. Only the
+    /// look changes: physics and footsteps use each cell's `floor_mat`.
+    pub fn paint_floor_splat(&mut self, patch: &Patch, mat: u8, corner_weights: &[f32]) -> Result<usize, String> {
+        use crate::world::FloorSplat;
+        let (w, h) = (patch.w as usize, patch.h as usize);
+        let want = (w + 1) * (h + 1);
+        if corner_weights.len() != want {
+            return Err(format!(
+                "paint_floor_splat: {} weights for a {}x{} patch, which needs (w + 1) * (h + 1) = {want}",
+                corner_weights.len(),
+                patch.w,
+                patch.h
+            ));
+        }
+        if let Some(k) = corner_weights.iter().position(|v| !v.is_finite() || !(0.0..=1.0).contains(v)) {
+            return Err(format!(
+                "paint_floor_splat: the weight of corner ({}, {}) is {}, outside 0..=1",
+                k % (w + 1),
+                k / (w + 1),
+                corner_weights[k]
+            ));
+        }
+        if patch.base as usize + w * h > self.cells.len() {
+            return Err(format!(
+                "paint_floor_splat: the {}x{} patch from cell {} reaches past the builder's {} cells",
+                patch.w,
+                patch.h,
+                patch.base,
+                self.cells.len()
+            ));
+        }
+        let corner = |i: usize, j: usize| (corner_weights[j * (w + 1) + i] * 255.0).round() as u8;
+        let mut changed = 0;
+        for y in 0..h {
+            for x in 0..w {
+                // The engine's corner order: SE, NE, NW, SW.
+                let wts = [corner(x + 1, y), corner(x + 1, y + 1), corner(x, y + 1), corner(x, y)];
+                let c = &mut self.cells[patch.at(x as u32, y as u32) as usize];
+                let before = (c.floor_mat, c.floor_blend, c.floor_splat);
+                if wts == [255; 4] {
+                    c.floor_mat = mat;
+                    c.floor_blend = None;
+                    c.floor_splat = None;
+                } else if wts == [0; 4] {
+                    // No `mat` here: take back a layer of it painted earlier.
+                    if let Some(mut s) = c.floor_splat {
+                        if s.layer_used(1) && s.mats[1] == mat {
+                            s.weights[1] = [0; 4];
+                        } else if s.layer_used(0) && s.mats[0] == mat {
+                            (s.mats[0], s.weights[0]) = (s.mats[1], s.weights[1]);
+                            s.weights[1] = [0; 4];
+                        }
+                        c.floor_splat = (s.layer_used(0) || s.layer_used(1)).then_some(s);
+                    }
+                } else if !(c.floor_mat == mat && c.floor_splat.is_none()) {
+                    let mut s = c.floor_splat.unwrap_or_else(|| FloorSplat::new(mat, [0; 4]));
+                    let sum = |k: usize| s.weights[k].iter().map(|&v| v as u32).sum::<u32>();
+                    if s.layer_used(1) && s.mats[1] == mat {
+                        s.weights[1] = wts;
+                    } else if !s.layer_used(1) && (!s.layer_used(0) || s.mats[0] == mat) {
+                        (s.mats[0], s.weights[0]) = (mat, wts);
+                    } else {
+                        // `mat` goes on top; of two other layers the lighter one is dropped.
+                        if s.layer_used(1) && (s.mats[0] == mat || sum(0) <= sum(1)) {
+                            (s.mats[0], s.weights[0]) = (s.mats[1], s.weights[1]);
+                        }
+                        (s.mats[1], s.weights[1]) = (mat, wts);
+                    }
+                    c.floor_splat = Some(s);
+                    c.floor_blend = None;
+                }
+                if (c.floor_mat, c.floor_blend, c.floor_splat) != before {
+                    changed += 1;
+                }
+            }
+        }
+        Ok(changed)
+    }
+
     /// Lay `patch`'s cells in texture space with its corner cell `(0, 0)` at `origin`: cell `(x, y)`
     /// gets corner `(origin.x, origin.y) + M (x, y)` (modulo 256) and the same turn and mirror.
     /// `Err` for `origin.turn > 3` or a patch outside this builder; nothing changes then.

@@ -22,11 +22,7 @@ fn cell_surface_sample(cell: u32, surf: u32, pos: vec3<f32>, n: vec3<f32>, index
   if (level < 0.0) {
     var m = custom_pbr_slots.mean[mat2];
     if (surf == SURF_FLOOR) {
-      m = mix(
-        custom_pbr_slots.mean[cell_floor_mat(sec_c)],
-        custom_pbr_slots.mean[cell_floor_blend_mat(sec_c)],
-        cell_floor_blend_t(sec_c, pos.xy),
-      );
+      m = floor_mean_at(sec_c, pos.xy);
     }
     let has_ov_slot = mat2 < 255u && m_surf != 6u;
     let base2 = select(NO_MESH_TEX, custom_pbr_slots.slots[mat2 >> 2u][mat2 & 3u], has_ov_slot);

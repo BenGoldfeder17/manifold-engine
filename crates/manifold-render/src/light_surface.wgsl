@@ -25,8 +25,8 @@ fn surface_uv_and_mat(
 ) -> vec3<f32> {
   // Returns vec3(u, v, mat_id_as_f32)
   if (surf == SURF_FLOOR) {
-    // The side of the cell's floor blend `pos` is on (primary hits blend across the band in shade_cell_primary).
-    return vec3<f32>(fract(pos.x), fract(pos.y), f32(cell_floor_mat_at(c, pos.xy)));
+    // The heaviest floor material at `pos` (primary hits mix the layers in shade_cell_primary).
+    return vec3<f32>(fract(pos.x), fract(pos.y), f32(floor_mat_at(c, pos.xy)));
   }
   if (surf == SURF_CEIL) {
     return vec3<f32>(fract(pos.x), fract(pos.y), f32(cell_ceil_mat(c)));
@@ -191,4 +191,70 @@ fn world_vnoise(w: vec2<f32>, spacing: f32, seed: u32) -> f32 {
 // Two octaves (lattice 32 and 8 cells), centred: about -0.5..0.5.
 fn world_macro_noise(w: vec2<f32>, seed: u32) -> f32 {
   return 0.6 * world_vnoise(w, 32.0, seed) + 0.4 * world_vnoise(w, 8.0, seed ^ 0x9E37u) - 0.5;
+}
+
+// Floor materials of a cell at cell-local p with their weights (they sum to 1): floor_mat, then
+// the two layers of a floor splat (`FloorSplat`, issue #100) or the material of a floor blend.
+// CPU twin: manifold_core::gpu::unpack_floor_weights.
+struct FloorLayers {
+  mats: vec3<u32>,
+  w: vec3<f32>,
+}
+
+const SPLAT_SEED_A: u32 = 0x53504Cu;
+const SPLAT_SEED_B: u32 = 0x53504Du;
+
+// Weight of one splat layer: its corner weights (word: SE, NE, NW, SW in bytes 0..3) mixed
+// bilinearly, moved by a noise on texture-space coordinates (none at weights 0 and 1, so cells
+// meet wholly painted and unpainted neighbours exactly) and sharpened around one half.
+fn splat_layer_t(c: Cell, word: u32, p: vec2<f32>, seed: u32) -> f32 {
+  if (word == 0u) { return 0.0; }
+  let b = vec4<f32>(f32(word & 0xFFu), f32((word >> 8u) & 0xFFu), f32((word >> 16u) & 0xFFu), f32(word >> 24u)) / 255.0;
+  let q = clamp(p, vec2<f32>(0.0), vec2<f32>(1.0));
+  let a = mix(mix(b.w, b.x, q.x), mix(b.z, b.y, q.x), q.y);
+  let x = c.floor_blend.x;
+  let noise = f32((x >> 10u) & 0x3Fu) / 63.0;
+  let h = max(0.5 * (1.0 - f32((x >> 16u) & 0xFFu) / 255.0), 0.002);
+  let wuv = cell_world_uv(c, p);
+  let nz = 0.5 * world_vnoise(wuv, 0.5, seed) + 0.5 * world_vnoise(wuv, 0.125, seed ^ 0x9E37u);
+  let a2 = a + (nz - 0.5) * noise * 4.0 * a * (1.0 - a);
+  return smoothstep(0.5 - h, 0.5 + h, a2);
+}
+
+fn cell_floor_layers(c: Cell, p: vec2<f32>) -> FloorLayers {
+  var o: FloorLayers;
+  o.mats = vec3<u32>(cell_floor_mat(c));
+  o.w = vec3<f32>(1.0, 0.0, 0.0);
+  if (cell_floor_splat_on(c)) {
+    let ta = splat_layer_t(c, c.floor_blend.y, p, SPLAT_SEED_A);
+    let tb = splat_layer_t(c, c.floor_blend.z, p, SPLAT_SEED_B);
+    o.mats = vec3<u32>(cell_floor_mat(c), c.floor_blend.x & 0xFFu, c.floor_blend.x >> 24u);
+    o.w = vec3<f32>((1.0 - ta) * (1.0 - tb), ta * (1.0 - tb), tb);
+  } else if (cell_floor_blend_on(c)) {
+    let t = cell_floor_blend_t(c, p);
+    o.mats.y = cell_floor_blend_mat(c);
+    o.w = vec3<f32>(1.0 - t, t, 0.0);
+  }
+  return o;
+}
+
+// The heaviest floor material at p (the earlier layer on a tie): what rays that take one
+// material see (reflections; the G-buffer's material id).
+fn floor_mat_at(c: Cell, p: vec2<f32>) -> u32 {
+  if (!cell_floor_splat_on(c)) { return cell_floor_mat_at(c, p); }
+  let l = cell_floor_layers(c, p);
+  var m = l.mats.x;
+  var w = l.w.x;
+  if (l.w.y > w) { m = l.mats.y; w = l.w.y; }
+  if (l.w.z > w) { m = l.mats.z; }
+  return m;
+}
+
+// Mean colour and roughness (custom_pbr_slots.mean) of the floor at p, mixed over its layers.
+fn floor_mean_at(c: Cell, p: vec2<f32>) -> vec4<f32> {
+  if (!cell_floor_splat_on(c)) {
+    return mix(custom_pbr_slots.mean[cell_floor_mat(c)], custom_pbr_slots.mean[cell_floor_blend_mat(c)], cell_floor_blend_t(c, p));
+  }
+  let l = cell_floor_layers(c, p);
+  return custom_pbr_slots.mean[l.mats.x] * l.w.x + custom_pbr_slots.mean[l.mats.y] * l.w.y + custom_pbr_slots.mean[l.mats.z] * l.w.z;
 }

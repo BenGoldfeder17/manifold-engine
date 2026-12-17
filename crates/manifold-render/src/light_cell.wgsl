@@ -24,7 +24,8 @@ struct CellSurfMat {
 // Procedural material plus the optional image override of one cell surface (primary hits).
 // `tex_footprint` is the true pixel footprint in cells and `cos_view` the view cosine in the
 // hit chart, both for the override's mip level. The only place primary hits on cell surfaces
-// evaluate a material (shade_cell_primary calls it once, or twice inside a floor blend's band).
+// evaluate a material (shade_cell_primary calls it once, or once per floor material where a
+// floor blend or floor splat mixes two or three).
 // An image override is sampled once, or up to three times on a steep triplanar floor.
 fn eval_cell_surface(
   mi: MatIn,
@@ -169,10 +170,13 @@ fn shade_cell_primary(h: PrimaryHit, c: Cell) -> PrimarySurface {
   let d_hit = dir_in_hit_chart(h.primary_dir, h.rot_code, h.view_flip);
   let cos_view_o = abs(dot(h.geom_n, normalize(d_hit)));
   let tex_fp = h.tex_footprint;
-  // Inside a floor blend's band (`Cell::floor_blend`) the two floor materials are evaluated and
+  // Where a floor shows more than one material (inside a floor blend's band, `Cell::floor_blend`,
+  // or where the layers of a floor splat mix, `Cell::floor_splat`) each is evaluated and they are
   // mixed by weight; everywhere else this runs once with `min_in` as it is.
-  let bt = select(0.0, cell_floor_blend_t(c, h.pos.xy), h.surf == SURF_FLOOR);
-  let two = bt > 0.0 && bt < 1.0;
+  var fl: FloorLayers;
+  fl.w = vec3<f32>(1.0, 0.0, 0.0);
+  if (h.surf == SURF_FLOOR) { fl = cell_floor_layers(c, h.pos.xy); }
+  let mixed = max(fl.w.x, max(fl.w.y, fl.w.z)) < 1.0;
   var frame_n = h.geom_n;
   var smoothed = false;
   if (PHYSICAL && h.surf == SURF_FLOOR) {
@@ -181,12 +185,13 @@ fn shade_cell_primary(h: PrimaryHit, c: Cell) -> PrimarySurface {
   }
   let dp = primary_surface_diffs(h);
   var acc: CellSurfMat;
-  for (var k = 0u; k < select(1u, 2u, two); k = k + 1u) {
+  for (var k = 0u; k < select(1u, 3u, mixed); k = k + 1u) {
     var mi = min_in;
     var wk = 1.0;
-    if (two) {
-      mi.mat = select(cell_floor_mat(c), cell_floor_blend_mat(c), k == 1u);
-      wk = select(1.0 - bt, bt, k == 1u);
+    if (mixed) {
+      wk = fl.w[k];
+      if (wk <= 0.0) { continue; }
+      mi.mat = fl.mats[k];
     }
     let sm = eval_cell_surface(mi, m_surf, tex_fp, cos_view_o, c, h.surf, h.pos, frame_n, h.index, dp);
     acc.albedo = acc.albedo + sm.albedo * wk;

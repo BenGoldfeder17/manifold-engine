@@ -26,6 +26,7 @@ pub mod motion;
 pub mod portal;
 pub mod rng;
 pub mod solid;
+pub mod splat;
 pub mod topo;
 pub mod validate;
 pub mod view;
@@ -43,6 +44,7 @@ pub use march::{Hit, Surf, clear_line, is_open_sky_cell, march, march_physical};
 pub use motion::{Body, Moved, can_stand, try_move};
 pub use portal::{GlueHandle, RuntimePortal};
 pub use rng::Rng;
+pub use splat::FloorSplat;
 pub use topo::{
     EDGE_A, EDGE_N, EDGE_T, EuclideanEmbedding, Unfolded, V2, Xf, edge_xf, find_relative_xf, locate, unfold,
     unfold_all, vertex_ring,

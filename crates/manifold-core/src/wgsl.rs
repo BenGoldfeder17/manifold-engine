@@ -315,7 +315,9 @@ fn sprite_tint(s: Sprite) -> vec3<f32> {
   return vec3<f32>(f32((s.ids.z >> 8u) & 0xFFu), f32((s.ids.z >> 16u) & 0xFFu), f32(s.ids.z >> 24u)) / 255.0;
 }
 fn plane_at(pl: vec4<f32>, p: vec2<f32>) -> f32 { return pl.x + pl.y * (p.x - 0.5) + pl.z * (p.y - 0.5); }
-fn cell_floor_blend_on(c: Cell) -> bool { return (c.floor_blend.x & 0x100u) != 0u; }
+// A floor splat (bit 9, `FloorSplat`) uses the same words in another layout: no line blend then.
+fn cell_floor_splat_on(c: Cell) -> bool { return (c.floor_blend.x & 0x200u) != 0u; }
+fn cell_floor_blend_on(c: Cell) -> bool { return (c.floor_blend.x & 0x300u) == 0x100u; }
 fn cell_floor_blend_mat(c: Cell) -> u32 { return c.floor_blend.x & 0xFFu; }
 // Blend weight of the second floor material at cell-local p: 0 = floor_mat, 1 = blend mat.
 fn cell_floor_blend_t(c: Cell, p: vec2<f32>) -> f32 {
@@ -326,7 +328,8 @@ fn cell_floor_blend_t(c: Cell, p: vec2<f32>) -> f32 {
   // smoothstep is undefined for a zero-width band: take the hard side there (d > 0, as below).
   return select(select(0.0, 1.0, d > 0.0), smoothstep(-0.5 * w, 0.5 * w, d), w > 0.0);
 }
-// Floor material at p without blending (secondary rays): the side t > 0.5 is on.
+// Floor material at p of a cell without a splat (the side of its blend line p is on); the
+// renderer's floor_mat_at also covers splats.
 fn cell_floor_mat_at(c: Cell, p: vec2<f32>) -> u32 {
   return select(cell_floor_mat(c), cell_floor_blend_mat(c), cell_floor_blend_t(c, p) > 0.5);
 }

@@ -25,6 +25,12 @@ pub struct GpuCell {
     /// values (low 16 bits x); `z` the offset's `f32` bits. `w` = UV origin ([`pack_uv_origin`]:
     /// bits 0-7 x, 8-15 y, 16-17 turn, 18 mirror, 19-31 zero). Bits 9-15 and 24-31 of `x` are
     /// reserved and written 0.
+    ///
+    /// A cell with a valid [`crate::world::FloorSplat`] packs that instead (`x` bit 9 set, which
+    /// no floor blend sets): `x` bits 0-7 layer 0's material, bits 8-9 set, bits 10-15 noise as
+    /// `round(noise * 63)`, bits 16-23 sharpness as `round(sharpness * 255)`, bits 24-31 layer
+    /// 1's material; `y` and `z` the four corner weights of layers 0 and 1 (corner `k` in byte
+    /// `k`). `w` is the UV origin as above.
     pub floor_blend: [u32; 4],
 }
 
@@ -106,16 +112,7 @@ pub fn pack_cell(world: &World, bake: &LightBake, id: CellId) -> GpuCell {
             if l.src != NO_CELL && (l.src as usize) < world.len() { world.cell(l.src).light_profile } else { 0 };
         g.light_src[k] = pack_light_src(l.src, profile);
     }
-    if let Some(b) = c.floor_blend.filter(|b| b.check().is_ok()) {
-        let snorm = |v: f32| (v * 32767.0).round() as i16 as u16 as u32;
-        let width = (b.width.clamp(0.0, 0.5) / 0.5 * 255.0).round() as u32;
-        g.floor_blend = [
-            b.mat as u32 | 0x100 | (width << 16),
-            snorm(b.angle.cos()) | (snorm(b.angle.sin()) << 16),
-            b.offset.to_bits(),
-            0,
-        ];
-    }
+    g.floor_blend[..3].copy_from_slice(&crate::splat::floor_words(c));
     g.floor_blend[3] = pack_uv_origin(&c.uv_origin);
     g
 }
@@ -135,10 +132,11 @@ pub fn unpack_edge_visuals(g: &GpuCell, e: usize) -> crate::visuals::EdgeVisuals
 
 /// Weight of a packed cell's second floor material at cell-local floor point `p`: 0 = the
 /// cell's `floor_mat`, 1 = the blend's material (the CPU twin of the WGSL `cell_floor_blend_t`,
-/// computed from the packed words). 0 everywhere for a cell without a blend.
+/// computed from the packed words). 0 everywhere for a cell without a blend, and for a cell
+/// with a floor splat (read those with [`unpack_floor_weights`], which covers both).
 pub fn unpack_floor_blend_t(g: &GpuCell, p: [f32; 2]) -> f32 {
     let [x, y, z, _] = g.floor_blend;
-    if x & 0x100 == 0 {
+    if x & 0x300 != 0x100 {
         return 0.0;
     }
     let snorm = |v: u32| (v as u16 as i16 as f32 / 32767.0).max(-1.0);
@@ -154,6 +152,8 @@ pub fn unpack_floor_blend_t(g: &GpuCell, p: [f32; 2]) -> f32 {
         0.0
     }
 }
+
+pub use crate::splat::{unpack_floor_mat_at, unpack_floor_weights};
 
 /// `floor_blend.w` of a packed cell: bits 0-7 origin x, 8-15 origin y, 16-17 quarter turn
 /// (`turn & 3`), 18 mirror, 19-31 zero.

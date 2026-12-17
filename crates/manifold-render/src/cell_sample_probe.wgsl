@@ -11,11 +11,7 @@ fn cell_surface_sample(cell: u32, surf: u32, pos: vec3<f32>, n: vec3<f32>, index
   let mat = min(u32(surface_uv_and_mat(c, surf, pos, n, index).z), 255u);
   var m = custom_pbr_slots.mean[mat];
   if (surf == SURF_FLOOR) {
-    m = mix(
-      custom_pbr_slots.mean[cell_floor_mat(c)],
-      custom_pbr_slots.mean[cell_floor_blend_mat(c)],
-      cell_floor_blend_t(c, pos.xy),
-    );
+    m = floor_mean_at(c, pos.xy);
   }
   s.albedo = max(m.rgb, vec3<f32>(0.0));
   s.rough = clamp(m.a, 0.0, 1.0);
