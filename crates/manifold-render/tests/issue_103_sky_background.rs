@@ -2,7 +2,8 @@
 //!
 //! GPU half of the fix (the CPU half is `src/sky_cache_tests.rs`): with
 //! `SkyUpdate::Background` the environment map is uploaded when the worker is done, not on the
-//! frame that moved the sun, and a change of sun illuminance uploads nothing in either mode.
+//! frame that moved the sun, and a change of sun illuminance uploads nothing in either mode
+//! (with a backdrop: once per 1/32 octave, made on the worker in `Background` mode).
 
 use manifold_core::builder::WorldBuilder;
 use manifold_core::consts::{EYE, mat};
@@ -125,6 +126,62 @@ fn blocking_lux_change_does_not_upload() {
     assert_eq!(r.environment_upload_count(), 1);
 }
 
+fn hill_backdrop() -> manifold_core::world::Backdrop {
+    let (w, h) = (64u32, 8u32);
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let solid = y as f32 >= 3.0 + 2.0 * ((x as f32) * 0.3).sin();
+            rgba.extend_from_slice(&[60, 80, 50, if solid { 255 } else { 0 }]);
+        }
+    }
+    manifold_core::world::Backdrop::new(w, h, rgba, -0.05, 0.15).expect("valid backdrop")
+}
+
+// Review of #103: with a backdrop the composite holds the sky at one scale, so a lux change past
+// a step needs a new composite. In Background mode it is made on the worker: the frame that
+// changes the lux uploads nothing, the finished composite uploads once, and a change inside a
+// step uploads nothing at all.
+#[test]
+fn backdrop_lux_change_uploads_once_per_step() {
+    let Some(ctx) = physical_context_or_skip("backdrop_lux_change_uploads_once_per_step") else { return };
+    let world = build_open_courtyard();
+    let cam = Camera { cell: 0, pos: [0.5, 0.5, EYE], ..Camera::default() };
+    for update in [SkyUpdate::Background, SkyUpdate::Blocking] {
+        let mut r = renderer(&ctx, &world, (64, 64), RayQuality::Low);
+        r.set_sky_update(update);
+        r.set_backdrop(Some(hill_backdrop()));
+        let step = |r: &mut Renderer, s: SkySettings| {
+            let _ = render_frames(&ctx, r, 1, |reset| FrameScene {
+                camera: cam,
+                world: Some(&world),
+                sky: s,
+                post: manual_exposure(14.0),
+                reset_history: reset,
+                ..FrameScene::default()
+            });
+        };
+        let mut sky = physical_sky(35.0);
+        step(&mut r, sky);
+        assert_eq!(r.environment_upload_count(), 1, "{update:?}");
+        sky.sun_illuminance_lux = 100_400.0;
+        step(&mut r, sky);
+        assert_eq!(r.environment_upload_count(), 1, "{update:?}: a change inside a step uploads nothing");
+        sky.sun_illuminance_lux = 30_000.0;
+        step(&mut r, sky);
+        if update == SkyUpdate::Background {
+            assert_eq!(r.environment_upload_count(), 1, "the frame that dims the sun does not upload");
+            assert!(r.sky_update_pending());
+            assert!(r.wait_sky_update());
+            step(&mut r, sky);
+        }
+        assert_eq!(r.environment_upload_count(), 2, "{update:?}: one upload for the new composite");
+        step(&mut r, sky);
+        assert_eq!(r.environment_upload_count(), 2, "{update:?}");
+        assert!(!r.sky_update_pending());
+    }
+}
+
 /// Measured cost of a moving sun, per frame: `cargo test -p manifold-render --test
 /// issue_103_sky_background -- --ignored --nocapture`.
 #[test]
@@ -133,13 +190,19 @@ fn moving_sun_frame_times() {
     let Some(ctx) = physical_context_or_skip("moving_sun_frame_times") else { return };
     let world = build_open_courtyard();
     let cam = Camera { cell: 4 * 8 + 4, pos: [0.5, 0.5, EYE], pitch: 20.0_f32.to_radians(), ..Camera::default() };
-    let sweep = |update: SkyUpdate, step_deg: f32, lux_step: f32| -> (f64, f64, f64, u64) {
+    let sweep = |update: SkyUpdate, step_deg: f32, lux_step: f32, backdrop: bool| -> (f64, f64, f64, u64) {
         let mut r = renderer(&ctx, &world, (1280, 720), RayQuality::High);
         r.set_sky_update(update);
+        if backdrop {
+            r.set_backdrop(Some(hill_backdrop()));
+        }
         let mut ms = Vec::with_capacity(200);
+        // Frames that uploaded a new environment map, and the others.
+        let (mut swap_ms, mut calm_ms) = (Vec::new(), Vec::new());
         for i in 0..220 {
             let mut sky = physical_sky(30.0 + (i as f32) * step_deg);
             sky.sun_illuminance_lux = 100_000.0 - (i as f32) * lux_step;
+            let uploads = r.environment_upload_count();
             let t0 = std::time::Instant::now();
             let _ = render_frames(&ctx, &mut r, 1, |reset| FrameScene {
                 camera: cam,
@@ -151,21 +214,34 @@ fn moving_sun_frame_times() {
             });
             let _ = ctx.device.poll(wgpu::PollType::wait_indefinitely());
             if i >= 20 {
-                ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+                let t = t0.elapsed().as_secs_f64() * 1000.0;
+                ms.push(t);
+                if r.environment_upload_count() > uploads { swap_ms.push(t) } else { calm_ms.push(t) }
             }
+        }
+        if update == SkyUpdate::Background && !swap_ms.is_empty() && !calm_ms.is_empty() {
+            let mean = |v: &[f64]| v.iter().sum::<f64>() / (v.len() as f64);
+            println!(
+                "    background frames with an upload: {} at mean {:.2} ms, without: {} at mean {:.2} ms",
+                swap_ms.len(),
+                mean(&swap_ms),
+                calm_ms.len(),
+                mean(&calm_ms)
+            );
         }
         ms.sort_by(f64::total_cmp);
         let mean = ms.iter().sum::<f64>() / (ms.len() as f64);
         (ms[ms.len() / 2], mean, ms[ms.len() - 1], r.environment_upload_count())
     };
-    for (name, step, lux_step) in [
-        ("static sun", 0.0, 0.0),
-        ("lux only", 0.0, 100.0),
-        ("0.02 deg/frame", 0.02, 0.0),
-        ("0.2 deg/frame", 0.2, 0.0),
+    for (name, step, lux_step, backdrop) in [
+        ("static sun", 0.0, 0.0, false),
+        ("lux only", 0.0, 100.0, false),
+        ("lux + backdrop", 0.0, 400.0, true),
+        ("0.02 deg/frame", 0.02, 0.0, false),
+        ("0.2 deg/frame", 0.2, 0.0, false),
     ] {
-        let (bm, ba, bx, bu) = sweep(SkyUpdate::Blocking, step, lux_step);
-        let (gm, ga, gx, gu) = sweep(SkyUpdate::Background, step, lux_step);
+        let (bm, ba, bx, bu) = sweep(SkyUpdate::Blocking, step, lux_step, backdrop);
+        let (gm, ga, gx, gu) = sweep(SkyUpdate::Background, step, lux_step, backdrop);
         println!(
             "issue 103 {name:>15}: blocking median {bm:6.2} mean {ba:6.2} max {bx:6.2} ms ({bu} uploads) | \
              background median {gm:6.2} mean {ga:6.2} max {gx:6.2} ms ({gu} uploads)"

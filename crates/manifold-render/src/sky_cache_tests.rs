@@ -198,6 +198,173 @@ fn issue_103_background_build_composites_the_backdrop() {
     assert_eq!(cache.source_map().unwrap().texels(), blocking.source_map().unwrap().texels());
 }
 
+fn backdrop() -> Arc<Backdrop> {
+    Arc::new(Backdrop::new(8, 4, vec![200u8; 8 * 4 * 4], -0.05, 0.3).unwrap())
+}
+
+// Issue #103 (review): the sky scale under a backdrop moves in 1/32-octave steps, keeps 0 and 1
+// exact, and leaves at most half a step (1.1 %) to the decode factor.
+#[test]
+fn issue_103_backdrop_sky_scale_steps() {
+    assert_eq!(backdrop_sky_scale(1.0), 1.0);
+    assert_eq!(backdrop_sky_scale(1.004), 1.0);
+    assert_eq!(backdrop_sky_scale(0.5), 0.5);
+    assert_eq!(backdrop_sky_scale(0.0), 0.0);
+    assert_eq!(backdrop_sky_scale(f32::NAN), 0.0);
+    for i in 0..2000 {
+        let s = 1.0e-6 * 1.013f32.powi(i);
+        let q = backdrop_sky_scale(s);
+        assert!((s / q - 1.0).abs() < 0.011, "{s} composites at {q}");
+    }
+}
+
+// Issue #103 (review): with a backdrop, a lux change inside one composite step uploads nothing in
+// either mode; the decode factor and the SH carry the change.
+#[test]
+fn issue_103_backdrop_small_lux_change_uploads_nothing() {
+    for update in [SkyUpdate::Blocking, SkyUpdate::Background] {
+        let mut cache = SkyCache::default();
+        cache.set_update(update);
+        cache.set_backdrop(Some(backdrop()));
+        let mut sky = physical_sky(35.0);
+        let a = apply(&mut cache, &sky);
+        let (rev, upload) = (cache.source_revision(), cache.frame().unwrap().upload);
+        sky.sun_illuminance_lux = 100_500.0;
+        let b = apply(&mut cache, &sky);
+        assert_eq!(cache.source_revision(), rev, "{update:?}");
+        assert_eq!(cache.frame().unwrap().upload, upload, "{update:?}: no new upload");
+        assert!(!cache.update_pending(), "{update:?}: no composite job");
+        assert!((b.ground[3] / a.ground[3] - 1.005).abs() < 1.0e-5, "{update:?}: decode follows the lux");
+        assert!((b.sky_sh[0][1] / a.sky_sh[0][1] - 1.005).abs() < 1.0e-5, "{update:?}: SH follows the lux");
+    }
+}
+
+// Issue #103 (review): with a backdrop in Background mode, a lux change past a step is composited
+// on the worker: the frame that asks keeps its upload and its source, and the composite that
+// lands is the one a blocking renderer makes for the same settings.
+#[test]
+fn issue_103_backdrop_lux_change_composites_on_the_worker() {
+    let mut cache = SkyCache::default();
+    cache.set_update(SkyUpdate::Background);
+    cache.set_backdrop(Some(backdrop()));
+    let mut sky = physical_sky(35.0);
+    let a = apply(&mut cache, &sky);
+    let (rev, upload) = (cache.source_revision(), cache.frame().unwrap().upload);
+
+    sky.sun_illuminance_lux = 50_000.0;
+    let b = apply(&mut cache, &sky);
+    assert_eq!(cache.source_revision(), rev, "a lux change never rebuilds the sky");
+    assert_eq!(cache.frame().unwrap().upload, upload, "the frame that asks does not upload");
+    assert_eq!(cache.background_composites(), 1);
+    assert_eq!(cache.background_builds(), 0);
+    assert!(cache.update_pending());
+    // Meanwhile the old composite is shown rescaled (sky exact, backdrop dimmed with it).
+    assert!((b.ground[3] / a.ground[3] - 0.5).abs() < 1.0e-6);
+
+    assert!(cache.wait_pending());
+    let c = apply(&mut cache, &sky);
+    assert_eq!(cache.source_revision(), rev);
+    let landed = cache.frame().unwrap().upload;
+    assert_ne!(landed, upload, "the finished composite uploads once");
+    assert!(!cache.update_pending());
+    let _ = apply(&mut cache, &sky);
+    assert_eq!(cache.frame().unwrap().upload, landed);
+
+    let mut blocking = SkyCache::default();
+    blocking.set_backdrop(Some(backdrop()));
+    let _ = apply(&mut blocking, &physical_sky(35.0));
+    let want = apply(&mut blocking, &sky);
+    assert_eq!(bytemuck::bytes_of(&c), bytemuck::bytes_of(&want));
+    assert_eq!(cache.source_map().unwrap().texels(), blocking.source_map().unwrap().texels());
+}
+
+// Issue #103 (review): a sun that dims smoothly with a backdrop composites once per step, all of
+// them on the worker, and never rebuilds the sky.
+#[test]
+fn issue_103_backdrop_smooth_dimming_composites_once_per_step() {
+    let mut cache = SkyCache::default();
+    cache.set_update(SkyUpdate::Background);
+    cache.set_backdrop(Some(backdrop()));
+    let mut sky = physical_sky(35.0);
+    let _ = apply(&mut cache, &sky);
+    let mut uploads = vec![cache.frame().unwrap().upload];
+    // One octave in 64 frames: two frames per composite step.
+    for i in 1..=64 {
+        sky.sun_illuminance_lux = 100_000.0 * (-(i as f32) / 64.0).exp2();
+        let _ = apply(&mut cache, &sky);
+        cache.wait_pending();
+        let up = cache.frame().unwrap().upload;
+        if uploads.last() != Some(&up) {
+            uploads.push(up);
+        }
+    }
+    let _ = apply(&mut cache, &sky);
+    assert_eq!(cache.source_revision(), 1, "the sky is never rebuilt");
+    let composites = cache.background_composites();
+    assert!((30..=34).contains(&composites), "{composites} composites for one octave");
+    // Every upload after the first comes from a worker composite.
+    assert!(uploads.len() as u64 <= composites + 1, "{} uploads, {composites} composites", uploads.len());
+}
+
+// Issue #103 (review): in Blocking mode a lux change past a step composites inside the frame,
+// once, and leaves the sky source alone.
+#[test]
+fn issue_103_backdrop_blocking_lux_change_composites_once() {
+    let mut cache = SkyCache::default();
+    cache.set_backdrop(Some(backdrop()));
+    let mut sky = physical_sky(35.0);
+    let _ = apply(&mut cache, &sky);
+    let (rev, upload) = (cache.source_revision(), cache.frame().unwrap().upload);
+    sky.sun_illuminance_lux = 25_000.0;
+    let _ = apply(&mut cache, &sky);
+    let once = cache.frame().unwrap().upload;
+    assert_ne!(once, upload);
+    let _ = apply(&mut cache, &sky);
+    assert_eq!(cache.frame().unwrap().upload, once);
+    assert_eq!(cache.source_revision(), rev);
+    assert!(!cache.update_pending());
+}
+
+// Issue #103 (review): a cancelled background build stops early and sends nothing, and the cache
+// starts its next build once the cancelled one has ended.
+#[test]
+fn issue_103_cancelled_build_stops_and_the_next_one_starts() {
+    let key = PhysicalKey {
+        params: AtmosphereParams::from_sky(&physical_sky(30.0)),
+        sun_dir_built: dir_from_el_az(30.0, 0.0),
+        built_lux: 100_000.0,
+        night: crate::night_sky::NightKey::from_sky(&physical_sky(30.0)),
+        clouds: None,
+    };
+    let pending = PendingBuild::spawn(SkyJob::Build(SkyBuildJob { key, atmosphere: None, backdrop: None }))
+        .unwrap_or_else(|_| panic!("a worker thread starts"));
+    pending.cancel();
+    assert!(pending.wait().is_none(), "a build cancelled during its first step sends no sky");
+
+    let mut cache = SkyCache::default();
+    cache.set_update(SkyUpdate::Background);
+    let mut sky = physical_sky(30.0);
+    let _ = apply(&mut cache, &sky);
+    sky.sun_dir = dir_from_el_az(31.0, 0.0);
+    let _ = apply(&mut cache, &sky);
+    assert_eq!(cache.background_builds(), 1);
+    sky.model = SkyModel::Gradient;
+    let _ = apply(&mut cache, &sky);
+    sky.model = SkyModel::Physical;
+    let _ = apply(&mut cache, &sky);
+    assert!(!cache.update_pending(), "the cancelled build is gone");
+    sky.sun_dir = dir_from_el_az(32.0, 0.0);
+    let start = std::time::Instant::now();
+    while cache.background_builds() < 2 {
+        assert!(start.elapsed().as_secs() < 30, "a new build must start once the cancelled one has ended");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let _ = apply(&mut cache, &sky);
+    }
+    cache.wait_pending();
+    let settled = apply(&mut cache, &sky);
+    assert_eq!(settled.sky_sh, apply(&mut SkyCache::default(), &sky).sky_sh);
+}
+
 fn luminance(c: [f32; 3]) -> f32 {
     0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
 }

@@ -8,7 +8,8 @@ use crate::env_map::{
 };
 use crate::passes::PassCtx;
 use crate::sky_build::{
-    PendingBuild, PhysicalKey, Polled, SkyBuildJob, SkyBuildResult, SkyUpdate, compute_store_scale, run_job,
+    CompositeJob, CompositeResult, PendingBuild, PhysicalKey, Polled, SkyBuildJob, SkyBuildResult, SkyJob,
+    SkyJobResult, SkyUpdate, backdrop_sky_scale, compute_store_scale, run_composite, run_job,
 };
 use crate::{Renderer, ShadingModel};
 use bytemuck::{Pod, Zeroable};
@@ -658,14 +659,21 @@ pub(crate) struct SkyCache {
     atmosphere: Option<(AtmosphereParams, Arc<Atmosphere>)>,
     physical_key: Option<PhysicalKey>,
     update: SkyUpdate,
-    /// The background build in flight (at most one).
+    /// The background job in flight (at most one: a build or a backdrop composite).
     pending: Option<PendingBuild>,
+    /// A cancelled background job that may still be finishing its current step; no new job
+    /// starts until it has ended.
+    draining: Option<PendingBuild>,
     /// A finished background build that the next physical frame swaps in.
     ready: Option<Box<SkyBuildResult>>,
+    /// A finished background backdrop composite that the next physical frame swaps in.
+    ready_composite: Option<Box<CompositeResult>>,
     /// Set when a worker thread could not be started or died: builds stay on the render thread.
     background_failed: bool,
     /// Background builds started since creation.
     background_builds: u64,
+    /// Background backdrop composites started since creation.
+    background_composites: u64,
     /// Composite and SH a build made for the source installed this frame.
     prebuilt: Option<Prebuilt>,
     source: Option<SkySource>,
@@ -673,6 +681,9 @@ pub(crate) struct SkyCache {
     source_kind: SkyModel,
     composited: Option<Arc<EnvironmentMap>>,
     composited_key: Option<(u64, u64, u32, u32)>,
+    /// Scale the sky had under the backdrop in `composited` (`SkyModel::Physical`: the quantised
+    /// live-over-built sun illuminance; other models: their intensity).
+    composited_scale: f32,
     active_revision: u64,
     store_scale: f32,
     sh_source: [[f32; 3]; 9],
@@ -725,21 +736,80 @@ impl SkyCache {
     pub(crate) fn wait_pending(&mut self) -> bool {
         if let Some(pending) = self.pending.take() {
             match pending.wait() {
-                Some(res) => self.ready = Some(res),
+                Some(res) => self.store_result(res),
                 None => self.background_failed = true,
             }
         }
-        self.ready.is_some()
+        self.ready.is_some() || self.ready_composite.is_some()
     }
 
-    /// Whether a background build is running or waiting to be swapped in.
+    /// Whether a background job is running or its result is waiting to be swapped in.
     pub(crate) fn update_pending(&self) -> bool {
-        self.pending.is_some() || self.ready.is_some()
+        self.pending.is_some() || self.ready.is_some() || self.ready_composite.is_some()
     }
 
+    fn store_result(&mut self, res: SkyJobResult) {
+        match res {
+            SkyJobResult::Build(res) => self.ready = Some(res),
+            SkyJobResult::Composite(res) => self.ready_composite = Some(res),
+        }
+    }
+
+    /// Take the result of the background job in flight if it is done.
+    fn poll_pending(&mut self) {
+        if let Some(pending) = &self.pending {
+            match pending.poll() {
+                Polled::Ready(res) => {
+                    self.pending = None;
+                    self.store_result(res);
+                }
+                Polled::Running => {}
+                Polled::Lost => {
+                    self.pending = None;
+                    self.background_failed = true;
+                }
+            }
+        }
+    }
+
+    /// Drop the background job in flight and any result waiting. The worker stops at its next
+    /// step; until it has, no other background job starts.
     fn cancel_background(&mut self) {
-        self.pending = None;
+        if let Some(pending) = self.pending.take() {
+            pending.cancel();
+            self.draining = Some(pending);
+        }
         self.ready = None;
+        self.ready_composite = None;
+    }
+
+    /// Whether a new background job may start now: none in flight, none still draining.
+    fn worker_free(&mut self) -> bool {
+        if self.pending.is_some() {
+            return false;
+        }
+        if let Some(draining) = &self.draining {
+            if matches!(draining.poll(), Polled::Running) {
+                return false;
+            }
+            self.draining = None;
+        }
+        true
+    }
+
+    /// Start `job` in the background. `Err` hands it back when no thread could be started (the
+    /// cache then stays on the render thread).
+    fn spawn_job(&mut self, job: SkyJob) -> Result<(), Box<SkyJob>> {
+        match PendingBuild::spawn(job) {
+            Ok(pending) => {
+                self.pending = Some(pending);
+                Ok(())
+            }
+            Err(job) => {
+                self.background_failed = true;
+                Err(job)
+            }
+        }
     }
 
     fn physical_job(&self, key: PhysicalKey) -> SkyBuildJob {
@@ -764,6 +834,16 @@ impl SkyCache {
         self.prebuilt = Some(Prebuilt { composited: res.composited, sh: res.sh });
     }
 
+    /// Make `res` the backdrop composite in use; returns its SH.
+    fn install_composite(&mut self, res: CompositeResult) -> [[f32; 3]; 9] {
+        self.store_scale = res.store_scale;
+        self.composited = Some(res.map);
+        self.composited_scale = res.sky_scale;
+        self.composited_key = Some((res.source_revision, res.backdrop_revision, 0, res.sky_scale.to_bits()));
+        self.active_revision = self.active_revision.wrapping_add(1);
+        res.sh
+    }
+
     /// Revision of the sky source (bumped on every rebuild).
     #[cfg(test)]
     pub(crate) fn source_revision(&self) -> u64 {
@@ -774,6 +854,12 @@ impl SkyCache {
     #[cfg(test)]
     pub(crate) fn background_builds(&self) -> u64 {
         self.background_builds
+    }
+
+    /// Background backdrop composites started since creation.
+    #[cfg(test)]
+    pub(crate) fn background_composites(&self) -> u64 {
+        self.background_composites
     }
 
     pub(crate) fn frame(&self) -> Option<&SkyFrame> {
@@ -872,19 +958,7 @@ impl SkyCache {
                 };
 
                 // Swap in a finished background build.
-                if let Some(pending) = &self.pending {
-                    match pending.poll() {
-                        Polled::Ready(res) => {
-                            self.pending = None;
-                            self.ready = Some(res);
-                        }
-                        Polled::Running => {}
-                        Polled::Lost => {
-                            self.pending = None;
-                            self.background_failed = true;
-                        }
-                    }
-                }
+                self.poll_pending();
                 let first = self.source.is_none() || self.source_kind != SkyModel::Physical;
                 if let Some(res) = self.ready.take()
                     && !first
@@ -909,17 +983,15 @@ impl SkyCache {
                         let res = run_job(self.physical_job(live));
                         self.install_physical(res);
                         base_changed = true;
-                    } else if self.pending.is_none() {
-                        match PendingBuild::spawn(self.physical_job(live)) {
-                            Ok(pending) => {
-                                self.pending = Some(pending);
-                                self.background_builds += 1;
-                            }
+                    } else if self.worker_free() {
+                        match self.spawn_job(SkyJob::Build(self.physical_job(live))) {
+                            Ok(()) => self.background_builds += 1,
                             Err(job) => {
-                                self.background_failed = true;
-                                let res = run_job(*job);
-                                self.install_physical(res);
-                                base_changed = true;
+                                if let SkyJob::Build(job) = *job {
+                                    let res = run_job(job);
+                                    self.install_physical(res);
+                                    base_changed = true;
+                                }
                             }
                         }
                     }
@@ -999,27 +1071,84 @@ impl SkyCache {
         }
 
         // Composite optional cylindrical backdrop over the sky source in root frame / cd/m2.
-        let (upload_yaw, effective_intensity) = if let Some(ref bd) = self.backdrop {
-            let ckey = (self.source_revision, self.backdrop_revision, yaw.to_bits(), intensity.to_bits());
+        let (upload_yaw, effective_intensity) = if let Some(bd) = self.backdrop.clone() {
+            let physical = effective == SkyModel::Physical;
+            // The backdrop does not follow the sun, so the physical sky's scale is baked into the
+            // composite, in steps (`backdrop_sky_scale`); the decode factor shows the rest.
+            let sky_scale = if physical { backdrop_sky_scale(intensity) } else { intensity };
+            let ckey = (self.source_revision, self.backdrop_revision, yaw.to_bits(), sky_scale.to_bits());
+            // A finished background composite of the installed source and backdrop.
+            if let Some(res) = self.ready_composite.take()
+                && physical
+                && res.source_revision == self.source_revision
+                && res.backdrop_revision == self.backdrop_revision
+                && yaw.to_bits() == 0
+            {
+                prebuilt_sh = Some(self.install_composite(*res));
+            }
             if self.composited_key != Some(ckey) {
-                let built = prebuilt.as_mut().and_then(|p| p.composited.take()).filter(|c| {
-                    c.backdrop_revision == self.backdrop_revision && yaw.to_bits() == 0 && intensity == 1.0
-                });
-                if let Some(built) = built {
+                // In Background mode a physical sky whose scale alone changed keeps a composite of
+                // its source (the one in use, or the one its build made at scale 1) until the
+                // worker has made the new one.
+                let background =
+                    physical && sky_scale > 0.0 && self.update == SkyUpdate::Background && !self.background_failed;
+                let current_fits = self.composited.is_some()
+                    && self.composited_scale > 0.0
+                    && self.composited_key.is_some_and(|(s, b, y, _)| {
+                        s == self.source_revision && b == self.backdrop_revision && y == yaw.to_bits()
+                    });
+                let built = prebuilt
+                    .as_mut()
+                    .and_then(|p| p.composited.take())
+                    .filter(|c| c.backdrop_revision == self.backdrop_revision && yaw.to_bits() == 0);
+                if let Some(built) = built
+                    && (sky_scale == 1.0 || background)
+                {
                     self.store_scale = built.store_scale;
                     self.composited = Some(built.map);
+                    self.composited_scale = 1.0;
+                    self.composited_key =
+                        Some((self.source_revision, self.backdrop_revision, yaw.to_bits(), 1.0f32.to_bits()));
+                    self.active_revision = self.active_revision.wrapping_add(1);
                     prebuilt_sh = prebuilt.as_ref().map(|p| p.sh);
-                } else {
+                } else if !(background && current_fits) {
                     let base_map = self.source.as_ref().unwrap().as_map();
-                    let comp = Arc::new(base_map.composite_backdrop_with_transform(bd, yaw, intensity));
+                    let comp = Arc::new(base_map.composite_backdrop_with_transform(&bd, yaw, sky_scale));
                     self.store_scale = compute_store_scale(&comp);
                     self.composited = Some(comp);
+                    self.composited_scale = sky_scale;
+                    self.composited_key = Some(ckey);
+                    self.active_revision = self.active_revision.wrapping_add(1);
+                    prebuilt_sh = None;
                 }
-                self.composited_key = Some(ckey);
-                self.active_revision = self.active_revision.wrapping_add(1);
+                if self.composited_key != Some(ckey)
+                    && background
+                    && self.worker_free()
+                    && let Some(SkySource::Owned(src)) = &self.source
+                {
+                    let job = CompositeJob {
+                        source: Arc::clone(src),
+                        source_revision: self.source_revision,
+                        backdrop: Arc::clone(&bd),
+                        backdrop_revision: self.backdrop_revision,
+                        sky_scale,
+                    };
+                    match self.spawn_job(SkyJob::Composite(job)) {
+                        Ok(()) => self.background_composites += 1,
+                        Err(job) => {
+                            if let SkyJob::Composite(job) = *job {
+                                prebuilt_sh = Some(self.install_composite(run_composite(job)));
+                            }
+                        }
+                    }
+                }
             }
-            (0.0f32, 1.0f32)
+            // What the composite's sky scale leaves to the decode factor (exactly 1 when the sun
+            // illuminance is the one the sky was built at).
+            let rest = if physical && self.composited_scale > 0.0 { intensity / self.composited_scale } else { 1.0 };
+            (0.0f32, rest)
         } else {
+            self.ready_composite = None;
             if self.composited.is_some() {
                 self.composited = None;
                 self.composited_key = None;
@@ -1274,8 +1403,15 @@ impl Renderer {
     /// Choose how the physical sky (`SkyModel::Physical`) is rebuilt when the sun moves:
     /// [`SkyUpdate::Blocking`] (the default: inside the frame, deterministic) or
     /// [`SkyUpdate::Background`] (on a worker thread; the sky dome follows a frame or so later,
-    /// the direct sun is exact every frame). A change of `sun_illuminance_lux` alone never
-    /// rebuilds in either mode: the built sky is rescaled.
+    /// the direct sun's direction and strength every frame, its colour after a turbidity or
+    /// ground-albedo change only when the new sky lands).
+    ///
+    /// A change of `sun_illuminance_lux` alone rescales the built sky: nothing is rebuilt or
+    /// uploaded, unless a backdrop is set (the backdrop keeps its own brightness, so the
+    /// composite is remade each time the illuminance has moved 1/32 of an octave, about 2 %, and
+    /// uploaded once; in `Background` mode on the worker, showing the old composite rescaled
+    /// until then) or a moon or night layer is on (the sky is then rebuilt like after a sun
+    /// move).
     pub fn set_sky_update(&mut self, update: SkyUpdate) {
         self.env.sky.set_update(update);
     }
