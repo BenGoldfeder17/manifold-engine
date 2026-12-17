@@ -364,3 +364,45 @@ fn decode(file: &[u8], key: u64) -> Option<MaterialOverride> {
         macro_hue,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A well-formed file (valid checksum) of `MaterialOverride::new`'s scalars that ends right
+    /// after the albedo's size, which declares `width x height` texels with none behind it.
+    fn forged(key: u64, width: u32, height: u32) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(MAGIC);
+        body.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        body.extend_from_slice(&key.to_le_bytes());
+        // emissive rgb, emissive_strength, scale, macro_strength, anti_tiling, scroll, macro_hue
+        for v in [0.0f32, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0] {
+            body.extend_from_slice(&v.to_le_bytes());
+        }
+        body.extend_from_slice(&[0, 0, 0, 1]);
+        body.extend_from_slice(&width.to_le_bytes());
+        body.extend_from_slice(&height.to_le_bytes());
+        let sum = checksum(&body);
+        body.extend_from_slice(&sum.to_le_bytes());
+        body
+    }
+
+    /// A header whose checksum is right still cannot make `decode` allocate for texels the file
+    /// does not hold: sides above the cap and sizes beyond the bytes left are both refused (#133).
+    #[test]
+    fn a_forged_size_with_a_valid_checksum_is_refused_before_allocating() {
+        let key = 0x1234_5678_9ABC_DEF0;
+        assert!(decode(&forged(key, 100_000, 100_000), key).is_none(), "side above MAX_SIDE");
+        assert!(decode(&forged(key, MAX_SIDE, MAX_SIDE), key).is_none(), "256 MiB declared, none present");
+        assert!(decode(&forged(key, 0, 4), key).is_none(), "zero side");
+
+        // The same layout with the texels present is a valid entry, so the refusals above are
+        // the size checks and not a malformed header.
+        let o = MaterialOverride::new(AtlasImage { width: 2, height: 1, rgba: vec![7; 8] });
+        let good = encode(key, &o).unwrap();
+        assert_eq!(decode(&good, key), Some(o));
+        let header = forged(key, 2, 1);
+        assert_eq!(&good[..header.len() - 8], &header[..header.len() - 8]);
+    }
+}
