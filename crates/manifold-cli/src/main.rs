@@ -896,6 +896,7 @@ fn cmd_shot(args: &[String]) -> Result<(), String> {
         rgba = res.0;
         w = res.1;
         h = res.2;
+        session.recycle_visual_entities(meshes);
     }
 
     let img = AtlasImage { width: w, height: h, rgba };
@@ -1506,6 +1507,7 @@ fn run_bench_walk_cost(
                 }
                 reports.push(rep);
             }
+            session.recycle_visual_entities(meshes);
         }
     }
 
@@ -1687,6 +1689,7 @@ fn encode_bench_step(
                 view_player: 0,
             };
             renderer.render_frame(&ctx.device, &ctx.queue, &mut enc, out_view, &scene);
+            session.recycle_visual_entities(meshes);
         }
     }
     ctx.queue.submit([enc.finish()]);
@@ -1763,6 +1766,7 @@ fn run_bench_passes(
                 renderer.render_frame(&ctx.device, &ctx.queue, &mut enc, out_view, &scene);
                 let t2 = Instant::now();
                 ctx.queue.submit([enc.finish()]);
+                session.recycle_visual_entities(meshes);
                 (t1, t2)
             }
         };
@@ -2891,6 +2895,7 @@ fn run_playtest(
                 view_player: 0,
             };
             let (rgba, w, h) = renderer.render_to_rgba8(&ctx.device, &ctx.queue, &scene);
+            session.recycle_visual_entities(meshes);
             fs::create_dir_all(out_dir).map_err(|e| format!("failed creating '{}': {e}", out_dir.display()))?;
             let shot_path = out_dir.join(shot_name);
             let img = AtlasImage { width: w, height: h, rgba };

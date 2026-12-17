@@ -418,6 +418,58 @@ fn a_recycled_frame_leaves_nothing_behind() {
     assert_eq!(frame_bytes(&a), frame_bytes(&b));
 }
 
+#[test]
+fn the_pose_cache_holds_two_builds_of_poses_and_shrinks_with_the_scene() {
+    let world = open_grid_world(4, 4);
+    let ids = tube_ids(6);
+    let reg = crowd_registry(6);
+    let frame_tris = |tubes: usize| tubes * 4_000 + 12;
+    // Everything moving: the poses of this build and the one before (which the next build poses
+    // over), nothing more.
+    for b in 0..8usize {
+        let times: Vec<f32> = (0..6).map(|i| 0.01 * b as f32 + 0.1 * i as f32).collect();
+        let _ = reg.build_gpu_frame(&world, &crowd(&ids, &times, 0.01 * b as f32));
+        assert_eq!(reg.frame_build_stats().poses_reused, 0);
+        let held = reg.pose_cache_tris();
+        assert!(held <= 2 * frame_tris(6), "build {b}: {held}");
+        if b > 0 {
+            assert_eq!(held, 2 * frame_tris(6), "build {b}");
+        }
+    }
+    // One actor left: a few builds later the cache holds two of its poses, not the crowd's.
+    for b in 8..20usize {
+        let _ = reg.build_gpu_frame(&world, &crowd(&ids[..1], &[0.01 * b as f32], 0.01 * b as f32));
+    }
+    assert_eq!(reg.pose_cache_tris(), 2 * frame_tris(1));
+}
+
+#[test]
+fn building_frames_from_a_worker_of_another_rayon_pool_does_not_deadlock() {
+    // A game that builds frames on its own rayon pool. While one build waits for its posing
+    // threads it holds the registry's frame lock, so its thread must not start the build queued
+    // behind it on the same registry.
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let world = open_grid_world(4, 4);
+        let ids = tube_ids(8);
+        let mut reg = crowd_registry(8);
+        reg.set_pose_threads(4);
+        let game_pool = rayon_core::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        game_pool.install(|| {
+            rayon_core::scope(|s| {
+                s.spawn(|_| {
+                    let _ = reg.build_gpu_frame(&world, &crowd(&ids, &[0.9; 8], 0.4));
+                });
+                let times: Vec<f32> = (0..8).map(|i| 0.1 * i as f32).collect();
+                let _ = reg.build_gpu_frame(&world, &crowd(&ids, &times, 0.2));
+                assert!(reg.frame_build_stats().pose_threads > 1, "the first build poses in parallel");
+            });
+        });
+        let _ = done.send(());
+    });
+    assert!(finished.recv_timeout(std::time::Duration::from_secs(120)).is_ok(), "the frame builds deadlocked");
+}
+
 /// `cargo test -p manifold-assets --release --test issue_96_pose_pool -- --ignored --nocapture`
 ///
 /// The case from the issue: 16 distinct poses of a 4,800-triangle skinned mesh per build, with

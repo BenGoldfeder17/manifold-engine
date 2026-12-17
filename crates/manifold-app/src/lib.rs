@@ -959,6 +959,7 @@ pub fn verify_world(
             };
             frame = shot_renderer.render_to_rgba8(&ctx.device, &ctx.queue, &scene);
         }
+        session.recycle_visual_entities(meshes);
         let image = manifold_assets::AtlasImage { width: frame.1, height: frame.2, rgba: frame.0 };
         let shot_path = out_dir.join(format!("shot_{i}.png"));
         std::fs::write(&shot_path, image.encode_png()?)
@@ -1373,6 +1374,7 @@ where
             out_w = res.1;
             out_h = res.2;
         }
+        sess.recycle_visual_entities(meshes);
         stats.last_render_size = renderer.render_size();
         stats.frames += 1;
         stats.frame_secs.push(frame_start.elapsed().as_secs_f32());
@@ -1526,6 +1528,7 @@ where
                 scene.hud = None;
             }
             renderer.render_frame_in_rect(&ctx.device, &ctx.queue, &mut enc, &target_view, rect.as_array(), &scene);
+            sess.recycle_visual_entities(meshes);
         }
         ctx.queue.submit([enc.finish()]);
         stats.frames += 1;

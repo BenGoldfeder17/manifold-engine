@@ -1417,7 +1417,9 @@ impl AssetRegistry {
     /// [`AssetRegistry::build_gpu_frame_with_clips`]: the calling thread and workers of one
     /// persistent pool shared by the process. `0` = automatic: one per
     /// [`crate::POSE_MIN_TRIS_PER_THREAD`] triangles to pose, capped at the core count and
-    /// [`crate::MAX_POSE_THREADS`]. Frame contents are byte-identical regardless of thread count.
+    /// [`crate::MAX_POSE_THREADS`]. A build never uses more than [`crate::MAX_POSE_THREADS`]
+    /// threads, so a larger count acts as that many. Frame contents are byte-identical regardless
+    /// of thread count.
     pub fn set_pose_threads(&mut self, threads: usize) {
         self.frame_state.get_mut().pose_threads = threads;
     }
@@ -1431,7 +1433,7 @@ impl AssetRegistry {
     /// [`AssetRegistry::build_gpu_frame`] / [`AssetRegistry::build_gpu_frame_with_clips`] writes
     /// into its allocations instead of making new ones. Optional: a frame that is simply dropped
     /// costs the next build a fresh allocation the size of its posed triangles (which the system
-    /// has to page in again, about a millisecond per 50,000 posed triangles). Up to four frames
+    /// has to page in again, about 0.6 ms for 77,000 posed triangles). Up to four frames
     /// are kept (one per split-screen view); a frame larger than
     /// [`AssetRegistry::mesh_pool_budget`] triangles is dropped.
     pub fn recycle_gpu_frame(&self, frame: MeshGpuFrame) {
@@ -1446,7 +1448,9 @@ impl AssetRegistry {
     /// Triangles the frame builder holds between builds for animated meshes: the posed BVHs of
     /// the last [`crate::POSE_KEEP_BUILDS`] builds (a placement whose mesh, clip and wrapped time
     /// are unchanged reuses its pose instead of posing again) and spare buffers the next poses
-    /// are written into. Kept at or below [`AssetRegistry::mesh_pool_budget`].
+    /// are written into. With everything moving that is about twice the posed triangles of one
+    /// frame (96 bytes each), and the spare buffers shrink with the scene; never more than
+    /// [`AssetRegistry::mesh_pool_budget`] (held apart from the static pool's own budget).
     pub fn pose_cache_tris(&self) -> usize {
         self.frame_state.lock().pose_cache.held_tris()
     }
@@ -2827,6 +2831,7 @@ impl AssetRegistry {
                 work.push((ji, signature));
             }
         }
+        st.pose_cache.retire_unreachable(build_num);
         let mut rebuild_marked: std::collections::HashSet<(usize, u32)> = std::collections::HashSet::new();
         for &(ji, _) in &work {
             let job = &mut jobs[ji];
@@ -2870,7 +2875,7 @@ impl AssetRegistry {
                 })
             })
             .collect();
-        {
+        let threads = {
             let topologies = &st.topologies;
             crate::pose_pool::run_claimed(threads, work.len(), &|n| {
                 let wi = claim_order[n];
@@ -2881,8 +2886,8 @@ impl AssetRegistry {
                 out.kind = crate::pose_eval::with_pose_scratch(|scratch| {
                     meshes[job.mesh].pose_for_frame_into(job.clip, job.time, top, job.rebuild, scratch, &mut out.bvh)
                 });
-            });
-        }
+            })
+        };
 
         // Keep this build's poses for the next one and update per-clip refit topologies (in job
         // order: the first rebuilt pose of a clip becomes its topology).
@@ -2947,6 +2952,7 @@ impl AssetRegistry {
             aabb_max: [f32; 3],
         }
         let mut posed: HashMap<(usize, u32, u32), PosedSpan> = HashMap::with_capacity(jobs.len());
+        let mut cached_tail_tris = 0usize;
         {
             let empty = crate::BuiltBvh::empty();
             let sources: Vec<&crate::BuiltBvh> = jobs
@@ -2966,6 +2972,9 @@ impl AssetRegistry {
                 let tri_count = bvh.tris.len();
                 stats.tail_bvhs += 1;
                 stats.tail_tris += tri_count;
+                if job.source != PoseSource::Rest {
+                    cached_tail_tris += tri_count;
+                }
                 posed.insert(
                     job.key,
                     PosedSpan {
@@ -2986,7 +2995,7 @@ impl AssetRegistry {
                 }
             }
         }
-        st.pose_cache.end(build_num, st.pool_budget_tris);
+        st.pose_cache.end(build_num, st.pool_budget_tris, cached_tail_tris);
         stats.poses = jobs.len();
         stats.pose_threads = threads;
 

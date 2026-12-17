@@ -23,9 +23,9 @@ pub const TOPOLOGY_MAX_AGE_BUILDS: u64 = 30;
 /// the calling thread.
 pub const POSE_PARALLEL_MIN_TRIS: usize = 16_384;
 
-/// Maximum number of threads one frame build uses for posing animated meshes in automatic mode
-/// (the calling thread and workers of the persistent posing pool; see
-/// [`crate::POSE_MIN_TRIS_PER_THREAD`]).
+/// Maximum number of threads one frame build uses for posing animated meshes (the calling thread
+/// and workers of the persistent posing pool, which has one fewer than this; see
+/// [`crate::POSE_MIN_TRIS_PER_THREAD`] for automatic mode).
 pub const MAX_POSE_THREADS: usize = 8;
 
 /// An animated `(mesh, clip)`'s current BVH topology used for refits across frames.
