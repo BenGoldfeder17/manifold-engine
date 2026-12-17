@@ -13,7 +13,9 @@
 #![forbid(unsafe_code)]
 
 pub mod avatar;
+pub mod damage;
 pub mod level_manager;
+mod nav;
 pub mod npc;
 mod players;
 pub mod session_audio;
@@ -21,13 +23,14 @@ pub mod third_person;
 pub mod weapon;
 
 pub use avatar::{AvatarClips, AvatarState, PlayerAvatar};
+pub use damage::HURT_FLASH_SECS;
 pub use level_manager::{
     CheckpointSnapshot, LevelDescriptor, LevelManager, LevelPlaylistEntry, LevelPlaylistManifest, LevelSource,
     ManagedGame, PersistentProgress, builtin_level_playlist_entries,
 };
 pub use npc::{
-    ActiveNpcDialogue, NpcEntity, NpcStepContext, NpcStepOutcome, QuestEntry, QuestStatus, ShotSpec,
-    aim_projectile_at_player,
+    ActiveNpcDialogue, NPC_BLOCKED_EVENT_SECS, NpcEntity, NpcStepContext, NpcStepOutcome, QuestEntry, QuestStatus,
+    ShotSpec, aim_projectile_at_player,
 };
 pub use session_audio::{
     AMBIENT_HUM_INDOOR, AMBIENT_HUM_SKY, AmbientHum, AudioCommand, AudioEmitterDef, SessionAudio, SoundRegistration,
@@ -59,16 +62,17 @@ use manifold_core::world::{
     NpcSpawnDef, Pose, RuleAction, RuleCondition, StalkerTuning, World,
 };
 use manifold_light::{BakeConfig, bake, rebake_around};
+pub use manifold_physics::BodyId;
 use manifold_physics::PhysicsRayHit;
 use manifold_physics::{
-    BodyId, CharacterMoveCmd, CharacterPhysics, ColliderShape, DEFAULT_EXPLOSION_DAMAGE, DEFAULT_SPLASH_DAMAGE,
-    PhysicsEvent, PhysicsWorld, Projectile, RigidBody, TriggerVolume, step_character_physics_ex,
+    CharacterMoveCmd, CharacterPhysics, ColliderShape, DEFAULT_EXPLOSION_DAMAGE, DEFAULT_SPLASH_DAMAGE, PhysicsEvent,
+    PhysicsWorld, Projectile, RigidBody, TriggerVolume, step_character_physics_ex,
 };
 use manifold_render::{DynamicLightInput, FlashlightState, RenderConfig};
-pub use manifold_ui::{UiAnchor, UiCustomElement};
+pub use manifold_ui::{UiAnchor, UiCustomElement, UiInteractPrompt};
 use manifold_ui::{
-    UiAssetStats, UiInteractPrompt, UiLevelItem, UiMinimapCell, UiMinimapDot, UiMinimapSnapshot, UiNpcSummary,
-    UiQuestSummary, UiRenderContext, UiSettingsSnapshot,
+    UiAssetStats, UiLevelItem, UiMinimapCell, UiMinimapDot, UiMinimapSnapshot, UiNpcSummary, UiQuestSummary,
+    UiRenderContext, UiSettingsSnapshot,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -309,12 +313,45 @@ pub enum GameEvent {
     NpcFell {
         npc_id: String,
     },
-    /// Local multiplayer only (a session with guests): player `player` lost its last hit point
-    /// or was caught and is down (no input, not targeted, camera kept). When it was the last
-    /// player standing, [`GameEvent::PlayerCaught`] follows and the game is over. A single-player
-    /// session never sends it.
+    /// Player `player` lost its last hit point or was caught and is down (no input, not
+    /// targeted, camera kept). When it was the last player standing,
+    /// [`GameEvent::PlayerCaught`] follows and the game is over. Sent in local multiplayer (a
+    /// session with guests), and in every session while [`GameSession::death_ends_game`] is
+    /// `false` (then the game is not over: the status stays `Playing`). A single-player session
+    /// with the default `death_ends_game` never sends it.
     PlayerDown {
         player: usize,
+    },
+    /// Player `player` lost `amount` health (what was really removed: at most the health it
+    /// had) and has `health` left. Emitted for every hit that takes health, before the events of
+    /// a death it causes. `source` names what did it: `"npc:<id>"` for an NPC's melee hit, the
+    /// projectile's owner for a shot (`"npc:<id>"`, a turret's actor id, `"turret"` when
+    /// unknown), `"explosion"`, `"fall"`, `"rule"` (the `damage_player` rule action), or the text
+    /// a game passed to [`GameSession::damage_player`]. `from` is the place it came from, a cell
+    /// and a position in that cell's chart (the NPC, the shooter when it is known, the blast's
+    /// centre, the point given to [`GameSession::damage_player_from`]); `None` when there is no
+    /// place. Health a game writes directly into `CharacterController::health` is not reported.
+    PlayerDamaged {
+        player: usize,
+        amount: f32,
+        health: f32,
+        source: String,
+        from: Option<(CellId, [f32; 2])>,
+    },
+    /// NPC `npc_id` walked into physics body `body_id`, a body that stops NPCs
+    /// (`RigidBody::blocks_npcs`, `[actors.physics] blocks_npcs = true`), and was held back by
+    /// it; `actor_id` is the body's actor when it has one, and `cell` / `pos` is where the NPC
+    /// stands. Sent when an NPC is first stopped, at once when it goes from one body straight to
+    /// another, and every [`NPC_BLOCKED_EVENT_SECS`] (0.5 s) while it stays stopped; an NPC that
+    /// only stands next to a body is not stopped. [`NpcEntity::blocked_by`] and
+    /// [`NpcEntity::blocked_secs`] hold the same state every frame. For walls NPCs must break
+    /// through: the game takes the wall's health down from this event.
+    NpcBlocked {
+        npc_id: String,
+        body_id: BodyId,
+        actor_id: Option<String>,
+        cell: CellId,
+        pos: [f32; 2],
     },
 }
 
@@ -329,7 +366,19 @@ pub struct CharacterController {
     pub health: f32,
     pub max_health: f32,
     pub stamina: f32,
+    /// Flashlight charge, `0..=1`. While the flashlight is on and [`CharacterController::battery_drains`]
+    /// is `true` it falls by [`CharacterController::battery_drain`] per second, and the light
+    /// switches itself off when it reaches 0. The engine never recharges it; a game writes it.
     pub battery: f32,
+    /// Fraction of a full battery the flashlight uses per second while it is on (default
+    /// [`DEFAULT_BATTERY_DRAIN`] = 0.010: a full battery lasts 100 s; 0.0025 makes it last 400 s).
+    /// A rate that is not finite and positive (0, negative, NaN, infinite) uses nothing and never
+    /// charges. A new controller (level load) starts at the default: set it again in
+    /// `on_level_loaded`. A new guest copies player 0's.
+    pub battery_drain: f32,
+    /// Whether the flashlight uses the battery at all (default `true`). With `false` the battery
+    /// keeps its charge and the light is never switched off by the engine, also at charge 0.
+    pub battery_drains: bool,
     /// Rounds in the equipped weapon's magazine. With `max_ammo`, `fire_cooldown` and
     /// `ammo_regen_accum` this mirrors the equipped [`CarriedWeapon`] (`rounds`, `def.magazine`,
     /// `cooldown`, `regen_accum`; all 0 without a weapon): refreshed after every step and weapon
@@ -380,9 +429,10 @@ pub struct CharacterController {
     /// Weapon events and sounds from methods and timers, reported by the next step.
     weapon_events: Vec<GameEvent>,
     weapon_sfx: Vec<String>,
-    /// Local multiplayer: this player is down (see [`GameEvent::PlayerDown`]). A down player
-    /// gets no input and is not targeted; [`GameSession::revive_player`] stands it up again.
-    /// Never set in a single-player session.
+    /// This player is down (see [`GameEvent::PlayerDown`]). A down player gets no input and is
+    /// not targeted; [`GameSession::revive_player`] stands it up again. Set in local multiplayer
+    /// and, while [`GameSession::death_ends_game`] is `false`, in a single-player session too;
+    /// never in a single-player session with the default `death_ends_game`.
     pub down: bool,
     /// Local multiplayer: a guest's own throw cooldown and jump-pad cooldowns (one per entry of
     /// `PhysicsWorld::fields`) while it is not acting. The session and the physics world keep
@@ -392,6 +442,10 @@ pub struct CharacterController {
     /// Local multiplayer: seconds left of a guest's hit marker (player 0's is
     /// [`GameSession::hitmarker_timer`]).
     hitmarker_timer: f32,
+    /// Seconds left of the hurt flash ([`CharacterController::hurt_flash`]) and where the hit
+    /// that started it came from ([`CharacterController::hurt_source`]).
+    hurt_timer: f32,
+    hurt_from: Option<(CellId, [f32; 2])>,
     /// The exit edge this player is touching (only kept while
     /// [`GameSession::exit_ends_level`] is `false`), so a touch reports
     /// [`GameEvent::ExitReached`] once and not on every frame of pushing against the panel or
@@ -400,6 +454,10 @@ pub struct CharacterController {
     /// restored while touching an exit reports it again only after leaving it.
     touching_exit: Option<(CellId, u8)>,
 }
+
+/// Default [`CharacterController::battery_drain`]: the fraction of a full flashlight battery used
+/// per second while the light is on (a full battery lasts 100 s).
+pub const DEFAULT_BATTERY_DRAIN: f32 = 0.010;
 
 /// How far (cells) the edge of a player's body may be from the panel of the exit it touched
 /// and still count as touching it. A player stopped against the panel stands `EXIT_PANEL_T`
@@ -442,6 +500,8 @@ impl CharacterController {
             max_health: 100.0,
             stamina: 1.0,
             battery: 1.0,
+            battery_drain: DEFAULT_BATTERY_DRAIN,
+            battery_drains: true,
             ammo: 24,
             max_ammo: 24,
             fire_cooldown: 0.0,
@@ -470,6 +530,8 @@ impl CharacterController {
             throw_cooldown: 0.0,
             pad_cooldowns: Vec::new(),
             hitmarker_timer: 0.0,
+            hurt_timer: 0.0,
+            hurt_from: None,
             touching_exit: None,
         };
         c.sync_ammo_out();
@@ -507,6 +569,23 @@ impl CharacterController {
             mirror: self.pose.mirror,
             fov_y: self.eye_fov(),
         }
+    }
+
+    /// Battery used per second while the flashlight is on: [`CharacterController::battery_drain`]
+    /// when draining is on and the rate is finite and positive, else 0.
+    fn effective_battery_drain(&self) -> f32 {
+        if self.battery_drains && self.battery_drain.is_finite() && self.battery_drain > 0.0 {
+            self.battery_drain
+        } else {
+            0.0
+        }
+    }
+
+    /// Seconds of flashlight the battery still holds at the current drain rate; infinite when
+    /// the flashlight does not use the battery (draining off, or a rate that uses nothing).
+    pub fn battery_seconds(&self) -> f32 {
+        let rate = self.effective_battery_drain();
+        if rate > 0.0 { self.battery.max(0.0) / rate } else { f32::INFINITY }
     }
 
     /// Vertical field of view of the eye: 64 degrees divided by the zoom (1..=3), kept within
@@ -1475,6 +1554,27 @@ pub struct GameSession {
     /// message is shown, and the game decides what happens. A [`LevelManager`] still loads the
     /// next level on that event while its `auto_advance_on_exit` is on.
     pub exit_ends_level: bool,
+    /// What a player's death does. `true` (default): in a single-player session the status
+    /// becomes [`GameStatus::GameOver`] and [`GameEvent::PlayerCaught`] is emitted; with guests a
+    /// player goes down ([`GameEvent::PlayerDown`]) and the game is over when nobody is left
+    /// standing. `false`: the game handles death. The status stays `Playing` whatever happens,
+    /// and every player, also the only one, goes *down* at 0 HP or when caught
+    /// ([`CharacterController::down`]: health 0, no input, not targeted, spared by blasts):
+    /// [`GameEvent::PlayerDown`] is emitted once, followed by [`GameEvent::PlayerCaught`] (naming
+    /// what killed it) when nobody is left standing, and nothing more until the game stands the
+    /// player up again with [`GameSession::revive_player`]. The world keeps simulating meanwhile.
+    /// A [`LevelManager`] starts its automatic respawn on [`GameEvent::PlayerCaught`] only while
+    /// this is `true`, so with it off the manager does not restore the checkpoint by itself.
+    pub death_ends_game: bool,
+    /// Draw the built-in hurt indicator in the HUD (default `true`): a red arc round the screen
+    /// centre on the side the damage came from (a full thin ring when the source has no place),
+    /// fading with [`CharacterController::hurt_flash`]. `false` draws none, for a game with its
+    /// own effect; [`GameEvent::PlayerDamaged`], the `player_damaged` sound-event name and
+    /// `hurt_flash` / [`GameSession::hurt_direction`] work either way.
+    pub hurt_feedback: bool,
+    /// Events raised between steps ([`GameSession::damage_player`], [`GameSession::kill_player`]),
+    /// reported at the start of the next step's events.
+    pending_events: Vec<GameEvent>,
     /// Seconds left of player 0's hit marker (set when a projectile that is not a guest's hits
     /// an NPC or actor; each guest has its own).
     pub hitmarker_timer: f32,
@@ -1559,6 +1659,16 @@ pub struct GameSession {
     /// Interaction prompt of each guest (`guest_prompts[i - 1]` for player `i`), the guests'
     /// counterpart of `nearby_prompt`.
     pub guest_prompts: Vec<Option<UiInteractPrompt>>,
+    /// The game's own interaction prompt for each local player (`interact_prompt_overrides[i]`
+    /// for player `i`; missing or `None` = the engine's prompt). While an entry is `Some`, that
+    /// player's HUD shows it instead of the engine's prompt (`nearby_prompt` / `guest_prompts`,
+    /// which keep holding what the engine found, so a game can read them to decide). Set it with
+    /// [`GameSession::set_interact_prompt`]; it stays until the game clears it. The session never
+    /// changes it, except that `remove_guest(i)` removes entry `i`; it is not saved in
+    /// checkpoints, and a new session ([`GameSession::replace_world`], a level load) starts
+    /// without any. The interact key is not routed: the game reads `PlayerInput::interact` in
+    /// `before_step` for its own target (and may clear it there so the engine does not act).
+    pub interact_prompt_overrides: Vec<Option<UiInteractPrompt>>,
     /// Game-supplied camera of each local player's view (`camera_overrides[i]` for player `i`;
     /// missing or `None` = that player's eye). Set with [`GameSession::set_camera_override`].
     /// Not saved in checkpoints (`restore_state` keeps the live ones); a new session (level
@@ -1652,6 +1762,9 @@ impl GameSession {
             nearby_prompt: None,
             interact_by_gaze: false,
             exit_ends_level: true,
+            death_ends_game: true,
+            hurt_feedback: true,
+            pending_events: Vec::new(),
             hitmarker_timer: 0.0,
             pending_dirty_cells: Vec::new(),
             queued_sfx: Vec::new(),
@@ -1692,6 +1805,7 @@ impl GameSession {
             guests: Vec::new(),
             dialogue_player: 0,
             guest_prompts: Vec::new(),
+            interact_prompt_overrides: Vec::new(),
             camera_overrides: Vec::new(),
             warned_camera_overrides: BTreeSet::new(),
             warned_player_values: BTreeSet::new(),
@@ -1789,6 +1903,7 @@ impl GameSession {
         }
         // Pickups are walked over and collected, not bumped into.
         body.blocks_player = actor.tag.as_deref() != Some("pickup");
+        body.blocks_npcs = def.physics.blocks_npcs == Some(true);
         actor.body_id = Some(self.physics.add_body(body));
         self.actors.push(actor);
     }
@@ -2178,7 +2293,8 @@ impl GameSession {
                     self.player.phys.grounded = false;
                 }
                 let dmg = player_damage.max(0.0) * h.falloff;
-                self.player.health = (self.player.health - dmg).max(0.0);
+                // The `player` field holds the acting player (a guest during its own turn).
+                self.hurt_player(self.acting_player, dmg, "explosion", Some((cell, [pos[0], pos[1]])), events);
             } else if let Some(aid) = &h.actor_id {
                 if let Some(npc_id) = aid.strip_prefix("npc:") {
                     if let Some(ni) = self
@@ -2216,7 +2332,7 @@ impl GameSession {
                 }
             }
         }
-        self.blast_guests(cell, pos, radius, force, player_damage);
+        self.blast_guests(cell, pos, radius, force, player_damage, events);
 
         for (cc, cp, cr, cf) in chain_explosions {
             self.trigger_explosion_owned(
@@ -2752,8 +2868,17 @@ impl GameSession {
                 }
                 RuleAction::DamagePlayer { amount } => {
                     // Death (GameOver + PlayerCaught) is handled once, at the end of `step`.
-                    let p = self.rule_target_mut(player);
-                    p.health = (p.health - amount).max(0.0);
+                    if amount > 0.0 {
+                        let who = if player == self.acting_player || player >= self.player_count() {
+                            self.acting_player
+                        } else {
+                            player
+                        };
+                        self.hurt_player(who, amount, "rule", None, events_out);
+                    } else if !amount.is_nan() {
+                        let p = self.rule_target_mut(player);
+                        p.health = (p.health - amount).max(0.0);
+                    }
                 }
                 RuleAction::UnlockDoor { door_id } => {
                     if let Some(d) = self.doors.iter_mut().find(|d| d.def.id == door_id) {
@@ -2878,6 +3003,17 @@ impl GameSession {
             };
         }
         "TURRET".into()
+    }
+
+    /// Where the shooter with projectile owner id `owner_id` stands (`"npc:<id>"` or an actor's
+    /// id): its cell and position, `None` when there is no such live NPC or actor.
+    fn shooter_place(&self, owner_id: &str) -> Option<(CellId, [f32; 2])> {
+        let pose = match owner_id.strip_prefix("npc:") {
+            Some(npc_id) => self.npcs.iter().find(|n| n.id == npc_id && n.alive)?.pose,
+            None if owner_id.is_empty() => return None,
+            None => self.actors.iter().find(|a| a.id == owner_id && a.alive)?.pose,
+        };
+        Some((pose.cell, [pose.x, pose.y]))
     }
 
     /// Aim a projectile from `shooter` (muzzle at absolute height `muzzle_z` in its chart) at the
@@ -3023,6 +3159,8 @@ impl GameSession {
         self.active_dialogue = None;
         self.active_npc_dialogue = None;
         self.nearby_prompt = None;
+        // Deaths and hits of the abandoned timeline are not reported after the restore.
+        self.pending_events.clear();
         self.queued_load_level = None;
         self.queued_checkpoint = false;
         self.status = GameStatus::Playing;
@@ -3236,7 +3374,15 @@ impl GameSession {
                 let p = pl.pose;
                 if self.world.lost_to_void(p.cell, [p.x, p.y], pl.phys.z) {
                     self.player_mut(i).health = 0.0;
-                    players::knock_down(&mut self.player, &mut self.guests, &mut self.status, i, "void".into(), events);
+                    players::knock_down(
+                        &mut self.player,
+                        &mut self.guests,
+                        &mut self.status,
+                        self.death_ends_game,
+                        i,
+                        "void".into(),
+                        events,
+                    );
                 }
             }
         }
@@ -3315,11 +3461,24 @@ impl GameSession {
         self.check_extra_meshes();
         self.remove_view_model_bodies();
         let dt = dt.clamp(0.0, 0.1);
-        let mut events = Vec::new();
+        // Events raised between steps (`damage_player`, `kill_player`) come first; they are
+        // reported even when one of them ended the game.
+        let mut events = std::mem::take(&mut self.pending_events);
         let mut raw_sounds: Vec<SoundAt> = Vec::new();
         let mut dirty_cells = std::mem::take(&mut self.pending_dirty_cells);
 
         if self.status != GameStatus::Playing {
+            if !events.is_empty() {
+                self.note_audio_events(&events);
+            }
+            if matches!(self.status, GameStatus::GameOver | GameStatus::Victory) {
+                // The game has ended, not stopped: the hurt flash of the last hit fades out
+                // instead of staying on the end screen.
+                for g in &mut self.guests {
+                    g.tick_hurt(dt);
+                }
+                self.player.tick_hurt(dt);
+            }
             return SessionStepOut {
                 event_players: vec![None; events.len()],
                 events,
@@ -3333,7 +3492,9 @@ impl GameSession {
         self.hitmarker_timer = (self.hitmarker_timer - dt).max(0.0);
         for g in &mut self.guests {
             g.hitmarker_timer = (g.hitmarker_timer - dt).max(0.0);
+            g.tick_hurt(dt);
         }
+        self.player.tick_hurt(dt);
         let (noises, spans) = self.step_all_player_controls(inputs, dt, &mut events, &mut raw_sounds, &mut dirty_cells);
         self.step_world(dt, &noises, &spans, events, raw_sounds, dirty_cells)
     }
@@ -3375,8 +3536,9 @@ impl GameSession {
                 gain: 0.55,
             });
         }
-        if self.player.flashlight_on {
-            self.player.battery = (self.player.battery - dt * 0.010).max(0.0);
+        if self.player.flashlight_on && self.player.battery_drains {
+            let rate = self.player.effective_battery_drain();
+            self.player.battery = (self.player.battery - dt * rate).max(0.0);
             if self.player.battery <= 0.0 {
                 self.player.flashlight_on = false;
             }
@@ -3514,7 +3676,7 @@ impl GameSession {
             });
             if move_res.landed_impact_speed > 5.5 {
                 let fall_dmg = (move_res.landed_impact_speed - 5.5) * 14.0;
-                self.player.health = (self.player.health - fall_dmg).max(0.0);
+                self.hurt_player(self.acting_player, fall_dmg, "fall", None, events);
             }
         }
 
@@ -3907,12 +4069,19 @@ impl GameSession {
                     }
                 }
                 PhysicsEvent::ProjectileHitPlayer { damage, owner_id, player, .. } => {
-                    if player >= self.player_count() {
+                    // A shot with a NaN damage does nothing (it used to zero the health).
+                    if player >= self.player_count() || damage.is_nan() {
                         continue;
                     }
-                    let hit = players::slot(&mut self.player, &mut self.guests, player);
-                    hit.health = (hit.health - damage).max(0.0);
-                    let dead = hit.health <= 0.0;
+                    if damage > 0.0 {
+                        let source = if owner_id.is_empty() { "turret" } else { owner_id.as_str() };
+                        let from = self.shooter_place(&owner_id);
+                        self.hurt_player(player, damage, source, from, &mut events);
+                    } else {
+                        let hit = players::slot(&mut self.player, &mut self.guests, player);
+                        hit.health = (hit.health - damage).max(0.0);
+                    }
+                    let dead = self.player(player).health <= 0.0;
                     let shooter = self.shooter_name(&owner_id);
                     let who = if player == 0 { String::new() } else { format!("P{} ", player + 1) };
                     let damage_text = format!("{damage:.0}");
@@ -3927,6 +4096,7 @@ impl GameSession {
                             &mut self.player,
                             &mut self.guests,
                             &mut self.status,
+                            self.death_ends_game,
                             player,
                             by,
                             &mut events,
@@ -4057,6 +4227,15 @@ impl GameSession {
                 continue;
             }
 
+            // Nobody is left to hunt (the last player is down while the session keeps `Playing`,
+            // `death_ends_game` off): it gives up and patrols until somebody stands again.
+            let nobody_to_hunt = if t.player == 0 { self.player.down } else { self.guests[t.player - 1].down };
+            if nobody_to_hunt && actor.ai_state != AiBehaviorState::Patrol {
+                actor.ai_state = AiBehaviorState::Patrol;
+                actor.ai_target_cell = None;
+                actor.lost_sight_secs = 0.0;
+            }
+
             let graph_d = dist_to_player.get(actor.pose.cell as usize).copied().unwrap_or(u32::MAX);
             let threat_cells = actor.stalker.threat_cells;
             if threat_cells > 0 && graph_d < threat_cells {
@@ -4101,11 +4280,11 @@ impl GameSession {
                     actor.ai_state = AiBehaviorState::Investigate;
                 }
             }
-            let omniscient = actor.stalker.omniscient;
+            let omniscient = actor.stalker.omniscient && !nobody_to_hunt;
 
             // The player is pushed out of the stalker's hitbox, so "caught" means touching it.
             let stalker_r =
-                self.physics.body(actor.body_id.unwrap_or(BodyId::MAX)).map(|b| b.shape.radius_xy()).unwrap_or(0.16);
+                actor.body_id.and_then(|b| self.physics.body(b)).map(|b| b.shape.radius_xy()).unwrap_or(0.16);
             let catch_r = BODY_R + stalker_r + non_negative(actor.stalker.catch_margin);
 
             let here = actor.pose.cell;
@@ -4120,6 +4299,7 @@ impl GameSession {
                         &mut self.player,
                         &mut self.guests,
                         &mut self.status,
+                        self.death_ends_game,
                         t.player,
                         actor.id.clone(),
                         &mut events,
@@ -4303,6 +4483,9 @@ impl GameSession {
         // 7b. Step Portal-Aware NPCs (Patrol, Companion Follow, Guard, Wander, Hostile) & compute Nearby Prompt
         let talking_id = self.active_npc_dialogue.as_ref().map(|d| d.npc_id.clone());
         let mut npc_shots = Vec::new();
+        // Looked up once (again only when an NPC's blocking hitbox changes cell): without a body
+        // that stops NPCs they move as they always did.
+        let mut npc_blockers = self.physics.npc_blockers();
         for npc in &mut self.npcs {
             if !npc.alive || (npc.pose.cell as usize) >= world_len {
                 continue;
@@ -4322,15 +4505,25 @@ impl GameSession {
                 player_speed: tp.phys.vel[0].hypot(tp.phys.vel[1]),
                 dt,
             };
+            let before = npc.pose;
             let out = npc::step_npc_locomotion(npc, &ctx, is_talking, &mut self.rng);
+            npc::settle_against_bodies(npc, before, &self.world, &self.physics, &npc_blockers, dt, &mut events);
             if out.damaged_player > 0.0 {
                 let hurt = players::slot(&mut self.player, &mut self.guests, t.player);
-                hurt.health = (hurt.health - out.damaged_player).max(0.0);
+                damage::apply_hurt(
+                    hurt,
+                    t.player,
+                    out.damaged_player,
+                    &format!("npc:{}", npc.id),
+                    Some((npc.pose.cell, [npc.pose.x, npc.pose.y])),
+                    &mut events,
+                );
                 if hurt.health <= 0.0 {
                     players::knock_down(
                         &mut self.player,
                         &mut self.guests,
                         &mut self.status,
+                        self.death_ends_game,
                         t.player,
                         npc.id.clone(),
                         &mut events,
@@ -4343,9 +4536,14 @@ impl GameSession {
             if let Some(bid) = npc.body_id
                 && let Some(b) = self.physics.body_mut(bid)
             {
+                let regather = b.blocks_npcs && !b.is_debris && b.pose.cell != npc.pose.cell;
                 // The hitbox follows the NPC where it is drawn, hover height included.
                 b.pose = npc.pose;
                 b.z = npc.feet_z(&self.world);
+                if regather {
+                    // The NPCs after this one find a hitbox that stops them in its new cell.
+                    npc_blockers = self.physics.npc_blockers();
+                }
             }
         }
         for shot in npc_shots {
@@ -4422,6 +4620,7 @@ impl GameSession {
                     &mut self.player,
                     &mut self.guests,
                     &mut self.status,
+                    self.death_ends_game,
                     i,
                     "environment".into(),
                     &mut events,
@@ -5054,11 +5253,7 @@ impl GameSession {
             message: self.hud.message.clone(),
             dialogue: self.active_dialogue.clone().filter(|_| owns_dialogue),
             dialogue_tree,
-            nearby_prompt: if player == 0 {
-                self.nearby_prompt.clone()
-            } else {
-                self.guest_prompts.get(player - 1).cloned().flatten()
-            },
+            nearby_prompt: self.interact_prompt(player).cloned(),
             npcs: npc_summaries,
             quests: quest_summaries,
             minimap: Some(UiMinimapSnapshot {
@@ -5090,6 +5285,8 @@ impl GameSession {
             player_yaw: me.pose.yaw,
             hitmarker_alpha: (if player == 0 { self.hitmarker_timer } else { me.hitmarker_timer } / 0.22)
                 .clamp(0.0, 1.0),
+            hurt_alpha: if self.hurt_feedback { me.hurt_flash() } else { 0.0 },
+            hurt_angle: if self.hurt_feedback && me.hurt_flash() > 0.0 { self.hurt_direction(player) } else { None },
             fps: 60.0,
             items: self.collected_items.iter().cloned().collect(),
             active_music,
