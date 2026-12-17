@@ -1,6 +1,14 @@
 //! Deterministic CPU physical atmosphere (Hillaire 2020 style): transmittance, multiple-scattering,
 //! and sky-view LUTs with equirectangular expansion and sun transmittance in physical units.
 //!
+//! Twilight: the planet's shadow is hard (no refraction), so once the sun is a few degrees down
+//! the sky is lit by the multiple-scattering table alone. That table is square-root spaced in the
+//! sun's zenith cosine about the terminator and read geometrically, which keeps the fall-off smooth
+//! (about 2.5 to 3 times per degree from -4 to -12 degrees, near 3.4 lux at -6 degrees for a
+//! 100,000 lux sun). Ozone is band-averaged per channel ([`OZONE_BANDS`]) so the twilight sky is
+//! blue rather than violet. There is no airglow or starlight: below about -16 degrees the sky is
+//! black unless the caller adds a night floor.
+//!
 //! Distances inside the model are in kilometres, coefficients in `1/km`, directions in the root
 //! frame (`+z` up), and radiances in `cd/m2`.
 
@@ -27,8 +35,23 @@ pub const MIE_SINGLE_SCATTER_ALBEDO: f32 = 0.9;
 pub const MIE_G: f32 = 0.8;
 /// Vertical aerosol optical depth per unit turbidity above 1 (`13.558e-3 * 8.0`).
 pub const MIE_AOD_PER_TURBIDITY: f32 = 0.108_464;
-/// Peak ozone absorption coefficients (`1/km`, RGB).
+/// Peak ozone absorption coefficients (`1/km`, RGB) at the three sample wavelengths (680, 550 and
+/// 440 nm). The model absorbs with [`OZONE_BANDS`]; this is its centre sample per channel.
 pub const OZONE_ABSORPTION: [f32; 3] = [0.650e-3, 1.881e-3, 0.085e-3];
+/// Ozone absorption coefficients (`1/km` at peak density) the model averages per channel:
+/// `OZONE_BANDS[channel]` holds three equally weighted wavelengths inside that display primary's
+/// band (red 680, 640, 600 nm; green 525, 550, 575 nm; blue 440 nm three times), from the
+/// Chappuis cross-section scaled so 550 nm is `OZONE_ABSORPTION[1]`.
+///
+/// Ozone absorbs most near 600 nm, between the red and green samples, so the 680 nm sample alone
+/// lets far too much red through the long grazing paths of twilight (a violet sky, issue #107).
+/// Averaging the transmittance (not the coefficient) over the band also keeps green from being
+/// wiped out on those paths, as a real broad band is not.
+pub const OZONE_BANDS: [[f32; 3]; 3] = [
+    [0.650e-3, 1.77e-3, 2.90e-3],
+    [1.20e-3, 1.881e-3, 2.68e-3],
+    [0.085e-3, 0.085e-3, 0.085e-3],
+];
 /// Ozone tent profile centre altitude (km).
 pub const OZONE_CENTER_KM: f32 = 25.0;
 /// Ozone tent profile half-width (km).
@@ -36,7 +59,7 @@ pub const OZONE_HALF_WIDTH_KM: f32 = 15.0;
 /// Transmittance LUT dimensions `(width, height)`.
 pub const TRANSMITTANCE_LUT_SIZE: (u32, u32) = (256, 64);
 /// Multiple-scattering LUT dimensions `(width, height)`.
-pub const MULTI_SCATTERING_LUT_SIZE: (u32, u32) = (32, 32);
+pub const MULTI_SCATTERING_LUT_SIZE: (u32, u32) = (64, 32);
 /// Sky-view LUT dimensions `(width, height)`.
 pub const SKY_VIEW_LUT_SIZE: (u32, u32) = (256, 128);
 /// Default equirectangular expansion size for the GPU upload source.
@@ -48,7 +71,11 @@ const R_GROUND: f64 = PLANET_RADIUS_KM as f64;
 const R_TOP: f64 = ATMOSPHERE_TOP_KM as f64;
 const ATM_HEIGHT: f64 = R_TOP - R_GROUND;
 const RAYLEIGH_64: [f64; 3] = [5.802e-3, 13.558e-3, 33.1e-3];
-const OZONE_64: [f64; 3] = [0.650e-3, 1.881e-3, 0.085e-3];
+const OZONE_BANDS_64: [[f64; 3]; 3] = [
+    [0.650e-3, 1.77e-3, 2.90e-3],
+    [1.20e-3, 1.881e-3, 2.68e-3],
+    [0.085e-3, 0.085e-3, 0.085e-3],
+];
 const H_RAYLEIGH: f64 = RAYLEIGH_SCALE_HEIGHT_KM as f64;
 const H_MIE: f64 = MIE_SCALE_HEIGHT_KM as f64;
 const MIE_ALBEDO_64: f64 = MIE_SINGLE_SCATTER_ALBEDO as f64;
@@ -58,16 +85,22 @@ const OZONE_C_64: f64 = OZONE_CENTER_KM as f64;
 const OZONE_W_64: f64 = OZONE_HALF_WIDTH_KM as f64;
 
 const TRANSMITTANCE_STEPS: usize = 40;
-const MS_STEPS: usize = 20;
+const MS_STEPS: usize = 32;
+const MS_POLAR: usize = 16;
+/// Sun zenith cosine below which the multiple-scattering table is exactly zero.
+const MS_DARK_MU: f64 = -0.4;
+/// Azimuths over the half circle on one side of the sun's vertical plane (the other half mirrors it).
+const MS_AZIMUTH: usize = 4;
 const SKY_VIEW_STEPS: usize = 32;
 
 fn default_threads() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get()).min(8)
 }
 
-fn parallel_rows<F>(width: usize, height: usize, threads: usize, out: &mut [[f32; 3]], f: F)
+fn parallel_rows<T, F>(width: usize, height: usize, threads: usize, out: &mut [T], f: F)
 where
-    F: Fn(usize, &mut [[f32; 3]]) + Sync,
+    T: Send,
+    F: Fn(usize, &mut [T]) + Sync,
 {
     let n_threads = threads.clamp(1, height.max(1));
     if n_threads <= 1 {
@@ -146,6 +179,98 @@ fn bilinear_lut(data: &[[f32; 3]], w: usize, h: usize, u: f64, v: f64) -> [f64; 
     out
 }
 
+/// Like [`bilinear_lut`] for a single-channel table.
+#[inline]
+fn bilinear_lut1(data: &[f32], w: usize, h: usize, u: f64, v: f64) -> f64 {
+    let fx = u.clamp(0.0, 1.0) * ((w - 1) as f64);
+    let fy = v.clamp(0.0, 1.0) * ((h - 1) as f64);
+    let x0 = (fx.floor() as usize).min(w - 1);
+    let y0 = (fy.floor() as usize).min(h - 1);
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let tx = fx - (x0 as f64);
+    let ty = fy - (y0 as f64);
+    let top = f64::from(data[y0 * w + x0]) + (f64::from(data[y0 * w + x1]) - f64::from(data[y0 * w + x0])) * tx;
+    let bot = f64::from(data[y1 * w + x0]) + (f64::from(data[y1 * w + x1]) - f64::from(data[y1 * w + x0])) * tx;
+    top + (bot - top) * ty
+}
+
+/// Like [`bilinear_lut`], but geometric (log-space) along `u` where both neighbours are positive.
+/// The multiple-scattering table falls by orders of magnitude per texel past the terminator; a
+/// linear blend of such neighbours stays near the larger one and then drops off a cliff.
+#[inline]
+fn bilinear_lut_log_u(data: &[[f32; 3]], w: usize, h: usize, u: f64, v: f64) -> [f64; 3] {
+    let fx = u.clamp(0.0, 1.0) * ((w - 1) as f64);
+    let fy = v.clamp(0.0, 1.0) * ((h - 1) as f64);
+    let x0 = (fx.floor() as usize).min(w - 1);
+    let y0 = (fy.floor() as usize).min(h - 1);
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let tx = fx - (x0 as f64);
+    let ty = fy - (y0 as f64);
+    let along_u = |a: f32, b: f32| -> f64 {
+        let (a, b) = (f64::from(a), f64::from(b));
+        // Neighbours within a factor of two (all of daytime) blend linearly, as before.
+        if a > 0.0 && b > 0.0 && !(0.5..=2.0).contains(&(b / a)) { a * (b / a).powf(tx) } else { a + (b - a) * tx }
+    };
+    let mut out = [0.0f64; 3];
+    for c in 0..3 {
+        let top = along_u(data[y0 * w + x0][c], data[y0 * w + x1][c]);
+        let bot = along_u(data[y1 * w + x0][c], data[y1 * w + x1][c]);
+        out[c] = top + (bot - top) * ty;
+    }
+    out
+}
+
+/// Per-channel transmittance of an ozone column `n` (km of peak-density ozone): the mean over
+/// the channel's [`OZONE_BANDS`].
+fn ozone_transmittance_exact(n: f64) -> [f64; 3] {
+    let mut out = [0.0f64; 3];
+    for c in 0..3 {
+        let b = OZONE_BANDS_64[c];
+        out[c] = ((-b[0] * n).exp() + (-b[1] * n).exp() + (-b[2] * n).exp()) / 3.0;
+    }
+    out
+}
+
+/// Columns per entry of the [`ozone_transmittance`] table (km of peak-density ozone).
+const OZONE_TABLE_STEP: f64 = 1.0;
+/// Entries of the table; it covers every column a path inside the atmosphere can collect twice over.
+const OZONE_TABLE_LEN: usize = 4096;
+
+/// [`ozone_transmittance_exact`] from a table (linear between entries one km apart: the error is
+/// under `1e-6`), since the marches below ask for it twice per step.
+#[inline]
+fn ozone_transmittance(n: f64) -> [f64; 3] {
+    static TABLE: std::sync::OnceLock<Vec<[f64; 3]>> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        (0..OZONE_TABLE_LEN).map(|i| ozone_transmittance_exact((i as f64) * OZONE_TABLE_STEP)).collect()
+    });
+    let x = n.max(0.0) / OZONE_TABLE_STEP;
+    let i = x as usize;
+    if i + 1 >= OZONE_TABLE_LEN {
+        return ozone_transmittance_exact(n);
+    }
+    let t = x - (i as f64);
+    let (a, b) = (table[i], table[i + 1]);
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+}
+
+/// Multiple-scattering table `u` for a sun zenith cosine: square-root spacing either side of the
+/// terminator, where the table changes fastest.
+#[inline]
+fn ms_u_from_mu(mu_s: f64) -> f64 {
+    let m = mu_s.clamp(-1.0, 1.0);
+    (0.5 + 0.5 * m.signum() * m.abs().sqrt()).clamp(0.0, 1.0)
+}
+
+/// Inverse of [`ms_u_from_mu`].
+#[inline]
+fn ms_mu_from_u(u: f64) -> f64 {
+    let s = 2.0 * u.clamp(0.0, 1.0) - 1.0;
+    s.signum() * s * s
+}
+
 #[inline]
 fn normalize3_f64(d: [f32; 3]) -> Option<[f64; 3]> {
     if !d[0].is_finite() || !d[1].is_finite() || !d[2].is_finite() {
@@ -200,8 +325,11 @@ impl AtmosphereParams {
         (scat, ext)
     }
 
+    /// `(rho_rayleigh, rho_mie, sigma_s, sigma_t, rho_ozone)` at altitude `h_km`. `sigma_t` is the
+    /// Rayleigh and Mie extinction only: ozone is carried as a column (the integral of
+    /// `rho_ozone`) and applied with [`ozone_transmittance`].
     #[inline]
-    fn media_at(&self, h_km: f64) -> (f64, f64, [f64; 3], [f64; 3]) {
+    fn media_at(&self, h_km: f64) -> (f64, f64, [f64; 3], [f64; 3], f64) {
         let h = h_km.max(0.0);
         let rho_r = (-h / H_RAYLEIGH).exp();
         let rho_m = (-h / H_MIE).exp();
@@ -213,11 +341,11 @@ impl AtmosphereParams {
             RAYLEIGH_64[2] * rho_r + beta_ms * rho_m,
         ];
         let sigma_t = [
-            RAYLEIGH_64[0] * rho_r + beta_me * rho_m + OZONE_64[0] * rho_o,
-            RAYLEIGH_64[1] * rho_r + beta_me * rho_m + OZONE_64[1] * rho_o,
-            RAYLEIGH_64[2] * rho_r + beta_me * rho_m + OZONE_64[2] * rho_o,
+            RAYLEIGH_64[0] * rho_r + beta_me * rho_m,
+            RAYLEIGH_64[1] * rho_r + beta_me * rho_m,
+            RAYLEIGH_64[2] * rho_r + beta_me * rho_m,
         ];
-        (rho_r, rho_m, sigma_s, sigma_t)
+        (rho_r, rho_m, sigma_s, sigma_t, rho_o)
     }
 }
 
@@ -238,7 +366,10 @@ pub struct PhysicalSun {
 #[derive(Clone, Debug)]
 pub struct Atmosphere {
     params: AtmosphereParams,
+    /// Rayleigh and Mie transmittance to space (ozone excluded).
     transmittance_lut: Vec<[f32; 3]>,
+    /// Ozone column to space (km of peak-density ozone), same mapping as `transmittance_lut`.
+    ozone_lut: Vec<f32>,
     multi_scatter_lut: Vec<[f32; 3]>,
     horizon_dist: f64,
 }
@@ -256,8 +387,9 @@ impl Atmosphere {
 
         // 1. Transmittance LUT (Bruneton mapping, 256 x 64, 40 quadratic-spaced midpoint steps).
         let (tw, th) = (TRANSMITTANCE_LUT_SIZE.0 as usize, TRANSMITTANCE_LUT_SIZE.1 as usize);
-        let mut transmittance_lut = vec![[0.0f32; 3]; tw * th];
-        parallel_rows(tw, th, threads, &mut transmittance_lut, |j, row| {
+        // Each texel holds the Rayleigh + Mie transmittance and, in a fourth lane, the ozone column.
+        let mut lut4 = vec![[0.0f32; 4]; tw * th];
+        parallel_rows(tw, th, threads, &mut lut4, |j, row| {
             let x_r = (j as f64) / ((th - 1) as f64);
             let rho = horizon_dist * x_r;
             let r = (rho * rho + R_GROUND * R_GROUND).sqrt();
@@ -274,6 +406,7 @@ impl Atmosphere {
                 };
 
                 let mut tau = [0.0f64; 3];
+                let mut ozone = 0.0f64;
                 let inv_n = 1.0 / (TRANSMITTANCE_STEPS as f64);
                 const GL_HALF_OFFSET: f64 = 0.288_675_134_594_812_9; // 1 / (2 * sqrt(3))
                 for k in 0..TRANSMITTANCE_STEPS {
@@ -288,33 +421,46 @@ impl Atmosphere {
                         let ts = tm + sign * GL_HALF_OFFSET * dt;
                         let rk = (r * r + ts * ts + 2.0 * r * mu * ts).max(R_GROUND * R_GROUND).sqrt();
                         let hk = (rk - R_GROUND).max(0.0);
-                        let (_, _, _, sigma_t) = params.media_at(hk);
+                        let (_, _, _, sigma_t, rho_o) = params.media_at(hk);
                         tau[0] += sigma_t[0] * half_w;
                         tau[1] += sigma_t[1] * half_w;
                         tau[2] += sigma_t[2] * half_w;
+                        ozone += rho_o * half_w;
                     }
                 }
-                *out_px = [(-tau[0]).exp() as f32, (-tau[1]).exp() as f32, (-tau[2]).exp() as f32];
+                *out_px = [
+                    (-tau[0]).exp() as f32,
+                    (-tau[1]).exp() as f32,
+                    (-tau[2]).exp() as f32,
+                    ozone as f32,
+                ];
             }
         });
+        let transmittance_lut: Vec<[f32; 3]> = lut4.iter().map(|t| [t[0], t[1], t[2]]).collect();
+        let ozone_lut: Vec<f32> = lut4.iter().map(|t| t[3]).collect();
 
         let mut atm = Self {
             params,
             transmittance_lut,
+            ozone_lut,
             multi_scatter_lut: vec![[0.0f32; 3]; (MULTI_SCATTERING_LUT_SIZE.0 * MULTI_SCATTERING_LUT_SIZE.1) as usize],
             horizon_dist,
         };
 
-        // 2. Multiple-scattering LUT (Hillaire 2020 §5.5, 32 x 32, 64 directions x 20 steps).
+        // 2. Multiple-scattering LUT (Hillaire 2020 §5.5, 64 x 32, 32 steps along each of 16 x 8
+        // directions, of which the 64 on one side of the sun's vertical plane are marched and
+        // stand for their mirror images; `u` is square-root spaced about the terminator, see
+        // `ms_u_from_mu`).
         let (mw, mh) = (MULTI_SCATTERING_LUT_SIZE.0 as usize, MULTI_SCATTERING_LUT_SIZE.1 as usize);
         let mut ms_lut = vec![[0.0f32; 3]; mw * mh];
-        let mut dirs = [[0.0f64; 3]; 64];
-        for a in 0..8 {
-            let cos_t = 1.0 - 2.0 * (a as f64 + 0.5) / 8.0;
+        const MS_DIRS: usize = MS_POLAR * MS_AZIMUTH;
+        let mut dirs = [[0.0f64; 3]; MS_DIRS];
+        for a in 0..MS_POLAR {
+            let cos_t = 1.0 - 2.0 * (a as f64 + 0.5) / (MS_POLAR as f64);
             let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
-            for b in 0..8 {
-                let phi = TAU64 * (b as f64 + 0.5) / 8.0;
-                dirs[a * 8 + b] = [sin_t * phi.cos(), sin_t * phi.sin(), cos_t];
+            for b in 0..MS_AZIMUTH {
+                let phi = PI64 * (b as f64 + 0.5) / (MS_AZIMUTH as f64);
+                dirs[a * MS_AZIMUTH + b] = [sin_t * phi.cos(), sin_t * phi.sin(), cos_t];
             }
         }
         let albedo = [
@@ -330,7 +476,14 @@ impl Atmosphere {
                 let r = R_GROUND + v * ATM_HEIGHT;
                 for (i, out_px) in row.iter_mut().enumerate() {
                     let u = (i as f64) / ((mw - 1) as f64);
-                    let mu_s = 2.0 * u - 1.0;
+                    let mu_s = ms_mu_from_u(u);
+                    // A sun more than 23.6 degrees down lights nothing a ray from here can reach:
+                    // the far end of the longest ray (1,130 km) sees it 10.1 degrees higher, and
+                    // the top of the atmosphere sees 10.1 degrees below its horizon.
+                    if mu_s < MS_DARK_MU {
+                        *out_px = [0.0; 3];
+                        continue;
+                    }
                     let sun = [(1.0 - mu_s * mu_s).max(0.0).sqrt(), 0.0, mu_s];
 
                     let mut l2_sum = [0.0f64; 3];
@@ -343,6 +496,7 @@ impl Atmosphere {
                         };
                         let dt = t_max / (MS_STEPS as f64);
                         let mut t_path = [1.0f64; 3];
+                        let mut n_path = 0.0f64;
                         let mut l_prime = [0.0f64; 3];
                         let mut l_f = [0.0f64; 3];
 
@@ -352,18 +506,22 @@ impl Atmosphere {
                             let rx = (x[0] * x[0] + x[1] * x[1] + x[2] * x[2]).sqrt();
                             let hx = (rx - R_GROUND).max(0.0);
                             let mu_sx = (x[0] * sun[0] + x[1] * sun[1] + x[2] * sun[2]) / rx;
-                            let t_sun = atm_ref.transmittance_r_mu(rx, mu_sx);
-                            let (_, _, sigma_s, sigma_t) = params.media_at(hx);
+                            let (t_sun, n_sun) = atm_ref.transmittance_parts(rx, mu_sx);
+                            let (_, _, sigma_s, sigma_t, rho_o) = params.media_at(hx);
+                            let n_mid = n_path + 0.5 * rho_o * dt;
+                            let oz_lit = ozone_transmittance(n_mid + n_sun);
+                            let oz_path = ozone_transmittance(n_mid);
 
                             for c in 0..3 {
                                 let t_seg = (-sigma_t[c] * dt).exp();
-                                let s_l = sigma_s[c] * t_sun[c] / (4.0 * PI64);
-                                let s_f = sigma_s[c];
+                                let s_l = sigma_s[c] * t_sun[c] * oz_lit[c] / (4.0 * PI64);
+                                let s_f = sigma_s[c] * oz_path[c];
                                 let factor = if sigma_t[c] > 1.0e-12 { (1.0 - t_seg) / sigma_t[c] } else { dt };
                                 l_prime[c] += t_path[c] * s_l * factor;
                                 l_f[c] += t_path[c] * s_f * factor;
                                 t_path[c] *= t_seg;
                             }
+                            n_path += rho_o * dt;
                         }
 
                         if hit_ground {
@@ -371,9 +529,10 @@ impl Atmosphere {
                             let rg = (xg[0] * xg[0] + xg[1] * xg[1] + xg[2] * xg[2]).sqrt();
                             let mu_sg = (xg[0] * sun[0] + xg[1] * sun[1] + xg[2] * sun[2]) / rg;
                             if mu_sg > 0.0 {
-                                let t_sun_g = atm_ref.transmittance_r_mu(rg, mu_sg);
+                                let (t_sun_g, n_sun_g) = atm_ref.transmittance_parts(rg, mu_sg);
+                                let oz = ozone_transmittance(n_path + n_sun_g);
                                 for c in 0..3 {
-                                    l_prime[c] += t_path[c] * (albedo[c] / PI64) * t_sun_g[c] * mu_sg;
+                                    l_prime[c] += t_path[c] * oz[c] * (albedo[c] / PI64) * t_sun_g[c] * mu_sg;
                                 }
                             }
                         }
@@ -386,8 +545,8 @@ impl Atmosphere {
 
                     let mut psi = [0.0f32; 3];
                     for c in 0..3 {
-                        let l2 = l2_sum[c] / 64.0;
-                        let fms = (fms_sum[c] / 64.0).clamp(0.0, 0.999);
+                        let l2 = l2_sum[c] / (MS_DIRS as f64);
+                        let fms = (fms_sum[c] / (MS_DIRS as f64)).clamp(0.0, 0.999);
                         psi[c] = (l2 / (1.0 - fms)).max(0.0) as f32;
                     }
                     *out_px = psi;
@@ -403,12 +562,14 @@ impl Atmosphere {
         self.params
     }
 
+    /// Rayleigh + Mie transmittance and ozone column from radius `r` along zenith cosine `mu` to
+    /// space (`([0; 3], 0)` when the ray meets the ground).
     #[inline]
-    fn transmittance_r_mu(&self, r: f64, mu: f64) -> [f64; 3] {
+    fn transmittance_parts(&self, r: f64, mu: f64) -> ([f64; 3], f64) {
         let r = r.clamp(R_GROUND, R_TOP);
         let mu = mu.clamp(-1.0, 1.0);
         if ray_hits_ground(r, mu).is_some() {
-            return [0.0; 3];
+            return ([0.0; 3], 0.0);
         }
         let rho = (r * r - R_GROUND * R_GROUND).max(0.0).sqrt();
         let x_r = (rho / self.horizon_dist).clamp(0.0, 1.0);
@@ -416,20 +577,23 @@ impl Atmosphere {
         let d_min = R_TOP - r;
         let d_max = rho + self.horizon_dist;
         let x_mu = if d_max > d_min { ((d - d_min) / (d_max - d_min)).clamp(0.0, 1.0) } else { 0.0 };
-        bilinear_lut(
-            &self.transmittance_lut,
-            TRANSMITTANCE_LUT_SIZE.0 as usize,
-            TRANSMITTANCE_LUT_SIZE.1 as usize,
-            x_mu,
-            x_r,
-        )
+        let (w, h) = (TRANSMITTANCE_LUT_SIZE.0 as usize, TRANSMITTANCE_LUT_SIZE.1 as usize);
+        (bilinear_lut(&self.transmittance_lut, w, h, x_mu, x_r), bilinear_lut1(&self.ozone_lut, w, h, x_mu, x_r))
+    }
+
+    /// Full transmittance (Rayleigh, Mie and ozone) to space.
+    #[inline]
+    fn transmittance_r_mu(&self, r: f64, mu: f64) -> [f64; 3] {
+        let (t, n) = self.transmittance_parts(r, mu);
+        let oz = ozone_transmittance(n);
+        [t[0] * oz[0], t[1] * oz[1], t[2] * oz[2]]
     }
 
     #[inline]
     fn multi_scattering_r_mu(&self, r: f64, mu_s: f64) -> [f64; 3] {
-        let u = (0.5 * (mu_s.clamp(-1.0, 1.0) + 1.0)).clamp(0.0, 1.0);
+        let u = ms_u_from_mu(mu_s);
         let v = ((r - R_GROUND) / ATM_HEIGHT).clamp(0.0, 1.0);
-        bilinear_lut(
+        bilinear_lut_log_u(
             &self.multi_scatter_lut,
             MULTI_SCATTERING_LUT_SIZE.0 as usize,
             MULTI_SCATTERING_LUT_SIZE.1 as usize,
@@ -483,6 +647,13 @@ impl Atmosphere {
         let disc_scale = sun_disc_radiance(1.0, r);
         let radiance = [e_rgb[0] * disc_scale, e_rgb[1] * disc_scale, e_rgb[2] * disc_scale];
         PhysicalSun { dir, illuminance_rgb: e_rgb, illuminance_lux: lux, radiance }
+    }
+
+    /// Illuminance (lux per channel) the sky alone puts on a horizontal surface at the viewer for
+    /// `sun_dir` and TOA illuminance `e_toa`: the cosine-weighted integral of [`Self::sky_view`]
+    /// over the upper hemisphere (no direct sun, no ground bounce onto the surface).
+    pub fn sky_illuminance(&self, sun_dir: [f32; 3], e_toa: f32) -> [f32; 3] {
+        self.sky_view(sun_dir, e_toa).horizontal_illuminance()
     }
 
     /// Compute the 256 x 128 sky-view LUT for `sun_dir` and TOA illuminance `e_toa` using up to 8
@@ -542,6 +713,7 @@ impl Atmosphere {
 
                 let mut l = [0.0f64; 3];
                 let mut t_view = [1.0f64; 3];
+                let mut n_view = 0.0f64;
                 let inv_steps = 1.0 / (SKY_VIEW_STEPS as f64);
 
                 for k in 0..SKY_VIEW_STEPS {
@@ -557,18 +729,23 @@ impl Atmosphere {
                     let hx = (rx - R_GROUND).max(0.0);
                     let mu_s = (x[0] * sun_lut[0] + x[1] * sun_lut[1] + x[2] * sun_lut[2]) / rx;
 
-                    let t_sun = self.transmittance_r_mu(rx, mu_s);
+                    let (t_sun, n_sun) = self.transmittance_parts(rx, mu_s);
                     let psi = self.multi_scattering_r_mu(rx, mu_s);
-                    let (rho_r, rho_m, sigma_s, sigma_t) = self.params.media_at(hx);
+                    let (rho_r, rho_m, sigma_s, sigma_t, rho_o) = self.params.media_at(hx);
+                    // Ozone acts on the whole path (sun to sample to viewer) at once.
+                    let n_mid = n_view + 0.5 * rho_o * dt;
+                    let oz_lit = ozone_transmittance(n_mid + n_sun);
+                    let oz_view = ozone_transmittance(n_mid);
 
                     for c in 0..3 {
-                        let single = t_sun[c] * (RAYLEIGH_64[c] * rho_r * p_r + beta_ms * rho_m * p_m);
-                        let scat = e_toa64 * (single + sigma_s[c] * psi[c]);
+                        let single = t_sun[c] * oz_lit[c] * (RAYLEIGH_64[c] * rho_r * p_r + beta_ms * rho_m * p_m);
+                        let scat = e_toa64 * (single + sigma_s[c] * psi[c] * oz_view[c]);
                         let t_seg = (-sigma_t[c] * dt).exp();
                         let factor = if sigma_t[c] > 1.0e-12 { (1.0 - t_seg) / sigma_t[c] } else { dt };
                         l[c] += t_view[c] * scat * factor;
                         t_view[c] *= t_seg;
                     }
+                    n_view += rho_o * dt;
                 }
 
                 if hit_ground {
@@ -576,9 +753,10 @@ impl Atmosphere {
                     let rg = (xg[0] * xg[0] + xg[1] * xg[1] + xg[2] * xg[2]).sqrt();
                     let mu_sg = (xg[0] * sun_lut[0] + xg[1] * sun_lut[1] + xg[2] * sun_lut[2]) / rg;
                     if mu_sg > 0.0 {
-                        let t_sun_g = self.transmittance_r_mu(rg, mu_sg);
+                        let (t_sun_g, n_sun_g) = self.transmittance_parts(rg, mu_sg);
+                        let oz = ozone_transmittance(n_view + n_sun_g);
                         for c in 0..3 {
-                            l[c] += t_view[c] * (albedo[c] / PI64) * e_toa64 * t_sun_g[c] * mu_sg;
+                            l[c] += t_view[c] * oz[c] * (albedo[c] / PI64) * e_toa64 * t_sun_g[c] * mu_sg;
                         }
                     }
                 }
@@ -615,6 +793,30 @@ impl SkyViewLut {
         };
         let r = bilinear_lut(&self.texels, SKY_VIEW_LUT_SIZE.0 as usize, SKY_VIEW_LUT_SIZE.1 as usize, u, v);
         [r[0].max(0.0) as f32, r[1].max(0.0) as f32, r[2].max(0.0) as f32]
+    }
+
+    /// Illuminance (lux per channel) of this sky on a horizontal surface: the cosine-weighted
+    /// integral of [`Self::radiance`] over the upper hemisphere (96 x 192 midpoint rule in
+    /// elevation and azimuth).
+    pub fn horizontal_illuminance(&self) -> [f32; 3] {
+        const N_EL: usize = 96;
+        const N_AZ: usize = 192;
+        let mut e = [0.0f64; 3];
+        let d_el = FRAC_PI_2 / (N_EL as f64);
+        let d_az = TAU64 / (N_AZ as f64);
+        for j in 0..N_EL {
+            let el = (j as f64 + 0.5) * d_el;
+            let (sin_el, cos_el) = el.sin_cos();
+            let weight = sin_el * cos_el * d_el * d_az;
+            for i in 0..N_AZ {
+                let az = (i as f64 + 0.5) * d_az;
+                let l = self.radiance([(cos_el * az.cos()) as f32, (cos_el * az.sin()) as f32, sin_el as f32]);
+                for c in 0..3 {
+                    e[c] += f64::from(l[c]) * weight;
+                }
+            }
+        }
+        [e[0] as f32, e[1] as f32, e[2] as f32]
     }
 
     /// Expand this sky-view LUT into a `w x h` equirectangular [`EnvironmentMap`] in `cd/m2`
