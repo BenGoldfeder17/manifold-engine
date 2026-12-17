@@ -827,8 +827,16 @@ impl Probes {
 
         let options = ctx.config.physical;
         let (near_max, rr_max) = options.probe_budget();
+        // A shorter interval set at run time applies at once, not after the old wait.
+        self.interval_wait = self.interval_wait.min(options.probe_interval_frames() - 1);
+        // The camera stands in a cell the cache has not filled (it moved there without a scene
+        // reset, e.g. a teleport): the last plan's `warming` describes where it was, so trace now.
+        let cam = ctx.camera.cell;
+        let camera_cold = cam < self.schedule.cell_count()
+            && self.atlas.as_ref().is_some_and(|a| cam < a.layout.capacity)
+            && self.schedule.updates(cam) < PROBE_RAMP_FULL;
         // A frame between two traces of `probe_interval`: reuse the cache. Never while it fills.
-        let interval_skip = self.interval_wait > 0 && !self.last_plan.warming && !ctx.scene_reset;
+        let interval_skip = self.interval_wait > 0 && !self.last_plan.warming && !ctx.scene_reset && !camera_cold;
         if interval_skip {
             self.interval_wait -= 1;
         }

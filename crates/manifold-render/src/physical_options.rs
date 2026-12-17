@@ -46,9 +46,10 @@ pub struct PhysicalOptions {
     /// follow moving lights and the time of day more slowly.
     pub probe_cells_per_frame: u32,
     /// Trace probes every Nth frame (default 1 = every frame; 0 counts as 1). Frames in between
-    /// reuse the cache. Ignored while the cache is still filling (a cell near the camera has had
-    /// fewer than 33 updates, or a planned cell has had none), so level loads and
-    /// [`crate::Renderer::warm_up_lighting`] converge as fast as with 1.
+    /// reuse the cache. Ignored while the cache is still filling (a cell near the camera, the
+    /// camera's own cell included, has had fewer than 33 updates, or a planned cell has had
+    /// none), so level loads, teleports and [`crate::Renderer::warm_up_lighting`] converge as fast
+    /// as with 1. A smaller value set while running applies from the next frame.
     pub probe_interval: u32,
     /// A-trous filter passes of the denoiser, 0..=3. `None` (default) keeps the denoiser's own
     /// setting (2). Fewer passes are cheaper and noisier.
