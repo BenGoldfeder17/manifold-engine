@@ -8,7 +8,7 @@ use manifold_app::{AppOptions, run_scripted_shot};
 use manifold_assets::{AssetRegistry, load_rgba_256};
 use manifold_core::builder::WorldBuilder;
 use manifold_core::consts::mat;
-use manifold_core::view::{Camera, PostProfile};
+use manifold_core::view::{Camera, ExposureMode, PostProfile};
 use manifold_core::world::{Backdrop, LevelMeta, Pose, SkySettings};
 use manifold_gameplay::{GameEvent, GameSession, ManifoldGame, PlayerInput};
 use manifold_render::{ShadingModel, UpscaleMode, create_headless_context, physical_mode_support};
@@ -63,7 +63,11 @@ fn game(plan: Vec<(u32, Option<Backdrop>)>) -> BackdropGame {
         fov_y: 60.0_f32.to_radians(),
         ..Camera::default()
     };
-    let session = GameSession::new(world, AssetRegistry::builtin_starter(), PostProfile::CleanModern);
+    let mut session = GameSession::new(world, AssetRegistry::builtin_starter(), PostProfile::CleanModern);
+    // A fixed sunlit exposure: physical frames otherwise use auto exposure (issue 118), which
+    // would still carry the darker backdrop's exposure a few frames after it is cleared, so the
+    // cleared shot could not be compared with the plain one.
+    session.post.exposure_mode = ExposureMode::Manual { ev100: 15.0 };
     BackdropGame { session, camera, tick: 0, plan }
 }
 
