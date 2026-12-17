@@ -46,8 +46,12 @@ impl CellBuckets {
     /// The keys of the bodies in `cell` whose index is at least `from`, ascending.
     fn run(&self, cell: CellId, from: usize) -> &[u64] {
         let lo = self.keys.partition_point(|&k| k < key(cell, from));
-        let hi = lo + self.keys[lo..].partition_point(|&k| (k >> 32) as CellId == cell);
-        &self.keys[lo..hi]
+        let rest = &self.keys[lo..];
+        let in_cell = |k: &u64| (k >> 32) as CellId == cell;
+        // An empty run (most cells a ray walks past) is told by one look; a non-empty one's end
+        // is found by binary search, so `in_cell(..).len()` stays cheap for a crowded cell.
+        let len = if rest.first().is_some_and(in_cell) { rest.partition_point(in_cell) } else { 0 };
+        &rest[..len]
     }
 
     /// Indices (into the body list the buckets were built from) of the bodies in `cell`,

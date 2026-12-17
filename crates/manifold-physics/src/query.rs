@@ -1,7 +1,7 @@
 //! Spatial queries over the rigid bodies of a [`PhysicsWorld`], for game code: which bodies does
 //! a circle or a turned box overlap (zombies, building-placement checks, melee sweeps), how far
-//! to push a circle out of them, and ray casts that look only at the bodies of the cells the ray
-//! walks.
+//! to push a circle out of them, and ray casts ([`PhysicsWorld::cast_ray_with`]: arrows, melee
+//! rays) that look only at the bodies that reach into the cells the ray walks.
 //!
 //! A game registers its obstacles as bodies ([`RigidBody::static_hitbox`] costs nothing in the
 //! solver; `tag` labels them, `blocks_player = false` lets the player through) and asks here,
@@ -12,9 +12,10 @@
 //! cell over is met across a plain, turned, mirrored or lifted link alike.
 //!
 //! Limits: a body is found from at most [`MAX_PLAYER_BODY_STEPS`] portal steps of its centre's
-//! cell; spheres and cylinders are circles and boxes are their turned footprint (heights are
-//! compared only through [`OverlapQuery::z_range`]); rays hit a body inside its own cell only
-//! and as an axis-aligned square of its larger half size, as [`PhysicsWorld::cast_ray`] does.
+//! cell; in the overlap queries spheres and cylinders are circles and boxes are their turned
+//! footprint (heights are compared only through [`OverlapQuery::z_range`]). Rays test the
+//! shapes in 3D, as [`PhysicsWorld::cast_ray`] does: a box is its turned footprint from `z` to its
+//! top, a cylinder a circle over its height, a sphere a ball; colliders are never tilted.
 
 use crate::broadphase::CellBuckets;
 use crate::rigid::{
@@ -66,6 +67,11 @@ impl BodyIndex {
 
     pub(crate) fn keys_in(&self, cell: CellId) -> &[u64] {
         self.buckets.keys_in(cell)
+    }
+
+    /// Largest footprint reach of an indexed body (see the field).
+    pub(crate) fn max_footprint(&self) -> f32 {
+        self.max_footprint
     }
 
     pub(crate) fn body_of(key: u64) -> usize {
@@ -488,7 +494,10 @@ impl PhysicsWorld {
     /// agent's radius; filter out the agent's own body and its target's). `above_floor` keeps
     /// only bodies that overlap that height band above the floor under the point, for example
     /// `Some((STEP_MAX, agent.height))` so that bodies low enough to step on and bodies
-    /// overhead do not block; `None` counts bodies at any height. Debris never blocks.
+    /// overhead do not block; `None` counts bodies at any height. Debris never blocks. For an
+    /// agent moved against [`PhysicsWorld::npc_blockers`], which stop it at any height but
+    /// wholly under its feet or over its head, test the `blocks_npcs` bodies with
+    /// `Some((0.0, agent.height))` (`GameSession::find_path` does).
     ///
     /// The closure reads the bodies as they are when it is called, through `index` (see
     /// [`BodyIndex`] for when that goes stale), and remembers the cells around each cell it is
@@ -519,9 +528,11 @@ impl PhysicsWorld {
         }
     }
 
-    /// [`PhysicsWorld::cast_ray`] that tests, in each cell the ray walks, only the bodies
-    /// `index` lists for that cell instead of every body: the same hits for an index that is up
-    /// to date.
+    /// [`PhysicsWorld::cast_ray`] over an index built earlier (see [`BodyIndex`] for when it
+    /// goes stale): the same hits for an index that is up to date. For arrows, melee rays and
+    /// line-of-fire checks against the bodies a game registered: a box is hit as its turned
+    /// footprint, a cylinder as a circle, a sphere as a ball, and a body is hit wherever it
+    /// reaches, also over a cell edge or a portal into a cell the ray walks.
     #[allow(clippy::too_many_arguments, reason = "cast_ray's positional arguments plus the index")]
     pub fn cast_ray_with(
         &self,
@@ -534,5 +545,26 @@ impl PhysicsWorld {
         ignore_actor: Option<&str>,
     ) -> Option<PhysicsRayHit> {
         self.cast_ray_indexed(Some(index), world, start_cell, origin, dir, max_dist, ignore_actor)
+    }
+
+    /// [`PhysicsWorld::cast_ray_with`] that also gives `to_hit`, the map from the struck body's
+    /// own chart into the chart of `hit.cell` ([`Xf::IDENTITY`] for a world hit and for a body
+    /// centred in `hit.cell`). A body can be struck in a cell next to its own, over an edge or
+    /// across a turned or mirrored link, and its pose and velocity are in its own chart, so push
+    /// it along the ray with `to_hit.inverse().dir3(hit.dir)`
+    /// ([`PhysicsWorld::apply_impulse`]), as projectiles do; `hit.dir` alone is in the hit cell's
+    /// chart.
+    #[allow(clippy::too_many_arguments, reason = "cast_ray's positional arguments plus the index")]
+    pub fn cast_ray_with_body_chart(
+        &self,
+        index: &BodyIndex,
+        world: &World,
+        start_cell: CellId,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        max_dist: f32,
+        ignore_actor: Option<&str>,
+    ) -> Option<(PhysicsRayHit, Xf)> {
+        self.cast_ray_walk(Some(index), world, start_cell, origin, dir, max_dist, ignore_actor)
     }
 }
