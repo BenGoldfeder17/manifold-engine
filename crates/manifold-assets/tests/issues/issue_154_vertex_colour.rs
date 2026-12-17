@@ -320,6 +320,44 @@ fn colours_that_vary_in_alpha_alone_are_reported_as_averaged() {
     );
 }
 
+/// The CPU mesh tracer (`manifold shot --cpu`, the CPU twins) shades a vertex-coloured triangle
+/// per vertex, as `mesh_tri_color` does on the GPU, not with the triangle's flat mean colour.
+#[test]
+fn the_cpu_tracer_reads_vertex_colours_like_the_gpu() {
+    use manifold_assets::starter::MeshPlacement;
+    use manifold_assets::{AssetRegistry, cpu_ray_mesh_in_cell};
+    use manifold_core::builder::WorldBuilder;
+    use manifold_core::consts::mat;
+    use manifold_core::world::{GeometryMode, LevelMeta, Pose, SkySettings};
+
+    let mut wb = WorldBuilder::new();
+    wb.euclidean_room(1, 1, 0.0, 2.5, mat::PLASTER, mat::PLASTER, mat::CEIL_TILE, false, 0);
+    let world = wb.finish(LevelMeta {
+        geometry_mode: GeometryMode::Euclidean,
+        sky: SkySettings { enabled: false, ..SkySettings::default() },
+        ..LevelMeta::default()
+    });
+    let mut reg = AssetRegistry::empty();
+    reg.add_mesh(gradient_mesh(), false).unwrap();
+    let placement = MeshPlacement { mesh_id: "gradient", pose: Pose::new(0, 0.5, 0.5, 0.0), ..Default::default() };
+    let frame = reg.build_gpu_frame(&world, &[placement]);
+
+    // The 1 x 1 quad stands in the plane y = 0.5 of the cell, x 0..1, z 0..1: red at the lower
+    // left, green lower right, blue upper right, grey upper left.
+    let mut seen = Vec::new();
+    for (x, z) in [(0.08, 0.08), (0.92, 0.08), (0.92, 0.92), (0.08, 0.92), (0.5, 0.5)] {
+        let hit = cpu_ray_mesh_in_cell(&frame, 0, [x, 0.1, z], [0.0, 1.0, 0.0], 2.0).expect("the ray hits the quad");
+        let tri = frame.tri(hit.tri_idx).unwrap();
+        assert!(tri.has_vertex_colors());
+        let want = tri.color_at(hit.bary[0], hit.bary[1]);
+        assert!(close(hit.albedo, want, 1.0e-5), "at ({x}, {z}): albedo {:?}, vertex colour {want:?}", hit.albedo);
+        seen.push(hit.albedo);
+    }
+    // Near each corner the colour is that corner's, not the flat mean.
+    assert!(seen[0][0] > 0.8 && seen[0][2] < 0.2, "lower left should be red: {:?}", seen[0]);
+    assert!(seen[2][2] > 0.8 && seen[2][0] < 0.2, "upper right should be blue: {:?}", seen[2]);
+}
+
 #[test]
 fn a_mirroring_transform_keeps_each_corner_colour_with_its_corner() {
     // `set_transform` (issue #136) applies to coloured triangles too: a mirror reverses the
