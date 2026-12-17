@@ -5,13 +5,11 @@
 //! Center keeps Ogg files of `COMPRESSED_MIN_SECS` or more compressed; a game registers one
 //! with `register_compressed_sound`.
 
-mod ogg_pages;
-
+use crate::ogg_pages::{audio_pages, build, fixture, parse};
 use manifold_audio::{
     AudioBus, AudioCenter, AudioClip, COMPRESSED_MIN_SECS, EmitterFrame, ExportSounds, SoundOptions, VorbisClip,
     decode_ogg, decode_ogg_report,
 };
-use ogg_pages::{audio_pages, build, fixture, parse};
 use std::fs;
 
 const FIXTURES: [&str; 4] = ["tone_mono.ogg", "tone_stereo.ogg", "blip_mono.ogg", "bursts_mono.ogg"];

@@ -3,16 +3,14 @@
 //! it is kept; a file with no usable audio is still an error, and the error does not assume a
 //! particular tool is installed.
 
-mod ogg_pages;
-
+use crate::ogg_pages::{audio_pages, build, fixture, parse};
 use manifold_audio::{AudioCenter, decode_ogg, decode_ogg_report};
-use ogg_pages::{audio_pages, build, fixture, parse};
 use std::fs;
 
 const BURSTS_FRAMES: usize = 44_403;
 
 /// `bursts_mono.ogg` as pages, and the indices of its audio pages (there are at least three).
-fn bursts() -> (Vec<ogg_pages::Page>, Vec<usize>) {
+fn bursts() -> (Vec<crate::ogg_pages::Page>, Vec<usize>) {
     let pages = parse(&fixture("bursts_mono.ogg"));
     let audio = audio_pages(&pages);
     assert!(audio.len() >= 3, "the fixture has its audio on several pages");

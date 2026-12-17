@@ -4,10 +4,8 @@
 //! no "slightly shorter" warning. A stream that ends with an empty end-of-stream packet (a
 //! common muxer pattern) decodes exactly like the same stream without it.
 
-mod ogg_pages;
-
+use crate::ogg_pages::{Page, audio_pages, build, fixture, parse};
 use manifold_audio::{AudioCenter, decode_ogg, decode_ogg_report};
-use ogg_pages::{Page, audio_pages, build, fixture, parse};
 use std::fs;
 
 const BURSTS_FRAMES: usize = 44_403;
