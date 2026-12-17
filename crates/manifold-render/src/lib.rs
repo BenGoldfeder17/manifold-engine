@@ -347,6 +347,18 @@ impl RenderConfig {
         }
     }
 
+    /// For code that switched models by assigning `shading` (as a game's `adjust_render_config`
+    /// may): when `shading` differs from `before.shading` and `rcas_sharpness` was left as it was
+    /// in `before`, do what [`RenderConfig::set_shading`] does, so a sharpening default written
+    /// for one model (`--shading physical` writes `0.15`) does not stay on the other model's
+    /// frames. A sharpness the code changed in the same step is kept. The app runs this after
+    /// every `adjust_render_config`.
+    pub fn follow_shading_change(&mut self, before: &RenderConfig) {
+        if self.shading != before.shading && self.rcas_sharpness.to_bits() == before.rcas_sharpness.to_bits() {
+            self.set_shading(self.shading);
+        }
+    }
+
     /// RCAS sharpening strength handed to the upscaler for `shading`: physical mode uses
     /// [`PHYSICAL_RCAS_SHARPNESS`] (`0.15`) when `rcas_sharpness` is still at the stylised
     /// default ([`STYLISED_RCAS_SHARPNESS`], `0.45`), while preserving explicit overrides.

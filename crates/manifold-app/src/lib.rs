@@ -222,11 +222,14 @@ fn monitor_refresh_hz(window: &Window) -> Option<f32> {
 }
 
 /// `config` after [`ManifoldGame::adjust_render_config`] has run on a copy of it, with
-/// `config`'s `output_size` kept (the window or view decides that, not the game).
+/// `config`'s `output_size` kept (the window or view decides that, not the game). A model the
+/// game switched by assigning `shading` takes its own sharpening default when the game left the
+/// sharpness alone ([`RenderConfig::follow_shading_change`]).
 fn game_render_config<G: ManifoldGame>(game: &mut G, config: RenderConfig, stats: &FrameStats) -> RenderConfig {
     let mut adjusted = config;
     game.adjust_render_config(&mut adjusted, stats);
     adjusted.output_size = config.output_size;
+    adjusted.follow_shading_change(&config);
     adjusted
 }
 
