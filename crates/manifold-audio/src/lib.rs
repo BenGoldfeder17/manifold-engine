@@ -19,6 +19,7 @@
 
 pub mod authoring;
 pub mod center;
+mod compressed;
 mod director;
 mod emitters;
 mod export;
@@ -33,6 +34,7 @@ pub use center::{
     AudioAssetEntry, AudioBus, AudioCenterCatalog, MusicTrackSpec, builtin_audio_catalog_entries,
     builtin_music_track_specs, encode_stereo_music_wav_22khz,
 };
+pub use compressed::{COMPRESSED_MIN_SECS, VorbisClip};
 pub use director::{BindingCondition, BindingSignal, MAX_CURVE_POINTS, MAX_FADE_SECS, MAX_PENDING_STINGERS, MAX_STEMS};
 pub use emitters::{EmitterFrame, MAX_EMITTERS};
 pub use export::{AudioExportReport, ExportSounds, REGISTERED_SOUNDS_DIR, REGISTERED_SOUNDS_MANIFEST};
@@ -49,7 +51,9 @@ pub use tools::{
     decode_audio_file_report, encode_clip_wav, make_seamless_loop,
 };
 
+use compressed::StoredClip;
 use director::{Director, StemDeck};
+use ogg_stream::PacketPlan;
 use palette::Palette;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -68,7 +72,8 @@ use std::sync::{Arc, Mutex};
 /// A **mono** clip stores its samples once: `samples_left` holds them and `samples_right` is
 /// empty. A stereo clip has two vectors of the same length. Read the right channel through
 /// [`AudioClip::right`] (which gives the left samples for a mono clip) and ask
-/// [`AudioClip::channels`] for the channel count instead of indexing `samples_right`.
+/// [`AudioClip::channels`] for the channel count instead of indexing `samples_right`. A long Ogg
+/// Vorbis bed can stay compressed instead ([`VorbisClip`]).
 #[derive(Clone, Debug)]
 pub struct AudioClip {
     pub samples_left: Vec<f32>,
@@ -144,7 +149,7 @@ impl AudioClip {
     /// Linearly interpolated stereo sample at `time_secs`. Time is `f64` so that positions far
     /// into a long clip still resolve to the right sample.
     #[inline]
-    fn sample_stereo_at(&self, time_secs: f64, looping: bool) -> [f32; 2] {
+    pub(crate) fn sample_stereo_at(&self, time_secs: f64, looping: bool) -> [f32; 2] {
         let n = self.len_frames();
         if n == 0 {
             return [0.0, 0.0];
@@ -312,7 +317,7 @@ impl CrossfadeDeck {
         }
     }
 
-    fn sample(&mut self, dt: f64, clips: &HashMap<u16, Arc<AudioClip>>) -> [f32; 2] {
+    fn sample(&mut self, dt: f64, clips: &HashMap<u16, Arc<StoredClip>>) -> [f32; 2] {
         let mut out = [0.0f32; 2];
         let dt32 = dt as f32;
         for t in &mut self.tracks {
@@ -348,9 +353,14 @@ pub struct AudioCenterStatus {
     pub sample_rate: u32,
     pub registered_assets: usize,
     pub loaded_pcm_clips: usize,
-    /// Bytes of decoded sample memory held by the loaded clips ([`AudioClip::memory_bytes`]).
+    /// Bytes of sample memory held by the loaded clips: decoded samples
+    /// ([`AudioClip::memory_bytes`]), and for clips kept compressed their packets and the blocks
+    /// decoded so far ([`VorbisClip::memory_bytes`]).
     #[serde(default)]
     pub loaded_pcm_bytes: usize,
+    /// How many of the loaded clips are kept compressed ([`VorbisClip`]).
+    #[serde(default)]
+    pub compressed_clips: usize,
     pub active_music_track: Option<String>,
     pub exploration_music_track: Option<String>,
     pub adaptive_chase_track: Option<String>,
@@ -414,7 +424,7 @@ pub struct AudioCenter {
     entries: Vec<AudioAssetEntry>,
     slug_to_entry: HashMap<String, usize>,
     id_to_entry: HashMap<u16, usize>,
-    clips: HashMap<u16, Arc<AudioClip>>,
+    clips: HashMap<u16, Arc<StoredClip>>,
     /// Distance rolloff of the clips registered with one ([`SoundOptions::rolloff`]), by clip
     /// id; every other clip uses [`DEFAULT_ROLLOFF`]. Looked up, never iterated.
     clip_rolloff: HashMap<u16, f32>,
@@ -820,8 +830,22 @@ impl AudioCenter {
         self.clips.get(&id).map(|c| c.duration_secs_f64())
     }
 
-    /// Decoded audio of clip `slug`, if it has any.
+    /// Decoded audio of clip `slug`, if it has any. A clip kept compressed
+    /// ([`AudioCenter::compressed_clip`]) is decoded in full the first time it is asked for here,
+    /// and that copy is kept as long as the clip (it then costs the decoded size too).
     pub fn clip(&self, slug: &str) -> Option<&AudioClip> {
+        let id = self.clip_id(slug)?;
+        self.clips.get(&id).map(|c| c.pcm())
+    }
+
+    /// Clip `slug` when it is kept compressed ([`VorbisClip`]: a long Ogg Vorbis file, or a sound
+    /// registered with [`AudioCenter::register_compressed_sound`]); `None` for a decoded clip.
+    pub fn compressed_clip(&self, slug: &str) -> Option<&VorbisClip> {
+        self.stored_clip(slug)?.vorbis()
+    }
+
+    /// Clip `slug` as it is held, without decoding a compressed clip.
+    pub(crate) fn stored_clip(&self, slug: &str) -> Option<&StoredClip> {
         let id = self.clip_id(slug)?;
         self.clips.get(&id).map(|c| c.as_ref())
     }
@@ -928,7 +952,7 @@ impl AudioCenter {
     /// mono ([`AudioClip::compact`]).
     pub fn register_clip(&mut self, id: u16, mut clip: AudioClip) {
         clip.compact();
-        self.clips.insert(id, Arc::new(clip));
+        self.clips.insert(id, Arc::new(clip.into()));
     }
 
     /// Register, or replace, a sound made in memory under `slug`, playable like any clip
@@ -965,9 +989,35 @@ impl AudioCenter {
     /// registered (`sound '<slug>' not registered: ...`: what `register_sound` refuses, an
     /// option out of range, or no free clip id); nothing is added to the runtime warnings.
     /// Registering a slug again replaces its clip and every option.
-    pub fn register_sound_with(&mut self, slug: &str, clip: AudioClip, options: &SoundOptions) -> Result<u16, String> {
+    pub fn register_sound_with(
+        &mut self,
+        slug: &str,
+        mut clip: AudioClip,
+        options: &SoundOptions,
+    ) -> Result<u16, String> {
+        options.check_sound(slug, &clip).map_err(|why| format!("sound '{slug}' not registered: {why}"))?;
+        clip.compact();
+        self.register_stored_sound(slug, clip.into(), options)
+    }
+
+    /// [`AudioCenter::register_sound_with`] for a sound kept compressed ([`VorbisClip`], from Ogg
+    /// Vorbis bytes): it plays the same as its decoded clip would, but holds about its file size
+    /// in memory and is decoded block by block while it plays. Use it for long beds (music,
+    /// ambience, long loops). Refused, with the reason, for an empty slug, a clip with no frames
+    /// or an option out of range.
+    pub fn register_compressed_sound(
+        &mut self,
+        slug: &str,
+        clip: VorbisClip,
+        options: &SoundOptions,
+    ) -> Result<u16, String> {
+        options.check_compressed_sound(slug, &clip).map_err(|why| format!("sound '{slug}' not registered: {why}"))?;
+        self.register_stored_sound(slug, clip.into(), options)
+    }
+
+    /// The id choice and catalog entry of [`AudioCenter::register_sound_with`] for a checked clip.
+    fn register_stored_sound(&mut self, slug: &str, clip: StoredClip, options: &SoundOptions) -> Result<u16, String> {
         let refused = |why: &str| format!("sound '{slug}' not registered: {why}");
-        options.check_sound(slug, &clip).map_err(|why| refused(&why))?;
         let id = match self.clip_id(slug) {
             Some(id) => id,
             None => {
@@ -987,7 +1037,7 @@ impl AudioCenter {
             return Err(refused("no free clip id"));
         }
         let duration_secs = clip.duration_secs();
-        self.register_clip(id, clip);
+        self.clips.insert(id, Arc::new(clip));
         self.register_entry(AudioAssetEntry {
             clip_id: id,
             id: slug.to_string(),
@@ -1020,27 +1070,34 @@ impl AudioCenter {
     }
 
     /// Decode the `.wav` / `.ogg` file at `path` and store it under clip id `id`. An Ogg Vorbis
-    /// file with damaged packets still loads ([`decode_ogg_report`]); what was skipped is
-    /// printed on stderr and kept in [`AudioCenter::load_warnings`].
+    /// file at least [`COMPRESSED_MIN_SECS`] long is kept compressed ([`VorbisClip`]: about its
+    /// file size in memory, decoded block by block while it plays, sample for sample the same
+    /// sound). An Ogg Vorbis file with damaged packets still loads ([`decode_ogg_report`]); what
+    /// was skipped is printed on stderr and kept in [`AudioCenter::load_warnings`].
     pub fn load_clip_file(&mut self, id: u16, path: &Path) -> Result<(), String> {
         let bytes = fs::read(path).map_err(|e| format!("failed reading '{}': {e}", path.display()))?;
         let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
-        let clip = if ext == "ogg" {
-            decode_ogg_report(&bytes).map(|d| {
-                for w in d.warnings() {
-                    let msg = format!("'{}': {w}", path.display());
-                    eprintln!("manifold-audio: {msg}");
-                    if !self.load_warnings.contains(&msg) {
-                        self.load_warnings.push(msg);
-                    }
-                }
-                d.clip
-            })
-        } else {
-            decode_wav(&bytes)
+        if ext != "ogg" {
+            let clip = decode_wav(&bytes).map_err(|e| format!("'{}': {e}", path.display()))?;
+            self.register_clip(id, clip);
+            return Ok(());
         }
-        .map_err(|e| format!("'{}': {e}", path.display()))?;
-        self.register_clip(id, clip);
+        let (d, plan) =
+            decode_ogg_with(&bytes, OggMode::PcmAndPlan).map_err(|e| format!("'{}': {e}", path.display()))?;
+        let warnings = d.warnings();
+        for w in &warnings {
+            let msg = format!("'{}': {w}", path.display());
+            eprintln!("manifold-audio: {msg}");
+            if !self.load_warnings.contains(&msg) {
+                self.load_warnings.push(msg);
+            }
+        }
+        match plan {
+            Some(plan) if d.clip.duration_secs() >= COMPRESSED_MIN_SECS => {
+                self.clips.insert(id, Arc::new(VorbisClip::from_plan(plan, warnings).into()));
+            }
+            _ => self.register_clip(id, d.clip),
+        }
         Ok(())
     }
 
@@ -1324,6 +1381,7 @@ impl AudioCenter {
             registered_assets: self.entries.len(),
             loaded_pcm_clips: self.clips.len(),
             loaded_pcm_bytes: self.clips.values().map(|c| c.memory_bytes()).sum(),
+            compressed_clips: self.clips.values().filter(|c| c.vorbis().is_some()).count(),
             active_music_track,
             exploration_music_track: self.exploration_music.clone(),
             adaptive_chase_track: self.chase_music.clone(),
@@ -1609,7 +1667,7 @@ pub fn encode_wav_pcm16(interleaved: &[f32], sample_rate: u32, channels: u16) ->
     wav
 }
 
-fn synth_voice_sample(v: &ActiveVoice, clips: &HashMap<u16, Arc<AudioClip>>, noise: f32) -> [f32; 2] {
+fn synth_voice_sample(v: &ActiveVoice, clips: &HashMap<u16, Arc<StoredClip>>, noise: f32) -> [f32; 2] {
     let t64 = v.age * v.pitch as f64;
     let t = t64 as f32;
     match v.kind {
@@ -1984,6 +2042,20 @@ pub fn decode_ogg(bytes: &[u8]) -> Result<AudioClip, String> {
 /// decoded, or when more than 8 packets and more than a quarter of the (non-empty) audio
 /// packets had to be skipped.
 pub fn decode_ogg_report(bytes: &[u8]) -> Result<OggDecode, String> {
+    decode_ogg_with(bytes, OggMode::Pcm).map(|(d, _)| d)
+}
+
+/// What [`decode_ogg_with`] keeps: the samples, the packets a [`VorbisClip`] keeps, or both.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum OggMode {
+    Pcm,
+    Plan,
+    PcmAndPlan,
+}
+
+/// [`decode_ogg_report`] that can also record the stream's packets for a [`VorbisClip`]. With
+/// [`OggMode::Plan`] the returned clip holds no samples.
+pub(crate) fn decode_ogg_with(bytes: &[u8], mode: OggMode) -> Result<(OggDecode, Option<PacketPlan>), String> {
     // The page walk is advisory: when it fails, the original bytes are decoded as they are.
     let walk = ogg_pages(bytes).ok();
     let mut first_vorbis_ident = None;
@@ -2056,7 +2128,11 @@ pub fn decode_ogg_report(bytes: &[u8]) -> Result<OggDecode, String> {
         };
         format!("Ogg Vorbis {stage} decode error: {e:?}{format}; if the file plays elsewhere, {OGG_CONVERT_HINT}")
     };
-    ogg_stream::decode_stream(input).map_err(|e| match e {
+    let decoded = match mode {
+        OggMode::Pcm => ogg_stream::decode_stream(input).map(|d| (d, None)),
+        _ => ogg_stream::plan_stream(input, mode == OggMode::PcmAndPlan),
+    };
+    decoded.map_err(|e| match e {
         ogg_stream::StreamError::Header(e) => fail("header", e),
         ogg_stream::StreamError::Packet(e) => fail("packet", e),
         ogg_stream::StreamError::Damaged(skipped, packets) => format!(
@@ -2593,8 +2669,8 @@ mod tests {
     fn crossfade_deck_non_finite_fade_and_gain_do_not_poison_mix() {
         let sr = 8_000u32;
         let mut clips = HashMap::new();
-        clips.insert(911, Arc::new(AudioClip::from_mono(vec![0.4; sr as usize], sr)));
-        clips.insert(912, Arc::new(AudioClip::from_mono(vec![-0.4; sr as usize], sr)));
+        clips.insert(911, Arc::new(StoredClip::from(AudioClip::from_mono(vec![0.4; sr as usize], sr))));
+        clips.insert(912, Arc::new(StoredClip::from(AudioClip::from_mono(vec![-0.4; sr as usize], sr))));
 
         let mut deck = CrossfadeDeck::default();
         deck.play("a".into(), 911, 0.8, 0.0);

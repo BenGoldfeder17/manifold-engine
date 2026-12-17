@@ -190,7 +190,8 @@ impl AudioCenter {
             };
             let file = format!("{}.wav", file_stem_for(&e.id, e.clip_id, &mut used));
             let path = folder.join(&file);
-            fs::write(&path, encode_clip_wav_f32(clip))
+            // A clip kept compressed is decoded for the file (and the copy dropped).
+            fs::write(&path, encode_clip_wav_f32(&clip.decoded()))
                 .map_err(|err| format!("failed writing '{}': {err}", path.display()))?;
             manifest.sounds.push(RegisteredSound {
                 slug: e.id.clone(),
@@ -280,16 +281,18 @@ impl AudioCenter {
     }
 
     /// The Audio Center's catalog as `manifold audio list` prints it: a header with the entry,
-    /// clip and sample-memory counts, the load errors and warnings, then one line per entry (clip
-    /// id, slug, bus, category, length, channels, sample memory, looping, file; `(from code)`
-    /// for a sound registered from code). A game can print it for its own Audio Center
+    /// clip, compressed-clip and sample-memory counts, the load errors and warnings, then one line
+    /// per entry (clip id, slug, bus, category, length, channels, sample memory, looping, file;
+    /// `(from code)` for a sound registered from code, `[compressed]` for a clip kept compressed).
+    /// A game can print it for its own Audio Center
     /// (`AudioEngine::with_center(|ac| print!("{}", ac.describe_catalog()))`).
     pub fn describe_catalog(&self) -> String {
         let status = self.inspect();
         let mut o = format!(
-            "=== Manifold Audio Center ({} registered assets, {} loaded PCM clips, {:.1} MB of samples) ===\n",
+            "=== Manifold Audio Center ({} registered assets, {} loaded PCM clips ({} kept compressed), {:.1} MB of samples) ===\n",
             status.registered_assets,
             status.loaded_pcm_clips,
+            status.compressed_clips,
             status.loaded_pcm_bytes as f64 / 1_048_576.0
         );
         for err in &self.load_errors {
@@ -306,6 +309,8 @@ impl AudioCenter {
                 None => ("-", "no audio".to_string()),
             };
             let path = if e.path.is_empty() { "(from code)" } else { e.path.as_str() };
+            let compressed = self.clips.get(&e.clip_id).is_some_and(|c| c.vorbis().is_some());
+            let path = if compressed { format!("{path} [compressed]") } else { path.to_string() };
             o.push_str(&format!(
                 "  [{:3}] {:<32} | bus={:<8} | cat={:<11} | {:4.2}s | {:<6} {:>10} | loop={:<5} | {}\n",
                 e.clip_id,

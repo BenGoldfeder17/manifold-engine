@@ -1,6 +1,7 @@
 //! The Vorbis packet loop behind [`crate::decode_ogg`]: decodes packet by packet, skips damaged
 //! audio packets instead of failing the file, keeps what was decoded when the Ogg framing breaks
-//! late in the file, and ends every stream exactly at its final granule position.
+//! late in the file, and ends every stream exactly at its final granule position. It can also
+//! record the stream's packets ([`PacketPlan`]) for a clip kept compressed ([`crate::VorbisClip`]).
 
 use crate::AudioClip;
 use lewton::VorbisError;
@@ -218,25 +219,181 @@ fn read_link_headers(
     Ok((ident, setup))
 }
 
+/// Headers of one link (chain element) of a [`PacketPlan`] and the index of its first packet.
+pub(crate) struct PlanLink {
+    pub(crate) ident: IdentHeader,
+    pub(crate) setup: SetupHeader,
+    pub(crate) first: usize,
+}
+
+/// One audio packet of a [`PacketPlan`] (8 bytes: short Vorbis packets are under 100 bytes).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PlanPacket {
+    /// End of the packet's bytes in [`PacketPlan::bytes`] (it starts where the one before ends).
+    pub(crate) end: u32,
+    /// Position of its first decoded frame, counting every frame decoded before any cut.
+    pub(crate) raw_start: u32,
+}
+
+/// What a [`crate::VorbisClip`] keeps of a stream to decode any part of it again, sample for
+/// sample as [`decode_stream`] decodes it: the readable audio packets (damaged and empty ones
+/// are left out, which changes no sample: they leave the decoder as it is), each link's headers
+/// and the frames cut from the decoded frames (lead-ins and the ends past the final granule
+/// positions). A packet decoded after the one before it gives exactly the frames it gave in the
+/// whole-stream decode: the overlap state a packet leaves depends on that packet alone.
+#[derive(Default)]
+pub(crate) struct PacketPlan {
+    pub(crate) links: Vec<PlanLink>,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) packets: Vec<PlanPacket>,
+    /// The packets decoded with an empty overlap state, in order: the first packet of each link,
+    /// and the first after a damaged packet that emptied it. Such a packet gives no frames and
+    /// needs no packet before it.
+    pub(crate) fresh: Vec<u32>,
+    /// Cut frames as `(first raw position, count)`, in order and not overlapping.
+    pub(crate) removed: Vec<(u64, u64)>,
+    /// Frames of the clip.
+    pub(crate) frames: usize,
+    pub(crate) sample_rate: u32,
+    pub(crate) mono: bool,
+    /// More than 4 GiB of packets or 2^32 decoded frames: the plan cannot hold the stream.
+    pub(crate) overflow: bool,
+}
+
+impl PacketPlan {
+    /// Packet `q` is decoded with an empty overlap state.
+    pub(crate) fn is_fresh(&self, q: usize) -> bool {
+        self.fresh.binary_search(&(q as u32)).is_ok()
+    }
+}
+
+/// Where [`run_stream`] puts the decoded frames: the samples (when kept) and the packet plan
+/// (when recorded), with the counts both need.
+struct Sink {
+    mono: bool,
+    pcm: bool,
+    left: Vec<f32>,
+    right: Vec<f32>,
+    /// Frames in the clip so far.
+    kept: usize,
+    /// Frames decoded so far, before any cut (the plan's frame positions).
+    raw: u64,
+    plan: Option<PacketPlan>,
+}
+
+impl Sink {
+    /// Append one packet's interleaved samples; returns its frame count.
+    fn push(&mut self, samples: &[i16], channels: usize) -> usize {
+        if self.pcm {
+            for frame in samples.chunks_exact(channels) {
+                self.left.push(frame[0] as f32 / 32768.0);
+                if !self.mono {
+                    self.right.push(frame[channels.min(2) - 1] as f32 / 32768.0);
+                }
+            }
+        }
+        let n = samples.len() / channels;
+        self.kept += n;
+        self.raw += n as u64;
+        n
+    }
+
+    /// Record a packet that decoded, whose first frame is at raw position `raw_start`.
+    fn plan_packet(&mut self, data: &[u8], raw_start: u64, fresh: bool) {
+        let Some(p) = self.plan.as_mut().filter(|p| !p.overflow) else {
+            return;
+        };
+        let end = p.bytes.len() + data.len();
+        let (Ok(end), Ok(raw_start), Ok(index)) =
+            (u32::try_from(end), u32::try_from(raw_start), u32::try_from(p.packets.len()))
+        else {
+            p.overflow = true;
+            return;
+        };
+        if fresh {
+            p.fresh.push(index);
+        }
+        p.bytes.extend_from_slice(data);
+        p.packets.push(PlanPacket { end, raw_start });
+    }
+
+    /// Packets recorded so far.
+    fn planned_packets(&self) -> usize {
+        self.plan.as_ref().map_or(0, |p| p.packets.len())
+    }
+
+    /// Record the headers of a link that ended, whose first packet is `first`.
+    fn end_link(&mut self, ident: IdentHeader, setup: SetupHeader, first: usize) {
+        if let Some(p) = &mut self.plan {
+            p.links.push(PlanLink { ident, setup, first });
+        }
+    }
+
+    /// Drop the last `n` frames of the clip (the end of a link, past its final granule
+    /// position). Returns `n`.
+    fn cut_tail(&mut self, n: usize) -> usize {
+        let cut = n.min(self.kept);
+        if self.pcm {
+            self.left.truncate(self.left.len() - cut);
+            if !self.mono {
+                self.right.truncate(self.left.len());
+            }
+        }
+        if let Some(p) = &mut self.plan
+            && cut > 0
+        {
+            p.removed.push((self.raw - cut as u64, cut as u64));
+        }
+        self.kept -= cut;
+        n
+    }
+
+    /// Drop `head` frames from the start of the current link, whose `link_frames` frames (none
+    /// cut yet) are the last of the clip and start at raw position `link_raw`.
+    fn cut_head(&mut self, link_frames: usize, head: usize, link_raw: u64) {
+        let at = self.kept - link_frames.min(self.kept);
+        if self.pcm {
+            self.left.drain(at..at + head);
+            if !self.mono {
+                self.right.drain(at..at + head);
+            }
+        }
+        if let Some(p) = &mut self.plan {
+            p.removed.push((link_raw, head as u64));
+        }
+        self.kept -= head;
+    }
+}
+
 /// Decode every link of the Ogg Vorbis bytes `input` into one clip.
 pub(crate) fn decode_stream(input: &[u8]) -> Result<OggDecode, StreamError> {
+    run_stream(input, true, false).map(|(d, _)| d)
+}
+
+/// [`decode_stream`] that also records the stream's [`PacketPlan`] (`None` for a stream too
+/// long for one). With `pcm` false no sample is kept: the returned clip is empty and the plan
+/// says how long the clip is.
+pub(crate) fn plan_stream(input: &[u8], pcm: bool) -> Result<(OggDecode, Option<PacketPlan>), StreamError> {
+    let (d, plan) = run_stream(input, pcm, true)?;
+    Ok((d, plan.filter(|p| !p.overflow)))
+}
+
+/// The packet loop of [`decode_stream`] and [`plan_stream`].
+fn run_stream(input: &[u8], pcm: bool, plan: bool) -> Result<(OggDecode, Option<PacketPlan>), StreamError> {
     let mut rdr = PacketReader::new(Cursor::new(input));
     let ((mut ident, _, mut setup), mut serial) = read_headers(&mut rdr).map_err(StreamError::Header)?;
     let sample_rate = ident.audio_sample_rate;
     let mono = ident.audio_channels <= 1;
     let mut pwr = PreviousWindowRight::new();
     let mut link = LinkEnd::new(&ident);
-    let mut left: Vec<f32> = Vec::new();
-    let mut right: Vec<f32> = Vec::new();
+    let mut out =
+        Sink { mono, pcm, left: Vec::new(), right: Vec::new(), kept: 0, raw: 0, plan: plan.then(PacketPlan::default) };
+    // The current link's first planned packet and first decoded frame.
+    let (mut link_first, mut link_raw) = (0usize, 0u64);
+    // The next planned packet is decoded with an empty overlap state.
+    let mut fresh = true;
     let (mut packets, mut skipped, mut empty, mut trimmed) = (0u32, 0u32, 0u32, 0usize);
     let mut stopped: Option<VorbisError> = None;
-    let trim = |left: &mut Vec<f32>, right: &mut Vec<f32>, n: usize| {
-        left.truncate(left.len() - n.min(left.len()));
-        if !mono {
-            right.truncate(left.len());
-        }
-        n
-    };
     loop {
         let pck = match rdr.read_packet() {
             Ok(Some(pck)) => pck,
@@ -251,10 +408,13 @@ pub(crate) fn decode_stream(input: &[u8]) -> Result<OggDecode, StreamError> {
                 continue; // a packet of another stream of the same link
             }
             // A chained file: the next link begins.
-            trimmed += trim(&mut left, &mut right, link.finish());
+            trimmed += out.cut_tail(link.finish());
             match read_link_headers(&mut rdr, &pck) {
                 Ok((i, s)) => {
-                    (ident, setup, serial) = (i, s, pck.stream_serial());
+                    let (done_ident, done_setup) = (std::mem::replace(&mut ident, i), std::mem::replace(&mut setup, s));
+                    out.end_link(done_ident, done_setup, link_first);
+                    (link_first, link_raw, fresh) = (out.planned_packets(), out.raw, true);
+                    serial = pck.stream_serial();
                     pwr = PreviousWindowRight::new();
                     link = LinkEnd::new(&ident);
                 }
@@ -276,21 +436,21 @@ pub(crate) fn decode_stream(input: &[u8]) -> Result<OggDecode, StreamError> {
         } else {
             packets += 1;
             let nominal = get_decoded_sample_count(&ident, &setup, &pck.data).ok().map(|e| e as u64);
+            let had_overlap = !pwr.is_empty();
+            let raw_start = out.raw;
             let n = match read_audio_packet_generic::<InterleavedSamples<i16>>(&ident, &setup, &pck.data, &mut pwr) {
                 Ok(dec) => {
-                    let channels = dec.channel_count.max(1);
-                    for frame in dec.samples.chunks_exact(channels) {
-                        left.push(frame[0] as f32 / 32768.0);
-                        if !mono {
-                            right.push(frame[channels.min(2) - 1] as f32 / 32768.0);
-                        }
-                    }
-                    Some(dec.samples.len() / channels)
+                    out.plan_packet(&pck.data, raw_start, fresh);
+                    fresh = false;
+                    Some(out.push(&dec.samples, dec.channel_count.max(1)))
                 }
                 // A packet the decoder cannot read (cut short, a header where audio belongs) is
                 // skipped, as libvorbis does; the next packet overlaps with the one before.
                 Err(_) => {
                     skipped += 1;
+                    // One that failed after taking the overlap state leaves it empty: the next
+                    // packet starts afresh.
+                    fresh |= had_overlap && pwr.is_empty();
                     None
                 }
             };
@@ -298,33 +458,34 @@ pub(crate) fn decode_stream(input: &[u8]) -> Result<OggDecode, StreamError> {
         };
         if head > 0 {
             // The link's frames are the last `before + n` of the clip; its lead-in is at their start.
-            let at = left.len() - (before + n.unwrap_or(0)).min(left.len());
-            left.drain(at..at + head);
-            if !mono {
-                right.drain(at..at + head);
-            }
+            out.cut_head(before + n.unwrap_or(0), head, link_raw);
             trimmed += head;
         }
     }
     if stopped.is_none() {
-        trimmed += trim(&mut left, &mut right, link.finish());
+        trimmed += out.cut_tail(link.finish());
     }
+    out.end_link(ident, setup, link_first);
+    let kept = out.kept;
     // `packets` counts the packets that hold audio: empty ones change neither side.
-    if skipped > 0 && (left.is_empty() || (skipped > MAX_SKIPPED_PACKETS && skipped * 4 > packets)) {
+    if skipped > 0 && (kept == 0 || (skipped > MAX_SKIPPED_PACKETS && skipped * 4 > packets)) {
         return Err(StreamError::Damaged(skipped, packets));
     }
     let stopped_early = match stopped {
-        Some(e) if left.is_empty() => return Err(StreamError::Packet(e)),
-        Some(e) => Some(format!("{e:?} after {:.2} s", left.len() as f64 / sample_rate.max(1) as f64)),
+        Some(e) if kept == 0 => return Err(StreamError::Packet(e)),
+        Some(e) => Some(format!("{e:?} after {:.2} s", kept as f64 / sample_rate.max(1) as f64)),
         None => None,
     };
-    Ok(OggDecode {
+    let Sink { left, right, plan, .. } = out;
+    let plan = plan.map(|p| PacketPlan { frames: kept, sample_rate, mono, ..p });
+    let decode = OggDecode {
         clip: AudioClip { samples_left: left, samples_right: right, sample_rate },
         skipped_packets: skipped,
         empty_packets: empty,
         stopped_early,
         trimmed_frames: trimmed,
-    })
+    };
+    Ok((decode, plan))
 }
 
 #[cfg(test)]

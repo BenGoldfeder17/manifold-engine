@@ -1,7 +1,7 @@
 //! How a sound made in memory is registered ([`crate::AudioCenter::register_sound_with`]): bus,
 //! looping, entry gain, random pitch variation and distance rolloff.
 
-use crate::{AudioBus, AudioClip, DEFAULT_ROLLOFF, MIN_AUDIBLE_GAIN};
+use crate::{AudioBus, AudioClip, DEFAULT_ROLLOFF, MIN_AUDIBLE_GAIN, VorbisClip};
 
 /// Largest [`SoundOptions::pitch_variance`].
 pub const MAX_PITCH_VARIANCE: f32 = 0.9;
@@ -95,6 +95,21 @@ impl SoundOptions {
             Err("the clip's sample rate is 0".into())
         } else if !clip.samples_left.iter().chain(&clip.samples_right).all(|s| s.is_finite()) {
             Err("the clip has a non-finite sample".into())
+        } else {
+            self.check()
+        }
+    }
+
+    /// [`SoundOptions::check_sound`] for a clip kept compressed: an empty slug, a clip with no
+    /// frames, a sample rate of 0 or an option out of range (decoded Vorbis samples are always
+    /// finite).
+    pub fn check_compressed_sound(&self, slug: &str, clip: &VorbisClip) -> Result<(), String> {
+        if slug.is_empty() {
+            Err("the slug is empty".into())
+        } else if clip.is_empty() {
+            Err("the clip has no samples".into())
+        } else if clip.sample_rate() == 0 {
+            Err("the clip's sample rate is 0".into())
         } else {
             self.check()
         }

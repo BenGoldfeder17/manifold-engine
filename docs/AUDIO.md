@@ -39,6 +39,8 @@ An Ogg Vorbis clip is exactly as long as the file's final granule position: the 
 decoder produces past the end of the stream (up to one block, a few hundred frames) are
 dropped, so a loop exported at an exact length wraps without a click. A stream whose first page
 holds more frames than its granule position loses those frames from its start, as in libvorbis.
+An Ogg Vorbis file of 10 s or more (`COMPRESSED_MIN_SECS`) is kept compressed in memory and
+decoded while it plays, with the same samples (see *Long beds kept compressed* below).
 
 A damaged file loads when enough of it is readable. An empty (zero-byte) audio packet, which
 lewton reports as `BadAudio(EndOfPacket)` and some muxers write at the end of a stream, holds no
@@ -446,9 +448,36 @@ s.add_audio_emitter(AudioEmitterDef {                           // a looping pur
   stereo clip. Code that indexes `samples_right` directly, or takes the shorter of the two
   vectors as the length, must use `right()` / `len_frames()` instead: for a mono clip
   `samples_right` has no samples. A struct literal with samples in `samples_left` and an empty
-  `samples_right` is a mono clip. Every clip is still held decoded, as 32-bit floats, for its
-  whole length (a 30 s stereo bed at 44.1 kHz is about 10.6 MB); there are no compressed or
-  streamed clips. `AudioCenter::inspect().loaded_pcm_bytes` is the total.
+  `samples_right` is a mono clip. A decoded clip is held as 32-bit floats for its whole length (a
+  30 s stereo bed at 44.1 kHz is about 10.6 MB). `AudioCenter::inspect().loaded_pcm_bytes` is the
+  total sample memory and `inspect().compressed_clips` the number of clips kept compressed.
+- **Long beds kept compressed.** An Ogg Vorbis sound can stay compressed: a
+  `manifold_audio::VorbisClip` keeps the stream's packets (about the file's size: a 3-minute
+  stereo bed at 128 kbit/s is about 3 MB instead of 64 MB) and decodes 4096 frames at a time,
+  when the mixer reaches them, into a few cached blocks. It plays exactly like the decoded clip,
+  sample for sample (music stems, the ambience deck, emitters and one-shot voices, at any pitch;
+  many voices of one clip at different places are fine), for some CPU in the audio callback
+  while it plays (about 0.2 % of real time for one stereo bed in a debug build). The Audio
+  Center keeps every `.ogg` file of at least `COMPRESSED_MIN_SECS` (10 s) compressed; shorter
+  files are decoded once. From code:
+
+  ```rust
+  use manifold_audio::{AudioBus, SoundOptions, VorbisClip};
+  let bed = VorbisClip::from_ogg(include_bytes!("../sounds/forest_bed.ogg"))?; // refuses what decode_ogg refuses
+  s.register_compressed_sound("forest_bed", bed, SoundOptions::new(AudioBus::Ambience, true))?;
+  ```
+
+  `VorbisClip` has `len_frames()`, `channels()`, `sample_rate()`, `duration_secs()`,
+  `memory_bytes()`, `warnings()` (skipped damaged packets) and `decode()` / `decode_range(start,
+  frames)` (the same samples as `decode_ogg`). `AudioCenter::register_compressed_sound(slug, clip,
+  &options)` is the same on the Audio Center, `AudioCenter::compressed_clip(slug)` returns a clip
+  that is held compressed, `manifold audio list` marks it `[compressed]`, and
+  `SoundRegistration::compressed` says how a session registered it. `AudioCenter::clip(slug)`
+  still returns the decoded audio of a compressed clip, but it decodes the whole clip the first
+  time and keeps that copy, so use it only in tools. An export (`export_sounds`) writes a
+  compressed sound as a decoded WAV file. Only Ogg Vorbis is kept compressed (WAV files and clips
+  made in memory are always decoded), and nothing is read from disk while playing: the packets
+  are in memory.
 - **The entry.** Gain 1 (scale it with the gain you play it at), no pitch variation and the
   default distance rolloff (0.35) unless the options below set them, category `"game"`,
   `ref_distance` 2.5 (not read by the mixer), an empty `path`, the clip's duration.

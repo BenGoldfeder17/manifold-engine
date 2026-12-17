@@ -11,6 +11,7 @@
 use crate::{GameEvent, GameSession, PositionalSfx};
 use manifold_audio::{
     AudioBus, AudioCenter, AudioClip, AudioEngine, BindingCondition, BindingSignal, EmitterFrame, SoundOptions,
+    VorbisClip,
 };
 use manifold_core::topo::{pass_sight, unfold};
 use manifold_core::view::{SoundAt, SoundKind, hear};
@@ -88,8 +89,26 @@ pub(crate) struct HeardEvent {
 #[derive(Clone, Debug)]
 pub(crate) struct PendingSound {
     slug: String,
-    clip: AudioClip,
+    clip: PendingClip,
     options: SoundOptions,
+}
+
+/// The audio of a [`PendingSound`]: decoded samples, or a clip kept compressed
+/// ([`GameSession::register_compressed_sound`]).
+#[derive(Clone, Debug)]
+enum PendingClip {
+    Pcm(AudioClip),
+    Compressed(VorbisClip),
+}
+
+impl PendingClip {
+    /// `(frames, channels, sample rate, seconds)`.
+    fn format(&self) -> (usize, u16, u32, f32) {
+        match self {
+            PendingClip::Pcm(c) => (c.len_frames(), c.channels(), c.sample_rate, c.duration_secs()),
+            PendingClip::Compressed(c) => (c.len_frames(), c.channels(), c.sample_rate(), c.duration_secs()),
+        }
+    }
 }
 
 /// What a session knows about a sound it registered ([`GameSession::register_sound`] /
@@ -112,18 +131,23 @@ pub struct SoundRegistration {
     /// at its next sync. After `replace_world` the new session lists a carried sound that is
     /// still waiting as queued.
     pub queued: bool,
+    /// Registered with [`GameSession::register_compressed_sound`]: kept as Ogg Vorbis packets
+    /// and decoded while it plays.
+    pub compressed: bool,
 }
 
 impl SoundRegistration {
     fn of(sound: &PendingSound) -> Self {
+        let (frames, channels, sample_rate, duration_secs) = sound.clip.format();
         Self {
             slug: sound.slug.clone(),
             options: sound.options.clone(),
-            frames: sound.clip.len_frames(),
-            channels: sound.clip.channels(),
-            sample_rate: sound.clip.sample_rate,
-            duration_secs: sound.clip.duration_secs(),
+            frames,
+            channels,
+            sample_rate,
+            duration_secs,
             queued: true,
+            compressed: matches!(sound.clip, PendingClip::Compressed(_)),
         }
     }
 }
@@ -552,7 +576,34 @@ impl GameSession {
             self.setup_warnings.push(msg.clone());
             return Err(msg);
         }
-        self.audio.queue_pending_sound(PendingSound { slug: slug.to_string(), clip, options });
+        self.audio.queue_pending_sound(PendingSound { slug: slug.to_string(), clip: PendingClip::Pcm(clip), options });
+        Ok(())
+    }
+
+    /// [`GameSession::register_sound_with`] for a sound kept compressed
+    /// (`manifold_audio::VorbisClip::from_ogg(&bytes)?`): it plays exactly as its decoded clip
+    /// would, but the Audio Center holds about the Ogg file's size instead of 4 bytes per sample
+    /// and channel, and decodes it block by block while it plays. Use it for long beds (music,
+    /// ambience, long loops); short sounds are better decoded once (`decode_ogg` and
+    /// `register_sound_with`). Queued, recorded (`SoundRegistration::compressed`) and refused
+    /// like `register_sound_with`: an empty slug, a clip with no frames or an option out of range
+    /// gives `Err` and a `setup_warnings` entry.
+    pub fn register_compressed_sound(
+        &mut self,
+        slug: &str,
+        clip: VorbisClip,
+        options: SoundOptions,
+    ) -> Result<(), String> {
+        if let Err(why) = options.check_compressed_sound(slug, &clip) {
+            let msg = format!("sound '{slug}' not registered: {why}");
+            self.setup_warnings.push(msg.clone());
+            return Err(msg);
+        }
+        self.audio.queue_pending_sound(PendingSound {
+            slug: slug.to_string(),
+            clip: PendingClip::Compressed(clip),
+            options,
+        });
         Ok(())
     }
 
@@ -886,7 +937,11 @@ pub(crate) fn queue_pending_sound(queue: &mut Vec<PendingSound>, sound: PendingS
 /// of the Audio Center).
 pub(crate) fn register_pending_sounds(ac: &mut AudioCenter, sounds: Vec<PendingSound>) {
     for s in sounds {
-        if let Err(msg) = ac.register_sound_with(&s.slug, s.clip, &s.options) {
+        let registered = match s.clip {
+            PendingClip::Pcm(clip) => ac.register_sound_with(&s.slug, clip, &s.options),
+            PendingClip::Compressed(clip) => ac.register_compressed_sound(&s.slug, clip, &s.options),
+        };
+        if let Err(msg) = registered {
             ac.report_runtime_warning(msg);
         }
     }

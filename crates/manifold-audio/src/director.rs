@@ -8,11 +8,12 @@
 //! made; the callback only compares the frame counter with precomputed frames and moves
 //! prebuilt values.
 
+use crate::compressed::StoredClip;
 use crate::score::{
     BUILTIN_PARAMETERS, CHASE_TRACK, EntryPoint, LEVEL_TRACK, MixTarget, ScoreFile, SyncPoint, did_you_mean, name_list,
     stock_score,
 };
-use crate::{ActiveVoice, AudioBus, AudioCenter, AudioClip};
+use crate::{ActiveVoice, AudioBus, AudioCenter};
 use manifold_core::view::SoundKind;
 use std::collections::{BTreeMap, HashMap};
 use std::f32::consts::FRAC_PI_2;
@@ -308,7 +309,7 @@ impl StemDeck {
     pub(crate) fn sample(
         &mut self,
         dt: f64,
-        clips: &HashMap<u16, Arc<AudioClip>>,
+        clips: &HashMap<u16, Arc<StoredClip>>,
         params: &[ParamSlot],
         slew: f32,
     ) -> [f32; 2] {
@@ -1886,7 +1887,7 @@ mod tests {
     //! Reference-model proof that the stock score reproduces the old dual-deck music logic
     //! sample for sample (on any platform: both sides run the same float operations).
     use super::*;
-    use crate::{AudioAssetEntry, CrossfadeDeck};
+    use crate::{AudioAssetEntry, AudioClip, CrossfadeDeck};
 
     /// The pre-score music logic, verbatim: `play_music`, `stop_music`,
     /// `set_adaptive_chase_track` and `update_threat_mix` on a [`CrossfadeDeck`].

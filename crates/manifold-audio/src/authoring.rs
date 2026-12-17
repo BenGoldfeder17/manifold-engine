@@ -322,8 +322,8 @@ impl AudioCenter {
             for l in &st.layers {
                 if let ClipRef::Slug(slug) = &l.clip {
                     needs_pcm(slug, &ctx, &mut v);
-                    if let Some(c) = self.clip(slug) {
-                        lens.push((slug.clone(), c.duration_secs_f64(), c.sample_rate));
+                    if let Some(c) = self.stored_clip(slug) {
+                        lens.push((slug.clone(), c.duration_secs_f64(), c.sample_rate()));
                     }
                 }
             }
