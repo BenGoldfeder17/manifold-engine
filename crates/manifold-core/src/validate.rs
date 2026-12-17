@@ -333,6 +333,9 @@ pub fn non_finite_values(world: &World) -> Vec<String> {
             s.sun_angular_radius,
         ));
     }
+    if let Some(d) = s.height_fog.density.filter(|d| !d.is_finite()) {
+        push(format!("sky: height_fog.density has a non-finite value ({d})"));
+    }
     if !all_finite(m.fog_color.into_iter().chain(m.light_color).chain([m.fog_density])) {
         push(format!(
             "fog or light colour has a non-finite value (fog_color={}, fog_density={}, light_color={})",

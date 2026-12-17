@@ -389,6 +389,15 @@ fn fog_block(scene: &FrameScene<'_>, physical: bool, notes: &mut EnvNotes) -> ([
     }
     let hf = scene.sky.height_fog;
     let hf_def = HeightFog::default();
+    // Physical mode's own density, when the game set one (stylised keeps `fog_density` above).
+    let density_raw = match hf.density {
+        Some(d) if d.is_finite() => d,
+        Some(_) => {
+            notes.bad_input = true;
+            density_raw
+        }
+        None => density_raw,
+    };
     let mut albedo = [0.0f32; 3];
     for ch in 0..3 {
         if hf.albedo[ch].is_finite() {

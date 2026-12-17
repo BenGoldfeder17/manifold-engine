@@ -980,6 +980,17 @@ pub fn ensure_shading_ready(renderer: &mut Renderer, device: &wgpu::Device, down
     }
 }
 
+/// Tell the game's session which shading model `renderer` draws with
+/// ([`manifold_gameplay::GameSession::shading`]). The runners call it once the renderer exists,
+/// before the first `before_step`, and again every frame (a game may build a new session, or
+/// change `config.shading` in `adjust_render_config`).
+fn sync_session_shading<G: ManifoldGame + ?Sized>(game: &mut G, renderer: &Renderer) {
+    let active = renderer.active_shading();
+    if game.session().shading != active {
+        game.session_mut().shading = active;
+    }
+}
+
 fn upload_session_assets(
     renderer: &mut Renderer,
     device: &wgpu::Device,
@@ -1056,7 +1067,8 @@ fn frame_scene<'a>(
         fog_density: sess.world.meta.fog_density,
         light_color: sess.world.meta.light_color,
         time_secs: sess.elapsed_secs,
-        post: sess.post,
+        // Physical frames start from physical post defaults (`GameSession::frame_post`).
+        post: sess.frame_post(),
         // The session HUD is player 0's; a guest's view shows only its overlay.
         hud: (view == 0).then_some(&sess.hud),
         hud_overlay_rgba: overlay,
@@ -1245,6 +1257,7 @@ where
     let downlevel = ctx.adapter.get_downlevel_capabilities().flags;
     let mut renderer = Renderer::new(&ctx.device, &ctx.queue, &ctx.info, wgpu::TextureFormat::Rgba8Unorm, cfg);
     ensure_shading_ready(&mut renderer, &ctx.device, downlevel);
+    sync_session_shading(game, &renderer);
     upload_session_assets(&mut renderer, &ctx.device, &ctx.queue, game.session());
     let mut mesh_tex_rev = game.session().assets.mesh_textures_revision();
     let audio = AudioEngine::silent();
@@ -1285,9 +1298,11 @@ where
             render_size: renderer.render_size(),
             frame_secs: HEADLESS_DT,
             fps: 1.0 / HEADLESS_DT,
+            shading: renderer.active_shading(),
         };
         renderer.config = game_render_config(game, renderer.config, &frame_stats);
         ensure_shading_ready(&mut renderer, &ctx.device, downlevel);
+        sync_session_shading(game, &renderer);
         let sess = game.session();
         if level_changed {
             upload_session_assets(&mut renderer, &ctx.device, &ctx.queue, sess);
@@ -1417,6 +1432,7 @@ where
             (r, game.session().assets.mesh_textures_revision())
         })
         .collect();
+    sync_session_shading(game, &views[0].0);
     let target = ctx.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("manifold-split-screen-shot"),
         size: wgpu::Extent3d { width: out_w, height: out_h, depth_or_array_layers: 1 },
@@ -1446,12 +1462,14 @@ where
             render_size: views[0].0.render_size(),
             frame_secs: HEADLESS_DT,
             fps: 1.0 / HEADLESS_DT,
+            shading: views[0].0.active_shading(),
         };
         let adjusted = game_render_config(game, views[0].0.config, &frame_stats);
         for (renderer, _) in &mut views {
             renderer.config = RenderConfig { output_size: renderer.config.output_size, ..adjusted };
             ensure_shading_ready(renderer, &ctx.device, downlevel);
         }
+        sync_session_shading(game, &views[0].0);
         let sess = game.session();
         let mut enc = ctx
             .device
@@ -2520,6 +2538,7 @@ impl<G: ManifoldGame> WindowRunner<G> {
             render_size: gpu.renderer.render_size(),
             frame_secs: dt,
             fps: self.fps_smoothed,
+            shading: gpu.renderer.active_shading(),
         };
         let can_step = !self.ui.is_menu_open()
             && self.game.session().status == GameStatus::Playing
@@ -2540,6 +2559,7 @@ impl<G: ManifoldGame> WindowRunner<G> {
         }
         gpu.renderer.config = game_render_config(&mut self.game, gpu.renderer.config, &frame_stats);
         ensure_shading_ready(&mut gpu.renderer, &gpu.device, gpu.downlevel);
+        sync_session_shading(&mut self.game, &gpu.renderer);
     }
 
     /// This window's redraw rate now.
@@ -2636,6 +2656,7 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
         rcfg.output_size = (w, h);
         let mut renderer = Renderer::new(&device, &queue, &info, surface_config.format, rcfg);
         ensure_shading_ready(&mut renderer, &device, downlevel);
+        sync_session_shading(&mut self.game, &renderer);
         upload_session_assets(&mut renderer, &device, &queue, self.game.session());
         self.uploaded_generation = self.game.world_generation();
         self.uploaded_mesh_tex_rev = self.game.session().assets.mesh_textures_revision();

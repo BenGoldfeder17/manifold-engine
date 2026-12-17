@@ -771,6 +771,8 @@ fn cmd_shot(args: &[String]) -> Result<(), String> {
     if shading == ShadingModel::Physical {
         renderer.prepare_physical(&ctx.device, ctx.adapter.get_downlevel_capabilities().flags)?;
     }
+    // Physical shots start from physical post defaults (`GameSession::frame_post`).
+    session.shading = renderer.active_shading();
     renderer.upload_cells(&ctx.device, &ctx.queue, &session.gpu_cells);
     let _ = renderer.upload_mesh_assets(&ctx.device, &ctx.queue, &session.assets);
     if session.assets.has_material_overrides() {
@@ -880,7 +882,7 @@ fn cmd_shot(args: &[String]) -> Result<(), String> {
             fog_density: session.world.meta.fog_density,
             light_color: session.world.meta.light_color,
             time_secs: session.elapsed_secs,
-            post: session.post,
+            post: session.frame_post(),
             hud: if show_hud && debug_view == DebugView::None { Some(&session.hud) } else { None },
             hud_overlay_rgba: if show_hud && debug_view == DebugView::None { Some(&ui_rgba) } else { None },
             hud_overlay_revision: None,
@@ -1265,6 +1267,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         let (world, post_profile) = world_loaded.expect("world loaded");
         let assets = AssetRegistry::builtin_starter();
         let mut session = GameSession::new(world, assets, post_profile);
+        session.shading = renderer.active_shading();
         renderer.upload_cells(&ctx.device, &ctx.queue, &session.gpu_cells);
         // `--decals N`: N placed decals over every cell's floor, walls and ceiling in turn.
         for k in 0..placed_decals {
@@ -1489,7 +1492,7 @@ fn run_bench_walk_cost(
                     fog_density: session.world.meta.fog_density,
                     light_color: session.world.meta.light_color,
                     time_secs: session.elapsed_secs,
-                    post: session.post,
+                    post: session.frame_post(),
                     hud: None,
                     hud_overlay_rgba: None,
                     hud_overlay_revision: None,
@@ -1677,7 +1680,7 @@ fn encode_bench_step(
                 fog_density: session.world.meta.fog_density,
                 light_color: session.world.meta.light_color,
                 time_secs: session.elapsed_secs,
-                post: session.post,
+                post: session.frame_post(),
                 hud: Some(&session.hud),
                 hud_overlay_rgba: None,
                 hud_overlay_revision: None,
@@ -1748,7 +1751,7 @@ fn run_bench_passes(
                     fog_density: session.world.meta.fog_density,
                     light_color: session.world.meta.light_color,
                     time_secs: session.elapsed_secs,
-                    post: session.post,
+                    post: session.frame_post(),
                     hud: Some(&session.hud),
                     hud_overlay_rgba: None,
                     hud_overlay_revision: None,
@@ -2881,7 +2884,7 @@ fn run_playtest(
                 fog_density: session.world.meta.fog_density,
                 light_color: session.world.meta.light_color,
                 time_secs: session.elapsed_secs,
-                post: session.post,
+                post: session.frame_post(),
                 hud: Some(&session.hud),
                 hud_overlay_rgba: Some(&ui_rgba),
                 hud_overlay_revision: None,

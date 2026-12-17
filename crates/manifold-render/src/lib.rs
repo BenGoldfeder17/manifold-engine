@@ -3333,6 +3333,17 @@ impl Renderer {
         self.physical.is_some()
     }
 
+    /// The shading model frames are drawn with right now: [`ShadingModel::Physical`] only when
+    /// [`RenderConfig::shading`] asks for it and the physical pipelines are prepared, else
+    /// [`ShadingModel::Stylised`] (`config.shading` alone is the model that was requested).
+    pub fn active_shading(&self) -> ShadingModel {
+        if self.config.shading == ShadingModel::Physical && self.physical.is_some() {
+            ShadingModel::Physical
+        } else {
+            ShadingModel::Stylised
+        }
+    }
+
     pub fn compile_times(&self) -> CompileTimes {
         self.compile_times
     }

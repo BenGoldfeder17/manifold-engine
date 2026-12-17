@@ -467,9 +467,9 @@ pub enum SkyModel {
     Map,
 }
 
-/// Physical-mode fog shape and colour (stylised mode ignores it). Density is
-/// `FrameScene::fog_density` (per cell) at `base_height`; it falls by a factor `e` every
-/// `1 / falloff` cells above it.
+/// Physical-mode fog shape and colour (stylised mode ignores it). Density is `density`, or
+/// `FrameScene::fog_density` when that is `None`, per cell at `base_height`; it falls by a factor
+/// `e` every `1 / falloff` cells above it.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HeightFog {
@@ -483,11 +483,17 @@ pub struct HeightFog {
     pub max_opacity: f32,
     /// Linear in-scatter albedo; tints the sky light the fog scatters (default `[1, 1, 1]`).
     pub albedo: [f32; 3],
+    /// Physical-mode fog density per cell at `base_height`. `None` (default) uses the level's
+    /// `fog_density`, which stylised shading also uses, with another meaning (there it fades to
+    /// `fog_color` over distance); set this in a game that supports both models so each has its
+    /// own value. Negative counts as 0.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub density: Option<f32>,
 }
 
 impl Default for HeightFog {
     fn default() -> Self {
-        Self { falloff: 0.0, base_height: 0.0, phase_g: 0.0, max_opacity: 1.0, albedo: [1.0, 1.0, 1.0] }
+        Self { falloff: 0.0, base_height: 0.0, phase_g: 0.0, max_opacity: 1.0, albedo: [1.0, 1.0, 1.0], density: None }
     }
 }
 
