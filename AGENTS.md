@@ -130,6 +130,7 @@ Never guess whether your level, custom `.glb` placement, lighting, or shader cha
    cargo test -p <crate>
    ```
    A change to the engine crates or templates must also leave `cargo clippy --workspace --all-targets -- -D warnings` passing, which CI runs before the tests: fix a lint, or allow a deliberate one on its item with `#[allow(clippy::<lint>, reason = "...")]` rather than for a whole crate.
+   Put a new test for an issue in the crate's `tests/issues/` folder as a module listed in `tests/issues/main.rs`, or in `tests/issues_gpu/` if it creates a GPU device. In the GPU folder, every `#[test]` starts with `let _gpu = crate::gpu_lock();`, so GPU tests run one at a time. Do not add a new file directly under `tests/`. Every file there is its own test target, and `cargo fmt --all` passes all of their paths to rustfmt in one command. On Windows, that command line is limited to 32,767 characters, and at about 30,000 the workspace is close to that limit. Run one module with `cargo test -p <crate> --test issues issue_<n>_`.
 2. **Topological & Walkability Lint**:
    ```bash
    cargo run -p manifold-cli -- validate --blueprint <your_level.toml>
