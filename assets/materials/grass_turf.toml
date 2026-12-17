@@ -3,14 +3,14 @@ slug = "grass_turf"
 category = "nature"
 display_name = "Lush Courtyard Botanical Lawn Turf"
 base_color = [
-    0.2,
-    0.46,
-    0.16,
+    0.23,
+    0.3,
+    0.14,
 ]
 secondary_color = [
-    0.12,
-    0.3,
-    0.1,
+    0.36,
+    0.33,
+    0.19,
 ]
 roughness = 0.92
 metallic = 0.0

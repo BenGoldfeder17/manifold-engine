@@ -91,7 +91,7 @@ pub fn builtin_material_defs() -> Vec<MaterialAssetDef> {
         mk(mat::GOLD_LEAF, "gold_leaf", "metals", "Burnished Gilded Brass & Gold Leaf", [0.92, 0.74, 0.24], [0.62, 0.45, 0.12], 0.18, 0.96, 1.1, [0.0; 3]),
         mk(mat::CARBON_FIBER, "carbon_fiber", "scifi", "Aerospace Twill-Weave Carbon Fiber", [0.14, 0.15, 0.17], [0.26, 0.28, 0.32], 0.24, 0.35, 1.7, [0.0; 3]),
         mk(mat::SCIFI_HULL, "scifi_hull", "scifi", "Starship Modular Bulkhead Hull Plating", [0.70, 0.73, 0.78], [0.24, 0.27, 0.32], 0.30, 0.65, 1.8, [0.10, 0.60, 0.95]),
-        mk(mat::GRASS_TURF, "grass_turf", "nature", "Lush Courtyard Botanical Lawn Turf", [0.20, 0.46, 0.16], [0.12, 0.30, 0.10], 0.92, 0.0, 2.1, [0.0; 3]),
+        mk(mat::GRASS_TURF, "grass_turf", "nature", "Lush Courtyard Botanical Lawn Turf", [0.23, 0.30, 0.14], [0.36, 0.33, 0.19], 0.92, 0.0, 2.1, [0.0; 3]),
         mk(mat::DIRT_GRAVEL, "dirt_gravel", "nature", "Compacted Earth & Pebbled Gravel", [0.36, 0.28, 0.20], [0.48, 0.44, 0.39], 0.93, 0.0, 2.3, [0.0; 3]),
         mk(mat::LAVA_EMBER, "lava_ember", "nature", "Cracked Basalt Crust & Molten Magma", [0.12, 0.11, 0.13], [1.0, 0.36, 0.04], 0.85, 0.0, 2.6, [2.8, 0.85, 0.10]),
         // 32..39: Expanded Architectural & Luxury Stone
@@ -137,7 +137,7 @@ pub fn builtin_material_defs() -> Vec<MaterialAssetDef> {
     all
 }
 
-fn tile_noise(u: f32, v: f32, period: u32, seed: u32) -> f32 {
+pub(crate) fn tile_noise(u: f32, v: f32, period: u32, seed: u32) -> f32 {
     let su = u.rem_euclid(1.0) * period as f32;
     let sv = v.rem_euclid(1.0) * period as f32;
     let x0 = (su.floor() as i32).rem_euclid(period as i32) as u32;
@@ -482,6 +482,17 @@ fn sample_pbr_point(def: &MaterialAssetDef, u: f32, v: f32) -> ([f32; 3], f32, f
             col = mix3(def.base_color, def.secondary_color, crack * 0.75);
             height = 0.84 - crack * 0.26;
             rough = (def.roughness + crack * 0.22).clamp(0.04, 1.0);
+        }
+        mat::GRASS_TURF => {
+            // Muted olive turf (base) with dry yellow-brown patches (secondary), as WGSL case 29.
+            let blade = (tile_noise(u, v, 28, 307) - 0.5) * 0.14;
+            let tuft = (tile_noise(u, v, 6, 311) - 0.5) * 0.10;
+            let dry = ((tile_noise(u, v, 3, 313) - 0.35) * 1.6).clamp(0.0, 1.0) * 0.55;
+            let (g, d) = (def.base_color, def.secondary_color);
+            let green = [g[0] + tuft * 0.5, g[1] + blade * 0.5 + tuft, g[2] + blade * 0.15];
+            let straw = [d[0] + blade * 0.4, d[1] + blade * 0.4, d[2] + blade * 0.4];
+            col = mix3(green, straw, dry);
+            height = 0.5 + blade * 2.2 + tuft;
         }
         mat::NEON_MAGENTA => {
             let band = (v * 2.0).fract() > 0.40 && (v * 2.0).fract() < 0.60;
@@ -914,10 +925,14 @@ fn evaluate_material(m: MatIn) -> Surface {
       s.bump = normalize(vec3<f32>(brush * 1.8, -seam * 0.5, 1.0));
       s.emissive = vec3<f32>(0.12, 0.82, 1.25) * led;
     }
-    case 29u { // GRASS_TURF
+    case 29u { // GRASS_TURF: muted olive turf with dry yellow-brown patches (a hue shift, not only brightness)
       let blade = (mat_periodic_noise(m.uv, 28u, 307u) - 0.5) * 0.14 * mat_band(28.0, fp);
       let turf_var = (mat_periodic_noise(m.uv, 6u, 311u) - 0.5) * 0.10 * mat_band(6.0, fp);
-      s.albedo = vec3<f32>(0.20, 0.45, 0.16) + vec3<f32>(turf_var * 0.5, blade + turf_var, blade * 0.3);
+      // Patch coverage keeps its mean (0.19) where the patches are too small to resolve.
+      let dry_n = clamp((mat_periodic_noise(m.uv, 3u, 313u) - 0.35) * 1.6, 0.0, 1.0) * 0.55;
+      let dry = mix(0.19, dry_n, mat_band(3.0, fp));
+      let green = vec3<f32>(0.23, 0.30, 0.14) + vec3<f32>(turf_var * 0.5, blade * 0.5 + turf_var, blade * 0.15);
+      s.albedo = mix(green, vec3<f32>(0.36, 0.33, 0.19) + vec3<f32>(blade * 0.4), dry);
       s.rough = 0.92;
       s.gloss = 0.02;
       s.bump = normalize(vec3<f32>(blade * 2.5, -blade * 2.5, 1.0));

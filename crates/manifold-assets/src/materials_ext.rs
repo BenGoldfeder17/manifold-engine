@@ -98,7 +98,7 @@ pub fn extended_64_material_defs() -> Vec<MaterialAssetDef> {
         mk(mat::DEEP_WATER, "deep_water", "nature", "Deep Abyssal Ocean Caustic Water", [0.04, 0.22, 0.40], [0.18, 0.56, 0.74], 0.03, 0.14, 1.4, [0.0; 3]),
         mk(mat::FROZEN_POND, "frozen_pond", "nature", "Skating-Rink Clear Frozen Pond Ice", [0.68, 0.88, 0.98], [0.90, 0.97, 1.0], 0.05, 0.10, 1.0, [0.0; 3]),
         mk(mat::MUD_WET, "mud_wet", "nature", "Glossy Rain-Soaked Marshland Mud", [0.24, 0.17, 0.11], [0.14, 0.10, 0.07], 0.26, 0.04, 2.2, [0.0; 3]),
-        mk(mat::AUTUMN_LEAVES, "autumn_leaves", "nature", "Fallen Crimson & Amber Autumn Leaves", [0.72, 0.30, 0.10], [0.84, 0.58, 0.14], 0.88, 0.0, 2.3, [0.0; 3]),
+        mk(mat::AUTUMN_LEAVES, "autumn_leaves", "nature", "Fallen Crimson & Amber Autumn Leaves", [0.30, 0.20, 0.11], [0.50, 0.30, 0.12], 0.88, 0.0, 2.3, [0.0; 3]),
         mk(mat::PINE_NEEDLES, "pine_needles", "nature", "Conifer Woodland Pine Needle Floor", [0.34, 0.24, 0.14], [0.22, 0.30, 0.14], 0.92, 0.0, 2.2, [0.0; 3]),
         mk(mat::CORAL_PINK, "coral_pink", "nature", "Porous Tropical Pink Reef Coral", [0.90, 0.44, 0.48], [0.66, 0.24, 0.32], 0.82, 0.0, 2.6, [0.0; 3]),
         mk(mat::VOLCANIC_ASH, "volcanic_ash", "nature", "Charcoal Caldera Volcanic Ash Drift", [0.18, 0.18, 0.20], [0.30, 0.29, 0.31], 0.94, 0.0, 2.0, [0.0; 3]),
@@ -384,6 +384,25 @@ pub fn sample_pbr_point_ext(
             height = 0.55 + rip * 0.25;
             rough = def.roughness;
         }
+        mat::AUTUMN_LEAVES => {
+            // Brown leaf litter (base) with sparse amber-to-rust leaves (secondary), as WGSL case 123.
+            let tile = crate::materials::tile_noise;
+            let n1 = tile(u, v, 6, 4570) - 0.5;
+            let n2 = tile(u, v, 22, 5294) - 0.5;
+            let lf = ((tile(u, v, 26, 5300) - 0.62) / 0.12).clamp(0.0, 1.0);
+            let fleck = lf * lf * (3.0 - 2.0 * lf);
+            let rust = [
+                def.secondary_color[0] * 0.88,
+                def.secondary_color[1] * 0.67,
+                def.secondary_color[2] * 0.83,
+            ];
+            let leaf = mix3(def.secondary_color, rust, tile(u, v, 13, 5311));
+            let shade = 1.0 + n1 * 0.5 + n2 * 0.4;
+            let litter = [def.base_color[0] * shade, def.base_color[1] * shade, def.base_color[2] * shade];
+            col = mix3(litter, leaf, fleck);
+            height = 0.40 + n2 * 0.5 + fleck * 0.25;
+            ao = 0.80 + n1 * 0.2 + fleck * 0.12;
+        }
         _ => {
             let patch = (n8 * 0.65 + n24 * 0.35).clamp(0.0, 1.0);
             col = mix3(def.base_color, def.secondary_color, patch);
@@ -590,7 +609,18 @@ fn eval_material_ext(m: MatIn, fp: f32, cell_var: f32) -> Surface {
     case 120u { s = ext_organic(m, fp, vec3<f32>(0.04, 0.22, 0.40), vec3<f32>(0.18, 0.56, 0.74), 0.03, 0.90, true); }
     case 121u { s = ext_vein(m, fp, vec3<f32>(0.68, 0.88, 0.98), vec3<f32>(0.92, 0.98, 1.0), 6.0, 0.05, 0.88, vec3<f32>(0.0)); }
     case 122u { s = ext_organic(m, fp, vec3<f32>(0.24, 0.17, 0.11), vec3<f32>(0.14, 0.10, 0.07), 0.26, 0.46, false); }
-    case 123u { s = ext_organic(m, fp, vec3<f32>(0.72, 0.30, 0.10), vec3<f32>(0.84, 0.58, 0.14), 0.88, 0.04, false); }
+    case 123u {
+      // AUTUMN_LEAVES: brown leaf litter with sparse amber-to-rust leaves (thresholded flecks, about a
+      // fifth of the surface) instead of a continuous orange blend.
+      let n1 = (mat_periodic_noise(m.uv, 6u, 4570u) - 0.5) * mat_band(6.0, fp);
+      let n2 = (mat_periodic_noise(m.uv, 22u, 5294u) - 0.5) * mat_band(22.0, fp);
+      let fleck = mix(0.21, smoothstep(0.62, 0.74, mat_periodic_noise(m.uv, 26u, 5300u)), mat_band(26.0, fp));
+      let tone = mix(0.5, mat_periodic_noise(m.uv, 13u, 5311u), mat_band(13.0, fp));
+      let leaf = mix(vec3<f32>(0.50, 0.30, 0.12), vec3<f32>(0.44, 0.20, 0.10), tone);
+      s.albedo = mix(vec3<f32>(0.30, 0.20, 0.11) * (1.0 + n1 * 0.5 + n2 * 0.4), leaf, fleck);
+      s.rough = 0.88; s.gloss = 0.04; s.emissive = vec3<f32>(0.0);
+      s.bump = normalize(vec3<f32>(n2 * 0.9, -n2 * 0.9, 1.0));
+    }
     case 124u { s = ext_organic(m, fp, vec3<f32>(0.34, 0.24, 0.14), vec3<f32>(0.22, 0.30, 0.14), 0.92, 0.02, false); }
     case 125u { s = ext_organic(m, fp, vec3<f32>(0.90, 0.44, 0.48), vec3<f32>(0.66, 0.24, 0.32), 0.82, 0.05, false); }
     case 126u { s = ext_organic(m, fp, vec3<f32>(0.18, 0.18, 0.20), vec3<f32>(0.30, 0.29, 0.31), 0.94, 0.02, false); }
