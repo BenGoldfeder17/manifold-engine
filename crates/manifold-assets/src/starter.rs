@@ -750,6 +750,14 @@ pub struct MeshPlacement<'a> {
     /// Persistent entity key for per-object motion vectors (`0` = untracked/static, default).
     /// Non-zero keys track the instance's previous local-to-cell transform per cell across frames
     /// so primary hits carry exact object-space motion vectors. Ignored for view models.
+    ///
+    /// Give each moving thing its own key, the same every frame, unique among all placements of
+    /// the frame (the engine assigns none itself, so only a game's own keys can clash). Two
+    /// placements with one key are told apart only by mesh and, for the same mesh in the same
+    /// cell, by the nearest previous position; skinned or animated copies of one mesh under one
+    /// key share one previous shape. A clash gives wrong motion vectors (smearing), never a crash.
+    /// A keyed animated placement gets a posed copy of its own instead of sharing one with other
+    /// placements at the same clip and time.
     pub motion_key: u64,
 }
 
@@ -1199,6 +1207,19 @@ impl AssetRegistry {
     pub fn mesh(&self, id: &str) -> Option<&MeshAsset> {
         let &idx = self.mesh_lookup.get(id)?;
         self.meshes.get(idx)
+    }
+
+    /// Duration in seconds of an animation clip of mesh `mesh_id`: the clip called `clip`, or
+    /// clip 0 (what plays by default) for `None`. `None` when the mesh is unknown, has no such
+    /// clip, or has no clips at all. `anim_time` values wrap to this length. For more
+    /// (`clip_count`, `clip_name`, `clip_index`) read the mesh with [`AssetRegistry::mesh`].
+    pub fn clip_duration(&self, mesh_id: &str, clip: Option<&str>) -> Option<f32> {
+        let mesh = self.mesh(mesh_id)?;
+        let index = match clip {
+            Some(name) => mesh.clip_index(name)?,
+            None => 0,
+        };
+        mesh.animations.get(index).map(|c| c.duration)
     }
 
     pub fn mesh_index(&self, id: &str) -> Option<u16> {
