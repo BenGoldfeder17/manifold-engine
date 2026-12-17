@@ -813,7 +813,15 @@ impl GameSession {
 
     /// The guests' share of an explosion (player 0's is in `trigger_explosion_owned`): the same
     /// impulse and `player_damage * falloff` for every standing guest in range.
-    pub(crate) fn blast_guests(&mut self, cell: CellId, pos: [f32; 3], radius: f32, force: f32, player_damage: f32) {
+    pub(crate) fn blast_guests(
+        &mut self,
+        cell: CellId,
+        pos: [f32; 3],
+        radius: f32,
+        force: f32,
+        player_damage: f32,
+        events: &mut Vec<GameEvent>,
+    ) {
         for gi in 0..self.guests.len() {
             let g = &self.guests[gi];
             if g.down {
@@ -831,7 +839,9 @@ impl GameSession {
                 g.phys.grounded = false;
             }
             let dmg = player_damage.max(0.0) * h.falloff;
-            g.health = (g.health - dmg).max(0.0);
+            // During a guest's own turn its slot holds player 0 (the guest is in `player`).
+            let who = if gi + 1 == self.acting_player { 0 } else { gi + 1 };
+            self.hurt_player(who, dmg, "explosion", Some((cell, [pos[0], pos[1]])), events);
         }
     }
 

@@ -306,6 +306,13 @@ pub struct UiRenderContext {
     pub flashlight_on: bool,
     pub player_yaw: f32,
     pub hitmarker_alpha: f32,
+    /// Strength `0..=1` of the hurt indicator: a red arc round the screen centre, fading with
+    /// this value (0 draws nothing). Drawn whether or not the crosshair is shown.
+    pub hurt_alpha: f32,
+    /// Where the damage came from, as a screen angle in radians clockwise from straight ahead
+    /// (0 = ahead, at the top of the ring; `PI / 2` = from the right; `PI` = from behind, at the
+    /// bottom; negative = from the left). `None` (unknown source) draws a full thin ring.
+    pub hurt_angle: Option<f32>,
     pub fps: f32,
     pub items: Vec<String>,
     pub active_music: Option<String>,
@@ -360,6 +367,8 @@ impl Default for UiRenderContext {
             flashlight_on: false,
             player_yaw: 0.0,
             hitmarker_alpha: 0.0,
+            hurt_alpha: 0.0,
+            hurt_angle: None,
             fps: 60.0,
             items: Vec::new(),
             active_music: None,
@@ -1367,6 +1376,8 @@ fn overlay_change(old: &UiRenderContext, new: &UiRenderContext, in_game: bool) -
         flashlight_on,
         player_yaw,
         hitmarker_alpha,
+        hurt_alpha,
+        hurt_angle,
         fps,
         items,
         active_music,
@@ -1427,9 +1438,10 @@ fn overlay_change(old: &UiRenderContext, new: &UiRenderContext, in_game: bool) -
     );
     mark(
         HudRegion::Crosshair,
-        *crosshair
-            && dialogue_tree.is_none()
-            && (*grounded != old.grounded || !same_f32(*hitmarker_alpha, old.hitmarker_alpha)),
+        dialogue_tree.is_none()
+            && ((*crosshair && (*grounded != old.grounded || !same_f32(*hitmarker_alpha, old.hitmarker_alpha)))
+                || !same_f32(*hurt_alpha, old.hurt_alpha)
+                || !same_opt_f32(*hurt_angle, old.hurt_angle)),
     );
     mark(
         HudRegion::WeaponDock,
@@ -1547,7 +1559,7 @@ fn right_column_rect(ctx: &UiRenderContext, w: i32, h: i32, s: i32) -> Option<Re
     painted_rect(w, h, |c| draw_right_column(c, ctx, s))
 }
 
-/// Reticle and hitmarker arms.
+/// Reticle, hitmarker arms and the hurt indicator.
 fn crosshair_rect(ctx: &UiRenderContext, w: i32, h: i32, s: i32) -> Option<Rect> {
     painted_rect(w, h, |c| draw_crosshair(c, ctx, s))
 }
@@ -1684,7 +1696,38 @@ fn draw_crosshair(c: &mut UiCanvas, ctx: &UiRenderContext, s: i32) {
             c.draw_line_aa(cx + d0, cy + d0, cx + d1, cy + d1, t * 1.15, hc);
         }
     }
+    draw_hurt_indicator(c, ctx, s);
 }
+
+/// The hurt indicator: a red arc round the screen centre on the side the damage came from
+/// ([`UiRenderContext::hurt_angle`]), or a full thin ring when the source is unknown, fading
+/// with [`UiRenderContext::hurt_alpha`]. Part of the crosshair region for partial redraws.
+fn draw_hurt_indicator(c: &mut UiCanvas, ctx: &UiRenderContext, s: i32) {
+    if ctx.dialogue_tree.is_some() || !ctx.hurt_alpha.is_finite() || ctx.hurt_alpha <= 0.02 {
+        return;
+    }
+    let cx = c.width as f32 * 0.5;
+    let cy = c.height as f32 * 0.5;
+    let alpha = (ctx.hurt_alpha.clamp(0.0, 1.0) * 235.0) as u8;
+    let col = [246, 52, 52, alpha];
+    let radius = 30.0 * s as f32;
+    // Clockwise from straight up, in screen space (y grows downward).
+    let at = |a: f32| (cx + radius * a.sin(), cy - radius * a.cos());
+    let (from, to, thickness) = match ctx.hurt_angle.filter(|a| a.is_finite()) {
+        Some(a) => (a - HURT_ARC_HALF_WIDTH, a + HURT_ARC_HALF_WIDTH, 3.2 * s as f32),
+        None => (0.0, std::f32::consts::TAU, (1.4 * s as f32).max(1.4)),
+    };
+    let steps = (((to - from) / 0.12).ceil() as usize).max(1);
+    let mut p0 = at(from);
+    for i in 1..=steps {
+        let p1 = at(from + (to - from) * i as f32 / steps as f32);
+        c.draw_line_aa(p0.0, p0.1, p1.0, p1.1, thickness, col);
+        p0 = p1;
+    }
+}
+
+/// Half the angle (radians) the hurt indicator's arc spans round the direction of the damage.
+const HURT_ARC_HALF_WIDTH: f32 = 0.55;
 
 fn draw_vitals(c: &mut UiCanvas, ctx: &UiRenderContext, s: i32) {
     let h = c.height as i32;

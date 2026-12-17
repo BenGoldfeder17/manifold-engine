@@ -2571,6 +2571,7 @@ fn format_game_event_tag(ev: &GameEvent) -> String {
         GameEvent::ConstraintBroken { name } => format!("ConstraintBroken:{name}"),
         GameEvent::NpcFell { npc_id } => format!("NpcFell:{npc_id}"),
         GameEvent::PlayerDown { player } => format!("PlayerDown:{player}"),
+        GameEvent::PlayerDamaged { player, source, .. } => format!("PlayerDamaged:{player}:{source}"),
     }
 }
 

@@ -13,6 +13,7 @@
 #![forbid(unsafe_code)]
 
 pub mod avatar;
+pub mod damage;
 pub mod level_manager;
 pub mod npc;
 mod players;
@@ -21,6 +22,7 @@ pub mod third_person;
 pub mod weapon;
 
 pub use avatar::{AvatarClips, AvatarState, PlayerAvatar};
+pub use damage::HURT_FLASH_SECS;
 pub use level_manager::{
     CheckpointSnapshot, LevelDescriptor, LevelManager, LevelPlaylistEntry, LevelPlaylistManifest, LevelSource,
     ManagedGame, PersistentProgress, builtin_level_playlist_entries,
@@ -316,6 +318,22 @@ pub enum GameEvent {
     PlayerDown {
         player: usize,
     },
+    /// Player `player` lost `amount` health (what was really removed: at most the health it
+    /// had) and has `health` left. Emitted for every hit that takes health, before the events of
+    /// a death it causes. `source` names what did it: `"npc:<id>"` for an NPC's melee hit, the
+    /// projectile's owner for a shot (`"npc:<id>"`, a turret's actor id, `"turret"` when
+    /// unknown), `"explosion"`, `"fall"`, `"rule"` (the `damage_player` rule action), or the text
+    /// a game passed to [`GameSession::damage_player`]. `from` is the place it came from, a cell
+    /// and a position in that cell's chart (the NPC, the shooter when it is known, the blast's
+    /// centre, the point given to [`GameSession::damage_player_from`]); `None` when there is no
+    /// place. Health a game writes directly into `CharacterController::health` is not reported.
+    PlayerDamaged {
+        player: usize,
+        amount: f32,
+        health: f32,
+        source: String,
+        from: Option<(CellId, [f32; 2])>,
+    },
 }
 
 /// Portal-aware 3D First-Person Character Controller (Unreal `ACharacter` equivalent).
@@ -405,6 +423,10 @@ pub struct CharacterController {
     /// Local multiplayer: seconds left of a guest's hit marker (player 0's is
     /// [`GameSession::hitmarker_timer`]).
     hitmarker_timer: f32,
+    /// Seconds left of the hurt flash ([`CharacterController::hurt_flash`]) and where the hit
+    /// that started it came from ([`CharacterController::hurt_source`]).
+    hurt_timer: f32,
+    hurt_from: Option<(CellId, [f32; 2])>,
     /// The exit edge this player is touching (only kept while
     /// [`GameSession::exit_ends_level`] is `false`), so a touch reports
     /// [`GameEvent::ExitReached`] once and not on every frame of pushing against the panel or
@@ -489,6 +511,8 @@ impl CharacterController {
             throw_cooldown: 0.0,
             pad_cooldowns: Vec::new(),
             hitmarker_timer: 0.0,
+            hurt_timer: 0.0,
+            hurt_from: None,
             touching_exit: None,
         };
         c.sync_ammo_out();
@@ -1523,6 +1547,15 @@ pub struct GameSession {
     /// A [`LevelManager`] starts its automatic respawn on [`GameEvent::PlayerCaught`] only while
     /// this is `true`, so with it off the manager does not restore the checkpoint by itself.
     pub death_ends_game: bool,
+    /// Draw the built-in hurt indicator in the HUD (default `true`): a red arc round the screen
+    /// centre on the side the damage came from (a full thin ring when the source has no place),
+    /// fading with [`CharacterController::hurt_flash`]. `false` draws none, for a game with its
+    /// own effect; [`GameEvent::PlayerDamaged`], the `player_damaged` sound-event name and
+    /// `hurt_flash` / [`GameSession::hurt_direction`] work either way.
+    pub hurt_feedback: bool,
+    /// Events raised between steps ([`GameSession::damage_player`], [`GameSession::kill_player`]),
+    /// reported at the start of the next step's events.
+    pending_events: Vec<GameEvent>,
     /// Seconds left of player 0's hit marker (set when a projectile that is not a guest's hits
     /// an NPC or actor; each guest has its own).
     pub hitmarker_timer: f32,
@@ -1711,6 +1744,8 @@ impl GameSession {
             interact_by_gaze: false,
             exit_ends_level: true,
             death_ends_game: true,
+            hurt_feedback: true,
+            pending_events: Vec::new(),
             hitmarker_timer: 0.0,
             pending_dirty_cells: Vec::new(),
             queued_sfx: Vec::new(),
@@ -2238,7 +2273,8 @@ impl GameSession {
                     self.player.phys.grounded = false;
                 }
                 let dmg = player_damage.max(0.0) * h.falloff;
-                self.player.health = (self.player.health - dmg).max(0.0);
+                // The `player` field holds the acting player (a guest during its own turn).
+                self.hurt_player(self.acting_player, dmg, "explosion", Some((cell, [pos[0], pos[1]])), events);
             } else if let Some(aid) = &h.actor_id {
                 if let Some(npc_id) = aid.strip_prefix("npc:") {
                     if let Some(ni) = self
@@ -2276,7 +2312,7 @@ impl GameSession {
                 }
             }
         }
-        self.blast_guests(cell, pos, radius, force, player_damage);
+        self.blast_guests(cell, pos, radius, force, player_damage, events);
 
         for (cc, cp, cr, cf) in chain_explosions {
             self.trigger_explosion_owned(
@@ -2810,8 +2846,17 @@ impl GameSession {
                 }
                 RuleAction::DamagePlayer { amount } => {
                     // Death (GameOver + PlayerCaught) is handled once, at the end of `step`.
-                    let p = self.rule_target_mut(player);
-                    p.health = (p.health - amount).max(0.0);
+                    if amount > 0.0 {
+                        let who = if player == self.acting_player || player >= self.player_count() {
+                            self.acting_player
+                        } else {
+                            player
+                        };
+                        self.hurt_player(who, amount, "rule", None, events_out);
+                    } else {
+                        let p = self.rule_target_mut(player);
+                        p.health = (p.health - amount).max(0.0);
+                    }
                 }
                 RuleAction::UnlockDoor { door_id } => {
                     if let Some(d) = self.doors.iter_mut().find(|d| d.def.id == door_id) {
@@ -2936,6 +2981,17 @@ impl GameSession {
             };
         }
         "TURRET".into()
+    }
+
+    /// Where the shooter with projectile owner id `owner_id` stands (`"npc:<id>"` or an actor's
+    /// id): its cell and position, `None` when there is no such live NPC or actor.
+    fn shooter_place(&self, owner_id: &str) -> Option<(CellId, [f32; 2])> {
+        let pose = match owner_id.strip_prefix("npc:") {
+            Some(npc_id) => self.npcs.iter().find(|n| n.id == npc_id && n.alive)?.pose,
+            None if owner_id.is_empty() => return None,
+            None => self.actors.iter().find(|a| a.id == owner_id && a.alive)?.pose,
+        };
+        Some((pose.cell, [pose.x, pose.y]))
     }
 
     /// Aim a projectile from `shooter` (muzzle at absolute height `muzzle_z` in its chart) at the
@@ -3079,6 +3135,8 @@ impl GameSession {
         self.active_dialogue = None;
         self.active_npc_dialogue = None;
         self.nearby_prompt = None;
+        // Deaths and hits of the abandoned timeline are not reported after the restore.
+        self.pending_events.clear();
         self.queued_load_level = None;
         self.queued_checkpoint = false;
         self.status = GameStatus::Playing;
@@ -3379,11 +3437,16 @@ impl GameSession {
         self.check_extra_meshes();
         self.remove_view_model_bodies();
         let dt = dt.clamp(0.0, 0.1);
-        let mut events = Vec::new();
+        // Events raised between steps (`damage_player`, `kill_player`) come first; they are
+        // reported even when one of them ended the game.
+        let mut events = std::mem::take(&mut self.pending_events);
         let mut raw_sounds: Vec<SoundAt> = Vec::new();
         let mut dirty_cells = std::mem::take(&mut self.pending_dirty_cells);
 
         if self.status != GameStatus::Playing {
+            if !events.is_empty() {
+                self.note_audio_events(&events);
+            }
             return SessionStepOut {
                 event_players: vec![None; events.len()],
                 events,
@@ -3397,7 +3460,9 @@ impl GameSession {
         self.hitmarker_timer = (self.hitmarker_timer - dt).max(0.0);
         for g in &mut self.guests {
             g.hitmarker_timer = (g.hitmarker_timer - dt).max(0.0);
+            g.tick_hurt(dt);
         }
+        self.player.tick_hurt(dt);
         let (noises, spans) = self.step_all_player_controls(inputs, dt, &mut events, &mut raw_sounds, &mut dirty_cells);
         self.step_world(dt, &noises, &spans, events, raw_sounds, dirty_cells)
     }
@@ -3579,7 +3644,7 @@ impl GameSession {
             });
             if move_res.landed_impact_speed > 5.5 {
                 let fall_dmg = (move_res.landed_impact_speed - 5.5) * 14.0;
-                self.player.health = (self.player.health - fall_dmg).max(0.0);
+                self.hurt_player(self.acting_player, fall_dmg, "fall", None, events);
             }
         }
 
@@ -3975,9 +4040,15 @@ impl GameSession {
                     if player >= self.player_count() {
                         continue;
                     }
-                    let hit = players::slot(&mut self.player, &mut self.guests, player);
-                    hit.health = (hit.health - damage).max(0.0);
-                    let dead = hit.health <= 0.0;
+                    if damage > 0.0 {
+                        let source = if owner_id.is_empty() { "turret" } else { owner_id.as_str() };
+                        let from = self.shooter_place(&owner_id);
+                        self.hurt_player(player, damage, source, from, &mut events);
+                    } else {
+                        let hit = players::slot(&mut self.player, &mut self.guests, player);
+                        hit.health = (hit.health - damage).max(0.0);
+                    }
+                    let dead = self.player(player).health <= 0.0;
                     let shooter = self.shooter_name(&owner_id);
                     let who = if player == 0 { String::new() } else { format!("P{} ", player + 1) };
                     let damage_text = format!("{damage:.0}");
@@ -4392,7 +4463,14 @@ impl GameSession {
             let out = npc::step_npc_locomotion(npc, &ctx, is_talking, &mut self.rng);
             if out.damaged_player > 0.0 {
                 let hurt = players::slot(&mut self.player, &mut self.guests, t.player);
-                hurt.health = (hurt.health - out.damaged_player).max(0.0);
+                damage::apply_hurt(
+                    hurt,
+                    t.player,
+                    out.damaged_player,
+                    &format!("npc:{}", npc.id),
+                    Some((npc.pose.cell, [npc.pose.x, npc.pose.y])),
+                    &mut events,
+                );
                 if hurt.health <= 0.0 {
                     players::knock_down(
                         &mut self.player,
@@ -5155,6 +5233,8 @@ impl GameSession {
             player_yaw: me.pose.yaw,
             hitmarker_alpha: (if player == 0 { self.hitmarker_timer } else { me.hitmarker_timer } / 0.22)
                 .clamp(0.0, 1.0),
+            hurt_alpha: if self.hurt_feedback { me.hurt_flash() } else { 0.0 },
+            hurt_angle: if self.hurt_feedback && me.hurt_flash() > 0.0 { self.hurt_direction(player) } else { None },
             fps: 60.0,
             items: self.collected_items.iter().cloned().collect(),
             active_music,
